@@ -108,6 +108,20 @@ struct apple_connector {
 
 	/* Committed DRM scaling mode; read locklessly during mode probing. */
 	u8 scaling_mode;
+
+	/* Committed "underscan" properties: off, or the borders per side. */
+	bool underscan;
+	u8 underscan_hborder;
+	u8 underscan_vborder;
+
+	/*
+	 * Content Protection (dcp-hdcp-drv.h): the property is attached, and
+	 * what the last commit asked for. Written by the commit tail, read by
+	 * the display processor that drives the connector.
+	 */
+	bool hdcp_attached;
+	bool hdcp_want;
+	u8 hdcp_type;
 };
 
 #define to_apple_connector(x) container_of(x, struct apple_connector, base)
@@ -129,6 +143,11 @@ void apple_connector_queue_release_crtc(struct apple_connector *apple_connector)
 struct drm_connector_helper_funcs;
 int apple_test_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state);
 const struct drm_connector_helper_funcs *apple_test_connector_helper_funcs(void);
+void apple_test_connector_reset(struct drm_connector *connector);
+struct drm_connector_state *
+apple_test_connector_duplicate_state(struct drm_connector *connector);
+void apple_test_connector_destroy_state(struct drm_connector *connector,
+					struct drm_connector_state *state);
 #endif
 
 #endif

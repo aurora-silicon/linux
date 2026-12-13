@@ -72,12 +72,21 @@ def build_harness(mutation=None):
     producer_check = queue_src[check_start:check_end]
     producer_check = producer_check.replace('order.wait_through[other]', 'prefix')
 
-    # Extract the exact inline_published expression from Scheduler::enqueue().
+    # Extract the exact inline_published expression from Scheduler::enqueue()
+    # (both the M5 RtScheduler fast path and the drm_sched fallback path must agree).
     inline_pub_sig = '            inline_published: '
-    assert job_src.count(inline_pub_sig) == 1, inline_pub_sig
-    ip_start = job_src.index(inline_pub_sig) + len(inline_pub_sig)
-    ip_end = job_src.index(',', ip_start)
-    inline_pub_expr = job_src[ip_start:ip_end].strip()
+    exprs = []
+    pos = 0
+    while True:
+        idx = job_src.find(inline_pub_sig, pos)
+        if idx < 0:
+            break
+        ip_start = idx + len(inline_pub_sig)
+        ip_end = job_src.index(',', ip_start)
+        exprs.append(job_src[ip_start:ip_end].strip())
+        pos = ip_end
+    assert len(exprs) == 2 and exprs[0] == exprs[1], exprs
+    inline_pub_expr = exprs[0]
 
     inline_gate = 'if !*published'
     if mutation == 'always-wait-scheduled':

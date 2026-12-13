@@ -122,7 +122,7 @@ struct apple_atcphy {
     bool t8132_ss, t8132_common_owned, t8132_suspended, t8132_failed, host_active, dwc3_running;
     bool ss_tunables, mode_dirty, pipe_pending, swap_lanes, usb_off_pending, usb_off_drained, usb2_device;
     unsigned dp_usb_context_valid, dp_usb_context_dirty;
-    bool cio_tunables, t8132_dp_alt, fixed_usb2, fixed_ss, hibernated, pd_was_off, pd_state_forgotten, idle_rpm;
+    bool cio_tunables, cio_powered, t8132_dp_alt, fixed_usb2, fixed_ss, hibernated, pd_was_off, pd_state_forgotten, idle_rpm;
     bool t8103_dummy_pending, t8103_usb3_workaround, fixed_usb3, cio_only;
     struct device *pd_hold;
     bool pd_hold_sleep, pd_hold_released;
@@ -465,6 +465,13 @@ int main(void)
     assert(atcphy_suspend(&dev)==-EBUSY);
     init(&a); a.mode_dirty=true;
     assert(atcphy_suspend(&dev)==-EBUSY && !a.t8132_common_owned);
+    /* Deep sleep tears down an idle non-CIO common epoch once DWC3 is stopped. */
+    init(&a);
+    assert(!atcphy_configure_t8132(&a,APPLE_ATCPHY_MODE_USB3));
+    pm_suspend_target_state=PM_SUSPEND_MEM;
+    assert(!atcphy_suspend(&dev) && !a.t8132_common_owned && a.t8132_suspended);
+    assert(!atcphy_resume(&dev) && !a.t8132_suspended);
+    pm_suspend_target_state=0;
     init(&a); a.t8132_ss=a.ss_tunables=false; a.mode_dirty=true;
     assert(!atcphy_suspend(&dev) && !a.t8132_suspended);
     struct atcphy_hw old_hw=hw; old_hw.gen=ATCPHY_GENERATION_T8103;
@@ -512,7 +519,17 @@ static struct task_struct glue_task, other_task, *current_task = &glue_task, *lo
 #define lockdep_assert_held(x) assert(lock_owner == current)
 struct device { const char *of_node; bool registered, bound; };
 struct platform_device { struct device dev; };
-struct dwc3 { int dr_mode, current_dr_role; bool dis_u3_susphy_quirk; struct platform_device *xhci;
+#define DWC31_IP 0x3331
+#define DWC31_REVISION_190A 0x3139302aU
+#define DWC31_VERSIONTYPE_SO09 0x736f3039U
+#define DWC3_IP_IS(_ip) ((dwc)->ip == _ip##_IP)
+#define DWC3_VER_IS(_ip, _ver) (DWC3_IP_IS(_ip) && (dwc)->revision == _ip##_REVISION_##_ver)
+#define DWC3_VER_TYPE_IS_WITHIN(_ip, _ver, _from, _to) \
+    (DWC3_VER_IS(_ip, _ver) && (dwc)->version_type >= _ip##_VERSIONTYPE_##_from && \
+     (!(_ip##_VERSIONTYPE_##_to) || (dwc)->version_type <= _ip##_VERSIONTYPE_##_to))
+struct dwc3 { int dr_mode, current_dr_role; unsigned int ip, revision, version_type;
+    bool dis_u3_susphy_quirk, usb2_gadget_lpm_disable, int_ep_as_bulk_quirk;
+    struct platform_device *xhci;
     enum usb_device_speed maximum_speed; };
 ''' + hw_defs(dwc) + r'''struct dwc3_apple { struct dwc3 dwc; struct device *dev;
     const struct dwc3_apple_hw *hw; void *usb2_phy, *usb3_phy, *role_sw; int lock, state;
@@ -547,7 +564,7 @@ static void dwc3_apple_gadget_high_speed(struct dwc3_apple *a)
 { if (a->dwc.maximum_speed <= USB_SPEED_HIGH) return; a->dwc.maximum_speed = USB_SPEED_HIGH; high_speed++; }
 static void dwc3_apple_set_ptrcap(struct dwc3_apple *a, int cap) { (void)a; (void)cap; }
 static void dwc3_enable_susphy(struct dwc3 *d, bool on) { susphy_on = on && !d->dis_u3_susphy_quirk; }
-static int dwc3_gadget_init(struct dwc3 *d) { (void)d; gadget_calls++; return 0; }
+static int dwc3_gadget_init(struct dwc3 *d) { assert(d->usb2_gadget_lpm_disable); gadget_calls++; return 0; }
 static int phy_reset(void *phy) { (void)phy; return 0; }
 static void apple_sleep_usb_slp_ddr(bool on) { slp_votes += on ? 1 : -1; }
 /* T6040 resets the PIPE it routed before xHCI starts, see dwc3_apple_usb3_mode_before_start(). */
@@ -779,6 +796,18 @@ int main(void)
     reset(&a, "apple,t8103-dwc3", -ETIMEDOUT);
     assert(!dwc3_apple_init(&a,DWC3_APPLE_DEVICE) && gadget_calls==4 && syscore==++cores);
     assert(a.dwc.maximum_speed==USB_SPEED_SUPER && !a.dwc.dis_u3_susphy_quirk);
+    assert(!a.dwc.int_ep_as_bulk_quirk);
+
+    /* DWC_usb31 1.90a so09 enables int_ep_as_bulk_quirk; so10 clears it. */
+    reset(&a, "apple,t8103-dwc3", 0);
+    a.dwc.ip = DWC31_IP; a.dwc.revision = DWC31_REVISION_190A;
+    a.dwc.version_type = DWC31_VERSIONTYPE_SO09;
+    assert(!dwc3_apple_init(&a,DWC3_APPLE_DEVICE) && gadget_calls==5 && syscore==++cores);
+    assert(a.dwc.int_ep_as_bulk_quirk);
+    reset(&a, "apple,t8103-dwc3", 0);
+    a.dwc.version_type = 0x736f3130U; /* so10 */
+    assert(!dwc3_apple_init(&a,DWC3_APPLE_DEVICE) && gadget_calls==6 && syscore==++cores);
+    assert(!a.dwc.int_ep_as_bulk_quirk);
     puts("ok 7 - USB3 host routed after HCRST and high-speed gadget fallback preserves host speed");
     return 0;
 }
@@ -1082,14 +1111,15 @@ struct phy { unsigned type; };
 struct dwc3 {
     struct device *dev;unsigned num_usb3_ports,num_usb2_ports;
     struct phy *usb3_generic_phy[1],*usb2_generic_phy[1];void *usb3_phy,*usb2_phy;
-    const void *glue_ops;bool dis_u3_susphy_quirk,gadget_suspended;
+    const void *glue_ops; unsigned int ip, revision, version_type;
+    bool dis_u3_susphy_quirk,gadget_suspended,usb2_gadget_lpm_disable,int_ep_as_bulk_quirk;
 };
 ''' + hw_defs(dwc) + r'''struct dwc3_apple {
     struct dwc3 dwc; struct device *dev; const struct dwc3_apple_hw *hw;
     void *mmio_resource,*reset,*usb2_phy;
     int lock,state; bool core_active,core_exit_pending,reset_pending,shutting_down,fixed_hub;
     unsigned usb2_power_off_pending,usb3_power_off_pending,hub_port;
-    bool host_only,idle_rpm,rpm_held,dt_dis_u3_susphy,sleep_ddr,sleep_in_place,sleep_gadget_off;
+    bool host_only,idle_rpm,rpm_held,dt_dis_u3_susphy,sleep_ddr,sleep_in_place,sleep_gadget_off,sleep_dead;
     int sleep_pm_lock,sleep_start_work,sleep_stop_work,hub_check;
 };
 #define to_dwc3_apple(d) ((struct dwc3_apple *)(d))

@@ -86,6 +86,7 @@ DISPLAY2_SOC {
 		mboxes = <&dcpext2_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext2_dart 5>;
+		apple,hdcp-channels = <11 12>;
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x4 0x8dc00000 0x0 0x4000>,
 			<0x4 0x8c000000 0x0 0x4000000>,
@@ -193,6 +194,7 @@ DISPLAY2_SOC {
 		mboxes = <&dcpext3_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcpext3_dart 5>;
+		apple,hdcp-channels = <13 14>;
 		reg-names = "coproc", "disp-0", "disp-1", "disp-2", "disp-3";
 		reg = <0x5 0x0dc00000 0x0 0x4000>,
 			<0x5 0x0c000000 0x0 0x4000000>,

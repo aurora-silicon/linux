@@ -110,6 +110,13 @@ properties:
           - const: apple,t8132-pciec
           - const: apple,t8122-pciec
           - const: apple,t8103-pciec
+      - description:
+          T6032, whose bridges have the T8122 register windows and the
+          T6040 interrupt set
+        items:
+          - const: apple,t6032-pciec
+          - const: apple,t8122-pciec
+          - const: apple,t8103-pciec
       - const: apple,t6040-pciec
 
   apple,managed-sids:
@@ -502,10 +509,31 @@ allOf:
         compatible:
           contains:
             const: apple,t6020-pcie
+          not:
+            contains:
+              const: apple,t6020-pcie-ge
     then:
       properties:
         reg-names:
           minItems: 10
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6020-pcie-ge
+    then:
+      properties:
+        reg:
+          maxItems: 5
+        reg-names:
+          items:
+            - const: config
+            - const: rc
+            - const: port0
+            - const: phy0
+            - const: ltssm0
+        interrupts:
+          maxItems: 1
   - if:
       properties:
         compatible:
@@ -606,7 +634,9 @@ allOf:
             properties:
               compatible:
                 contains:
-                  const: apple,t6040-pciec
+                  enum:
+                    - apple,t6032-pciec
+                    - apple,t6040-pciec
           then:
             properties:
               reg:
@@ -812,22 +842,53 @@ allOf:
                             - const: phy-block
                             - const: phy-ip
                     else:
-                      properties:
-                        reg:
-                          maxItems: 10
-                        reg-names:
-                          minItems: 3
-                          items:
-                            - const: config
-                            - const: rc
-                            - const: port0
-                            - const: port1
-                            - const: port2
-                            - const: port3
-                            - const: phy0
-                            - const: phy1
-                            - const: phy2
-                            - const: phy3
+                      if:
+                        properties:
+                          compatible:
+                            contains:
+                              const: apple,pcie
+                      then:
+                        properties:
+                          reg:
+                            minItems: 3
+                            maxItems: 7
+                          reg-names:
+                            minItems: 3
+                            items:
+                              - const: config
+                              - const: rc
+                              - const: port0
+                              - const: port1
+                              - const: port2
+                              - const: port3
+                              - const: axi2af
+                      else:
+                        if:
+                          properties:
+                            compatible:
+                              contains:
+                                const: apple,t6020-pcie-ge
+                        then:
+                          properties:
+                            reg:
+                              maxItems: 5
+                        else:
+                          properties:
+                            reg:
+                              maxItems: 10
+                            reg-names:
+                              minItems: 3
+                              items:
+                                - const: config
+                                - const: rc
+                                - const: port0
+                                - const: port1
+                                - const: port2
+                                - const: port3
+                                - const: phy0
+                                - const: phy1
+                                - const: phy2
+                                - const: phy3
       patternProperties:
         "^pci@":
           properties:

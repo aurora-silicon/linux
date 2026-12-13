@@ -341,6 +341,18 @@ config APPLE_AOP
 
 	  Say 'y' here if you have an Apple laptop.
 
+config APPLE_AOP_VOICETRIGGER
+	tristate "Apple AOP voice trigger"
+	depends on APPLE_AOP
+	depends on PM_SLEEP
+	help
+	  The wake-word detector that runs on the "Always-on" Processor. It
+	  listens with a detection model userspace gives it and reports each
+	  detection through /dev/aop-voicetrigger; no audio reaches the host.
+	  The AOP keeps listening through suspend-to-idle.
+
+	  Say 'm' here if you want a wake word on an Apple laptop.
+
 config APPLE_SEP_FV_INTERFACE
 	bool
 
@@ -514,6 +526,19 @@ config APPLE_CLPC
 	  platform profiles (with or without a PMC parent).
 
 	  Say 'y' or 'm' here if you have an Apple SoC.
+
+config APPLE_AURA_HIBERNATE
+	def_bool y
+	depends on ARCH_APPLE && HIBERNATION && OF_EARLY_FLATTREE
+	help
+	  Under aura, the boot loader and the firmware keep memory alive
+	  below Linux's allocations, and on Apple M4 Pro boots the boot
+	  firmware places it at a different address every time. With
+	  aura's fixed layout (/chosen/aura,hibernate-layout) this keeps
+	  every reserved range out of the hibernation image; without it,
+	  hibernation and resume are refused instead of overwriting the
+	  running boot loader. The refusal is part of the hibernation
+	  support of these machines, so the option cannot be turned off.
 
 config APPLE_DISPLAY_GATE
 	bool "Apple internal display enable gate"

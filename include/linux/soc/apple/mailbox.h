@@ -136,6 +136,8 @@ int apple_mbox_send_nowait(struct apple_mbox *mbox, struct apple_mbox_msg msg);
 int apple_mbox_recv_nowait(struct apple_mbox *mbox, struct apple_mbox_msg *msg);
 /* Bit 0 of the receive control word, for firmware that powers itself down. */
 void apple_mbox_set_recv_enabled(struct apple_mbox *mbox, bool enabled);
+/* The inbox enable in the send control word, for firmware whose power was cut. */
+int apple_mbox_set_send_enabled(struct apple_mbox *mbox, bool enabled);
 u32 apple_mbox_read_status(struct apple_mbox *mbox);
 /*
  * Leave received messages in the hardware FIFO, without an interrupt, until

@@ -44,6 +44,7 @@ struct apple_pmp_telemetry {
 	size_t size;
 	/* Where the running firmware keeps each temperature record. */
 	struct apple_pmp_temp_map temps;
+	unsigned int temp_records;
 	struct delayed_work locate;
 	unsigned int locate_tries;
 };
@@ -90,22 +91,33 @@ static void apple_pmp_temps_locate(struct work_struct *work)
 
 	if (!apple_pmp_telemetry_online(sensors))
 		return;
-	apple_pmp_temp_map_default(&map);
-	if (apple_pmp_temps_at(sensors, &map))
-		return;
+	if (sensors->temp_records == PMP_TEMP_CHANNELS) {
+		apple_pmp_temp_map_default(&map);
+		if (apple_pmp_temps_at(sensors, &map))
+			return;
+	}
 	data = readl_relaxed(sensors->sram + PMP_TEMP_DATA_START_HDR);
 	if (!(data & 3) && data < sensors->size)
 		start = data;
-	ret = apple_pmp_temp_locate(sensors->sram, start, sensors->size, &map);
+	ret = apple_pmp_temp_locate_count(sensors->sram, start, sensors->size,
+					  sensors->temp_records, &map);
 	if (!apple_pmp_telemetry_online(sensors))
 		return;
 	if (!ret) {
 		for (i = 0; i < PMP_TEMP_CHANNELS; i++)
 			WRITE_ONCE(sensors->temps.offset[i], map.offset[i]);
-		dev_info(sensors->dev,
-			 "temperature records at %#x %#x %#x %#x %#x %#x (data from %#zx)\n",
-			 map.offset[0], map.offset[1], map.offset[2], map.offset[3],
-			 map.offset[4], map.offset[5], start);
+		if (sensors->temp_records == PMP_TEMP_CHANNELS)
+			dev_info(sensors->dev,
+				 "temperature records at %#x %#x %#x %#x %#x %#x (data from %#zx)\n",
+				 map.offset[0], map.offset[1], map.offset[2],
+				 map.offset[3], map.offset[4], map.offset[5],
+				 start);
+		else
+			dev_info(sensors->dev,
+				 "temperature records (%u) at %#x %#x %#x %#x %#x (data from %#zx)\n",
+				 sensors->temp_records, map.offset[0],
+				 map.offset[1], map.offset[2], map.offset[3],
+				 map.offset[4], start);
 		return;
 	}
 	if (++sensors->locate_tries < PMP_TEMP_LOCATE_TRIES) {
@@ -149,6 +161,27 @@ struct apple_pmp_gpu {
 	u64 epoch;
 };
 
+static struct apple_pmp_telemetry *
+apple_pmp_telemetry_find_gpu_rcu(const struct apple_pmp_gpu *gpu)
+{
+	struct apple_pmp_telemetry *sensors;
+
+	list_for_each_entry_rcu(sensors, &apple_pmp_telemetry_list, list) {
+		if (sensors->dev->of_node == gpu->node &&
+		    sensors->generation == gpu->generation)
+			return sensors;
+	}
+	return NULL;
+}
+
+static void apple_pmp_telemetry_invalidate_gpu(struct apple_pmp_telemetry *sensors)
+{
+	spin_lock(&sensors->gpu_lock);
+	WRITE_ONCE(sensors->online, false);
+	apple_pmp_gpu_lease_publish(&sensors->gpu, 0, 8, 0);
+	spin_unlock(&sensors->gpu_lock);
+}
+
 struct apple_pmp_gpu *apple_pmp_gpu_get(struct device *dev)
 {
 	struct apple_pmp_telemetry *sensors;
@@ -174,19 +207,23 @@ struct apple_pmp_gpu *apple_pmp_gpu_get(struct device *dev)
 		ret = -ENODEV;
 	rcu_read_lock();
 	list_for_each_entry_rcu(sensors, &apple_pmp_telemetry_list, list) {
+		bool online;
+
 		if (sensors->dev != &pdev->dev)
 			continue;
 		if (!sensors->has_gpu_policy) {
 			ret = -ENODEV;
 			break;
 		}
-		if (!READ_ONCE(sensors->online)) {
+		spin_lock(&sensors->gpu_lock);
+		online = READ_ONCE(sensors->online);
+		if (online)
+			gpu->epoch = apple_pmp_gpu_lease_attach(&sensors->gpu);
+		spin_unlock(&sensors->gpu_lock);
+		if (!online) {
 			ret = -EPROBE_DEFER;
 			continue;
 		}
-		spin_lock(&sensors->gpu_lock);
-		gpu->epoch = apple_pmp_gpu_lease_attach(&sensors->gpu);
-		spin_unlock(&sensors->gpu_lock);
 		if (!gpu->epoch) {
 			ret = -EBUSY;
 			break;
@@ -212,14 +249,11 @@ void apple_pmp_gpu_put(struct apple_pmp_gpu *gpu)
 	struct apple_pmp_telemetry *sensors;
 
 	rcu_read_lock();
-	list_for_each_entry_rcu(sensors, &apple_pmp_telemetry_list, list) {
-		if (sensors->dev->of_node != gpu->node ||
-		    sensors->generation != gpu->generation)
-			continue;
+	sensors = apple_pmp_telemetry_find_gpu_rcu(gpu);
+	if (sensors) {
 		spin_lock(&sensors->gpu_lock);
 		apple_pmp_gpu_lease_detach(&sensors->gpu, gpu->epoch);
 		spin_unlock(&sensors->gpu_lock);
-		break;
 	}
 	rcu_read_unlock();
 	of_node_put(gpu->node);
@@ -233,16 +267,15 @@ unsigned int apple_pmp_gpu_power_state(struct apple_pmp_gpu *gpu)
 	unsigned int level = 8;
 
 	rcu_read_lock();
-	list_for_each_entry_rcu(sensors, &apple_pmp_telemetry_list, list) {
-		if (sensors->dev->of_node != gpu->node ||
-		    sensors->generation != gpu->generation || !READ_ONCE(sensors->online))
-			continue;
-		if (readl(sensors->asc + 0x44) & BIT(4)) {
-			spin_lock(&sensors->gpu_lock);
-			level = apple_pmp_gpu_lease_level(&sensors->gpu, gpu->epoch, ktime_get_ns());
-			spin_unlock(&sensors->gpu_lock);
-		}
-		break;
+	sensors = apple_pmp_telemetry_find_gpu_rcu(gpu);
+	if (sensors && READ_ONCE(sensors->online) &&
+	    (readl(sensors->asc + 0x44) & BIT(4))) {
+		spin_lock(&sensors->gpu_lock);
+		if (READ_ONCE(sensors->online))
+			level = apple_pmp_gpu_lease_level(&sensors->gpu,
+							  gpu->epoch,
+							  ktime_get_ns());
+		spin_unlock(&sensors->gpu_lock);
 	}
 	rcu_read_unlock();
 	return level;
@@ -252,10 +285,11 @@ EXPORT_SYMBOL_GPL(apple_pmp_gpu_power_state);
 u64 apple_pmp_gpu_epoch(const struct apple_pmp_sensor_data *data)
 {
 	struct apple_pmp_telemetry *sensors = data->cookie;
-	u64 epoch;
+	u64 epoch = 0;
 
 	spin_lock(&sensors->gpu_lock);
-	epoch = sensors->gpu.attached ? sensors->gpu.epoch : 0;
+	if (READ_ONCE(sensors->online) && sensors->gpu.attached)
+		epoch = sensors->gpu.epoch;
 	spin_unlock(&sensors->gpu_lock);
 	return epoch;
 }
@@ -267,7 +301,8 @@ void apple_pmp_gpu_publish(const struct apple_pmp_sensor_data *data,
 	struct apple_pmp_telemetry *sensors = data->cookie;
 
 	spin_lock(&sensors->gpu_lock);
-	apple_pmp_gpu_lease_publish(&sensors->gpu, epoch, level, sample_ns);
+	if (READ_ONCE(sensors->online) || !epoch)
+		apple_pmp_gpu_lease_publish(&sensors->gpu, epoch, level, sample_ns);
 	spin_unlock(&sensors->gpu_lock);
 }
 EXPORT_SYMBOL_GPL(apple_pmp_gpu_publish);
@@ -355,11 +390,15 @@ bool apple_pmp_telemetry_supported(const struct device_node *np)
 }
 EXPORT_SYMBOL_GPL(apple_pmp_telemetry_supported);
 
-static bool apple_pmp_hwmon_supported(const struct device_node *np)
+static unsigned int apple_pmp_temp_record_count(const struct device_node *np)
 {
-	return apple_pmp_telemetry_supported(np) ||
-	       of_device_is_compatible(np, "apple,t8122-pmp-v2") ||
-	       of_device_is_compatible(np, "apple,t6030-pmp-v2");
+	if (apple_pmp_telemetry_supported(np) ||
+	    of_device_is_compatible(np, "apple,t8122-pmp-v2") ||
+	    of_device_is_compatible(np, "apple,t6030-pmp-v2"))
+		return PMP_TEMP_CHANNELS;
+	if (of_device_is_compatible(np, "apple,t8140-pmp-v2"))
+		return 5;
+	return 0;
 }
 
 static void apple_pmp_telemetry_teardown(struct apple_pmp_telemetry *sensors)
@@ -368,10 +407,7 @@ static void apple_pmp_telemetry_teardown(struct apple_pmp_telemetry *sensors)
 	struct device *hwmon;
 	bool need_sync_rcu = false;
 
-	spin_lock(&sensors->gpu_lock);
-	WRITE_ONCE(sensors->online, false);
-	apple_pmp_gpu_lease_publish(&sensors->gpu, 0, 8, 0);
-	spin_unlock(&sensors->gpu_lock);
+	apple_pmp_telemetry_invalidate_gpu(sensors);
 
 	mutex_lock(&apple_pmp_telemetry_lock);
 	thermal = sensors->thermal;
@@ -408,19 +444,31 @@ int apple_pmp_telemetry_register(struct device *dev, void __iomem *sram,
 	struct apple_pmp_telemetry *sensors;
 	struct platform_device *child;
 	struct device *hwmon;
+	unsigned int i, records;
+	size_t min_size;
 	int ret;
 
-	if (!apple_pmp_hwmon_supported(dev->of_node))
+	records = apple_pmp_temp_record_count(dev->of_node);
+	if (!records)
 		return 0;
-	if (size < apple_pmp_temp_records[PMP_TEMP_CHANNELS - 1].offset +
-			   PMP_TEMP_RECORD_SIZE)
+	min_size = records == PMP_TEMP_CHANNELS ?
+			   apple_pmp_temp_records[PMP_TEMP_CHANNELS - 1].offset +
+				   PMP_TEMP_RECORD_SIZE :
+			   PMP_TEMP_DATA_START_HDR + sizeof(u32);
+	if (size < min_size)
 		return -EINVAL;
 	sensors = devm_kzalloc(dev, sizeof(*sensors), GFP_KERNEL);
 	if (!sensors)
 		return -ENOMEM;
 	sensors->dev = dev;
 	sensors->size = size;
-	apple_pmp_temp_map_default(&sensors->temps);
+	sensors->temp_records = records;
+	if (records == PMP_TEMP_CHANNELS) {
+		apple_pmp_temp_map_default(&sensors->temps);
+	} else {
+		for (i = 0; i < PMP_TEMP_CHANNELS; i++)
+			sensors->temps.offset[i] = PMP_TEMP_OFFSET_NONE;
+	}
 	INIT_DELAYED_WORK(&sensors->locate, apple_pmp_temps_locate);
 	INIT_LIST_HEAD(&sensors->list);
 	spin_lock_init(&sensors->gpu_lock);
@@ -495,11 +543,7 @@ void apple_pmp_telemetry_stop(struct device *dev)
 
 	rcu_read_lock();
 	list_for_each_entry_rcu(sensors, &apple_pmp_telemetry_list, list)
-		if (sensors->dev == dev) {
-			spin_lock(&sensors->gpu_lock);
-			WRITE_ONCE(sensors->online, false);
-			apple_pmp_gpu_lease_publish(&sensors->gpu, 0, 8, 0);
-			spin_unlock(&sensors->gpu_lock);
-		}
+		if (sensors->dev == dev)
+			apple_pmp_telemetry_invalidate_gpu(sensors);
 	rcu_read_unlock();
 }

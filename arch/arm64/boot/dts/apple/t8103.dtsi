@@ -666,6 +666,7 @@
 			mboxes = <&dcp_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcp_dart 0 0x0 0x0 0x0 0xfc000000>;
+			apple,hdcp-channels = <4>;
 
 			reg-names = "coproc", "disp-0", "disp-1", "disp-2",
 				"disp-3", "disp-4";
@@ -1665,6 +1666,7 @@
 			mboxes = <&dcpext_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dcpext_dart 0 0x0 0x0 0x0 0xfc000000>;
+			apple,hdcp-channels = <5 6>;
 			phandle = <&dcpext>;
 
 			reg-names = "coproc", "disp-0", "disp-1", "disp-2",

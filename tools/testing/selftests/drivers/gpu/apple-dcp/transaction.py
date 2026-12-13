@@ -33,11 +33,12 @@ def controls(ROOT):
 
     # Replace the modeled DCP set/deactivate bodies with exact production bodies.
     dcp=(ROOT/'drivers/gpu/drm/apple/dcp.c').read_text()
+    effects = (ROOT / 'drivers/gpu/drm/apple/dcp-fabric-effects.h').read_text()
     actual=base.replace(block(base,'int main('),block(base,'int main(').replace('int main(','int __attribute__((unused)) prior_main(',1),1)
     actual=actual.replace('struct typec_mux_state { void *alt;', 'struct typec_altmode { unsigned svid; };\nstruct typec_mux_state { struct typec_altmode *alt;',1)
     actual=actual.replace('struct connector { bool connected; };','struct encoder { unsigned possible_crtcs; };\nstruct connector { bool connected,edid_live,edid_invalidation_pending; void *dcp; struct encoder *port_encoder; unsigned candidate_crtcs; int bl_sync_wq; };\n#define apple_connector connector\nstruct mux_control { int unused; };',1)
     actual=actual.replace('struct apple_dcp { int external_lock,external_error;', '''struct apple_dcp { int external_lock,external_error;
-     bool external_power_attempted,dptx_tunnel,tb_clock_ok,tb_clock_refused,fixed_route_selected;
+     bool typec_unplug_pending,external_power_attempted,dptx_tunnel,tb_clock_ok,tb_clock_refused,fixed_route_selected,clamshell;
      int tb_lock; unsigned typec_generation,dptx_dfp_port,dptx_phy,fixed_dptx_phy,fixed_mux_index,typec_reconnect_tries;
      void *tb_dpin_set_active,*tb_dpin_ctx,*phy,*fixed_phy;
      struct mux_control *xbar,*fixed_xbar;
@@ -85,8 +86,11 @@ def controls(ROOT):
     #define symbol_put(fn) ((void)0)
     struct typec_displayport_data { u32 status,conf; };
     static int gpiod_get_value_cansleep(void *p);
-    static int dcp_dpxbar_preselect(struct mux_control *m,int s) { (void)m;(void)s;return 0; }
-    static int dcp_dpxbar_tunnel_select_source(struct mux_control *m,int s) { (void)m;(void)s;return 0; }
+    static int preselect_error;
+    static int dcp_dpxbar_preselect(struct mux_control *m,int s) { (void)m;(void)s;return preselect_error; }
+    static int tunnel_source_resets;
+    static struct mux_control *tunnel_source_reset_mux;
+    static int dcp_dpxbar_tunnel_select_source(struct mux_control *m,int s) { if (s == -1) { tunnel_source_resets++; tunnel_source_reset_mux = m; } return 0; }
     static int __attribute__((unused)) apple_atc_dp_tunnel_rate(void *p,unsigned n,unsigned rate) { (void)p;(void)n;(void)rate;return 0; }
     static int xbar_error __attribute__((unused)),xbar_calls;
 static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar_calls++;return xbar_error; }
@@ -100,13 +104,18 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     static bool dcp_typec_keep_order(void) { return false; }
     static __attribute__((unused)) struct apple_dcp_typec_route *dcp_typec_lowest_free(struct apple_dcp_typec_port *p) { (void)p;return &route; }
     static struct apple_dcp_typec_route * __attribute__((unused)) dcp_typec_free_route(struct apple_dcp_typec_port *p) { (void)p;return &route; }
+    /* No panel pipe with a Type-C route among these: nothing is handed back or moved. */
+    static bool dcp_typec_port_handback(struct apple_dcp_typec_port *p) { (void)p;return false; }
+    static bool dcp_typec_clamshell_make_room(struct apple_dcp_typec_port *p) { (void)p;return false; }
+    static void iomfb_v14_7_typec_detach(struct apple_dcp *d) { (void)d; }
+    static void dcp_clamshell_changed(struct apple_dcp *d) { (void)d; }
     static int connect_calls;
     static int dcp_dptx_connect_oob(void *dev,unsigned n) { (void)dev;(void)n;connect_calls++;display.external_cable=true;display.dptxport[0].connected=true;display.typec_cable_connected=true;connector.connected=true;return 0; }
     static void dcp_retrain_oob(struct connector *c) { (void)c; }
     static bool dcp_typec_sink_relink(struct apple_dcp *d) { (void)d;return false; }
-    /* An M1/M2 crossbar is not the T8142 or T6041 layout, and an M1/M2 port has no fixed-CRTC connectors. */
-    static bool dcp_xbar_t8142(struct mux_control *m) { (void)m;return false; }
-    static bool dcp_xbar_t6041(struct mux_control *m) { (void)m;return false; }
+    /* An M1/M2 crossbar supports preselect, and an M1/M2 port has no fixed-CRTC connectors. */
+    static bool xbar_idle_unselected;
+    static bool dcp_dpxbar_idle_unselected(struct mux_control *m) { (void)m;return xbar_idle_unselected; }
     static bool dcp_typec_fixed_crtcs(void) { return false; }
     /* Deactivation retires queued DP IN events and drains their work. */
     static int tb_event_cancels;
@@ -121,7 +130,7 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
     #endif
     /* A connected sink's IRQ_HPD goes to the firmware's DPTX port; these scenarios only count it. */
     static int sink_irqs;
-    static void __attribute__((unused)) dcp_dptx_sink_irq(struct apple_dcp *d) { (void)d;sink_irqs++; }
+    static int __attribute__((unused)) dcp_dptx_sink_irq(struct apple_dcp *d) { (void)d;sink_irqs++;return 0; }
     static bool __attribute__((unused)) iomfb_v14_7_external_failed(struct apple_dcp *d) { (void)d;assert(!"T6030 external state");return false; }
     static void __attribute__((unused)) iomfb_m4_ext_idle_release(struct apple_dcp *d) { (void)d; }
     /* fw_compat is UNKNOWN here: never H17P, 14.7 or 26.6. */
@@ -145,10 +154,6 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
         'bool dcp_typec_ordered_dual_stream(void)\n{',
         'static bool dcp_hdmi_settle_enabled(struct apple_dcp *dcp)\n{',
         'static enum dcp_fabric_presence_state dcp_hdmi_presence(struct apple_dcp *dcp)\n{') if marker in dcp)
-    if 'bool dcp_typec_ordered_dual_stream(void)\n{' in dcp:
-        # These scenarios are an M1/M2 Type-C port, never the native T6030 or T6050 machine.
-        available='''static bool of_machine_is_compatible(const char *compat) { assert(!strcmp(compat,"apple,t6030")||!strcmp(compat,"apple,t6050"));return false; }
-    '''+available
     # Route-follow: the fixed output, or a failed T6030 external processor, keeps the route busy.
     available+=apple_function(ROOT,'dcp_typec_route_busy')
     # Hybrid-first policy: the real helper over the module parameter's and the
@@ -161,13 +166,14 @@ static int mux_control_deselect(struct mux_control *m) { (void)m;event('C');xbar
         available='''#define atomic_read(p) (*(p))
     #define spin_lock_irqsave(l,f) ((void)(l),(f)=0)
     #define spin_unlock_irqrestore(l,f) ((void)(l),(void)(f))
-    static int dcp_dual_stream_routes;
+    static int dcp_ordered_dual_stream_routes, dcp_pinned_dual_stream_routes;
     '''+available
     actual=actual.replace(block(actual,'static bool dcp_typec_route_available('), 'static bool dcp_typec_route_fixed_output_busy(struct apple_dcp_typec_route *r) { (void)r;return false; }\n'+available+block(dcp,'static bool dcp_typec_route_available('),1)
     actual=actual.replace(block(actual,'static int dcp_typec_route_deactivate('),block(dcp,dcp.rindex('static int dcp_typec_route_deactivate(')),1)
     pos=actual.index('static struct typec_mux_dev phy_provider')
     # route_set asks whether a tunnel holds any of the port's slots: the real helper.
     tunneled='#ifndef ARRAY_SIZE\n#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))\n#endif\n'+apple_function(ROOT,'dcp_typec_port_tunneled')
+    tunneled += block(dcp, 'static int dcp_typec_unplug(')
     route_apply=apple_function(ROOT,'dcp_typec_route_apply')
     if route_apply:
         # The ordinary SAFE fixture supplies a leaf for the T8142-only finish
@@ -241,6 +247,18 @@ static int late_finish_error(struct typec_mux_dev *m,struct typec_mux_state *s) 
       phy_provider.finish=NULL;
       assert(typec_mux_set(&mux,&safe)==0&&!port.owner&&!port.safe_pending&&xbar_calls==1);
      }
+     if(argv[1][0]=='t') {
+      struct mux_control tunnel_xbar={0};
+      preselect_error=-EOPNOTSUPP;xbar_idle_unselected=false;
+      route.active_xbar=&tunnel_xbar;route.tunnel=true;route.xbar_up=false;route.mux_index=1;
+      assert(dcp_typec_route_deactivate(&route)==-EOPNOTSUPP);
+      assert(route.deactivate_error==-EOPNOTSUPP&&route.selected&&route.tunnel&&tunnel_source_resets==0);
+      initial(&c);preselect_error=-EOPNOTSUPP;xbar_idle_unselected=true;
+      route.active_xbar=&tunnel_xbar;route.tunnel=true;route.xbar_up=false;route.mux_index=1;
+      assert(dcp_typec_route_deactivate(&route)==0);
+      assert(!route.deactivate_error&&!route.selected&&!route.tunnel&&!route.active_xbar&&tunnel_source_resets==1&&tunnel_source_reset_mux==&tunnel_xbar);
+      puts("PASS never-activated tunnel releases pipeline and resets T602X source selector when idle_unselected");
+     }
      return 0;
     }
     '''
@@ -252,23 +270,36 @@ static int late_finish_error(struct typec_mux_dev *m,struct typec_mux_state *s) 
     check('failed-safe-allows-new-dp-admission',actual,(('dp',),))
     check('altmode-safe-skips-quiescence',actual,(('altmode',),))
     check('connected-irq-hpd-to-firmware',actual,(('irq',),))
+    check('never-activated-tunnel-idle-unselected',actual,(('tunnel-idle',),))
 
     # Exact production dcp_dptx_sink_irq(): passed-through, reconnect fallback,
     # disconnect-error stop, and no-link/unavailable guards.
+    irq_ops = block(effects, 'struct dcp_fabric_sink_irq_ops {') + ';\n'
+    irq_ops += block(effects, 'static inline int dcp_fabric_run_sink_irq(')
+    irq_ops += block(effects, 'static inline bool dcp_fabric_drop_only(')
+    irq_ops += dcp[dcp.index('static int dcp_sink_irq_forward('):
+                   dcp.index('};', dcp.index('static const struct dcp_fabric_sink_irq_ops dcp_sink_irq_ops')) + 2]
     sink_irq_unit = r'''
     #include <assert.h>
     #include <errno.h>
     #include <stdbool.h>
     #include <stdio.h>
     #include <string.h>
+    #include <stdint.h>
+    typedef uint64_t u64;
+    typedef uint32_t u32;
+    #define guard(kind) (void)
+    #define scoped_guard(kind, lock) for (int once = ((void)(lock), 1); once; once = 0)
+    #define lockdep_assert_held(lock) ((void)(lock))
+    #define dev_warn(...) ((void)0)
     #define READ_ONCE(x) (x)
     #define dev_dbg(...) ((void)0)
     #define dev_info(...) ((void)0)
     struct device { int unused; };
-    struct platform_device { struct device dev; };
+    struct platform_device { struct device dev; struct apple_dcp *dcp; };
     struct apple_epic_service { int id; };
     struct apple_dptxport { struct apple_epic_service *service; bool available, connected; };
-    struct apple_dcp { struct device *dev; struct apple_dptxport dptxport[1]; };
+    struct apple_dcp { struct device *dev; int hpd_mutex; u64 typec_generation; bool typec_work_enabled; struct apple_dptxport dptxport[1]; };
     static struct platform_device pdev_inst;
     static struct platform_device *to_platform_device(struct device *d) { (void)d; return &pdev_inst; }
     static bool dptx_service_available(struct apple_dptxport *p) { return p->available; }
@@ -277,32 +308,40 @@ static int late_finish_error(struct typec_mux_dev *m,struct typec_mux_state *s) 
     static char seq[16];
     static void rec(char c) { size_t n = strlen(seq); if (n + 1 < sizeof(seq)) { seq[n] = c; seq[n + 1] = 0; } }
     static int dptxport_sink_irq(struct apple_epic_service *s) { (void)s; rec('I'); sink_irq_calls++; return sink_irq_error; }
-    static int dcp_dptx_disconnect_oob(struct platform_device *p, unsigned idx) { (void)p; assert(idx == 0); rec('D'); disconnect_calls++; return disconnect_error; }
-    static int dcp_dptx_connect_oob(struct platform_device *p, unsigned idx) { (void)p; assert(idx == 0); rec('C'); connect_calls++; return 0; }
-    ''' + block(dcp, 'void dcp_dptx_sink_irq(') + r'''
+    static int dcp_dptx_disconnect_oob(struct platform_device *p, unsigned idx)
+    { assert(idx == 0); p->dcp->typec_generation++; rec('D'); disconnect_calls++; return disconnect_error; }
+    static int __dcp_dptx_connect_oob(struct apple_dcp *d, u32 idx, const u64 *generation)
+    { assert(idx == 0 && *generation + 1 == d->typec_generation); rec('C'); connect_calls++; return 0; }
+static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return false; }
+    static void dcp_typec_attach_locked(struct apple_dcp *d) { d->typec_generation++; }
+    static void dcp_external_retry(struct apple_dcp *d, const char *why, int error, int delay)
+    { (void)d; (void)why; assert(error == disconnect_error && delay > 0); rec('R'); }
+    ''' + irq_ops + block(dcp, 'int dcp_dptx_sink_irq(') + r'''
     static void reset(void) { sink_irq_error = disconnect_error = 0; sink_irq_calls = disconnect_calls = connect_calls = 0; seq[0] = 0; }
     int main(void) {
      struct apple_epic_service svc = { .id = 1 };
      struct apple_dcp dcp = { .dev = &pdev_inst.dev, .dptxport = {{ .service = &svc, .available = true, .connected = true }} };
+     pdev_inst.dcp = &dcp;
+     dcp.typec_work_enabled = true;
      /* Passed to firmware: no reconnect. */
      reset();
-     dcp_dptx_sink_irq(&dcp);
+     assert(dcp_dptx_sink_irq(&dcp) == 0);
      assert(sink_irq_calls == 1 && disconnect_calls == 0 && connect_calls == 0 && !strcmp(seq, "I"));
      /* Firmware refuses/fails call: fall back to disconnect then connect. */
      reset(); sink_irq_error = -EOPNOTSUPP;
-     dcp_dptx_sink_irq(&dcp);
+     assert(dcp_dptx_sink_irq(&dcp) == 0);
      assert(sink_irq_calls == 1 && disconnect_calls == 1 && connect_calls == 1 && !strcmp(seq, "IDC"));
      /* Disconnect error stops before reconnect. */
      reset(); sink_irq_error = -EIO; disconnect_error = -ENODEV;
-     dcp_dptx_sink_irq(&dcp);
-     assert(sink_irq_calls == 1 && disconnect_calls == 1 && connect_calls == 0 && !strcmp(seq, "ID"));
+     assert(dcp_dptx_sink_irq(&dcp) == -ENODEV);
+     assert(sink_irq_calls == 1 && disconnect_calls == 1 && connect_calls == 0 && !strcmp(seq, "IDR"));
      /* Early guards: missing service, unavailable service, or disconnected link. */
      reset(); dcp.dptxport[0].service = NULL;
-     dcp_dptx_sink_irq(&dcp);
+     assert(dcp_dptx_sink_irq(&dcp) == 0);
      dcp.dptxport[0].service = &svc; dcp.dptxport[0].available = false;
-     dcp_dptx_sink_irq(&dcp);
+     assert(dcp_dptx_sink_irq(&dcp) == 0);
      dcp.dptxport[0].available = true; dcp.dptxport[0].connected = false;
-     dcp_dptx_sink_irq(&dcp);
+     assert(dcp_dptx_sink_irq(&dcp) == 0);
      assert(sink_irq_calls == 0 && disconnect_calls == 0 && connect_calls == 0 && seq[0] == 0);
      puts("PASS dcp_dptx_sink_irq passes IRQ_HPD to firmware and falls back to reconnect on error");
      return 0;

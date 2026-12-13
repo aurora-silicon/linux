@@ -44,6 +44,11 @@ pub(crate) const fn pairs_for_clusters(clusters: u32) -> u8 {
     if clusters >= 4 { MULTI_PAIRS } else { 1 }
 }
 
+/// Cluster assigned to an owner-local render pair.
+pub(crate) fn cluster_affinity(pair_index: u8, clusters: u32) -> u32 {
+    u32::from(pair_index) % clusters.max(1)
+}
+
 /// Per-pair render depth derived from parameter-buffer scene scratch capacity
 /// (`scratch_slots`) and the owner's render-pair count (`pairs_per_owner`).
 ///
@@ -62,10 +67,7 @@ pub(crate) const fn render_depth_for(scratch_slots: usize, pairs_per_owner: u8) 
 
 /// The counts for the probed board, set once at probe (one GPU per system).
 pub(crate) fn select_board(board: &crate::g17::fw::m5::initdata::Board) {
-    PAIRS.store(
-        if board.clusters >= 4 { MULTI_PAIRS } else { 1 },
-        Relaxed,
-    );
+    PAIRS.store(pairs_for_clusters(board.clusters), Relaxed);
     COMPUTE_CHANNELS.store(board.compute_channels(), Relaxed);
 }
 
@@ -303,4 +305,20 @@ mod tests {
         // Backwards timestamps still reset to zero.
         assert_eq!(heavy_run(4, 9_000, 1_000), 0);
     }
+
+    #[test]
+    fn render_pairs_get_owner_local_clusters() {
+        use crate::g17::fw::m5::initdata::{J714, J716C, J813};
+
+        for (board, expected) in [(&J813, [0, 0, 0, 0, 0]),
+                                  (&J714, [0, 1, 0, 1, 0]),
+                                  (&J716C, [0, 1, 2, 3, 0])] {
+            assert_eq!(
+                core::array::from_fn::<_, 5, _>(|i| cluster_affinity(i as u8, board.clusters)),
+                expected,
+            );
+        }
+        assert_eq!(cluster_affinity(1, 0), 0);
+    }
+
 }

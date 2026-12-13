@@ -210,6 +210,8 @@ struct hardware {
 
 struct apple_isp {
 	void *dcp;
+	bool capture_indicator_asserted, privacy_revoked;
+	bool face_detection;
 	struct isp_format fmt;
 	struct isp_channel *chan_bh;
 	const struct hardware *hw;
@@ -224,13 +226,19 @@ struct apple_isp {
 	struct vb2_queue vbq;
 	struct vb2_queue *active_vbq;
 	unsigned long state;
-	void *exposure_priority, *power_line_frequency;
+	unsigned int capture_notifications;
+	void *exposure_priority, *power_line_frequency, *face_detect;
 	bool ipc_failed;
 	int fw_state;
 	u64 buffer_tag;
 	unsigned long meta_returned;
 	unsigned int sequence;
 };
+
+static void apple_isp_capture_notify(struct apple_isp *isp)
+{
+	isp->capture_notifications++;
+}
 
 /* DRIVER STRUCTURES */
 static unsigned int sends, fail_at, sent_meta, sent_capmeta;
@@ -271,8 +279,24 @@ static int ipc_chan_send(struct apple_isp *isp, struct isp_channel *chan,
 	return err;
 }
 
+/*
+ * The capture privacy core is not under test here (KUnit covers it); the
+ * stream start must still hold an admission before the firmware starts.
+ */
+static int apple_isp_capture_admit(struct apple_isp *isp)
+{
+	isp->capture_indicator_asserted = true;
+	return 0;
+}
+
+static void apple_isp_capture_unadmit(struct apple_isp *isp)
+{
+	isp->capture_indicator_asserted = false;
+}
+
 static int apple_isp_start_camera(struct apple_isp *isp)
 {
+	CHECK(isp->capture_indicator_asserted);
 	CHECK(quiescent || !isp->ipc_error);
 	isp->ipc_error = 0;
 	quiescent = false;
@@ -305,6 +329,16 @@ static int isp_cmd_ch_stop(struct apple_isp *isp, int channel)
 	return isp->ipc_error;
 }
 
+static int isp_cmd_ch_face_detection_stop(struct apple_isp *isp, int channel)
+{
+	return 0;
+}
+
+static int isp_cmd_ch_face_detection_disable(struct apple_isp *isp, int channel)
+{
+	return 0;
+}
+
 static int isp_cmd_ch_buffer_return(struct apple_isp *isp, int channel)
 {
 	return return_hook ? return_hook(isp) : 0;
@@ -320,7 +354,7 @@ static bool apple_isp_camera_indicator(const struct apple_isp *isp)
 	return isp->dcp;
 }
 
-static int apple_isp_dcp_indicator_set(void *dcp, bool on)
+static int apple_isp_privacy_set(struct apple_isp *isp, bool on)
 {
 	return 0;
 }

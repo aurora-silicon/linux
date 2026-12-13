@@ -26,7 +26,10 @@ struct dcp_parse_ctx {
 	/* External H17P candidates require separate publication/lookup proof. */
 	bool automatic_1080p180_rgb8;
 	bool ambiguous_180hz;
-	/* Desktop 26.6 uses zero placeholders for an unreported VRR range. */
+	/*
+	 * The firmware reports an unreported VRR range of the internal panel
+	 * as zero placeholders (dcp_fw_vrr_live()).
+	 */
 	bool zero_vrr_range_fallback;
 	/* Desktop 26.6 internal panels take a deadline at every timing. */
 	bool internal_present_deadline;
@@ -45,6 +48,11 @@ struct dcp_parse_ctx {
 	 * The modeset delegates compression of DSC-required elements to DCP.
 	 */
 	bool pq_dsc;
+	/*
+	 * Safe DSC-required SDR timings may be chosen as the external default
+	 * mode (clocked DSC-capable external pipes; never unclocked engines).
+	 */
+	bool dsc_default;
 	/*
 	 * Size of the tiled display the sink reported (0 when untiled). Its
 	 * full-size timing needs DSC, which DCP runs itself, so that timing
@@ -179,6 +187,8 @@ struct dcp_display_mode {
 	bool firmware_preferred;
 	/* An SDR color element that is neither unsafe nor DSC only */
 	bool sdr_usable;
+	/* A safe SDR color element that requires DSC (not listed as unsafe) */
+	bool sdr_dsc_safe;
 	/*
 	 * An SDR color element the firmware lists as unsafe, but not DSC
 	 * only, outside the external SDR path

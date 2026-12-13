@@ -22,8 +22,6 @@ enum v27_phase { V27_LIVE, V27_PREPARED, V27_ARMED, V27_STOPPED, V27_FAILED };
  * - v27_a115: A489 before and A115 after each flags-form A484, as macOS.
  * - v27_ext_a442: an external processor's A442 on the out-of-band context
  *   right behind A489, as macOS.
- * - v27_ext_a500_again: no second A500 wake form after an external
- *   processor's A115 (macOS's dark wake only; a full wake has one A500).
  * - v27_ext_cycles: an external processor is stopped and restarted after
  *   each A500 (once, as macOS's full wake).
  * - v27_ext_rounds: an external processor's sessions closed and opened again
@@ -49,7 +47,6 @@ static const bool v27_soft_first = true;
 static const unsigned int v27_lit_delay_ms;
 static const bool v27_a115 = true;
 static const bool v27_ext_a442 = true;
-static const bool v27_ext_a500_again;
 static const bool v27_ext_cycles = true;
 static const bool v27_ext_rounds = true;
 static const bool v27_session_rounds = true;
@@ -140,6 +137,8 @@ struct dcp_v27_sleep {
 	/* A released display's return is reported on the console. */
 	struct delayed_work ext_watch;
 	bool ext_watch_ready, ext_torn;
+	/* The released display was the fixed HDMI output's: its watch reads that connector. */
+	bool ext_hdmi;
 	unsigned int ext_polls;
 	ktime_t ext_resumed;
 	/* The sleep step's calls, each with its result and time, for one line. */
@@ -500,8 +499,6 @@ static int dcp_v27_rtkit_cycle(struct apple_dcp *dcp, unsigned int pause_ms)
 static bool dcp_v27_sleep_selected(struct apple_dcp *dcp)
 {
 	return apple_sleep_v27_late() && dcp->v27_sleep_transport &&
-		(of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcp") ||
-		 of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext")) &&
 		dcp->hw.adopt_live_session && dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 		dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_DEFAULT;
 }
@@ -512,8 +509,7 @@ static bool dcp_v27_sleep_active(struct apple_dcp *dcp)
 }
 static bool dcp_v27_external(struct apple_dcp *dcp)
 {
-	/* dcp->external is a T6030 policy flag; a T6050 DCPEXT is known by its compatible. */
-	return of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext");
+	return dcp->hw.external_processor;
 }
 static void dcp_v27_sleep_invalidate(struct apple_dcp *dcp)
 {
@@ -575,6 +571,9 @@ static int dcp_v27_ext_release(struct apple_dcp *dcp)
 	 */
 	WRITE_ONCE(dcp->v27_hpd_low_ms, V27_EXT_WITHDRAW_MS);
 	ret = dcp_fabric_sleep_release(dcp, ms);
+	/* No USB-C route: the fixed HDMI output's display goes the same way. */
+	if (!ret)
+		ret = dcp_fabric_hdmi_sleep_release(dcp, ms);
 	WRITE_ONCE(dcp->v27_hpd_low_ms, 0);
 	if (ret)
 		dev_info(dcp->dev, "ext %u: unplug: display, audio and HPD off in %lld ms, DP PHY and crossbar off in %lld ms: %d\n",
@@ -587,6 +586,8 @@ static int dcp_v27_ext_release(struct apple_dcp *dcp)
 	if (!ret)
 		return 0;
 	WRITE_ONCE(dcp->sleep_v27_torn, true);
+	if (!con && READ_ONCE(dcp->sleep_v27_hdmi))
+		con = dcp->fixed_connector;
 	/* The mode is the saved state's: the console's, when the suspend switched to it. */
 	dev_info(dcp->dev, "ext %u: sink torn down for the sleep (connector %s, saved mode %s)\n",
 		 dcp_v27_ext_nr(dcp), con ? con->base.name : "none", mode);
@@ -758,22 +759,21 @@ static int dcp_v27_ext_wake_calls(struct dcp_v27_sleep *s, enum dcp_v27_ext_wake
 	bool strict = mode != DCP_V27_EXT_WAKE_SYSTEM;
 	/* A442 only on a processor that had a display, as macOS: not on an idle one. */
 	bool a442 = v27_a115 && v27_ext_a442 && s->ext_torn;
-	int ret, a500, a489 = 0, a115 = 0, again = 0;
-	int round_err[2] = {};
-	unsigned long round[2] = {};
+	int ret, a500, a489 = 0, a115 = 0;
+	int round_err = 0;
+	unsigned long round = 0;
 
 	/*
-	 * macOS, every external processor, idle or not: sessions open, A500, sessions closed and
-	 * open again, A489 and (out of band) A442, the flagged A484, A115, later A500 again,
-	 * sessions closed, and open again for the plug. The second A500, and the pauses, are
-	 * macOS's dark wake: a full wake restarts the processor once, after the first A500.
+	 * macOS full wake on an external processor: sessions open, A500,
+	 * sessions closed and open again (restarting the processor once),
+	 * A489 and (out of band) A442, the flagged A484, and A115.
 	 */
 	a500 = iomfb_v27_sleep_rpc(dcp, true, true);
 	if (strict && a500)
 		return a500;
-	round[0] = dcp_v27_ext_round(dcp, mode, &round_err[0]);
-	if (s->cycle_failed || (strict && (round_err[0] || round[0])))
-		return round_err[0] ?: -EIO;
+	round = dcp_v27_ext_round(dcp, mode, &round_err);
+	if (s->cycle_failed || (strict && (round_err || round)))
+		return round_err ?: -EIO;
 	/* A489 before and A115 after the flagged power call, as on every external processor. */
 	if (a442)
 		a489 = iomfb_v27_sleep_call_a442(dcp, "A489", 4, V27_EXT_A442_KEY);
@@ -782,18 +782,9 @@ static int dcp_v27_ext_wake_calls(struct dcp_v27_sleep *s, enum dcp_v27_ext_wake
 	ret = iomfb_v27_sleep_rpc(dcp, false, true);
 	if (!ret && v27_a115)
 		a115 = iomfb_v27_sleep_a115(dcp, true);
-	if (!ret && (!strict || (!a489 && !a115)) && v27_ext_a500_again) {
-		again = iomfb_v27_sleep_rpc(dcp, true, true);
-		if (strict && again)
-			return again;
-		round[1] = dcp_v27_ext_round(dcp, mode, &round_err[1]);
-		if (s->cycle_failed || (strict && (round_err[1] || round[1])))
-			return round_err[1] ?: -EIO;
-	}
 	WRITE_ONCE(dcp->pipe_enabled_h17p, s->ext_pipe);
-	dev_dbg(dcp->dev, "ext %u: wake calls: A500 %d, sessions left closed %#lx, A489 %d, A442 %s, A484 %d, A115 %d, A500 %d, sessions left closed %#lx\n",
-		dcp_v27_ext_nr(dcp), a500, round[0], a489, a442 ? "sent" : "none", ret, a115,
-		again, round[1]);
+	dev_dbg(dcp->dev, "ext %u: wake calls: A500 %d, sessions left closed %#lx, A489 %d, A442 %s, A484 %d, A115 %d\n",
+		dcp_v27_ext_nr(dcp), a500, round, a489, a442 ? "sent" : "none", ret, a115);
 	/* Answered with an error: nothing is outstanding, the processor is as before the call. */
 	if (!strict && ret == -EREMOTEIO) {
 		dev_warn(dcp->dev, "ext %u: the wake's power call was refused\n",
@@ -807,11 +798,9 @@ static int dcp_v27_ext_wake_calls(struct dcp_v27_sleep *s, enum dcp_v27_ext_wake
 			ret = a489;
 		if (!ret && a115)
 			ret = a115;
-		if (!ret && again)
-			ret = again;
-		if (!ret && (round_err[0] || round_err[1]))
-			ret = round_err[0] ?: round_err[1];
-		if (!ret && (round[0] || round[1]))
+		if (!ret && round_err)
+			ret = round_err;
+		if (!ret && round)
 			ret = -EIO;
 		if (!ret && !dcp_v27_rtkit_live(dcp))
 			ret = -EUCLEAN;
@@ -853,7 +842,8 @@ static void dcp_v27_ext_watch(struct work_struct *work)
 	struct dcp_v27_sleep *s = container_of(to_delayed_work(work), struct dcp_v27_sleep,
 					       ext_watch);
 	struct apple_dcp *dcp = s->dcp;
-	struct apple_connector *con = READ_ONCE(dcp->typec_connector);
+	struct apple_connector *con = s->ext_hdmi ? dcp->fixed_connector :
+				      READ_ONCE(dcp->typec_connector);
 	bool connected = con && READ_ONCE(con->connected);
 	char mode[24] = "";
 
@@ -881,13 +871,32 @@ static void dcp_v27_ext_watch(struct work_struct *work)
 		 dcp_v27_ext_nr(dcp), V27_EXT_WATCH_POLLS, con ? con->base.name : "none",
 		 connected ? "connected, no mode set" : "not connected",
 		 s->phase == V27_FAILED ? "; the processor is down, its sleep step failed" : "");
-	if (!connected && s->phase == V27_LIVE)
+	/* A missing HDMI display is the HPD's to report: there is no USB-C port to give up. */
+	if (!connected && s->phase == V27_LIVE && !s->ext_hdmi)
 		dcp_v27_ext_withdraw(dcp);
 }
 
 static void dcp_v27_ext_watch_cancel(void *data)
 {
 	cancel_delayed_work_sync(data);
+}
+
+/*
+ * The fixed HDMI output's display, released for the sleep (dcp_fabric_hdmi_sleep_release()):
+ * its HPD is still high, so no edge brings it back. Set the output up again and connect it
+ * from the HPD's level, as after a 13.5 restart; one unplugged during the sleep is reported
+ * gone instead. A processor that stays down connects nothing. Returns whether there was one.
+ */
+static bool dcp_v27_hdmi_replug(struct apple_dcp *dcp, bool down)
+{
+	if (!READ_ONCE(dcp->sleep_v27_hdmi))
+		return false;
+	WRITE_ONCE(dcp->sleep_v27_hdmi, false);
+	if (down)
+		return true;
+	dcp_fabric_hdmi_reinit(dcp, "after its release for the sleep");
+	dcp_fixed_hdmi_reconnect(dcp, false);
+	return true;
 }
 
 /*
@@ -898,6 +907,7 @@ static void dcp_v27_ext_watch_cancel(void *data)
 static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 {
 	struct dcp_v27_sleep *s = dcp->sleep_v27;
+	bool hdmi;
 
 	if (!dcp_v27_external(dcp))
 		return;
@@ -910,6 +920,9 @@ static void dcp_v27_ext_replug(struct apple_dcp *dcp, bool wake)
 	if (s && wake)
 		s->ext_dark_owed = false;
 	dcp_fabric_sleep_done(dcp);
+	hdmi = dcp_v27_hdmi_replug(dcp, s && s->phase == V27_FAILED);
+	if (s)
+		s->ext_hdmi = hdmi;
 	if (!s || !(wake ? s->ext_wake : s->ext_torn))
 		return;
 	if (wake)
@@ -1156,6 +1169,28 @@ static void dcp_v27_ext_wq_destroy(void *data)
 	destroy_workqueue(data);
 }
 
+/*
+ * The whole endpoint set, checked before the first endpoint is started: each one exists, and
+ * one the sleep does not track runs no ring yet (starting it again makes the firmware assert).
+ * A refusal here leaves every endpoint as it was, with nothing sent.
+ */
+static int dcp_v27_sleep_endpoints_check(struct apple_dcp *dcp)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(v27_sleep_endpoints); i++) {
+		u8 id = v27_sleep_endpoints[i];
+
+		if (!apple_rtkit_has_endpoint(dcp->rtk, id))
+			return -ENODEV;
+		if (READ_ONCE(dcp->sleep_v27_ep[id - 0x20]))
+			continue;
+		if (!IS_ERR_OR_NULL(dcp_afkep(dcp, id)))
+			return -EPROTO;
+	}
+	return 0;
+}
+
 /* Do not replace a running endpoint or call afk_shutdown: both keep their
  * rings, service references and outstanding callback lifetimes across sleep.
  * New auxiliary endpoints get only the actual ring start and code4/5 handshake;
@@ -1168,14 +1203,15 @@ static int dcp_v27_sleep_endpoints_open(struct apple_dcp *dcp)
 	struct apple_dcp_afkep *ep;
 	int i, ret, check;
 
+	ret = dcp_v27_sleep_endpoints_check(dcp);
+	if (ret)
+		return ret;
 	for (i = 0; i < ARRAY_SIZE(v27_sleep_endpoints); i++) {
 		u8 id = v27_sleep_endpoints[i];
 		bool ext = s && dcp_v27_external(dcp) && t6050_ext_services;
 		bool served = ext && (id == 0x29 || id == 0x2a);
 		const struct apple_epic_service_ops *ops = no_services;
 
-		if (!apple_rtkit_has_endpoint(dcp->rtk, id))
-			return -ENODEV;
 		ep = READ_ONCE(dcp->sleep_v27_ep[id - 0x20]);
 		if (ep)
 			continue;
@@ -1748,7 +1784,8 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 	if (dcp_v27_external(dcp) && READ_ONCE(dcp->active_typec_route))
 		return dcp_v27_refuse(dcp, "a display route still active");
 	if (dcp_v27_external(dcp) && (READ_ONCE(dcp->typec_cable_connected) ||
-	    (dcp->hdmi_hpd && gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)))
+	    (dcp->hdmi_hpd && !READ_ONCE(dcp->sleep_v27_hdmi) &&
+	     gpiod_get_value_cansleep(dcp->hdmi_hpd) > 0)))
 		return dcp_v27_refuse(dcp, "a cable still connected");
 	if (dcp_v27_external(dcp) && dcp->crtc) {
 		/* The saved copy is the duplicated state's new state; its old
@@ -1795,6 +1832,7 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 		dcp_s2r_put_darts(dcp);
 		return -ENODEV;
 	}
+	iomfb_edr_wind_down_v27(dcp);
 	dcp_v27_sleep_unpublish(dcp);
 	ret = dcp_v27_step(s, "settle", dcp_v27_sleep_settle(dcp));
 	if (ret)
@@ -2638,6 +2676,7 @@ static void dcp_v27_dpms_off_locked(struct apple_dcp *dcp)
 	    READ_ONCE(dcp->crashed))
 		return;
 
+	iomfb_edr_wind_down_v27(dcp);
 	iomfb_pause_presentation(dcp, true);
 	ret = iomfb_queue_settle(dcp, msecs_to_jiffies(500));
 	if (ret) {
@@ -2654,6 +2693,7 @@ static void dcp_v27_dpms_off_locked(struct apple_dcp *dcp)
 		 * so the next enable or PM handoff reconciles via A484(1).
 		 */
 		dev_warn(dcp->dev, "V27 DPMS off: plain A484(0) timed out; deferring recovery to wake\n");
+		iomfb_edr_poweroff_v27(dcp);
 		WRITE_ONCE(dcp->v27_dpms_soft_off, true);
 		WRITE_ONCE(dcp->v27_dpms_uncertain, true);
 		return;
@@ -4019,6 +4059,7 @@ static int dcp_v27_early_suspend(struct apple_dcp *dcp)
 	dcp_v27_early_inventory(dcp);
 
 	dcp_drain_for_sleep(dcp);
+	iomfb_edr_wind_down_v27(dcp);
 	dcp_v27_early_close(dcp, e);
 	ret = dcp_v27_early_step(e, "settle", iomfb_queue_settle(dcp, msecs_to_jiffies(500)));
 	if (ret)

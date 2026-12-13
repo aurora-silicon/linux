@@ -259,6 +259,12 @@ struct dockchannel_hid {
 	void *ring;
 	dma_addr_t ring_dma;
 	u32 ring_read;
+	/*
+	 * Set by a restore from disk: until a ring frame has been read, the
+	 * firmware may carry on from the ring position of the boot kernel's
+	 * session instead of the image's.
+	 */
+	bool ring_resync;
 	bool id_ready;
 	struct dchid_stm_id device_id;
 	char serial[64];
@@ -2042,9 +2048,37 @@ static int dchid_drain_ring_buf(struct dockchannel_hid *dchid, void *ring,
 		/* All frame reads must complete before the producer can reuse it. */
 		mb();
 		WRITE_ONCE(indices[1], consumer);
+		WRITE_ONCE(dchid->ring_resync, false);
 		cond_resched();
 	}
 	return 0;
+}
+
+/*
+ * The boot kernel of a resume from disk hands the running firmware to the
+ * image, but the ring indices in memory are the image's, while the firmware
+ * goes on writing from where the boot kernel's session left off. The first
+ * ring that does not add up after a restore is therefore skipped: everything
+ * up to the producer the firmware published last is dropped, and receiving
+ * goes on from there.
+ */
+static bool dchid_ring_resync(struct dockchannel_hid *dchid)
+{
+	const u32 capacity = dchid->ring_size - DCHID_RING_HEADER_SIZE;
+	u32 *indices = dchid->ring;
+	u32 producer = READ_ONCE(indices[0]);
+
+	if (!READ_ONCE(dchid->ring_resync) || producer >= capacity ||
+	    !IS_ALIGNED(producer, 4))
+		return false;
+	dev_dbg(dchid->dev, "receive ring resynchronised after a restore (consumer %#x read %#x producer %#x)\n",
+		READ_ONCE(indices[1]), dchid->ring_read, producer);
+	WRITE_ONCE(dchid->ring_resync, false);
+	dchid->ring_read = producer;
+	/* As in dchid_drain_ring(): order the reads before handing space back. */
+	mb();
+	WRITE_ONCE(indices[1], producer);
+	return true;
 }
 
 static int dchid_drain_ring(struct dockchannel_hid *dchid)
@@ -2270,8 +2304,16 @@ static void dchid_handle_packet(void *cookie, size_t avail)
 	if (READ_ONCE(dchid->stopping))
 		return;
 
+	if (pm_hibernate_is_restored() && avail < sizeof(hdr)) {
+		dev_dbg(dchid->dev, "short receive wake (%zu bytes) after restore; re-arming\n",
+			avail);
+		goto done;
+	}
+
 	if (dockchannel_recv(dchid->dc, &hdr, sizeof(hdr)) != sizeof(hdr)) {
 		dev_err(dchid->dev, "Read failed (header)\n");
+		if (pm_hibernate_is_restored())
+			goto done;
 		return;
 	}
 	if (hdr.hdr_len != sizeof(hdr)) {
@@ -2285,6 +2327,8 @@ static void dchid_handle_packet(void *cookie, size_t avail)
 
 	if (dchid_dispatch(dchid, &hdr, dchid->pkt_buf, true)) {
 		ret = dchid_drain_ring(dchid);
+		if (ret < 0 && dchid_ring_resync(dchid))
+			ret = dchid_drain_ring(dchid);
 		if (ret < 0)
 			dev_err(dchid->dev, "Receive ring failed: %d\n", ret);
 	}
@@ -2699,8 +2743,24 @@ static int dockchannel_hid_resume(struct device *dev)
 	return ret;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(dockchannel_hid_pm_ops, dockchannel_hid_suspend,
-				dockchannel_hid_resume);
+/* After a restore from disk, also resynchronise the receive ring. */
+static int dockchannel_hid_restore(struct device *dev)
+{
+	struct dockchannel_hid *dchid = dev_get_drvdata(dev);
+
+	if (dchid->use_rx_ring)
+		WRITE_ONCE(dchid->ring_resync, true);
+	return dockchannel_hid_resume(dev);
+}
+
+static const struct dev_pm_ops dockchannel_hid_pm_ops = {
+	.suspend = pm_sleep_ptr(dockchannel_hid_suspend),
+	.resume = pm_sleep_ptr(dockchannel_hid_resume),
+	.freeze = pm_sleep_ptr(dockchannel_hid_suspend),
+	.thaw = pm_sleep_ptr(dockchannel_hid_resume),
+	.poweroff = pm_sleep_ptr(dockchannel_hid_suspend),
+	.restore = pm_sleep_ptr(dockchannel_hid_restore),
+};
 
 static const struct of_device_id dockchannel_hid_of_match[] = {
 	{ .compatible = "apple,dockchannel-hid" },

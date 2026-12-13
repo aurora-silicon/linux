@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * Apple MacBook Neo
+ * Apple MacBook Neo (A18 Pro, 2026)
  *
  * target-type: J700
  *
@@ -14,7 +14,7 @@
 
 / {
 	compatible = "apple,j700", "apple,t8140", "apple,arm-platform";
-	model = "Apple MacBook Neo";
+	model = "Apple MacBook Neo (A18 Pro, 2026)";
 	chassis-type = "laptop";
 
 	aliases {
@@ -624,6 +624,7 @@
 	 * stays hidden under an opaque primary such as GNOME's.
 	 */
 	apple,camera-indicator-surface = <1>;
+	apple,panel-camera-above-active-area;
 
 	/* 2408x1506 at 219 ppi; 525 nits peak from the backlight node */
 	panel: panel {
@@ -696,6 +697,8 @@
 	apple,platform-id = <0x70>;
 	apple,temporal-filter = <1>;
 	apple,camera-indicator = <&dcp>;
+	/* ADT isp function-ane_ep_control/data_param_set/get */
+	apple,ane = <&ane>;
 };
 
 &aop_dart {
@@ -722,6 +725,9 @@
 	apple,chassis-name = "J700";
 	apple,machine-kind = "MacBook Neo";
 	mic-supply = <&mic_array_supply>;
+	/* Neither microphone reaches userspace before the panel shows its indicator. */
+	apple,lpai-indicator = <&dcp>;
+	apple,hpai-indicator = <&dcp>;
 };
 
 &admac_leap_ns {
@@ -2111,11 +2117,11 @@
  * boot. The NAND temperature is described above as Storage (NAND).
  */
 &smc_hwmon {
-	/delete-node/ power-PMVR;
-	/delete-node/ power-PHPC;
-	/delete-node/ temperature-TH0x;
-	/delete-node/ temperature-TCHP;
-	/delete-node/ temperature-TW0P;
+	/delete-node/ power-pmvr;
+	/delete-node/ power-phpc;
+	/delete-node/ temperature-th0x;
+	/delete-node/ temperature-tchp;
+	/delete-node/ temperature-tw0p;
 };
 
 &pcie0 {

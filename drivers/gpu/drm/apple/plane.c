@@ -10,7 +10,6 @@
 
 #include "dcp.h"
 #include "dcp-internal.h"
-#include "dcp-indicator.h"
 #include "iomfb_internal.h"
 
 #include "iomfb_plane.h"
@@ -378,18 +377,30 @@ static int apple_plane_get_fb_layout(struct drm_framebuffer *fb,
 }
 
 static bool apple_plane_is_scaled(const struct apple_dcp *target,
-				  const struct drm_crtc_state *crtc_state)
+				  const struct drm_crtc_state *crtc_state,
+				  bool underscan)
 {
 	const struct drm_display_mode *phys = dcp_crtc_phys_mode(crtc_state);
 
 	return target && dcp_scaling_supported(target) &&
 	       phys->hdisplay && phys->vdisplay &&
-	       (crtc_state->mode.hdisplay != phys->hdisplay ||
+	       (underscan ||
+		crtc_state->mode.hdisplay != phys->hdisplay ||
 		crtc_state->mode.vdisplay != phys->vdisplay);
 }
 
+static int apple_plane_map_scaled(const struct drm_plane_state *state,
+				  const struct drm_crtc_state *crtc_state,
+				  const struct dcp_scale_viewport *vp,
+				  struct dcp_rect *dst)
+{
+	return dcp_scale_map_dst_rect(vp, crtc_state->mode.hdisplay,
+				      crtc_state->mode.vdisplay,
+				      state->dst.x1, state->dst.y1,
+				      state->dst.x2, state->dst.y2, dst);
+}
+
 static int apple_plane_check_scaled(struct apple_dcp *target,
-				    struct drm_plane *plane,
 				    struct drm_plane_state *new_plane_state,
 				    const struct drm_crtc_state *crtc_state,
 				    struct drm_atomic_commit *commit)
@@ -398,7 +409,11 @@ static int apple_plane_check_scaled(struct apple_dcp *target,
 	const struct drm_display_mode *phys = dcp_crtc_phys_mode(crtc_state);
 	struct dcp_scale_limits lim = dcp_scale_limits_for_mode(target, phys);
 	struct drm_rect src;
-	struct dcp_rect src_rect, phys_dst;
+	unsigned int scaling_mode =
+		dcp_commit_scaling_mode(target, new_plane_state->crtc, commit);
+	struct dcp_scale_viewport vp;
+	struct dcp_rect src_rect, phys_dst, full_dst;
+	u32 hborder, vborder;
 	int ret;
 
 	drm_rect_fp_to_int(&src, &new_plane_state->src);
@@ -413,46 +428,46 @@ static int apple_plane_check_scaled(struct apple_dcp *target,
 		.h = drm_rect_height(&src),
 	};
 
-	if (to_apple_plane(plane)->indicator) {
-		u32 margin = DCP_INDICATOR_MARGIN;
-		u32 x = phys->hdisplay > src_rect.w + margin ?
-			phys->hdisplay - src_rect.w - margin : 0;
-		u32 y = phys->vdisplay > src_rect.h + margin ?
-			margin : 0;
+	ret = dcp_scale_compute_viewport(crtc_state->mode.hdisplay,
+					 crtc_state->mode.vdisplay,
+					 phys->hdisplay, phys->vdisplay,
+					 scaling_mode, &vp);
+	if (ret)
+		return ret;
 
-		phys_dst = (struct dcp_rect){
-			.x = x,
-			.y = y,
-			.w = src_rect.w,
-			.h = src_rect.h,
-		};
-	} else {
-		unsigned int scaling_mode =
-			dcp_commit_scaling_mode(target, new_plane_state->crtc, commit);
-		struct dcp_scale_viewport vp;
-
-		ret = dcp_scale_compute_viewport(crtc_state->mode.hdisplay,
-						 crtc_state->mode.vdisplay,
-						 phys->hdisplay, phys->vdisplay,
-						 scaling_mode, &vp);
-		if (ret)
-			return ret;
-
-		ret = dcp_scale_map_dst_rect(&vp, crtc_state->mode.hdisplay,
-					     crtc_state->mode.vdisplay,
-					     new_plane_state->dst.x1,
-					     new_plane_state->dst.y1,
-					     new_plane_state->dst.x2,
-					     new_plane_state->dst.y2,
-					     &phys_dst);
-		if (ret)
-			return ret;
-	}
+	ret = apple_plane_map_scaled(new_plane_state, crtc_state, &vp, &phys_dst);
+	if (ret)
+		return ret;
 
 	ret = dcp_scale_validate_hw_rect(&src_rect, &phys_dst,
 					 phys->hdisplay, phys->vdisplay, &lim);
 	if (ret)
 		return ret;
+
+	/* A plane that fits without underscan is then fitted inside the borders. */
+	if (apple_commit_underscan(target, new_plane_state->crtc, commit,
+				   &hborder, &vborder)) {
+		hborder = dcp_scale_underscan_border(phys->hdisplay, hborder);
+		hborder = dcp_scale_limit_border(crtc_state->mode.hdisplay, vp.w,
+						 phys->hdisplay, hborder);
+		vborder = dcp_scale_underscan_border(phys->vdisplay, vborder);
+		vborder = dcp_scale_limit_border(crtc_state->mode.vdisplay, vp.h,
+						 phys->vdisplay, vborder);
+		ret = dcp_scale_inset_viewport(&vp, phys->hdisplay, phys->vdisplay,
+					       hborder, vborder);
+		if (ret)
+			return ret;
+		full_dst = phys_dst;
+		ret = apple_plane_map_scaled(new_plane_state, crtc_state, &vp, &phys_dst);
+		if (ret)
+			return ret;
+		dcp_scale_keep_min_dst(&phys_dst, &src_rect, &full_dst,
+				       phys->hdisplay, phys->vdisplay);
+		ret = dcp_scale_validate_hw_rect(&src_rect, &phys_dst,
+						 phys->hdisplay, phys->vdisplay, &lim);
+		if (ret)
+			return ret;
+	}
 
 	apple_state->scaled_dst = phys_dst;
 	apple_state->has_scaled_dst = true;
@@ -475,40 +490,6 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 
 	new_plane_state = drm_atomic_get_new_plane_state(commit, plane);
 	to_apple_plane_state(new_plane_state)->has_scaled_dst = false;
-
-	if (to_apple_plane(plane)->indicator) {
-		struct drm_plane_state *old = drm_atomic_get_old_plane_state(commit, plane);
-		struct drm_crtc_state *old_crtc_new = old->crtc ?
-			drm_atomic_get_new_crtc_state(commit, old->crtc) : NULL;
-
-		switch (dcp_ind_plane_check(old, new_plane_state, old_crtc_new,
-					    commit == READ_ONCE(to_apple_plane(plane)->indicator_commit),
-					    &dcp_indicator_fb_funcs)) {
-		case DCP_IND_PLANE_REJECT:
-			return -EINVAL;
-		case DCP_IND_PLANE_RESTORE: {
-			int ret = drm_atomic_set_crtc_for_plane(new_plane_state, old->crtc);
-
-			if (ret)
-				return ret;
-			drm_atomic_set_fb_for_plane(new_plane_state, old->fb);
-			new_plane_state->crtc_x = old->crtc_x;
-			new_plane_state->crtc_y = old->crtc_y;
-			new_plane_state->crtc_w = old->crtc_w;
-			new_plane_state->crtc_h = old->crtc_h;
-			new_plane_state->src_x = old->src_x;
-			new_plane_state->src_y = old->src_y;
-			new_plane_state->src_w = old->src_w;
-			new_plane_state->src_h = old->src_h;
-			new_plane_state->alpha = old->alpha;
-			new_plane_state->pixel_blend_mode = old->pixel_blend_mode;
-			new_plane_state->rotation = old->rotation;
-			break;
-		}
-		case DCP_IND_PLANE_PASS:
-			break;
-		}
-	}
 
 	if (!new_plane_state->crtc)
 		return 0;
@@ -536,16 +517,9 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 	     fb->width != crtc_state->mode.hdisplay || fb->height != crtc_state->mode.vdisplay))
 		return -EINVAL;
 
-	scaled = apple_plane_is_scaled(target, crtc_state);
-
-	if (to_apple_plane(plane)->indicator && fb &&
-	    crtc_state->mode.hdisplay > 0) {
-		int target_x = crtc_state->mode.hdisplay -
-			       (int)new_plane_state->crtc_w -
-			       DCP_INDICATOR_MARGIN;
-
-		new_plane_state->crtc_x = target_x > 0 ? target_x : 0;
-	}
+	scaled = apple_plane_is_scaled(target, crtc_state,
+				       apple_commit_underscan(target, new_plane_state->crtc,
+							      commit, NULL, NULL));
 
 	/*
 	 * DCP limits downscaling to 2x and upscaling to 4x. Attempting to
@@ -576,7 +550,7 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 		return 0;
 
 	if (scaled)
-		return apple_plane_check_scaled(target, plane, new_plane_state,
+		return apple_plane_check_scaled(target, new_plane_state,
 						crtc_state, commit);
 
 	/*
@@ -734,34 +708,26 @@ static enum dcp_colorspace get_colorspace(bool is_yuv,
 	}
 }
 
-static void apple_plane_atomic_update(struct drm_plane *plane,
-				      struct drm_atomic_commit *commit)
+/*
+ * Describe @fb as a DCP surface. Planes and the kernel's own indicator surface
+ * (dcp-indicator.c) both go through this, so DCP is told about a buffer the
+ * same way whoever filled the swap slot.
+ */
+int apple_surface_describe(struct drm_framebuffer *fb, bool premultiplied,
+			   enum drm_color_encoding encoding, enum drm_color_range range,
+			   u32 surface_id, bool element_geometry,
+			   struct dcp_surface *surf, u64 *iova)
 {
-	struct drm_plane_state *base = drm_atomic_get_new_plane_state(commit, plane);
-	struct apple_plane_state *new_state;
-	struct drm_gem_dma_object *obj;
-	struct apple_plane_layout layouts[DCP_SURF_MAX_PLANES];
-	u32 buf_size;
-	bool is_premultiplied = false;
-
-	if (!base)
-		return;
-
-	new_state = to_apple_plane_state(base);
-
-	if (!base->fb) {
-		memset(&new_state->surf, 0, sizeof(new_state->surf));
-		return;
-	}
-
-	struct drm_framebuffer *fb = base->fb;
 	const struct drm_format_info *fmt = fb->format;
-	bool element_geometry = apple_plane_element_geometry(base->crtc);
+	struct apple_plane_layout layouts[DCP_SURF_MAX_PLANES];
+	struct drm_gem_dma_object *obj;
+	bool is_premultiplied = premultiplied;
+	u32 buf_size;
+	int ret;
 
-	if (WARN_ON_ONCE(apple_plane_get_fb_layout(fb, element_geometry, layouts, &buf_size))) {
-		memset(&new_state->surf, 0, sizeof(new_state->surf));
-		return;
-	}
+	ret = apple_plane_get_fb_layout(fb, element_geometry, layouts, &buf_size);
+	if (ret)
+		return ret;
 
 	/*
 	 * DCP doesn't support XBGR8 / XRGB8 / XRGB2101010 natively. Blending as
@@ -770,26 +736,20 @@ static void apple_plane_atomic_update(struct drm_plane *plane,
 	 */
 	if (fmt->format == DRM_FORMAT_XRGB8888 ||
 	    fmt->format == DRM_FORMAT_XBGR8888 ||
-	    fmt->format == DRM_FORMAT_XRGB2101010 ||
-	    base->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI)
+	    fmt->format == DRM_FORMAT_XRGB2101010)
 		is_premultiplied = true;
 
-	new_state->src_rect = drm_to_dcp_rect_fp(&base->src);
-	new_state->dst_rect = new_state->has_scaled_dst ?
-			      new_state->scaled_dst :
-			      drm_to_dcp_rect(&base->dst);
-
-	new_state->surf = (struct dcp_surface){
+	*surf = (struct dcp_surface){
 		.is_premultiplied = is_premultiplied,
 		.plane_cnt = fb->format->num_planes,
 		.plane_cnt2 = fb->format->num_planes,
-		.format = drm_format_to_dcp(fmt->format, base->color_range),
-		.xfer_func = get_xfer_func(fmt->is_yuv, base->color_encoding),
-		.colorspace = get_colorspace(fmt->is_yuv, base->color_encoding),
+		.format = drm_format_to_dcp(fmt->format, range),
+		.xfer_func = get_xfer_func(fmt->is_yuv, encoding),
+		.colorspace = get_colorspace(fmt->is_yuv, encoding),
 		.stride = apple_plane_dcp_stride(fb, layouts),
 		.width = fb->width,
 		.height = fb->height,
-		.surface_id = plane->base.id,
+		.surface_id = surface_id,
 		.buf_size = buf_size,
 
 		/* Only used for compressed or multiplanar surfaces before firmware 27 */
@@ -808,16 +768,14 @@ static void apple_plane_atomic_update(struct drm_plane *plane,
 		 * element, 4 bytes per 3x1 pixels; its dense tiles are
 		 * described by the plane and compression info.
 		 */
-		new_state->surf.pix_size = fmt->char_per_block[0];
-		new_state->surf.pel_w = drm_format_info_block_width(fmt, 0);
-		new_state->surf.pel_h = drm_format_info_block_height(fmt, 0);
+		surf->pix_size = fmt->char_per_block[0];
+		surf->pel_w = drm_format_info_block_width(fmt, 0);
+		surf->pel_h = drm_format_info_block_height(fmt, 0);
 		/* Present only when compression_info describes a compressed plane */
-		new_state->surf.has_compr_info =
-			fb->modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+		surf->has_compr_info = fb->modifier == DRM_FORMAT_MOD_APPLE_INTERCHANGE;
 	}
 
 	/* Populate plane information for planar formats */
-	struct dcp_surface *surf = &new_state->surf;
 	for (int i = 0; fb->format->num_planes && i < fb->format->num_planes; i++) {
 		const struct apple_plane_layout *p = &layouts[i];
 		const struct dcp_image_layout *layout = &p->image;
@@ -864,9 +822,41 @@ static void apple_plane_atomic_update(struct drm_plane *plane,
 	 * the address for source x/y offsets. Since IOMFB has a direct
 	 * support source position prefer that.
 	 */
-	obj = drm_fb_dma_get_gem_obj(base->fb, 0);
+	*iova = 0;
+	obj = drm_fb_dma_get_gem_obj(fb, 0);
 	if (obj)
-		new_state->iova = obj->dma_addr + base->fb->offsets[0];
+		*iova = obj->dma_addr + fb->offsets[0];
+	return 0;
+}
+
+static void apple_plane_atomic_update(struct drm_plane *plane,
+				      struct drm_atomic_commit *commit)
+{
+	struct drm_plane_state *base = drm_atomic_get_new_plane_state(commit, plane);
+	struct apple_plane_state *new_state;
+
+	if (!base)
+		return;
+
+	new_state = to_apple_plane_state(base);
+
+	if (!base->fb) {
+		memset(&new_state->surf, 0, sizeof(new_state->surf));
+		return;
+	}
+
+	new_state->src_rect = drm_to_dcp_rect_fp(&base->src);
+	new_state->dst_rect = new_state->has_scaled_dst ?
+			      new_state->scaled_dst :
+			      drm_to_dcp_rect(&base->dst);
+
+	if (WARN_ON_ONCE(apple_surface_describe(base->fb,
+					       base->pixel_blend_mode == DRM_MODE_BLEND_PREMULTI,
+					       base->color_encoding, base->color_range,
+					       plane->base.id,
+					       apple_plane_element_geometry(base->crtc),
+					       &new_state->surf, &new_state->iova)))
+		memset(&new_state->surf, 0, sizeof(new_state->surf));
 }
 
 static void apple_plane_cleanup_fb(struct drm_plane *plane,
@@ -1319,6 +1309,8 @@ struct drm_plane *apple_plane_init_v14_7(struct drm_device *dev,
 #include "iomfb_m4_present.h"
 
 static const u32 dcp_primary_formats_v26_6[] = {
+	DRM_FORMAT_XRGB2101010,
+	DRM_FORMAT_ARGB2101010,
 	DRM_FORMAT_XRGB8888,
 	DRM_FORMAT_ARGB8888,
 };
@@ -1365,7 +1357,7 @@ struct drm_plane *apple_plane_init_v26_6(struct drm_device *dev,
 					   possible_crtcs, &apple_plane_funcs,
 					   dcp_primary_formats_v26_6,
 					   ARRAY_SIZE(dcp_primary_formats_v26_6),
-					   format_modifiers_no_ix,
+					   format_modifiers,
 					   DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (IS_ERR(plane))
 		return ERR_CAST(plane);

@@ -279,9 +279,11 @@ pub struct Queue {
     exit: Option<()>,
     channel_index: u8,
     pending_failed: KVec<(u64, CompletionFence)>,
+    newest_work: Option<()>,
 }
 impl Queue {
     fn qid(&self) -> u8 { 28 }
+    fn stores_due(&self) -> Option<bool> { None }
     fn owner(&self) -> Option<u64> { self.owner }
     fn retire_configuration(&mut self, _: u64) -> Result { Ok(()) }
     fn valid_ticket(&self, _: &Active, _: &Ticket) -> Result { Ok(()) }
@@ -366,7 +368,7 @@ mod owed {
             spared_deferred: false, awaiting_witness: false, retire_pending: false, last_end: 0,
             previous: None, submitted: 0, retirement_ready: true, released: false, owner: Some(OWNER),
             released_at: 0, heavy_run: 0, terminal: None, fault_stamp: None, timed_out_at: 0,
-            exit: None, channel_index: 0, pending_failed: KVec(Vec::new()),
+            exit: None, channel_index: 0, pending_failed: KVec(Vec::new()), newest_work: None,
         }
     }
 

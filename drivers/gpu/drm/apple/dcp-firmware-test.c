@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Included by dcp.c to exercise probe's firmware admission without hardware. */
 #include <kunit/device.h>
+#include <kunit/of.h>
 #include <kunit/test.h>
 
 static void dcp_firmware_13_5_compat(struct kunit *test)
@@ -113,6 +114,8 @@ static void dcp_firmware_27_pin_precedence(struct kunit *test)
 	static const char t6030[] = "apple,t6030-dcp";
 	static const char t6041[] = "apple,t6041-dcp\0apple,dcp";
 	static const char t6041_ext[] = "apple,t6041-dcpext\0apple,dcpext";
+	static const char t6031[] = "apple,t6031-dcp";
+	static const char t6031_ext[] = "apple,t6031-dcpext";
 	static const char t8122[] = "apple,t8122-dcp\0apple,dcp";
 	static const char t8122_ext[] = "apple,t8122-dcpext\0apple,dcpext";
 	static const char t8142[] = "apple,t8142-dcp";
@@ -243,6 +246,16 @@ static void dcp_firmware_27_pin_precedence(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test,
 			  apple_t8122_dcpext_v27_2_for_internal(&fx->ext_node, &fx->node));
 
+	/* The 27.2.1 (26B131) image speaks the same 27.2.0 protocol. */
+	fx->props[2].length = sizeof(APPLE_T8122_DCP_26B131_UUID);
+	fx->props[2].value = (void *)APPLE_T8122_DCP_26B131_UUID;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_V_27_0);
+	KUNIT_EXPECT_TRUE(test,
+			  apple_t8122_dcpext_v27_2_for_internal(&fx->ext_node, &fx->node));
+	fx->props[2].length = sizeof(APPLE_T8122_DCP_26B123_UUID);
+	fx->props[2].value = (void *)APPLE_T8122_DCP_26B123_UUID;
+
 	/* T8122 external with mismatched version is terminally refused regardless of live tree. */
 	fx->ext_props[1].value = compat_27_0;
 	KUNIT_EXPECT_FALSE(test,
@@ -255,6 +268,82 @@ static void dcp_firmware_27_pin_precedence(struct kunit *test)
 			apple_t8122_dcpext_v27_2(&fx->ext_node) ?
 			DCP_FIRMWARE_V_27_0 : DCP_FIRMWARE_UNKNOWN);
 	fx->dev.of_node = &fx->node;
+
+	/* T6031 shares its internal image. The external tuples must be exact. */
+	fx->props[3].length = sizeof(t6031);
+	fx->props[3].value = (void *)t6031;
+	fx->ext_props[2].length = sizeof(t6031_ext);
+	fx->ext_props[2].value = (void *)t6031_ext;
+	KUNIT_EXPECT_FALSE(test,
+			   apple_t6031_dcpext_v27_2_for_internal(&fx->ext_node, &fx->node));
+	fx->props[2].value = (void *)APPLE_T6031_DCP_26B123_UUID;
+	KUNIT_EXPECT_TRUE(test,
+			  apple_t6031_dcpext_v27_2_for_internal(&fx->ext_node, &fx->node));
+	fx->props[2].value = (void *)APPLE_T6031_DCP_26B131_UUID;
+	KUNIT_EXPECT_TRUE(test,
+			  apple_t6031_dcpext_v27_2_for_internal(&fx->ext_node, &fx->node));
+	fx->ext_props[0].length = 2 * sizeof(__be32);
+	KUNIT_EXPECT_FALSE(test,
+			   apple_t6031_dcpext_v27_2_for_internal(&fx->ext_node, &fx->node));
+	fx->ext_props[0].length = sizeof(compat_27_2);
+
+	/* T6030 external on 27.2: requires pinned UUID, memory-ready=1, disp-0, and !idle. */
+	{
+		static const char t6030_ext[] = "apple,t6030-dcpext\0apple,dcpext";
+		static const char reg_names_disp[] = "coproc\0disp-0";
+		static const char reg_names_only[] = "coproc";
+		static __be32 one = cpu_to_be32(1);
+		struct property p[6] = {
+			{ .name = "compatible", .length = sizeof(t6030_ext),
+			  .value = (void *)t6030_ext },
+			{ .name = "apple,t6030-dcpext-memory-ready", .length = sizeof(one),
+			  .value = &one },
+			{ .name = "apple,firmware-compat", .length = sizeof(compat_27_2),
+			  .value = compat_27_2 },
+			{ .name = "apple,firmware-uuid",
+			  .length = sizeof(APPLE_T6030_DCP_26B123_UUID),
+			  .value = (void *)APPLE_T6030_DCP_26B123_UUID },
+			{ .name = "reg-names", .length = sizeof(reg_names_disp),
+			  .value = (void *)reg_names_disp },
+			{ .name = "apple,unrelated", .length = sizeof(one),
+			  .value = &one },
+		};
+		struct device_node ext6 = { .properties = &p[0] };
+
+		p[0].next = &p[1];
+		p[1].next = &p[2];
+		p[2].next = &p[3];
+		p[3].next = &p[4];
+		p[4].next = &p[5];
+		KUNIT_EXPECT_TRUE(test, apple_t6030_dcpext_v27_2(&ext6));
+
+		/* The 27.2.1 (26B131) image is admitted too; another SoC's is not. */
+		p[3].length = sizeof(APPLE_T6030_DCP_26B131_UUID);
+		p[3].value = (void *)APPLE_T6030_DCP_26B131_UUID;
+		KUNIT_EXPECT_TRUE(test, apple_t6030_dcpext_v27_2(&ext6));
+		p[3].length = sizeof(APPLE_T6031_DCP_26B131_UUID);
+		p[3].value = (void *)APPLE_T6031_DCP_26B131_UUID;
+		KUNIT_EXPECT_FALSE(test, apple_t6030_dcpext_v27_2(&ext6));
+		p[3].length = sizeof(APPLE_T6030_DCP_26B123_UUID);
+		p[3].value = (void *)APPLE_T6030_DCP_26B123_UUID;
+
+		/* Missing disp-0 window (older bootloader) is not native 27.2. */
+		p[4].length = sizeof(reg_names_only);
+		p[4].value = (void *)reg_names_only;
+		KUNIT_EXPECT_FALSE(test, apple_t6030_dcpext_v27_2(&ext6));
+		p[4].length = sizeof(reg_names_disp);
+		p[4].value = (void *)reg_names_disp;
+
+		/* Idle-only marker keeps it out of the native 27.2 path. */
+		p[5].name = "apple,t6030-dcpext-272-idle";
+		KUNIT_EXPECT_FALSE(test, apple_t6030_dcpext_v27_2(&ext6));
+		p[5].name = "apple,unrelated";
+
+		/* Wrong UUID is refused. */
+		p[3].length = sizeof(bad_uuid);
+		p[3].value = (void *)bad_uuid;
+		KUNIT_EXPECT_FALSE(test, apple_t6030_dcpext_v27_2(&ext6));
+	}
 
 	/* Internal T8142: known 27.x takes v27, unknown 27.x is refused (never takes H17P). */
 	fx->props[3].length = sizeof(t8142);
@@ -359,9 +448,15 @@ static void dcp_firmware_t8132_per_node_handoff(struct kunit *test)
 	fx->dev.of_node = &fx->node;
 	fx->dev.driver = &apple_platform_driver.driver;
 
-	/* Internal 27.2 with clocks + UUID + ready=1 -> v27 backend. */
+	/* Internal 27.2 with clocks + UUID + ready=1 -> v27 backend (26B123 & 26B131). */
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
 			DCP_FIRMWARE_V_27_0);
+	fx->uuid.length = sizeof(APPLE_T8132_DCP_26B131_UUID);
+	fx->uuid.value = (void *)APPLE_T8132_DCP_26B131_UUID;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_V_27_0);
+	fx->uuid.length = sizeof(APPLE_T8132_DCP_26B123_UUID);
+	fx->uuid.value = (void *)APPLE_T8132_DCP_26B123_UUID;
 	/* Internal 27.2 with explicit ready=0 -> refused. */
 	fx->ready.value = &ready_0;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
@@ -419,9 +514,13 @@ static void dcp_firmware_t8132_per_node_handoff(struct kunit *test)
 	fx->uuid.next = NULL;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
 			DCP_FIRMWARE_UNKNOWN);
-	/* External DCP: 27.2 UUID selects v27 backend. */
+	/* External DCP: 27.2 UUID selects v27 backend (26B123 & 26B131). */
 	fx->fw_ver.value = fw_27_2;
 	fx->fw_compat.value = fw_27_2;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_V_27_0);
+	fx->uuid.length = sizeof(APPLE_T8132_DCP_26B131_UUID);
+	fx->uuid.value = (void *)APPLE_T8132_DCP_26B131_UUID;
 	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
 			DCP_FIRMWARE_V_27_0);
 }
@@ -546,6 +645,10 @@ static void dcp_typec_routes_available_children(struct kunit *test)
 	struct device_node parent = {
 		.name = "dcp", .full_name = "dcp", .child = &routes,
 	};
+
+	of_node_init(&child);
+	of_node_init(&routes);
+	of_node_init(&parent);
 
 	/* Empty typec-routes container has no available route children. */
 	KUNIT_EXPECT_FALSE(test, dcp_has_available_typec_routes(&parent));
@@ -1027,6 +1130,7 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 				0);
 
 		v27_dcp->dev = v27_dev;
+		v27_dcp->hw.external_processor = true;
 		mutex_init(&v27_dcp->ext_idle_lock);
 		INIT_DELAYED_WORK(&v27_dcp->ext_idle_wq, dcp_ext_idle_off_work);
 		v27_dcp->ext_idle_initialized = true;
@@ -1462,12 +1566,377 @@ static void dcp_firmware_xrgb_alpha_flags(struct kunit *test)
 				    "%s row %u", rows[i].name, i);
 		KUNIT_EXPECT_EQ_MSG(test, iomfb_v27_opaque_x_id(dcp), rows[i].id,
 				    "%s row %u", rows[i].name, i);
-		/* Sent where the id is known, XRGB offered nowhere until verified. */
-		KUNIT_EXPECT_FALSE(test, iomfb_v27_opaque_x_offers_xrgb(dcp));
+		/* XRGB is offered where the id is known; only 27.2 has one, verified. */
+		KUNIT_EXPECT_EQ_MSG(test, iomfb_v27_opaque_x_offers_xrgb(dcp),
+				    rows[i].id != 0, "%s row %u", rows[i].name, i);
 		/* The panel is what sends it. */
 		dcp->panel_identity = NULL;
 		KUNIT_EXPECT_EQ(test, iomfb_v27_opaque_x_id(dcp), 0U);
 	}
+}
+
+/*
+ * The H17P display processor (T8140) keeps its pinned interface on the 26.x
+ * firmware it was written for and runs firmware 27 with its own method
+ * variant on 27.2; a 27 build without an H17P table is refused, never driven
+ * through the pinned interface or the common 27.x table.
+ */
+static void dcp_firmware_27_h17p_variant(struct kunit *test)
+{
+	static const char t8140[] = "apple,t8140-dcp\0apple,dcp";
+	static const char t8140_ext[] = "apple,t8140-dcpext";
+	__be32 compat_26_6[] = { cpu_to_be32(26), cpu_to_be32(6), cpu_to_be32(2) };
+	__be32 compat_27_0[] = { cpu_to_be32(27), 0, 0 };
+	__be32 compat_27_2[] = { cpu_to_be32(27), cpu_to_be32(2), 0 };
+	__be32 compat_27_3[] = { cpu_to_be32(27), cpu_to_be32(3), 0 };
+	struct {
+		struct property props[3];
+		struct device_node node;
+		struct device dev;
+	} *fx;
+
+	fx = kunit_kzalloc(test, sizeof(*fx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fx);
+	fx->props[0] = (struct property) {
+		.name = "apple,firmware-compat",
+		.length = sizeof(compat_26_6),
+		.value = compat_26_6,
+		.next = &fx->props[1],
+	};
+	fx->props[1] = (struct property) {
+		.name = "apple,firmware-version",
+		.length = sizeof(compat_26_6),
+		.value = compat_26_6,
+		.next = &fx->props[2],
+	};
+	fx->props[2] = (struct property) {
+		.name = "compatible",
+		.length = sizeof(t8140),
+		.value = (void *)t8140,
+	};
+	fx->node.properties = fx->props;
+	fx->dev.init_name = "dcp-firmware-test";
+	fx->dev.of_node = &fx->node;
+	fx->dev.driver = &apple_platform_driver.driver;
+
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_H17P);
+
+	fx->props[0].value = compat_27_2;
+	fx->props[1].value = compat_27_2;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_V_27_0);
+
+	fx->props[0].value = compat_27_0;
+	fx->props[1].value = compat_27_0;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
+
+	fx->props[0].value = compat_27_3;
+	fx->props[1].value = compat_27_3;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
+
+	/*
+	 * The external processor keeps its pin on 26.6, runs firmware 27 with
+	 * the H17P method table on 27.2, and refuses 27.x builds without one.
+	 */
+	fx->props[2].length = sizeof(t8140_ext);
+	fx->props[2].value = (void *)t8140_ext;
+	fx->props[0].value = compat_26_6;
+	fx->props[1].value = compat_26_6;
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_H17P);
+	KUNIT_EXPECT_FALSE(test, dcp_h17p_external_v27(&fx->node));
+
+	fx->props[0].value = compat_27_2;
+	fx->props[1].value = compat_27_2;
+	KUNIT_EXPECT_TRUE(test, dcp_h17p_external_v27(&fx->node));
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_V_27_0);
+
+	fx->props[0].value = compat_27_0;
+	fx->props[1].value = compat_27_0;
+	KUNIT_EXPECT_FALSE(test, dcp_h17p_external_v27(&fx->node));
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
+
+	fx->props[0].value = compat_27_3;
+	fx->props[1].value = compat_27_3;
+	KUNIT_EXPECT_FALSE(test, dcp_h17p_external_v27(&fx->node));
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&fx->dev),
+			DCP_FIRMWARE_UNKNOWN);
+
+	/* Mismatched firmware-version and firmware-compat are refused. */
+	fx->props[0].value = compat_27_2;
+	fx->props[1].value = compat_27_3;
+	KUNIT_EXPECT_FALSE(test, dcp_h17p_external_v27(&fx->node));
+}
+
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+/*
+ * Unbinding a native T6030 27.2 external DCP releases dcp->rtk while the
+ * platform device stays registered. Tying ext272->running to bind lifetime
+ * and guarding suspend/resume on dcp->rtk/coproc_reg ensures PM callbacks
+ * never dereference a cleared RTKit handle.
+ */
+static void dcp_ext272_unbound_native_skips_pm(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_ext272 *x = kunit_kzalloc(test, sizeof(*x), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, x);
+	dcp->ext272 = x;
+
+	/* Native pipe: unbind clears running/stopped; idle-only keeps them. */
+	dcp->external = false;
+	dcp_ext272_mark_running(dcp);
+	KUNIT_EXPECT_TRUE(test, x->running);
+	x->stopped = true;
+	dcp_ext272_unbind_native(dcp);
+	KUNIT_EXPECT_FALSE(test, x->running);
+	KUNIT_EXPECT_FALSE(test, x->stopped);
+
+	/* Idle-only session owns RTKit for platform lifetime: unbind is a no-op. */
+	dcp->external = true;
+	dcp_ext272_mark_running(dcp);
+	dcp_ext272_unbind_native(dcp);
+	KUNIT_EXPECT_TRUE(test, x->running);
+
+	/* Absent RTKit/coproc skips suspend and resume without dereferencing rtk. */
+	dcp->external = false;
+	dcp->rtk = NULL;
+	dcp->coproc_reg = NULL;
+	x->running = true;
+	x->stopped = false;
+	KUNIT_EXPECT_EQ(test, dcp_ext272_suspend(dcp), 0);
+	x->stopped = true;
+	KUNIT_EXPECT_EQ(test, dcp_ext272_resume(dcp), 0);
+}
+
+/*
+ * On a dark wake, dcp_ext272_resume() keeps the firmware stopped and marks
+ * dark_held; the dark re-suspend skips teardown while keeping wakeup_path set
+ * so genpd leaves the powered-down domains alone.
+ */
+static void dcp_ext272_dark_wake_keeps_stopped(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_ext272 *x = kunit_kzalloc(test, sizeof(*x), GFP_KERNEL);
+	struct device *dev = kunit_kzalloc(test, sizeof(*dev), GFP_KERNEL);
+	unsigned long dummy_rtk = 1;
+	u32 dummy_reg = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	KUNIT_ASSERT_NOT_NULL(test, x);
+	KUNIT_ASSERT_NOT_NULL(test, dev);
+	dcp->dev = dev;
+	dcp->ext272 = x;
+	dcp->rtk = (struct apple_rtkit *)&dummy_rtk;
+	dcp->coproc_reg = (void __iomem *)&dummy_reg;
+	x->running = true;
+	x->stopped = true;
+
+	/* Dark wake: resume holds the firmware off without touching hardware. */
+	pm_suspend_clear_flags();
+	pm_set_dark_wake();
+	KUNIT_EXPECT_EQ(test, dcp_ext272_resume(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, x->dark_held);
+	KUNIT_EXPECT_TRUE(test, x->stopped);
+
+	/* While still in dark wake, dark_finish() is a no-op. */
+	dcp_ext272_dark_finish(dcp);
+	KUNIT_EXPECT_TRUE(test, x->dark_held);
+
+	/* Dark re-suspend: still stopped, re-arms wakeup_path for genpd. */
+	pm_suspend_clear_flags();
+	dev->power.wakeup_path = false;
+	KUNIT_EXPECT_EQ(test, dcp_ext272_suspend(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dev->power.wakeup_path);
+	KUNIT_EXPECT_TRUE(test, x->stopped);
+
+	/* Unbind clears dark_held. */
+	dcp_ext272_unbind_native(dcp);
+	KUNIT_EXPECT_FALSE(test, x->dark_held);
+}
+#endif
+
+/*
+ * When an H17P external DCP rejects an unsupported firmware release (such as
+ * 27.3), it must disable its Type-C display routes so port controllers naming
+ * them as their mode-switch do not defer indefinitely.
+ */
+static void dcp_h17p_external_refusal_disables_routes(struct kunit *test)
+{
+	struct platform_device pdev = {
+		.dev = {
+			.init_name = "dcp-h17p-ext-route-test",
+			.driver = &apple_platform_driver.driver,
+		},
+	};
+	struct device_node *dcp_np, *route_np;
+	unsigned int refs;
+
+	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, dcp_h17p_ext_route_test), 0);
+	dcp_np = of_find_node_by_path("/dcp-h17p-ext-route-test/dcpext");
+	KUNIT_ASSERT_NOT_NULL(test, dcp_np);
+	of_node_put_kunit(test, dcp_np);
+
+	route_np = of_find_node_by_path("/dcp-h17p-ext-route-test/dcpext/typec-routes/route@0");
+	KUNIT_ASSERT_NOT_NULL(test, route_np);
+	of_node_put_kunit(test, route_np);
+
+	KUNIT_ASSERT_TRUE(test, of_device_is_available(route_np));
+	refs = kref_read(&route_np->kobj.kref);
+
+	pdev.dev.of_node = dcp_np;
+	KUNIT_ASSERT_NOT_NULL(test, of_device_get_match_data(&pdev.dev));
+	KUNIT_EXPECT_EQ(test, dcp_platform_probe_pipe(&pdev), -ENODEV);
+	KUNIT_EXPECT_FALSE(test, of_device_is_available(route_np));
+	KUNIT_EXPECT_EQ(test, kref_read(&route_np->kobj.kref), refs);
+}
+
+/*
+ * A processor whose clock aperture comes from match data (hw.firmware_clock,
+ * e.g. T8140) must still populate disp_firmware_base[] for every display
+ * window and the appended bandwidth scratch window so firmware 27 map_reg
+ * and D003 RT-bandwidth callbacks report real physical bases instead of 0.
+ */
+static void dcp_firmware_clock_disp_bases(struct kunit *test)
+{
+	static const struct resource fw_clock = DEFINE_RES_MEM(0x302800000ULL, 0xbc000);
+	static const char reg_names[] =
+		"coproc\0disp-0\0disp-1\0disp-2\0disp-3\0disp-4";
+	struct {
+		struct platform_device pdev;
+		struct resource res[6];
+		struct property prop;
+		struct device_node node;
+		struct apple_dcp dcp;
+	} *fx;
+	unsigned int i;
+
+	fx = kunit_kzalloc(test, sizeof(*fx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fx);
+
+	fx->res[0] = (struct resource)DEFINE_RES_MEM_NAMED(0x412e00000ULL, 0x10000, "coproc");
+	fx->res[1] = (struct resource)DEFINE_RES_MEM_NAMED(0x410000000ULL, 0x200000, "disp-0");
+	fx->res[2] = (struct resource)DEFINE_RES_MEM_NAMED(0x410200000ULL, 0x100000, "disp-1");
+	fx->res[3] = (struct resource)DEFINE_RES_MEM_NAMED(0x410300000ULL, 0x100000, "disp-2");
+	fx->res[4] = (struct resource)DEFINE_RES_MEM_NAMED(0x410400000ULL, 0x100000, "disp-3");
+	fx->res[5] = (struct resource)DEFINE_RES_MEM_NAMED(0x410500000ULL, 0x100000, "disp-4");
+
+	fx->prop = (struct property) {
+		.name = "reg-names",
+		.length = sizeof(reg_names),
+		.value = (void *)reg_names,
+	};
+	fx->node.properties = &fx->prop;
+
+	fx->pdev.num_resources = ARRAY_SIZE(fx->res);
+	fx->pdev.resource = fx->res;
+	fx->pdev.dev.of_node = &fx->node;
+
+	fx->dcp.dev = &fx->pdev.dev;
+	fx->dcp.hw.firmware_clock = &fw_clock;
+	fx->dcp.hw.firmware_display_windows = 5;
+	fx->dcp.hw.firmware_scratch = 0x20000;
+	fx->dcp.hw.firmware_request = 0x68000;
+
+	KUNIT_ASSERT_EQ(test, dcp_get_disp_regs(&fx->dcp), 0);
+	KUNIT_EXPECT_EQ(test, fx->dcp.nr_disp_registers, 6U);
+	KUNIT_EXPECT_EQ(test, fx->dcp.disp_bw_scratch_index, 5U);
+	KUNIT_EXPECT_EQ(test, fx->dcp.disp_bw_scratch_offset, 0x20000U);
+
+	for (i = 0; i < 5; i++)
+		KUNIT_EXPECT_EQ(test, fx->dcp.disp_firmware_base[i],
+				(u64)fx->res[i + 1].start);
+
+	KUNIT_EXPECT_EQ(test, fx->dcp.disp_firmware_base[5],
+			(u64)fw_clock.start);
+	KUNIT_EXPECT_EQ(test,
+			fx->dcp.disp_firmware_base[fx->dcp.disp_bw_scratch_index] +
+			fx->dcp.disp_bw_scratch_offset,
+			0x302820000ULL);
+}
+
+/*
+ * T8140 external DCP on firmware 27.2 uses the H17P 27.2 method table,
+ * the 4-window + firmware_clock bandwidth aperture (0x302828000), failsafe
+ * degradation, and the static DISPEXT0 S2R power layout so deep sleep can
+ * stop and restart it cleanly.
+ */
+static void dcp_firmware_27_t8140_external_profile(struct kunit *test)
+{
+	static const char reg_names[] =
+		"coproc\0disp-0\0disp-1\0disp-2\0disp-3\0disp-4";
+	struct {
+		struct platform_device pdev;
+		struct resource res[6];
+		struct property props[2];
+		struct device_node node;
+		struct apple_dcp dcp;
+	} *fx;
+	unsigned int i;
+
+	fx = kunit_kzalloc(test, sizeof(*fx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fx);
+
+	fx->res[0] = (struct resource)DEFINE_RES_MEM_NAMED(0x416e00000ULL, 0x4000, "coproc");
+	fx->res[1] = (struct resource)DEFINE_RES_MEM_NAMED(0x414000000ULL, 0xafc000, "disp-0");
+	fx->res[2] = (struct resource)DEFINE_RES_MEM_NAMED(0x416240000ULL, 0x10000, "disp-1");
+	fx->res[3] = (struct resource)DEFINE_RES_MEM_NAMED(0x4163ac000ULL, 0x4000, "disp-2");
+	fx->res[4] = (struct resource)DEFINE_RES_MEM_NAMED(0x416800000ULL, 0x800000, "disp-3");
+	fx->res[5] = (struct resource)DEFINE_RES_MEM_NAMED(0x302800000ULL, 0xbc000, "disp-4");
+
+	fx->props[0] = (struct property) {
+		.name = "reg-names",
+		.length = sizeof(reg_names),
+		.value = (void *)reg_names,
+		.next = &fx->props[1],
+	};
+	fx->props[1] = (struct property) {
+		.name = "apple,display-power",
+	};
+	fx->node.properties = fx->props;
+
+	fx->pdev.num_resources = ARRAY_SIZE(fx->res);
+	fx->pdev.resource = fx->res;
+	fx->pdev.dev.of_node = &fx->node;
+
+	fx->dcp.dev = &fx->pdev.dev;
+	fx->dcp.hw = apple_dcp_hw_t8140_dcpext_v27;
+	fx->dcp.fw_compat = DCP_FIRMWARE_V_27_0;
+	fx->dcp.v27_methods = iomfb_v27_variant_methods("27.2.0", fx->dcp.hw.v27_variant);
+
+	KUNIT_ASSERT_NOT_NULL(test, fx->dcp.v27_methods);
+	KUNIT_EXPECT_TRUE(test, fx->dcp.hw.adopt_live_session);
+	KUNIT_EXPECT_TRUE(test, fx->dcp.hw.fw27_no_clock_ids);
+	KUNIT_EXPECT_TRUE(test, fx->dcp.hw.ext_failsafe);
+	KUNIT_EXPECT_EQ(test, fx->dcp.hw.dptx_endpoint, DPTX_ENDPOINT_V2);
+	KUNIT_EXPECT_EQ(test, fx->dcp.hw.dpavserv_endpoint, DPAVSERV_ENDPOINT_V2);
+	KUNIT_EXPECT_TRUE(test, fx->dcp.hw.dptx_controller);
+	KUNIT_EXPECT_TRUE(test, dcp_hw_is_h17p_external(&fx->dcp.hw));
+	KUNIT_EXPECT_TRUE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t8140_external));
+	KUNIT_EXPECT_FALSE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t8140));
+	KUNIT_EXPECT_FALSE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t6050_dcpext));
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_capable(&fx->dcp));
+	KUNIT_EXPECT_PTR_EQ(test, dcp_s2r_layout(&fx->dcp), &dcp_s2r_t8140_ext);
+
+	KUNIT_ASSERT_EQ(test, dcp_get_disp_regs(&fx->dcp), 0);
+	KUNIT_ASSERT_EQ(test, dcp_firmware_clocks_v27(&fx->dcp), 0);
+	KUNIT_EXPECT_EQ(test, fx->dcp.num_firmware_clocks, 0U);
+	KUNIT_EXPECT_EQ(test, fx->dcp.nr_disp_registers, 5U);
+	KUNIT_EXPECT_EQ(test, fx->dcp.disp_bw_scratch_index, 4U);
+	KUNIT_EXPECT_EQ(test, fx->dcp.disp_bw_scratch_offset, 0x28000U);
+	for (i = 0; i < 4; i++)
+		KUNIT_EXPECT_EQ(test, fx->dcp.disp_firmware_base[i],
+				(u64)fx->res[i + 1].start);
+	KUNIT_EXPECT_EQ(test,
+			fx->dcp.disp_firmware_base[fx->dcp.disp_bw_scratch_index] +
+			fx->dcp.disp_bw_scratch_offset,
+			0x302828000ULL);
 }
 
 static struct kunit_case dcp_firmware_cases[] = {
@@ -1476,17 +1945,25 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_27_method_admission),
 	KUNIT_CASE(dcp_firmware_27_empty_clock_table),
 	KUNIT_CASE(dcp_firmware_27_pin_precedence),
+	KUNIT_CASE(dcp_firmware_27_h17p_variant),
+	KUNIT_CASE(dcp_firmware_27_t8140_external_profile),
+	KUNIT_CASE(dcp_firmware_clock_disp_bases),
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
 	KUNIT_CASE(dcp_firmware_t8132_per_node_handoff),
 #endif
 	KUNIT_CASE(dcp_firmware_27_t6030_boot_rate),
 	KUNIT_CASE(dcp_typec_routes_available_children),
+	KUNIT_CASE(dcp_h17p_external_refusal_disables_routes),
 	KUNIT_CASE(dcp_ext_idle_s2r_disp_dart_gate),
 	KUNIT_CASE(dcp_ext_idle_audio_dma_pin),
 	KUNIT_CASE(dcp_v27_ext_wake_transport_errors),
 	KUNIT_CASE(dcp_ext_idle_failed_suspend),
 	KUNIT_CASE(dcp_ext_idle_legacy_wake_failures),
 	KUNIT_CASE(dcp_ext_idle_legacy_domains_off),
+#if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
+	KUNIT_CASE(dcp_ext272_unbound_native_skips_pm),
+	KUNIT_CASE(dcp_ext272_dark_wake_keeps_stopped),
+#endif
 	{}
 };
 
@@ -1496,3 +1973,4 @@ static struct kunit_suite dcp_firmware_suite = {
 };
 
 kunit_test_suite(dcp_firmware_suite);
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");

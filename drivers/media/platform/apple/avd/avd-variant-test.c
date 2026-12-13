@@ -32,6 +32,29 @@ static void avd_t8112_of_variant(struct kunit *test)
 			(u32)(AVD_CAPABILITY_H264 | AVD_CAPABILITY_HEVC | AVD_CAPABILITY_VP9));
 }
 
+static void avd_t8132_of_variant(struct kunit *test)
+{
+	static const char compatible[] = "apple,t8132-avd";
+	struct property prop = {
+		.name = "compatible",
+		.length = sizeof(compatible),
+		.value = (void *)compatible,
+	};
+	struct device_node node = { .properties = &prop };
+	const struct of_device_id *match;
+	const struct avd_variant *variant;
+
+	match = of_match_node(avd_of_match, &node);
+	KUNIT_ASSERT_NOT_NULL(test, match);
+	variant = match->data;
+	KUNIT_ASSERT_NOT_NULL(test, variant);
+
+	KUNIT_EXPECT_STREQ(test, variant->fw_name, "apple/avd-fw-v5-t1.bin");
+	KUNIT_EXPECT_NULL(test, variant->fw_name_fallback);
+	KUNIT_EXPECT_EQ(test, variant->fifo_slots, 15U);
+	KUNIT_EXPECT_TRUE(test, variant->interchange);
+}
+
 static void avd_dma_mask_open_lsr(struct kunit *test)
 {
 	struct iommu_domain dart32 = {
@@ -247,6 +270,7 @@ static void avd_interchange_variants(struct kunit *test)
 
 static struct kunit_case avd_variant_cases[] = {
 	KUNIT_CASE(avd_t8112_of_variant),
+	KUNIT_CASE(avd_t8132_of_variant),
 	KUNIT_CASE(avd_dma_mask_open_lsr),
 	KUNIT_CASE(avd_dma_mask_open_non_lsr),
 	KUNIT_CASE(avd_dma_mask_apple_backend),

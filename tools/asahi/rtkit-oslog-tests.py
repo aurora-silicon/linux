@@ -98,6 +98,7 @@ static void apple_rtkit_free_buffer(struct apple_rtkit *r, struct apple_rtkit_sh
 { (void)r; ++freed; b->size=0; }
 #define kfree(p) ((void)(p))
 static int apple_mbox_start(struct mailbox *m) { (void)m; return start_error; }
+static int apple_mbox_restore(struct mailbox *m) { (void)m; return 0; }
 static int apple_rtkit_send_message(struct apple_rtkit *r, u8 ep, u64 msg, void *c, bool atomic)
 { (void)r; assert(ep==APPLE_RTKIT_EP_OSLOG && c==NULL && !atomic); ++sent; sent_message=msg; return send_error; }
 static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *r,
@@ -188,10 +189,15 @@ def main():
     # Older receivers have no LOG constant or inherited field writes.
     if not re.search(r'#define APPLE_RTKIT_OSLOG_LOG\s', constants):
         constants += '\n#define APPLE_RTKIT_OSLOG_LOG 2\n'
-    # The session reset reinit() and a cold restart share, where the driver has one.
     names = ['apple_rtkit_oslog_rx', 'apple_rtkit_mark_running']
+    if 'static void apple_rtkit_quiesce_rx(' in source:
+        names.append('apple_rtkit_quiesce_rx')
+    # The session reset reinit() and a cold restart share, where the driver has one.
     if 'static void apple_rtkit_reset_session(' in source:
         names.append('apple_rtkit_reset_session')
+    # The reinit variants' shared helper, where the driver has one.
+    if 'static int apple_rtkit_reinit_session(' in source:
+        names.append('apple_rtkit_reinit_session')
     names.append('apple_rtkit_reinit')
     bodies = '\n'.join(function(source, name) for name in names)
     if args.mutate == 'owed':

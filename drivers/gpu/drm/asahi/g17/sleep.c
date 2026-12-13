@@ -15,6 +15,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/regmap.h>
+#include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
 #include <linux/soc/apple/mailbox.h>
@@ -310,6 +311,52 @@ static u32 asahi_g17_ps_on(struct device *dev, u32 val, u32 saved)
 	return val | (saved & PS_AUTO) | FIELD_PREP(PS_TARGET, PS_ACTIVE);
 }
 
+/* The domain's word, and whether the domain is on. */
+int asahi_g17_power_word(struct device *dev, u32 *val, bool *active)
+{
+	struct regmap *regmap;
+	u32 offset;
+	int ret;
+
+	ret = asahi_g17_ps(dev, &regmap, &offset);
+	if (ret)
+		return ret;
+	ret = regmap_read(regmap, offset, val);
+	if (ret)
+		return ret;
+	*active = FIELD_GET(PS_ACTUAL, *val) == PS_ACTIVE;
+	return 0;
+}
+
+/*
+ * Reset the coprocessor behind the GPU's mailbox. Its processors stopped, but a
+ * stopped processor resumes where it stopped: only a reset makes the next start
+ * boot the firmware from its vector. A mailbox without a reset has none to give.
+ */
+int asahi_g17_asc_reset(struct device *dev)
+{
+	struct reset_control *reset;
+	struct device_node *np;
+	int ret;
+
+	np = of_parse_phandle(dev->of_node, "mboxes", 0);
+	if (!np)
+		return -ENODEV;
+	reset = of_reset_control_get_optional_exclusive(np, NULL);
+	if (IS_ERR(reset)) {
+		of_node_put(np);
+		return PTR_ERR(reset);
+	}
+	if (!reset) {
+		of_node_put(np);
+		return -EOPNOTSUPP;
+	}
+	ret = reset_control_reset(reset);
+	reset_control_put(reset);
+	of_node_put(np);
+	return ret;
+}
+
 /* The target on, and wait for it. */
 int asahi_g17_power_raise(struct device *dev, u32 saved)
 {
@@ -385,7 +432,22 @@ struct asahi_g17_commit {
 	int raise_ret;
 	/* Whether the stop raises the domain first (asahi_g17_commit_raises()) */
 	bool raise;
+	/* Whether .prepare disabled AUTO_ENABLE and raised ps_gfx (restored on unwind) */
+	bool auto_disabled;
 };
+
+/*
+ * Whether .prepare clears PS_AUTO_ENABLE and raises ps_gfx to PS_ACTIVE with
+ * interrupts enabled before suspend_noirq / commit_stop touches ASC/RTKit/bridge
+ * MMIO. Applies whenever the GPU DT specifies a non-zero sleep floor
+ * (apple,sleep-ps-min) on non-M5 G17 SoCs where hardware AUTO_PM can auto-gate
+ * ps_gfx below PS_ACTIVE before commit_stop runs.
+ */
+static bool asahi_g17_prepare_disables_auto(struct device *dev)
+{
+	return !asahi_g17_m5_provider(dev) &&
+	       of_property_present(dev->of_node, "apple,sleep-ps-min");
+}
 
 /*
  * Whether the commit's stop raises the GPU's domain before it touches the coprocessor: on the
@@ -461,7 +523,7 @@ static int asahi_g17_commit_stop(void *data)
 	 * the raise, the word for the resume is the one found here, after the idle.
 	 */
 	val = readl(c->ps);
-	if (!c->raise)
+	if (!c->raise && !c->auto_disabled)
 		c->saved = val;
 	writel(val & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS), c->ps);
 	if (c->bridge) {
@@ -581,6 +643,12 @@ static int asahi_g16_sram_save(struct device *dev, u64 offset, size_t save_len, 
 
 static void asahi_g17_commit_free(struct asahi_g17_commit *c)
 {
+	if (c->auto_disabled && !c->ran && c->ps) {
+		u32 val = readl(c->ps);
+
+		writel(asahi_g17_ps_on(c->dev, val, c->saved) |
+		       (c->saved & PS_AUTO_ENABLE), c->ps);
+	}
 	if (c->g16_sram_saved && !c->ran)
 		asahi_g16_sram_restore_len = 0;
 	if (c->request) {
@@ -664,6 +732,30 @@ struct asahi_g17_commit *asahi_g17_commit_prepare(struct device *dev,
 					  4 * SGX_BRIDGE_WORDS);
 	if (!c->ps || !c->gating || (bridge && !c->bridge))
 		goto err;
+
+	if (asahi_g17_prepare_disables_auto(dev)) {
+		u32 val = readl(c->ps), cur;
+
+		c->entry = val;
+		c->saved = val;
+		if ((val & PS_AUTO_ENABLE) || FIELD_GET(PS_ACTUAL, val) != PS_ACTIVE) {
+			writel(asahi_g17_ps_on(dev, val, val), c->ps);
+			ret = readl_poll_timeout(c->ps, cur,
+						 FIELD_GET(PS_ACTUAL, cur) == PS_ACTIVE &&
+						 !(cur & PS_BUSY),
+						 PS_POLL_US, PS_TIMEOUT_US);
+			if (ret) {
+				dev_err(dev,
+					"GPU domain %#x did not reach active in prepare (%#x): %d\n",
+					val, cur, ret);
+				if (val & PS_AUTO_ENABLE)
+					writel(asahi_g17_ps_on(dev, cur, val) | PS_AUTO_ENABLE,
+					       c->ps);
+				goto err;
+			}
+			c->auto_disabled = true;
+		}
+	}
 
 	if (!asahi_g17_m5_provider(dev))
 		c->request = of_parse_phandle(dev->of_node, "apple,pmp-report-entry", 0);

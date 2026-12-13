@@ -299,6 +299,7 @@ struct apple_cpu_priv {
 	unsigned int policy_min_freq;
 	unsigned int policy_max_freq;
 	bool policy_bounds_valid;
+	bool unique_pstates;
 	bool waited;
 	/* A failure the verify timer has yet to report, and its command. */
 	bool failure_unreported;
@@ -928,12 +929,40 @@ static int apple_soc_cpufreq_drop_pending(struct apple_cpu_priv *priv)
 }
 
 /*
- * Clamps a deferred or restored lazy-verify P-state against the current
- * policy bounds and thermal ceiling using cpufreq's maximum-first OPP
- * resolution. Called with priv->lock held.
+ * Returns true when every valid entry in @freq_table has a non-zero frequency
+ * and a distinct hardware P-state, so an indexed fast-switch entry's frequency
+ * is uniquely canonical for its P-state.
  */
-static unsigned int apple_soc_cpufreq_clamp_pstate(struct apple_cpu_priv *priv,
-						   unsigned int pstate)
+static bool
+apple_soc_cpufreq_pstates_unique(const struct cpufreq_frequency_table *freq_table)
+{
+	const struct cpufreq_frequency_table *pos, *other;
+
+	cpufreq_for_each_valid_entry(pos, freq_table) {
+		if (!pos->frequency)
+			return false;
+		for (other = pos + 1; other->frequency != CPUFREQ_TABLE_END; other++) {
+			if (other->frequency == CPUFREQ_ENTRY_INVALID)
+				continue;
+			if (other->driver_data == pos->driver_data)
+				return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * Clamps a requested, deferred, or restored lazy-verify P-state against the
+ * current policy bounds and thermal ceiling using cpufreq's maximum-first OPP
+ * resolution. When @known_freq is the canonical frequency of a valid entry for
+ * @pstate and already lies within [min_f, max_f], both rounded table bounds
+ * include it, avoiding the two full OPP scans and reverse lookup.
+ * Called with priv->lock held.
+ */
+static unsigned int
+apple_soc_cpufreq_clamp_pstate_freq(struct apple_cpu_priv *priv,
+				    unsigned int pstate,
+				    unsigned int known_freq)
 {
 	struct cpufreq_policy *policy = priv->policy;
 
@@ -944,7 +973,10 @@ static unsigned int apple_soc_cpufreq_clamp_pstate(struct apple_cpu_priv *priv,
 		unsigned int min_f = priv->policy_bounds_valid ?
 				     priv->policy_min_freq :
 				     READ_ONCE(policy->min);
-		unsigned int cur_f = apple_soc_cpufreq_pstate_freq(policy, pstate);
+		bool known_valid = priv->unique_pstates && known_freq &&
+				   known_freq != CPUFREQ_ENTRY_INVALID &&
+				   known_freq != CPUFREQ_TABLE_END;
+		unsigned int cur_f;
 		unsigned int low_f = UINT_MAX, low_p = pstate;
 		unsigned int eff_max_f = 0, eff_max_p = pstate;
 		unsigned int eff_min_f = UINT_MAX, eff_min_p = pstate;
@@ -965,6 +997,12 @@ static unsigned int apple_soc_cpufreq_clamp_pstate(struct apple_cpu_priv *priv,
 				min_f = max_t(unsigned int, qos_min,
 					      policy->cpuinfo.min_freq);
 		}
+
+		if (known_valid && known_freq >= min_f && known_freq <= max_f)
+			return min(pstate, priv->cap_pstate);
+
+		cur_f = known_valid ? known_freq :
+			apple_soc_cpufreq_pstate_freq(policy, pstate);
 
 		/* Resolve maximum first; a ceiling below all OPPs selects the lowest OPP. */
 		cpufreq_for_each_valid_entry(pos, policy->freq_table) {
@@ -1002,6 +1040,12 @@ static unsigned int apple_soc_cpufreq_clamp_pstate(struct apple_cpu_priv *priv,
 		}
 	}
 	return min(pstate, priv->cap_pstate);
+}
+
+static unsigned int apple_soc_cpufreq_clamp_pstate(struct apple_cpu_priv *priv,
+						   unsigned int pstate)
+{
+	return apple_soc_cpufreq_clamp_pstate_freq(priv, pstate, 0);
 }
 
 static bool apple_soc_cpufreq_park_allowed(struct apple_cpu_priv *priv)
@@ -1162,7 +1206,7 @@ static unsigned int apple_soc_cpufreq_lazy_request(struct cpufreq_policy *policy
 	raw_spin_lock_irqsave(&priv->lock, flags);
 	priv->waited = false;
 	priv->asked_pstate = pstate;
-	pstate = apple_soc_cpufreq_clamp_pstate(priv, pstate);
+	pstate = apple_soc_cpufreq_clamp_pstate_freq(priv, pstate, freq);
 	if (pstate != priv->asked_pstate) {
 		unsigned int clamped_freq = apple_soc_cpufreq_pstate_freq(policy, pstate);
 
@@ -1858,10 +1902,11 @@ static int apple_soc_cpufreq_suspend(struct cpufreq_policy *policy)
 }
 
 /*
- * A firmware-driven sleep powers the cluster down, and it comes back in a performance state
- * of the hardware's choosing, not the one asked for at suspend. Take what it reads as the
- * expected state again, before the governor starts, rather than stopping every request as if
- * someone else owned it.
+ * A firmware-driven sleep or cold hibernation restore powers the cluster down,
+ * and it comes back in a performance state of the hardware's choosing, not the
+ * one asked for at suspend. Take what it reads as the expected state again,
+ * before the governor starts, rather than stopping every request as if someone
+ * else owned it.
  */
 static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 {
@@ -1869,7 +1914,17 @@ static int apple_soc_cpufreq_resume(struct cpufreq_policy *policy)
 	unsigned long flags;
 	u64 reg;
 
-	if (!priv->info->verify_transition || !pm_resume_via_firmware())
+	if (pm_hibernate_is_restored() && priv->fast_die) {
+		struct apple_fast_die *fd = priv->fast_die;
+
+		spin_lock_irqsave(&fd->lock, flags);
+		fd->start = jiffies;
+		fd->warned = false;
+		spin_unlock_irqrestore(&fd->lock, flags);
+	}
+
+	if (!priv->info->verify_transition ||
+	    (!pm_resume_via_firmware() && !pm_hibernate_restored_cold()))
 		return 0;
 
 	raw_spin_lock_irqsave(&priv->lock, flags);
@@ -2043,6 +2098,14 @@ static void apple_fast_die_sample(struct apple_fast_die *fd)
 		fd->waiting = false;
 	} else {
 		limit = fd->fallback;
+		/*
+		 * The PMP stopped after it had run (a resume from disk restarts it):
+		 * the wait, and its warning, start over from now.
+		 */
+		if (!fd->waiting && fd->report) {
+			fd->start = jiffies;
+			fd->warned = false;
+		}
 		fd->waiting = true;
 		if (!fd->warned &&
 		    time_after(jiffies, fd->start + APPLE_FAST_DIE_WARN_S * HZ)) {
@@ -2204,6 +2267,16 @@ static int apple_fast_die_init(struct cpufreq_policy *policy,
 
 	parsed = of_parse_phandle_with_fixed_args(cluster, "apple,fast-die-effort",
 						  1, 0, &args);
+	/*
+	 * A disabled report means the board does not run the PMP: there is no
+	 * effort to follow, as without the property.  The SoC's dtsi can then
+	 * describe the lanes once for every board.
+	 */
+	if (!parsed && !of_device_is_available(args.np) &&
+	    !priv->info->needs_thermal_policy) {
+		of_node_put(args.np);
+		return 0;
+	}
 	/* Required thermal admission must fail closed with an older DT. */
 	if (parsed == -ENOENT && !priv->info->needs_thermal_policy)
 		return 0;
@@ -2550,6 +2623,7 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 	priv->waited = true;
 	policy->driver_data = priv;
 	policy->freq_table = freq_table;
+	priv->unique_pstates = apple_soc_cpufreq_pstates_unique(freq_table);
 
 	if (info->needs_thermal_owner) {
 		mutex_lock(&apple_soc_thermal_owner_lock);

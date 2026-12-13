@@ -183,7 +183,9 @@ def fixture():
         'pub(crate) fn take_retired_binding(',
     ])
 
-    front_untouched_fn = item(render_src, 'fn front_untouched_from(')
+    front_untouched_fn = '#[derive(Copy, Clone, Debug, PartialEq, Eq)]\n' + item(render_src, 'pub(crate) enum Front {') \
+        + '\n' + item(render_src, 'fn record_sequence(') + '\n' + item(render_src, 'fn front_untouched_from(') \
+        + '\n' + item(render_src, 'pub(crate) fn runs(')
     settle_fn = item(settle_src, 'pub(super) fn fail_render_packet(').replace('pub(super) ', '', 1) + '\n' + item(settle_src, '    fn fail_render_packet_reported(') + r'''
     // The report's text is not under test here: one host report through the real
     // Pair::report_timeout(), skipped for an unobserved teardown as the driver does.
@@ -286,6 +288,9 @@ mod module_parameters {
 
 mod g17 {
     pub(crate) fn now_ns() -> u64 { crate::now_ns() }
+    pub(crate) mod context {
+        pub(crate) type WorkStateLease = crate::WorkState;
+    }
     pub(crate) mod pairs {
         pub(crate) fn render_heavy_run(run: u8, _start: u64, _end: u64) -> u8 { run }
         pub(crate) fn sustained(_run: u8) -> bool { false }
@@ -407,6 +412,8 @@ impl Completion {
     fn classify(&self, class: recovery::Class) { self.class.set(Some(class)); }
     fn note_interrupted(&self) { self.interrupted.set(true); }
     fn interrupted(&self) -> bool { self.interrupted.get() }
+    // No restart left a leftover pass record here (`Pair::note_unlisted_restart`).
+    fn unlisted_start(&self) -> u64 { 0 }
     fn blamed(&self) -> bool { self.blamed.get() }
     fn replay_count(&self) -> u8 { self.replays.get() }
     fn begin_replay(&self) -> bool {
@@ -648,6 +655,9 @@ fn completion_noted(qids: [u8; 2], masks: [u64; 2]) -> bool {
     let fragment = usize::from(qids[1]);
     masks[fragment / 64] & (1u64 << (fragment % 64)) != 0
 }
+
+static RENDER_REPLAY_PARKED: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
 
 ''' + item(render_src, 'struct Active {') + r'''
 
@@ -931,6 +941,7 @@ mod tests {
             outer_published: true,
             generation: 1,
             packet: packet.clone(),
+            _work: Arc::new(WorkState { drained: Cell::new(true) }),
             ticket,
             kicks: [KickTimestamp, KickTimestamp],
             context_update: pair.context_update,
@@ -939,6 +950,7 @@ mod tests {
             abandoned_since: None,
             stamp_wait_since: None,
             stamps_owed: false,
+            render_cache_recorded: false,
         }).ok().unwrap();
         packet
     }
@@ -1306,7 +1318,7 @@ mod tests {
         // p1 has not started yet (pass == [0, 0]).
         assert!(Arc::ptr_eq(&pair.oldest_packet().unwrap(), &p1),
             "oldest_packet must skip leading owed p0");
-        assert_eq!(pair.front_untouched(), Some(true),
+        assert_eq!(pair.front_untouched(), Some(Front::Unstarted(12)),
             "front_untouched must inspect unretired p1, not already-executed owed p0");
         // Once p0 is the only entry, oldest_packet and front_untouched are None.
         let mut all_owed = make_pair(74, false).0;
@@ -1755,12 +1767,12 @@ MUTATIONS = {
          '        self.active.front().map(|active| active.packet.clone())'),
     ],
     'untouched-includes-owed': [
-        ('pub(crate) fn front_untouched(&self) -> Option<bool> {\n'
+        ('pub(crate) fn front_untouched(&self) -> Option<Front> {\n'
          '        front_untouched_from(\n'
          '            self.active\n'
          '                .iter()\n'
          '                .filter(|active| active.outer_published && !active.stamps_owed)',
-         'pub(crate) fn front_untouched(&self) -> Option<bool> {\n'
+         'pub(crate) fn front_untouched(&self) -> Option<Front> {\n'
          '        front_untouched_from(\n'
          '            self.active\n'
          '                .iter()\n'
@@ -1799,9 +1811,9 @@ MUTATIONS = {
     ],
     'interrupted-exact-falls-through': [
         ('            .filter(|active| active.outer_published)\n'
-         '            .find(|active| (active.ticket.ordinal.wrapping_add(1) as u32) & 0xff_ffff == sequence)',
+         '            .find(|active| record_sequence(active.ticket.ordinal) == sequence)',
          '            .filter(|active| active.outer_published && !active.stamps_owed)\n'
-         '            .find(|active| (active.ticket.ordinal.wrapping_add(1) as u32) & 0xff_ffff == sequence)'),
+         '            .find(|active| record_sequence(active.ticket.ordinal) == sequence)'),
     ],
     'interrupted-fallback-includes-owed': [
         ('        match self\n            .active\n            .iter()\n'

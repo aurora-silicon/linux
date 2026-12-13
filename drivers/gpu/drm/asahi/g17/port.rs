@@ -251,6 +251,12 @@ impl Drop for OuterClaim<'_> {
 }
 
 impl Port {
+    /// Moves the memory-demand provider out, for the port that replaces this one.
+    pub(super) fn take_demand(&self) -> super::power::Demand {
+        self.demand.set_active(false);
+        self.demand.take()
+    }
+
     pub(super) fn new(
         demand: super::power::Demand,
         feed: Arc<super::feed::Feed>,
@@ -842,6 +848,7 @@ impl Port {
         // Validate the stamp mapping before committing accounting so the post-MMIO
         // confirmation read cannot fail after the host-port advance has been issued.
         let _ = self.stamp(fragment.qid)?;
+        let _ = self.stamp(tiling.qid)?;
         commit_accounting()?;
         fence(Ordering::SeqCst);
         self.submit_m5_work_held_locked(m5_outer, &submission)?;
@@ -852,8 +859,10 @@ impl Port {
         let powered = regs.m5_host_powered()?;
         fence(Ordering::SeqCst);
         let frag_stamp = self.stamp(fragment.qid)?;
+        let til_stamp = self.stamp(tiling.qid)?;
         if powered
             && !super::queue::render::retirement::stamp_covers(frag_stamp, previous_published)
+            && !super::queue::render::retirement::stamp_covers(til_stamp, previous_published)
         {
             return Ok(None);
         }
@@ -1239,6 +1248,11 @@ impl Port {
     /// touching CLPC demand.
     pub(super) fn reopen_direct_admission(&self) {
         self.effort_full.store(true, Ordering::SeqCst);
+    }
+
+    /// Reports live GPU power draw in mW to the CLPC low-power loop.
+    pub(super) fn set_power_mw(&self, power_mw: u32) {
+        self.demand.set_power_mw(power_mw);
     }
 
     /// The power in mW the low-power profile allows the GPU's power budget, 0 for no limit.

@@ -66,7 +66,6 @@ def unit(root, ref=None, mutation=None, callback_ref=None):
         scale_header, count = re.subn(pattern, lambda match: after, scale_header)
         if count != 1:
             raise RuntimeError(mutation + ': NOT_APPLIED')
-    ind_header = read(root, 'drivers/gpu/drm/apple/dcp-indicator.h', ref) if has_scaling else ''
     prefix = r'''
 #include <assert.h>
 #include <errno.h>
@@ -152,6 +151,8 @@ struct drm_atomic_commit { struct { void *dev; } *dev; };
 '''
     prefix += block(plane_header, 'struct apple_plane_state {') + ';\n'
     prefix += block(plane_header, 'struct apple_plane {') + ';\n'
+    # Older drivers made the capture indicator a plane of its own.
+    prefix += '#define HAS_PLANE_INDICATOR %d\n' % ('indicator' in block(plane_header, 'struct apple_plane {'))
     prefix += '#define to_apple_plane(x) container_of(x, struct apple_plane, base)\n'
     prefix += r'''
 /* Layout controls use the legacy DCP; ext26 admission has its own suite. */
@@ -176,7 +177,7 @@ static struct drm_plane_state old_plane_state;
 static bool host_element_geometry;
 static bool apple_plane_element_geometry(void *crtc) { return host_element_geometry; }
 enum dcp_ind_plane_action { DCP_IND_PLANE_PASS, DCP_IND_PLANE_RESTORE, DCP_IND_PLANE_REJECT };
-static const int dcp_indicator_fb_funcs;
+static const int dcp_indicator_fb_funcs __attribute__((unused));
 static enum dcp_ind_plane_action dcp_ind_plane_check(struct drm_plane_state *o,struct drm_plane_state *n,struct drm_crtc_state *c,bool own,const void *funcs) { return DCP_IND_PLANE_PASS; }
 static int drm_atomic_set_crtc_for_plane(struct drm_plane_state *s,void *crtc) { abort(); }
 static void drm_atomic_set_fb_for_plane(struct drm_plane_state *s,struct drm_framebuffer *fb) { abort(); }
@@ -198,7 +199,23 @@ static void drm_rect_fp_to_int(struct drm_rect *dst,const struct drm_rect *src) 
                  'int drm_rect_calc_hscale(',
                  'int drm_rect_calc_vscale('):
         prefix += block(rect_core, name) + '\n'
+    prefix += '#define HAS_NATIVE_INDICATOR %d\n' % ('dcp_indicator_check_plane(' in plane)
     prefix += r'''
+#if HAS_NATIVE_INDICATOR
+static unsigned int host_indicator_checks;
+static int dcp_indicator_check_plane(struct apple_dcp *dcp, struct drm_plane_state *state,
+                                     struct drm_crtc_state *crtc, bool start)
+{
+    assert(dcp == &host_dcp_inst && !start);
+    host_indicator_checks++;
+    state->crtc_x = (crtc->adjusted_mode.hdisplay - state->fb->width) / 2;
+    state->crtc_y = 0;
+    state->dst = (struct drm_rect){state->crtc_x, 0, state->crtc_x + state->fb->width,
+                                  state->fb->height};
+    state->visible = true;
+    return 0;
+}
+#endif
 static int last_min_scale, last_max_scale;
 static int drm_atomic_helper_check_plane_state(struct drm_plane_state *s,struct drm_crtc_state *c,int min,int max,bool pos,bool disable) {
  int hscale, vscale;
@@ -253,8 +270,8 @@ static int drm_atomic_helper_check_plane_state(struct drm_plane_state *s,struct 
         prefix += '#define HAS_EG_CALLBACK 0\n#define HAS_FB_EXTENT 0\n'
     if has_scaling:
         prefix += '#define DCP_SCALE_HOST 1\n#define HAS_HW_SCALING 1\n'
-        prefix += '\n'.join(line for line in ind_header.splitlines()
-                            if re.match(r'#define DCP_INDICATOR_MARGIN\s', line)) + '\n'
+        # The indicator's inset is its own crtc_y (dcp_ind_geometry()); the cases use 12.
+        prefix += '#define IND_INSET 12\n'
         prefix += scale_header + '\n'
         prefix += r'''
 static const struct drm_display_mode *dcp_crtc_phys_mode(const struct drm_crtc_state *cs) {
@@ -269,6 +286,17 @@ static unsigned int dcp_commit_scaling_mode(struct apple_dcp *dcp, void *crtc, s
 }
 '''
         prefix += block(plane, 'static bool apple_plane_is_scaled(') + '\n'
+        if 'apple_commit_underscan(' in plane:
+            prefix += r'''
+#define HAS_UNDERSCAN 1
+static bool host_underscan;
+static bool apple_commit_underscan(struct apple_dcp *dcp, void *crtc, struct drm_atomic_commit *commit, u32 *hborder, u32 *vborder) {
+ if (hborder) *hborder = 0;
+ if (vborder) *vborder = 0;
+ return host_underscan;
+}
+'''
+            prefix += block(plane, 'static int apple_plane_map_scaled(') + '\n'
         prefix += block(plane, 'static int apple_plane_check_scaled(') + '\n'
     else:
         prefix += '#define HAS_HW_SCALING 0\n'
@@ -277,9 +305,12 @@ static unsigned int dcp_commit_scaling_mode(struct apple_dcp *dcp, void *crtc, s
                  'static struct dcp_rect drm_to_dcp_rect_fp(',
                  'static u32 drm_format_to_dcp(',
                  'static enum dcp_xfer_func get_xfer_func(',
-                 'static enum dcp_colorspace get_colorspace(',
-                 'static void apple_plane_atomic_update('):
+                 'static enum dcp_colorspace get_colorspace('):
         prefix += block(plane, name) + '\n'
+    # Planes and the kernel's indicator surface share the surface description.
+    if 'int apple_surface_describe(' in plane:
+        prefix += block(plane, 'int apple_surface_describe(') + '\n'
+    prefix += block(plane, 'static void apple_plane_atomic_update(') + '\n'
     return prefix + MAIN
 
 
@@ -325,7 +356,10 @@ static void init_eg(const struct drm_format_info *fmt,u32 w,u32 h,u64 modifier,b
  memset(&fb,0,sizeof(fb));memset(&state,0,sizeof(state));warnings=0;
  host_element_geometry=eg;
  host_scaling_enabled=false;host_scaling_mode=DRM_MODE_SCALE_ASPECT;
- host_crtc.dcp=NULL;host_plane.indicator=false;
+ host_crtc.dcp=NULL;
+#if HAS_PLANE_INDICATOR
+ host_plane.indicator=false;
+#endif
  crtc_state=(struct drm_crtc_state){.mode={.hdisplay=3840,.vdisplay=2160}};
  advertised_format=fmt->format;
  plane.format_types=&advertised_format;plane.format_count=1;
@@ -538,32 +572,54 @@ int main(int argc,char **argv) {
   state.base.dst=(struct drm_rect){0,0,5124,3328};
   assert(check()==-ERANGE);
 
+#ifdef HAS_UNDERSCAN
+  /* Underscan on 1080p: a full-screen plane gets borders; one at 32 px or 2x keeps its size. */
+  crtc_state.mode=(struct drm_display_mode){.hdisplay=1920,.vdisplay=1080};
+  crtc_state.adjusted_mode=crtc_state.mode;
+  static const unsigned int rects[][4]={{640,360,320,180},{32,32,32,32},{1920,1080,1920,1080}};
+  for(unsigned int i=0;i<3;i++){
+   state.base.src=(struct drm_rect){0,0,rects[i][0]<<16,rects[i][1]<<16};
+   state.base.dst=(struct drm_rect){0,0,rects[i][2],rects[i][3]};
+   assert(check()==0);
+   host_underscan=true;assert(check()==0);assert(state.has_scaled_dst);
+   if(i<2) assert(state.scaled_dst.w==rects[i][2]&&state.scaled_dst.h==rects[i][3]);
+   else assert(state.scaled_dst.w==1768&&state.scaled_dst.h==982);
+   host_underscan=false;
+  }
+  crtc_state.adjusted_mode=(struct drm_display_mode){.hdisplay=2560,.vdisplay=1664};
+#endif
+
   /* Scaled destination mapping below 32 px rejected with -EINVAL. */
   crtc_state.mode=(struct drm_display_mode){.hdisplay=5120,.vdisplay=3328};
   state.base.src=(struct drm_rect){0,0,60<<16,60<<16};
   state.base.dst=(struct drm_rect){0,0,60,60};
   assert(check()==-EINVAL);
 
-  /* Camera privacy indicator stays anchored top-right across 0.80x -> native round-trip. */
+#if HAS_NATIVE_INDICATOR
+  /* The reserved plane delegates to the native renderer in scaled and native modes. */
   init(&fmt_XRGB8888,48,48,DRM_FORMAT_MOD_LINEAR);
   host_scaling_enabled=true;host_crtc.dcp=&host_dcp_pdev;host_plane.indicator=true;
   crtc_state.mode=(struct drm_display_mode){.hdisplay=2048,.vdisplay=1332};
   crtc_state.adjusted_mode=(struct drm_display_mode){.hdisplay=2560,.vdisplay=1664};
-  state.base.crtc_x=2500;state.base.crtc_y=12;state.base.crtc_w=48;state.base.crtc_h=48;
+  state.base.crtc_x=0;state.base.crtc_y=0;state.base.crtc_w=48;state.base.crtc_h=48;
   state.base.src=(struct drm_rect){0,0,48<<16,48<<16};
-  state.base.dst=(struct drm_rect){1988,12,2036,60};
+  state.base.dst=(struct drm_rect){0,0,48,48};
   assert(check()==0);
-  assert(state.base.crtc_x==2048-48-DCP_INDICATOR_MARGIN);
+  assert(host_indicator_checks==1);
+  assert(state.base.crtc_x==(2560-48)/2);
   update();
-  assert(state.dst_rect.x==2560-48-DCP_INDICATOR_MARGIN&&state.dst_rect.y==DCP_INDICATOR_MARGIN&&state.dst_rect.w==48&&state.dst_rect.h==48);
+  assert(state.dst_rect.x==(2560-48)/2&&state.dst_rect.y==0);
+  assert(state.dst_rect.w==48&&state.dst_rect.h==48);
 
-  /* Return to native 2560x1664 (scaled == false): crtc_x must re-anchor back to 2500. */
-  crtc_state.mode=(struct drm_display_mode){.hdisplay=2560,.vdisplay=1664};
-  crtc_state.adjusted_mode=(struct drm_display_mode){.hdisplay=2560,.vdisplay=1664};
-  state.base.dst=(struct drm_rect){state.base.crtc_x,12,state.base.crtc_x+48,60};
+  crtc_state.mode=crtc_state.adjusted_mode;
   assert(check()==0);
-  assert(state.base.crtc_x==2560-48-DCP_INDICATOR_MARGIN);
-  puts("PASS scaled plane geometry, viewport mapping, and indicator re-anchoring");
+  assert(host_indicator_checks==2);
+  assert(state.base.crtc_x==(2560-48)/2);
+  puts("PASS scaled plane geometry, viewport mapping, and native indicator placement");
+#else
+  /* The capture indicator is no plane: it has its own swap slot (dcp-indicator.c). */
+  puts("PASS scaled plane geometry and viewport mapping");
+#endif
 #else
   puts("SKIP no hardware scaling helpers");
 #endif
@@ -641,8 +697,6 @@ MUTATIONS = {
                                 'if (((u64)dst_w > (u64)src_w * 4 || (u64)dst_h > (u64)src_h * 4 ||\n\t    (u64)src_w > (u64)dst_w * 2 || (u64)src_h > (u64)dst_h * 2) && false)'),
     'scaled-plane-check-skipped': ('if (scaled)\n\t\treturn apple_plane_check_scaled(',
                                    'if (scaled && false)\n\t\treturn apple_plane_check_scaled('),
-    'indicator-reanchor-skipped': ('if (to_apple_plane(plane)->indicator && fb &&\n\t    crtc_state->mode.hdisplay > 0)',
-                                   'if (to_apple_plane(plane)->indicator && fb &&\n\t    crtc_state->mode.hdisplay > 0 && scaled)'),
     'scaled-dst-update-ignored': ('new_state->dst_rect = new_state->has_scaled_dst ?',
                                   'new_state->dst_rect = (new_state->has_scaled_dst && false) ?'),
     'scale-header-none-as-aspect': ('case DRM_MODE_SCALE_NONE:\n\t\tif (virt_w != phys_w || virt_h != phys_h)\n\t\t\treturn -EINVAL;',

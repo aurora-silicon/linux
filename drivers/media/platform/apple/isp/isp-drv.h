@@ -163,6 +163,8 @@ struct isp_preset {
 	struct coord crop_size;
 	/* Processed P010 geometry established by preview or a config reply. */
 	bool p010;
+	/* The sensor config's own rate limit, fps in 8.8; 0: not sent */
+	u16 max_rate;
 };
 
 struct apple_isp_hw {
@@ -305,6 +307,9 @@ struct apple_isp_hw {
 
 	/* Expose Desk View (1920x1440 NV12, config 6 + tile GDC) as a second video device. */
 	bool desk_view;
+
+	/* Offer 1080p60 / 720p60 / 480p60 from IMX958 sensor config 7 when fps60=Y. */
+	bool fps60;
 };
 
 enum isp_sensor_id {
@@ -386,6 +391,8 @@ struct isp_format {
 #define ISP_LSC_MAX_GRID_X		27
 #define ISP_LSC_MAX_GRID_Y		38
 #define ISP_LSC_MAX_DATA_SIZE		0x2010
+#define ISP_DISTORTION_DATA_SIZE	0x1118
+#define ISP_DISTORTION_DATA_VERSION_OFF	0x10
 
 struct isp_permodule_lsc {
 	bool valid;
@@ -402,11 +409,18 @@ struct apple_isp {
 	struct device *dev;
 	const struct apple_isp_hw *hw;
 	/*
-	 * The DCP presenting the software camera indicator (apple,camera-indicator):
-	 * its node from probe, its device once found when a stream starts.
+	 * The display next to the camera (apple,camera-indicator), whose
+	 * capture privacy indicator every stream needs, and the admission held
+	 * from before the firmware stream starts until it has drained.
 	 */
 	struct device_node *dcp_np;
-	struct device *dcp;
+	struct capture_privacy_handle *privacy;
+	bool capture_indicator_required;
+	/* The camera has its own hardware in-use light (apple,camera-privacy-led). */
+	bool camera_light;
+	bool capture_indicator_asserted;
+	/* The indicator can no longer be shown: no frame is delivered. */
+	bool privacy_revoked;
 	enum isp_firmware_version fw_compat;
 	u32 platform_id;
 	u32 temporal_filter;
@@ -426,6 +440,7 @@ struct apple_isp {
 	int num_channels;
 	struct isp_format fmts[ISP_MAX_CHANNELS];
 	struct isp_permodule_lsc lsc;
+	u8 *distortion_data;
 	unsigned int current_ch;
 
 	struct video_device vdev;
@@ -435,6 +450,7 @@ struct apple_isp {
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl *exposure_priority;
 	struct v4l2_ctrl *power_line_frequency;
+	struct v4l2_ctrl *face_detect;
 	/* read-only exposure report of the last frame, NULL without one */
 	struct v4l2_ctrl *gain;
 	struct v4l2_ctrl *exposure;
@@ -532,6 +548,13 @@ struct apple_isp {
 	void *fw_heap;
 	void *fw_heap_copy;
 	size_t fw_heap_size;
+	/*
+	 * With hw->fw_restart, across a hibernation: the CRC32 of the firmware
+	 * text segment at the freeze. The boot that resumes the image must have
+	 * loaded the same text again for the firmware to start (apple_isp_restore()).
+	 */
+	u32 fw_text_crc;
+	bool fw_text_crc_valid;
 	/* hw, as this device runs it (see apple_isp_select_hw()) */
 	struct apple_isp_hw hw_local;
 	struct isp_surf *log_surf;
@@ -573,6 +596,8 @@ struct apple_isp {
 	 */
 	bool ane_untested;
 	bool ane_failed;
+	/* Face detection was enabled for this stream and starts with it. */
+	bool face_detection;
 	struct workqueue_struct *wq;
 
 	int num_ipc_chans;
@@ -716,11 +741,6 @@ static inline unsigned int isp_num_rendered(struct apple_isp *isp)
 static inline unsigned int isp_num_meta(struct apple_isp *isp)
 {
 	return isp_is_p010(isp) ? 8 : ISP_MAX_BUFFERS;
-}
-
-static inline bool apple_isp_camera_indicator(const struct apple_isp *isp)
-{
-	return !!isp->dcp;
 }
 
 #endif /* __ISP_DRV_H__ */

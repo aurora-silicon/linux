@@ -987,6 +987,9 @@ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
 
 	NV_DEBUG(drm, "evicting buffers...\n");
 
+	if (nvxx_fb(drm) && nvxx_fb(drm)->ram)
+		gp100_ram_idle_touch(nvxx_fb(drm)->ram);
+
 	man = ttm_manager_type(&drm->ttm.bdev, TTM_PL_VRAM);
 	ttm_resource_manager_evict_all(&drm->ttm.bdev, man);
 

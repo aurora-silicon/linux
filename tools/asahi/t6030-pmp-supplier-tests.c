@@ -15,6 +15,7 @@
 #define DL_FLAG_AUTOREMOVE_CONSUMER 1
 #define OF_RECONFIG_REMOVE_PROPERTY 1
 #define BIT_ULL(n) (1ULL << (n))
+#define READ_ONCE(x) (x)
 typedef uint64_t u64;
 typedef uint32_t u32;
 typedef uint16_t u16;
@@ -32,10 +33,20 @@ struct device_node {
 	struct device_node *power_domain;
 	struct property *no_auto_pm;
 };
+
+enum dl_dev_state {
+	DL_DEV_NO_DRIVER,
+	DL_DEV_DRIVER_BOUND,
+	DL_DEV_UNBINDING,
+};
+
 struct device {
 	struct device_node *of_node;
 	int refs;
 	bool bound;
+	struct {
+		enum dl_dev_state status;
+	} links;
 };
 struct platform_device {
 	struct device dev;
@@ -66,6 +77,7 @@ struct apple_pmp_report_offsets {
 	bool defer_requests;
 	const char *name, *fallback, *pwrstate;
 	bool start_at_probe;
+	bool floor_through_sleep_entry;
 	u64 sleep_keep;
 };
 
@@ -172,6 +184,7 @@ static const void *pmp_data;
 static struct device *pmp_device;
 /* Set only while the PMP is stopped for a system sleep, which this test never does. */
 static bool pmp_asleep;
+static bool pmp_restore_failed;
 static int pmp_lock, ready_calls, add_calls, add_result;
 static int remove_calls;
 static int poll_calls, device_locked, power_calls, power_result, link_calls;
@@ -346,6 +359,14 @@ static struct platform_device *of_find_device_by_node(struct device_node *node)
 	pdev->dev.refs++;
 	return pdev;
 }
+
+static void device_lock(struct device *dev)
+{
+	assert(!device_locked);
+	assert(dev == &supplier);
+	device_locked = 3;
+}
+
 static bool device_trylock(struct device *dev)
 {
 	assert(!device_locked);
@@ -357,7 +378,10 @@ static bool device_trylock(struct device *dev)
 }
 static void device_unlock(struct device *dev)
 {
-	assert(device_locked == (dev == &native_report.dev ? 1 : 2));
+	int expect = dev == &supplier ? 3 :
+		     dev == &native_report.dev ? 1 : 2;
+
+	assert(device_locked == expect);
 	device_locked = 0;
 }
 static bool device_is_bound(const struct device *dev)
@@ -414,6 +438,7 @@ static struct device_link *
 device_link_add(struct device *con, struct device *sup, unsigned int flags)
 {
 	assert(con == &consumer && sup == &supplier && sup->refs > 0);
+	assert(device_locked == 3);
 	assert(flags == DL_FLAG_AUTOREMOVE_CONSUMER && !pmp_lock);
 	link_calls++;
 	return link_ok ? &link : NULL;
@@ -530,7 +555,9 @@ static void reset(void)
 				      .reg = 17,
 				      .sibling = &entry7,
 				      .parent = &report14 };
-	supplier = (struct device){ .of_node = &supplier_node, .bound = true };
+	supplier = (struct device){ .of_node = &supplier_node,
+				    .bound = true,
+				    .links = { .status = DL_DEV_DRIVER_BOUND } };
 	consumer = (struct device){ .of_node = &gpu };
 	native_report = (struct platform_device){ .dev = { .of_node = &report25,
 							   .bound = true } };

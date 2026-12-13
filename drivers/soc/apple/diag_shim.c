@@ -884,6 +884,10 @@ int sep_diag_register(struct device *dev, const char *profile,
 	atomic_set(&sep_diag.trusted, SEP_DIAG_TRUSTED_UNKNOWN);
 	/* So do the failure counts: they are documented as counts since probe. */
 	sep_diag_bind_counts_reset(&sep_diag.bind);
+	/* And the attach and bring-up times and the key store's state. */
+	atomic64_set(&sep_diag.attach_ns, 0);
+	atomic64_set(&sep_diag.ready_ns, 0);
+	atomic_set(&sep_diag.keystore, SEP_DIAG_KEYSTORE_UNKNOWN);
 
 	ret = devm_device_add_group(dev, &sep_diag_group);
 	if (ret)

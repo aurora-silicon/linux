@@ -47,7 +47,7 @@ def compute_order():
 #![allow(dead_code)]
 use std::sync::atomic::{AtomicUsize,AtomicBool,Ordering};
 type Result<T=()> = std::result::Result<T,i32>;
-const ECANCELED:i32=-125;const EIO:i32=-5;const EFAULT:i32=-14;const EINVAL:i32=-22;
+const ECANCELED:i32=-125;const EIO:i32=-5;const EFAULT:i32=-14;const EINVAL:i32=-22;const ENOMEM:i32=-12;
 mod g17 {
 pub mod fw {
  pub mod compute_pool {
@@ -72,7 +72,7 @@ pub mod command {
 }
 pub mod runtime {
  use super::*;
- use crate::{Result,ECANCELED,EIO,EFAULT,EINVAL};
+ use crate::{Result,ECANCELED,EIO,EFAULT,EINVAL,ENOMEM};
  use std::sync::atomic::{AtomicUsize,AtomicBool,Ordering};
  pub struct Status(pub i32);
  impl Status {fn get(&self)->i32{self.0}}
@@ -80,9 +80,10 @@ pub mod runtime {
  impl Context {fn status(&self)->&Status{&self.status} fn is_current(&self)->bool{true} fn is_m5(&self)->bool{self.m5}}
  pub struct Shared {pub compute_blocks:usize,pub active_cores:u32,pub crashed:AtomicBool}
  pub struct Admission;
- pub struct Backend {pub shared:Shared,pub physical:AtomicUsize,pub closed:AtomicBool,pub context:Context}
+ pub struct Backend {pub shared:Shared,pub physical:AtomicUsize,pub reserved:AtomicUsize,pub refuse:AtomicBool,pub closed:AtomicBool,pub context:Context}
  impl Backend {
   pub fn ensure_compute(&self,_:freelist::ComputeCapacity,_:&Admission)->Result {self.physical.fetch_add(1,Ordering::SeqCst);Ok(())}
+  pub fn provision_compute(&self,_:freelist::ComputeCapacity)->Result {if self.refuse.load(Ordering::SeqCst){return Err(ENOMEM);}self.reserved.fetch_add(1,Ordering::SeqCst);Ok(())}
 ''' + method('runtime.rs', 'pub(super) fn compute_capacity(').replace('pub(super) ', 'pub ', 1) + '\n' + method('runtime.rs', 'fn admission_open(').replace('fn ', 'pub fn ', 1) + r'''
  }
  pub trait Api {fn ensure_compute(&self,command:&command::Validated)->Result;}
@@ -94,7 +95,7 @@ pub mod runtime {
 use g17::{command::{ScratchRequest,Validated},freelist::ComputeCapacity,fw::m5::pool::PoolGeometry,render_resources::Plan,runtime::*};
 fn compute(pages:u16)->Validated {Validated::Compute{plan:None,scratch:ScratchRequest(pages)}}
 fn backend(cores:u32,m5:bool)->Backend {
- Backend{shared:Shared{compute_blocks:21,active_cores:cores,crashed:AtomicBool::new(false)},physical:AtomicUsize::new(0),closed:AtomicBool::new(false),context:Context{status:Status(0),m5}}
+ Backend{shared:Shared{compute_blocks:21,active_cores:cores,crashed:AtomicBool::new(false)},physical:AtomicUsize::new(0),reserved:AtomicUsize::new(0),refuse:AtomicBool::new(false),closed:AtomicBool::new(false),context:Context{status:Status(0),m5}}
 }
 fn main(){
  let backend=backend(10,false);
@@ -102,12 +103,18 @@ fn main(){
  // final host signal cannot be submitted if ioctl admission blocks on channels.
  for _client in 0..4 {for _queue in (0..9).rev() {<Backend as Api>::ensure_compute(&backend,&compute(0)).unwrap();}}
  assert_eq!(backend.physical.load(Ordering::SeqCst),0,"unsignalled work must not pin physical capacity");
+ assert_eq!(backend.reserved.load(Ordering::SeqCst),36,"each SUBMIT reserves what its publication needs");
+ // A reserve SUBMIT cannot fill is that SUBMIT's error.
+ backend.refuse.store(true,Ordering::SeqCst);
+ assert_eq!(<Backend as Api>::ensure_compute(&backend,&compute(0)),Err(ENOMEM),"a refused reserve must fail the SUBMIT");
+ backend.refuse.store(false,Ordering::SeqCst);
  assert_eq!(backend.compute_capacity(&compute(3)),Ok(ComputeCapacity::Blocks(24)));
  Backend::ensure_compute(&backend,backend.compute_capacity(&compute(0)).unwrap(),&Admission).unwrap();
  assert_eq!(backend.physical.load(Ordering::SeqCst),1);
  let invalid=self::backend(0,false);
  assert_eq!(<Backend as Api>::ensure_compute(&invalid,&compute(0)),Err(-22));
  assert_eq!(invalid.physical.load(Ordering::SeqCst),0);
+ assert_eq!(invalid.reserved.load(Ordering::SeqCst),0,"invalid sizing reserves nothing");
  assert_eq!(<Backend as Api>::ensure_compute(&backend,&Validated::Render),Err(EINVAL));
  // M5 sizes a compute pool by its plan's geometry; that, too, admits nothing physical.
  let m5=self::backend(0,true);
@@ -123,10 +130,10 @@ fn main(){
  println!("PASS closed builders cannot install after logical close; production ioctl sizing validates 36 reverse-order submissions without physical admission, on G17P and M5; invalid sizing consumes no channel");
 }
 '''
-    fixed = 'self.compute_capacity(command).map(|_| ())'
+    fixed = 'self.compute_capacity(command).and_then(|required| self.provision_compute(required))'
     assert code.count(fixed) == 1
     with tempfile.TemporaryDirectory(prefix='g17-admission-order-') as tmp:
-        for name, source in [('fixed', code), ('eager-physical-admission', code.replace(fixed, 'self.compute_capacity(command).and_then(|required| Backend::ensure_compute(self, required, &Admission))')), ('ignore-logical-close', code.replace('self.closed.load(Ordering::Acquire)', 'false'))]:
+        for name, source in [('fixed', code), ('eager-physical-admission', code.replace(fixed, 'self.compute_capacity(command).and_then(|required| Backend::ensure_compute(self, required, &Admission))')), ('skip-reserve', code.replace(fixed, 'self.compute_capacity(command).map(|_| ())')), ('ignore-logical-close', code.replace('self.closed.load(Ordering::Acquire)', 'false'))]:
             path = Path(tmp) / (name + '.rs')
             binary = path.with_suffix('')
             path.write_text(source)
@@ -136,7 +143,7 @@ fn main(){
                 assert result.returncode == 0, result.stderr
                 print(result.stdout.strip())
             else:
-                assert result.returncode != 0 and ('must not pin physical capacity' if name == 'eager-physical-admission' else 'closed constructor must not install') in result.stderr, result.stderr
+                assert result.returncode != 0 and {'eager-physical-admission': 'must not pin physical capacity', 'skip-reserve': 'each SUBMIT reserves', 'ignore-logical-close': 'closed constructor must not install'}[name] in result.stderr, result.stderr
                 print('PASS negative control:', name)
 
 
@@ -171,6 +178,8 @@ def held_fixture():
         'fn release(', 'fn set_held(', 'fn retained(', 'fn used(',
         'fn rehabilitate(', 'fn pair_drained(', 'fn reclaim_sibling('])
     pool = '\n'.join(item(source, name) for name in [
+        'fn queue_generation(', 'fn queue_count(', 'fn pack_queues(',
+        'fn release_queue_count(',
         'pub(crate) fn try_reserve_queue_reclaiming(',
         'pub(crate) fn set_held(', 'pub(crate) fn release_owner(',
         'pub(crate) fn pair_drained(', 'pub(crate) fn note_build_room(',
@@ -179,7 +188,7 @@ def held_fixture():
         'pub(crate) fn killed_pair_free('])
     return r'''
 #![allow(dead_code, unused_macros)]
-use std::sync::{Arc, Mutex, MutexGuard, atomic::{AtomicU32, AtomicUsize, Ordering::{self, SeqCst}}};
+use std::sync::{Arc, Mutex, MutexGuard, atomic::{AtomicU64, AtomicUsize, Ordering::{self, SeqCst}}};
 type Result<T = ()> = std::result::Result<T, i32>;
 const ENOSPC: i32 = -28;
 const EIO: i32 = -5;
@@ -200,10 +209,10 @@ mod cfg {
 }
 type KVec<T> = Vec<T>;
 struct InFlight;
-struct QueueSlot { pool: Arc<Pool> }
+struct QueueSlot { pool: Arc<Pool>, generation: u32 }
 impl Drop for QueueSlot {
     fn drop(&mut self) {
-        self.pool.queues.fetch_sub(1, Ordering::AcqRel);
+        self.pool.release_queue_count(self.generation);
         self.pool.notify_queue_waiters();
     }
 }
@@ -213,7 +222,7 @@ enum Plan { Wait, Pair(u8), Join(u8), Any }
 }
 struct Lock(Mutex<State>);
 impl Lock { fn lock(&self) -> MutexGuard<'_, State> { self.0.lock().unwrap() } }
-struct Pool { state: Lock, queues: AtomicU32, max_queues: u32, wakes: AtomicUsize, queue_wakes: AtomicUsize }
+struct Pool { state: Lock, queues: AtomicU64, max_queues: u32, wakes: AtomicUsize, queue_wakes: AtomicUsize }
 impl Pool {
     fn returned(&self) { self.wakes.fetch_add(1, SeqCst); }
     fn notify_queue_waiters(&self) { self.queue_wakes.fetch_add(1, SeqCst); }
@@ -237,7 +246,7 @@ fn crowded(closed: &[usize]) -> State {
 fn pool(state: State) -> Arc<Pool> {
     Arc::new(Pool {
         state: Lock(Mutex::new(state)),
-        queues: AtomicU32::new(0),
+        queues: AtomicU64::new(0),
         max_queues: (SLOTS - 1) as u32,
         wakes: AtomicUsize::new(0),
         queue_wakes: AtomicUsize::new(0),
@@ -643,6 +652,7 @@ mod g17 {
         }
         impl Registry {
             pub fn release_compute(&mut self, _: u64) -> Result { Ok(()) }
+            pub fn close_reserve(&mut self, _: u64) -> Option<()> { None }
             pub fn note_build_room(&self) {}
 """ + item(render_teardown, 'pub(in crate::g17::runtime) fn release_render(') + '\n' + runtime + r"""
         }
