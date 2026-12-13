@@ -323,3 +323,44 @@
 &usb4_1_acio_die1 {
 	apple,pcie-tunnel = <&usb4_1_pcie_tunnel_die1>;
 };
+
+/* Match die 0 CPUs in t600x-common.dtsi so all 20 cores expose cooling cells. */
+&cpu_e10 {
+	#cooling-cells = <2>;
+};
+
+&cpu_e11 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p20 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p21 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p22 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p23 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p30 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p31 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p32 {
+	#cooling-cells = <2>;
+};
+
+&cpu_p33 {
+	#cooling-cells = <2>;
+};

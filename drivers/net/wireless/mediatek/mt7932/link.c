@@ -365,7 +365,7 @@ static int mt_retire_connection(struct mt7932 *m)
 	unsigned long flags, deadline;
 	unsigned int i;
 	bool drained, event_received;
-	int ret = 0;
+	int irq, ret = 0;
 
 	if (READ_ONCE(m->stopping))
 		return -ESHUTDOWN;
@@ -434,7 +434,9 @@ static int mt_retire_connection(struct mt7932 *m)
 	 * claiming this is a firmware generation fence. Single-flight firmware
 	 * lifecycle ordering remains necessary for asynchronous EE events.
 	 */
-	synchronize_irq(m->pdev->irq);
+	irq = pci_irq_vector(m->pdev, 0);
+	if (irq > 0)
+		synchronize_irq(irq);
 	flush_work(&m->cal_work);
 	mutex_lock(&m->command_mutex);
 	spin_lock_irqsave(&m->response_lock, flags);
@@ -599,13 +601,14 @@ static int mt_connect_attempt(struct mt7932 *m, bool *submitted,
 			      bool *peer_owned, bool *auth_submitted, bool retry)
 {
 	u8 *body, mac[8] = {}, queue[32];
+	const u16 length = m->join_length;
 	unsigned long deadline, timeout;
 	int ret;
 
 	ret = mt_connect_prepare(m, peer_owned);
 	if (ret)
 		return ret;
-	body = kzalloc(856, GFP_KERNEL);
+	body = kzalloc(length, GFP_KERNEL);
 	ret = body ? 0 : -ENOMEM;
 	if (ret)
 		goto out;
@@ -619,16 +622,17 @@ static int mt_connect_attempt(struct mt7932 *m, bool *submitted,
 		if (ret)
 			goto free;
 	}
-	ret = mt7932_connect_body(body, 856, m->connect_ssid, m->connect_ssid_length,
-		m->connect_open || m->connect_owe ? NULL : m->connect_pmk, m->connect_bssid,
-		m->connect_band, m->connect_channel, 20, 2, &m->peer_ids, m->connect_open,
-		m->connect_sae_pwd_length ? m->connect_sae_pwd : NULL,
-		m->connect_sae_pwd_length, m->connect_owe);
+	ret = mt7932_connect_body(body, length, m->connect_ssid, m->connect_ssid_length,
+				  m->connect_open || m->connect_owe ? NULL : m->connect_pmk,
+				  m->connect_bssid, m->connect_band, m->connect_channel,
+				  20, 2, &m->peer_ids, m->connect_open,
+				  m->connect_sae_pwd_length ? m->connect_sae_pwd : NULL,
+				  m->connect_sae_pwd_length, m->connect_owe);
 	if (ret < 0)
 		goto free;
 	if (m->connect_akm == WLAN_AKM_SUITE_PSK ||
 	    m->connect_akm == WLAN_AKM_SUITE_PSK_SHA256) {
-		ret = mt7932_connect_psk_akm(body, 856, m->connect_akm);
+		ret = mt7932_connect_psk_akm(body, length, m->connect_akm);
 		if (ret)
 			goto free;
 	}
@@ -671,7 +675,7 @@ identity:
 		ret = mt_power_init(m);
 	ret = ret ?: READ_ONCE(m->connect_error);
 	if (!ret)
-		ret = mt_request_ext(m, 0xea, 0x40, true, true, false, body, 856);
+		ret = mt_request_ext(m, 0xea, 0x40, true, true, false, body, length);
 free:
 	kfree_sensitive(body);
 	memzero_explicit(m->connect_pmk, sizeof(m->connect_pmk));

@@ -80,7 +80,7 @@
 /arm-io/spi4/dp855/lcd-sswp /arm-io/spi4/dp855@0x71 -> MISSING
 /arm-io/spi4/dp855/lcd-ss /arm-io/spi4/dp855@0x40 -> MISSING
 /arm-io/spi4/dp855/tcon-registers /arm-io/spi4/dp855@0x0 -> MISSING
-/arm-io/spi4/dp855/lcd-eeprom /arm-io/spi4/dp855@0x0 -> MISSING
+/arm-io/spi4/dp855/lcd-eeprom /arm-io/spi4/dp855@0x0 -> WAIVED: Firmware view of panel nonvolatile storage mediated by DP855; no independently addressed host bus endpoint.
 /arm-io/spi4/display-temp-sens1 /arm-io/spi4@0x70 -> MISSING
 /arm-io/spi4/display-temp-sens2 /arm-io/spi4@0x71 -> MISSING
 /arm-io/spi4/display-temp-sens3 /arm-io/spi4@0x72 -> MISSING

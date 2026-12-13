@@ -2426,6 +2426,7 @@ static const struct apple_sleep_ops t6040_sleep_ops = {
 };
 
 static const struct apple_sleep_soc t6040_sleep_soc = {
+	.ps_reg_name = "soc-east",
 	.ps = {
 		.ans = PS_ANS,
 		.apcie_gp = PS_APCIE_GP,

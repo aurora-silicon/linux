@@ -132,6 +132,8 @@ static const char *const modes[] = {
 /* Unrecognized commands will be replaced with "!CMD" */
 #define INVALID_CMD(_cmd_)		(_cmd_ == 0x444d4321)
 
+#define TPS_CMD_IDLE_POLL_US		10000
+
 static enum power_supply_property tps6598x_psy_props[] = {
 	POWER_SUPPLY_PROP_USB_TYPE,
 	POWER_SUPPLY_PROP_ONLINE,
@@ -498,7 +500,57 @@ static int tps6598x_exec_cmd(struct tps6598x *tps, const char *cmd,
 				     out_len, out_data, 1000, 0);
 }
 
-static int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role)
+/**
+ * tipd_cmd_wait_idle - wait for the controller to end the command it is running
+ * @tps: the controller
+ * @timeout_ms: how long to wait
+ * @busy: if not NULL, set to the command still running at the end, or 0
+ *
+ * The command register holds a command's 4CC until the controller has ended it, and then
+ * reads 0, or "!CMD" for a command it did not know. That is the controller's only report of a
+ * command's end. A command that this driver gave up waiting for, or that a reboot cut short,
+ * keeps running, and the next command written meanwhile is refused (-EBUSY). A read that
+ * fails is taken as the controller still being busy, as a bus with a busy controller on it can
+ * fail reads.
+ *
+ * Return: 0 once the controller is idle, -ETIMEDOUT if a command is still running at the end,
+ * or the error of the last read if the register could not be read until then.
+ */
+int tipd_cmd_wait_idle(struct tps6598x *tps, unsigned int timeout_ms, u32 *busy)
+{
+	unsigned long timeout = jiffies + msecs_to_jiffies(timeout_ms);
+	u32 val = 0;
+	int ret;
+
+	if (busy)
+		*busy = 0;
+	for (;;) {
+		ret = tps6598x_read32(tps, TPS_REG_CMD1, &val);
+		if (!ret && (!val || INVALID_CMD(val)))
+			return 0;
+		if (time_is_before_jiffies(timeout))
+			break;
+		usleep_range(TPS_CMD_IDLE_POLL_US, TPS_CMD_IDLE_POLL_US + TPS_CMD_IDLE_POLL_US / 4);
+	}
+	if (ret)
+		return ret;
+	if (busy)
+		*busy = val;
+	return -ETIMEDOUT;
+}
+EXPORT_SYMBOL_GPL(tipd_cmd_wait_idle);
+
+/*
+ * Write a command without the check that the controller has ended the last one. Only for a
+ * reset of a controller whose last command does not end (see tipd_cmd_wait_idle()).
+ */
+int tipd_cmd_write_busy(struct tps6598x *tps, const char *cmd)
+{
+	return tps6598x_write_4cc(tps, TPS_REG_CMD1, cmd);
+}
+EXPORT_SYMBOL_GPL(tipd_cmd_write_busy);
+
+VISIBLE_IF_KUNIT int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role)
 {
 	const char *cmd = (role == TYPEC_DEVICE) ? "SWUF" : "SWDF";
 	struct tps6598x *tps = typec_get_drvdata(port);
@@ -522,7 +574,7 @@ static int tps6598x_dr_set(struct typec_port *port, enum typec_data_role role)
 	if (ret)
 		goto out_unlock;
 
-	if (role != TPS_STATUS_TO_TYPEC_DATAROLE(status)) {
+	if (!(status & TPS_STATUS_PLUG_PRESENT) || role != TPS_STATUS_TO_TYPEC_DATAROLE(status)) {
 		ret = -EPROTO;
 		goto out_unlock;
 	}
@@ -534,6 +586,7 @@ out_unlock:
 
 	return ret;
 }
+EXPORT_SYMBOL_IF_KUNIT(tps6598x_dr_set);
 
 /*
  * After a PR_Swap is accepted, the initial sink waits up to tPSSourceOff
@@ -997,9 +1050,10 @@ static int cd321x_typec_update_mode(struct tps6598x *tps,
 		 * disconnects and retrains the link anew, matching an
 		 * uncoalesced HPD drop. A port with a displayport reference
 		 * reports the pulse out of band instead, as a disconnect and
-		 * a connect (see cd321x_update_work()).
+		 * a connect (see cd321x_update_work()). A port whose DT gives
+		 * apple,no-hpd-synthesis reports none.
 		 */
-		hpd_pulse = !tps->h17_display &&
+		hpd_pulse = !tps->no_hpd_synthesis &&
 			    !(IS_REACHABLE(CONFIG_DRM) && cd321x->connector_fwnode) &&
 			    cd321x->state_valid &&
 			    cd321x->state.alt == cd321x->port_altmode_dp &&
@@ -1546,11 +1600,13 @@ static void cd321x_update_work(struct work_struct *work)
 		goto retry;
 	tipd_boot_host_started(tps, new_role);
 
-	/* A new USB4 route can disturb another port on the shared fabric. */
+	/*
+	 * A new USB4 route can disturb another port on the shared fabric: have
+	 * the display side probe this one again, unless its DT says the display
+	 * side takes only the controller's own HPD reports.
+	 */
 	if (IS_REACHABLE(CONFIG_DRM) && cd321x->connector_fwnode &&
-	    !of_machine_is_compatible("apple,t8140") &&
-	    !of_machine_is_compatible("apple,t8142") &&
-	    usb4_started && !cd321x->display_route_active)
+	    !tps->no_hpd_synthesis && usb4_started && !cd321x->display_route_active)
 		drm_connector_oob_hotplug_event(cd321x->connector_fwnode,
 						connector_status_unknown);
 
@@ -2452,6 +2508,7 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 {
 	struct tps6598x *tps = data;
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+	bool plug, power;
 	u64 event = 0;
 	u32 status;
 	int ret;
@@ -2491,13 +2548,16 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 	if (!tps6598x_read_status(tps, &status))
 		goto err_lost;
 
-	if (event & CD321X_INT_POWER_EVENTS) {
-		if (!tps->data->read_power_status(tps))
-			goto err_lost;
-	}
+	/* A plug event can arrive without separate power or data updates. */
+	plug = (event & APPLE_CD_REG_INT_PLUG_EVENT) ||
+	       ((status ^ tps->status) & TPS_STATUS_PLUG_PRESENT);
+	power = plug || (event & CD321X_INT_POWER_EVENTS);
+	if (power && !tps->data->read_power_status(tps))
+		goto err_lost;
+
 	/* The identity can arrive after the contract, before a mode is entered. */
-	if ((event & (CD321X_INT_POWER_EVENTS |
-		      APPLE_CD_REG_INT_DATA_STATUS_UPDATE)) &&
+	if ((status & TPS_STATUS_PLUG_PRESENT) &&
+	    (power || (event & APPLE_CD_REG_INT_DATA_STATUS_UPDATE)) &&
 	    TPS_POWER_STATUS_PWROPMODE(tps->pwr_status) == TYPEC_PWR_MODE_PD) {
 		if (tps6598x_read_partner_identity(tps)) {
 			dev_err(tps->dev, "failed to read partner identity\n");
@@ -2505,10 +2565,12 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 		}
 	}
 
-	if (event & (APPLE_CD_REG_INT_DATA_STATUS_UPDATE |
-		     (cd321x_irq_mask(tps) & SN201202X_INT_DP_SID_UPDATE)))
+	if ((plug && (status & TPS_STATUS_PLUG_PRESENT)) ||
+	    (event & (APPLE_CD_REG_INT_DATA_STATUS_UPDATE |
+		      (cd321x_irq_mask(tps) & SN201202X_INT_DP_SID_UPDATE)))) {
 		if (!tps->data->read_data_status(tps))
 			goto err_lost;
+	}
 	if (event & cd321x_irq_mask(tps) & SN201202X_INT_DP_SID_UPDATE)
 		cd321x_dp_sid_event(container_of(tps, struct cd321x, tps));
 
@@ -3227,6 +3289,21 @@ VISIBLE_IF_KUNIT int cd321x_tbt_watch_late(struct cd321x *cd321x,
 	return 0;
 }
 EXPORT_SYMBOL_IF_KUNIT(cd321x_tbt_watch_late);
+
+/*
+ * At shutdown: no worker runs again, so none sends the controller a command. Unlike
+ * cd321x_stop_work(), the Thunderbolt and display notifiers stay registered: what they queue
+ * is dropped, and the routes are left as they are.
+ */
+static void cd321x_shutdown(struct tps6598x *tps)
+{
+	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+
+	disable_work_sync(&cd321x->tbt_attach_work);
+	disable_delayed_work_sync(&cd321x->resume_work);
+	disable_delayed_work_sync(&cd321x->update_work);
+	disable_delayed_work_sync(&cd321x->rearm_work);
+}
 
 /* Separate so that the KUnit tests can drive the workers without a port. */
 VISIBLE_IF_KUNIT void cd321x_init_work(struct cd321x *cd321x)
@@ -4530,8 +4607,7 @@ int tipd_init(struct tps6598x *tps)
 		return -EPROBE_DEFER;
 
 	dev_dbg(tps->dev, "Type-C probe start\n");
-	tps->h17_display = of_machine_is_compatible("apple,t8140") ||
-			   of_machine_is_compatible("apple,t8142");
+	tps->no_hpd_synthesis = device_property_read_bool(tps->dev, "apple,no-hpd-synthesis");
 	tps->reset = devm_gpiod_get_optional(tps->dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(tps->reset))
 		return dev_err_probe(tps->dev, PTR_ERR(tps->reset),
@@ -4740,7 +4816,8 @@ err_reset_controller:
 }
 EXPORT_SYMBOL_GPL(tipd_init);
 
-void tipd_shutdown(struct tps6598x *tps)
+/* Stop a USB4 session first when its switch asks for a PD-ordered stop. */
+VISIBLE_IF_KUNIT void tipd_shutdown_usb4(struct tps6598x *tps)
 {
 	struct cd321x *cd;
 	bool ordered;
@@ -4759,7 +4836,7 @@ void tipd_shutdown(struct tps6598x *tps)
 	if (ret)
 		dev_err(tps->dev, "USB4 shutdown incomplete: %d\n", ret);
 }
-EXPORT_SYMBOL_GPL(tipd_shutdown);
+EXPORT_SYMBOL_IF_KUNIT(tipd_shutdown_usb4);
 
 void tipd_remove(struct tps6598x *tps)
 {
@@ -4887,6 +4964,40 @@ void tipd_usb_wake(struct tps6598x *tps, bool asleep)
 }
 EXPORT_SYMBOL_GPL(tipd_usb_wake);
 
+/*
+ * Leave the controller idle for the next boot. A command the controller is still running when
+ * the system restarts is still running when the next kernel probes it: on a J714s an LDCM ran
+ * for more than three seconds after a soft reboot, the bus reported frames that failed their
+ * parity check meanwhile, and the probe failed. Stop the interrupt and the workers, the only
+ * senders of commands once user space is gone, and wait under the device lock, so that no
+ * command of this driver is in flight, for the controller to end the one it runs. The port, its
+ * mux and its USB role are left as they are.
+ */
+void tipd_shutdown(struct tps6598x *tps)
+{
+	u32 busy;
+	int ret;
+
+	/* While the interrupt and the workers still run: the stop sends commands. */
+	tipd_shutdown_usb4(tps);
+	if (tps->irq)
+		disable_irq(tps->irq);
+	else
+		disable_delayed_work_sync(&tps->wq_poll);
+	if (tps->contaminant_ops)
+		tps->contaminant_ops->stop(tps);
+	if (tps->data->shutdown)
+		tps->data->shutdown(tps);
+
+	scoped_guard(mutex, &tps->lock)
+		ret = tipd_cmd_wait_idle(tps, TPS_CMD_MAX_MS, &busy);
+	if (ret == -ETIMEDOUT)
+		dev_warn(tps->dev, "command %.4s still running at shutdown\n", (char *)&busy);
+	else if (ret)
+		dev_warn(tps->dev, "command register unreadable at shutdown: %d\n", ret);
+}
+EXPORT_SYMBOL_GPL(tipd_shutdown);
+
 int tipd_suspend(struct tps6598x *tps)
 {
 	if (tps->wakeup) {
@@ -5001,6 +5112,7 @@ static const struct tipd_data tipd_cd321x_data = {
 	.connect = cd321x_connect,
 	.prepare = cd321x_prepare,
 	.complete = cd321x_complete,
+	.shutdown = cd321x_shutdown,
 };
 
 static const struct tipd_data tipd_tps6598x_data = {
@@ -5082,6 +5194,7 @@ static const struct tipd_data tipd_sn201202x_data = {
 	.connect = cd321x_connect,
 	.prepare = cd321x_prepare,
 	.complete = cd321x_complete,
+	.shutdown = cd321x_shutdown,
 };
 
 const struct tipd_data *tipd_hw_variants[] = {

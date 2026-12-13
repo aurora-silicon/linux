@@ -1112,7 +1112,8 @@ static int apple_pmgr_raise_disp(struct apple_pmgr_misc *misc)
 	if (misc->pmp_owned || !misc->devices[DEV_DISP].base ||
 	    misc->disp_now == active)
 		return 0;
-	if (!misc->idle_disp_pstate && !apple_pmgr_settled_below_active(misc, DEV_DISP)) {
+	if (!misc->idle_disp_pstate && misc->disp_now == U32_MAX &&
+	    !apple_pmgr_settled_below_active(misc, DEV_DISP)) {
 		ret = readl_poll_timeout(misc->devices[DEV_DISP].base + APPLE_CLKGEN_PSTATE,
 					 val, apple_pmgr_rail_confirmed(misc, val, active),
 					 10, APPLE_PMGR_RAISE_TIMEOUT_US);
@@ -1619,6 +1620,7 @@ static bool apple_pmgr_cpus_at_min(void)
 #if IS_ENABLED(CONFIG_APPLE_PMGR_FABRIC_KUNIT_TEST)
 	KUNIT_STATIC_STUB_REDIRECT(apple_pmgr_cpus_at_min);
 #endif
+	cpus_read_lock();
 	for_each_online_cpu(cpu) {
 		bool cpu_idle = false;
 
@@ -1650,12 +1652,15 @@ static bool apple_pmgr_cpus_at_min(void)
 #endif
 		}
 		policy = cpufreq_cpu_get(cpu);
-		if (!policy)
-			return false;
+		if (!policy) {
+			at_min = false;
+			break;
+		}
 		if (READ_ONCE(policy->cur) > policy->cpuinfo.min_freq && !cpu_idle)
 			at_min = false;
 		cpufreq_cpu_put(policy);
 	}
+	cpus_read_unlock();
 	return at_min;
 }
 
@@ -1721,7 +1726,7 @@ static bool apple_pmgr_cpus_at_min_peek(const struct apple_pmgr_misc *misc);
 
 static void apple_pmgr_tiered_eval(struct apple_pmgr_misc *misc, u64 now)
 {
-	unsigned int idle_fab = READ_ONCE(idle_fabric_pstate);
+	unsigned int idle_fab;
 	unsigned int idle_dcs = misc->idle_dcs_pstate;
 	u32 active_fab = misc->devices[DEV_FABRIC].active_state;
 	u32 active_dcs = misc->devices[DEV_DCS].active_state;
@@ -1734,6 +1739,7 @@ static void apple_pmgr_tiered_eval(struct apple_pmgr_misc *misc, u64 now)
 	guard(mutex)(&misc->lock);
 	if (misc->sleeping)
 		return;
+	idle_fab = READ_ONCE(idle_fabric_pstate);
 	/* Leave the tiered load sampler's CPU snapshot untouched. */
 	disp_idle = misc->idle_disp_pstate && misc->voters_ok && !misc->pmp_owned &&
 		    !misc->holds && !misc->dcs_bw_active && !apple_pmgr_voters_active(misc) &&
@@ -1794,7 +1800,7 @@ static void apple_pmgr_tiered_eval(struct apple_pmgr_misc *misc, u64 now)
 
 static void apple_pmgr_idle_eval(struct apple_pmgr_misc *misc)
 {
-	unsigned int idle_fab = READ_ONCE(idle_fabric_pstate);
+	unsigned int idle_fab;
 	unsigned int idle_dcs = misc->idle_dcs_pstate;
 	unsigned int idle_disp = misc->idle_disp_pstate;
 	u32 active_fab = misc->devices[DEV_FABRIC].active_state;
@@ -1815,6 +1821,7 @@ static void apple_pmgr_idle_eval(struct apple_pmgr_misc *misc)
 	scoped_guard(mutex, &misc->lock) {
 		if (misc->sleeping)
 			return;
+		idle_fab = READ_ONCE(idle_fabric_pstate);
 		can_scale_fab = idle_fab &&
 				idle_fab >= misc->devices[DEV_FABRIC].suspend_state &&
 				idle_fab < active_fab;
@@ -1862,13 +1869,16 @@ static void apple_pmgr_idle_work_prompt(struct work_struct *work)
 					  struct apple_pmgr_misc, idle_work_prompt));
 }
 
-static int apple_pmgr_idle_stop(struct apple_pmgr_misc *misc)
+static int apple_pmgr_idle_stop(struct apple_pmgr_misc *misc, bool allow_sleeping)
 {
 	int ret;
 
 	cancel_delayed_work_sync(&misc->idle_work);
 	cancel_delayed_work_sync(&misc->idle_work_prompt);
+	cancel_delayed_work_sync(&misc->idle_work);
 	guard(mutex)(&misc->lock);
+	if (!allow_sleeping && misc->sleeping)
+		return 0;
 	ret = apple_pmgr_raise_fabric(misc);
 	ret = apple_pmgr_raise_dcs(misc) ?: ret;
 	ret = apple_pmgr_raise_disp(misc) ?: ret;
@@ -1882,6 +1892,7 @@ static int idle_fabric_pstate_set(const char *val, const struct kernel_param *kp
 {
 	guard(rwsem_read)(&apple_pmgr_inst_sem);
 	struct apple_pmgr_misc *misc = smp_load_acquire(&apple_pmgr_misc_inst);
+	bool stop_idle = false;
 	unsigned int ps;
 	int ret;
 
@@ -1892,18 +1903,30 @@ static int idle_fabric_pstate_set(const char *val, const struct kernel_param *kp
 		return -EINVAL;
 	if (ps && misc && misc->pmp_owned)
 		return -EBUSY;
-	if (ps && misc && ps < misc->devices[DEV_FABRIC].suspend_state)
+	if (ps && misc &&
+	    (ps < misc->devices[DEV_FABRIC].suspend_state ||
+	     ps > misc->devices[DEV_FABRIC].active_state))
 		return -EINVAL;
 	if (ps && misc && !misc->voters_ok)
 		dev_warn(misc->dev, "idle fabric: not every bandwidth voter was found, staying high\n");
-	WRITE_ONCE(idle_fabric_pstate, ps);
-	WRITE_ONCE(idle_fabric_pstate_explicit, true);
-	if (!misc)
+	if (!misc) {
+		WRITE_ONCE(idle_fabric_pstate, ps);
+		WRITE_ONCE(idle_fabric_pstate_explicit, true);
 		return 0;
-	if (!ps && !misc->idle_dcs_pstate && !misc->idle_disp_pstate)
-		apple_pmgr_idle_stop(misc);
-	else
-		mod_delayed_work(system_freezable_power_efficient_wq, &misc->idle_work, 0);
+	}
+	scoped_guard(mutex, &misc->lock) {
+		WRITE_ONCE(idle_fabric_pstate, ps);
+		WRITE_ONCE(idle_fabric_pstate_explicit, true);
+		if (misc->sleeping)
+			return 0;
+		if (!ps && !misc->idle_dcs_pstate && !misc->idle_disp_pstate)
+			stop_idle = true;
+		else
+			mod_delayed_work(system_freezable_power_efficient_wq,
+					 &misc->idle_work, 0);
+	}
+	if (stop_idle)
+		apple_pmgr_idle_stop(misc, false);
 	return 0;
 }
 
@@ -1982,15 +2005,16 @@ static int __maybe_unused apple_pmgr_misc_prepare(struct device *dev)
 		dev_warn_once(dev, "PMP is described but not running: sleeping without it\n");
 	if (!misc->devices[DEV_FABRIC].base)
 		return 0;
-	ret = apple_pmgr_idle_stop(misc);
+	ret = apple_pmgr_idle_stop(misc, true);
 	if (ret) {
 		scoped_guard(mutex, &misc->lock) {
 			misc->sleeping = false;
 			apple_pmgr_gpu_sleep_set(misc->pmp_owned ? NULL : misc, false);
+			if (READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate ||
+			    misc->idle_disp_pstate)
+				mod_delayed_work(system_freezable_power_efficient_wq,
+						 &misc->idle_work, 0);
 		}
-		if (READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate ||
-		    misc->idle_disp_pstate)
-			mod_delayed_work(system_freezable_power_efficient_wq, &misc->idle_work, 0);
 		return ret;
 	}
 	return 0;
@@ -2009,11 +2033,14 @@ static void __maybe_unused apple_pmgr_misc_complete(struct device *dev)
 			apple_pmgr_gov_force_tier(&misc->gov, APPLE_PMGR_TIER_FULL,
 						  ktime_get_ns());
 		apple_pmgr_gpu_sleep_set(misc->pmp_owned ? NULL : misc, false);
+		if (READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate ||
+		    misc->idle_disp_pstate || misc->fabric_now == U32_MAX ||
+		    (misc->devices[DEV_DCS].base && !misc->dcs_data &&
+		     misc->dcs_now == U32_MAX) ||
+		    (misc->devices[DEV_DISP].base && misc->disp_now == U32_MAX))
+			mod_delayed_work(system_freezable_power_efficient_wq,
+					 &misc->idle_work, 0);
 	}
-	if (READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate ||
-	    misc->idle_disp_pstate || misc->fabric_now == U32_MAX ||
-	    (misc->devices[DEV_DCS].base && !misc->dcs_data && misc->dcs_now == U32_MAX))
-		mod_delayed_work(system_freezable_power_efficient_wq, &misc->idle_work, 0);
 }
 
 static u32 apple_pmgr_verify_active(struct apple_pmgr_misc *misc, enum sys_device dev)
@@ -2190,17 +2217,21 @@ static bool apple_pmgr_cpus_at_min_peek(const struct apple_pmgr_misc *misc)
 	unsigned int cpu;
 	bool at_min = true;
 
+	cpus_read_lock();
 	for_each_online_cpu(cpu) {
 		bool cpu_idle = misc && misc->cpu_snap && cpu < nr_cpu_ids &&
 				misc->cpu_snap[cpu].valid && misc->cpu_snap[cpu].was_idle;
 
 		policy = cpufreq_cpu_get(cpu);
-		if (!policy)
-			return false;
+		if (!policy) {
+			at_min = false;
+			break;
+		}
 		if (READ_ONCE(policy->cur) > policy->cpuinfo.min_freq && !cpu_idle)
 			at_min = false;
 		cpufreq_cpu_put(policy);
 	}
+	cpus_read_unlock();
 	return at_min;
 }
 
@@ -2407,6 +2438,12 @@ static int apple_pmgr_misc_probe(struct platform_device *pdev)
 				dev_warn(dev, "idle fabric p-state %u below floor %u; disabling\n",
 					 READ_ONCE(idle_fabric_pstate),
 					 misc->devices[DEV_FABRIC].suspend_state);
+				WRITE_ONCE(idle_fabric_pstate, 0);
+			} else if (READ_ONCE(idle_fabric_pstate) >
+				   misc->devices[DEV_FABRIC].active_state) {
+				dev_warn(dev, "idle fabric p-state %u above active %u; disabling\n",
+					 READ_ONCE(idle_fabric_pstate),
+					 misc->devices[DEV_FABRIC].active_state);
 				WRITE_ONCE(idle_fabric_pstate, 0);
 			}
 			start_idle = READ_ONCE(idle_fabric_pstate) || misc->idle_dcs_pstate ||

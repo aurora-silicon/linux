@@ -192,6 +192,14 @@ struct macsmc_hwmon {
 	int die_passive_mc;
 	int die_hot_mc;
 	bool die_limits_valid;
+	/*
+	 * The device tree die zone's latest reading, and the reading its
+	 * previous trend was taken from (die_lock).
+	 */
+	int die_sample;
+	bool die_sample_valid;
+	int die_trend_ref;
+	bool die_trend_ref_valid;
 	/* CPU clusters (policy->cpu) whose higher states these zones own */
 	struct delayed_work cpu_owner_work;
 	cpumask_t cpu_owned;
@@ -1956,12 +1964,7 @@ static void macsmc_hwmon_populate_fan_configs(u32 *configs, const struct macsmc_
  */
 #if IS_ENABLED(CONFIG_THERMAL)
 #define MACSMC_SOC_DIE_ZONE	"macsmc_soc_die"
-/*
- * The thermal sensor ID of the SoC die zone for a device tree thermal zone, on
- * a node that discovers its temperatures and is a thermal sensor provider. It
- * must stay above every temperature channel index the hwmon core registers;
- * discovered channels are not bounded at build time, so probe checks it.
- */
+/* Discovery reserves this DT sensor ID for the aggregate die temperature. */
 #define MACSMC_SOC_DIE_SENSOR_ID	1000
 
 static int macsmc_hwmon_die_hottest(struct macsmc_hwmon *hwmon, int *temp)
@@ -2024,6 +2027,87 @@ static const struct thermal_zone_device_ops macsmc_hwmon_die_ops = {
 	.get_temp = macsmc_hwmon_die_get_temp,
 };
 
+/*
+ * The SMC refreshes the die keys about once a second, and each refresh moves
+ * the hottest key by a few tenths of a degree either way. One cooling state
+ * moves the die by several degrees, a second or two after it is set. Compared
+ * reading to reading, step_wise added and removed states at random around the
+ * trip; judged against the trip alone, it kept stepping until the die swung
+ * far past the trip both ways, and released every state at once whenever a
+ * swing reached the trip less its hysteresis. So judge each new reading
+ * against the trip, and step only while it still moves the wrong way:
+ *
+ *  - more than MACSMC_DIE_TREND_URGENT_MC above the trip the trend is raising
+ *    whatever the direction, and step_wise adds one state per poll;
+ *  - more than MACSMC_DIE_TREND_ABOVE_MC above the trip and still rising, it
+ *    is raising, and step_wise adds one state;
+ *  - more than MACSMC_DIE_TREND_BELOW_MC below the trip and still falling, it
+ *    is dropping, and step_wise removes one state, or releases the instances
+ *    once the zone is under the trip less its hysteresis;
+ *  - otherwise, including a poll without a new reading, it is stable and the
+ *    cooling states hold.
+ *
+ * The reading is the one the core took for this update: the zone lock spans
+ * the core's get_temp and the governor's get_trend calls, and only get_trend
+ * moves the reference, so reads of the zone from user space do not change the
+ * trend.
+ */
+#define MACSMC_DIE_TREND_URGENT_MC	5000
+#define MACSMC_DIE_TREND_ABOVE_MC	1000
+#define MACSMC_DIE_TREND_BELOW_MC	3000
+
+static enum thermal_trend macsmc_hwmon_die_trend_rule(int temp, int ref, bool ref_valid,
+						      int trip)
+{
+	s64 t = temp, r = ref;
+
+	if (t > (s64)trip + MACSMC_DIE_TREND_URGENT_MC)
+		return THERMAL_TREND_RAISING;
+	if (!ref_valid || t == r)
+		return THERMAL_TREND_STABLE;
+	if (t > (s64)trip + MACSMC_DIE_TREND_ABOVE_MC)
+		return t > r ? THERMAL_TREND_RAISING : THERMAL_TREND_STABLE;
+	if (t < (s64)trip - MACSMC_DIE_TREND_BELOW_MC)
+		return t < r ? THERMAL_TREND_DROPPING : THERMAL_TREND_STABLE;
+	return THERMAL_TREND_STABLE;
+}
+
+static int macsmc_hwmon_die_of_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
+	int ret;
+
+	ret = macsmc_hwmon_die_hottest(hwmon, temp);
+
+	guard(mutex)(&hwmon->die_lock);
+	hwmon->die_sample_valid = !ret;
+	if (!ret)
+		hwmon->die_sample = *temp;
+	return ret;
+}
+
+static int macsmc_hwmon_die_get_trend(struct thermal_zone_device *tz,
+				      const struct thermal_trip *trip,
+				      enum thermal_trend *trend)
+{
+	struct macsmc_hwmon *hwmon = thermal_zone_device_priv(tz);
+
+	guard(mutex)(&hwmon->die_lock);
+	if (!hwmon->die_sample_valid)
+		return -ENODATA;
+
+	*trend = macsmc_hwmon_die_trend_rule(hwmon->die_sample, hwmon->die_trend_ref,
+					     hwmon->die_trend_ref_valid, trip->temperature);
+	hwmon->die_trend_ref = hwmon->die_sample;
+	hwmon->die_trend_ref_valid = true;
+	return 0;
+}
+
+static const struct thermal_zone_device_ops macsmc_hwmon_die_of_ops = {
+	.get_temp = macsmc_hwmon_die_of_get_temp,
+	.get_trend = macsmc_hwmon_die_get_trend,
+};
+
 static void macsmc_hwmon_die_unregister(void *data)
 {
 	thermal_zone_device_unregister(data);
@@ -2060,12 +2144,15 @@ static int macsmc_hwmon_die_register(struct macsmc_hwmon *hwmon)
 	 * is registered either way: the GPU drivers' governors look it up by its name.
 	 */
 	if (of_property_present(hwmon->dev->of_node, "#thermal-sensor-cells") &&
-	    hwmon->temp.count >= MACSMC_SOC_DIE_SENSOR_ID) {
+	    hwmon->register_thermal_zones && hwmon->temp.count > MACSMC_SOC_DIE_SENSOR_ID) {
 		dev_warn(hwmon->dev, "%u temperature channels reach the SoC die sensor ID %u\n",
 			 hwmon->temp.count, MACSMC_SOC_DIE_SENSOR_ID);
 	} else if (of_property_present(hwmon->dev->of_node, "#thermal-sensor-cells")) {
-		tz = devm_thermal_of_zone_register(hwmon->dev, MACSMC_SOC_DIE_SENSOR_ID, hwmon,
-						   &macsmc_hwmon_die_ops);
+		/* A cpufreq cooling device can expose states without a power model. */
+		tz = devm_thermal_of_zone_register_with_governor(hwmon->dev,
+								 MACSMC_SOC_DIE_SENSOR_ID, hwmon,
+								 &macsmc_hwmon_die_of_ops,
+								 "step_wise");
 		if (!IS_ERR(tz))
 			dev_info(hwmon->dev, "SoC die zone %s (device tree): hottest of%s (%u of %u keys)\n",
 				 thermal_zone_device_type(tz), keys, hwmon->die_count,
@@ -2315,11 +2402,14 @@ static int macsmc_hwmon_cpu_owner_init(struct macsmc_hwmon *hwmon)
 #endif
 
 /*
- * debugfs "keys": every key the SMC reports, with its type, size and flags, and the value of the
- * readable 32-bit float keys whose names start with 'T' (temperatures, in millidegrees Celsius)
- * or 'P' (power, in milliwatts). Which keys a machine has differs even between machines with
- * the same SoC, so this list is how sensors for the device tree are found. Only key metadata is
- * queried and only those float keys are read; nothing is written.
+ * debugfs "keys": every key the SMC reports, with its type, size and flags, and the value of
+ * each readable plain data key: 32-bit floats times 1000 (millidegrees Celsius for 'T' keys,
+ * milliwatts for 'P', millivolts for 'V', milliamps for 'I') and integers of up to 32 bits in
+ * the byte order the SMC returns them. #KEY, which is big-endian, prints the key count; a few
+ * keys that some firmware returns big-endian, such as B0RM, print byte-swapped there. Which
+ * keys a machine has differs even between machines with the same SoC, so this list is how
+ * sensors for the device tree are found. Keys flagged as functions are never read, because
+ * reading one can run an action in the SMC; nothing is written.
  */
 static void macsmc_hwmon_seq_fourcc(struct seq_file *m, u32 code)
 {
@@ -2332,17 +2422,89 @@ static void macsmc_hwmon_seq_fourcc(struct seq_file *m, u32 code)
 	}
 }
 
+static void macsmc_hwmon_seq_value(struct seq_file *m, struct apple_smc *smc, smc_key key,
+				   const struct apple_smc_key_info *info)
+{
+	long value;
+	int ret;
+
+	if (!(info->flags & APPLE_SMC_READABLE) || (info->flags & APPLE_SMC_FUNCTION))
+		return;
+
+	/* The key count is big-endian, unlike the other integer keys. */
+	if (key == SMC_KEY(#KEY)) {
+		seq_printf(m, " %u", smc->key_count);
+		return;
+	}
+
+	switch (info->type_code) {
+	case __SMC_KEY('f', 'l', 't', ' '):
+		if (info->size != sizeof(u32))
+			return;
+		ret = macsmc_hwmon_read_f32_scaled(smc, key, &value, 1000);
+		break;
+	case __SMC_KEY('s', 'i', '8', ' '): {
+		s8 v = 0;
+
+		ret = apple_smc_read_s8(smc, key, &v);
+		value = v;
+		break;
+	}
+	case __SMC_KEY('s', 'i', '1', '6'): {
+		s16 v = 0;
+
+		ret = apple_smc_read_s16(smc, key, &v);
+		value = v;
+		break;
+	}
+	case __SMC_KEY('s', 'i', '3', '2'): {
+		s32 v = 0;
+
+		ret = apple_smc_read_s32(smc, key, &v);
+		value = v;
+		break;
+	}
+	case __SMC_KEY('u', 'i', '8', ' '): {
+		u8 v = 0;
+
+		ret = apple_smc_read_u8(smc, key, &v);
+		value = v;
+		break;
+	}
+	case __SMC_KEY('u', 'i', '1', '6'): {
+		u16 v = 0;
+
+		ret = apple_smc_read_u16(smc, key, &v);
+		value = v;
+		break;
+	}
+	case __SMC_KEY('u', 'i', '3', '2'): {
+		u32 v = 0;
+
+		ret = apple_smc_read_u32(smc, key, &v);
+		value = v;
+		break;
+	}
+	default:
+		return;
+	}
+
+	if (ret < 0)
+		seq_printf(m, " read error %d", ret);
+	else
+		seq_printf(m, " %ld", value);
+}
+
 static int macsmc_hwmon_keys_show(struct seq_file *m, void *unused)
 {
 	struct macsmc_hwmon *hwmon = m->private;
 	struct apple_smc *smc = hwmon->smc;
 	struct apple_smc_key_info info;
 	smc_key key;
-	long value;
 	u32 i;
 	int ret;
 
-	seq_printf(m, "# %u keys: index key type size flags [value: T* in mC, P* in mW]\n",
+	seq_printf(m, "# %u keys: index key type size flags [value: flt x1000, integers as is]\n",
 		   smc->key_count);
 	for (i = 0; i < smc->key_count; i++) {
 		if (fatal_signal_pending(current))
@@ -2362,15 +2524,7 @@ static int macsmc_hwmon_keys_show(struct seq_file *m, void *unused)
 		seq_putc(m, ' ');
 		macsmc_hwmon_seq_fourcc(m, info.type_code);
 		seq_printf(m, " %3u %02x", info.size, info.flags);
-		if (info.type_code == __SMC_KEY('f', 'l', 't', ' ') && info.size == sizeof(u32) &&
-		    (info.flags & APPLE_SMC_READABLE) &&
-		    ((key >> 24) == 'T' || (key >> 24) == 'P')) {
-			ret = macsmc_hwmon_read_f32_scaled(smc, key, &value, 1000);
-			if (ret < 0)
-				seq_printf(m, " read error %d", ret);
-			else
-				seq_printf(m, " %ld", value);
-		}
+		macsmc_hwmon_seq_value(m, smc, key, &info);
 		seq_putc(m, '\n');
 	}
 
@@ -2471,6 +2625,38 @@ static int macsmc_hwmon_create_infos(struct macsmc_hwmon *hwmon)
 	return 0;
 }
 
+static u32 macsmc_hwmon_fan_fault_mask(struct apple_smc *smc)
+{
+	struct apple_smc_key_info info;
+	__le32 mask = 0;
+	smc_key uint_type;
+
+	if (apple_smc_get_key_info(smc, SMC_KEY(FBAD), &info) < 0 ||
+	    !(info.flags & APPLE_SMC_READABLE))
+		return 0;
+
+	switch (info.size) {
+	case 1:
+		uint_type = __SMC_KEY('u', 'i', '8', ' ');
+		break;
+	case 2:
+		uint_type = SMC_KEY(ui16);
+		break;
+	case 4:
+		uint_type = SMC_KEY(ui32);
+		break;
+	default:
+		return 0;
+	}
+
+	if (info.type_code != uint_type && info.type_code != SMC_KEY(hex_))
+		return 0;
+	if (apple_smc_read(smc, SMC_KEY(FBAD), &mask, info.size) != info.size)
+		return 0;
+
+	return le32_to_cpu(mask);
+}
+
 static int macsmc_hwmon_probe(struct platform_device *pdev)
 {
 	struct apple_smc *smc = dev_get_drvdata(pdev->dev.parent);
@@ -2492,7 +2678,8 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 
 	hwmon->dev = &pdev->dev;
 	hwmon->smc = smc;
-	hwmon->register_thermal_zones = true;
+	hwmon->register_thermal_zones = !of_property_read_bool(pdev->dev.of_node,
+							       "apple,discover-temperatures");
 	platform_set_drvdata(pdev, hwmon);
 
 	ret = devm_mutex_init(&pdev->dev, &hwmon->fan.lock);
@@ -2545,6 +2732,10 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 
 	if (hwmon->fan.count) {
 		struct apple_smc_key_info info;
+		u32 fault_mask = macsmc_hwmon_fan_fault_mask(smc);
+
+		if (fault_mask)
+			dev_warn(hwmon->dev, "Fan fault mask (FBAD): %#x\n", fault_mask);
 
 		if (!apple_smc_get_key_info(smc, SMC_KEY(Ftst), &info) &&
 		    info.type_code == __SMC_KEY('u', 'i', '8', ' ') &&

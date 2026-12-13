@@ -326,6 +326,220 @@ static void apple_spi_test_packed_tx_and_native_word_order(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_TXDATA), 0xdeadbeefU);
 }
 
+/*
+ * When FIFOSTAT_LEVEL_RX reports more words than remain in the caller's
+ * buffer, apple_spi_rx() must never write past the buffer end or advance
+ * rx_ptr beyond the remaining capacity.
+ */
+static void apple_spi_test_rx_clamps_to_remaining(struct kunit *test)
+{
+	struct apple_spi *spi = apple_spi_test_init(test);
+	u8 *buf = kunit_kzalloc(test, 32, GFP_KERNEL);
+	void *ptr;
+	u32 left;
+	int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, buf);
+
+	/* 1-byte mode: 6 words in FIFO, only 2 words of buffer left. */
+	memset(buf, 0x55, 32);
+	ptr = buf;
+	left = 2;
+	apple_spi_test_fifo_level(spi, 0, 6);
+	reg_write(spi, APPLE_SPI_RXDATA, 0xa5);
+	apple_spi_rx(spi, &ptr, &left, 1);
+	KUNIT_EXPECT_EQ(test, left, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, ptr, (void *)(buf + 2));
+	KUNIT_EXPECT_EQ(test, buf[0], 0xa5);
+	KUNIT_EXPECT_EQ(test, buf[1], 0xa5);
+	for (i = 2; i < 8; i++)
+		KUNIT_EXPECT_EQ(test, buf[i], 0x55);
+
+	/* Packed 16-bit BE: 4 words in FIFO, only 1 word (2 bytes) left. */
+	memset(buf, 0x55, 32);
+	spi->pack_be = true;
+	ptr = buf;
+	left = 1;
+	apple_spi_test_fifo_level(spi, 0, 4);
+	reg_write(spi, APPLE_SPI_RXDATA, 0x1234);
+	apple_spi_rx(spi, &ptr, &left, 2);
+	KUNIT_EXPECT_EQ(test, left, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, ptr, (void *)(buf + 2));
+	KUNIT_EXPECT_EQ(test, buf[0], 0x12);
+	KUNIT_EXPECT_EQ(test, buf[1], 0x34);
+	for (i = 2; i < 10; i++)
+		KUNIT_EXPECT_EQ(test, buf[i], 0x55);
+
+	/* Packed 32-bit BE: 3 words in FIFO, only 1 word (4 bytes) left. */
+	memset(buf, 0x55, 32);
+	ptr = buf;
+	left = 1;
+	apple_spi_test_fifo_level(spi, 0, 3);
+	reg_write(spi, APPLE_SPI_RXDATA, 0x11223344);
+	apple_spi_rx(spi, &ptr, &left, 4);
+	KUNIT_EXPECT_EQ(test, left, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, ptr, (void *)(buf + 4));
+	KUNIT_EXPECT_EQ(test, buf[0], 0x11);
+	KUNIT_EXPECT_EQ(test, buf[3], 0x44);
+	for (i = 4; i < 16; i++)
+		KUNIT_EXPECT_EQ(test, buf[i], 0x55);
+
+	/* Zero remaining capacity: extra FIFO words must not touch rx_ptr. */
+	memset(buf, 0x55, 32);
+	spi->pack_be = false;
+	ptr = buf;
+	left = 0;
+	apple_spi_test_fifo_level(spi, 0, 4);
+	reg_write(spi, APPLE_SPI_RXDATA, 0xaa);
+	apple_spi_rx(spi, &ptr, &left, 1);
+	KUNIT_EXPECT_EQ(test, left, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, ptr, (void *)buf);
+	for (i = 0; i < 8; i++)
+		KUNIT_EXPECT_EQ(test, buf[i], 0x55);
+}
+
+/*
+ * FIFOSTAT_LEVEL_TX is an 8-bit field (0..255) while FIFO depth is 16.
+ * A level above APPLE_SPI_FIFO_DEPTH must not underflow unsigned subtraction
+ * and dump the remaining buffer into a full TX FIFO.
+ */
+static void apple_spi_test_tx_fifo_level_over_depth(struct kunit *test)
+{
+	struct apple_spi *spi = apple_spi_test_init(test);
+	const u8 buf[8] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80 };
+	const void *ptr;
+	u32 left;
+
+	/* Level = FIFO_DEPTH + 1 (17). */
+	ptr = buf;
+	left = sizeof(buf);
+	reg_write(spi, APPLE_SPI_TXDATA, 0);
+	apple_spi_test_fifo_level(spi, APPLE_SPI_FIFO_DEPTH + 1, 0);
+	apple_spi_tx(spi, &ptr, &left, 1);
+	KUNIT_EXPECT_EQ(test, left, (u32)sizeof(buf));
+	KUNIT_EXPECT_PTR_EQ(test, ptr, (const void *)buf);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_TXDATA), 0U);
+
+	/* Level = 0xff (e.g., all-ones bus read fault). */
+	ptr = buf;
+	left = sizeof(buf);
+	reg_write(spi, APPLE_SPI_TXDATA, 0);
+	apple_spi_test_fifo_level(spi, 0xff, 0);
+	apple_spi_tx(spi, &ptr, &left, 1);
+	KUNIT_EXPECT_EQ(test, left, (u32)sizeof(buf));
+	KUNIT_EXPECT_PTR_EQ(test, ptr, (const void *)buf);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_TXDATA), 0U);
+}
+
+/* apple_spi_init() masks all interrupts and clears latched W1C flags. */
+static void apple_spi_test_init_clears_irqs(struct kunit *test)
+{
+	struct apple_spi *spi = apple_spi_test_init(test);
+
+	reg_write(spi, APPLE_SPI_IE_FIFO, APPLE_SPI_FIFO_TXTHRESH);
+	reg_write(spi, APPLE_SPI_IE_XFER, APPLE_SPI_XFER_TXCOMPLETE);
+	reg_write(spi, APPLE_SPI_IF_FIFO, 0);
+	reg_write(spi, APPLE_SPI_IF_XFER, 0);
+
+	apple_spi_init(spi);
+
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_IE_FIFO), 0U);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_IE_XFER), 0U);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_IF_FIFO), ~0U);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_IF_XFER), ~0U);
+}
+
+/* apple_spi_init() preserves cached mode_cfg (e.g. Mode 2 CPOL=1). */
+static void apple_spi_test_init_preserves_mode_cfg(struct kunit *test)
+{
+	struct apple_spi *spi = apple_spi_test_init(test);
+	u32 expected_cfg = FIELD_PREP(APPLE_SPI_CFG_FIFO_THRESH, APPLE_SPI_CFG_FIFO_THRESH_8B) |
+			   FIELD_PREP(APPLE_SPI_CFG_MODE, APPLE_SPI_CFG_MODE_IRQ) |
+			   FIELD_PREP(APPLE_SPI_CFG_WORD_SIZE, APPLE_SPI_CFG_WORD_SIZE_8B) |
+			   APPLE_SPI_CFG_CPOL;
+
+	spi->mode_cfg = APPLE_SPI_CFG_CPOL;
+	apple_spi_init(spi);
+
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_CFG), expected_cfg);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_PIN), (u32)APPLE_SPI_PIN_CS);
+}
+
+/* Normal runtime resume with intact registers skips re-init and keeps Mode 2 + CS override. */
+static void apple_spi_test_runtime_resume_skips_when_intact(struct kunit *test)
+{
+	struct apple_spi *spi = apple_spi_test_init(test);
+	u32 cfg = FIELD_PREP(APPLE_SPI_CFG_FIFO_THRESH, APPLE_SPI_CFG_FIFO_THRESH_8B) |
+		  FIELD_PREP(APPLE_SPI_CFG_MODE, APPLE_SPI_CFG_MODE_IRQ) |
+		  FIELD_PREP(APPLE_SPI_CFG_WORD_SIZE, APPLE_SPI_CFG_WORD_SIZE_8B) |
+		  APPLE_SPI_CFG_CPOL;
+
+	spi->mode_cfg = APPLE_SPI_CFG_CPOL;
+	spi->needs_init = false;
+	reg_write(spi, APPLE_SPI_CFG, cfg);
+	reg_write(spi, APPLE_SPI_SHIFTCFG, APPLE_SPI_SHIFTCFG_OVERRIDE_CS);
+	reg_write(spi, APPLE_SPI_PIN, 0);
+
+	apple_spi_runtime_resume_reinit(spi);
+
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_CFG), cfg);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_SHIFTCFG),
+			(u32)APPLE_SPI_SHIFTCFG_OVERRIDE_CS);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_PIN), 0U);
+	KUNIT_EXPECT_FALSE(test, spi->needs_init);
+}
+
+/* Runtime resume after genpd domain power loss (CFG reset to 0) re-inits with mode_cfg. */
+static void apple_spi_test_runtime_resume_reinits_on_power_loss(struct kunit *test)
+{
+	struct apple_spi *spi = apple_spi_test_init(test);
+	u32 expected_cfg = FIELD_PREP(APPLE_SPI_CFG_FIFO_THRESH, APPLE_SPI_CFG_FIFO_THRESH_8B) |
+			   FIELD_PREP(APPLE_SPI_CFG_MODE, APPLE_SPI_CFG_MODE_IRQ) |
+			   FIELD_PREP(APPLE_SPI_CFG_WORD_SIZE, APPLE_SPI_CFG_WORD_SIZE_8B) |
+			   APPLE_SPI_CFG_CPOL;
+
+	/* Registers are all zero (power-on reset) while needs_init is false. */
+	spi->mode_cfg = APPLE_SPI_CFG_CPOL;
+	spi->needs_init = false;
+	reg_write(spi, APPLE_SPI_IE_FIFO, APPLE_SPI_FIFO_TXTHRESH);
+	reg_write(spi, APPLE_SPI_IE_XFER, APPLE_SPI_XFER_TXCOMPLETE);
+
+	apple_spi_runtime_resume_reinit(spi);
+
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_CFG), expected_cfg);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_PIN), (u32)APPLE_SPI_PIN_CS);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_IE_FIFO), 0U);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_IE_XFER), 0U);
+	KUNIT_EXPECT_FALSE(test, spi->needs_init);
+}
+
+/* First runtime resume after system sleep/hibernation re-initializes once, keeping mode_cfg. */
+static void apple_spi_test_runtime_resume_reinits_after_sleep(struct kunit *test)
+{
+	struct apple_spi *spi = apple_spi_test_init(test);
+	u32 expected_cfg = FIELD_PREP(APPLE_SPI_CFG_FIFO_THRESH, APPLE_SPI_CFG_FIFO_THRESH_8B) |
+			   FIELD_PREP(APPLE_SPI_CFG_MODE, APPLE_SPI_CFG_MODE_IRQ) |
+			   FIELD_PREP(APPLE_SPI_CFG_WORD_SIZE, APPLE_SPI_CFG_WORD_SIZE_8B) |
+			   APPLE_SPI_CFG_CPOL;
+
+	spi->mode_cfg = APPLE_SPI_CFG_CPOL;
+	spi->needs_init = true;
+
+	apple_spi_runtime_resume_reinit(spi);
+
+	KUNIT_EXPECT_FALSE(test, spi->needs_init);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_CFG), expected_cfg);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_PIN), (u32)APPLE_SPI_PIN_CS);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_IE_FIFO), 0U);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_IE_XFER), 0U);
+
+	/* A subsequent runtime resume with MODE_IRQ intact leaves registers alone. */
+	reg_write(spi, APPLE_SPI_SHIFTCFG, APPLE_SPI_SHIFTCFG_OVERRIDE_CS);
+	apple_spi_runtime_resume_reinit(spi);
+	KUNIT_EXPECT_EQ(test, reg_read(spi, APPLE_SPI_SHIFTCFG),
+			(u32)APPLE_SPI_SHIFTCFG_OVERRIDE_CS);
+}
+
 static struct kunit_case apple_spi_test_cases[] = {
 	KUNIT_CASE(apple_spi_test_irq_refills_tx),
 	KUNIT_CASE(apple_spi_test_irq_wakes_tx_thread),
@@ -337,6 +551,13 @@ static struct kunit_case apple_spi_test_cases[] = {
 	KUNIT_CASE(apple_spi_test_pack_bytes_selection),
 	KUNIT_CASE(apple_spi_test_irq_packed_rx_reduces_irqs),
 	KUNIT_CASE(apple_spi_test_packed_tx_and_native_word_order),
+	KUNIT_CASE(apple_spi_test_rx_clamps_to_remaining),
+	KUNIT_CASE(apple_spi_test_tx_fifo_level_over_depth),
+	KUNIT_CASE(apple_spi_test_init_clears_irqs),
+	KUNIT_CASE(apple_spi_test_init_preserves_mode_cfg),
+	KUNIT_CASE(apple_spi_test_runtime_resume_skips_when_intact),
+	KUNIT_CASE(apple_spi_test_runtime_resume_reinits_on_power_loss),
+	KUNIT_CASE(apple_spi_test_runtime_resume_reinits_after_sleep),
 	{}
 };
 

@@ -1004,6 +1004,8 @@ struct dwc3_scratchpad_array {
  * @pre_run_stop: Notify run stop enable/disable information to glue
  * @pre_host_resume: Before xHCI touches the core at a system resume; an error keeps it away,
  *		     and a positive value says the core lost its state and was set up again
+ * @post_host_resume: After xHCI has resumed and started the host controller at a system resume;
+ *		      runs only when xhci_resume() succeeded
  * @usb3_host_route: Sets up the USB3 PHY for xHCI's SuperSpeed root hub, which then leaves
  *		     that PHY alone; runs after xhci_reset(), before xhci_run() starts the
  *		     host controller, and an error fails xHCI's probe
@@ -1012,6 +1014,7 @@ struct dwc3_glue_ops {
 	void	(*pre_set_role)(struct dwc3 *dwc, enum usb_role role);
 	void	(*pre_run_stop)(struct dwc3 *dwc, bool is_on);
 	int	(*pre_host_resume)(struct dwc3 *dwc);
+	int	(*post_host_resume)(struct dwc3 *dwc);
 	int	(*usb3_host_route)(struct dwc3 *dwc);
 };
 
@@ -1142,6 +1145,9 @@ struct dwc3_glue_ops {
  * @usb3_lpm_capable: set if hadrware supports Link Power Management
  * @usb2_lpm_disable: set to disable usb2 lpm for host
  * @usb2_gadget_lpm_disable: set to disable usb2 lpm for gadget
+ * @int_ep_as_bulk_quirk: set to configure USB2 interrupt endpoints as bulk in
+ *			DEPCFG on DWC_usb31 1.90a so09 where STARTTRANSFER on a
+ *			periodic endpoint deadlocks the device list processor
  * @needs_full_reinit: set to indicate the core may lose power and need full
  *			initialization during system pm
  * @xhci_run_in_s2idle: set to keep xHCI running in suspend-to-idle when it may
@@ -1356,6 +1362,7 @@ struct dwc3 {
 #define DWC31_VERSIONTYPE_EA04		0x65613034
 #define DWC31_VERSIONTYPE_EA05		0x65613035
 #define DWC31_VERSIONTYPE_EA06		0x65613036
+#define DWC31_VERSIONTYPE_SO09		0x736f3039
 
 	enum dwc3_ep0_next	ep0_next_event;
 	enum dwc3_ep0_state	ep0state;
@@ -1414,6 +1421,7 @@ struct dwc3 {
 	unsigned		usb3_lpm_capable:1;
 	unsigned		usb2_lpm_disable:1;
 	unsigned		usb2_gadget_lpm_disable:1;
+	unsigned		int_ep_as_bulk_quirk:1;
 	unsigned		needs_full_reinit:1;
 	unsigned		xhci_run_in_s2idle:1;
 

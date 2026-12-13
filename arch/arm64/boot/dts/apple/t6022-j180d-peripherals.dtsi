@@ -97,3 +97,61 @@
 		iommus = <&apciec3_dart_die1 15>;
 	};
 };
+
+/*
+ * Align disabled die-0 external display blocks with sibling t6022-j475d
+ * (t602x-j474-j475.dtsi + t6021-display2.dtsi). Every node stays disabled.
+ */
+&dcpext1 {
+	apple,connector-type = "USB-C";
+	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
+	       <&atcphy2 PHY_TYPE_DP>, <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "typec0", "typec1", "typec2", "typec3";
+	mux-controls = <&atcphy0_xbar 0>,
+		       <&atcphy1_xbar 0>,
+		       <&atcphy2_xbar 0>,
+		       <&atcphy3_xbar 0>,
+		       <&atcphy0_xbar 1>,
+		       <&atcphy1_xbar 1>,
+		       <&atcphy2_xbar 1>,
+		       <&atcphy3_xbar 1>,
+		       <&atcphy0_xbar 2>,
+		       <&atcphy1_xbar 2>,
+		       <&atcphy2_xbar 2>,
+		       <&atcphy3_xbar 2>;
+	mux-control-names = "typec0", "typec1", "typec2", "typec3",
+			    "typec0-dpin0", "typec1-dpin0", "typec2-dpin0", "typec3-dpin0",
+			    "typec0-dpin1", "typec1-dpin1", "typec2-dpin1", "typec3-dpin1";
+	apple,typec-mux-indices = <2 2 2 2>;
+	apple,typec-dptx-phys = <0 1 2 3>;
+};
+
+&m2_dart_dispext2_0 {
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+};
+
+&m2_dart_dcpext2 {
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+};
+
+&m2_dcpext2 {
+	apple,bw-scratch = <&pmgr_dcp 0 4 0x1220>;
+	apple,iomfb-surfaces = <1 1 0 1>;
+	resets = <&ps_dispext2_cpu0>;
+	apple,dcp-index = <3>;
+};
+
+&m2_dart_dispext3_0 {
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+};
+
+&m2_dart_dcpext3 {
+	apple,dma-range = <0x100 0x0 0x10 0x0>;
+};
+
+&m2_dcpext3 {
+	apple,bw-scratch = <&pmgr_dcp 0 4 0x1228>;
+	apple,iomfb-surfaces = <1 1 0 1>;
+	resets = <&ps_dispext3_cpu0>;
+	apple,dcp-index = <4>;
+};

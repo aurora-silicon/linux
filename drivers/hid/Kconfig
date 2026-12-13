@@ -800,10 +800,10 @@ config HID_MAGICMOUSE_KUNIT_TEST
 	depends on KUNIT
 	default KUNIT_ALL_TESTS
 	help
-	  Unit tests for Apple Force Touch click-level scaling, deep-click
-	  derivation, tone shaping, threshold scaling, and MTP report and
-	  palm-rule parsing in hid-magicmouse. The tests use synthetic frames
-	  and waveforms and do not touch hardware.
+	  Unit tests for Apple Force Touch click filtering, click-level scaling,
+	  deep-click derivation, tone shaping, threshold scaling, and MTP report
+	  and palm-rule parsing in hid-magicmouse. The tests use synthetic
+	  frames and waveforms and do not touch hardware.
 
 config HID_MALTRON
 	tristate "Maltron L90 keyboard"

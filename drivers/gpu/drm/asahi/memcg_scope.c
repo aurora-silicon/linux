@@ -18,6 +18,19 @@ struct mem_cgroup *asahi_memcg_get(void)
 	return get_mem_cgroup_from_mm(current->mm);
 }
 
+/*
+ * The root memory cgroup, which device-wide objects a client's ioctl allocates are charged to;
+ * NULL without memory cgroups.
+ */
+struct mem_cgroup *asahi_memcg_root(void)
+{
+#ifdef CONFIG_MEMCG
+	return root_mem_cgroup;
+#else
+	return NULL;
+#endif
+}
+
 void asahi_memcg_put(struct mem_cgroup *memcg)
 {
 	mem_cgroup_put(memcg);

@@ -11,8 +11,10 @@
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
+#include <linux/pm_wakeup.h>
 #include <linux/rtc.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
@@ -23,6 +25,10 @@
 
 /* 32768 Hz clock */
 #define RTC_SEC_SHIFT 15
+
+/* Signed 48-bit tick timestamps have 33 whole-second bits. */
+#define RTC_TICK_MAX	(S64_MAX >> (RTC_SEC_SHIFT + (64 - RTC_BITS)))
+#define RTC_TICK_MIN	(-RTC_TICK_MAX - 1)
 
 /* Offset kept as a 64-bit little-endian count of whole seconds */
 #define RTC_OFFSET_SECS_BYTES 8
@@ -49,9 +55,18 @@ struct macsmc_rtc {
 	u32 alarm_secs;
 };
 
+static bool macsmc_rtc_in_range(struct macsmc_rtc *rtc, time64_t secs)
+{
+	if (rtc->offset_in_seconds)
+		return secs >= 0 && secs <= RTC_TIMESTAMP_END_9999;
+
+	return secs >= RTC_TICK_MIN && secs <= RTC_TICK_MAX;
+}
+
 static int macsmc_rtc_get_time_secs(struct macsmc_rtc *rtc, u64 ctr,
 				    struct rtc_time *tm)
 {
+	time64_t now;
 	void *p_off;
 	size_t len;
 	u64 off;
@@ -74,69 +89,93 @@ static int macsmc_rtc_get_time_secs(struct macsmc_rtc *rtc, u64 ctr,
 	if (!off)
 		return -EINVAL;
 
-	rtc_time64_to_tm((time64_t)(ctr >> RTC_SEC_SHIFT) + (s64)off, tm);
+	if (check_add_overflow((time64_t)(ctr >> RTC_SEC_SHIFT), (s64)off, &now) ||
+	    !macsmc_rtc_in_range(rtc, now))
+		return -ERANGE;
 
+	rtc_time64_to_tm(now, tm);
+
+	return 0;
+}
+
+static int macsmc_rtc_read_clkm(struct macsmc_rtc *rtc, u64 *ctr)
+{
+	u8 buf[8] = {};
+	int ret;
+
+	ret = apple_smc_read(rtc->smc, SMC_KEY(CLKM), buf, RTC_BYTES);
+	if (ret < 0)
+		return ret;
+	if (ret != RTC_BYTES)
+		return -EIO;
+
+	*ctr = get_unaligned_le64(buf);
 	return 0;
 }
 
 static int macsmc_rtc_get_time(struct device *dev, struct rtc_time *tm)
 {
 	struct macsmc_rtc *rtc = dev_get_drvdata(dev);
-	u64 ctr = 0, off = 0;
+	u8 off_buf[8] = {};
+	u64 ctr, off;
 	time64_t now;
 	void *p_off;
 	size_t len;
 	int ret;
 
-	ret = apple_smc_read(rtc->smc, SMC_KEY(CLKM), &ctr, RTC_BYTES);
-	if (ret < 0)
-		return ret;
-	if (ret != RTC_BYTES) {
-		ctr = 0;
-		return -EIO;
-	}
+	mutex_lock(&rtc->alarm_lock);
+	ret = macsmc_rtc_read_clkm(rtc, &ctr);
+	if (ret)
+		goto out;
 
-	if (rtc->offset_in_seconds)
-		return macsmc_rtc_get_time_secs(rtc, ctr, tm);
+	if (rtc->offset_in_seconds) {
+		ret = macsmc_rtc_get_time_secs(rtc, ctr, tm);
+		goto out;
+	}
 
 	p_off = nvmem_cell_read(rtc->rtc_offset, &len);
-	if (IS_ERR(p_off))
-		return PTR_ERR(p_off);
+	if (IS_ERR(p_off)) {
+		ret = PTR_ERR(p_off);
+		goto out;
+	}
 	if (len < RTC_BYTES) {
 		kfree(p_off);
-		return -EIO;
+		ret = -EIO;
+		goto out;
 	}
 
-	memcpy(&off, p_off, RTC_BYTES);
+	memcpy(off_buf, p_off, RTC_BYTES);
 	kfree(p_off);
+	off = get_unaligned_le64(off_buf);
 
 	/*
 	 * Nothing has been stored yet: the counter alone is the time since
 	 * the PMU first powered up, not the wall-clock time.
 	 */
-	if (!off)
-		return -EINVAL;
+	if (!off) {
+		ret = -EINVAL;
+		goto out;
+	}
 
 	/* Sign extend from 48 to 64 bits, then arithmetic shift right 15 bits to get seconds */
 	now = sign_extend64(ctr + off, RTC_BITS - 1) >> RTC_SEC_SHIFT;
 	rtc_time64_to_tm(now, tm);
-
-	return 0;
+out:
+	mutex_unlock(&rtc->alarm_lock);
+	return ret;
 }
 
 static int macsmc_rtc_set_time(struct device *dev, struct rtc_time *tm)
 {
 	struct macsmc_rtc *rtc = dev_get_drvdata(dev);
-	u64 ctr = 0, off = 0;
+	u8 off_buf[8];
+	u64 ctr, off;
 	int ret;
 
-	ret = apple_smc_read(rtc->smc, SMC_KEY(CLKM), &ctr, RTC_BYTES);
-	if (ret < 0)
-		return ret;
-	if (ret != RTC_BYTES) {
-		ctr = 0;
-		return -EIO;
-	}
+	mutex_lock(&rtc->alarm_lock);
+	ret = macsmc_rtc_read_clkm(rtc, &ctr);
+	if (ret)
+		goto out;
 
 	if (rtc->offset_in_seconds) {
 		__le64 off_secs;
@@ -150,14 +189,28 @@ static int macsmc_rtc_set_time(struct device *dev, struct rtc_time *tm)
 		 */
 		off_secs = cpu_to_le64(rtc_tm_to_time64(tm) -
 				       ((ctr + BIT_ULL(RTC_SEC_SHIFT - 1)) >> RTC_SEC_SHIFT));
+		/* Zero is the unset sentinel in both offset formats. */
+		if (!off_secs) {
+			ret = -ERANGE;
+			goto out;
+		}
 		ret = nvmem_cell_write(rtc->rtc_offset, &off_secs, sizeof(off_secs));
-		return ret < 0 ? ret : 0;
+		ret = ret < 0 ? ret : 0;
+		goto out;
 	}
 
 	/* This sets the offset such that the set second begins now */
-	off = (rtc_tm_to_time64(tm) << RTC_SEC_SHIFT) - ctr;
-	ret = nvmem_cell_write(rtc->rtc_offset, &off, RTC_BYTES);
-	return ret < 0 ? ret : 0;
+	off = ((u64)rtc_tm_to_time64(tm) << RTC_SEC_SHIFT) - ctr;
+	if (!(off & GENMASK_ULL(RTC_BITS - 1, 0))) {
+		ret = -ERANGE;
+		goto out;
+	}
+	put_unaligned_le64(off, off_buf);
+	ret = nvmem_cell_write(rtc->rtc_offset, off_buf, RTC_BYTES);
+	ret = ret < 0 ? ret : 0;
+out:
+	mutex_unlock(&rtc->alarm_lock);
+	return ret;
 }
 
 
@@ -189,7 +242,8 @@ static int macsmc_rtc_write_u8(struct nvmem_cell *cell, u8 val)
 /* The wall-clock offset in whole seconds: wall time = counter seconds + offset */
 static int macsmc_rtc_offset_secs(struct macsmc_rtc *rtc, s64 *secs)
 {
-	u64 off = 0;
+	u8 off_buf[8] = {};
+	u64 off;
 	size_t len;
 	void *p;
 
@@ -202,16 +256,23 @@ static int macsmc_rtc_offset_secs(struct macsmc_rtc *rtc, s64 *secs)
 			kfree(p);
 			return -EIO;
 		}
-		*secs = (s64)get_unaligned_le64(p);
+		off = get_unaligned_le64(p);
+		kfree(p);
+		if (!off)
+			return -EINVAL;
+		*secs = (s64)off;
 	} else {
 		if (len < RTC_BYTES) {
 			kfree(p);
 			return -EIO;
 		}
-		memcpy(&off, p, RTC_BYTES);
+		memcpy(off_buf, p, RTC_BYTES);
+		kfree(p);
+		off = get_unaligned_le64(off_buf);
+		if (!off)
+			return -EINVAL;
 		*secs = sign_extend64(off, RTC_BITS - 1) >> RTC_SEC_SHIFT;
 	}
-	kfree(p);
 
 	return 0;
 }
@@ -220,6 +281,9 @@ static int macsmc_rtc_offset_secs(struct macsmc_rtc *rtc, s64 *secs)
  * Arm the alarm at counter second @secs, or disarm it if @secs is 0. The
  * other bits of the control byte are kept. A latched event is cleared by
  * writing it back, so the event bit is written as 1 only to clear it.
+ * When reprogramming an already-armed alarm, mask and disarm before updating
+ * the 4-byte compare register so intermediate writes cannot trigger a
+ * spurious match or leave the hardware armed at a rejected value on error.
  */
 static int macsmc_rtc_program_alarm(struct macsmc_rtc *rtc, u32 secs)
 {
@@ -237,13 +301,14 @@ static int macsmc_rtc_program_alarm(struct macsmc_rtc *rtc, u32 secs)
 	}
 	ctrl &= ~RTC_CTRL_ALARM_EVENT;
 
-	if (!secs) {
+	if (!secs || (ctrl & RTC_CTRL_ALARM_EN)) {
 		ret = macsmc_rtc_write_u8(rtc->alarm_mask, 1);
 		if (ret)
 			return ret;
-		return macsmc_rtc_write_u8(rtc->alarm_ctrl,
-					   (ctrl & ~RTC_CTRL_ALARM_EN) |
-					   RTC_CTRL_MONITOR);
+		ctrl = (ctrl & ~RTC_CTRL_ALARM_EN) | RTC_CTRL_MONITOR;
+		ret = macsmc_rtc_write_u8(rtc->alarm_ctrl, ctrl);
+		if (ret || !secs)
+			return ret;
 	}
 
 	ret = nvmem_cell_write(rtc->alarm_value, &val, sizeof(val));
@@ -252,13 +317,17 @@ static int macsmc_rtc_program_alarm(struct macsmc_rtc *rtc, u32 secs)
 	ret = macsmc_rtc_write_u8(rtc->alarm_mask, 0);
 	if (ret)
 		return ret;
-	return macsmc_rtc_write_u8(rtc->alarm_ctrl, ctrl | RTC_CTRL_ALARM_EN |
-				   RTC_CTRL_MONITOR);
+	ret = macsmc_rtc_write_u8(rtc->alarm_ctrl, ctrl | RTC_CTRL_ALARM_EN |
+				  RTC_CTRL_MONITOR);
+	if (ret)
+		macsmc_rtc_write_u8(rtc->alarm_mask, 1);
+	return ret;
 }
 
 static int macsmc_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 {
 	struct macsmc_rtc *rtc = dev_get_drvdata(dev);
+	time64_t alrm_time;
 	size_t len;
 	s64 off;
 	u32 secs;
@@ -266,11 +335,11 @@ static int macsmc_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 	u8 ctrl;
 	int ret;
 
+	mutex_lock(&rtc->alarm_lock);
 	ret = macsmc_rtc_offset_secs(rtc, &off);
 	if (ret)
-		return ret;
+		goto out;
 
-	mutex_lock(&rtc->alarm_lock);
 	ret = macsmc_rtc_read_u8(rtc->alarm_ctrl, &ctrl);
 	if (ret)
 		goto out;
@@ -279,10 +348,21 @@ static int macsmc_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 		ret = PTR_ERR(p);
 		goto out;
 	}
-	secs = len >= sizeof(u32) ? get_unaligned_le32(p) : 0;
+	if (len < sizeof(u32)) {
+		kfree(p);
+		ret = -EIO;
+		goto out;
+	}
+	secs = get_unaligned_le32(p);
 	kfree(p);
 
-	rtc_time64_to_tm((time64_t)secs + off, &alrm->time);
+	if (check_add_overflow((time64_t)secs, off, &alrm_time) ||
+	    !macsmc_rtc_in_range(rtc, alrm_time)) {
+		ret = -ERANGE;
+		goto out;
+	}
+
+	rtc_time64_to_tm(alrm_time, &alrm->time);
 	alrm->enabled = !!(ctrl & RTC_CTRL_ALARM_EN);
 	alrm->pending = !!(ctrl & RTC_CTRL_ALARM_EVENT);
 out:
@@ -296,22 +376,26 @@ static int macsmc_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 	s64 off, secs;
 	int ret;
 
+	mutex_lock(&rtc->alarm_lock);
 	ret = macsmc_rtc_offset_secs(rtc, &off);
 	if (ret)
-		return ret;
+		goto out;
 
 	/*
 	 * With a tick offset, off is rounded down to whole seconds but the
 	 * time is floor((ctr + off) / 2^15), so the alarm fires at the set
 	 * second or up to one second after it.
 	 */
-	secs = rtc_tm_to_time64(&alrm->time) - off;
-	if (secs <= 0 || secs > U32_MAX)
-		return -ERANGE;
+	if (check_sub_overflow(rtc_tm_to_time64(&alrm->time), off, &secs) ||
+	    secs <= 0 || secs > U32_MAX) {
+		ret = -ERANGE;
+		goto out;
+	}
 
-	mutex_lock(&rtc->alarm_lock);
-	rtc->alarm_secs = secs;
-	ret = macsmc_rtc_program_alarm(rtc, alrm->enabled ? rtc->alarm_secs : 0);
+	ret = macsmc_rtc_program_alarm(rtc, alrm->enabled ? secs : 0);
+	if (!ret)
+		rtc->alarm_secs = secs;
+out:
 	mutex_unlock(&rtc->alarm_lock);
 
 	return ret;
@@ -323,6 +407,10 @@ static int macsmc_rtc_alarm_irq_enable(struct device *dev, unsigned int enabled)
 	int ret;
 
 	mutex_lock(&rtc->alarm_lock);
+	if (enabled && !rtc->alarm_secs) {
+		mutex_unlock(&rtc->alarm_lock);
+		return -EINVAL;
+	}
 	ret = macsmc_rtc_program_alarm(rtc, enabled ? rtc->alarm_secs : 0);
 	mutex_unlock(&rtc->alarm_lock);
 
@@ -344,6 +432,13 @@ static irqreturn_t macsmc_rtc_alarm_irq(int irq, void *data)
 	macsmc_rtc_program_alarm(rtc, 0);
 	mutex_unlock(&rtc->alarm_lock);
 
+	/*
+	 * The alarm is consumed here, so it can't wake the system again: an alarm that goes
+	 * off while the system is on its way into a sleep, or in a dark wake, has to end it.
+	 * The RTC core's wakeup is a soft one, which a sleep without wakeup_count goes
+	 * through, and that sleep then has nothing left to wake it.
+	 */
+	pm_wakeup_hard_event(rtc->dev);
 	rtc_update_irq(rtc->rtc_dev, 1, RTC_AF | RTC_IRQF);
 
 	return IRQ_HANDLED;
@@ -465,8 +560,8 @@ static int macsmc_rtc_probe(struct platform_device *pdev)
 		rtc->rtc_dev->range_min = 0;
 		rtc->rtc_dev->range_max = RTC_TIMESTAMP_END_9999;
 	} else {
-		rtc->rtc_dev->range_min = S64_MIN >> (RTC_SEC_SHIFT + (64 - RTC_BITS));
-		rtc->rtc_dev->range_max = S64_MAX >> (RTC_SEC_SHIFT + (64 - RTC_BITS));
+		rtc->rtc_dev->range_min = RTC_TICK_MIN;
+		rtc->rtc_dev->range_max = RTC_TICK_MAX;
 	}
 
 	return devm_rtc_register_device(rtc->rtc_dev);
@@ -493,4 +588,82 @@ MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
 
 #if IS_ENABLED(CONFIG_RTC_DRV_MACSMC_KUNIT_TEST)
 #include "rtc-macsmc-test.c"
+
+static void macsmc_rtc_seconds_limits(struct kunit *test)
+{
+	struct macsmc_rtc_test *ctx = macsmc_rtc_test_setup(test, true, 8);
+	struct rtc_wkalrm alarm = {};
+	struct rtc_time tm = {};
+
+	ctx->clkm = RTC_TEST_TICKS;
+	put_unaligned_le32(1, ctx->nvmem + RTC_TEST_ALARM);
+	put_unaligned_le64(RTC_TIMESTAMP_END_9999, ctx->nvmem);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_get_time(ctx->dev, &tm), -ERANGE);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_read_alarm(ctx->dev, &alarm), -ERANGE);
+	put_unaligned_le64(RTC_TIMESTAMP_END_9999 - 1, ctx->nvmem);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_test_now(test, ctx), RTC_TIMESTAMP_END_9999);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_read_alarm(ctx->dev, &alarm), 0);
+	put_unaligned_le64(-2LL, ctx->nvmem);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_get_time(ctx->dev, &tm), -ERANGE);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_read_alarm(ctx->dev, &alarm), -ERANGE);
+	put_unaligned_le64(-1LL, ctx->nvmem);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_test_now(test, ctx), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_read_alarm(ctx->dev, &alarm), 0);
+}
+
+static void macsmc_rtc_tick_alarm_limit(struct kunit *test)
+{
+	struct macsmc_rtc_test *ctx = macsmc_rtc_test_setup(test, false, RTC_BYTES);
+	struct rtc_wkalrm alarm = {};
+
+	macsmc_rtc_test_put_tick_offset(ctx, RTC_TEST_TICKS);
+	put_unaligned_le32(U32_MAX, ctx->nvmem + RTC_TEST_ALARM);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_read_alarm(ctx->dev, &alarm), -ERANGE);
+	put_unaligned_le32(U32_MAX - 1, ctx->nvmem + RTC_TEST_ALARM);
+	KUNIT_ASSERT_EQ(test, macsmc_rtc_read_alarm(ctx->dev, &alarm), 0);
+	KUNIT_EXPECT_EQ(test, rtc_tm_to_time64(&alarm.time), (time64_t)U32_MAX);
+}
+
+static void macsmc_rtc_tick_zero_offset(struct kunit *test)
+{
+	struct macsmc_rtc_test *ctx = macsmc_rtc_test_setup(test, false, RTC_BYTES);
+
+	ctx->clkm = 10 * RTC_TEST_TICKS;
+	macsmc_rtc_test_put_tick_offset(ctx, RTC_TEST_TICKS);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_test_set(ctx, 10), -ERANGE);
+	KUNIT_EXPECT_EQ(test, ctx->nr_writes, 0);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_test_now(test, ctx), 11);
+	ctx->clkm++;
+	KUNIT_ASSERT_EQ(test, macsmc_rtc_test_set(ctx, 10), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_test_now(test, ctx), 10);
+}
+
+static void macsmc_rtc_seconds_zero_offset(struct kunit *test)
+{
+	struct macsmc_rtc_test *ctx = macsmc_rtc_test_setup(test, true, 8);
+
+	ctx->clkm = 10 * RTC_TEST_TICKS + RTC_TEST_TICKS / 2;
+	put_unaligned_le64(2, ctx->nvmem);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_test_set(ctx, 11), -ERANGE);
+	KUNIT_EXPECT_EQ(test, ctx->nr_writes, 0);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_test_now(test, ctx), 12);
+	ctx->clkm--;
+	KUNIT_ASSERT_EQ(test, macsmc_rtc_test_set(ctx, 11), 0);
+	KUNIT_EXPECT_EQ(test, macsmc_rtc_test_now(test, ctx), 11);
+}
+
+static struct kunit_case macsmc_rtc_range_cases[] = {
+	KUNIT_CASE(macsmc_rtc_seconds_limits),
+	KUNIT_CASE(macsmc_rtc_tick_alarm_limit),
+	KUNIT_CASE(macsmc_rtc_tick_zero_offset),
+	KUNIT_CASE(macsmc_rtc_seconds_zero_offset),
+	{}
+};
+
+static struct kunit_suite macsmc_rtc_range_suite = {
+	.name = "macsmc-rtc-range",
+	.test_cases = macsmc_rtc_range_cases,
+};
+
+kunit_test_suite(macsmc_rtc_range_suite);
 #endif

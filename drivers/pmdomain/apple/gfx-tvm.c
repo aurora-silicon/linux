@@ -19,7 +19,8 @@
 #define GFX_TVM_ENABLE			BIT(0)
 
 /*
- * T8132 PMGR_SOC_TVM domain windows ("dcs" at +0x400, "disp" at +0xc00).
+ * T8132 PMGR_SOC_TVM domain windows ("soc" at +0x000, "dcs" at +0x400,
+ * "disp" at +0xc00).
  *
  * Each domain exposes its enable bit at +0x000 BIT(0) and active status bit
  * at +0x3e0 BIT(1). Lookup tables are pre-loaded by iBoot before OS handoff.
@@ -32,6 +33,7 @@
 enum apple_tvm_dom_id {
 	APPLE_TVM_DOM_DCS,
 	APPLE_TVM_DOM_DISP,
+	APPLE_TVM_DOM_SOC,
 	APPLE_TVM_DOM_MAX,
 };
 
@@ -48,6 +50,10 @@ static const struct apple_tvm_dom_desc apple_tvm_dom_descs[APPLE_TVM_DOM_MAX] = 
 	[APPLE_TVM_DOM_DISP] = {
 		.reg_name = "disp",
 		.label = "disp-tvm",
+	},
+	[APPLE_TVM_DOM_SOC] = {
+		.reg_name = "soc",
+		.label = "soc-tvm",
 	},
 };
 
@@ -553,22 +559,27 @@ static void apple_gfx_tvm_suspend_resume_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, st->reads, reads_before);
 	KUNIT_EXPECT_EQ(test, st->writes, writes_before);
 
-	/* Firmware deep sleep: both domains disable cleanly and re-enable on resume. */
+	/* Firmware deep sleep: all domains disable cleanly and re-enable on resume. */
 	st->fw_suspend = true;
 	st->fw_resume = true;
 	KUNIT_EXPECT_EQ(test, apple_gfx_tvm_suspend(tvm->dev), 0);
 	KUNIT_EXPECT_FALSE(test, tvm->doms[APPLE_TVM_DOM_DCS].active);
 	KUNIT_EXPECT_FALSE(test, tvm->doms[APPLE_TVM_DOM_DISP].active);
+	KUNIT_EXPECT_FALSE(test, tvm->doms[APPLE_TVM_DOM_SOC].active);
 	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DCS][0] & GFX_TVM_ENABLE, 0U);
 	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DISP][0] & GFX_TVM_ENABLE, 0U);
+	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_SOC][0] & GFX_TVM_ENABLE, 0U);
 	KUNIT_EXPECT_TRUE(test, tvm->sleep_restored);
 
 	KUNIT_EXPECT_EQ(test, apple_gfx_tvm_resume(tvm->dev), 0);
 	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_DCS].active);
 	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_DISP].active);
+	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_SOC].active);
 	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DCS][0] & GFX_TVM_ENABLE,
 			(u32)GFX_TVM_ENABLE);
 	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DISP][0] & GFX_TVM_ENABLE,
+			(u32)GFX_TVM_ENABLE);
+	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_SOC][0] & GFX_TVM_ENABLE,
 			(u32)GFX_TVM_ENABLE);
 	KUNIT_EXPECT_FALSE(test, tvm->sleep_restored);
 
@@ -598,9 +609,12 @@ static void apple_gfx_tvm_suspend_partial_timeout_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_gfx_tvm_suspend(tvm->dev), -ETIMEDOUT);
 	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_DCS].active);
 	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_DISP].active);
+	KUNIT_EXPECT_TRUE(test, tvm->doms[APPLE_TVM_DOM_SOC].active);
 	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DCS][0] & GFX_TVM_ENABLE,
 			(u32)GFX_TVM_ENABLE);
 	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_DISP][0] & GFX_TVM_ENABLE,
+			(u32)GFX_TVM_ENABLE);
+	KUNIT_EXPECT_EQ(test, st->mem[APPLE_TVM_DOM_SOC][0] & GFX_TVM_ENABLE,
 			(u32)GFX_TVM_ENABLE);
 	KUNIT_EXPECT_FALSE(test, tvm->sleep_restored);
 

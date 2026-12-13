@@ -342,6 +342,12 @@ pub(crate) fn clear_trusted_refusal() {
     unsafe { sep_diag_clear_trusted_refusal() };
 }
 
+/// Refusals counted since the last reset, for the tests.
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+pub(crate) fn xart_guard_refusals_for_test() -> u32 {
+    REFUSALS.load(Relaxed)
+}
+
 #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 pub(crate) fn set_trusted_for_test(word: &Atomic<i32>, state: Trusted) {
     kernel::static_assert!(size_of::<Atomic<i32>>() == size_of::<kernel::bindings::atomic_t>());
@@ -469,6 +475,12 @@ pub(crate) fn hibe(offer: Offer) {
 pub(crate) fn skdl(offer: Offer) {
     // SAFETY: no preconditions; updates one word.
     unsafe { sep_diag_set_offer(crate::skdl::EP_SKDL, offer.state()) };
+}
+
+/// The secure-repair endpoint at bring-up (see `srep`).
+pub(crate) fn srep(offer: Offer) {
+    // SAFETY: no preconditions; updates one word.
+    unsafe { sep_diag_set_offer(crate::srep::EP_SREP, offer.state()) };
 }
 
 /// The secure-element sharing service announced an event. Returns how many

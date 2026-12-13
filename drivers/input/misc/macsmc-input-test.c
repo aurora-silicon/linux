@@ -486,6 +486,102 @@ static void macsmc_input_test_delayed_wake_press_after_resume(struct kunit *test
 	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
 }
 
+/* What the Touch ID busy check returns, and the time it was asked about. */
+static bool macsmc_input_test_touchid_busy_ret;
+static u64 macsmc_input_test_touchid_busy_at;
+
+static bool macsmc_input_test_touchid_busy(u64 at_ns)
+{
+	macsmc_input_test_touchid_busy_at = at_ns;
+	return macsmc_input_test_touchid_busy_ret;
+}
+
+static void macsmc_input_test_touchid(struct kunit *test, bool busy)
+{
+	macsmc_input_test_touchid_busy_ret = busy;
+	macsmc_input_test_touchid_busy_at = 0;
+	kunit_activate_static_stub(test, apple_touchid_busy, macsmc_input_test_touchid_busy);
+}
+
+/*
+ * A press while Touch ID reads is dropped, and so is its release, even once
+ * Touch ID is done; the next press is reported. The check is asked about the
+ * mailbox receive time.
+ */
+static void macsmc_input_test_touchid_drops_press(struct kunit *test)
+{
+	struct macsmc_input_test *ctx = macsmc_input_test_setup(test);
+
+	macsmc_input_test_touchid(test, true);
+	macsmc_input_test_event_timed(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 1), 1234);
+	KUNIT_EXPECT_EQ(test, macsmc_input_test_touchid_busy_at, 1234);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+	KUNIT_EXPECT_TRUE(test, ctx->smcin.touchid_dropped);
+
+	macsmc_input_test_touchid_busy_ret = false;
+	macsmc_input_test_event_timed(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 0), 5678);
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+	KUNIT_EXPECT_FALSE(test, ctx->smcin.touchid_dropped);
+
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 1));
+	KUNIT_EXPECT_TRUE(test, macsmc_input_test_key(ctx));
+	/* No receive time: the check is asked about now. */
+	KUNIT_EXPECT_NE(test, macsmc_input_test_touchid_busy_at, 0);
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 0));
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+
+	/* The chassis power button code is guarded the same way. */
+	macsmc_input_test_touchid_busy_ret = true;
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_POWER, 1));
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_POWER, 0));
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_hard_wake());
+}
+
+/* A press reported before Touch ID started reading keeps its release. */
+static void macsmc_input_test_touchid_keeps_release(struct kunit *test)
+{
+	struct macsmc_input_test *ctx = macsmc_input_test_setup(test);
+
+	macsmc_input_test_touchid(test, false);
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 1));
+	KUNIT_EXPECT_TRUE(test, macsmc_input_test_key(ctx));
+
+	macsmc_input_test_touchid_busy_ret = true;
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 0));
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+}
+
+/* A dropped press whose release never came does not swallow the next press. */
+static void macsmc_input_test_touchid_missed_release(struct kunit *test)
+{
+	struct macsmc_input_test *ctx = macsmc_input_test_setup(test);
+
+	macsmc_input_test_touchid(test, true);
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 1));
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+
+	macsmc_input_test_touchid_busy_ret = false;
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 1));
+	KUNIT_EXPECT_TRUE(test, macsmc_input_test_key(ctx));
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 0));
+	KUNIT_EXPECT_FALSE(test, macsmc_input_test_key(ctx));
+}
+
+/* In the sleep window a press is a wake event whatever Touch ID is doing. */
+static void macsmc_input_test_touchid_in_sleep(struct kunit *test)
+{
+	struct macsmc_input_test *ctx = macsmc_input_test_setup(test);
+
+	macsmc_input_test_touchid(test, true);
+	macsmc_input_test_sleep(ctx, 0, 100);
+	macsmc_input_test_event(ctx, INPUT_TEST_BTN(BTN_TOUCHID, 1));
+	KUNIT_EXPECT_TRUE(test, macsmc_input_test_hard_wake());
+	KUNIT_EXPECT_FALSE(test, ctx->smcin.touchid_dropped);
+	KUNIT_EXPECT_EQ(test, macsmc_input_test_touchid_busy_at, 0);
+}
+
 static int macsmc_input_test_init(struct kunit *test)
 {
 	if (system_state == SYSTEM_RUNNING)
@@ -508,6 +604,10 @@ static struct kunit_case macsmc_input_test_cases[] = {
 	KUNIT_CASE(macsmc_input_test_pm_dark_wake),
 	KUNIT_CASE(macsmc_input_test_wake_press_release_across_resume),
 	KUNIT_CASE(macsmc_input_test_delayed_wake_press_after_resume),
+	KUNIT_CASE(macsmc_input_test_touchid_drops_press),
+	KUNIT_CASE(macsmc_input_test_touchid_keeps_release),
+	KUNIT_CASE(macsmc_input_test_touchid_missed_release),
+	KUNIT_CASE(macsmc_input_test_touchid_in_sleep),
 	{}
 };
 

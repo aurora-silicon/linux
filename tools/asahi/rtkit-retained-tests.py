@@ -12,7 +12,7 @@ DRIVER = 'drivers/soc/apple/rtkit.c'
 
 
 def function(source, name):
-    match = re.search(r'^(?:static )?(?:void|int|long) ' + name + r'\(', source, re.M)
+    match = re.search(r'^(?:static )?(?:void|bool|int|long) ' + name + r'\(', source, re.M)
     assert match, name
     opening = source.index('{', match.end())
     depth, end = 1, opening + 1
@@ -39,6 +39,7 @@ PREFIX = r'''
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64;
 #define BIT(n) (1UL << (n))
 #define BIT_ULL(n) (1ULL << (n))
@@ -46,14 +47,19 @@ typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64;
 #define FIELD_GET(m,v) (((v) & (m)) >> __builtin_ctzll(m))
 #define FIELD_PREP(m,v) (((u64)(v) << __builtin_ctzll(m)) & (m))
 #define APPLE_RTKIT_MAX_ENDPOINTS 256
-#define dev_err(...) ((void)0)
+static unsigned errors;
+static const char *last_error;
+#define dev_err(dev, fmt, ...) do { errors++; last_error = (fmt); } while (0)
 #define dev_dbg(...) ((void)0)
 struct apple_rtkit {
 	void *dev;
 	unsigned long started[APPLE_RTKIT_MAX_ENDPOINTS / 64];
 	bool retained_wake, retained_on_sent;
 	int boot_result;
-	unsigned int iop_power_state;
+	unsigned int iop_power_state, ap_power_state;
+	bool crashed, pwrgate_wake_pending;
+	unsigned long endpoints[APPLE_RTKIT_MAX_ENDPOINTS / 64];
+	int coreanalytics_completion;
 	int epmap_completion, iop_pwr_ack_completion, ap_pwr_ack_completion;
 	/* The ANS sleep transaction's state; none of these wakes arms it. */
 	bool ans_wake, ans_hello;
@@ -88,6 +94,36 @@ static long wait_for_completion_killable_timeout(struct completion *c, unsigned 
 }
 '''
 
+POWER = r'''
+#define reinit_completion(c) (*(c) = 0)
+#define apple_rtkit_needs_coreanalytics(rtk) false
+#define APPLE_RTKIT_EP_COREANALYTICS 8
+#define apple_rtkit_wait_for_completion apple_rtkit_wait
+static unsigned iop_request, iop_reply;
+static int ap_wait_error;
+
+static int apple_rtkit_wait(struct apple_rtkit *rtk, int *completion)
+{
+	if (*completion)
+		return 0;
+	if (completion == &rtk->iop_pwr_ack_completion && sent_type == 6) {
+		iop_request = sent_data;
+		apple_rtkit_management_rx_iop_pwr_ack(rtk, iop_reply);
+	} else if (completion == &rtk->ap_pwr_ack_completion && sent_type == 0xb) {
+		if (ap_wait_error)
+			return ap_wait_error;
+		apple_rtkit_management_rx_ap_pwr_ack(rtk, sent_data);
+	}
+	return *completion ? 0 : -ETIMEDOUT;
+}
+
+static int apple_rtkit_wait_ms(struct apple_rtkit *rtk, int *completion, unsigned int ms)
+{
+	(void)ms;
+	return apple_rtkit_wait(rtk, completion);
+}
+'''
+
 MAIN = r'''
 static struct apple_rtkit fresh(void)
 {
@@ -100,6 +136,67 @@ static struct apple_rtkit fresh(void)
 	set_bit(0x37, r.started);
 	sent = 0;
 	return r;
+}
+
+static void test_ap_timeout(void)
+{
+	struct apple_rtkit r = { .epmap_completion = 1 };
+
+	/* The normal wake times out after the IOP has acknowledged ON. */
+	sent = errors = 0;
+	iop_reply = APPLE_RTKIT_PWR_STATE_ON;
+	ap_wait_error = -ETIME;
+	assert(apple_rtkit_wake(&r) == -ETIME);
+	assert(sent == 2 && sent_type == APPLE_RTKIT_MGMT_SET_AP_PWR_STATE);
+	assert(!apple_rtkit_is_running(&r));
+	assert(errors == 1 && strstr(last_error, "AP power"));
+
+	/* A boot retry sends only AP ON and leaves the error count alone. */
+	ap_wait_error = 0;
+	assert(apple_rtkit_boot(&r) == 0 && apple_rtkit_is_running(&r));
+	assert(sent == 3 && sent_type == APPLE_RTKIT_MGMT_SET_AP_PWR_STATE);
+	assert(errors == 1);
+
+	/* Interrupted waits stay quiet. Early AP has its own diagnostic. */
+	r = (struct apple_rtkit){ .epmap_completion = 1 };
+	errors = 0;
+	ap_wait_error = -ERESTARTSYS;
+	assert(apple_rtkit_wake(&r) == -ERESTARTSYS);
+	assert(!errors);
+	ap_wait_error = -ETIME;
+	assert(apple_rtkit_wake_common(&r, true, true) == -ETIME);
+	assert(errors == 1 && strstr(last_error, "early AP"));
+	ap_wait_error = 0;
+}
+
+static void test_pwrgate(void)
+{
+	struct apple_rtkit r = { .epmap_completion = 1, .ap_power_state = 0x20,
+				 .iop_power_state = 0x20 };
+
+	sent = 0;
+	iop_reply = 0x01;
+	assert(apple_rtkit_pwrgate(&r) == -EINVAL);
+	iop_reply = 0x02;
+	assert(apple_rtkit_pwrgate(&r) == 0);
+	assert(sent == 2 && sent_type == 6 && sent_data == 0x202);
+	assert(r.iop_power_state == 0x02 && !apple_rtkit_is_running(&r));
+
+	iop_reply = 0x10;
+	assert(apple_rtkit_wake(&r) == -EINVAL);
+	assert(r.iop_power_state == 0x10 && !apple_rtkit_is_running(&r));
+	assert(apple_rtkit_boot(&r) == -EINVAL);
+	assert(r.iop_power_state == 0x10 && !apple_rtkit_is_running(&r));
+	assert(apple_rtkit_wake(&r) == -EINVAL);
+	assert(r.iop_power_state == 0x10 && !apple_rtkit_is_running(&r));
+	assert(apple_rtkit_boot(&r) == -EINVAL);
+	assert(r.iop_power_state == 0x10 && !apple_rtkit_is_running(&r));
+
+	sent = 0;
+	iop_reply = 0x20;
+	assert(apple_rtkit_wake(&r) == 0);
+	assert(iop_request == 0x220 && sent_type == 0xb && sent_data == 0x20);
+	assert(sent == 2 && apple_rtkit_is_running(&r));
 }
 
 int main(void)
@@ -183,6 +280,10 @@ int main(void)
 	assert(apple_rtkit_wait_timeout(&r, &c, 7) == -ERESTARTSYS);
 	assert(waited_uninterruptible == 2 && waited_killable == 2);
 
+	test_ap_timeout();
+	puts("PASS AP power-on timeout diagnostic and boot retry");
+	test_pwrgate();
+	puts("PASS PWRGATE request, acknowledgment and wake");
 	puts("PASS retained endpoint map replies, IOP acknowledgments and waits");
 	return 0;
 }
@@ -200,6 +301,14 @@ def main():
     code += function(source, 'apple_rtkit_ans_fail')
     code += function(source, 'apple_rtkit_management_rx_epmap_retained')
     code += function(source, 'apple_rtkit_management_rx_iop_pwr_ack')
+    code += function(source, 'apple_rtkit_management_rx_ap_pwr_ack') + POWER
+    for name in ('apple_rtkit_is_running', 'apple_rtkit_set_ap_power_state_ms',
+                 'apple_rtkit_set_ap_power_state',
+                 'apple_rtkit_send_iop_power_state',
+                 'apple_rtkit_set_iop_power_state', 'apple_rtkit_pwrgate',
+                 'apple_rtkit_boot_common', 'apple_rtkit_boot',
+                 'apple_rtkit_wake_common', 'apple_rtkit_wake'):
+        code += function(source, name)
     code += function(source, 'apple_rtkit_wait_timeout') + MAIN
 
     def run(out):

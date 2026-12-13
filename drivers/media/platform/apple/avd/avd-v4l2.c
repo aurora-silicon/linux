@@ -343,8 +343,7 @@ static const struct avd_decoded_fmt_desc avd_hevc_decoded_fmts[] = {
 		.image_fmt = AVD_IMG_FMT_422_8BIT,
 	},
 	{
-		/* TODO: missing P210 */
-		.fourcc = V4L2_PIX_FMT_P010,
+		.fourcc = V4L2_PIX_FMT_P210,
 		.image_fmt = AVD_IMG_FMT_422_10BIT,
 	},
 	{
@@ -426,8 +425,7 @@ static const struct avd_decoded_fmt_desc avd_h264_decoded_fmts[] = {
 		.image_fmt = AVD_IMG_FMT_422_8BIT,
 	},
 	{
-		/* TODO: missing P210 */
-		.fourcc = V4L2_PIX_FMT_P010,
+		.fourcc = V4L2_PIX_FMT_P210,
 		.image_fmt = AVD_IMG_FMT_422_10BIT,
 	},
 	{
@@ -523,6 +521,18 @@ static const struct avd_ctrl_desc avd_av1_ctrl_descs[] = {
 		.cfg = {
 			.id = V4L2_CID_APPLE_AVD_AV1_REF_REUSE,
 			.name = "AV1 Reference Reuse Ordered",
+			.type = V4L2_CTRL_TYPE_BOOLEAN,
+			.flags = V4L2_CTRL_FLAG_READ_ONLY,
+			.max = 1,
+			.step = 1,
+			.def = 1,
+		},
+	},
+	{
+		/* Kept by avd-av1.c, see update_dec_buf_info(). */
+		.cfg = {
+			.id = V4L2_CID_APPLE_AVD_AV1_REFRESH_UNUSED,
+			.name = "AV1 Refresh Frame Flags Unused",
 			.type = V4L2_CTRL_TYPE_BOOLEAN,
 			.flags = V4L2_CTRL_FLAG_READ_ONLY,
 			.max = 1,

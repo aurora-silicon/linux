@@ -288,6 +288,7 @@
 			 * the 0xffe00000 ADT vm-size / MSI doorbell.
 			 */
 			apple,dma-range = <0x0 0x80000000 0x0 0x7fe00000>;
+#include "t600x-pciec-dart-tunables.dtsi"
 		};
 
 		DIE_NODE(apciec3): pcie@1330000000 {

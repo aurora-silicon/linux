@@ -190,7 +190,7 @@ impl gpu::Gpu for M5DrmGpu {
 struct M5SubmissionFence;
 #[vtable]
 impl FenceOps for M5SubmissionFence {
-    fn get_driver_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr { c_str!("asahi") }
+    fn get_driver_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr { c_str!("aurora") }
     fn get_timeline_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr { c_str!("m5-submit") }
 }
 

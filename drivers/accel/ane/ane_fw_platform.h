@@ -50,6 +50,13 @@ struct ane_fw_platform {
 	/* Engine AXI2AF bridge register updates applied after CE bring-up at every power-up. */
 	const struct ane_fw_bridge_op *bridge_ops;
 	unsigned int bridge_op_count;
+	/*
+	 * The same for the optional "xl" window after the reg_count required
+	 * ones (T6050), applied after bridge_ops; xl_reg_size 0: no such window.
+	 */
+	const struct ane_fw_bridge_op *xl_bridge_ops;
+	unsigned int xl_bridge_op_count;
+	u32 xl_reg_size;
 	/* DART PARAMS3, the one DART register read before a table is chosen. */
 	u32 dart_params;
 	/* The DAPF bank: iommus entry that owns it, offset from its reg, size. */
@@ -71,6 +78,15 @@ struct ane_fw_platform {
 	u32 mailbox;
 	u32 scratch;
 	u32 doorbell;
+	/*
+	 * The doorbell a peer coprocessor's firmware rings (the ISP, see
+	 * <linux/soc/apple/ane.h>), in the engine window, and the value it
+	 * writes there. Zero without a peer endpoint.
+	 */
+	u32 peer_doorbell;
+	u32 peer_doorbell_value;
+	/* The mcache DSID for the peer networks' intermediate spill; 0 for none. */
+	u32 peer_spill_dsid;
 	u32 irq_status;
 	u32 irq_ack;
 	const u32 *power_words;
@@ -140,14 +156,22 @@ struct ane_fw_platform {
 	 */
 	const char *pmp_report;
 	/*
-	 * Staged (H17) backend: the power state words in the "pmgr" window
+	 * Staged (H17/H18) backend: the power state words in the "pmgr" window
 	 * (ANE_SYS, which genpd owns, then the CPU and the sub-block, which the
-	 * backend switches), the ANE DART compatible and revision, the DAPF
-	 * record count and the pinned TEXT digest.
+	 * backend switches), the ANE DART compatible, revision and count (0
+	 * means three), whether host-side CE bring-up is absent (H18 firmware
+	 * initializes IPCE itself), the push-telemetry register offset (0 means
+	 * 0x196c000), the DAPF record count and the pinned TEXT digest.
 	 */
 	u32 pmgr_sys, pmgr_cpu, pmgr_subblock;
 	const char *dart_compatible;
 	u16 dart_revision;
+	u8 dart_count;
+	bool no_ce;
+	bool cpu_with_sys;
+	bool postoffice_mbox;
+	u32 cold_status;
+	u32 telemetry_offset;
 	u8 dapf_count;
 	const u8 *text_pin;
 	/* H16: an aux-3 window, which the build's XL tunables go to. */
@@ -175,6 +199,21 @@ struct ane_fw_platform {
 	const struct ane_fw_platform *next_build;
 	const char *build_name;
 };
+
+static inline unsigned int ane_fw_dart_count(const struct ane_fw_platform *soc)
+{
+	return soc->dart_count ?: 3;
+}
+
+static inline u32 ane_fw_cold_status(const struct ane_fw_platform *soc)
+{
+	return soc->cold_status ?: 0x6a;
+}
+
+static inline u32 ane_fw_telemetry_offset(const struct ane_fw_platform *soc)
+{
+	return soc->telemetry_offset ?: 0x196c000;
+}
 
 static inline u32 ane_fw_bridge_op_apply(u32 current_val,
 					 const struct ane_fw_bridge_op *op)
@@ -227,7 +266,7 @@ ane_fw_sleep_path(const struct ane_fw_platform *platform)
 }
 
 extern const struct ane_fw_platform ane_h16_platform, ane_h17_platform, ane_t6050_platform,
-				    ane_t8142_platform;
+				    ane_t8142_platform, ane_t8152_platform;
 extern const struct ane_fw_platform ane_t8122_platform;
 extern const struct ane_fw_platform ane_t6030_platform, ane_t6031_platform;
 extern const struct ane_fw_platform ane_t8112_platform;

@@ -194,13 +194,14 @@ properties:
       apple,touch-states:
         type: boolean
         description:
-          The first word of each contact record of the trackpad's standard
-          report (38-byte header) holds the contact's touch state in its
-          high byte (start in range, hover, make touch, touching, break
-          touch, linger, out of range) and in its low byte the path ID under
-          which the firmware tracks the contact until it leaves the pad.
-          Only contacts that make or keep touch are then reported, each in
-          the slot of its path ID.
+          The first word of each contact record of the trackpad's report
+          holds the contact's touch state in its high byte (start in range,
+          hover, make touch, touching, break touch, linger, out of range)
+          and in its low byte the path ID under which the firmware tracks
+          the contact until it leaves the pad. Only contacts that make or
+          keep touch are then reported, each in the slot of its path ID. On
+          the J700 layout, which has no force, they are then reported with
+          their touch and tool areas.
 
       apple,palm-debounce:
         type: boolean
@@ -282,7 +283,6 @@ properties:
             - compatible
         then:
           properties:
-            apple,touch-states: false
             apple,palm-debounce: false
             apple,palm-tool-area: false
             apple,palm-classes: false

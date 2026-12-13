@@ -33,10 +33,23 @@
  * can never be suppressed indefinitely.
  */
 #define APPLE_PMP_GATED_IDLE_CAP_NS	15000000000ULL
+/*
+ * How long an idle, dark poll looks at the fast cadence once a dark span has
+ * outlasted APPLE_PMP_GATED_HOLD_NS (see apple_pmp_dark_fast()). Over six
+ * times the 300 ms period of the idle reading bursts seen on J604, so the
+ * window catches a burst; a source that stays dark goes back to the slow
+ * cadence after it.
+ */
+#define APPLE_PMP_DARK_FAST_NS		2000000000ULL
 
 struct apple_pmp_gated_hold {
 	u64 valid_ns;
 	u64 real_valid_ns;
+	/*
+	 * Start of the current dark span: the last real reading, or the first
+	 * dark sample when there was none. Kept when the hold fails closed.
+	 */
+	u64 dark_ns;
 	long valid_mc;
 };
 
@@ -44,6 +57,7 @@ static inline void apple_pmp_gated_hold_reset(struct apple_pmp_gated_hold *h)
 {
 	h->valid_ns = 0;
 	h->real_valid_ns = 0;
+	h->dark_ns = 0;
 	h->valid_mc = 0;
 }
 
@@ -54,10 +68,13 @@ static inline void apple_pmp_gated_hold_reset(struct apple_pmp_gated_hold *h)
  * sensor read does that, and ktime_get_ns() does not count suspended time, so
  * the sleep itself does not spend it. .complete also runs after an aborted
  * suspend; repeated resumes without a sample must not stretch the cap.
+ * A dark span restarts at the wake, so each wake gets one idle fast window.
  */
 static inline void apple_pmp_gated_hold_resume(struct apple_pmp_gated_hold *h,
 					       u64 now)
 {
+	if (h->dark_ns)
+		h->dark_ns = now;
 	if (h->valid_ns && h->real_valid_ns &&
 	    h->valid_mc < APPLE_PMP_GATED_HOLD_MC)
 		h->valid_ns = now;
@@ -209,9 +226,12 @@ static inline int apple_pmp_gated_hold_sample(struct apple_pmp_gated_hold *h,
 	if (!ret) {
 		h->valid_ns = now;
 		h->real_valid_ns = now;
+		h->dark_ns = now;
 		h->valid_mc = *mc;
 		return 0;
 	}
+	if (ret == -ENODATA && !h->dark_ns)
+		h->dark_ns = now;
 	if (ret == -ENODATA && h->valid_ns && h->real_valid_ns &&
 	    now >= h->real_valid_ns &&
 	    now - h->real_valid_ns < APPLE_PMP_GATED_IDLE_CAP_NS) {
@@ -258,6 +278,31 @@ static inline bool apple_pmp_fault_disable(const void *failed_reader,
 {
 	return failed_reader && failed_reader == caller &&
 	       error && error != -EAGAIN;
+}
+
+/*
+ * A light load runs its cluster for only part of each slow period, and a load
+ * with a matching period can keep every slow sample in the gated part until the
+ * hold expires. Look for a real reading at the fast cadence while the sensors
+ * are dark (@ret is the raw sample's) and the die is not idle (CPUs or GPU busy).
+ *
+ * An idle machine can publish its readings in bursts shorter than the slow
+ * period, and a slow poll that keeps missing them reaches
+ * APPLE_PMP_GATED_IDLE_CAP_NS with no real reading. So once a dark span
+ * (since @dark_ns, see struct apple_pmp_gated_hold; 0 before any sample) has
+ * outlasted APPLE_PMP_GATED_HOLD_NS, look at the fast cadence while idle too,
+ * for APPLE_PMP_DARK_FAST_NS. A real reading in that window starts a new span;
+ * a source that stays dark goes back to the slow cadence.
+ */
+static inline bool apple_pmp_dark_fast(int ret, bool idle, u64 dark_ns,
+				       u64 now)
+{
+	if (ret != -ENODATA)
+		return false;
+	if (!idle)
+		return true;
+	return dark_ns && now >= dark_ns + APPLE_PMP_GATED_HOLD_NS &&
+	       now - dark_ns < APPLE_PMP_GATED_HOLD_NS + APPLE_PMP_DARK_FAST_NS;
 }
 
 enum apple_pmp_zone_action {

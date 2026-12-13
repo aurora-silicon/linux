@@ -41,16 +41,25 @@
 #include <drm/ane_accel.h>
 
 #include "ane_h16_accel.h"
+#include "ane_mem.h"
+
+/* Coalesce bursts of parked FD closes (e.g. process exit) into one wake. */
+#define ANE_H16_CLOSE_WAKE_MS 20
 
 struct ane_h16_accel {
 	struct drm_device drm;
 	struct ane_h16_session *session;
-	/* Serializes admission, transport traffic and completion dispatch. */
-	struct mutex lock;
+	/*
+	 * The static platform of the engine, read once at register. Runtime
+	 * resume rewrites the transport, so unlocked readers use this copy.
+	 */
+	const struct ane_fw_platform *soc;
 	/* Ordered queue for H16_EXEC_SYNC. */
 	struct workqueue_struct *sync_wq;
 	/* Async wake queued when an O_NONBLOCK request hits a parked engine. */
 	struct work_struct wake_work;
+	/* Coalesced wake queued when postclose() defers on a parked engine. */
+	struct delayed_work close_wake_work;
 	bool wake_work_ready;
 	atomic_t wake_err;
 };
@@ -93,12 +102,35 @@ static void ane_h16_wake_work(struct work_struct *work)
 	drm_dev_exit(idx);
 }
 
+static void ane_h16_close_wake_work(struct work_struct *work)
+{
+	struct ane_h16_accel *a = container_of(to_delayed_work(work),
+					       struct ane_h16_accel,
+					       close_wake_work);
+	bool has_deferred = false;
+	int idx;
+
+	if (!drm_dev_enter(&a->drm, &idx))
+		return;
+	if (a->session && a->session->ops->wake &&
+	    READ_ONCE(a->session->parked) &&
+	    !READ_ONCE(a->session->wake_blocked)) {
+		mutex_lock(a->session->lock);
+		has_deferred = !list_empty(&a->session->deferred);
+		mutex_unlock(a->session->lock);
+		if (has_deferred)
+			a->session->ops->wake(a->session->ctx, NULL);
+	}
+	drm_dev_exit(idx);
+}
+
 static void ane_h16_wake_work_cancel(struct drm_device *drm, void *res)
 {
 	struct ane_h16_accel *a = res;
 
 	WRITE_ONCE(a->wake_work_ready, false);
 	disable_work_sync(&a->wake_work);
+	disable_delayed_work_sync(&a->close_wake_work);
 }
 
 /*
@@ -171,7 +203,7 @@ static int ane_h16_wait_awake(struct ane_h16_accel *a, bool *wake_held)
 	ret = ane_h16_session_enter_hold(a->session, false, wake_held);
 	if (ret)
 		return ret;
-	mutex_unlock(&a->lock);
+	mutex_unlock(a->session->lock);
 	return 0;
 }
 
@@ -215,21 +247,49 @@ static int ane_h16_file_lock(struct ane_h16_accel_file *f, bool nonblock)
 	return mutex_trylock(&f->lock) ? 0 : -EAGAIN;
 }
 
+/*
+ * Most surfaces a program on this engine may have: the early bound of every
+ * surface count and index a caller passes, before the loaded program's own
+ * count applies. Engines without a qualified larger limit keep the legacy one.
+ */
+static u32 ane_h16_max_surfaces(const struct ane_h16_accel *a)
+{
+	u32 surfaces, outputs;
+
+	ane_h16_hwx_limits(a->soc ? a->soc->hwx_subtype : 0, &surfaces, &outputs);
+	return surfaces;
+}
+
 static int ane_h16_get_caps_ioctl(struct drm_device *drm, void *data,
 				  struct drm_file *file)
 {
 	struct ane_h16_accel *a = to_h16_accel(drm);
+	const struct ane_fw_platform *soc = a->soc;
 	struct drm_ane_get_caps *args = data;
+	u32 surfaces, outputs;
+	int idx;
 
-	if (args->flags || args->pad)
+	if (!drm_dev_enter(drm, &idx))
+		return -ENODEV;
+	if (args->flags || args->pad) {
+		drm_dev_exit(idx);
 		return -EINVAL;
+	}
+	if (!soc) {
+		drm_dev_exit(idx);
+		return -ENODEV;
+	}
+	ane_h16_hwx_limits(soc->hwx_subtype, &surfaces, &outputs);
 	*args = (struct drm_ane_get_caps) {
 		.size = sizeof(*args),
 		.abi_version = DRM_ANE_ABI_V3,
-		.chip_family = a->session->transport->soc->chip_family,
+		.chip_family = soc->chip_family,
 		.section_size = sizeof(struct drm_ane_h16_section),
 		.exec_io_size = sizeof(struct drm_ane_h16_buffer),
+		.h16_max_surfaces = surfaces,
+		.h16_max_outputs = outputs,
 	};
+	drm_dev_exit(idx);
 	return 0;
 }
 
@@ -258,7 +318,9 @@ static int ane_h16_sections_copy(const struct drm_ane_h16_load *args,
 		    !IS_ALIGNED(s->size, 4))
 			return -EINVAL;
 		/* Charged to the caller's memory cgroup, as the HWX copy is. */
-		bytes = kmalloc(s->size, GFP_USER | __GFP_ACCOUNT | __GFP_NOWARN);
+		if (!ane_mem_has_headroom(s->size))
+			return -ENOMEM;
+		bytes = kmalloc(s->size, GFP_USER | __GFP_ACCOUNT | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
 		if (!bytes)
 			return -ENOMEM;
 		aux[kind] = bytes;
@@ -350,11 +412,26 @@ static int ane_h16_load_admit(struct ane_h16_accel *a, struct ane_h16_accel_file
 	if (!ret && a->drm.dev && pm_runtime_enabled(a->drm.dev))
 		pm_runtime_mark_last_busy(a->drm.dev);
 unlock_session:
-	mutex_unlock(&a->lock);
+	mutex_unlock(a->session->lock);
 unlock:
 	mutex_unlock(&f->lock);
 	ane_h16_session_wake_put(a->session, &wake_held);
 	return ret;
+}
+
+/*
+ * Without DRM_ANE_H16_LOAD_SURFACES the caller has room for the legacy
+ * surfaces only and expects exactly one output, whatever the engine allows.
+ */
+static int ane_h16_load_legacy(const struct ane_h16_hwx *hwx)
+{
+	unsigned int i, outputs = 0;
+
+	if (hwx->surface_count > DRM_ANE_H16_SURFACES)
+		return -ENOEXEC;
+	for (i = 0; i < hwx->surface_count; i++)
+		outputs += hwx->surfaces[i].direction == 2;
+	return outputs == ANE_H16_LEGACY_OUTPUTS ? 0 : -ENOEXEC;
 }
 
 static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_file *file)
@@ -362,33 +439,56 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	struct ane_h16_accel *a = to_h16_accel(drm);
 	struct ane_h16_accel_file *f = file->driver_priv;
 	struct drm_ane_h16_load *args = data;
-	struct ane_h16_hwx_snapshot snapshot = {};
+	struct ane_h16_hwx_snapshot *snapshot;
 	void *aux[ANE_H16_AUX_COUNT] = {};
 	size_t aux_size[ANE_H16_AUX_COUNT] = {};
 	struct ane_h16_program *program = NULL;
 	const bool nonblock = file->filp->f_flags & O_NONBLOCK;
-	bool rpm_held = false, wake_held = false, woken = false;
+	bool rpm_held = false, wake_held = false, woken = false, entered = false;
 	unsigned int i;
-	int ret;
+	int idx, ret;
 
-	if (args->flags || args->pad)
+	BUILD_BUG_ON(DRM_ANE_H16_SURFACES != ANE_H16_LEGACY_SURFACES);
+	BUILD_BUG_ON(DRM_ANE_H16_SURFACES_MAX != ANE_H16_SURFACES_MAX);
+	if (!drm_dev_enter(drm, &idx))
+		return -ENODEV;
+	if ((args->flags & ~DRM_ANE_H16_LOAD_SURFACES) || args->pad) {
+		drm_dev_exit(idx);
 		return -EINVAL;
+	}
 	ret = ane_h16_load_admit(a, f, nonblock);
+	drm_dev_exit(idx);
 	if (ret)
 		return ret;
+	/* The parsed HWX it holds is too large for the stack. */
+	snapshot = kzalloc_obj(*snapshot);
+	if (!snapshot) {
+		ret = -ENOMEM;
+		mutex_lock(&f->lock);
+		goto unlock;
+	}
 	/*
-	 * No lock of ours is held while user memory is read: faulting it in can
-	 * wait for as long as whoever backs it likes, and mmap() of the node
-	 * takes the file and node locks under the process mmap lock.
+	 * No lock or DRM SRCU read-side section is held while user memory is
+	 * read: faulting it in can wait for as long as whoever backs it likes,
+	 * and mmap() of the node takes the file and node locks under the
+	 * process mmap lock.
 	 */
 	ret = ane_h16_sections_copy(args, aux, aux_size);
 	if (!ret)
 		ret = ane_h16_hwx_snapshot_from_user(u64_to_user_ptr(args->hwx_ptr),
-						     args->hwx_size, &snapshot);
+						     args->hwx_size, snapshot);
+	if (!ret && !(args->flags & DRM_ANE_H16_LOAD_SURFACES))
+		ret = ane_h16_load_legacy(&snapshot->info);
 	if (ret) {
 		mutex_lock(&f->lock);
 		goto unlock;
 	}
+	if (!drm_dev_enter(drm, &idx)) {
+		ret = -ENODEV;
+		mutex_lock(&f->lock);
+		goto unlock;
+	}
+	entered = true;
 	/*
 	 * Enter the session first so O_NONBLOCK sees -EAGAIN during sleep or
 	 * suspend transitions and blocking callers never carry an RPM reference
@@ -414,7 +514,7 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 		ret = ane_h16_rpm_pin(a, nonblock);
 		if (ret != -EINPROGRESS)
 			break;
-		mutex_unlock(&a->lock);
+		mutex_unlock(a->session->lock);
 		mutex_unlock(&f->lock);
 		ane_h16_session_wake_put(a->session, &wake_held);
 		ret = ane_h16_rpm_settle(a);
@@ -424,26 +524,34 @@ static int ane_h16_load_ioctl(struct drm_device *drm, void *data, struct drm_fil
 		}
 	}
 	if (ret < 0) {
-		mutex_unlock(&a->lock);
+		mutex_unlock(a->session->lock);
 		goto unlock;
 	}
 	rpm_held = ret > 0;
 	/* Only this LOAD sets the program while the file is loading. */
-	ret = ane_h16_session_load_unlocked(a->session, &snapshot,
+	ret = ane_h16_session_load_unlocked(a->session, snapshot,
 					    (const void *const *)aux, aux_size, &program);
 	if (!ret) {
 		const struct ane_h16_hwx *hwx = &program->hwx;
 
 		f->program = program;
 		args->surface_count = program->resource_count;
-		for (i = 0; i < DRM_ANE_H16_SURFACES; i++) {
-			args->surface_size[i] = i < program->resource_count ?
+		for (i = 0; i < ANE_H16_SURFACES_MAX; i++) {
+			u64 size = i < program->resource_count ?
 				program->resources[i].buffer.size : 0;
-			args->surface_direction[i] = i < program->resource_count ?
+			u32 direction = i < program->resource_count ?
 				hwx->surfaces[i].direction : 0;
+
+			if (i < DRM_ANE_H16_SURFACES) {
+				args->surface_size[i] = size;
+				args->surface_direction[i] = direction;
+			} else {
+				args->ext_surface_size[i - DRM_ANE_H16_SURFACES] = size;
+				args->ext_surface_direction[i - DRM_ANE_H16_SURFACES] = direction;
+			}
 		}
 	}
-	mutex_unlock(&a->lock);
+	mutex_unlock(a->session->lock);
 unlock:
 	f->loading = false;
 	mutex_unlock(&f->lock);
@@ -452,9 +560,12 @@ unlock:
 		pm_runtime_mark_last_busy(a->drm.dev);
 		pm_runtime_put_autosuspend(a->drm.dev);
 	}
+	if (entered)
+		drm_dev_exit(idx);
 	/* A consumed snapshot was moved into the program and reads as empty. */
-	if (snapshot.bytes)
-		ane_h16_hwx_snapshot_destroy(&snapshot);
+	if (snapshot && snapshot->bytes)
+		ane_h16_hwx_snapshot_destroy(snapshot);
+	kfree(snapshot);
 	for (i = 0; i < ANE_H16_AUX_COUNT; i++)
 		kfree(aux[i]);
 	return ret;
@@ -528,7 +639,7 @@ static bool ane_h16_user_unpinnable(u64 ptr, size_t size, bool write)
 	u64 addr = ptr, end = ptr + size;
 	bool unpinnable = false;
 
-	if (!size || end < ptr)
+	if (!mm || !size || end < ptr)
 		return false;
 	mmap_read_lock(mm);
 	while (addr < end) {
@@ -651,34 +762,49 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	struct ane_h16_accel *a = to_h16_accel(drm);
 	struct ane_h16_accel_file *f = file->driver_priv;
 	struct drm_ane_h16_exec *args = data;
-	struct drm_ane_h16_buffer buffers[ANE_H16_SURFACES];
-	struct ane_h16_user_buffer user[ANE_H16_SURFACES] = {};
+	struct drm_ane_h16_buffer *buffers = NULL;
+	struct ane_h16_user_buffer *user = NULL;
 	struct ane_h16_program *p;
 	u64 start, locked, copied, done;
 	bool wake_held = false;
 	unsigned int i;
-	int ret = 0;
+	int idx, ret = 0;
 
 	const bool in_place = args->flags & DRM_ANE_H16_EXEC_IN_PLACE;
 	const bool nonblock = file->filp->f_flags & O_NONBLOCK;
 
+	if (drm_dev_is_unplugged(drm))
+		return -ENODEV;
 	if ((args->flags & ~DRM_ANE_H16_EXEC_IN_PLACE) || !args->count ||
-	    args->count > ANE_H16_SURFACES || (in_place && args->buffers_ptr))
+	    args->count > ane_h16_max_surfaces(a) || (in_place && args->buffers_ptr))
 		return -EINVAL;
-	if (!in_place && copy_from_user(buffers, u64_to_user_ptr(args->buffers_ptr),
-					array_size(args->count, sizeof(*buffers))))
-		return -EFAULT;
+	/*
+	 * Sized by the bounded count before any lock is taken, and checked
+	 * against the loaded program below. In place needs neither array.
+	 */
+	if (!in_place) {
+		buffers = memdup_array_user(u64_to_user_ptr(args->buffers_ptr), args->count,
+					    sizeof(*buffers));
+		if (IS_ERR(buffers))
+			return PTR_ERR(buffers);
+		user = kvcalloc(args->count, sizeof(*user), GFP_KERNEL);
+		if (!user) {
+			kfree(buffers);
+			return -ENOMEM;
+		}
+	}
 	start = ktime_get_ns();
 	/*
 	 * Check the buffers against the loaded program, then take them (pin or
-	 * bounce) with no lock held: user memory is not touched under a lock of
-	 * ours. The program can change while unlocked, so the taken buffers are
-	 * checked against it again under the file lock, which then pins the
-	 * program through the request.
+	 * bounce) with no lock or DRM SRCU read-side section held: user memory
+	 * is not touched under a lock or SRCU section of ours. The program can
+	 * change while unlocked, so the taken buffers are checked against it
+	 * again under the file lock, which then pins the program through the
+	 * request.
 	 */
 	ret = ane_h16_file_lock(f, nonblock);
 	if (ret)
-		return ret;
+		goto out;
 	p = f->program;
 	if (!p || args->count != p->resource_count)
 		ret = -EINVAL;
@@ -689,12 +815,16 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	}
 	mutex_unlock(&f->lock);
 	if (ret)
-		return ret;
+		goto out;
 	for (i = 0; i < args->count && !in_place; i++) {
 		ret = ane_h16_user_get(&user[i], buffers[i].ptr, buffers[i].size,
 				       user[i].write);
 		if (ret)
 			goto unpin;
+	}
+	if (!drm_dev_enter(drm, &idx)) {
+		ret = -ENODEV;
+		goto unpin;
 	}
 	/*
 	 * Checked before entering, so a request the program no longer fits
@@ -705,7 +835,7 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 	for (;;) {
 		ret = ane_h16_file_lock(f, nonblock);
 		if (ret)
-			goto unpin;
+			goto exit_dev;
 		ret = ane_h16_exec_fits(f, args->count, in_place, buffers, user);
 		if (!ret)
 			ret = ane_h16_enter_file(a, f, nonblock, &wake_held);
@@ -722,11 +852,11 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 		ret = ane_h16_session_acquire(a->session, p, nonblock);
 		if (ret != -EINPROGRESS)
 			break;
-		mutex_unlock(&a->lock);
+		mutex_unlock(a->session->lock);
 		mutex_unlock(&f->lock);
 		ret = ane_h16_wait_awake(a, &wake_held);
 		if (ret)
-			goto unpin;
+			goto exit_dev;
 	}
 	if (ret)
 		goto unlock;
@@ -770,17 +900,22 @@ static int ane_h16_exec_ioctl(struct drm_device *drm, void *data, struct drm_fil
 release:
 	ane_h16_session_release(a->session, p);
 unlock:
-	mutex_unlock(&a->lock);
+	mutex_unlock(a->session->lock);
 unlock_file:
 	mutex_unlock(&f->lock);
-unpin:
+exit_dev:
 	ane_h16_session_wake_put(a->session, &wake_held);
+	drm_dev_exit(idx);
+unpin:
 	for (i = 0; i < args->count && !in_place; i++) {
 		int put = ane_h16_user_put(&user[i]);
 
 		if (put && !ret)
 			ret = put;
 	}
+out:
+	kfree(buffers);
+	kvfree(user);
 	return ret;
 }
 
@@ -803,8 +938,15 @@ static const struct vm_operations_struct ane_h16_vm_ops = {
  * Map a prefix of surface i of the file's program at DRM_ANE_H16_MMAP_OFFSET(i).
  * Inputs may be written, outputs only read. The pages are the surface's own,
  * held by the mapping (struct ane_h16_export) until it is gone.
+ *
+ * VFS calls ->mmap() with current->mm->mmap_lock held for writing, so this
+ * path never waits for a parked engine to boot, for system sleep, or on
+ * contended file/session locks: freezing here can deadlock the freezer against
+ * another thread blocked on mmap_lock, and waiting behind a wake blocks other
+ * threads in the same process. When the engine is parked, asleep, or busy it
+ * schedules an asynchronous wake if appropriate and returns -EAGAIN.
  */
-static int ane_h16_mmap(struct file *filp, struct vm_area_struct *vma)
+static int ane_h16_mmap_entered(struct file *filp, struct vm_area_struct *vma)
 {
 	struct drm_file *file = filp->private_data;
 	struct ane_h16_accel *a = to_h16_accel(file->minor->dev);
@@ -816,7 +958,7 @@ static int ane_h16_mmap(struct file *filp, struct vm_area_struct *vma)
 	unsigned long n, i;
 	struct page **list;
 	unsigned int index;
-	bool input = false, wake_held = false;
+	bool input = false;
 	int ret;
 
 	/*
@@ -825,48 +967,59 @@ static int ane_h16_mmap(struct file *filp, struct vm_area_struct *vma)
 	 */
 	if (PAGE_SIZE != SZ_16K)
 		return -EOPNOTSUPP;
-	if (offset & GENMASK_ULL(31, 0) || offset >> 32 < 1 ||
-	    offset >> 32 > ANE_H16_SURFACES || (vma->vm_flags & VM_EXEC))
+	if (!pages || offset & GENMASK_ULL(31, 0) || offset >> 32 < 1 ||
+	    offset >> 32 > ane_h16_max_surfaces(a) || (vma->vm_flags & VM_EXEC))
 		return -EINVAL;
 	index = (offset >> 32) - 1;
 	pre = kzalloc_obj(*pre);
 	if (!pre)
 		return -ENOMEM;
-	ret = ane_h16_file_lock(f, filp->f_flags & O_NONBLOCK);
+	ret = ane_h16_file_lock(f, true);
 	if (ret) {
-		kfree(pre);
-		return ret;
-	}
-	ret = ane_h16_enter_file(a, f, filp->f_flags & O_NONBLOCK, &wake_held);
-	if (ret) {
-		mutex_unlock(&f->lock);
-		ane_h16_session_wake_put(a->session, &wake_held);
 		kfree(pre);
 		return ret;
 	}
 	p = f->program;
-	ret = -EINVAL;
-	if (p && !p->closed && index < p->resource_count &&
-	    pages <= DIV_ROUND_UP(p->resources[index].buffer.size, PAGE_SIZE) &&
-	    pages <= p->surfaces[index]->size >> PAGE_SHIFT &&
-	    !((vma->vm_flags & VM_WRITE) && p->resources[index].permissions != 1)) {
-		input = p->resources[index].permissions == 1;
-		ret = ane_h16_session_export_with(a->session, p, index, &pre, &e);
+	if (!p || p->closed || index >= p->resource_count ||
+	    !p->surfaces[index] || !p->surfaces[index]->cpu ||
+	    pages > DIV_ROUND_UP(p->resources[index].buffer.size, PAGE_SIZE) ||
+	    pages > p->surfaces[index]->size >> PAGE_SHIFT ||
+	    ((vma->vm_flags & VM_WRITE) && p->resources[index].permissions != 1)) {
+		mutex_unlock(&f->lock);
+		kfree(pre);
+		return -EINVAL;
 	}
-	mutex_unlock(&a->lock);
+	ret = ane_h16_enter(a, true, false);
+	if (ret) {
+		mutex_unlock(&f->lock);
+		kfree(pre);
+		return ret;
+	}
+	input = p->resources[index].permissions == 1;
+	ret = ane_h16_session_export_with(a->session, p, index, &pre, &e);
+	mutex_unlock(a->session->lock);
 	mutex_unlock(&f->lock);
-	ane_h16_session_wake_put(a->session, &wake_held);
 	kfree(pre);
 	if (ret)
 		return ret;
 
+	if (!e->surface.cpu || !is_vmalloc_addr(e->surface.cpu)) {
+		ane_h16_export_put(e);
+		return -EINVAL;
+	}
 	list = kvmalloc_array(pages, sizeof(*list), GFP_KERNEL);
 	if (!list) {
 		ane_h16_export_put(e);
 		return -ENOMEM;
 	}
-	for (i = 0; i < pages; i++)
+	for (i = 0; i < pages; i++) {
 		list[i] = vmalloc_to_page(e->surface.cpu + i * PAGE_SIZE);
+		if (!list[i]) {
+			kvfree(list);
+			ane_h16_export_put(e);
+			return -EINVAL;
+		}
+	}
 	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY);
 	vm_flags_clear(vma, VM_MAYEXEC);
 	if (!input)
@@ -882,6 +1035,19 @@ static int ane_h16_mmap(struct file *filp, struct vm_area_struct *vma)
 		vma->vm_private_data = NULL;
 		ane_h16_export_put(e);
 	}
+	return ret;
+}
+
+static int ane_h16_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	struct drm_file *file = filp->private_data;
+	struct drm_device *drm = file->minor->dev;
+	int idx, ret;
+
+	if (!drm_dev_enter(drm, &idx))
+		return -ENODEV;
+	ret = ane_h16_mmap_entered(filp, vma);
+	drm_dev_exit(idx);
 	return ret;
 }
 
@@ -917,7 +1083,7 @@ static int ane_h16_exec_in_place(struct ane_h16_accel *a,
 		if (ret != -EINPROGRESS)
 			break;
 		/* System sleep: wait it out with no lock held, then start over. */
-		mutex_unlock(&a->lock);
+		mutex_unlock(a->session->lock);
 		mutex_unlock(&f->lock);
 		ret = ane_h16_wait_awake(a, &wake_held);
 		if (ret)
@@ -938,7 +1104,7 @@ static int ane_h16_exec_in_place(struct ane_h16_accel *a,
 release:
 	ane_h16_session_release(a->session, p);
 unlock:
-	mutex_unlock(&a->lock);
+	mutex_unlock(a->session->lock);
 unlock_file:
 	mutex_unlock(&f->lock);
 out:
@@ -960,7 +1126,8 @@ static struct sg_table *ane_h16_dmabuf_build_sgt(struct ane_h16_dmabuf *d)
 	unsigned long i;
 	int ret;
 
-	if (!nr_pages || !d->export || !d->export->surface.cpu)
+	if (!nr_pages || !d->export || !d->export->surface.cpu ||
+	    !is_vmalloc_addr(d->export->surface.cpu))
 		return ERR_PTR(-EINVAL);
 
 	pages = kvmalloc_array(nr_pages, sizeof(*pages), GFP_KERNEL);
@@ -1046,16 +1213,23 @@ static int ane_h16_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vm
 		return -EACCES;
 	if (PAGE_SIZE != SZ_16K)
 		return -EOPNOTSUPP;
-	if ((vma->vm_flags & VM_EXEC) || !pages ||
-	    pgoff > total || pages > total - pgoff)
+	if (!d->export || !d->export->surface.cpu ||
+	    !is_vmalloc_addr(d->export->surface.cpu) ||
+	    (vma->vm_flags & VM_EXEC) ||
+	    !pages || pgoff > total || pages > total - pgoff)
 		return -EINVAL;
 
 	list = kvmalloc_array(pages, sizeof(*list), GFP_KERNEL);
 	if (!list)
 		return -ENOMEM;
-	for (i = 0; i < pages; i++)
+	for (i = 0; i < pages; i++) {
 		list[i] = vmalloc_to_page(d->export->surface.cpu +
 					  (pgoff + i) * PAGE_SIZE);
+		if (!list[i]) {
+			kvfree(list);
+			return -EINVAL;
+		}
+	}
 
 	ane_h16_export_get(d->export);
 	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY);
@@ -1125,7 +1299,7 @@ ane_h16_dmabuf_export_surface(struct ane_h16_accel *a,
 	bool input = false, wake_held = false;
 	int ret;
 
-	if ((flags & ~(DRM_CLOEXEC | DRM_RDWR)) || index >= ANE_H16_SURFACES)
+	if ((flags & ~(DRM_CLOEXEC | DRM_RDWR)) || index >= ane_h16_max_surfaces(a))
 		return ERR_PTR(-EINVAL);
 
 	pre = kzalloc_obj(*pre);
@@ -1161,7 +1335,7 @@ ane_h16_dmabuf_export_surface(struct ane_h16_accel *a,
 				ret = ane_h16_session_export_with(a->session, p, index, &pre, &e);
 		}
 	}
-	mutex_unlock(&a->lock);
+	mutex_unlock(a->session->lock);
 	mutex_unlock(&f->lock);
 	ane_h16_session_wake_put(a->session, &wake_held);
 	kfree(pre);
@@ -1199,14 +1373,19 @@ static int ane_h16_export_dmabuf_ioctl(struct drm_device *drm, void *data,
 	struct ane_h16_accel_file *f = file->driver_priv;
 	struct drm_ane_h16_export_dmabuf *args = data;
 	struct dma_buf *dmabuf;
-	int fd;
+	int idx, fd;
 
-	if (args->pad)
+	if (!drm_dev_enter(drm, &idx))
+		return -ENODEV;
+	if (args->pad) {
+		drm_dev_exit(idx);
 		return -EINVAL;
+	}
 
 	dmabuf = ane_h16_dmabuf_export_surface(a, f,
 					       file->filp->f_flags & O_NONBLOCK,
 					       args->index, args->flags);
+	drm_dev_exit(idx);
 	if (IS_ERR(dmabuf))
 		return PTR_ERR(dmabuf);
 
@@ -1272,7 +1451,7 @@ static int ane_h16_exec_sync_run(struct ane_h16_accel *a,
 	int ret;
 
 	start = ktime_get_ns();
-	mutex_lock(&a->lock);
+	mutex_lock(a->session->lock);
 	if (s->asleep || s->parked) {
 		ret = -ECANCELED;
 		goto unlock;
@@ -1299,7 +1478,7 @@ static int ane_h16_exec_sync_run(struct ane_h16_accel *a,
 release:
 	ane_h16_session_release(s, p);
 unlock:
-	mutex_unlock(&a->lock);
+	mutex_unlock(a->session->lock);
 	return ret;
 }
 
@@ -1310,7 +1489,7 @@ static void ane_h16_sync_work(struct work_struct *work)
 	struct ane_h16_accel_file *f = job->file;
 	unsigned long flags;
 	bool cookie;
-	int ret;
+	int idx, ret;
 
 	spin_lock_irqsave(&f->sync_lock, flags);
 	if (job->on_wait_list) {
@@ -1320,12 +1499,16 @@ static void ane_h16_sync_work(struct work_struct *work)
 	spin_unlock_irqrestore(&f->sync_lock, flags);
 
 	cookie = dma_fence_begin_signalling();
-	if (job->cancel_err)
+	if (job->cancel_err) {
 		ret = job->cancel_err;
-	else if (job->in_fence && job->in_fence->error < 0)
+	} else if (job->in_fence && job->in_fence->error < 0) {
 		ret = job->in_fence->error;
-	else
+	} else if (!drm_dev_enter(&a->drm, &idx)) {
+		ret = -ENODEV;
+	} else {
 		ret = ane_h16_exec_sync_run(a, job->program);
+		drm_dev_exit(idx);
+	}
 
 	if (ret < 0)
 		dma_fence_set_error(&job->fence, ret);
@@ -1472,7 +1655,7 @@ static int ane_h16_exec_sync_submit(struct ane_h16_accel *a,
 			ret = ane_h16_rpm_pin(a, nonblock);
 		if (ret != -EINPROGRESS)
 			break;
-		mutex_unlock(&a->lock);
+		mutex_unlock(a->session->lock);
 		mutex_unlock(&f->lock);
 		up_read(&f->sync_rwsem);
 		ane_h16_session_wake_put(a->session, &wake_held);
@@ -1493,7 +1676,7 @@ static int ane_h16_exec_sync_submit(struct ane_h16_accel *a,
 		}
 		spin_unlock_irqrestore(&f->sync_lock, flags);
 	}
-	mutex_unlock(&a->lock);
+	mutex_unlock(a->session->lock);
 unlock:
 	mutex_unlock(&f->lock);
 	if (ret) {
@@ -1552,6 +1735,31 @@ static int ane_h16_in_fence_wait(struct dma_fence *fence, bool nonblock)
 	return ret;
 }
 
+static int ane_h16_exec_sync_blocking(struct drm_device *drm,
+				      struct ane_h16_accel_file *f,
+				      u32 count, bool nonblock,
+				      struct dma_fence *in_fence)
+{
+	struct ane_h16_accel *a = to_h16_accel(drm);
+	int idx, ret;
+
+	if (in_fence) {
+		/*
+		 * Wait on the dependency fence outside the DRM SRCU read-side
+		 * section so device unplug cannot block behind an unsignaled
+		 * fence.
+		 */
+		ret = ane_h16_in_fence_wait(in_fence, nonblock);
+		if (ret)
+			return ret;
+	}
+	if (!drm_dev_enter(drm, &idx))
+		return -ENODEV;
+	ret = ane_h16_exec_in_place(a, f, count, nonblock);
+	drm_dev_exit(idx);
+	return ret;
+}
+
 static int ane_h16_exec_sync_ioctl(struct drm_device *drm, void *data,
 				   struct drm_file *file)
 {
@@ -1560,13 +1768,16 @@ static int ane_h16_exec_sync_ioctl(struct drm_device *drm, void *data,
 	struct drm_ane_h16_exec_sync *args = data;
 	struct dma_fence *in_fence = NULL;
 	struct sync_file *sync_file = NULL;
-	int out_fd = -1;
+	int idx, out_fd = -1;
 	int ret;
+
+	if (drm_dev_is_unplugged(drm))
+		return -ENODEV;
 
 	if (args->buffers_ptr ||
 	    !(args->flags & DRM_ANE_H16_EXEC_IN_PLACE) ||
 	    (args->flags & ~(DRM_ANE_H16_EXEC_IN_PLACE | DRM_ANE_H16_EXEC_SYNC_OUT_FENCE)) ||
-	    !args->count || args->count > ANE_H16_SURFACES ||
+	    !args->count || args->count > ane_h16_max_surfaces(a) ||
 	    args->in_fence_fd < -1)
 		return -EINVAL;
 
@@ -1578,14 +1789,11 @@ static int ane_h16_exec_sync_ioctl(struct drm_device *drm, void *data,
 
 	if (!(args->flags & DRM_ANE_H16_EXEC_SYNC_OUT_FENCE)) {
 		args->out_fence_fd = -1;
-		if (in_fence) {
-			ret = ane_h16_in_fence_wait(in_fence, file->filp->f_flags & O_NONBLOCK);
-			dma_fence_put(in_fence);
-			if (ret)
-				return ret;
-		}
-		return ane_h16_exec_in_place(a, f, args->count,
-					     file->filp->f_flags & O_NONBLOCK);
+		ret = ane_h16_exec_sync_blocking(drm, f, args->count,
+						 file->filp->f_flags & O_NONBLOCK,
+						 in_fence);
+		dma_fence_put(in_fence);
+		return ret;
 	}
 
 	out_fd = get_unused_fd_flags(O_CLOEXEC);
@@ -1594,9 +1802,15 @@ static int ane_h16_exec_sync_ioctl(struct drm_device *drm, void *data,
 		return out_fd;
 	}
 
+	if (!drm_dev_enter(drm, &idx)) {
+		dma_fence_put(in_fence);
+		put_unused_fd(out_fd);
+		return -ENODEV;
+	}
 	ret = ane_h16_exec_sync_submit(a, f, args->count,
 				       file->filp->f_flags & O_NONBLOCK,
 				       in_fence, NULL, &sync_file);
+	drm_dev_exit(idx);
 	dma_fence_put(in_fence);
 	if (ret) {
 		put_unused_fd(out_fd);
@@ -1629,29 +1843,56 @@ static void ane_h16_postclose(struct drm_device *drm, struct drm_file *file)
 {
 	struct ane_h16_accel *a = to_h16_accel(drm);
 	struct ane_h16_accel_file *f = file->driver_priv;
-	int ret;
+	int idx, ret;
 
 	ane_h16_file_cancel_sync(a, f);
-	mutex_lock(&a->lock);
-	if (f->program) {
-		/* Quarantined before this close: nothing failed here. */
-		bool quarantined = a->session->quarantined;
+	/*
+	 * After unplug, the backend may already have disabled runtime PM and
+	 * torn down transport state: leave any loaded program on s->held
+	 * instead of issuing live firmware TERMINATE/UNLOAD traffic.
+	 */
+	if (a->session && drm_dev_enter(drm, &idx)) {
+		bool deferred = false;
 
-		ret = ane_h16_session_close(a->session, f->program);
+		mutex_lock(a->session->lock);
+		if (f->program) {
+			/* Quarantined before this close: nothing failed here. */
+			bool quarantined = a->session->quarantined;
+
+			ret = ane_h16_session_close(a->session, f->program);
+			deferred = ret == -EINPROGRESS;
+			/*
+			 * -EINPROGRESS: deferred to the end of system sleep. -EIO on an
+			 * already quarantined session: no firmware traffic was tried, and
+			 * the program's memory stays mapped with every other mapping
+			 * until reboot, since the quarantined firmware may still read it.
+			 */
+			if (ret == -EIO && quarantined)
+				drm_dbg(drm, "program kept until reboot: engine quarantined\n");
+			else if (ret && ret != -EINPROGRESS)
+				drm_err(drm,
+					"program teardown failed %d; session quarantined\n", ret);
+			else if (!ret)
+				ane_h16_session_put(a->session, f->program);
+		}
+		mutex_unlock(a->session->lock);
 		/*
-		 * -EINPROGRESS: deferred to the end of system sleep. -EIO on an
-		 * already quarantined session: no firmware traffic was tried, and
-		 * the program's memory stays mapped with every other mapping
-		 * until reboot, since the quarantined firmware may still read it.
+		 * Deferred on a runtime-parked engine, the close would wait for the
+		 * next request's wake and keep all of the program's memory mapped
+		 * until then, which for an on-demand client is most of the time.
+		 * Schedule a short coalesced wake so a burst of closes (such as a
+		 * multi-program process exiting after park) defers every closing
+		 * program first and runs one wake with zero unnecessary replays.
+		 * A system sleep in progress keeps it deferred to the end of sleep.
 		 */
-		if (ret == -EIO && quarantined)
-			drm_dbg(drm, "program kept until reboot: engine quarantined\n");
-		else if (ret && ret != -EINPROGRESS)
-			drm_err(drm, "program teardown failed %d; session quarantined\n", ret);
-		else if (!ret)
-			ane_h16_session_put(a->session, f->program);
+		if (deferred && a->session->ops->wake &&
+		    READ_ONCE(a->session->parked) &&
+		    !READ_ONCE(a->session->wake_blocked) &&
+		    READ_ONCE(a->wake_work_ready))
+			schedule_delayed_work(&a->close_wake_work,
+					      msecs_to_jiffies(ANE_H16_CLOSE_WAKE_MS));
+		drm_dev_exit(idx);
 	}
-	mutex_unlock(&a->lock);
 	mutex_destroy(&f->lock);
 	kfree(f);
 }
@@ -1690,7 +1931,7 @@ static const struct drm_driver ane_h16_drm_driver = {
 	.num_ioctls = ARRAY_SIZE(ane_h16_ioctls),
 	.fops = &ane_h16_fops,
 	.major = DRM_ANE_ABI_V3,
-	.minor = 2,
+	.minor = 3,
 	.name = "ane",
 	.desc = "Apple Neural Engine (H16 and later)",
 };
@@ -1756,35 +1997,73 @@ static void ane_h16_sync_wq_destroy(struct drm_device *drm, void *res)
 	destroy_workqueue(res);
 }
 
-int ane_h16_accel_register(struct device *dev, struct ane_h16_session *session)
+static void ane_h16_accel_do_unplug(struct ane_h16_accel *a)
+{
+	WRITE_ONCE(a->wake_work_ready, false);
+	disable_work_sync(&a->wake_work);
+	disable_delayed_work_sync(&a->close_wake_work);
+	drm_dev_unplug(&a->drm);
+}
+
+void ane_h16_accel_unplug(struct ane_h16_session *session)
+{
+	struct ane_h16_accel *a;
+
+	if (!session)
+		return;
+	a = xchg(&session->accel, NULL);
+	if (a)
+		ane_h16_accel_do_unplug(a);
+}
+
+static void ane_h16_accel_unplug_action(void *res)
+{
+	struct ane_h16_accel *a = res;
+
+	ane_h16_accel_unplug(a->session);
+}
+
+static struct ane_h16_accel *
+ane_h16_accel_register_dev(struct device *dev, struct ane_h16_session *session)
 {
 	struct ane_h16_sysfs *sys;
 	struct ane_h16_accel *a;
 	int ret;
 
+	/*
+	 * The session's serializing mutex must outlive the DRM accel object:
+	 * retained backends keep their PM notifier and asynchronous export
+	 * release work active after device removal and DRM release.
+	 */
+	if (!session->lock) {
+		mutex_init(&session->own_lock);
+		session->lock = &session->own_lock;
+	}
+
 	a = devm_drm_dev_alloc(dev, &ane_h16_drm_driver, struct ane_h16_accel, drm);
 	if (IS_ERR(a))
-		return PTR_ERR(a);
+		return a;
 	a->session = session;
-	ret = drmm_mutex_init(&a->drm, &a->lock);
-	if (ret)
-		return ret;
+	a->soc = session->transport ? session->transport->soc : NULL;
 	a->sync_wq = alloc_ordered_workqueue("ane-h16-sync", WQ_HIGHPRI | WQ_MEM_RECLAIM);
 	if (!a->sync_wq)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 	ret = drmm_add_action_or_reset(&a->drm, ane_h16_sync_wq_destroy, a->sync_wq);
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
 	INIT_WORK(&a->wake_work, ane_h16_wake_work);
+	INIT_DELAYED_WORK(&a->close_wake_work, ane_h16_close_wake_work);
 	ret = drmm_add_action_or_reset(&a->drm, ane_h16_wake_work_cancel, a);
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
 	WRITE_ONCE(a->wake_work_ready, true);
-	/* The session's sleep gate serializes on the node lock. */
-	session->lock = &a->lock;
 	ret = drm_dev_register(&a->drm, 0);
 	if (ret)
-		return ret;
+		return ERR_PTR(ret);
+	WRITE_ONCE(session->accel, a);
+	ret = devm_add_action_or_reset(dev, ane_h16_accel_unplug_action, a);
+	if (ret)
+		return ERR_PTR(ret);
 	/* The node works without them: report and go on. */
 	sys = ane_h16_sysfs_add(dev, session);
 	if (IS_ERR(sys))
@@ -1793,7 +2072,12 @@ int ane_h16_accel_register(struct device *dev, struct ane_h16_session *session)
 		 session->transport->soc->chip_family,
 		 ane_fw_transport_switch_safe(session->transport) ?
 		 "programs switch within one firmware boot" : "one loaded program at a time");
-	return 0;
+	return a;
+}
+
+int ane_h16_accel_register(struct device *dev, struct ane_h16_session *session)
+{
+	return PTR_ERR_OR_ZERO(ane_h16_accel_register_dev(dev, session));
 }
 
 MODULE_IMPORT_NS("DMA_BUF");

@@ -48,4 +48,30 @@ static inline int apple_pciec_msi_slice(bool has_base, unsigned int base,
 	return 0;
 }
 
+/*
+ * Locate the AIC IRQ cell in an msi-ranges interrupt specifier. Single-die
+ * AIC uses <type irq flags> (3 cells, IRQ at index 1); multi-die AIC (such as
+ * T6031) uses <type die irq flags> (4 cells, IRQ at index 2). The MSI
+ * must target the die of the port interrupt. A negative port_die permits
+ * only the single-die format.
+ * Returns the IRQ cell index, or -1 for any other specifier shape.
+ */
+static inline int apple_pciec_msi_irq_index(unsigned int args_count,
+					    unsigned int arg0,
+					    unsigned int arg1,
+					    unsigned int arg2,
+					    unsigned int arg3,
+					    unsigned int expected_flags,
+					    int port_die)
+{
+	if (arg0 != 0)
+		return -1;
+	if (args_count == 3 && arg2 == expected_flags)
+		return 1;
+	if (args_count == 4 && port_die >= 0 && arg1 == (unsigned int)port_die &&
+	    arg3 == expected_flags)
+		return 2;
+	return -1;
+}
+
 #endif

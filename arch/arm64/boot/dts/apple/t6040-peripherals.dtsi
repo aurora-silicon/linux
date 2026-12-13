@@ -299,3 +299,38 @@
 		reg = <0xe SPMI_USID>;
 	};
 };
+
+/*
+ * External display DART power domains are SoC-invariant on T6040: DISPEXT0
+ * DARTs sit in ps_dispext0_fe and DISPEXT1 DARTs sit in ps_dispext1_fe.
+ * Each DART keeps its existing status.
+ */
+&dispext0_dart {
+	power-domains = <&ps_dispext0_fe>;
+};
+
+&dcpext0_dart {
+	power-domains = <&ps_dispext0_fe>;
+};
+
+&dispext1_dart {
+	power-domains = <&ps_dispext1_fe>;
+};
+
+&dcpext1_dart {
+	power-domains = <&ps_dispext1_fe>;
+};
+
+/*
+ * SoC-invariant DCP and SMC sleep wiring shared across T6040 boards, matching
+ * t6040-j616s.dts. Internal dcp remains disabled on J773s, and t6040_sleep
+ * remains disabled on J614s/J773s.
+ */
+&dcp {
+	apple,sleep-host-stop;
+	apple,display-power = <&dcp_power>;
+};
+
+&smc {
+	apple,sleep-wake-type;
+};
