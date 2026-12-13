@@ -395,7 +395,7 @@ struct effect_job {
  * @mtp_palm_ids: MTP contact IDs reported as palms until they lift.
  * @mtp_palm_classed: MTP contact IDs the controller classed as palms in the
  *                    previous report.
- * @mtp_palm_reset: Pending resume reset of MTP palm tracking bitmaps.
+ * @mtp_palm_reset: Clear MTP palm tracking after resume or a controller reset.
  * @ntouches: Number of touches in most recent touch report.
  * @scroll_accel: Number of consecutive scroll motions.
  * @scroll_jiffies: Time of last scroll motion.
@@ -1631,6 +1631,7 @@ static int magicmouse_raw_event_spi(struct hid_device *hdev,
 
 	if (data[0] == SPI_RESET_REPORT_ID) {
 		hid_info(hdev, "Touch controller was reset, re-enabling touch mode\n");
+		atomic_set(&msc->mtp_palm_reset, 1);
 		schedule_delayed_work(&msc->work, msecs_to_jiffies(10));
 		return 1;
 	}
@@ -3363,15 +3364,16 @@ static int magicmouse_probe(struct hid_device *hdev,
 		return -ENOMEM;
 	}
 
-	// internal trackpad use a data format use input ops to avoid
-	// conflicts with the report ID.
-	if (id->bus == BUS_HOST) {
+	/* Both transports carry MTP records. Older SPI trees lack this child. */
+	if ((id->bus == BUS_HOST || id->bus == BUS_SPI) && hdev->dev.parent) {
 		struct device_node *np;
 
 		np = of_get_child_by_name(dev_of_node(hdev->dev.parent), "multi-touch");
 		magicmouse_parse_mtp_dt(hdev, msc, np);
 		of_node_put(np);
+	}
 
+	if (id->bus == BUS_HOST) {
 		/*
 		 * The Trackpad26 firmware (K116s) is told apart by its HID
 		 * product. Every other MTP trackpad keeps report 0x75.

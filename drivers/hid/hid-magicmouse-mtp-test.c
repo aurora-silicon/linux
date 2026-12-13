@@ -258,7 +258,40 @@ static void test_palm_classes_and_debounce_modes(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(&j813, palm_ids, &f));
 }
 
+static void test_palm_approach_and_mixed_touch(struct kunit *test)
+{
+	const struct mtp_palm_config cfg = {
+		.mode = MTP_PALM_CLASSES,
+		.touch_states = true,
+		.class_tool_major = 1200,
+	};
+	DECLARE_BITMAP(palms, U8_MAX + 1);
+	DECLARE_BITMAP(classed, U8_MAX + 1);
+	struct tp_finger f[2];
+
+	bitmap_zero(palms, U8_MAX + 1);
+	bitmap_zero(classed, U8_MAX + 1);
+	/* A hover can exceed the userspace touch threshold before landing. */
+	f[0] = make_finger(3, MAGICMOUSE_MTP_STATE_HOVER, 12, 91, 1398, 0);
+	magicmouse_mtp_update_palms(&cfg, palms, classed, (const u8 *)f, 1);
+	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_on_surface(true, f));
+	KUNIT_EXPECT_TRUE(test, test_bit(3, palms));
+
+	/* Preserve the palm through a class flicker alongside a flat thumb. */
+	f[0] = make_finger(3, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 2, 150, 980, 130);
+	f[1] = make_finger(9, MAGICMOUSE_MTP_STATE_TOUCHING, 1, 700, 2100, 40);
+	magicmouse_mtp_update_palms(&cfg, palms, classed, (const u8 *)f, 2);
+	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(&cfg, palms, &f[0]));
+	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(&cfg, palms, &f[1]));
+
+	magicmouse_mtp_update_palms(&cfg, palms, classed, (const u8 *)f, 0);
+	f[0] = make_finger(3, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 7, 180, 1200, 10);
+	magicmouse_mtp_update_palms(&cfg, palms, classed, (const u8 *)f, 1);
+	KUNIT_EXPECT_FALSE(test, test_bit(3, palms));
+}
+
 static struct kunit_case magicmouse_mtp_test_cases[] = {
+	KUNIT_CASE(test_palm_approach_and_mixed_touch),
 	KUNIT_CASE(test_parse_dimensions_j713_and_invalid),
 	KUNIT_CASE(test_validate_report_bounds),
 	KUNIT_CASE(test_pressure_clamp_and_overflow),
