@@ -4262,6 +4262,69 @@ static int magicmouse_test_timestamp(struct input_dev *input, unsigned int type,
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_OF)
+static void test_mtp_contact_properties(struct kunit *test)
+{
+	__be32 limits[] = { cpu_to_be32(1200), cpu_to_be32(2200) };
+	__be32 res = cpu_to_be32(100);
+	struct property states = { .name = "apple,touch-states" };
+	struct property width = {
+		.name = "apple,tool-resolution", .length = sizeof(res),
+		.value = &res, .next = &states,
+	};
+	struct property area = {
+		.name = "apple,palm-tool-area", .length = sizeof(limits),
+		.value = limits, .next = &width,
+	};
+	struct property large = {
+		.name = "apple,palm-tool-major", .length = sizeof(limits[1]),
+		.value = &limits[1], .next = &states,
+	};
+	struct property floor = {
+		.name = "apple,palm-class-tool-major", .length = sizeof(limits[0]),
+		.value = limits, .next = &large,
+	};
+	struct property classes = { .name = "apple,palm-classes", .next = &floor };
+	struct property flicker = { .name = "apple,palm-debounce", .next = &width };
+	struct device_node node = { .properties = &area };
+	struct magicmouse_lifecycle_state *st;
+	struct magicmouse_sc *msc;
+
+	st = magicmouse_lifecycle_setup(test, BUS_HOST, HOST_VENDOR_ID_APPLE,
+					0, HID_TYPE_SPI_MOUSE);
+	msc = kunit_kzalloc(test, sizeof(*msc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, msc);
+	magicmouse_parse_mtp_dt(st->hdev, msc, &node);
+	KUNIT_EXPECT_EQ(test, msc->mtp_tool_res, 100);
+	KUNIT_EXPECT_TRUE(test, msc->mtp_palm.touch_states);
+	KUNIT_EXPECT_TRUE(test, msc->mtp_palm.immediate_release);
+	KUNIT_EXPECT_EQ(test, msc->mtp_palm.classes, MTP_HAND_SET);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&msc->mtp_palm, 1, 2201, 0, false),
+			MTP_PALM_CLEAR);
+
+	/* The older class binding can confirm an oversize tool even during hover. */
+	memset(msc, 0, sizeof(*msc));
+	node.properties = &classes;
+	magicmouse_parse_mtp_dt(st->hdev, msc, &node);
+	KUNIT_EXPECT_EQ(test, msc->mtp_tool_res, 0);
+	KUNIT_EXPECT_EQ(test, msc->mtp_palm.classes, MTP_HAND_RANGE);
+	KUNIT_EXPECT_EQ(test, msc->mtp_palm.min_tool, 1201);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&msc->mtp_palm, 1, 2200, 0, false),
+			MTP_PALM_CLEAR);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&msc->mtp_palm, 1, 2201, 0, false),
+			MTP_PALM_CONFIRMED);
+
+	memset(msc, 0, sizeof(*msc));
+	node.properties = &flicker;
+	res = cpu_to_be32(S16_MAX + 1);
+	magicmouse_parse_mtp_dt(st->hdev, msc, &node);
+	KUNIT_EXPECT_EQ(test, msc->mtp_tool_res, 0);
+	KUNIT_EXPECT_TRUE(test, msc->mtp_palm.class_flicker);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&msc->mtp_palm, 13, 0, 0, false),
+			MTP_PALM_CANDIDATE);
+}
+#endif
+
 static void test_mtp_tool_resolution(struct kunit *test)
 {
 	struct magicmouse_lifecycle_state *st;
@@ -4304,10 +4367,13 @@ static void test_tp26_input_streams(struct kunit *test)
 	msc->hdev = st->hdev;
 	hid_set_drvdata(st->hdev, msc);
 	msc->mtp_tp26 = true;
+	msc->mtp_tool_res = 100;
 	st->input = input_allocate_device();
 	KUNIT_ASSERT_NOT_NULL(test, st->input);
 	msc->input = st->input;
 	KUNIT_ASSERT_EQ(test, magicmouse_setup_input_mtp(st->input, st->hdev), 0);
+	KUNIT_EXPECT_EQ(test, input_abs_get_res(st->input, ABS_MT_WIDTH_MAJOR),
+			MAGICMOUSE_TP26_RES);
 	input_set_drvdata(st->input, &stamp);
 	st->input->event = magicmouse_test_timestamp;
 	/* Enable event callbacks on this private, unregistered input device. */
@@ -4423,6 +4489,9 @@ static struct kunit_case magicmouse_lifecycle_test_cases[] = {
 	KUNIT_CASE(test_remove_blocks_concurrent_open_work_rearm),
 	KUNIT_CASE(test_probe_rollback_disables_armed_work),
 	KUNIT_CASE(test_probe_spi_reset_report_null_no_deref),
+#if IS_ENABLED(CONFIG_OF)
+	KUNIT_CASE(test_mtp_contact_properties),
+#endif
 	KUNIT_CASE(test_mtp_tool_resolution),
 	KUNIT_CASE(test_tp26_input_streams),
 	KUNIT_CASE(test_tp26_palm_force),
