@@ -367,6 +367,7 @@ static inline int dcp_privacy_dot_scale(int width, int width_mm)
 }
 
 #define DCP_PRIVACY_DOT_EDGE_PT		2
+#define DCP_PRIVACY_DOT_BAR_PT		32
 
 static inline int dcp_privacy_clamp(int v, int lo, int hi)
 {
@@ -374,46 +375,78 @@ static inline int dcp_privacy_clamp(int v, int lo, int hi)
 }
 
 /*
- * Lay the dot out next to @notch (native scanout pixels, the notch rows
- * scanned out at the top: @notch_rows tall), moved by the desktop's hint
+ * Lay the dot out next to @cutout (notch or PROLED pill, native scanout
+ * pixels, top bar @notch_rows tall) or centred in the top bar when @cutout
+ * is NULL (basic panel or cropped scanout), moved by the desktop's hint
  * (@dx_pt, @dy_pt points). The hint is clamped: the dot stays wholly inside
- * the notch rows, clear of the notch and 2 pt from the panel's sides; a hint
- * into the notch puts it beside the notch on the nearer side. False when it
+ * the top bar, clear of any cutout and 2 pt from the panel's sides; a hint
+ * into a cutout puts it beside the cutout on the nearer side. False when it
  * does not fit at all.
  */
 static inline bool dcp_privacy_dot_layout(int width, int height, int notch_rows, int scale,
-					  const struct dcp_privacy_rect *notch,
+					  const struct dcp_privacy_rect *cutout,
 					  int dx_pt, int dy_pt, struct dcp_privacy_dot *d)
 {
 	const int unit = DCP_PRIVACY_UNIT;
-	int diameter = DCP_PRIVACY_DOT_PT * scale;
-	int gap = DCP_PRIVACY_DOT_GAP_PT * scale;
-	int bar = notch_rows > 0 ? notch_rows : notch->height;
-	int r = diameter * unit / 2;
-	int edge = DCP_PRIVACY_DOT_EDGE_PT * scale * unit;
-	int lo = notch->x * unit - r, hi = (notch->x + notch->width) * unit + r;
-	int min_cx = edge + r, max_cx = width * unit - edge - r;
-	/* Centre in units, on the panel. */
-	int cx = (notch->x + notch->width + gap) * unit + r + dx_pt * scale * unit;
-	int cy = bar * unit / 2 + dy_pt * scale * unit;
-	int left, top;
+	int diameter, gap, bar, r, edge, min_cx, max_cx, cx, cy, left, top;
 
-	if (scale < 1 || diameter < 2 || bar < diameter || width < DCP_PRIVACY_MIN_SURFACE ||
+	if (scale < 1 || width < DCP_PRIVACY_MIN_SURFACE ||
 	    height < DCP_PRIVACY_MIN_SURFACE || width > 16384 || height > 16384)
 		return false;
+	diameter = DCP_PRIVACY_DOT_PT * scale;
+	gap = DCP_PRIVACY_DOT_GAP_PT * scale;
+	if (diameter < 2)
+		return false;
+	r = diameter * unit / 2;
+	edge = DCP_PRIVACY_DOT_EDGE_PT * scale * unit;
+	min_cx = edge + r;
+	max_cx = width * unit - edge - r;
+	if (min_cx > max_cx)
+		return false;
+	if (cutout) {
+		int cutout_bottom;
+
+		if (cutout->width <= 0 || cutout->height <= 0 ||
+		    cutout->x < 0 || cutout->y < 0 ||
+		    cutout->x > width - cutout->width ||
+		    cutout->y > height - cutout->height)
+			return false;
+		cutout_bottom = cutout->y + cutout->height;
+		bar = notch_rows >= cutout_bottom ? notch_rows : cutout_bottom;
+		if (bar > height || bar < diameter)
+			return false;
+		/* Centre in units, on the panel: right of the cutout, vertically centred. */
+		cx = (cutout->x + cutout->width + gap) * unit + r + dx_pt * scale * unit;
+		cy = (cutout->y ? (cutout->y * 2 + cutout->height) * unit / 2 : bar * unit / 2) +
+		     dy_pt * scale * unit;
+	} else {
+		bar = notch_rows > 0 ? notch_rows : DCP_PRIVACY_DOT_BAR_PT * scale;
+		if (bar > height)
+			bar = height;
+		if (bar < diameter)
+			return false;
+		/* No visible cutout: centred at the top of the panel, under the camera. */
+		cx = width * unit / 2 + dx_pt * scale * unit;
+		cy = bar * unit / 2 + dy_pt * scale * unit;
+	}
 	cy = dcp_privacy_clamp(cy, r, bar * unit - r);
 	cx = dcp_privacy_clamp(cx, min_cx, max_cx);
-	/* Never over the notch: beside it, on the nearer side that has room. */
-	if (cx > lo && cx < hi) {
-		bool left_side = cx - lo < hi - cx;
+	/* Never over a cutout: beside it, on the nearer side that has room. */
+	if (cutout) {
+		int lo = cutout->x * unit - r;
+		int hi = (cutout->x + cutout->width) * unit + r;
 
-		if (left_side && lo < min_cx)
-			left_side = false;
-		if (!left_side && hi > max_cx)
-			left_side = true;
-		cx = left_side ? lo : hi;
-		if (cx < min_cx || cx > max_cx)
-			return false;
+		if (cx > lo && cx < hi) {
+			bool left_side = cx - lo < hi - cx;
+
+			if (left_side && lo < min_cx)
+				left_side = false;
+			if (!left_side && hi > max_cx)
+				left_side = true;
+			cx = left_side ? lo : hi;
+			if (cx < min_cx || cx > max_cx)
+				return false;
+		}
 	}
 	/* One pixel of edge on each side, for the anti-aliased rim. */
 	left = cx / unit - diameter / 2 - 1;

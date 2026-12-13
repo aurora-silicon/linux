@@ -37,7 +37,7 @@ struct dcp_ind_presentation {
 enum dcp_ind_shape {
 	/* The outline of the panel's class: notch U, PROLED pill or top bar. */
 	DCP_IND_SHAPE_OUTLINE,
-	/* One dot next to the notch. */
+	/* One dot, next to the cutout or centred in the top bar. */
 	DCP_IND_SHAPE_DOT,
 };
 
@@ -57,15 +57,18 @@ enum dcp_ind_panel {
 #define DCP_IND_STYLE_DOT	2
 
 /*
- * The shape a style draws on a panel class. auto: a notch gets the dot, every
- * other class its outline. A dot is only defined next to a notch, so the pill
- * and the bar keep their own shape for every style (Ryan, 2026-12-09).
+ * The shape a style draws on a panel class:
+ *   dot     -> dot on every panel class (notch, pill, basic)
+ *   outline -> that panel's own outline (notch U, pill outline, top bar)
+ *   auto    -> each class's default (dot next to a notch, outline on pill/basic)
  */
 static inline enum dcp_ind_shape dcp_ind_shape(unsigned int style, enum dcp_ind_panel panel)
 {
-	if (panel != DCP_IND_PANEL_NOTCH)
+	if (style == DCP_IND_STYLE_DOT)
+		return DCP_IND_SHAPE_DOT;
+	if (style == DCP_IND_STYLE_OUTLINE)
 		return DCP_IND_SHAPE_OUTLINE;
-	return style == DCP_IND_STYLE_OUTLINE ? DCP_IND_SHAPE_OUTLINE : DCP_IND_SHAPE_DOT;
+	return panel == DCP_IND_PANEL_NOTCH ? DCP_IND_SHAPE_DOT : DCP_IND_SHAPE_OUTLINE;
 }
 
 /* The geometry an image was drawn for. A modeset that changes it needs a new image. */

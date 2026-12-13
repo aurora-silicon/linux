@@ -211,12 +211,13 @@ dcp_indicator_draw(struct apple_dcp *dcp, struct dcp_ind_presentation shown,
 		};
 		cutout = &aperture;
 	}
-	/* The dot needs the notch rows scanned out; a notch-free mode keeps the bar. */
-	if (shown.shape == DCP_IND_SHAPE_DOT && cutout && !cutout->y && !geo.scanout_y)
-		use_dot = dcp_privacy_dot_layout(geo.mode_width, geo.mode_height, dcp->notch_rows,
+	if (shown.shape == DCP_IND_SHAPE_DOT)
+		use_dot = dcp_privacy_dot_layout(geo.mode_width, geo.mode_height,
+						 geo.scanout_y ? 0 : dcp->notch_rows,
 						 dcp_privacy_dot_scale(geo.mode_width,
 								       dcp->panel.width_mm),
-						 cutout, shown.dx_pt, shown.dy_pt, &dot);
+						 geo.scanout_y ? NULL : cutout,
+						 shown.dx_pt, shown.dy_pt, &dot);
 	if (use_dot) {
 		left = dot.x;
 		top = dot.y;

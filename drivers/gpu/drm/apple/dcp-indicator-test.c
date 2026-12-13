@@ -19,21 +19,29 @@
 #define MIC DCP_PRIVACY_HQ_MIC
 #define RAW DCP_PRIVACY_RAW_MIC
 
-/* A notch gets the dot by default and the outline on request; nothing else has a dot. */
+/* dot draws the dot on every class; outline its own outline; auto defaults notch to dot. */
 static void indicator_shape_per_panel_class(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, dcp_ind_shape(DCP_IND_STYLE_AUTO, DCP_IND_PANEL_NOTCH),
 			DCP_IND_SHAPE_DOT);
-	KUNIT_EXPECT_EQ(test, dcp_ind_shape(DCP_IND_STYLE_DOT, DCP_IND_PANEL_NOTCH),
-			DCP_IND_SHAPE_DOT);
 	KUNIT_EXPECT_EQ(test, dcp_ind_shape(DCP_IND_STYLE_OUTLINE, DCP_IND_PANEL_NOTCH),
 			DCP_IND_SHAPE_OUTLINE);
+	KUNIT_EXPECT_EQ(test, dcp_ind_shape(DCP_IND_STYLE_DOT, DCP_IND_PANEL_NOTCH),
+			DCP_IND_SHAPE_DOT);
+
 	KUNIT_EXPECT_EQ(test, dcp_ind_shape(DCP_IND_STYLE_AUTO, DCP_IND_PANEL_PILL),
 			DCP_IND_SHAPE_OUTLINE);
+	KUNIT_EXPECT_EQ(test, dcp_ind_shape(DCP_IND_STYLE_OUTLINE, DCP_IND_PANEL_PILL),
+			DCP_IND_SHAPE_OUTLINE);
 	KUNIT_EXPECT_EQ(test, dcp_ind_shape(DCP_IND_STYLE_DOT, DCP_IND_PANEL_PILL),
+			DCP_IND_SHAPE_DOT);
+
+	KUNIT_EXPECT_EQ(test, dcp_ind_shape(DCP_IND_STYLE_AUTO, DCP_IND_PANEL_BASIC),
+			DCP_IND_SHAPE_OUTLINE);
+	KUNIT_EXPECT_EQ(test, dcp_ind_shape(DCP_IND_STYLE_OUTLINE, DCP_IND_PANEL_BASIC),
 			DCP_IND_SHAPE_OUTLINE);
 	KUNIT_EXPECT_EQ(test, dcp_ind_shape(DCP_IND_STYLE_DOT, DCP_IND_PANEL_BASIC),
-			DCP_IND_SHAPE_OUTLINE);
+			DCP_IND_SHAPE_DOT);
 }
 
 /* An image serves only the request and shape it was drawn for. */
@@ -392,7 +400,50 @@ static void dot_position_hint_is_clamped(struct kunit *test)
 	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(3024, 1964, 74, 2, &test_notch, -1000, 0, &d));
 	KUNIT_EXPECT_EQ(test, dot_centre_x(&d), 4 + 6);
 	/* Still drawn whole: the centre pixel is solid. */
-	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_CAMERA, 0, 0), 0xff000000U | DCP_PRIVACY_GREEN);
+	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_CAMERA, 0, 0),
+			0xff000000U | DCP_PRIVACY_GREEN);
+}
+
+/* PROLED pill: 8 pt right of the pill, centred vertically with it, clear of the cutout. */
+static void dot_sits_next_to_the_pill(struct kunit *test)
+{
+	const struct dcp_privacy_rect pill = { 1453, 16, 118, 64, 32, 32 };
+	struct dcp_privacy_dot d;
+
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(3024, 1986, 96, 2, &pill, 0, 0, &d));
+	KUNIT_EXPECT_EQ(test, d.radius, 6 * DCP_PRIVACY_UNIT);
+	KUNIT_EXPECT_EQ(test, dot_centre_x(&d), 1453 + 118 + 16 + 6);
+	KUNIT_EXPECT_EQ(test, dot_centre_y(&d), 16 + 32);
+	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_CAMERA, 0, 0),
+			0xff000000U | DCP_PRIVACY_GREEN);
+	/* Even without notch_rows metadata, vertically centred on the pill. */
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(3024, 1986, 0, 2, &pill, 0, 0, &d));
+	KUNIT_EXPECT_EQ(test, dot_centre_y(&d), 16 + 32);
+	/* Hint into the pill snaps outside it on the nearer side. */
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(3024, 1986, 96, 2, &pill, -60, 0, &d));
+	KUNIT_EXPECT_EQ(test, dot_centre_x(&d), 1453 - 6);
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(3024, 1986, 96, 2, &pill, -20, 0, &d));
+	KUNIT_EXPECT_EQ(test, dot_centre_x(&d), 1453 + 118 + 6);
+}
+
+/* Basic panel (no cutout) or cropped scanout: centred at the top of the panel. */
+static void dot_sits_top_centre_on_basic_panel(struct kunit *test)
+{
+	struct dcp_privacy_dot d;
+
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(2408, 1506, 0, 2, NULL, 0, 0, &d));
+	KUNIT_EXPECT_EQ(test, d.radius, 6 * DCP_PRIVACY_UNIT);
+	KUNIT_EXPECT_EQ(test, dot_centre_x(&d), 2408 / 2);
+	KUNIT_EXPECT_EQ(test, dot_centre_y(&d), DCP_PRIVACY_DOT_BAR_PT);
+	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_CAMERA, 0, 0),
+			0xff000000U | DCP_PRIVACY_GREEN);
+	/* Hint clamped inside the top bar and 2 pt from sides. */
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(2408, 1506, 0, 2, NULL, 900, 900, &d));
+	KUNIT_EXPECT_EQ(test, dot_centre_x(&d), 2408 - 4 - 6);
+	KUNIT_EXPECT_EQ(test, dot_centre_y(&d), DCP_PRIVACY_DOT_BAR_PT * 2 - 6);
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(2408, 1506, 0, 2, NULL, -900, -900, &d));
+	KUNIT_EXPECT_EQ(test, dot_centre_x(&d), 4 + 6);
+	KUNIT_EXPECT_EQ(test, dot_centre_y(&d), 6);
 }
 
 /* The look is part of an image: a moved dot is a new image. */
@@ -415,7 +466,8 @@ static void dot_one_source_is_solid(struct kunit *test)
 
 	if (!dot_for(test, &d))
 		return;
-	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_CAMERA, 0, 0), 0xff000000U | DCP_PRIVACY_GREEN);
+	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_CAMERA, 0, 0),
+			0xff000000U | DCP_PRIVACY_GREEN);
 	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_HQ_MIC, -3, 2), 0xff000000U | DCP_PRIVACY_RED);
 	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_RAW_MIC, 2, -3),
 			0xff000000U | DCP_PRIVACY_ORANGE);
@@ -547,6 +599,8 @@ static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(privacy_fade_keeps_the_backing_opaque),
 	KUNIT_CASE(dot_scale_follows_panel_density),
 	KUNIT_CASE(dot_sits_next_to_the_notch),
+	KUNIT_CASE(dot_sits_next_to_the_pill),
+	KUNIT_CASE(dot_sits_top_centre_on_basic_panel),
 	KUNIT_CASE(dot_one_source_is_solid),
 	KUNIT_CASE(dot_two_sources_split_left_right),
 	KUNIT_CASE(dot_three_sources_conic_thirds),

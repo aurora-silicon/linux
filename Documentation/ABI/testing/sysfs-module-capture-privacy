@@ -41,13 +41,14 @@ Date:		December 2026
 Contact:	linux-kernel@vger.kernel.org
 Description:
 		Read/write (root). How displays draw the indicator: "auto"
-		(each display's default for its class, e.g. a dot next to a
-		notch), "outline" (around the camera area) or "dot" (next to
-		the camera). A display without the chosen shape keeps its own.
-		Switchable at any time, also at mode 2: a change redraws the
-		indicator in place, in a single presented frame, without
-		touching which captures are admitted. The boot default comes
-		from Kconfig and capture_privacy.style=.
+		(each display's default for its class: a dot next to a notch,
+		and the outline on a pill or basic panel), "outline" (around
+		the camera area, or a top bar on a panel without a cutout) or
+		"dot" (a small dot next to the cutout, or centred in the top
+		bar on a panel without one). Switchable at any time, also at
+		mode 2: a change redraws the indicator in place, in a single
+		presented frame, without touching which captures are admitted.
+		The boot default comes from Kconfig and capture_privacy.style=.
 
 What:		/sys/module/capture_privacy/parameters/panel_off
 Date:		December 2026
