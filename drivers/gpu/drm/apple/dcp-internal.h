@@ -631,6 +631,12 @@ struct apple_dcp_hw_data {
 	u8 s2r_indexed_layouts;
 };
 
+static inline bool dcp_hw_is_h17p_external(const struct apple_dcp_hw_data *hw)
+{
+	return hw->iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL ||
+	       (hw->external_processor && hw->v27_variant == DCP_V27_VARIANT_H17P);
+}
+
 enum dcp_test_point {
 	DCP_TEST_ANNOUNCE_TIMER_DONE,		/* past hpd_mutex in the timeout work */
 	DCP_TEST_UNBIND_ANNOUNCE_STOPPED,	/* unbind drained the timeout work */
@@ -1213,8 +1219,10 @@ struct apple_dcp {
 	 * VRR_ENABLED live (dcp_vrr_live()), see dcp_vrr_update().
 	 */
 	struct dcp_vrr_floor vrr_floor;
-	/* An adaptive swap that timed out keeps fixed refresh until the next boot. */
+	/* A swap timeout or panel refusal keeps fixed refresh until reboot. */
 	bool vrr_failed;
+	/* DT apple,fw27-vrr-live: panel qualified for firmware 27 adaptive sync. */
+	bool fw27_vrr_live;
 	/* The frame's colour matrix, sent after an adaptive sync update. */
 	struct iomfb_set_matrix_req vrr_matrix;
 	struct {
@@ -1690,6 +1698,11 @@ struct apple_dcp {
 	u32 nr_typec_routes;
 	bool phy_managed_by_typec;
 	bool typec_cable_connected;
+	/*
+	 * hpd_mutex for writes: the firmware refused the release of a display
+	 * unplugged; see dcp_fabric_unplug_pending().
+	 */
+	bool typec_unplug_pending;
 	/*
 	 * T8132 dcpext: a teardown call timed out; the firmware's late
 	 * Activate/Deactivate belong to it until its answer is in. Firmware
@@ -2290,15 +2303,17 @@ static inline bool dcp_fw_swap_has_edr(struct apple_dcp *dcp)
 
 /*
  * Firmware whose internal panel takes VRR_ENABLED on its live mode, through
- * the adaptive sync minimum rate (see dcp_vrr_update()): desktop 26.6 and
- * 13.5.  The external processors ignore a new minimum on a live mode.  Both
- * report the range of the panel's ProMotion timing as two zero fields, for
- * the panel's own 24 Hz to nominal range (see dcp_modes_replace()).
+ * the adaptive sync minimum rate (see dcp_vrr_update()): desktop 26.6, 13.5,
+ * and firmware 27 panels opted in by DT (apple,fw27-vrr-live).  The external
+ * processors ignore a new minimum on a live mode.  They report the range of
+ * the panel's ProMotion timing as two zero fields, for the panel's own 24 Hz
+ * to nominal range (see dcp_modes_replace()).
  */
 static inline bool dcp_fw_vrr_live(const struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
-	       dcp->fw_compat == DCP_FIRMWARE_V_13_5;
+	       dcp->fw_compat == DCP_FIRMWARE_V_13_5 ||
+	       (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->fw27_vrr_live);
 }
 
 static inline bool dcp_vrr_live(struct apple_dcp *dcp)

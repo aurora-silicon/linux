@@ -1268,6 +1268,16 @@
    ],
    "file": "drivers/media/platform/apple/ave/ave.h",
    "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T6020_6070",
+   "value": "0x346cd097",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "22G74"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
    "name": "AVE_FW_TEXT_CRC_T6021_6070",
    "value": "0x0d56db87",
    "verdict": "MATCH"

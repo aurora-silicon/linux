@@ -109,6 +109,14 @@ properties:
       coprocessor. A display takes a second coprocessor as its pair only
       while one is left for every external display that is present.
 
+  apple,fw27-vrr-live:
+    type: boolean
+    description:
+      The internal panel on this coprocessor supports firmware 27 adaptive
+      sync (A500 parameter 15, VRR=YES). Set only on machines with a
+      qualified panel (such as T6041 mini-LED MacBook Pros); OLED panels
+      whose firmware crashes on non-zero minimum refresh rates omit it.
+
   iommus:
     maxItems: 1
 

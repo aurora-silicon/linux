@@ -368,6 +368,7 @@ def main():
         'static bool apple_clpc_ane_input_demand(',
         'static void apple_clpc_ane_cluster(',
         'static bool apple_clpc_power_limited(',
+        'static bool apple_clpc_board_limited(',
         'static unsigned int apple_clpc_cpu_state(',
         'static unsigned int apple_clpc_busy_since(',
         'static void apple_clpc_cluster_step(',
@@ -457,6 +458,7 @@ struct apple_clpc_cluster {
  unsigned long cpus[1];
  unsigned int busy, streak, level;
  unsigned int request[APPLE_CLPC_RAILS];
+ unsigned int max_khz;
 };
 // cpufreq QoS stand-ins: one policy, the last requested minimum is recorded.
 #define FREQ_QOS_MIN 1
@@ -499,6 +501,7 @@ struct apple_clpc {
  bool has_pmc;
  bool cpg_keepalive_active;
  bool low_power;
+ bool has_all_core;
  unsigned int low_power_khz;
  unsigned int low_power_mw;
  void *smc_np;
@@ -1065,7 +1068,7 @@ static void check_t8142(void) {
 // T6041 (M4 Max) steps its CPU floor across the quartile ladder after a
 // 3-sample busy streak, votes DCS 5 / fabric 3 for top-quartile CPU and host
 // GPU demand, samples via per-CPU deferrable idle timers, preserves T6041's
-// DCS 5 / fabric 2 ANE floor, and carries the 2808 MHz Low Power ceiling.
+// DCS 5 / fabric 3 ANE floor, and carries the 2808 MHz Low Power ceiling.
 static void check_t6041(const struct apple_clpc_hw *hw) {
  struct apple_clpc_gpu gpu={0};
  struct apple_clpc_ane ane={0};
@@ -1088,11 +1091,11 @@ static void check_t6041(const struct apple_clpc_hw *hw) {
  jiffies=3036; apple_clpc_sample(&c);
  assert(published==0 && queued_idle);
  ane.active=true; jiffies=3040; apple_clpc_sample(&c);
- assert(published==0x25 && c.last_reason==32 && qos_adds==0);
+ assert(published==0x35 && c.last_reason==32 && qos_adds==0);
  gpu.active=true; jiffies=3044; apple_clpc_sample(&c);
  assert(published==0x35 && c.last_reason==34);
  gpu.active=false; jiffies=3048; apple_clpc_sample(&c);
- assert(published==0x25 && c.last_reason==32);
+ assert(published==0x35 && c.last_reason==32);
  ane.active=false; jiffies=3080; apple_clpc_sample(&c);
  assert(published==0 && queued_idle);
 }
@@ -1346,6 +1349,23 @@ static void check_low_power(void) {
  jiffies=3012; apple_clpc_sample(&c); assert(published==0 && queued_idle);
 }
 
+// A held board ceiling is sampled on time until it drops, so that it does not
+// outlive its load; without the board properties a ceiling changes nothing.
+static void check_board_ceiling(void) {
+ struct apple_clpc_gpu gpu={0};
+ struct apple_clpc c={.hw=&apple_clpc_hw_t8132,.has_pmc=true,.agent=1,.mask=3,.gpu=&gpu,.nr_clusters=1};
+ read_error=vote_error=0; pmgr_status=0xf0; published=~0u;
+ c.clusters[0].max_khz=3936000;
+ jiffies=3000; apple_clpc_sample(&c); assert(published==0 && queued_idle);
+ c.has_all_core=true;
+ jiffies=3004; apple_clpc_sample(&c); assert(published==0 && !queued_idle);
+ c.clusters[0].max_khz=0;
+ jiffies=3008; apple_clpc_sample(&c); assert(published==0 && queued_idle);
+ // The low-power profile's static ceiling stays deferrable.
+ c.clusters[0].max_khz=2220000; c.low_power=true; c.low_power_khz=2220000;
+ jiffies=3012; apple_clpc_sample(&c); assert(published==0 && queued_idle);
+}
+
 int main(void) {
  // T6040's supplier is always powered: it must NEVER substitute for work.
  struct apple_clpc_gpu gpu={0};
@@ -1395,6 +1415,7 @@ int main(void) {
  check_t8152_sustain();
  check_t8152_ane();
  check_low_power();
+ check_board_ceiling();
  check_t6050_cold_wake();
  check_t6040_ane();
  puts("PASS: T6040, T6041 and T8132 host demand; DT GPU busy share and down-step hold; T8140/T604x ANE, T6050 GPU beside running ANE, streaming, dense work, read errors and PMP backoff; idle release; T6050 cold wake");
@@ -1437,6 +1458,8 @@ int main(void) {
                                                          '\tgpu->active = active;\n\tif (!active)\n\t\tgpu->busy_valid = false;\n')),
             ('gpu-busy-without-dt', code.replace('bool has_busy = hw->gpu_busy[APPLE_CLPC_DCS][APPLE_CLPC_LEVELS - 1];',
                                                  'bool has_busy = true;')),
+            ('board-ceiling-deferrable', code.replace('!apple_clpc_board_limited(clpc) &&',
+                                                      '(apple_clpc_board_limited(clpc) || true) &&')),
             ('retain-at-idle', code.replace('vote->state = 0;', '')),
             ('dt-state-unchecked', code.replace('if (state > top || state > 15)', 'if ((void)top, false)')),
             ('dt-rail-bound-unchecked', code.replace('if (state > top || state > 15)', 'if ((void)top, state > 15)')),

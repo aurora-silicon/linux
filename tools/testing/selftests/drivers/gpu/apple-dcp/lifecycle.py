@@ -207,6 +207,10 @@ def disconnect(root):
 #define trace_cd321x_dp_hotplug(...) ((void)0)
 ''' + dp + '\n'
     notify = (('drivers/usb/typec/tipd/core.c', 'cd321x_dp_notify'),) if dp else ()
+    connect_helpers = ()
+    if 'static int __dcp_dptx_connect_oob(' in (r / dcp).read_text():
+        connect_helpers = (('drivers/gpu/drm/apple/dcp-fabric-effects.h', 'dcp_fabric_drop_only'),
+                           (dcp, 'dcp_sink_irq_kept_locked'), (dcp, '__dcp_dptx_connect_oob'))
     funcs = '\n'.join(function(f, n) for f, n in notify + (
         ('drivers/gpu/drm/apple/iomfb.c', 'iomfb_pause_presentation'),
         (dcp, 'dcp_external_report_disconnected'),
@@ -217,6 +221,7 @@ def disconnect(root):
         (dcp, 'dcp_external_stop_work'),
         (dcp, 'dcp_external_hotplug'),
         (dcp, 'dcp_external_link_locked'),
+        *connect_helpers,
         (dcp, 'dcp_dptx_connect_oob'),
         (core, 'cd321x_retry_revalidation'),
         *((core, n) for n in reports),
@@ -284,6 +289,7 @@ static void mod_delayed_work(int q, struct delayed_work *w, int t)
 struct apple_connector { bool connected, edid_invalidation_pending; };
 struct dcp_announce { int ends; };
 struct apple_dcp {
+ bool typec_work_enabled;
  int external_lock, hpd_mutex;
  int relink_lock, relink;
  struct { int lock; bool presentation_paused; } iomfb;
@@ -772,7 +778,7 @@ def bounce(root):
          ' void *phy, *dev, *active_typec_route;\n'
          ' int dptx_die, dptx_phy, dptx_dfp_port, connector_type;\n'
          ' bool external, external_link_ready, crashed, rtkit_adopted, clamshell;\n'
-         ' bool typec_work_enabled, ext_idle_paused, ext272;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
+         ' bool ext_idle_paused, ext272;' + ('' if '\n int fw_compat;' in unit else ' int fw_compat;') +
          ' struct { bool fw_14_7_endpoints; } hw;\n'
          ' struct { bool active; } split;\n'
          ' bool hdmi_hpd;')
@@ -2267,7 +2273,7 @@ enum dcp_firmware_version { DCP_FIRMWARE_UNKNOWN, DCP_FIRMWARE_V_12_3, DCP_FIRMW
     DCP_FIRMWARE_V_26_6_DESKTOP, DCP_FIRMWARE_V_27_0 };
 struct apple_dcp {
     bool crashed, external, external_native, quiescing, main_display, panel, iomfb_template_pq;
-    bool vrr_enabled, vrr_failed;
+    bool vrr_enabled, vrr_failed, fw27_vrr_live;
     int peer_check; /* what the firmware 27 paired-timing check answers */
     unsigned int nr_typec_routes;
     enum dcp_firmware_version fw_compat;
@@ -2287,7 +2293,7 @@ struct drm_atomic_commit { struct drm_crtc_state crtc, old_crtc; bool no_old_crt
 static struct drm_crtc_state *drm_atomic_get_new_crtc_state(
     struct drm_atomic_commit *s, struct drm_crtc *c)
 { (void)c; return &s->crtc; }
-/* Only the desktop 26.6 firmware compares against the old CRTC state. */
+/* Count comparisons against the old CRTC state. */
 static unsigned int old_state_lookups;
 static struct drm_crtc_state * __attribute__((unused)) drm_atomic_get_old_crtc_state(
     struct drm_atomic_commit *s, struct drm_crtc *c)
@@ -2465,10 +2471,9 @@ FW27_VRR    dcp.crashed = true;
     dcp.iomfb_template_pq = false;
     dcp.fw_compat = DCP_FIRMWARE_UNKNOWN;
 """
-    # Firmware 27: a VRR_ENABLED change is never a mode set. The panel does
-    # not re-modeset, and an external output sets its mode again with the
-    # frame (dcp_vrr_reselect()). A paired timing the pair cannot take fails
-    # the check.
+    # An opted-in panel needs a mode set for the first enable on an
+    # inherited fixed mode. Later toggles and failed panels stay live.
+    # External outputs reselect with the frame. Check the peer in every case.
     fw27 = r"""    dcp.fw_compat = DCP_FIRMWARE_V_27_0;
     dcp.iomfb_template_pq = true;
     dcp.hw.iomfb_method_profile = 0;
@@ -2477,12 +2482,18 @@ FW27_VRR    dcp.crashed = true;
     connector.connected = true;
     state.crtc.modeset = false;
     for (unsigned int panel = 0; panel < 2; panel++)
+    for (unsigned int opted_in = 0; opted_in < 2; opted_in++)
+    for (unsigned int armed = 0; armed < 2; armed++)
+    for (unsigned int failed = 0; failed < 2; failed++)
     for (unsigned int enable = 0; enable < 2; enable++)
     for (unsigned int old_vrr = 0; old_vrr < 3; old_vrr++)
     for (unsigned int vrr = 0; vrr < 2; vrr++)
     for (unsigned int refuse = 0; refuse < 2; refuse++) {
         dcp.main_display = panel;
         dcp.panel = panel;
+        dcp.fw27_vrr_live = opted_in;
+        dcp.vrr_enabled = armed;
+        dcp.vrr_failed = failed;
         dcp.peer_check = refuse ? -EINVAL : 0;
         state.crtc.enable = enable;
         state.crtc.vrr_enabled = vrr;
@@ -2491,17 +2502,22 @@ FW27_VRR    dcp.crashed = true;
         state.old_crtc.vrr_enabled = old_vrr == 1;
         unsigned int checks = peer_checks;
         int actual = dcp_crtc_atomic_check(&crtc, &state);
-        bool expected = false;
+        bool expected = panel && opted_in && enable && !armed && !failed &&
+                        old_vrr == 0 && vrr;
         if (actual != (refuse ? -EINVAL : 0) || peer_checks != checks + 1 ||
             state.crtc.mode_changed != expected) {
-            fprintf(stderr, "fw27 panel=%u enable=%u old_vrr=%u vrr=%u refuse=%u: got %d mode_changed=%d expected %d\n",
-                    panel, enable, old_vrr, vrr, refuse, actual, state.crtc.mode_changed, expected);
+            fprintf(stderr, "fw27 panel=%u opt_in=%u armed=%u failed=%u enable=%u old_vrr=%u vrr=%u refuse=%u: got %d mode_changed=%d expected %d\n",
+                    panel, opted_in, armed, failed, enable, old_vrr, vrr, refuse,
+                    actual, state.crtc.mode_changed, expected);
             return 1;
         }
         cases++;
     }
     dcp.main_display = false;
     dcp.panel = false;
+    dcp.fw27_vrr_live = false;
+    dcp.vrr_enabled = false;
+    dcp.vrr_failed = false;
     dcp.peer_check = 0;
     dcp.fw_compat = DCP_FIRMWARE_UNKNOWN;
     /* Template-driven 12.3/13.5/14.7_tpl DCPs program VRR inside iomfb_modeset(). */

@@ -431,7 +431,7 @@ ASAHI_TESTS = {
     'atc-usb3-tests.py': [(out(), PASS), (out() + ['--mutations'], PASS)],
     'avd-av1-tail-tests.py': [(out(), PASS)]
         + [(out() + ['--case', c], PASS) for c in ('copy', 'seed', 'aligned')]
-        + mutations('--mutation', ('round-up', 'cpu-unaligned', 'seg-cpu-unaligned',
+        + mutations('--mutation', ('round-up', 'cdf-wrong-ref', 'seg-wrong-dma',
                                    'seg-any-size', 'ref-index-upper', 'frame-width-unchecked',
                                    'tile-info-unchecked', 'tile-end-unchecked'), out()),
     'avd-codec-tail-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
@@ -446,11 +446,11 @@ ASAHI_TESTS = {
     'avd-pp-count-tests.py': [([], PASS),
                               (['--ref', '255761f1d55f8dcf3e2c24d17095439237ad6f72'], KILL)],
     'bcm4377-completion-tests.py': [([], PASS)],
-    # The old revision is the one before the J493 hardware-table ID match.
-    'bcm4377-id-tests.py': [(out() + ['--old-ref', '87ddae1397f6f70817cb57df76477a86bdf96424'], PASS)],
+    # The old revision is the board-gated one (J493 only), before the chip flag.
+    'bcm4377-id-tests.py': [(out() + ['--old-ref', '8935b9f50620e'], PASS)],
     # These mutations are caught inside the test, which then exits 0.
     'bcm4377-resume-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('epoch', 'close', 'producer-fence', 'active-fence', 'board',
+        + mutations('--mutation', ('epoch', 'close', 'producer-fence', 'active-fence', 'chip',
                                    'rom-reset', 'rom-recheck', 'rom-rebind', 'rom-irq-guard',
                                    'flush-frozen-firmware', 'fail-sleep-on-recovery-error',
                                    'unlocked-recovery-reset', 'resume-mmio-guard',
@@ -1026,6 +1026,10 @@ ASAHI_TESTS = {
                                    'drop-publish-retry'), out()),
     'g17-highpri-sched-wq-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-highpri', 'drop-reclaim', 'drop-highpri-flag'), []),
+    'g17-feed-burst-tests.py': [([], PASS)]
+        + mutations('--mutation', ('no-min-run', 'single-context', 'per-ctx-gap',
+                                   'shared-linger', 'short-bound-linger', 'count-subsumed',
+                                   'clip-overlap', 'per-ctx-bound'), []),
     'g17-m5-loader-opps-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-state-check', 'no-slack', 'no-whole-mv', 'no-floor',
                                    'no-floor-check', 'aux-optional', 'placeholder-taken'), []),
