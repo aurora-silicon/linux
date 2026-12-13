@@ -733,15 +733,19 @@ static void test_voltage_limit_change(void)
 		int error, count;
 		u32 limit, expected_khz;
 		int writes, expected_uv;
+		bool moving_curve;
 	} cases[] = {
 		/* Limit falls on the pre-drop temperature sample. */
-		{ 0, 0, 880000, 1080000, 1, 750000 },
+		{ 0, 0, 880000, 1080000, 1, 750000, false },
+		/* Both curves move. The old request still fits the new limit. */
+		{ 0, 0, 750000, 1080000, 1, 750000, true },
+		{ 0, 0, 800000, 1080000, 1, 750000, true },
 		/* One or two refusals at duty conversion. */
-		{ -ERANGE, 1, 880000, 1080000, 2, 750000 },
-		{ -ERANGE, 2, 880000, 1080000, 2, 1000000 },
+		{ -ERANGE, 1, 880000, 1080000, 2, 750000, false },
+		{ -ERANGE, 2, 880000, 1080000, 2, 1000000, false },
 		/* Transport fault or no lower clock. */
-		{ -EIO, 1, 880000, SPPLL0, 1, 1000000 },
-		{ -ERANGE, 1, 1000000, SPPLL0, 1, 1000000 },
+		{ -EIO, 1, 880000, SPPLL0, 1, 1000000, false },
+		{ -ERANGE, 1, 1000000, SPPLL0, 1, 1000000, false },
 	};
 
 	for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -766,6 +770,10 @@ static void test_voltage_limit_change(void)
 		if (!v.drop_count) {
 			t.temp = 53;
 			v.max_uv = v.drop_limit;
+			if (cases[i].moving_curve) {
+				b.low_ceiling = SPPLL0;
+				b.warm_ceiling = 1080000;
+			}
 		}
 		assert(!gp100_clk_set_gpc_khz(&c.base, SPPLL0, &actual));
 		assert(c.cur_khz == actual && actual == cases[i].expected_khz);

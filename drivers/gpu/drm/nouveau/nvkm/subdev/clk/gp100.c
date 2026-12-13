@@ -2080,7 +2080,7 @@ gp100_clk_apply_gpcpll_locked(struct gp100_clk *clk,
  */
 static bool
 gp100_clk_refresh_temp(struct gp100_clk *clk, struct gp100_clk_plan *plan,
-		       int cur_uv, bool lowering)
+		       int cur_uv, u32 *drop_max_uv)
 {
 	struct nvkm_device *device = clk->base.subdev.device;
 	u32 ceiling, max_uv = 0;
@@ -2100,16 +2100,16 @@ gp100_clk_refresh_temp(struct gp100_clk *clk, struct gp100_clk_plan *plan,
 
 	if (plan->need_volt)
 		max_uv = nvkm_volt_max_uv(device->volt, temp);
-	if (lowering)
-		plan->max_uv = max_uv;
+	if (drop_max_uv)
+		*drop_max_uv = max_uv;
 
 	/* Boot uses the saved voltage, not a new operating point. */
-	if (lowering && plan->src == GP100_SRC_NAFLL)
+	if (drop_max_uv && plan->src == GP100_SRC_NAFLL)
 		return plan->req_uv <= max_uv &&
 		       !nvbios_vfe_gpc_max_khz(device->bios, plan->req_uv, temp, &ceiling) &&
 		       ceiling >= plan->khz;
 
-	if (lowering) {
+	if (drop_max_uv) {
 		u32 min_uv = max(device->volt->min_uv, clk->boot_uv);
 		u32 req_uv;
 
@@ -2282,7 +2282,7 @@ apply:
 	if (plan->khz > clk->cur_khz &&
 	    (cooling_fault ||
 	     gp100_clk_therm_fault(device->therm, plan->temp_c, clk->therm_throttle_c) ||
-	     !gp100_clk_refresh_temp(clk, plan, cur_uv, false))) {
+	     !gp100_clk_refresh_temp(clk, plan, cur_uv, NULL))) {
 		ret = gp100_clk_plan_safe_stepdown(clk, plan->khz, 0, false,
 						   plan->temp_c, plan);
 		if (ret)
@@ -2332,8 +2332,11 @@ lower_volt:
 	if (plan->need_volt && plan->req_uv && cur_uv > 0 &&
 	    plan->req_uv < (u32)cur_uv &&
 	    gp100_clk_slaves_synced(clk, clk->cur_khz)) {
-		if (!gp100_clk_refresh_temp(clk, plan, cur_uv, true)) {
-			if (plan->max_uv && plan->max_uv < plan->req_uv)
+		u32 drop_max_uv = 0;
+
+		if (!gp100_clk_refresh_temp(clk, plan, cur_uv, &drop_max_uv)) {
+			/* A refused drop leaves the current rail in place. */
+			if (drop_max_uv && (u32)cur_uv > drop_max_uv)
 				goto replan;
 			return 0;
 		}
