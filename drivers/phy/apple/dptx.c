@@ -16,12 +16,19 @@
 #include <asm/io.h>
 #include "linux/of.h"
 #include <dt-bindings/phy/phy.h>
+#include <linux/bits.h>
+#include <linux/delay.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/phy/phy.h>
 #include <linux/phy/phy-dp.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
+#include <linux/string.h>
 #include <linux/types.h>
+#if IS_ENABLED(CONFIG_PHY_APPLE_DPTX_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/static_stub.h>
+#endif
 
 #define DPTX_MAX_LANES    4
 #define DPTX_LANE0_OFFSET 0x5000
@@ -31,6 +38,23 @@
 enum apple_dptx_type {
 	DPTX_PHY_T8112,
 	DPTX_PHY_T6020,
+	DPTX_PHY_T6050,
+};
+
+/* The PLL core calibration the board describes, in t6050_pll_core_cfg() order. */
+enum {
+	T6050_DCOCFG,
+	T6050_DTCVREG,
+	T6050_DTCCAL,
+	T6050_DCDADJ,
+	T6050_DLFCFG,
+	T6050_RODCOROLEAKCOMP,
+	T6050_NR_CAL,
+};
+
+static const char *const t6050_cal_props[T6050_NR_CAL] = {
+	"apple,pll-dcocfg", "apple,pll-dtcvreg", "apple,pll-dtccal",
+	"apple,pll-dcdadj", "apple,pll-dlfcfg", "apple,pll-rodcoroleakcomp",
 };
 
 struct apple_dptx_phy_hw {
@@ -48,6 +72,16 @@ struct apple_dptx_phy {
 		void __iomem *core;
 		void __iomem *dptx;
 	} regs;
+
+	/* T6050 */
+	u32 cal[T6050_NR_CAL];
+	bool cal_set[T6050_NR_CAL];
+	u32 source_select;
+	bool pclkdrv_select;
+	bool active;
+	/* T6050: the domain reference taken at probe, until the first mode switch */
+	bool boot_hold;
+	u32 rate;		/* Mbit/s; 0: none programmed */
 
 	struct phy *phy_dp;
 	struct phy_provider *phy_provider;
@@ -78,14 +112,19 @@ static inline void clear32(void __iomem *reg, u32 clear)
 }
 
 
+static bool dptx_phy_lanes_valid(u32 num_lanes)
+{
+	return num_lanes <= DPTX_MAX_LANES && num_lanes != 3;
+}
+
 static int dptx_phy_set_active_lane_count(struct apple_dptx_phy *phy, u32 num_lanes)
 {
 	u32 l, ctrl;
 
 	dev_dbg(phy->dev, "set_active_lane_count(%u)\n", num_lanes);
 
-	if (num_lanes == 3 || num_lanes > DPTX_MAX_LANES)
-		return -1;
+	if (!dptx_phy_lanes_valid(num_lanes))
+		return -EINVAL;
 
 	ctrl = readl(phy->regs.dptx + 0x4000);
 	writel(ctrl, phy->regs.dptx + 0x4000);
@@ -523,17 +562,467 @@ static int dptx_phy_set_link_rate(struct apple_dptx_phy *phy, u32 link_rate)
 	return 0;
 }
 
+/*
+ * T6050 (M5 Ultra) lpdptx. The two banks are T602x's ("core" and "dptx", the
+ * PLL command register at dptx+0x100c), but the PLL calibration, clocking,
+ * rate programming, AUX calibration and PHY power are T8122/T8132's. Every
+ * write is a field update; nothing below replays a captured register word.
+ */
+static void t6050_rmw(void __iomem *base, u32 off, u32 shift, u32 mask, u32 val)
+{
+	mask32(base + off, mask, (val << shift) & mask);
+}
+
+#define T6050_D(phy, off, shift, mask, val) \
+	t6050_rmw((phy)->regs.dptx, off, shift, mask, val)
+#define T6050_C(phy, off, shift, mask, val) \
+	t6050_rmw((phy)->regs.core, off, shift, mask, val)
+
+/* core+0x48: PLL (bits 6:4), AUX (10:8) and PHY (2:0) power, 1 us apart. */
+static void t6050_block_power(struct apple_dptx_phy *phy, u32 lsb, bool on)
+{
+	if (on) {
+		T6050_C(phy, 0x48, lsb, BIT(lsb), 1);
+		udelay(1);
+		T6050_C(phy, 0x48, lsb + 1, BIT(lsb + 1), 1);
+		udelay(1);
+		T6050_C(phy, 0x48, lsb + 2, BIT(lsb + 2), 0);
+		udelay(1);
+	} else {
+		T6050_C(phy, 0x48, lsb + 2, BIT(lsb + 2), 1);
+		udelay(1);
+		T6050_C(phy, 0x48, lsb + 1, BIT(lsb + 1), 0);
+		udelay(1);
+		T6050_C(phy, 0x48, lsb, BIT(lsb), 0);
+		udelay(1);
+	}
+}
+
+static void t6050_device_power(struct apple_dptx_phy *phy, bool on)
+{
+	T6050_C(phy, 0x10, 0, 0x7, phy->source_select);
+	t6050_block_power(phy, 4, on);	/* PLL */
+	t6050_block_power(phy, 8, on);	/* AUX */
+	t6050_block_power(phy, 0, on);	/* PHY */
+}
+
+/* The board's PLL core calibration (an absent value leaves its field), then fixed settings. */
+static void t6050_pll_core_cfg(struct apple_dptx_phy *phy)
+{
+	const u32 *v = phy->cal;
+	const bool *set = phy->cal_set;
+
+	if (set[T6050_DCOCFG]) {
+		T6050_D(phy, 0x2240, 1, 0x6, (v[T6050_DCOCFG] >> 3) & 3);
+		T6050_D(phy, 0x2240, 4, 0x70, v[T6050_DCOCFG] & 7);
+	}
+	if (set[T6050_DTCVREG])
+		T6050_D(phy, 0x2230, 0, 0x1f, v[T6050_DTCVREG]);
+	if (set[T6050_DTCCAL])
+		T6050_D(phy, 0x22e8, 17, 0x60000, v[T6050_DTCCAL]);
+	if (set[T6050_DCDADJ])
+		T6050_D(phy, 0x2240, 22, 0x7c00000, v[T6050_DCDADJ]);
+	if (set[T6050_DLFCFG])
+		T6050_D(phy, 0x22b0, 20, 0x700000, v[T6050_DLFCFG]);
+	if (set[T6050_RODCOROLEAKCOMP])
+		T6050_D(phy, 0x2240, 19, 0x180000, v[T6050_RODCOROLEAKCOMP]);
+
+	T6050_D(phy, 0x22e8, 0, 0x1, 1);
+	T6050_D(phy, 0x2240, 3, 0x8, 1);
+	T6050_D(phy, 0x2240, 0, 0x1, 1);
+	T6050_D(phy, 0x2224, 10, 0xc00, 2);
+	T6050_D(phy, 0x22b0, 27, 0x08000000, 0);
+	T6050_D(phy, 0x2338, 23, 0x0f800000, 0xf);
+}
+
+/* The pixel clock driver: dptx+0x2200 bit 3 with pclkdrv-select, else bit 1. */
+static bool t6050_pclk(struct apple_dptx_phy *phy, bool on)
+{
+	u32 bit = phy->pclkdrv_select ? 3 : 1;
+
+	if (!on) {
+		if (!(readl(phy->regs.dptx + 0x2200) & BIT(bit)))
+			return false;
+	}
+	T6050_D(phy, 0x2200, bit, BIT(bit), on);
+	return true;
+}
+
+static void t6050_configure_pll(struct apple_dptx_phy *phy)
+{
+	T6050_D(phy, 0x2218, 0, 0x1, 1);
+	T6050_D(phy, 0x2234, 0, 0x3, 0);
+	t6050_pclk(phy, true);
+	T6050_D(phy, 0x2320, 1, 0x6, 1);	/* single-ended clock output */
+}
+
+/* AUX impedance calibration: start, sample completion once, copy the result. */
+static int t6050_impedance_calibration(struct apple_dptx_phy *phy)
+{
+	u32 done, code;
+
+	T6050_D(phy, 0x4224, 0, 0x1, 0);
+	usleep_range(1000, 1200);
+	T6050_D(phy, 0x4224, 0, 0x1, 1);
+	udelay(1);
+	T6050_D(phy, 0x4200, 4, 0x3f0, 0x3c);
+	udelay(1);
+	T6050_D(phy, 0x4200, 0, 0x1, 1);
+	udelay(125);
+	done = readl(phy->regs.dptx + 0x4204) & 1;
+	udelay(10);
+	T6050_D(phy, 0x4200, 0, 0x1, 0);
+	code = (readl(phy->regs.dptx + 0x4210) >> 18) & 0x7f;
+	if (!done) {
+		dev_err(phy->dev, "impedance calibration did not complete (0x4204 %#x)\n",
+			readl(phy->regs.dptx + 0x4204));
+		return -ETIMEDOUT;
+	}
+	T6050_D(phy, 0x4228, 16, 0x7f0000, code);
+	T6050_D(phy, 0x4228, 15, 0x8000, 1);
+	dev_dbg(phy->dev, "impedance calibration code %#x\n", code);
+	return 0;
+}
+
+static int t6050_activate(struct apple_dptx_phy *phy)
+{
+	t6050_device_power(phy, true);
+	phy->active = true;
+	t6050_pll_core_cfg(phy);	/* PLL top, PHY and AUX configuration: nothing on this board */
+	t6050_configure_pll(phy);
+	/* PLL activation */
+	T6050_D(phy, 0x1000, 1, 0x2, 0);
+	T6050_D(phy, 0x4004, 3, 0x8, 1);
+	/* PHY activation: every lane, highest first */
+	udelay(1);
+	for (int l = DPTX_MAX_LANES - 1; l >= 0; l--)
+		T6050_D(phy, DPTX_LANE0_OFFSET + DPTX_LANE_STRIDE * l, 9, 0x200, 0);
+	/* AUX power-up */
+	T6050_D(phy, 0xd000, 0, 0x1, 0);
+	return t6050_impedance_calibration(phy);
+}
+
+/* One PLL command (7 up, 0 down): request, 100 us, acknowledgment, lock state. */
+static int t6050_pll_command(struct apple_dptx_phy *phy, u32 cmd)
+{
+	bool up = cmd == 7;
+	u32 ack, sts;
+
+	T6050_D(phy, 0x100c, 0, 0x7, cmd);
+	T6050_D(phy, 0x100c, 3, 0x8, 1);
+	udelay(100);
+	ack = readl(phy->regs.dptx + 0x1014);
+	T6050_D(phy, 0x100c, 3, 0x8, 0);
+	sts = readl(phy->regs.dptx + 0x1008);
+	if (!(ack & 1)) {
+		dev_err(phy->dev, "PLL power %s: no acknowledgment (0x1014 %#x)\n",
+			up ? "up" : "down", ack);
+		return -ETIMEDOUT;
+	}
+	if (!!(sts & BIT(3)) != up) {
+		dev_err(phy->dev, "PLL power %s: lock is %s (0x1008 %#x)\n",
+			up ? "up" : "down", up ? "missing" : "still set", sts);
+		return -EIO;
+	}
+	return 0;
+}
+
+static int t6050_pll_power_down(struct apple_dptx_phy *phy)
+{
+	int ret;
+
+	if (!t6050_pclk(phy, false))
+		return 0;	/* already down */
+	ret = t6050_pll_command(phy, 0);
+	udelay(1);
+	return ret;
+}
+
+static int t6050_pll_power_up(struct apple_dptx_phy *phy)
+{
+	int ret = t6050_pll_command(phy, 7);
+
+	if (!ret)
+		t6050_pclk(phy, true);
+	return ret;
+}
+
+static void t6050_phy_power_down(struct apple_dptx_phy *phy)
+{
+	T6050_D(phy, 0x4004, 0, 0x1, 1);
+	T6050_D(phy, 0x4000, 6, 0x40, 0);
+	T6050_D(phy, 0x4004, 3, 0x8, 0);
+	T6050_D(phy, 0x4000, 25, 0x2000000, 0);
+	T6050_D(phy, 0x4000, 24, 0x1000000, 0);
+}
+
+static void t6050_phy_power_up(struct apple_dptx_phy *phy)
+{
+	T6050_D(phy, 0x4004, 3, 0x8, 1);
+	for (int l = 0; l < DPTX_MAX_LANES; l++)
+		T6050_D(phy, DPTX_LANE0_OFFSET + DPTX_LANE_STRIDE * l + 0x10,
+			27, 0x38000000, 4);
+	T6050_D(phy, 0x4030, 0, 0x1, 1);	/* TXA LDO low-power mode */
+	udelay(1);
+	T6050_D(phy, 0x4000, 24, 0x1000000, 1);
+	ndelay(250);
+	T6050_D(phy, 0x4000, 25, 0x2000000, 1);
+	udelay(1);
+	T6050_D(phy, 0x4000, 6, 0x40, 1);
+	udelay(1);
+	T6050_D(phy, 0x4004, 0, 0x1, 0);
+}
+
+static int t6050_set_lanes(struct apple_dptx_phy *phy, u32 n)
+{
+	if (n == 3 || n > DPTX_MAX_LANES)
+		return -EINVAL;
+	if (!phy->active)
+		return 0;
+	T6050_D(phy, 0x4000, 26, 0x4000000, 1);
+	udelay(1);
+	for (u32 l = 0; l < DPTX_MAX_LANES; l++)
+		T6050_D(phy, DPTX_LANE0_OFFSET + DPTX_LANE_STRIDE * l, 8, 0x100, n <= l);
+	if (n)
+		T6050_D(phy, 0x4000, 26, 0x4000000, 0);
+	phy->active_lanes = n;
+	return 0;
+}
+
+/*
+ * The PLL record of a link rate (after the T8122 adjustment of its first two
+ * words): the integer/fraction divider q08 + q0c / q10, the analog fields and
+ * whether the PLL clock output is bypassed.
+ */
+struct t6050_pll_cfg {
+	u32 rate;
+	u8 q00, q04, q14, q18, q1c;
+	u16 q08, q0c, q10, q24, q28;
+	bool bypass;
+};
+
+static const struct t6050_pll_cfg t6050_pll_cfgs[] = {
+	{ 1620, 1, 0, 1, 5, 0x13, 0x87, 0, 0, 0x80, 0x8804, true },
+	{ 2700, 1, 0, 1, 5, 0x09, 0x70, 0x1fff, 0x3ffe, 0x80, 0x8804, true },
+	{ 5400, 1, 1, 1, 5, 0x04, 0x70, 0x1fff, 0x3ffe, 0x100, 0x8984, true },
+	{ 8100, 1, 1, 1, 6, 0x04, 0xa8, 0x2ffd, 0x3ffc, 0x100, 0x8984, false },
+};
+
+static void t6050_shadow_update(struct apple_dptx_phy *phy)
+{
+	set32(phy->regs.core + 0xa0, 0x8);
+	set32(phy->regs.core + 0xa0, 0x4);
+	set32(phy->regs.core + 0xa0, 0x40000);
+	clear32(phy->regs.core + 0xa0, 0x40000);
+	set32(phy->regs.core + 0xa0, 0x80000);
+	clear32(phy->regs.core + 0xa0, 0x80000);
+	clear32(phy->regs.core + 0xa0, 0x4);
+	clear32(phy->regs.core + 0xa0, 0x8);
+}
+
+static const struct t6050_pll_cfg *t6050_find_pll_cfg(u32 rate)
+{
+	for (int i = 0; i < ARRAY_SIZE(t6050_pll_cfgs); i++)
+		if (t6050_pll_cfgs[i].rate == rate)
+			return &t6050_pll_cfgs[i];
+	return NULL;
+}
+
+/* Program a link rate's PLL frequency and half-rate fields (the PLL and PHY stay as they are). */
+static int t6050_program_rate(struct apple_dptx_phy *phy, u32 rate)
+{
+	const struct t6050_pll_cfg *c = t6050_find_pll_cfg(rate);
+	u32 q10, f, e;
+	bool half;
+
+	if (!c)
+		return -EINVAL;
+
+	q10 = c->q10 ? c->q10 : 1;
+	f = 4 * c->q08 + (4 * c->q0c) / q10;
+	e = c->q0c > 1 ? c->q10 : 0;
+	half = rate >= 2000;
+
+	T6050_D(phy, 0x222c, 1, 0x2, c->bypass);
+	T6050_D(phy, 0x222c, 0, 0x1, !c->bypass);
+	T6050_D(phy, 0x2244, 0, 0xffff, c->q28);
+	T6050_D(phy, 0x2234, 23, 0xff800000, c->q24);
+	T6050_D(phy, 0x20b0, 0, 0x3ff, f);
+	T6050_D(phy, 0x20b0, 10, 0x400, 0);
+	T6050_D(phy, 0x20b4, 14, 0x0fffc000, c->q0c);
+	T6050_D(phy, 0x20b4, 0, 0x3fff, e);
+	T6050_D(phy, 0x20b8, 9, 0x3e00, c->q1c);
+	T6050_D(phy, 0x20b8, 14, 0xc000, c->q14);
+	T6050_D(phy, 0x20b8, 16, 0xf0000, c->q18);
+	T6050_D(phy, 0x20b8, 20, 0x300000, c->q00);
+	T6050_D(phy, 0x20b8, 22, 0x400000, c->q04);
+	t6050_shadow_update(phy);
+
+	/* half-link-rate: PHY, then PLL */
+	T6050_D(phy, 0x4004, 5, 0x20, !half);
+	T6050_D(phy, 0x4004, 6, 0x40, half);
+	T6050_D(phy, 0x2000, 29, 0x20000000, !half);
+	T6050_D(phy, 0x201c, 5, 0x20, !half);
+	phy->rate = rate;
+	return 0;
+}
+
+/*
+ * A link reconfiguration as the DCP brackets it: PHY and PLL down, the new
+ * lane count and rate, then (for a nonzero rate) PLL and PHY up.
+ */
+static int t6050_reconfigure(struct apple_dptx_phy *phy, bool set_lanes,
+			     u32 lanes, bool set_rate, u32 rate)
+{
+	int ret;
+
+	if (!phy->active)
+		return -ENODEV;
+	if (set_lanes && !dptx_phy_lanes_valid(lanes))
+		return -EINVAL;
+	if (set_rate && rate && !t6050_find_pll_cfg(rate))
+		return -EINVAL;
+	t6050_phy_power_down(phy);
+	ret = t6050_pll_power_down(phy);
+	if (ret)
+		return ret;
+	if (set_lanes) {
+		ret = t6050_set_lanes(phy, lanes);
+		if (ret)
+			return ret;
+	}
+	if (set_rate) {
+		if (!rate) {
+			phy->rate = 0;
+			return 0;
+		}
+		ret = t6050_program_rate(phy, rate);
+		if (ret)
+			return ret;
+	}
+	if (!phy->rate)
+		return 0;
+	ret = t6050_pll_power_up(phy);
+	if (ret)
+		return ret;
+	t6050_phy_power_up(phy);
+	return 0;
+}
+
+static int t6050_deactivate(struct apple_dptx_phy *phy)
+{
+	int ret;
+
+	if (!phy->active)
+		return 0;
+	t6050_set_lanes(phy, 0);
+	t6050_phy_power_down(phy);
+	for (int l = 0; l < DPTX_MAX_LANES; l++)
+		T6050_D(phy, DPTX_LANE0_OFFSET + DPTX_LANE_STRIDE * l, 9, 0x200, 1);
+	ret = t6050_pll_power_down(phy);
+	T6050_D(phy, 0xd000, 0, 0x1, 1);	/* AUX power-down */
+	phy->active = false;
+	phy->rate = 0;
+	t6050_device_power(phy, false);
+	return ret;
+}
+
+static int t6050_probe(struct apple_dptx_phy *phy)
+{
+	struct device_node *np = phy->dev->of_node;
+	u32 v;
+
+	for (int i = 0; i < T6050_NR_CAL; i++) {
+		if (of_property_read_u32(np, t6050_cal_props[i], &v) || v == 0xffffffff)
+			continue;
+		phy->cal[i] = v;
+		phy->cal_set[i] = true;
+	}
+	/* The crossbar's ufp endpoint u: 5 and 6 select themselves, 0xf none, any other u + 1. */
+	if (of_property_read_u32(np, "apple,ufp-endpoint", &v))
+		return dev_err_probe(phy->dev, -EINVAL, "no apple,ufp-endpoint\n");
+	phy->source_select = (v == 5 || v == 6) ? v : v == 0xf ? 0 : v + 1;
+	phy->pclkdrv_select = !of_property_read_u32(np, "apple,pclkdrv-select", &v) && v;
+
+	return 0;
+}
+
 static int dptx_phy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 {
 	struct apple_dptx_phy *dptx_phy = phy_get_drvdata(phy);
 
+	if (dptx_phy->hw.type == DPTX_PHY_T6050) {
+		struct device *dev = dptx_phy->dev;
+		bool was_active, boot_hold;
+		int pm_ret, ret = -EINVAL;
+
+		if (mode != PHY_MODE_DP && mode != PHY_MODE_INVALID)
+			return -EINVAL;
+
+		mutex_lock(&dptx_phy->lock);
+		/* An active link holds the PHY's power domain, see dptx_phy_probe(). */
+		if (mode == PHY_MODE_DP && dptx_phy->active) {
+			mutex_unlock(&dptx_phy->lock);
+			return 0;
+		}
+		if (mode == PHY_MODE_DP) {
+			ret = phy_pm_runtime_get_sync(phy);
+			if (ret < 0) {
+				mutex_unlock(&dptx_phy->lock);
+				return ret;
+			}
+		}
+		was_active = dptx_phy->active;
+		if (mode == PHY_MODE_INVALID) {
+			ret = t6050_deactivate(dptx_phy);
+		} else if (mode == PHY_MODE_DP) {
+			ret = t6050_activate(dptx_phy);
+			if (ret)
+				t6050_deactivate(dptx_phy);
+		}
+		boot_hold = dptx_phy->boot_hold;
+		dptx_phy->boot_hold = false;
+		mutex_unlock(&dptx_phy->lock);
+
+		/*
+		 * t6050_deactivate() powers the blocks down and clears ->active
+		 * even when the PLL power-down reports an error, so an active
+		 * link's reference goes with it whatever it returned. A put that
+		 * fails after the PHY is already down is only reported: failing
+		 * the mode switch would leave the PHY core's mode at DP.
+		 */
+		pm_ret = 0;
+		if (mode == PHY_MODE_DP && ret)
+			pm_ret = phy_pm_runtime_put_sync(phy);
+		else if (mode == PHY_MODE_INVALID && was_active)
+			pm_ret = phy_pm_runtime_put_sync(phy);
+		if (pm_ret < 0)
+			dev_warn(dev, "runtime PM put failed: %d\n", pm_ret);
+		/* The DCP owns the link from its first mode switch on. */
+		if (boot_hold)
+			pm_runtime_put(dev);
+		return ret;
+	}
+
 	switch (mode) {
-	case PHY_MODE_INVALID:
-		return dptx_phy_deactivate(dptx_phy);
-	case PHY_MODE_DP:
+	case PHY_MODE_INVALID: {
+		int ret;
+
+		mutex_lock(&dptx_phy->lock);
+		ret = dptx_phy_deactivate(dptx_phy);
+		mutex_unlock(&dptx_phy->lock);
+		return ret;
+	}
+	case PHY_MODE_DP: {
+		int ret;
+
 		if (submode < 0 || submode > 5)
 			return -EINVAL;
-		return dptx_phy_activate(dptx_phy, submode);
+		mutex_lock(&dptx_phy->lock);
+		ret = dptx_phy_activate(dptx_phy, submode);
+		mutex_unlock(&dptx_phy->lock);
+		return ret;
+	}
 	default:
 		break;
 	}
@@ -567,47 +1056,70 @@ static int dptx_phy_validate(struct phy *phy, enum phy_mode mode, int submode,
 	return 0;
 }
 
+static int dptx_phy_parse_link_rate(u32 rate,
+				    enum dptx_phy_link_rate *link_rate)
+{
+	switch (rate) {
+	case 1620:
+		*link_rate = DPTX_PHY_LINK_RATE_RBR;
+		return 0;
+	case 2700:
+		*link_rate = DPTX_PHY_LINK_RATE_HBR;
+		return 0;
+	case 5400:
+		*link_rate = DPTX_PHY_LINK_RATE_HBR2;
+		return 0;
+	case 8100:
+		*link_rate = DPTX_PHY_LINK_RATE_HBR3;
+		return 0;
+	case 0:
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
 static int dptx_phy_configure(struct phy *phy, union phy_configure_opts *opts_)
 {
 	struct phy_configure_opts_dp *opts = &opts_->dp;
 	struct apple_dptx_phy *dptx_phy = phy_get_drvdata(phy);
-	enum dptx_phy_link_rate link_rate;
+	enum dptx_phy_link_rate link_rate = DPTX_PHY_LINK_RATE_RBR;
 	int ret = 0;
 
-	if (opts->set_lanes) {
+	if (dptx_phy->hw.type == DPTX_PHY_T6050) {
+		if (!opts->set_lanes && !opts->set_rate)
+			return 0;
 		mutex_lock(&dptx_phy->lock);
-		ret = dptx_phy_set_active_lane_count(dptx_phy, opts->lanes);
+		ret = t6050_reconfigure(dptx_phy, opts->set_lanes, opts->lanes,
+					opts->set_rate, opts->link_rate);
 		mutex_unlock(&dptx_phy->lock);
+		return ret;
 	}
+
+	if (opts->set_lanes && !dptx_phy_lanes_valid(opts->lanes))
+		return -EINVAL;
 
 	if (opts->set_rate) {
-		switch (opts->link_rate) {
-		case 1620:
-			link_rate = DPTX_PHY_LINK_RATE_RBR;
-			break;
-		case 2700:
-			link_rate = DPTX_PHY_LINK_RATE_HBR;
-			break;
-		case 5400:
-			link_rate = DPTX_PHY_LINK_RATE_HBR2;
-			break;
-		case 8100:
-			link_rate = DPTX_PHY_LINK_RATE_HBR3;
-			break;
-		case 0:
-			// TODO: disable!
-			return 0;
-			break;
-		default:
-			dev_err(dptx_phy->dev, "Unsupported link rate: %d\n",
+		ret = dptx_phy_parse_link_rate(opts->link_rate, &link_rate);
+		if (ret) {
+			dev_err(dptx_phy->dev, "Unsupported link rate: %u\n",
 				opts->link_rate);
-			return -EINVAL;
+			return ret;
 		}
-
-		mutex_lock(&dptx_phy->lock);
-		ret = dptx_phy_set_link_rate(dptx_phy, link_rate);
-		mutex_unlock(&dptx_phy->lock);
 	}
+
+	mutex_lock(&dptx_phy->lock);
+	if (opts->set_lanes) {
+		ret = dptx_phy_set_active_lane_count(dptx_phy, opts->lanes);
+		if (ret)
+			goto out_unlock;
+	}
+
+	if (opts->set_rate && opts->link_rate)
+		ret = dptx_phy_set_link_rate(dptx_phy, link_rate);
+
+out_unlock:
+	mutex_unlock(&dptx_phy->lock);
 
 	return ret;
 }
@@ -619,30 +1131,110 @@ static const struct phy_ops apple_atc_dp_phy_ops = {
 	.set_mode = dptx_phy_set_mode,
 };
 
+static void dptx_phy_drop_boot_hold(void *data)
+{
+	struct apple_dptx_phy *dptx_phy = data;
+	bool drop;
+
+	mutex_lock(&dptx_phy->lock);
+	drop = dptx_phy->boot_hold;
+	dptx_phy->boot_hold = false;
+	mutex_unlock(&dptx_phy->lock);
+
+	if (drop)
+		pm_runtime_put_noidle(dptx_phy->dev);
+}
+
+static const struct apple_dptx_phy_hw *dptx_phy_get_match_data(struct device *dev)
+{
+#if IS_ENABLED(CONFIG_PHY_APPLE_DPTX_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(dptx_phy_get_match_data, dev);
+#endif
+	return of_device_get_match_data(dev);
+}
+
+static void __iomem *dptx_phy_ioremap_byname(struct platform_device *pdev,
+					     const char *name)
+{
+#if IS_ENABLED(CONFIG_PHY_APPLE_DPTX_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(dptx_phy_ioremap_byname, pdev, name);
+#endif
+	return devm_platform_ioremap_resource_byname(pdev, name);
+}
+
+static struct phy_provider *dptx_phy_register_provider(struct device *dev)
+{
+#if IS_ENABLED(CONFIG_PHY_APPLE_DPTX_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+	KUNIT_STATIC_STUB_REDIRECT(dptx_phy_register_provider, dev);
+#endif
+	return devm_of_phy_provider_register(dev, of_phy_simple_xlate);
+}
+
 static int dptx_phy_probe(struct platform_device *pdev)
 {
+	const struct apple_dptx_phy_hw *hw;
 	struct apple_dptx_phy *dptx_phy;
 	struct device *dev = &pdev->dev;
+	int ret;
+
+	hw = dptx_phy_get_match_data(dev);
+	if (!hw)
+		return -EINVAL;
 
 	dptx_phy = devm_kzalloc(dev, sizeof(*dptx_phy), GFP_KERNEL);
 	if (!dptx_phy)
 		return -ENOMEM;
 
 	dptx_phy->dev = dev;
-	dptx_phy->hw =
-		*(struct apple_dptx_phy_hw *)of_device_get_match_data(dev);
+	dptx_phy->hw = *hw;
 	platform_set_drvdata(pdev, dptx_phy);
 
 	mutex_init(&dptx_phy->lock);
 
-	dptx_phy->regs.core =
-		devm_platform_ioremap_resource_byname(pdev, "core");
+	dptx_phy->regs.core = dptx_phy_ioremap_byname(pdev, "core");
 	if (IS_ERR(dptx_phy->regs.core))
 		return PTR_ERR(dptx_phy->regs.core);
-	dptx_phy->regs.dptx =
-		devm_platform_ioremap_resource_byname(pdev, "dptx");
+	dptx_phy->regs.dptx = dptx_phy_ioremap_byname(pdev, "dptx");
 	if (IS_ERR(dptx_phy->regs.dptx))
 		return PTR_ERR(dptx_phy->regs.dptx);
+
+	/*
+	 * Parse T6050 DT properties before enabling runtime PM or publishing
+	 * the PHY provider so consumers never activate the PHY before
+	 * source_select, pclkdrv_select, and PLL calibration are populated.
+	 */
+	if (dptx_phy->hw.type == DPTX_PHY_T6050) {
+		ret = t6050_probe(dptx_phy);
+		if (ret)
+			return ret;
+
+		/*
+		 * The T6050 PHY powers its blocks up and down with the link
+		 * (t6050_activate(), t6050_deactivate()); runtime PM lets its
+		 * power domain follow. The boot loader may leave an HDMI link
+		 * up for simplefb, and nothing else holds the domain before the
+		 * DCP's first mode switch, which can come late (or never, if
+		 * the DCP fails). Start active with a reference which that
+		 * switch drops, so genpd's unused power-off cannot take the
+		 * domain from a live link before then.
+		 */
+		pm_runtime_get_noresume(dev);
+		ret = pm_runtime_set_active(dev);
+		if (ret) {
+			pm_runtime_put_noidle(dev);
+			return ret;
+		}
+		ret = devm_pm_runtime_enable(dev);
+		if (ret) {
+			pm_runtime_put_noidle(dev);
+			return ret;
+		}
+		dptx_phy->boot_hold = true;
+		ret = devm_add_action_or_reset(dev, dptx_phy_drop_boot_hold,
+					       dptx_phy);
+		if (ret)
+			return ret;
+	}
 
 	/* create phy */
 	dptx_phy->phy_dp =
@@ -651,8 +1243,7 @@ static int dptx_phy_probe(struct platform_device *pdev)
 		return PTR_ERR(dptx_phy->phy_dp);
 	phy_set_drvdata(dptx_phy->phy_dp, dptx_phy);
 
-	dptx_phy->phy_provider =
-		devm_of_phy_provider_register(dev, of_phy_simple_xlate);
+	dptx_phy->phy_provider = dptx_phy_register_provider(dev);
 	if (IS_ERR(dptx_phy->phy_provider))
 		return PTR_ERR(dptx_phy->phy_provider);
 
@@ -667,9 +1258,14 @@ static const struct apple_dptx_phy_hw apple_dptx_hw_t8112 = {
 	.type = DPTX_PHY_T8112,
 };
 
+static const struct apple_dptx_phy_hw apple_dptx_hw_t6050 = {
+	.type = DPTX_PHY_T6050,
+};
+
 static const struct of_device_id dptx_phy_match[] = {
 	{ .compatible = "apple,t6020-dptx-phy", .data = &apple_dptx_hw_t6020 },
 	{ .compatible = "apple,t8112-dptx-phy", .data = &apple_dptx_hw_t8112 },
+	{ .compatible = "apple,t6050-dptx-phy", .data = &apple_dptx_hw_t6050 },
 	{},
 };
 MODULE_DEVICE_TABLE(of, dptx_phy_match);
@@ -688,3 +1284,400 @@ MODULE_AUTHOR("Janne Grunau <j@jananu.net>");
 MODULE_DESCRIPTION("Apple DP TX PHY driver");
 
 MODULE_LICENSE("GPL");
+
+#if IS_ENABLED(CONFIG_PHY_APPLE_DPTX_KUNIT_TEST) && IS_REACHABLE(CONFIG_KUNIT)
+#include <kunit/device.h>
+#include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/kthread.h>
+#include <linux/sched/task.h>
+
+#define DPTX_TEST_CORE_SIZE	0x100
+#define DPTX_TEST_DPTX_SIZE	0xe000
+
+struct dptx_test_fixture {
+	struct apple_dptx_phy phy_priv;
+	struct phy phy;
+	u32 *core_regs;
+	u32 *dptx_regs;
+};
+
+struct dptx_test_probe_ctx {
+	struct device *target_dev;
+	const struct apple_dptx_phy_hw *match_data;
+	u32 *core_regs;
+	u32 *dptx_regs;
+	unsigned int provider_calls;
+	bool pm_enabled_at_provider;
+	struct phy_provider fake_provider;
+};
+
+struct dptx_test_lock_ctx {
+	struct phy *phy;
+	struct completion started;
+	struct completion done;
+	int ret;
+};
+
+static struct dptx_test_fixture *dptx_test_setup_phy(struct kunit *test,
+						     const char *name,
+						     enum apple_dptx_type type)
+{
+	struct dptx_test_fixture *fx;
+	struct device *dev;
+
+	fx = kunit_kzalloc(test, sizeof(*fx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fx);
+	fx->core_regs = kunit_kzalloc(test, DPTX_TEST_CORE_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fx->core_regs);
+	fx->dptx_regs = kunit_kzalloc(test, DPTX_TEST_DPTX_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fx->dptx_regs);
+
+	dev = kunit_device_register(test, name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+
+	fx->phy_priv.dev = dev;
+	fx->phy_priv.hw.type = type;
+	fx->phy_priv.regs.core = (__force void __iomem *)fx->core_regs;
+	fx->phy_priv.regs.dptx = (__force void __iomem *)fx->dptx_regs;
+	mutex_init(&fx->phy_priv.lock);
+	phy_set_drvdata(&fx->phy, &fx->phy_priv);
+
+	return fx;
+}
+
+static const struct apple_dptx_phy_hw *
+dptx_test_get_match_data_stub(struct device *dev)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dptx_test_probe_ctx *ctx = test ? test->priv : NULL;
+
+	if (!ctx || dev != ctx->target_dev)
+		return of_device_get_match_data(dev);
+
+	return ctx->match_data;
+}
+
+static void __iomem *dptx_test_ioremap_stub(struct platform_device *pdev,
+					    const char *name)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dptx_test_probe_ctx *ctx = test ? test->priv : NULL;
+
+	if (!ctx || &pdev->dev != ctx->target_dev)
+		return devm_platform_ioremap_resource_byname(pdev, name);
+
+	if (!strcmp(name, "core"))
+		return (__force void __iomem *)ctx->core_regs;
+	if (!strcmp(name, "dptx"))
+		return (__force void __iomem *)ctx->dptx_regs;
+
+	return IOMEM_ERR_PTR(-ENOENT);
+}
+
+static struct phy_provider *dptx_test_register_provider_stub(struct device *dev)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct dptx_test_probe_ctx *ctx = test ? test->priv : NULL;
+
+	if (!ctx || dev != ctx->target_dev)
+		return devm_of_phy_provider_register(dev, of_phy_simple_xlate);
+
+	ctx->provider_calls++;
+	ctx->pm_enabled_at_provider = pm_runtime_enabled(dev);
+	return &ctx->fake_provider;
+}
+
+static void dptx_test_cleanup_pdev(void *data)
+{
+	struct platform_device *pdev = data;
+
+	devres_release_group(&pdev->dev, NULL);
+	platform_device_unregister(pdev);
+}
+
+static struct platform_device *dptx_test_alloc_pdev(struct kunit *test)
+{
+	struct platform_device *pdev;
+	int ret;
+
+	pdev = platform_device_alloc("apple-dptx-kunit", PLATFORM_DEVID_AUTO);
+	KUNIT_ASSERT_NOT_NULL(test, pdev);
+	ret = platform_device_add(pdev);
+	if (ret) {
+		platform_device_put(pdev);
+		KUNIT_FAIL_AND_ABORT(test, "platform_device_add failed: %d", ret);
+	}
+	KUNIT_ASSERT_NOT_NULL(test,
+			      devres_open_group(&pdev->dev, NULL, GFP_KERNEL));
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, dptx_test_cleanup_pdev,
+						  pdev),
+			0);
+	return pdev;
+}
+
+static void dptx_phy_t6050_probe_order_test(struct kunit *test)
+{
+	struct dptx_test_probe_ctx *ctx;
+	struct platform_device *pdev;
+	int ret;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->core_regs = kunit_kzalloc(test, DPTX_TEST_CORE_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->core_regs);
+	ctx->dptx_regs = kunit_kzalloc(test, DPTX_TEST_DPTX_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->dptx_regs);
+
+	pdev = dptx_test_alloc_pdev(test);
+	ctx->target_dev = &pdev->dev;
+	ctx->match_data = &apple_dptx_hw_t6050;
+	test->priv = ctx;
+
+	kunit_activate_static_stub(test, dptx_phy_get_match_data,
+				   dptx_test_get_match_data_stub);
+	kunit_activate_static_stub(test, dptx_phy_ioremap_byname,
+				   dptx_test_ioremap_stub);
+	kunit_activate_static_stub(test, dptx_phy_register_provider,
+				   dptx_test_register_provider_stub);
+
+	/*
+	 * No DT node / apple,ufp-endpoint is present, so t6050_probe() must
+	 * fail with -EINVAL before enabling runtime PM or publishing the PHY
+	 * provider.
+	 */
+	ret = dptx_phy_probe(pdev);
+	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+	KUNIT_EXPECT_EQ(test, ctx->provider_calls, 0U);
+	KUNIT_EXPECT_FALSE(test, pm_runtime_enabled(&pdev->dev));
+}
+
+static void dptx_phy_probe_null_match_data_test(struct kunit *test)
+{
+	struct dptx_test_probe_ctx *ctx;
+	struct platform_device *pdev;
+	int ret;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	pdev = dptx_test_alloc_pdev(test);
+	ctx->target_dev = &pdev->dev;
+	ctx->match_data = NULL;
+	test->priv = ctx;
+
+	kunit_activate_static_stub(test, dptx_phy_get_match_data,
+				   dptx_test_get_match_data_stub);
+
+	ret = dptx_phy_probe(pdev);
+	KUNIT_EXPECT_EQ(test, ret, -EINVAL);
+}
+
+static void dptx_phy_t6050_invalid_reconfigure_preserves_hw_test(struct kunit *test)
+{
+	struct dptx_test_fixture *fx =
+		dptx_test_setup_phy(test, "apple-dptx-t6050-inv",
+				    DPTX_PHY_T6050);
+	union phy_configure_opts opts = {};
+	const u32 orig_4000 = BIT(25) | BIT(24) | BIT(6);
+	const u32 orig_4004 = BIT(3);
+	const u32 orig_2200 = BIT(1);
+
+	fx->phy_priv.active = true;
+	fx->phy_priv.active_lanes = 4;
+	fx->phy_priv.rate = 5400;
+	fx->dptx_regs[0x4000 / 4] = orig_4000;
+	fx->dptx_regs[0x4004 / 4] = orig_4004;
+	fx->dptx_regs[0x2200 / 4] = orig_2200;
+
+	/* Invalid lane count must fail before powering down PHY or PLL. */
+	opts.dp.set_lanes = true;
+	opts.dp.lanes = 3;
+	KUNIT_EXPECT_EQ(test, dptx_phy_configure(&fx->phy, &opts), -EINVAL);
+	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x4000 / 4], orig_4000);
+	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x4004 / 4], orig_4004);
+	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x2200 / 4], orig_2200);
+	KUNIT_EXPECT_EQ(test, fx->phy_priv.active_lanes, 4U);
+	KUNIT_EXPECT_EQ(test, fx->phy_priv.rate, 5400U);
+
+	/* Valid lanes paired with an unsupported rate must leave HW intact. */
+	memset(&opts, 0, sizeof(opts));
+	opts.dp.set_lanes = true;
+	opts.dp.lanes = 2;
+	opts.dp.set_rate = true;
+	opts.dp.link_rate = 4000;
+	KUNIT_EXPECT_EQ(test, dptx_phy_configure(&fx->phy, &opts), -EINVAL);
+	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x4000 / 4], orig_4000);
+	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x4004 / 4], orig_4004);
+	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x2200 / 4], orig_2200);
+	KUNIT_EXPECT_EQ(test, fx->phy_priv.active_lanes, 4U);
+	KUNIT_EXPECT_EQ(test, fx->phy_priv.rate, 5400U);
+}
+
+static void dptx_phy_legacy_configure_validation_test(struct kunit *test)
+{
+	struct dptx_test_fixture *fx =
+		dptx_test_setup_phy(test, "apple-dptx-legacy-inv",
+				    DPTX_PHY_T8112);
+	union phy_configure_opts opts = {};
+	const u32 orig_4004 = 0x49;
+	const u32 orig_lane0 = 0x12345678;
+
+	fx->phy_priv.active_lanes = 2;
+	fx->dptx_regs[0x4004 / 4] = orig_4004;
+	fx->dptx_regs[0x5000 / 4] = orig_lane0;
+
+	/* Invalid lanes alone must return -EINVAL (not -1 / -EPERM). */
+	opts.dp.set_lanes = true;
+	opts.dp.lanes = 3;
+	KUNIT_EXPECT_EQ(test, dptx_phy_configure(&fx->phy, &opts), -EINVAL);
+	KUNIT_EXPECT_EQ(test, fx->phy_priv.active_lanes, 2U);
+	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x5000 / 4], orig_lane0);
+
+	/* Invalid lanes with set_rate + rate=0 must not swallow the error. */
+	memset(&opts, 0, sizeof(opts));
+	opts.dp.set_lanes = true;
+	opts.dp.lanes = 3;
+	opts.dp.set_rate = true;
+	opts.dp.link_rate = 0;
+	KUNIT_EXPECT_EQ(test, dptx_phy_configure(&fx->phy, &opts), -EINVAL);
+	KUNIT_EXPECT_EQ(test, fx->phy_priv.active_lanes, 2U);
+
+	/* Invalid lanes with a valid rate must fail before touching rate HW. */
+	memset(&opts, 0, sizeof(opts));
+	opts.dp.set_lanes = true;
+	opts.dp.lanes = 5;
+	opts.dp.set_rate = true;
+	opts.dp.link_rate = 2700;
+	KUNIT_EXPECT_EQ(test, dptx_phy_configure(&fx->phy, &opts), -EINVAL);
+	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x4004 / 4], orig_4004);
+	KUNIT_EXPECT_EQ(test, fx->phy_priv.active_lanes, 2U);
+
+	/* Valid lanes with an invalid rate must fail before mutating lanes. */
+	memset(&opts, 0, sizeof(opts));
+	opts.dp.set_lanes = true;
+	opts.dp.lanes = 4;
+	opts.dp.set_rate = true;
+	opts.dp.link_rate = 9999;
+	KUNIT_EXPECT_EQ(test, dptx_phy_configure(&fx->phy, &opts), -EINVAL);
+	KUNIT_EXPECT_EQ(test, fx->phy_priv.active_lanes, 2U);
+	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x5000 / 4], orig_lane0);
+}
+
+static int dptx_test_set_mode_worker(void *data)
+{
+	struct dptx_test_lock_ctx *lctx = data;
+
+	complete(&lctx->started);
+	lctx->ret = dptx_phy_set_mode(lctx->phy, PHY_MODE_DP, 0);
+	complete(&lctx->done);
+	return 0;
+}
+
+static void dptx_test_stop_worker(void *data)
+{
+	struct task_struct *task = data;
+
+	kthread_stop(task);
+	put_task_struct(task);
+}
+
+static void dptx_phy_legacy_set_mode_locks_test(struct kunit *test)
+{
+	struct dptx_test_fixture *fx =
+		dptx_test_setup_phy(test, "apple-dptx-legacy-lock",
+				    DPTX_PHY_T8112);
+	struct dptx_test_lock_ctx *lctx;
+	struct task_struct *worker;
+	unsigned long rem;
+
+	lctx = kunit_kzalloc(test, sizeof(*lctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, lctx);
+	lctx->phy = &fx->phy;
+	init_completion(&lctx->started);
+	init_completion(&lctx->done);
+
+	/* Seed expected initial register value to keep activation quiet. */
+	fx->dptx_regs[0x4408 / 4] = 0x482;
+
+	mutex_lock(&fx->phy_priv.lock);
+	worker = kthread_create(dptx_test_set_mode_worker, lctx,
+				"dptx-mode-lock-test");
+	if (IS_ERR(worker)) {
+		mutex_unlock(&fx->phy_priv.lock);
+		KUNIT_FAIL_AND_ABORT(test, "kthread_create failed: %ld",
+				     PTR_ERR(worker));
+	}
+	get_task_struct(worker);
+	if (kunit_add_action_or_reset(test, dptx_test_stop_worker, worker)) {
+		mutex_unlock(&fx->phy_priv.lock);
+		KUNIT_FAIL_AND_ABORT(test, "failed to register worker cleanup");
+	}
+	wake_up_process(worker);
+
+	KUNIT_EXPECT_NE(test,
+			wait_for_completion_timeout(&lctx->started,
+						    msecs_to_jiffies(1000)),
+			0UL);
+	/* While lock is held, dptx_phy_set_mode() must block rather than race. */
+	rem = wait_for_completion_timeout(&lctx->done, msecs_to_jiffies(50));
+	mutex_unlock(&fx->phy_priv.lock);
+
+	KUNIT_EXPECT_EQ(test, rem, 0UL);
+	if (!rem)
+		KUNIT_EXPECT_NE(test,
+				wait_for_completion_timeout(&lctx->done,
+							    msecs_to_jiffies(1000)),
+				0UL);
+	KUNIT_EXPECT_EQ(test, lctx->ret, 0);
+}
+
+static void dptx_phy_valid_configure_test(struct kunit *test)
+{
+	struct dptx_test_fixture *fx =
+		dptx_test_setup_phy(test, "apple-dptx-legacy-val",
+				    DPTX_PHY_T8112);
+	union phy_configure_opts opts = {};
+
+	opts.dp.set_lanes = true;
+	opts.dp.lanes = 4;
+	opts.dp.set_rate = true;
+	opts.dp.link_rate = 5400;
+	KUNIT_EXPECT_EQ(test, dptx_phy_configure(&fx->phy, &opts), 0);
+	KUNIT_EXPECT_EQ(test, fx->phy_priv.active_lanes, 4U);
+	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x5000 / 4], 0U);
+	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x8000 / 4], 0U);
+
+	/* T6050 valid lane-only update with rate == 0 skips PLL lock command. */
+	fx = dptx_test_setup_phy(test, "apple-dptx-t6050-val", DPTX_PHY_T6050);
+	fx->phy_priv.active = true;
+	fx->phy_priv.rate = 0;
+	memset(&opts, 0, sizeof(opts));
+	opts.dp.set_lanes = true;
+	opts.dp.lanes = 2;
+	KUNIT_EXPECT_EQ(test, dptx_phy_configure(&fx->phy, &opts), 0);
+	KUNIT_EXPECT_EQ(test, fx->phy_priv.active_lanes, 2U);
+	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x5000 / 4] & 0x100U, 0U);
+	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x6000 / 4] & 0x100U, 0U);
+	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x7000 / 4] & 0x100U, 0x100U);
+	KUNIT_EXPECT_EQ(test, fx->dptx_regs[0x8000 / 4] & 0x100U, 0x100U);
+}
+
+static struct kunit_case apple_dptx_phy_test_cases[] = {
+	KUNIT_CASE(dptx_phy_t6050_probe_order_test),
+	KUNIT_CASE(dptx_phy_probe_null_match_data_test),
+	KUNIT_CASE(dptx_phy_t6050_invalid_reconfigure_preserves_hw_test),
+	KUNIT_CASE(dptx_phy_legacy_configure_validation_test),
+	KUNIT_CASE(dptx_phy_legacy_set_mode_locks_test),
+	KUNIT_CASE(dptx_phy_valid_configure_test),
+	{}
+};
+
+static struct kunit_suite apple_dptx_phy_test_suite = {
+	.name = "apple-dptx-phy",
+	.test_cases = apple_dptx_phy_test_cases,
+};
+
+kunit_test_suite(apple_dptx_phy_test_suite);
+#endif

@@ -97,20 +97,15 @@ MODULE_PARM_DESC(dprx_timeout,
 		 "DPRX capability read timeout in ms, -1 waits forever (default: "
 		 __MODULE_STRING(TB_DPRX_TIMEOUT) ")");
 
-static unsigned int dma_credits = TB_DMA_CREDITS;
+static unsigned int dma_credits;
 module_param(dma_credits, uint, 0444);
-MODULE_PARM_DESC(dma_credits, "specify custom credits for DMA tunnels (default: "
-                __MODULE_STRING(TB_DMA_CREDITS) ")");
+MODULE_PARM_DESC(dma_credits,
+		 "DMA tunnel credits (0: NHI policy, otherwise capped override)");
 
 static bool bw_alloc_mode = true;
 module_param(bw_alloc_mode, bool, 0444);
 MODULE_PARM_DESC(bw_alloc_mode,
 		 "enable bandwidth allocation mode if supported (default: true)");
-
-static bool dp_video_counter;
-module_param(dp_video_counter, bool, 0444);
-MODULE_PARM_DESC(dp_video_counter,
-		 "diagnostic: count packets on the DP video path's DP IN hop and its downstream (hub-side) hop (Apple M2 Pro/Max laptop right ACIO route only; read via debugfs port counters); default: false");
 
 static void tb_dp_dump_apple(struct tb_tunnel *tunnel);
 static int tb_apple_nhi_typec_index(struct tb_nhi *nhi);
@@ -160,6 +155,28 @@ static inline unsigned int tb_usable_credits(const struct tb_port *port)
 	return port->total_credits - port->ctl_credits;
 }
 
+/*
+ * Preserve legacy defaults unless the NHI opts into router preferences.
+ * Only apply the host NHI opt-in to the host router itself so downstream
+ * routers keep their conservative DMA reservation, and cap at TB_MAX_CREDITS
+ * so reservations match what tb_tunnel_alloc_dma() can program into a hop.
+ */
+static unsigned int tb_dma_credits(const struct tb_switch *sw)
+{
+	unsigned int credits = dma_credits;
+
+	if (!credits) {
+		if (!tb_route(sw) && sw->tb && sw->tb->nhi &&
+		    sw->tb->nhi->use_dma_credit_preferences)
+			credits = sw->max_dma_credits;
+		if (!credits)
+			credits = TB_DMA_CREDITS;
+	}
+
+	credits = min_not_zero(credits, sw->max_dma_credits);
+	return min_t(unsigned int, credits, TB_MAX_CREDITS);
+}
+
 /**
  * tb_available_credits() - Available credits for PCIe and DMA
  * @port: Lane adapter to check
@@ -179,7 +196,7 @@ static unsigned int tb_available_credits(const struct tb_port *port,
 	pcie = tb_acpi_may_tunnel_pcie() ? sw->max_pcie_credits : 0;
 
 	if (tb_acpi_is_xdomain_allowed()) {
-		spare = min_not_zero(sw->max_dma_credits, dma_credits);
+		spare = tb_dma_credits(sw);
 		/* Add some credits for potential second DMA tunnel */
 		spare += TB_MIN_DMA_CREDITS;
 	} else {
@@ -192,7 +209,8 @@ static unsigned int tb_available_credits(const struct tb_port *port,
 		 * Maximum number of DP streams possible through the
 		 * lane adapter.
 		 */
-		if (sw->min_dp_aux_credits + sw->min_dp_main_credits)
+		if (sw->min_dp_aux_credits + sw->min_dp_main_credits &&
+		    credits > usb3 + pcie + spare)
 			ndp = (credits - (usb3 + pcie + spare)) /
 			      (sw->min_dp_aux_credits + sw->min_dp_main_credits);
 		else
@@ -413,7 +431,7 @@ static int tb_pci_host_pre_activate(struct tb_tunnel *tunnel)
 	const struct tb_nhi_ops *ops = tunnel->tb->nhi->ops;
 
 	/* Only the tunnel starting at the host owns its native PCIe port. */
-	if (tb_route(tunnel->src_port->sw))
+	if (tunnel->sleep_replay || tb_route(tunnel->src_port->sw))
 		return 0;
 	if (ops && ops->pci_tunnel_pre_activate)
 		return ops->pci_tunnel_pre_activate(tunnel->tb->nhi);
@@ -424,7 +442,7 @@ int tb_pci_tunnel_activate_host(struct tb_tunnel *tunnel)
 {
 	const struct tb_nhi_ops *ops = tunnel->tb->nhi->ops;
 
-	if (tb_route(tunnel->src_port->sw))
+	if (tunnel->sleep_replay || tb_route(tunnel->src_port->sw))
 		return 0;
 	if (ops && ops->pci_tunnel_post_activate) {
 		/* Also unwind a hook that fails after partial host setup. */
@@ -440,7 +458,7 @@ int tb_pci_tunnel_deactivate_host(struct tb_tunnel *tunnel)
 	int ret = 0;
 
 	/* Firmware tunnels discovered during resume do not own host state. */
-	if (!tunnel->host_pci_activated)
+	if (tunnel->sleep_replay || !tunnel->host_pci_activated)
 		return 0;
 	ops = tunnel->tb->nhi->ops;
 	if (ops && ops->pci_tunnel_deactivate)
@@ -455,8 +473,9 @@ static int tb_pci_activate(struct tb_tunnel *tunnel, bool activate)
 	int res;
 
 	/*
-	 * Let the host drop its view of the tunnel before the paths go, while
-	 * what is behind it can still be reached.
+	 * Tell the host that the tunnel is going, before the paths go. A
+	 * deauthorization has let it drop what is behind the tunnel before
+	 * taking tb->lock (pci_tunnel_disapprove_begin).
 	 */
 	if (!activate) {
 		res = tb_pci_tunnel_deactivate_host(tunnel);
@@ -1258,6 +1277,16 @@ static int tb_dp_bandwidth_alloc_mode_enable(struct tb_tunnel *tunnel)
 	for (granularity = 250; tmp / granularity > 255 && granularity <= 1000;
 	     granularity *= 2)
 		;
+	/*
+	 * The host's own OS programs these adapters at 1 Gb/s. The M4
+	 * family's DPTX (TB_HOST_DP_SHARED_RATE) rounds its request to
+	 * 1 Gb/s too: at HBR2 x4 it asks 18000 Mb/s, above the 17500 a
+	 * 250 Mb/s granularity allows.
+	 */
+	if (tb_port_dp_bw_held_ack(in) ||
+	    (tb_port_is_apple_host_dpin(in) &&
+	     tb_host_dp_policy(in->sw->tb->nhi, TB_HOST_DP_SHARED_RATE)))
+		granularity = 1000;
 
 	tb_tunnel_dbg(tunnel, "granularity %d Mb/s\n", granularity);
 
@@ -1319,12 +1348,45 @@ static int tb_dp_bandwidth_alloc_mode_enable(struct tb_tunnel *tunnel)
 	return 0;
 }
 
+/*
+ * An Apple silicon host sets the SSC offset that the DP OUT adapter's
+ * stream clock recovery allows, the low half of TMU capability word 6, to
+ * 1500 before it touches the adapter otherwise. Docks come up with their
+ * own value (2500 on a Barlow Ridge dock).
+ */
+#define TB_DP_APPLE_SSC_OFFSET	1500
+
+static void tb_dp_apple_ssc_offset(struct tb_tunnel *tunnel)
+{
+	struct tb_port *out = tunnel->dst_port;
+	u32 v, old;
+
+	if (!tb_port_is_apple_host_dpin(tunnel->src_port) ||
+	    !tb_port_is_dpout(out) || !out->cap_tmu)
+		return;
+	/* Only inside the TMU capability: before its next-capability pointer. */
+	if (tb_port_read(out, &v, TB_CFG_PORT, out->cap_tmu, 1) ||
+	    ((v & 0xff) && (v & 0xff) <= out->cap_tmu + 6) ||
+	    tb_port_read(out, &v, TB_CFG_PORT, out->cap_tmu + 6, 1))
+		return;
+	old = v;
+	v = (v & ~GENMASK(15, 0)) | TB_DP_APPLE_SSC_OFFSET;
+	if (v != old &&
+	    tb_port_write(out, &v, TB_CFG_PORT, out->cap_tmu + 6, 1)) {
+		tb_port_warn(out, "cannot set the DP SSC offset\n");
+		return;
+	}
+	tb_port_dbg(out, "DP SSC offset %#x (was %#x)\n", v & 0xffff, old & 0xffff);
+}
+
 static int tb_dp_pre_activate(struct tb_tunnel *tunnel)
 {
 	struct tb_port *in = tunnel->src_port;
 	struct tb_switch *sw = in->sw;
 	struct tb *tb = in->sw->tb;
 	int ret;
+
+	tb_dp_apple_ssc_offset(tunnel);
 
 	ret = tb_dp_xchg_caps(tunnel);
 	if (ret)
@@ -1420,9 +1482,13 @@ static void tb_dp_dprx_work(struct work_struct *work)
 		/*
 		 * Nothing drives the tunnel yet, so DPRX cannot be done: leave
 		 * the adapter alone and let the timeout run from when the host
-		 * takes it.
+		 * takes it, also while an attempt to hand it to a display
+		 * runs. The await callback is told; whether a display may be
+		 * reading the DPRX it asks tb_dp_tunnel_retirable().
 		 */
 		tunnel->dprx_timeout = dprx_timeout_to_ktime(dprx_timeout);
+		if (tunnel->await_callback)
+			tunnel->await_callback(tunnel, tunnel->callback_data);
 		queue_delayed_work(tb->wq, &tunnel->dprx_work,
 				   msecs_to_jiffies(TB_DPRX_AWAIT_POLL_DELAY));
 		mutex_unlock(&tb->lock);
@@ -1452,6 +1518,77 @@ static void tb_dp_dprx_work(struct work_struct *work)
 	tunnel->callback(tunnel, tunnel->callback_data);
 	tb_tunnel_put(tunnel);
 	tb_domain_put(tb);
+}
+
+/**
+ * tb_dp_tunnel_dprx_pending() - Is a DP tunnel's DPRX read under way?
+ * @tunnel: DP tunnel
+ *
+ * The tunnel is activated and its DPRX capability read is running, not
+ * given up. Domain lock held.
+ *
+ * Return: %true if so.
+ */
+bool tb_dp_tunnel_dprx_pending(struct tb_tunnel *tunnel)
+{
+	lockdep_assert_held(&tunnel->tb->lock);
+	return tb_tunnel_is_dp(tunnel) && tunnel->state == TB_TUNNEL_ACTIVATING &&
+	       tunnel->dprx_started && !tunnel->dprx_canceled;
+}
+
+/**
+ * tb_dp_tunnel_release_display() - May a re-link take a DP tunnel's DP IN?
+ * @tunnel: DP tunnel
+ *
+ * While the tunnel's DPRX read is under way, a display it was handed to
+ * wakes and trains the DP IN adapter from its firmware's calls; torn down
+ * then, the display loses the adapter under those calls. Only a host that
+ * still waits for a display pipeline for the tunnel, with no attempt to hand
+ * it to one under way, lets it go: it retires the tunnel's display handoff
+ * now (&tb_nhi_ops.dp_tunnel_retire_waiting), atomically against such an
+ * attempt, and the tunnel is torn down without telling it again. Domain lock
+ * held.
+ *
+ * Return: %true if the tunnel may be torn down now, %false if a display may
+ * be reading its DPRX.
+ */
+bool tb_dp_tunnel_release_display(struct tb_tunnel *tunnel)
+{
+	const struct tb_nhi_ops *ops = tunnel->tb->nhi->ops;
+
+	if (!tb_dp_tunnel_dprx_pending(tunnel))
+		return true;
+	if (!ops || !ops->dp_tunnel_retire_waiting)
+		return false;
+	if (tunnel->host_dp_notified &&
+	    !ops->dp_tunnel_retire_waiting(tunnel->tb->nhi, tunnel->src_port,
+					   tunnel->host_dp_generation))
+		return false;
+	tunnel->host_dp_notified = false;
+	return true;
+}
+
+/**
+ * tb_dp_tunnel_retirable() - May a re-link held for a DP tunnel go ahead?
+ * @tunnel: DP tunnel whose DPRX read is under way
+ *
+ * The host waits for a display pipeline for the tunnel, with no attempt to
+ * hand it to a display under way (&tb_nhi_ops.dp_tunnel_retirable): no
+ * display reads its DPRX, and a re-link held for one may be decided again,
+ * which tb_dp_tunnel_release_display() then settles. Domain lock held.
+ *
+ * Return: %true if so.
+ */
+bool tb_dp_tunnel_retirable(struct tb_tunnel *tunnel)
+{
+	const struct tb_nhi_ops *ops = tunnel->tb->nhi->ops;
+
+	lockdep_assert_held(&tunnel->tb->lock);
+	if (!ops || !ops->dp_tunnel_retirable)
+		return false;
+	return !tunnel->host_dp_notified ||
+	       ops->dp_tunnel_retirable(tunnel->tb->nhi, tunnel->src_port,
+					tunnel->host_dp_generation);
 }
 
 static int tb_dp_dprx_start(struct tb_tunnel *tunnel)
@@ -1609,8 +1746,9 @@ static int tb_dp_activate(struct tb_tunnel *tunnel, bool active)
 		/*
 		 * Apple silicon host: the sink link is trained by the
 		 * host's DPTX through the tunnel; keep this DP OUT adapter
-		 * from starting link training on its own, and hand it back
-		 * once the tunnel is gone.
+		 * from starting link training on its own. The bit is left
+		 * as it is when the tunnel goes: the next tunnel to this
+		 * adapter sets it again before enabling it.
 		 */
 		if (active && apple_dpin &&
 		    !tb_port_read(out, &v, TB_CFG_PORT, out->cap_adap + ADP_DP_CS_3, 1)) {
@@ -1619,13 +1757,6 @@ static int tb_dp_activate(struct tb_tunnel *tunnel, bool active)
 				tb_port_warn(out, "Apple: cannot hold off DP link training\n");
 		}
 		ret = tb_dp_port_enable(out, active);
-		/* hand link training back even if the disable failed */
-		if (!active && apple_dpin &&
-		    !tb_port_read(out, &v, TB_CFG_PORT, out->cap_adap + ADP_DP_CS_3, 1)) {
-			v &= ~ADP_DP_CS_3_NO_AUTO_LT;
-			if (tb_port_write(out, &v, TB_CFG_PORT, out->cap_adap + ADP_DP_CS_3, 1))
-				tb_port_warn(out, "Apple: cannot restore DP link training\n");
-		}
 		if (ret && active)
 			return ret;
 	}
@@ -1999,14 +2130,6 @@ static int tb_dp_init_video_credits(struct tb_path_hop *hop)
 	return 0;
 }
 
-static bool tb_dp_video_counter_wanted(const struct tb_path *path)
-{
-	if (!dp_video_counter || !path->path_length)
-		return false;
-
-	return tb_dp_is_apple_t602x_right_dpin(path->hops[0].in_port);
-}
-
 static int tb_dp_init_video_path(struct tb_path *path, bool pm_support)
 {
 	struct tb_path_hop *hop;
@@ -2017,27 +2140,6 @@ static int tb_dp_init_video_path(struct tb_path *path, bool pm_support)
 	path->ingress_shared_buffer = TB_PATH_NONE;
 	path->priority = TB_DP_VIDEO_PRIORITY;
 	path->weight = TB_DP_VIDEO_WEIGHT;
-
-	if (tb_dp_video_counter_wanted(path)) {
-		struct tb_path_hop *last = &path->hops[path->path_length - 1];
-
-		path->hops[0].in_counter_index = 0;
-		tb_port_dbg(path->hops[0].in_port,
-			   "dp_video_counter: enabling counter 0 on DP IN hop\n");
-
-		/*
-		 * Second checkpoint: the downstream router's ingress side of
-		 * the same path (e.g. the hub's upstream link), so comparing
-		 * its counter against the first checkpoint can show whether
-		 * DP-IN traffic actually crosses into the far end, not just
-		 * leaves the host.
-		 */
-		if (last != &path->hops[0]) {
-			last->in_counter_index = 0;
-			tb_port_dbg(last->in_port,
-				   "dp_video_counter: enabling counter 0 on downstream hop\n");
-		}
-	}
 
 	tb_path_for_each_hop(path, hop) {
 		int ret;
@@ -2519,12 +2621,7 @@ struct tb_tunnel *tb_tunnel_alloc_dma(struct tb *tb, struct tb_port *nhi,
 	tunnel->dst_port = dst;
 	tunnel->destroy = tb_dma_destroy;
 
-	credits = min_not_zero(dma_credits, nhi->sw->max_dma_credits);
-	if (credits > TB_MAX_CREDITS) {
-		tb_tunnel_dbg(tunnel, "%u credits do not fit a hop, using %u\n",
-			      credits, TB_MAX_CREDITS);
-		credits = TB_MAX_CREDITS;
-	}
+	credits = tb_dma_credits(nhi->sw);
 
 	if (receive_ring > 0) {
 		path = tb_path_alloc(tb, dst, receive_path, nhi, receive_ring, 0,
@@ -2645,18 +2742,66 @@ static int tb_usb3_pre_activate(struct tb_tunnel *tunnel)
 						 &tunnel->allocated_down);
 }
 
+/**
+ * tb_usb3_tunnel_activate_host() - Tell the host that its USB3 tunnel is up
+ * @tunnel: USB3 tunnel whose adapters are enabled
+ *
+ * Only the tunnel that starts at the host router carries the host's own USB
+ * controller; the tunnels between the routers behind it do not. A tunnel
+ * written again after a sleep that kept it is not announced twice.
+ *
+ * Return: %0 on success, negative errno from the host otherwise.
+ */
+int tb_usb3_tunnel_activate_host(struct tb_tunnel *tunnel)
+{
+	const struct tb_nhi_ops *ops = tunnel->tb->nhi->ops;
+
+	if (tunnel->sleep_replay || tb_route(tunnel->src_port->sw))
+		return 0;
+	if (ops && ops->usb3_tunnel_changed) {
+		/* Also take back a change the host only made in part. */
+		tunnel->host_usb3_activated = true;
+		return ops->usb3_tunnel_changed(tunnel->tb->nhi, true);
+	}
+	return 0;
+}
+
+/**
+ * tb_usb3_tunnel_deactivate_host() - Tell the host that its USB3 tunnel goes
+ * @tunnel: USB3 tunnel about to be disabled
+ *
+ * Undoes tb_usb3_tunnel_activate_host(), once.
+ */
+void tb_usb3_tunnel_deactivate_host(struct tb_tunnel *tunnel)
+{
+	const struct tb_nhi_ops *ops = tunnel->tb->nhi->ops;
+
+	if (tunnel->sleep_replay || !tunnel->host_usb3_activated)
+		return;
+	tunnel->host_usb3_activated = false;
+	if (ops && ops->usb3_tunnel_changed)
+		ops->usb3_tunnel_changed(tunnel->tb->nhi, false);
+}
+
 static int tb_usb3_activate(struct tb_tunnel *tunnel, bool activate)
 {
 	int res;
+
+	/* The host's controller leaves the tunnel before its adapters go. */
+	if (!activate)
+		tb_usb3_tunnel_deactivate_host(tunnel);
 
 	res = tb_usb3_port_enable(tunnel->src_port, activate);
 	if (res)
 		return res;
 
-	if (tb_port_is_usb3_up(tunnel->dst_port))
-		return tb_usb3_port_enable(tunnel->dst_port, activate);
+	if (tb_port_is_usb3_up(tunnel->dst_port)) {
+		res = tb_usb3_port_enable(tunnel->dst_port, activate);
+		if (res)
+			return res;
+	}
 
-	return 0;
+	return activate ? tb_usb3_tunnel_activate_host(tunnel) : 0;
 }
 
 static int tb_usb3_consumed_bandwidth(struct tb_tunnel *tunnel,
@@ -3012,6 +3157,84 @@ struct tb_tunnel *tb_tunnel_alloc_usb3(struct tb *tb, struct tb_port *up,
 err_free:
 	tb_tunnel_put(tunnel);
 	return NULL;
+}
+
+/*
+ * No host callbacks: the PCIe and USB owners stay bound. Display tunnels
+ * were released before this and are paired again after the sleep.
+ */
+int tb_tunnel_sleep_prepare(struct tb_tunnel *tunnel)
+{
+	int i, ret;
+
+	lockdep_assert_held(&tunnel->tb->lock);
+	if (tunnel->sleep_paused || tb_tunnel_is_dma(tunnel) ||
+	    tb_tunnel_is_dp(tunnel) || !tb_tunnel_is_active(tunnel))
+		return -EBUSY;
+	for (i = 0; i < tunnel->npaths; i++) {
+		ret = tb_path_sleep_prepare(tunnel->paths[i]);
+		if (ret) {
+			while (i--)
+				tb_path_sleep_complete(tunnel->paths[i]);
+			return ret;
+		}
+	}
+	tunnel->sleep_paused = true;
+	return 0;
+}
+
+int tb_tunnel_sleep(struct tb_tunnel *tunnel)
+{
+	int i, ret;
+
+	if (!tunnel->sleep_paused)
+		return -EINVAL;
+	tunnel->sleep_changed = true;
+	for (i = 0; i < tunnel->npaths; i++) {
+		ret = tb_path_sleep(tunnel->paths[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+int tb_tunnel_wake(struct tb_tunnel *tunnel)
+{
+	int i, ret = 0;
+
+	if (!tunnel->sleep_paused)
+		return -EINVAL;
+	for (i = 0; i < tunnel->npaths; i++) {
+		if (tb_path_is_invalid(tunnel->paths[i]))
+			return -ENODEV;
+	}
+	if (!tunnel->sleep_changed)
+		return 0;
+	tunnel->sleep_replay = true;
+	if (tunnel->pre_activate)
+		ret = tunnel->pre_activate(tunnel);
+	for (i = 0; !ret && i < tunnel->npaths; i++) {
+		tunnel->paths[i]->sleep_lost = tunnel->sleep_lost;
+		ret = tb_path_wake(tunnel->paths[i]);
+	}
+	if (!ret && tunnel->activate)
+		ret = tunnel->activate(tunnel, true);
+	tunnel->sleep_replay = false;
+	if (!ret)
+		tunnel->sleep_changed = false;
+	return ret;
+}
+
+void tb_tunnel_sleep_complete(struct tb_tunnel *tunnel)
+{
+	int i;
+
+	lockdep_assert_held(&tunnel->tb->lock);
+	if (!tunnel->sleep_paused)
+		return;
+	for (i = 0; i < tunnel->npaths; i++)
+		tb_path_sleep_complete(tunnel->paths[i]);
+	tunnel->sleep_paused = false;
 }
 
 /**

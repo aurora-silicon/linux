@@ -11,8 +11,13 @@ maintainers:
 
 description: |
   The endpoint occupies an SPMI follower address and exports seven event
-  interrupts. Event roles and the firmware-controlled enable sequence are
-  unqualified. This description does not select the later NCI transport.
+  interrupts, of which three have a known role: the transport error, host
+  wake and receive data ready. VEN enables the controller.
+
+  Some controllers do not raise the receive data ready event on SPMI. Their
+  boards wire a host interrupt line to a GPIO instead, which is high while a
+  received packet waits to be read. On those boards data-ready is that GPIO
+  interrupt, listed with interrupts-extended.
 
 properties:
   compatible:
@@ -21,6 +26,7 @@ properties:
           - apple,t8103-stockholm-spmi
           - apple,t6000-stockholm-spmi
           - apple,t8112-stockholm-spmi
+          - apple,t6020-stockholm-spmi
       - const: apple,stockholm-spmi
 
   reg:
@@ -29,6 +35,20 @@ properties:
   interrupts:
     minItems: 7
     maxItems: 7
+
+  interrupt-names:
+    items:
+      - const: event0
+      - const: event1
+      - const: event2
+      - const: error
+      - const: event4
+      - const: host-wake
+      - const: data-ready
+
+  enable-gpios:
+    maxItems: 1
+    description: VEN, the controller enable line.
 
 required:
   - compatible

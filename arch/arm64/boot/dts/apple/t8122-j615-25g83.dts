@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * Experimental J615 with the J613 25G83 DCP and PMP profile. m1n1 hands the
- * display over only with chosen.asahi,j615-25g83-experimental=1.
+ * Experimental J615 with the J613 25G83 DCP and PMP profile. aura hands the
+ * display over only with chosen.aurora,j615-25g83-experimental=1.
  */
 #include "t8122-j615.dts"
 #include "t8122-j613-dcp-25g83.dtsi"
-#include "t8122-j613-qspi.dtsi"
+
+/* The memory floor has not run with the native J613 report on a J615. */
+&pmp_report {
+	/delete-property/ apple,cpu-memory-floor;
+};
 
 /* As on the J613 25G83. */
 &mtp {
@@ -17,7 +21,9 @@
 	apple,power-method = <2>;
 };
 
-/* Keep the J615 NVRAM partition read-only. */
-&nvram_qspi {
-	read-only;
+/* Deep sleep has been through full sleeps and wakes on the 27.2 J615 only. */
+&sleep {
+	/delete-property/ apple,sleep-tested;
 };
+
+#include "macbook-air-15-camera-cutout.dtsi"

@@ -28,11 +28,11 @@ spec.loader.exec_module(fixture)
 pre = fixture.PRELUDE
 pre = pre.replace('typedef uint8_t u8;', 'typedef uint8_t u8; typedef uint16_t u16;')
 pre = pre.replace('#define AVD_MAX_INST 512', '#define AVD_MAX_INST 512\n#define AVD_CODEC_HEVC 0')
-pre = pre.replace('struct vb2_buffer { struct { size_t length; } planes[1]; dma_addr_t dma; };',
-                  'struct vb2_buffer { struct { size_t length; } planes[1]; dma_addr_t dma; void *cpu; size_t payload; u64 timestamp; };')
+pre = pre.replace('struct vb2_buffer { struct { size_t length; bool dbuf_mapped; } planes[1]; dma_addr_t dma;\n unsigned int memory; };',
+                  'struct vb2_buffer { struct { size_t length; bool dbuf_mapped; } planes[1]; dma_addr_t dma;\n unsigned int memory; void *cpu; size_t payload; u64 timestamp; };')
 pre = pre.replace('struct avd_comp comp; unsigned int bank;', 'struct avd_comp comp; unsigned int bank; struct { unsigned int width,height,bit_depth; } vp9;')
 pre = pre.replace('struct vb2_v4l2_buffer *dst; } bufs;', 'struct vb2_v4l2_buffer *src,*dst; } bufs;')
-pre = pre.replace('unsigned int fifo_idx, pp_total;', 'unsigned int fifo_idx, pp_total, max_frames; int ctrl_hdl;')
+pre = pre.replace('unsigned int fifo_idx, pp_total;', 'unsigned int fifo_idx, pp_total, max_frames; int ctrl_hdl; bool scratch_sized; enum avd_image_fmt scratch_fmt;')
 pre = pre.replace('static int avd_buf_alloc(struct avd_dev *d, struct avd_buf *b, size_t n)',
                   '#ifdef AVD_TEST_VP_READY\nstatic struct avd_ctx *allocating_ctx;\nstatic int fail_alloc_after;\nstatic bool avd_vp9_ready(struct avd_ctx *);\n#endif\nstatic int avd_buf_alloc(struct avd_dev *d, struct avd_buf *b, size_t n)')
 pre = pre.replace('{ (void)d; free(b->cpu); b->cpu = calloc(1,n);',
@@ -59,9 +59,10 @@ pre += r'''
 enum vb2_buffer_state { STATE_DUMMY };
 #define dev_err(d,...) ((void)(d))
 #define kzalloc(n,f) calloc(1,n)
-#define kfree free
+#define kfree(p) free((void *)(p))
 static bool vp_feature = true;
 static bool avd_qfw_has_vp_done(const struct avd_dev *d) { return d->queued && vp_feature; }
+static bool avd_backend_is_open(const struct avd_dev *d) { return !d->queued; }
 static void *vb2_plane_vaddr(struct vb2_buffer *b,int p) { (void)p;return b->cpu; }
 static size_t vb2_get_plane_payload(struct vb2_buffer *b,int p) { (void)p;return b->payload; }
 static struct vb2_v4l2_buffer *current_src,*current_dst;
@@ -71,6 +72,32 @@ struct v4l2_ctrl { union { void *p; } p_cur; };
 static struct v4l2_ctrl_vp9_frame params;
 static struct v4l2_ctrl_vp9_compressed_hdr updates;
 static struct v4l2_ctrl frame_ctrl,update_ctrl;
+static struct v4l2_ctrl *locked_ctrl;
+
+static void v4l2_ctrl_lock(struct v4l2_ctrl *ctrl)
+{
+ assert(!locked_ctrl);
+ locked_ctrl = ctrl;
+}
+
+static void v4l2_ctrl_unlock(struct v4l2_ctrl *ctrl)
+{
+ assert(locked_ctrl == ctrl);
+ locked_ctrl = NULL;
+}
+
+static void *kmemdup(const void *source, size_t size, int flags)
+{
+ void *copy;
+
+ (void)flags;
+ assert(locked_ctrl);
+ copy = malloc(size);
+ if (copy)
+  memcpy(copy, source, size);
+ return copy;
+}
+
 static struct v4l2_ctrl *v4l2_ctrl_find(void *h,u32 id) {
  (void)h;frame_ctrl.p_cur.p=&params;update_ctrl.p_cur.p=&updates;
  return id==V4L2_CID_STATELESS_VP9_FRAME?&frame_ctrl:&update_ctrl;
@@ -80,13 +107,19 @@ static void avd_run_preamble(struct avd_ctx *ctx,struct avd_run *run) {
  run->coded_in=current_src->vb2_buf.dma;run->comp_out=current_dst->vb2_buf.dma;
  run->y_out=run->comp_out+0x100000;run->uv_out=run->comp_out+0x300000;
 }
+/* avd-fmt-test.c independently exercises the run image format check. */
+static int avd_check_run_image_fmt(struct avd_ctx *ctx, int fmt)
+{
+ (void)ctx;(void)fmt;return 0;
+}
 static void avd_run_postamble(struct avd_ctx *ctx,struct avd_run *run) { (void)ctx;(void)run; }
 static int avd_init_job(struct avd_ctx *ctx,int codec,size_t segments) {
  free(ctx->job.segments);ctx->job.codec=codec;ctx->job.num=0;
- ctx->job.segments=calloc(segments,sizeof(*ctx->job.segments));return ctx->job.segments?0:-ENOMEM;
+ ctx->job.segments=calloc(segments,sizeof(*ctx->job.segments));ctx->job.overflow=false;ctx->job.max=ctx->job.segments?segments:0;return ctx->job.segments?0:-ENOMEM;
 }
 static int avd_submit_job(struct avd_ctx *ctx);
 '''
+pre += fixture.ix_grid_fixture(AVD)
 pre = pre.replace('dma_addr_t comp_out, y_out, uv_out;', 'dma_addr_t comp_out, y_out, uv_out, coded_in;')
 
 
@@ -128,6 +161,19 @@ static void save_dma(const char *dir,const char *name) {
  char path[4096];snprintf(path,sizeof(path),"%s/%s-dma.txt",dir,name);FILE *out=fopen(path,"w");assert(out);
  for(unsigned int i=0;i<dma_count;i++)fprintf(out,"%u %u %u %llu\n",offset_words[i],dma_sites[i].shift,dma_sites[i].width,(unsigned long long)dma_sites[i].addr);
  fclose(out);
+}
+static void assert_seg_map(const struct avd_frame *frame, dma_addr_t address)
+{
+ const u32 *words = frame->prog->cpu;
+ u32 encoded = (u32)(address >> 8);
+ unsigned int matches = 0;
+
+ /* The fixture uses the LSR instruction format. */
+ assert(frame->ctx->dev->variant->quirks & AVD_QUIRK_LSR);
+ for (size_t i = 0; i < frame->prog_words; i++)
+  if (words[i] == encoded)
+   matches++;
+ assert(matches == 2);
 }
 int main(int argc,char **argv) {
  assert(argc==2);
@@ -183,8 +229,7 @@ int main(int argc,char **argv) {
  assert(!memcmp(&adapted,&p->bank[1].probability_tables,sizeof(adapted)));
  write_program(argv[1],"vp9-adaptive-1",&frame);
  assert(!avd_vp9_ready(&ctx));
- struct avd_vp9_run attempt;
- current_dst=&dst[2].base.vb;assert(avd_vp9_run_preamble(&ctx,&attempt)==-EBUSY);assert(!dst[2].bank);
+ current_dst=&dst[2].base.vb;assert(avd_vp9_run(&ctx)==-EBUSY);assert(!dst[2].bank);
  /* PP(0) retires while b points to bank 1: only bank 0 may be released. */
  avd_vp9_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);
  assert(!p->bank[0].busy&&p->bank[1].busy&&!dst[0].bank);
@@ -208,12 +253,135 @@ int main(int argc,char **argv) {
   assert(p->bank[0].busy&&p->bank[1].busy);
   avd_vp9_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);avd_vp9_done(&ctx,&src,&dst[1].base.vb,VB2_BUF_STATE_DONE);
  }
+ /* After a frame size change the temporal-MV input is not the prior bank. */
+ params=(struct v4l2_ctrl_vp9_frame){.flags=V4L2_VP9_FRAME_FLAG_SHOW_FRAME,
+  .frame_width_minus_1=1919,.frame_height_minus_1=1087,.bit_depth=8};
+ current_dst=&dst[0].base.vb;frame.idx=0;assert(!avd_vp9_run(&ctx));
+ struct avd_vp9_bank *shown=p->b;
+ params.frame_width_minus_1=1899;params.frame_height_minus_1=1079;
+ current_dst=&dst[1].base.vb;frame.idx=1;assert(!avd_vp9_run(&ctx));
+ assert(p->b!=shown&&p->last.width==1900&&p->last.height==1080);
+ {bool prior_color=false;u32 *words=program.cpu;
+  for(size_t j=0;j<frame.prog_words;j++)if(words[j]==(shown->bufs.color.addr>>8))prior_color=true;
+  assert(!prior_color);}
+ avd_vp9_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);avd_vp9_done(&ctx,&src,&dst[1].base.vb,VB2_BUF_STATE_DONE);
+ /* A 1440x1088 reference of a 1920x1088 frame: vertical scale high, horizontal low. */
+ params.frame_width_minus_1=1919;params.frame_height_minus_1=1087;reference.vp9.width=1440;
+ current_dst=&dst[0].base.vb;frame.idx=0;assert(!avd_vp9_run(&ctx));
+ {bool scale=false;u32 *words=program.cpu;
+  for(size_t j=0;j<frame.prog_words;j++){assert(words[j]!=0x30004000);if(words[j]==0x40003000)scale=true;}
+  assert(scale);}
+ reference.vp9.width=1920;avd_vp9_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);
+ /* Both picture banks use the one current stream map at a stable size. */
+ unsigned int initial_seg = p->seg_cur;
+ struct avd_buf *old_seg = &p->seg_buf[initial_seg];
+ struct avd_buf *new_seg = &p->seg_buf[initial_seg ^ 1];
+ memset(old_seg->cpu, 0xa5, old_seg->size);
+ memset(new_seg->cpu, 0x5a, new_seg->size);
+
+ /* Frame A writes a map, clearing the outstanding reset. */
+ params.seg.flags = V4L2_VP9_SEGMENTATION_FLAG_ENABLED |
+                    V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP;
+ current_dst = &dst[0].base.vb;
+ frame.idx = 0;
+ assert(!avd_vp9_run(&ctx));
+ assert(p->b == &p->bank[0] && p->seg_cur == initial_seg && !p->seg_reset);
+ assert_seg_map(&frame, old_seg->addr);
+
+ /* A same-size frame on bank 1 reuses the map while bank 0 is still busy. */
+ params.seg.flags = V4L2_VP9_SEGMENTATION_FLAG_ENABLED;
+ current_dst = &dst[1].base.vb;
+ frame.idx = 1;
+ assert(!avd_vp9_run(&ctx));
+ assert(p->b == &p->bank[1] && p->bank[0].busy && p->seg_cur == initial_seg);
+ assert_seg_map(&frame, old_seg->addr);
+ avd_vp9_done(&ctx, &src, &dst[1].base.vb, VB2_BUF_STATE_DONE);
+
+ /* Changing size picks and clears the spare map without altering A's map. */
+ params.seg.flags = 0;
+ params.frame_width_minus_1 = 1899;
+ params.frame_height_minus_1 = 1079;
+ assert(!avd_vp9_run(&ctx));
+ assert(p->b == &p->bank[1] && p->bank[0].busy && p->seg_reset);
+ assert(p->seg_cur == (initial_seg ^ 1));
+ assert_seg_map(&frame, new_seg->addr);
+ for (size_t j = 0; j < old_seg->size; j++)
+  assert(((u8 *)old_seg->cpu)[j] == 0xa5);
+ for (size_t j = 0; j < new_seg->size; j++)
+  assert(!((u8 *)new_seg->cpu)[j]);
+ avd_vp9_done(&ctx, &src, &dst[0].base.vb, VB2_BUF_STATE_DONE);
+ avd_vp9_done(&ctx, &src, &dst[1].base.vb, VB2_BUF_STATE_DONE);
+
+ /* A frame that keeps the new map still carries the reset and leaves it owed. */
+ params.seg.flags = V4L2_VP9_SEGMENTATION_FLAG_ENABLED;
+ current_dst = &dst[0].base.vb;
+ struct avd_vp9_run keep = {.decode_params = &params};
+ keep.base.bufs.dst = current_dst;
+ assert(make_flags1(&ctx, &keep) & VP9_SEG_RESET(1));
+ frame.idx = 0;
+ assert(!avd_vp9_run(&ctx));
+ assert(p->b == &p->bank[0] && p->seg_cur == (initial_seg ^ 1) && p->seg_reset);
+ assert_seg_map(&frame, new_seg->addr);
+ avd_vp9_done(&ctx, &src, &dst[0].base.vb, VB2_BUF_STATE_DONE);
+
+ /* An update at the same size carries the last reset and clears the debt. */
+ params.seg.flags |= V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP;
+ current_dst = &dst[1].base.vb;
+ keep.base.bufs.dst = current_dst;
+ assert(make_flags1(&ctx, &keep) & VP9_SEG_RESET(1));
+ frame.idx = 1;
+ assert(!avd_vp9_run(&ctx));
+ assert(p->seg_cur == (initial_seg ^ 1) && !p->seg_reset);
+ assert_seg_map(&frame, new_seg->addr);
+ assert(!(make_flags1(&ctx, &keep) & VP9_SEG_RESET(1)));
+ avd_vp9_done(&ctx, &src, &dst[1].base.vb, VB2_BUF_STATE_DONE);
+ /* Kept feature data reaches the hardware only while segmentation is on. */
+ {struct v4l2_vp9_segmentation *seg = &p->b->cur.seg, saved = *seg;
+  seg->feature_enabled[0] = V4L2_VP9_SEGMENT_FEATURE_ENABLED(V4L2_VP9_SEG_LVL_ALT_Q);
+  seg->feature_data[0][V4L2_VP9_SEG_LVL_ALT_Q] = 50;
+  seg->flags = V4L2_VP9_SEGMENTATION_FLAG_ENABLED;
+  assert(seg_features(&ctx, NULL, 0) == (VP9_FEAT_LVL_ALT_Q_EN(1) | VP9_FEAT_LVL_ALT_Q(50)));
+  seg->flags = 0;
+  assert(!seg_features(&ctx, NULL, 0));
+  *seg = saved;}
+ params.seg.flags = 0;
+ /* The firmware transport still needs the format's size: smaller and larger frames are refused. */
+ params.frame_width_minus_1=959;params.frame_height_minus_1=539;
+ current_dst=&dst[0].base.vb;frame.idx=0;assert(avd_vp9_run(&ctx)==-EINVAL);
+ params.frame_width_minus_1=1983;params.frame_height_minus_1=1087;
+ current_dst=&dst[1].base.vb;frame.idx=1;assert(avd_vp9_run(&ctx)==-EINVAL);
+ /* The firmware transport keeps the 64-pixel floor. */
+ ctx.decoded_fmt.fmt.pix_mp.width=64;ctx.decoded_fmt.fmt.pix_mp.height=64;
+ ctx.decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline=64;
+ params=(struct v4l2_ctrl_vp9_frame){.flags=V4L2_VP9_FRAME_FLAG_KEY_FRAME|V4L2_VP9_FRAME_FLAG_SHOW_FRAME,
+  .frame_width_minus_1=31,.frame_height_minus_1=15,.bit_depth=8};
+ current_dst=&dst[0].base.vb;frame.idx=0;assert(avd_vp9_run(&ctx)==-EINVAL);
  avd_vp9_stop(&ctx);assert(!avd_vp9_ready(&ctx));
  /* Old firmware and the legacy transport allocate only one bank. */
  for(unsigned int mode=0;mode<2;mode++) {
   dev.queued=mode;vp_feature=false;assert(!avd_vp9_start(&ctx));p=ctx.priv;
   assert(p->nbanks==1&&ctx.max_frames==1);avd_vp9_stop(&ctx);
  }
+ /* On the legacy transport a frame below 64x64 decodes into a 64x64 CAPTURE buffer. */
+ dev.queued=false;vp_feature=false;assert(!avd_vp9_start(&ctx));p=ctx.priv;
+ current_dst=&dst[0].base.vb;frame.idx=0;assert(!avd_vp9_run(&ctx));
+ avd_vp9_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);
+ /* A frame larger than the CAPTURE format is still refused. */
+ params.frame_width_minus_1=1919;params.frame_height_minus_1=1087;
+ assert(avd_vp9_run(&ctx)==-EINVAL);
+ avd_vp9_stop(&ctx);
+ /* On the legacy transport a frame smaller than the capture format runs in it, a larger one is refused. */
+ ctx.decoded_fmt.fmt.pix_mp.width=1920;ctx.decoded_fmt.fmt.pix_mp.height=1088;
+ ctx.decoded_fmt.fmt.pix_mp.plane_fmt[0].bytesperline=1920;
+ dev.queued=false;vp_feature=false;assert(!avd_vp9_start(&ctx));p=ctx.priv;
+ params=(struct v4l2_ctrl_vp9_frame){.flags=V4L2_VP9_FRAME_FLAG_KEY_FRAME|V4L2_VP9_FRAME_FLAG_SHOW_FRAME,
+  .frame_width_minus_1=959,.frame_height_minus_1=539,.bit_depth=8};
+ current_dst=&dst[0].base.vb;frame.idx=0;assert(!avd_vp9_run(&ctx));
+ assert(dst[0].vp9.width==960&&dst[0].vp9.height==540);
+ avd_vp9_done(&ctx,&src,&dst[0].base.vb,VB2_BUF_STATE_DONE);
+ params.frame_width_minus_1=1983;params.frame_height_minus_1=1087;
+ current_dst=&dst[0].base.vb;frame.idx=0;assert(avd_vp9_run(&ctx)==-EINVAL);
+ avd_vp9_stop(&ctx);
  dev.queued=true;vp_feature=true;fail_alloc_after=13;allocating_ctx=&ctx;
  assert(avd_vp9_start(&ctx)==-ENOMEM);allocating_ctx=NULL;
  assert(!ctx.priv&&!avd_vp9_ready(&ctx)&&ctx.max_frames==1);

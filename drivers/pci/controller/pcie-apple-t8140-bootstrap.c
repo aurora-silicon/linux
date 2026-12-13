@@ -92,6 +92,20 @@ struct apple_t8140_bootstrap {
 	struct kexec_blocker kexec_blocker;
 	struct delayed_work admission_retry;
 	struct device *retry_host;
+	/* The host stops the radios for a sleep that takes this engine's power. */
+	bool sleep_armed;
+	bool power_lost;
+	/* The engine has answered once since boot; later bootstraps follow a lost power. */
+	bool answered;
+	/* After a real sleep: read the engine once the host's port is up again. */
+	bool power_check;
+	bool irq_held;
+	int (*radio_stop)(struct pci_dev *pdev);
+	struct module *radio_stop_owner;
+	void (*radio_recover)(void *data);
+	void *radio_recover_data;
+	/* Done once the host has the radios back after a sleep, or gave up. */
+	struct completion radio_ready;
 };
 
 /* A successful supplier probe owns its unpublished arena until full reset. */
@@ -167,11 +181,9 @@ static int apple_piodma_pm_notify(struct notifier_block *nb,
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
 		/*
-		 * The suspend core marks suspend-to-idle only after these
-		 * notifiers have run, so pm_suspend_no_platform() is still
-		 * false here for every suspend. apple_piodma_pm_prepare()
-		 * makes the same check once the target state is known, and
-		 * still vetoes everything but suspend-to-idle.
+		 * Nothing is vetoed here: apple_piodma_pm_prepare() makes
+		 * the check in the device prepare phase, which a suspend
+		 * through /dev/snapshot reaches too.
 		 */
 		return NOTIFY_DONE;
 	case PM_HIBERNATION_PREPARE:
@@ -192,6 +204,8 @@ static int apple_piodma_pm_prepare(struct device *dev)
 	if (!bootstrap || !apple_piodma_guarded(apple_piodma_state(bootstrap)))
 		return 0;
 	if (apple_piodma_sleep_allowed(apple_piodma_state(bootstrap), pm_suspend_no_platform()))
+		return 0;
+	if (READ_ONCE(bootstrap->sleep_armed))
 		return 0;
 	/*
 	 * A /dev/snapshot file may have sent its PREPARE notifier before this
@@ -372,6 +386,10 @@ static irqreturn_t apple_t8140_bootstrap_irq(int irq, void *data)
 	u32 fabric, status, tag, active;
 	int count;
 
+	/* After a real sleep its block can't answer until the host's port is back. */
+	if (READ_ONCE(bootstrap->irq_held))
+		return IRQ_NONE;
+
 	/* Acknowledge order follows the attributed prior controller contract. */
 	fabric = readl(bootstrap->fabric);
 	writel(fabric, bootstrap->fabric);
@@ -496,7 +514,7 @@ static int apple_t8140_bootstrap_submit(struct apple_t8140_bootstrap *bootstrap,
 	u64 comp = descriptor + PIODMA_COMPLETION_OFFSET;
 	unsigned long waited;
 	u32 fifo, command, tag = index + 1;
-	int i, ret;
+	int i, checks, ret;
 
 	ret = apple_t8140_bootstrap_check_slots(bootstrap);
 	if (ret || READ_ONCE(bootstrap->irq_fault))
@@ -551,12 +569,18 @@ static int apple_t8140_bootstrap_submit(struct apple_t8140_bootstrap *bootstrap,
 				 (fifo & PIODMA_FIFO_MASK) == 16, 10, 50000);
 	if (ret)
 		return ret;
-	for (i = 0; i < 10; i++) {
+	/*
+	 * The slots must hold still after the response. After a sleep, the same engine has
+	 * answered the same request before, and the slots are read again before every sleep.
+	 */
+	checks = bootstrap->answered ? 2 : 10;
+	for (i = 0; i < checks; i++) {
 		usleep_range(1000, 2000);
 		ret = apple_t8140_bootstrap_check_slots(bootstrap);
 		if (ret || READ_ONCE(bootstrap->irq_fault))
 			return ret ?: -EIO;
 	}
+	bootstrap->answered = true;
 	dev_dbg(bootstrap->dev,
 		"READ_VALIDATED request=%u word=%#x FIFO=%#x command=%#x; retained slots stable\n",
 		index, slot->result, fifo, command);
@@ -744,6 +768,75 @@ int apple_piodma_bootstrap_prime(struct device *supplier, struct pci_dev *root)
 }
 EXPORT_SYMBOL_GPL(apple_piodma_bootstrap_prime);
 
+void apple_piodma_bootstrap_set_sleep(struct device *supplier, bool armed)
+{
+	struct apple_t8140_bootstrap *bootstrap = dev_get_drvdata(supplier);
+
+	WRITE_ONCE(bootstrap->sleep_armed, armed);
+	/* A check still pending means the block never came back, and stays unread. */
+	if (armed)
+		bootstrap->power_lost = false;
+}
+
+/* The next bootstrap starts as the first did, on the same retained memory. */
+int apple_piodma_bootstrap_power_lost(struct device *supplier)
+{
+	struct apple_t8140_bootstrap *bootstrap = dev_get_drvdata(supplier);
+	void *arena = bootstrap->arena;
+	int i;
+
+	/*
+	 * Everything reading as it did before the first command is what shows the sleep took
+	 * the engine's pointers with it. Read only now: the block answers once the host's
+	 * port is set up, after resume_noirq.
+	 */
+	if (bootstrap->power_check) {
+		bootstrap->power_check = false;
+		bootstrap->power_lost = !apple_t8140_bootstrap_idle(bootstrap);
+		if (!bootstrap->power_lost)
+			dev_err(supplier, "engine kept state across sleep; radios stay down\n");
+		WRITE_ONCE(bootstrap->irq_held, false);
+	}
+	if (!bootstrap->power_lost || READ_ONCE(bootstrap->irq_fault))
+		return -EIO;
+	bootstrap->power_lost = false;
+
+	memset(arena, 0, PIODMA_ARENA_SIZE);
+	for (i = 0; i < PIODMA_REQUEST_COUNT; i++) {
+		void *slot = arena + i * PIODMA_SLOT_SIZE;
+
+		memset(slot + PIODMA_DATA_OFFSET, 0xa5, PAGE_SIZE);
+		*(__le32 *)(slot + PIODMA_DATA_OFFSET) = cpu_to_le32(U32_MAX);
+		memset(bootstrap->slots[i].packet, 0, sizeof(bootstrap->slots[i].packet));
+		memset(bootstrap->slots[i].completion, 0, sizeof(bootstrap->slots[i].completion));
+		bootstrap->slots[i].result = 0;
+		WRITE_ONCE(bootstrap->slots[i].matched_status, 0);
+		bootstrap->slots[i].submitted = false;
+		bootstrap->slots[i].observed = false;
+		reinit_completion(&bootstrap->slots[i].event);
+	}
+	dma_wmb();
+	WRITE_ONCE(bootstrap->active_tag, 0);
+	atomic_set(&bootstrap->irq_count, 0);
+
+	return apple_piodma_transition(bootstrap, PIODMA_POWER_LOST);
+}
+
+/* The host brings the radios back after its resume_noirq; until then, see the resume below. */
+void apple_piodma_bootstrap_radio_pending(struct device *supplier)
+{
+	struct apple_t8140_bootstrap *bootstrap = dev_get_drvdata(supplier);
+
+	reinit_completion(&bootstrap->radio_ready);
+}
+
+void apple_piodma_bootstrap_radio_done(struct device *supplier)
+{
+	struct apple_t8140_bootstrap *bootstrap = dev_get_drvdata(supplier);
+
+	complete_all(&bootstrap->radio_ready);
+}
+
 bool apple_piodma_bootstrap_retained(struct device *supplier)
 {
 	struct apple_t8140_bootstrap *bootstrap = dev_get_drvdata(supplier);
@@ -752,6 +845,55 @@ bool apple_piodma_bootstrap_retained(struct device *supplier)
 	return apple_piodma_retained(apple_piodma_state(bootstrap));
 }
 EXPORT_SYMBOL_GPL(apple_piodma_bootstrap_retained);
+
+/* The stop and the module it's in, set and read together. */
+static DEFINE_SPINLOCK(radio_stop_lock);
+
+int apple_piodma_bootstrap_radio_stop(struct device *supplier, struct pci_dev *pdev)
+{
+	struct apple_t8140_bootstrap *bootstrap = dev_get_drvdata(supplier);
+	int (*stop)(struct pci_dev *pdev);
+	struct module *owner;
+	bool held;
+	int ret;
+
+	/* Its module stays while it runs. One that is unloading: its remove stops the radio. */
+	spin_lock(&radio_stop_lock);
+	stop = bootstrap->radio_stop;
+	owner = bootstrap->radio_stop_owner;
+	held = !stop || try_module_get(owner);
+	spin_unlock(&radio_stop_lock);
+	if (!held)
+		return -EBUSY;
+	if (!stop)
+		return 0;
+
+	ret = stop(pdev);
+	module_put(owner);
+
+	return ret;
+}
+
+/* Protects radio_recover and radio_recover_data against concurrent teardown. */
+static DEFINE_SPINLOCK(radio_recover_lock);
+
+void apple_piodma_bootstrap_set_recover(struct device *supplier, void (*recover)(void *data),
+					void *data)
+{
+	struct apple_t8140_bootstrap *bootstrap;
+	unsigned long flags;
+
+	if (!supplier)
+		return;
+	bootstrap = dev_get_drvdata(supplier);
+	if (!bootstrap)
+		return;
+
+	spin_lock_irqsave(&radio_recover_lock, flags);
+	bootstrap->radio_recover = recover;
+	bootstrap->radio_recover_data = data;
+	spin_unlock_irqrestore(&radio_recover_lock, flags);
+}
 
 void apple_piodma_bootstrap_admitted(struct device *supplier)
 {
@@ -790,6 +932,36 @@ int apple_piodma_radio_check(struct pci_dev *pdev)
 }
 EXPORT_SYMBOL_GPL(apple_piodma_radio_check);
 
+void apple_piodma_radio_recover(void)
+{
+	/* Pairs with the release at registration. */
+	struct apple_t8140_bootstrap *bootstrap = smp_load_acquire(&active_bootstrap);
+	unsigned long flags;
+
+	if (!bootstrap)
+		return;
+
+	spin_lock_irqsave(&radio_recover_lock, flags);
+	if (bootstrap->radio_recover)
+		bootstrap->radio_recover(bootstrap->radio_recover_data);
+	spin_unlock_irqrestore(&radio_recover_lock, flags);
+}
+EXPORT_SYMBOL_GPL(apple_piodma_radio_recover);
+
+void __apple_piodma_radio_set_stop(int (*stop)(struct pci_dev *pdev), struct module *owner)
+{
+	/* Pairs with the release at registration. */
+	struct apple_t8140_bootstrap *bootstrap = smp_load_acquire(&active_bootstrap);
+
+	if (!bootstrap)
+		return;
+	spin_lock(&radio_stop_lock);
+	bootstrap->radio_stop = stop;
+	bootstrap->radio_stop_owner = owner;
+	spin_unlock(&radio_stop_lock);
+}
+EXPORT_SYMBOL_GPL(__apple_piodma_radio_set_stop);
+
 static int apple_t8140_bootstrap_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -807,6 +979,8 @@ static int apple_t8140_bootstrap_probe(struct platform_device *pdev)
 		"Neo radio admission or retained DMA ownership";
 	for (i = 0; i < PIODMA_REQUEST_COUNT; i++)
 		init_completion(&bootstrap->slots[i].event);
+	init_completion(&bootstrap->radio_ready);
+	complete_all(&bootstrap->radio_ready);
 	atomic_set(&bootstrap->irq_count, 0);
 	atomic_set(&bootstrap->state, PIODMA_IDLE);
 	ret = apple_t8140_bootstrap_iommu(bootstrap);
@@ -822,7 +996,8 @@ static int apple_t8140_bootstrap_probe(struct platform_device *pdev)
 	ret = apple_t8140_bootstrap_resources(pdev, bootstrap);
 	if (ret)
 		goto err_arena;
-	ret = devm_request_irq(dev, bootstrap->irq, apple_t8140_bootstrap_irq, 0,
+	/* The host's resume_noirq waits for one completion, with device interrupts still off. */
+	ret = devm_request_irq(dev, bootstrap->irq, apple_t8140_bootstrap_irq, IRQF_EARLY_RESUME,
 			       dev_name(dev), bootstrap);
 	if (ret)
 		goto err_arena;
@@ -831,6 +1006,8 @@ static int apple_t8140_bootstrap_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, bootstrap);
 	/* Pairs with radio_check's smp_load_acquire of this boot-lifetime owner. */
 	smp_store_release(&active_bootstrap, bootstrap);
+	/* Its resume waits for the radios, with nothing that doesn't depend on them. */
+	device_enable_async_suspend(dev);
 	dev_dbg(dev, "bootstrap supplier ready; no command submitted during probe\n");
 	return 0;
 
@@ -873,12 +1050,20 @@ static int apple_t8140_bootstrap_sleep_check(struct apple_t8140_bootstrap *boots
 static int apple_t8140_bootstrap_suspend_noirq(struct device *dev)
 {
 	struct apple_t8140_bootstrap *bootstrap = dev_get_drvdata(dev);
+	int ret;
 
 	if (!apple_piodma_retained(apple_piodma_state(bootstrap)))
 		return 0;
-	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE && !READ_ONCE(bootstrap->sleep_armed))
 		return -EOPNOTSUPP;
-	return apple_t8140_bootstrap_sleep_check(bootstrap);
+	/* Radios that failed to come back don't cost the machine a deep sleep. */
+	if (READ_ONCE(bootstrap->sleep_armed) &&
+	    (!apple_piodma_ready(apple_piodma_state(bootstrap)) || bootstrap->power_check))
+		return 0;
+	ret = apple_t8140_bootstrap_sleep_check(bootstrap);
+	if (!ret && READ_ONCE(bootstrap->sleep_armed))
+		WRITE_ONCE(bootstrap->irq_held, true);
+	return ret;
 }
 
 static int apple_t8140_bootstrap_resume_noirq(struct device *dev)
@@ -890,11 +1075,33 @@ static int apple_t8140_bootstrap_resume_noirq(struct device *dev)
 		return 0;
 	if (!apple_piodma_ready(apple_piodma_state(bootstrap)) || READ_ONCE(bootstrap->irq_fault))
 		return -EIO;
+	/*
+	 * Its block reads nothing until the host sets its port up again, so neither read it
+	 * nor take its interrupt until then: apple_piodma_bootstrap_power_lost() checks it.
+	 */
+	if (READ_ONCE(bootstrap->sleep_armed) && pm_resume_via_firmware()) {
+		bootstrap->power_check = true;
+		return 0;
+	}
+	WRITE_ONCE(bootstrap->irq_held, false);
 	/* Genpd may gate this island; restore configuration, never a command. */
 	ret = apple_t8140_bootstrap_initialize(bootstrap);
 	if (ret)
 		return ret;
 	return apple_t8140_bootstrap_sleep_check(bootstrap);
+}
+
+/*
+ * The host is this device's consumer and the radios are below the host, so none of them
+ * resumes before the host has the link and the functions back.
+ */
+static int apple_t8140_bootstrap_resume(struct device *dev)
+{
+	struct apple_t8140_bootstrap *bootstrap = dev_get_drvdata(dev);
+
+	if (!wait_for_completion_timeout(&bootstrap->radio_ready, HZ))
+		dev_warn(dev, "radios not back 1 s into the resume\n");
+	return 0;
 }
 
 static int apple_t8140_bootstrap_freeze(struct device *dev)
@@ -908,6 +1115,7 @@ static const struct dev_pm_ops apple_t8140_bootstrap_pm_ops = {
 	.prepare = apple_piodma_pm_prepare,
 	.suspend_noirq = apple_t8140_bootstrap_suspend_noirq,
 	.resume_noirq = apple_t8140_bootstrap_resume_noirq,
+	.resume = apple_t8140_bootstrap_resume,
 	.freeze = apple_t8140_bootstrap_freeze,
 	.poweroff = apple_t8140_bootstrap_freeze,
 };
@@ -931,3 +1139,69 @@ static struct platform_driver apple_t8140_bootstrap_driver = {
 builtin_platform_driver(apple_t8140_bootstrap_driver);
 MODULE_DESCRIPTION("Apple T8140 radio PCIe bootstrap");
 MODULE_LICENSE("GPL");
+
+#if IS_ENABLED(CONFIG_PCIE_APPLE_KUNIT_TEST)
+#include <kunit/test.h>
+
+struct apple_piodma_test_recover_ctx {
+	unsigned int calls;
+	void *last_data;
+};
+
+static void apple_piodma_test_recover_cb(void *data)
+{
+	struct apple_piodma_test_recover_ctx *ctx = data;
+
+	ctx->calls++;
+	ctx->last_data = data;
+}
+
+static void apple_piodma_test_restore_active(void *data)
+{
+	smp_store_release(&active_bootstrap, data);
+}
+
+static void apple_piodma_recover_callback_clear_test(struct kunit *test)
+{
+	struct apple_t8140_bootstrap *saved = smp_load_acquire(&active_bootstrap);
+	struct apple_t8140_bootstrap *fake;
+	struct device *supplier;
+	struct apple_piodma_test_recover_ctx ctx = {};
+
+	fake = kunit_kzalloc(test, sizeof(*fake), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake);
+	supplier = kunit_kzalloc(test, sizeof(*supplier), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, supplier);
+	dev_set_drvdata(supplier, fake);
+
+	smp_store_release(&active_bootstrap, fake);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_piodma_test_restore_active, saved),
+			0);
+
+	apple_piodma_bootstrap_set_recover(supplier, apple_piodma_test_recover_cb, &ctx);
+	apple_piodma_radio_recover();
+	KUNIT_EXPECT_EQ(test, ctx.calls, 1u);
+	KUNIT_EXPECT_PTR_EQ(test, ctx.last_data, &ctx);
+
+	apple_piodma_bootstrap_set_recover(supplier, NULL, NULL);
+	apple_piodma_radio_recover();
+	KUNIT_EXPECT_EQ(test, ctx.calls, 1u);
+
+	/* NULL supplier or cleared drvdata must be handled safely. */
+	apple_piodma_bootstrap_set_recover(NULL, NULL, NULL);
+	dev_set_drvdata(supplier, NULL);
+	apple_piodma_bootstrap_set_recover(supplier, NULL, NULL);
+}
+
+static struct kunit_case apple_piodma_recover_test_cases[] = {
+	KUNIT_CASE(apple_piodma_recover_callback_clear_test),
+	{}
+};
+
+static struct kunit_suite apple_piodma_recover_test_suite = {
+	.name = "apple-t8140-bootstrap-recover",
+	.test_cases = apple_piodma_recover_test_cases,
+};
+kunit_test_suite(apple_piodma_recover_test_suite);
+#endif

@@ -14,8 +14,8 @@ def body(source,marker):
 unpack_fixtures(OUT)
 mmu=(ROOT/'drivers/gpu/drm/asahi/mmu.rs').read_text()
 helpers='\n'.join(body(mmu,x) for x in ['const fn binding_wire_generation(', 'const fn application_ttb1('])
-r='''#![allow(dead_code)]\nconst TTBR_VALID:u64=1;const TTBR_ASID_SHIFT:usize=48;\n'''+helpers+'''
-fn main(){let expected=std::fs::read(std::env::args().nth(1).unwrap()).unwrap();let words:Vec<u64>=expected.chunks_exact(8).map(|b|u64::from_le_bytes(b.try_into().unwrap())).collect();let epochs=[0,1,254,255,256,257,u64::MAX];let mut i=0;for asid in 1usize..64{for epoch in epochs{let pa=0x804000000+asid as u64*0x4000;assert_eq!(pa|1|(asid as u64)<<48,words[i]);assert_eq!(binding_wire_generation(epoch)as u64,words[i+1]);assert_eq!(application_ttb1(pa,asid,false),words[i+2]);assert_eq!(application_ttb1(pa,asid,true),pa|1|(asid as u64)<<48);i+=3;}}assert_eq!(i,words.len());println!("441 M4 TTBAT/epoch C golden cases pass; all 63 application upper words zero; G15 shared upper words preserved");}
+r='''#![allow(dead_code)]\ntype PhysicalAddr=u64;const TTBR_VALID:u64=1;const TTBR_ASID_SHIFT:usize=48;\n'''+helpers+'''
+fn main(){let expected=std::fs::read(std::env::args().nth(1).unwrap()).unwrap();let words:Vec<u64>=expected.chunks_exact(8).map(|b|u64::from_le_bytes(b.try_into().unwrap())).collect();let epochs=[0,1,254,255,256,257,u64::MAX];let mut i=0;for asid in 1usize..64{for epoch in epochs{let pa=0x804000000+asid as u64*0x4000;assert_eq!(pa|1|(asid as u64)<<48,words[i]);assert_eq!(binding_wire_generation(epoch)as u64,words[i+1]);assert_eq!(application_ttb1(None,asid),words[i+2]);assert_eq!(application_ttb1(Some(pa),asid),pa|1|(asid as u64)<<48);i+=3;}}assert_eq!(i,words.len());println!("441 M4 TTBAT/epoch C golden cases pass; all 63 application upper words zero without an upper root and tagged with one");}
 '''
 
 # Exercise the actual root lookup and invalidation dispatch even after the bind
@@ -69,7 +69,7 @@ r=r.replace('fn main(){','fn main(){check_root_invalidation();',1)+extra
 subprocess.run(rustc()+['--edition','2021',str(OUT/'check-vm-words.rs'),'-o',str(OUT/'check-vm-words')],check=True)
 p=subprocess.run([str(OUT/'check-vm-words'),str(OUT/'vm-words.bin')],check=True,text=True,capture_output=True)
 assert 'new_adopted_with_user_upper(dev, geometry, &regions, false)' in uat
-assert 'application_ttb1(uat_inner.kernel_ttb1, idx, uat_inner.map_kernel_to_user)' in mmu
+assert 'application_ttb1(uat_inner.application_upper(), idx)' in mmu
 assert 'binding.generation = binding_wire_generation(incarnation)' in mmu
 print(p.stdout,end='');(OUT/'vm-words-tests.log').write_text(p.stdout)
 
@@ -81,7 +81,7 @@ lock_source = r'''
 use std::{cell::Cell, rc::Rc, ops::{Range,Deref}};use std::sync::atomic::{AtomicBool,Ordering};
 macro_rules! dev_err { ($($arg:tt)*) => {}; }
 type Result<T=()> = std::result::Result<T,u32>;
-const EOVERFLOW:u32=75;
+const EOVERFLOW:u32=75;const EBUSY:u32=16;
 #[derive(Clone,Copy)]struct Prot;
 struct KernelMappingInner{mapped_size:usize}
 mod mm {
@@ -95,16 +95,18 @@ struct Lease(Rc<Uat>);impl Drop for Lease{fn drop(&mut self){assert!(self.0.held
 impl Uat{
     fn lock_m4_upper(self:&Rc<Self>,upper:bool)->Result<Lease>{assert!(upper);assert!(!self.held.replace(true),"recursive shared-UAT lock");Ok(Lease(self.clone()))}
 }
-struct Table{uat:Rc<Uat>,rolled_back:Cell<bool>}
+struct Table{uat:Rc<Uat>,rolled_back:Cell<bool>,busy:bool}
 impl Table{
-    fn prepare_map(&mut self,_r:Range<u64>)->Result{assert!(!self.uat.held.get(),"allocation under PPL");Ok(())}
+    fn prepare_driver_map(&mut self,_r:Range<u64>)->Result{assert!(!self.uat.held.get(),"allocation under PPL");Ok(())}
     fn discard_partial_map(&mut self,_r:Range<u64>)->Result{assert!(self.uat.held.get(),"rollback outside PPL");self.rolled_back.set(true);Ok(())}
+    // Another mapping's live leaves in the range refuse the map before any store.
+    fn ensure_unmapped(&mut self,_r:Range<u64>)->Result{assert!(self.uat.held.get(),"live-leaf check outside PPL");if self.busy{Err(EBUSY)}else{Ok(())}}
 }
-struct Owner{uat_inner:Rc<Uat>,page_table:Table,is_kernel:bool,fail:bool,invalidations:Cell<u32>}
+struct Owner{uat_inner:Rc<Uat>,page_table:Table,is_kernel:bool,fail:bool,invalidations:Cell<u32>,stores:Cell<u32>}
 impl Owner{
     fn mapping_mutation(&mut self){}
     fn map_node_prepared(&mut self,_n:&mm::Node<(),KernelMappingInner>,_p:Prot)->Result{
-        assert!(self.uat_inner.held.get(),"live leaf stores outside PPL");if self.fail{Err(5)}else{Ok(())}
+        assert!(self.uat_inner.held.get(),"live leaf stores outside PPL");self.stores.set(self.stores.get()+1);if self.fail{Err(5)}else{Ok(())}
     }
     fn tlbi_contexts_naming_root(&self,_va:u64,_size:usize){assert!(!self.uat_inner.held.get(),"naming-root lookup recursively locks UatShared");self.invalidations.set(self.invalidations.get()+1);}
     fn finish_failed_map(&self,va:u64,size:usize){self.tlbi_contexts_naming_root(va,size);}
@@ -113,11 +115,19 @@ impl Owner{
 #[test]fn success_and_rollback_release_ppl_before_root_lookup(){
     for fail in [false,true]{
         let uat=Rc::new(Uat{held:Cell::new(false),m4_adopted:true,failed:AtomicBool::new(false)});
-        let mut owner=Owner{uat_inner:uat.clone(),page_table:Table{uat:uat.clone(),rolled_back:Cell::new(false)},is_kernel:true,fail,invalidations:Cell::new(0)};
+        let mut owner=Owner{uat_inner:uat.clone(),page_table:Table{uat:uat.clone(),rolled_back:Cell::new(false),busy:false},is_kernel:true,fail,invalidations:Cell::new(0),stores:Cell::new(0)};
         let node=mm::Node{start:0xfffffc2000000000,inner:KernelMappingInner{mapped_size:0x4000},marker:core::marker::PhantomData};
         assert_eq!(owner.map_node(&node,Prot),if fail{Err(5)}else{Ok(())});
         assert!(!uat.held.get());assert_eq!(owner.page_table.rolled_back.get(),fail);assert_eq!(owner.invalidations.get(),1);
     }
+}
+#[test]fn a_live_range_is_refused_before_any_store_and_releases_ppl(){
+    let uat=Rc::new(Uat{held:Cell::new(false),m4_adopted:true,failed:AtomicBool::new(false)});
+    let mut owner=Owner{uat_inner:uat.clone(),page_table:Table{uat:uat.clone(),rolled_back:Cell::new(false),busy:true},is_kernel:true,fail:false,invalidations:Cell::new(0),stores:Cell::new(0)};
+    let node=mm::Node{start:0xfffffc2000000000,inner:KernelMappingInner{mapped_size:0x4000},marker:core::marker::PhantomData};
+    assert_eq!(owner.map_node(&node,Prot),Err(EBUSY));
+    assert!(!uat.held.get());assert_eq!(owner.stores.get(),0);assert!(!owner.page_table.rolled_back.get());
+    assert_eq!(owner.invalidations.get(),0);assert!(!uat.failed.load(Ordering::Acquire));
 }
 '''.replace('__MAP_TRANSACTION__',map_transaction)
 lock_unit=OUT/'map-node-lock.rs';lock_unit.write_text(lock_source)

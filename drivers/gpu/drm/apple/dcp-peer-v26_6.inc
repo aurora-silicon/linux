@@ -14,6 +14,38 @@
  */
 
 static DEFINE_MUTEX(dcp_peer_lock);
+static DECLARE_WAIT_QUEUE_HEAD(dcp_peer_idle_wq);
+/*
+ * Held for read across dcp_peer_record_retired_v27() after dropping
+ * dcp_peer_lock so unbind/remove cannot devm-free the peer under it.
+ */
+static DECLARE_RWSEM(dcp_peer_retire_rwsem);
+static DECLARE_WAIT_QUEUE_HEAD(dcp_peer_stop_wq);
+
+static struct device *dcp_peer_idle_get_locked(struct apple_dcp *peer)
+{
+	lockdep_assert_held(&dcp_peer_lock);
+	peer->peer_idle_users++;
+	return get_device(peer->dev);
+}
+
+static void dcp_peer_idle_put_locked(struct apple_dcp *peer)
+{
+	lockdep_assert_held(&dcp_peer_lock);
+	if (!WARN_ON_ONCE(!peer->peer_idle_users) && !--peer->peer_idle_users)
+		wake_up_all(&dcp_peer_idle_wq);
+}
+
+static bool dcp_peer_idle_busy(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp_peer_lock);
+	return dcp->peer_idle_users > 0;
+}
+
+static void dcp_peer_idle_drain(struct apple_dcp *dcp)
+{
+	wait_event(dcp_peer_idle_wq, !dcp_peer_idle_busy(dcp));
+}
 
 /* ---- tiling state (D114/D115 callbacks) ---- */
 
@@ -138,6 +170,8 @@ static void dcp_peer_drop_locked(struct apple_dcp *owner, struct apple_dcp *peer
 	peer->peer_owner = NULL;
 	owner->peer_reserved = NULL;
 	owner->peer_active = false;
+	dcp_fabric_pmp_idle(owner);
+	dcp_fabric_pmp_idle(peer);
 	dev_info(owner->dev, "peer %s no longer reserved: it drives a display of its own\n",
 		 dev_name(peer->dev));
 }
@@ -156,6 +190,8 @@ void dcp_peer_release_26_6(struct apple_dcp *dcp)
 		peer->peer_owner = NULL;
 		dcp->peer_reserved = NULL;
 		dcp->peer_active = false;
+		dcp_fabric_pmp_idle(dcp);
+		dcp_fabric_pmp_idle(peer);
 	}
 }
 
@@ -170,19 +206,31 @@ static void dcp_peer_forget(struct apple_dcp *dcp)
 	guard(mutex)(&dcp_peer_lock);
 	dcp->peer_unbinding = true;
 	if (dcp->peer_reserved) {
-		dcp->peer_reserved->peer_owner = NULL;
-		memset(&dcp->peer_reserved->peer_tiling, 0,
-		       sizeof(dcp->peer_reserved->peer_tiling));
+		struct apple_dcp *peer = dcp->peer_reserved;
+
+		peer->peer_owner = NULL;
+		memset(&peer->peer_tiling, 0,
+		       sizeof(peer->peer_tiling));
 		dcp->peer_reserved = NULL;
 		memset(&dcp->peer_tiling, 0, sizeof(dcp->peer_tiling));
+		dcp_fabric_pmp_idle(peer);
 	}
 	if (dcp->peer_owner) {
-		memset(&dcp->peer_owner->peer_tiling, 0,
-		       sizeof(dcp->peer_owner->peer_tiling));
+		struct apple_dcp *owner = dcp->peer_owner;
+
+		memset(&owner->peer_tiling, 0,
+		       sizeof(owner->peer_tiling));
 		memset(&dcp->peer_tiling, 0, sizeof(dcp->peer_tiling));
-		dcp->peer_owner->peer_reserved = NULL;
+		owner->peer_reserved = NULL;
 		dcp->peer_owner = NULL;
+		dcp_fabric_pmp_idle(owner);
 	}
+}
+
+static void dcp_peer_retire_sync(void)
+{
+	down_write(&dcp_peer_retire_rwsem);
+	up_write(&dcp_peer_retire_rwsem);
 }
 
 /* ---- display IDs from D575 hotplug ---- */
@@ -253,8 +301,7 @@ int dcp_peer_hints_26_6(struct apple_dcp *dcp, struct dptx_port *port,
 		return -EINVAL;
 	memcpy(reply, data, sizeof(*r));
 	r->status = 0;
-	if (!of_device_is_compatible(dcp->dev->of_node, "apple,t6041-dcpext") ||
-	    port->unit || !dcp->crtc)
+	if (!dcp->hw.external_processor || port->unit || !dcp->crtc)
 		return 0;
 
 	width = get_unaligned_le32(r->hints + 0x38);
@@ -287,7 +334,8 @@ int dcp_peer_hints_26_6(struct apple_dcp *dcp, struct dptx_port *port,
 			u32 why;
 
 			if (!p || p == dcp ||
-			    !of_device_is_compatible(p->dev->of_node, "apple,t6041-dcpext"))
+			    p->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP ||
+			    !p->hw.external_processor)
 				continue;
 			why = dcp_peer_reject_26_6(dcp, p);
 			dev_dbg(dcp->dev, "peer candidate %s endpoint %u: reject %#x\n",

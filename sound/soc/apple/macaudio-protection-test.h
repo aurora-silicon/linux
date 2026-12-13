@@ -33,7 +33,9 @@ static int macaudio_test_vol_info(struct snd_kcontrol *kctl, struct snd_ctl_elem
 {
 	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
 	uinfo->count = 1;
-	uinfo->value.integer.max = macaudio_test_vol(kctl)->mc.max;
+	/* As snd_soc_info_volsw(): a limit is the top of the range */
+	uinfo->value.integer.max = macaudio_test_vol(kctl)->mc.platform_max ?:
+				   macaudio_test_vol(kctl)->mc.max;
 	return 0;
 }
 
@@ -98,7 +100,20 @@ struct macaudio_test_spk {
 	/* "Speaker Protection Crossover" */
 	struct snd_kcontrol *xover;
 	struct snd_ctl_file *owner;
+	/* The codec the speaker volumes belong to */
+	struct snd_soc_component component;
 };
+
+/* The card's control named @name */
+static struct snd_kcontrol_new macaudio_test_control(const char *name)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(macaudio_controls); i++)
+		if (macaudio_controls[i].name && !strcmp(macaudio_controls[i].name, name))
+			return macaudio_controls[i];
+	return (struct snd_kcontrol_new){};
+}
 
 static struct snd_kcontrol *macaudio_test_add_kctl(struct kunit *test, struct snd_card *card,
 						   const struct snd_kcontrol_new *tmpl,
@@ -118,7 +133,7 @@ static struct snd_kcontrol *macaudio_test_add_kctl(struct kunit *test, struct sn
 static void macaudio_test_spk_card(struct kunit *test, struct macaudio_test_spk *t,
 				   const struct macaudio_platform_cfg *cfg, long max)
 {
-	struct snd_kcontrol_new spk = macaudio_controls[ARRAY_SIZE(macaudio_controls) - 1];
+	struct snd_kcontrol_new spk = macaudio_test_control("Speaker Protection");
 	struct macaudio_snd_data *ma;
 	struct snd_card *card;
 	struct device *dev;
@@ -148,7 +163,15 @@ static void macaudio_test_spk_card(struct kunit *test, struct macaudio_test_spk 
 	ma->cfg = cfg;
 	ma->has_speakers = true;
 	mutex_init(&ma->spk_mutex);
+	mutex_init(&ma->volume_lock_mutex);
+	INIT_WORK(&ma->lock_update_work, macaudio_vlimit_update_work);
+	INIT_DELAYED_WORK(&ma->lock_timeout_work, macaudio_vlimit_timeout_work);
+	INIT_WORK(&ma->lock_fail_work, macaudio_lock_fail_work);
+	INIT_WORK(&ma->sw_gain_stop_work, macaudio_sw_gain_stop_work);
+	/* The lease is the interface, as after "Speaker Protection Interface" */
+	ma->spk_iface = MACAUDIO_SPK_IFACE_LEASE;
 	KUNIT_ASSERT_EQ(test, macaudio_spk_init(ma), 0);
+	t->component.card = &ma->card;
 
 	t->ma = ma;
 	t->spk = macaudio_test_add_kctl(test, card, &spk, &ma->card);
@@ -170,7 +193,7 @@ static void macaudio_test_spk_card(struct kunit *test, struct macaudio_test_spk 
 		if (cfg->amp == AMP_MAX98360A && i < MACAUDIO_TEST_NR_SPK)
 			tmpl.name = macaudio_test_sw_vol_names[i];
 		tmpl.private_value = (unsigned long)&vol->mc;
-		t->vols[i] = macaudio_test_add_kctl(test, card, &tmpl, NULL);
+		t->vols[i] = macaudio_test_add_kctl(test, card, &tmpl, &t->component);
 	}
 	t->xover = macaudio_test_add_kctl(test, card, &macaudio_spk_xover_control, &ma->card);
 
@@ -266,9 +289,8 @@ static void macaudio_spk_floor_from_binding(struct kunit *test)
 
 	/* Userspace can read the speaker volumes but never write them */
 	for (i = 0; i < MACAUDIO_TEST_NR_SPK; i++)
-		KUNIT_EXPECT_FALSE(test, t.vols[i]->vd[0].access & SNDRV_CTL_ELEM_ACCESS_WRITE);
-	KUNIT_EXPECT_TRUE(test, t.vols[MACAUDIO_TEST_NR_SPK]->vd[0].access &
-			  SNDRV_CTL_ELEM_ACCESS_WRITE);
+		KUNIT_EXPECT_EQ(test, t.vols[i]->write_check(t.vols[i], NULL), -EPERM);
+	KUNIT_EXPECT_NULL(test, t.vols[MACAUDIO_TEST_NR_SPK]->write_check);
 }
 
 static void macaudio_spk_grant_needs_owner_and_valid_lease(struct kunit *test)
@@ -703,7 +725,10 @@ static void macaudio_spk_regrant_waits_for_the_stop(struct kunit *test)
 	macaudio_test_expect_vols(test, &t, SN012776_0DB);
 }
 
-/* "Amp Gain Volume": held at the configured gain, readable, not writable */
+/*
+ * "Amp Gain Volume": limited at the configured gain, fixed at it while
+ * leased and not writable then, the amp's own under the volume lock.
+ */
 static void macaudio_spk_amp_gain_is_fixed(struct kunit *test)
 {
 	static const char *const names[] = {
@@ -715,6 +740,7 @@ static void macaudio_spk_amp_gain_is_fixed(struct kunit *test)
 	struct macaudio_test_spk t;
 	const int level = 15;
 	unsigned int i;
+	int ret;
 
 	macaudio_test_spk_card(test, &t, &macaudio_j316_cfg, SN012776_0DB);
 	for (i = 0; i < ARRAY_SIZE(names); i++) {
@@ -731,25 +757,35 @@ static void macaudio_spk_amp_gain_is_fixed(struct kunit *test)
 		KUNIT_ASSERT_NOT_NULL(test, vols[i]);
 		vols[i]->mc.max = 20;
 		tmpl.private_value = (unsigned long)&vols[i]->mc;
-		kctls[i] = macaudio_test_add_kctl(test, t.ma->card.snd_card, &tmpl, NULL);
+		kctls[i] = macaudio_test_add_kctl(test, t.ma->card.snd_card, &tmpl,
+						  &t.component);
 	}
 	/* Above the amp level (any level the ADT gives), and below it */
 	vols[0]->value = 20;
 	vols[1]->value = 5;
 
-	KUNIT_EXPECT_EQ(test, macaudio_set_fixed_volume(&t.ma->card, "* Amp Gain Volume",
-							level), 2);
+	KUNIT_EXPECT_EQ(test, snd_soc_limit_volume(&t.ma->card, "* Amp Gain Volume", level), 2);
+	KUNIT_EXPECT_EQ(test, vols[0]->value, (long)level);
+	KUNIT_EXPECT_EQ(test, vols[1]->value, 5L);
+	KUNIT_ASSERT_EQ(test, macaudio_spk_take_amp_gains(t.ma), 0);
+	KUNIT_EXPECT_EQ(test, t.ma->spk_nr_amp_gains, (unsigned int)ARRAY_SIZE(names));
+
+	mutex_lock(&t.ma->spk_mutex);
+	ret = macaudio_spk_fix_amp_gains(t.ma);
+	mutex_unlock(&t.ma->spk_mutex);
+	KUNIT_EXPECT_EQ(test, ret, 0);
 	for (i = 0; i < ARRAY_SIZE(names); i++) {
 		KUNIT_EXPECT_EQ(test, vols[i]->value, (long)level);
 		KUNIT_EXPECT_EQ(test, vols[i]->mc.platform_max, level);
-		KUNIT_EXPECT_TRUE(test, kctls[i]->vd[0].access & SNDRV_CTL_ELEM_ACCESS_READ);
-		KUNIT_EXPECT_FALSE(test, kctls[i]->vd[0].access & SNDRV_CTL_ELEM_ACCESS_WRITE);
+		KUNIT_EXPECT_EQ(test, kctls[i]->write_check(kctls[i], NULL), -EPERM);
 	}
 	/* The speaker volumes and the headphone volume are not amp gains */
-	KUNIT_EXPECT_TRUE(test, t.vols[MACAUDIO_TEST_NR_SPK]->vd[0].access &
-			  SNDRV_CTL_ELEM_ACCESS_WRITE);
-	KUNIT_EXPECT_EQ(test, macaudio_set_fixed_volume(&t.ma->card, "* Missing Volume", 15),
-			-EINVAL);
+	KUNIT_EXPECT_NULL(test, t.vols[MACAUDIO_TEST_NR_SPK]->write_check);
+
+	/* Under the volume lock they are the amp's again */
+	WRITE_ONCE(t.ma->spk_iface, MACAUDIO_SPK_IFACE_UNLOCK);
+	for (i = 0; i < ARRAY_SIZE(names); i++)
+		KUNIT_EXPECT_EQ(test, kctls[i]->write_check(kctls[i], NULL), 0);
 }
 
 struct macaudio_test_sleep {
@@ -993,6 +1029,56 @@ static void macaudio_spk_j700_does_not_ramp(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, macaudio_test_vol(t.vols[0])->hist[0], (long)MAX98360A_DB(-20));
 }
 
+/*
+ * A fixed ceiling: an unlock leaves the amps at the floor, the lease's grant
+ * runs them at the ceiling, the ramp starts below it.
+ */
+static void macaudio_spk_fixed_ceiling(struct kunit *test)
+{
+	struct macaudio_platform_cfg *cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+	const long ceiling = SN012776_DB(-15);
+	struct macaudio_test_vol *vol;
+	struct macaudio_test_spk t;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, cfg);
+	*cfg = macaudio_j316_cfg;
+	cfg->safe_vol = -15;
+	cfg->spk_fixed_ceiling = true;
+	macaudio_test_spk_card(test, &t, cfg, SN012776_0DB);
+
+	/* "Speaker Volume Unlock" lifts nothing: the limit stays at the floor */
+	mutex_lock(&t.ma->volume_lock_mutex);
+	WRITE_ONCE(t.ma->spk_iface, MACAUDIO_SPK_IFACE_UNLOCK);
+	macaudio_vlimit_unlock(t.ma, true);
+	WRITE_ONCE(t.ma->spk_iface, MACAUDIO_SPK_IFACE_LEASE);
+	mutex_unlock(&t.ma->volume_lock_mutex);
+	for (i = 0; i < MACAUDIO_TEST_NR_SPK; i++)
+		KUNIT_EXPECT_EQ(test, (long)macaudio_test_vol(t.vols[i])->mc.platform_max, 1L);
+
+	/* The limit the lease leaves on the volumes (macaudio_spk_enter_lease()) */
+	mutex_lock(&t.ma->volume_lock_mutex);
+	macaudio_vlimit_unlock(t.ma, true);
+	mutex_unlock(&t.ma->volume_lock_mutex);
+	for (i = 0; i < MACAUDIO_TEST_NR_SPK; i++)
+		KUNIT_EXPECT_EQ(test, (long)macaudio_test_vol(t.vols[i])->mc.platform_max,
+				ceiling);
+
+	macaudio_test_take(test, &t);
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, SPEAKER_LEASE_MAX_MS), 0);
+	KUNIT_EXPECT_EQ(test, macaudio_test_read(test, &t), 1L);
+	macaudio_test_expect_vols(test, &t, ceiling);
+
+	macaudio_test_record(&t);
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 0), 0);
+	for (i = 0; i < MACAUDIO_TEST_NR_SPK; i++) {
+		vol = macaudio_test_vol(t.vols[i]);
+		macaudio_test_expect_ramp(test, &t, i);
+		KUNIT_EXPECT_LT(test, vol->hist[0], ceiling);
+	}
+	macaudio_test_expect_vols(test, &t, 0);
+}
+
 struct macaudio_test_unlock {
 	struct snd_kcontrol *spk;
 	struct completion done;
@@ -1071,6 +1157,11 @@ struct macaudio_test_fe {
 	struct macaudio_link_props props[2];
 };
 
+static void macaudio_test_fe_unlist(void *fe)
+{
+	list_del(&((struct snd_soc_pcm_runtime *)fe)->list);
+}
+
 static void macaudio_test_fe_setup(struct kunit *test, struct macaudio_test_spk *t,
 				   struct macaudio_test_fe *f)
 {
@@ -1091,6 +1182,9 @@ static void macaudio_test_fe_setup(struct kunit *test, struct macaudio_test_spk 
 	f->dpcm.fe = f->fe;
 	f->dpcm.be = f->be;
 	list_add(&f->dpcm.list_be, &f->fe->dpcm[SNDRV_PCM_STREAM_PLAYBACK].be_clients);
+	/* On the card, as the speaker back-end's start looks for its front-end there */
+	list_add(&f->fe->list, &t->ma->card.rtd_list);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, macaudio_test_fe_unlist, f->fe), 0);
 	f->play.stream = SNDRV_PCM_STREAM_PLAYBACK;
 	f->play.private_data = f->fe;
 	f->cap.stream = SNDRV_PCM_STREAM_CAPTURE;
@@ -1141,6 +1235,57 @@ static void macaudio_spk_refused_starts_are_counted(struct kunit *test)
 	list_del_init(&f->dpcm.list_be);
 	KUNIT_EXPECT_EQ(test, macaudio_fe_trigger(&f->play, SNDRV_PCM_TRIGGER_START), 0);
 	KUNIT_EXPECT_EQ(test, atomic_read(&t.ma->spk_refused), 5);
+	t.ma->link_props = NULL;
+}
+
+/*
+ * A withdrawal between a front-end's admission and its back-end's start: the
+ * back-end follows the front-end's decision for that start (its DMA runs by
+ * then), and only for it.
+ */
+static void macaudio_spk_be_follows_its_fe_start(struct kunit *test)
+{
+	struct macaudio_test_fe *f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	struct macaudio_test_spk t;
+	int play = SNDRV_PCM_STREAM_PLAYBACK;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	macaudio_test_spk_card(test, &t, &macaudio_j316_cfg, SN012776_0DB);
+	macaudio_test_fe_setup(test, &t, f);
+	macaudio_test_take(test, &t);
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), 0);
+
+	/* The front-end admits its start, then the owner releases */
+	f->fe->dpcm[play].runtime_update = SND_SOC_DPCM_UPDATE_FE;
+	KUNIT_EXPECT_EQ(test, macaudio_fe_trigger(&f->play, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_EXPECT_EQ(test, f->props[0].spk_admitted_bes, BIT_ULL(1));
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 0), 0);
+	KUNIT_EXPECT_EQ(test, macaudio_be_trigger(&f->be_play, SNDRV_PCM_TRIGGER_START), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&t.ma->spk_refused), 0);
+
+	/* A back-end start outside that trigger (a route change) checks the grant */
+	f->fe->dpcm[play].runtime_update = SND_SOC_DPCM_UPDATE_BE;
+	KUNIT_EXPECT_EQ(test, macaudio_be_trigger(&f->be_play, SNDRV_PCM_TRIGGER_START), -EPERM);
+
+	/* The front-end's stop and its refused start admit nothing */
+	f->fe->dpcm[play].runtime_update = SND_SOC_DPCM_UPDATE_FE;
+	KUNIT_EXPECT_EQ(test, macaudio_fe_trigger(&f->play, SNDRV_PCM_TRIGGER_STOP), 0);
+	KUNIT_EXPECT_EQ(test, f->props[0].spk_admitted_bes, 0);
+	KUNIT_EXPECT_EQ(test, macaudio_be_trigger(&f->be_play, SNDRV_PCM_TRIGGER_START), -EPERM);
+	KUNIT_EXPECT_EQ(test, macaudio_fe_trigger(&f->play, SNDRV_PCM_TRIGGER_START), -EPERM);
+	KUNIT_EXPECT_EQ(test, macaudio_be_trigger(&f->be_play, SNDRV_PCM_TRIGGER_START), -EPERM);
+	KUNIT_EXPECT_EQ(test, atomic_read(&t.ma->spk_refused), 4);
+
+	/* Nor does a granted start the front-end fails for another reason */
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), 0);
+	WRITE_ONCE(t.ma->speaker_lock_failed, true);
+	KUNIT_EXPECT_EQ(test, macaudio_fe_trigger(&f->play, SNDRV_PCM_TRIGGER_START), -EIO);
+	KUNIT_EXPECT_EQ(test, f->props[0].spk_admitted_bes, 0);
+	WRITE_ONCE(t.ma->speaker_lock_failed, false);
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 0), 0);
+	KUNIT_EXPECT_EQ(test, macaudio_be_trigger(&f->be_play, SNDRV_PCM_TRIGGER_START), -EPERM);
+	KUNIT_EXPECT_EQ(test, atomic_read(&t.ma->spk_refused), 5);
+	f->fe->dpcm[play].runtime_update = SND_SOC_DPCM_UPDATE_NO;
 	t.ma->link_props = NULL;
 }
 
@@ -1234,24 +1379,73 @@ static void macaudio_route_is_protected(struct kunit *test)
 static void macaudio_route_fixed_while_granted(struct kunit *test)
 {
 	struct macaudio_test_spk t = {};
+	struct snd_ctl_file other = {};
 
 	macaudio_test_spk_card(test, &t, &macaudio_j316_cfg, SN012776_0DB);
-	KUNIT_EXPECT_EQ(test, macaudio_route_check(t.ma), 0);
+	KUNIT_EXPECT_EQ(test, macaudio_route_check(t.ma, &other), 0);
 	macaudio_test_take(test, &t);
-	/* Owned but not granted: the owner checks the route before it grants. */
-	KUNIT_EXPECT_EQ(test, macaudio_route_check(t.ma), 0);
+	/* Owned but not granted: the owner may re-route before it grants. */
+	KUNIT_EXPECT_EQ(test, macaudio_route_check(t.ma, t.owner), 0);
+	/* The re-route before the owner took the card refuses one grant */
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), -EBUSY);
 	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), 0);
-	KUNIT_EXPECT_EQ(test, macaudio_route_check(t.ma), -EBUSY);
+	KUNIT_EXPECT_EQ(test, macaudio_route_check(t.ma, t.owner), -EBUSY);
+	KUNIT_EXPECT_EQ(test, macaudio_route_check(t.ma, &other), -EBUSY);
 	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 0), 0);
-	KUNIT_EXPECT_EQ(test, macaudio_route_check(t.ma), 0);
+	KUNIT_EXPECT_EQ(test, macaudio_route_check(t.ma, t.owner), 0);
 	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), 0);
 	macaudio_spk_unlock(t.spk);
-	KUNIT_EXPECT_EQ(test, macaudio_route_check(t.ma), 0);
+	KUNIT_EXPECT_EQ(test, macaudio_route_check(t.ma, &other), 0);
+}
+
+/*
+ * The owner checks the route, then grants: another file's re-route in
+ * between must not reach the speakers under that grant.
+ */
+static void macaudio_route_moved_before_the_grant(struct kunit *test)
+{
+	struct macaudio_test_spk t = {};
+	struct snd_ctl_file other = {};
+
+	macaudio_test_spk_card(test, &t, &macaudio_j316_cfg, SN012776_0DB);
+	macaudio_test_take(test, &t);
+	KUNIT_EXPECT_EQ(test, macaudio_route_check(t.ma, &other), 0);
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), -EBUSY);
+	KUNIT_EXPECT_EQ(test, macaudio_test_read(test, &t), 0L);
+	macaudio_test_expect_vols(test, &t, 0);
+	/* Read again with nothing moved since: granted */
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), 0);
+	KUNIT_EXPECT_EQ(test, macaudio_test_read(test, &t), 1L);
+	macaudio_test_expect_vols(test, &t, SN012776_0DB);
+	/* A refused re-route under the grant moves nothing: renewals go on */
+	KUNIT_EXPECT_EQ(test, macaudio_route_check(t.ma, &other), -EBUSY);
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), 0);
+
+	/* A write without a file counts as another file's */
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 0), 0);
+	KUNIT_EXPECT_EQ(test, macaudio_route_check(t.ma, NULL), 0);
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), -EBUSY);
+	macaudio_test_expect_vols(test, &t, 0);
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), 0);
+
+	/* The owner's own re-route is its decision */
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 0), 0);
+	KUNIT_EXPECT_EQ(test, macaudio_route_check(t.ma, t.owner), 0);
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), 0);
+
+	/* A re-route while the card has no owner counts for the next one */
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 0), 0);
+	macaudio_spk_unlock(t.spk);
+	KUNIT_EXPECT_EQ(test, macaudio_route_check(t.ma, &other), 0);
+	macaudio_test_take(test, &t);
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), -EBUSY);
+	KUNIT_EXPECT_EQ(test, macaudio_test_write(test, &t, 30), 0);
 }
 
 static struct kunit_case macaudio_protection_cases[] = {
 	KUNIT_CASE(macaudio_route_is_protected),
 	KUNIT_CASE(macaudio_route_fixed_while_granted),
+	KUNIT_CASE(macaudio_route_moved_before_the_grant),
 	KUNIT_CASE(macaudio_sense_owned_writes),
 	KUNIT_CASE(macaudio_sense_controls_are_protected),
 	KUNIT_CASE(macaudio_spk_floor_from_binding),
@@ -1275,12 +1469,14 @@ static struct kunit_case macaudio_protection_cases[] = {
 	KUNIT_CASE(macaudio_spk_sleep_notifier_is_first),
 	KUNIT_CASE(macaudio_spk_sleep_skips_a_card_without_speakers),
 	KUNIT_CASE(macaudio_spk_refused_starts_are_counted),
+	KUNIT_CASE(macaudio_spk_be_follows_its_fe_start),
 	KUNIT_CASE(macaudio_spk_refusals_are_quiet),
 	KUNIT_CASE(macaudio_spk_ownership_controls_are_inactive),
 	KUNIT_CASE(macaudio_spk_withdrawal_ramps),
 	KUNIT_CASE(macaudio_spk_ramp_ends_with_the_lease),
 	KUNIT_CASE(macaudio_spk_hard_withdrawals_do_not_ramp),
 	KUNIT_CASE(macaudio_spk_j700_does_not_ramp),
+	KUNIT_CASE(macaudio_spk_fixed_ceiling),
 	KUNIT_CASE(macaudio_spk_floor_waits_for_the_resume),
 	KUNIT_CASE(macaudio_spk_grant_needs_d0),
 	{}

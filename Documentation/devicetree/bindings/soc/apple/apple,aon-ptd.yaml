@@ -23,11 +23,39 @@ select:
           - apple,t6041-aon-ptd
           - apple,t8132-aon-ptd
           - apple,t8140-aon-ptd
+          - apple,t8142-aon-ptd
+          - apple,t8152-aon-ptd
+          - apple,t6050-aon-ptd
   required:
     - compatible
 
 properties:
   compatible: true
+
+  apple,battery-record:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Directory row of the firmware battery telemetry record, for machines
+      whose firmware publishes one. Each record is a run of 16-byte slots,
+      readable at the same offset through the fourth (peek) register
+      aperture.
+    items:
+      - description: Record identifier.
+      - description: Record layout version.
+      - description: Index of the first 16-byte slot.
+      - description: Number of slots.
+
+  apple,power-budget-record:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Directory row for the package thermal power budget in the fourth
+      (peek) register aperture. The identifier cell preserves the byte
+      order of the four characters in the directory ("2PCR" for RCP2).
+    items:
+      - const: 0x32504352
+      - const: 1
+      - description: Index of the first 16-byte slot.
+      - const: 1
 
 allOf:
   - if:
@@ -59,6 +87,9 @@ allOf:
         '#interrupt-cells':
           const: 1
         interrupt-controller: true
+
+        apple,battery-record: true
+        apple,power-budget-record: true
 
       required:
         - compatible
@@ -109,17 +140,15 @@ allOf:
           else:
             properties:
               compatible:
-                oneOf:
-                  - items:
-                      - const: apple,t6041-aon-ptd
-                      - const: apple,aon-ptd
-                  - items:
-                      - const: apple,t8140-aon-ptd
-                      - const: apple,aon-ptd
-                  - items:
-                      - enum:
-                          - apple,t6031-aon-ptd
-                      - const: apple,aon-ptd
+                items:
+                  - enum:
+                      - apple,t6031-aon-ptd
+                      - apple,t6041-aon-ptd
+                      - apple,t8140-aon-ptd
+                      - apple,t8142-aon-ptd
+                      - apple,t8152-aon-ptd
+                      - apple,t6050-aon-ptd
+                  - const: apple,aon-ptd
 
               reg:
                 minItems: 4
@@ -138,6 +167,9 @@ allOf:
 
               '#address-cells':
                 const: 0
+
+              apple,battery-record: true
+              apple,power-budget-record: true
 
             required:
               - compatible

@@ -20,7 +20,7 @@ use super::{
     fw::{kick::*, queue::DataMaster},
     object::{Allocator, CpuMap, KernelObject},
 };
-use crate::{hw::t8140, mem, mmu};
+use crate::{mem, mmu};
 
 pub(super) const QID_COUNT: usize = QID_MAX as usize + 1;
 
@@ -56,7 +56,10 @@ const _: () = {
     assert!(queue_limit(0) == crate::mmu::MAX_EXECUTION_CONTEXTS);
     // Compute keeps this many channels even with every execution context open.
     assert!(QID_COUNT - FULL_RENDER_RESERVE >= 4);
-    assert!(crate::hw::t8140::queues::RENDER_PAIRS_PER_OWNER == 1);
+    // Future queue headroom caps at one pair per execution context; compute
+    // reservation still protects current pair demand (including live siblings
+    // and teardown-held released pairs) above that cap.
+    assert!(FULL_RENDER_RESERVE == 2 * crate::mmu::MAX_EXECUTION_CONTEXTS as usize + 2);
 };
 
 /// Stable physical-channel identity. The owner must not be reused within a
@@ -90,22 +93,38 @@ pub(crate) struct QueueIds {
     leased: usize,
     /// First QID the host may use ([`crate::g17::fw::Variant::qid_floor`]).
     floor: usize,
+    /// Floor at probe; restored by [`Self::reset_to_probe`].
+    probe_floor: usize,
 }
 
 impl QueueIds {
     pub(crate) fn new(floor: usize) -> impl Init<Self, Error> {
+        let probe_floor = floor;
         kernel::try_init!(Self {
             entries <- pin_init::init_array_from_fn(|_| None),
             initial_render: [None; 2],
             leased: 0,
             // The reserve must keep render capacity above the floor.
-            floor: if floor < FULL_RENDER_RESERVE { floor } else { return Err(EINVAL) },
+            floor: if probe_floor < FULL_RENDER_RESERVE { probe_floor } else { return Err(EINVAL) },
+            probe_floor,
         })
     }
 
     /// Keep the initial render reservations until another engine needs their
     /// capacity. No graph receives these tokens, so an unpublished reservation
     /// can be replaced without changing an installed physical channel.
+    /// Release every identity, then take the same bootstrap reservations as
+    /// [`QueueIds::new`] followed by [`Self::reserve_initial_render`].
+    pub(crate) fn reset_to_probe(&mut self) -> Result {
+        for slot in self.entries.iter_mut() {
+            *slot = None;
+        }
+        self.initial_render = [None; 2];
+        self.leased = 0;
+        self.floor = self.probe_floor;
+        self.reserve_initial_render()
+    }
+
     pub(crate) fn reserve_initial_render(&mut self) -> Result {
         if self.leased != 0 {
             return Err(EINVAL);
@@ -128,7 +147,7 @@ impl QueueIds {
         engine: DataMaster,
         preferred: Option<u8>,
     ) -> Result<Id> {
-        self.reserve_for(owner, engine, preferred, crate::mmu::MAX_EXECUTION_CONTEXTS as usize)
+        self.reserve_for(owner, engine, preferred, queue_limit(self.floor) as usize)
     }
 
     fn render_ids(&self) -> usize {
@@ -139,10 +158,18 @@ impl QueueIds {
             .count()
     }
 
+    /// Total dedicated render pairs the QID table can hold beside the
+    /// bootstrap reservations and installed compute channels.
+    pub(crate) fn render_pair_capacity(&self) -> usize {
+        (self.render_ids() + (QID_COUNT - self.floor - self.leased))
+            .saturating_sub(2)
+            / 2
+    }
+
     /// Whether `queues` open logical queues can each still install a dedicated
     /// render pair, beside the bootstrap reservations and installed compute.
     pub(crate) fn render_fits(&self, queues: usize) -> bool {
-        self.render_ids() + (QID_COUNT - self.floor - self.leased) >= 2 * queues + 2
+        self.render_pair_capacity() >= queues
     }
 
     /// Whether a render pair not yet built can still reserve both of its identities.
@@ -153,22 +180,38 @@ impl QueueIds {
     /// Whether a fresh compute identity fits beside the render reserve of
     /// `queues` open logical queues, without reserving it.
     pub(crate) fn compute_fits(&self, queues: usize) -> bool {
-        let initial = self.leased == QID_COUNT - self.floor
-            && self.initial_render.iter().flatten().any(|id| self.can_cancel_unpublished(*id));
-        self.compute_room(queues, usize::from(initial))
+        self.compute_fits_with_reclaim(queues, 0)
     }
 
-    fn compute_room(&self, queues: usize, replacement: usize) -> bool {
+    /// Whether a fresh compute identity fits once `reclaim_render_ids`
+    /// unpublished render identities are cancelled first.
+    pub(crate) fn compute_fits_with_reclaim(
+        &self,
+        queues: usize,
+        reclaim_render_ids: usize,
+    ) -> bool {
+        let initial = self.leased == QID_COUNT - self.floor
+            && self.initial_render.iter().flatten().any(|id| self.can_cancel_unpublished(*id));
+        self.compute_room(queues, usize::from(initial).max(reclaim_render_ids))
+    }
+
+    fn compute_room(&self, pairs: usize, replacement: usize) -> bool {
         // Existing render identities already satisfy this reservation. Counting
         // them twice can refuse compute even while physical QIDs remain free.
         // Replacing an initial reservation consumes one render identity.
         // Include that transition when protecting render's minimum, and
         // count the replacement as available compute capacity.
+        //
+        // Cap future queue headroom at `FULL_RENDER_RESERVE - self.floor`, but
+        // always protect every pair in current demand (`2 * pairs + 2`) so
+        // compute cannot strand an open queue when live siblings or
+        // teardown-held pairs push demand above `queue_limit(self.floor)`.
         let render = self.render_ids();
+        let current = 2 * pairs + 2;
+        let with_headroom = render_reserve(pairs).min(FULL_RENDER_RESERVE - self.floor);
+        let reserve = current.max(with_headroom);
         QID_COUNT - self.floor - self.leased + replacement
-            > render_reserve(queues)
-                .min(FULL_RENDER_RESERVE - self.floor)
-                .saturating_sub(render - replacement)
+            > reserve.saturating_sub(render.saturating_sub(replacement))
     }
 
     /// As [`Self::reserve`], with the compute reserve sized for `queues` open
@@ -272,6 +315,27 @@ impl QueueIds {
                 self.leased -= 1;
                 Ok(())
             }
+            _ => Err(EINVAL),
+        }
+    }
+
+    /// Frees a physical identity, published or not, so a cold firmware boot can
+    /// allocate the slot again for a new queue. Idempotent if the slot is already empty.
+    pub(crate) fn release(&mut self, id: Id) -> Result {
+        let index = usize::from(id.qid);
+        let slot = self.entries.get_mut(index).ok_or(EINVAL)?;
+        match slot {
+            Some(entry) if entry.id == id => {
+                *slot = None;
+                self.leased = self.leased.saturating_sub(1);
+                for token in &mut self.initial_render {
+                    if token.is_some_and(|token| token == id) {
+                        *token = None;
+                    }
+                }
+                Ok(())
+            }
+            None => Ok(()),
             _ => Err(EINVAL),
         }
     }
@@ -386,6 +450,46 @@ mod accounting_tests {
         assert_eq!(ids.leased, QID_COUNT);
         assert_eq!(ids.reserve(1002, DataMaster::Fragment, None), Err(EINVAL));
     }
+
+    #[test]
+    fn compute_reserve_protects_sibling_demand_above_context_limit() {
+        let mut ids = table();
+        ids.reserve_initial_render().unwrap();
+        let max = crate::mmu::MAX_EXECUTION_CONTEXTS as usize;
+        // 58 open queues + 1 live sibling = 59 pairs demand (above MAX_EXECUTION_CONTEXTS).
+        let demand = max + 1;
+        // Install 57 first pairs + 1 sibling = 58 pairs (116 render IDs) plus 2 bootstrap IDs.
+        let mut owner = 100u64;
+        for _ in 0..max {
+            let t = ids.reserve_for(owner, DataMaster::Tiling, None, demand).unwrap();
+            ids.publish(t).unwrap();
+            owner += 1;
+            let f = ids.reserve_for(owner, DataMaster::Fragment, None, demand).unwrap();
+            ids.publish(f).unwrap();
+            owner += 1;
+        }
+        // Compute takes all remaining QIDs except the 2 needed for the 58th queue's first pair.
+        let compute_budget = QID_COUNT - (2 * demand + 2);
+        for _ in 0..compute_budget {
+            let c = ids.reserve_for(owner, DataMaster::Compute, None, demand).unwrap();
+            ids.publish(c).unwrap();
+            owner += 1;
+        }
+        assert_eq!(ids.render_pair_capacity(), demand);
+        assert!(!ids.compute_fits(demand));
+        assert_eq!(
+            ids.reserve_for(owner, DataMaster::Compute, None, demand),
+            Err(ENOSPC)
+        );
+        // The last open queue can still install its first pair.
+        assert!(ids.render_pair_fits());
+        let t = ids.reserve_for(owner, DataMaster::Tiling, None, demand).unwrap();
+        let f = ids
+            .reserve_for(owner + 1, DataMaster::Fragment, None, demand)
+            .unwrap();
+        ids.publish(t).unwrap();
+        ids.publish(f).unwrap();
+    }
 }
 
 // Aliases drop before their backing. A compute queue is allocated low first;
@@ -398,22 +502,36 @@ enum Backing {
     Render(RenderRing),
 }
 
+/// A client VM's view of a kick ring. The host writes the entries through the kernel's mapping
+/// and the firmware reads them through its own; a client's GPU work only reads them, so its
+/// view is read-only: a client cannot rewrite an entry after the kernel built and checked it.
+const CLIENT_KICK_PROT: mmu::Prot = mmu::PROT_GPU_SHARED_RO;
+
 /// A render ring's pages and the shared lower reservation clients alias.
 struct RenderStorage {
     // The lower alias drops before its backing.
     low: mmu::KernelMapping,
     high: KernelObject,
+    /// The client VM the storage was created for, or last handed to.
+    vm: u64,
+    /// That VM's status, which tells when its client closed it.
+    status: Option<Arc<super::status::VmStatus>>,
+}
+
+impl RenderStorage {
+    /// The client closed the VM this storage was created for.
+    fn closed(&self) -> bool {
+        self.status.as_ref().is_some_and(|status| status.client_closed())
+    }
 }
 
 /// Render ring storage outlives its rings for the life of the device.
 ///
-/// A client VM keeps each render ring alias it installs until the VM closes,
-/// while an installed pair whose identities were never published can be
-/// reclaimed and its rings dropped. Freeing that storage would hand its shared
-/// lower address to another ring; a client still aliasing the old pages there
-/// that later receives the new ring could not alias it (`prepare_client_alias`
-/// fails with EFAULT). Retired storage is therefore kept and reused by later
-/// rings: an address keeps naming the same pages, so every alias stays valid.
+/// An installed pair whose identities were never published can be reclaimed
+/// and its rings dropped. Retired storage is kept and reused by later rings, so
+/// a ring's shared lower address keeps naming the same pages. A client's views
+/// of a ring belong to the render pair holding it (`Pair::client_kicks`),
+/// which drops them before the ring, so no VM has a view of retired storage.
 #[pin_data]
 pub(crate) struct RenderRings {
     #[pin]
@@ -442,12 +560,26 @@ impl RenderRings {
         )
     }
 
-    fn take(&self) -> Option<RenderStorage> {
+    /// Reusable storage created for `client`, else storage whose VM its client has closed,
+    /// which then belongs to `client`. Storage of another open VM is never handed out.
+    fn take(&self, client: &mmu::Vm) -> Option<RenderStorage> {
+        let vm = client.id();
         let mut stock = self.stock.lock();
-        let index = stock.retired.iter().rposition(|(reusable, _)| *reusable)?;
+        let reusable = |own: bool| {
+            stock.retired.iter().rposition(|(reusable, storage)| {
+                *reusable && if own { storage.vm == vm } else { storage.closed() }
+            })
+        };
+        let index = reusable(true).or_else(|| reusable(false))?;
         let last = stock.retired.len() - 1;
         stock.retired.swap(index, last);
-        stock.retired.pop().map(|(_, storage)| storage)
+        let (_, mut storage) = stock.retired.pop()?;
+        drop(stock);
+        if storage.vm != vm {
+            storage.vm = vm;
+            storage.status = client.status().cloned();
+        }
+        Some(storage)
     }
 
     /// Reserves the return of one more, just created storage.
@@ -467,6 +599,21 @@ impl RenderRings {
             core::mem::forget(rejected);
         }
     }
+
+    /// Local-only release after `retire_for_cold_boot`: drop every stocked
+    /// kick ring so its lower alias, range and backing are freed. The firmware
+    /// is already stopped, so no teardown command is sent. Written rings
+    /// otherwise stay mapped in the kernel-lower window for the life of the
+    /// device, and a new `Queue::render` hits EBUSY on the occupied alias.
+    pub(crate) fn release_for_cold_boot(&self) {
+        let mut stock = self.stock.lock();
+        let retired = core::mem::replace(&mut stock.retired, KVec::new());
+        stock.created = 0;
+        drop(stock);
+        // Firmware is already stopped: unmap + TLBI (via KernelMapping::drop)
+        // before the drm_mm node is freed.
+        drop(retired);
+    }
 }
 
 /// Storage lent to one render ring; returned to the stock when the ring drops.
@@ -485,8 +632,8 @@ impl Drop for RenderRing {
     }
 }
 
-/// An installed queue's permanent ring. Client aliases are held by the bound
-/// context graph and must be dropped before this object.
+/// An installed queue's permanent ring. A render ring's client views are held by its pair
+/// for its time in their VM and must be dropped before this object.
 pub(crate) struct Queue {
     backing: Backing,
     id: Id,
@@ -527,37 +674,51 @@ impl PreparedKick<'_> {
     }
 }
 
-impl Queue {
-    pub(crate) fn compute(alloc: &Allocator<'_>, id: Id) -> Result<Self> {
-        if id.engine != DataMaster::Compute {
-            return Err(EINVAL);
-        }
+/// Storage of a compute queue's kick ring, allocated before a QID is reserved for it.
+pub(crate) struct ComputeRing {
+    high: mmu::KernelMapping,
+    low: KernelObject,
+}
+
+impl ComputeRing {
+    pub(crate) fn new(alloc: &Allocator<'_>) -> Result<Self> {
         let low = alloc.lower(
             KICK_RING_SIZE,
             mmu::UAT_PGSZ as u64,
             mmu::PROT_GPU_SHARED_RW,
             CpuMap::WriteCombined,
         )?;
-        let mut range = alloc.uat.geometry().kernel_range();
-        range.start += t8140::dynamic::KERNEL_OFFSET;
+// The UAT reserves the boot graph and firmware register aperture.
         let high = low.alias_in(
             alloc.uat.kernel_vm(),
-            range,
+            alloc.uat.kernel_dynamic_range(),
             mmu::UAT_PGSZ as u64,
             mmu::PROT_FW_SHARED_RW,
         )?;
         fence(Ordering::SeqCst);
-        Ok(Self {
+        Ok(Self { high, low })
+    }
+
+    pub(crate) fn map_client(&self, vm: &mmu::Vm) -> Result<mmu::KernelMapping> {
+        self.low.map_alias(vm, self.low.gpu_va(), CLIENT_KICK_PROT)
+    }
+}
+
+impl Queue {
+    /// Binds `ring` to the QID of `id`: stores only.
+    pub(crate) fn compute(ring: ComputeRing, id: Id) -> Self {
+        let ComputeRing { high, low } = ring;
+        Self {
             backing: Backing::Compute { high, low },
             id,
             timestamp: KickTimestamp::FIRST,
             previous: None,
-        })
+        }
     }
 
-    /// Retired storage of a never-written ring is reused first. Its address
-    /// names the same pages in every client that aliases it, so an existing
-    /// alias in `client` is kept (None) and a missing one is created.
+    /// Retired storage of a never-written ring is reused first. The returned view of the ring
+    /// in `client` is new: views belong to the pair that holds the ring, which drops them before
+    /// the ring, so retired storage has none.
     pub(crate) fn render(
         alloc: &Allocator<'_>,
         id: Id,
@@ -567,7 +728,7 @@ impl Queue {
         if id.engine == DataMaster::Compute {
             return Err(EINVAL);
         }
-        if let Some(storage) = rings.take() {
+        if let Some(storage) = rings.take(client) {
             let mut ring = RenderRing {
                 storage: ManuallyDrop::new(storage),
                 rings: rings.clone(),
@@ -580,48 +741,55 @@ impl Queue {
             let alias =
                 ring.storage
                     .high
-                    .prepare_alias(client, address, mmu::PROT_GPU_SHARED_RW, true);
-            // On failure the storage returns to the stock and a fresh ring is built.
-            if let Ok(alias) = alias {
-                return Ok((
-                    Self {
-                        backing: Backing::Render(ring),
-                        id,
-                        timestamp: KickTimestamp::FIRST,
-                        previous: None,
-                    },
-                    alias,
-                ));
+                    .prepare_alias(client, address, CLIENT_KICK_PROT, false);
+            // On failure, or if `client` still had a view of the pages, the storage returns to
+            // the stock and a fresh ring is built.
+            match alias {
+                Ok(Some(alias)) => {
+                    return Ok((
+                        Self {
+                            backing: Backing::Render(ring),
+                            id,
+                            timestamp: KickTimestamp::FIRST,
+                            previous: None,
+                        },
+                        Some(alias),
+                    ));
+                }
+                Ok(None) | Err(_) => {}
             }
         }
+        let (vm, status) = (client.id(), client.status().cloned());
+        // The firmware's mapping sits in the upper half, which every execution context includes,
+        // so it is firmware-only, as a compute ring's is: the GPU reads the ring at its lower
+        // address.
         let high = alloc.kernel(
             KICK_RING_SIZE,
             mmu::UAT_PGSZ as u64,
-            mmu::PROT_GPU_FW_SHARED_RW,
+            mmu::PROT_FW_SHARED_RW,
             CpuMap::WriteCombined,
         )?;
-        let mut range = t8140::dynamic::LOWER;
+        let mut range = alloc.uat.kernel_lower_dynamic_range();
         let (low, client) = loop {
-            let low = high.alias_in(
+            let low = high.alias_in_highest(
                 alloc.uat.kernel_lower_vm(),
                 range.clone(),
                 mmu::UAT_PGSZ as u64,
                 mmu::PROT_GPU_SHARED_RW,
             )?;
-            let end = low
-                .iova()
-                .checked_add(KICK_RING_SIZE as u64)
-                .ok_or(EOVERFLOW)?;
-            match high.map_alias(client, low.iova(), mmu::PROT_GPU_SHARED_RW) {
+            let address = low.iova();
+            match high.map_alias(client, address, CLIENT_KICK_PROT) {
                 Ok(client) => break (low, client),
-                Err(error) if error == ENOSPC && end < range.end => {
+                Err(error) if error == ENOSPC && address > range.start => {
                     drop(low);
-                    range.start = end;
+                    range.end = address;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    return Err(error);
+                }
             }
         };
-        let storage = RenderStorage { low, high };
+        let storage = RenderStorage { low, high, vm, status };
         // Count the storage only once it exists. Without room to return it,
         // nothing has aliased it but `client`, which drops first.
         if let Err(error) = rings.admit() {
@@ -659,6 +827,32 @@ impl Queue {
             Backing::Render(ring) => ring.storage.high.gpu_va(),
         }
     }
+    /// The dependency words of the entry `timestamp` selects as the ring now holds them, for a
+    /// timeout report: the dependency control word, the dependencies and their two-bit types.
+    /// Host reads of shared memory only; a torn read is possible and nothing acts on it.
+    pub(crate) fn report_dependencies(
+        &self,
+        timestamp: KickTimestamp,
+    ) -> Result<(u64, [u64; KICK_DEPENDENCIES], u64)> {
+        let object = match &self.backing {
+            Backing::Compute { low, .. } => low,
+            Backing::Render(ring) => &ring.storage.high,
+        };
+        let entry = object
+            .pointer(timestamp.entry_offset(), size_of::<KickEntry>())?
+            .cast::<KickEntry>();
+        fence(Ordering::Acquire);
+        // SAFETY: `pointer` checked that the whole entry lies inside the live ring mapping; the
+        // unaligned reads copy plain words and create no reference to the shared memory.
+        Ok(unsafe {
+            (
+                core::ptr::addr_of!((*entry).dependency_control).read_unaligned(),
+                core::ptr::addr_of!((*entry).dependencies).read_unaligned(),
+                core::ptr::addr_of!((*entry).dependency_types).read_unaligned(),
+            )
+        })
+    }
+
     fn object(&mut self) -> &mut KernelObject {
         match &mut self.backing {
             Backing::Compute { low, .. } => low,
@@ -668,23 +862,58 @@ impl Queue {
     pub(crate) fn map_client(&mut self, vm: &mmu::Vm) -> Result<mmu::KernelMapping> {
         let address = self.low_va();
         self.object()
-            .map_alias(vm, address, mmu::PROT_GPU_SHARED_RW)
+            .map_alias(vm, address, CLIENT_KICK_PROT)
     }
 
-    /// Reuse a permanent client view only when every page names this ring.
+    /// Clears an idle compute ring before another VM is given a view of it, so the new owner
+    /// cannot read the entries the previous owner's commands left. The firmware has consumed
+    /// every entry; the host's position in the ring is kept.
+    pub(crate) fn clear_ring(&mut self) -> Result {
+        let Backing::Compute { low, .. } = &mut self.backing else {
+            return Err(EINVAL);
+        };
+        low.bytes_mut().fill(0);
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Clears an idle render ring before a context of another VM is given a view of it, so the
+    /// new owner cannot read the entries earlier owners' commands left. The firmware has
+    /// consumed every entry; the host's position in the ring is kept.
+    pub(crate) fn clear_render_ring(&mut self) -> Result {
+        let Backing::Render(ring) = &mut self.backing else {
+            return Err(EINVAL);
+        };
+        ring.storage.high.bytes_mut().fill(0);
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Reuse the pair's client view only when every page names this ring.
     pub(crate) fn prepare_client_alias(&self, vm: &mmu::Vm) -> Result<Option<mmu::KernelMapping>> {
         let object = match &self.backing {
             Backing::Compute { low, .. } => low,
             Backing::Render(ring) => &ring.storage.high,
         };
-        object.prepare_alias(vm, self.low_va(), mmu::PROT_GPU_SHARED_RW, true)
+        object.prepare_alias(vm, self.low_va(), CLIENT_KICK_PROT, false)
     }
 
     /// Both aliases are owned mappings of the same full ring. Publish their
     /// page-table updates to each live translation regime before installation.
+    ///
+    /// With published roots each alias reaches every context whose lower or
+    /// upper half names its VM's root: the low alias lives in the kernel lower
+    /// VM, the firmware alias in the kernel upper VM, whose root sits in the
+    /// upper half of every execution context. Under the handoff the first four
+    /// contexts are invalidated.
     pub(crate) fn prepare_compute_install(&self) -> Result {
-        if self.id.engine != DataMaster::Compute {
+        let Backing::Compute { high, low } = &self.backing else {
             return Err(EINVAL);
+        };
+        if high.tracks_contexts() {
+            low.publish_to_contexts()?;
+            high.publish_to_contexts();
+            return Ok(());
         }
         mem::sync();
         for asid in 0..4 {
@@ -710,10 +939,17 @@ impl Queue {
             _ => self.timestamp.prev(),
         })
     }
+    /// The parent's predecessor, while this queue remembers a previous kick: a G17D fragment
+    /// kick names it after its pipelined self-parent. Never on the first kick's synthetic
+    /// parent; recovery clears the history, and with it this.
+    pub(crate) fn ancestor(&self) -> Option<KickTimestamp> {
+        self.previous.map(KickTimestamp::prev)
+    }
     pub(crate) fn prepare_entry(&mut self, args: &KickArgs<'_>) -> Result<PreparedKick<'_>> {
         if args.qid != self.id.qid
             || args.timestamp != self.timestamp
             || args.parent != self.parent()
+            || args.ancestor.is_some_and(|ancestor| Some(ancestor) != self.ancestor())
         {
             return Err(EINVAL);
         }

@@ -131,11 +131,45 @@ impl StoreIo for shim::StoreFile {
     }
 }
 
+/// Where a [`Store`] reaches its backing file. Every operation opens it and
+/// closes it again before returning.
+pub(crate) trait StoreSource {
+    type Io: StoreIo;
+    fn open(&self) -> Result<Self::Io>;
+}
+
+/// A file that is already open is its own source, as the tests' in-memory
+/// files are.
+impl<T: StoreIo + Copy> StoreSource for T {
+    type Io = T;
+
+    fn open(&self) -> Result<T> {
+        Ok(*self)
+    }
+}
+
+/// The host-state file at [`STORE_PATH`].
+pub(crate) struct HostFile;
+
+impl StoreSource for HostFile {
+    type Io = shim::StoreFile;
+
+    fn open(&self) -> Result<shim::StoreFile> {
+        shim::StoreFile::open_host(STORE_PATH).map(|(file, _)| file)
+    }
+}
+
 // Not internally locked; the caller holds a mutex around all access.
-pub(crate) struct Store<F = shim::StoreFile> {
-    file: F,
+//
+// The store keeps its table in memory and holds no open file between
+// operations. The driver opens the file from the kernel, so no task owns it:
+// held open for writing, it would pin its file system until power-off, which
+// could then be neither unmounted nor remounted read-only.
+pub(crate) struct Store<S: StoreSource = HostFile> {
+    source: S,
     slots: [Slot; SLOT_COUNT],
     generation: u64,
+    needs_reload: bool,
 }
 
 fn le32(buf: &[u8], off: usize) -> u32 {
@@ -242,90 +276,114 @@ fn decode(sb: &[u8], slots: &mut [Slot; SLOT_COUNT]) -> Result<(), Damage> {
 impl Store {
     pub(crate) fn open() -> Result<Self> {
         let (file, created) = shim::StoreFile::open_host(STORE_PATH)?;
-        Self::from_file(file, created)
+        Self::load(HostFile, &file, created)
     }
 }
 
-impl<F: StoreIo> Store<F> {
-    fn from_file(file: F, created: bool) -> Result<Self> {
+impl<S: StoreSource> Store<S> {
+    #[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
+    fn from_file(source: S, created: bool) -> Result<Self> {
+        let file = source.open()?;
+        Self::load(source, &file, created)
+    }
+
+    /// Loads the store from `file`, the open backing file of `source`.
+    fn load(source: S, file: &S::Io, created: bool) -> Result<Self> {
         let mut store = Store {
-            file,
+            source,
             slots: [Slot::FREE; SLOT_COUNT],
             generation: 0,
+            needs_reload: false,
         };
 
         // New files and interrupted empty or all-zero creations hold no state.
         // Any other existing file may hold the only copy of the host state,
         // so one that does not validate is refused and left as it is.
-        let size = store.file.size()?;
+        let size = file.size()?;
         if created && size == 0 {
-            store.create()?;
-            pr_info!("created a new host-state store\n");
+            store.create(file)?;
+            pr_info_ratelimited!("created a new host-state store\n");
             return Ok(store);
         }
-        if size < STORE_SIZE as u64 {
-            return Err(store.refuse(Damage::Size));
-        }
 
+        store.load_table(file, size, true)?;
+        Ok(store)
+    }
+
+    fn load_table(&mut self, file: &S::Io, size: u64, allow_init: bool) -> Result {
         let mut sb = KVec::with_capacity(BLOCK_SIZE, GFP_KERNEL)?;
         sb.resize(BLOCK_SIZE, 0, GFP_KERNEL)?;
         let decoded = if size == STORE_SIZE as u64 {
-            store.file.read_exact(0, &mut sb)?;
-            decode(&sb, &mut store.slots)
+            file.read_exact(0, &mut sb)?;
+            decode(&sb, &mut self.slots)
         } else {
             Err(Damage::Size)
         };
         if let Err(damage) = decoded {
-            if matches!(damage, Damage::Size | Damage::Header) {
-                if let Some(what) = describe(&store.file, size) {
-                    pr_warn!(
+            if allow_init && matches!(damage, Damage::Size | Damage::Header) {
+                if let Some(what) = describe(file, size) {
+                    pr_warn_ratelimited!(
                         "host-state store file is {} and holds no state; initialising it\n",
                         what
                     );
-                    store.create()?;
-                    return Ok(store);
+                    return self.create(file);
                 }
             }
-            return Err(store.refuse(damage));
+            return Err(self.refuse(damage));
         }
 
         // Writes are copy-on-write, so an interrupted one is discarded, never
         // completed. Its intent names a free block and the next write replaces
         // it, so opening writes nothing.
-        store.generation = le64(&sb, SB_GENERATION);
-        Ok(store)
+        self.generation = le64(&sb, SB_GENERATION);
+        Ok(())
+    }
+
+    // A failed commit write may have published the whole table in its
+    // first atomic block. Reload before trusting any slot, retrying if
+    // the file is still unavailable. Recovery must never create a store.
+    fn refresh(&mut self) -> Result {
+        if self.needs_reload {
+            let file = self.source.open()?;
+            self.load_table(&file, file.size()?, false)?;
+            self.needs_reload = false;
+        }
+        Ok(())
     }
 
     /// Logs why the existing file is refused, and returns the error. Nothing
     /// is written to the file.
     fn refuse(&self, damage: Damage) -> Error {
-        pr_err!(
+        pr_err_ratelimited!(
             "host-state store failed validation ({:?}), refusing it\n",
             damage
         );
         EIO
     }
 
-    fn create(&mut self) -> Result<()> {
+    fn create(&mut self, file: &S::Io) -> Result<()> {
         self.slots = [Slot::FREE; SLOT_COUNT];
         self.generation = 1;
 
         let mut zero = KVec::with_capacity(BLOCK_SIZE, GFP_KERNEL)?;
         zero.resize(BLOCK_SIZE, 0, GFP_KERNEL)?;
         for b in 0..BLOCK_COUNT {
-            self.file.write_all((b * BLOCK_SIZE) as u64, &zero)?;
+            file.write_all((b * BLOCK_SIZE) as u64, &zero)?;
         }
 
-        self.commit()?;
-        Ok(())
+        self.write_superblock(file, Intent::None)?;
+        file.sync()
     }
 
-    fn commit(&mut self) -> Result<()> {
-        self.write_superblock(Intent::None)?;
-        self.file.sync()
+    fn encode_slot(sb: &mut [u8], idx: usize, slot: &Slot) {
+        let off = SB_SLOT_TABLE + idx * SLOT_ENTRY_SIZE;
+        sb[off] = u8::from(slot.used);
+        sb[off + 1] = slot.kind;
+        sb[off + 2..off + 18].copy_from_slice(&slot.uuid);
+        sb[off + 18..off + 22].copy_from_slice(&slot.len.to_le_bytes());
     }
 
-    fn write_superblock(&mut self, intent: Intent) -> Result<()> {
+    fn encode_superblock(&self, generation: u64, intent: Intent) -> Result<KVec<u8>> {
         let mut sb = KVec::with_capacity(BLOCK_SIZE, GFP_KERNEL)?;
         sb.resize(BLOCK_SIZE, 0, GFP_KERNEL)?;
 
@@ -333,7 +391,7 @@ impl<F: StoreIo> Store<F> {
         sb[SB_VERSION..SB_VERSION + 4].copy_from_slice(&VERSION.to_le_bytes());
         sb[SB_SLOT_COUNT..SB_SLOT_COUNT + 4].copy_from_slice(&(SLOT_COUNT as u32).to_le_bytes());
         sb[SB_BLOCK_SIZE..SB_BLOCK_SIZE + 4].copy_from_slice(&(BLOCK_SIZE as u32).to_le_bytes());
-        sb[SB_GENERATION..SB_GENERATION + 8].copy_from_slice(&self.generation.to_le_bytes());
+        sb[SB_GENERATION..SB_GENERATION + 8].copy_from_slice(&generation.to_le_bytes());
 
         let (ikind, islot, itype) = match intent {
             Intent::None => (INTENT_NONE, 0u16, 0u8),
@@ -344,14 +402,15 @@ impl<F: StoreIo> Store<F> {
         sb[SB_INTENT_TYPE] = itype;
 
         for (i, slot) in self.slots.iter().enumerate() {
-            let off = SB_SLOT_TABLE + i * SLOT_ENTRY_SIZE;
-            sb[off] = u8::from(slot.used);
-            sb[off + 1] = slot.kind;
-            sb[off + 2..off + 18].copy_from_slice(&slot.uuid);
-            sb[off + 18..off + 22].copy_from_slice(&slot.len.to_le_bytes());
+            Self::encode_slot(&mut sb, i, slot);
         }
 
-        self.file.write_all(0, &sb)
+        Ok(sb)
+    }
+
+    fn write_superblock(&self, file: &S::Io, intent: Intent) -> Result<()> {
+        let sb = self.encode_superblock(self.generation, intent)?;
+        file.write_all(0, &sb)
     }
 
     fn find(&self, key: &Key) -> Option<usize> {
@@ -364,8 +423,11 @@ impl<F: StoreIo> Store<F> {
 
     /// Admission check for the copy-on-write slot used by the next write.
     /// Even replacing an existing key needs a free slot until commit.
-    pub(crate) fn can_write(&self, key: &Key, len: usize) -> bool {
-        valid_kind(key.kind) && len <= MAX_VALUE && self.find_free().is_some()
+    pub(crate) fn can_write(&mut self, key: &Key, len: usize) -> bool {
+        valid_kind(key.kind)
+            && len <= MAX_VALUE
+            && self.refresh().is_ok()
+            && self.find_free().is_some()
     }
 
     fn block_offset(slot: usize) -> u64 {
@@ -376,6 +438,7 @@ impl<F: StoreIo> Store<F> {
         if !valid_kind(key.kind) {
             return Err(EINVAL);
         }
+        self.refresh()?;
         let Some(idx) = self.find(key) else {
             return Ok(None);
         };
@@ -383,7 +446,7 @@ impl<F: StoreIo> Store<F> {
         let mut value = KVec::with_capacity(len, GFP_KERNEL)?;
         value.resize(len, 0, GFP_KERNEL)?;
         if len > 0 {
-            self.file.read_exact(Self::block_offset(idx), &mut value)?;
+            self.source.open()?.read_exact(Self::block_offset(idx), &mut value)?;
         }
         Ok(Some(value))
     }
@@ -396,34 +459,52 @@ impl<F: StoreIo> Store<F> {
             return Err(ENOSPC);
         }
 
+        self.refresh()?;
         let old = self.find(key);
         let fresh = self.find_free().ok_or(ENOSPC)?;
+        let file = self.source.open()?;
 
         // 1. Record the intent, durably, before touching any data block.
-        self.write_superblock(Intent::Write {
-            slot: fresh as u16,
-            kind: key.kind,
-        })?;
-        self.file.sync()?;
+        self.write_superblock(
+            &file,
+            Intent::Write {
+                slot: fresh as u16,
+                kind: key.kind,
+            },
+        )?;
+        file.sync()?;
 
         // 2. Fill the new block and make it durable.
         if !value.is_empty() {
-            self.file.write_all(Self::block_offset(fresh), value)?;
+            file.write_all(Self::block_offset(fresh), value)?;
         }
-        self.file.sync()?;
+        file.sync()?;
 
         // 3. Switch the slot table, release the old block, clear the intent.
-        self.slots[fresh] = Slot {
+        let new_slot = Slot {
             used: true,
             kind: key.kind,
             uuid: key.uuid,
             len: value.len() as u32,
         };
+        let next_gen = self.generation.wrapping_add(1);
+        {
+            let mut sb = self.encode_superblock(next_gen, Intent::None)?;
+            Self::encode_slot(&mut sb, fresh, &new_slot);
+            if let Some(old) = old {
+                Self::encode_slot(&mut sb, old, &Slot::FREE);
+            }
+            if let Err(err) = file.write_all(0, &sb) {
+                self.needs_reload = true;
+                return Err(err);
+            }
+        }
+        self.slots[fresh] = new_slot;
         if let Some(old) = old {
             self.slots[old] = Slot::FREE;
         }
-        self.generation = self.generation.wrapping_add(1);
-        self.commit()
+        self.generation = next_gen;
+        file.sync()
     }
 }
 
@@ -470,6 +551,8 @@ mod tests {
         bytes: RefCell<VVec<u8>>,
         writes: Cell<usize>,
         cut: Cell<Option<(usize, usize)>>,
+        syncs: Cell<usize>,
+        fail_sync: Cell<Option<usize>>,
         dead: Cell<bool>,
     }
 
@@ -479,6 +562,8 @@ mod tests {
                 bytes: RefCell::new(VVec::new()),
                 writes: Cell::new(0),
                 cut: Cell::new(None),
+                syncs: Cell::new(0),
+                fail_sync: Cell::new(None),
                 dead: Cell::new(false),
             }
         }
@@ -496,8 +581,14 @@ mod tests {
             self.cut.set(Some((self.writes.get() + nth, keep)));
         }
 
+        /// Fails the `nth` sync from now with `EIO`.
+        fn fail_sync(&self, nth: usize) {
+            self.fail_sync.set(Some(self.syncs.get() + nth));
+        }
+
         fn restore_power(&self) {
             self.cut.set(None);
+            self.fail_sync.set(None);
             self.dead.set(false);
         }
 
@@ -556,10 +647,15 @@ mod tests {
 
         fn sync(&self) -> Result {
             if self.dead.get() {
-                Err(EIO)
-            } else {
-                Ok(())
+                return Err(EIO);
             }
+            let nth = self.syncs.get();
+            self.syncs.set(nth + 1);
+            if self.fail_sync.get() == Some(nth) {
+                self.dead.set(true);
+                return Err(EIO);
+            }
+            Ok(())
         }
     }
 
@@ -843,6 +939,132 @@ mod tests {
         store.write(&key, b"newer")?;
         assert_eq!(file.bytes.borrow()[SB_INTENT_KIND], INTENT_NONE);
         assert!(reopen(&file)?.read(&key)?.as_deref() == Some(&b"newer"[..]));
+        Ok(())
+    }
+
+    #[test]
+    fn live_store_keeps_old_state_after_commit_write_failure() -> Result {
+        let k1 = Key::root(0xf1);
+        let k2 = Key::root(0xf2);
+        let k3 = Key::root(0xf3);
+        let k4 = Key::root(0xf4);
+        let file = written(&[(k1, b"old")])?;
+        let mut store = reopen(&file)?;
+
+        // Replacing an existing key: Step-3 superblock write fails before
+        // publishing, so the live Store must keep the old slot table and
+        // generation rather than returning uncommitted data or freeing the
+        // live slot for a later write to overwrite.
+        let gen_before = store.generation;
+        file.cut(2, 0);
+        assert!(store.write(&k1, b"new").is_err());
+        file.restore_power();
+
+        assert_eq!(store.generation, gen_before);
+        assert!(store.read(&k1)?.as_deref() == Some(&b"old"[..]));
+
+        store.write(&k2, b"other")?;
+        assert!(store.read(&k1)?.as_deref() == Some(&b"old"[..]));
+        assert!(store.read(&k2)?.as_deref() == Some(&b"other"[..]));
+        assert!(reopen(&file)?.read(&k1)?.as_deref() == Some(&b"old"[..]));
+        assert!(reopen(&file)?.read(&k2)?.as_deref() == Some(&b"other"[..]));
+
+        // Inserting a new key: Step-3 superblock write fails before
+        // publishing, so the key must stay absent both live and after a later
+        // unrelated write.
+        let gen_before = store.generation;
+        file.cut(2, 0);
+        assert!(store.write(&k3, b"phantom").is_err());
+        file.restore_power();
+
+        assert_eq!(store.generation, gen_before);
+        assert!(store.read(&k3)?.is_none());
+
+        store.write(&k4, b"real")?;
+        assert!(store.read(&k3)?.is_none());
+        assert!(store.read(&k4)?.as_deref() == Some(&b"real"[..]));
+        assert!(reopen(&file)?.read(&k3)?.is_none());
+        assert!(reopen(&file)?.read(&k4)?.as_deref() == Some(&b"real"[..]));
+        Ok(())
+    }
+
+    #[test]
+    fn live_store_recovers_after_a_partial_commit_write() -> Result {
+        let key = Key::root(0xf1);
+        let other = Key::root(0xf2);
+        for replace in [false, true] {
+            let file = MemoryFile::new();
+            let mut store = Store::from_file(&file, true)?;
+            if replace {
+                store.write(&key, b"old")?;
+            }
+            let before = store.generation;
+
+            // The entire new table reached disk, but the padding did not.
+            file.cut(2, ATOMIC_WRITE);
+            assert!(store.write(&key, b"new").is_err());
+            file.restore_power();
+
+            // Exercise both a read and an unrelated allocation as first use.
+            if replace {
+                assert!(store.read(&key)?.as_deref() == Some(&b"new"[..]));
+                assert_eq!(store.generation, before + 1);
+            }
+            store.write(&other, b"other")?;
+            assert_eq!(store.generation, before + 2);
+            assert!(store.read(&key)?.as_deref() == Some(&b"new"[..]));
+            let mut reopened = reopen(&file)?;
+            assert_eq!(store.generation, reopened.generation);
+            assert!(reopened.read(&key)?.as_deref() == Some(&b"new"[..]));
+            assert!(reopened.read(&other)?.as_deref() == Some(&b"other"[..]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_reload_never_uses_or_reinitialises_the_store() -> Result {
+        let key = Key::root(0xf1);
+        let file = written(&[(key, b"old")])?;
+        let mut store = reopen(&file)?;
+        file.cut(2, ATOMIC_WRITE);
+        assert!(store.write(&key, b"new").is_err());
+        assert!(!store.can_write(&key, 1));
+        file.restore_power();
+
+        let writes = file.writes.get();
+        file.bytes.borrow_mut().truncate(0);
+        assert!(store.read(&key).is_err());
+        assert!(store.write(&key, b"x").is_err());
+        assert!(!store.can_write(&key, 1));
+        assert_eq!(file.writes.get(), writes);
+        Ok(())
+    }
+
+    #[test]
+    fn live_store_tracks_written_superblock_after_commit_sync_failure() -> Result {
+        let k1 = Key::root(0xf1);
+        let k2 = Key::root(0xf2);
+        let file = written(&[(k1, b"old")])?;
+        let mut store = reopen(&file)?;
+
+        // Step-3 superblock write succeeds into the file, then commit sync
+        // fails. The live Store must still propagate the error while keeping
+        // its table aligned with the written superblock so the next write does
+        // not reuse and overwrite the newly published slot.
+        file.fail_sync(2);
+        assert!(store.write(&k1, b"new").is_err());
+        file.restore_power();
+
+        assert!(store.read(&k1)?.as_deref() == Some(&b"new"[..]));
+        let reopened = reopen(&file)?;
+        assert_eq!(store.generation, reopened.generation);
+        assert!(reopen(&file)?.read(&k1)?.as_deref() == Some(&b"new"[..]));
+
+        store.write(&k2, b"other")?;
+        assert!(store.read(&k1)?.as_deref() == Some(&b"new"[..]));
+        assert!(store.read(&k2)?.as_deref() == Some(&b"other"[..]));
+        assert!(reopen(&file)?.read(&k1)?.as_deref() == Some(&b"new"[..]));
+        assert!(reopen(&file)?.read(&k2)?.as_deref() == Some(&b"other"[..]));
         Ok(())
     }
 

@@ -52,21 +52,82 @@ def tipd_pm_header(root):
     # Host integer types; a repeated identical typedef is valid C11.
     header = header.replace('#include <linux/types.h>',
         '#include <stdint.h>\ntypedef uint32_t u32;')
-    # Units that model probe, not DP status updates, leave cd321x_dp_send() unused.
+    # Units that model probe, not DP status updates, leave DP helpers unused.
     header = header.replace('static inline enum cd321x_dp_send cd321x_dp_send(',
         'static inline __attribute__((unused)) enum cd321x_dp_send cd321x_dp_send(')
-    # The host units need the status bit, not kernel USB declarations.
+    header = header.replace('static inline bool cd321x_dp_sid_coalesced_hpd_low(',
+        'static inline __attribute__((unused)) bool cd321x_dp_sid_coalesced_hpd_low(')
+    # The host units need the status bits, not kernel USB declarations.
     header = header.replace('#include <linux/usb/typec_dp.h>',
+        '#ifndef DP_STATUS_HPD_STATE\n#define DP_STATUS_HPD_STATE (1U << 7)\n#endif\n'
         '#ifndef DP_STATUS_IRQ_HPD\n#define DP_STATUS_IRQ_HPD (1U << 8)\n#endif')
     # Single line: probe-mux-pm-dispatch filters duplicate definitions per line.
     return header.replace('#include <linux/minmax.h>',
         '#define clamp(val, lo, hi) ({ __auto_type _v = (val); '
         '__typeof__(_v) _lo = (lo), _hi = (hi); _v < _lo ? _lo : _v > _hi ? _hi : _v; })')
 
+def classic_unit(unit):
+    # This suite exercises established profiles. Native26 has separate actual-body
+    # fixtures; model its optional branch and storage without changing assertions.
+    if 'dcp_is_ext26(' in unit and not re.search(r'^static [^\n]+ dcp_is_ext26\(', unit, re.M):
+        unit = '#define dcp_is_ext26(d) 0\n' + unit
+    # Native-only diagnostic/OPEN branches still need declarations when parsed.
+    for token, value in (('SYSTEM_ENDPOINT', '0x20'), ('DISP0_ENDPOINT', '0x23')):
+        if token in unit and not re.search(r'#define ' + token + r'\s', unit):
+            unit = '#define ' + token + ' ' + value + '\n' + unit
+    if 'dptx_native_controllers_ready(' in unit:
+        unit = '#define dptx_native_controllers_ready(d) 0\n' + unit
+    if 'dcp_is_retained_external(' in unit and not re.search(r'^(?:static )?bool dcp_is_retained_external\(', unit, re.M):
+        predicate = 'dcp_is_external_h17p(d)' if 'dcp_is_external_h17p(' in unit else '((d)->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL)'
+        unit = '#define dcp_is_retained_external(d) ' + predicate + '\n' + unit
+    if 'ext26_' in unit and 'struct apple_dcp {' in unit:
+        mock = block(unit, 'struct apple_dcp {')
+        fields = []
+        for name in ('ext26_pm_preparing', 'ext26_stopping', 'ext26_normal', 'ext26_blocked', 'external_stopped', 'crashed', 'ext26_services_open', 'ext26_client_open', 'ext26_edid_tried'):
+            if name not in mock:
+                fields.append('bool ' + name + ';')
+        if 'ext26_edid_generation' not in mock:
+            fields.append('u64 ext26_edid_generation;')
+        if 'ext26_aux' not in mock:
+            fields.append('struct apple_dcp_afkep *ext26_aux[3];')
+        if 'ext26_blank_work' not in mock:
+            fields.append('int ext26_blank_work;')
+        for name in ('systemep', 'ibootep', 'dptx_controller_ep', 'dptxep', 'dcpavservep'):
+            if 'dcp->' + name in unit and not re.search(r'\b' + name + r'\b', mock):
+                fields.append('struct apple_dcp_afkep *' + name + ';')
+        if 'dcp->rtk' in unit and not re.search(r'\brtk\b', mock):
+            fields.append('void *rtk;')
+        unit = unit.replace('struct apple_dcp {', 'struct apple_dcp {\n' + '\n'.join(fields), 1)
+        if 'struct apple_dcp_afkep *endpoints' in unit and 'struct apple_dcp_afkep {' not in unit:
+            unit = 'struct apple_dcp_afkep { void *wq; };\n' + unit
+        for name, expression in (('afk_host_idle', '1'), ('iomfb_ext26_retain_epoch', '0'),
+                ('apple_rtkit_flush_rx', '((void)0)'), ('flush_workqueue', '((void)0)'),
+                ('flush_work', '((void)0)'), ('queue_work', '((void)0)'),
+                ('dcp_modes_begin_attachment', '((void)0)')):
+            if name + '(' in unit and not re.search(r'^(?:static )?[^\n;]+\b' + name + r'\([^;]*\)\s*\{', unit, re.M):
+                unit = '#define ' + name + '(...) ' + expression + '\n' + unit
+    if 'struct apple_dcp_afkep *endpoints' in unit:
+        unit = '#ifndef ARRAY_SIZE\n#define ARRAY_SIZE(a) (sizeof(a)/sizeof(*(a)))\n#endif\n#ifndef IS_ERR_OR_NULL\n#define IS_ERR_OR_NULL(p) (!(p))\n#endif\n' + unit
+    if 'WRITE_ONCE(' in unit and '#define WRITE_ONCE' not in unit:
+        unit = '#define WRITE_ONCE(x,v) ((x)=(v))\n' + unit
+    if 'DPAVSERV_ENDPOINT' in unit and not re.search(r'#define DPAVSERV_ENDPOINT\s', unit):
+        unit = '#define DPAVSERV_ENDPOINT 0x28\n' + unit
+    if 'dcp_direct_crossbar_link(' in unit and not re.search(r'^(?:static )?[^\n;]+\bdcp_direct_crossbar_link\([^;]*\)\s*\{', unit, re.M):
+        unit = '#define dcp_direct_crossbar_link(d,on) 0\n' + unit
+    if 'ext26_prop_start(' in unit:
+        unit = '#define ext26_prop_start(d,n) 0\n' + unit
+    if 'dcp->chunks.received' in unit:
+        unit = unit.replace('void *data;\n        size_t length;', 'void *data;\n        size_t received; bool contiguous; size_t length;')
+    if 'ext26_command_bytes' in unit:
+        unit = unit.replace('struct apple_dcp_afkep {', 'struct apple_dcp_afkep { size_t ext26_command_bytes; unsigned ext26_command_count;', 1)
+        unit = '#ifndef ALIGN\n#define ALIGN(x,a) (((x)+(a)-1)&~((a)-1))\n#endif\n#ifndef SZ_16K\n#define SZ_16K 16384UL\n#endif\n#ifndef SZ_16M\n#define SZ_16M (16UL<<20)\n#endif\n' + unit
+    return unit
+
 def run_unit(name, unit, output, cases=((),), includes=(), extra=()):
     work = output / name
     work.mkdir(parents=True, exist_ok=True)
     source = work / 'host.c'
+    unit = classic_unit(unit)
     source.write_text(unit)
     command = shlex.split(os.environ.get('HOSTCC', 'clang')) + [
         '-std=gnu11', '-Wall', '-Werror', '-O1', '-g',
@@ -114,20 +175,48 @@ def atc_function(source, name):
 # The runtime PM wrappers of a PHY that powers down while idle (T8132 idle_power_off).
 # Fixture PHYs leave idle_rpm false, so the wrappers must not reach runtime PM; older
 # sources have none and atc_function() then yields ''.
-ATC_RPM = ('atcphy_rpm_get', 'atcphy_rpm_busy', 'atcphy_rpm_sync', 'atcphy_rpm_put')
+ATC_RPM = ('atcphy_rpm_get', 'atcphy_rpm_busy', 'atcphy_rpm_sync_locked', 'atcphy_rpm_sync', 'atcphy_rpm_put')
 
 
 def atc_cio_helpers(source):
-    """The PIPE backend of a mode, which T8132 CIO keeps on the dummy one.
+    """The PIPE backend of a mode, which T8132 CIO keeps on the dummy one,
+    whether a T8132 port is wired for DP alt mode, and the USB2 mode of a
+    device role without SuperSpeed device mode.
 
-    The mux and PIPE functions call these; older sources have neither: ''.
+    The mux and PIPE functions call these; older sources have none: ''.
     """
     result = ''
-    for name in ('atcphy_mode_is_cio', 'atcphy_pipe_state_for'):
+    for name in ('atcphy_mode_is_cio', 'atcphy_pipe_state_for',
+                 'atcphy_usb2_sig_host', 'atcphy_t8132_dp_on', 'atcphy_usb2_device_mode'):
         marker = re.search(r'^static [^;{}()]+\b' + name + r'\([^;{}]*\)\s*\{', source, re.M)
         if marker:
-            result += block(source, marker.start()) + '\n'
+            helper = block(source, marker.start())
+            if name == 'atcphy_usb2_sig_host':
+                helper = helper.replace('static u32',
+                                        'static __attribute__((unused)) u32', 1)
+            elif name == 'atcphy_usb2_device_mode':
+                # Only units with the mux mapping or the USB3 set_mode call it.
+                helper = helper.replace('static enum atcphy_mode',
+                                        'static __attribute__((unused)) enum atcphy_mode', 1)
+            result += helper + '\n'
+    # atcphy_usb3_set_mode() serves a no-SuperSpeed-device role on USB2 through
+    # atcphy_mux_switch(), which the source defines further down.
+    prototype = re.search(r'^static int atcphy_mux_switch\([^;{}]*\);', source, re.M)
+    if prototype:
+        result += prototype.group() + '\n'
     return result
+
+
+def atc_cfg_helpers(source):
+    """Where the power and reset block sits and which bit swaps the lanes, both of
+    which T8152 moves; the power-up, power-down and lane functions call these.
+
+    Marked unused, as a unit may extract only some of their callers. Older
+    sources have neither: ''.
+    """
+    return ''.join(atc_function(source, name).replace(
+                       'static inline ', 'static inline __attribute__((unused)) ', 1)
+                   for name in ('atcphy_cfg', 'atcphy_lane_swap'))
 
 
 def atc_restore_helpers(source):
@@ -139,6 +228,50 @@ def atc_restore_helpers(source):
     if 'atcphy_setup_pipehandler(' not in atc_function(source, 'atcphy_restore_after_pd_off'):
         return ''
     return atc_function(source, 'atcphy_setup_pipehandler')
+
+
+def atc_common_state_helpers(source):
+    """What atcphy_restore_after_pd_off() calls to drop the common block's DisplayPort and
+    tunnel state after a power-down. Older sources do that inline: ''.
+    """
+    if 'atcphy_forget_common_state(' not in atc_function(source, 'atcphy_restore_after_pd_off'):
+        return ''
+    return atc_function(source, 'atcphy_forget_common_state')
+
+
+def atc_mux_noop(source):
+    """The helpers atcphy_mux_set_locked() calls during a T8132 CIO sleep, to tell whether a
+    request leaves the lanes and the PIPE as they are. Older sources call none: ''.
+    """
+    if 'atcphy_mux_is_noop(' not in block(source, 'static int atcphy_mux_set_locked('):
+        return ''
+    return ''.join(atc_function(source, name) for name in ('atcphy_mux_in_mode', 'atcphy_mux_is_noop'))
+
+
+def atc_set_mode_prototypes(source):
+    """Prototype atcphy_usb3_set_mode() needs ahead of the mux.
+
+    It moves a T8132 device role to USB2 and restores SuperSpeed on a host swap
+    through atcphy_mux_switch(), which atc_mux_without_pm() emits with the mux,
+    after the role functions in some fixtures.
+
+    A fixed-hub host that starts with its PIPE handoff owed queues a retry, which
+    runs from a work item once the controller runs. The fixtures leave it out:
+    tools/asahi/atc-usb3-tests.py checks the queueing, the KUnit tests the work.
+    """
+    set_mode = block(source, 'static int atcphy_usb3_set_mode(')
+    result = ''
+    if 'atcphy_mux_switch(' in set_mode:
+        result += (
+            'static int atcphy_mux_check(const struct apple_atcphy *atcphy, enum atcphy_mode mode);\n'
+            'static int atcphy_mux_switch(struct apple_atcphy *atcphy, enum atcphy_mode target_mode);\n'
+        )
+    if 'atcphy_pipe_retry_queue(' in set_mode:
+        result += (
+            'static void atcphy_pipe_retry_queue(struct apple_atcphy *atcphy)\n'
+            '{\n\t(void)atcphy;\n}\n'
+        )
+    return result
 
 
 def atc_mux_without_pm(source):
@@ -160,6 +293,7 @@ static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *sta
     # and tells whether a SuperSpeed port that the USB side took down may come up.
     helpers = ''.join(atc_function(source, name) for name in
                       ('atcphy_usb3_port_ready', 'atcphy_mux_check', 'atcphy_mux_park'))
+    helpers += atc_mux_noop(source)
     return mapping + '\n' + helpers + block(source, 'static int atcphy_mux_switch(') + '\n' + locked + r'''
 static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
 {

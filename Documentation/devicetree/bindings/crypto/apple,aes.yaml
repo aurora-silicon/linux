@@ -26,11 +26,14 @@ select:
           - apple,t6031-aes
           - apple,t6032-aes
           - apple,t6041-aes
+          - apple,t6050-aes
           - apple,t8103-aes
           - apple,t8112-aes
           - apple,t8122-aes
           - apple,t8132-aes
           - apple,t8140-aes
+          - apple,t8142-aes
+          - apple,t8152-aes
   required:
     - compatible
 
@@ -121,10 +124,13 @@ allOf:
                       - apple,t6030-aes
                       - apple,t6031-aes
                       - apple,t6041-aes
+                      - apple,t6050-aes
                       - apple,t8103-aes
                       - apple,t8112-aes
                       - apple,t8122-aes
                       - apple,t8140-aes
+                      - apple,t8142-aes
+                      - apple,t8152-aes
                   - const: apple,aes
 
               reg:

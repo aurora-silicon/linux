@@ -41,8 +41,25 @@ struct ane_transport_test {
 	int refused_error;
 	int alloc_error;
 	int alloc_bad;
+	void *alloc_scratch;
+	size_t alloc_scratch_size;
 	bool post_next_unnotified;
 };
+
+static void ane_test_kvfree(void *ptr)
+{
+	kvfree(ptr);
+}
+
+static void ane_test_use_scratch(struct ane_transport_test *f, size_t size)
+{
+	void *p = kvzalloc(size, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(f->test, p);
+	KUNIT_ASSERT_EQ(f->test, kunit_add_action_or_reset(f->test, ane_test_kvfree, p), 0);
+	f->alloc_scratch = p;
+	f->alloc_scratch_size = size;
+}
 
 static void ane_test_access(struct ane_transport_test *f, char kind, const void *p, u64 value)
 {
@@ -130,7 +147,8 @@ static int ane_test_alloc(void *ctx, size_t size, u32 tag, struct ane_fw_surface
 	if (f->alloc_error)
 		return f->alloc_error;
 	*s = (struct ane_fw_surface) {
-		.cpu = kunit_kzalloc(f->test, size, GFP_KERNEL),
+		.cpu = (f->alloc_scratch && size <= f->alloc_scratch_size) ?
+		       f->alloc_scratch : kunit_kzalloc(f->test, size, GFP_KERNEL),
 		.dva = f->next_dva,
 		.size = size,
 	};
@@ -182,6 +200,44 @@ static const struct ane_fw_transport_ops ane_test_ops = {
 	.relax = ane_test_relax,
 	.alloc = ane_test_alloc,
 	.refused = ane_test_refused,
+};
+
+/* The ISP peer: surface id 0x3c maps at TEST_PEER_DVA; one unmap is known. */
+#define TEST_PEER_DVA 0x7000000000ULL
+
+static int ane_test_peer_map(void *ctx, u32 id, u64 *dva, u64 *size)
+{
+	struct ane_transport_test *f = ctx;
+
+	f->allocs++;
+	if (id != 0x3c)
+		return -ENOENT;
+	*dva = TEST_PEER_DVA;
+	*size = SZ_64K;
+	return 0;
+}
+
+static int ane_test_peer_unmap(void *ctx, u64 dva)
+{
+	struct ane_transport_test *f = ctx;
+
+	f->refused[2] = dva;
+	return dva == TEST_PEER_DVA ? 0 : -ENOENT;
+}
+
+static const struct ane_fw_transport_ops ane_test_peer_ops = {
+	.load64 = ane_test_load,
+	.store64 = ane_test_store,
+	.read_barrier = ane_test_rmb,
+	.write_barrier = ane_test_wmb,
+	.read32 = ane_test_read32,
+	.write32 = ane_test_write32,
+	.now_ns = ane_test_now,
+	.relax = ane_test_relax,
+	.alloc = ane_test_alloc,
+	.refused = ane_test_refused,
+	.peer_map = ane_test_peer_map,
+	.peer_unmap = ane_test_peer_unmap,
 };
 
 static void ane_test_table(struct ane_transport_test *f)
@@ -737,6 +793,64 @@ static void ane_transport_shared_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->t.shared_count, 2U);
 }
 
+/*
+ * The ISP peer's surfaces: a map request (zero DVA and size, the surface ID
+ * in word 2) is answered DVA|1, size, ID; an unmap of that DVA with 1, 0, 0;
+ * an unmap of another DVA is an ordinary FREE.
+ */
+static void ane_transport_peer_test(struct kunit *test)
+{
+	struct ane_transport_test *f = test->priv;
+	u8 *slot;
+
+	f->t.ops = &ane_test_peer_ops;
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_arm(&f->t), 0);
+	ane_test_shared_request(f, 0, 0, 0x3c);
+	slot = ane_test_slot(f, ANE_FW_SHAREDMALLOC);
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_shared(&f->t), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(slot), TEST_PEER_DVA | 1);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(slot + 8), (u64)SZ_64K);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(slot + 16), 0x3cULL);
+	KUNIT_EXPECT_EQ(test, f->last_value, (u32)BIT(5));
+	/* A peer surface is not shared memory: nothing counted against the quota. */
+	KUNIT_EXPECT_EQ(test, f->t.shared_count, 0U);
+
+	ane_test_shared_request(f, TEST_PEER_DVA, 0, 0);
+	slot = ane_test_slot(f, ANE_FW_SHAREDMALLOC);
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_shared(&f->t), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(slot), 1ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(slot + 8), 0ULL);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(slot + 16), 0ULL);
+	KUNIT_EXPECT_EQ(test, f->refusals, 0U);
+
+	/* An unknown surface ID cannot be answered: the transport fails. */
+	ane_test_shared_request(f, 0, 0, 0x3d);
+	KUNIT_EXPECT_EQ(test, ane_fw_transport_shared(&f->t), -ENOENT);
+	KUNIT_EXPECT_EQ(test, f->refusals, 1U);
+	KUNIT_EXPECT_EQ(test, f->refused[2], 0x3dULL);
+}
+
+/* An unmap the peer does not know is an ordinary FREE. */
+static void ane_transport_peer_free_test(struct kunit *test)
+{
+	struct ane_transport_test *f = test->priv;
+	u8 *slot;
+	u64 dva;
+
+	f->t.ops = &ane_test_peer_ops;
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_arm(&f->t), 0);
+	ane_test_shared_request(f, 0, SZ_2M, ANE_FW_SHARED_EXPP);
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_shared(&f->t), 0);
+	dva = f->t.shared[0].dva;
+	f->t.allow_free = true;
+	ane_test_shared_request(f, dva, 0, 0);
+	slot = ane_test_slot(f, ANE_FW_SHAREDMALLOC);
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_shared(&f->t), 0);
+	KUNIT_EXPECT_EQ(test, f->refused[2], dva);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(slot), dva | 1);
+	KUNIT_EXPECT_TRUE(test, f->t.shared_retired[0]);
+}
+
 /* The body of a fresh zero-header request is not its publication boundary. */
 static void ane_transport_shared_notification_test(struct kunit *test)
 {
@@ -911,17 +1025,19 @@ static void ane_transport_shared_count_test(struct kunit *test)
 static void ane_transport_shared_total_test(struct kunit *test)
 {
 	struct ane_transport_test *f = test->priv;
+	const unsigned int count = ANE_FW_SHARED_TOTAL / SZ_2M;
 	unsigned int i;
 
+	ane_test_use_scratch(f, SZ_2M);
 	KUNIT_ASSERT_EQ(test, ane_fw_transport_arm(&f->t), 0);
-	for (i = 0; i < 12; i++) {
-		ane_test_shared_request(f, 0, SZ_1M, 0);
+	for (i = 0; i < count; i++) {
+		ane_test_shared_request(f, 0, SZ_2M, ANE_FW_SHARED_EXPP);
 		KUNIT_ASSERT_EQ(test, ane_fw_transport_shared(&f->t), 0);
 	}
 	KUNIT_EXPECT_EQ(test, f->t.shared_bytes, (size_t)ANE_FW_SHARED_TOTAL);
 	ane_test_shared_request(f, 0, 1, 0);
 	KUNIT_EXPECT_EQ(test, ane_fw_transport_shared(&f->t), -ENOSPC);
-	KUNIT_EXPECT_EQ(test, f->allocs, 12U);
+	KUNIT_EXPECT_EQ(test, f->allocs, count);
 }
 
 static void ane_transport_shared_report_test(struct kunit *test)
@@ -1177,6 +1293,7 @@ static void ane_transport_pool_no_free_test(struct kunit *test)
 	struct ane_transport_test *f = test->priv;
 	unsigned int i;
 
+	ane_test_use_scratch(f, SZ_2M);
 	KUNIT_ASSERT_EQ(test, ane_fw_transport_arm(&f->t), 0);
 	for (i = 0; i < ANE_FW_SHARED_TOTAL / SZ_2M; i++) {
 		ane_test_shared_request(f, 0, SZ_2M, ANE_FW_SHARED_EXPP);
@@ -1184,6 +1301,127 @@ static void ane_transport_pool_no_free_test(struct kunit *test)
 	}
 	ane_test_shared_request(f, 0, SZ_2M, ANE_FW_SHARED_EXPP);
 	KUNIT_EXPECT_EQ(test, ane_fw_transport_shared(&f->t), -ENOSPC);
+}
+
+/*
+ * A reserved allocation is kept retired and serves the request it was made
+ * for, with no allocation then; a full quota or no memory refuses the
+ * reservation without failing the transport or touching the ring.
+ */
+static void ane_transport_shared_reserve_test(struct kunit *test)
+{
+	struct ane_transport_test *f = test->priv;
+	unsigned int i;
+	u64 dva;
+
+	ane_test_use_scratch(f, SZ_2M);
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_arm(&f->t), 0);
+	KUNIT_EXPECT_EQ(test, ane_fw_transport_shared_reserve(&f->t, 1, ANE_FW_SHARED_EXPP),
+			-EINVAL);
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_shared_reserve(&f->t, SZ_2M, ANE_FW_SHARED_EXPP),
+			0);
+	KUNIT_EXPECT_EQ(test, f->allocs, 1U);
+	KUNIT_EXPECT_TRUE(test, f->t.shared_retired[0]);
+	dva = f->t.shared[0].dva;
+	/* Already there: no second allocation. */
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_shared_reserve(&f->t, SZ_2M, ANE_FW_SHARED_EXPP),
+			0);
+	KUNIT_EXPECT_EQ(test, f->allocs, 1U);
+	ane_test_shared_request(f, 0, SZ_2M, ANE_FW_SHARED_EXPP);
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_shared(&f->t), 0);
+	KUNIT_EXPECT_EQ(test, f->allocs, 1U);
+	KUNIT_EXPECT_FALSE(test, f->t.shared_retired[0]);
+	KUNIT_EXPECT_EQ(test, ane_test_load(f, ane_test_slot(f, ANE_FW_SHAREDMALLOC) -
+					    ANE_FW_SLOT_SIZE), dva | 1);
+
+	/* No memory: refused, and nothing recorded. */
+	f->alloc_error = -ENOMEM;
+	KUNIT_EXPECT_EQ(test, ane_fw_transport_shared_reserve(&f->t, SZ_2M, ANE_FW_SHARED_EXPP),
+			-ENOMEM);
+	KUNIT_EXPECT_EQ(test, f->t.shared_count, 1U);
+	KUNIT_EXPECT_EQ(test, f->t.error, 0);
+	f->alloc_error = 0;
+	f->allocs = 1;
+
+	/* Fill the quota with live pools; one more is refused cleanly. */
+	for (i = 1; i < ANE_FW_SHARED_TOTAL / SZ_2M; i++) {
+		KUNIT_ASSERT_EQ(test, ane_fw_transport_shared_reserve(&f->t, SZ_2M,
+								      ANE_FW_SHARED_EXPP), 0);
+		ane_test_shared_request(f, 0, SZ_2M, ANE_FW_SHARED_EXPP);
+		KUNIT_ASSERT_EQ(test, ane_fw_transport_shared(&f->t), 0);
+	}
+	KUNIT_EXPECT_EQ(test, ane_fw_transport_shared_reserve(&f->t, SZ_2M, ANE_FW_SHARED_EXPP),
+			-ENOSPC);
+	KUNIT_EXPECT_EQ(test, f->t.error, 0);
+	KUNIT_EXPECT_EQ(test, f->refusals, 0U);
+
+	/* A FREE gives one back, which serves the next reservation. */
+	f->t.native_free = true;
+	ane_test_shared_request(f, dva, 0, 0);
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_shared(&f->t), 0);
+	KUNIT_EXPECT_EQ(test, ane_fw_transport_shared_reserve(&f->t, SZ_2M, ANE_FW_SHARED_EXPP),
+			0);
+	KUNIT_EXPECT_EQ(test, f->allocs, (unsigned int)(ANE_FW_SHARED_TOTAL / SZ_2M));
+	KUNIT_EXPECT_EQ(test, f->t.error, 0);
+}
+
+/* More than 64 simultaneous EXPP process-pool reservations succeed. */
+static void ane_transport_shared_reserve_many_test(struct kunit *test)
+{
+	struct ane_transport_test *f = test->priv;
+	const unsigned int count = 160;
+	u64 first_dva = 0, last_dva = 0;
+	unsigned int i;
+
+	ane_test_use_scratch(f, SZ_2M);
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_arm(&f->t), 0);
+	f->t.native_free = true;
+	for (i = 0; i < count; i++) {
+		u64 dva;
+
+		KUNIT_ASSERT_EQ(test, ane_fw_transport_shared_reserve(&f->t, SZ_2M,
+								      ANE_FW_SHARED_EXPP), 0);
+		ane_test_shared_request(f, 0, SZ_2M, ANE_FW_SHARED_EXPP);
+		KUNIT_ASSERT_EQ(test, ane_fw_transport_shared(&f->t), 0);
+		dva = f->t.shared[i].dva;
+		if (!i)
+			first_dva = dva;
+		else
+			KUNIT_EXPECT_GT(test, dva, last_dva);
+		last_dva = dva;
+	}
+	KUNIT_EXPECT_EQ(test, f->t.shared_count, count);
+	KUNIT_EXPECT_EQ(test, f->t.shared_bytes, (size_t)count * SZ_2M);
+	KUNIT_EXPECT_EQ(test, f->allocs, count);
+	KUNIT_EXPECT_EQ(test, f->t.error, 0);
+
+	/* Retiring one pool serves the next reservation with no new allocation. */
+	ane_test_shared_request(f, first_dva, 0, 0);
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_shared(&f->t), 0);
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_shared_reserve(&f->t, SZ_2M,
+							      ANE_FW_SHARED_EXPP), 0);
+	KUNIT_EXPECT_EQ(test, f->allocs, count);
+	KUNIT_EXPECT_EQ(test, f->t.error, 0);
+}
+
+/*
+ * A backend surface that fails validation fails the transport, as it does for
+ * a request, so a later LOAD does not map another one.
+ */
+static void ane_transport_shared_reserve_invalid_test(struct kunit *test)
+{
+	struct ane_transport_test *f = test->priv;
+
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_arm(&f->t), 0);
+	f->alloc_bad = 1;
+	KUNIT_EXPECT_EQ(test, ane_fw_transport_shared_reserve(&f->t, SZ_2M, ANE_FW_SHARED_EXPP),
+			-EPROTO);
+	KUNIT_EXPECT_EQ(test, f->t.error, -EPROTO);
+	KUNIT_EXPECT_EQ(test, f->t.shared_count, 0U);
+	KUNIT_EXPECT_EQ(test, f->t.shared_bytes, 0UL);
+	KUNIT_EXPECT_EQ(test, ane_fw_transport_shared_reserve(&f->t, SZ_2M, ANE_FW_SHARED_EXPP),
+			-EPROTO);
+	KUNIT_EXPECT_EQ(test, f->allocs, 1U);
 }
 
 /* A FREE posted after UNLOAD is answered by the settle loop. */
@@ -1270,6 +1508,46 @@ static void ane_transport_mode_stop_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ane_fw_transport_wait(&f->t, ch), 0);
 	KUNIT_EXPECT_FALSE(test, f->t.pending[ch].active);
 	KUNIT_EXPECT_EQ(test, f->t.head[ch], 1U);
+	KUNIT_EXPECT_EQ(test, f->t.error, 0);
+}
+
+/*
+ * A warm sleep publishes EXCLAVE_MODE_STOP and SUSPEND on a transport that
+ * survives the wake (ane_fw_suspend_firmware()). Once both are answered and
+ * the SUSPEND reply was read, releasing to the mark taken before them gives
+ * the arena back: the next command lands where 0x31 did, and sleep after
+ * sleep the arena does not shrink.
+ */
+static void ane_transport_sleep_release_test(struct kunit *test)
+{
+	struct ane_transport_test *f = test->priv;
+	u8 command[8] = {};
+	u32 ch = f->t.control_ch;
+	size_t mark;
+	u64 first;
+	unsigned int i;
+
+	KUNIT_ASSERT_EQ(test, ane_fw_transport_arm(&f->t), 0);
+	mark = ane_fw_transport_mark(&f->t);
+	for (i = 0; i < 64; i++) {
+		KUNIT_ASSERT_EQ(test, ane_fw_transport_publish_mode_stop(&f->t, TEST_DEADLINE), 0);
+		if (!i)
+			first = f->t.pending[ch].dva;
+		KUNIT_ASSERT_EQ(test, f->t.pending[ch].dva, first);
+		/* Released too early: a command is still pending. */
+		KUNIT_ASSERT_EQ(test, ane_fw_transport_release(&f->t, mark), -EBUSY);
+		ane_test_reply(f, ch);
+		KUNIT_ASSERT_EQ(test, ane_fw_transport_wait(&f->t, ch), 0);
+
+		put_unaligned_le16(0x24, command + 4);	/* SUSPEND */
+		KUNIT_ASSERT_EQ(test, ane_fw_transport_publish(&f->t, ANE_FW_IO, command,
+							       sizeof(command), TEST_DEADLINE), 0);
+		KUNIT_ASSERT_GT(test, ane_fw_transport_mark(&f->t), mark);
+		ane_test_reply(f, ANE_FW_IO);
+		KUNIT_ASSERT_EQ(test, ane_fw_transport_wait(&f->t, ANE_FW_IO), 0);
+		KUNIT_ASSERT_EQ(test, ane_fw_transport_release(&f->t, mark), 0);
+		KUNIT_ASSERT_EQ(test, ane_fw_transport_mark(&f->t), mark);
+	}
 	KUNIT_EXPECT_EQ(test, f->t.error, 0);
 }
 
@@ -1433,9 +1711,11 @@ static void ane_transport_bar_context_h16_test(struct kunit *test)
 
 	f->soc.chip_family = 16;
 	KUNIT_ASSERT_EQ(test, ane_fw_transport_arm(&f->t), 0);
-	/* Not yet measured on H16: requests are published unchanged. */
+	/* Each H16 program switch installs the queued job's private BARs. */
+	KUNIT_EXPECT_EQ(test, ane_test_execute(f, 0, 0), ANE_H16_EXECUTE_FLAG_QUEUED);
 	KUNIT_EXPECT_EQ(test, ane_test_execute(f, 0, 0), 0U);
-	KUNIT_EXPECT_EQ(test, ane_test_execute(f, 1, 1), 0U);
+	KUNIT_EXPECT_EQ(test, ane_test_execute(f, 1, 1), ANE_H16_EXECUTE_FLAG_QUEUED);
+	KUNIT_EXPECT_EQ(test, ane_test_execute(f, 0, 0), ANE_H16_EXECUTE_FLAG_QUEUED);
 }
 
 /* Each relax() learns how long its wait has run, and every call is counted. */
@@ -1537,6 +1817,8 @@ static void ane_transport_terminal_wrap_test(struct kunit *test)
 }
 
 static struct kunit_case ane_transport_cases[] = {
+	KUNIT_CASE(ane_transport_peer_test),
+	KUNIT_CASE(ane_transport_peer_free_test),
 	KUNIT_CASE(ane_transport_terminal_ack_test),
 	KUNIT_CASE(ane_transport_terminal_bounds_test),
 	KUNIT_CASE(ane_transport_terminal_wrap_test),
@@ -1548,6 +1830,9 @@ static struct kunit_case ane_transport_cases[] = {
 	KUNIT_CASE(ane_transport_pool_reuse_test),
 	KUNIT_CASE(ane_transport_pool_reuse_native_test),
 	KUNIT_CASE(ane_transport_pool_no_free_test),
+	KUNIT_CASE(ane_transport_shared_reserve_test),
+	KUNIT_CASE(ane_transport_shared_reserve_many_test),
+	KUNIT_CASE(ane_transport_shared_reserve_invalid_test),
 	KUNIT_CASE(ane_transport_settle_test),
 	KUNIT_CASE(ane_transport_carry_shared_test),
 	KUNIT_CASE(ane_transport_mode_stop_test),
@@ -1586,6 +1871,7 @@ static struct kunit_case ane_transport_cases[] = {
 	KUNIT_CASE(ane_transport_wait_test),
 	KUNIT_CASE(ane_transport_wait_polls_test),
 	KUNIT_CASE(ane_transport_poll_sleep_test),
+	KUNIT_CASE(ane_transport_sleep_release_test),
 	{}
 };
 

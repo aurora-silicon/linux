@@ -24,6 +24,18 @@
 		 * boost interface enables. The PMC ignores a pipe's bandwidth
 		 * and display clock votes while they are clear.
 		 */
+		/*
+		 * The internal display pipe's enables. Its power states are
+		 * firmware-owned, so they are not a power domain: its DCP
+		 * clears them before powering the pipe down and restores them.
+		 */
+		pmc_disp0: interface-disp0 {
+			label = "disp0-interface";
+			apple,consumer-switched;
+			apple,bwr-bit = <0>;
+			apple,boost-bit = <0>;
+		};
+
 		pmc_dispext0: interface-dispext0 {
 			label = "dispext0-interface";
 			#power-domain-cells = <0>;
@@ -40,10 +52,27 @@
 			apple,boost-bit = <2>;
 		};
 
+		/*
+		 * Hold the SoC rail at its highest state (3) while media
+		 * engines run; nothing else raises the rail during
+		 * decode/encode.
+		 */
+		pmc_soc_max: floor-soc-max {
+			label = "soc-max";
+			#power-domain-cells = <0>;
+			apple,rail = <1>;
+			apple,level = <3>;
+		};
+
 		clpc: performance-controller@3 {
 			compatible = "apple,t8132-clpc";
 			reg = <3>;
 			apple,gpu-power-state = <&ps_gfx>;
+			apple,gpu-busy-memory-states = <1 2 4 5>, <0 0 0 3>;
+			apple,gpu-busy-permille = <160 500 800>;
+			/* Per-cluster CPM keep-alive registers (E-cluster, P-cluster). */
+			apple,cpg-keepalive-regs = /bits/ 64 <0x210e402f0 0x8
+							      0x211e402f0 0x8>;
 		};
 	};
 };

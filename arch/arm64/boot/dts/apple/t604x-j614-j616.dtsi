@@ -23,8 +23,6 @@
 		keyboard = &keyboard;
 		nvram = &nvram;
 		spi0 = &qspi;
-		rtc0 = &smc_rtc;
-		rtc1 = &pmu_rtc;
 		wifi0 = "/pcie@1cb0000000/pci@0,0/wifi@0,0";
 		bluetooth0 = "/pcie@1cb0000000/pci@0,0/bluetooth@0,1";
 		/* used by the loader to hand over the display */
@@ -326,6 +324,16 @@
 			nvram: partition@700000 {
 				label = "nvram";
 				reg = <0x700000 0x100000>;
+			};
+
+			/*
+			 * iBoot firmware and the syscfg factory data. Listed
+			 * after nvram so the nvram MTD index stays the same.
+			 */
+			partition@0 {
+				label = "firmware";
+				reg = <0x0 0x700000>;
+				read-only;
 			};
 		};
 	};
@@ -1022,76 +1030,91 @@
 	temperature-Tg04 {
 		apple,key-id = "Tg04";
 		label = "GPU Tg04";
+		apple,no-data-below-millicelsius = <10000>;
 	};
 
 	temperature-Tg0K {
 		apple,key-id = "Tg0K";
 		label = "GPU Tg0K";
+		apple,no-data-below-millicelsius = <10000>;
 	};
 
 	temperature-Tg0L {
 		apple,key-id = "Tg0L";
 		label = "GPU Tg0L";
+		apple,no-data-below-millicelsius = <10000>;
 	};
 
 	temperature-Tg0R {
 		apple,key-id = "Tg0R";
 		label = "GPU Tg0R";
+		apple,no-data-below-millicelsius = <10000>;
 	};
 
 	temperature-Tg0X {
 		apple,key-id = "Tg0X";
 		label = "GPU Tg0X";
+		apple,no-data-below-millicelsius = <10000>;
 	};
 
 	temperature-Tg0d {
 		apple,key-id = "Tg0d";
 		label = "GPU Tg0d";
+		apple,no-data-below-millicelsius = <10000>;
 	};
 
 	temperature-Tg0e {
 		apple,key-id = "Tg0e";
 		label = "GPU Tg0e";
+		apple,no-data-below-millicelsius = <10000>;
 	};
 
 	temperature-Tg0j {
 		apple,key-id = "Tg0j";
 		label = "GPU Tg0j";
+		apple,no-data-below-millicelsius = <10000>;
 	};
 
 	temperature-Tg0y {
 		apple,key-id = "Tg0y";
 		label = "GPU Tg0y";
+		apple,no-data-below-millicelsius = <10000>;
 	};
 
 	temperature-Tg1E {
 		apple,key-id = "Tg1E";
 		label = "GPU Tg1E";
+		apple,no-data-below-millicelsius = <10000>;
 	};
 
 	temperature-Tg1F {
 		apple,key-id = "Tg1F";
 		label = "GPU Tg1F";
+		apple,no-data-below-millicelsius = <10000>;
 	};
 
 	temperature-Tg1U {
 		apple,key-id = "Tg1U";
 		label = "GPU Tg1U";
+		apple,no-data-below-millicelsius = <10000>;
 	};
 
 	temperature-Tg1c {
 		apple,key-id = "Tg1c";
 		label = "GPU Tg1c";
+		apple,no-data-below-millicelsius = <10000>;
 	};
 
 	temperature-Tg1d {
 		apple,key-id = "Tg1d";
 		label = "GPU Tg1d";
+		apple,no-data-below-millicelsius = <10000>;
 	};
 
 	temperature-Tg1k {
 		apple,key-id = "Tg1k";
 		label = "GPU Tg1k";
+		apple,no-data-below-millicelsius = <10000>;
 	};
 
 	temperature-Tp00 {
@@ -2702,6 +2725,7 @@
 			#size-cells = <2>;
 			pwren-gpios = <&smc_gpio 0x13 GPIO_ACTIVE_HIGH>;
 			reset-gpios = <&pinctrl 4 GPIO_ACTIVE_LOW>;
+			supports-clkreq;
 			device_type = "pci";
 
 			bluetooth0: bluetooth@0,1 {
@@ -2750,6 +2774,8 @@
 };
 
 &dcp {
+	apple,camera-indicator-surface = <3>;
+
 	panel: panel {
 		status = "disabled";
 	};
@@ -2906,29 +2932,11 @@
 	apple,platform-id = <5>;
 	/* ADT isp0 cam-connections-scheme */
 	apple,cam-connections-scheme = <0x10>;
+	apple,center-stage;
 	status = "okay";
-
-	/*
-	 * The front camera, an IMX958: firmware configuration 5 as the
-	 * firmware reports it.
-	 */
-	sensor-presets {
-		/* 1920x1080 */
-		preset0 {
-			apple,config-index = <5>;
-			apple,input-size = <1920 2160>;
-			apple,output-size = <1920 1080>;
-			apple,crop = <0 0 1920 1080>;
-		};
-		/* 1280x720: the same window as 1920x1080, scaled down */
-		preset1 {
-			apple,config-index = <5>;
-			apple,input-size = <1920 2160>;
-			apple,output-size = <1280 720>;
-			apple,crop = <0 0 1920 1080>;
-		};
-	};
 };
+
+#include "isp-imx958.dtsi"
 
 &isp_dart0 {
 	status = "okay";
@@ -3406,6 +3414,7 @@
 		reset-gpios = <&pinctrl 5 GPIO_ACTIVE_LOW>;
 		bus-range = <2 2>;
 		pwren-gpios = <&smc_gpio 0x19 GPIO_ACTIVE_HIGH>;
+		supports-clkreq;
 		#address-cells = <3>;
 		#size-cells = <2>;
 		ranges;
@@ -3454,4 +3463,10 @@
 			<&ps_ane_td>, <&ps_ane_base>, <&pmc_soc_max>;
 	power-domain-names = "sys", "cpu", "mpm", "td", "base", "perf";
 	status = "okay";
+};
+
+#include "t604x-usb4-typec.dtsi"
+
+&t6040_sleep {
+	apple,gp-pcie = <&pcie0>;
 };

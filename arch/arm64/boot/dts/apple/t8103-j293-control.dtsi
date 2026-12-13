@@ -14,16 +14,19 @@
 			temperature-sensor@70 {
 				compatible = "ti,tmp103";
 				reg = <0x70>;
+				read-only;
 				status = "disabled";
 			};
 			temperature-sensor@71 {
 				compatible = "ti,tmp103";
 				reg = <0x71>;
+				read-only;
 				status = "disabled";
 			};
 			temperature-sensor@72 {
 				compatible = "ti,tmp103";
 				reg = <0x72>;
+				read-only;
 				status = "disabled";
 			};
 		};
@@ -34,7 +37,6 @@
 	touchbar_control: touchbar-driver@4c {
 		compatible = "apple,t8103-touchbar-driver", "apple,touchbar-driver";
 		reg = <0x4c>;
-		status = "disabled";
 	};
 };
 
@@ -42,6 +44,5 @@
 	touchbar_calibration: touchbar-calibration@50 {
 		compatible = "apple,t8103-touchbar-calibration", "apple,touchbar-calibration";
 		reg = <0x50>;
-		status = "disabled";
 	};
 };

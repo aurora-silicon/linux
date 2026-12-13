@@ -345,7 +345,8 @@ out:
  *
  * Return: BLK_STS_RESOURCE if allocating memory fails, BLK_STS_OK otherwise.
  */
-int btrfs_lookup_bio_sums(struct btrfs_bio *bbio)
+int btrfs_lookup_bio_sums_range(struct btrfs_bio *bbio, u64 orig_disk_bytenr,
+				u32 orig_len)
 {
 	struct btrfs_inode *inode = bbio->inode;
 	struct btrfs_fs_info *fs_info = inode->root->fs_info;
@@ -353,8 +354,6 @@ int btrfs_lookup_bio_sums(struct btrfs_bio *bbio)
 	BTRFS_PATH_AUTO_FREE(path);
 	const u32 sectorsize = fs_info->sectorsize;
 	const u32 csum_size = fs_info->csum_size;
-	u32 orig_len = bio->bi_iter.bi_size;
-	u64 orig_disk_bytenr = bio->bi_iter.bi_sector << SECTOR_SHIFT;
 	const unsigned int nblocks = orig_len >> fs_info->sectorsize_bits;
 	int ret = 0;
 	u32 bio_offset = 0;
@@ -508,6 +507,15 @@ int btrfs_lookup_bio_sums(struct btrfs_bio *bbio)
 	if (using_commit_root)
 		up_read(&fs_info->commit_root_sem);
 	return ret;
+}
+
+int btrfs_lookup_bio_sums(struct btrfs_bio *bbio)
+{
+	struct bio *bio = &bbio->bio;
+
+	return btrfs_lookup_bio_sums_range(bbio,
+					   bio->bi_iter.bi_sector << SECTOR_SHIFT,
+					   bio->bi_iter.bi_size);
 }
 
 /*
@@ -828,9 +836,8 @@ static void csum_one_bio_work(struct work_struct *work)
 	struct btrfs_bio *bbio = container_of(work, struct btrfs_bio, csum_work);
 
 	ASSERT(btrfs_op(&bbio->bio) == BTRFS_MAP_WRITE);
-	ASSERT(bbio->async_csum == true);
 	csum_one_bio(bbio, &bbio->csum_saved_iter);
-	complete(&bbio->csum_done);
+	bio_endio(&bbio->bio);
 }
 
 /*
@@ -863,11 +870,10 @@ int btrfs_csum_one_bio(struct btrfs_bio *bbio, bool async)
 		csum_one_bio(bbio, &bbio->bio.bi_iter);
 		return 0;
 	}
-	init_completion(&bbio->csum_done);
-	bbio->async_csum = true;
-	bbio->csum_saved_iter = bbio->bio.bi_iter;
+	bbio->csum_saved_iter = bio->bi_iter;
+	bio_inc_remaining(bio);
 	INIT_WORK(&bbio->csum_work, csum_one_bio_work);
-	schedule_work(&bbio->csum_work);
+	queue_work(fs_info->endio_workers, &bbio->csum_work);
 	return 0;
 }
 

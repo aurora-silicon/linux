@@ -8,7 +8,7 @@ use crate::hw::t8140::queues;
 use core::sync::atomic::{fence, Ordering};
 use kernel::prelude::*;
 
-const DEPTH: usize = queues::RENDER_DEPTH as usize;
+const DEPTH_MAX: usize = queues::RENDER_DEPTH_MAX as usize;
 const MAX_GROUP_ITEMS: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +39,7 @@ pub(crate) struct Window {
 
 impl Window {
     pub(crate) fn new(base: u32, count: u32, capacity: u32) -> Result<Self> {
-        if base >= capacity || !(2..=MAX_GROUP_ITEMS).contains(&count) || count >= capacity {
+        if base >= capacity || count > MAX_GROUP_ITEMS || count >= capacity {
             return Err(EINVAL);
         }
         Ok(Self {
@@ -56,8 +56,8 @@ impl Window {
     fn normalize(self, cursors: Cursors) -> Result<Cursors> {
         // Earlier and later groups can coexist in a snapshot. Anchor behind
         // this group's base so a backwards observation cannot look like wrap.
-        let back = MAX_GROUP_ITEMS * (DEPTH as u32 - 1);
-        let limit = MAX_GROUP_ITEMS * DEPTH as u32 + back;
+        let back = MAX_GROUP_ITEMS * (DEPTH_MAX as u32 - 1);
+        let limit = MAX_GROUP_ITEMS * DEPTH_MAX as u32 + back;
         if limit >= self.capacity {
             return Err(EINVAL);
         }
@@ -84,7 +84,7 @@ impl Window {
     fn progress(self, previous: Cursors, current: Cursors) -> Result<(bool, bool, bool)> {
         let previous = self.normalize(previous)?;
         let current = self.normalize(current)?;
-        let prefix = MAX_GROUP_ITEMS * (DEPTH as u32 - 1) + self.count;
+        let prefix = MAX_GROUP_ITEMS * (DEPTH_MAX as u32 - 1) + self.count;
         if !previous.valid()
             || !current.valid()
             || current.done < previous.done
@@ -230,8 +230,7 @@ pub(crate) fn poll_stampless(ticket: &mut Ticket, memory: &mut impl Memory) -> R
     if !observation.complete {
         return Ok(Poll::Pending);
     }
-    let [start, end] = memory.pass(ticket.ordinal)?;
-    Ok(Poll::Complete([start, start, start, end]))
+    Ok(Poll::Complete(memory.stage_timestamps(ticket.ordinal)?))
 }
 
 /// Outstanding publications span less than half the 24-bit stamp sequence.
@@ -255,6 +254,11 @@ pub(crate) trait Memory {
     fn snapshot(&mut self, ordinal: u64) -> Result<Snapshot>;
     fn stamps(&mut self) -> Result<[u32; 2]>;
     fn pass(&mut self, ordinal: u64) -> Result<[u64; 2]>;
+    /// Four stage timestamps: M5 records them, G17P derives them from its pass.
+    fn stage_timestamps(&mut self, ordinal: u64) -> Result<[u64; 4]> {
+        let [start, end] = self.pass(ordinal)?;
+        Ok([start, start, start, end])
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,8 +318,7 @@ fn complete_poll(
         // Refresh this generation's pass after observing the post-maintenance
         // stamps. The pre-stamp snapshot alone cannot authorize export.
         fence(Ordering::Acquire);
-        let [start, end] = memory.pass(ticket.ordinal)?;
-        return Ok(Poll::Complete([start, start, start, end]));
+        return Ok(Poll::Complete(memory.stage_timestamps(ticket.ordinal)?));
     }
     ticket.previous = snapshot.cursors;
     Ok(Poll::Pending)
@@ -356,28 +359,34 @@ pub(crate) fn drained(
             && recovery_state == 0)
 }
 
-/// Fixed storage keeps admission, rollback and retirement allocation-free.
+/// Fixed pre-allocated storage keeps admission, rollback and retirement allocation-free
+/// while keeping `Pair` small on the stack across `Pair::park()`.
 /// Each element retains its packet and resource leases independently of fences.
 pub(crate) struct Tracker<T> {
-    entries: [Option<T>; DEPTH],
+    entries: KVec<Option<T>>,
     head: usize,
     len: usize,
 }
 
 impl<T> Tracker<T> {
-    pub(crate) const fn new() -> Self {
-        Self {
-            entries: [const { None }; DEPTH],
+    pub(crate) fn with_capacity(capacity: usize) -> Result<Self> {
+        let capacity = capacity.clamp(1, DEPTH_MAX);
+        let mut entries = KVec::with_capacity(capacity, GFP_KERNEL)?;
+        for _ in 0..capacity {
+            entries.push(None, GFP_KERNEL)?;
+        }
+        Ok(Self {
+            entries,
             head: 0,
             len: 0,
-        }
+        })
     }
 
     pub(crate) fn len(&self) -> usize {
         self.len
     }
     pub(crate) fn room(&self) -> bool {
-        self.len < DEPTH
+        self.len < self.entries.len()
     }
     pub(crate) fn front(&self) -> Option<&T> {
         if self.len == 0 {
@@ -393,25 +402,36 @@ impl<T> Tracker<T> {
             self.entries[self.head].as_mut()
         }
     }
+    /// The entry `index` places behind the front.
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        if index >= self.len {
+            return None;
+        }
+        let cap = self.entries.len();
+        self.entries[(self.head + index) % cap].as_mut()
+    }
     pub(crate) fn back(&self) -> Option<&T> {
         if self.len == 0 {
             None
         } else {
-            self.entries[(self.head + self.len - 1) % DEPTH].as_ref()
+            let cap = self.entries.len();
+            self.entries[(self.head + self.len - 1) % cap].as_ref()
         }
     }
     pub(crate) fn back_mut(&mut self) -> Option<&mut T> {
         if self.len == 0 {
             None
         } else {
-            self.entries[(self.head + self.len - 1) % DEPTH].as_mut()
+            let cap = self.entries.len();
+            self.entries[(self.head + self.len - 1) % cap].as_mut()
         }
     }
     pub(crate) fn push(&mut self, value: T) -> core::result::Result<(), T> {
         if !self.room() {
             return Err(value);
         }
-        self.entries[(self.head + self.len) % DEPTH] = Some(value);
+        let cap = self.entries.len();
+        self.entries[(self.head + self.len) % cap] = Some(value);
         self.len += 1;
         Ok(())
     }
@@ -420,7 +440,7 @@ impl<T> Tracker<T> {
             return None;
         }
         let value = self.entries[self.head].take();
-        self.head = (self.head + 1) % DEPTH;
+        self.head = (self.head + 1) % self.entries.len();
         self.len -= 1;
         value
     }

@@ -207,6 +207,8 @@ patternProperties:
     description: Atmel Corporation
   "^auo,.*":
     description: AU Optronics Corporation
+  "^aura,.*":
+    description: aura boot loader for Apple silicon
   "^aurora,.*":
     description: Aurora Silicon
   "^auvidea,.*":
@@ -983,6 +985,8 @@ patternProperties:
     description: Linutronix GmbH
   "^linux,.*":
     description: Linux-specific binding
+  "^linux-enablement-mac,.*":
+    description: Aurora Silicon Apple silicon loader hand-off bindings
   "^linx,.*":
     description: Linx Technologies
   "^liontron,.*":

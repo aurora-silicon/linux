@@ -1,6 +1,7 @@
 #!/bin/bash
 # air-gpu-oneshot.sh: arm ONE boot of this M3 MacBook Air with the GPU start switch
-# (asahi.t8122_start=1) and the given asahi knobs on the kernel command line.
+# (aurora.t8122_start=1, and asahi.t8122_start=1 for kernels that still build asahi.ko) and the
+# given knobs on the kernel command line.
 #
 #   sudo air-gpu-oneshot.sh start                    arm one boot with the kernel's defaults
 #   sudo air-gpu-oneshot.sh <knob>=<value> ...       arm one boot with these knobs as well
@@ -91,8 +92,11 @@ BLI_GUID=4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
 UBOOT_GUID=b2ac5fc9-92b7-4acd-aeac-11e818c3130c
 GLOBAL_GUID=8be4df61-93ca-11d2-aa0d-00e098032b8c
 # Omarchy's Limine tools take one of these before they touch the EFI partition (newer ones the
-# first, older ones the second); maclab takes both in this order, and so does this script.
-LOCKS="/run/lock/boot-partition.lock /tmp/limine-global.lock"
+# first, older ones the second); maclab takes both in this order, and so does this script. The
+# second is in world-writable /tmp, where any user could make or hold it first: it is created if
+# missing, and anything there that is not root's own regular file makes the script refuse.
+LOCKS="/run/lock/boot-partition.lock"
+COMPAT_LOCKS="/tmp/limine-global.lock"
 STATE_DIR=/var/lib/air-gpu
 # limine-entry-tool's settings; ENABLE_ENROLL_LIMINE_CONFIG=yes there makes Limine check a hash
 # of limine.conf enrolled into its EFI binary, so an edited limine.conf would not boot.
@@ -146,16 +150,17 @@ list_knobs() {
   printf '%s\n' "$KNOBS" | sed '/^$/d'
 }
 
-# Fills PARAMS ("asahi.name=value" words, t8122_start first) from the arguments, or refuses.
+# Fills PARAMS from the arguments, or refuses: each knob as asahi.name=value and aurora.name=value
+# (aurora.ko reads aurora.*, the older asahi.ko asahi.*), t8122_start first.
 PARAMS=()
 parse_knobs() {
   local arg name value line re seen=" "
-  PARAMS=("asahi.t8122_start=1")
+  PARAMS=("asahi.t8122_start=1" "aurora.t8122_start=1")
   for arg in "$@"; do
     [[ $arg == start ]] && continue
     [[ $arg == *=* ]] || refuse "\"$arg\" is not a knob=value (or start)."
     name=${arg%%=*} value=${arg#*=}
-    name=${name#asahi.}
+    name=${name#asahi.} name=${name#aurora.}
     line=$(knob_line "$name")
     [[ -n $line ]] || refuse "unknown knob \"$name\" (air-gpu-oneshot.sh --list-knobs lists them)."
     re=$(awk '{ print $2 }' <<<"$line")
@@ -165,7 +170,7 @@ parse_knobs() {
     [[ $seen != *" $name "* ]] || refuse "$name is given twice."
     seen+="$name "
     [[ $name == t8122_start ]] && continue
-    PARAMS+=("asahi.$name=$value")
+    PARAMS+=("asahi.$name=$value" "aurora.$name=$value")
   done
 }
 
@@ -303,6 +308,42 @@ take_locks() {
     fi
     LOCK_FDS+=("$fd")
   done
+  for l in $COMPAT_LOCKS; do
+    if ! open_compat_lock "$l"; then
+      release_locks
+      refuse "$l is not root's own lock file (a link, another user's file or not a regular file); remove it and retry."
+    fi
+    fd=$COMPAT_FD
+    if ! flock -w 5 "$fd"; then
+      release_locks
+      refuse "$l is held by another tool (limine-snapper-sync?); try again in a moment."
+    fi
+    LOCK_FDS+=("$fd")
+  done
+}
+# Open the compatibility lock into COMPAT_FD; fails (and the caller refuses) unless it ends up
+# a regular file owned by this user (root) at that very path. A missing one is created with
+# noclobber, which opens with O_EXCL and so never follows a link. The test before the open
+# keeps a FIFO or another user's file from being opened at all; in sticky /tmp nobody else can
+# replace root's own file afterwards. The open descriptor is checked again (owner, type, and
+# the path's own inode, so not a link's target).
+COMPAT_FD=
+open_compat_lock() {
+  local l=$1 fd owner inode type
+  COMPAT_FD=
+  [[ -e $l || -L $l ]] || (umask 077; set -C; : >"$l") 2>/dev/null || true
+  [[ -f $l && ! -L $l && -O $l ]] || return 1
+  # In braces: a redirection on exec itself would stay on the script's stderr.
+  { exec {fd}<"$l"; } 2>/dev/null || return 1
+  # stat inherits the descriptor: /proc/self/fd/N is the file that was opened.
+  read -r owner inode type < <(stat -L -c '%u %d:%i %F' "/proc/self/fd/$fd" 2>/dev/null) || true
+  if [[ $owner == "$EUID" && $type == regular* &&
+        $inode == "$(stat -c '%d:%i' "$l" 2>/dev/null)" ]]; then
+    COMPAT_FD=$fd
+    return 0
+  fi
+  exec {fd}<&-
+  return 1
 }
 LOCK_FDS=()
 release_locks() {
@@ -428,9 +469,9 @@ preflight() {
     refuse "the //$SOURCE_ENTRY entry has no cmdline: with root= to copy."
   [[ $SRC_CMDLINE != *'"'* && $SRC_CMDLINE != *"'"* ]] ||
     refuse "the //$SOURCE_ENTRY command line has quotes, which this script does not rewrite."
-  # The kernel reads - and _ alike in a parameter name, and a bare asahi.t8122_start means =1.
-  [[ ! " $SRC_CMDLINE " =~ \ asahi\.t8122[_-]start([=\ ]) ]] ||
-    refuse "the normal //$SOURCE_ENTRY entry already sets asahi.t8122_start, so every boot would start the GPU. Remove it from /etc/default/limine first."
+  # The kernel reads - and _ alike in a parameter name, and a bare aurora.t8122_start means =1.
+  [[ ! " $SRC_CMDLINE " =~ \ (asahi|aurora)\.t8122[_-]start([=\ ]) ]] ||
+    refuse "the normal //$SOURCE_ENTRY entry already sets t8122_start, so every boot would start the GPU. Remove it from /etc/default/limine first."
   UKI=$(limine_file "$SRC_PATH")
   [[ -f $UKI ]] || refuse "the //$SOURCE_ENTRY entry's UKI $UKI does not exist."
   if [[ $SRC_PATH == *#* ]]; then
@@ -443,7 +484,8 @@ preflight() {
   fi
   grep -qaF "$KREL" "$UKI" || refuse "$UKI is not the kernel this boot runs ($KREL). Reboot into the installed kernel first."
   for p in "${PARAMS[@]}"; do
-    p=${p%%=*}
+    [[ $p == aurora.* ]] && continue
+    p=${p%%=*} p=${p#asahi.}
     if ! grep -qaF "$p" "$UKI"; then
       if is_m3pro && ((ALLOW_M3PRO)); then
         WARNINGS+=("this kernel has no $p parameter; the test boot ignores it")
@@ -511,7 +553,7 @@ new_cmdline() {
   set +f
   for w in "${words[@]}"; do
     skip=0
-    [[ $w == asahi.t8122[_-]* || $w == "$TAG"=* || $w == panic=* ]] && skip=1
+    [[ $w == asahi.t8122[_-]* || $w == aurora.t8122[_-]* || $w == "$TAG"=* || $w == panic=* ]] && skip=1
     for p in "${PARAMS[@]}"; do
       name=${p%%=*}
       [[ $w == "$name" || $w == "$name"=* ]] && skip=1

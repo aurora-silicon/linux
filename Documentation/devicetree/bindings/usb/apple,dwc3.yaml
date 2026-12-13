@@ -13,6 +13,16 @@ description:
   Apple Silicon SoCs use a Synopsys DesignWare DWC3 based controller for each of
   their Type-C ports.
 
+  A controller wired to a fixed on-board hub (a hub child node, dr_mode =
+  "host", no Type-C connector) has no role to switch, so it needs no USB role
+  switch.
+
+  On T8152 the bootloader can hand a controller over already running, powered
+  and with the USB2 side of its ATC PHY set up for host mode. Such a controller
+  is described by its DWC3 core region, as a host. Its PHY reset and power
+  domain, and on a Type-C port its USB role switch, exist but are left to the
+  bootloader, so they are optional.
+
 allOf:
   - $ref: snps,dwc3-common.yaml#
   - if:
@@ -20,10 +30,84 @@ allOf:
         compatible:
           not:
             contains:
-              const: apple,t8132-dwc3
+              enum:
+                - apple,t8132-dwc3
+                - apple,t8152-dwc3
     then:
       required:
         - power-domains
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8152-dwc3
+    then:
+      properties:
+        dr_mode:
+          const: host
+      required:
+        - dr_mode
+    else:
+      properties:
+        reg:
+          minItems: 2
+        reg-names:
+          minItems: 2
+      required:
+        - reg-names
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: apple,t8152-dwc3
+      not:
+        properties:
+          status:
+            const: disabled
+        required:
+          - status
+    then:
+      required:
+        - resets
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: apple,t8152-dwc3
+      not:
+        anyOf:
+          - properties:
+              status:
+                const: disabled
+            required:
+              - status
+          - properties:
+              dr_mode:
+                const: host
+            required:
+              - dr_mode
+    then:
+      required:
+        - usb-role-switch
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6050-dwc3
+    then:
+      properties:
+        reg:
+          minItems: 3
+        reg-names:
+          minItems: 3
+    else:
+      properties:
+        reg:
+          maxItems: 3
+        reg-names:
+          maxItems: 3
 
 $defs:
   apple,tunable:
@@ -37,7 +121,7 @@ $defs:
         - description: Bits to be set after applying the mask
     description: >
       Controller table from the device's Apple device tree, applied after
-      every core reset (T6040).
+      every core reset (T6040, T6050).
 
 properties:
   compatible:
@@ -49,6 +133,7 @@ properties:
               - apple,t6030-dwc3
               - apple,t6031-dwc3
               - apple,t6040-dwc3
+              - apple,t6050-dwc3
               - apple,t8112-dwc3
               - apple,t8122-dwc3
               - apple,t8140-dwc3
@@ -56,20 +141,25 @@ properties:
           - const: apple,t8103-dwc3
       - const: apple,t8103-dwc3
       - const: apple,t8132-dwc3
+      - const: apple,t8152-dwc3
 
   reg:
-    minItems: 2
+    minItems: 1
     items:
       - description: Core DWC3 region
       - description: Apple-specific DWC3 region
-      - description: Controller configuration block (T6040)
+      - description: Controller configuration block (T6040, T6050)
+      - description: Bulk fabric block (T6050)
+      - description: AUSBC debug block (T6050)
 
   reg-names:
-    minItems: 2
+    minItems: 1
     items:
       - const: dwc3-core
       - const: dwc3-apple
       - const: drd-cfg
+      - const: drd-bulk
+      - const: drd-ausbc
 
   interrupts:
     maxItems: 1
@@ -103,14 +193,32 @@ properties:
     $ref: "#/$defs/apple,tunable"
     description: Tunables applied to the link registers of the Apple region.
 
+  apple,tunable-cio:
+    $ref: "#/$defs/apple,tunable"
+    description:
+      Tunables applied to the CIO registers of the Apple region, from offset
+      0x20 of that region, after the driver's fixed CIO values.
+
+  apple,tunable-bulk:
+    $ref: "#/$defs/apple,tunable"
+    description: Tunables applied to the drd-bulk region.
+
+  apple,tunable-ausbc:
+    $ref: "#/$defs/apple,tunable"
+    description: Tunables applied to the drd-ausbc region.
+
+  apple,sleep-ddr:
+    type: boolean
+    description:
+      While the controller runs as a host, a system sleep keeps DRAM for its
+      always-on side, as macOS's USB_SLP_DDR vote does from the host's start
+      to its stop.
+
 required:
   - compatible
   - reg
-  - reg-names
   - interrupts
   - iommus
-  - resets
-  - usb-role-switch
 
 unevaluatedProperties: false
 
@@ -130,4 +238,19 @@ examples:
       resets = <&atcphy0>;
 
       usb-role-switch;
+    };
+
+  - |
+    #include <dt-bindings/interrupt-controller/apple-aic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    usb@82430000 {
+      compatible = "apple,t8152-dwc3";
+      reg = <0x82430000 0xcd00>;
+      interrupts = <AIC_IRQ 1763 IRQ_TYPE_LEVEL_HIGH>;
+      iommus = <&dwc3_2_dart_0 0>, <&dwc3_2_dart_1 1>;
+      dr_mode = "host";
+      maximum-speed = "high-speed";
+      snps,dis_u2_susphy_quirk;
+      snps,dis_u3_susphy_quirk;
     };

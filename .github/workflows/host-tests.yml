@@ -1,22 +1,36 @@
 name: Host tests
 
 # Every host-side test of the Aurora drivers: tools/asahi (with their mutation
-# and old-code controls) and the apple-dcp, apple-afkv2, asahi-g15 and asahi-m4
-# selftests. They extract production code from this tree and build it on the
-# host, so a driver change can break them while the kernel build stays green.
+# and old-code controls), the apple-dcp, apple-afkv2, asahi-g15 and asahi-m4
+# selftests and the host-runnable selftests in tools/testing/selftests/drivers/apple.
+# They extract production code from this tree and build it on the host, so a
+# driver change can break them while the kernel build stays green.
 
+# Pull requests skip it only when they change nothing but documentation, the
+# SEP tools (sep-source.yml) or other workflows: the tests read drivers,
+# headers, device trees, rust/, lib/, kernel/ and sound/ of this tree.
 on:
   push:
-    branches: [integration/aurora, aurora-wip]
+    branches: [main]
   pull_request:
-    branches: [integration/aurora, aurora-wip]
+    branches: [main]
+    paths:
+      - '**'
+      - '!Documentation/**'
+      - '!LICENSES/**'
+      - '!**/*.md'
+      - '!**/*.rst'
+      - '!tools/aurora-sep/**'
+      - '!.github/**'
+      - '.github/workflows/host-tests.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# Use the event's merge commit for PRs. Fork and bot PRs stay on GitHub.
 concurrency:
-  group: host-tests-${{ github.event.pull_request.number || github.ref }}
+  group: host-tests-${{ format('{0}-{1}', github.event_name, github.ref) }}
   cancel-in-progress: true
 
 env:
@@ -26,13 +40,19 @@ env:
 
 jobs:
   host-tests:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    runs-on: >-
+      ${{ github.repository == 'aurora-silicon/linux' &&
+          (github.event_name != 'pull_request' ||
+           (github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) &&
+          'namespace-profile-linux-amd64-build' || 'ubuntu-24.04' }}
+    # Allow for contention. run-host-tests.py --timeout still bounds each suite.
+    timeout-minutes: 40
     steps:
       # Negative controls read older revisions with `git show`, so keep the
       # whole history. Trees and blobs of old commits load on demand.
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
           filter: tree:0
 
@@ -40,11 +60,13 @@ jobs:
         with:
           python-version: '3.14'
 
-      - name: Cache the Rust toolchain
-        uses: actions/cache@v4
+      # Cache entries written on PR merge refs cannot warm other PRs.
+      - name: Restore the main branch Rust toolchain
+        id: rust-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.rustup/toolchains/${{ env.RUST_VERSION }}-x86_64-unknown-linux-gnu
-          key: rustup-${{ runner.os }}-${{ env.RUST_VERSION }}
+          key: rustup-host-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}
 
       - name: Pin the host toolchains
         run: |
@@ -61,8 +83,18 @@ jobs:
           command -v fdtget >/dev/null || need="$need device-tree-compiler"
           dpkg -s "libclang-rt-$CLANG_VERSION-dev" >/dev/null 2>&1 || need="$need libclang-rt-$CLANG_VERSION-dev"
           if [ -n "$need" ]; then
-            sudo apt-get update -q
-            sudo apt-get install -y -q $need
+            # Avoid the hosted runner's Azure mirror after repeated DNS failures,
+            # and drop third-party apt sources (e.g. packages.microsoft.com) so
+            # their transient 403/5xx errors do not abort APT::Update::Error-Mode=any.
+            if [ -f /etc/apt/apt-mirrors.txt ]; then
+              printf '%s\n' 'https://archive.ubuntu.com/ubuntu/' 'https://security.ubuntu.com/ubuntu/' | \
+                sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+            fi
+            if [ -d /etc/apt/sources.list.d ]; then
+              sudo find /etc/apt/sources.list.d -maxdepth 1 -type f ! -name 'ubuntu.sources' -delete
+            fi
+            sudo apt-get update -q -o APT::Update::Error-Mode=any -o Acquire::Retries=3
+            sudo apt-get install -y -q -o Acquire::Retries=3 $need
           fi
           # The tests call clang, ld.lld, cc and gcc by name.
           bin="$RUNNER_TEMP/toolchain"
@@ -82,13 +114,30 @@ jobs:
           cc --version | head -1
           git --version
 
+      - name: Seed the shared Rust toolchain from main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.rustup/toolchains/${{ env.RUST_VERSION }}-x86_64-unknown-linux-gnu
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+
       - name: Run the host tests
         run: python3 -I tools/asahi/run-host-tests.py --jobs "$(nproc)" --work "$RUNNER_TEMP/host-tests"
+
+      - name: Show memory and out-of-memory kills after a failure
+        # A test killed by SIGKILL with no timeout is most often the OOM killer (an infrastructure failure, re-run it).
+        if: failure()
+        run: |
+          free -m
+          sudo dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -n 20 || true
 
       - name: Keep the logs of a failed run
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: host-test-logs
-          path: ${{ runner.temp }}/host-tests/**/log
+          # A suite's per-case reasons (apple-dcp out/<case>-failure.log) ride along with the run logs.
+          path: |
+            ${{ runner.temp }}/host-tests/**/log
+            ${{ runner.temp }}/host-tests/**/*-failure.log
           retention-days: 14

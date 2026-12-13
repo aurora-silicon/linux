@@ -44,10 +44,16 @@
 #define TAS2764_DVC_MAX	0xc9
 
 #define TAS2764_CHNL_0  TAS2764_REG(0X0, 0x03)
+#define TAS2764_AMP_GAIN_MAX	0x14
 
 /* Miscellaneous */
 #define TAS2764_MISC_CFG1		TAS2764_REG(0x0, 0x06)
 #define TAS2764_MISC_CFG1_OCE_RETRY_SHIFT  5
+
+/* TAS2764 data sheet: MISC_CFG2, reset 0x20 */
+#define TAS2764_MISC_CFG2		TAS2764_REG(0x0, 0x07)
+#define TAS2764_MISC_CFG2_SDZ_MODE	GENMASK(7, 6)
+#define TAS2764_MISC_CFG2_SDZ_MODE_IMMEDIATE	BIT(6)
 
 /* TDM Configuration Reg0 */
 #define TAS2764_TDM_CFG0		TAS2764_REG(0X0, 0x08)
@@ -129,9 +135,9 @@
 
 /* Clock/IRQ Settings */
 #define TAS2764_INT_CLK_CFG             TAS2764_REG(0x0, 0x5c)
+#define TAS2764_INT_CLK_CFG_IRQZ_CLR    BIT(2)
 /* BCLK/FS ratio code, written by macOS for the J873 speaker frame */
 #define TAS2764_CLK_CFG                 TAS2764_REG(0x0, 0x60)
-#define TAS2764_INT_CLK_CFG_IRQZ_CLR    BIT(2)
 
 #define TAS2764_BOP_CFG0                TAS2764_REG(0X0, 0x1d)
 /* BOP_CFG0 to BOP_CFG24, page 0 0x1d to 0x34 */

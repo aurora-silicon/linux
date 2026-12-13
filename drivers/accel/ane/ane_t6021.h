@@ -322,6 +322,7 @@ enum ane_t6021_csne_cmd {
 	CSNE_CMD_POWER_DEVICE_ON	= 0x0013,
 	CSNE_CMD_IPC_ENDPOINT_SET	= 0x0015,
 	CSNE_CMD_IPC_ENDPOINT_UNSET	= 0x0016,
+	CSNE_CMD_CH_PROPERTY_WRITE	= 0x001f,
 	CSNE_CMD_LOAD_PROGRAM		= 0x0200,
 	CSNE_CMD_CREATE_PROCESS		= 0x0202,
 	CSNE_CMD_PROCEDURE_CALL	= 0x0204,
@@ -773,6 +774,11 @@ struct ane_asc_tunables;
  */
 struct ane_t602x_soc {
 	const struct ane_fw_platform *platform;
+	/*
+	 * Taken instead of the legacy path only when the boot loader hands the
+	 * preload over (ane_fw_preload_handoff(); T8112 on a 27.2 stub).
+	 */
+	const struct ane_fw_platform *handoff_platform;
 	u32 soc;
 	u32 soc_revision;
 	bool revision_fuse;

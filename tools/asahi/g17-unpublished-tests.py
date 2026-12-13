@@ -25,7 +25,8 @@ impl Status {fn get(&self)->i32{0}}
 impl Completion {fn status(&self)->Status{Status} fn fail_unpublished(&self,_:i32){} fn scheduler_fence(&self)->Fence{0}}
 impl Packet {fn is_published(&self)->bool{false} fn engine(&self)->Engine{Engine::Compute}}
 struct DeferredBatch;
-impl DeferredBatch {fn finish(&mut self){}}
+type PublicationBatch<'a> = DeferredBatch;
+impl DeferredBatch {fn finish_batch(&mut self){}}
 mod job {pub trait Backend{fn fail_vm(&self,error:i32);}}
 struct Backend {q:std::cell::RefCell<Queue>,owner:u64,context:Arc<Context>}
 impl job::Backend for Backend {fn fail_vm(&self,_:i32){panic!("nonfatal first submit must leave logical owner open")}}
@@ -46,11 +47,11 @@ fn main(){
    let context=q.binding.as_ref().unwrap().context.clone();
    if predecessor!=0 {
     let old=Context::new(100+owner,&live);
-    q.previous=Some(Previous{binding:if predecessor==1{Some(Binding{context:old.clone()})}else{None},context:old,publication:None});
+    q.previous=Some(Previous{binding:if predecessor==1{Some(Binding{context:old.clone()})}else{None},context:old,publication:None,moved:false});
    }
    channels.push(Backend{q:std::cell::RefCell::new(q),owner,context});
   }
-  let packet=Arc::new(Packet{completion:Arc::new(Completion)});
+  let packet=command(1);
   for b in &channels {
    assert_eq!(b.finish_publication(&packet,Err(ENOMEM),&mut DeferredBatch),Err(ENOMEM));
    let q=b.q.borrow();assert!(q.reusable(),"failed open-owner first submit must return channel");
@@ -64,12 +65,12 @@ fn main(){
   match guard {
    0=>q.unpublished_binding=false,
    1=>q.exit=Some(Exit{phase:Phase::Acknowledged}),
-   2=>q.active.push(Active{packet:Arc::new(Packet{completion:Arc::new(Completion)}),ticket:None,qos_pending:false}).unwrap(),
-   3=>q.replays.push(Arc::new(Packet{completion:Arc::new(Completion)})).unwrap(),
+   2=>q.active.push(Active{packet:command(1),ticket:None,observed:None,qos_pending:false,stamps_owed:false}).unwrap(),
+   3=>q.replays.push(command(1)).unwrap(),
    4=>q.growing=true,
    5=>q.quarantined=true,
    6=>q.awaiting_witness=true,
-   7=>q.previous=Some(Previous{context:context.clone(),binding:None,publication:Some((1,1))}),
+   7=>q.previous=Some(Previous{context:context.clone(),binding:None,publication:Some((1,1)),moved:false}),
    8=>q.pool_phase=PoolPhase::ReleaseSent(3),
    9=>owner=3,
    10=>ctx=Context::new(4,&live),
@@ -91,7 +92,9 @@ fn main(){
 def main():
     source=fixture()
     compute=(ROOT/'queue/compute.rs').read_text()
-    assert compute.count('visible = true;\n                self.unpublished_binding = false;')==2
+    # Every publication path (G17P shared, G17P, M5) clears the unpublished
+    # binding exactly when its record becomes firmware-visible.
+    assert compute.count('visible = true;\n                self.unpublished_binding = false;')==3
     backend=(ROOT/'runtime/backend.rs').read_text()
     assert 'if !lease.is_current() { drop(state); drop(lease); continue; }' in backend
     no_kill, count = re.subn(r'\|\|\s*self\.exit\.is_some\(\)\s*(?=\|\|\s*self\.active\.len\s*!=\s*0)', '', source)
