@@ -14666,5 +14666,14 @@ mod tests {
         let t8132 = ok!(chip::lookup_by_id(0x8132));
         assert!(t6030.has_flag(chip::CHIP_F_RENDER_BESIDE_LONG_COMPUTE));
         assert!(!t8132.has_flag(chip::CHIP_F_RENDER_BESIDE_LONG_COMPUTE));
+
+    fn test_sleep_after_commit_and_fabric_snapshot() {
+        use fw::{sleep_after_commit, SleepOutcome};
+
+        assert_eq!(sleep_after_commit(false, false), SleepOutcome::Running);
+        assert_eq!(sleep_after_commit(false, true), SleepOutcome::Running);
+        assert_eq!(sleep_after_commit(true, false), SleepOutcome::HoldStopped);
+        assert_eq!(sleep_after_commit(true, true), SleepOutcome::Restart);
+        assert_eq!(shim::sleep_fabric_selftest(), 0);
     }
 }

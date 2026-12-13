@@ -122,6 +122,58 @@ impl Drop for AuroraPlatformData<'_> {
     }
 }
 
+struct AuroraSleepOps(bindings::dev_pm_ops);
+
+// SAFETY: Immutable table of plain C function pointers.
+unsafe impl Sync for AuroraSleepOps {}
+
+/// # Safety
+/// `dev` must be bound to `AuroraPlatformDriver` for the duration of the PM callback.
+unsafe fn aurora_sleep_data<'a>(dev: *mut bindings::device) -> &'a AuroraPlatformData<'a> {
+    // SAFETY: Platform driver probe stores `Pin<KBox<AuroraPlatformData>>` as drvdata.
+    unsafe { &*bindings::dev_get_drvdata(dev).cast() }
+}
+
+unsafe extern "C" fn aurora_pm_prepare(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Called by PM core while device is bound.
+    let data = unsafe { aurora_sleep_data(dev) };
+    let deep = crate::shim::sleep_via_firmware();
+    kernel::error::from_result(|| data.fw.sleep_prepare(deep).map(|()| 0))
+}
+
+unsafe extern "C" fn aurora_pm_complete(dev: *mut bindings::device) {
+    // SAFETY: Called by PM core while device is bound.
+    let data = unsafe { aurora_sleep_data(dev) };
+    data.fw.sleep_complete();
+}
+
+unsafe extern "C" fn aurora_pm_suspend_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Called by PM core while device is bound.
+    let data = unsafe { aurora_sleep_data(dev) };
+    crate::shim::sleep_pd_suspend_noirq_hold(dev, data.fw.sleep_holds_pd())
+}
+
+unsafe extern "C" fn aurora_pm_resume_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    crate::shim::sleep_pd_resume_noirq(dev)
+}
+
+unsafe extern "C" fn aurora_pm_restore_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Called by PM core while device is bound.
+    let data = unsafe { aurora_sleep_data(dev) };
+    data.fw.hib_restore_contain();
+    0
+}
+
+static AURORA_PM_OPS: AuroraSleepOps = AuroraSleepOps(bindings::dev_pm_ops {
+    prepare: Some(aurora_pm_prepare),
+    complete: Some(aurora_pm_complete),
+    suspend_noirq: Some(aurora_pm_suspend_noirq),
+    resume_noirq: Some(aurora_pm_resume_noirq),
+    restore_noirq: Some(aurora_pm_restore_noirq),
+    // SAFETY: All-zero represents absent optional PM callbacks.
+    ..unsafe { core::mem::zeroed() }
+});
+
 kernel::of_device_table!(
     OF_TABLE,
     <AuroraPlatformDriver as platform::Driver>::IdInfo,
@@ -142,6 +194,10 @@ impl platform::Driver for AuroraPlatformDriver {
     type Data<'bound> = AuroraPlatformData<'bound>;
 
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
+
+    fn pm_ops() -> Option<&'static bindings::dev_pm_ops> {
+        Some(&AURORA_PM_OPS.0)
+    }
 
     /// No manual unbind: once probed, the GPU firmware runs until reboot (see `retain_module`).
     fn suppress_bind_attrs() -> bool {
@@ -180,6 +236,7 @@ impl platform::Driver for AuroraPlatformDriver {
                 spec.is_classic(),
                 spec.has_flag(crate::chip::CHIP_F_PMP_GPU_PREP),
             )?;
+            crate::shim::sleep_pd_init(raw_dev)?;
 
             let mask = DmaMask::new::<42>();
             // SAFETY: DMA mask setup during probe before any DMA allocations.

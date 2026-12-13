@@ -2039,10 +2039,153 @@ pub(crate) fn trace_complete(
     unsafe { aurora_trace_complete(qid, stamp, hw_stamp, gpu_start, gpu_end, raw) };
 }
 
-/// Dynamic uclamp_min hint strictly above all non-P CPU clusters (E-cores, M-cores) and below
-/// top P-core capacity, derived from `arch_scale_cpu_capacity()` (linux#5532, linux#5608).
-#[inline]
 pub(crate) fn pcore_wait_util_min() -> u32 {
     // SAFETY: reads immutable per-CPU capacity tables via `for_each_possible_cpu`.
     unsafe { aurora_shim_pcore_wait_util_min() }
+}
+
+#[allow(improper_ctypes)]
+extern "C" {
+    fn aurora_shim_work_flush(work_ctx: *mut c_void);
+    fn aurora_shim_clpc_release_now(ctx: *mut ClpcCtx);
+    fn aurora_sleep_pd_init(dev: *mut bindings::device) -> c_int;
+    fn aurora_sleep_pd_suspend_noirq_hold(dev: *mut bindings::device, hold_firmware: bool) -> c_int;
+    fn aurora_sleep_pd_resume_noirq(dev: *mut bindings::device) -> c_int;
+    fn aurora_sleep_via_firmware() -> bool;
+    fn aurora_sleep_resume_via_firmware() -> bool;
+    fn aurora_g16_fabric_capture(dev: *mut bindings::device);
+    fn aurora_sleep_pmp_request(dev: *mut bindings::device, enable: bool) -> c_int;
+    fn aurora_sleep_power_raise(dev: *mut bindings::device, saved: u32) -> c_int;
+    fn aurora_sleep_power_auto_on(dev: *mut bindings::device, saved: u32) -> c_int;
+    fn aurora_sleep_power_lower(dev: *mut bindings::device) -> c_int;
+    fn aurora_sleep_commit_prepare_classic(
+        dev: *mut bindings::device,
+        rtk: *mut bindings::apple_rtkit,
+        quiet: bool,
+    ) -> *mut c_void;
+    fn aurora_sleep_commit_prepare_sksm(
+        dev: *mut bindings::device,
+        rtk_pri: *mut bindings::apple_rtkit,
+        rtk_sec: *mut bindings::apple_rtkit,
+        mbox_pri: *mut AppleMbox,
+        mbox_sec: *mut AppleMbox,
+        bridge: bool,
+    ) -> *mut c_void;
+    fn aurora_sleep_commit_finish(commit: *mut c_void, saved_out: *mut u32) -> bool;
+    fn aurora_sleep_rtkit_warm_restart(rtk: *mut bindings::apple_rtkit) -> c_int;
+    fn aurora_sleep_rtkit_resume_rx(rtk: *mut bindings::apple_rtkit);
+    #[cfg(CONFIG_KUNIT)]
+    fn aurora_sleep_fabric_selftest() -> c_int;
+}
+
+pub(crate) fn work_flush(work: *mut WorkCtx) {
+    if !work.is_null() {
+        // SAFETY: `work` was allocated by `aurora_shim_work_alloc` and is still live.
+        unsafe { aurora_shim_work_flush(work.cast()) };
+    }
+}
+
+pub(crate) fn clpc_release_now(ctx: *mut ClpcCtx) {
+    if !ctx.is_null() {
+        // SAFETY: `ctx` outlives all sleep callbacks while device is bound.
+        unsafe { aurora_shim_clpc_release_now(ctx) };
+    }
+}
+
+pub(crate) fn sleep_pd_init(dev: *mut bindings::device) -> Result {
+    // SAFETY: `dev` is being probed; devres lifetime matches binding.
+    to_result(unsafe { aurora_sleep_pd_init(dev) })
+}
+
+pub(crate) fn sleep_pd_suspend_noirq_hold(dev: *mut bindings::device, hold_firmware: bool) -> c_int {
+    // SAFETY: called by PM core while device is bound.
+    unsafe { aurora_sleep_pd_suspend_noirq_hold(dev, hold_firmware) }
+}
+
+pub(crate) fn sleep_pd_resume_noirq(dev: *mut bindings::device) -> c_int {
+    // SAFETY: called by PM core while device is bound.
+    unsafe { aurora_sleep_pd_resume_noirq(dev) }
+}
+
+pub(crate) fn sleep_via_firmware() -> bool {
+    // SAFETY: reads PM core global flag.
+    unsafe { aurora_sleep_via_firmware() }
+}
+
+pub(crate) fn sleep_resume_via_firmware() -> bool {
+    // SAFETY: reads PM core global flag.
+    unsafe { aurora_sleep_resume_via_firmware() }
+}
+
+pub(crate) fn g16_fabric_capture(dev: *mut bindings::device) {
+    if !dev.is_null() {
+        // SAFETY: `dev` is live during probe with ps_gfx actively powered.
+        unsafe { aurora_g16_fabric_capture(dev) };
+    }
+}
+
+pub(crate) fn sleep_pmp_request(dev: *mut bindings::device, enable: bool) -> Result {
+    // SAFETY: `dev` is bound.
+    to_result(unsafe { aurora_sleep_pmp_request(dev, enable) })
+}
+
+pub(crate) fn sleep_power_raise(dev: *mut bindings::device, saved: u32) -> Result {
+    // SAFETY: `dev` is bound.
+    to_result(unsafe { aurora_sleep_power_raise(dev, saved) })
+}
+
+pub(crate) fn sleep_power_auto_on(dev: *mut bindings::device, saved: u32) -> Result {
+    // SAFETY: `dev` is bound.
+    to_result(unsafe { aurora_sleep_power_auto_on(dev, saved) })
+}
+
+pub(crate) fn sleep_power_lower(dev: *mut bindings::device) -> Result {
+    // SAFETY: `dev` is bound.
+    to_result(unsafe { aurora_sleep_power_lower(dev) })
+}
+
+pub(crate) fn sleep_commit_prepare_classic(
+    dev: *mut bindings::device,
+    rtk: *mut bindings::apple_rtkit,
+    quiet: bool,
+) -> *mut c_void {
+    // SAFETY: `dev` and `rtk` are live while device is bound.
+    unsafe { aurora_sleep_commit_prepare_classic(dev, rtk, quiet) }
+}
+
+pub(crate) fn sleep_commit_prepare_sksm(
+    dev: *mut bindings::device,
+    rtk_pri: *mut bindings::apple_rtkit,
+    rtk_sec: *mut bindings::apple_rtkit,
+    mbox_pri: *mut AppleMbox,
+    mbox_sec: *mut AppleMbox,
+    bridge: bool,
+) -> *mut c_void {
+    // SAFETY: pointers are live while device is bound.
+    unsafe { aurora_sleep_commit_prepare_sksm(dev, rtk_pri, rtk_sec, mbox_pri, mbox_sec, bridge) }
+}
+
+pub(crate) fn sleep_commit_finish(commit: *mut c_void) -> (bool, u32) {
+    let mut saved = 0u32;
+    // SAFETY: `commit` was returned by `sleep_commit_prepare_*` and is consumed once here.
+    let ran = unsafe { aurora_sleep_commit_finish(commit, &mut saved) };
+    (ran, saved)
+}
+
+pub(crate) fn sleep_rtkit_warm_restart(rtk: *mut bindings::apple_rtkit) -> Result {
+    // SAFETY: `rtk` is live after wake.
+    to_result(unsafe { aurora_sleep_rtkit_warm_restart(rtk) })
+}
+
+pub(crate) fn sleep_rtkit_resume_rx(rtk: *mut bindings::apple_rtkit) {
+    if !rtk.is_null() {
+        // SAFETY: `rtk` is live.
+        unsafe { aurora_sleep_rtkit_resume_rx(rtk) };
+    }
+}
+
+#[cfg(CONFIG_KUNIT)]
+pub(crate) fn sleep_fabric_selftest() -> c_int {
+    // SAFETY: self-contained KUnit selftest using heap memory.
+    unsafe { aurora_sleep_fabric_selftest() }
 }
