@@ -733,6 +733,8 @@ struct dcp_indicator_frame {
 	struct dcp_rect src;
 	/* In native scanout coordinates; the swap adds the notch rows. */
 	struct dcp_rect dst;
+	/* Visible indicator bounds in native scanout coordinates (no min-surface pad). */
+	struct dcp_rect vis;
 	bool used_dot;
 };
 
