@@ -1067,7 +1067,7 @@ struct apple_dcp {
  struct { bool active; } split;
  bool external_h17p, external_stop_deferred, soft_dpms, typec_output, usb4_output;
  bool typec_cable_connected, typec_crtc_off, external_native, ext_relinking;
- bool t6041_dpms, dpms_stop_ok;
+ bool t6041_dpms, dpms_stop_ok, t6041_ext_idle;
  /* The fixed-HDMI standby hold; these Type-C cases never take it. */
  bool hdmi_off_ready, hdmi_crtc_off;
  int hdmi_off_lock;
@@ -1133,7 +1133,13 @@ static int dcp_dptx_disconnect(struct apple_dcp *d, u32 port)
 { disconnects++; d->dptxport[port].connected = false; return 0; }
 static void dcp_external_retry(struct apple_dcp *d, const char *why, int error, int delay)
 { (void)d; (void)why; (void)error; (void)delay; retries++; }
-static bool gpiod_get_value_cansleep(void *gpio) { (void)gpio; return false; }
+static int idle_kicks;
+static void dcp_ext_idle_kick(struct apple_dcp *d)
+{
+ assert(!d->dptxport[0].connected && disconnects == 1);
+ idle_kicks++;
+}
+static int gpiod_get_value_cansleep(void *gpio) { return *(int *)gpio; }
 static void disconnected_hpd_event(struct apple_connector *connector) { (void)connector; }
 /* The CRTC turned off, under hpd_mutex, for a display still attached. */
 static void dcp_typec_crtc_turned_off(struct apple_dcp *d)
@@ -1155,7 +1161,7 @@ static void init(u64 released, u64 claimed)
  dcp.typec_reconnect_wq.pending = true;
  connector.connected = true;
  poweroffs = dpms_offs = hpd_drops = disconnects = retries = av_disconnects = 0;
- present_in_flight = false; watchdog_keeps = 0;
+ present_in_flight = false; watchdog_keeps = idle_kicks = 0;
 }
 int main(void)
 {
@@ -1207,6 +1213,19 @@ int main(void)
  init(0, 0); dcp.typec_output = false; dcp.t6041_dpms = true; dcp.dpms_stop_ok = false;
  dcp_poweroff(&pdev);
  assert(dpms_offs == 1 && poweroffs == 1);
+ /* An HDMI unplug can precede CRTC shutdown. Rearm idle only after
+  * releasing DPTX, with a confirmed low HPD and runtime idle enabled. */
+ for (int enabled = 0; enabled <= 1; enabled++) {
+  for (int hpd = -1; hpd <= 1; hpd++) {
+   init(0, 0);
+   dcp.typec_output = false;
+   dcp.hdmi_hpd = &hpd;
+   dcp.t6041_ext_idle = enabled;
+   dcp_poweroff(&pdev);
+   assert(poweroffs == 1 && disconnects == (hpd == 0));
+   assert(idle_kicks == (enabled && hpd == 0));
+  }
+ }
  puts("stale CRTC power-off ownership passed");
  return 0;
 }
@@ -1409,6 +1428,7 @@ def teardown(root):
     files = {n: (root / f).read_text() for n, f in {
         'atc': 'drivers/phy/apple/atc.c',
         'dp': 'drivers/phy/apple/atc-j700-dp.h',
+        'tunnel': 'drivers/phy/apple/atc-tunnel.h',
         'phy': 'drivers/phy/phy-core.c',
         'core': 'drivers/usb/dwc3/core.c',
         'apple': 'drivers/usb/dwc3/dwc3-apple.c',
@@ -1484,7 +1504,7 @@ def teardown(root):
     context = (fn('atc', 'core_read32') + '\n' + fn('atc', 'atcphy_get_mode_config') + '\n' + fn('atc', 'j700_field_update') + '\n' + files['dp'][files['dp'].index('/* Masks are the union'):files['dp'].index('/* Retry only the idle operations')])
     functions = atc_cio_helpers(files['atc']) + atc_cfg_helpers(files['atc']) + '\n\n'.join(fn(n, name) for n, group in names.items() for name in group)
     definitions = []
-    lines = iter(files['atc'].splitlines())
+    lines = iter((files['atc'] + '\n' + files['tunnel']).splitlines())
     for line in lines:
         if not line.startswith('#define '):
             continue
