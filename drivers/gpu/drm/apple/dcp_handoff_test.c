@@ -51,8 +51,7 @@ static void dcp_handoff_external_idle(struct kunit *test)
 
 	/*
 	 * Other bits in either register do not change the answer. RUNNING is
-	 * left out of them: apple_dcp_coprocessor_is_active() reads it as an
-	 * active processor, and whether the check should refuse it next to
+	 * left out of them: whether the idle check should refuse it next to
 	 * STOPPED and IDLE is not this test's to pin.
 	 */
 	KUNIT_EXPECT_TRUE(test, dcp_external_is_idle(dcp_handoff_coproc(test, ~0u, others)));

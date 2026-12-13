@@ -170,6 +170,8 @@ static void dcp_peer_drop_locked(struct apple_dcp *owner, struct apple_dcp *peer
 	peer->peer_owner = NULL;
 	owner->peer_reserved = NULL;
 	owner->peer_active = false;
+	dcp_fabric_pmp_idle(owner);
+	dcp_fabric_pmp_idle(peer);
 	dev_info(owner->dev, "peer %s no longer reserved: it drives a display of its own\n",
 		 dev_name(peer->dev));
 }
@@ -188,6 +190,8 @@ void dcp_peer_release_26_6(struct apple_dcp *dcp)
 		peer->peer_owner = NULL;
 		dcp->peer_reserved = NULL;
 		dcp->peer_active = false;
+		dcp_fabric_pmp_idle(dcp);
+		dcp_fabric_pmp_idle(peer);
 	}
 }
 
@@ -202,18 +206,24 @@ static void dcp_peer_forget(struct apple_dcp *dcp)
 	guard(mutex)(&dcp_peer_lock);
 	dcp->peer_unbinding = true;
 	if (dcp->peer_reserved) {
-		dcp->peer_reserved->peer_owner = NULL;
-		memset(&dcp->peer_reserved->peer_tiling, 0,
-		       sizeof(dcp->peer_reserved->peer_tiling));
+		struct apple_dcp *peer = dcp->peer_reserved;
+
+		peer->peer_owner = NULL;
+		memset(&peer->peer_tiling, 0,
+		       sizeof(peer->peer_tiling));
 		dcp->peer_reserved = NULL;
 		memset(&dcp->peer_tiling, 0, sizeof(dcp->peer_tiling));
+		dcp_fabric_pmp_idle(peer);
 	}
 	if (dcp->peer_owner) {
-		memset(&dcp->peer_owner->peer_tiling, 0,
-		       sizeof(dcp->peer_owner->peer_tiling));
+		struct apple_dcp *owner = dcp->peer_owner;
+
+		memset(&owner->peer_tiling, 0,
+		       sizeof(owner->peer_tiling));
 		memset(&dcp->peer_tiling, 0, sizeof(dcp->peer_tiling));
-		dcp->peer_owner->peer_reserved = NULL;
+		owner->peer_reserved = NULL;
 		dcp->peer_owner = NULL;
+		dcp_fabric_pmp_idle(owner);
 	}
 }
 

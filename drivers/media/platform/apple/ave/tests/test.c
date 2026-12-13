@@ -87,6 +87,9 @@ static void facts(void)
 
 	assert(ave_layout_for_crc(AVE_FW_TEXT_CRC_T6020_6070) == &ave_layout_6070_11_1);
 	assert(!ave_layout_for_crc(AVE_FW_TEXT_CRC_T6020_6070 ^ 1));
+	/* Admit the normalized H14C identity, never the J414c loader CRC. */
+	assert(ave_layout_for_crc(AVE_FW_TEXT_CRC_T6021_6070) == &ave_layout_6070_11_1);
+	assert(!ave_layout_for_crc(0x6fbc7f77));
 
 	/* The M1 Max image runs the M1 Pro's 6070.11.1 command layout. */
 	dev.text_crc = AVE_FW_TEXT_CRC_T6001_6070;
