@@ -798,6 +798,68 @@ fn render_covered(cmd: &ring::DecodedCmd) -> bool {
     cmd.render.ta_prior_render != 0 || cmd.render.frag_prior_render != 0
 }
 
+/// The newest earlier render sequence `cmd` depends on (0 for none).
+fn render_prefix_target(cmd: &DecodedCmd) -> u64 {
+    let r = &cmd.render;
+    let back = match (r.ta_prior_render, r.frag_prior_render) {
+        (0, 0) => return 0,
+        (a, 0) | (0, a) => a,
+        (a, b) => a.min(b),
+    };
+    cmd.rseq.saturating_sub(back)
+}
+
+/// Whether two renders `cmds[i]` and `cmds[j]` (`i < j`) in one admitted batch have no
+/// inter-member dependency (direct or compute-mediated) and disjoint attachments.
+fn renders_independent(cmds: &[DecodedCmd], i: usize, j: usize) -> bool {
+    let (a, b) = (&cmds[i], &cmds[j]);
+    if render_prefix_target(b) >= a.rseq {
+        return false;
+    }
+    let fa = Footprint::of(a);
+    let fb = Footprint::of(b);
+    if render_covered(b) {
+        match (fa.as_ref(), fb.as_ref()) {
+            (Some(fa), Some(fb)) if !fa.overlaps(fb) => {}
+            _ => return false,
+        }
+    } else if let (Some(fa), Some(fb)) = (fa.as_ref(), fb.as_ref()) {
+        if fa.overlaps(fb) {
+            return false;
+        }
+    }
+    if b.render.ta_prior_compute != 0 || b.render.frag_prior_compute != 0 {
+        let compute_dep = cmds[i + 1..j]
+            .iter()
+            .any(|c| ring::render_target(c).is_some_and(|t| t >= a.rseq));
+        if compute_dep {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether render `cmds[ci]` belongs to an independent multi-render burst in `cmds` (sharing a
+/// common prior render or carrying no inter-member dependency, with disjoint attachments),
+/// eligible to spread across an already-bound sibling render pair even when `sustained()` is
+/// false.
+pub(crate) fn independent_render_burst(cmds: &[DecodedCmd], ci: usize) -> bool {
+    let render_ty = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+    if cmds.get(ci).is_none_or(|c| c.pkt_type != render_ty) {
+        return false;
+    }
+    for (other, c) in cmds.iter().enumerate() {
+        if other == ci || c.pkt_type != render_ty {
+            continue;
+        }
+        let (i, j) = if other < ci { (other, ci) } else { (ci, other) };
+        if renders_independent(cmds, i, j) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Renders a busy pair of a queue running sustained heavy renders holds before its next render goes
 /// to the queue's idle pair (stock `SIBLING_BACKLOG`, g17/pairs.rs:180-183).
 const RENDER_SIBLING_BACKLOG: usize = 1;
@@ -806,6 +868,9 @@ const RENDER_SIBLING_BACKLOG: usize = 1;
 /// g17/queue/admission.rs:357-470). `pairs` holds, for each pair of the queue (its own first), its
 /// renders in flight, the order it last took a render in (0: never) and whether it runs sustained
 /// heavy renders; a second pair claimed but not bound yet is idle with order 0.
+/// - With `spread` (an independent render burst on an already-bound sibling pair, and no
+///   overlapping `join`), pick the least loaded pair (oldest order on ties) so independent
+///   bursts run in parallel across both pairs even when `sustained()` was cleared by short renders.
 /// - With two pairs, a busy pair below `depth` takes the render: the most loaded, or, once a pair
 ///   runs sustained heavy renders, the least loaded while it holds at most
 ///   `RENDER_SIBLING_BACKLOG`.
@@ -819,6 +884,7 @@ pub(crate) fn render_pair(
     pairs: &[(usize, u64, bool)],
     depth: usize,
     join: Option<usize>,
+    spread: bool,
 ) -> usize {
     if let Some(p) = join.filter(|&p| p < pairs.len()) {
         if pairs[p].0 < depth {
@@ -830,6 +896,13 @@ pub(crate) fn render_pair(
             .filter(|&(i, q)| i != p && q.0 < depth)
             .min_by_key(|&(i, q)| (q.0, u64::MAX - q.1, i))
             .map_or(p, |(i, _)| i);
+    }
+    if spread && pairs.len() > 1 {
+        return pairs
+            .iter()
+            .enumerate()
+            .min_by_key(|&(i, p)| (p.0, p.1, i))
+            .map_or(0, |(i, _)| i);
     }
     let busy = || {
         pairs
@@ -9329,8 +9402,10 @@ impl Queue {
                                 .zip(footprint.as_ref())
                                 .and_then(|(after, f)| self.render_overlap(&g, f, None, after))
                                 .map(|(pair, _, _)| pair);
+                            let spread =
+                                g.render_sibling.is_some() && independent_render_burst(&cmds, ci);
                             let Some(pair) =
-                                self.pick_render_pair(&mut g, join, ring_prod.is_some())
+                                self.pick_render_pair(&mut g, join, spread, ring_prod.is_some())
                             else {
                                 /* The second pair is bound on the backlog worker. */
                                 blocked = Some((ci, tmp_cons, None, KeepReason::Build));
@@ -13575,6 +13650,7 @@ impl Queue {
         &self,
         g: &mut QueueInner,
         join: Option<usize>,
+        spread: bool,
         from_kick: bool,
     ) -> Option<usize> {
         let mut pairs = [(0usize, 0u64, false); RENDER_PAIRS_MAX];
@@ -13590,7 +13666,9 @@ impl Queue {
             g.render_sibling_claimed = self.claim_render_sibling();
         }
         let held = if g.render_sibling_claimed { 2 } else { 1 };
-        let mut pair = render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX), join);
+        let spread = spread && g.render_sibling.is_some();
+        let mut pair =
+            render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX), join, spread);
         if pair == 1 && g.render_sibling.is_none() {
             let keep_claim = match sibling_bind(from_kick, g.render_sibling_quota.is_some()) {
                 SiblingBind::ClaimAndKeep => {

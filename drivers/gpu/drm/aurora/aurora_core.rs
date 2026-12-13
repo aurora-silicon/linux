@@ -8219,32 +8219,115 @@ mod tests {
         use queue::render_pair;
         let depth = queue::render_depth(true, 2);
         /* A queue's first render takes its own pair, its second pair claimed. */
-        assert_eq!(render_pair(&[(0, 0, false), (0, 0, false)], depth, None), 0);
+        assert_eq!(render_pair(&[(0, 0, false), (0, 0, false)], depth, None, false), 0);
         /* Short renders stay on the busy pair up to its depth, then take the idle one. */
-        assert_eq!(render_pair(&[(1, 5, false), (0, 0, false)], depth, None), 0);
+        assert_eq!(render_pair(&[(1, 5, false), (0, 0, false)], depth, None, false), 0);
         assert_eq!(
-            render_pair(&[(depth - 1, 5, false), (0, 0, false)], depth, None),
+            render_pair(&[(depth - 1, 5, false), (0, 0, false)], depth, None, false),
             0
         );
         assert_eq!(
-            render_pair(&[(depth, 5, false), (0, 0, false)], depth, None),
+            render_pair(&[(depth, 5, false), (0, 0, false)], depth, None, false),
             1
         );
-        assert_eq!(render_pair(&[(3, 5, false), (7, 6, false)], depth, None), 1);
+        assert_eq!(render_pair(&[(3, 5, false), (7, 6, false)], depth, None, false), 1);
         /* Sustained heavy renders: a busy pair holds one more, then the idle pair takes the
          * next, or the least loaded busy one. */
-        assert_eq!(render_pair(&[(1, 5, true), (0, 0, false)], depth, None), 0);
-        assert_eq!(render_pair(&[(2, 5, true), (0, 0, false)], depth, None), 1);
-        assert_eq!(render_pair(&[(2, 5, true), (1, 6, false)], depth, None), 1);
-        assert_eq!(render_pair(&[(3, 5, true), (2, 6, false)], depth, None), 1);
+        assert_eq!(render_pair(&[(1, 5, true), (0, 0, false)], depth, None, false), 0);
+        assert_eq!(render_pair(&[(2, 5, true), (0, 0, false)], depth, None, false), 1);
+        assert_eq!(render_pair(&[(2, 5, true), (1, 6, false)], depth, None, false), 1);
+        assert_eq!(render_pair(&[(3, 5, true), (2, 6, false)], depth, None, false), 1);
         /* Idle pairs: the one that took a render last. Full pairs: the least loaded. */
-        assert_eq!(render_pair(&[(0, 5, false), (0, 6, false)], depth, None), 1);
+        assert_eq!(render_pair(&[(0, 5, false), (0, 6, false)], depth, None, false), 1);
         assert_eq!(
-            render_pair(&[(depth, 6, false), (depth, 5, false)], depth, None),
+            render_pair(&[(depth, 6, false), (depth, 5, false)], depth, None, false),
             0
         );
         /* A queue holding one pair keeps it. */
-        assert_eq!(render_pair(&[(depth, 5, true)], depth, None), 0);
+        assert_eq!(render_pair(&[(depth, 5, true)], depth, None, false), 0);
+    }
+
+    /// Six independent small renders sharing a common prior render with disjoint attachments
+    /// spread evenly across pair 0 and pair 1 even when `heavy_run == 0` (`sustained == false`),
+    /// while dependent renders stay on pair 0 and keep full class-2 TA waits.
+    #[test]
+    fn test_render_pair_independent_burst() {
+        use queue::{cross_pair_prior, independent_render_burst, render_pair};
+        let depth = queue::render_depth(true, 2);
+        let mk_render = |rseq: u64, prior: u64, att_base: u64| {
+            let mut c = ring::DecodedCmd::zeroed();
+            c.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+            c.rseq = rseq;
+            c.render.ta_prior_render = prior;
+            c.render.frag_prior_render = prior;
+            c.attachments.ranges[0] = (att_base, att_base + 0x1000);
+            c.attachments.count = 1;
+            c
+        };
+
+        /* 6 independent renders sharing prior render 10 (distances 1..=6), disjoint attachments. */
+        let mut burst: KVec<ring::DecodedCmd> = KVec::new();
+        for i in 0..6u64 {
+            ok!(burst.push(mk_render(11 + i, 1 + i, 0x10_0000 + i * 0x10000), GFP_KERNEL));
+        }
+        let mut pairs = [(0usize, 0u64, false), (0usize, 0u64, false)];
+        let mut seq = 0u64;
+        let mut picked = [0usize; 6];
+        for ci in 0..6usize {
+            assert!(independent_render_burst(&burst, ci));
+            let p = render_pair(&pairs, depth, None, true);
+            picked[ci] = p;
+            seq += 1;
+            pairs[p].0 += 1;
+            pairs[p].1 = seq;
+            if ci > 0 {
+                assert_eq!(cross_pair_prior(&burst[ci], true), Some(10));
+            }
+            /* Every member still carries its render barrier (full same-pair class-2 TA wait). */
+            assert_ne!(burst[ci].render.ta_prior_render, 0);
+        }
+        assert_eq!(picked, [0, 1, 0, 1, 0, 1]);
+        assert_eq!((pairs[0].0, pairs[1].0), (3, 3));
+
+        /* 6 dependent renders (each depends on the immediately preceding render, back == 1):
+         * not an independent burst, so with heavy_run == 0 all stay on pair 0 with full waits. */
+        let mut chain: KVec<ring::DecodedCmd> = KVec::new();
+        for i in 0..6u64 {
+            ok!(chain.push(mk_render(11 + i, 1, 0x10_0000 + i * 0x10000), GFP_KERNEL));
+        }
+        let mut dep_pairs = [(0usize, 0u64, false), (0usize, 0u64, false)];
+        let mut dep_seq = 0u64;
+        for ci in 0..6usize {
+            assert!(!independent_render_burst(&chain, ci));
+            let p = render_pair(&dep_pairs, depth, None, false);
+            assert_eq!(p, 0);
+            dep_seq += 1;
+            dep_pairs[p].0 += 1;
+            dep_pairs[p].1 = dep_seq;
+        }
+        assert_eq!((dep_pairs[0].0, dep_pairs[1].0), (6, 0));
+
+        /* Overlapping attachments prevent burst spreading; join pins to the overlapping pair. */
+        let mut overlap: KVec<ring::DecodedCmd> = KVec::new();
+        ok!(overlap.push(mk_render(11, 1, 0x10_0000), GFP_KERNEL));
+        ok!(overlap.push(mk_render(12, 2, 0x10_0800), GFP_KERNEL));
+        assert!(!independent_render_burst(&overlap, 0));
+        assert!(!independent_render_burst(&overlap, 1));
+        assert_eq!(render_pair(&[(1, 1, false), (0, 0, false)], depth, Some(0), true), 0);
+
+        /* Compute-mediated dependency R0 -> C -> R1 is not independent. */
+        let mut mediated: KVec<ring::DecodedCmd> = KVec::new();
+        ok!(mediated.push(mk_render(11, 1, 0x10_0000), GFP_KERNEL));
+        let mut comp = ring::DecodedCmd::zeroed();
+        comp.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        comp.rseq = 11;
+        comp.compute.prior_render = 1;
+        ok!(mediated.push(comp, GFP_KERNEL));
+        let mut r1 = mk_render(12, 2, 0x20_0000);
+        r1.render.ta_prior_compute = 1;
+        ok!(mediated.push(r1, GFP_KERNEL));
+        assert!(!independent_render_burst(&mediated, 0));
+        assert!(!independent_render_burst(&mediated, 2));
     }
 
     /// Renders of a queue's two pairs are ordered by their footprints as stock plans an owner's
@@ -8290,15 +8373,15 @@ mod tests {
         /* The joined pair takes the render below its depth, else the least loaded other. */
         let depth = queue::render_depth(true, 2);
         assert_eq!(
-            render_pair(&[(3, 5, false), (1, 6, false)], depth, Some(0)),
+            render_pair(&[(3, 5, false), (1, 6, false)], depth, Some(0), false),
             0
         );
         assert_eq!(
-            render_pair(&[(depth, 5, false), (1, 6, false)], depth, Some(0)),
+            render_pair(&[(depth, 5, false), (1, 6, false)], depth, Some(0), false),
             1
         );
         assert_eq!(
-            render_pair(&[(depth, 5, false), (depth, 6, false)], depth, Some(0)),
+            render_pair(&[(depth, 5, false), (depth, 6, false)], depth, Some(0), false),
             0
         );
     }
