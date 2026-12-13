@@ -10052,8 +10052,13 @@ impl Queue {
                         let claim = if is_compute {
                             /* The queue's pipe, by its fences' context (`self.failed`'s). */
                             let pipe = shim::fence_context_seqno(self.failed.raw()).0;
-                            self.fw
-                                .classic_begin_compute(self.vm.id, pipe, turn, classic_rt)?
+                            self.fw.classic_begin_compute(
+                                self.vm.id,
+                                pipe,
+                                turn,
+                                classic_rt,
+                                self.stamp_slot.compute_ewma_us(),
+                            )?
                         } else {
                             let mesh = cmd.render.render_flags
                                 & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT
@@ -10330,8 +10335,12 @@ impl Queue {
                                 "compute doorbell refused",
                             );
                             pipe.registered = true;
-                            self.fw
-                                .classic_note_compute(self.vm.id, fence.clone(), classic_rt);
+                            self.fw.classic_note_compute(
+                                self.vm.id,
+                                fence.clone(),
+                                classic_rt,
+                                &self.stamp_slot,
+                            );
                             _manager_freed = match unit {
                                 Some(k) => self.fw.classic_scs_bind(k, &manager, &fence),
                                 None => self.fw.classic_base_bind(&manager, &fence),

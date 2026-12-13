@@ -63,6 +63,10 @@ pub(crate) const CHIP_F_M5_COMPUTE_RESOURCES: u32 = 1 << 8;
 /// `powered: Some(0x648)`, `idle_power_off: true`, which the T8132 runs). The G15S 26B123 layout
 /// keeps the GPU powered instead, without that byte (g16/hw.rs:497-517).
 pub(crate) const CHIP_F_IDLE_POWER_OFF: u32 = 1 << 9;
+/// Classic: a VM's renders may run concurrently with its own long compute dispatches
+/// (stock `Config::render_beside_long_compute`, linux#5575 / linux#5589). Left unset on parts
+/// where same-VM render + long compute loses the device (T8132, T8122).
+pub(crate) const CHIP_F_RENDER_BESIDE_LONG_COMPUTE: u32 = 1 << 12;
 
 /// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
 /// page whether it is powered, under the handoff lock (stock g16/hw.rs:1155-1159).
@@ -1215,7 +1219,7 @@ pub(crate) static CHIPS: [ChipSpec; 6] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         49152,
-        0,
+        CHIP_F_RENDER_BESIDE_LONG_COMPUTE,
         1,
         0x02_9000_0000,
         &MMIO_PROFILE_G15X,

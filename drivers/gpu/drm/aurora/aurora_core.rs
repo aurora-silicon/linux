@@ -14336,4 +14336,49 @@ mod tests {
     fn test_sg_seek_index_equivalence() {
         assert_eq!(shim::sg_seek_index_selftest(), 0);
     }
+
+    #[test]
+    fn test_classic_long_compute_render_separation() {
+        use fence::note_compute_ewma_us;
+        use fw::{
+            classic_compute_is_long, classic_long_compute_inflight_ns, classic_sends_long_compute,
+            CLASSIC_LONG_COMPUTE_EMA_US, CLASSIC_LONG_COMPUTE_INFLIGHT_NS,
+        };
+
+        /* EWMA step matches stock 50% decay clamped to [1, 100_000] us. */
+        assert_eq!(note_compute_ewma_us(0, 0), 1);
+        assert_eq!(note_compute_ewma_us(0, 400_000), 100_000);
+        assert_eq!(note_compute_ewma_us(100_000, 10_000), 55_000);
+        assert_eq!(note_compute_ewma_us(55_000, 10_000), 32_500);
+        assert!(classic_sends_long_compute(CLASSIC_LONG_COMPUTE_EMA_US));
+        assert!(!classic_sends_long_compute(CLASSIC_LONG_COMPUTE_EMA_US - 1));
+
+        /* Adaptive in-flight threshold: 2x EWMA clamped to [10 ms, 50 ms]. */
+        assert_eq!(
+            classic_long_compute_inflight_ns(0),
+            CLASSIC_LONG_COMPUTE_INFLIGHT_NS,
+        );
+        assert_eq!(
+            classic_long_compute_inflight_ns(3_000),
+            CLASSIC_LONG_COMPUTE_INFLIGHT_NS,
+        );
+        assert_eq!(classic_long_compute_inflight_ns(15_000), 30_000_000);
+        assert_eq!(classic_long_compute_inflight_ns(25_000), 50_000_000);
+        assert_eq!(classic_long_compute_inflight_ns(80_000), 50_000_000);
+
+        /* Started from max(published, pipe_retired): steady 25 ms dispatches stay non-long up to
+         * 50 ms; unknown history flips at 10 ms; known-long queues count as long immediately. */
+        let base = 1_000_000_000u64;
+        assert!(!classic_compute_is_long(0, base, base + 9_999_999));
+        assert!(classic_compute_is_long(0, base, base + 10_000_000));
+        assert!(!classic_compute_is_long(25_000, base, base + 49_999_999));
+        assert!(classic_compute_is_long(25_000, base, base + 50_000_000));
+        assert!(classic_compute_is_long(50_000, base, base));
+
+        /* Chip capability flag: T6030 permits same-VM overlap, T8132 separates them. */
+        let t6030 = ok!(chip::lookup_by_id(0x6030));
+        let t8132 = ok!(chip::lookup_by_id(0x8132));
+        assert!(t6030.has_flag(chip::CHIP_F_RENDER_BESIDE_LONG_COMPUTE));
+        assert!(!t8132.has_flag(chip::CHIP_F_RENDER_BESIDE_LONG_COMPUTE));
+    }
 }
