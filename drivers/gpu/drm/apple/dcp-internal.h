@@ -486,6 +486,11 @@ struct apple_dcp_hw_data {
 	 */
 	bool dptx_controller;
 	/*
+	 * The single DPTX port service is announced with unit == dcp->index
+	 * instead of unit 0 (T8140 external DCP on 26.x and 27.2).
+	 */
+	bool dptx_unit_is_index;
+	/*
 	 * With H17P firmware: a firmware-driven system sleep stops the internal processor's
 	 * firmware and powers it down, as DPMS off does, then restarts it warm, see
 	 * dcp_s2r_suspend(). @s2r_ext: the same for an external one, see dcp_s2r_ext_suspend().
