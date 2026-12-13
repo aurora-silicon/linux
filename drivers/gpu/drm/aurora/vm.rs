@@ -2118,15 +2118,28 @@ impl Vm {
         /* Bounding box of cached mappings inserted by earlier ops in this same batch, so an
          * intra-batch cached-map followed by an overlapping unmap/overwrite still downgrades. */
         let mut batch_cached: Option<(u64, u64)> = None;
+        /* Bounding box of leaves cleared by earlier UNMAP ops in this batch without a TLBI yet,
+         * so a subsequent overlapping MAP in the same batch still enforces break-before-make
+         * (linux#5448) while pure-unmap batches keep their single deferred TLBI. */
+        let mut pending_unmap: Option<(u64, u64)> = None;
         for ((op, bo_opt), pages) in ops.iter().zip(pages) {
+            let op_end = op.va + op.size;
             if let Some((bc_lo, bc_hi)) = batch_cached {
-                let op_end = op.va + op.size;
                 if op.va < bc_hi && op_end > bc_lo {
                     if let Some((lo, hi)) =
                         downgrade_cached_range(&mut g.pt, &mut g.mappings, op.va, op.size)
                     {
                         self.tlbi_range_or_dsb(asid, lo, hi - lo);
                     }
+                }
+            }
+            let is_map = op.op != uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP;
+            if is_map {
+                let cleared = g.pt.clear_range(op.va, op.size);
+                let hits_unmap = pending_unmap
+                    .is_some_and(|(pu_lo, pu_hi)| op.va < pu_hi && op_end > pu_lo);
+                if cleared != 0 || hits_unmap {
+                    self.tlbi_range_or_dsb(asid, op.va, op.size);
                 }
             }
             let mapped_bo = match op.op {
@@ -2160,7 +2173,12 @@ impl Vm {
                     None
                 }
                 _ => {
-                    g.pt.clear_range(op.va, op.size);
+                    if g.pt.clear_range(op.va, op.size) != 0 {
+                        pending_unmap = Some(match pending_unmap {
+                            Some((lo, hi)) => (lo.min(op.va), hi.max(op_end)),
+                            None => (op.va, op_end),
+                        });
+                    }
                     None
                 }
             };

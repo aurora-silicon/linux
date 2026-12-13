@@ -875,6 +875,9 @@ impl PgTable {
                 entry.l3_mapped[l2] = 0;
                 continue;
             }
+            if entry.l3_mapped[l2] == 0 {
+                continue;
+            }
             let mut cleared = 0u16;
             for j in 0..run {
                 // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
