@@ -26,8 +26,15 @@ FIXTURE = "tools/asahi/t6031-pmp-agx-tests.c"
 
 
 def function(source, signature):
-    start = source.index(signature)
-    end = source.index("{", start) + 1
+    pos = 0
+    while True:
+        start = source.index(signature, pos)
+        brace = source.index("{", start)
+        semi = source.find(";", start, brace)
+        if semi == -1:
+            break
+        pos = semi + 1
+    end = brace + 1
     depth = 1
     while depth:
         depth += (source[end] == "{") - (source[end] == "}")
@@ -123,6 +130,8 @@ def main():
         block(report, r"static const struct apple_pmp_report_offsets apple_pmp_offsets_t6031 = \{.*?\n\};"),
         function(report, "static bool apple_pmp_report_fw_valid("),
         function(report, "static bool apple_pmp_report_running("),
+        block(report, r"struct apple_pmp_entry_snap \{.*?\n\};"),
+        function(report, "static int apple_pmp_report_set_state_snap("),
         function(report, "static int apple_pmp_report_set_state("),
         "@GFX@",
     ])

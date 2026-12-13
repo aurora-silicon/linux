@@ -167,6 +167,8 @@ struct apple_pmp_report {
 	 * while it's stopped for a system sleep.
 	 */
 	bool defer;
+	/* Pre-replay hardware bits captured when deferred requests are flushed. */
+	u64 replayed_orig, replayed_mask;
 	/* The request word when a system sleep stopped the PMP. */
 	u64 sleep_request;
 	/* The last SOC-DEV-DVFS word written to each entry, 0 if none. */
@@ -697,6 +699,14 @@ static void apple_pmp_report_replay_dvfs(struct apple_pmp_report *rep)
 						    rep->dvfs_shadow[i]);
 }
 
+static u64 apple_pmp_report_replay_word_locked(struct apple_pmp_report *rep,
+					       u64 orig, u64 mask, u64 shadow)
+{
+	rep->replayed_orig = (rep->replayed_orig & ~mask) | (orig & mask);
+	rep->replayed_mask |= mask;
+	return apple_pmp_request_word(orig, mask, shadow);
+}
+
 /*
  * Wait for the PMP to run, then hand it every request made so far, as macOS
  * does for each PMP-notified device that is already powered on.
@@ -721,7 +731,7 @@ static void apple_pmp_report_ready_work(struct work_struct *work)
 
 	spin_lock_irqsave(&rep->lock, flags);
 	val = readq(rep->base + offs->tgt_read);
-	val = apple_pmp_request_word(val, rep->known, rep->shadow);
+	val = apple_pmp_report_replay_word_locked(rep, val, rep->known, rep->shadow);
 	writeq(val, rep->base + offs->tgt_write);
 	apple_pmp_report_replay_dvfs(rep);
 	want = rep->shadow & ~rep->no_ack;
@@ -817,11 +827,15 @@ void apple_pmp_report_wake(struct device *pmp, bool lost_power)
 		spin_lock_irqsave(&rep->lock, flags);
 		val = lost_power ? rep->sleep_request : readq(rep->base + offs->tgt_read);
 		if (apple_pmp_start_holding_nonseed(rep->start, &seed)) {
-			val = apple_pmp_request_word(val, rep->known & seed, rep->shadow & seed);
+			val = apple_pmp_report_replay_word_locked(rep, val,
+								  rep->known & seed,
+								  rep->shadow & seed);
 			writeq(val, rep->base + offs->tgt_write);
 			want = rep->shadow & seed & ~rep->no_ack;
 		} else {
-			val = apple_pmp_request_word(val, rep->known, rep->shadow);
+			val = apple_pmp_report_replay_word_locked(rep, val,
+								  rep->known,
+								  rep->shadow);
 			writeq(val, rep->base + offs->tgt_write);
 			apple_pmp_report_replay_dvfs(rep);
 			want = rep->shadow & ~rep->no_ack;
@@ -1545,7 +1559,9 @@ static void apple_pmp_start_finish(struct apple_pmp_start *st, int result)
 
 				if (nonseed & rep->shadow) {
 					val = readq(rep->base + offs->tgt_read);
-					val = apple_pmp_request_word(val, nonseed, rep->shadow);
+					val = apple_pmp_report_replay_word_locked(rep, val,
+										  nonseed,
+										  rep->shadow);
 					writeq(val, rep->base + offs->tgt_write);
 					want = (nonseed & rep->shadow) & ~rep->no_ack;
 				}
@@ -3546,8 +3562,19 @@ struct apple_pmp_report_entry {
 #define genpd_to_apple_pmp_report_entry(_genpd) \
 	container_of(_genpd, struct apple_pmp_report_entry, genpd)
 
-static int apple_pmp_report_set_state(struct apple_pmp_report *rep, u32 id,
-				      bool enable, bool no_ack)
+struct apple_pmp_entry_snap {
+	bool prev_known;
+	bool prev_shadow;
+	bool prev_hw_valid;
+	bool prev_hw_on;
+	u64 prev_dvfs;
+	bool dvfs_touched;
+	bool dvfs_clear_hw;
+};
+
+static int apple_pmp_report_set_state_snap(struct apple_pmp_report *rep, u32 id,
+					   bool enable, bool no_ack,
+					   struct apple_pmp_entry_snap *snap)
 {
 	u64 bit_val = BIT_ULL(id);
 	u64 val;
@@ -3574,6 +3601,10 @@ static int apple_pmp_report_set_state(struct apple_pmp_report *rep, u32 id,
 		(!rep->start || (rep->start->seed & bit_val) || rep->start->ready);
 	if (ready) {
 		val = readq(rep->base + rep->offsets->tgt_read);
+		if (snap) {
+			snap->prev_hw_valid = true;
+			snap->prev_hw_on = !!(val & bit_val);
+		}
 		val &= ~bit_val;
 		if (enable)
 			val |= bit_val;
@@ -3592,6 +3623,12 @@ static int apple_pmp_report_set_state(struct apple_pmp_report *rep, u32 id,
 		!!(val & bit_val) == !!enable,
 		100,
 		50000);
+}
+
+static int apple_pmp_report_set_state(struct apple_pmp_report *rep, u32 id,
+				      bool enable, bool no_ack)
+{
+	return apple_pmp_report_set_state_snap(rep, id, enable, no_ack, NULL);
 }
 
 static int pmp_floor_claim_ps(struct pmp_floor *f)
@@ -4199,6 +4236,101 @@ int apple_pmp_report_set_request(const struct device_node *report_np, unsigned i
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_set_request);
 
+static void apple_pmp_report_entry_restore(struct apple_pmp_report *rep,
+					   const struct apple_pmp_report_entry *ent,
+					   const struct apple_pmp_entry_snap *snap)
+{
+	u64 bit = BIT_ULL(ent->id);
+	unsigned long flags;
+	bool held, ready;
+
+	spin_lock_irqsave(&rep->lock, flags);
+	if (ent->id == PMP_ANE_ID && rep->ane.reserved) {
+		spin_unlock_irqrestore(&rep->lock, flags);
+		return;
+	}
+	/* Restore request first, then DVFS level (hardware order). */
+	if (snap->prev_known)
+		rep->known |= bit;
+	else
+		rep->known &= ~bit;
+	if (snap->prev_shadow)
+		rep->shadow |= bit;
+	else
+		rep->shadow &= ~bit;
+	held = rep->start && !(rep->start->seed & bit) && !rep->start->ready;
+	ready = !rep->defer && !held && apple_sleep_pmp_sram_ok();
+	if (ready) {
+		u64 val = readq(rep->base + rep->offsets->tgt_read);
+		bool restore_on;
+
+		if (snap->prev_hw_valid)
+			restore_on = snap->prev_hw_on;
+		else if (snap->prev_known)
+			restore_on = snap->prev_shadow;
+		else if (rep->replayed_mask & bit)
+			restore_on = !!(rep->replayed_orig & bit);
+		else
+			restore_on = false;
+
+		val &= ~bit;
+		if (restore_on)
+			val |= bit;
+		writeq(val, rep->base + rep->offsets->tgt_write);
+	}
+	if (snap->dvfs_touched && ent->dvfs_on && rep->dvfs_shadow) {
+		u32 slot = ent->dvfs_entry - rep->offsets->dvfs_first;
+		u64 hw_word = snap->prev_dvfs ?: (snap->dvfs_clear_hw ? PMP_DVFS_VALID : 0);
+
+		rep->dvfs_shadow[slot] = snap->prev_dvfs;
+		if (ready && hw_word)
+			apple_pmp_report_write_dvfs(rep, ent->dvfs_entry, hw_word);
+	}
+	spin_unlock_irqrestore(&rep->lock, flags);
+}
+
+static int apple_pmp_report_entry_transition(struct apple_pmp_report *rep,
+					     const struct apple_pmp_report_entry *ent,
+					     bool enable, bool no_ack,
+					     struct apple_pmp_entry_snap *out_snap)
+{
+	struct apple_pmp_entry_snap snap = {};
+	u64 bit = BIT_ULL(ent->id);
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&rep->lock, flags);
+	if ((ent->id == PMP_ANE_ID && rep->ane.reserved) ||
+	    (!enable && rep->start && !rep->start->ready && (rep->start->seed & bit))) {
+		spin_unlock_irqrestore(&rep->lock, flags);
+		return -EBUSY;
+	}
+	snap.prev_known = !!(rep->known & bit);
+	snap.prev_shadow = !!(rep->shadow & bit);
+	if (ent->dvfs_on && rep->dvfs_shadow)
+		snap.prev_dvfs = rep->dvfs_shadow[ent->dvfs_entry - rep->offsets->dvfs_first];
+	spin_unlock_irqrestore(&rep->lock, flags);
+
+	/* The device request is admitted first and the level dropped first. */
+	if (ent->dvfs_on && !enable) {
+		apple_pmp_report_entry_dvfs(rep, ent, false);
+		snap.dvfs_touched = true;
+	}
+	ret = apple_pmp_report_set_state_snap(rep, ent->id, enable, no_ack, &snap);
+	if (ret) {
+		apple_pmp_report_entry_restore(rep, ent, &snap);
+		return ret;
+	}
+	if (ent->dvfs_on && enable) {
+		apple_pmp_report_entry_dvfs(rep, ent, true);
+		snap.dvfs_touched = true;
+		snap.dvfs_clear_hw = !snap.prev_dvfs;
+	}
+	if (out_snap)
+		*out_snap = snap;
+	return 0;
+}
+
 static int apple_pmp_report_entry_set_state(struct generic_pm_domain *genpd, bool enable)
 {
 	struct apple_pmp_report_entry *ent = genpd_to_apple_pmp_report_entry(genpd);
@@ -4210,14 +4342,8 @@ static int apple_pmp_report_entry_set_state(struct generic_pm_domain *genpd, boo
 
 	rcu_read_lock();
 	rep = apple_pmp_report_find_rcu(ent->report_node);
-	if (rep) {
-		/* The device request is admitted first and the level dropped first. */
-		if (ent->dvfs_on && !enable)
-			apple_pmp_report_entry_dvfs(rep, ent, false);
-		ret = apple_pmp_report_set_state(rep, ent->id, enable, ent->no_ack);
-		if (ent->dvfs_on && enable && !ret)
-			apple_pmp_report_entry_dvfs(rep, ent, true);
-	}
+	if (rep)
+		ret = apple_pmp_report_entry_transition(rep, ent, enable, ent->no_ack, NULL);
 	rcu_read_unlock();
 	return ret;
 }
@@ -4546,8 +4672,11 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 	struct apple_pmp_report_entry *ent;
 	struct apple_pmp_report *rep;
 	struct apple_pmp_start *start;
-	int ret;
+	struct apple_pmp_entry_snap probe_snap = {};
+	bool set_no_ack = false, set_always_on = false, powered_on = false;
 	const char *name;
+	u64 bit;
+	int ret;
 
 	ent = kzalloc_obj(*ent);
 	if (!ent)
@@ -4565,6 +4694,7 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 		ret = -EINVAL;
 		goto err_free;
 	}
+	ent->no_ack = of_property_read_bool(node, "apple,no-ack");
 	/* Only a report that starts its PMP requests by record, or without ack. */
 	rep = dev->parent ? dev_get_drvdata(dev->parent) : NULL;
 	start = rep ? rep->start : NULL;
@@ -4577,7 +4707,6 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 			ret = -EINVAL;
 			goto err_free;
 		}
-		ent->no_ack = of_property_read_bool(node, "apple,no-ack");
 		if (ent->no_ack != (ent->id == 19)) {
 			ret = -EINVAL;
 			goto err_free;
@@ -4599,10 +4728,8 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 			ret = dev_err_probe(dev, ret, "no request bit (reg, soc-device record)\n");
 			goto err_free;
 		}
-		ent->no_ack = of_property_read_bool(node, "apple,no-ack");
-	} else {
-		ent->no_ack = of_property_read_bool(node, "apple,no-ack");
 	}
+	bit = BIT_ULL(ent->id);
 	ent->sleep_release = of_property_read_bool(node, "apple,release-for-sleep");
 	if (ent->sleep_release && ent->no_ack) {
 		dev_warn(dev, "ignoring apple,release-for-sleep on apple,no-ack entry\n");
@@ -4627,22 +4754,38 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 		unsigned long flags;
 
 		spin_lock_irqsave(&rep->lock, flags);
-		rep->no_ack |= BIT_ULL(ent->id);
+		if (!(rep->no_ack & bit)) {
+			rep->no_ack |= bit;
+			set_no_ack = true;
+		}
 		spin_unlock_irqrestore(&rep->lock, flags);
 	}
 
 	if (of_property_read_bool(node, "apple,always-on")) {
+		bool defer_ack = of_property_read_bool(node, "apple,defer-startup-ack");
+
 		ent->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
 		if (rep) {
 			unsigned long flags;
 
 			spin_lock_irqsave(&rep->lock, flags);
-			rep->always_on |= BIT_ULL(ent->id);
+			if (!(rep->always_on & bit)) {
+				rep->always_on |= bit;
+				set_always_on = true;
+			}
 			spin_unlock_irqrestore(&rep->lock, flags);
+			/*
+			 * Entries marked apple,defer-startup-ack omit the
+			 * initial boot ACK wait; subsequent consumer calls
+			 * still enforce ACK via ent->no_ack.
+			 */
+			ret = apple_pmp_report_entry_transition(rep, ent, true,
+								ent->no_ack || defer_ack,
+								&probe_snap);
+			if (ret)
+				goto err_unwind;
+			powered_on = true;
 		}
-		ret = apple_pmp_report_entry_set_state(&ent->genpd, true);
-		if (ret && ent->native_owner)
-			goto err_free;
 		/* Native DCPEXT keeps its resident producer and request through s2idle. */
 		if (ent->native_owner && ent->id == 12) {
 			ent->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
@@ -4672,7 +4815,7 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 			    !(ent->genpd.flags & GENPD_FLAG_ALWAYS_ON));
 	if (ret) {
 		ret = dev_err_probe(dev, ret, "pm_genpd_init failed\n");
-		goto err_free;
+		goto err_unwind;
 	}
 
 	ret = of_genpd_add_subdomains(node, &ent->genpd);
@@ -4696,6 +4839,19 @@ err_remove_domain:
 	if (pm_genpd_remove(&ent->genpd)) {
 		dev_warn(dev, "retaining busy power domain %s\n", ent->genpd.name);
 		return ret;
+	}
+err_unwind:
+	if (rep) {
+		unsigned long flags;
+
+		if (powered_on && !(rep->start && (rep->start->seed & bit)))
+			apple_pmp_report_entry_restore(rep, ent, &probe_snap);
+		spin_lock_irqsave(&rep->lock, flags);
+		if (set_always_on)
+			rep->always_on &= ~bit;
+		if (set_no_ack)
+			rep->no_ack &= ~bit;
+		spin_unlock_irqrestore(&rep->lock, flags);
 	}
 err_free:
 	apple_pmp_report_entry_free(ent);
