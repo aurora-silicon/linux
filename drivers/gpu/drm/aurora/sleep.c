@@ -42,6 +42,7 @@ bool aurora_sleep_resume_via_firmware(void);
 bool aurora_sleep_dry_run(void);
 void aurora_g16_fabric_capture(struct device *dev);
 int aurora_sleep_pmp_request(struct device *dev, bool enable);
+int aurora_sleep_power_auto_off(struct device *dev, u32 *saved_out);
 int aurora_sleep_power_raise(struct device *dev, u32 saved);
 int aurora_sleep_power_auto_on(struct device *dev, u32 saved);
 int aurora_sleep_power_lower(struct device *dev);
@@ -454,12 +455,27 @@ static u32 aurora_sleep_ps_on(struct device *dev, u32 val, u32 saved)
 	return val | (saved & PS_AUTO) | FIELD_PREP(PS_TARGET, PS_ACTIVE);
 }
 
+static void aurora_g16_fabric_release(void *data)
+{
+	struct device *dev = data;
+
+	mutex_lock(&aurora_g16_fabric_lock);
+	if (aurora_g16_fabric.dev == dev) {
+		aurora_g16_fabric.dev = NULL;
+		aurora_g16_fabric.io = NULL;
+		aurora_g16_fabric.snap.valid = false;
+	}
+	mutex_unlock(&aurora_g16_fabric_lock);
+}
+
 void aurora_g16_fabric_capture(struct device *dev)
 {
 	struct device_node *np;
+	struct resource res;
 	void __iomem *ps = NULL;
 	void __iomem *io;
 	u32 offset, val;
+	int sgx_idx;
 
 	if (!dev || !dev->of_node)
 		return;
@@ -483,12 +499,19 @@ void aurora_g16_fabric_capture(struct device *dev)
 	}
 	iounmap(ps);
 
-	io = aurora_sleep_map(dev->of_node, "sgx", 0, SGX_AGX_FABRIC, SGX_AGX_FABRIC_SIZE);
-	if (!io)
+	sgx_idx = of_property_match_string(dev->of_node, "reg-names", "sgx");
+	if (sgx_idx < 0 || of_address_to_resource(dev->of_node, sgx_idx, &res))
+		goto out_unlock;
+	if (SGX_AGX_FABRIC > resource_size(&res) ||
+	    SGX_AGX_FABRIC_SIZE > resource_size(&res) - SGX_AGX_FABRIC)
 		goto out_unlock;
 
-	if (aurora_g16_fabric.io)
-		iounmap(aurora_g16_fabric.io);
+	io = devm_ioremap(dev, res.start + SGX_AGX_FABRIC, SGX_AGX_FABRIC_SIZE);
+	if (!io)
+		goto out_unlock;
+	if (devm_add_action_or_reset(dev, aurora_g16_fabric_release, dev))
+		goto out_unlock;
+
 	aurora_g16_fabric.dev = dev;
 	aurora_g16_fabric.io = io;
 	aurora_fabric_capture_buf(&aurora_g16_fabric.snap, io);
@@ -548,6 +571,23 @@ int aurora_sleep_pmp_request(struct device *dev, bool enable)
 #else
 	return 0;
 #endif
+}
+
+int aurora_sleep_power_auto_off(struct device *dev, u32 *saved_out)
+{
+	struct regmap *regmap;
+	u32 offset, val;
+	int ret;
+
+	ret = aurora_sleep_ps(dev, &regmap, &offset);
+	if (ret)
+		return ret;
+	ret = regmap_read(regmap, offset, &val);
+	if (ret)
+		return ret;
+	if (saved_out)
+		*saved_out = val;
+	return regmap_write(regmap, offset, val & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS));
 }
 
 int aurora_sleep_power_raise(struct device *dev, u32 saved)
@@ -683,6 +723,24 @@ static int aurora_sleep_commit_stop_cb(void *data)
 	}
 
 	apple_sleep_note_sub(2);
+	/* Ensure ps_gfx is actively powered before touching ASC/mailbox MMIO with IRQs off:
+	 * under hardware auto-PM, polling a gated-off mailbox stalls the fabric into WD2. */
+	val = readl(c->ps);
+	if (!c->auto_disabled)
+		c->saved = val;
+	if (FIELD_GET(PS_ACTUAL, val) != PS_ACTIVE) {
+		u32 cur;
+		int rret;
+
+		writel(aurora_sleep_ps_on(c->dev, val, val), c->ps);
+		rret = readl_poll_timeout_atomic(c->ps, cur,
+						 FIELD_GET(PS_ACTUAL, cur) == PS_ACTIVE,
+						 10, PS_TIMEOUT_US);
+		if (rret) {
+			c->idle[0] = rret;
+			goto lower;
+		}
+	}
 #if IS_ENABLED(CONFIG_APPLE_RTKIT)
 	for (i = 0; i < c->count; i++)
 		c->idle[i] = apple_rtkit_sleep_idle_polled(c->rtk[i], c->cpu[i], &c->idle_us[i]);
@@ -709,8 +767,6 @@ static int aurora_sleep_commit_stop_cb(void *data)
 	apple_sleep_note_sub(5);
 
 	val = readl(c->ps);
-	if (!c->auto_disabled)
-		c->saved = val;
 	writel(val & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS), c->ps);
 	if (c->bridge) {
 		for (i = 0; i < SGX_BRIDGE_WORDS; i++)
@@ -719,6 +775,7 @@ static int aurora_sleep_commit_stop_cb(void *data)
 	}
 	apple_sleep_note_sub(6);
 
+lower:
 	val = readl(c->ps);
 	writel((val & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS | PS_TARGET)) | PS_FLAGS, c->ps);
 	c->lower_ret = readl_poll_timeout_atomic(c->ps, c->lowered,
@@ -782,9 +839,10 @@ static int aurora_sleep_prepare_ps_and_reg(struct aurora_sleep_commit *c, bool p
 #if IS_REACHABLE(CONFIG_APPLE_PMP_REPORT)
 	if (c->request) {
 		ret = apple_pmp_report_entry_commit_owned(c->request, true);
-		if (ret && aurora_sleep_m5_provider(dev))
+		if (!ret)
+			c->request_owned = true;
+		else if (aurora_sleep_m5_provider(dev))
 			return ret;
-		c->request_owned = true;
 	}
 #endif
 
@@ -906,25 +964,21 @@ int aurora_sleep_fabric_selftest(void)
 {
 	struct aurora_g16_fabric_snapshot snap;
 	u8 *buf;
+	void __iomem *io;
 	size_t i;
 	unsigned int restored;
 
 	buf = kzalloc(SGX_AGX_FABRIC_SIZE, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
+	io = (__force void __iomem *)buf;
 
 	/* Seed distinct boot-programmed values at every tracked fabric offset. */
 	for (i = 0; i < ARRAY_SIZE(aurora_g16_fabric_offs); i++) {
 		u16 off = aurora_g16_fabric_offs[i];
 
-		*(u32 *)(buf + off) = 0xa5000000u | (u32)off;
+		writel(0xa5000000u | (u32)off, io + off);
 	}
-
-	/* Capture snapshot. */
-	memset(&snap, 0, sizeof(snap));
-	for (i = 0; i < ARRAY_SIZE(aurora_g16_fabric_offs); i++)
-		snap.saved[i] = *(u32 *)(buf + aurora_g16_fabric_offs[i]);
-	snap.valid = true;
 
 	/* Verify global control (+0x000) is last in table. */
 	if (aurora_g16_fabric_offs[ARRAY_SIZE(aurora_g16_fabric_offs) - 1] != 0x000) {
@@ -932,29 +986,33 @@ int aurora_sleep_fabric_selftest(void)
 		return -1;
 	}
 
-	/* Simulate hardware reset on 3 registers including +0x600 and +0x000. */
-	*(u32 *)(buf + 0x200) = 0;
-	*(u32 *)(buf + 0x600) = 0;
-	*(u32 *)(buf + 0x000) = 0;
-
-	/* Restore write-on-diff and verify exact count and values. */
-	restored = 0;
-	for (i = 0; i < ARRAY_SIZE(aurora_g16_fabric_offs); i++) {
-		u16 off = aurora_g16_fabric_offs[i];
-
-		if (*(u32 *)(buf + off) != snap.saved[i]) {
-			*(u32 *)(buf + off) = snap.saved[i];
-			restored++;
-		}
+	/* Exercise the real capture and write-on-diff restore helpers. */
+	memset(&snap, 0, sizeof(snap));
+	aurora_fabric_capture_buf(&snap, io);
+	if (!snap.valid) {
+		kfree(buf);
+		return -4;
 	}
+
+	/* Simulate hardware reset on 3 registers including +0x600 and +0x000. */
+	writel(0, io + 0x200);
+	writel(0, io + 0x600);
+	writel(0, io + 0x000);
+
+	restored = aurora_fabric_restore_buf(&snap, io);
 	if (restored != 3) {
 		kfree(buf);
 		return -2;
 	}
+	/* Second restore is a no-op (write-on-diff). */
+	if (aurora_fabric_restore_buf(&snap, io) != 0) {
+		kfree(buf);
+		return -5;
+	}
 	for (i = 0; i < ARRAY_SIZE(aurora_g16_fabric_offs); i++) {
 		u16 off = aurora_g16_fabric_offs[i];
 
-		if (*(u32 *)(buf + off) != (0xa5000000u | (u32)off)) {
+		if (readl(io + off) != (0xa5000000u | (u32)off)) {
 			kfree(buf);
 			return -3;
 		}
