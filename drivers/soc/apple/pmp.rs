@@ -330,10 +330,7 @@ impl PmpData {
         *self.power_command.lock() = Command::Idle;
         // Re-patch the SRAM boot args (the cold-restarted firmware re-reads them).
         let patches = self.build_patches()?;
-        {
-            let pmp = self.pmp_mmio.try_access().ok_or(ENODEV)?;
-            self.patch_bootargs(&pmp.as_view(), &patches, self.check_bootargs_uuid)?;
-        }
+        self.patch_bootargs_revocable(&patches, self.check_bootargs_uuid)?;
         // Release the ASC CPU and drive the wake/boot handshake, as probe does.
         {
             let asc = self.asc_mmio.try_access().ok_or(ENODEV)?;
@@ -395,12 +392,11 @@ impl PmpData {
         }
         rtk.start_endpoint(PMP_ENDPOINT)
     }
-    fn patch_bootargs(
+    fn bootargs_region(
         &self,
         pmp_mmio: &Mmio<'_, Region<PMP_MIN_MMIO_SIZE>>,
-        patches: &[(u32, u32)],
         check_uuid: bool,
-    ) -> Result<()> {
+    ) -> Result<(usize, usize)> {
         let io = pmp_mmio.as_view().relaxed();
         if check_uuid {
             let magic = io.read32(BOOTARGS_UUID);
@@ -420,17 +416,54 @@ impl PmpData {
         if !pmp_bootargs::region_valid(offset, size, io.size()) {
             return Err(EINVAL);
         }
-        let mut arg_bytes = kvec![0u8; size]?;
+        Ok((offset, size))
+    }
+    fn patch_bootargs_with_buf(
+        pmp_mmio: &Mmio<'_, Region<PMP_MIN_MMIO_SIZE>>,
+        offset: usize,
+        arg_bytes: &mut [u8],
+        patches: &[(u32, u32)],
+    ) -> Result<()> {
+        let io = pmp_mmio.as_view().relaxed();
         for (idx, byte) in arg_bytes.iter_mut().enumerate() {
             *byte = io.try_read8(offset + idx)?;
         }
-        if !pmp_bootargs::patch(&mut arg_bytes, patches) {
+        if !pmp_bootargs::patch(arg_bytes, patches) {
             return Err(EINVAL);
         }
         for (idx, byte) in arg_bytes.iter().enumerate() {
             io.try_write8(*byte, offset + idx)?;
         }
         Ok(())
+    }
+    fn patch_bootargs(
+        &self,
+        pmp_mmio: &Mmio<'_, Region<PMP_MIN_MMIO_SIZE>>,
+        patches: &[(u32, u32)],
+        check_uuid: bool,
+    ) -> Result<()> {
+        let (offset, size) = self.bootargs_region(pmp_mmio, check_uuid)?;
+        let mut arg_bytes = kvec![0u8; size]?;
+        Self::patch_bootargs_with_buf(pmp_mmio, offset, &mut arg_bytes, patches)
+    }
+    /// Patch SRAM boot arguments from a revocable mapping without allocating
+    /// under `try_access()`'s RCU read-side critical section.
+    fn patch_bootargs_revocable(
+        &self,
+        patches: &[(u32, u32)],
+        check_uuid: bool,
+    ) -> Result<()> {
+        let (offset, size) = {
+            let pmp = self.pmp_mmio.try_access().ok_or(ENODEV)?;
+            self.bootargs_region(&pmp.as_view(), check_uuid)?
+        };
+        let mut arg_bytes = kvec![0u8; size]?;
+        let pmp = self.pmp_mmio.try_access().ok_or(ENODEV)?;
+        let view = pmp.as_view();
+        if self.bootargs_region(&view, check_uuid)? != (offset, size) {
+            return Err(EINVAL);
+        }
+        Self::patch_bootargs_with_buf(&view, offset, &mut arg_bytes, patches)
     }
     fn get_iova_table(&self) -> Result<u64> {
         let mut state = self.state.lock();
@@ -1488,24 +1521,7 @@ impl platform::Driver for PmpDriver {
         }
         // The firmware's own header describes what a sleep keeps; refuse an image it doesn't.
         data.sram_range(&pmp_mmio)?;
-        let node = dev.fwnode().ok_or(EIO)?;
-        let dvid = node
-            .property_read(c"apple,dram-vendor-id")
-            .required_by(&dev)?;
-        let bdid = node.property_read(c"apple,board-id").required_by(&dev)?;
-        let mut patches = KVec::with_capacity(9, GFP_KERNEL)?;
-        patches.push((from_fourcc(b"BDID"), bdid), GFP_KERNEL)?;
-        patches.push((from_fourcc(b"DVID"), dvid), GFP_KERNEL)?;
-        for (tag, prop) in OPTIONAL_BOOTARGS.iter() {
-            if let Some(v) = node.property_read::<u32>(prop).optional() {
-                patches.push((from_fourcc(tag), v), GFP_KERNEL)?;
-            }
-        }
-        // PMCV and PMCB are bits 0 and 3 of the PMGR's pmc-pmgr word.
-        if let Some(v) = node.property_read::<u32>(c"apple,pmc-pmgr").optional() {
-            patches.push((from_fourcc(b"PMCV"), v & 1), GFP_KERNEL)?;
-            patches.push((from_fourcc(b"PMCB"), (v >> 3) & 1), GFP_KERNEL)?;
-        }
+        let patches = data.build_patches()?;
         data.patch_bootargs(&pmp_mmio, &patches, cfg.check_bootargs_uuid)?;
         // EP7 is a startup dependency on every T6041 PMP, and on the
         // retained, qualified PMP session among the T8132 boards.
