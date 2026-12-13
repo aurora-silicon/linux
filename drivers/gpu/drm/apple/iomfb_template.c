@@ -44,9 +44,6 @@
 #include "trace.h"
 #include "version_utils.h"
 
-/* Register defines used in bandwidth setup structure */
-#define REG_DOORBELL_BIT(idx) (2 + (idx))
-
 static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), timestamp[6]) == 0x30);
 static_assert(offsetof(struct DCP_FW_NAME(dcp_swap), flags1) == 0x40);
 
@@ -1441,44 +1438,6 @@ static void iomfb_cb_pr_publish(struct apple_dcp *dcp, struct iomfb_property *pr
 	}
 }
 
-static struct dcp_get_uint_prop_resp
-dcpep_cb_get_uint_prop(struct apple_dcp *dcp, struct dcp_get_uint_prop_req *req)
-{
-	struct dcp_get_uint_prop_resp resp = (struct dcp_get_uint_prop_resp){
-	    .value = 0
-	};
-
-	/*
-	 * "PMUS"/"Temperature": the battery temperature in 0.1 K.  Every
-	 * firmware with a panel asks for it from TableCompensator::
-	 * set_PMU_service(), mini-LED or not: the OLED firmware (27.x on the
-	 * K116s) uses it as the panel's initial temperature guess and logs
-	 * "failed to read PMU temperature property!" when the reply is
-	 * false.  The H17P table already answers it unconditionally.
-	 */
-	if (memcmp(req->obj, "SUMP", sizeof(req->obj)) == 0) { /* "PMUS */
-	    if (strncmp(req->key, "Temperature", sizeof(req->key)) == 0) {
-		resp.value = dcp_pmu_temperature(dcp->dev);
-		resp.ret = true;
-	    }
-	}
-
-	return resp;
-}
-
-static u8 iomfbep_cb_sr_set_property_int(struct apple_dcp *dcp,
-					 struct iomfb_sr_set_property_int_req *req)
-{
-	if (memcmp(req->obj, "FMOI", sizeof(req->obj)) == 0) { /* "IOMF */
-		if (strncmp(req->key, "Brightness_Scale", sizeof(req->key)) == 0) {
-			if (!req->value_null)
-				dcp->brightness.scale = req->value;
-		}
-	}
-
-	return 1;
-}
-
 static void iomfbep_cb_set_fx_prop(struct apple_dcp *dcp, struct iomfb_set_fx_prop_req *req)
 {
     // TODO: trace this, see if there properties which needs to used later
@@ -1781,11 +1740,6 @@ dcpep_cb_map_physical(struct apple_dcp *dcp, struct dcp_map_physical_req *req)
 		.mem_desc_id = id,
 		.dva = dva,
 	};
-}
-
-static u64 dcpep_cb_get_frequency(struct apple_dcp *dcp)
-{
-	return clk_get_rate(dcp->clk);
 }
 
 #if DCP_FW_VER >= DCP_FW_VERSION(13, 2, 0) && !DCP_FW_DESKTOP_26(DCP_FW_VER)
@@ -2381,45 +2335,6 @@ static bool dcpep_cb_boot_1(struct apple_dcp *dcp, int tag, void *out, void *in)
 	return false;
 }
 
-static struct dcp_allocate_bandwidth_resp dcpep_cb_allocate_bandwidth(struct apple_dcp *dcp,
-						struct dcp_allocate_bandwidth_req *req)
-{
-	return (struct dcp_allocate_bandwidth_resp){
-		.unk1 = req->unk1,
-		.unk2 = req->unk2,
-		.ret = 1,
-	};
-}
-
-static struct dcp_rt_bandwidth dcpep_cb_rt_bandwidth(struct apple_dcp *dcp)
-{
-	struct dcp_rt_bandwidth rt_bw = (struct dcp_rt_bandwidth){
-			.reg_scratch = 0,
-			.reg_doorbell = 0,
-			.doorbell_bit = 0,
-	};
-
-	if (dcp->disp_bw_scratch_index) {
-		u32 offset = dcp->disp_bw_scratch_offset;
-		u32 index = dcp->disp_bw_scratch_index;
-		rt_bw.reg_scratch = dcp->disp_registers[index]->start + offset;
-	}
-
-	if (dcp->disp_bw_doorbell_index) {
-		u32 index = dcp->disp_bw_doorbell_index;
-		rt_bw.reg_doorbell = dcp->disp_registers[index]->start;
-		rt_bw.doorbell_bit = REG_DOORBELL_BIT(dcp->index);
-		/*
-		 * This is most certainly not padding. t8103-dcp crashes without
-		 * setting this immediately during modeset on 12.3 and 13.5
-		 * firmware.
-		 */
-		rt_bw.padding[3] = 0x4;
-	}
-
-	return rt_bw;
-}
-
 #if DCP_FW_H17(DCP_FW_VER)
 /*
  * H17P's D006 is 0x54 in / 0x50 out, far wider than the 28-byte
@@ -2480,12 +2395,6 @@ dcpep_cb_set_frame_sync_props(struct apple_dcp *dcp,
 	return (struct dcp_set_frame_sync_props_resp){};
 }
 #endif
-
-/* Callback to get the current time as milliseconds since the UNIX epoch */
-static u64 dcpep_cb_get_time(struct apple_dcp *dcp)
-{
-	return ktime_to_ms(ktime_get_real());
-}
 
 struct dcp_swap_cookie {
 	struct kref refcount;
