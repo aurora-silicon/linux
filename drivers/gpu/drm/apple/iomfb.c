@@ -4053,8 +4053,10 @@ void dcp_hotplug(struct work_struct *work)
 		cancel_delayed_work(&dcp->link_recovery_wq);
 
 	/* An unplugged sink ends its HDCP session; a new link brings another. */
-	if (!READ_ONCE(connector->connected))
+	if (!READ_ONCE(connector->connected)) {
+		WRITE_ONCE(dcp->hdmi_hpd_retrain, false);
 		dcp_hdcp_link_changed(dcp);
+	}
 
 	scoped_guard(mutex, &connector->base.dev->mode_config.mutex) {
 		if (READ_ONCE(connector->dcp) == pdev)
@@ -4119,15 +4121,22 @@ void dcp_hotplug(struct work_struct *work)
 		   !READ_ONCE(dcp->ext_relinking) &&
 		   (!dcp_uses_t6020_tunnel_flow(dcp) ||
 		    dcp->tunnel_power_cycles < DCP_TUNNEL_POWER_CYCLES)) {
-		bool power_cycle = dcp_uses_t6020_tunnel_flow(dcp);
+		bool tunnel_cycle = dcp_uses_t6020_tunnel_flow(dcp);
+		bool hdmi_cycle = xchg(&dcp->hdmi_hpd_retrain, false);
+		bool power_cycle = tunnel_cycle || hdmi_cycle;
 
 		/*
 		 * A rebuilt T6020 tunnel is power cycled here; a link reported
 		 * bad would only have userspace retry the modeset that fails.
+		 * A fixed HDMI display whose HPD returned while DCP kept its
+		 * link active also needs a CRTC power cycle: a modeset alone
+		 * hits DCP's "Already set" fast path and never retrains the
+		 * DP-to-HDMI converter, while marking the link bad triggers a
+		 * redundant userspace modeset.
 		 */
-		if (power_cycle)
+		if (tunnel_cycle)
 			dcp->tunnel_power_cycles++;
-		else if (!dcp_hotplug_mark_bad(dcp, connector))
+		else if (!hdmi_cycle && !dcp_hotplug_mark_bad(dcp, connector))
 			goto notify;
 
 		/*
@@ -7409,6 +7418,8 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 	}
 	if (!ret) {
 		WRITE_ONCE(dcp->hdmi_link_settled, true);
+		WRITE_ONCE(dcp->hdmi_hpd_dropped, false);
+		WRITE_ONCE(dcp->hdmi_hpd_retrain, false);
 		if (dcp->output_edr)
 			dcp_panel_clear_layer0_curve(dcp);
 	}
