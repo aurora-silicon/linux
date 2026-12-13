@@ -380,6 +380,7 @@ struct gp100_clk {
 	ktime_t pin_up_tick;
 	bool pin_up_failed;
 	u32 boot_drop_from_uv;
+	bool boot_sync_pending, block_sync;
 	bool gpc_writable, boot_saved, reclocked, gpcpll_valid;
 	struct { struct { u32 max_freq; } vco1; } gpcpll;
 };
@@ -451,14 +452,14 @@ static int nvbios_vfe_gpc_max_khz(struct nvkm_bios *b, u32 uv, int temp, u32 *ou
 #define gp100_pll_calc_mnp(pll, khz, m, n, p) (*(m) = 1, *(n) = 1, *(p) = 1, (khz))
 #define WRITE_ONCE(x,v) ((x) = (v))
 #define READ_ONCE(x) (x)
-#define gp100_clk_slaves_synced(c,k) true
+#define gp100_clk_slaves_synced(c,k) (!(c)->block_sync)
 static bool gp100_clk_sync_slaves_locked(struct gp100_clk *c, u32 khz)
 {
 	struct nvkm_therm *t = c->base.subdev.device->therm;
 
 	if (khz < c->cur_khz && t && t->stall_on_sync)
 		t->zero_rpm = true;
-	return true;
+	return !c->block_sync;
 }
 static int gp100_clk_restore_boot_locked(struct gp100_clk *c)
 {
@@ -1137,6 +1138,55 @@ static void test_voltage_limit_change(void)
 		assert(!gp100_clk_set_gpc_khz(&c.base, SPPLL0, &actual));
 		assert(c.cur_khz == actual && actual == cases[i].expected_khz);
 		assert(v.writes == cases[i].writes && v.uv == cases[i].expected_uv);
+	}
+}
+
+static void test_deferred_boot_drop(void)
+{
+	enum { DIVIDER, BOOT, STUCK, READ_ONLY, SUPERSEDED, REFUSED, CASES };
+
+	for (int i = 0; i < CASES; i++) {
+		struct gp100_clk c = mk();
+		struct nvkm_therm t = { .temp = 54 };
+		struct nvkm_volt v = { .uv = 1000000, .min_uv = 700000 };
+		struct nvkm_bios b = { .ceiling = HWMAX, .threshold_uv = 750000 };
+		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+		u32 rate = i == BOOT ? 1215000 : 1080000;
+		bool finish = i == BOOT || i == DIVIDER;
+		int writes = finish || i == REFUSED;
+
+		c.base.subdev.device = &dev;
+		c.gpc_writable = c.boot_saved = c.reclocked = c.pinned = true;
+		c.cur_src = GP100_SRC_GPCPLL;
+		c.boot_gpc_khz = 1215000;
+		c.boot_uv = 750000;
+		c.staged_req_khz = rate;
+		c.staged_valid = c.block_sync = true;
+		assert(!gp100_clk_prog(&c.base));
+		assert(c.cur_khz == rate && !v.writes && c.boot_sync_pending);
+
+		c.pinned = i != BOOT;
+		c.block_sync = i == STUCK;
+		v.read_only = i == READ_ONLY;
+		if (i == SUPERSEDED) {
+			v.read_only = true;
+			c.staged_valid = true;
+			assert(!gp100_clk_prog(&c.base));
+			assert(!c.boot_sync_pending);
+			v.read_only = false;
+		}
+		if (i == REFUSED) {
+			v.drop_count = 1;
+			v.drop_error = -EIO;
+			v.drop_limit = v.uv;
+		}
+
+		gp100_clk_enforce_guard(&c.base);
+		assert(!c.boot_sync_pending && v.writes == writes);
+		c.block_sync = v.read_only = false;
+		gp100_clk_enforce_guard(&c.base);
+		assert(c.cur_khz == rate && !dev.selections && v.writes == writes);
+		assert(v.uv == (finish ? c.boot_uv : 1000000));
 	}
 }
 
@@ -2207,6 +2257,7 @@ int main(void)
 	test_retained_voltage();
 	test_second_drop_refusal();
 	test_voltage_limit_change();
+	test_deferred_boot_drop();
 	test_late_boot_drop();
 	test_empty_voltage_range();
 	test_same_pll_voltage_limit();
