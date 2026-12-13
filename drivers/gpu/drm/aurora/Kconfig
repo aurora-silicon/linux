@@ -8,9 +8,10 @@ config DRM_AURORA
 	depends on (ARM64 && ARCH_APPLE) || COMPILE_TEST
 	depends on ARM64_16K_PAGES || COMPILE_TEST
 	depends on MMU
+	depends on APPLE_RTKIT
+	depends on APPLE_PMGR_MISC || !APPLE_PMGR_MISC
 	select DRM_GEM_SHMEM_HELPER
 	select RUST_DRM_GEM_SHMEM_HELPER
-	select APPLE_RTKIT if ARCH_APPLE
 	select APPLE_T6030_GPU_PMP_LINK if APPLE_DISPLAY_GATE
 	help
 	  Clean-slate Rust DRM driver for Apple Silicon AGX GPUs. Binds M3 Pro
