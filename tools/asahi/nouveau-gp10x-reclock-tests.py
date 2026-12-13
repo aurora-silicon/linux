@@ -918,6 +918,54 @@ static void test_clock_read_errors(void)
 	}
 }
 
+static void test_parked_pll_cleanup(void)
+{
+	struct nvkm_device d = {};
+	struct gp100_clk clk = {
+		.base.subdev.device = &d, .boot_gpc_khz = 800000, .sppll0_khz = 1600000,
+		.boot_saved = true, .gpc_writable = true, .gpcpll_valid = true,
+		.boot_gpc_mux = GP100_GPC_NAFLL_MUX_NAFLL,
+		.boot_nafll_sel = GP100_TRIM_GPC_NAFLL_SEL_EN,
+	};
+	struct gp100_clk_plan plan = { .m = 1, .n = 100, .p = 1, .khz = 2700000 };
+
+	for (int i = 0; i < 3; i++) {
+		assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan));
+		d.gpc_cfg_writes = 0;
+		gp100_gpcpll_recover_locked(&clk);
+		assert(!d.gpc_cfg_writes && clk.gpcpll_dirty);
+
+		d.reject_boot_mux = true;
+		assert(gp100_clk_restore_boot_locked(&clk) == -EIO);
+		assert(clk.cur_src == GP100_SRC_SPPLL0 && clk.gpcpll_dirty);
+		gp100_gpcpll_recover_locked(&clk);
+		assert(!d.gpc_cfg_writes && clk.gpcpll_dirty);
+
+		d.reject_boot_mux = false;
+		d.fail_reg = GPC_SEL;
+		d.reads = 0;
+		d.fail_at = i == 1;
+		d.stale_main = i == 2;
+		gp100_gpcpll_recover_locked(&clk);
+		if (i) {
+			assert(clk.cur_src == GP100_SRC_UNKNOWN && clk.gpcpll_dirty);
+			assert(!d.gpc_cfg_writes);
+			d.stale_main = false;
+			gp100_gpcpll_recover_locked(&clk);
+			assert(!d.gpc_cfg_writes);
+		} else {
+			assert(clk.cur_src == GP100_SRC_SPPLL0 && !clk.gpcpll_dirty);
+			assert(!(d.clk_regs[GPC_CFG] & GP100_PLL_CFG_ENABLE));
+			d.reads = 0;
+			d.fail_at = 1;
+			gp100_gpcpll_recover_locked(&clk);
+			assert(!d.reads);
+		}
+		d.fail_at = 0;
+		assert(!gp100_clk_restore_boot_locked(&clk));
+	}
+}
+
 static void test_unverified_boost(void)
 {
 	struct nvkm_iccsense icc = { .data_valid = true, .rails = true,
@@ -1137,6 +1185,7 @@ static void test_slave_recovery(bool sys)
 int main(void)
 {
 	test_clock_read_errors();
+	test_parked_pll_cleanup();
 	test_unverified_boost();
 	test_gpc_reselect();
 	test_gpc_restore(false);
@@ -1185,7 +1234,8 @@ def main():
         extract_func(clk_c, "gp100_pll_calc_mnp("),
         *(extract_func(clk_c, f"gp100_{name}(") for name in (
             "gpc_mux_switch", "pll_lock_offline", "clk_park_sppll0_locked",
-            "gpcpll_powerdown_locked", "clk_select_sppll0_khz", "clk_restore_boot_locked",
+            "gpcpll_powerdown_locked", "gpcpll_recover_locked",
+            "clk_select_sppll0_khz", "clk_restore_boot_locked",
             "clk_apply_gpcpll_locked",
             "slave_clk_target_khz", "slave_clk_park_sppll0_locked", "slave_mux_switch",
             "slave_clk_enable_main_locked", "slave_clk_powerdown_locked",

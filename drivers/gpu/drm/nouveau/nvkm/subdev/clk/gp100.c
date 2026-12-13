@@ -1191,6 +1191,28 @@ gp100_gpcpll_powerdown_locked(struct gp100_clk *clk)
 	return 0;
 }
 
+/*
+ * A failed mux restore can leave the unused PLL running indefinitely
+ * when GPC stays parked. Recheck the selector before delayed cleanup.
+ */
+static void
+gp100_gpcpll_recover_locked(struct gp100_clk *clk)
+{
+	struct nvkm_device *device = clk->base.subdev.device;
+	u32 sel;
+
+	if (!clk->gpcpll_dirty || clk->cur_src != GP100_SRC_SPPLL0)
+		return;
+
+	sel = nvkm_rd32(device, GP100_TRIM_GPC_NAFLL_SEL);
+	if (sel == U32_MAX || (sel & GP100_TRIM_GPC_NAFLL_SEL_EN)) {
+		clk->cur_src = GP100_SRC_UNKNOWN;
+		return;
+	}
+
+	gp100_gpcpll_powerdown_locked(clk);
+}
+
 static u32
 gp100_clk_select_sppll0_khz(u32 sppll0_khz, u32 target_khz, u32 min_khz,
 			    u32 *ddiv_out)
@@ -2192,6 +2214,7 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 	if (gp100_clk_device_lost(base))
 		goto out_unlock;
 
+	gp100_gpcpll_recover_locked(clk);
 	gp100_clk_update_power_cap_locked(clk, true);
 
 	if (device->therm) {
