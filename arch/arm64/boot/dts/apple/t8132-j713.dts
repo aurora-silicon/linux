@@ -280,4 +280,18 @@
 	apple,no-data-role-swap;
 };
 
+/*
+ * The low-power profile holds PMVC (3.8 V rail power, live under Linux on
+ * J713 under both CPU and GPU load; PHPC stays at ~6 mW and PZC0/PZC1 read 0)
+ * at the boot loader's apple,low-power-mw. A GPU load takes the limit on the
+ * GPU's budget first.
+ */
+&clpc {
+	apple,smc = <&smc>;
+	apple,power-key-id = "PMVC";
+	apple,low-power-gpu-cap;
+	/* Tell the SMC when the low-power platform profile is on. */
+	apple,low-power-smc-notice;
+};
+
 #include "macbook-air-13-camera-cutout.dtsi"
