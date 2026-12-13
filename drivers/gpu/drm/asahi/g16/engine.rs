@@ -1462,6 +1462,12 @@ impl Firmware {
                     continue;
                 }
             }
+            // Consume due thermal telemetry and apply any selector clamp and barrier under the
+            // device lock before the first firmware-visible publication out of idle. Active
+            // streams (`!flights.is_empty()`) skip this check and keep polling on their cadence.
+            if self.engine.flights.is_empty() && self.power.sample_due(now_ns()) {
+                self.service_power()?;
+            }
             self.power.report_publishing();
             let pub_res = self.publish_prefix(&job, done, &mut pending_rings);
             self.engine.handoff_avoid_pipes = 0;

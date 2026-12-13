@@ -29,6 +29,8 @@ def parking(root):
     parts = source_defines(atc)
     t8122 = (root / 'drivers/phy/apple/atc-t8122-dp.h').read_text()
     parts += source_defines(t8122)
+    tunnel = (root / 'drivers/phy/apple/atc-tunnel.h').read_text()
+    parts += source_defines(tunnel)
     for name in ('atcphy_generation', 'atcphy_lane_mode', 'atcphy_pipehandler_state', 'atcphy_mode',
                  'atcphy_dp_link_rate'):
         parts.append(block(atc, 'enum ' + name + ' {') + ';')

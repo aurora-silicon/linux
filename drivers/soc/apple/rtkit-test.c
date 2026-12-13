@@ -1535,6 +1535,58 @@ static void rtk_test_polled_ack_waits_for_echo(struct kunit *test)
 	rtk_test_expect_tx(test, 1, APPLE_RTKIT_EP_IOREPORT, note);
 }
 
+static int rtk_test_cold_restart_arm_late(void *opaque)
+{
+	struct apple_rtkit *rtk = opaque;
+
+	apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_CRASHLOG,
+				rtk_test_buffer_request(1, SZ_4K, 0x7000), false, 0);
+	return -EIO;
+}
+
+static void rtk_test_quiesce_cancels_crashlog_late(struct kunit *test)
+{
+	struct rtk_test_ctx *ctx = test->priv;
+	struct apple_rtkit *rtk = ctx->rtk;
+	u64 crash_req = rtk_test_buffer_request(1, SZ_4K, 0x7000);
+
+	mutex_init(&ctx->mbox.lifecycle_lock);
+	spin_lock_init(&ctx->mbox.rx_lock);
+	raw_spin_lock_init(&ctx->mbox.rx_hw_lock);
+	ctx->mbox.cookie = rtk;
+	ctx->mbox.rx = apple_rtkit_rx;
+	ctx->mbox.removing = true;
+	rtk->mbox = &ctx->mbox;
+
+	/*
+	 * A crash report without a readable log arms crashlog_late_work;
+	 * detaching before power-down must cancel that delayed work.
+	 */
+	rtk_test_deliver(ctx, APPLE_RTKIT_EP_CRASHLOG, crash_req);
+	flush_workqueue(rtk->wq);
+	KUNIT_EXPECT_EQ(test, ctx->n_crashed, 1);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&rtk->crashlog_late_work));
+	apple_rtkit_detach_retaining_context(rtk);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&rtk->crashlog_late_work));
+	KUNIT_EXPECT_NULL(test, ctx->mbox.rx);
+
+	/* Warm restart must cancel a pending late poll from an earlier crash. */
+	WRITE_ONCE(rtk->shutting_down, false);
+	apple_rtkit_rx_dispatch(rtk, APPLE_RTKIT_EP_CRASHLOG, crash_req, false, 0);
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&rtk->crashlog_late_work));
+	KUNIT_EXPECT_EQ(test, apple_rtkit_warm_restart(rtk), -ENODEV);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&rtk->crashlog_late_work));
+	KUNIT_EXPECT_FALSE(test, rtk->crashed);
+	KUNIT_EXPECT_NULL(test, ctx->mbox.rx);
+
+	/* A failed cold restart must cancel any late poll armed before teardown. */
+	KUNIT_EXPECT_EQ(test,
+			apple_rtkit_cold_restart(rtk, rtk_test_cold_restart_arm_late, rtk),
+			-EIO);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&rtk->crashlog_late_work));
+	KUNIT_EXPECT_NULL(test, ctx->mbox.rx);
+}
+
 static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_hello_accepts_supported),
 	KUNIT_CASE(rtk_test_hello_rejects_unsupported),
@@ -1563,6 +1615,7 @@ static struct kunit_case apple_rtkit_test_cases[] = {
 	KUNIT_CASE(rtk_test_crashlog_unreadable),
 	KUNIT_CASE(rtk_test_crashlog_no_mapping),
 	KUNIT_CASE(rtk_test_crashlog_header_valid),
+	KUNIT_CASE(rtk_test_quiesce_cancels_crashlog_late),
 	KUNIT_CASE(rtk_test_ioreport_snapshot_ok),
 	KUNIT_CASE(rtk_test_ioreport_late_reply_rejected_until_drained),
 	KUNIT_CASE(rtk_test_ioreport_unsolicited_reply_and_send_error),
