@@ -2015,11 +2015,7 @@ impl SksmRenderLayout {
     /// Bytes of the PB page list aliased into the client VM.
     #[inline]
     pub(crate) fn pb_page_bytes(&self) -> u64 {
-        if self.is_m5 {
-            0x4000
-        } else {
-            0x10000
-        }
+        cmd::sksm_pb_page_list_geometry(self.is_m5).1 as u64
     }
 
     /// Render slots: descriptors, state and target records (`sksm_render_slots`).
@@ -5072,7 +5068,7 @@ impl SksmRenderGraph {
     const M5_PB_RESET: usize = 0x360;
 
     fn m5_pb_word(&self, off: usize) -> u32 {
-        // SAFETY: aligned words of the 0xc000-byte M5 PB allocation, kept by this graph.
+        // SAFETY: aligned words of the M5 PB control, kept by this graph.
         unsafe {
             u32::from_le(core::ptr::read_volatile(
                 self.pb_graph.cpu.add(off).cast::<u32>(),
@@ -5084,32 +5080,40 @@ impl SksmRenderGraph {
         [0x300, 0x304, 0x308, Self::M5_PB_RESET].map(|o| self.m5_pb_word(o))
     }
 
+    /// Keep the high-water sample across the worker handoff. A light pass
+    /// needs neither the growth lock nor a read of the four drain cursors.
+    fn idle_heap_target(&self) -> Option<usize> {
+        let peak = self.m5_pb_word(Self::M5_PB_PEAK_PAGES);
+        cmd::m5_idle_target(peak, self.tvb_blocks)?;
+        let blocks = self.tvb_blocks + self.tvb_growth.try_lock()?.grown;
+        let target = cmd::m5_idle_target(peak, blocks)?;
+        if self
+            .tvb_deferred
+            .is_some_and(|t| Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY)
+        {
+            return None;
+        }
+        self.is_drained().then_some(target)
+    }
+
     /// Queue lock, no stamps pending and both item rings drained, or after
     /// release acknowledgment. No engine can take a block during this update.
-    fn install_idle_heap(&self, extra: Option<u64>, read: usize) {
+    fn install_idle_heap(&self, blocks: usize, gva: u64, added: usize, read: usize) {
         let base = self.pb_graph.cpu;
         // SAFETY: the first 0x8000 bytes are private to this drained pair.
-        // The client-visible 0x4000-byte page list follows, 77 * 16 words at most.
+        // The client list that follows holds every block up to M5_PB_CAPACITY.
         let header = unsafe { core::slice::from_raw_parts_mut(base, 0x8000) };
-        let (total, pages) = cmd::m5_idle_heap(
-            header,
-            self.tvb_gva,
-            extra,
-            self.tvb_stride,
-            read,
-            |i, p| {
+        let (total, pages) =
+            cmd::m5_idle_heap(header, blocks, gva, added, self.tvb_stride, read, |i, p| {
                 // SAFETY: aligned page-list word within the bounds above.
                 unsafe {
                     core::ptr::write_volatile(base.add(0x8000 + i * 4).cast::<u32>(), p.to_le())
                 }
-            },
-        );
+            });
         self.pb_graph.clean_range(0, 0xc0);
         self.pb_graph.clean_range(0x4000, cmd::M5_PB_CAPACITY * 8);
-        self.pb_graph.clean_range(
-            0x8000,
-            cmd::M5_PB_NORMAL_BLOCKS * cmd::M5_PB_BLOCK_PAGES * 4,
-        );
+        self.pb_graph
+            .clean_range(0x8000, self.pb_page_bytes as usize);
         shim::dsb_sy();
         put_u32(header, 0x300, total);
         self.pb_graph.clean_range(0x300, 64);
@@ -5121,38 +5125,43 @@ impl SksmRenderGraph {
             .sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
     }
 
-    /// Promote only a primary heap. An earlier firmware append already has
-    /// live backing that an idle rebuild must not overwrite.
+    /// Size the extension under the same lock as firmware growth. Recheck
+    /// both the inventory and the pinned backing after mapping the new blocks.
     fn promote_idle_heap(
         &mut self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         vm: &Vm,
         generation: u64,
+        target: usize,
     ) -> Result {
-        const N: usize = cmd::M5_PB_NORMAL_BLOCKS - cmd::M5_TVB_BLOCKS;
-        let before = {
+        let (before, blocks) = {
             let mut growth = self.tvb_growth.lock();
             let before = self.m5_inventory();
-            if growth.grown != 0 || !cmd::m5_idle_inventory(before) {
+            let blocks = self.tvb_blocks + growth.grown;
+            if target <= blocks
+                || target > cmd::M5_PB_NORMAL_BLOCKS
+                || !cmd::m5_idle_inventory(before, blocks)
+            {
                 return Err(EAGAIN);
             }
             growth.exts.reserve(1, GFP_KERNEL)?;
-            before
+            (before, blocks)
         };
-        let bytes = (N * self.tvb_blk_bytes) as u64;
+        let n = target - blocks;
+        let bytes = (n * self.tvb_blk_bytes) as u64;
         // Leave one eighth of the device budget free for mandatory allocations.
         if !ddev.registration_data_with(|reg| {
             let limit = reg.ledger.device_limit();
-            reg.ledger.device_used().saturating_add(bytes) <= limit - limit / 8
+            limit == 0 || reg.ledger.device_used().saturating_add(bytes) <= limit - limit / 8
         }) {
             return Err(ENOMEM);
         }
         let ext =
-            GrownObj::new_m5_blocks(ddev, &self.fw, vm, N, self.tvb_blk_bytes, self.tvb_stride)?;
+            GrownObj::new_m5_blocks(ddev, &self.fw, vm, n, self.tvb_blk_bytes, self.tvb_stride)?;
         let gva = ext.gva;
         let mut growth = self.tvb_growth.lock();
         let gate = self.fw.kick_gate(true).ok().flatten();
-        if growth.grown != 0
+        if self.tvb_blocks + growth.grown != blocks
             || gate.is_none()
             || !self.fw.is_healthy()
             || self.fw.reset_generation() != generation
@@ -5170,8 +5179,15 @@ impl SksmRenderGraph {
             ext.discard(vm);
             return Err(ENOMEM);
         }
-        growth.grown = N;
-        self.install_idle_heap(Some(gva), before[2] as usize);
+        growth.grown += n;
+        self.install_idle_heap(blocks, gva, n, before[2] as usize);
+        // Start a fresh high-water sample only after the worker consumed it.
+        // SAFETY: aligned control word of the drained graph under the kick gate.
+        unsafe {
+            let reset = self.pb_graph.cpu.add(Self::M5_PB_RESET);
+            core::ptr::write_volatile(reset.cast(), 1u32.to_le());
+        }
+        shim::dsb_sy();
         Ok(())
     }
 
@@ -5854,7 +5870,7 @@ impl SksmRenderGraph {
                 fw.alloc_fw_obj_wc_nosync(SKSM_RENDER_REC_SLOTS * SKSM_RENDER_REC_STRIDE, false)?;
 
             /* Parameter Buffer Graph + compact aliases for page_list, metrics, scratch, discard */
-            let pb_bytes: usize = if is_m5 { 0xc000 } else { 0x48000 };
+            let pb_bytes: usize = if is_m5 { cmd::M5_PB_BYTES } else { 0x48000 };
             let pb_graph = fw.alloc_fw_obj_wc_nosync(pb_bytes, true)?;
             let metrics =
                 fw.alloc_fw_obj_with_lower_nosync(metrics_bytes as usize, metrics_client_gva)?;
@@ -6150,7 +6166,7 @@ impl SksmRenderGraph {
         }
         if self.is_m5 {
             if self.tvb_growth.lock().grown != 0 {
-                self.install_idle_heap(None, 0);
+                self.install_idle_heap(0, self.tvb_gva, self.tvb_blocks, 0);
             }
             self.tvb_deferred = None;
         }
@@ -9963,19 +9979,10 @@ impl Queue {
                                 sr.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
                             }
                             if sr.is_m5 {
-                                /* Amortize the shared counter read across eight submissions.
-                                 * A missed sample only postpones this optional extension. */
-                                if sr.submitted != 0
-                                    && sr.submitted % 8 == 0
-                                    && sr.m5_pb_word(SksmRenderGraph::M5_PB_PEAK_PAGES)
-                                        >= (cmd::M5_TVB_BLOCKS * cmd::M5_PB_BLOCK_PAGES) as u32
-                                    && rend_slot.in_flight() == 0
-                                    && sr.is_drained()
-                                    && sr.tvb_growth.try_lock().is_some_and(|g| g.grown == 0)
-                                    && !sr.tvb_deferred.is_some_and(|t| {
-                                        Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY
-                                    })
-                                {
+                                let target = (sr.submitted != 0 && rend_slot.in_flight() == 0)
+                                    .then(|| sr.idle_heap_target())
+                                    .flatten();
+                                if let Some(target) = target {
                                     if prepare_on_worker(false, ring_prod.is_some()) {
                                         /* Let plan_blocked advance the ring and hand this render
                                          * to the worker. An early EAGAIN would retry the same
@@ -9984,7 +9991,10 @@ impl Queue {
                                         continue 'cmds;
                                     }
                                     db.flush();
-                                    if sr.promote_idle_heap(ddev, &self.vm, prep_rgen).is_err() {
+                                    if sr
+                                        .promote_idle_heap(ddev, &self.vm, prep_rgen, target)
+                                        .is_err()
+                                    {
                                         sr.tvb_deferred = Some(Instant::<Monotonic>::now());
                                     }
                                 }
@@ -12388,6 +12398,14 @@ impl Queue {
                                         drained,
                                     ),
                                 );
+                                if !rend_busy
+                                    && !other_busy
+                                    && batch_renders == 1
+                                    && render_backlog == 0
+                                    && outputs.len != 0
+                                {
+                                    self.fw.probe_render_stamp(&rend_slot);
+                                }
                             }
                         }
 

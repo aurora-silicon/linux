@@ -2407,13 +2407,11 @@ pub(crate) fn sksm_scene_registers(
     (scratch, pm_metric)
 }
 
-/// Initialize a G17P (`0x48000` B) or M5 (`0xc000` B) Parameter Buffer graph.
-#[allow(clippy::too_many_arguments)]
 /// `(offset, bytes, 32 KiB pages per TVB block)` of the PB page list inside the PB graph.
 /// This is the only part of the PB graph mapped into the client VM.
 pub(crate) const fn sksm_pb_page_list_geometry(is_m5: bool) -> (usize, usize, usize) {
     if is_m5 {
-        (0x8000, 0x4000, 16)
+        (0x8000, M5_PB_LIST_BYTES, M5_PB_BLOCK_PAGES)
     } else {
         (0x8000, 0x10000, 4)
     }
@@ -2423,15 +2421,12 @@ pub(crate) const fn sksm_pb_page_list_geometry(is_m5: bool) -> (usize, usize, us
 /// (`Layout::new`, `g17/buffer/target.rs:133`, `TVB_INITIAL_PAGES.len()`), 32 blocks of 512 KiB
 /// (`BlockGeometry::M5_BLOCK_BYTES`, `g17/buffer/geometry.rs`), 16 MiB.
 pub(crate) const M5_TVB_BLOCKS: usize = 32;
-/// M5 PB graph: block capacity (the inventory ring's slots, `+0x38`; `+0x7c` is this many blocks
-/// of pages). Stock sizes it from memory in groups of 33 blocks (`parameter_capacity`,
-/// `g17/fw/m5/pool.rs:110-119`) and lays out its block table and page list from it
-/// (`Layout::m5`, `g17/buffer/layout.rs:53-68`). That layout is this graph's fixed one (block
-/// table at `0x4000`, a `0x4000`-byte page list at `0x8000`, `0xc000` bytes in all) for any
-/// capacity up to 256 blocks; 231 is the largest multiple of 33 in it. Stock's capacity is larger
-/// on every M5 Mac (1650 blocks at 16 GiB). A drained graph can grow up to the normal maximum
-/// without changing the ring capacity.
-pub(crate) const M5_PB_CAPACITY: usize = 231;
+/// Use the same 64 KiB client page-list mapping as HAL200. This leaves the
+/// block table at 0x4000, the list at 0x8000 and a guard before the metrics.
+/// Only the inventory is reserved up front, in firmware groups of 33 blocks.
+const M5_PB_LIST_BYTES: usize = 0x10000;
+pub(crate) const M5_PB_BYTES: usize = 0x8000 + M5_PB_LIST_BYTES;
+pub(crate) const M5_PB_CAPACITY: usize = M5_PB_LIST_BYTES / (M5_PB_BLOCK_PAGES * 4) / 33 * 33;
 /// M5 PB graph: the firmware's normal maximum in blocks (`+0x80` is this many blocks of pages),
 /// a third of the capacity as stock sets it (`Layout::m5`).
 pub(crate) const M5_PB_NORMAL_BLOCKS: usize = M5_PB_CAPACITY / 3;
@@ -2444,7 +2439,7 @@ const _: () = {
     assert!(M5_PB_CAPACITY % 33 == 0);
     assert!((M5_PB_CAPACITY * 8 + 0x4000).next_multiple_of(0x4000) == pages_off);
     assert!((M5_PB_CAPACITY * M5_PB_BLOCK_PAGES * 4).next_multiple_of(0x4000) == page_bytes);
-    assert!(pages_off + page_bytes == 0xc000);
+    assert!(pages_off + page_bytes == M5_PB_BYTES);
     /* Stock's per-scene scratch stride for this capacity (`parameter_scratch_stride`) is the
      * graph's 64 bytes. */
     assert!(((M5_PB_CAPACITY * M5_PB_BLOCK_PAGES).div_ceil(0x1800) * 8 + 8 + 63) & !63 == 64);
@@ -2470,51 +2465,70 @@ fn get_u32(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
-/// A drained M5 graph with every primary block accounted for. Never
-/// append to a partially consumed inventory or one being reset.
-pub(crate) fn m5_idle_inventory([total, committed, read, reset]: [u32; 4]) -> bool {
+/// Match G17 automatic_target_for: grow past half full, reserving three
+/// times the high-water mark rounded up to whole blocks.
+pub(crate) fn m5_idle_target(peak: u32, blocks: usize) -> Option<usize> {
+    let pages = peak as usize;
+    (blocks < M5_PB_NORMAL_BLOCKS && pages.saturating_mul(2) > blocks * M5_PB_BLOCK_PAGES).then(
+        || {
+            pages
+                .saturating_mul(3)
+                .div_ceil(M5_PB_BLOCK_PAGES)
+                .min(M5_PB_NORMAL_BLOCKS)
+        },
+    )
+}
+
+/// The inventory may contain fewer blocks than the heap owns. Firmware
+/// consumed that prefix, so only the remaining entries can be reloaded.
+pub(crate) fn m5_idle_inventory([total, committed, read, reset]: [u32; 4], blocks: usize) -> bool {
     let slots = M5_PB_CAPACITY as u32;
     reset == 0
         && total == committed
         && total < slots
         && read < slots
-        && (total + slots - read) % slots == M5_TVB_BLOCKS as u32
+        && (total + slots - read) % slots <= blocks as u32
 }
 
-/// Rebuild only the idle heap fields. All addresses come from pinned
-/// backing. Emit the page list separately as the client can access it.
-/// The caller publishes total then committed after cleaning both lists.
+/// Append to the private block table and reload the available inventory
+/// in ring order, as G17 prepare_growth does. A pool return starts from
+/// zero blocks and reinstalls the primary backing. The client page list
+/// is only ever written, separately from the private header.
 pub(crate) fn m5_idle_heap(
     header: &mut [u8],
-    primary: u64,
-    extra: Option<u64>,
+    blocks: usize,
+    gva: u64,
+    added: usize,
     stride: u64,
     read: usize,
     mut page: impl FnMut(usize, u32),
 ) -> (u32, u32) {
-    let n = if extra.is_some() {
-        M5_PB_NORMAL_BLOCKS
+    let slot = |i: usize| 0x4000 + i % M5_PB_CAPACITY * 8;
+    let start = if blocks == 0 {
+        header[0x4000..0x4000 + M5_PB_CAPACITY * 8].fill(0);
+        read
     } else {
-        M5_TVB_BLOCKS
+        get_u32(header, 0x300) as usize
     };
-    let pages = (n * M5_PB_BLOCK_PAGES) as u32;
-    let total = ((read + n) % M5_PB_CAPACITY) as u32;
-    header[0x4000..0x4000 + M5_PB_CAPACITY * 8].fill(0);
-    for i in 0..n {
-        let va = if i < M5_TVB_BLOCKS {
-            primary + i as u64 * stride
-        } else {
-            extra.unwrap_or_default() + (i - M5_TVB_BLOCKS) as u64 * stride
-        };
-        let first = (compact_va(va) / 0x8000) as u32;
-        put_u32(header, 0x4000 + (read + i) % M5_PB_CAPACITY * 8, first);
+    for i in 0..added {
+        let first = (compact_va(gva + i as u64 * stride) / 0x8000) as u32;
+        put_u32(header, slot(start + i), first);
+        put_u32(header, slot(start + i) + 4, 0);
+    }
+    let total = ((start + added) % M5_PB_CAPACITY) as u32;
+    let available = (total as usize + M5_PB_CAPACITY - read) % M5_PB_CAPACITY;
+    for i in 0..available {
+        let first = get_u32(header, slot(read + i));
         for p in 0..M5_PB_BLOCK_PAGES {
             page(i * M5_PB_BLOCK_PAGES + p, first + p as u32);
         }
     }
-    // Pool return must leave no page numbers referring to the released extension.
-    for i in pages as usize..M5_PB_NORMAL_BLOCKS * M5_PB_BLOCK_PAGES {
-        page(i, 0);
+    let pages = ((blocks + added) * M5_PB_BLOCK_PAGES) as u32;
+    if blocks == 0 {
+        // Pool return must leave no references to released extensions.
+        for i in pages as usize..M5_PB_CAPACITY * M5_PB_BLOCK_PAGES {
+            page(i, 0);
+        }
     }
     put_u32(header, 0x34, pages);
     put_u32(header, 0x3c, total);
@@ -2680,12 +2694,12 @@ pub(crate) fn encode_sksm_pb_graph(
     ) = if is_m5 {
         (
             0x8000,
-            0x4000,
+            M5_PB_LIST_BYTES,
             0x300,
             0x200,
             0x400,
             0x4000,
-            0xc000,
+            M5_PB_BYTES,
             0x80000,
             M5_PB_BLOCK_PAGES,
             M5_PB_CAPACITY,

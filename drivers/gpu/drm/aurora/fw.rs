@@ -6427,7 +6427,7 @@ impl Firmware {
             // outlives the registration.
             let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
             let now_ns = crate::fence::now_ns();
-            ent.slot.note_event(now_ns);
+            ent.slot.request_rescan(now_ns);
             let asid = ent.asid;
             ent.slot
                 .retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
@@ -6457,6 +6457,17 @@ impl Firmware {
             self.m5_last_busy
                 .store(shim::timer_counter(), Ordering::Relaxed);
             shim::delayed_work_arm(self.m5_idle_work(), M5_GATING_IDLE_MS);
+        }
+    }
+
+    /// An isolated render in a refill-bound stream has no following kick
+    /// to prompt another IRQ. Give its fragment stamp the normal bounded
+    /// rescan window from publication, even if the mailbox is still quiet.
+    pub(crate) fn probe_render_stamp(&self, slot: &StampSlot) {
+        let now = crate::fence::now_ns();
+        if self.feed.wanted(now) && !slot.sustained() {
+            slot.request_rescan(now);
+            shim::hrtimer_arm(self.stamp_rescan());
         }
     }
 
@@ -6499,6 +6510,7 @@ impl Firmware {
         drop(slots);
         if retired != 0 {
             self.note_m5_busy();
+            self.progress.notify();
             self.sweep_quarantine_soon();
             self.maybe_queue_feed_work();
         }

@@ -4335,7 +4335,14 @@ mod tests {
     #[test]
     fn test_tvb_firmware_append() {
         for (m5, size, slots, table, control, stride) in [
-            (true, 0xc000, 231usize, 0x4000, 0x300, 17u32),
+            (
+                true,
+                cmd::M5_PB_BYTES,
+                cmd::M5_PB_CAPACITY,
+                0x4000,
+                0x300,
+                17u32,
+            ),
             (false, 0x48000, 0xd1a, 0x40000, 0x20000, 5),
         ] {
             let layout = tvb::Layout::new(m5);
@@ -4670,8 +4677,8 @@ mod tests {
                 (48, 0x20000, 0x28000)
             );
         }
-        assert_eq!(cmd::M5_PB_CAPACITY, 231);
-        assert_eq!(cmd::M5_PB_NORMAL_BLOCKS, 77);
+        assert_eq!(cmd::M5_PB_CAPACITY, 1023);
+        assert_eq!(cmd::M5_PB_NORMAL_BLOCKS, 341);
 
         /* The PB graph of a fresh 32-block heap, whatever the memory held before. */
         let n = cmd::M5_TVB_BLOCKS;
@@ -4679,8 +4686,8 @@ mod tests {
         for (i, b) in blocks.iter_mut().take(n).enumerate() {
             *b = 0x10_03c0_0000 + (i as u64) * 0x88000;
         }
-        let mut pb: KVVec<u8> = ok!(KVVec::with_capacity(0xc000, GFP_KERNEL));
-        ok!(pb.resize(0xc000, 0xee, GFP_KERNEL));
+        let mut pb: KVVec<u8> = ok!(KVVec::with_capacity(cmd::M5_PB_BYTES, GFP_KERNEL));
+        ok!(pb.resize(cmd::M5_PB_BYTES, 0xee, GFP_KERNEL));
         cmd::encode_sksm_pb_graph(
             &mut pb,
             true,
@@ -4694,14 +4701,14 @@ mod tests {
             3,
         );
         let pages = (n * 16) as u32;
-        assert_eq!(rd(&pb, 0x30), 0x4000); /* page list bytes */
+        assert_eq!(rd(&pb, 0x30), 0x10000); /* page list bytes */
         assert_eq!(rd(&pb, 0x34), pages);
-        assert_eq!(rd(&pb, 0x38), 231); /* capacity */
+        assert_eq!(rd(&pb, 0x38), 1023); /* capacity */
         assert_eq!(rd(&pb, 0x3c), n as u32);
         assert_eq!(rd(&pb, 0x54), pages - 1);
         assert_eq!(rd(&pb, 0x58), 0x80000);
-        assert_eq!(rd(&pb, 0x7c), 231 * 16); /* maximum */
-        assert_eq!(rd(&pb, 0x80), 77 * 16); /* normal maximum */
+        assert_eq!(rd(&pb, 0x7c), 1023 * 16); /* maximum */
+        assert_eq!(rd(&pb, 0x80), 341 * 16); /* normal maximum */
         /* The heap is below the normal maximum, and the page list holds the maximum. */
         assert!(rd(&pb, 0x34) < rd(&pb, 0x80) && rd(&pb, 0x80) < rd(&pb, 0x7c));
         assert!(rd(&pb, 0x7c) as usize * 4 <= rd(&pb, 0x30) as usize);
@@ -4712,9 +4719,9 @@ mod tests {
         assert_eq!(rd(&pb, 0x360), 1);
         /* Block table and page list name exactly the heap's blocks; every other slot of the
          * capacity is zero. */
-        for slot in 0..231usize {
+        for slot in 0..cmd::M5_PB_CAPACITY {
             let first = if slot < n {
-                ((blocks[slot] - 0x10_0000_0000) / 0x8000) as u32
+                ((*ok!(blocks.get(slot)) - 0x10_0000_0000) / 0x8000) as u32
             } else {
                 0
             };
@@ -4726,8 +4733,8 @@ mod tests {
             }
         }
         /* The bytes past the capacity, to the graph's end, are zero too. */
-        assert!(pb[0x8000 + 231 * 16 * 4..].iter().all(|&b| b == 0));
-        assert!(pb[0x4000 + 231 * 8..0x8000].iter().all(|&b| b == 0));
+        assert!(pb[0x8000 + 1023 * 16 * 4..].iter().all(|&b| b == 0));
+        assert!(pb[0x4000 + 1023 * 8..0x8000].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -4735,43 +4742,58 @@ mod tests {
         const BASE: usize = cmd::M5_TVB_BLOCKS;
         const N: u32 = BASE as u32;
         const SLOTS: u32 = cmd::M5_PB_CAPACITY as u32;
-        assert!(cmd::m5_idle_inventory([N, N, 0, 0]));
-        assert!(cmd::m5_idle_inventory([1, 1, SLOTS + 1 - N, 0]));
+        assert_eq!(cmd::m5_idle_target(256, BASE), None);
+        assert_eq!(cmd::m5_idle_target(257, BASE), Some(49));
+        assert_eq!(cmd::m5_idle_target(512, BASE), Some(96));
+        assert_eq!(cmd::m5_idle_target(768, 96), None);
+        assert_eq!(cmd::m5_idle_target(769, 96), Some(145));
+        assert_eq!(cmd::m5_idle_target(u32::MAX, 145), Some(341));
+        assert_eq!(cmd::m5_idle_target(u32::MAX, 341), None);
+        assert!(cmd::m5_idle_inventory([N, N, 0, 0], BASE));
+        assert!(cmd::m5_idle_inventory([N, N, 1, 0], BASE));
+        assert!(cmd::m5_idle_inventory([1, 1, SLOTS + 1 - 96, 0], 96));
+        assert!(cmd::m5_idle_inventory([1, 1, SLOTS + 1 - N, 0], BASE));
         for invalid in [
             [N, N - 1, 0, 0],
             [N, N, 0, 1],
-            [N, N, 1, 0],
+            [N, N, SLOTS - 1, 0],
             [N, N, SLOTS, 0],
             [SLOTS, SLOTS, SLOTS - N, 0],
         ] {
-            assert!(!cmd::m5_idle_inventory(invalid));
+            assert!(!cmd::m5_idle_inventory(invalid, BASE));
         }
-        let mut pb: KVVec<u8> = ok!(KVVec::with_capacity(0xc000, GFP_KERNEL));
-        ok!(pb.resize(0xc000, 0, GFP_KERNEL));
+        let mut pb: KVVec<u8> = ok!(KVVec::with_capacity(cmd::M5_PB_BYTES, GFP_KERNEL));
+        ok!(pb.resize(cmd::M5_PB_BYTES, 0, GFP_KERNEL));
         let (h, list) = pb.split_at_mut(0x8000);
         let rd = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
-        // Reuse the same lists on pool return to catch stale extension addresses.
-        for (extra, read, n, total) in
-            [(Some(0x10_8200_0000), 200, 77usize, 46), (None, 0, BASE, N)]
-        {
+        // Wrap, append two separately mapped extensions and return to the pool.
+        for (blocks, gva, read, n, total) in [
+            (0, 0x10_03c0_0000, 1000, BASE, 9),
+            (BASE, 0x10_8200_0000, 1000, 96, 73),
+            (96, 0x10_a000_0000, 1000, 341, 318),
+            (0, 0x10_03c0_0000, 0, BASE, N),
+        ] {
             let (cursor, pages) =
-                cmd::m5_idle_heap(h, 0x10_03c0_0000, extra, 0x88000, read, |i, page| {
+                cmd::m5_idle_heap(h, blocks, gva, n - blocks, 0x88000, read, |i, page| {
                     abi::put_u32(list, i * 4, page)
                 });
+            abi::put_u32(h, 0x300, cursor);
             assert_eq!((cursor, pages), (total, n as u32 * 16));
             assert_eq!(
                 [rd(h, 0x34), rd(h, 0x3c), rd(h, 0x40), rd(h, 0x54)],
                 [pages, total, read as u32, pages - 1]
             );
-            for i in 0..231 {
+            for i in 0..1023 {
                 let first = if i < BASE {
                     0x780 + i * 17
-                } else if i < n {
+                } else if i >= n {
+                    0
+                } else if i < 96 {
                     0x10400 + (i - BASE) * 17
                 } else {
-                    0
+                    0x14000 + (i - 96) * 17
                 };
-                assert_eq!(rd(h, 0x4000 + (read + i) % 231 * 8), first as u32);
+                assert_eq!(rd(h, 0x4000 + (read + i) % 1023 * 8), first as u32);
                 if i < cmd::M5_PB_NORMAL_BLOCKS {
                     for p in 0..16 {
                         let expected = if i < n { (first + p) as u32 } else { 0 };
@@ -4780,12 +4802,20 @@ mod tests {
                 }
             }
         }
+        // The first primary block has been consumed. The page count still
+        // describes all backing, but the list starts at the second block.
+        let (total, pages) = cmd::m5_idle_heap(h, BASE, 0x10_8200_0000, 1, 0x88000, 1, |i, p| {
+            abi::put_u32(list, i * 4, p)
+        });
+        assert_eq!((total, pages), (33, 33 * 16));
+        assert_eq!(rd(list, 0), 0x780 + 17);
+        assert_eq!(rd(list, 31 * 16 * 4), 0x10400);
     }
 
     #[test]
     fn test_pb_page_list_reseed() {
         for is_m5 in [false, true] {
-            let total: usize = if is_m5 { 0xc000 } else { 0x48000 };
+            let total: usize = if is_m5 { cmd::M5_PB_BYTES } else { 0x48000 };
             let nblocks = if is_m5 { cmd::M5_TVB_BLOCKS } else { 48 };
             let stride: u64 = if is_m5 { 0x88000 } else { 0x28000 };
             let mut blocks = [0u64; 48];
@@ -8714,7 +8744,7 @@ mod tests {
             let t = 1_000_000;
             /* The event comes before its stamp write: nothing retires, the rescan is armed. */
             let s1 = push();
-            slot.note_event(t);
+            slot.request_rescan(t);
             assert_eq!(slot.retire_hardirq(s1 - 1, 1), 0);
             assert!(slot.needs_rescan(s1 - 1, t));
             assert!(slot.needs_rescan(s1 - 1, t + 50_000));
@@ -8724,12 +8754,12 @@ mod tests {
             assert!(!slot.needs_rescan(s1, t + 100_000));
             /* The event pass retired the front command: no rescan. */
             let s2 = push();
-            slot.note_event(t + 200_000);
+            slot.request_rescan(t + 200_000);
             assert_eq!(slot.retire_hardirq(s2, 1), 1);
             assert!(!slot.needs_rescan(s2, t + 200_000));
             /* A stamp that never lands is read again for the grace only. */
             let s3 = push();
-            slot.note_event(t + 300_000);
+            slot.request_rescan(t + 300_000);
             assert!(slot.needs_rescan(s2, t + 750_000));
             assert!(!slot.needs_rescan(s2, t + 800_000));
             assert_eq!(slot.retire_hardirq(s3, 1), 1);
@@ -10077,7 +10107,7 @@ mod tests {
         let w = slot.host_timestamps_writer();
         assert!(same(&w, &fb));
         assert!(same(&slot.latest_pending(), &fc));
-        assert!(waits_for(true, &[w.clone()], &fb));
+        assert!(waits_for(true, core::slice::from_ref(&w), &fb));
         assert!(matches!(ts_barrier(false, &[w]), TsBarrier::Pass));
         assert_eq!(slot.retire_hardirq(a, 0), 1);
         assert!(same(&slot.host_timestamps_writer(), &fb));
@@ -11809,7 +11839,7 @@ mod tests {
         type Hold = FakeHold<'a>;
 
         fn hold(&self) -> Option<FakeHold<'a>> {
-            let m: &'a FakeMailbox = *self;
+            let m: &'a FakeMailbox = self;
             if !m.hold_ok.get() {
                 return None;
             }
