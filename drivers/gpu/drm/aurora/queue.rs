@@ -6870,6 +6870,10 @@ impl<T> Fifo<T> {
         self.head == self.slots.len()
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len().saturating_sub(self.head)
+    }
+
     pub(crate) fn first(&self) -> Option<&T> {
         self.slots.get(self.head).and_then(Option::as_ref)
     }
@@ -12245,10 +12249,12 @@ impl Queue {
             }
         };
         outputs.attach(final_fence)?;
-        // As in drm/asahi, request half capacity for blocking syncobj
-        // waits for eight milliseconds. Never renew for an aggregate.
-        if burst && n == 1 {
-            if let Some((_, file)) = submission {
+        // Provide the feed's 20 ms P-core capacity hint during active refill-bound or
+        // GPU-bound streams (stock g17/feed.rs), falling back to the 8 ms burst hint.
+        if let Some((_, file)) = submission {
+            if let Some((util_min, duration_ms)) = self.fw.syncobj_wait_hint() {
+                file.set_syncobj_wait_hint(util_min, duration_ms);
+            } else if burst && n == 1 {
                 file.set_syncobj_wait_hint(512, 8);
             }
         }

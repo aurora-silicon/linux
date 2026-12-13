@@ -1859,6 +1859,180 @@ extern "C" fn sksm_scrub_work_cb(ctx: *mut c_void) {
     fw.run_sksm_scrub();
 }
 
+extern "C" fn feed_work_cb(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is `&Firmware`, and `shutdown()` disables this work before `Firmware` drops.
+    let fw = unsafe { &*(ctx.cast::<Firmware>()) };
+    fw.run_feed_work();
+}
+
+/// Lock-free host-refill & GPU-bound stream detector (stock `asahi/g17/feed.rs`).
+/// Tracks firmware execution intervals (`COMMAND_TIMESTAMP_HZ` = 24 MHz) so light/refill-bound
+/// streams temporarily lift CPU frequency floors and GPU-bound streams keep submitters on P-cores.
+pub(crate) struct FeedDetector {
+    max_refill_ticks: u64,
+    turnaround_busy_sum_ticks: u64,
+    last_end: AtomicU64,
+    context_end: [AtomicU64; 16],
+    overlap_until: AtomicU64,
+    idle: AtomicU64,
+    busy: AtomicU64,
+    streak: AtomicU32,
+    until: AtomicU64,
+    bound_until: AtomicU64,
+    active: AtomicBool,
+    pending: AtomicBool,
+    stopping: AtomicBool,
+}
+
+impl FeedDetector {
+    const MAX_REFILL_PER_SEC: u64 = 500;
+    const EWMA_WINDOW: u64 = 8;
+    const STREAK_ON: u32 = 8;
+    const STREAK_MAX: u32 = 64;
+    const LINGER_NS: u64 = 20_000_000;
+    const TURNAROUND_MAX_PASS_PER_SEC: u64 = 250;
+    const TURNAROUND_ENTER_DIV: u64 = 16;
+    const TURNAROUND_HOLD_DIV: u64 = Self::TURNAROUND_ENTER_DIV * 3;
+    const OVERLAP_CONCURRENT_DIV: u64 = 4;
+
+    pub(crate) const fn new(counter_hz: u64) -> Self {
+        Self {
+            max_refill_ticks: counter_hz / Self::MAX_REFILL_PER_SEC,
+            turnaround_busy_sum_ticks: (counter_hz / Self::TURNAROUND_MAX_PASS_PER_SEC)
+                * Self::EWMA_WINDOW,
+            last_end: AtomicU64::new(0),
+            context_end: [const { AtomicU64::new(0) }; 16],
+            overlap_until: AtomicU64::new(0),
+            idle: AtomicU64::new(0),
+            busy: AtomicU64::new(0),
+            streak: AtomicU32::new(0),
+            until: AtomicU64::new(0),
+            bound_until: AtomicU64::new(0),
+            active: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+        }
+    }
+
+    fn decay_add(sum: &AtomicU64, add: u64) -> u64 {
+        let mut next = 0;
+        let _ = sum.try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+            next = value - value / Self::EWMA_WINDOW + add;
+            Some(next)
+        });
+        next
+    }
+
+    pub(crate) fn note(&self, context: u32, start: u64, end: u64, now_ns: u64) {
+        if start == 0 || end <= start || self.max_refill_ticks == 0 {
+            return;
+        }
+        let global_prev = self.last_end.fetch_max(end, Ordering::AcqRel);
+        let ctx_prev = self.context_end[(context as usize) & 15].fetch_max(end, Ordering::AcqRel);
+        let paced = global_prev == 0
+            || (start >= global_prev && start - global_prev >= self.max_refill_ticks);
+        let pass = end - start;
+        let overlap = if global_prev > ctx_prev && start < global_prev {
+            end.min(global_prev) - start
+        } else {
+            0
+        };
+        if overlap.saturating_mul(Self::OVERLAP_CONCURRENT_DIV) >= pass {
+            self.overlap_until
+                .store(now_ns + Self::LINGER_NS, Ordering::Release);
+        }
+        let prev = if start < global_prev && now_ns < self.overlap_until.load(Ordering::Acquire) {
+            ctx_prev
+        } else {
+            global_prev
+        };
+        let (idle, busy) = if prev == 0 {
+            (0, pass)
+        } else if start >= prev {
+            let gap = start - prev;
+            if gap < self.max_refill_ticks {
+                (gap, pass)
+            } else {
+                (0, pass)
+            }
+        } else if end > prev {
+            (0, end - prev)
+        } else {
+            (0, 0)
+        };
+        let (idle_sum, busy_sum) = if idle == 0 && busy == 0 {
+            (
+                self.idle.load(Ordering::Acquire),
+                self.busy.load(Ordering::Acquire),
+            )
+        } else {
+            (
+                Self::decay_add(&self.idle, idle),
+                Self::decay_add(&self.busy, busy),
+            )
+        };
+        let streak = if paced {
+            self.streak.store(0, Ordering::Release);
+            0
+        } else {
+            match self.streak.try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                Some((value + 1).min(Self::STREAK_MAX))
+            }) {
+                Ok(value) => value + 1,
+                Err(_) => 0,
+            }
+        };
+        if streak < Self::STREAK_ON {
+            return;
+        }
+        let refill_bound = idle_sum.saturating_mul(4) >= busy_sum;
+        let turnaround_div = if self.active.load(Ordering::Acquire) {
+            Self::TURNAROUND_HOLD_DIV
+        } else {
+            Self::TURNAROUND_ENTER_DIV
+        };
+        let turnaround_exposed = busy_sum <= self.turnaround_busy_sum_ticks
+            && idle_sum.saturating_mul(turnaround_div) >= busy_sum;
+        if refill_bound || turnaround_exposed {
+            self.until
+                .store(now_ns + Self::LINGER_NS, Ordering::Release);
+            if !self.active.swap(true, Ordering::AcqRel) {
+                self.pending.store(true, Ordering::Release);
+            }
+        } else {
+            self.bound_until
+                .store(now_ns + Self::LINGER_NS, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn wanted(&self, now_ns: u64) -> bool {
+        !self.stopping.load(Ordering::Acquire) && now_ns < self.until.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn bound(&self, now_ns: u64) -> bool {
+        !self.stopping.load(Ordering::Acquire) && now_ns < self.bound_until.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn gpu_bound(&self, now_ns: u64) -> bool {
+        self.bound(now_ns) && !self.wanted(now_ns)
+    }
+
+    #[inline]
+    pub(crate) fn take_pending(&self) -> bool {
+        self.pending.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn begin_shutdown(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+}
+
 extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, _crashlog: *const c_void, _size: usize) {
     if cookie.is_null() {
         return;
@@ -2674,6 +2848,12 @@ pub(crate) struct Firmware {
     sksm_policy_cpu: AtomicU64,
     m5_status_cfg_cpu: AtomicU64,
     clpc_ctx: AtomicU64,
+    /// Host-refill CPU frequency floor detector and actuator (`run_feed_work`).
+    feed: FeedDetector,
+    feed_qos: AtomicU64,
+    feed_work: AtomicU64,
+    feed_applied: AtomicBool,
+    rx_util_applied: AtomicI32,
     sgx_2104: AtomicU32,
     sgx_210c: AtomicU32,
     sksm_compute_active: AtomicBool,
@@ -2947,6 +3127,11 @@ impl Firmware {
                 sksm_policy_cpu: AtomicU64::new(0),
                 m5_status_cfg_cpu: AtomicU64::new(0),
                 clpc_ctx: AtomicU64::new(0),
+                feed: FeedDetector::new(crate::fence::COMMAND_TIMESTAMP_HZ),
+                feed_qos: AtomicU64::new(0),
+                feed_work: AtomicU64::new(0),
+                feed_applied: AtomicBool::new(false),
+                rx_util_applied: AtomicI32::new(-1),
                 sgx_2104: AtomicU32::new(
                     if !sgx.base.is_null() && sgx.size > 0xe01420 {
                         sgx.read32(0xe0141c) & 1
@@ -3139,6 +3324,20 @@ impl Firmware {
         }
         fw.progress_watchdog
             .store(pw as usize as u64, Ordering::Release);
+
+        let fw_work = shim::work_alloc(
+            feed_work_cb,
+            Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
+        );
+        if fw_work.is_null() {
+            return Err(ENOMEM);
+        }
+        fw.feed_work
+            .store(fw_work as usize as u64, Ordering::Release);
+        /* Match stock asahi/g17 Feed policy: 50% CPU cluster floor on G17P/Classic, 100% on M5. */
+        let floor_pct = if spec.is_m5_family() { 100 } else { 50 };
+        let fq = shim::feed_qos_alloc(floor_pct);
+        fw.feed_qos.store(fq as usize as u64, Ordering::Release);
 
         if spec.is_classic() {
             let cw = shim::work_alloc(
@@ -4550,6 +4749,73 @@ impl Firmware {
          * does a quarantined graph that may have drained. */
         self.progress.notify();
         self.sweep_quarantine_soon();
+        self.maybe_queue_feed_work();
+    }
+
+    fn maybe_queue_feed_work(&self) {
+        let mut queue = self.feed.take_pending();
+        if !queue && !self.spec.is_m5_family() && !self.spec.is_classic() {
+            let now = crate::fence::now_ns();
+            let want_rx = if self.feed.gpu_bound(now) { 256 } else { -1 };
+            if self.rx_util_applied.load(Ordering::Relaxed) != want_rx {
+                queue = true;
+            }
+        }
+        if queue {
+            let w = self.feed_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
+            let _ = shim::work_queue(w);
+        }
+    }
+
+    fn sync_g17p_rx_util_min(&self, now_ns: u64) {
+        if self.spec.is_m5_family() || self.spec.is_classic() {
+            return;
+        }
+        let want = if self.feed.gpu_bound(now_ns) { 256 } else { -1 };
+        if self.rx_util_applied.load(Ordering::Relaxed) == want {
+            return;
+        }
+        let pri = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
+        if !pri.is_null() && shim::rtkit_set_rx_util_min(pri, want) == 0 {
+            self.rx_util_applied.store(want, Ordering::Relaxed);
+        }
+    }
+
+    fn run_feed_work(&self) {
+        const POLL_MS: i64 = 2;
+        let qos = self.feed_qos.load(Ordering::Acquire) as usize as *mut shim::FeedQosCtx;
+        loop {
+            let now = crate::fence::now_ns();
+            if self.feed.wanted(now) {
+                let applied = shim::feed_qos_apply(qos, true);
+                self.feed_applied.store(applied, Ordering::Relaxed);
+                self.sync_g17p_rx_util_min(now);
+                fsleep(Delta::from_millis(POLL_MS));
+                continue;
+            }
+            let applied = shim::feed_qos_apply(qos, false);
+            self.feed_applied.store(applied, Ordering::Relaxed);
+            self.feed.active.store(false, Ordering::SeqCst);
+            let now2 = crate::fence::now_ns();
+            if self.feed.wanted(now2) && !self.feed.active.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            self.sync_g17p_rx_util_min(now2);
+            return;
+        }
+    }
+
+    /// Temporary uclamp capacity hint `(util_min, duration_ms)` for blocking syncobj waits on
+    /// active refill-bound or GPU-bound streams (stock `Feed::wait_hint`, g17/feed.rs:670-682).
+    pub(crate) fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
+        let now = crate::fence::now_ns();
+        if (self.feed.wanted(now) && self.feed_applied.load(Ordering::Relaxed))
+            || self.feed.bound(now)
+        {
+            Some((512, 20))
+        } else {
+            None
+        }
     }
 
     /// Queue the event/reclaim work to sweep the SKSM or Classic quarantine while an entry waits
@@ -5416,7 +5682,11 @@ impl Firmware {
             let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
             let now_ns = crate::fence::now_ns();
             ent.slot.note_event(now_ns);
-            ent.slot.retire_hardirq(hw_stamp, gpu_ts);
+            let asid = ent.asid;
+            ent.slot
+                .retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
+                    self.feed.note(asid, start, end, now_ns);
+                });
             if self.spec.is_classic() {
                 return false;
             }
@@ -5470,7 +5740,12 @@ impl Firmware {
             if !ent.slot.needs_rescan(hw_stamp, now_ns) {
                 continue;
             }
-            retired += ent.slot.retire_hardirq(hw_stamp, gpu_ts);
+            let asid = ent.asid;
+            retired += ent
+                .slot
+                .retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
+                    self.feed.note(asid, start, end, now_ns);
+                });
             // SAFETY: as above.
             let now = unsafe { Self::read_user_stamp(stamp) };
             lagging |= ent.slot.needs_rescan(now, now_ns);
@@ -5479,6 +5754,7 @@ impl Firmware {
         if retired != 0 {
             self.note_m5_busy();
             self.sweep_quarantine_soon();
+            self.maybe_queue_feed_work();
         }
         lagging
     }
@@ -10148,6 +10424,10 @@ impl Firmware {
             self.sksm_event_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
         let pass_work =
             self.event_pass_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
+        self.feed.begin_shutdown();
+        let feed_work = self.feed_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
+        let feed_qos = self.feed_qos.swap(0, Ordering::AcqRel) as usize as *mut shim::FeedQosCtx;
+        shim::feed_qos_begin_stop(feed_qos);
         /* A recovery or SKSM event work item still running finishes now, before anything below
          * tears down what it uses (the RTKit handles, the rings); an IRQ that loaded a pointer
          * before the swap can no longer queue it. Only the kfree waits for the end. */
@@ -10155,6 +10435,9 @@ impl Firmware {
         shim::work_disable(classic_reclaim);
         shim::work_disable(event_work);
         shim::work_disable(pass_work);
+        shim::work_disable(feed_work);
+        shim::feed_qos_destroy(feed_qos);
+        self.feed_applied.store(false, Ordering::Relaxed);
         /* A queue dropped later may arm the shrink again; it then finds `shutdown_done` set.
          * `Firmware`'s drop frees the work item. */
         shim::delayed_work_cancel(self.sksm_shrink_work());
@@ -10394,6 +10677,7 @@ impl Firmware {
         shim::work_destroy(classic_reclaim);
         shim::work_destroy(event_work);
         shim::work_destroy(pass_work);
+        shim::work_destroy(feed_work);
         shim::work_destroy(ww);
     }
 }

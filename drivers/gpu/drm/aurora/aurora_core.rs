@@ -13632,6 +13632,42 @@ mod tests {
             .1,
             template::Path::Verified
         );
+
+        /* Host-refill & GPU-bound feed detector transitions (24 MHz ticks). */
+        let d = fw::FeedDetector::new(fence::COMMAND_TIMESTAMP_HZ);
+        let mut t = 24_000u64;
+        let mut now = 1_000_000_000u64;
+        /* Paced passes (> 2 ms gap) never request a floor. */
+        for _ in 0..12 {
+            d.note(1, t, t + 1_200, now);
+            t += 240_000; /* 10 ms */
+            now += 10_000_000;
+        }
+        assert!(!d.wanted(now));
+        assert!(!d.bound(now));
+        assert!(!d.take_pending());
+        /* Refill-bound stream (50 us pass, 100 us gap -> idle/busy = 2 >= 1/4) engages floor. */
+        for _ in 0..10 {
+            d.note(1, t, t + 1_200, now);
+            t += 3_600; /* 150 us period = 50 us pass + 100 us gap */
+            now += 150_000;
+        }
+        assert!(d.wanted(now));
+        assert!(d.take_pending());
+        assert!(!d.take_pending());
+        /* GPU-bound stream (10 ms pass, 10 us gap) sets bound without extending wanted. */
+        let d2 = fw::FeedDetector::new(fence::COMMAND_TIMESTAMP_HZ);
+        let mut t2 = 24_000u64;
+        let mut now2 = 2_000_000_000u64;
+        for _ in 0..10 {
+            d2.note(2, t2, t2 + 240_000, now2);
+            t2 += 240_240; /* 10 us gap */
+            now2 += 10_010_000;
+        }
+        assert!(!d2.wanted(now2));
+        assert!(d2.gpu_bound(now2));
+        d2.begin_shutdown();
+        assert!(!d2.bound(now2));
         let value = |v: &[(u32, u64)], r: u32| v.iter().find(|&&(x, _)| x == r).map(|&(_, x)| x);
         for (r, want) in [
             (0x1a099, 0x10_0040_0080),

@@ -8,6 +8,7 @@
 
 #include <linux/atomic.h>
 #include <linux/completion.h>
+#include <linux/cpufreq.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-fence.h>
@@ -30,6 +31,7 @@
 #include <linux/percpu.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_qos.h>
 #include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
 #include <linux/sched.h>
@@ -183,6 +185,11 @@ bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr);
 void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx);
+void *aurora_shim_feed_qos_alloc(unsigned int floor_pct);
+bool aurora_shim_feed_qos_apply(void *ctx, bool enabled);
+void aurora_shim_feed_qos_begin_stop(void *ctx);
+void aurora_shim_feed_qos_destroy(void *ctx);
+int aurora_shim_rtkit_set_rx_util_min(struct apple_rtkit *rtk, int util_min);
 bool aurora_shim_module_try_get(void);
 int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 			    bool readonly, struct page ***pages_out,
@@ -2925,6 +2932,219 @@ void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx)
 		ctx->pmgr_tracked = false;
 	}
 	kfree(ctx);
+}
+
+#if IS_ENABLED(CONFIG_CPU_FREQ)
+#define AURORA_FEED_MAX_POLICIES 8
+
+struct aurora_feed_qos {
+	struct mutex lock;
+	struct notifier_block nb;
+	struct cpufreq_policy *policies[AURORA_FEED_MAX_POLICIES];
+	struct freq_qos_request reqs[AURORA_FEED_MAX_POLICIES];
+	u32 maxima[AURORA_FEED_MAX_POLICIES];
+	u32 applied[AURORA_FEED_MAX_POLICIES];
+	unsigned int floor_pct;
+	bool registered;
+	bool wanted;
+	atomic_t stopping;
+};
+
+static u32 aurora_feed_target_floor(u32 maximum, unsigned int floor_pct, bool enabled)
+{
+	if (enabled)
+		return (u32)(((u64)maximum * floor_pct) / 100ULL);
+	return FREQ_QOS_MIN_DEFAULT_VALUE;
+}
+
+static bool aurora_feed_apply_locked(struct aurora_feed_qos *q, bool enabled)
+{
+	bool active = enabled && !atomic_read(&q->stopping);
+	bool applied_any = false;
+	int i;
+
+	for (i = 0; i < AURORA_FEED_MAX_POLICIES; i++) {
+		u32 value;
+
+		if (!q->policies[i])
+			continue;
+		value = aurora_feed_target_floor(q->maxima[i], q->floor_pct, active);
+		if (q->applied[i] != value) {
+			if (freq_qos_update_request(&q->reqs[i], (s32)value) >= 0)
+				q->applied[i] = value;
+		}
+		if (q->applied[i] != FREQ_QOS_MIN_DEFAULT_VALUE)
+			applied_any = true;
+	}
+	return applied_any;
+}
+
+static void aurora_feed_add_locked(struct aurora_feed_qos *q,
+				   struct cpufreq_policy *policy)
+{
+	int i, slot = -1;
+
+	for (i = 0; i < AURORA_FEED_MAX_POLICIES; i++) {
+		if (q->policies[i] == policy)
+			return;
+		if (slot < 0 && !q->policies[i])
+			slot = i;
+	}
+	if (slot < 0)
+		return;
+	if (freq_qos_add_request(&policy->constraints, &q->reqs[slot],
+				 FREQ_QOS_MIN, FREQ_QOS_MIN_DEFAULT_VALUE) < 0)
+		return;
+	kobject_get(&policy->kobj);
+	q->policies[slot] = policy;
+	q->maxima[slot] = policy->cpuinfo.max_freq;
+	q->applied[slot] = FREQ_QOS_MIN_DEFAULT_VALUE;
+}
+
+static void aurora_feed_remove_locked(struct aurora_feed_qos *q,
+				      struct cpufreq_policy *policy)
+{
+	int i;
+
+	for (i = 0; i < AURORA_FEED_MAX_POLICIES; i++) {
+		if (q->policies[i] != policy)
+			continue;
+		freq_qos_remove_request(&q->reqs[i]);
+		cpufreq_cpu_put(policy);
+		q->policies[i] = NULL;
+		q->maxima[i] = 0;
+		q->applied[i] = FREQ_QOS_MIN_DEFAULT_VALUE;
+		return;
+	}
+}
+
+static int aurora_feed_policy_cb(struct notifier_block *nb,
+				 unsigned long event, void *data)
+{
+	struct aurora_feed_qos *q = container_of(nb, struct aurora_feed_qos, nb);
+	struct cpufreq_policy *policy = data;
+
+	mutex_lock(&q->lock);
+	if (event == CPUFREQ_REMOVE_POLICY) {
+		aurora_feed_remove_locked(q, policy);
+	} else if (event == CPUFREQ_CREATE_POLICY && !atomic_read(&q->stopping)) {
+		aurora_feed_add_locked(q, policy);
+	} else {
+		mutex_unlock(&q->lock);
+		return NOTIFY_DONE;
+	}
+	aurora_feed_apply_locked(q, q->wanted);
+	mutex_unlock(&q->lock);
+	return NOTIFY_OK;
+}
+
+void *aurora_shim_feed_qos_alloc(unsigned int floor_pct)
+{
+	struct aurora_feed_qos *q;
+	unsigned int cpu;
+
+	if (!floor_pct || floor_pct > 100)
+		return NULL;
+	q = kzalloc(sizeof(*q), GFP_KERNEL);
+	if (!q)
+		return NULL;
+	mutex_init(&q->lock);
+	q->floor_pct = floor_pct;
+	q->nb.notifier_call = aurora_feed_policy_cb;
+
+	if (cpufreq_register_notifier(&q->nb, CPUFREQ_POLICY_NOTIFIER) < 0) {
+		kfree(q);
+		return NULL;
+	}
+	q->registered = true;
+
+	for (cpu = 0; cpu < nr_cpu_ids; cpu++) {
+		struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
+		struct cpufreq_policy *current_pol;
+
+		if (!policy)
+			continue;
+		down_read(&policy->rwsem);
+		mutex_lock(&q->lock);
+		current_pol = cpufreq_cpu_get(cpu);
+		if (current_pol == policy && policy->max_freq_req.qos)
+			aurora_feed_add_locked(q, policy);
+		if (current_pol)
+			cpufreq_cpu_put(current_pol);
+		mutex_unlock(&q->lock);
+		up_read(&policy->rwsem);
+		cpufreq_cpu_put(policy);
+	}
+	return q;
+}
+
+bool aurora_shim_feed_qos_apply(void *ctx, bool enabled)
+{
+	struct aurora_feed_qos *q = ctx;
+	bool applied;
+
+	if (!q)
+		return false;
+	mutex_lock(&q->lock);
+	q->wanted = enabled;
+	applied = aurora_feed_apply_locked(q, enabled);
+	mutex_unlock(&q->lock);
+	return applied;
+}
+
+void aurora_shim_feed_qos_begin_stop(void *ctx)
+{
+	struct aurora_feed_qos *q = ctx;
+
+	if (q)
+		atomic_set(&q->stopping, 1);
+}
+
+void aurora_shim_feed_qos_destroy(void *ctx)
+{
+	struct aurora_feed_qos *q = ctx;
+	int i;
+
+	if (!q)
+		return;
+	atomic_set(&q->stopping, 1);
+	if (q->registered) {
+		cpufreq_unregister_notifier(&q->nb, CPUFREQ_POLICY_NOTIFIER);
+		q->registered = false;
+	}
+	mutex_lock(&q->lock);
+	for (i = 0; i < AURORA_FEED_MAX_POLICIES; i++) {
+		if (q->policies[i])
+			aurora_feed_remove_locked(q, q->policies[i]);
+	}
+	mutex_unlock(&q->lock);
+	kfree(q);
+}
+#else
+void *aurora_shim_feed_qos_alloc(unsigned int floor_pct)
+{
+	return NULL;
+}
+
+bool aurora_shim_feed_qos_apply(void *ctx, bool enabled)
+{
+	return false;
+}
+
+void aurora_shim_feed_qos_begin_stop(void *ctx)
+{
+}
+
+void aurora_shim_feed_qos_destroy(void *ctx)
+{
+}
+#endif
+
+int aurora_shim_rtkit_set_rx_util_min(struct apple_rtkit *rtk, int util_min)
+{
+	if (!rtk)
+		return -ENODEV;
+	return apple_rtkit_set_rx_util_min(rtk, util_min);
 }
 
 /*

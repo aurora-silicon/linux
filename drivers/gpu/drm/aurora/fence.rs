@@ -1634,7 +1634,7 @@ impl StampSlot {
                 }
             }
         }
-        self.retire_to(None, shim::timer_counter());
+        self.retire_to(None, shim::timer_counter(), &mut |_, _| {});
     }
 
     /// Take every pending command out of the slot to publish it again (`prepare_replay`), oldest
@@ -1983,7 +1983,7 @@ impl StampSlot {
                 }
             }
         }
-        self.retire_to(None, shim::timer_counter());
+        self.retire_to(None, shim::timer_counter(), &mut |_, _| {});
     }
 
     /// G17P render pair: a firmware restart blamed its work as collateral (stock
@@ -2179,7 +2179,18 @@ impl StampSlot {
     /// Retire every pending entry up to the 24-bit hardware stamp `hw_stamp` (`raw / 0x100`),
     /// in any context. Returns the number of fences retired.
     pub(crate) fn retire_hardirq(&self, hw_stamp: u64, gpu_ts: u64) -> u32 {
-        self.retire_to(Some(hw_stamp), gpu_ts)
+        self.retire_to(Some(hw_stamp), gpu_ts, &mut |_, _| {})
+    }
+
+    /// Like `retire_hardirq`, reporting each completed pass's `(start, end)` firmware ticks
+    /// (`COMMAND_TIMESTAMP_HZ`) to `on_pass` for lock-free host-refill feed tracking.
+    pub(crate) fn retire_hardirq_with_feed(
+        &self,
+        hw_stamp: u64,
+        gpu_ts: u64,
+        mut on_pass: impl FnMut(u64, u64),
+    ) -> u32 {
+        self.retire_to(Some(hw_stamp), gpu_ts, &mut on_pass)
     }
 
     /// The command whose 24-bit hardware stamp would be `hw_stamp` failed with `err`: firmware
@@ -2208,11 +2219,16 @@ impl StampSlot {
                 i = i.wrapping_add(1);
             }
         }
-        self.retire_to(None, 0);
+        self.retire_to(None, 0, &mut |_, _| {});
         true
     }
 
-    fn retire_to(&self, hw_stamp: Option<u64>, gpu_ts: u64) -> u32 {
+    fn retire_to(
+        &self,
+        hw_stamp: Option<u64>,
+        gpu_ts: u64,
+        on_pass: &mut dyn FnMut(u64, u64),
+    ) -> u32 {
         let mut retired = 0u32;
         let mut newest = 0u64;
         let mut executed = 0u64;
@@ -2318,6 +2334,17 @@ impl StampSlot {
                 if let (Some(t), Some(usage)) = (words.as_ref(), inner.usage.as_ref()) {
                     if failed.is_none() {
                         usage.charge(is_compute, t, &mut inner.covered);
+                    }
+                }
+                if failed.is_none() {
+                    let pass = match (is_compute, ticks.as_ref(), words.as_ref()) {
+                        (true, Some(t), _) if t[0] != 0 && t[1] > t[0] => Some((t[0], t[1])),
+                        (false, _, Some(t)) if t[0] != 0 && t[3] > t[0] => Some((t[0], t[3])),
+                        (false, _, Some(t)) if t[2] != 0 && t[3] > t[2] => Some((t[2], t[3])),
+                        _ => None,
+                    };
+                    if let Some((start, end)) = pass {
+                        on_pass(start, end);
                     }
                 }
                 if failed.is_none()

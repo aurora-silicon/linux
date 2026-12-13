@@ -23,6 +23,11 @@ pub(crate) struct ClpcCtx {
 }
 
 #[repr(C)]
+pub(crate) struct FeedQosCtx {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
 pub(crate) struct FwMemHandle {
     _opaque: [u8; 0],
 }
@@ -265,6 +270,14 @@ extern "C" {
     fn aurora_shim_clpc_set_effort(ctx: *mut ClpcCtx, effort_ptr: *mut c_void);
     fn aurora_shim_clpc_poke(ctx: *mut ClpcCtx);
     fn aurora_shim_clpc_put(ctx: *mut ClpcCtx);
+    fn aurora_shim_feed_qos_alloc(floor_pct: c_uint) -> *mut FeedQosCtx;
+    fn aurora_shim_feed_qos_apply(ctx: *mut FeedQosCtx, enabled: bool) -> bool;
+    fn aurora_shim_feed_qos_begin_stop(ctx: *mut FeedQosCtx);
+    fn aurora_shim_feed_qos_destroy(ctx: *mut FeedQosCtx);
+    fn aurora_shim_rtkit_set_rx_util_min(
+        rtk: *mut bindings::apple_rtkit,
+        util_min: c_int,
+    ) -> c_int;
     fn aurora_shim_module_try_get() -> bool;
     fn aurora_shim_userptr_pin(
         dev: *mut bindings::device,
@@ -1684,6 +1697,31 @@ pub(crate) fn clpc_poke(ctx: *mut ClpcCtx) {
         // SAFETY: `ctx` outlives all active kicks (dropped after DRM registration unbinds).
         unsafe { aurora_shim_clpc_poke(ctx) };
     }
+}
+
+pub(crate) fn feed_qos_alloc(floor_pct: u32) -> *mut FeedQosCtx {
+    // SAFETY: Allocates and registers a cpufreq QoS context (or returns NULL when disabled).
+    unsafe { aurora_shim_feed_qos_alloc(floor_pct) }
+}
+
+pub(crate) fn feed_qos_apply(ctx: *mut FeedQosCtx, enabled: bool) -> bool {
+    // SAFETY: NULL is ignored; valid contexts serialize internally.
+    unsafe { aurora_shim_feed_qos_apply(ctx, enabled) }
+}
+
+pub(crate) fn feed_qos_begin_stop(ctx: *mut FeedQosCtx) {
+    // SAFETY: NULL is ignored; atomic store only.
+    unsafe { aurora_shim_feed_qos_begin_stop(ctx) };
+}
+
+pub(crate) fn feed_qos_destroy(ctx: *mut FeedQosCtx) {
+    // SAFETY: NULL is ignored; called once during firmware shutdown after feed work stops.
+    unsafe { aurora_shim_feed_qos_destroy(ctx) };
+}
+
+pub(crate) fn rtkit_set_rx_util_min(rtk: *mut bindings::apple_rtkit, util_min: i32) -> i32 {
+    // SAFETY: NULL is ignored; valid RTKit handle is live while caller holds it.
+    unsafe { aurora_shim_rtkit_set_rx_util_min(rtk, util_min) }
 }
 
 pub(crate) struct UserptrPin {
