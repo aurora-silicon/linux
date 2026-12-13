@@ -358,6 +358,21 @@ def pmp_rows(root):
     return rows
 
 
+def mt7932_config_row(root):
+    cfg = module('mt7932-config-gen')
+    src = (root / cfg.DRIVER).read_text()
+    try:
+        cfg.check(src, json.loads(cfg.FACTS.read_text()))
+    except ValueError as error:
+        status, note = 'COMPUTED', str(error)
+    else:
+        status, note = 'GENERATED', 'bound by mt7932-config-gen.py'
+    lines = [n for n, line in enumerate(src.splitlines(), 1)
+             if 'config-original.bin' in line and 'mt_request_input' in line]
+    return {'area': 'MT7932 configuration', 'repo': 'linux', 'path': cfg.DRIVER,
+            'symbol': 'mt_stock_config', 'lines': lines, 'input': 'ipsw', 'status': status, 'note': note}
+
+
 def image_rows():
     """One row per driver block with a hand-written text_size; GENERATED when gpu-image-check.py binds it."""
     chk = module('gpu-image-check')
@@ -539,6 +554,7 @@ def scan(roots):
                          'status': st, 'input': inp, 'note': note})
     fold_gates(rows)
     if 'linux' in listing:
+        rows.append(mt7932_config_row(roots['linux']))
         rows += image_rows()
         rows += pmp_rows(roots['linux'])
     return rows
