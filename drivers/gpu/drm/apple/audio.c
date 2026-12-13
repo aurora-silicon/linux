@@ -86,6 +86,14 @@ struct dcp_audio {
 	struct snd_jack *jack;
 	struct snd_kcontrol *eld_ctl;
 	struct snd_pcm_substream *substream;
+	/*
+	 * ALSA detaches runtime after .close without the stream lock. Keep
+	 * asynchronous stops inside the driver's open interval. Do not take
+	 * pcm->open_mutex from a service callback: open and close can wait
+	 * for that service. Take runtime_lock before the stream lock.
+	 */
+	struct mutex runtime_lock;
+	bool runtime_live;
 	unsigned int open_cookie;
 	bool open_unplugged;
 	/* Suspended for a system sleep and kept when its sink went, see dcpaud_take_kept() */
@@ -610,7 +618,9 @@ refine:
 	if (!have_dma) {
 		ret = snd_pcm_hw_constraint_integer(substream->runtime,
 						    SNDRV_PCM_HW_PARAM_PERIODS);
-		return ret < 0 ? ret : 0;
+		if (ret < 0)
+			return ret;
+		goto opened;
 	}
 
 	ret = snd_dmaengine_pcm_open(substream, dcpaud->chan);
@@ -630,6 +640,10 @@ refine:
 			substream->managed_buffer_alloc = 1;
 		}
 	}
+opened:
+	mutex_lock(&dcpaud->runtime_lock);
+	dcpaud->runtime_live = true;
+	mutex_unlock(&dcpaud->runtime_lock);
 	return 0;
 
 err_release_dma:
@@ -643,6 +657,10 @@ static int dcp_pcm_close(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
 	int ret;
+
+	mutex_lock(&dcpaud->runtime_lock);
+	dcpaud->runtime_live = false;
+	mutex_unlock(&dcpaud->runtime_lock);
 
 	dcpaud->selected_chmap.channels = 0;
 	dcpaud->open_unplugged = false;
@@ -1984,6 +2002,10 @@ static void dcpaud_report_hotplug(struct dcp_audio *dcpaud, bool connected,
 	snd_jack_report(dcpaud->jack, connected ? SND_JACK_AVOUT : 0);
 
 	if (!connected) {
+		guard(mutex)(&dcpaud->runtime_lock);
+		if (!dcpaud->runtime_live)
+			return;
+
 		snd_pcm_stream_lock(substream);
 		/*
 		 * A stream without a sink plays on, see dcpaud_void_start(). One
@@ -1991,10 +2013,10 @@ static void dcpaud_report_hotplug(struct dcp_audio *dcpaud, bool connected,
 		 * for the sleep, and the stream goes on with the sink connected
 		 * after the wake, see dcpaud_take_kept().
 		 */
-		if (substream->runtime && substream->runtime->state == SNDRV_PCM_STATE_SUSPENDED &&
+		if (substream->runtime->state == SNDRV_PCM_STATE_SUSPENDED &&
 		    !dcpaud->open_unplugged)
 			WRITE_ONCE(dcpaud->kept, true);
-		else if (substream->runtime && !dcpaud->void_running)
+		else if (!dcpaud->void_running)
 			snd_pcm_stop(substream, SNDRV_PCM_STATE_DISCONNECTED);
 		snd_pcm_stream_unlock(substream);
 	}
@@ -2158,12 +2180,17 @@ static void dcpaud_replaced_work(struct work_struct *work)
 
 	if (!substream || !dcpaud->dcp_dev)
 		return;
+
+	guard(mutex)(&dcpaud->runtime_lock);
+	if (!dcpaud->runtime_live)
+		return;
+
 	/*
 	 * Under the stream lock (a mutex: the PCM is nonatomic), as START
 	 * takes the instance under it: no START completes in between.
 	 */
 	snd_pcm_stream_lock_irq(substream);
-	if (substream->runtime && snd_pcm_running(substream) && !dcpaud->void_running &&
+	if (snd_pcm_running(substream) && !dcpaud->void_running &&
 	    dcpaud->start_gen != dcp_audiosrv_instance(dcpaud->dcp_dev)) {
 		dev_dbg(dcpaud->dev, "stream's link went with its service\n");
 		snd_pcm_stop(substream, SNDRV_PCM_STATE_XRUN);
@@ -2569,6 +2596,7 @@ static int dcpaud_probe(struct platform_device *pdev)
 
 	dcpaud->dev = &pdev->dev;
 	mutex_init(&dcpaud->data_lock);
+	mutex_init(&dcpaud->runtime_lock);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	mutex_init(&dcpaud->link_lock);
 	INIT_WORK(&dcpaud->stale_work, dcpaud_stale_work);

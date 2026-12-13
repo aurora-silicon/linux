@@ -110,6 +110,11 @@ impl Policy {
         // The full refill floor, carried from the M5 bring-up (commit "drm/asahi: g17: M5:
         // submit compute on M5 queues").
         floor_percent: 100,
+        // Above the M5 M-core capacity (794) and below P-core capacity (1024),
+        // so util_fits_cpu() (which compares uclamp_min directly against
+        // capacity_orig_thermal) wakes unpinned GPU fence waiters on P-cores
+        // rather than M-cores (verified on J716c M5 Max).
+        wait_util_min: 896,
         // The receive thread keeps its default: on the M5 Ultra (J775D) completions handled
         // at a lowered clock were slow (commit "drm/asahi: g17: M5: Fix M5 GPU completions
         // being handled at a lowered CPU clock").
@@ -917,5 +922,12 @@ mod detector_tests {
         }
         assert!(detector.wanted(now));
         assert!(!detector.bound(now));
+    }
+
+    #[test]
+    fn m5_wait_util_min_exceeds_m_core_capacity() {
+        assert_eq!(Policy::M5.wait_util_min, 896);
+        assert!(Policy::M5.wait_util_min > 794);
+        assert!(Policy::M5.wait_util_min < 1024);
     }
 }

@@ -301,7 +301,7 @@ static void repeated_announcements(void)
     for(unsigned int variant=0;variant<2;variant++) {
         const char *provider=variant?native_class:class;
         assert(!prepare(0,0,name,provider));assert(!prepare(65536,65536,name,provider));
-        assert(!prepare(13,-1,name,provider));assert(!prepare(13,0,name,provider));
+        assert(!prepare(13,-1,name,provider));if(!variant)assert(!prepare(13,0,name,provider));
         assert(!prepare(13,1,name,provider));assert(!prepare(13,13,NULL,provider));
         assert(!prepare(13,13,"dcpdp-service-epic",provider));
         announce(13,"wrong-compartment",provider,13);assert(opens==before && !d.dcpavserv.service);
@@ -331,7 +331,8 @@ static void repeated_announcements(void)
         assert(!prepare(channel,0,name,class) && "AppleDCPDP2HDMI stays refused on 0x28");
     }
     ep.endpoint=0x2c;assert(!prepare(5,0,name,native_class));ep.endpoint=0x2a;
-    assert(!prepare(5,0,name,native_class)); /* H17P keeps unit == interface-id. */
+    struct apple_epic_service *usbc=prepare(5,0,name,native_class); /* M4 Pro USB-C: unit 0 */
+    assert(usbc);afk_service_discard(usbc);assert(!prepare(5,0,name,"AppleDCPDP2HDMI"));assert(!prepare(5,1,name,native_class));
     assert(!prepare(13,13,name,NULL));
     open_error=-EIO;announce(13,name,native_class,13);assert(opens==++before && !d.dcpavserv.service);open_error=0;
     for(unsigned int window=0;window<5;window++) {

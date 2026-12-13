@@ -13,7 +13,7 @@ use super::{
     dependency::{FailureLog, FailureRecord},
     fence::{ChunkWork, Outputs},
     job::{self, Backend, Engine, Fences, Order, Packet, Scheduler},
-    sync_input::Inputs,
+    sync_input::{CollectedInputs, Inputs},
     validation::Proof,
 };
 use crate::{
@@ -282,7 +282,7 @@ impl<B: Backend> Queue<B> {
         guard: mmu::VmJobGuard,
         aggregate: &super::fence::Aggregate,
         work: Option<Arc<ChunkWork>>,
-        inputs: &[file::SyncItem],
+        inputs: &CollectedInputs,
         shared_inputs: Option<&Arc<Inputs>>,
         batch_renders: u16,
     ) -> Result {
@@ -319,7 +319,7 @@ impl<B: Backend> Queue<B> {
         // Only convert inputs when no independent host-prefix wait could keep
         // the retained source bookkeeping queued behind an external signal.
         if engine == Engine::Compute {
-            super::trace::inputs(self.context.id(), order.sequence, 0, inputs.len(), None);
+            super::trace::inputs(self.context.id(), order.sequence, 0, inputs.raw_count(), None);
         }
         // Ring order completes a converted input only if a kick waits for its
         // ring predecessor; without that, keep the input's completion wait.
@@ -402,7 +402,7 @@ impl<B: Backend> Queue<B> {
                     self.context.id(),
                     order.sequence,
                     1,
-                    inputs.len(),
+                    inputs.raw_count(),
                     sources.as_deref(),
                 );
             }
@@ -476,10 +476,10 @@ impl<B: Backend> Queue<B> {
                 inherited_timestamp_waits,
             )
         };
-        // Each command waits on every input its compute sources do not take over in firmware.
-        let command_inputs = super::sync_input::command_inputs(
+        // Each command waits on every input its firmware sources do not take over.
+        let command_inputs = super::sync_input::command_inputs_collected(
             shared_inputs,
-            inputs.iter().filter_map(|sync| sync.fence.as_ref()),
+            inputs,
             sources.as_ref().map(|sources| move |fence: &Fence| sources.contains_input(fence)),
             Some(&self.budget),
         )?;
@@ -954,8 +954,8 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 }
                 aggregate
             };
-            let shared_inputs =
-                Inputs::new(outputs.inputs().iter().filter_map(|sync| sync.fence.as_ref()), Some(&self.budget))?;
+            let collected_inputs = CollectedInputs::collect(outputs.inputs())?;
+            let shared_inputs = Inputs::from_collected(&collected_inputs, Some(&self.budget))?;
             let mut work_states = work_states.into_iter();
             for entry in pending.iter_mut() {
                 let guard = guards.next().ok_or(EIO)?;
@@ -965,7 +965,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                     guard,
                     &aggregate,
                     work_states.next(),
-                    outputs.inputs(),
+                    &collected_inputs,
                     shared_inputs.as_ref(),
                     batch_renders,
                 )?;
