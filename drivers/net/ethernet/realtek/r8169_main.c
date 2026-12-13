@@ -4686,7 +4686,13 @@ static netdev_features_t rtl8169_features_check(struct sk_buff *skb,
 		if (skb->len < ETH_ZLEN)
 			features &= ~NETIF_F_CSUM_MASK;
 
-		if (rtl_quirk_packet_padto(tp, skb))
+		/* The padding quirk returns ETH_ZLEN even when the frame
+		 * already exceeds it. Keep the workaround for standard
+		 * packets, but allow jumbo checksums on capable MACs.
+		 */
+		if (rtl_quirk_packet_padto(tp, skb) &&
+		    (!rtl_supports_jumbo_tx_csum(tp->mac_version) ||
+		     skb->len - skb_network_offset(skb) <= ETH_DATA_LEN))
 			features &= ~NETIF_F_CSUM_MASK;
 
 		if (skb_transport_offset(skb) > TCPHO_MAX &&
