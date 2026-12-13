@@ -1756,13 +1756,13 @@ pub(crate) fn populate_classic_bundle(
         0x2c88, 0x279e,
     ];
 
-    let is_g15_abi = spec.is_classic_g15();
+    let has_ring_hdr = spec.has_classic_ring_header();
     let is_mc_hb = spec.is_multicluster_host_block();
     let is_g15 = spec.gpu_gen == 15;
     let bva = out.bundle.gpu_va;
     let pva = out.priv_cluster.gpu_va;
-    let comp_off: u64 = if is_g15_abi { 0x08 } else { 0x10 };
-    let ring_hdr: u64 = if is_g15_abi { 0x08 } else { 0x00 };
+    let comp_off: u64 = if has_ring_hdr { 0x08 } else { 0x10 };
+    let ring_hdr: u64 = if has_ring_hdr { 0x08 } else { 0x00 };
     let ceiling = (opp.count.saturating_sub(1)).clamp(1, 10);
 
     /* Lower UMA & Param aliases + SGX+0xd60000 hardware scratch SRAM (using live DT sgx.phys) */

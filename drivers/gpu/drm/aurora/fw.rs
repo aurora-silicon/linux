@@ -4662,7 +4662,7 @@ impl Firmware {
         if ctrl_state.is_null() {
             return Ok(());
         }
-        let is_g15_abi = self.spec.is_classic_g15();
+        let has_ring_hdr = self.spec.has_classic_ring_header();
         let mut stable_ms = 0u32;
         for _ in 0..1000 {
             if self.crashed.load(Ordering::Acquire) != 0 {
@@ -4672,7 +4672,7 @@ impl Firmware {
             // SAFETY: `ctrl_state` and `ready_word` are valid coherent pointers.
             let (cons, comp, ready) = unsafe {
                 let c = u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_state).consumer));
-                let k = if is_g15_abi {
+                let k = if has_ring_hdr {
                     u32::from_le(core::ptr::read_volatile(
                         ctrl_state.cast::<u8>().add(8).cast::<u32>(),
                     ))
@@ -6657,8 +6657,7 @@ impl Firmware {
         event_slot: u8,
         new_queue: bool,
     ) -> Result {
-        let is_g15_abi = self.spec.is_classic_g15();
-        let ring_hdr: usize = if is_g15_abi { 8 } else { 0 };
+        let ring_hdr: usize = if self.spec.has_classic_ring_header() { 8 } else { 0 };
         let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
         let priv_cpu = self.priv_cpu_ptr.load(Ordering::Acquire) as usize as *mut u8;
         if rtk.is_null() || priv_cpu.is_null() {
