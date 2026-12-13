@@ -4283,6 +4283,10 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 		ent->no_ack = of_property_read_bool(node, "apple,no-ack");
 	}
 	ent->sleep_release = of_property_read_bool(node, "apple,release-for-sleep");
+	if (ent->sleep_release && ent->no_ack) {
+		dev_warn(dev, "ignoring apple,release-for-sleep on apple,no-ack entry\n");
+		ent->sleep_release = false;
+	}
 	ret = apple_pmp_report_parse_dvfs(dev, rep, ent);
 	if (ret)
 		goto err_free;
