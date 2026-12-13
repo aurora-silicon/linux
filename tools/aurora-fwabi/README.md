@@ -11,6 +11,9 @@ table exactly before any table is replaced. The tests run under
 `tools/asahi/run-host-tests.py` (suites `fwabi-*`). Each test has mutations
 that must fail.
 
+- `mt7932-join-gen.py` emits the station request lengths and RAM image
+  entries from `mt7932-join.json`. Its `--check` compares them with
+  `protocol.h` and `firmware.h`. Builds sharing an image must agree.
 - `ane-fw-gen.py`: `drivers/accel/ane/ane-fw-facts.json` to the ANE code pins
   and preload fields (`ane_fw_platform.c`).
 - `ave-fw-gen.py`: `drivers/media/platform/apple/ave/ave-fw-facts.json` to the
