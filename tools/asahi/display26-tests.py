@@ -274,10 +274,17 @@ int main(void){
  assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
  assert(stub_fail_restore_calls==2 && stub_fail_restore_errno==-EIO && stub_restore_calls==1 && dart_pdev.dev.refs==0);
  assert(apple_pmp_set_device_power(0xf,8,1)==-EIO && calls==0);
- /* Firmware-backed system sleep must also refuse after terminal restore failure. */
+ /* Firmware-backed system sleep must refuse even if pmp_asleep was also left set. */
  stub_pm_suspend_via_firmware=true;
  assert(apple_pmp_suspend_late(&supplier)==-EIO);
+ pmp_asleep=true;
+ assert(apple_pmp_suspend_late(&supplier)==-EIO);
+ pmp_asleep=false;
  stub_pm_suspend_via_firmware=false;
+ /* Subsequent PM_HIBERNATION_PREPARE must not unpower the DART while failed closed. */
+ stub_dart_present=true; dart_pdev.dev.refs=1;
+ assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_HIBERNATION_PREPARE, NULL)==NOTIFY_DONE);
+ assert(dart_pdev.dev.refs==1);
  /* Rust restore failure on PM_POST_RESTORE also latches terminal failure. */
  apple_pmp_unregister(&data);
  assert(apple_pmp_register(&supplier,&data)==0);

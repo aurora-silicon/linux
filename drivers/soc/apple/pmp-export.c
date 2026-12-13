@@ -62,7 +62,7 @@ static int apple_pmp_pm_notify(struct notifier_block *nb, unsigned long action,
 	if (action == PM_HIBERNATION_PREPARE) {
 		/* The boot loader relocks this DART; reimport at POST_HIBERNATION. */
 		scoped_guard(mutex, &pmp_lock) {
-			if (pmp_device) {
+			if (pmp_device && !pmp_restore_failed) {
 				struct device *dart = pmp_dart(pmp_device);
 
 				if (dart) {
@@ -457,10 +457,12 @@ static int apple_pmp_suspend_late(struct device *dev)
 		return 0;
 
 	guard(mutex)(&pmp_lock);
-	if (pmp_device != dev || pmp_asleep)
+	if (pmp_device != dev)
 		return 0;
 	if (pmp_restore_failed)
 		return -EIO;
+	if (pmp_asleep)
+		return 0;
 	if (apple_pmp_stop_late(dev)) {
 		/*
 		 * A dry run stops before the commit, and nothing restarts a stopped firmware
