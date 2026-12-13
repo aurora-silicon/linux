@@ -1003,6 +1003,9 @@ impl Packet {{
             result: StdMutex::new(None),
         }})
     }}
+    fn preempt_gpu_va(&self) -> Option<u64> {{
+        self.preempt.as_ref().map(|p| p.gpu_va().get())
+    }}
     fn timestamp_addresses(&self, _idx: usize) -> [u64; 2] {{ [0, 0] }}
     fn render_timestamp_addresses(&self, _idx: usize) -> [[u64; 2]; 2] {{ [[0, 0], [0, 0]] }}
     fn render_attachments(&self, index: usize) -> &[(); 2] {{

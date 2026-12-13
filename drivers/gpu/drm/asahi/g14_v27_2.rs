@@ -1547,7 +1547,7 @@ impl Runtime {
         &self, state: &mut State, packet: &Arc<Packet>, index: usize,
         control: crate::m3::agx_compute::Control, last: bool, slot: usize,
     ) -> core::result::Result<(), PublishError> {
-        let preempt = packet.preempt.as_ref().ok_or(EINVAL)?.gpu_va().get();
+        let preempt = packet.preempt_gpu_va().ok_or(EINVAL)?;
         state.root.check_compute()?;
         let bind = self.try_bind_vm(&packet.vm)?;
         let stamp = state.last.next();
