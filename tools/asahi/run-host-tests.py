@@ -170,6 +170,13 @@ ASAHI_TESTS = {
                                  'lut-skip-ceiling', 'lut-skip-mono',
                                  'lut-clamp-up', 'lut-count-oob',
                                  'lut-early-pub'), out()),
+    'nouveau-gp10x-vfe-range-tests.py': [(out(), PASS)]
+        + mutations('--mutate', ('drop-volt-max-clamp',
+                                 'drop-volt-min-clamp',
+                                 'drop-range-order',
+                                 'drop-temp-clamp',
+                                 'drop-derived-clamp',
+                                 'drop-fuse-rmax-check'), out()),
     'nouveau-falcon-oneinit-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-pmc-enable',
                                    'drop-reset-pmc-check',
