@@ -393,7 +393,7 @@ struct effect_job {
  * @tp26_button: Button state of the last Trackpad26 frame.
  * @mtp_c1fe: Whether the MTP trackpad sends the J700 C1FE report layout.
  * @mtp_paths: Slot matching method for an unconfigured contact sequence.
- * @mtp_palm: DT-configured MTP touch-state and palm classification rule.
+ * @mtp_palm: Contact capabilities decoded from the trackpad node.
  * @mtp_palm_ids: MTP contact IDs reported as palms until they lift.
  * @mtp_palm_classed: MTP contact IDs the controller classed as palms in the
  *                    previous report.
@@ -1130,7 +1130,6 @@ static void report_finger_data(struct input_dev *input, int slot,
 #define MAGICMOUSE_TP26_STATE_SETTLING	3
 #define MAGICMOUSE_TP26_STATE_TOUCHING	4
 #define MAGICMOUSE_TP26_STATE_LIFTING	5
-#define MAGICMOUSE_TP26_CLASS_PALM	7
 
 /* The pad is about 160 by 100 mm; positions are reported in 10 um units. */
 #define MAGICMOUSE_TP26_UM_PER_UNIT	10
@@ -1236,8 +1235,7 @@ static void magicmouse_tp26_update_palms(struct magicmouse_sc *msc,
 
 		if (!magicmouse_tp26_touching(c))
 			continue;
-		signal = c->class == MAGICMOUSE_TP26_CLASS_PALM ?
-			 MTP_PALM_CANDIDATE : MTP_PALM_CLEAR;
+		signal = magicmouse_mtp_palm_signal(&magicmouse_tp26_caps, c->class, 0, 0, true);
 		magicmouse_mtp_record_path(msc->mtp_palm_ids, msc->mtp_palm_classed,
 					   palms, candidates, c->id, signal);
 	}
@@ -1254,7 +1252,7 @@ static bool magicmouse_mtp_skip_force(struct magicmouse_sc *msc, u8 id,
 	/* Explicit tool-area rules already exclude the first report
 	 * even during a drag. Keep their existing release behaviour.
 	 */
-	if (msc->mtp_palm.mode != MTP_PALM_TOOL_AREA && !test_bit(id, msc->mtp_palm_ids))
+	if (!msc->mtp_palm.immediate_release && !test_bit(id, msc->mtp_palm_ids))
 		sample->palm_pending = true;
 	return true;
 }
@@ -1447,10 +1445,8 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 						num_fingers))
 			return 0;
 		/* Process empty frames too, to retire the previous paths. */
-		if (msc->mtp_paths != MTP_PATH_POSITION) {
-			cfg.touch_states = true;
-			cfg.mode = MTP_PALM_DEFAULT;
-		}
+		if (msc->mtp_paths != MTP_PATH_POSITION)
+			cfg = magicmouse_mtp_fallback;
 	}
 	if (magicmouse_mtp_palms_enabled(&cfg)) {
 		magicmouse_mtp_update_palms(&cfg, msc->mtp_palm_ids,
@@ -3317,9 +3313,8 @@ static void magicmouse_parse_mtp_dt(struct hid_device *hdev,
 		if (!of_property_read_u32_array(np, "apple,palm-tool-area",
 						palm_area, 2) &&
 		    palm_area[0] < palm_area[1] && palm_area[1] <= S16_MAX) {
-			msc->mtp_palm.mode = MTP_PALM_TOOL_AREA;
-			msc->mtp_palm.class_tool_major = palm_area[0];
-			msc->mtp_palm.large_tool_major = palm_area[1];
+			msc->mtp_palm = magicmouse_mtp_area_limits(msc->mtp_palm.touch_states,
+								   palm_area[0], palm_area[1]);
 		} else {
 			hid_warn(hdev, "invalid apple,palm-tool-area; palm rule disabled\n");
 		}
@@ -3329,25 +3324,20 @@ static void magicmouse_parse_mtp_dt(struct hid_device *hdev,
 		    class_major >= 1 && class_major <= S16_MAX) {
 			int ret;
 
-			msc->mtp_palm.mode = MTP_PALM_CLASSES;
-			msc->mtp_palm.class_tool_major = class_major;
-			ret = of_property_read_u32(np, "apple,palm-tool-major",
-						   &large_major);
-			if (!ret) {
-				if (large_major >= 1 && large_major <= S16_MAX)
-					msc->mtp_palm.large_tool_major = large_major;
-				else
-					hid_warn(hdev, "invalid apple,palm-tool-major %u; ignoring\n",
-						 large_major);
-			} else if (ret != -EINVAL) {
-				hid_warn(hdev, "malformed apple,palm-tool-major (%d); ignoring\n",
-					 ret);
+			ret = of_property_read_u32(np, "apple,palm-tool-major", &large_major);
+			if (ret || !large_major || large_major > S16_MAX) {
+				if (ret != -EINVAL)
+					hid_warn(hdev, "invalid apple,palm-tool-major ignored\n");
+				large_major = 0;
 			}
+			msc->mtp_palm = magicmouse_mtp_class_limits(msc->mtp_palm.touch_states,
+								    class_major, large_major);
 		} else {
 			hid_warn(hdev, "apple,palm-classes requires valid apple,palm-class-tool-major\n");
 		}
 	} else if (has_debounce) {
-		msc->mtp_palm.mode = MTP_PALM_DEBOUNCE;
+		msc->mtp_palm.classes = MTP_HAND_RANGE;
+		msc->mtp_palm.class_flicker = true;
 	}
 }
 

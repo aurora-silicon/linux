@@ -125,19 +125,74 @@ struct tp_header {
 } __packed;
 static_assert(sizeof(struct tp_header) == 38);
 
-enum mtp_palm_mode {
-	MTP_PALM_NONE = 0,
-	MTP_PALM_DEFAULT,
-	MTP_PALM_CLASSES,
-	MTP_PALM_DEBOUNCE,
-	MTP_PALM_TOOL_AREA,
+/* Different encodings of the controller's contact class byte. */
+enum mtp_hand_classes {
+	MTP_HAND_UNKNOWN,
+	MTP_HAND_RANGE,		/* 6 and above, including light class-13 contacts */
+	MTP_HAND_SET,		/* 6, 7, 8 and 12 */
+	MTP_HAND_TP26,		/* Trackpad26 class 7 */
 };
 
+#define MAGICMOUSE_TP26_CLASS_PALM	7
+
 struct mtp_palm_config {
-	enum mtp_palm_mode mode;
+	enum mtp_hand_classes classes;
 	bool touch_states;
-	u16 class_tool_major;
-	u16 large_tool_major;
+	bool class_flicker;
+	bool surface_only_size;
+	bool immediate_release;	/* Preserve the tool-area binding's drag behaviour. */
+	u16 min_tool;		/* Inclusive raw minima, zero means unavailable. */
+	u16 min_touch;
+	u16 large_tool_major;	/* Exclusive upper bound for fingers, if known. */
+};
+
+/*
+ * Convert the existing DT encodings to independent contact properties.
+ * A width at the class limit still belongs to a finger. The DT limit is
+ * at most S16_MAX, so the first qualifying width fits in u16.
+ */
+static inline struct mtp_palm_config
+magicmouse_mtp_class_limits(bool states, u16 limit, u16 large)
+{
+	return (struct mtp_palm_config) {
+		.classes = MTP_HAND_RANGE,
+		.touch_states = states,
+		.min_tool = limit + 1,
+		.large_tool_major = large,
+	};
+}
+
+static inline struct mtp_palm_config
+magicmouse_mtp_area_limits(bool states, u16 limit, u16 large)
+{
+	return (struct mtp_palm_config) {
+		.classes = MTP_HAND_SET,
+		.touch_states = states,
+		.class_flicker = true,
+		.surface_only_size = true,
+		.immediate_release = true,
+		.min_tool = limit + 1,
+		.large_tool_major = large,
+	};
+}
+
+/*
+ * On an uncharacterised pad require both a broad patch and a wide tool.
+ * Provisional minima are 85% of the 1600 touch and 2400 tool marks in
+ * evdev units, divided by two for the raw contact record.
+ */
+static const struct mtp_palm_config magicmouse_mtp_fallback = {
+	.classes = MTP_HAND_SET,
+	.touch_states = true,
+	.class_flicker = true,
+	.min_tool = 1020,
+	.min_touch = 680,
+};
+
+static const struct mtp_palm_config magicmouse_tp26_caps = {
+	.classes = MTP_HAND_TP26,
+	.touch_states = true,
+	.class_flicker = true,
 };
 
 static inline int magicmouse_le16_to_int(__le16 x)
@@ -160,16 +215,25 @@ static inline u8 magicmouse_mtp_contact_class(const struct tp_finger *f)
 	return le16_to_cpu(f->unknown2) & 0xff;
 }
 
-static inline bool magicmouse_mtp_hand_class(u8 contact_class)
+static inline bool magicmouse_mtp_hand_class(enum mtp_hand_classes classes, u8 code)
 {
-	return (contact_class >= MAGICMOUSE_MTP_PALM_CLASS_MIN &&
-		contact_class <= MAGICMOUSE_MTP_HAND_CLASS_MAX) ||
-	       contact_class == MAGICMOUSE_MTP_HAND_CLASS_ALT;
+	switch (classes) {
+	case MTP_HAND_RANGE:
+		return code >= MAGICMOUSE_MTP_PALM_CLASS_MIN;
+	case MTP_HAND_SET:
+		return (code >= MAGICMOUSE_MTP_PALM_CLASS_MIN &&
+			code <= MAGICMOUSE_MTP_HAND_CLASS_MAX) ||
+		       code == MAGICMOUSE_MTP_HAND_CLASS_ALT;
+	case MTP_HAND_TP26:
+		return code == MAGICMOUSE_TP26_CLASS_PALM;
+	default:
+		return false;
+	}
 }
 
 static inline bool magicmouse_mtp_palms_enabled(const struct mtp_palm_config *cfg)
 {
-	return cfg && cfg->mode != MTP_PALM_NONE;
+	return cfg && cfg->classes != MTP_HAND_UNKNOWN;
 }
 
 enum mtp_path_mode {
@@ -317,49 +381,30 @@ static inline int magicmouse_mtp_scale_area(int raw)
 	return (int)((u32)min_t(int, raw, S16_MAX) << 1);
 }
 
-/*
- * Standard MTP and SPI share the same per-path decision. A hand
- * class needs confirmation unless the controller has an explicit class
- * and width rule. A configured upper size limit can decide on its own.
- */
 enum mtp_palm_signal {
 	MTP_PALM_CLEAR,
 	MTP_PALM_CANDIDATE,
 	MTP_PALM_CONFIRMED,
 };
 
+/*
+ * Keep contact size separate from tool size. A controller can recognise
+ * a hand on approach, before the touch patch is even measurable.
+ */
 static inline enum mtp_palm_signal
-magicmouse_mtp_palm_signal(const struct mtp_palm_config *cfg,
-			   const struct tp_finger *f)
+magicmouse_mtp_palm_signal(const struct mtp_palm_config *cfg, u8 class,
+			   int tool, int touch, bool surface)
 {
-	int width = magicmouse_le16_to_int(f->tool_major);
-	u8 class = magicmouse_mtp_contact_class(f);
-	bool area = cfg->mode == MTP_PALM_TOOL_AREA;
-	bool hand = area ? magicmouse_mtp_hand_class(class) :
-			   class >= MAGICMOUSE_MTP_PALM_CLASS_MIN;
-
-	/*
-	 * An uncalibrated pad must supply both a broad patch and a wide
-	 * hand-class tool twice. Use the same provisional floors as the
-	 * edge hold: 85% of the 1600-unit touch and 2400-unit tool marks.
-	 * Both fields here are raw (half the size reported to evdev).
-	 */
-	if (cfg->mode == MTP_PALM_DEFAULT) {
-		const int broad_touch = 680, broad_tool = 1020;
-
-		if (!magicmouse_mtp_hand_class(class) || width < broad_tool ||
-		    magicmouse_le16_to_int(f->touch_major) < broad_touch)
-			return MTP_PALM_CLEAR;
-		return MTP_PALM_CANDIDATE;
-	}
-
-	if (cfg->large_tool_major && width > cfg->large_tool_major &&
-	    (!area || magicmouse_mtp_on_surface(cfg->touch_states, f)))
+	if (cfg->large_tool_major && tool > cfg->large_tool_major &&
+	    (!cfg->surface_only_size || surface))
 		return MTP_PALM_CONFIRMED;
-	if (!hand || (cfg->mode != MTP_PALM_DEBOUNCE && width <= cfg->class_tool_major))
+
+	if (!magicmouse_mtp_hand_class(cfg->classes, class) ||
+	    (cfg->min_tool && tool < cfg->min_tool) ||
+	    (cfg->min_touch && touch < cfg->min_touch))
 		return MTP_PALM_CLEAR;
 
-	return cfg->mode == MTP_PALM_CLASSES ? MTP_PALM_CONFIRMED : MTP_PALM_CANDIDATE;
+	return cfg->class_flicker ? MTP_PALM_CANDIDATE : MTP_PALM_CONFIRMED;
 }
 
 /* Compare only with the previous frame. Two records with the same ID
@@ -398,6 +443,7 @@ magicmouse_mtp_update_palms(const struct mtp_palm_config *cfg,
 	enum mtp_palm_signal signal;
 	int i;
 	u8 id, state;
+	bool surface;
 
 	if (!magicmouse_mtp_palms_enabled(cfg) || !palm_ids || !palm_classed ||
 	    count < 0 || (!records && count > 0))
@@ -421,7 +467,11 @@ magicmouse_mtp_update_palms(const struct mtp_palm_config *cfg,
 		     state == MAGICMOUSE_MTP_STATE_NONE))
 			continue;
 
-		signal = magicmouse_mtp_palm_signal(cfg, f);
+		surface = magicmouse_mtp_on_surface(cfg->touch_states, f);
+		signal = magicmouse_mtp_palm_signal(cfg, magicmouse_mtp_contact_class(f),
+						    magicmouse_le16_to_int(f->tool_major),
+						    magicmouse_le16_to_int(f->touch_major),
+						    surface);
 		magicmouse_mtp_record_path(palm_ids, palm_classed, palms, classed, id, signal);
 	}
 

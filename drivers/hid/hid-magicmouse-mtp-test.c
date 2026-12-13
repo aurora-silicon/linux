@@ -146,12 +146,7 @@ static void test_touch_states_filtering(struct kunit *test)
 
 static void test_palm_tool_area_and_path_reuse(struct kunit *test)
 {
-	const struct mtp_palm_config cfg = {
-		.mode = MTP_PALM_TOOL_AREA,
-		.touch_states = true,
-		.class_tool_major = 1200,
-		.large_tool_major = 2200,
-	};
+	const struct mtp_palm_config cfg = magicmouse_mtp_area_limits(true, 1200, 2200);
 	DECLARE_BITMAP(palm_ids, U8_MAX + 1);
 	DECLARE_BITMAP(palm_classed, U8_MAX + 1);
 	struct tp_finger f;
@@ -215,15 +210,11 @@ static void test_palm_tool_area_and_path_reuse(struct kunit *test)
 static void test_palm_classes_and_debounce_modes(struct kunit *test)
 {
 	/* J616s DT rule: apple,palm-classes + class floor 2475 (no large floor). */
-	const struct mtp_palm_config j616s = {
-		.mode = MTP_PALM_CLASSES,
-		.touch_states = false,
-		.class_tool_major = 2475,
-		.large_tool_major = 0,
-	};
+	const struct mtp_palm_config j616s = magicmouse_mtp_class_limits(false, 2475, 0);
 	/* J813 DT rule: apple,palm-debounce. */
 	const struct mtp_palm_config j813 = {
-		.mode = MTP_PALM_DEBOUNCE,
+		.classes = MTP_HAND_RANGE,
+		.class_flicker = true,
 		.touch_states = true,
 	};
 	DECLARE_BITMAP(palm_ids, U8_MAX + 1);
@@ -260,11 +251,7 @@ static void test_palm_classes_and_debounce_modes(struct kunit *test)
 
 static void test_palm_approach_and_mixed_touch(struct kunit *test)
 {
-	const struct mtp_palm_config cfg = {
-		.mode = MTP_PALM_CLASSES,
-		.touch_states = true,
-		.class_tool_major = 1200,
-	};
+	const struct mtp_palm_config cfg = magicmouse_mtp_class_limits(true, 1200, 0);
 	DECLARE_BITMAP(palms, U8_MAX + 1);
 	DECLARE_BITMAP(classed, U8_MAX + 1);
 	struct tp_finger f[2];
@@ -292,10 +279,7 @@ static void test_palm_approach_and_mixed_touch(struct kunit *test)
 
 static void test_unconfigured_pad(struct kunit *test)
 {
-	const struct mtp_palm_config cfg = {
-		.mode = MTP_PALM_DEFAULT,
-		.touch_states = true,
-	};
+	const struct mtp_palm_config cfg = magicmouse_mtp_fallback;
 	enum mtp_path_mode paths = MTP_PATH_UNDECIDED;
 	DECLARE_BITMAP(palms, U8_MAX + 1);
 	DECLARE_BITMAP(classed, U8_MAX + 1);
@@ -337,6 +321,43 @@ static void test_unconfigured_pad(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, paths, MTP_PATH_POSITION);
 }
 
+static void test_contact_class_capabilities(struct kunit *test)
+{
+	const struct mtp_palm_config range = magicmouse_mtp_class_limits(true, 1200, 0);
+	const struct mtp_palm_config area = magicmouse_mtp_area_limits(true, 1200, 2200);
+	const struct mtp_palm_config wide = magicmouse_mtp_class_limits(false, 2475, 0);
+	const struct mtp_palm_config max = magicmouse_mtp_class_limits(false, S16_MAX, 0);
+	const struct mtp_palm_config flicker = {
+		.classes = MTP_HAND_RANGE,
+		.class_flicker = true,
+	};
+	const struct mtp_palm_config *fallback = &magicmouse_mtp_fallback;
+
+	/* A light hand in a typing exercise can be class 13 on approach. */
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&range, 13, 1527, 201, false),
+			MTP_PALM_CONFIRMED);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&area, 13, 1527, 201, false),
+			MTP_PALM_CLEAR);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&area, 12, 1527, 201, false),
+			MTP_PALM_CANDIDATE);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&flicker, 13, 0, 0, false),
+			MTP_PALM_CANDIDATE);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&wide, 7, 2475, 900, true),
+			MTP_PALM_CLEAR);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&max, 7, S16_MAX, 900, true),
+			MTP_PALM_CLEAR);
+
+	/* Both fallback minima are inclusive. Trackpad26 has its own class byte. */
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(fallback, 7, 1020, 680, true),
+			MTP_PALM_CANDIDATE);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(fallback, 7, 1020, 679, true),
+			MTP_PALM_CLEAR);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(fallback, 7, 1019, 680, true),
+			MTP_PALM_CLEAR);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&magicmouse_tp26_caps, 12, 0, 0, true),
+			MTP_PALM_CLEAR);
+}
+
 static struct kunit_case magicmouse_mtp_test_cases[] = {
 	KUNIT_CASE(test_unconfigured_pad),
 	KUNIT_CASE(test_palm_approach_and_mixed_touch),
@@ -346,6 +367,7 @@ static struct kunit_case magicmouse_mtp_test_cases[] = {
 	KUNIT_CASE(test_touch_states_filtering),
 	KUNIT_CASE(test_palm_tool_area_and_path_reuse),
 	KUNIT_CASE(test_palm_classes_and_debounce_modes),
+	KUNIT_CASE(test_contact_class_capabilities),
 	{}
 };
 
