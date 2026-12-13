@@ -44,9 +44,10 @@ properties:
   apple,palm-tool-area:
     $ref: /schemas/types.yaml#/definitions/uint32-array
     description:
-      Palm rule of a trackpad whose hand classes are 6, 7, 8 and 12, in
-      units of the record's contact ellipse major axis (10 um). A
-      contact in a hand class whose axis passes the first value on two
+      Raw tool major axis limits for a trackpad whose hand classes are
+      6, 7, 8 and 12. The scale, when specified, is apple,tool-resolution.
+      Existing users of this property have 10 micrometres per unit.
+      A contact in a hand class whose axis passes the first value on two
       consecutive reports is a palm, and so is a contact on the surface
       whose axis passes the second value, whatever its class. The force
       of a palm, or of a contact past either value in a hand class, does

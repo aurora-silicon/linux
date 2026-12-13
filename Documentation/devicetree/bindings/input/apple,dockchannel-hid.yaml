@@ -168,6 +168,8 @@ properties:
           The trackpad sends the report layout of the J700 (MacBook Neo), a
           32-byte header followed by the contacts and an 8-byte trailer,
           instead of the 38-byte header layout of the earlier laptops.
+          It provides touch and tool ellipses and a physical button,
+          with no force measurement.
 
       firmware-name:
         maxItems: 1
