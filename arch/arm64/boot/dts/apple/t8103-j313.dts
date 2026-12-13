@@ -98,6 +98,13 @@
 		spi-cs-inactive-delay-ns = <250000>;
 		spien-gpios = <&pinctrl_ap 195 0>;
 		interrupts-extended = <&pinctrl_nub 13 IRQ_TYPE_LEVEL_LOW>;
+
+		multi-touch {
+			apple,touch-states;
+			apple,palm-classes;
+			/* Raw tool width, conditional on the controller's hand class. */
+			apple,palm-class-tool-major = <1200>;
+		};
 	};
 };
 
