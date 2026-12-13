@@ -745,6 +745,16 @@ impl PgTable {
     /// barrier of its own: 7808 barriers for a Classic render pair. On error nothing is mapped;
     /// tables left empty are queued on `freed_pt`.
     pub(crate) fn map_fw_pages(&mut self, va: u64, pages: &[u64], attrs: u64) -> Result {
+        self.map_fw_pages_with(va, pages, |_| attrs)
+    }
+
+    /// Map page list `pages` at `va` with per-page attributes from `attr_for(page_index)`.
+    pub(crate) fn map_fw_pages_with(
+        &mut self,
+        va: u64,
+        pages: &[u64],
+        mut attr_for: impl FnMut(usize) -> u64,
+    ) -> Result {
         let mask = (PAGE_SIZE as u64) - 1;
         if pages.is_empty() || (va & mask) != 0 {
             return Err(EINVAL);
@@ -756,7 +766,7 @@ impl PgTable {
             self.reclaim_empty(va, size);
             return Err(e);
         }
-        self.write_leaves(va, size, None, |i| encode_fw_pte(pages[i], attrs));
+        self.write_leaves(va, size, None, |i| encode_fw_pte(pages[i], attr_for(i)));
         shim::dsb_sy();
         Ok(())
     }
@@ -1355,6 +1365,17 @@ impl Uat {
 
     pub(crate) fn map_kernel_fw_pages(&self, va_rel: u64, pages: &[u64], attrs: u64) -> Result {
         self.kernel_pt.lock().map_fw_pages(va_rel, pages, attrs)
+    }
+
+    pub(crate) fn map_kernel_fw_pages_with(
+        &self,
+        va_rel: u64,
+        pages: &[u64],
+        attr_for: impl FnMut(usize) -> u64,
+    ) -> Result {
+        self.kernel_pt
+            .lock()
+            .map_fw_pages_with(va_rel, pages, attr_for)
     }
 
     pub(crate) fn unmap_kernel_fw_range(&self, va_rel: u64, size: u64) {

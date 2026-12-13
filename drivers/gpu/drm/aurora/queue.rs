@@ -2705,7 +2705,7 @@ impl SksmContext {
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
     ) -> Result<Arc<Self>> {
-        let page = fw.alloc_fw_obj_wc_nosync(0xc000, false)?;
+        let page = fw.alloc_sksm_context_page_nosync()?;
         /* Never the page of a killed context firmware still has for one of its QIDs: their
          * commands would retire unexecuted (`KilledSchedPages`, which keeps that page allocated). */
         if fw.is_killed_sched_page(page.gpu_va) {
@@ -3764,9 +3764,10 @@ impl SksmComputeGraph {
         /* Kick entries are write-combined, as stock maps them (g17/kick.rs:682-693). */
         let kick_ring = fw.alloc_fw_obj_with_lower_wc_nosync(kick_bytes as usize, kick_gva)?;
         let desc_slots = lay.desc_slots();
-        /* Descriptors are write-combined on both tiers, as stock maps them
-         * (g17/queue/compute.rs:202-216). */
-        let descriptors = fw.alloc_fw_obj_with_lower_wc_nosync(desc_bytes as usize, desc_gva)?;
+        /* Descriptors are write-combined on both tiers, with G17P's upper firmware alias mapped
+         * firmware-cached and its lower GPU alias uncached (stock g17/queue/compute.rs:189-215). */
+        let descriptors =
+            fw.alloc_fw_obj_with_lower_wc_fw_cached_nosync(desc_bytes as usize, desc_gva, !is_m5)?;
         let graph = fw.alloc_fw_obj_wc_nosync(0xc000, false)?;
         /* Support (stamp) page and free-list control and state: write-combined, as stock maps
          * them (g17/queue/compute.rs:272-277; g17/freelist.rs:745-771). */
@@ -5563,8 +5564,11 @@ impl SksmRenderGraph {
                 fw.alloc_fw_obj_with_lower_wc_nosync(ta_kick_bytes as usize, ta_kick_gva)?;
             let fs_kick_ring =
                 fw.alloc_fw_obj_with_lower_wc_nosync(fs_kick_bytes as usize, fs_kick_gva)?;
-            let descriptors =
-                fw.alloc_fw_obj_with_lower_wc_nosync(desc_bytes as usize, desc_gva)?;
+            let descriptors = fw.alloc_fw_obj_with_lower_wc_fw_cached_nosync(
+                desc_bytes as usize,
+                desc_gva,
+                !is_m5,
+            )?;
             let template = Some(template::TemplateSlot::new_for(is_m5)?);
             let queues = fw.alloc_fw_obj_wc_nosync(0x1c000, false)?;
             /* Support (stamp) pages, PB graph and free-list control and state: write-combined,

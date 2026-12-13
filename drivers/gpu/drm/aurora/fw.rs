@@ -1434,6 +1434,10 @@ pub(crate) struct FwObj {
     /// Its kernel mapping is write-combined (`FwPool::alloc_raw_wc`): host stores go to memory,
     /// and no clean is needed or made (`clean_span`).
     wc: bool,
+    /// At least one TTB1 page is mapped firmware-cached (`PTE_FW_CACHED_RW`): on drop while
+    /// firmware is running, retain the mapping and backing pages in `FwPool` until
+    /// `Firmware::shutdown()` stops the ASC so dirty ASC D-cache writebacks never hit freed pages.
+    fw_cached: bool,
 }
 
 // SAFETY: Firmware objects are device-lifetime coherent DMA allocations synchronized by owners.
@@ -1453,6 +1457,7 @@ impl FwObj {
             size: 0,
             pool: None,
             wc: false,
+            fw_cached: false,
         }
     }
 
@@ -1520,6 +1525,7 @@ impl FwObj {
             size,
             pool: None,
             wc,
+            fw_cached: false,
         }
     }
 
@@ -1530,12 +1536,39 @@ impl FwObj {
     }
 }
 
+/// Maximum number of firmware-cached 48 KiB `SksmContext` work-state objects (3 MiB) kept
+/// retained across queue lifetimes before falling back to uncached mappings (matching stock
+/// `g17/object.rs` bounded cached pool).
+const FW_CACHED_CTX_MAX: usize = 64;
+
+struct RetainedFwObj {
+    handle: *mut shim::FwMemHandle,
+    gpu_va: u64,
+    size: usize,
+}
+
+// SAFETY: Released only in `FwPool::release_cached()` after firmware stops.
+unsafe impl Send for RetainedFwObj {}
+// SAFETY: Protected by `FwPool::inner`.
+unsafe impl Sync for RetainedFwObj {}
+
 impl Drop for FwObj {
     fn drop(&mut self) {
         if let Some(pool) = self.pool.take() {
             if self.lower_va != 0 && self.size != 0 {
                 pool.uat
                     .unmap_lower_fw_range(self.lower_va, self.size as u64);
+            }
+            if self.fw_cached && !self.handle.is_null() {
+                let handle = self.handle;
+                self.handle = core::ptr::null_mut();
+                self.cpu = core::ptr::null_mut();
+                pool.retain_cached(RetainedFwObj {
+                    handle,
+                    gpu_va: self.gpu_va,
+                    size: self.size,
+                });
+                return;
             }
             pool.recycle(self.gpu_va, self.size);
         }
@@ -1550,6 +1583,8 @@ impl Drop for FwObj {
 struct FwPoolInner {
     cursor_va: u64,
     free_list: KVec<(u64, usize)>,
+    cached_ctx_count: usize,
+    cached_retained: KVec<RetainedFwObj>,
 }
 
 #[pin_data]
@@ -1582,6 +1617,8 @@ impl FwPool {
                 inner <- new_mutex!(FwPoolInner {
                     cursor_va: start,
                     free_list: KVec::new(),
+                    cached_ctx_count: 0,
+                    cached_retained: KVec::new(),
                 }),
             }),
             GFP_KERNEL,
@@ -1604,6 +1641,55 @@ impl FwPool {
         }
     }
 
+    fn retain_cached(&self, obj: RetainedFwObj) {
+        let mut g = self.inner.lock();
+        /* On OOM growing the Vec, keep the TTB1 mapping intact rather than freeing pages while
+         * ASC D-cache may still hold dirty lines. */
+        let _ = g.cached_retained.push(obj, GFP_KERNEL);
+    }
+
+    /// Unmap and free all retained firmware-cached objects once firmware has stopped.
+    pub(crate) fn release_cached(&self) {
+        let retained = {
+            let mut g = self.inner.lock();
+            g.cached_ctx_count = 0;
+            core::mem::take(&mut g.cached_retained)
+        };
+        if retained.is_empty() {
+            return;
+        }
+        for obj in &retained {
+            if obj.size != 0 {
+                let rel_va = obj.gpu_va.wrapping_sub(self.spec.ttb1_base);
+                self.uat.unmap_kernel_fw_range(rel_va, obj.size as u64);
+            }
+        }
+        self.uat.sync_and_mirror();
+        shim::tlbi_vmalle1os();
+        for obj in retained {
+            if !obj.handle.is_null() {
+                shim::fw_free(obj.handle);
+            }
+        }
+    }
+
+    /// Try to reserve a slot in the bounded firmware-cached context budget.
+    pub(crate) fn try_reserve_cached_ctx(&self) -> bool {
+        let mut g = self.inner.lock();
+        if g.cached_ctx_count < FW_CACHED_CTX_MAX {
+            g.cached_ctx_count += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Release a reserved cached-context slot if allocation failed before mapping.
+    pub(crate) fn unreserve_cached_ctx(&self) {
+        let mut g = self.inner.lock();
+        g.cached_ctx_count = g.cached_ctx_count.saturating_sub(1);
+    }
+
     pub(crate) fn alloc_raw(
         self: &Arc<Self>,
         req_size: usize,
@@ -1620,6 +1706,62 @@ impl FwPool {
         sync: bool,
     ) -> Result<FwObj> {
         self.alloc_raw_mode(req_size, pte_attrs, sync, true)
+    }
+
+    pub(crate) fn alloc_raw_wc_with(
+        self: &Arc<Self>,
+        req_size: usize,
+        fw_cached: bool,
+        sync: bool,
+        attr_for: impl FnMut(usize) -> u64,
+    ) -> Result<FwObj> {
+        let size = (req_size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        if size == 0 {
+            return Err(EINVAL);
+        }
+        let (cpu, pages, handle) = shim::fw_alloc_wc(self.dev, size).ok_or(ENOMEM)?;
+        let gpu_va = {
+            let mut g = self.inner.lock();
+            if !fw_cached {
+                if let Some(pos) = g.free_list.iter().position(|&(_, sz)| sz == size) {
+                    g.free_list.swap_remove(pos).0
+                } else {
+                    let va = g.cursor_va;
+                    g.cursor_va = va + (size as u64) + (PAGE_SIZE as u64);
+                    va
+                }
+            } else {
+                let va = g.cursor_va;
+                g.cursor_va = va + (size as u64) + (PAGE_SIZE as u64);
+                va
+            }
+        };
+
+        let rel_va = gpu_va.wrapping_sub(self.spec.ttb1_base);
+        if let Err(e) = self.uat.map_kernel_fw_pages_with(rel_va, &pages, attr_for) {
+            if !fw_cached {
+                let mut g = self.inner.lock();
+                if g.free_list.len() < 256 {
+                    let _ = g.free_list.push((gpu_va, size), GFP_KERNEL);
+                }
+            }
+            shim::fw_free(handle);
+            return Err(e);
+        }
+        if sync {
+            self.uat.sync_and_mirror();
+        }
+        Ok(FwObj {
+            handle,
+            cpu,
+            pages,
+            gpu_va,
+            lower_va: 0,
+            size,
+            pool: Some(self.clone()),
+            wc: true,
+            fw_cached,
+        })
     }
 
     fn alloc_raw_mode(
@@ -1672,6 +1814,7 @@ impl FwPool {
             size,
             pool: Some(self.clone()),
             wc,
+            fw_cached: false,
         })
     }
 
@@ -2826,6 +2969,9 @@ pub(crate) struct Firmware {
     event_ring_ptr: AtomicU64,
     sec_event_state_ptr: AtomicU64,
     sec_event_ring_ptr: AtomicU64,
+    /// Primary & secondary SKSM trace ring states (`status_a + 0x240`, 512 records).
+    trace_state_ptr: AtomicU64,
+    sec_trace_state_ptr: AtomicU64,
     stats_state_ptr: AtomicU64,
     /// The secondary firmware's statistics ring state (SKSM), 0 without one.
     sec_stats_state_ptr: AtomicU64,
@@ -3105,6 +3251,8 @@ impl Firmware {
                 event_ring_ptr: AtomicU64::new(0),
                 sec_event_state_ptr: AtomicU64::new(0),
                 sec_event_ring_ptr: AtomicU64::new(0),
+                trace_state_ptr: AtomicU64::new(0),
+                sec_trace_state_ptr: AtomicU64::new(0),
                 stats_state_ptr: AtomicU64::new(0),
                 sec_stats_state_ptr: AtomicU64::new(0),
                 stats_draining: AtomicBool::new(false),
@@ -4345,14 +4493,24 @@ impl Firmware {
         } else {
             0x00ee40
         };
-        // SAFETY: `priv_cluster` is 0x180000 bytes; SKSM stats state sits at `pri_status_a_off + 0x280`.
+        // SAFETY: `priv_cluster` is 0x180000 bytes; SKSM trace state is at `pri_status_a_off + 0x240`
+        // and stats state sits at `pri_status_a_off + 0x280`.
+        self.trace_state_ptr.store(
+            unsafe { owned.data.priv_cluster.cpu.add(pri_status_a_off + 0x240) } as usize as u64,
+            Ordering::Release,
+        );
         self.stats_state_ptr.store(
             unsafe { owned.data.priv_cluster.cpu.add(pri_status_a_off + 0x280) } as usize as u64,
             Ordering::Release,
         );
-        /* The secondary's sits at its status A + 0x280 too, 0x240 past its event ring state
-         * (status A + 0x40); stock drains every role's (g17/runtime/events.rs:385-400). */
+        /* The secondary's trace (+0x240) and stats (+0x280) sit 0x200 / 0x240 past its event ring
+         * state (status A + 0x40); stock drains every role's trace before stats
+         * (g17/runtime/events.rs:385-400). */
         // SAFETY: `sec_event_state` is the secondary's status A + 0x40 in `priv_cluster`.
+        self.sec_trace_state_ptr.store(
+            unsafe { owned.data.sec_event_state.cast::<u8>().add(0x200) } as usize as u64,
+            Ordering::Release,
+        );
         self.sec_stats_state_ptr.store(
             unsafe { owned.data.sec_event_state.cast::<u8>().add(0x240) } as usize as u64,
             Ordering::Release,
@@ -4514,13 +4672,14 @@ impl Firmware {
     }
 
     fn drain_events_hardirq(&self) {
-        self.drain_event_ring_hardirq(false);
+        let mut retired_any = self.drain_one_event_ring_hardirq(false);
         if self.sec_event_state_ptr.load(Ordering::Acquire) != 0 {
-            self.drain_event_ring_hardirq(true);
+            retired_any |= self.drain_one_event_ring_hardirq(true);
         }
-        if !self.spec.is_classic() {
+        if !self.spec.is_classic() && !retired_any {
             self.retire_ready_sksm_slots_hardirq();
         }
+        self.finish_event_pass_hardirq();
     }
 
     /// Opportunistically retire any SKSM slot whose hardware stamp already advanced past its
@@ -4587,6 +4746,11 @@ impl Firmware {
     }
 
     fn drain_event_ring_hardirq(&self, is_secondary: bool) {
+        let _ = self.drain_one_event_ring_hardirq(is_secondary);
+        self.finish_event_pass_hardirq();
+    }
+
+    fn drain_one_event_ring_hardirq(&self, is_secondary: bool) -> bool {
         let _guard = self.event_lock.lock();
         let (st, ring) = if is_secondary {
             (
@@ -4600,11 +4764,12 @@ impl Firmware {
             )
         };
         if st.is_null() || ring.is_null() {
-            return;
+            return false;
         }
 
         /* The rings are write-combined on every tier: records are read after the producer, with
          * a load barrier between, as stock reads them (`Events::indices`, g16/event.rs:177-187). */
+        let mut retired_any = false;
         // SAFETY: `st` and `ring` are valid device-lifetime 256-slot event rings.
         unsafe {
             let mut cons = u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer));
@@ -4639,6 +4804,7 @@ impl Firmware {
                                 bits &= bits - 1;
                                 let ev = (w as u32) * 32 + b;
                                 lagging |= self.retire_qid_hardirq(ev, gpu_ts);
+                                retired_any = true;
                             }
                         }
                     } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_TVB_GROW {
@@ -4803,11 +4969,21 @@ impl Firmware {
                 shim::hrtimer_arm(self.stamp_rescan());
             }
         }
+        retired_any
+    }
 
-        /* Drain every firmware role's stats ring on every event pass, as stock does
-         * (g17/runtime/events.rs:385-400, g16/channel.rs): a count-based skip could leave one full
-         * indefinitely. */
+    fn finish_event_pass_hardirq(&self) {
+        /* Drain every firmware role's trace ring and stats ring once per event pass, as stock
+         * does (g17/runtime/events.rs:385-400, g17/channel.rs:301-373): leaving the trace rings
+         * undrained can fill them and trigger repeated secondary ASC notifications. */
         if !self.stats_draining.swap(true, Ordering::Acquire) {
+            for ptr in [&self.trace_state_ptr, &self.sec_trace_state_ptr] {
+                let st = ptr.load(Ordering::Acquire) as usize as *mut FwRingState;
+                if !st.is_null() {
+                    // SAFETY: a published trace ring state is a valid device-lifetime `FwRingState`.
+                    unsafe { self.drain_trace_ring(st) };
+                }
+            }
             for (role, ptr) in self.stats_states().enumerate() {
                 let st = ptr.load(Ordering::Acquire) as usize as *mut FwRingState;
                 if !st.is_null() {
@@ -4932,6 +5108,26 @@ impl Firmware {
     /// The statistics ring states of the primary and secondary firmware, 0 where there is none.
     fn stats_states(&self) -> impl Iterator<Item = &AtomicU64> {
         [&self.stats_state_ptr, &self.sec_stats_state_ptr].into_iter()
+    }
+
+    /// Consume all pending SKSM trace ring records in one consumer update (512 entries, matching
+    /// stock `g17/fw/channels.rs:25-38` and `g17/channel.rs:301-373`).
+    ///
+    /// # Safety
+    ///
+    /// `st` is a valid device-lifetime `FwRingState`.
+    unsafe fn drain_trace_ring(&self, st: *mut FwRingState) {
+        const TRACE_RECORDS: u32 = 512;
+        // SAFETY: the caller's.
+        unsafe {
+            let tc = u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer));
+            let tp = u32::from_le(core::ptr::read_volatile(&raw const (*st).producer));
+            if tc != tp && tp < TRACE_RECORDS {
+                shim::dsb_ld();
+                core::ptr::write_volatile(&raw mut (*st).consumer, tp.to_le());
+                shim::dsb_sy();
+            }
+        }
     }
 
     /// Take every record of the stats ring of firmware role `role`, whose state is `st`, and hand
@@ -6934,6 +7130,53 @@ impl Firmware {
             PTE_FW_SHARED_RW
         };
         self.pool.alloc_raw_wc(size, pte, false)
+    }
+
+    /// Allocate a 48 KiB `SksmContext` object (page 0 scheduler, page 1 WorkNodes, page 2
+    /// WorkHead + counters). On G17P (`!is_m5`), map the WorkNode page (`+0x4000..0x7fff`)
+    /// firmware-cached (`PTE_FW_CACHED_RW`) while keeping scheduler and counter pages uncached,
+    /// matching stock `g17/context.rs:445-460` (`8fd602ebb8b96`). Falls back to uncached once
+    /// the bounded cached-context budget (`FW_CACHED_CTX_MAX`) is full.
+    pub(crate) fn alloc_sksm_context_page_nosync(&self) -> Result<FwObj> {
+        let want_cached = !self.spec.is_m5_family()
+            && !self.spec.is_classic()
+            && self.pool.try_reserve_cached_ctx();
+        if !want_cached {
+            return self.alloc_fw_obj_wc_nosync(0xc000, false);
+        }
+        let res = self.pool.alloc_raw_wc_with(0xc000, true, false, |pg| {
+            if pg == 1 {
+                PTE_FW_CACHED_RW
+            } else {
+                PTE_FW_SHARED_RW
+            }
+        });
+        if res.is_err() {
+            self.pool.unreserve_cached_ctx();
+        }
+        res
+    }
+
+    /// A WriteCombined firmware object mapped in TTB1 (firmware-cached when `fw_cached` is true,
+    /// e.g. G17P compute/render descriptors matching stock `g17/queue/compute.rs:189-215` and
+    /// `g17/queue/render/memory.rs:164-171`) AND uncached at `lower_gva` in context-0 TTB0,
+    /// without the table sync.
+    pub(crate) fn alloc_fw_obj_with_lower_wc_fw_cached_nosync(
+        &self,
+        size: usize,
+        lower_gva: u64,
+        fw_cached: bool,
+    ) -> Result<FwObj> {
+        if !fw_cached {
+            return self.alloc_fw_obj_with_lower_wc_nosync(size, lower_gva);
+        }
+        let mut obj = self
+            .pool
+            .alloc_raw_wc_with(size, true, false, |_| PTE_FW_CACHED_RW)?;
+        self.uat
+            .map_lower_fw_pages(lower_gva, &obj.pages, PTE_GPU_FW_SHARED_RW)?;
+        obj.lower_va = lower_gva;
+        Ok(obj)
     }
 
     /// A WriteCombined firmware object mapped in TTB1 AND at `lower_gva` in context-0 TTB0 (so no
@@ -10729,8 +10972,11 @@ impl Firmware {
             }
             rp.in_use = 0;
         }
+        self.trace_state_ptr.store(0, Ordering::Release);
+        self.sec_trace_state_ptr.store(0, Ordering::Release);
         self.sec_event_state_ptr.store(0, Ordering::Release);
         self.sec_event_ring_ptr.store(0, Ordering::Release);
+        self.pool.release_cached();
         {
             let mut tr = self.classic_engine_track.lock();
             tr.active_comps.clear();
