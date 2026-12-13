@@ -121,7 +121,7 @@ MUTATIONS = {
                       "if (false)\n\t\t\tndiv = upper;"),
     "lut-clamp-up": ("if (ndiv > upper)\n\t\t\tndiv = upper;",
                      "if (ndiv < upper && i + 1 < count)\n\t\t\tndiv = upper;"),
-    "lut-count-oob": ("count > NVBIOS_NAFLL_LUT_COUNT_GP10X", "false"),
+    "lut-count-oob": ("count > NVBIOS_NAFLL_LUT_COUNT_GP10X", "count >= NVBIOS_NAFLL_LUT_COUNT_GP10X"),
     "lut-early-pub": ("next.ndiv[i] = ndiv;", "next.ndiv[i] = ndiv; lut->ndiv[i] = ndiv;"),
     "linked-round-up": ("u32 req_mhz = master_max_khz[i] / 1000U;",
                         "u32 req_mhz = (master_max_khz[i] + 999U) / 1000U;"),
