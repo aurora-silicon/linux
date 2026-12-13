@@ -665,6 +665,48 @@ static void test_temperature_change(void)
 	}
 }
 
+static void test_cooling_before_drop(void)
+{
+	/* Zero RPM below the spin threshold is normal. */
+	enum { STOPPED, LOST_RPM, SPIN, THROTTLE };
+
+	for (int i = STOPPED; i <= THROTTLE; i++) {
+		struct gp100_clk c = mk();
+		struct nvkm_therm t = { .temp = 54, .spin_temp = 55 };
+		struct nvkm_volt v = { .uv = 1000000, .min_uv = 700000 };
+		struct nvkm_bios b = { .ceiling = HWMAX, .threshold_uv = 750000 };
+		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+		struct gp100_clk_plan plan;
+
+		c.base.subdev.device = &dev;
+		c.gpc_writable = c.boot_saved = c.reclocked = true;
+		c.cur_src = GP100_SRC_GPCPLL;
+		c.cur_khz = TOP_OPP;
+		c.boot_uv = 750000;
+		c.boot_gpc_khz = 1215000;
+		assert(!gp100_clk_plan_gpc_locked(&c, SPPLL0, GP100_PLAN_LIMIT, &plan));
+		assert(plan.khz == SPPLL0 && plan.req_uv == c.boot_uv);
+
+		/* Lose RPM at constant temperature, cross spin or hit throttle. */
+		t.zero_rpm = i != THROTTLE;
+		if (i == LOST_RPM)
+			t.spin_temp = 54;
+		if (i >= SPIN)
+			t.hot_read = 2;
+		if (i == THROTTLE)
+			c.therm_throttle_c = 55;
+		assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
+		assert(plan.khz == c.cur_khz);
+		if (i == STOPPED) {
+			assert(c.cur_khz == SPPLL0 && v.writes == 1 && v.uv == c.boot_uv);
+		} else {
+			assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
+			assert(plan.safe_stepdown && !plan.need_volt);
+			assert(!v.writes && v.uv == 1000000);
+		}
+	}
+}
+
 static void test_boot_window(void)
 {
 	struct gp100_clk c = mk();
@@ -1757,6 +1799,7 @@ int main(void)
 	test_fan_fault_voltage_loss();
 	test_divider_voltage();
 	test_temperature_change();
+	test_cooling_before_drop();
 	test_boot_window();
 	test_retained_voltage();
 	test_second_drop_refusal();

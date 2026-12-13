@@ -2099,8 +2099,10 @@ gp100_clk_refresh_temp(struct gp100_clk *clk, struct gp100_clk_plan *plan,
 		return false;
 
 	temp = nvkm_therm_temp_get(device->therm);
+	/* Fan feedback can expire at a steady temperature during the switch. */
 	if (temp == plan->temp_c)
-		return true;
+		return !drop_max_uv ||
+		       !gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c);
 	if (cur_uv <= 0 || !device->bios ||
 	    gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c))
 		return false;
@@ -2355,11 +2357,19 @@ lower_volt:
 		if (!gp100_clk_refresh_temp(clk, plan, cur_uv, &drop_max_uv)) {
 			u32 ceiling;
 
+			/* No usable cooling sample or voltage limit. */
+			if (!drop_max_uv) {
+				if (gp100_clk_device_lost(&clk->base))
+					return -ENODEV;
+				if (clk->cur_khz <= gp100_clk_lowest_opp_khz(clk->sppll0_khz))
+					return 0;
+				goto park;
+			}
+
 			/* The retained rail must still cover the running clock. */
-			if (drop_max_uv &&
-			    ((u32)cur_uv > drop_max_uv ||
-			     nvbios_vfe_gpc_max_khz(bios, cur_uv, plan->temp_c, &ceiling) ||
-			     clk->cur_khz > ceiling))
+			if ((u32)cur_uv > drop_max_uv ||
+			    nvbios_vfe_gpc_max_khz(bios, cur_uv, plan->temp_c, &ceiling) ||
+			    clk->cur_khz > ceiling)
 				goto replan;
 			return 0;
 		}
@@ -2404,11 +2414,8 @@ replan:
 		    clk->cur_khz <= ceiling)
 			return 0;
 
-		ret = gp100_clk_plan_safe_stepdown(clk, clk->cur_khz, 0, false, temp, plan);
-		if (ret)
-			return ret;
-		plan->need_volt = false;
-		goto switch_clock;
+		plan->temp_c = temp;
+		goto park;
 	}
 
 	ret = gp100_clk_plan_gpc_locked(clk, clk->cur_khz, GP100_PLAN_RETAIN, &lower);
@@ -2417,6 +2424,13 @@ replan:
 	*plan = lower;
 	replanned = true;
 	goto apply;
+
+park:
+	ret = gp100_clk_plan_safe_stepdown(clk, clk->cur_khz, 0, false, plan->temp_c, plan);
+	if (ret)
+		return ret;
+	plan->need_volt = false;
+	goto switch_clock;
 }
 
 void
