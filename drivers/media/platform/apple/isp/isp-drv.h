@@ -163,6 +163,8 @@ struct isp_preset {
 	struct coord crop_size;
 	/* Processed P010 geometry established by preview or a config reply. */
 	bool p010;
+	/* The sensor config's own rate limit, fps in 8.8; 0: not sent */
+	u16 max_rate;
 };
 
 struct apple_isp_hw {
@@ -305,6 +307,9 @@ struct apple_isp_hw {
 
 	/* Expose Desk View (1920x1440 NV12, config 6 + tile GDC) as a second video device. */
 	bool desk_view;
+
+	/* Offer 1080p60 / 720p60 / 480p60 from IMX958 sensor config 7 when fps60=Y. */
+	bool fps60;
 };
 
 enum isp_sensor_id {
@@ -386,6 +391,8 @@ struct isp_format {
 #define ISP_LSC_MAX_GRID_X		27
 #define ISP_LSC_MAX_GRID_Y		38
 #define ISP_LSC_MAX_DATA_SIZE		0x2010
+#define ISP_DISTORTION_DATA_SIZE	0x1118
+#define ISP_DISTORTION_DATA_VERSION_OFF	0x10
 
 struct isp_permodule_lsc {
 	bool valid;
@@ -428,6 +435,7 @@ struct apple_isp {
 	int num_channels;
 	struct isp_format fmts[ISP_MAX_CHANNELS];
 	struct isp_permodule_lsc lsc;
+	u8 *distortion_data;
 	unsigned int current_ch;
 
 	struct video_device vdev;

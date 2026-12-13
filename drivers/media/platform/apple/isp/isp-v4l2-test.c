@@ -663,6 +663,21 @@ static void isp_test_desk_view_queue(struct kunit *test)
 	vb2_queue_release(&isp->vbq);
 }
 
+static void isp_test_frame_rate_order(struct kunit *test)
+{
+	static const unsigned int expected[] = { 30, 25, 24, 20, 15, 60 };
+	struct v4l2_fract tpf;
+
+	KUNIT_ASSERT_EQ(test, isp_num_rates(60), ARRAY_SIZE(expected));
+	for (unsigned int i = 0; i < ARRAY_SIZE(expected); i++)
+		KUNIT_EXPECT_EQ(test, isp_rate_at(60, i), expected[i]);
+
+	tpf = (struct v4l2_fract){ 1, 30 };
+	KUNIT_EXPECT_EQ(test, isp_closest_frame_rate(&tpf, 60), 30U);
+	tpf = (struct v4l2_fract){ 1, 60 };
+	KUNIT_EXPECT_EQ(test, isp_closest_frame_rate(&tpf, 60), 60U);
+}
+
 static struct kunit_case isp_v4l2_test_cases[] = {
 	KUNIT_CASE(isp_test_card_name),
 	KUNIT_CASE(isp_test_meta_exposure),
@@ -681,6 +696,7 @@ static struct kunit_case isp_v4l2_test_cases[] = {
 	KUNIT_CASE(isp_test_reqbufs_limit),
 	KUNIT_CASE(isp_test_create_bufs_limit),
 	KUNIT_CASE(isp_test_desk_view_queue),
+	KUNIT_CASE(isp_test_frame_rate_order),
 	{}
 };
 

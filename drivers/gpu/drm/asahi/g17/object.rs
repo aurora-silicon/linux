@@ -861,6 +861,28 @@ mod lower_placement_tests {
     }
 }
 
+#[kernel::macros::kunit_tests(asahi_g17_exposure)]
+mod exposure_tests {
+    use super::*;
+
+    #[test]
+    fn untracked_and_exposed_objects_wait_for_the_fence() {
+        assert!(!never_exposed(None));
+        let exposure = Exposure::new();
+        exposure.expose();
+        assert!(!never_exposed(Some(&exposure)));
+        assert!(!never_exposed(Some(&Exposure::assumed())));
+    }
+
+    #[test]
+    fn an_unexposed_or_withdrawn_object_is_unmapped_at_once() {
+        assert!(never_exposed(Some(&Exposure::new())));
+        let exposure = Exposure::assumed();
+        exposure.withdraw();
+        assert!(never_exposed(Some(&exposure)));
+    }
+}
+
 /// Families whose upper mappings remain cached and installed until firmware
 /// stops, even after the logical owner releases the object.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -961,9 +983,29 @@ impl Exposure {
         self.0.store(true, Ordering::Release);
     }
 
+    /// For objects whose addresses reach the firmware on paths that do not call
+    /// [`Self::expose`]: dropped uncached, they wait for the control fence as without an
+    /// exposure, unless their owner [withdraws](Self::withdraw) it first.
+    pub(crate) fn assumed() -> Self {
+        Self(AtomicBool::new(true))
+    }
+
+    /// Only for an owner whose objects failed to install before any of their addresses was
+    /// handed to the firmware: nothing the firmware reads names them, so they are unmapped at
+    /// once when dropped instead of waiting for a control record that may not come.
+    pub(crate) fn withdraw(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+
     fn exposed(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
+}
+
+/// Whether a returned uncached object may be unmapped at once instead of waiting for the
+/// control fence: its owner tracks its exposure, and nothing the firmware reads names it.
+fn never_exposed(exposure: Option<&Exposure>) -> bool {
+    exposure.is_some_and(|exposure| !exposure.exposed())
 }
 
 struct Retained {
@@ -1394,7 +1436,7 @@ impl Pool {
     /// exposed it (`exposure`, see [`Exposure`]) is named by nothing the firmware reads and is
     /// unmapped at once, so that the list grows only with objects the firmware saw.
     fn defer_object(&self, object: KernelObject, exposure: Option<kernel::sync::Arc<Exposure>>) {
-        let unexposed = exposure.as_deref().is_some_and(|exposure| !exposure.exposed());
+        let unexposed = never_exposed(exposure.as_deref());
         let mut inner = self.inner.lock();
         inner.deferred_reserved = inner.deferred_reserved.saturating_sub(1);
         if inner.stopped || unexposed {

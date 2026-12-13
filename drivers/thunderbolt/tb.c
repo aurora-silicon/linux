@@ -2044,15 +2044,35 @@ out:
 	return tb_find_unused_port(sw, TB_TYPE_PCIE_DOWN);
 }
 
+static bool tb_dp_out_cap_hbr3(struct tb_port *port, u32 *lanes)
+{
+	u32 cap, rate;
+
+	if (!port->sw || port->sw->generation < 2 || !port->cap_adap)
+		return false;
+	if (tb_port_read(port, &cap, TB_CFG_PORT,
+			 port->cap_adap + DP_LOCAL_CAP, 1))
+		return false;
+	rate = (cap & DP_COMMON_CAP_RATE_MASK) >> DP_COMMON_CAP_RATE_SHIFT;
+	if (rate < DP_COMMON_CAP_RATE_HBR3)
+		return false;
+	*lanes = (cap & DP_COMMON_CAP_LANES_MASK) >> DP_COMMON_CAP_LANES_SHIFT;
+	return true;
+}
+
 static struct tb_port *tb_find_dp_out(struct tb *tb, struct tb_port *in)
 {
-	struct tb_port *host_port, *port;
+	struct tb_port *host_port, *port, *fallback = NULL;
 	struct tb_cm *tcm = tb_priv(tb);
+	bool prefer_narrow = tb_port_is_apple_host_dpin(in) && tb->nhi &&
+			     (tb->nhi->host_dp_policy & TB_HOST_DP_SHARED_RATE);
 
 	host_port = tb_route(in->sw) ?
 		tb_port_at(tb_route(in->sw), tb->root_switch) : NULL;
 
 	list_for_each_entry(port, &tcm->dp_resources, list) {
+		u32 lanes;
+
 		if (!tb_port_is_dpout(port))
 			continue;
 
@@ -2081,10 +2101,16 @@ static struct tb_port *tb_find_dp_out(struct tb *tb, struct tb_port *in)
 				continue;
 		}
 
-		return port;
+		if (!prefer_narrow)
+			return port;
+		if (tb_dp_out_cap_hbr3(port, &lanes) &&
+		    lanes <= DP_COMMON_CAP_2_LANES)
+			return port;
+		if (!fallback)
+			fallback = port;
 	}
 
-	return NULL;
+	return fallback;
 }
 
 /*
@@ -2649,6 +2675,76 @@ static unsigned int tb_dp_host_free_pairs(struct tb *tb)
  * or a pass still queued. Decided from the tunnels and adapters as they
  * are, as pairing and the re-link work decide it. Domain lock held.
  */
+/*
+ * TB_HOST_DP_SHARED_RATE: when two or more DP tunnels share a host router
+ * and at least one participating DP OUT adapter is capped at <= 2 lanes while
+ * every participating DP OUT adapter supports HBR3 (8100 Mb/s), sharing HBR3
+ * lets both streams run HBR3 x2 (12.96 Gb/s payload each) instead of starving
+ * the 2-lane sink at HBR2 x2 (8.64 Gb/s payload). Require any already-active
+ * host tunnel to run at HBR3 and use <= 2 lanes so a second HBR3 x2 tunnel
+ * fits on a 40 Gb/s link.
+ */
+static bool tb_dp_host_shared_hbr3(struct tb *tb, unsigned int want)
+{
+	struct tb_cm *tcm = tb_priv(tb);
+	struct tb_tunnel *tunnel;
+	struct tb_port *port;
+	bool has_narrow = false;
+	unsigned int seen = 0;
+
+	if (want < 2)
+		return false;
+
+	list_for_each_entry(tunnel, &tcm->tunnel_list, list) {
+		u32 common, remote, lanes, active_lanes;
+
+		if (!tb_tunnel_is_host_dp(tunnel))
+			continue;
+		if (tunnel->host_rate <= TB_DP_HOST_RATE_SHARED)
+			return false;
+		if (!tb_dp_out_cap_hbr3(tunnel->dst_port, &lanes))
+			return false;
+		if (lanes <= DP_COMMON_CAP_2_LANES) {
+			has_narrow = true;
+		} else {
+			if (!tunnel->src_port->cap_adap ||
+			    tb_port_read(tunnel->src_port, &common, TB_CFG_PORT,
+					 tunnel->src_port->cap_adap + DP_COMMON_CAP, 1))
+				return false;
+			if (common & DP_COMMON_CAP_DPRX_DONE) {
+				active_lanes = (common & DP_COMMON_CAP_LANES_MASK) >>
+					       DP_COMMON_CAP_LANES_SHIFT;
+			} else {
+				if (tb_port_read(tunnel->src_port, &remote, TB_CFG_PORT,
+						 tunnel->src_port->cap_adap + DP_REMOTE_CAP, 1))
+					return false;
+				if (!remote)
+					return false;
+				active_lanes = (remote & DP_COMMON_CAP_LANES_MASK) >>
+					       DP_COMMON_CAP_LANES_SHIFT;
+			}
+			if (active_lanes > DP_COMMON_CAP_2_LANES)
+				return false;
+		}
+		seen++;
+	}
+
+	list_for_each_entry(port, &tcm->dp_resources, list) {
+		u32 lanes;
+
+		if (!tb_port_is_dpout(port) || !tb_route(port->sw) ||
+		    tb_port_is_enabled(port))
+			continue;
+		if (!tb_dp_out_cap_hbr3(port, &lanes))
+			return false;
+		if (lanes <= DP_COMMON_CAP_2_LANES)
+			has_narrow = true;
+		seen++;
+	}
+
+	return seen >= 2 && has_narrow;
+}
+
 static bool tb_dp_relink_wanted(struct tb_tunnel *tunnel)
 {
 	struct tb *tb = tunnel->tb;
@@ -2659,6 +2755,8 @@ static bool tb_dp_relink_wanted(struct tb_tunnel *tunnel)
 		return false;
 	up = tb_dp_host_tunnels(tb, NULL);
 	pairs = tb_dp_host_free_pairs(tb);
+	if (tb_dp_host_shared_hbr3(tb, up + pairs))
+		return false;
 	return tb_dp_relink_down(tunnel->host_rate, up + pairs, false) != TB_DP_RELINK_NONE ||
 	       tb_dp_relink_up(tunnel->host_relink, up, tunnel->host_rate,
 			       tunnel->host_max_rate, pairs > 0, false, jiffies,
@@ -2900,6 +2998,9 @@ VISIBLE_IF_KUNIT u32 tb_dp_host_rate_limit(struct tb *tb, bool *relinking)
 		tb_dp_host_cancel_relink_up(tb);
 		recovering = tcm->dp_host_hold_shared;
 	}
+	if (!recovering && !tcm->dp_relink_pairing &&
+	    tb_dp_host_shared_hbr3(tb, want))
+		return TB_DP_HOST_RATE_ALONE;
 
 	/* Each round sets one tunnel up again at HBR2 at most. */
 	for (;;) {

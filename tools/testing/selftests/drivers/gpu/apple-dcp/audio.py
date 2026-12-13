@@ -133,6 +133,7 @@ typedef uint64_t u64;
 #define IS_ENABLED(x) x
 #define CONFIG_DRM_APPLE_DCP_T6030_AUDIO 1
 #define READ_ONCE(x) (x)
+#define smp_load_acquire(p) (*(p))
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define dev_info(d, ...) ((void)(d))
 #define dev_dbg(d, ...) ((void)(d))
@@ -141,7 +142,11 @@ static unsigned errs, armed;
 #define AV_AUDIOSRV_REPLACE_MS 1000
 static int system_wq;
 static unsigned long msecs_to_jiffies(unsigned m) {return m;}
-#define mod_delayed_work(wq, w, j) ((void)(wq), (void)(w), (void)(j), armed++)
+struct work_struct {bool pending;};
+#define to_delayed_work(w) (w)
+#define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
+#define delayed_work_pending(w) ((w)->pending)
+#define mod_delayed_work(wq, w, j) ((void)(wq), (void)(j), (w)->pending = true, armed++)
 struct device {int unused;};
 struct platform_device {int unused;};
 struct lock {int held;};
@@ -162,11 +167,19 @@ struct audiosrv_data {
     u64 gen, v27_boot_gen;
     struct platform_device *audio_dev;
     struct {u32 open, close;} cmds;
-    int open_check_wq, open_refused;
+    struct work_struct open_check_wq;
+    u64 open_commits;
+    int open_refused;
     struct device *open_check_dev;
 };
-struct apple_dcp {struct device *dev; struct apple_dcp_afkep *avep; struct audiosrv_data *audiosrv;};
-static bool native, v27;
+struct apple_dcp {
+    struct device *dev;
+    struct apple_dcp_afkep *avep;
+    struct audiosrv_data *audiosrv;
+    struct {bool connected;} dptxport[1];
+    bool external_link_ready, typec_cable_connected, hdmi_hpd, active_typec_route;
+};
+static bool native, v27, reported_plugged;
 static int call_ret, hook;
 static struct audiosrv_data *hook_asrv;
 static struct apple_epic_service *hook_next;
@@ -177,7 +190,7 @@ static bool iomfb_v14_7_external_powered(struct apple_dcp *dcp) {(void)dcp; retu
 static bool dcp_is_v27_external(const struct apple_dcp *dcp) {(void)dcp; return v27;}
 static bool dcp_is_iboot_audio(const struct apple_dcp *dcp) {(void)dcp; return false;}
 static void av_v27_start(struct apple_dcp *dcp, struct apple_epic_service *srv) {(void)dcp; assert(srv->pins); v27_starts++;}
-static void dcpaud_connect(struct platform_device *pdev, bool plugged) {(void)pdev; (void)plugged; connects++;}
+static void dcpaud_connect(struct platform_device *pdev, bool plugged) {(void)pdev; reported_plugged = plugged; connects++;}
 static void dcpaud_disconnect(struct platform_device *pdev) {(void)pdev; disconnects++;}
 static void dcpaud_release_link(struct platform_device *pdev, const u64 *gen) {(void)pdev; (void)gen; releases++;}
 static void av_audiosrv_close(struct apple_dcp *dcp, struct audiosrv_data *asrv, const u64 *gen)
@@ -203,9 +216,11 @@ static int afk_service_call(struct apple_epic_service *s, int group, u32 cmd, co
 }
 '''
     return prefix + block(source, 'static bool av_audiosrv_published(') + '\n' + block(
+        source, 'static bool av_native_sink_present(') + '\n' + block(
         source, 'void av_service_connect(') + '\n' + block(
         source, 'static void __av_service_disconnect(') + '\n' + block(
-        source, 'void av_service_disconnect(') + r'''
+        source, 'void av_service_disconnect(') + '\n' + block(
+        source, 'static void av_work_open_check(') + r'''
 int main(void)
 {
     struct device dev = {0};
@@ -237,9 +252,21 @@ int main(void)
 
     /* An audio owner, firmware 27 native link: one start per instance. */
     native = v27 = true;
+    dcp.hdmi_hpd = dcp.dptxport[0].connected = true;
     av_service_connect(&dcp);
+    assert(!reported_plugged); /* Provisional display request. */
+    dcp.external_link_ready = true;
     av_service_connect(&dcp);
+    assert(reported_plugged);
     assert(v27_starts == 1 && asrv.v27_boot_gen == 1 && connects == 3);
+
+    /* A routed port needs its own cable even with fixed HDMI present. */
+    dcp.active_typec_route = true;
+    assert(!av_native_sink_present(&dcp));
+    dcp.typec_cable_connected = true;
+    assert(av_native_sink_present(&dcp));
+    dcp.dptxport[0].connected = false;
+    assert(!av_native_sink_present(&dcp));
     av_service_disconnect(&dcp);
     assert(disconnects == 2 && releases == 1 && closes == 1 && calls == 2);
 
@@ -286,6 +313,29 @@ int main(void)
     assert(calls == 7 && last_cmd == 4 && asrv.srv == &next && !asrv.is_open && connects == 4);
     assert(!next.pins);
     asrv.srv = &srv;
+
+    /* The successful retry resolved the refusal, even after a Close. */
+    call_ret = -EINVAL;
+    av_service_connect(&dcp);
+    assert(asrv.open_refused == -EINVAL && armed == 2);
+    call_ret = 0;
+    av_service_connect(&dcp);
+    assert(asrv.is_open && asrv.open_commits == 3);
+    av_service_disconnect(&dcp);
+    assert(!asrv.is_open && asrv.open_check_wq.pending);
+    asrv.open_check_wq.pending = false;
+    av_work_open_check(&asrv.open_check_wq);
+    assert(errs == 1 && !asrv.open_refused);
+
+    /* An older callback must leave a rearmed refusal to its own deadline. */
+    call_ret = -EINVAL;
+    av_service_connect(&dcp);
+    assert(asrv.open_check_wq.pending && armed == 3);
+    av_work_open_check(&asrv.open_check_wq);
+    assert(errs == 1 && asrv.open_refused == -EINVAL);
+    asrv.open_check_wq.pending = false;
+    av_work_open_check(&asrv.open_check_wq);
+    assert(errs == 2 && !asrv.open_refused);
     assert(!srv.pins && !asrv.srv_rwsem.held && !asrv.plug_lock.held);
     return 0;
 }

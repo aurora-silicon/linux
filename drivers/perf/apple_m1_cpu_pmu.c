@@ -1150,6 +1150,16 @@ static int m3_pmu_t6030_init(struct arm_pmu *cpu_pmu)
 	return ret;
 }
 
+/* The M3 Max (T6031) has the M3 Pro's Everest and Sawtooth cores. */
+static int m3_pmu_t6031_init(struct arm_pmu *cpu_pmu)
+{
+	int ret = m3_pmu_init(cpu_pmu);
+
+	if (!ret)
+		cpu_pmu->name = "apple_t6031_pmu";
+	return ret;
+}
+
 static int m3_pmu_t8122_init(struct arm_pmu *cpu_pmu)
 {
 	int ret = m3_pmu_init(cpu_pmu);
@@ -1231,6 +1241,7 @@ static int m4_pmu_t8140_init(struct arm_pmu *cpu_pmu)
 
 static const struct of_device_id m1_pmu_of_device_ids[] = {
 	{ .compatible = "apple,t6030-pmu",	.data = m3_pmu_t6030_init, },
+	{ .compatible = "apple,t6031-pmu",	.data = m3_pmu_t6031_init, },
 	{ .compatible = "apple,t8122-pmu",	.data = m3_pmu_t8122_init, },
 	{ .compatible = "apple,t8132-pmu",	.data = m4_pmu_t8132_init, },
 	{ .compatible = "apple,t8140-pmu",	.data = m4_pmu_t8140_init, },

@@ -394,7 +394,11 @@ const struct ave_variant ave_t8132 = {
 	.next_build = &ave_t8132_25g83,
 };
 
-static const struct ave_variant ave_t8140 = {
+/*
+ * The A18 Pro (T8140) with the 26.6.2 stub: the 9003.78.0 build, device 29,
+ * handshake type 27. Its segment sizes select it ahead of ave_t8140.
+ */
+static const struct ave_variant ave_t8140_25g83 = {
 	.regs = &ave_coproc_v40,
 	.fw_text_size = 0x14c000,
 	.fw_data_size = 0x130000,
@@ -406,6 +410,33 @@ static const struct ave_variant ave_t8140 = {
 	.device_type = 27,
 	.lfs_ref_scale = 2,
 	.boot_qualified = true,
+};
+
+/*
+ * The A18 Pro (T8140) with the macOS 27.2 (26B123) stub: the bootloader
+ * preloads TEXT 0x154000 and DATA 0x130000. As on the other 27.x builds the
+ * boot device and the handshake type are the same number, 26 for this chip.
+ * The coprocessor and its start are the 26.6.2 build's; its commands take
+ * the 26B123 layout (Process 0x6e08 and 0x78c8 bytes). An unknown TEXT CRC is
+ * retried with the word at 0x4224 zeroed, as on the M4.
+ */
+static const struct ave_fw_build ave_t8140_builds[] = {
+	{ "26B123", 0x154000, 0x130000, AVE_FW_TEXT_CRC_T8140_26B123, 0x4224 },
+};
+
+const struct ave_variant ave_t8140 = {
+	.regs = &ave_coproc_v40,
+	.builds = ave_t8140_builds,
+	.build_count = ARRAY_SIZE(ave_t8140_builds),
+	.boot_device_id = 26,
+	.boot_arg_value = AVE_COPROC_BOOT_ARG_VALUE,
+	.timebase_multiplier = 1,
+	.vcbar_mask = U64_MAX,
+	.vcbar_flags = AVE_COPROC_VCBAR_VALID,
+	.device_type = 26,
+	.lfs_ref_scale = 2,
+	.boot_qualified = true,
+	.next_build = &ave_t8140_25g83,
 };
 
 /*
