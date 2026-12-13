@@ -261,6 +261,7 @@ pub(crate) struct SksmComputeArgs {
     pub(crate) ts_start_va: u64,
     pub(crate) ts_end_va: u64,
     pub(crate) qid: u32,
+    pub(crate) channel_index: u32,
     pub(crate) context_id: u32,
     /// The context's allocation generation (`Vm::asid_generation`).
     pub(crate) context_generation: u8,
@@ -610,6 +611,7 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
     put_u64(d, 0xf48, a.aux_stamp_va);
     put_u32(d, 0xf50, a.stamp_val);
     put_u32(d, 0xf54, a.qid);
+    put_u32(d, 0xf58, a.channel_index);
     put_u64(d, 0xf60, a.kick_ts);
     put_u64(d, 0xf68, u64::from(curr_id));
     put_u32(d, 0xf70, ordinal);

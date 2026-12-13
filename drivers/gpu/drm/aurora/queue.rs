@@ -556,6 +556,12 @@ const SIBLING_MIN_IN_FLIGHT: usize = 2;
 /// `SIBLING_HEADROOM_BACKOFF_NS`, g17/pairs.rs:127-129).
 const SIBLING_HEADROOM_BACKOFF_NS: u64 = 10_000_000;
 
+/// M5 sibling channels share firmware command identities. Descriptor and
+/// record slots still advance independently on each channel.
+pub(crate) fn compute_kick_count(is_m5: bool, shared: u64, local: u64) -> u32 {
+    (if is_m5 { shared } else { local }) as u32
+}
+
 /// The compute channel of a queue a kick runs on, as stock picks it (`compute_direct`,
 /// g17/runtime.rs:4040-4090), from each channel's commands in flight and the order it last took
 /// a kick in (`chans`, the primary first). A kick stays on the primary unless it fans out
@@ -10499,6 +10505,7 @@ impl Queue {
                                     }
                                     _ => self.render_stamp_slot.latest_pending(),
                                 });
+                            let shared_comp_seq = g.comp_seq;
                             let sc: &mut SksmComputeGraph = g.comp_graph(comp_ch)?;
                             let wn_turn = match (wn.take(), wn_share.take()) {
                                 (Some(claim), _) => WnTurn::Own(claim),
@@ -10517,7 +10524,8 @@ impl Queue {
                             let scheduler_va = sc.ctx.scheduler_va();
 
                             let is_first = sc.submitted == 0;
-                            let kick_count = sc.submitted as u32;
+                            let kick_count =
+                                compute_kick_count(is_m5, shared_comp_seq, sc.submitted);
                             let dslot = (sc.submitted as usize) % sc.desc_slots;
                             let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
                             /* Nothing below fails: the work is published. The kick timestamp is taken
@@ -10620,6 +10628,7 @@ impl Queue {
                                 ts_start_va: ts_va,
                                 ts_end_va: ts_va + 8,
                                 qid: comp_qid,
+                                channel_index: comp_ch as u32,
                                 context_id: self.vm.asid(),
                                 context_generation: self.vm.asid_generation(),
                                 kick_ts,

@@ -1739,6 +1739,11 @@ mod tests {
         for (kc, exp_ord, exp_pred, exp_curr) in
             [(0u32, 1u32, 1u32, 1u32), (1, 2, 1, 2), (2, 3, 2, 3)]
         {
+            // Primary, first sibling, then primary again.
+            let channel_index = kc % 2;
+            let local = u64::from(kc / 2);
+            let shared = u64::from(kc);
+            assert_eq!(queue::compute_kick_count(false, shared, local), kc / 2);
             let args = cmd::SksmComputeArgs {
                 desc_low_va: 0x70_0404_0000,
                 preempt_gva: 0x11_0408_0000,
@@ -1760,10 +1765,11 @@ mod tests {
                 ts_start_va: 0xffff_fc20_0090_0000,
                 ts_end_va: 0xffff_fc20_0090_0008,
                 qid: 32,
+                channel_index,
                 context_id: 6,
                 context_generation: 1,
                 kick_ts: u64::from(kc) + 1,
-                kick_count: kc,
+                kick_count: queue::compute_kick_count(true, shared, local),
                 parent_pipelined: kc == 0,
                 stamp_val: (kc + 1) * 0x100,
                 num_clusters: 2,
@@ -1810,6 +1816,10 @@ mod tests {
             assert_eq!(pred, exp_pred);
             assert_eq!(curr, u64::from(exp_curr));
             assert_eq!(ord, exp_ord);
+            assert_eq!(
+                u32::from_le_bytes(ok!((*ok!(d.get(0xf58..0xf5c))).try_into())),
+                channel_index
+            );
         }
         let margs = cmd::SksmComputeArgs {
             desc_low_va: 0x70_0404_0000,
@@ -1832,6 +1842,7 @@ mod tests {
             ts_start_va: 0xffff_fc20_0090_0000,
             ts_end_va: 0xffff_fc20_0090_0008,
             qid: 32,
+            channel_index: 0,
             context_id: 6,
             context_generation: 1,
             kick_ts: 1,
@@ -12371,6 +12382,7 @@ mod tests {
             ts_start_va: 0xffff_fc20_0090_0000,
             ts_end_va: 0xffff_fc20_0090_0008,
             qid: 1,
+            channel_index: 0,
             context_id: 6,
             context_generation: 1,
             kick_ts: 1,
@@ -12636,6 +12648,7 @@ mod tests {
                 ts_start_va: 0xffff_fc20_0090_0000,
                 ts_end_va: 0xffff_fc20_0090_0008,
                 qid: 32,
+                channel_index: 0,
                 context_id: 6,
                 context_generation: 1,
                 kick_ts: 1,
