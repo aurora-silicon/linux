@@ -4740,20 +4740,20 @@ static int __init ane_rtclient_init(void)
 
 	WRITE_ONCE(ane_rtclient_probe_failed_dirty, false);
 	ret = platform_driver_register(&ane_rtclient_driver);
-
-	if (ret)
+	if (ret) {
+		ane_fw_staged_exit();
 		ane_t6021_trace_free();
-	else
+	} else {
 		ane_fw_staged_start();
+	}
 	return ret;
 }
 module_init(ane_rtclient_init);
 
 static void __exit ane_rtclient_exit(void)
 {
-	if (ane_fw_staged_exit())
-		return;
 	platform_driver_unregister(&ane_rtclient_driver);
+	ane_fw_staged_exit();
 	ane_t6021_trace_free();
 }
 module_exit(ane_rtclient_exit);
