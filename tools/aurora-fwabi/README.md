@@ -29,12 +29,15 @@ that must fail.
   proves every tag of each driver method table (`BINDINGS`) is a method of
   its interface.
 - `gpu-fw-gen.py`: `drivers/gpu/drm/asahi/gpu-fw-facts.json` (per firmware
-  build and GPU: the 24-entry InitData allocation size table, the root
+  build and GPU: the InitData allocation size table, the root
   version word, the main secondary kind) to Rust constants. The check binds
   each hand table to the fact it models (allocation arrays, version words, the
   u16 interface-version array, fixed-size structs) across `g17/fw/m5/`,
   `g18/fw/` and `g17/fw/initdata/v26b123.rs`. `--coverage` lists the facts no
-  driver table carries yet (27.2: G17P, the T8140 work). A build marked
+  driver table carries yet. On 27.2 the G17P driver encodes the common
+  policy, so its 23-entry table takes the G18G policy extent from the same
+  build. The generator preserves the G17P region C size and omits the AON
+  PTD. Both checks reject a different policy extent. A build marked
   `same_as` has the same interface as another (27.2.1 = 27.2). The M3 GPUs
   (G15G, G15S, G15C) and the M4 G16G (T8132) build InitData from fixed
   structures, not an allocation table (`"model": "struct"`), so their facts
