@@ -687,16 +687,31 @@ static int centauri_suspend(struct device *dev)
 	ret = centauri_wifi_suspend(c);
 	if (ret)
 		return ret;
+#ifdef CONFIG_PM_SLEEP
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+	    centauri_wifi_wowlan_sleeping(c)) {
+		ret = centauri_alpha_set_irq_wake(c, true);
+		if (ret) {
+			centauri_wifi_resume(c);
+			return ret;
+		}
+	}
+#endif
 	device_set_awake_path(dev);
 	ret = pci_save_state(pdev);
-	if (ret)
+	if (ret) {
+		centauri_alpha_set_irq_wake(c, false);
 		centauri_wifi_resume(c);
+	}
 	return ret;
 }
 
 static int centauri_resume(struct device *dev)
 {
-	return centauri_wifi_resume(pci_get_drvdata(to_pci_dev(dev)));
+	struct centauri *c = pci_get_drvdata(to_pci_dev(dev));
+
+	centauri_alpha_set_irq_wake(c, false);
+	return centauri_wifi_resume(c);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(centauri_pm_ops, centauri_suspend, centauri_resume);
