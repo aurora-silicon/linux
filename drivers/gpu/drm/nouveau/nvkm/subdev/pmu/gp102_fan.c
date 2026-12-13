@@ -200,12 +200,18 @@ gp102_fan_sample(struct gp102_fan *fan)
 {
 	u8 group[64] __aligned(4) = {};
 	const u8 *slot = group + 16;
+	unsigned long requested;
 	u64 timestamp;
 	u32 rpm, pwm;
 	u8 duty;
 	int ret;
 
 	gp102_fan_group(group, 0x16);
+	/*
+	 * The PMU timestamp orders samples. Use host time at the start of
+	 * the query so a delayed reply cannot extend the life of old data.
+	 */
+	requested = jiffies;
 	ret = gp102_fan_rpc(fan, GP102_FAN_COOLER_GET, group, 48, true);
 	if (ret)
 		return ret;
@@ -217,7 +223,17 @@ gp102_fan_sample(struct gp102_fan *fan)
 	    rpm > 10000 || pwm > BIT(16))
 		return -EIO;
 	if (timestamp == fan->timestamp)
-		return 0;
+		return nvkm_pmu_fan_stale(&fan->base) ? -ETIMEDOUT : 0;
+
+	/*
+	 * The query can queue behind other PMU traffic. Discard an expired
+	 * reply but remember its timestamp so it cannot be replayed as new.
+	 * The previous sample is already stale, blocking hwmon and boost.
+	 * Keep polling for a fresh sample unless this was the initial GET.
+	 */
+	fan->timestamp = timestamp;
+	if (time_after(jiffies, requested + HZ))
+		return fan->base.running ? 0 : -ETIMEDOUT;
 
 	/*
 	 * SET acknowledges the object update before the periodic controller
@@ -237,7 +253,6 @@ gp102_fan_sample(struct gp102_fan *fan)
 		return -EIO;
 	}
 
-	fan->timestamp = timestamp;
 	/*
 	 * This RPM policy can idle at zero even with PWM above its first
 	 * point. A manual floor above that point or measured duty at the
@@ -248,7 +263,7 @@ gp102_fan_sample(struct gp102_fan *fan)
 		   fan->floor > fan->stop_duty || duty >= fan->pivot_duty);
 	WRITE_ONCE(fan->base.duty, duty);
 	WRITE_ONCE(fan->base.rpm, rpm);
-	WRITE_ONCE(fan->base.sampled, jiffies);
+	WRITE_ONCE(fan->base.sampled, requested);
 	return 0;
 }
 
@@ -263,7 +278,7 @@ gp102_fan_work(struct work_struct *work)
 		goto out;
 
 	ret = gp102_fan_sample(fan);
-	if (ret || nvkm_pmu_fan_stale(&fan->base)) {
+	if (ret) {
 		WRITE_ONCE(fan->base.fault, true);
 		nvkm_error(&fan->pmu->subdev, "fan feedback lost (%d), blocking boost\n", ret);
 		goto out;

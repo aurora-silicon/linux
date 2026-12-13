@@ -21,6 +21,8 @@ MUTATIONS = {
     ),
     "drop-floor": ("gp102_fan_fraction(percent)", "gp102_fan_fraction(0)"),
     "drop-feedback-age": ("time_after(jiffies, READ_ONCE(fan->sampled) + HZ)", "false"),
+    "date-at-reply": ("WRITE_ONCE(fan->base.sampled, requested);",
+                      "WRITE_ONCE(fan->base.sampled, jiffies);"),
     "ignore-duty-loss": ("if (duty >= fan->floor)", "if (true)"),
     "ignore-manual-stall": ("fan->floor > fan->stop_duty || ", ""),
     "delay-spin-check": ("if (percent > fan->stop_duty)", "if (false)"),
@@ -166,7 +168,7 @@ static struct nvkm_bios bios;
 static struct nvkm_device device;
 static struct nvkm_memory mem;
 static struct {
-	unsigned int calls, loads, updates, policy_sets, fail_call;
+	unsigned int calls, loads, updates, policy_sets, fail_call, reply_ms;
 	bool enabled, timeout, bad_task, missing_time, lost, lost_after_reply;
 	u32 timestamp, rpm, pwm;
 	u8 type;
@@ -282,6 +284,7 @@ static int nvkm_pmu_rpc(struct nvkm_pmu *owner, u8 unit, void *buf, u16 size)
 		put_unaligned_le32(mock.timestamp, slot + 4);
 		put_unaligned_le32(mock.rpm, slot + 12);
 		put_unaligned_le32(mock.pwm, slot + 16);
+		msleep(mock.reply_ms);
 	} else if (arg[0] == 0x17) {
 		assert(!hdr->function && !arg[1] && size == 132 && mock.calls == 2);
 		assert(mem.bytes[GP102_FAN_POLICY_SET + 2] == 0x17);
@@ -464,6 +467,55 @@ static void poll_once(void)
 	fan.work.work.run(&fan.work.work);
 }
 
+static void test_delayed_feedback(void)
+{
+	unsigned long sampled;
+
+	fixture();
+	jiffies = ULONG_MAX - 900;
+	assert(!start());
+	jiffies += 50;
+	mock.timestamp++;
+	mock.reply_ms = 600;
+	poll_once();
+	assert(!pmu.fan->fault);
+	jiffies += HZ - mock.reply_ms;
+	assert(!nvkm_pmu_fan_stale(pmu.fan));
+	jiffies++;
+	assert(nvkm_pmu_fan_stale(pmu.fan) && control(true, 1) == -EIO);
+
+	/* A timely new query can recover after a delayed worker. */
+	mock.timestamp++;
+	mock.reply_ms = 0;
+	poll_once();
+	assert(!nvkm_pmu_fan_stale(pmu.fan));
+	sampled = pmu.fan->sampled;
+
+	/* A newer PMU timestamp cannot redeem an expired reply. */
+	mock.timestamp++;
+	mock.reply_ms = 1001;
+	poll_once();
+	assert(nvkm_pmu_fan_stale(pmu.fan) && pmu.fan->sampled == sampled);
+	assert(!pmu.fan->fault && fan.work.pending);
+	mock.reply_ms = 0;
+	mock.timestamp++;
+	poll_once();
+	assert(!nvkm_pmu_fan_stale(pmu.fan));
+
+	/* Repeating a discarded sample must not make it fresh. */
+	mock.timestamp++;
+	mock.reply_ms = 1001;
+	poll_once();
+	mock.reply_ms = 0;
+	poll_once();
+	assert(pmu.fan->fault && !fan.work.pending);
+	gp102_fan_stop(&fan);
+
+	fixture();
+	mock.reply_ms = 1001;
+	assert(start() == -ETIMEDOUT && !pmu.fan && !fan.work.pending);
+}
+
 static void test_feedback(void)
 {
 	fixture();
@@ -635,6 +687,7 @@ int main(void)
 	test_encode();
 	test_lifecycle();
 	test_feedback();
+	test_delayed_feedback();
 	test_hwmon();
 	test_failures();
 	puts("PASS GP104 fan encoder, lifecycle, feedback and fault handling");
