@@ -4488,6 +4488,17 @@ static bool rtl8169_tso_csum_v2(struct rtl8169_private *tp,
 	struct skb_shared_info *shinfo = skb_shinfo(skb);
 	u32 mss = shinfo->gso_size;
 
+	/* Software GSO runs after ndo_features_check(). A small
+	 * segment can still carry CHECKSUM_PARTIAL on a jumbo MTU.
+	 * Finish its checksum before applying the normal padding quirk.
+	 */
+	if (!mss && skb->ip_summed == CHECKSUM_PARTIAL &&
+	    tp->mac_version == RTL_GIGA_MAC_VER_65 &&
+	    skb->len - skb_network_offset(skb) <= ETH_DATA_LEN &&
+	    READ_ONCE(tp->dev->mtu) > ETH_DATA_LEN &&
+	    skb_checksum_help(skb))
+		return false;
+
 	if (mss) {
 		if (shinfo->gso_type & SKB_GSO_TCPV4) {
 			opts[0] |= TD1_GTSENV4;
