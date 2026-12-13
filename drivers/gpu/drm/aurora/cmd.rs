@@ -11,7 +11,7 @@ use kernel::error::{
 };
 use kernel::uapi;
 
-const COMPACT_USER_BASE: u64 = 0x10_0000_0000;
+pub(crate) const COMPACT_USER_BASE: u64 = 0x10_0000_0000;
 
 #[inline]
 const fn compact_va(va: u64) -> u64 {

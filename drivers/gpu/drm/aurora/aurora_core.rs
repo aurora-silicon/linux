@@ -51,6 +51,7 @@ mod tests {
     use kernel::init::InPlaceInit;
     use kernel::prelude::*;
     use kernel::uapi;
+    use target::tvb;
 
     /// The value of `$e`, an `Option` or a `Result`. Without one the case fails through KUnit's
     /// assertion, which ends it, instead of panicking the kernel; outside a KUnit task the
@@ -98,7 +99,8 @@ mod tests {
         let mut cons = 255u32;
         let mut consumer = cons.to_le();
         // SAFETY: this test owns the aligned, initialized slot and cursor.
-        let event = unsafe { fw::take_event(&slot.0, &mut consumer, &mut cons, false) };
+        let event =
+            ok!(unsafe { fw::take_event(&slot.0, &mut consumer, &mut cons, false, |_| true) });
         assert_eq!(u32::from_le(consumer), 0);
         assert_eq!(cons, 0);
         /* Firmware can overwrite the slot before dispatch, including the final word. */
@@ -106,14 +108,16 @@ mod tests {
         slot.0.words = [0; 17];
         assert_eq!(event, (abi::EVENT_TAG_FAULT, words));
         // SAFETY: the new record is complete and the test still owns both objects.
-        let stamp = unsafe { fw::take_event(&slot.0, &mut consumer, &mut cons, false) };
+        let stamp =
+            ok!(unsafe { fw::take_event(&slot.0, &mut consumer, &mut cons, false, |_| true) });
         assert_eq!(stamp, (abi::EVENT_TAG_STAMP, [0; 17]));
         assert_eq!(u32::from_le(consumer), 1);
         assert_eq!(cons, 1);
 
         /* Classic advances locally and leaves publication to the end of the batch. */
         // SAFETY: same initialized test slot and cursor.
-        let classic = unsafe { fw::take_event(&slot.0, &mut consumer, &mut cons, true) };
+        let classic =
+            ok!(unsafe { fw::take_event(&slot.0, &mut consumer, &mut cons, true, |_| true) });
         assert_eq!(classic, stamp);
         assert_eq!(cons, 2);
         assert_eq!(u32::from_le(consumer), 1);
@@ -4307,6 +4311,188 @@ mod tests {
         assert_eq!(cmd::isp_bgobjvals(&pkt), 0x35a);
         pkt.isp_bgobjvals = 0x0012_345a;
         assert_eq!(cmd::isp_bgobjvals(&pkt), 0x0012_345a);
+    }
+
+    #[test]
+    fn test_tvb_firmware_step_and_budget() {
+        for (m5, slots, bytes) in [
+            (true, cmd::M5_PB_CAPACITY, 0x80000u64),
+            (false, cmd::G17P_PB_BLOCK_SLOTS, 0x20000),
+        ] {
+            let layout = tvb::Layout::new(m5);
+            let limit = 128 << 20;
+            let room = limit - limit / 8;
+            assert_eq!(layout.step(48, room - 10 * bytes, limit), 10);
+            assert_eq!(layout.step(48, room - 10 * bytes + 1, limit), 0);
+            assert_eq!(layout.step(48, u64::MAX, limit), 0);
+            assert_eq!(layout.step(48, 0, 0), 10);
+            assert_eq!(layout.step(slots - 4, room - 3 * bytes, limit), 3);
+            assert_eq!(layout.step(slots - 1, 0, limit), 0);
+            assert_eq!(layout.step(slots, 0, limit), 0);
+        }
+    }
+
+    #[test]
+    fn test_tvb_firmware_append() {
+        for (m5, size, slots, table, control, stride) in [
+            (true, 0xc000, 231usize, 0x4000, 0x300, 17u32),
+            (false, 0x48000, 0xd1a, 0x40000, 0x20000, 5),
+        ] {
+            let layout = tvb::Layout::new(m5);
+            let gva = target::target_arena_start(m5);
+            let first = ((gva - 0x10_0000_0000) / 0x8000) as u32;
+            let mut words: KVVec<u32> = ok!(KVVec::with_capacity(size / 4, GFP_KERNEL));
+            ok!(words.resize(size / 4, 0xfeed_beef, GFP_KERNEL));
+            let total = slots - 3;
+            let before = [total, total, total - 8];
+            let after = [total, total, total - 2];
+            for (i, word) in after.iter().enumerate() {
+                *ok!(words.get_mut(control / 4 + i)) = *word as u32;
+            }
+            let pb = fw::FwObj::kunit_view(words.as_mut_ptr().cast(), size, true);
+            let mut extensions = ok!(KVec::with_capacity(1, GFP_KERNEL));
+            let mut pending = Some(gva);
+            let append = ok!(layout.plan(before, after, gva, 10));
+            assert!(append.commit(&pb, &mut pending, &mut extensions));
+            assert!(pending.is_none());
+            assert_eq!(extensions.first(), Some(&gva));
+            assert_eq!(words[control / 4], 7);
+            assert_eq!(words[control / 4 + 1], 7);
+            assert_eq!(words[control / 4 + 2], after[2] as u32);
+            for i in 0..10 {
+                let slot = (total + i) % slots;
+                assert_eq!(words[table / 4 + slot * 2], first + i as u32 * stride);
+                assert_eq!(words[table / 4 + slot * 2 + 1], 0);
+            }
+            // No writes to the adjacent blocks, firmware's page list or PB state.
+            for at in [
+                table + 7 * 8,
+                table + (total - 1) * 8,
+                0x8000,
+                0x34,
+                0x3c,
+                0x40,
+                0x54,
+            ] {
+                assert_eq!(words[at / 4], 0xfeed_beef);
+            }
+        }
+    }
+
+    #[test]
+    fn test_tvb_firmware_request_identity() {
+        let mut req = fw::TvbGrowReq {
+            token: 52,
+            vm_slot: 7,
+            buffer_slot: 3,
+            counter: 0x1234,
+            subpipe: 2,
+            halt_count: 0x1_0000_0003,
+        };
+        assert!(req.current(true, req.halt_count));
+        assert!(!req.current(false, req.halt_count));
+        assert!(!req.current(true, req.halt_count + 1));
+        assert_eq!(tvb::pair(3), Some(1));
+        for slot in [0, 1, 2 + fw::SKSM_RENDER_GRAPH_SLOTS as u32, u32::MAX] {
+            assert!(tvb::pair(slot).is_none());
+        }
+        assert!(req.matches(52, 7));
+        assert!(!req.matches(52, 8));
+        assert!(!req.matches(53, 7));
+        req.vm_slot = -1;
+        assert!(req.matches(52, 8));
+        assert!(!req.matches(53, 8));
+        for grew in [true, false] {
+            let mut reply = [0u8; 64];
+            req.reply(&mut reply, grew);
+            let expected = [
+                abi::DEVCTL_TVB_GROW_REPLY,
+                u32::from(grew),
+                3,
+                u32::MAX,
+                0x1234,
+                2,
+                3,
+                1,
+            ];
+            for (i, word) in expected.into_iter().enumerate() {
+                assert_eq!(&reply[4 * i..4 * i + 4], &word.to_le_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn test_tvb_firmware_unknown_and_backpressure() {
+        let mut queue = ok!(KBox::new(fw::TvbGrowQueue::new(), GFP_KERNEL));
+        let mut req = fw::TvbGrowReq {
+            buffer_slot: 2,
+            vm_slot: -1,
+            ..Default::default()
+        };
+        assert!(queue.owner(req).is_none());
+        req.buffer_slot = u32::MAX;
+        assert!(queue.owner(req).is_none());
+        for counter in 0..31 {
+            req.counter = counter;
+            assert!(queue.enqueue(req));
+            assert!(queue.enqueue(req));
+        }
+        req.counter = 31;
+        #[repr(align(8))]
+        struct Slot(abi::FwEventRecord);
+        let mut record = Slot(abi::FwEventRecord {
+            tag: abi::EVENT_TAG_TVB_GROW.to_le(),
+            words: [0; 17],
+        });
+        record.0.words[2] = req.counter.to_le();
+        let mut cons = 255;
+        let mut consumer = 255u32.to_le();
+        for full in [true, false] {
+            // SAFETY: the aligned slot and cursor are private to this test.
+            let event = unsafe {
+                fw::take_event(&record.0, &mut consumer, &mut cons, false, |r| {
+                    queue.enqueue(r)
+                })
+            };
+            assert_eq!(event.is_none(), full);
+            assert_eq!(cons, if full { 255 } else { 0 });
+            assert_eq!(u32::from_le(consumer), cons);
+            if full {
+                assert!(queue.finish());
+            }
+        }
+        assert!(!queue.finish());
+    }
+
+    #[test]
+    fn test_tvb_firmware_race_rollback() {
+        for m5 in [true, false] {
+            let layout = tvb::Layout::new(m5);
+            let gva = target::target_arena_start(m5);
+            let before = [48, 48, 40];
+            // Consumption is allowed up to committed. Neither a second publisher
+            // nor a rewind of the read cursor can inherit this reservation.
+            assert!(layout.plan(before, [48, 48, 48], gva, 10).is_some());
+            for after in [[49, 49, 40], [48, 47, 40], [48, 48, 39], [48, 48, 49]] {
+                assert!(layout.plan(before, after, gva, 10).is_none());
+            }
+            assert!(layout.plan([1, 1, 2], [1, 1, 2], gva, 1).is_none());
+            assert!(layout
+                .plan(before, before, target::target_arena_end(m5), 1)
+                .is_none());
+            // Losing the reserved backing slot leaves the mapping with the rollback
+            // guard and no published entry, even with an otherwise valid append.
+            let mut words: KVVec<u32> = ok!(KVVec::with_capacity(0x48000 / 4, GFP_KERNEL));
+            ok!(words.resize(0x48000 / 4, 0, GFP_KERNEL));
+            let pb = fw::FwObj::kunit_view(words.as_mut_ptr().cast(), 0x48000, true);
+            let mut extensions = KVec::new();
+            let mut pending = Some(gva);
+            let append = ok!(layout.plan(before, before, gva, 10));
+            assert!(!append.commit(&pb, &mut pending, &mut extensions));
+            assert_eq!(pending, Some(gva));
+            assert!(extensions.is_empty());
+            assert!(words.iter().all(|&v| v == 0));
+        }
     }
 
     #[test]

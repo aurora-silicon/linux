@@ -30,7 +30,7 @@ use crate::qos::{QosOwner, SksmQos};
 use crate::regs;
 use crate::shim::{self, AppleMbox, IoRegion};
 use crate::target::{
-    target_arena_end, target_arena_start, VaArena, G17P_POOL_WINDOW, M5_POOL_ARENA_START,
+    target_arena_end, target_arena_start, tvb, VaArena, G17P_POOL_WINDOW, M5_POOL_ARENA_START,
 };
 use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
@@ -746,19 +746,98 @@ pub(crate) fn classic_pair_pick(pairs: &[PairLease], uid: u64) -> Option<(usize,
         .map(|i| (i, matches!(pairs[i], PairLease::Owned(_))))
 }
 
-#[derive(Copy, Clone, Default)]
-struct TvbGrowReq {
-    vm_slot: i32,
-    buffer_slot: u32,
-    counter: u32,
-    subpipe: u32,
-    halt_count: u64,
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TvbGrowReq {
+    /// Binding observed at IRQ ingress. Never sent on the wire.
+    pub(crate) token: u64,
+    pub(crate) vm_slot: i32,
+    pub(crate) buffer_slot: u32,
+    pub(crate) counter: u32,
+    pub(crate) subpipe: u32,
+    pub(crate) halt_count: u64,
 }
 
-struct TvbGrowQueue {
+impl TvbGrowReq {
+    pub(crate) fn current(self, healthy: bool, generation: u64) -> bool {
+        healthy && self.halt_count == generation
+    }
+
+    pub(crate) fn matches(self, token: u64, asid: u32) -> bool {
+        self.token != 0
+            && self.token == token
+            && self.subpipe < 64
+            && asid != 0
+            && (self.vm_slot == -1 || self.vm_slot as u32 == asid)
+    }
+
+    pub(crate) fn reply(self, r: &mut [u8], grew: bool) {
+        put_u32(r, 0x00, abi::DEVCTL_TVB_GROW_REPLY);
+        put_u32(r, 0x04, u32::from(grew));
+        put_u32(r, 0x08, self.buffer_slot);
+        put_u32(r, 0x0c, self.vm_slot as u32);
+        put_u32(r, 0x10, self.counter);
+        put_u32(r, 0x14, self.subpipe);
+        put_u64(r, 0x18, self.halt_count);
+    }
+}
+
+pub(crate) struct TvbGrowQueue {
+    owners: [Option<tvb::Owner>; SKSM_RENDER_GRAPH_SLOTS],
     ring: [TvbGrowReq; 32],
     head: usize,
     tail: usize,
+    blocked: bool,
+}
+
+impl TvbGrowQueue {
+    pub(crate) fn new() -> Self {
+        Self {
+            owners: [const { None }; SKSM_RENDER_GRAPH_SLOTS],
+            ring: [TvbGrowReq::default(); 32],
+            blocked: false,
+            head: 0,
+            tail: 0,
+        }
+    }
+
+    pub(crate) fn owner(&self, req: TvbGrowReq) -> Option<&tvb::Owner> {
+        self.owners[tvb::pair(req.buffer_slot)?]
+            .as_ref()
+            .filter(|o| {
+                req.matches(o.token, o.asid)
+                    && o.vm.asid() == o.asid
+                    && o.vm.asid_generation() == o.generation
+            })
+    }
+
+    /// Leave the active record at the tail until its reply is posted. Like stock,
+    /// coalesce duplicate requests from either ASC, including the one being serviced.
+    pub(crate) fn enqueue(&mut self, mut req: TvbGrowReq) -> bool {
+        req.token = tvb::pair(req.buffer_slot)
+            .and_then(|i| self.owners[i].as_ref())
+            .map_or(0, |o| o.token);
+        let mut i = self.tail;
+        while i != self.head {
+            if self.ring[i] == req {
+                return true;
+            }
+            i = (i + 1) % self.ring.len();
+        }
+        let next = (self.head + 1) % self.ring.len();
+        if next == self.tail {
+            self.blocked = true;
+            return false;
+        }
+        self.ring[self.head] = req;
+        self.head = next;
+        true
+    }
+
+    /// Whether the consumer must resume an event ring previously left full.
+    pub(crate) fn finish(&mut self) -> bool {
+        self.tail = (self.tail + 1) % self.ring.len();
+        core::mem::take(&mut self.blocked)
+    }
 }
 
 /// A `ChannelErrorAck` to post (stock g17/fw/channels.rs): the engine, the queue record the
@@ -2737,7 +2816,8 @@ struct SksmTxState {
 
 /// Snapshot a published record and advance the local cursor. Hand the slot back
 /// to SKSM before dispatch (asahi/g17/channel.rs, Events::next). Classic publishes
-/// the whole batch after handling it.
+/// the whole batch after handling it. A full TVB queue leaves the request
+/// on the ring for the worker to retry, with neither cursor advanced.
 ///
 /// # Safety
 /// The caller has observed the producer and issued a load barrier. It owns the
@@ -2748,9 +2828,11 @@ pub(crate) unsafe fn take_event(
     consumer: *mut u32,
     cons: &mut u32,
     classic: bool,
-) -> (u32, [u32; 17]) {
-    *cons = cons.wrapping_add(1) & 0xff;
+    enqueue: impl FnOnce(TvbGrowReq) -> bool,
+) -> Option<(u32, [u32; 17])> {
+    let next = cons.wrapping_add(1) & 0xff;
     if classic {
+        *cons = next;
         // SAFETY: the caller owns this slot until the batch completes. Keep Classic's
         // four payload loads for stamps and restarts, and its full dump otherwise.
         let tag = u32::from_le(unsafe { core::ptr::read_volatile(&raw const (*rec).tag) });
@@ -2763,7 +2845,7 @@ pub(crate) unsafe fn take_event(
             // SAFETY: `i` is within the published record.
             *word = u32::from_le(unsafe { core::ptr::read_volatile(&raw const (*rec).words[i]) });
         }
-        return (tag, words);
+        return Some((tag, words));
     }
 
     /* As in G17's read_words, fetch pairs of words from the WC mapping. */
@@ -2774,14 +2856,28 @@ pub(crate) unsafe fn take_event(
         pair[0] = value as u32;
         pair[1] = (value >> 32) as u32;
     }
+    let [tag, words @ ..] = raw;
+    if tag == abi::EVENT_TAG_TVB_GROW {
+        let [w0, w1, w2, w3, w4, w5, ..] = words;
+        if !enqueue(TvbGrowReq {
+            token: 0,
+            vm_slot: w0 as i32,
+            buffer_slot: w1,
+            counter: w2,
+            subpipe: w3,
+            halt_count: u64::from(w4) | (u64::from(w5) << 32),
+        }) {
+            return None;
+        }
+    }
+    *cons = next;
     /* Complete the loads before returning the slot. The WC cursor needs a
      * barrier after the store, with no cache line to clean. */
     shim::dsb_ld();
     // SAFETY: the caller is the sole consumer under event_lock.
     unsafe { core::ptr::write_volatile(consumer, cons.to_le()) };
     shim::dsb_sy();
-    let [tag, words @ ..] = raw;
-    (tag, words)
+    Some((tag, words))
 }
 
 /// Leave one slot empty so the wrapped cursors always distinguish full from empty.
@@ -3459,7 +3555,7 @@ pub(crate) struct Firmware {
 
     #[pin]
     init_store: Mutex<Option<OwnedInitData>>,
-    /// The DRM device the wedged uevent goes to, from registration until `shutdown`.
+    /// Registered DRM device for the wedged uevent and TVB growth, until `shutdown`.
     #[pin]
     wedge_target: Mutex<Option<ARef<crate::driver::AuroraDrmDevice>>>,
     #[pin]
@@ -3777,17 +3873,7 @@ impl Firmware {
                 } else {
                     VaArena::new(G17P_POOL_WINDOW[1].start, G17P_POOL_WINDOW[1].end)
                 }),
-                sksm_tvb_queue <- new_spinlock_irq!(TvbGrowQueue {
-                    ring: [TvbGrowReq {
-                        vm_slot: 0,
-                        buffer_slot: 0,
-                        counter: 0,
-                        subpipe: 0,
-                        halt_count: 0,
-                    }; 32],
-                    head: 0,
-                    tail: 0,
-                }),
+                sksm_tvb_queue <- new_spinlock_irq!(TvbGrowQueue::new()),
                 classic_tx <- new_mutex!(ClassicTxState {
                     prod: [0; 12],
                     reserved: [0; 12],
@@ -5185,8 +5271,17 @@ impl Firmware {
                 while cons != prod && processed < 256 {
                     let idx = (cons & 0xff) as usize;
                     // Both status areas and the 0x48-byte stride are 8-byte aligned.
-                    let (tag, words) =
-                        take_event(ring.add(idx), &raw mut (*st).consumer, &mut cons, classic);
+                    let Some((tag, words)) = take_event(
+                        ring.add(idx),
+                        &raw mut (*st).consumer,
+                        &mut cons,
+                        classic,
+                        |req| self.sksm_tvb_queue.lock().enqueue(req),
+                    ) else {
+                        // The TVB worker requests another pass when it frees space.
+                        processed = 256;
+                        break;
+                    };
                     if tag == abi::EVENT_TAG_STAMP {
                         /* 128-bit event completion bitmask across words[0..4] */
                         let [w0, w1, w2, w3, ..] = words;
@@ -5202,23 +5297,6 @@ impl Firmware {
                             }
                         }
                     } else if !classic && tag == abi::EVENT_TAG_TVB_GROW {
-                        let [w0, w1, w2, w3, w4, w5, ..] = words;
-                        let req = TvbGrowReq {
-                            vm_slot: w0 as i32,
-                            buffer_slot: w1,
-                            counter: w2,
-                            subpipe: w3,
-                            halt_count: u64::from(w4) | (u64::from(w5) << 32),
-                        };
-                        {
-                            let mut q = self.sksm_tvb_queue.lock();
-                            let next_head = (q.head + 1) & 31;
-                            if next_head != q.tail {
-                                let idx = q.head;
-                                q.ring[idx] = req;
-                                q.head = next_head;
-                            }
-                        }
                         let w = self.sksm_event_work.load(Ordering::Acquire) as usize
                             as *mut shim::WorkCtx;
                         let _ = shim::work_queue(w);
@@ -5994,6 +6072,18 @@ impl Firmware {
         asserts_power: bool,
         fill: impl FnOnce(&mut [u8]),
     ) -> Result<(u32, u64)> {
+        self.sksm_devctl_try_post(asserts_power, |r| {
+            fill(r);
+            Ok(())
+        })
+    }
+
+    /// A fallible fill can discard a stale request without advancing the producer.
+    fn sksm_devctl_try_post(
+        &self,
+        asserts_power: bool,
+        fill: impl FnOnce(&mut [u8]) -> Result,
+    ) -> Result<(u32, u64)> {
         if !self.is_healthy() {
             return Err(EIO);
         }
@@ -6020,7 +6110,7 @@ impl Firmware {
                 let slice =
                     core::slice::from_raw_parts_mut(rec, core::mem::size_of::<FwDevctlRec>());
                 slice.fill(0);
-                fill(slice);
+                fill(slice)?;
                 shim::clean_range(rec, core::mem::size_of::<FwDevctlRec>());
                 if asserts_power {
                     self.inc_sksm_power_assert_tally();
@@ -7650,33 +7740,114 @@ impl Firmware {
         Ok(obj)
     }
 
-    /// Drain queued SKSM `EVENT_TAG_TVB_GROW` requests and reply `grew = 0` on
-    /// Primary DevCtl so firmware cleanly performs a partial render instead of
-    /// stalling TA forever waiting for host growth.
-    fn run_sksm_tvb_grow(&self) {
-        loop {
-            if !self.is_healthy() {
-                break;
-            }
-            let req = {
+    /// The render QID lease owns this PB index exclusively until graph drop.
+    pub(crate) fn register_tvb(&self, slot: u32, owner: tvb::Owner) {
+        if let Some(pair) = tvb::pair(slot) {
+            let old = self.sksm_tvb_queue.lock().owners[pair].replace(owner);
+            drop(old);
+        }
+    }
+
+    /// Called under the pair's growth mutex, before PB reset, unmap or QID reuse.
+    pub(crate) fn unregister_tvb(&self, slot: u32, token: u64) {
+        if let Some(pair) = tvb::pair(slot) {
+            let old = {
                 let mut q = self.sksm_tvb_queue.lock();
-                if q.head == q.tail {
-                    break;
-                }
-                let idx = q.tail;
-                q.tail = (q.tail + 1) & 31;
-                q.ring[idx]
+                q.owners[pair].take_if(|o| o.token == token)
             };
-            /* `TvbGrowReply` (0x08) counts toward `POWER_ASSERT_TALLY`. */
-            let _ = self.sksm_devctl_post_waiting(true, |r| {
-                put_u32(r, 0x00, abi::DEVCTL_TVB_GROW_REPLY);
-                put_u32(r, 0x04, 0); /* grew = 0 -> clean partial render */
-                put_u32(r, 0x08, req.buffer_slot);
-                put_u32(r, 0x0c, req.vm_slot as u32);
-                put_u32(r, 0x10, req.counter);
-                put_u32(r, 0x14, req.subpipe);
-                put_u64(r, 0x18, req.halt_count);
+            drop(old);
+        }
+    }
+
+    fn tvb_current(&self, req: TvbGrowReq) -> bool {
+        req.current(self.is_healthy(), self.reset_generation())
+    }
+
+    /// Called with the original owner's growth lock held. This excludes removal,
+    /// including a recycle back to the same VM and ASID while allocation slept.
+    fn tvb_bound(&self, req: TvbGrowReq) -> bool {
+        self.sksm_tvb_queue.lock().owner(req).is_some()
+    }
+
+    /// Service both ASCs on one work item. IRQ takes only the registry spinlock.
+    /// Clone references there, then drop it before DRM registration, allocation,
+    /// mapping, or taking the growth mutex. Never acquire a queue lock here.
+    fn run_sksm_tvb_grow(&self) {
+        while self.is_healthy() {
+            let (req, owner) = {
+                let q = self.sksm_tvb_queue.lock();
+                if q.head == q.tail {
+                    return;
+                }
+                let req = q.ring[q.tail];
+                (req, q.owner(req).cloned())
+            };
+            if self.tvb_current(req) {
+                self.reply_tvb(req, owner.as_ref());
+            }
+            if self.sksm_tvb_queue.lock().finish() {
+                self.request_event_pass();
+            }
+        }
+    }
+
+    fn reply_tvb(&self, req: TvbGrowReq, owner: Option<&tvb::Owner>) {
+        let target = self.wedge_target.lock().clone();
+        let ddev = target.as_ref().and_then(|dev| dev.registration_guard());
+        let mut prepared = owner.zip(ddev.as_deref()).and_then(|(o, dev)| {
+            o.prepare(dev, self.spec.is_m5_family(), || {
+                self.tvb_current(req) && self.tvb_bound(req)
+            })
+            .ok()
+        });
+
+        // Lock order: growth -> nonblocking gate -> DevCtl TX -> registry (leaf).
+        // Reserve the reply before mutating the inventory. Full-ring retries drop
+        // all locks and the gate, then recheck the binding and recovery generation.
+        // A refused allocation still gets the original request back with grew = 0.
+        let mut polls = 0;
+        loop {
+            let mut growth = owner.map(|o| o.growth.lock());
+            let Ok(Some(gate)) = self.kick_gate(true) else {
+                // Recovery can wait for publishers, never wait for it under the heap lock.
+                drop(growth);
+                if self.enter_kick_gate().is_err() || !self.tvb_current(req) {
+                    return;
+                }
+                continue;
+            };
+            if !self.tvb_current(req) {
+                return;
+            }
+            let mut posted = false;
+            let result = self.sksm_devctl_try_post(true, |r| {
+                if !self.tvb_current(req) {
+                    return Err(ECANCELED);
+                }
+                let grew = self.tvb_bound(req)
+                    && prepared
+                        .as_mut()
+                        .zip(growth.as_deref_mut())
+                        .is_some_and(|(plan, state)| plan.commit(state));
+                req.reply(r, grew);
+                posted = true;
+                Ok(())
             });
+            drop(growth);
+            drop(gate);
+            match result {
+                Ok(_) => return,
+                Err(_) if !self.tvb_current(req) => return,
+                Err(EBUSY) if !posted && polls < 4000 => {
+                    polls += 1;
+                    fsleep(Delta::from_micros(50));
+                }
+                Err(_) => {
+                    // Never repeat a published producer, even if the doorbell failed.
+                    self.fail_stop("could not post TVB grow reply");
+                    return;
+                }
+            }
         }
     }
 

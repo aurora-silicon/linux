@@ -46,7 +46,7 @@ use crate::resources::{self, M5Policy, PoolGeometry, DEFAULT_POOL_BLOCKS};
 use crate::ring::{self, DecodedCmd};
 use crate::shim::{self, PinnedPages};
 use crate::target::{
-    target_arena_start, GrownObj, SksmTargetLayout, SksmTargets, TargetRefusal, TpcGeometry,
+    target_arena_start, tvb, GrownObj, SksmTargetLayout, SksmTargets, TargetRefusal, TpcGeometry,
     DEFAULT_RECORD_STRIDE,
 };
 use crate::template;
@@ -4472,7 +4472,7 @@ pub(crate) struct SksmRenderGraph {
     records: FwObj,
     /// The context the TA and FS records name and the one still bound by firmware.
     pub(crate) ctx: ContextBinding<Arc<SksmContext>>,
-    pb_graph: FwObj,
+    pb_graph: Arc<FwObj>,
     pb_page_list_client: u64,
     pb_page_bytes: u64,
     metrics: FwObj,
@@ -4483,12 +4483,9 @@ pub(crate) struct SksmRenderGraph {
     tvb_blocks: usize,
     tvb_blk_bytes: usize,
     tvb_stride: u64,
-    /// M5: optional binding-local extension in the VM's own target window.
-    m5_tvb: Option<GrownObj>,
-    /// G17P: tiler heap extensions past the bulk's blocks (`grow_tvb`), mapped only in the VM the
-    /// graph is bound to; `unbind_vm` frees them. `tvb_grown` counts their blocks.
-    tvb_growth: KVec<GrownObj>,
-    tvb_grown: usize,
+    /// Shared with the SKSM event worker from first render publication until release.
+    tvb_growth: Arc<Mutex<tvb::Growth>>,
+    tvb_published: bool,
     /// Last failed M5 promotion or G17P busy growth. The next attempt waits
     /// `TVB_GROWTH_RETRY` from then.
     tvb_deferred: Option<Instant<Monotonic>>,
@@ -4948,21 +4945,44 @@ impl SksmRenderGraph {
         Ok(())
     }
 
+    /// Publish once per binding, before firmware can see a render. Recovery may
+    /// replay a published pair, so the request's halt count follows the device.
+    fn publish_tvb(&self, vm: &Arc<Vm>) {
+        self.fw.register_tvb(
+            self.pb_slot,
+            tvb::Owner {
+                token: self.pb_token,
+                asid: self.mapped_asid,
+                generation: vm.asid_generation(),
+                vm: vm.clone(),
+                pb: self.pb_graph.clone(),
+                growth: self.tvb_growth.clone(),
+            },
+        );
+    }
+
+    /// Exclude the worker's cursor snapshot and commit before resetting or recycling
+    /// the PB. A worker still mapping an extension owns only private, pinned state.
+    fn unpublish_tvb(&mut self) {
+        if self.tvb_published {
+            let _growth = self.tvb_growth.lock();
+            self.fw.unregister_tvb(self.pb_slot, self.pb_token);
+            self.tvb_published = false;
+        }
+    }
+
     /// Remove every mapping of this graph from `vm`, and free its grown target objects, tiler
     /// heap extensions and M5 render pool, which only `vm` maps: the graph leaves `vm` only once
     /// no render may use them. The next `bind_vm` re-encodes the PB graph for the bulk's blocks
     /// alone. Never allocates.
     pub(crate) fn unbind_vm(&mut self, vm: &Vm) {
+        self.unpublish_tvb();
         vm.unmap_internal_ranges(&self.client_ranges());
         self.targets.release(vm);
-        for ext in self.tvb_growth.iter() {
-            vm.unmap_internal_ranges(&[(ext.gva, ext.bytes)]);
-        }
-        if let Some(ext) = self.m5_tvb.take() {
+        let growth = core::mem::take(&mut *self.tvb_growth.lock());
+        for ext in growth.exts {
             ext.discard(vm);
         }
-        self.tvb_growth.clear();
-        self.tvb_grown = 0;
         if let Some(pool) = self.plan_pool.take() {
             vm.unmap_internal_ranges(&[(pool.obj.gva, pool.obj.bytes)]);
         }
@@ -5090,27 +5110,35 @@ impl SksmRenderGraph {
             0x8000,
             cmd::M5_PB_NORMAL_BLOCKS * cmd::M5_PB_BLOCK_PAGES * 4,
         );
+        shim::dsb_sy();
         put_u32(header, 0x300, total);
         self.pb_graph.clean_range(0x300, 64);
+        shim::dsb_sy();
         put_u32(header, 0x304, total);
         self.pb_graph.clean_range(0x300, 64);
+        shim::dsb_sy();
         self.fw
             .sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
     }
 
-    /// One optional extension per binding. Failures leave the initial heap
-    /// usable. No allocation or mapping under the recovery gate.
+    /// Promote only a primary heap. An earlier firmware append already has
+    /// live backing that an idle rebuild must not overwrite.
     fn promote_idle_heap(
         &mut self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         vm: &Vm,
         generation: u64,
-        before: [u32; 4],
     ) -> Result {
         const N: usize = cmd::M5_PB_NORMAL_BLOCKS - cmd::M5_TVB_BLOCKS;
-        if !cmd::m5_idle_inventory(before) {
-            return Err(EAGAIN);
-        }
+        let before = {
+            let mut growth = self.tvb_growth.lock();
+            let before = self.m5_inventory();
+            if growth.grown != 0 || !cmd::m5_idle_inventory(before) {
+                return Err(EAGAIN);
+            }
+            growth.exts.reserve(1, GFP_KERNEL)?;
+            before
+        };
         let bytes = (N * self.tvb_blk_bytes) as u64;
         // Leave one eighth of the device budget free for mandatory allocations.
         if !ddev.registration_data_with(|reg| {
@@ -5122,18 +5150,27 @@ impl SksmRenderGraph {
         let ext =
             GrownObj::new_m5_blocks(ddev, &self.fw, vm, N, self.tvb_blk_bytes, self.tvb_stride)?;
         let gva = ext.gva;
+        let mut growth = self.tvb_growth.lock();
         let gate = self.fw.kick_gate(true).ok().flatten();
-        if gate.is_none()
+        if growth.grown != 0
+            || gate.is_none()
             || !self.fw.is_healthy()
             || self.fw.reset_generation() != generation
             || !self.is_drained()
             || self.m5_inventory() != before
         {
             drop(gate);
+            drop(growth);
             ext.discard(vm);
             return Err(EAGAIN);
         }
-        self.m5_tvb = Some(ext);
+        if let Err(PushError(ext)) = growth.exts.push_within_capacity(ext) {
+            drop(gate);
+            drop(growth);
+            ext.discard(vm);
+            return Err(ENOMEM);
+        }
+        growth.grown = N;
         self.install_idle_heap(Some(gva), before[2] as usize);
         Ok(())
     }
@@ -5159,7 +5196,7 @@ impl SksmRenderGraph {
         required: usize,
         idle: bool,
     ) -> Result {
-        let blocks = self.tvb_blocks + self.tvb_grown;
+        let blocks = self.tvb_blocks + self.tvb_growth.lock().grown;
         if blocks >= required {
             return Ok(());
         }
@@ -5183,7 +5220,7 @@ impl SksmRenderGraph {
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         required: usize,
     ) -> TvbStep {
-        let blocks = self.tvb_blocks + self.tvb_grown;
+        let blocks = self.tvb_blocks + self.tvb_growth.lock().grown;
         if blocks >= required {
             return TvbStep::Hold;
         }
@@ -5216,8 +5253,9 @@ impl SksmRenderGraph {
         want: usize,
         idle: bool,
     ) -> Result<bool> {
+        let generation = self.fw.reset_generation();
         let count = want.div_ceil(TVB_EXTENSION_BLOCKS);
-        self.tvb_growth.reserve(count, GFP_KERNEL)?;
+        self.tvb_growth.lock().exts.reserve(count, GFP_KERNEL)?;
         let mut made = PendingExtensions {
             vm,
             exts: KVec::with_capacity(count, GFP_KERNEL)?,
@@ -5254,6 +5292,16 @@ impl SksmRenderGraph {
             return Ok(false);
         }
 
+        /* A firmware growth or recovery may have won the race during mapping.
+         * Drop the gate and mutex before PendingExtensions rolls anything back. */
+        let mut growth = self.tvb_growth.lock();
+        let _gate = self.fw.kick_gate(true)?.ok_or(EAGAIN)?;
+        if !self.fw.is_healthy()
+            || self.fw.reset_generation() != generation
+            || self.tvb_blocks + growth.grown != blocks
+        {
+            return Err(EAGAIN);
+        }
         let size = self.pb_graph.size;
         // SAFETY: `pb_graph` is the G17P PB graph `create` encoded, `size` bytes; this queue holds
         // the pair. The block table and control are read as firmware last wrote them.
@@ -5275,21 +5323,24 @@ impl SksmRenderGraph {
         }
         /* The blocks are in the table before the inventory names them: `total`, then
          * `committed`. */
+        shim::dsb_sy();
         put_u32(pb, cmd::G17P_PB_CONTROL, grown.total);
         self.pb_graph.clean_range(cmd::G17P_PB_CONTROL, 64);
+        shim::dsb_sy();
         put_u32(pb, cmd::G17P_PB_CONTROL + 4, grown.total);
         self.pb_graph.clean_range(cmd::G17P_PB_CONTROL, 64);
+        shim::dsb_sy();
         if let Some(pages) = grown.pages {
             self.fw
                 .sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
         }
         for ext in core::mem::take(&mut made.exts) {
-            if let Err(PushError(ext)) = self.tvb_growth.push_within_capacity(ext) {
+            if let Err(PushError(ext)) = growth.exts.push_within_capacity(ext) {
                 /* Unreachable: reserved above. The PB graph names its blocks now. */
                 core::mem::forget(ext);
             }
         }
-        self.tvb_grown += added.len();
+        growth.grown += added.len();
         Ok(added.len() == want)
     }
 
@@ -5901,7 +5952,7 @@ impl SksmRenderGraph {
                 fs_support,
                 records,
                 ctx: ContextBinding::new(ctx.clone()),
-                pb_graph,
+                pb_graph: Arc::new(pb_graph, GFP_KERNEL)?,
                 pb_page_list_client,
                 pb_page_bytes,
                 metrics,
@@ -5912,9 +5963,8 @@ impl SksmRenderGraph {
                 tvb_blocks,
                 tvb_blk_bytes,
                 tvb_stride,
-                m5_tvb: None,
-                tvb_growth: KVec::new(),
-                tvb_grown: 0,
+                tvb_growth: Arc::pin_init(new_mutex!(tvb::Growth::default()), GFP_KERNEL)?,
+                tvb_published: false,
                 mesh_storage: None,
                 tvb_deferred: None,
                 state_gva,
@@ -6092,13 +6142,14 @@ impl SksmRenderGraph {
     /// Control.reset=1, renew `pb_token` and `fl_gen` so the next VM cleanly rebinds it, forget
     /// the records' item ends and configure it again.
     fn reset_for_pool(&mut self, fw: &Firmware) {
+        self.unpublish_tvb();
         if self.queues_published() {
             if let Some(old) = self.previous_queues.take() {
                 self.retire_queues(old);
             }
         }
         if self.is_m5 {
-            if self.m5_tvb.is_some() {
+            if self.tvb_growth.lock().grown != 0 {
                 self.install_idle_heap(None, 0);
             }
             self.tvb_deferred = None;
@@ -6246,6 +6297,7 @@ impl PooledGraph for SksmRenderGraph {
 
 impl Drop for SksmRenderGraph {
     fn drop(&mut self) {
+        self.unpublish_tvb();
         /* Before the pinned VM (whose status page the slot writes) and the stamp cell go. */
         self.fw.finish_slot(self.fs_qid);
         self.unbind_pinned_vm();
@@ -9433,6 +9485,7 @@ impl Queue {
                                     blocked = Some((ci, tmp_cons, None, KeepReason::Pool));
                                     continue 'cmds;
                                 }
+                                db.flush();
                                 sr.grow_tvb(ddev, &self.vm, G17P_MESH_TVB_BLOCKS, idle)?;
                             }
                         }
@@ -9912,13 +9965,13 @@ impl Queue {
                             if sr.is_m5 {
                                 /* Amortize the shared counter read across eight submissions.
                                  * A missed sample only postpones this optional extension. */
-                                if sr.m5_tvb.is_none()
-                                    && sr.submitted != 0
+                                if sr.submitted != 0
                                     && sr.submitted % 8 == 0
                                     && sr.m5_pb_word(SksmRenderGraph::M5_PB_PEAK_PAGES)
                                         >= (cmd::M5_TVB_BLOCKS * cmd::M5_PB_BLOCK_PAGES) as u32
                                     && rend_slot.in_flight() == 0
                                     && sr.is_drained()
+                                    && sr.tvb_growth.try_lock().is_some_and(|g| g.grown == 0)
                                     && !sr.tvb_deferred.is_some_and(|t| {
                                         Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY
                                     })
@@ -9931,11 +9984,7 @@ impl Queue {
                                         continue 'cmds;
                                     }
                                     db.flush();
-                                    let before = sr.m5_inventory();
-                                    if sr
-                                        .promote_idle_heap(ddev, &self.vm, prep_rgen, before)
-                                        .is_err()
-                                    {
+                                    if sr.promote_idle_heap(ddev, &self.vm, prep_rgen).is_err() {
                                         sr.tvb_deferred = Some(Instant::<Monotonic>::now());
                                     }
                                 }
@@ -11568,6 +11617,10 @@ impl Queue {
                         /* Nothing below fails: the work is published. The kick timestamps are taken
                          * only now, so a failed attempt never leaves a gap in the chain. */
                         rollback.commit();
+                        if !sr.tvb_published {
+                            sr.publish_tvb(&self.vm);
+                            sr.tvb_published = true;
+                        }
                         if replay.is_some() {
                             if let Some(r) = head.as_mut().and_then(|h| h.replay.get_mut(h.next)) {
                                 r.parked.timestamps = rend_slot
@@ -14166,6 +14219,7 @@ impl Queue {
                 fsleep(Delta::from_micros(50));
             }
         }
+        sr.unpublish_tvb();
         self.vm.release_sksm_wns_of(slot);
         sr.stamp_base = slot.current_stamp();
         let slot_id = sr.slot_id;
