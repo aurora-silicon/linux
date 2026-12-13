@@ -64,10 +64,11 @@ struct CommandResources {
 }
 
 struct PacketGuard {
-    vm_job: Option<mmu::VmJobGuard>,
     /// G14 firmware 27.2: the compute preemption buffer in the packet's VM,
     /// released alongside `vm_job` at retirement unless pinned by a terminal fault.
+    /// Declared before `vm_job` so direct drop order matches `release_guard()`.
     preempt: Option<crate::fw::types::GpuArray<u8>>,
+    vm_job: Option<mmu::VmJobGuard>,
 }
 
 pub(crate) struct Packet {
@@ -428,10 +429,12 @@ impl Queue {
         ualloc_priv:Arc<Mutex<crate::alloc::DefaultAllocator>>,preempt_bytes:usize,
         render_queue: Arc<crate::g14_v27_2_render::QueueRender>)->Result<Self> {
         agx_uapi::QueueUscWindow{base:usc,user_start:0x4000,user_end:(1u64<<42)-0x8000}.validate().map_err(|_|EINVAL)?;
-        let urgency=3u8.saturating_sub(priority.min(3) as u8);
-        let priority=match priority {3=>sched::Priority::Low,2=>sched::Priority::Normal,
-            1=>sched::Priority::High,0=>sched::Priority::Kernel,_=>return Err(EINVAL)};
-        Ok(Self {entity:sched::Entity::new(&scheduler,priority)?,_scheduler:scheduler,
+        if priority > 3 { return Err(EINVAL); }
+        let urgency=3u8.saturating_sub(priority as u8);
+        // Each G14 27.2 queue owns a single-runqueue scheduler so drm_sched neither starves
+        // lower-priority queues nor HoL-blocks pending_list reclamation across queues; the
+        // runtime orders pending packets by urgency with aging.
+        Ok(Self {entity:sched::Entity::new(&scheduler,sched::Priority::Kernel)?,_scheduler:scheduler,
             shared:Sink::G14V27_2(runtime),vm,usc,fences:FenceContexts::new(1,c_str!("aurora_g14_queue"),kernel::static_lock_class!())?,
             early_tiling:false,fragment_barriers:true,wide_visibility:false,
             // The G14 render command carries the depth and stencil load, store and partial

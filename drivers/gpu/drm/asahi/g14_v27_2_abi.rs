@@ -286,6 +286,28 @@ pub(crate) const fn guard_releasable(live: bool, kept: bool) -> bool {
     !live && !kept
 }
 
+/// Publications a pending packet may wait before its queue ranks one priority level higher
+/// ([`pending_rank`]). Under sustained load a lower-priority queue still runs at least once per
+/// `PENDING_AGE_TURNS` publications for each level it is behind, matching G16's queue aging.
+pub(crate) const PENDING_AGE_TURNS: u64 = 64;
+
+/// Pick rank of a pending packet, smaller wins: effective priority (`3 - urgency`, raised one
+/// level for every [`PENDING_AGE_TURNS`] publications since the packet entered `pending` or its
+/// queue was last served, whichever is later), then the turn its queue was last served.
+pub(crate) const fn pending_rank(
+    urgency: u8,
+    entered: u64,
+    queue_served: u64,
+    turn: u64,
+) -> (u8, u64) {
+    let base = 3u8.saturating_sub(urgency);
+    let since = if queue_served > entered { queue_served } else { entered };
+    let waited = turn.saturating_sub(since);
+    let boost = waited / PENDING_AGE_TURNS;
+    let effective = if boost >= base as u64 { 0 } else { base - boost as u8 };
+    (effective, queue_served)
+}
+
 /// Event ring record kinds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EventKind {
@@ -2415,6 +2437,36 @@ mod tests {
         assert_eq!(soft, 750);
         assert_eq!(kill, 800);
         assert!(soft < kill);
+    }
+
+    #[test]
+    fn pending_rank_ages_waiting_lower_priority_without_reordering_one_queue() {
+        // One level behind (LOW=0 vs NORMAL=1): busy NORMAL wins for PENDING_AGE_TURNS - 1 turns.
+        let before = PENDING_AGE_TURNS - 1;
+        assert!(pending_rank(1, 0, before, before) < pending_rank(0, 0, 0, before));
+        // At PENDING_AGE_TURNS, LOW ages one level to NORMAL and wins on older last_served.
+        let at = PENDING_AGE_TURNS;
+        assert!(pending_rank(0, 0, 0, at) < pending_rank(1, 0, at, at));
+        // Once LOW is served, a second waiting LOW packet resets its wait and NORMAL resumes.
+        assert!(pending_rank(1, 0, at, at + 1) < pending_rank(0, 0, at + 1, at + 1));
+
+        // Sustained 3-priority load (HIGH=2, NORMAL=1, LOW=0): every queue makes bounded progress.
+        let mut served = [0u64; 3];
+        let mut counts = [0u64; 3];
+        let mut turn = 0u64;
+        for _ in 0..500 {
+            let best = (0..3usize)
+                .min_by_key(|&u| pending_rank(u as u8, 0, served[u], turn))
+                .unwrap();
+            turn += 1;
+            served[best] = turn;
+            counts[best] += 1;
+        }
+        assert!(counts[2] > counts[1] && counts[1] > 0 && counts[0] > 0);
+
+        // Two packets from the same queue keep submission order (earlier entered <= later entered).
+        assert!(pending_rank(0, 10, 0, 100) <= pending_rank(0, 20, 0, 100));
+        assert!(pending_rank(0, 10, 50, 100) <= pending_rank(0, 20, 50, 100));
     }
 
     /// Size of the 27.2 compute command.
