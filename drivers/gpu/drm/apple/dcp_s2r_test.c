@@ -916,6 +916,10 @@ static void dcp_s2r_t8103_13_5_resume_missing_dcp_dart(struct kunit *test)
 	}
 }
 
+static void dcp_s2r_test_unused_work(struct work_struct *work)
+{
+}
+
 /*
  * dcp_platform_remove() must unregister s2r_pm_nb (and hib_nb + cancel
  * hib_restore_work) before tearing down works or device state, and the
@@ -930,9 +934,11 @@ static void dcp_s2r_remove_unregisters_pm_notifiers(struct kunit *test)
 	pdev.dev = ctx->dev;
 	platform_set_drvdata(&pdev, dcp);
 	dcp->dev = &pdev.dev;
-	dcp->ext272 = kunit_kzalloc(test, sizeof(*dcp->ext272), GFP_KERNEL);
-	KUNIT_ASSERT_NOT_NULL(test, dcp->ext272);
+
+	/* An external DCP without a session only needs its two works disabled. */
 	dcp->external = true;
+	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq, dcp_s2r_test_unused_work);
+	INIT_WORK(&dcp->external_work, dcp_s2r_test_unused_work);
 
 	INIT_WORK(&dcp->s2r_prewarm_work, dcp_s2r_prewarm_work);
 	INIT_WORK(&dcp->ext_link_work, dcp_ext_link_work);

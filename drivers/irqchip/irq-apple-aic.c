@@ -707,11 +707,10 @@ static int aic_irq_set_type(struct irq_data *d, unsigned int type)
 }
 
 /*
- * The only system sleep state on these SoCs is suspend-to-idle, in which the
- * AIC stays powered and keeps delivering every unmasked interrupt to the CPUs
- * idling in WFI. There is no separate wake logic to configure, so any IRQ may
- * be a wakeup source: let enable_irq_wake() succeed and leave it to the IRQ
- * core to keep wake-armed interrupts enabled across suspend_device_irqs().
+ * During suspend-to-idle the AIC stays powered and any unmasked IRQ can
+ * wake a CPU from WFI. There is no separate wake configuration. Keep
+ * wake-armed IRQs enabled and ask the IRQ core to mask non-wake IRQs in
+ * hardware, since a lazy disable would still allow the first interrupt.
  */
 static struct irq_chip aic_chip = {
 	.name = "AIC",
@@ -720,7 +719,7 @@ static struct irq_chip aic_chip = {
 	.irq_eoi = aic_irq_eoi,
 	.irq_set_affinity = aic_irq_set_affinity,
 	.irq_set_type = aic_irq_set_type,
-	.flags = IRQCHIP_SKIP_SET_WAKE,
+	.flags = IRQCHIP_SKIP_SET_WAKE | IRQCHIP_MASK_ON_SUSPEND,
 };
 
 static struct irq_chip aic2_chip = {
@@ -729,7 +728,7 @@ static struct irq_chip aic2_chip = {
 	.irq_unmask = aic_irq_unmask,
 	.irq_eoi = aic_irq_eoi,
 	.irq_set_type = aic_irq_set_type,
-	.flags = IRQCHIP_SKIP_SET_WAKE,
+	.flags = IRQCHIP_SKIP_SET_WAKE | IRQCHIP_MASK_ON_SUSPEND,
 };
 
 /*
@@ -755,7 +754,7 @@ static struct irq_chip aic2_routed_chip = {
 	.irq_eoi = aic_irq_eoi,
 	.irq_set_affinity = aic2_routed_irq_set_affinity,
 	.irq_set_type = aic_irq_set_type,
-	.flags = IRQCHIP_SKIP_SET_WAKE,
+	.flags = IRQCHIP_SKIP_SET_WAKE | IRQCHIP_MASK_ON_SUSPEND,
 };
 
 /*
