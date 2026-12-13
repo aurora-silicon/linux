@@ -47,6 +47,7 @@ kernel::module_platform_driver! {
 #[kernel::macros::kunit_tests(aurora_gpu)]
 mod tests {
     use super::*;
+    use fw::CachedFamily;
     use kernel::init::InPlaceInit;
     use kernel::prelude::*;
     use kernel::uapi;
@@ -170,16 +171,100 @@ mod tests {
     }
 
     #[test]
+    fn test_render_qrec_ptes() {
+        let g17p = ok!(chip::lookup_by_id(0x8140));
+        assert_eq!(chip::PAGE_SIZE, 0x4000);
+        assert_eq!(fw::SKSM_RENDER_QUEUE_SIZE, 7 * chip::PAGE_SIZE);
+        let base = 0x1_0000_0000;
+        let pages: [u64; 7] = core::array::from_fn(|i| 0x4000_0000 + i as u64 * 0x4000);
+        let m5 = chip::CHIPS.iter().filter(|s| s.is_m5_family());
+        for spec in Iterator::chain(core::iter::once(g17p), m5) {
+            let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+            ok!(pt.map_fw_pages_with(base, &pages, |i| fw::render_queue_pte(spec, i)));
+            for (i, phys) in pages.into_iter().enumerate() {
+                let expected = if spec.chip_id == 0x8140 && i < 2 {
+                    uat::PTE_FW_CACHED_RW
+                } else {
+                    uat::PTE_FW_SHARED_RW
+                };
+                assert_eq!(
+                    pt.lookup(base + i as u64 * 0x4000),
+                    uat::encode_fw_pte(phys, expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_cached_qrec_release_fence() {
+        let mut pool = fw::FwPoolInner::default();
+        let family = CachedFamily::Qrec;
+        let fence = fw::devctl_fence(255);
+        for poisoned in [true, false] {
+            assert!(pool.reserve_cached(family, fw::SKSM_RENDER_QUEUE_SIZE));
+            pool.retain(fw::RetainedFwObj::kunit_entry(family, fence, poisoned));
+        }
+        assert!(pool.take_ctx(u64::MAX).is_none());
+        // Even a later release cannot substitute for observing the return fence.
+        assert!(pool.take_qrec(fence - 1, fence + 1).is_none());
+        // A release before or at the fence, or a later post still in flight, is insufficient.
+        assert!(pool.take_qrec(fence + 1, fence - 1).is_none());
+        assert!(pool.take_qrec(fence + 1, fence).is_none());
+        let (prod, posted) = ok!(fw::devctl_try_advance(0, 0, fence));
+        let consumed = fw::devctl_witnessed(prod, prod, posted);
+        assert_eq!(ok!(pool.take_qrec(consumed, posted)).kunit_fence(), fence);
+        assert!(pool.take_qrec(u64::MAX, u64::MAX).is_none());
+        assert_eq!(pool.stats.qrec_retained, 1);
+    }
+
+    #[test]
+    fn test_cached_qrec_churn() {
+        let mut pool = fw::FwPoolInner::default();
+        let family = CachedFamily::Qrec;
+        let size = fw::SKSM_RENDER_QUEUE_SIZE;
+        assert!(pool.reserve_cached(family, size));
+        pool.stats.allocated(family, true);
+        for cycle in 0..128 {
+            let fence = fw::devctl_fence(cycle * 2);
+            pool.retain(fw::RetainedFwObj::kunit_entry(family, fence, false));
+            assert!(pool.take_qrec(fence, fence).is_none());
+            let entry = ok!(pool.take_qrec(fence + 1, fence + 1));
+            assert_eq!(entry.kunit_fence(), fence);
+            assert_eq!(pool.cached.total_objs, 1);
+            assert_eq!(pool.stats.qrec_retained, 0);
+        }
+        assert_eq!(pool.stats.qrec_fresh, 1);
+        assert_eq!(pool.stats.qrec_reused, 128);
+        assert_eq!(pool.stats.qrec_uncached, 0);
+
+        // With no flush even a full pool can retain every outstanding object.
+        for _ in 1..fw::FW_CACHED_QREC_MAX {
+            assert!(pool.reserve_cached(family, size));
+        }
+        for _ in 0..fw::FW_CACHED_QREC_MAX {
+            pool.retain(fw::RetainedFwObj::kunit_entry(family, 300, false));
+        }
+        assert!(!pool.reserve_cached(family, size));
+        assert!(pool.take_qrec(400, 300).is_none());
+        assert_eq!(pool.stats.qrec_retained, fw::FW_CACHED_QREC_MAX);
+        assert_eq!(pool.cached.desc_bytes, 0);
+        assert_eq!(pool.cached.ctx_count, 0);
+        pool.cached.mark_released();
+        assert!(!pool.reserve_cached(family, size));
+        assert!(pool.take_qrec(400, 400).is_none());
+    }
+
+    #[test]
     fn test_cached_ctx_churn() {
         let mut pool = fw::FwPoolInner::default();
         for _ in 0..128 {
             let entry = match pool.take_ctx(0) {
                 Some(entry) => entry,
                 None => {
-                    let cached = pool.reserve_cached(true, 0xc000);
-                    pool.stats.allocated(true, cached);
+                    let cached = pool.reserve_cached(CachedFamily::Context, 0xc000);
+                    pool.stats.allocated(CachedFamily::Context, cached);
                     assert!(cached);
-                    fw::RetainedFwObj::kunit_entry(true, 0, false)
+                    fw::RetainedFwObj::kunit_entry(CachedFamily::Context, 0, false)
                 }
             };
             assert_eq!(pool.stats.ctx_retained, 0);
@@ -197,8 +282,12 @@ mod tests {
     fn test_cached_ctx_fence_order() {
         let mut pool = fw::FwPoolInner::default();
         for fence in [12, 10, 9] {
-            assert!(pool.reserve_cached(true, 0xc000));
-            pool.retain(fw::RetainedFwObj::kunit_entry(true, fence, false));
+            assert!(pool.reserve_cached(CachedFamily::Context, 0xc000));
+            pool.retain(fw::RetainedFwObj::kunit_entry(
+                CachedFamily::Context,
+                fence,
+                false,
+            ));
         }
         assert!(pool.take_ctx(8).is_none());
         assert_eq!(pool.stats.ctx_fence_pending, 1);
@@ -214,8 +303,8 @@ mod tests {
     #[test]
     fn test_cached_ctx_poison() {
         let mut pool = fw::FwPoolInner::default();
-        assert!(pool.reserve_cached(true, 0xc000));
-        let killed = fw::RetainedFwObj::kunit_entry(true, 0, true);
+        assert!(pool.reserve_cached(CachedFamily::Context, 0xc000));
+        let killed = fw::RetainedFwObj::kunit_entry(CachedFamily::Context, 0, true);
         assert_eq!(killed.kunit_fence(), u64::MAX);
         pool.retain(killed);
         assert!(pool.take_ctx(u64::MAX).is_none());
@@ -228,13 +317,17 @@ mod tests {
     fn test_cached_ctx_excludes_descriptors() {
         let mut pool = fw::FwPoolInner::default();
         // A descriptor of exactly the context size still cannot be reused.
-        let cached = pool.reserve_cached(false, 0xc000);
+        let cached = pool.reserve_cached(CachedFamily::Descriptor, 0xc000);
         assert!(cached);
-        pool.stats.allocated(false, cached);
-        pool.retain(fw::RetainedFwObj::kunit_entry(false, 0, false));
-        let cached = pool.reserve_cached(false, fw::FW_CACHED_DESC_MAX_BYTES);
+        pool.stats.allocated(CachedFamily::Descriptor, cached);
+        pool.retain(fw::RetainedFwObj::kunit_entry(
+            CachedFamily::Descriptor,
+            0,
+            false,
+        ));
+        let cached = pool.reserve_cached(CachedFamily::Descriptor, fw::FW_CACHED_DESC_MAX_BYTES);
         assert!(!cached);
-        pool.stats.allocated(false, cached);
+        pool.stats.allocated(CachedFamily::Descriptor, cached);
         assert!(pool.take_ctx(u64::MAX).is_none());
         assert_eq!(pool.stats.desc_fresh, 1);
         assert_eq!(pool.stats.desc_uncached, 1);
@@ -14114,32 +14207,32 @@ mod tests {
         {
             let mut b = fw::FwCachedBudget::default();
             for _ in 0..fw::FW_CACHED_CTX_MAX {
-                assert!(b.can_reserve(true, 0xc000));
-                b.commit_reserve(true, 0xc000);
+                assert!(b.can_reserve(CachedFamily::Context, 0xc000));
+                b.commit_reserve(CachedFamily::Context, 0xc000);
             }
-            assert!(!b.can_reserve(true, 0xc000));
+            assert!(!b.can_reserve(CachedFamily::Context, 0xc000));
             /* Descriptor budget stays independent up to FW_CACHED_DESC_MAX_BYTES / MAX_OBJS. */
             let chunk = 512 * 1024;
             let mut desc_n = 0usize;
-            while b.can_reserve(false, chunk) {
-                b.commit_reserve(false, chunk);
+            while b.can_reserve(CachedFamily::Descriptor, chunk) {
+                b.commit_reserve(CachedFamily::Descriptor, chunk);
                 desc_n += 1;
             }
             assert!(desc_n > 0);
             assert!(b.desc_bytes <= fw::FW_CACHED_DESC_MAX_BYTES);
             assert!(b.total_objs <= fw::FW_CACHED_MAX_OBJS);
-            assert!(!b.can_reserve(false, chunk));
+            assert!(!b.can_reserve(CachedFamily::Descriptor, chunk));
             /* Rollback on pre-mapping failure returns the slot. */
-            b.rollback_reserve(false, chunk);
-            assert!(b.can_reserve(false, chunk));
+            b.rollback_reserve(CachedFamily::Descriptor, chunk);
+            assert!(b.can_reserve(CachedFamily::Descriptor, chunk));
             /* Late drop after release_cached() observes released=true and rejects new reserves. */
             b.mark_released();
             assert!(b.is_released());
-            assert!(!b.can_reserve(true, 0xc000));
-            assert!(!b.can_reserve(false, chunk));
+            assert!(!b.can_reserve(CachedFamily::Context, 0xc000));
+            assert!(!b.can_reserve(CachedFamily::Descriptor, chunk));
             b.reset();
             assert!(!b.is_released());
-            assert!(b.can_reserve(true, 0xc000));
+            assert!(b.can_reserve(CachedFamily::Context, 0xc000));
         }
 
         /* G17P compute MCache range encoding & KickEntry binding (stock g17/fw/kick.rs). */

@@ -1435,10 +1435,9 @@ pub(crate) struct FwObj {
     /// and no clean is needed or made (`clean_span`).
     wc: bool,
     /// At least one TTB1 page is mapped firmware-cached (`PTE_FW_CACHED_RW`): on drop while
-    /// firmware is running, retain the mapping and backing pages in `FwPool` until
-    /// `Firmware::shutdown()` stops the ASC so dirty ASC D-cache writebacks never hit freed pages.
-    fw_cached: bool,
-    fw_cached_is_ctx: bool,
+    /// firmware is running, retain the mapping and backing pages in `FwPool`.
+    /// Reuse follows the family's fence rules. Only ASC shutdown permits freeing.
+    cached: Option<CachedFamily>,
     reuse_fence: u64,
     poisoned: bool,
 }
@@ -1460,19 +1459,22 @@ impl FwObj {
             size: 0,
             pool: None,
             wc: false,
-            fw_cached: false,
-            fw_cached_is_ctx: false,
+            cached: None,
             reuse_fence: 0,
             poisoned: false,
         }
     }
 
-    fn take_retained(&mut self) -> RetainedFwObj {
+    pub(crate) fn cached_qrec(&self) -> bool {
+        self.cached == Some(CachedFamily::Qrec)
+    }
+
+    fn take_retained(&mut self, family: CachedFamily) -> RetainedFwObj {
         RetainedFwObj {
             handle: core::mem::replace(&mut self.handle, core::ptr::null_mut()),
             cpu: core::mem::replace(&mut self.cpu, core::ptr::null_mut()),
             pages: core::mem::take(&mut self.pages),
-            is_ctx: self.fw_cached_is_ctx,
+            family,
             reuse_fence: self.reuse_fence,
             poisoned: self.poisoned,
             order: 0,
@@ -1481,9 +1483,10 @@ impl FwObj {
         }
     }
 
-    pub(crate) fn set_ctx_return(&mut self, fence: u64, poisoned: bool) {
-        self.reuse_fence = if poisoned { u64::MAX } else { fence };
-        self.poisoned = poisoned;
+    pub(crate) fn set_cached_return(&mut self, fence: u64, poisoned: bool) {
+        // A displaced binding may already be poisoned by its original owner.
+        self.poisoned |= poisoned;
+        self.reuse_fence = if self.poisoned { u64::MAX } else { fence };
     }
 
     pub(crate) fn as_fw_buf(&self) -> FwBuf {
@@ -1550,8 +1553,7 @@ impl FwObj {
             size,
             pool: None,
             wc,
-            fw_cached: false,
-            fw_cached_is_ctx: false,
+            cached: None,
             reuse_fence: 0,
             poisoned: false,
         }
@@ -1566,8 +1568,17 @@ impl FwObj {
 
 /// Bounded firmware-cached object budgets (preventing unbounded retention on queue churn or
 /// repeated failed graph setups, matching stock `g17/object.rs` bounded cached pools):
-/// at most 64 WorkState contexts (3 MiB), 24 MiB of compute/render descriptors, and 192 total
+/// at most 64 WorkState contexts (3 MiB), 64 render queue objects (7 MiB),
+/// 24 MiB of compute/render descriptors, and 192 total
 /// firmware-cached objects; further allocations fall back transparently to uncached mappings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CachedFamily {
+    Context,
+    Descriptor,
+    Qrec,
+}
+
+pub(crate) const FW_CACHED_QREC_MAX: usize = 64;
 pub(crate) const FW_CACHED_CTX_MAX: usize = 64;
 pub(crate) const FW_CACHED_DESC_MAX_BYTES: usize = 24 * 1024 * 1024;
 pub(crate) const FW_CACHED_MAX_OBJS: usize = 192;
@@ -1576,40 +1587,42 @@ pub(crate) const FW_CACHED_MAX_OBJS: usize = 192;
 #[derive(Default)]
 pub(crate) struct FwCachedBudget {
     pub(crate) ctx_count: usize,
+    pub(crate) qrec_count: usize,
     pub(crate) desc_bytes: usize,
     pub(crate) total_objs: usize,
     pub(crate) released: bool,
 }
 
 impl FwCachedBudget {
-    pub(crate) fn can_reserve(&self, is_ctx: bool, size: usize) -> bool {
+    pub(crate) fn can_reserve(&self, family: CachedFamily, size: usize) -> bool {
         if self.released || self.total_objs >= FW_CACHED_MAX_OBJS {
             return false;
         }
-        if is_ctx {
-            self.ctx_count < FW_CACHED_CTX_MAX
-        } else {
-            self.desc_bytes
+        match family {
+            CachedFamily::Context => self.ctx_count < FW_CACHED_CTX_MAX,
+            CachedFamily::Qrec => self.qrec_count < FW_CACHED_QREC_MAX,
+            CachedFamily::Descriptor => self
+                .desc_bytes
                 .checked_add(size)
-                .is_some_and(|n| n <= FW_CACHED_DESC_MAX_BYTES)
+                .is_some_and(|n| n <= FW_CACHED_DESC_MAX_BYTES),
         }
     }
 
-    pub(crate) fn commit_reserve(&mut self, is_ctx: bool, size: usize) {
+    pub(crate) fn commit_reserve(&mut self, family: CachedFamily, size: usize) {
         self.total_objs += 1;
-        if is_ctx {
-            self.ctx_count += 1;
-        } else {
-            self.desc_bytes += size;
+        match family {
+            CachedFamily::Context => self.ctx_count += 1,
+            CachedFamily::Qrec => self.qrec_count += 1,
+            CachedFamily::Descriptor => self.desc_bytes += size,
         }
     }
 
-    pub(crate) fn rollback_reserve(&mut self, is_ctx: bool, size: usize) {
+    pub(crate) fn rollback_reserve(&mut self, family: CachedFamily, size: usize) {
         self.total_objs = self.total_objs.saturating_sub(1);
-        if is_ctx {
-            self.ctx_count = self.ctx_count.saturating_sub(1);
-        } else {
-            self.desc_bytes = self.desc_bytes.saturating_sub(size);
+        match family {
+            CachedFamily::Context => self.ctx_count = self.ctx_count.saturating_sub(1),
+            CachedFamily::Qrec => self.qrec_count = self.qrec_count.saturating_sub(1),
+            CachedFamily::Descriptor => self.desc_bytes = self.desc_bytes.saturating_sub(size),
         }
     }
 
@@ -1620,6 +1633,7 @@ impl FwCachedBudget {
 
     pub(crate) fn mark_released(&mut self) {
         self.ctx_count = 0;
+        self.qrec_count = 0;
         self.desc_bytes = 0;
         self.total_objs = 0;
         self.released = true;
@@ -1631,6 +1645,17 @@ impl FwCachedBudget {
 }
 
 const SKSM_CTX_SIZE: usize = 0xc000;
+pub(crate) const SKSM_RENDER_QUEUE_SIZE: usize = 0x1c000;
+const QREC_PREFIX: usize = 0x8000;
+const _: () = assert!(MAX_QIDS as usize * 0xc0 <= QREC_PREFIX);
+
+pub(crate) const fn render_queue_pte(spec: &ChipSpec, page: usize) -> u64 {
+    if !spec.is_m5_family() && !spec.is_classic() && page < QREC_PREFIX / PAGE_SIZE {
+        PTE_FW_CACHED_RW
+    } else {
+        PTE_FW_SHARED_RW
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FwCachedStats {
@@ -1643,15 +1668,21 @@ pub(crate) struct FwCachedStats {
     pub(crate) desc_uncached: u64,
     pub(crate) ctx_retained: usize,
     pub(crate) desc_retained: usize,
+    pub(crate) qrec_fresh: u64,
+    pub(crate) qrec_reused: u64,
+    pub(crate) qrec_uncached: u64,
+    pub(crate) qrec_retained: usize,
 }
 
 impl FwCachedStats {
-    pub(crate) fn allocated(&mut self, is_ctx: bool, cached: bool) {
-        match (is_ctx, cached) {
-            (true, true) => self.ctx_fresh += 1,
-            (true, false) => self.ctx_uncached += 1,
-            (false, true) => self.desc_fresh += 1,
-            (false, false) => self.desc_uncached += 1,
+    pub(crate) fn allocated(&mut self, family: CachedFamily, cached: bool) {
+        match (family, cached) {
+            (CachedFamily::Context, true) => self.ctx_fresh += 1,
+            (CachedFamily::Context, false) => self.ctx_uncached += 1,
+            (CachedFamily::Descriptor, true) => self.desc_fresh += 1,
+            (CachedFamily::Descriptor, false) => self.desc_uncached += 1,
+            (CachedFamily::Qrec, true) => self.qrec_fresh += 1,
+            (CachedFamily::Qrec, false) => self.qrec_uncached += 1,
         }
     }
 }
@@ -1659,7 +1690,7 @@ impl FwCachedStats {
 pub(crate) struct RetainedFwObj {
     cpu: *mut u8,
     pages: KVec<u64>,
-    is_ctx: bool,
+    family: CachedFamily,
     reuse_fence: u64,
     poisoned: bool,
     order: u64,
@@ -1671,11 +1702,15 @@ pub(crate) struct RetainedFwObj {
 #[cfg(CONFIG_KUNIT = "y")]
 impl RetainedFwObj {
     /// An entry for exercising selection without a DMA allocation.
-    pub(crate) fn kunit_entry(is_ctx: bool, fence: u64, poisoned: bool) -> Self {
-        let mut obj = FwObj::kunit_view(core::ptr::null_mut(), SKSM_CTX_SIZE, true);
-        obj.fw_cached_is_ctx = is_ctx;
-        obj.set_ctx_return(fence, poisoned);
-        obj.take_retained()
+    pub(crate) fn kunit_entry(family: CachedFamily, fence: u64, poisoned: bool) -> Self {
+        let size = if family == CachedFamily::Qrec {
+            SKSM_RENDER_QUEUE_SIZE
+        } else {
+            SKSM_CTX_SIZE
+        };
+        let mut obj = FwObj::kunit_view(core::ptr::null_mut(), size, true);
+        obj.set_cached_return(fence, poisoned);
+        obj.take_retained(family)
     }
 
     pub(crate) fn kunit_fence(&self) -> u64 {
@@ -1695,8 +1730,8 @@ impl Drop for FwObj {
                 pool.uat
                     .unmap_lower_fw_range(self.lower_va, self.size as u64);
             }
-            if self.fw_cached && !self.handle.is_null() {
-                pool.retain_cached(self.take_retained());
+            if let Some(family) = self.cached.filter(|_| !self.handle.is_null()) {
+                pool.retain_cached(self.take_retained(family));
                 return;
             }
             pool.recycle(self.gpu_va, self.size);
@@ -1720,8 +1755,8 @@ pub(crate) struct FwPoolInner {
 }
 
 impl FwPoolInner {
-    pub(crate) fn reserve_cached(&mut self, is_ctx: bool, size: usize) -> bool {
-        if !self.cached.can_reserve(is_ctx, size) {
+    pub(crate) fn reserve_cached(&mut self, family: CachedFamily, size: usize) -> bool {
+        if !self.cached.can_reserve(family, size) {
             return false;
         }
         let need = self.cached.total_objs + 1;
@@ -1731,18 +1766,20 @@ impl FwPoolInner {
                 return false;
             }
         }
-        self.cached.commit_reserve(is_ctx, size);
+        self.cached.commit_reserve(family, size);
         true
     }
 
     pub(crate) fn retain(&mut self, mut obj: RetainedFwObj) {
         self.returns += 1;
         obj.order = self.returns;
-        if obj.is_ctx {
-            self.stats.ctx_retained += 1;
-            self.stats.ctx_poisoned += u64::from(obj.poisoned);
-        } else {
-            self.stats.desc_retained += 1;
+        match obj.family {
+            CachedFamily::Context => {
+                self.stats.ctx_retained += 1;
+                self.stats.ctx_poisoned += u64::from(obj.poisoned);
+            }
+            CachedFamily::Descriptor => self.stats.desc_retained += 1,
+            CachedFamily::Qrec => self.stats.qrec_retained += 1,
         }
         // Each live or retained object owns a reservation, including across reuse.
         let _ = self.cached_retained.push_within_capacity(obj);
@@ -1755,7 +1792,7 @@ impl FwPoolInner {
         let mut pending = false;
         let mut oldest = None;
         for (pos, e) in self.cached_retained.iter().enumerate() {
-            if !e.is_ctx || e.poisoned || e.size != SKSM_CTX_SIZE {
+            if e.family != CachedFamily::Context || e.poisoned || e.size != SKSM_CTX_SIZE {
                 continue;
             }
             if e.reuse_fence > witnessed {
@@ -1773,6 +1810,26 @@ impl FwPoolInner {
         self.stats.ctx_reused += 1;
         Some(entry)
     }
+
+    pub(crate) fn take_qrec(&mut self, witnessed: u64, released: u64) -> Option<RetainedFwObj> {
+        if self.cached.is_released() {
+            return None;
+        }
+        // Firmware writes the records. Passing the fence alone cannot evict its dirty
+        // lines. Only a scheduler release posted strictly after that fence and consumed
+        // by firmware proves a D-cache flush (asahi/g17/object.rs, Retained::ready).
+        let pos = self.cached_retained.iter().position(|e| {
+            e.family == CachedFamily::Qrec
+                && e.size == SKSM_RENDER_QUEUE_SIZE
+                && !e.poisoned
+                && witnessed >= e.reuse_fence
+                && released > e.reuse_fence
+        })?;
+        let entry = self.cached_retained.remove(pos).ok()?;
+        self.stats.qrec_retained -= 1;
+        self.stats.qrec_reused += 1;
+        Some(entry)
+    }
 }
 
 struct CachedPoolView(Arc<FwPool>);
@@ -1788,7 +1845,11 @@ impl kernel::debugfs::Writer for CachedPoolView {
         writeln!(f, "ctx_retained={}", s.ctx_retained)?;
         writeln!(f, "desc_fresh={}", s.desc_fresh)?;
         writeln!(f, "desc_uncached={}", s.desc_uncached)?;
-        writeln!(f, "desc_retained={}", s.desc_retained)
+        writeln!(f, "desc_retained={}", s.desc_retained)?;
+        writeln!(f, "qrec_fresh={}", s.qrec_fresh)?;
+        writeln!(f, "qrec_reused={}", s.qrec_reused)?;
+        writeln!(f, "qrec_uncached={}", s.qrec_uncached)?;
+        writeln!(f, "qrec_retained={}", s.qrec_retained)
     }
 }
 
@@ -1851,13 +1912,12 @@ impl FwPool {
         }
     }
 
-    fn take_cached_ctx(self: &Arc<Self>, witnessed: u64) -> Option<FwObj> {
-        let e = self.inner.lock().take_ctx(witnessed)?;
-        // SAFETY: The context is now exclusively ours. Its WC mapping stayed live and
-        // firmware has passed its return fence. Clear all three pages outside the lock.
+    fn reuse(self: &Arc<Self>, e: RetainedFwObj) -> FwObj {
+        // SAFETY: The object is exclusively ours after its family's reuse checks.
+        // Its WC mapping stayed live. Clear every page outside the lock.
         unsafe { core::ptr::write_bytes(e.cpu, 0, e.size) };
         shim::dsb_sy();
-        Some(FwObj {
+        FwObj {
             handle: e.handle,
             cpu: e.cpu,
             pages: e.pages,
@@ -1866,11 +1926,10 @@ impl FwPool {
             size: e.size,
             pool: Some(self.clone()),
             wc: true,
-            fw_cached: true,
-            fw_cached_is_ctx: true,
+            cached: Some(e.family),
             reuse_fence: 0,
             poisoned: false,
-        })
+        }
     }
 
     fn retain_cached(&self, obj: RetainedFwObj) {
@@ -1903,6 +1962,7 @@ impl FwPool {
             g.cached.mark_released();
             g.stats.ctx_retained = 0;
             g.stats.desc_retained = 0;
+            g.stats.qrec_retained = 0;
             core::mem::take(&mut g.cached_retained)
         };
         if retained.is_empty() {
@@ -1930,16 +1990,16 @@ impl FwPool {
 
     /// Reserve both the bounded budget and one retention-vector slot BEFORE allocating or
     /// mapping a firmware-cached object, so drop-time retention can never OOM or lose a handle.
-    pub(crate) fn try_reserve_cached(&self, is_ctx: bool, req_size: usize) -> bool {
+    pub(crate) fn try_reserve_cached(&self, family: CachedFamily, req_size: usize) -> bool {
         let size = (req_size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        self.inner.lock().reserve_cached(is_ctx, size)
+        self.inner.lock().reserve_cached(family, size)
     }
 
     /// Roll back a reserved firmware-cached slot if allocation/mapping failed before returning an
     /// `FwObj` to the caller.
-    pub(crate) fn unreserve_cached(&self, is_ctx: bool, req_size: usize) {
+    pub(crate) fn unreserve_cached(&self, family: CachedFamily, req_size: usize) {
         let size = (req_size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        self.inner.lock().cached.rollback_reserve(is_ctx, size);
+        self.inner.lock().cached.rollback_reserve(family, size);
     }
 
     pub(crate) fn alloc_raw(
@@ -1963,7 +2023,7 @@ impl FwPool {
     pub(crate) fn alloc_raw_wc_with(
         self: &Arc<Self>,
         req_size: usize,
-        fw_cached: bool,
+        family: CachedFamily,
         sync: bool,
         attr_for: impl FnMut(usize) -> u64,
     ) -> Result<FwObj> {
@@ -1974,29 +2034,13 @@ impl FwPool {
         let (cpu, pages, handle) = shim::fw_alloc_wc(self.dev, size).ok_or(ENOMEM)?;
         let gpu_va = {
             let mut g = self.inner.lock();
-            if !fw_cached {
-                if let Some(pos) = g.free_list.iter().position(|&(_, sz)| sz == size) {
-                    g.free_list.swap_remove(pos).0
-                } else {
-                    let va = g.cursor_va;
-                    g.cursor_va = va + (size as u64) + (PAGE_SIZE as u64);
-                    va
-                }
-            } else {
-                let va = g.cursor_va;
-                g.cursor_va = va + (size as u64) + (PAGE_SIZE as u64);
-                va
-            }
+            let va = g.cursor_va;
+            g.cursor_va = va + (size as u64) + (PAGE_SIZE as u64);
+            va
         };
 
         let rel_va = gpu_va.wrapping_sub(self.spec.ttb1_base);
         if let Err(e) = self.uat.map_kernel_fw_pages_with(rel_va, &pages, attr_for) {
-            if !fw_cached {
-                let mut g = self.inner.lock();
-                if g.free_list.len() < 256 {
-                    let _ = g.free_list.push((gpu_va, size), GFP_KERNEL);
-                }
-            }
             shim::fw_free(handle);
             return Err(e);
         }
@@ -2012,8 +2056,7 @@ impl FwPool {
             size,
             pool: Some(self.clone()),
             wc: true,
-            fw_cached,
-            fw_cached_is_ctx: false,
+            cached: Some(family),
             reuse_fence: 0,
             poisoned: false,
         })
@@ -2069,8 +2112,7 @@ impl FwPool {
             size,
             pool: Some(self.clone()),
             wc,
-            fw_cached: false,
-            fw_cached_is_ctx: false,
+            cached: None,
             reuse_fence: 0,
             poisoned: false,
         })
@@ -2689,6 +2731,8 @@ struct SksmTxState {
     devctl_prod: u32,
     /// DevCtl records posted, the opening one included: `devctl_prod` without the wrap.
     devctl_posted: u64,
+    /// Absolute DevCtl sequence of the latest witnessed G17P scheduler release.
+    control_released: u64,
 }
 
 /// Snapshot a published record and advance the local cursor. Hand the slot back
@@ -3759,6 +3803,7 @@ impl Firmware {
                     work_rings: [core::ptr::null_mut(); 12],
                     devctl_prod: 1,
                     devctl_posted: 1,
+                    control_released: 0,
                 }),
                 qids <- new_spinlock_irq!(QidPool {
                     bitmap: [0; 2],
@@ -5939,6 +5984,16 @@ impl Firmware {
     /// overwritten (stock `Rings::publish_control`). Returns the producer after the record:
     /// firmware has consumed it once its consumer passed that.
     fn sksm_devctl_post(&self, asserts_power: bool, fill: impl FnOnce(&mut [u8])) -> Result<u32> {
+        self.sksm_devctl_post_seq(asserts_power, fill)
+            .map(|(next, _)| next)
+    }
+
+    /// Capture the absolute sequence under the producer lock, before another post can race us.
+    fn sksm_devctl_post_seq(
+        &self,
+        asserts_power: bool,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(u32, u64)> {
         if !self.is_healthy() {
             return Err(EIO);
         }
@@ -5976,7 +6031,7 @@ impl Firmware {
                 core::ptr::write_volatile(&raw mut (*ctrl_st).producer, next.to_le());
                 shim::clean_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
             }
-            next
+            (next, posted)
         };
         // SAFETY: `rtk` is live.
         to_result(unsafe {
@@ -6015,22 +6070,31 @@ impl Firmware {
     /// it got through the ring, which it consumes in order (stock `control_witnessed`,
     /// g17/channel.rs:25-55).
     pub(crate) fn sksm_control_witnessed(&self) -> u64 {
+        self.control_progress().0
+    }
+
+    /// Consumed DevCtl records and the last confirmed scheduler release, in the
+    /// same absolute sequence space and sampled under the producer lock.
+    fn control_progress(&self) -> (u64, u64) {
         let ctrl_st = {
             let store = self.init_store.lock();
             match store.as_ref() {
                 Some(owned) => owned.data.pri_ctrl_state,
-                None => return 0,
+                None => return (0, 0),
             }
         };
         if ctrl_st.is_null() {
-            return 0;
+            return (0, 0);
         }
         let tx = self.sksm_tx.lock();
         shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
         // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
         let cons =
             unsafe { u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer)) };
-        devctl_witnessed(tx.devctl_prod, cons, tx.devctl_posted)
+        (
+            devctl_witnessed(tx.devctl_prod, cons, tx.devctl_posted),
+            tx.control_released,
+        )
     }
 
     /// A QoS ID for a new SKSM context (`SksmQos::acquire_id`).
@@ -7463,26 +7527,53 @@ impl Firmware {
         if self.spec.is_m5_family() || self.spec.is_classic() {
             return self.alloc_fw_obj_wc_nosync(SKSM_CTX_SIZE, false);
         }
-        if let Some(page) = self.pool.take_cached_ctx(self.sksm_control_witnessed()) {
-            return Ok(page);
+        let witnessed = self.sksm_control_witnessed();
+        let entry = self.pool.inner.lock().take_ctx(witnessed);
+        if let Some(entry) = entry {
+            return Ok(self.pool.reuse(entry));
         }
-        if !self.pool.try_reserve_cached(true, SKSM_CTX_SIZE) {
-            self.pool.inner.lock().stats.allocated(true, false);
+        let family = CachedFamily::Context;
+        if !self.pool.try_reserve_cached(family, SKSM_CTX_SIZE) {
+            self.pool.inner.lock().stats.allocated(family, false);
             return self.alloc_fw_obj_wc_nosync(SKSM_CTX_SIZE, false);
         }
-        let mut page = self
+        let page = self
             .pool
-            .alloc_raw_wc_with(SKSM_CTX_SIZE, true, false, |pg| {
+            .alloc_raw_wc_with(SKSM_CTX_SIZE, family, false, |pg| {
                 if pg == 1 {
                     PTE_FW_CACHED_RW
                 } else {
                     PTE_FW_SHARED_RW
                 }
             })
-            .inspect_err(|_| self.pool.unreserve_cached(true, SKSM_CTX_SIZE))?;
-        page.fw_cached_is_ctx = true;
-        self.pool.inner.lock().stats.allocated(true, true);
+            .inspect_err(|_| self.pool.unreserve_cached(family, SKSM_CTX_SIZE))?;
+        self.pool.inner.lock().stats.allocated(family, true);
         Ok(page)
+    }
+
+    /// On G17P the host never rewrites the two published QueueRecord pages. Pointer blocks,
+    /// the list head and the item rings share the uncached tail.
+    pub(crate) fn alloc_render_queues_nosync(&self) -> Result<FwObj> {
+        let size = SKSM_RENDER_QUEUE_SIZE;
+        if render_queue_pte(self.spec, 0) == PTE_FW_SHARED_RW {
+            return self.alloc_fw_obj_wc_nosync(size, false);
+        }
+        let (witnessed, released) = self.control_progress();
+        let entry = self.pool.inner.lock().take_qrec(witnessed, released);
+        if let Some(entry) = entry {
+            return Ok(self.pool.reuse(entry));
+        }
+        let family = CachedFamily::Qrec;
+        if !self.pool.try_reserve_cached(family, size) {
+            self.pool.inner.lock().stats.allocated(family, false);
+            return self.alloc_fw_obj_wc_nosync(size, false);
+        }
+        let obj = self
+            .pool
+            .alloc_raw_wc_with(size, family, false, |pg| render_queue_pte(self.spec, pg))
+            .inspect_err(|_| self.pool.unreserve_cached(family, size))?;
+        self.pool.inner.lock().stats.allocated(family, true);
+        Ok(obj)
     }
 
     /// A WriteCombined firmware object mapped in TTB1 (firmware-cached when `fw_cached` is true
@@ -7498,17 +7589,18 @@ impl Firmware {
         if !fw_cached {
             return self.alloc_fw_obj_with_lower_wc_nosync(size, lower_gva);
         }
-        if !self.pool.try_reserve_cached(false, size) {
-            self.pool.inner.lock().stats.allocated(false, false);
+        let family = CachedFamily::Descriptor;
+        if !self.pool.try_reserve_cached(family, size) {
+            self.pool.inner.lock().stats.allocated(family, false);
             return self.alloc_fw_obj_with_lower_wc_nosync(size, lower_gva);
         }
         let mut obj = match self
             .pool
-            .alloc_raw_wc_with(size, true, false, |_| PTE_FW_CACHED_RW)
+            .alloc_raw_wc_with(size, family, false, |_| PTE_FW_CACHED_RW)
         {
             Ok(o) => o,
             Err(e) => {
-                self.pool.unreserve_cached(false, size);
+                self.pool.unreserve_cached(family, size);
                 return Err(e);
             }
         };
@@ -7518,13 +7610,13 @@ impl Firmware {
         {
             /* Not yet published (`sync_and_tlbi_fw` has not run), so firmware never observed
              * this TTB1 mapping: unmap/free immediately and return the reserved budget slot. */
-            obj.fw_cached = false;
+            obj.cached = None;
             drop(obj);
-            self.pool.unreserve_cached(false, size);
+            self.pool.unreserve_cached(family, size);
             return Err(e);
         }
         obj.lower_va = lower_gva;
-        self.pool.inner.lock().stats.allocated(false, true);
+        self.pool.inner.lock().stats.allocated(family, true);
         Ok(obj)
     }
 
@@ -7616,7 +7708,7 @@ impl Firmware {
             abi::DEVCTL_G17P_SCHED_RELEASE
         };
 
-        let Ok(next) = self.sksm_devctl_post(!is_m5, |r| {
+        let Ok((next, release_seq)) = self.sksm_devctl_post_seq(!is_m5, |r| {
             put_u32(r, 0x00, opcode);
             r[0x08..0x0c].copy_from_slice(&id);
             put_u64(r, 0x0c, sched_va);
@@ -7628,7 +7720,15 @@ impl Firmware {
             if !self.is_healthy() {
                 return false;
             }
-            if self.sksm_devctl_consumed(next) {
+            if is_m5 {
+                if self.sksm_devctl_consumed(next) {
+                    return true;
+                }
+            } else if self.sksm_control_witnessed() >= release_seq {
+                // Only this opcode flushes the ASC D-cache. A concurrent release may
+                // already have completed, so never move the watermark backwards.
+                let mut tx = self.sksm_tx.lock();
+                tx.control_released = tx.control_released.max(release_seq);
                 return true;
             }
             fsleep(Delta::from_micros(50));

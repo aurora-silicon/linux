@@ -2779,7 +2779,7 @@ impl SksmContext {
         /* Never the page of a killed context firmware still has for one of its QIDs: their
          * commands would retire unexecuted (`KilledSchedPages`, which keeps that page allocated). */
         if fw.is_killed_sched_page(page.gpu_va) {
-            page.set_ctx_return(0, true);
+            page.set_cached_return(0, true);
             return Err(EBUSY);
         }
         /* A kernel object: counted, never refused (`gem::Ledger`). */
@@ -2920,14 +2920,14 @@ impl Drop for SksmContext {
         let seen = self.qid_mask() != 0;
         let killed = self.killed();
         if killed || self.poisoned() {
-            self.page.set_ctx_return(0, true);
+            self.page.set_cached_return(0, true);
             if killed {
                 let page = core::mem::replace(&mut self.page, FwObj::empty());
                 self.fw.park_killed_sched_page(self.qid_mask(), page);
             }
         } else {
             let fence = self.mark.fence(|| self.fw.control_fence());
-            self.page.set_ctx_return(fence, false);
+            self.page.set_cached_return(fence, false);
         }
         self.fw.sksm_qos_release_id(self.qos_id, seen);
     }
@@ -4410,11 +4410,13 @@ impl Drop for SksmComputeGraph {
 /// PointerBlocks, the JobList and both item rings), both support (stamp) pages, the
 /// configuration and announcement records, the PB graph (the pair's PB descriptor names its page
 /// list), the metrics page the PB graph names, and the free-list control and state; both records
-/// also name the queue's context (`SksmContext`), which the graph holds while they name it. It stays
-/// allocated, at the same addresses and with its content, for the device's lifetime once
-/// created, and with it the pair's QIDs. Stock keeps a render ring's storage for the device's
-/// lifetime once an entry was written (`g17/kick.rs` `RenderRings`: "Written rings stay
-/// retired"), keeps a parked pair's installed addresses and last scheduler page
+/// also name the queue's context (`SksmContext`), which the graph holds while they name it.
+/// On G17P the records move with the binding: the old object stays pinned until the new
+/// configuration is consumed, then waits for a later scheduler release in the cache pool.
+/// The rest of the retained set and the pair's QIDs stay allocated for the device's lifetime.
+/// Stock keeps a render ring's storage for the device's lifetime once an entry was written
+/// (`g17/kick.rs` `RenderRings`: "Written rings stay retired"), keeps a parked pair's installed
+/// addresses and last scheduler page
 /// (`g17/queue/render/parked.rs` `ParkedPair`), and keeps a render pool's control and state
 /// objects when it gives its backing back (`g17/freelist.rs` `RenderPool::vacate`).
 ///
@@ -4452,13 +4454,17 @@ pub(crate) struct SksmRenderGraph {
     template: Option<KVBox<template::TemplateSlot>>,
     desc_gva: u64,
     queues: FwObj,
+    /// The object firmware last ran, until it consumes a kick using the replacement.
+    previous_queues: Option<FwObj>,
+    /// The pair's submission count at the last queue-object change. The count itself
+    /// stays with the physical pair so a rebind never repeats QueueConfig.install.
+    binding_start: u64,
     ta_qva: u64,
     fs_qva: u64,
     ta_support: FwObj,
     fs_support: FwObj,
     records: FwObj,
-    /// The context the TA and FS records name: its scheduler page and work storage
-    /// (`set_context`), and the one firmware may still have the pair bound to.
+    /// The context the TA and FS records name and the one still bound by firmware.
     pub(crate) ctx: ContextBinding<Arc<SksmContext>>,
     pb_graph: FwObj,
     pb_page_list_client: u64,
@@ -4529,9 +4535,9 @@ pub(crate) struct SksmRenderGraph {
     m5_install_end: Option<((u32, u32), u64, u64)>,
     /// Since when (ns) a command has waited for a record slot it reuses (`rec_consumed`).
     consume_since: Option<u64>,
-    /// The profile the TA and FS queue records hold (`set_policy`).
+    /// The profile the TA and FS queue records hold.
     policy: SksmPolicy,
-    /// The process the TA and FS queue records and QueueConfigs name (`set_owner`).
+    /// The process the TA and FS queue records and QueueConfigs name.
     owner_pid: u32,
     /// The outer work rings (one bit per priority class) the pair was published on; its first
     /// work slots on a ring are marked first (stock g17/queue/render.rs:1598-1610, 1802). On M5
@@ -5509,9 +5515,15 @@ impl SksmRenderGraph {
                 fw.return_sksm_render_graph(slot_id, Some(sr));
                 return Err(e);
             }
-            sr.set_policy(policy);
-            sr.set_owner(owner_pid);
-            sr.set_context(ctx);
+            if sr.is_m5 {
+                sr.set_policy(policy);
+                sr.set_owner(owner_pid);
+                sr.set_context(ctx);
+            } else if let Err(e) = sr.rebind_g17p_queues(policy, owner_pid, ctx) {
+                sr.unbind_vm(vm);
+                fw.return_sksm_render_graph(slot_id, Some(sr));
+                return Err(e);
+            }
             sr.set_cluster_affinity(affinity);
             render_stamp_slot.set_base(sr.stamp_base);
             fw.register_slot(
@@ -5546,9 +5558,66 @@ impl SksmRenderGraph {
         }
     }
 
-    /// Give the idle retained pair `policy`: both records' profile words, then QueueConfigs at
-    /// the new class, on its ring, and at its next kick a registration (G17P) or host-port
-    /// configuration (M5) at it (`registered`, stock g17/queue/render.rs:1686-1689).
+    fn queues_published(&self) -> bool {
+        self.submitted != self.binding_start
+    }
+
+    /// A G17P queue record is immutable from the moment it is registered, including
+    /// across idle checkouts and recovery. Firmware can retain dirty lines even on
+    /// a drained pair. Affinity belongs to the PB graph, never to these records.
+    fn rebind_g17p_queues(
+        &mut self,
+        policy: &SksmPolicy,
+        owner_pid: u32,
+        ctx: &Arc<SksmContext>,
+    ) -> Result {
+        let context_changed = !Arc::ptr_eq(self.ctx.current(), ctx);
+        if self.policy == *policy && self.owner_pid == owner_pid && !context_changed {
+            return Ok(());
+        }
+        let queues = self.fw.alloc_render_queues_nosync()?;
+        let [ta, fs] = Self::seed_queues(&queues, false, self.qids(), policy, owner_pid, ctx);
+        self.fw.sync_and_tlbi_fw();
+
+        // Recovery walks the registered pointer blocks without taking the queue lock.
+        // Switch both registrations before retiring either old address.
+        let gate = self.fw.enter_kick_gate()?;
+        let mut old = core::mem::replace(&mut self.queues, queues);
+        self.ta_qva = ta;
+        self.fs_qva = fs;
+        self.register_queues();
+        drop(gate);
+
+        if self.ctx.poisoned() {
+            old.set_cached_return(0, true);
+        }
+        if self.queues_published() {
+            // A checkout can be abandoned without a kick. Keep the last actual
+            // binding through any number of such checkouts, like ContextBinding.
+            self.previous_queues = Some(old);
+        } else {
+            self.retire_queues(old);
+        }
+        self.ta_item_prod = 0;
+        self.fs_item_prod = 0;
+        self.ta_rec_item_end.fill(None);
+        self.fs_rec_item_end.fill(None);
+        self.binding_start = self.submitted;
+        self.last_target_stamp = 0;
+        // The outer rings and KSM registration name the physical QIDs and kick
+        // rings, which did not move. Keep their history, as in stock Pair::bind_owner.
+        ctx.note_qid(self.ta_qid);
+        ctx.note_qid(self.fs_qid);
+        if context_changed {
+            drop(self.ctx.rebind(ctx.clone()));
+        }
+        self.policy = *policy;
+        self.owner_pid = owner_pid;
+        self.needs_reconfig = true;
+        Ok(())
+    }
+
+    /// HAL300 only: patch the idle pair's uncached records and reconfigure its host port.
     fn set_policy(&mut self, policy: &SksmPolicy) {
         if self.policy == *policy {
             return;
@@ -5611,6 +5680,61 @@ impl SksmRenderGraph {
         self.needs_reconfig = true;
     }
 
+    /// Seed only a fresh or exclusively reclaimed object. All queue-relative
+    /// addresses are derived here, before either QID can name this mapping.
+    fn seed_queues(
+        queues: &FwObj,
+        is_m5: bool,
+        qids: [u32; 2],
+        policy: &SksmPolicy,
+        owner_pid: u32,
+        ctx: &SksmContext,
+    ) -> [u64; 2] {
+        let base = queues.gpu_va;
+        let stride = if is_m5 { 0x80 } else { 0xc0 };
+        // SAFETY: alloc_render_queues_nosync supplies 0x1c000 zeroed WC bytes.
+        let qs = unsafe {
+            core::slice::from_raw_parts_mut(queues.cpu, crate::fw::SKSM_RENDER_QUEUE_SIZE)
+        };
+        put_u64(qs, 0xa008, base + 0xa000);
+        let mut vas = [0; 2];
+        for (stage, qid) in qids.into_iter().enumerate() {
+            let off = qid as usize * stride;
+            let pointers = 0x9000 + stage * 0x80;
+            let items = 0xc000 + stage * 0x4000;
+            cmd::encode_sksm_pointer_block(&mut qs[pointers..pointers + 0x80]);
+            cmd::encode_sksm_queue_record(
+                &mut qs[off..off + stride],
+                is_m5,
+                base + pointers as u64,
+                base + items as u64,
+                ctx.work_head_va(),
+                ctx.scheduler_va(),
+                policy,
+                owner_pid,
+            );
+            vas[stage] = base + off as u64;
+        }
+        queues.clean_all();
+        vas
+    }
+
+    fn register_queues(&self) {
+        let cpu = self.queues.cpu as usize;
+        self.fw
+            .register_sksm_queue(self.ta_qid, self.ta_qva, cpu + 0x9000);
+        self.fw
+            .register_sksm_queue(self.fs_qid, self.fs_qva, cpu + 0x9080);
+    }
+
+    fn retire_queues(&self, mut queues: FwObj) {
+        if queues.cached_qrec() {
+            let poisoned =
+                self.ctx.poisoned() || self.ctx.bound.as_ref().is_some_and(|c| c.poisoned());
+            queues.set_cached_return(self.fw.control_fence(), poisoned);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn create(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
@@ -5660,7 +5784,7 @@ impl SksmRenderGraph {
                 !is_m5,
             )?;
             let template = Some(template::TemplateSlot::new_for(is_m5)?);
-            let queues = fw.alloc_fw_obj_wc_nosync(0x1c000, false)?;
+            let queues = fw.alloc_render_queues_nosync()?;
             /* Support (stamp) pages, PB graph and free-list control and state: write-combined,
              * as stock maps them (g17/queue/render/memory.rs:205-210; g17/buffer.rs:931-936;
              * g17/freelist.rs:745-771). */
@@ -5728,61 +5852,12 @@ impl SksmRenderGraph {
                 None,
             );
 
-            /* Both records name the queue's context (`SksmContext`). */
-            let scheduler_va = ctx.scheduler_va();
-            let work_head_va = ctx.work_head_va();
             ctx.note_qid(ta_qid);
             ctx.note_qid(fs_qid);
-
-            /* TA & FS support pages (stamp at +0x300) and the queues object below are fresh from
-             * `fw_alloc`, which zeroes every page it allocates (`alloc_page(__GFP_ZERO)`) and
-             * never reuses memory: nothing to clear (`queues` is write-combined, 112 KiB). The
-             * support pages are cacheable; clean them as before so the firmware reads the zeroes
-             * from memory whatever the device's coherency. */
             ta_support.clean_all();
             fs_support.clean_all();
-
-            /* Unified queues object (0x1c000 B):
-             *   QueueRecord[qid] @ qid * (0x80 M5 / 0xc0 G17P)
-             *   TA PointerBlock @ +0x9000, FS PointerBlock @ +0x9080
-             *   JobListHead     @ +0xa000
-             *   TA item ring    @ +0xc000, FS item ring    @ +0x10000 */
-            let qrec_stride: usize = if is_m5 { 0x80 } else { 0xc0 };
-            /* Every QID's record ends below the TA PointerBlock, render QIDs above 64 included. */
-            const _: () = assert!(crate::chip::MAX_QIDS as usize * 0xc0 <= 0x9000);
-            let ta_qoff = (ta_qid as usize) * qrec_stride;
-            let fs_qoff = (fs_qid as usize) * qrec_stride;
-            let qbase = queues.gpu_va;
-            let ta_qva = qbase + ta_qoff as u64;
-            let fs_qva = qbase + fs_qoff as u64;
-            // SAFETY: `queues` is 0x1c000 bytes coherent DMA memory.
-            unsafe {
-                let qs = core::slice::from_raw_parts_mut(queues.cpu, 0x1c000);
-                cmd::encode_sksm_pointer_block(&mut qs[0x9000..0x9080]);
-                cmd::encode_sksm_pointer_block(&mut qs[0x9080..0x9100]);
-                put_u64(qs, 0xa008, qbase + 0xa000);
-                cmd::encode_sksm_queue_record(
-                    &mut qs[ta_qoff..ta_qoff + qrec_stride],
-                    is_m5,
-                    qbase + 0x9000,
-                    qbase + 0xc000,
-                    work_head_va,
-                    scheduler_va,
-                    policy,
-                    owner_pid,
-                );
-                cmd::encode_sksm_queue_record(
-                    &mut qs[fs_qoff..fs_qoff + qrec_stride],
-                    is_m5,
-                    qbase + 0x9080,
-                    qbase + 0x10000,
-                    work_head_va,
-                    scheduler_va,
-                    policy,
-                    owner_pid,
-                );
-            }
-            queues.clean_all();
+            let [ta_qva, fs_qva] =
+                Self::seed_queues(&queues, is_m5, [ta_qid, fs_qid], policy, owner_pid, ctx);
 
             let obj_pred = cmd::render_graph_object().ok_or(EOVERFLOW)?;
             /* The graph owns every backing object, and from here on both QIDs, before anything
@@ -5812,6 +5887,8 @@ impl SksmRenderGraph {
                 template,
                 desc_gva,
                 queues,
+                previous_queues: None,
+                binding_start: 0,
                 ta_qva,
                 fs_qva,
                 ta_support,
@@ -5913,8 +5990,7 @@ impl SksmRenderGraph {
             ta_qid,
             Some(sksm_render_watch(fs_qid)),
         );
-        fw.register_sksm_queue(ta_qid, g.ta_qva, (g.queues.cpu as usize) + 0x9000);
-        fw.register_sksm_queue(fs_qid, g.fs_qva, (g.queues.cpu as usize) + 0x9080);
+        g.register_queues();
         g.last_reset_gen = fw.reset_generation();
         Ok(g)
     }
@@ -6010,6 +6086,11 @@ impl SksmRenderGraph {
     /// Control.reset=1, renew `pb_token` and `fl_gen` so the next VM cleanly rebinds it, forget
     /// the records' item ends and configure it again.
     fn reset_for_pool(&mut self, fw: &Firmware) {
+        if self.queues_published() {
+            if let Some(old) = self.previous_queues.take() {
+                self.retire_queues(old);
+            }
+        }
         if self.is_m5 {
             if self.m5_tvb.is_some() {
                 self.install_idle_heap(None, 0);
@@ -6049,7 +6130,7 @@ impl SksmRenderGraph {
             }
             QuarantineExit::Keep => fw.quarantine_sksm_render_graph(slot_id, g),
             QuarantineExit::Recycle => {
-                if g.submitted > 0 && !g.ctx.release_freelist(g.fl_gen, g.fl_slot) {
+                if g.queues_published() && !g.ctx.release_freelist(g.fl_gen, g.fl_slot) {
                     g.held_until_stop = true;
                     fw.quarantine_sksm_render_graph(slot_id, g);
                     return;
@@ -6061,12 +6142,17 @@ impl SksmRenderGraph {
                 g.last_target_stamp = 0;
                 g.kill_cookie = 0;
                 drop(g.quarantine_claim.take());
-                /* As for compute: firmware bound the pair to the quarantined owner's context. */
-                drop(g.ctx.consumed());
+                // A canceled G17P checkout may still have the previous binding installed.
+                let rebound = g.previous_queues.is_none();
+                if rebound {
+                    drop(g.ctx.consumed());
+                }
                 let qids = g.qids();
                 fw.return_sksm_render_graph(slot_id, Some(g));
-                for qid in qids {
-                    fw.release_killed_sched_page(qid);
+                if rebound {
+                    for qid in qids {
+                        fw.release_killed_sched_page(qid);
+                    }
                 }
             }
         }
@@ -6098,7 +6184,7 @@ impl SksmRenderGraph {
     }
 
     fn is_drained(&self) -> bool {
-        if self.submitted == 0 {
+        if !self.queues_published() {
             return true;
         }
         if !self.items_consumed() {
@@ -6159,6 +6245,13 @@ impl Drop for SksmRenderGraph {
         self.unbind_pinned_vm();
         self.fw.unregister_sksm_queue(self.ta_qid);
         self.fw.unregister_sksm_queue(self.fs_qid);
+        if self.queues.cached_qrec() {
+            self.queues
+                .set_cached_return(self.fw.control_fence(), self.ctx.poisoned());
+        }
+        if let Some(old) = self.previous_queues.take() {
+            self.retire_queues(old);
+        }
         self.fw.unmap_lower_ranges(&self.lower_ranges());
         /* The objects then remove their own lower aliases, and `_qids` frees the QIDs last. */
     }
@@ -14059,7 +14152,7 @@ impl Queue {
             false,
         );
         if route == GraphRelease::Release {
-            if sr.submitted > 0 {
+            if sr.queues_published() {
                 /* As for compute: the context's scheduling state goes with the queue. */
                 sr.ctx.note_published();
                 let fl_ok = sr.ctx.release_freelist(sr.fl_gen, sr.fl_slot);
@@ -14219,7 +14312,7 @@ impl Queue {
                 let rends =
                     || Iterator::chain(rend_sib.iter().map(|s| &*s.graph), sksm_rend.as_deref());
                 self.release_context(
-                    comps().any(|g| g.submitted > 0) || rends().any(|g| g.submitted > 0),
+                    comps().any(|g| g.submitted > 0) || rends().any(|g| g.queues_published()),
                     failed,
                     || comps().all(|g| g.is_drained()) && rends().all(|g| g.is_drained()),
                     |fw| {
