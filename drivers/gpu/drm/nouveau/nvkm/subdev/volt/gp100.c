@@ -74,6 +74,7 @@ struct gp100_volt {
 	u32 sor_period;
 	u32 sor_duty;
 	bool sor_active;
+	bool mux_uncertain;
 	bool sor_uncertain;
 };
 
@@ -135,6 +136,43 @@ gp100_volt_read_sor_uv(struct gp100_volt *volt)
 	return (int)uv;
 }
 
+static bool
+gp100_volt_mux_matches(u32 gpio, u32 sel)
+{
+	u32 mask = GP100_GPIO_OUTPUT_CNTL_SEL_MASK |
+		   GP100_GPIO_OUTPUT_CNTL_OUT_EN | GP100_GPIO_OUTPUT_CNTL_INV;
+
+	return (gpio & mask) == (sel | GP100_GPIO_OUTPUT_CNTL_OUT_EN);
+}
+
+/*
+ * A GPIO write can take effect even if its readback fails. After such a
+ * switch or a failed handback, find the live source before using either
+ * PWM. A retained SOR can also have changed duty across suspend.
+ */
+static int
+gp100_volt_sync_mux_locked(struct gp100_volt *volt)
+{
+	struct nvkm_device *device = volt->base.subdev.device;
+	u32 gpio;
+
+	if (!volt->mux_uncertain)
+		return 0;
+
+	gpio = nvkm_rd32(device, GP100_GPIO_OUTPUT_CNTL(volt->gpio_line));
+	if (gp100_volt_mux_matches(gpio, GP100_GPIO_SEL_SOR_PWM(volt->sor_idx))) {
+		volt->sor_active = true;
+		volt->sor_uncertain = true;
+	} else if (gp100_volt_mux_matches(gpio, GP100_GPIO_SEL_VID_PWM)) {
+		volt->sor_active = false;
+	} else {
+		return -EIO;
+	}
+
+	volt->mux_uncertain = false;
+	return 0;
+}
+
 static int
 gp100_volt_get(struct nvkm_volt *base)
 {
@@ -142,10 +180,10 @@ gp100_volt_get(struct nvkm_volt *base)
 	int ret;
 
 	mutex_lock(&volt->lock);
-	if (volt->sor_active)
-		ret = gp100_volt_read_sor_uv(volt);
-	else
-		ret = gp100_volt_read_therm_uv(volt);
+	ret = gp100_volt_sync_mux_locked(volt);
+	if (!ret)
+		ret = volt->sor_active ? gp100_volt_read_sor_uv(volt) :
+					 gp100_volt_read_therm_uv(volt);
 	mutex_unlock(&volt->lock);
 
 	return ret;
@@ -409,8 +447,9 @@ gp100_volt_sor_restore_boot_locked(struct gp100_volt *volt, u32 max_uv)
 	u32 rb;
 	int ret;
 
-	if (!volt->sor_active)
-		return 0;
+	ret = gp100_volt_sync_mux_locked(volt);
+	if (ret || !volt->sor_active)
+		return ret;
 
 	ret = gp100_volt_sor_prepare_boot_locked(volt, max_uv);
 	if (ret)
@@ -423,8 +462,8 @@ gp100_volt_sor_restore_boot_locked(struct gp100_volt *volt, u32 max_uv)
 	rb = nvkm_rd32(device, GP100_GPIO_OUTPUT_CNTL(volt->gpio_line));
 	usleep_range(settle_us, settle_us + 500);
 
-	if ((rb & GP100_GPIO_OUTPUT_CNTL_SEL_MASK) !=
-	    (volt->boot_gpio_cntl & GP100_GPIO_OUTPUT_CNTL_SEL_MASK)) {
+	if (!gp100_volt_mux_matches(rb, GP100_GPIO_SEL_VID_PWM)) {
+		volt->mux_uncertain = true;
 		nvkm_error(subdev,
 			   "failed to restore GPIO%u VID PWM mux (0x%08x != 0x%08x)\n",
 			   volt->gpio_line, rb, volt->boot_gpio_cntl);
@@ -449,6 +488,10 @@ gp100_volt_set_sor_locked(struct gp100_volt *volt, u32 uv, u32 max_uv)
 	/* Hand cleanly back to native THERM_VID0_PWM when returning to boot idle. */
 	if (volt->boot_uv && uv <= volt->boot_uv)
 		return gp100_volt_sor_restore_boot_locked(volt, max_uv);
+
+	ret = gp100_volt_sync_mux_locked(volt);
+	if (ret)
+		return ret;
 
 	ret = gp100_volt_target_duty(volt, volt->sor_period, max_uv, uv, &target_duty);
 	if (ret)
@@ -490,17 +533,16 @@ gp100_volt_set_sor_locked(struct gp100_volt *volt, u32 uv, u32 max_uv)
 		nvkm_wr32(device, GP100_GPIO_OUTPUT_TRIGGER,
 			  GP100_GPIO_OUTPUT_TRIGGER_UPD);
 		rb = nvkm_rd32(device, GP100_GPIO_OUTPUT_CNTL(volt->gpio_line));
-		if ((rb & GP100_GPIO_OUTPUT_CNTL_SEL_MASK) !=
-		    GP100_GPIO_SEL_SOR_PWM(volt->sor_idx)) {
+		usleep_range(settle_us, settle_us + 500);
+		if (!gp100_volt_mux_matches(rb, GP100_GPIO_SEL_SOR_PWM(volt->sor_idx))) {
 			nvkm_error(subdev,
-				   "GPIO%u VID PWM mux switch rejected (0x%08x)\n",
+				   "GPIO%u VID PWM mux switch unverified (0x%08x)\n",
 				   volt->gpio_line, rb);
-			(void)gp100_sor_pwm_write(device, volt->sor_idx,
-						  0, 0, false);
+			/* The pin may already be using the staged duty. */
+			volt->mux_uncertain = true;
 			return -EIO;
 		}
 
-		usleep_range(settle_us, settle_us + 500);
 		volt->sor_active = true;
 		volt->sor_uncertain = false;
 		volt->sor_duty = start_duty;
@@ -805,13 +847,16 @@ gp100_volt_fini(struct nvkm_volt *base, bool suspend)
 	int ret = 0;
 
 	mutex_lock(&volt->lock);
-	if (volt->mode == GP100_VOLT_MODE_SOR_PWM && volt->sor_active) {
+	if (volt->mode == GP100_VOLT_MODE_SOR_PWM &&
+	    (volt->sor_active || volt->mux_uncertain)) {
 		if (READ_ONCE(base->keep_on_fini))
 			nvkm_warn(&base->subdev,
 				  "preserving SOR%u PWM Vcore on fini after clock restore failure\n",
 				  volt->sor_idx);
 		else
 			ret = gp100_volt_sor_restore_boot_locked(volt, base->max_uv);
+		if (volt->sor_active)
+			volt->mux_uncertain = true;
 	}
 	mutex_unlock(&volt->lock);
 

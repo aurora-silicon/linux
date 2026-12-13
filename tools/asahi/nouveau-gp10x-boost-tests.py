@@ -167,7 +167,8 @@ def mutate(code, name):
 
 
 SOR_MOCKS = r"""
-static u32 pwm_div, pwm_ctl;
+static u32 pwm_div, pwm_ctl, gpio_ctl, gpio_fault;
+#define clamp_t(type, v, lo, hi) clamp((type)(v), lo, hi)
 static bool reject_div, reject_duty, pending;
 #define BIT(i) (1U << (i))
 #define usleep_range(a, b) ((void)0)
@@ -176,6 +177,11 @@ static bool reject_div, reject_duty, pending;
 static void nvkm_wr32(struct nvkm_device *dev, u32 reg, u32 value)
 {
 	switch (reg) {
+	case GP100_GPIO_OUTPUT_CNTL(0):
+		gpio_ctl = value;
+		return;
+	case GP100_GPIO_OUTPUT_TRIGGER:
+		return;
 	case GP100_GPCPLL_CFG:
 		dev->pll_cfg = value;
 		return;
@@ -206,6 +212,8 @@ static void nvkm_wr32(struct nvkm_device *dev, u32 reg, u32 value)
 static u32 nvkm_rd32(struct nvkm_device *dev, u32 reg)
 {
 	switch (reg) {
+	case GP100_GPIO_OUTPUT_CNTL(0):
+		return gpio_fault ? gpio_fault : gpio_ctl;
 	case GP100_GPCPLL_CFG:
 		if (dev->pll_cfg & GP100_PLL_CFG_ENABLE) {
 			if (dev->therm && dev->therm->stall_on_lock)
@@ -304,14 +312,16 @@ struct nvkm_volt_func { u32 (*floor_uv)(struct nvkm_volt *, u32); };
 struct nvbios_volt_psv {
 	s32 base_uv, scale_uv;
 	u8 rel_vfe_idx;
+	u32 settle_us;
 };
 struct gp100_volt {
 	struct nvkm_volt base;
 	struct nvbios_volt_psv psv;
 	u32 mode, period, sor_period;
 	u32 boot_uv, sor_duty;
-	u8 sor_idx;
-	bool sor_uncertain;
+	u8 sor_idx, gpio_line;
+	u32 boot_gpio_cntl;
+	bool sor_active, mux_uncertain, sor_uncertain;
 	int native_uv, after_ramp_uv, ramp_error;
 	bool writable;
 };
@@ -618,6 +628,46 @@ static void test_pwm_limit(void)
 	assert(gp100_volt_live_limit(&v, planned, SPPLL0, &limit) == -EIO);
 	fake_rel_uv = 0;
 	assert(!gp100_volt_live_limit(&v, planned, 0, &limit) && !limit);
+}
+
+static void test_voltage_mux(void)
+{
+	struct nvkm_device dev = {};
+	struct gp100_volt v = {
+		.base = { .subdev.device = &dev, .min_uv = 700000 },
+		.psv = { .base_uv = 400000, .scale_uv = 600000 },
+		.boot_gpio_cntl = GP100_GPIO_OUTPUT_CNTL_OUT_EN | GP100_GPIO_SEL_VID_PWM,
+		.sor_period = 30, .boot_uv = 760000, .native_uv = 760000,
+	};
+	u32 sor = GP100_GPIO_OUTPUT_CNTL_OUT_EN | GP100_GPIO_SEL_SOR_PWM(0);
+	u32 faults[] = { ~0U, sor ^ GP100_GPIO_OUTPUT_CNTL_OUT_EN,
+			 sor | GP100_GPIO_OUTPUT_CNTL_INV, sor + 1 };
+
+	/* The GPIO write landed. Never shut off the live PWM on read failure. */
+	pwm_div = pwm_ctl = 0;
+	gpio_fault = ~0U;
+	assert(gp100_volt_set_sor_locked(&v, 900000, 950000) == -EIO);
+	assert(gpio_ctl == sor && pwm_div == 30 && v.mux_uncertain);
+	for (unsigned int i = 0; i < sizeof(faults) / sizeof(faults[0]); i++) {
+		gpio_fault = faults[i];
+		assert(gp100_volt_get(&v.base) == -EIO);
+		assert(gp100_volt_set_sor_locked(&v, 900000, 950000) == -EIO);
+		assert(gp100_volt_sor_restore_boot_locked(&v, 950000) == -EIO);
+		assert(pwm_div == 30 && gpio_ctl == sor && v.mux_uncertain);
+	}
+
+	gpio_fault = 0;
+	assert(gp100_volt_get(&v.base) == 760000 && v.sor_active);
+	assert(!v.mux_uncertain && !v.sor_uncertain);
+
+	/* The reverse write landed too, despite a stale SOR selection. */
+	gpio_fault = sor;
+	assert(gp100_volt_sor_restore_boot_locked(&v, 950000) == -EIO);
+	assert(gpio_ctl == v.boot_gpio_cntl && v.mux_uncertain);
+	gpio_fault = 0;
+	v.native_uv = 750000;
+	assert(gp100_volt_get(&v.base) == 750000 && !v.sor_active);
+	assert(!v.mux_uncertain);
 }
 
 static void test_native_pwm_return(void)
@@ -2117,6 +2167,7 @@ int main(void)
 	test_guard_live_curve();
 	test_guard_voltage_loss();
 	test_pwm_limit();
+	test_voltage_mux();
 	test_native_pwm_return();
 	test_sor_pwm_completion();
 	test_pwm_boundary();
@@ -2202,7 +2253,8 @@ def main():
     plans = source[source.index("enum gp100_clk_apply_mode {"):source.index("struct gp100_slave_clk {")]
     volt_c = clk_c.parent.parent / "volt/gp100.c"
     sor_defs = [line for line in volt_c.read_text().splitlines()
-                if line.startswith(("#define GP100_PDISP_SOR_PWM_", "#define GP100_SOR_PWM_POLL_US"))]
+                if line.startswith(("#define GP100_PDISP_SOR_PWM_", "#define GP100_SOR_PWM_POLL_US",
+                                    "#define GP100_GPIO_"))]
     funcs = "\n".join([
         extract_func(clk_c, "gp100_clk_lowest_opp_khz(u32 sppll0_khz)\n"),
         extract_func(clk_c, "gp100_clk_therm_hyst_c("),
@@ -2218,6 +2270,9 @@ def main():
         source[source.index("#define GP100_PLL_CFG_ENABLE"):source.index("#define GP100_TRIM_GPC_BCAST_PLM")],
         SOR_MOCKS,
         extract_func(volt_c, "gp100_volt_read_sor_uv("),
+        extract_func(volt_c, "gp100_volt_mux_matches("),
+        extract_func(volt_c, "gp100_volt_sync_mux_locked("),
+        extract_func(volt_c, "gp100_volt_get("),
         extract_func(volt_c, "gp100_sor_pwm_write("),
         next(line for line in (ROOT / "drivers/gpu/drm/nouveau/include/nvkm/subdev/bios/vfe.h")
              .read_text().splitlines() if line.startswith("#define NVBIOS_VFE_SEARCH_UV ")),
@@ -2229,6 +2284,8 @@ def main():
         extract_func(clk_c.parent.parent / "volt/base.c", "nvkm_volt_floor_uv("),
         extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_target_duty("),
         extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_sor_prepare_boot_locked("),
+        extract_func(volt_c, "gp100_volt_sor_restore_boot_locked("),
+        extract_func(volt_c, "gp100_volt_set_sor_locked("),
         extract_func(clk_c, "gp100_clk_refine_uv("),
         extract_func(clk_c.parent.parent / "bios/vfe.c", "nvbios_vfe_gpc_min_uv("),
         extract_func(clk_c, "gp100_clk_required_uv("),
