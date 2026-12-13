@@ -434,6 +434,25 @@ int main(void)
     assert(apple_clpc_gpu_get(&gpu_dev, &out) == 0);
     assert(out == NULL && links_added == 0 && links_deleted == 0 && clpc_pdev.dev.refcnt == 0);
 
+    /* 13. Unbound PMC provider whose device_link_add() returns NULL (e.g. between
+     * bus_add_device() and device_pm_add()) defers instead of failing with -ENOMEM,
+     * while a link failure against an already-bound provider still returns -ENOMEM. */
+    reset();
+    clpc_np.compats[0] = "apple,t6050-clpc";
+    clpc_pdev.dev.bound = false;
+    clpc_pdev.dev.drvdata = NULL;
+    fail_link_add = true;
+    assert(apple_clpc_gpu_get(&gpu_dev, &out) == -EPROBE_DEFER);
+    assert(out == NULL && links_added == 0 && clpc_pdev.dev.refcnt == 0);
+
+    reset();
+    clpc_np.compats[0] = "apple,t6050-clpc";
+    clpc_pdev.dev.bound = true;
+    clpc_pdev.dev.drvdata = &clpc_obj;
+    fail_link_add = true;
+    assert(apple_clpc_gpu_get(&gpu_dev, &out) == -ENOMEM);
+    assert(out == NULL && links_added == 0 && clpc_pdev.dev.refcnt == 0);
+
     puts("CLPC gpu_get: standalone optionality, managed link ownership, and PMC ordering passed");
     return 0;
 }

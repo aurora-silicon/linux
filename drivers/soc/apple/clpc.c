@@ -585,10 +585,21 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 		}
 		ret = 0;
 	}
-	link = device_link_add(dev, &provider->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
-	if (!link) {
-		put_device(&provider->dev);
-		return -ENOMEM;
+	/*
+	 * A freshly populated child provider can be visible on the platform bus
+	 * before device_pm_add() finishes; device_link_add() then returns NULL.
+	 * Defer while the provider is not yet bound rather than failing GPU
+	 * probe permanently with -ENOMEM.
+	 */
+	{
+		bool bound = device_is_bound(&provider->dev);
+
+		link = device_link_add(dev, &provider->dev,
+				       DL_FLAG_AUTOREMOVE_CONSUMER);
+		if (!link) {
+			put_device(&provider->dev);
+			return bound ? -ENOMEM : ret;
+		}
 	}
 	mutex_lock(&apple_clpc_clients_lock);
 	clpc = dev_get_drvdata(&provider->dev);
