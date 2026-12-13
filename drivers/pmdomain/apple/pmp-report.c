@@ -246,6 +246,31 @@ static void apple_pmp_agx_vote_stop_new(void);
 static LIST_HEAD(apple_pmp_reports);
 static DEFINE_MUTEX(apple_pmp_reports_lock);
 
+static struct apple_pmp_report *
+apple_pmp_report_find_locked(const struct device_node *np)
+{
+	struct apple_pmp_report *rep;
+
+	lockdep_assert_held(&apple_pmp_reports_lock);
+	list_for_each_entry(rep, &apple_pmp_reports, list)
+		if (rep->dev->of_node == np)
+			return rep;
+
+	return NULL;
+}
+
+static struct apple_pmp_report *
+apple_pmp_report_find_rcu(const struct device_node *np)
+{
+	struct apple_pmp_report *rep;
+
+	list_for_each_entry_rcu(rep, &apple_pmp_reports, list)
+		if (rep->dev->of_node == np)
+			return rep;
+
+	return NULL;
+}
+
 /* The report lock also protects ANE_SYS against a genpd owner appearing. */
 static int apple_pmp_ane_request(void *ctx, bool enable)
 {
@@ -291,13 +316,10 @@ int apple_pmp_report_ane_available(const struct device_node *np)
 	int ret = -EPROBE_DEFER;
 
 	mutex_lock(&apple_pmp_reports_lock);
-	list_for_each_entry(rep, &apple_pmp_reports, list) {
-		if (rep->dev->of_node != np)
-			continue;
+	rep = apple_pmp_report_find_locked(np);
+	if (rep)
 		ret = !rep->ane.dvfs ? -EOPNOTSUPP :
 		      (rep->ane_owner || rep->ane.reserved) ? -EBUSY : 0;
-		break;
-	}
 	mutex_unlock(&apple_pmp_reports_lock);
 	return ret;
 }
@@ -329,52 +351,51 @@ int apple_pmp_report_ane_perf(const struct device_node *np,
 		return -EINVAL;
 	*held = false;
 	mutex_lock(&apple_pmp_reports_lock);
-	list_for_each_entry(rep, &apple_pmp_reports, list) {
-		if (rep->dev->of_node != np)
-			continue;
-		if (!rep->ane.dvfs) {
-			ret = -EOPNOTSUPP;
-			break;
-		}
-		if (rep->ane_owner && rep->ane_owner != owner) {
-			ret = -EBUSY;
-			break;
-		}
-		if (level && !apple_pmp_report_running(rep)) {
-			ret = -EAGAIN;
-			break;
-		}
-		/* Claim before touching DVFS, and exclude genpd for the whole cycle. */
-		if (level && !rep->ane.reserved) {
-			unsigned long flags;
-			u64 req;
-
-			spin_lock_irqsave(&rep->lock, flags);
-			req = readq(rep->base + rep->offsets->tgt_read);
-			if ((rep->known | req) & BIT_ULL(PMP_ANE_ID)) {
-				spin_unlock_irqrestore(&rep->lock, flags);
-				ret = -EBUSY;
-				break;
-			}
-			rep->ane.reserved = true;
-			spin_unlock_irqrestore(&rep->lock, flags);
-		}
-		ret = apple_pmp_ane_set(&rep->ane, level, apple_pmp_ane_request, rep);
-		if (!rep->ane.level && !rep->ane.owned) {
-			unsigned long flags;
-
-			spin_lock_irqsave(&rep->lock, flags);
-			rep->ane.reserved = false;
-			spin_unlock_irqrestore(&rep->lock, flags);
-		}
-		/* Failed rollback retains ownership until a successful retry. */
-		if (rep->ane.level || rep->ane.owned)
-			rep->ane_owner = owner;
-		else
-			rep->ane_owner = NULL;
-		*held = rep->ane_owner == owner;
-		break;
+	rep = apple_pmp_report_find_locked(np);
+	if (!rep)
+		goto out;
+	if (!rep->ane.dvfs) {
+		ret = -EOPNOTSUPP;
+		goto out;
 	}
+	if (rep->ane_owner && rep->ane_owner != owner) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (level && !apple_pmp_report_running(rep)) {
+		ret = -EAGAIN;
+		goto out;
+	}
+	/* Claim before touching DVFS, and exclude genpd for the whole cycle. */
+	if (level && !rep->ane.reserved) {
+		unsigned long flags;
+		u64 req;
+
+		spin_lock_irqsave(&rep->lock, flags);
+		req = readq(rep->base + rep->offsets->tgt_read);
+		if ((rep->known | req) & BIT_ULL(PMP_ANE_ID)) {
+			spin_unlock_irqrestore(&rep->lock, flags);
+			ret = -EBUSY;
+			goto out;
+		}
+		rep->ane.reserved = true;
+		spin_unlock_irqrestore(&rep->lock, flags);
+	}
+	ret = apple_pmp_ane_set(&rep->ane, level, apple_pmp_ane_request, rep);
+	if (!rep->ane.level && !rep->ane.owned) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&rep->lock, flags);
+		rep->ane.reserved = false;
+		spin_unlock_irqrestore(&rep->lock, flags);
+	}
+	/* Failed rollback retains ownership until a successful retry. */
+	if (rep->ane.level || rep->ane.owned)
+		rep->ane_owner = owner;
+	else
+		rep->ane_owner = NULL;
+	*held = rep->ane_owner == owner;
+out:
 	mutex_unlock(&apple_pmp_reports_lock);
 	return ret;
 }
@@ -415,10 +436,8 @@ int apple_pmp_report_fast_die_effort(const struct device_node *np,
 	int ret = -EPROBE_DEFER;
 
 	rcu_read_lock();
-	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
-		if (rep->dev->of_node != np)
-			continue;
-
+	rep = apple_pmp_report_find_rcu(np);
+	if (rep) {
 		offs = rep->offsets;
 		if (!offs->fast_die) {
 			ret = -EOPNOTSUPP;
@@ -431,7 +450,6 @@ int apple_pmp_report_fast_die_effort(const struct device_node *np,
 				  (lane * BITS_PER_BYTE);
 			ret = 0;
 		}
-		break;
 	}
 	rcu_read_unlock();
 
@@ -799,17 +817,15 @@ static struct device_node *apple_pmp_report_t6030_entry(struct device_node *repo
 	return entry;
 }
 
-/* The existing display domain seeds DISP; require its READY and ACK before AGX. */
-static int apple_pmp_report_wait_t6030_14(struct device *supplier, unsigned int timeout_ms)
+/* The unique legacy 14.x report linked to @supplier and its DISP request (reg 7). */
+static int apple_pmp_report_wait_disp_14(struct device *supplier,
+					 const char *report_compat,
+					 unsigned int timeout_ms)
 {
 	struct device_node *np, *report = NULL, *pmp, *entry;
 	int ret;
 
-	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) ||
-	    !of_machine_is_compatible("apple,t6030") ||
-	    !of_device_is_compatible(supplier->of_node, "apple,t6030-pmp-v2"))
-		return -ENODEV;
-	for_each_compatible_node(np, NULL, "apple,t6030-pmp-v2-report") {
+	for_each_compatible_node(np, NULL, report_compat) {
 		if (report) {
 			of_node_put(np);
 			of_node_put(report);
@@ -832,6 +848,18 @@ static int apple_pmp_report_wait_t6030_14(struct device *supplier, unsigned int 
 	return ret;
 }
 
+/* The existing display domain seeds DISP; require its READY and ACK before AGX. */
+static int apple_pmp_report_wait_t6030_14(struct device *supplier, unsigned int timeout_ms)
+{
+	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) ||
+	    !of_machine_is_compatible("apple,t6030") ||
+	    !of_device_is_compatible(supplier->of_node, "apple,t6030-pmp-v2"))
+		return -ENODEV;
+
+	return apple_pmp_report_wait_disp_14(supplier, "apple,t6030-pmp-v2-report",
+					     timeout_ms);
+}
+
 /*
  * A T8122 PMP (apple,t8122-pmp-v2, chosen by the dispatch below) behind the GPU
  * on its 14.8.3 firmware, for the M3 runtime (APPLE_T8122_GPU_PMP_LINK): the
@@ -841,32 +869,11 @@ static int apple_pmp_report_wait_t6030_14(struct device *supplier, unsigned int 
  */
 static int apple_pmp_report_wait_t8122_14(struct device *supplier, unsigned int timeout_ms)
 {
-	struct device_node *np, *report = NULL, *pmp, *entry;
-	int ret;
-
 	if (!IS_ENABLED(CONFIG_APPLE_T8122_GPU_PMP_LINK))
 		return -ENODEV;
-	for_each_compatible_node(np, NULL, "apple,t8122-pmp-v2-report") {
-		if (report) {
-			of_node_put(np);
-			of_node_put(report);
-			return -ENODEV;
-		}
-		report = of_node_get(np);
-	}
-	if (!report || !of_device_is_available(report) ||
-	    of_property_count_u32_elems(report, "apple,pmp") != 1) {
-		of_node_put(report);
-		return -ENODEV;
-	}
-	pmp = of_parse_phandle(report, "apple,pmp", 0);
-	entry = apple_pmp_report_t6030_entry(report);
-	ret = pmp == supplier->of_node && entry ?
-		apple_pmp_report_wait_ready(entry, msecs_to_jiffies(timeout_ms)) : -ENODEV;
-	of_node_put(entry);
-	of_node_put(pmp);
-	of_node_put(report);
-	return ret;
+
+	return apple_pmp_report_wait_disp_14(supplier, "apple,t8122-pmp-v2-report",
+					     timeout_ms);
 }
 
 /* The native 25G83 PMP starts through its supplier topology, after requests
@@ -3772,14 +3779,12 @@ int apple_pmp_report_set_request(const struct device_node *report_np, unsigned i
 	if (id > 63)
 		return -EINVAL;
 	rcu_read_lock();
-	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
-		if (rep->dev->of_node == report_np) {
-			if (id == APPLE_PMP_T6001_AGX_ID && rep->offsets == &apple_pmp_offsets_t600x)
-				ret = -EBUSY;	/* the AGX vote owns this bit */
-			else
-				ret = apple_pmp_report_set_state(rep, id, enable, no_ack);
-			break;
-		}
+	rep = apple_pmp_report_find_rcu(report_np);
+	if (rep) {
+		if (id == APPLE_PMP_T6001_AGX_ID && rep->offsets == &apple_pmp_offsets_t600x)
+			ret = -EBUSY;	/* the AGX vote owns this bit */
+		else
+			ret = apple_pmp_report_set_state(rep, id, enable, no_ack);
 	}
 	rcu_read_unlock();
 	return ret;
@@ -3796,16 +3801,14 @@ static int apple_pmp_report_entry_set_state(struct generic_pm_domain *genpd, boo
 		return ret;
 
 	rcu_read_lock();
-	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
-		if (rep->dev->of_node != ent->report_node)
-			continue;
+	rep = apple_pmp_report_find_rcu(ent->report_node);
+	if (rep) {
 		/* The device request is admitted first and the level dropped first. */
 		if (ent->dvfs_on && !enable)
 			apple_pmp_report_entry_dvfs(rep, ent, false);
 		ret = apple_pmp_report_set_state(rep, ent->id, enable, ent->no_ack);
 		if (ent->dvfs_on && enable && !ret)
 			apple_pmp_report_entry_dvfs(rep, ent, true);
-		break;
 	}
 	rcu_read_unlock();
 	return ret;
@@ -3815,18 +3818,13 @@ static struct apple_pmp_report *apple_pmp_report_of_entry(const struct device_no
 							  u32 *id)
 {
 	struct device_node *report, *pmp;
-	struct apple_pmp_report *rep, *found = NULL;
+	struct apple_pmp_report *found;
 	bool record;
 
 	report = of_get_parent(entry);
 	if (!report)
 		return NULL;
-	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
-		if (rep->dev->of_node == report) {
-			found = rep;
-			break;
-		}
-	}
+	found = apple_pmp_report_find_rcu(report);
 	of_node_put(report);
 	if (!found)
 		return NULL;
@@ -3997,16 +3995,14 @@ static int apple_pmp_report_entry_sleep(struct apple_pmp_report_entry *ent, bool
 	int ret = -ENODEV;
 
 	rcu_read_lock();
-	list_for_each_entry_rcu(rep, &apple_pmp_reports, list) {
-		if (rep->dev->of_node != ent->report_node)
-			continue;
+	rep = apple_pmp_report_find_rcu(ent->report_node);
+	if (rep) {
 		if (release && (!apple_sleep_pmp_sram_ok() ||
 				!(readq(rep->base + rep->offsets->status) & PMP_REPORT_READY) ||
 				!(readq(rep->base + rep->offsets->actual) & BIT_ULL(ent->id))))
 			ret = -EALREADY;
 		else
 			ret = apple_pmp_report_set_state(rep, ent->id, !release, ent->no_ack);
-		break;
 	}
 	rcu_read_unlock();
 	return ret;
@@ -4326,19 +4322,34 @@ MODULE_DEVICE_TABLE(of, apple_pmp_report_entry_of_match);
 
 static int __init apple_pmp_report_init(void)
 {
-	register_pm_notifier(&apple_pmp_agx_pm_nb);
+	int ret;
+
+	ret = register_pm_notifier(&apple_pmp_agx_pm_nb);
+	if (ret)
+		return ret;
 	apple_pmp_report_debugfs = debugfs_create_dir("apple-pmp-report", NULL);
-	platform_driver_register(&apple_pmp_report_entry_driver);
-	platform_driver_register(&apple_pmp_report_driver);
+	ret = platform_driver_register(&apple_pmp_report_entry_driver);
+	if (ret)
+		goto err_entry;
+	ret = platform_driver_register(&apple_pmp_report_driver);
+	if (ret)
+		goto err_report;
 	return 0;
+
+err_report:
+	platform_driver_unregister(&apple_pmp_report_entry_driver);
+err_entry:
+	debugfs_remove_recursive(apple_pmp_report_debugfs);
+	unregister_pm_notifier(&apple_pmp_agx_pm_nb);
+	return ret;
 }
 
 static void __exit apple_pmp_report_exit(void)
 {
-	unregister_pm_notifier(&apple_pmp_agx_pm_nb);
-	debugfs_remove_recursive(apple_pmp_report_debugfs);
-	platform_driver_unregister(&apple_pmp_report_entry_driver);
 	platform_driver_unregister(&apple_pmp_report_driver);
+	platform_driver_unregister(&apple_pmp_report_entry_driver);
+	debugfs_remove_recursive(apple_pmp_report_debugfs);
+	unregister_pm_notifier(&apple_pmp_agx_pm_nb);
 }
 
 module_init(apple_pmp_report_init);

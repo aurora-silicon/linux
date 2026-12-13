@@ -89,6 +89,11 @@ def main():
     entry_type = re.search(r'struct apple_pmp_report_entry \{.*?\n\};', source, re.S)[0]
     if 'static bool apple_pmp_report_running(' in source:
         names.insert(0, 'static bool apple_pmp_report_running(')
+    if 'static struct apple_pmp_report *\napple_pmp_report_find_rcu(' in source:
+        names.insert(0, 'static struct apple_pmp_report *\napple_pmp_report_find_rcu(')
+    if 'static int apple_pmp_report_wait_disp_14(' in source:
+        names.insert(names.index('static int apple_pmp_report_wait_t6030_14('),
+                     'static int apple_pmp_report_wait_disp_14(')
     # Deferred-request acknowledgement (T8112), where the source has it.
     if 'static int apple_pmp_report_defer_ready(' in source:
         names.insert(names.index('int apple_pmp_report_wait_ready('), 'static int apple_pmp_report_defer_ready(')
