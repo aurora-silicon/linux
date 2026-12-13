@@ -327,6 +327,7 @@ struct gp100_clk {
 	u32 pin_up_max_uv;
 	ktime_t pin_up_tick;
 	bool pin_up_failed;
+	u32 boot_drop_from_uv;
 	bool gpc_writable, boot_saved, reclocked, gpcpll_valid;
 	struct { struct { u32 max_freq; } vco1; } gpcpll;
 };
@@ -998,6 +999,70 @@ static void test_voltage_limit_change(void)
 		assert(!gp100_clk_set_gpc_khz(&c.base, SPPLL0, &actual));
 		assert(c.cur_khz == actual && actual == cases[i].expected_khz);
 		assert(v.writes == cases[i].writes && v.uv == cases[i].expected_uv);
+	}
+}
+
+static void test_late_boot_drop(void)
+{
+	enum {
+		PIN, UNPIN, ROUNDED, TIMEOUT_AGAIN, REJECTED, NO_PROGRESS,
+		READ_ONLY, AT_BOOT, HIGH_FLOOR, CASES
+	};
+
+	for (int i = 0; i < CASES; i++) {
+		struct gp100_clk c = mk();
+		struct nvkm_therm t = { .temp = 54 };
+		struct nvkm_volt v = {
+			.uv = 1000000, .min_uv = 700000,
+			.drop_error = -ETIMEDOUT, .drop_count = 1, .drop_limit = 1000000,
+		};
+		struct nvkm_bios b = { .ceiling = HWMAX, .threshold_uv = 750000 };
+		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+		u32 rate = i == UNPIN ? 1215000 : 1080000;
+		bool finish = i == PIN || i == UNPIN || i == ROUNDED;
+		int writes = finish || i == TIMEOUT_AGAIN ? 2 : 1;
+
+		c.base.subdev.device = &dev;
+		c.gpc_writable = c.boot_saved = c.reclocked = c.pinned = true;
+		c.cur_src = GP100_SRC_GPCPLL;
+		c.boot_gpc_khz = 1215000;
+		c.boot_uv = 750000;
+		/* A request just above this divider rounds back down to it. */
+		c.staged_req_khz = rate + (i == ROUNDED);
+		c.staged_valid = true;
+		if (i == REJECTED)
+			v.drop_error = -EIO;
+		assert(!gp100_clk_prog(&c.base));
+		assert(v.writes == 1 && c.cur_khz == rate);
+
+		/* An unpinned boot clock normally bypasses the guard. */
+		if (i == UNPIN)
+			c.pinned = false;
+		if (i != NO_PROGRESS)
+			v.uv = 970000;
+		if (i == READ_ONLY)
+			v.read_only = true;
+		if (i == TIMEOUT_AGAIN)
+			v.drop_count = 1;
+		if (i == AT_BOOT)
+			v.uv = c.boot_uv;
+		if (i == HIGH_FLOOR)
+			v.min_uv = 800000;
+
+		gp100_clk_enforce_guard(&c.base);
+		assert(v.writes == writes);
+		assert(c.cur_khz == rate && !c.pll_writes);
+		if (finish)
+			assert(v.uv == c.boot_uv);
+
+		/* A second timeout must not arm a periodic write. */
+		v.max_uv = 1000000;
+		v.read_only = false;
+		v.min_uv = 700000;
+		if (i == TIMEOUT_AGAIN)
+			v.uv = 955000;
+		gp100_clk_enforce_guard(&c.base);
+		assert(v.writes == writes);
 	}
 }
 
@@ -1940,6 +2005,7 @@ int main(void)
 	test_retained_voltage();
 	test_second_drop_refusal();
 	test_voltage_limit_change();
+	test_late_boot_drop();
 	test_empty_voltage_range();
 	test_same_pll_voltage_limit();
 	test_guard_live_curve();

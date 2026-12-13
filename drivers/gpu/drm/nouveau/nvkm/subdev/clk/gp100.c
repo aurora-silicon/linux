@@ -233,6 +233,8 @@ struct gp100_clk {
 	u32 pin_up_max_uv;
 	ktime_t pin_up_tick;
 	bool pin_up_failed;
+	/* Starting voltage of a timed-out drop to native PWM. */
+	u32 boot_drop_from_uv;
 
 	/* Staged request validated by calc() and re-planned under lock in prog(). */
 	bool staged_valid;
@@ -2156,6 +2158,8 @@ gp100_clk_apply_plan_locked(struct gp100_clk *clk,
 	if (mode == GP100_APPLY_AUTO && gp100_clk_is_pinned(&clk->base))
 		return -EBUSY;
 
+	/* A new plan supersedes any unfinished voltage drop. */
+	clk->boot_drop_from_uv = 0;
 apply:
 	if (device->volt)
 		cur_uv = nvkm_volt_get(device->volt);
@@ -2381,6 +2385,8 @@ lower_volt:
 		}
 
 		ret = gp100_volt_drop_uv(device->volt, plan->req_uv, clk->cur_khz);
+		if (ret == -ETIMEDOUT && plan->req_uv == clk->boot_uv)
+			clk->boot_drop_from_uv = cur_uv;
 		if (ret == -ERANGE)
 			goto replan;
 	}
@@ -2454,6 +2460,7 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 	u32 cur_khz, ceiling_khz = 0, hw_cap_khz, max_uv = 0;
 	int temp = 50, cur_uv = -ENODEV;
 	bool force_stepdown, need_stepdown;
+	u32 drop_from_uv;
 
 	mutex_lock(&clk->lock);
 
@@ -2470,7 +2477,9 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 		gp100_clk_update_therm_cap_locked(clk, temp);
 	}
 
-	if (!clk->reclocked && !gp100_clk_is_pinned(base))
+	drop_from_uv = clk->boot_drop_from_uv;
+	clk->boot_drop_from_uv = 0;
+	if (!drop_from_uv && !clk->reclocked && !gp100_clk_is_pinned(base))
 		goto out_unlock;
 
 	cur_khz = clk->cur_khz;
@@ -2567,7 +2576,24 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 			 */
 			if (ret || plan.safe_stepdown || changed || plan.khz < plan_khz)
 				clk->pin_up_failed = true;
+
+			/* Only a pin rounded to the same rate may finish the old drop. */
+			if (clk->pin_up_failed || plan.khz != cur_khz)
+				goto out_unlock;
 		}
+	}
+
+	if (drop_from_uv && !need_stepdown && cur_uv > 0 && (u32)cur_uv < drop_from_uv &&
+	    (u32)cur_uv > clk->boot_uv && nvkm_volt_can_set(device->volt) &&
+	    clk->boot_uv >= device->volt->min_uv &&
+	    gp100_clk_slaves_synced(clk, cur_khz)) {
+		/*
+		 * A late PWM step can leave a steady pin above boot voltage
+		 * indefinitely. Only resume a drop that made progress. The
+		 * setter rechecks the running clock and native PWM. Consume
+		 * the timeout once, even if this attempt also times out.
+		 */
+		(void)gp100_volt_drop_uv(device->volt, clk->boot_uv, cur_khz);
 	}
 
 out_unlock:
@@ -2890,6 +2916,7 @@ gp100_clk_fini(struct nvkm_clk *base)
 
 	gp100_clk_stop_polling(base);
 	mutex_lock(&clk->lock);
+	clk->boot_drop_from_uv = 0;
 	clk->boost_accum_ms = 0;
 	clk->pwr_sustained_capped = false;
 	clk->pwr_cap_khz = clk->hw_max_khz;
