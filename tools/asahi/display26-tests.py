@@ -100,7 +100,8 @@ int main(void) {
               'struct dev_pm_ops { int (*suspend_late)(struct device *); int (*resume_early)(struct device *); };\n'
               '#define LATE_SYSTEM_SLEEP_PM_OPS(s, r) .suspend_late = (s), .resume_early = (r),\n')
         write(tmp, 'linux/suspend.h', '#include <stdbool.h>\n'
-              'static inline bool pm_suspend_via_firmware(void) { return false; }\n'
+              'static bool stub_pm_suspend_via_firmware;\n'
+              'static inline bool pm_suspend_via_firmware(void) { return stub_pm_suspend_via_firmware; }\n'
               'static inline bool pm_resume_via_firmware(void) { return false; }\n'
               'static inline bool pm_hibernate_restored_cold(void) { return false; }\n'
               '#define PM_HIBERNATION_PREPARE 1\n#define PM_POST_HIBERNATION 2\n#define PM_POST_RESTORE 6\n')
@@ -114,7 +115,7 @@ int main(void) {
         write(tmp, 'linux/of_platform.h', '#pragma once\n#include <linux/platform_device.h>\n'
               'static struct platform_device dart_pdev;\n'
               'static bool stub_dart_present;\n'
-              'static int stub_dart_restore_ret, stub_restore_calls, stub_fail_restore_calls, stub_fail_restore_errno;\n'
+              'static int stub_dart_restore_ret, stub_restore_ret, stub_restore_calls, stub_fail_restore_calls, stub_fail_restore_errno;\n'
               'static inline struct platform_device *of_find_device_by_node(struct device_node *n) { return stub_dart_present ? &dart_pdev : NULL; }\n')
         # The bridge's sleep-commit stop: MMIO, RTKit and the sleep driver, reached only in a suspend.
         write(tmp, 'linux/io.h', '#include "mock.h"\n'
@@ -144,7 +145,6 @@ int main(void) {
 #include <stdbool.h>
 #include <stddef.h>
 #include <pthread.h>
-#include <unistd.h>
 #define dev_err(...) ((void)0)
 #define dev_warn(...) ((void)0)
 #define dev_dbg(...) ((void)0)
@@ -174,7 +174,16 @@ static void leave(struct mutex_guard *g){pthread_mutex_unlock(&g->m->lock);}
 static struct device_node *phandle; static bool link_fail; static unsigned link_adds;
 static struct device_node *of_parse_phandle(struct device_node*n,const char*k,int index){return phandle;}
 static void of_node_put(struct device_node*n){}
-static void device_lock(struct device*d){pthread_mutex_lock(&d->mtx);d->locked=true;}
+static pthread_mutex_t sync_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sync_cv = PTHREAD_COND_INITIALIZER;
+static bool notify_lock_wait, worker_at_lock;
+static void device_lock(struct device*d){
+ pthread_mutex_lock(&sync_mtx);
+ if (notify_lock_wait) { worker_at_lock = true; pthread_cond_signal(&sync_cv); }
+ pthread_mutex_unlock(&sync_mtx);
+ pthread_mutex_lock(&d->mtx);
+ d->locked=true;
+}
 static void device_unlock(struct device*d){assert(d->locked);d->locked=false;pthread_mutex_unlock(&d->mtx);}
 static bool device_is_bound(struct device*d){assert(d->locked);return d->bound;}
 static struct device *get_device(struct device*d){d->refs++;return d;}
@@ -203,7 +212,7 @@ void apple_pmp_report_wake(struct device*d,bool real){assert(!"no system sleep h
 int apple_pmp_sleep(const void*data){assert(!"no system sleep here");return -EIO;}
 int apple_pmp_sleep_prepare(const void*data,struct apple_pmp_commit_stop*stop){assert(!"no system sleep here");return -EIO;}
 int apple_pmp_wake(const void*data){assert(!"no system sleep here");return -EIO;}
-int apple_pmp_restore(const void*data){stub_restore_calls++;return 0;}
+int apple_pmp_restore(const void*data){stub_restore_calls++;return stub_restore_ret;}
 void apple_pmp_fail_restore(const void*data,int err){stub_fail_restore_calls++;stub_fail_restore_errno=err;}
 void apple_dart_display_unpowered(struct device*d){assert(!"no resume from disk here");}
 int apple_dart_display_restore(struct device*d){return stub_dart_restore_ret;}
@@ -227,8 +236,16 @@ int main(void){
  supplier.links.status=DL_DEV_UNBINDING;assert(apple_pmp_link_device(&consumer)==-EPROBE_DEFER && link_adds==0 && !supplier.locked);supplier.links.status=DL_DEV_DRIVER_BOUND;
  /* Contention on the supplier mutex waits and links once released, never stranding the consumer. */
  device_lock(&supplier);
+ pthread_mutex_lock(&sync_mtx);
+ notify_lock_wait = true;
+ worker_at_lock = false;
+ pthread_mutex_unlock(&sync_mtx);
  assert(pthread_create(&th, NULL, link_worker, &consumer)==0);
- usleep(5000);
+ pthread_mutex_lock(&sync_mtx);
+ while (!worker_at_lock)
+  pthread_cond_wait(&sync_cv, &sync_mtx);
+ notify_lock_wait = false;
+ pthread_mutex_unlock(&sync_mtx);
  assert(link_adds==0);
  device_unlock(&supplier);
  assert(pthread_join(th, &th_ret)==0 && (long)th_ret==0 && link_adds==1 && supplier.refs==0 && !supplier.locked);
@@ -257,6 +274,21 @@ int main(void){
  assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_POST_HIBERNATION, NULL)==NOTIFY_DONE);
  assert(stub_fail_restore_calls==2 && stub_fail_restore_errno==-EIO && stub_restore_calls==1 && dart_pdev.dev.refs==0);
  assert(apple_pmp_set_device_power(0xf,8,1)==-EIO && calls==0);
+ /* Firmware-backed system sleep must also refuse after terminal restore failure. */
+ stub_pm_suspend_via_firmware=true;
+ assert(apple_pmp_suspend_late(&supplier)==-EIO);
+ stub_pm_suspend_via_firmware=false;
+ /* Rust restore failure on PM_POST_RESTORE also latches terminal failure. */
+ apple_pmp_unregister(&data);
+ assert(apple_pmp_register(&supplier,&data)==0);
+ stub_dart_present=true; stub_dart_restore_ret=0; stub_restore_ret=-EIO; dart_pdev.dev.refs=1;
+ assert(apple_pmp_pm_notify(&apple_pmp_pm_nb, PM_POST_RESTORE, NULL)==NOTIFY_DONE);
+ assert(stub_restore_calls==2 && dart_pdev.dev.refs==0);
+ assert(apple_pmp_set_device_power(0xf,8,1)==-EIO && calls==0);
+ stub_pm_suspend_via_firmware=true;
+ assert(apple_pmp_suspend_late(&supplier)==-EIO);
+ stub_pm_suspend_via_firmware=false;
+ stub_restore_ret=0;
  apple_pmp_unregister(&data);
  assert(apple_pmp_register(&supplier,&data)==0);
  stub_dart_present=false;

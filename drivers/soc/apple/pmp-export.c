@@ -459,6 +459,8 @@ static int apple_pmp_suspend_late(struct device *dev)
 	guard(mutex)(&pmp_lock);
 	if (pmp_device != dev || pmp_asleep)
 		return 0;
+	if (pmp_restore_failed)
+		return -EIO;
 	if (apple_pmp_stop_late(dev)) {
 		/*
 		 * A dry run stops before the commit, and nothing restarts a stopped firmware
@@ -496,7 +498,7 @@ static int apple_pmp_resume_early(struct device *dev)
 	int ret;
 
 	guard(mutex)(&pmp_lock);
-	if (!pmp_asleep)
+	if (!pmp_asleep || pmp_restore_failed)
 		return 0;
 	/* Left for the commit: if the sleep was refused before it, the firmware never idled. */
 	if (pmp_commit_used) {
