@@ -2197,3 +2197,13 @@ pub(crate) fn sleep_fabric_selftest() -> c_int {
     // SAFETY: self-contained KUnit selftest using heap memory.
     unsafe { aurora_sleep_fabric_selftest() }
 }
+
+extern "C" {
+    fn aurora_shim_pmp_floor_gpu_activity(busy: bool);
+}
+
+#[inline]
+pub(crate) fn pmp_floor_gpu_activity(busy: bool) {
+    // SAFETY: stateless edge notification into Apple PMP memory floor driver (no-op if disabled).
+    unsafe { aurora_shim_pmp_floor_gpu_activity(busy) };
+}
