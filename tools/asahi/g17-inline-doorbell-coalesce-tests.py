@@ -40,6 +40,8 @@ MUTATIONS = [
     'drop-rt-sched-flush',
     'drop-render-fallback-flush',
     'drop-compute-fallback-flush',
+    'drop-compute-err-flush',
+    'discard-render-fallback-flush-err',
     'skip-generation-check',
     'clear-mismatched-pending',
     'ring-new-before-flush-mismatch',
@@ -96,6 +98,8 @@ def build_harness(mutation=None):
     record_fn = item(runtime_src, 'pub(in crate::g17::runtime) fn record_deferred_doorbell(')
     ring_fn = item(runtime_src, 'pub(in crate::g17::runtime) fn ring_inline_doorbell(')
     flush_fn = item(runtime_src, 'pub(in crate::g17::runtime) fn flush_inline_doorbell_inner(')
+    flush_now_fn = item(runtime_src, 'pub(in crate::g17::runtime) fn flush_inline_doorbell_now(')
+    flush_finish_fn = item(runtime_src, 'pub(in crate::g17::runtime) fn flush_inline_doorbell_finish(')
     kunit_mod = item(runtime_src, 'mod inline_doorbell_tests')
 
     enqueue_fn = item(job_src, 'pub(crate) fn enqueue(')
@@ -122,6 +126,16 @@ def build_harness(mutation=None):
         needle = 'self.flush_inline_doorbell_inner(d)'
         assert needle in try_comp_fn
         try_comp_fn = try_comp_fn.replace(needle, 'Ok(())', 1)
+    elif mutation == 'drop-compute-err-flush':
+        needle = 'self.flush_inline_doorbell_now(doorbells);'
+        assert needle in try_comp_fn
+        try_comp_fn = try_comp_fn.replace(needle, '', 1)
+    elif mutation == 'discard-render-fallback-flush-err':
+        needle = 'self.flush_inline_doorbell_now(doorbells);'
+        assert needle in try_render_fn
+        try_render_fn = try_render_fn.replace(
+            needle, 'let _ = self.flush_inline_doorbell_inner(doorbells);', 1
+        )
     elif mutation == 'skip-generation-check':
         needle = '|| port.generation() != generation'
         assert needle in notify_deferred_fn
@@ -256,6 +270,12 @@ def build_harness(mutation=None):
         'self.flush_inline_doorbell_inner(d)',
         'self.compute_inline(packet, batch)',
     )
+    compute_err_flush_ok = ordered_ok(
+        try_comp_fn,
+        'if result.is_err() {',
+        'self.flush_inline_doorbell_now(doorbells);',
+        'self.finish_publication_inline(packet, result, &mut deferred);',
+    )
     render_fallback_ok = (
         ordered_ok(
             render_lease_fn,
@@ -268,7 +288,8 @@ def build_harness(mutation=None):
             try_render_fn,
             'deferred.set_doorbell(doorbells, defer_doorbell);',
             'let direct_handled = deferred.direct_handled();',
-            'let _ = self.flush_inline_doorbell_inner(doorbells);',
+            'self.flush_inline_doorbell_now(doorbells);',
+            'drop(lease);',
             'if !direct_handled {',
             'let flush = self.flush_inline_doorbell_inner(doorbells);',
         )
@@ -302,20 +323,20 @@ def build_harness(mutation=None):
         )
         .replace(
             'use kernel::{prelude::*, sync::Arc};',
-            'use super::{Arc, EIO, Result};',
+            'use super::{Arc, EAGAIN, EIO, Result};',
         )
     )
 
     return f'''
 #![allow(dead_code)]
 use std::cell::{{Cell, RefCell}};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{{AtomicBool, AtomicUsize, Ordering}};
 
 type Error = i32;
 type Result<T = ()> = std::result::Result<T, Error>;
 const EIO: Error = -5;
+const EAGAIN: Error = -11;
 const ETIMEDOUT: Error = -110;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,14 +347,40 @@ enum Engine {{
 
 struct Gate {{
     held: AtomicUsize,
+    closed: AtomicBool,
 }}
 impl Gate {{
     fn new() -> Result<Arc<Self>> {{
-        Ok(Arc::new(Self {{ held: AtomicUsize::new(0) }}))
+        Ok(Arc::new(Self {{
+            held: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+        }}))
     }}
     fn try_enter(self: &Arc<Self>) -> Result<Lease> {{
+        if self.closed.load(Ordering::Acquire) {{
+            return Err(EAGAIN);
+        }}
         self.held.fetch_add(1, Ordering::AcqRel);
         Ok(Lease(self.clone()))
+    }}
+    fn enter(self: &Arc<Self>, _interruptible: bool) -> Result<Lease> {{
+        if self.closed.load(Ordering::Acquire) {{
+            panic!(
+                "self-deadlock: Gate::enter() on closed gate while held={{}}",
+                self.count()
+            );
+        }}
+        self.try_enter()
+    }}
+    fn close(&self) {{
+        self.closed.store(true, Ordering::Release);
+    }}
+    fn reopen(&self) -> bool {{
+        if self.held.load(Ordering::Acquire) != 0 {{
+            return false;
+        }}
+        self.closed.store(false, Ordering::Release);
+        true
     }}
     fn wait_drained_until(&self, _deadline: u64) -> Result {{
         if self.held.load(Ordering::Acquire) != 0 {{
@@ -458,13 +505,15 @@ impl RuntimeBackend {{
 {adapt(record_fn)}
 {adapt(ring_fn)}
 {adapt(flush_fn)}
+{adapt(flush_now_fn)}
+{adapt(flush_finish_fn)}
 }}
 
 impl InlineDoorbellBackend for RuntimeBackend {{
     type InlineDoorbell = InlineDoorbell;
     fn begin_inline_doorbells(&self) -> Self::InlineDoorbell {{ InlineDoorbell::new() }}
     fn flush_inline_doorbell(&self, doorbells: &mut Self::InlineDoorbell) -> Result {{
-        self.flush_inline_doorbell_inner(doorbells)
+        self.flush_inline_doorbell_finish(doorbells)
     }}
 }}
 
@@ -475,7 +524,8 @@ fn main() {{
     assert!({str(compute_direct_ring_ok).lower()}, "compute DirectHost::notify must route immediate work doorbells through ring_inline_doorbell");
     assert!({str(render_direct_ring_ok).lower()}, "render DirectHost::notify_render must reuse message and route immediate doorbells through ring_inline_doorbell");
     assert!({str(compute_fallback_ok).lower()}, "try_compute_early must flush before compute_inline fallback");
-    assert!({str(render_fallback_ok).lower()}, "render_with_lease/try_render_early must flush before device-mutex fallback");
+    assert!({str(compute_err_flush_ok).lower()}, "try_compute_early must flush doorbells on result.is_err() before finish_publication_inline");
+    assert!({str(render_fallback_ok).lower()}, "render_with_lease/try_render_early must flush before device-mutex fallback and latch FALLBACK flush errors");
     assert!({str(render_recovery_order_ok).lower()}, "render_direct must drop leases before queue_events");
 
     // Run the production KUnit suite directly on the host as well.
@@ -483,6 +533,7 @@ fn main() {{
     inline_doorbell_tests::mismatch_rings_older_deferred_before_newer_doorbell();
     inline_doorbell_tests::generation_change_recovery_and_crash_suppress_notify_and_release_lease();
     inline_doorbell_tests::guard_drop_flushes_once_and_surfaces_notify_error();
+    inline_doorbell_tests::unpublished_compute_error_flushes_before_closed_gate_rollback_and_latches_error();
 
     // 1. Contiguous same-engine run coalesces to one ring; matching ring holds deferred lease
     //    across port.notify() (2 leases: deferred + current), then releases it; engine switch flushes.
@@ -558,6 +609,27 @@ fn main() {{
         rt.direct_publish(guard.state_mut(), Engine::Render, 0x100, true).unwrap();
         rt.shared.port.as_ref().unwrap().fail_notify.set(true);
         assert_eq!(guard.flush(), Err(EIO));
+    }}
+    assert!(rt.shared.lost.get());
+    assert_eq!(rt.held_leases(), 0);
+
+    // 6. Internal flush_inline_doorbell_now() releases held lease against a closed Gate
+    //    before rollback `Gate::enter(false)` AND latches EIO for InlineDoorbellGuard::flush().
+    let rt = RuntimeBackend::new();
+    {{
+        let mut guard = InlineDoorbellGuard::new(&rt);
+        rt.direct_publish(guard.state_mut(), Engine::Compute, 0x102, true).unwrap();
+        assert_eq!(rt.held_leases(), 1);
+        rt.gate.close();
+        assert!(!rt.gate.reopen());
+        rt.shared.port.as_ref().unwrap().fail_notify.set(true);
+        rt.flush_inline_doorbell_now(guard.state_mut());
+        assert_eq!(rt.held_leases(), 0);
+        assert!(rt.gate.reopen());
+        let rollback_lease = rt.gate.enter(false).unwrap();
+        drop(rollback_lease);
+        assert_eq!(guard.flush(), Err(EIO));
+        assert_eq!(guard.flush(), Ok(()));
     }}
     assert!(rt.shared.lost.get());
     assert_eq!(rt.held_leases(), 0);

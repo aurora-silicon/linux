@@ -757,7 +757,7 @@ impl Backend {
             let lease = packet.completion.detach_render_lease();
             deferred.finish_batch();
             drop(deferred);
-            let _ = self.flush_inline_doorbell_inner(doorbells);
+            self.flush_inline_doorbell_now(doorbells);
             drop(lease);
             packet.abandon_publication();
             return false;

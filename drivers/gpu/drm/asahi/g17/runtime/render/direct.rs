@@ -757,7 +757,7 @@ impl Backend {
                             doorbell_err = Some(error);
                         }
                     } else {
-                        let _ = self.flush_inline_doorbell_inner(doorbells);
+                        self.flush_inline_doorbell_now(doorbells);
                     }
                 } else if doorbells.matches(crate::g17::job::Engine::Render, message, generation) {
                     drop(defer_lease.take());
@@ -788,7 +788,7 @@ impl Backend {
                 }
             } else if recovery_started {
                 drop(defer_lease.take());
-                let _ = self.flush_inline_doorbell_inner(doorbells);
+                self.flush_inline_doorbell_now(doorbells);
             }
         }
         drop(defer_lease);

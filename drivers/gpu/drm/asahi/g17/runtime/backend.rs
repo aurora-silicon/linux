@@ -185,7 +185,7 @@ impl job::InlineDoorbellBackend for Backend {
     }
 
     fn flush_inline_doorbell(&self, doorbells: &mut Self::InlineDoorbell) -> Result {
-        self.flush_inline_doorbell_inner(doorbells)
+        self.flush_inline_doorbell_finish(doorbells)
     }
 }
 

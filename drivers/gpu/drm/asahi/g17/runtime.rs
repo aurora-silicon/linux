@@ -3253,6 +3253,7 @@ impl DoorbellAction {
 /// live and sleep/recovery drains wait until the doorbell has been rung.
 pub(crate) struct InlineDoorbell {
     pending: Option<DeferredDoorbell>,
+    error: Option<Error>,
 }
 
 struct DeferredDoorbell {
@@ -3264,11 +3265,20 @@ struct DeferredDoorbell {
 
 impl InlineDoorbell {
     pub(super) const fn new() -> Self {
-        Self { pending: None }
+        Self {
+            pending: None,
+            error: None,
+        }
     }
 
     pub(in crate::g17::runtime) fn is_pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    fn latch_error(&mut self, error: Error) {
+        if self.error.is_none() {
+            self.error = Some(error);
+        }
     }
 
     pub(in crate::g17::runtime) fn matches(
@@ -3348,9 +3358,7 @@ impl InlineDoorbell {
         result
     }
 
-    /// Flushes any pending deferred doorbell via `flush_pending`, dropping its
-    /// lease only after `flush_pending` returns.
-    pub(in crate::g17::runtime) fn flush_with(
+    fn flush_pending_only(
         &mut self,
         flush_pending: impl FnOnce(
             super::job::Engine,
@@ -3369,7 +3377,44 @@ impl InlineDoorbell {
             &pending.lease,
         );
         drop(pending.lease);
+        if let Err(error) = result {
+            self.latch_error(error);
+        }
         result
+    }
+
+    /// Flushes any pending deferred doorbell via `flush_pending`, dropping its
+    /// lease only after `flush_pending` returns, and surfaces any error latched
+    /// by an earlier internal flush.
+    pub(in crate::g17::runtime) fn flush_with(
+        &mut self,
+        flush_pending: impl FnOnce(
+            super::job::Engine,
+            u64,
+            u64,
+            &super::preparation::Lease,
+        ) -> Result,
+    ) -> Result {
+        let _ = self.flush_pending_only(flush_pending);
+        match self.error.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Flushes any pending deferred doorbell via `flush_pending` and releases
+    /// its lease while keeping any flush error latched in `self` so the owning
+    /// submit guard still surfaces it on `flush()`.
+    pub(in crate::g17::runtime) fn flush_latch_with(
+        &mut self,
+        flush_pending: impl FnOnce(
+            super::job::Engine,
+            u64,
+            u64,
+            &super::preparation::Lease,
+        ) -> Result,
+    ) -> Result {
+        self.flush_pending_only(flush_pending)
     }
 }
 
@@ -4565,6 +4610,25 @@ impl Backend {
         &self,
         doorbells: &mut InlineDoorbell,
     ) -> Result {
+        doorbells.flush_latch_with(|e, msg, epoch, l| self.notify_deferred_doorbell(e, msg, epoch, l))
+    }
+
+    /// Flushes any pending deferred doorbell and releases its preparation lease
+    /// immediately, keeping any flush error latched in `doorbells` for the
+    /// owning submit guard to surface on `flush()`.
+    pub(in crate::g17::runtime) fn flush_inline_doorbell_now(
+        &self,
+        doorbells: &mut InlineDoorbell,
+    ) {
+        let _ = self.flush_inline_doorbell_inner(doorbells);
+    }
+
+    /// Flushes any pending deferred doorbell and drains any latched flush error
+    /// for [`super::job::InlineDoorbellBackend::flush_inline_doorbell`].
+    pub(in crate::g17::runtime) fn flush_inline_doorbell_finish(
+        &self,
+        doorbells: &mut InlineDoorbell,
+    ) -> Result {
         doorbells.flush_with(|e, msg, epoch, l| self.notify_deferred_doorbell(e, msg, epoch, l))
     }
 
@@ -5300,6 +5364,15 @@ impl Backend {
             deferred.finish_batch();
             packet.abandon_publication();
             return false;
+        }
+        if result.is_err() {
+            // Release any deferred doorbell's preparation lease before
+            // `finish_publication_inline()` -> `rollback_unpublished_compute()`
+            // enters `preparations`; any flush error stays latched in
+            // `doorbells` for the submit guard to surface.
+            if let Some(doorbells) = deferred.doorbells_mut() {
+                self.flush_inline_doorbell_now(doorbells);
+            }
         }
         let result = self.finish_publication_inline(packet, result, &mut deferred);
         packet.set_early_result(result);
@@ -6653,6 +6726,27 @@ mod inline_doorbell_tests {
             }
         }
 
+        fn flush_now_latch(&self, doorbells: &mut InlineDoorbell) {
+            let _ = doorbells.flush_latch_with(|e, m, g, l| self.flush_pending(e, m, g, l));
+        }
+
+        /// Mirrors `try_compute_early()` hitting an unpublished `Some(Err(_))`
+        /// from `compute_direct_packet()` before `finish_publication_inline()`
+        /// -> `rollback_unpublished_compute()` -> `preparations.enter(false)`.
+        fn unpublished_compute_error_with_rollback(
+            &self,
+            doorbells: &mut InlineDoorbell,
+            on_drained: impl FnOnce(),
+        ) -> Result {
+            self.flush_now_latch(doorbells);
+            if !self.has_held_lease() {
+                on_drained();
+            }
+            let rollback_lease = self.gate.enter(false)?;
+            drop(rollback_lease);
+            Ok(())
+        }
+
         fn rings(&self) -> [(Option<Engine>, u64); 8] {
             *self.rings.borrow()
         }
@@ -6857,6 +6951,100 @@ mod inline_doorbell_tests {
             rt.publish(guard.state_mut(), Engine::Render, 0x100, true).unwrap();
             rt.fail_notify.set(true);
             assert_eq!(guard.flush(), Err(EIO));
+        }
+        assert_eq!(rt.ring_count.get(), 0);
+        assert!(!rt.has_held_lease());
+    }
+
+    #[test]
+    fn unpublished_compute_error_flushes_before_closed_gate_rollback_and_latches_error() {
+        // Suspend-style closed gate: C1 defers a compute doorbell (holding a
+        // Gate lease), Gate closes, then C2 hits an unpublished Some(Err(_))
+        // compute failure. Flushing before rollback rings C1 and releases its
+        // lease so the closed gate can drain/reopen before `enter(false)`.
+        let rt = FakeDoorbellBackend::new();
+        {
+            let mut guard = InlineDoorbellGuard::new(&rt);
+            rt.publish(guard.state_mut(), Engine::Compute, 0x102, false).unwrap();
+            rt.publish(guard.state_mut(), Engine::Compute, 0x102, true).unwrap();
+            assert_eq!(rt.ring_count.get(), 1);
+            assert!(rt.has_held_lease());
+            rt.gate.close();
+            assert!(!rt.gate.reopen());
+            assert_eq!(rt.gate.try_enter().err(), Some(EAGAIN));
+            let drained = Cell::new(false);
+            rt.unpublished_compute_error_with_rollback(guard.state_mut(), || {
+                assert!(rt.gate.reopen());
+                drained.set(true);
+            })
+            .unwrap();
+            assert!(drained.get());
+            guard.flush().unwrap();
+        }
+        assert_eq!(rt.ring_count.get(), 2);
+        assert_eq!(rt.rings()[0], (Some(Engine::Compute), 0x102));
+        assert_eq!(rt.rings()[1], (Some(Engine::Compute), 0x102));
+        assert!(!rt.has_held_lease());
+
+        // Recovery-style closed gate (`recovery_state != 0`): flush suppresses
+        // notify but still drops the held lease so rollback `enter(false)`
+        // cannot self-deadlock.
+        let rt = FakeDoorbellBackend::new();
+        {
+            let mut guard = InlineDoorbellGuard::new(&rt);
+            rt.publish(guard.state_mut(), Engine::Compute, 0x102, false).unwrap();
+            rt.publish(guard.state_mut(), Engine::Compute, 0x102, true).unwrap();
+            rt.recovery_state.set(1);
+            rt.gate.close();
+            assert!(!rt.gate.reopen());
+            let drained = Cell::new(false);
+            rt.unpublished_compute_error_with_rollback(guard.state_mut(), || {
+                assert!(rt.gate.reopen());
+                drained.set(true);
+            })
+            .unwrap();
+            assert!(drained.get());
+            guard.flush().unwrap();
+        }
+        assert_eq!(rt.ring_count.get(), 1);
+        assert!(!rt.has_held_lease());
+
+        // Unpublished compute error + closed gate + flush failure: lease is
+        // still released so rollback does not deadlock, and the flush error
+        // stays latched in `InlineDoorbell` for `InlineDoorbellGuard::flush()`.
+        let rt = FakeDoorbellBackend::new();
+        {
+            let mut guard = InlineDoorbellGuard::new(&rt);
+            rt.publish(guard.state_mut(), Engine::Compute, 0x102, true).unwrap();
+            rt.gate.close();
+            rt.fail_notify.set(true);
+            let drained = Cell::new(false);
+            rt.unpublished_compute_error_with_rollback(guard.state_mut(), || {
+                assert!(rt.gate.reopen());
+                drained.set(true);
+            })
+            .unwrap();
+            assert!(drained.get());
+            assert!(!rt.has_held_lease());
+            assert_eq!(guard.flush(), Err(EIO));
+            assert_eq!(guard.flush(), Ok(()));
+        }
+        assert_eq!(rt.ring_count.get(), 0);
+        assert!(!rt.has_held_lease());
+
+        // Render FALLBACK internal flush (`try_render_early` -> `!inline`):
+        // notify failure latches in `InlineDoorbell` and propagates through
+        // `guard.flush_now()` + `guard.flush()` instead of being discarded.
+        let rt = FakeDoorbellBackend::new();
+        {
+            let mut guard = InlineDoorbellGuard::new(&rt);
+            rt.publish(guard.state_mut(), Engine::Render, 0x100, true).unwrap();
+            rt.fail_notify.set(true);
+            rt.flush_now_latch(guard.state_mut());
+            assert!(!rt.has_held_lease());
+            guard.flush_now();
+            assert_eq!(guard.flush(), Err(EIO));
+            assert_eq!(guard.flush(), Ok(()));
         }
         assert_eq!(rt.ring_count.get(), 0);
         assert!(!rt.has_held_lease());

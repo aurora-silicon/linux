@@ -991,6 +991,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-guard-drop-flush', 'drop-rt-sched-flush',
                                    'drop-render-fallback-flush',
                                    'drop-compute-fallback-flush',
+                                   'drop-compute-err-flush',
+                                   'discard-render-fallback-flush-err',
                                    'skip-generation-check',
                                    'clear-mismatched-pending',
                                    'ring-new-before-flush-mismatch',
