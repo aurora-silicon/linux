@@ -59,6 +59,12 @@ if '--recovery-ignores-unplug' in sys.argv:
     mutate('dcp.c', 'if (unplugged || dcp->typec_cable_connected ||', 'if ((unplugged && false) || dcp->typec_cable_connected ||')
 if '--recovery-bounce-resets' in sys.argv:
     mutate('dcp.c', '\t\t\t  DCP_HOTPLUG_REPLUG_GAP))', '\t\t\t  0))')
+if '--recovery-unguarded-rollback' in sys.argv:
+    mutate('dcp.c', '\t\t\tif (dcp->link_recovery_tries == tries)\n\t\t\t\tdcp->link_recovery_tries--;\n',
+           '\t\t\tdcp->link_recovery_tries--;\n')
+if '--recovery-unclamped-shift' in sys.argv:
+    mutate('dcp.c', 'shift = backoff ? min(tries, DCP_LINK_RECOVERY_TRIES) : 0;',
+           'shift = backoff ? tries : 0;')
 if '--recovery-beside-relink' in sys.argv:
     mutate('dcp.c', 'return dcp->relink.active || dcp->relink.probing;', 'return false;')
 if '--recovery-busy-gives-up' in sys.argv:
@@ -160,6 +166,7 @@ static void log_args(int unused, ...)
 #define drm_dbg_kms(dev, ...) ((void)(dev))
 #define atomic_read(v) (*(v))
 #define atomic_set(v, n) (*(v) = (n))
+#define min(a, b) ((a) < (b) ? (a) : (b))
 #define reinit_completion(c) ((void)(c))
 #define cancel_delayed_work(w) ((w)->work.pending = false)
 #define cancel_delayed_work_sync(w) ((void)(w))
@@ -478,6 +485,8 @@ static long recovery_runs(void)
 }
 
 static void start_modeset(void) { dcp.mode_state.changing = true; }
+/* A mode set that works, between the try the recovery took and its drop. */
+static void modeset_works(void) { dcp_link_recovery_done(&dcp); }
 /* dcp_disable_typec_work() for a system sleep. */
 static void stop_work(void) { dcp.typec_work_enabled = false; dcp.typec_generation++; }
 static void crash(void) { dcp.crashed = true; }
@@ -585,6 +594,19 @@ int main(void)
 	dcp.modesets_done++; dcp.typec_modeset_failed = false;
 	check("a mode set that works first drops the try",
 	      recovery_runs() == 2000 && !connects && !dcp.link_recovery_wq.work.pending);
+	reset(); failed_modeset(); dropped(); dcp_link_recovery_arm(&dcp);
+	during_log = modeset_works;
+	check("a mode set that works before the drop gives its try back, not an underflow",
+	      recovery_runs() == 2000 && !detaches && !connects && !dcp.link_recovery_tries);
+	dcp_link_recovery_arm(&dcp);
+	check("and the tries after it are still there to spend",
+	      dcp.link_recovery_wq.work.pending && queued_ms == 2000);
+	/* A counter that overspent, as the underflow did: the delay stays in range. */
+	reset(); dcp.typec_cable_connected = false;
+	dcp.link_recovery_reconnect = true; dcp.link_recovery_tries = 0xffffffffU;
+	dcp_link_recovery_arm(&dcp);
+	check("a connect still owed past the bound backs off no further than the bound",
+	      dcp.link_recovery_wq.work.pending && queued_ms == 32000);
 	reset(); failed_modeset(); dcp_link_recovery_arm(&dcp);
 	dcp.mode_state.changing = true;
 	check("a mode set in flight defers to its own outcome",

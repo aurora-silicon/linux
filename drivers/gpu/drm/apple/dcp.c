@@ -4593,7 +4593,7 @@ static bool dcp_link_recovery_connect(struct apple_dcp *dcp, u64 generation);
 static void dcp_link_recovery_queue(struct apple_dcp *dcp, bool backoff)
 {
 	bool owed = READ_ONCE(dcp->link_recovery_reconnect);
-	unsigned int tries;
+	unsigned int tries, shift;
 
 	if (dcp->main_display || !dcp_is_typec_output(dcp) ||
 	    !(READ_ONCE(dcp->typec_cable_connected) || owed))
@@ -4602,10 +4602,11 @@ static void dcp_link_recovery_queue(struct apple_dcp *dcp, bool backoff)
 	tries = dcp->link_recovery_tries;
 	if (tries >= DCP_LINK_RECOVERY_TRIES && !owed)
 		return;
+	/* A connect still owed past the bound doubles the delay no further. */
+	shift = backoff ? min(tries, DCP_LINK_RECOVERY_TRIES) : 0;
 	dcp->link_recovery_snap = atomic_read(&dcp->modesets_done);
 	mod_delayed_work(system_freezable_wq, &dcp->link_recovery_wq,
-			 msecs_to_jiffies(DCP_LINK_RECOVERY_DELAY_MS <<
-					  (backoff ? tries : 0)));
+			 msecs_to_jiffies(DCP_LINK_RECOVERY_DELAY_MS << shift));
 }
 
 /*
@@ -4753,8 +4754,14 @@ static void dcp_link_recovery_work(struct work_struct *work)
 		 tries, DCP_LINK_RECOVERY_TRIES);
 	/* The state checked above, checked again where the link is dropped. */
 	if (dcp_dptx_drop_oob(pdev, 0, false, &generation) == -ESTALE) {
-		scoped_guard(spinlock_irqsave, &dcp->relink_lock)
-			dcp->link_recovery_tries--;
+		/*
+		 * A mode set that worked, or a replug, took the tries back
+		 * already: this one is then no longer ours to give back.
+		 */
+		scoped_guard(spinlock_irqsave, &dcp->relink_lock) {
+			if (dcp->link_recovery_tries == tries)
+				dcp->link_recovery_tries--;
+		}
 		return;
 	}
 	msleep(500);
