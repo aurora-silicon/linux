@@ -1847,6 +1847,7 @@ static int dcp_v27_sleep_prepare(struct apple_dcp *dcp)
 		dcp_s2r_put_darts(dcp);
 		return -ENODEV;
 	}
+	iomfb_edr_wind_down_v27(dcp);
 	dcp_v27_sleep_unpublish(dcp);
 	ret = dcp_v27_step(s, "settle", dcp_v27_sleep_settle(dcp));
 	if (ret)
@@ -2690,6 +2691,7 @@ static void dcp_v27_dpms_off_locked(struct apple_dcp *dcp)
 	    READ_ONCE(dcp->crashed))
 		return;
 
+	iomfb_edr_wind_down_v27(dcp);
 	iomfb_pause_presentation(dcp, true);
 	ret = iomfb_queue_settle(dcp, msecs_to_jiffies(500));
 	if (ret) {
@@ -2706,6 +2708,7 @@ static void dcp_v27_dpms_off_locked(struct apple_dcp *dcp)
 		 * so the next enable or PM handoff reconciles via A484(1).
 		 */
 		dev_warn(dcp->dev, "V27 DPMS off: plain A484(0) timed out; deferring recovery to wake\n");
+		iomfb_edr_poweroff_v27(dcp);
 		WRITE_ONCE(dcp->v27_dpms_soft_off, true);
 		WRITE_ONCE(dcp->v27_dpms_uncertain, true);
 		return;
@@ -4071,6 +4074,7 @@ static int dcp_v27_early_suspend(struct apple_dcp *dcp)
 	dcp_v27_early_inventory(dcp);
 
 	dcp_drain_for_sleep(dcp);
+	iomfb_edr_wind_down_v27(dcp);
 	dcp_v27_early_close(dcp, e);
 	ret = dcp_v27_early_step(e, "settle", iomfb_queue_settle(dcp, msecs_to_jiffies(500)));
 	if (ret)
