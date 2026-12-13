@@ -8297,6 +8297,20 @@ brcmf_bss_roaming_done(struct brcmf_cfg80211_info *cfg,
 
 	brcmf_dbg(TRACE, "Enter\n");
 
+	/*
+	 * A roam is the answer to the join the supplicant started when one is
+	 * waiting: claim it before the blocking BRCMF_C_GET_BSS_INFO below, so
+	 * that the join watchdog cannot give the join up and take the link
+	 * down under this event. A roam the firmware made on its own answers
+	 * no join and is only reported.
+	 */
+	if (brcmf_wedge_join_not_taken(cfg, ifp->vif) &&
+	    !test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTING,
+				&ifp->vif->sme_state)) {
+		brcmf_dbg(CONN, "roam after the join was given up, ignoring\n");
+		return -EALREADY;
+	}
+
 	brcmf_get_assoc_ies(cfg, ifp);
 	memcpy(profile->bssid, e->addr, ETH_ALEN);
 	brcmf_update_bss_info(cfg, ifp);
