@@ -2867,6 +2867,9 @@ struct aurora_clpc_ctx {
 	struct apple_clpc_gpu *gpu;
 	void *effort_ptr;
 	struct mutex lock;
+	/* Serializes active transitions and effort writes, inside lock when both are held. */
+	spinlock_t state_lock;
+	atomic64_t poke_seq;
 	struct work_struct wake_work;
 	struct delayed_work idle_work;
 	atomic_t active;
@@ -2910,8 +2913,13 @@ static void aurora_clpc_idle_fn(struct work_struct *work)
 	struct aurora_clpc_ctx *ctx =
 		container_of(to_delayed_work(work), struct aurora_clpc_ctx, idle_work);
 	unsigned long idle_jiffies = msecs_to_jiffies(AURORA_CLPC_IDLE_MS);
-	unsigned long last = READ_ONCE(ctx->last_poke_jiffies);
-	unsigned long elapsed = jiffies - last;
+	u64 seq = atomic64_read(&ctx->poke_seq);
+	unsigned long flags, last, elapsed;
+
+	/* Sample the sequence before testing the idle interval. */
+	smp_rmb();
+	last = READ_ONCE(ctx->last_poke_jiffies);
+	elapsed = jiffies - last;
 
 	if (atomic_read(&ctx->dying))
 		return;
@@ -2927,19 +2935,26 @@ static void aurora_clpc_idle_fn(struct work_struct *work)
 		mutex_unlock(&ctx->lock);
 		return;
 	}
+	spin_lock_irqsave(&ctx->state_lock, flags);
 	atomic_set(&ctx->active, 0);
+	/*
+	 * A racing poke either sees idle and takes state_lock, or leaves its
+	 * sequence here, even when two kicks share a jiffy. Also catch a poke
+	 * sampled between its sequence increment and timestamp store.
+	 */
 	smp_mb();
-	if (READ_ONCE(ctx->last_poke_jiffies) != last) {
-		if (!atomic_read(&ctx->dying) && atomic_cmpxchg(&ctx->active, 0, 1) == 0) {
-			aurora_clpc_write_effort(READ_ONCE(ctx->effort_ptr), 0x10000);
-			queue_work(system_dfl_wq, &ctx->wake_work);
-			mod_delayed_work(system_dfl_wq, &ctx->idle_work, idle_jiffies);
-		}
+	if (atomic64_read(&ctx->poke_seq) != seq || READ_ONCE(ctx->last_poke_jiffies) != last) {
+		atomic_set(&ctx->active, 1);
+		aurora_clpc_write_effort(ctx->effort_ptr, 0x10000);
+		spin_unlock_irqrestore(&ctx->state_lock, flags);
 		mutex_unlock(&ctx->lock);
+		queue_work(system_dfl_wq, &ctx->wake_work);
+		mod_delayed_work(system_dfl_wq, &ctx->idle_work, idle_jiffies);
 		return;
 	}
 
-	aurora_clpc_write_effort(READ_ONCE(ctx->effort_ptr), 0);
+	aurora_clpc_write_effort(ctx->effort_ptr, 0);
+	spin_unlock_irqrestore(&ctx->state_lock, flags);
 	if (ctx->gpu) {
 		apple_clpc_gpu_clear_busy(ctx->gpu);
 		apple_clpc_gpu_set_active(ctx->gpu, false);
@@ -2978,6 +2993,8 @@ int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out)
 	}
 	ctx->gpu = gpu;
 	mutex_init(&ctx->lock);
+	spin_lock_init(&ctx->state_lock);
+	atomic64_set(&ctx->poke_seq, 0);
 	INIT_WORK(&ctx->wake_work, aurora_clpc_wake_fn);
 	INIT_DELAYED_WORK(&ctx->idle_work, aurora_clpc_idle_fn);
 	atomic_set(&ctx->active, 0);
@@ -2997,30 +3014,47 @@ bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx)
 
 void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr)
 {
+	unsigned long flags;
+
 	if (!ctx)
 		return;
 	mutex_lock(&ctx->lock);
-	WRITE_ONCE(ctx->effort_ptr, effort_ptr);
+	spin_lock_irqsave(&ctx->state_lock, flags);
+	ctx->effort_ptr = effort_ptr;
+	if (effort_ptr && atomic_read(&ctx->active) && !atomic_read(&ctx->dying))
+		aurora_clpc_write_effort(effort_ptr, 0x10000);
+	spin_unlock_irqrestore(&ctx->state_lock, flags);
 	mutex_unlock(&ctx->lock);
 }
 
 void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx)
 {
+	unsigned long flags;
+
 	if (!ctx || atomic_read(&ctx->dying))
 		return;
 	/* Increment CLPC GPU submission sequence on every kick (fast IRQ-safe spinlock)
 	 * so T8140 dense-submission DCS/fabric scaling engages immediately. */
 	if (ctx->gpu)
 		apple_clpc_gpu_set_active(ctx->gpu, true);
+	atomic64_inc_return(&ctx->poke_seq);
 	WRITE_ONCE(ctx->last_poke_jiffies, jiffies);
+	/* Pair with the idle worker's barrier after clearing active. */
+	smp_mb();
 	if (likely(atomic_read(&ctx->active)))
 		return;
-	if (!atomic_read(&ctx->dying) && atomic_cmpxchg(&ctx->active, 0, 1) == 0) {
-		aurora_clpc_write_effort(READ_ONCE(ctx->effort_ptr), 0x10000);
-		queue_work(system_dfl_wq, &ctx->wake_work);
-		mod_delayed_work(system_dfl_wq, &ctx->idle_work,
-				 msecs_to_jiffies(AURORA_CLPC_IDLE_MS));
+
+	spin_lock_irqsave(&ctx->state_lock, flags);
+	if (atomic_read(&ctx->dying) || atomic_read(&ctx->active)) {
+		spin_unlock_irqrestore(&ctx->state_lock, flags);
+		return;
 	}
+	atomic_set(&ctx->active, 1);
+	aurora_clpc_write_effort(ctx->effort_ptr, 0x10000);
+	spin_unlock_irqrestore(&ctx->state_lock, flags);
+
+	queue_work(system_dfl_wq, &ctx->wake_work);
+	mod_delayed_work(system_dfl_wq, &ctx->idle_work, msecs_to_jiffies(AURORA_CLPC_IDLE_MS));
 }
 
 /*
