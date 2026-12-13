@@ -246,6 +246,12 @@ patternProperties:
           The PMP does not acknowledge this entry's requests; the host sets
           and clears the request bit without waiting for an acknowledgement.
 
+      apple,release-for-sleep:
+        type: boolean
+        description:
+          Withdraw the request while the system is suspended and assert it
+          again on resume.
+
       apple,soc-device-record:
         type: boolean
         description:
