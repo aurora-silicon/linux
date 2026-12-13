@@ -14331,4 +14331,54 @@ mod tests {
         assert!(!vm::should_evict_abandoned_vm(true, false, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, true, false, 0));
     }
+
+    #[test]
+    fn test_queue_budget_backpressure_and_close_wake() {
+        assert_eq!(
+            queue::BUDGET_UNITS,
+            queue::BUDGET_COMMANDS * queue::BUDGET_COMMAND_UNITS
+        );
+        /* 1) Charges fill the budget until they drop; a single submission admitted below the
+         *    limit may cross past it and still clears cleanly on drop. */
+        let budget = ok!(queue::QueueBudget::with_limit(10));
+        let first = budget.charge(4);
+        let second = budget.charge(6);
+        assert!(budget.full());
+        assert_eq!(budget.used(), 10);
+        drop(first);
+        assert!(!budget.full());
+        assert_eq!(budget.used(), 6);
+        drop(second);
+        assert_eq!(budget.used(), 0);
+        let large = budget.charge(25);
+        assert!(budget.full());
+        drop(large);
+        assert!(!budget.full());
+        assert_eq!(budget.used(), 0);
+
+        /* 2) A sleeping submitter wakes once another worker drops a charge below the limit. */
+        let b2 = ok!(queue::QueueBudget::with_limit(1));
+        let c2 = b2.charge(1);
+        assert!(b2.full());
+        ok!(kernel::workqueue::system().try_spawn(GFP_KERNEL, move || {
+            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(20));
+            drop(c2);
+        }));
+        assert_eq!(b2.wait_for_room(), Ok(()));
+        assert!(!b2.full());
+        assert_eq!(b2.used(), 0);
+
+        /* 3) Closing or destroying the queue immediately wakes a sleeping submitter even while
+         *    charges remain live so KICK proceeds to report ENODEV/EIO and attach error fences. */
+        let b3 = ok!(queue::QueueBudget::with_limit(1));
+        let _held = b3.charge(1);
+        assert!(b3.full());
+        let b3_wake = b3.clone();
+        ok!(kernel::workqueue::system().try_spawn(GFP_KERNEL, move || {
+            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(20));
+            b3_wake.close();
+        }));
+        assert_eq!(b3.wait_for_room(), Ok(()));
+        assert!(!b3.full());
+    }
 }
