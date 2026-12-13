@@ -467,9 +467,14 @@ impl PmpData {
         }
         Self::patch_bootargs_with_buf(&view, offset, &mut arg_bytes, patches)
     }
-    fn unmap_pio_entries(domain: *mut bindings::iommu_domain, entries: &[IovaTableEntry]) {
+    /// Unmap previously mapped PIO ranges during error rollback.
+    ///
+    /// # Safety
+    /// `domain` must be a valid non-null IOMMU domain attached to this device,
+    /// and every entry in `entries` must describe a live mapping created in it.
+    unsafe fn unmap_pio_entries(domain: *mut bindings::iommu_domain, entries: &[IovaTableEntry]) {
         for entry in entries {
-            // SAFETY: each entry was mapped into `domain` with valid `usize` bounds.
+            // SAFETY: caller guarantees `domain` is valid and `entry` is mapped in it.
             unsafe {
                 bindings::iommu_unmap(domain, entry._pio_base as usize, entry._size as usize);
             }
@@ -531,7 +536,9 @@ impl PmpData {
             let map_size = usize::try_from(size).ok();
             let (Some(next_base), Some(iova), Some(map_size)) = (next_base, iova, map_size) else {
                 if !already_mapped {
-                    Self::unmap_pio_entries(domain, &table[..i]);
+                    // SAFETY: `domain` is the bound device's domain and `table[..i]`
+                    // were mapped in it above.
+                    unsafe { Self::unmap_pio_entries(domain, &table[..i]) };
                 }
                 dev_err!(
                     self.dev,
@@ -555,7 +562,9 @@ impl PmpData {
                     )
                 };
                 if err != 0 {
-                    Self::unmap_pio_entries(domain, &table[..i]);
+                    // SAFETY: `domain` is the bound device's domain and `table[..i]`
+                    // were mapped in it above.
+                    unsafe { Self::unmap_pio_entries(domain, &table[..i]) };
                     return Err(Error::from_errno(err));
                 }
             }
@@ -947,12 +956,6 @@ impl PmpData {
     }
     fn recv_message(&self, ep: u8, msg: u64) -> Result<()> {
         if ep != PMP_ENDPOINT {
-            dev_err!(
-                self.dev,
-                "Unexpected PMP RTKit message on endpoint {:#x}: {:#018x}\n",
-                ep,
-                msg
-            );
             return Err(EPROTO);
         }
         if pmp_power::is_power_reply(ep, msg) {
@@ -1270,7 +1273,13 @@ impl rtkit::Operations for PmpData {
             if unsafe { bindings::apple_pmp_display_retained_board() } {
                 data.fail_display(e);
             }
-            dev_err!(data.dev, "Failed to handle rtkit message, error: {:?}", e);
+            dev_err!(
+                data.dev,
+                "Failed to handle rtkit message (ep {:#x}, msg {:#018x}), error: {:?}",
+                ep,
+                msg,
+                e
+            );
         }
     }
 
