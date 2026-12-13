@@ -70,6 +70,7 @@
 #include "dcp-internal.h"
 #include "dcp-lifecycle.h"
 #include "iomfb.h"
+#include "iomfb-properties.h"
 #include "iomfb_internal.h"
 #include "iomfb_v26_6.h"
 #include "j613-25g83.h"
@@ -77,8 +78,8 @@
 #include "iomfb_v26_6_swap.h"
 #include "parser.h"
 
-#define A(n) DCP_V26_TAG('A', n)
-#define D(n) DCP_V26_TAG('D', n)
+#define A(n) APPLE_DCP_LINK_TAG('A', n)
+#define D(n) APPLE_DCP_LINK_TAG('D', n)
 
 /* Exact image from the same-boot proxy observation. No 14.x ABI alias. */
 #define DCP_V26_J613_FIRMWARE_UUID "C042E95C-B9D8-3F0E-94B3-582A08AA6FDD"
@@ -96,8 +97,6 @@
 #define DCP_V26_T8122_PWRGATE_DISP_B	0xcd0
 #define DCP_V26_T8122_PWRGATE_DISP_C	0xcf0
 #define DCP_V26_MAX_PROPERTIES	256
-#define DCP_V26_MAX_RAW		32
-#define DCP_V26_MAX_RAW_BYTES	SZ_8M
 #define DCP_V26_MAX_BUFFERS	64
 #define DCP_V26_MAX_BUFFER	SZ_16M
 #define DCP_V26_MAX_BUFFER_BYTES SZ_64M
@@ -166,13 +165,6 @@ struct dcp_v26_property {
 	u32 service;
 	char key[64];
 	u64 value;
-};
-
-struct dcp_v26_raw {
-	u32 service;
-	char key[64];
-	void *data;
-	u32 size;
 };
 
 /* One swap's timeline, CLOCK_MONOTONIC; 0 where it did not get that far. */
@@ -246,10 +238,7 @@ struct apple_dcp_v26 {
 
 	struct dcp_v26_property properties[DCP_V26_MAX_PROPERTIES];
 	u32 property_count;
-	struct dcp_v26_raw raw[DCP_V26_MAX_RAW];
-	u32 raw_count, raw_bytes;
-	void *chunk;
-	u32 chunk_size, chunk_offset;
+	struct iomfb_properties props;
 	u64 analytics;
 	u8 analytics_last[4164];
 	struct dcp_v26_published published[DCP_V26_MAX_PUBLISHED];
@@ -360,37 +349,6 @@ static struct dcp_v26_property *dcp_v26_property(struct apple_dcp_v26 *v26, u32 
 	p->service = service;
 	strscpy(p->key, key, sizeof(p->key));
 	return p;
-}
-
-static int dcp_v26_raw_property(struct apple_dcp_v26 *v26, u32 service, const u8 *key,
-				const void *data, u32 size)
-{
-	u32 i, old_size = 0;
-	void *copy;
-
-	if (!memchr(key, 0, 64) || size > SZ_1M)
-		return -EINVAL;
-	for (i = 0; i < v26->raw_count; i++)
-		if (v26->raw[i].service == service && !strcmp(v26->raw[i].key, key))
-			break;
-	if (i == DCP_V26_MAX_RAW)
-		return -ENOSPC;
-	if (i < v26->raw_count)
-		old_size = v26->raw[i].size;
-	if (v26->raw_bytes - old_size + size > DCP_V26_MAX_RAW_BYTES)
-		return -ENOSPC;
-	copy = kvmemdup(data, size ?: 1, GFP_KERNEL);
-	if (!copy)
-		return -ENOMEM;
-	if (i == v26->raw_count)
-		v26->raw_count++;
-	kvfree(v26->raw[i].data);
-	v26->raw[i].service = service;
-	strscpy(v26->raw[i].key, key, sizeof(v26->raw[i].key));
-	v26->raw[i].data = copy;
-	v26->raw[i].size = size;
-	v26->raw_bytes += size - old_size;
-	return 0;
 }
 
 /* The firmware's allocate-buffer callback wants a physically contiguous buffer. */
@@ -522,7 +480,7 @@ static int dcp_v26_callback(void *cookie, u32 tag,
 	u8 *out = output;
 	struct dcp_v26_property *p;
 	u32 id;
-	u32 count, offset, service, key_offset;
+	u32 count, service, key_offset;
 	int ret;
 
 #define SHAPE(i, o) (in_size == (i) && out_size == (o))
@@ -600,43 +558,30 @@ static int dcp_v26_callback(void *cookie, u32 tag,
 		dcp_v26_publish(v26, in);
 		return 0;
 	}
-	if (tag == D(127) && SHAPE(4, 4)) {
-		count = get_unaligned_le32(in);
-		if (v26->chunk || !count || count > 0x100001)
+	if (out_size == 4) {
+		struct iomfb_properties *props = &v26->props;
+		const struct iomfb_raw_property *prop;
+
+		/* The 26.6 client reserves the full transfer size even on replacement. */
+		if (tag == D(129) && in_size == IOMFB_PROP_KEY_LEN &&
+		    (props->count == ARRAY_SIZE(props->raw) ||
+		     props->bytes + props->chunk_size > iomfb_panel_limits.max_bytes))
 			return -EINVAL;
-		v26->chunk_size = count - 1;
-		v26->chunk_offset = 0;
-		v26->chunk = kvzalloc(max_t(u32, 1, v26->chunk_size), GFP_KERNEL);
-		if (!v26->chunk)
-			return -ENOMEM;
-		out[0] = 1;
-		return 0;
-	}
-	if (tag == D(128) && SHAPE(0x1008, 4)) {
-		offset = get_unaligned_le32(in + 0x1000);
-		count = get_unaligned_le32(in + 0x1004);
-		if (!v26->chunk || offset != v26->chunk_offset || count > 4096 ||
-		    offset > v26->chunk_size || count > v26->chunk_size - offset)
-			return -EINVAL;
-		memcpy(v26->chunk + offset, in, count);
-		v26->chunk_offset += count;
-		out[0] = 1;
-		return 0;
-	}
-	if (tag == D(129) && SHAPE(64, 4)) {
-		if (!v26->chunk || v26->chunk_offset != v26->chunk_size || !memchr(in, 0, 64) ||
-		    v26->raw_count == DCP_V26_MAX_RAW || v26->raw_bytes + v26->chunk_size > SZ_8M)
-			return -EINVAL;
-		ret = dcp_v26_raw_property(v26, 0, in, v26->chunk, v26->chunk_size);
-		if (ret)
-			return ret;
-		kvfree(v26->chunk);
-		v26->chunk = NULL;
-		if (!strcmp(in, "PreferredTimingElements"))
-			v26->wake_plugged = true;
-		dev_info(v26->dev, "J613 property %.64s: %u bytes\n", in, v26->chunk_size);
-		out[0] = 1;
-		return 0;
+
+		ret = iomfb_property_write(props, &iomfb_panel_limits, tag,
+					   in, in_size, &prop);
+		if (ret != -ENOENT) {
+			if (ret)
+				return ret;
+			if (tag == D(129)) {
+				if (!strcmp(prop->key, "PreferredTimingElements"))
+					v26->wake_plugged = true;
+				dev_dbg(v26->dev, "property %s: %u bytes\n",
+					prop->key, prop->size);
+			}
+			out[0] = 1;
+			return 0;
+		}
 	}
 	if (tag == D(408) && SHAPE(8, 8)) {
 		count = get_unaligned_le32(in + 4);
@@ -728,22 +673,8 @@ static int dcp_v26_callback(void *cookie, u32 tag,
 	}
 	if (tag == D(582) && SHAPE(8, 4))
 		return 0; /* Optional default surface is not allocated by this host. */
-	if (tag == D(400) && SHAPE(76, 0xc04)) {
-		count = get_unaligned_le32(in + 68);
-		service = get_unaligned_le32(in);
-		if (count > 0xc00 || (in[72] & 1) || !memchr(in + 4, 0, 64))
-			return -EINVAL;
-		for (offset = 0; offset < v26->raw_count; offset++) {
-			if (v26->raw[offset].service != service || strcmp(v26->raw[offset].key, in + 4))
-				continue;
-			if (v26->raw[offset].size > count)
-				return -ENOSPC;
-			memcpy(out, v26->raw[offset].data, v26->raw[offset].size);
-			put_unaligned_le32(v26->raw[offset].size, out + 0xc00);
-			break;
-		}
-		return 0;
-	}
+	if (tag == D(400) && SHAPE(76, 0xc04))
+		return iomfb_property_read(&v26->props, in, out);
 	if (tag == D(401) && SHAPE(80, 12)) {
 		p = dcp_v26_property(v26, get_unaligned_le32(in), in + 4, false);
 		if (IS_ERR(p))
@@ -753,21 +684,6 @@ static int dcp_v26_callback(void *cookie, u32 tag,
 			out[8] = 1;
 		}
 		return 0;
-	}
-	if ((tag == D(413) && SHAPE(4168, 4)) ||
-	    ((tag == D(552) || tag == D(561)) && SHAPE(4164, 4)) ||
-	    (tag == D(567) && SHAPE(128, 4))) {
-		key_offset = tag == D(413) ? 4 : 0;
-		service = key_offset ? get_unaligned_le32(in) : 0;
-		if (tag != D(567) && (in[key_offset + 4160] & 1)) {
-			out[0] = 1;
-			return 0;
-		}
-		count = tag == D(567) ? strnlen(in + 64, 64) : 4096;
-		ret = dcp_v26_raw_property(v26, service, in + key_offset, in + key_offset + 64, count);
-		if (!ret)
-			out[0] = 1;
-		return ret;
 	}
 	if ((tag == D(563) && SHAPE(76, 4)) || (tag == D(565) && SHAPE(72, 4)) ||
 	    (tag == D(414) && SHAPE(80, 4)) || (tag == D(415) && SHAPE(76, 4)) ||
@@ -1270,7 +1186,7 @@ static int dcp_v26_status_show(struct seq_file *m, void *unused)
 		   v26->panel_width, v26->panel_height, v26->fb_width, v26->fb_height,
 		   v26->stride, v26->clock_rate);
 	seq_printf(m, "buffers %u bytes %llu\nproperties %u raw %u\nanalytics %llu\n",
-		   v26->buffer_count, v26->buffer_bytes, v26->property_count, v26->raw_count,
+		   v26->buffer_count, v26->buffer_bytes, v26->property_count, v26->props.count,
 		   v26->analytics);
 	seq_printf(m, "publications %llu\n", v26->publications);
 	for (i = 0; i < v26->published_count; i++)
@@ -1370,20 +1286,13 @@ static int dcp_v26_mode(struct apple_dcp *dcp, struct apple_dcp_v26 *v26)
 	struct dcp_display_mode *modes, *best = NULL, *preferred, *selected;
 	struct dcp_parse_ctx ctx;
 	unsigned int count, i;
-	void *blob = NULL;
-	u32 size = 0;
+	struct iomfb_raw_property *raw;
 	int ret;
 
-	for (i = 0; i < v26->raw_count; i++) {
-		if (!v26->raw[i].service && !strcmp(v26->raw[i].key, "PreferredTimingElements")) {
-			size = v26->raw[i].size;
-			blob = v26->raw[i].data;
-			break;
-		}
-	}
-	if (!blob)
+	raw = iomfb_property_find(&v26->props, 0, "PreferredTimingElements");
+	if (!raw)
 		return -ENODATA;
-	ret = parse(blob, size, &ctx);
+	ret = parse(raw->data, raw->size, &ctx);
 	if (ret)
 		return ret;
 	ctx.dcp = dcp;
@@ -2582,6 +2491,7 @@ int dcp_v26_sleep_resume(struct apple_dcp *dcp)
 	}
 
 	dcp_v26_link_reset(&v26->link);
+	iomfb_property_discard_chunk(&v26->props);
 	ret = apple_rtkit_warm_restart(v26->rtk);
 	if (ret) {
 		dev_err(dcp->dev, "26.6 S2R: apple_rtkit_warm_restart failed: %d\n", ret);

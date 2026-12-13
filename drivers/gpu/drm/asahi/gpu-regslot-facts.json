@@ -1,6 +1,6 @@
 {
   "kind": "gpu-regslots",
-  "comment": "GPU firmware register-table slots per firmware build and GPU class, computed from the restore image's kernelcache. sgx_relative: [slot, offset, size] windows at an offset into the GPU's SGX block, the same on every chip of the class. chips.<soc>.physical: [slot, [window bases], size] windows at fixed physical addresses; chips.<soc>.host_sgx: [slot, [SGX offsets], size] windows the host places in the SGX block. Multi-window slots list every window for the default MCC mask (the boot-time active-mcc-bit-vector selects the real set). Slot 0 on G13G/G14G comes from the ADT and is not listed. Checked against the hand REGISTERS_V27_2 tables by tools/aurora-fwabi/gpu-regslot-check.py.",
+  "comment": "GPU firmware register-table slots per firmware build and GPU class, computed from the restore image. sgx_relative: [slot, offset, size] windows at an offset into the GPU's SGX block, the same on every chip of the class. chips.<soc>.physical: [slot, [window bases], size] windows at fixed physical addresses; chips.<soc>.host_sgx: [slot, [SGX offsets], size] windows the host places in the SGX block. Multi-window slots list every window for the default MCC mask (the boot-time active-mcc-bit-vector selects the real set). Slot 0 on G13G/G14G describes the unmapped software interrupt page. Checked against the hand REGISTERS_V27_2 tables by tools/aurora-fwabi/gpu-regslot-check.py.",
   "builds": [
     {
       "build": "26B123",
@@ -19,6 +19,7 @@
           "chips": {
             "t8103": {
               "physical": [
+                [0, ["0x23b104000"], "0x4000"],
                 [1, ["0x23b2e8000"], "0x1000"],
                 [2, ["0x23bc00000"], "0x1000"],
                 [3, ["0x200004000", "0x200044000", "0x200084000", "0x2000c4000"], "0x14000"],
@@ -55,6 +56,7 @@
           "chips": {
             "t8112": {
               "physical": [
+                [0, ["0x23b0c4000"], "0x4000"],
                 [1, ["0x23b2c0000"], "0x1000"],
                 [3, ["0x200f04000"], "0x18000"],
                 [8, ["0x27d050000"], "0x4000"],

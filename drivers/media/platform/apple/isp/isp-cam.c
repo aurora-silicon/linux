@@ -546,7 +546,7 @@ static int isp_add_call_sizes(struct apple_isp *isp)
 	struct isp_preset candidate;
 	u32 square = 0;
 
-	presets = devm_kcalloc(isp->dev, sources + ARRAY_SIZE(isp_call_sizes) + 1,
+	presets = devm_kcalloc(isp->dev, sources + ARRAY_SIZE(isp_call_sizes) + 2,
 			       sizeof(*presets), GFP_KERNEL);
 	if (!presets)
 		return -ENOMEM;
@@ -564,6 +564,48 @@ static int isp_add_call_sizes(struct apple_isp *isp)
 			square = max(square, side);
 	}
 	num = isp_append_size(presets, num, sources, (struct coord){ square, square });
+
+	/*
+	 * Expose the full uncropped active sensor frame (e.g. 3040x2880 on
+	 * IMX958 config 6) so userspace GPU dewarp/Center Stage can run on the
+	 * exact uncropped ISP output macOS uses without double-cropping.
+	 */
+	for (unsigned int i = 0; i < sources; i++) {
+		const struct isp_preset *src = &presets[i];
+		const struct cmd_ch_camera_config *cfg;
+		struct coord frame;
+		bool exists = false;
+
+		if (src->index >= isp->num_sensor_configs)
+			continue;
+		cfg = (const struct cmd_ch_camera_config *)
+			isp->sensor_configs[src->index].reply;
+		if (src->input_dim.x != cfg->in_width ||
+		    src->input_dim.y != cfg->in_height ||
+		    !isp_sensor_config_frame(cfg, &frame) ||
+		    frame.x > 16384 || frame.y > 16384)
+			continue;
+		for (unsigned int j = 0; j < num; j++) {
+			if (presets[j].output_dim.x == frame.x &&
+			    presets[j].output_dim.y == frame.y) {
+				exists = true;
+				break;
+			}
+		}
+		if (!exists) {
+			presets[num++] = (struct isp_preset){
+				.index = src->index,
+				.input_dim = src->input_dim,
+				.crop_offset = { 0, 0 },
+				.crop_size = frame,
+				.output_dim = frame,
+				.p010 = src->p010,
+				.max_rate = src->max_rate,
+			};
+			break;
+		}
+	}
+
 	isp->presets = presets;
 	isp->num_presets = num;
 	return 0;
@@ -607,7 +649,7 @@ bool apple_isp_init_desk_view(struct apple_isp *isp)
 static bool fps60 = true;
 module_param(fps60, bool, 0644);
 MODULE_PARM_DESC(fps60,
-		 "T8132: offer 1920x1080, 1280x720 and 640x480 at 60 fps, from the sensor's 60 fps mode (default: on)");
+		 "T8132/T6041: offer 1920x1080, 1280x720 and 640x480 at 60 fps, from the sensor's 60 fps mode (default: on)");
 
 #define ISP_FRAME_RATE_FAST 60
 
@@ -659,6 +701,31 @@ static void isp_ch_desk_view(struct apple_isp *isp, u32 ch)
 		err = isp_cmd_ch_gdc_strength_set(isp, ch, strength);
 	if (err)
 		dev_warn_once(isp->dev, "desk view setup refused: %d\n", err);
+}
+
+static int isp_ch_cache_distortion_data(struct apple_isp *isp, u32 ch)
+{
+	u32 version;
+	int err;
+
+	if (isp->hw->fw_abi != ISP_FW_ABI_H17)
+		return 0;
+
+	devm_kfree(isp->dev, isp->distortion_data);
+	isp->distortion_data = NULL;
+
+	err = isp_cmd_ch_distortion_data_get(isp, ch, &isp->distortion_data);
+	if (err) {
+		dev_dbg(isp->dev, "ch %u: distortion calibration unavailable (%d)\n",
+			ch, err);
+		return READ_ONCE(isp->ipc_error);
+	}
+
+	version = get_unaligned_le32(isp->distortion_data +
+				     ISP_DISTORTION_DATA_VERSION_OFF);
+	dev_info(isp->dev, "ch %u: factory distortion data cached (ver 0x%x, %u bytes)\n",
+		 ch, version, ISP_DISTORTION_DATA_SIZE);
+	return 0;
 }
 
 static int isp_ch_cache_permodule_lsc(struct apple_isp *isp, u32 ch)
@@ -758,6 +825,8 @@ static int isp_ch_cache_sensor_info(struct apple_isp *isp, u32 ch)
 		err = isp_add_call_sizes(isp);
 	if (!err)
 		err = isp_ch_cache_permodule_lsc(isp, ch);
+	if (!err)
+		err = isp_ch_cache_distortion_data(isp, ch);
 
 exit:
 	kfree(args);
@@ -1139,6 +1208,12 @@ static u64 isp_lsc_ratio(u64 m, u64 sum, u64 ref)
 		     LSC_RATIO_MAX);
 }
 
+static bool isp_shading_skip(struct apple_isp *isp, const char *reason)
+{
+	dev_dbg(isp->dev, "setfile: module shading skipped (%s)\n", reason);
+	return false;
+}
+
 /*
  * Correct this module's colour shading from its own NVM measurement.
  *
@@ -1179,15 +1254,17 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 	bool flip;
 	int t;
 
-	if (!sec || !lsc->valid || !lsc->data || lsc_size < 0x54)
-		return false;
+	if (!sec || lsc_size < 0x54)
+		return isp_shading_skip(isp, "missing or short shading section");
+	if (!lsc->valid || !lsc->data)
+		return isp_shading_skip(isp, "missing module grid");
 
 	w = get_unaligned_le16(data + sec + 6);
 	h = get_unaligned_le16(data + sec + 8);
 	plane_w = w / 2;
 	plane_h = h / 2;
 	if (!plane_w || !plane_h || w > 16384 || h > 16384)
-		return false;
+		return isp_shading_skip(isp, "frame dimensions");
 
 	sx = get_unaligned_le16(data + sec + 0xa + 2);
 	sy = get_unaligned_le16(data + sec + 0xa + 4);
@@ -1195,7 +1272,7 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 	gh = get_unaligned_le16(data + sec + 0xa + 16);
 	n = gw * gh;
 	if (!sx || !sy || sx > 1024 || sy > 1024 || gw < 2 || gh < 2)
-		return false;
+		return isp_shading_skip(isp, "grid spacing");
 	/* One grid shared by the four tables, no origin offset. */
 	for (t = 0; t < 4; t++) {
 		const void *rec = data + sec + 0xa + 18 * t;
@@ -1207,30 +1284,30 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 		    get_unaligned_le16(rec + 14) != gw ||
 		    get_unaligned_le16(rec + 16) != gh ||
 		    off + 2ULL * n > lsc_size)
-			return false;
+			return isp_shading_skip(isp, "table layout");
 		tab[t] = data + sec + off;
 	}
 
 	for (int i = 0; i < lsc->num_x; i++) {
 		xq[i] = isp_lsc_coord(lsc->x_coords[i]);
 		if (xq[i] < 0 || (i && xq[i] <= xq[i - 1]))
-			return false;
+			return isp_shading_skip(isp, "horizontal coordinates");
 	}
 	for (int j = 0; j < lsc->num_y; j++) {
 		yq[j] = isp_lsc_coord(lsc->y_coords[j]);
 		if (yq[j] < 0 || (j && yq[j] <= yq[j - 1]))
-			return false;
+			return isp_shading_skip(isp, "vertical coordinates");
 	}
 
 	for (u32 k = 0; k < n; k++)
 		for (t = 0; t < 4; t++)
 			if (!get_unaligned_le16(tab[t] + 2 * k))
-				return false;
+				return isp_shading_skip(isp, "zero stock gain");
 
 	/* The tables cover one colour plane: half the frame's pixels. */
 	cy = (s64)h / 2 + centre_dy;
 	if (cy <= 0 || cy >= h)
-		return false;
+		return isp_shading_skip(isp, "optical centre");
 	ref = min_t(u32, DIV_ROUND_CLOSEST((u32)cy / 2, sy), gh - 1) * gw +
 	      min_t(u32, DIV_ROUND_CLOSEST(w / 4, sx), gw - 1);
 	for (t = 0; t < 4; t++)
@@ -1243,7 +1320,7 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 	for (int f = 0; f < 2; f++) {
 		if (!isp_lsc_point(lsc, xq, yq, ref, gw, sx, sy, plane_w,
 				   plane_h, f, m, &ref_sum))
-			return false;
+			return isp_shading_skip(isp, "zero reference sample");
 		for (t = 0; t < 4; t++)
 			ref_r[t] = div64_u64(ref_sum << 16, m[t]);
 
@@ -1252,7 +1329,7 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 
 			if (!isp_lsc_point(lsc, xq, yq, k, gw, sx, sy, plane_w,
 					   plane_h, f, m, &sum))
-				return false;
+				return isp_shading_skip(isp, "zero interpolated sample");
 			for (t = 0; t < 4; t++)
 				s += get_unaligned_le16(tab[t] + 2 * k);
 			for (t = 0; t < 4; t++) {
@@ -1387,6 +1464,8 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 	if (isp->lsc.valid)
 		isp_setfile_unit_shading(isp, isp->data_surf->virt, len,
 					 &isp->lsc, setfile->snf_centre_dy);
+	else
+		isp_shading_skip(isp, "no valid cached grid");
 	isp_setfile_snf_radial(isp, isp->data_surf->virt, len,
 			       setfile->snf_centre_dy);
 
@@ -1494,23 +1573,21 @@ static bool isp_resolve_mlvnr_preset(struct apple_isp *isp,
 }
 
 /*
- * With a working ANE endpoint, MLVNR for the whole stream: automatic mode
+ * With a working ANE endpoint, run MLVNR for the whole stream: automatic mode
  * (2) from a total gain of 0 and at the stream's frame rate or below, so it
- * never leaves and has nothing to fade out. On the J616s in room light this
- * is as clean as with higher gain thresholds, which only take MLVNR away.
- *
- * With the noise gone, sharpen more than the firmware's 0x80: on the J616s
- * 0xc0 gives clearly crisper edges for little noise, 0xff turns gritty.
- * Without MLVNR the sharpening is mostly grain, so it stays as it is.
+ * never leaves and has nothing to fade out. Keep neutral 0x80 sharpening:
+ * boosting sharpness above 0x80 amplifies residual temporal noise on H17.
  */
-#define ISP_MLVNR_SHARPNESS 0xc0
 #define ISP_DEFAULT_SHARPNESS 0x80
 
+#define ISP_H17_FD_MAX_FACES 10U
+
 /*
- * The H17 firmware finds faces with networks it runs on the ANE, from the
- * same ispane file as MLVNR, and its AE weighs them. It needs the ANE
- * endpoint and the face detection control (on by default); it is enabled
- * with the channel's setup and started once the channel runs.
+ * The H17 firmware finds faces and bodies with networks it runs on the ANE,
+ * from the same ispane file as MLVNR, and its AE/AWB weigh them. It needs
+ * the ANE endpoint and the face detection control (on by default); it is
+ * configured and enabled during channel setup, started before CH_START, and
+ * stopped/disabled on channel stop or start failure.
  */
 static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
 {
@@ -1522,7 +1599,19 @@ static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
 	    !isp->face_detect || !v4l2_ctrl_g_ctrl(isp->face_detect))
 		return 0;
 
-	err = isp_cmd_ch_face_detection_enable(isp, ch);
+	err = isp_cmd_ch_body_detection_control(isp, ch, 1);
+	if (err)
+		dev_warn(isp->dev, "H17 body detection control failed: %d\n",
+			 err);
+	err = isp_cmd_ch_ae_control_body_detection(isp, ch, 1);
+	if (err)
+		dev_warn(isp->dev, "H17 AE body detection failed: %d\n", err);
+	err = isp_cmd_ch_face_detection_config_set(isp, ch,
+						   ISP_H17_FD_MAX_FACES, 0, 1);
+	if (err)
+		dev_warn(isp->dev, "H17 face detection config failed: %d\n",
+			 err);
+	err = isp_cmd_ch_face_detection_enable_mask(isp, ch, 1);
 	if (err)
 		return err;
 	isp->face_detection = true;
@@ -1533,7 +1622,7 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 {
 	int err;
 
-	/* Firmware that kept running after the endpoint failed still has 0xc0. */
+	/* Firmware that kept running after the endpoint failed stays at 0x80. */
 	if (!isp_ane_mlvnr_usable(isp))
 		return isp->ane_failed ?
 			isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS) : 0;
@@ -1549,7 +1638,7 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 						     0);
 	if (err)
 		return err;
-	return isp_cmd_ch_sharpness_set(isp, ch, ISP_MLVNR_SHARPNESS);
+	return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
 }
 
 static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
@@ -1575,7 +1664,7 @@ static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
 		if (err)
 			return err;
 
-		err = isp_cmd_apple_ch_tnr_high_strength_set(isp, ch, 0);
+		err = isp_cmd_apple_ch_tnr_high_strength_set(isp, ch, 1);
 		if (err)
 			return err;
 
@@ -1632,6 +1721,143 @@ static int isp_ch_configure_pools(struct apple_isp *isp, u32 ch)
 							  fmt->strides[0],
 							  fmt->plane_size[1],
 							  fmt->strides[1]);
+}
+
+#define ISP_AWB_COLORSPACE_REC709 0U
+#define ISP_LSC_STRENGTH_AUTO 0xbf800000U /* IEEE-754 -1.0f */
+#define ISP_H17_AE_GAIN_CAP_96X (96U << 8) /* Q8.8 maximum sensor+ISP gain */
+#define ISP_H17_AE_INTEGRATION_TABLE 4U
+#define ISP_H17_AE_METERING_FACE_SCENE 3U
+#define ISP_H17_AE_BIAS_NEUTRAL 0x100U /* Q8.8 1.0x neutral exposure bias */
+#define ISP_H17_AE_STABILITY 16U
+#define ISP_H17_AE_STABILITY_TO_STABLE 8U
+#define ISP_H17_AE_2WAYSPEED_SYMMETRIC ((28U << 8) | 28U)
+
+static int isp_ch_configure_h17_pipeline(struct apple_isp *isp, u32 ch,
+					 const struct isp_preset *active)
+{
+	int err;
+
+	err = isp_cmd_ch_ae_gain_cap_set(isp, ch, ISP_H17_AE_GAIN_CAP_96X);
+	if (err)
+		dev_warn(isp->dev, "H17 AE gain cap failed: %d\n", err);
+
+	err = isp_cmd_ch_ltm_gamma_set(isp, ch, 0);
+	if (err)
+		dev_warn(isp->dev, "H17 LTM gamma failed: %d\n", err);
+	err = isp_cmd_ch_ltm_mode_set(isp, ch, 1);
+	if (err)
+		dev_warn(isp->dev, "H17 LTM mode failed: %d\n", err);
+	err = isp_cmd_ch_hdrc_enable(isp, ch, 0);
+	if (err)
+		dev_warn(isp->dev, "H17 HDRC disable failed: %d\n", err);
+	err = isp_cmd_apple_ch_awb_rgb_colorspace_set(isp, ch,
+						      ISP_AWB_COLORSPACE_REC709);
+	if (err)
+		dev_warn(isp->dev, "H17 AWB RGB colorspace failed: %d\n", err);
+	err = isp_cmd_ch_car_enable(isp, ch, 1);
+	if (err)
+		dev_warn(isp->dev, "H17 CAR enable failed: %d\n", err);
+
+	err = isp_cmd_ch_rnf_strength_set(isp, ch, 0, ISP_DEFAULT_SHARPNESS);
+	if (err)
+		dev_warn(isp->dev, "H17 RNF strength failed: %d\n", err);
+
+	err = isp_cmd_ch_knob_manual_control(isp, ch, true);
+	if (err)
+		dev_warn(isp->dev, "H17 knob manual enable failed: %d\n", err);
+
+	err = isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
+	if (err)
+		dev_warn(isp->dev, "H17 sharpness failed: %d\n", err);
+
+	err = isp_cmd_ch_lce_knob_set(isp, ch, 0, ISP_DEFAULT_SHARPNESS);
+	if (err)
+		dev_warn(isp->dev, "H17 LCE knob failed: %d\n", err);
+
+	err = isp_cmd_ch_mbnr_enable(isp, ch, 0, ISP_MBNR_MODE_ENABLE, 0);
+	if (err)
+		return err;
+
+	err = isp_cmd_ch_mbnr_config(isp, ch, 0, ISP_DEFAULT_SHARPNESS);
+	if (err)
+		dev_warn(isp->dev, "H17 MBNR config failed: %d\n", err);
+
+	err = isp_cmd_ch_ycchistogram_enable(isp, ch, 0);
+	if (err)
+		dev_warn(isp->dev, "H17 YCC histogram disable failed: %d\n", err);
+
+	if (isp_ane_mlvnr_usable(isp) && !isp_stream_is_desk(isp)) {
+		err = isp_cmd_ch_semantic_video_enable(isp, ch, 1);
+		if (err)
+			dev_warn(isp->dev, "H17 semantic video failed: %d\n",
+				 err);
+		err = isp_cmd_ch_semantic_awb_enable(isp, ch, 1);
+		if (err)
+			dev_warn(isp->dev, "H17 semantic AWB failed: %d\n",
+				 err);
+	}
+
+	err = isp_cmd_ch_cpp_mode_set(isp, ch, 1);
+	if (err)
+		dev_warn(isp->dev, "H17 CPP mode failed: %d\n", err);
+	err = isp_cmd_ch_lsc_strength_set(isp, ch, ISP_LSC_STRENGTH_AUTO);
+	if (err)
+		dev_warn(isp->dev, "H17 LSC strength failed: %d\n", err);
+
+	if (active->max_rate <= ISP_FRAME_RATE_DEFAULT) {
+		err = isp_cmd_ch_sifr_skip_interval_set(isp, ch, 1);
+		if (err)
+			dev_warn(isp->dev, "H17 SIFR skip failed: %d\n", err);
+		err = isp_cmd_ch_hr_enable(isp, ch, 0, 1);
+		if (err)
+			dev_warn(isp->dev, "H17 HR enable failed: %d\n", err);
+		err = isp_cmd_ch_vhdr_dovi_metadata_enable(isp, ch, 0);
+		if (err)
+			dev_warn(isp->dev, "H17 VHDR DoVi failed: %d\n", err);
+		err = isp_cmd_ch_vhdr_enable(isp, ch, 0);
+		if (err)
+			dev_warn(isp->dev, "H17 VHDR disable failed: %d\n", err);
+	}
+
+	err = isp_cmd_ch_ae_integration_table_set(isp, ch,
+						  ISP_H17_AE_INTEGRATION_TABLE);
+	if (err)
+		dev_warn(isp->dev, "H17 AE integration table failed: %d\n", err);
+
+	err = isp_cmd_ch_knob_manual_control(isp, ch, false);
+	if (err)
+		dev_warn(isp->dev, "H17 knob manual disable failed: %d\n", err);
+
+	err = isp_cmd_apple_ch_ae_fd_scene_metering_config_set(isp, ch);
+	if (err)
+		dev_warn(isp->dev, "H17 AE FD scene metering failed: %d\n", err);
+	err = isp_cmd_apple_ch_ae_metering_mode_set(isp, ch,
+						    ISP_H17_AE_METERING_FACE_SCENE);
+	if (err)
+		return err;
+	err = isp_cmd_ch_ae_bias_exposure_set(isp, ch, ISP_H17_AE_BIAS_NEUTRAL,
+					      0);
+	if (err)
+		dev_warn(isp->dev, "H17 AE bias failed: %d\n", err);
+	err = isp_cmd_ch_ae_stability_set(isp, ch, ISP_H17_AE_STABILITY);
+	if (err)
+		return err;
+	err = isp_cmd_ch_ae_stability_to_stable_set(isp, ch,
+						    ISP_H17_AE_STABILITY_TO_STABLE);
+	if (err)
+		return err;
+	err = isp_cmd_ch_ae_2wayspeed_set(isp, ch,
+					  ISP_H17_AE_2WAYSPEED_SYMMETRIC);
+	if (err)
+		dev_warn(isp->dev, "H17 AE 2-way speed failed: %d\n", err);
+
+	err = isp_cmd_apple_ch_awb_temporal_stabilizer_set(isp, ch, 1);
+	if (err)
+		dev_warn(isp->dev, "H17 AWB temporal stabilizer failed: %d\n",
+			 err);
+
+	return 0;
 }
 
 static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
@@ -1701,6 +1927,12 @@ select_config:
 	if (err)
 		return err;
 
+	if (h17 && !isp_is_p010(isp)) {
+		err = isp_ch_configure_h17_pipeline(isp, ch, &active);
+		if (err)
+			return err;
+	}
+
 	err = isp_cmd_ch_crop_set(isp, ch, active.crop_offset.x,
 				  active.crop_offset.y,
 				  active.crop_size.x,
@@ -1747,32 +1979,28 @@ select_config:
 	if (err)
 		return err;
 
-	err = isp_cmd_ch_mbnr_enable(isp, ch, 0, ISP_MBNR_MODE_ENABLE, 1);
-	if (err)
-		return err;
-
-	/*
-	 * These face metering values come from older firmware. The H17
-	 * firmware starts with its own, which its face-aware AE uses.
-	 */
 	if (!h17) {
+		err = isp_cmd_ch_mbnr_enable(isp, ch, 0, ISP_MBNR_MODE_ENABLE, 1);
+		if (err)
+			return err;
+
 		err = isp_cmd_apple_ch_ae_fd_scene_metering_config_set(isp,
 								       ch);
 		if (err)
 			return err;
+
+		err = isp_cmd_apple_ch_ae_metering_mode_set(isp, ch, 3);
+		if (err)
+			return err;
+
+		err = isp_cmd_ch_ae_stability_set(isp, ch, 32);
+		if (err)
+			return err;
+
+		err = isp_cmd_ch_ae_stability_to_stable_set(isp, ch, 20);
+		if (err)
+			return err;
 	}
-
-	err = isp_cmd_apple_ch_ae_metering_mode_set(isp, ch, 3);
-	if (err)
-		return err;
-
-	err = isp_cmd_ch_ae_stability_set(isp, ch, 32);
-	if (err)
-		return err;
-
-	err = isp_cmd_ch_ae_stability_to_stable_set(isp, ch, 20);
-	if (err)
-		return err;
 
 	err = isp_cmd_ch_sif_pixel_format_set(isp, ch);
 	if (err)
@@ -1991,6 +2219,7 @@ static bool apple_isp_privacy_bypassed(void)
 
 int apple_isp_start_capture(struct apple_isp *isp)
 {
+	bool fd_started = false;
 	int err;
 
 	/* A supported indicator must confirm a present. */
@@ -2011,18 +2240,49 @@ int apple_isp_start_capture(struct apple_isp *isp)
 	/* Serviced from before the channel starts... */
 	apple_isp_wdt_start(isp);
 
-	err = isp_cmd_ch_start(isp, 0); // TODO channel mask
-	if (err) {
-		apple_isp_wdt_stop(isp);
-		return err;
-	}
-
-	/* The stream does not depend on it. */
+	/* Start H17 face detection after privacy approval and before CH_START. */
 	if (isp->face_detection) {
 		int ret = isp_cmd_ch_face_detection_start(isp, isp->current_ch);
 
 		if (ret)
-			dev_warn(isp->dev, "face detection not started: %d\n", ret);
+			dev_warn(isp->dev, "face detection not started: %d\n",
+				 ret);
+		else
+			fd_started = true;
+	}
+
+	err = isp_cmd_ch_start(isp, 0); // TODO channel mask
+	if (err) {
+		if (fd_started) {
+			isp_cmd_ch_face_detection_stop(isp, isp->current_ch);
+			isp_cmd_ch_face_detection_disable(isp, isp->current_ch);
+			isp->face_detection = false;
+		}
+		apple_isp_wdt_stop(isp);
+		return err;
+	}
+
+	/* The stream does not depend on post-start histogram or AE refresh. */
+	if (isp->hw->fw_abi == ISP_FW_ABI_H17 && !isp_is_p010(isp)) {
+		int ret;
+
+		ret = isp_cmd_ch_histogram_enable(isp, isp->current_ch, 1);
+		if (ret)
+			dev_warn(isp->dev, "H17 histogram enable failed: %d\n",
+				 ret);
+		ret = isp_cmd_apple_ch_ae_fd_scene_metering_config_set(isp,
+								       isp->current_ch);
+		if (ret)
+			dev_warn(isp->dev,
+				 "H17 post-start AE FD scene failed: %d\n",
+				 ret);
+		ret = isp_cmd_apple_ch_ae_metering_mode_set(isp,
+							    isp->current_ch,
+							    ISP_H17_AE_METERING_FACE_SCENE);
+		if (ret)
+			dev_warn(isp->dev,
+				 "H17 post-start AE metering failed: %d\n",
+				 ret);
 	}
 
 	return 0;
@@ -2033,8 +2293,14 @@ void apple_isp_stop_capture(struct apple_isp *isp)
 	bool drained = false;
 
 	if (!isp->ipc_failed && isp->fw_state == ISP_FW_RUNNING &&
-	    !isp_cmd_ch_stop(isp, 0)) /* TODO channel mask */
+	    !isp_cmd_ch_stop(isp, 0)) { /* TODO channel mask */
+		if (isp->face_detection) {
+			isp_cmd_ch_face_detection_stop(isp, isp->current_ch);
+			isp_cmd_ch_face_detection_disable(isp, isp->current_ch);
+			isp->face_detection = false;
+		}
 		drained = !isp_cmd_ch_buffer_return(isp, isp->current_ch);
+	}
 
 	/* Without a drain receipt stop_camera() halts the firmware before clearing it. */
 	apple_isp_wdt_stop(isp);

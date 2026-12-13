@@ -76,7 +76,8 @@
 /* CHIE: bit 3 (0x08) cuts external power inflow on modern Apple Silicon SMC */
 #define CHIE_INFLOW_OFF			BIT(3)
 #define CHWA_FIXED_END_THRESHOLD	80
-#define CHWA_PROP_WRITE_THRESHOLD	95
+/* Round to the nearer of the fixed limit and 100%. Keep the limit on a tie. */
+#define CHWA_END_MIDPOINT		((CHWA_FIXED_END_THRESHOLD + 100) / 2)
 
 #define MACSMC_MAX_BATT_PROPS		50
 #define MACSMC_MAX_AC_PROPS		10
@@ -402,15 +403,16 @@ static unsigned int macsmc_battery_charge_behaviours(struct macsmc_power *power)
 {
 	unsigned int behaviours = 0;
 
-	if (power->has_ch0i || power->has_ch0c || power->has_chte ||
-	    power->has_chls || power->has_chie)
-		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
 	if (power->has_ch0i || power->has_ch0j || power->has_chie)
 		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE);
 	if (power->has_chte || power->has_ch0c || power->has_chls)
 		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
 	if (power->has_chls)
 		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO_DISCHARGE);
+
+	/* Every supported override can be released by selecting auto. */
+	if (behaviours)
+		behaviours |= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO);
 
 	return behaviours;
 }
@@ -729,6 +731,12 @@ static int macsmc_battery_read_charge_counter(struct macsmc_power *power,
 	return 0;
 }
 
+/* Scale the SMC reading before narrowing to the power supply ABI. */
+static int macsmc_power_scale(s64 value, int scale)
+{
+	return clamp_t(s64, value * scale, INT_MIN, INT_MAX);
+}
+
 static int macsmc_battery_get_property(struct power_supply *psy,
 				       enum power_supply_property psp,
 				       union power_supply_propval *val)
@@ -804,7 +812,7 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 		ret = apple_smc_read_s32(power->smc, SMC_KEY(B0AP), &vs32);
 		if (ret < 0)
 			break;
-		val->intval = vs32 * 1000;
+		val->intval = macsmc_power_scale(vs32, 1000);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(BITV), &vu16);
@@ -817,7 +825,7 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(BVVN), &vu16);
 		if (ret < 0)
 			break;
-		val->intval = vu16 * 1000 * power->num_cells;
+		val->intval = macsmc_power_scale(vu16, 1000 * power->num_cells);
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MIN:
 		/* Lifetime min */
@@ -873,19 +881,20 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0DC), &vu16);
 		if (ret < 0)
 			break;
-		val->intval = vu16 * power->nominal_voltage_mv;
+		val->intval = macsmc_power_scale(vu16, power->nominal_voltage_mv);
 		break;
 	case POWER_SUPPLY_PROP_ENERGY_FULL:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0FC), &vu16);
 		if (ret < 0)
 			break;
-		val->intval = vu16 * power->nominal_voltage_mv;
+		val->intval = macsmc_power_scale(vu16, power->nominal_voltage_mv);
 		break;
 	case POWER_SUPPLY_PROP_ENERGY_NOW:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0RM), &vu16);
 		if (ret < 0)
 			break;
-		val->intval = macsmc_b0rm_to_mah(power, vu16) * power->nominal_voltage_mv;
+		vu16 = macsmc_b0rm_to_mah(power, vu16);
+		val->intval = macsmc_power_scale(vu16, power->nominal_voltage_mv);
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(B0AT), &vu16);
@@ -969,22 +978,13 @@ static int macsmc_battery_set_charge_property(struct macsmc_power *power,
 {
 	lockdep_assert_held(&power->charge_lock);
 
-	if ((psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
-	     psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD) &&
-	    (val->intval < 0 || val->intval > 100))
-		return -EINVAL;
-
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		return macsmc_battery_set_charge_behaviour(power, val->intval);
-	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
-		/*
-			* Ignore, we allow writes so userspace isn't confused but this is
-			* not configurable independently, it always is end - 5 or 100 depending
-			* on the end_threshold setting.
-			*/
-		return 0;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		if (val->intval < 0 || val->intval > 100)
+			return -EINVAL;
+
 		if (power->has_chls) {
 			u16 kval;
 			int ret;
@@ -1013,7 +1013,7 @@ static int macsmc_battery_set_charge_property(struct macsmc_power *power,
 			return apple_smc_write_u16(power->smc, SMC_KEY(CHLS), kval);
 		} else if (power->has_chwa) {
 			return apple_smc_write_flag(power->smc, SMC_KEY(CHWA),
-							val->intval <= CHWA_PROP_WRITE_THRESHOLD);
+						    val->intval <= CHWA_END_MIDPOINT);
 		} else {
 			return -EINVAL;
 		}
@@ -1043,8 +1043,8 @@ static int macsmc_battery_property_is_writeable(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
 		return true;
-	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		/* The start threshold follows the end threshold on both keys. */
 		return power->has_chwa || power->has_chls;
 	default:
 		return false;
@@ -1101,7 +1101,7 @@ static int macsmc_ac_get_property(struct power_supply *psy,
 		ret = apple_smc_read_u32(power->smc, SMC_KEY(ACPW), &vu32);
 		if (ret < 0)
 			break;
-		val->intval = vu32 * 1000;
+		val->intval = macsmc_power_scale(vu32, 1000);
 		break;
 	case POWER_SUPPLY_PROP_POWER_NOW:
 		ret = macsmc_ac_read_power_now(power, &val->intval);
