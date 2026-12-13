@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 
@@ -1537,6 +1538,113 @@ pub mod g16 {
         assert_eq!(p.needed_slots(),g16::hw::sizes::BASE_PB_SLOTS);
         // Normal cross-VM switch back to VM1 reuses displaced slot 0 rather than claiming slot 2.
         assert_eq!(p.pick_slot(&vm1,false),Some(0));
+    }
+
+    // Runnable independently with --exact resources::g15c_scs_intervals.
+    #[test]
+    fn g15c_scs_intervals() {
+        use g16::hw::{client as c, sizes};
+        use g16::slots::Placement;
+        use std::ops::Range;
+
+        let lower = __LOWER_ALIAS__;
+        let count = sizes::SCS_COMPUTE_UNITS as u64;
+        let render = sizes::BASE_PB_SLOTS as u64;
+        assert_eq!((count, render), (2, 2));
+        let compute_pair = c::scs_compute_pool(0)..c::scs_compute_pool(count);
+        let render_pair = c::scs_render_pool(0)..c::scs_render_pool(render);
+        assert_eq!(compute_pair, 0x7060000000..0x7080000000);
+        assert_eq!(render_pair, 0x70d0000000..0x70f0000000);
+        assert_eq!(lower.start, 0x70f1000000);
+        assert_eq!(lower.end, __SELF_CHECK__);
+        assert!(lower.end + g16::hw::PAGE <= c::CLIENT_APERTURE.end);
+        assert_eq!(c::DYNAMIC.end, compute_pair.start);
+        assert_eq!(c::pb_heap(0) + c::PB_HEAP_SIZE, render_pair.start);
+        let stride = c::SCS_POOL_WINDOW;
+        let max = Placement::Scs { seeds: g16::rt::MAX_SCS_SEEDS };
+        assert_eq!(max.check(), Ok(()));
+        assert_eq!(max.seeds(), 64512);
+        assert_eq!(Placement::Scs { seeds: max.seeds() + 512 }.check(), Err(E2BIG));
+        let rows = max.seeds() as usize / g16::rt::SEEDS_PER_ROW as usize;
+        assert!(rows * g16::fw::buffer::uma_pools::POOL_TABLE_STRIDE <= 0x4000);
+        for i in 0..count {
+            assert_eq!(max.freelist(i) + max.freelist_bytes() as u64, c::scs_compute_pool(i + 1));
+            assert_eq!(c::scs_render_pool(i) + g16::rt::window_bytes(max.seeds()),
+                       c::scs_render_pool(i + 1));
+            assert!(max.list(i) + 0x4000 <= max.state(i) + c::COMPUTE_PREEMPT_OFF);
+            assert!(max.state(i) + c::COMPUTE_CONTEXT_OFF + 0x80000 <= c::scs_compute_records(i + 1));
+            let record = c::scs_render_records(i);
+            assert!(record + c::RENDER_LIST_OFF + 0x4000 <= record + c::RENDER_DESCRIPTOR_OFF);
+            assert!(record + c::RENDER_DESCRIPTOR_OFF + 0x4000 <= c::render_base(i + 1));
+        }
+        assert!(c::scs_compute_records(count) <= c::PB_HEAP);
+        assert_eq!((sizes::BASE_RENDER_SLOTS, sizes::RENDER_SLOTS), (2, 48));
+        for i in 0..sizes::RENDER_SLOTS as u64 {
+            let (tpc, map) = if i < sizes::BASE_RENDER_SLOTS as u64 {
+                (c::TPC_SIZE, c::TILEMAP_SIZE)
+            } else {
+                (c::TPC_SLOT_SIZE, c::TILEMAP_SLOT_SIZE)
+            };
+            assert!(c::TPC + c::pass_off(i) + tpc <= c::pass_tilemap(i));
+            assert!(c::pass_tilemap(i) + map <= c::pass_base(i + 1));
+            assert!(c::pass_base(i + 1) <= c::DYNAMIC.start);
+        }
+
+        // Half-open ranges allow touching endpoints. Mutate just the stride.
+        let overlaps = |a: Range<u64>, b: Range<u64>| a.start < b.end && b.start < a.end;
+        let ct = c::CT..c::CT + c::CT_SIZE;
+        let large = c::large_compute_pool(0)..c::large_compute_pool(sizes::LARGE_COMPUTE_UMA_WINDOWS as u64);
+        for (width, collision) in [(stride, false), (2 * stride, true)] {
+            let pair = |start: u64, n: u64| start..start.checked_add(n.checked_mul(width).unwrap()).unwrap();
+            assert_eq!(overlaps(pair(compute_pair.start, count), ct.clone()), collision);
+            assert_eq!(overlaps(pair(compute_pair.start, count), large.clone()), collision);
+            assert_eq!(overlaps(pair(render_pair.start, render), lower.clone()), collision);
+            assert_eq!(pair(render_pair.start, render).end > c::CLIENT_APERTURE.end, collision);
+        }
+    }
+
+    #[test]
+    fn g15c_render_scs_population_is_atomic_and_immutable() {
+        use g16::{object::{Factory, FAIL_FW_ALLOC}, rt::ScsSeeds};
+        __SCS_POOLS__
+        struct Arena {
+            pools: PoolSet,
+            scs: sync::SetOnce<ScsPools>,
+        }
+        impl Arena {
+            __ENSURE_SCS__
+        }
+        let vm = mmu::Vm::new();
+        let mut base = Objects::new();
+        let arena = Arena { pools: PoolSet::new(&mut base, &Factory).unwrap(), scs: sync::SetOnce::new() };
+        let one = ScsSeeds { needed: 48640, pool: 48640 };
+        // Warm both descriptor leases so failure indices cover just the private
+        // auxiliary, pool, freelist and row table of each base allocator.
+        let mut warm = Objects::new();
+        drop(arena.pools.scs(&mut warm, &Factory, one.pool).unwrap());
+        drop(warm);
+        for failure in 1..=8 {
+            FAIL_FW_ALLOC.with(|c| c.set(failure));
+            assert_eq!(arena.ensure_scs(&Factory, &vm, one), Err(ENOMEM));
+            assert!(arena.scs.as_ref().is_none());
+            assert_eq!(arena.pools.seeds(), g16::rt::BASE_SEEDS);
+        }
+        arena.ensure_scs(&Factory, &vm, one).unwrap();
+        let scs = arena.scs.as_ref().unwrap();
+        let objects = &scs._objects.objects;
+        for i in 0..2 {
+            let start = g16::hw::client::scs_render_pool(i);
+            for (address, size) in [(start, 190 << 20), (start + (190 << 20), 4 << 20)] {
+                let obj = objects.iter().find(|obj| obj.gva == Some(address)).unwrap();
+                assert_eq!(obj.size, size);
+                assert!(base.objects.iter().all(|b| b.gva != obj.gva));
+            }
+        }
+        arena.ensure_scs(&Factory, &vm, one).unwrap();
+        let larger = ScsSeeds { needed: 49152, pool: 49152 };
+        assert_eq!(arena.ensure_scs(&Factory, &vm, larger), Err(E2BIG));
+        assert_eq!(arena.scs.as_ref().unwrap().pools.seeds(), one.pool);
+        assert_eq!(arena.pools.seeds(), g16::rt::BASE_SEEDS);
     }
 
     #[test]fn render_allocators_use_distinct_uma_slots_within_firmware_window(){
@@ -6296,6 +6404,14 @@ budget += r'''
 source=source.replace('__BUDGET__',budget.replace('//!','//'))
 source = source.replace('__LIVE_TOKEN__' ,item((production/'vm.rs').read_text(),'pub(crate) struct LiveToken')).replace('__LIVE_DROP__',item((production/'vm.rs').read_text(),'impl Drop for LiveToken'))
 resources_source = (production/'resources.rs').read_text()
+aliases = re.findall(r'^\s+(0x[0-9a-f]+\.\.0x[0-9a-f]+),$', (production/'object.rs').read_text(), re.M)
+assert len(aliases) == 1, aliases
+self_check = re.search(r'const SELF_CHECK_LOWER: u64 = (0x[0-9a-f]+);', hw)[1]
+source = (source.replace('__LOWER_ALIAS__', aliases[0])
+          .replace('__SELF_CHECK__', self_check)
+          .replace('__SCS_POOLS__', item(resources_source, 'pub(crate) struct ScsPools {'))
+          .replace('__ENSURE_SCS__', item(resources_source, 'fn ensure_scs(')
+                   .replace('super::rt::ScsSeeds', 'ScsSeeds')))
 for placeholder, source_text, declaration in (
     ('__WAKE_PUBLISH__', mod_source, 'pub(crate) fn wake_publish('),
     ('__WAKE_CLOSED_VM_RECLAIM__', mod_source, 'pub(crate) fn wake_closed_vm_reclaim('),
@@ -6600,7 +6716,7 @@ for command in [
     (out/'resource-host.log').write_text(log)
     if result.returncode:
         raise SystemExit(result.returncode)
-files = ['graph.rs', 'slots.rs', 'pools.rs', 'pools/lifetime.rs', 'pools/uma_shrink.rs', 'fw/buffer.rs', 'fw/graph.rs', 'fw/work.rs', 'hw.rs', 'resources.rs', 'budget.rs', 'mod.rs', 'poll.rs', 'vm.rs']
+files = ['object.rs', 'rt.rs', 'graph.rs', 'slots.rs', 'pools.rs', 'pools/lifetime.rs', 'pools/uma_shrink.rs', 'fw/buffer.rs', 'fw/graph.rs', 'fw/work.rs', 'hw.rs', 'resources.rs', 'budget.rs', 'mod.rs', 'poll.rs', 'vm.rs']
 test_count = int(next(line.split()[3] for line in log.splitlines() if line.startswith('test result: ok.')))
 (out/'resource-host.json').write_text(json.dumps({
     'result': 'pass', 'tests': test_count,

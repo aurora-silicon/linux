@@ -137,8 +137,8 @@ impl Backend {
         let Some(firmware) = (*state).as_deref_mut() else {
             return Ok(());
         };
-        // A pair of this context that holds guilty work counts for a kill only after a restart
-        // since this close (`Pair::guilty_for_kill`). Only the first close counts: the kernel
+        // A pair of this context that holds guilty work counts for a kill from this close on
+        // (`Pair::guilty_for_kill`). Only the first close counts: the kernel
         // may have closed this queue on its client's behalf already (`Firmware::close_failed_owners`),
         // and its teardown entry may be released and reclaimed since. Closing it again would
         // release its scheduler twice.
