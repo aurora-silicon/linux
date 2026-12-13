@@ -3111,6 +3111,29 @@ static void fabric_t8132_clock_refused_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, refused);
 }
 
+static void fabric_hdmi_hpd_retrain_test(struct kunit *test)
+{
+	/* Long HPD drop while DPTX stayed connected and mode valid: retrain. */
+	KUNIT_EXPECT_TRUE(test,
+			  dcp_hdmi_hpd_retrain_needed(true, true, true, false, true, false));
+	/* Initial connect (not previously connected): no retrain. */
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_hpd_retrain_needed(false, true, true, false, true, false));
+	/* No prior HPD drop observed: no retrain. */
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_hpd_retrain_needed(true, false, true, false, true, false));
+	/* Mode already invalid (DCP already unplugged) or changing: no retrain. */
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_hpd_retrain_needed(true, true, false, false, true, false));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_hpd_retrain_needed(true, true, true, true, true, false));
+	/* Connector not connected or pipeline borrowed by Type-C: no retrain. */
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_hpd_retrain_needed(true, true, true, false, false, false));
+	KUNIT_EXPECT_FALSE(test,
+			   dcp_hdmi_hpd_retrain_needed(true, true, true, false, true, true));
+}
+
 static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_t8132_clock_refused_test),
 	KUNIT_CASE(fabric_t6050_merged_limit_test),
@@ -3176,6 +3199,7 @@ static struct kunit_case fabric_tests[] = {
 	KUNIT_CASE(fabric_effect_s50f_test),
 	KUNIT_CASE(fabric_effect_failure_test),
 	KUNIT_CASE(fabric_effect_deactivate_failure_test),
+	KUNIT_CASE(fabric_hdmi_hpd_retrain_test),
 	{}
 };
 
