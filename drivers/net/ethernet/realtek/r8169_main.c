@@ -1802,6 +1802,11 @@ static int rtl8169_get_regs_len(struct net_device *dev)
 	return R8169_REGS_SIZE;
 }
 
+static bool rtl_supports_jumbo_tx_csum(enum mac_version ver)
+{
+	return ver <= RTL_GIGA_MAC_VER_06 || ver == RTL_GIGA_MAC_VER_65;
+}
+
 static netdev_features_t rtl8169_fix_features(struct net_device *dev,
 	netdev_features_t features)
 {
@@ -1810,13 +1815,11 @@ static netdev_features_t rtl8169_fix_features(struct net_device *dev,
 	if (dev->mtu > TD_MSS_MAX)
 		features &= ~NETIF_F_ALL_TSO;
 
-	if (dev->mtu > ETH_DATA_LEN &&
-	    tp->mac_version > RTL_GIGA_MAC_VER_06) {
-		/* RTL8125CP: Tx checksum offload keeps working with jumbo frames. */
-		if (tp->mac_version == RTL_GIGA_MAC_VER_65)
+	if (dev->mtu > ETH_DATA_LEN) {
+		if (tp->mac_version > RTL_GIGA_MAC_VER_06)
 			features &= ~NETIF_F_ALL_TSO;
-		else
-			features &= ~(NETIF_F_CSUM_MASK | NETIF_F_ALL_TSO);
+		if (!rtl_supports_jumbo_tx_csum(tp->mac_version))
+			features &= ~NETIF_F_CSUM_MASK;
 	}
 
 	return features;
@@ -5831,7 +5834,7 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 
 	if (jumbo_max)
 		netdev_info(dev, "jumbo features [frames: %d bytes, tx checksumming: %s]\n",
-			    jumbo_max, tp->mac_version <= RTL_GIGA_MAC_VER_06 ?
+			    jumbo_max, rtl_supports_jumbo_tx_csum(tp->mac_version) ?
 			    "ok" : "ko");
 
 	if (tp->dash_type != RTL_DASH_NONE) {
