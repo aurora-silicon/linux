@@ -2869,13 +2869,32 @@ err_unlock_flag:
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 }
 
+void iomfb_ioreport_show(struct seq_file *m,
+			 const struct dcp_m4_ioreport_sample *sample)
+{
+	unsigned int i;
+
+	seq_printf(m, "timestamp=%llu\n", sample->timestamp);
+	seq_printf(m, "channels=%u\n", sample->channels);
+	seq_printf(m, "frame_count=%llu\n", sample->frame_count);
+	seq_printf(m, "bl_frame_count=%llu\n", sample->bl_frame_count);
+	seq_printf(m, "duration_exp=%llu\n", sample->duration_exp);
+	seq_puts(m, "scanout_subframes=");
+	for (i = 0; i < sample->scanout_count; i++)
+		seq_printf(m, "%s%llu", i ? "," : "", sample->scanout_subframes[i]);
+	seq_putc(m, '\n');
+	seq_puts(m, "swap_subframes=");
+	for (i = 0; i < sample->swap_count; i++)
+		seq_printf(m, "%s%llu", i ? "," : "", sample->swap_subframes[i]);
+	seq_putc(m, '\n');
+}
+
 static int iomfb_v27_ioreport_show(struct seq_file *m, void *unused)
 {
 	struct apple_dcp *dcp = m->private;
 	struct dcp_m4_ioreport_sample sample;
 	void *buf;
 	size_t size, len = 0;
-	unsigned int i;
 	int ret;
 
 	if (!dcp)
@@ -2914,19 +2933,7 @@ static int iomfb_v27_ioreport_show(struct seq_file *m, void *unused)
 	if (ret)
 		return ret;
 
-	seq_printf(m, "timestamp=%llu\n", sample.timestamp);
-	seq_printf(m, "channels=%u\n", sample.channels);
-	seq_printf(m, "frame_count=%llu\n", sample.frame_count);
-	seq_printf(m, "bl_frame_count=%llu\n", sample.bl_frame_count);
-	seq_printf(m, "duration_exp=%llu\n", sample.duration_exp);
-	seq_puts(m, "scanout_subframes=");
-	for (i = 0; i < sample.scanout_count; i++)
-		seq_printf(m, "%s%llu", i ? "," : "", sample.scanout_subframes[i]);
-	seq_putc(m, '\n');
-	seq_puts(m, "swap_subframes=");
-	for (i = 0; i < sample.swap_count; i++)
-		seq_printf(m, "%s%llu", i ? "," : "", sample.swap_subframes[i]);
-	seq_putc(m, '\n');
+	iomfb_ioreport_show(m, &sample);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(iomfb_v27_ioreport);
