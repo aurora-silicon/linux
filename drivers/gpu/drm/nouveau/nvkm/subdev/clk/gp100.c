@@ -2656,12 +2656,16 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 	    (u32)cur_uv > clk->boot_uv && nvkm_volt_can_set(device->volt) &&
 	    clk->boot_uv >= device->volt->min_uv &&
 	    gp100_clk_slaves_synced(clk, cur_khz)) {
+		int ret;
+
 		/*
-		 * Start a deferred drop or resume one that made progress.
-		 * The setter rechecks the running clock and native PWM.
-		 * Consume either event once, even if the drop times out.
+		 * A drop deferred by a slave fault starts here, not in apply.
+		 * Let the next guard finish a late step only after observing
+		 * progress. Never rearm an already resumed drop.
 		 */
-		(void)gp100_volt_drop_uv(device->volt, clk->boot_uv, cur_khz);
+		ret = gp100_volt_drop_uv(device->volt, clk->boot_uv, cur_khz);
+		if (sync_boot && ret == -ETIMEDOUT)
+			clk->boot_drop_from_uv = cur_uv;
 	}
 
 out_unlock:

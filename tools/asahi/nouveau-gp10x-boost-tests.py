@@ -1242,7 +1242,7 @@ static void test_late_boot_drop(void)
 {
 	enum {
 		PIN, UNPIN, ROUNDED, TIMEOUT_AGAIN, REJECTED, NO_PROGRESS,
-		READ_ONLY, AT_BOOT, HIGH_FLOOR, FAN_LOST, CASES
+		READ_ONLY, AT_BOOT, HIGH_FLOOR, FAN_LOST, DEFERRED, DEFERRED_AGAIN, CASES
 	};
 
 	for (int i = 0; i < CASES; i++) {
@@ -1254,10 +1254,12 @@ static void test_late_boot_drop(void)
 		};
 		struct nvkm_bios b = { .ceiling = HWMAX, .threshold_uv = 750000 };
 		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
-		bool unpin = i == UNPIN || i == FAN_LOST;
+		bool deferred = i == DEFERRED || i == DEFERRED_AGAIN;
+		bool again = i == TIMEOUT_AGAIN || i == DEFERRED_AGAIN;
+		bool unpin = i == UNPIN || i == FAN_LOST || i == DEFERRED;
 		u32 rate = unpin ? 1215000 : 1080000;
-		bool finish = i == PIN || i == UNPIN || i == ROUNDED;
-		int writes = finish || i == TIMEOUT_AGAIN || i == FAN_LOST ? 2 : 1;
+		bool finish = i == PIN || i == UNPIN || i == ROUNDED || i == DEFERRED;
+		int writes = finish || again || i == FAN_LOST ? 2 : 1;
 
 		c.base.subdev.device = &dev;
 		c.gpc_writable = c.boot_saved = c.reclocked = c.pinned = true;
@@ -1269,17 +1271,24 @@ static void test_late_boot_drop(void)
 		c.staged_valid = true;
 		if (i == REJECTED)
 			v.drop_error = -EIO;
+		c.block_sync = deferred;
 		assert(!gp100_clk_prog(&c.base));
-		assert(v.writes == 1 && c.cur_khz == rate);
-
-		/* An unpinned boot clock normally bypasses the guard. */
 		if (unpin)
 			c.pinned = false;
+		if (deferred) {
+			/* Only the first guard gets to start the voltage drop. */
+			assert(!v.writes && c.boot_sync_pending);
+			c.block_sync = false;
+			gp100_clk_enforce_guard(&c.base);
+			assert(!c.boot_sync_pending);
+		}
+		assert(v.writes == 1 && c.cur_khz == rate);
+
 		if (i != NO_PROGRESS)
 			v.uv = 970000;
 		if (i == READ_ONLY)
 			v.read_only = true;
-		if (i == TIMEOUT_AGAIN)
+		if (again)
 			v.drop_count = 1;
 		if (i == AT_BOOT)
 			v.uv = c.boot_uv;
@@ -1302,7 +1311,7 @@ static void test_late_boot_drop(void)
 		v.max_uv = 1000000;
 		v.read_only = false;
 		v.min_uv = 700000;
-		if (i == TIMEOUT_AGAIN)
+		if (again)
 			v.uv = 955000;
 		gp100_clk_enforce_guard(&c.base);
 		assert(v.writes == writes);
