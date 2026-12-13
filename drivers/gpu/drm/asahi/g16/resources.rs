@@ -752,12 +752,13 @@ impl PbRecordPool {
                     .next_pages_slot
                     .checked_mul(PB_PAGES_GPU_STRIDE)
                     .ok_or(ENOMEM)?;
-                let gva = super::hw::client::DYNAMIC
+                let dynamic = super::hw::client::dynamic(factory.wide_render_scs);
+                let gva = dynamic
                     .start
                     .checked_add(offset)
                     .ok_or(ENOMEM)?;
                 let end = gva.checked_add(PB_PAGES_GPU_STRIDE).ok_or(ENOMEM)?;
-                if end > super::hw::client::DYNAMIC.end {
+                if end > dynamic.end {
                     return Err(ENOMEM);
                 }
                 gva

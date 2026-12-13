@@ -190,6 +190,7 @@ struct crypt_config {
 	bool pcore_cpuhp_registered;
 	bool fast_xts;
 	bool nonrot;
+	unsigned int bulk_read_util_min;
 
 	spinlock_t write_thread_lock;
 	struct task_struct *write_thread;
@@ -2337,6 +2338,16 @@ static void kcryptd_crypt(struct work_struct *work)
 		kcryptd_crypt_write_convert(io);
 }
 
+/* Used only for multi-page reads on the threaded, unbound crypt queue. */
+static void kcryptd_bulk_read(struct work_struct *work)
+{
+	struct dm_crypt_io *io = container_of(work, struct dm_crypt_io, work);
+	unsigned int previous = sched_util_min_scope_enter(io->cc->bulk_read_util_min);
+
+	kcryptd_crypt_read_convert(io);
+	sched_util_min_scope_exit(previous);
+}
+
 static void kcryptd_set_worker_uclamp(struct task_struct *task,
 				      unsigned int util_min)
 {
@@ -2474,7 +2485,11 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 		}
 	}
 
-	INIT_WORK(&io->work, kcryptd_crypt);
+	if (cc->bulk_read_util_min && bio_data_dir(io->base_bio) == READ &&
+	    io->base_bio->bi_iter.bi_size > PAGE_SIZE)
+		INIT_WORK(&io->work, kcryptd_bulk_read);
+	else
+		INIT_WORK(&io->work, kcryptd_crypt);
 	queue_work(cc->crypt_queue, &io->work);
 }
 
@@ -3622,6 +3637,39 @@ out_free_caps:
 }
 
 /*
+ * Synchronous ciphers perform the conversion on the worker itself. A
+ * short decryption burst can finish before its utilization estimate rises
+ * enough to leave a small CPU. Request the first capacity above that CPU.
+ */
+static unsigned int crypt_bulk_read_util_min(struct crypt_config *cc)
+{
+	unsigned long smallest = SCHED_CAPACITY_SCALE, largest = 0;
+	unsigned int cpu, i;
+
+	if (!IS_ENABLED(CONFIG_UCLAMP_TASK) || crypt_integrity_aead(cc) ||
+	    test_bit(DM_CRYPT_SAME_CPU, &cc->flags) ||
+	    test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags))
+		return 0;
+
+	for (i = 0; i < cc->tfms_count; i++)
+		if (crypto_tfm_is_async(crypto_skcipher_tfm(cc->cipher_tfm.tfms[i])))
+			return 0;
+
+	for_each_possible_cpu(cpu) {
+		unsigned long capacity = arch_scale_cpu_capacity(cpu);
+
+		smallest = min(smallest, capacity);
+		largest = max(largest, capacity);
+	}
+
+	if (smallest >= largest || smallest >= SCHED_CAPACITY_SCALE)
+		return 0;
+
+	sched_util_min_scope_prepare();
+	return smallest + 1;
+}
+
+/*
  * Construct an encryption mapping:
  * <cipher> [<key>|:<key_size>:<user|logon>:<key_description>] <iv_offset> <dev_path> <start>
  */
@@ -3840,7 +3888,7 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	cc->fast_xts = crypt_can_fast_xts(cc);
 	cc->nonrot = !blk_queue_rot(bdev_get_queue(cc->dev->bdev));
 	crypt_init_pcore_workers(cc);
-
+	cc->bulk_read_util_min = crypt_bulk_read_util_min(cc);
 	spin_lock_init(&cc->write_thread_lock);
 	cc->write_tree = RB_ROOT;
 

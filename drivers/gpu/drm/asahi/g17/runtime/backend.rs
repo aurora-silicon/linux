@@ -137,8 +137,8 @@ impl Backend {
         let Some(firmware) = (*state).as_deref_mut() else {
             return Ok(());
         };
-        // A pair of this context that holds guilty work counts for a kill only after a restart
-        // since this close (`Pair::guilty_for_kill`). Only the first close counts: the kernel
+        // A pair of this context that holds guilty work counts for a kill from this close on
+        // (`Pair::guilty_for_kill`). Only the first close counts: the kernel
         // may have closed this queue on its client's behalf already (`Firmware::close_failed_owners`),
         // and its teardown entry may be released and reclaimed since. Closing it again would
         // release its scheduler twice.
@@ -678,9 +678,15 @@ impl job::Backend for Backend {
         let Some(policy) = self.shared.render_policy else { return Ok(()) };
         let priority = self.context.policy().priority();
         match command {
-            Validated::Render { resources, plan, .. } => {
-                let programs = resources.as_deref().ok_or(EINVAL)?;
-                *plan = Some(policy.plan(programs, priority)?);
+            Validated::Render { pass, resources, plan, .. } => {
+                *plan = Some(
+                    if self.shared.m5_board.is_some_and(|board| board.default_render_resources()) {
+                        policy.plan_with_pass_floor(resources.as_deref(), pass, priority)?
+                    } else {
+                        let programs = resources.as_deref().ok_or(EINVAL)?;
+                        policy.plan(programs, priority)?
+                    },
+                );
                 // The M5 target layout refuses the passes the M5 path cannot run. Derive it
                 // here, so that SUBMIT returns the refusal before anything is queued, and keep
                 // the window its pairs reserve for choosing their count (`render_pairs`).
