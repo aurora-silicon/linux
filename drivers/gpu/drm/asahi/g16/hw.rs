@@ -146,6 +146,11 @@ pub(crate) enum SleepStop {
 }
 
 impl Config {
+    /// Advertise and admit mesh output only with a qualified workgroup bound.
+    pub(crate) const fn supports_mesh_output(&self) -> bool {
+        self.gpu_generation >= 15 && self.max_mesh_workgroups > 0
+    }
+
     pub(crate) const fn core_slots(&self) -> u32 {
         self.num_clusters * self.num_cores_per_cluster
     }
