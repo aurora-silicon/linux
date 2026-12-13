@@ -312,6 +312,7 @@ struct nvkm_volt {
 	u32 min_uv;
 	int drop_error, drop_count;
 	u32 drop_limit;
+	int sync_uv;
 	bool recover, read_only;
 	const struct nvkm_volt_func *func;
 	struct nvkm_therm *trip_on_raise, *stall_on_read;
@@ -456,7 +457,12 @@ static int nvbios_vfe_gpc_max_khz(struct nvkm_bios *b, u32 uv, int temp, u32 *ou
 static bool gp100_clk_sync_slaves_locked(struct gp100_clk *c, u32 khz)
 {
 	struct nvkm_therm *t = c->base.subdev.device->therm;
+	struct nvkm_volt *v = c->base.subdev.device->volt;
 
+	if (v && v->sync_uv) {
+		v->uv = v->sync_uv;
+		v->sync_uv = 0;
+	}
 	if (t && t->stall_on_sync && (khz < c->cur_khz || c->block_sync))
 		t->zero_rpm = true;
 	return !c->block_sync;
@@ -1145,7 +1151,7 @@ static void test_deferred_boot_drop(void)
 {
 	enum {
 		DIVIDER, BOOT, STUCK, READ_ONLY, SUPERSEDED, REFUSED,
-		FAN_LOST, SPIN, CURVE, CASES
+		FAN_LOST, SPIN, CURVE, LOST, LOW, COVERED, CASES
 	};
 
 	for (int i = 0; i < CASES; i++) {
@@ -1155,7 +1161,8 @@ static void test_deferred_boot_drop(void)
 		struct nvkm_bios b = { .ceiling = HWMAX, .threshold_uv = 750000 };
 		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
 		bool warming = i == SPIN || i == CURVE;
-		bool unpin = i == BOOT || i == FAN_LOST || warming;
+		bool rail = i == LOST || i == LOW || i == COVERED;
+		bool unpin = i == BOOT || i == FAN_LOST || warming || rail;
 		u32 rate = unpin ? 1215000 : 1080000;
 		bool finish = i == BOOT || i == DIVIDER;
 		int writes = finish || i == REFUSED;
@@ -1172,6 +1179,24 @@ static void test_deferred_boot_drop(void)
 
 		c.pinned = !unpin;
 		c.block_sync = i == STUCK || i == FAN_LOST || warming;
+		if (rail) {
+			/* Only the voltage sample changes across the switch. */
+			c.block_sync = i != LOST;
+			v.reads = 0;
+			v.fail_read = i == LOST ? 2 : 0;
+			if (i != LOST)
+				v.sync_uv = i == LOW ? 700000 : 850000;
+			v.readback = c.boot_uv;
+			b.low_ceiling = rate - 1;
+			gp100_clk_enforce_guard(&c.base);
+			if (i == COVERED) {
+				assert(c.cur_khz == rate && !v.writes && v.uv == 850000);
+			} else {
+				assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
+				assert(v.writes == 1 && v.uv == c.boot_uv);
+			}
+			continue;
+		}
 		if (warming || i == FAN_LOST) {
 			/* Cooling or the live curve changes during a failed switch. */
 			t.stall_on_sync = i == FAN_LOST;

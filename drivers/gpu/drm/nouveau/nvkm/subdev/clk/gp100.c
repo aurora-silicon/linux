@@ -2569,13 +2569,23 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 		 * reprogram GPC or retry a refused PWM write for this.
 		 */
 		if ((drop_from_uv || sync_boot) && !need_stepdown) {
-			if (sync_boot)
-				sync_boot = gp100_clk_sync_slaves_locked(clk, cur_khz);
+			int checked_uv = cur_uv;
 
-			/* Even a failed switch can outlast cooling or VFE headroom. */
+			if (sync_boot) {
+				sync_boot = gp100_clk_sync_slaves_locked(clk, cur_khz);
+				cur_uv = nvkm_volt_get(device->volt);
+				if (!volt_rw && cur_uv > 0)
+					max_uv = cur_uv;
+			}
+
+			/*
+			 * A slave wait can outlast the voltage sample even if the
+			 * switch fails. A changed rail has no validated temperature
+			 * yet, so check the curve even at a steady temperature.
+			 */
 			plan = (struct gp100_clk_plan) {
 				.khz = cur_khz,
-				.temp_c = temp,
+				.temp_c = cur_uv == checked_uv ? temp : -ENODATA,
 				.need_volt = volt_rw,
 			};
 			if (!gp100_clk_refresh_temp(clk, &plan, cur_uv, NULL)) {
