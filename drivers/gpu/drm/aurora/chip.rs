@@ -779,11 +779,28 @@ impl ChipSpec {
         self.hal_gen >= 300
     }
 
-    /// Whether a kick waits in firmware for other queues' kicks of its VM (`FwWaits`), and
-    /// DRM_AURORA_FEAT_COMPUTE_VISIBLE_COMPLETION is reported: on the M5 boards that do so in
-    /// stock (`M5Board::firmware_cross_waits`; g17/mod.rs:3313-3317).
-    pub(crate) fn firmware_cross_waits(&self) -> bool {
+    /// Whether cross-queue compute firmware waits require DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
+    /// (the M5 boards that take firmware cross-queue waits; g17/runtime/backend.rs:184-186).
+    pub(crate) fn compute_visible_completion(&self) -> bool {
         self.m5.is_some_and(|board| board.firmware_cross_waits)
+    }
+
+    /// Whether renders participate in cross-queue firmware waits (both exporting fragment
+    /// sources and adopting cross-queue waits in TA KickEntry; M5 boards only,
+    /// g17/runtime/backend.rs:187-203).
+    pub(crate) fn firmware_render_cross_waits(&self) -> bool {
+        self.m5.is_some_and(|board| board.firmware_cross_waits)
+    }
+
+    /// Whether a compute kick waits in firmware for other queues' kicks of its VM (`FwWaits`):
+    /// G17P HAL200 (compute-to-compute, without M5's visible-completion requirement) and the
+    /// M5 boards that do so in stock (`M5Board::firmware_cross_waits`;
+    /// g17/runtime/backend.rs:181-186).
+    pub(crate) fn firmware_cross_waits(&self) -> bool {
+        if self.is_classic() {
+            return false;
+        }
+        self.m5.map_or(true, |board| board.firmware_cross_waits)
     }
 
     /// Firmware compute queues one command queue may spread its compute over: the board's on M5

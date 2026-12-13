@@ -244,6 +244,19 @@ impl FwWaits {
         n
     }
 
+    /// Whether any firmware wait is still held.
+    pub(crate) fn has_pending(&self) -> bool {
+        self.adopted && self.srcs.iter().any(Option::is_some)
+    }
+
+    /// First live producer fence carried by these firmware waits, for G17P error propagation.
+    pub(crate) fn first_fence(&self) -> Option<Fence> {
+        if !self.adopted {
+            return None;
+        }
+        self.fences.iter().flatten().next().cloned()
+    }
+
     /// Whether no kick of the call took the waits it holds.
     pub(crate) fn untaken(&self) -> bool {
         self.adopted && self.taken == [0; 2] && self.fences.iter().any(Option::is_some)
@@ -8475,8 +8488,13 @@ impl Queue {
                         *wait = Some(f);
                         continue;
                     }
-                    /* Its inputs firmware waits for, once their kicks are published. */
-                    let carries = first.next < first.cmds.len();
+                    /* Its inputs firmware waits for, once their kicks are published. On G17P
+                     * only compute commands carry cross-queue firmware waits; renders fall back
+                     * to host waits (`firmware_render_cross_waits`). */
+                    let carries = first.next < first.cmds.len()
+                        && (self.spec.firmware_render_cross_waits()
+                            || first.cmds[first.next].pkt_type
+                                == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
                     if settle_inputs(
                         &mut first.inputs,
                         &mut first.waits,
@@ -9290,11 +9308,19 @@ impl Queue {
                         }
                     }
 
-                    /* An in-fence firmware was to wait for whose kick a recovery may have killed:
-                     * the host waits for it, as an input of the rest of the KICK, which goes to
-                     * the backlog worker (the worker's own calls adopt no firmware waits). */
+                    /* An in-fence firmware was to wait for whose kick a recovery may have killed,
+                     * or a G17P render whose KICK adopted compute-only firmware waits: the host
+                     * waits for it, as an input of the rest of the KICK, which goes to the backlog
+                     * worker. */
                     let channel = if is_compute { comp_ch } else { rend_pair };
-                    if self.spec.is_m5_family() && !fw_waits.settled(is_compute, channel, prep_rgen)
+                    let can_fw_wait = if is_compute {
+                        self.spec.firmware_cross_waits()
+                    } else {
+                        self.spec.firmware_render_cross_waits()
+                    };
+                    if self.spec.firmware_cross_waits()
+                        && ((!can_fw_wait && fw_waits.has_pending())
+                            || (can_fw_wait && !fw_waits.settled(is_compute, channel, prep_rgen)))
                     {
                         blocked = Some((ci, tmp_cons, None, KeepReason::FwSettle));
                         continue 'cmds;
@@ -10512,24 +10538,32 @@ impl Queue {
                             g.last_comp_kick[comp_ch] = Some((comp_qid, kick_ts));
                             if !is_m5 {
                                 /* The render it waits for in firmware has a consumer now, and
-                                 * fails this command at its retirement if it fails. */
+                                 * fails this command at its retirement if it fails. For cross-queue
+                                 * compute firmware waits, record the foreign producer fence so a
+                                 * producer fault still fails this kick with ECANCELED. */
                                 if let Some(p) = producer.as_ref() {
                                     self.render_stamp_slot.note_firmware_consumer(p);
                                     comp_slot.set_producer(stamp_val, p);
+                                } else if let Some(pf) = fw_waits.first_fence() {
+                                    comp_slot.set_producer(stamp_val, &pf);
                                 }
                                 g.retain(RETAINED_COMPUTE, stamp_val, cmd, producer);
                             }
                             g.comp_seq += 1;
                             g.comp_order[comp_ch] = g.comp_seq;
-                            /* On M5 another queue of the VM may wait for this command in firmware
-                             * once its stream ends with the memory-scoped flush, never while
-                             * host-written timestamps of this queue are pending (stock
-                             * `source_eligibility`). A render of its own queue waits for it in
-                             * firmware either way. */
+                            /* Another queue of the VM may wait for this command in firmware on
+                             * G17P HAL200 (any compute without pending host timestamps) and on M5
+                             * once its stream ends with the memory-scoped flush (stock
+                             * `source_eligibility`, g17/sync_input.rs:634-658). A render of its
+                             * own queue waits for it in firmware either way. */
                             let visible = cmd.compute.compute_flags
                             & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
                                 != 0;
-                            if is_m5 && visible && !comp_slot.host_timestamps_pending() {
+                            let visible_ok = !self.spec.compute_visible_completion() || visible;
+                            if self.spec.firmware_cross_waits()
+                                && visible_ok
+                                && !comp_slot.host_timestamps_pending()
+                            {
                                 fence::export_source(
                                     &fence,
                                     FwSource {
@@ -11893,7 +11927,9 @@ impl Queue {
                          * firmware, its queues sharing the VM's context (stock
                          * `firmware_render_sources`), unless host-written timestamps of this
                          * queue are pending. */
-                        if is_m5 && !rend_slot.host_timestamps_pending() {
+                        if self.spec.firmware_render_cross_waits()
+                            && !rend_slot.host_timestamps_pending()
+                        {
                             fence::export_source(
                                 &fence,
                                 FwSource {
