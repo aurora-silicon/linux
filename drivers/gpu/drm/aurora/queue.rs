@@ -2597,25 +2597,31 @@ fn charge_retained(
 /// one, whenever one graph's sequence trails the other's. Claims of one context come under its
 /// queue's lock.
 pub(crate) struct WnWords {
+    owner: u64,
     next: core::sync::atomic::AtomicU32,
 }
 
+static NEXT_WN_OWNER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
 impl WnWords {
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
+            owner: NEXT_WN_OWNER.fetch_add(1, Ordering::Relaxed),
             next: core::sync::atomic::AtomicU32::new(0x40),
         }
     }
 
-    /// Claim a WorkNode with `claim` from the context's next word on, advancing it past the words
-    /// `claim` looked at (`WnTable::claim`).
+    /// Claim a WorkNode with `claim` from the context's next word on, advancing it only when
+    /// a slot is claimed (`WnTable::claim_for`).
     pub(crate) fn claim_with(
         &self,
-        claim: impl FnOnce(&mut u32) -> Option<(usize, u32)>,
+        claim: impl FnOnce(u64, &mut u32) -> Option<(usize, u32)>,
     ) -> Option<(usize, u32)> {
         let mut next = self.next.load(Ordering::Relaxed);
-        let claimed = claim(&mut next);
-        self.next.store(next, Ordering::Relaxed);
+        let claimed = claim(self.owner, &mut next);
+        if claimed.is_some() {
+            self.next.store(next, Ordering::Relaxed);
+        }
         claimed
     }
 }
@@ -3376,7 +3382,7 @@ fn claim_sksm_wn<'a>(
     loop {
         /* Sampled before the claim: a pass after it wakes the wait below. */
         let seen = fw.progress_observe();
-        if let Some((idx, word)) = words.claim_with(|next| vm.claim_sksm_wn(next)) {
+        if let Some((idx, word)) = words.claim_with(|owner, next| vm.claim_sksm_wn(owner, next)) {
             *since = None;
             return Ok(WnClaimed::Claimed(WnClaim { vm, idx, word }));
         }

@@ -7801,7 +7801,7 @@ mod tests {
         for i in 0..(64 * 6 + 5) {
             /* Queue 0's compute and render claim in turn; queue 1 every third time. */
             let c = if i % 3 == 2 { 1 } else { 0 };
-            let (idx, word) = ok!(ok!(contexts.get(c)).claim_with(|next| table.claim(next)));
+            let (idx, word) = ok!(ok!(contexts.get(c)).claim_with(|owner, next| table.claim_for(owner, next)));
             assert_eq!(idx, (word & 63) as usize);
             assert!(idx < vm::SKSM_WN_COUNT);
             assert!(word >= 0x40);
@@ -14346,5 +14346,52 @@ mod tests {
         queue::advance_freelist_after_release(&mut wrap_gen, &mut wrap_reconfig);
         assert_eq!(wrap_gen, 1);
         assert!(wrap_reconfig);
+    }
+
+    #[test]
+    fn test_wn_allocation_does_not_wrap_past_oldest_live_node() {
+        let mut table = vm::WnTable::new();
+        let mut next = 0x40u32;
+
+        /* Claim slot 0 (stays live, e.g. slow render at WorkHead.next). */
+        let (idx0, word0) = ok!(table.claim_for(1, &mut next));
+        assert_eq!((idx0, word0), (0, 0x40));
+
+        /* Claim and release slots 1..62 (completed computes still linked behind slot 0). */
+        for expected in 1..vm::SKSM_WN_COUNT {
+            let (idx, word) = ok!(table.claim_for(1, &mut next));
+            assert_eq!(idx, expected);
+            assert_eq!(word, 0x40 + expected as u32);
+            table.release(idx);
+        }
+        assert_eq!(next, 0x40 + vm::SKSM_WN_COUNT as u32);
+
+        /* Must refuse to wrap behind oldest live slot 0 (skipping 0x7f -> 0x80) without burning `next`. */
+        assert_eq!(table.claim_for(1, &mut next), None);
+        assert_eq!(next, 0x7f);
+        assert_eq!(table.claim_for(1, &mut next), None);
+        assert_eq!(next, 0x7f);
+
+        /* Once slot 0 releases, allocation skips sentinel 0x7f and resumes cleanly at 0x80 (slot 0). */
+        table.release(idx0);
+        assert_eq!(table.claim_for(1, &mut next), Some((0, 0x80)));
+        assert_eq!(next, 0x81);
+        table.release(0);
+
+        /* Also verify non-zero oldest live slot (slot 1 @ 0x81): slot 0 @ 0xc0 (dist 63) fits,
+         * while slot 1 @ 0xc1 (dist 64) must be refused without burning `next`. */
+        let (idx1, word1) = ok!(table.claim_for(1, &mut next));
+        assert_eq!((idx1, word1), (1, 0x81));
+        for expected in 2..vm::SKSM_WN_COUNT {
+            let (idx, _) = ok!(table.claim_for(1, &mut next));
+            assert_eq!(idx, expected);
+            table.release(idx);
+        }
+        assert_eq!(table.claim_for(1, &mut next), Some((0, 0xc0)));
+        table.release(0);
+        assert_eq!(next, 0xc1);
+        assert_eq!(table.claim_for(1, &mut next), None);
+        assert_eq!(next, 0xc1);
+        table.release(idx1);
     }
 }
