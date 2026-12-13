@@ -166,7 +166,10 @@ ASAHI_TESTS = {
                                  'vin-icpt-underflow', 'vin-slope-underflow',
                                  'lut-idx-oob', 'ndiv-round-up',
                                  'ndiv-u8-trunc', 'ndiv-zero-out',
-                                 'ndiv-non-avfs', 'ndiv-khz-zero'), out()),
+                                 'ndiv-non-avfs', 'ndiv-khz-zero',
+                                 'lut-skip-ceiling', 'lut-skip-mono',
+                                 'lut-clamp-up', 'lut-count-oob',
+                                 'lut-early-pub'), out()),
     'nouveau-falcon-oneinit-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-pmc-enable',
                                    'drop-reset-pmc-check',
