@@ -104,7 +104,12 @@ struct {struct brcmf_cfg80211_vif *first;} vif_list;
 struct {bool active, nd_enabled, lpas; int pre_pmmode;} wowl;
 bool radio_downed;
 struct {int work, lock;} ps_nap; };
-struct wiphy { struct brcmf_cfg80211_info *cfg; };
+struct ieee80211_supported_band { int band; };
+struct wiphy {
+ struct brcmf_cfg80211_info *cfg;
+ struct ieee80211_supported_band *bands[4];
+ u32 available_antennas_rx, available_antennas_tx;
+};
 struct regulatory_request { char alpha2[2]; int initiator; };
 struct brcmf_fil_country_le { char alpha2[2]; __le32 rev; char ccode[4]; };
 struct brcmf_msgbuf_work_item { struct brcmf_msgbuf_work_item *next; };
@@ -153,7 +158,41 @@ static int brcmf_fil_iovar_data_set(struct brcmf_if *i,const char *s,void *v,siz
 static int brcmf_translate_country_code(struct brcmf_pub *p,char *a,struct brcmf_fil_country_le *c) {
  (void)p;memcpy(c->alpha2,a,2);return translation;
 }
-static int brcmf_setup_wiphybands(struct brcmf_cfg80211_info *c) {
+/* Firmware GETs copy their input into the request and only reply on success. */
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define cfg_to_wiphy(c) ((c)->wiphy)
+#define brcmf_dbg_hex_dump(...) ((void)0)
+#define BRCMF_HE_CMD_ENABLE 1
+#define BRCMF_HE_CMD_DEFCAP 2
+#define NL80211_BAND_2GHZ 0
+#define NL80211_BAND_6GHZ 3
+struct brcmf_he_defcap { u8 mac_cap[6], phy_cap[11]; };
+static bool he_reply, ht_reply, queried_6g;
+static unsigned he_updates, ht_updates, dirty_requests;
+static int brcmf_fil_xtlv_int8_get(struct brcmf_if *i,const char *s,int id,u8 *v) {
+ assert(id==BRCMF_HE_CMD_ENABLE);
+ if (*v) dirty_requests++;
+ if (!he_reply) return -EIO;
+ *v=1;
+ return 0;
+}
+static int brcmf_fil_xtlv_data_get(struct brcmf_if *i,const char *s,int id,void *data,size_t n) {
+ const u8 *v=data;
+ assert(id==BRCMF_HE_CMD_DEFCAP);
+ for (size_t j=0;j<n;j++) if (v[j]) dirty_requests++;
+ return -EIO;
+}
+static int brcmf_fil_iovar_int_get(struct brcmf_if *i,const char *s,u32 *v) {
+ if (*v) dirty_requests++;
+ if (strcmp(s,"nmode") || !ht_reply) return -EIO;
+ *v=1;
+ return 0;
+}
+#define brcmf_get_bwcap(i,cap,has_6g) (queried_6g=(has_6g))
+#define brcmf_update_ht_cap(b,...) (ht_updates+=((b)->band==NL80211_BAND_2GHZ))
+#define brcmf_update_he_cap(b,...) (he_updates+=((b)->band==NL80211_BAND_6GHZ))
+#define brcmf_update_vht_cap(...) abort()
+static int brcmf_construct_chaninfo(struct brcmf_cfg80211_info *c,u32 *cap) {
  (void)c;can_command();bands++;return failure==3?-EIO:0;
 }
 static struct brcmf_msgbuf_work_item *brcmf_msgbuf_dequeue_work(struct brcmf_msgbuf *m) {
@@ -402,6 +441,21 @@ static void hint(const char *a) {
 }
 int main(void) {
  unsigned cases=0;
+ /* Failed mode reads must not enable HT, HE or a 6 GHz bandwidth query. */
+ for(int ht=0;ht<2;ht++)for(int he=0;he<2;he++) {
+  struct ieee80211_supported_band legacy={.band=NL80211_BAND_2GHZ};
+  struct ieee80211_supported_band band={.band=NL80211_BAND_6GHZ};
+  reset();ht_reply=ht;he_reply=he;ht_updates=he_updates=dirty_requests=0;
+  wiphy.bands[legacy.band]=&legacy;
+  wiphy.bands[band.band]=&band;
+  assert(!brcmf_setup_wiphybands(&cfg));
+  assert(queried_6g==he && he_updates==he && ht_updates==ht);
+  assert(!dirty_requests);
+  assert(wiphy.available_antennas_rx==1 && wiphy.available_antennas_tx==1);
+  wiphy.bands[legacy.band]=wiphy.bands[band.band]=NULL;
+  cases++;
+ }
+ he_reply=ht_reply=false;
  /* Non-WoW station resume reinitializes wireless state while preserving PM. */
  for (int fail = 0; fail <= 4; fail++) {
   struct brcmf_cfg80211_vif vif = {
@@ -919,8 +973,9 @@ def main():
     reasons = (DRIVER / 'core.h').read_text()
     reasons = re.search(r'enum brcmf_netif_stop_reason \{.*?\};', reasons, re.S)[0]
     groups = {
-        'cfg80211': ['brcmf_cfg80211_update_country', 'brcmf_cfg80211_reg_notifier',
-                    'brcmf_cfg80211_suspend', 'brcmf_cfg80211_resume'],
+        'cfg80211': ['brcmf_setup_wiphybands', 'brcmf_cfg80211_update_country',
+                     'brcmf_cfg80211_reg_notifier', 'brcmf_cfg80211_suspend',
+                     'brcmf_cfg80211_resume'],
         'core': ['brcmf_txflowblock_if', 'brcmf_bus_change_state'],
         'msgbuf': ['brcmf_msgbuf_flowring_worker', 'brcmf_msgbuf_txflow_worker',
                    'brcmf_msgbuf_suspend', 'brcmf_msgbuf_resume'],
@@ -1029,7 +1084,8 @@ def main():
         source.write_text(code)
         exe = out / 'controls'
         subprocess.run(['clang', '-std=gnu11', '-O1', '-g', '-fsanitize=address,undefined',
-                        '-fno-sanitize-recover=all', str(source), '-o', str(exe)], check=True)
+                        '-fno-sanitize-recover=all', '-ftrivial-auto-var-init=pattern',
+                        str(source), '-o', str(exe)], check=True)
         result = subprocess.run([str(exe)], capture_output=True, text=True)
         receipt = {'exit': result.returncode, 'stdout': result.stdout, 'stderr': result.stderr,
                    'limits': 'Observing host stubs; no firmware, kernel TX locking or hardware timing proof.'}

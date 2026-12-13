@@ -107,15 +107,6 @@
 
 #ifndef APPLE_T6000_SUBSET
 /*
- * T6001 South PMGR includes ps_prores at offset 0xc000 (ADT /arm-io/pmgr
- * reg[3] size 0x74000, ps-reg[18] offset 0xc000); extend past the shared
- * 0xc000 base size so ps_prores and apr1 probe cleanly.
- */
-&pmgr_south {
-	reg = <0x2 0x8e680000 0 0xc004>;
-};
-
-/*
  * DRAM interface class for M1 Max: 512-bit LPDDR5-6400, the 400 GB/s class.
  * As on T6000, width and maximum rate are inferred from topology and the
  * published bandwidth class, and lower-state rates remain unqualified; the

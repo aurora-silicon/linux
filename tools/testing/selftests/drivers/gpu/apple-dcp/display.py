@@ -145,6 +145,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int64_t ktime_t;
 #define BIT(i) (1U << (i))
+#define GENMASK(h, l) ((~0U << (l)) & (~0U >> (31 - (h))))
+#define DCP_MAX_PLANES 4
 #define SWAP_SURFACES 4
 #define IOMFB_SET_BACKGROUND BIT(31)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
@@ -210,6 +212,7 @@ struct dcp_swap_submit_req_test {
 #define DCP_FW_SWAP(d) ((d)->swap_req)
 enum { DCP_IOMFB_METHODS_DEFAULT = 0, DCP_IOMFB_METHODS_H17G = 1 };
 struct apple_dcp {
+    unsigned long iomfb_surfaces[1];
     struct dcp_camera_indicator {
         struct dcp_indicator state;
         struct dcp_ind_slot slot;
@@ -268,6 +271,18 @@ static void dcp_swap_set_brightness(struct dcp_swap_rec *s, u32 nits) { s->bl_up
 )) + r'''
 int main(void)
 {
+    struct apple_dcp overlay = { .iomfb_surfaces = { BIT(0) | BIT(1) } };
+    dcp_prepare_clear_swap(&overlay, &overlay.swap_req);
+    assert(overlay.swap_req.swap.swap_enabled == (IOMFB_SET_BACKGROUND | 0x7));
+    assert(overlay.swap_req.swap.swap_completed == overlay.swap_req.swap.swap_enabled);
+
+    /* Clear slot 3 without an indicator, ignoring bits beyond the last plane. */
+    overlay.iomfb_surfaces[0] |= BIT(3) | BIT(4);
+    dcp_prepare_clear_swap(&overlay, &overlay.swap_req);
+    assert(overlay.swap_req.swap.swap_enabled == (IOMFB_SET_BACKGROUND | 0xf));
+    assert(overlay.swap_req.swap.swap_completed == overlay.swap_req.swap.swap_enabled);
+    assert(overlay.swap_req.surf_null[3]);
+
     struct drm_plane plane = {};
     struct dcp_indicator_frame indicator = { .fb.funcs = &dcp_indicator_fb_funcs };
     struct apple_dcp dcp = {
@@ -1204,7 +1219,7 @@ def hdr_metadata(root):
         return raw + b'\0' * (-len(raw) % 4)
 
     body = struct.pack('<12H', 35400, 14600, 8500, 39850, 6550, 2300,
-                       15635, 16450, 1000, 50, 1000, 400)
+                       15635, 16450, 4000, 50, 1000, 400)
     obj = struct.pack('<I', 0xd3) + tag(1, 1, 2)
     obj += tag(0, 8, 5) + pad(b'Type\0')
     obj += tag(0, 9, 13) + pad(b'CEA-861:Type1')
@@ -1410,7 +1425,7 @@ int main(void)
         .eotf = 2, .metadata_type = 0,
         .display_primaries = { { 35400, 14600 }, { 8500, 39850 }, { 6550, 2300 } },
         .white_point = { 15635, 16450 },
-        .max_display_mastering_luminance = 1000, .min_display_mastering_luminance = 50,
+        .max_display_mastering_luminance = 4000, .min_display_mastering_luminance = 50,
         .max_cll = 1000, .max_fall = 400 } };
     u8 data[DCP_HDR_DATA_SIZE], msg[DCP_HDR_MSG_SIZE], reply[DCP_HDR_MSG_SIZE] = {0};
 

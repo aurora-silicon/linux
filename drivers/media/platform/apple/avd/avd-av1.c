@@ -1844,13 +1844,13 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 	return 0;
 }
 
-/* run() has selected a free bank; retain its mappings for unchanged geometry. */
+/* run() has selected a free bank; retain its mappings when capacity suffices. */
 static int avd_av1_alloc_work_buf(struct avd_ctx *ctx, struct avd_buf *buf,
 				size_t size)
 {
 	struct avd_av1_ctx *codec = ctx->priv;
 
-	if (codec->stream->nbanks > 1 && buf->cpu && buf->size == size) {
+	if (codec->stream->nbanks > 1 && size && buf->cpu && buf->size >= size) {
 		/* Preserve fresh-allocation contents, including hardware scratch. */
 		memset(buf->cpu, 0, size);
 		return 0;
@@ -1924,7 +1924,7 @@ static int avd_av1_alloc_work_bufs(struct avd_ctx *ctx, struct avd_av1_run *run)
 		return ret;
 
 	/* zeroes, read as the previous segment ids when no reference has them */
-	if (av1_ctx->bufs.no_prev_seg.size != avd_av1_seg_size(w, h)) {
+	if (av1_ctx->bufs.no_prev_seg.size < avd_av1_seg_size(w, h)) {
 		ret = avd_av1_alloc_work_buf(ctx, &av1_ctx->bufs.no_prev_seg,
 				    avd_av1_seg_size(w, h));
 		if (ret)
