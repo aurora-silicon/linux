@@ -417,6 +417,13 @@ struct dcp_expected_reg {
 	u64 size;
 };
 
+enum dcp_peer_role_v27 {
+	DCP_PEER_NONE,
+	DCP_PEER_AUTO,		/* Reserve any eligible higher endpoint. */
+	DCP_PEER_PRIMARY,	/* May reserve only the dedicated secondary. */
+	DCP_PEER_SECONDARY,	/* No physical output of its own. */
+};
+
 struct apple_dcp_hw_data {
 	u8 firmware_dma_bits;
 	u32 num_dptx_ports;
@@ -613,7 +620,7 @@ struct apple_dcp_hw_data {
 	/* Firmware-27 sleep transport admitted when the method table is complete. */
 	bool v27_sleep_transport;
 	/* Firmware-27 dual-pipe logical peer reservation on external processors. */
-	bool v27_dual_pipe_peer;
+	enum dcp_peer_role_v27 v27_peer_role;
 	/* External processor holds the internal DCP's pipe/power while active. */
 	bool ext_holds_int_pipe;
 	/* Apply firmware-27 Type-C route only after the PHY finishes its mode change. */
@@ -789,6 +796,10 @@ struct apple_dcp {
 	bool peer_limited;
 	/* Firmware-27 paired modeset/stop serialization; under dcp_peer_lock. */
 	bool peer_transition_active;
+	/* Link allocation withdrawn while a paired call or scanout still owns it. */
+	bool peer_release_pending;
+	/* Held from paired setup until a confirmed stop, under dcp_peer_lock. */
+	struct dcp_session_ref *peer_session;
 	u32 peer_transition_seq;
 	/* Firmware display endpoint (its Disp_Index), apple,dcp-endpoint;
 	 * separate from index, which also selects the doorbell and PHY mode. */

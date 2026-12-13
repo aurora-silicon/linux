@@ -201,10 +201,29 @@ void dcp_peer_bound_26_6(struct apple_dcp *dcp)
 	dcp->peer_unbinding = false;
 }
 
+/* Shared teardown. Only a dedicated firmware-27 pair takes these references. */
+static void dcp_peer_dma_end_locked(struct apple_dcp *owner, bool retain)
+{
+	struct apple_dcp *engine[2] = { owner, owner->peer_reserved };
+
+	lockdep_assert_held(&dcp_peer_lock);
+	for (unsigned int i = 0; i < ARRAY_SIZE(engine); i++) {
+		struct apple_dcp *dcp = engine[i];
+
+		if (!dcp || !dcp->peer_session)
+			continue;
+		if (!retain || !dcp_retain_live_session_commit(dcp, dcp->peer_session))
+			dcp_retain_live_session_abort(dcp->peer_session);
+		dcp->peer_session = NULL;
+	}
+}
+
 static void dcp_peer_forget(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp_peer_lock);
 	dcp->peer_unbinding = true;
+	/* Neither unbind nor an RTKit crash confirms that DMA stopped. */
+	dcp_peer_dma_end_locked(dcp->peer_owner ?: dcp, true);
 	if (dcp->peer_reserved) {
 		struct apple_dcp *peer = dcp->peer_reserved;
 

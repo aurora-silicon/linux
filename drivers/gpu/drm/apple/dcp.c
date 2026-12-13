@@ -2322,6 +2322,7 @@ static void dcp_rtk_crashed(void *cookie, const void *crashlog, size_t crashlog_
 		return;
 	}
 	dcp->crashed = true;
+	dcp_peer_timeout_v27(dcp);
 	dcp_peer_forget(dcp);
 	dev_err(dcp->dev, "DCP has crashed\n");
 	if (dcp_fail_stop(dcp) &&
@@ -5185,6 +5186,11 @@ static int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
 			return ret;
 		dcp->dptxport[port].connected = false;
 		dcp->dptxport[port].release_owed = false;
+		/* The next link must supply its own hints and D575 display IDs. */
+		if (!port && dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
+			guard(mutex)(&dcp_peer_lock);
+			dcp_peer_release_locked(dcp);
+		}
 		/* An answer may have come already. */
 		dcp_t8132_settle_locked(dcp);
 	}
@@ -5206,6 +5212,14 @@ int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 		ret = dcp_external_disconnect(dcp, false);
 		dcp_fabric_pmp_idle(dcp);
 		return ret;
+	}
+	/* Fixed HDMI and a fabric handover can bypass the OOB unplug path. */
+	if (!port && dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
+		ret = dcp_peer_unplug_v27(dcp);
+		if (ret < 0)
+			return ret;
+		if (dcp_peer_link_busy_v27(dcp))
+			return -EBUSY;
 	}
 	/* Release the caller's RemotePort service, not the downstream DFP port. */
 	dev_info(dcp->dev, "%s(port=%d)\n", __func__, port);
@@ -5453,6 +5467,12 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 
 	if (dcp->avep)
 		av_service_disconnect(dcp);
+	if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
+	    (ret < 0 || dcp_peer_link_busy_v27(dcp))) {
+		if (ret >= 0)
+			ret = -EBUSY;
+		return ret;
+	}
 
 	/*
 	 * A T8132 dcpext, as desktop 26.x compact DPTX does, still releases the
@@ -10713,6 +10733,46 @@ VISIBLE_IF_KUNIT void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 }
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t8140_dcpext_v27;
+/*
+ * Both external processors share the internal image. The two 27.2
+ * builds have the same protocol version, but only 26B123 has the
+ * validated handoff for the dedicated, unrouted dcpext1 alias.
+ */
+static enum dcp_peer_role_v27
+dcp_t6031_alias_role(struct device_node *np, struct device_node *internal,
+		     struct device_node *primary, struct device_node *peer)
+{
+	struct device_node *routes __free(device_node) = NULL;
+	u32 index;
+
+	if ((np != primary && np != peer) ||
+	    !apple_dcp_image_v27_2(internal, "apple,t6031-dcp", APPLE_T6031_DCP_26B123_UUID) ||
+	    !of_device_is_available(primary) || !of_device_is_available(peer) ||
+	    !of_device_is_compatible(primary, "apple,t6031-dcpext") ||
+	    !of_device_is_compatible(peer, "apple,t6031-dcpext") ||
+	    of_property_read_variable_u32_array(primary, "apple,dcp-index", &index, 1, 1) != 1 ||
+	    index != 1 ||
+	    of_property_read_variable_u32_array(peer, "apple,dcp-index", &index, 1, 1) != 1 ||
+	    index != 2 || !of_property_present(primary, "phys") ||
+	    of_property_present(peer, "phys") || of_property_present(peer, "mux-controls") ||
+	    of_property_present(peer, "apple,connector-type") ||
+	    of_property_present(peer, "hdmi-hpd-gpios") || of_graph_is_present(peer))
+		return DCP_PEER_NONE;
+
+	routes = of_get_child_by_name(peer, "typec-routes");
+	if (routes)
+		return DCP_PEER_NONE;
+	return np == primary ? DCP_PEER_PRIMARY : DCP_PEER_SECONDARY;
+}
+
+static enum dcp_peer_role_v27 dcp_t6031_peer_role(struct device_node *np)
+{
+	struct device_node *internal __free(device_node) = of_find_node_by_path("dcp");
+	struct device_node *primary __free(device_node) = of_find_node_by_path("dcpext0");
+	struct device_node *peer __free(device_node) = of_find_node_by_path("dcpext1");
+
+	return dcp_t6031_alias_role(np, internal, primary, peer);
+}
 
 static int dcp_platform_probe_pipe(struct platform_device *pdev)
 {
@@ -10956,6 +11016,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	}
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t6031-dcpext")) {
+		dcp->hw.v27_peer_role = dcp_t6031_peer_role(dev->of_node);
 		if (!dcp->hw.firmware_dma_bits)
 			dcp->hw.firmware_dma_bits = 41;
 		dcp->hw.num_dptx_ports = 2;
@@ -18328,7 +18389,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6050_dcpext = {
 	.dpavserv_endpoint = DPAVSERV_ENDPOINT_V2,
 	.ext_failsafe = true,
 	.v27_sleep_transport = true,
-	.v27_dual_pipe_peer = true,
+	.v27_peer_role = DCP_PEER_AUTO,
 };
 
 /*
@@ -20256,6 +20317,7 @@ void dcp_unregister(void)
 #include "dcp_pmp_test.c"
 #include "dcp_t6041_wake_test.c"
 #include "dcp-firmware-test.c"
+#include "dcp-peer-v27-test.c"
 #include "dcp_s2r_test.c"
 #include "dcp_s2r_pmc_test.c"
 #endif

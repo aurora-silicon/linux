@@ -161,6 +161,8 @@ int dptxport_validate_connection(struct apple_epic_service *service, u8 core,
 	 */
 	u32 attrs = 0x100 | dptxport_tunnel_attrs(service->ep->dcp, core);
 
+	if (dcp_peer_link_busy_v27(service->ep->dcp))
+		return -EBUSY;
 	trace_dptxport_validate_connection(dptx, core, atc, die);
 
 	cmd.target = cpu_to_le32(target);
@@ -259,6 +261,9 @@ int dptxport_set_hpd_timeout(struct apple_epic_service *service, bool hpd,
 	size_t received;
 	int ret;
 
+	/* An unacknowledged paired stop still owns the primary's link. */
+	if (!hpd && dcp_peer_link_busy_v27(service->ep->dcp))
+		return -EBUSY;
 	/* Close active AV and CEC clients before telling firmware HPD went low. */
 	if (!hpd) {
 		dcpavserv_v14_close(service->ep->dcp);

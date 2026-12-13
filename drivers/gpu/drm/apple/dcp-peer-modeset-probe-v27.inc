@@ -24,17 +24,18 @@ static int dcp_peer_probe_power(struct apple_dcp *dcp, struct apple_dcp *peer,
 	init_completion(&wait->done);
 	wait->size = sizeof(response);
 	put_unaligned_le64(on, power);
-	kref_get(&wait->refs);
-	dcp_push(dcp, false, &method, sizeof(power), sizeof(response), power,
-		 dcp_peer_video_done, wait);
+	ret = dcp_peer_video_push(dcp, false, &method, power, sizeof(power), wait);
+	if (ret)
+		goto put;
 	ret = dcp_peer_video_call(peer, "A484", power, sizeof(power),
 				  response, sizeof(response));
 	if (!ret && get_unaligned_le32(response + 4))
 		ret = -EIO;
 	if (!wait_for_completion_timeout(&wait->done, msecs_to_jiffies(2000)))
-		ret = ret ?: -ETIMEDOUT;
+		ret = dcp->hw.v27_peer_role == DCP_PEER_PRIMARY ? -ETIMEDOUT : (ret ?: -ETIMEDOUT);
 	else if (!ret && get_unaligned_le32(wait->reply + 4))
 		ret = -EIO;
+put:
 	kref_put(&wait->refs, dcp_peer_video_free);
 	dev_info(dcp->dev, "peer power %u result=%d\n", on, ret);
 	return ret;
@@ -127,7 +128,7 @@ static int dcp_peer_probe_prepare_vftg(struct apple_dcp *dcp, struct apple_dcp *
 				      const struct dcp_peer_insert_video_req_v27 *video)
 {
 	guard(mutex)(&dcp_peer_lock);
-	if (dcp->peer_reserved != peer || peer->peer_owner != dcp)
+	if (dcp->peer_reserved != peer || peer->peer_owner != dcp || dcp->peer_release_pending)
 		return -ENODEV;
 	/* These are set BEFORE A366/A365, but membership is marked only after
 	 * both merge-mode insertions have accepted the derived video data.
@@ -236,10 +237,10 @@ static int dcp_peer_probe_modeset(struct apple_dcp *dcp, struct apple_dcp *peer,
 		return -ENOMEM;
 	init_completion(&wait->done);
 	kref_init(&wait->refs);
-	kref_get(&wait->refs);
 	wait->size = 4;
-	dcp_push(dcp, false, &method, sizeof(mode), 4, mode,
-		 dcp_peer_video_done, wait);
+	ret = dcp_peer_video_push(dcp, false, &method, mode, sizeof(mode), wait);
+	if (ret)
+		goto free_wait;
 	/* The primary negotiates the link, signals phase2, and then waits for
 	 * its peer. Waiting for its final ACK first would deadlock the pair.
 	 */
@@ -265,15 +266,23 @@ static int dcp_peer_probe_modeset(struct apple_dcp *dcp, struct apple_dcp *peer,
 	if (ret)
 		goto put;
 	ret = dcp_peer_video_call(peer, "A413", mode, sizeof(mode), &status, 4);
-	if (ret || status) {
-		ret = ret ?: -EIO;
-		goto put;
-	}
-	if (!wait_for_completion_timeout(&wait->done, msecs_to_jiffies(8500)))
-		ret = -ETIMEDOUT;
-	else if (get_unaligned_le32(wait->reply))
+	if (!ret && status)
 		ret = -EIO;
 put:
+	/*
+	 * A peer failure can strand the primary at the rendezvous. Check
+	 * before consuming its completion, so a negative ACK stays an I/O
+	 * error and does not quarantine a responsive pair.
+	 */
+	if (ret) {
+		if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY && !completion_done(&wait->done))
+			ret = -ETIMEDOUT;
+	} else if (!wait_for_completion_timeout(&wait->done, msecs_to_jiffies(8500))) {
+		ret = -ETIMEDOUT;
+	} else if (get_unaligned_le32(wait->reply)) {
+		ret = -EIO;
+	}
+free_wait:
 	kref_put(&wait->refs, dcp_peer_video_free);
 	if (!ret) {
 		guard(mutex)(&dcp_peer_lock);

@@ -718,6 +718,7 @@ static void iomfb_queue_timeout(struct work_struct *work)
 				 dcp->iomfb.deadline - jiffies);
 	} else if (dcp->iomfb.active) {
 		WRITE_ONCE(dcp->crashed, true);
+		dcp_peer_timeout_v27(dcp);
 		dev_err(dcp->dev,
 			"IOMFB transaction timed out: cmd=%u oob=%u present=%u accepted=%u swap=%u\n",
 			dcp->ch_cmd.depth, dcp->ch_oobcmd.depth,
@@ -8509,6 +8510,7 @@ bool iomfb_end_unplugged_session_h17p(struct apple_dcp *dcp)
 	 */
 	if (smp_load_acquire(&dcp->peer_transition_active) ||
 	    smp_load_acquire(&dcp->peer_frames.active) ||
+	    (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY && READ_ONCE(dcp->peer_tiling.vftg)) ||
 	    display == DCP_TYPEC_FW_REPLACED)
 		return false;
 	return true;

@@ -56,19 +56,75 @@ static int dcp_peer_prepare_v27(struct apple_dcp *dcp, struct apple_dcp *peer, u
 	       dcp_peer_param_v27(dcp, peer, 0x1f, 2, 0);
 }
 
-static void dcp_peer_finish_v27(struct apple_dcp *dcp, struct apple_dcp *peer)
+static int dcp_peer_finish_v27(struct apple_dcp *dcp, struct apple_dcp *peer)
 {
 	u8 config[0x84] = {};
 	__le32 zero = 0, tile[2] = {};
+	int ret;
 
 	put_unaligned_le32(1, config + 0x1c);
 	put_unaligned_le32(1, config + 0x3c);
-	if (!dcp_peer_both_v27(dcp, peer, "A449", config, sizeof(config), NULL, 0x7c, false) &&
-	    !dcp_peer_param_v27(dcp, peer, 3, 1, 0x10000) &&
-	    !dcp_peer_both_v27(dcp, peer, "A453", &zero, sizeof(zero), tile, sizeof(tile), false) &&
-	    !dcp_peer_param_v27(dcp, peer, 6, 1, dcp->output_hdr ? 0x20000 : 0x10000))
+	ret = dcp_peer_both_v27(dcp, peer, "A449", config, sizeof(config), NULL, 0x7c, false) ?:
+	      dcp_peer_param_v27(dcp, peer, 3, 1, 0x10000) ?:
+	      dcp_peer_both_v27(dcp, peer, "A453", &zero, sizeof(zero), tile, sizeof(tile), false) ?:
+	      dcp_peer_param_v27(dcp, peer, 6, 1, dcp->output_hdr ? 0x20000 : 0x10000);
+	if (!ret)
 		dev_info(dcp->dev, "paired engines report %ux%u each\n",
 			 le32_to_cpu(tile[0]), le32_to_cpu(tile[1]));
+
+	/* The automatic pool has always treated these calls as best effort. */
+	return dcp->hw.v27_peer_role == DCP_PEER_PRIMARY ? ret : 0;
+}
+
+/*
+ * Acquire both references before the first paired call. A timeout or
+ * unbind can then retain both DMA domains without allocating on failure.
+ */
+static int dcp_peer_dma_begin_locked(struct apple_dcp *owner)
+{
+	struct apple_dcp *engine[2] = { owner, owner->peer_reserved };
+
+	lockdep_assert_held(&dcp_peer_lock);
+	if (owner->hw.v27_peer_role != DCP_PEER_PRIMARY)
+		return 0;
+	for (unsigned int i = 0; i < ARRAY_SIZE(engine); i++) {
+		struct apple_dcp *dcp = engine[i];
+		struct dcp_session_ref *ref;
+
+		if (dcp->peer_session || READ_ONCE(dcp->retain_dma))
+			continue;
+		ref = dcp_retain_live_session_prepare(dcp);
+		if (IS_ERR(ref)) {
+			dcp_peer_dma_end_locked(owner, false);
+			return PTR_ERR(ref);
+		}
+		dcp->peer_session = ref;
+	}
+	return 0;
+}
+
+/*
+ * A missing reply leaves the two command streams in an unknown state.
+ * Keep any scanout pinned and refuse further work on either endpoint.
+ */
+void dcp_peer_timeout_v27(struct apple_dcp *dcp)
+{
+	struct apple_dcp *owner;
+
+	if (dcp->hw.v27_peer_role != DCP_PEER_PRIMARY &&
+	    dcp->hw.v27_peer_role != DCP_PEER_SECONDARY)
+		return;
+
+	guard(mutex)(&dcp_peer_lock);
+	owner = dcp->peer_owner ?: dcp;
+	if (!owner->peer_reserved || (!owner->peer_transition_active &&
+				      !owner->peer_tiling.vftg && !owner->peer_frames.active))
+		return;
+	WRITE_ONCE(owner->crashed, true);
+	WRITE_ONCE(owner->peer_reserved->crashed, true);
+	owner->peer_frames.failed = true;
+	dcp_mode_invalidate(&owner->mode_state);
+	dcp_peer_dma_end_locked(owner, true);
 }
 
 /*
@@ -84,7 +140,7 @@ static bool dcp_peer_limited_pair_locked(struct apple_dcp *dcp, bool *prepared)
 
 	lockdep_assert_held(&dcp_peer_lock);
 	*prepared = false;
-	if (!peer || !dcp_peer_limited_locked(dcp, NULL, NULL))
+	if (!peer || (!dcp->peer_release_pending && !dcp_peer_limited_locked(dcp, NULL, NULL)))
 		return false;
 	*prepared = dcp->peer_tiling.vftg || peer->peer_tiling.vftg;
 	return true;
@@ -111,7 +167,11 @@ static void dcp_peer_transition_end(struct apple_dcp *dcp)
 	scoped_guard(mutex, &dcp_peer_lock) {
 		WRITE_ONCE(dcp->peer_transition_seq,
 			   dcp->peer_transition_seq + 1);
+		if (!dcp->peer_tiling.vftg && !dcp->peer_frames.active)
+			dcp_peer_dma_end_locked(dcp, dcp->crashed);
 		smp_store_release(&dcp->peer_transition_active, false);
+		if (dcp->peer_release_pending)
+			dcp_peer_release_locked(dcp);
 	}
 	wake_up_all(&dcp_peer_stop_wq);
 }
@@ -162,6 +222,8 @@ int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_v
 		if (limited && !prepared)
 			goto unpause;
 		if (peer->peer_owner != dcp || peer->peer_waking ||
+		    (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
+		     !dcp_peer_matches_v27(dcp, peer)) ||
 		    READ_ONCE(peer->ext_idle_state) != DCP_EXT_IDLE_ON ||
 		    READ_ONCE(peer->sleep_v27_closed) ||
 		    !dcp_peer_transport_idle(dcp) ||
@@ -172,6 +234,9 @@ int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_v
 			ret = -EBUSY;
 			goto unpause;
 		}
+		ret = dcp_peer_dma_begin_locked(dcp);
+		if (ret)
+			goto peer_unlock;
 		vrr_only = dcp->peer_tiling.modeset_complete &&
 			   peer->peer_tiling.modeset_complete &&
 			   dcp_peer_vrr_only_v27(&dcp->peer_frames, timing, color,
@@ -179,8 +244,6 @@ int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_v
 	}
 	if (limited) {
 		ret = dcp_peer_limited_stop_v27(dcp, peer);
-		if (ret && ret != -EOPNOTSUPP)
-			dcp_mode_invalidate(&dcp->mode_state);
 		goto peer_unlock;
 	}
 	/*
@@ -192,6 +255,8 @@ int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_v
 		bool still_owned, updated = false;
 
 		ret = dcp_peer_param_v27(dcp, peer, 15, 3, min_vrr);
+		if (ret == -ETIMEDOUT && dcp->hw.v27_peer_role == DCP_PEER_PRIMARY)
+			goto peer_unlock;
 		scoped_guard(mutex, &dcp_peer_lock) {
 			still_owned = dcp->peer_reserved == peer &&
 				      peer->peer_owner == dcp;
@@ -217,8 +282,6 @@ int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_v
 		if (limited) {
 			ret = prepared ? dcp_peer_limited_stop_v27(dcp, peer)
 				       : -EOPNOTSUPP;
-			if (ret && ret != -EOPNOTSUPP)
-				dcp_mode_invalidate(&dcp->mode_state);
 			goto peer_unlock;
 		}
 	}
@@ -226,12 +289,17 @@ int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_v
 	if (ret)
 		goto peer_unlock;
 	ret = dcp_peer_install_video_v27(dcp, peer, timing, color, 4);
-	if (ret && ret != -EOPNOTSUPP)
-		dcp_mode_invalidate(&dcp->mode_state);
 	if (!ret)
-		dcp_peer_finish_v27(dcp, peer);
+		ret = dcp_peer_finish_v27(dcp, peer);
 	if (!ret) {
 		guard(mutex)(&dcp_peer_lock);
+
+		if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
+		    (dcp->peer_reserved != peer || peer->peer_owner != dcp ||
+		     dcp->peer_release_pending || !dcp_peer_matches_v27(dcp, peer))) {
+			ret = -ENODEV;
+			goto peer_unlock;
+		}
 		dcp->peer_frames = (struct dcp_peer_frames_v27){
 			.timing = timing,
 			.color = color,
@@ -243,6 +311,14 @@ int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_v
 			 timing, color, min_vrr);
 	}
 peer_unlock:
+	/* Only a clean handback can fall through to single-pipe programming. */
+	if (ret == -EOPNOTSUPP && dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
+	    READ_ONCE(dcp->peer_tiling.vftg))
+		ret = -EIO;
+	if (ret && ret != -EOPNOTSUPP)
+		dcp_mode_invalidate(&dcp->mode_state);
+	if (ret == -ETIMEDOUT)
+		dcp_peer_timeout_v27(dcp);
 	device_unlock(peer->dev);
 unpause:
 	iomfb_pause_peer(dcp, false);
@@ -257,7 +333,31 @@ bool dcp_peer_needs_pair_v27(struct apple_dcp *dcp, u32 clock_khz)
 {
 	u64 rate = dcp->dptxport[0].caps.total_rate;
 
-	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 && rate && (u64)clock_khz * 1000 > rate;
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0)
+		return false;
+	if (!rate)
+		return dcp->hw.v27_peer_role == DCP_PEER_PRIMARY;
+	return (u64)clock_khz * 1000 > rate;
+}
+
+/*
+ * A connected primary has already received its display allocation. During
+ * DPMS wake the link comes up after atomic check, so the final decision
+ * still belongs to the firmware's A364 and iomfb_modeset().
+ */
+static bool dcp_peer_unavailable_v27(struct apple_dcp *dcp, u32 clock_khz)
+{
+	struct apple_dcp *peer = dcp->peer_reserved;
+
+	lockdep_assert_held(&dcp_peer_lock);
+	if (dcp->hw.v27_peer_role != DCP_PEER_PRIMARY)
+		return false;
+	if ((u64)clock_khz * 1000 > 2ULL * dcp->dptxport[0].caps.total_rate)
+		return true;
+	if (!peer)
+		return READ_ONCE(dcp->dptxport[0].connected);
+	return dcp->peer_release_pending || peer->peer_owner != dcp ||
+	       !dcp_peer_matches_v27(dcp, peer);
 }
 
 /* A timing only a pair drives, while the platform limit leaves no pair. */
@@ -266,7 +366,8 @@ bool dcp_peer_mode_limited_v27(struct apple_dcp *dcp, u32 clock_khz)
 	if (!dcp_peer_needs_pair_v27(dcp, clock_khz))
 		return false;
 	guard(mutex)(&dcp_peer_lock);
-	return dcp_peer_limited_locked(dcp, NULL, NULL);
+	return dcp_peer_unavailable_v27(dcp, clock_khz) ||
+	       dcp_peer_limited_locked(dcp, NULL, NULL);
 }
 
 /*
@@ -287,8 +388,13 @@ int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 	struct drm_crtc *peer_crtc;
 	bool pair;
 
+	if (crtc_state->enable && dcp->hw.v27_peer_role == DCP_PEER_SECONDARY)
+		return -EINVAL;
+	if (!crtc_state->active && dcp->hw.v27_peer_role == DCP_PEER_PRIMARY)
+		return 0;
 	if (!crtc_state->enable || !drm_atomic_crtc_needs_modeset(crtc_state) ||
-	    dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !rate)
+	    dcp->fw_compat != DCP_FIRMWARE_V_27_0 ||
+	    (!rate && dcp->hw.v27_peer_role != DCP_PEER_PRIMARY))
 		return 0;
 	pair = dcp_peer_needs_pair_v27(dcp, phys->clock);
 	dev_info(dcp->dev, "mode %ux%u@%u: %u kHz against one engine's %llu Hz: %s\n",
@@ -311,6 +417,8 @@ int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 					     displays, engines);
 			return -EINVAL;
 		}
+		if (dcp_peer_unavailable_v27(dcp, phys->clock))
+			return -EINVAL;
 		if (!peer && crtc_state->active_changed)
 			return 0;
 		if (!peer || peer->peer_owner != dcp || peer->fixed_phy ||
@@ -323,6 +431,23 @@ int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 	    (peer_crtc->state && READ_ONCE(peer_crtc->state->active)))
 		return -EINVAL;
 	return 0;
+}
+
+/* A failed insertion or modeset can leave VFTG prepared before the first frame. */
+static bool dcp_peer_stop_needed_v27(struct apple_dcp *dcp)
+{
+	return smp_load_acquire(&dcp->peer_frames.active) ||
+	       (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY && READ_ONCE(dcp->peer_tiling.vftg));
+}
+
+/* A failed stop must not let HPD low or a route change reuse the link. */
+bool dcp_peer_link_busy_v27(struct apple_dcp *dcp)
+{
+	if (dcp->hw.v27_peer_role != DCP_PEER_PRIMARY)
+		return false;
+
+	guard(mutex)(&dcp_peer_lock);
+	return dcp->crashed || dcp->peer_transition_active || dcp_peer_stop_needed_v27(dcp);
 }
 
 static int dcp_peer_stop_v27_once(struct apple_dcp *dcp, bool *contended,
@@ -339,7 +464,7 @@ static int dcp_peer_stop_v27_once(struct apple_dcp *dcp, bool *contended,
 				*contended = true;
 			return -EBUSY;
 		}
-		if (!dcp->peer_frames.active)
+		if (!dcp_peer_stop_needed_v27(dcp))
 			return 0;
 		if (deadline && time_after_eq(jiffies, *deadline))
 			return -EBUSY;
@@ -350,7 +475,7 @@ static int dcp_peer_stop_v27_once(struct apple_dcp *dcp, bool *contended,
 		goto clear_transition;
 	}
 	/* Re-check under device_lock: a racing unplug/power-off may have finished. */
-	if (!READ_ONCE(dcp->peer_frames.active))
+	if (!dcp_peer_stop_needed_v27(dcp))
 		goto unlock;
 	/*
 	 * Pause new presentations and wait for any in-flight paired swap to
@@ -369,7 +494,7 @@ static int dcp_peer_stop_v27_once(struct apple_dcp *dcp, bool *contended,
 	}
 	{
 		guard(mutex)(&dcp_peer_lock);
-		if (!dcp->peer_frames.active) {
+		if (!dcp_peer_stop_needed_v27(dcp)) {
 			ret = 0;
 			goto unpause;
 		}
@@ -381,6 +506,8 @@ static int dcp_peer_stop_v27_once(struct apple_dcp *dcp, bool *contended,
 		}
 	}
 	ret = dcp_peer_probe_quiesce(dcp, peer, true);
+	if (ret == -ETIMEDOUT)
+		dcp_peer_timeout_v27(dcp);
 	device_unlock(peer->dev);
 	if (!ret)
 		ret = 1;
@@ -428,12 +555,12 @@ int dcp_peer_stop_wait_v27(struct apple_dcp *dcp, unsigned int timeout_ms)
 			wait_event_timeout(dcp_peer_stop_wq,
 					   !smp_load_acquire(&dcp->peer_transition_active) &&
 					   (READ_ONCE(dcp->peer_transition_seq) != seq ||
-					    !smp_load_acquire(&dcp->peer_frames.active)),
+					    !dcp_peer_stop_needed_v27(dcp)),
 					   remaining);
 		} else {
 			wait_event_timeout(dcp_peer_stop_wq,
 					   !smp_load_acquire(&dcp->peer_transition_active) &&
-					   !smp_load_acquire(&dcp->peer_frames.active),
+					   !dcp_peer_stop_needed_v27(dcp),
 					   min_t(unsigned long, remaining,
 						 max_t(unsigned long, 1,
 						       msecs_to_jiffies(5))));
@@ -463,13 +590,14 @@ struct apple_dcp *dcp_peer_scanout_v27(struct apple_dcp *dcp)
 {
 	struct apple_dcp *peer;
 
-	if (!READ_ONCE(dcp->peer_frames.active))
+	if (!dcp_peer_stop_needed_v27(dcp))
 		return NULL;
 	guard(mutex)(&dcp_peer_lock);
 	if (!dcp->peer_frames.active)
-		return NULL;
+		return dcp_peer_stop_needed_v27(dcp) ? ERR_PTR(-EIO) : NULL;
 	peer = dcp->peer_reserved;
 	if (!peer || peer->peer_owner != dcp || dcp->peer_frames.failed ||
+	    dcp->peer_release_pending ||
 	    !dcp->peer_tiling.modeset_complete || !peer->peer_tiling.modeset_complete ||
 	    dcp->crashed || peer->crashed || dcp->peer_unbinding || peer->peer_unbinding)
 		return ERR_PTR(-EIO);
@@ -485,6 +613,8 @@ void dcp_peer_swap_armed_v27(struct apple_dcp *dcp, u32 id)
 void dcp_peer_swap_failed_v27(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp_peer_lock);
+	if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY && dcp->peer_reserved)
+		WRITE_ONCE(dcp->peer_reserved->crashed, true);
 	dcp->peer_frames.failed = true;
 	dcp_mode_invalidate(&dcp->mode_state);
 }

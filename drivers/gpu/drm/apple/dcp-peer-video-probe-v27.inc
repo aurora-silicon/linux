@@ -21,10 +21,34 @@ static void dcp_peer_video_done(struct apple_dcp *dcp, void *out, void *cookie)
 {
 	struct dcp_peer_video_wait *wait = cookie;
 
-	if (wait->size)
-		memcpy(wait->reply, out, wait->size);
-	complete(&wait->done);
+	/* A corrupt command slot delivers NULL. Leave the wait unanswered. */
+	if (out) {
+		if (wait->size)
+			memcpy(wait->reply, out, wait->size);
+		complete(&wait->done);
+	}
 	kref_put(&wait->refs, dcp_peer_video_free);
+}
+
+/* The callback owns a reference only if the transport accepted the call. */
+static int dcp_peer_video_push(struct apple_dcp *dcp, bool independent,
+			       const struct dcp_method_entry *method, void *in,
+			       size_t in_size, struct dcp_peer_video_wait *wait)
+{
+	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_peer_video_push, dcp, independent, method,
+				   in, in_size, wait);
+	kref_get(&wait->refs);
+	if (independent)
+		ret = dcp_push_oob_concurrent(dcp, method, in_size, wait->size, in,
+					      dcp_peer_video_done, wait);
+	else
+		ret = dcp_push_try(dcp, false, method, in_size, wait->size, in,
+				   dcp_peer_video_done, wait);
+	if (ret)
+		kref_put(&wait->refs, dcp_peer_video_free);
+	return ret;
 }
 
 static int dcp_peer_video_call_stream(struct apple_dcp *dcp, bool independent,
@@ -53,25 +77,15 @@ static int dcp_peer_video_call_stream(struct apple_dcp *dcp, bool independent,
 	wait->size = out_size;
 	init_completion(&wait->done);
 	kref_init(&wait->refs);
-	kref_get(&wait->refs);
-	if (independent) {
-		/* Not behind the pending primary A413: it waits for this handoff. */
-		ret = dcp_push_oob_concurrent(dcp, &method, in_size, out_size, in,
-					      dcp_peer_video_done, wait);
-		if (ret) {
-			kref_put(&wait->refs, dcp_peer_video_free);
-			kref_put(&wait->refs, dcp_peer_video_free);
-			return ret;
-		}
-	} else {
-		dcp_push(dcp, false, &method, in_size, out_size, in,
-			 dcp_peer_video_done, wait);
-	}
+	ret = dcp_peer_video_push(dcp, independent, &method, in, in_size, wait);
+	if (ret)
+		goto put;
 	if (!wait_for_completion_timeout(&wait->done,
 		msecs_to_jiffies(!memcmp(tag, "A413", 4) ? 8500 : 2000)))
 		ret = -ETIMEDOUT;
 	else if (out_size)
 		memcpy(out, wait->reply, out_size);
+put:
 	/* A late ACK owns only the heap cookie, never a caller's stack. */
 	kref_put(&wait->refs, dcp_peer_video_free);
 	return ret;

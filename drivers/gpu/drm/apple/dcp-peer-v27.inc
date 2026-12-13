@@ -145,7 +145,13 @@ static struct apple_dcp *dcp_peer_release_locked(struct apple_dcp *dcp)
 {
 	struct apple_dcp *released = NULL;
 
+	lockdep_assert_held(&dcp_peer_lock);
 	if (dcp->peer_reserved) {
+		if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
+			dcp->peer_release_pending = true;
+			if (dcp->peer_transition_active || dcp->crashed)
+				return NULL;
+		}
 		/* A link-allocation release is not a DMA-stop acknowledgement.
 		 * Keep a prepared pair owned until the AP has powered both down.
 		 * Firmware may still need the tiling rendezvous state to stop.
@@ -158,6 +164,7 @@ static struct apple_dcp *dcp_peer_release_locked(struct apple_dcp *dcp)
 			return NULL;
 		}
 		released = dcp->peer_reserved;
+		dcp->peer_release_pending = false;
 		memset(&dcp->peer_tiling, 0, sizeof(dcp->peer_tiling));
 		memset(&released->peer_tiling, 0, sizeof(released->peer_tiling));
 		released->peer_owner = NULL;
@@ -166,6 +173,45 @@ static struct apple_dcp *dcp_peer_release_locked(struct apple_dcp *dcp)
 		dcp_fabric_pmp_idle(released);
 	}
 	return released;
+}
+
+/*
+ * The hybrid's fixed PHY and Type-C routes stay on the primary. Its peer
+ * has no connector and never takes a route. Unlike the automatic pool it
+ * has no idle power cycle, so only a running service can supply its caps.
+ */
+static bool dcp_peer_matches_v27(struct apple_dcp *dcp, struct apple_dcp *peer)
+{
+	struct dptx_port *port = &dcp->dptxport[0];
+
+	lockdep_assert_held(&dcp_peer_lock);
+	if (!peer || !peer->active || peer->crashed || peer->peer_unbinding ||
+	    peer->peer_reserved || peer->fixed_phy || peer->nr_typec_routes ||
+	    peer->active_typec_route || (peer->connector && peer->connector->connected) ||
+	    READ_ONCE(peer->ext_idle_state) == DCP_EXT_IDLE_FAILED ||
+	    READ_ONCE(peer->ext_idle_state) == DCP_EXT_IDLE_CLOSED ||
+	    !dcp_peer_index_allowed(dcp->index, peer->index) ||
+	    peer->dptx_die != dcp->dptx_die ||
+	    !peer->crtc || peer->crtc->base.dev != dcp->crtc->base.dev ||
+	    peer->fw_compat != DCP_FIRMWARE_V_27_0 ||
+	    !dptx_service_available(&peer->dptxport[0]) ||
+	    peer->dptxport[0].caps.width < port->caps.width ||
+	    peer->dptxport[0].caps.total_rate < port->caps.total_rate ||
+	    peer->dptxport[0].caps.active_rate < port->caps.active_rate ||
+	    peer->dptxport[0].connected || peer->dptxport[1].connected)
+		return false;
+
+	if (dcp->hw.v27_peer_role == DCP_PEER_AUTO)
+		return peer->hw.v27_peer_role == DCP_PEER_AUTO;
+
+	return dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
+	       peer->hw.v27_peer_role == DCP_PEER_SECONDARY &&
+	       READ_ONCE(dcp->pmp_display_acked) && READ_ONCE(peer->pmp_display_acked) &&
+	       dptx_service_available(port) && !peer->dptx_die &&
+	       !peer->connector && !peer->phy && !peer->dptxport[0].release_owed &&
+	       !peer->dptxport[1].release_owed &&
+	       !READ_ONCE(peer->sleep_v27_closed) &&
+	       READ_ONCE(peer->ext_idle_state) == DCP_EXT_IDLE_ON;
 }
 
 int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
@@ -184,21 +230,26 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 	 * status has a field of its own, leaving the request hints unchanged.
 	 */
 	r->status = 0;
-	if (!dcp->hw.v27_dual_pipe_peer || port->unit || !dcp->crtc)
+	if (!dcp->hw.v27_peer_role || port->unit || !dcp->crtc)
 		return 0;
 
 	extra = dcp_peer_extra_pipes(r->hints, &port->caps);
 	memset(&r->allocation, 0, sizeof(r->allocation));
+	if (dcp->hw.v27_peer_role == DCP_PEER_SECONDARY)
+		return 0;
+
 	mutex_lock(&dcp_peer_lock);
 	if (dcp->peer_unbinding || dcp->crashed) {
 		mutex_unlock(&dcp_peer_lock);
 		return -ENODEV;
 	}
-	if (!extra || !(r->hints[0] & 1)) {
+	if (!extra || (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
+		       (extra != 1 || (r->hints[0] & 2)))) {
 		struct device *peer_dev = NULL;
 
 		released = dcp_peer_release_locked(dcp);
-		if (released && !released->peer_unbinding &&
+		if (released && released->hw.v27_peer_role == DCP_PEER_AUTO &&
+		    !released->peer_unbinding &&
 		    READ_ONCE(released->ext_idle_state) != DCP_EXT_IDLE_CLOSED)
 			peer_dev = dcp_peer_idle_get_locked(released);
 		else
@@ -210,7 +261,6 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 				dcp_peer_idle_put_locked(released);
 			put_device(peer_dev);
 		}
-		memset(&r->allocation, 0, sizeof(r->allocation));
 		return 0;
 	}
 	/* This candidate implements a non-tiled, two-pipe reservation. Tiled
@@ -221,29 +271,16 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 		return 0;
 	}
 	peer = dcp->peer_reserved;
+	if (peer && dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
+	    (peer->peer_owner != dcp || !dcp_peer_matches_v27(dcp, peer))) {
+		mutex_unlock(&dcp_peer_lock);
+		return 0;
+	}
 	if (!peer) {
 		drm_for_each_crtc(crtc, dcp->crtc->base.dev) {
 			struct apple_dcp *p = platform_get_drvdata(to_apple_crtc(crtc)->dcp);
 
-			/* A dedicated, unrouted peer cannot race Type-C's allocator
-			 * or a fixed connector's HPD handler in this bring-up step.
-			 */
-			if (!p || !p->active || p->crashed || p->peer_unbinding ||
-			    p->peer_owner || p->peer_reserved || p->fixed_phy ||
-			    READ_ONCE(p->ext_idle_state) == DCP_EXT_IDLE_FAILED ||
-			    READ_ONCE(p->ext_idle_state) == DCP_EXT_IDLE_CLOSED ||
-			    p->nr_typec_routes || p->active_typec_route ||
-			    (p->connector && p->connector->connected) ||
-			    !dcp_peer_index_allowed(dcp->index, p->index) ||
-			    p->dptx_die != dcp->dptx_die ||
-			    !p->crtc || p->crtc->base.dev != dcp->crtc->base.dev ||
-			    p->fw_compat != DCP_FIRMWARE_V_27_0 ||
-			    !p->dptxport[0].enabled ||
-			    p->dptxport[0].caps.width < port->caps.width ||
-			    p->dptxport[0].caps.total_rate < port->caps.total_rate ||
-			    p->dptxport[0].caps.active_rate < port->caps.active_rate ||
-			    p->dptxport[0].connected || p->dptxport[1].connected ||
-			    !p->hw.v27_dual_pipe_peer)
+			if (!dcp_peer_matches_v27(dcp, p) || p->peer_owner)
 				continue;
 			if (!peer || p->index < peer->index)
 				peer = p;
@@ -307,6 +344,7 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 	 * The extra pipe count supplies byte8. This is full dual-pipe, so the
 	 * T6050 limited-dual-pipe flag (byte9 bit1) remains clear.
 	 */
+	dcp->peer_release_pending = false;
 	r->primary_id = cpu_to_le32(dcp->index);
 	r->peer_id = cpu_to_le32(peer->index);
 	r->extra_pipes = extra;
