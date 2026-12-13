@@ -432,6 +432,159 @@ static void isp_test_h17_tone_semantic_hr(struct kunit *test)
 	KUNIT_EXPECT_GE(test, isp_test_find(trace, CISP_CMD_CH_HR_ENABLE), 0);
 }
 
+static int isp_test_record_fail_ch_start(struct apple_isp *isp, void *args,
+					 u32 insize, u32 outsize, int timeout)
+{
+	const u32 *words = args;
+	int err = isp_test_record(isp, args, insize, outsize, timeout);
+
+	if (err)
+		return err;
+	if (words[1] == CISP_CMD_CH_START)
+		return -ETIME;
+	return 0;
+}
+
+static void isp_test_h17_ae_and_lifecycle(struct kunit *test)
+{
+	static const u32 ae_tail[][2] = {
+		{ CISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET, 0x24 },
+		{ CISP_CMD_APPLE_CH_AE_METERING_MODE_SET, 0x10 },
+		{ CISP_CMD_CH_AE_BIAS_EXPOSURE_SET, 0x14 },
+		{ CISP_CMD_CH_AE_STABILITY_SET, 0x10 },
+		{ CISP_CMD_CH_AE_STABILITY_TO_STABLE_SET, 0x10 },
+		{ CISP_CMD_CH_AE_2WAYSPEED_SET, 0x10 },
+	};
+	static const u32 start_seq[][2] = {
+		{ CISP_CMD_CH_FACE_DETECTION_START, 0x0c },
+		{ CISP_CMD_CH_START, 0x0c },
+		{ CISP_CMD_CH_HISTOGRAM_ENABLE, 0x10 },
+		{ CISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET, 0x24 },
+		{ CISP_CMD_APPLE_CH_AE_METERING_MODE_SET, 0x10 },
+	};
+	static const u32 stop_seq[][2] = {
+		{ CISP_CMD_CH_STOP, 0x0c },
+		{ CISP_CMD_CH_FACE_DETECTION_STOP, 0x0c },
+		{ CISP_CMD_CH_FACE_DETECTION_DISABLE, 0x0c },
+		{ CISP_CMD_CH_BUFFER_RETURN, 0x0c },
+	};
+	static const u32 fail_start_seq[][2] = {
+		{ CISP_CMD_CH_FACE_DETECTION_START, 0x0c },
+		{ CISP_CMD_CH_START, 0x0c },
+		{ CISP_CMD_CH_FACE_DETECTION_STOP, 0x0c },
+		{ CISP_CMD_CH_FACE_DETECTION_DISABLE, 0x0c },
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX958_2224_01);
+	struct isp_test_nv12_trace *trace;
+	int i;
+
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	i = isp_test_find(trace, CISP_CMD_CH_AE_GAIN_CAP_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->size[i], 0x10);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], ISP_H17_AE_GAIN_CAP_96X);
+	i = isp_test_find(trace, CISP_CMD_CH_AE_INTEGRATION_TABLE_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->size[i], 0xd4);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], ISP_H17_AE_INTEGRATION_TABLE);
+	isp_test_expect_run(test, trace, ae_tail, ARRAY_SIZE(ae_tail));
+	i = isp_test_find(trace, CISP_CMD_CH_AE_BIAS_EXPOSURE_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], ISP_H17_AE_BIAS_NEUTRAL);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0);
+	i = isp_test_find(trace, CISP_CMD_CH_AE_STABILITY_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], ISP_H17_AE_STABILITY);
+	i = isp_test_find(trace, CISP_CMD_CH_AE_STABILITY_TO_STABLE_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], ISP_H17_AE_STABILITY_TO_STABLE);
+	i = isp_test_find(trace, CISP_CMD_CH_AE_2WAYSPEED_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], ISP_H17_AE_2WAYSPEED_SYMMETRIC);
+
+	/* Start capture: FD starts before CH_START, then histogram/AE refresh. */
+	memset(trace, 0, sizeof(*trace));
+	isp->face_detection = true;
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	isp_test_expect_run(test, trace, start_seq, ARRAY_SIZE(start_seq));
+	KUNIT_EXPECT_TRUE(test, isp->face_detection);
+
+	/* Stop capture: stops and disables FD before returning buffers. */
+	memset(trace, 0, sizeof(*trace));
+	isp->fw_state = ISP_FW_RUNNING;
+	apple_isp_stop_capture(isp);
+	isp_test_expect_run(test, trace, stop_seq, ARRAY_SIZE(stop_seq));
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+
+	/* Failed CH_START unwinds pre-started FD and skips post-start refresh. */
+	memset(trace, 0, sizeof(*trace));
+	isp->face_detection = true;
+	kunit_activate_static_stub(test, isp_cmd_send,
+				   isp_test_record_fail_ch_start);
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), -ETIME);
+	isp_test_expect_run(test, trace, fail_start_seq,
+			    ARRAY_SIZE(fail_start_seq));
+	KUNIT_EXPECT_EQ(test, trace->count, ARRAY_SIZE(fail_start_seq));
+	KUNIT_EXPECT_FALSE(test, isp->face_detection);
+	KUNIT_EXPECT_LT(test, isp_test_find(trace, CISP_CMD_CH_HISTOGRAM_ENABLE), 0);
+}
+
+static void isp_test_h17_p010_and_legacy_unchanged(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_legacy = {
+		.gen = ISP_GEN_T8103,
+		.fw_abi = ISP_FW_ABI_LEGACY,
+		.meta_size = ISP_META_SIZE_T8103,
+	};
+	static const u32 h17_only[] = {
+		CISP_CMD_CH_RNF_STRENGTH_SET,
+		CISP_CMD_CH_MBNR_CONFIG,
+		CISP_CMD_CH_LTM_MODE_SET,
+		CISP_CMD_CH_HR_ENABLE,
+		CISP_CMD_CH_AE_GAIN_CAP_SET,
+		CISP_CMD_CH_AE_INTEGRATION_TABLE_SET,
+		CISP_CMD_CH_BODY_DETECTION_CONTROL,
+		CISP_CMD_CH_HISTOGRAM_ENABLE,
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX558_1925_03);
+	const struct apple_isp_hw *hw_h17 = isp->hw;
+	struct isp_test_nv12_trace *trace;
+	int i;
+
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+
+	/* Legacy NV12 keeps MBNR chroma=1, stability 32/20, and no H17 cmds. */
+	isp->hw = &hw_legacy;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	for (unsigned int k = 0; k < ARRAY_SIZE(h17_only); k++)
+		KUNIT_EXPECT_LT(test, isp_test_find(trace, h17_only[k]), 0);
+	i = isp_test_find(trace, CISP_CMD_CH_MBNR_ENABLE);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][2], 1);
+	i = isp_test_find(trace, CISP_CMD_CH_AE_STABILITY_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 32);
+	i = isp_test_find(trace, CISP_CMD_CH_AE_STABILITY_TO_STABLE_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 20);
+
+	/* H17 P010 keeps firmware defaults and sends no H17 NV12 cmds. */
+	isp->hw = hw_h17;
+	isp_get_current_format(isp)->pixelformat = V4L2_PIX_FMT_P010;
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	for (unsigned int k = 0; k < ARRAY_SIZE(h17_only); k++)
+		KUNIT_EXPECT_LT(test, isp_test_find(trace, h17_only[k]), 0);
+	KUNIT_EXPECT_LT(test, isp_test_find(trace, CISP_CMD_CH_MBNR_ENABLE), 0);
+}
+
 static void isp_test_temporal_filter_off(struct kunit *test)
 {
 	static const u32 run[][2] = {
@@ -1739,23 +1892,6 @@ static void isp_test_mlvnr_config_switch(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_DEFAULT_SHARPNESS);
 }
 
-static int isp_test_fd_cmd_stub(struct apple_isp *isp, void *args, u32 insize,
-				u32 outsize, int timeout)
-{
-	struct kunit *test = kunit_get_current_test();
-	unsigned int *enables = test->priv;
-	struct cmd_ch_face_detection cmd;
-
-	KUNIT_ASSERT_EQ(test, insize, sizeof(cmd));
-	KUNIT_ASSERT_EQ(test, outsize, 0);
-	memcpy(&cmd, args, sizeof(cmd));
-	KUNIT_EXPECT_EQ(test, cmd.opcode,
-			(u64)CISP_CMD_CH_FACE_DETECTION_ENABLE << 32);
-	KUNIT_EXPECT_EQ(test, cmd.arg, 0);
-	(*enables)++;
-	return 0;
-}
-
 static void isp_test_free_ctrl_handler(void *ptr)
 {
 	v4l2_ctrl_handler_free(ptr);
@@ -1774,20 +1910,30 @@ static void isp_test_face_detection_gate(struct kunit *test)
 		.step = 1,
 		.def = 1,
 	};
+	static const u32 fd_run[][2] = {
+		{ CISP_CMD_CH_BODY_DETECTION_CONTROL, 0x10 },
+		{ CISP_CMD_CH_AE_CONTROL_BODY_DETECTION, 0x10 },
+		{ CISP_CMD_CH_FACE_DETECTION_CONFIG_SET, 0x18 },
+		{ CISP_CMD_CH_FACE_DETECTION_ENABLE, 0x10 },
+	};
 	struct apple_isp *isp = isp_test_capture_alloc(test);
-	unsigned int enables = 0;
+	struct isp_test_nv12_trace *trace;
+	int i;
+
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
 
 	v4l2_ctrl_handler_init(&isp->ctrl_handler, 1);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, isp_test_free_ctrl_handler,
 							&isp->ctrl_handler), 0);
-	test->priv = &enables;
-	kunit_activate_static_stub(test, isp_cmd_send, isp_test_fd_cmd_stub);
+	test->priv = trace;
+	kunit_activate_static_stub(test, isp_cmd_send, isp_test_record);
 
 	/* Without the control (no ANE link possible), it stays off. */
 	isp->ane_set = true;
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
 	KUNIT_EXPECT_FALSE(test, isp->face_detection);
-	KUNIT_EXPECT_EQ(test, enables, 0);
+	KUNIT_EXPECT_EQ(test, trace->count, 0);
 
 	isp->face_detect = v4l2_ctrl_new_custom(&isp->ctrl_handler, &cfg, NULL);
 	KUNIT_ASSERT_NOT_NULL(test, isp->face_detect);
@@ -1796,25 +1942,34 @@ static void isp_test_face_detection_gate(struct kunit *test)
 	isp->ane_set = false;
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
 	KUNIT_EXPECT_FALSE(test, isp->face_detection);
-	KUNIT_EXPECT_EQ(test, enables, 0);
+	KUNIT_EXPECT_EQ(test, trace->count, 0);
 
 	isp->ane_set = true;
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
 	KUNIT_EXPECT_TRUE(test, isp->face_detection);
-	KUNIT_EXPECT_EQ(test, enables, 1);
+	KUNIT_EXPECT_EQ(test, trace->count, ARRAY_SIZE(fd_run));
+	isp_test_expect_run(test, trace, fd_run, ARRAY_SIZE(fd_run));
+	i = isp_test_find(trace, CISP_CMD_CH_FACE_DETECTION_CONFIG_SET);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], ISP_H17_FD_MAX_FACES);
+	KUNIT_EXPECT_EQ(test, trace->word[i][1], 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][2], 1);
+	i = isp_test_find(trace, CISP_CMD_CH_FACE_DETECTION_ENABLE);
+	KUNIT_ASSERT_GE(test, i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[i][0], 1);
 
 	/* A failed endpoint ends it until reload, as for MLVNR. */
 	isp->ane_failed = true;
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
 	KUNIT_EXPECT_FALSE(test, isp->face_detection);
-	KUNIT_EXPECT_EQ(test, enables, 1);
+	KUNIT_EXPECT_EQ(test, trace->count, ARRAY_SIZE(fd_run));
 	isp->ane_failed = false;
 
 	/* Turned off from userspace. */
 	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->face_detect, 0), 0);
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
 	KUNIT_EXPECT_FALSE(test, isp->face_detection);
-	KUNIT_EXPECT_EQ(test, enables, 1);
+	KUNIT_EXPECT_EQ(test, trace->count, ARRAY_SIZE(fd_run));
 	KUNIT_ASSERT_EQ(test, v4l2_ctrl_s_ctrl(isp->face_detect, 1), 0);
 
 	/* Desk View skips face detection even when the control is enabled. */
@@ -1822,7 +1977,7 @@ static void isp_test_face_detection_gate(struct kunit *test)
 	isp->active_vbq = &isp->desk_vbq;
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
 	KUNIT_EXPECT_FALSE(test, isp->face_detection);
-	KUNIT_EXPECT_EQ(test, enables, 1);
+	KUNIT_EXPECT_EQ(test, trace->count, ARRAY_SIZE(fd_run));
 	isp->active_vbq = NULL;
 	isp->has_desk_view = false;
 
@@ -1830,7 +1985,7 @@ static void isp_test_face_detection_gate(struct kunit *test)
 	isp->hw = &hw_legacy;
 	KUNIT_EXPECT_EQ(test, isp_ch_configure_face_detection(isp, 0), 0);
 	KUNIT_EXPECT_FALSE(test, isp->face_detection);
-	KUNIT_EXPECT_EQ(test, enables, 1);
+	KUNIT_EXPECT_EQ(test, trace->count, ARRAY_SIZE(fd_run));
 }
 
 static void isp_test_setfile_platform_select(struct kunit *test)
@@ -2033,6 +2188,8 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_temporal_filter_band0),
 	KUNIT_CASE(isp_test_h17_denoise_knobs),
 	KUNIT_CASE(isp_test_h17_tone_semantic_hr),
+	KUNIT_CASE(isp_test_h17_ae_and_lifecycle),
+	KUNIT_CASE(isp_test_h17_p010_and_legacy_unchanged),
 	KUNIT_CASE(isp_test_temporal_filter_off),
 	KUNIT_CASE(isp_test_mlvnr_config_switch),
 	KUNIT_CASE(isp_test_face_detection_gate),
