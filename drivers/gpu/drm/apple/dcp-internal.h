@@ -1882,15 +1882,22 @@ struct apple_dcp {
 	/*
 	 * A desktop 26.x Type-C display that came back from system sleep with a
 	 * partial mode list (the sink was not ready for its EDID yet) is
-	 * connected again after a retrain found no mode.
+	 * connected again after a retrain found no mode, and a Type-C display
+	 * after a failed mode set (dcp_link_recovery_arm()).
 	 */
 	struct delayed_work link_recovery_wq;
+	/*
+	 * link_recovery_tries and link_recovery_snap are under relink_lock, as
+	 * link_recovery_unplug_at: the end of the last unplug, which gives the
+	 * tries back only if it was a replug (dcp_dptx_connect_oob()).
+	 */
 	unsigned int link_recovery_tries;
 	unsigned int link_recovery_snap;
+	unsigned long link_recovery_unplug_at;
 	/*
 	 * A Type-C display whose last mode set timed out or failed, tracked
 	 * only for the outputs dcp_typec_recovers_modeset() covers: its link
-	 * is connected again a few times (dcp_link_recovery_failed()), and its
+	 * is connected again a few times (dcp_link_recovery_arm()), and its
 	 * next hotplug retrain power-cycles the CRTC. Both end with a mode set
 	 * that works, or with a real unplug (dcp_dptx_unplug_oob()).
 	 */

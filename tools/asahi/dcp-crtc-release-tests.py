@@ -42,17 +42,24 @@ if '--keep-on-safe' in sys.argv:
     src['dcp-fabric.c'] = src['dcp-fabric.c'].replace('dcp_dptx_unplug_oob(', 'dcp_dptx_disconnect_oob(', 1)
 # The link recovery after a failed mode set: its bound, its re-arm, its gates.
 if '--recovery-unbounded' in sys.argv:
-    mutate('dcp.c', 'dcp->link_recovery_tries >= DCP_LINK_RECOVERY_TRIES)', 'false)')
+    mutate('dcp.c', '\tif (tries >= DCP_LINK_RECOVERY_TRIES)\n', '\tif (false)\n')
+    mutate('dcp.c', '\t\t      dcp->link_recovery_tries < DCP_LINK_RECOVERY_TRIES;', '\t\t      true;')
 if '--recovery-once' in sys.argv:
-    mutate('dcp.c', '\tif (READ_ONCE(dcp->typec_modeset_failed))\n\t\tdcp_link_recovery_failed(dcp);\n', '')
+    mutate('dcp.c', '\tif (dcp_link_recovery_connect(dcp, generation) &&\n\t    READ_ONCE(dcp->typec_modeset_failed))\n'
+           '\t\tdcp_link_recovery_arm(dcp);\n', '\tdcp_link_recovery_connect(dcp, generation);\n')
 if '--recovery-wakes-dpms-off' in sys.argv:
     mutate('dcp.c', '!(READ_ONCE(connector->connected) && READ_ONCE(dcp->typec_crtc_off))', 'true')
 if '--recovery-skips-dropped' in sys.argv:
     mutate('dcp.c', '!(READ_ONCE(connector->connected) && READ_ONCE(dcp->typec_crtc_off))',
            '!READ_ONCE(dcp->typec_crtc_off)')
 if '--recovery-during-modeset' in sys.argv:
-    mutate('dcp.c', '\t    READ_ONCE(dcp->mode_state.changing) || !dcp_link_recovery_allowed(dcp))',
-           '\t    !dcp_link_recovery_allowed(dcp))')
+    mutate('dcp.c', '\t       !READ_ONCE(dcp->mode_state.changing) && connector &&', '\t       connector &&')
+if '--recovery-ignores-unplug' in sys.argv:
+    mutate('dcp.c', 'if (dcp->typec_generation != generation + 1 ||', 'if (')
+if '--recovery-bounce-resets' in sys.argv:
+    mutate('dcp.c', 'msecs_to_jiffies(DCP_LINK_RECOVERY_REPLUG_MS)))', '0))')
+if '--recovery-beside-relink' in sys.argv:
+    mutate('dcp.c', 'busy = dcp->relink.active || dcp->relink.probing;', 'busy = false;')
 if '--ignore-replug' in sys.argv:
     mutate('iomfb.c', "\t      READ_ONCE(dcp->typec_cable_connected)) && conn->state)",
            "\t      false) && conn->state)")
@@ -111,9 +118,13 @@ typedef uint64_t u64;
 #define mutex_unlock(l) ((void)(l))
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 #define msecs_to_jiffies(ms) (ms)
-#define jiffies 1000UL
+#define jiffies now_jiffies
+static unsigned long now_jiffies = 1000;
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+#define atomic_inc(v) (++*(v))
 #define dev_dbg(dev, ...) ((void)(dev))
-#define dev_info(dev, ...) ((void)(dev))
+static void log_args(int unused, ...) { (void)unused; }
+#define dev_info(dev, ...) ((void)(dev), log_args(0, __VA_ARGS__))
 #define dev_warn(dev, ...) ((void)(dev))
 #define dev_err(dev, ...) ((void)(dev))
 #define drm_dbg_kms(dev, ...) ((void)(dev))
@@ -187,6 +198,7 @@ struct apple_dcp {
 	bool desktop_external, ext272_pipe_off;
 	bool typec_reconnect_recovery;
 	bool typec_modeset_failed, link_recovery_unplug;
+	unsigned long link_recovery_unplug_at;
 	bool typec_work_enabled, ext_idle_paused, crashed, typec_hpd_held, typec_follow_retiring;
 	u64 typec_generation, external_retries, tb_generation;
 	u32 typec_unplugs, typec_reconnect_tries, link_recovery_tries;
@@ -287,6 +299,13 @@ static int dcp_dptx_disconnect(struct apple_dcp *d, u32 p)
 	return 0;
 }
 static void dcp_queue_typec_reconnect(struct apple_dcp *d, unsigned long t) { (void)d; (void)t; }
+static void dcp_typec_cancel_dropped_probe_locked(struct apple_dcp *d)
+{
+	d->typec_dropped_wq.work.pending = false;
+	dcp_relink_probe_cancel(&d->relink, true);
+}
+static void dcp_link_recovery_replugged_locked(struct apple_dcp *dcp);
+static bool dcp_link_recovery_connect(struct apple_dcp *dcp, u64 generation);
 static void dcp_typec_cancel_dropped_probe_sync(struct apple_dcp *d)
 {
 	d->typec_dropped_wq.work.pending = false;
@@ -347,14 +366,17 @@ static int dcp_dptx_connect_oob(struct platform_device *p, u32 port)
 {
 	dcp_typec_attach_locked(p->dcp);
 	dcp_relink_attach(&p->dcp->relink, p->dcp->typec_generation);
+	dcp_link_recovery_replugged_locked(p->dcp);
 	return dcp_dptx_connect_attached(p->dcp, port);
 }
 '''
 body += ''.join(re.findall(r'^#define DCP_LINK_RECOVERY_\w+\t+\d+\n', src['dcp.c'], re.M))
 for f, name in (('dcp.c', sink_irq), ('dcp.c', 'dcp_link_recovery_queue'),
-                ('dcp.c', 'dcp_link_recovery_failed'), ('dcp.c', 'dcp_link_recovery_allowed'),
+                ('dcp.c', 'dcp_link_recovery_arm'), ('dcp.c', 'dcp_link_recovery_done'),
+                ('dcp.c', 'dcp_link_recovery_replugged_locked'),
+                ('dcp.c', 'dcp_link_recovery_allowed_locked'),
                 ('dcp.c', 'dcp_link_recovery_work'),
-                ('dcp.c', 'dcp_typec_relink_work'),
+                ('dcp.c', 'dcp_typec_relink_work'), ('dcp.c', 'dcp_link_recovery_connect'),
                 ('dcp-fabric.c', 'dcp_fabric_pm_notify'),
                 ('dcp-fabric.c', 'dcp_tb_release_locked'),
                 ('apple_drv.c', 'apple_connector_oob_hotplug')):
@@ -417,6 +439,15 @@ static long recovery_runs(void)
 	return ms;
 }
 
+static void start_modeset(void) { dcp.mode_state.changing = true; }
+
+/* A failed mode set, with no relink of the sink going on. */
+static void failed_modeset(void)
+{
+	dcp.typec_modeset_failed = true;
+	dcp.relink.active = false;
+}
+
 /* The display the firmware dropped after its failed mode set: userspace turned its CRTC off. */
 static void dropped(void)
 {
@@ -468,15 +499,20 @@ int main(void)
 	unplug();
 	check("a display that leaves forgets the failed mode set of the one before",
 	      released() && !dcp.typec_modeset_failed && !dcp.link_recovery_unplug &&
-	      !dcp.link_recovery_tries && !dcp.link_recovery_wq.work.pending);
+	      !dcp.link_recovery_wq.work.pending && dcp.link_recovery_unplug_at);
+	now_jiffies += 1000; replug();
+	check("a sink whose HPD bounces keeps its spent tries",
+	      dcp.link_recovery_tries == 4 && !dcp.link_recovery_unplug_at);
+	unplug(); now_jiffies += 3000; replug(); now_jiffies = 1000;
+	check("a display replugged gets its tries back", !dcp.link_recovery_tries);
 
 	/* Every mode set keeps failing: 4 tries, 2, 4, 8 and 16 s apart, then none. */
 	{
 		long delays[8];
 		int n = 0;
 
-		reset(); dcp.typec_modeset_failed = true; dropped();
-		dcp_link_recovery_failed(&dcp);
+		reset(); failed_modeset(); dropped();
+		dcp_link_recovery_arm(&dcp);
 		while (n < 8 && (delays[n] = recovery_runs()) >= 0) {
 			n++;
 			dropped();
@@ -485,35 +521,49 @@ int main(void)
 		      n == 4 && connects == 4 && dcp.link_recovery_tries == 4 &&
 		      delays[0] == 2000 && delays[1] == 4000 && delays[2] == 8000 &&
 		      delays[3] == 16000 && !dcp.link_recovery_wq.work.pending);
-		dcp_link_recovery_failed(&dcp);
+		dcp_link_recovery_arm(&dcp);
 		check("a mode set that fails once the tries are spent queues none",
 		      !dcp.link_recovery_wq.work.pending);
 	}
-	reset(); dcp.typec_modeset_failed = true; dropped(); dcp_link_recovery_failed(&dcp);
+	reset(); failed_modeset(); dropped(); dcp_link_recovery_arm(&dcp);
 	check("a display dropped with its CRTC off is connected again",
 	      recovery_runs() == 2000 && connects == 1 && con.connected &&
 	      dcp.link_recovery_wq.work.pending && queued_ms == 4000);
-	reset(); dcp.typec_modeset_failed = true; dcp_link_recovery_failed(&dcp);
+	reset(); failed_modeset(); dcp_link_recovery_arm(&dcp);
 	dcp.modesets_done++; dcp.typec_modeset_failed = false;
 	check("a mode set that works first drops the try",
 	      recovery_runs() == 2000 && !connects && !dcp.link_recovery_wq.work.pending);
-	reset(); dcp.typec_modeset_failed = true; dcp_link_recovery_failed(&dcp);
+	reset(); failed_modeset(); dcp_link_recovery_arm(&dcp);
 	dcp.mode_state.changing = true;
 	check("a mode set in flight defers to its own outcome",
+	      recovery_runs() == 2000 && !connects && !detaches && !dcp.link_recovery_tries &&
+	      !dcp.link_recovery_wq.work.pending);
+	reset(); failed_modeset(); dropped(); dcp_link_recovery_arm(&dcp);
+	during_wait = start_modeset;
+	check("a mode set started while the link is down takes over and gives the try back",
 	      recovery_runs() == 2000 && !connects && !dcp.link_recovery_tries &&
 	      !dcp.link_recovery_wq.work.pending);
-	reset(); dcp.typec_modeset_failed = true; dcp.typec_crtc_off = true;
-	dcp_link_recovery_failed(&dcp);
+	reset(); failed_modeset(); dropped(); dcp_link_recovery_arm(&dcp);
+	during_wait = unplug;
+	check("an unplug while the link recovery waits connects nothing",
+	      recovery_runs() == 2000 && !connects && !dcp.typec_cable_connected &&
+	      !dcp.link_recovery_wq.work.pending);
+	reset(); failed_modeset(); dropped(); dcp.relink.active = true;
+	dcp_link_recovery_arm(&dcp);
+	check("a sink a relink recovers is left to it",
+	      recovery_runs() == 2000 && !connects && !detaches);
+	reset(); failed_modeset(); dcp.typec_crtc_off = true;
+	dcp_link_recovery_arm(&dcp);
 	check("a connected display whose CRTC userspace turned off is left alone",
 	      recovery_runs() == 2000 && !connects && !detaches);
-	reset(); dcp.typec_modeset_failed = true; dropped(); dcp.typec_work_enabled = false;
-	dcp_link_recovery_failed(&dcp);
+	reset(); failed_modeset(); dropped(); dcp.typec_work_enabled = false;
+	dcp_link_recovery_arm(&dcp);
 	check("a Type-C output whose work is stopped is left alone", recovery_runs() == 2000 && !connects);
-	reset(); dcp.typec_modeset_failed = true; dropped(); dcp_link_recovery_failed(&dcp);
+	reset(); failed_modeset(); dropped(); dcp_link_recovery_arm(&dcp);
 	dcp.typec_cable_connected = false;
 	check("a display unplugged meanwhile is left alone", recovery_runs() == 2000 && !connects);
-	reset(); dcp.typec_modeset_failed = true; dcp.main_display = true;
-	dcp_link_recovery_failed(&dcp);
+	reset(); failed_modeset(); dcp.main_display = true;
+	dcp_link_recovery_arm(&dcp);
 	check("the main display queues none", !dcp.link_recovery_wq.work.pending);
 
 	reset(); during_wait = unplug; dcp_typec_relink_work(&dcp.typec_relink_wq.work);
@@ -550,4 +600,4 @@ with tempfile.TemporaryDirectory() as t:
     result = subprocess.run([str(p.with_suffix(''))])
     if result.returncode:
         sys.exit(1)
-print('PASS Type-C CRTC release: unplug, DRM master, replug before the worker, relink, link recovery, sink IRQ, unplug during a relink, tunnel, tunnel sleep, failed mode set forgotten on unplug, bounded link recovery after a failed mode set')
+print('PASS Type-C CRTC release: unplug, DRM master, replug before the worker, relink, link recovery, sink IRQ, unplug during a relink, tunnel, tunnel sleep, failed mode set forgotten on unplug, bounded link recovery after a failed mode set, its races with an unplug and a mode set')

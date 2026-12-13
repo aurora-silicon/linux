@@ -434,6 +434,7 @@ struct apple_dcp {
 	struct work_struct t8132_port_work;
 	/* What dcp_disable_typec_work() and dcp_enable_typec_work() also stop and start */
 	struct { bool stopped; } announce;
+	bool typec_modeset_failed;
 	struct delayed_work typec_relink_wq, announce_wq, external_stop_retry_wq, hdmi_settle_wq,
 			    hdmi_recheck_wq, link_recovery_wq, hotplug_retrain_retry_wq, hybrid_wq;
 	struct work_struct external_stop_work, tb_event_work;
@@ -466,6 +467,7 @@ static inline int dcp_fabric_pmp_assert(struct apple_dcp *d, const char *why) { 
 static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 static inline void dcp_fabric_pmp_stop(struct apple_dcp *d, const char *why) { (void)d; (void)why; }
 static inline void dcp_fabric_pmp_start(struct apple_dcp *d) { (void)d; }
+static void dcp_link_recovery_arm(struct apple_dcp *d) { (void)d; }
 
 /* The DPTX calls, in order, and the firmware behind them. */
 static char rpcs[64][24];

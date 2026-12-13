@@ -3413,7 +3413,7 @@ static bool dcp_typec_last_modeset_failed(struct apple_dcp *dcp)
 
 /*
  * The end of a mode set of such an output. A failed one starts the link
- * recovery (dcp_link_recovery_failed()), since no HPD edge follows it. The
+ * recovery (dcp_link_recovery_arm()), since no HPD edge follows it. The
  * mode set that works after it ends the recovery and gives its power
  * cycles and reconnects back: the hotplugs of a wake come before its mode
  * set, never with the mode valid, so dcp_hotplug() would not give them
@@ -3425,13 +3425,15 @@ static void dcp_typec_modeset_done(struct apple_dcp *dcp, int ret)
 	if (!dcp_typec_recovers_modeset(dcp))
 		return;
 	if (ret) {
-		WRITE_ONCE(dcp->typec_modeset_failed, true);
-		dcp_link_recovery_failed(dcp);
+		/* Not for a display unplugged meanwhile: the next one's is its own. */
+		if (READ_ONCE(dcp->typec_cable_connected)) {
+			WRITE_ONCE(dcp->typec_modeset_failed, true);
+			dcp_link_recovery_arm(dcp);
+		}
 	} else if (READ_ONCE(dcp->typec_modeset_failed)) {
 		WRITE_ONCE(dcp->typec_modeset_failed, false);
 		dcp->tunnel_power_cycles = 0;
-		dcp->link_recovery_tries = 0;
-		atomic_inc(&dcp->modesets_done);
+		dcp_link_recovery_done(dcp);
 	}
 }
 
@@ -3507,11 +3509,12 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 			ret = dcp_set_crtc_active(NULL, crtc, &ctx, false);
 			/*
 			 * Counted once the CRTC is off, not again on a lock
-			 * backoff. DCP_TUNNEL_POWER_CYCLES is the budget of
-			 * every output that power-cycles here, not only of a
-			 * T6020 tunnel.
+			 * backoff, for the outputs DCP_TUNNEL_POWER_CYCLES
+			 * bounds (dcp_retrain_power_cycles()); a fixed HDMI
+			 * display's power cycle is not.
 			 */
-			if (!ret && !crtc->state->active && !counted) {
+			if (!ret && !crtc->state->active && !counted &&
+			    dcp_retrain_power_cycles(dcp)) {
 				counted = true;
 				dcp->tunnel_power_cycles++;
 				dev_info(dcp->dev,
@@ -4094,9 +4097,11 @@ void dcp_hotplug(struct work_struct *work)
 	/*
 	 * T604x: HPD went low, as when a sink just woken asserts it again with its full
 	 * mode list: the plug that follows reads that list, so a link recovery
-	 * pending for the old one would only take the new link down.
+	 * pending for the old one would only take the new link down. Not one after
+	 * a failed mode set: that one connects the display the firmware dropped.
 	 */
-	if (!READ_ONCE(connector->connected) && dcp_ext_relinks(dcp))
+	if (!READ_ONCE(connector->connected) && dcp_ext_relinks(dcp) &&
+	    !READ_ONCE(dcp->typec_modeset_failed))
 		cancel_delayed_work(&dcp->link_recovery_wq);
 
 	/* An unplugged sink ends its HDCP session; a new link brings another. */

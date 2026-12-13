@@ -16,9 +16,17 @@ if '--negative-control' in sys.argv:
     b = body.index('\t} else if (dcp_ext_relinks(dcp) && crtc && crtc->state &&', a)
     body = body[:a] + body[b:]
 if '--arm-on-success' in sys.argv:
-    old = '\tif (ret) {\n\t\tWRITE_ONCE(dcp->typec_modeset_failed, true);'
+    old = '\tif (ret) {\n\t\t/* Not for a display unplugged'
     assert body.count(old) == 1
-    body = body.replace(old, '\tif (true) {\n\t\tWRITE_ONCE(dcp->typec_modeset_failed, true);')
+    body = body.replace(old, '\tif (true) {\n\t\t/* Not for a display unplugged')
+if '--arm-unplugged' in sys.argv:
+    old = '\t\tif (READ_ONCE(dcp->typec_cable_connected)) {'
+    assert body.count(old) == 1
+    body = body.replace(old, '\t\tif (true) {')
+if '--count-hdmi-cycle' in sys.argv:
+    old = ' &&\n\t\t\t    dcp_retrain_power_cycles(dcp)) {'
+    assert body.count(old) == 1
+    body = body.replace(old, ') {')
 if '--arm-h17p' in sys.argv:
     old = ' &&\n\t       dcp->fw_compat != DCP_FIRMWARE_H17P && !dcp_is_usb4_output(dcp);'
     assert body.count(old) == 1
@@ -44,7 +52,8 @@ enum { DRM_LINK_STATUS_GOOD, DRM_LINK_STATUS_BAD };
 struct drm_connector_state { struct drm_crtc *crtc; int link_status; };
 struct apple_connector { struct { struct drm_device *dev; struct drm_connector_state *state; } base; };
 struct apple_dcp { bool native, admitted, external_stopped, main_display, external_native;
-		   bool typec_modeset_failed; unsigned int tunnel_power_cycles; struct device *dev;
+		   bool typec_modeset_failed, typec_cable_connected;
+		   unsigned int tunnel_power_cycles; struct device *dev;
 		   unsigned int fw_compat, link_recovery_tries; int modesets_done;
 		   struct { bool valid; } mode_state; };
 struct drm_mode_set { struct drm_crtc *crtc; };
@@ -52,7 +61,8 @@ static int resets, toggles, releases, transition;
 static bool lost, unlisted, follows, t604x = true, typec = true, retained, t6020, usb4;
 static int recoveries;
 static bool __attribute__((unused)) dcp_is_usb4_output(struct apple_dcp *d) { return usb4; }
-static void dcp_link_recovery_failed(struct apple_dcp *d) { assert(d->typec_modeset_failed); recoveries++; }
+static void dcp_link_recovery_arm(struct apple_dcp *d) { assert(d->typec_modeset_failed); recoveries++; }
+static void dcp_link_recovery_done(struct apple_dcp *d) { d->link_recovery_tries = 0; d->modesets_done++; }
 static int power_cycles_logged;
 static struct apple_dcp *current;
 static void acquire(void) {
@@ -118,7 +128,9 @@ int main(void) {
  assert(state.link_status == DRM_LINK_STATUS_GOOD);
  d.native=false; d.mode_state.valid=false;
  assert(!dcp_retrain_active_crtc(&c,&d,false) && resets==2);
- assert(!dcp_retrain_active_crtc(&c,&d,true) && toggles==2);
+ /* A power cycle of an output DCP_TUNNEL_POWER_CYCLES does not bound is not counted. */
+ assert(!dcp_retrain_active_crtc(&c,&d,true) && toggles==2 &&
+        !d.tunnel_power_cycles && !power_cycles_logged);
  assert(state.link_status == DRM_LINK_STATUS_BAD);
  /* A sink just woken that lists only its base modes: no reset until the full list. */
  unlisted=true;
@@ -137,10 +149,10 @@ int main(void) {
  d.main_display=false; d.external_native=false; d.typec_modeset_failed=true;
  assert(dcp_retrain_power_cycles(&d));
  assert(!dcp_retrain_active_crtc(&c,&d,true) && toggles==4 &&
-        d.tunnel_power_cycles==2 && power_cycles_logged==2);
+        d.tunnel_power_cycles==1 && power_cycles_logged==1);
  /* A retrain that only relinks leaves the count alone. */
  assert(!dcp_retrain_active_crtc(&c,&d,false) && resets==5 &&
-        d.tunnel_power_cycles==2 && power_cycles_logged==2);
+        d.tunnel_power_cycles==1 && power_cycles_logged==1);
  /* Not the main display, nor an external processor with a recovery of its own. */
  d.main_display=true; assert(!dcp_retrain_power_cycles(&d)); d.main_display=false;
  d.external_native=true; assert(!dcp_retrain_power_cycles(&d)); d.external_native=false;
@@ -152,6 +164,7 @@ int main(void) {
 
  /* The link recovery is armed by a failed mode set only, and a working one ends it. */
  d.fw_compat=DCP_FIRMWARE_V_13_5; d.tunnel_power_cycles=2; d.link_recovery_tries=3;
+ d.typec_cable_connected=true;
  dcp_typec_modeset_done(&d,0);
  assert(!recoveries && !d.typec_modeset_failed && d.tunnel_power_cycles==2 &&
         d.link_recovery_tries==3 && !d.modesets_done);
@@ -169,6 +182,10 @@ int main(void) {
  typec=false; dcp_typec_modeset_done(&d,-ETIMEDOUT); typec=true;
  usb4=true; dcp_typec_modeset_done(&d,-ETIMEDOUT); usb4=false;
  d.fw_compat=DCP_FIRMWARE_H17P; dcp_typec_modeset_done(&d,-ETIMEDOUT);
+ assert(recoveries==2 && !d.typec_modeset_failed);
+ /* Nor for a display unplugged before its mode set failed. */
+ d.fw_compat=DCP_FIRMWARE_V_13_5; d.typec_cable_connected=false;
+ dcp_typec_modeset_done(&d,-ETIMEDOUT);
  assert(recoveries==2 && !d.typec_modeset_failed);
 }
 '''
