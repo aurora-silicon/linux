@@ -2205,7 +2205,13 @@ static void iomfb_v27_blm_swapped(struct apple_dcp *dcp, void *data, void *cooki
 	spin_lock_irqsave(&dcp->v27_idle_lock, flags);
 	if (!resp || resp->ret) {
 		dcp->v27_blm_rem = 0;
-		if (dcp->v27_blm_swap_pending)
+		/*
+		 * Explicit firmware rejection means the swap did not enter
+		 * firmware. On a NULL or unwritten (U32_MAX) reply, keep the
+		 * inflight framebuffer and swap ID pinned until completion or
+		 * a confirmed reset.
+		 */
+		if (resp && resp->ret != U32_MAX && dcp->v27_blm_swap_pending)
 			old_inflight = iomfb_v27_blm_retire_inflight_locked(dcp);
 		spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 		if (old_inflight)
