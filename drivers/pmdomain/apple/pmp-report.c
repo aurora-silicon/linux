@@ -56,6 +56,10 @@
 #include "pmp-floor-gov.h"
 #include "pmp-handoff.h"
 
+#if IS_ENABLED(CONFIG_APPLE_PMP_REPORT_START_KUNIT_TEST)
+#include <kunit/static_stub.h>
+#endif
+
 #define PMP_REPORT_READY 0x1
 
 /* How often a report that defers requests checks whether the PMP runs. */
@@ -382,11 +386,26 @@ EXPORT_SYMBOL_GPL(apple_pmp_report_ane_perf);
 
 static struct dentry *apple_pmp_report_debugfs;
 
+enum apple_pmp_effort_step {
+	PMP_EFFORT_BEFORE_READ,
+	PMP_EFFORT_AFTER_READ,
+};
+
+static void apple_pmp_effort_step(enum apple_pmp_effort_step step)
+{
+#if IS_ENABLED(CONFIG_APPLE_PMP_REPORT_START_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmp_effort_step, step);
+#endif
+}
+
 static u32 apple_pmp_report_fast_die_word(const struct apple_pmp_report *rep)
 {
 	void __iomem *reg = rep->base + rep->offsets->fast_die;
+	u32 word;
 
-	return rep->offsets->fast_die_wide ? lower_32_bits(readq(reg)) : readl(reg);
+	word = rep->offsets->fast_die_wide ? lower_32_bits(readq(reg)) : readl(reg);
+	apple_pmp_effort_step(PMP_EFFORT_AFTER_READ);
+	return word;
 }
 
 /**
@@ -442,6 +461,20 @@ EXPORT_SYMBOL_GPL(apple_pmp_report_fast_die_effort);
 static void apple_pmp_start_show(struct seq_file *s, struct apple_pmp_start *st);
 static bool apple_pmp_start_holding_nonseed(const struct apple_pmp_start *st, u64 *seed);
 
+static bool apple_pmp_effort_sram_ok(void)
+{
+#if IS_ENABLED(CONFIG_APPLE_PMP_REPORT_START_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_pmp_effort_sram_ok);
+#endif
+	return apple_sleep_pmp_sram_ok();
+}
+
+/* A crash can leave READY and the effort word latched in SRAM. */
+static bool apple_pmp_report_effort_valid(const struct apple_pmp_report *rep)
+{
+	return !READ_ONCE(rep->crashed) && apple_pmp_effort_sram_ok();
+}
+
 /* Read only the documented status and fast-die entries, never the aperture. */
 static int apple_pmp_report_status_show(struct seq_file *s, void *unused)
 {
@@ -454,10 +487,15 @@ static int apple_pmp_report_status_show(struct seq_file *s, void *unused)
 	seq_printf(s, "running: %u\n", running);
 	if (rep->start)
 		apple_pmp_start_show(s, rep->start);
-	if (!running || !offs->fast_die)
+	apple_pmp_effort_step(PMP_EFFORT_BEFORE_READ);
+	/* The start mutex may have blocked us since the status read. */
+	if (!running || !offs->fast_die || !apple_pmp_report_effort_valid(rep))
 		return 0;
 
 	effort = apple_pmp_report_fast_die_word(rep);
+	if (!apple_pmp_report_effort_valid(rep))
+		return 0;
+
 	for (lane = 0; lane < offs->fast_die_lanes; lane++)
 		seq_printf(s, "lane%u: %u\n", lane,
 			   (effort >> (lane * BITS_PER_BYTE)) & 0xff);
@@ -585,7 +623,11 @@ static void apple_pmp_report_ready_work(struct work_struct *work)
 	val = readq(rep->base + offs->tgt_read);
 	val = apple_pmp_request_word(val, rep->known, rep->shadow);
 	writeq(val, rep->base + offs->tgt_write);
-	want = rep->shadow;
+	for (unsigned int i = 0; rep->dvfs_shadow && i < offs->dvfs_count; i++)
+		if (rep->dvfs_shadow[i])
+			writeq(rep->dvfs_shadow[i],
+			       rep->base + offs->update + 8 * (offs->dvfs_first + i));
+	want = rep->shadow & ~rep->no_ack;
 	WRITE_ONCE(rep->defer, false);
 	spin_unlock_irqrestore(&rep->lock, flags);
 
@@ -1970,6 +2012,7 @@ struct pmp_floor {
 	const char *why;	/* refusal or fault reason */
 	unsigned int start_polls;
 	u64 initial, word, writes;
+	u64 ps_mask, ps_claimed;
 	/* The transition awaiting its response, and its target. */
 	bool confirm_raise, confirm_drop, held_valid;
 	u64 target;
@@ -2434,16 +2477,17 @@ static void pmp_floor_idle_work(struct work_struct *work)
 }
 
 /*
- * Validate this boot's tables and registers. Then, where the client's power
- * request is admitted first, check that the PMP acknowledges it and that
- * nothing else holds it; otherwise make the single request read.
+ * Validate this boot's tables and registers. For ordered multi-client floors,
+ * also derive any PS-grouped CPU-client bits from
+ * apple,tunable-soc-device-ps-group so pmp_floor_claim_ps() can assert
+ * unacknowledged clusters; otherwise make the single request read.
  */
 static int pmp_floor_admit(struct pmp_floor *f)
 {
 	struct apple_pmp_report *rep = f->rep;
 	struct resource *res;
-	const u8 *dev, *rng;
-	int dlen = 0, rlen = 0;
+	const u8 *dev, *rng, *psg;
+	int dlen = 0, rlen = 0, plen = 0;
 	u64 status;
 
 	lockdep_assert_held(&f->lock);
@@ -2453,6 +2497,16 @@ static int pmp_floor_admit(struct pmp_floor *f)
 						&f->layout, rep->offsets->floor_ordered_slots);
 	if (f->why)
 		return -EINVAL;
+	if (f->all && rep->offsets->floor_ordered_slots) {
+		psg = of_get_property(f->pmp, "apple,tunable-soc-device-ps-group", &plen);
+		if (psg) {
+			if (plen != sizeof(u64)) {
+				f->why = "soc-device-ps-group table";
+				return -EINVAL;
+			}
+			f->ps_mask = pmp_floor_cpu_ps_mask(dev, dlen, get_unaligned_le64(psg));
+		}
+	}
 	res = platform_get_resource(to_platform_device(f->dev), IORESOURCE_MEM, 0);
 	if (!res || resource_size(res) < pmp_floor_layout_end(&f->layout)) {
 		f->why = "report resource too small";
@@ -2491,6 +2545,9 @@ static int pmp_floor_admit(struct pmp_floor *f)
 	return 0;
 }
 
+static int pmp_floor_claim_ps(struct pmp_floor *f);
+static void pmp_floor_unclaim_ps(struct pmp_floor *f);
+
 static void pmp_floor_start_work(struct work_struct *work)
 {
 	struct pmp_floor *f = container_of(to_delayed_work(work), struct pmp_floor, start_work);
@@ -2516,6 +2573,11 @@ static void pmp_floor_start_work(struct work_struct *work)
 	}
 	if (ret) {
 		dev_warn(f->dev, "memory floor refused: %s (%d); nothing written\n", f->why, ret);
+		goto out;
+	}
+	ret = pmp_floor_claim_ps(f);
+	if (ret) {
+		dev_warn(f->dev, "memory floor refused: %s (%d)\n", f->why, ret);
 		goto out;
 	}
 	f->admitted = true;
@@ -2604,6 +2666,13 @@ static void pmp_floor_stop(struct pmp_floor *f, const char *why)
 		WRITE_ONCE(f->stopped, true);
 		if (f->admitted)
 			pmp_floor_release(f, ktime_get_ns(), why);
+		/*
+		 * Only withdraw claimed CPU-client PS requests on driver
+		 * remove: during reboot or shutdown CPUs keep executing on
+		 * these clusters until hardware reset.
+		 */
+		if (!strcmp(why, "remove") && f->ps_claimed)
+			pmp_floor_unclaim_ps(f);
 	}
 	mutex_unlock(&f->lock);
 	/* No new sampler from a CPU coming online, then drain them all. */
@@ -2674,6 +2743,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *a, char 
 	gpu = pmp_floor_gpu_busy_ns(f, now, &edges, NULL, &fw_busy);
 	gpu += fw_busy;
 	mutex_lock(&f->lock);
+	now = ktime_get_ns();
 	if (f->admitted && !f->stopped)
 		pmp_floor_read_state(f);
 	held = f->held_ns + (f->gov.raised ? now - f->raised_at : 0);
@@ -3183,6 +3253,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6031 = {
 	.devices_ordered = true,
 	.floor_ordered_slots = true,
 	.floor_all_clients = true,
+	.floor_confirm = true,
 };
 
 /* The fast die-temperature report is the low two bytes of entry 0x1c1. */
@@ -3237,6 +3308,8 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t8132 = {
 	.fast_die = 0x1d10,
 	.fast_die_lanes = 2,
 	.fast_die_wide = true,
+	.running_any = true,
+	.defer_requests = true,
 };
 
 /*
@@ -3330,6 +3403,11 @@ static int apple_pmp_report_set_state(struct apple_pmp_report *rep, u32 id,
 		spin_unlock_irqrestore(&rep->lock, flags);
 		return -EBUSY;
 	}
+	if (!enable && rep->start && !rep->start->ready &&
+	    (rep->start->seed & bit_val)) {
+		spin_unlock_irqrestore(&rep->lock, flags);
+		return -EBUSY;
+	}
 	rep->known |= bit_val;
 	if (enable)
 		rep->shadow |= bit_val;
@@ -3357,6 +3435,49 @@ static int apple_pmp_report_set_state(struct apple_pmp_report *rep, u32 id,
 		!!(val & bit_val) == !!enable,
 		100,
 		50000);
+}
+
+static int pmp_floor_claim_ps(struct pmp_floor *f)
+{
+	struct apple_pmp_report *rep = f->rep;
+	u64 busy;
+	unsigned int id;
+	int ret;
+
+	if (!f->ps_mask)
+		return 0;
+	/* A pending request belongs to its original caller, even before ACK. */
+	busy = readq(rep->base + rep->offsets->actual) |
+	       readq(rep->base + rep->offsets->tgt_read);
+	for (id = 0; id < 64; id++) {
+		if (!(f->ps_mask & BIT_ULL(id)) || (busy & BIT_ULL(id)))
+			continue;
+		/* A failed ACK can leave the request and its shadow asserted. */
+		f->ps_claimed |= BIT_ULL(id);
+		ret = apple_pmp_report_set_state(rep, id, true, false);
+		if (ret) {
+			pmp_floor_unclaim_ps(f);
+			f->why = "CPU client power request refused";
+			return ret;
+		}
+	}
+	return 0;
+}
+
+static void pmp_floor_unclaim_ps(struct pmp_floor *f)
+{
+	unsigned int id;
+	int ret;
+
+	for (id = 0; id < 64; id++) {
+		if (!(f->ps_claimed & BIT_ULL(id)))
+			continue;
+		ret = apple_pmp_report_set_state(f->rep, id, false, true);
+		if (ret)
+			dev_dbg(f->dev, "memory floor: failed to withdraw PS bit %u (%d)\n",
+				id, ret);
+	}
+	f->ps_claimed = 0;
 }
 
 /*
@@ -3761,13 +3882,22 @@ static struct apple_pmp_report *apple_pmp_report_of_entry(const struct device_no
  * @entry: the report entry's node
  * @enable: make the request, or withdraw it
  *
- * For a driver that switches its device's power itself around a system sleep. The
- * PMP may use a device whose request is set, so that driver withdraws the request
- * before its power goes and makes it again after its power is back. A withdrawn
- * request isn't replayed after the PMP restarts.
+ * For a driver that manages a device's PMP request around system sleep or
+ * runtime idle, including an ``apple,always-on`` entry once any halted PMP
+ * start has completed. The PMP may use a device whose request is set, so the
+ * driver withdraws the request while its device is powered down or idle and
+ * makes it again before use.
  *
- * Return: 0, also with no report bound or the PMP not running, or the error from
- * waiting for its acknowledgment.
+ * Withdrawing a start-seed (``apple,always-on``) entry before a halted PMP
+ * reaches ready fails with -EBUSY so the seed stays intact until startup
+ * finishes. A withdrawn request stays cleared in the report shadow and is not
+ * replayed when the PMP restarts (system resume or cold hibernation restore);
+ * callers that require the request across sleep or hibernation restore must
+ * make it again before suspend or freeze.
+ *
+ * Return: 0, also with no report bound or the PMP not running, -EBUSY if the
+ * entry is reserved or belongs to a pending halted-PMP start seed, or the
+ * error from updating or waiting for acknowledgment.
  */
 int apple_pmp_report_entry_request(const struct device_node *entry, bool enable)
 {

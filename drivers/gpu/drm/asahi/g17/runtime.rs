@@ -1325,6 +1325,18 @@ impl Registry {
         }
     }
 
+    /// See `recovery::Queues::note_kill_sightings`, for killed compute queues.
+    pub(in crate::g17::runtime) fn note_compute_kill_sightings(&self, generation: u64) {
+        for queue in self
+            .compute
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.queue.as_deref())
+        {
+            queue.note_kill_sighting(generation);
+        }
+    }
+
     /// Delay before retrying pools a turn could not release.
     const POOL_RETRY_NS: u64 = 100_000_000;
     /// Publishes releases for the oldest idle retained pools beyond `cap` and
@@ -5594,6 +5606,9 @@ impl super::Firmware {
         let mut freed = false;
         let mut releasing = false;
         let withheld = self.queues.withheld();
+        let recovery_closed = !self.recovery.pending()
+            && super::recovery::Memory::recovery_state(&self.init)? == 0;
+        let generation = self.recovery.generation();
         for mut queue in self
             .queues
             .compute
@@ -5602,7 +5617,7 @@ impl super::Firmware {
             .filter_map(|entry| entry.queue.as_deref_mut())
         {
             let busy = !queue.channel_free();
-            queue.recycle_killed()?;
+            queue.recycle_killed(generation, recovery_closed)?;
             queue.recycle_quarantined_idle()?;
             if deferred.vacated_room() {
                 let park_room = self.queues.parked.len() < compute::MAX_PARKED;

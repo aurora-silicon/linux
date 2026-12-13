@@ -208,13 +208,18 @@ impl Placement {
     /// An SCS unit's pool fits [`super::rt::MAX_SCS_SEEDS`] in whole rows, so it and its
     /// freelist fit its window.
     pub(crate) fn check(self) -> Result {
+        self.check_with_limit(super::rt::MAX_SCS_SEEDS)
+    }
+
+    pub(crate) fn check_render(self, wide: bool) -> Result {
+        self.check_with_limit(super::rt::render_geometry(wide).max_seeds)
+    }
+
+    fn check_with_limit(self, limit: u32) -> Result {
         match self {
             Placement::Base => Ok(()),
             Placement::Scs { seeds } => {
-                if seeds == 0
-                    || seeds % super::rt::SEEDS_PER_ROW != 0
-                    || seeds > super::rt::MAX_SCS_SEEDS
-                {
+                if seeds == 0 || seeds % super::rt::SEEDS_PER_ROW != 0 || seeds > limit {
                     Err(E2BIG)
                 } else {
                     Ok(())
@@ -234,6 +239,11 @@ impl Placement {
         }
     }
 }
+const _: () = assert!(
+    super::rt::MAX_RENDER_SEEDS as usize / super::rt::SEEDS_PER_ROW as usize
+        * super::fw::buffer::uma_pools::POOL_TABLE_STRIDE
+        <= 0x4000
+);
 const _: () = assert!(
     sizes::POOL_BYTES == super::rt::BASE_SEEDS as u64 * super::rt::SEED_BYTES
         && super::rt::window_bytes(super::rt::MAX_SCS_SEEDS) <= client::SCS_POOL_WINDOW

@@ -110,6 +110,7 @@ typedef uint64_t u64;
 #define cancel_delayed_work(w) ((void)(w))
 #define cancel_delayed_work_sync(w) ((void)(w))
 #define VISIBLE_IF_KUNIT
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define DCP_FIRMWARE_V_26_6_DESKTOP 266
 #define DCP_FIRMWARE_V_27_0 270
 #define DCP_TB_STICKY_MS 1
@@ -232,6 +233,7 @@ static void dcp_notify_hotplug(struct apple_connector *c) { (void)c; hotplugs++;
 
 static bool dcp_is_typec_output(struct apple_dcp *d) { (void)d; return true; }
 static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return false; }
+static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 static bool dcp_is_t8132_ext(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_sink_metadata(struct apple_dcp *d) { (void)d; return false; }
 static void dcp_desktop_metadata_new_sink(struct apple_dcp *d) { (void)d; }

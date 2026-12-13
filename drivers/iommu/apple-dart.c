@@ -37,6 +37,7 @@
 #include <linux/soc/apple/dart-cio.h>
 #include <linux/soc/apple/dart-sleep.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
+#include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/soc/apple/t8132.h>
 #include <linux/of.h>
@@ -7012,7 +7013,8 @@ static int apple_dart_probe(struct platform_device *pdev)
 	ret = apple_dart_dapf_parse(pdev, dart);
 	if (ret)
 		return ret;
-	if (!dart->dapf_count && dart->hw->type == DART_T8020 &&
+	if (!dart->dapf_count &&
+	    (dart->hw->type == DART_T8020 || dart->hw->type == DART_T6000) &&
 	    platform_get_resource_byname(pdev, IORESOURCE_MEM, "dapf")) {
 		/* Read back once the DART is powered, below. */
 		dart->dapf = devm_platform_ioremap_resource_byname(pdev, "dapf");
@@ -8700,6 +8702,16 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	    READ_ONCE(dart->commands_gated) || READ_ONCE(dart->pmp_wake_gated))
 		return 0;
 
+	/*
+	 * Ensure the DART's PMGR power domain has cleared APPLE_PMGR_BUSY
+	 * before any DART MMIO or reset runs (e.g. during rpm_get_suppliers()).
+	 */
+	ret = apple_pmgr_ps_verify_state(dev, true);
+	if (ret && ret != -EINVAL && ret != -EOPNOTSUPP && ret != -EPERM) {
+		dev_err(dev, "power domain did not settle on before DART resume (%d)\n", ret);
+		return ret;
+	}
+
 	/* Locked DARTs can't be restored, and they should not need it */
 	if (dart->locked) {
 		/*
@@ -9344,6 +9356,27 @@ static int apple_dart_drained(struct apple_dart *dart)
 	return 0;
 }
 
+int apple_dart_wait_drained(struct device *dev, unsigned int timeout_us)
+{
+	struct apple_dart *dart;
+	int ret;
+
+	if (!dev)
+		return -ENODEV;
+	dart = dev_get_drvdata(dev);
+	if (!dart || !dart->hw)
+		return -ENODEV;
+	if (dart->hw->type != DART_T8110 || dart->hw->gen3)
+		return -EOPNOTSUPP;
+	if (pm_runtime_suspended(dev))
+		return 0;
+	if (read_poll_timeout(apple_dart_drained, ret, ret != -EBUSY,
+			      10, timeout_us, false, dart))
+		return -EBUSY;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_dart_wait_drained);
+
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
 /* The internal display DART of a DCP consumer (its firmware or display stream). */
 static struct apple_dart *apple_dart_dcp_consumer(struct device *dev)
@@ -9975,6 +10008,7 @@ static int apple_dart_t8020_display_streams(struct apple_dart *dart, u32 streams
  */
 int apple_dart_display_keep(struct device *dev, u32 streams, bool save)
 {
+	static DEFINE_MUTEX(keep_lock);
 	/* Two DARTs (DCP and display) for each of the T6041's five display processors. */
 	static struct { struct apple_dart *dart; u32 tcr[32]; u32 ttbr[32][4]; } keep[10];
 	struct apple_dart *dart = dev_get_drvdata(dev);
@@ -9983,6 +10017,8 @@ int apple_dart_display_keep(struct device *dev, u32 streams, bool save)
 
 	if (!dart)
 		return -ENODEV;
+	/* Runtime idle workers and panel DPMS may allocate slots concurrently. */
+	guard(mutex)(&keep_lock);
 	for (k = 0; k < ARRAY_SIZE(keep) && keep[k].dart && keep[k].dart != dart; k++)
 		;
 	if (k == ARRAY_SIZE(keep))

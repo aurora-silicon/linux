@@ -4,10 +4,13 @@
 #ifndef __APPLE_DCP_INTERNAL_H__
 #define __APPLE_DCP_INTERNAL_H__
 
+#include <linux/capture_privacy.h>
+
 #include "dcp-indicator.h"
 #include "dcp-notch.h"
 #include "dcp-scale.h"
 #include <linux/soc/apple/panel-notch.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/drm_mode.h>
 #include <linux/atomic.h>
 #include <linux/backlight.h>
@@ -626,9 +629,10 @@ struct apple_dcp_hw_data {
 	u8 s2r_indexed_layouts;
 };
 
-static inline bool dcp_camera_indicator_unsupported(const struct apple_dcp_hw_data *hw)
+static inline bool dcp_hw_is_h17p_external(const struct apple_dcp_hw_data *hw)
 {
-	return hw->iomfb_method_profile == DCP_IOMFB_METHODS_H17G;
+	return hw->iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL ||
+	       (hw->external_processor && hw->v27_variant == DCP_V27_VARIANT_H17P);
 }
 
 enum dcp_test_point {
@@ -715,23 +719,51 @@ bool dcp_panel_metadata_current(struct apple_dcp *dcp, u64 generation);
 
 void dcp_s2r_dart_power(struct apple_dcp *dcp, u32 on);
 
-/* Kernel-owned software camera indicator; see dcp-indicator.c. */
+/*
+ * One immutable indicator image, described for DCP once when it is drawn.
+ * Swaps reference it while the firmware may scan it out.
+ */
+struct dcp_indicator_frame {
+	/* drm_gem_fb_destroy() frees this allocation through fb. */
+	struct drm_framebuffer fb;
+	struct dcp_ind_presentation shown;
+	struct dcp_ind_geometry geometry;
+	struct dcp_surface surf;
+	u64 iova;
+	struct dcp_rect src;
+	/* In native scanout coordinates; the swap adds the notch rows. */
+	struct dcp_rect dst;
+};
+
+/* Kernel-owned capture indicator surface; see dcp-indicator.c. */
 struct dcp_camera_indicator {
-	struct dcp_indicator state;
-	struct dcp_ind_slot slot;
+	/* Guards want, cur, pending and presented; taken in swap paths. */
 	spinlock_t lock;
-	struct mutex ctl;
-	/* The stream owners hold these bits until capture has drained. */
-	unsigned int active_mask;
-	wait_queue_head_t presented;
-	struct delayed_work watch;
-	struct delayed_work fade;
-	struct work_struct resume;
-	struct work_struct retry;
-	unsigned long deadline;
-	struct drm_plane *plane;
+	/* Serializes drawing a new image. */
+	struct mutex build;
+	/* A swap of the CRTC so that the panel shows what is wanted now. */
+	struct work_struct kick;
+	/* What every swap must carry, as the capture privacy core asked. */
+	struct dcp_ind_presentation want;
+	unsigned int style;
+	/* The image drawn for want and the current geometry; NULL: none yet. */
+	struct dcp_indicator_frame *cur;
+	/* Non-H17P swaps: the image of the swap in flight and the one on the panel. */
+	struct dcp_indicator_frame *pending, *presented;
+	/* The firmware's id for the swap carrying pending, once it started. */
+	u32 pending_id;
+	bool pending_armed;
+	/* The CRTC is enabled; show() reports -ENODEV otherwise. */
+	bool lit;
+	/* Bound to a DRM device with a CRTC; cleared at unbind. */
+	bool bound;
 	u32 surf;
 	bool has_surf;
+	/* The DT wires capture devices to this display. */
+	bool described;
+	/* This display as a capture privacy provider; see dcp_indicator_bind(). */
+	struct capture_privacy_provider cp;
+	bool cp_registered;
 };
 
 struct dcp_s2r_test_ops;
@@ -1214,10 +1246,18 @@ struct apple_dcp {
 	 * since (DCP power-off, converter HPD low): see dcp_hdmi_pq_from_sdr().
 	 */
 	bool hdmi_link_settled;
+	/* Fixed HDMI HPD fell (>2 ms) while dptxport[0] stayed connected. */
+	bool hdmi_hpd_dropped;
+	/* Power-cycle the CRTC in dcp_hotplug() to force a fixed HDMI retrain. */
+	bool hdmi_hpd_retrain;
 	bool output_pq;
 	bool output_hdr;
 	bool output_edr;
 	bool edr_sent;
+	struct dcp_v13_color *v13_color;
+	atomic_t v13_color_epoch;
+	atomic_t v13_color_reset_gen;
+	atomic_t v13_color_retry_gen;
 	/*
 	 * Firmware 27.2 acked colour manager mode 0 after this PQ mode set on
 	 * an unpaired external display (dcp_v27_set_cm_mode()); every mode
@@ -1243,6 +1283,8 @@ struct apple_dcp {
 	/* Firmware 27: when the headroom last moved, and short of its target. */
 	ktime_t edr_step;
 	bool edr_ramping;
+	/* Firmware 27: wind EDR down to 1.0 at SDR white on the next swap. */
+	bool edr_wind_down;
 	/* SDR white in nits of the present being built (H17P backlight) */
 	u32 edr_present_sdr;
 	struct dcp_set_digital_out_mode_req mode;
@@ -1280,8 +1322,22 @@ struct apple_dcp {
 	bool ext_idle_disp_saved;
 	bool ext_idle_unsupported;
 	bool ext_idle_initialized;
+	bool t6041_ext_idle; /* Runtime idle uses the host display power chain. */
 	unsigned int peer_waking;
 	unsigned int peer_idle_users;
+
+	/*
+	 * Idle PMP power-request withdrawal for display processors whose sole
+	 * power domain is an acknowledged PMP report entry.
+	 * Lock order: dcp_typec_fabric_lock -> hpd_mutex -> pmp_req_lock.
+	 */
+	struct device_node *pmp_req_entry;
+	struct delayed_work pmp_req_wq;
+	struct mutex pmp_req_lock;	/* guards pmp_req_* state */
+	unsigned long pmp_req_asserted;
+	u8 pmp_req_state;
+	bool pmp_req_internal;
+	bool pmp_req_crtc_on;
 
 	/* Firmware 27 internal-panel static-frame idle cache ("replay") */
 	spinlock_t v27_idle_lock;
@@ -1428,6 +1484,7 @@ struct apple_dcp {
 	bool sleep_fw_runs;
 	/* DCPEXT kept down through a dark wake, see dcp_s2r_dark_finish(). */
 	bool s2r_dark_held;
+	bool s2r_pm_nb_registered;
 	struct notifier_block s2r_pm_nb;
 	/* This driver raised the display domains, and nothing has lowered them since. */
 	bool s2r_domains_up;
@@ -2030,7 +2087,8 @@ bool dcp_firmware_metadata_current(struct apple_dcp *dcp, u64 generation);
 const struct drm_edid *dcp_firmware_edid(struct apple_dcp *dcp, u64 *generation,
 					 u32 *defaults);
 
-void iomfb_prepare_indicator_h17p(struct apple_dcp *dcp);
+bool iomfb_scanout_set_indicator_h17p(struct apple_dcp *dcp,
+				       struct dcp_indicator_frame *frame, bool *was_shown);
 void iomfb_scanout_complete_h17p(struct apple_dcp *dcp, bool shown);
 void iomfb_present_backlight_h17p(struct apple_dcp *dcp);
 void iomfb_present_matrix_h17p(struct apple_dcp *dcp);
@@ -2115,6 +2173,9 @@ struct dcp_s2r_test_ops {
 #endif
 
 #if IS_ENABLED(CONFIG_KUNIT)
+struct dcp_swap_v27;
+void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
+			 bool carries, u32 sdr);
 void dcp_work_register_backlight(struct work_struct *work);
 void dcp_comp_unbind(struct device *dev, struct device *main, void *data);
 void dcp_platform_shutdown(struct platform_device *pdev);
@@ -2141,6 +2202,12 @@ int iomfb_test_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 			    u32 out_len, void *data, dcp_callback_t cb,
 			    void *cookie, bool unwind_on_err);
 int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
+struct dcp_swap_v13_3;
+void iomfb_test_edr_prepare_v13_5(struct apple_dcp *dcp,
+				  struct dcp_swap_v13_3 *swap,
+				  bool carries, u32 sdr);
+void iomfb_test_v13_color_state(const struct apple_dcp *dcp,
+				bool *saved, u8 *applied, u8 *fail_count);
 #endif
 
 int dcp_backlight_init(struct apple_dcp *dcp, struct device *dev);
@@ -2151,6 +2218,11 @@ int dcp_backlight_update(struct apple_dcp *dcp);
 void dcp_backlight_s2r_restore(struct apple_dcp *dcp);
 s32 dcp_ext_backlight_value(struct apple_dcp *dcp);
 bool dcp_ext_backlight_nits(struct apple_dcp *dcp, u64 *nits);
+void dcp_v13_color_prepare(struct apple_dcp *dcp);
+void dcp_v13_color_chain(struct apple_dcp *dcp, dcp_callback_t done);
+void dcp_v13_color_mark_unknown(struct apple_dcp *dcp);
+void dcp_v13_color_reset(struct apple_dcp *dcp);
+void dcp_v13_color_retry(struct apple_dcp *dcp);
 bool dcp_has_panel(struct apple_dcp *dcp);
 bool dcp_paced_rates(struct apple_dcp *dcp);
 bool dcp_paced_fastset(struct apple_dcp *dcp, const struct drm_display_mode *old,
@@ -2177,13 +2249,18 @@ static inline void dcp_takeover_adopt_proven(struct apple_dcp *dcp)
 
 /*
  * Firmware interfaces whose swaps carry EDR, i.e. that the driver's EDR path
- * implements (dcp_edr_prepare()): desktop 26.x and firmware 27.  This is the
- * interface ABI, not the panel: whether a panel has EDR headroom comes from
- * its ADT (dcp_panel_edr()).
+ * implements (dcp_edr_prepare() / dcp_edr_prepare_v13_5() / dcp_v14_plan_edr() /
+ * dcp_m4_plan_edr()): firmware 13.5, internal 14.7 panels whose swaps carry
+ * nits, M4 (26.6.2), desktop 26.x, and firmware 27.  This is the interface
+ * ABI, not the panel: whether a panel has EDR headroom comes from its ADT
+ * (dcp_panel_edr()).
  */
 static inline bool dcp_fw_swap_has_edr(struct apple_dcp *dcp)
 {
-	return dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
+	return dcp->fw_compat == DCP_FIRMWARE_V_13_5 ||
+	       (dcp->fw_compat == DCP_FIRMWARE_V_14_7 && iomfb_v14_7_panel_nits(dcp)) ||
+	       dcp->fw_compat == DCP_FIRMWARE_M4 ||
+	       dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
 	       dcp->fw_compat == DCP_FIRMWARE_V_27_0;
 }
 
@@ -2377,19 +2454,22 @@ void dcp_trace_panel_property(struct apple_dcp *dcp, int tag, const char *key,
 
 void dcp_panel_edid_receive(struct apple_dcp *dcp, const void *blob, size_t len);
 
+void dcp_indicator_init(struct apple_dcp *dcp);
 int dcp_indicator_probe(struct apple_dcp *dcp);
 void dcp_indicator_release(struct apple_dcp *dcp);
-void dcp_indicator_attach_plane(struct apple_dcp *dcp, struct drm_plane *plane);
-int dcp_indicator_check_plane(struct apple_dcp *dcp, struct drm_plane_state *ps,
-			      const struct drm_crtc_state *cs, bool start);
-void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot_fb);
-bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, bool touched,
-				struct drm_framebuffer *slot_fb);
-void dcp_indicator_swap_complete(struct apple_dcp *dcp);
+void dcp_indicator_bind(struct apple_dcp *dcp);
+void dcp_indicator_crtc_lit(struct apple_dcp *dcp, bool lit);
+struct dcp_indicator_frame *dcp_indicator_swap_frame(struct apple_dcp *dcp,
+						     const struct drm_crtc_state *cs);
+void dcp_indicator_frame_put(struct dcp_indicator_frame *frame);
+void dcp_indicator_uncovered(struct apple_dcp *dcp);
+bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, struct dcp_indicator_frame *frame);
+void dcp_indicator_swap_started(struct apple_dcp *dcp, u32 swap_id);
+void dcp_indicator_swap_complete(struct apple_dcp *dcp, u32 swap_id, bool displayed);
+
 void dcp_indicator_swap_abort(struct apple_dcp *dcp);
 void dcp_indicator_swap_reset(struct apple_dcp *dcp);
-void dcp_indicator_display_resumed(struct apple_dcp *dcp);
-extern const struct drm_framebuffer_funcs dcp_indicator_fb_funcs;
+void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot_fb);
 
 /*
  * A swap the firmware completed with shown set, recorded for the commit after a T6041 wake:
@@ -2408,6 +2488,25 @@ static inline u8 dcp_default_scaling_mode(int connector_type)
 {
 	return connector_type == DRM_MODE_CONNECTOR_eDP ?
 	       DRM_MODE_SCALE_ASPECT : DRM_MODE_SCALE_NONE;
+}
+
+/*
+ * External outputs have a built-in scaler and must support "None" (default)
+ * per drm_connector_attach_scaling_mode_property(). Internal eDP panels have
+ * no panel scaler and rely on DCP hardware scaling for non-native and
+ * synthesized HiDPI modes, so omitting "None" matches i915 and prevents
+ * compositors like KWin from resetting scaling_mode to None when selecting
+ * kernel-advertised HiDPI modes.
+ */
+static inline u32 dcp_scaling_mode_mask(int connector_type)
+{
+	u32 mask = BIT(DRM_MODE_SCALE_FULLSCREEN) |
+		   BIT(DRM_MODE_SCALE_CENTER) |
+		   BIT(DRM_MODE_SCALE_ASPECT);
+
+	if (connector_type != DRM_MODE_CONNECTOR_eDP)
+		mask |= BIT(DRM_MODE_SCALE_NONE);
+	return mask;
 }
 
 /*
