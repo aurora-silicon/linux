@@ -1424,6 +1424,7 @@ extern "C" {
         ctx: *mut core::ffi::c_void,
     ) -> *mut core::ffi::c_void;
     fn asahi_g17_rt_events_queue(rt: *mut core::ffi::c_void);
+    fn asahi_g17_rt_events_flush(rt: *mut core::ffi::c_void);
     fn asahi_g17_rt_events_stop(rt: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn asahi_g17_rt_events_free(rt: *mut core::ffi::c_void);
 }
@@ -2019,6 +2020,17 @@ impl Shared {
         };
     }
 
+    fn flush_event_workers(&self) {
+        // SAFETY: An initialized, pinned work field of this Shared.
+        unsafe { kernel::bindings::flush_work(Work::raw_get(&self.work)) };
+        let rt = self.rt_events.load(Ordering::Acquire);
+        if !rt.is_null() {
+            // SAFETY: `rt` stays allocated until `PinnedDrop for Shared` runs; `flush`
+            // serializes against `stop` under its mutex while `rt->worker` is live.
+            unsafe { asahi_g17_rt_events_flush(rt) };
+        }
+    }
+
     fn stop_rt_events(&self) {
         let rt = self.rt_events.load(Ordering::Acquire);
         if !rt.is_null() {
@@ -2589,14 +2601,12 @@ impl Gpu {
             },
             GFP_KERNEL,
         )?;
-        let firmware = Self::boot(pdev, dev, cfg, regs, geometry, &gpu.shared)?;
-        gpu.shared
-            .port
-            .store(Arc::as_ptr(&firmware.port).cast_mut(), Ordering::Release);
-        *gpu.shared.state.lock() = Some(firmware);
         if submits {
             let raw = Arc::into_raw(gpu.shared.clone()).cast_mut().cast();
             // SAFETY: `raw` is a valid `Arc<Shared>` reference released in `stop_rt_events()`.
+            // `gpu` is already constructed, so `Gpu::drop()` -> `shutdown()` stops the worker
+            // and drops `raw` even if `Self::boot()` fails, while installing it before
+            // `Self::boot()` prevents early RTKit events from racing `self.work` against it.
             let rt = unsafe { asahi_g17_rt_events_create(rt_events_thunk, raw) };
             if rt.is_null() {
                 // SAFETY: Creation failed so nobody owns `raw`.
@@ -2605,6 +2615,11 @@ impl Gpu {
                 gpu.shared.rt_events.store(rt, Ordering::Release);
             }
         }
+        let firmware = Self::boot(pdev, dev, cfg, regs, geometry, &gpu.shared)?;
+        gpu.shared
+            .port
+            .store(Arc::as_ptr(&firmware.port).cast_mut(), Ordering::Release);
+        *gpu.shared.state.lock() = Some(firmware);
         register_effort_target(&gpu.shared);
         gpu.shared.queue_events();
         Ok(gpu)
