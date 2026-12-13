@@ -2211,15 +2211,17 @@ static inline void dcp_takeover_adopt_proven(struct apple_dcp *dcp)
 
 /*
  * Firmware interfaces whose swaps carry EDR, i.e. that the driver's EDR path
- * implements (dcp_edr_prepare() / dcp_edr_prepare_v13_5() / dcp_v14_plan_edr()):
- * firmware 13.5, internal 14.7 panels whose swaps carry nits, desktop 26.x,
- * and firmware 27.  This is the interface ABI, not the panel: whether a panel
- * has EDR headroom comes from its ADT (dcp_panel_edr()).
+ * implements (dcp_edr_prepare() / dcp_edr_prepare_v13_5() / dcp_v14_plan_edr() /
+ * dcp_m4_plan_edr()): firmware 13.5, internal 14.7 panels whose swaps carry
+ * nits, M4 (26.6.2), desktop 26.x, and firmware 27.  This is the interface
+ * ABI, not the panel: whether a panel has EDR headroom comes from its ADT
+ * (dcp_panel_edr()).
  */
 static inline bool dcp_fw_swap_has_edr(struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_13_5 ||
 	       (dcp->fw_compat == DCP_FIRMWARE_V_14_7 && iomfb_v14_7_panel_nits(dcp)) ||
+	       dcp->fw_compat == DCP_FIRMWARE_M4 ||
 	       dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
 	       dcp->fw_compat == DCP_FIRMWARE_V_27_0;
 }
