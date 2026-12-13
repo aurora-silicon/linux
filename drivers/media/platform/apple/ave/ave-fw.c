@@ -790,12 +790,16 @@ static int ave_fw_prepare_restart(struct ave_dev *ave)
 		if (readl(ave->coproc + ave->variant->regs->ctrl))
 			return -EBUSY;
 		/*
-		 * The firmware confirmed its Halt through scratch0, the core
-		 * read back stopped, and runtime PM cycled the VENC power
-		 * before the state left HALTED: the sessions it saw can give
-		 * their memory back now. Without this every 6070 session's
-		 * buffers stayed quarantined until the module was removed.
+		 * Halt clears CTRL in software. Runtime resume can take us out
+		 * of HALTED while the DARTs still hold the shared VENC domain
+		 * on. If our boot argument survived, retry the power cycle
+		 * before reaping sessions or touching the mailbox. The first
+		 * boot has no driver-written argument to check.
 		 */
+		if (ave->fw_ever_ran &&
+		    ave_witness_armed(readl(ave->coproc + ave->variant->regs->boot_arg)))
+			return -EAGAIN;
+
 		ave_sess_reap(ave);
 		status = readl(ave->mbox + AVE_MBOX_STATUS);
 		if (status)

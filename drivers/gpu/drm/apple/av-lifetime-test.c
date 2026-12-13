@@ -1030,7 +1030,36 @@ static void av_lifetime_startlink_gen_coherence(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, srv2->users, 0U);
 }
 
+static void av_lifetime_v27_sink_needs_link(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.num_dptx_ports = 1;
+	dcp->hw.dptx_endpoint = DPTX_ENDPOINT_V2;
+	dcp->typec_cable_connected = true;
+
+	/* A request can still time out while the cable stays attached. */
+	dcp->dptxport[0].connected = true;
+	KUNIT_EXPECT_FALSE(test, av_native_sink_present(dcp));
+	dcp->dptxport[0].connected = false;
+	KUNIT_EXPECT_FALSE(test, av_native_sink_present(dcp));
+
+	dcp->dptxport[0].connected = true;
+	dcp->external_link_ready = true;
+	KUNIT_EXPECT_TRUE(test, av_native_sink_present(dcp));
+	dcp->typec_cable_connected = false;
+	KUNIT_EXPECT_FALSE(test, av_native_sink_present(dcp));
+
+	dcp->hdmi_hpd = (struct gpio_desc *)test;
+	KUNIT_EXPECT_TRUE(test, av_native_sink_present(dcp));
+	dcp->external_link_ready = false;
+	KUNIT_EXPECT_FALSE(test, av_native_sink_present(dcp));
+}
+
 static struct kunit_case av_lifetime_cases[] = {
+	KUNIT_CASE(av_lifetime_v27_sink_needs_link),
 	KUNIT_CASE(av_lifetime_devres_fresh_rebind),
 	KUNIT_CASE(av_lifetime_producer_rebind_balance),
 	KUNIT_CASE(av_lifetime_unplug_aborts_close_waiter),

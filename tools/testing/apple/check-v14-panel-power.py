@@ -21,6 +21,7 @@ typedef uint32_t u32;
 #define A(n) (n)
 #define D(n) (n)
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, val) ((x) = (val))
 #define mutex_lock(x) do { assert(!*(x)); *(x) = 1; } while (0)
 #define mutex_unlock(x) do { assert(*(x)); *(x) = 0; } while (0)
 #define dev_info(...) ((void)0)
@@ -37,6 +38,7 @@ static void put_unaligned_le64(uint64_t value, void *p)
 #define dev_warn(...) ((void)0)
 struct dcp_v14_board { bool panel_power; };
 struct apple_dcp_v14 {
+    struct apple_dcp *dcp;
     const struct dcp_v14_board *board;
     bool started, failed, panel_off, ctm_valid, opened, powered, external;
     bool clamshell, typec, panel_blank;
@@ -46,6 +48,7 @@ struct apple_dcp_v14 {
 struct apple_dcp {
     struct apple_dcp_v14 *v14;
     bool external, clamshell_crtc_on;
+    bool edr_restart, edr_ramping;
     void *dev, *avep;
     int mode_state;
 };
@@ -220,8 +223,11 @@ static void incomplete_or_unsupported(void)
 
     firmware = (struct firmware){0};
     black_frames = releases = 0;
+    v14.dcp = &dcp;
+    dcp.edr_ramping = true;
     black_ok = false;
     iomfb_v14_7_poweroff(&dcp);
+    assert(dcp.edr_restart && !dcp.edr_ramping);
     assert(!v14.panel_off && !firmware.calls && black_frames == 1);
     black_ok = true;
     board.panel_power = false;
@@ -254,8 +260,11 @@ static void clamshell(void)
 
     firmware = (struct firmware){.closed = true};
     backlight_on = false;
+    v14.dcp = &dcp;
+    dcp.edr_ramping = true;
     black_frames = releases = 0;
     iomfb_v14_7_set_lid(&dcp, true);
+    assert(dcp.edr_restart && !dcp.edr_ramping);
     assert(v14.panel_off && v14.lid == 2 && firmware.calls == 2 && black_frames == 1);
     iomfb_v14_7_poweroff(&dcp);
     assert(v14.panel_blank && firmware.calls == 2 && black_frames == 1);
@@ -304,7 +313,7 @@ def main():
         source = scratch / "test.c"
         driver = args.source.read_text()
         functions = {}
-        for name in ("dcp_v14_description_tag", "dcp_v14_panel_dark", "dcp_v14_power_call",
+        for name in ("dcp_v14_panel_dark", "dcp_v14_power_call",
                      "dcp_v14_panel_off_locked", "dcp_v14_panel_on_locked", "dcp_v14_blank",
                      "iomfb_v14_7_set_lid", "iomfb_v14_7_poweron", "iomfb_v14_7_poweroff"):
             match = re.search(r"^\w[\w *]*?\b" + name + r"\([^;{]+\)\s*(?=\{)", driver, re.M)
@@ -323,7 +332,6 @@ def main():
         callback += r"""
     (void)p;
     (void)count;
-    (void)offset;
     (void)service;
     (void)key_offset;
     (void)id;
@@ -345,7 +353,6 @@ static int dcp_v14_external_callback(struct apple_dcp_v14 *v, u32 tag,
     return -ENOENT;
 }
 """
-        stub += functions.pop("dcp_v14_description_tag")
         program = TEST.replace("@@FUNCTIONS@@", "\n".join(functions.values()))
         source.write_text(program.replace("@@CALLBACK@@", stub + callback))
         binary = scratch / "test"
