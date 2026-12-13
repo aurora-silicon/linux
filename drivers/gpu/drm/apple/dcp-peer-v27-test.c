@@ -16,8 +16,15 @@ struct dcp_peer_fixture {
 	struct dcp_display_hints_v27 request, reply;
 	struct dcp_peer_video_wait *late;
 	bool merge, reject_insert, reject_mode, strand_primary, stop_timeout;
-	unsigned int inserted, stopped, selected;
+	unsigned int inserted, stopped, selected, powered, dsc_calls;
+	bool withdraw_video, withdraw_insert, withdraw_power, dsc;
+	bool fail_prepare, fail_finish, fail_manage;
 };
+
+/* Tests advance the worker explicitly, after injecting the next callback. */
+static void dcp_peer_test_withdraw(struct apple_dcp *dcp)
+{
+}
 
 static int dcp_peer_fixture_init(struct kunit *test)
 {
@@ -26,6 +33,7 @@ static int dcp_peer_fixture_init(struct kunit *test)
 	if (!f)
 		return -ENOMEM;
 	test->priv = f;
+	kunit_activate_static_stub(test, dcp_peer_queue_withdraw_locked, dcp_peer_test_withdraw);
 	INIT_LIST_HEAD(&f->drm.mode_config.crtc_list);
 	f->commit.crtcs = f->crtcs;
 	for (int i = 0; i < 2; i++) {
@@ -64,6 +72,8 @@ static int dcp_peer_fixture_init(struct kunit *test)
 	f->primary->fixed_phy = (struct phy *)f;
 	f->primary->nr_typec_routes = 3;
 	f->primary->dptxport[0].connected = true;
+	f->primary->peer_link = DCP_PEER_ATTACHED;
+	f->primary->peer_generation = 1;
 	f->state[0].enable = true;
 	f->state[0].active = true;
 	f->state[0].mode_changed = true;
@@ -107,6 +117,8 @@ static void dcp_peer_budget_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, le32_to_cpu(f->reply.peer_id), 2U);
 	KUNIT_EXPECT_EQ(test, f->reply.extra_pipes, 1);
 	KUNIT_EXPECT_FALSE(test, dcp_peer_mode_limited_v27(dcp, 2070420));
+	KUNIT_EXPECT_EQ(test, dcp_peer_check_v27(dcp, &f->commit, &f->state[0]), -EINVAL);
+	dcp_peer_display_ids_v27(dcp, 11, 12);
 	KUNIT_EXPECT_EQ(test, dcp_peer_check_v27(dcp, &f->commit, &f->state[0]), 0);
 	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2876001));
 	f->state[1].enable = true;
@@ -141,6 +153,10 @@ static void dcp_peer_reallocation_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
 	KUNIT_EXPECT_PTR_EQ(test, dcp->peer_reserved, f->peer);
 	KUNIT_EXPECT_TRUE(test, dcp_peer_link_busy_v27(dcp));
+	f->request.hints[0] = 1;
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	KUNIT_EXPECT_EQ(test, f->reply.extra_pipes, 0);
+	KUNIT_EXPECT_TRUE(test, dcp->peer_release_pending);
 	dcp_peer_transition_end(dcp);
 	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
 	KUNIT_EXPECT_FALSE(test, dcp_peer_link_busy_v27(dcp));
@@ -211,6 +227,10 @@ static int dcp_peer_test_push(struct apple_dcp *dcp, bool independent,
 	if (!memcmp(tag, "A364", 4)) {
 		struct dcp_peer_get_video_resp_v27 *video = (void *)reply;
 
+		if (f->withdraw_video) {
+			f->request.hints[0] = 0;
+			KUNIT_EXPECT_EQ(test, dcp_peer_allocate(f), 0);
+		}
 		video->success = 1;
 		video->requires_merge = f->merge;
 		put_unaligned_le32(5120, video->video.timing + 8);
@@ -224,6 +244,10 @@ static int dcp_peer_test_push(struct apple_dcp *dcp, bool independent,
 		KUNIT_EXPECT_EQ(test, get_unaligned_le32(req->video.timing + 8), 2560U);
 		resp->video = req->video;
 		resp->success = !(f->reject_insert && dcp == f->peer);
+		if (f->withdraw_insert && dcp == f->peer) {
+			f->request.hints[0] = 0;
+			KUNIT_EXPECT_EQ(test, dcp_peer_allocate(f), 0);
+		}
 	} else if (!memcmp(tag, "A463", 4)) {
 		u32 phase = 2;
 
@@ -244,8 +268,27 @@ static int dcp_peer_test_push(struct apple_dcp *dcp, bool independent,
 		f->stopped++;
 		if (f->stop_timeout && dcp == f->peer)
 			return -ETIMEDOUT;
+	} else if (!memcmp(tag, "A534", 4)) {
+		f->powered++;
+		if (f->withdraw_power && dcp == f->peer)
+			dcp_peer_retire_link(f->primary);
 	} else if (!memcmp(tag, "A369", 4)) {
 		KUNIT_EXPECT_TRUE(test, independent);
+		reply[0] = f->dsc;
+	} else if (!memcmp(tag, "A367", 4) || !memcmp(tag, "A370", 4) ||
+		   !memcmp(tag, "A372", 4)) {
+		KUNIT_EXPECT_TRUE(test, independent);
+		reply[0] = 0x51;
+		f->dsc_calls++;
+	} else if (!memcmp(tag, "A368", 4) || !memcmp(tag, "A371", 4) ||
+		   !memcmp(tag, "A373", 4)) {
+		KUNIT_EXPECT_FALSE(test, independent);
+		KUNIT_EXPECT_EQ(test, *(u8 *)in, 0x51);
+		f->dsc_calls++;
+	} else if ((!memcmp(tag, "A362", 4) && f->fail_manage && dcp == f->peer) ||
+		   (!memcmp(tag, "A461", 4) && f->fail_prepare) ||
+		   (!memcmp(tag, "A499", 4) && f->fail_finish)) {
+		return -EIO;
 	}
 
 	kref_get(&wait->refs);
@@ -265,7 +308,7 @@ static void dcp_peer_partial_stop_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_peer_stop_v27(dcp), 0);
 	f->merge = true;
 	f->reject_insert = true;
-	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0), -EIO);
+	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -EIO);
 	KUNIT_EXPECT_EQ(test, f->inserted, 2U);
 	KUNIT_EXPECT_TRUE(test, dcp->peer_session && f->peer->peer_session);
 	KUNIT_EXPECT_FALSE(test, dcp->peer_frames.active);
@@ -298,24 +341,24 @@ static void dcp_peer_modeset_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
 	dcp_peer_display_ids_v27(dcp, 11, 12);
 	/* Even with a reservation, only A364 can select a merged timing. */
-	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 6, 2, 0), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 6, 2, 0, 2070420), -EOPNOTSUPP);
 	KUNIT_EXPECT_EQ(test, f->inserted, 0U);
 	KUNIT_EXPECT_EQ(test, f->selected, 0U);
 	f->merge = true;
 	f->reject_mode = true;
-	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0), -EIO);
+	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -EIO);
 	KUNIT_EXPECT_FALSE(test, dcp->crashed);
 	KUNIT_ASSERT_EQ(test, dcp_peer_stop_v27(dcp), 1);
 	f->reject_mode = false;
-	/* Do not pin test devices on the permanent quarantine path. */
-	dcp->retain_dma = f->peer->retain_dma = true;
-	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0), 0);
+	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), 0);
 	KUNIT_EXPECT_EQ(test, f->selected, 4U);
 	KUNIT_EXPECT_PTR_EQ(test, dcp_peer_scanout_v27(dcp), f->peer);
 	f->stop_timeout = true;
 	KUNIT_EXPECT_EQ(test, dcp_peer_stop_v27(dcp), -ETIMEDOUT);
 	KUNIT_EXPECT_TRUE(test, dcp->crashed);
 	KUNIT_EXPECT_TRUE(test, f->peer->crashed);
+	KUNIT_EXPECT_TRUE(test, dcp_test_session_retained(dcp->dev));
+	KUNIT_EXPECT_TRUE(test, dcp_test_session_retained(f->peer->dev));
 	KUNIT_EXPECT_TRUE(test, dcp->peer_frames.active);
 	KUNIT_EXPECT_TRUE(test, dcp_peer_link_busy_v27(dcp));
 	KUNIT_EXPECT_TRUE(test, IS_ERR(dcp_peer_scanout_v27(dcp)));
@@ -332,9 +375,8 @@ static void dcp_peer_missing_reply_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
 	dcp_peer_display_ids_v27(dcp, 11, 12);
 	f->merge = true;
-	dcp->retain_dma = f->peer->retain_dma = true;
 	f->strand_primary = true;
-	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0), -ETIMEDOUT);
+	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -ETIMEDOUT);
 	KUNIT_ASSERT_NOT_NULL(test, f->late);
 	dcp_peer_video_done(dcp, &status, f->late);
 	KUNIT_EXPECT_TRUE(test, dcp->crashed);
@@ -380,7 +422,177 @@ static void dcp_peer_split_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, shown);
 }
 
+/* Unlike the sequence fixture, go through the actual method and push path. */
+static void dcp_peer_test_method(struct apple_dcp *dcp, const struct dcp_method_entry *method,
+				 dcp_callback_t cb, void *cookie)
+{
+	struct kunit *test = kunit_get_current_test();
+	u32 reply = 0x42;
+
+	KUNIT_EXPECT_EQ(test, memcmp(method->tag, "A461", 4), 0);
+	cb(dcp, &reply, cookie);
+}
+
+static void dcp_peer_dispatch_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = f->primary;
+	u32 input = 2, output = 0;
+	int ret;
+
+	dcp->test_push = dcp_peer_test_method;
+	scoped_guard(mutex, &dcp->iomfb.lock) {
+		dcp->iomfb.owner = current;
+		ret = dcp_peer_video_call(dcp, "A411", &input, 4, &output, 4);
+		dcp->iomfb.owner = NULL;
+	}
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, output, 0x42U);
+	dcp->iomfb.stopped = true;
+	ret = dcp_peer_video_call(dcp, "A411", &input, 4, &output, 4);
+	KUNIT_EXPECT_EQ(test, ret, -EIO);
+	KUNIT_EXPECT_FALSE(test, dcp->crashed);
+	dcp->hw.v27_peer_role = DCP_PEER_AUTO;
+	ret = dcp_peer_video_call(dcp, "A411", &input, 4, &output, 4);
+	KUNIT_EXPECT_EQ(test, ret, -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, dcp->crashed);
+}
+
+static void dcp_peer_preparation_failure_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = f->primary;
+
+	kunit_activate_static_stub(test, dcp_peer_video_push, dcp_peer_test_push);
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	dcp_peer_display_ids_v27(dcp, 11, 12);
+	f->merge = f->fail_manage = true;
+	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -EIO);
+	KUNIT_EXPECT_FALSE(test, dcp->peer_tiling.vftg);
+	KUNIT_EXPECT_TRUE(test, dcp_peer_link_busy_v27(dcp));
+	KUNIT_EXPECT_TRUE(test, dcp->peer_session && f->peer->peer_session);
+	dcp_peer_retire_link(dcp);
+	KUNIT_EXPECT_EQ(test, dcp_peer_stop_v27(dcp), -EIO);
+	KUNIT_EXPECT_PTR_EQ(test, dcp->peer_reserved, f->peer);
+	f->fail_manage = false;
+	KUNIT_EXPECT_EQ(test, dcp_peer_stop_v27(dcp), 1);
+	KUNIT_EXPECT_NULL(test, dcp->peer_session);
+	KUNIT_EXPECT_NULL(test, f->peer->peer_session);
+	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
+}
+
+static void dcp_peer_link_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = f->primary;
+
+	kunit_activate_static_stub(test, dcp_peer_video_push, dcp_peer_test_push);
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	dcp_peer_display_ids_v27(dcp, 11, 12);
+	dcp_peer_retire_link(dcp);
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	KUNIT_EXPECT_EQ(test, f->reply.extra_pipes, 0);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -ENODEV);
+	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
+	dcp->peer_generation++;
+	dcp->peer_link = DCP_PEER_TRAINING;
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	dcp->peer_link = DCP_PEER_ATTACHED;
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -ENODEV);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 6, 2, 0, 1196340), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, f->stopped, 0U);
+	dcp_peer_display_ids_v27(dcp, 13, 14);
+	f->merge = true;
+	f->withdraw_video = true;
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -ENODEV);
+	KUNIT_EXPECT_EQ(test, f->stopped, 0U);
+	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
+	KUNIT_EXPECT_NULL(test, dcp->peer_session);
+	f->withdraw_video = false;
+	f->request.hints[0] = 1;
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	dcp_peer_display_ids_v27(dcp, 13, 14);
+	f->withdraw_insert = true;
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -ENODEV);
+	KUNIT_EXPECT_EQ(test, f->powered, 0U);
+	KUNIT_EXPECT_EQ(test, f->selected, 0U);
+	KUNIT_EXPECT_EQ(test, dcp_peer_stop_v27(dcp), 1);
+	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
+	f->withdraw_insert = false;
+	f->withdraw_power = true;
+	f->request.hints[0] = 1;
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	dcp_peer_display_ids_v27(dcp, 13, 14);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -ENODEV);
+	KUNIT_EXPECT_EQ(test, f->selected, 0U);
+	KUNIT_EXPECT_EQ(test, dcp_peer_stop_v27(dcp), 1);
+}
+
+static void dcp_peer_withdraw_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = f->primary;
+
+	kunit_activate_static_stub(test, dcp_peer_video_push, dcp_peer_test_push);
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	dcp_peer_display_ids_v27(dcp, 11, 12);
+	f->merge = f->dsc = true;
+	KUNIT_ASSERT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), 0);
+	KUNIT_EXPECT_EQ(test, f->dsc_calls, 6U);
+	KUNIT_EXPECT_TRUE(test, dcp_peer_present_allowed_v27(dcp));
+	f->request.hints[0] = 0;
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_peer_present_allowed_v27(dcp));
+	KUNIT_EXPECT_PTR_EQ(test, dcp_peer_scanout_v27(dcp), f->peer);
+	f->request.hints[0] = 1;
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	KUNIT_EXPECT_EQ(test, f->reply.extra_pipes, 0);
+	KUNIT_ASSERT_EQ(test, dcp_peer_stop_v27(dcp), 1);
+	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
+	KUNIT_EXPECT_FALSE(test, dcp->crashed);
+	KUNIT_EXPECT_FALSE(test, f->peer->crashed);
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 6, 2, 0, 1196340), -EOPNOTSUPP);
+	KUNIT_EXPECT_TRUE(test, dcp_peer_present_allowed_v27(dcp));
+	KUNIT_EXPECT_EQ(test, f->powered, 3U);
+	dcp->dptxport[0].caps.total_rate = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_peer_needs_pair_v27(dcp, 1196340));
+	KUNIT_EXPECT_TRUE(test, dcp_peer_mode_limited_v27(dcp, 2070420));
+}
+
+static void dcp_peer_auto_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = f->primary;
+
+	kunit_activate_static_stub(test, dcp_peer_video_push, dcp_peer_test_push);
+	dcp->hw.v27_peer_role = f->peer->hw.v27_peer_role = DCP_PEER_AUTO;
+	KUNIT_ASSERT_EQ(test, dcp_peer_allocate(f), 0);
+	dcp_peer_display_ids_v27(dcp, 11, 12);
+	f->fail_prepare = true;
+	dcp->mode_state.valid = true;
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), -EIO);
+	KUNIT_EXPECT_TRUE(test, dcp->mode_state.valid);
+	f->fail_prepare = false;
+	f->merge = f->dsc = f->fail_finish = true;
+	KUNIT_EXPECT_EQ(test, dcp_peer_modeset_v27(dcp, 7, 2, 0, 2070420), 0);
+	KUNIT_EXPECT_EQ(test, f->dsc_calls, 6U);
+	KUNIT_EXPECT_EQ(test, dcp_peer_stop_v27(dcp), 1);
+}
+
+static void dcp_peer_fixture_exit(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+
+	dcp_test_release_retained_session(f->primary->dev);
+	dcp_test_release_retained_session(f->peer->dev);
+}
+
 static struct kunit_case dcp_peer_v27_cases[] = {
+	KUNIT_CASE(dcp_peer_dispatch_test),
+	KUNIT_CASE(dcp_peer_preparation_failure_test),
+	KUNIT_CASE(dcp_peer_link_test),
+	KUNIT_CASE(dcp_peer_withdraw_test),
+	KUNIT_CASE(dcp_peer_auto_test),
 	KUNIT_CASE(dcp_peer_split_test),
 	KUNIT_CASE(dcp_peer_budget_test),
 	KUNIT_CASE(dcp_peer_reallocation_test),
@@ -394,6 +606,7 @@ static struct kunit_case dcp_peer_v27_cases[] = {
 static struct kunit_suite dcp_peer_v27_suite = {
 	.name = "apple-dcp-peer-v27",
 	.init = dcp_peer_fixture_init,
+	.exit = dcp_peer_fixture_exit,
 	.test_cases = dcp_peer_v27_cases,
 };
 kunit_test_suite(dcp_peer_v27_suite);

@@ -32,6 +32,7 @@ static void dcp_peer_submitted(struct apple_dcp *dcp, void *data, void *cookie)
 		if (status && iomfb_queue_callback(owner, dcp_peer_submit_error_on_owner,
 						&status, sizeof(status), NULL)) {
 			WRITE_ONCE(owner->crashed, true);
+			dcp_peer_timeout_v27(owner);
 			schedule_work(&owner->vblank_wq);
 		}
 		return;
@@ -92,8 +93,10 @@ static void dcp_peer_started_on_owner(struct apple_dcp *owner, void *data, void 
 		dcp_push(owner, false, &owner->v27_methods[dcpep_swap_submit],
 			 sizeof(owner->present_v27_a407), sizeof(struct dcp_swap_submit_resp_v27),
 			 &owner->present_v27_a407, dcp_peer_submitted, owner);
-		if (READ_ONCE(owner->crashed))
+		if (READ_ONCE(owner->crashed)) {
+			dcp_peer_timeout_v27(owner);
 			return;
+		}
 		dcp_push(peer, false, &peer->v27_methods[dcpep_swap_submit],
 			 sizeof(owner->peer_present_v27_a407),
 			 sizeof(struct dcp_swap_submit_resp_v27), &owner->peer_present_v27_a407,
@@ -116,8 +119,10 @@ static void dcp_peer_started_on_owner(struct apple_dcp *owner, void *data, void 
 	dcp_push(owner, false, &owner->v27_methods[dcpep_swap_submit], sizeof(owner->present_v27),
 		 sizeof(struct dcp_swap_submit_resp_v27), &owner->present_v27,
 		 dcp_peer_submitted, owner);
-	if (READ_ONCE(owner->crashed))
+	if (READ_ONCE(owner->crashed)) {
+		dcp_peer_timeout_v27(owner);
 		return;
+	}
 	dcp_push(peer, false, &peer->v27_methods[dcpep_swap_submit], sizeof(owner->peer_present_v27),
 		 sizeof(struct dcp_swap_submit_resp_v27), &owner->peer_present_v27,
 		 dcp_peer_submitted, owner);
@@ -133,6 +138,7 @@ static void dcp_peer_started(struct apple_dcp *peer, void *data, void *cookie)
 	if (iomfb_queue_callback(owner, dcp_peer_started_on_owner,
 				 data ?: &failed, sizeof(failed), peer)) {
 		WRITE_ONCE(owner->crashed, true);
+		dcp_peer_timeout_v27(owner);
 		schedule_work(&owner->vblank_wq);
 	}
 }
@@ -152,5 +158,7 @@ static bool dcp_peer_start_second(struct apple_dcp *owner,
 	owner->swap.h17p.swap.swap_id = resp->swap_id;
 	WRITE_ONCE(owner->started_swap_id, resp->swap_id);
 	dcp_swap_start(peer, false, &req, dcp_peer_started, owner);
+	if (owner->hw.v27_peer_role == DCP_PEER_PRIMARY && READ_ONCE(peer->crashed))
+		dcp_peer_swap_error(owner, "peer start publication", -EIO);
 	return true;
 }

@@ -689,7 +689,11 @@ static bool iomfb_start_next_locked(struct apple_dcp *dcp)
 	WRITE_ONCE(dcp->iomfb.owner, current);
 	dcp->iomfb.deadline = jiffies + msecs_to_jiffies(10000);
 	mod_delayed_work(system_dfl_wq, &dcp->iomfb.timeout, msecs_to_jiffies(10000));
-	transaction->start(dcp, transaction);
+	/* A queued flip may predate withdrawal. Leave only the active one to drain. */
+	if (transaction->presentation && !dcp_peer_present_allowed_v27(dcp))
+		schedule_work(&dcp->vblank_wq);
+	else
+		transaction->start(dcp, transaction);
 	WRITE_ONCE(dcp->iomfb.owner, NULL);
 	iomfb_queue_advance(dcp);
 	return true;
@@ -1154,7 +1158,8 @@ void iomfb_pause_presentation(struct apple_dcp *dcp, bool pause)
 void iomfb_pause_peer(struct apple_dcp *dcp, bool pause)
 {
 	guard(mutex)(&dcp->iomfb.lock);
-	WRITE_ONCE(dcp->iomfb.peer_paused, pause);
+	if (pause || !READ_ONCE(dcp->peer_quarantined))
+		WRITE_ONCE(dcp->iomfb.peer_paused, pause);
 }
 
 /*
@@ -1220,13 +1225,15 @@ static int iomfb_queue_admit(struct apple_dcp *dcp, struct iomfb_transaction *tr
 	int ret = 0;
 
 	mutex_lock(&dcp->iomfb.lock);
-	if (READ_ONCE(dcp->crashed) || dcp->iomfb.stopped) {
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->peer_quarantined) ||
+	    dcp->iomfb.stopped) {
 		ret = -EIO;
 	} else if (READ_ONCE(dcp->sleep_v27_closed) &&
 		   transaction->start != iomfb_v27_sleep_start) {
 		ret = -EBUSY;
 	} else if (transaction->presentation &&
-		   (dcp->iomfb.presentation_paused || dcp->iomfb.peer_paused)) {
+		   (dcp->iomfb.presentation_paused || dcp->iomfb.peer_paused ||
+		    !dcp_peer_present_allowed_v27(dcp))) {
 		ret = -EAGAIN;
 	} else if (transaction->brightness_only && dcp->iomfb.backlight_queued) {
 		ret = -EALREADY;
@@ -3107,7 +3114,7 @@ static int dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 	struct dcp_method_entry resolved = *call;
 	int ret;
 
-#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) || IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	/* A KUnit test answers for the firmware. */
 	if (dcp->test_push) {
 		dcp->test_push(dcp, call, cb, cookie);
@@ -3115,7 +3122,7 @@ static int dcp_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 	}
 #endif
 
-	if (dcp_fail_stop(dcp) && READ_ONCE(dcp->crashed))
+	if (READ_ONCE(dcp->peer_quarantined) || (dcp_fail_stop(dcp) && READ_ONCE(dcp->crashed)))
 		return -EIO;
 
 	if (dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G &&
@@ -8510,7 +8517,8 @@ bool iomfb_end_unplugged_session_h17p(struct apple_dcp *dcp)
 	 */
 	if (smp_load_acquire(&dcp->peer_transition_active) ||
 	    smp_load_acquire(&dcp->peer_frames.active) ||
-	    (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY && READ_ONCE(dcp->peer_tiling.vftg)) ||
+	    (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
+		(READ_ONCE(dcp->peer_tiling.vftg) || READ_ONCE(dcp->peer_stop_owed))) ||
 	    display == DCP_TYPEC_FW_REPLACED)
 		return false;
 	return true;

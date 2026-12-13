@@ -257,6 +257,15 @@ int dptxport_release_display(struct apple_epic_service *service)
 int dptxport_set_hpd_timeout(struct apple_epic_service *service, bool hpd,
 			     unsigned int timeout_ms)
 {
+	struct apple_dcp *dcp = service->ep->dcp;
+
+	if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY && service->cookie == &dcp->dptxport[0])
+		return dcp_peer_hpd_v27(dcp, hpd, timeout_ms);
+	return dptxport_send_hpd(service, hpd, timeout_ms);
+}
+
+int dptxport_send_hpd(struct apple_epic_service *service, bool hpd, unsigned int timeout_ms)
+{
 	struct dcpdptx_hotplug_cmd cmd, resp;
 	size_t received;
 	int ret;
@@ -1239,9 +1248,16 @@ static void dptxport_init_props(struct apple_epic_service *service, s64 unit,
 	struct dcp_parse_ctx ctx;
 	struct dcp_dptx_caps caps;
 
-	if (unit < 0 || unit >= ARRAY_SIZE(dcp->dptxport) ||
-	    parse(props, size, &ctx) || parse_dptx_caps(&ctx, &caps))
+	if (unit < 0 || unit >= ARRAY_SIZE(dcp->dptxport))
 		return;
+	if (parse(props, size, &ctx) || parse_dptx_caps(&ctx, &caps)) {
+		if (!unit && (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY ||
+			      dcp->hw.v27_peer_role == DCP_PEER_SECONDARY)) {
+			memset(&dcp->dptxport[0].caps, 0, sizeof(caps));
+			dev_warn(dcp->dev, "missing port capabilities, merged timings disabled\n");
+		}
+		return;
+	}
 	WRITE_ONCE(dcp->dptxport[unit].caps.width, caps.width);
 	WRITE_ONCE(dcp->dptxport[unit].caps.total_rate, caps.total_rate);
 	WRITE_ONCE(dcp->dptxport[unit].caps.active_rate, caps.active_rate);
@@ -1507,6 +1523,9 @@ static void dptxport_teardown(struct apple_epic_service *service)
 {
 	dcp_180hz_invalidate(service->ep->dcp);
 	dptx_service_unbind(service);
+	if (service->cookie == &service->ep->dcp->dptxport[0] &&
+	    READ_ONCE(service->ep->dcp->dptxport[0].service) == service)
+		dcp_peer_service_lost_v27(service->ep->dcp);
 }
 
 static const struct apple_epic_service_ops dptxep_ops[] = {

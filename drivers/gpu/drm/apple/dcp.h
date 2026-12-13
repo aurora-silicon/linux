@@ -77,8 +77,13 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 bool dcp_peer_tiling_state_v27(struct apple_dcp *dcp, bool write,
 			      u32 event, u32 param, u32 *value);
 void dcp_peer_display_ids_v27(struct apple_dcp *dcp, u32 own, u32 related);
-int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_vrr);
+int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_vrr,
+			 u32 clock_khz);
 bool dcp_peer_link_busy_v27(struct apple_dcp *dcp);
+bool dcp_peer_present_allowed_v27(struct apple_dcp *dcp);
+void dcp_peer_service_lost_v27(struct apple_dcp *dcp);
+int dcp_peer_hpd_v27(struct apple_dcp *dcp, bool high, unsigned int timeout_ms);
+bool dcp_t6031_output_usable(struct device_node *np);
 void dcp_peer_timeout_v27(struct apple_dcp *dcp);
 bool dcp_peer_needs_pair_v27(struct apple_dcp *dcp, u32 clock_khz);
 bool dcp_peer_mode_limited_v27(struct apple_dcp *dcp, u32 clock_khz);

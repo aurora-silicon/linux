@@ -37,6 +37,8 @@ static int dcp_peer_video_push(struct apple_dcp *dcp, bool independent,
 {
 	int ret;
 
+	if (READ_ONCE(dcp->peer_quarantined))
+		return -EIO;
 	KUNIT_STATIC_STUB_REDIRECT(dcp_peer_video_push, dcp, independent, method,
 				   in, in_size, wait);
 	kref_get(&wait->refs);
@@ -46,8 +48,14 @@ static int dcp_peer_video_push(struct apple_dcp *dcp, bool independent,
 	else
 		ret = dcp_push_try(dcp, false, method, in_size, wait->size, in,
 				   dcp_peer_video_done, wait);
-	if (ret)
+	if (ret) {
 		kref_put(&wait->refs, dcp_peer_video_free);
+		/* Preserve dcp_push() failure semantics on the automatic pool. */
+		if (!independent && dcp->hw.v27_peer_role == DCP_PEER_AUTO) {
+			WRITE_ONCE(dcp->crashed, true);
+			return -ETIMEDOUT;
+		}
+	}
 	return ret;
 }
 
@@ -99,6 +107,31 @@ static int dcp_peer_video_call(struct apple_dcp *dcp, const char *tag,
 
 #include "dcp-peer-modeset-probe-v27.inc"
 
+/* A mode-only commit can follow a paired stop with no CRTC enable. */
+static int dcp_peer_restore_primary(struct apple_dcp *dcp)
+{
+	u8 power[16] = { 1 }, response[8];
+	int ret;
+
+	if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
+		guard(mutex)(&dcp_peer_lock);
+		if (dcp->peer_link != DCP_PEER_ATTACHED || dcp->peer_quarantined ||
+		    dcp->peer_attachment != READ_ONCE(dcp->typec_generation) ||
+		    dcp->peer_unbinding || dcp->crashed)
+			return -ENODEV;
+	}
+	ret = dcp_peer_video_call(dcp, "A484", power, sizeof(power), response, sizeof(response));
+	if (ret || get_unaligned_le32(response + 4))
+		return ret ?: -EIO;
+	if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
+		guard(mutex)(&dcp_peer_lock);
+		dcp->peer_powered_down = false;
+		if (dcp->peer_link != DCP_PEER_ATTACHED)
+			return -ENODEV;
+	}
+	return -EOPNOTSUPP;
+}
+
 static bool dcp_peer_video_idle(struct apple_dcp *dcp)
 {
 	return dcp->active && !dcp->crashed && !dcp->peer_unbinding &&
@@ -121,6 +154,8 @@ static int dcp_peer_install_video_v27(struct apple_dcp *dcp, struct apple_dcp *p
 	__le32 enabled = cpu_to_le32(1);
 	int ret;
 
+	if (!dcp_peer_setup_allowed(dcp, peer))
+		return -ENODEV;
 	req.timing_id = cpu_to_le32(timing);
 	req.color_id = cpu_to_le32(color);
 	ret = dcp_peer_video_call(dcp, "A364", &req, sizeof(req), &resp, sizeof(resp));
@@ -136,22 +171,22 @@ static int dcp_peer_install_video_v27(struct apple_dcp *dcp, struct apple_dcp *p
 	}
 	if (!install)
 		return ret;
+	if (!dcp_peer_setup_allowed(dcp, peer))
+		return -ENODEV;
 	/* Mode3 explicitly tests a reserved pair using an existing lower-rate
 	 * timing. It does not advertise a mode, raise a limit, or add scanout.
 	 * Keep this diagnostic independent of production mode selection.
 	 */
 	if (!(resp.requires_merge & 1) && install != 3) {
 		if (install == 4 && (dcp->peer_tiling.vftg || peer->peer_tiling.vftg)) {
-			u8 power[16] = {1}, response[8];
-
 			ret = dcp_peer_probe_quiesce(dcp, peer, false);
 			if (ret)
 				return ret;
-			/* A mode-only DRM commit does not call CRTC poweron again. */
-			ret = dcp_peer_video_call(dcp, "A484", power, sizeof(power),
-						  response, sizeof(response));
-			if (ret || get_unaligned_le32(response + 4))
-				return ret ?: -EIO;
+			/* Dedicated low modes take the single-pipe path up front.
+			 * A364 just refused a high mode: leave the pair stopped.
+			 */
+			if (dcp->hw.v27_peer_role != DCP_PEER_PRIMARY)
+				return dcp_peer_restore_primary(dcp);
 		}
 		return -EOPNOTSUPP;
 	}

@@ -5175,7 +5175,8 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 #if (DCP_FW_H17(DCP_FW_VER) && DCP_FW_VER >= DCP_FW_VERSION(27, 0, 0))
 	if ((ret = dcp_peer_modeset_v27(dcp, mode->timing_mode_id,
 				      mode->color_mode_id,
-				      crtc_state->vrr_enabled && mode->vrr ? mode->min_vrr : 0)) != -EOPNOTSUPP) {
+				      crtc_state->vrr_enabled && mode->vrr ? mode->min_vrr : 0,
+				      mode->mode.clock)) != -EOPNOTSUPP) {
 		cookie->status = ret;
 		paired = true;
 		if (!ret)

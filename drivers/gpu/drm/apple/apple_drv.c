@@ -3076,7 +3076,7 @@ static const struct of_device_id apple_dcp_id_tbl[] = {
  */
 static bool apple_dcp_usable(struct device_node *np)
 {
-	return of_device_is_available(np) &&
+	return of_device_is_available(np) && dcp_t6031_output_usable(np) &&
 	       (!of_device_is_compatible(np, "apple,t6030-dcpext") ||
 		dcp_t6030_ext_native(np)) &&
 	       (!of_device_is_compatible(np, "apple,t8140-dcpext") ||

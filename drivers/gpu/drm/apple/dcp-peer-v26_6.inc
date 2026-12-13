@@ -218,12 +218,31 @@ static void dcp_peer_dma_end_locked(struct apple_dcp *owner, bool retain)
 	}
 }
 
+/* A detached transport cannot witness retirement. Never restart either half. */
+static void dcp_peer_quarantine_locked(struct apple_dcp *owner)
+{
+	struct apple_dcp *peer = owner->peer_reserved;
+
+	lockdep_assert_held(&dcp_peer_lock);
+	if (owner->hw.v27_peer_role != DCP_PEER_PRIMARY || !peer ||
+	    (!owner->peer_session && !peer->peer_session && !owner->peer_tiling.vftg &&
+	     !owner->peer_frames.active && !owner->peer_transition_active))
+		return;
+	WRITE_ONCE(owner->peer_quarantined, true);
+	WRITE_ONCE(peer->peer_quarantined, true);
+	WRITE_ONCE(owner->crashed, true);
+	WRITE_ONCE(peer->crashed, true);
+	owner->peer_frames.failed = true;
+	dcp_mode_invalidate(&owner->mode_state);
+	dcp_peer_dma_end_locked(owner, true);
+}
+
 static void dcp_peer_forget(struct apple_dcp *dcp)
 {
 	guard(mutex)(&dcp_peer_lock);
 	dcp->peer_unbinding = true;
 	/* Neither unbind nor an RTKit crash confirms that DMA stopped. */
-	dcp_peer_dma_end_locked(dcp->peer_owner ?: dcp, true);
+	dcp_peer_quarantine_locked(dcp->peer_owner ?: dcp);
 	if (dcp->peer_reserved) {
 		struct apple_dcp *peer = dcp->peer_reserved;
 

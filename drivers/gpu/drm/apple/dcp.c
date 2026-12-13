@@ -200,7 +200,7 @@ bool dcp_retain_live_session_commit(struct apple_dcp *dcp,
 	return committed;
 }
 
-#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) || IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 bool dcp_test_session_retained(struct device *dev)
 {
 	struct dcp_session_ref *session;
@@ -2710,7 +2710,7 @@ int dcp_send_message_ret(struct apple_dcp *dcp, u8 endpoint, u64 message)
 	if (may_sleep)
 		might_sleep();
 
-	if (READ_ONCE(dcp->quiescing) ||
+	if (READ_ONCE(dcp->quiescing) || READ_ONCE(dcp->peer_quarantined) ||
 	    (dcp_is_ext26(dcp) && READ_ONCE(dcp->ext26_blocked)))
 		return -ESHUTDOWN;
 	/* Resume from disk: nothing reaches a firmware session not yet rebuilt. */
@@ -3265,6 +3265,8 @@ static int dcp_assert_hpd_before_link_wait(struct apple_dcp *dcp, u32 port,
 	return dptxport_set_hpd(dcp->dptxport[port].service, true);
 }
 
+#include "dcp-peer-link-v27.inc"
+
 /*
  * Connect DPTX port @port. On failure, @retryable (if given) tells whether
  * the attempt left nothing outstanding in the firmware, so that a later
@@ -3298,6 +3300,8 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 
 	if (retryable)
 		*retryable = false;
+	if (!port && dcp->hw.v27_peer_role == DCP_PEER_PRIMARY)
+		return dcp_peer_connect_v27(dcp, session, cable, recovery);
 	if (!dcp->phy) {
 		dev_warn(dcp->dev, "dcp_dptx_connect: missing phy\n");
 		return -ENODEV;
@@ -4534,7 +4538,11 @@ static void dcp_placeholder_edid_work(struct work_struct *work)
 	 * and returns. One pulse; a second placeholder is left alone.
 	 */
 	WRITE_ONCE(dcp->typec_hpd_held, true);
+	if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY)
+		mutex_unlock(&dcp->hpd_mutex);
 	ret = dptxport_set_hpd(service, false);
+	if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY)
+		mutex_lock(&dcp->hpd_mutex);
 	if (ret) {
 		dev_info(dcp->dev, "placeholder EDID: HPD drop failed: %d\n",
 			 ret);
@@ -4549,7 +4557,11 @@ static void dcp_placeholder_edid_work(struct work_struct *work)
 	    generation != dcp->typec_generation)
 		goto out_unlock;
 
+	if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY)
+		mutex_unlock(&dcp->hpd_mutex);
 	ret = dptxport_set_hpd(service, true);
+	if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY)
+		mutex_lock(&dcp->hpd_mutex);
 	if (ret)
 		dev_info(dcp->dev, "placeholder EDID: HPD assert failed: %d\n",
 			 ret);
@@ -5186,11 +5198,6 @@ static int dcp_dptx_release_locked(struct apple_dcp *dcp, u32 port)
 			return ret;
 		dcp->dptxport[port].connected = false;
 		dcp->dptxport[port].release_owed = false;
-		/* The next link must supply its own hints and D575 display IDs. */
-		if (!port && dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
-			guard(mutex)(&dcp_peer_lock);
-			dcp_peer_release_locked(dcp);
-		}
 		/* An answer may have come already. */
 		dcp_t8132_settle_locked(dcp);
 	}
@@ -5215,11 +5222,8 @@ int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 	}
 	/* Fixed HDMI and a fabric handover can bypass the OOB unplug path. */
 	if (!port && dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
-		ret = dcp_peer_unplug_v27(dcp);
-		if (ret < 0)
-			return ret;
-		if (dcp_peer_link_busy_v27(dcp))
-			return -EBUSY;
+		guard(mutex)(&dcp->peer_link_lock);
+		return dcp_peer_disconnect_locked(dcp);
 	}
 	/* Release the caller's RemotePort service, not the downstream DFP port. */
 	dev_info(dcp->dev, "%s(port=%d)\n", __func__, port);
@@ -5402,6 +5406,8 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 	if (dcp_is_retained_external(dcp))
 		return dcp_external_disconnect(dcp, true);
 
+	if (!port && dcp->hw.v27_peer_role == DCP_PEER_PRIMARY)
+		dcp_peer_retire_link(dcp);
 	if (dcp_is_typec_output(dcp)) {
 		scoped_guard(mutex, &dcp->hpd_mutex) {
 			WRITE_ONCE(dcp->typec_cable_connected, false);
@@ -5556,6 +5562,8 @@ int dcp_dptx_recover_irq(struct apple_dcp *dcp)
 	}
 
 	/* Revoke older reconnect waits without changing physical cable state. */
+	if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY)
+		dcp_peer_retire_link(dcp);
 	dcp->typec_generation++;
 	if (dcp->fw_compat != DCP_FIRMWARE_H17P) {
 		scoped_guard(spinlock_irqsave, &dcp->relink_lock)
@@ -5566,6 +5574,28 @@ int dcp_dptx_recover_irq(struct apple_dcp *dcp)
 		session = dcp_session_locked(dcp);
 	cancel_delayed_work(&dcp->typec_reconnect_wq);
 	cancel_delayed_work(&dcp->placeholder_edid_wq);
+	if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
+		mutex_unlock(&dcp->hpd_mutex);
+		if (dcp->avep)
+			av_service_disconnect(dcp);
+		scoped_guard(mutex, &dcp->peer_link_lock) {
+			if (!dcp_connect_admitted(dcp, checked, true, true))
+				return -ESTALE;
+			ret = dcp_peer_retire_wait(dcp, false);
+			if (ret)
+				return ret;
+			if (READ_ONCE(dcp->dptxport[0].connected)) {
+				ret = dptxport_send_hpd(dcp->dptxport[0].service, false,
+							MSEC_PER_SEC);
+				if (ret)
+					return ret;
+			}
+			ret = dcp_peer_disconnect_locked(dcp);
+			if (ret)
+				return ret;
+		}
+		return dcp_peer_connect_v27(dcp, checked, true, true);
+	}
 	if (dcp->avep)
 		av_service_disconnect(dcp);
 	ret = dptxport_set_hpd(dcp->dptxport[0].service, false);
@@ -7196,7 +7226,13 @@ static void _dcp_poweron(struct apple_dcp *dcp)
 		iomfb_poweron_h17p(dcp);
 		break;
 	case DCP_FIRMWARE_V_27_0:
+		if (READ_ONCE(dcp->peer_quarantined))
+			return;
 		iomfb_poweron_v27(dcp);
+		if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
+			guard(mutex)(&dcp_peer_lock);
+			dcp->peer_powered_down = false;
+		}
 		break;
 	default:
 		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);
@@ -7211,6 +7247,8 @@ int dcp_poweron(struct platform_device *pdev)
 	unsigned long remaining;
 	int ret;
 
+	if (READ_ONCE(dcp->peer_quarantined))
+		return -EIO;
 	/* A new link: DCP opens a new HDCP session once it is up. */
 	dcp_hdcp_link_changed(dcp);
 
@@ -9372,7 +9410,7 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 			return ret;
 	}
 
-	if (READ_ONCE(dcp->quiescing))
+	if (READ_ONCE(dcp->quiescing) || READ_ONCE(dcp->peer_quarantined))
 		return dev_err_probe(dev, -EBUSY,
 				     "Live DCP session cannot be rebound; reboot required\n");
 
@@ -9829,6 +9867,8 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 	dcp_v27_dpms_handoff(dcp);
 	dcp_indicator_release(dcp);
 	dcp_peer_forget(dcp);
+	if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY)
+		cancel_delayed_work_sync(&dcp->peer_withdraw_work);
 	dcp_peer_idle_drain(dcp);
 	dcp_peer_retire_sync();
 	/*
@@ -10774,6 +10814,14 @@ static enum dcp_peer_role_v27 dcp_t6031_peer_role(struct device_node *np)
 	return dcp_t6031_alias_role(np, internal, primary, peer);
 }
 
+/* A missing or swapped alias must not turn an unrouted peer into a connector. */
+bool dcp_t6031_output_usable(struct device_node *np)
+{
+	return !of_device_is_compatible(np, "apple,t6031-dcpext") ||
+	       of_property_present(np, "phys") ||
+	       dcp_t6031_peer_role(np) == DCP_PEER_SECONDARY;
+}
+
 static int dcp_platform_probe_pipe(struct platform_device *pdev)
 {
 	const struct apple_dcp_hw_data *hw = of_device_get_match_data(&pdev->dev);
@@ -10947,6 +10995,8 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->peer_link_lock);
+	INIT_DELAYED_WORK(&dcp->peer_withdraw_work, dcp_peer_withdraw_work);
 	mutex_init(&dcp->external_lock);
 	INIT_WORK(&dcp->external_stop_work, dcp_external_stop_work);
 	INIT_DELAYED_WORK(&dcp->external_stop_retry_wq, dcp_external_stop_retry);
@@ -14093,7 +14143,7 @@ out:
  */
 static void dcp_s2r_forget_crash(struct apple_dcp *dcp)
 {
-	if (!READ_ONCE(dcp->crashed))
+	if (!READ_ONCE(dcp->crashed) || READ_ONCE(dcp->peer_quarantined))
 		return;
 	iomfb_reset_transport(dcp);
 	WRITE_ONCE(dcp->crashed, false);

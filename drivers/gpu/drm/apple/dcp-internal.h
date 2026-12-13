@@ -424,6 +424,14 @@ enum dcp_peer_role_v27 {
 	DCP_PEER_SECONDARY,	/* No physical output of its own. */
 };
 
+enum dcp_peer_link_state {
+	DCP_PEER_DOWN,
+	DCP_PEER_TRAINING,
+	DCP_PEER_ATTACHED,
+	DCP_PEER_RETIRING,
+	DCP_PEER_HPD_LOW,
+};
+
 struct apple_dcp_hw_data {
 	u8 firmware_dma_bits;
 	u32 num_dptx_ports;
@@ -798,6 +806,18 @@ struct apple_dcp {
 	bool peer_transition_active;
 	/* Link allocation withdrawn while a paired call or scanout still owns it. */
 	bool peer_release_pending;
+	/* Dedicated primary. Link operations serialize outside callback locks. */
+	struct mutex peer_link_lock;
+	struct afk_ticket peer_release;
+	bool peer_release_late;
+	struct delayed_work peer_withdraw_work;
+	/* dcp_peer_lock protects link, allocation and D575 ownership. */
+	enum dcp_peer_link_state peer_link;
+	u64 peer_generation, peer_allocation, peer_ids, peer_attachment;
+	bool peer_powered_down;
+	/* A paired power-off started, but both A362 replies have not arrived. */
+	bool peer_stop_owed;
+	bool peer_quarantined;
 	/* Held from paired setup until a confirmed stop, under dcp_peer_lock. */
 	struct dcp_session_ref *peer_session;
 	u32 peer_transition_seq;
@@ -1769,6 +1789,8 @@ struct apple_dcp {
 #if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
 	/* Lets a test stop work where it races, see dcp_test_point(). */
 	void (*test_point)(struct apple_dcp *dcp, enum dcp_test_point point);
+#endif
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) || IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 	/* Lets a test answer IOMFB method calls in place of the firmware. */
 	void (*test_push)(struct apple_dcp *dcp, const struct dcp_method_entry *call,
 			  dcp_callback_t cb, void *cookie);
@@ -2167,14 +2189,17 @@ void dcp_set_xrgb_alpha(struct apple_dcp *dcp,
 			enum dcp_firmware_version fw_compat);
 #endif
 
-#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST) || IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 bool dcp_test_session_retained(struct device *dev);
 void dcp_test_release_retained_session(struct device *dev);
+int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
+#endif
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
 int iomfb_test_push_context(struct apple_dcp *dcp, enum dcp_context_id context,
 			    const struct dcp_method_entry *call, u32 in_len,
 			    u32 out_len, void *data, dcp_callback_t cb,
 			    void *cookie, bool unwind_on_err);
-int dcp_panel_clear_layer0_curve(struct apple_dcp *dcp);
 struct dcp_swap_v13_3;
 void iomfb_test_edr_prepare_v13_5(struct apple_dcp *dcp,
 				  struct dcp_swap_v13_3 *swap,

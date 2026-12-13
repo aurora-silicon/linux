@@ -24,6 +24,16 @@ static int dcp_peer_probe_power(struct apple_dcp *dcp, struct apple_dcp *peer,
 	init_completion(&wait->done);
 	wait->size = sizeof(response);
 	put_unaligned_le64(on, power);
+	/* Admit the two halves as one operation. Once the primary is
+	 * admitted its peer must follow, even if a callback withdraws it.
+	 */
+	if (on) {
+		guard(mutex)(&dcp_peer_lock);
+		if (!dcp_peer_current_locked(dcp, peer)) {
+			ret = -ENODEV;
+			goto put;
+		}
+	}
 	ret = dcp_peer_video_push(dcp, false, &method, power, sizeof(power), wait);
 	if (ret)
 		goto put;
@@ -91,6 +101,8 @@ static int dcp_peer_probe_quiesce(struct apple_dcp *dcp, struct apple_dcp *peer,
 		guard(mutex)(&dcp_peer_lock);
 		if (invalidate_mode)
 			dcp_mode_invalidate(&dcp->mode_state);
+		if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY)
+			WRITE_ONCE(dcp->peer_stop_owed, true);
 		dcp->peer_tiling.modeset_complete = peer->peer_tiling.modeset_complete = false;
 	}
 	ret = dcp_peer_probe_power(dcp, peer, false);
@@ -113,6 +125,10 @@ static int dcp_peer_probe_quiesce(struct apple_dcp *dcp, struct apple_dcp *peer,
 		guard(mutex)(&dcp_peer_lock);
 		/* Pair with smp_load_acquire() in dcp_peer_stop_v27() so mode_state.valid == false is visible first. */
 		smp_wmb();
+		if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
+			WRITE_ONCE(dcp->peer_stop_owed, false);
+			dcp->peer_powered_down = true;
+		}
 		dcp->peer_frames = (struct dcp_peer_frames_v27){};
 		dcp->peer_tiling.member = peer->peer_tiling.member = false;
 		dcp->peer_tiling.vftg = peer->peer_tiling.vftg = false;
@@ -128,7 +144,8 @@ static int dcp_peer_probe_prepare_vftg(struct apple_dcp *dcp, struct apple_dcp *
 				      const struct dcp_peer_insert_video_req_v27 *video)
 {
 	guard(mutex)(&dcp_peer_lock);
-	if (dcp->peer_reserved != peer || peer->peer_owner != dcp || dcp->peer_release_pending)
+	if (dcp->peer_reserved != peer || peer->peer_owner != dcp || dcp->peer_release_pending ||
+	    !dcp_peer_current_locked(dcp, peer))
 		return -ENODEV;
 	/* These are set BEFORE A366/A365, but membership is marked only after
 	 * both merge-mode insertions have accepted the derived video data.
@@ -202,6 +219,7 @@ static int dcp_peer_probe_modeset(struct apple_dcp *dcp, struct apple_dcp *peer,
 	{
 		guard(mutex)(&dcp_peer_lock);
 		if (dcp->peer_reserved != peer || peer->peer_owner != dcp ||
+		    !dcp_peer_current_locked(dcp, peer) ||
 		    !dcp->peer_tiling.display_id_valid || !peer->peer_tiling.display_id_valid)
 			return -ENODEV;
 		dcp->peer_tiling.member = peer->peer_tiling.member = true;
@@ -238,6 +256,15 @@ static int dcp_peer_probe_modeset(struct apple_dcp *dcp, struct apple_dcp *peer,
 	init_completion(&wait->done);
 	kref_init(&wait->refs);
 	wait->size = 4;
+	/* A413 is another rendezvous. Revocation before admission cancels
+	 * both calls. Afterwards drain the entire exchange, including DSC.
+	 */
+	scoped_guard(mutex, &dcp_peer_lock) {
+		if (!dcp_peer_current_locked(dcp, peer)) {
+			ret = -ENODEV;
+			goto free_wait;
+		}
+	}
 	ret = dcp_peer_video_push(dcp, false, &method, mode, sizeof(mode), wait);
 	if (ret)
 		goto free_wait;
@@ -275,7 +302,8 @@ put:
 	 * error and does not quarantine a responsive pair.
 	 */
 	if (ret) {
-		if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY && !completion_done(&wait->done))
+		if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY &&
+		    !wait_for_completion_timeout(&wait->done, msecs_to_jiffies(2000)))
 			ret = -ETIMEDOUT;
 	} else if (!wait_for_completion_timeout(&wait->done, msecs_to_jiffies(8500))) {
 		ret = -ETIMEDOUT;
