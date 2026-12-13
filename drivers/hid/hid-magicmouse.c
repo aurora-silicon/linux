@@ -392,6 +392,7 @@ struct effect_job {
  * @mtp_tp26: Whether the MTP trackpad sends the Trackpad26 frame format.
  * @tp26_button: Button state of the last Trackpad26 frame.
  * @mtp_c1fe: Whether the MTP trackpad sends the J700 C1FE report layout.
+ * @mtp_tool_res: Tool ellipse units per mm in the raw report, zero if unknown.
  * @mtp_paths: Slot matching method for an unconfigured contact sequence.
  * @mtp_palm: Contact capabilities decoded from the trackpad node.
  * @mtp_palm_ids: MTP contact IDs reported as palms until they lift.
@@ -435,6 +436,7 @@ struct magicmouse_sc {
 	bool mtp_tp26;
 	bool tp26_button;
 	bool mtp_c1fe;
+	u16 mtp_tool_res;
 	struct mtp_palm_config mtp_palm;
 	enum mtp_path_mode mtp_paths;
 	DECLARE_BITMAP(mtp_palm_ids, U8_MAX + 1);
@@ -1963,6 +1965,14 @@ static int magicmouse_setup_input_mtp(struct input_dev *input,
 		input_abs_set_res(input, ABS_MT_POSITION_X, MAGICMOUSE_TP26_RES);
 		input_abs_set_res(input, ABS_MT_POSITION_Y, MAGICMOUSE_TP26_RES);
 	} else {
+		/* Only the tool ellipse has this scale. Keep touch units independent. */
+		if (msc->mtp_tool_res) {
+			int res = magicmouse_mtp_scale_area(msc->mtp_tool_res);
+
+			input_abs_set_res(input, ABS_MT_WIDTH_MAJOR, res);
+			input_abs_set_res(input, ABS_MT_WIDTH_MINOR, res);
+		}
+
 		/* Note: Touch Y position from the device is inverted relative
 		 * to how pointer motion is reported (and relative to how USB
 		 * HID recommends the coordinates work).  This driver keeps
@@ -3285,11 +3295,15 @@ static void magicmouse_parse_mtp_dt(struct hid_device *hdev,
 {
 	bool has_classes, has_debounce, has_tool_area;
 	u32 palm_area[2];
-	u32 class_major, large_major;
+	u32 class_major, large_major, resolution;
 	int rules = 0;
 
 	if (!np)
 		return;
+
+	if (!of_property_read_u32(np, "apple,tool-resolution", &resolution) &&
+	    resolution > 0 && resolution <= S16_MAX)
+		msc->mtp_tool_res = resolution;
 
 	/* The J700 trackpad sends a different report layout. */
 	msc->mtp_c1fe = of_device_is_compatible(np, "apple,j700-multitouch");
@@ -4248,6 +4262,29 @@ static int magicmouse_test_timestamp(struct input_dev *input, unsigned int type,
 	return 0;
 }
 
+static void test_mtp_tool_resolution(struct kunit *test)
+{
+	struct magicmouse_lifecycle_state *st;
+	struct magicmouse_sc *msc;
+
+	st = magicmouse_lifecycle_setup(test, BUS_HOST, HOST_VENDOR_ID_APPLE,
+					0, HID_TYPE_SPI_MOUSE);
+	msc = kunit_kzalloc(test, sizeof(*msc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, msc);
+	msc->hdev = st->hdev;
+	hid_set_drvdata(st->hdev, msc);
+	msc->mtp_tool_res = 100;
+	st->input = input_allocate_device();
+	KUNIT_ASSERT_NOT_NULL(test, st->input);
+	msc->input = st->input;
+	KUNIT_ASSERT_EQ(test, magicmouse_setup_input_mtp(st->input, st->hdev), 0);
+
+	KUNIT_EXPECT_EQ(test, input_abs_get_res(st->input, ABS_MT_WIDTH_MAJOR), 200);
+	KUNIT_EXPECT_EQ(test, input_abs_get_res(st->input, ABS_MT_WIDTH_MINOR), 200);
+	KUNIT_EXPECT_EQ(test, input_abs_get_res(st->input, ABS_MT_TOUCH_MAJOR), 0);
+	KUNIT_EXPECT_EQ(test, input_abs_get_res(st->input, ABS_MT_PRESSURE), 1);
+}
+
 static void test_tp26_input_streams(struct kunit *test)
 {
 	struct magicmouse_lifecycle_state *st;
@@ -4386,6 +4423,7 @@ static struct kunit_case magicmouse_lifecycle_test_cases[] = {
 	KUNIT_CASE(test_remove_blocks_concurrent_open_work_rearm),
 	KUNIT_CASE(test_probe_rollback_disables_armed_work),
 	KUNIT_CASE(test_probe_spi_reset_report_null_no_deref),
+	KUNIT_CASE(test_mtp_tool_resolution),
 	KUNIT_CASE(test_tp26_input_streams),
 	KUNIT_CASE(test_tp26_palm_force),
 	{}
