@@ -31,6 +31,11 @@
  *   whose layout differs from older firmware (apple_dcp_h17p_*).
  */
 
+/* Method and callback tags use a letter and a three-digit constant. */
+#define APPLE_DCP_LINK_TAG(c, n) \
+	(((u32)(c) << 24) | ((u32)('0' + (n) / 100) << 16) | \
+	 ((u32)('0' + (n) / 10 % 10) << 8) | (u32)('0' + (n) % 10))
+
 #define APPLE_DCP_LINK_PROTOCOL_VERSION		4
 #define APPLE_DCP_LINK_ENDPOINT			0x37
 #define APPLE_DCP_LINK_STREAMS_PER_SIDE		4
