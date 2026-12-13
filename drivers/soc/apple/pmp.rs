@@ -80,9 +80,7 @@ const SRAM_DATA_START: usize = 0x234;
 /// asking for it. On the M4 Mac mini (J773g) the 27.2 image's whole RTKit start, from its CPU
 /// starting to its acknowledgment and the AP going on, takes 1.3 ms; this is 15 times that.
 const PMP_SELF_ACK_MS: u32 = 20;
-const PMP_ENDPOINT: u8 = 0x20;
-const PM_COMMAND_MARKER: u64 = pmp_power::MARKER;
-const PM_COMMAND_SHIFT: u32 = pmp_power::SHIFT;
+const PMP_ENDPOINT: u8 = pmp_power::ENDPOINT;
 const OPC_GET_IOVA_TABLE: u64 = 0x10;
 const OPC_MALLOC: u64 = 0x12;
 const OPC_FREE: u64 = 0x14;
@@ -926,9 +924,17 @@ impl PmpData {
             }
         }
     }
-    fn recv_message(&self, msg: u64) -> Result<()> {
-        let pm_command = (msg >> PM_COMMAND_SHIFT) & 0xff;
-        if msg & PM_COMMAND_MARKER != 0 && (pm_command == 0x0f || pm_command == 0x10) {
+    fn recv_message(&self, ep: u8, msg: u64) -> Result<()> {
+        if ep != PMP_ENDPOINT {
+            dev_err!(
+                self.dev,
+                "Unexpected PMP RTKit message on endpoint {:#x}: {:#018x}\n",
+                ep,
+                msg
+            );
+            return Err(EPROTO);
+        }
+        if pmp_power::is_power_reply(ep, msg) {
             let mut state = self.power_command.lock();
             state.reply(msg);
             if *state == Command::Failed {
@@ -1056,8 +1062,8 @@ pub unsafe extern "C" fn apple_pmp_send_power_command(
 ) -> i32 {
     // SAFETY: The C bridge serializes calls against unregister in Drop.
     let data = unsafe { &*data.cast::<PmpData>() };
-    let message = PM_COMMAND_MARKER
-        | (u64::from(command) << PM_COMMAND_SHIFT)
+    let message = pmp_power::MARKER
+        | (u64::from(command) << pmp_power::SHIFT)
         | (u64::from(device_id) << 40)
         | (u64::from(enabled) << 32);
     {
@@ -1206,8 +1212,8 @@ impl rtkit::Operations for PmpData {
     type Data = Arc<PmpData>;
     type Buffer = NoBuffer;
 
-    fn recv_message(data: <Self::Data as ForeignOwnable>::Borrowed<'_>, _ep: u8, msg: u64) {
-        let ret = data.recv_message(msg);
+    fn recv_message(data: <Self::Data as ForeignOwnable>::Borrowed<'_>, ep: u8, msg: u64) {
+        let ret = data.recv_message(ep, msg);
         if let Err(e) = ret {
             // Only the retained J713 bridge latches a message it cannot
             // handle as fatal. Other boards log it and keep power commands.
