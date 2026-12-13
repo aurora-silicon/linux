@@ -2153,6 +2153,124 @@ pub mod g16 {
         s.release(&mut c2);
     }
 
+    #[test]fn abandoned_compute_uma_slots_survive_forty_five_aborts_and_protect_dirty_records(){
+        use core::sync::atomic::AtomicU32;
+        use g16::hw::sizes::{BASE_COMPUTE_SEEDS, COMPUTE_UMA_SLOTS, COMPUTE_UNITS};
+        use g16::resources::{pick_compute_uma_slot, ComputeArena, ComputeUmaOccupancy, SharedComputeUma};
+        use g16::slots::ComputeSlot;
+        let mut o=Objects::new();let mut s=Slots::new().unwrap();
+        let factory=g16::object::Factory;
+        let users=sync::Arc::new([const{AtomicU32::new(0)};COMPUTE_UMA_SLOTS],0).unwrap();
+        let b=vm(5000);
+        let (bind_b,live_b,_)=g16::vm::test_live_token();
+        let occ_b=ComputeUmaOccupancy::acquire(&users,0);
+        let uma_b=SharedComputeUma::new(&factory,&bind_b,&b.vm,&live_b,0,0,BASE_COMPUTE_SEEDS).unwrap();
+        drop(bind_b);
+        let mut units_b=KVec::new();
+        for k in 0..COMPUTE_UNITS {
+            units_b.push(ComputeSlot::new(&mut o,&factory,k as u64,&crate::g16::object::test_unit_cmds(k as u64)).unwrap(),0).unwrap();
+        }
+        let prep_b=ComputeArena{compute:units_b,render:None,hw_slots:None,shared_uma:Some(uma_b.clone())};
+        // 45 consecutive faulting clients alongside bystander B on slot 0:
+        // round 1 (1..=31) dirties rec 0 on slots 1..=31; after each fault, bystander B retires
+        // on pipe 0 and releases the abandoned slot; round 2 (32..=45) picks rec 1 without
+        // overwriting rec 0 and promotes a slot to permanent quarantine only after both records
+        // are dirtied with no clean retirement on that slot in between.
+        let mut first_rec:[Option<usize>;COMPUTE_UMA_SLOTS]=[None;COMPUTE_UMA_SLOTS];
+        for i in 1..=45usize {
+            let fvm=vm(5000 + i as u64);
+            let (bind_f,live_f,_)=g16::vm::test_live_token();
+            let slot=pick_compute_uma_slot(i, s.quarantined_compute_uma_mask(), &users).expect("free UMA slot");
+            assert_ne!(slot, 0, "bystander slot 0 stays untouched");
+            let occ_f=ComputeUmaOccupancy::acquire(&users, slot);
+            let uma_f=SharedComputeUma::new(&factory,&bind_f,&fvm.vm,&live_f,slot,0,BASE_COMPUTE_SEEDS).unwrap();
+            drop(bind_f);
+            let mut uf=KVec::new();
+            for k in 0..COMPUTE_UNITS {
+                uf.push(ComputeSlot::new(&mut o,&factory,k as u64,&crate::g16::object::test_unit_cmds(k as u64)).unwrap(),0).unwrap();
+            }
+            let prep_f=ComputeArena{compute:uf,render:None,hw_slots:None,shared_uma:Some(uma_f.clone())};
+            let rec=s.bind_compute_uma(&uma_f).unwrap().expect("clean UMA record");
+            if let Some(prev_rec)=first_rec[slot] {
+                assert_ne!(rec, prev_rec, "must not overwrite aborted record on slot {slot}");
+            } else {
+                first_rec[slot]=Some(rec);
+            }
+            let mut cf=Claims::new();
+            let kf=s.claim_compute_for_pipe(&prep_f,&mut cf,Some(fvm.id),0).unwrap().expect("compute unit");
+            cf.compute_pipe=0;
+            cf.uma_rec=rec as u8;
+            cf.uma_slot=slot as u8;
+            s.hold_compute_slot(kf,&fvm,&prep_f).unwrap();
+            s.publish(&mut cf).unwrap();
+            s.note_compute_uma_published(&cf,&uma_f,1);
+            s.abandon(&mut cf);
+            drop(occ_f);
+            assert!(s.compute_uma_quarantined(1u32 << slot));
+            assert!(!s.compute_exhausted_within(COMPUTE_UNITS));
+            // Bystander B retires cleanly on pipe 0 (slot 0), releasing slot if < 2 records dirty.
+            let rec_b=s.bind_compute_uma(&uma_b).unwrap().expect("bystander record");
+            let mut cb=Claims::new();
+            let kb=s.claim_compute_for_pipe(&prep_b,&mut cb,Some(b.id),0).unwrap().expect("bystander unit");
+            cb.compute_pipe=0;
+            cb.uma_rec=rec_b as u8;
+            cb.uma_slot=0;
+            s.hold_compute_slot(kb,&b,&prep_b).unwrap();
+            s.publish(&mut cb).unwrap();
+            s.note_compute_uma_published(&cb,&uma_b,1);
+            s.retire(&mut cb).unwrap();
+            s.retire_compute_uma(&cb,&uma_b,1);
+            if i <= 31 {
+                assert!(!s.compute_uma_quarantined(1u32 << slot), "first abort on slot {slot} must release");
+            } else {
+                assert!(s.compute_uma_quarantined(1u32 << slot), "second consecutive abort on slot {slot} must permanently quarantine");
+            }
+        }
+        // Clean retirement on a once-aborted slot clears its dirty record bit so it survives again.
+        let clean_slot=20usize;
+        assert!(!s.compute_uma_quarantined(1u32 << clean_slot));
+        let cvm=vm(6000);
+        let (bind_c,live_c,_)=g16::vm::test_live_token();
+        let uma_c=SharedComputeUma::new(&factory,&bind_c,&cvm.vm,&live_c,clean_slot,0,BASE_COMPUTE_SEEDS).unwrap();
+        drop(bind_c);
+        let mut uc=KVec::new();
+        for k in 0..COMPUTE_UNITS {
+            uc.push(ComputeSlot::new(&mut o,&factory,k as u64,&crate::g16::object::test_unit_cmds(k as u64)).unwrap(),0).unwrap();
+        }
+        let prep_c=ComputeArena{compute:uc,render:None,hw_slots:None,shared_uma:Some(uma_c.clone())};
+        let rec_c=s.bind_compute_uma(&uma_c).unwrap().expect("record 1 on once-aborted slot");
+        assert_ne!(Some(rec_c), first_rec[clean_slot]);
+        let mut cc=Claims::new();
+        let kc=s.claim_compute_for_pipe(&prep_c,&mut cc,Some(cvm.id),0).unwrap().unwrap();
+        cc.compute_pipe=0;cc.uma_rec=rec_c as u8;cc.uma_slot=clean_slot as u8;
+        s.hold_compute_slot(kc,&cvm,&prep_c).unwrap();
+        s.publish(&mut cc).unwrap();
+        s.note_compute_uma_published(&cc,&uma_c,1);
+        s.retire(&mut cc).unwrap();
+        s.retire_compute_uma(&cc,&uma_c,1);
+        // After a clean retirement on clean_slot, a later abort on clean_slot releases again.
+        let rec_c2=s.bind_compute_uma(&uma_c).unwrap().expect("reset record");
+        let mut cc2=Claims::new();
+        let kc2=s.claim_compute_for_pipe(&prep_c,&mut cc2,Some(cvm.id),0).unwrap().unwrap();
+        cc2.compute_pipe=0;cc2.uma_rec=rec_c2 as u8;cc2.uma_slot=clean_slot as u8;
+        s.hold_compute_slot(kc2,&cvm,&prep_c).unwrap();
+        s.publish(&mut cc2).unwrap();
+        s.note_compute_uma_published(&cc2,&uma_c,1);
+        s.abandon(&mut cc2);
+        let rec_b=s.bind_compute_uma(&uma_b).unwrap().unwrap();
+        let mut cb=Claims::new();
+        let kb=s.claim_compute_for_pipe(&prep_b,&mut cb,Some(b.id),0).unwrap().unwrap();
+        cb.compute_pipe=0;cb.uma_rec=rec_b as u8;cb.uma_slot=0;
+        s.hold_compute_slot(kb,&b,&prep_b).unwrap();
+        s.publish(&mut cb).unwrap();
+        s.note_compute_uma_published(&cb,&uma_b,1);
+        s.retire(&mut cb).unwrap();
+        s.retire_compute_uma(&cb,&uma_b,1);
+        assert!(!s.compute_uma_quarantined(1u32 << clean_slot));
+        assert!(s.stats.compute_uma_releases >= 32);
+        drop(occ_b);
+    }
+
     #[test]fn offlock_scrub_cleans_displaced_slot_and_skips_sync_scrub_on_same_vm_claim(){
         let mut o=Objects::new();let mut s=Slots::new().unwrap();let arena=arenas(&mut o);
         let render=sync::Arc::new(arena.render,0).unwrap();

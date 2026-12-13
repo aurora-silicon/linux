@@ -1735,6 +1735,7 @@ impl Firmware {
             let releases = (
                 self.slots.stats.pass_releases,
                 self.slots.stats.compute_releases,
+                self.slots.stats.compute_uma_releases,
                 self.pools.stats.released,
             );
             if let Err(error) = self.slots.retire(&mut f.claims) {
@@ -1822,10 +1823,11 @@ impl Firmware {
             if (
                 self.slots.stats.pass_releases,
                 self.slots.stats.compute_releases,
+                self.slots.stats.compute_uma_releases,
                 self.pools.stats.released,
             ) != releases
             {
-                // Compute units, pass slots or allocator slots a passed abort left came back.
+                // Compute units, compute UMA slots, pass slots or allocator slots came back.
                 self.sync_quarantine_hints();
             }
             if result.is_err() {
@@ -2513,11 +2515,12 @@ impl StatsSnapshot {
         )?;
         writeln!(
             f,
-            "compute_uma: rebuilds {} invalidations {} idle_invalidations {} reseeds {}",
+            "compute_uma: rebuilds {} invalidations {} idle_invalidations {} reseeds {} releases {}",
             slots.uma_rebuilds,
             slots.uma_invalidations,
             s.uma_idle_invalidations,
-            slots.uma_reseeds
+            slots.uma_reseeds,
+            slots.compute_uma_releases
         )?;
         writeln!(
             f,
