@@ -387,6 +387,7 @@ struct ThermalProbe {
     zone_mc: i64,
     zone_limits: Option<policy::ZoneLimits>,
     zone_err: Option<Error>,
+    zone_reconfirm: bool,
     observed_at_publish: Vec<(u32, [u32; 3], bool)>,
     events: Vec<&'static str>,
 }
@@ -406,6 +407,7 @@ impl ThermalProbe {
             zone_mc: 0,
             zone_limits: None,
             zone_err: None,
+            zone_reconfirm: false,
             observed_at_publish: vec![],
             events: vec![],
         }
@@ -485,7 +487,8 @@ impl Firmware {
             } else {
                 (t.zone_mc, t.zone_limits)
             };
-            t.zone_backstop.sample(now, t.zone_seq, mc, limits, sensor_err);
+            let reconfirm = std::mem::take(&mut t.zone_reconfirm);
+            t.zone_backstop.sample_cached(now, t.zone_seq, mc, limits, sensor_err, reconfirm);
         }
         let ceiling = policy::cooling_ceiling(policy::TOP_DEFAULT, t.zone_backstop.level());
         let limit = policy::limit(policy::TOP_DEFAULT, ceiling, policy::TOP_DEFAULT);
@@ -1828,6 +1831,19 @@ mod queue_behind_scope {
             assert_eq!(t.observed_at_publish, vec![(1, [100, 100, 100], true)]);
             assert_eq!(t.events, vec!["service_power:S1", "report_publishing", "publish_prefix"]);
         }
+
+        // A fault followed by a fresh cool poll still clamps the first publication.
+        let (mut fw_cool, now) = settled_idle(vec![job(7, false, 0, Ok(()))], vec![(Ok(()), true)]);
+        let now = now + 1_250_000_000;
+        CLOCK.with(|c| c.set(now));
+        let t = fw_cool.power.thermal.as_mut().unwrap();
+        t.zone_seq += 2;
+        t.zone_ns = now;
+        t.zone_reconfirm = true;
+        assert_eq!(fw_cool.publish_checked(&mut done), Ok(()));
+        let t = fw_cool.power.thermal.as_ref().unwrap();
+        assert_eq!(t.observed_at_publish, vec![(1, [100, 100, 100], true)]);
+        assert_eq!(t.events, vec!["service_power:S1", "report_publishing", "publish_prefix"]);
 
         // 3. Stale cached reading (> 3 s) while idle clamps to S1 before publish_prefix_into.
         let (mut fw_stale, mut now) = settled_idle(vec![job(3, false, 0, Ok(()))], vec![(Ok(()), true)]);
