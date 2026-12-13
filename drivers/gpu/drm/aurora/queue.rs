@@ -11745,6 +11745,7 @@ impl Queue {
                             context_id: self.vm.asid(),
                             context_generation: self.vm.asid_generation(),
                             ta_qid: sr.ta_qid,
+                            render_channel: rend_pair as u32,
                             fs_qid: sr.fs_qid,
                             ta_desc_low_va,
                             fs_desc_low_va,

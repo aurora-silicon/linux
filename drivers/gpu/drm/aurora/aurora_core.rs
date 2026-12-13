@@ -2222,6 +2222,7 @@ mod tests {
                 fs_usage_fw_va: 0xffff_fc20_0033_8000,
                 timestamp_va: 0xffff_fc20_0034_0000,
                 ta_qid: 0,
+                render_channel: 0,
                 fs_qid: 1,
                 ta_desc_low_va: 0x71_0008_0000,
                 fs_desc_low_va: 0x71_0008_4000,
@@ -2266,10 +2267,13 @@ mod tests {
             /* The TA command names its pair's cluster at +0x1c, after the PB slot (stock
              * `ta_word_a`). */
             let paired = cmd::SksmRenderArgs {
+                render_channel: 1,
                 cluster_affinity: 1,
                 ..rargs
             };
             cmd::encode_sksm_render_m5(&mut ta, &mut fs, &paired);
+            assert_eq!(rd64(&ta, 0x8be), 1);
+            assert_eq!(rd64(&fs, 0x2158), 1);
             assert_eq!(rd64(&ta, 0x18), 2 | (1 << 32));
             /* A task-stage render binds the mesh rendering buffer right after 0x10799: one more
              * register (stock `tiling_with_scratch_into`). */
@@ -2473,6 +2477,7 @@ mod tests {
                 fs_usage_fw_va: 0xffff_fc20_0033_8000 + n * 0x20,
                 timestamp_va: 0xffff_fc20_0034_0000 + n * 0x20,
                 ta_qid: 0,
+                render_channel: 0,
                 fs_qid: 1,
                 ta_desc_low_va: 0x71_0008_0000 + slot * 0x8000,
                 fs_desc_low_va: 0x71_0008_4000 + slot * 0x8000,
@@ -13717,6 +13722,7 @@ mod tests {
             fs_usage_fw_va: 0xffff_fc20_0033_8000,
             timestamp_va: 0xffff_fc20_0034_0000,
             ta_qid: 0,
+            render_channel: 0,
             fs_qid: 1,
             ta_desc_low_va: 0x71_0008_0000,
             fs_desc_low_va: 0x71_0008_4000,

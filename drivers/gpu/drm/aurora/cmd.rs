@@ -2889,6 +2889,7 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) fs_usage_fw_va: u64,
     pub(crate) timestamp_va: u64,
     pub(crate) ta_qid: u32,
+    pub(crate) render_channel: u32,
     pub(crate) fs_qid: u32,
     pub(crate) ta_desc_low_va: u64,
     pub(crate) fs_desc_low_va: u64,
@@ -3940,7 +3941,7 @@ pub(crate) fn encode_sksm_render_m5(
     put_u64(ta, 0x8ae, a.ta_aux_stamp_va);
     put_u32(ta, 0x8b6, a.stamp_val);
     put_u32(ta, 0x8ba, a.ta_qid);
-    put_u32(ta, 0x8be, 0);
+    put_u32(ta, 0x8be, a.render_channel);
     put_u64(ta, 0x8c6, v.ta_completion);
     put_u64(ta, 0x8ce, a.ta_ids & 0xffff_ffff);
     put_u64(ta, 0x8fe, a.timestamp_va);
@@ -4230,7 +4231,7 @@ pub(crate) fn encode_sksm_render_m5(
     put_u64(fs, 0x2148, a.fs_aux_stamp_va);
     put_u32(fs, 0x2150, a.stamp_val);
     put_u32(fs, 0x2154, a.fs_qid);
-    put_u32(fs, 0x2158, 0);
+    put_u32(fs, 0x2158, a.render_channel);
     put_u64(fs, 0x2160, v.fs_completion);
     put_u64(fs, 0x2168, a.fs_ids & 0xffff_ffff);
     put_u64(fs, 0x2198, a.timestamp_va + 16);
