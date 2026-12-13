@@ -92,7 +92,6 @@
 #define DCP_V26_T8122_PWRGATE_DISP_A	0xcac
 #define DCP_V26_T8122_PWRGATE_DISP_B	0xcd0
 #define DCP_V26_T8122_PWRGATE_DISP_C	0xcf0
-#define DCP_V26_MAX_PROPERTIES	256
 #define DCP_V26_MAX_PUBLISHED	128
 /* IOMFB layer of the primary plane. */
 #define DCP_V26_LAYER		0
@@ -152,12 +151,6 @@ static const struct dcp_v26_board dcp_v26_board_j615 = {
 static const struct dcp_v26_board *const dcp_v26_boards[] = {
 	&dcp_v26_board_j613,
 	&dcp_v26_board_j615,
-};
-
-struct dcp_v26_property {
-	u32 service;
-	char key[64];
-	u64 value;
 };
 
 /* One swap's timeline, CLOCK_MONOTONIC; 0 where it did not get that far. */
@@ -220,8 +213,6 @@ struct apple_dcp_v26 {
 	bool timed;
 	u32 refresh;
 
-	struct dcp_v26_property properties[DCP_V26_MAX_PROPERTIES];
-	u32 property_count;
 	struct iomfb_properties props;
 	u64 analytics;
 	u8 analytics_last[4164];
@@ -308,29 +299,6 @@ static int dcp_v26_simple_call(struct apple_dcp_v26 *v26, u32 tag, bool input, b
 	return ret;
 }
 
-static struct dcp_v26_property *dcp_v26_property(struct apple_dcp_v26 *v26, u32 service,
-						 const u8 *key, bool create)
-{
-	struct dcp_v26_property *p;
-	u32 i;
-
-	if (!memchr(key, 0, 64))
-		return ERR_PTR(-EINVAL);
-	for (i = 0; i < v26->property_count; i++) {
-		p = &v26->properties[i];
-		if (p->service == service && !strcmp(p->key, key))
-			return p;
-	}
-	if (!create)
-		return NULL;
-	if (v26->property_count == DCP_V26_MAX_PROPERTIES)
-		return ERR_PTR(-ENOSPC);
-	p = &v26->properties[v26->property_count++];
-	p->service = service;
-	strscpy(p->key, key, sizeof(p->key));
-	return p;
-}
-
 /*
  * Keeps the last publication of each runtime property, keyed by its first
  * word (the property id). The M1/M2 firmware reports the brightness it
@@ -362,9 +330,7 @@ static int dcp_v26_callback(void *cookie, u32 tag,
 	struct apple_dcp_v26 *v26 = cookie;
 	const u8 *in = input;
 	u8 *out = output;
-	struct dcp_v26_property *p;
-	u32 id;
-	u32 count, service, key_offset;
+	u32 id, count;
 	int ret;
 
 #define SHAPE(i, o) (in_size == (i) && out_size == (o))
@@ -535,49 +501,15 @@ static int dcp_v26_callback(void *cookie, u32 tag,
 		return 0; /* Optional default surface is not allocated by this host. */
 	if (tag == D(400) && SHAPE(76, 0xc04))
 		return iomfb_property_read(&v26->props, in, out);
-	if (tag == D(401) && SHAPE(80, 12)) {
-		p = dcp_v26_property(v26, get_unaligned_le32(in), in + 4, false);
-		if (IS_ERR(p))
-			return PTR_ERR(p);
-		if (p) {
-			put_unaligned_le64(p->value, out);
-			out[8] = 1;
-		}
-		return 0;
-	}
-	if ((tag == D(563) && SHAPE(76, 4)) || (tag == D(565) && SHAPE(72, 4)) ||
-	    (tag == D(414) && SHAPE(80, 4)) || (tag == D(415) && SHAPE(76, 4)) ||
-	    ((tag == D(102) || tag == D(104)) && SHAPE(68, 0))) {
-		key_offset = (tag == D(414) || tag == D(415)) ? 4 : 0;
-		service = key_offset ? get_unaligned_le32(in) : 0;
-		count = (tag == D(563) || tag == D(414)) ? 8 : 4;
-		if (out_size && (in[key_offset + 64 + count] & 1)) {
-			out[0] = 1;
-			return 0;
-		}
-		p = dcp_v26_property(v26, service, in + key_offset, true);
-		if (IS_ERR(p))
-			return PTR_ERR(p);
-		p->value = count == 8 ? get_unaligned_le64(in + key_offset + 64) :
-				       get_unaligned_le32(in + key_offset + 64);
-		if (tag == D(104))
-			p->value = in[64];
-		if (out_size)
-			out[0] = 1;
-		return 0;
-	}
+	if (tag == D(401) && SHAPE(80, 12))
+		return iomfb_property_read_scalar(&v26->props, in, out);
+	ret = iomfb_property_write_scalar(&v26->props, tag, in, in_size, out, out_size);
+	if (ret != -ENOENT)
+		return ret;
 	if (tag == D(406) && SHAPE(72, 0))
 		return 0;
-	if (tag == D(107) && SHAPE(64, 0)) {
-		p = dcp_v26_property(v26, 0, in, false);
-		if (IS_ERR(p))
-			return PTR_ERR(p);
-		if (p) {
-			*p = v26->properties[--v26->property_count];
-			memset(&v26->properties[v26->property_count], 0, sizeof(*p));
-		}
-		return 0;
-	}
+	if (tag == D(107) && SHAPE(64, 0))
+		return iomfb_property_remove_scalar(&v26->props, in);
 	if ((tag == D(206) || tag == D(207)) && SHAPE(0, 4)) {
 		ret = dcp_v26_simple_call(v26, tag == D(206) ? A(131) : A(132), false, true, false);
 		if (!ret)
@@ -993,7 +925,7 @@ static int dcp_v26_status_show(struct seq_file *m, void *unused)
 		   v26->panel_width, v26->panel_height, v26->fb_width, v26->fb_height,
 		   v26->stride, v26->clock_rate);
 	seq_printf(m, "buffers %u bytes %llu\nproperties %u raw %u\nanalytics %llu\n",
-		   v26->pool.count, v26->pool.bytes, v26->property_count, v26->props.count,
+		   v26->pool.count, v26->pool.bytes, v26->props.scalar_count, v26->props.count,
 		   v26->analytics);
 	seq_printf(m, "publications %llu\n", v26->publications);
 	for (i = 0; i < v26->published_count; i++)

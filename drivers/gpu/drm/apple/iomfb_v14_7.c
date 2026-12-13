@@ -110,7 +110,6 @@ static int dcp_v14_rtkit_start(struct device *dev, struct apple_rtkit *rtk,
 			 ret ? "gave up" : "the session started on a retry", ret);
 	return ret;
 }
-#define DCP_V14_MAX_PROPERTIES	256
 /* IOMFB layer of the primary plane. */
 #define DCP_V14_LAYER		0
 #define DCP_V14_BLACK		0xff000000
@@ -248,12 +247,6 @@ static const struct dcp_v14_board *const dcp_v14_boards[] = {
 	&dcp_v14_board_j514c,
 };
 
-struct dcp_v14_property {
-	u32 service;
-	char key[64];
-	u64 value;
-};
-
 struct apple_dcp_v14 {
 	struct device *dev;
 	/* The internal panel's board; NULL on an external processor. */
@@ -342,8 +335,6 @@ struct apple_dcp_v14 {
 	u32 notch_rows;
 	u64 clock_rate;
 
-	struct dcp_v14_property properties[DCP_V14_MAX_PROPERTIES];
-	u32 property_count;
 	struct iomfb_properties props;
 	u64 analytics;
 
@@ -584,29 +575,6 @@ static int dcp_v14_simple_call(struct apple_dcp_v14 *v14, u32 tag, bool input, b
 	if (!ret && reply && le32_to_cpu(result) != expected)
 		return -EPROTO;
 	return ret;
-}
-
-static struct dcp_v14_property *dcp_v14_property(struct apple_dcp_v14 *v14, u32 service,
-						 const u8 *key, bool create)
-{
-	struct dcp_v14_property *p;
-	u32 i;
-
-	if (!memchr(key, 0, 64))
-		return ERR_PTR(-EINVAL);
-	for (i = 0; i < v14->property_count; i++) {
-		p = &v14->properties[i];
-		if (p->service == service && !strcmp(p->key, key))
-			return p;
-	}
-	if (!create)
-		return NULL;
-	if (v14->property_count == DCP_V14_MAX_PROPERTIES)
-		return ERR_PTR(-ENOSPC);
-	p = &v14->properties[v14->property_count++];
-	p->service = service;
-	strscpy(p->key, key, sizeof(p->key));
-	return p;
 }
 
 /* Parts of an external display's description, as the firmware publishes it. */
@@ -961,8 +929,7 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 	struct apple_dcp_v14 *v14 = cookie;
 	const u8 *in = input;
 	u8 *out = output;
-	struct dcp_v14_property *p;
-	u32 count, service, key_offset;
+	u32 count;
 	int ret;
 
 	if (v14->external) {
@@ -1153,40 +1120,16 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 			out[8] = 1;
 			return 0;
 		}
-		p = dcp_v14_property(v14, get_unaligned_le32(in), in + 4, false);
-		if (IS_ERR(p))
-			return PTR_ERR(p);
-		if (p) {
-			put_unaligned_le64(p->value, out);
-			out[8] = 1;
-		} else {
+		ret = iomfb_property_read_scalar(&v14->props, in, out);
+		if (!ret && !out[8])
 			dev_dbg(v14->dev, "no host property %#x %.64s\n",
 				get_unaligned_le32(in), in + 4);
-		}
-		return 0;
+		return ret;
 	}
 	/* Number and boolean properties. */
-	if ((tag == D(563) && SHAPE(76, 4)) || (tag == D(565) && SHAPE(72, 4)) ||
-	    (tag == D(414) && SHAPE(80, 4)) || (tag == D(415) && SHAPE(76, 4)) ||
-	    ((tag == D(102) || tag == D(104)) && SHAPE(68, 0))) {
-		key_offset = (tag == D(414) || tag == D(415)) ? 4 : 0;
-		service = key_offset ? get_unaligned_le32(in) : 0;
-		count = (tag == D(563) || tag == D(414)) ? 8 : 4;
-		if (out_size && (in[key_offset + 64 + count] & 1)) {
-			out[0] = 1;
-			return 0;
-		}
-		p = dcp_v14_property(v14, service, in + key_offset, true);
-		if (IS_ERR(p))
-			return PTR_ERR(p);
-		p->value = count == 8 ? get_unaligned_le64(in + key_offset + 64) :
-					get_unaligned_le32(in + key_offset + 64);
-		if (tag == D(104))
-			p->value = in[64];
-		if (out_size)
-			out[0] = 1;
-		return 0;
-	}
+	ret = iomfb_property_write_scalar(&v14->props, tag, in, in_size, out, out_size);
+	if (ret != -ENOENT)
+		return ret;
 	/*
 	 * Property operations a host-service proxy replays when it starts
 	 * with queued operations. They return nothing.
@@ -1198,13 +1141,9 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 	}
 	/* Property removal, including display descriptions on external/Type-C pipes. */
 	if (tag == D(107) && SHAPE(64, 0)) {
-		p = dcp_v14_property(v14, 0, in, false);
-		if (IS_ERR(p))
-			return PTR_ERR(p);
-		if (p) {
-			*p = v14->properties[--v14->property_count];
-			memset(&v14->properties[v14->property_count], 0, sizeof(*p));
-		}
+		ret = iomfb_property_remove_scalar(&v14->props, in);
+		if (ret)
+			return ret;
 		if (v14->external || v14->typec) {
 			iomfb_property_remove(&v14->props, in);
 			dcp_v14_external_published(v14, in, NULL, 0, true);
@@ -2273,7 +2212,7 @@ static int dcp_v14_status_show(struct seq_file *m, void *unused)
 	for (i = 0; i < 9; i++)
 		seq_printf(m, "ctm_readback[%u] %#llx\n", i, v14->ctm_readback[i]);
 	seq_printf(m, "buffers %u bytes %llu\nproperties %u raw %u\nanalytics %llu\n",
-		   v14->pool.count, v14->pool.bytes, v14->property_count, v14->props.count,
+		   v14->pool.count, v14->pool.bytes, v14->props.scalar_count, v14->props.count,
 		   v14->analytics);
 	mutex_unlock(&v14->lock);
 	return 0;
