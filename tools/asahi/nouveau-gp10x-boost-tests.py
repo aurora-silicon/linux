@@ -166,10 +166,41 @@ def mutate(code, name):
     return code.replace(old, new, 1)
 
 
+SOR_MOCKS = r"""
+static u32 pwm_div, pwm_ctl;
+static bool reject_div, reject_duty, pending;
+#define BIT(i) (1U << (i))
+#define usleep_range(a, b) ((void)0)
+
+static void nvkm_wr32(struct nvkm_device *dev, u32 reg, u32 value)
+{
+	(void)dev;
+	if (reg == GP100_PDISP_SOR_PWM_DIV(0)) {
+		if (!reject_div)
+			pwm_div = value;
+	} else {
+		assert(reg == GP100_PDISP_SOR_PWM_CTL(0));
+		if (!reject_duty)
+			pwm_ctl = pending ? value : value & ~GP100_PDISP_SOR_PWM_SETTING_NEW;
+	}
+}
+
+static u32 nvkm_rd32(struct nvkm_device *dev, u32 reg)
+{
+	(void)dev;
+	if (reg == GP100_PDISP_SOR_PWM_DIV(0))
+		return pwm_div;
+	assert(reg == GP100_PDISP_SOR_PWM_CTL(0));
+	return pwm_ctl;
+}
+"""
+
+
 HARNESS_HEAD = r"""
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -247,6 +278,8 @@ struct gp100_volt {
 	struct nvbios_volt_psv psv;
 	u32 mode, period, sor_period;
 	u32 boot_uv, sor_duty;
+	u8 sor_idx;
+	bool sor_uncertain;
 	int native_uv, after_ramp_uv, ramp_error;
 	bool writable;
 };
@@ -573,6 +606,34 @@ static void test_native_pwm_return(void)
 	v.native_uv = v.after_ramp_uv = v.boot_uv;
 	assert(!gp100_volt_sor_prepare_boot_locked(&v, 760000));
 	assert(v.sor_duty == 18);
+}
+
+static void test_sor_pwm_completion(void)
+{
+	struct gp100_volt v = {
+		.psv = { .base_uv = 400000, .scale_uv = 600000 },
+		.sor_period = 40,
+	};
+
+	reject_div = true;
+	assert(gp100_sor_pwm_write(NULL, 0, 40, 25, true) == -EIO);
+	reject_div = false;
+	reject_duty = true;
+	pwm_ctl = 24;
+	assert(gp100_sor_pwm_write(NULL, 0, 40, 25, true) == -EIO);
+	reject_duty = false;
+	assert(!gp100_sor_pwm_write(NULL, 0, 40, 25, true));
+	assert(gp100_volt_read_sor_uv(&v) == 775000);
+
+	/* A timed out update can complete after the next voltage read. */
+	pending = true;
+	assert(gp100_sor_pwm_write(NULL, 0, 40, 26, true) == -ETIMEDOUT);
+	assert(gp100_volt_read_sor_uv(&v) == -EBUSY);
+	pending = false;
+	pwm_ctl &= ~GP100_PDISP_SOR_PWM_SETTING_NEW;
+	assert(gp100_volt_read_sor_uv(&v) == 790000 && v.sor_duty == 26);
+	pwm_div++;
+	assert(gp100_volt_read_sor_uv(&v) == -EIO);
 }
 
 static void test_pwm_boundary(void)
@@ -1885,6 +1946,7 @@ int main(void)
 	test_guard_voltage_loss();
 	test_pwm_limit();
 	test_native_pwm_return();
+	test_sor_pwm_completion();
 	test_pwm_boundary();
 	test_writable_voltage_loss(GP100_APPLY_AUTO);
 	test_writable_voltage_loss(GP100_APPLY_GUARD);
@@ -1965,6 +2027,9 @@ def main():
     clk_c = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp100.c"
     source = clk_c.read_text()
     plans = source[source.index("enum gp100_clk_apply_mode {"):source.index("struct gp100_slave_clk {")]
+    volt_c = clk_c.parent.parent / "volt/gp100.c"
+    sor_defs = [line for line in volt_c.read_text().splitlines()
+                if line.startswith(("#define GP100_PDISP_SOR_PWM_", "#define GP100_SOR_PWM_POLL_US"))]
     funcs = "\n".join([
         extract_func(clk_c, "gp100_clk_lowest_opp_khz(u32 sppll0_khz)\n"),
         extract_func(clk_c, "gp100_clk_therm_hyst_c("),
@@ -1976,7 +2041,9 @@ def main():
         extract_func(clk_c, "gp100_clk_update_power_cap_locked("),
         extract_func(clk_c, "gp100_clk_update_therm_cap_locked("),
         extract_func(clk_c, "gp100_clk_pin_replan_due("),
-        plans, GUARD_MOCKS,
+        plans, GUARD_MOCKS, *sor_defs, SOR_MOCKS,
+        extract_func(volt_c, "gp100_volt_read_sor_uv("),
+        extract_func(volt_c, "gp100_sor_pwm_write("),
         next(line for line in (ROOT / "drivers/gpu/drm/nouveau/include/nvkm/subdev/bios/vfe.h")
              .read_text().splitlines() if line.startswith("#define NVBIOS_VFE_SEARCH_UV ")),
         extract_func(clk_c.parent.parent / "volt/gp100.c", "gp100_volt_floor_uv("),

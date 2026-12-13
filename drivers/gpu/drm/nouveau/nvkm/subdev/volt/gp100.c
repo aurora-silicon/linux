@@ -74,6 +74,7 @@ struct gp100_volt {
 	u32 sor_period;
 	u32 sor_duty;
 	bool sor_active;
+	bool sor_uncertain;
 };
 
 static int
@@ -105,16 +106,21 @@ static int
 gp100_volt_read_sor_uv(struct gp100_volt *volt)
 {
 	struct nvkm_device *device = volt->base.subdev.device;
-	u32 period, duty;
+	u32 period, ctl, duty;
 	s64 uv;
 
+	volt->sor_uncertain = true;
 	period = nvkm_rd32(device, GP100_PDISP_SOR_PWM_DIV(volt->sor_idx)) &
 		 GP100_PDISP_SOR_PWM_MASK;
 	if (!period)
 		return -ENODEV;
+	if (period != volt->sor_period)
+		return -EIO;
 
-	duty = nvkm_rd32(device, GP100_PDISP_SOR_PWM_CTL(volt->sor_idx)) &
-	       GP100_PDISP_SOR_PWM_MASK;
+	ctl = nvkm_rd32(device, GP100_PDISP_SOR_PWM_CTL(volt->sor_idx));
+	if (ctl & GP100_PDISP_SOR_PWM_SETTING_NEW)
+		return -EBUSY;
+	duty = ctl & GP100_PDISP_SOR_PWM_MASK;
 	if (duty > period)
 		return -EINVAL;
 
@@ -123,6 +129,9 @@ gp100_volt_read_sor_uv(struct gp100_volt *volt)
 	if (uv <= 0 || uv > INT_MAX)
 		return -EINVAL;
 
+	/* A step can complete after the ramp times out. */
+	volt->sor_duty = duty;
+	volt->sor_uncertain = false;
 	return (int)uv;
 }
 
@@ -295,21 +304,30 @@ gp100_sor_pwm_write(struct nvkm_device *device, u8 sor_idx, u32 period,
 	u32 ctl = GP100_PDISP_SOR_PWM_SETTING_NEW |
 		  (xtal_clk ? GP100_PDISP_SOR_PWM_CLK_XTAL : 0) |
 		  (duty & GP100_PDISP_SOR_PWM_MASK);
+	u32 rb;
 	int wait_us;
 
 	nvkm_wr32(device, GP100_PDISP_SOR_PWM_DIV(sor_idx),
 		  period & GP100_PDISP_SOR_PWM_MASK);
 	nvkm_wr32(device, GP100_PDISP_SOR_PWM_CTL(sor_idx), ctl);
-	(void)nvkm_rd32(device, GP100_PDISP_SOR_PWM_CTL(sor_idx));
 
-	for (wait_us = 0; wait_us < GP100_SOR_PWM_POLL_US; wait_us += 10) {
-		if (!(nvkm_rd32(device, GP100_PDISP_SOR_PWM_CTL(sor_idx)) &
-		      GP100_PDISP_SOR_PWM_SETTING_NEW))
-			return 0;
-		usleep_range(10, 20);
+	rb = nvkm_rd32(device, GP100_PDISP_SOR_PWM_CTL(sor_idx));
+	if (rb & GP100_PDISP_SOR_PWM_SETTING_NEW) {
+		for (wait_us = 0; wait_us < GP100_SOR_PWM_POLL_US; wait_us += 10) {
+			rb = nvkm_rd32(device, GP100_PDISP_SOR_PWM_CTL(sor_idx));
+			if (!(rb & GP100_PDISP_SOR_PWM_SETTING_NEW))
+				break;
+			usleep_range(10, 20);
+		}
+		if (rb & GP100_PDISP_SOR_PWM_SETTING_NEW)
+			return -ETIMEDOUT;
 	}
 
-	return -ETIMEDOUT;
+	/* A rejected write can also leave SETTING_NEW clear. */
+	if ((rb & GP100_PDISP_SOR_PWM_MASK) != duty)
+		return -EIO;
+	rb = nvkm_rd32(device, GP100_PDISP_SOR_PWM_DIV(sor_idx));
+	return (rb & GP100_PDISP_SOR_PWM_MASK) == period ? 0 : -EIO;
 }
 
 static int
@@ -318,8 +336,16 @@ gp100_volt_sor_ramp_locked(struct gp100_volt *volt, u32 target_duty)
 	struct nvkm_device *device = volt->base.subdev.device;
 	u32 step_us = clamp_t(u32, volt->psv.settle_us,
 			      GP100_SOR_PWM_STEP_MIN_US, 2000);
-	bool raising = target_duty > volt->sor_duty;
+	bool raising;
 	int ret;
+
+	/* Never start a second ramp from an unconfirmed duty. */
+	if (volt->sor_uncertain) {
+		ret = gp100_volt_read_sor_uv(volt);
+		if (ret < 0)
+			return ret;
+	}
+	raising = target_duty > volt->sor_duty;
 
 	while (volt->sor_duty != target_duty) {
 		u32 next_duty = (target_duty > volt->sor_duty)
@@ -328,8 +354,10 @@ gp100_volt_sor_ramp_locked(struct gp100_volt *volt, u32 target_duty)
 
 		ret = gp100_sor_pwm_write(device, volt->sor_idx,
 					  volt->sor_period, next_duty, true);
-		if (ret)
+		if (ret) {
+			volt->sor_uncertain = true;
 			return ret;
+		}
 
 		volt->sor_duty = next_duty;
 		usleep_range(step_us, step_us + 64);
@@ -359,7 +387,7 @@ gp100_volt_sor_prepare_boot_locked(struct gp100_volt *volt, u32 max_uv)
 	if (ret)
 		return ret;
 
-	if (volt->sor_duty != boot_duty) {
+	if (volt->sor_uncertain || volt->sor_duty != boot_duty) {
 		ret = gp100_volt_sor_ramp_locked(volt, boot_duty);
 		if (ret)
 			return ret;
@@ -428,17 +456,18 @@ gp100_volt_set_sor_locked(struct gp100_volt *volt, u32 uv, u32 max_uv)
 
 	if (!volt->sor_active) {
 		int cur_uv = gp100_volt_read_therm_uv(volt);
-		u32 init_uv = (cur_uv > 0) ? (u32)cur_uv : volt->boot_uv;
 
-		/*
-		 * Pre-sync SOR_PWM at or just above the live THERM_VID0 voltage
-		 * before switching the GPIO mux so there is never a voltage droop.
-		 */
-		ret = gp100_volt_calc_duty(&volt->psv, volt->sor_period,
-					   volt->base.min_uv, max_uv,
-					   init_uv, &start_duty);
+		/* Match the live THERM voltage without rounding below it. */
+		if (cur_uv <= 0)
+			return cur_uv ?: -EIO;
+		ret = gp100_volt_target_duty(volt, volt->sor_period, max_uv, cur_uv, &start_duty);
 		if (ret)
 			return ret;
+
+		/* A previous setup or shutdown may still be pending. */
+		if (nvkm_rd32(device, GP100_PDISP_SOR_PWM_CTL(volt->sor_idx)) &
+		    GP100_PDISP_SOR_PWM_SETTING_NEW)
+			return -EBUSY;
 
 		ret = gp100_sor_pwm_write(device, volt->sor_idx,
 					  volt->sor_period, start_duty, true);
@@ -446,6 +475,12 @@ gp100_volt_set_sor_locked(struct gp100_volt *volt, u32 uv, u32 max_uv)
 			return ret;
 
 		usleep_range(1000, 1500);
+
+		/* THERM still drives the pin while the SOR output settles. */
+		if (gp100_volt_read_therm_uv(volt) != cur_uv) {
+			(void)gp100_sor_pwm_write(device, volt->sor_idx, 0, 0, false);
+			return -EIO;
+		}
 
 		gpio_val = (volt->boot_gpio_cntl &
 			    ~GP100_GPIO_OUTPUT_CNTL_SEL_MASK) |
@@ -467,6 +502,7 @@ gp100_volt_set_sor_locked(struct gp100_volt *volt, u32 uv, u32 max_uv)
 
 		usleep_range(settle_us, settle_us + 500);
 		volt->sor_active = true;
+		volt->sor_uncertain = false;
 		volt->sor_duty = start_duty;
 	}
 
@@ -672,8 +708,6 @@ gp100_volt_probe_sor_pwm(struct gp100_volt *volt, u32 min_uv, u32 max_uv)
 
 	/* Prefer higher SOR indices so SOR0 remains free for eDP backlights. */
 	for (sor = GP100_PDISP_MAX_SORS - 1; sor >= 0; sor--) {
-		u32 div_rb;
-
 		if (!(sor_mask & BIT(sor)))
 			continue;
 		if (gp100_volt_sor_in_use(device, sor))
@@ -681,11 +715,7 @@ gp100_volt_probe_sor_pwm(struct gp100_volt *volt, u32 min_uv, u32 max_uv)
 
 		if (gp100_sor_pwm_write(device, sor, sor_period, 0, true))
 			continue;
-		div_rb = nvkm_rd32(device, GP100_PDISP_SOR_PWM_DIV(sor)) &
-			 GP100_PDISP_SOR_PWM_MASK;
-		(void)gp100_sor_pwm_write(device, sor, 0, 0, false);
-
-		if (div_rb != sor_period)
+		if (gp100_sor_pwm_write(device, sor, 0, 0, false))
 			continue;
 
 		volt->gpio_line = func.line;
