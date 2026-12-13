@@ -457,7 +457,7 @@ static bool gp100_clk_sync_slaves_locked(struct gp100_clk *c, u32 khz)
 {
 	struct nvkm_therm *t = c->base.subdev.device->therm;
 
-	if (khz < c->cur_khz && t && t->stall_on_sync)
+	if (t && t->stall_on_sync && (khz < c->cur_khz || c->block_sync))
 		t->zero_rpm = true;
 	return !c->block_sync;
 }
@@ -1143,7 +1143,7 @@ static void test_voltage_limit_change(void)
 
 static void test_deferred_boot_drop(void)
 {
-	enum { DIVIDER, BOOT, STUCK, READ_ONLY, SUPERSEDED, REFUSED, CASES };
+	enum { DIVIDER, BOOT, STUCK, READ_ONLY, SUPERSEDED, REFUSED, FAN_LOST, CASES };
 
 	for (int i = 0; i < CASES; i++) {
 		struct gp100_clk c = mk();
@@ -1151,7 +1151,8 @@ static void test_deferred_boot_drop(void)
 		struct nvkm_volt v = { .uv = 1000000, .min_uv = 700000 };
 		struct nvkm_bios b = { .ceiling = HWMAX, .threshold_uv = 750000 };
 		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
-		u32 rate = i == BOOT ? 1215000 : 1080000;
+		bool unpin = i == BOOT || i == FAN_LOST;
+		u32 rate = unpin ? 1215000 : 1080000;
 		bool finish = i == BOOT || i == DIVIDER;
 		int writes = finish || i == REFUSED;
 
@@ -1165,8 +1166,16 @@ static void test_deferred_boot_drop(void)
 		assert(!gp100_clk_prog(&c.base));
 		assert(c.cur_khz == rate && !v.writes && c.boot_sync_pending);
 
-		c.pinned = i != BOOT;
-		c.block_sync = i == STUCK;
+		c.pinned = !unpin;
+		c.block_sync = i == STUCK || i == FAN_LOST;
+		if (i == FAN_LOST) {
+			/* Feedback expires during a failed slave handback. */
+			t.stall_on_sync = true;
+			gp100_clk_enforce_guard(&c.base);
+			assert(t.zero_rpm && !v.writes && v.uv == 1000000);
+			assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
+			continue;
+		}
 		v.read_only = i == READ_ONLY;
 		if (i == SUPERSEDED) {
 			v.read_only = true;

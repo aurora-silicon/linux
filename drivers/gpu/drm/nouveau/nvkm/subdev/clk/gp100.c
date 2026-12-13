@@ -2568,14 +2568,15 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 		 * Give the slave clocks one chance to finish parking. Never
 		 * reprogram GPC or retry a refused PWM write for this.
 		 */
-		if (sync_boot && !need_stepdown)
-			sync_boot = gp100_clk_sync_slaves_locked(clk, cur_khz);
+		if ((drop_from_uv || sync_boot) && !need_stepdown) {
+			if (sync_boot)
+				sync_boot = gp100_clk_sync_slaves_locked(clk, cur_khz);
 
-		/* Feedback can expire during slave parking or a late PWM step. */
-		if ((drop_from_uv || sync_boot) && !need_stepdown &&
-		    gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c)) {
-			force_stepdown = true;
-			need_stepdown = true;
+			/* Even a failed switch can outlast the fan sample. */
+			if (gp100_clk_therm_fault(device->therm, temp, clk->therm_throttle_c)) {
+				force_stepdown = true;
+				need_stepdown = true;
+			}
 		}
 	}
 
