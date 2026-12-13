@@ -4253,6 +4253,58 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_idle_growth() {
+        const BASE: usize = cmd::M5_TVB_BLOCKS;
+        const N: u32 = BASE as u32;
+        const SLOTS: u32 = cmd::M5_PB_CAPACITY as u32;
+        assert!(cmd::m5_idle_inventory([N, N, 0, 0]));
+        assert!(cmd::m5_idle_inventory([1, 1, SLOTS + 1 - N, 0]));
+        for invalid in [
+            [N, N - 1, 0, 0],
+            [N, N, 0, 1],
+            [N, N, 1, 0],
+            [N, N, SLOTS, 0],
+            [SLOTS, SLOTS, SLOTS - N, 0],
+        ] {
+            assert!(!cmd::m5_idle_inventory(invalid));
+        }
+        let mut pb: KVVec<u8> = ok!(KVVec::with_capacity(0xc000, GFP_KERNEL));
+        ok!(pb.resize(0xc000, 0, GFP_KERNEL));
+        let (h, list) = pb.split_at_mut(0x8000);
+        let rd = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+        // Reuse the same lists on pool return to catch stale extension addresses.
+        for (extra, read, n, total) in
+            [(Some(0x10_8200_0000), 200, 77usize, 46), (None, 0, BASE, N)]
+        {
+            let (cursor, pages) =
+                cmd::m5_idle_heap(h, 0x10_03c0_0000, extra, 0x88000, read, |i, page| {
+                    abi::put_u32(list, i * 4, page)
+                });
+            assert_eq!((cursor, pages), (total, n as u32 * 16));
+            assert_eq!(
+                [rd(h, 0x34), rd(h, 0x3c), rd(h, 0x40), rd(h, 0x54)],
+                [pages, total, read as u32, pages - 1]
+            );
+            for i in 0..231 {
+                let first = if i < BASE {
+                    0x780 + i * 17
+                } else if i < n {
+                    0x10400 + (i - BASE) * 17
+                } else {
+                    0
+                };
+                assert_eq!(rd(h, 0x4000 + (read + i) % 231 * 8), first as u32);
+                if i < cmd::M5_PB_NORMAL_BLOCKS {
+                    for p in 0..16 {
+                        let expected = if i < n { (first + p) as u32 } else { 0 };
+                        assert_eq!(rd(list, (i * 16 + p) * 4), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_pb_page_list_reseed() {
         for is_m5 in [false, true] {
             let total: usize = if is_m5 { 0xc000 } else { 0x48000 };

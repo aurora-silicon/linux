@@ -4252,11 +4252,13 @@ pub(crate) struct SksmRenderGraph {
     tvb_blocks: usize,
     tvb_blk_bytes: usize,
     tvb_stride: u64,
+    /// M5: optional binding-local extension in the VM's own target window.
+    m5_tvb: Option<GrownObj>,
     /// G17P: tiler heap extensions past the bulk's blocks (`grow_tvb`), mapped only in the VM the
     /// graph is bound to; `unbind_vm` frees them. `tvb_grown` counts their blocks.
     tvb_growth: KVec<GrownObj>,
     tvb_grown: usize,
-    /// G17P: when a busy growth was last refused or stopped short; the next waits
+    /// Last failed M5 promotion or G17P busy growth. The next attempt waits
     /// `TVB_GROWTH_RETRY` from then.
     tvb_deferred: Option<Instant<Monotonic>>,
     /// M5: the TA mesh rendering buffer, allocated in the bound VM's window at the graph's first
@@ -4726,6 +4728,9 @@ impl SksmRenderGraph {
         for ext in self.tvb_growth.iter() {
             vm.unmap_internal_ranges(&[(ext.gva, ext.bytes)]);
         }
+        if let Some(ext) = self.m5_tvb.take() {
+            ext.discard(vm);
+        }
         self.tvb_growth.clear();
         self.tvb_grown = 0;
         if let Some(pool) = self.plan_pool.take() {
@@ -4811,6 +4816,96 @@ impl SksmRenderGraph {
         }
         let storage = self.mesh_storage.as_ref().ok_or(ENOMEM)?;
         Ok((storage.gva & 0xffff_ffff_ffff) | (crate::target::MESH_STORAGE_CHUNKS << 48))
+    }
+
+    const M5_PB_PEAK_PAGES: usize = 0x340;
+    const M5_PB_RESET: usize = 0x360;
+
+    fn m5_pb_word(&self, off: usize) -> u32 {
+        // SAFETY: aligned words of the 0xc000-byte M5 PB allocation, kept by this graph.
+        unsafe {
+            u32::from_le(core::ptr::read_volatile(
+                self.pb_graph.cpu.add(off).cast::<u32>(),
+            ))
+        }
+    }
+
+    fn m5_inventory(&self) -> [u32; 4] {
+        [0x300, 0x304, 0x308, Self::M5_PB_RESET].map(|o| self.m5_pb_word(o))
+    }
+
+    /// Queue lock, no stamps pending and both item rings drained, or after
+    /// release acknowledgment. No engine can take a block during this update.
+    fn install_idle_heap(&self, extra: Option<u64>, read: usize) {
+        let base = self.pb_graph.cpu;
+        // SAFETY: the first 0x8000 bytes are private to this drained pair.
+        // The client-visible 0x4000-byte page list follows, 77 * 16 words at most.
+        let header = unsafe { core::slice::from_raw_parts_mut(base, 0x8000) };
+        let (total, pages) = cmd::m5_idle_heap(
+            header,
+            self.tvb_gva,
+            extra,
+            self.tvb_stride,
+            read,
+            |i, p| {
+                // SAFETY: aligned page-list word within the bounds above.
+                unsafe {
+                    core::ptr::write_volatile(base.add(0x8000 + i * 4).cast::<u32>(), p.to_le())
+                }
+            },
+        );
+        self.pb_graph.clean_range(0, 0xc0);
+        self.pb_graph.clean_range(0x4000, cmd::M5_PB_CAPACITY * 8);
+        self.pb_graph.clean_range(
+            0x8000,
+            cmd::M5_PB_NORMAL_BLOCKS * cmd::M5_PB_BLOCK_PAGES * 4,
+        );
+        put_u32(header, 0x300, total);
+        self.pb_graph.clean_range(0x300, 64);
+        put_u32(header, 0x304, total);
+        self.pb_graph.clean_range(0x300, 64);
+        self.fw
+            .sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
+    }
+
+    /// One optional extension per binding. Failures leave the initial heap
+    /// usable. No allocation or mapping under the recovery gate.
+    fn promote_idle_heap(
+        &mut self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        vm: &Vm,
+        generation: u64,
+        before: [u32; 4],
+    ) -> Result {
+        const N: usize = cmd::M5_PB_NORMAL_BLOCKS - cmd::M5_TVB_BLOCKS;
+        if !cmd::m5_idle_inventory(before) {
+            return Err(EAGAIN);
+        }
+        let bytes = (N * self.tvb_blk_bytes) as u64;
+        // Leave one eighth of the device budget free for mandatory allocations.
+        if !ddev.registration_data_with(|reg| {
+            let limit = reg.ledger.device_limit();
+            reg.ledger.device_used().saturating_add(bytes) <= limit - limit / 8
+        }) {
+            return Err(ENOMEM);
+        }
+        let ext =
+            GrownObj::new_m5_blocks(ddev, &self.fw, vm, N, self.tvb_blk_bytes, self.tvb_stride)?;
+        let gva = ext.gva;
+        let gate = self.fw.kick_gate(true).ok().flatten();
+        if gate.is_none()
+            || !self.fw.is_healthy()
+            || self.fw.reset_generation() != generation
+            || !self.is_drained()
+            || self.m5_inventory() != before
+        {
+            drop(gate);
+            ext.discard(vm);
+            return Err(EAGAIN);
+        }
+        self.m5_tvb = Some(ext);
+        self.install_idle_heap(Some(gva), before[2] as usize);
+        Ok(())
     }
 
     /// G17P: grow the tiler heap to `required` blocks ahead of a render with mesh shading, as
@@ -5517,6 +5612,7 @@ impl SksmRenderGraph {
                 tvb_blocks,
                 tvb_blk_bytes,
                 tvb_stride,
+                m5_tvb: None,
                 tvb_growth: KVec::new(),
                 tvb_grown: 0,
                 mesh_storage: None,
@@ -5697,6 +5793,12 @@ impl SksmRenderGraph {
     /// Control.reset=1, renew `pb_token` and `fl_gen` so the next VM cleanly rebinds it, forget
     /// the records' item ends and configure it again.
     fn reset_for_pool(&mut self, fw: &Firmware) {
+        if self.is_m5 {
+            if self.m5_tvb.is_some() {
+                self.install_idle_heap(None, 0);
+            }
+            self.tvb_deferred = None;
+        }
         let control_off: usize = if self.is_m5 { 0x300 } else { 0x20000 };
         // SAFETY: `pb_graph` covers `control_off + 0x80`.
         unsafe {
@@ -9410,6 +9512,35 @@ impl Queue {
                                 sr.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
                             }
                             if sr.is_m5 {
+                                /* Amortize the shared counter read across eight submissions.
+                                 * A missed sample only postpones this optional extension. */
+                                if sr.m5_tvb.is_none()
+                                    && sr.submitted != 0
+                                    && sr.submitted % 8 == 0
+                                    && sr.m5_pb_word(SksmRenderGraph::M5_PB_PEAK_PAGES)
+                                        >= (cmd::M5_TVB_BLOCKS * cmd::M5_PB_BLOCK_PAGES) as u32
+                                    && rend_slot.in_flight() == 0
+                                    && sr.is_drained()
+                                    && !sr.tvb_deferred.is_some_and(|t| {
+                                        Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY
+                                    })
+                                {
+                                    if prepare_on_worker(false, ring_prod.is_some()) {
+                                        /* Let plan_blocked advance the ring and hand this render
+                                         * to the worker. An early EAGAIN would retry the same
+                                         * packet without ever scheduling the allocation. */
+                                        blocked = Some((ci, tmp_cons, None, KeepReason::Pool));
+                                        continue 'cmds;
+                                    }
+                                    db.flush();
+                                    let before = sr.m5_inventory();
+                                    if sr
+                                        .promote_idle_heap(ddev, &self.vm, prep_rgen, before)
+                                        .is_err()
+                                    {
+                                        sr.tvb_deferred = Some(Instant::<Monotonic>::now());
+                                    }
+                                }
                                 /* The pool this render's plan needs, before its fence exists; a
                                  * used one replaced once firmware drained the pair. */
                                 let need = self.m5_render_need(cmd)?;
