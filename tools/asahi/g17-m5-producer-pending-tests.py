@@ -255,6 +255,19 @@ def structural(mutation):
         'let pub_key =',
     )
 
+    for name, inputs in [('compute', c_inputs), ('render', r_inputs)]:
+        ordered(
+            f'runtime/backend.rs:{name} ready fences',
+            inputs,
+            'if !unchecked.is_empty() {',
+            'let additional = unchecked.len().checked_mul(2)?;',
+            'publication_waits.reserve(additional, GFP_KERNEL)',
+            'let state = self.shared.state.lock();',
+            'for idx in unchecked {',
+            'submission.ready_fences()',
+            'publication_waits.push_within_capacity(ready)',
+        )
+
     pub_compute = item(runtime_rs, 'fn publish_compute_inputs(')
     pub_compute = mutate(
         pub_compute,

@@ -10,9 +10,8 @@
 //!   ([`object::Objects::clients`]) as driver mappings at their fixed GVAs, and reserve
 //!   [`super::hw::client::CLIENT_APERTURE`], the pass-slot range and the PB page list
 //!   (`vm.install_driver_mappings`): user binds there fail (EINVAL). The aperture holds the
-//!   whole PB range, whose backing chunks are mapped later, before the VM's prefixes are
-//!   published (`Firmware::map_pb`) and, for the VM of the flights, when a chunk is backed
-//!   ([`VmState::map_heap`], [`VmState::map_chunk`]);
+//!   whole PB range. Map the initial posting and reserve here, then install the growth suffix
+//!   during render SUBMIT, before publishing a fence ([`VmState::map_heap`]);
 //! - leave it unbound until a runnable job needs a TTBAT slot. Each published job holds
 //!   its binding through completion; failed published jobs retain theirs until their last
 //!   reference drops (until reboot for jobs retained after a fail-stop).
@@ -107,8 +106,8 @@ struct HeapMapping {
     _mapping: mmu::KernelMapping,
 }
 
-/// The PB heap chunks mapped in a VM, in heap order (chunk `i` at `chunk_gva(i)`). Changed
-/// under the device lock (refill, publication).
+/// The PB heap chunks mapped in a VM, in heap order (chunk `i` at `chunk_gva(i)`). After
+/// registration, changes require the PB preparation lock (render SUBMIT or idle trim).
 #[pin_data]
 struct HeapMappings {
     #[pin]
@@ -150,7 +149,9 @@ impl VmState {
         if i != heap.len() {
             return Err(EINVAL);
         }
-        heap.reserve(1, GFP_KERNEL)?;
+        if i == heap.capacity() {
+            return Err(ENOSPC);
+        }
         let mapping = self.vm.map_at(
             super::pools::chunk_gva(i),
             super::pools::CHUNK_BYTES,
@@ -185,14 +186,8 @@ impl VmState {
         Ok(())
     }
 
-    /// Maps the newly backed chunk `i` into this VM (the VM of a flight, at a refill).
-    pub(crate) fn map_chunk(&self, i: usize, gem: ARef<gem::Object>) -> Result {
-        let mut heap = self.heap.list.lock();
-        if i < heap.len() {
-            // Already mapped (a flight of the same VM came first).
-            return Ok(());
-        }
-        self.map_one(&mut heap, i, gem)
+    pub(crate) fn initial_heap(&self) -> &[ARef<gem::Object>] {
+        &self.registry.initial_heap
     }
 
     /// Unmaps the heap chunks from index `keep` on.
@@ -204,14 +199,21 @@ impl VmState {
 /// The VMs whose client handle is open.
 #[pin_data]
 pub(crate) struct Registry {
+    /// The graph's immutable mappings, collected before the device lock is shared.
+    aliases: KVec<ClientAlias>,
+    initial_heap: KVec<ARef<gem::Object>>,
     #[pin]
     vms: Mutex<KVec<Arc<VmState>>>,
 }
 
 impl Registry {
-    pub(crate) fn new() -> Result<Arc<Self>> {
+    pub(crate) fn new(objects: &object::Objects, pools: &super::pools::Pools) -> Result<Arc<Self>> {
+        let aliases = ClientAlias::collect(objects)?;
+        let initial_heap = pools.initial_chunks()?;
         Arc::pin_init(
             pin_init!(Self {
+                aliases,
+                initial_heap,
                 vms <- new_mutex!(KVec::new(), "g15::Registry::vms"),
             }),
             GFP_KERNEL,
@@ -222,31 +224,31 @@ impl Registry {
     /// ([`closed`]), on queue destruction and before a new VM is created: a closed VM's page
     /// tables and bound objects go as soon as its last queue or job is gone.
     fn prune(&self) {
-        let mut closed = KVec::new();
-        {
+        // Fail-stop needs this lock. Remove one reference at a time without
+        // allocating, and let any VM teardown take reservation locks outside it.
+        let mut index = 0;
+        loop {
             let mut vms = self.vms.lock();
-            let mut index = 0;
-            while index < vms.len() {
-                if vms[index].vm.is_closed() && closed.push(vms[index].clone(), GFP_KERNEL).is_ok()
-                {
-                    // Cannot fail: `index` is in range.
-                    let _ = vms.remove(index);
-                } else {
-                    index += 1;
-                }
+            while index < vms.len() && !vms[index].vm.is_closed() {
+                index += 1;
             }
+            if index >= vms.len() {
+                return;
+            }
+            // Registry order is immaterial. Recheck this slot after the swap.
+            let closed = vms.swap_remove(index);
+            drop(vms);
+            drop(closed);
         }
-        // VM teardown may take GPUVM and reservation locks: not under the registry lock.
-        drop(closed);
     }
 
     /// The driver mappings and reserved ranges of a new VM.
     fn driver_mappings(
+        &self,
         vm: &mmu::Vm,
-        aliases: KVec<ClientAlias>,
     ) -> Result<(KVec<mmu::KernelMapping>, KVec<Range<u64>>)> {
-        let mut maps = KVec::with_capacity(aliases.len(), GFP_KERNEL)?;
-        for alias in aliases.iter() {
+        let mut maps = KVec::with_capacity(self.aliases.len(), GFP_KERNEL)?;
+        for alias in self.aliases.iter() {
             let prot = mmu::Prot::from_pte(alias.leaf);
             maps.push((alias.gva, alias.size, &*alias.gem, prot), GFP_KERNEL)?;
         }
@@ -274,9 +276,11 @@ impl Registry {
     /// that takes VM locks: not under the registry lock.
     pub(crate) fn open(&self) -> Result<KVec<Arc<VmState>>> {
         let vms = self.vms.lock();
-        let mut out = KVec::with_capacity(vms.len(), GFP_KERNEL)?;
+        // Fail-stop needs the registry lock. A missed VM discards stale
+        // aliases under the preparation lock at the next render SUBMIT.
+        let mut out = KVec::with_capacity(vms.len(), GFP_NOWAIT)?;
         for state in vms.iter() {
-            out.push(state.clone(), GFP_KERNEL)?;
+            out.push_within_capacity(state.clone())?;
         }
         Ok(out)
     }
@@ -307,25 +311,16 @@ pub(crate) fn new_vm(gpu: &Gpu, kernel_range: Range<u64>) -> Result<mmu::Vm> {
     if gpu.shared.crashed.load(Ordering::Acquire) {
         return Err(EIO);
     }
-    // Snapshot the registry and the client aliases; map them without the device lock.
-    let (registry, aliases) = {
-        let state = gpu.shared.state.lock();
-        let firmware = state.as_ref().ok_or(ENODEV)?;
-        (
-            firmware.vms.clone(),
-            ClientAlias::collect(&firmware.objects)?,
-        )
-    };
+    let registry = gpu.shared.state.lock().as_ref().ok_or(ENODEV)?.vms.clone();
     registry.prune();
     let id = gpu.ids.vm.next();
     let vm = gpu.uat.new_vm(id, kernel_range)?.with_tracked_status()?;
     let status = vm.status().ok_or(EINVAL)?.clone();
-    let (mappings, reserved) = Registry::driver_mappings(&vm, aliases)?;
-    vm.install_driver_mappings(mappings, reserved)?;
-    // No PB chunk yet: they are mapped before the VM's first prefix (`Firmware::map_pb`).
+    let (mappings, reserved) = registry.driver_mappings(&vm)?;
+    let list = KVec::with_capacity(super::pools::MAX_CHUNKS as usize, GFP_KERNEL)?;
     let heap = Arc::pin_init(
         pin_init!(HeapMappings {
-            list <- new_mutex!(KVec::new(), "g15::HeapMappings::list"),
+            list <- new_mutex!(list, "g15::HeapMappings::list"),
         }),
         GFP_KERNEL,
     )?;
@@ -341,7 +336,13 @@ pub(crate) fn new_vm(gpu: &Gpu, kernel_range: Range<u64>) -> Result<mmu::Vm> {
         },
         GFP_KERNEL,
     )?;
-    registry.vms.lock().push(state, GFP_KERNEL)?;
+    // Without growth the first publication now only checks object identities.
+    // Both the mapping work and any rollback run before the VM can accept jobs.
+    state.map_heap(registry.initial_heap.iter().cloned())?;
+    vm.install_driver_mappings(mappings, reserved)?;
+    // Fail-stop takes this lock. Keep a reference across the insertion so that a
+    // failed push cannot tear down the VM while the registry is locked.
+    registry.vms.lock().push(state.clone(), GFP_NOWAIT)?;
     mod_pr_debug!("G15: VM {} created\n", id);
     Ok(vm)
 }

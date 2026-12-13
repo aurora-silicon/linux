@@ -8,7 +8,8 @@ graph's objects: `compute::Kit`; the pool pages and descriptor ring) are
 allocated without one, and binding them to the QID only stores:
 
 - `ComputePool::bind`, `kick::Queue::compute`, `Graph::new` and
-  `Queue::new_channel` allocate no device memory;
+  `Queue::new_channel` allocate no device memory. SUBMIT also provisions the
+  host queue, both FIFOs, the failure list, wait addresses and the reader count in the kit;
 - `Kit::new` allocates the kit through an Allocator.
 
 A compute SUBMIT allocates them (`Backend::provision_compute`): the pool pages
@@ -25,16 +26,19 @@ owner's spares, and what a queue gives back returns to its owner:
   pool pass free spares; another open owner's backing is never bound;
 - compiled: the production `keep_backing`, `Reserve::give_back`, `Vacated`'s drop,
   `stock` and `trim_reserves` with the production spare bookkeeping keep a claimed
-  owner's backing, return it only once its client views are gone, free an idle or
+  owner's backing with its client views, and free an idle or
   unknown owner's and pages whose tables cannot be reset, and free every spare
   exactly once.
+- compiled: the production compute backing keeps the same VM across reset. Parking
+  separates a descriptor's unmap from its late firmware stamp. Only the second
+  of these releases returns its lower address and pooled backing.
 - compiled: the production retire_for_cold_boot() (the firmware reboot after a hibernation
   restore) keeps the SUBMIT-prepared shared aperture, scheduler and owner reserves, and
   install_compute_shared() installs the aperture afterwards.
 
---mutation allocating-bind / allocating-graph / publication-allocates /
+--mutation allocating-bind / allocating-graph / publication-allocates / late-queue-storage / late-wait-storage /
 claim-after-provision / provision-in-enqueue / m5-reset-allocates / reset-fail-silent / closed-provision-ok / cold-boot-drops-prepared / free-returned / bind-other-owner / kit-needs-qid /
-keep-idle / return-before-unmap / submit-no-reclaim / reclaim-unbounded inject a fault and
+keep-idle / return-before-unmap / late-client-map / foreign-client-views / release-before-unmap / submit-no-reclaim / reclaim-unbounded inject a fault and
 must be caught.
 """
 import os
@@ -84,6 +88,15 @@ def sources(mutation):
             '        let Some((pages, ring)) = firmware.queues.take_set(self.owner, required) else {',
             '        let pages = super::freelist::Pages::for_compute(&alloc, required, None)?;\n'
             '        let Some((pages, ring)) = firmware.queues.take_set(self.owner, required) else {', 1)
+    elif mutation == 'late-queue-storage':
+        files['queue/compute.rs'] = files['queue/compute.rs'].replace(
+            '        ComputePool::prepare(&mut kit.pool, id.qid(), pages)?;',
+            '        let boxed = KBox::<Self>::new_uninit(GFP_KERNEL)?;\n'
+            '        ComputePool::prepare(&mut kit.pool, id.qid(), pages)?;', 1)
+    elif mutation == 'late-wait-storage':
+        files['queue/compute.rs'] = files['queue/compute.rs'].replace(
+            '            self.wait_vas.clear();',
+            '            self.wait_vas = KVec::with_capacity(native.len(), GFP_KERNEL)?;', 1)
     elif mutation == 'claim-after-provision':
         files['queue/mod.rs'] = files['queue/mod.rs'].replace(
             '                    entry.claim = Some(super::context::ComputeClaim::new(&self.context));\n'
@@ -128,7 +141,19 @@ def sources(mutation):
             '!Self::holds_queue(&self.compute, owner);', '!Self::holds_queue(&self.compute, owner) && self.compute_qid_fits();', 1)
     elif mutation == 'return-before-unmap':
         files['queue/compute.rs'] = files['queue/compute.rs'].replace(
-            '        self.drop_aliases();\n        reserve.give_back(', '        reserve.give_back(', 1)
+            '        self.view.retained = Some(shared.clone());', '', 1)
+    elif mutation == 'late-client-map':
+        files['runtime.rs'] = files['runtime.rs'].replace(
+            '                if !pages.as_ref().ok_or(EIO)?.belongs_to(self.context.vm()) {',
+            '                let alias = pages.as_mut().ok_or(EIO)?.map_client(self.context.vm())?;\n'
+            '                if !pages.as_ref().ok_or(EIO)?.belongs_to(self.context.vm()) {', 1)
+    elif mutation == 'foreign-client-views':
+        files['freelist.rs'] = files['freelist.rs'].replace(
+            'Arc::ptr_eq(&self.0.client_vm, status)', 'true', 1)
+    elif mutation == 'release-before-unmap':
+        files['freelist.rs'] = files['freelist.rs'].replace(
+            '    _alias: mmu::KernelMapping,\n    client_vm: Arc<super::status::VmStatus>,\n    pages: Pages,',
+            '    pages: Pages,\n    client_vm: Arc<super::status::VmStatus>,\n    _alias: mmu::KernelMapping,', 1)
     elif mutation == 'submit-no-reclaim':
         files['runtime.rs'] = files['runtime.rs'].replace(
             'self.wait_channels(observed, &admission, true, min_span)', 'Err::<(), _>(EBUSY)', 1)
@@ -186,11 +211,42 @@ def structure(files):
     backend = files['runtime/backend.rs']
     provision = item(runtime, '    fn try_provision_backing(')
     channel = item(files['queue/compute.rs'], 'pub(crate) fn new_channel(')
+    publish = code(item(files['queue/compute.rs'], 'fn publish_with_native_waits('))
     fresh = item(runtime, '    fn install_fresh(')
     checks = {
         'failed channel construction returns the kit, pages and ring to their owner':
-            ordered(channel, 'KBox::<Self>::new_uninit', 'Graph::map_binding(', 'install_row(', 'backing.take()')
+            ordered(channel, 'Arc::ptr_eq(&kit.binding.context, &context)', '!pages.belongs_to(context.vm())',
+                    '!ring.belongs_to(context.vm())', 'install_row(', 'backing.take()', 'boxed.write(Self {')
             and '?' not in channel.split('backing.take()', 1)[1],
+        'fresh publication and growth use only prepared client views':
+            ordered(item(files['queue/compute.rs'], 'impl Kit {'), 'Graph::map_binding(', 'kick.map_client(')
+            and 'ComputePages::prepare(pages, vm)' in item(files['freelist.rs'], 'pub(crate) fn for_compute(')
+            and 'storage.object.map_alias(' in item(files['queue/compute.rs'], 'impl DescriptorRing {')
+            and not re.search(r'map_client\(|map_alias\(|alias_in\(|map_binding\(',
+                              code(channel + item(runtime, '    fn grow_compute('))),
+        'retained queue checks both views before its old binding goes':
+            ordered(item(files['queue/compute.rs'], 'fn bind_owner_channel('),
+                    '!self.pool.serves(context.vm())', 'ring.belongs_to(context.vm())',
+                    'drop(self.binding.take())', 'self.graph.clear_client_state()', 'self.kick.map_client('),
+        'SUBMIT prepares host queue storage before channel construction':
+            ordered(item(files['queue/compute.rs'], 'impl Kit {'), 'KBox::<Queue>::new_uninit(',
+                    'active: Fifo::new()', 'replays: Fifo::new()', 'pending_failed: KVec::with_capacity(',
+                    'source_readers: Arc::new(')
+            and not re.search(r'GFP_KERNEL|Fifo::new\(|new_uninit\(', code(channel)),
+        'native waits reuse bounded queue storage even after a failed publication':
+            'wait_vas: KVec::with_capacity(if m5 { 0 } else { kick::COMPUTE_CHANNELS }' in
+            code(item(files['queue/compute.rs'], 'impl Kit {'))
+            and ordered(publish, 'if *sampler_count != 0 || !native.is_empty()',
+                        'if native.len() > crate::g17::kick::COMPUTE_CHANNELS',
+                        'self.wait_vas.clear()', 'self.wait_vas.push_within_capacity(address)',
+                        'for &wait in &self.wait_vas')
+            and 'GFP_KERNEL' not in publish,
+        'compute admission and pool growth reuse the caller batch':
+            all('DeferredBatch::publication(' not in code(item(runtime, signature))
+                for signature in ('    fn compute_packet(', '    fn ensure_compute(', '    fn build_compute(', '    fn grow_compute(')),
+        'collector overflow and replay reservation cannot enter direct reclaim':
+            all('GFP_KERNEL' not in code(item(runtime, signature))
+                for signature in ('    fn acquire_cold(', '    fn reserve_replays(')),
         'a failed build restores the reservation':
             ordered(fresh, 'Queue::new_channel(', 'cancel_compute(reservation)', 'put_back(self.owner, Some(pages), Some(ring), Some(kit))'),
         'M5 pool population uses the DRM opener':
@@ -205,8 +261,8 @@ def structure(files):
         'SUBMIT charges pages and ring to the client, the kit is device memory': ordered(
             provision, 'let charged = super::object::Allocator { dev: &dev, uat: &uat, client };',
             'let device = super::object::Allocator { dev: &dev, uat: &uat, client: None };',
-            'super::freelist::Pages::for_compute(&charged, required, client)',
-            'compute::DescriptorRing::new(&charged, &objects)',
+            'super::freelist::Pages::for_compute(&charged, required, vm)',
+            'compute::DescriptorRing::new(&charged, &objects, vm)',
             'crate::memacct::device_memory(|| compute::Kit::new(', 'firmware.queues.stock('),
         'every compute command is provisioned before the first command is queued': ordered(
             item(files['queue/mod.rs'], '    fn submit('), 'for entry in pending.iter_mut() {',
@@ -228,7 +284,7 @@ def structure(files):
         'the pool pass frees idle owners\' spares': 'self.queues.trim_reserves(deferred);' in item(runtime, 'pub(in crate::g17) fn service_compute_pools('),
         'growth keeps the smaller pages': 'firmware.queues.keep_returned(&mut old);' in item(runtime, '    fn grow_compute('),
         'a never-published queue gives its backing back': ordered(item(runtime, '    fn finish_uninstalled_compute('),
-            'queue.take_backing()', 'drop(queue);', 'backing.drop_aliases();', 'cancel_compute(reservation)?;',
+            'queue.take_backing()', 'drop(queue);', 'cancel_compute(reservation)?;',
             'firmware.queues.keep_returned(&mut backing);', 'drop(state);', 'drop(backing);'),
         'close frees the spares off the device mutex': ordered(item(backend, '    fn release_queue('),
             'firmware.queues.close_reserve(self.owner);', 'drop(state);', 'drop(reserve);'),
@@ -267,10 +323,10 @@ def compiled(files):
                                                         '    pub(super) fn stock(',
                                                         '    fn trim_reserves('])
     keep = item(runtime, 'fn keep_backing(')
-    replace = lambda text: (text.replace('pub(super) ', '').replace('super::freelist::Pages', 'Pages')
+    replace = lambda text: (text.replace('pub(super) ', '').replace('super::freelist::ComputePages', 'Pages')
                             .replace('compute::reserve::Spares', 'Spares').replace('compute::DescriptorRing', 'Ring')
                             .replace('compute::Kit', 'Kit').replace('compute::Vacated', 'Vacated')
-                            .replace('compute::reserve::Reserve', 'Reserve').replace('crate::g17::freelist::Pages', 'Pages')
+                            .replace('compute::reserve::Reserve', 'Reserve').replace('crate::g17::freelist::ComputePages', 'Pages')
                             .replace('super::DescriptorRing', 'Ring').replace('super::Kit', 'Kit')
                             .replace('crate::g17::pairs::COMPUTE_CHANNELS_MAX', '3').replace('kernel::warn_on!', 'warn_on!')
                             .replace('self.reserves.push_within_capacity(new)', 'push_within(&mut self.reserves, new)'))
@@ -283,7 +339,6 @@ type Result<T = ()> = std::result::Result<T, i32>;
 #[derive(Clone, Copy)] enum ComputeCapacity { Blocks(usize) }
 static MADE: AtomicUsize = AtomicUsize::new(0);
 static FREED: AtomicUsize = AtomicUsize::new(0);
-static ALIASES: AtomicUsize = AtomicUsize::new(0);
 static RESET_FAILS: AtomicBool = AtomicBool::new(false);
 static NOTIFIED: AtomicUsize = AtomicUsize::new(0);
 static WARNED: AtomicUsize = AtomicUsize::new(0);
@@ -292,15 +347,10 @@ struct Pages(usize, bool);
 impl Pages {
     fn new(blocks: usize) -> Self { MADE.fetch_add(1, Ordering::SeqCst); Self(blocks, false) }
     fn reset(&mut self) -> Result {
-        assert_eq!(ALIASES.load(Ordering::SeqCst), 0, "returned backing must lose its client views before reuse");
         if RESET_FAILS.load(Ordering::SeqCst) { return Err(-12); }
         self.1 = true; Ok(())
     }
 }
-/// A client view of returned backing.
-struct Alias;
-impl Alias { fn new() -> Self { ALIASES.fetch_add(1, Ordering::SeqCst); Self } }
-impl Drop for Alias { fn drop(&mut self) { ALIASES.fetch_sub(1, Ordering::SeqCst); } }
 struct Mutex<T>(std::sync::Mutex<T>);
 impl<T> Mutex<T> { fn lock(&self) -> MutexGuard<'_, T> { self.0.lock().unwrap() } }
 struct Availability;
@@ -329,15 +379,14 @@ impl Capacity for Pages {
 struct Context(AtomicU32);
 impl Context { fn compute_claimed(&self) -> bool { self.0.load(Ordering::SeqCst) != 0 } }
 /// What a queue gives back.
-struct Vacated { _alias: Option<Alias>, pages: Option<Pages>, ring: Option<Ring>, kit: Option<Kit>,
+struct Vacated { pages: Option<Pages>, ring: Option<Ring>, kit: Option<Kit>,
     owner: Option<u64>, returns: Option<Arc<Reserve>> }
 impl Vacated {
     fn spares(pages: Option<Pages>, ring: Option<Ring>, kit: Option<Kit>) -> Self {
-        Self { _alias: None, pages, ring, kit, owner: None, returns: None }
+        Self { pages, ring, kit, owner: None, returns: None }
     }
     fn returns_to(&self) -> Option<u64> { self.owner }
     fn return_to(&mut self, reserve: Arc<Reserve>) { self.returns = Some(reserve); }
-    fn drop_aliases(&mut self) { drop(self._alias.take()); }
 }
 struct DeferredBatch { vacated: Vec<Vacated>, room: usize }
 impl DeferredBatch {
@@ -356,7 +405,7 @@ struct Registry { reserves: KVec<KBox<OwnerReserve>>, compute: KVec<Option<Compu
 ''' + replace(owner) + '\n' + replace(keep) + '\n' + vacated_drop + '\nimpl Registry {\n' + replace(methods) + r'''
 }
 fn back(owner: u64, blocks: usize) -> Vacated {
-    Vacated { _alias: Some(Alias::new()), pages: Some(Pages::new(blocks)), ring: Some(Ring::new()), kit: None,
+    Vacated { pages: Some(Pages::new(blocks)), ring: Some(Ring::new()), kit: None,
         owner: Some(owner), returns: None }
 }
 fn main() {
@@ -372,12 +421,12 @@ fn main() {
     drop(unused);
     assert_eq!(FREED.load(Ordering::SeqCst), 0, "stocking frees nothing");
     // A queue gives owner 1's backing back while it has commands: kept, reset, cleared, and
-    // only once it is dropped, off the device mutex, after its client view.
+    // only once it is dropped, off the device mutex.
     let mut returned = back(1, 30);
     keep_backing(&registry.reserves, &mut returned);
     assert!(returned.returns.is_some(), "a claimed owner's backing must be kept");
     assert!(!registry.owner_reserve(1).unwrap().spares.lock().fits(ComputeCapacity::Blocks(30)),
-        "backing must not return while its client view is mapped");
+        "backing must not return before off-lock reset");
     let notified = NOTIFIED.load(Ordering::SeqCst);
     drop(returned);
     assert_eq!(FREED.load(Ordering::SeqCst), 0);
@@ -444,7 +493,7 @@ fn main() {
     drop(registry.reserves.swap_remove(index));
     drop(registry);
     assert_eq!(MADE.load(Ordering::SeqCst), FREED.load(Ordering::SeqCst), "every spare is freed exactly once");
-    println!("PASS compute reserve: SUBMIT stocks, a claimed owner keeps what its queues give back (reset, after its client views, with a wake), an idle or unknown owner's backing, unresettable pages and idle spares are freed, and close frees the rest, each once");
+    println!("PASS compute reserve: SUBMIT stocks, a claimed owner keeps what its queues give back (reset, with a wake), an idle or unknown owner's backing, unresettable pages and idle spares are freed, and close frees the rest, each once");
 }
 '''
     with tempfile.TemporaryDirectory(prefix='g17-compute-reserve-') as tmp:
@@ -709,8 +758,145 @@ fn main() {
     return []
 
 
+def client_views(files):
+    "Run the actual backing ownership transitions with controllable cleanup order."
+    free = files['freelist.rs']
+    queue = files['queue/compute.rs']
+    pages = free[free.index('pub(crate) struct ComputePages('):
+                 free.index('impl core::ops::Deref for ComputePages')]
+    pages = pages.replace('super::status::VmStatus', 'VmStatus').replace('crate::cleanup::Deferred', 'Cleanup')
+    ring = queue[queue.index('struct DescriptorStorage {'):queue.index('/// Firmware-shared storage of one compute QID')]
+    ring = ring.replace('UniqueArc::new(DescriptorStorage { low, object }, GFP_KERNEL)?',
+                        'Box::new(DescriptorStorage { low, object })')
+    source = r'''
+#![allow(dead_code)]
+use std::{cell::RefCell, ops::{Deref, DerefMut}, sync::{Arc, atomic::{fence, Ordering}}};
+type UniqueArc<T> = Box<T>;
+type Result<T = ()> = std::result::Result<T, i32>;
+const EFAULT: i32 = -14;
+
+// A cleanup item can finish before or after a stamp is witnessed.
+thread_local! {
+    static TASKS: RefCell<Vec<Box<dyn FnOnce()>>> = RefCell::new(Vec::new());
+    static EVENTS: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+}
+fn record(event: &'static str) { EVENTS.with(|events| events.borrow_mut().push(event)); }
+fn expect(events: &[&str]) { EVENTS.with(|out| assert_eq!(out.take(), events)); }
+fn cleanup(index: usize) { TASKS.with(|tasks| tasks.borrow_mut().remove(index))(); }
+struct Cleanup<T: 'static>(Option<T>);
+impl<T> Cleanup<T> { fn new(value: T) -> Result<Self> { Ok(Self(Some(value))) } }
+impl<T> Deref for Cleanup<T> {
+    type Target = T;
+    fn deref(&self) -> &T { self.0.as_ref().unwrap() }
+}
+impl<T> DerefMut for Cleanup<T> { fn deref_mut(&mut self) -> &mut T { self.0.as_mut().unwrap() } }
+impl<T> Drop for Cleanup<T> {
+    fn drop(&mut self) {
+        let value = self.0.take();
+        TASKS.with(|tasks| tasks.borrow_mut().push(Box::new(move || drop(value))));
+    }
+}
+
+struct VmStatus;
+mod mmu {
+    use super::*;
+    pub struct Vm(pub Arc<VmStatus>);
+    impl Vm {
+        pub fn status(&self) -> Option<&Arc<VmStatus>> { Some(&self.0) }
+        pub fn is_m5(&self) -> bool { true }
+        pub fn kernel_lower_vm(&self) -> &Self { self }
+        pub fn kernel_lower_dynamic_range(&self) {}
+    }
+    pub struct KernelMapping(pub &'static str);
+    impl KernelMapping { pub fn iova(&self) -> u64 { 42 } }
+    impl Drop for KernelMapping { fn drop(&mut self) { record(self.0); } }
+    pub const PROT_GPU_SHARED_RO: usize = 1;
+    pub const PROT_GPU_SHARED_RW: usize = 2;
+    pub const PROT_FW_SHARED_RW: usize = 3;
+    pub const UAT_PGSZ: usize = 16;
+}
+struct Pages;
+impl Pages {
+    fn map_client(&mut self, _: &mmu::Vm) -> Result<mmu::KernelMapping> {
+        record("map pages"); Ok(mmu::KernelMapping("unmap pages"))
+    }
+    fn reset(&mut self) -> Result { record("reset"); Ok(()) }
+}
+impl Drop for Pages { fn drop(&mut self) { record("free pages"); } }
+struct Allocator<'a> { uat: &'a mmu::Vm }
+const DESCRIPTORS: usize = 32;
+const COMPUTE_DESCRIPTOR_SIZE: usize = 16;
+enum CpuMap { WriteCombined }
+enum Family { Descriptor }
+struct PooledObject([u8; 32]);
+impl PooledObject {
+    fn bytes_mut(&mut self) -> &mut [u8] { &mut self.0 }
+    fn alias_in_highest(&self, _: &mmu::Vm, _: (), _: u64, _: usize) -> Result<mmu::KernelMapping> {
+        Ok(mmu::KernelMapping("free low"))
+    }
+    fn map_alias(&self, _: &mmu::Vm, address: u64, prot: usize) -> Result<mmu::KernelMapping> {
+        assert_eq!((address, prot), (42, mmu::PROT_GPU_SHARED_RO));
+        record("map ring"); Ok(mmu::KernelMapping("unmap ring"))
+    }
+}
+impl Drop for PooledObject { fn drop(&mut self) { record("return ring"); } }
+struct Pool;
+impl Pool {
+    fn allocate(&self, _: &Allocator, _: Family, _: usize, _: usize, _: usize, _: CpuMap) -> Result<PooledObject> {
+        Ok(PooledObject([7; 32]))
+    }
+}
+''' + pages + ring + r'''
+fn main() {
+    let vm = mmu::Vm(Arc::new(VmStatus));
+    let other = mmu::Vm(Arc::new(VmStatus));
+    let mut pages = ComputePages::prepare(Pages, &vm).unwrap();
+    assert!(pages.belongs_to(&vm) && !pages.belongs_to(&other));
+    pages.reset().unwrap();
+    assert!(pages.belongs_to(&vm));
+    drop(pages);
+    expect(&["map pages", "reset"]);
+    cleanup(0);
+    expect(&["unmap pages", "free pages"]);
+    for stamp_first in [false, true] {
+        let mut ring = DescriptorRing::new(&Allocator { uat: &vm }, &Arc::new(Pool), &vm).unwrap();
+        assert!(ring.belongs_to(&vm) && !ring.belongs_to(&other));
+        ring.clear();
+        assert_eq!(ring.storage().object.0, [0; 32]);
+        let parked = ring.park();
+        expect(&["map ring"]);
+        if stamp_first {
+            drop(parked);
+            cleanup(1);
+            expect(&[]);
+            cleanup(0);
+            expect(&["unmap ring", "free low", "return ring"]);
+        } else {
+            cleanup(0);
+            expect(&["unmap ring"]);
+            drop(parked);
+            cleanup(0);
+            expect(&["free low", "return ring"]);
+        }
+    }
+    TASKS.with(|tasks| assert!(tasks.borrow().is_empty()));
+    println!("PASS compute client views: owner-only page and ring reuse, unmap before address reuse, parked stamp before and after cleanup");
+}
+'''
+    with tempfile.TemporaryDirectory(prefix='g17-compute-views-') as tmp:
+        path = Path(tmp) / 'views.rs'
+        path.write_text(source)
+        subprocess.run([os.environ.get('RUSTC', 'rustc'), '--edition=2021', str(path),
+                        '-o', str(path.with_suffix(''))], check=True)
+        run = subprocess.run([str(path.with_suffix(''))], capture_output=True, text=True, timeout=30)
+        if run.returncode != 0:
+            return [f'FAIL line 0: compute client views: {run.stderr.strip()}']
+        print(run.stdout.strip())
+    return []
+
+
 def check(files):
-    failures = structure(files) + compiled(files) + provision_loop(files) + provision_pass(files) + cold_boot(files)
+    failures = structure(files) + compiled(files) + client_views(files) + provision_loop(files) + provision_pass(files) + cold_boot(files)
     for name, signature, why in BINDS:
         text = files[name]
         if signature not in text:
@@ -728,9 +914,10 @@ def check(files):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--mutation', choices=['allocating-bind', 'allocating-graph', 'publication-allocates',
+    parser.add_argument('--mutation', choices=['allocating-bind', 'allocating-graph', 'publication-allocates', 'late-queue-storage', 'late-wait-storage',
                                                'claim-after-provision', 'provision-in-enqueue', 'm5-reset-allocates', 'reset-fail-silent', 'closed-provision-ok', 'cold-boot-drops-prepared', 'free-returned', 'bind-other-owner',
                                                'kit-needs-qid', 'keep-idle', 'return-before-unmap',
+                                               'late-client-map', 'foreign-client-views', 'release-before-unmap',
                                                'submit-no-reclaim', 'reclaim-unbounded', 'kit-kept-bound',
                                                'kit-dropped-for-sibling', 'kit-freed-without-queue'])
     args = parser.parse_args()

@@ -45,12 +45,20 @@ impl FenceOps for CompletionFence {
 }
 
 /// Give independently retired work a timeline that fence merging cannot subsume.
-pub(crate) fn independent(contexts: &FenceContexts) -> Result<UserFence<CompletionFence>> {
-    let fence = contexts.new_fence(0, CompletionFence)?;
+fn distinct_context(fence: UniqueFence<CompletionFence>) -> UserFence<CompletionFence> {
     // SAFETY: The fence is unique and unpublished: there are no waiters, callbacks or
     // shared references. The DMA-fence allocator supplies a globally unique context.
     unsafe { (*fence.raw()).context = bindings::dma_fence_context_alloc(1) };
-    Ok(fence.into())
+    fence.into()
+}
+
+pub(crate) fn independent(contexts: &FenceContexts) -> Result<UserFence<CompletionFence>> {
+    contexts.new_fence(0, CompletionFence).map(distinct_context)
+}
+
+/// A capacity wait can be needed to signal an already visible submission.
+pub(crate) fn independent_nowait(contexts: &FenceContexts) -> Result<UserFence<CompletionFence>> {
+    contexts.new_fence_nowait(0, CompletionFence).map(distinct_context)
 }
 
 /// An immutable failure fence allocated before the queue is exposed to ioctls.
@@ -370,6 +378,13 @@ impl Submission {
         initial_pending_pub: bool,
     ) -> Result<Arc<Self>> {
         let firmware_source = source_members != 0;
+        // Each distinct QID in the snapshot accounts for at least one
+        // member. Reserve before enqueue, and reuse the storage on replay.
+        let published_multi = if source_members > 1 {
+            KVec::with_capacity(usize::from(source_members), GFP_KERNEL_ACCOUNT)?
+        } else {
+            KVec::new()
+        };
         let initial_unretired = source_members;
         let initial_enqueued = source_members <= 1;
         let pending_pub = firmware_source && initial_pending_pub;
@@ -384,7 +399,7 @@ impl Submission {
                         ready: None,
                         ready_compute: None,
                         published: None,
-                        published_multi: KVec::new(),
+                        published_multi,
                         published_multi_epoch: 0,
                         published_multi_count: 0,
                         pending_pubs: KVec::new(),
@@ -491,6 +506,16 @@ impl Submission {
         if !self.pubs_attached.load(Ordering::Acquire) {
             return Err(EBUSY);
         }
+        // The producer also takes state to publish and retire. A consumer's
+        // allocation can wait for that producer in reclaim. Once pubs_attached
+        // is visible the lists can only shrink, so size them under the lock,
+        // reserve without it and recheck the phases before copying anything.
+        let (publications, writers) = {
+            let state = self.state.lock();
+            (state.pending_pubs.len(), state.pending_timestamp_waits.len())
+        };
+        links.reserve(publications, GFP_KERNEL)?;
+        timestamp_waits.reserve(writers, GFP_KERNEL)?;
         let state = self.state.lock();
         if !state.pending_pubs.iter().any(|p| p.pending_without_probe()) {
             drop(state);
@@ -498,8 +523,6 @@ impl Submission {
             // instead of returning a successful conversion without a link.
             return if self.has_pending_publication() { Err(EBUSY) } else { Ok(false) };
         }
-        links.reserve(state.pending_pubs.len(), GFP_KERNEL)?;
-        timestamp_waits.reserve(state.pending_timestamp_waits.len(), GFP_KERNEL)?;
         for publication in state.pending_pubs.iter().filter(|p| p.pending_without_probe()) {
             if !links.iter().any(|known| Arc::ptr_eq(known, publication)) {
                 links.push_within_capacity(publication.clone()).map_err(|_| ENOMEM)?;
@@ -643,7 +666,7 @@ impl Submission {
             if newer_ts || (!older_ts && source.published > existing.published) {
                 *existing = source;
             }
-        } else if state.published_multi.push(source, GFP_KERNEL).is_err() {
+        } else if state.published_multi.push_within_capacity(source).is_err() {
             self.published_epoch.store(0, Ordering::Release);
             return;
         }
@@ -667,28 +690,19 @@ impl Submission {
     pub(super) fn clear_published(&self) {
         if self.published_epoch.swap(0, Ordering::AcqRel) == 0 {
             if self.is_multi_member() && self.multi_published_any.swap(false, Ordering::AcqRel) {
-                let old_multi = {
-                    let mut state = self.state.lock();
-                    state.published_multi_count = 0;
-                    state.published_multi_epoch = 0;
-                    core::mem::take(&mut state.published_multi)
-                };
-                drop(old_multi);
+                let mut state = self.state.lock();
+                state.published_multi_count = 0;
+                state.published_multi_epoch = 0;
+                state.published_multi.clear();
             }
             return;
         }
         self.multi_published_any.store(false, Ordering::Release);
-        let (old, old_multi) = {
-            let mut state = self.state.lock();
-            state.published_multi_count = 0;
-            state.published_multi_epoch = 0;
-            (
-                state.published.take(),
-                core::mem::take(&mut state.published_multi),
-            )
-        };
-        drop(old);
-        drop(old_multi);
+        let mut state = self.state.lock();
+        state.published_multi_count = 0;
+        state.published_multi_epoch = 0;
+        state.published_multi.clear();
+        state.published = None;
     }
     pub(super) fn published_source(&self, epoch: u64) -> Option<PublishedSource> {
         if self.is_multi_member() || !self.has_published_epoch(epoch) {
@@ -714,15 +728,12 @@ impl Submission {
             let Some(source) = state.published.as_ref().filter(|s| s.epoch == epoch) else {
                 return false;
             };
-            return out.push(source.clone(), GFP_KERNEL).is_ok();
+            return out.push_within_capacity(source.clone()).is_ok();
         }
         if state.published_multi_epoch != epoch
             || state.published_multi_count < self.source_members
             || state.published_multi.is_empty()
         {
-            return false;
-        }
-        if out.reserve(state.published_multi.len(), GFP_KERNEL).is_err() {
             return false;
         }
         for source in state.published_multi.iter() {

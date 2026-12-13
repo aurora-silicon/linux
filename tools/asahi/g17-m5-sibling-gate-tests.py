@@ -171,10 +171,10 @@ def build(mutation=None):
         # binding loans before any routing, and the holds follow the publication.
         'direct sources resolve before routing, holds follow publication': ordered_ok(
             direct, 'let generation = port.generation();',
-            'self.resolve_direct_sources(port, generation, target_qid, m5, sources)?',
+            'sources.borrow_storage().ok()?', 'self.resolve_direct_sources(', 'target_qid, m5, sources, &mut inputs.storage,',
             'let fans_out = self.fans_out(packet, || primary.sustained());',
             'let target_cell = cells[target_idx].as_ref()?;', 'direct_frontier.as_slice()',
-            'if packet.is_published() {', 'sources.set_holds(direct_holds);', 'drop(direct_holds);'),
+            'if packet.is_published() {', 'if cross_qid_mask != 0 {', 'inputs.commit();'),
         'readiness claims the primary for sources': ordered_ok(
             readiness, 'let sources_checked =', 'if bound_count != 0',
             'cells[1..].iter().flatten()', 'queue.claim()', 'self.hold_claim(Some(primary));'),

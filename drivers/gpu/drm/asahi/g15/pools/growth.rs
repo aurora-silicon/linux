@@ -14,11 +14,10 @@
 //!
 //! The heap's VA range covers [`MAX_BLOCKS`] blocks; its RAM comes in chunks of
 //! [`CHUNK_BLOCKS`] blocks from the heap base, which the ledger counts as `backed`. A request is
-//! granted from the backed blocks above `posted`. A chunk is due ([`Ledger::refill_due`])
-//! whenever fewer than [`RESERVE_BLOCKS`] backed blocks remain above the posted count, so that
-//! it can be backed after a reply; a request that finds no backed block waits
-//! ([`Answer::Wait`]) and keeps its counter. A re-initialization ([`Ledger::reinit`]) returns
-//! the posted count to the initial size and keeps the backing; [`Ledger::keep_chunks`] gives the
+//! granted from the backed blocks above `posted`. Render admission backs the entire heap
+//! before the scheduler sees the job. A request without backing waits ([`Answer::Wait`])
+//! and keeps its counter. A re-initialization ([`Ledger::reinit`]) returns the posted
+//! count to the initial size and keeps the backing. [`Ledger::keep_chunks`] gives the
 //! chunks that the initial posting and the reserve need.
 //!
 //! Core-only (no `kernel` imports): this file is compiled by the host test harness as well.
@@ -55,8 +54,7 @@ pub(crate) const MAX_REFUSALS: u32 = 2;
 /// Blocks of each PB backing chunk (16 MiB).
 pub(crate) const CHUNK_BLOCKS: u32 = 128;
 
-/// Backed blocks kept above the posted count: at 1-2 ms per request of ten blocks, 13 requests
-/// of lead for the allocation of the next chunk.
+/// Extra blocks retained with the initial posting across idle trim.
 pub(crate) const RESERVE_BLOCKS: u32 = CHUNK_BLOCKS;
 
 /// Chunks of the whole heap.
@@ -138,6 +136,7 @@ impl Ledger {
 
     /// Whether another chunk is due: fewer than the reserve above the posted count and the heap
     /// not yet backed whole.
+    #[cfg(test)]
     pub(crate) const fn refill_due(&self) -> bool {
         self.backed < MAX_BLOCKS && self.spare() < RESERVE_BLOCKS
     }

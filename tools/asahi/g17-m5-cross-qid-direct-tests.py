@@ -18,7 +18,11 @@ Tests both the real C `collect_leaf()` extracted from
    - Safely falls back (`None`, zero leaked `Hold`s) on unpublished source,
      epoch/generation mismatch, active recovery, cancelled/quarantined
      source, and failed source fence; skips already-retired sources.
-3. Structural verification of `runtime/backend.rs`, `runtime.rs`,
+3. Retry and replay with the production storage lease, including retirement
+   racing publication and a multi-QID producer requiring more than one hold.
+4. The production compute publisher on a replay that fails before or after
+   queue ownership, including a retry with the original published flag set.
+5. Structural verification of `runtime/backend.rs`, `runtime.rs`,
    `queue/compute.rs`, `fence.rs`, `completion.rs`, and `job.rs`.
 """
 import argparse
@@ -388,15 +392,15 @@ def build_rust_harness(mutation=None):
         and ordered_ok(
             compute_direct_fn,
             'let target_qid = cells[0].as_ref()?.qid()?;',
-            'self.resolve_direct_sources(port, generation, target_qid, m5, sources)?',
+            'sources.borrow_storage().ok()?', 'self.resolve_direct_sources(',
+            'target_qid, m5, sources, &mut inputs.storage,',
             'queue.qid() != target_qid',
             'queue.publish(',
             'direct_frontier.as_slice(),',
             'queue.publish_with_native_waits(',
-            'direct_native.as_slice(),',
+            'direct_native,',
             'source.submission.note_firmware_consumer();',
-            'sources.set_holds(direct_holds);',
-            'drop(direct_holds);',
+            'inputs.commit();',
         )
     )
     lockfree_submission_ok = (
@@ -440,24 +444,53 @@ def build_rust_harness(mutation=None):
     host_coalesce = host_coalesce.replace('sources.push(Source { submission }, GFP_KERNEL)?;', 'sources.push(Source { submission });')
     host_coalesce = host_coalesce.replace('source_keys.push(pub_key, GFP_KERNEL)?;', 'source_keys.push(pub_key);')
 
-    host_resolve = resolve_fn
-    host_resolve = host_resolve.replace('super::port::Port', 'Port')
-    host_resolve = host_resolve.replace('super::sync_input::Sources', 'Sources')
-    host_resolve = host_resolve.replace('super::dependency::Frontier', 'Frontier')
-    host_resolve = host_resolve.replace('super::sync_input::NativeWait', 'NativeWait')
-    host_resolve = host_resolve.replace('super::sync_input::Hold', 'Hold')
-    host_resolve = host_resolve.replace('KVec<NativeWait>', 'Vec<NativeWait>')
-    host_resolve = host_resolve.replace('KVec<Hold>', 'Vec<Hold>')
-    host_resolve = host_resolve.replace('KVec::new()', 'Vec::new()')
-    host_resolve = host_resolve.replace('KVec::with_capacity(sources.sources.len(), GFP_KERNEL).ok()?', 'Vec::with_capacity(sources.sources.len())')
-    host_resolve = host_resolve.replace('holds.push(hold, GFP_KERNEL).ok()?;', 'holds.push(hold);')
-    host_resolve = host_resolve.replace('native.push(wait, GFP_KERNEL).ok()?;', 'native.push(wait);')
-    host_resolve = host_resolve.replace('KVec::new()', 'Vec::new()')
+    # Adapt the production storage and resolver. Only preparation can grow
+    # the host Vec. Pushes during resolution are explicitly capacity checked.
+    storage = '\n'.join([
+        '#[derive(Default)]',
+        item(sync_rs, 'pub(super) struct SourceStorage {'),
+        item(sync_rs, 'impl SourceStorage {'),
+        item(sync_rs, 'struct SourceReserve {'),
+        item(sync_rs, "pub(super) struct SourceLease<'a> {"),
+        item(sync_rs, "impl SourceLease<'_> {"),
+        item(sync_rs, "impl Drop for SourceLease<'_> {"),
+        'struct Loans { reserve: Mutex<SourceReserve> }',
+        'impl Loans {',
+        item(sources_impl, 'pub(super) fn borrow_storage('),
+        item(sources_impl, 'pub(super) fn release('),
+        '}',
+    ])
+    storage = (storage.replace('pub(super) ', '')
+               .replace('super::queue::compute::SourceDependency', 'SourceDependency')
+               .replace('super::fence::PublishedSource', 'PublishedSource')
+               .replace('super::kick::COMPUTE_CHANNELS', '128')
+               .replace('KVec', 'Vec').replace(', GFP_KERNEL_ACCOUNT)?', ')')
+               .replace('self.reserve.lock()', 'self.reserve.lock().unwrap()'))
+    host_resolve = (resolve_fn.replace('fn resolve_direct_sources(', 'fn resolve_into(')
+                    .replace('super::port::', '').replace('super::sync_input::', '')
+                    .replace('super::dependency::', '').replace('push_within_capacity', 'push_reserved'))
+    host_publish = (item(runtime_rs, 'fn publish_compute_inputs(')
+                    .replace('super::job::', '').replace('super::recovery::', '')
+                    .replace('super::fw::kick::', '').replace('super::sync_input::', '')
+                    .replace('super::dependency::', '').replace('push_within_capacity', 'push_reserved'))
+    # Cover both render collectors and producer snapshot writes as well.
+    for path, signature in [
+        ('runtime.rs', 'fn publish_compute_inputs('), ('runtime.rs', 'fn resolve_direct_sources('),
+        ('runtime.rs', 'fn resolve_direct_render_sources('),
+        ('runtime/render.rs', 'fn render_source_dependencies('),
+        ('runtime/render/submit.rs', 'fn resolve_render_inputs('),
+        ('runtime/render/direct.rs', 'fn render_direct('),
+        ('fence.rs', 'fn set_published_multi('), ('fence.rs', 'fn published_sources('),
+    ]:
+        body = item((G17 / path).read_text(), signature)
+        assert 'GFP_KERNEL' not in body, f'{signature} cannot enter reclaim at publication'
 
     return f'''
 use std::sync::{{Arc, Mutex, atomic::{{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering}}}};
 
 const EBUSY: i32 = -16;
+const EINVAL: i32 = -22;
+const EAGAIN: i32 = -11;
 const EIO: i32 = -5;
 const ENOSPC: i32 = -28;
 const EOVERFLOW: i32 = -75;
@@ -469,6 +502,17 @@ type Result<T = ()> = std::result::Result<T, i32>;
 {hold_impl}
 {hold_drop}
 
+trait ReservedPush<T> {{
+    fn push_reserved(&mut self, value: T) -> Result;
+}}
+impl<T> ReservedPush<T> for Vec<T> {{
+    fn push_reserved(&mut self, value: T) -> Result {{
+        if self.len() == self.capacity() {{ return Err(EIO); }}
+        self.push(value);
+        Ok(())
+    }}
+}}
+{storage}
 {hint_struct}
 {hint_impl}
 
@@ -553,6 +597,8 @@ impl Submission {{
             published_multi: Mutex::new(Vec::new()),
         }})
     }}
+    fn source_members(&self) -> u8 {{ if self.multi {{ 2 }} else {{ 1 }} }}
+    fn unretired_members(&self) -> u8 {{ self.source_members() }}
     fn is_multi_member(&self) -> bool {{ self.multi }}
     fn set_published_multi(&self, epoch: u64, items: Vec<PublishedSource>) {{
         let tag = Self::encode_epoch(epoch);
@@ -570,6 +616,7 @@ impl Submission {{
         if g.is_empty() || g.iter().any(|s| s.epoch != epoch) {{
             return false;
         }}
+        if g.len() > out.capacity() {{ return false; }}
         out.extend(g.iter().cloned());
         true
     }}
@@ -657,6 +704,83 @@ struct Backend {{
 }}
 impl Backend {{
     {host_resolve}
+    fn resolve_direct_sources(&self, port: &Port, generation: u64, target_qid: u8,
+        m5: bool, sources: &Sources) -> Option<(Frontier, Vec<NativeWait>, Vec<(u8, Hold)>, u64)> {{
+        let mut storage = SourceStorage::new(&sources.sources).ok()?;
+        let (frontier, mask) =
+            self.resolve_into(port, generation, target_qid, m5, sources, &mut storage)?;
+        Some((frontier, storage.native, storage.holds, mask))
+    }}
+}}
+
+// Model two active producer queues and one consumer replay. Device publication
+// can fail either before or after the queue takes ownership of the new kick.
+type SourceDependency = (u64, KickDependency, u64, u32, Hold, bool);
+struct Inputs {{ inner: Sources, loans: Loans }}
+impl std::ops::Deref for Inputs {{
+    type Target = Sources;
+    fn deref(&self) -> &Sources {{ &self.inner }}
+}}
+impl Inputs {{
+    fn borrow_storage(&self) -> Result<SourceLease<'_>> {{ self.loans.borrow_storage() }}
+}}
+struct Completion(Arc<Inputs>);
+impl Completion {{
+    fn sources(&self) -> Option<&Arc<Inputs>> {{ Some(&self.0) }}
+    fn status(&self) {{}}
+}}
+struct Packet {{ completion: Completion, context: Context }}
+impl Packet {{
+    // A compute replay retains the first kick's publication flag.
+    fn is_published(&self) -> bool {{ true }}
+}}
+struct Entry {{ queue: Option<Box<Queue>> }}
+struct Queue {{ id: u8, readers: Arc<AtomicU32> }}
+impl Queue {{
+    fn qid(&self) -> u8 {{ self.id }}
+    fn note_input_consumer(&self, _: &Source) {{}}
+    fn source_dependency_counted(&mut self, _: &Source, _: (), _: u64, _: &Context)
+        -> Result<Option<(usize, SourceDependency)>> {{
+        let dep = KickDependency {{ qid: self.id, kick: 11 }};
+        Ok(Some((1, (11, dep, 0x4000, u32::from(self.id), Hold::new(&self.readers)?, false))))
+    }}
+}}
+struct Render;
+impl Render {{
+    fn render_source_dependencies(&self, _: &Source, _: (), _: u64, _: &Context,
+        _: &mut Vec<SourceDependency>) -> Result<usize> {{ Ok(0) }}
+}}
+fn render_snapshot_dependency(_: &Source, _: u64, _: &Context)
+    -> Result<Option<SourceDependency>> {{ unreachable!() }}
+struct Queues {{ compute: Vec<Option<Entry>>, render: Render, owns: bool }}
+impl Queues {{
+    fn compute_for_packet(&self, _: u64, _: &Arc<Packet>) -> Option<()> {{ self.owns.then_some(()) }}
+}}
+struct Memory;
+impl Memory {{
+    fn is_m5(&self) -> bool {{ false }}
+    fn recovery_state(&self) -> Result<u64> {{ Ok(0) }}
+    fn pending(&self) -> bool {{ false }}
+    fn generation(&self) -> u64 {{ 7 }}
+}}
+impl Frontier {{
+    fn insert_kick_order(&mut self, dep: KickDependency) -> Result {{ self.insert(0, dep) }}
+    fn as_slice(&self) -> &[(u64, KickDependency)] {{ &self.items }}
+}}
+fn note_multi_source() {{}}
+fn note_render_source() {{}}
+fn note_native(n: usize) {{ assert_eq!(n, 2); }}
+fn note_published() {{}}
+struct DeferredBatch;
+struct Firmware {{ queues: Queues, init: Memory, recovery: Memory, result: Result }}
+impl Firmware {{
+    fn publish_compute_raw(&self, _: u64, _: u8, _: Arc<Packet>, deps: &[(u64, KickDependency)],
+        native: &[NativeWait], _: &mut DeferredBatch) -> Result {{
+        assert!(deps.is_empty());
+        assert_eq!(native.len(), 2);
+        self.result
+    }}
+    {host_publish}
 }}
 
 fn main() {{
@@ -992,7 +1116,60 @@ fn main() {{
         assert_eq!(mm, 1);
         assert_eq!((rc.load(Ordering::Acquire), rr.load(Ordering::Acquire)), (1, 1));
         drop(hm);
-        assert_eq!((rc.load(Ordering::Acquire), rr.load(Ordering::Acquire)), (0, 0));
+        let readers = || (rc.load(Ordering::Acquire), rr.load(Ordering::Acquire));
+        assert_eq!(readers(), (0, 0));
+
+        let storage = SourceStorage::new(&multi_src.sources).unwrap();
+        let backing = storage.holds.as_ptr();
+        let loans = Loans {{ reserve: Mutex::new(SourceReserve {{
+            available: Some(storage), released: false,
+        }}) }};
+        // Failure after acquiring a subset of the producer holds. Drop must
+        // also drain any partially collected queue dependencies.
+        let mut aborted = loans.borrow_storage().unwrap();
+        assert!(loans.borrow_storage().is_err());
+        let dep = KickDependency {{ qid: 5, kick: 11 }};
+        aborted.storage.deps.push_reserved((11, dep, 0, 5, Hold::new(&rc).unwrap(), false)).unwrap();
+        aborted.storage.holds.push_reserved((12, Hold::new(&rr).unwrap())).unwrap();
+        assert_eq!(readers(), (1, 1));
+        drop(aborted);
+        assert_eq!(readers(), (0, 0));
+        for early_retire in [false, true, false] {{
+            let mut attempt = loans.borrow_storage().unwrap();
+            assert_eq!(attempt.storage.holds.as_ptr(), backing);
+            assert!(attempt.storage.deps.is_empty());
+            backend.resolve_into(&port, 7, 9, true, &multi_src, &mut attempt.storage).unwrap();
+            assert_eq!(readers(), (1, 1));
+            if early_retire {{ loans.release(); }}
+            attempt.commit();
+            if !early_retire {{
+                assert_eq!(readers(), (1, 1));
+                assert!(loans.borrow_storage().is_err());
+                loans.release();
+            }}
+            assert_eq!(readers(), (0, 0));
+        }}
+
+        let entries = IntoIterator::into_iter([(5, rc.clone()), (12, rr.clone())]).map(|(id, readers)| {{
+            Some(Entry {{ queue: Some(Box::new(Queue {{ id, readers }})) }})
+        }}).collect();
+        let mut fw = Firmware {{
+            queues: Queues {{ compute: entries, render: Render, owns: false }},
+            recovery: Memory, init: Memory, result: Err(EAGAIN),
+        }};
+        let sources = Arc::new(Inputs {{ inner: multi_src, loans }});
+        let packet = Arc::new(Packet {{
+            completion: Completion(sources.clone()), context: Context {{ share_id: 99 }},
+        }});
+        for (result, owns) in [(Err(EAGAIN), false), (Err(EIO), true), (Ok(()), true)] {{
+            fw.queues.owns = owns;
+            fw.result = result;
+            assert_eq!(fw.publish_compute_inputs(1, 9, packet.clone(), &[], &mut DeferredBatch), result);
+            assert_eq!(readers(), if owns {{ (1, 1) }} else {{ (0, 0) }});
+            assert_eq!(multi.firmware_consumer.load(Ordering::Acquire), owns);
+            if owns {{ sources.loans.release(); }}
+            assert_eq!(readers(), (0, 0));
+        }}
     }}
     println!("PASS g17-m5-cross-qid-direct-tests");
 }}

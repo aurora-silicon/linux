@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
-//! Reservation-taking timestamp destruction must not block fence producers.
+//! Reservation-taking destruction must not block fence producers.
 //!
 //! The module owns this queue outside its platform registration. Files and
 //! exported buffers retain the module; detached scheduler cleanup retains it
@@ -8,7 +8,7 @@
 //! Only after those producer boundaries close may the module destroy this queue.
 
 use core::{
-    ops::Deref,
+    ops::{Deref, DerefMut},
     ptr::{self, NonNull},
     sync::atomic::{AtomicPtr, Ordering},
 };
@@ -80,7 +80,7 @@ impl<T: Send + 'static> WorkItem for Item<T> {
     }
 }
 
-/// Allocate the destruction work before publication; final handoff cannot fail.
+/// Reserve destruction work before taking ownership. Final handoff cannot fail.
 pub(crate) struct Deferred<T: Send + 'static>(Option<Pin<KBox<Item<T>>>>);
 
 impl<T: Send + 'static> Deferred<T> {
@@ -88,12 +88,18 @@ impl<T: Send + 'static> Deferred<T> {
     pub(crate) const HEAP_BYTES: usize = core::mem::size_of::<Item<T>>();
 
     pub(crate) fn new(value: T) -> Result<Self> {
+        Self::new_with_flags(value, GFP_KERNEL)
+    }
+
+    /// A publisher can prepare an empty slot without reclaim before detaching
+    /// an object whose destructor takes a reservation.
+    pub(crate) fn new_with_flags(value: T, flags: kernel::alloc::Flags) -> Result<Self> {
         let item = KBox::pin_init(
             pin_init!(Item {
                 value,
                 work <- new_work!("Aurora timestamp cleanup"),
             }),
-            GFP_KERNEL,
+            flags,
         )?;
         Ok(Self(Some(item)))
     }
@@ -104,6 +110,14 @@ impl<T: Send + 'static> Deref for Deferred<T> {
 
     fn deref(&self) -> &T {
         &self.0.as_ref().unwrap().value
+    }
+}
+
+impl<T: Send + Unpin + 'static> DerefMut for Deferred<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // Only the work item is pinned. The caller owns the payload exclusively
+        // until Drop transfers the box to the cleanup queue.
+        self.0.as_mut().unwrap().as_mut().project().value
     }
 }
 

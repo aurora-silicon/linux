@@ -79,6 +79,29 @@ impl kernel::fmt::Display for OwnerOf {
     }
 }
 
+/// Keep the VM and its PB aliases alive through the last mapping drain. This
+/// drops on the cleanup queue, even if the poller holds the last job reference.
+struct MappingGuard {
+    guard: mmu::VmJobGuard,
+    _vm: Arc<VmState>,
+}
+
+impl core::ops::Deref for MappingGuard {
+    type Target = mmu::VmJobGuard;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+/// A job may span several flights and still have unpublished commands. Keep the
+/// first result set even after draining, so it can only be linked once.
+#[derive(Default)]
+struct CompletionLink {
+    result: Option<Result>,
+    next: Option<Arc<Job>>,
+}
+
 /// A job as the engine sees it.
 #[pin_data]
 pub(crate) struct Job {
@@ -104,7 +127,10 @@ pub(crate) struct Job {
     _timestamps: KVec<Arc<timestamp::Bound>>,
     /// Retains the VM's mappings (deferred unmaps, deferred VM close) while the firmware may
     /// access them.
-    _guard: mmu::VmJobGuard,
+    _guard: crate::cleanup::Deferred<MappingGuard>,
+    _render_pin: Option<super::pools::RenderPin>,
+    #[pin]
+    completion: Mutex<CompletionLink>,
     /// Pushed to the scheduler: from now on the job counts as submitted work of its VM.
     accepted: AtomicBool,
     /// Failed as collateral of another client's hang: the failure is reported but does not
@@ -123,8 +149,13 @@ impl Job {
         fence: JobFence,
         timestamps: KVec<Arc<timestamp::Bound>>,
         guard: mmu::VmJobGuard,
+        render_pin: Option<super::pools::RenderPin>,
     ) -> Result<Arc<Self>> {
         let progress = super::engine::Progress::new(commands.len());
+        let guard = crate::cleanup::Deferred::new(MappingGuard {
+            guard,
+            _vm: vm.clone(),
+        })?;
         Arc::pin_init(
             pin_init!(Self {
                 id,
@@ -138,6 +169,8 @@ impl Job {
                 progress,
                 _timestamps: timestamps,
                 _guard: guard,
+                _render_pin: render_pin,
+                completion <- new_mutex!(CompletionLink::default(), "g15::Job::completion"),
                 accepted: AtomicBool::new(false),
                 collateral: AtomicBool::new(false),
                 started: AtomicBool::new(false),
@@ -270,13 +303,50 @@ impl Job {
     }
 }
 
-/// Jobs retired or failed under the device lock, completed after it is dropped.
-pub(crate) type Completions = KVec<(Arc<Job>, Result)>;
+/// Allocation-free FIFO. Each link was allocated with its job before scheduler
+/// acceptance. Only the enqueue side runs under the device lock. No link lock
+/// nests with another link lock or spans a fence callback.
+pub(crate) struct Completions {
+    head: Option<Arc<Job>>,
+    tail: Option<Arc<Job>>,
+}
 
-/// Completes jobs in order.
+impl Completions {
+    pub(crate) const fn new() -> Self {
+        Self {
+            head: None,
+            tail: None,
+        }
+    }
+
+    pub(crate) fn push(&mut self, job: &Arc<Job>, result: Result) {
+        {
+            let mut link = job.completion.lock();
+            if link.result.is_some() {
+                return;
+            }
+            link.result = Some(result);
+        }
+        if let Some(tail) = self.tail.replace(job.clone()) {
+            tail.completion.lock().next = Some(job.clone());
+        } else {
+            self.head = Some(job.clone());
+        }
+    }
+}
+
+/// Drain after releasing the device lock. Unlink each job before signalling
+/// so a retained job cannot hold the rest of the list alive.
 #[track_caller]
-pub(crate) fn complete_all(done: Completions) {
-    for (job, result) in done {
+pub(crate) fn complete_all(mut done: Completions) {
+    let _signalling = kernel::dma_fence::SignallingGuard::new();
+    while let Some(job) = done.head.take() {
+        let result = {
+            let mut link = job.completion.lock();
+            done.head = link.next.take();
+            // Only push() can install a link, after setting its result.
+            link.result.unwrap_or(Err(EIO))
+        };
         job.complete(result);
     }
 }

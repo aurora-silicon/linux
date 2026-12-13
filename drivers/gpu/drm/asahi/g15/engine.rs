@@ -27,7 +27,7 @@
 //!
 //! Completions: rather than signalling a fence under the device lock, the engine pushes the job
 //! to [`Completions`] and the caller signals after dropping the lock; [`Job::complete`] runs
-//! once per job, so a job may be pushed again when its last engine reference is released.
+//! once per job, even if recovery finds it both in a flight and on the pending list.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -468,6 +468,17 @@ impl Engine {
         }
     }
 
+    /// Allocate before the first job can hand a fence to userspace. Size the
+    /// ready list for all scheduler credits. Teardown can leave a draining
+    /// queue, so an overflow is still handled without direct reclaim.
+    pub(crate) fn prepare(&mut self) -> Result {
+        let credits = sizes::MAX_QUEUES as usize * sizes::HORIZON_JOBS as usize;
+        self.pending.reserve(credits, GFP_KERNEL)?;
+        self.flights.reserve(sizes::FLIGHTS, GFP_KERNEL)?;
+        self.scratch = Some(KBox::new(Scratch::new()?, GFP_KERNEL)?);
+        Ok(())
+    }
+
     /// The oldest published prefix.
     pub(crate) fn oldest(&self) -> Option<&Flight> {
         self.flights.first()
@@ -570,12 +581,9 @@ fn compute_only(job: &Job) -> bool {
     (0..job.progress.count()).all(|k| !is_render(job, k))
 }
 
-/// Pushes a job's completion; [`Job::complete`] only acts the first time.
+/// Retirement and recovery share each job's single FIFO link.
 pub(crate) fn complete(done: &mut Completions, job: &Arc<Job>, result: Result) {
-    if done.push((job.clone(), result), GFP_KERNEL).is_err() {
-        // Signalling must not be lost: complete in place, under the caller's device lock.
-        job.complete(result);
-    }
+    done.push(job, result);
 }
 
 impl Firmware {
@@ -589,12 +597,12 @@ impl Firmware {
             return Err(EINVAL);
         }
         if self.engine.flights.capacity() < sizes::FLIGHTS {
-            self.engine.flights.reserve(sizes::FLIGHTS, GFP_KERNEL)?;
+            return Err(EIO);
         }
         // A job arriving at an idle engine: the PB reclaim, if due, happens before its
         // publication (idle polls are not re-armed, so this is where a long idle ends).
         self.reclaim_check();
-        self.engine.pending.push(job.clone(), GFP_KERNEL)?;
+        self.engine.pending.push(job.clone(), GFP_NOWAIT)?;
         job.progress.set_pending(true);
         self.note_idle();
         let q = &job.queue;
@@ -913,7 +921,7 @@ impl Firmware {
     }
 
     fn publish_prefix_into(&mut self, job: &Arc<Job>, f: &mut Flight) -> Result {
-        // The PB backing is mapped into the job's VM before anything of the prefix is changed.
+        // Check PB ownership before changing any of this prefix.
         // Nothing is published when that fails, so the error must not be EIO (which reports a
         // queue WRITE that advanced).
         self.map_pb(&job.vm)
@@ -1054,9 +1062,6 @@ impl Firmware {
                 );
             }
         }
-        if self.engine.scratch.is_none() {
-            self.engine.scratch = Some(KBox::new(Scratch::new()?, GFP_KERNEL)?);
-        }
         if overlap {
             pf.prev = self.engine.tail_prev;
             pf.last_ct = self.engine.tail_ct;
@@ -1116,11 +1121,9 @@ impl Firmware {
                     hz_stop = Some(2);
                     break;
                 }
-                // Without room for another group entry the horizon ends here: the base job
-                // is published already, and nothing of `j2` has been touched or sent, so a
-                // transient allocation failure must not fail the prefix (which, after a queue
-                // WRITE, would be taken for an uncertain post-WRITE state and stop the engine).
-                if f.group.reserve(1, GFP_KERNEL).is_err() {
+                // Grouping is optional. On pressure leave j2 pending for a later
+                // prefix without ever entering reclaim from this one.
+                if f.group.reserve(1, GFP_NOWAIT).is_err() {
                     hz_stop = Some(1);
                     break;
                 }
@@ -1141,14 +1144,18 @@ impl Firmware {
                     j2.release_binding();
                     return Err(error);
                 }
+                // Record ownership before removing the job from pending. The
+                // reservation above covers this push.
+                if f.group.push_within_capacity(j2.clone()).is_err() {
+                    j2.release_binding();
+                    return Err(EINVAL);
+                }
                 computes += n2;
                 j2.progress.set_sent(n2);
                 self.engine.turn += 1;
                 j2.queue.turn.store(self.engine.turn, Ordering::Relaxed);
                 j2.progress.set_pending(false);
                 let _ = self.engine.pending.remove(idx);
-                // Reserved above.
-                let _ = f.group.push(j2, GFP_KERNEL);
                 self.engine.stats.grouped += 1;
             }
         }
@@ -1168,6 +1175,13 @@ impl Firmware {
             // pb_counter = draw, then C1 once per (re)initialization.
             self.publish_pb(pf.draw as u32)?;
         }
+        // Claim the preallocated flight slot before a WRITE can make the
+        // prefix visible. No early returns below until its receipts and owners
+        // have been installed, even if a partial WRITE or doorbell fails.
+        let flight_index = self.engine.flights.len();
+        self.engine
+            .flights
+            .push_within_capacity(Flight::new(job.clone()))?;
         wmb();
         // The queue WRITEs: from here on a failure is uncertain (EIO).
         let writes = (|| -> Result {
@@ -1288,10 +1302,7 @@ impl Firmware {
             lap.lap(&mut self.engine.prof.post_ns);
             self.engine.prof.prefixes += 1;
         }
-        // The flight is published: move it into the engine (capacity reserved in `enqueue`).
-        let mut flight = Flight::new(job.clone());
-        core::mem::swap(&mut flight, f);
-        let _ = self.engine.flights.push(flight, GFP_KERNEL);
+        core::mem::swap(&mut self.engine.flights[flight_index], f);
         crate::cls_dev_dbg!(
             Queue,
             self.graph.dev,

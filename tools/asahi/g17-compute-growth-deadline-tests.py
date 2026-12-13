@@ -3,7 +3,7 @@
 """Execute the complete production growth wait, abort and QID handback.
 
 Firmware witnesses and allocations are mocks; cancellation/expiry must abort the
-transaction and drop tentative aliases before a fresh identity can be returned.
+transaction and return unused backing with its view before a fresh identity can be returned.
 """
 from pathlib import Path
 import os
@@ -47,7 +47,7 @@ use std::sync::{Mutex,MutexGuard,atomic::{AtomicBool,AtomicU64,Ordering,fence}};
 type Result<T=()> = std::result::Result<T,i32>;
 type KBox<T> = Box<T>;
 type KVec<T> = Vec<T>;
-const EIO:i32=-5;const EAGAIN:i32=-11;const ENODEV:i32=-19;const EBUSY:i32=-16;const ECANCELED:i32=-125;
+const EPERM:i32=-1;const EIO:i32=-5;const EAGAIN:i32=-11;const ENODEV:i32=-19;const EBUSY:i32=-16;const ECANCELED:i32=-125;
 const RECOVERY_WAIT_MS:u32=26_000;
 static NOW:AtomicU64=AtomicU64::new(0);static ALIAS:AtomicBool=AtomicBool::new(false);static PAGES:AtomicBool=AtomicBool::new(false);
 static RESERVED:AtomicBool=AtomicBool::new(false);static ABORTED:AtomicBool=AtomicBool::new(false);static RETURNED:AtomicBool=AtomicBool::new(false);
@@ -72,16 +72,14 @@ struct Context;impl Context{fn vm(&self)->&Vm{&Vm}}
 type ComputeCapacity=usize;
 struct Backend{shared:Shared,context:Context,owner:u64}
 struct Allocator<'a>{dev:&'a (),uat:&'a (),client:Option<&'a ()>}
-struct Pages;struct Alias;
+struct Pages;
 impl Pages{
- fn for_compute(_:&Allocator<'_>,_:ComputeCapacity,_:Option<&()>)->Result<Self>{PAGES.store(true,Ordering::SeqCst);Ok(Self)}
- fn map_client(&self,_:&Vm)->Result<Alias>{ALIAS.store(true,Ordering::SeqCst);Ok(Alias)}
+ fn belongs_to(&self,_:&Vm)->bool{ALIAS.load(Ordering::SeqCst)}
 }
-impl Drop for Pages{fn drop(&mut self){PAGES.store(false,Ordering::SeqCst);}}
-impl Drop for Alias{fn drop(&mut self){ALIAS.store(false,Ordering::SeqCst);}}
+impl Drop for Pages{fn drop(&mut self){PAGES.store(false,Ordering::SeqCst);ALIAS.store(false,Ordering::SeqCst);}}
 mod compute{pub(crate) use crate::{Queue,Vacated};}
 // What a queue or a builder gives back to its owner.
-struct Vacated;impl Vacated{fn drop_aliases(&mut self){}}
+struct Vacated;
 const COMPUTE_CHANNELS_MAX:usize=3;
 ''' + aliases + r'''
 struct Queue{fresh:bool}
@@ -90,11 +88,11 @@ impl Queue{
  fn pool_fits(&self,_:usize)->bool{false}
  fn begin_growth(&mut self,_:&(),_:usize)->Result<bool>{Ok(false)}
  fn growth_token(&self)->Option<u64>{Some(7)}
- fn finish_growth(&mut self,_:&(),_:&mut Option<Pages>,_:&mut Option<Alias>)->Result<Vacated>{Err(EAGAIN)}
+ fn finish_growth(&mut self,_:&(),_:&mut Option<Pages>)->Result<Vacated>{Err(EAGAIN)}
  fn take_backing(&mut self)->Vacated{Vacated}
  fn abort_growth(&mut self,t:u64)->Result<Option<bool>>{assert_eq!(t,7);ABORTED.store(true,Ordering::SeqCst);Ok(Some(self.fresh))}
 }
-impl Drop for Queue{fn drop(&mut self){if self.fresh{assert!(RESERVED.load(Ordering::SeqCst));assert!(!ALIAS.load(Ordering::SeqCst)&&!PAGES.load(Ordering::SeqCst),"growth aliases must precede fresh QID return");}}}
+impl Drop for Queue{fn drop(&mut self){if self.fresh{assert!(RESERVED.load(Ordering::SeqCst));assert!(!ALIAS.load(Ordering::SeqCst)&&!PAGES.load(Ordering::SeqCst),"growth pages must precede fresh QID return");}}}
 #[derive(Clone,Copy)]struct ComputeReservation;
 struct QueueSlot(RefCell<Option<Box<Queue>>>);
 struct QueueGuard<'a>(RefMut<'a, Option<Box<Queue>>>);
@@ -122,16 +120,17 @@ impl Registry{
  fn drain_compute_siblings(&mut self,_:u64,_:&mut PerChannel<Uninstalled>)->Result{Ok(())}
  fn cancel_compute(&mut self,_:ComputeReservation)->Result{assert!(!ALIAS.load(Ordering::SeqCst)&&!PAGES.load(Ordering::SeqCst));RESERVED.store(false,Ordering::SeqCst);Ok(())}
  // The owner's spare pages: a SUBMIT provisioned them.
- fn take_pages(&mut self,_:u64,_:ComputeCapacity)->Option<Pages>{PAGES.store(true,Ordering::SeqCst);Some(Pages)}
+ fn take_pages(&mut self,_:u64,_:ComputeCapacity)->Option<Pages>{ALIAS.store(true,Ordering::SeqCst);PAGES.store(true,Ordering::SeqCst);Some(Pages)}
  fn recall_backing(&mut self,_:u64,_:ComputeCapacity,_:bool)->bool{false}
  fn keep_returned(&mut self,_:&mut Vacated){}
  fn put_back(&mut self,_:u64,pages:Option<Pages>,_:Option<()>,_:Option<()>)->Vacated{
-  if let Some(pages)=pages{std::mem::forget(pages);PAGES.store(false,Ordering::SeqCst);RETURNED.store(true,Ordering::SeqCst);}Vacated}
+  if let Some(pages)=pages{assert!(pages.belongs_to(&Vm));drop(pages);RETURNED.store(true,Ordering::SeqCst);}Vacated}
 }
 struct Primary;impl Primary{fn notify(&self,_:u32)->Result{Ok(())}}
 struct Firmware{queues:Registry,uat:(),init:(),primary:Primary}
-impl Firmware{fn scan_compute(&mut self,_:Option<()>,_:&mut DeferredBatch)->Result{Ok(())}}
-struct DeferredBatch;impl DeferredBatch{fn publication()->Result<Self>{Ok(Self)}fn finish(&mut self){}}
+impl Firmware{fn scan_compute(&mut self,_:Option<()>,batch:&mut DeferredBatch)->Result{batch.scans+=1;Ok(())}}
+struct DeferredBatch{scans:usize,finishes:usize}
+impl DeferredBatch{fn finish(&mut self){self.finishes+=1;}}
 impl Backend{
  fn wait_release(&self,_:&Available,_:u64,admission:&Admission<'_>)->Result{
   let _=admission.slice_ms()?;
@@ -141,18 +140,20 @@ impl Backend{
 ''' + methods + r'''
 }
 fn main(){
- for fresh in [false,true]{for cancel in [false,true]{
+ for fresh in [true,false]{for cancel in [false,true]{
   NOW.store(0,Ordering::SeqCst);ABORTED.store(false,Ordering::SeqCst);RESERVED.store(true,Ordering::SeqCst);RETURNED.store(false,Ordering::SeqCst);
   let b=Backend{owner:1,context:Context,shared:Shared{preparations:Gate,progress:Available,channels:Available,crashed:AtomicBool::new(false),state:State(Mutex::new(Some(Box::new(Firmware{uat:(),init:(),primary:Primary,queues:Registry{compute:vec![Some(Entry{reservation:ComputeReservation,queue:QueueSlot::new(Some(Box::new(Queue{fresh})))})]}}))))}};
   let check=||{if cancel&&now_ns()>=10_000_000{Err(ECANCELED)}else{Ok(())}};
   let admission=Admission::new(20_000_000,&check);
-  assert_eq!(b.grow_compute(42,&admission),Err(if cancel{ECANCELED}else{EBUSY}),"growth must propagate cancel/deadline");
+  let mut batch=DeferredBatch{scans:0,finishes:0};
+  assert_eq!(b.grow_compute(42,&admission,&mut batch),Err(if cancel{ECANCELED}else{EBUSY}),"growth must propagate cancel/deadline");
+  assert!(batch.scans>0&&batch.scans==batch.finishes,"growth must drain every scan in the caller's batch");
   assert_eq!(now_ns(),if cancel{10_000_000}else{20_000_000});
   assert!(ABORTED.load(Ordering::SeqCst));assert!(!ALIAS.load(Ordering::SeqCst)&&!PAGES.load(Ordering::SeqCst));
   assert_eq!(RESERVED.load(Ordering::SeqCst),!fresh,"only unpublished QIDs may return without firmware release");
   assert!(RETURNED.load(Ordering::SeqCst),"unused growth pages must go back to their owner");
  }}
- println!("PASS 4 complete production growth waits: deadline, cancellation, installed retention, fresh rollback, tentative-alias/QID order and unused pages back to their owner");
+ println!("PASS 4 complete production growth waits: deadline, cancellation, installed retention, fresh rollback, prepared view/QID order and unused pages back to their owner");
 }
 '''
 
@@ -160,8 +161,9 @@ fn main(){
 def main():
     source = fixture()
     mutants = [('fixed', source, ''),
+               ('skip-drain', source.replace('            deferred.finish();', ''), 'growth must drain every scan'),
                ('ignore-shared-deadline', source.replace('if now_ns() >= self.deadline.get()', 'if false').replace('if remaining == 0 { return Err(EBUSY); }', ''), 'growth admission exceeded'),
-               ('keep-growth-alias', source.replace('        drop(alias.take());', ''), 'growth aliases must precede'),
+               ('keep-growth-backing', source.replace('if let Some(unused) = pages.take() {', 'if let Some(unused) = None::<Pages> {'), 'growth pages must precede'),
                ('drop-unused-pages', source.replace('firmware.queues.put_back(self.owner, Some(unused), None, None)', 'drop(unused)'), 'must go back to their owner')]
     with tempfile.TemporaryDirectory(prefix='g17-compute-growth-') as tmp:
         for name, code, expected in mutants:

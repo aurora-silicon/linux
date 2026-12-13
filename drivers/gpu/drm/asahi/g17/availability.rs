@@ -3,8 +3,7 @@
 //! Resource-specific scheduler waits. A caller samples a domain before a failed try, then
 //! registers against that sample after rolling back unpublished claims; the release that frees
 //! the resource bumps the generation and signals exactly the waiters of its own domain.
-//! Successful acquisition never allocates a fence, and a release without waiters costs one
-//! lock round trip.
+//! Successful acquisition never allocates a fence. A release without waiters needs no lock.
 
 use super::fence::{self, CompletionFence};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -77,10 +76,12 @@ impl Availability {
         if self.observe() != observed {
             return Ok(None);
         }
-        let fence = fence::independent(&self.fences)?;
+        // Reclaim may itself wait for the submission that needs this capacity.
+        // Allocate both pieces before publishing any state to the notifier.
+        let fence = fence::independent_nowait(&self.fences)?;
         let mut entry = KBox::new(
             Entry { fence: fence.clone(), next: None },
-            GFP_KERNEL,
+            GFP_NOWAIT,
         )?;
         let mut state = self.state.lock();
         // Publish `has_waiters` with SeqCst before re-checking `generation` (SeqCst),

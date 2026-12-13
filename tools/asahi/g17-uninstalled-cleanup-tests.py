@@ -23,7 +23,7 @@ def fixture():
     assert 'retired = entry.queue.take().map(|queue| (entry.reservation, queue));' in abort
     assert 'self.finish_uninstalled_compute(retired)?;' in abort
     assert 'cancel_unpublished' not in abort
-    start=abort.index('        // Tentative replacement mappings')
+    start=abort.index('        // Return unused backing')
     end=abort.index('            self.shared.queue_events();\n        }',start)+len('            self.shared.queue_events();\n        }')
     cleanup=abort[start:end]
     return r'''
@@ -33,7 +33,6 @@ type Result<T=()> = std::result::Result<T,i32>;
 type KBox<T> = Box<T>;
 const ENODEV:i32=-19;
 static MAPPED:AtomicBool=AtomicBool::new(false);
-static ALIAS:AtomicBool=AtomicBool::new(false);
 static PAGES:AtomicBool=AtomicBool::new(false);
 static RESERVED:AtomicBool=AtomicBool::new(false);
 static LOCKED:AtomicBool=AtomicBool::new(false);
@@ -42,7 +41,7 @@ struct Queue;
 impl Drop for Queue {fn drop(&mut self){
  assert!(!LOCKED.load(Ordering::SeqCst),"mapping destruction under device mutex");
  assert!(RESERVED.load(Ordering::SeqCst),"identity returned before aliases disappeared");
- assert!(!ALIAS.load(Ordering::SeqCst)&&!PAGES.load(Ordering::SeqCst),"tentative aliases still live at identity return");
+ assert!(!PAGES.load(Ordering::SeqCst),"tentative aliases still live at identity return");
  MAPPED.store(false,Ordering::SeqCst);
 }}
 impl Queue {fn take_backing(&mut self)->Vacated{Vacated}}
@@ -50,7 +49,6 @@ struct Tentative(&'static AtomicBool);
 impl Drop for Tentative{fn drop(&mut self){assert!(!LOCKED.load(Ordering::SeqCst));self.0.store(false,Ordering::SeqCst);}}
 /// A queue's backing on its way back to its owner.
 struct Vacated;
-impl Vacated {fn drop_aliases(&mut self){assert!(!LOCKED.load(Ordering::SeqCst));}}
 impl Drop for Vacated {fn drop(&mut self){assert!(!LOCKED.load(Ordering::SeqCst),"backing freed under device mutex");}}
 mod compute {pub(crate) use crate::Queue;}
 struct Registry;
@@ -80,8 +78,8 @@ struct Backend{shared:Arc<Shared>,owner:u64}
 impl Backend {
 ''' +helper+r'''
  fn growth_cleanup(&self)->Result{
-  let mut alias=Some(Tentative(&ALIAS));let mut pages=Some(Tentative(&PAGES));
-  ALIAS.store(true,Ordering::SeqCst);PAGES.store(true,Ordering::SeqCst);
+  let mut pages=Some(Tentative(&PAGES));
+  PAGES.store(true,Ordering::SeqCst);
   let retired=Some((ComputeReservation(7),Box::new(Queue)));
   let (growth,result)=(Some(()),Err::<(),i32>(-11));
 ''' +cleanup+r'''
@@ -107,8 +105,8 @@ fn main(){
 def main():
     source=fixture()
     cases=[('fixed',source),('cancel-before-alias-drop',source.replace('drop(queue);','core::mem::forget(queue);')),
-           ('keep-tentative-growth-aliases',source.replace('drop(alias.take());','')),
-           ('drop-under-device-mutex',source.replace('        drop(queue);\n        backing.drop_aliases();\n        let mut state = self.shared.state.lock();','        backing.drop_aliases();\n        let mut state = self.shared.state.lock();\n        drop(queue);'))]
+           ('keep-tentative-growth-aliases',source.replace('if let Some(unused) = pages.take() {','if let Some(unused) = None::<Tentative> {')),
+           ('drop-under-device-mutex',source.replace('        drop(queue);\n        let mut state = self.shared.state.lock();','        let mut state = self.shared.state.lock();\n        drop(queue);'))]
     with tempfile.TemporaryDirectory(prefix='g17-uninstalled-') as tmp:
         for name,code in cases:
             path=Path(tmp)/(name+'.rs');path.write_text(code);binary=path.with_suffix('')

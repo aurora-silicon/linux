@@ -387,7 +387,47 @@ impl Drop for LowerFreed {
         LOWER_FREED.fetch_add(1, Ordering::AcqRel);
     }
 }
-impl super::queue::compute::reserve::Capacity for Pages {
+
+/// A compute spare belongs to one owner throughout its lifetime. Its client
+/// view follows the backing between the owner's reserve and its queues. Only
+/// render pages can move between clients, and those stay plain `Pages`.
+pub(crate) struct ComputePages(crate::cleanup::Deferred<ComputeStorage>);
+
+struct ComputeStorage {
+    // Revoke the view before making the canonical lower address available.
+    _alias: mmu::KernelMapping,
+    client_vm: Arc<super::status::VmStatus>,
+    pages: Pages,
+}
+
+impl ComputePages {
+    /// Install the fixed client address in SUBMIT, before any command is queued.
+    fn prepare(mut pages: Pages, vm: &mmu::Vm) -> Result<Self> {
+        let alias = pages.map_client(vm)?;
+        Ok(Self(crate::cleanup::Deferred::new(ComputeStorage {
+            _alias: alias,
+            client_vm: vm.status().ok_or(EFAULT)?.clone(),
+            pages,
+        })?))
+    }
+
+    pub(crate) fn belongs_to(&self, vm: &mmu::Vm) -> bool {
+        vm.status().is_some_and(|status| Arc::ptr_eq(&self.0.client_vm, status))
+    }
+
+    pub(crate) fn reset(&mut self) -> Result {
+        self.0.pages.reset()
+    }
+}
+
+impl core::ops::Deref for ComputePages {
+    type Target = Pages;
+    fn deref(&self) -> &Pages {
+        &self.0.pages
+    }
+}
+
+impl super::queue::compute::reserve::Capacity for ComputePages {
     fn fits(&self, required: ComputeCapacity) -> bool {
         self.fits_capacity(required)
     }
@@ -426,13 +466,14 @@ impl Pages {
     }
     /// Fresh compute backing at the admitted capacity, built off-lock, in the
     /// capacity's family format.
-    /// An M5 backing is charged to `client` when one is given (see [`Self::m5`]).
+    /// The M5 backing is charged to the VM's client (see [`Self::m5`]).
     pub(crate) fn for_compute(alloc: &Allocator<'_>, capacity: ComputeCapacity,
-        client: Option<&Arc<crate::memacct::Client>>) -> Result<Self> {
-        match capacity {
+        vm: &mmu::Vm) -> Result<ComputePages> {
+        let pages = match capacity {
             ComputeCapacity::Blocks(blocks) => Self::compute_sized(alloc, blocks),
-            ComputeCapacity::M5(geometry) => Self::compute_m5(alloc, geometry, client),
-        }
+            ComputeCapacity::M5(geometry) => Self::compute_m5(alloc, geometry, vm.memory_client()),
+        }?;
+        ComputePages::prepare(pages, vm)
     }
     fn compute_sized(alloc: &Allocator<'_>, blocks: usize) -> Result<Self> {
         if blocks < COMPUTE_BLOCKS || blocks > PAGE_LIST_SIZE / (FREE_LIST_BLOCK_PAGES as usize * 8) {
@@ -1166,15 +1207,6 @@ impl Submitted<'_> {
     }
 }
 
-/// A pool owned by one physical compute queue, with fixed QID-derived slot.
-/// Idle retained queues may give their USC backing back (`pages` is `None`)
-/// once the firmware consumed the pool's release; the control and state
-/// objects the queue record names stay until processor stop.
-///
-/// A backing serves one VM: its blocks hold the stack and scratch memory of
-/// that VM's work, so a view of it in another VM is refused
-/// ([`Self::map_client`]). Another VM gets the queue only after the backing
-/// was given back and fresh, zeroed backing installed ([`Self::rearm`]).
 /// The control and state objects of a compute pool, allocated before a QID is reserved for it.
 pub(crate) struct PoolObjects {
     control: KernelObject,
@@ -1192,11 +1224,11 @@ impl PoolObjects {
     }
 }
 
+/// An idle physical queue can return its pages to their original owner
+/// after firmware consumed the release. The QID's control and state stay
+/// until processor stop. Another owner supplies its own mapped pages.
 pub(crate) struct ComputePool {
-    pages: Option<Pages>,
-    /// The VM (`mmu::Vm::id`) the backing serves, from its first client view
-    /// until it is given back; zero while no client has had a view of it.
-    client_vm: u64,
+    pages: Option<ComputePages>,
     control: KernelObject,
     state: KernelObject,
     id: u16,
@@ -1216,10 +1248,10 @@ impl ComputePool {
         Ok(())
     }
 
-    pub(crate) fn bind(objects: PoolObjects, qid: u8, pages: Pages, client_vm: u64) -> Self {
+    pub(crate) fn bind(objects: PoolObjects, qid: u8, pages: ComputePages) -> Self {
         let PoolObjects { control, state } = objects;
         let m5 = pages.is_m5();
-        Self { pages: Some(pages), client_vm, control, state, id: Self::slot(qid), m5 }
+        Self { pages: Some(pages), control, state, id: Self::slot(qid), m5 }
     }
     /// The pool slot (buffer slot) of `qid`'s pool.
     pub(crate) fn slot(qid: u8) -> u16 {
@@ -1275,7 +1307,7 @@ impl ComputePool {
     }
     /// Whether a view of the backing may be given to `vm`.
     pub(crate) fn serves(&self, vm: &mmu::Vm) -> bool {
-        self.client_vm == 0 || self.client_vm == vm.id()
+        self.pages.as_ref().is_none_or(|pages| pages.belongs_to(vm))
     }
     /// The release record for this pool's buffer slot under the free-list
     /// generation the queue last published.
@@ -1284,8 +1316,7 @@ impl ComputePool {
     }
     /// The caller has observed the firmware consume this pool's release and
     /// frees the returned backing after releasing the device mutex.
-    pub(crate) fn take_pages(&mut self) -> Option<Pages> {
-        self.client_vm = 0;
+    pub(crate) fn take_pages(&mut self) -> Option<ComputePages> {
         self.pages.take()
     }
     /// Rewrites the shared control header for fresh backing. The caller then
@@ -1293,7 +1324,7 @@ impl ComputePool {
     /// As render repopulation does, the firmware-completed counter is carried
     /// over so it stays consistent with the host submitted counter in `state`.
     /// Takes `pages` only once they are written in: on failure they stay with the caller.
-    pub(crate) fn rearm(&mut self, pages: &mut Option<Pages>) -> Result {
+    pub(crate) fn rearm(&mut self, pages: &mut Option<ComputePages>) -> Result {
         if self.pages.is_some() {
             return Err(EBUSY);
         }
@@ -1305,7 +1336,7 @@ impl ComputePool {
     /// release and returns old pages for destruction outside the device mutex.
     /// The grown backing's alias is in the VM the old backing served, which it
     /// keeps serving.
-    pub(crate) fn replace_pages(&mut self, pages: &mut Option<Pages>) -> Result {
+    pub(crate) fn replace_pages(&mut self, pages: &mut Option<ComputePages>) -> Result {
         self.write_pages(pages.as_ref().ok_or(EINVAL)?)?;
         core::mem::swap(&mut self.pages, pages);
         Ok(())
@@ -1318,15 +1349,6 @@ impl ComputePool {
         Ok(())
     }
 
-    /// EPERM for a VM other than the one the backing serves.
-    pub(crate) fn map_client(&mut self, vm: &mmu::Vm) -> Result<mmu::KernelMapping> {
-        if !self.serves(vm) {
-            return Err(EPERM);
-        }
-        let alias = self.pages.as_mut().ok_or(EAGAIN)?.map_client(vm)?;
-        self.client_vm = vm.id();
-        Ok(alias)
-    }
     pub(crate) fn reserve_submission(&self) -> Result<u64> {
         let counter = self.state.dword(0)?;
         let next = counter

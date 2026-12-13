@@ -189,6 +189,13 @@ impl Queue {
                 inputs.push(fence.clone(), GFP_KERNEL)?;
             }
         }
+        // A render can exhaust the whole parameter heap in this submission.
+        // Prepare before both the timeline fence and the scheduler handoff.
+        let render_pin = if submission.counts[command::RENDER] != 0 {
+            Some(self.shared.prepare_render(&self.vm)?)
+        } else {
+            None
+        };
         let fence = self.timeline.next()?;
         let job = Job::new(
             id,
@@ -198,6 +205,7 @@ impl Queue {
             fence,
             submission.timestamps,
             guard,
+            render_pin,
         )?;
         let published = job.fence.fence();
         self.scheduler.push(job, self.shared.clone(), inputs)?;
