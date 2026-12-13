@@ -3638,7 +3638,32 @@ impl SksmComputeGraph {
         }
     }
 
-    /// Whether the quarantine can let this graph go (`quarantine_settled`).
+    /// Whether the firmware's completed counter matches every submission reserved on this pool
+    /// (linux#6057). Reads the unaligned eight-byte completed counter twice with an acquire barrier
+    /// between reads so a torn bytewise carry cannot pass on weakly-ordered CPUs.
+    fn pool_counters_settled(&self) -> bool {
+        let completed_off = if self.is_m5 { 0x74usize } else { 0x54usize };
+        let mut sub_bytes = [0u8; 8];
+        let mut first = [0u8; 8];
+        let mut second = [0u8; 8];
+        // SAFETY: `fl_state` and `fl_ctrl` are 16 KiB coherent DMA pages; +0x00 and
+        // `completed_off` (+0x54 / +0x74) with 8 bytes each lie inside the first 0x100 bytes.
+        unsafe {
+            shim::flush_inval_range(self.fl_state.cpu, 64);
+            core::ptr::copy_nonoverlapping(self.fl_state.cpu, sub_bytes.as_mut_ptr(), 8);
+            core::sync::atomic::fence(Ordering::Acquire);
+            shim::flush_inval_range(self.fl_ctrl.cpu.add(0x40), 64);
+            core::ptr::copy_nonoverlapping(self.fl_ctrl.cpu.add(completed_off), first.as_mut_ptr(), 8);
+            core::sync::atomic::fence(Ordering::Acquire);
+            shim::flush_inval_range(self.fl_ctrl.cpu.add(0x40), 64);
+            core::ptr::copy_nonoverlapping(self.fl_ctrl.cpu.add(completed_off), second.as_mut_ptr(), 8);
+            core::sync::atomic::fence(Ordering::Acquire);
+        }
+        let submitted = u64::from_le_bytes(sub_bytes);
+        u64::from_le_bytes(first) == submitted && second == first
+    }
+
+    /// Whether the quarantine can let this graph go (`killed_compute_pool_settled`).
     pub(crate) fn can_reclaim(
         &self,
         cur_rgen: u64,
@@ -3649,10 +3674,12 @@ impl SksmComputeGraph {
             return stopped;
         }
         let killed = self.kill_cookie != 0;
-        quarantine_settled(
+        killed_compute_pool_settled(
+            self.is_m5,
             killed,
             killed && was_killed(self.kill_cookie),
             || self.is_drained(),
+            || self.pool_counters_settled(),
             cur_rgen > self.quarantine_rgen,
             stopped,
         )
@@ -7329,6 +7356,40 @@ pub(crate) fn quarantine_settled(
     } else {
         restarted || drained()
     }
+}
+
+/// Whether a quarantined SKSM compute graph's pool and ring may be recycled and released
+/// (`FreeListRelease`) (linux#6057).
+///
+/// On M5 (`is_m5`), `settle_exit` already requires the full-queue retirement witness before
+/// reaching release. On non-M5 SKSM (`!is_m5`), `ContextKill` acknowledgement arrives before
+/// firmware drops every internal reference to unretired kicks on that compute pool: issuing
+/// `FreeListRelease` while kicks remain owed crashes firmware (`NULL + 8` on the released pool
+/// slot). Hold killed non-M5 compute graphs until either every kick stamp and the pool's
+/// submitted/completed counters have settled, or a GPU restart completed after the kill
+/// (`restarted`), or firmware stopped.
+pub(crate) fn killed_compute_pool_settled(
+    is_m5: bool,
+    killed: bool,
+    kill_acked: bool,
+    drained: impl FnOnce() -> bool,
+    counters_settled: impl FnOnce() -> bool,
+    restarted: bool,
+    stopped: bool,
+) -> bool {
+    if stopped {
+        return true;
+    }
+    if !killed {
+        return restarted || drained();
+    }
+    if !kill_acked {
+        return false;
+    }
+    if is_m5 {
+        return true;
+    }
+    restarted || (drained() && counters_settled())
 }
 
 /// Advance a graph's monotonic free-list generation and force QueueConfig / M5 install

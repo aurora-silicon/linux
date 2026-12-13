@@ -14474,4 +14474,27 @@ mod tests {
             (0, 0, true),
         );
     }
+
+    #[test]
+    fn test_killed_compute_pool_waits_for_drain_or_restart() {
+        use queue::killed_compute_pool_settled as settled;
+        let yes = || true;
+        let no = || false;
+
+        /* Unacked kill never recycles while firmware runs (M5 or non-M5). */
+        assert!(!settled(false, true, false, yes, yes, true, false));
+        assert!(!settled(true, true, false, yes, yes, true, false));
+        assert!(settled(false, true, false, no, no, false, true));
+
+        /* Non-M5 killed + acked: must hold while either stamp or pool counters are unsettled. */
+        assert!(!settled(false, true, true, no, yes, false, false));
+        assert!(!settled(false, true, true, yes, no, false, false));
+        assert!(!settled(false, true, true, no, no, false, false));
+        /* Non-M5 killed + acked: releases once both drained and pool counters settled, or after restart. */
+        assert!(settled(false, true, true, yes, yes, false, false));
+        assert!(settled(false, true, true, no, no, true, false));
+
+        /* M5 keeps immediate recycle on kill_acked. */
+        assert!(settled(true, true, true, no, no, false, false));
+    }
 }
