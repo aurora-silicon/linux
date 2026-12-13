@@ -46,6 +46,11 @@ struct nvkm_bios;
 #define NVBIOS_NAFLL_VSELECT_MIN	0x01
 #define NVBIOS_NAFLL_VSELECT_SRAM	0x02
 
+#define NVBIOS_NAFLL_LUT_MIN_UV		450000U
+#define NVBIOS_NAFLL_LUT_STEP_UV	10000U
+#define NVBIOS_NAFLL_LUT_COUNT_GP10X	100U
+#define NVBIOS_NAFLL_NDIV_MAX		255U
+
 enum nvbios_nafll_regime {
 	NVBIOS_NAFLL_REGIME_INVALID,
 	NVBIOS_NAFLL_REGIME_FFR,
@@ -135,5 +140,8 @@ int nvbios_nafll_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin,
 		       struct nvbios_nafll_table *nafll);
 enum nvbios_nafll_regime
 nvbios_nafll_regime(const struct nvbios_nafll_table *nafll, u8 domain, u32 target_khz);
+int nvbios_nafll_lut_uv(u8 idx, u32 *uv);
+int nvbios_nafll_ndiv(const struct nvbios_nafll_entry *entry, u32 target_khz, u8 *ndiv);
+int nvbios_nafll_ndiv_khz(const struct nvbios_nafll_entry *entry, u8 ndiv, u32 *khz);
 
 #endif
