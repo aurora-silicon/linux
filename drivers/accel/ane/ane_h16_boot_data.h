@@ -780,7 +780,36 @@ static const struct ane_h16_preload_rule ane_h15_preload_26b123_j615 = {
 	},
 };
 
+/*
+ * The M3 (T8122) 27.2 (26B123; 26B131 ships the same image) preload,
+ * computed from the restore image's h15_ane_fw_themis_j51y the same way as
+ * the T8132 rule: H15 has no ce_env, so the bootloader-filled TEXT range is
+ * text_env alone; patchbay values and tunables zeroed. One digest names the
+ * build on every T8122 board; two J615 boots normalize to it.
+ */
+static const struct ane_h16_preload_rule ane_h16_preload_26b123_t8122 = {
+	.patchbay_start = 0x6848,
+	.patchbay_end = 0x6a89,
+	.text_zero_start = 0xc5707,
+	.text_zero_end = 0xc5727,
+	.zero_start = 0x18a90,
+	.zero_end = 0x19040,
+	.text_size = 0xc8000,
+	.data_size = 0x2a4000,
+	.digest = {
+		0x92, 0xb3, 0x46, 0x3c, 0xb4, 0x9a, 0xbf, 0xcc,
+		0xd8, 0x3b, 0x5a, 0x4b, 0x7f, 0xbc, 0x39, 0xe8,
+		0xec, 0xbc, 0x3e, 0x3e, 0x97, 0x58, 0x71, 0x08,
+		0x03, 0x0c, 0x51, 0xd5, 0x5b, 0xf3, 0x0e, 0x17,
+	},
+};
+
 static const struct ane_h16_profile ane_t8122_profiles_26b123[] __maybe_unused = {
+	{
+		.identity = "H15 T8122 27.2 26B123 (iBoot-filled ranges zeroed)",
+		.preload = &ane_h16_preload_26b123_t8122,
+		.build = &ane_h15_build_t8122_26b123,
+	},
 	{
 		.identity = "H15 T8122 27.2 26B123 J615",
 		.preload = &ane_h15_preload_26b123_j615,
@@ -816,7 +845,33 @@ static const struct ane_h16_preload_rule ane_h15_preload_26b123_j516s = {
 	},
 };
 
+/*
+ * The M3 Pro (T6030) 27.2 preload, computed from t603x_ane0_fw_erebus_ls5x
+ * like the T8122 rule (its patchbay and tunables sit 0x260 bytes earlier).
+ */
+static const struct ane_h16_preload_rule ane_h16_preload_26b123_t6030 = {
+	.patchbay_start = 0x65e8,
+	.patchbay_end = 0x6829,
+	.text_zero_start = 0xc573a,
+	.text_zero_end = 0xc575a,
+	.zero_start = 0x18830,
+	.zero_end = 0x18de0,
+	.text_size = 0xc8000,
+	.data_size = 0x2a4000,
+	.digest = {
+		0x1b, 0x2a, 0xd7, 0xea, 0xc6, 0x84, 0x2a, 0x18,
+		0x85, 0x1b, 0xe9, 0x66, 0xa7, 0xd1, 0x66, 0xbd,
+		0x73, 0x7e, 0x43, 0xc2, 0xde, 0xc3, 0xf9, 0x0d,
+		0xdc, 0x6b, 0x6f, 0x0e, 0x82, 0x58, 0x5b, 0x75,
+	},
+};
+
 static const struct ane_h16_profile ane_t6030_profiles_26b123[] __maybe_unused = {
+	{
+		.identity = "H15 T6030 27.2 26B123 (iBoot-filled ranges zeroed)",
+		.preload = &ane_h16_preload_26b123_t6030,
+		.build = &ane_h15_build_t8122_26b123,
+	},
 	{
 		.identity = "H15 T6030 27.2 26B123 J516s",
 		.preload = &ane_h15_preload_26b123_j516s,

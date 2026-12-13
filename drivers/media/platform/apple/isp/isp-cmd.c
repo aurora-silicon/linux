@@ -585,6 +585,33 @@ int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
 	return CISP_SEND_IN(isp, args);
 }
 
+int isp_cmd_ch_distortion_data_get(struct apple_isp *isp, u32 chan, u8 **out)
+{
+	u8 *buf;
+	int err;
+
+	buf = kzalloc(ISP_DISTORTION_DATA_SIZE, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	put_unaligned_le64(CISP_OPCODE(CISP_CMD_CH_DISTORTION_DATA_GET), buf);
+	put_unaligned_le32(chan, buf + 8);
+
+	err = isp_cmd_send_data(isp, buf, ISP_DISTORTION_DATA_SIZE,
+				ISP_DISTORTION_DATA_SIZE, CISP_TIMEOUT);
+	if (err) {
+		kfree(buf);
+		return err;
+	}
+
+	*out = devm_kmemdup(isp->dev, buf, ISP_DISTORTION_DATA_SIZE, GFP_KERNEL);
+	kfree(buf);
+	if (!*out)
+		return -ENOMEM;
+
+	return 0;
+}
+
 int isp_cmd_ch_sif_pixel_format_set(struct apple_isp *isp, u32 chan)
 {
 	struct cmd_ch_sif_pixel_format_set args = {
@@ -815,6 +842,17 @@ int isp_cmd_ch_ae_stability_to_stable_set(struct apple_isp *isp, u32 chan,
 		.opcode = CISP_OPCODE(CISP_CMD_CH_AE_STABILITY_TO_STABLE_SET),
 		.chan = chan,
 		.stability = stability,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_max_frame_rate_allow_set(struct apple_isp *isp, u32 chan,
+					u32 framerate)
+{
+	struct cmd_ch_max_frame_rate_allow_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_MAX_FRAME_RATE_ALLOW),
+		.chan = chan,
+		.framerate = framerate,
 	};
 	return CISP_SEND_IN(isp, args);
 }

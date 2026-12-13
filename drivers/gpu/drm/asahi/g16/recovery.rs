@@ -516,7 +516,7 @@ impl Firmware {
             return;
         };
         let mut nonzero = 0usize;
-        for entry in scan.banks() {
+        for entry in scan.entries() {
             if entry.status == 0 {
                 continue;
             }
@@ -546,7 +546,7 @@ impl Firmware {
         if nonzero == 0 {
             dev_warn!(
                 self.dev(),
-                "G16: fault_scan: all {} banks zero (busy={}, saved_bank={}, event={:#x}, flights={})\n",
+                "G16: fault_scan: all {} scanned banks zero (busy={}, saved_bank={}, event={:#x}, flights={})\n",
                 scan.banks().len(),
                 scan.busy,
                 scan.saved_bank,

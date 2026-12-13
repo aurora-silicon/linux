@@ -1078,6 +1078,10 @@ static int __attribute__((unused)) dcp_direct_crossbar_link(struct apple_dcp *d,
         'static bool dcp_is_typec_output(struct apple_dcp *d);\n'
         'static bool dcpavserv_admission_current(', 1)
     mode_helpers = iomfb[iomfb.index('static struct dcp_display_mode *dcp_modes_snapshot('):iomfb.index('int dcp_get_modes(')]
+    # These publication fixtures model clocked pipes. The real clock check
+    # lives outside the extracted mode helpers and needs the device tree.
+    if 'dcp_ext_unclocked(' in mode_helpers:
+        mode_helpers += '\nstatic bool dcp_ext_unclocked(struct apple_dcp *dcp) { return false; }\n'
     # The link line of a processor whose hardware description asks for it
     # (hw.link_report, T6050's external ones): no processor here does.
     if 'void dcp_link_report(' in mode_helpers:
@@ -1439,6 +1443,8 @@ u32 lane_count, link_rate;''')
 #define trace_dptxport_call_set_link_rate(...) ((void)0)
 /* Not a T8132 dcpext: its DRM outputs never follow this link. */
 static bool dcp_is_t8132_ext(const struct apple_dcp *d) { (void)d; return false; }
+/* No T8132 dcpext release is outstanding on these links. */
+static bool dcp_t8132_link_report_late(struct apple_dcp *d, const char *what) { (void)d; (void)what; return false; }
 /* The J700 lane policy keys on the external H17P profile, not the AFK v2 codec. */
 static bool dcp_is_external_h17p(struct apple_dcp *d) { return d->hw.iomfb_method_profile==2; }
 struct device;

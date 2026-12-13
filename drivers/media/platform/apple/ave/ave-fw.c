@@ -56,6 +56,7 @@ static const u32 ave_known_text_crc[] = {
 	AVE_FW_TEXT_CRC_T6000_26B123, /* encoder firmware macOS 27.2 26B123 / T6000/T6001 */
 	AVE_FW_TEXT_CRC_T8132_26B123, /* encoder firmware macOS 27.2 26B123 / T8132 */
 	AVE_FW_TEXT_CRC_T8142_26B123, /* encoder firmware 9013.55.1, macOS 27.2 26B123 / T8142 */
+	AVE_FW_TEXT_CRC_T8140_26B123, /* encoder firmware macOS 27.2 26B123 / T8140 */
 	AVE_FW_TEXT_CRC_T8152_26B123, /* encoder firmware macOS 27.2 26B123 / T8152 */
 	AVE_FW_TEXT_CRC_T8152_26B7124, /* encoder firmware macOS 27.2 26B7124 / T8152 J804 */
 	0x460c7a7c, /* encoder firmware 6070.11.1 / T6000 */
@@ -789,12 +790,16 @@ static int ave_fw_prepare_restart(struct ave_dev *ave)
 		if (readl(ave->coproc + ave->variant->regs->ctrl))
 			return -EBUSY;
 		/*
-		 * The firmware confirmed its Halt through scratch0, the core
-		 * read back stopped, and runtime PM cycled the VENC power
-		 * before the state left HALTED: the sessions it saw can give
-		 * their memory back now. Without this every 6070 session's
-		 * buffers stayed quarantined until the module was removed.
+		 * Halt clears CTRL in software. Runtime resume can take us out
+		 * of HALTED while the DARTs still hold the shared VENC domain
+		 * on. If our boot argument survived, retry the power cycle
+		 * before reaping sessions or touching the mailbox. The first
+		 * boot has no driver-written argument to check.
 		 */
+		if (ave->fw_ever_ran &&
+		    ave_witness_armed(readl(ave->coproc + ave->variant->regs->boot_arg)))
+			return -EAGAIN;
+
 		ave_sess_reap(ave);
 		status = readl(ave->mbox + AVE_MBOX_STATUS);
 		if (status)
@@ -1033,11 +1038,22 @@ static int ave_fw_boot(struct ave_dev *ave)
 	 */
 	if (t->boot_config && !ave_fw_idle(ave)) {
 		dev_err(ave->dev,
-			"coprocessor is not in its reset state (vcbar %#llx ctrl %#x)\n",
+			"coprocessor is not in its reset state (vcbar %#llx ctrl %#x status %#x scratch0 %#x)\n",
 			readq(ave->coproc + ave->variant->regs->vcbar),
-			readl(ave->coproc + ave->variant->regs->ctrl));
+			readl(ave->coproc + ave->variant->regs->ctrl),
+			readl(ave->mbox + AVE_MBOX_STATUS),
+			readl(ave->mbox + AVE_MBOX_SCRATCH(0)));
 		return -EIO;
 	}
+
+	/*
+	 * No AVE DART stream may bypass or translate outside our domain. Check
+	 * before the first mailbox write so a refused start leaves the core in
+	 * the reset state the next attempt requires.
+	 */
+	ret = ave_dart_audit(ave, "before start");
+	if (ret)
+		return ret;
 
 	/* Clear the SVE idle word first: the codec clocks stay gated otherwise. */
 	if (ave->variant->mbox_idle) {
@@ -1120,10 +1136,6 @@ static int ave_fw_boot(struct ave_dev *ave)
 			return -ENODEV;
 		ave->module_pinned = true;
 	}
-	/* No AVE DART stream may bypass or translate outside our domain. */
-	ret = ave_dart_audit(ave, "before start");
-	if (ret)
-		return ret;
 	/* The coprocessor is in reset: drop every cached translation before it runs. */
 	domain = iommu_get_domain_for_dev(ave->dev);
 	if (domain)

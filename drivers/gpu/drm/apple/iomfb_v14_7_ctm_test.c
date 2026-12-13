@@ -35,7 +35,7 @@ static int v14_ctm_call(struct apple_dcp_v14 *v14, u32 tag, const void *in, u32 
 	}
 	s->calls++;
 	memset(out, 0, out_size);
-	if (tag == v14->board->ctm_set) {
+	if (tag == DCP_V14_CTM_SET) {
 		put_unaligned_le32(s->set_status, out);
 		if (!s->set_status)
 			s->panel_red = red;
@@ -87,12 +87,12 @@ static void v14_ctm_readback_refused(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, s->v14.ctm_disabled);
 	KUNIT_EXPECT_TRUE(test, s->v14.ctm_valid);
 	KUNIT_ASSERT_EQ(test, s->calls, 2U);
-	KUNIT_EXPECT_EQ(test, s->tags[0], s->v14.board->ctm_set);
-	KUNIT_EXPECT_EQ(test, s->tags[1], s->v14.board->ctm_get);
+	KUNIT_EXPECT_EQ(test, s->tags[0], DCP_V14_CTM_SET);
+	KUNIT_EXPECT_EQ(test, s->tags[1], DCP_V14_CTM_GET);
 
 	KUNIT_EXPECT_EQ(test, v14_ctm_send(s, 0), 0);
 	KUNIT_ASSERT_EQ(test, s->calls, 3U);
-	KUNIT_EXPECT_EQ(test, s->tags[2], s->v14.board->ctm_set);
+	KUNIT_EXPECT_EQ(test, s->tags[2], DCP_V14_CTM_SET);
 	KUNIT_EXPECT_EQ(test, s->red[2], 1ULL << 32);
 	KUNIT_EXPECT_EQ(test, s->panel_red, 1ULL << 32);
 	KUNIT_EXPECT_TRUE(test, s->v14.ctm_valid);
@@ -106,7 +106,7 @@ static void v14_ctm_readback_ok(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, v14_ctm_send(s, 1ULL << 31), 0);
 	KUNIT_EXPECT_EQ(test, v14_ctm_send(s, 0), 0);
 	KUNIT_ASSERT_EQ(test, s->calls, 4U);
-	KUNIT_EXPECT_EQ(test, s->tags[3], s->v14.board->ctm_get);
+	KUNIT_EXPECT_EQ(test, s->tags[3], DCP_V14_CTM_GET);
 	KUNIT_EXPECT_EQ(test, s->v14.ctm_readback[0], 1ULL << 32);
 	KUNIT_EXPECT_FALSE(test, s->v14.ctm_get_refused);
 }

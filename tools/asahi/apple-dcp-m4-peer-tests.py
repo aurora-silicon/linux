@@ -78,6 +78,10 @@ static inline void put_unaligned_le64(u64 v, void *p)
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 #define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
 #define check_mul_overflow(a, b, d) __builtin_mul_overflow(a, b, d)
+#define DRM_FORMAT_XRGB8888 0x34325258U
+#define DRM_FORMAT_ARGB8888 0x34325241U
+#define DRM_FORMAT_XRGB2101010 0x30335258U
+#define DRM_FORMAT_ARGB2101010 0x30335241U
 #define DRM_FORMAT_MOD_LINEAR 0ULL
 #define DRM_FORMAT_MOD_APPLE_INTERCHANGE ((0x0cULL << 56) | 3)
 

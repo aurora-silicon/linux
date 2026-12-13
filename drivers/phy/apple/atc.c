@@ -1021,6 +1021,11 @@ struct apple_atcphy {
 	/* T8132: the board wires this port for DisplayPort alt mode */
 	bool t8132_dp_alt;
 	struct atcphy_cio_sleep cio_sleep;
+	/*
+	 * Its router's owner takes the CIO sleep for the suspend-to-idle being entered, as for
+	 * a deep sleep: see apple_atcphy_cio_sleep_plan().
+	 */
+	bool cio_sleep_planned;
 	struct {
 		void __iomem *regs;
 		struct resource *resource;
@@ -9391,11 +9396,71 @@ static bool atcphy_has_t8103_usb3_workaround(const struct atcphy_hw *hw,
  * several, like T8152's ATC power states and PSD service: hold them all on
  * while it is bound, powered up in the order they are listed.
  */
+/*
+ * Legacy T6030 device trees attached the DP-only HDMI PHY (atcphy3) directly
+ * to ps_atc3_common rather than ps_atc3_usb. Wait until the sibling atc3_usb
+ * power-domain provider has finished probing (which raises ps_atc3_usb and
+ * marks it always-on) before touching core MMIO.
+ */
+static int atcphy_wait_t6030_legacy_usb_pd(struct apple_atcphy *atcphy)
+{
+	struct device_node *pd_np __free(device_node) = NULL;
+	struct device_node *usb_np;
+
+	if (!atcphy->dp_only || !of_device_is_compatible(atcphy->np, "apple,t6030-atcphy"))
+		return 0;
+
+	pd_np = of_parse_phandle(atcphy->np, "power-domains", 0);
+	if (!pd_np)
+		return 0;
+
+	for_each_compatible_node(usb_np, NULL, "apple,t6030-pmgr-pwrstate") {
+		struct of_phandle_iterator it;
+		struct platform_device *pd_pdev;
+		const char *label = NULL;
+		bool is_child = false;
+		bool bound;
+		int err;
+
+		if (!of_device_is_available(usb_np))
+			continue;
+		if (of_property_read_string(usb_np, "label", &label) ||
+		    strcmp(label, "atc3_usb"))
+			continue;
+		of_for_each_phandle(&it, err, usb_np, "power-domains",
+				    "#power-domain-cells", -1) {
+			if (it.node == pd_np) {
+				of_node_put(it.node);
+				is_child = true;
+				break;
+			}
+		}
+		if (!is_child)
+			continue;
+
+		pd_pdev = of_find_device_by_node(usb_np);
+		of_node_put(usb_np);
+		if (!pd_pdev)
+			return -EPROBE_DEFER;
+		device_lock(&pd_pdev->dev);
+		bound = device_is_bound(&pd_pdev->dev);
+		device_unlock(&pd_pdev->dev);
+		put_device(&pd_pdev->dev);
+		return bound ? 0 : -EPROBE_DEFER;
+	}
+
+	return 0;
+}
+
 static int atcphy_probe_power_domains(struct apple_atcphy *atcphy)
 {
 	struct dev_pm_domain_attach_data pd_data = { .pd_flags = PD_FLAG_DEV_LINK_ON };
 	struct dev_pm_domain_list *pd_list;
 	int ret;
+
+	ret = atcphy_wait_t6030_legacy_usb_pd(atcphy);
+	if (ret)
+		return ret;
 
 	/*
 	 * A CIO-only PHY powers its domains only while it runs CIO mode or the
@@ -10263,15 +10328,45 @@ static struct apple_atcphy *atcphy_from_cio_phy(struct phy *phy)
 	return atcphy->hw->gen == ATCPHY_GENERATION_T8132 ? atcphy : NULL;
 }
 
+/*
+ * Set by the router's owner at PM_SUSPEND_PREPARE, ahead of the USB controller's notifier, and
+ * cleared at PM_POST_SUSPEND: the suspend-to-idle being entered takes the router's CIO sleep, as
+ * a deep sleep does, so the PHY is powered down for it. The controller asks at the same event
+ * (apple_atcphy_cio_sleep_planned()) and stops its host first, as for a deep sleep: the CIO
+ * sleep refuses to power the PHY off under a running host.
+ */
+void apple_atcphy_cio_sleep_plan(struct phy *phy, bool planned)
+{
+	struct apple_atcphy *atcphy = atcphy_from_cio_phy(phy);
+
+	if (!atcphy)
+		return;
+	guard(mutex)(&atcphy->lock);
+	WRITE_ONCE(atcphy->cio_sleep_planned, planned);
+}
+EXPORT_SYMBOL_GPL(apple_atcphy_cio_sleep_plan);
+
+/* Takes no lock: the controller asks under its own spinlock, later in the same notifier chain. */
+bool apple_atcphy_cio_sleep_planned(struct phy *usb2_phy)
+{
+	struct apple_atcphy *atcphy = atcphy_from_usb2_phy(usb2_phy);
+
+	return atcphy && READ_ONCE(atcphy->cio_sleep_planned);
+}
+EXPORT_SYMBOL_GPL(apple_atcphy_cio_sleep_planned);
+
 int apple_atcphy_cio_prepare(struct phy *phy)
 {
 	struct apple_atcphy *atcphy = atcphy_from_cio_phy(phy);
 	struct atcphy_cio_sleep *s;
 
 	/* The same test as its host's, so the two never disagree about a sleep. */
-	if (!atcphy || pm_suspend_target_state != PM_SUSPEND_MEM)
+	if (!atcphy)
 		return -EOPNOTSUPP;
 	guard(mutex)(&atcphy->lock);
+	if (pm_suspend_target_state != PM_SUSPEND_MEM &&
+	    (pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !atcphy->cio_sleep_planned))
+		return -EOPNOTSUPP;
 	s = &atcphy->cio_sleep;
 	if (s->prepared || !atcphy->t8132_common_owned || !atcphy->cio_tunables ||
 	    atcphy->t8132_failed || atcphy->mode_dirty || atcphy->pipe_pending ||
@@ -10643,6 +10738,7 @@ static const struct dev_pm_ops atcphy_pm_ops = {
 
 static const struct atcphy_hw atcphy_hw_t8103 = {
 	.gen = ATCPHY_GENERATION_T8103,
+	.no_ss_device = true,
 	.aciophy_lane_mode = ACIOPHY_LANE_MODE_T8103,
 	.aciophy_crossbar = ACIOPHY_CROSSBAR_T8103,
 	.configure_post_tunable = atcphy_configure_post_tunable_t8103,

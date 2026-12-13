@@ -458,7 +458,8 @@ static void topology_route_disable_cleanup_test(struct kunit *test)
 /*
  * apple_typec_port_rgb8_only(): a Type-C port is 8-bit RGB only if one of
  * the pipelines in scope (all of them, or only @pipeline) is a candidate for
- * the port and runs the native26 (ext26) IOMFB method set.
+ * the port and runs the native26 (ext26) IOMFB method set or is a 14.7
+ * external pipe.
  */
 enum { RGB8_PLAIN, RGB8_EXT26, RGB8_NODATA, RGB8_PIPES };
 enum { RGB8_BOTH, RGB8_PLAIN_ONLY, RGB8_NODATA_EXT26, RGB8_NONE, RGB8_PORTS };
@@ -575,6 +576,17 @@ static void topology_rgb8_only_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_typec_port_rgb8_only(all, 3, NULL, none));
 	KUNIT_EXPECT_FALSE(test, apple_typec_port_rgb8_only(all, 3, NULL,
 							    t->first + RGB8_PORTS));
+
+	/* A 14.7 external pipe has no PQ or 10-bit output either */
+	t->dcp[RGB8_PLAIN].fw_compat = DCP_FIRMWARE_V_14_7;
+	t->dcp[RGB8_PLAIN].external = true;
+	t->dcp[RGB8_PLAIN].external_native = true;
+	KUNIT_EXPECT_TRUE(test, apple_typec_port_rgb8_only(all, 3, plain, both));
+	KUNIT_EXPECT_TRUE(test, apple_typec_port_rgb8_only(all, 3, NULL, plain_only));
+	/* Only an external one: not the 14.7 panel DCP */
+	t->dcp[RGB8_PLAIN].external = false;
+	t->dcp[RGB8_PLAIN].external_native = false;
+	KUNIT_EXPECT_FALSE(test, apple_typec_port_rgb8_only(all, 3, NULL, plain_only));
 }
 
 static struct kunit_case dcp_topology_cases[] = {
