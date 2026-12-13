@@ -835,6 +835,10 @@ pub(crate) struct ClassicEngineTrack {
     /// The queue whose render priming its pair's parameter buffer waits for the engine to drain,
     /// and the fence it waits for: no other queue publishes meanwhile (`drain_holder`).
     drain_for: Option<ClassicWaiter>,
+    /// Monotonic count of Classic command publications (renders + computes), used to age waiting
+    /// lower-priority queues so they cannot starve under sustained higher-priority load
+    /// (linux#5432, linux#5581).
+    pub_turn: u64,
 }
 
 /// The queue a Classic claim is for and its priority class: `REALTIME - priority` (HIGH 1, MEDIUM
@@ -854,6 +858,17 @@ struct ClassicWaiter {
     prio: u8,
     waits: Option<Fence>,
     since: u64,
+    since_turn: u64,
+}
+
+/// Publications a waiting Classic queue may wait before its effective priority rises one level
+/// (stock `AGE_TURNS`, g16/engine.rs, linux#5432 / linux#5581).
+pub(crate) const CLASSIC_AGE_TURNS: u64 = 64;
+
+/// Effective priority class (smaller = higher priority) after waiting `waited_turns` publications.
+pub(crate) fn classic_effective_prio(prio: u8, waited_turns: u64) -> u8 {
+    let levels = u8::try_from(waited_turns / CLASSIC_AGE_TURNS).unwrap_or(u8::MAX);
+    prio.saturating_sub(levels)
 }
 
 /// How long a waiter that waits for no fence stays ahead of lower classes: its worker retries
@@ -934,6 +949,7 @@ impl ClassicEngineTrack {
             waiting: KVec::new(),
             initbm: None,
             drain_for: None,
+            pub_turn: 0,
         }
     }
 
@@ -975,6 +991,7 @@ impl ClassicEngineTrack {
             prio: turn.prio,
             waits,
             since: now,
+            since_turn: self.pub_turn,
         });
     }
 
@@ -1058,6 +1075,7 @@ impl ClassicEngineTrack {
                 prio: turn.prio,
                 waits,
                 since: now,
+                since_turn: self.pub_turn,
             },
             GFP_KERNEL,
         );
@@ -1068,9 +1086,25 @@ impl ClassicEngineTrack {
         self.waiting.retain(|w| w.queue != queue);
     }
 
-    /// Whether another VM's queue of a higher class waits for the slot (`classic_outranked`).
-    fn outranked(&self, vm_id: u32, prio: u8) -> bool {
-        classic_outranked(vm_id, prio, self.waiting.iter().map(|w| (w.vm_id, w.prio)))
+    /// Whether another VM's queue of a higher aged class waits for the slot (`classic_outranked`,
+    /// aged by `CLASSIC_AGE_TURNS` per priority level so lower priorities cannot starve).
+    fn outranked(&self, turn: ClassicTurn, vm_id: u32) -> bool {
+        let my_waited = self
+            .waiting
+            .iter()
+            .find(|w| w.queue == turn.queue)
+            .map_or(0, |w| self.pub_turn.saturating_sub(w.since_turn));
+        let my_eff = classic_effective_prio(turn.prio, my_waited);
+        classic_outranked(
+            vm_id,
+            my_eff,
+            self.waiting.iter().map(|w| {
+                (
+                    w.vm_id,
+                    classic_effective_prio(w.prio, self.pub_turn.saturating_sub(w.since_turn)),
+                )
+            }),
+        )
     }
 
     /// What a render of `vm_id` (with mesh shading if `mesh`) waits for: other VMs' running
@@ -1121,6 +1155,7 @@ impl ClassicEngineTrack {
     /// A render of `vm_id` was published with `fence`, under its claim; `initbm` when it
     /// initializes its pair's parameter buffer (`initbm_blocker`).
     pub(crate) fn note_render(&mut self, vm_id: u32, fence: &Fence, mesh: bool, initbm: bool) {
+        self.pub_turn = self.pub_turn.wrapping_add(1);
         note_newest(&mut self.active_renders, vm_id, fence);
         if mesh {
             note_newest(&mut self.active_mesh, vm_id, fence);
@@ -7835,7 +7870,7 @@ impl Firmware {
             return Ok(ClassicClaim::Blocked(f));
         }
         /* The slot is free: a higher class of another VM waiting for it goes first. */
-        if tr.outranked(vm_id, turn.prio) {
+        if tr.outranked(turn, vm_id) {
             tr.note_waiter(turn, vm_id, None, now);
             return Ok(ClassicClaim::Blocked(None));
         }
@@ -7912,7 +7947,7 @@ impl Firmware {
             tr.note_waiter(turn, vm_id, Some(f.clone()), now);
             return Ok(ClassicClaim::Blocked(Some(f)));
         }
-        if peer || tr.outranked(vm_id, turn.prio) {
+        if peer || tr.outranked(turn, vm_id) {
             /* Another VM publishing, or a higher class of another VM waiting: it goes first. */
             tr.note_waiter(turn, vm_id, None, now);
             return Ok(ClassicClaim::Blocked(None));
@@ -7948,6 +7983,7 @@ impl Firmware {
                 .retain(|(_, f)| !shim::fence_is_signaled(f.raw()));
             let _ = tr.active_rt.push_within_capacity((vm_id, fence.clone()));
         }
+        tr.pub_turn = tr.pub_turn.wrapping_add(1);
         let _ = tr.active_comps.push_within_capacity((vm_id, fence));
     }
 

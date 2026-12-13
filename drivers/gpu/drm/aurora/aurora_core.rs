@@ -14431,4 +14431,20 @@ mod tests {
         assert!(m5.is_m5_family() && m5.max_mesh_workgroups == 0);
         assert!(ring::RenderLimits::of(m5).render_flags & MESH != 0);
     }
+
+    #[test]
+    fn test_classic_priority_aging() {
+        use fw::{classic_effective_prio as eff, classic_outranked as outranked, CLASSIC_AGE_TURNS as AGE};
+        assert_eq!(eff(3, 0), 3);
+        assert_eq!(eff(3, AGE - 1), 3);
+        assert_eq!(eff(3, AGE), 2);
+        assert_eq!(eff(3, 2 * AGE), 1);
+        assert_eq!(eff(3, 10 * AGE), 0);
+
+        /* LOW (3) waiting 64 turns rises to MEDIUM (2), so MEDIUM no longer outranks it. */
+        assert!(outranked(1, eff(3, AGE - 1), [(2, eff(2, 0))]));
+        assert!(!outranked(1, eff(3, AGE), [(2, eff(2, 0))]));
+        /* Waiting 128 turns rises to HIGH (1), outranking a freshly arriving MEDIUM (2). */
+        assert!(outranked(2, eff(2, 0), [(1, eff(3, 2 * AGE))]));
+    }
 }
