@@ -1889,14 +1889,12 @@ struct apple_dcp {
 	unsigned int link_recovery_snap;
 	/*
 	 * A Type-C display whose last mode set timed out or failed, tracked
-	 * only for the outputs dcp_typec_recovers_modeset() covers: its next
-	 * hotplug retrain power-cycles the CRTC, and if the firmware drops the
-	 * display with the cable still in, its link is connected again once
-	 * (typec_failed_relink). Both end with a mode set that works, or with
-	 * a real unplug (dcp_dptx_unplug_oob()).
+	 * only for the outputs dcp_typec_recovers_modeset() covers: its link
+	 * is connected again a few times (dcp_link_recovery_failed()), and its
+	 * next hotplug retrain power-cycles the CRTC. Both end with a mode set
+	 * that works, or with a real unplug (dcp_dptx_unplug_oob()).
 	 */
 	bool typec_modeset_failed;
-	bool typec_failed_relink;
 	/*
 	 * The link recovery disconnected the display: the connect after it is
 	 * not a replug and does not start a new hotplug retrain window

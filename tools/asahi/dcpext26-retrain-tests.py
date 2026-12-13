@@ -15,6 +15,14 @@ if '--negative-control' in sys.argv:
     a = body.index('\t} else if (dcp_is_ext26(dcp) && crtc && crtc->state &&')
     b = body.index('\t} else if (dcp_ext_relinks(dcp) && crtc && crtc->state &&', a)
     body = body[:a] + body[b:]
+if '--arm-on-success' in sys.argv:
+    old = '\tif (ret) {\n\t\tWRITE_ONCE(dcp->typec_modeset_failed, true);'
+    assert body.count(old) == 1
+    body = body.replace(old, '\tif (true) {\n\t\tWRITE_ONCE(dcp->typec_modeset_failed, true);')
+if '--arm-h17p' in sys.argv:
+    old = ' &&\n\t       dcp->fw_compat != DCP_FIRMWARE_H17P && !dcp_is_usb4_output(dcp);'
+    assert body.count(old) == 1
+    body = body.replace(old, ';')
 
 pre = r'''
 #include <assert.h>
@@ -22,7 +30,10 @@ pre = r'''
 #include <stdbool.h>
 #include <errno.h>
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define atomic_inc(v) ((*(v))++)
 #define DCP_TUNNEL_POWER_CYCLES 2
+enum { DCP_FIRMWARE_V_13_5 = 135, DCP_FIRMWARE_H17P = 170 };
 struct mode { int id; };
 struct device { int unused; };
 struct drm_device { int unused; };
@@ -34,10 +45,14 @@ struct drm_connector_state { struct drm_crtc *crtc; int link_status; };
 struct apple_connector { struct { struct drm_device *dev; struct drm_connector_state *state; } base; };
 struct apple_dcp { bool native, admitted, external_stopped, main_display, external_native;
 		   bool typec_modeset_failed; unsigned int tunnel_power_cycles; struct device *dev;
+		   unsigned int fw_compat, link_recovery_tries; int modesets_done;
 		   struct { bool valid; } mode_state; };
 struct drm_mode_set { struct drm_crtc *crtc; };
 static int resets, toggles, releases, transition;
-static bool lost, unlisted, follows, t604x = true, typec = true, retained, t6020;
+static bool lost, unlisted, follows, t604x = true, typec = true, retained, t6020, usb4;
+static int recoveries;
+static bool __attribute__((unused)) dcp_is_usb4_output(struct apple_dcp *d) { return usb4; }
+static void dcp_link_recovery_failed(struct apple_dcp *d) { assert(d->typec_modeset_failed); recoveries++; }
 static int power_cycles_logged;
 static struct apple_dcp *current;
 static void acquire(void) {
@@ -133,7 +148,28 @@ int main(void) {
  typec=false; assert(!dcp_retrain_power_cycles(&d)); typec=true;
  d.typec_modeset_failed=false; assert(!dcp_retrain_power_cycles(&d));
  /* A rebuilt T6020 tunnel power-cycles whatever its mode set did. */
- t6020=true; assert(dcp_retrain_power_cycles(&d));
+ t6020=true; assert(dcp_retrain_power_cycles(&d)); t6020=false;
+
+ /* The link recovery is armed by a failed mode set only, and a working one ends it. */
+ d.fw_compat=DCP_FIRMWARE_V_13_5; d.tunnel_power_cycles=2; d.link_recovery_tries=3;
+ dcp_typec_modeset_done(&d,0);
+ assert(!recoveries && !d.typec_modeset_failed && d.tunnel_power_cycles==2 &&
+        d.link_recovery_tries==3 && !d.modesets_done);
+ dcp_typec_modeset_done(&d,-ETIMEDOUT);
+ assert(recoveries==1 && d.typec_modeset_failed);
+ dcp_typec_modeset_done(&d,-ETIMEDOUT);
+ assert(recoveries==2 && d.typec_modeset_failed);
+ dcp_typec_modeset_done(&d,0);
+ assert(recoveries==2 && !d.typec_modeset_failed && !d.tunnel_power_cycles &&
+        !d.link_recovery_tries && d.modesets_done==1);
+ /* Not on outputs whose owners connect them again. */
+ d.main_display=true; dcp_typec_modeset_done(&d,-ETIMEDOUT); d.main_display=false;
+ d.external_native=true; dcp_typec_modeset_done(&d,-ETIMEDOUT); d.external_native=false;
+ retained=true; dcp_typec_modeset_done(&d,-ETIMEDOUT); retained=false;
+ typec=false; dcp_typec_modeset_done(&d,-ETIMEDOUT); typec=true;
+ usb4=true; dcp_typec_modeset_done(&d,-ETIMEDOUT); usb4=false;
+ d.fw_compat=DCP_FIRMWARE_H17P; dcp_typec_modeset_done(&d,-ETIMEDOUT);
+ assert(recoveries==2 && !d.typec_modeset_failed);
 }
 '''
 with tempfile.TemporaryDirectory() as t:
@@ -145,4 +181,4 @@ with tempfile.TemporaryDirectory() as t:
     result = subprocess.run([str(p.with_suffix(''))])
     if result.returncode:
         sys.exit(1)
-print('PASS native26 retrain: lock-wait layout restart, fresh READY, completed commit, classic reset/power cycle, unlisted mode on T604x, Type-C failed mode set power cycle')
+print('PASS native26 retrain: lock-wait layout restart, fresh READY, completed commit, classic reset/power cycle, unlisted mode on T604x, Type-C failed mode set power cycle, link recovery armed by a failed mode set only')

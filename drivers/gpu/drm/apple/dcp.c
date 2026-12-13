@@ -4579,19 +4579,18 @@ out_unlock:
 #define DCP_LINK_RECOVERY_DELAY_MS	2000
 
 /*
- * Connect the link of a Type-C display again, as a replug does, unless a
- * mode set completed in between. Returns whether it was queued.
+ * Connect the link of a Type-C display again, as a replug does, in
+ * @delay_ms, unless a mode set completed in between.
  */
-bool dcp_link_recovery_queue(struct apple_dcp *dcp)
+static void dcp_link_recovery_queue(struct apple_dcp *dcp, unsigned int delay_ms)
 {
 	if (dcp->main_display || !dcp_is_typec_output(dcp) ||
 	    !READ_ONCE(dcp->typec_cable_connected) ||
 	    dcp->link_recovery_tries >= DCP_LINK_RECOVERY_TRIES)
-		return false;
+		return;
 	dcp->link_recovery_snap = atomic_read(&dcp->modesets_done);
 	mod_delayed_work(system_freezable_wq, &dcp->link_recovery_wq,
-			 msecs_to_jiffies(DCP_LINK_RECOVERY_DELAY_MS));
-	return true;
+			 msecs_to_jiffies(delay_ms));
 }
 
 /*
@@ -4603,7 +4602,41 @@ bool dcp_link_recovery_queue(struct apple_dcp *dcp)
 void dcp_link_recovery_schedule(struct apple_dcp *dcp)
 {
 	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP)
-		dcp_link_recovery_queue(dcp);
+		dcp_link_recovery_queue(dcp, DCP_LINK_RECOVERY_DELAY_MS);
+}
+
+/*
+ * A mode set of a Type-C display failed (dcp_typec_modeset_done()). The
+ * firmware then drops the display with the cable still in, or keeps it
+ * connected with no mode, and in neither case does an HPD edge follow:
+ * connect the link again from here, DCP_LINK_RECOVERY_DELAY_MS after the
+ * failure, doubled for each try already made (2, 4, 8 and 16 s), until a
+ * mode set works. After DCP_LINK_RECOVERY_TRIES the display is left alone
+ * until a mode set works or it is unplugged.
+ */
+void dcp_link_recovery_failed(struct apple_dcp *dcp)
+{
+	dcp_link_recovery_queue(dcp, DCP_LINK_RECOVERY_DELAY_MS <<
+				dcp->link_recovery_tries);
+}
+
+/*
+ * A recovery after a failed mode set leaves alone what dcp_typec_dropped_work()
+ * leaves alone, and a CRTC that userspace turned off while the display stayed
+ * connected (a DPMS off). A display the firmware dropped is connected again
+ * with its CRTC off: userspace turns the CRTC off when the display leaves.
+ */
+static bool dcp_link_recovery_allowed(struct apple_dcp *dcp)
+{
+	struct apple_connector *connector = READ_ONCE(dcp->connector);
+
+	if (!READ_ONCE(dcp->typec_modeset_failed))
+		return true;
+	guard(mutex)(&dcp->hpd_mutex);
+	return dcp->typec_work_enabled && !dcp->ext_idle_paused &&
+	       !READ_ONCE(dcp->crashed) && !READ_ONCE(dcp->typec_hpd_held) &&
+	       !READ_ONCE(dcp->typec_follow_retiring) && connector &&
+	       !(READ_ONCE(connector->connected) && READ_ONCE(dcp->typec_crtc_off));
 }
 
 static void dcp_link_recovery_work(struct work_struct *work)
@@ -4612,15 +4645,21 @@ static void dcp_link_recovery_work(struct work_struct *work)
 					     struct apple_dcp, link_recovery_wq);
 	struct platform_device *pdev = to_platform_device(dcp->dev);
 
+	/* A mode set in flight re-arms the recovery itself if it fails. */
 	if (!READ_ONCE(dcp->typec_cable_connected) ||
-	    atomic_read(&dcp->modesets_done) != dcp->link_recovery_snap)
+	    atomic_read(&dcp->modesets_done) != dcp->link_recovery_snap ||
+	    READ_ONCE(dcp->mode_state.changing) || !dcp_link_recovery_allowed(dcp))
 		return;
-	dev_info(dcp->dev, "link recovery %u: connecting the display again\n",
-		 ++dcp->link_recovery_tries);
+	dcp->link_recovery_tries++;
+	dev_info(dcp->dev, "link recovery %u/%u: connecting the display again\n",
+		 dcp->link_recovery_tries, DCP_LINK_RECOVERY_TRIES);
 	WRITE_ONCE(dcp->link_recovery_unplug, true);
 	dcp_dptx_disconnect_oob(pdev, 0);
 	msleep(500);
 	dcp_dptx_connect_oob(pdev, 0);
+	/* The next try, if no mode set comes of this one. */
+	if (READ_ONCE(dcp->typec_modeset_failed))
+		dcp_link_recovery_failed(dcp);
 }
 
 /* The end of a stopped retrain window (dcp_hotplug_retrain_allowed()). */
@@ -4630,10 +4669,7 @@ static void dcp_hotplug_retrain_retry_work(struct work_struct *work)
 					     hotplug_retrain_retry_wq);
 	struct apple_connector *connector = READ_ONCE(dcp->connector);
 
-	/* Also a reconnect the window refused (typec_failed_relink, dcp_hotplug()). */
-	if (connector && (READ_ONCE(connector->connected) ||
-			  (READ_ONCE(dcp->typec_failed_relink) &&
-			   dcp->link_recovery_tries < DCP_LINK_RECOVERY_TRIES)))
+	if (connector && READ_ONCE(connector->connected))
 		schedule_work(&connector->hotplug_wq);
 }
 
@@ -5530,13 +5566,15 @@ int dcp_dptx_unplug_oob(struct platform_device *pdev, u32 port)
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 
 	/*
-	 * The failed mode set was the display's that left, not the next one's.
-	 * Not in dcp_dptx_drop_oob(): the link recovery drops the link too, and
-	 * the retrain after its reconnect still needs the power cycle.
+	 * The failed mode set was the display's that left, not the next one's,
+	 * and the next one gets its own link recoveries. Not in
+	 * dcp_dptx_drop_oob(): the link recovery drops the link too, and the
+	 * retrain after its reconnect still needs the power cycle.
 	 */
 	WRITE_ONCE(dcp->typec_modeset_failed, false);
-	WRITE_ONCE(dcp->typec_failed_relink, false);
 	WRITE_ONCE(dcp->link_recovery_unplug, false);
+	cancel_delayed_work(&dcp->link_recovery_wq);
+	dcp->link_recovery_tries = 0;
 	return dcp_dptx_drop_oob(pdev, port, true);
 }
 

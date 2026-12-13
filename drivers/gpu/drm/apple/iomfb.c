@@ -3384,16 +3384,18 @@ static int dcp_release_crtc(struct drm_crtc *crtc, struct drm_modeset_acquire_ct
 }
 
 /*
- * A Type-C output whose failed mode sets the hotplug worker recovers: not
- * the main display, and not an external processor with a recovery of its
- * own (a retained external pipe is powered on for each mode set by
+ * A Type-C output whose failed mode sets the driver recovers: not the main
+ * display, not an external processor with a recovery of its own (a
+ * retained external pipe is powered on for each mode set by
  * dcp_external_recover(), a native one retries its mode set through
- * dcp_external_retry()).
+ * dcp_external_retry()), and, as for dcp_typec_probe_dropped(), neither
+ * H17P nor a USB4 tunnel, whose owners connect them again.
  */
 static bool dcp_typec_recovers_modeset(struct apple_dcp *dcp)
 {
 	return !dcp->main_display && dcp_is_typec_output(dcp) &&
-	       !dcp_is_retained_external(dcp) && !dcp->external_native;
+	       !dcp_is_retained_external(dcp) && !dcp->external_native &&
+	       dcp->fw_compat != DCP_FIRMWARE_H17P && !dcp_is_usb4_output(dcp);
 }
 
 /*
@@ -3407,6 +3409,30 @@ static bool dcp_typec_last_modeset_failed(struct apple_dcp *dcp)
 {
 	return dcp_typec_recovers_modeset(dcp) &&
 	       READ_ONCE(dcp->typec_modeset_failed);
+}
+
+/*
+ * The end of a mode set of such an output. A failed one starts the link
+ * recovery (dcp_link_recovery_failed()), since no HPD edge follows it. The
+ * mode set that works after it ends the recovery and gives its power
+ * cycles and reconnects back: the hotplugs of a wake come before its mode
+ * set, never with the mode valid, so dcp_hotplug() would not give them
+ * back. The count of completed mode sets drops a reconnect still pending
+ * in dcp_link_recovery_work().
+ */
+static void dcp_typec_modeset_done(struct apple_dcp *dcp, int ret)
+{
+	if (!dcp_typec_recovers_modeset(dcp))
+		return;
+	if (ret) {
+		WRITE_ONCE(dcp->typec_modeset_failed, true);
+		dcp_link_recovery_failed(dcp);
+	} else if (READ_ONCE(dcp->typec_modeset_failed)) {
+		WRITE_ONCE(dcp->typec_modeset_failed, false);
+		dcp->tunnel_power_cycles = 0;
+		dcp->link_recovery_tries = 0;
+		atomic_inc(&dcp->modesets_done);
+	}
 }
 
 /*
@@ -4072,28 +4098,6 @@ void dcp_hotplug(struct work_struct *work)
 	 */
 	if (!READ_ONCE(connector->connected) && dcp_ext_relinks(dcp))
 		cancel_delayed_work(&dcp->link_recovery_wq);
-	/*
-	 * The firmware can follow a failed mode set by dropping the display
-	 * itself ("display HPD removed") while the cable stays in. No new HPD
-	 * edge comes then, and the display stays dark until a replug. Connect
-	 * the link again, once, as a replug does: the retrain that answers its
-	 * HPD power-cycles the CRTC (dcp_retrain_power_cycles()).
-	 */
-	if (!notify_only && !READ_ONCE(connector->connected) &&
-	    dcp_typec_last_modeset_failed(dcp) &&
-	    READ_ONCE(dcp->typec_failed_relink) && !dcp_ext_relinks(dcp) &&
-	    !READ_ONCE(dcp->typec_crtc_off) &&
-	    READ_ONCE(dcp->typec_cable_connected)) {
-		/* A reconnect counts against the retrain window too. */
-		bool queued = dcp_hotplug_retrain_allowed(dcp) &&
-			      dcp_link_recovery_queue(dcp);
-
-		if (queued) {
-			WRITE_ONCE(dcp->typec_failed_relink, false);
-			dev_info(dcp->dev,
-				 "link recovery: the display left after a failed mode set\n");
-		}
-	}
 
 	/* An unplugged sink ends its HDCP session; a new link brings another. */
 	if (!READ_ONCE(connector->connected)) {
@@ -7474,27 +7478,7 @@ static int dcp_crtc_modeset(struct drm_crtc *crtc,
 
 	action = dcp_mode_finish(&dcp->mode_state, !ret, dcp->connector ?
 				&dcp->connector->connected : NULL);
-	/*
-	 * A Type-C display: a failed mode set arms the recovery in
-	 * dcp_hotplug(), and the mode set that works after it ends the
-	 * recovery and gives its power cycles and reconnects back. The
-	 * hotplugs of a wake come before its mode set, never with the mode
-	 * valid, so dcp_hotplug() would not give the power cycles back. The
-	 * count of completed mode sets drops a reconnect still pending in
-	 * dcp_link_recovery_work(): the display works again.
-	 */
-	if (dcp_typec_recovers_modeset(dcp)) {
-		if (ret) {
-			WRITE_ONCE(dcp->typec_modeset_failed, true);
-			WRITE_ONCE(dcp->typec_failed_relink, true);
-		} else if (READ_ONCE(dcp->typec_modeset_failed)) {
-			WRITE_ONCE(dcp->typec_modeset_failed, false);
-			WRITE_ONCE(dcp->typec_failed_relink, false);
-			dcp->tunnel_power_cycles = 0;
-			dcp->link_recovery_tries = 0;
-			atomic_inc(&dcp->modesets_done);
-		}
-	}
+	dcp_typec_modeset_done(dcp, ret);
 	/* A successful mode set makes the CRTC owner of this Type-C session. */
 	if (!ret && dcp_is_typec_output(dcp))
 		dcp_typec_claim(dcp);
