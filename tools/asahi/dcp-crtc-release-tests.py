@@ -72,6 +72,10 @@ if '--recovery-drop-unchecked' in sys.argv:
 if '--recovery-keeps-unplug-mark' in sys.argv:
     mutate('dcp.c', '\t\t\tWRITE_ONCE(dcp->link_recovery_unplug, false);\n\t\t\treturn false;',
            '\t\t\treturn false;')
+if '--recovery-connect-asleep' in sys.argv:
+    mutate('dcp.c', '\tif (dcp_ext_idle_wake(dcp)) {\n\t\tWRITE_ONCE(dcp->link_recovery_reconnect', '\tif (false) {\n\t\tWRITE_ONCE(dcp->link_recovery_reconnect')
+if '--recovery-desktop-reattaches' in sys.argv:
+    mutate('dcp.c', '\t\tif (!unplugged)\n\t\t\tdcp_dptx_connect_oob(pdev, 0);', '\t\tif (!unplugged || true)\n\t\t\tdcp_dptx_connect_oob(pdev, 0);')
 if '--ignore-replug' in sys.argv:
     mutate('iomfb.c', "\t      READ_ONCE(dcp->typec_cable_connected)) && conn->state)",
            "\t      false) && conn->state)")
@@ -327,6 +331,9 @@ static void dcp_typec_cancel_dropped_probe_locked(struct apple_dcp *d)
 	d->typec_dropped_wq.work.pending = false;
 	dcp_relink_probe_cancel(&d->relink, true);
 }
+/* A dcpext that idles with no display: the connect has to wake it first. */
+static int idle_wakes, idle_wake_ret;
+static int dcp_ext_idle_wake(struct apple_dcp *d) { (void)d; idle_wakes++; return idle_wake_ret; }
 static void dcp_link_recovery_replugged_locked(struct apple_dcp *dcp);
 static bool dcp_link_recovery_connect(struct apple_dcp *dcp, u64 generation);
 static bool dcp_link_recovery_drop_locked(struct apple_dcp *dcp, u64 generation);
@@ -418,7 +425,7 @@ main = r'''
 static void unlock(void) { locks_busy = false; }
 static void reset(void)
 {
-	releases = hotplugs = detaches = connects = 0;
+	releases = hotplugs = detaches = connects = idle_wakes = idle_wake_ret = 0;
 	drm.master = NULL;
 	during_wait = NULL;
 	locks_busy = false;
@@ -522,6 +529,9 @@ int main(void)
 	reset(); dcp_link_recovery_work(&dcp.link_recovery_wq.work);
 	check("a link recovery keeps it", kept());
 	check("a link recovery marks the connect it makes as no replug", dcp.link_recovery_unplug);
+	reset(); during_wait = unplug; dcp_link_recovery_work(&dcp.link_recovery_wq.work);
+	check("an unplug while a link recovery waits connects nothing",
+	      !connects && !dcp.typec_cable_connected);
 	reset(); SINK_IRQ(&dcp);
 	check("a sink IRQ the firmware did not take keeps it", kept());
 
@@ -558,8 +568,12 @@ int main(void)
 	}
 	reset(); failed_modeset(); dropped(); dcp_link_recovery_arm(&dcp);
 	check("a display dropped with its CRTC off is connected again",
-	      recovery_runs() == 2000 && connects == 1 && con.connected &&
+	      recovery_runs() == 2000 && connects == 1 && con.connected && idle_wakes == 1 &&
 	      dcp.link_recovery_wq.work.pending && queued_ms == 4000);
+	reset(); failed_modeset(); dropped(); dcp_link_recovery_arm(&dcp); idle_wake_ret = -EIO;
+	check("a processor that does not wake for the connect ends the recovery",
+	      recovery_runs() == 2000 && !connects && !dcp.link_recovery_reconnect &&
+	      !dcp.link_recovery_unplug && !dcp.link_recovery_wq.work.pending);
 	reset(); failed_modeset(); dcp_link_recovery_arm(&dcp);
 	dcp.modesets_done++; dcp.typec_modeset_failed = false;
 	check("a mode set that works first drops the try",

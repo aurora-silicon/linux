@@ -4661,7 +4661,8 @@ static void dcp_link_recovery_replugged_locked(struct apple_dcp *dcp)
  * A recovery after a failed mode set leaves alone an output whose Type-C
  * work is stopped or paused, a crashed processor, an HPD held low for a
  * placeholder EDID, a route handed to another CRTC, a mode set in flight
- * (its own failure arms the recovery again), and a CRTC that userspace
+ * (before the recovery's drop, its own failure arms the recovery again;
+ * after it, the connect stays owed), and a CRTC that userspace
  * turned off while the display stayed connected (a DPMS off). A display
  * the firmware dropped is connected again with its CRTC off: userspace
  * turns the CRTC off when the display leaves.
@@ -4707,6 +4708,9 @@ static bool dcp_link_recovery_drop_locked(struct apple_dcp *dcp, u64 generation)
 	    (READ_ONCE(dcp->typec_modeset_failed) &&
 	     !dcp_link_recovery_allowed_locked(dcp)))
 		return false;
+	/* An unplug from here on is seen by dcp_link_recovery_connect(). */
+	scoped_guard(spinlock_irqsave, &dcp->relink_lock)
+		dcp->link_recovery_unplug_at = 0;
 	WRITE_ONCE(dcp->link_recovery_unplug, true);
 	return true;
 }
@@ -4719,7 +4723,7 @@ static void dcp_link_recovery_work(struct work_struct *work)
 	bool failed = READ_ONCE(dcp->typec_modeset_failed);
 	unsigned int tries;
 	u64 generation;
-	bool owed;
+	bool owed, unplugged;
 
 	if (failed && dcp_link_recovery_busy(dcp)) {
 		dcp_link_recovery_arm(dcp);
@@ -4741,8 +4745,9 @@ static void dcp_link_recovery_work(struct work_struct *work)
 		    dcp->link_recovery_tries >= DCP_LINK_RECOVERY_TRIES)
 			return;
 		tries = ++dcp->link_recovery_tries;
-		/* An unplug from here on is seen by dcp_link_recovery_connect(). */
-		dcp->link_recovery_unplug_at = 0;
+		/* A retained pipe's drop does not reach dcp_link_recovery_drop_locked(). */
+		if (!failed)
+			dcp->link_recovery_unplug_at = 0;
 	}
 	dev_info(dcp->dev, "link recovery %u/%u: connecting the display again\n",
 		 tries, DCP_LINK_RECOVERY_TRIES);
@@ -4753,8 +4758,15 @@ static void dcp_link_recovery_work(struct work_struct *work)
 		return;
 	}
 	msleep(500);
+	/*
+	 * The desktop 26.6 path connects as a replug does, a retained pipe
+	 * included, unless an unplug came during the wait and took over.
+	 */
 	if (!failed) {
-		dcp_dptx_connect_oob(pdev, 0);
+		scoped_guard(spinlock_irqsave, &dcp->relink_lock)
+			unplugged = dcp->link_recovery_unplug_at;
+		if (!unplugged)
+			dcp_dptx_connect_oob(pdev, 0);
 		return;
 	}
 	generation++;
@@ -5211,6 +5223,13 @@ static bool dcp_link_recovery_connect(struct apple_dcp *dcp, u64 generation)
 {
 	bool unplugged;
 
+	/* As dcp_dptx_connect_oob(): the drop may have let the processor idle. */
+	if (dcp_ext_idle_wake(dcp)) {
+		WRITE_ONCE(dcp->link_recovery_reconnect, false);
+		scoped_guard(mutex, &dcp->hpd_mutex)
+			WRITE_ONCE(dcp->link_recovery_unplug, false);
+		return false;
+	}
 	cancel_delayed_work_sync(&dcp->placeholder_edid_wq);
 	dcp_typec_cancel_dropped_probe_sync(dcp);
 	scoped_guard(mutex, &dcp->hpd_mutex) {
