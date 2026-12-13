@@ -128,6 +128,26 @@ struct apple_pmgr_ps {
 #define genpd_to_apple_pmgr_ps(_genpd) container_of(_genpd, struct apple_pmgr_ps, genpd)
 #define rcdev_to_apple_pmgr_ps(_rcdev) container_of(_rcdev, struct apple_pmgr_ps, rcdev)
 
+static struct platform_driver apple_pmgr_ps_driver;
+
+static bool apple_pmgr_ps_linux_owned(const struct apple_pmgr_ps *ps)
+{
+	return !ps->firmware_owned && !ps->inherited_on && !ps->auto_managed;
+}
+
+/* Requires sleepable context; PMGR domains are leaf providers. */
+static struct apple_pmgr_ps *apple_pmgr_ps_bound(struct platform_device *pdev)
+{
+	struct apple_pmgr_ps *ps = NULL;
+
+	device_lock(&pdev->dev);
+	if (pdev->dev.driver == &apple_pmgr_ps_driver.driver &&
+	    device_is_bound(&pdev->dev))
+		ps = platform_get_drvdata(pdev);
+	device_unlock(&pdev->dev);
+	return ps;
+}
+
 static int apple_pmgr_ps_wait_parent(struct apple_pmgr_ps *ps, u32 *cur)
 {
 	int ret, err;
@@ -572,20 +592,23 @@ EXPORT_SYMBOL_GPL(apple_pmgr_ps_set_auto_pm);
  */
 int apple_pmgr_ps_cycle(struct device_node *np)
 {
-	struct platform_device *pdev = of_find_device_by_node(np);
+	struct platform_device *pdev;
 	struct apple_pmgr_ps *ps;
 	struct gpd_link *link;
 	unsigned long flags;
 	int ret, on;
 
+	if (!of_match_node(apple_pmgr_ps_driver.driver.of_match_table, np))
+		return -EINVAL;
+	pdev = of_find_device_by_node(np);
 	if (!pdev)
 		return -ENODEV;
-	ps = platform_get_drvdata(pdev);
+	ps = apple_pmgr_ps_bound(pdev);
 	if (!ps) {
 		ret = -EPROBE_DEFER;
 		goto out;
 	}
-	if (ps->firmware_owned || ps->inherited_on || ps->auto_managed) {
+	if (!apple_pmgr_ps_linux_owned(ps)) {
 		ret = -EPERM;
 		goto out;
 	}
@@ -799,7 +822,7 @@ static int apple_pmgr_reset_assert(struct reset_controller_dev *rcdev, unsigned 
 	int ret;
 	u32 reg;
 
-	if (ps->firmware_owned || ps->inherited_on || ps->auto_managed)
+	if (!apple_pmgr_ps_linux_owned(ps))
 		return -EPERM;
 
 	spin_lock_irqsave(&ps->genpd.slock, flags);
@@ -837,7 +860,7 @@ static int apple_pmgr_reset_deassert(struct reset_controller_dev *rcdev, unsigne
 	struct apple_pmgr_ps *ps = rcdev_to_apple_pmgr_ps(rcdev);
 	unsigned long flags;
 
-	if (ps->firmware_owned || ps->inherited_on || ps->auto_managed)
+	if (!apple_pmgr_ps_linux_owned(ps))
 		return -EPERM;
 
 	if (ps->reset_time_us == APPLE_PMGR_T8132_RESET_TIME)
@@ -879,7 +902,7 @@ static int apple_pmgr_reset_status(struct reset_controller_dev *rcdev, unsigned 
 	struct apple_pmgr_ps *ps = rcdev_to_apple_pmgr_ps(rcdev);
 	u32 reg = 0;
 
-	if (ps->firmware_owned || ps->inherited_on || ps->auto_managed)
+	if (!apple_pmgr_ps_linux_owned(ps))
 		return -EPERM;
 	regmap_read(ps->regmap, ps->offset, &reg);
 
@@ -1079,8 +1102,7 @@ static void apple_pmgr_ps_probe_auto_enable(struct apple_pmgr_ps *ps)
 {
 	u32 reg;
 
-	if (ps->firmware_owned || ps->inherited_on ||
-	    ps->no_auto_enable || ps->auto_managed)
+	if (!apple_pmgr_ps_linux_owned(ps) || ps->no_auto_enable)
 		return;
 
 	if (ps->auto_pm_opt_in &&
@@ -1605,8 +1627,6 @@ int apple_pmgr_ps_verify_off(struct device *consumer)
 }
 EXPORT_SYMBOL_GPL(apple_pmgr_ps_verify_off);
 
-static struct platform_driver apple_pmgr_ps_driver;
-
 /* Wait for the masked state word to read @want; @cur gets the last value. */
 static int apple_pmgr_ps_wait(struct apple_pmgr_ps *ps, u32 mask, u32 want, u32 *cur)
 {
@@ -1789,8 +1809,7 @@ static int apple_pmgr_ps_consumer_hop(struct device_node *np, struct apple_pmgr_
 	pdev = of_find_device_by_node(np);
 	if (!pdev)
 		return -EPROBE_DEFER;
-	if (pdev->dev.driver == &apple_pmgr_ps_driver.driver && device_is_bound(&pdev->dev))
-		ps = platform_get_drvdata(pdev);
+	ps = apple_pmgr_ps_bound(pdev);
 	put_device(&pdev->dev);
 	if (!ps)
 		return -EPROBE_DEFER;
@@ -2191,13 +2210,14 @@ static struct platform_driver apple_pmgr_ps_driver = {
 		.name = "apple-pmgr-pwrstate",
 		.of_match_table = apple_pmgr_ps_of_match,
 		.pm = pm_sleep_ptr(&apple_pmgr_ps_pm_ops),
+		.suppress_bind_attrs = true,
 	},
 };
 
 MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
 MODULE_DESCRIPTION("PMGR power state driver for Apple SoCs");
 
-module_platform_driver(apple_pmgr_ps_driver);
+builtin_platform_driver(apple_pmgr_ps_driver);
 
 #if IS_ENABLED(CONFIG_APPLE_PMGR_PWRSTATE_KUNIT_TEST)
 #include "pmgr-pwrstate-test.c"
