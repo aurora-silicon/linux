@@ -7216,7 +7216,7 @@ int dcp_typec_prepare_route(struct apple_dcp *dcp)
 	return ready ? 0 : -ETIMEDOUT;
 }
 
-static void _dcp_poweron(struct apple_dcp *dcp)
+static int _dcp_poweron(struct apple_dcp *dcp)
 {
 	KUNIT_STATIC_STUB_REDIRECT(_dcp_poweron, dcp);
 	switch (dcp->fw_compat) {
@@ -7243,20 +7243,17 @@ static void _dcp_poweron(struct apple_dcp *dcp)
 		break;
 	case DCP_FIRMWARE_V_27_0:
 		if (READ_ONCE(dcp->peer_quarantined))
-			return;
-		if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY) {
-			int ret = dcp_peer_poweron_v27(dcp);
-
-			if (ret)
-				dev_err(dcp->dev, "paired wake refused: %d\n", ret);
-		} else {
-			iomfb_poweron_v27(dcp);
-		}
+			return -EIO;
+		if (dcp->hw.v27_peer_role == DCP_PEER_PRIMARY)
+			return dcp_peer_poweron_v27(dcp);
+		iomfb_poweron_v27(dcp);
 		break;
 	default:
 		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);
 		break;
 	}
+
+	return 0;
 }
 
 int dcp_poweron(struct platform_device *pdev)
@@ -7443,7 +7440,11 @@ int dcp_poweron(struct platform_device *pdev)
 		}
 	}
 
-	_dcp_poweron(dcp);
+	ret = _dcp_poweron(dcp);
+	if (ret) {
+		dev_err(dcp->dev, "paired wake refused: %d\n", ret);
+		return ret;
+	}
 	if (dcp->avep)
 		av_service_connect(dcp);
 	return 0;
