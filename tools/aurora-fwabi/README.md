@@ -310,8 +310,10 @@ a switch case, a comparison or a release a profile merely admits is CANNOT
 that checkout's `aura_fw_gen.py`, so point it only at a checkout you trust.
 
 The PMP inventory gives each explicit SRAM backup range its own row.
-`pmp-window-check.py` compares the two M4 profiles with `pmp-windows.json`.
-Each pair gives the data offset and length in bytes. The 25G83 fallback
+`pmp-window-check.py` compares the two M4 profiles and the A18 Pro profile
+with `pmp-windows.json`. Each pair gives the data offset and length in bytes.
+The A18 Pro uses a fixed fallback. All three images must match its start
+and length. For both M4 profiles the 25G83 fallback
 length still covers 26B123 and 26B131. The data starts one page later
 on both releases, so the check requires the firmware offset path and
 rejects a fixed `apple,sram-keep` in those device trees. The loader may
