@@ -2248,15 +2248,24 @@ apply:
 			nvkm_warn(subdev,
 				  "Vcore raise to %u uV returned %d, read %d uV (VFE max %u kHz)\n",
 				  plan->req_uv, ret, new_uv, verified_khz);
-			/*
-			 * Refusing a raise leaves the old clock running. Keep
-			 * it only if the readback still covers it or we are
-			 * already parked. Avoid a second voltage write.
-			 */
-			if (clk->cur_khz <= verified_khz ||
-			    clk->cur_khz <= gp100_clk_lowest_opp_khz(clk->sppll0_khz) ||
+			if (clk->cur_khz <= gp100_clk_lowest_opp_khz(clk->sppll0_khz) ||
 			    gp100_clk_device_lost(&clk->base))
 				return ret ?: -EIO;
+
+			/*
+			 * The raise can fail because the limit changed. Recheck
+			 * the running clock at the new sample before keeping it.
+			 * A second voltage write is unsafe after an I/O error.
+			 */
+			if (clk->cur_khz <= verified_khz && !plan->safe_stepdown &&
+			    !gp100_clk_therm_fault(device->therm, plan->temp_c,
+						   clk->therm_throttle_c)) {
+				struct gp100_clk_plan running = *plan;
+
+				running.khz = clk->cur_khz;
+				if (gp100_clk_refresh_temp(clk, &running, new_uv, NULL))
+					return ret ?: -EIO;
+			}
 
 			ret = gp100_clk_plan_safe_stepdown(clk, plan->khz, 0, false,
 							   plan->temp_c, plan);

@@ -127,7 +127,7 @@ def mutate(code, name):
         old = "plan->src != GP100_SRC_SPPLL0 || plan->khz > clk->cur_khz"
         new = "true"
     elif name == "strand-after-raise":
-        old = "clk->cur_khz <= verified_khz ||"
+        old = "clk->cur_khz <= gp100_clk_lowest_opp_khz(clk->sppll0_khz) ||"
         new = "true ||"
     elif name == "ignore-raise-error":
         old = "if (ret || verified_khz < plan->khz)"
@@ -1005,6 +1005,58 @@ static void test_raise_failure(enum gp100_clk_apply_mode mode)
 	}
 }
 
+static void test_failed_raise_temperature(enum gp100_clk_apply_mode mode)
+{
+	static const struct {
+		int error;
+		u32 warm_khz, max_uv;
+		bool fan_fault, park;
+	} cases[] = {
+		/* A refusal or a short readback can leave the old clock exposed. */
+		{ -ERANGE, BASE - 1000, 850000, false, true },
+		{ 0, BASE - 1000, 850000, false, true },
+		{ -EIO, BASE, 849999, false, true },
+		{ -EIO, BASE, 850000, true, true },
+		/* The refreshed curve still covers the running clock. */
+		{ -ERANGE, BASE, 850000, false, false },
+		{ 0, BASE + 1000, 850000, false, false },
+	};
+
+	for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		struct gp100_clk c = mk();
+		struct nvkm_therm t = { .temp = 53 };
+		struct nvkm_volt v = { .uv = 850000, .readback = 850000,
+				       .max_uv = cases[i].max_uv, .raise_error = cases[i].error };
+		struct nvkm_bios b = { .threshold_uv = 900000, .ceiling = HWMAX,
+				       .low_ceiling = BASE, .warm_ceiling = cases[i].warm_khz };
+		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
+		struct gp100_clk_plan plan;
+		int ret;
+
+		c.base.subdev.device = &dev;
+		c.gpc_writable = c.boot_saved = c.reclocked = c.gpcpll_valid = true;
+		c.gpcpll.vco1.max_freq = HWMAX;
+		c.cur_src = GP100_SRC_GPCPLL;
+		c.cur_khz = BASE;
+		c.boot_uv = 750000;
+		c.boot_gpc_khz = 1215000;
+		if (cases[i].fan_fault)
+			v.trip_on_raise = &t;
+
+		assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, GP100_PLAN_LIMIT, &plan));
+		assert(plan.khz == TOP_OPP && plan.req_uv > (u32)v.uv);
+		ret = gp100_clk_apply_plan_locked(&c, &plan, mode);
+		assert(v.writes == 1 && v.uv == 850000);
+		if (cases[i].park) {
+			assert(!ret && plan.safe_stepdown && plan.khz == c.cur_khz);
+			assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
+		} else {
+			assert(ret == (cases[i].error ?: -EIO));
+			assert(c.cur_khz == BASE && !plan.safe_stepdown);
+		}
+	}
+}
+
 static void test_fan_during_raise(void)
 {
 	/* Lose cooling before the voltage write, during it, or with no write. */
@@ -1610,6 +1662,8 @@ int main(void)
 	test_raise_failure(GP100_APPLY_AUTO);
 	test_raise_failure(GP100_APPLY_GUARD);
 	test_raise_failure(GP100_APPLY_MANUAL);
+	test_failed_raise_temperature(GP100_APPLY_AUTO);
+	test_failed_raise_temperature(GP100_APPLY_MANUAL);
 	test_raise_supported();
 	test_fan_during_raise();
 	test_read_only_voltage(GP100_APPLY_AUTO);
