@@ -135,6 +135,7 @@
 		firmware-name = "apple/tpmtfw-j815.bin";
 		/* Touch states and path IDs decoded on this pad against macOS. */
 		apple,touch-states;
+		apple,tool-resolution = <100>;
 		/*
 		 * Hand classes past 12 mm on two reports, any contact past 22 mm
 		 * at once (no finger on macOS passed 21 mm).

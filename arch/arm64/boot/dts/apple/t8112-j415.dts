@@ -276,6 +276,7 @@
 		firmware-name = "apple/tpmtfw-j415.bin";
 		/* Touch states and path IDs verified from J415 hid-recorder traces (#3565). */
 		apple,touch-states;
+		apple,tool-resolution = <100>;
 		/*
 		 * Hand classes (6, 7, 8, 12) past 12 mm on two reports, any
 		 * contact past 22 mm at once: J415 fingers peak at 1098 (with

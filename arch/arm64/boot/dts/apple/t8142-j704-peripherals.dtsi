@@ -277,6 +277,7 @@
 				apple,power-method = <2>;
 				/* Touch states verified from J704 hid-recorder traces (#4850). */
 				apple,touch-states;
+				apple,tool-resolution = <100>;
 				/*
 				 * Hand classes (6, 7, 8, 12) past 11 mm on two reports, any
 				 * contact past 22 mm at once: J704 fingers peak at 1033 (one
