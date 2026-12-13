@@ -2927,7 +2927,6 @@
 };
 
 &isp {
-	apple,camera-indicator = <&dcp>;
 	memory-region = <&isp_fw_text>, <&isp_fw_data>, <&isp_heap>;
 	memory-region-names = "text", "data", "heap";
 	apple,platform-id = <5>;
@@ -2935,28 +2934,9 @@
 	apple,cam-connections-scheme = <0x10>;
 	apple,center-stage;
 	status = "okay";
-
-	/*
-	 * The front camera, an IMX958: firmware configuration 5 as the
-	 * firmware reports it.
-	 */
-	sensor-presets {
-		/* 1920x1080 */
-		preset0 {
-			apple,config-index = <5>;
-			apple,input-size = <1920 2160>;
-			apple,output-size = <1920 1080>;
-			apple,crop = <0 0 1920 1080>;
-		};
-		/* 1280x720: the same window as 1920x1080, scaled down */
-		preset1 {
-			apple,config-index = <5>;
-			apple,input-size = <1920 2160>;
-			apple,output-size = <1280 720>;
-			apple,crop = <0 0 1920 1080>;
-		};
-	};
 };
+
+#include "isp-imx958.dtsi"
 
 &isp_dart0 {
 	status = "okay";

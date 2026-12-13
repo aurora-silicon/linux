@@ -48,7 +48,7 @@ struct apple_connector { bool connected; };
 struct dcp_desktop_state { bool ext_pipe_off; };
 struct apple_dcp {
 	int fw_compat;
-	bool main_display, listed;
+	bool main_display, listed, ext272_pipe_off;
 	struct { bool valid; } mode_state;
 	struct dcp_desktop_state *desktop;
 	struct apple_connector *connector;
@@ -75,10 +75,16 @@ static bool dcp_mode_settable(struct apple_dcp *dcp, const struct drm_display_mo
 	(void)mode;
 	return dcp->listed;
 }
-static void dcp_poweron(struct platform_device *pdev)
+static const struct drm_display_mode *
+dcp_crtc_phys_mode(const struct drm_crtc_state *cs)
+{
+	return &cs->mode;
+}
+static int dcp_poweron(struct platform_device *pdev)
 {
 	assert(pdev == test_crtc.dcp);
 	powerons++;
+	return 0;
 }
 /* A mode the display does not list fails here with "no match". */
 static int dcp_crtc_atomic_modeset(struct drm_crtc *crtc, struct drm_atomic_commit *c)
@@ -148,12 +154,21 @@ int main(void)
 	dcp.fw_compat = DCP_FIRMWARE_V_27_0;
 	dcp_desktop_ext_repower(&dcp, &test_crtc.base, &commit);
 	assert(powerons == 0 && modesets == 0);
+
+	/* T6030 firmware-27.2 external pipe re-power after S2R warm restart. */
+	fresh();
+	dcp.fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp.desktop = NULL;
+	dcp.ext272_pipe_off = true;
+	dcp_desktop_ext_repower(&dcp, &test_crtc.base, &commit);
+	assert(powerons == 1 && modesets == 1);
+
 	puts("desktop 26.x external pipe re-power PASS");
 	return 0;
 }
 '''
 
-GUARD = re.compile(r'\tif \(!dcp_mode_settable\(dcp, &cs->mode\)\) \{.*?\n\t\}\n', re.S)
+GUARD = re.compile(r'\tif \(!dcp_mode_settable\(dcp, phys\)\) \{.*?\n\t\}\n', re.S)
 
 
 def main():

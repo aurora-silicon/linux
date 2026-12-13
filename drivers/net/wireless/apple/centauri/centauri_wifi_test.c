@@ -462,16 +462,136 @@ static void centauri_set_mac_state_test(struct kunit *test)
 	free_netdev(netdev);
 }
 
+static void centauri_deauth_request_check_test(struct kunit *test)
+{
+	static const u8 ap_bssid[ETH_ALEN] = { 0x74, 0xf9, 0x2c, 0x74, 0xf3, 0xde };
+	static const u8 other_bssid[ETH_ALEN] = { 0x68, 0xd7, 0x9a, 0x42, 0x95, 0xac };
+	struct cfg80211_deauth_request req = {
+		.bssid = ap_bssid,
+		.reason_code = WLAN_REASON_DEAUTH_LEAVING,
+	};
+
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, true, false, ap_bssid, &req), 0);
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, false, true, ap_bssid, &req), 0);
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, false, false, ap_bssid, &req),
+			-ENOTCONN);
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, true, false, other_bssid, &req),
+			-ENOTCONN);
+	KUNIT_EXPECT_EQ(test, deauth_request_check(false, true, false, ap_bssid, &req),
+			-ENODEV);
+	req.ie_len = 4;
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, true, false, ap_bssid, &req),
+			-EOPNOTSUPP);
+	req.ie_len = 0;
+	req.local_state_change = true;
+	KUNIT_EXPECT_EQ(test, deauth_request_check(true, true, false, ap_bssid, &req),
+			-EOPNOTSUPP);
+}
+
+#define CQM_LOW NL80211_CQM_RSSI_THRESHOLD_EVENT_LOW
+#define CQM_HIGH NL80211_CQM_RSSI_THRESHOLD_EVENT_HIGH
+
+static void centauri_cqm_rssi_test(struct kunit *test)
+{
+	s32 last = 0;
+
+	/* No threshold, or no reading: no event. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(0, 4, &last, -80), -1);
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, 0), -1);
+	KUNIT_EXPECT_EQ(test, last, 0);
+
+	/* The first reading reports its side of the threshold. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -50), CQM_HIGH);
+	KUNIT_EXPECT_EQ(test, last, -50);
+	/* Still above, within or past the hysteresis: nothing new below it. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -52), -1);
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -69), -1);
+	/* On the threshold: no event. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -70), -1);
+	/* Below it, far from the last event: LOW. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -72), CQM_LOW);
+	KUNIT_EXPECT_EQ(test, last, -72);
+	/* Further down by no more than the hysteresis: no repeat. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -76), -1);
+	/* Further down by more than it: LOW again, as mac80211 sends. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -77), CQM_LOW);
+	KUNIT_EXPECT_EQ(test, last, -77);
+	/* Back above, but within the hysteresis of the last event: none. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 10, &last, -69), -1);
+	/* Back above by more than it: HIGH. */
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, 4, &last, -60), CQM_HIGH);
+	KUNIT_EXPECT_EQ(test, last, -60);
+
+	/* A huge hysteresis does not wrap. */
+	last = -80;
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, U32_MAX, &last, -10), -1);
+	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, U32_MAX, &last, -100), -1);
+}
+
+static atomic_t centauri_test_kick_runs;
+
+static void centauri_test_link_worker(struct work_struct *work)
+{
+	atomic_inc(&centauri_test_kick_runs);
+}
+
+static void centauri_wifi_unregister_quiesces_kick_test(struct kunit *test)
+{
+	struct centauri *c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
+	struct centauri_wifi *wifi = kzalloc(sizeof(*wifi), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, c);
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	atomic_set(&centauri_test_kick_runs, 0);
+
+	wifi->control = c;
+	mutex_init(&wifi->lock);
+	mutex_init(&wifi->fwlog_lock);
+	skb_queue_head_init(&wifi->data_tx_queue);
+	skb_queue_head_init(&wifi->rx_gro_queue);
+	INIT_WORK(&wifi->scan_work, scan_worker);
+	INIT_WORK(&wifi->connect_work, connect_worker);
+	INIT_DELAYED_WORK(&wifi->link_work, centauri_test_link_worker);
+	wifi->connected = true;
+	/* Pairs with smp_load_acquire(&c->wifi) in centauri_wifi_kick(). */
+	smp_store_release(&c->wifi, wifi);
+
+	/* Connected and active: kick schedules link_work. */
+	centauri_wifi_kick(c);
+	flush_delayed_work(&wifi->link_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&centauri_test_kick_runs), 1);
+
+	/* Stopping prevents kick from arming link_work. */
+	WRITE_ONCE(wifi->stopping, true);
+	centauri_wifi_kick(c);
+	flush_delayed_work(&wifi->link_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&centauri_test_kick_runs), 1);
+
+	/* Unregister clears c->wifi, drains pending work, and frees wifi. */
+	WRITE_ONCE(wifi->stopping, false);
+	mod_delayed_work(system_percpu_wq, &wifi->link_work, 10 * HZ);
+	centauri_wifi_unregister(c);
+	KUNIT_EXPECT_NULL(test, READ_ONCE(c->wifi));
+
+	/* Post-unregister kicks and double-unregister are safe no-ops. */
+	centauri_wifi_kick(c);
+	centauri_wifi_unregister(c);
+	KUNIT_EXPECT_EQ(test, atomic_read(&centauri_test_kick_runs), 1);
+}
+
 static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_station_stats_len_test),
 	KUNIT_CASE(centauri_connect_state_guards_test),
 	KUNIT_CASE(centauri_connect_roam_state_test),
+	KUNIT_CASE(centauri_deauth_request_check_test),
 	KUNIT_CASE(centauri_suspend_precheck_unwedged_test),
 	KUNIT_CASE(centauri_suspend_host_power_fail_unwind_test),
 	KUNIT_CASE(centauri_suspend_transport_posted_timeout_test),
 	KUNIT_CASE(centauri_resume_failure_recovery_test),
 	KUNIT_CASE(centauri_suspend_cancels_active_scan_test),
 	KUNIT_CASE(centauri_set_mac_state_test),
+	KUNIT_CASE(centauri_cqm_rssi_test),
+	KUNIT_CASE(centauri_wifi_unregister_quiesces_kick_test),
 	{}
 };
 

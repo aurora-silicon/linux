@@ -281,6 +281,50 @@ static void restore_data(void)
 	assert(!ave_fw_restore_data(&ave));
 }
 
+static void restart_after_scratch_halt(void)
+{
+	static const struct ave_fw_transport transport = { .scratch_halt = true };
+	static const struct ave_fw_abi abi = { .transport = &transport };
+	static const struct ave_fw_layout layout = { .abi = &abi };
+	struct ave_session *sess;
+
+	init();
+	ave.layout = &layout;
+	writel(AVE_COPROC_BOOT_ARG_VALUE, ave.coproc + regs.boot_arg);
+	mutex_lock(&ave.hw_lock);
+	assert(!ave_fw_prepare_restart(&ave)); /* First boot. */
+	mutex_unlock(&ave.hw_lock);
+
+	sess = calloc(1, sizeof(*sess));
+	assert(sess);
+	sess->handed = true;
+	sess->hdr.cpu = (void *)1;
+	ctx[0].sess = sess;
+	ave_sess_destroy(&ctx[0]);
+	ave.fw_ever_ran = true;
+	ave.fw_state = AVE_FW_HALTED;
+	writel(AVE_BOOT_MAGIC, ave.mbox + AVE_MBOX_SCRATCH(0));
+	writel(0, ave.coproc + regs.ctrl);
+	assert(!ave_runtime_resume(&dev));
+
+	/* Consumer resumed but shared power never went away. */
+	mutex_lock(&ave.hw_lock);
+	assert(ave_fw_prepare_restart(&ave) == -EAGAIN);
+	assert(!freed && ave.failed_sessions == sess);
+	assert(readl(ave.mbox + AVE_MBOX_SCRATCH(0)) == AVE_BOOT_MAGIC);
+	mutex_unlock(&ave.hw_lock);
+
+	assert(!ave_runtime_suspend(&dev));
+	writel(0, ave.coproc + regs.boot_arg);
+	power_seen = true;
+	assert(!ave_runtime_resume(&dev));
+	mutex_lock(&ave.hw_lock);
+	assert(!ave_fw_prepare_restart(&ave));
+	assert(freed == 1 && !ave.failed_sessions);
+	assert(!readl(ave.mbox + AVE_MBOX_SCRATCH(0)));
+	mutex_unlock(&ave.hw_lock);
+}
+
 static void strict_6070_recovery(void)
 {
  static const struct ave_fw_transport transport = { .scratch_halt = true };
@@ -817,8 +861,39 @@ static void quarantine_no_witness(void)
 	assert(!ave.failed_sessions && !ave.failed_count);
 }
 
+/* A stream outside the domain refuses the start before any mailbox write. */
+static void dart_audit_before_mailbox(void)
+{
+	static u32 bank[0x1800 / 4];
+	static u8 ipc[SZ_16K], cfg[SZ_16K], log[AVE_LOG_BYTES];
+
+	init();
+	memset(bank, 0, sizeof(bank));
+	ave.ipc = (struct ave_buf){ .cpu = ipc, .alloc = sizeof(ipc) };
+	ave.boot_cfg = (struct ave_buf){ .cpu = cfg, .alloc = sizeof(cfg) };
+	ave.log = (struct ave_buf){ .cpu = log, .alloc = sizeof(log), .size = sizeof(log) };
+	ave.dart_regs[0] = bank;
+	ave.n_darts = 1;
+	bank[AVE_DART_PARAMS4 / 4] = 2;
+	bank[AVE_DART_TCR(0) / 4] = AVE_DART_TCR_TRANSLATE;
+	bank[AVE_DART_TTBR(0) / 4] = 0x80001;
+	bank[AVE_DART_TCR(1) / 4] = AVE_DART_TCR_BYPASS;
+	/* A refused start leaves a state the next attempt accepts. */
+	for (unsigned int attempt = 0; attempt < 2; attempt++) {
+		assert(ave_fw_boot(&ave) == -EPERM);
+		assert(ave_fw_idle(&ave));
+		assert(!ave.fw_ever_ran && !ave.data_dirty);
+	}
+	/* Control: a clean DART goes on to publish the boot words and start. */
+	bank[AVE_DART_TCR(1) / 4] = 0;
+	assert(ave_fw_boot(&ave) == -ETIMEDOUT);
+	assert(mailbox[AVE_MBOX_SCRATCH(0) / 4] == AVE_BOOT_MAGIC);
+	assert(ave.fw_ever_ran && ave.boot_unanswered);
+}
+
 int main(void)
 {
+	dart_audit_before_mailbox();
 	cpu_dart_filter();
 	quarantine_churn();
 	quarantine_no_witness();
@@ -829,6 +904,7 @@ int main(void)
 	failed_submission();
 	failed_start();
 	strict_6070_recovery();
+	restart_after_scratch_halt();
 	buffer_failure();
 	sleep_guarantees();
 	recovery_failures();

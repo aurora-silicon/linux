@@ -261,6 +261,86 @@ int ane_h16_gate_encode(void *command, size_t length, u32 value)
 }
 EXPORT_SYMBOL_GPL(ane_h16_gate_encode);
 
+/* MCACHE_SIZE_GET: the firmware answers with the mcache size it wants at +0x08. */
+int ane_h16_mcache_encode(void *command, size_t length)
+{
+	if (!command || length != ANE_H16_MCACHE_SIZE)
+		return -EINVAL;
+	memset(command, 0, length);
+	return ane_h16_command_prepare(command, length, ANE_H16_MCACHE_SIZE_GET, ANE_FW_IO);
+}
+EXPORT_SYMBOL_GPL(ane_h16_mcache_encode);
+
+/*
+ * LOAD_AFPP and UNLOAD_AFPP: the peer's network file as one buffer, its
+ * DVA and size, behind two words that macOS sets to 1 (a descriptor and a
+ * valid flag). UNLOAD names the same buffer.
+ */
+int ane_h16_afpp_encode(void *command, size_t length, bool load, u64 dva, u64 size)
+{
+	u8 *p = command;
+
+	if (!p || length != ANE_H16_AFPP_SIZE || !dva || !size)
+		return -EINVAL;
+	memset(p, 0, length);
+	put_unaligned_le32(1, p + 0x08);
+	put_unaligned_le32(1, p + 0x18);
+	put_unaligned_le64(dva, p + 0x20);
+	put_unaligned_le64(size, p + 0x28);
+	return ane_h16_command_prepare(p, length, load ? ANE_H16_LOAD_AFPP : ANE_H16_UNLOAD_AFPP,
+				       ANE_FW_IO);
+}
+EXPORT_SYMBOL_GPL(ane_h16_afpp_encode);
+
+/*
+ * MCACHE_DSID_SET: a count, then (kind, DSID) pairs, kind 3 the networks'
+ * prefetch and kind 4 their intermediate spill. macOS sends it after
+ * MCACHE_SIZE_GET with prefetch 0 and the spill DSID it granted the size to.
+ */
+int ane_h16_dsid_set_encode(void *command, size_t length, u32 prefetch, u32 spill)
+{
+	u8 *p = command;
+
+	if (!p || length != ANE_H16_DSID_SET_SIZE)
+		return -EINVAL;
+	memset(p, 0, length);
+	put_unaligned_le32(2, p + 0x08);
+	put_unaligned_le32(3, p + 0x10);
+	put_unaligned_le32(prefetch, p + 0x14);
+	put_unaligned_le32(4, p + 0x18);
+	put_unaligned_le32(spill, p + 0x1c);
+	return ane_h16_command_prepare(p, length, ANE_H16_MCACHE_DSID_SET, ANE_FW_IO);
+}
+EXPORT_SYMBOL_GPL(ane_h16_dsid_set_encode);
+
+/*
+ * IPC_ENDPOINT_SET2 and UNSET2 carry the same packed body: the endpoint
+ * index, the ring the engine reads (the peer writes it) and the ring the
+ * engine writes (DVA, then length), and the peer's doorbell with its value.
+ * The two u64 at +0x0c and +0x24 are only 4-byte aligned. With the rings the
+ * other way round, the J616s firmware takes the peer's doorbell but never
+ * reads the peer's ring; with them this way it serves the ISP.
+ */
+int ane_h16_endpoint_encode(void *command, size_t length, bool set,
+			    const struct ane_h16_endpoint *e)
+{
+	u8 *p = command;
+
+	if (!p || !e || length != ANE_H16_ENDPOINT_SIZE)
+		return -EINVAL;
+	memset(p, 0, length);
+	put_unaligned_le32(e->index, p + 0x08);
+	put_unaligned_le64(e->rx_dva, p + 0x0c);
+	put_unaligned_le32(e->rx_size, p + 0x14);
+	put_unaligned_le64(e->tx_dva, p + 0x18);
+	put_unaligned_le32(e->tx_size, p + 0x20);
+	put_unaligned_le64(e->doorbell, p + 0x24);
+	put_unaligned_le32(e->doorbell_value, p + 0x2c);
+	return ane_h16_command_prepare(p, length, set ? ANE_H16_IPC_ENDPOINT_SET2 :
+				       ANE_H16_IPC_ENDPOINT_UNSET2, ANE_FW_IO);
+}
+EXPORT_SYMBOL_GPL(ane_h16_endpoint_encode);
+
 /*
  * Short commands (0x002d, TERMINATE, UNLOAD) have no recorded reply body, so
  * only the transport reply shape is a predicate: same length and command,
@@ -284,6 +364,11 @@ EXPORT_SYMBOL_GPL(ane_h16_id_reply);
  * kernel IDs 2 and 3. The class follows the round 5 usage mapping (input
  * usage 1, output usage 2).
  *
+ * @hwx comes from ane_h16_hwx_validate(), which held the surfaces to the
+ * limits of its target; the bindings are held to them again here, and to the
+ * legacy limits when the subtype is not a known target. A program has at
+ * least one input and at least one output.
+ *
  * A program with a __DATA scratch has one more entry, last: the scratch,
  * typed as an input (type 0, direction 1) of exactly the __bss size. Linked
  * programs keep the DRAM edges between their tasks there; the measured H17
@@ -297,11 +382,14 @@ int ane_h16_process_bindings(const struct ane_h16_hwx *hwx, const void *generic,
 {
 	const u8 *g = generic;
 	unsigned int i, j, entries;
-	u32 seen[2] = {};
+	u32 seen[2] = {}, max_surfaces, max_outputs;
 
 	if (!hwx || !g || !bindings || !count || hwx->surface_count < 2 ||
-	    hwx->surface_count > ANE_H16_SURFACES || (hwx->scratch.size && !scratch))
+	    hwx->surface_count > ANE_H16_SURFACES_MAX || (hwx->scratch.size && !scratch))
 		return -EINVAL;
+	ane_h16_hwx_limits(hwx->subtype, &max_surfaces, &max_outputs);
+	if (hwx->surface_count > max_surfaces)
+		return -ENOEXEC;
 	entries = hwx->surface_count + !!hwx->scratch.size;
 	/* The firmware reads the whole section: every byte has its one value. */
 	if (generic_size != ANE_H16_GENERIC_HEADER + entries * ANE_H16_GENERIC_ENTRY ||
@@ -353,7 +441,7 @@ int ane_h16_process_bindings(const struct ane_h16_hwx *hwx, const void *generic,
 		};
 		seen[direction - 1]++;
 	}
-	if (!seen[0] || seen[1] != 1)
+	if (!seen[0] || !seen[1] || seen[1] > max_outputs)
 		return -ENOEXEC;
 	if (scratch && !hwx->scratch.size)
 		*scratch = (struct ane_h16_process_binding) {};
@@ -551,9 +639,9 @@ EXPORT_SYMBOL_GPL(ane_h16_fixed_sections_validate);
  * The scratch-backed 0x8c0 form has that tuple plus one intermediate-spill
  * tuple in the kind-3 payload at +0x890.  The two records use independent
  * mcache value types even though both name BAR 4 and their bit ranges overlap.
- * The 0x890 forms (H15 linear, H14) send no record. The H14 descriptor
- * carries a tuple of its own whose meaning to the firmware is not known, so
- * the firmware keeps its default DSID.
+ * The 0x890 forms (H15 linear, H14) and H15 0x8a0 (macOS 27.2 zin_ane_compiler
+ * 10.205, where +0x868 names BAR 5 which holds surface 0) send no prefetch
+ * record, so the firmware keeps its default DSID without clobbering BAR 5.
  */
 int ane_h16_custom_bars(const struct ane_h16_hwx_snapshot *snapshot,
 			const struct ane_h16_hwx *hwx, u32 dsid,
@@ -574,7 +662,8 @@ int ane_h16_custom_bars(const struct ane_h16_hwx_snapshot *snapshot,
 	c = (const u8 *)snapshot->bytes + hwx->program_offset;
 	*count = 0;
 	length = get_unaligned_le32(c + 4);
-	if (length == 0x890)
+	if (length == 0x890 ||
+	    (hwx->subtype == ANE_HWX_SUBTYPE_H15 && length == 0x8a0))
 		return 0;
 	if (length == 0x8b0) {
 		if (snapshot->size < 0x8b0 || hwx->program_offset > snapshot->size - 0x8b0)
@@ -1245,9 +1334,18 @@ static int h16_process_pool_unlocked(struct ane_h16_session *s, bool unlock_sess
 }
 
 struct h16_program_binds {
-	struct ane_h16_process_binding bindings[ANE_H16_SURFACES];
+	struct ane_h16_process_binding bindings[ANE_H16_SURFACES_MAX];
 	struct ane_h16_process_binding scratch;
 	unsigned int count;
+};
+
+/*
+ * LOAD scratch space, allocated before any session lock is taken: it grows
+ * with the surface limit and stays off the stack of the locked phase.
+ */
+struct h16_load_work {
+	struct ane_h16_load_layout layout;
+	struct h16_program_binds binds;
 };
 
 /* Pure checks of the program and its process descriptors; nothing is mapped. */
@@ -1269,6 +1367,42 @@ static int h16_program_bind(const struct ane_h16_program *p,
 						 aux_size[ANE_H16_AUX_OPERATION],
 						 b->bindings, b->count, &b->scratch);
 	return ret;
+}
+
+/* EXECUTE buffer records carry the generic section's declared size (H14, H17). */
+static bool h16_wire_declared(const struct ane_h16_session *s)
+{
+	u16 family = s->transport->soc->chip_family;
+
+	return family >= 17 || family == 14;
+}
+
+/*
+ * Fill the EXECUTE list once the DVAs, the declared sizes and the scratch are
+ * final. H17 and the 27.2 H14 firmware check each descriptor against the size
+ * the generic section declared for its buffer at LOAD and assert in their
+ * program manager when it is smaller (H17 relu64: section 0x1000 of a declared
+ * 0x4000 surface; H14 MobileNetV1: input section 0x49800 of a declared
+ * 0x4c000), so their descriptors carry the declared size. H16 keeps the whole
+ * HWX section, which is what ran MobileNet on the J616s; the two agree there
+ * (0x4c000). The declared size lies between the tensor span and the mapped
+ * allocation (checked again by the encoder against the owned mapping).
+ * Userspace still sees and copies the span, kept in p->resources;
+ * ane_h16_session_sync() zeroes an input's tail. A replay reuses the same
+ * mappings, so the list stays valid across it.
+ */
+static void h16_exec_buffers(struct ane_h16_session *s, struct ane_h16_program *p)
+{
+	unsigned int i;
+
+	for (i = 0; i < p->resource_count; i++) {
+		p->exec_buffers[i] = p->resources[i].buffer;
+		p->exec_buffers[i].size = h16_wire_declared(s) ? p->declared[i] :
+					  p->hwx.surfaces[i].section.size;
+	}
+	if (p->has_scratch)
+		p->exec_buffers[i++] = p->scratch;
+	p->exec_count = i;
 }
 
 static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
@@ -1315,9 +1449,10 @@ static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 		layout->aux_dva[i] = p->aux[i].dva;
 		layout->aux_size[i] = aux_size[i];
 	}
-	ret = ane_h16_load_resources_create(&p->snapshot, layout->regions,
-					    layout->region_count, bindings, count,
-					    p->resources);
+	/* p->hwx and p->plan were parsed from the snapshot that p now holds. */
+	ret = ane_h16_load_resources_build(hwx, &p->plan, layout->regions,
+					   layout->region_count, bindings, count,
+					   p->resources);
 	if (ret)
 		return ret;
 	p->resource_count = count;
@@ -1348,6 +1483,7 @@ static int h16_program_map(struct ane_h16_session *s, struct ane_h16_program *p,
 		};
 		p->has_scratch = true;
 	}
+	h16_exec_buffers(s, p);
 	ret = ane_h16_load_slots(hwx, &p->plan, layout, p->slots);
 	if (ret)
 		return ret;
@@ -1425,8 +1561,7 @@ static int h16_session_load(struct ane_h16_session *s,
 			    struct ane_h16_program **program,
 			    bool unlock_session)
 {
-	struct ane_h16_load_layout layout = {};
-	struct h16_program_binds binds = {};
+	struct h16_load_work *work = NULL;
 	struct ane_h16_program *p = NULL;
 	u8 *command = NULL;
 	const u8 *reply = NULL;
@@ -1464,14 +1599,16 @@ static int h16_session_load(struct ane_h16_session *s,
 	if (ret)
 		goto relock_free;
 	p = kzalloc_obj(*p);
+	work = kzalloc_obj(*work);
 	command = kzalloc(ANE_H16_CREATE_SIZE, GFP_KERNEL);
-	if (!p || !command) {
+	if (!p || !work || !command) {
 		ret = -ENOMEM;
 		goto relock_free;
 	}
-	ret = ane_h16_load_plan_create(snapshot, &p->plan);
+	/* Parse the authenticated original once; the plan derives from it. */
+	ret = ane_h16_hwx_validate(snapshot->bytes, snapshot->size, &p->hwx);
 	if (!ret)
-		ret = ane_h16_hwx_validate(snapshot->bytes, snapshot->size, &p->hwx);
+		ret = ane_h16_load_plan_build(&p->hwx, &p->plan);
 	/* An HWX runs only on the engine generation it was compiled for. */
 	if (!ret && p->hwx.subtype != s->transport->soc->hwx_subtype)
 		ret = -ENOEXEC;
@@ -1483,7 +1620,7 @@ static int h16_session_load(struct ane_h16_session *s,
 	 * session owns it: nothing is mapped yet, so it can still be freed and
 	 * the next LOAD is not blocked by it.
 	 */
-	ret = h16_program_bind(p, aux, aux_size, &binds);
+	ret = h16_program_bind(p, aux, aux_size, &work->binds);
 	if (ret)
 		goto relock_free;
 
@@ -1522,7 +1659,8 @@ static int h16_session_load(struct ane_h16_session *s,
 	memset(snapshot, 0, sizeof(*snapshot));
 	p->session = s;
 	s->program = p;
-	ret = h16_program_map(s, p, aux, aux_size, &binds, &layout, unlock_session);
+	ret = h16_program_map(s, p, aux, aux_size, &work->binds, &work->layout,
+			      unlock_session);
 	s->mapping--;
 	wake_up_all(&s->wake);
 
@@ -1583,11 +1721,13 @@ static int h16_session_load(struct ane_h16_session *s,
 out:
 	h16_spares_trim(s, ANE_H16_SPARES_KEEP, ANE_H16_SPARE_BYTES);
 	kfree(command);
+	kfree(work);
 	if (unlock_session)
 		mutex_unlock(&s->load_lock);
 	return ret;
 relock_free:
 	kfree(command);
+	kfree(work);
 	kfree(p);
 	if (unlock_session) {
 		mutex_unlock(&s->load_lock);
@@ -1596,6 +1736,7 @@ relock_free:
 	return ret;
 free:
 	kfree(command);
+	kfree(work);
 	kfree(p);
 	if (unlock_session)
 		mutex_unlock(&s->load_lock);
@@ -1643,7 +1784,7 @@ static int h16_gate_release(struct ane_h16_session *s)
 {
 	int ret;
 
-	if (!s->gate_held)
+	if (!s->gate_held || s->peer)
 		return 0;
 	s->gate_held = false;
 	if (s->quarantined)
@@ -1708,6 +1849,270 @@ static void h16_gate_work(struct work_struct *work)
 						       h16_gate_delay(s)));
 	mutex_unlock(s->lock);
 }
+
+static unsigned int h16_dump_fwlog(struct ane_h16_session *s);
+
+/*
+ * Send one command that the firmware answers in place, with a reply of the
+ * same length. As for every command, a refusal (nonzero status) fails the
+ * transport, and the session quarantines for the backend to recover.
+ */
+static int h16_call(struct ane_h16_session *s, void *command, size_t length,
+		    const u8 **reply)
+{
+	u16 id = get_unaligned_le16((u8 *)command + 4);
+	int ret = h16_send(s, ANE_FW_IO, command, length, reply);
+
+	if (!ret)
+		ret = h16_reply_header(*reply, length, length, id);
+	if (!ret)
+		return 0;
+	/* The firmware's own account, before recovery boots it again. */
+	s->ops->log(s->ctx, "command failed", id, (u64)-ret);
+	h16_dump_fwlog(s);
+	return h16_fail(s, ret);
+}
+
+/*
+ * Give the firmware a peer's endpoint, as macOS does when the camera starts:
+ * the mcache size first (returned in mcache_size), then IPC_ENDPOINT_SET2.
+ * Gating goes off and stays off until the endpoint is unset, since the peer
+ * submits work on its own. Caller holds the session lock with the engine up.
+ */
+int ane_h16_session_peer_set(struct ane_h16_session *s, const struct ane_h16_endpoint *e,
+			     u32 *mcache_size)
+{
+	size_t mark = ane_fw_transport_mark(s->transport);
+	/* The largest of MCACHE_SIZE_GET, LOAD_AFPP and SET2. */
+	u8 command[ANE_H16_AFPP_SIZE];
+	const u8 *reply;
+	int ret;
+
+	if (s->quarantined)
+		return s->error ?: -EIO;
+	if (s->asleep || s->parked)
+		return -EAGAIN;
+	if (s->peer)
+		return -EBUSY;
+	if (!s->gate_held) {
+		ret = h16_gate(s, 0);
+		if (ret) {
+			s->ops->log(s->ctx, "peer gate failed", (u64)-ret, 0);
+			return h16_fail(s, ret);
+		}
+		s->gate_held = true;
+	}
+	ret = 0;
+	if (!e->mcache_ready) {
+		if (!s->mcache_ready) {
+			ret = ane_h16_mcache_encode(command, ANE_H16_MCACHE_SIZE);
+			if (!ret)
+				ret = h16_call(s, command, ANE_H16_MCACHE_SIZE, &reply);
+			if (!ret) {
+				s->mcache_size = get_unaligned_le32(reply + 8);
+				s->mcache_ready = true;
+				*mcache_size = s->mcache_size;
+				s->ops->log(s->ctx, "peer mcache size", *mcache_size, 0);
+			}
+		} else {
+			*mcache_size = s->mcache_size;
+		}
+		if (!ret && e->spill_dsid && !s->mcache_dsid_set) {
+			ret = ane_h16_dsid_set_encode(command, ANE_H16_DSID_SET_SIZE, 0,
+						      e->spill_dsid);
+			if (!ret)
+				ret = h16_call(s, command, ANE_H16_DSID_SET_SIZE, &reply);
+			if (!ret)
+				s->mcache_dsid_set = true;
+		}
+	}
+	/* The networks go first: the firmware takes none once the endpoint is set. */
+	if (!ret && e->afpp_size)
+		ret = ane_h16_afpp_encode(command, ANE_H16_AFPP_SIZE, true, e->afpp_dva,
+					  e->afpp_size);
+	if (!ret && e->afpp_size)
+		ret = h16_call(s, command, ANE_H16_AFPP_SIZE, &reply);
+	if (!ret)
+		ret = ane_h16_endpoint_encode(command, ANE_H16_ENDPOINT_SIZE, true, e);
+	if (!ret)
+		ret = h16_call(s, command, ANE_H16_ENDPOINT_SIZE, &reply);
+	if (!s->quarantined)
+		h16_pool_release(s, mark);
+	if (ret) {
+		if (s->quarantined)
+			s->gate_held = false;
+		else if (!s->running && !s->gate_hold_ns)
+			h16_gate_release(s);
+		return ret;
+	}
+	s->peer = true;
+	s->peer_empty_irqs = 0;
+	s->ops->log(s->ctx, "peer endpoint set", e->index, *mcache_size);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ane_h16_session_peer_set);
+
+/*
+ * IPC_ENDPOINT_UNSET2, then serve what the firmware sends right after (it
+ * asks to unmap the peer's surfaces). Gating goes back on when idle.
+ */
+int ane_h16_session_peer_unset(struct ane_h16_session *s, const struct ane_h16_endpoint *e)
+{
+	size_t mark = ane_fw_transport_mark(s->transport);
+	/* The largest of MCACHE_SIZE_GET, LOAD_AFPP and SET2. */
+	u8 command[ANE_H16_AFPP_SIZE];
+	const u8 *reply;
+	int ret;
+
+	if (!s->peer)
+		return 0;
+	s->peer = false;
+	s->peer_empty_irqs = 0;
+	/* The engine may still hold a BAR context of the peer's programs. */
+	s->executed = 0;
+	s->transport->bar_known = false;
+	if (s->quarantined)
+		return s->error ?: -EIO;
+	/* The firmware is suspended or off: it lost the endpoint with it. */
+	if (s->asleep || s->parked)
+		return 0;
+	ret = ane_h16_endpoint_encode(command, ANE_H16_ENDPOINT_SIZE, false, e);
+	if (!ret)
+		ret = h16_call(s, command, ANE_H16_ENDPOINT_SIZE, &reply);
+	if (!s->quarantined)
+		h16_pool_release(s, mark);
+	if (!ret) {
+		ret = ane_fw_transport_settle(s->transport, s->settle_ns,
+					      max(s->settle_ns, ANE_H16_SETTLE_LIMIT_NS));
+		ret = ret < 0 ? h16_fail(s, ret) : 0;
+	}
+	/* The networks go after the endpoint, as macOS unloads them. */
+	if (!ret && e->afpp_size) {
+		mark = ane_fw_transport_mark(s->transport);
+		ret = ane_h16_afpp_encode(command, ANE_H16_AFPP_SIZE, false, e->afpp_dva,
+					  e->afpp_size);
+		if (!ret)
+			ret = h16_call(s, command, ANE_H16_AFPP_SIZE, &reply);
+		if (!s->quarantined)
+			h16_pool_release(s, mark);
+		/* It frees the networks' buffers (SHAREDMALLOC FREE) after the reply. */
+		if (!ret) {
+			ret = ane_fw_transport_settle(s->transport, s->settle_ns,
+						      max(s->settle_ns, ANE_H16_SETTLE_LIMIT_NS));
+			ret = ret < 0 ? h16_fail(s, ret) : 0;
+		}
+	}
+	/*
+	 * A firmware that did not let go of the endpoint may still ring the
+	 * peer: it is quarantined, and recovered before it runs anything again.
+	 */
+	if (ret)
+		ret = h16_fail(s, ret);
+	if (!s->running && !s->gate_hold_ns && !s->quarantined)
+		h16_gate_release(s);
+	else if (s->gate_held && !s->running && s->lock)
+		mod_delayed_work(system_dfl_wq, &s->gate_work,
+				 nsecs_to_jiffies(s->gate_hold_ns));
+	s->ops->log(s->ctx, "peer endpoint unset", e->index, (u64)-ret);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(ane_h16_session_peer_unset);
+
+static int h16_report(struct ane_h16_session *s, const u8 *report, size_t size);
+
+/*
+ * Serve the firmware outside any request. With a peer endpoint set it asks
+ * the host to map the peer's surfaces (SHAREDMALLOC) and posts reports on
+ * IO_T2H while nothing waits; an unread report holds one of its command
+ * slots, and with all of them held it asserts ("CRPCClient.cpp, 303: out of
+ * command cache", a few seconds into an MLVNR stream). Reports go to a waiting
+ * request as in
+ * h16_wait_report(), the others are taken and dropped. Caller holds the
+ * session lock.
+ */
+int ane_h16_session_service_peer(struct ane_h16_session *s, u32 *pending_out,
+				 bool *serviced_out)
+{
+	struct ane_fw_transport *t = s->transport;
+	u8 report[ANE_H16_REPORT_MAX];
+	u64 term_before = t->terminal_messages;
+	bool serviced = false;
+	u32 pending = 0;
+	size_t size;
+	int ret;
+
+	if (pending_out)
+		*pending_out = 0;
+	if (serviced_out)
+		*serviced_out = false;
+	if (s->asleep || s->parked || s->quarantined)
+		return 0;
+	if (t->ops->stopped && t->ops->stopped(t->ctx))
+		return h16_fail(s, ane_fw_transport_fail(t, -ESHUTDOWN));
+	ret = ane_fw_transport_irq(t, &pending);
+	if (pending_out)
+		*pending_out = pending;
+	if (pending)
+		serviced = true;
+	while (!ret) {
+		ret = ane_fw_transport_shared(t);
+		if (!ret)
+			serviced = true;
+	}
+	if (ret == -EAGAIN)
+		ret = 0;
+	while (!ret) {
+		ret = ane_fw_transport_consume(t, report, sizeof(report), &size);
+		if (ret)
+			break;
+		serviced = true;
+		ret = h16_report(s, report, size);
+		if (ret == -ENOENT || ret == -ENOMSG) {
+			s->peer_reports++;
+			ret = 0;
+		}
+		/*
+		 * Progress or the end of a request whose waiter is in its pause
+		 * (it reads the result once it has the lock), as in
+		 * h16_wait_report(): not a failure of the session.
+		 */
+		if (ret > 0)
+			ret = 0;
+	}
+	if (ret == -EAGAIN)
+		ret = ane_fw_transport_terminal(t);
+	if (t->terminal_messages != term_before)
+		serviced = true;
+	if (serviced_out)
+		*serviced_out = serviced;
+	return ret ? h16_fail(s, ret) : 0;
+}
+EXPORT_SYMBOL_GPL(ane_h16_session_service_peer);
+
+int ane_h16_session_service(struct ane_h16_session *s)
+{
+	return ane_h16_session_service_peer(s, NULL, NULL);
+}
+EXPORT_SYMBOL_GPL(ane_h16_session_service);
+
+/*
+ * Account for one peer channel IRQ wakeup. Any serviced channel bit, ring
+ * entry, or mailbox message resets the streak; ANE_H16_PEER_EMPTY_IRQ_LIMIT
+ * consecutive empty IRQs quarantine the session so the backend leaves the
+ * level-triggered IRQ masked instead of live-locking. Caller holds the
+ * session lock.
+ */
+int ane_h16_session_peer_irq_account(struct ane_h16_session *s, bool serviced)
+{
+	if (serviced) {
+		s->peer_empty_irqs = 0;
+		return 0;
+	}
+	if (++s->peer_empty_irqs < ANE_H16_PEER_EMPTY_IRQ_LIMIT)
+		return 0;
+	return h16_fail(s, -EIO);
+}
+EXPORT_SYMBOL_GPL(ane_h16_session_peer_irq_account);
 
 /*
  * One firmware log record: a 2-byte header, then NUL-terminated text in the
@@ -1869,6 +2274,7 @@ static int h16_wait_report(struct ane_h16_session *s, struct ane_h16_pending *re
 		}
 		ret = ane_fw_transport_consume(t, report, ANE_H16_REPORT_MAX, &size);
 		if (!ret) {
+			s->peer_empty_irqs = 0;
 			ret = h16_report(s, report, size);
 			if (ret == -ENOENT || ret == -ENOMSG)
 				trace->other++;
@@ -1880,6 +2286,8 @@ static int h16_wait_report(struct ane_h16_session *s, struct ane_h16_pending *re
 			break;
 		ret = ane_fw_transport_irq(t, &pending);
 		if (!ret) {
+			if (pending)
+				s->peer_empty_irqs = 0;
 			ret = ane_fw_transport_shared(t);
 			if (ret == -EAGAIN)
 				ret = 0;
@@ -1949,18 +2357,8 @@ static void h16_count_begin(struct ane_h16_session *s, bool *counted, u64 *ticke
 	*counted = true;
 }
 
-/* EXECUTE buffer records carry the generic section's declared size (H14, H17). */
-static bool h16_wire_declared(const struct ane_h16_session *s)
-{
-	u16 family = s->transport->soc->chip_family;
-
-	return family >= 17 || family == 14;
-}
-
-
 static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 {
-	struct ane_h16_execute_buffer buffers[ANE_H16_SURFACES + 1];
 	struct h16_request r = { .trace.last_state = U32_MAX };
 	struct ane_h16_pending *request = &r.pending;
 	struct h16_execute_trace *trace = &r.trace;
@@ -1969,7 +2367,6 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 	size_t length;
 	u8 *command;
 	const u8 *reply = NULL;
-	unsigned int i;
 	u64 deadline, polls, t0, gate_open, t1 = 0, t2 = 0, t3, end;
 	u64 entry = h16_now(s);
 	bool counted = false;
@@ -1991,25 +2388,9 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 	ret = ane_h16_resources_validate(&p->hwx, p->resources, p->resource_count);
 	if (ret)
 		return ret;
-	/*
-	 * H17 and the 27.2 H14 firmware check each descriptor against the size
-	 * the generic section declared for its buffer at LOAD and assert in
-	 * their program manager when it is smaller (H17 relu64: section 0x1000
-	 * of a declared 0x4000 surface; H14 MobileNetV1: input section 0x49800
-	 * of a declared 0x4c000), so their descriptors carry the declared size.
-	 * H16 keeps the whole HWX section, which is what ran MobileNet on the
-	 * J616s; the two agree there (0x4c000). The declared size lies between
-	 * the tensor span and the mapped allocation (checked again by the
-	 * encoder against the owned mapping). Userspace still sees and copies
-	 * the span; ane_h16_session_sync() zeroes an input's tail.
-	 */
-	for (i = 0; i < p->resource_count; i++) {
-		buffers[i] = p->resources[i].buffer;
-		buffers[i].size = h16_wire_declared(s) ? p->declared[i] :
-				  p->hwx.surfaces[i].section.size;
-	}
-	if (p->has_scratch)
-		buffers[i++] = p->scratch;
+	/* Built at LOAD (h16_exec_buffers()); nothing is filled per request. */
+	if (p->exec_count != p->resource_count + (p->has_scratch ? 1 : 0))
+		return -EINVAL;
 	length = ANE_H16_EXECUTE_BASE_SIZE + p->bar_count * ANE_H16_CUSTOM_BAR_STRIDE;
 	if (length > sizeof(s->exec_cmd_buf))
 		return -EINVAL;
@@ -2039,8 +2420,8 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 	if (ret)
 		goto fail;
 	call.key = request->key;
-	call.buffers = buffers;
-	call.buffer_count = p->resource_count + (p->has_scratch ? 1 : 0);
+	call.buffers = p->exec_buffers;
+	call.buffer_count = p->exec_count;
 	/*
 	 * The first request of a program on the engine, the first one after boot
 	 * included, takes the queued path once: only EXELOOP sets up the BAR
@@ -2048,7 +2429,11 @@ static int h16_execute(struct ane_h16_session *s, struct ane_h16_program *p)
 	 * request carries every descriptor-declared custom BAR, including both
 	 * mixed-descriptor mcache streams, on the queued and direct paths.
 	 */
-	if (s->running > 1 || s->executed != p->generation)
+	/*
+	 * With a peer endpoint set the firmware runs the peer's programs in
+	 * between, each with its own BAR context: queue every request then.
+	 */
+	if (s->running > 1 || s->executed != p->generation || s->peer)
 		call.flags = ANE_H16_EXECUTE_FLAG_QUEUED;
 	s->executed = p->generation;
 	call.bars = p->bars;
@@ -2619,16 +3004,26 @@ EXPORT_SYMBOL_GPL(ane_h16_session_sleep);
  */
 void ane_h16_session_restart(struct ane_h16_session *s)
 {
+	if (s->lock)
+		mutex_lock(s->lock);
 	s->epoch++;
 	s->program = NULL;
 	/* The new firmware knows no command of the old one. */
 	bitmap_zero(s->records, ANE_H16_RECORDS);
 	/* A firmware booted again from the preload starts with gating on. */
 	s->gate_held = false;
+	/* And without a peer endpoint: unsetting it would assert. */
+	s->peer = false;
+	s->mcache_ready = false;
+	s->mcache_dsid_set = false;
+	s->mcache_size = 0;
+	s->peer_empty_irqs = 0;
 	s->executed = 0;
 	memset(s->pending.slots, 0, sizeof(s->pending.slots));
 	s->pending.error = 0;
 	s->error = 0;
+	if (s->lock)
+		mutex_unlock(s->lock);
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_restart);
 
@@ -2644,6 +3039,8 @@ void ane_h16_session_recovered(struct ane_h16_session *s)
 {
 	struct ane_h16_program *p, *n;
 
+	if (s->lock)
+		mutex_lock(s->lock);
 	WRITE_ONCE(s->quarantined, false);
 	s->pending.quarantined = false;
 	s->pending.error = 0;
@@ -2655,6 +3052,8 @@ void ane_h16_session_recovered(struct ane_h16_session *s)
 			    p->key.program, p->key.process);
 		ane_h16_session_put(s, p);
 	}
+	if (s->lock)
+		mutex_unlock(s->lock);
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_recovered);
 
@@ -2737,22 +3136,27 @@ int ane_h16_session_replay(struct ane_h16_session *s, unsigned int *replayed,
 			   u64 *first_ns)
 {
 	struct ane_h16_program *p;
-	int ret;
+	int ret = 0;
 
 	*replayed = 0;
 	*first_ns = 0;
+	if (s->lock)
+		mutex_lock(s->lock);
 	list_for_each_entry(p, &s->programs, node) {
 		if (!list_empty(&p->deferred))
 			continue;
 		ret = h16_replay(s, p);
 		if (ret) {
 			s->ops->log(s->ctx, "PROGRAM REPLAY FAILED", p->key.program, (u64)-ret);
-			return h16_fail(s, ret);
+			ret = h16_fail(s, ret);
+			break;
 		}
 		if (!(*replayed)++)
 			*first_ns = h16_now(s);
 	}
-	return 0;
+	if (s->lock)
+		mutex_unlock(s->lock);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(ane_h16_session_replay);
 

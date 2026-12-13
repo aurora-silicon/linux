@@ -24,7 +24,9 @@
  * stops the coprocessor and resets its RTKit state, and puts the PHY to
  * sleep, as macOS does on every detach: every attach boots the firmware again.
  * Without a plug orientation, or when the coprocessor does not come up, the
- * PIPE stays on the dummy PHY and the port keeps working at USB2.
+ * PIPE stays on the dummy PHY and the port keeps working at USB2. A PHY wired
+ * to an on-board hub instead of a connector has no orientation switch: its
+ * lanes have the fixed orientation of t6040_usb3_fixed_hub().
  *
  * The driver performs no ATC-register writes during probe. The power
  * sequences only cover the PHY: the host controller must be stopped before
@@ -323,6 +325,35 @@ static const char * const t6040_usb3_region_names[T6040_USB3_NR_REGIONS] = {
 };
 
 /*
+ * The windows the driver touches only to apply their tunable. A PHY whose
+ * device tree leaves one out of reg-names has no tunable for it either: the
+ * T6032 PHY has neither axi2af-lioa nor common-cfg, and its ADT carries
+ * neither table. core, cfg and cpu are always required.
+ */
+#define T6040_USB3_TUNABLE_ONLY_REGIONS					\
+	(BIT(T6040_USB3_AXI2AF) | BIT(T6040_USB3_AXI2AF_LIOA) |		\
+	 BIT(T6040_USB3_FABRIC) | BIT(T6040_USB3_COMMON_CFG))
+
+/*
+ * The first window USB3 cannot do without, given the windows reg-names
+ * describes (@named) and those that mapped (@mapped), or -1 if none is
+ * missing. A described window that failed to map always counts.
+ */
+static int t6040_usb3_missing_region(unsigned long named, unsigned long mapped)
+{
+	int i;
+
+	for (i = 0; i < T6040_USB3_NR_REGIONS; i++) {
+		if (mapped & BIT(i))
+			continue;
+		if (!(named & BIT(i)) && (T6040_USB3_TUNABLE_ONLY_REGIONS & BIT(i)))
+			continue;
+		return i;
+	}
+	return -1;
+}
+
+/*
  * The ADT tables AppleT6040TypeCPhy applies at every USB3 power-on (mode 4),
  * in its order; the device tree carries them per port, as calibration.
  */
@@ -420,7 +451,8 @@ struct t6040_usb2_phy {
 	bool router_running;	/* the USB4 router runs on this port's CIO link */
 	bool usb3_tunnel_req;	/* the router carries USB3 for the controller */
 	bool cio_sleep;		/* CIO went down for a system sleep, until the next mux set */
-	bool usb2_first;	/* USB2 went off in CIO: power it before the next reset release */
+	bool usb2_first;	/* USB2 was powered off: power it before the next reset release */
+	bool usb2_cold;		/* USB2 lost power with the SoC: the same, on any port */
 	bool usb2_early;	/* reset_deassert powered USB2 and power_on has not taken it over */
 
 	/* A sleep with the host kept, see apple_t6040_atcphy_sleep_prepare() */
@@ -647,8 +679,11 @@ static int t6040_usb2_power_on(struct phy *phy)
 	if (tphy->mode != PHY_MODE_USB_HOST && tphy->mode != PHY_MODE_USB_DEVICE)
 		return -EINVAL;
 	if (tphy->powered) {
-		/* USB2 the reset release powered early is the PHY core's from here. */
-		tphy->usb2_early = false;
+		/* The PHY core has taken over the power-on for this start. */
+		if (tphy->usb2_early) {
+			tphy->usb2_early = false;
+			tphy->usb2_cold = false;
+		}
 		return 0;
 	}
 
@@ -656,6 +691,7 @@ static int t6040_usb2_power_on(struct phy *phy)
 	if (ret)
 		return ret;
 	tphy->powered = true;
+	tphy->usb2_cold = false;
 	/*
 	 * The controller's reset released and USB2 came up, which is all that
 	 * keeping a host through a sleep needs to work again at its wake.
@@ -746,8 +782,8 @@ static void t6040_usb2_early_undo_locked(struct t6040_usb2_phy *tphy)
 		return;
 	}
 	tphy->powered = false;
-	/* The next start of the CIO port needs it powered first again. */
-	tphy->usb2_first = tphy->cio_up;
+	/* The next start needs it powered first again. */
+	tphy->usb2_first = true;
 	tphy->mode = PHY_MODE_USB_HOST;
 }
 
@@ -768,9 +804,11 @@ static int t6040_usb2_power_off(struct phy *phy)
 		return ret;
 	tphy->powered = false;
 	tphy->usb2_early = false;
-	/* A CIO port's next start needs USB2 running before its soft reset. */
-	if (tphy->cio_up)
-		tphy->usb2_first = true;
+	/*
+	 * The next start needs USB2 running before its soft reset, on any port:
+	 * in CIO, at USB3 and at USB2 alike.
+	 */
+	tphy->usb2_first = true;
 	tphy->sleep_down = false;
 	t6040_sleep_back_done(tphy);
 	/*
@@ -3320,6 +3358,28 @@ static bool t6040_map_regions(struct t6040_usb2_phy *tphy, struct platform_devic
 }
 
 /*
+ * Whether the PHY is wired to an on-board hub instead of a Type-C connector,
+ * as on the Mac mini's front ports: the board describes the hub as a child of
+ * the controller the PHY's USB3 port (graph port 1) is linked to, as it does
+ * for dwc3-apple. There is no port controller, so no orientation switch and
+ * no cable event, and the hub's SuperSpeed pair sits on the lanes of a plug
+ * in normal orientation: the ADT gives every such fixed ATC PHY plug
+ * orientation 1, as it does the laptops' HDMI converter PHYs, which run
+ * unflipped.
+ */
+static bool t6040_usb3_fixed_hub(struct device *dev)
+{
+	struct device_node *ep __free(device_node) =
+		of_graph_get_endpoint_by_regs(dev->of_node, 1, -1);
+	struct device_node *ctrl __free(device_node) =
+		ep ? of_graph_get_remote_port_parent(ep) : NULL;
+	struct device_node *hub __free(device_node) =
+		ctrl ? of_get_available_child_by_name(ctrl, "hub") : NULL;
+
+	return hub;
+}
+
+/*
  * Everything USB3 needs from the device tree. A missing piece leaves the
  * port at USB2; only a mailbox that has not probed yet defers.
  */
@@ -3332,7 +3392,9 @@ static int t6040_usb3_probe(struct t6040_usb2_phy *tphy, struct platform_device 
 		.set = t6040_usb3_sw_set,
 	};
 	struct typec_switch_dev *sw;
+	unsigned long named, mapped;
 	struct resource *ph;
+	int missing;
 	size_t i;
 	int ret;
 
@@ -3342,26 +3404,38 @@ static int t6040_usb3_probe(struct t6040_usb2_phy *tphy, struct platform_device 
 	phy_set_drvdata(tphy->usb3, tphy);
 	init_completion(&tphy->app_reply);
 
-	if (!of_property_present(dev->of_node, "orientation-switch"))
+	if (of_property_present(dev->of_node, "orientation-switch")) {
+		/*
+		 * Registered first: tipd waits for the switch the DT names, so the
+		 * port keeps USB2, roles and PD even if a USB3 piece below is missing.
+		 */
+		sw = typec_switch_register(dev, &sw_desc);
+		if (IS_ERR(sw))
+			return PTR_ERR(sw);
+		ret = devm_add_action_or_reset(dev, t6040_usb3_switch_unregister, sw);
+		if (ret)
+			return ret;
+	} else if (t6040_usb3_fixed_hub(dev)) {
+		/* Nothing ever sets it again: the lanes stay where the hub is. */
+		tphy->orientation = TYPEC_ORIENTATION_NORMAL;
+	} else {
 		return 0;
+	}
 
-	/*
-	 * Registered first: tipd waits for the switch the DT names, so the port
-	 * keeps USB2, roles and PD even if a USB3 piece below is missing.
-	 */
-	sw = typec_switch_register(dev, &sw_desc);
-	if (IS_ERR(sw))
-		return PTR_ERR(sw);
-	ret = devm_add_action_or_reset(dev, t6040_usb3_switch_unregister, sw);
-	if (ret)
-		return ret;
-
+	named = 0;
+	mapped = 0;
 	for (i = 0; i < T6040_USB3_NR_REGIONS; i++) {
-		if (!tphy->regs[i]) {
-			dev_warn(dev, "USB3: no \"%s\" region, USB2 only\n",
-				 t6040_usb3_region_names[i]);
-			return 0;
-		}
+		if (platform_get_resource_byname(pdev, IORESOURCE_MEM,
+						 t6040_usb3_region_names[i]))
+			named |= BIT(i);
+		if (tphy->regs[i])
+			mapped |= BIT(i);
+	}
+	missing = t6040_usb3_missing_region(named, mapped);
+	if (missing >= 0) {
+		dev_warn(dev, "USB3: no \"%s\" region, USB2 only\n",
+			 t6040_usb3_region_names[missing]);
+		return 0;
 	}
 	tphy->cpu_data = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cpu-data");
 	ph = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pipehandler");
@@ -3371,6 +3445,11 @@ static int t6040_usb3_probe(struct t6040_usb2_phy *tphy, struct platform_device 
 	}
 
 	for (i = 0; i < T6040_USB3_NR_TUNABLES; i++) {
+		/* A window the device tree leaves out has no tunable to apply. */
+		if (!tphy->regs[t6040_usb3_tunable_list[i].region]) {
+			tphy->tunables[i] = NULL;
+			continue;
+		}
 		tphy->tunables[i] =
 			devm_apple_tunable_parse(dev, dev->of_node, t6040_usb3_tunable_list[i].prop,
 						 tphy->res[t6040_usb3_tunable_list[i].region]);
@@ -3499,6 +3578,29 @@ static int t6040_dwc3_start_allowed(const struct t6040_usb2_phy *tphy)
 	return tphy->cio_sleep ? -ENOLINK : 0;
 }
 
+/* A USB2 PHY held in reset or in SIDDQ, as a power-off leaves it, does not run. */
+static bool t6040_usb2_ctl_off(u32 ctl)
+{
+	return ctl != U32_MAX && (ctl & (T6040_USB2_CTL_RESET | T6040_USB2_CTL_SIDDQ));
+}
+
+/*
+ * The core's soft reset runs before dwc3_core_init() powers the PHY on, and
+ * it times out (-110) unless USB2 runs. The boot loader leaves USB2 running
+ * at boot; after a stop of the controller (which powered USB2 off) or a loss
+ * of SoC power nothing has powered it again. That holds on every port, in
+ * CIO or not: a USB3 or USB2 port whose partner dropped needs it as much as
+ * a USB4 port. @ctl_off covers a USB2 PHY that a stop before this driver was
+ * bound left off. Power it up in the mode dwc3-apple has selected before the
+ * release; the power_on that dwc3_core_init() makes after its soft reset
+ * then finds it powered. A start with USB2 running is unchanged.
+ */
+static bool t6040_usb2_needs_first(const struct t6040_usb2_phy *tphy, bool ctl_off)
+{
+	return (tphy->usb2_first || tphy->usb2_cold || ctl_off) && !tphy->powered &&
+	       (tphy->mode == PHY_MODE_USB_HOST || tphy->mode == PHY_MODE_USB_DEVICE);
+}
+
 static int t6040_usb2_reset_deassert(struct reset_controller_dev *rcdev,
 				     unsigned long id)
 {
@@ -3517,23 +3619,17 @@ static int t6040_usb2_reset_deassert(struct reset_controller_dev *rcdev,
 	ret = t6040_dwc3_start_allowed(tphy);
 	if (ret)
 		return ret;
-	/*
-	 * On a port in CIO whose USB2 side was powered off (a stop of its
-	 * controller, or one before CIO went down for a sleep), the core's soft
-	 * reset times out unless USB2 runs, as the boot loader leaves it at boot.
-	 * Power it up in the mode dwc3-apple has selected before the release;
-	 * the power_on that dwc3_core_init() makes after its soft reset then
-	 * finds it powered.
-	 */
-	if (tphy->usb2_first && tphy->cio_up && !tphy->powered &&
-	    (tphy->mode == PHY_MODE_USB_HOST || tphy->mode == PHY_MODE_USB_DEVICE)) {
+	if (t6040_usb2_needs_first(tphy,
+				   t6040_usb2_ctl_off(readl(tphy->usb2 + T6040_USB2_CTL)))) {
 		ret = t6040_usb2_on_locked(tphy);
 		if (ret)
 			return ret;
 		tphy->powered = true;
 		tphy->usb2_early = true;
 		tphy->sleep_no_keep = false;
-		dev_dbg(tphy->dev, "USB2 up before the controller's start on the CIO port\n");
+		/* Keep the cold state until the PHY core takes over the power-on. */
+		dev_dbg(tphy->dev, "USB2 up before the controller's start %s\n",
+			tphy->usb2_cold ? "after power loss" : "after a stop");
 	}
 	tphy->usb2_first = false;
 	ret = t6040_dwc3_reset_release_locked(tphy);
@@ -3541,7 +3637,7 @@ static int t6040_usb2_reset_deassert(struct reset_controller_dev *rcdev,
 		/* Hold the controller again and leave USB2 as it was before the start. */
 		t6040_dwc3_reset_hold_locked(tphy);
 		t6040_usb2_early_undo_locked(tphy);
-		tphy->usb2_first = tphy->cio_up && !tphy->powered;
+		tphy->usb2_first = !tphy->powered;
 		return ret;
 	}
 	tphy->sleep_reset = false;
@@ -3949,6 +4045,7 @@ int apple_t6040_atcphy_sleep_power_up(struct phy *usb2_phy)
 		tphy->sleep_ret = ret;
 		return ret;
 	}
+	tphy->usb2_cold = false;
 	tphy->sleep_down = false;
 	tried = t6040_sleep_wake_usb3(tphy);
 	if (tried) {
@@ -4039,6 +4136,13 @@ static void __maybe_unused t6040_power_lost(struct t6040_usb2_phy *tphy)
 	t6040_recovery_power_lost(&tphy->recovery);
 	tphy->shutdown_failed = false;
 	WRITE_ONCE(tphy->fw_live, false);
+	/*
+	 * Nor does USB2 run as the boot loader leaves it at boot: the next
+	 * controller start powers it before the core's soft reset, which
+	 * otherwise times out (t6040_usb2_reset_deassert()). A host kept
+	 * through the sleep has it powered at its wake instead.
+	 */
+	tphy->usb2_cold = true;
 }
 
 #ifdef CONFIG_HIBERNATION
@@ -4048,7 +4152,7 @@ static int t6040_phy_count(struct phy *phy)
 }
 
 /*
- * Resume from disk is a cold boot: the PHY, its coprocessor and the
+ * Resume from disk through a boot: the PHY, its coprocessor and the
  * pipehandler come back reset, while this driver's state comes from the
  * image.  Before the image its consumers gave it back: the sleep hook
  * unbinds dwc3 (USB2/USB3 phys powered off, controller reset asserted),
@@ -4074,6 +4178,15 @@ static int t6040_usb2_restore_early(struct device *dev)
 	if (!tphy)
 		return 0;
 	guard(mutex)(&tphy->lock);
+	/*
+	 * The kernel that wrote the image loaded it again (test_resume): the PHY
+	 * kept its power and its state, and the hardware matches this driver's,
+	 * as after a sleep that the firmware did not take the SoC through.
+	 */
+	if (!pm_hibernate_restored_cold()) {
+		WRITE_ONCE(tphy->sleep_back, tphy->sleep_down);
+		return 0;
+	}
 	if (tphy->powered || tphy->usb3_on || tphy->dwc3_running ||
 	    t6040_phy_count(tphy->dp))
 		dev_warn(dev,
@@ -4120,7 +4233,8 @@ static int t6040_usb2_restore(struct device *dev)
 	if (!tphy || IS_ERR_OR_NULL(tphy->rtk))
 		return 0;
 	guard(mutex)(&tphy->lock);
-	if (!apple_rtkit_is_running(tphy->rtk))
+	/* Without a boot behind the restore the session is still the one this kernel runs. */
+	if (!pm_hibernate_restored_cold() || !apple_rtkit_is_running(tphy->rtk))
 		return 0;
 	ret = apple_rtkit_reinit(tphy->rtk);
 	dev_info(dev, "restore: USB3 coprocessor RTKit reset: %d\n", ret);

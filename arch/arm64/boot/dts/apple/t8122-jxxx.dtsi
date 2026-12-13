@@ -100,6 +100,7 @@
 		local-mac-address = [00 00 00 00 00 00];
 		apple,antenna-sku = "XX";
 		brcm,ccode-map-trivial;
+		wakeup-source;
 	};
 
 	bluetooth0: bluetooth@0,1 {
@@ -370,4 +371,13 @@
 			};
 		};
 	};
+};
+
+/*
+ * The SN012776 speaker amps' voltage and current sense words reach MCA
+ * speaker ports 0 and 1 one bit clock later than the I2S format places
+ * them. Port 2 (headphone jack) stays at zero delay.
+ */
+&mca {
+	apple,rx-delay-bclks = <1 1 0 0 0 0>;
 };

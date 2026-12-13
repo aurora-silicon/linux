@@ -17,11 +17,13 @@ wired, which KUnit cannot reach without a GPU:
 - Ledger::populate fails only with populate's own error: the ceiling starts
   eviction and refuses nothing (memacct.rs);
 - asahi.mem_limit_pct sets only the threshold, never a refusing device limit
-  (memacct.rs, configured).
+  (memacct.rs, configured);
+- every GPU platform driver probe entry configures LEDGER before constructing
+  its GPU (driver.rs, g18/probe.rs).
 
---mutation skip-populate / no-unregister / late-unregister / every-bind-looks /
-unlocked-look-check / refuse / mem-pct-refuses inject each fault and must be
-caught.
+--mutation skip-populate / skip-g16-ledger / no-unregister / late-unregister /
+every-bind-looks / unlocked-look-check / refuse / mem-pct-refuses inject each
+fault and must be caught.
 """
 import argparse
 import sys
@@ -41,9 +43,16 @@ def item(source, signature):
 
 
 def sources(mutation):
-    files = {n: (ASAHI / n).read_text() for n in ('gem.rs', 'mmu/residency.rs', 'memacct.rs')}
+    files = {
+        n: (ASAHI / n).read_text()
+        for n in ('gem.rs', 'mmu/residency.rs', 'memacct.rs', 'driver.rs', 'g18/probe.rs')
+    }
     if mutation == 'skip-populate':
         files['gem.rs'] = files['gem.rs'].replace('if adds == 0 {', 'if true {', 1)
+    elif mutation == 'skip-g16-ledger':
+        probe = item(files['driver.rs'], 'pub(crate) fn probe_g16')
+        files['driver.rs'] = files['driver.rs'].replace(
+            probe, probe.replace('crate::memacct::LEDGER.configure();\n', '', 1), 1)
     elif mutation == 'no-unregister':
         files['mmu/residency.rs'] = files['mmu/residency.rs'].replace(
             'IDLE_VMS.lock().retain(|owner| *owner != this);', '', 1)
@@ -108,13 +117,25 @@ def check(files):
     body = populate[populate.index('{'):]
     if 'Err(' in body or '?' in body or not body.rstrip('}').rstrip().endswith('populate()'):
         failures.append('FAIL line 4: Ledger::populate can fail other than through populate()')
+    for fname, sig, before in (
+        ('driver.rs', 'fn probe<', 'AsahiPlatformDriver::probe_g17'),
+        ('driver.rs', 'pub(crate) fn probe_g15', 'crate::g15::Gpu::new'),
+        ('driver.rs', 'pub(crate) fn probe_g16', 'crate::g16::Gpu::new'),
+        ('g18/probe.rs', 'fn probe<', 'AsahiPlatformDriver::probe_g18'),
+    ):
+        fn = item(files[fname], sig)
+        cfg_pos = fn.find('crate::memacct::LEDGER.configure();')
+        gpu_pos = fn.find(before)
+        if cfg_pos < 0 or gpu_pos < 0 or cfg_pos > gpu_pos:
+            failures.append(f'FAIL line 8: {fname} {sig} does not configure LEDGER before GPU init')
     return failures
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--mutation', choices=['skip-populate', 'no-unregister', 'late-unregister',
-                                               'every-bind-looks', 'unlocked-look-check', 'refuse',
+    parser.add_argument('--mutation', choices=['skip-populate', 'skip-g16-ledger', 'no-unregister',
+                                               'late-unregister', 'every-bind-looks',
+                                               'unlocked-look-check', 'refuse',
                                                'mem-pct-refuses'])
     args = parser.parse_args()
     failures = check(sources(args.mutation))

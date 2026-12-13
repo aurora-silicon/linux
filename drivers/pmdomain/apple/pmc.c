@@ -1954,13 +1954,15 @@ static int apple_pmc_probe(struct platform_device *pdev)
 
 	pmp_node = of_parse_phandle(np, "apple,pmp", 0);
 	if (pmp_node && !of_property_read_u32(np, "apple,pmp-voter", &pmp_voter) &&
-	    !(of_device_is_available(pmp_node) && apple_pmp_has_board_values(pmp_node))) {
+	    (!IS_ENABLED(CONFIG_APPLE_PMP) ||
+	     !(of_device_is_available(pmp_node) && apple_pmp_has_board_values(pmp_node)))) {
 		/*
-		 * The boot loader did not hand this PMP over, so it never
-		 * starts. Run without its votes rather than wait for it, so
-		 * that the CLPC below still comes up.
+		 * The boot loader did not hand this PMP over, or this kernel
+		 * has no driver to start it, so it never starts. Run without
+		 * its votes rather than wait for it, so that the CLPC below
+		 * still comes up.
 		 */
-		dev_info(dev, "%pOF was not handed over; running without its votes\n",
+		dev_info(dev, "%pOF will not start; running without its votes\n",
 			 pmp_node);
 		of_node_put(pmp_node);
 		pmp_node = NULL;
@@ -2260,18 +2262,14 @@ static int apple_pmc_dvmr_resume_locked(struct apple_pmc *pmc)
 					   pmc->dvmr_active || pmc->dvmr_dirty);
 }
 
-/*
- * A system sleep that reached the hardware may have taken the enables and floors
- * with it. Put back what the driver's books say: these are no-ops if they stayed.
- */
-static int apple_pmc_resume_early(struct device *dev)
+static int apple_pmc_restore_state(struct device *dev)
 {
 	struct apple_pmc *pmc = dev_get_drvdata(dev);
 	unsigned long flags;
 	unsigned int rail;
 	int ret = 0, err;
 
-	if (!pm_resume_via_firmware() || !pmc)
+	if (!pmc)
 		return 0;
 
 	raw_spin_lock_irqsave(&pmc->lock, flags);
@@ -2302,8 +2300,38 @@ static int apple_pmc_resume_early(struct device *dev)
 	return 0;
 }
 
+/*
+ * A system sleep that reached the hardware may have taken the enables and floors
+ * with it. Put back what the driver's books say: these are no-ops if they stayed.
+ */
+static int apple_pmc_resume_early(struct device *dev)
+{
+	if (!pm_resume_via_firmware())
+		return 0;
+
+	return apple_pmc_restore_state(dev);
+}
+
+#ifdef CONFIG_HIBERNATION
+/*
+ * A kernel restored from a hibernation image runs after a boot that started
+ * from a reset PMC with every agent disabled on every rail. Always write the
+ * image's voter enables, floors, DCS vote, and interfaces back.
+ */
+static int apple_pmc_restore_early(struct device *dev)
+{
+	return apple_pmc_restore_state(dev);
+}
+#endif
+
 static const struct dev_pm_ops apple_pmc_pm_ops = {
-	LATE_SYSTEM_SLEEP_PM_OPS(NULL, apple_pmc_resume_early)
+	.resume_early = pm_sleep_ptr(apple_pmc_resume_early),
+	.thaw_early = pm_sleep_ptr(apple_pmc_resume_early),
+#ifdef CONFIG_HIBERNATION
+	.restore_early = apple_pmc_restore_early,
+#else
+	.restore_early = pm_sleep_ptr(apple_pmc_resume_early),
+#endif
 };
 
 static const struct of_device_id apple_pmc_of_match[] = {

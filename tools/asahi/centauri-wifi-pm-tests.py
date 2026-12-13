@@ -56,6 +56,7 @@ typedef uint32_t u32;
 #define lockdep_assert_held(l) assert(*(l))
 #define msecs_to_jiffies(x) (x)
 #define time_before(a, b) ((long)((a) - (b)) < 0)
+#define time_after(a, b) time_before(b, a)
 #define time_after_eq(a, b) (!time_before(a, b))
 static unsigned long jiffies;
 struct centauri_t6050_wifi;
@@ -74,7 +75,7 @@ struct centauri_t6050_wifi {
     int lock, connect_work, link_work, data_tx_queue, data_tx_lock;
     bool command_failed, stage_fault_logged, stopping, connect_abort, disconnect_pending, connecting, connected;
     bool data_paused;
-    bool reply_valid, pm_prepared, pm_wowlan_armed;
+    bool reply_valid, command_probe, pm_prepared, pm_wowlan_armed;
     bool data_tx_busy[DATA_TX_SLOTS];
     bool host_events_fallback_logged;
     bool configured, tx_paused, transport_paused, host_sleep_sent, transport_sleep_sent;
@@ -91,7 +92,7 @@ struct centauri_t6050_wifi {
 static const u16 ring_size[5] = {0, 64};
 static unsigned int doorbells, drains, notifications, consumer, tx_drain_rounds, info_logs;
 static unsigned int reads, index_reads, reports, applies, fault_reports;
-static bool rtnl_held, fail_firmware_report;
+static bool rtnl_held, fail_firmware_report, consume_commands;
 #define ASSERT_RTNL() assert(rtnl_held)
 static void dev_info(const void *dev, const char *fmt, ...)
 { (void)dev; (void)fmt; info_logs++; }
@@ -115,7 +116,8 @@ static u16 index_read(struct centauri_t6050_wifi *wifi, int array, int index)
 { assert(wifi->lock); (void)array; (void)index; index_reads++; return consumer; }
 static void index_write(struct centauri_t6050_wifi *wifi, int array, int index, u16 value)
 { assert(wifi->lock); (void)array; (void)index; (void)value;
-  if (submission_probe) assert(*submission_probe); }
+  if (submission_probe) assert(*submission_probe);
+  if (consume_commands) consumer = value; }
 static void put_unaligned_le16(u16 value, void *p) { memcpy(p, &value, 2); }
 static void put_unaligned_le32(u32 value, void *p) { memcpy(p, &value, 4); }
 static void put_unaligned_le64(uint64_t value, void *p) { memcpy(p, &value, 8); }
@@ -228,7 +230,7 @@ static void reset(void)
     wiphy.wifi = &wifi;
     doorbells = drains = notifications = consumer = tx_drain_rounds = info_logs = 0;
     reads = index_reads = reports = applies = fault_reports = 0;
-    rtnl_held = fail_firmware_report = false;
+    rtnl_held = fail_firmware_report = consume_commands = false;
     firmware_status = last_cmd6_tlv280_len = mock_fw_transient_status = 0;
     mock_reply_command = 131073;
     mock_fw_max_events = last_cmd6_tlv280_count = 0;
@@ -393,11 +395,47 @@ static void test_deferred_regulatory(void)
     assert(fault_reports == 0);
 }
 
+/* Only an optional query the firmware consumed is given up without a fault. */
+static void test_optional_query(void)
+{
+    reset();
+    wifi.command_probe = consume_commands = true;
+    transport_mode = TIMEOUT;
+    mutex_lock(&wifi.lock);
+    assert(command_reply(&wifi, 9, NULL, 0, NULL, NULL, NULL) == -ENODATA);
+    assert(jiffies > 500 && jiffies < 1500 && !wifi.command_failed && !fault_reports);
+    /* The next command gets its own reply. */
+    wifi.command_probe = false;
+    transport_mode = REPLY;
+    mock_reply_command = 0;
+    assert(command_reply(&wifi, 9, NULL, 0, NULL, NULL, NULL) == 0);
+    mutex_unlock(&wifi.lock);
+
+    /* The firmware still holds the payload: the full deadline, then a fault. */
+    reset();
+    wifi.command_probe = true;
+    transport_mode = TIMEOUT;
+    mutex_lock(&wifi.lock);
+    assert(command_reply(&wifi, 9, NULL, 0, NULL, NULL, NULL) == -ETIMEDOUT);
+    mutex_unlock(&wifi.lock);
+    assert(jiffies >= 1500 && wifi.command_failed && fault_reports == 1);
+
+    /* Any other command the firmware consumed without a reply faults. */
+    reset();
+    consume_commands = true;
+    transport_mode = TIMEOUT;
+    mutex_lock(&wifi.lock);
+    assert(command_reply(&wifi, 43, NULL, 0, NULL, NULL, NULL) == -ETIMEDOUT);
+    mutex_unlock(&wifi.lock);
+    assert(jiffies >= 1500 && wifi.command_failed && fault_reports == 1);
+}
+
 int main(void)
 {
     test_registered_pm_contract();
     test_host_sleep_gate();
     test_deferred_regulatory();
+    test_optional_query();
     prepare();
     assert(!wifi.pm_disconnect.seen);
     expect_error(0); /* Missing transaction remains missing. */
@@ -604,7 +642,8 @@ def main():
     receipt = re.search(r"struct centauri_wifi_disconnect_receipt \{.*?\n\};", source, re.S)
     if not receipt:
         raise RuntimeError("Production receipt structure missing")
-    names = ["command_reply", "wait_disconnect", "data_tx_in_flight",
+    names = ["command_payload_consumed", "command_reply", "wait_disconnect",
+             "data_tx_in_flight",
              "drain_tx_in_flight", "wifi_disconnect",
              "centauri_t6050_wifi_pm_prepare", "centauri_t6050_wifi_pm_error",
              "centauri_t6050_wifi_pm_disconnected", "centauri_t6050_wifi_wowlan_armed",
@@ -677,6 +716,10 @@ static int call_registered_resume(struct wiphy *wiphy)
         ("lost-deferred-country", "country_set(wifi, wifi->country_deferred);", "(void)wifi;"),
         ("ignored-regulatory-transport-loss",
          "if (wifi->command_failed)\n\t\t\treturn -EIO;", "if (false)\n\t\t\treturn -EIO;"),
+        ("optional-query-held-payload",
+         "command_payload_consumed(wifi, slot)) {", "(command_payload_consumed(wifi, slot) || true)) {"),
+        ("ordinary-command-given-up", "if (wifi->command_probe &&\n\t\t    time_after(",
+         "if (time_after("),
     ]
     failures = {
         'lost-suspend-error': 'centauri_t6050_wifi_pm_error(&control) == expected',
@@ -689,6 +732,8 @@ static int call_registered_resume(struct wiphy *wiphy)
         'regulatory-in-sleep': '!index_reads && !doorbells && !drains && !reads && !reports && !applies',
         'lost-deferred-country': 'doorbells == 2 && reports == 1 && applies == 1',
         'ignored-regulatory-transport-loss': 'alpha_resume_locked(&wifi) == -EIO',
+        'optional-query-held-payload': 'command_reply(&wifi, 9, NULL, 0, NULL, NULL, NULL) == -ETIMEDOUT',
+        'ordinary-command-given-up': 'command_reply(&wifi, 43, NULL, 0, NULL, NULL, NULL) == -ETIMEDOUT',
     }
     for name, before, after in negative_controls if args.negative_controls else []:
         if before not in production:

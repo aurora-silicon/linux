@@ -76,6 +76,8 @@
 	adj-height-mm = <216>;
 };
 
+#include "t6000-j314-j316-sleep.dtsi"
+
 &aop_audio {
 	apple,chassis-name = "J316";
 	apple,machine-kind = "MacBook Pro";
@@ -100,10 +102,11 @@
 };
 
 &isp {
-	apple,camera-indicator = <&dcp>;
 };
 
 /* ATC3 is HDMI-only on laptops; keep tunnel 3 PIODMA disabled. */
 &apciec3_piodma {
 	status = "disabled";
 };
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

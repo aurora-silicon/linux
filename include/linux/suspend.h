@@ -450,6 +450,18 @@ struct platform_hibernation_ops {
 	void (*recover)(void);
 };
 
+/**
+ * struct hibernation_backstop - Hardware timer that resets a hung hibernation.
+ * @arm: Start it. Called before the image is created, and on the loading
+ *	kernel once its devices are quiesced, before the jump into the image.
+ * @disarm: Stop it: the hibernation ended with this kernel still running.
+ *	After a restore, the platform stops it from its own restore path.
+ */
+struct hibernation_backstop {
+	int (*arm)(void);
+	void (*disarm)(void);
+};
+
 #ifdef CONFIG_HIBERNATION
 /* kernel/power/snapshot.c */
 extern void register_nosave_region(unsigned long b, unsigned long e);
@@ -465,6 +477,9 @@ extern void hibernation_set_ops(const struct platform_hibernation_ops *ops);
 extern int hibernate(void);
 extern bool system_entering_hibernation(void);
 extern bool hibernation_available(void);
+void hibernation_set_platform_check(bool (*blocked)(void), const char *reason);
+
+void hibernation_set_backstop(const struct hibernation_backstop *backstop);
 asmlinkage int swsusp_save(void);
 extern struct pbe *restore_pblist;
 int pfn_is_nosave(unsigned long pfn);
@@ -473,6 +488,22 @@ int hibernate_quiet_exec(int (*func)(void *data), void *data);
 int hibernate_resume_nonboot_cpu_disable(void);
 int arch_hibernation_header_save(void *addr, unsigned int max_size);
 int arch_hibernation_header_restore(void *addr);
+
+#ifdef CONFIG_ARCH_HIBERNATION_CLEAN_IMAGE
+/**
+ * arch_hibernate_clean_image_page - Make a loaded image page visible to devices.
+ * @pfn: Valid page frame of the image.
+ *
+ * Provided by an architecture that sets ARCH_HIBERNATION_CLEAN_IMAGE.
+ * Called for every image page loaded straight into its original frame, once
+ * its contents are complete and before it is protected, so that the
+ * architecture can clean the caches for devices that do not snoop them.
+ *
+ * Return: 1 when the page was cleaned, 0 when it was left alone because
+ * nothing was loaded into it through the linear map.
+ */
+int arch_hibernate_clean_image_page(unsigned long pfn);
+#endif
 
 #else /* CONFIG_HIBERNATION */
 static inline void register_nosave_region(unsigned long b, unsigned long e) {}
@@ -484,6 +515,7 @@ static inline void hibernation_set_ops(const struct platform_hibernation_ops *op
 static inline int hibernate(void) { return -ENOSYS; }
 static inline bool system_entering_hibernation(void) { return false; }
 static inline bool hibernation_available(void) { return false; }
+static inline void hibernation_set_backstop(const struct hibernation_backstop *backstop) {}
 
 static inline int hibernate_quiet_exec(int (*func)(void *data), void *data) {
 	return -ENOTSUPP;
@@ -494,6 +526,18 @@ static inline int hibernate_quiet_exec(int (*func)(void *data), void *data) {
 bool pm_hibernation_mode_is_suspend(void);
 #else
 static inline bool pm_hibernation_mode_is_suspend(void) { return false; }
+#endif
+
+#ifdef CONFIG_HIBERNATION
+bool pm_hibernate_is_restored(void);
+bool pm_hibernate_is_loading(void);
+bool pm_hibernate_resume_pending(void);
+int pm_hibernate_restored_cold(void);
+#else
+static inline bool pm_hibernate_is_restored(void) { return false; }
+static inline bool pm_hibernate_is_loading(void) { return false; }
+static inline bool pm_hibernate_resume_pending(void) { return false; }
+static inline int pm_hibernate_restored_cold(void) { return 0; }
 #endif
 
 int arch_resume_nosmt(void);
@@ -544,6 +588,7 @@ static inline bool pm_suspended_storage(void)
 extern bool pm_wakeup_pending(void);
 extern void pm_system_wakeup(void);
 extern void pm_system_cancel_wakeup(void);
+extern bool pm_wakeup_hold(bool hold);
 extern void pm_wakeup_clear(unsigned int irq_number);
 void pm_wakeup_consume_irq(unsigned int irq_number);
 extern void pm_system_irq_wakeup(unsigned int irq_number);
@@ -584,6 +629,7 @@ static inline void ksys_sync_helper(void) {}
 static inline bool pm_suspended_storage(void) { return false; }
 static inline bool pm_wakeup_pending(void) { return false; }
 static inline void pm_system_wakeup(void) {}
+static inline bool pm_wakeup_hold(bool hold) { return false; }
 static inline void pm_wakeup_clear(bool reset) {}
 static inline void pm_wakeup_consume_irq(unsigned int irq_number) {}
 static inline void pm_system_irq_wakeup(unsigned int irq_number) {}

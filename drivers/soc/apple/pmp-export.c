@@ -3,9 +3,13 @@
 #include <linux/export.h>
 #include <linux/io.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/pmp.h>
 #include <linux/soc/apple/pmp-display.h>
 #include <linux/soc/apple/pmp-report.h>
@@ -22,27 +26,109 @@ static struct device *pmp_device;
 /* The firmware is stopped for a system sleep. */
 static bool pmp_asleep;
 
+/*
+ * After a hibernation restore the boot loader has cold-restarted the PMP
+ * (image resident in PMS_SRAM, ASC CPU halted) and nothing replays the
+ * probe-time bring-up, so the firmware stays down (the display gate and
+ * cpufreq both wait on a PMP that never reports running). The module cannot be
+ * reloaded (the power-vote bridge is retained until reboot), so rebuild the
+ * firmware session in place.
+ *
+ * The restored kernel resumes inside hibernate() with in_suspend == 0 and
+ * sends PM_POST_HIBERNATION, not PM_POST_RESTORE (that one only reaches the
+ * boot kernel when it fails to restore). PM_POST_HIBERNATION also ends an
+ * aborted hibernation, where the firmware never stopped: restore() reads the
+ * ASC CPU run bit and leaves a running firmware alone.
+ */
+static struct device *pmp_dart(struct device *pmp)
+{
+	struct device_node *np;
+	struct platform_device *pdev;
+
+	if (!pmp || !pmp->of_node)
+		return NULL;
+	np = of_parse_phandle(pmp->of_node, "iommus", 0);
+	if (!np)
+		return NULL;
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	return pdev ? &pdev->dev : NULL;
+}
+
+static int apple_pmp_pm_notify(struct notifier_block *nb, unsigned long action,
+			       void *unused)
+{
+	if (action == PM_HIBERNATION_PREPARE) {
+		/* The boot loader relocks this DART; reimport at POST_HIBERNATION. */
+		scoped_guard(mutex, &pmp_lock) {
+			if (pmp_device) {
+				struct device *dart = pmp_dart(pmp_device);
+
+				if (dart) {
+					apple_dart_display_unpowered(dart);
+					put_device(dart);
+				}
+			}
+		}
+		return NOTIFY_DONE;
+	}
+	if (action != PM_POST_HIBERNATION && action != PM_POST_RESTORE)
+		return NOTIFY_DONE;
+	/* Serialize against unregister in Drop, as the power-command path does. */
+	guard(mutex)(&pmp_lock);
+	if (pmp_data) {
+		struct device *dart = pmp_dart(pmp_device);
+
+		if (dart) {
+			int ret = apple_dart_display_restore(dart);
+
+			if (ret && pmp_device)
+				dev_warn(pmp_device,
+					 "hibernation: DART restore failed: %d\n", ret);
+			put_device(dart);
+		}
+		if (!apple_pmp_restore(pmp_data) && pm_hibernate_restored_cold())
+			apple_pmp_report_wake(pmp_device, false);
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block apple_pmp_pm_nb = {
+	.notifier_call = apple_pmp_pm_notify,
+	/* Ahead of every consumer's restore at priority 0 or below (ANE, DCP, GPU). */
+	.priority = 10,
+};
+
 int apple_pmp_register(struct device *dev, const void *data)
 {
-	int ret = 0;
-
-	guard(mutex)(&pmp_lock);
-	if (pmp_data)
-		ret = -EBUSY;
-	else {
+	scoped_guard(mutex, &pmp_lock) {
+		if (pmp_data)
+			return -EBUSY;
 		pmp_data = data;
 		pmp_device = dev;
 	}
-	return ret;
+	/*
+	 * Outside pmp_lock: the notifier chain's lock is taken around the
+	 * callback, which takes pmp_lock, so nesting them here would invert the
+	 * order. The callback re-checks pmp_data under the lock.
+	 */
+	register_pm_notifier(&apple_pmp_pm_nb);
+	return 0;
 }
 
 void apple_pmp_unregister(const void *data)
 {
-	guard(mutex)(&pmp_lock);
-	if (pmp_data == data) {
-		pmp_data = NULL;
-		pmp_device = NULL;
+	bool was_registered = false;
+
+	scoped_guard(mutex, &pmp_lock) {
+		if (pmp_data == data) {
+			pmp_data = NULL;
+			pmp_device = NULL;
+			was_registered = true;
+		}
 	}
+	if (was_registered)
+		unregister_pm_notifier(&apple_pmp_pm_nb);
 }
 
 int apple_pmp_link_device(struct device *consumer)

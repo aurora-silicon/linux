@@ -183,6 +183,7 @@ struct mt7932 {
 	 * heard; set when an attempt starts listening, under command_mutex.
 	 */
 	u64 connect_heard_since;
+	u16 join_length;
 	u8 connect_bssid_req[ETH_ALEN], connect_bssid_hint[ETH_ALEN];
 	bool discovering, discovery_finished, connect_cancelled;
 	u8 connect_ssid[32], connect_pmk[32], connect_bssid[6];
@@ -359,6 +360,9 @@ void mt_data_receive(struct mt7932 *m, const struct mt7932_rx_frame *frame);
 extern const struct ethtool_ops mt_ethtool_ops;
 int mt_data_prepare(struct mt7932 *m);
 struct mt7932 *mt_from_wiphy(struct wiphy *wiphy);
+void mt_scan_complete(struct cfg80211_scan_request *request,
+		      struct cfg80211_scan_info *info);
+void mt_scan_finish_work(struct work_struct *work);
 void mt_scan_event(struct mt7932 *m, const struct mt7932_event *event);
 void mt_abort_scan(struct wiphy *wiphy, struct wireless_dev *wdev);
 int mt_scan_quiesce(struct mt7932 *m);

@@ -51,6 +51,7 @@ pub(super) const CONFIG: Config = Config {
     },
     // The GPU is restarted after a real sleep, as on T8140.
     sleep_restart: true,
+    hib_keep_clients: false,
     ..t6041::BASE
 };
 

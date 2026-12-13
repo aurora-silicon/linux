@@ -54,6 +54,7 @@
 
 #define PS_AUTO_ENABLE		BIT(28)
 #define PS_AUTO_STATE		GENMASK(27, 24)
+#define PS_BUSY			BIT(11)
 #define PS_FLAGS		GENMASK(9, 8)
 #define PS_ACTUAL		GENMASK(7, 4)
 #define PS_TARGET		GENMASK(3, 0)
@@ -100,6 +101,7 @@
 #define APCIE_PORT_PERST_GUARD	0x13c
 #define APCIE_PORT_LINKSTS	0x208
 #define APCIE_PORT_LINKSTS_UP	BIT(0)
+#define APCIE_PORT_LINKSTS_L2	BIT(6)
 #define APCIE_PORT_APPCLK	0x800
 #define APCIE_PORT_APPCLK_EN	BIT(0)
 #define APCIE_PORT_APPCLK_CGDIS	BIT(8)
@@ -113,15 +115,52 @@
 #define APCIE_PHY_RESET		BIT(4)
 #define APCIE_PHY_EN0		BIT(9)
 #define APCIE_PHY_EN1		BIT(10)
-#define APCIE_PHY_LINK		BIT(31)
+#define APCIE_PHY_REFCLKCGEN	(BIT(30) | BIT(31))
 #define APCIE_PORT_STOP_US	5000
+#define APCIE_PORT_L2_WAIT_US	50000
 #define APCIE_PERST_HOLD_US	1000
 #define GPIO_PIN_DATA		BIT(0)
 
 #define WAKE_WORDS		9
+#define WAKE_MASK_OFF		0x0c
+#define WAKE_STATUS_OFF		0x30
 #define WAKE_LAST_MASK		0x00003fffU
 #define WAKE_MAX_ID		(32 * (WAKE_WORDS - 1) + 14)
 #define WAKE_SOURCES_MAX	64
+
+struct t6041_wake_name {
+	u32 id;
+	const char *name;
+};
+
+/* Confirmed from j616c ADT /arm-io/pmgr ap-wake-sources. */
+static const struct t6041_wake_name t6041_wake_names[] = {
+	{ 13,  "AOP.GPIO.IRQ4" },
+	{ 15,  "AOP.GPIO.IRQ6" },
+	{ 25,  "AOP.Outbox0_NotEmpty" },
+	{ 27,  "AOP.Outbox1_NotEmpty" },
+	{ 28,  "AOP.CPUWakeupAP" },
+	{ 41,  "NUB.WakeupAP" },
+	{ 44,  "NUB.GPIO.IRQ2" },
+	{ 48,  "NUB.GPIO.IRQ6" },
+	{ 50,  "NUB.APWatchdog" },
+	{ 51,  "NUB.APWakeupTime" },
+	{ 52,  "NUB.SPMI0Sw0IRQ" },
+	{ 53,  "NUB.SPMI0Sw1IRQ" },
+	{ 55,  "NUB.SPMI0Sw3IRQ" },
+	{ 101, "SMC.CPUWakeupAP" },
+	{ 106, "SMC.OutboxNotEmpty" },
+	{ 126, "ATC0.PMGRCIOWakeup" },
+	{ 127, "ATC1.PMGRCIOWakeup" },
+	{ 128, "ATC2.PMGRCIOWakeup" },
+	{ 129, "ATC3.PMGRCIOWakeup" },
+	{ 130, "ATC0.PMGRUSBWakeup" },
+	{ 131, "ATC1.PMGRUSBWakeup" },
+	{ 132, "ATC2.PMGRUSBWakeup" },
+	{ 133, "ATC3.PMGRUSBWakeup" },
+	{ 155, "MTP.DOCK.CHANNELS.AP0.IRQ" },
+	{ 167, "MTP.OutboxNotEmpty" },
+};
 
 #define AXI2AF_ATC_COUNT	4
 #define AXI2AF_DISP_FIRST	4
@@ -179,6 +218,8 @@ struct t6041_sleep {
 	void __iomem **ps_keep_on;
 	unsigned int n_keep_on;
 	void __iomem **ps_restore;
+	unsigned long *ps_memory;
+	unsigned long *ps_auto_pending;
 	unsigned int n_restore;
 	void __iomem *ps_cpu[T6041_CPU_COUNT];
 	void __iomem *ps_cpm[T6041_CPM_COUNT];
@@ -206,11 +247,14 @@ struct t6041_sleep {
 	unsigned int ngroups;	/* AMCCs of four planes: 8 on full T6041, 6 on binned */
 	void __iomem *dcs[4 * AMCC_MAX_GROUPS];
 	void __iomem *amccb[AMCC_MAX_GROUPS];
-	void __iomem *wake;	/* SLP_DDR +0, wake masks +0x0c..+0x2c */
+	void __iomem *wake;	/* SLP_DDR +0, wake masks +0x0c..+0x2c, wake status +0x30..+0x50 */
 	void __iomem *perf;	/* SoC perf +0, DCS perf +0x400 */
 	void __iomem *axi2af[AXI2AF_COUNT];
 	void __iomem *ptd;	/* PTD read (+0x0) and write (+0x10000) pages */
 	u32 wake_masks[WAKE_WORDS];
+	u32 wake_armed[WAKE_WORDS];
+	u32 wake_status[WAKE_WORDS];
+	bool returned;
 	int stop_ret;
 	int coproc_ret;
 	int apcie_ret;
@@ -221,6 +265,7 @@ struct t6041_sleep {
 	u32 cpm_off_late;
 	unsigned int spmi_late;
 	unsigned int ps_late;
+	unsigned int apcie_wake_late;
 	unsigned int gp_stop_late;
 	unsigned int gp_late;
 	/* Saved as the commit starts, put back by t6041_sleep_return(). */
@@ -237,6 +282,7 @@ struct t6041_sleep {
 	/* Each AMCC plane's cache ways (+0x2800) and status (+0x2804). */
 	u32 pre_ways[4 * AMCC_MAX_GROUPS];
 	u32 pre_cache[4 * AMCC_MAX_GROUPS];
+	bool mcc_restore_pending;
 	bool pre_a0;
 	/*
 	 * GP PCIe ports: port block, PHY word, and saved state. Ports 0/1 are
@@ -366,11 +412,23 @@ static void t6041_ps_lower(void __iomem *reg)
 {
 	u32 val = readl(reg);
 
+	if (!FIELD_GET(PS_TARGET, val) && !FIELD_GET(PS_ACTUAL, val))
+		return;
 	if (val & PS_AUTO_ENABLE) {
-		val &= ~(PS_AUTO_ENABLE | PS_FLAGS);
+		if (!FIELD_GET(PS_ACTUAL, val)) {
+			writel((val & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS | PS_TARGET)) |
+			       PS_FLAGS, reg);
+			return;
+		}
+		val &= ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS);
 		writel(val, reg);
+		if (FIELD_GET(PS_TARGET, val))
+			t6041_poll_until_us(reg, val,
+					    FIELD_GET(PS_ACTUAL, val) ==
+					    FIELD_GET(PS_TARGET, val),
+					    5000);
 	}
-	writel((val & ~PS_TARGET) | PS_FLAGS, reg);
+	writel((val & ~(PS_TARGET | PS_BUSY)) | PS_FLAGS, reg);
 }
 
 /* One byte to a PMU register over nub-spmi0: command, then data. */
@@ -629,7 +687,7 @@ static void t6041_wake_sep(struct t6041_sleep *s)
 	if (readl(s->wake + 0x0))
 		writel(0, s->wake + 0x0);
 	for (i = 0; i < WAKE_WORDS; i++)
-		writel(s->wake_masks[i], s->wake + 0xc + 4 * i);
+		writel(s->wake_masks[i], s->wake + WAKE_MASK_OFF + 4 * i);
 
 	v = readl(s->ps_sep);
 	if (!(v & BIT(10)))
@@ -682,6 +740,45 @@ static void t6041_ave_off(struct t6041_sleep *s)
 
 static void t6041_save(struct t6041_sleep *s);
 
+static int t6041_ps_clear_auto(void __iomem *reg)
+{
+	u32 val = readl(reg);
+	u32 target = FIELD_GET(PS_TARGET, val);
+
+	if (val & PS_AUTO_ENABLE) {
+		val &= ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS);
+		writel(val, reg);
+	}
+	/* A retry after a timeout still needs to wait for a manual target. */
+	if (target)
+		return t6041_poll_until_us(reg, val, FIELD_GET(PS_ACTUAL, val) == target, 5000);
+	return 0;
+}
+
+/*
+ * Wake active APCIe domains out of hardware auto-PM before saving GP port
+ * state, stopping the GP ports, and disarming AXI2AF_APCIE. After a wake,
+ * t6041_apcie_raise() enables auto-PM on apcie_phy_sw and apple-pmgr-pwrstate
+ * re-enables it on apcie_sys_gp, so apcie_sys_gp can sit in clock-gate
+ * (ACTUAL 4, TARGET f) on subsequent sleeps.
+ */
+static void t6041_apcie_wake_auto(struct t6041_sleep *s)
+{
+	unsigned int i;
+
+	for (i = 0; i < T6041_APCIE_PS_COUNT; i++) {
+		u32 v;
+
+		if (!s->ps_apcie[i])
+			continue;
+		v = readl(s->ps_apcie[i]);
+		if (FIELD_GET(PS_TARGET, v) != 0xf || !(v & PS_AUTO_ENABLE))
+			continue;
+		if (t6041_ps_clear_auto(s->ps_apcie[i]))
+			s->apcie_wake_late |= BIT(i);
+	}
+}
+
 /*
  * Lower a domain with two writes (AUTO off with target still f, then
  * target 0), only when it is currently on so bit 11 does not latch.
@@ -693,6 +790,12 @@ static void t6041_ps_lower_pair(void __iomem *reg, u32 first, u32 second)
 	if (!FIELD_GET(PS_TARGET, v) && !FIELD_GET(PS_ACTUAL, v))
 		return;
 	writel(first, reg);
+	if (v & PS_AUTO_ENABLE) {
+		u32 target = FIELD_GET(PS_TARGET, first);
+
+		if (target)
+			t6041_poll_until_us(reg, v, FIELD_GET(PS_ACTUAL, v) == target, 5000);
+	}
 	writel(second, reg);
 }
 
@@ -745,6 +848,10 @@ static void t6041_gp_ports_stop(struct t6041_sleep *s)
 						!(v & APCIE_PORT_L2_BUSY),
 						APCIE_PORT_STOP_US))
 				s->gp_stop_late |= BIT(i);
+			if (t6041_poll_until_us(port + APCIE_PORT_LINKSTS, v,
+						v & APCIE_PORT_LINKSTS_L2,
+						APCIE_PORT_L2_WAIT_US))
+				s->gp_stop_late |= BIT(i);
 		}
 		if (s->gp_perst[i] >= 0) {
 			void __iomem *reg = s->gpio + 4 * s->gp_perst[i];
@@ -756,7 +863,7 @@ static void t6041_gp_ports_stop(struct t6041_sleep *s)
 			if (!test_bit(s->gp_perst[i], s->gpio_skip))
 				s->gpio_pre[s->gp_perst[i]] = v;
 		}
-		writel(readl(phy) & ~APCIE_PHY_LINK, phy);
+		writel(readl(phy) & ~APCIE_PHY_REFCLKCGEN, phy);
 		t6041_spin_us(APCIE_PERST_HOLD_US);
 		writel(readl(port + APCIE_PORT_PERST_GUARD) | BIT(8),
 		       port + APCIE_PORT_PERST_GUARD);
@@ -992,20 +1099,26 @@ static void t6041_save(struct t6041_sleep *s)
 {
 	unsigned int i;
 
-	for (i = 0; i < 4 * s->ngroups; i++) {
-		void __iomem *plane = s->amccb[i / 4] + AMCC_PLANE_STRIDE * (i % 4);
-
-		s->pre_ways[i] = readl(plane + 0x2800);
-		s->pre_cache[i] = readl(plane + 0x2804);
-	}
 	for (i = 0; i < ARRAY_SIZE(t6041_pmc_vote_off); i++)
 		s->pre_votes[i] = readl(s->pmc + t6041_pmc_vote_off[i]);
 	s->pre_disp_cluster[0] = readl(s->cluster + 0x0c);
 	s->pre_disp_cluster[1] = readl(s->cluster + 0x10);
 	s->cntkctl = read_sysreg(cntkctl_el1);
 	s->siq_cfg = read_sysreg_s(SYS_APL_SIQ_CFG_EL1);
-	for (i = 0; i < s->n_restore; i++)
-		s->ps_pre[i] = readl(s->ps_restore[i]);
+	for (i = 0; i < s->n_restore; i++) {
+		if (!test_bit(i, s->ps_auto_pending))
+			s->ps_pre[i] = readl(s->ps_restore[i]);
+	}
+	/* A late domain on the last wake left the original cache state unrestored. */
+	if (!s->mcc_restore_pending) {
+		for (i = 0; i < 4 * s->ngroups; i++) {
+			void __iomem *plane = s->amccb[i / 4] + AMCC_PLANE_STRIDE * (i % 4);
+
+			s->pre_ways[i] = readl(plane + 0x2800);
+			s->pre_cache[i] = readl(plane + 0x2804);
+		}
+		s->mcc_restore_pending = true;
+	}
 	s->pre_perf[0] = readl(s->perf + 0x0);
 	s->pre_perf[1] = readl(s->perf + 0x400);
 	for (i = 0; i < 4; i++)
@@ -1018,7 +1131,7 @@ static void t6041_save(struct t6041_sleep *s)
 	if (s->pre_a0)
 		s->pre_mask[1] = readl(s->spmi_a0 + SPMI_NOTIFY_MASK);
 	for (i = 0; i < WAKE_WORDS; i++)
-		s->pre_wake[i] = readl(s->wake + 0xc + 4 * i);
+		s->pre_wake[i] = readl(s->wake + WAKE_MASK_OFF + 4 * i);
 	for (i = 0; i < AOP_PS_WORDS; i++)
 		s->aop_pre[i] = readl(s->aop_ps + 8 * i);
 	for (i = 0; i < s->npins; i++) {
@@ -1026,6 +1139,7 @@ static void t6041_save(struct t6041_sleep *s)
 			continue;
 		s->gpio_pre[i] = readl(s->gpio + 4 * i);
 	}
+	t6041_apcie_wake_auto(s);
 	/* Only with the GP PCIe block on: apcie_gp and apcie_sys_gp. */
 	s->gp_saved = s->gp_port[0] && s->gp_port[1] && s->gp_phy[0] && s->gp_phy[1] &&
 		      FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf &&
@@ -1061,7 +1175,9 @@ static void t6041_gpio_restore(struct t6041_sleep *s)
 
 /*
  * AOP island MiniPMGR power words (ps-aop). Walked backwards (parents first)
- * on wake so every previously-on domain returns to manual target f.
+ * on wake so every previously-on domain returns to manual target f, then
+ * forwards (children first) to restore PS_AUTO_ENABLE on domains that had
+ * hardware auto-PM active before sleep.
  */
 static const u16 t6041_aop_ps_order[] = {
 	0x0b0, 0x128, 0x120, 0x158, 0x150, 0x148, 0x140, 0x138, 0x130, 0x0c0, 0x0c8,
@@ -1080,14 +1196,34 @@ static void t6041_aop_wake(struct t6041_sleep *s)
 	for (k = ARRAY_SIZE(t6041_aop_ps_order) - 1; k >= 0; k--) {
 		u16 off = t6041_aop_ps_order[k];
 		void __iomem *r = s->aop_ps + off;
+		u32 pre = s->aop_pre[off / 8];
 		u32 now = readl(r);
 
-		if (!FIELD_GET(PS_ACTUAL, s->aop_pre[off / 8]))
+		if (!FIELD_GET(PS_ACTUAL, pre) &&
+		    !((pre & PS_AUTO_ENABLE) && FIELD_GET(PS_TARGET, pre)))
 			continue;
 		if (FIELD_GET(PS_ACTUAL, now) == 0xf && !(now & PS_AUTO_ENABLE))
 			continue;
-		writel((now & ~(PS_AUTO_ENABLE | PS_TARGET)) | PS_TARGET, r);
+		writel((now & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS | PS_TARGET)) |
+		       PS_TARGET, r);
 		readl_poll_timeout_atomic(r, v, FIELD_GET(PS_ACTUAL, v), 1, 2000);
+	}
+
+	for (k = 0; k < ARRAY_SIZE(t6041_aop_ps_order); k++) {
+		u16 off = t6041_aop_ps_order[k];
+		void __iomem *r = s->aop_ps + off;
+		u32 pre = s->aop_pre[off / 8];
+		u32 now;
+
+		if (!(pre & PS_AUTO_ENABLE) || !FIELD_GET(PS_TARGET, pre) ||
+		    !FIELD_GET(PS_AUTO_STATE, pre))
+			continue;
+		now = readl(r);
+		if ((now & PS_AUTO_ENABLE) &&
+		    (now & PS_AUTO_STATE) == (pre & PS_AUTO_STATE))
+			continue;
+		writel((now & ~(PS_BUSY | PS_FLAGS | PS_AUTO_STATE)) |
+		       (pre & PS_AUTO_STATE) | PS_AUTO_ENABLE, r);
 	}
 }
 
@@ -1175,8 +1311,27 @@ static int t6041_apcie_raise(struct t6041_sleep *s)
  */
 static unsigned int t6041_gp_pcie_clk(struct t6041_sleep *s)
 {
+	void __iomem *ps_sys_gp = s->ps_apcie[T6041_APCIE_SYS_GP];
+	u32 sys_gp_pre = 0;
+	bool sys_gp_was_auto = false;
 	unsigned int i, late = 0;
 	u32 v;
+
+	if (s->gp_saved && s->gp_up) {
+		if (s->ps_apcie[T6041_APCIE_GP] &&
+		    FIELD_GET(PS_TARGET, readl(s->ps_apcie[T6041_APCIE_GP])) == 0xf &&
+		    t6041_ps_clear_auto(s->ps_apcie[T6041_APCIE_GP]))
+			late |= s->gp_up;
+		if (ps_sys_gp) {
+			sys_gp_pre = readl(ps_sys_gp);
+			if (FIELD_GET(PS_TARGET, sys_gp_pre) == 0xf &&
+			    (sys_gp_pre & PS_AUTO_ENABLE)) {
+				sys_gp_was_auto = true;
+				if (t6041_ps_clear_auto(ps_sys_gp))
+					late |= s->gp_up;
+			}
+		}
+	}
 
 	for (i = 0; i < T6041_GP_PORTS; i++) {
 		void __iomem *phy = s->gp_phy[i];
@@ -1184,10 +1339,14 @@ static unsigned int t6041_gp_pcie_clk(struct t6041_sleep *s)
 		u32 cfg = s->gp_phy_pre[i];
 		u32 app = s->gp_app_pre[i];
 
-		if (!s->gp_saved || !(s->gp_up & BIT(i)) ||
-		    FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_GP])) != 0xf ||
-		    FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_SYS_GP])) != 0xf)
+		if (!s->gp_saved || !(s->gp_up & BIT(i)))
 			continue;
+		if (!s->ps_apcie[T6041_APCIE_GP] || !ps_sys_gp ||
+		    FIELD_GET(PS_ACTUAL, readl(s->ps_apcie[T6041_APCIE_GP])) != 0xf ||
+		    FIELD_GET(PS_ACTUAL, readl(ps_sys_gp)) != 0xf) {
+			late |= BIT(i);
+			continue;
+		}
 		writel(readl(phy) | BIT(0), phy);
 		if (readl_poll_timeout_atomic(phy, v, v & BIT(2), 1, 50000))
 			late |= BIT(i);
@@ -1210,17 +1369,25 @@ static unsigned int t6041_gp_pcie_clk(struct t6041_sleep *s)
 		if (readl_poll_timeout_atomic(port + 0x804, v, v & BIT(0), 1, 50000))
 			late |= BIT(i);
 	}
+
+	if (sys_gp_was_auto)
+		writel((readl(ps_sys_gp) & ~(PS_BUSY | PS_FLAGS | PS_AUTO_STATE)) |
+		       (sys_gp_pre & PS_AUTO_STATE) | PS_AUTO_ENABLE, ps_sys_gp);
+
 	return late;
 }
 
 /*
  * Restore every non-CPU/CPM PS word to its pre-commit target and AUTO state:
  * raises parents first (0..n_restore-1), then lowers children first.
+ * AUTO_STATE can be zero with AUTO_ENABLE set. Restore the saved pair
+ * without inferring enablement from the state left by the reset.
  */
 static unsigned int t6041_ps_restore(struct t6041_sleep *s)
 {
-	const u32 keep = ~(u32)(PS_AUTO_ENABLE | PS_FLAGS | PS_TARGET);
+	const u32 keep = ~(u32)(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS | PS_TARGET);
 	unsigned int i, late = 0;
+	bool memory_ready = true;
 	u32 v;
 
 	for (i = 0; i < s->n_restore; i++) {
@@ -1231,6 +1398,17 @@ static unsigned int t6041_ps_restore(struct t6041_sleep *s)
 
 		if (!(pre & (PS_TARGET | PS_ACTUAL)) && !(cur & (PS_TARGET | PS_ACTUAL)))
 			continue;
+		/* Keep the memory path manual until the last cache status read. */
+		if (test_bit(i, s->ps_memory) && pt == PS_TARGET) {
+			if (pt != (cur & PS_TARGET) || (cur & PS_AUTO_ENABLE))
+				writel((cur & keep) | pt, reg);
+			if (readl_poll_timeout_atomic(reg, v, FIELD_GET(PS_ACTUAL, v) == pt,
+						      1, 3000)) {
+				memory_ready = false;
+				late++;
+			}
+			continue;
+		}
 		if (pt > (cur & PS_TARGET)) {
 			writel((cur & keep) | pt, reg);
 			if (readl_poll_timeout_atomic(reg, v, FIELD_GET(PS_ACTUAL, v) == pt,
@@ -1238,8 +1416,17 @@ static unsigned int t6041_ps_restore(struct t6041_sleep *s)
 				late++;
 			cur = readl(reg);
 		}
-		if (pt == (cur & PS_TARGET) && ((pre ^ cur) & PS_AUTO_ENABLE))
-			writel((cur & ~(PS_AUTO_ENABLE | PS_FLAGS)) | (pre & PS_AUTO_ENABLE), reg);
+		if (pt == (cur & PS_TARGET) &&
+		    (((pre ^ cur) & PS_AUTO_ENABLE) ||
+		     ((pre & PS_AUTO_ENABLE) &&
+		      (pre & PS_AUTO_STATE) != (cur & PS_AUTO_STATE)))) {
+			if (pre & PS_AUTO_ENABLE)
+				writel((cur & ~(PS_AUTO_ENABLE | PS_AUTO_STATE |
+						PS_BUSY | PS_FLAGS)) |
+				       (pre & (PS_AUTO_ENABLE | PS_AUTO_STATE)), reg);
+			else
+				writel(cur & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS), reg);
+		}
 	}
 	for (i = s->n_restore; i-- > 0;) {
 		void __iomem *reg = s->ps_restore[i];
@@ -1250,14 +1437,35 @@ static unsigned int t6041_ps_restore(struct t6041_sleep *s)
 		if (pt >= (cur & PS_TARGET))
 			continue;
 		if (cur & PS_AUTO_ENABLE) {
-			cur &= ~(PS_AUTO_ENABLE | PS_FLAGS);
+			u32 cur_target = FIELD_GET(PS_TARGET, cur);
+
+			cur &= ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS);
 			writel(cur, reg);
+			if (cur_target)
+				readl_poll_timeout_atomic(reg, v,
+							  FIELD_GET(PS_ACTUAL, v) == cur_target,
+							  1, 3000);
+			cur = readl(reg);
 		}
 		writel((cur & keep) | pt | PS_FLAGS, reg);
 		if (readl_poll_timeout_atomic(reg, v, FIELD_GET(PS_ACTUAL, v) == pt, 1, 3000))
 			late++;
 		if (pre & PS_AUTO_ENABLE)
-			writel((readl(reg) & ~PS_FLAGS) | PS_AUTO_ENABLE, reg);
+			writel((readl(reg) & ~(PS_BUSY | PS_FLAGS | PS_AUTO_STATE)) |
+			       (pre & PS_AUTO_STATE) | PS_AUTO_ENABLE, reg);
+	}
+
+	if (!memory_ready)
+		return late;
+	t6041_mcc_active(s);
+	s->mcc_restore_pending = false;
+	for (i = s->n_restore; i-- > 0;) {
+		void __iomem *reg = s->ps_restore[i];
+
+		if (!__test_and_clear_bit(i, s->ps_auto_pending))
+			continue;
+		writel((readl(reg) & ~(PS_BUSY | PS_FLAGS | PS_AUTO_STATE)) |
+		       (s->ps_pre[i] & PS_AUTO_STATE) | PS_AUTO_ENABLE, reg);
 	}
 	return late;
 }
@@ -1308,12 +1516,13 @@ static void t6041_sleep_return(struct t6041_sleep *s)
 	if (v & BIT(10))
 		writel(v & ~BIT(10), s->ps_sep);
 	readl_poll_timeout_atomic(s->ps_sep, v, !(v & BIT(11)), 1, 5000);
+	/* Snapshot wake status before clearing S2R control and restoring masks. */
+	for (i = 0; i < WAKE_WORDS; i++)
+		s->wake_status[i] = readl(s->wake + WAKE_STATUS_OFF + 4 * i);
 	writel(0, s->wake + 0x0);
 	for (i = 0; i < WAKE_WORDS; i++)
-		writel(s->pre_wake[i], s->wake + 0xc + 4 * i);
-	/* Before t6041_mcc_active() touches the AMCC/DCS planes. */
+		writel(s->pre_wake[i], s->wake + WAKE_MASK_OFF + 4 * i);
 	s->ps_late = t6041_ps_restore(s);
-	t6041_mcc_active(s);
 	t6041_aop_wake(s);
 	t6041_gpio_restore(s);
 	/* Re-arm AXI2AF bridges whose blocks are back on. */
@@ -1343,7 +1552,81 @@ static void t6041_sleep_return(struct t6041_sleep *s)
 	writel(0, s->wdt + 0x2c);
 	/* PMU boot stage back from 0x50 (asleep) to 0x30 (OS running). */
 	t6041_pmu_write(s, 0xf801, 0x30);
+	s->returned = true;
 	t6041_ret_t1 = read_sysreg(cntpct_el0);
+}
+
+/*
+ * Make AMCC, DCS and their fabrics accessible before the first plane read.
+ * A failed poll can still refuse sleep here, before SEP SLEEP. Do not
+ * re-arm these domains on refusal: as in apple_pmgr_ps_auto_init(), doing
+ * so with the PMP running can freeze the SoC. Keep the original word for
+ * the next physical wake and poll the manual target again on retry.
+ */
+static int t6041_prepare_memory(struct t6041_sleep *s)
+{
+	unsigned int i;
+
+	for (i = 0; i < s->n_restore; i++) {
+		void __iomem *reg = s->ps_restore[i];
+		u32 val;
+		int ret;
+
+		if (!test_bit(i, s->ps_memory))
+			continue;
+		val = readl(reg);
+		if (!(val & (PS_TARGET | PS_ACTUAL)))
+			continue; /* Fused-off channel. */
+		if ((val & PS_TARGET) != PS_TARGET)
+			return -EBUSY;
+		if (val & PS_AUTO_ENABLE) {
+			s->ps_pre[i] = val;
+			__set_bit(i, s->ps_auto_pending);
+		}
+		ret = t6041_ps_clear_auto(reg);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int t6041_prepare_commit(struct t6041_sleep *s)
+{
+	int ret;
+
+	/*
+	 * Every parked CPU answers the hold while a refusal is still possible: at the commit
+	 * only a held CPU stops, and one left awake there keeps the engine waiting until the
+	 * watchdog resets the SoC.
+	 */
+	ret = spin_table_hold_parked();
+	if (ret) {
+		dev_err(s->dev, "refused: a parked CPU didn't answer the hold: %d\n", ret);
+		return ret;
+	}
+	ret = apple_sleep_coprocs_check_all();
+	if (ret)
+		goto unhold;
+	if (pm_wakeup_pending()) {
+		ret = -EBUSY;
+		goto unhold;
+	}
+	ret = t6041_prepare_memory(s);
+	if (ret)
+		goto unhold;
+	/* A wake request may have arrived while polling the memory domains. */
+	if (pm_wakeup_pending()) {
+		ret = -EBUSY;
+		goto unhold;
+	}
+
+	/* No SLEEP request has been sent on error. Success commits to physical wake. */
+	ret = apple_sleep_enclave_stop_all();
+	if (!ret)
+		return 0;
+unhold:
+	spin_table_unhold_parked();
+	return ret;
 }
 
 static int t6041_sleep_enter(suspend_state_t state)
@@ -1379,35 +1662,9 @@ static int t6041_sleep_enter(suspend_state_t state)
 		dev_err(s->dev, "refused: no SEP has a sleep request ready\n");
 		return -EBUSY;
 	}
-	/*
-	 * Every parked CPU answers the hold while a refusal is still possible: at the commit
-	 * only a held CPU stops, and one left awake there keeps the engine waiting until the
-	 * watchdog resets the SoC.
-	 */
-	ret = spin_table_hold_parked();
-	if (ret) {
-		dev_err(s->dev, "refused: a parked CPU didn't answer the hold: %d\n", ret);
+	ret = t6041_prepare_commit(s);
+	if (ret)
 		return ret;
-	}
-	ret = apple_sleep_coprocs_check_all();
-	if (ret) {
-		spin_table_unhold_parked();
-		return ret;
-	}
-	if (pm_wakeup_pending()) {
-		spin_table_unhold_parked();
-		return -EBUSY;
-	}
-	/*
-	 * Send SEP SLEEP only after every refusal check has passed: a nonzero
-	 * return here guarantees nothing was sent, while success gates the
-	 * enclave and commits this sleep through physical wake.
-	 */
-	ret = apple_sleep_enclave_stop_all();
-	if (ret) {
-		spin_table_unhold_parked();
-		return ret;
-	}
 	s->stop_ret = 0;
 	s->apcie_ret = 0;
 	s->atc_late = 0;
@@ -1417,12 +1674,15 @@ static int t6041_sleep_enter(suspend_state_t state)
 	s->cpm_off_late = 0;
 	s->spmi_late = 0;
 	s->ps_late = 0;
+	s->apcie_wake_late = 0;
 	s->gp_stop_late = 0;
 	s->gp_late = 0;
 	/* macOS stops the PMP before its last steps; past this a refusal can't go back. */
 	ret = apple_sleep_coprocs_stop_all();
 	s->coproc_ret = ret;
 	s->ans_stopped = apple_sleep_coprocs_ans_stopped();
+	s->returned = false;
+	memset(s->wake_status, 0, sizeof(s->wake_status));
 	pm_set_resume_via_firmware();
 	ret = cpu_suspend(0, t6041_sleep_commit);
 	if (!ret)
@@ -1461,16 +1721,86 @@ static void t6041_sleep_end(void)
 		dev_warn(s->dev, "%u SPMI waits timed out around sleep\n", s->spmi_late);
 	if (s->ps_late)
 		dev_dbg(s->dev, "%u power domains took more than 3 ms to come back\n", s->ps_late);
+	if (s->mcc_restore_pending)
+		dev_warn(s->dev, "memory wake timed out, deferring cache and AUTO restore\n");
 	if (s->apcie_ret)
 		dev_warn(s->dev, "storage link raise timed out at step %d\n", s->apcie_ret);
+	if (s->apcie_wake_late)
+		dev_warn(s->dev, "APCIe auto-PM wake %#x timed out\n", s->apcie_wake_late);
 	if (s->gp_stop_late)
 		dev_warn(s->dev, "GP PCIe ports %#x stop timed out\n", s->gp_stop_late);
 	if (s->gp_late)
 		dev_warn(s->dev, "GP PCIe ports %#x didn't come back\n", s->gp_late);
 }
 
+static bool t6041_smc_woke_alone(const struct t6041_sleep *s)
+{
+	u32 smc[WAKE_WORDS] = {};
+	bool any = false;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(t6041_wake_names); i++) {
+		u32 id = t6041_wake_names[i].id;
+
+		if (strstarts(t6041_wake_names[i].name, "SMC.") && id < WAKE_MAX_ID)
+			smc[id / 32] |= BIT(id % 32);
+	}
+	for (i = 0; i < WAKE_WORDS; i++) {
+		u32 woke = s->wake_status[i] & s->wake_armed[i];
+
+		if (woke & ~smc[i])
+			return false;
+		any |= !!woke;
+	}
+
+	return any;
+}
+
+static const char *t6041_wake_source_name(u32 id)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(t6041_wake_names); i++)
+		if (t6041_wake_names[i].id == id)
+			return t6041_wake_names[i].name;
+	return NULL;
+}
+
+static void t6041_sleep_wake(void)
+{
+	struct t6041_sleep *s = t6041_sleep;
+	unsigned int w;
+
+	apple_sleep_set_smc_woke_alone(false);
+	if (!s || !s->returned)
+		return;
+	s->returned = false;
+
+	apple_sleep_set_smc_woke_alone(t6041_smc_woke_alone(s));
+
+	for (w = 0; w < WAKE_WORDS; w++) {
+		unsigned long bits = s->wake_status[w] & s->wake_armed[w];
+		unsigned int bit;
+
+		for_each_set_bit(bit, &bits, 32) {
+			u32 id = w * 32 + bit;
+			const char *name = t6041_wake_source_name(id);
+
+			if (name)
+				dev_info(s->dev, "wake source: %s (%u)\n", name, id);
+			else
+				dev_info(s->dev, "wake source: %u\n", id);
+		}
+	}
+}
+
 static int t6041_sleep_begin(suspend_state_t state)
 {
+	struct t6041_sleep *s = t6041_sleep;
+
+	apple_sleep_reset_wake_state();
+	if (s)
+		s->returned = false;
 	/* The PM core also calls .begin for s2idle when no s2idle ops are installed. */
 	if (state != PM_SUSPEND_MEM)
 		return 0;
@@ -1481,6 +1811,7 @@ static int t6041_sleep_begin(suspend_state_t state)
 static const struct platform_suspend_ops t6041_sleep_ops = {
 	.valid = suspend_valid_only_mem,
 	.begin = t6041_sleep_begin,
+	.wake = t6041_sleep_wake,
 	.end = t6041_sleep_end,
 	.enter = t6041_sleep_enter,
 };
@@ -2063,7 +2394,9 @@ static int t6041_map_ps_domains(struct t6041_sleep *s)
 	order = kcalloc(acc.count, sizeof(*order), GFP_KERNEL);
 	s->ps_restore = devm_kcalloc(dev, acc.count, sizeof(*s->ps_restore), GFP_KERNEL);
 	s->ps_pre = devm_kcalloc(dev, acc.count, sizeof(*s->ps_pre), GFP_KERNEL);
-	if (!order || !s->ps_restore || !s->ps_pre) {
+	s->ps_memory = devm_bitmap_zalloc(dev, acc.count, GFP_KERNEL);
+	s->ps_auto_pending = devm_bitmap_zalloc(dev, acc.count, GFP_KERNEL);
+	if (!order || !s->ps_restore || !s->ps_pre || !s->ps_memory || !s->ps_auto_pending) {
 		ret = -ENOMEM;
 		goto out;
 	}
@@ -2072,8 +2405,14 @@ static int t6041_map_ps_domains(struct t6041_sleep *s)
 	if (ret)
 		goto out;
 
-	for (i = 0; i < acc.count; i++)
+	for (i = 0; i < acc.count; i++) {
+		struct device_node *node = acc.nodes[order[i]];
+
 		s->ps_restore[i] = acc.regs[order[i]];
+		if (t6041_ps_is_mem_channel(node) ||
+		    of_property_read_bool(node, "apple,auto-managed"))
+			__set_bit(i, s->ps_memory);
+	}
 	s->n_restore = acc.count;
 
 out:
@@ -2333,6 +2672,7 @@ static int t6041_parse_wake_sources(struct t6041_sleep *s)
 	if (n < 0)
 		return dev_err_probe(dev, n, "missing apple,wake-enable\n");
 
+	memset(s->wake_armed, 0, sizeof(s->wake_armed));
 	for (i = 0; i < WAKE_WORDS - 1; i++)
 		s->wake_masks[i] = U32_MAX;
 	s->wake_masks[WAKE_WORDS - 1] = WAKE_LAST_MASK;
@@ -2342,6 +2682,7 @@ static int t6041_parse_wake_sources(struct t6041_sleep *s)
 			return dev_err_probe(dev, -EINVAL,
 					     "wake source %u out of range\n", ids[i]);
 		s->wake_masks[ids[i] / 32] &= ~BIT(ids[i] % 32);
+		s->wake_armed[ids[i] / 32] |= BIT(ids[i] % 32);
 	}
 	return 0;
 }
@@ -2364,7 +2705,7 @@ static const struct {
 	{ "pmc",       offsetof(struct t6041_sleep, pmc),     0xac02c },
 	{ "ptd",       offsetof(struct t6041_sleep, ptd),     PTD_MIN_SIZE },
 	{ "perf",      offsetof(struct t6041_sleep, perf),    0x404 },
-	{ "wake",      offsetof(struct t6041_sleep, wake),    0xc + 4 * WAKE_WORDS },
+	{ "wake",      offsetof(struct t6041_sleep, wake),    WAKE_STATUS_OFF + 4 * WAKE_WORDS },
 };
 
 static int t6041_sleep_probe(struct platform_device *pdev)

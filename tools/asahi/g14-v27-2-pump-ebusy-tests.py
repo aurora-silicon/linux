@@ -8,7 +8,8 @@ Extracts and compiles the production G14 27.2 runtime state-machine paths from:
     `State` helpers including `fail_publication`, `Runtime::{healthy,submit,
     withdraw,fail_all,acknowledge,free_slots,handle_ring_busy,pump,
     publish_compute,publish_render,retire_slot,retire_render,advance,service,
-    service_locked,sleep_prepare,sleep_complete,stop}`)
+    service_locked,log_silent_hang,sleep_prepare,sleep_complete,stop}`)
+  - drivers/gpu/drm/asahi/g14_v27_2_abi.rs (timeout policy and recovery ledger)
 
 Verifies all positive scenarios and kills each negative-control mutation with
 a Rust assertion panic (exit 101).
@@ -57,6 +58,8 @@ def extract_line(source, prefix):
 
 def build_harness(mutation=None):
     g14_src = (ASAHI / 'g14_v27_2.rs').read_text()
+    abi = (ASAHI / 'g14_v27_2_abi.rs').read_text()
+    clpc_ceiling_fn = extract_item(abi, 'pub(crate) const fn clpc_ceiling(')
     v27_2_src = (ASAHI / 'gpu/v27_2.rs').read_text()
 
     # Structural assertions on production sources.
@@ -105,6 +108,7 @@ def build_harness(mutation=None):
         'retire_slot': extract_item(rt_impl, '    fn retire_slot(&self, state: &mut State, slot: usize) {'),
         'retire_render': extract_item(rt_impl, '    fn retire_render(&self, state: &mut State) -> Result {'),
         'retire_render_head': extract_item(rt_impl, '    fn retire_render_head('),
+        'log_silent_hang': extract_item(rt_impl, '    fn log_silent_hang('),
         'advance': extract_item(rt_impl, '    fn advance(&self, state: &mut State) -> Result {'),
         'service': extract_item(rt_impl, '    fn service(&self) {'),
         'service_locked': extract_item(rt_impl, '    fn service_locked(&self, state: &mut State) {'),
@@ -112,6 +116,28 @@ def build_harness(mutation=None):
         'sleep_complete': extract_item(rt_impl, '    pub(crate) fn sleep_complete(&self) {'),
         'stop': extract_item(rt_impl, '    pub(crate) fn stop(&self) {'),
     }
+
+
+    # Retirement stamps (render_stamps, publish_render_stamps) have their own tests
+    # (g14-v27-2-abi-tests.rs); this harness keeps the user destinations as before.
+    _old_ts = """        let user_timestamps = packet.render_timestamp_addresses(index);
+        let mut timestamps = [[0; 2]; 2];
+        for dm in [TILER, FRAGMENT] {
+            if user_timestamps[dm] != [0; 2] {
+                timestamps[dm] = g14_v27_2_abi::redirect_render_stamps(
+                    user_timestamps[dm], state.render_stamps.take(slots[dm])?);
+            }
+        }
+"""
+    assert _old_ts in rt_methods['publish_render']
+    rt_methods['publish_render'] = rt_methods['publish_render'].replace(
+        _old_ts, '        let timestamps = packet.render_timestamp_addresses(index);\n', 1)
+    _old_pub = """            if flight.doomed.is_none() {
+                self.publish_render_stamps(state, &flight);
+            }
+"""
+    assert _old_pub in rt_methods['retire_render_head']
+    rt_methods['retire_render_head'] = rt_methods['retire_render_head'].replace(_old_pub, '', 1)
 
     # Verify publish_render checks ring room before calling queue.prepare().
     check_pos = rt_methods['publish_render'].index('check_render(')
@@ -237,14 +263,23 @@ macro_rules! container_of {{
     }};
 }}
 
-macro_rules! dev_err {{ ($dev:expr, $($t:tt)*) => {{ {{ let _ = $dev; }} }}; }}
+static ERROR_LOG: StdMutex<Vec<&'static str>> = StdMutex::new(Vec::new());
+macro_rules! dev_err {{
+    ($dev:expr, $fmt:literal $($args:tt)*) => {{{{
+        let _ = $dev;
+        ERROR_LOG.lock().unwrap().push($fmt);
+    }}}};
+}}
 macro_rules! dev_warn {{ ($dev:expr, $($t:tt)*) => {{ {{ let _ = $dev; }} }}; }}
 macro_rules! dev_info {{ ($dev:expr, $($t:tt)*) => {{ {{ let _ = $dev; }} }}; }}
+macro_rules! dev_dbg {{ ($dev:expr, $($t:tt)*) => {{ {{ let _ = $dev; }} }}; }}
+mod device {{ pub type Device = (); }}
 
 static NOW_US: AtomicI64 = AtomicI64::new(1_000_000);
 
 fn reset_clock() {{
     NOW_US.store(1_000_000, Ordering::SeqCst);
+    ERROR_LOG.lock().unwrap().clear();
 }}
 
 fn advance_ms(ms: i64) {{
@@ -538,6 +573,9 @@ mod gpu {{
         pub render_done_flags: Arc<[AtomicBool; 2]>,
         pub render_stamps: Arc<[AtomicU32; 2]>,
         pub render_targets: [AtomicU32; 2],
+        /// The Globals performance ceiling (`set_perf_ceiling`) and how often it was written.
+        pub ceiling: AtomicU32,
+        pub ceiling_writes: AtomicU32,
         pub render_announced: [Arc<AtomicBool>; 2],
         pub check_compute_err: Option<Error>,
         pub check_render_err: Option<Error>,
@@ -554,6 +592,8 @@ mod gpu {{
                 render_done_flags: Arc::new([AtomicBool::new(false), AtomicBool::new(false)]),
                 render_stamps: Arc::new([AtomicU32::new(0), AtomicU32::new(0)]),
                 render_targets: [AtomicU32::new(0), AtomicU32::new(0)],
+                ceiling: AtomicU32::new(8),
+                ceiling_writes: AtomicU32::new(0),
                 render_announced: [Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false))],
                 check_compute_err: None,
                 check_render_err: None,
@@ -562,6 +602,12 @@ mod gpu {{
             }}
         }}
         pub fn drain(&self) -> Result {{ Ok(()) }}
+        pub fn top_pstate(&self) -> u32 {{ 8 }}
+        pub fn set_perf_ceiling(&self, state: u32) -> Result {{
+            self.ceiling.store(state, Ordering::SeqCst);
+            self.ceiling_writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }}
         pub fn queue(&self) -> (QueueInfo, event::EventValue) {{
             (
                 QueueInfo {{ slot: 0, compute_state: 0 }},
@@ -997,23 +1043,14 @@ impl DelayedWork {{
 {vm_failed_fn}
 
 mod g14_v27_2_abi {{
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    pub enum TimeoutAction {{
-        FailAll,
-        Recover,
-    }}
-    pub fn command_timeout_action(phase: u32) -> TimeoutAction {{
-        if phase == 1 {{ TimeoutAction::Recover }} else {{ TimeoutAction::FailAll }}
-    }}
+{clpc_ceiling_fn}
+    {extract_item(abi, 'pub(crate) enum TimeoutAction', attributes=True)}
+    {extract_item(abi, 'pub(crate) const fn command_timeout_action(')}
     pub fn guard_releasable(live: bool, kept: bool) -> bool {{
         !live && !kept
     }}
-    #[derive(Default, Debug)]
-    pub struct RecoveryLedger;
-    impl RecoveryLedger {{
-        pub fn report_answered(&mut self) -> bool {{ false }}
-        pub fn last(&self) -> Option<u64> {{ None }}
-    }}
+    {extract_item(abi, 'pub(crate) struct RecoveryLedger', attributes=True)}
+    {extract_item(abi, 'impl RecoveryLedger')}
     #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
     pub struct AutoPmState;
     impl AutoPmState {{
@@ -1046,6 +1083,7 @@ enum FragmentFlight {{
 
 struct RenderFlight {{
     packet: Arc<Packet>,
+    index: usize,
     publication_error: Option<Error>,
     last: bool,
     bind: mmu::VmBind,
@@ -1056,6 +1094,20 @@ struct RenderFlight {{
     fragment: FragmentFlight,
     started: Instant<Monotonic>,
     doomed: Option<Error>,
+}}
+
+
+/// The CLPC low-power GPU cap (`ClpcCap` in g14_v27_2.rs), with its level set by the test.
+struct ClpcCap {{
+    active: Arc<AtomicBool>,
+    level: Arc<AtomicU32>,
+}}
+impl ClpcCap {{
+    fn new() -> Self {{
+        Self {{ active: Arc::new(AtomicBool::new(false)), level: Arc::new(AtomicU32::new(0)) }}
+    }}
+    fn set_active(&self, active: bool) {{ self.active.store(active, Ordering::SeqCst); }}
+    fn level(&self) -> (u32, u32) {{ (self.level.load(Ordering::SeqCst), 6) }}
 }}
 
 struct State {{
@@ -1073,6 +1125,8 @@ struct State {{
     waiting_bind: Option<Instant<Monotonic>>,
     waiting_ring: Option<FirmwareWait>,
     gpu_busy_held: bool,
+    clpc: Option<ClpcCap>,
+    perf_ceiling: u32,
     auto_pm: g14_v27_2_abi::AutoPmState,
     idle_off_allowed: bool,
     published: u64,
@@ -1148,6 +1202,8 @@ impl Runtime {{
                 waiting_bind: None,
                 waiting_ring: None,
                 gpu_busy_held: false,
+                clpc: None,
+                perf_ceiling: 8,
                 auto_pm: g14_v27_2_abi::AutoPmState,
                 idle_off_allowed: false,
                 published: 0,
@@ -1183,7 +1239,6 @@ impl Runtime {{
     fn fail_doomed(&self, _state: &mut State, _packet: &Arc<Packet>, _err: Error) {{}}
     fn keep<T>(&self, _list: &mut KVec<T>, _flight: T) {{}}
     fn recover(&self, _state: &mut State, _error: Error, _slot: i32) -> Result<bool> {{ Ok(false) }}
-    fn log_silent_hang(&self, _state: &State, _work: &str) {{}}
 
 {rt_body}
 }}
@@ -1442,6 +1497,7 @@ fn test_render_persistent_ebusy_timeout_leaves_vm_and_runtime_healthy() {{
     assert!(!pkt_r.guard_quarantined.load(Ordering::SeqCst));
     assert_eq!(vm.vm_status.count(), 0, "EBUSY timeout must not poison VmStatus");
     assert!(rt.healthy(), "EBUSY timeout must keep runtime healthy");
+    assert_eq!(device_loss_reports(), 0);
 
     let (compute_retired, compute_stamp) = {{
         let g = rt.state.lock();
@@ -1629,6 +1685,42 @@ fn test_multi_command_packet_retired_prefix_then_tail_fails() {{
     assert!(rt.healthy());
 }}
 
+fn device_loss_reports() -> usize {{
+    ERROR_LOG.lock().unwrap().iter()
+        .filter(|line| line.contains("Global GET_PARAMS") && line.contains("ENODEV"))
+        .count()
+}}
+
+fn test_silent_fragment_timeout_reports_device_loss_once() {{
+    reset_clock();
+    let rt = Runtime::new();
+    let pkt = Packet::render(mmu::Vm::new(1), render::QueueRender::new());
+    assert_eq!(rt.submit(pkt.clone()), Ok(()));
+    {{
+        let guard = rt.state.lock();
+        let state = guard.as_ref().unwrap();
+        // The barrier and fragment occupy two entries for this one render.
+        assert_eq!(state.rendering.len(), 1);
+        assert_eq!(state.root.render_targets[FRAGMENT].load(Ordering::SeqCst), 2);
+        // Only the tiler retires. The firmware stays in phase zero.
+        state.root.render_done_flags[TILER].store(true, Ordering::SeqCst);
+    }}
+    advance_ms(COMMAND_TIMEOUT_MS - 1);
+    rt.service();
+    assert!(rt.healthy());
+    assert_eq!(device_loss_reports(), 0);
+
+    advance_ms(2);
+    rt.service();
+    assert_eq!(pkt.outcome(), Some(Err(ETIMEDOUT)));
+    assert!(pkt.guard_quarantined.load(Ordering::SeqCst));
+    assert!(!rt.healthy());
+    assert_eq!(device_loss_reports(), 1);
+    assert_eq!(rt.submit(Packet::compute(mmu::Vm::new(2), 1)), Err(EIO));
+    rt.service();
+    assert_eq!(device_loss_reports(), 1);
+}}
+
 fn test_multi_command_packet_inflight_prefix_hang_still_poisons_vm() {{
     reset_clock();
     let rt = Runtime::new();
@@ -1647,6 +1739,7 @@ fn test_multi_command_packet_inflight_prefix_hang_still_poisons_vm() {{
     assert!(!pkt.guard_released.load(Ordering::SeqCst));
     assert!(pkt.guard_quarantined.load(Ordering::SeqCst));
     assert!(vm.vm_status.errors().contains(&ETIMEDOUT));
+    assert_eq!(device_loss_reports(), 1);
 }}
 
 fn test_withdraw_front_and_nonfront_during_ebusy_wait() {{
@@ -1935,7 +2028,44 @@ fn test_deferred_fragment_is_published_only_after_a_successful_predecessor() {{
     }}
 }}
 
+fn test_clpc_cap_holds_the_performance_ceiling() {{
+    // The CLPC low-power GPU cap: active follows the busy hold, the Globals ceilings follow
+    // the cap's level (written only on a change), and no cap never writes them.
+    reset_clock();
+    let rt = Runtime::new();
+    {{
+        let mut g = rt.state.lock();
+        let s = g.as_mut().unwrap();
+        s.apply_clpc_cap(&());
+        assert_eq!(s.root.ceiling_writes.load(Ordering::SeqCst), 0, "no cap: nothing written");
+        let cap = ClpcCap::new();
+        let (active, level) = (cap.active.clone(), cap.level.clone());
+        s.clpc = Some(cap);
+        s.apply_clpc_cap(&());
+        assert_eq!(s.root.ceiling_writes.load(Ordering::SeqCst), 0, "level 0 keeps the top state");
+        level.store(3, Ordering::SeqCst);
+        s.apply_clpc_cap(&());
+        assert_eq!(s.root.ceiling.load(Ordering::SeqCst), 4);
+        assert_eq!(s.perf_ceiling, 4);
+        s.apply_clpc_cap(&());
+        assert_eq!(s.root.ceiling_writes.load(Ordering::SeqCst), 1, "unchanged level: no write");
+        level.store(6, Ordering::SeqCst);
+        s.apply_clpc_cap(&());
+        assert_eq!(s.root.ceiling.load(Ordering::SeqCst), 1);
+        level.store(0, Ordering::SeqCst);
+        s.apply_clpc_cap(&());
+        assert_eq!(s.root.ceiling.load(Ordering::SeqCst), 8);
+        assert_eq!(s.root.ceiling_writes.load(Ordering::SeqCst), 3);
+        assert!(!active.load(Ordering::SeqCst));
+        s.ensure_gpu_busy().unwrap();
+        assert!(active.load(Ordering::SeqCst), "busy hold reports activity");
+        s.release_gpu_busy_if_idle();
+        assert!(!active.load(Ordering::SeqCst), "idle release clears it");
+    }}
+}}
+
 fn main() {{
+    test_clpc_cap_holds_the_performance_ceiling();
     test_render_transient_ebusy_precheck_retries_without_prepare_churn();
     test_render_transient_ebusy_after_prepare_unwinds_cleanly();
     test_compute_transient_ebusy_idle_and_running();
@@ -1944,6 +2074,7 @@ fn main() {{
     test_pre_publication_errors_do_not_poison_vm_status();
     test_multi_command_packet_inflight_prefix_defers_fail_packet();
     test_multi_command_packet_retired_prefix_then_tail_fails();
+    test_silent_fragment_timeout_reports_device_loss_once();
     test_multi_command_packet_inflight_prefix_hang_still_poisons_vm();
     test_withdraw_front_and_nonfront_during_ebusy_wait();
     test_sleep_prepare_and_sleep_complete_during_ebusy_wait();
@@ -1953,7 +2084,7 @@ fn main() {{
     test_urgent_packet_preempting_ring_wait_gets_own_deadline();
     test_render_publishes_early_only_for_same_queue_fragment_waits();
     test_deferred_fragment_is_published_only_after_a_successful_predecessor();
-    println!("g14-v27-2-pump-ebusy-tests: all 17 cases passed");
+    println!("g14-v27-2-pump-ebusy-tests: all 19 cases passed");
 }}
 '''
 

@@ -4,10 +4,10 @@
 
 Compiles the real `Rings::consume_report()` from `drivers/gpu/drm/asahi/g17/channel.rs`
 on the host with a counting mock `InitData` and verifies:
-1. Trace ring drains with `asahi_g17_report` disabled read only 1 word (the tag) per
+1. Trace ring drains with `aurora_g17_report` disabled read only 1 word (the tag) per
    record instead of 18 words, and publish `consumer` once per batch instead of once per
    record.
-2. Trace ring drains with `asahi_g17_report` enabled copy all 18 words per record and
+2. Trace ring drains with `aurora_g17_report` enabled copy all 18 words per record and
    invoke `trace::report()`, still publishing `consumer` once per batch.
 3. Statistics ring drains copy all 18 words, clear `statistics_cutoff` across ring wrap,
    and publish `consumer` once per batch (and zero times when empty).
