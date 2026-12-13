@@ -106,6 +106,15 @@ MUTATIONS = {
     "vin-slope-sign": ("slope_neg = !!(delta_raw & BIT(11));", "slope_neg = false;"),
     "vin-icpt-underflow": ("if (d_icpt_uv > icpt_uv)", "if (false)"),
     "vin-slope-underflow": ("if (d_slope_uv >= slope_uv)", "if (false)"),
+    "lut-idx-oob": ("if (idx >= NVBIOS_NAFLL_LUT_COUNT_GP10X)", "if (idx > NVBIOS_NAFLL_LUT_COUNT_GP10X)"),
+    "ndiv-round-up": ("div64_u64((u64)target_khz * entry->mdiv, ref_khz)",
+                      "div64_u64((u64)target_khz * entry->mdiv + ref_khz - 1, ref_khz)"),
+    "ndiv-u8-trunc": ("if (!raw || raw > NVBIOS_NAFLL_NDIV_MAX)", "if (!raw)"),
+    "ndiv-zero-out": ("if (!raw || raw > NVBIOS_NAFLL_NDIV_MAX)", "if (raw > NVBIOS_NAFLL_NDIV_MAX)"),
+    "ndiv-non-avfs": ("entry->type != NVBIOS_NAFLL_TYPE_AVFS ||\n\t    !entry->mdiv || !entry->ref_freq_mhz || !target_khz",
+                      "!entry->mdiv || !entry->ref_freq_mhz || !target_khz"),
+    "ndiv-khz-zero": ("!entry->mdiv || !entry->ref_freq_mhz || !ndiv",
+                      "!entry->mdiv || !entry->ref_freq_mhz"),
 }
 
 
@@ -126,6 +135,17 @@ typedef int8_t s8;
 typedef int32_t s32;
 
 #define BIT(n) (1U << (n))
+#define U32_MAX UINT32_MAX
+
+static inline u64 div_u64(u64 dividend, u32 divisor)
+{
+	return dividend / divisor;
+}
+
+static inline u64 div64_u64(u64 dividend, u64 divisor)
+{
+	return dividend / divisor;
+}
 
 
 struct nvkm_bios {
@@ -773,6 +793,46 @@ int main(void)
 						   (450U << 16) | (1U << 10),
 						   BIT(11) | BIT(10), &rec) == -EINVAL);
 		assert(!rec.slope_uv && !rec.intercept_uv);
+	}
+
+	/* 8. GP10x NAFLL LUT voltage indexing and NDIV floor quantization */
+	{
+		struct nvbios_nafll_entry e = {
+			.type = NVBIOS_NAFLL_TYPE_AVFS,
+			.mdiv = 16,
+			.ref_freq_mhz = 405,
+		};
+		u32 uv = 1, khz = 1, next_khz = 0;
+		u8 ndiv = 1;
+
+		assert(nvbios_nafll_lut_uv(0, NULL) == -EINVAL);
+		assert(nvbios_nafll_lut_uv(0, &uv) == 0 && uv == 450000U);
+		assert(nvbios_nafll_lut_uv(99, &uv) == 0 && uv == 1440000U);
+		assert(nvbios_nafll_lut_uv(100, &uv) == -EINVAL && uv == 0);
+
+		/* Exact 1822.5 MHz core (3645 MHz gpc2 -> NDIV 144) and floor below it */
+		assert(nvbios_nafll_ndiv(&e, 3645000U, &ndiv) == 0 && ndiv == 144);
+		assert(nvbios_nafll_ndiv_khz(&e, ndiv, &khz) == 0 && khz == 3645000U);
+		assert(nvbios_nafll_ndiv(&e, 3644999U, &ndiv) == 0 && ndiv == 143);
+		assert(nvbios_nafll_ndiv_khz(&e, ndiv, &khz) == 0 && khz == 3619687U);
+		assert(nvbios_nafll_ndiv_khz(&e, (u8)(ndiv + 1), &next_khz) == 0 &&
+		       next_khz > 3644999U);
+
+		/* 1911 MHz core ceiling (3822000 kHz gpc2): NDIV 151 is 3822187 > ceiling -> 150 */
+		assert(nvbios_nafll_ndiv(&e, 3822000U, &ndiv) == 0 && ndiv == 150);
+		assert(nvbios_nafll_ndiv_khz(&e, 150, &khz) == 0 && khz == 3796875U);
+		assert(nvbios_nafll_ndiv_khz(&e, 151, &next_khz) == 0 && next_khz == 3822187U);
+
+		/* Bounds: below NDIV 1, above NDIV 255, invalid/disabled descriptors, zero ndiv */
+		assert(nvbios_nafll_ndiv(&e, 25312U, &ndiv) == -ERANGE && ndiv == 0);
+		assert(nvbios_nafll_ndiv(&e, 6480000U, &ndiv) == -ERANGE && ndiv == 0);
+		assert(nvbios_nafll_ndiv(&e, 0, &ndiv) == -EINVAL);
+		assert(nvbios_nafll_ndiv(&e, 3645000U, NULL) == -EINVAL);
+		assert(nvbios_nafll_ndiv_khz(&e, 0, &khz) == -EINVAL && khz == 0);
+		assert(nvbios_nafll_ndiv_khz(&e, 144, NULL) == -EINVAL);
+		e.type = NVBIOS_NAFLL_TYPE_DISABLED;
+		assert(nvbios_nafll_ndiv(&e, 3645000U, &ndiv) == -EINVAL);
+		assert(nvbios_nafll_ndiv_khz(&e, 144, &khz) == -EINVAL);
 	}
 
 	printf("gp10x-nafll-vbios-tests: all passed\n");

@@ -7,6 +7,7 @@
  */
 #include <linux/bitops.h>
 #include <linux/errno.h>
+#include <linux/math64.h>
 #include <linux/string.h>
 
 #include <subdev/bios.h>
@@ -723,4 +724,62 @@ nvbios_nafll_plan_at_most(struct nvkm_bios *bios, const struct nvbios_nafll_tabl
 			  u8 master, u16 ceiling_mhz, struct nvbios_nafll_plan *plan)
 {
 	return nvbios_nafll_build_plan(bios, nafll, master, ceiling_mhz, false, plan);
+}
+
+int
+nvbios_nafll_lut_uv(u8 idx, u32 *uv)
+{
+	if (!uv)
+		return -EINVAL;
+	*uv = 0;
+	if (idx >= NVBIOS_NAFLL_LUT_COUNT_GP10X)
+		return -EINVAL;
+
+	*uv = NVBIOS_NAFLL_LUT_MIN_UV + (u32)idx * NVBIOS_NAFLL_LUT_STEP_UV;
+	return 0;
+}
+
+/*
+ * Convert a domain kHz ceiling to the highest NAFLL NDIV whose output
+ * frequency does not exceed target_khz (floor division).
+ */
+int
+nvbios_nafll_ndiv(const struct nvbios_nafll_entry *entry, u32 target_khz, u8 *ndiv)
+{
+	u64 ref_khz, raw;
+
+	if (!ndiv)
+		return -EINVAL;
+	*ndiv = 0;
+	if (!entry || entry->type != NVBIOS_NAFLL_TYPE_AVFS ||
+	    !entry->mdiv || !entry->ref_freq_mhz || !target_khz)
+		return -EINVAL;
+
+	ref_khz = (u64)entry->ref_freq_mhz * 1000ULL;
+	raw = div64_u64((u64)target_khz * entry->mdiv, ref_khz);
+	if (!raw || raw > NVBIOS_NAFLL_NDIV_MAX)
+		return -ERANGE;
+
+	*ndiv = (u8)raw;
+	return 0;
+}
+
+int
+nvbios_nafll_ndiv_khz(const struct nvbios_nafll_entry *entry, u8 ndiv, u32 *khz)
+{
+	u64 out;
+
+	if (!khz)
+		return -EINVAL;
+	*khz = 0;
+	if (!entry || entry->type != NVBIOS_NAFLL_TYPE_AVFS ||
+	    !entry->mdiv || !entry->ref_freq_mhz || !ndiv)
+		return -EINVAL;
+
+	out = div_u64((u64)entry->ref_freq_mhz * 1000ULL * ndiv, entry->mdiv);
+	if (!out || out > U32_MAX)
+		return -ERANGE;
+
+	*khz = (u32)out;
+	return 0;
 }
