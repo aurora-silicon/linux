@@ -58,8 +58,11 @@ static void __attribute__((unused)) timer_delete_sync(int *t) { (void)t; }
 enum platform_profile_option { PLATFORM_PROFILE_BALANCED, PLATFORM_PROFILE_LOW_POWER,
                                PLATFORM_PROFILE_PERFORMANCE };
 struct list_head { struct list_head *next, *prev; };
-static bool list_empty(const struct list_head *head) { return head->next == head; }
-static void list_del_init(struct list_head *entry) {
+static bool __attribute__((unused)) list_empty(const struct list_head *head)
+{
+    return head->next == head;
+}
+static void __attribute__((unused)) list_del_init(struct list_head *entry) {
     entry->prev->next = entry->next;
     entry->next->prev = entry->prev;
     entry->next = entry;
@@ -112,7 +115,7 @@ static void __attribute__((unused)) apple_clpc_cpg_keepalive_set(struct apple_cl
                                                                  bool active, bool force) {
     (void)c; (void)active; (void)force;
 }
-static struct mutex apple_clpc_clients_lock;
+static struct mutex __attribute__((unused)) apple_clpc_clients_lock;
 static unsigned long jiffies = 123;
 static int system_freezable_power_efficient_wq;
 static struct apple_clpc *active;
