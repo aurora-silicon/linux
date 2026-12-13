@@ -14394,4 +14394,23 @@ mod tests {
         assert_eq!(next, 0xc1);
         table.release(idx1);
     }
+
+    #[test]
+    fn test_classic_user_empty_ttb1_root() {
+        let slot = 5usize;
+        let kpt_dma = 0x8_1000_0000u64;
+        let empty_dma = 0x8_2000_0000u64;
+        assert_eq!(
+            uat::user_ttb1_entry(chip::UatMode::PplHandoff, kpt_dma, empty_dma, slot),
+            empty_dma | uat::PTE_VALID | ((slot as u64) << 48),
+        );
+        assert_eq!(
+            uat::user_ttb1_entry(chip::UatMode::PublishedRoots, kpt_dma, empty_dma, slot),
+            kpt_dma | uat::PTE_VALID | ((slot as u64) << 48),
+        );
+        assert_eq!(
+            uat::user_ttb1_entry(chip::UatMode::PplHandoff, kpt_dma, 0, slot),
+            0,
+        );
+    }
 }
