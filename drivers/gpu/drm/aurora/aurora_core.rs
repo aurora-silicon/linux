@@ -14413,4 +14413,22 @@ mod tests {
             0,
         );
     }
+
+    #[test]
+    fn test_classic_mesh_output_flag_gated_by_bound() {
+        use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT as MESH;
+        let g16g = ok!(chip::lookup_by_id(0x8132));
+        assert!(g16g.is_classic() && g16g.max_mesh_workgroups > 0);
+        assert!(ring::RenderLimits::of(g16g).render_flags & MESH != 0);
+
+        /* A Classic spec with max_mesh_workgroups == 0 must refuse MESH_OUTPUT. */
+        let mut no_mesh = chip::ChipSpec { ..*g16g };
+        no_mesh.max_mesh_workgroups = 0;
+        assert_eq!(ring::RenderLimits::of(&no_mesh).render_flags & MESH, 0);
+
+        /* HAL300 reports max_mesh_workgroups == 0 (unbounded) and still admits MESH_OUTPUT. */
+        let m5 = ok!(chip::lookup_by_id(0x6050));
+        assert!(m5.is_m5_family() && m5.max_mesh_workgroups == 0);
+        assert!(ring::RenderLimits::of(m5).render_flags & MESH != 0);
+    }
 }
