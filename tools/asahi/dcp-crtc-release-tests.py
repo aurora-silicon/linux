@@ -75,7 +75,10 @@ if '--recovery-keeps-unplug-mark' in sys.argv:
 if '--recovery-connect-asleep' in sys.argv:
     mutate('dcp.c', '\tif (dcp_ext_idle_wake(dcp)) {\n\t\tWRITE_ONCE(dcp->link_recovery_reconnect', '\tif (false) {\n\t\tWRITE_ONCE(dcp->link_recovery_reconnect')
 if '--recovery-desktop-reattaches' in sys.argv:
-    mutate('dcp.c', '\t\tif (!unplugged)\n\t\t\tdcp_dptx_connect_oob(pdev, 0);', '\t\tif (!unplugged || true)\n\t\t\tdcp_dptx_connect_oob(pdev, 0);')
+    mutate('dcp.c', 'if (!unplugged && !READ_ONCE(dcp->typec_cable_connected))',
+           'if (!READ_ONCE(dcp->typec_cable_connected))')
+if '--recovery-desktop-reconnects' in sys.argv:
+    mutate('dcp.c', 'if (!unplugged && !READ_ONCE(dcp->typec_cable_connected))', 'if (!unplugged)')
 if '--ignore-replug' in sys.argv:
     mutate('iomfb.c', "\t      READ_ONCE(dcp->typec_cable_connected)) && conn->state)",
            "\t      false) && conn->state)")
@@ -447,6 +450,7 @@ static void reset(void)
 }
 static void unplug(void) { apple_connector_oob_hotplug(&con.base, connector_status_disconnected); }
 static void replug(void) { apple_connector_oob_hotplug(&con.base, connector_status_connected); }
+static void unplug_replug(void) { unplug(); replug(); }
 /* The display is back and shows its mode: it kept the CRTC, and no hotplug was needed for it. */
 static bool kept(void)
 {
@@ -532,6 +536,9 @@ int main(void)
 	reset(); during_wait = unplug; dcp_link_recovery_work(&dcp.link_recovery_wq.work);
 	check("an unplug while a link recovery waits connects nothing",
 	      !connects && !dcp.typec_cable_connected);
+	reset(); during_wait = unplug_replug; dcp_link_recovery_work(&dcp.link_recovery_wq.work);
+	check("an unplug and a replug while a link recovery waits connect once",
+	      connects == 1 && dcp.typec_cable_connected);
 	reset(); SINK_IRQ(&dcp);
 	check("a sink IRQ the firmware did not take keeps it", kept());
 

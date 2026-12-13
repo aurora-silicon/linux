@@ -4760,12 +4760,13 @@ static void dcp_link_recovery_work(struct work_struct *work)
 	msleep(500);
 	/*
 	 * The desktop 26.6 path connects as a replug does, a retained pipe
-	 * included, unless an unplug came during the wait and took over.
+	 * included, unless an unplug came during the wait and took over, or a
+	 * replug after it has connected the display already.
 	 */
 	if (!failed) {
 		scoped_guard(spinlock_irqsave, &dcp->relink_lock)
 			unplugged = dcp->link_recovery_unplug_at;
-		if (!unplugged)
+		if (!unplugged && !READ_ONCE(dcp->typec_cable_connected))
 			dcp_dptx_connect_oob(pdev, 0);
 		return;
 	}
