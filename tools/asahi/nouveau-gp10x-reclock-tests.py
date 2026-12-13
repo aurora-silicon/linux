@@ -100,6 +100,7 @@ struct nvkm_device {
 	bool reject_main, reject_boot_mux, stale_main;
 	u32 gpc_cfg_writes;
 	u32 bad_read, bad_bits;
+	u32 fail_reg, fail_at, reads;
 };
 
 struct nvkm_subdev {
@@ -330,6 +331,8 @@ static u32 clk_reg(u32 reg)
 static u32 nvkm_rd32(struct nvkm_device *d, u32 reg)
 {
 	reg = clk_reg(reg);
+	if (d->fail_at && reg == d->fail_reg && ++d->reads == d->fail_at)
+		return U32_MAX;
 	if (reg == GPC_SEL && d->stale_main)
 		return d->clk_regs[reg] | GP100_TRIM_GPC_NAFLL_SEL_EN;
 	if ((reg == CLK_CFG || reg == GPC_CFG) && (d->clk_regs[reg] & GP100_PLL_CFG_ENABLE))
@@ -841,6 +844,59 @@ static void test_slave_clocks_and_bounds(void)
 	assert(xr == 0 && sr == 0 && xm == 0 && sm == 0);
 }
 
+static void test_clock_read_errors(void)
+{
+	struct nvkm_device d = {};
+	struct gp100_clk clk = {
+		.base.subdev.device = &d, .boot_gpc_khz = 800000, .sppll0_khz = 1600000,
+		.boot_saved = true, .gpc_writable = true, .gpcpll_valid = true,
+		.boot_gpc_mux = GP100_GPC_NAFLL_MUX_NAFLL,
+		.boot_nafll_sel = GP100_TRIM_GPC_NAFLL_SEL_EN,
+	};
+	struct gp100_clk_plan plan = { .m = 1, .n = 100, .p = 1, .khz = 2700000 };
+
+	/* An unreadable boot mux must not authorize PLL powerdown. */
+	assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan));
+	d.fail_reg = GPC_MUX;
+	d.fail_at = 1;
+	d.gpc_cfg_writes = 0;
+	assert(gp100_clk_restore_boot_locked(&clk) == -EIO);
+	assert(clk.gpcpll_dirty && !d.gpc_cfg_writes);
+	assert(!gp100_clk_restore_boot_locked(&clk));
+
+	/* Keep cleanup pending through either failed configuration flush. */
+	for (u32 i = 1; i <= 2; i++) {
+		d.fail_at = 0;
+		assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan));
+		d.fail_reg = GPC_CFG;
+		d.fail_at = i;
+		d.reads = 0;
+		assert(gp100_clk_restore_boot_locked(&clk) == -EIO);
+		assert(clk.gpcpll_dirty);
+		assert(!gp100_clk_restore_boot_locked(&clk));
+	}
+
+	/* The main select write took effect but could not be verified. */
+	d.fail_reg = GPC_SEL;
+	d.fail_at = 3;
+	d.reads = 0;
+	assert(gp100_clk_apply_gpcpll_locked(&clk, &plan) == -EIO);
+	assert(clk.cur_src == GP100_SRC_UNKNOWN && clk.gpcpll_dirty);
+	assert(d.clk_regs[GPC_CFG] & GP100_PLL_CFG_ENABLE);
+	assert(!gp100_clk_restore_boot_locked(&clk));
+
+	/* The initial configuration and both lock checks must be readable. */
+	d.fail_reg = GPC_CFG;
+	for (u32 i = 1; i <= 6; i++) {
+		d.fail_at = i;
+		d.reads = 0;
+		d.gpc_cfg_writes = 0;
+		assert(gp100_pll_lock_offline(&d, GPC_CFG, GPC_COEFF, 1) == -EIO);
+		assert(i != 1 || !d.gpc_cfg_writes);
+		d.clk_regs[GPC_CFG] = 0;
+	}
+}
+
 static void test_gpc_reselect(void)
 {
 	struct nvkm_device d = {};
@@ -975,6 +1031,25 @@ static void test_slave_recovery(bool sys)
 	assert(gp100_clk_slaves_synced(&clk, boot));
 	assert(d.clk_regs[CLK_DIV] == s->boot_alt_div);
 
+	/* An all-ones mux read must not qualify either domain for a drop. */
+	assert(gp100_clk_sync_slaves_locked(&clk, boost));
+	d.fail_reg = CLK_MUX;
+	d.fail_at = 1;
+	assert(!gp100_clk_sync_slaves_locked(&clk, boot));
+	assert(!gp100_clk_slaves_synced(&clk, boot));
+	assert(d.clk_regs[CLK_CFG] & GP100_PLL_CFG_ENABLE);
+	assert(gp100_clk_sync_slaves_locked(&clk, boot));
+
+	/* A failed main select may already be driving the slave from its PLL. */
+	d.fail_reg = sys ? CLK_SRC : CLK_SEL;
+	d.fail_at = sys ? 2 : 4;
+	d.reads = 0;
+	assert(!gp100_clk_sync_slaves_locked(&clk, boost));
+	assert(!gp100_clk_slaves_synced(&clk, boot));
+	assert(!gp100_clk_slaves_synced(&clk, boost));
+	assert(d.clk_regs[CLK_CFG] & GP100_PLL_CFG_ENABLE);
+	assert(gp100_clk_sync_slaves_locked(&clk, boot));
+
 	/* A failed return to boot must invalidate the old PLL match too. */
 	assert(gp100_clk_sync_slaves_locked(&clk, boost));
 	assert(gp100_clk_slaves_synced(&clk, boost));
@@ -991,6 +1066,7 @@ static void test_slave_recovery(bool sys)
 
 int main(void)
 {
+	test_clock_read_errors();
 	test_gpc_reselect();
 	test_gpc_restore(false);
 	test_gpc_restore(true);

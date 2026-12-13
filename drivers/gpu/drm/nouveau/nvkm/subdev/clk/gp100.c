@@ -991,7 +991,8 @@ gp100_gpc_mux_switch(struct nvkm_device *device, u32 val)
 
 	nvkm_wr32(device, GP100_GPC_NAFLL_MUX, val);
 	rb = nvkm_rd32(device, GP100_GPC_NAFLL_MUX);
-	if ((rb & GP100_GPC_NAFLL_MUX_NAFLL) !=
+	/* An all-ones read would appear to select the boot clock. */
+	if (rb == U32_MAX || (rb & GP100_GPC_NAFLL_MUX_NAFLL) !=
 	    (val & GP100_GPC_NAFLL_MUX_NAFLL))
 		return -EIO;
 
@@ -1003,15 +1004,18 @@ static int
 gp100_pll_lock_offline(struct nvkm_device *device, u32 cfg_reg, u32 coeff_reg,
 		       u32 coeff)
 {
-	u32 cfg;
+	u32 cfg, rb;
 	int wait_us;
 
 	/* Disable and bring out of IDDQ while off-line. */
 	cfg = nvkm_rd32(device, cfg_reg);
+	if (cfg == U32_MAX)
+		return -EIO;
 	cfg &= ~(GP100_PLL_CFG_ENABLE | GP100_PLL_CFG_IDDQ |
 		 GP100_PLL_CFG_SYNC_MODE);
 	nvkm_wr32(device, cfg_reg, cfg);
-	(void)nvkm_rd32(device, cfg_reg);
+	if (nvkm_rd32(device, cfg_reg) == U32_MAX)
+		return -EIO;
 	udelay(5);
 
 	nvkm_wr32(device, coeff_reg, coeff);
@@ -1020,15 +1024,22 @@ gp100_pll_lock_offline(struct nvkm_device *device, u32 cfg_reg, u32 coeff_reg,
 
 	cfg |= GP100_PLL_CFG_ENABLE | GP100_PLL_CFG_EN_LCKDET;
 	nvkm_wr32(device, cfg_reg, cfg);
-	(void)nvkm_rd32(device, cfg_reg);
+	if (nvkm_rd32(device, cfg_reg) == U32_MAX)
+		return -EIO;
 
 	for (wait_us = 0; wait_us < GP100_PLL_LOCK_TIMEOUT_US; wait_us += 10) {
-		if (nvkm_rd32(device, cfg_reg) & GP100_PLL_CFG_LOCK)
+		rb = nvkm_rd32(device, cfg_reg);
+		if (rb == U32_MAX)
+			return -EIO;
+		if (rb & GP100_PLL_CFG_LOCK)
 			break;
 		usleep_range(10, 20);
 	}
 
-	if (!(nvkm_rd32(device, cfg_reg) & GP100_PLL_CFG_LOCK)) {
+	rb = nvkm_rd32(device, cfg_reg);
+	if (rb == U32_MAX)
+		return -EIO;
+	if (!(rb & GP100_PLL_CFG_LOCK)) {
 		nvkm_wr32(device, cfg_reg, cfg & ~GP100_PLL_CFG_ENABLE);
 		(void)nvkm_rd32(device, cfg_reg);
 		return -ETIMEDOUT;
@@ -1036,7 +1047,8 @@ gp100_pll_lock_offline(struct nvkm_device *device, u32 cfg_reg, u32 coeff_reg,
 
 	cfg |= GP100_PLL_CFG_SYNC_MODE;
 	nvkm_wr32(device, cfg_reg, cfg);
-	(void)nvkm_rd32(device, cfg_reg);
+	if (nvkm_rd32(device, cfg_reg) == U32_MAX)
+		return -EIO;
 	usleep_range(20, 40);
 	return 0;
 }
@@ -1106,12 +1118,15 @@ gp100_clk_park_sppll0_locked(struct gp100_clk *clk, u32 ddiv)
 		  GP100_TRIM_GPC_ALT_DIV_EN |
 		  (ddiv & GP100_TRIM_GPC_ALT_DIV_MASK);
 	nafll = nvkm_rd32(device, GP100_TRIM_GPC_NAFLL_SEL);
+	if (nafll == U32_MAX)
+		return -EIO;
 
 	/* A write can take effect even if its readback fails. */
 	clk->cur_src = GP100_SRC_UNKNOWN;
 	nvkm_wr32(device, GP100_TRIM_GPC_ALT_DIV, div_val);
 	rb = nvkm_rd32(device, GP100_TRIM_GPC_ALT_DIV);
-	if ((rb & (GP100_TRIM_GPC_ALT_DIV_EN | GP100_TRIM_GPC_ALT_DIV_MASK)) !=
+	if (rb == U32_MAX ||
+	    (rb & (GP100_TRIM_GPC_ALT_DIV_EN | GP100_TRIM_GPC_ALT_DIV_MASK)) !=
 	    (div_val & (GP100_TRIM_GPC_ALT_DIV_EN |
 			GP100_TRIM_GPC_ALT_DIV_MASK))) {
 		nvkm_error(subdev,
@@ -1162,10 +1177,12 @@ gp100_gpcpll_powerdown_locked(struct gp100_clk *clk)
 
 	nvkm_wr32(device, GP100_GPCPLL_CFG,
 		  clk->boot_gpcpll_cfg & ~GP100_PLL_CFG_ENABLE);
-	(void)nvkm_rd32(device, GP100_GPCPLL_CFG);
+	if (nvkm_rd32(device, GP100_GPCPLL_CFG) == U32_MAX)
+		return -EIO;
 	nvkm_wr32(device, GP100_GPCPLL_COEFF, clk->boot_gpcpll_coeff);
 	nvkm_wr32(device, GP100_GPCPLL_CFG, clk->boot_gpcpll_cfg);
-	(void)nvkm_rd32(device, GP100_GPCPLL_CFG);
+	if (nvkm_rd32(device, GP100_GPCPLL_CFG) == U32_MAX)
+		return -EIO;
 	clk->cur_gpcpll_coeff = 0;
 	clk->gpcpll_dirty = false;
 	return 0;
@@ -1267,7 +1284,7 @@ gp100_clk_restore_boot_locked(struct gp100_clk *clk)
 		nvkm_wr32(device, GP100_TRIM_GPC_NAFLL_SEL,
 			  clk->boot_nafll_sel);
 		rb = nvkm_rd32(device, GP100_TRIM_GPC_NAFLL_SEL);
-		if (!(rb & GP100_TRIM_GPC_NAFLL_SEL_EN)) {
+		if (rb == U32_MAX || !(rb & GP100_TRIM_GPC_NAFLL_SEL_EN)) {
 			nvkm_error(subdev,
 				   "failed to restore GPC NAFLL select (0x%08x)\n",
 				   rb);
@@ -1276,7 +1293,8 @@ gp100_clk_restore_boot_locked(struct gp100_clk *clk)
 		usleep_range(20, 50);
 		nvkm_wr32(device, GP100_TRIM_GPC_ALT_DIV, clk->boot_alt_div);
 		nvkm_wr32(device, GP100_TRIM_GPC_ALT_SRC, clk->boot_alt_src);
-		(void)nvkm_rd32(device, GP100_TRIM_GPC_ALT_SRC);
+		if (nvkm_rd32(device, GP100_TRIM_GPC_ALT_SRC) == U32_MAX)
+			return -EIO;
 	} else {
 		clk->cur_src = GP100_SRC_UNKNOWN;
 		if ((clk->boot_alt_src & GP100_TRIM_GPC_ALT_SRC_MASK) !=
@@ -1284,7 +1302,8 @@ gp100_clk_restore_boot_locked(struct gp100_clk *clk)
 			nvkm_wr32(device, GP100_TRIM_GPC_ALT_SRC,
 				  clk->boot_alt_src);
 			rb = nvkm_rd32(device, GP100_TRIM_GPC_ALT_SRC);
-			if ((rb & GP100_TRIM_GPC_ALT_SRC_MASK) !=
+			if (rb == U32_MAX ||
+			    (rb & GP100_TRIM_GPC_ALT_SRC_MASK) !=
 			    (clk->boot_alt_src & GP100_TRIM_GPC_ALT_SRC_MASK)) {
 				nvkm_error(subdev,
 					   "failed to restore GPC ALT_SRC (0x%08x != 0x%08x)\n",
@@ -1293,13 +1312,15 @@ gp100_clk_restore_boot_locked(struct gp100_clk *clk)
 			}
 			nvkm_wr32(device, GP100_TRIM_GPC_ALT_DIV,
 				  clk->boot_alt_div);
-			(void)nvkm_rd32(device, GP100_TRIM_GPC_ALT_DIV);
+			if (nvkm_rd32(device, GP100_TRIM_GPC_ALT_DIV) == U32_MAX)
+				return -EIO;
 		} else {
 			nvkm_wr32(device, GP100_TRIM_GPC_ALT_DIV,
 				  clk->boot_alt_div);
 			rb = nvkm_rd32(device, GP100_TRIM_GPC_ALT_DIV);
-			if ((rb & (GP100_TRIM_GPC_ALT_DIV_EN |
-				   GP100_TRIM_GPC_ALT_DIV_MASK)) !=
+			if (rb == U32_MAX ||
+			    (rb & (GP100_TRIM_GPC_ALT_DIV_EN |
+				    GP100_TRIM_GPC_ALT_DIV_MASK)) !=
 			    (clk->boot_alt_div &
 			     (GP100_TRIM_GPC_ALT_DIV_EN |
 			      GP100_TRIM_GPC_ALT_DIV_MASK))) {
@@ -1311,7 +1332,8 @@ gp100_clk_restore_boot_locked(struct gp100_clk *clk)
 			nvkm_wr32(device, GP100_TRIM_GPC_ALT_SRC,
 				  clk->boot_alt_src);
 			rb = nvkm_rd32(device, GP100_TRIM_GPC_ALT_SRC);
-			if ((rb & GP100_TRIM_GPC_ALT_SRC_MASK) !=
+			if (rb == U32_MAX ||
+			    (rb & GP100_TRIM_GPC_ALT_SRC_MASK) !=
 			    (clk->boot_alt_src & GP100_TRIM_GPC_ALT_SRC_MASK)) {
 				nvkm_error(subdev,
 					   "failed to restore GPC ALT_SRC (0x%08x != 0x%08x)\n",
@@ -1377,7 +1399,8 @@ gp100_slave_clk_park_sppll0_locked(struct gp100_clk *clk,
 		  (ddiv & GP100_TRIM_GPC_ALT_DIV_MASK);
 	nvkm_wr32(device, s->alt_div, div_val);
 	rb = nvkm_rd32(device, s->alt_div);
-	if ((rb & (GP100_TRIM_GPC_ALT_DIV_EN | GP100_TRIM_GPC_ALT_DIV_MASK)) !=
+	if (rb == U32_MAX ||
+	    (rb & (GP100_TRIM_GPC_ALT_DIV_EN | GP100_TRIM_GPC_ALT_DIV_MASK)) !=
 	    (div_val & (GP100_TRIM_GPC_ALT_DIV_EN |
 			GP100_TRIM_GPC_ALT_DIV_MASK))) {
 		nvkm_error(subdev, "%s ALT_DIV readback mismatch (0x%08x != 0x%08x)\n",
@@ -1410,6 +1433,8 @@ gp100_slave_clk_park_sppll0_locked(struct gp100_clk *clk,
 		}
 
 		vco = nvkm_rd32(device, GP100_TRIM_SYS_SEL_VCO);
+		if (vco == U32_MAX)
+			return -EIO;
 		if (vco & GP100_TRIM_SYS_SEL_VCO_XBAR) {
 			nvkm_wr32(device, GP100_TRIM_SYS_SEL_VCO,
 				  vco & ~GP100_TRIM_SYS_SEL_VCO_XBAR);
@@ -1433,7 +1458,7 @@ gp100_slave_mux_switch(struct nvkm_device *device, u32 reg, u32 val)
 
 	nvkm_wr32(device, reg, val);
 	rb = nvkm_rd32(device, reg);
-	if ((rb & GP100_SLAVE_NAFLL_MUX_NAFLL) !=
+	if (rb == U32_MAX || (rb & GP100_SLAVE_NAFLL_MUX_NAFLL) !=
 	    (val & GP100_SLAVE_NAFLL_MUX_NAFLL))
 		return -EIO;
 	usleep_range(20, 40);
@@ -1452,7 +1477,7 @@ gp100_slave_clk_enable_main_locked(struct gp100_clk *clk,
 		nvkm_wr32(device, s->alt_src,
 			  s->boot_alt_src | GP100_TRIM_SYS_ALT_SRC_MAIN);
 		rb = nvkm_rd32(device, s->alt_src);
-		if (!(rb & GP100_TRIM_SYS_ALT_SRC_MAIN)) {
+		if (rb == U32_MAX || !(rb & GP100_TRIM_SYS_ALT_SRC_MAIN)) {
 			nvkm_error(subdev, "%s main select rejected (0x%08x)\n",
 				   s->name, rb);
 			return -EIO;
@@ -1460,10 +1485,12 @@ gp100_slave_clk_enable_main_locked(struct gp100_clk *clk,
 	} else {
 		u32 vco = nvkm_rd32(device, GP100_TRIM_SYS_SEL_VCO);
 
+		if (vco == U32_MAX)
+			return -EIO;
 		nvkm_wr32(device, GP100_TRIM_SYS_SEL_VCO,
 			  vco | GP100_TRIM_SYS_SEL_VCO_XBAR);
 		rb = nvkm_rd32(device, GP100_TRIM_SYS_SEL_VCO);
-		if (!(rb & GP100_TRIM_SYS_SEL_VCO_XBAR)) {
+		if (rb == U32_MAX || !(rb & GP100_TRIM_SYS_SEL_VCO_XBAR)) {
 			nvkm_error(subdev, "%s SEL_VCO main rejected (0x%08x)\n",
 				   s->name, rb);
 			return -EIO;
@@ -1486,10 +1513,12 @@ gp100_slave_clk_powerdown_locked(struct gp100_clk *clk,
 		return ret;
 
 	nvkm_wr32(device, s->pll_cfg, s->boot_cfg & ~GP100_PLL_CFG_ENABLE);
-	(void)nvkm_rd32(device, s->pll_cfg);
+	if (nvkm_rd32(device, s->pll_cfg) == U32_MAX)
+		return -EIO;
 	nvkm_wr32(device, s->pll_coeff, s->boot_coeff);
 	nvkm_wr32(device, s->pll_cfg, s->boot_cfg);
-	(void)nvkm_rd32(device, s->pll_cfg);
+	if (nvkm_rd32(device, s->pll_cfg) == U32_MAX)
+		return -EIO;
 	s->cur_coeff = 0;
 	return 0;
 }
@@ -1523,7 +1552,8 @@ gp100_slave_clk_restore_boot_locked(struct gp100_clk *clk,
 	nvkm_wr32(device, s->alt_div, s->boot_alt_div);
 	if (!s->is_sys)
 		nvkm_wr32(device, s->alt_src, s->boot_alt_src);
-	(void)nvkm_rd32(device, s->alt_div);
+	if (nvkm_rd32(device, s->alt_div) == U32_MAX)
+		return -EIO;
 
 	s->state = GP100_SLAVE_BOOT;
 	s->cur_coeff = 0;
@@ -1585,9 +1615,10 @@ gp100_slave_clk_apply_locked(struct gp100_clk *clk, struct gp100_slave_clk *s,
 		goto err_restore;
 	}
 
+	/* A failed readback can leave the PLL driving the slave. */
 	ret = gp100_slave_clk_enable_main_locked(clk, s);
 	if (ret)
-		goto err_restore;
+		return ret;
 
 	s->state = GP100_SLAVE_PLL;
 	s->cur_coeff = coeff;
@@ -1978,9 +2009,21 @@ gp100_clk_apply_gpcpll_locked(struct gp100_clk *clk,
 	nvkm_wr32(device, GP100_TRIM_GPC_NAFLL_SEL,
 		  clk->boot_nafll_sel | GP100_TRIM_GPC_NAFLL_SEL_EN);
 	rb = nvkm_rd32(device, GP100_TRIM_GPC_NAFLL_SEL);
-	if (!(rb & GP100_TRIM_GPC_NAFLL_SEL_EN)) {
+	if (rb == U32_MAX || !(rb & GP100_TRIM_GPC_NAFLL_SEL_EN)) {
 		nvkm_error(subdev, "GPC main path select rejected (0x%08x)\n",
 			   rb);
+		/*
+		 * The write may have reached the selector. Verify ALT again
+		 * before touching a PLL which could now be driving GPC.
+		 */
+		if (rb == U32_MAX)
+			return -EIO;
+		nvkm_wr32(device, GP100_TRIM_GPC_NAFLL_SEL,
+			  clk->boot_nafll_sel & ~GP100_TRIM_GPC_NAFLL_SEL_EN);
+		if (nvkm_rd32(device, GP100_TRIM_GPC_NAFLL_SEL) &
+		    GP100_TRIM_GPC_NAFLL_SEL_EN)
+			return -EIO;
+		usleep_range(20, 50);
 		gp100_gpcpll_powerdown_locked(clk);
 		clk->cur_src = GP100_SRC_SPPLL0;
 		clk->cur_ddiv = park_ddiv;
