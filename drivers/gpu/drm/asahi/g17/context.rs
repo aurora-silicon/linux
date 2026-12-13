@@ -360,7 +360,7 @@ pub(crate) struct Context {
     /// scheduler page's killed state), `u64::MAX` before ([`Self::restarted_since_kill`]).
     kill_seen: AtomicU64,
     /// The host's recovery generation at this context's first close, `u64::MAX` while open
-    /// ([`Self::note_closed`], [`Self::restarted_since_close`]).
+    /// ([`Self::note_closed`], [`Self::is_closed`]).
     closed_generation: AtomicU64,
     /// The kernel closed this context's queue on its client's behalf
     /// (`Firmware::close_failed_owners`) and the client has not closed it yet.
@@ -993,10 +993,6 @@ impl Context {
         self.closed_for_open_client.load(Ordering::Acquire)
     }
 
-    /// The host accepted a GPU restart (`generation`) after this context's first close.
-    pub(crate) fn restarted_since_close(&self, generation: u64) -> bool {
-        restarted_after(self.closed_generation.load(Ordering::Acquire), generation)
-    }
 
     /// The firmware finished the kill of this context (`killed`, its scheduler page) and the
     /// host accepted a GPU restart (`generation`) after it first saw that. See [`restarted_since`].
