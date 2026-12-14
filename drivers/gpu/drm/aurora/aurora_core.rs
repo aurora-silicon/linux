@@ -2912,9 +2912,16 @@ mod tests {
             assert_eq!(decode(&r, &classic).err(), Some(EINVAL));
             assert!(decode(&r, &m5).is_ok());
         }
-        /* Stock's tile buffers: 64 KiB on M5 only, 48 KiB on G15S, G16G and G17P. */
+        /* Stock's tile buffers: 64 KiB on M5, 32 KiB on Classic without render SCS (G15C),
+         * 48 KiB on G15S, G16G and G17P. */
         for c in crate::chip::CHIPS.iter() {
-            let want = if c.m5.is_some() { 65536 } else { 49152 };
+            let want = if c.m5.is_some() {
+                65536
+            } else if c.is_classic() && !c.classic_layout().supports_render_scs {
+                32768
+            } else {
+                49152
+            };
             assert_eq!(c.max_tile_buffer_bytes, want);
         }
     }
@@ -13402,15 +13409,23 @@ mod tests {
         use rt::classic::Seeds;
         let layout = 0x0130_0000_6001_0070;
         for spec in crate::chip::CHIPS.iter().filter(|s| s.is_classic()) {
-            assert_eq!(ring::render_ray(spec), spec.classic_layout().supports_render_scs);
-            assert_eq!(
-                queue::render_scs_pages(spec, 18, 3, [layout, layout]),
-                Ok([989, 989])
-            );
-            assert_eq!(
-                queue::render_scs_pages(spec, 18, 3, [0x1460_0000_6000_0000, 0]).err(),
-                Some(E2BIG)
-            );
+            let supported = spec.classic_layout().supports_render_scs;
+            assert_eq!(ring::render_ray(spec), supported);
+            if supported {
+                assert_eq!(
+                    queue::render_scs_pages(spec, 18, 3, [layout, layout]),
+                    Ok([989, 989])
+                );
+                assert_eq!(
+                    queue::render_scs_pages(spec, 18, 3, [0x1460_0000_6000_0000, 0]).err(),
+                    Some(E2BIG)
+                );
+            } else {
+                assert_eq!(
+                    queue::render_scs_pages(spec, 18, 3, [layout, layout]).err(),
+                    Some(EOPNOTSUPP)
+                );
+            }
         }
         assert_eq!(
             Seeds::render(20, [989, 989], [989, 989]),
