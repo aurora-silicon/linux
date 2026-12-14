@@ -46,7 +46,14 @@ int main(int argc,char **argv) {
  case 0: resume_cycle(&dev);recover(&b);assert(reset_count==1&&cal_count==1&&ptb_count==1&&addr_count==1&&!bacmp(&h.bdaddr,&own)&&(h.flags&HCI_UP)&&!b.cal_needed);break;
  case 1: timeout_during_resume=true;resume_cycle(&dev);deliver_work(&b);run_request(&h);assert(reset_count==1);break;
  case 2: resume_cycle(&dev);recover(&b);recover(&b);assert(reset_count==1);break;
- case 3: resume_cycle(&dev);reset_error=-EIO;recover(&b);recover(&b);assert(reset_count==1&&!(h.flags&HCI_UP)&&b.needs_reset);break;
+	case 3:
+		resume_cycle(&dev);
+		reset_error = -EIO;
+		recover(&b);
+		recover(&b);
+		assert(reset_count == 1 && rebind_count == 1);
+		assert(!(h.flags & HCI_UP) && b.needs_reset);
+		break;
  case 4: resume_cycle(&dev);cal_failures=1;recover(&b);recover(&b);assert(reset_count==1&&cal_count==1&&b.cal_needed&&!(h.flags&HCI_UP));break;
  case 5: resume_cycle(&dev);addr_error=-EIO;recover(&b);assert(reset_count==1&&b.cal_loaded&&b.cal_needed&&!(h.flags&HCI_UP));break;
 	case 6:
@@ -59,7 +66,12 @@ int main(int argc,char **argv) {
  case 10: h.flags|=HCI_USER_CHANNEL;resume_cycle(&dev);recover(&b);assert(!reset_count);break;
  case 11: h.flags|=HCI_RFKILLED;resume_cycle(&dev);recover(&b);assert(!reset_count);break;
  case 12: h.flags|=HCI_POWERING_DOWN;resume_cycle(&dev);recover(&b);assert(!reset_count);break;
- case 13: board_j493=false;resume_cycle(&dev);recover(&b);assert(!reset_count);break;
+	case 13:
+		hw.recover_resume_timeout = 0;
+		resume_cycle(&dev);
+		recover(&b);
+		assert(!reset_count);
+		break;
 	case 14:
 		hw = bcm4377_hw_variants[BCM4377];
 		resume_cycle(&dev);
@@ -116,7 +128,18 @@ int main(int argc,char **argv) {
 		break;
 	case 44:
 		resume_cycle(&dev);
-		recover(&b);
+		bcm4377_hci_timeout(&h);
+		assert(b.resume_work.queued);
+		deliver_work(&b);
+		assert(request.fn && !b.resume_work.queued);
+
+		/* A duplicate timeout while the HCI request waits must not rebind. */
+		bcm4377_hci_timeout(&h);
+		assert(!b.resume_work.queued && !rebind_count);
+		run_request(&h);
+		assert(reset_count == 1 && (h.flags & HCI_UP));
+
+		/* Even after a successful reset the powered epoch is spent. */
 		recover(&b);
 		assert(reset_count == 1 && !rebind_count && b.resume_guarded);
 		h.flags &= ~HCI_UP;
@@ -407,9 +430,73 @@ int main(int argc,char **argv) {
 		resume_cycle(&dev);
 		assert(resume_sync_saw_unquiesce_pending && !b.unquiesce_pending && unquiesce_waits == 1);
 		break;
+	case 67:
+		/* In-band MSI remote wakeup applies only to suspend-to-idle: firmware-driven
+		 * deep sleep (S2R) and hibernation quiesce cleanly even when power/wakeup is
+		 * enabled, while s2idle still arms the wake IRQ and aborts on arming error. */
+		fixture_wakeup = true;
+		wake_irq_error = -EOPNOTSUPP;
+		firmware_suspend = true;
+		pm_suspend_target_state = PM_SUSPEND_MEM;
+		/* The HCI filter is still programmed; only the IRQ stays unarmed. */
+		assert(bcm4377_hci_wakeup(&h));
+		assert(!bcm4377_suspend(&dev));
+		assert(!wake_irq_calls && !b.wake_armed && !pci_save_calls);
+		assert(b.quiesced && quiesces == 1);
+		assert(!bcm4377_resume(&dev));
+		firmware_suspend = false;
+		/* The HCI core asks at PM_SUSPEND_PREPARE, before the target is set. */
+		pm_suspend_target_state = PM_SUSPEND_ON;
+		assert(bcm4377_hci_wakeup(&h));
+		pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+		wake_irq_error = 0;
+		assert(bcm4377_hci_wakeup(&h));
+		assert(!bcm4377_suspend(&dev));
+		assert(wake_irq_calls == 1 && b.wake_armed && pci_save_calls == 1 && quiesces == 1);
+		assert(!bcm4377_resume(&dev));
+		assert(!b.wake_armed);
+		wake_irq_error = -EIO;
+		assert(bcm4377_suspend(&dev) == -EIO);
+		assert(wake_irq_calls == 2 && !b.wake_armed && pci_save_calls == 1);
+		break;
+	case 68:
+		/* A failed PCI save must undo the wake IRQ and HCI suspend. */
+		hw = bcm4377_hw_variants[BCM4388];
+		fixture_wakeup = true;
+		pci_save_error = -ENOMEM;
+		assert(bcm4377_suspend(&dev) == -ENOMEM);
+		assert(!pci.state_saved && !b.wake_armed && !b.setup_retry_blocked);
+		assert(wake_irq_calls == 1 && wake_irq_disarms == 1 && hci_resumes == 1);
+		assert(!b.resume_powered && !quiesces && !unquiesces);
+		pci_save_error = 0;
+		resume_cycle(&dev);
+		assert(wake_irq_calls == 2 && wake_irq_disarms == 2 && hci_resumes == 2);
+		break;
+	case 69:
+		resume_cycle(&dev);
+		reset_error = -EIO;
+		rfkill_on_reset_failure = true;
+		recover(&b);
+		assert(reset_count == 1 && !(h.flags & HCI_UP));
+		break;
+	case 70:
+		resume_cycle(&dev);
+		/* Suspend invalidates the epoch before waiting for the failed reset. */
+		reset_error = -EIO;
+		bcm4377_hci_timeout(&h);
+		deliver_work(&b);
+		active_callback_pause = active_running = true;
+		pthread_barrier_init(&active_started, NULL, 2);
+		pthread_barrier_init(&active_release, NULL, 2);
+		pthread_create(&active_thread, NULL, active_callback, &h);
+		pthread_barrier_wait(&active_started);
+		assert(!bcm4377_suspend(&dev));
+		assert(reset_count == 1 && !active_running && b.resume_blocked);
+		break;
  default:abort();
  }
-	if (control == 6 || control == 44 || control == 45 ||
+	if ((control >= 3 && control <= 6) || control == 32 ||
+	    control == 44 || control == 45 ||
 	    (control >= 48 && control <= 50) || control == 57)
 		assert(rebind_count == 1);
 	else

@@ -92,3 +92,22 @@ and a 0-entry wrapper block: 2,136 bytes in all (82 system, 80 core, 0
 wrapper and 12 control rows; the AXI-to-fabric bridge is owned by PMGR2 PSD
 firmware).  Like T8132, the driver has no built-in T8152 rows, so the engine
 probes only when the per-machine file is present.
+
+Engines outside the SCODEC block
+================================
+
+T6031, T6032 (apr1, and apr3 on the second die) and T6041 (apr1) also have a
+ProRes engine outside the SCODEC block: a node with only the ``core`` and
+``wrapper`` windows.  Its AXI-to-fabric wrapper is a different block from the
+SCODEC engine's, with its own rows, so it takes its own container:
+
+- ``apple/prores-t6031-standalone-init.bin``: ``soc = 0x6031``, three blocks
+  of 0 (system), 65 (core) and 35 (wrapper) entries, 1,240 bytes.  It serves
+  T6031 and both T6032 dies.
+- ``apple/prores-t6041-standalone-init.bin``: ``soc = 0x6041``, three blocks
+  of 0, 80 and 47 entries, 1,564 bytes.
+
+The core rows are the same as the SCODEC engine's on each chip.  These
+engines have no built-in rows, so without the file the engine is not used,
+as before.
+

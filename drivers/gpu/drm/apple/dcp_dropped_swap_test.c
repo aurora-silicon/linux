@@ -106,6 +106,7 @@ static void dropped_test_start(struct apple_dcp *dcp, struct iomfb_transaction *
 	p->started = dcp_present_begin_h17p(&dcp->present_state_h17p, p->swap_id) &&
 		     dcp_present_submit_h17p(&dcp->present_state_h17p, p->swap_id, true);
 	/* As dcp_present_begin(). */
+	iomfb_present_begun_h17p(dcp, READ_ONCE(dcp->typec_unplugs));
 	dcp->present_fw_unplugs = dcp_typec_fw_unplugs(dcp);
 	dcp_swap_watchdog_arm(dcp);
 }
@@ -189,11 +190,13 @@ static struct dropped_test *dropped_test_init(struct kunit *test,
 	spin_lock_init(&dcp->mode_state.lock);
 	spin_lock_init(&dcp->backlight.lock);
 	spin_lock_init(&dcp->hdr.lock);
+	spin_lock_init(&dcp->relink_lock);
 	init_waitqueue_head(&dcp->channels_idle_wq);
 	init_waitqueue_head(&dcp->typec_fw_wq);
 	INIT_WORK(&dcp->vblank_wq, dropped_test_noop);
 	INIT_DELAYED_WORK(&dcp->swap_watchdog_wq, dcp_swap_watchdog);
 	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq, dropped_test_noop_delayed);
+	INIT_DELAYED_WORK(&dcp->typec_dropped_wq, dropped_test_noop_delayed);
 	INIT_DELAYED_WORK(&dcp->placeholder_edid_wq, dropped_test_noop_delayed);
 	/* A retried stop would send the power-off, which this test cannot answer. */
 	INIT_DELAYED_WORK(&dcp->external_stop_retry_wq, dropped_test_noop_delayed);

@@ -25,6 +25,8 @@
 #   ... | bash -s -- --esp-history          Read-only EFI history inventory
 #   ... | bash -s -- --desktop-fixes  Optional matched stable desktop fixes; unsupported versions are preserved.
 #   ... | bash -s -- --no-m3-mesa     M3 Pro: leave out the M3 Pro's Mesa (installed by default)
+#   ... | bash -s -- --yes            agree to the SEP writes on the command line, where
+#                                     there is no terminal to ask on (an install only)
 #
 # Kernel: iconidentify/aurora-linux custom/sep (dbbfb92908ba), aurora-silicon/linux aurora-wip plus the
 # Secure Enclave (Touch ID) driver, Thunderbolt (#8), the Apple video
@@ -307,6 +309,8 @@ MODPROBE_CONF=/etc/modprobe.d/aurora-sep.conf
 # What --read-only wrote there: this first line, comments and the options line.
 READ_ONLY_CONF_HEADER="# aurora-sep --read-only:"
 READ_ONLY_CONF_OPTIONS="options apple_sep xart_writes=0 provision_keybag=0"
+# --yes with an install: the owner agrees to the SEP writes on the command line.
+SEP_WRITES_YES=0
 DESKTOP_FIXES=0
 DESKTOP_FIXES_DATA=""
 DESKTOP_FIXES_PACKAGES=""
@@ -685,8 +689,8 @@ M3_PERSISTENT_TRANSACTION_ACTIVE=0
 M3_PERSISTENT_MAIN_ARMED=0
 M3_GPU_BIN=/usr/local/bin
 M3_GPU_SCRIPTS=(
-  "air-gpu-oneshot.sh 30e9d5e96100412d144acb8064ddc63f1000a7a77081ded49072a092b8738b8f"
-  "air-gpu-collect.sh 6a457261dc9773401f2ec7e436839a5f0d3b2bccdd9a90f013f8e72878189879"
+  "air-gpu-oneshot.sh bc541a680a80734de6625cf3956c6048394db6ac478985602ce327c6576c0434"
+  "air-gpu-collect.sh 82d92f42c4d5a027ac5db757df67c2117ec5743835de20b1ca64e04aa8296194"
   "air-gpu-job.sh 9a0eb9aab52fd099488054e4ed4846c579b19fc9f78144245242b6975a40da1d"
 )
 # The Mesa prefix air-gpu-job.sh runs with: mesa-m3's (12.4 on; it replaces the separate
@@ -1748,7 +1752,7 @@ mesa_needs_too_old() {
 # the tools of an earlier one.
 m3_gpu_notice() {
   if ((M3_GPU_PERSISTENT)); then
-    say "Experimental GPU profile $M3_GPU_PROFILE is selected for subsequent boots with the matched kernel, Mesa and bootloader. The retained previous entry uses asahi.t8122_start=0 and mesa_m3=off."
+    say "Experimental GPU profile $M3_GPU_PROFILE is selected for subsequent boots with the matched kernel, Mesa and bootloader. The retained previous entry uses aurora.t8122_start=0 (and asahi.t8122_start=0 for kernels that still build asahi.ko) and mesa_m3=off."
     say "Reboot, log into your desktop, then run: aurora-m3-gpu-check"
     [[ $M3_GPU_PROFILE != j613-25g83 ]] || say "25G83 native OpenGL is experimental; Vulkan hardware support is unavailable."
     if m3_25_j615; then m3_25_j615_warning; fi
@@ -3481,8 +3485,8 @@ EOF
   subvol=$(findmnt -no FSROOT /)
   cmdline=$(sed -e 's/BOOT_IMAGE=[^ ]*//' /proc/cmdline)
   if ((M3_GPU_PERSISTENT)); then
-    cmdline=$(sed -E 's/(^| )asahi\.t8122[_-]start(=[^ ]*)?//g; s/(^| )mesa_m3=[^ ]*//g' <<<"$cmdline")
-    cmdline+=" asahi.t8122_start=0 mesa_m3=off"
+    cmdline=$(sed -E 's/(^| )(asahi|aurora)\.t8122[_-]start(=[^ ]*)?//g; s/(^| )mesa_m3=[^ ]*//g' <<<"$cmdline")
+    cmdline+=" asahi.t8122_start=0 aurora.t8122_start=0 mesa_m3=off"
   fi
   if [[ $(findmnt -no FSTYPE /boot) == vfat ]]; then
     linux=/vmlinuz-aurora-sep-previous initrd=/initramfs-aurora-sep-previous.img
@@ -3741,11 +3745,22 @@ sep_policy() {
 }
 
 sep_write_notice() {
+  local answer=""
   [[ -n $(sep_block_line) ]] && return 0
   warn "on the first boot of a Mac with a Touch ID profile, the SEP driver creates
     an identity keybag and writes to the enclave's anti-replay store (xART).
     SEP writes are always on. Use a Mac you can DFU-restore; if you cannot,
-    press Ctrl-C now."
+    do not go on."
+  if ((SEP_WRITES_YES || M3MAX_KIT_YES)); then
+    say "--yes: going on"
+    return 0
+  fi
+  # Piped from curl, stdin is the script; ask on the terminal, if there is one.
+  { : </dev/tty; } 2>/dev/null ||
+    die "no terminal to confirm the SEP writes on. Nothing was installed. Run the command in a terminal, or add --yes (bash -s -- --yes) to agree on the command line."
+  printf 'Type yes to go on (anything else stops, with nothing installed): ' >/dev/tty
+  read -r answer </dev/tty || answer=""
+  [[ $answer == yes ]] || die "stopped: nothing was installed."
   return 0
 }
 
@@ -6593,6 +6608,10 @@ fingerprint.
 
      curl -fsSL https://github.com/omacom/linux-aurora/releases/latest/download/install-aurora-sep.sh | bash
 
+   The install asks for a "yes" to the SEP writes on the terminal. Where you
+   have no terminal, add --yes (| bash -s -- --yes), and only once the owner
+   has agreed to them in writing.
+
    State the tag you installed in your report. If you were given a specific
    older tag on purpose, say so and say why.
 
@@ -7549,7 +7568,7 @@ if text.count(begin) != text.count(end) or text.count(begin) > 1:
     raise SystemExit('malformed owned M3 cmdline block')
 text = re.sub(re.escape(begin) + r'\n.*?' + re.escape(end) + r'\n?', '', text, flags=re.S)
 if chain == 'grub':
-    setting = 'GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX} asahi.t8122_start=' + armed + '"'
+    setting = 'GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX} asahi.t8122_start=' + armed + ' aurora.t8122_start=' + armed + '"'
 else:
     # Limine reads literal assignments; it does not expand shell variables.
     values = {}
@@ -7588,9 +7607,9 @@ else:
         if not value: value = Path(sys.argv[5]).read_text().strip()
     if any(c in value for c in ('"', "'", '\n', '\r', '`', '${', '$(', '+=')) or not any(w.startswith('root=') for w in value.split()):
         raise SystemExit('Limine command line must contain literal root= arguments without quotes, shell expressions or += inside arguments; fix ' + str(path) + ' before retrying')
-    words = [w for w in value.split() if not re.match(r'asahi\.t8122[_-]start(?:=|$)', w)
+    words = [w for w in value.split() if not re.match(r'(?:asahi|aurora)\.t8122[_-]start(?:=|$)', w)
              and not w.startswith(('mesa_m3=', 'air_gpu.oneshot=', 'BOOT_IMAGE='))]
-    words += ['asahi.t8122_start=' + armed]
+    words += ['asahi.t8122_start=' + armed, 'aurora.t8122_start=' + armed]
     if armed == '0': words += ['mesa_m3=off']
     setting = 'KERNEL_CMDLINE[linux-aurora]="' + ' '.join(words) + '"'
 data = text.rstrip() + '\n\n' + begin + '\n' + setting + '\n' + end + '\n'
@@ -7710,9 +7729,11 @@ def locks(paths, timeout=30.0, compat=()):
 def cmdline(line, armed):
     if '"' in line or "'" in line or not any(w.startswith('root=') for w in line.split()):
         raise ValueError('boot command line must contain root= and have no quotes')
-    words = [w for w in line.split() if not re.match(r'asahi\.t8122[_-]start(?:=|$)', w)
+    words = [w for w in line.split() if not re.match(r'(?:asahi|aurora)\.t8122[_-]start(?:=|$)', w)
              and not w.startswith('mesa_m3=') and not w.startswith('air_gpu.oneshot=')]
-    return ' '.join(words + ['asahi.t8122_start=' + ('1' if armed else '0')] + ([] if armed else ['mesa_m3=off']))
+    # aurora.ko reads aurora.*, the older asahi.ko asahi.*; each module ignores the other's key.
+    value = '1' if armed else '0'
+    return ' '.join(words + ['asahi.t8122_start=' + value, 'aurora.t8122_start=' + value] + ([] if armed else ['mesa_m3=off']))
 
 def without_block(text):
     if text.count(BEGIN) != text.count(END) or text.count(BEGIN) > 1:
@@ -7969,9 +7990,9 @@ lines=text.splitlines(keepends=True)
 indices=[i for i,l in enumerate(lines) if re.match(r'\s*linux\s+\S*vmlinuz-aurora-sep-previous\s',l)]
 if len(indices)!=1: raise SystemExit('retained GRUB entry is missing its unique previous kernel line')
 i=indices[0]
-line=re.sub(r'(^| )asahi\.t8122[_-]start(?:=[^ ]*)?(?= |$)',r'\1',lines[i].rstrip())
+line=re.sub(r'(^| )(?:asahi|aurora)\.t8122[_-]start(?:=[^ ]*)?(?= |$)',r'\1',lines[i].rstrip())
 line=re.sub(r'(^| )mesa_m3=[^ ]*',r'\1',line)
-lines[i]=line+' asahi.t8122_start=0 mesa_m3=off\n'
+lines[i]=line+' asahi.t8122_start=0 aurora.t8122_start=0 mesa_m3=off\n'
 path.write_text(''.join(lines))
 M3_GRUB_OFF
 }
@@ -11150,9 +11171,19 @@ for a in "$@"; do
     --m3-profile=j615-25g83) M3_GPU_EXPLICIT_PROFILE=1; M3_GPU_PROFILE=j613-25g83; M3_GPU_PERSISTENT=1; M3_TRY=1; M3_25_J615=1 ;;
     --no-m3-mesa) M3_PRO_MESA=0 ;;
     --desktop-fixes) DESKTOP_FIXES=1 ;;
+    --yes) SEP_WRITES_YES=1 ;;
     *) args+=("$a") ;;
   esac
 done
+# --yes anywhere on the line: with --reset-touchid or --m3max-kit it is that
+# command's own, and with an install it agrees to the SEP writes.
+if ((SEP_WRITES_YES)); then
+  case ${args[0]:-} in
+    --reset-touchid | --m3max-kit) args+=(--yes); SEP_WRITES_YES=0 ;;
+    "") ;;
+    *) die "--yes goes with an install, --reset-touchid or --m3max-kit; not with ${args[0]}" ;;
+  esac
+fi
 set -- "${args[@]}"
 if ((ESP_ARCHIVE_HISTORY)) && [[ -n ${1:-} ]]; then
   die "--archive-esp-history goes with an install; use --esp-history for a read-only inventory"
@@ -11195,5 +11226,5 @@ case ${1:-} in
   --m3max-kit-stop) m3max_kit_from_release --stop ;;
   --m3max-kit-restore) m3max_kit_from_release --restore ;;
   --agent-prompt) release_source >&2; prompt_notice; agent_prompt ;;
-  *) die "unknown option $1 (--uninstall, --reset-touchid, --agent-prompt, --m3-report, --m3-power-survey, --neo-gpu, --m3-handoff, --m3-gpu, --m3-gpu-check, --m3-gpu-experiment, --m3-gpu-persistent, --m3-profile=j613-25g83, --m3-profile=j615-25g83, --no-m3-mesa, --archive-esp-history, --esp-history, --desktop-fixes, --m3max-kit or --m3max-kit-status, -stop, -restore)" ;;
+  *) die "unknown option $1 (--uninstall, --reset-touchid, --agent-prompt, --m3-report, --m3-power-survey, --neo-gpu, --m3-handoff, --m3-gpu, --m3-gpu-check, --m3-gpu-experiment, --m3-gpu-persistent, --m3-profile=j613-25g83, --m3-profile=j615-25g83, --no-m3-mesa, --archive-esp-history, --esp-history, --desktop-fixes, --yes, --m3max-kit or --m3max-kit-status, -stop, -restore)" ;;
 esac

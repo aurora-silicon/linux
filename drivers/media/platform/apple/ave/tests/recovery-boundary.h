@@ -84,6 +84,14 @@ struct ave_dev {
 	struct ave_recovery_history recovery;
 	unsigned int recovery_count;
 	bool inject_wedge, data_dirty;
+	bool boot_unanswered, module_pinned, fw_ever_ran;
+	struct ave_buf ipc, boot_cfg, config_shared, heap, log;
+	u8 fw_log_level, want[AVE_OP_COUNT];
+	u32 unacked, scalar_next;
+	int reply_err;
+	unsigned int n_darts;
+	void *dart_regs[2];
+	u32 dart_sid[2], dart_sid_mask[2];
 	void *wq, *m2m_dev, *coproc, *mbox;
 	const struct ave_variant *variant;
 	const struct ave_fw_layout *layout;
@@ -378,4 +386,62 @@ static int ave_fw_crc(const struct ave_fw_segment *segment, u32 *crc, void *copy
 static void ave_fw_release_boot(struct ave_dev *ave)
 {
  assert(!"6070 boot teardown reached a 9003 recovery fixture");
+}
+
+/* ave_fw_boot(): preallocated buffers; nothing past the start may run. */
+typedef u32 __le32;
+#define cpu_to_le32(x) (x)
+#define lower_32_bits(x) ((u32)(x))
+#define upper_32_bits(x) ((u32)((u64)(x) >> 32))
+#define dma_wmb() ((void)0)
+#define dma_rmb() ((void)0)
+#define THIS_MODULE NULL
+#ifndef SZ_64K
+#define SZ_64K 0x10000
+#endif
+#include <stdarg.h>
+static inline int scnprintf(char *buf, size_t size, const char *fmt, ...)
+{
+	va_list ap;
+	int n;
+
+	if (!size)
+		return 0;
+	va_start(ap, fmt);
+	n = vsnprintf(buf, size, fmt, ap);
+	va_end(ap);
+	if (n < 0)
+		return 0;
+	return (size_t)n >= size ? (int)(size - 1) : n;
+}
+
+static bool try_module_get(void *module)
+{
+	abort();
+}
+
+static int ave_alloc(struct ave_dev *ave, struct ave_buf *buf, size_t size,
+		     unsigned long attrs)
+{
+	return buf->cpu && buf->alloc >= size ? 0 : -ENOMEM;
+}
+
+static int ave_fw_map_extra0(struct ave_dev *ave)
+{
+	return 0;
+}
+
+static int ave_fw_check_mapping(struct ave_dev *ave, const struct ave_fw_segment *seg)
+{
+	return 0;
+}
+
+static int ave_ipc_negotiate(struct ave_dev *ave, u32 hello[4])
+{
+	abort();
+}
+
+static int ave_cmd_config(struct ave_dev *ave)
+{
+	abort();
 }

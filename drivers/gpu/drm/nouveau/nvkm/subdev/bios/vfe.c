@@ -371,6 +371,22 @@ nvbios_clk_prog_gpc_vfe(struct nvkm_bios *bios, u8 *vfe_idx, u16 *fmax_mhz)
 	return 0;
 }
 
+static bool
+nvbios_vfe_clamp_var(u32 rmin, u32 rmax, u32 *val)
+{
+	if (!nvbios_f32_is_finite(*val) ||
+	    !nvbios_f32_is_finite(rmin) ||
+	    !nvbios_f32_is_finite(rmax) ||
+	    nvbios_f32_cmp(rmin, rmax) > 0)
+		return false;
+
+	if (nvbios_f32_cmp(*val, rmin) < 0)
+		*val = rmin;
+	if (nvbios_f32_cmp(*val, rmax) > 0)
+		*val = rmax;
+	return true;
+}
+
 static int
 nvbios_vfe_eval_idx(struct nvkm_bios *bios, u8 vfe_idx, u32 uv, s32 temp_c,
 		    u32 *out_f32)
@@ -409,27 +425,34 @@ nvbios_vfe_eval_idx(struct nvkm_bios *bios, u8 vfe_idx, u32 uv, s32 temp_c,
 	/*
 	 * Populate single variables first; use conservative worst-bin
 	 * out_range_min for fused silicon speedo so we never exceed
-	 * the card's guaranteed safe V/F curve.
+	 * the card's guaranteed safe V/F curve. Clamp each variable to
+	 * its VBIOS [out_range_min, out_range_max] so out-of-range
+	 * inputs (such as NAFLL LUT voltages above the VFE rail max)
+	 * stay on the calibrated domain instead of extrapolating.
 	 */
 	for (i = 0; i < vcnt; i++) {
 		u32 v = vbase + (u32)i * vsz;
 		u8 typ = nvbios_rd08(bios, v + 0x00);
 		u32 rmin = nvbios_rd32(bios, v + 0x01);
+		u32 rmax = nvbios_rd32(bios, v + 0x05);
 
 		switch (typ) {
 		case NVBIOS_VFE_VAR_VOLT:
 			vars[i] = nvbios_f32_from_s64(uv);
-			var_valid[i] = true;
+			var_valid[i] = nvbios_vfe_clamp_var(rmin, rmax,
+							    &vars[i]);
 			break;
 		case NVBIOS_VFE_VAR_TEMP:
 			vars[i] = nvbios_f32_from_s64(temp_c);
-			var_valid[i] = true;
+			var_valid[i] = nvbios_vfe_clamp_var(rmin, rmax,
+							    &vars[i]);
 			break;
 		case NVBIOS_VFE_VAR_FUSE:
 			/* Only use finite positive lower bound (e.g. speedo). */
 			if (!(rmin & BIT(31)) && ((rmin >> 23) & 0xff) < 0xfe) {
 				vars[i] = rmin;
-				var_valid[i] = true;
+				var_valid[i] = nvbios_vfe_clamp_var(rmin, rmax,
+								    &vars[i]);
 			}
 			break;
 		default:
@@ -441,6 +464,8 @@ nvbios_vfe_eval_idx(struct nvkm_bios *bios, u8 vfe_idx, u32 uv, s32 temp_c,
 	for (i = 0; i < vcnt; i++) {
 		u32 v = vbase + (u32)i * vsz;
 		u8 typ = nvbios_rd08(bios, v + 0x00);
+		u32 rmin = nvbios_rd32(bios, v + 0x01);
+		u32 rmax = nvbios_rd32(bios, v + 0x05);
 		u32 p0 = nvbios_rd32(bios, v + 0x09);
 		u8 i0 = p0 & 0xff;
 		u8 i1 = (p0 >> 8) & 0xff;
@@ -455,7 +480,7 @@ nvbios_vfe_eval_idx(struct nvkm_bios *bios, u8 vfe_idx, u32 uv, s32 temp_c,
 			vars[i] = nvbios_f32_mul(vars[i0], vars[i1]);
 		else
 			vars[i] = nvbios_f32_add(vars[i0], vars[i1]);
-		var_valid[i] = nvbios_f32_is_finite(vars[i]);
+		var_valid[i] = nvbios_vfe_clamp_var(rmin, rmax, &vars[i]);
 	}
 
 	return nvbios_vfe_eval_equ(bios, ebase, esz, ecnt, vfe_idx,
@@ -489,6 +514,48 @@ nvbios_vfe_gpc_max_khz(struct nvkm_bios *bios, u32 uv, s32 temp_c,
 
 	*gpc2_khz = (u32)mhz2 * 1000U;
 	return 0;
+}
+
+/*
+ * Lowest temperature of the VFE temperature variable's valid input range:
+ * the coolest point at which the VBIOS V/F curve is defined.
+ */
+int
+nvbios_vfe_temp_min_c(struct nvkm_bios *bios, s32 *temp_c)
+{
+	struct bit_entry bit_P;
+	u32 vfe, vbase;
+	u8 ver, hsz, vsz, vcnt, i;
+
+	if (bit_entry(bios, 'P', &bit_P) || bit_P.version != 2 ||
+	    bit_P.length < 0x24)
+		return -ENOENT;
+
+	vfe = nvbios_rd32(bios, bit_P.offset + 0x20);
+	if (!vfe)
+		return -ENOENT;
+
+	ver  = nvbios_rd08(bios, vfe + 0x00);
+	hsz  = nvbios_rd08(bios, vfe + 0x01);
+	vsz  = nvbios_rd08(bios, vfe + 0x02);
+	vcnt = nvbios_rd08(bios, vfe + 0x03);
+	if (ver != 0x30 || vsz < 0x11)
+		return -EINVAL;
+
+	vbase = vfe + hsz;
+	for (i = 0; i < vcnt; i++) {
+		u32 v = vbase + (u32)i * vsz;
+		u32 rmin = nvbios_rd32(bios, v + 0x01);
+
+		if (nvbios_rd08(bios, v + 0x00) != NVBIOS_VFE_VAR_TEMP)
+			continue;
+		if (!nvbios_f32_is_finite(rmin))
+			return -ERANGE;
+		*temp_c = nvbios_f32_to_s32(rmin);
+		return 0;
+	}
+
+	return -ENOENT;
 }
 
 int

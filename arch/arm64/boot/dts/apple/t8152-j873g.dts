@@ -8,18 +8,15 @@
  */
 /dts-v1/;
 
-#include <dt-bindings/interrupt-controller/apple-aic.h>
-#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/spmi/spmi.h>
+
+#include "t8152-core.dtsi"
 
 / {
 	compatible = "apple,j873g", "apple,t8152", "apple,arm-platform";
 	model = "Apple Mac mini (M6)";
 	chassis-type = "desktop";
-
-	#address-cells = <2>;
-	#size-cells = <2>;
-	interrupt-parent = <&aic>;
 
 	/* Retain the RAM handoff and secondary CPU park contract. */
 	aurora,minimal-boot;
@@ -28,6 +25,8 @@
 		serial0 = &dockchannel;
 		/* aura's dt_set_sep(): sepfw reserved, boot-object manifests published */
 		sep = &sep;
+		/* aura's dt_setup_sio(): firmware segments + protocol-10 tables */
+		sio = &sio;
 	};
 
 	chosen {
@@ -51,213 +50,6 @@
 		smc-firmware@30de00000 {
 			reg = <3 0x0de00000 0 0x120000>;
 			no-map;
-		};
-	};
-
-	memory@10000000000 {
-		device_type = "memory";
-		reg = <0x100 0 0 0>; /* Filled by the loader. */
-	};
-
-	cpus {
-		#address-cells = <2>;
-		#size-cells = <0>;
-
-		/*
-		 * Three clusters: E (6 cores), P (2) and M (4); P and M share a
-		 * performance domain. capacity-dmips-mhz is single-thread work per
-		 * MHz relative to a P core, from integer, compression and sort
-		 * loops at each cluster's top P-state.
-		 */
-		cpu-map {
-			cluster0 {
-				core0 {
-					cpu = <&cpu0>;
-				};
-				core1 {
-					cpu = <&cpu1>;
-				};
-				core2 {
-					cpu = <&cpu2>;
-				};
-				core3 {
-					cpu = <&cpu3>;
-				};
-				core4 {
-					cpu = <&cpu4>;
-				};
-				core5 {
-					cpu = <&cpu5>;
-				};
-			};
-
-			cluster1 {
-				core0 {
-					cpu = <&cpu6>;
-				};
-				core1 {
-					cpu = <&cpu7>;
-				};
-			};
-
-			cluster2 {
-				core0 {
-					cpu = <&cpu8>;
-				};
-				core1 {
-					cpu = <&cpu9>;
-				};
-				core2 {
-					cpu = <&cpu10>;
-				};
-				core3 {
-					cpu = <&cpu11>;
-				};
-			};
-		};
-
-		cpu0: cpu@0 {
-			compatible = "apple,t8152-e";
-			device_type = "cpu";
-			reg = <0 0x0>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_e_opp>;
-			capacity-dmips-mhz = <800>;
-			performance-domains = <&m6_e_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu1: cpu@1 {
-			compatible = "apple,t8152-e";
-			device_type = "cpu";
-			reg = <0 0x1>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_e_opp>;
-			capacity-dmips-mhz = <800>;
-			performance-domains = <&m6_e_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu2: cpu@2 {
-			compatible = "apple,t8152-e";
-			device_type = "cpu";
-			reg = <0 0x2>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_e_opp>;
-			capacity-dmips-mhz = <800>;
-			performance-domains = <&m6_e_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu3: cpu@3 {
-			compatible = "apple,t8152-e";
-			device_type = "cpu";
-			reg = <0 0x3>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_e_opp>;
-			capacity-dmips-mhz = <800>;
-			performance-domains = <&m6_e_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu4: cpu@4 {
-			compatible = "apple,t8152-e";
-			device_type = "cpu";
-			reg = <0 0x4>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_e_opp>;
-			capacity-dmips-mhz = <800>;
-			performance-domains = <&m6_e_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu5: cpu@5 {
-			compatible = "apple,t8152-e";
-			device_type = "cpu";
-			reg = <0 0x5>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_e_opp>;
-			capacity-dmips-mhz = <800>;
-			performance-domains = <&m6_e_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu6: cpu@10100 {
-			compatible = "apple,t8152-p";
-			device_type = "cpu";
-			reg = <0 0x10100>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_pm_opp>;
-			capacity-dmips-mhz = <1024>;
-			performance-domains = <&m6_pm_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu7: cpu@10101 {
-			compatible = "apple,t8152-p";
-			device_type = "cpu";
-			reg = <0 0x10101>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_pm_opp>;
-			capacity-dmips-mhz = <1024>;
-			performance-domains = <&m6_pm_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu8: cpu@40102 {
-			compatible = "apple,t8152-m";
-			device_type = "cpu";
-			reg = <0 0x40102>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_pm_opp>;
-			capacity-dmips-mhz = <819>;
-			performance-domains = <&m6_pm_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu9: cpu@40103 {
-			compatible = "apple,t8152-m";
-			device_type = "cpu";
-			reg = <0 0x40103>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_pm_opp>;
-			capacity-dmips-mhz = <819>;
-			performance-domains = <&m6_pm_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu10: cpu@40104 {
-			compatible = "apple,t8152-m";
-			device_type = "cpu";
-			reg = <0 0x40104>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_pm_opp>;
-			capacity-dmips-mhz = <819>;
-			performance-domains = <&m6_pm_cpufreq>;
-			#cooling-cells = <2>;
-		};
-
-		cpu11: cpu@40105 {
-			compatible = "apple,t8152-m";
-			device_type = "cpu";
-			reg = <0 0x40105>;
-			enable-method = "spin-table";
-			cpu-release-addr = <0 0>; /* Filled by the loader. */
-			operating-points-v2 = <&m6_pm_opp>;
-			capacity-dmips-mhz = <819>;
-			performance-domains = <&m6_pm_cpufreq>;
-			#cooling-cells = <2>;
 		};
 	};
 
@@ -378,48 +170,20 @@
 		};
 	};
 
-	/* The 24 MHz timebase (ADT timebase-frequency), as on T8103. */
-	clkref: clock-ref {
-		compatible = "fixed-clock";
-		#clock-cells = <0>;
-		clock-frequency = <24000000>;
-		clock-output-names = "clkref";
-	};
-
-	timer {
-		compatible = "arm,armv8-timer";
-		interrupts = <AIC_FIQ AIC_TMR_GUEST_PHYS IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_FIQ AIC_TMR_GUEST_VIRT IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_FIQ AIC_TMR_HV_PHYS IRQ_TYPE_LEVEL_HIGH>,
-			     <AIC_FIQ AIC_TMR_HV_VIRT IRQ_TYPE_LEVEL_HIGH>;
-		interrupt-names = "phys", "virt", "hyp-phys", "hyp-virt";
-	};
-
 	soc {
-		compatible = "simple-bus";
-		#address-cells = <2>;
-		#size-cells = <2>;
-		ranges;
-		nonposted-mmio;
-
-		aic: interrupt-controller@301000000 {
-			compatible = "apple,t8152-aic3", "apple,t8122-aic3";
-			interrupt-controller;
-			#interrupt-cells = <3>;
-			reg = <3 0x01000000 0 0x1cc000>,
-			      <3 0x01040000 0 0x4000>;
-			reg-names = "core", "event";
-		};
-
 		m6_e_cpufreq: performance-controller@210e20000 {
 			compatible = "apple,t8152-cluster-cpufreq";
 			reg = <2 0x10e20000 0 0x1000>;
 			#performance-domain-cells = <0>;
+			/* ADT fast-die-ctrl-ce-map lane 0: EACC. */
+			apple,fast-die-effort = <&pmp_report 0>;
 		};
 		m6_pm_cpufreq: performance-controller@211e20000 {
 			compatible = "apple,t8152-cluster-cpufreq";
 			reg = <2 0x11e20000 0 0x1000>;
 			#performance-domain-cells = <0>;
+			/* ADT fast-die-ctrl-ce-map lane 1: PACC_ANE. */
+			apple,fast-die-effort = <&pmp_report 1>;
 		};
 
 		/*
@@ -527,6 +291,18 @@
 				nvmem-cell-names = "rtc_offset";
 			};
 
+			/*
+			 * pcIO outputs:
+			 *  0: Stockholm NFC VEN enable (ADT stockholm
+			 *     function-enable pKW8('pcIO', 0x800000, 0x160000))
+			 */
+			smc_pcio: gpio {
+				compatible = "apple,smc-pcio-gpio";
+				gpio-controller;
+				#gpio-cells = <2>;
+				apple,output-commands = /bits/ 64 <0x0016000000800000>;
+			};
+
 			m6_smc_hwmon: hwmon {
 				compatible = "apple,smc-hwmon";
 				#thermal-sensor-cells = <1>;
@@ -538,7 +314,7 @@
 				 * from userspace and returns the fan to firmware control
 				 * when the request is dropped.
 				 */
-				fan-F0Ac {
+				fan-f0ac {
 					apple,key-id = "F0Ac";
 					apple,fan-minimum = "F0Mn";
 					apple,fan-maximum = "F0Mx";
@@ -691,6 +467,12 @@
  */
 #include "t8152-j873-nvme.dtsi"
 #include "t8152-j873-usb.dtsi"
+
+/* ATC2 is hardwired to the front hub on the Mac mini. */
+&atc2_phy {
+	apple,fixed-usb3;
+};
+
 #include "t8152-j873-ethernet.dtsi"
 #include "t8152-j873-audio.dtsi"
 #include "t8152-j873-dcp.dtsi"
@@ -702,6 +484,7 @@
 #include "t8152-j873-ane.dtsi"
 #include "t8152-j873-sep.dtsi"
 #include "t8152-j873-thermal.dtsi"
+#include "t8152-j873-hwmon-rails.dtsi"
 #include "t8152-j873-usb4.dtsi"
 #include "t8152-j873-sleep.dtsi"
 
@@ -717,4 +500,135 @@
 	apple,power-key-id = "PHPC";
 	/* Tell the SMC when the low-power platform profile is on. */
 	apple,low-power-smc-notice;
+	/*
+	 * T8152 GPU busy-share memory-state ladder on J873g: DCS 1, 2, 5, 7
+	 * and fabric 0, 0, 1, 4 at 160, 500 and 800 permille. The top column
+	 * matches apple_clpc_hw_t8152's DCS 7 / fabric 4 GPU floor so
+	 * saturated GPU workloads keep full memory bandwidth while light
+	 * compositing drops to DCS 1 / fabric 0.
+	 */
+	apple,gpu-busy-memory-states = <1 2 5 7>, <0 0 1 4>;
+	apple,gpu-busy-permille = <160 500 800>;
+};
+
+&pmp_report {
+	status = "okay";
+
+	/*
+	 * AVE is soc-device record 19 (0x13), DVFS ordinal 9 -> SOC-DEV-DVFS
+	 * entry 0x40 (0x37 + 9). Its performance request votes the SOC rail
+	 * through the PMP's static PMC voter agent while encoding.
+	 */
+	pmp_report_ave: report@13 {
+		compatible = "apple,t8152-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x13>;
+		label = "pmp-ave";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_ave>;
+		apple,dvfs = <0x40 2>;
+	};
+
+	/*
+	 * AVD is soc-device record 20 (0x14), DVFS ordinal 10 -> SOC-DEV-DVFS
+	 * entry 0x41 (0x37 + 10). Its performance request votes the SOC rail
+	 * through the PMP's static PMC voter agent during demanding decode.
+	 */
+	pmp_report_avd: report@14 {
+		compatible = "apple,t8152-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x14>;
+		label = "pmp-avd";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_avd>;
+		apple,dvfs = <0x41 2>;
+	};
+
+	/*
+	 * MSR (scaler0) is soc-device record 21 (0x15), DVFS ordinal 11 ->
+	 * SOC-DEV-DVFS entry 0x42 (0x37 + 11). Its performance request votes
+	 * the SOC rail through the PMP's static PMC voter agent while scaling.
+	 */
+	pmp_report_msr: report@15 {
+		compatible = "apple,t8152-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x15>;
+		label = "pmp-msr";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_msr>;
+		apple,dvfs = <0x42 2>;
+	};
+
+	/*
+	 * Both JPEG engines share soc-device record 22 (0x16), DVFS ordinal 12
+	 * -> SOC-DEV-DVFS entry 0x43 (0x37 + 12).
+	 */
+	pmp_report_jpg: report@16 {
+		compatible = "apple,t8152-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x16>;
+		label = "pmp-jpg";
+		#power-domain-cells = <0>;
+		apple,dvfs = <0x43 2>;
+	};
+
+	/*
+	 * ProRes (SCODEC) is soc-device record 23 (0x17), DVFS ordinal 13 ->
+	 * SOC-DEV-DVFS entry 0x44 (0x37 + 13).
+	 */
+	pmp_report_prores: report@17 {
+		compatible = "apple,t8152-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x17>;
+		label = "pmp-prores";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_scodec>;
+		apple,dvfs = <0x44 2>;
+	};
+};
+
+&ave {
+	power-domains = <&ps_ave>, <&pmp_report_ave>;
+	power-domain-names = "core", "perf";
+};
+
+&avd {
+	power-domains = <&ps_avd>, <&pmp_report_avd>;
+	power-domain-names = "core", "perf";
+};
+
+&scaler0 {
+	power-domains = <&ps_msr>, <&ps_msr_ase_core>, <&pmp_report_msr>;
+	power-domain-names = "msr", "ase", "perf";
+};
+
+&jpeg0 {
+	power-domains = <&ps_jpg0>, <&pmp_report_jpg>;
+	power-domain-names = "core", "perf";
+};
+
+&jpeg1 {
+	power-domains = <&ps_jpg1>, <&pmp_report_jpg>;
+	power-domain-names = "core", "perf";
+};
+
+&apr {
+	power-domains = <&ps_scodec>, <&pmp_report_prores>;
+	power-domain-names = "core", "perf";
+};
+
+/* Stockholm NFC: VEN enable line via SMC pcIO (aop_spmi0 enabled SoC-wide). */
+&stockholm {
+	enable-gpios = <&smc_pcio 0 GPIO_ACTIVE_HIGH>;
+};
+
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table entries: "IFtb" (ver=1, start=0x62,
+ * slots=4) and "2PCR" (ver=1, start=0xbe, slots=1). Only the fourth (peek)
+ * aperture is read.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x62 4>;
+	apple,power-budget-record = <0x32504352 1 0xbe 1>;
+	status = "okay";
 };

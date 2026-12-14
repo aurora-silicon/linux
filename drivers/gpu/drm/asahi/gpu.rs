@@ -674,6 +674,11 @@ pub(crate) trait Gpu: Send + Sync {
     fn tracked_submission(&self) -> bool {
         false
     }
+    /// Whether VM_BIND accepts DRM_ASAHI_BIND_SPARSE_TILE. A GPU that returns true must also
+    /// report DRM_ASAHI_FEATURE_SPARSE_TILES.
+    fn sparse_tiles(&self) -> bool {
+        false
+    }
     /// Whether SOFT_FAULTS may be advertised when `fault_control` selects soft faults.
     fn soft_faults(&self) -> bool {
         true
@@ -866,6 +871,9 @@ impl rtkit::Buffer for RtkitObject {
 impl rtkit::Operations for GpuManager::ver {
     type Data = Arc<GpuManager::ver>;
     type Buffer = RtkitObject;
+
+    // IOVA_KERN_RTKIT_RANGE is in the upper half of the UAT address space.
+    const SIGNED_IOVA: bool = true;
 
     fn recv_message(data: <Self::Data as ForeignOwnable>::Borrowed<'_>, ep: u8, msg: u64) {
         let dev = &data.dev;
