@@ -422,6 +422,7 @@ struct apple_dcp {
 	     external_link_ready, external_error, placeholder_retried, main_display, rtkit_adopted,
 	     ext_idle_paused;
 	bool desktop_external, ext272_pipe_off;
+	bool typec_modeset_failed, typec_failed_relink, link_recovery_unplug;
 	struct dcp_ext272 *ext272;
 	struct apple_dcp_typec_route *active_typec_route;
 	int fixed_connector_type;
