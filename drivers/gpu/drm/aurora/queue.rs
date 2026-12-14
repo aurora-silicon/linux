@@ -2561,6 +2561,8 @@ pub(crate) struct SksmComputeGraph {
     grown_pool: Option<GrownPool>,
     fl_slot: u32,
     fl_gen: u64,
+    /// A compute kick ran since the pool in use was installed, so firmware has seen its free list.
+    pool_used: bool,
     item_prod: u32,
     desc_slots: usize,
     rec_item_end: [Option<u32>; SKSM_COMP_REC_SLOTS],
@@ -4021,6 +4023,7 @@ impl SksmComputeGraph {
             grown_pool: None,
             fl_slot,
             fl_gen: 1,
+            pool_used: false,
             item_prod: 0,
             desc_slots,
             rec_item_end: [None; SKSM_COMP_REC_SLOTS],
@@ -4178,15 +4181,23 @@ impl SksmComputeGraph {
         let obj = GrownObj::new_pool(ddev, &self.fw, vm, bytes as u64)?;
         let gva = obj.gva;
         let pool = SksmPoolLayout::m5_with_blocks(board, false, gva, geometry.blocks);
+        let mut released = false;
         let installed = pool.seed_tables(obj.mem()).and_then(|()| {
-            if self.submitted > 0 && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
-                return Err(EIO);
+            if self.pool_used {
+                if !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
+                    return Err(EIO);
+                }
+                released = true;
             }
             Ok(())
         });
         if let Err(e) = installed {
             vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
             return Err(e);
+        }
+        if released {
+            self.fl_gen = next_freelist_gen(self.fl_gen);
+            self.pool_used = false;
         }
         pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         self.fw.sync_and_tlbi_fw();
@@ -4230,15 +4241,24 @@ impl SksmComputeGraph {
         let bytes = SksmPoolLayout::g17p_with_blocks(false, 0, blocks).total as u64;
         let obj = GrownObj::new_g17p_pool(ddev, &self.fw, vm, bytes)?;
         let pool = SksmPoolLayout::g17p_with_blocks(false, obj.gva, blocks);
+        let mut released = false;
         let installed = pool.seed_tables(obj.mem()).and_then(|()| {
-            if self.submitted > 0 && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
-                return Err(EIO);
+            if self.pool_used {
+                if !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
+                    return Err(EIO);
+                }
+                released = true;
             }
             Ok(())
         });
         if let Err(e) = installed {
             vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
             return Err(e);
+        }
+        if released {
+            self.fl_gen = next_freelist_gen(self.fl_gen);
+            self.needs_reconfig = true;
+            self.pool_used = false;
         }
         pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         self.fw.sync_and_tlbi_fw();
@@ -4269,7 +4289,8 @@ impl SksmComputeGraph {
     /// `fl_gen`, forget the records' item ends, configure the queue again, and give an M5 graph
     /// its default pool back.
     fn reset_for_pool(&mut self) {
-        self.fl_gen = self.fl_gen.wrapping_add(1).max(1);
+        self.fl_gen = next_freelist_gen(self.fl_gen);
+        self.pool_used = false;
         self.rec_item_end = [None; SKSM_COMP_REC_SLOTS];
         self.desc_item_end = [None; SKSM_COMP_DESC_SLOTS];
         self.needs_reconfig = true;
@@ -4301,7 +4322,7 @@ impl SksmComputeGraph {
             }
             QuarantineExit::Keep => fw.quarantine_sksm_comp_graph(g),
             QuarantineExit::Recycle => {
-                if g.submitted > 0 && !g.ctx.release_freelist(g.fl_gen, g.fl_slot) {
+                if g.pool_used && !g.ctx.release_freelist(g.fl_gen, g.fl_slot) {
                     g.held_until_stop = true;
                     fw.quarantine_sksm_comp_graph(g);
                     return;
@@ -4868,15 +4889,23 @@ impl SksmRenderGraph {
         let bytes = SksmPoolLayout::g17p_with_blocks(true, 0, blocks).total as u64;
         let obj = GrownObj::new_g17p_pool(ddev, &self.fw, vm, bytes)?;
         let pool = SksmPoolLayout::g17p_with_blocks(true, obj.gva, blocks);
+        let mut released = false;
         let installed = pool.seed_tables(obj.mem()).and_then(|()| {
-            if self.plan_pool_used && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
-                return Err(EIO);
+            if self.plan_pool_used {
+                if !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
+                    return Err(EIO);
+                }
+                released = true;
             }
             Ok(())
         });
         if let Err(e) = installed {
             vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
             return Err(e);
+        }
+        if released {
+            self.fl_gen = next_freelist_gen(self.fl_gen);
+            self.needs_reconfig = true;
         }
         pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         self.fw.sync_and_tlbi_fw();
@@ -4933,12 +4962,16 @@ impl SksmRenderGraph {
         let obj = GrownObj::new_render_pool(ddev, &self.fw, vm, bytes)?;
         let pool =
             SksmPoolLayout::m5_with_blocks(crate::chip::m5_board(), true, obj.gva, geometry.blocks);
+        let mut released = false;
         let installed = if pool.total as u64 != bytes {
             Err(EINVAL)
         } else {
             pool.seed_tables(obj.mem()).and_then(|()| {
-                if self.plan_pool_used && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
-                    return Err(EIO);
+                if self.plan_pool_used {
+                    if !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
+                        return Err(EIO);
+                    }
+                    released = true;
                 }
                 Ok(())
             })
@@ -4946,6 +4979,10 @@ impl SksmRenderGraph {
         if let Err(e) = installed {
             vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
             return Err(e);
+        }
+        if released {
+            self.fl_gen = next_freelist_gen(self.fl_gen);
+            self.needs_reconfig = true;
         }
         if self.plan_pool.is_some() {
             pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
@@ -6183,7 +6220,7 @@ impl SksmRenderGraph {
             self.pb_graph.clean_range(control_off, 0x80);
         }
         self.pb_token = fw.next_pb_token();
-        self.fl_gen = self.fl_gen.wrapping_add(1).max(1);
+        self.fl_gen = next_freelist_gen(self.fl_gen);
         self.ta_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
         self.fs_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
         self.needs_reconfig = true;
@@ -6205,7 +6242,10 @@ impl SksmRenderGraph {
             }
             QuarantineExit::Keep => fw.quarantine_sksm_render_graph(slot_id, g),
             QuarantineExit::Recycle => {
-                if g.queues_published() && !g.ctx.release_freelist(g.fl_gen, g.fl_slot) {
+                if g.queues_published()
+                    && g.plan_pool_used
+                    && !g.ctx.release_freelist(g.fl_gen, g.fl_slot)
+                {
                     g.held_until_stop = true;
                     fw.quarantine_sksm_render_graph(slot_id, g);
                     return;
@@ -7463,6 +7503,17 @@ pub(crate) const fn failed_open_owner(
 /// between a kill's publication and its acknowledgement does not count, `restarted_since`,
 /// g17/context.rs:1466-1481). One with no kill goes once its work drained (`drained`), or once a
 /// recovery ran since its quarantine (`restarted`).
+/// Next non-zero free-list generation after firmware consumed `FreeListRelease`, matching stock
+/// `begin_growth` (g17/queue/compute.rs:2950) and `reset_for_pool`.
+pub(crate) const fn next_freelist_gen(gen: u64) -> u64 {
+    let next = gen.wrapping_add(1);
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
 pub(crate) fn quarantine_settled(
     killed: bool,
     kill_acked: bool,
@@ -10636,6 +10687,7 @@ impl Queue {
                              * it (stock `parent_dependency`, `g17/fw/m5/compute.rs:54-60`). */
                             let parent_pipelined = parent_ts == 0 || parent_retired;
                             sc.submitted = sc.submitted.wrapping_add(1);
+                            sc.pool_used = true;
                             let wn_off = 0x4000 + wn_idx * 0x100;
                             let work_node_va = sc.ctx.va() + wn_off as u64;
 
@@ -14110,7 +14162,7 @@ impl Queue {
                 /* Firmware's scheduling state of the queue's context goes once all its graphs
                  * are released (`release_context`). */
                 sc.ctx.note_published();
-                let fl_ok = sc.ctx.release_freelist(sc.fl_gen, sc.fl_slot);
+                let fl_ok = !sc.pool_used || sc.ctx.release_freelist(sc.fl_gen, sc.fl_slot);
                 if fl_ok {
                     self.fw.finish_slot(qid);
                     sc.reset_for_pool();
@@ -14235,7 +14287,7 @@ impl Queue {
             if sr.queues_published() {
                 /* As for compute: the context's scheduling state goes with the queue. */
                 sr.ctx.note_published();
-                let fl_ok = sr.ctx.release_freelist(sr.fl_gen, sr.fl_slot);
+                let fl_ok = !sr.plan_pool_used || sr.ctx.release_freelist(sr.fl_gen, sr.fl_slot);
                 if fl_ok {
                     self.fw.finish_slot(sr.fs_qid);
                     sr.reset_for_pool(&self.fw);

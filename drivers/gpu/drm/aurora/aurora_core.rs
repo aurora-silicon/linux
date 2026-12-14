@@ -6051,6 +6051,15 @@ mod tests {
     /// wait in the quarantine for that kill's acknowledgement, which a recovery does not stand
     /// in for (`quarantine_settled`). A drained one whose compute did not fail goes back as before.
     #[test]
+    fn test_next_freelist_gen_wraps_nonzero() {
+        use queue::next_freelist_gen;
+        assert_eq!(next_freelist_gen(0), 1);
+        assert_eq!(next_freelist_gen(1), 2);
+        assert_eq!(next_freelist_gen(41), 42);
+        assert_eq!(next_freelist_gen(u64::MAX), 1);
+    }
+
+    #[test]
     fn test_failed_context_killed_once_before_pooling() {
         use queue::{graph_release, quarantine_settled, GraphRelease};
         let quarantine = |kill| GraphRelease::Quarantine { kill };
