@@ -4546,6 +4546,9 @@ pub(crate) struct SksmRenderGraph {
     /// The class the pair was registered at (G17P) or its host port configured for (M5); a
     /// class change registers it again (stock g17/queue/render.rs:391-392, 1686-1689).
     registered: Option<u8>,
+    /// Warm-restart sleep epoch for which `registered` was established; advancing
+    /// `Firmware::sleep_epoch` clears `registered` so the pair re-registers after deep sleep.
+    registered_sleep_epoch: u64,
     /// The cluster the parameter buffer state names (`set_cluster_affinity`).
     cluster_affinity: u32,
     aux_fb_dirty: [bool; SKSM_RENDER_SLOTS_MAX],
@@ -5943,6 +5946,7 @@ impl SksmRenderGraph {
                 owner_pid,
                 started: 0,
                 registered: None,
+                registered_sleep_epoch: fw.sleep_epoch(),
                 aux_fb_dirty: [true; SKSM_RENDER_SLOTS_MAX],
                 kill_cookie: 0,
                 quarantine_rgen: 0,
@@ -10061,6 +10065,11 @@ impl Queue {
                                 }
                             }
                             if !sr.is_m5 {
+                                let cur_sleep_epoch = self.fw.sleep_epoch();
+                                if sr.registered_sleep_epoch != cur_sleep_epoch {
+                                    sr.registered = None;
+                                    sr.registered_sleep_epoch = cur_sleep_epoch;
+                                }
                                 /* Waiting for firmware to power the cores (or to take back a
                                  * release that did not retire) is the backlog worker's: the KICK
                                  * keeps the render, and the rest of the KICK. */

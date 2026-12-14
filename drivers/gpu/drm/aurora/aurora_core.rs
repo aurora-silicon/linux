@@ -14921,7 +14921,7 @@ mod tests {
         let neo = ok!(chip::lookup_by_id(0x8140));
         let g15s = ok!(chip::lookup_by_id(0x6030));
         assert!(sleep::live_clients_supported(classic));
-        assert!(!sleep::live_clients_supported(neo));
+        assert!(sleep::live_clients_supported(neo));
         assert!(!sleep::live_clients_supported(g15s));
         for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
             assert!(!sleep::live_clients_supported(spec));
@@ -14990,12 +14990,33 @@ mod tests {
         assert_eq!(ctl.state(), StageAState::Running);
         assert!(ctl.allows_open());
 
-        /* 5. s2idle stays SkipNonFirmware; non-Stage-C (allow_auto_live=false) stays refused. */
+        /* 5. Dark wake preserves auto_live across Stopped -> KeepParked -> WarmRestart. */
+        assert!(ctl.begin_prepare_live(true, live, 5, true).is_ok());
+        assert!(ctl.is_auto_live());
         assert_eq!(
-            ctl.begin_prepare_live(false, live, 5, true),
+            ctl.on_complete(true, true, true, 6, true),
+            CompleteAction::DeferDarkWake
+        );
+        assert!(ctl.is_auto_live());
+        assert_eq!(
+            ctl.begin_prepare_live(true, live, 6, true),
+            Ok(PrepareAction::KeepParked)
+        );
+        assert!(ctl.is_auto_live());
+        assert!(matches!(
+            ctl.on_complete(false, false, true, 7, false),
+            CompleteAction::WarmRestart { .. }
+        ));
+        ctl.finish_restart(true);
+        assert!(!ctl.is_auto_live());
+        assert_eq!(ctl.state(), StageAState::Running);
+
+        /* 6. s2idle stays SkipNonFirmware; non-Stage-C (allow_auto_live=false) stays refused. */
+        assert_eq!(
+            ctl.begin_prepare_live(false, live, 7, true),
             Ok(PrepareAction::SkipNonFirmware)
         );
-        assert_eq!(ctl.begin_prepare_live(true, live, 5, false), Err(EBUSY));
+        assert_eq!(ctl.begin_prepare_live(true, live, 7, false), Err(EBUSY));
         assert_eq!(ctl.last_outcome(), "refused_unarmed");
     }
 }

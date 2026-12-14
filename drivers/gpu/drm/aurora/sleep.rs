@@ -29,10 +29,11 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
 }
 
 /// Whether automatic live-client deep sleep (Stage C) is supported on `spec`.
-/// Classic HAL200 preserves UAT page tables and per-VM queues in DRAM across warm
-/// RTKit restart, requiring only submission quiescence and post-wake pool invalidation.
+/// Both Classic HAL200 (G16G) and SKSM HAL200 (G17P) preserve UAT page tables and per-VM
+/// queues in DRAM across warm RTKit restart, requiring only submission quiescence and
+/// post-wake pool / render-pair registration invalidation.
 pub(crate) fn live_clients_supported(spec: &ChipSpec) -> bool {
-    spec.is_classic() && supported(spec)
+    supported(spec)
 }
 
 /// Missing mappings have size zero. Dual ASC CPU control lives in the mailbox providers.
@@ -217,6 +218,7 @@ pub(crate) enum StageAState {
     Stopped {
         generation: u64,
         pre_resume_count: u64,
+        auto_live: bool,
     },
     /// Physical wake verified; warm RTKit restart + ASC RUN handshake in flight.
     Restarting { generation: u64 },
@@ -310,6 +312,21 @@ impl StageAController {
     #[inline]
     pub(crate) const fn allows_open(&self) -> bool {
         matches!(self.state, StageAState::Running)
+    }
+
+    /// True while the current suspend cycle entered via automatic live-client Stage C.
+    #[inline]
+    pub(crate) const fn is_auto_live(&self) -> bool {
+        matches!(
+            self.state,
+            StageAState::Quiesced {
+                auto_live: true,
+                ..
+            } | StageAState::Stopped {
+                auto_live: true,
+                ..
+            }
+        )
     }
 
     /// True while firmware remains live past `suspend_noirq` and its genpd must be held on.
@@ -425,12 +442,17 @@ impl StageAController {
                 self.last_outcome = "quiesced";
                 Ok(PrepareAction::ArmCommitStop { generation })
             }
-            StageAState::Stopped { generation, .. } => {
+            StageAState::Stopped {
+                generation,
+                auto_live,
+                ..
+            } => {
                 if via_firmware {
                     // A previous dark wake cannot vouch for the next sleep.
                     self.state = StageAState::Stopped {
                         generation,
                         pre_resume_count: cur_resume_count,
+                        auto_live,
                     };
                     Ok(PrepareAction::KeepParked)
                 } else {
@@ -482,16 +504,17 @@ impl StageAController {
         post_resume_count: u64,
         dark_wake: bool,
     ) -> CompleteAction {
-        let (generation, pre_resume_count, already_stopped) = match self.state {
+        let (generation, pre_resume_count, already_stopped, auto_live) = match self.state {
             StageAState::Quiesced {
                 generation,
                 pre_resume_count,
-                ..
-            } => (generation, pre_resume_count, false),
+                auto_live,
+            } => (generation, pre_resume_count, false, auto_live),
             StageAState::Stopped {
                 generation,
                 pre_resume_count,
-            } => (generation, pre_resume_count, true),
+                auto_live,
+            } => (generation, pre_resume_count, true, auto_live),
             _ => return CompleteAction::Noop,
         };
 
@@ -520,6 +543,7 @@ impl StageAController {
             self.state = StageAState::Stopped {
                 generation,
                 pre_resume_count,
+                auto_live,
             };
             self.last_outcome = "dark_wake_parked";
             return CompleteAction::DeferDarkWake;
