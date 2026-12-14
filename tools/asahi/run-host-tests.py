@@ -65,7 +65,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-vcn-header-bounds', 'drop-rlc-csb-enomem'), out()),
     'nouveau-gp10x-counter-tests.py': [(out(), PASS)],
     'nouveau-gp10x-reclock-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('drop-fbvddq-match-guard', 'drop-gddr5-type04-req', 'drop-fbpa-fuse-mask', 'drop-qdr-mr8-bits', 'drop-nonqdr-stepdown-r200'), out()),
+        + mutations('--mutation', ('drop-fbvddq-match-guard', 'drop-gddr5-type04-req',
+                                   'drop-fbpa-fuse-mask', 'truncate-pll-opp',
+                                   'drop-qdr-mr8-bits', 'drop-nonqdr-stepdown-r200'), out()),
     'amdgpu-vm-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-subpage-offset', 'drop-spanned-contiguity',
                                    'drop-rom-nonposted'), out()),
