@@ -1694,6 +1694,7 @@ SUITES = [
     ('fwabi-gpu-gen-g17p-region-c', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'g17p-region-c'], KILL),
     ('fwabi-gpu-gen-g17p-policy-under', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'g17p-policy-under'], KILL),
     ('fwabi-gpu-gen-flip-g15-word', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'flip-g15-word'], KILL),
+    ('fwabi-gpu-gen-g15c-as-g15s', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'g15c-as-g15s'], KILL),
     ('fwabi-gpu-cluster', FWABI, ['python3', '-I', '-B', 'gpu-cluster-check-tests.py']),
     ('fwabi-gpu-cluster-src-offset', FWABI, ['python3', '-I', '-B', 'gpu-cluster-check-tests.py', '--mutation', 'src-offset'], KILL),
     ('fwabi-gpu-cluster-src-size', FWABI, ['python3', '-I', '-B', 'gpu-cluster-check-tests.py', '--mutation', 'src-size'], KILL),
