@@ -1645,6 +1645,21 @@ impl FwObj {
     }
 }
 
+/// The firmware leaf of a write-combined object (`Firmware::alloc_fw_obj_wc_nosync`): uncached,
+/// writable by the GPU too when `gpu_accessible`.
+pub(crate) const fn fw_obj_wc_pte(gpu_accessible: bool) -> u64 {
+    if gpu_accessible {
+        PTE_GPU_FW_SHARED_RW
+    } else {
+        PTE_FW_SHARED_RW
+    }
+}
+
+/// The firmware leaf of a write-combined object firmware reads through a cached mapping
+/// (`Firmware::alloc_fw_obj_wc_fw_cached_nosync`): `PTE_FW_SHARED_RW` with only its cache
+/// attribute changed, as stock's `set_fw_cached_prefix` changes it (mmu.rs:2058-2110).
+pub(crate) const FW_OBJ_WC_FW_CACHED_PTE: u64 = PTE_FW_CACHED_RW;
+
 /// Bounded firmware-cached object budgets (preventing unbounded retention on queue churn or
 /// repeated failed graph setups, matching stock `g17/object.rs` bounded cached pools):
 /// at most 64 WorkState contexts (3 MiB), 64 render queue objects (7 MiB),
@@ -7709,12 +7724,32 @@ impl Firmware {
         size: usize,
         gpu_accessible: bool,
     ) -> Result<FwObj> {
-        let pte = if gpu_accessible {
-            PTE_GPU_FW_SHARED_RW
-        } else {
-            PTE_FW_SHARED_RW
-        };
-        self.pool.alloc_raw_wc(size, pte, false)
+        self.pool
+            .alloc_raw_wc(size, fw_obj_wc_pte(gpu_accessible), false)
+    }
+
+    /// A WriteCombined firmware object that firmware reads through a cached mapping
+    /// (`PTE_FW_CACHED_RW`), without the table sync (`alloc_fw_obj_nosync`). Host stores go to
+    /// memory; firmware-cached lines are not coherent with dirty firmware writes, so it is only
+    /// for records the host alone writes and rewrites only once firmware consumed their last use,
+    /// as stock maps its M5 compute configuration records (`CpuMap::WriteCombined` with a
+    /// firmware-cached prefix, g17/queue/compute.rs:363-370, g17/object.rs:1336).
+    ///
+    /// Tagged with [`CachedFamily::Descriptor`] so dropping it while firmware is running retains
+    /// its TTB1 mapping and backing pages in `FwPool` until firmware stops, falling back to an
+    /// uncached mapping if the bounded cached budget is exhausted.
+    pub(crate) fn alloc_fw_obj_wc_fw_cached_nosync(&self, size: usize) -> Result<FwObj> {
+        let family = CachedFamily::Descriptor;
+        if !self.pool.try_reserve_cached(family, size) {
+            self.pool.inner.lock().stats.allocated(family, false);
+            return self.alloc_fw_obj_wc_nosync(size, false);
+        }
+        let obj = self
+            .pool
+            .alloc_raw_wc_with(size, family, false, |_| FW_OBJ_WC_FW_CACHED_PTE)
+            .inspect_err(|_| self.pool.unreserve_cached(family, size))?;
+        self.pool.inner.lock().stats.allocated(family, true);
+        Ok(obj)
     }
 
     /// Allocate a 48 KiB `SksmContext` object (page 0 scheduler, page 1 WorkNodes, page 2
