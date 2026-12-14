@@ -24,6 +24,7 @@ mod shim;
 mod target;
 mod template;
 mod uat;
+mod v27_2_hw;
 mod vm;
 
 kernel::module_platform_driver! {
@@ -15246,5 +15247,106 @@ mod tests {
         assert_eq!(l1_entries, 8);
         assert_eq!(pa_mask, 0x0000_00ff_ffff_c000);
         assert_eq!(va_mask, 7u64 << 36);
+    }
+
+    #[test]
+    fn test_g13_g14_v27_2_hw_tables_and_regmap() {
+        use v27_2_hw::{
+            lookup_v27_2_hw, populate_v27_2_regmap, V27_2_HW_CONFIGS, V27_2_MMIO_VA_BASE,
+            V27_2_REGMAP_OFFSET, V27_2_REGMAP_SLOTS, V27_2_SGX_SRAM_PTR_OFFSET,
+        };
+
+        /* All six G13/G14 SoCs are present with 39-bit IAS and 40/42-bit OAS geometry. */
+        assert_eq!(V27_2_HW_CONFIGS.len(), 6);
+        for (id, gen, var, oas) in [
+            (0x8103u32, 13u32, b'G' as u32, 40u32),
+            (0x6000, 13, b'S' as u32, 42),
+            (0x6001, 13, b'C' as u32, 42),
+            (0x8112, 14, b'G' as u32, 40),
+            (0x6020, 14, b'S' as u32, 42),
+            (0x6021, 14, b'C' as u32, 42),
+        ] {
+            let cfg = ok!(lookup_v27_2_hw(id));
+            assert_eq!((cfg.gpu_gen, cfg.gpu_variant), (gen, var));
+            assert_eq!((cfg.uat_ias_bits, cfg.uat_oas_bits), (39, oas));
+            assert!(!cfg.registers.is_empty());
+            for r in cfg.registers {
+                assert!(r.slot < V27_2_REGMAP_SLOTS);
+                assert!(r.size > 0);
+            }
+        }
+        assert!(lookup_v27_2_hw(0x8132).is_none());
+
+        /* Writable bitmasks: slot 1 is RO everywhere; slot 9 is RW on T8112/T600x/T602x
+         * and RO on T8103; slots 11 & 18 are RW only on T602x. */
+        let t8103 = ok!(lookup_v27_2_hw(0x8103));
+        let t8112 = ok!(lookup_v27_2_hw(0x8112));
+        let t6020 = ok!(lookup_v27_2_hw(0x6020));
+        assert_eq!(t8103.writable & (1u64 << 1), 0);
+        assert_eq!(t8103.writable & (1u64 << 9), 0);
+        assert_ne!(t8112.writable & (1u64 << 9), 0);
+        assert_eq!(t8112.writable & (1u64 << 11), 0);
+        assert_ne!(t6020.writable & (1u64 << 11), 0);
+        assert_ne!(t6020.writable & (1u64 << 18), 0);
+
+        /* Populate T8112 (M2) 60-slot regmap without live UAT and verify wire encoding. */
+        let entry_sz = core::mem::size_of::<abi::FwRegmapEntry>();
+        assert_eq!(entry_sz, 0x28);
+        let mut hw: KVec<u8> = ok!(KVec::with_capacity(0x1000, GFP_KERNEL));
+        ok!(hw.resize(0x1000, 0, GFP_KERNEL));
+        let sgx_pa = 0x2_0400_0000u64;
+        let next_va = ok!(populate_v27_2_regmap(
+            t8112,
+            sgx_pa,
+            0x0200_0000,
+            None,
+            &mut hw
+        ));
+        assert!(next_va > V27_2_MMIO_VA_BASE);
+
+        let read_u64 = |buf: &[u8], off: usize| -> u64 {
+            u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+        };
+        let read_u32 = |buf: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+        };
+
+        /* Slot 0 has install: None on T8112 -> unmapped (va == 0), mode == 2 (writable). */
+        let s0 = V27_2_REGMAP_OFFSET;
+        assert_eq!(read_u64(&hw, s0), 0);
+        assert_eq!(read_u64(&hw, s0 + 0x08), 0);
+        assert_eq!(read_u32(&hw, s0 + 0x20), 2);
+
+        /* Slot 1 (Physical 0x23b2c0000, 0x1000, RO) gets the first sequential MMIO VA. */
+        let s1 = V27_2_REGMAP_OFFSET + entry_sz;
+        assert_eq!(read_u64(&hw, s1), 0x2_3b2c_0000);
+        assert_eq!(read_u64(&hw, s1 + 0x08), V27_2_MMIO_VA_BASE);
+        assert_eq!(read_u32(&hw, s1 + 0x10), 0x1000);
+        assert_eq!(read_u32(&hw, s1 + 0x20), 0);
+
+        /* Slot 9 (fixed offset 0x10_0000, RW) lands at V27_2_MMIO_VA_BASE + 0x10_0000. */
+        let s9 = V27_2_REGMAP_OFFSET + 9 * entry_sz;
+        assert_eq!(read_u64(&hw, s9), 0x2_3b3d_0000);
+        assert_eq!(read_u64(&hw, s9 + 0x08), V27_2_MMIO_VA_BASE + 0x10_0000);
+        assert_eq!(read_u32(&hw, s9 + 0x20), 2);
+
+        /* Slot 31 (Sgx + 0xd04000, relative 0xd04000) resolves against sgx_pa. */
+        let s31 = V27_2_REGMAP_OFFSET + 31 * entry_sz;
+        assert_eq!(read_u64(&hw, s31), sgx_pa + 0xd0_4000);
+        assert_eq!(read_u64(&hw, s31 + 0x18), 0xd0_4000);
+        assert_eq!(read_u32(&hw, s31 + 0x20), 2);
+
+        /* T6020 maps Fender SRAM at sgx_sram_ptr (+0xfa0) and rejects too-small sgx_size. */
+        assert!(populate_v27_2_regmap(t6020, sgx_pa, 0x00d7_0000, None, &mut hw).is_err());
+        let next_t6020 = ok!(populate_v27_2_regmap(
+            t6020,
+            sgx_pa,
+            0x0200_0000,
+            None,
+            &mut hw
+        ));
+        let sram_va = read_u64(&hw, V27_2_SGX_SRAM_PTR_OFFSET);
+        assert!(sram_va >= V27_2_MMIO_VA_BASE);
+        assert_eq!(next_t6020, sram_va + 0x2_0000);
     }
 }
