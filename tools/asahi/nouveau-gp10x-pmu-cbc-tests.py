@@ -300,7 +300,9 @@ struct gp102_pmu {
 	u8  rpc_seq;
 	bool rtos_ready;
 	bool ina_validated;
+	int nafll;
 };
+static void gp102_nafll_fini(void *n) { (void)n; }
 #define gp102_pmu_of(p) container_of((p), struct gp102_pmu, base)
 
 struct nvkm_ram { u64 size; };
