@@ -257,8 +257,11 @@ VISIBLE_IF_KUNIT void asc_complete(struct apple_scaler *asc, struct apple_scaler
 					      err ? 0 : ctx->dst.plane_fmt[i].sizeimage);
 		v4l2_m2m_buf_copy_metadata(src, dst);
 		dst->sequence = ctx->sequence++;
-		v4l2_m2m_buf_done(src, state);
+		/* Completing OUTPUT can wake a request waiter which immediately
+		 * dequeues CAPTURE on a nonblocking fd. Publish CAPTURE first.
+		 */
 		v4l2_m2m_buf_done(dst, state);
+		v4l2_m2m_buf_done(src, state);
 	}
 	if (!powered_off)
 		pm_runtime_put_autosuspend(asc->dev);
