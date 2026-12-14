@@ -1350,7 +1350,7 @@ impl Runtime {
         let mut found = 0;
         for k in 0..POOL_SLOTS {
             let slot = (state.next_slot + k) % POOL_SLOTS;
-            if state.busy & (1 << slot) != 0 { continue; }
+            if (state.busy | state.unacked) & (1 << slot) != 0 { continue; }
             if state.pool.registered(slot)? {
                 // The firmware can count another record for a retired slot after its cursor
                 // was advanced, and keeps the slot listed until the cursor matches again:
