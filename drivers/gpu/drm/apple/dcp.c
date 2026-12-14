@@ -3399,6 +3399,12 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		/*
 		 * The firmware may have released the display after all and now
 		 * waits for a new request: release it again and connect anew.
+		 * Not dcp_dptx_release_locked(): a refusal there would clear
+		 * release_timed_out and strand the port. That helper's T8132
+		 * steps are not missed: a T8132 dcpext never gets here, as it
+		 * records no timed-out release on port 0 and never connects
+		 * port 1 (no tiles). This connect redoes the rest
+		 * (external_link_ready, the crossbar output).
 		 */
 		dev_info(dcp->dev, "DPTX port %u: its last release timed out, releasing it again\n",
 			 port);
@@ -3541,9 +3547,11 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	/*
 	 * A converter just powered up needs longer to boot than this wait,
 	 * and its port does not need the link configuration (below): do not
-	 * hold the caller's locks for a wait that cannot succeed.
+	 * hold the caller's locks for a wait that cannot succeed. Only the
+	 * 13.5 line powers it down (dcp_hdmi_converter_managed()); newer
+	 * firmware has raised AP HPD already and needs the wait.
 	 */
-	if (dp2hdmi && cold_converter)
+	if (dp2hdmi_13_5 && cold_converter)
 		ret = 0;
 	else
 		ret = dcp_dptx_wait_linkcfg(dcp, port, timeout,
@@ -10183,6 +10191,8 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 		/* Its handler talks to the session this unbind leaves behind. */
 		if (dcp->hdmi_hpd_irq)
 			disable_irq(dcp->hdmi_hpd_irq);
+		/* Its power-down releases the port over that session too. */
+		disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);
 		iomfb_queue_stop(dcp);
 		afk_quiesce(dcp->avep);
 		afk_quiesce(dcp->dptxep);
@@ -13703,6 +13713,7 @@ static int dcp_s2r_ext_suspend(struct apple_dcp *dcp)
 	ret = dcp_s2r_ext_disconnect(dcp);
 	if (ret) {
 		dcp_enable_typec_work(dcp);
+		dcp_fabric_hdmi_converter_idle(dcp);
 		dcp_s2r_hdmi_irq_enable(dcp);
 		return ret;
 	}
@@ -13715,6 +13726,7 @@ static int dcp_s2r_ext_suspend(struct apple_dcp *dcp)
 	if (iomfb_queue_settle(dcp, msecs_to_jiffies(500))) {
 		iomfb_pause_presentation(dcp, false);
 		dcp_enable_typec_work(dcp);
+		dcp_fabric_hdmi_converter_idle(dcp);
 		dcp_s2r_hdmi_irq_enable(dcp);
 		dev_err(dcp->dev, "display updates still pending, refusing sleep\n");
 		return -EBUSY;
@@ -16654,6 +16666,8 @@ static bool dcp_s2r_13_5_resume(struct apple_dcp *dcp)
 static void dcp_s2r_13_5_unwind(struct apple_dcp *dcp)
 {
 	dcp_enable_typec_work(dcp);
+	/* The suspend cancelled a pending power-down of the converter. */
+	dcp_fabric_hdmi_converter_idle(dcp);
 	if (dcp->hdmi_hpd_irq) {
 		dcp_hdmi_unplugged_in_sleep(dcp);
 		dcp_fabric_run_resume(&dcp_resume_ops, dcp);

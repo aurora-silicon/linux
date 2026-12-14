@@ -1251,19 +1251,43 @@ int main(void)
 def converter(root):
     """The HDMI converter is powered down only where a cold connect is handled.
 
-    The power-down and wake of dcp-fabric.c with the GPIOs, HPD and the work
-    queue modelled. 13.5 firmware and an adopted session are managed; other
-    firmware, the desktop 26.x output and a pipeline lent to a Type-C display
-    keep the converter powered as before. A sleep path that switches the
-    GPIO itself leaves it neither on for good nor off at a connect, and the
-    firmware restart after a deep sleep, which powers it up itself, queues
-    the power-down again, as do the end of a lend, the replug after a
-    firmware 27 sleep and the restart of a native 27.2 external DCP.
+    The power-down and wake of dcp-fabric.c with the GPIOs, HPD, the PMP
+    request and the work queue modelled. 13.5 firmware is managed, adopted
+    session or not; other firmware (an adopted firmware 27 session too, whose
+    connect raises AP HPD before its link wait), the desktop 26.x output and
+    a pipeline lent to a Type-C display keep the converter powered as before.
+    The power-down releases a port still connected with the PMP request
+    asserted, tries again later if that or the release fails, and does not
+    power down a converter a connect powered up during that release. A sleep
+    path that switches the GPIO itself leaves it neither on for good nor off
+    at a connect, and the firmware restart after a deep sleep, which powers
+    it up itself, queues the power-down again, as do the end of a lend, the
+    replug after a firmware 27 sleep, the restart of a native 27.2 external
+    DCP and a refused sleep. An unbind that keeps the DMA stops it for good.
     """
     restart = apple_function(root, 'dcp_s2r_restart_done')
     on = 'gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);'
     idle = 'dcp_fabric_hdmi_converter_idle(dcp);'
     assert on in restart and idle in restart[restart.rindex(on):], 'dcp_s2r_restart_done'
+    # A refused sleep gives back what its suspend cancelled, the power-down too.
+    enable = 'dcp_enable_typec_work(dcp);'
+    for name in ('dcp_s2r_13_5_unwind', 'dcp_s2r_ext_suspend'):
+        unwinds = apple_function(root, name).split(enable)[1:]
+        assert unwinds and all(idle in u.split('return')[0] for u in unwinds), name
+    # The unbind that keeps the DMA returns before dcp_disable_typec_work().
+    unbind = apple_function(root, 'dcp_comp_unbind')
+    retain = block(unbind, 'if (READ_ONCE(dcp->retain_dma))')
+    assert 'disable_delayed_work_sync(&dcp->hdmi_converter_off_wq);' in retain, \
+        'dcp_comp_unbind'
+    # Only the 13.5 line skips the link wait for a cold converter.
+    raw = apple_function(root, 'dcp_dptx_connect_raw')
+    assert 'if (dp2hdmi_13_5 && cold_converter)' in raw, 'dcp_dptx_connect_raw'
+    # The release that the power-down asks for lets the PMP request go again.
+    disconnect = apple_function(root, 'dcp_dptx_disconnect')
+    assert disconnect.count('dcp_fabric_pmp_idle(dcp);') == disconnect.count('return'), \
+        'dcp_dptx_disconnect'
+    off = apple_function(root, 'dcp_hdmi_converter_off_work')
+    assert 'READ_ONCE(dcp->dptxport[0].connected)' in off, 'dcp_hdmi_converter_off_work'
     release = apple_function(root, 'dcp_typec_route_deactivate')
     back = 'dcp->connector_type = dcp->fixed_connector_type;'
     assert back in release and idle in release[release.index(back):], 'dcp_typec_route_deactivate'
@@ -1285,7 +1309,7 @@ def converter(root):
         assert idle in resume[resume.index(irq_on):], 'dcp_ext272_resume'
     names = ('dcp_hdmi_converter_managed', 'dcp_hdmi_converter_set',
              'dcp_fabric_hdmi_converter_wake', 'dcp_fabric_hdmi_converter_idle',
-             'dcp_hdmi_converter_off_work')
+             'dcp_hdmi_converter_down', 'dcp_hdmi_converter_off_work')
     funcs = ''
     for name in names:
         func = apple_function(root, name)
@@ -1325,15 +1349,32 @@ struct apple_dcp {
  struct { bool connected; } dptxport[1];
 };
 static struct workqueue_struct *system_freezable_wq;
-static int dcp_typec_fabric_lock, disconnects;
+static int dcp_typec_fabric_lock, disconnects, disconnect_error;
+/* The PMP request: withdrawn while no display is there (dcp_pmp_work()). */
+static int pmp_asserted, pmp_error, pmp_asserts, pmp_idles;
+static void (*during_release)(void);
 static bool dcp_is_typec_output(struct apple_dcp *d) { return d->typec; }
 static void gpiod_set_value_cansleep(struct gpio *g, int v) { g->level = v; g->writes++; }
 static int gpiod_get_value_cansleep(struct gpio *g) { return g->level; }
 static bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *w, unsigned long delay)
 { (void)wq; if (w->pending) return false; w->pending = true; w->delay = delay; return true; }
 static bool cancel_delayed_work(struct delayed_work *w) { bool was = w->pending; w->pending = false; return was; }
+static int dcp_fabric_pmp_assert(struct apple_dcp *d, const char *why)
+{ (void)d; (void)why; pmp_asserts++; if (pmp_error) return pmp_error; pmp_asserted = 1; return 0; }
+static void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; pmp_idles++; }
+/* A call to the firmware: only with the PMP request asserted. It idles it, as the driver's. */
 static int dcp_dptx_disconnect(struct apple_dcp *d, u32 port)
-{ disconnects++; d->dptxport[port].connected = false; return 0; }
+{
+ assert(pmp_asserted);
+ disconnects++;
+ if (during_release)
+  during_release();
+ dcp_fabric_pmp_idle(d);
+ if (disconnect_error)
+  return disconnect_error;
+ d->dptxport[port].connected = false;
+ return 0;
+}
 bool dcp_fabric_hdmi_converter_wake(struct apple_dcp *dcp);
 void dcp_fabric_hdmi_converter_idle(struct apple_dcp *dcp);
 ''' + delay[0] + '\n' + link + funcs + r'''
@@ -1345,7 +1386,9 @@ static void init(int fw, bool adopted)
  pwren = (struct gpio){ .level = 1 }; hpd = (struct gpio){ 0 };
  dcp = (struct apple_dcp){ .dp2hdmi_pwren = &pwren, .hdmi_hpd = &hpd, .hdmi_hpd_irq = 42,
                            .fw_compat = fw, .rtkit_adopted = adopted, .hdmi_converter_on = true };
- disconnects = 0;
+ disconnects = disconnect_error = 0;
+ pmp_asserted = pmp_error = pmp_asserts = pmp_idles = 0;
+ during_release = NULL;
 }
 static void run_off(void)
 {
@@ -1363,6 +1406,12 @@ static void kept(void)
  hpd.level = 1;
  assert(!dcp_fabric_hdmi_converter_wake(&dcp));
  assert(pwren.level == 1 && pwren.writes == writes);
+}
+/* A display plugged in, and its connect run, as a dcp_poweron() can meanwhile. */
+static void plug(void)
+{
+ hpd.level = 1;
+ assert(dcp_fabric_hdmi_converter_wake(&dcp));
 }
 int main(void)
 {
@@ -1385,16 +1434,48 @@ int main(void)
  hpd.level = 0; dcp_fabric_hdmi_converter_idle(&dcp);
  hpd.level = 1; run_off();
  assert(pwren.level == 1);
- /* A port nothing released is released before the power-down. */
+ /* A port nothing released is released before the power-down, PMP request asserted. */
  hpd.level = 0; dcp.dptxport[0].connected = true;
  dcp_fabric_hdmi_converter_idle(&dcp); run_off();
  assert(disconnects == 1 && !dcp.dptxport[0].connected && pwren.level == 0);
+ assert(pmp_asserts == 1 && pmp_idles == 1);
  puts("case 13.5 complete");
 
- /* A session a boot stage handed over: managed whatever its firmware. */
- init(DCP_FIRMWARE_V_27_0, true);
+ /* The PMP request cannot be asserted: no call to the firmware, later again. */
+ init(DCP_FIRMWARE_V_13_5, false);
+ dcp.dptxport[0].connected = true; pmp_error = -110;
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(disconnects == 0 && pmp_idles == 1 && pwren.level == 1);
+ assert(dcp.hdmi_converter_off_wq.pending && dcp.hdmi_converter_off_wq.delay == DCP_HDMI_CONVERTER_OFF_MS);
+ pmp_error = 0; run_off();
+ assert(disconnects == 1 && pwren.level == 0 && !dcp.hdmi_converter_off_wq.pending);
+ /* The firmware keeps the port: powered still, later again, the request let go. */
+ init(DCP_FIRMWARE_V_13_5, false);
+ dcp.dptxport[0].connected = true; disconnect_error = -16;
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(disconnects == 1 && pmp_idles == 1 && pwren.level == 1 && dcp.hdmi_converter_off_wq.pending);
+ puts("case pmp complete");
+
+ /* A display comes during the release, and its connect powers the converter up. */
+ init(DCP_FIRMWARE_V_13_5, false);
+ dcp_fabric_hdmi_converter_idle(&dcp); run_off();
+ assert(pwren.level == 0 && !dcp.hdmi_converter_on);
+ dcp.dptxport[0].connected = true;
+ dcp_fabric_hdmi_converter_idle(&dcp);
+ during_release = plug;
+ run_off();
+ assert(disconnects == 1 && pwren.level == 1 && dcp.hdmi_converter_on);
+ assert(!dcp.hdmi_converter_off_wq.pending);
+ puts("case connect-during-release complete");
+
+ /* A session a boot stage handed over on 13.5: managed as any 13.5. */
+ init(DCP_FIRMWARE_V_13_5, true);
  dcp_fabric_hdmi_converter_idle(&dcp); run_off();
  assert(pwren.level == 0);
+ /* On firmware 27 its connect raises AP HPD before a link wait it needs: powered as before. */
+ init(DCP_FIRMWARE_V_27_0, true); kept();
+ /* Nor is an adopted session on any firmware other than 13.5. */
+ init(DCP_FIRMWARE_V_12_3, true); kept();
  puts("case adopted complete");
 
  /* Firmware whose cold connect would time out: powered as before. */

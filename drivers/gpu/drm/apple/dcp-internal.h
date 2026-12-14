@@ -2451,8 +2451,7 @@ static inline bool dcp_ext_dptx_607(const struct apple_dcp *dcp)
 /*
  * A fixed DP2HDMI output whose connect needs no link configuration: the
  * 13.5 firmware never sends one for it, and a session a boot stage handed
- * over has a link it already trained (dcp_dptx_connect_raw()). Such a
- * connect also copes with a converter that is still booting.
+ * over has a link it already trained (dcp_dptx_connect_raw()).
  */
 static inline bool dcp_dp2hdmi_link_optional(struct apple_dcp *dcp)
 {
