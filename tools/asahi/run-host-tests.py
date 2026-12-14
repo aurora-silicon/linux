@@ -1152,6 +1152,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('evict-warm-on-occupancy-wait', 'skip-forced-on-occupancy-wait',
                                    'rebind-wait-reclaims-backing', 'skip-undersized-same-vm-released',
                                    'strand-stolen-undersized-same-vm', 'undersized-before-foreign'), []),
+    'g17-failed-workstate-release-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-release-owner', 'release-before-remaining-zero',
+                                   'skip-error-zero-owner-check', 'skip-fail-unpublished-release'), []),
     'g17-compute-multi-channel-feature-tests.py': [([], PASS)]
         + mutations('--mutation', ('always-multi', 'never-multi', 'not-reported', 'per-board-gate',
                                    'colliding-bit', 'unsynced-binding', 'forms-gate',
