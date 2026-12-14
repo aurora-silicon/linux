@@ -12065,9 +12065,10 @@ static void dcp_platform_remove(struct platform_device *pdev)
 /* A refused takeover left the DCP running untouched, see apple_drv.c. */
 #ifdef CONFIG_HIBERNATION
 /*
- * From PM_HIBERNATION_PREPARE to PM_POST_HIBERNATION, whatever
- * /sys/power/disk says (shutdown, platform, reboot, suspend): see
- * dcp_hib_global_notify().  Set in the image as well.
+ * From PM_HIBERNATION_PREPARE/PM_RESTORE_PREPARE to
+ * PM_POST_HIBERNATION/PM_POST_RESTORE, whatever /sys/power/disk says
+ * (shutdown, platform, reboot, suspend): see dcp_hib_global_notify().
+ * Set in the image as well.
  */
 static bool dcp_hib_in_progress;
 
@@ -18064,6 +18065,7 @@ static int dcp_hib_pm_notify(struct notifier_block *nb, unsigned long action,
 
 	switch (action) {
 	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
 	case PM_SUSPEND_PREPARE:
 		flush_work(&dcp->hib_restore_work);
 		break;
@@ -20705,6 +20707,7 @@ static int dcp_hib_global_notify(struct notifier_block *nb, unsigned long action
 {
 	switch (action) {
 	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
 		WRITE_ONCE(dcp_hib_in_progress, true);
 		break;
 	case PM_POST_HIBERNATION:
