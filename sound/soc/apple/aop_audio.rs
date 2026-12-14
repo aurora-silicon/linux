@@ -28,6 +28,7 @@ use core::{
     slice, //
 };
 
+use aop_mic as mic;
 use kernel::{
     bindings,
     c_str,
@@ -78,6 +79,7 @@ use pin_init::Zeroable;
 mod aop_capture_gate;
 mod aop_lid;
 mod aop_lpai;
+mod aop_mic;
 mod aop_spkr;
 mod aop_t8140;
 
@@ -337,6 +339,10 @@ const FILTER_LENGTHS_HF: u32 = 0xd94960;
 const AUDIO_DEV_PDM0: u32 = from_fourcc(b"pdm0");
 const AUDIO_DEV_LPAI: u32 = from_fourcc(b"lpai");
 const AUDIO_DEV_HPAI: u32 = from_fourcc(b"hpai");
+/// The PDM array's capture channels.
+const HQAI_CHANNELS: u32 = 3;
+/// The PDM array's only rate.
+const HQAI_RATE: u32 = 48000;
 const POWER_STATE_OFF: u32 = from_fourcc(b"idle");
 const POWER_STATE_IDLE: u32 = from_fourcc(b"pw1 ");
 const POWER_STATE_ON: u32 = from_fourcc(b"pwrd");
@@ -573,6 +579,8 @@ struct SndSocAopData {
     hwdata: &'static SndSocAopHwConfig,
     /// Array captures open now (each holds the 'pwrd' state it set at open).
     open_streams: Atomic<u32>,
+    /// PCM 0's single capture substream has a cyclic transfer paused for resume.
+    dma_paused: AtomicFlag,
     /// The display confirmed the array's indicator and it is not released
     /// yet. Stays set while the firmware may still run the array.
     indicator_held: AtomicFlag,
@@ -665,6 +673,7 @@ impl SndSocAopData {
                 hwdata,
                 pstate_cookie: Atomic::new(1),
                 open_streams: Atomic::new(0),
+                dma_paused: AtomicFlag::new(false),
                 indicator_held: AtomicFlag::new(false),
                 regate: AtomicFlag::new(false),
                 stop_unconfirmed: AtomicFlag::new(false),
@@ -945,10 +954,41 @@ unsafe fn dmaengine_slave_config(
     }
 }
 
+/// ALSA skips the STOP trigger when preparing or dropping a suspended
+/// stream. ADMAC keeps the paused transfer current for RESUME, so a new
+/// START would queue behind it forever. Retire it in sleepable context
+/// before a fresh prepare or a change of buffer. A real RESUME skips these
+/// callbacks and continues the same transfer.
+unsafe extern "C" fn aop_pcm_discard_pause(substream: *mut bindings::snd_pcm_substream) -> i32 {
+    // SAFETY: the PCM owns its private data and DMA channel from open to close.
+    let data = unsafe { Arc::<SndSocAopData>::borrow((*substream).private_data.cast()) };
+    if !data.dma_paused.load(Acquire) {
+        return 0;
+    }
+    // SAFETY: ALSA serializes these callbacks against starting the substream.
+    let ret = unsafe {
+        bindings::snd_dmaengine_pcm_trigger(substream, bindings::SNDRV_PCM_TRIGGER_STOP as i32)
+    };
+    if ret < 0 {
+        return ret;
+    }
+    // SAFETY: the asynchronous stop above must complete before reusing the channel.
+    let ret = unsafe { bindings::snd_dmaengine_pcm_sync_stop(substream) };
+    if ret == 0 {
+        data.dma_paused.store(false, Release);
+    }
+    ret
+}
+
 unsafe extern "C" fn aop_hw_params(
     substream: *mut bindings::snd_pcm_substream,
     params: *mut bindings::snd_pcm_hw_params,
 ) -> i32 {
+    // A drop can be followed directly by hw_params without hw_free.
+    let ret = unsafe { aop_pcm_discard_pause(substream) };
+    if ret < 0 {
+        return ret;
+    }
     let chan = unsafe { bindings::snd_dmaengine_pcm_get_chan(substream) };
     let mut slave_config = bindings::dma_slave_config::default();
     let ret =
@@ -1010,10 +1050,10 @@ unsafe extern "C" fn aop_pcm_open(substream: *mut bindings::snd_pcm_substream) -
         formats: bindings::BINDINGS_SNDRV_PCM_FMTBIT_FLOAT_LE,
         subformats: 0,
         rates: bindings::SNDRV_PCM_RATE_48000,
-        rate_min: 48000,
-        rate_max: 48000,
-        channels_min: 3,
-        channels_max: 3,
+        rate_min: HQAI_RATE,
+        rate_max: HQAI_RATE,
+        channels_min: HQAI_CHANNELS,
+        channels_max: HQAI_CHANNELS,
         periods_min: 2,
         buffer_bytes_max: usize::MAX,
         period_bytes_max: 0x4000,
@@ -1089,6 +1129,10 @@ unsafe extern "C" fn aop_pcm_open(substream: *mut bindings::snd_pcm_substream) -
 /// indicator first, then `'pwrd'`. Another refusal is not an error: trigger
 /// START refuses the stream.
 unsafe extern "C" fn aop_pcm_prepare(substream: *mut bindings::snd_pcm_substream) -> i32 {
+    let ret = unsafe { aop_pcm_discard_pause(substream) };
+    if ret < 0 {
+        return ret;
+    }
     let data = unsafe { Arc::<SndSocAopData>::borrow((*substream).private_data.cast()) };
     let _power = data.power.lock();
     if !data.deferred.load(Acquire) {
@@ -1124,7 +1168,21 @@ unsafe extern "C" fn aop_pcm_trigger(substream: *mut bindings::snd_pcm_substream
             _ => 0,
         };
     }
-    unsafe { bindings::snd_dmaengine_pcm_trigger(substream, cmd) }
+    // SAFETY: ALSA holds the stream lock and the runtime is live for this trigger.
+    let ret = unsafe { bindings::snd_dmaengine_pcm_trigger(substream, cmd) };
+    if ret == 0 {
+        // A stream already paused at suspend gets no SUSPEND trigger.
+        let paused = match cmd as u32 {
+            bindings::SNDRV_PCM_TRIGGER_PAUSE_PUSH => true,
+            bindings::SNDRV_PCM_TRIGGER_SUSPEND => {
+                // SAFETY: the runtime's negotiated capabilities are stable under the lock.
+                unsafe { (*(*substream).runtime).info & bindings::SNDRV_PCM_INFO_PAUSE != 0 }
+            }
+            _ => false,
+        };
+        data.dma_paused.store(paused, Release);
+    }
+    ret
 }
 
 unsafe extern "C" fn aop_pcm_close(substream: *mut bindings::snd_pcm_substream) -> i32 {
@@ -1132,6 +1190,7 @@ unsafe extern "C" fn aop_pcm_close(substream: *mut bindings::snd_pcm_substream) 
     // ALSA discards close's error and detaches the runtime. Its host DMA
     // callbacks must be drained before a firmware RPC can fail or time out.
     let ret = unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) };
+    data.dma_paused.store(false, Release);
     if ret != 0 {
         dev_err!(data.dev, "Unable to close channel");
         return ret;
@@ -1182,7 +1241,7 @@ impl SndSocAopDriver {
         pointer: Some(bindings::snd_dmaengine_pcm_pointer),
         ioctl: None,
         hw_params: Some(aop_hw_params),
-        hw_free: None,
+        hw_free: Some(aop_pcm_discard_pause),
         sync_stop: Some(bindings::snd_dmaengine_pcm_sync_stop),
         get_time_info: None,
         fill_silence: None,
@@ -1224,31 +1283,30 @@ impl SndSocAopDriver {
             .fwnode
             .property_read::<CString>(c_str!("apple,machine-kind"))
             .required_by(&data.dev)?;
+        // The built-in microphone card: the same names on every Mac.
+        let names = mic::CardNames::new(&machine_kind, &chassis)?;
         unsafe {
-            copy_str(&mut (*this.card).driver, c"aop_audio".to_bytes_with_nul());
-        }
-        let id_str = CString::try_from_fmt(fmt!("Apple{}HPAI", *chassis))?;
-        unsafe {
-            copy_str(&mut (*this.card).id, id_str.to_bytes_with_nul());
-        }
-        let shortname = CString::try_from_fmt(fmt!("{} {} HPAI", *machine_kind, *chassis))?;
-        unsafe {
-            copy_str(&mut (*this.card).shortname, shortname.to_bytes_with_nul());
-        }
-        let longname = CString::try_from_fmt(fmt!(
-            "{} {} High-Power Audio Interface",
-            *machine_kind,
-            *chassis
-        ))?;
-        unsafe {
-            copy_str(&mut (*this.card).longname, longname.to_bytes_with_nul());
+            copy_str(
+                &mut (*this.card).driver,
+                mic::CARD_DRIVER.to_bytes_with_nul(),
+            );
+            copy_str(&mut (*this.card).id, names.id.to_bytes_with_nul());
+            copy_str(&mut (*this.card).shortname, names.name.to_bytes_with_nul());
+            copy_str(&mut (*this.card).longname, names.name.to_bytes_with_nul());
         }
 
         let mut pcm = ptr::null_mut();
-        // Like the T8140 card, identify the high-quality array by its service
-        // and give the PCM a readable name. Keep the card ID and long name:
-        // UCM and the existing Asahi microphone rules use them for discovery.
-        let ret = unsafe { bindings::snd_pcm_new(this.card, c"hpai".as_ptr(), 0, 0, 1, &mut pcm) };
+        // The high quality array is device 0 on every Mac.
+        let ret = unsafe {
+            bindings::snd_pcm_new(
+                this.card,
+                mic::HQAI_PCM_ID.as_ptr(),
+                mic::HQAI_DEVICE,
+                0,
+                1,
+                &mut pcm,
+            )
+        };
         if ret < 0 {
             dev_err!(data.dev, "Unable to allocate PCM device");
             return Err(Error::from_errno(ret));
@@ -1273,16 +1331,14 @@ impl SndSocAopDriver {
             (*pcm).private_data = data.clone().into_foreign() as _;
             (*pcm).private_free = Some(aop_pcm_free_private);
             (*pcm).info_flags = 0;
-            copy_str(
-                &mut (*pcm).name,
-                c"High-Quality Microphone".to_bytes_with_nul(),
-            );
+            copy_str(&mut (*pcm).name, mic::HQAI_PCM_NAME.to_bytes_with_nul());
         }
+        // SAFETY: the card is live and not registered yet.
+        unsafe { mic::add_component(this.card, mic::HQAI_DEVICE, HQAI_CHANNELS, HQAI_RATE)? };
 
-        // The low-power microphone is PCM 1: UCM and the microphone rules
-        // keep using PCM 0, the array.
+        // The low-power microphone is device 1 on every Mac.
         if let Some(lpai) = &this.lpai {
-            lpai.new_pcm(this.card, 1)?;
+            lpai.new_pcm(this.card, mic::LPMIC_DEVICE)?;
         }
 
         // The array's jack: unplugged while a lid is closed.

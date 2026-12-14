@@ -187,13 +187,19 @@ Module parameters::
 
 
    inline_bulk_writes
-      Allow ordinary writes of 64 KiB or more to be encrypted in the
+      Disabled by default. Inline encryption can improve sequential write
+      throughput at the cost of higher latency for competing reads. To opt
+      in, pass dm_crypt.inline_bulk_writes=Y on the kernel command line.
+      At runtime, write Y or N to
+      /sys/module/dm_crypt/parameters/inline_bulk_writes to enable or
+      disable the policy for subsequent I/O on all eligible mappings.
+
+      When enabled, ordinary writes of 64 KiB or more can be encrypted in the
       submitting task when the backing queue requests it. The T8103-class
       Apple ANS2 transport sets this hint. It applies to synchronous AES-XTS
       with plain64 IVs on either 512-byte encryption sectors smaller than the
       backing logical block or 4096-byte sectors matching a 4096-byte backing
-      logical block. Small writes use the workqueue. Set this boolean to N to
-      disable the automatic policy for new I/O. An explicit
+      logical block. Small writes use the workqueue. An explicit
       no_write_workqueue mapping retains its configured behaviour.
 
 Example scripts

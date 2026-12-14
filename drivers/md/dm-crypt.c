@@ -8,6 +8,7 @@
  * This file is released under the GPL.
  */
 
+#include <linux/arch_topology.h>
 #include <linux/completion.h>
 #include <linux/err.h>
 #include <linux/module.h>
@@ -29,6 +30,7 @@
 #include <linux/backing-dev.h>
 #include <linux/atomic.h>
 #include <linux/scatterlist.h>
+#include <linux/sched/topology.h>
 #include <linux/rbtree.h>
 #include <linux/ctype.h>
 #include <asm/page.h>
@@ -166,6 +168,7 @@ struct crypt_config {
 
 	struct workqueue_struct *io_queue;
 	struct workqueue_struct *crypt_queue;
+	unsigned int bulk_read_util_min;
 
 	bool bulk_write_eligible;
 	spinlock_t write_thread_lock;
@@ -259,9 +262,10 @@ static unsigned int max_write_size = 0;
 module_param(max_write_size, uint, 0644);
 MODULE_PARM_DESC(max_write_size, "Maximum size of a write request");
 
-static bool inline_bulk_writes = true;
+static bool inline_bulk_writes;
 module_param(inline_bulk_writes, bool, 0644);
-MODULE_PARM_DESC(inline_bulk_writes, "Allow inline encryption of bulk writes on devices that request it");
+MODULE_PARM_DESC(inline_bulk_writes,
+		 "Encrypt eligible bulk writes inline (default: off)");
 
 static unsigned get_max_request_sectors(struct dm_target *ti, struct bio *bio, bool no_split)
 {
@@ -2274,6 +2278,16 @@ static void kcryptd_crypt(struct work_struct *work)
 		kcryptd_crypt_write_convert(io);
 }
 
+/* Used only for multi-page reads on the threaded, unbound crypt queue. */
+static void kcryptd_bulk_read(struct work_struct *work)
+{
+	struct dm_crypt_io *io = container_of(work, struct dm_crypt_io, work);
+	unsigned int previous = sched_util_min_scope_enter(io->cc->bulk_read_util_min);
+
+	kcryptd_crypt_read_convert(io);
+	sched_util_min_scope_exit(previous);
+}
+
 static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 {
 	struct crypt_config *cc = io->cc;
@@ -2295,7 +2309,11 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 		}
 	}
 
-	INIT_WORK(&io->work, kcryptd_crypt);
+	if (cc->bulk_read_util_min && bio_data_dir(io->base_bio) == READ &&
+	    io->base_bio->bi_iter.bi_size > PAGE_SIZE)
+		INIT_WORK(&io->work, kcryptd_bulk_read);
+	else
+		INIT_WORK(&io->work, kcryptd_crypt);
 	queue_work(cc->crypt_queue, &io->work);
 }
 
@@ -3222,6 +3240,39 @@ static int crypt_report_zones(struct dm_target *ti,
 #endif
 
 /*
+ * Synchronous ciphers perform the conversion on the worker itself. A
+ * short decryption burst can finish before its utilization estimate rises
+ * enough to leave a small CPU. Request the first capacity above that CPU.
+ */
+static unsigned int crypt_bulk_read_util_min(struct crypt_config *cc)
+{
+	unsigned long smallest = SCHED_CAPACITY_SCALE, largest = 0;
+	unsigned int cpu, i;
+
+	if (!IS_ENABLED(CONFIG_UCLAMP_TASK) || crypt_integrity_aead(cc) ||
+	    test_bit(DM_CRYPT_SAME_CPU, &cc->flags) ||
+	    test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags))
+		return 0;
+
+	for (i = 0; i < cc->tfms_count; i++)
+		if (crypto_tfm_is_async(crypto_skcipher_tfm(cc->cipher_tfm.tfms[i])))
+			return 0;
+
+	for_each_possible_cpu(cpu) {
+		unsigned long capacity = arch_scale_cpu_capacity(cpu);
+
+		smallest = min(smallest, capacity);
+		largest = max(largest, capacity);
+	}
+
+	if (smallest >= largest || smallest >= SCHED_CAPACITY_SCALE)
+		return 0;
+
+	sched_util_min_scope_prepare();
+	return smallest + 1;
+}
+
+/*
  * Construct an encryption mapping:
  * <cipher> [<key>|:<key_size>:<user|logon>:<key_description>] <iv_offset> <dev_path> <start>
  */
@@ -3439,6 +3490,7 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		goto bad;
 	}
 
+	cc->bulk_read_util_min = crypt_bulk_read_util_min(cc);
 	spin_lock_init(&cc->write_thread_lock);
 	cc->write_tree = RB_ROOT;
 

@@ -80,8 +80,12 @@ nvkm_fifo_idle(struct nvkm_fifo *fifo)
 
 	nvkm_runq_foreach(runq, fifo) {
 		found = true;
-		if (runq->func->idle && !runq->func->idle(runq))
+		if (runq->func->busy) {
+			if (runq->func->busy(runq))
+				return false;
+		} else if (runq->func->idle && !runq->func->idle(runq)) {
 			return false;
+		}
 	}
 
 	return found;

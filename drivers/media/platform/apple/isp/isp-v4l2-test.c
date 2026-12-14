@@ -29,6 +29,27 @@ static struct apple_isp *isp_test_alloc(struct kunit *test)
 	return isp;
 }
 
+/* Exercise the memory checks on the actual REQBUFS path, before any QBUF. */
+static void isp_test_import_slots(struct kunit *test, struct vb2_queue *q)
+{
+	struct v4l2_requestbuffers req = {
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+		.memory = V4L2_MEMORY_DMABUF,
+		.count = 4,
+	};
+
+	KUNIT_EXPECT_EQ(test, vb2_reqbufs(q, &req), 0);
+	KUNIT_EXPECT_EQ(test, vb2_get_num_buffers(q), 4U);
+	KUNIT_EXPECT_TRUE(test, req.capabilities & V4L2_BUF_CAP_SUPPORTS_DMABUF);
+	KUNIT_EXPECT_TRUE(test, req.capabilities & V4L2_BUF_CAP_SUPPORTS_MMAP);
+	KUNIT_EXPECT_FALSE(test, req.capabilities & V4L2_BUF_CAP_SUPPORTS_USERPTR);
+
+	req.count = 0;
+	KUNIT_EXPECT_EQ(test, vb2_reqbufs(q, &req), 0);
+	KUNIT_EXPECT_EQ(test, vb2_get_num_buffers(q), 0U);
+	KUNIT_EXPECT_EQ(test, vb2_verify_memory_type(q, VB2_MEMORY_MMAP, q->type), 0);
+}
+
 /* The queue must initialise with the parameters the driver probes with. */
 static void isp_test_queue_init(struct kunit *test)
 {
@@ -41,6 +62,7 @@ static void isp_test_queue_init(struct kunit *test)
 	KUNIT_EXPECT_GE(test, isp->vbq.max_num_buffers, VB2_MAX_FRAME);
 	KUNIT_EXPECT_EQ(test, isp->vbq.type, V4L2_BUF_TYPE_VIDEO_CAPTURE);
 	KUNIT_EXPECT_FALSE(test, isp->vbq.is_multiplanar);
+	isp_test_import_slots(test, &isp->vbq);
 	vb2_queue_release(&isp->vbq);
 }
 
@@ -630,6 +652,7 @@ static void isp_test_desk_view_queue(struct kunit *test)
 					     V4L2_PIX_FMT_NV12), 0);
 	KUNIT_ASSERT_EQ(test, isp_vb2_queue_init(isp), 0);
 	KUNIT_ASSERT_EQ(test, isp_vb2_init_queue(isp, &isp->desk_vbq), 0);
+	isp_test_import_slots(test, &isp->desk_vbq);
 
 	/* Desk queue uses its own 1920x1440 NV12 format without touching main. */
 	KUNIT_EXPECT_PTR_EQ(test, isp_get_queue_format(isp, &isp->vbq), main_fmt);
@@ -663,6 +686,21 @@ static void isp_test_desk_view_queue(struct kunit *test)
 	vb2_queue_release(&isp->vbq);
 }
 
+static void isp_test_frame_rate_order(struct kunit *test)
+{
+	static const unsigned int expected[] = { 30, 25, 24, 20, 15, 60 };
+	struct v4l2_fract tpf;
+
+	KUNIT_ASSERT_EQ(test, isp_num_rates(60), ARRAY_SIZE(expected));
+	for (unsigned int i = 0; i < ARRAY_SIZE(expected); i++)
+		KUNIT_EXPECT_EQ(test, isp_rate_at(60, i), expected[i]);
+
+	tpf = (struct v4l2_fract){ 1, 30 };
+	KUNIT_EXPECT_EQ(test, isp_closest_frame_rate(&tpf, 60), 30U);
+	tpf = (struct v4l2_fract){ 1, 60 };
+	KUNIT_EXPECT_EQ(test, isp_closest_frame_rate(&tpf, 60), 60U);
+}
+
 static struct kunit_case isp_v4l2_test_cases[] = {
 	KUNIT_CASE(isp_test_card_name),
 	KUNIT_CASE(isp_test_meta_exposure),
@@ -681,6 +719,7 @@ static struct kunit_case isp_v4l2_test_cases[] = {
 	KUNIT_CASE(isp_test_reqbufs_limit),
 	KUNIT_CASE(isp_test_create_bufs_limit),
 	KUNIT_CASE(isp_test_desk_view_queue),
+	KUNIT_CASE(isp_test_frame_rate_order),
 	{}
 };
 
