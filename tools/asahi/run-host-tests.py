@@ -361,7 +361,8 @@ ASAHI_TESTS = {
     'aop-als-channel-tests.py': [([], PASS)],
     'aop-als-calibration-tests.py': [([], PASS)],
     'aop-capture-activity-tests.py': [(out(), PASS), (['--no-notify'], KILL), (['--activate-on-refusal'], KILL),
-                                      (['--always-kernel'], KILL), (['--stale-revoke'], KILL)],
+                                      (['--always-kernel'], KILL), (['--stale-revoke'], KILL),
+                                      (['--drop-cancel-first'], KILL), (['--no-detach-pcm'], KILL)],
     'aop-audio-open-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-power-guard', 'no-dismiss', 'swap-dma-power-order'), out()),
     'mic-indicator-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
