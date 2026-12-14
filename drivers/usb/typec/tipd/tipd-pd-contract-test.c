@@ -498,5 +498,6 @@ static struct kunit_suite tipd_pd_contract_test_suite = {
 
 kunit_test_suite(tipd_pd_contract_test_suite);
 
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
 MODULE_DESCRIPTION("KUnit tests for Apple CD321x/SN201202x PD contract and source PDOs");
 MODULE_LICENSE("GPL");
