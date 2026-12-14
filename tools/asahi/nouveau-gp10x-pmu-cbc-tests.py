@@ -43,7 +43,16 @@ def build_source(mutation: str | None) -> str:
         "struct nv_flcn_mem_desc_v0 {",
         "struct nv_pmu_init_msg {",
     )
+    recovery = extract_block(
+        pmu_c_txt,
+        "static bool\ngp102_pmu_device_lost(",
+        "static int\ngp102_pmu_init(",
+    )
     pmu_rpc_fn = extract_block(
+        iccsense_txt,
+        "bool\nnvkm_iccsense_ina3221_valid(",
+        "static int\nnvkm_iccsense_sensor_config(",
+    ) + extract_block(
         pmu_c_txt,
         "static int\ngp102_pmu_rpc_q(",
         "static void\ngp102_pmu_dtor(",
@@ -76,7 +85,7 @@ def build_source(mutation: str | None) -> str:
         "#define NVKM_ICCSENSE_PMU_MAX_MW 1000000U\n"
         + extract_block(
             iccsense_txt,
-            "static int\nnvkm_iccsense_pmu_read(",
+            "static int\nnvkm_iccsense_sensor_config(",
             "static bool\nnvkm_iccsense_i2c_plm_locked(",
         )
         + "\n"
@@ -117,6 +126,30 @@ def build_source(mutation: str | None) -> str:
         new = "0)"
         assert old in pmu_rpc_fn, "mutation target missing"
         pmu_rpc_fn = pmu_rpc_fn.replace(old, new, 1)
+    elif mutation == "ignore-ina-mode":
+        old = "u16 required = 0x7;"
+        new = "u16 required = 0;"
+        assert old in pmu_rpc_fn, "mutation target missing"
+        pmu_rpc_fn = pmu_rpc_fn.replace(old, new, 1)
+    elif mutation == "reverse-ina-channels":
+        old = "required |= BIT(14 - r);"
+        new = "required |= BIT(12 + r);"
+        assert old in pmu_rpc_fn, "mutation target missing"
+        pmu_rpc_fn = pmu_rpc_fn.replace(old, new, 1)
+    elif mutation == "ignore-ina-reset":
+        old = "(cfg & BIT(15)) || "
+        new = ""
+        assert old in pmu_rpc_fn, "mutation target missing"
+        pmu_rpc_fn = pmu_rpc_fn.replace(old, new, 1)
+    elif mutation == "ignore-host-mode":
+        old = "sensor->type == NVBIOS_EXTDEV_INA3221 &&"
+        assert old in iccsense_pmu_fns, "mutation target missing"
+        iccsense_pmu_fns = iccsense_pmu_fns.replace(old, "false &&", 1)
+    elif mutation == "ignore-host-write":
+        old = "if (nvkm_iccsense_sensor_config(iccsense, sensor))"
+        assert old in iccsense_pmu_fns, "mutation target missing"
+        iccsense_pmu_fns = iccsense_pmu_fns.replace(
+            old, "if (nvkm_iccsense_sensor_config(iccsense, sensor) && false)", 1)
     elif mutation == "drop-pmu-power-cap":
         old = "if (mw > NVKM_ICCSENSE_PMU_MAX_MW)"
         new = "if (0 && mw > NVKM_ICCSENSE_PMU_MAX_MW)"
@@ -154,7 +187,7 @@ typedef uint8_t  u8;
 typedef uint16_t u16;
 typedef int16_t s16;
 typedef uint32_t u32;
-typedef uint64_t u64;
+typedef unsigned long long u64;
 typedef int64_t  s64;
 
 #define __packed __attribute__((packed))
@@ -270,7 +303,9 @@ struct nvkm_memory {
 struct nvkm_bar { int flushes; };
 struct nvkm_device;
 struct nvkm_subdev { struct nvkm_device *device; };
-struct nvkm_falcon { struct nvkm_subdev *owner; };
+struct nvkm_falcon;
+struct nvkm_falcon_func { void (*reset_eng)(struct nvkm_falcon *); };
+struct nvkm_falcon { struct nvkm_subdev *owner; const struct nvkm_falcon_func *func; };
 struct nvkm_pmu {
 	struct nvkm_subdev subdev;
 	struct nvkm_falcon falcon;
@@ -278,6 +313,7 @@ struct nvkm_pmu {
 struct nvkm_pmu_fwif { const void *acr; };
 
 struct gp102_pmu {
+	bool falcon_held;
 	struct nvkm_pmu base;
 	struct nvkm_memory *ss_mem;
 	struct mutex rpc_mutex;
@@ -292,7 +328,9 @@ struct gp102_pmu {
 	u8  rpc_seq;
 	bool rtos_ready;
 	bool ina_validated;
+	int nafll;
 };
+static void gp102_nafll_fini(void *n) { (void)n; }
 #define gp102_pmu_of(p) container_of((p), struct gp102_pmu, base)
 
 struct nvkm_ram { u64 size; };
@@ -334,14 +372,18 @@ struct nvkm_iccsense_pmu_sensor {
 };
 
 struct nvkm_iccsense;
-struct nvkm_iccsense_sensor { struct list_head head; };
+struct nvkm_iccsense_sensor {
+	struct list_head head;
+	int i2c, addr, config;
+	u8 type, rail_mask;
+};
 struct nvkm_iccsense_rail {
 	struct list_head head;
 	int (*read)(struct nvkm_iccsense *, struct nvkm_iccsense_rail *);
 };
 struct nvkm_iccsense {
 	struct nvkm_subdev subdev;
-	bool data_valid;
+	bool host_rails_valid, data_valid;
 	bool pmu_plm_locked;
 	struct nvkm_iccsense_rail *pmu_rail;
 	struct nvkm_iccsense_pmu_sensor pmu_sensor;
@@ -352,6 +394,7 @@ struct nvkm_iccsense {
 };
 
 struct nvkm_device {
+	int *devinit;
 	u32 card_type;
 	u32 chipset;
 	const char *cfgopt;
@@ -391,10 +434,12 @@ static int g_mock_rpc_mode; /* 0=ok, 1=async_then_ok, 2=rc_unhandled, 3=timeout,
 static u8  g_mock_rpc_reply_status;
 static u32 g_mock_rpc_reply_extra;
 static u16 g_mock_ina_regs[256];
+static bool g_fail_ina_config;
+static unsigned int g_ina_config_reads;
 static struct gp102_pmu *g_active_pmu;
 
 #define nvkm_warn(s, fmt, ...) ((void)(s))
-#define nvkm_info(s, fmt, ...) ((void)(s))
+#define nvkm_info(s, fmt, ...) do { (void)(s); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
 #define nvkm_debug(s, fmt, ...) ((void)(s))
 #define nvkm_error(s, fmt, ...) ((void)(s))
 
@@ -408,9 +453,30 @@ static bool nvkm_boolopt(const char *opt, const char *name, bool def)
 	return def;
 }
 
-static u32 nvkm_rd32(struct nvkm_device *d, u32 addr)
+static bool g_gone;
+static u32 g_boot0;
+static int g_puts, g_resets;
+static void nvkm_device_mark_gone(struct nvkm_device *d) { (void)d; g_gone = true; }
+static void nvkm_devinit_preos(int *calls) { assert(!g_gone); (*calls)++; }
+static void reset_eng(struct nvkm_falcon *f) { (void)f; assert(!g_gone); g_resets++; }
+static void nvkm_falcon_put(struct nvkm_falcon *f, struct nvkm_subdev *sd)
+{
+	assert(f->owner == sd);
+	f->owner = NULL;
+	g_puts++;
+}
+static bool nvkm_device_is_gone(struct nvkm_device *d)
 {
 	(void)d;
+	return g_gone;
+}
+
+static u32 nvkm_rd32(struct nvkm_device *d, u32 addr)
+{
+	assert(!g_gone);
+	(void)d;
+	if (!addr)
+		return g_boot0;
 	if (addr == 0x17e278)
 		return g_reg_cbc_base;
 	if (addr == 0x17e280)
@@ -451,7 +517,13 @@ static void nvkm_memory_unref(struct nvkm_memory **pm)
 		*pm = NULL;
 	}
 }
-static void nvkm_bar_flush(struct nvkm_bar *b) { if (b) b->flushes++; }
+static void nvkm_bar_flush(struct nvkm_bar *b)
+{
+	if (b)
+		b->flushes++;
+	if (g_mock_rpc_mode == 6)
+		g_gone = true;
+}
 
 static int nvkm_ram_get(struct nvkm_device *d, int type, u8 page, u8 align,
 			u64 size, bool contig, bool back, struct nvkm_memory **pm)
@@ -533,6 +605,7 @@ static int nvkm_pmu_write_cbc_base(struct nvkm_pmu *p, u32 base)
 
 static u32 nvkm_falcon_rd32(struct nvkm_falcon *f, u32 addr)
 {
+	assert(!g_gone);
 	(void)f;
 	if (addr >= 0x4a0 && addr < 0x4b0)
 		return g_flcn_cmdq_head[(addr - 0x4a0) / 4];
@@ -564,6 +637,7 @@ static void gm200_flcn_tracepc(struct nvkm_falcon *f) { (void)f; }
 
 static void nvkm_falcon_wr32(struct nvkm_falcon *f, u32 addr, u32 val)
 {
+	assert(!g_gone);
 	(void)f;
 	if (addr >= 0x4a0 && addr < 0x4b0) {
 		u32 idx = (addr - 0x4a0) / 4;
@@ -602,6 +676,11 @@ static void nvkm_falcon_wr32(struct nvkm_falcon *f, u32 addr, u32 val)
 					sizeof(struct nv_pmu_rpc_cmd));
 			u16 v = g_mock_ina_regs[irpc->index[0]];
 			irpc->hdr.flcn_status = g_mock_rpc_reply_status;
+			if (!irpc->index[0]) {
+				g_ina_config_reads++;
+				if (g_fail_ina_config)
+					irpc->hdr.flcn_status = 1;
+			}
 			irpc->data[0] = (u8)(v >> 8);
 			irpc->data[1] = (u8)(v & 0xff);
 			mock_push_msg(cmd.hdr.unit_id, 0, cmd.hdr.seq_id);
@@ -626,7 +705,7 @@ static void nvkm_falcon_wr32(struct nvkm_falcon *f, u32 addr, u32 val)
 	__ret; \
 })
 
-""" + pmu_rpc_fn + "\n" + pmu_load_fn + "\n" + ltc_clear_fn + "\n" + ltc_gp100_fns + "\n" + vmm_cbc_fn + r"""
+""" + recovery + "\n" + pmu_rpc_fn + "\n" + pmu_load_fn + "\n" + ltc_clear_fn + "\n" + ltc_gp100_fns + "\n" + vmm_cbc_fn + r"""
 
 static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }
 static inline bool list_empty(const struct list_head *h) { return h->next == h; }
@@ -646,7 +725,23 @@ static inline void list_del(struct list_head *e) {
 enum nvkm_suspend_state { NVKM_SUSPEND_STATE_NONE = 0 };
 
 #define nvkm_iccsense(p) container_of((p), struct nvkm_iccsense, subdev)
-static void nvkm_iccsense_sensor_config(struct nvkm_iccsense *i, struct nvkm_iccsense_sensor *s) { (void)i; (void)s; }
+#define nvkm_trace(sd, ...) ((void)(sd))
+static int failed, reads, writes;
+static int expected_config = 7;
+static int nv_wr16i2cr(int bus, int addr, int reg, int config)
+{
+	assert(bus == 1 && reg == 0 && (addr == 1 || addr == 2));
+	assert(config == (addr == 1 ? expected_config : 7));
+	writes++;
+	return addr == failed ? -EIO : 0;
+}
+
+static int host_sample(struct nvkm_iccsense *icc, struct nvkm_iccsense_rail *rail)
+{
+	assert(icc && rail);
+	reads++;
+	return 50000000;
+}
 
 static int g_mock_pmu_power_ret = -ENODEV;
 static u32 g_mock_pmu_power_mw = 0;
@@ -660,6 +755,60 @@ static int nvkm_pmu_power_mw(struct nvkm_pmu *pmu, u32 *mw) {
 }
 
 """ + iccsense_pmu_fns + r"""
+
+static void test_host_iccsense_resume(void)
+{
+	struct nvkm_device dev = {};
+	struct nvkm_iccsense_sensor a = { .i2c = 1, .addr = 1, .config = 7 };
+	struct nvkm_iccsense_sensor b = { .i2c = 1, .addr = 2, .config = 7 };
+	struct nvkm_iccsense_rail x = { .read = host_sample }, y = { .read = host_sample };
+	struct nvkm_iccsense icc = { .subdev.device = &dev, .host_rails_valid = true };
+
+	INIT_LIST_HEAD(&icc.sensors);
+	INIT_LIST_HEAD(&icc.rails);
+	list_add_tail(&a.head, &icc.sensors);
+	list_add_tail(&b.head, &icc.sensors);
+	list_add_tail(&x.head, &icc.rails);
+	list_add_tail(&y.head, &icc.rails);
+	assert(!nvkm_iccsense_init(&icc.subdev));
+	assert(icc.data_valid && writes == 2);
+	assert(nvkm_iccsense_read_all(&icc) == 100000000);
+	for (int i = 1; i <= 2; i++) {
+		assert(!nvkm_iccsense_fini(&icc.subdev, NVKM_SUSPEND_STATE_NONE));
+		failed = i;
+		reads = writes = 0;
+		assert(!nvkm_iccsense_init(&icc.subdev));
+		assert(!icc.data_valid && writes == 2);
+		assert(nvkm_iccsense_read_all(&icc) == -ENODATA && !reads);
+
+		assert(!nvkm_iccsense_fini(&icc.subdev, NVKM_SUSPEND_STATE_NONE));
+		failed = 0;
+		assert(!nvkm_iccsense_init(&icc.subdev));
+		assert(icc.data_valid && writes == 4);
+		assert(nvkm_iccsense_read_all(&icc) == 100000000 && reads == 2);
+	}
+
+	/* Successful writes can still leave a wired channel stale. */
+	a.type = NVBIOS_EXTDEV_INA3221;
+	a.rail_mask = BIT(0) | BIT(2);
+	const u16 invalid[] = { 0x5000, 0x5003, 0x5005, 0x5006, 0x4007, 0x1007, 0xd007 };
+
+	for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+		expected_config = a.config = invalid[i];
+		reads = writes = 0;
+		assert(!nvkm_iccsense_init(&icc.subdev));
+		assert(!icc.data_valid && writes == 2);
+		assert(nvkm_iccsense_read_all(&icc) == -ENODATA && !reads);
+	}
+	expected_config = a.config = 0x5007;
+	assert(!nvkm_iccsense_init(&icc.subdev));
+	assert(icc.data_valid && nvkm_iccsense_read_all(&icc) == 100000000);
+
+	/* A successful write cannot supply a missing monitor. */
+	icc.host_rails_valid = false;
+	assert(!nvkm_iccsense_init(&icc.subdev));
+	assert(!icc.data_valid && nvkm_iccsense_read_all(&icc) == -ENODATA);
+}
 
 static void test_pmu_iccsense_power(void)
 {
@@ -813,6 +962,10 @@ static void test_pmu_fbq_rpc(void)
 	g_mock_rpc_mode = 1;
 	g_mock_rpc_reply_status = 0;
 	g_mock_rpc_reply_extra = 42000;
+	g_gone = true;
+	assert(gp102_pmu_rpc(&pmu.base, NV_PMU_UNIT_ACR, &rpc, sizeof(rpc)) == -ENODEV);
+	assert(!pmu.rpc_mutex.locked && !bar.flushes);
+	g_gone = false;
 	assert(gp102_pmu_rpc(&pmu.base, NV_PMU_UNIT_ACR, &rpc, sizeof(rpc)) == 0);
 	assert(rpc.hdr.flcn_status == 0);
 	assert(rpc.hdr.exec_time_pmu_ns == 42000);
@@ -842,6 +995,28 @@ static void test_pmu_fbq_rpc(void)
 	assert(gp102_pmu_rpc(&pmu.base, NV_PMU_UNIT_ACR, &rpc, sizeof(rpc)) == 0);
 	assert(rpc.hdr.exec_time_pmu_ns == 99000);
 	assert(g_flcn_msgq_tail == g_flcn_msgq_head);
+
+	/* Loss detected by the BAR flush must prevent ringing the doorbell. */
+	u32 head = g_flcn_cmdq_head[1];
+	g_mock_rpc_mode = 6;
+	assert(gp102_pmu_rpc(&pmu.base, NV_PMU_UNIT_ACR, &rpc, sizeof(rpc)) == -ENODEV);
+	assert(!pmu.rpc_mutex.locked && g_gone && g_flcn_cmdq_head[1] == head);
+
+	/* Even if reset is unsafe, release software ownership exactly once. */
+	const struct nvkm_falcon_func ops = { .reset_eng = reset_eng };
+	int preos = 0;
+	dev.devinit = &preos;
+	pmu.base.falcon.func = &ops;
+	for (int i = 0; i < 3; i++) {
+		pmu.falcon_held = pmu.rtos_ready = true;
+		pmu.base.falcon.owner = &pmu.base.subdev;
+		g_gone = i == 0;
+		g_boot0 = i == 1 ? ~0U : 0;
+		gp102_pmu_restore_preos(&pmu);
+		assert(!pmu.falcon_held && !pmu.rtos_ready && g_puts == i + 1);
+		assert(g_gone == (i != 2));
+		assert(preos == (i == 2) && g_resets == preos);
+	}
 
 	free(ss.buf);
 }
@@ -973,9 +1148,44 @@ static void test_pmu_i2c_ina3221_power(void)
 	g_mock_ina_regs[0x04] = (u16)(1500 << 3);
 	g_mock_ina_regs[0x05] = (u16)(250 << 3);  /* 250 * 40uV = 10000uV -> 2A */
 	g_mock_ina_regs[0x06] = (u16)(1500 << 3);
+
+	/* Stale data registers can still yield a plausible positive total. */
+	mw = 123;
+	g_fail_ina_config = true;
+	assert(gp102_pmu_power_mw(&pmu.base, &mw) == -EIO);
+	assert(!pmu.ina_validated && mw == 123);
+	g_fail_ina_config = false;
+
+	for (u16 mode = 0; mode < 7; mode++) {
+		g_mock_ina_regs[0] = 0x7000 | mode;
+		assert(gp102_pmu_power_mw(&pmu.base, &mw) == -ENODATA);
+		assert(!pmu.ina_validated && mw == 123);
+	}
+	g_mock_ina_regs[0] = 0xffff;
+	assert(gp102_pmu_power_mw(&pmu.base, &mw) == -ENODATA);
+	assert(!pmu.ina_validated && mw == 123);
+
+	/* Channel two is off. Accept only a board using channels one and three. */
+	g_mock_ina_regs[0] = 0x5127;
+	assert(gp102_pmu_power_mw(&pmu.base, &mw) == -ENODATA);
+	assert(!pmu.ina_validated && mw == 123);
+	icc.pmu_sensor.rail_mask = BIT(0) | BIT(2);
+	assert(!gp102_pmu_power_mw(&pmu.base, &mw));
+	assert(pmu.ina_validated && mw == 36000U);
+
+	pmu.ina_validated = false;
+	icc.pmu_sensor.rail_mask = BIT(0);
+	g_mock_ina_regs[0] = 0x1127;
+	assert(gp102_pmu_power_mw(&pmu.base, &mw) == -ENODATA);
+	assert(!pmu.ina_validated && mw == 36000U);
+	icc.pmu_sensor.rail_mask = 0x7;
+	g_mock_ina_regs[0] = 0x7127;
 	assert(gp102_pmu_power_mw(&pmu.base, &mw) == 0);
 	assert(pmu.ina_validated);
 	assert(mw == 36000U);
+	g_ina_config_reads = 0;
+	assert(!gp102_pmu_power_mw(&pmu.base, &mw));
+	assert(!g_ina_config_reads && mw == 36000U);
 	g_mock_rpc_mode = 0;
 }
 
@@ -985,6 +1195,7 @@ int main(void)
 	test_pmu_fbq_rpc();
 	test_pmu_i2c_ina3221_power();
 	test_ltc_cbc_and_vmm();
+	test_host_iccsense_resume();
 	test_pmu_iccsense_power();
 	printf("PASS: nouveau GP10x PMU LS + FBQ RPC + LTC CBC + PMU power host tests\n");
 	return 0;
@@ -1026,6 +1237,11 @@ def main() -> int:
         "drop-cbc-bounds",
         "drop-once-clear",
         "drop-rpc-heap-check",
+        "ignore-ina-mode",
+        "reverse-ina-channels",
+        "ignore-ina-reset",
+        "ignore-host-write",
+        "ignore-host-mode",
         "drop-pmu-power-cap",
         "drop-pmu-power-plm-gate",
         "drop-580-msgq-seq",
