@@ -11835,6 +11835,7 @@ impl Firmware {
             }
             if !is_classic
                 && !self.spec.is_m5_family()
+                && self.spec.has_flag(CHIP_F_FABRIC_BRIDGE)
                 && !self.sgx_base.is_null()
                 && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64
             {
