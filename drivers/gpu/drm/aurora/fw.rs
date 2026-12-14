@@ -3593,6 +3593,9 @@ pub(crate) struct Firmware {
     sksm_pb_cpu: AtomicU64,
     sksm_policy_cpu: AtomicU64,
     m5_status_cfg_cpu: AtomicU64,
+    m5_cap_active: AtomicBool,
+    #[pin]
+    m5_power_cap: SpinLockIrq<power::M5PowerCap>,
     clpc_ctx: AtomicU64,
     /// Host-refill CPU frequency floor detector and actuator (`run_feed_work`).
     feed: FeedDetector,
@@ -3892,6 +3895,8 @@ impl Firmware {
                 sksm_pb_cpu: AtomicU64::new(0),
                 sksm_policy_cpu: AtomicU64::new(0),
                 m5_status_cfg_cpu: AtomicU64::new(0),
+                m5_cap_active: AtomicBool::new(false),
+                m5_power_cap <- new_spinlock_irq!(power::M5PowerCap::new()),
                 clpc_ctx: AtomicU64::new(0),
                 feed: FeedDetector::new(crate::fence::COMMAND_TIMESTAMP_HZ),
                 feed_qos: AtomicU64::new(0),
@@ -6985,6 +6990,7 @@ impl Firmware {
             shim::delayed_work_arm(self.m5_idle_work(), left as u32 + 1);
             return;
         }
+        self.service_m5_power_cap(true);
         self.release_m5_gating_hold();
     }
 
@@ -7450,11 +7456,76 @@ impl Firmware {
         }
     }
 
-    /// Lockless hot-path CLPC GPU demand poke (lifts DCS memory & fabric floor).
+    /// Lockless hot-path CLPC GPU demand poke (lifts DCS memory & fabric floor) and M5
+    /// low-power GPU cap propagation (`status_config` power target with Region C fallback).
     #[inline]
     pub(crate) fn poke_clpc(&self) {
         let p = self.clpc_ctx.load(Ordering::Acquire) as usize as *mut shim::ClpcCtx;
         shim::clpc_poke(p);
+        if self.spec.is_m5_family() {
+            self.service_m5_power_cap(false);
+        }
+    }
+
+    /// Apply or restore CLPC's low-power GPU cap on M5 (`drm/asahi` `d66564acbf5f`, `#5738`).
+    /// Uses `status_config` (`+0x150/+0x154/+0x16c` on G17X M5 Pro/Max) when populated by
+    /// firmware, falling back to `Region C + 0x88` when the status-config target is 0.
+    fn service_m5_power_cap(&self, restore: bool) {
+        if !self.spec.is_m5_family() {
+            return;
+        }
+        let clpc = self.clpc_ctx.load(Ordering::Acquire) as usize as *const shim::ClpcCtx;
+        let cap_mw = if restore { 0 } else { shim::clpc_power_cap(clpc) };
+        if cap_mw == 0 && !self.m5_cap_active.load(Ordering::Acquire) {
+            return;
+        }
+        let sc = self.m5_status_cfg_cpu.load(Ordering::Acquire) as usize as *mut u8;
+        let rc = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
+        if sc.is_null() || rc.is_null() {
+            return;
+        }
+        let [enable_off, target_off, reason_off] = power::m5_power_target_words(false);
+        let mut guard = self.m5_power_cap.lock();
+        // SAFETY: `sc` points into live M5 `priv_cluster` (`status_config`, `>= 0x6c0` bytes) and
+        // `rc` points into live M5 `RegionC` (`0x1ca0` bytes).
+        let (status_mw, rc_mw) = unsafe {
+            (
+                u32::from_le(core::ptr::read_volatile(sc.add(target_off).cast::<u32>())),
+                u32::from_le(core::ptr::read_volatile(
+                    rc.add(power::REGION_C_POWER_BUDGET).cast::<u32>(),
+                )),
+            )
+        };
+        let writes = guard.evaluate(cap_mw, status_mw, rc_mw);
+        let mut wrote = false;
+        if let Some((target_mw, reason)) = writes.status_target {
+            // SAFETY: offsets `[0x150, 0x154, 0x16c]` lie inside M5 `status_config`.
+            unsafe {
+                core::ptr::write_volatile(sc.add(target_off).cast::<u32>(), target_mw.to_le());
+                core::ptr::write_volatile(sc.add(reason_off).cast::<u32>(), reason.to_le());
+            }
+            shim::dsb_sy();
+            // SAFETY: publish target/reason before asserting enable.
+            unsafe {
+                core::ptr::write_volatile(sc.add(enable_off).cast::<u32>(), 1u32.to_le());
+            }
+            wrote = true;
+        }
+        if let Some(budget_mw) = writes.region_c_budget {
+            // SAFETY: `REGION_C_POWER_BUDGET` (`0x88`) lies inside M5 `RegionC`.
+            unsafe {
+                core::ptr::write_volatile(
+                    rc.add(power::REGION_C_POWER_BUDGET).cast::<u32>(),
+                    budget_mw.to_le(),
+                );
+            }
+            wrote = true;
+        }
+        if wrote {
+            shim::dsb_sy();
+        }
+        self.m5_cap_active
+            .store(guard.is_active(), Ordering::Release);
     }
 
     /// Locklessly account `submissions` (1 compute, 2 render) into M5 firmware's
@@ -11932,6 +12003,7 @@ impl Firmware {
         shim::delayed_work_cancel(self.classic_scrub_work());
         self.abort_all_slots(ENODEV);
         self.set_pmp_floor_busy(false);
+        self.service_m5_power_cap(true);
         self.release_m5_gating_hold();
 
         let is_classic = self.spec.is_classic();

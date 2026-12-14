@@ -15013,4 +15013,84 @@ mod tests {
         assert!(fw::classic_compute_share_capped(true, true, false));
         assert!(fw::classic_compute_share_capped(true, false, true));
     }
+
+    #[test]
+    fn test_m5_clpc_power_target_and_region_c_fallback() {
+        /* 1) Profile-selected status_config offsets (#5738 6f5eaa7770d1). */
+        assert_eq!(power::m5_power_target_words(true), [0x128, 0x12c, 0x144]);
+        assert_eq!(power::m5_power_target_words(false), [0x150, 0x154, 0x16c]);
+
+        /* 2) Populated status_config target (base M5): uncapped writes nothing; cap publishes
+         *    LOW_POWER and leaves Region C alone; initdata reset triggers re-publish; uncapped
+         *    restores maximum with RESTORE reason and disengages (d66564acbf5f). */
+        let mut cap = power::M5PowerCap::new();
+        assert!(!cap.is_active());
+        assert_eq!(
+            cap.evaluate(0, 30_000, 98_884),
+            power::M5CapWrites {
+                status_target: None,
+                region_c_budget: None,
+            }
+        );
+        assert_eq!(
+            cap.evaluate(15_000, 30_000, 98_884),
+            power::M5CapWrites {
+                status_target: Some((15_000, power::POWER_TARGET_REASON_LOW_POWER)),
+                region_c_budget: None,
+            }
+        );
+        assert!(cap.is_active());
+        /* Same cap with live word intact -> no duplicate write. */
+        assert_eq!(
+            cap.evaluate(15_000, 15_000, 98_884),
+            power::M5CapWrites {
+                status_target: None,
+                region_c_budget: None,
+            }
+        );
+        /* InitData re-init resets live word to 30_000 -> re-publishes 15_000. */
+        assert_eq!(
+            cap.evaluate(15_000, 30_000, 98_884),
+            power::M5CapWrites {
+                status_target: Some((15_000, power::POWER_TARGET_REASON_LOW_POWER)),
+                region_c_budget: None,
+            }
+        );
+        /* Uncapped/idle restores original maximum and disengages. */
+        assert_eq!(
+            cap.evaluate(0, 15_000, 98_884),
+            power::M5CapWrites {
+                status_target: Some((30_000, power::POWER_TARGET_REASON_RESTORE)),
+                region_c_budget: None,
+            }
+        );
+        assert!(!cap.is_active());
+
+        /* 3) Unset status_config target (0, as M5 Pro/Max ships +0x154): falls back to capping
+         *    Region C +0x88 and restores the calibrated maximum on uncapped/idle (fbc9a7d6f44c). */
+        let mut cap_pro = power::M5PowerCap::new();
+        assert_eq!(
+            cap_pro.evaluate(25_000, 0, 98_884),
+            power::M5CapWrites {
+                status_target: None,
+                region_c_budget: Some(25_000),
+            }
+        );
+        assert!(cap_pro.is_active());
+        assert_eq!(
+            cap_pro.evaluate(25_000, 0, 25_000),
+            power::M5CapWrites {
+                status_target: None,
+                region_c_budget: None,
+            }
+        );
+        assert_eq!(
+            cap_pro.evaluate(0, 0, 25_000),
+            power::M5CapWrites {
+                status_target: None,
+                region_c_budget: Some(98_884),
+            }
+        );
+        assert!(!cap_pro.is_active());
+    }
 }
