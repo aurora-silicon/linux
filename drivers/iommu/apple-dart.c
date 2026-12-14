@@ -10335,7 +10335,7 @@ int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool fl
 	u32 status;
 	int ret;
 
-	if (dart->hw->type == DART_T8020)
+	if (dart->hw->type == DART_T8020 || dart->hw->type == DART_T6000)
 		return apple_dart_t8020_display_streams(dart, streams, on, flush);
 	if (of_device_is_compatible(dev->of_node, "apple,t8112-dart"))
 		return apple_dart_t8112_display_streams(dart, streams, on, flush);
