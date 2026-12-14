@@ -45,6 +45,8 @@ type Result<T = ()> = std::result::Result<T, Error>;
 const EIO: Error = -5;
 
 mod uapi {
+    pub const drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES: u32 = 1 << 4;
+    pub const drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES: u32 = 1 << 5;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS: u32 = 1 << 6;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS: u32 = 1 << 7;
     pub const drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS: u32 = 1 << 8;
