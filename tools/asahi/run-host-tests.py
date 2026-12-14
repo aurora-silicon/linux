@@ -308,7 +308,8 @@ ASAHI_TESTS = {
                                    'drop-vm-close-unplug-guard',
                                    'drop-vm-access-unplug-guard',
                                    'drop-gem-mmap-unplug-guard',
-                                   'eager-mode-config-cleanup'), out()),
+                                   'eager-mode-config-cleanup',
+                                   'drop-ioctl-unplug-guard'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',

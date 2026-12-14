@@ -126,6 +126,7 @@ def build_source(mutation: str | None) -> str:
     fn_disp_create = extract_function(disp_c, "nouveau_display_create")
     fn_disp_conn_fini = extract_function(disp_c, "nouveau_display_connectors_fini_hw")
     fn_disp_destroy = extract_function(disp_c, "nouveau_display_destroy")
+    fn_drm_ioctl = extract_function(drm_c, "nouveau_drm_ioctl")
     fn_nv50_disp_destroy = extract_function(nv50_disp_c, "nv50_display_destroy")
     fn_nv04_disp_destroy = extract_function(nv04_disp_c, "nv04_display_destroy")
     fn_nv04_crtc_destroy = extract_function(nv04_crtc_c, "nv_crtc_destroy")
@@ -233,6 +234,11 @@ def build_source(mutation: str | None) -> str:
         fn_disp_destroy = fn_disp_destroy.replace(
             "drm_kms_helper_poll_fini(dev);",
             "drm_kms_helper_poll_fini(dev);\n\tdrm_mode_config_cleanup(dev);",
+        )
+    elif mutation == "drop-ioctl-unplug-guard":
+        fn_drm_ioctl = fn_drm_ioctl.replace(
+            "if (!drm_dev_enter(dev, &idx))\n\t\treturn -ENODEV;",
+            "idx = 42;",
         )
 
     return f"""
@@ -552,8 +558,17 @@ struct nouveau_bo {{
 	struct drm_gem_object *r_obj;
 }};
 
+struct drm_minor {{
+	struct drm_device *dev;
+}};
+
 struct drm_file {{
 	struct nouveau_cli *cli;
+	struct drm_minor *minor;
+}};
+
+struct file {{
+	void *private_data;
 }};
 
 struct nvif_vmm_obj {{
@@ -1026,6 +1041,38 @@ static void mock_disp_dtor(struct drm_device *dev)
 {fn_disp_conn_fini}
 
 {fn_disp_destroy}
+
+#define DRM_COMMAND_BASE 0x40
+#define DRM_NOUVEAU_NVIF 0x07
+#define _IOC_NR(cmd) ((cmd) & 0xffU)
+#define _IOC_SIZE(cmd) (((cmd) >> 16) & 0x3fffU)
+#define __user
+#define EACCES 13
+
+static int g_abi16_ioctl_calls;
+static int g_core_drm_ioctl_calls;
+
+static int nouveau_abi16_ioctl(struct drm_file *filp, void __user *data, u32 size)
+{{
+	(void)data;
+	(void)size;
+	assert(!filp->minor->dev->unplugged);
+	assert(filp->cli && !filp->cli->freed);
+	g_abi16_ioctl_calls++;
+	return 0;
+}}
+
+static long drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{{
+	struct drm_file *filp = file->private_data;
+	(void)cmd;
+	(void)arg;
+	assert(!filp->minor->dev->unplugged);
+	g_core_drm_ioctl_calls++;
+	return 0;
+}}
+
+{fn_drm_ioctl}
 
 {fn_gem_mmap}
 
@@ -1592,6 +1639,39 @@ int main(void)
 	assert(disp_ddev.mode_config_cleaned);
 	assert(g_mode_config_cleanup_warns == 0);
 
+	/*
+	 * Post-unplug ioctls (especially DRM_NOUVEAU_NVIF which bypasses
+	 * drm_ioctl()) must return -ENODEV before touching pm_runtime or
+	 * nouveau_abi16_ioctl() / freed cli.
+	 */
+	struct drm_device ioctl_ddev = {{ .unplugged = true, .dev = &pci_dev }};
+	struct drm_minor ioctl_minor = {{ .dev = &ioctl_ddev }};
+	struct nouveau_cli ioctl_cli = {{ .freed = true }};
+	struct drm_file ioctl_filp = {{ .cli = &ioctl_cli, .minor = &ioctl_minor }};
+	struct file ioctl_file = {{ .private_data = &ioctl_filp }};
+	unsigned int nvif_cmd = (DRM_COMMAND_BASE + DRM_NOUVEAU_NVIF) | (24U << 16);
+	unsigned int other_cmd = (DRM_COMMAND_BASE + 0x00U);
+
+	g_runtime_get = 0;
+	g_runtime_err = 0;
+	g_abi16_ioctl_calls = 0;
+	g_core_drm_ioctl_calls = 0;
+	assert(nouveau_drm_ioctl(&ioctl_file, nvif_cmd, 0) == -ENODEV);
+	assert(nouveau_drm_ioctl(&ioctl_file, other_cmd, 0) == -ENODEV);
+	assert(g_runtime_get == 0);
+	assert(g_abi16_ioctl_calls == 0);
+	assert(g_core_drm_ioctl_calls == 0);
+
+	/* Live device ioctls still dispatch normally */
+	ioctl_ddev.unplugged = false;
+	ioctl_cli.freed = false;
+	assert(nouveau_drm_ioctl(&ioctl_file, nvif_cmd, 0) == 0);
+	assert(nouveau_drm_ioctl(&ioctl_file, other_cmd, 0) == 0);
+	assert(g_runtime_get == 2);
+	assert(g_abi16_ioctl_calls == 1);
+	assert(g_core_drm_ioctl_calls == 1);
+	assert(ioctl_ddev.enter_depth == 2);
+
 	printf("nouveau-surprise-removal-tests: ALL PASSED\\n");
 	return 0;
 }}
@@ -1628,6 +1708,7 @@ def main() -> int:
             "drop-vm-access-unplug-guard",
             "drop-gem-mmap-unplug-guard",
             "eager-mode-config-cleanup",
+            "drop-ioctl-unplug-guard",
         ],
     )
     args = ap.parse_args()
