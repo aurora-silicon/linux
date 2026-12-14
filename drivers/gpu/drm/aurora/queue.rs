@@ -7392,11 +7392,14 @@ const KEPT_COMPUTE_NS: u64 = 300_000_000;
 /// `fail_stalled_replay`, g17/timeout.rs:31-35, g17/queue/render.rs:3343-3358).
 const REPLAY_STALL_NS: u64 = 10_000_000_000;
 
-const TIER3_EMPTY_BACKLOG_NEXT: Next = Next::Idle;
+#[inline]
+fn tier3_empty_backlog_next() -> Next {
+    Next::Idle
+}
 
 #[cfg(CONFIG_KUNIT)]
-pub(crate) const fn tier3_empty_backlog_terminates() -> bool {
-    matches!(TIER3_EMPTY_BACKLOG_NEXT, Next::Idle)
+pub(crate) fn tier3_empty_backlog_terminates() -> bool {
+    matches!(tier3_empty_backlog_next(), Next::Idle)
 }
 
 /// What a pass over the backlog left (`Queue::kick_core`).
@@ -8915,7 +8918,7 @@ impl Queue {
         out: &mut OutFenceLease<'_>,
     ) -> Result<Next> {
         let Some((prod_bytes, _)) = submission else {
-            return Ok(TIER3_EMPTY_BACKLOG_NEXT);
+            return Ok(tier3_empty_backlog_next());
         };
         let _gate = match self.fw.enter_kick_gate() {
             Ok(g) => g,
