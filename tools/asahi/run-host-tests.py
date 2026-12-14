@@ -64,7 +64,7 @@ ASAHI_TESTS = {
     'amdgpu-vcn-rlc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-vcn-header-bounds', 'drop-rlc-csb-enomem'), out()),
     'nouveau-gp10x-reclock-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('drop-fbvddq-match-guard', 'drop-gddr5-type04-req', 'drop-fbpa-fuse-mask'), out()),
+        + mutations('--mutation', ('drop-fbvddq-match-guard', 'drop-gddr5-type04-req', 'drop-fbpa-fuse-mask', 'drop-qdr-mr8-bits', 'drop-nonqdr-stepdown-r200'), out()),
     'amdgpu-vm-16k-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-subpage-offset', 'drop-spanned-contiguity',
                                    'drop-rom-nonposted'), out()),
@@ -166,6 +166,8 @@ ASAHI_TESTS = {
                                    'drop-idle-hysteresis',
                                    'drop-unpark-on-pin',
                                    'unpark-while-busy',
+                                   'drop-force-boot-mclk-lock',
+                                   'drop-force-boot-ebusy-retry',
                                    'drop-fb-active-guard',
                                    'drop-pfifo-chsw-guard',
                                    'drop-runlist-pending-guard',
@@ -234,6 +236,14 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('keep-fb-null-intr',
                                    'keep-pmu-null-intr',
                                    'keep-therm-null-intr'), out()),
+    'nouveau-gp10x-vfe-oc-tests.py': [(out(), PASS)]
+        + mutations('--mutate', ('drop-factory-delta',
+                                 'apply-delta-before-fmax',
+                                 'drop-delta-range-check',
+                                 'drop-delta-bounds-check',
+                                 'drop-multi-image-bounds',
+                                 'truncate-mhz-before-khz',
+                                 'coarse-min-uv-search'), out()),
     'nouveau-gp10x-vfe-range-tests.py': [(out(), PASS)]
         + mutations('--mutate', ('drop-volt-max-clamp',
                                  'drop-volt-min-clamp',
@@ -1216,7 +1226,7 @@ ASAHI_TESTS = {
         '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',
                        'root-populate', 'uncharged-compute', 'charged-kit'], []),
     'asahi-idle-vm-reclaim-feature-tests.py': [([], PASS)] + mutations(
-        '--mutation', ['drop-g17', 'drop-m5', 'report-g16'], []),
+        '--mutation', ['drop-g16', 'drop-g17', 'drop-m5', 'report-g15'], []),
     'asahi-held-ceiling-tests.py': [([], PASS)] + mutations(
         '--mutation', ['skip-populate', 'skip-g16-ledger', 'no-unregister',
                        'late-unregister', 'every-bind-looks',

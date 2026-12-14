@@ -1185,12 +1185,12 @@ impl File {
                 size
             );
         })?;
-        // Large G17 user objects are populated in full by the first VM_BIND.
+        // Large G16/G17 user objects are populated in full by the first VM_BIND.
         // Let them release clean page cache, but do not swap out the rest of
         // the system for them folio by folio. Userspace can evict its BO
         // cache and retry after ENOMEM.
         let pages_bounded_reclaim =
-            gem::user_pages_bounded_reclaim(size, reg_data.gpu.as_any().is::<crate::g17::Gpu>());
+            gem::user_pages_bounded_reclaim(size, Self::supports_residency_control(reg_data));
         let gem = gem::new_object(
             device,
             size,
@@ -1337,9 +1337,13 @@ impl File {
         Ok(0)
     }
 
-    /// Whether this GPU takes residency requests (DRM_IOCTL_ASAHI_GEM_RESIDENCY): only G17 user
+    /// Whether this GPU takes residency requests (DRM_IOCTL_ASAHI_GEM_RESIDENCY): G16 and G17 user
     /// VMs release idle memory under pressure.
     fn supports_residency_control(reg_data: &driver::AsahiDrmRegistrationData<'_>) -> bool {
+        #[cfg(CONFIG_DRM_ASAHI_G16)]
+        if reg_data.gpu.as_any().is::<crate::g16::Gpu>() {
+            return true;
+        }
         reg_data.gpu.as_any().is::<crate::g17::Gpu>()
     }
 
