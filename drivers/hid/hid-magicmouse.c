@@ -394,7 +394,8 @@ struct effect_job {
  * @mtp_c1fe: Whether the MTP trackpad sends the J700 C1FE report layout.
  * @mtp_tool_res: Tool ellipse units per mm in the raw report, zero if unknown.
  * @mtp_paths: Slot matching method for an unconfigured contact sequence.
- * @mtp_palm: Contact capabilities decoded from the trackpad node.
+ * @mtp_touch_states: The controller declares stable path IDs and touch states.
+ * @mtp_landed: Paths that have already touched the surface.
  * @mtp_palm_ids: MTP contact IDs reported as palms until they lift.
  * @mtp_palm_classed: MTP contact IDs the controller classed as palms in the
  *                    previous report.
@@ -437,7 +438,8 @@ struct magicmouse_sc {
 	bool tp26_button;
 	bool mtp_c1fe;
 	u16 mtp_tool_res;
-	struct mtp_palm_config mtp_palm;
+	bool mtp_touch_states;
+	DECLARE_BITMAP(mtp_landed, U8_MAX + 1);
 	enum mtp_path_mode mtp_paths;
 	DECLARE_BITMAP(mtp_palm_ids, U8_MAX + 1);
 	DECLARE_BITMAP(mtp_palm_classed, U8_MAX + 1);
@@ -1237,7 +1239,8 @@ static void magicmouse_tp26_update_palms(struct magicmouse_sc *msc,
 
 		if (!magicmouse_tp26_touching(c))
 			continue;
-		signal = magicmouse_mtp_palm_signal(&magicmouse_tp26_caps, c->class, 0, 0, 0, true);
+		signal = c->class == MAGICMOUSE_TP26_CLASS_PALM ?
+			 MTP_PALM_CANDIDATE : MTP_PALM_CLEAR;
 		magicmouse_mtp_record_path(msc->mtp_palm_ids, msc->mtp_palm_classed,
 					   palms, candidates, c->id, signal);
 	}
@@ -1251,10 +1254,7 @@ static bool magicmouse_mtp_skip_force(struct magicmouse_sc *msc, u8 id,
 	if (!magicmouse_mtp_excludes_click(msc->mtp_palm_ids, msc->mtp_palm_classed, id))
 		return false;
 
-	/* Explicit tool-area rules already exclude the first report
-	 * even during a drag. Keep their existing release behaviour.
-	 */
-	if (!msc->mtp_palm.immediate_release && !test_bit(id, msc->mtp_palm_ids))
+	if (!test_bit(id, msc->mtp_palm_ids))
 		sample->palm_pending = true;
 	return true;
 }
@@ -1404,7 +1404,7 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 	struct input_dev *input = msc->input;
 	struct magicmouse_haptic_contact haptic_contacts[MAX_CONTACTS];
 	struct tp_finger *f;
-	struct mtp_palm_config cfg;
+	bool touch_states;
 	struct magicmouse_force_sample force = {};
 	unsigned int n_haptic = 0;
 	int i, n, ret;
@@ -1436,30 +1436,34 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 
 	if (atomic_xchg(&msc->mtp_palm_reset, 0)) {
 		msc->mtp_paths = MTP_PATH_UNDECIDED;
+		bitmap_zero(msc->mtp_landed, U8_MAX + 1);
 		bitmap_zero(msc->mtp_palm_ids, U8_MAX + 1);
 		bitmap_zero(msc->mtp_palm_classed, U8_MAX + 1);
 	}
 
-	cfg = msc->mtp_palm;
-	if (!magicmouse_mtp_palms_enabled(&cfg) && !msc->mtp_c1fe) {
-		if (!magicmouse_mtp_select_paths(&msc->mtp_paths,
+	touch_states = msc->mtp_touch_states;
+	/* C1FE has path states but no verified standard hand class. */
+	if (!msc->mtp_c1fe) {
+		if (!magicmouse_mtp_select_paths(&msc->mtp_paths, touch_states,
 						(const struct tp_finger *)(data + hdr_sz),
 						num_fingers))
 			return 0;
+
 		/* Process empty frames too, to retire the previous paths. */
-		if (msc->mtp_paths != MTP_PATH_POSITION)
-			cfg = magicmouse_mtp_fallback(msc->mtp_tool_res);
-	}
-	if (magicmouse_mtp_palms_enabled(&cfg)) {
-		magicmouse_mtp_update_palms(&cfg, msc->mtp_palm_ids,
-					    msc->mtp_palm_classed,
-					    data + hdr_sz, num_fingers);
+		touch_states = msc->mtp_paths != MTP_PATH_POSITION;
+		if (touch_states) {
+			struct mtp_palm_config cfg = magicmouse_mtp_limits(msc->mtp_tool_res);
+
+			magicmouse_mtp_update_palms(&cfg, msc->mtp_palm_ids,
+						    msc->mtp_palm_classed, msc->mtp_landed,
+						    data + hdr_sz, num_fingers);
+		}
 	}
 
 	n = 0;
 	for (i = 0; i < num_fingers; i++) {
 		f = (struct tp_finger *)(data + hdr_sz + i * touch_sz);
-		if (!magicmouse_mtp_on_surface(cfg.touch_states, f))
+		if (!magicmouse_mtp_on_surface(touch_states, f))
 			continue;
 
 		hid_dbg(hdev, "ev x:%04x y:%04x\n", le16_to_int(f->abs_x),
@@ -1470,7 +1474,7 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 		n++;
 	}
 
-	if (!cfg.touch_states)
+	if (!touch_states)
 		input_mt_assign_slots(input, msc->tracking_ids, msc->pos, n, 0);
 
 	for (i = 0; i < n; i++) {
@@ -1478,7 +1482,7 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 		int tool;
 
 		f = (struct tp_finger *)(data + hdr_sz + idx * touch_sz);
-		if (cfg.touch_states) {
+		if (touch_states) {
 			/*
 			 * The firmware tracks each contact under a path ID
 			 * until it leaves the pad, so keep it in that ID's
@@ -1506,7 +1510,7 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 			 * click threshold on its own. As on macOS, a resting
 			 * hand neither clicks nor deepens a click, while a
 			 * finger of the other hand still does: leave out
-			 * contacts excluded by the DT palm rules or wider than
+			 * contacts classed as possible palms or wider than
 			 * libinput's palm touch-size threshold.
 			 */
 			palm = magicmouse_mtp_skip_force(msc, magicmouse_mtp_contact_id(f), &force);
@@ -3289,14 +3293,9 @@ static void magicmouse_teardown_haptics(struct magicmouse_sc *msc)
 }
 #endif
 
-static void magicmouse_parse_mtp_dt(struct hid_device *hdev,
-				    struct magicmouse_sc *msc,
-				    struct device_node *np)
+static void magicmouse_parse_mtp_dt(struct magicmouse_sc *msc, struct device_node *np)
 {
-	bool has_classes, has_debounce, has_tool_area;
-	u32 palm_area[2];
-	u32 class_major, large_major, resolution;
-	int rules = 0;
+	u32 resolution;
 
 	if (!np)
 		return;
@@ -3305,54 +3304,8 @@ static void magicmouse_parse_mtp_dt(struct hid_device *hdev,
 	    resolution > 0 && resolution <= S16_MAX)
 		msc->mtp_tool_res = resolution;
 
-	/* The J700 trackpad sends a different report layout. */
 	msc->mtp_c1fe = of_device_is_compatible(np, "apple,j700-multitouch");
-	/*
-	 * The record's touch state and path ID (decoded on a J815 against
-	 * macOS) are a property of the trackpad's firmware; the J700 records
-	 * carry them too.
-	 */
-	msc->mtp_palm.touch_states = of_property_read_bool(np, "apple,touch-states");
-	if (msc->mtp_c1fe)
-		return;
-
-	has_tool_area = of_property_present(np, "apple,palm-tool-area");
-	has_classes = of_property_read_bool(np, "apple,palm-classes");
-	has_debounce = of_property_read_bool(np, "apple,palm-debounce");
-	rules = has_tool_area + has_classes + has_debounce;
-	if (rules > 1)
-		hid_warn(hdev, "multiple MTP palm rules in DT; ignoring lower-precedence rules\n");
-
-	if (has_tool_area) {
-		if (!of_property_read_u32_array(np, "apple,palm-tool-area",
-						palm_area, 2) &&
-		    palm_area[0] < palm_area[1] && palm_area[1] <= S16_MAX) {
-			msc->mtp_palm = magicmouse_mtp_area_limits(msc->mtp_palm.touch_states,
-								   palm_area[0], palm_area[1]);
-		} else {
-			hid_warn(hdev, "invalid apple,palm-tool-area; palm rule disabled\n");
-		}
-	} else if (has_classes) {
-		if (!of_property_read_u32(np, "apple,palm-class-tool-major",
-					  &class_major) &&
-		    class_major >= 1 && class_major <= S16_MAX) {
-			int ret;
-
-			ret = of_property_read_u32(np, "apple,palm-tool-major", &large_major);
-			if (ret || !large_major || large_major > S16_MAX) {
-				if (ret != -EINVAL)
-					hid_warn(hdev, "invalid apple,palm-tool-major ignored\n");
-				large_major = 0;
-			}
-			msc->mtp_palm = magicmouse_mtp_class_limits(msc->mtp_palm.touch_states,
-								    class_major, large_major);
-		} else {
-			hid_warn(hdev, "apple,palm-classes requires valid apple,palm-class-tool-major\n");
-		}
-	} else if (has_debounce) {
-		msc->mtp_palm.classes = MTP_HAND_RANGE;
-		msc->mtp_palm.class_flicker = true;
-	}
+	msc->mtp_touch_states = of_property_read_bool(np, "apple,touch-states");
 }
 
 static struct hid_report *magicmouse_register_report(struct hid_device *hdev,
@@ -3389,7 +3342,7 @@ static int magicmouse_probe(struct hid_device *hdev,
 		struct device_node *np;
 
 		np = of_get_child_by_name(dev_of_node(hdev->dev.parent), "multi-touch");
-		magicmouse_parse_mtp_dt(hdev, msc, np);
+		magicmouse_parse_mtp_dt(msc, np);
 		of_node_put(np);
 	}
 
@@ -4265,75 +4218,38 @@ static int magicmouse_test_timestamp(struct input_dev *input, unsigned int type,
 #if IS_ENABLED(CONFIG_OF)
 static void test_mtp_contact_properties(struct kunit *test)
 {
-	__be32 limits[] = { cpu_to_be32(1200), cpu_to_be32(2200) };
 	__be32 res = cpu_to_be32(100);
 	struct property states = { .name = "apple,touch-states" };
 	struct property width = {
 		.name = "apple,tool-resolution", .length = sizeof(res),
 		.value = &res, .next = &states,
 	};
-	struct property area = {
-		.name = "apple,palm-tool-area", .length = sizeof(limits),
-		.value = limits, .next = &width,
-	};
-	struct property large = {
-		.name = "apple,palm-tool-major", .length = sizeof(limits[1]),
-		.value = &limits[1], .next = &states,
-	};
-	struct property floor = {
-		.name = "apple,palm-class-tool-major", .length = sizeof(limits[0]),
-		.value = limits, .next = &large,
-	};
-	struct property classes = { .name = "apple,palm-classes", .next = &floor };
-	struct property flicker = { .name = "apple,palm-debounce", .next = &width };
-	struct device_node node = { .properties = &area };
-	struct magicmouse_lifecycle_state *st;
+	struct device_node node = { .properties = &width };
 	struct magicmouse_sc *msc;
 
-	st = magicmouse_lifecycle_setup(test, BUS_HOST, HOST_VENDOR_ID_APPLE,
-					0, HID_TYPE_SPI_MOUSE);
 	msc = kunit_kzalloc(test, sizeof(*msc), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, msc);
-	magicmouse_parse_mtp_dt(st->hdev, msc, &node);
+	magicmouse_parse_mtp_dt(msc, &node);
 	KUNIT_EXPECT_EQ(test, msc->mtp_tool_res, 100);
-	KUNIT_EXPECT_TRUE(test, msc->mtp_palm.touch_states);
-	KUNIT_EXPECT_TRUE(test, msc->mtp_palm.immediate_release);
-	KUNIT_EXPECT_EQ(test, msc->mtp_palm.classes, MTP_HAND_SET);
-	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&msc->mtp_palm, 1, 2201, 0, 0, false),
-			MTP_PALM_CLEAR);
+	KUNIT_EXPECT_TRUE(test, msc->mtp_touch_states);
 
-	/* The older class binding can confirm an oversize tool even during hover. */
-	memset(msc, 0, sizeof(*msc));
-	node.properties = &classes;
-	magicmouse_parse_mtp_dt(st->hdev, msc, &node);
-	KUNIT_EXPECT_EQ(test, msc->mtp_tool_res, 0);
-	KUNIT_EXPECT_EQ(test, msc->mtp_palm.classes, MTP_HAND_RANGE);
-	KUNIT_EXPECT_EQ(test, msc->mtp_palm.min_tool, 1201);
-	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&msc->mtp_palm, 1, 2200, 0, 0, false),
-			MTP_PALM_CLEAR);
-	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&msc->mtp_palm, 1, 2201, 0, 0, false),
-			MTP_PALM_CONFIRMED);
-
-	memset(msc, 0, sizeof(*msc));
-	node.properties = &flicker;
+	msc->mtp_tool_res = 0;
 	res = cpu_to_be32(S16_MAX + 1);
-	magicmouse_parse_mtp_dt(st->hdev, msc, &node);
+	magicmouse_parse_mtp_dt(msc, &node);
 	KUNIT_EXPECT_EQ(test, msc->mtp_tool_res, 0);
-	KUNIT_EXPECT_TRUE(test, msc->mtp_palm.class_flicker);
-	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&msc->mtp_palm, 13, 0, 0, 0, false),
-			MTP_PALM_CANDIDATE);
 }
 
-static void check_mtp_light_palm_landing(struct kunit *test, bool configured)
+static void check_mtp_light_palm_landing(struct kunit *test, bool legacy)
 {
-	__be32 limit = cpu_to_be32(1200);
+	/* An older DTB must not override the common landing rule. */
+	__be32 limit = cpu_to_be32(2475);
 	struct property states = { .name = "apple,touch-states" };
 	struct property floor = {
 		.name = "apple,palm-class-tool-major", .length = sizeof(limit),
 		.value = &limit, .next = &states,
 	};
 	struct property classes = { .name = "apple,palm-classes", .next = &floor };
-	struct device_node node = { .properties = configured ? &classes : &states };
+	struct device_node node = { .properties = legacy ? &classes : &states };
 	struct {
 		struct tp_header header;
 		struct tp_finger fingers[3];
@@ -4349,7 +4265,7 @@ static void check_mtp_light_palm_landing(struct kunit *test, bool configured)
 	KUNIT_ASSERT_NOT_NULL(test, msc);
 	msc->hdev = st->hdev;
 	hid_set_drvdata(st->hdev, msc);
-	magicmouse_parse_mtp_dt(st->hdev, msc, &node);
+	magicmouse_parse_mtp_dt(msc, &node);
 	st->input = input_allocate_device();
 	KUNIT_ASSERT_NOT_NULL(test, st->input);
 	msc->input = st->input;
