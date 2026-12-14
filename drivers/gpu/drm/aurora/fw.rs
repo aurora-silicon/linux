@@ -4667,12 +4667,12 @@ impl Firmware {
 
     pub(crate) fn submit_tier3_compute(
         &self,
-        vm_asid: u32,
+        vm: &Arc<crate::vm::Vm>,
         usc_exec_base: u64,
         decoded: &crate::ring::DecodedCmd,
     ) -> Result {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
-        rt.submit_compute_sync(vm_asid, usc_exec_base, decoded, &self.crashed)
+        rt.submit_compute_sync(vm, usc_exec_base, decoded, &self.crashed)
     }
 
     pub(crate) fn submit_tier3_render(

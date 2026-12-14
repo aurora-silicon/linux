@@ -63,6 +63,21 @@ pub(crate) const TIER3_BOOT_CLIENT_LOW_VA: u64 = 0x20_0010_0000;
 /// Sits in L1[7] above `spec.vm_end` (`0x6f_ffff_8000`) and fits 32-bit `va >> 15`
 /// (`0x00e0_0000..`) required by `v27_2_buffer::encode_block_descriptor`.
 pub(crate) const TIER3_TVB_LOWER_BASE: u64 = 0x70_0000_0000;
+/// Per-VM lower TTB0 VA for the Tier 3 compute preemption buffer (CDM expects 39-bit
+/// lower client-context VAs, matching `submit_boot_job`'s `TIER3_BOOT_CLIENT_LOW_VA`).
+pub(crate) const TIER3_COMP_PREEMPT_LOWER_BASE: u64 = 0x71_0000_0000;
+/// Per-VM lower TTB0 VAs for Tier 3 render GPU client buffers (`scene_scratch` 2 MiB,
+/// `tpc_buf` 1 MiB, `tilemap_buf` 4 MiB, `aux_fb` 32 KiB). Must live in lower TTB0 so
+/// hardware flag bits OR'd into `tvb_heapmeta` (bit 63) and `preempt_buf3` (bit 50) do
+/// not collide with upper TTB1 sign-extension bits.
+pub(crate) const TIER3_RENDER_SCENE_SCRATCH_VA: u64 = 0x71_0100_0000;
+pub(crate) const TIER3_RENDER_TPC_VA: u64 = 0x71_0120_0000;
+pub(crate) const TIER3_RENDER_TILEMAP_VA: u64 = 0x71_0130_0000;
+pub(crate) const TIER3_RENDER_AUX_FB_VA: u64 = 0x71_0170_0000;
+/// SGX MMU fault registers (matching `drivers/gpu/drm/asahi/regs.rs`).
+const SGX_FAULT_INFO_G13_G14G: usize = 0x17030;
+const SGX_FAULT_INFO_G14X: usize = 0xd8c0;
+const SGX_FAULT_ADDR_G14X: usize = 0xd8c8;
 /// Fixed queue capacity written at `positions + 0x50`.
 const QUEUE_CAPACITY: u32 = 0x500;
 /// Event slots assigned to the Tier 3 compute / TA / 3D DM queues.
@@ -459,6 +474,12 @@ impl Tier3RenderState {
             .iter()
             .find(|(u, _)| *u == uid)
             .map_or(0, |(_, cnt)| *cnt);
+        if start_idx == 0 {
+            vm.map_internal_pages(TIER3_RENDER_SCENE_SCRATCH_VA, &self.pb.scene_scratch.pages)?;
+            vm.map_internal_pages(TIER3_RENDER_TPC_VA, &self.pb.tpc_buf.pages)?;
+            vm.map_internal_pages(TIER3_RENDER_TILEMAP_VA, &self.pb.tilemap_buf.pages)?;
+            vm.map_internal_pages(TIER3_RENDER_AUX_FB_VA, &self.pb.aux_fb.pages)?;
+        }
         for blk_idx in start_idx..self.allocated_blocks {
             let blk = self.tvb_blocks.get(blk_idx as usize).ok_or(EINVAL)?;
             vm.map_internal_pages(Self::tvb_block_va(blk_idx), &blk.pages)?;
@@ -533,7 +554,9 @@ struct Tier3SubmitInner {
     comp_pool: KBox<Tier3CompPool>,
     render: KBox<Tier3RenderState>,
     comp_slot_stamp: [u32; v27_2_abi::POOL_SLOTS],
-    last_comp_asid: u32,
+    mapped_comp_vms: KVec<u64>,
+    last_comp_vm_uid: u64,
+    sequence: u64,
 }
 
 /// Complete live Tier 3 (G13/G14) firmware 27.2 runtime owned by `Firmware`.
@@ -802,6 +825,38 @@ impl Tier3Runtime {
         })
     }
 
+    fn sgx_read64(&self, off: usize) -> Option<u64> {
+        if self.sgx_base.is_null() || self.sgx_size < (off + 8) as u64 {
+            return None;
+        }
+        // SAFETY: `off + 8 <= sgx_size` checked above.
+        Some(u64::from_le(unsafe {
+            core::ptr::read_volatile(self.sgx_base.add(off).cast::<u64>())
+        }))
+    }
+
+    fn read_fault_regs(&self) -> (Option<u64>, Option<u64>) {
+        if !self.gpu_powered() {
+            return (None, None);
+        }
+        if self.layout.wide_core_mask {
+            (
+                self.sgx_read64(SGX_FAULT_INFO_G14X),
+                self.sgx_read64(SGX_FAULT_ADDR_G14X),
+            )
+        } else {
+            (self.sgx_read64(SGX_FAULT_INFO_G13_G14G), None)
+        }
+    }
+
+    fn tx_ring_has_space(&self, ring_idx: usize) -> bool {
+        let st = &self.channels[2 * ring_idx];
+        shim::dsb_ld();
+        let prod = rd32_vol(st.cpu, 0x20);
+        let cons = rd32_vol(st.cpu, 0x00);
+        prod < V27_2_RING_RECORDS && ((prod + 1) % V27_2_RING_RECORDS) != cons
+    }
+
     fn publish_tx_submission(
         &self,
         ring_idx: usize,
@@ -1060,7 +1115,9 @@ impl Tier3Runtime {
                 comp_pool: Tier3CompPool::new(&pool, layout, preempt1)?,
                 render: Tier3RenderState::new(&pool, layout)?,
                 comp_slot_stamp: [0; v27_2_abi::POOL_SLOTS],
-                last_comp_asid: 0,
+                mapped_comp_vms: KVec::new(),
+                last_comp_vm_uid: 0,
+                sequence: 1,
             },
             GFP_KERNEL,
         )?;
@@ -1251,28 +1308,64 @@ impl Tier3Runtime {
     /// Submit one decoded UAPI compute command on Tier 3 firmware 27.2.
     pub(crate) fn submit_compute_sync(
         &self,
-        vm_asid: u32,
+        vm: &Arc<Vm>,
         usc_exec_base: u64,
         decoded: &DecodedCmd,
         crashed: &AtomicI32,
     ) -> Result {
         if !self.healthy.load(Ordering::Acquire) {
+            if !self.raw_dev.is_null() {
+                // SAFETY: `raw_dev` is live for the lifetime of `Tier3Runtime`.
+                let dev: &kernel::device::Device =
+                    unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                dev_err!(dev, "Tier 3 compute rejected: runtime unhealthy\n");
+            }
             return Err(ENODEV);
         }
         let _comp_guard = self.compute_lock.lock();
         let start_rec = self.recovery_gen.load(Ordering::Acquire);
+        let vm_asid = vm.asid();
+        let vm_uid = vm.uid();
         let c = &decoded.compute;
         /* User timestamps live in TTB0; keep zero until TTB1 timestamp mapping is wired. */
         let user_ts = [0u64; 2];
-        let (slot, stamp_val, trk_cpu, cur_cpu) = {
+        let (slot, stamp_val, trk_cpu, cur_cpu, head_at_sub) = {
             let mut s = self.submit.lock();
-            if s.last_comp_asid != vm_asid {
+            if !s.mapped_comp_vms.iter().any(|&u| u == vm_uid) {
+                if let Err(e) =
+                    vm.map_internal_pages(TIER3_COMP_PREEMPT_LOWER_BASE, &s.comp_pool.preempt_buf.pages)
+                {
+                    if !self.raw_dev.is_null() {
+                        // SAFETY: `raw_dev` is live.
+                        let dev: &kernel::device::Device =
+                            unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                        dev_err!(
+                            dev,
+                            "Tier 3 compute preempt lower-VA map failed: asid={} err={:?}\n",
+                            vm_asid,
+                            e,
+                        );
+                    }
+                    return Err(e);
+                }
+                if s.mapped_comp_vms.len() >= 128 {
+                    let _ = s.mapped_comp_vms.remove(0);
+                }
+                s.mapped_comp_vms.push(vm_uid, GFP_KERNEL)?;
+            }
+            if s.last_comp_vm_uid != vm_uid {
                 slice_mut(&s.comp_pool.preempt_buf).fill(0);
-                s.last_comp_asid = vm_asid;
+                shim::dsb_sy();
+                s.last_comp_vm_uid = vm_uid;
+            }
+            if !self.tx_ring_has_space(V27_2_CHAN_COMPUTE_PRIO2) {
+                return Err(EBUSY);
             }
             let off = s.comp_pool.state.allocate().ok_or(EBUSY)?;
             let slot = off.slot;
             let stamp_val = s.compute_queue.next_stamp();
+            let seq = s.sequence;
+            s.sequence = s.sequence.wrapping_add(1);
             // SAFETY: `off.tracking` and `off.cursor` lie within `tracking` / `cursors` allocations.
             let trk_cpu = unsafe { s.comp_pool.tracking.cpu.add(off.tracking) };
             // SAFETY: as above.
@@ -1305,11 +1398,11 @@ impl Tier3Runtime {
                 compute_state: self.compute_state_va,
                 stamp_value: stamp_val,
                 context: vm_asid,
-                sequence: 0,
+                sequence: seq,
                 cdm_base: c.cdm_ctrl_stream_base,
                 cdm_end: c.cdm_ctrl_stream_end,
                 usc_base: usc_exec_base,
-                preempt: s.comp_pool.preempt_buf.gpu_va,
+                preempt: TIER3_COMP_PREEMPT_LOWER_BASE,
                 preempt1: s.comp_pool.preempt1,
                 user_timestamps: user_ts,
                 helper_binary: 0,
@@ -1329,20 +1422,33 @@ impl Tier3Runtime {
             shim::dsb_sy();
 
             let first = !s.compute_queue.announced;
-            let head = s.compute_queue.push_command(cmd_va)?;
-            s.comp_pool.state.publish(slot);
-            s.comp_slot_stamp[slot] = stamp_val;
-            self.publish_tx_submission(
+            let head = match s.compute_queue.push_command(cmd_va) {
+                Ok(h) => h,
+                Err(e) => {
+                    s.comp_pool.state.cancel(slot);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = self.publish_tx_submission(
                 V27_2_CHAN_COMPUTE_PRIO2,
                 2,
                 s.compute_queue.queue.gpu_va,
                 head as u16,
                 s.compute_queue.event_slot as u8,
                 first,
-            )?;
+            ) {
+                s.comp_pool.state.cancel(slot);
+                return Err(e);
+            }
+            s.comp_pool.state.publish(slot);
+            s.comp_slot_stamp[slot] = stamp_val;
             s.compute_queue.announced = true;
-            self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2)?;
-            (slot, stamp_val, trk_cpu, cur_cpu)
+            if let Err(e) = self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2) {
+                s.comp_slot_stamp[slot] = 0;
+                s.comp_pool.state.retire(slot, true);
+                return Err(e);
+            }
+            (slot, stamp_val, trk_cpu, cur_cpu, head)
         };
 
         let res = self.wait_cond(5000, crashed, || {
@@ -1363,6 +1469,34 @@ impl Tier3Runtime {
         } else {
             res
         };
+        if let Err(e) = res {
+            if !self.raw_dev.is_null() {
+                let (ustamp, ret_cur) = {
+                    let s = self.submit.lock();
+                    (
+                        s.compute_queue.read_user_stamp(),
+                        s.compute_queue.retired_cursor(),
+                    )
+                };
+                // SAFETY: `raw_dev` is live.
+                let dev: &kernel::device::Device =
+                    unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                dev_err!(
+                    dev,
+                    "Tier 3 compute wait failed: err={:?} asid={} stamp={:#x} ustamp={:#x} head={} retired={} fender={:?} rec={}->{} crashed={}\n",
+                    e,
+                    vm_asid,
+                    stamp_val,
+                    ustamp,
+                    head_at_sub,
+                    ret_cur,
+                    self.fender_word(),
+                    start_rec,
+                    self.recovery_gen.load(Ordering::Acquire),
+                    crashed.load(Ordering::Acquire),
+                );
+            }
+        }
         let acked = res.is_ok() && self.retire_tracking_pair(trk_cpu, cur_cpu, crashed);
         let mut s = self.submit.lock();
         if s.comp_slot_stamp[slot] == stamp_val {
@@ -1501,8 +1635,6 @@ impl Tier3Runtime {
                 s.render.published_blocks,
                 s.render.allocated_blocks,
             );
-            s.render.counter_seq = s.render.counter_seq.wrapping_add(1);
-            wr32_vol(s.render.pb.counter.cpu, 0, s.render.counter_seq);
             let pb_params = v27_2_buffer::build_pb_info_params(
                 tok.slot,
                 s.render.pb.page_list.gpu_va,
@@ -1517,7 +1649,7 @@ impl Tier3Runtime {
             )
             .map_err(|_| EINVAL)?;
 
-            let scratch_base = s.render.pb.scene_scratch.gpu_va;
+            let scratch_base = TIER3_RENDER_SCENE_SCRATCH_VA;
             let heapmeta_va = scratch_base + 0x4000;
             let preempt_va = scratch_base + 0x40000;
             let scene_refs = scratch_layout.build_scene_refs(
@@ -1525,8 +1657,8 @@ impl Tier3Runtime {
                 scratch_base,
                 s.render.pb.stats.gpu_va,
                 s.render.pb.kernel_buf.gpu_va,
-                s.render.pb.tilemap_buf.gpu_va,
-                s.render.pb.tpc_buf.gpu_va,
+                TIER3_RENDER_TILEMAP_VA,
+                TIER3_RENDER_TPC_VA,
                 heapmeta_va,
                 preempt_va,
                 0,
@@ -1554,13 +1686,16 @@ impl Tier3Runtime {
                 slot: s.fs_queue.event_slot,
             };
 
+            let ta_seq = s.sequence;
+            let fs_seq = ta_seq.wrapping_add(1);
+            s.sequence = ta_seq.wrapping_add(2);
             let ta_common = Common {
                 cmd_va: ta_cmd_va,
                 stream_va: ta_stream_va,
                 tracking: ta_trk_va,
                 timestamps: ta_ts_va,
                 context: vm_asid,
-                sequence: 0,
+                sequence: ta_seq,
                 stamp_value: ta_stamp,
             };
             let fs_common = Common {
@@ -1569,7 +1704,7 @@ impl Tier3Runtime {
                 tracking: fs_trk_va,
                 timestamps: fs_ts_va,
                 context: vm_asid,
-                sequence: 0,
+                sequence: fs_seq,
                 stamp_value: fs_stamp,
             };
 
@@ -1585,7 +1720,7 @@ impl Tier3Runtime {
                 scene27_va,
                 control_word_va,
                 info_va,
-                aux_fb_va: s.render.pb.aux_fb.gpu_va,
+                aux_fb_va: TIER3_RENDER_AUX_FB_VA,
                 usc_base: usc_exec_base,
                 family,
                 layout: &self.layout.render,
@@ -1682,6 +1817,7 @@ impl Tier3Runtime {
                 .map_err(|_| EINVAL)?;
             }
 
+            let empty_att = Attachments::default();
             v27_2_render::encode_vertex(
                 slice_mut(&s.render.ta[bidx].cmd),
                 slice_mut(&s.render.ta[bidx].stream),
@@ -1693,7 +1829,7 @@ impl Tier3Runtime {
                 fs_stamp,
                 fs_qinfo.slot,
                 vtx_ts,
-                &att,
+                &empty_att,
             )
             .map_err(|_| EINVAL)?;
             v27_2_render::encode_own_barrier(
@@ -1753,6 +1889,9 @@ impl Tier3Runtime {
             )?;
             s.ta_queue.announced = true;
             self.send_doorbell(TA_DOORBELL)?;
+            s.render.counter_seq = s.render.counter_seq.wrapping_add(1);
+            wr32_vol(s.render.pb.counter.cpu, 0, s.render.counter_seq);
+            shim::dsb_sy();
             if pb_op.is_some() {
                 s.render.pb_initialized = true;
                 s.render.published_blocks = s.render.allocated_blocks;
@@ -1760,6 +1899,20 @@ impl Tier3Runtime {
             Ok(())
             })();
             if let Err(e) = submit_res {
+                if !self.raw_dev.is_null() {
+                    // SAFETY: `raw_dev` is live.
+                    let dev: &kernel::device::Device =
+                        unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                    dev_err!(
+                        dev,
+                        "Tier 3 render publish failed: err={:?} asid={} slot={} {}x{}\n",
+                        e,
+                        vm_asid,
+                        tok.slot,
+                        r.width_px,
+                        r.height_px,
+                    );
+                }
                 s.render.active_render_vm = None;
                 s.render.pb_slots.release(tok);
                 return Err(e);
@@ -1785,6 +1938,37 @@ impl Tier3Runtime {
         } else {
             res
         };
+        if let Err(e) = res {
+            if !self.raw_dev.is_null() {
+                let (ta_u, fs_u, ta_r, fs_r) = {
+                    let s = self.submit.lock();
+                    (
+                        s.ta_queue.read_user_stamp(),
+                        s.fs_queue.read_user_stamp(),
+                        s.ta_queue.retired_cursor(),
+                        s.fs_queue.retired_cursor(),
+                    )
+                };
+                // SAFETY: `raw_dev` is live.
+                let dev: &kernel::device::Device =
+                    unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                dev_err!(
+                    dev,
+                    "Tier 3 render wait failed: err={:?} asid={} fs_stamp={:#x} ta_u={:#x} fs_u={:#x} ta_ret={} fs_ret={} fender={:?} rec={}->{} crashed={}\n",
+                    e,
+                    vm_asid,
+                    fs_stamp,
+                    ta_u,
+                    fs_u,
+                    ta_r,
+                    fs_r,
+                    self.fender_word(),
+                    start_rec,
+                    self.recovery_gen.load(Ordering::Acquire),
+                    crashed.load(Ordering::Acquire),
+                );
+            }
+        }
         if res.is_ok() {
             let _ = self.retire_tracking_pair(ta_trk_cpu, ta_cur_cpu, crashed);
             let _ = self.retire_tracking_pair(fs_trk_cpu, fs_cur_cpu, crashed);
@@ -1829,6 +2013,34 @@ impl Tier3Runtime {
                     DecodedEvent::Fault
                     | DecodedEvent::Timeout { .. }
                     | DecodedEvent::ChannelError => {
+                        if !self.raw_dev.is_null() {
+                            let (finfo, faddr) = self.read_fault_regs();
+                            let phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
+                            let mut snap = [(0u32, 0u32); 4];
+                            for (i, entry) in snap.iter_mut().enumerate() {
+                                let off = self.layout.recovery_snapshot + 8 * i;
+                                let flags = rd32_vol(self.control.cpu, off);
+                                if (flags & 1) == 0 {
+                                    break;
+                                }
+                                let target = rd32_vol(self.control.cpu, off + 4);
+                                *entry = (flags, target);
+                            }
+                            // SAFETY: `raw_dev` is live.
+                            let dev: &kernel::device::Device =
+                                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                            dev_err!(
+                                dev,
+                                "Tier 3 fw event: {:?} phase={} rec={} fender={:?} fault_info={:#x?} fault_addr={:#x?} snap={:#x?}\n",
+                                ev,
+                                phase,
+                                self.recovery_gen.load(Ordering::Acquire),
+                                self.fender_word(),
+                                finfo,
+                                faddr,
+                                snap,
+                            );
+                        }
                         self.answer_recovery_if_open();
                     }
                 }
@@ -1869,6 +2081,16 @@ impl Tier3Runtime {
                     break;
                 }
                 if start.elapsed() >= Delta::from_millis(500) {
+                    if !self.raw_dev.is_null() {
+                        // SAFETY: `raw_dev` is live.
+                        let dev: &kernel::device::Device =
+                            unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                        dev_err!(
+                            dev,
+                            "Tier 3 recovery phase 3 timeout (phase={}); marking unhealthy\n",
+                            rd32_vol(self.control.cpu, self.layout.recovery_phase),
+                        );
+                    }
                     self.healthy.store(false, Ordering::Release);
                     self.recovery_gen.fetch_add(1, Ordering::AcqRel);
                     return;

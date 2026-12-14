@@ -15757,4 +15757,40 @@ mod tests {
         assert_eq!(v27_2_abi::queue_head(128, 125, 0, 2), Ok(127));
         assert_eq!(v27_2_abi::queue_head(128, 127, 2, 2), Ok(1));
     }
+
+    #[test]
+    fn test_tier3_lower_ttb0_and_isolation() {
+        /* Compute preempt and render client buffers must sit in lower 39-bit TTB0 L1[7]
+         * above VM_END_39BIT, non-overlapping, and with hardware flag bits 50 & 63 clear. */
+        let ranges: [(u64, u64); 5] = [
+            (v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE, 0x10_0000),
+            (v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA, 0x20_0000),
+            (v27_2_rt::TIER3_RENDER_TPC_VA, 0x10_0000),
+            (v27_2_rt::TIER3_RENDER_TILEMAP_VA, 0x40_0000),
+            (v27_2_rt::TIER3_RENDER_AUX_FB_VA, 0x8000),
+        ];
+        for &(base, size) in &ranges {
+            assert!(base >= v27_2_rt::TIER3_TVB_LOWER_BASE + 0x400_0000);
+            assert!(base + size < 0x80_0000_0000);
+            assert_eq!(base & (1u64 << 63), 0);
+            assert_eq!(base & (1u64 << 50), 0);
+        }
+        for i in 0..ranges.len() {
+            for j in (i + 1)..ranges.len() {
+                assert!(
+                    ranges[i].0 + ranges[i].1 <= ranges[j].0
+                        || ranges[j].0 + ranges[j].1 <= ranges[i].0
+                );
+            }
+        }
+
+        /* Only Tier 3 G14X (scene_control_words non-empty) shares kernel TTB1 in user ASIDs;
+         * G13 and G14G keep user TTB1 isolated on empty_ttb1_dma. */
+        for id in [0x8103u32, 0x6000, 0x6001, 0x8112] {
+            assert!(!ok!(chip::lookup_by_id(id)).tier3_shares_kernel_ttb1());
+        }
+        for id in [0x6020u32, 0x6021] {
+            assert!(ok!(chip::lookup_by_id(id)).tier3_shares_kernel_ttb1());
+        }
+    }
 }

@@ -1776,12 +1776,14 @@ impl Uat {
             (free, generation)
         };
 
-        let kpt_dma = if self.spec.uat_mode == UatMode::PublishedRoots || self.spec.is_tier3() {
+        let share_kpt = self.spec.uat_mode == UatMode::PublishedRoots
+            || self.spec.tier3_shares_kernel_ttb1();
+        let kpt_dma = if share_kpt {
             self.kernel_pt.lock().l1_dma
         } else {
             0
         };
-        let ttb1_val = if self.spec.is_tier3() {
+        let ttb1_val = if self.spec.tier3_shares_kernel_ttb1() {
             user_ttb1_entry(UatMode::PublishedRoots, kpt_dma, self.empty_ttb1_dma, slot)
         } else {
             user_ttb1_entry(self.spec.uat_mode, kpt_dma, self.empty_ttb1_dma, slot)

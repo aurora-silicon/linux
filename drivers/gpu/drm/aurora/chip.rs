@@ -77,6 +77,9 @@ pub(crate) const CHIP_F_CLASSIC_RING_HEADER: u32 = 1 << 11;
 /// (stock `Config::render_beside_long_compute`, linux#5575 / linux#5589). Left unset on parts
 /// where same-VM render + long compute loses the device (T8132, T8122).
 pub(crate) const CHIP_F_RENDER_BESIDE_LONG_COMPUTE: u32 = 1 << 12;
+/// Tier 3 G14X (`scene_control_words` non-empty) shares kernel TTB1 in user contexts;
+/// G13 and G14G keep user TTB1 isolated on the empty L1 table.
+pub(crate) const CHIP_F_TIER3_SHARE_KERNEL_TTB1: u32 = 1 << 13;
 
 /// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
 /// page whether it is powered, under the handoff lock (stock g16/hw.rs:1155-1159).
@@ -806,6 +809,11 @@ impl ChipSpec {
     }
 
     #[inline]
+    pub(crate) const fn tier3_shares_kernel_ttb1(&self) -> bool {
+        self.is_tier3() && self.has_flag(CHIP_F_TIER3_SHARE_KERNEL_TTB1)
+    }
+
+    #[inline]
     pub(crate) const fn is_classic_or_tier3(&self) -> bool {
         self.is_classic() || self.is_tier3()
     }
@@ -1322,6 +1330,7 @@ const fn tier3_39(
     variant: char,
     uat_oas_bits: u32,
     default_sgx_phys: u64,
+    extra_flags: u32,
 ) -> ChipSpec {
     ChipSpec {
         name,
@@ -1333,7 +1342,7 @@ const fn tier3_39(
         uat_mode: UatMode::PplHandoff,
         classic_abi: ClassicWireAbi::Tier3,
         host_block: HostBlockMode::None,
-        flags: CHIP_F_CLEAN_TABLES,
+        flags: CHIP_F_CLEAN_TABLES | extra_flags,
         first_user_asid: 1,
         last_user_asid: 63,
         max_tile_buffer_bytes: 32768,
@@ -1359,12 +1368,28 @@ const fn tier3_39(
 }
 
 pub(crate) static CHIPS: [ChipSpec; 13] = [
-    tier3_39("Apple G13G (M1)", 0x8103, 13, 'G', 40, 0x02_0400_0000),
-    tier3_39("Apple G13S (M1 Pro)", 0x6000, 13, 'S', 42, 0x04_0400_0000),
-    tier3_39("Apple G13C (M1 Max)", 0x6001, 13, 'C', 42, 0x04_0400_0000),
-    tier3_39("Apple G14G (M2)", 0x8112, 14, 'G', 40, 0x02_0400_0000),
-    tier3_39("Apple G14S (M2 Pro)", 0x6020, 14, 'S', 42, 0x04_0400_0000),
-    tier3_39("Apple G14C (M2 Max)", 0x6021, 14, 'C', 42, 0x04_0400_0000),
+    tier3_39("Apple G13G (M1)", 0x8103, 13, 'G', 40, 0x02_0400_0000, 0),
+    tier3_39("Apple G13S (M1 Pro)", 0x6000, 13, 'S', 42, 0x04_0400_0000, 0),
+    tier3_39("Apple G13C (M1 Max)", 0x6001, 13, 'C', 42, 0x04_0400_0000, 0),
+    tier3_39("Apple G14G (M2)", 0x8112, 14, 'G', 40, 0x02_0400_0000, 0),
+    tier3_39(
+        "Apple G14S (M2 Pro)",
+        0x6020,
+        14,
+        'S',
+        42,
+        0x04_0400_0000,
+        CHIP_F_TIER3_SHARE_KERNEL_TTB1,
+    ),
+    tier3_39(
+        "Apple G14C (M2 Max)",
+        0x6021,
+        14,
+        'C',
+        42,
+        0x04_0400_0000,
+        CHIP_F_TIER3_SHARE_KERNEL_TTB1,
+    ),
     classic_42(
         "Apple G15G (M3)",
         0x8122,

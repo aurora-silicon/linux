@@ -8919,30 +8919,65 @@ impl Queue {
         };
         let _gate = match self.fw.enter_kick_gate() {
             Ok(g) => g,
-            Err(e) => return self.kick_failed(e, false, outputs, out).map(|()| Next::Done),
+            Err(e) => {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "Tier 3 kick gate failed: qid={} err={:?}\n",
+                    self.id,
+                    e,
+                );
+                return self.kick_failed(e, false, outputs, out).map(|()| Next::Done);
+            }
         };
         let wait_ms = self.wait_timeout_ms();
         for f in waits.iter() {
             if let Err(e) = shim::fence_wait(f.raw(), wait_ms) {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "Tier 3 kick wait fence failed: qid={} err={:?}\n",
+                    self.id,
+                    e,
+                );
                 return self.kick_failed(e, false, outputs, out).map(|()| Next::Done);
             }
         }
         for f in inputs.iter() {
             if let Err(e) = shim::fence_wait(f.raw(), wait_ms) {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "Tier 3 kick input fence failed: qid={} err={:?}\n",
+                    self.id,
+                    e,
+                );
                 return self.kick_failed(e, false, outputs, out).map(|()| Next::Done);
             }
         }
         let mut g = self.inner.lock();
         if g.destroyed || self.vm.is_faulted() {
+            let destroyed = g.destroyed;
             drop(g);
+            dev_err!(
+                self.dev.as_ref(),
+                "Tier 3 kick rejected: qid={} destroyed={} vm_faulted={}\n",
+                self.id,
+                destroyed,
+                self.vm.is_faulted(),
+            );
             return self
                 .kick_failed(EIO, false, outputs, out)
                 .map(|()| Next::Done);
         }
         if !self.fw.is_healthy() {
+            let err = self.fw.stopped_error();
             drop(g);
+            dev_err!(
+                self.dev.as_ref(),
+                "Tier 3 kick rejected: qid={} fw_unhealthy err={:?}\n",
+                self.id,
+                err,
+            );
             return self
-                .kick_failed(self.fw.stopped_error(), false, outputs, out)
+                .kick_failed(err, false, outputs, out)
                 .map(|()| Next::Done);
         }
         // SAFETY: `ring_vmap_ptr` maps `self.ring_bytes` bytes for the lifetime of `self`.
@@ -8976,6 +9011,14 @@ impl Queue {
             g.cmds_scratch = cmds;
             g.pkt_buf = pkt_buf;
             drop(g);
+            dev_err!(
+                self.dev.as_ref(),
+                "Tier 3 kick decode failed: qid={} err={:?} cons={:#x} prod={:#x}\n",
+                self.id,
+                e,
+                tmp_cons,
+                prod_bytes,
+            );
             return self.kick_failed(e, false, outputs, out).map(|()| Next::Done);
         }
         if !cmds.is_empty() {
@@ -8985,12 +9028,13 @@ impl Queue {
         let asid = self.vm.asid();
         let usc_base = self.usc_exec_base;
         let mut any_submitted = false;
+        let mut failed_pkt = 0u16;
         let mut exec_res: Result = Ok(());
         for cmd in cmds.iter() {
             let r = match u32::from(cmd.pkt_type) {
                 x if x == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE => {
                     any_submitted = true;
-                    self.fw.submit_tier3_compute(asid, usc_base, cmd)
+                    self.fw.submit_tier3_compute(&self.vm, usc_base, cmd)
                 }
                 x if x == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER => {
                     any_submitted = true;
@@ -8999,6 +9043,7 @@ impl Queue {
                 _ => Ok(()),
             };
             if let Err(e) = r {
+                failed_pkt = cmd.pkt_type;
                 exec_res = Err(e);
                 break;
             }
@@ -9009,6 +9054,15 @@ impl Queue {
         g.pkt_buf = pkt_buf;
         drop(g);
         if let Err(e) = exec_res {
+            dev_err!(
+                self.dev.as_ref(),
+                "Tier 3 kick exec failed: qid={} asid={} pkt={} any_sub={} err={:?}\n",
+                self.id,
+                asid,
+                failed_pkt,
+                any_submitted,
+                e,
+            );
             return self
                 .kick_failed(e, any_submitted, outputs, out)
                 .map(|()| Next::Done);
