@@ -2863,6 +2863,13 @@ static int cd321x_switch_power_state(struct tps6598x *tps, u8 target_state)
 	if (ret)
 		return ret;
 
+	/*
+	 * A completed S3 command may have taken effect even if the readback
+	 * fails. Let .complete send S0 on that path as well.
+	 */
+	if (target_state == TPS_SYSTEM_POWER_STATE_S3)
+		container_of(tps, struct cd321x, tps)->ssps_s3_sent = true;
+
 	ret = tps6598x_read8(tps, TPS_REG_SYSTEM_POWER_STATE, &state);
 	if (ret)
 		return ret;
