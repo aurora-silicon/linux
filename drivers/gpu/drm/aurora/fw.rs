@@ -3283,7 +3283,8 @@ pub(crate) struct Firmware {
     sksm_compute_active: AtomicBool,
     m5_gating_held: AtomicBool,
     /// Edge-tracked GPU busy state reported to `apple_pmp_floor_gpu_activity` (linux#5387).
-    pmp_floor_busy: AtomicBool,
+    #[pin]
+    pmp_floor_busy: SpinLockIrq<bool>,
 
     shmem_ready: AtomicI32,
     crashed: AtomicI32,
@@ -3579,7 +3580,7 @@ impl Firmware {
                 ),
                 sksm_compute_active: AtomicBool::new(false),
                 m5_gating_held: AtomicBool::new(false),
-                pmp_floor_busy: AtomicBool::new(false),
+                pmp_floor_busy <- new_spinlock_irq!(false),
                 shmem_ready: AtomicI32::new(0),
                 crashed: AtomicI32::new(0),
                 init_acked: AtomicBool::new(false),
@@ -5027,6 +5028,7 @@ impl Firmware {
             shim::hrtimer_arm(self.stamp_rescan());
         }
         if retired != 0 {
+            self.clear_pmp_floor_if_drained();
             self.note_m5_busy();
             self.progress.notify();
             self.sweep_quarantine_soon();
@@ -6249,7 +6251,7 @@ impl Firmware {
         let drained = !slots.iter().flatten().any(|e| e.slot.in_flight() > 0);
         drop(slots);
         if drained {
-            self.set_pmp_floor_busy(false);
+            self.clear_pmp_floor_if_drained();
             if self.spec.is_classic() {
                 self.classic_power_drained();
             }
@@ -6306,6 +6308,7 @@ impl Firmware {
         }
         drop(slots);
         if retired != 0 {
+            self.clear_pmp_floor_if_drained();
             self.note_m5_busy();
             self.sweep_quarantine_soon();
             self.maybe_queue_feed_work();
@@ -6327,10 +6330,30 @@ impl Firmware {
     /// counts as busy, and from `classic_power_work` while the governor has something to check.
     /// A changed state is written to the three GLOBALS selectors before the publication's
     /// doorbell.
-    /// Report GPU busy/idle transitions to the Apple PMP memory floor on edges only (linux#5387).
+    /// Report GPU busy/idle transitions to the Apple PMP memory floor on edges only (linux#5387),
+    /// serialized under `pmp_floor_busy` so concurrent submits and idle drains cannot invert edges.
     pub(crate) fn set_pmp_floor_busy(&self, busy: bool) {
-        if self.pmp_floor_busy.swap(busy, Ordering::AcqRel) != busy {
+        let mut cur = self.pmp_floor_busy.lock();
+        if *cur != busy {
+            *cur = busy;
             shim::pmp_floor_gpu_activity(busy);
+        }
+    }
+
+    /// Re-verify drain under `pmp_floor_busy` -> `slots` and clear PMP busy if nothing remains in
+    /// flight. Must be called without holding `slots`.
+    fn clear_pmp_floor_if_drained(&self) {
+        let mut cur = self.pmp_floor_busy.lock();
+        if !*cur {
+            return;
+        }
+        let drained = {
+            let slots = self.slots.lock();
+            !slots.iter().flatten().any(|e| e.slot.in_flight() > 0)
+        };
+        if drained {
+            *cur = false;
+            shim::pmp_floor_gpu_activity(false);
         }
     }
 
