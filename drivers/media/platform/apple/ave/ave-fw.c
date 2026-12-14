@@ -63,6 +63,7 @@ static const u32 ave_known_text_crc[] = {
 	0x460c7a7c, /* encoder firmware 6070.11.1 / T6000 */
 	AVE_FW_TEXT_CRC_T6001_6070, /* encoder firmware 6070.11.1 / T6001 */
 	0x25bfd039, /* encoder firmware 6070.11.1 / T8112 */
+	AVE_FW_TEXT_CRC_T6020_6070, /* encoder firmware 6070.11.1 / T6020 */
 	AVE_FW_TEXT_CRC_T6021_6070, /* encoder firmware 6070.11.1 / T6021 */
 	AVE_FW_TEXT_CRC_T6022_6070, /* encoder firmware 6070.11.1 / T6022 */
 };

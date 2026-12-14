@@ -719,7 +719,7 @@ struct apple_dcp {
     unsigned int nr_notch_twins; u32 notch_rows, notch_panel_rows; u8 notch_policy; bool notch_owned, notch_free_offered;
     struct dcp_display_mode *modes;
     struct { bool holding, stopped; } announce;
-    bool ext_backlight, has_panel, iomfb_template_pq;
+    bool ext_backlight, has_panel, iomfb_template_pq, fw27_vrr_live;
     u32 ext_bl_min, ext_bl_max;
     /* External pipes carry no internal panel identity. */
     void *panel_identity;

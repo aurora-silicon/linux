@@ -264,6 +264,8 @@ enum ave_opcode {
  * build strings differ, so the CRC does.
  */
 #define AVE_FW_TEXT_CRC_T8152_26B7124 0x535c446a
+/* H14S 22G74, with the DATA link at TEXT 0x423c zeroed. */
+#define AVE_FW_TEXT_CRC_T6020_6070 0x346cd097
 /* H14C 6070.11.1, with the 64-bit DATA link at 0x423c zeroed. */
 #define AVE_FW_TEXT_CRC_T6021_6070 0x0d56db87
 

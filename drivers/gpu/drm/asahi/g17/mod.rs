@@ -3432,6 +3432,11 @@ impl gpu::Gpu for Gpu {
         }
         if variant.m5_commands {
             let mut features = M5_FEATURES;
+            // Gen1 registers on resource-list queues. Legacy render suffixes
+            // cannot populate these queues, so keep RENDER_RAY_QUERY clear.
+            if variant.ray_traversal && self.shared.m5_board.is_some_and(|b| b.g17p_regs()) {
+                features |= uapi::DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES as u64;
+            }
             if !queue::render::m5_render_submission::depth_msaa_compression_enabled() {
                 features &= !M5_MSAA_COMPRESSION_FEATURES;
             }

@@ -2471,15 +2471,17 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 	if (!ret)
 		ret = of_changeset_update_prop_string(cs, mbox, "status", "okay");
 	/*
-	 * Enable each display crossbar. T8122 crossbars hold ps_atcN_usb (and
-	 * its parent ps_atcN_common) via runtime PM while an output is
-	 * selected; older crossbars without runtime PM keep ps_atcN_common on.
+	 * Enable each display crossbar. T8122 and T6031 crossbars hold
+	 * ps_atcN_usb (and its parent ps_atcN_common) via runtime PM while an
+	 * output is selected; older crossbars without runtime PM keep
+	 * ps_atcN_common on.
 	 */
 	for (i = 0; i < nxbar && !ret; i++) {
 		if (!gate_node_in(xbar, i, xbar[i]))
 			ret = of_changeset_update_prop_string(cs, xbar[i], "status", "okay");
 		if (!ret && !gate_node_in(common, i, common[i]) &&
 		    !of_device_is_compatible(xbar[i], "apple,t8122-display-crossbar") &&
+		    !of_device_is_compatible(xbar[i], "apple,t6031-display-crossbar") &&
 		    !of_property_read_bool(common[i], "apple,always-on"))
 			ret = of_changeset_add_prop_bool(cs, common[i], "apple,always-on");
 	}

@@ -14,10 +14,12 @@
 #ifdef DCP_IND_USERSPACE
 #include <stdbool.h>
 #include <stdint.h>
+typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int16_t s16;
+typedef int64_t s64;
 #else
 #include <linux/types.h>
 #endif
@@ -111,6 +113,104 @@ static inline bool dcp_ind_slot_clears(bool frame, bool presented)
 static inline u64 dcp_ind_confirms(struct dcp_ind_presentation shown)
 {
 	return shown.mask ? shown.gen : 0;
+}
+
+/* Values of CAPTURE_PRIVACY_* mask bits, kept here for the userspace build. */
+#define DCP_IND_MASK_CAMERA	(1U << 0)
+#define DCP_IND_MASK_MIC	((1U << 1) | (1U << 2))
+
+/* Userspace-visible state reported in /sys/class/drm/cardN-eDP-M/capture_indicator. */
+enum dcp_ind_visible_state {
+	DCP_IND_STATE_OFF,
+	DCP_IND_STATE_CAMERA,
+	DCP_IND_STATE_MIC,
+	DCP_IND_STATE_BOTH,
+};
+
+/* Userspace-visible style reported in /sys/class/drm/cardN-eDP-M/capture_indicator. */
+enum dcp_ind_visible_style {
+	DCP_IND_VISIBLE_NONE,
+	DCP_IND_VISIBLE_DOT,
+	DCP_IND_VISIBLE_OUTLINE,
+	DCP_IND_VISIBLE_BAR,
+};
+
+/* Snapshot of what is currently visible on the panel, in active-mode pixels. */
+struct dcp_ind_visible {
+	u8 state;
+	u8 style;
+	u16 x, y, width, height;
+};
+
+static inline struct dcp_ind_visible
+dcp_ind_visible_from_frame(u32 mask, bool used_dot, enum dcp_ind_panel panel,
+			   u16 scanout_y, u16 x, u16 y, u16 width, u16 height)
+{
+	bool cam = !!(mask & DCP_IND_MASK_CAMERA);
+	bool mic = !!(mask & DCP_IND_MASK_MIC);
+	u8 state, style;
+
+	if ((!cam && !mic) || !width || !height)
+		return (struct dcp_ind_visible){};
+
+	if (cam && mic)
+		state = DCP_IND_STATE_BOTH;
+	else if (cam)
+		state = DCP_IND_STATE_CAMERA;
+	else
+		state = DCP_IND_STATE_MIC;
+
+	if (used_dot)
+		style = DCP_IND_VISIBLE_DOT;
+	else if (panel == DCP_IND_PANEL_BASIC || scanout_y)
+		style = DCP_IND_VISIBLE_BAR;
+	else
+		style = DCP_IND_VISIBLE_OUTLINE;
+
+	return (struct dcp_ind_visible){
+		.state = state,
+		.style = style,
+		.x = x,
+		.y = y,
+		.width = width,
+		.height = height,
+	};
+}
+
+static inline bool dcp_ind_visible_equal(struct dcp_ind_visible a,
+					 struct dcp_ind_visible b)
+{
+	return a.state == b.state && a.style == b.style &&
+	       a.x == b.x && a.y == b.y &&
+	       a.width == b.width && a.height == b.height;
+}
+
+static inline const char *dcp_ind_visible_state_name(u8 state)
+{
+	switch (state) {
+	case DCP_IND_STATE_CAMERA:
+		return "camera";
+	case DCP_IND_STATE_MIC:
+		return "mic";
+	case DCP_IND_STATE_BOTH:
+		return "both";
+	default:
+		return "off";
+	}
+}
+
+static inline const char *dcp_ind_visible_style_name(u8 style)
+{
+	switch (style) {
+	case DCP_IND_VISIBLE_DOT:
+		return "dot";
+	case DCP_IND_VISIBLE_OUTLINE:
+		return "outline";
+	case DCP_IND_VISIBLE_BAR:
+		return "bar";
+	default:
+		return "none";
+	}
 }
 
 #endif /* DCP_INDICATOR_H */

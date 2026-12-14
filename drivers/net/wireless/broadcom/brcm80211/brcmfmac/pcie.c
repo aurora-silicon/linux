@@ -1016,16 +1016,16 @@ brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *devinfo, u32 htod_mb_data)
  * using it and reset the chip the way the debugfs "reset" entry does, which
  * reloads the firmware and registers the interfaces again. A firmware that
  * keeps dying is left alone after BRCMF_PCIE_RECOVERY_MAX resets in
- * BRCMF_PCIE_RECOVERY_WINDOW_S seconds.
+ * BRCMF_PCIE_RECOVERY_WINDOW_S seconds. Returns true when it starts a reset.
  */
-static void brcmf_pcie_fw_died(struct brcmf_pciedev_info *devinfo,
+static bool brcmf_pcie_fw_died(struct brcmf_pciedev_info *devinfo,
 			       const char *reason)
 {
 	struct device *dev = &devinfo->pdev->dev;
 	struct brcmf_bus *bus = dev_get_drvdata(dev);
 
 	if (xchg(&devinfo->fw_dead, true))
-		return;
+		return false;
 
 	if (!devinfo->recoveries ||
 	    time_after(jiffies, devinfo->recovery_window +
@@ -1037,7 +1037,7 @@ static void brcmf_pcie_fw_died(struct brcmf_pciedev_info *devinfo,
 		brcmf_err(bus, "firmware died (%s), %d resets in %d s, not resetting again\n",
 			  reason, BRCMF_PCIE_RECOVERY_MAX,
 			  BRCMF_PCIE_RECOVERY_WINDOW_S);
-		return;
+		return false;
 	}
 
 	brcmf_err(bus, "firmware died (%s), resetting the chip (%u/%u)\n",
@@ -1047,6 +1047,7 @@ static void brcmf_pcie_fw_died(struct brcmf_pciedev_info *devinfo,
 		brcmf_bus_change_state(bus, BRCMF_BUS_DOWN);
 	WRITE_ONCE(devinfo->reset_wanted, true);
 	brcmf_fw_crashed(dev);
+	return true;
 }
 
 /*
@@ -1129,6 +1130,22 @@ static void brcmf_pcie_ctl_stall(struct device *dev, u32 stalls)
 
 	if (reason)
 		brcmf_pcie_fw_died(devinfo, reason);
+}
+
+/*
+ * The common layer saw the firmware stop doing its job while still answering
+ * commands (a wedged join engine). Recover it the way a dead firmware is
+ * recovered, under the same reset budget.
+ */
+static bool brcmf_pcie_fw_wedged(struct device *dev, const char *reason)
+{
+	struct brcmf_bus *bus = dev_get_drvdata(dev);
+	struct brcmf_pciedev_info *devinfo = bus->bus_priv.pcie->devinfo;
+
+	if (devinfo->state != BRCMFMAC_PCIE_STATE_UP || READ_ONCE(devinfo->fw_dead))
+		return false;
+
+	return brcmf_pcie_fw_died(devinfo, reason);
 }
 
 static void brcmf_pcie_handle_mb_data(struct brcmf_pciedev_info *devinfo, u32 data)
@@ -2252,6 +2269,7 @@ static const struct brcmf_bus_ops brcmf_pcie_bus_ops = {
 	.d2h_mb_rx = brcmf_pcie_d2h_mb_rx,
 	.ctl_stall = brcmf_pcie_ctl_stall,
 	.set_link_active = brcmf_pcie_set_link_active,
+	.fw_wedged = brcmf_pcie_fw_wedged,
 };
 
 
