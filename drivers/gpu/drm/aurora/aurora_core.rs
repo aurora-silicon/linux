@@ -11219,7 +11219,7 @@ mod tests {
     fn test_m5_initdata_abi_profiles() {
         let spec = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
         let topo = chip::Topology::discover(spec, core::ptr::null_mut(), 0, false);
-        let opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
+        let opp = chip::OppTable::load(core::ptr::null_mut(), false, 720, None);
 
         let rd32 = |buf: &[u8], off: usize| -> u32 {
             u32::from_le_bytes(ok!((*ok!(buf.get(off..off + 4))).try_into()))
@@ -14193,7 +14193,7 @@ mod tests {
     fn test_classic_priv_cluster_layout() {
         let spec = ok!(chip::lookup_by_id(0x8132));
         let prof = abi::select_profile(spec, core::ptr::null_mut());
-        let opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
+        let opp = chip::OppTable::load(core::ptr::null_mut(), false, 720, None);
 
         let rd64 = |buf: &[u8], off: usize| -> u64 {
             u64::from_le_bytes(ok!((*ok!(buf.get(off..off + 8))).try_into()))
@@ -14333,8 +14333,81 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_live_main_before_normalization() {
+        let hz = chip::M5_STATE_MHZ.map(|mhz| u64::from(mhz) * 1_000_000);
+        let n = chip::M5_STATE_MHZ.len();
+        let cells = [2; chip::M5_STATE_MHZ.len()];
+        let uv = [[800_000; chip::M5_PERF_TABLES]; chip::M5_STATE_MHZ.len()];
+        let main = chip::LoaderOpps {
+            hz: &hz,
+            core_uv: &uv,
+            sram_uv: &uv,
+            cells: &cells,
+            sram_cells: &cells,
+        };
+        let mut opp = chip::OppTable::load(core::ptr::null_mut(), false, 720, None);
+        opp.load_main_rows(main, 2, 720);
+        assert!(opp.from_live_dt);
+        assert_eq!(opp.count, n);
+        assert_eq!(&opp.freq_mhz[..n], &chip::M5_STATE_MHZ);
+        assert_eq!(opp.volt1_mv[7], 800);
+        assert_eq!(opp.sram_mv[7], 800);
+        let mut rejects = |rows, lanes| {
+            opp.load_main_rows(rows, lanes, 720);
+            !opp.from_live_dt && opp.count == 0
+        };
+        assert!(rejects(main, 0));
+        assert!(rejects(main, 1));
+        assert!(rejects(main, chip::M5_PERF_TABLES + 1));
+
+        let short = chip::LoaderOpps {
+            hz: &hz[..n - 1],
+            ..main
+        };
+        assert!(rejects(short, 2));
+        let mut missing = cells;
+        missing[7] = 1;
+        let bad_core = chip::LoaderOpps {
+            cells: &missing,
+            ..main
+        };
+        let bad_sram = chip::LoaderOpps {
+            sram_cells: &missing,
+            ..main
+        };
+        assert!(rejects(bad_core, 2));
+        assert!(rejects(bad_sram, 2));
+
+        let mut missing_first = uv;
+        missing_first[7][0] = 0;
+        let first = chip::LoaderOpps {
+            core_uv: &missing_first,
+            ..main
+        };
+        assert!(rejects(first, 2));
+        let mut missing_second = uv;
+        missing_second[7][1] = 0;
+        let second = chip::LoaderOpps {
+            core_uv: &missing_second,
+            ..main
+        };
+        assert!(rejects(second, 2));
+        let mut fractional = uv;
+        fractional[7][1] = 800_001;
+        let rounded = chip::LoaderOpps {
+            sram_uv: &fractional,
+            ..main
+        };
+        assert!(rejects(rounded, 2));
+        let mut wrong = hz;
+        wrong[7] += 1;
+        let shifted = chip::LoaderOpps { hz: &wrong, ..main };
+        assert!(rejects(shifted, 2));
+    }
+
+    #[test]
     fn test_m5_live_dt_opp_validation_and_fallback_refusal() {
-        /* Unfilled all-zero DT placeholder tables (before boot-loader ADT fill) must be rejected. */
+        // Reject zero-filled placeholders before the loader populates the table.
         let zeros = [0u32; 14];
         assert!(!chip::dt_opp_states_populated(&zeros, &zeros, 14));
         assert!(!chip::dt_opp_states_populated(&zeros, &zeros, 1));
@@ -14381,7 +14454,13 @@ mod tests {
         assert!(!opp.m5_has_valid_opps());
         opp.from_live_dt = true;
         assert!(!opp.m5_has_valid_opps());
-        opp.aux_count = 14;
+        opp.aux_count = chip::M5_STATE_MHZ.len();
+        assert!(!opp.m5_has_valid_opps());
+        opp.count = chip::M5_STATE_MHZ.len();
         assert!(opp.m5_has_valid_opps());
+        opp.aux_count -= 1;
+        assert!(!opp.m5_has_valid_opps());
+        opp.count -= 1;
+        assert!(!opp.m5_has_valid_opps());
     }
 }

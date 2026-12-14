@@ -1595,6 +1595,22 @@ pub(crate) struct LoaderOpps<'a> {
 }
 
 impl LoaderOpps<'_> {
+    /// Validate the unmodified loader table before the generic reader can fill missing lanes.
+    fn complete_main(&self, lanes: usize) -> bool {
+        let n = M5_STATE_MHZ.len();
+        self.states() == Ok(n)
+            && (1..=M5_PERF_TABLES).contains(&lanes)
+            && M5_STATE_MHZ.iter().enumerate().all(|(i, &mhz)| {
+                self.hz[i] == u64::from(mhz) * 1_000_000
+                    && self.cells[i] as usize == lanes
+                    && self.sram_cells[i] as usize == lanes
+                    && self.core_uv[i][..lanes]
+                        .iter()
+                        .chain(&self.sram_uv[i][..lanes])
+                        .all(|&uv| (100_000..=1_100_000).contains(&uv) && uv % 1000 == 0)
+            })
+    }
+
     /// The table's states, all its columns having one each.
     fn states(&self) -> Result<usize, LoaderOppError> {
         let n = self.hz.len();
@@ -1846,7 +1862,37 @@ impl OppTable {
         self.m5_rows = Some(rows);
     }
 
-    pub(crate) fn load(dev: *mut bindings::device, is_classic: bool, sram_floor_mv: u32) -> Self {
+    /// Without fallback rows, each firmware state needs its original DT index.
+    /// Validate both voltage columns before publishing any part of the table.
+    pub(super) fn load_main_rows(&mut self, rows: LoaderOpps<'_>, lanes: usize, floor: u32) {
+        self.from_live_dt = false;
+        self.count = 0;
+        if !rows.complete_main(lanes) {
+            return;
+        }
+
+        let second = usize::from(lanes > 1);
+        for (i, &mhz) in M5_STATE_MHZ.iter().enumerate() {
+            let voltage = |k: usize| {
+                let core = rows.core_uv[i][k] / 1000;
+                let sram = rows.sram_uv[i][k] / 1000;
+                (core, sram.max(core).max(floor).min(1100))
+            };
+            self.freq_mhz[i] = mhz;
+            (self.volt_mv[i], self.sram_mv[i]) = voltage(0);
+            (self.volt1_mv[i], self.sram1_mv[i]) = voltage(second);
+        }
+        self.lanes = lanes.min(2);
+        self.count = M5_STATE_MHZ.len();
+        self.from_live_dt = true;
+    }
+
+    pub(crate) fn load(
+        dev: *mut bindings::device,
+        is_classic: bool,
+        sram_floor_mv: u32,
+        required_lanes: Option<usize>,
+    ) -> Self {
         const DEF_FREQ: [u32; 9] = [0, 338, 444, 618, 796, 924, 1056, 1200, 1380];
         const DEF_VOLT: [u32; 9] = [600, 600, 620, 650, 690, 730, 780, 840, 900];
         const DEF_SRAM: [u32; 9] = [720, 720, 720, 720, 720, 750, 800, 860, 920];
@@ -1911,6 +1957,14 @@ impl OppTable {
             opp.aux_volt1_mv.fill(0);
         }
 
+        if let Some(lanes) = required_lanes {
+            // A partial table must never fall through to the generic sort and filter.
+            if let Ok(buf) = LoaderOppsBuf::read(dev, c"operating-points-v2") {
+                opp.load_main_rows(buf.opps(), lanes, sram_floor_mv);
+            }
+            return opp;
+        }
+
         let mut raw_f = [0u32; MAX_OPPS];
         let mut raw_v = [0u32; MAX_OPPS];
         let mut raw_s = [0u32; MAX_OPPS];
@@ -1928,7 +1982,7 @@ impl OppTable {
 
         let raw_used = raw_n.min(MAX_OPPS);
         if raw_used >= 2 {
-            /* Preserve exact DT order when state 0 is already 0 MHz (e.g. T8140 16-OPP / M5 14-OPP),
+            /* Preserve DT order when the table already starts with the OFF state,
              * provided the active states are actually populated (not zero placeholders). */
             let has_off = raw_f[0] == 0;
             if has_off && dt_opp_states_populated(&raw_f, &raw_v, raw_used) {
@@ -2028,6 +2082,9 @@ impl OppTable {
     /// (from the boot loader's live DT/ADT handoff or validated `m5_rows`); booting M5 firmware
     /// with the generic fallback OPPs or an empty auxiliary table crashes firmware on probe.
     pub(crate) fn m5_has_valid_opps(&self) -> bool {
-        self.m5_rows.is_some() || (self.from_live_dt && self.aux_count >= 2)
+        self.m5_rows.is_some()
+            || (self.from_live_dt
+                && self.count == M5_STATE_MHZ.len()
+                && self.aux_count == M5_STATE_MHZ.len())
     }
 }

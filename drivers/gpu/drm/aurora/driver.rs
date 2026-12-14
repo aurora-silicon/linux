@@ -277,7 +277,12 @@ impl platform::Driver for AuroraPlatformDriver {
             } else {
                 720
             };
-            let mut opp = OppTable::load(raw_dev, spec.is_classic(), sram_floor_mv);
+            let required_lanes = spec
+                .m5
+                .filter(|board| board.perf_states.is_none())
+                .map(|board| board.perf_tables);
+            let mut opp =
+                OppTable::load(raw_dev, spec.is_classic(), sram_floor_mv, required_lanes);
             if let Some(board) = spec.m5 {
                 opp.load_m5_rows(raw_dev, board);
                 match opp.m5_rows.map(|r| r.loader) {
