@@ -3258,6 +3258,8 @@ pub(crate) struct Firmware {
     #[pin]
     _cached_pool: kernel::debugfs::File<CachedPoolView>,
     pool: Arc<FwPool>,
+    _sgx: IoRegion,
+    _asc: IoRegion,
     sgx_phys: u64,
     sgx_base: *mut u8,
     sgx_size: u64,
@@ -3268,6 +3270,8 @@ pub(crate) struct Firmware {
 
     rtk_pri: AtomicU64,
     rtk_sec: AtomicU64,
+    /// Active callers borrowing `rtk_pri`; drained in `shutdown()` before `apple_rtkit_free`.
+    rtk_users: AtomicU32,
     cookie_pri: AtomicU64,
     cookie_sec: AtomicU64,
     rtkit_iova_cursor: AtomicU64,
@@ -3301,7 +3305,8 @@ pub(crate) struct Firmware {
     sksm_pb_cpu: AtomicU64,
     sksm_policy_cpu: AtomicU64,
     m5_status_cfg_cpu: AtomicU64,
-    clpc_ctx: AtomicU64,
+    #[pin]
+    clpc_ctx: SpinLockIrq<Option<Arc<shim::ClpcGuard>>>,
     /// Host-refill CPU frequency floor detector and actuator (`run_feed_work`).
     feed: FeedDetector,
     feed_qos: AtomicU64,
@@ -3506,7 +3511,33 @@ unsafe impl Send for Firmware {}
 // SAFETY: Concurrent access is strictly synchronized.
 unsafe impl Sync for Firmware {}
 
+/// Active-user guard keeping `rtk_pri` live across an RTKit call until `Firmware::shutdown()`
+/// drains `rtk_users` to zero before calling `apple_rtkit_free()`.
+struct RtkGuard<'a> {
+    fw: &'a Firmware,
+    ptr: *mut bindings::apple_rtkit,
+}
+
+impl Drop for RtkGuard<'_> {
+    fn drop(&mut self) {
+        self.fw.rtk_users.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl Firmware {
+    /// Borrow `rtk_pri` safely against concurrent `Firmware::shutdown()`.
+    fn acquire_rtk_pri(&self) -> Option<RtkGuard<'_>> {
+        self.rtk_users.fetch_add(1, Ordering::AcqRel);
+        /* Pair with `Firmware::shutdown()` clearing `rtk_pri` before reading `rtk_users`. */
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let ptr = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
+        if ptr.is_null() {
+            self.rtk_users.fetch_sub(1, Ordering::Release);
+            return None;
+        }
+        Some(RtkGuard { fw: self, ptr })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn boot(
         raw_dev: *mut bindings::device,
@@ -3516,8 +3547,8 @@ impl Firmware {
         opp: &OppTable,
         uat: Arc<Uat>,
         ledger: Arc<crate::gem::Ledger>,
-        asc: &IoRegion,
-        sgx: &IoRegion,
+        asc: IoRegion,
+        sgx: IoRegion,
     ) -> Result<Arc<Self>> {
         let profile = abi::select_profile(spec, raw_dev);
         let pool = FwPool::new(raw_dev, spec, uat.clone())?;
@@ -3535,6 +3566,21 @@ impl Firmware {
             core::ptr::null_mut()
         };
 
+        let sgx_phys = sgx.phys;
+        let sgx_base = sgx.base;
+        let sgx_size = sgx.size;
+        let asc_base = asc.base;
+        let asc_size = asc.size;
+        let sgx_2104_val = if !sgx.base.is_null() && sgx.size > 0xe01420 {
+            sgx.read32(0xe0141c) & 1
+        } else {
+            0
+        };
+        let sgx_210c_val = if !sgx.base.is_null() && sgx.size > 0xe01484 {
+            sgx.read32(0xe01480) & 0xf
+        } else {
+            0
+        };
         let sksm_qos = Arc::pin_init(SksmQos::new(), GFP_KERNEL)?;
         let classic_initbm_live = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
         let fw = Arc::pin_init(
@@ -3546,15 +3592,18 @@ impl Firmware {
                 ledger,
                 _cached_pool <- directory.read_only_file(c"cached_pool", view),
                 pool,
-                sgx_phys: sgx.phys,
-                sgx_base: sgx.base,
-                sgx_size: sgx.size,
-                asc_base: asc.base,
-                asc_size: asc.size,
+                _sgx: sgx,
+                _asc: asc,
+                sgx_phys,
+                sgx_base,
+                sgx_size,
+                asc_base,
+                asc_size,
                 mbox_pri,
                 mbox_sec,
                 rtk_pri: AtomicU64::new(0),
                 rtk_sec: AtomicU64::new(0),
+                rtk_users: AtomicU32::new(0),
                 cookie_pri: AtomicU64::new(0),
                 cookie_sec: AtomicU64::new(0),
                 rtkit_iova_cursor: AtomicU64::new(spec.fw_host_va_base + 0x4000_0000),
@@ -3585,26 +3634,14 @@ impl Firmware {
                 sksm_pb_cpu: AtomicU64::new(0),
                 sksm_policy_cpu: AtomicU64::new(0),
                 m5_status_cfg_cpu: AtomicU64::new(0),
-                clpc_ctx: AtomicU64::new(0),
+                clpc_ctx <- new_spinlock_irq!(None),
                 feed: FeedDetector::new(crate::fence::COMMAND_TIMESTAMP_HZ),
                 feed_qos: AtomicU64::new(0),
                 feed_work: AtomicU64::new(0),
                 feed_applied: AtomicBool::new(false),
                 rx_util_applied: AtomicI32::new(-1),
-                sgx_2104: AtomicU32::new(
-                    if !sgx.base.is_null() && sgx.size > 0xe01420 {
-                        sgx.read32(0xe0141c) & 1
-                    } else {
-                        0
-                    },
-                ),
-                sgx_210c: AtomicU32::new(
-                    if !sgx.base.is_null() && sgx.size > 0xe01484 {
-                        sgx.read32(0xe01480) & 0xf
-                    } else {
-                        0
-                    },
-                ),
+                sgx_2104: AtomicU32::new(sgx_2104_val),
+                sgx_210c: AtomicU32::new(sgx_210c_val),
                 sksm_compute_active: AtomicBool::new(false),
                 m5_gating_held: AtomicBool::new(false),
                 shmem_ready: AtomicI32::new(0),
@@ -3826,7 +3863,7 @@ impl Firmware {
             }
             fw.classic_scrub_work
                 .store(zw as usize as u64, Ordering::Release);
-            fw.boot_classic(topo, opp, asc)?;
+            fw.boot_classic(topo, opp, &fw._asc)?;
         } else {
             let w = shim::work_alloc(
                 sksm_event_work_cb,
@@ -3892,7 +3929,7 @@ impl Firmware {
                 }
                 fw.m5_idle_work.store(iw as usize as u64, Ordering::Release);
             }
-            fw.boot_sksm(topo, opp, asc)?;
+            fw.boot_sksm(topo, opp, &fw._asc)?;
         }
 
         if fw.crashed.load(Ordering::Acquire) != 0 {
@@ -5338,9 +5375,10 @@ impl Firmware {
         if self.rx_util_applied.load(Ordering::Relaxed) == want {
             return;
         }
-        let pri = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
-        if !pri.is_null() && shim::rtkit_set_rx_util_min(pri, want) == 0 {
-            self.rx_util_applied.store(want, Ordering::Relaxed);
+        if let Some(rtk) = self.acquire_rtk_pri() {
+            if shim::rtkit_set_rx_util_min(rtk.ptr, want) == 0 {
+                self.rx_util_applied.store(want, Ordering::Relaxed);
+            }
         }
     }
 
@@ -5929,13 +5967,15 @@ impl Firmware {
         if !self.is_healthy() {
             return Err(EIO);
         }
-        let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
+        let Some(rtk) = self.acquire_rtk_pri() else {
+            return Err(ENODEV);
+        };
         let (ctrl_st, ring) = {
             let store = self.init_store.lock();
             let owned = store.as_ref().ok_or(ENODEV)?;
             (owned.data.pri_ctrl_state, owned.data.pri_devctl_ring)
         };
-        if rtk.is_null() || ctrl_st.is_null() || ring.is_null() {
+        if ctrl_st.is_null() || ring.is_null() {
             return Err(ENODEV);
         }
         let next = {
@@ -5965,10 +6005,10 @@ impl Firmware {
             }
             next
         };
-        // SAFETY: `rtk` is live.
+        // SAFETY: `rtk.ptr` is kept live by `RtkGuard` until after this call returns.
         to_result(unsafe {
             bindings::apple_rtkit_send_message(
-                rtk,
+                rtk.ptr,
                 regs::EP_DOORBELL,
                 CLASSIC_DEVCTL_DB,
                 core::ptr::null_mut(),
@@ -6616,9 +6656,11 @@ impl Firmware {
     ) -> Result {
         let is_g15_abi = self.spec.is_classic_g15();
         let ring_hdr: usize = if is_g15_abi { 8 } else { 0 };
-        let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
+        let Some(rtk) = self.acquire_rtk_pri() else {
+            return Err(ENODEV);
+        };
         let priv_cpu = self.priv_cpu_ptr.load(Ordering::Acquire) as usize as *mut u8;
-        if rtk.is_null() || priv_cpu.is_null() {
+        if priv_cpu.is_null() {
             return Err(ENODEV);
         }
         self.classic_power_service(true);
@@ -6659,10 +6701,10 @@ impl Firmware {
 
         let db_msg = CLASSIC_DOORBELL_PREFIX | (ch as u64);
         shim::trace_doorbell(0, ch as u32, 0, 0);
-        // SAFETY: `rtk` is live.
+        // SAFETY: `rtk.ptr` is kept live by `RtkGuard` until after this call returns.
         let rc = unsafe {
             bindings::apple_rtkit_send_message(
-                rtk,
+                rtk.ptr,
                 regs::EP_DOORBELL,
                 db_msg,
                 core::ptr::null_mut(),
@@ -6932,30 +6974,40 @@ impl Firmware {
         Self::publish_work_prod(&mut tx, ch, (p0 + 2) & 0xff);
     }
 
-    /// Attach optional CLPC GPU demand context (owned by `AuroraPlatformData`).
-    pub(crate) fn set_clpc_ctx(&self, ctx: *mut shim::ClpcCtx) {
-        let prev = self.clpc_ctx.swap(ctx as usize as u64, Ordering::AcqRel) as usize
-            as *mut shim::ClpcCtx;
-        if !prev.is_null() {
-            shim::clpc_set_effort(prev, core::ptr::null_mut());
+    /// Attach optional CLPC GPU demand context (shared via `Arc` with `AuroraPlatformData`).
+    pub(crate) fn set_clpc_ctx(&self, ctx: Option<Arc<shim::ClpcGuard>>) {
+        let prev = {
+            let mut slot = self.clpc_ctx.lock();
+            core::mem::replace(&mut *slot, ctx.clone())
+        };
+        if let Some(prev) = prev {
+            shim::clpc_set_effort(prev.raw(), core::ptr::null_mut());
         }
-        if !ctx.is_null() && !self.spec.is_classic() {
-            let pol = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
-            if !pol.is_null() {
-                /* SKSM RegionC live effort + override words: +0xe4/+0xe8 on HAL200, +0xe8/+0xec on HAL300 (M5). */
-                let effort_off: usize = if self.spec.is_m5_family() { 0xe8 } else { 0xe4 };
-                // SAFETY: SKSM `RegionC` is >= 0xe60 bytes (`0x1ca0` on M5).
-                let effort_ptr = unsafe { pol.add(effort_off) };
-                shim::clpc_set_effort(ctx, effort_ptr);
+        if let Some(cur) = ctx {
+            if !self.spec.is_classic() {
+                let pol = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
+                if !pol.is_null() {
+                    /* SKSM RegionC live effort + override words: +0xe4/+0xe8 on HAL200,
+                     * +0xe8/+0xec on HAL300 (M5). */
+                    let effort_off: usize = if self.spec.is_m5_family() { 0xe8 } else { 0xe4 };
+                    // SAFETY: SKSM `RegionC` is >= 0xe60 bytes (`0x1ca0` on M5).
+                    let effort_ptr = unsafe { pol.add(effort_off) };
+                    shim::clpc_set_effort(cur.raw(), effort_ptr);
+                }
             }
         }
     }
 
-    /// Lockless hot-path CLPC GPU demand poke (lifts DCS memory & fabric floor).
+    /// Hot-path CLPC GPU demand poke (lifts DCS memory & fabric floor).
     #[inline]
     pub(crate) fn poke_clpc(&self) {
-        let p = self.clpc_ctx.load(Ordering::Acquire) as usize as *mut shim::ClpcCtx;
-        shim::clpc_poke(p);
+        let guard = {
+            let slot = self.clpc_ctx.lock();
+            slot.as_ref().cloned()
+        };
+        if let Some(clpc) = guard {
+            shim::clpc_poke(clpc.raw());
+        }
     }
 
     /// Locklessly account `submissions` (1 compute, 2 render) into M5 firmware's
@@ -7015,16 +7067,15 @@ impl Firmware {
 
     /// Ring primary RTKit mailbox doorbell EP 0x21 for SKSM `(dm, prio)`.
     pub(crate) fn ring_sksm_mailbox_doorbell(&self, dm: u32, prio: u8) -> Result {
-        let rtk = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
-        if rtk.is_null() {
+        let Some(rtk) = self.acquire_rtk_pri() else {
             return Err(ENODEV);
-        }
+        };
         let msg = (0x83u64 << 48) | u64::from(dm) | ((u64::from(prio)) << 2);
         shim::trace_doorbell(0, dm, prio, 0);
-        // SAFETY: `rtk` is live.
+        // SAFETY: `rtk.ptr` is kept live by `RtkGuard` until after this call returns.
         let rc = unsafe {
             bindings::apple_rtkit_send_message(
-                rtk,
+                rtk.ptr,
                 regs::EP_DOORBELL,
                 msg,
                 core::ptr::null_mut(),
@@ -11024,9 +11075,21 @@ impl Firmware {
         self.abort_all_slots(ENODEV);
         self.release_m5_gating_hold();
 
+        self.set_clpc_ctx(None);
         let is_classic = self.spec.is_classic();
         let pri = self.rtk_pri.swap(0, Ordering::AcqRel) as *mut bindings::apple_rtkit;
         let sec = self.rtk_sec.swap(0, Ordering::AcqRel) as *mut bindings::apple_rtkit;
+        /* Pair with `acquire_rtk_pri()` and wait for active RTKit / kick callers to finish
+         * before quiescing and freeing the RTKit handles. */
+        core::sync::atomic::fence(Ordering::SeqCst);
+        for _ in 0..25_000u32 {
+            if self.rtk_users.load(Ordering::Acquire) == 0
+                && self.kick_in_flight.load(Ordering::Acquire) == 0
+            {
+                break;
+            }
+            fsleep(Delta::from_micros(200));
+        }
 
         /* Phase A: Quiesce primary (GFX) FIRST, then secondary (GFX1).
          * On dual-ASC SKSM chips (G17P/M5), GFX depends on GFX1 during IOP idle. */

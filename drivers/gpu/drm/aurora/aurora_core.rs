@@ -4776,7 +4776,7 @@ mod tests {
             KillNow::Now
         );
         /* The ledger is pressed past seven eighths of its limit (stock `memory_pressed`). */
-        let ledger = gem::Ledger::new(800, 400);
+        let ledger = ok!(Arc::new(gem::Ledger::new(800, 400), GFP_KERNEL));
         let first = gem::MemReservation::kernel(&ledger, 700);
         assert!(!ledger.pressed());
         let second = gem::MemReservation::kernel(&ledger, 1);
@@ -6507,7 +6507,7 @@ mod tests {
         );
         assert_eq!(gem::pct_of(199, gem::CLIENT_UNRECLAIMABLE_PCT), 99);
         assert_eq!(gem::pct_of(100 * page, gem::UNRECLAIMABLE_PCT), 67 * page);
-        let ledger = gem::Ledger::new(67 * page, 50 * page);
+        let ledger = ok!(Arc::new(gem::Ledger::new(67 * page, 50 * page), GFP_KERNEL));
         let a = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
         let b = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
 

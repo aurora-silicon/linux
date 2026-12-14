@@ -2961,6 +2961,11 @@ static void aurora_clpc_idle_fn(struct work_struct *work)
 		return;
 	}
 	spin_lock_irqsave(&ctx->state_lock, flags);
+	if (atomic_read(&ctx->dying)) {
+		spin_unlock_irqrestore(&ctx->state_lock, flags);
+		mutex_unlock(&ctx->lock);
+		return;
+	}
 	atomic_set(&ctx->active, 0);
 	/*
 	 * A racing poke either sees idle and takes state_lock, or leaves its
@@ -3094,13 +3099,17 @@ bool aurora_shim_module_try_get(void)
 
 void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx)
 {
+	unsigned long flags;
+
 	if (!ctx)
 		return;
+	spin_lock_irqsave(&ctx->state_lock, flags);
 	atomic_set(&ctx->dying, 1);
 	atomic_set(&ctx->active, 0);
-	/* Cancel idle_work BEFORE wake_work because idle_work can re-queue wake_work. */
-	cancel_delayed_work_sync(&ctx->idle_work);
-	cancel_work_sync(&ctx->wake_work);
+	spin_unlock_irqrestore(&ctx->state_lock, flags);
+	/* Disable idle_work BEFORE wake_work because idle_work can re-queue wake_work. */
+	disable_delayed_work_sync(&ctx->idle_work);
+	disable_work_sync(&ctx->wake_work);
 	aurora_clpc_write_effort(READ_ONCE(ctx->effort_ptr), 0);
 	WRITE_ONCE(ctx->effort_ptr, NULL);
 	if (ctx->gpu) {
