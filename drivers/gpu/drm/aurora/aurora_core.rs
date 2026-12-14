@@ -14692,4 +14692,164 @@ mod tests {
             0x9f_0040_0020
         );
     }
+
+    #[test]
+    fn test_t6034_g15c_six_mcc_initdata() {
+        let spec = ok!(chip::lookup_by_id(0x6034));
+        assert_eq!(spec.gpu_gen, 15);
+        assert_eq!(spec.gpu_variant, 'C' as u32);
+        assert!(spec.is_classic());
+        assert!(spec.is_classic_g15());
+        assert!(spec.is_multicluster_host_block());
+        assert_eq!(spec.max_tile_buffer_bytes, 32768);
+        assert_eq!(spec.max_mesh_workgroups, 0);
+        assert_eq!(spec.classic_compute_seeds(), 32768);
+        assert_eq!(spec.classic_compute_ctx_bytes(), 0x80000);
+        let prof = abi::select_profile(spec, core::ptr::null_mut());
+        assert_eq!(abi::root_version_word(spec, prof), 0x0c8a_836f_0496_04b8);
+        let h = ok!(spec.classic_layout().handoff.as_ref());
+        assert_eq!(h.property, c"apple,g16-handoff-version");
+        assert_eq!(h.compat, [27, 2, 0]);
+
+        let mut opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
+        opp.count = 9;
+        opp.tables = 4;
+        for i in 0..9 {
+            opp.freq_mhz[i] = if i == 0 { 0 } else { 300 + (i as u32) * 120 };
+            opp.main_aux_freq_mhz[i] = opp.freq_mhz[i];
+            for t in 0..4 {
+                opp.cluster_volt_mv[t][i] = 600 + (i as u32) * 20 + (t as u32) * 5;
+                opp.cluster_sram_mv[t][i] = 720 + (i as u32) * 15 + (t as u32) * 3;
+            }
+            opp.volt_mv[i] = opp.cluster_volt_mv[0][i];
+            opp.sram_mv[i] = opp.cluster_sram_mv[0][i];
+        }
+        opp.cs_count = 4;
+        opp.cs_sram_floor_mv = 750;
+        for i in 0..4 {
+            opp.cs_freq_mhz[i] = 400 + (i as u32) * 200;
+            opp.cs_volt_mv[i] = 650 + (i as u32) * 50;
+        }
+        opp.afr_count = 3;
+        opp.afr_sram_floor_mv = 760;
+        for i in 0..3 {
+            opp.afr_freq_mhz[i] = 500 + (i as u32) * 250;
+            opp.afr_volt_mv[i] = 700 + (i as u32) * 60;
+        }
+        opp.memory_controllers = 6;
+        opp.power_sample_clks = 240_000;
+        opp.avg_power_filter_tc_ms = 200;
+
+        /* Six-channel G15C accepts 6 MCCs and refuses T6031's 8 MCCs. */
+        assert!(initdata::validate_classic_fabric(spec, &opp, 30));
+        let mut bad = opp;
+        bad.memory_controllers = 8;
+        assert!(!initdata::validate_classic_fabric(spec, &bad, 30));
+        bad.memory_controllers = 0;
+        assert!(!initdata::validate_classic_fabric(spec, &bad, 30));
+
+        let rd32 = |b: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+        };
+        let rd64 = |b: &[u8], off: usize| -> u64 {
+            u64::from_le_bytes([
+                b[off],
+                b[off + 1],
+                b[off + 2],
+                b[off + 3],
+                b[off + 4],
+                b[off + 5],
+                b[off + 6],
+                b[off + 7],
+            ])
+        };
+        let mk_buf = |v: &mut KVVec<u8>, gpu_va: u64| initdata::FwBuf {
+            cpu: v.as_mut_ptr(),
+            gpu_va,
+            size: v.len(),
+            pages_ptr: core::ptr::null(),
+            nr_pages: 0,
+        };
+
+        let mut root: KVVec<u8> = ok!(KVVec::with_capacity(prof.initdata_root_size, GFP_KERNEL));
+        ok!(root.resize(prof.initdata_root_size, 0, GFP_KERNEL));
+        let mut bundle: KVVec<u8> = ok!(KVVec::with_capacity(0x8000, GFP_KERNEL));
+        ok!(bundle.resize(0x8000, 0, GFP_KERNEL));
+        let mut priv_c: KVVec<u8> = ok!(KVVec::with_capacity(
+            initdata::CLASSIC_PRIV_CLUSTER_SIZE,
+            GFP_KERNEL
+        ));
+        ok!(priv_c.resize(initdata::CLASSIC_PRIV_CLUSTER_SIZE, 0, GFP_KERNEL));
+        let mut hwdata_b: KVVec<u8> = ok!(KVVec::with_capacity(
+            spec.classic_layout().power_alloc_bytes,
+            GFP_KERNEL
+        ));
+        ok!(hwdata_b.resize(spec.classic_layout().power_alloc_bytes, 0, GFP_KERNEL));
+        let mut policy: KVVec<u8> = ok!(KVVec::with_capacity(0x4000, GFP_KERNEL));
+        ok!(policy.resize(0x4000, 0, GFP_KERNEL));
+
+        let mut data = initdata::InitData {
+            profile: prof,
+            root: mk_buf(&mut root, 0xffff_fc20_0010_0000),
+            region_a: initdata::FwBuf {
+                gpu_va: 0xffff_fc20_0010_8000,
+                ..initdata::FwBuf::empty()
+            },
+            fwctl: initdata::FwBuf {
+                gpu_va: 0xffff_fc20_0011_0000,
+                ..initdata::FwBuf::empty()
+            },
+            log_buf: initdata::FwBuf {
+                gpu_va: 0xffff_fc20_0011_8000,
+                size: initdata::CLASSIC_LOG_BUF_SIZE,
+                ..initdata::FwBuf::empty()
+            },
+            bundle: mk_buf(&mut bundle, 0xffff_fc20_0012_c000),
+            priv_cluster: mk_buf(&mut priv_c, 0xffff_fc20_0013_8000),
+            hwdata_b: mk_buf(&mut hwdata_b, 0xffff_fc20_0023_c000),
+            policy: mk_buf(&mut policy, 0xffff_fc20_0024_8000),
+            qos: initdata::FwBuf::empty(),
+            zero_page: initdata::FwBuf::empty(),
+            pb_desc: initdata::FwBuf::empty(),
+            page_pool_desc: initdata::FwBuf::empty(),
+            comp_ring0: initdata::FwBuf::empty(),
+            comp_ring1: initdata::FwBuf::empty(),
+            lower_uma: initdata::FwBuf {
+                gpu_va: 0xffff_fc20_0025_0000,
+                ..initdata::FwBuf::empty()
+            },
+            lower_param: initdata::FwBuf {
+                gpu_va: 0xffff_fc20_0025_c000,
+                ..initdata::FwBuf::empty()
+            },
+            pri_ctrl_state: core::ptr::null_mut(),
+            sec_ctrl_state: core::ptr::null_mut(),
+            pri_devctl_ring: core::ptr::null_mut(),
+            sec_devctl_ring: core::ptr::null_mut(),
+            event_state: core::ptr::null_mut(),
+            event_ring: core::ptr::null_mut(),
+            sec_event_state: core::ptr::null_mut(),
+            sec_event_ring: core::ptr::null_mut(),
+            work_states: [core::ptr::null_mut(); 12],
+            work_rings: [core::ptr::null_mut(); 12],
+            ready_ctrl_word: core::ptr::null_mut(),
+            pri_devctl_prod: 0,
+        };
+
+        // SAFETY: `bundle` is exclusively owned by this test.
+        initdata::populate_mmio_regmap(spec, 0x04_0800_0000, None, unsafe {
+            data.bundle.as_mut_slice()
+        });
+        initdata::populate_classic_bundle(spec, 0x04_0800_0000, None, &opp, 30, &mut data);
+
+        /* Slot 3 maps 6 contiguous MCC banks (6 * 0x18000 = 0x90000); MAIN keeps 40 physical
+         * core slots while power-up topology carries 30 enabled cores and 0x3f active MCC mask. */
+        let esz = core::mem::size_of::<abi::FwRegmapEntry>();
+        assert_eq!(rd64(&bundle, 0x640 + 3 * esz), 0x2_201c_4000);
+        assert_eq!(rd32(&bundle, 0x640 + 3 * esz + 0x10), 6 * 0x18000);
+        assert_eq!(rd32(&bundle, 0x640 + 3 * esz + 0x14), 0x18000);
+        assert_eq!(rd32(&bundle, 0x0fc0 + 0x11c), 40);
+        assert_eq!(rd32(&bundle, 0x10a4), 30);
+        assert_eq!(rd64(&bundle, 0x10a8), 0x3f);
+    }
 }

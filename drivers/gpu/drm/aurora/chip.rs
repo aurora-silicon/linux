@@ -1111,6 +1111,18 @@ static MMIO_PROFILE_G15C: MmioProfile = MmioProfile {
     empty_rw_mask: MMIO_PROFILE_G15X.empty_rw_mask | (1u64 << 20) | (1u64 << 48),
 };
 
+/* T6034 / six-channel G15C (M3 Max 30-core, 26B123): identical to T6031 except slot 3 maps
+ * six contiguous memory-cache banks instead of eight (`G15C_26B123_SIX_MCC`). */
+static MMIO_G15C_6MCC_WINS: [MmioWin; 24] = {
+    let mut wins = MMIO_G15C_WINS;
+    wins[2] = w(3, 6, true, false, 0x2_201c_4000, 0x18000, 0x2000000, 0);
+    wins
+};
+static MMIO_PROFILE_G15C_6MCC: MmioProfile = MmioProfile {
+    windows: &MMIO_G15C_6MCC_WINS,
+    ..MMIO_PROFILE_G15C
+};
+
 static MMIO_G16G_WINS: [MmioWin; 18] = [
     w(0, 1, true, false, 0x3_8101_4000, 0x04000, 0, 0),
     w(3, 2, true, false, 0x2_201c_4000, 0x18000, 0x2000000, 0),
@@ -1432,7 +1444,7 @@ const fn sksm_spec(
     }
 }
 
-pub(crate) static CHIPS: [ChipSpec; 7] = [
+pub(crate) static CHIPS: [ChipSpec; 8] = [
     classic_42(
         "Apple G15S (M3 Pro)",
         0x6030,
@@ -1462,6 +1474,21 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
         CLASSIC_VM_COMPUTE_PIPES as u8,
         0x04_0800_0000,
         &MMIO_PROFILE_G15C,
+        &CLASSIC_LAYOUT_G15C,
+    ),
+    classic_42(
+        "Apple G15C (M3 Max 30-core)",
+        0x6034,
+        15,
+        'C',
+        100,
+        ClassicWireAbi::G15,
+        HostBlockMode::MultiCluster3,
+        32768,
+        0,
+        CLASSIC_VM_COMPUTE_PIPES as u8,
+        0x04_0800_0000,
+        &MMIO_PROFILE_G15C_6MCC,
         &CLASSIC_LAYOUT_G15C,
     ),
     classic_42(
