@@ -3406,22 +3406,93 @@ mod compute_horizon_scope {
         fw.recovery_prepare_suspects(st(0,0,0,0),16,None,|_|guilty+=1).unwrap();
         assert_eq!(guilty,0);
         assert!(fw.engine.flights.iter().all(|f|f.recovery_suspect && !f.doomed));
+
+        // When VM 2's compute flight on pipe 1 fails (snapshot + latched fault ASID 2),
+        // VM 1's unfinished compute flight on pipe 0 shares the single hardware CDM and
+        // fails as an innocent collateral victim without being charged via note_guilty.
+        let mut guilty = 0;
         assert!(fw.recovery_prepare(1, 16, 0x100, st(0, 0, 0, 0)).is_ok());
-        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 16, Some(2), |_| {}), Ok(()));
-        assert!(!fw.engine.flights[0].doomed);
+        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 16, Some(2), |_| guilty += 1), Ok(()));
+        assert_eq!(guilty, 1);
+        assert!(fw.engine.flights[0].doomed);
+        assert!(fw.engine.flights[0].recovery_suspect);
+        assert!(fw.engine.flights[1].doomed);
+        assert!(fw.engine.flights[1].recovery_suspect);
+
+        // The same without a latched fault (compute hang): snapshot names pipe 1;
+        // unfinished pipe 0 is doomed without any note_guilty call in recovery_prepare_suspects.
+        let reset = |fw: &mut RecFirmware| for f in fw.engine.flights.iter_mut() {
+            f.doomed = false;
+            f.recovery_suspect = false;
+        };
+        reset(&mut fw);
+        let mut guilty = 0;
+        assert!(fw.recovery_prepare(1, 16, 0x100, st(0, 0, 0, 0)).is_ok());
+        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 16, None, |_| guilty += 1), Ok(()));
+        assert_eq!(guilty, 0);
+        assert!(fw.engine.flights[0].doomed);
+        assert!(fw.engine.flights[0].recovery_suspect);
+        assert!(fw.engine.flights[1].doomed);
+        assert!(fw.engine.flights[1].recovery_suspect);
+
+        // The same when the recovery snapshot is empty (event=0xffffffff) and only fault_asid
+        // attributes VM 2's compute fault: unfinished collateral compute on pipe 0 still fails
+        // without charging VM 1 guilt.
+        reset(&mut fw);
+        let mut guilty = 0;
+        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 0xffff_ffff, Some(2), |_| guilty += 1), Ok(()));
+        assert_eq!(guilty, 1);
+        assert!(fw.engine.flights[0].doomed);
         assert!(fw.engine.flights[0].recovery_suspect);
         assert!(fw.engine.flights[1].doomed);
         assert!(fw.engine.flights[1].recovery_suspect);
 
         // If pipe 0 already finished (stage[2] == 0x100) before recovery snapshot, pipe 0 is not
-        // even marked recovery_suspect while pipe 1 is.
-        fw.engine.flights[0].recovery_suspect = false;
-        fw.engine.flights[1].recovery_suspect = false;
-        fw.engine.flights[1].doomed = false;
+        // marked recovery_suspect or doomed while pipe 1 is.
+        reset(&mut fw);
         assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0x100, 0), 16, Some(2), |_| {}), Ok(()));
         assert!(!fw.engine.flights[0].recovery_suspect);
+        assert!(!fw.engine.flights[0].doomed);
         assert!(fw.engine.flights[1].recovery_suspect);
         assert!(fw.engine.flights[1].doomed);
+
+        // Render-only recovery (no compute flight failed) leaves unfinished compute flights
+        // suspect rather than doomed.
+        reset(&mut fw);
+        fw.engine.ta_target[0] = 0x100;
+        fw.engine.fs_target[0] = 0x100;
+        let mut r_ta = [0u32; 16];
+        let mut r_fs = [0u32; 16];
+        r_ta[0] = 0x100;
+        r_fs[0] = 0x100;
+        fw.engine.flights.push(RecFlight {
+            render_pair: 0,
+            job: RecJob { vm: RecVm::new(3), resources: Resources { passes: vec![] } },
+            claims: RecClaims { pass: [0; 16] },
+            computes: 0,
+            renders: 1,
+            compute_pipe: 0,
+            target: 0,
+            ta_target: 0x100,
+            fs_target: 0x100,
+            cstamp: [0; 16],
+            r_ta_stamp: r_ta,
+            r_fs_stamp: r_fs,
+            doomed: false,
+            recovery_suspect: false,
+            recovery_started_ns: 0,
+            gate_passed_ns: None,
+            unsettled_polls: 0,
+        });
+        let mut guilty = 0;
+        assert_eq!(fw.recovery_prepare_suspects(st(0, 0, 0, 0), 0x71, Some(3), |_| guilty += 1), Ok(()));
+        assert_eq!(guilty, 1);
+        assert!(fw.engine.flights[0].recovery_suspect && !fw.engine.flights[0].doomed);
+        assert!(fw.engine.flights[1].recovery_suspect && !fw.engine.flights[1].doomed);
+        assert!(fw.engine.flights[2].recovery_suspect && fw.engine.flights[2].doomed);
+        fw.engine.flights.pop();
+        fw.engine.ta_target[0] = 0;
+        fw.engine.fs_target[0] = 0;
 
         // last_retired_target distinguishes event 15 (slot 0), event 16 (slot 1), and event 22 (slot 7).
         assert!(fw.recovery_prepare(1, 15, 0x300, st(0, 0, 0, 0)).is_ok());

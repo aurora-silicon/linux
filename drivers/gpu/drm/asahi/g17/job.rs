@@ -566,17 +566,18 @@ impl<'a, B: InlineDoorbellBackend> InlineDoorbellGuard<'a, B> {
         &mut self.state
     }
 
-    /// First-and-last coalescing policy for a contiguous same-engine inline run.
+    /// Per-engine first-and-last coalescing policy across an inline submit batch.
     ///
-    /// The first command of a run (`active_inline_engine != engine`) rings
-    /// immediately so the GPU wakes while the CPU publishes the rest of the run;
-    /// middle commands (`1..N-2`) defer into the trailing command's ring (`N-1`).
+    /// The first command of each engine (`!started[engine]`) rings immediately so
+    /// firmware wakes while the CPU publishes the rest of the batch; middle
+    /// commands (`started[engine] && has_later_same_engine`) defer into that
+    /// engine's trailing command ring.
     pub(crate) fn should_defer(
-        active_inline_engine: Option<Engine>,
+        started: [bool; 2],
         engine: Option<Engine>,
-        next_same_engine: bool,
+        has_later_same_engine: bool,
     ) -> bool {
-        engine.is_some() && active_inline_engine == engine && next_same_engine
+        engine.is_some_and(|engine| started[engine.index()] && has_later_same_engine)
     }
 
     /// Flushes any pending doorbell immediately, latching the first error for [`Self::flush`].
@@ -836,11 +837,18 @@ impl<B: Backend> RtQueue<B> {
         {
             self.active_head += 1;
         }
+        let changed = self.active_head != old_head;
         if self.active_head >= self.active.len() && self.wdog_slot.is_none() {
             self.active.clear();
             self.active_head = 0;
+        } else if self.active_head >= 64 && self.active_head * 2 >= self.active.len() {
+            let shift = self.active_head;
+            self.active.drain(..shift);
+            self.active_head = 0;
+            if let Some(slot) = &mut self.wdog_slot {
+                *slot -= shift;
+            }
         }
-        let changed = self.active_head != old_head;
         if changed {
             if let Some(Some(job)) = self.active.get_mut(self.active_head) {
                 if job.deadline_ns == 0 {
@@ -953,10 +961,15 @@ impl<B: Backend> RtInner<B> {
                 return;
             }
             let Some(idx) = found_idx else {
+                let reaped_any = !reaped.is_empty();
                 drop(q);
                 drop(reaped);
                 // SAFETY: `sub` is live while `wdog` executes (`active_runs > 0`).
                 unsafe { asahi_g17_rt_sub_cancel_wdog(sub) };
+                if reaped_any {
+                    // SAFETY: `sub` is live while `wdog` executes (`active_runs > 0`).
+                    unsafe { asahi_g17_rt_sub_queue(sub) };
+                }
                 return;
             };
             let job = q.active[idx].take().unwrap();
@@ -975,7 +988,7 @@ impl<B: Backend> RtInner<B> {
 
         let (next_delay_ms, wake_sub, drop_head) = {
             let mut q = self.queue.lock();
-            q.wdog_slot = None;
+            let slot_idx = q.wdog_slot.take().unwrap_or(slot_idx);
             q.wdog_fence = None;
             let now_after = super::now_ns();
             let drop_head = if done_now {
@@ -1363,6 +1376,16 @@ impl Fences {
     pub(crate) fn status(&self) -> i32 {
         completion_fence_status(&self.completed)
     }
+}
+
+/// Restricts an unbound high-priority G17 workqueue allocated in `rt_events.c` to `cpus`.
+#[no_mangle]
+extern "C" fn asahi_g17_wq_restrict(
+    wq: *mut bindings::workqueue_struct,
+    cpus: *const bindings::cpumask,
+) -> kernel::ffi::c_int {
+    // SAFETY: `wq` is an unbound high-priority workqueue and `cpus` is a valid cpumask.
+    unsafe { bindings::workqueue_restrict(wq, cpus, false, true) }
 }
 
 /// Sets `cpus` to the possible CPUs of the highest capacity. Returns whether that is a strict,

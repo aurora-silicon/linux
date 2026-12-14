@@ -1029,7 +1029,7 @@ impl job::Backend for Backend {
     }
 
     fn use_rt_scheduler(&self) -> bool {
-        self.context.is_m5()
+        true
     }
 
     fn count_backlog(&self, packet: &Packet) {

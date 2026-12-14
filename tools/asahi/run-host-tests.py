@@ -147,12 +147,25 @@ ASAHI_TESTS = {
                                    'step-from-cap',
                                    'drop-rate-limit', 'critical-at-boost', 'ignore-fan-failure',
                                    'forget-thermal-fault', 'write-on-volt-error',
+                                   'skip-pwm-check', 'unsafe-pwm-step',
+                                   'ignore-pwm-error', 'wrong-pwm-divider',
+                                   'ignore-pwm-limit',
+                                   'round-pwm-twice',
+                                   'forget-live-curve-fault',
+                                   'forget-voltage-fault', 'ignore-planner-voltage',
+                                   'ignore-writable-loss',
+                                   'ignore-read-only-change', 'ignore-read-only-limit',
                                    'skip-stepdown-on-volt-error', 'raise-on-volt-error',
+                                   'strand-after-raise', 'ignore-raise-error',
+                                   'rewrite-after-raise',
                                    'relax-on-dropout',
                                    'discard-probe', 'repeat-probe', 'critical-skips-step',
                                    'zero-as-headroom', 'zero-loses-clamp',
                                    'zero-disables-sensor', 'zero-strands-cap', 'idle-loses-clamp',
                                    'replan-every-poll', 'no-failure-retry',
+                                   'skip-pin-stepdown', 'cache-pin-stepdown',
+                                   'raise-before-fan-check', 'skip-late-fan-check',
+                                   'reuse-previous-pin',
                                    'drop-volt-key',
                                    'drop-floor'), out()),
     'nouveau-gp102-clkgate-tests.py': [(out(), PASS)]
@@ -468,7 +481,8 @@ ASAHI_TESTS = {
     'aop-als-channel-tests.py': [([], PASS)],
     'aop-als-calibration-tests.py': [([], PASS)],
     'aop-capture-activity-tests.py': [(out(), PASS), (['--no-notify'], KILL), (['--activate-on-refusal'], KILL),
-                                      (['--always-kernel'], KILL), (['--stale-revoke'], KILL)],
+                                      (['--always-kernel'], KILL), (['--stale-revoke'], KILL),
+                                      (['--drop-cancel-first'], KILL), (['--no-detach-pcm'], KILL)],
     'aop-audio-open-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-power-guard', 'no-dismiss', 'swap-dma-power-order'), out()),
     'mic-indicator-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
@@ -1181,7 +1195,7 @@ ASAHI_TESTS = {
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]
         + mutations('--mutation', ('reject-staged', 'skip-render-tiling',
                                    'skip-tiling-prefix', 'skip-compute-resolve',
-                                   'skip-eagain-fallback', 'skip-other-pair-guard',
+                                   'skip-eagain-fallback', 'skip-sibling-merge',
                                    'skip-borrowed-sibling', 'skip-tiling-sibling'), []),
     'g17-m5-governor-stop-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-stop-gate', 'drop-ineligible-restore',
@@ -1288,7 +1302,7 @@ ASAHI_TESTS = {
     'g17-resource-tests.py': [([], PASS)],
     'g17-shared-pool-tests.py': [([], PASS)],
     'g17-submit-placement-tests.py': [([], PASS)]
-        + mutations('--mutation', ('restrict-uniform', 'record-efficiency', 'ignore-first'), []),
+        + mutations('--mutation', ('restrict-uniform', 'record-efficiency', 'ignore-first', 'unpin-rt-events'), []),
     'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',
                        'root-populate', 'uncharged-compute', 'charged-kit'], []),

@@ -1445,6 +1445,7 @@ extern "C" {
         ctx: *mut core::ffi::c_void,
     ) -> *mut core::ffi::c_void;
     fn asahi_g17_rt_events_queue(rt: *mut core::ffi::c_void);
+    fn asahi_g17_rt_events_flush(rt: *mut core::ffi::c_void);
     fn asahi_g17_rt_events_stop(rt: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn asahi_g17_rt_events_free(rt: *mut core::ffi::c_void);
 }
@@ -1585,9 +1586,9 @@ struct Shared {
     /// waits for another, and finished after the device mutex is released.
     #[pin]
     render_collector: Mutex<runtime::DeferredBatch>,
-    /// Restrict each scheduler's ordered submit queue to the creating CPU's cluster, beside the
-    /// event work. Single-die M5 parts leave schedulers unrestricted so queues created on one
-    /// thread do not contend on a single cluster under multi-queue load.
+    /// Restrict each scheduler's submit queue to the highest-capacity CPUs (`asahi_max_capacity_cpus`)
+    /// on heterogeneous topologies so run and free work stays off efficiency cores. Single-die M5
+    /// parts leave legacy drm_sched submit queues unrestricted.
     pin_scheduler_cluster: bool,
     /// The CPU of the last publication, `u32::MAX` before the first.
     submitter: AtomicU32,
@@ -2004,6 +2005,15 @@ impl Shared {
             }
             _ => self.events.enqueue::<Arc<Shared>, EVENT_WORK>(self.clone()),
         };
+    }
+
+    pub(super) fn flush_rt_events(&self) {
+        let rt = self.rt_events.load(Ordering::Acquire);
+        if !rt.is_null() {
+            // SAFETY: `rt` stays allocated until `Drop for Shared`; `flush` serializes with
+            // `stop` under `rt->stop_lock`.
+            unsafe { asahi_g17_rt_events_flush(rt) };
+        }
     }
 
     fn stop_rt_events(&self) {
@@ -2581,7 +2591,7 @@ impl Gpu {
             .port
             .store(Arc::as_ptr(&firmware.port).cast_mut(), Ordering::Release);
         *gpu.shared.state.lock() = Some(firmware);
-        if m5 && submits {
+        if submits {
             let raw = Arc::into_raw(gpu.shared.clone()).cast_mut().cast();
             // SAFETY: `raw` is a valid `Arc<Shared>` reference released in `stop_rt_events()`.
             let rt = unsafe { asahi_g17_rt_events_create(rt_events_thunk, raw) };
