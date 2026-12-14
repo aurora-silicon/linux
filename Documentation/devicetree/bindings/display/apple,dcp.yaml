@@ -509,6 +509,15 @@ properties:
       - description: Radius of the top corners
       - description: Radius of the bottom corners
 
+  apple,panel-corner-radius:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Outer corner radii of the built-in display active area, in native panel
+      pixels. Zero indicates sharp 90-degree corners.
+    items:
+      - description: Radius of the top corners
+      - description: Radius of the bottom corners
+
   apple,pmc-interface:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
