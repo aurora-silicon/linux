@@ -7633,6 +7633,36 @@ mod tests {
         }
     }
 
+    /// G17P: automatic high-water tiler heap growth (`g17p_tvb_auto_target` and `tvb_auto_step`),
+    /// matching stock `automatic_target_for`: grow to 3x demand once 2x demand no longer fits,
+    /// capped at `G17P_PB_NORMAL_BLOCKS`, and respect deferral/headroom even on an idle pair.
+    #[test]
+    fn test_g17p_tvb_auto_growth() {
+        use queue::{g17p_tvb_auto_target as target, tvb_auto_step as step, TvbStep};
+        /* 48 initial blocks = 192 pages: <= 96 pages (half) holds, 97 pages grows to 73 blocks. */
+        assert_eq!(target(0, 48), None);
+        assert_eq!(target(96, 48), None);
+        assert_eq!(target(97, 48), Some(73));
+        /* Full 48-block overflow (192 pages) triples to 144 blocks; next overflow (576) to 432. */
+        assert_eq!(target(192, 48), Some(144));
+        assert_eq!(target(576, 144), Some(432));
+        /* Clamped to normal maximum (1118 blocks) and holds once reached. */
+        assert_eq!(target(2000, 432), Some(cmd::G17P_PB_NORMAL_BLOCKS));
+        assert_eq!(target(4000, cmd::G17P_PB_NORMAL_BLOCKS), None);
+        /* Optional growth defers/holds on headroom or retry window even when idle. */
+        assert_eq!(
+            step(48, 144, true, false, true),
+            TvbStep::Grow { idle: true }
+        );
+        assert_eq!(
+            step(48, 144, false, false, true),
+            TvbStep::Grow { idle: false }
+        );
+        assert_eq!(step(48, 144, true, true, true), TvbStep::Hold);
+        assert_eq!(step(48, 144, true, false, false), TvbStep::Defer);
+        assert_eq!(step(144, 144, true, false, true), TvbStep::Hold);
+    }
+
     /// A18 Pro: a command another client's job keeps out of mesh admission is never waited for in
     /// the KICK. It is kept behind that job's fence for the backlog worker, as stock admits at
     /// publication (g17/queue/admission.rs:1473-1538), with its place in line (its ticket). A job

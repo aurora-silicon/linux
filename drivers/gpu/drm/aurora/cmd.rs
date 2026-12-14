@@ -2460,8 +2460,10 @@ pub(crate) const G17P_PB_NORMAL_BLOCKS: usize = 0x45e;
 pub(crate) const G17P_PB_PAGE_LIST: usize = 0x8000;
 pub(crate) const G17P_PB_CONTROL: usize = 0x20000;
 pub(crate) const G17P_PB_BLOCK_TABLE: usize = 0x40000;
+/// G17P PB graph: firmware high-water page count (`Control.max_pages`).
+pub(crate) const G17P_PB_MAX_PAGES_OFF: usize = G17P_PB_CONTROL + 0x40;
 /// 32 KiB pages of one G17P tiler heap block.
-const G17P_PB_BLOCK_PAGES: usize = 4;
+pub(crate) const G17P_PB_BLOCK_PAGES: usize = 4;
 
 #[inline]
 fn get_u32(buf: &[u8], off: usize) -> u32 {

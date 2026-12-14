@@ -1953,6 +1953,43 @@ pub(crate) const fn tvb_step(
     }
 }
 
+/// G17P: automatic tiler heap target from firmware's high-water page count
+/// (`Control.max_pages`), matching stock `automatic_target_for` (`g17/buffer.rs:337-354`):
+/// once twice the observed peak no longer fits, reserve three times it up to the normal max.
+pub(crate) const fn g17p_tvb_auto_target(used_pages: usize, current: usize) -> Option<usize> {
+    const MAX: usize = cmd::G17P_PB_NORMAL_BLOCKS;
+    const PAGES: usize = cmd::G17P_PB_BLOCK_PAGES;
+    if current >= MAX {
+        return None;
+    }
+    let need = used_pages.saturating_mul(2).div_ceil(PAGES);
+    let need = if need > MAX { MAX } else { need };
+    if need <= current {
+        return None;
+    }
+    let target = used_pages.saturating_mul(3).div_ceil(PAGES);
+    Some(if target > MAX { MAX } else { target })
+}
+
+/// Optional G17P automatic growth decision: unlike mandatory mesh growth, an automatic
+/// growth also respects deferral and device memory headroom when the pair is idle, so it
+/// never starves mandatory allocations or fails a render on OOM/ENOSPC.
+pub(crate) const fn tvb_auto_step(
+    blocks: usize,
+    target: usize,
+    idle: bool,
+    deferred: bool,
+    admitted: bool,
+) -> TvbStep {
+    if blocks >= target || deferred {
+        TvbStep::Hold
+    } else if !admitted {
+        TvbStep::Defer
+    } else {
+        TvbStep::Grow { idle }
+    }
+}
+
 /// Tiler heap extensions mapped in `vm` and not yet in their graph: each leaves `vm` before it
 /// is freed.
 struct PendingExtensions<'a> {
@@ -5152,30 +5189,64 @@ impl SksmRenderGraph {
         vm: &Vm,
         required: usize,
         idle: bool,
+        mandatory: bool,
     ) -> Result {
         let blocks = self.tvb_blocks + self.tvb_grown;
         if blocks >= required {
             return Ok(());
         }
         let want = required - blocks;
+        let strict = idle && mandatory;
         let now = Instant::<Monotonic>::now();
-        let grown = self.append_tvb(ddev, vm, blocks, want, idle);
+        let grown = self.append_tvb(ddev, vm, blocks, want, idle, strict);
         if !matches!(grown, Ok(true)) {
             self.tvb_deferred = Some(now);
         }
         match grown {
-            Err(_) if !idle => Ok(()),
+            Err(_) if !strict => Ok(()),
             grown => grown.map(|_| ()),
         }
     }
 
-    /// G17P: what a render with mesh shading does about the tiler heap before it runs, as stock
-    /// plans `host_growth_target` (`tvb_step`). Never allocates; a busy growth the device's memory
-    /// does not admit is noted (`tvb_deferred`) and not tried again for `TVB_GROWTH_RETRY`.
+    /// G17P: read firmware's high-water page count (`Control.max_pages`) and return the automatic
+    /// tiler heap target when twice the peak no longer fits. Checks every render during early
+    /// binding warm-up and every eighth render thereafter while below `G17P_PB_NORMAL_BLOCKS`.
+    fn g17p_auto_tvb_target(&self) -> Option<usize> {
+        let blocks = self.tvb_blocks + self.tvb_grown;
+        if blocks >= cmd::G17P_PB_NORMAL_BLOCKS {
+            return None;
+        }
+        let since_bind = self.submitted.wrapping_sub(self.binding_start);
+        if since_bind == 0 || (since_bind >= 8 && since_bind % 8 != 0) {
+            return None;
+        }
+        if self
+            .tvb_deferred
+            .is_some_and(|t| Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY)
+        {
+            return None;
+        }
+        // SAFETY: `pb_graph` covers `G17P_PB_CONTROL + 0x80`; firmware writes `max_pages` at +0x40.
+        let used_pages = unsafe {
+            shim::flush_inval_range(self.pb_graph.cpu.add(cmd::G17P_PB_MAX_PAGES_OFF), 64);
+            u32::from_le(core::ptr::read_volatile(
+                self.pb_graph
+                    .cpu
+                    .add(cmd::G17P_PB_MAX_PAGES_OFF)
+                    .cast::<u32>(),
+            ))
+        };
+        g17p_tvb_auto_target(used_pages as usize, blocks)
+    }
+
+    /// G17P: what a render does about the tiler heap before it runs, as stock plans
+    /// `host_growth_target` (`tvb_step` / `tvb_auto_step`). Never allocates; a growth the device's
+    /// memory does not admit is noted (`tvb_deferred`) and not tried again for `TVB_GROWTH_RETRY`.
     fn tvb_growth(
         &mut self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         required: usize,
+        mandatory: bool,
     ) -> TvbStep {
         let blocks = self.tvb_blocks + self.tvb_grown;
         if blocks >= required {
@@ -5187,12 +5258,16 @@ impl SksmRenderGraph {
             .tvb_deferred
             .is_some_and(|t| now - t < TVB_GROWTH_RETRY);
         let bytes = ((required - blocks) * self.tvb_blk_bytes) as u64;
-        let admitted = idle
+        let admitted = (idle && mandatory)
             || ddev.registration_data_with(|reg| {
                 let limit = reg.ledger.device_limit();
                 reg.ledger.device_used().saturating_add(bytes) <= limit - limit / 8
             });
-        let step = tvb_step(blocks, required, idle, deferred, admitted);
+        let step = if mandatory {
+            tvb_step(blocks, required, idle, deferred, admitted)
+        } else {
+            tvb_auto_step(blocks, required, idle, deferred, admitted)
+        };
         if step == TvbStep::Defer {
             self.tvb_deferred = Some(now);
         }
@@ -5200,8 +5275,9 @@ impl SksmRenderGraph {
     }
 
     /// Allocate up to `want` blocks for a heap of `blocks` blocks and add them to the PB graph
-    /// (`grow_tvb`). Whether the heap got all of them: an `idle` growth that stops short (out of
-    /// memory or of arena VA) fails with that error, a busy one keeps the whole extensions made.
+    /// (`grow_tvb`). Whether the heap got all of them: a `strict` idle growth that stops short
+    /// (out of memory or of arena VA) fails with that error; a busy or optional growth keeps the
+    /// whole extensions made.
     fn append_tvb(
         &mut self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
@@ -5209,6 +5285,7 @@ impl SksmRenderGraph {
         blocks: usize,
         want: usize,
         idle: bool,
+        strict: bool,
     ) -> Result<bool> {
         let count = want.div_ceil(TVB_EXTENSION_BLOCKS);
         self.tvb_growth.reserve(count, GFP_KERNEL)?;
@@ -5229,7 +5306,7 @@ impl SksmRenderGraph {
             ) {
                 Ok(ext) => ext,
                 /* Out of memory or of arena VA: keep the whole extensions made so far. */
-                Err(e) if (e == ENOMEM || e == ENOSPC) && !idle => break,
+                Err(e) if (e == ENOMEM || e == ENOSPC) && !strict => break,
                 Err(e) => return Err(e),
             };
             let gva = ext.gva;
@@ -6091,12 +6168,10 @@ impl SksmRenderGraph {
                 self.retire_queues(old);
             }
         }
-        if self.is_m5 {
-            if self.m5_tvb.is_some() {
-                self.install_idle_heap(None, 0);
-            }
-            self.tvb_deferred = None;
+        if self.is_m5 && self.m5_tvb.is_some() {
+            self.install_idle_heap(None, 0);
         }
+        self.tvb_deferred = None;
         let control_off: usize = if self.is_m5 { 0x300 } else { 0x20000 };
         // SAFETY: `pb_graph` covers `control_off + 0x80`.
         unsafe {
@@ -9387,23 +9462,28 @@ impl Queue {
                             );
                             return Err(r.err);
                         }
-                        /* G17P: the tiler heap of a render with mesh shading grows on the backlog
-                         * worker, as stock grows it at publication (`host_growth_target`,
-                         * g17/runtime/render/prepare.rs:925-990): the KICK keeps a render that
-                         * grows it, and the rest of the KICK, for the worker. */
-                        if !self.spec.is_m5_family()
-                            && cmd.render.render_flags
+                        /* G17P: grow the tiler heap on the backlog worker ahead of mesh renders
+                         * (mandatory floor) or automatically when firmware's `Control.max_pages`
+                         * high-water crosses half the current heap, matching stock
+                         * `host_growth_target` / `automatic_target_for` (`g17/buffer.rs:337-354`,
+                         * `g17/runtime/render/prepare.rs:925-990`). */
+                        if !self.spec.is_m5_family() {
+                            let mesh = cmd.render.render_flags
                                 & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT
-                                != 0
-                        {
-                            if let TvbStep::Grow { idle } =
-                                sr.tvb_growth(ddev, G17P_MESH_TVB_BLOCKS)
-                            {
-                                if prepare_on_worker(false, ring_prod.is_some()) {
-                                    blocked = Some((ci, tmp_cons, None, KeepReason::Pool));
-                                    continue 'cmds;
+                                != 0;
+                            let target = if mesh {
+                                Some(G17P_MESH_TVB_BLOCKS)
+                            } else {
+                                sr.g17p_auto_tvb_target()
+                            };
+                            if let Some(target) = target {
+                                if let TvbStep::Grow { idle } = sr.tvb_growth(ddev, target, mesh) {
+                                    if prepare_on_worker(false, ring_prod.is_some()) {
+                                        blocked = Some((ci, tmp_cons, None, KeepReason::Pool));
+                                        continue 'cmds;
+                                    }
+                                    sr.grow_tvb(ddev, &self.vm, target, idle, mesh)?;
                                 }
-                                sr.grow_tvb(ddev, &self.vm, G17P_MESH_TVB_BLOCKS, idle)?;
                             }
                         }
                         /* M5: a render whose object stage is an API task stage runs with the TA
