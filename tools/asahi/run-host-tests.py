@@ -143,6 +143,7 @@ ASAHI_TESTS = {
                                    'step-from-cap',
                                    'drop-rate-limit', 'critical-at-boost', 'ignore-fan-failure',
                                    'relax-on-dropout',
+                                   'discard-probe', 'repeat-probe', 'critical-skips-step',
                                    'zero-as-headroom', 'zero-loses-clamp',
                                    'zero-disables-sensor', 'zero-strands-cap', 'idle-loses-clamp',
                                    'replan-every-poll', 'no-failure-retry',
@@ -413,7 +414,7 @@ ASAHI_TESTS = {
     'atc-usb3-tests.py': [(out(), PASS), (out() + ['--mutations'], PASS)],
     'avd-av1-tail-tests.py': [(out(), PASS)]
         + [(out() + ['--case', c], PASS) for c in ('copy', 'seed', 'aligned')]
-        + mutations('--mutation', ('round-up', 'cpu-unaligned', 'seg-cpu-unaligned',
+        + mutations('--mutation', ('round-up', 'cdf-wrong-ref', 'seg-wrong-dma',
                                    'seg-any-size', 'ref-index-upper', 'frame-width-unchecked',
                                    'tile-info-unchecked', 'tile-end-unchecked'), out()),
     'avd-codec-tail-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
@@ -652,6 +653,9 @@ ASAHI_TESTS = {
     'backlight-coldboot-tests.py': [(out('--output'), PASS), (out('--output') + ['--negative-controls'], PASS)],
     'dcp14-backlight-tests.py': [([], PASS)],
     'dcp14-panel-tests.py': [([], PASS)],
+    'hda-nvidia-msi-cap-tests.py': [([], PASS)] + mutations(
+        '--mutation', ('drop-nvidia-cap-guard', 'drop-tcsel-cap-guard',
+                       'drop-msi-read-fallback'), []),
     'devcoredump-init-tests.py': [([], PASS)],
     'display26-tests.py': [([], PASS)],
     # The old revision publishes the fd before copy_to_user() succeeds.
@@ -682,6 +686,7 @@ ASAHI_TESTS = {
     'g15-probe-init-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-queue-credit-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-retention-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
+    'g15-share-budget-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-stats-drain-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     'g15-zero-words-tests.py': [([], PASS), (['--mutations'], PASS)],
     'g16-compute-receipt-tests.py': [([], PASS), (['--mutations'], PASS)],
@@ -996,6 +1001,17 @@ ASAHI_TESTS = {
                                    'block-firmware-early', 'skip-compute-producer-check',
                                    'skip-render-producer-check', 'copy-try-early-bool',
                                    'host-deps-skip-shared'), []),
+    'g17-inline-doorbell-coalesce-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-guard-drop-flush', 'drop-rt-sched-flush',
+                                   'drop-render-fallback-flush',
+                                   'drop-compute-fallback-flush',
+                                   'drop-compute-err-flush',
+                                   'discard-render-fallback-flush-err',
+                                   'skip-generation-check',
+                                   'clear-mismatched-pending',
+                                   'ring-new-before-flush-mismatch',
+                                   'drop-lease-before-matching-ring',
+                                   'defer-first-command'), []),
     'g17-m5-rt-scheduler-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-wdog-slot-guard', 'drop-deadline-check', 'drop-in-task-guard'), []),
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]
@@ -1008,6 +1024,10 @@ ASAHI_TESTS = {
                                    'drop-publish-retry'), out()),
     'g17-highpri-sched-wq-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-highpri', 'drop-reclaim', 'drop-highpri-flag'), []),
+    'g17-feed-burst-tests.py': [([], PASS)]
+        + mutations('--mutation', ('no-min-run', 'single-context', 'per-ctx-gap',
+                                   'shared-linger', 'short-bound-linger', 'count-subsumed',
+                                   'clip-overlap', 'per-ctx-bound'), []),
     'g17-m5-loader-opps-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-state-check', 'no-slack', 'no-whole-mv', 'no-floor',
                                    'no-floor-check', 'aux-optional', 'placeholder-taken'), []),
@@ -1226,6 +1246,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('pcie-dart-offset',), []),
     't6030-wiring-tests.py': [(out(), PASS), (out() + ['--old-classifier', 'tb'], PASS),
                               (out() + ['--old-classifier', 'dcp'], PASS)],
+    't6031-pmp-agx-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
     't6040-calibration-tests.py': [([], PASS)],
     # 403bd959de38 skips GP PCIe save/stop/restore when apcie_sys_gp is auto-clock-gated (ACTUAL 4).
     't6041-sleep-apcie-auto-tests.py': [([], PASS),

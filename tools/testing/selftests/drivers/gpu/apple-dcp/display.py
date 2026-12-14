@@ -246,6 +246,12 @@ struct apple_dcp {
     struct { void *of_node; } *dev;
 };
 /* H17 presents: never reached on the H17G profile under test. */
+static void dcp_indicator_publish(struct apple_dcp *dcp,
+                                  const struct dcp_indicator_frame *frame)
+{
+    (void)dcp;
+    (void)frame;
+}
 #define dev_warn_ratelimited(d, ...) ((void)(d))
 #define dev_err(d, ...) ((void)(d))
 #define dev_info(d, ...) ((void)(d))
@@ -1090,6 +1096,7 @@ typedef uint64_t u64;
 #define VISIBLE_IF_KUNIT
 #define DCP_FIRMWARE_V_13_5 2
 #define DCP_FIRMWARE_V_26_6_DESKTOP 5
+#define DCP_FIRMWARE_V_27_0 6
 #define dev_warn(...) ((void)0)
 #define dev_info(...) ((void)0)
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
@@ -1101,7 +1108,7 @@ static unsigned long jiffies;
 struct work_struct {unsigned unused;};
 struct delayed_work {struct work_struct work;};
 struct apple_dcp {
-    int fw_compat;bool vrr_enabled,vrr_failed,typec,panel,main_display;
+    int fw_compat;bool vrr_enabled,vrr_failed,fw27_vrr_live,typec,panel,main_display;
     struct {u32 present_id;bool present_pending,takeover_adopted,mode_live;} *desktop;
     struct {bool valid;} mode_state;
     struct delayed_work swap_watchdog_wq;
@@ -1250,6 +1257,62 @@ int main(void) {
     return 0;
 }
 '''
+
+
+def hdmi_colors(root):
+    """Run mixed valid and partial BT.2020 catalogues through the wire parser."""
+    fixture = rate.parser_fixture(root)
+    color = fixture['color']
+    timing = fixture['timing']
+    sdr = color(1, 1, 8, 0, 10)
+    pq = color(2, 5, 10, 2, 7, encoding=3, dynamic=1)
+    rgb = color(3, 8, 10, 2, 9)
+    malformed = dict(rgb, Depth=13)
+    partial = dict(sdr, ID=4, Depth=12)
+    del partial['Colorimetry']
+
+    def fast(colors, unsafe=(), dsc=()):
+        return dict(timing(10, 3840, 2160, 120, False, 100), ColorModes=colors,
+                    UnsafeColorElementIDs=list(unsafe), DSCRequiredColorElementIDs=list(dsc))
+
+    catalog = [
+        fast([sdr, pq, malformed]),
+        fast([malformed, sdr, pq]),
+        fast([sdr, partial, rgb], unsafe=(1, 3, 4)),
+        fast([sdr, partial, pq], unsafe=(1, 2)),
+        fast([sdr, rgb, pq], dsc=(3,)),
+        fast([sdr, dict(pq, DownstreamFormat={'PixelEncoding': 1})]),
+    ]
+    raw = bytearray(struct.pack('<I', 0xd3))
+    fixture['wire'](catalog, raw)
+    fixture['epoch'] = block(fixture['epoch'], 'struct dcp_metadata_ticket {') + ';\n'
+    parser = ''.join(fixture[k] for k in ('prefix', 'metadata', 'epoch', 'header',
+                                          'edid_header', 'parser'))
+    return parser + 'static const u8 catalog[] = {' + ','.join(map(str, raw)) + r"""};
+int main(void)
+{
+    for (int dsc = 0; dsc <= 1; dsc++) {
+        struct dcp_parse_ctx ctx;
+        unsigned int count;
+        assert(!parse(catalog, sizeof(catalog), &ctx));
+        ctx.pq_dsc = dsc;
+        struct dcp_display_mode *m = enumerate_modes(&ctx, &count, 600, 330, 0, false, false);
+        assert(!IS_ERR(m) && count == 6);
+        assert(drm_mode_vrefresh(&m[0].mode) == 120);
+        for (int i = 0; i < 2; i++) {
+            assert(m[i].nr_colors == 2);
+            assert(m[i].pq.score == 5 && m[i].pq.id == 2);
+        }
+        /* A partial entry cannot raise the wire budget or prove safe SDR. */
+        assert(m[2].sdr_unsafe_max_bpp == 24 && m[2].pq.score < 0);
+        assert(!m[3].sdr_usable && m[3].sdr_unsafe && m[3].pq.score < 0);
+        assert(m[4].pq.id == (dsc ? 3 : 2) && m[4].pq_dsc == dsc);
+        assert(m[5].pq.id == 2 && m[5].pq.format == DCP_COLOR_FORMAT_YCBCR420);
+        free(m);
+    }
+    return 0;
+}
+"""
 
 
 def hdr_metadata(root):

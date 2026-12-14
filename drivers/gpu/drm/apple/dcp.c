@@ -2819,23 +2819,24 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commi
 	 * the next frame, without a mode set (see dcp_vrr_update()), once a
 	 * mode set has armed adaptive sync: every mode set of a VRR timing
 	 * does.  Compositors toggle VRR_ENABLED in page flips that do not
-	 * allow a mode set, and a forced one fails them.  On desktop 26.6 an
-	 * adopted boot mode starts fixed (!dcp->vrr_enabled), so enabling
-	 * VRR_ENABLED the first time still needs one mode set there; firmware
-	 * 13.5 sets the mode of every enable.  Other template pipes change
-	 * adaptive sync inside iomfb_modeset() via a full mode set, except
-	 * firmware 27: its panels do not re-modeset on VRR, and its external
-	 * outputs set their mode again with the frame (dcp_vrr_reselect()).
+	 * allow a mode set, and a forced one fails them.  On desktop 26.6 and
+	 * opted-in firmware 27 panels an adopted boot mode starts fixed, so
+	 * the first enable needs one mode set to arm adaptive sync. Firmware
+	 * 13.5 sets the mode on every enable. Other firmware 27 panels stay
+	 * fixed and external outputs reselect their mode with the frame.
+	 * Other template pipes change adaptive sync inside iomfb_modeset().
 	 */
 	if (READ_ONCE(dcp->iomfb_template_pq) &&
 	    !dcp_vrr_reselects(dcp) &&
 	    !(dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	      (dcp->main_display || dcp_has_panel(dcp))) &&
+	      (dcp->main_display || dcp_has_panel(dcp)) &&
+	      !dcp_fw_vrr_live(dcp)) &&
 	    crtc_state->enable &&
 	    !(dcp_vrr_live(dcp) &&
 	      (READ_ONCE(dcp->vrr_enabled) || !crtc_state->vrr_enabled ||
 	       READ_ONCE(dcp->vrr_failed) ||
-	       dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP))) {
+	       (dcp->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP &&
+		dcp->fw_compat != DCP_FIRMWARE_V_27_0)))) {
 		struct drm_crtc_state *old =
 			drm_atomic_get_old_crtc_state(commit, crtc);
 
@@ -3248,8 +3249,7 @@ static unsigned long dcp_dptx_wait_linkcfg(struct apple_dcp *dcp, u32 port,
  * training while AP HPD is withheld. Assert AP HPD from the converter's real
  * HPD GPIO before waiting for link configuration, except on paths where HPD
  * has another owner (such as 13.5 DP2HDMI, where the converter holds HPD on
- * its own and linkcfg timeout is non-fatal, or an adopted session whose
- * post-wait path drives HPD).
+ * its own and linkcfg timeout is non-fatal).
  */
 static int dcp_assert_hpd_before_link_wait(struct apple_dcp *dcp, u32 port,
 					   bool late_hpd, bool skip_fixed_hdmi,
@@ -3291,15 +3291,24 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	bool late_hpd = dcp_ext_dptx_607(dcp);
 	bool t8132 = dcp_is_t8132_ext(dcp);
 	/*
-	 * A DP2HDMI output asserts its own HPD, in dcp_enable_dp2hdmi_hpd().
-	 * The 13.5 firmware line is then never asked to detect the sink and
-	 * never sends the link configuration the wait below looks for, and a
-	 * session a boot stage handed over has a link it already trained.
+	 * On the 13.5 firmware line, a DP2HDMI output's converter holds HPD on
+	 * its own and the firmware is never asked to detect the sink, so it
+	 * never sends the link configuration the wait below looks for (and an
+	 * adopted session may have a link the boot stage already trained).
 	 * Treat the timeout as non-fatal there, as the compact and late-HPD
 	 * cases do, instead of withdrawing the display.
+	 *
+	 * On newer firmware lines, assert AP HPD before the link wait even on
+	 * an adopted fixed HDMI session (whose release at start dropped HPD):
+	 * raising HPD only after link configuration has already completed makes
+	 * the firmware tear down the newly enumerated sink ~500 ms later and
+	 * stall ~10 s before re-probing it.
 	 */
-	bool dp2hdmi = dcp->hdmi_hpd && !dcp_is_typec_output(dcp) &&
-		       (dcp->fw_compat == DCP_FIRMWARE_V_13_5 || dcp->rtkit_adopted);
+	bool dp2hdmi_13_5 = dcp->hdmi_hpd && !dcp_is_typec_output(dcp) &&
+			    dcp->fw_compat == DCP_FIRMWARE_V_13_5;
+	bool dp2hdmi = dp2hdmi_13_5 ||
+		       (dcp->hdmi_hpd && !dcp_is_typec_output(dcp) &&
+			dcp->rtkit_adopted);
 	bool compact, withdrawn, sampled_low = false;
 	unsigned long timeout;
 	u64 generation;
@@ -3480,7 +3489,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		ret = -ESTALE;
 		goto out_release;
 	}
-	ret = dcp_assert_hpd_before_link_wait(dcp, port, late_hpd, dp2hdmi,
+	ret = dcp_assert_hpd_before_link_wait(dcp, port, late_hpd, dp2hdmi_13_5,
 					      &sampled_low);
 	if (ret) {
 		if (ret == -ENOLINK)
@@ -3533,9 +3542,9 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		ret = 0;
 	} else if (!ret && dp2hdmi) {
 		/*
-		 * The converter holds HPD itself; dptxport_set_hpd() below raises
-		 * the firmware's HPD only on an adopted session, whose release at
-		 * start dropped it.
+		 * On 13.5 DP2HDMI the converter holds HPD itself (and an
+		 * adopted 13.5 session raises it below); newer adopted fixed
+		 * HDMI already asserted HPD before the link wait.
 		 */
 		dev_dbg(dcp->dev,
 			"dcp_dptx_connect: no link configuration on port %u, HPD is the converter's\n",
@@ -3559,7 +3568,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 	usleep_range(5, 10);
 
 	if (dcp->connector_type == DRM_MODE_CONNECTOR_DisplayPort || late_hpd ||
-	    (dp2hdmi && dcp->rtkit_adopted)) {
+	    (dp2hdmi_13_5 && dcp->rtkit_adopted)) {
 		dcp_dptx_gate_open(dcp);
 		dcp_dptx_gate_arm(dcp, port ? NULL : session);
 		ret = dptxport_set_hpd(dcp->dptxport[port].service, true);
@@ -3978,6 +3987,85 @@ void dcp_external_retry_work(struct work_struct *work)
 	dcp_queue_typec_reconnect_locked(dcp, 0);
 }
 
+static void dcp_typec_attach_locked(struct apple_dcp *dcp);
+
+static int dcp_sink_irq_forward(void *ctx)
+{
+	struct apple_dcp *dcp = ctx;
+	struct apple_epic_service *service = READ_ONCE(dcp->dptxport[0].service);
+	int ret = service ? dptxport_sink_irq(service) : -ENODEV;
+
+	if (!ret)
+		dev_dbg(dcp->dev, "display sink IRQ_HPD passed to the firmware\n");
+	else
+		dev_info(dcp->dev, "display sink IRQ_HPD not passed (%d): connecting the display anew\n",
+			 ret);
+	return ret;
+}
+
+static u64 dcp_sink_irq_generation(void *ctx)
+{
+	struct apple_dcp *dcp = ctx;
+
+	guard(mutex)(&dcp->hpd_mutex);
+	return dcp->typec_generation;
+}
+
+/*
+ * The attachment of @generation, sampled before a sink IRQ, was only dropped
+ * since: no detach, no other attachment and no component unbind came.
+ */
+static bool dcp_sink_irq_kept_locked(struct apple_dcp *dcp, u64 generation)
+{
+	lockdep_assert_held(&dcp->hpd_mutex);
+	return dcp->typec_work_enabled &&
+	       dcp_fabric_drop_only(generation, dcp->typec_generation);
+}
+
+static int dcp_sink_irq_drop(void *ctx)
+{
+	struct apple_dcp *dcp = ctx;
+
+	return dcp_dptx_disconnect_oob(to_platform_device(dcp->dev), 0);
+}
+
+static int __dcp_dptx_connect_oob(struct apple_dcp *dcp, u32 port, const u64 *dropped);
+
+static int dcp_sink_irq_connect(void *ctx, u64 generation)
+{
+	return __dcp_dptx_connect_oob(ctx, 0, &generation);
+}
+
+/*
+ * The firmware kept the link of a display that never left, or did not take
+ * it again: attach it again, as the relink does, so that the next IRQ_HPD
+ * recovers it (dcp_dptx_recover_irq()) and a native external pipe retries
+ * the link.
+ */
+static void dcp_sink_irq_reattach(void *ctx, u64 generation, int error)
+{
+	struct apple_dcp *dcp = ctx;
+
+	if (dcp_is_retained_external(dcp))
+		return;
+	scoped_guard(mutex, &dcp->hpd_mutex) {
+		if (!dcp_sink_irq_kept_locked(dcp, generation))
+			return;
+		dcp_typec_attach_locked(dcp);
+	}
+	dev_warn(dcp->dev, "display not connected anew after a sink IRQ_HPD (%d): display still attached\n",
+		 error);
+	dcp_external_retry(dcp, "display not connected anew after a sink IRQ_HPD", error, 1000);
+}
+
+static const struct dcp_fabric_sink_irq_ops dcp_sink_irq_ops = {
+	.generation = dcp_sink_irq_generation,
+	.forward = dcp_sink_irq_forward,
+	.drop = dcp_sink_irq_drop,
+	.connect = dcp_sink_irq_connect,
+	.reattach = dcp_sink_irq_reattach,
+};
+
 /*
  * The sink of a connected DPTX link raised IRQ_HPD with HPD staying high: it
  * asks the source to read its status, because its link lost lock, a display
@@ -3987,29 +4075,17 @@ void dcp_external_retry_work(struct work_struct *work)
  * that status and train a link the sink lost again. The USB4 tunnel path
  * passes the request the same way (dcp_tb_event_work()). If the firmware
  * cannot take the request, connect the display link anew, which makes the
- * firmware train it and read the display again.
+ * firmware train it and read the display again. Returns the error of a link
+ * the firmware kept through that, or did not connect again.
  */
-void dcp_dptx_sink_irq(struct apple_dcp *dcp)
+int dcp_dptx_sink_irq(struct apple_dcp *dcp)
 {
-	struct platform_device *pdev = to_platform_device(dcp->dev);
-	struct apple_epic_service *service = READ_ONCE(dcp->dptxport[0].service);
-	int ret;
-
 	/* With no link up, the next connect reads the display anyway. */
-	if (!service || !dptx_service_available(&dcp->dptxport[0]) ||
+	if (!READ_ONCE(dcp->dptxport[0].service) ||
+	    !dptx_service_available(&dcp->dptxport[0]) ||
 	    !READ_ONCE(dcp->dptxport[0].connected))
-		return;
-	ret = dptxport_sink_irq(service);
-	if (!ret) {
-		dev_dbg(dcp->dev, "display sink IRQ_HPD passed to the firmware\n");
-		return;
-	}
-	dev_info(dcp->dev, "display sink IRQ_HPD not passed (%d): connecting the display anew\n",
-		 ret);
-	ret = dcp_dptx_disconnect_oob(pdev, 0);
-	if (ret)
-		return;
-	dcp_dptx_connect_oob(pdev, 0);
+		return 0;
+	return dcp_fabric_run_sink_irq(&dcp_sink_irq_ops, dcp);
 }
 
 /*
@@ -4749,6 +4825,8 @@ static void dcp_typec_attach_locked(struct apple_dcp *dcp)
 	lockdep_assert_held(&dcp->hpd_mutex);
 	dcp->typec_generation++;
 	WRITE_ONCE(dcp->typec_cable_connected, true);
+	/* A refused unplug's release is not this display's to finish. */
+	WRITE_ONCE(dcp->typec_unplug_pending, false);
 	dcp_firmware_metadata_connection(dcp, dcp->typec_generation, true);
 	dcp->typec_reconnect_recovery = false;
 	dcp->placeholder_retried = false;
@@ -5240,9 +5318,12 @@ int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 	return ret;
 }
 
-int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port)
+/*
+ * @dropped: only connect the attachment of this generation that a sink IRQ
+ * dropped (dcp_sink_irq_kept_locked()), checked as the display is attached.
+ */
+static int __dcp_dptx_connect_oob(struct apple_dcp *dcp, u32 port, const u64 *dropped)
 {
-	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 	int ret;
 
 	ret = dcp_ext_idle_wake(dcp);
@@ -5256,6 +5337,11 @@ int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port)
 	if (dcp_is_retained_external(dcp)) {
 		bool new_cable;
 
+		if (dropped) {
+			guard(mutex)(&dcp->hpd_mutex);
+			if (!dcp_sink_irq_kept_locked(dcp, *dropped))
+				return 0;
+		}
 		cancel_delayed_work_sync(&dcp->typec_reconnect_wq);
 		cancel_delayed_work_sync(&dcp->placeholder_edid_wq);
 		cancel_work_sync(&dcp->external_stop_work);
@@ -5285,6 +5371,8 @@ int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port)
 		cancel_delayed_work_sync(&dcp->placeholder_edid_wq);
 		dcp_typec_cancel_dropped_probe_sync(dcp);
 		guard(mutex)(&dcp->hpd_mutex);
+		if (dropped && !dcp_sink_irq_kept_locked(dcp, *dropped))
+			return 0;
 		dcp_typec_attach_locked(dcp);
 		scoped_guard(spinlock_irqsave, &dcp->relink_lock) {
 			dcp_typec_cancel_dropped_probe_locked(dcp);
@@ -5293,6 +5381,11 @@ int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port)
 	}
 
 	return dcp_dptx_connect_attached(dcp, port);
+}
+
+int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port)
+{
+	return __dcp_dptx_connect_oob(platform_get_drvdata(pdev), port, NULL);
 }
 
 /*
@@ -5479,18 +5572,30 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 	 */
 	if (dcp_is_t8132_ext(dcp)) {
 		dcp_t8132_hpd_low(dcp, port);
-	} else if (dptx_service_available(&dcp->dptxport[port]) &&
-		   READ_ONCE(dcp->dptxport[port].connected)) {
-		ret = dptxport_set_hpd(dcp->dptxport[port].service, false);
+	} else {
+		struct apple_epic_service *service = NULL;
+
 		/*
-		 * Firmware 27: an HPD low unanswered for a display whose tunnel
-		 * is gone goes on to the release, whose own answer the port
-		 * waits for (dcp_dptx_release_locked()).
+		 * The port's service and link as one snapshot, but not held
+		 * over the firmware call: IOMFB callbacks take hpd_mutex.
 		 */
-		if (ret == -ETIMEDOUT && dcp_t8132_tunnel_gone(dcp, port))
-			dcp_t8132_dptx_teardown_log(dcp, port, "set_hpd(0)", ret);
-		else if (ret)
-			return ret;
+		scoped_guard(mutex, &dcp->hpd_mutex) {
+			if (dptx_service_available(&dcp->dptxport[port]) &&
+			    dcp->dptxport[port].connected)
+				service = dcp->dptxport[port].service;
+		}
+		/*
+		 * Refused: the link stays held, and the caller keeps the route
+		 * until a later drop is acknowledged (dcp_fabric_finish_unplug()).
+		 */
+		if (service) {
+			ret = dptxport_set_hpd(service, false);
+			/* An unanswered HPD low on a gone tunnel still needs release. */
+			if (ret == -ETIMEDOUT && dcp_t8132_tunnel_gone(dcp, port))
+				dcp_t8132_dptx_teardown_log(dcp, port, "set_hpd(0)", ret);
+			else if (ret)
+				goto out;
+		}
 	}
 
 	ret = dcp_dptx_disconnect(dcp, port);
@@ -5500,6 +5605,17 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 			dcp->desktop->ext_pipe_off = true;
 		else if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->desktop_external)
 			WRITE_ONCE(dcp->ext272_pipe_off, true);
+	}
+out:
+	/*
+	 * Only a refused unplug leaves a release for the route to finish, not
+	 * a relink's own drop, whose display is reattached.
+	 */
+	if (dcp_is_typec_output(dcp)) {
+		guard(mutex)(&dcp->hpd_mutex);
+		WRITE_ONCE(dcp->typec_unplug_pending,
+			   dcp_fabric_unplug_pending(dcp->typec_unplug_pending,
+						     unplugged, ret));
 	}
 	return ret;
 }
@@ -6277,13 +6393,18 @@ static void dcp_release_adopted_dptx(struct apple_dcp *dcp)
 }
 
 /*
- * Whether that release waits until IOMFB has started. A Type-C output (a USB-C
- * connector in the device tree, or a Type-C route already bound) needs it after
- * iomfb_start_rtkit(): released before, the firmware never sees the disconnect
- * over IOMFB, and on the next Type-C connect it trains the link and reads the
- * sink but never sends the connect hotplug. A fixed HDMI or DisplayPort output
- * releases it before iomfb_start_rtkit(): released after, some boots never
- * display a swap, so the boot scanout is never retired.
+ * Whether that release runs right after iomfb_start_rtkit(). A Type-C output
+ * (a USB-C connector in the device tree, or a Type-C route already bound)
+ * releases right after iomfb_start_rtkit(): released before, the firmware
+ * never sees the disconnect over IOMFB, and on the next Type-C connect it
+ * trains the link and reads the sink but never sends the connect hotplug.
+ *
+ * A fixed HDMI or DisplayPort output defers the release until IOMFB has
+ * finished booting (dcp->active, in dcp_enable_dp2hdmi_hpd() right before
+ * dcp_fixed_hdmi_reconnect()): releasing before iomfb_start_rtkit() hides the
+ * disconnect from IOMFB so the next connect gets no hotplug, while releasing
+ * mid-boot right after iomfb_start_rtkit() races IOMFB startup and can leave
+ * the boot scanout unretired.
  */
 static bool dcp_adopted_release_after_iomfb(struct apple_dcp *dcp)
 {
@@ -6688,6 +6809,7 @@ int dcp_start(struct platform_device *pdev)
 		return dcp_ext26_start_services(dcp);
 	dcp_v27_dptx_layout(dcp);
 	/* Read once: a route binding while IOMFB starts must not skip both releases. */
+	WRITE_ONCE(dcp->adopted_dptx_release_pending, false);
 	release_after_iomfb = dcp_adopted_release_after_iomfb(dcp);
 
 	/* Make the H17P allocator available before external service discovery. */
@@ -6738,7 +6860,7 @@ int dcp_start(struct platform_device *pdev)
 				 ret);
 		} else if (dcp->rtkit_adopted && !release_after_iomfb &&
 			   dptx_service_available(&dcp->dptxport[0])) {
-			dcp_release_adopted_dptx(dcp);
+			WRITE_ONCE(dcp->adopted_dptx_release_pending, true);
 #ifdef DCP_DPTX_DISCONNECT_ON_INIT
 		/*
 		 * This disconnect / connect cycle on init is only necessary
@@ -7037,6 +7159,10 @@ static void dcp_hdmi_off_hold_stop(struct apple_dcp *dcp)
 
 static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 {
+	if (xchg(&dcp->adopted_dptx_release_pending, false) &&
+	    dptx_service_available(&dcp->dptxport[0]))
+		dcp_release_adopted_dptx(dcp);
+
 	if (dcp_is_typec_output(dcp)) {
 		if (READ_ONCE(dcp->typec_cable_connected))
 			dcp_dptx_connect(dcp, 0);
@@ -11062,6 +11188,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	    (dcp->index < 1 || dcp->index > dcp->hw.s2r_indexed_layouts))
 		return dev_err_probe(dev, -EINVAL, "invalid external display index\n");
 	of_property_read_u32(dev->of_node, "apple,dcp-endpoint", &dcp->peer_endpoint);
+	dcp->fw27_vrr_live = of_property_read_bool(dev->of_node, "apple,fw27-vrr-live");
 	if (of_property_read_bool(dev->of_node, "apple,typec-hybrid-first"))
 		dcp_typec_hybrid_first_dt();
 	if (of_property_read_bool(dev->of_node, "apple,sleep-host-stop")) {

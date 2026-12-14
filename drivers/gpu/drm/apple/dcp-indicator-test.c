@@ -338,7 +338,7 @@ static void dot_scale_follows_panel_density(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_privacy_dot_scale(3024, 0), 2);
 }
 
-/* 6 pt = 12 px on a 2x panel, 8 pt = 16 px right of the notch, centred in its rows. */
+/* 6 pt = 12 px on a 2x panel, 5 pt = 10 px right of the notch, centred in its rows. */
 static void dot_sits_next_to_the_notch(struct kunit *test)
 {
 	struct dcp_privacy_dot d;
@@ -347,7 +347,7 @@ static void dot_sits_next_to_the_notch(struct kunit *test)
 		return;
 	KUNIT_EXPECT_EQ(test, d.radius, 6 * DCP_PRIVACY_UNIT);
 	KUNIT_EXPECT_EQ(test, d.x * DCP_PRIVACY_UNIT + d.cx,
-			(1312 + 400 + 16 + 6) * DCP_PRIVACY_UNIT);
+			(1312 + 400 + 10 + 6) * DCP_PRIVACY_UNIT);
 	KUNIT_EXPECT_EQ(test, d.y * DCP_PRIVACY_UNIT + d.cy, 37 * DCP_PRIVACY_UNIT);
 	/* The left rim pixel: one pixel inside the gap is transparent, the rim is not. */
 	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_CAMERA, -7, 0), 0);
@@ -379,7 +379,7 @@ static void dot_position_hint_is_clamped(struct kunit *test)
 
 	/* 10 pt right, 5 pt down: 20 px and 10 px on a 2x panel. */
 	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(3024, 1964, 74, 2, &test_notch, 10, 5, &d));
-	KUNIT_EXPECT_EQ(test, dot_centre_x(&d), 1734 + 20);
+	KUNIT_EXPECT_EQ(test, dot_centre_x(&d), 1728 + 20);
 	KUNIT_EXPECT_EQ(test, dot_centre_y(&d), 37 + 10);
 	/* Far down: the dot's bottom stays in the notch rows. */
 	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(3024, 1964, 74, 2, &test_notch, 0, 900, &d));
@@ -404,7 +404,7 @@ static void dot_position_hint_is_clamped(struct kunit *test)
 			0xff000000U | DCP_PRIVACY_GREEN);
 }
 
-/* PROLED pill: 8 pt right of the pill, centred vertically with it, clear of the cutout. */
+/* PROLED pill: 5 pt right of the pill, centred vertically with it, clear of the cutout. */
 static void dot_sits_next_to_the_pill(struct kunit *test)
 {
 	const struct dcp_privacy_rect pill = { 1453, 16, 118, 64, 32, 32 };
@@ -412,7 +412,7 @@ static void dot_sits_next_to_the_pill(struct kunit *test)
 
 	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(3024, 1986, 96, 2, &pill, 0, 0, &d));
 	KUNIT_EXPECT_EQ(test, d.radius, 6 * DCP_PRIVACY_UNIT);
-	KUNIT_EXPECT_EQ(test, dot_centre_x(&d), 1453 + 118 + 16 + 6);
+	KUNIT_EXPECT_EQ(test, dot_centre_x(&d), 1453 + 118 + 10 + 6);
 	KUNIT_EXPECT_EQ(test, dot_centre_y(&d), 16 + 32);
 	KUNIT_EXPECT_EQ(test, dot_px(&d, DCP_PRIVACY_CAMERA, 0, 0),
 			0xff000000U | DCP_PRIVACY_GREEN);
@@ -583,6 +583,88 @@ static void privacy_colour_matrix_cannot_hide_the_indicator(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, dcp_privacy_mask_survives(0, zero, &black[0][0], 256, 4));
 }
 
+static void indicator_visible_reports_state_rect_and_style(struct kunit *test)
+{
+	struct dcp_ind_visible off, cam_dot, mic_hq, mic_raw, both_pill, bar, cropped;
+
+	/* Off / empty mask or zero-size rect always collapses to off 0 0 0 0 none. */
+	off = dcp_ind_visible_from_frame(0, true, DCP_IND_PANEL_BASIC, 0, 1198, 26, 12, 12);
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_state_name(off.state), "off");
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_style_name(off.style), "none");
+	KUNIT_EXPECT_EQ(test, off.x, 0);
+	KUNIT_EXPECT_EQ(test, off.y, 0);
+	KUNIT_EXPECT_EQ(test, off.width, 0);
+	KUNIT_EXPECT_EQ(test, off.height, 0);
+	KUNIT_EXPECT_TRUE(test, dcp_ind_visible_equal(
+		off,
+		dcp_ind_visible_from_frame(DCP_IND_MASK_CAMERA, true, DCP_IND_PANEL_BASIC,
+					   0, 10, 10, 0, 12)));
+
+	/* Dot on basic panel (Neo) reports exact rect and style "dot". */
+	cam_dot = dcp_ind_visible_from_frame(DCP_IND_MASK_CAMERA, true, DCP_IND_PANEL_BASIC,
+					     0, 1198, 26, 12, 12);
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_state_name(cam_dot.state), "camera");
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_style_name(cam_dot.style), "dot");
+	KUNIT_EXPECT_EQ(test, cam_dot.x, 1198);
+	KUNIT_EXPECT_EQ(test, cam_dot.y, 26);
+	KUNIT_EXPECT_EQ(test, cam_dot.width, 12);
+	KUNIT_EXPECT_EQ(test, cam_dot.height, 12);
+
+	/* HQ mic and raw mic both map to "mic" and compare equal when rect/style match. */
+	mic_hq = dcp_ind_visible_from_frame(DCP_PRIVACY_HQ_MIC, false, DCP_IND_PANEL_NOTCH,
+					    0, 1280, 0, 320, 62);
+	mic_raw = dcp_ind_visible_from_frame(DCP_PRIVACY_RAW_MIC, false, DCP_IND_PANEL_NOTCH,
+					     0, 1280, 0, 320, 62);
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_state_name(mic_hq.state), "mic");
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_style_name(mic_hq.style), "outline");
+	KUNIT_EXPECT_TRUE(test, dcp_ind_visible_equal(mic_hq, mic_raw));
+
+	/* PROLED pill outline with camera + mic maps to "both" + "outline". */
+	both_pill = dcp_ind_visible_from_frame(DCP_IND_MASK_CAMERA | DCP_PRIVACY_HQ_MIC,
+					       false, DCP_IND_PANEL_PILL, 0, 1446, 9, 132, 78);
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_state_name(both_pill.state), "both");
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_style_name(both_pill.style), "outline");
+	KUNIT_EXPECT_FALSE(test, dcp_ind_visible_equal(both_pill, cam_dot));
+
+	/* Basic panel outline and cropped-notch outline both report style "bar". */
+	bar = dcp_ind_visible_from_frame(DCP_IND_MASK_CAMERA, false, DCP_IND_PANEL_BASIC,
+					 0, 1044, 0, 320, 3);
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_style_name(bar.style), "bar");
+	cropped = dcp_ind_visible_from_frame(DCP_IND_MASK_CAMERA, false, DCP_IND_PANEL_NOTCH,
+					     64, 1280, 0, 320, 3);
+	KUNIT_EXPECT_STREQ(test, dcp_ind_visible_style_name(cropped.style), "bar");
+}
+
+static void dot_visible_bounds_exclude_min_surface_padding(struct kunit *test)
+{
+	const struct dcp_privacy_rect pill = { 1453, 16, 118, 64, 32, 32 };
+	struct dcp_privacy_dot d;
+	int x, y, w, h;
+
+	/* Standard 2x pill dot: 32x32 hardware surface, 14x14 visible bounds (12 px + 1 px rim). */
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(3024, 1986, 96, 2, &pill, 0, 0, &d));
+	KUNIT_EXPECT_EQ(test, d.width, DCP_PRIVACY_MIN_SURFACE);
+	dcp_privacy_dot_bounds(&d, &x, &y, &w, &h);
+	KUNIT_EXPECT_EQ(test, x, 1453 + 118 + 10 - 1);
+	KUNIT_EXPECT_EQ(test, y, 16 + 32 - 6 - 1);
+	KUNIT_EXPECT_EQ(test, w, 14);
+	KUNIT_EXPECT_EQ(test, h, 14);
+
+	/* Clamped near the right edge: visible rect follows the circle inside the 32x32 surface. */
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(3024, 1964, 74, 2, &test_notch, 900, 0, &d));
+	dcp_privacy_dot_bounds(&d, &x, &y, &w, &h);
+	KUNIT_EXPECT_EQ(test, x, 3024 - 4 - 12 - 1);
+	KUNIT_EXPECT_EQ(test, w, 14);
+	KUNIT_EXPECT_EQ(test, h, 14);
+
+	/* Clamped at the top edge: visible bounds never go negative. */
+	KUNIT_ASSERT_TRUE(test, dcp_privacy_dot_layout(3024, 1964, 74, 2,
+						       &test_notch, 0, -900, &d));
+	dcp_privacy_dot_bounds(&d, &x, &y, &w, &h);
+	KUNIT_EXPECT_EQ(test, y, 0);
+	KUNIT_EXPECT_EQ(test, h, 13);
+}
+
 static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(indicator_shape_per_panel_class),
 	KUNIT_CASE(indicator_image_matches_request),
@@ -609,6 +691,8 @@ static struct kunit_case indicator_cases[] = {
 	KUNIT_CASE(dot_position_hint_is_clamped),
 	KUNIT_CASE(indicator_image_carries_the_hint),
 	KUNIT_CASE(privacy_colour_matrix_cannot_hide_the_indicator),
+	KUNIT_CASE(indicator_visible_reports_state_rect_and_style),
+	KUNIT_CASE(dot_visible_bounds_exclude_min_surface_padding),
 	{}
 };
 

@@ -41,3 +41,42 @@ Description:
 		the kernel does not gate every built-in capture device here; the
 		per-device capture_privacy_indicator files (see
 		sysfs-capture-privacy-indicator) say which ones it does.
+
+What:		/sys/class/drm/cardN-eDP-M/capture_indicator
+Date:		December 2026
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		Read-only live state, bounding box and rendered style of the
+		kernel capture privacy indicator on this built-in panel.
+		Present whenever the panel has a kernel indicator swap surface.
+		The file contains six space-separated fields:
+
+		state x y w h style
+
+		state:
+			off     - no indicator is currently presented
+			camera  - camera capture indicator is presented
+			mic     - microphone capture indicator is presented
+			both    - both camera and microphone indicators are
+				  presented
+
+		x y w h:
+			Four unsigned integers giving the bounding rectangle of
+			the presented indicator in native active-mode scanout
+			pixels (origin at the upper-left of the active scanout,
+			so matching the full panel when uncropped and relative
+			to the visible top edge in notch-hidden mode). Reads
+			"0 0 0 0" when state is "off".
+
+		style:
+			none    - when state is "off"
+			dot     - solid/split dot
+			outline - cutout outline (notch U or PROLED pill)
+			bar     - top-edge bar (basic panel or cropped mode)
+
+		Every transition that changes state, rectangle or style calls
+		sysfs_notify() on this attribute (waking poll/epoll on
+		POLLPRI | POLLERR) and emits a KOBJ_CHANGE uevent on the
+		connector carrying CAPTURE_INDICATOR=<state> <x> <y> <w> <h>
+		<style>, so compositors and shells can reserve exact clearance
+		dynamically without polling.
