@@ -1269,7 +1269,7 @@ static void __init gate_t8122_dcpext_alias_window(struct kunit *test)
 	of_changeset_destroy(&cs);
 }
 
-/* A legacy crossbar without T8122 runtime PM still pins ATC common on. */
+/* A legacy crossbar without runtime PM still pins ATC common on. */
 static void __init gate_t8122_dcpext_xbar_legacy_common(struct kunit *test)
 {
 	gt_t8122_dcpext_firmware(test, gt_v14_7, gt_v14_7);
@@ -1280,6 +1280,31 @@ static void __init gate_t8122_dcpext_xbar_legacy_common(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T8122_XBAR0));
 	KUNIT_EXPECT_TRUE(test, of_property_read_bool(gt_node(test, GT_T8122_ATC0_COMMON),
 						      "apple,always-on"));
+}
+
+/* A T6031 crossbar uses runtime PM and does not pin ATC common on. */
+static void __init gate_t8122_dcpext_xbar_t6031_common(struct kunit *test)
+{
+	static const char * const compat[] = {
+		"apple,t6031-display-crossbar",
+		"apple,t6020-display-crossbar",
+	};
+	struct gate_test *t = test->priv;
+
+	gt_t8122_dcpext_firmware(test, gt_v14_7, gt_v14_7);
+	gt_remove(test, GT_T8122_XBAR0, "compatible");
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_string_array(&t->cs,
+							   gt_node(test, GT_T8122_XBAR0),
+							   "compatible", compat,
+							   ARRAY_SIZE(compat)),
+			0);
+	gt_run(test);
+	gt_expect_enabled(test);
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T8122_DCPEXT));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T8122_XBAR0));
+	KUNIT_EXPECT_FALSE(test, of_property_read_bool(gt_node(test, GT_T8122_ATC0_COMMON),
+						       "apple,always-on"));
 }
 
 /* The case and suite structs outlive init: only the functions are init code. */
@@ -1368,6 +1393,7 @@ static struct kunit_case gate_t8122_cases[] __refdata = {
 	KUNIT_CASE(gate_t8122_dcpext_v27_2_no_panel_window),
 	KUNIT_CASE(gate_t8122_dcpext_alias_window),
 	KUNIT_CASE(gate_t8122_dcpext_xbar_legacy_common),
+	KUNIT_CASE(gate_t8122_dcpext_xbar_t6031_common),
 	KUNIT_CASE(gate_t8122_enabled_again),
 	{}
 };

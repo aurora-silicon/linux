@@ -1238,6 +1238,17 @@
    "file": "drivers/media/platform/apple/ave/ave.h",
    "kind": "ave-crc",
    "name": "AVE_FW_TEXT_CRC_T6000_26B123",
+   "value": "0x3a8e1457",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T6001_26B123",
    "value": "0x24812842",
    "verdict": "MATCH"
   },
@@ -1249,6 +1260,16 @@
    "kind": "ave-crc",
    "name": "AVE_FW_TEXT_CRC_T6001_6070",
    "value": "0x65d16c38",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "22G74"
+   ],
+   "file": "drivers/media/platform/apple/ave/ave.h",
+   "kind": "ave-crc",
+   "name": "AVE_FW_TEXT_CRC_T6020_6070",
+   "value": "0x346cd097",
    "verdict": "MATCH"
   },
   {
@@ -2191,6 +2212,16 @@
    "name": "APPLE_T8132_DCP_26B131_UUID",
    "value": "11B730B3-14E7-3271-BCE4-286253FEA170",
    "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "25G83"
+   ],
+   "file": "drivers/gpu/drm/asahi/hw/t6041.rs",
+   "kind": "gpu-sha256",
+   "name": "Apple GFX 25G83 for T6041 (normalized loaded image, 40-core J616C)",
+   "value": "c30b060100ad4336f8e17fcff8545bbb6f8eaaa00c7f4780ab79784942ba3f88",
+   "verdict": "LOADED"
   }
  ],
  "kind": "ipsw-sweep",

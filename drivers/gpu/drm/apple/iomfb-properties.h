@@ -10,6 +10,13 @@
 #define IOMFB_PROP_READ_IN_LEN	76
 #define IOMFB_PROP_READ_OUT_LEN	0xc04
 #define IOMFB_PROP_READ_MAX	0xc00
+#define IOMFB_PROP_MAX_SCALARS	256
+
+struct iomfb_scalar_property {
+	u32 service;
+	char key[IOMFB_PROP_KEY_LEN];
+	u64 value;
+};
 
 struct iomfb_raw_property {
 	u32 service;
@@ -24,6 +31,8 @@ struct iomfb_raw_property {
  * A transfer in progress never changes the published value.
  */
 struct iomfb_properties {
+	struct iomfb_scalar_property scalars[IOMFB_PROP_MAX_SCALARS];
+	u32 scalar_count;
 	struct iomfb_raw_property raw[32];
 	u32 count;
 	u32 bytes;
@@ -48,5 +57,10 @@ int iomfb_property_read(struct iomfb_properties *props, const u8 *in, u8 *out);
 int iomfb_property_write(struct iomfb_properties *props, const struct iomfb_property_limits *limits,
 			 u32 tag, const u8 *in, u32 size,
 			 const struct iomfb_raw_property **published);
+/* D401: @in is 80 bytes, @out is zeroed 12 bytes (u64 value + 1-byte present flag). */
+int iomfb_property_read_scalar(struct iomfb_properties *props, const u8 *in, u8 *out);
+int iomfb_property_write_scalar(struct iomfb_properties *props, u32 tag,
+				const u8 *in, u32 in_size, u8 *out, u32 out_size);
+int iomfb_property_remove_scalar(struct iomfb_properties *props, const u8 *key);
 
 #endif

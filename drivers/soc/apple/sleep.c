@@ -725,9 +725,12 @@ struct apple_sleep_soc {
 	bool display_no_restart;
 	/*
 	 * Legacy (< 14) internal display firmware has no deep-sleep wake restart path on this SoC:
-	 * keep s2idle as the default when DCP reports apple,firmware-compat major < 14.
+	 * keep s2idle as the default when DCP reports apple,firmware-compat major < 14, unless
+	 * display_13_5_wake is set and the DCP runs firmware 13.5.0.
 	 */
 	bool display_legacy_no_wake;
+	/* Internal DCP firmware 13.5.0 has a deep-sleep wake restart path on this SoC. */
+	bool display_13_5_wake;
 	bool strict_gate_inventory;
 	/* Fail closed if a gate_coprocs DT entry is missing or an unbound must_stop runs. */
 	bool gate_fail_closed;
@@ -9757,6 +9760,23 @@ static void apple_sleep_map_debug_port(struct apple_sleep *s)
 }
 
 /*
+ * Matches dcp_check_firmware_version() in drivers/gpu/drm/apple/dcp.c:
+ * 13.5.0 firmware is identified either directly via apple,firmware-compat
+ * <13 5 0>, or via legacy m1n1's <13 3 0> compat paired with
+ * apple,firmware-version <13 5 0>.
+ */
+static bool sleep_dcp_is_13_5(const struct device_node *disp, const u32 fw[3])
+{
+	u32 ver[3];
+
+	if (fw[0] == 13 && fw[1] == 5 && fw[2] == 0)
+		return true;
+	return fw[0] == 13 && fw[1] == 3 && fw[2] == 0 &&
+	       !of_property_read_u32_array(disp, "apple,firmware-version", ver, 3) &&
+	       ver[0] == 13 && ver[1] == 5 && ver[2] == 0;
+}
+
+/*
  * The parts of the machine every deep sleep needs that its device tree leaves out. Each one
  * missing has every deep sleep refused once the devices have suspended, so the suspend fails
  * and s2idle, which needs none of them, never runs: deep sleep can't be the default there.
@@ -9785,19 +9805,20 @@ static unsigned int apple_sleep_undescribed(struct apple_sleep *s)
 	/*
 	 * On SoCs whose legacy 12.x/13.x display firmware has no deep-sleep wake restart path,
 	 * the commit stops the coprocessor cold and the panel stays off until reboot.
+	 * SoCs with display_13_5_wake support 13.5.0 restart (gated on apple,display-power).
 	 */
 	if (disp && of_device_is_available(disp) && s->soc->display_legacy_no_wake &&
 	    !of_property_read_u32_array(disp, "apple,firmware-compat", fw, 3) &&
-	    fw[0] < 14) {
+	    fw[0] < 14 &&
+	    !(s->soc->display_13_5_wake && sleep_dcp_is_13_5(disp, fw))) {
 		dev_warn(s->dev, "deep sleep: %pOF firmware-compat %u.%u.%u has no deep-sleep wake path\n",
 			 disp, fw[0], fw[1], fw[2]);
 		missing++;
 	}
 
 	/*
-	 * On SoCs whose GPU driver supports deep sleep only on the 27.2 firmware handoff,
-	 * older firmware-compat routes to the legacy backend which refuses every deep sleep
-	 * with -EBUSY in prepare.
+	 * On SoCs whose legacy GPU deep-sleep path has not been qualified, firmware-compat < 27
+	 * keeps s2idle as the default until both GPU commit-stop and wake restart are enabled.
 	 */
 	if (s->gpu_np && of_device_is_available(s->gpu_np) &&
 	    !of_property_read_u32_array(s->gpu_np, "apple,firmware-compat", fw, 3) &&
@@ -10779,9 +10800,9 @@ static const u32 t8132_ps_aon_macos_on[] = {
 /*
  * Strictly non-wake T8132 power words used across suspend-to-idle:
  *  - s2idle_ps_off: fpwm1, dpa_p, qspi, dptx_phy, dpa4 (no wake sources)
- *  - s2idle_ps_extra: pms_c1ppt, soc_rc, i2c0/2/4, spi0/1/3/5
+ *  - s2idle_ps_extra: pms_c1ppt, soc_rc, spi0/1/3/5
  *    (disabled/unowned-in-DT non-wake words left on by the wake engine after
- *    deep sleep; active DT domains such as i2c1/3, aes, spi2/4 are excluded)
+ *    deep sleep. Active DT domains such as i2c0-4, aes, spi2/4 are excluded.)
  *  - s2idle_aon_off: nub_spi0, nub_ocla
  *  - s2idle_aon_auto: AON AUTO_ENABLE-capable blocks that wake on bus access
  */
@@ -10790,7 +10811,7 @@ static const u32 t8132_s2idle_ps_off[] = {
 };
 
 static const u32 t8132_s2idle_ps_extra[] = {
-	0x168, 0x170, 0x288, 0x298, 0x2a8, 0x2f0, 0x370, 0x388, 0x3b8,
+	0x168, 0x170, 0x2f0, 0x370, 0x388, 0x3b8,
 };
 
 static const u32 t8132_s2idle_aon_off[] = {

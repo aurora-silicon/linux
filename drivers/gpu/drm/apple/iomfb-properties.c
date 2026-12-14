@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Raw IOMFB properties shared by the 14.7 and 26.6 DCPLink clients.
+ * Raw and scalar IOMFB properties shared by the 14.7 and 26.6 DCPLink clients.
  *
  * Copyright The Asahi Linux Contributors
  * Based on the M3 Pro DCP lab client by Eryk Wieliczko.
@@ -199,5 +199,89 @@ int iomfb_property_write(struct iomfb_properties *props, const struct iomfb_prop
 	}
 	if (!service)
 		*published = p;
+	return 0;
+}
+
+static struct iomfb_scalar_property *
+iomfb_property_scalar(struct iomfb_properties *props, u32 service,
+		      const u8 *key, bool create)
+{
+	struct iomfb_scalar_property *p;
+	u32 i;
+
+	if (!memchr(key, 0, IOMFB_PROP_KEY_LEN))
+		return ERR_PTR(-EINVAL);
+	for (i = 0; i < props->scalar_count; i++) {
+		p = &props->scalars[i];
+		if (p->service == service && !strcmp(p->key, key))
+			return p;
+	}
+	if (!create)
+		return NULL;
+	if (props->scalar_count == ARRAY_SIZE(props->scalars))
+		return ERR_PTR(-ENOSPC);
+	p = &props->scalars[props->scalar_count++];
+	p->service = service;
+	strscpy(p->key, key);
+	return p;
+}
+
+int iomfb_property_read_scalar(struct iomfb_properties *props, const u8 *in, u8 *out)
+{
+	struct iomfb_scalar_property *p;
+
+	p = iomfb_property_scalar(props, get_unaligned_le32(in), in + 4, false);
+	if (IS_ERR(p))
+		return PTR_ERR(p);
+	if (p) {
+		put_unaligned_le64(p->value, out);
+		out[8] = 1;
+	}
+	return 0;
+}
+
+int iomfb_property_write_scalar(struct iomfb_properties *props, u32 tag,
+				const u8 *in, u32 in_size, u8 *out, u32 out_size)
+{
+	struct iomfb_scalar_property *p;
+	u32 key_offset, service, count;
+
+	if (!((tag == D(563) && in_size == 76 && out_size == 4) ||
+	      (tag == D(565) && in_size == 72 && out_size == 4) ||
+	      (tag == D(414) && in_size == 80 && out_size == 4) ||
+	      (tag == D(415) && in_size == 76 && out_size == 4) ||
+	      ((tag == D(102) || tag == D(104)) && in_size == 68 && !out_size)))
+		return -ENOENT;
+
+	key_offset = (tag == D(414) || tag == D(415)) ? 4 : 0;
+	service = key_offset ? get_unaligned_le32(in) : 0;
+	count = (tag == D(563) || tag == D(414)) ? 8 : 4;
+	if (out_size && (in[key_offset + IOMFB_PROP_KEY_LEN + count] & 1)) {
+		out[0] = 1;
+		return 0;
+	}
+	p = iomfb_property_scalar(props, service, in + key_offset, true);
+	if (IS_ERR(p))
+		return PTR_ERR(p);
+	p->value = count == 8 ? get_unaligned_le64(in + key_offset + IOMFB_PROP_KEY_LEN) :
+				get_unaligned_le32(in + key_offset + IOMFB_PROP_KEY_LEN);
+	if (tag == D(104))
+		p->value = in[IOMFB_PROP_KEY_LEN];
+	if (out_size)
+		out[0] = 1;
+	return 0;
+}
+
+int iomfb_property_remove_scalar(struct iomfb_properties *props, const u8 *key)
+{
+	struct iomfb_scalar_property *p;
+
+	p = iomfb_property_scalar(props, 0, key, false);
+	if (IS_ERR(p))
+		return PTR_ERR(p);
+	if (p) {
+		*p = props->scalars[--props->scalar_count];
+		memset(&props->scalars[props->scalar_count], 0, sizeof(*p));
+	}
 	return 0;
 }
