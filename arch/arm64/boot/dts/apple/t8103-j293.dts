@@ -43,6 +43,7 @@
 &dcp {
 	apple,camera-indicator-surface = <3>;
 	apple,panel-camera-above-active-area;
+	apple,panel-size = <2560 1600>;
 	apple,panel-corner-radius = <0 0>;
 
 	panel: panel {

@@ -625,6 +625,7 @@
 	 */
 	apple,camera-indicator-surface = <1>;
 	apple,panel-camera-above-active-area;
+	apple,panel-size = <2408 1506>;
 	/* Top corners rounded (~3.96 mm at 219 ppi); bottom corners square. */
 	apple,panel-corner-radius = <34 0>;
 

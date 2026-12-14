@@ -3,6 +3,7 @@
 #include "t6050-k114-k116-display.dtsi"
 
 &dcp {
+	apple,panel-size = <3472 2266>;
 	/*
 	 * Apple 16-inch dimensional drawing, sheet 1 detail A: the
 	 * centred 11.77 x 6.38 mm camera and sensor keep-out starts
