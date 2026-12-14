@@ -158,12 +158,38 @@ static bool apple_rtkit_helper_cpu_running(struct apple_rtkit_helper *helper)
 	       APPLE_ASC_CPU_CONTROL_RUN;
 }
 
+static struct apple_rtkit *
+apple_rtkit_helper_init_adopted(struct device *dev,
+				struct apple_rtkit_helper *helper,
+				const struct apple_rtkit_inherited_buffer *buffers,
+				size_t count)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_HELPER_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_helper_init_adopted, dev, helper,
+				   buffers, count);
+#endif
+	return apple_rtkit_init_adopted_with_buffers(dev, helper, NULL, 0,
+						     &apple_rtkit_helper_ops,
+						     buffers, count);
+}
+
+static void apple_rtkit_helper_free_retaining(struct apple_rtkit *rtk)
+{
+#if IS_ENABLED(CONFIG_APPLE_RTKIT_HELPER_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_helper_free_retaining, rtk);
+#endif
+	apple_rtkit_free_retaining_buffers(rtk);
+}
+
 static void apple_rtkit_helper_release(void *data)
 {
 	struct apple_rtkit_helper *helper = data;
 
-	/* The current session object: a hibernation restore may have replaced it. */
-	apple_rtkit_free_retaining_buffers(helper->rtk);
+	/* The current session object: a hibernation restore may have replaced or cleared it. */
+	if (helper->rtk) {
+		apple_rtkit_helper_free_retaining(helper->rtk);
+		helper->rtk = NULL;
+	}
 }
 
 static void apple_rtkit_helper_release_slp_ddr(void *unused)
@@ -533,6 +559,8 @@ static int apple_rtkit_helper_send_ap_power(struct apple_rtkit_helper *helper, b
 #if IS_ENABLED(CONFIG_APPLE_RTKIT_HELPER_KUNIT_TEST)
 	KUNIT_STATIC_STUB_REDIRECT(apple_rtkit_helper_send_ap_power, helper, on);
 #endif
+	if (!helper->rtk)
+		return -ENODEV;
 	return apple_rtkit_ap_power(helper->rtk, on);
 }
 
@@ -558,6 +586,8 @@ static int apple_rtkit_helper_ap_idle(struct apple_rtkit_helper *helper)
 
 	if (helper->ap_idle)
 		return 0;
+	if (!helper->rtk)
+		return -ENODEV;
 	/*
 	 * A firmware that never answered the last idle notice still holds it: T8142's MTP
 	 * asserts on a second ("Invalid AP power") and takes the keyboard and trackpad with
@@ -618,6 +648,12 @@ static int __maybe_unused apple_rtkit_helper_suspend_late(struct device *dev)
 
 static void apple_rtkit_helper_sleep_end(struct apple_rtkit_helper *helper)
 {
+	if (!helper->rtk) {
+		helper->idle_unanswered = false;
+		helper->idle_pending = false;
+		helper->ap_idle = false;
+		return;
+	}
 	if (helper->idle_unanswered) {
 		bool late = !apple_rtkit_is_running(helper->rtk);
 
@@ -691,6 +727,8 @@ static int __maybe_unused apple_rtkit_helper_suspend(struct device *dev)
 	 */
 	if (!helper->adopted)
 		return 0;
+	if (!helper->rtk)
+		return -ENODEV;
 	if (!(readl(helper->asc_base + APPLE_ASC_CPU_CONTROL) & APPLE_ASC_CPU_CONTROL_RUN))
 		return -EHOSTDOWN;
 	/* mtp-live-v1 cannot be restarted: keep its ASC suppliers awake. */
@@ -707,6 +745,8 @@ static int __maybe_unused apple_rtkit_helper_resume(struct device *dev)
 	apple_rtkit_helper_ap_on(helper);
 	if (!helper->adopted)
 		return 0;
+	if (!helper->rtk)
+		return -ENODEV;
 	if (!(readl(helper->asc_base + APPLE_ASC_CPU_CONTROL) & APPLE_ASC_CPU_CONTROL_RUN)) {
 		dev_err(dev, "adopted MTP lost ASC RUN; refusing firmware restart\n");
 		return -EHOSTDOWN;
@@ -891,17 +931,28 @@ static int apple_rtkit_helper_restore(struct device *dev)
 	/* As at probe, before the new session's RX starts. */
 	helper->strict_buffers = count > 0 ||
 		apple_rtkit_helper_retained_mtp(dev->of_node);
-	rtk = apple_rtkit_init_adopted_with_buffers(dev, helper, NULL, 0,
-						    &apple_rtkit_helper_ops, buffers, count);
+
+	/*
+	 * Discard PM idle-notice state from the pre-hibernation session and
+	 * release its RTKit instance before re-adopting so the mailbox RX
+	 * handler and cookie are free for the new session.
+	 */
+	helper->ap_idle = false;
+	helper->idle_unanswered = false;
+	helper->idle_pending = false;
+	if (helper->rtk) {
+		old = helper->rtk;
+		helper->rtk = NULL;
+		apple_rtkit_helper_free_retaining(old);
+	}
+
+	rtk = apple_rtkit_helper_init_adopted(dev, helper, buffers, count);
 	if (IS_ERR(rtk)) {
 		dev_err(dev, "hibernation restore: failed to re-adopt RTKit: %pe\n", rtk);
 		return PTR_ERR(rtk);
 	}
 
-	/* The old object described an instance that no longer exists. */
-	old = helper->rtk;
 	helper->rtk = rtk;
-	apple_rtkit_free_retaining_buffers(old);
 	dev_dbg(dev, "re-adopted the running RTKit session after hibernation (%d retained buffers)\n",
 		count);
 	return 0;

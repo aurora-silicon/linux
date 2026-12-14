@@ -31,6 +31,7 @@
 struct rtkh_test {
 	struct apple_rtkit_helper helper;
 	struct apple_rtkit rtk;
+	struct apple_rtkit rtk_new;
 	struct device *dev;
 	struct resource sram;
 	void *sram_mem;
@@ -38,6 +39,7 @@ struct rtkh_test {
 
 	struct device_node np;
 	struct property compat;
+	struct property handoff;
 	struct property inventory;
 	__be32 cells[2 * APPLE_RTKIT_HELPER_MAX_BUFFERS * APPLE_RTKIT_HELPER_BUFFER_CELLS];
 
@@ -50,9 +52,45 @@ struct rtkh_test {
 	unsigned int quiesce_calls;
 	bool pm_registered_at_quiesce;
 
+	/* Adopted session re-adoption stub state (mirrors single-owner mbox RX). */
+	struct apple_rtkit *mbox_owner;
+	unsigned int free_calls;
+	unsigned int adopt_calls;
+	int adopt_err;
+
 	unsigned int saved_flags;
 	suspend_state_t saved_target;
 };
+
+static struct apple_rtkit *
+rtkh_stub_init_adopted(struct device *dev, struct apple_rtkit_helper *helper,
+		       const struct apple_rtkit_inherited_buffer *buffers,
+		       size_t count)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct rtkh_test *ctx = test->priv;
+
+	KUNIT_ASSERT_PTR_EQ(test, dev, ctx->dev);
+	KUNIT_ASSERT_PTR_EQ(test, helper, &ctx->helper);
+	ctx->adopt_calls++;
+	if (ctx->mbox_owner)
+		return ERR_PTR(-EBUSY);
+	if (ctx->adopt_err)
+		return ERR_PTR(ctx->adopt_err);
+	ctx->mbox_owner = &ctx->rtk_new;
+	return &ctx->rtk_new;
+}
+
+static void rtkh_stub_free_retaining(struct apple_rtkit *rtk)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct rtkh_test *ctx = test->priv;
+
+	KUNIT_ASSERT_NOT_NULL(test, rtk);
+	KUNIT_ASSERT_PTR_EQ(test, ctx->mbox_owner, rtk);
+	ctx->mbox_owner = NULL;
+	ctx->free_calls++;
+}
 
 static int rtkh_stub_quiesce(struct apple_rtkit_helper *helper)
 {
@@ -119,6 +157,7 @@ static int rtkh_test_init(struct kunit *test)
 
 	ctx->helper.dev = dev;
 	ctx->helper.rtk = &ctx->rtk;
+	ctx->mbox_owner = &ctx->rtk;
 	ctx->helper.asc_base = (__force void __iomem *)ctx->asc;
 	ctx->helper.sram = &ctx->sram;
 	ctx->helper.sram_base = (__force void __iomem *)ctx->sram_mem;
@@ -132,6 +171,10 @@ static int rtkh_test_init(struct kunit *test)
 				   rtkh_stub_send_ap_power);
 	kunit_activate_static_stub(test, apple_rtkit_helper_quiesce,
 				   rtkh_stub_quiesce);
+	kunit_activate_static_stub(test, apple_rtkit_helper_init_adopted,
+				   rtkh_stub_init_adopted);
+	kunit_activate_static_stub(test, apple_rtkit_helper_free_retaining,
+				   rtkh_stub_free_retaining);
 	return 0;
 }
 
@@ -385,6 +428,15 @@ static void rtkh_node(struct rtkh_test *ctx, const char *compatible)
 		ctx->np.properties = &ctx->compat;
 	}
 	ctx->dev->of_node = &ctx->np;
+}
+
+static void rtkh_handoff(struct rtkh_test *ctx, const char *value)
+{
+	ctx->handoff.name = "apple,rtkit-handoff";
+	ctx->handoff.value = (void *)value;
+	ctx->handoff.length = strlen(value) + 1;
+	ctx->handoff.next = ctx->np.properties;
+	ctx->np.properties = &ctx->handoff;
 }
 
 static void rtkh_inventory(struct rtkh_test *ctx, const u32 *cells, unsigned int n)
@@ -933,6 +985,58 @@ static void rtkh_pm_adopted_refuses(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_resume(dev), 0);
 }
 
+static void rtkh_pm_adopted_restore_releases_old_first(struct kunit *test)
+{
+	struct rtkh_test *ctx = test->priv;
+	struct device *dev = ctx->dev;
+	const u64 iova = RTKH_TEST_SRAM_START + 0x1000;
+	const u32 cells[] = { 2, RTKH_HI(iova), RTKH_LO(iova), 0x2000, 0 };
+
+	ctx->helper.adopted = true;
+	ctx->helper.ap_idle = true;
+	ctx->helper.idle_unanswered = true;
+	ctx->helper.idle_pending = true;
+	rtkh_set_run(ctx, true);
+	rtkh_node(ctx, "apple,t8132-mtp");
+	rtkh_handoff(ctx, APPLE_RTKIT_HELPER_HANDOFF);
+	rtkh_inventory(ctx, cells, ARRAY_SIZE(cells));
+
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_freeze(dev), 0);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_restore(dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx->free_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->adopt_calls, 1);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->helper.rtk, &ctx->rtk_new);
+	KUNIT_EXPECT_PTR_EQ(test, ctx->mbox_owner, &ctx->rtk_new);
+	KUNIT_EXPECT_FALSE(test, ctx->helper.ap_idle);
+	KUNIT_EXPECT_FALSE(test, ctx->helper.idle_unanswered);
+	KUNIT_EXPECT_FALSE(test, ctx->helper.idle_pending);
+}
+
+static void rtkh_pm_adopted_restore_fail_clears_rtk(struct kunit *test)
+{
+	struct rtkh_test *ctx = test->priv;
+	struct device *dev = ctx->dev;
+
+	ctx->helper.adopted = true;
+	ctx->adopt_err = -ENODEV;
+	rtkh_set_run(ctx, true);
+	rtkh_node(ctx, "apple,t8140-mtp");
+	rtkh_handoff(ctx, APPLE_RTKIT_HELPER_HANDOFF);
+
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_restore(dev), -ENODEV);
+	KUNIT_EXPECT_EQ(test, ctx->free_calls, 1);
+	KUNIT_EXPECT_EQ(test, ctx->adopt_calls, 1);
+	KUNIT_EXPECT_NULL(test, ctx->helper.rtk);
+	KUNIT_EXPECT_NULL(test, ctx->mbox_owner);
+
+	/* Release and PM callbacks must stay safe after a failed re-adopt. */
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_suspend(dev), -ENODEV);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_resume(dev), -ENODEV);
+	apple_rtkit_helper_release(&ctx->helper);
+	KUNIT_EXPECT_EQ(test, ctx->free_calls, 1);
+}
+
 static void rtkh_preserves_input(struct kunit *test)
 {
 	struct rtkh_test *ctx = test->priv;
@@ -1045,6 +1149,8 @@ static struct kunit_case apple_rtkit_helper_test_cases[] = {
 	KUNIT_CASE(rtkh_pm_ap_on_fails),
 	KUNIT_CASE(rtkh_pm_adopted_s2idle),
 	KUNIT_CASE(rtkh_pm_adopted_refuses),
+	KUNIT_CASE(rtkh_pm_adopted_restore_releases_old_first),
+	KUNIT_CASE(rtkh_pm_adopted_restore_fail_clears_rtk),
 	KUNIT_CASE(rtkh_preserves_input),
 	KUNIT_CASE(rtkh_pm_register),
 	KUNIT_CASE(rtkh_teardown_unregisters_pm_before_quiesce),
