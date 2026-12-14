@@ -1704,26 +1704,25 @@ impl T6040Calibration {
         table: &CStr,
     ) -> Result<(usize, [u32; 16], [u32; 16]), kernel::error::Error> {
         let buf = LoaderOppsBuf::read(dev, table)?;
-        if buf.n < 2 || buf.n > 16 || buf.hz[0] != 0 {
+        if buf.n < 2 || buf.n > 16 {
             return Err(kernel::error::code::EINVAL);
         }
         let mut freq = [0u32; 16];
         let mut volt = [0u32; 16];
         let mut prev = 0u32;
-        for i in 1..buf.n {
-            if buf.cells[i] < 1 {
+        for i in 0..buf.n {
+            if buf.cells[i] != 1 {
                 return Err(kernel::error::code::EINVAL);
             }
             let mhz = (buf.hz[i] / 1_000_000) as u32;
             let uv = buf.core_uv[i][0];
-            if mhz <= prev || !(400_000..=1_300_000).contains(&uv) {
+            if (i > 0 && mhz <= prev) || !(400_000..=1_300_000).contains(&uv) {
                 return Err(kernel::error::code::EINVAL);
             }
             freq[i] = mhz;
             volt[i] = uv / 1000;
             prev = mhz;
         }
-        volt[0] = volt[1];
         Ok((buf.n, freq, volt))
     }
 
