@@ -428,6 +428,7 @@ static const struct hw_info t8152_hw = {
 	.port_msiaddr_hi	= PORT_T602X_MSIADDR_HI,
 	.port_refclk		= 0,
 	.port_perst		= PORT_T602X_PERST,
+	.port_pme_turn_off	= PORT_PME_TURN_OFF,
 	.port_rid2sid		= PORT_T602X_RID2SID,
 	.port_msimap		= PORT_T602X_MSIMAP,
 	.max_rid2sid		= 512,
@@ -796,6 +797,7 @@ struct apple_pcie_port {
 	struct gpio_desc	*pwren_gpio;
 	struct device_node	*commit_perst_np;
 	struct apple_sleep_pcie_pwren commit_pwren;
+	struct apple_smc_warm_reset hib_warm_reset;
 	int			idx;
 	/* Conventional port: link up when the sleep began, and found down after it */
 	bool			hib_link_up;
@@ -3403,6 +3405,8 @@ static int apple_pcie_setup_link(struct apple_pcie *pcie,
 	 */
 	if (pwren)
 		msleep(pcie->hw->pwren_on_ms ?: 100);
+	else if (port->hib_cold && pcie->hw->pipe_rst)
+		msleep(100);
 	else
 		usleep_range(100, 200);
 
@@ -3417,6 +3421,12 @@ static int apple_pcie_setup_link(struct apple_pcie *pcie,
 			return ret;
 	}
 
+	if (port->hib_cold)
+		dev_dbg(pcie->dev, "S2R: %pOF step perst_off link=%#x pipe=%#x st=%#x\n",
+			np, apple_pcie_port_readl(port, PORT_LINKSTS),
+			apple_pcie_port_readl(port, PORT_T8152_PIPE_RST_STS),
+			apple_pcie_port_readl(port, PORT_STATUS));
+
 	if (pcie->hw->pipe_rst) {
 		ret = readl_relaxed_poll_timeout(port->base + PORT_T8152_PIPE_RST_STS,
 						 stat, stat & PORT_T8152_PIPE_RST_STS_LANES,
@@ -3428,6 +3438,12 @@ static int apple_pcie_setup_link(struct apple_pcie *pcie,
 		rmw_clear(PORT_T8152_PIPE_RST, port->base + pcie->hw->port_perst);
 	}
 
+	if (port->hib_cold)
+		dev_dbg(pcie->dev, "S2R: %pOF step pipe_clr link=%#x pipe=%#x st=%#x\n",
+			np, apple_pcie_port_readl(port, PORT_LINKSTS),
+			apple_pcie_port_readl(port, PORT_T8152_PIPE_RST_STS),
+			apple_pcie_port_readl(port, PORT_STATUS));
+
 	/* Wait for 100ms after PERST# deassertion (PCIe r5.0, 6.6.1) */
 	msleep(100);
 
@@ -3437,6 +3453,23 @@ static int apple_pcie_setup_link(struct apple_pcie *pcie,
 		dev_err(pcie->dev, "port %pOF ready wait timeout\n", np);
 		return ret;
 	}
+
+	if (pcie->hw->pipe_rst) {
+		ret = readl_relaxed_poll_timeout(port->base + PORT_LINKSTS, stat,
+						 !(stat & PORT_LINKSTS_BUSY),
+						 100, 250000);
+		if (ret < 0) {
+			dev_err(pcie->dev, "port %pOF link busy wait timeout (%#x)\n",
+				np, stat);
+			return ret;
+		}
+	}
+
+	if (port->hib_cold)
+		dev_dbg(pcie->dev, "S2R: %pOF step ready link=%#x pipe=%#x st=%#x\n",
+			np, apple_pcie_port_readl(port, PORT_LINKSTS),
+			apple_pcie_port_readl(port, PORT_T8152_PIPE_RST_STS),
+			apple_pcie_port_readl(port, PORT_STATUS));
 
 	return 0;
 }
@@ -3659,6 +3692,27 @@ static void apple_pcie_parse_commit_pwren(struct apple_pcie_port *port,
 	port->commit_pwren.smc_off_val = cmd | off_level;
 }
 
+static void apple_pcie_hib_warm_reset_put(void *data)
+{
+	apple_smc_warm_reset_put(data);
+}
+
+static void apple_pcie_parse_hib_warm_reset(struct apple_pcie *pcie,
+					    struct apple_pcie_port *port,
+					    struct device_node *np)
+{
+	if (!IS_REACHABLE(CONFIG_MFD_MACSMC) ||
+	    apple_smc_warm_reset_parse(np, &port->hib_warm_reset))
+		return;
+	if (!device_link_add(pcie->dev, &port->hib_warm_reset.smc->dev,
+			     DL_FLAG_STATELESS)) {
+		apple_smc_warm_reset_put(&port->hib_warm_reset);
+		return;
+	}
+	devm_add_action_or_reset(pcie->dev, apple_pcie_hib_warm_reset_put,
+				 &port->hib_warm_reset);
+}
+
 static int apple_pcie_setup_port(struct apple_pcie *pcie,
 				 struct device_node *np)
 {
@@ -3843,8 +3897,11 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
 			if (ret)
 				goto err_teardown;
 		}
-		if (apple_pcie_s2r_reinit(pcie))
+		if (apple_pcie_s2r_reinit(pcie)) {
 			apple_pcie_parse_commit_pwren(port, np);
+			if (pcie->hw->pipe_rst)
+				apple_pcie_parse_hib_warm_reset(pcie, port, np);
+		}
 	}
 
 	apple_pcie_port_enable_cg(pcie, port);
@@ -10745,12 +10802,15 @@ static int apple_pcie_hib_dev_wakeup_check(struct pci_dev *pdev, void *data)
 		return 0;
 	/*
 	 * brcmfmac unconditionally calls device_wakeup_enable() at attach even
-	 * when WoWLAN is unconfigured or unsupported in deep sleep. Broadcom
-	 * Wi-Fi only keeps firmware alive for deep-sleep WoWLAN when its DT
-	 * node declares wakeup-source and the platform relays radio wakes
-	 * through the SMC.
+	 * when WoWLAN is unconfigured or unsupported in deep sleep, and
+	 * apple_centauri declares wakeup-source for s2idle Alpha MSI wake.
+	 * Only keep a radio rail powered across deep sleep when its DT node
+	 * declares wakeup-source and the platform relays radio wakes through
+	 * the SMC.
 	 */
-	if (pdev->driver && !strcmp(pdev->driver->name, "brcmfmac") &&
+	if (pdev->driver &&
+	    (!strcmp(pdev->driver->name, "brcmfmac") ||
+	     !strcmp(pdev->driver->name, "apple_centauri")) &&
 	    (!of_property_read_bool(pdev->dev.of_node, "wakeup-source") ||
 	     !apple_sleep_radio_wake_relayed()))
 		return 0;
@@ -10810,8 +10870,9 @@ static void apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie)
 {
 	struct apple_pcie_port *port;
 
-	if (!pcie->axi2af || !pcie->hw->port_pme_turn_off ||
-	    !pcie->hw->port_refclk)
+	if (!pcie->hw->port_pme_turn_off)
+		return;
+	if (!pcie->hw->refbuf_off && (!pcie->axi2af || !pcie->hw->port_refclk))
 		return;
 
 	list_for_each_entry(port, &pcie->ports, entry) {
@@ -10824,10 +10885,31 @@ static void apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie)
 			.port_refclk = pcie->hw->port_refclk,
 			.port_perst = pcie->hw->port_perst,
 			.phy_lane_ctl = pcie->hw->phy_lane_ctl,
+			.perst_pin = -1,
+			.pipe_rst = pcie->hw->pipe_rst,
 		};
 
 		if (!port->hib_link_up || !port->base || !port->phy)
 			continue;
+		if (!pcie->hw->refbuf_off &&
+		    apple_pcie_hib_port_wakeup_armed(pcie, port))
+			continue;
+		if (pcie->hw->refbuf_off && port->idx != 2)
+			continue;
+		if (pcie->hw->refbuf_off && port->np) {
+			struct of_phandle_args reset_args;
+
+			if (!of_parse_phandle_with_args(port->np, "reset-gpios",
+							"#gpio-cells", 0,
+							&reset_args)) {
+				if (reset_args.args_count >= 2) {
+					desc.perst_pin = reset_args.args[0];
+					desc.perst_active_low =
+						!!(reset_args.args[1] & GPIO_ACTIVE_LOW);
+				}
+				of_node_put(reset_args.np);
+			}
+		}
 		apple_sleep_pcie_port_quiesce_arm(&desc);
 	}
 }
@@ -10895,12 +10977,17 @@ static void apple_pcie_hib_restore_noirq(struct apple_pcie *pcie, const char *wh
 
 	apple_pcie_hib_free_fns(pcie);
 	list_for_each_entry(port, &pcie->ports, entry) {
-		u32 linksts;
+		u32 linksts, appclk;
 
 		if (!port->hib_link_up)
 			continue;
 		linksts = rc_up ? apple_pcie_port_readl(port, PORT_LINKSTS) : 0;
-		if (rc_up && linksts != U32_MAX && (linksts & PORT_LINKSTS_UP))
+		appclk = rc_up ? apple_pcie_port_readl(port, PORT_APPCLK) : 0;
+		dev_dbg(pcie->dev, "%s: %pOF rc_up=%d linksts=%#x appclk=%#x perst=%#x\n",
+			what, port->np, rc_up, linksts, appclk,
+			rc_up ? apple_pcie_port_readl(port, pcie->hw->port_perst) : 0);
+		if (rc_up && (appclk & PORT_APPCLK_EN) &&
+		    linksts != U32_MAX && (linksts & PORT_LINKSTS_UP))
 			continue;
 		port->hib_cold = true;
 		if (defer_bringup || !rc_up)
@@ -10927,7 +11014,9 @@ static void apple_pcie_hib_rid2sid(struct apple_pcie *pcie, struct apple_pcie_po
 /* Once its PHY is ready: keep clocks un-gated for training, restore IRQs and RID2SID, train. */
 static int apple_pcie_hib_port_start(struct apple_pcie *pcie, struct apple_pcie_port *port)
 {
-	if (!pcie->hw->retain_clocks) {
+	if (pcie->hw->pipe_rst) {
+		apple_pcie_port_enable_cg(pcie, port);
+	} else if (!pcie->hw->retain_clocks) {
 		if (pcie->hw->port_refclk)
 			rmw_set(PORT_REFCLK_CGDIS, port->base + pcie->hw->port_refclk);
 		else if (port->phy)
@@ -10945,6 +11034,12 @@ static int apple_pcie_hib_port_start(struct apple_pcie *pcie, struct apple_pcie_
 		if (ret)
 			return ret;
 	}
+	dev_dbg(pcie->dev, "S2R: %pOF pre-ltssm status=%#x link=%#x appclk=%#x perst=%#x phy=%#x\n",
+		port->np, apple_pcie_port_readl(port, PORT_STATUS),
+		apple_pcie_port_readl(port, PORT_LINKSTS),
+		apple_pcie_port_readl(port, PORT_APPCLK),
+		apple_pcie_port_readl(port, pcie->hw->port_perst),
+		port->phy ? readl_relaxed(port->phy) : 0);
 	apple_pcie_port_writel(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
 	return 0;
 }
@@ -10957,8 +11052,13 @@ static int apple_pcie_hib_port_trained(struct apple_pcie *pcie, struct apple_pci
 	ret = readl_relaxed_poll_timeout(port->base + PORT_LINKSTS, stat,
 					 stat & PORT_LINKSTS_UP, 100, link_up_timeout * 1000);
 	if (ret) {
-		dev_err(pcie->dev, "S2R: %pOF status %#x link %#x after training\n", port->np,
-			apple_pcie_port_readl(port, PORT_STATUS), stat);
+		dev_err(pcie->dev,
+			"S2R: %pOF status %#x link %#x perst %#x pipe %#x phy %#x/%#x after training\n",
+			port->np, apple_pcie_port_readl(port, PORT_STATUS), stat,
+			apple_pcie_port_readl(port, pcie->hw->port_perst),
+			apple_pcie_port_readl(port, PORT_T8152_PIPE_RST_STS),
+			port->phy ? readl_relaxed(port->phy) : 0,
+			port->phy ? readl_relaxed(port->phy + 4) : 0);
 		return ret;
 	}
 	apple_pcie_port_enable_cg(pcie, port);
@@ -10970,18 +11070,64 @@ static int apple_pcie_hib_port_trained(struct apple_pcie *pcie, struct apple_pci
 /* Probe's bring-up of a conventional port, with the state this kernel had programmed. */
 static int apple_pcie_hib_port_up(struct apple_pcie *pcie, struct apple_pcie_port *port)
 {
-	int ret;
+	int tries = pcie->hw->pipe_rst ? 3 : 1;
+	int attempt, ret = 0;
+	u32 stat;
 
-	ret = apple_pcie_setup_link(pcie, port, port->np);
-	if (ret)
-		return ret;
-	ret = apple_pcie_hib_port_start(pcie, port);
-	if (ret)
-		return ret;
-	ret = apple_pcie_hib_port_trained(pcie, port);
-	if (ret)
-		return ret;
-	return 0;
+	for (attempt = 0; attempt < tries; attempt++) {
+		if (attempt > 0) {
+			dev_info(pcie->dev, "S2R: %pOF retrying link training (attempt %d/%d)\n",
+				 port->np, attempt + 1, tries);
+			apple_pcie_port_writel(port, 0, PORT_LTSSMCTL);
+			rmw_clear(PORT_PERST_OFF, port->base + pcie->hw->port_perst);
+			rmw_set(PORT_T8152_PIPE_RST, port->base + pcie->hw->port_perst);
+			gpiod_set_value_cansleep(port->perst_gpio, 1);
+			msleep(100);
+			if (IS_REACHABLE(CONFIG_MFD_MACSMC) &&
+			    port->hib_warm_reset.count) {
+				int wr_ret = apple_smc_warm_reset(&port->hib_warm_reset,
+								  true);
+				if (wr_ret)
+					dev_warn(pcie->dev,
+						 "S2R: %pOF warm reset failed (%d)\n",
+						 port->np, wr_ret);
+			}
+		}
+
+		/*
+		 * On T8152, the lane PHY config register retains its pre-sleep
+		 * REFCLKCGEN / REFCLKEN / REFCLK{0,1}REQ bits across deep sleep while
+		 * the port itself resets. Clear the stale lane clock state back to its
+		 * cold-boot state (matching unused lanes: REFCLKCGEN=0, REFCLKEN=0,
+		 * REFBUF_OFF=1, REQ0/1=0) so apple_pcie_setup_link() runs a full cold
+		 * refclk handshake with clock-gating off before releasing PERST#/PIPE_RST.
+		 */
+		if (pcie->hw->pipe_rst && port->phy) {
+			rmw_clear(PHY_LANE_CFG_REFCLKCGEN | PHY_LANE_CFG_REFCLKEN,
+				  port->phy + PHY_LANE_CFG);
+			if (pcie->hw->refbuf_off)
+				rmw_set(PHY_LANE_CFG_REFBUF_OFF, port->phy + PHY_LANE_CFG);
+			rmw_clear(PHY_LANE_CFG_REFCLK0REQ | PHY_LANE_CFG_REFCLK1REQ,
+				  port->phy + PHY_LANE_CFG);
+			readl_relaxed_poll_timeout(port->phy + PHY_LANE_CFG, stat,
+						   !(stat & (PHY_LANE_CFG_REFCLK0ACK |
+							     PHY_LANE_CFG_REFCLK1ACK)),
+						   10, 50000);
+			dev_dbg(pcie->dev, "S2R: %pOF lane phy reset to %#x\n",
+				port->np, readl_relaxed(port->phy + PHY_LANE_CFG));
+		}
+
+		ret = apple_pcie_setup_link(pcie, port, port->np);
+		if (ret)
+			continue;
+		ret = apple_pcie_hib_port_start(pcie, port);
+		if (ret)
+			continue;
+		ret = apple_pcie_hib_port_trained(pcie, port);
+		if (!ret)
+			return 0;
+	}
+	return ret;
 }
 
 /* A cold port the noirq bring-up has given up on: its functions stay unreachable. */

@@ -1745,7 +1745,7 @@ int apple_sleep_pcie_port_quiesce_arm(const struct apple_sleep_pcie_port_quiesce
 	int ret = 0;
 
 	if (!s || !desc || !desc->port || !desc->phy || !desc->pme_turn_off ||
-	    !desc->port_refclk || !desc->port_perst)
+	    (!desc->port_refclk && !desc->pipe_rst) || !desc->port_perst)
 		return -EINVAL;
 
 	spin_lock_irqsave(&apple_sleep_pcie_pwren_lock, flags);
@@ -1841,14 +1841,16 @@ static void apple_sleep_pcie_ports_quiesce(struct apple_sleep *s)
 
 	for (i = 0; i < s->npcie_quiesce; i++) {
 		const struct apple_sleep_pcie_port_quiesce *q = &s->pcie_quiesce[i];
+		void __iomem *axi2af = q->axi2af ?: s->apcie_axi;
 
 		if (!(readl(q->port + APCIE_PORT_APPCLK) & APCIE_PORT_APPCLK_EN))
 			continue;
 
 		writel(APCIE_PORT_INT_LINK, q->port + SLEEP_PCIE_PORT_INTMSKSET);
 		writel(APCIE_PORT_INT_LINK, q->port + APCIE_PORT_INTSTAT);
-		writel(readl(q->port + q->port_refclk) | SLEEP_PCIE_PORT_REFCLK_CGDIS,
-		       q->port + q->port_refclk);
+		if (q->port_refclk)
+			writel(readl(q->port + q->port_refclk) | SLEEP_PCIE_PORT_REFCLK_CGDIS,
+			       q->port + q->port_refclk);
 		writel(readl(q->port + APCIE_PORT_APPCLK) | APCIE_PORT_APPCLK_CGDIS,
 		       q->port + APCIE_PORT_APPCLK);
 
@@ -1874,10 +1876,32 @@ static void apple_sleep_pcie_ports_quiesce(struct apple_sleep *s)
 			udelay(SLEEP_PCIE_L2_SETTLE_US);
 		}
 
-		if (q->axi2af)
-			writel(readl(q->axi2af + SLEEP_PCIE_AXI2AF_CTRL) &
+		if (q->perst_pin >= 0 && s->pins &&
+		    (!s->soc->ps.gpio || sleep_ps_on(s, s->soc->ps.gpio))) {
+			void __iomem *reg = s->pins + PIN_REG(q->perst_pin);
+			bool high = !q->perst_active_low;
+
+			writel((readl(reg) & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |
+			       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) | (high ? PIN_DATA : 0),
+			       reg);
+		}
+
+		if (!q->port_refclk) {
+			/* T8152: L2 + PERST# + PIPE reset; keep lane clocks up for PMGR2 sleep. */
+			writel(readl(q->port + APCIE_PORT_PERST_GUARD) | BIT(8),
+			       q->port + APCIE_PORT_PERST_GUARD);
+			writel(q->pipe_rst ? BIT(16) : 0, q->port + q->port_perst);
+			writel(readl(q->port + APCIE_PORT_PERST_GUARD) & ~BIT(8),
+			       q->port + APCIE_PORT_PERST_GUARD);
+			val = readl(q->port + APCIE_PORT_INTSTAT);
+			writel(val, q->port + APCIE_PORT_INTSTAT);
+			continue;
+		}
+
+		if (axi2af)
+			writel(readl(axi2af + SLEEP_PCIE_AXI2AF_CTRL) &
 			       ~SLEEP_PCIE_AXI2AF_GUARD,
-			       q->axi2af + SLEEP_PCIE_AXI2AF_CTRL);
+			       axi2af + SLEEP_PCIE_AXI2AF_CTRL);
 		writel(readl(q->port + APCIE_PORT_PERST_GUARD) | BIT(8),
 		       q->port + APCIE_PORT_PERST_GUARD);
 		writel(readl(q->port + q->port_perst) & ~SLEEP_PCIE_PORT_PERST_OFF,
@@ -1898,10 +1922,10 @@ static void apple_sleep_pcie_ports_quiesce(struct apple_sleep *s)
 					  !(val & SLEEP_PCIE_PORT_STATUS_BUSY), 1,
 					  APCIE_PORT_STOP_US);
 
-		if (q->axi2af)
-			writel(readl(q->axi2af + SLEEP_PCIE_AXI2AF_CTRL) |
+		if (axi2af)
+			writel(readl(axi2af + SLEEP_PCIE_AXI2AF_CTRL) |
 			       SLEEP_PCIE_AXI2AF_GUARD,
-			       q->axi2af + SLEEP_PCIE_AXI2AF_CTRL);
+			       axi2af + SLEEP_PCIE_AXI2AF_CTRL);
 		val = readl(q->port + APCIE_PORT_INTSTAT);
 		writel(val, q->port + APCIE_PORT_INTSTAT);
 	}
@@ -3744,7 +3768,11 @@ static int sleep_ps_raise_start(struct apple_sleep *s, u32 offset)
 
 static void sleep_ps_raise_finish(struct apple_sleep *s, u32 offset)
 {
-	void __iomem *reg = sleep_power_reg(s, offset);
+	void __iomem *reg;
+
+	if (!offset)
+		return;
+	reg = sleep_power_reg(s, offset);
 
 	writel((readl(reg) & ~(PS_AUTO_ENABLE | GENMASK(11, 0))) | PS_TARGET | PS_AUTO_ENABLE,
 	       reg);
@@ -4387,8 +4415,8 @@ static bool apple_sleep_gate_failed(struct apple_sleep *s, bool sep_prepared)
 		/* A CPU whose domain is off isn't running, and its registers aren't there. */
 		if (g->ps && !sleep_ps_on(s, g->ps))
 			continue;
-		/* Its driver quiesced it: as before, that answers for a run bit, now unread. */
-		if (g->asc && apple_sleep_coproc_ready_node(g->np))
+		/* Its driver quiesced it or registered a commit stop. */
+		if (apple_sleep_coproc_ready_node(g->np))
 			continue;
 		/* A firmware 27 display whose driver prepared its gate for the late stop. */
 		if (g->asc && sleep_v27_gate_prepared(g->np))
@@ -9633,37 +9661,61 @@ static void apple_sleep_map_apcie(struct apple_sleep *s)
 
 	if (!np)
 		return;
-	s->apcie_axi = apple_sleep_apcie_block(s, np, "axi2af", "apple,tunable-axi2af",
-					       &s->apcie_axi_tunable);
-	s->apcie_cio3pll = apple_sleep_apcie_block(s, np, "cio3pll", "apple,tunable-cio3pll",
-						   &s->apcie_cio3pll_tunable);
-	s->apcie_clkgen = apple_sleep_apcie_block(s, np, "clkgen", "apple,tunable-clkgen",
-						  &s->apcie_clkgen_tunable);
-	s->apcie_phy = apple_sleep_apcie_block(s, np, "phy-block", "apple,tunable-phy",
-					       &s->apcie_phy_tunable);
-	s->apcie_rc = apple_sleep_apcie_block(s, np, "rc", NULL, NULL);
-	s->apcie_phy_ip = apple_sleep_apcie_block(s, np, "phy-ip", "apple,tunable-phy-ip-pll",
-						  &s->apcie_phy_ip_pll);
-	s->apcie_phy_ip_lanes = apple_sleep_apcie_tunable(s, np, "phy-ip",
-							  "apple,tunable-phy-ip-auspma");
+	if (s->soc->apcie_gen4 && !s->soc->ps.ans) {
+		s->apcie_axi = apple_sleep_apcie_block(s, np, "axi2af", NULL, NULL);
+		s->apcie_axi_tunable = apple_sleep_apcie_tunable(s, np, "axi2af",
+								 "apple,tunable-axi2af");
+		s->apcie_phy = apple_sleep_apcie_block(s, np, "phy-block", NULL, NULL);
+		s->apcie_phy_tunable = apple_sleep_apcie_tunable(s, np, "phy-block",
+								 "apple,tunable-phy");
+		s->apcie_rc = apple_sleep_apcie_block(s, np, "rc", NULL, NULL);
+		s->apcie_phy_ip = apple_sleep_apcie_block(s, np, "phy-ip", NULL, NULL);
+	} else {
+		s->apcie_axi = apple_sleep_apcie_block(s, np, "axi2af", "apple,tunable-axi2af",
+						       &s->apcie_axi_tunable);
+		s->apcie_cio3pll = apple_sleep_apcie_block(s, np, "cio3pll",
+							   "apple,tunable-cio3pll",
+							   &s->apcie_cio3pll_tunable);
+		s->apcie_clkgen = apple_sleep_apcie_block(s, np, "clkgen", "apple,tunable-clkgen",
+							  &s->apcie_clkgen_tunable);
+		s->apcie_phy = apple_sleep_apcie_block(s, np, "phy-block", "apple,tunable-phy",
+						       &s->apcie_phy_tunable);
+		s->apcie_rc = apple_sleep_apcie_block(s, np, "rc", NULL, NULL);
+		s->apcie_phy_ip = apple_sleep_apcie_block(s, np, "phy-ip",
+							  "apple,tunable-phy-ip-pll",
+							  &s->apcie_phy_ip_pll);
+		s->apcie_phy_ip_lanes = apple_sleep_apcie_tunable(s, np, "phy-ip",
+								  "apple,tunable-phy-ip-auspma");
+	}
 	/*
 	 * T8142's block has neither table: those steps are skipped. Its clock generator
 	 * (pcieclkgen) is only written at the power-down, with no table.
 	 */
 	if (s->soc->apcie_gen4) {
-		s->apcie_cio3pll = NULL;
+		s->apcie_cio3pll = !s->soc->ps.ans ?
+			apple_sleep_apcie_block(s, np, "cio3pll", NULL, NULL) : NULL;
 		s->apcie_cio3pll_tunable = s->apcie_clkgen_tunable = NULL;
 		s->apcie_clkgen = apple_sleep_apcie_block(s, np, "clkgen", NULL, NULL);
 	}
 	if (!s->apcie_axi || !s->apcie_phy || !s->apcie_rc || !s->apcie_phy_ip ||
 	    !s->apcie_phy_ip_lanes ||
 	    (!s->soc->apcie_gen4 && (!s->apcie_cio3pll || !s->apcie_clkgen))) {
-		dev_info(s->dev,
-			 "no PCIe tunables for ANS: suspend-to-RAM with it stopped will be refused\n");
-		s->apcie_phy_tunable = NULL;
-		s->apcie_phy = NULL;
-		s->apcie_clkgen = NULL;
-		s->apcie_axi = NULL;
+		/*
+		 * T8152 only needs the PHY window and apple,tunable-phy to
+		 * ungate the AUS5 PHY and restore RC lane-cfg after iBoot wake.
+		 */
+		if (s->soc->apcie_gen4 && !s->soc->ps.ans && s->apcie_rc &&
+		    s->apcie_phy) {
+			dev_info(s->dev, "APCIe PHY wake prep ready (rc + phy%s)\n",
+				 s->apcie_phy_tunable ? " + tunables" : ", no tunables");
+		} else {
+			dev_info(s->dev,
+				 "no PCIe tunables for ANS: suspend-to-RAM with it stopped will be refused\n");
+			s->apcie_phy_tunable = NULL;
+			s->apcie_phy = NULL;
+			s->apcie_clkgen = NULL;
+			s->apcie_axi = NULL;
+		}
 	}
 
 	s->apcie_ports_unowned = !of_property_present(np, "apple,managed-sids");

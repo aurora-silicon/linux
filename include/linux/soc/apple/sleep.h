@@ -132,6 +132,9 @@ struct apple_sleep_pcie_port_quiesce {
 	u32 port_refclk;
 	u32 port_perst;
 	u32 phy_lane_ctl;
+	int perst_pin;
+	bool perst_active_low;
+	bool pipe_rst;
 };
 
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)

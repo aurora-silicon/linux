@@ -2205,6 +2205,17 @@ static int apple_smc_sleep_prepare(struct apple_smc *smc)
 			smc->sleep_policy = NULL;
 		return ret;
 	}
+	/*
+	 * T8152 desktop boards with SMC-managed LOM (10GbE): enable LOM
+	 * sleep/wake rail management (MSME = 1) once so SMC deasserts
+	 * LOM_PMU_RESET_EN after deep sleep and pcie-apple can retrain the NIC.
+	 */
+	if (of_device_is_compatible(smc->dev->of_node, "apple,t8152-smc")) {
+		u8 msme = 0;
+
+		if (apple_smc_read_u8(smc, SMC_KEY(MSME), &msme) == 0 && !msme)
+			apple_smc_write_u8(smc, SMC_KEY(MSME), 1);
+	}
 	if (apple_sleep_debug_link_up())
 		smc->sleep_warn_late = true;
 	else

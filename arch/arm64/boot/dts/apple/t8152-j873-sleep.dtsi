@@ -91,7 +91,8 @@
 	/*
 	 * Shared APCIe block windows from T8152 ADT /arm-io/apcie:
 	 * reg[1] (rc), [2] (phy-block), [4] (phy-ip), [5] (axi2af),
-	 * [10] (radio-port), [12] (radio-lane), [0] (radio-cfg), [6] (clkgen).
+	 * [10] (radio-port), [12] (radio-lane), [0] (radio-cfg), [6] (clkgen),
+	 * [7] (cio3pll).
 	 */
 	apcie_shared: pcie-shared@38c000000 {
 		reg = <0x3 0x8c000000 0x0 0x4000>,
@@ -101,9 +102,11 @@
 		      <0x3 0x88028000 0x0 0x8000>,
 		      <0x3 0x8f010000 0x0 0x4000>,
 		      <0x1c 0xb0000000 0x0 0x1000>,
-		      <0x3 0x8d028000 0x0 0x4000>;
+		      <0x3 0x8d028000 0x0 0x4000>,
+		      <0x3 0x8d990000 0x0 0x2000>;
 		reg-names = "rc", "phy-block", "phy-ip", "axi2af",
-			    "radio-port", "radio-lane", "radio-cfg", "clkgen";
+			    "radio-port", "radio-lane", "radio-cfg", "clkgen",
+			    "cio3pll";
 	};
 };
 
