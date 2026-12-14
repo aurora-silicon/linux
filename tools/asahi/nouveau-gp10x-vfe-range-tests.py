@@ -85,6 +85,8 @@ struct bit_entry {
 struct nvkm_bios {
 	u8 data[4096];
 	u32 size;
+	u32 image0_size;
+	u32 imaged_addr;
 };
 
 static u8 nvbios_rd08(struct nvkm_bios *b, u32 a)
