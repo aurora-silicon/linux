@@ -686,6 +686,159 @@ def modes(root):
     return prefix + parser + '\n'.join(blobs) + '\nint main(void){' + '\n'.join(checks) + 'return 0;}'
 
 
+def panel_corner_radius(root):
+    """Full built-in panel geometry validation (dcp-notch.h): per-corner radii,
+    top-edge notch concave joins, floating pill, safe area insets, and PPI."""
+    notch_h = (root / 'drivers/gpu/drm/apple/dcp-notch.h').read_text()
+    return r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define DCP_NOTCH_HOST 1
+struct drm_display_mode {
+    int clock, hdisplay, hsync_start, hsync_end, htotal;
+    int vdisplay, vsync_start, vsync_end, vtotal;
+    unsigned int flags;
+};
+''' + notch_h.replace('static inline ', 'static inline __attribute__((unused)) ') + r'''
+int main(void)
+{
+    struct dcp_panel_cutout air13 = {
+        .panel_width = 2560, .panel_height = 1664,
+        .x = 1125, .y = 0, .width = 310, .height = 58,
+        .top_radius = 0, .bottom_radius = 20,
+    };
+    struct dcp_panel_cutout mbp16 = {
+        .panel_width = 3456, .panel_height = 2234,
+        .x = 1544, .y = 0, .width = 368, .height = 63,
+        .top_radius = 0, .bottom_radius = 20,
+    };
+    struct dcp_panel_cutout k114 = {
+        .panel_width = 3024, .panel_height = 1986,
+        .x = 1453, .y = 16, .width = 118, .height = 64,
+        .top_radius = 32, .bottom_radius = 32,
+    };
+    struct dcp_panel_cutout none = {};
+
+    /* Valid full-panel geometries: Air 13 notch, Pro 16 notch, K114 pill, Neo, asymmetric. */
+    struct dcp_panel_geometry g_air13 = {
+        .panel_width = 2560, .panel_height = 1664,
+        .corners = { 34, 34, 0, 0, true },
+        .cutout_join_left = 9, .cutout_join_right = 9,
+        .valid = true,
+    };
+    struct dcp_panel_geometry g_mbp16 = {
+        .panel_width = 3456, .panel_height = 2234,
+        .corners = { 39, 39, 0, 0, true },
+        .cutout_join_left = 10, .cutout_join_right = 10,
+        .valid = true,
+    };
+    struct dcp_panel_geometry g_k114 = {
+        .panel_width = 3024, .panel_height = 1986,
+        .corners = { 62, 62, 62, 62, true },
+        .cutout_join_left = 0, .cutout_join_right = 0,
+        .valid = true,
+    };
+    struct dcp_panel_geometry g_neo = {
+        .panel_width = 2408, .panel_height = 1506,
+        .corners = { 34, 34, 0, 0, true },
+        .valid = true,
+    };
+    struct dcp_panel_geometry g_asym = {
+        .panel_width = 2408, .panel_height = 1506,
+        .corners = { 40, 30, 10, 20, true },
+        .valid = true,
+    };
+    struct dcp_panel_geometry g_flat = {
+        .panel_width = 2560, .panel_height = 1600,
+        .corners = { 0, 0, 0, 0, true },
+        .valid = true,
+    };
+    dcp_panel_default_safe_insets(&g_air13, 64);
+    assert(g_air13.safe_top == 64 && g_air13.safe_bottom == 0 &&
+           g_air13.safe_left == 0 && g_air13.safe_right == 0);
+    dcp_panel_default_safe_insets(&g_mbp16, 74);
+    assert(g_mbp16.safe_top == 74 && g_mbp16.safe_bottom == 0);
+    dcp_panel_default_safe_insets(&g_k114, 96);
+    assert(g_k114.safe_top == 96 && g_k114.safe_bottom == 62 &&
+           g_k114.safe_left == 0 && g_k114.safe_right == 0);
+    dcp_panel_default_safe_insets(&g_neo, 0);
+    assert(g_neo.safe_top == 34 && g_neo.safe_bottom == 0 &&
+           g_neo.safe_left == 0 && g_neo.safe_right == 0);
+    dcp_panel_default_safe_insets(&g_asym, 0);
+    assert(g_asym.safe_top == 40 && g_asym.safe_bottom == 20);
+    dcp_panel_default_safe_insets(&g_flat, 0);
+    assert(g_flat.safe_top == 0 && g_flat.safe_bottom == 0);
+
+    assert(dcp_panel_geometry_valid(&g_air13, &air13, 64));
+    assert(dcp_panel_geometry_valid(&g_mbp16, &mbp16, 74));
+    assert(dcp_panel_geometry_valid(&g_k114, &k114, 96));
+    assert(dcp_panel_geometry_valid(&g_neo, &none, 0));
+    assert(dcp_panel_geometry_valid(&g_asym, &none, 0));
+    assert(dcp_panel_geometry_valid(&g_flat, &none, 0));
+
+    /* Standalone corner radius checks without panel dimensions. */
+    assert(dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 34, 34, 0, 0, true }, 0, 0));
+    assert(dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 512, 512, 512, 512, true }, 0, 0));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 34, 34, 0, 0, false }, 0, 0));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 513, 0, 0, 0, true }, 0, 0));
+
+    /* Per-corner overlap rejection (overflow-safe). */
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 1729, 1728, 0, 0, true }, 3456, 2234));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 0, 0, 1729, 1728, true }, 3456, 2234));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 1118, 0, 0, 1117, true }, 3456, 2234));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 0, 1118, 1117, 0, true }, 3456, 2234));
+
+    /* Cutout join radius invariants: forbidden on pill / no-cutout, bounded on top-edge notch. */
+    assert(!dcp_panel_cutout_join_valid(1, 0, &k114, &g_k114.corners));
+    assert(!dcp_panel_cutout_join_valid(0, 1, &none, &g_neo.corners));
+    assert(!dcp_panel_cutout_join_valid(44, 10, &mbp16, &g_mbp16.corners));
+    assert(dcp_panel_cutout_join_valid(43, 43, &mbp16, &g_mbp16.corners));
+    assert(!dcp_panel_cutout_join_valid(10, 1506, &mbp16, &g_mbp16.corners));
+
+    /* Safe-area insets invariants: notch clearance and top/bottom rounded corners. */
+    assert(!dcp_panel_safe_insets_valid(63, 0, 0, 0, 2560, 1664, 64, &g_air13.corners));
+    assert(!dcp_panel_safe_insets_valid(1664, 0, 0, 0, 2560, 1664, 64, &g_air13.corners));
+    assert(!dcp_panel_safe_insets_valid(64, 1600, 0, 0, 2560, 1664, 64, &g_air13.corners));
+    assert(!dcp_panel_safe_insets_valid(64, 0, 1280, 1280, 2560, 1664, 64, &g_air13.corners));
+    /* Top rounded corners without notch (Neo): 0 inset clips corners; 34 top or 34 sides clears. */
+    assert(!dcp_panel_safe_insets_valid(0, 0, 0, 0, 2408, 1506, 0, &g_neo.corners));
+    assert(!dcp_panel_safe_insets_valid(33, 0, 0, 0, 2408, 1506, 0, &g_neo.corners));
+    assert(dcp_panel_safe_insets_valid(34, 0, 0, 0, 2408, 1506, 0, &g_neo.corners));
+    assert(dcp_panel_safe_insets_valid(0, 0, 34, 34, 2408, 1506, 0, &g_neo.corners));
+    assert(dcp_panel_safe_insets_valid(10, 0, 10, 10, 2408, 1506, 0, &g_neo.corners));
+    assert(!dcp_panel_safe_insets_valid(9, 0, 9, 9, 2408, 1506, 0, &g_neo.corners));
+    /* Bottom rounded corners (K114): 0 bottom inset clips; 62 bottom or 62 sides clears. */
+    assert(!dcp_panel_safe_insets_valid(96, 0, 0, 0, 3024, 1986, 96, &g_k114.corners));
+    assert(!dcp_panel_safe_insets_valid(96, 61, 0, 0, 3024, 1986, 96, &g_k114.corners));
+    assert(dcp_panel_safe_insets_valid(96, 62, 0, 0, 3024, 1986, 96, &g_k114.corners));
+    assert(dcp_panel_safe_insets_valid(96, 0, 62, 62, 3024, 1986, 96, &g_k114.corners));
+
+    /* Panel-size mismatch with cutout is rejected. */
+    struct dcp_panel_geometry g_bad_size = g_air13;
+    g_bad_size.panel_width = 2562;
+    assert(!dcp_panel_geometry_valid(&g_bad_size, &air13, 64));
+
+    /* PPI derivation across all Mac panel families and overflow guard. */
+    assert(dcp_panel_ppi(3456, 345) == 254);
+    assert(dcp_panel_ppi(3024, 302) == 254);
+    assert(dcp_panel_ppi(2560, 290) == 224);
+    assert(dcp_panel_ppi(2880, 327) == 224);
+    assert(dcp_panel_ppi(2408, 279) == 219);
+    assert(dcp_panel_ppi(2560, 286) == 227);
+    assert(dcp_panel_ppi(4480, 522) == 218);
+    assert(dcp_panel_ppi(2560, 0) == 0);
+    assert(dcp_panel_ppi(0xffffffffU, 1) == 0xffffffffU);
+
+    puts("PASS: full panel geometry validation (per-corner radii, notch joins, pill, safe area, PPI)");
+    return 0;
+}
+'''
+
+
 def notch(root):
     """Both notch geometries of a panel timing (dcp-notch.h), through the
     production parser and catalogue code: the notch-free twin is exactly the
@@ -1257,6 +1410,62 @@ int main(void) {
     return 0;
 }
 '''
+
+
+def hdmi_colors(root):
+    """Run mixed valid and partial BT.2020 catalogues through the wire parser."""
+    fixture = rate.parser_fixture(root)
+    color = fixture['color']
+    timing = fixture['timing']
+    sdr = color(1, 1, 8, 0, 10)
+    pq = color(2, 5, 10, 2, 7, encoding=3, dynamic=1)
+    rgb = color(3, 8, 10, 2, 9)
+    malformed = dict(rgb, Depth=13)
+    partial = dict(sdr, ID=4, Depth=12)
+    del partial['Colorimetry']
+
+    def fast(colors, unsafe=(), dsc=()):
+        return dict(timing(10, 3840, 2160, 120, False, 100), ColorModes=colors,
+                    UnsafeColorElementIDs=list(unsafe), DSCRequiredColorElementIDs=list(dsc))
+
+    catalog = [
+        fast([sdr, pq, malformed]),
+        fast([malformed, sdr, pq]),
+        fast([sdr, partial, rgb], unsafe=(1, 3, 4)),
+        fast([sdr, partial, pq], unsafe=(1, 2)),
+        fast([sdr, rgb, pq], dsc=(3,)),
+        fast([sdr, dict(pq, DownstreamFormat={'PixelEncoding': 1})]),
+    ]
+    raw = bytearray(struct.pack('<I', 0xd3))
+    fixture['wire'](catalog, raw)
+    fixture['epoch'] = block(fixture['epoch'], 'struct dcp_metadata_ticket {') + ';\n'
+    parser = ''.join(fixture[k] for k in ('prefix', 'metadata', 'epoch', 'header',
+                                          'edid_header', 'parser'))
+    return parser + 'static const u8 catalog[] = {' + ','.join(map(str, raw)) + r"""};
+int main(void)
+{
+    for (int dsc = 0; dsc <= 1; dsc++) {
+        struct dcp_parse_ctx ctx;
+        unsigned int count;
+        assert(!parse(catalog, sizeof(catalog), &ctx));
+        ctx.pq_dsc = dsc;
+        struct dcp_display_mode *m = enumerate_modes(&ctx, &count, 600, 330, 0, false, false);
+        assert(!IS_ERR(m) && count == 6);
+        assert(drm_mode_vrefresh(&m[0].mode) == 120);
+        for (int i = 0; i < 2; i++) {
+            assert(m[i].nr_colors == 2);
+            assert(m[i].pq.score == 5 && m[i].pq.id == 2);
+        }
+        /* A partial entry cannot raise the wire budget or prove safe SDR. */
+        assert(m[2].sdr_unsafe_max_bpp == 24 && m[2].pq.score < 0);
+        assert(!m[3].sdr_usable && m[3].sdr_unsafe && m[3].pq.score < 0);
+        assert(m[4].pq.id == (dsc ? 3 : 2) && m[4].pq_dsc == dsc);
+        assert(m[5].pq.id == 2 && m[5].pq.format == DCP_COLOR_FORMAT_YCBCR420);
+        free(m);
+    }
+    return 0;
+}
+"""
 
 
 def hdr_metadata(root):

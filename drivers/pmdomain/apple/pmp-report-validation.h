@@ -8,18 +8,20 @@
 #include <linux/types.h>
 #include <linux/unaligned.h>
 
-#define PMP_DVFS_VALID BIT_ULL(61)
+#include "pmp-floor-gov.h"
+
+#define PMP_DVFS_VALID			PMP_FLOOR_VALID
 /* Main (default) request level: bits 4:0. */
 #define PMP_DVFS_MAIN_LEVEL_MAX		0x1f
 /* Request classes 0x21..0x25: four-bit lanes from bit 32 upwards. */
-#define PMP_DVFS_CLASS_FIRST		0x21
-#define PMP_DVFS_CLASS_LAST		0x25
+#define PMP_DVFS_CLASS_FIRST		PMP_FLOOR_CLASS_FIRST
+#define PMP_DVFS_CLASS_LAST		PMP_FLOOR_CLASS_LAST
 #define PMP_DVFS_CLASS_COUNT		(PMP_DVFS_CLASS_LAST - PMP_DVFS_CLASS_FIRST + 1)
-#define PMP_DVFS_CLASS_LEVEL_MAX	0xf
-#define PMP_DVFS_CLASS_SHIFT		32
-#define PMP_DVFS_CLASS_BITS		4
+#define PMP_DVFS_CLASS_LEVEL_MAX	PMP_FLOOR_LEVEL_MAX
+#define PMP_DVFS_CLASS_SHIFT		PMP_FLOOR_CLASS_SHIFT
+#define PMP_DVFS_CLASS_BITS		PMP_FLOOR_CLASS_BITS
 /* <class level> pairs, each class at most once */
-#define PMP_DVFS_CLASS_CELLS_MAX	(2 * PMP_DVFS_CLASS_COUNT)
+#define PMP_DVFS_CLASS_CELLS_MAX	PMP_FLOOR_CELLS_MAX
 
 #define PMP_SOC_DEVICE_SIZE	0x7c
 #define PMP_SOC_DEVICE_ACK	BIT(1)
@@ -56,7 +58,7 @@ static inline bool apple_pmp_dvfs_word(u32 main_level, const u32 *class_levels,
 	for (i = 0; i < cells; i += 2) {
 		u32 request_class = class_levels[i];
 		u32 level = class_levels[i + 1];
-		u32 index, shift;
+		u32 index;
 
 		if (request_class < PMP_DVFS_CLASS_FIRST ||
 		    request_class > PMP_DVFS_CLASS_LAST ||
@@ -66,8 +68,7 @@ static inline bool apple_pmp_dvfs_word(u32 main_level, const u32 *class_levels,
 		if (classes & BIT(index))
 			return false;
 		classes |= BIT(index);
-		shift = PMP_DVFS_CLASS_SHIFT + PMP_DVFS_CLASS_BITS * index;
-		value |= (u64)level << shift;
+		value |= (u64)level << pmp_floor_class_shift(request_class);
 	}
 	*word = value;
 	return true;
