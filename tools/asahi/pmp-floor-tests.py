@@ -19,6 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 HDR = ROOT / 'drivers/pmdomain/apple/pmp-floor-gov.h'
 SRC = ROOT / 'drivers/pmdomain/apple/pmp-report.c'
+FLOOR_SRC = ROOT / 'drivers/pmdomain/apple/pmp-floor.c'
 
 MUTANTS = {
     # Accept a floor whose levels are all 0 (a request for nothing) from the DT.
@@ -512,10 +513,9 @@ def block(text, start):
 
 
 def static_checks():
-    src = SRC.read_text()
-    begin = src.index(' * Demand-driven CPU memory floor.')
-    end = src.index('static int apple_pmp_report_probe(struct platform_device *pdev)')
-    floor = src[begin:end]
+    rep_src = SRC.read_text()
+    floor = FLOOR_SRC.read_text()
+    src = floor + '\n' + rep_src
     req_reads = re.findall(r'readq\([^;]*pmp_floor_req_read\(', src)
     assert len(req_reads) == 1, f'request-word reads: {len(req_reads)}'
     assert not re.search(r'readq\([^;]*0x111[0-9a-f]', src), 'literal request-alias read'
@@ -538,7 +538,7 @@ def static_checks():
                        ('static int apple_pmp_report_suspend(', 'pmp_floor_release('),
                        ('static void pmp_floor_fault(', 'pmp_floor_release('),
                        ('static ssize_t enable_store(', 'pmp_floor_release(')]:
-        assert needle in block(floor, fn), fn
+        assert needle in block(src, fn), fn
     rel = block(floor, 'static void pmp_floor_release(')
     assert 'pmp_floor_write(f, PMP_FLOOR_VALID);' in rel
     assert '.shutdown = apple_pmp_report_shutdown' in src
@@ -563,7 +563,7 @@ def sampling_checks():
     # Failure modes: absent/removed policy, leaked reference, mask use after
     # put, hotplug during iteration, stale utilization after CPU re-online,
     # CPUFreq-disabled builds, lost iowait or changed counter/wall ordering.
-    src = block(SRC.read_text(), 'static void pmp_floor_sample_cpus(')
+    src = block(FLOOR_SRC.read_text(), 'static void pmp_floor_sample_cpus(')
     # Exact CPUFreq io_busy=0 accounting is the reference, not a new formula.
     reference = block((ROOT / 'drivers/cpufreq/cpufreq.c').read_text(),
                       'u64 get_cpu_idle_time(')
@@ -736,7 +736,7 @@ def hotplug_checks():
     # never gets a sampler (only it busy => the floor never rises), an
     # outgoing CPU's sampler survives (its timer migrates), a callback takes
     # the CPU hotplug lock it already runs under, callbacks after stop.
-    src = SRC.read_text()
+    src = FLOOR_SRC.read_text() + '\n' + SRC.read_text()
     fns = ''.join(block(src, f) for f in ('static bool pmp_floor_cancel_idle(',
                                           'static void pmp_floor_queue(',
                                           'static void pmp_floor_run(',
@@ -897,8 +897,15 @@ struct pmp_floor {
 	u64 initial, word, resp[4], ps_mask, ps_claimed;
 };
 static int warns, infos, queued, primes;
+static bool fw_valid = true;
+static bool invalidate_on_claim;
 static u64 group;
 static unsigned int fail_id;
+static bool apple_pmp_report_fw_valid(const struct apple_pmp_report *r)
+{
+	(void)r;
+	return fw_valid;
+}
 static u64 get_unaligned_le64(const u8 *p)
 {
 	return pmp_floor_le32(p) | ((u64)pmp_floor_le32(p + 4) << 32);
@@ -909,10 +916,13 @@ static int apple_pmp_report_set_state(struct apple_pmp_report *r, unsigned int i
 	u64 *req = r->base + r->offsets->tgt_read;
 
 	assert(no_ack != enable);
-	if (enable)
+	if (enable) {
 		*req |= BIT_ULL(id);
-	else
+		if (invalidate_on_claim)
+			fw_valid = false;
+	} else {
 		*req &= ~BIT_ULL(id);
+	}
 	return enable && id == fail_id ? -EIO : 0;
 }
 static u64 regs[0x30000 / 8];
@@ -986,6 +996,8 @@ static void reset(void)
 	f.pmp = &fpmp;
 	f.all = true;
 	group = fail_id = 0;
+	fw_valid = true;
+	invalidate_on_claim = false;
 	warns = infos = queued = primes = 0;
 }
 
@@ -1053,6 +1065,25 @@ int main(void)
 		poll();
 	assert(!f.admitted && f.why && !strcmp(f.why, "PMP never reported READY") && warns == 1);
 
+	/* Stale SRAM READY with invalid firmware must not admit. */
+	reset();
+	fw_valid = false;
+	regs[0x10 / 8] = PMP_REPORT_READY;
+	regs[0x80 / 8] = 0x1234;
+	for (unsigned int i = 0; i < PMP_FLOOR_START_POLLS; i++)
+		poll();
+	assert(!f.admitted && f.why && !strcmp(f.why, "PMP never reported READY") && warns == 1);
+
+	/* Firmware invalidation mid-PS-claim unwinds claims and never admits. */
+	reset();
+	group = 0x3c00;
+	regs[offs.status / 8] = PMP_REPORT_READY;
+	regs[0x80 / 8] = 0x1234;
+	invalidate_on_claim = true;
+	poll();
+	assert(!f.admitted && !f.enabled && !f.ps_claimed && !regs[offs.tgt_read / 8]);
+	assert(f.start_work.pending && f.start_polls == 1);
+
 	/* A table error is terminal at once, even with DVFS-STATE not yet valid. */
 	reset();
 	regs[0x10 / 8] = PMP_REPORT_READY;
@@ -1087,7 +1118,7 @@ def start_checks():
     # Failure modes: READY with DVFS-STATE[0] still 0 ends admission for the
     # boot (no retry, f->why blocks resume), the retry is unbounded, or a
     # table error becomes retryable.
-    src = SRC.read_text()
+    src = FLOOR_SRC.read_text() + '\n' + SRC.read_text()
     polls = re.search(r'#define PMP_FLOOR_START_POLLS\s+(\d+)', src).group(1)
     fns = ''.join(block(src, f) for f in ('static void pmp_floor_read_state(',
                                           'static int pmp_floor_admit(',
@@ -1180,7 +1211,7 @@ def fw_account_checks():
     # Failure modes: duplicate endpoint or invalid/older report clears live GPU
     # demand, power-transition reset fails to clear live demand, invalid/duplicate
     # report credits busy_ns, or natural expiry is broken.
-    src = SRC.read_text()
+    src = FLOOR_SRC.read_text() + '\n' + SRC.read_text()
     fns = ''.join(block(src, f) for f in ('static bool pmp_floor_cancel_idle(',
                                           'static bool pmp_floor_fw_demand(',
                                           'void apple_pmp_floor_gpu_account(',

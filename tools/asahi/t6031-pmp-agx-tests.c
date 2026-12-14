@@ -22,6 +22,14 @@ typedef uint8_t u8;
 #define BIT_ULL(n) (1ULL << (n))
 #define PMP_REPORT_READY 0x1
 #define PMP_ANE_ID 10
+#define PMP_FLOOR_READ(entry)		((entry) * 16)
+#define PMP_FLOOR_UPDATE_BASE		0x10000
+#define PMP_FLOOR_UPDATE(entry)		(PMP_FLOOR_UPDATE_BASE + (entry) * 8)
+#define PMP_PTD_OFFSETS(_req, _ack) \
+	.tgt_read = PMP_FLOOR_READ(_req), \
+	.tgt_write = PMP_FLOOR_UPDATE(_req), \
+	.actual = PMP_FLOOR_READ(_ack), \
+	.status = PMP_FLOOR_READ(1)
 #define READ_ONCE(x) (x)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 
