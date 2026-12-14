@@ -10,6 +10,7 @@
 #include <linux/soc/apple/j613-display.h>
 #include <kunit/visibility.h>
 #include <linux/aperture.h>
+#include <linux/capture_privacy.h>
 #include <linux/component.h>
 #include <linux/completion.h>
 #include <linux/dma-fence.h>
@@ -685,6 +686,9 @@ static void apple_crtc_atomic_enable(struct drm_crtc *crtc,
 	/* The mode set of the enable has run: a sink still without one has a bad link. */
 	WRITE_ONCE(dcp->typec_enable_pending, false);
 	dcp_typec_follow_done(locked);
+	/* Lit again: the capture privacy core re-arms what is running. */
+	if (crtc_state->active)
+		dcp_indicator_crtc_lit(dcp, true);
 	return;
 
 failed:
@@ -709,6 +713,7 @@ static void apple_crtc_atomic_disable(struct drm_crtc *crtc,
 	crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
 
 	if (crtc_state->active_changed && !crtc_state->active) {
+		dcp_indicator_crtc_lit(platform_get_drvdata(apple_crtc->dcp), false);
 		dcp_poweroff(apple_crtc->dcp);
 		if (apple_crtc->fabric_held) {
 			apple_crtc->fabric_held = false;
@@ -1782,6 +1787,93 @@ static ssize_t cutout_geometry_show(struct device *kdev, struct device_attribute
 }
 static DEVICE_ATTR_RO(cutout_geometry);
 
+static ssize_t corner_radius_show(struct device *kdev, struct device_attribute *attr,
+				  char *buf)
+{
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+	const struct dcp_panel_corner_radius *c;
+
+	if (!dcp || !dcp->panel_geom.corners.valid)
+		return -ENODEV;
+	c = &dcp->panel_geom.corners;
+	return sysfs_emit(buf, "%u %u %u %u\n",
+			  c->top_left, c->top_right,
+			  c->bottom_right, c->bottom_left);
+}
+static DEVICE_ATTR_RO(corner_radius);
+
+static ssize_t panel_geometry_show(struct device *kdev, struct device_attribute *attr,
+				   char *buf)
+{
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+	const struct dcp_panel_geometry *g;
+	const struct dcp_panel_cutout *c;
+	struct dcp_panel_safe_bands bands;
+	int width_mm, height_mm, adj_mm;
+	u32 ppi, safe_w, safe_h, scanout_y;
+
+	if (!dcp || !dcp->panel_geom.valid)
+		return -ENODEV;
+	g = &dcp->panel_geom;
+	c = &dcp->cutout;
+	width_mm = dcp->panel.width_mm > 0 ? dcp->panel.width_mm : 0;
+	height_mm = dcp->panel.full_height_mm > 0 ? dcp->panel.full_height_mm :
+		    (dcp->panel.height_mm > 0 ? dcp->panel.height_mm : 0);
+	adj_mm = (dcp->notch_rows && height_mm) ?
+		 dcp_notch_free_mm(height_mm, dcp->panel.adj_height_mm,
+				   g->panel_height, g->panel_height - dcp->notch_rows) :
+		 0;
+	ppi = dcp_panel_ppi(g->panel_width, width_mm);
+	safe_w = g->panel_width - g->safe_left - g->safe_right;
+	safe_h = g->panel_height - g->safe_top - g->safe_bottom;
+	scanout_y = dcp->notch_height ?: READ_ONCE(dcp->notch_scanout_y);
+	dcp_panel_compute_safe_bands(g, c, dcp->notch_rows, scanout_y, &bands);
+	return sysfs_emit(buf,
+			  "panel_width %u\n"
+			  "panel_height %u\n"
+			  "width_mm %d\n"
+			  "height_mm %d\n"
+			  "adj_height_mm %d\n"
+			  "ppi %u\n"
+			  "corner_radius %u %u %u %u\n"
+			  "corner_exponent %u\n"
+			  "notch_rows %u\n"
+			  "safe_area %u %u %u %u\n"
+			  "safe_area_top_insets %u %u\n"
+			  "safe_area_bottom_insets %u %u\n"
+			  "safe_area_top_left %u %u %u %u\n"
+			  "safe_area_top_right %u %u %u %u\n"
+			  "cutout %u %u %u %u %u %u %u %u\n"
+			  "camera_above_active_area %u\n"
+			  "scanout_offset_y %u\n",
+			  g->panel_width, g->panel_height,
+			  width_mm, height_mm, adj_mm, ppi,
+			  g->corners.valid ? g->corners.top_left : 0,
+			  g->corners.valid ? g->corners.top_right : 0,
+			  g->corners.valid ? g->corners.bottom_right : 0,
+			  g->corners.valid ? g->corners.bottom_left : 0,
+			  dcp_panel_effective_corner_exponent(g),
+			  dcp->notch_rows,
+			  g->safe_left, g->safe_top, safe_w, safe_h,
+			  bands.top_left_inset, bands.top_right_inset,
+			  bands.bottom_left_inset, bands.bottom_right_inset,
+			  bands.top_left.x, bands.top_left.y,
+			  bands.top_left.width, bands.top_left.height,
+			  bands.top_right.x, bands.top_right.y,
+			  bands.top_right.width, bands.top_right.height,
+			  c->width ? c->x : 0, c->width ? c->y : 0,
+			  c->width, c->width ? c->height : 0,
+			  c->width ? c->top_radius : 0,
+			  c->width ? c->bottom_radius : 0,
+			  c->width ? g->cutout_join_left : 0,
+			  c->width ? g->cutout_join_right : 0,
+			  dcp->camera_above_active_area ? 1U : 0U,
+			  scanout_y);
+}
+static DEVICE_ATTR_RO(panel_geometry);
+
 static ssize_t camera_above_active_area_show(struct device *kdev,
 					     struct device_attribute *attr, char *buf)
 {
@@ -1847,9 +1939,22 @@ static bool apple_dcp_owns_capture_indicator(struct apple_dcp *dcp)
 static ssize_t capture_privacy_indicator_show(struct device *kdev,
 					      struct device_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "kernel\n");
+	/* capture_privacy.mode=0: the desktop shows its own. */
+	return sysfs_emit(buf, "%s\n", capture_privacy_enforced() ? "kernel" : "none");
 }
 static DEVICE_ATTR_RO(capture_privacy_indicator);
+
+static ssize_t capture_indicator_show(struct device *kdev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+
+	if (!dcp || !dcp->camera_ind.has_surf)
+		return -ENODEV;
+	return dcp_indicator_sysfs_show(dcp, buf);
+}
+static DEVICE_ATTR_RO(capture_indicator);
 
 static int apple_connector_late_register(struct drm_connector *connector)
 {
@@ -1866,22 +1971,47 @@ static int apple_connector_late_register(struct drm_connector *connector)
 		if (ret)
 			goto remove_notch;
 	}
+	if (dcp && dcp->panel_geom.corners.valid) {
+		ret = device_create_file(connector->kdev, &dev_attr_corner_radius);
+		if (ret)
+			goto remove_cutout;
+	}
+	if (dcp && dcp->panel_geom.valid) {
+		ret = device_create_file(connector->kdev, &dev_attr_panel_geometry);
+		if (ret)
+			goto remove_corner_radius;
+	}
 	if (dcp && dcp->camera_above_active_area) {
 		ret = device_create_file(connector->kdev, &dev_attr_camera_above_active_area);
 		if (ret)
-			goto remove_cutout;
+			goto remove_panel_geometry;
 	}
 	if (dcp && apple_dcp_owns_capture_indicator(dcp)) {
 		ret = device_create_file(connector->kdev, &dev_attr_capture_privacy_indicator);
 		if (ret)
 			goto remove_camera;
 	}
+	if (dcp && dcp->camera_ind.has_surf) {
+		ret = device_create_file(connector->kdev, &dev_attr_capture_indicator);
+		if (ret)
+			goto remove_privacy;
+		dcp_indicator_connector_register(dcp, connector->kdev);
+	}
 	ret = apple_connector_backlight_late_register(to_apple_connector(connector));
 	if (!ret)
 		return 0;
+	if (dcp && dcp->camera_ind.has_surf) {
+		dcp_indicator_connector_unregister(dcp);
+		device_remove_file(connector->kdev, &dev_attr_capture_indicator);
+	}
+remove_privacy:
 	device_remove_file(connector->kdev, &dev_attr_capture_privacy_indicator);
 remove_camera:
 	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
+remove_panel_geometry:
+	device_remove_file(connector->kdev, &dev_attr_panel_geometry);
+remove_corner_radius:
+	device_remove_file(connector->kdev, &dev_attr_corner_radius);
 remove_cutout:
 	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
 remove_notch:
@@ -1891,10 +2021,17 @@ remove_notch:
 
 static void apple_connector_early_unregister(struct drm_connector *connector)
 {
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+
 	apple_connector_backlight_early_unregister(to_apple_connector(connector));
+	if (dcp)
+		dcp_indicator_connector_unregister(dcp);
 	/* Nothing if they were never created. */
+	device_remove_file(connector->kdev, &dev_attr_capture_indicator);
 	device_remove_file(connector->kdev, &dev_attr_capture_privacy_indicator);
 	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
+	device_remove_file(connector->kdev, &dev_attr_panel_geometry);
+	device_remove_file(connector->kdev, &dev_attr_corner_radius);
 	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
 	device_remove_file(connector->kdev, &dev_attr_notch);
 }
@@ -2652,25 +2789,10 @@ static int apple_probe_per_dcp(struct device *dev,
 		zpos++;
 	}
 
-	if (dcp_data->camera_ind.has_surf) {
-		struct drm_plane *ind_plane;
-
-		ind_plane = apple_plane_init(drm, 1U << num, dcp_data->camera_ind.surf,
-					     supports_l10r, supports_xrgb2101010,
-					     dcp_data->hw.iomfb_method_profile ==
-						     DCP_IOMFB_METHODS_H17G,
-					     false,
-					     DRM_PLANE_TYPE_OVERLAY, false,
-					     supports_premultiplied,
-					     dcp_is_ext26(dcp_data),
-					     element_geometry);
-		if (IS_ERR(ind_plane))
-			return PTR_ERR(ind_plane);
-		ret = drm_plane_create_zpos_immutable_property(ind_plane, zpos++);
-		if (ret)
-			return ret;
-		dcp_indicator_attach_plane(dcp_data, ind_plane);
-	}
+	/*
+	 * The indicator is a driver-internal swap surface, not a plane (see
+	 * dcp-indicator.c); it binds once dcp_link() has given the DCP its CRTC.
+	 */
 
 	/*
 	 * Even though we have an overlay plane, we cannot expose it to legacy
@@ -2722,6 +2844,7 @@ static int apple_probe_per_dcp(struct device *dev,
 	    !dcp_fw_compat_is_desktop(dcp)) {
 		dcp_link(dcp, crtc, NULL);
 		*encoder = NULL;
+		dcp_indicator_bind(dcp_data);
 		return 0;
 	}
 
@@ -2733,8 +2856,12 @@ static int apple_probe_per_dcp(struct device *dev,
 	enc->base.possible_crtcs = *crtc_mask;
 	*encoder = &enc->base;
 
-	return apple_connector_create(drm, dcp, crtc, enc, connector_type,
-				      dcp_ext);
+	ret = apple_connector_create(drm, dcp, crtc, enc, connector_type,
+				     dcp_ext);
+	/* Once dcp_link() gave the DCP its CRTC: the provider needs it. */
+	if (!ret)
+		dcp_indicator_bind(dcp_data);
+	return ret;
 }
 
 /*
@@ -2805,9 +2932,9 @@ static bool apple_typec_port_scaling_supported(struct platform_device **dcp,
 
 /*
  * Create a connector per physical Type-C port and attach it to every
- * pipeline that can drive it. The M2 Pro/Max laptops append a second
- * connector per port for a dock's second DP tunnel, preserving primary
- * connector names. T6050 instead exposes one connector per port/pipeline
+ * pipeline that can drive it. Append the second tunnel connector
+ * after the primary connectors, even when the two inputs take turns
+ * using one pipeline. T6050 instead exposes one connector per port/pipeline
  * pair: tunnel allocation chooses which connector is connected, without
  * changing any encoder's advertised CRTC mask after registration. Pairs
  * whose route carries DP tunnels only come last, so adding such a route
@@ -2819,7 +2946,8 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 {
 	unsigned int n, nr_ports = dcp_typec_nr_ports();
 	bool fixed = dcp_typec_fixed_crtcs();
-	unsigned int slots = fixed ? num_dcp : (dcp_typec_dual_stream() ? 2 : 1);
+	bool dual = !fixed && dcp_typec_dual_stream();
+	unsigned int slots = fixed ? num_dcp : 2;
 	/*
 	 * Connectors are created in passes, by connector group; on T6050, in a
 	 * group, the tunnel-only port/pipeline pairs after the others.
@@ -2827,10 +2955,6 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 	unsigned int passes = dcp_typec_nr_passes();
 	int i, ret;
 
-	/* Keep the existing physical-port connector numbers stable. On the
-	 * M2 Pro/Max laptops, append one more connector per port for a second
-	 * USB4 DP tunnel.
-	 */
 	for (n = 0; n < passes * nr_ports * slots; n++) {
 		unsigned int pass = n / (nr_ports * slots);
 		unsigned int idx = n % (nr_ports * slots);
@@ -2841,6 +2965,9 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 		bool secondary = idx >= nr_ports;
 		char port[16];
 		u32 mask = 0;
+
+		if (secondary && !fixed && !dual && !dcp_typec_port_has_alternate(port_idx))
+			continue;
 
 		/* Only a failed T8122 dcpext could drive it: no connector. */
 		if (dcp_typec_port_unusable(port_idx)) {
@@ -3783,12 +3910,8 @@ static void apple_drm_resume_outputs(struct apple_drm_private *apple)
 	/* Have userspace set the mode of a CRTC resumed disabled again. */
 	if (dropped && apple_drm_hold_resume_events(apple, dropped))
 		dropped = 0;
+	/* Each CRTC lit again re-arms the capture indicator (dcp_indicator_crtc_lit()). */
 	drm_mode_config_helper_resume(&apple->drm);
-	drm_for_each_crtc(crtc, &apple->drm) {
-		if (t8132_ext_crtc(crtc))
-			continue;
-		dcp_indicator_display_resumed(platform_get_drvdata(to_apple_crtc(crtc)->dcp));
-	}
 	if (dropped)
 		drm_kms_helper_hotplug_event(&apple->drm);
 }
@@ -4052,3 +4175,22 @@ MODULE_LICENSE("Dual MIT/GPL");
  * dcp_pmu_temperature()), so have the SMC battery registered by then.
  */
 MODULE_SOFTDEP("pre: mux-apple-display-crossbar atc-t6050-dp macsmc-power");
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+void apple_test_connector_reset(struct drm_connector *connector)
+{
+	apple_connector_reset(connector);
+}
+
+struct drm_connector_state *
+apple_test_connector_duplicate_state(struct drm_connector *connector)
+{
+	return apple_connector_duplicate_state(connector);
+}
+
+void apple_test_connector_destroy_state(struct drm_connector *connector,
+					struct drm_connector_state *state)
+{
+	apple_connector_destroy_state(connector, state);
+}
+#endif

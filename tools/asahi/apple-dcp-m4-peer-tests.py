@@ -209,7 +209,7 @@ static void test_split_timing_and_tiling(void)
 	put_unaligned_le32(2160, timing + 0x28);
 	put_unaligned_le32(2036750000U, timing + 68);
 
-	dcp_m4_peer_split_timing(timing);
+	dcp_peer_split_timing(timing);
 	assert(get_unaligned_le32(timing + 4) == 2640);
 	assert(get_unaligned_le32(timing + 8) == 2560);
 	assert(get_unaligned_le32(timing + 12) == 24);

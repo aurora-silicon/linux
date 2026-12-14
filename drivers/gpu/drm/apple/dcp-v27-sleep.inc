@@ -22,8 +22,6 @@ enum v27_phase { V27_LIVE, V27_PREPARED, V27_ARMED, V27_STOPPED, V27_FAILED };
  * - v27_a115: A489 before and A115 after each flags-form A484, as macOS.
  * - v27_ext_a442: an external processor's A442 on the out-of-band context
  *   right behind A489, as macOS.
- * - v27_ext_a500_again: no second A500 wake form after an external
- *   processor's A115 (macOS's dark wake only; a full wake has one A500).
  * - v27_ext_cycles: an external processor is stopped and restarted after
  *   each A500 (once, as macOS's full wake).
  * - v27_ext_rounds: an external processor's sessions closed and opened again
@@ -49,7 +47,6 @@ static const bool v27_soft_first = true;
 static const unsigned int v27_lit_delay_ms;
 static const bool v27_a115 = true;
 static const bool v27_ext_a442 = true;
-static const bool v27_ext_a500_again;
 static const bool v27_ext_cycles = true;
 static const bool v27_ext_rounds = true;
 static const bool v27_session_rounds = true;
@@ -762,22 +759,21 @@ static int dcp_v27_ext_wake_calls(struct dcp_v27_sleep *s, enum dcp_v27_ext_wake
 	bool strict = mode != DCP_V27_EXT_WAKE_SYSTEM;
 	/* A442 only on a processor that had a display, as macOS: not on an idle one. */
 	bool a442 = v27_a115 && v27_ext_a442 && s->ext_torn;
-	int ret, a500, a489 = 0, a115 = 0, again = 0;
-	int round_err[2] = {};
-	unsigned long round[2] = {};
+	int ret, a500, a489 = 0, a115 = 0;
+	int round_err = 0;
+	unsigned long round = 0;
 
 	/*
-	 * macOS, every external processor, idle or not: sessions open, A500, sessions closed and
-	 * open again, A489 and (out of band) A442, the flagged A484, A115, later A500 again,
-	 * sessions closed, and open again for the plug. The second A500, and the pauses, are
-	 * macOS's dark wake: a full wake restarts the processor once, after the first A500.
+	 * macOS full wake on an external processor: sessions open, A500,
+	 * sessions closed and open again (restarting the processor once),
+	 * A489 and (out of band) A442, the flagged A484, and A115.
 	 */
 	a500 = iomfb_v27_sleep_rpc(dcp, true, true);
 	if (strict && a500)
 		return a500;
-	round[0] = dcp_v27_ext_round(dcp, mode, &round_err[0]);
-	if (s->cycle_failed || (strict && (round_err[0] || round[0])))
-		return round_err[0] ?: -EIO;
+	round = dcp_v27_ext_round(dcp, mode, &round_err);
+	if (s->cycle_failed || (strict && (round_err || round)))
+		return round_err ?: -EIO;
 	/* A489 before and A115 after the flagged power call, as on every external processor. */
 	if (a442)
 		a489 = iomfb_v27_sleep_call_a442(dcp, "A489", 4, V27_EXT_A442_KEY);
@@ -786,18 +782,9 @@ static int dcp_v27_ext_wake_calls(struct dcp_v27_sleep *s, enum dcp_v27_ext_wake
 	ret = iomfb_v27_sleep_rpc(dcp, false, true);
 	if (!ret && v27_a115)
 		a115 = iomfb_v27_sleep_a115(dcp, true);
-	if (!ret && (!strict || (!a489 && !a115)) && v27_ext_a500_again) {
-		again = iomfb_v27_sleep_rpc(dcp, true, true);
-		if (strict && again)
-			return again;
-		round[1] = dcp_v27_ext_round(dcp, mode, &round_err[1]);
-		if (s->cycle_failed || (strict && (round_err[1] || round[1])))
-			return round_err[1] ?: -EIO;
-	}
 	WRITE_ONCE(dcp->pipe_enabled_h17p, s->ext_pipe);
-	dev_dbg(dcp->dev, "ext %u: wake calls: A500 %d, sessions left closed %#lx, A489 %d, A442 %s, A484 %d, A115 %d, A500 %d, sessions left closed %#lx\n",
-		dcp_v27_ext_nr(dcp), a500, round[0], a489, a442 ? "sent" : "none", ret, a115,
-		again, round[1]);
+	dev_dbg(dcp->dev, "ext %u: wake calls: A500 %d, sessions left closed %#lx, A489 %d, A442 %s, A484 %d, A115 %d\n",
+		dcp_v27_ext_nr(dcp), a500, round, a489, a442 ? "sent" : "none", ret, a115);
 	/* Answered with an error: nothing is outstanding, the processor is as before the call. */
 	if (!strict && ret == -EREMOTEIO) {
 		dev_warn(dcp->dev, "ext %u: the wake's power call was refused\n",
@@ -811,11 +798,9 @@ static int dcp_v27_ext_wake_calls(struct dcp_v27_sleep *s, enum dcp_v27_ext_wake
 			ret = a489;
 		if (!ret && a115)
 			ret = a115;
-		if (!ret && again)
-			ret = again;
-		if (!ret && (round_err[0] || round_err[1]))
-			ret = round_err[0] ?: round_err[1];
-		if (!ret && (round[0] || round[1]))
+		if (!ret && round_err)
+			ret = round_err;
+		if (!ret && round)
 			ret = -EIO;
 		if (!ret && !dcp_v27_rtkit_live(dcp))
 			ret = -EUCLEAN;

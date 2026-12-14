@@ -4,10 +4,13 @@
 #ifndef __APPLE_DCP_INTERNAL_H__
 #define __APPLE_DCP_INTERNAL_H__
 
+#include <linux/capture_privacy.h>
+
 #include "dcp-indicator.h"
 #include "dcp-notch.h"
 #include "dcp-scale.h"
 #include <linux/soc/apple/panel-notch.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/drm_mode.h>
 #include <linux/atomic.h>
 #include <linux/backlight.h>
@@ -301,8 +304,10 @@ struct audiosrv_data;
 struct dcp_panel {
 	/// panel width in millimeter
 	int width_mm;
-	/// panel height in millimeter
+	/// panel height in millimeter (may reflect adj-height-mm if statically cropped)
 	int height_mm;
+	/// full uncropped panel height in millimeter
+	int full_height_mm;
 	/// height below the notch rows (adj-height-mm), 0 if not given
 	u32 adj_height_mm;
 	/// panel has a mini-LED backlight
@@ -626,9 +631,10 @@ struct apple_dcp_hw_data {
 	u8 s2r_indexed_layouts;
 };
 
-static inline bool dcp_camera_indicator_unsupported(const struct apple_dcp_hw_data *hw)
+static inline bool dcp_hw_is_h17p_external(const struct apple_dcp_hw_data *hw)
 {
-	return hw->iomfb_method_profile == DCP_IOMFB_METHODS_H17G;
+	return hw->iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL ||
+	       (hw->external_processor && hw->v27_variant == DCP_V27_VARIANT_H17P);
 }
 
 enum dcp_test_point {
@@ -715,23 +721,62 @@ bool dcp_panel_metadata_current(struct apple_dcp *dcp, u64 generation);
 
 void dcp_s2r_dart_power(struct apple_dcp *dcp, u32 on);
 
-/* Kernel-owned software camera indicator; see dcp-indicator.c. */
+/*
+ * One immutable indicator image, described for DCP once when it is drawn.
+ * Swaps reference it while the firmware may scan it out.
+ */
+struct dcp_indicator_frame {
+	/* drm_gem_fb_destroy() frees this allocation through fb. */
+	struct drm_framebuffer fb;
+	struct dcp_ind_presentation shown;
+	struct dcp_ind_geometry geometry;
+	struct dcp_surface surf;
+	u64 iova;
+	struct dcp_rect src;
+	/* In native scanout coordinates; the swap adds the notch rows. */
+	struct dcp_rect dst;
+	/* Visible indicator bounds in native scanout coordinates (no min-surface pad). */
+	struct dcp_rect vis;
+	bool used_dot;
+};
+
+/* Kernel-owned capture indicator surface; see dcp-indicator.c. */
 struct dcp_camera_indicator {
-	struct dcp_indicator state;
-	struct dcp_ind_slot slot;
+	/* Guards want, cur, pending, presented and visible; taken in swap paths. */
 	spinlock_t lock;
-	struct mutex ctl;
-	/* The stream owners hold these bits until capture has drained. */
-	unsigned int active_mask;
-	wait_queue_head_t presented;
-	struct delayed_work watch;
-	struct delayed_work fade;
-	struct work_struct resume;
-	struct work_struct retry;
-	unsigned long deadline;
-	struct drm_plane *plane;
+	/* Serializes drawing a new image. */
+	struct mutex build;
+	/* Serializes sysfs/uevent notifications against connector unregister. */
+	struct mutex notify_lock;
+	/* A swap of the CRTC so that the panel shows what is wanted now. */
+	struct work_struct kick;
+	/* Notifies userspace when visible state, rect or style changes. */
+	struct work_struct notify;
+	/* Connector kdev while registered; NULL before late_register / after early_unregister. */
+	struct device *kdev;
+	/* What is currently presented on the panel for sysfs/uevent reporting. */
+	struct dcp_ind_visible visible;
+	/* What every swap must carry, as the capture privacy core asked. */
+	struct dcp_ind_presentation want;
+	unsigned int style;
+	/* The image drawn for want and the current geometry; NULL: none yet. */
+	struct dcp_indicator_frame *cur;
+	/* Non-H17P swaps: the image of the swap in flight and the one on the panel. */
+	struct dcp_indicator_frame *pending, *presented;
+	/* The firmware's id for the swap carrying pending, once it started. */
+	u32 pending_id;
+	bool pending_armed;
+	/* The CRTC is enabled; show() reports -ENODEV otherwise. */
+	bool lit;
+	/* Bound to a DRM device with a CRTC; cleared at unbind. */
+	bool bound;
 	u32 surf;
 	bool has_surf;
+	/* The DT wires capture devices to this display. */
+	bool described;
+	/* This display as a capture privacy provider; see dcp_indicator_bind(). */
+	struct capture_privacy_provider cp;
+	bool cp_registered;
 };
 
 struct dcp_s2r_test_ops;
@@ -749,6 +794,8 @@ struct apple_dcp {
 	bool retain_dma;
 	/* RTKit session handed over running by a boot stage (apple,rtkit-handoff) */
 	bool rtkit_adopted;
+	/* Fixed-port adopted DPTX release deferred until IOMFB is active */
+	bool adopted_dptx_release_pending;
 	/*
 	 * Allocates AFK rings where the DMA API cannot, on an adopted
 	 * J713 external DCP whose DART only takes the retained allocator.
@@ -1185,8 +1232,10 @@ struct apple_dcp {
 	 * VRR_ENABLED live (dcp_vrr_live()), see dcp_vrr_update().
 	 */
 	struct dcp_vrr_floor vrr_floor;
-	/* An adaptive swap that timed out keeps fixed refresh until the next boot. */
+	/* A swap timeout or panel refusal keeps fixed refresh until reboot. */
 	bool vrr_failed;
+	/* DT apple,fw27-vrr-live: panel qualified for firmware 27 adaptive sync. */
+	bool fw27_vrr_live;
 	/* The frame's colour matrix, sent after an adaptive sync update. */
 	struct iomfb_set_matrix_req vrr_matrix;
 	struct {
@@ -1290,6 +1339,7 @@ struct apple_dcp {
 	bool ext_idle_disp_saved;
 	bool ext_idle_unsupported;
 	bool ext_idle_initialized;
+	bool t6041_ext_idle; /* Runtime idle uses the host display power chain. */
 	unsigned int peer_waking;
 	unsigned int peer_idle_users;
 
@@ -1556,6 +1606,7 @@ struct apple_dcp {
 	/* The panel's notch rows (apple,notch-height), shown or not; 0: no notch. */
 	u32 notch_rows;
 	struct dcp_panel_cutout cutout;
+	struct dcp_panel_geometry panel_geom;
 	bool camera_above_active_area;
 	/* Active rows of the full panel, notch rows included (from its modes). */
 	u32 notch_panel_rows;
@@ -1661,6 +1712,11 @@ struct apple_dcp {
 	u32 nr_typec_routes;
 	bool phy_managed_by_typec;
 	bool typec_cable_connected;
+	/*
+	 * hpd_mutex for writes: the firmware refused the release of a display
+	 * unplugged; see dcp_fabric_unplug_pending().
+	 */
+	bool typec_unplug_pending;
 	/*
 	 * T8132 dcpext: a teardown call timed out; the firmware's late
 	 * Activate/Deactivate belong to it until its answer is in. Firmware
@@ -2058,7 +2114,8 @@ bool dcp_firmware_metadata_current(struct apple_dcp *dcp, u64 generation);
 const struct drm_edid *dcp_firmware_edid(struct apple_dcp *dcp, u64 *generation,
 					 u32 *defaults);
 
-void iomfb_prepare_indicator_h17p(struct apple_dcp *dcp);
+bool iomfb_scanout_set_indicator_h17p(struct apple_dcp *dcp,
+				       struct dcp_indicator_frame *frame, bool *was_shown);
 void iomfb_scanout_complete_h17p(struct apple_dcp *dcp, bool shown);
 void iomfb_present_backlight_h17p(struct apple_dcp *dcp);
 void iomfb_present_matrix_h17p(struct apple_dcp *dcp);
@@ -2236,15 +2293,17 @@ static inline bool dcp_fw_swap_has_edr(struct apple_dcp *dcp)
 
 /*
  * Firmware whose internal panel takes VRR_ENABLED on its live mode, through
- * the adaptive sync minimum rate (see dcp_vrr_update()): desktop 26.6 and
- * 13.5.  The external processors ignore a new minimum on a live mode.  Both
- * report the range of the panel's ProMotion timing as two zero fields, for
- * the panel's own 24 Hz to nominal range (see dcp_modes_replace()).
+ * the adaptive sync minimum rate (see dcp_vrr_update()): desktop 26.6, 13.5,
+ * and firmware 27 panels opted in by DT (apple,fw27-vrr-live).  The external
+ * processors ignore a new minimum on a live mode.  They report the range of
+ * the panel's ProMotion timing as two zero fields, for the panel's own 24 Hz
+ * to nominal range (see dcp_modes_replace()).
  */
 static inline bool dcp_fw_vrr_live(const struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
-	       dcp->fw_compat == DCP_FIRMWARE_V_13_5;
+	       dcp->fw_compat == DCP_FIRMWARE_V_13_5 ||
+	       (dcp->fw_compat == DCP_FIRMWARE_V_27_0 && dcp->fw27_vrr_live);
 }
 
 static inline bool dcp_vrr_live(struct apple_dcp *dcp)
@@ -2436,19 +2495,25 @@ void dcp_trace_panel_property(struct apple_dcp *dcp, int tag, const char *key,
 
 void dcp_panel_edid_receive(struct apple_dcp *dcp, const void *blob, size_t len);
 
+void dcp_indicator_init(struct apple_dcp *dcp);
 int dcp_indicator_probe(struct apple_dcp *dcp);
 void dcp_indicator_release(struct apple_dcp *dcp);
-void dcp_indicator_attach_plane(struct apple_dcp *dcp, struct drm_plane *plane);
-int dcp_indicator_check_plane(struct apple_dcp *dcp, struct drm_plane_state *ps,
-			      const struct drm_crtc_state *cs, bool start);
-void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot_fb);
-bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, bool touched,
-				struct drm_framebuffer *slot_fb);
-void dcp_indicator_swap_complete(struct apple_dcp *dcp);
+void dcp_indicator_bind(struct apple_dcp *dcp);
+void dcp_indicator_crtc_lit(struct apple_dcp *dcp, bool lit);
+struct dcp_indicator_frame *dcp_indicator_swap_frame(struct apple_dcp *dcp,
+						     const struct drm_crtc_state *cs);
+void dcp_indicator_frame_put(struct dcp_indicator_frame *frame);
+void dcp_indicator_uncovered(struct apple_dcp *dcp);
+bool dcp_indicator_swap_prepare(struct apple_dcp *dcp, struct dcp_indicator_frame *frame);
+void dcp_indicator_swap_started(struct apple_dcp *dcp, u32 swap_id);
+void dcp_indicator_swap_complete(struct apple_dcp *dcp, u32 swap_id, bool displayed);
+
 void dcp_indicator_swap_abort(struct apple_dcp *dcp);
 void dcp_indicator_swap_reset(struct apple_dcp *dcp);
-void dcp_indicator_display_resumed(struct apple_dcp *dcp);
-extern const struct drm_framebuffer_funcs dcp_indicator_fb_funcs;
+void dcp_indicator_swap_done(struct apple_dcp *dcp, struct drm_framebuffer *slot_fb);
+void dcp_indicator_connector_register(struct apple_dcp *dcp, struct device *kdev);
+void dcp_indicator_connector_unregister(struct apple_dcp *dcp);
+ssize_t dcp_indicator_sysfs_show(struct apple_dcp *dcp, char *buf);
 
 /*
  * A swap the firmware completed with shown set, recorded for the commit after a T6041 wake:
