@@ -307,4 +307,13 @@
 	apple,low-power-smc-notice;
 };
 
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table entry "IFtb" (ver=1, start=0x56,
+ * slots=4). Reports live battery voltage and system power through the
+ * fourth (peek) aperture.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x56 4>;
+};
+
 #include "macbook-air-13-camera-cutout.dtsi"
