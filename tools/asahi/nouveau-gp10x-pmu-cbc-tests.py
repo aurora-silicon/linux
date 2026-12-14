@@ -46,7 +46,7 @@ def build_source(mutation: str | None) -> str:
     recovery = extract_block(
         pmu_c_txt,
         "static bool\ngp102_pmu_device_lost(",
-        "static int\ngp102_pmu_init(",
+        "static void gp102_pmu_fini(",
     )
     pmu_rpc_fn = extract_block(
         iccsense_txt,
@@ -222,6 +222,7 @@ static inline void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked 
 #define NVBIOS_EXTDEV_INA209  0x0c
 #define NVBIOS_EXTDEV_INA219  0x4c
 #define NVBIOS_EXTDEV_INA3221 0x4e
+#define NV_PMU_UNIT_PERF 0x13
 
 #define NV_PMU_APP_VERSION_GP10X_580 0x02525889U
 #define NV_PMU_UNIT_CLK 0x0d
