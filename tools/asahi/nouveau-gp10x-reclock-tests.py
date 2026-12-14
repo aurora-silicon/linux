@@ -96,6 +96,7 @@ struct nvkm_iccsense {
 struct nvkm_device {
 	struct nvkm_iccsense *iccsense;
 	struct nvkm_bios *bios;
+	void *pmu;
 	u32 chipset;
 	u32 reg_fbps;
 	u32 reg_fbpas_per_fbp;
@@ -372,6 +373,12 @@ static void nvkm_wr32(struct nvkm_device *d, u32 reg, u32 val)
 """
 
 CLOCK_STUBS = r"""
+enum gp100_power_poll {
+	GP100_POWER_INIT = 0,
+	GP100_POWER_REQUEST,
+	GP100_POWER_GUARD,
+};
+
 struct gp100_clk {
 	struct { struct nvkm_subdev subdev; u32 boost_khz; } base;
 	u32 base_gpc_khz, hw_max_khz, pwr_cap_khz, boost_accum_ms;
@@ -379,12 +386,16 @@ struct gp100_clk {
 	int64_t pwr_last_tick;
 	u32 boot_gpc_khz, sppll0_khz;
 	bool boot_saved, gpc_writable, gpcpll_valid, gpcpll_dirty, reclocked;
+	bool pmu_nafll, nafll_dirty;
 	u32 boot_gpcpll_cfg, boot_gpcpll_coeff, boot_gpc_mux;
 	u32 boot_nafll_sel, boot_alt_div, boot_alt_src;
 	u32 cur_khz, cur_ddiv, cur_gpcpll_coeff;
 	enum gp100_clk_src_mode cur_src;
 	struct gp100_slave_clk sys, xbar;
 };
+
+static inline bool nvkm_pmu_nafll_ready(void *pmu) { (void)pmu; return false; }
+static inline int nvkm_pmu_nafll_set_khz(void *pmu, u32 khz) { (void)pmu; (void)khz; return -ENODEV; }
 
 #define min(a, b) min_t(u32, a, b)
 #define max_t(type, x, y) ({ type _x = (x); type _y = (y); _x > _y ? _x : _y; })
@@ -991,27 +1002,27 @@ static void test_unverified_boost(void)
 	now_ms = 1001;
 	lost = clk;
 	lost.pwr_sensor_ok = true;
-	gp100_clk_update_power_cap_locked(&lost, true);
+	gp100_clk_update_power_cap_locked(&lost, GP100_POWER_GUARD);
 	assert(!lost.pwr_sensor_ok && lost.pwr_cap_khz == lost.base.boost_khz);
 
 	/* Sensor failure must not relax a tighter measured power cap. */
 	lost = clk;
 	lost.pwr_sensor_ok = true;
 	lost.pwr_cap_khz = lost.base_gpc_khz;
-	gp100_clk_update_power_cap_locked(&lost, true);
+	gp100_clk_update_power_cap_locked(&lost, GP100_POWER_GUARD);
 	assert(!lost.pwr_sensor_ok && lost.pwr_cap_khz == lost.base_gpc_khz);
 
-	gp100_clk_update_power_cap_locked(&clk, true);
+	gp100_clk_update_power_cap_locked(&clk, GP100_POWER_GUARD);
 	assert(clk.pwr_sustained_capped && clk.pwr_cap_khz == clk.base.boost_khz);
 	now_ms += 1000;
-	gp100_clk_update_power_cap_locked(&lost, true);
+	gp100_clk_update_power_cap_locked(&lost, GP100_POWER_GUARD);
 	assert(lost.pwr_cap_khz == lost.base_gpc_khz);
 
-	gp100_clk_update_power_cap_locked(&clk, true);
+	gp100_clk_update_power_cap_locked(&clk, GP100_POWER_GUARD);
 	assert(clk.boost_accum_ms == GP100_PWR_SENSORLESS_BOOST_MS);
 	assert(!gp100_clk_restore_boot_locked(&clk));
 	now_ms += 1000;
-	gp100_clk_update_power_cap_locked(&clk, true);
+	gp100_clk_update_power_cap_locked(&clk, GP100_POWER_GUARD);
 	assert(clk.boost_accum_ms == GP100_PWR_SENSORLESS_BOOST_MS - 1000);
 }
 

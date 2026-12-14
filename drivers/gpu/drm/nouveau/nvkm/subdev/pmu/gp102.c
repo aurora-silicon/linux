@@ -22,6 +22,7 @@
  * Authors: Ben Skeggs <bskeggs@redhat.com>
  */
 #include "priv.h"
+#include "gp102_nafll_priv.h"
 
 #include <linux/math64.h>
 
@@ -49,6 +50,7 @@
 
 struct gp102_pmu {
 	struct nvkm_pmu base;
+	struct gp102_nafll nafll;
 	struct nvkm_memory *inst;
 	struct nvkm_vmm *vmm;
 	struct nvkm_memory *ss_mem;
@@ -417,6 +419,7 @@ gp102_pmu_restore_preos(struct gp102_pmu *gp102)
 	struct nvkm_device *device = subdev->device;
 	struct nvkm_falcon *falcon = &gp102->base.falcon;
 
+	gp102_nafll_fini(&gp102->nafll);
 	gp102->rtos_ready = false;
 
 	if (gp102->falcon_held) {
@@ -590,6 +593,12 @@ gp102_pmu_init(struct nvkm_pmu *pmu)
 		return ret;
 	}
 
+	ret = gp102_nafll_init(&gp102->nafll, pmu, gp102->ss_mem,
+			       gp102->app_version);
+	if (ret)
+		nvkm_debug(subdev,
+			   "PMU NAFLL unavailable (%d); keeping GPCPLL\n", ret);
+
 	if (device->ltc) {
 		ret = gp100_ltc_init_cbc(device->ltc);
 		if (ret)
@@ -654,6 +663,7 @@ gp102_pmu_fini(struct nvkm_pmu *pmu)
 	if (gp102->rtos_ready && gp102->falcon_held)
 		gp102_pmu_detach_rtos(gp102);
 
+	gp102_nafll_fini(&gp102->nafll);
 	gp102->rtos_ready = false;
 	gp102->ina_validated = false;
 	pmu->initmsg_received = false;
@@ -748,6 +758,21 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 	cmd.flags = 0; /* SYNC */
 	cmd.rpc_dmem_size = rpc_size;
 	cmd.rpc_dmem_ptr = (u32)fhdr.heap_offset + hdr_bytes;
+
+	/*
+	 * GP10x 580 LS PMU CLK and VOLT tasks expect the inline FBQ layout
+	 * where the unpadded length includes scratch and rpc_dmem_ptr is
+	 * relative to the FBQ slot.
+	 */
+	if (gp102->app_version == NV_PMU_APP_VERSION_GP10X_580 &&
+	    (unit_id == NV_PMU_UNIT_CLK || unit_id == NV_PMU_UNIT_VOLT)) {
+		fhdr.heap_size = hdr_bytes + rpc_size;
+		fhdr.heap_offset = 0;
+		cmd.hdr.ctrl_flags = BIT(0);
+		cmd.cmd_type = 0;
+		cmd.rpc_dmem_size = 0;
+		cmd.rpc_dmem_ptr = hdr_bytes;
+	}
 
 	nvkm_fo64(gp102->ss_mem, elem_off, 0,
 		  NV_PMU_FBQ_CMD_ELEMENT_SIZE / 8);
@@ -1090,6 +1115,40 @@ gp102_pmu_flcn = {
 	.msgq = { 0x4c8, 0x4cc, 0 },
 };
 
+static bool
+gp102_pmu_nafll_ready(struct nvkm_pmu *pmu)
+{
+	struct gp102_pmu *gp102 = gp102_pmu_of(pmu);
+
+	return gp102->rtos_ready && gp102_nafll_ready(&gp102->nafll);
+}
+
+static u32
+gp102_pmu_nafll_snap_khz(struct nvkm_pmu *pmu, u32 target_khz)
+{
+	struct gp102_pmu *gp102 = gp102_pmu_of(pmu);
+
+	return gp102_nafll_snap_khz(&gp102->nafll, target_khz);
+}
+
+static u32
+gp102_pmu_nafll_step_khz(struct nvkm_pmu *pmu)
+{
+	struct gp102_pmu *gp102 = gp102_pmu_of(pmu);
+
+	return gp102_nafll_step_khz(&gp102->nafll);
+}
+
+static int
+gp102_pmu_nafll_set_khz(struct nvkm_pmu *pmu, u32 gpc2_khz)
+{
+	struct gp102_pmu *gp102 = gp102_pmu_of(pmu);
+
+	if (!gp102->rtos_ready)
+		return -ENODEV;
+	return gp102_nafll_set_khz(&gp102->nafll, pmu, gpc2_khz);
+}
+
 static const struct nvkm_pmu_func
 gp102_pmu_ls = {
 	.flcn = &gp102_pmu_flcn,
@@ -1102,6 +1161,10 @@ gp102_pmu_ls = {
 	.ls_ready = gp102_pmu_ls_ready,
 	.rpc = gp102_pmu_rpc,
 	.power_mw = gp102_pmu_power_mw,
+	.nafll_ready = gp102_pmu_nafll_ready,
+	.nafll_snap_khz = gp102_pmu_nafll_snap_khz,
+	.nafll_step_khz = gp102_pmu_nafll_step_khz,
+	.nafll_set_khz = gp102_pmu_nafll_set_khz,
 };
 
 static const struct nvkm_pmu_func

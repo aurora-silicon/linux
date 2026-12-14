@@ -372,6 +372,7 @@ impl<T> KVec<T> {{
         }}
     }}
     pub fn pop(&mut self) -> Option<T> {{ self.0.pop() }}
+    pub fn as_mut_slice(&mut self) -> &mut [T] {{ &mut self.0 }}
     pub fn remove(&mut self, i: usize) -> Result<T> {{
         if i < self.0.len() {{ Ok(self.0.remove(i)) }} else {{ Err(EINVAL) }}
     }}
@@ -711,6 +712,7 @@ mod render {{
         pub binding_initialized: AtomicBool,
         pub last_buffer_op: StdMutex<Option<Option<BufferOp>>>,
         pub fail_prepare: StdMutex<Option<Error>>,
+        pub last_served: AtomicU64,
     }}
     impl QueueRender {{
         pub fn new() -> Arc<Self> {{
@@ -721,7 +723,14 @@ mod render {{
                 binding_initialized: AtomicBool::new(false),
                 last_buffer_op: StdMutex::new(None),
                 fail_prepare: StdMutex::new(None),
+                last_served: AtomicU64::new(0),
             }})
+        }}
+        pub fn last_served(&self) -> u64 {{
+            self.last_served.load(Ordering::Relaxed)
+        }}
+        pub fn note_served(&self, turn: u64) {{
+            self.last_served.store(turn, Ordering::Relaxed);
         }}
         pub fn prepare(&self, _cmd: &crate::m3::agx_uapi::UapiRenderCommand, _usc: u64, buffer_busy: bool) -> Result<Option<Prep>> {{
             self.prepare_calls.fetch_add(1, Ordering::SeqCst);
@@ -887,6 +896,9 @@ impl Packet {{
             urgency: 1,
         }})
     }}
+    fn preempt_gpu_va(&self) -> Option<u64> {{
+        self.preempt.as_ref().map(|p| p.gpu_va().get())
+    }}
     fn timestamp_addresses(&self, _idx: usize) -> [u64; 2] {{ [0, 0] }}
     fn render_timestamp_addresses(&self, _idx: usize) -> [[u64; 2]; 2] {{ [[0, 0], [0, 0]] }}
     fn render_attachments(&self, index: usize) -> &[(); 2] {{
@@ -1049,6 +1061,15 @@ mod g14_v27_2_abi {{
     pub fn guard_releasable(live: bool, kept: bool) -> bool {{
         !live && !kept
     }}
+    pub const PENDING_AGE_TURNS: u64 = 64;
+    pub const fn pending_rank(urgency: u8, entered: u64, queue_served: u64, turn: u64) -> (u8, u64) {{
+        let base = 3u8.saturating_sub(urgency);
+        let since = if queue_served > entered {{ queue_served }} else {{ entered }};
+        let waited = turn.saturating_sub(since);
+        let boost = waited / PENDING_AGE_TURNS;
+        let effective = if boost >= base as u64 {{ 0 }} else {{ base - boost as u8 }};
+        (effective, queue_served)
+    }}
     {extract_item(abi, 'pub(crate) struct RecoveryLedger', attributes=True)}
     {extract_item(abi, 'impl RecoveryLedger')}
     #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -1110,6 +1131,12 @@ impl ClpcCap {{
     fn level(&self) -> (u32, u32) {{ (self.level.load(Ordering::SeqCst), 6) }}
 }}
 
+struct Pending {{
+    packet: Arc<Packet>,
+    index: usize,
+    entered: u64,
+}}
+
 struct State {{
     peer: Peer,
     root: RootV27_2,
@@ -1140,7 +1167,8 @@ struct State {{
     capacity: u32,
     inflight: KVec<Inflight>,
     rendering: KVec<RenderFlight>,
-    pending: KVec<(Arc<Packet>, usize)>,
+    pending: KVec<Pending>,
+    turn: u64,
     accepting: bool,
     submitted: u64,
     retired: u64,
@@ -1173,6 +1201,7 @@ struct Runtime {{
     state: Mutex<Option<State>>,
     idle: CondVar,
     retry: DelayedWork,
+    render_recovery_logs: AtomicUsize,
 }}
 
 impl Runtime {{
@@ -1218,6 +1247,7 @@ impl Runtime {{
                 inflight: KVec::new(),
                 rendering: KVec::new(),
                 pending: KVec::new(),
+                turn: 0,
                 accepting: true,
                 submitted: 0,
                 retired: 0,
@@ -1232,6 +1262,7 @@ impl Runtime {{
             }})),
             idle: CondVar::new(),
             retry: DelayedWork,
+            render_recovery_logs: AtomicUsize::new(0),
         }})
     }}
 
@@ -1239,6 +1270,9 @@ impl Runtime {{
     fn fail_doomed(&self, _state: &mut State, _packet: &Arc<Packet>, _err: Error) {{}}
     fn keep<T>(&self, _list: &mut KVec<T>, _flight: T) {{}}
     fn recover(&self, _state: &mut State, _error: Error, _slot: i32) -> Result<bool> {{ Ok(false) }}
+    fn log_render_recovery(&self, _state: &State) {{
+        self.render_recovery_logs.fetch_add(1, Ordering::SeqCst);
+    }}
 
 {rt_body}
 }}
@@ -1670,7 +1704,7 @@ fn test_multi_command_packet_retired_prefix_then_tail_fails() {{
         let s = g.as_ref().unwrap();
         assert_eq!(s.inflight.len(), 1);
         assert_eq!(s.pending.len(), 1);
-        assert_eq!(s.pending[0].1, 1);
+        assert_eq!(s.pending[0].index, 1);
         (s.root.compute_retired.clone(), s.root.compute_stamp.clone())
     }};
 
@@ -1716,9 +1750,11 @@ fn test_silent_fragment_timeout_reports_device_loss_once() {{
     assert!(pkt.guard_quarantined.load(Ordering::SeqCst));
     assert!(!rt.healthy());
     assert_eq!(device_loss_reports(), 1);
+    assert_eq!(rt.render_recovery_logs.load(Ordering::SeqCst), 1);
     assert_eq!(rt.submit(Packet::compute(mmu::Vm::new(2), 1)), Err(EIO));
     rt.service();
     assert_eq!(device_loss_reports(), 1);
+    assert_eq!(rt.render_recovery_logs.load(Ordering::SeqCst), 1);
 }}
 
 fn test_multi_command_packet_inflight_prefix_hang_still_poisons_vm() {{
@@ -1740,6 +1776,7 @@ fn test_multi_command_packet_inflight_prefix_hang_still_poisons_vm() {{
     assert!(pkt.guard_quarantined.load(Ordering::SeqCst));
     assert!(vm.vm_status.errors().contains(&ETIMEDOUT));
     assert_eq!(device_loss_reports(), 1);
+    assert_eq!(rt.render_recovery_logs.load(Ordering::SeqCst), 0);
 }}
 
 fn test_withdraw_front_and_nonfront_during_ebusy_wait() {{
