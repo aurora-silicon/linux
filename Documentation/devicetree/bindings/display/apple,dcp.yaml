@@ -493,6 +493,15 @@ properties:
       The built-in camera opening is in the bezel above the active panel
       area, which has no cutout.
 
+  apple,panel-size:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Native full-panel resolution of the built-in display, in pixels
+      including any reserved notch rows.
+    items:
+      - description: Native panel width
+      - description: Native panel height
+
   apple,panel-cutout:
     $ref: /schemas/types.yaml#/definitions/uint32-array
     description:
@@ -508,6 +517,52 @@ properties:
       - description: Cutout height
       - description: Radius of the top corners
       - description: Radius of the bottom corners
+
+  apple,panel-cutout-join-radius:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: |
+      Concave fillet radius where a top-edge camera cutout (y == 0) meets the
+      top edge of the active display, in native full-panel pixels.
+
+      One cell specifies a symmetric join radius on both sides of the cutout;
+      two cells specify <left right> radii independently. Must be zero or
+      omitted when there is no cutout or when the cutout is detached from the
+      top edge (such as a floating pill).
+    minItems: 1
+    maxItems: 2
+
+  apple,panel-corner-radius:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description: |
+      Outer corner radii of the built-in display active area, in native
+      full-panel pixels. Zero indicates sharp 90-degree corners.
+
+      Two cells specify symmetric <top bottom> radii; four cells specify
+      per-corner <top-left top-right bottom-right bottom-left> radii clockwise
+      from the upper-left corner.
+    oneOf:
+      - items:
+          - description: Top corner radius (top-left and top-right)
+          - description: Bottom corner radius (bottom-left and bottom-right)
+      - items:
+          - description: Top-left corner radius
+          - description: Top-right corner radius
+          - description: Bottom-right corner radius
+          - description: Bottom-left corner radius
+
+  apple,panel-safe-insets:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Optional unobstructed safe-area insets from the edges of the full
+      panel, in native full-panel pixels. When omitted, defaults to
+      <max(apple,notch-height, top_left, top_right)
+      max(bottom_left, bottom_right) 0 0> so the safe area stays clear of
+      both reserved notch rows and rounded display corners.
+    items:
+      - description: Top safe inset (must be at least apple,notch-height)
+      - description: Bottom safe inset
+      - description: Left safe inset
+      - description: Right safe inset
 
   apple,pmc-interface:
     $ref: /schemas/types.yaml#/definitions/phandle
