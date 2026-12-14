@@ -198,15 +198,40 @@ pub(crate) fn translate_compute(
     })
 }
 
+/// Translates `drm_aurora_render_flags` (`include/uapi/drm/aurora_drm.h`) into the Tier 3
+/// `v27_2_tiling::RENDER_FLAG_*` bitspace expected by `compute_tiling_params` and `RenderParams`.
+pub(crate) fn map_render_flags(
+    uapi_flags: u32,
+    has_vertex_helper: bool,
+) -> Result<u32, EncodeError> {
+    if (uapi_flags & !TIER3_ALLOWED_UAPI_RENDER_FLAGS) != 0 {
+        return Err(EncodeError::InvalidInput);
+    }
+    let mut wire_flags = 0u32;
+    if (uapi_flags & UAPI_RENDER_VERTEX_SCRATCH) != 0 {
+        if !has_vertex_helper {
+            return Err(EncodeError::InvalidInput);
+        }
+        wire_flags |= RENDER_FLAG_VERTEX_SCRATCH;
+    }
+    if (uapi_flags & UAPI_RENDER_PROCESS_EMPTY_TILES) != 0 {
+        wire_flags |= RENDER_FLAG_PROCESS_EMPTY_TILES;
+    }
+    if (uapi_flags & UAPI_RENDER_NO_VERTEX_CLUSTERING) != 0 {
+        wire_flags |= RENDER_FLAG_NO_VERTEX_CLUSTERING;
+    }
+    if (uapi_flags & UAPI_RENDER_DBIAS_IS_INT) != 0 {
+        wire_flags |= RENDER_FLAG_DBIAS_IS_INT;
+    }
+    Ok(wire_flags)
+}
+
 /// Translates a [`V27_2UapiRender`] packet into `(RenderParams, TilingInput)` ready for
 /// [`super::v27_2_tiling::compute_tiling_params`] and [`super::v27_2_render::encode_vertex`]
 /// / [`super::v27_2_render::encode_fragment`].
 pub(crate) fn translate_render(
     u: &V27_2UapiRender,
 ) -> Result<(RenderParams, TilingInput), EncodeError> {
-    if (u.render_flags & !TIER3_ALLOWED_UAPI_RENDER_FLAGS) != 0 {
-        return Err(EncodeError::InvalidInput);
-    }
     if u.width_px == 0
         || u.height_px == 0
         || u.width_px > u32::from(MAX_RENDER_DIM)
@@ -221,24 +246,7 @@ pub(crate) fn translate_render(
     }
     let ppp_ctrl = u32::try_from(u.ppp_ctrl).map_err(|_| EncodeError::InvalidInput)?;
     let sampler_count = validate_samplers(u.sampler_heap, u.sampler_count)?;
-
-    // Map drm_aurora_render_flags -> Tier 3 wire flags.
-    let mut wire_flags = 0u32;
-    if (u.render_flags & UAPI_RENDER_VERTEX_SCRATCH) != 0 {
-        if u.vertex_helper.binary == 0 {
-            return Err(EncodeError::InvalidInput);
-        }
-        wire_flags |= RENDER_FLAG_VERTEX_SCRATCH;
-    }
-    if (u.render_flags & UAPI_RENDER_PROCESS_EMPTY_TILES) != 0 {
-        wire_flags |= RENDER_FLAG_PROCESS_EMPTY_TILES;
-    }
-    if (u.render_flags & UAPI_RENDER_NO_VERTEX_CLUSTERING) != 0 {
-        wire_flags |= RENDER_FLAG_NO_VERTEX_CLUSTERING;
-    }
-    if (u.render_flags & UAPI_RENDER_DBIAS_IS_INT) != 0 {
-        wire_flags |= RENDER_FLAG_DBIAS_IS_INT;
-    }
+    let wire_flags = map_render_flags(u.render_flags, u.vertex_helper.binary != 0)?;
 
     // Per aurora_drm.h: if bits 31:8 of isp_bgobjvals are 0, default to 0x300 | bits 7:0.
     let stencil_clear = if (u.isp_bgobjvals & !0xff) == 0 {
@@ -440,5 +448,47 @@ mod tests {
         assert_eq!(u64::from_le_bytes(stream[0x1c..0x24].try_into().unwrap()), 0xfa40_0008);
         assert_eq!(u32::from_le_bytes(cmd[0x8c8..0x8cc].try_into().unwrap()), 4);
         assert_eq!(u32::from_le_bytes(cmd[0x3fc..0x400].try_into().unwrap()), 0x355);
+    }
+
+    #[test]
+    fn map_render_flags_translates_aurora_uapi_bits_without_aliasing() {
+        assert_eq!(map_render_flags(0, false), Ok(0));
+        assert_eq!(
+            map_render_flags(UAPI_RENDER_PROCESS_EMPTY_TILES, false),
+            Ok(RENDER_FLAG_PROCESS_EMPTY_TILES)
+        );
+        assert_eq!(
+            map_render_flags(UAPI_RENDER_DBIAS_IS_INT, false),
+            Ok(RENDER_FLAG_DBIAS_IS_INT)
+        );
+        assert_eq!(
+            map_render_flags(UAPI_RENDER_NO_VERTEX_CLUSTERING, false),
+            Ok(RENDER_FLAG_NO_VERTEX_CLUSTERING)
+        );
+        // FEW_PRIMITIVES and MESH_OUTPUT are accepted UAPI flags that do not set tiling bits.
+        assert_eq!(map_render_flags(UAPI_RENDER_FEW_PRIMITIVES | UAPI_RENDER_MESH_OUTPUT, false), Ok(0));
+        // VERTEX_SCRATCH requires a vertex helper binary.
+        assert_eq!(map_render_flags(UAPI_RENDER_VERTEX_SCRATCH, false), Err(EncodeError::InvalidInput));
+        assert_eq!(
+            map_render_flags(UAPI_RENDER_VERTEX_SCRATCH, true),
+            Ok(RENDER_FLAG_VERTEX_SCRATCH)
+        );
+        // Combined Mesa render flags translate cleanly and pass compute_tiling_params.
+        let combined = map_render_flags(
+            UAPI_RENDER_PROCESS_EMPTY_TILES
+                | UAPI_RENDER_DBIAS_IS_INT
+                | UAPI_RENDER_NO_VERTEX_CLUSTERING
+                | UAPI_RENDER_FEW_PRIMITIVES,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            combined,
+            RENDER_FLAG_PROCESS_EMPTY_TILES
+                | RENDER_FLAG_DBIAS_IS_INT
+                | RENDER_FLAG_NO_VERTEX_CLUSTERING
+        );
+        // Unknown UAPI bits are rejected.
+        assert_eq!(map_render_flags(1 << 31, false), Err(EncodeError::InvalidInput));
     }
 }

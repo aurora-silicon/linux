@@ -402,6 +402,26 @@ impl SceneScratchLayout {
             meta4: m4,
         }
     }
+
+    /// Validates that fixed backing scratch capacities cover all derived scene regions.
+    pub(crate) const fn check_scratch_bounds(
+        &self,
+        user_buffer_cap: usize,
+        heapmeta_cap: usize,
+        preempt_cap: usize,
+        tpc_cap: usize,
+        tilemap_cap: usize,
+    ) -> Result<(), EncodeError> {
+        if self.user_buffer_bytes > user_buffer_cap
+            || self.tvb_heapmeta_bytes > heapmeta_cap
+            || self.preempt_total_bytes > preempt_cap
+            || self.tpc_bytes > tpc_cap
+            || self.tvb_tilemap_bytes > tilemap_cap
+        {
+            return Err(EncodeError::BufferTooSmall);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -530,5 +550,55 @@ mod tests {
         assert_eq!(refs2.tvb_layermeta, 0x800);
         assert_eq!(refs2.cluster_layermeta, 0x30000);
         assert_eq!(refs2.meta1, 0x30000 + 0x200);
+    }
+
+    #[test]
+    fn multicluster_g13x_g14x_and_scratch_bounds_checks() {
+        let cl_cfg = ClusteringConfig {
+            max_splits: 2,
+            meta1_blocksize: 0x44,
+            meta2_size: 0x100,
+            meta3_size: 0x200,
+            meta4_size: 0x80,
+        };
+        let inp = TilingInput {
+            flags: 0,
+            width: 3840,
+            height: 2160,
+            layers: 4,
+            utile_width: 32,
+            utile_height: 32,
+            ppp_ctrl: 0,
+            vertex_helper_cfg: 0,
+        };
+        // T6000 (2 clusters, G13X) and T6021 (4 clusters, G14X, preempt3 = 0x40).
+        let t_g13x = compute_tiling_params(&inp, 2, GpuFamily::G13).unwrap();
+        let sc_g13x = SceneScratchLayout::compute(&t_g13x, 2, [0x540, 0x280, 0x20], Some(&cl_cfg))
+            .unwrap();
+        assert_eq!(sc_g13x.user_buffer_bytes, 0x10080);
+        assert_eq!(sc_g13x.preempt_total_bytes, 3 * (0x540 + 0x280 + 0x20));
+        assert_eq!(sc_g13x.meta1_off % 0x80, 0);
+        assert_eq!(sc_g13x.meta2_off % 0x80, 0);
+        assert_eq!(sc_g13x.meta3_off % 0x80, 0);
+        assert_eq!(sc_g13x.meta4_off % 0x80, 0);
+        assert!(sc_g13x.cluster_meta_bytes >= sc_g13x.meta4_off + cl_cfg.meta4_size);
+
+        let t_g14x4 = compute_tiling_params(&inp, 4, GpuFamily::G14X).unwrap();
+        let sc_g14x4 =
+            SceneScratchLayout::compute(&t_g14x4, 4, [0x540, 0x280, 0x40], Some(&cl_cfg)).unwrap();
+        assert_eq!(sc_g14x4.preempt_total_bytes, 5 * (0x540 + 0x280 + 0x40));
+        assert_eq!(sc_g14x4.preempt3_off, 5 * (0x540 + 0x280));
+
+        // Single-cluster Tier3RenderState fixed scratch capacities (0x4000, 0x3c000, 0x1c0000, 0x100000, 0x400000).
+        let t_g14 = compute_tiling_params(&inp, 1, GpuFamily::G14).unwrap();
+        let sc_g14 = SceneScratchLayout::compute(&t_g14, 1, [0x540, 0x280, 0x20], None).unwrap();
+        assert!(sc_g14
+            .check_scratch_bounds(0x4000, 0x3c000, 0x1c_0000, 0x10_0000, 0x40_0000)
+            .is_ok());
+        // Tight tilemap capacity fails bounds check instead of overrunning FwPool.
+        assert_eq!(
+            sc_g14.check_scratch_bounds(0x4000, 0x3c000, 0x1c_0000, 0x10_0000, 0x100),
+            Err(EncodeError::BufferTooSmall)
+        );
     }
 }

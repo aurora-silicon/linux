@@ -295,6 +295,63 @@ pub(crate) const fn evaluate_command_timeout(phase: u32) -> TimeoutAction {
     abi::command_timeout_action(phase)
 }
 
+/// Returns true when the Fender power-state register reports the GPU stably powered on
+/// (transition-pending bit `0x10` clear and state nibble `0xf` non-zero).
+pub(crate) const fn fender_gpu_powered(reg: u32) -> bool {
+    (reg & 0x10) == 0 && (reg & 0xf) != 0
+}
+
+/// Returns true when the Fender power-state register reports the GPU stably powered off
+/// (both state nibble `0xf` and transition-pending bit `0x10` clear).
+pub(crate) const fn fender_gpu_powered_off(reg: u32) -> bool {
+    (reg & 0x1f) == 0
+}
+
+/// Pure-`core` validator for `/chosen/aurora-gpu-resources/sgx/adt-perf-states-sram` tables.
+///
+/// Each entry in `raw` is `(freq_hz: u32, sram_mv: u32)` little-endian, laid out per rail
+/// (`tables` tables of `freqs_hz.len()` entries). Populates `out_sram_mv` for rail 0 (or falls
+/// back to `volt_mv.max(min_sram_mv)` when `raw` is empty and `min_sram_mv != 0`).
+pub(crate) fn validate_adt_sram_table(
+    raw: &[u8],
+    freqs_hz: &[u32],
+    volt_mv: &[u32],
+    min_sram_mv: u32,
+    out_sram_mv: &mut [u32],
+) -> Result<bool, &'static str> {
+    let count = freqs_hz.len();
+    if count == 0 || volt_mv.len() != count || out_sram_mv.len() < count {
+        return Err("invalid slice length");
+    }
+    if raw.is_empty() {
+        if min_sram_mv == 0 {
+            return Err("missing min_sram_mv fallback");
+        }
+        for i in 0..count {
+            out_sram_mv[i] = volt_mv[i].max(min_sram_mv);
+        }
+        return Ok(false);
+    }
+    let row = count.checked_mul(8).ok_or("overflow")?;
+    if raw.len() % row != 0 {
+        return Err("sram table length mismatch");
+    }
+    let tables = raw.len() / row;
+    if tables == 0 || tables > 16 {
+        return Err("sram table rail count out of range");
+    }
+    for i in 0..count {
+        let at = i * 8;
+        let freq = u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
+        let sram = u32::from_le_bytes([raw[at + 4], raw[at + 5], raw[at + 6], raw[at + 7]]);
+        if freq != freqs_hz[i] || sram < volt_mv[i] || sram == 0 {
+            return Err("sram table entry invalid");
+        }
+        out_sram_mv[i] = sram;
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,5 +451,55 @@ mod tests {
         let done = flights.poll_render_retirement((16, 2, 1), (16, 3, 2)).unwrap().unwrap();
         assert_eq!(done.ta_pool_slot, 2);
         assert_eq!(done.fs_pool_slot, 3);
+    }
+
+    #[test]
+    fn fender_power_state_masks_respect_pending_transition_bit() {
+        assert!(!fender_gpu_powered(0x00));
+        assert!(fender_gpu_powered_off(0x00));
+        // Pending transition bit 0x10 means neither stably powered on nor stably powered off.
+        assert!(!fender_gpu_powered(0x10));
+        assert!(!fender_gpu_powered_off(0x10));
+        assert!(!fender_gpu_powered(0x1f));
+        assert!(!fender_gpu_powered_off(0x1f));
+        assert!(!fender_gpu_powered(0x11));
+        assert!(!fender_gpu_powered_off(0x11));
+        // Stable active states.
+        assert!(fender_gpu_powered(0x01));
+        assert!(!fender_gpu_powered_off(0x01));
+        assert!(fender_gpu_powered(0x0f));
+        assert!(!fender_gpu_powered_off(0x0f));
+    }
+
+    #[test]
+    fn adt_sram_table_matches_live_j413_9_opp_calibration() {
+        let freqs: [u32; 9] = [
+            0, 444_000_000, 612_000_000, 808_000_000, 968_000_000, 1_110_000_000, 1_236_000_000,
+            1_338_000_000, 1_398_000_000,
+        ];
+        let volts: [u32; 9] = [125, 615, 645, 685, 745, 820, 860, 900, 940];
+        let expected_sram: [u32; 9] = [780, 780, 780, 780, 780, 820, 860, 900, 940];
+        let mut raw = [0u8; 72];
+        for i in 0..9 {
+            raw[i * 8..i * 8 + 4].copy_from_slice(&freqs[i].to_le_bytes());
+            raw[i * 8 + 4..i * 8 + 8].copy_from_slice(&expected_sram[i].to_le_bytes());
+        }
+        let mut out = [0u32; 9];
+        assert_eq!(validate_adt_sram_table(&raw, &freqs, &volts, 780, &mut out), Ok(true));
+        assert_eq!(out, expected_sram);
+
+        // Fallback when raw is empty clamps to min_sram_mv.
+        let mut fallback = [0u32; 9];
+        assert_eq!(validate_adt_sram_table(&[], &freqs, &volts, 780, &mut fallback), Ok(false));
+        assert_eq!(fallback, expected_sram);
+
+        // Corrupt frequency or SRAM below core voltage must be rejected.
+        let mut bad_freq = raw;
+        bad_freq[8..12].copy_from_slice(&445_000_000u32.to_le_bytes());
+        assert!(validate_adt_sram_table(&bad_freq, &freqs, &volts, 780, &mut out).is_err());
+
+        let mut bad_volt = raw;
+        bad_volt[44..48].copy_from_slice(&819u32.to_le_bytes());
+        assert!(validate_adt_sram_table(&bad_volt, &freqs, &volts, 780, &mut out).is_err());
     }
 }
