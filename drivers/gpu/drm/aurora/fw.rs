@@ -2417,6 +2417,17 @@ extern "C" fn classic_recovery_work_cb(ctx: *mut c_void) {
     fw.run_classic_recovery();
 }
 
+extern "C" fn tier3_event_work_cb(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is `&Firmware` and `shutdown()` disables this work before `Firmware` drops.
+    let fw = unsafe { &*(ctx.cast::<Firmware>()) };
+    if let Some(rt) = fw.tier3.lock().clone() {
+        rt.service_events();
+    }
+}
+
 /// Classic: reclaims drained quarantined compute/render pipes and drops their pinned VMs once
 /// firmware finishes their last job (`Firmware::sweep_quarantine_soon`).
 extern "C" fn classic_reclaim_work_cb(ctx: *mut c_void) {
@@ -3653,6 +3664,7 @@ pub(crate) struct Firmware {
     sleep_state: Mutex<SleepState>,
     #[pin]
     tier3: Mutex<Option<Arc<crate::v27_2_rt::Tier3Runtime>>>,
+    tier3_event_work: AtomicU64,
     /// Classic: the progress watchdog (`check_progress`), armed while work is in flight.
     progress_watchdog: AtomicU64,
     /// Sends the DRM wedged uevent after a fail-stop, in task context (`report_wedged_work_cb`).
@@ -3969,6 +3981,7 @@ impl Firmware {
                     stopped: false,
                 }),
                 tier3 <- new_mutex!(None),
+                tier3_event_work: AtomicU64::new(0),
                 kick_in_flight: AtomicU32::new(0),
                 classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
@@ -4134,6 +4147,15 @@ impl Firmware {
         fw.feed_qos.store(fq as usize as u64, Ordering::Release);
 
         if spec.is_tier3() {
+            let tw = shim::work_alloc(
+                tier3_event_work_cb,
+                Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
+            );
+            if tw.is_null() {
+                return Err(ENOMEM);
+            }
+            fw.tier3_event_work
+                .store(tw as usize as u64, Ordering::Release);
             fw.boot_tier3(topo, asc, sgx)?;
         } else if spec.is_classic() {
             let cw = shim::work_alloc(
@@ -4649,12 +4671,12 @@ impl Firmware {
 
     pub(crate) fn submit_tier3_render(
         &self,
-        vm_asid: u32,
+        vm: &Arc<crate::vm::Vm>,
         usc_exec_base: u64,
         decoded: &crate::ring::DecodedCmd,
     ) -> Result {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
-        rt.submit_render_sync(vm_asid, usc_exec_base, decoded, &self.crashed)
+        rt.submit_render_sync(vm, usc_exec_base, decoded, &self.crashed)
     }
 
     fn boot_classic(&self, topo: &Topology, opp: &OppTable, asc: &IoRegion) -> Result {
@@ -5336,6 +5358,8 @@ impl Firmware {
             return false;
         }
         if self.spec.is_tier3() {
+            let w = self.tier3_event_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
+            let _ = shim::work_queue(w);
             return true;
         }
         if (msg >> 48) == regs::RTKIT_MSG_INITDATA_ACK {
@@ -11698,6 +11722,9 @@ impl Firmware {
             self.event_pass_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx,
         );
         shim::work_flush(self.feed_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx);
+        shim::work_flush(
+            self.tier3_event_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx,
+        );
         let clpc = self.clpc_ctx.load(Ordering::Acquire) as usize as *mut shim::ClpcCtx;
         shim::clpc_release_now(clpc);
     }
@@ -11847,7 +11874,7 @@ impl Firmware {
             // SAFETY: `pri` is live and warm-restarted.
             to_result(unsafe { bindings::apple_rtkit_boot(pri) })?;
             if let Some(rt) = self.tier3.lock().clone() {
-                rt.sleep_complete(&self.crashed);
+                rt.sleep_complete(true, &self.crashed);
             }
             return Ok(());
         }
@@ -11965,6 +11992,11 @@ impl Firmware {
 
         match sleep_after_commit(stopped, real_wake) {
             SleepOutcome::Running => {
+                if self.spec.is_tier3() {
+                    if let Some(rt) = self.tier3.lock().clone() {
+                        rt.sleep_complete(false, &self.crashed);
+                    }
+                }
                 self.sleeping.store(false, Ordering::Release);
             }
             SleepOutcome::HoldStopped => {
@@ -12049,6 +12081,8 @@ impl Firmware {
             self.event_pass_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
         self.feed.begin_shutdown();
         let feed_work = self.feed_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
+        let tier3_work =
+            self.tier3_event_work.swap(0, Ordering::AcqRel) as usize as *mut shim::WorkCtx;
         let feed_qos = self.feed_qos.swap(0, Ordering::AcqRel) as usize as *mut shim::FeedQosCtx;
         shim::feed_qos_begin_stop(feed_qos);
         /* A recovery or SKSM event work item still running finishes now, before anything below
@@ -12059,6 +12093,7 @@ impl Firmware {
         shim::work_disable(event_work);
         shim::work_disable(pass_work);
         shim::work_disable(feed_work);
+        shim::work_disable(tier3_work);
         shim::feed_qos_destroy(feed_qos);
         self.feed_applied.store(false, Ordering::Relaxed);
         /* A queue dropped later may arm the shrink again; it then finds `shutdown_done` set.
@@ -12317,6 +12352,7 @@ impl Firmware {
         shim::work_destroy(event_work);
         shim::work_destroy(pass_work);
         shim::work_destroy(feed_work);
+        shim::work_destroy(tier3_work);
         shim::work_destroy(ww);
     }
 }

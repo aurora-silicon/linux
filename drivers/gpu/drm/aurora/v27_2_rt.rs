@@ -17,18 +17,19 @@ use kernel::prelude::*;
 use kernel::sync::{new_mutex, Arc, Mutex};
 use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 
-use crate::abi::{put_u32, put_u64};
+use crate::abi::{put_u16, put_u32, put_u64};
 use crate::chip::{ChipSpec, Topology, PAGE_SIZE};
 use crate::fw::{FwObj, FwPool};
 use crate::regs;
 use crate::ring::DecodedCmd;
 use crate::shim::{self, IoRegion};
 use crate::uat::{Uat, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW};
+use crate::vm::Vm;
 use crate::v27_2_abi::{self, ComputeCommand, Layout, QueueError};
 use crate::v27_2_buffer::{
     self, PbSlotAllocator, SceneScratchLayout, SlotToken, PB_AUX_FB_BYTES, PB_BLOCK_CTL_BYTES,
     PB_BLOCK_LIST_BYTES, PB_BLOCK_SIZE, PB_COUNTER_BYTES, PB_KERNEL_BUF_BYTES, PB_PAGE_LIST_BYTES,
-    PB_PAGE_SIZE, PB_STATS_BYTES,
+    PB_STATS_BYTES,
 };
 use crate::v27_2_dt::V27_2DtConfig;
 use crate::v27_2_hw::{self, HwConfigV27_2, TTB1_BASE_39BIT};
@@ -57,6 +58,10 @@ pub(crate) const TIER3_BUFMGR_CTL_LOW_VA: u64 = 0x20_0000_0000;
 pub(crate) const TIER3_BUFMGR_CTL_HIGH_VA: u64 = 0xffff_ffae_ffff_0000;
 /// Context-0 lower VA for the boot compute job's preemption + CDM buffer.
 pub(crate) const TIER3_BOOT_CLIENT_LOW_VA: u64 = 0x20_0010_0000;
+/// Per-VM lower TTB0 VA base for Tier 3 parameter-buffer (TVB) 128 KiB blocks.
+/// Sits in L1[7] above `spec.vm_end` (`0x6f_ffff_8000`) and fits 32-bit `va >> 15`
+/// (`0x00e0_0000..`) required by `v27_2_buffer::encode_block_descriptor`.
+pub(crate) const TIER3_TVB_LOWER_BASE: u64 = 0x70_0000_0000;
 /// Fixed queue capacity written at `positions + 0x50`.
 const QUEUE_CAPACITY: u32 = 0x500;
 /// Event slots assigned to the Tier 3 compute / TA / 3D DM queues.
@@ -224,8 +229,9 @@ impl Tier3CompPool {
         let tracking = pool.alloc_raw_wc(POOL_TRACKING_BYTES, PTE_FW_SHARED_RW, true)?;
         let cursors = pool.alloc_raw_wc(POOL_CURSORS_BYTES, PTE_FW_SHARED_RW, true)?;
         let stamps = pool.alloc_raw_wc(POOL_STAMPS_BYTES, PTE_FW_SHARED_RW, true)?;
-        let preempt_sz = ((preempt1 as usize) + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let preempt_buf = pool.alloc_raw_wc(preempt_sz.max(PAGE_SIZE), PTE_GPU_SHARED_RW, true)?;
+        let preempt_sz = ((preempt1 as usize) + 0x4000 + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let preempt_buf =
+            pool.alloc_raw_wc(preempt_sz.max(PAGE_SIZE), PTE_GPU_FW_SHARED_RW, true)?;
 
         let trk = slice_mut(&tracking);
         for slot in 0..v27_2_abi::POOL_SLOTS {
@@ -282,9 +288,17 @@ struct Tier3RenderState {
     pb_initialized: bool,
     allocated_blocks: u32,
     published_blocks: u32,
+    counter_seq: u32,
+    last_vm_uid: u64,
+    mapped_vms: KVec<(u64, u32)>,
+    active_render_vm: Option<Arc<Vm>>,
 }
 
 impl Tier3RenderState {
+    fn tvb_block_va(blk_idx: u32) -> u64 {
+        TIER3_TVB_LOWER_BASE + (blk_idx as u64) * (PB_BLOCK_SIZE as u64)
+    }
+
     fn new(pool: &Arc<FwPool>, layout: &Layout) -> Result<Self> {
         let cmd_pte = if layout.commands_read_by_gpu() {
             PTE_GPU_FW_SHARED_RW
@@ -302,12 +316,11 @@ impl Tier3RenderState {
 
         let mut tvb_blocks = KVec::new();
         for blk_idx in 0..INITIAL_TVB_BLOCKS {
-            let blk = pool.alloc_raw_wc(PB_BLOCK_SIZE + PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
-            let aligned_va = (blk.gpu_va + (PB_PAGE_SIZE as u64 - 1)) & !((PB_PAGE_SIZE as u64) - 1);
+            let blk = pool.alloc_raw_wc(PB_BLOCK_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
             v27_2_buffer::encode_block_descriptor(
                 slice_mut(&block_list),
                 blk_idx as usize,
-                aligned_va,
+                Self::tvb_block_va(blk_idx),
             )
             .map_err(|_| EINVAL)?;
             tvb_blocks.push(blk, GFP_KERNEL)?;
@@ -375,7 +388,33 @@ impl Tier3RenderState {
             pb_initialized: false,
             allocated_blocks: INITIAL_TVB_BLOCKS,
             published_blocks: INITIAL_TVB_BLOCKS,
+            counter_seq: 0,
+            last_vm_uid: 0,
+            mapped_vms: KVec::new(),
+            active_render_vm: None,
         })
+    }
+
+    fn ensure_tvb_mapped(&mut self, vm: &Arc<Vm>) -> Result {
+        let uid = vm.uid();
+        let start_idx = self
+            .mapped_vms
+            .iter()
+            .find(|(u, _)| *u == uid)
+            .map_or(0, |(_, cnt)| *cnt);
+        for blk_idx in start_idx..self.allocated_blocks {
+            let blk = self.tvb_blocks.get(blk_idx as usize).ok_or(EINVAL)?;
+            vm.map_internal_fw_pages(Self::tvb_block_va(blk_idx), &blk.pages)?;
+        }
+        if let Some((_, cnt)) = self.mapped_vms.iter_mut().find(|(u, _)| *u == uid) {
+            *cnt = self.allocated_blocks;
+        } else {
+            if self.mapped_vms.len() >= 128 {
+                let _ = self.mapped_vms.remove(0);
+            }
+            self.mapped_vms.push((uid, self.allocated_blocks), GFP_KERNEL)?;
+        }
+        Ok(())
     }
 
     fn grow_blocks(&mut self, pool: &Arc<FwPool>, add: u32) -> bool {
@@ -383,17 +422,21 @@ impl Tier3RenderState {
         if target > MAX_TVB_BLOCKS {
             return false;
         }
-        for blk_idx in self.allocated_blocks..target {
-            let Ok(blk) =
-                pool.alloc_raw_wc(PB_BLOCK_SIZE + PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)
-            else {
+        let prev = self.allocated_blocks;
+        for blk_idx in prev..target {
+            let Ok(blk) = pool.alloc_raw_wc(PB_BLOCK_SIZE, PTE_GPU_FW_SHARED_RW, true) else {
                 return false;
             };
-            let aligned_va = (blk.gpu_va + (PB_PAGE_SIZE as u64 - 1)) & !((PB_PAGE_SIZE as u64) - 1);
+            let lower_va = Self::tvb_block_va(blk_idx);
+            if let Some(ref vm) = self.active_render_vm {
+                if vm.map_internal_fw_pages(lower_va, &blk.pages).is_err() {
+                    return false;
+                }
+            }
             if v27_2_buffer::encode_block_descriptor(
                 slice_mut(&self.block_list),
                 blk_idx as usize,
-                aligned_va,
+                lower_va,
             )
             .is_err()
             {
@@ -404,6 +447,13 @@ impl Tier3RenderState {
             }
         }
         self.allocated_blocks = target;
+        self.published_blocks = target;
+        if let Some(ref vm) = self.active_render_vm {
+            let uid = vm.uid();
+            if let Some((_, cnt)) = self.mapped_vms.iter_mut().find(|(u, _)| *u == uid) {
+                *cnt = target;
+            }
+        }
         let _ = v27_2_buffer::encode_block_control(slice_mut(&self.block_ctl), self.allocated_blocks);
         shim::dsb_sy();
         true
@@ -430,6 +480,8 @@ pub(crate) struct Tier3Runtime {
     topo: Topology,
     pool: Arc<FwPool>,
     uat: Arc<Uat>,
+    sgx_base: *mut u8,
+    sgx_size: u64,
     rtk: *mut bindings::apple_rtkit,
     channels: KVec<FwObj>,
     _hardware: FwObj,
@@ -459,6 +511,8 @@ pub(crate) struct Tier3Runtime {
     pub(crate) healthy: AtomicBool,
     #[pin]
     submit: Mutex<Tier3SubmitInner>,
+    #[pin]
+    render_lock: Mutex<()>,
     #[pin]
     devctl_lock: Mutex<()>,
 }
@@ -526,6 +580,7 @@ impl Tier3Runtime {
     fn wait_cond<F: Fn() -> bool>(&self, timeout_ms: u64, crashed: &AtomicI32, cond: F) -> Result {
         let start = Instant::<Monotonic>::now();
         while !cond() {
+            self.drain_telemetry_rings();
             if crashed.load(Ordering::Acquire) != 0 {
                 return Err(EIO);
             }
@@ -535,6 +590,54 @@ impl Tier3Runtime {
             fsleep(Delta::from_millis(1));
         }
         Ok(())
+    }
+
+    fn retire_tracking_pair(
+        &self,
+        tracking_cpu: *mut u8,
+        cursor_cpu: *mut u8,
+        crashed: &AtomicI32,
+    ) -> bool {
+        let start = Instant::<Monotonic>::now();
+        let mut seq = 0u32;
+        while start.elapsed() < Delta::from_millis(200) {
+            if crashed.load(Ordering::Acquire) != 0 {
+                return false;
+            }
+            shim::dsb_ld();
+            seq = rd32_vol(tracking_cpu, 0x0c);
+            if seq != 0 {
+                break;
+            }
+            self.drain_telemetry_rings();
+            fsleep(Delta::from_micros(200));
+        }
+        if seq == 0 {
+            return false;
+        }
+        wr32_vol(cursor_cpu, 0x00, seq);
+        shim::dsb_sy();
+        let ack_start = Instant::<Monotonic>::now();
+        while ack_start.elapsed() < Delta::from_millis(50) {
+            shim::dsb_ld();
+            if rd32_vol(tracking_cpu, 0x94) == 0 {
+                return true;
+            }
+            fsleep(Delta::from_micros(200));
+        }
+        rd32_vol(tracking_cpu, 0x94) == 0
+    }
+
+    fn gpu_powered(&self) -> bool {
+        let off = self.layout.fender_state;
+        if self.sgx_base.is_null() || self.sgx_size < (off + 4) as u64 {
+            return false;
+        }
+        // SAFETY: `off + 4 <= sgx_size` checked above.
+        let v = u32::from_le(unsafe {
+            core::ptr::read_volatile(self.sgx_base.add(off).cast::<u32>())
+        });
+        (v & 0xf) != 0
     }
 
     fn send_doorbell(&self, msg: u64) -> Result {
@@ -831,6 +934,8 @@ impl Tier3Runtime {
                 topo: *topo,
                 pool,
                 uat,
+                sgx_base: sgx.base,
+                sgx_size: sgx.size,
                 rtk,
                 channels,
                 _hardware: hardware,
@@ -866,6 +971,7 @@ impl Tier3Runtime {
                     render,
                     comp_slot_stamp: [0; v27_2_abi::POOL_SLOTS],
                 }),
+                render_lock <- new_mutex!(()),
                 devctl_lock <- new_mutex!(()),
             }),
             GFP_KERNEL,
@@ -903,11 +1009,17 @@ impl Tier3Runtime {
         rt.set_idle_policy(false, crashed)?;
         rt.wait_cond(500, crashed, || rt.commands_installed())?;
 
-        let boot_stamp = rt.submit_boot_job()?;
+        let (boot_slot, boot_stamp, boot_trk_cpu, boot_cur_cpu) = rt.submit_boot_job()?;
         rt.wait_cond(3000, crashed, || {
             let s = rt.submit.lock();
             s.compute_queue.read_user_stamp() >= boot_stamp
         })?;
+        let boot_acked = rt.retire_tracking_pair(boot_trk_cpu, boot_cur_cpu, crashed);
+        {
+            let mut s = rt.submit.lock();
+            s.comp_slot_stamp[boot_slot] = 0;
+            s.comp_pool.state.retire(boot_slot, !boot_acked);
+        }
         rt.drain_telemetry_rings();
 
         if rt.has_pwr_controller && rt.set_idle_policy(true, crashed).is_ok() {
@@ -933,12 +1045,16 @@ impl Tier3Runtime {
         Ok(rt)
     }
 
-    fn submit_boot_job(&self) -> Result<u32> {
+    fn submit_boot_job(&self) -> Result<(usize, u32, *mut u8, *mut u8)> {
         let mut s = self.submit.lock();
         let off = s.comp_pool.state.allocate().ok_or(EBUSY)?;
         let slot = off.slot;
         let stamp_val = s.compute_queue.next_stamp();
         let cdm = TIER3_BOOT_CLIENT_LOW_VA + s.comp_pool.preempt1 + 0x2000;
+        // SAFETY: `off.tracking` and `off.cursor` lie within `tracking` / `cursors` allocations.
+        let trk_cpu = unsafe { s.comp_pool.tracking.cpu.add(off.tracking) };
+        // SAFETY: as above.
+        let cur_cpu = unsafe { s.comp_pool.cursors.cpu.add(off.cursor) };
 
         let cmd_va = s.comp_pool.commands.gpu_va + off.command as u64;
         let stream_va = s.comp_pool.streams.gpu_va + off.stream as u64;
@@ -1002,7 +1118,7 @@ impl Tier3Runtime {
         )?;
         s.compute_queue.announced = true;
         self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2)?;
-        Ok(stamp_val)
+        Ok((slot, stamp_val, trk_cpu, cur_cpu))
     }
 
     /// Submit one decoded UAPI compute command on Tier 3 firmware 27.2.
@@ -1017,27 +1133,17 @@ impl Tier3Runtime {
             return Err(ENODEV);
         }
         let c = &decoded.compute;
-        let user_ts = if decoded.has_timestamps {
-            [
-                decoded.timestamps.compute_start_va,
-                decoded.timestamps.compute_end_va,
-            ]
-        } else {
-            [0; 2]
-        };
-        let (slot, stamp_val) = {
+        /* User timestamps live in TTB0; keep zero until TTB1 timestamp mapping is wired. */
+        let user_ts = [0u64; 2];
+        let (slot, stamp_val, trk_cpu, cur_cpu) = {
             let mut s = self.submit.lock();
-            let done = s.compute_queue.read_user_stamp();
-            for i in 0..v27_2_abi::POOL_SLOTS {
-                let target = s.comp_slot_stamp[i];
-                if target != 0 && done.wrapping_sub(target) < 0x8000_0000 {
-                    s.comp_slot_stamp[i] = 0;
-                    s.comp_pool.state.retire(i, false);
-                }
-            }
             let off = s.comp_pool.state.allocate().ok_or(EBUSY)?;
             let slot = off.slot;
             let stamp_val = s.compute_queue.next_stamp();
+            // SAFETY: `off.tracking` and `off.cursor` lie within `tracking` / `cursors` allocations.
+            let trk_cpu = unsafe { s.comp_pool.tracking.cpu.add(off.tracking) };
+            // SAFETY: as above.
+            let cur_cpu = unsafe { s.comp_pool.cursors.cpu.add(off.cursor) };
 
             let cmd_va = s.comp_pool.commands.gpu_va + off.command as u64;
             let stream_va = s.comp_pool.streams.gpu_va + off.stream as u64;
@@ -1103,7 +1209,7 @@ impl Tier3Runtime {
             )?;
             s.compute_queue.announced = true;
             self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2)?;
-            (slot, stamp_val)
+            (slot, stamp_val, trk_cpu, cur_cpu)
         };
 
         let res = self.wait_cond(5000, crashed, || {
@@ -1111,10 +1217,11 @@ impl Tier3Runtime {
             let s = self.submit.lock();
             s.compute_queue.read_user_stamp().wrapping_sub(stamp_val) < 0x8000_0000
         });
+        let acked = res.is_ok() && self.retire_tracking_pair(trk_cpu, cur_cpu, crashed);
         let mut s = self.submit.lock();
         if s.comp_slot_stamp[slot] == stamp_val {
             s.comp_slot_stamp[slot] = 0;
-            s.comp_pool.state.retire(slot, res.is_err());
+            s.comp_pool.state.retire(slot, !acked);
         }
         res
     }
@@ -1122,7 +1229,7 @@ impl Tier3Runtime {
     /// Submit one decoded UAPI render command (TA + 3D pair) on Tier 3 firmware 27.2.
     pub(crate) fn submit_render_sync(
         &self,
-        vm_asid: u32,
+        vm: &Arc<Vm>,
         usc_exec_base: u64,
         decoded: &DecodedCmd,
         crashed: &AtomicI32,
@@ -1130,6 +1237,8 @@ impl Tier3Runtime {
         if !self.healthy.load(Ordering::Acquire) {
             return Err(ENODEV);
         }
+        let _render_guard = self.render_lock.lock();
+        let vm_asid = vm.asid();
         let r = &decoded.render;
         let family = gpu_family_for_chip(self.soc);
         /* Single-cluster render encoding stays consistent with TILECTL_DISABLE_CLUSTERING. */
@@ -1151,28 +1260,24 @@ impl Tier3Runtime {
         let t_out =
             v27_2_tiling::compute_tiling_params(&t_in, eff_clusters, family).map_err(|_| EINVAL)?;
 
-        let vtx_ts = if decoded.has_timestamps {
-            [decoded.timestamps.ta_start_va, decoded.timestamps.ta_end_va]
-        } else {
-            [0; 2]
-        };
-        let frag_ts = if decoded.has_timestamps {
-            [
-                decoded.timestamps.frag_start_va,
-                decoded.timestamps.frag_end_va,
-            ]
-        } else {
-            [0; 2]
-        };
+        /* User timestamps live in TTB0; keep zero until TTB1 timestamp mapping is wired. */
+        let vtx_ts = [0u64; 2];
+        let frag_ts = [0u64; 2];
 
-        let fs_stamp = {
+        let (fs_stamp, tok, ta_trk_cpu, ta_cur_cpu, fs_trk_cpu, fs_cur_cpu) = {
             let mut s = self.submit.lock();
             let bidx = s.render.next_buf;
             s.render.next_buf ^= 1;
 
+            s.render.active_render_vm = Some(vm.clone());
+            if let Err(e) = s.render.ensure_tvb_mapped(vm) {
+                s.render.active_render_vm = None;
+                return Err(e);
+            }
             if (t_out.min_tvb_blocks as u32) > s.render.allocated_blocks {
                 let extra = (t_out.min_tvb_blocks as u32) - s.render.allocated_blocks;
                 if !s.render.grow_blocks(&self.pool, extra) {
+                    s.render.active_render_vm = None;
                     return Err(ENOMEM);
                 }
             }
@@ -1187,6 +1292,10 @@ impl Tier3Runtime {
             let fs_stream_va = s.render.fs_stream[bidx].gpu_va;
             let fs_trk_va = s.render.fs_tracking[bidx].gpu_va;
             let fs_ts_va = s.render.fs_timestamps[bidx].gpu_va;
+            let ta_trk_cpu = s.render.ta_tracking[bidx].cpu;
+            let ta_cur_cpu = s.render.ta_cursor[bidx].cpu;
+            let fs_trk_cpu = s.render.fs_tracking[bidx].cpu;
+            let fs_cur_cpu = s.render.fs_cursor[bidx].cpu;
             let scene27_va = s.render.scene_buf[bidx].gpu_va;
             let info_va = s.render.pb_info_buf[bidx].gpu_va;
             let control_word_va = if !self.layout.render.scene_control_words.is_empty() {
@@ -1208,13 +1317,20 @@ impl Tier3Runtime {
             slice_mut(&s.render.control_word_buf[bidx]).fill(0);
 
             let prev_tok = s.render.pb_token;
-            let (tok, rebind) = s.render.pb_slots.acquire(prev_tok).ok_or(EBUSY)?;
+            let Some((tok, rebind_slot)) = s.render.pb_slots.acquire(prev_tok) else {
+                s.render.active_render_vm = None;
+                return Err(EBUSY);
+            };
+            let vm_changed = s.render.last_vm_uid != vm.uid();
+            s.render.last_vm_uid = vm.uid();
             s.render.pb_token = Some(tok);
             let pb_op = v27_2_buffer::plan_buffer_op(
-                s.render.pb_initialized && !rebind,
+                s.render.pb_initialized && !rebind_slot && !vm_changed,
                 s.render.published_blocks,
                 s.render.allocated_blocks,
             );
+            s.render.counter_seq = s.render.counter_seq.wrapping_add(1);
+            wr32_vol(s.render.counter.cpu, 0, s.render.counter_seq);
             let pb_params = v27_2_buffer::build_pb_info_params(
                 tok.slot,
                 s.render.page_list.gpu_va,
@@ -1229,9 +1345,9 @@ impl Tier3Runtime {
             )
             .map_err(|_| EINVAL)?;
 
-            let p1 = s.comp_pool.preempt1 as usize;
             let scratch_layout =
-                SceneScratchLayout::compute(&t_out, 1, [p1, p1, p1], None).map_err(|_| EINVAL)?;
+                SceneScratchLayout::compute(&t_out, 1, [0x540, 0x280, 0x20], None)
+                    .map_err(|_| EINVAL)?;
             let scratch_base = s.render.scene_scratch.gpu_va;
             let heapmeta_va = scratch_base + 0x4000;
             let preempt_va = scratch_base + 0x40000;
@@ -1367,12 +1483,22 @@ impl Tier3Runtime {
 
             let mut att = Attachments::default();
             let natt = decoded.attachments.count.min(16);
+            let mut att_idx = 0usize;
             for i in 0..natt {
-                let (ptr, sz) = decoded.attachments.ranges[i];
-                put_u64(&mut att.bytes, i * 16, ptr);
-                put_u64(&mut att.bytes, i * 16 + 8, sz);
+                let (raw_start, raw_end) = decoded.attachments.ranges[i];
+                if raw_end > raw_start {
+                    let start = raw_start & !127;
+                    let end = raw_end.checked_add(127).ok_or(EINVAL)? & !127;
+                    let lines = u32::try_from((end - start) >> 7).map_err(|_| EINVAL)?;
+                    let base = att_idx * 16;
+                    put_u64(&mut att.bytes, base, start);
+                    put_u32(&mut att.bytes, base + 8, lines);
+                    put_u16(&mut att.bytes, base + 12, 0x0018);
+                    put_u16(&mut att.bytes, base + 14, 0x0001);
+                    att_idx += 1;
+                }
             }
-            att.count = natt as u8;
+            att.count = att_idx as u8;
 
             if let Some(op) = pb_op {
                 v27_2_render::encode_buffer_op(
@@ -1399,6 +1525,13 @@ impl Tier3Runtime {
                 fs_qinfo.slot,
                 vtx_ts,
                 &att,
+            )
+            .map_err(|_| EINVAL)?;
+            v27_2_render::encode_own_barrier(
+                &mut slice_mut(&s.render.fs_cmd[bidx])[v27_2_render::OWN_BARRIER_AT..],
+                &ta_qinfo,
+                ta_stamp,
+                fs_stamp,
             )
             .map_err(|_| EINVAL)?;
             v27_2_render::encode_fragment(
@@ -1433,6 +1566,9 @@ impl Tier3Runtime {
             s.ta_queue.announced = true;
 
             let fs_first = !s.fs_queue.announced;
+            let _ = s
+                .fs_queue
+                .push_command(fs_cmd_va + v27_2_render::OWN_BARRIER_AT as u64)?;
             let fs_head = s.fs_queue.push_command(fs_cmd_va)?;
             self.publish_tx_submission(
                 FS_SUBMISSION_RING,
@@ -1446,15 +1582,24 @@ impl Tier3Runtime {
 
             self.send_doorbell(TA_DOORBELL)?;
             self.send_doorbell(FS_DOORBELL)?;
-            s.render.pb_slots.release(tok);
-            fs_stamp
+            (fs_stamp, tok, ta_trk_cpu, ta_cur_cpu, fs_trk_cpu, fs_cur_cpu)
         };
 
-        self.wait_cond(5000, crashed, || {
+        let res = self.wait_cond(5000, crashed, || {
             self.service_events();
             let s = self.submit.lock();
             s.fs_queue.read_user_stamp().wrapping_sub(fs_stamp) < 0x8000_0000
-        })
+        });
+        if res.is_ok() {
+            let _ = self.retire_tracking_pair(ta_trk_cpu, ta_cur_cpu, crashed);
+            let _ = self.retire_tracking_pair(fs_trk_cpu, fs_cur_cpu, crashed);
+        }
+        {
+            let mut s = self.submit.lock();
+            s.render.active_render_vm = None;
+            s.render.pb_slots.release(tok);
+        }
+        res
     }
 
     /// Service incoming RX event records (Stamp, TVB Grow, Fault, Timeout) and
@@ -1547,22 +1692,43 @@ impl Tier3Runtime {
         consume(V27_2_CHAN_TRACE, 0, V27_2_TRACE_RECORDS);
     }
 
-    pub(crate) fn sleep_prepare(&self, _deep: bool, crashed: &AtomicI32) -> Result {
+    pub(crate) fn sleep_prepare(&self, deep: bool, crashed: &AtomicI32) -> Result {
+        let _r = self.render_lock.lock();
         let _s = self.submit.lock();
+        if !deep {
+            /* s2idle keeps firmware live with idle_off/auto_pm untouched. */
+            return Ok(());
+        }
+        if !self.has_pwr_controller {
+            return Err(EBUSY);
+        }
+        if !self.idle_off_allowed.load(Ordering::Acquire) {
+            self.set_idle_policy(true, crashed)?;
+            self.idle_off_allowed.store(true, Ordering::Release);
+        }
+        let start = Instant::<Monotonic>::now();
+        while self.gpu_powered() {
+            self.drain_telemetry_rings();
+            if start.elapsed() >= Delta::from_millis(500) {
+                break;
+            }
+            fsleep(Delta::from_millis(1));
+        }
         if self.auto_pm_enabled.swap(false, Ordering::AcqRel) {
             let _ = shim::set_auto_pm(self.raw_dev, false);
-        }
-        if self.idle_off_allowed.load(Ordering::Acquire) {
-            let _ = self.set_idle_policy(false, crashed);
         }
         Ok(())
     }
 
-    pub(crate) fn sleep_complete(&self, crashed: &AtomicI32) {
-        if self.idle_off_allowed.load(Ordering::Acquire)
+    pub(crate) fn sleep_complete(&self, restarted: bool, crashed: &AtomicI32) {
+        if restarted {
+            let _ = self.set_idle_policy(false, crashed);
+        }
+        if self.has_pwr_controller
             && self.set_idle_policy(true, crashed).is_ok()
             && shim::set_auto_pm(self.raw_dev, true).is_ok()
         {
+            self.idle_off_allowed.store(true, Ordering::Release);
             self.auto_pm_enabled.store(true, Ordering::Release);
         }
     }

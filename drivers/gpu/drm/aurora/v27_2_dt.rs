@@ -108,7 +108,17 @@ fn read_u32_opt(dev: *mut bindings::device, prop: &CStr) -> Option<u32> {
 }
 
 fn read_u32_req(dev: *mut bindings::device, prop: &CStr) -> Result<u32> {
-    read_u32_opt(dev, prop).ok_or(EINVAL)
+    match read_u32_opt(dev, prop) {
+        Some(v) => Ok(v),
+        None => {
+            if !dev.is_null() {
+                // SAFETY: `dev` is live during probe.
+                let d: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(dev) };
+                dev_err!(d, "Tier 3 DT missing required property {:?}\n", prop);
+            }
+            Err(EINVAL)
+        }
+    }
 }
 
 fn read_f32_opt(dev: *mut bindings::device, prop: &CStr) -> Option<SoftF32> {

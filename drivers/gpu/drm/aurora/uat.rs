@@ -1259,6 +1259,18 @@ impl Uat {
             }
         }
 
+        if spec.is_tier3() && mem_shared_l2.is_none() {
+            if !dev.is_null() {
+                // SAFETY: `dev` is live during probe.
+                let d: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(dev) };
+                dev_err!(
+                    d,
+                    "Tier 3 UAT requires DT reserved memory-region \"shared-l2\"\n"
+                );
+            }
+            return Err(ENODEV);
+        }
+
         if let Some(ref sl2) = mem_shared_l2 {
             if kpt.l1_count > 2 {
                 shim::zero_region(sl2.cpu, PAGE_SIZE, sl2.is_wb);

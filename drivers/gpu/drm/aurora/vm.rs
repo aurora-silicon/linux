@@ -1445,6 +1445,12 @@ impl Vm {
         self.target_window.lock().largest_free()
     }
 
+    /// Unique monotonic identifier of this VM (never wraps).
+    #[inline]
+    pub(crate) fn uid(&self) -> u64 {
+        self.uid
+    }
+
     /// The ASID this VM's work runs under: stable while a queue is attached (`attach_queue`).
     #[inline]
     pub(crate) fn asid(&self) -> u32 {

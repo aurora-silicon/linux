@@ -8965,7 +8965,7 @@ impl Queue {
                     self.fw.submit_tier3_compute(asid, usc_base, cmd)
                 }
                 x if x == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER => {
-                    self.fw.submit_tier3_render(asid, usc_base, cmd)
+                    self.fw.submit_tier3_render(&self.vm, usc_base, cmd)
                 }
                 _ => Ok(()),
             };

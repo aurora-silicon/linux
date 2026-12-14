@@ -1507,6 +1507,8 @@ fn populate_controller_g14g(
         (0x29f8, avg_pwr_a.to_bits()),
         (0x2a00, avg_pwr_ki_dt.to_bits()),
         (0x2a0c, SoftF32::SIXTY_FIVE_K.to_bits()),
+        (0x222c, max_ps_scaled),
+        (0x2880, max_ps_scaled),
         (0x2a10, pwr.avg_power_kp.to_bits()),
         (0x2a1c, pwr.avg_power_min_duty_cycle),
         (0x2a20, max_ps_scaled),
@@ -1665,6 +1667,7 @@ pub(crate) fn populate_v27_2_globals(board: &V27_2BoardInput<'_>, data: &mut [u8
             put_u32(data, off, val);
         }
         data[0xec..0x128].fill(0xff);
+        let _ = put_shared2(data, GLOBALS_SHARED2_OFF, soc, pwr.perf_states)?;
     } else {
         for (off, val) in [
             (0x84usize, pwr.max_power_mw),
