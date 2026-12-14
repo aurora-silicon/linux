@@ -2188,7 +2188,10 @@ u64 apple_sleep_resume_count(void)
 {
 	struct apple_sleep *s = apple_sleep;
 
-	return s ? READ_ONCE(s->mbox->resumes) : 0;
+	if (!s || !s->mbox || s->mbox_lost)
+		return 0;
+
+	return READ_ONCE(s->mbox->resumes);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_resume_count);
 

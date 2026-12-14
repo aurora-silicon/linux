@@ -64,6 +64,10 @@
 #endif
 #include <linux/soc/apple/pmp-report.h>
 
+#if IS_ENABLED(CONFIG_DRM_AURORA_KUNIT_TEST)
+#include <kunit/test.h>
+#endif
+
 #include "sleep.h"
 
 #define AURORA_MAX_PDS 8
@@ -3791,6 +3795,7 @@ int aurora_shim_g16_tvm_enable(struct device *dev)
 	struct device_node *gfx, *tvm;
 	void __iomem *reg;
 	u32 val;
+	int ret = 0;
 
 	if (!dev || !dev->of_node)
 		return -EINVAL;
@@ -3812,10 +3817,10 @@ int aurora_shim_g16_tvm_enable(struct device *dev)
 	val = readl(reg);
 	if (!(val & BIT(0))) {
 		writel(val | BIT(0), reg);
-		readl(reg);
+		ret = readl_poll_timeout(reg, val, val & BIT(0), 1, 1000);
 	}
 	iounmap(reg);
-	return 0;
+	return ret;
 }
 
 int aurora_shim_g16_hold_for_snapshot(struct device *dev)
@@ -3981,6 +3986,40 @@ static void __iomem *aurora_sleep_map_res(struct device_node *np, const char *na
 	return ioremap(res.start + offset, len);
 }
 
+static int aurora_sleep_commit_error(const struct aurora_sleep_commit *c)
+{
+	return c->idle_ret[0] ?: c->idle_ret[1] ?: c->request_ret ?: c->lower_ret;
+}
+
+#if IS_ENABLED(CONFIG_DRM_AURORA_KUNIT_TEST)
+static void aurora_sleep_commit_error_test(struct kunit *test)
+{
+	struct aurora_sleep_commit c = {};
+
+	KUNIT_EXPECT_EQ(test, aurora_sleep_commit_error(&c), 0);
+	c.lower_ret = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, aurora_sleep_commit_error(&c), -ETIMEDOUT);
+	c.request_ret = -ENODEV;
+	KUNIT_EXPECT_EQ(test, aurora_sleep_commit_error(&c), -ENODEV);
+	c.idle_ret[1] = -EIO;
+	KUNIT_EXPECT_EQ(test, aurora_sleep_commit_error(&c), -EIO);
+	c.idle_ret[0] = -EBUSY;
+	KUNIT_EXPECT_EQ(test, aurora_sleep_commit_error(&c), -EBUSY);
+}
+
+static struct kunit_case aurora_sleep_cases[] = {
+	KUNIT_CASE(aurora_sleep_commit_error_test),
+	{}
+};
+
+static struct kunit_suite aurora_sleep_suite = {
+	.name = "aurora_sleep",
+	.test_cases = aurora_sleep_cases,
+};
+
+kunit_test_suite(aurora_sleep_suite);
+#endif
+
 static int aurora_sleep_commit_stop(void *data)
 {
 	struct aurora_sleep_commit *c = data;
@@ -4002,7 +4041,7 @@ static int aurora_sleep_commit_stop(void *data)
 			apple_mbox_ascwrap_v6_stop_cpu_atomic(c->peer[i].mbox);
 		else
 			writel(readl(c->cpu[i]) & ~AURORA_ASC_CPU_RUN, c->cpu[i]);
-		if (readl(c->cpu[i]) & AURORA_ASC_CPU_RUN)
+		if ((readl(c->cpu[i]) & AURORA_ASC_CPU_RUN) && !c->idle_ret[i])
 			c->idle_ret[i] = -EIO;
 		if (!i && c->gating)
 			writel(readl(c->gating) | BIT(2), c->gating);
@@ -4040,7 +4079,7 @@ static int aurora_sleep_commit_stop(void *data)
 							 !(c->lowered & AURORA_PS_BUSY),
 							 10, AURORA_PS_TIMEOUT_US);
 	}
-	return c->idle_ret[0] || c->idle_ret[1] || c->request_ret || c->lower_ret;
+	return aurora_sleep_commit_error(c);
 }
 #endif
 
@@ -4119,7 +4158,7 @@ bool aurora_shim_sleep_commit_finish(void *ptr, u32 *saved, bool *ok_out)
 	apple_sleep_coproc_unregister(c->dev);
 	if (c->ran) {
 		*saved = c->saved;
-		*ok_out = !c->idle_ret[0] && !c->idle_ret[1] && !c->request_ret && !c->lower_ret;
+		*ok_out = !aurora_sleep_commit_error(c);
 		if (!*ok_out)
 			dev_warn(c->dev,
 				 "Stage A stop: idle=%d/%d PMP=%d lower=%d status=%#x/%#x ps=%#x->%#x\n",
