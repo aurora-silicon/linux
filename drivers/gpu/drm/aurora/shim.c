@@ -1801,7 +1801,7 @@ int aurora_shim_progress_wait(void *progress, u64 observed, u64 slice_ns,
 			kfree(nf);
 			break;
 		}
-		nf = kzalloc(sizeof(*nf), GFP_KERNEL);
+		nf = kzalloc(sizeof(*nf), GFP_NOWAIT);
 		if (!nf)
 			return -ENOMEM;
 	}

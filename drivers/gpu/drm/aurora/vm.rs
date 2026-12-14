@@ -3152,34 +3152,32 @@ impl Vm {
     /// finishing pipe gets: a KICK (`inline`) keeps the render without a fence, and only the
     /// worker polls them (`classic_slot_gate`). `inline` also keeps a render whose pair needs
     /// preparing first, which the worker does (`ensure_classic_render_ready`).
-    pub(crate) fn lock_classic_render(
+    /// Lock an already-prepared Classic render pair without allocating memory, acquiring
+    /// `vm.inner`, or dropping retired timestamps (`drm_gem_shmem_vunmap`). Used on the
+    /// `dma_fence` signaling path and under `Queue::inner`.
+    pub(crate) fn lock_classic_render_noalloc(
         &self,
-        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
-        usage: &Arc<EngineTime>,
         inline: bool,
     ) -> Result<ClassicRenderLock<'_>> {
-        if !self.ensure_classic_render_ready(ddev, fw, usage, inline)? {
-            return Ok(ClassicRenderLock::Kept(None));
-        }
         let mut polls = 0u32;
         loop {
             if !fw.is_healthy() {
                 return Err(EIO);
             }
             let guard = self.classic_render_pipe.lock();
-            let st = guard.as_ref().ok_or(ENODEV)?;
-            st.stamp_slot.drain_retired_timestamps();
-            let rp = st.pipe.pool.as_deref().ok_or(ENODEV)?;
+            let Some(st) = guard.as_ref() else {
+                return Err(ENOMEM);
+            };
+            if self.classic_render_mapped_pair.load(Ordering::Acquire) != st.pipe.pair_id {
+                return Err(ENOMEM);
+            }
+            let rp = st.pipe.pool.as_deref().ok_or(ENOMEM)?;
             let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
             let busy = st.pipe.slot_target[rslot] != 0
                 && rp.last_reset_gen.load(Ordering::Acquire) == fw.reset_generation()
                 && !Self::classic_pass_slot_retired(&st.pipe, rslot);
             if !busy {
-                /* A recovery since `ensure_classic_render_ready`: the worker zeroes, not a KICK. */
-                if inline && rp.recovery_scrub_pending() {
-                    return Ok(ClassicRenderLock::Kept(None));
-                }
                 let prepared_rgen = Self::classic_render_prepare(rp)?;
                 return Ok(ClassicRenderLock::Locked(guard, prepared_rgen));
             }
@@ -3189,14 +3187,25 @@ impl Vm {
             if let Some(gate) = classic_slot_gate(oldest, inline) {
                 return Ok(ClassicRenderLock::Kept(gate));
             }
-            /* The backlog worker: the job's fence ended with its FS stamp; the TA stamp and the
-             * read cursors follow within the drain budget a finishing pipe gets. */
             if polls >= CLASSIC_DRAIN_POLLS {
                 fw.log_kick_timeout("classic_pass_slot", pair, self.asid(), 0, 500);
                 return Err(ETIMEDOUT);
             }
             polls += 1;
             kernel::time::delay::fsleep(Delta::from_micros(CLASSIC_DRAIN_POLL_US));
+        }
+    }
+
+    /// Drain retired host timestamps for the VM's Classic render pair outside `Queue::inner` and
+    /// `classic_render_pipe` so `drm_gem_shmem_vunmap()` never runs under either lock.
+    pub(crate) fn drain_classic_render_timestamps(&self) {
+        let slot = self
+            .classic_render_pipe
+            .lock()
+            .as_ref()
+            .map(|st| st.stamp_slot.clone());
+        if let Some(slot) = slot {
+            slot.drain_retired_timestamps();
         }
     }
 
