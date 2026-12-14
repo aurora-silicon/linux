@@ -1160,7 +1160,9 @@ ASAHI_TESTS = {
     'g17-reload-tests.py': [([], PASS)] + mutations(
         '--mutation', ('skip-l2', 'double-map', 'allow-reusable', 'allow-ram',
                        'require-l2', 'skip-unwind', 'skip-started', 'lower-live',
-                       'lower-retained', 'unsafe-copy', 'skip-withdraw'), []),
+                       'lower-retained', 'unsafe-copy', 'skip-withdraw',
+                       'busy-live', 'wrong-target', 'auto-target', 'partial-off', 'busy-off', 'auto-off',
+                       'skip-detached', 'restore-retained', 'early-id'), []),
     'g17-resource-tests.py': [([], PASS)],
     'g17-shared-pool-tests.py': [([], PASS)],
     'g17-submit-placement-tests.py': [([], PASS)]

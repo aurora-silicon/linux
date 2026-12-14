@@ -63,6 +63,7 @@ mod replay;
 mod reports;
 mod runtime;
 mod sleep;
+pub(crate) use sleep::power_for_probe;
 pub(crate) mod stats;
 pub(crate) mod status;
 mod teardown;
@@ -2270,10 +2271,9 @@ impl Gpu {
         dev: &AsahiDrmDevice,
         cfg: &'static Config,
         regs: regs::G17Resources,
+        id: regs::G17Id,
+        mut probe: sleep::Probe<'_>,
     ) -> Result<Arc<Gpu>> {
-        // A probe after an unbind finds the domain off.
-        let mut probe = sleep::power_for_probe(pdev.as_ref())?;
-        let id = regs.get_g17_id()?;
         let active_cores: u32 = id.core_masks.iter().map(|mask| mask.count_ones()).sum();
         let (variant, build_cfg) =
             Self::firmware_variant(dev, &cfg.firmware, (id.num_clusters, active_cores))?;

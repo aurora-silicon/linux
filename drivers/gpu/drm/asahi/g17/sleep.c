@@ -332,8 +332,8 @@ static u32 asahi_g17_ps_on(struct device *dev, u32 val, u32 saved)
 /* An auto-idled domain can answer SGX accesses without a forced raise. */
 static bool asahi_g17_power_live(u32 word)
 {
-	return FIELD_GET(PS_ACTUAL, word) == PS_ACTIVE ||
-	       ((word & PS_AUTO_ENABLE) && (word & PS_TARGET));
+	return !(word & PS_BUSY) && FIELD_GET(PS_TARGET, word) == PS_ACTIVE &&
+	       (FIELD_GET(PS_ACTUAL, word) == PS_ACTIVE || (word & PS_AUTO_ENABLE));
 }
 
 /*
@@ -390,14 +390,15 @@ int asahi_g17_power_for_probe(struct device *dev)
 		return ret;
 	dev_info(dev, "GPU domain at probe: %#x\n", word);
 	live = asahi_g17_power_live(word);
+	/* Only a deliberately lowered domain is ours to bring back. */
+	if (!live && (word & (PS_BUSY | PS_TARGET | PS_ACTUAL | PS_AUTO_ENABLE)))
+		return -EIO;
+
 	ret = apple_pmgr_ps_handoff(np, live ? word : 0, &saved);
 	if (ret)
 		return dev_err_probe(dev, ret, "GPU power handoff unavailable\n");
 	if (live)
 		return 0;
-	/* Only a deliberately lowered domain is ours to bring back. */
-	if (word & (PS_TARGET | PS_BUSY))
-		return -EIO;
 
 	ret = asahi_g17_power_raise(dev, saved);
 	if (!ret)

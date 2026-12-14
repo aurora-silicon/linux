@@ -11,7 +11,9 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--mutation', choices=[
     'skip-l2', 'double-map', 'allow-reusable', 'allow-ram',
     'require-l2', 'skip-unwind', 'skip-started', 'lower-live',
-    'lower-retained', 'unsafe-copy', 'skip-withdraw'])
+    'lower-retained', 'unsafe-copy', 'skip-withdraw',
+    'busy-live', 'wrong-target', 'auto-target', 'partial-off', 'busy-off', 'auto-off',
+    'skip-detached', 'restore-retained', 'early-id'])
 mutation = parser.parse_args().mutation
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -172,6 +174,11 @@ void controls(void)
     assert(!probe(active) && ps.handoff == active && !step);
     assert(!probe(idle) && ps.handoff == active && !step);
     assert(probe(0) == 1 && step == 3 && (map.word & policy) == (active & policy));
+    assert(probe(PS_BUSY | PS_ACTUAL | PS_TARGET) == -EIO && !step);
+    assert(probe(PS_ACTUAL) == -EIO && !step);
+    assert(probe(PS_AUTO_ENABLE | 1) == -EIO && !step);
+    assert(probe(FIELD_PREP(PS_ACTUAL, 4)) == -EIO && !step);
+    assert(probe(PS_AUTO_ENABLE) == -EIO && !step);
     assert(probe(PS_TARGET) == -EIO && !step);
     assert(probe(PS_BUSY) == -EIO && !step);
     for (fail = 1; fail <= 4; ++fail) {
@@ -207,9 +214,11 @@ void *setup(int mode)
     present = mode != 5;
     reusable = mode == 3;
     map.word = mode == 0 ? 0x1f0023ff : 0x0f002300;
+    if (mode == 6) map.word = PS_BUSY | PS_ACTUAL | PS_TARGET;
     memset(pages, 0, sizeof(pages));
     return &dev;
 }
+void read_id(void) { assert(step == 3 && asahi_g17_power_live(map.word)); }
 int stopped(void) { return down == 3 && !map.word; }
 unsigned char *table(void) { return l2; }
 '''
@@ -223,7 +232,16 @@ assert 'probe.boot_primary(&mut session.primary)' in driver
 assert driver.index('probe.retain_session()') < driver.index('core::mem::ManuallyDrop::new(firmware)')
 boot = driver[driver.index('    fn boot(&mut self)'):driver.index('    /// Starts the firmware endpoints')]
 pg = (GPU.parent / 'pgtable.rs').read_text()
-probe = sleep[sleep.index('pub(super) struct Probe'):sleep.index('impl Shared {')]
+probe = sleep[sleep.index('pub(crate) struct Probe'):sleep.index('/// What `.complete` does')]
+runtime = (GPU / 'runtime.rs').read_text()
+stop = runtime[runtime.index('    pub(super) fn stop_runtime('):runtime.index(
+    '\n}', runtime.index('    pub(super) fn stop_queues('))]
+platform = (GPU.parent / 'driver.rs').read_text()
+start = platform.index("    fn probe_g17<'bound>")
+identify = platform[platform.index('        // After unbind', start):platform.index(
+    '        // Every T6050', start)]
+assert 'g17::Gpu::new(pdev, &drm, cfg, res, id, probe)?' in platform
+assert platform.count('.get_g17_id()?') == 1 and '.get_g17_id()' not in driver
 snapshot = memory[memory.index('pub(crate) fn prepare'):memory.index('#[kernel::macros')]
 prepare = pg[pg.index('    fn prepare_tables('):pg.index('    /// Walk IOVAs')]
 rust = r'''
@@ -284,6 +302,7 @@ mod device {
 unsafe extern "C" {
     fn controls();
     fn setup(mode: i32) -> *mut ();
+    fn read_id();
     fn stopped() -> i32;
     fn table() -> *mut u8;
     fn asahi_g17_boot_l2(res: *mut Resource) -> i32;
@@ -315,9 +334,80 @@ impl Coprocessor {
 }
 mod sleep {
     use super::*;
-''' + probe.replace('fn power_off_after_stop(', 'pub(super) fn power_off_after_stop(') + r'''
+''' + probe.replace('fn power_off_after_stop(dev:', 'pub(super) fn power_off_after_stop(dev:') + r'''
 }
 use sleep::{power_for_probe, power_off_after_stop};
+// Run the platform probe up to the first ID read, including its failure unwind.
+use sleep as g17;
+impl AsRef<Self> for device::Device { fn as_ref(&self) -> &Self { self } }
+mod regs {
+    use super::*;
+    pub struct G17Resources;
+    impl G17Resources {
+        pub fn new(_: &device::Device) -> Result<Self> { Ok(Self) }
+        pub fn get_g17_id(&self) -> Result { unsafe { read_id() }; Err(ENODEV) }
+    }
+}
+fn identify(pdev: &device::Device) -> Result {
+''' + identify + r'''
+    drop(probe);
+    Ok(id)
+}
+
+use std::cell::{RefCell, RefMut};
+use std::sync::atomic::AtomicBool;
+type KBox<T> = Box<T>;
+struct Lock<T>(RefCell<T>);
+impl<T> Lock<T> {
+    fn lock(&self) -> RefMut<'_, T> { self.0.borrow_mut() }
+    fn try_lock(&self) -> Option<RefMut<'_, T>> { self.0.try_borrow_mut().ok() }
+}
+struct Gate;
+impl Gate {
+    fn wait_drained(&self) {}
+    fn wait_drained_until(&self, _: u64) -> Result { Ok(()) }
+}
+fn now_ns() -> u64 { 0 }
+const WORK_RING_WAIT_NS: u64 = 1;
+macro_rules! dev_warn { ($($arg:tt)*) => {} }
+struct Processor(bool);
+impl Processor {
+    fn stop(&mut self) { assert!(self.0); self.0 = false; }
+}
+struct Init(bool);
+impl Init { fn has_engine_retirement_witness(&self) -> bool { self.0 } }
+struct Firmware { primary: Processor, secondary: Option<Processor>, init: Init, finished: bool }
+static DROPS: AtomicU64 = AtomicU64::new(0);
+impl Firmware {
+    fn park(&self) {}
+    fn finish_stopped_queues(&mut self) {
+        assert!(self.init.0 && !self.primary.0 && !self.finished);
+        self.finished = true;
+    }
+}
+impl Drop for Firmware {
+    fn drop(&mut self) {
+        assert!(self.finished);
+        DROPS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+fn retain_session() -> Result { Ok(()) }
+struct Shared {
+    dev: device::Device,
+    preparations: Gate,
+    stop: Lock<()>,
+    crashed: AtomicBool,
+    state: Lock<Option<Box<Firmware>>>,
+    boot_memory: Lock<Option<Carried>>,
+}
+mod runtime {
+    use super::*;
+    impl Shared {
+        fn disable_rescan(&self) {}
+        fn forget_port(&self) {}
+''' + stop + r'''
+    }
+}
 const UAT_PGMSK: usize = 16383;
 enum Missing { Skip, Admit }
 struct Table;
@@ -336,6 +426,37 @@ fn main() {
     let device = |mode, alias, offset, size| device::Device {
         raw: unsafe { setup(mode) }, root: std::cell::UnsafeCell::new([0; 8]), alias, offset, size,
     };
+    assert_eq!(identify(&device(6, c"", 0, 0)), Err(-5));
+    assert_eq!(identify(&device(1, c"", 0, 0)), Err(ENODEV));
+    assert_eq!(unsafe { stopped() }, 1);
+    for (fatal, retire, mode) in [(true, true, 1), (true, true, 2), (false, true, 1),
+                                  (true, false, 1), (false, false, 1)] {
+        let dev = device(mode, c"", 0, 0);
+        let memory = power_for_probe(&dev).unwrap().dismiss();
+        unsafe { *table().add(192 * 8) = 3 };
+        let firmware = Firmware {
+            primary: Processor(true), secondary: None, init: Init(retire), finished: false,
+        };
+        let shared = Shared {
+            dev, preparations: Gate, stop: Lock(RefCell::new(())), crashed: AtomicBool::new(fatal),
+            state: Lock(RefCell::new(Some(Box::new(firmware)))),
+            boot_memory: Lock(RefCell::new(memory)),
+        };
+        DROPS.store(0, Ordering::Relaxed);
+        if fatal {
+            shared.stop_runtime();
+            assert!(shared.state.lock().is_none());
+            assert_eq!(DROPS.load(Ordering::Relaxed), u64::from(retire));
+            assert_eq!(unsafe { stopped() }, 0);
+            assert_eq!(map(), Err(EBUSY));
+        }
+        shared.stop_queues();
+        shared.stop_queues(); // Gpu::drop after unbind.
+        let restored = retire && mode == 1;
+        assert_eq!(DROPS.load(Ordering::Relaxed), u64::from(retire));
+        assert_eq!(unsafe { stopped() }, i32::from(restored));
+        assert_eq!(map(), if restored { Ok(()) } else { Err(EBUSY) });
+    }
     let absent = device(5, c"", 0, 0);
     assert_eq!(boot_memory::count(&boot_memory::prepare(&absent).unwrap()), 1);
     for name in [c"shared-l2", c"l2-pagetables", c"other"] {
@@ -418,6 +539,26 @@ elif mutation == 'unsafe-copy':
                         'if unsafe { asahi_g17_power_off_after_stop(dev.as_raw().cast()) } || true {')
 elif mutation == 'skip-withdraw':
     code = code.replace('request = asahi_g17_pmp_request(dev, false);', 'request = 0;')
+elif mutation == 'busy-live':
+    code = code.replace('!(word & PS_BUSY) && ', '')
+elif mutation == 'wrong-target':
+    code = code.replace('FIELD_GET(PS_TARGET, word) == PS_ACTIVE &&', '')
+elif mutation == 'auto-target':
+    code = code.replace('FIELD_GET(PS_TARGET, word) == PS_ACTIVE', '(word & PS_TARGET)')
+elif mutation == 'partial-off':
+    code = code.replace('PS_TARGET | PS_ACTUAL | PS_AUTO_ENABLE', 'PS_TARGET | PS_AUTO_ENABLE')
+elif mutation == 'busy-off':
+    code = code.replace('PS_BUSY | PS_TARGET | PS_ACTUAL', 'PS_TARGET | PS_ACTUAL')
+elif mutation == 'auto-off':
+    code = code.replace('PS_TARGET | PS_ACTUAL | PS_AUTO_ENABLE', 'PS_TARGET | PS_ACTUAL')
+elif mutation == 'skip-detached':
+    rust = rust.replace('self.finish_detached(firmware);\n        // A fatal',
+                        'if firmware.is_none() { return; }\n        self.finish_detached(firmware);\n        // A fatal')
+elif mutation == 'restore-retained':
+    rust = rust.replace('            self.boot_memory.lock().take();', '')
+elif mutation == 'early-id':
+    guard = '        let probe = g17::power_for_probe(pdev.as_ref())?;\n'
+    rust = rust.replace(identify, identify.replace(guard, '') + guard)
 
 with tempfile.TemporaryDirectory() as tmp:
     binary = Path(tmp) / 'reload'

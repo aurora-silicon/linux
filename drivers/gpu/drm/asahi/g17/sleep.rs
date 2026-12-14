@@ -59,7 +59,7 @@ unsafe extern "C" {
 }
 
 /// Drops after the boot locals, including both RTKit clients.
-pub(super) struct Probe<'a> {
+pub(crate) struct Probe<'a> {
     dev: &'a device::Device,
     memory: Option<Carried>,
     unwind: bool,
@@ -92,7 +92,7 @@ impl Drop for Probe<'_> {
     }
 }
 
-pub(super) fn power_for_probe(dev: &device::Device) -> Result<Probe<'_>> {
+pub(crate) fn power_for_probe(dev: &device::Device) -> Result<Probe<'_>> {
     // SAFETY: `dev` is the live GPU device.
     let raised = unsafe { asahi_g17_power_for_probe(dev.as_raw().cast()) };
     kernel::error::to_result(raised)?;
@@ -116,8 +116,9 @@ fn power_off_after_stop(dev: &device::Device, memory: Option<Carried>) {
 
 impl Shared {
     pub(super) fn power_off_after_stop(&self) {
-        let memory = self.boot_memory.lock().take();
-        power_off_after_stop(self.dev.as_ref(), memory);
+        // Only a successful boot hands us a snapshot. Unbind and Drop can both stop us.
+        let Some(memory) = self.boot_memory.lock().take() else { return };
+        power_off_after_stop(self.dev.as_ref(), Some(memory));
     }
 }
 

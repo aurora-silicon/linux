@@ -627,9 +627,9 @@ impl platform::Driver for AsahiPlatformDriver {
         let cfg = match info {
             ProbeConfig::Legacy(cfg) => *cfg,
             ProbeConfig::G17(cfg) => {
-                return AsahiPlatformDriver::probe_g17(pdev, regs::G17Resources::new(pdev)?, cfg)
+                return AsahiPlatformDriver::probe_g17(pdev, Some(cfg))
             }
-            ProbeConfig::G17M5 => return AsahiPlatformDriver::probe_g17_m5(pdev),
+            ProbeConfig::G17M5 => return AsahiPlatformDriver::probe_g17(pdev, None),
             #[cfg(CONFIG_DRM_ASAHI_M3_T8122)]
             ProbeConfig::M3(crate::m3::Chip::T8122) => {
                 // The shared G16 backend owns the handoffs its T8122 row describes (27.2).
@@ -908,25 +908,20 @@ impl AsahiPlatformDriver {
         })
     }
 
-    fn probe_g17_m5<'bound>(
+    fn probe_g17<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
+        cfg: Option<&'static g17::Config>,
     ) -> Result<AsahiPlatformDriverData<'bound>> {
-        // Every T6050 board binds gpu,t6050. Let the ID registers choose the configuration.
+        // After unbind even the ID registers need the domain raised first.
+        let probe = g17::power_for_probe(pdev.as_ref())?;
         let res = regs::G17Resources::new(pdev)?;
         let id = res.get_g17_id()?;
-        let cfg = hw::t6050::config(&id).ok_or_else(|| {
+        // Every T6050 board binds gpu,t6050. Let the ID registers choose its configuration.
+        let cfg = cfg.or_else(|| hw::t6050::config(&id)).ok_or_else(|| {
             dev_err!(pdev.as_ref(), "No M5 configuration for GPU variant {:#x} with {} dies\n",
                 id.variant, id.num_dies);
             ENODEV
         })?;
-        Self::probe_g17(pdev, res, cfg)
-    }
-
-    fn probe_g17<'bound>(
-        pdev: &'bound platform::Device<Core<'_>>,
-        res: regs::G17Resources,
-        cfg: &'static g17::Config,
-    ) -> Result<AsahiPlatformDriverData<'bound>> {
         // SAFETY: The GPU performs DMA through a UAT whose output width is part of the SoC config.
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(cfg.uat_oas)?)? };
         let resources = regs::Resources::new(pdev)?;
@@ -934,7 +929,7 @@ impl AsahiPlatformDriver {
         // SAFETY: Every adapter calls close_binding in unbind before devres;
         // probe errors drop this local owner while the bound callback is live.
         let binding = unsafe { crate::binding::Owner::new(pdev.as_ref(), &drm)? };
-        let gpu = g17::Gpu::new(pdev, &drm, cfg, res)?;
+        let gpu = g17::Gpu::new(pdev, &drm, cfg, res, id, probe)?;
         let data_gpu = gpu.clone() as Arc<dyn gpu::Gpu>;
         let data = try_pin_init!(AsahiDrmRegistrationData {
             gpu: data_gpu,
@@ -1012,7 +1007,7 @@ impl AsahiPlatformDriver {
             )
         });
         if !has_25g76 {
-            return Self::probe_g17(pdev, regs::G17Resources::new(pdev)?, hw::t8142::config());
+            return Self::probe_g17(pdev, Some(hw::t8142::config()));
         }
         // SAFETY: The M5 UAT has 42 output bits.
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(42)?)? };
