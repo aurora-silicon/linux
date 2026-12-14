@@ -279,10 +279,13 @@ fn encode_compute(
 /// ([`g14_v27_2_abi::Layout::commands_read_by_gpu`]), firmware-private otherwise.
 fn command_buffers(alloc: &mut KernelAllocators, layout: &g14_v27_2_abi::Layout, bytes: usize)
     -> Result<fw::types::GpuArray<u8>> {
+    // Pool command buffers are rewritten by the host on slot reuse, so they must stay
+    // ASC-uncached (`alloc.shared` / `alloc.gpu`) rather than ASC-cached `alloc.private` /
+    // `alloc.gpu_ro`.
     if layout.commands_read_by_gpu() {
-        alloc.gpu_ro.array_empty::<u8>(bytes)
+        alloc.gpu.array_empty::<u8>(bytes)
     } else {
-        alloc.private.array_empty::<u8>(bytes)
+        alloc.shared.array_empty::<u8>(bytes)
     }
 }
 
@@ -302,7 +305,8 @@ impl DmQueue {
            layout: &g14_v27_2_abi::Layout) -> Result<Self> {
         let mut queue = alloc.private.array_empty::<u8>(0x2cc0)?;
         let mut positions = alloc.shared.array_empty::<u8>(0x2860)?;
-        let pointers = alloc.private.array_empty::<u8>(0x2860)?;
+        // Host rewrites pointer ring slots on wrap; keep ASC-uncached and CPU-WC.
+        let pointers = alloc.shared.array_empty::<u8>(0x2860)?;
         let mut scheduler = alloc.private.array_empty::<u8>(0x40)?;
         let mut queue_stamps = alloc.shared.array_empty::<u8>(0x18)?;
         let queue_stamps_va = queue_stamps.gpu_va().get();
@@ -386,7 +390,8 @@ impl BootJob {
            cfg: &'static hw::HwConfig, layout: &'static g14_v27_2_abi::Layout) -> Result<Self> {
         let mut queue = alloc.private.array_empty::<u8>(0x2cc0)?;
         let mut positions = alloc.shared.array_empty::<u8>(0x2860)?;
-        let pointers = alloc.private.array_empty::<u8>(0x2860)?;
+        // Host rewrites pointer ring slots on wrap; keep ASC-uncached and CPU-WC.
+        let pointers = alloc.shared.array_empty::<u8>(0x2860)?;
         let mut scheduler = alloc.private.array_empty::<u8>(0x40)?;
         let mut queue_stamps = alloc.shared.array_empty::<u8>(0x18)?;
         let command = command_buffers(alloc, layout, layout.compute.command_buffer_bytes())?;
@@ -479,6 +484,7 @@ pub(crate) const POOL_SLOTS: usize = 48;
 
 const COMMAND_STRIDE: usize = 0x1000;
 const STREAM_STRIDE: usize = 0x400;
+const CURSOR_STRIDE: usize = 0x80;
 // Every family's compute command fits a pool slot and the boot job's buffer, and its stream a
 // stream slot.
 const _: () = {
@@ -506,16 +512,24 @@ impl CommandPool {
     pub(crate) fn new(alloc: &mut KernelAllocators, cfg: &'static hw::HwConfig,
                       layout: &'static g14_v27_2_abi::Layout) -> Result<Self> {
         let commands = command_buffers(alloc, layout, 2 * POOL_SLOTS * COMMAND_STRIDE)?;
-        let streams = alloc.private.array_empty::<u8>(POOL_SLOTS * STREAM_STRIDE)?;
-        let mut tracking = alloc.private.array_empty::<u8>(POOL_SLOTS * 0x100)?;
-        // One 64-byte line per retirement cursor, so no firmware write can reach a neighbour.
-        let cursors = alloc.shared.array_empty::<u8>(POOL_SLOTS * 0x40)?;
-        let stamps = alloc.shared.array_empty::<u8>(POOL_SLOTS * 0x80)?;
+        // Double-buffer streams, tracking (Notifier), cursors (Threshold), and stamps alongside
+        // commands in ASC-uncached, CPU-WC `alloc.shared`: host rewrites them on slot reuse,
+        // and firmware may still read retired slot records after clearing `in_list` (+0x94).
+        let streams = alloc.shared.array_empty::<u8>(2 * POOL_SLOTS * STREAM_STRIDE)?;
+        let mut tracking = alloc.shared.array_empty::<u8>(2 * POOL_SLOTS * 0x100)?;
+        // One 128-byte Firestorm cache line per retirement cursor.
+        let cursors = alloc.shared.array_empty::<u8>(2 * POOL_SLOTS * CURSOR_STRIDE)?;
+        let stamps = alloc.shared.array_empty::<u8>(2 * POOL_SLOTS * 0x80)?;
         let base = cursors.gpu_va().get();
         for (i, chunk) in tracking.as_mut_slice().chunks_mut(0x100).enumerate() {
-            put64(chunk, 0, base + 0x40 * i as u64);
+            put64(chunk, 0, base + (CURSOR_STRIDE * i) as u64);
         }
+        crate::pgtable::clean_poc(commands.as_slice().as_ptr(), commands.as_slice().len());
+        crate::pgtable::clean_poc(streams.as_slice().as_ptr(), streams.as_slice().len());
         crate::pgtable::clean_poc(tracking.as_slice().as_ptr(), tracking.as_slice().len());
+        crate::pgtable::clean_poc(cursors.as_slice().as_ptr(), cursors.as_slice().len());
+        crate::pgtable::clean_poc(stamps.as_slice().as_ptr(), stamps.as_slice().len());
+        crate::pgtable::poc_barrier();
         Ok(Self { commands, published: 0, streams, tracking, cursors, stamps,
                   preempt1: cfg.compute_preempt1_size as u64, layout })
     }
@@ -542,18 +556,21 @@ impl CommandPool {
         // so a publication that fails leaves the last published buffer alone.
         let c = g14_v27_2_abi::pool_command(i, g14_v27_2_abi::spare_buffer(self.published, i));
         let cmd_va = self.commands.gpu_va().get() + (c * COMMAND_STRIDE) as u64;
-        let stream_va = self.streams.gpu_va().get() + (i * STREAM_STRIDE) as u64;
-        let tracking_va = self.tracking.gpu_va().get() + (i * 0x100) as u64;
-        let timestamps_va = self.stamps.gpu_va().get() + (i * 0x80) as u64;
-        let tracking = &mut self.tracking.as_mut_slice()[i * 0x100..(i + 1) * 0x100];
+        let stream_va = self.streams.gpu_va().get() + (c * STREAM_STRIDE) as u64;
+        let tracking_va = self.tracking.gpu_va().get() + (c * 0x100) as u64;
+        let timestamps_va = self.stamps.gpu_va().get() + (c * 0x80) as u64;
+        let cursor = &mut self.cursors.as_mut_slice()[c * CURSOR_STRIDE..(c + 1) * CURSOR_STRIDE];
+        cursor.fill(0);
+        crate::pgtable::clean_poc(cursor.as_ptr(), cursor.len());
+        let tracking = &mut self.tracking.as_mut_slice()[c * 0x100..(c + 1) * 0x100];
         tracking[8..].fill(0);
         crate::pgtable::clean_poc(tracking.as_ptr(), tracking.len());
-        let stamps = &mut self.stamps.as_mut_slice()[i * 0x80..(i + 1) * 0x80];
+        let stamps = &mut self.stamps.as_mut_slice()[c * 0x80..(c + 1) * 0x80];
         stamps.fill(0);
         crate::pgtable::clean_poc(stamps.as_ptr(), stamps.len());
         let cmd = &mut self.commands.as_mut_slice()[c * COMMAND_STRIDE..(c + 1) * COMMAND_STRIDE];
         cmd.fill(0);
-        let stream = &mut self.streams.as_mut_slice()[i * STREAM_STRIDE..(i + 1) * STREAM_STRIDE];
+        let stream = &mut self.streams.as_mut_slice()[c * STREAM_STRIDE..(c + 1) * STREAM_STRIDE];
         stream.fill(0);
         encode(cmd, stream, crate::g14_v27_2_render::Common {
             cmd_va, stream_va, tracking: tracking_va, timestamps: timestamps_va,
@@ -581,12 +598,13 @@ impl CommandPool {
     /// slot that returned `false` on the firmware's next notification.
     pub(crate) fn retire(&self, i: usize) -> Result<bool> {
         if i >= POOL_SLOTS { return Err(EINVAL); }
-        crate::pgtable::clean_invalidate_poc(self.tracking.as_slice()[i * 0x100..].as_ptr(), 0x100);
+        let p = g14_v27_2_abi::pool_command(i, g14_v27_2_abi::published_buffer(self.published, i));
+        crate::pgtable::clean_invalidate_poc(self.tracking.as_slice()[p * 0x100..].as_ptr(), 0x100);
         crate::pgtable::poc_barrier();
-        let expected = self.tracking.shared_index(i * 0x100 + 0xc)?.load(Ordering::Acquire);
+        let expected = self.tracking.shared_index(p * 0x100 + 0xc)?.load(Ordering::Acquire);
         if expected == 0 { return Ok(false); }
-        self.cursors.shared_index(i * 0x40)?.store(expected, Ordering::Release);
-        crate::pgtable::clean_poc(self.cursors.as_slice()[i * 0x40..].as_ptr(), 0x40);
+        self.cursors.shared_index(p * CURSOR_STRIDE)?.store(expected, Ordering::Release);
+        crate::pgtable::clean_poc(self.cursors.as_slice()[p * CURSOR_STRIDE..].as_ptr(), CURSOR_STRIDE);
         crate::pgtable::poc_barrier();
         Ok(true)
     }
@@ -595,20 +613,22 @@ impl CommandPool {
     /// holds it in the queue's tracking list (+0x94), for a stall report.
     pub(crate) fn describe(&self, i: usize) -> Result<(u32, u32, u32)> {
         if i >= POOL_SLOTS { return Err(EINVAL); }
-        crate::pgtable::clean_invalidate_poc(self.tracking.as_slice()[i * 0x100..].as_ptr(), 0x100);
-        crate::pgtable::clean_invalidate_poc(self.cursors.as_slice()[i * 0x40..].as_ptr(), 0x40);
+        let p = g14_v27_2_abi::pool_command(i, g14_v27_2_abi::published_buffer(self.published, i));
+        crate::pgtable::clean_invalidate_poc(self.tracking.as_slice()[p * 0x100..].as_ptr(), 0x100);
+        crate::pgtable::clean_invalidate_poc(self.cursors.as_slice()[p * CURSOR_STRIDE..].as_ptr(), CURSOR_STRIDE);
         crate::pgtable::poc_barrier();
-        Ok((self.tracking.shared_index(i * 0x100 + 0xc)?.load(Ordering::Acquire),
-            self.cursors.shared_index(i * 0x40)?.load(Ordering::Acquire),
-            self.tracking.shared_index(i * 0x100 + 0x94)?.load(Ordering::Acquire)))
+        Ok((self.tracking.shared_index(p * 0x100 + 0xc)?.load(Ordering::Acquire),
+            self.cursors.shared_index(p * CURSOR_STRIDE)?.load(Ordering::Acquire),
+            self.tracking.shared_index(p * 0x100 + 0x94)?.load(Ordering::Acquire)))
     }
 
     /// Whether the firmware still holds slot `i` in the queue's tracking list (+0x94).
     pub(crate) fn registered(&self, i: usize) -> Result<bool> {
         if i >= POOL_SLOTS { return Err(EINVAL); }
-        crate::pgtable::clean_invalidate_poc(self.tracking.as_slice()[i * 0x100..].as_ptr(), 0x100);
+        let p = g14_v27_2_abi::pool_command(i, g14_v27_2_abi::published_buffer(self.published, i));
+        crate::pgtable::clean_invalidate_poc(self.tracking.as_slice()[p * 0x100..].as_ptr(), 0x100);
         crate::pgtable::poc_barrier();
-        Ok(self.tracking.shared_index(i * 0x100 + 0x94)?.load(Ordering::Acquire) != 0)
+        Ok(self.tracking.shared_index(p * 0x100 + 0x94)?.load(Ordering::Acquire) != 0)
     }
 }
 
@@ -1463,7 +1483,7 @@ impl RootV27_2 {
         let states = &pwr.perf_states;
         let id = &graph.dyncfg.id;
         // Inputs the controller below is built from, all from the DT and the ID registers. The
-        // G13G/G14G layout has room for one cluster's 64-bit core mask; G14X for the 128-bit
+        // G13/G14G layout holds a 64-bit packed core mask; G14X holds the 128-bit
         // CORE_MASKS_G14X value.
         let core_masks = id.core_masks.as_slice();
         let active: u32 = core_masks.iter().map(|mask| mask.count_ones()).sum();
@@ -1471,8 +1491,8 @@ impl RootV27_2 {
             .try_fold(0u128, |mask, (i, &word)| (i < 4).then(|| mask | (u128::from(word) << (32 * i))));
         if core_masks.is_empty() || core_masks.len() != id.num_clusters as usize
             || active != id.total_active_cores
-            || (!layout.wide_core_mask && core_masks.len() != 1)
-            || (layout.wide_core_mask && wide_mask.map(u128::count_ones) != Some(active)) {
+            || wide_mask.map(u128::count_ones) != Some(active)
+            || (!layout.wide_core_mask && wide_mask.is_some_and(|m| m > u64::MAX as u128)) {
             return Err(EINVAL);
         }
         if (!g13 && !pwr.power_zones.is_empty()) || pwr.power_zones.len() > 5
@@ -1528,16 +1548,14 @@ impl RootV27_2 {
         // consecutive, 64-byte-aligned shared suballocations.
         let extra = alloc.shared.array_empty::<u8>(0x80 + 8)?;
 
-        // The thirteen TX descriptors and four RX rings.
+        // The thirteen TX descriptors and four RX rings. Keep all ring entries in ASC-uncached,
+        // CPU-WC `alloc.shared`: host rewrites TX ring slots on wrap, so ASC-cached `alloc.private`
+        // can serve stale entries from a prior wrap.
         let mut channels = KVec::new();
         let mut addresses = [0; 34];
         for (index, address) in addresses.iter_mut().enumerate() {
             let size = directory26::allocation(index).map_err(|_| EINVAL)?.size;
-            let owner = if index < 26 && index % 2 == 1 {
-                alloc.private.array_empty::<u8>(size)?
-            } else {
-                alloc.shared.array_empty::<u8>(size)?
-            };
+            let owner = alloc.shared.array_empty::<u8>(size)?;
             *address = owner.gpu_va().get();
             channels.push(owner, GFP_KERNEL)?;
         }
@@ -1644,13 +1662,18 @@ impl RootV27_2 {
             for (i, word) in [old.chip_id, old.unk_454, old.unk_458, old.unk_45c].into_iter().enumerate() {
                 put32(hw, chip + 4 * i, word);
             }
-            if !g13 {
+            use core::mem::offset_of;
+            type Old = fw::initdata::raw::HwDataBG14V13_5;
+            let shift = chip - offset_of!(Old, chip_id);
+            if g13 {
+                // Multi-cluster G13X carries non-zero unk_4e0/unk_534 in its 13.5 HwDataB; on
+                // T8103 (G13G) both are zero.
+                put64(hw, offset_of!(Old, unk_4e0) + shift, old.unk_4e0.0);
+                put32(hw, offset_of!(Old, unk_534) + shift, old.unk_534);
+            } else {
                 // From the power sample period to the fragment count, the 27.2 block keeps the 13.5
                 // HwDataB words in order, at the chip id's distance: the firmware's power sampling
                 // period, the cache-flush and feature enables and the fragment count.
-                use core::mem::offset_of;
-                type Old = fw::initdata::raw::HwDataBG14V13_5;
-                let shift = chip - offset_of!(Old, chip_id);
                 for (at, value) in [
                     (offset_of!(Old, power_sample_period), old.power_sample_period),
                     (offset_of!(Old, unk_49c), old.unk_49c), (offset_of!(Old, unk_4a0), old.unk_4a0),
@@ -1665,29 +1688,38 @@ impl RootV27_2 {
             }
         });
         if g13 {
-            // Inline words for G13G (T8103) firmware 27.2.1 (26B131): derived from the 13.5
-            // configuration and the chip's register capabilities (no CRE on T8103).
+            // Inline words for G13 (T8103/T600x) firmware 27.2: derived from the 13.5
+            // configuration and the chip's register capabilities (no CRE on G13).
             for (at, v) in [
                 // Sleep/wake handler and RTKit power callback enables matching G14.
                 (0xfc0, 1u32), (0xfc4, 1), (0xfd8, 1), (0xfdc, 1), (0xfe4, 1), (0xfec, 24000),
                 (0xff0, 1), (0xff4, pwr.power_sample_period), (0xffc, 1), (0x1000, 1), (0x1004, 1),
                 (0x1020, 0x1f), (0x1050, 1), (0x1054, 1), (0x1068, 0x31), (0x1088, 1),
-                (0x10a4, id.num_frags * id.num_clusters), (0x10a8, 1),
+                (0x10a4, id.num_frags * id.num_clusters),
                 (0x2664, cfg.max_num_gps), (0x2668, 3), (0x266c, 7), (0x2670, 7),
-                (0x267c, 0), (0x2680, 0), (0x2684, id.total_active_cores),
+                (0x2684, id.total_active_cores),
                 (0x268c, 1), (0x26a8, 0xe_0000),
                 (0x26b0, 1), (0x26b4, 1), (0x26b8, 0), (0x26c0, 1), (0x26c4, 1),
                 (0x277c, 0x1_0000), (0x2780, 0x1_0000),
             ] {
                 put32(hw, at, v);
             }
+            put64(hw, 0x10a8, board.chip.active_mccs.unwrap_or(1));
+            let g13_core_mask = if core_masks.len() > 1 {
+                wide_mask.unwrap_or(0) as u64
+            } else {
+                0
+            };
+            put64(hw, 0x267c, g13_core_mask);
             hw[0x26d0..0x2700].fill(0xff);
         } else {
             // G14G offsets, mapped to the family's block.
             let at = |offset: usize| layout.hardware_at(offset).ok_or(EINVAL);
             // Inline words the stock host producer fixes for a gpu,t8112 node without model-slow.
+            // +0x277e (G14X +0x2786) enables shader-core progress monitoring so long compute
+            // dispatches are not falsely flagged as stalled, matching G16 26B123 MAIN +0x277e.
             for (offset, value) in [(0xfc8usize, 0u32), (0xfd8, 1), (0xfec, 24000), (0xff0, 1),
-                                    (0xffc, 1), (0x2724, 1), (0x2754, 1),
+                                    (0xffc, 1), (0x2724, 1), (0x2754, 1), (0x277e, 1),
                                     (0xfc4, 1), (0xfdc, 1), (0xfe0, 0), (0x1028, 0),
                                     (0x109c, 0), (0x1064, 0), (0x2728, 0)] {
                 put32(hw, at(offset)?, value);
@@ -1786,7 +1818,11 @@ impl RootV27_2 {
             let mhz = state.freq_hz / 1_000_000;
             put32(hw, abi::COMMON26_HW_PERF_FREQUENCY + i * 4, mhz);
             put32(hw, abi::COMMON26_HW_PERF_SCALE + i * 4, cfg.sram_k.to_bits());
-            let sram_lanes = if g13 { 1 } else { abi::COMMON26_HW_PERF_LANES };
+            let sram_lanes = if g13 && sram_table.is_none() {
+                1
+            } else {
+                abi::COMMON26_HW_PERF_LANES
+            };
             for lane in 0..abi::COMMON26_HW_PERF_LANES {
                 let rail = if lane < rails.len() { lane } else { 0 };
                 let row = i * abi::COMMON26_HW_PERF_ROW_STRIDE + lane * 4;
@@ -1907,8 +1943,7 @@ impl RootV27_2 {
                     (0x30, 1u32), (0x38, 1), (0x40, 120),
                     (0x60, 0x1_0000), (0x64, 0x1_0000), (0x68, 0x3_0000),
                     (0x84, pwr.max_power_mw), (0x88, ceiling), (0x8c, ceiling), (0x98, ceiling),
-                    (0x128, u32::MAX), (0x18c, 0xffff), (0x1b4, 0x800), (0x1b8, 0x1555),
-                    (0x1d0, u32::MAX), (0x1e8, u32::MAX), (0x6bc, 0xc0_0007),
+                    (0x128, u32::MAX), (0x18c, cfg.shared1_a4),
                     (0x7ec, 1), (0x7f0, 1), (0x7f4, 100), (0x7f8, 100),
                     (0x990, 400_000), (0x9a4, 1), (0x9d0, 1), (0x9d8, 50),
                     (0xe08, 250), (0xe2c, 1),
@@ -1916,8 +1951,9 @@ impl RootV27_2 {
                     put32(data, at, value);
                 }
                 data[0xec..0x128].fill(0xff);
-                data[0x1bc..0x1d0].fill(0xff);
-                data[0x1dc..0x1e8].fill(0xff);
+                base.hwdata_a.with(|a, _| {
+                    put_shared2(data, GLOBALS_SHARED2, &a.hws2);
+                });
             } else {
                 for (offset, value) in [(0x84, pwr.max_power_mw), (0x88, ceiling), (0x8c, ceiling),
                                         (0x98, ceiling)] {
@@ -2163,12 +2199,14 @@ impl RootV27_2 {
         let (coef_a, coef_b) = (cfg.unk_coef_a, cfg.unk_coef_b);
         if !coef_a.is_empty() && !coef_b.is_empty() {
             let [a1, a2, b1, b2] = layout.coefficients;
+            let per_cluster = (cfg.max_num_cores as usize).next_power_of_two();
             for (at, coef) in [(a1, coef_a), (a2, coef_a), (b1, coef_b), (b2, coef_b)] {
                 for sid in 0..layout.sensor_entries.min(128) {
                     if sensors[sid / 64] & (1u64 << (sid % 64)) == 0 {
                         continue;
                     }
-                    let value = g14_v27_2_abi::sensor_coefficient(coef, sid).ok_or(EINVAL)?;
+                    let value = g14_v27_2_abi::sensor_coefficient(coef, sid, per_cluster)
+                        .ok_or(EINVAL)?;
                     put32(policy, at + 4 * sid, value.to_bits());
                 }
             }
