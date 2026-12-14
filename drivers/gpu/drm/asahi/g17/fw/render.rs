@@ -709,48 +709,36 @@ fn ta_registers_25g83(
     g: &Geometry,
     w: &PassWords,
 ) -> Result<([RegisterWrite; TA_REGISTERS_25G83 + 1], usize)> {
-    let a = ta_registers(args, g, w)?;
+    let p = args.pass;
     let r = args.resources;
+    let tilemap = user_offset(r.tilemap_va)?;
+    let layermeta = user_offset(r.layermeta_va)?;
+    let heapmeta = user_offset(r.heapmeta_va)? | 1 << 63;
+    let tpc = user_offset(r.tpc_va)?;
+    let [deflake_20, deflake_2a0] = args.deflake.sub;
+    let deflake = u64::from(user_offset32(r.deflake_va)?);
+    let deflake_20 = u64::from(user_offset32(offset_va(r.deflake_va, deflake_20)?)?);
+    let deflake_2a0 = u64::from(user_offset32(offset_va(r.deflake_va, deflake_2a0)?)?);
+    let vdm = user_offset(p.vdm_va)?;
+    if vdm >= VDM_OFFSET_LIMIT {
+        return Err(EINVAL);
+    }
     let gtp = |index: usize| -> Result<u64> {
         match r.gtp_va[index] {
             0 => Ok(0),
             va => user_offset(va),
         }
     };
-    let find = |reg: u32, nth: usize| -> Result<RegisterWrite> {
-        a.iter()
-            .filter(|write| write.reg == reg)
-            .nth(nth)
-            .copied()
-            .ok_or(EINVAL)
-    };
     let gtp1 = gtp(1)?;
     let gtp2 = gtp(2)?;
+    let gtp4 = gtp(4)?;
+    let gtp5 = gtp(5)?;
     let gtp6 = gtp(6)? & !127;
-    let scs = usize::from(args.ray_query[0].scratch.enabled());
-    let mut out = [RegisterWrite::new(0, 0); TA_REGISTERS_25G83 + 1];
-    let mut n = 0;
-    let mut push = |write: RegisterWrite| {
-        out[n] = write;
-        n += 1;
-    };
-    if scs != 0 {
-        push(find(SCS_ENABLE, 0)?);
-    }
-    for reg in [0x10141, 0x1c039, 0x1c9c8] {
-        push(find(reg, 0)?);
-    }
-    push(RegisterWrite::new(0x1c041, gtp1));
-    push(RegisterWrite::new(0x1c9d0, gtp1));
-    for reg in [
-        0x1c0a1, 0x1c031, 0x1c9c0, 0x1c051, 0x1c061, 0x10149, 0x10139, 0x10111, 0x1c9b0, 0x10119,
-        0x1c9b8, 0x1c958, 0x1c950, 0x1c930,
-    ] {
-        push(find(reg, 0)?);
-    }
-    push(find(0x1c880, 0)?);
-    push(RegisterWrite::new(0x1c948, gtp(4)?));
-    push(RegisterWrite::new(0x1c888, gtp(5)?));
+    let gtp7 = gtp(7)?;
+    let key = work_key(r.context_id, args.ta.state_word);
+    let ids = r.ta_ids.word();
+    let rt = args.ray_query[0];
+    let ift = rt.intersection.words();
     let multi = (!args.ta_mode_1 && args.clusters > 2)
         .then(|| {
             super::m5::target::cluster_control(
@@ -766,37 +754,101 @@ fn ta_registers_25g83(
         (false, Some([control, index, pages])) => (control, index, pages),
         (false, None) => (VDM_SEGMENT_CONTROL, VDM_SEGMENT_INDEX, MIN_FREE_TVB_PAGES),
     };
-    push(RegisterWrite::new(0x1c890, segment_control));
-    push(RegisterWrite::new(0x1c918, segment_index));
-    push(find(0x1c079, 0)?);
-    push(find(0x1c9d8, 0)?);
-    push(RegisterWrite::new(0x1c089, gtp2));
-    push(RegisterWrite::new(0x1c9e0, gtp2));
-    push(RegisterWrite::new(0x16c41, gtp6));
-    push(RegisterWrite::new(0x1ca40, gtp6));
-    push(RegisterWrite::new(0x1c9a8, free_pages));
-    push(RegisterWrite::new(0x1c920, gtp(7)?));
-    for reg in [0x10151, 0x1c199, 0x1c1a1, 0x1c1a9, 0x1c1b1, 0x1c1b9, 0x1c8f8, 0x1c0b1, 0x1c850] {
-        push(find(reg, 0)?);
+    let scs = usize::from(rt.scratch.enabled());
+    let base: [RegisterWrite; TA_REGISTERS_25G83] = [
+        RegisterWrite::new(0x10141, 0x200),
+        RegisterWrite::new(0x1c039, tilemap),
+        RegisterWrite::new(0x1c9c8, tilemap),
+        RegisterWrite::new(0x1c041, gtp1),
+        RegisterWrite::new(0x1c9d0, gtp1),
+        RegisterWrite::new(0x1c0a1, tpc),
+        RegisterWrite::new(0x1c031, heapmeta),
+        RegisterWrite::new(0x1c9c0, heapmeta),
+        RegisterWrite::new(0x1c051, 0x003a_0012_006b_0003),
+        RegisterWrite::new(0x1c061, 1),
+        RegisterWrite::new(0x10149, w.utile_config),
+        RegisterWrite::new(0x10139, p.msaa_control),
+        RegisterWrite::new(0x10111, deflake_2a0),
+        RegisterWrite::new(0x1c9b0, deflake_2a0),
+        RegisterWrite::new(0x10119, deflake_20),
+        RegisterWrite::new(0x1c9b8, deflake_20),
+        RegisterWrite::new(0x1c958, 1),
+        RegisterWrite::new(0x1c950, deflake | 1 << 50),
+        RegisterWrite::new(0x1c930, 0),
+        RegisterWrite::new(0x1c880, vdm),
+        RegisterWrite::new(0x1c948, gtp4),
+        RegisterWrite::new(0x1c888, gtp5),
+        RegisterWrite::new(0x1c890, segment_control),
+        RegisterWrite::new(0x1c918, segment_index),
+        RegisterWrite::new(0x1c079, layermeta),
+        RegisterWrite::new(0x1c9d8, layermeta),
+        RegisterWrite::new(0x1c089, gtp2),
+        RegisterWrite::new(0x1c9e0, gtp2),
+        RegisterWrite::new(0x16c41, gtp6),
+        RegisterWrite::new(0x1ca40, gtp6),
+        RegisterWrite::new(0x1c9a8, free_pages),
+        RegisterWrite::new(0x1c920, gtp7),
+        RegisterWrite::new(0x10151, 0),
+        RegisterWrite::new(0x1c199, 0),
+        RegisterWrite::new(0x1c1a1, 0),
+        RegisterWrite::new(0x1c1a9, 0),
+        RegisterWrite::new(0x1c1b1, 0),
+        RegisterWrite::new(0x1c1b9, 0),
+        RegisterWrite::new(0x1c8f8, UNK_1C8F8),
+        RegisterWrite::new(0x1c0b1, g.region_size),
+        RegisterWrite::new(0x1c850, g.region_size),
+        RegisterWrite::new(0x10131, 0x88),
+        RegisterWrite::new(0x10121, p.ppp_control),
+        RegisterWrite::new(0x10129, g.pixels),
+        RegisterWrite::new(0x101b9, g.screen),
+        RegisterWrite::new(0x1c069, g.x_blocks),
+        RegisterWrite::new(0x1c071, g.y_blocks),
+        RegisterWrite::new(0x1c081, g.macro_tiles),
+        RegisterWrite::new(0x1c0a9, g.utile_slots),
+        RegisterWrite::new(0x10171, 0x100),
+        RegisterWrite::new(0x10169, w.layer_mode),
+        RegisterWrite::new(0x0a309, 0),
+        RegisterWrite::new(0x1c8e0, u64::MAX),
+        RegisterWrite::new(0x1c8e8, u64::MAX),
+        RegisterWrite::new(0x1c898, 0),
+        RegisterWrite::new(0x101e1, UNK_101D9),
+        RegisterWrite::new(0x1c9e8, w.layer_mode & LAYER_MODE_PIPE_MASK),
+        RegisterWrite::new(0x1a099, ift[0]),
+        RegisterWrite::new(0x1a0a1, ift[1]),
+        RegisterWrite::new(0x1a069, ift[2]),
+        RegisterWrite::new(0x1a071, ift[3]),
+        RegisterWrite::new(0x1a0c9, ift[4]),
+        RegisterWrite::new(0x1a0d1, ift[5]),
+        RegisterWrite::new(0x101c9, rt.scratch.size_word()),
+        RegisterWrite::new(0x0d471, rt.scratch.tail_word()),
+        RegisterWrite::new(0x1a0f1, rt.scratch.stack_word()),
+        RegisterWrite::new(0x10799, rt.scratch.window_word()),
+        RegisterWrite::new(0x1c830, u64::from(r.pb_slot)),
+        RegisterWrite::new(0x1ca30, r.pm_scratch),
+        RegisterWrite::new(0x16c39, r.pm_scratch),
+        RegisterWrite::new(0x1c910, r.pm_metric),
+        RegisterWrite::new(0x0a5a1, UNK_0A599),
+        RegisterWrite::new(0x0d419, UNK_0D411),
+        RegisterWrite::new(0x1ca10, ids),
+        RegisterWrite::new(0x014a1, ids),
+        RegisterWrite::new(0x0a349, ids),
+        RegisterWrite::new(0x10209, key),
+        RegisterWrite::new(0x1c9f0, key),
+        RegisterWrite::new(0x14320, key),
+        RegisterWrite::new(0x14308, u64::from(r.free_list_slot)),
+        RegisterWrite::new(0x14318, r.ta_status_va | 1),
+        RegisterWrite::new(0x1c880, deflake_2a0),
+        RegisterWrite::new(0x1c898, 1),
+    ];
+    let mut out = [RegisterWrite::new(0, 0); TA_REGISTERS_25G83 + 1];
+    if scs != 0 {
+        out[0] = RegisterWrite::new(SCS_ENABLE, 1);
+        out[1..].copy_from_slice(&base);
+    } else {
+        out[..TA_REGISTERS_25G83].copy_from_slice(&base);
     }
-    push(RegisterWrite::new(0x10131, 0x88));
-    for reg in [
-        0x10121, 0x10129, 0x101b9, 0x1c069, 0x1c071, 0x1c081, 0x1c0a9, 0x10171, 0x10169, 0x0a309,
-        0x1c8e0, 0x1c8e8,
-    ] {
-        push(find(reg, 0)?);
-    }
-    push(find(0x1c898, 0)?);
-    for reg in [
-        0x101e1, 0x1c9e8, 0x1a099, 0x1a0a1, 0x1a069, 0x1a071, 0x1a0c9, 0x1a0d1, 0x101c9, 0x0d471,
-        0x1a0f1, 0x10799, 0x1c830, 0x1ca30, 0x16c39, 0x1c910, 0x0a5a1, 0x0d419, 0x1ca10, 0x014a1,
-        0x0a349, 0x10209, 0x1c9f0, 0x14320, 0x14308, 0x14318,
-    ] {
-        push(find(reg, 0)?);
-    }
-    push(find(0x1c880, 1)?);
-    push(find(0x1c898, 1)?);
-    if n != TA_REGISTERS_25G83 + scs || out[TA_SLOT_INDEX_25G83 as usize + scs].reg != 0x14308 {
+    let n = TA_REGISTERS_25G83 + scs;
+    if out[TA_SLOT_INDEX_25G83 as usize + scs].reg != 0x14308 {
         return Err(EINVAL);
     }
     Ok((out, n))
@@ -1278,14 +1330,25 @@ impl TaDescriptor {
     }
 
     fn write_with(&mut self, args: &RenderArgs<'_>, geometry: &Geometry, words: &PassWords) -> Result {
+        enum TaRegs {
+            G17P([RegisterWrite; TA_REGISTERS_MAX]),
+            V25G83([RegisterWrite; TA_REGISTERS_25G83 + 1], usize),
+        }
+
         let pass = args.pass;
         let resources = args.resources;
-        let registers = ta_registers(args, geometry, words)?;
         let deflake_2a0_offset =
             user_offset32(offset_va(resources.deflake_va, args.deflake.sub[1])?)?;
         let array_va = offset_va(args.ta.descriptor_va, Self::ARRAY_OFFSET)?;
         let sampler_max = sampler_max(pass.sampler_count)?;
         let stamp_value = args.stamp_value();
+        let scs_register = args.ray_query[0].scratch.enabled();
+        let ta_regs = if args.programs == RegisterPrograms::V25G83 {
+            let (registers, count) = ta_registers_25g83(args, geometry, words)?;
+            TaRegs::V25G83(registers, count)
+        } else {
+            TaRegs::G17P(ta_registers(args, geometry, words)?)
+        };
 
         clear(self);
         self.tag = CommandTag::Tiling as u32;
@@ -1296,17 +1359,21 @@ impl TaDescriptor {
         self.pb_va = resources.pb_va;
         self.scene_va = resources.scene_va;
         self.scene_end_va = resources.scene_end_va;
-        let scs_register = args.ray_query[0].scratch.enabled();
-        self.checkpoints = TA_CHECKPOINTS.map(|count| count + u16::from(scs_register));
         self.unk_48 = (args.ordinal as u32).wrapping_add((args.ordinal / 2) as u32);
-        if args.programs == RegisterPrograms::V25G83 {
-            self.checkpoints = TA_CHECKPOINTS_25G83.map(|count| count + u16::from(scs_register));
-            let (registers, count) = ta_registers_25g83(args, geometry, words)?;
-            self.registers.set(array_va, &registers[..count])?;
-        } else if scs_register {
-            self.registers.set(array_va, &registers)?;
-        } else {
-            self.registers.set_without(array_va, &registers, TA_SCS_ENABLE_INDEX)?;
+        match &ta_regs {
+            TaRegs::V25G83(registers, count) => {
+                self.checkpoints = TA_CHECKPOINTS_25G83.map(|c| c + u16::from(scs_register));
+                self.registers.set(array_va, &registers[..*count])?;
+            }
+            TaRegs::G17P(registers) => {
+                self.checkpoints = TA_CHECKPOINTS.map(|c| c + u16::from(scs_register));
+                if scs_register {
+                    self.registers.set(array_va, registers)?;
+                } else {
+                    self.registers
+                        .set_without(array_va, registers, TA_SCS_ENABLE_INDEX)?;
+                }
+            }
         }
         self.tpc_va = resources.tpc_va;
         self.tpc_size = resources.tpc_size;
@@ -1662,16 +1729,18 @@ fn write_fragment_descriptor(
     let extra = u16::from(scs_register);
     desc.checkpoints = FRAGMENT_CHECKPOINTS.map(|count| count + extra);
     desc.entries = FRAGMENT_REGISTERS as u16 + extra;
-    let registers = fragment_registers(args, geometry, words);
     if args.programs == RegisterPrograms::V25G83 {
         desc.checkpoints = FRAGMENT_CHECKPOINTS_25G83.map(|count| count + extra);
         desc.entries = FRAGMENT_REGISTERS_25G83 as u16 + extra;
         let (registers, count) = fragment_registers_25g83(args, geometry, words)?;
         desc.arrays[0].set(arrays[0], &registers[..count])?;
-    } else if scs_register {
-        desc.arrays[0].set(arrays[0], &registers)?;
     } else {
-        desc.arrays[0].set_without(arrays[0], &registers, FRAGMENT_SCS_ENABLE_INDEX)?;
+        let registers = fragment_registers(args, geometry, words);
+        if scs_register {
+            desc.arrays[0].set(arrays[0], &registers)?;
+        } else {
+            desc.arrays[0].set_without(arrays[0], &registers, FRAGMENT_SCS_ENABLE_INDEX)?;
+        }
     }
     desc.arrays[1].set(arrays[1], &partial_store_registers(pass, words))?;
     desc.arrays[2].set(arrays[2], &partial_resume_registers(pass, words))?;
