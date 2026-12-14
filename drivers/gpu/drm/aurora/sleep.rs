@@ -3,13 +3,67 @@
 //! Stage A controlled same-driver warm firmware restart across true deep sleep (S2R).
 //!
 //! Keeps `drm_aurora` pinned (`retain_module`, `suppress_bind_attrs`) and never drops live pins
-//! or forces unload. Initially scoped to J773g (T8132 / G16G single-ASC), gated on an explicit
+//! or forces unload. J773g (G16G) and J700 (G17P) require an explicit
 //! privileged one-shot arm, strict zero-client / zero-quarantine quiescence, and affirmative
 //! physical-wake evidence (`pm_resume_via_firmware()` plus boot-object resume counter advance).
 
 use kernel::prelude::*;
 
 use crate::chip::ChipSpec;
+
+pub(crate) fn supported(spec: &ChipSpec) -> bool {
+    if spec.is_classic() {
+        spec.chip_id == 0x8132
+    } else {
+        spec.chip_id == 0x8140
+            && !spec.is_m5_family()
+            && spec.hal_gen == 200
+            && spec.has_flag(crate::chip::CHIP_F_DUAL_ASC)
+            && spec.has_flag(crate::chip::CHIP_F_FABRIC_BRIDGE)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Asc {
+    Gfx,
+    Gfx1,
+}
+
+/// The commit polls both peers, then stops both in this order. GFX needs GFX1 for IOP IDLE.
+pub(crate) const STOP_ORDER: [Asc; 2] = [Asc::Gfx, Asc::Gfx1];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WakeStep {
+    Raise,
+    Bridge,
+    Auto,
+    Pmp,
+    Gating,
+    Rings,
+    Restart(Asc),
+    PowerOnDone(Asc),
+}
+
+/// Both RTKit handshakes must complete before either POWER_ON_DONE notification.
+pub(crate) fn wake_g17p(mut run: impl FnMut(WakeStep) -> Result) -> Result {
+    use WakeStep::*;
+
+    for step in [
+        Raise,
+        Bridge,
+        Auto,
+        Pmp,
+        Gating,
+        Rings,
+        Restart(Asc::Gfx1),
+        Restart(Asc::Gfx),
+        PowerOnDone(Asc::Gfx),
+        PowerOnDone(Asc::Gfx1),
+    ] {
+        run(step)?;
+    }
+    Ok(())
+}
 
 const FABRIC_BASE: usize = 0x0100_0000;
 const FABRIC_SIZE: usize = 0x1000;
@@ -239,6 +293,10 @@ impl StageAController {
         matches!(self.state, StageAState::Quiesced { .. })
     }
 
+    pub(crate) fn can_restart(&self, spec: &ChipSpec) -> bool {
+        supported(spec) && (!spec.is_classic() || self.fabric.is_valid())
+    }
+
     /// Arm a one-shot controlled restart across the next genuine deep sleep.
     pub(crate) fn arm(
         &mut self,
@@ -330,6 +388,15 @@ impl StageAController {
         }
     }
 
+    /// The domain could not be lowered again after a dark wake.
+    pub(crate) fn park_failed(&mut self) {
+        if matches!(self.state, StageAState::Stopped { .. }) {
+            let reason = "park_failed";
+            self.state = StageAState::FailedPinned { reason };
+            self.last_outcome = reason;
+        }
+    }
+
     /// Roll back `Quiesced -> Armed` if registering the commit-time stop hook failed in `.prepare`.
     pub(crate) fn abort_prepare_before_commit(&mut self) {
         if let StageAState::Quiesced {
@@ -367,6 +434,12 @@ impl StageAController {
         };
 
         let stopped = already_stopped || commit_ran;
+        if !stopped && (resumed_via_firmware || post_resume_count > pre_resume_count) {
+            let reason = "missing_commit";
+            self.state = StageAState::FailedPinned { reason };
+            self.last_outcome = reason;
+            return CompleteAction::PinFailed { reason };
+        }
         if !stopped {
             /* Sleep aborted before the commit-time stop ran: firmware was never stopped. */
             self.state = StageAState::Running;

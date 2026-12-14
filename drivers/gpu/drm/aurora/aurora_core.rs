@@ -14476,6 +14476,126 @@ mod tests {
     }
 
     #[test]
+    fn test_stage_a_eligibility() {
+        use sleep::{FabricSnapshot, StageAController, StageAQuiescence};
+
+        let quiet = StageAQuiescence { healthy: true, ..Default::default() };
+        let classic = ok!(chip::lookup_by_id(0x8132));
+        let neo = ok!(chip::lookup_by_id(0x8140));
+        let mut ctl = StageAController::new();
+        assert_eq!(ctl.arm(ctl.can_restart(classic), quiet, 0), Err(EOPNOTSUPP));
+        assert!(ctl.arm(ctl.can_restart(neo), quiet, 0).is_ok());
+        ok!(ctl.cancel());
+        ctl.fabric = FabricSnapshot::capture(classic, 0x0100_1000, |_| 1);
+        assert!(ctl.arm(ctl.can_restart(classic), quiet, 0).is_ok());
+        ok!(ctl.cancel());
+        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
+            assert_eq!(ctl.arm(ctl.can_restart(spec), quiet, 0), Err(EOPNOTSUPP));
+        }
+    }
+
+    #[test]
+    fn test_stage_a_dual_asc_order_and_failures() {
+        use sleep::Asc::{Gfx, Gfx1};
+        use sleep::WakeStep::*;
+        use sleep::{CompleteAction, StageAController, StageAQuiescence, StageAState};
+
+        let quiet = StageAQuiescence { healthy: true, ..Default::default() };
+        let mut ctl = StageAController::new();
+        let neo = ok!(chip::lookup_by_id(0x8140));
+        let generation = ok!(ctl.arm(ctl.can_restart(neo), quiet, 9));
+        ok!(ctl.begin_prepare(true, quiet, 9));
+        assert_eq!(sleep::STOP_ORDER, [Gfx, Gfx1]);
+
+        let mut abort = ctl;
+        abort.abort_prepare_before_commit();
+        assert!(matches!(abort.state(), StageAState::Armed { .. }));
+        ok!(abort.begin_prepare(true, quiet, 9));
+        assert_eq!(abort.on_complete(false, false, false, 9, false),
+                   CompleteAction::AbortedBeforeStop);
+        assert!(abort.allows_open());
+        for (ran, ok) in [(false, false), (true, false)] {
+            let mut failed = ctl;
+            assert!(matches!(failed.on_complete(ran, ok, true, 10, false),
+                             CompleteAction::PinFailed { .. }));
+            assert!(!failed.allows_open());
+        }
+
+        assert_eq!(ctl.on_complete(true, true, true, 10, false),
+                   CompleteAction::WarmRestart { generation });
+        let expected = [
+            Raise, Bridge, Auto, Pmp, Gating, Rings, Restart(Gfx1), Restart(Gfx),
+            PowerOnDone(Gfx), PowerOnDone(Gfx1),
+        ];
+        for fail in 0..=expected.len() {
+            let mut attempt = ctl;
+            let mut seen = [None; 10];
+            let mut count = 0;
+            let result = sleep::wake_g17p(|step| {
+                if let Some(slot) = seen.get_mut(count) {
+                    *slot = Some(step);
+                }
+                count += 1;
+                if count == fail + 1 { Err(EIO) } else { Ok(()) }
+            });
+            let n = (fail + 1).min(expected.len());
+            assert_eq!(count, n);
+            assert_eq!(&seen[..n], &expected.map(Some)[..n]);
+            attempt.finish_restart(result.is_ok());
+            if fail == expected.len() {
+                assert_eq!(attempt.state(), StageAState::Running);
+                assert_eq!(attempt.epoch(), 1);
+            } else {
+                assert!(matches!(attempt.state(), StageAState::FailedPinned { .. }));
+                assert_eq!(attempt.epoch(), 0);
+                assert!(!attempt.allows_open());
+            }
+        }
+    }
+
+    #[test]
+    fn test_stage_a_cached_pool_restart() {
+        use CachedFamily::{Context, Descriptor, Qrec};
+
+        let mut pool = fw::FwPoolInner::default();
+        let sizes = [0xc000, 0xc000, fw::SKSM_RENDER_QUEUE_SIZE];
+        let mut previous = [0; 3];
+        for cycle in 0..4 {
+            for (i, family) in [Context, Descriptor, Qrec].into_iter().enumerate() {
+                let size = sizes[i];
+                assert!(pool.reserve_cached(family, size));
+                pool.stats.allocated(family, true);
+                let va = ok!(pool.alloc_va(size));
+                if cycle != 0 {
+                    assert_eq!(va, previous[i]);
+                }
+                previous[i] = va;
+                pool.retain(fw::RetainedFwObj::kunit_entry(family, 17, true));
+            }
+            assert_eq!(pool.cached.total_objs, 3);
+            assert_eq!(pool.stats.qrec_retained, 1);
+            let retained = pool.release_cached();
+            assert_eq!(retained.len(), 3);
+            assert!(pool.cached.is_released());
+            assert!(!pool.reserve_cached(Qrec, sizes[2]));
+            assert_eq!(pool.cached.total_objs, 0);
+            assert_eq!(pool.cached.qrec_count, 0);
+            assert_eq!(pool.cached.ctx_count, 0);
+            assert_eq!(pool.cached.desc_bytes, 0);
+            assert_eq!(pool.stats.qrec_fresh, 0);
+            assert_eq!(pool.stats.qrec_retained, 0);
+            assert_eq!(pool.stats.ctx_retained, 0);
+            assert_eq!(pool.stats.desc_retained, 0);
+            for (va, size) in previous.into_iter().zip(sizes) {
+                pool.return_va(va, size);
+            }
+            pool.cached.reset();
+            assert!(pool.take_qrec(u64::MAX, u64::MAX).is_none());
+            assert!(pool.take_ctx(u64::MAX).is_none());
+        }
+    }
+
+    #[test]
     fn test_stage_a_fabric_restore() {
         use core::cell::Cell;
         use sleep::FabricSnapshot;
@@ -14687,6 +14807,10 @@ mod tests {
         );
         assert!(matches!(ctl.state(), StageAState::Stopped { .. }));
         assert_eq!(ctl.begin_prepare(true, quiet, 7), Ok(PrepareAction::KeepParked));
+        let mut failed = ctl;
+        failed.park_failed();
+        assert!(matches!(failed.state(), StageAState::FailedPinned { .. }));
+        assert_eq!(failed.cancel(), Err(EBUSY));
         let mut aborted = ctl;
         assert_eq!(
             aborted.on_complete(false, false, true, 7, false),

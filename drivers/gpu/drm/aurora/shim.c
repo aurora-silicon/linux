@@ -62,9 +62,7 @@
 #if IS_REACHABLE(CONFIG_APPLE_PMP)
 #include <linux/soc/apple/pmp-display.h>
 #endif
-#if IS_REACHABLE(CONFIG_APPLE_PMP_REPORT)
 #include <linux/soc/apple/pmp-report.h>
-#endif
 
 #include "sleep.h"
 
@@ -938,6 +936,22 @@ void aurora_shim_work_disable(void *work_ctx)
 
 	if (item)
 		disable_work_sync(&item->work);
+}
+
+void aurora_shim_work_flush(void *work_ctx)
+{
+	struct aurora_work_ctx *item = work_ctx;
+
+	if (item)
+		flush_work(&item->work);
+}
+
+void aurora_shim_work_enable(void *work_ctx)
+{
+	struct aurora_work_ctx *item = work_ctx;
+
+	if (item)
+		enable_work(&item->work);
 }
 
 void aurora_shim_work_destroy(void *work_ctx)
@@ -3612,7 +3626,7 @@ void *aurora_shim_memcg_active(void)
 #endif
 }
 
-/* Stage A deep-sleep-assisted controlled warm restart (J773g / G16G). */
+/* Stage A deep-sleep-assisted controlled warm restart (J773g and J700). */
 
 #define AURORA_PS_AUTO_ENABLE	BIT(28)
 #define AURORA_PS_AUTO		GENMASK(27, 24)
@@ -3728,7 +3742,7 @@ u64 aurora_shim_sleep_resume_count(void)
 	return apple_sleep_resume_count();
 }
 
-static struct device_node *aurora_g16_ps_node(struct device *dev)
+static struct device_node *aurora_sleep_ps_node(struct device *dev)
 {
 	struct device_node *np, *next;
 
@@ -3741,9 +3755,9 @@ static struct device_node *aurora_g16_ps_node(struct device *dev)
 	return np;
 }
 
-static int aurora_g16_ps_regmap(struct device *dev, struct regmap **regmap, u32 *offset)
+static int aurora_sleep_ps_regmap(struct device *dev, struct regmap **regmap, u32 *offset)
 {
-	struct device_node *np = aurora_g16_ps_node(dev);
+	struct device_node *np = aurora_sleep_ps_node(dev);
 	int ret;
 
 	if (!np)
@@ -3757,7 +3771,7 @@ static int aurora_g16_ps_regmap(struct device *dev, struct regmap **regmap, u32 
 	return ret;
 }
 
-static u32 aurora_g16_ps_on(struct device *dev, u32 val, u32 saved)
+static u32 aurora_sleep_ps_on(struct device *dev, u32 val, u32 saved)
 {
 	u32 ps_auto, ps_min;
 
@@ -3809,63 +3823,69 @@ int aurora_shim_g16_hold_for_snapshot(struct device *dev)
 	return apple_pmgr_ps_set_auto_pm(dev, false);
 }
 
-int aurora_shim_g16_power_lower(struct device *dev)
+int aurora_shim_sleep_power_lower(struct device *dev)
 {
 	struct regmap *regmap;
 	u32 offset, val, cur;
 	int ret;
 
-	ret = aurora_g16_ps_regmap(dev, &regmap, &offset);
+	ret = aurora_sleep_ps_regmap(dev, &regmap, &offset);
 	if (ret)
 		return ret;
 	ret = regmap_read(regmap, offset, &val);
 	if (ret)
 		return ret;
-	regmap_write(regmap, offset,
-		     (val & ~(AURORA_PS_AUTO_ENABLE | AURORA_PS_BUSY |
-			      AURORA_PS_FLAGS | AURORA_PS_TARGET)) |
-		     AURORA_PS_FLAGS);
+	val &= ~(AURORA_PS_AUTO_ENABLE | AURORA_PS_BUSY | AURORA_PS_FLAGS | AURORA_PS_TARGET);
+	ret = regmap_write(regmap, offset, val | AURORA_PS_FLAGS);
+	if (ret)
+		return ret;
 	return regmap_read_poll_timeout(regmap, offset, cur,
 					!FIELD_GET(AURORA_PS_ACTUAL, cur) &&
 					!(cur & AURORA_PS_BUSY),
 					AURORA_PS_POLL_US, AURORA_PS_TIMEOUT_US);
 }
 
-int aurora_shim_g16_power_raise(struct device *dev, u32 saved)
+int aurora_shim_sleep_power_raise(struct device *dev, u32 saved)
 {
 	struct regmap *regmap;
 	u32 offset, val, cur;
 	int ret;
 
-	ret = aurora_g16_ps_regmap(dev, &regmap, &offset);
+	ret = aurora_sleep_ps_regmap(dev, &regmap, &offset);
 	if (ret)
 		return ret;
 	ret = regmap_read(regmap, offset, &val);
 	if (ret)
 		return ret;
-	ret = regmap_write(regmap, offset, aurora_g16_ps_on(dev, val, saved));
+	ret = regmap_write(regmap, offset, aurora_sleep_ps_on(dev, val, saved));
 	if (ret)
 		return ret;
+	/* G17P only waits for ACTIVE. G16 needs exclusive access for fabric restore. */
+	if (of_device_is_compatible(dev->of_node, "apple,agx-t8140"))
+		return regmap_read_poll_timeout(regmap, offset, cur,
+						FIELD_GET(AURORA_PS_ACTUAL, cur) ==
+						AURORA_PS_ACTIVE,
+						AURORA_PS_POLL_US, AURORA_PS_TIMEOUT_US);
 	return regmap_read_poll_timeout(regmap, offset, cur,
 					FIELD_GET(AURORA_PS_ACTUAL, cur) == AURORA_PS_ACTIVE &&
 					!(cur & (AURORA_PS_BUSY | AURORA_PS_AUTO_ENABLE)),
 					AURORA_PS_POLL_US, AURORA_PS_TIMEOUT_US);
 }
 
-int aurora_shim_g16_power_auto_on(struct device *dev, u32 saved)
+int aurora_shim_sleep_power_auto_on(struct device *dev, u32 saved)
 {
 	struct regmap *regmap;
 	u32 offset, val;
 	int ret;
 
-	ret = aurora_g16_ps_regmap(dev, &regmap, &offset);
+	ret = aurora_sleep_ps_regmap(dev, &regmap, &offset);
 	if (ret)
 		return ret;
 	ret = regmap_read(regmap, offset, &val);
 	if (ret)
 		return ret;
 	return regmap_write(regmap, offset,
-			    aurora_g16_ps_on(dev, val, saved) |
+			    aurora_sleep_ps_on(dev, val, saved) |
 			    (saved & AURORA_PS_AUTO_ENABLE));
 }
 
@@ -3874,38 +3894,61 @@ int aurora_shim_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu)
 	return apple_rtkit_sleep_return(rtk, cpu);
 }
 
-bool aurora_shim_stage_a_supported(void)
+bool aurora_shim_stage_a_supported(bool classic)
 {
-	return IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) && of_machine_is_compatible("apple,j773g");
+	return IS_ENABLED(CONFIG_APPLE_SOC_SLEEP) &&
+	       (classic ? of_machine_is_compatible("apple,j773g") :
+			  of_machine_is_compatible("apple,j700"));
 }
 
-struct aurora_g16_commit {
+int aurora_shim_g17_pmp_restore(struct device *dev)
+{
+	struct device_node *np;
+	int ret;
+
+	np = of_parse_phandle(dev->of_node, "apple,pmp-report-entry", 0);
+	if (!np)
+		return -ENODEV;
+	ret = apple_pmp_report_entry_request(np, true);
+	of_node_put(np);
+	return ret;
+}
+
+struct aurora_sleep_commit {
 	struct device *dev;
-	struct apple_rtkit *rtk;
-	void __iomem *cpu;
+	struct aurora_sleep_peer peer[2];
+	void __iomem *cpu[2];
 	void __iomem *ps;
+	void __iomem *bridge;
+	void __iomem *gating;
+	struct device_node *request;
+	unsigned int count;
 	bool ran;
-	int idle_ret;
-	unsigned int idle_us;
-	u32 status;
+	int idle_ret[2];
+	unsigned int idle_us[2];
+	u32 status[2];
 	u32 saved;
 	u32 lowered;
+	int request_ret;
 	int lower_ret;
 };
 
-static void aurora_g16_commit_free(struct aurora_g16_commit *c)
+static void aurora_sleep_commit_free(struct aurora_sleep_commit *c)
 {
-	if (!c)
-		return;
-	if (c->cpu)
-		iounmap(c->cpu);
+	if (c->request) {
+		apple_pmp_report_entry_commit_owned(c->request, false);
+		of_node_put(c->request);
+	}
+	/* G17P borrows both CPU mappings from the mailbox providers. */
+	if (!c->peer[0].mbox && c->cpu[0])
+		iounmap(c->cpu[0]);
 	if (c->ps)
 		iounmap(c->ps);
 	kfree(c);
 }
 
 #if IS_REACHABLE(CONFIG_APPLE_SOC_SLEEP)
-static void __iomem *aurora_g16_map_res(struct device_node *np, const char *name,
+static void __iomem *aurora_sleep_map_res(struct device_node *np, const char *name,
 					u64 offset, size_t len)
 {
 	struct resource res;
@@ -3920,23 +3963,42 @@ static void __iomem *aurora_g16_map_res(struct device_node *np, const char *name
 	return ioremap(res.start + offset, len);
 }
 
-static int aurora_g16_commit_stop(void *data)
+static int aurora_sleep_commit_stop(void *data)
 {
-	struct aurora_g16_commit *c = data;
+	struct aurora_sleep_commit *c = data;
+	unsigned int i;
 	u32 val;
 
 	c->ran = true;
-	c->idle_ret = apple_rtkit_sleep_idle_polled(c->rtk, c->cpu, &c->idle_us);
-	c->status = readl(c->cpu + AURORA_ASC_CPU_STATUS);
-	apple_rtkit_mailbox_recv_off(c->rtk);
-	writel(readl(c->cpu) & ~AURORA_ASC_CPU_RUN, c->cpu);
-	if (readl(c->cpu) & AURORA_ASC_CPU_RUN)
-		c->idle_ret = -EIO;
+	/*
+	 * J700 must not raise ps_gfx at commit. GFX needs GFX1 to answer
+	 * IOP IDLE. Poll both in that order before clearing either RUN bit.
+	 */
+	for (i = 0; i < c->count; i++)
+		c->idle_ret[i] = apple_rtkit_sleep_idle_polled(c->peer[i].rtk, c->cpu[i],
+							       &c->idle_us[i]);
+	for (i = 0; i < c->count; i++) {
+		c->status[i] = readl(c->cpu[i] + AURORA_ASC_CPU_STATUS);
+		apple_rtkit_mailbox_recv_off(c->peer[i].rtk);
+		if (c->peer[i].mbox)
+			apple_mbox_ascwrap_v6_stop_cpu_atomic(c->peer[i].mbox);
+		else
+			writel(readl(c->cpu[i]) & ~AURORA_ASC_CPU_RUN, c->cpu[i]);
+		if (readl(c->cpu[i]) & AURORA_ASC_CPU_RUN)
+			c->idle_ret[i] = -EIO;
+		if (!i && c->gating)
+			writel(readl(c->gating) | BIT(2), c->gating);
+	}
+	if (c->request)
+		c->request_ret = apple_pmp_report_entry_withdraw_polled(c->request);
 
 	val = readl(c->ps);
 	c->saved = val;
 	writel(val & ~(AURORA_PS_AUTO_ENABLE | AURORA_PS_BUSY | AURORA_PS_FLAGS), c->ps);
-
+	if (c->bridge) {
+		writel(readl(c->bridge) & ~BIT(0), c->bridge);
+		writel(readl(c->bridge + 4) & ~BIT(0), c->bridge + 4);
+	}
 	val = readl(c->ps);
 	writel((val & ~(AURORA_PS_AUTO_ENABLE | AURORA_PS_BUSY |
 			AURORA_PS_FLAGS | AURORA_PS_TARGET)) |
@@ -3945,74 +4007,97 @@ static int aurora_g16_commit_stop(void *data)
 						 !FIELD_GET(AURORA_PS_ACTUAL, c->lowered) &&
 						 !(c->lowered & AURORA_PS_BUSY),
 						 10, AURORA_PS_TIMEOUT_US);
-	return (c->idle_ret || c->lower_ret) ? 1 : 0;
+	return c->idle_ret[0] || c->idle_ret[1] || c->request_ret || c->lower_ret;
 }
 #endif
 
-void *aurora_shim_g16_commit_prepare(struct device *dev, struct apple_rtkit *rtk)
+void *aurora_shim_sleep_commit_prepare(struct device *dev, const struct aurora_sleep_peer *peers,
+				       void __iomem *bridge, void __iomem *gating)
 {
 #if IS_REACHABLE(CONFIG_APPLE_SOC_SLEEP)
-	struct aurora_g16_commit *c;
+	struct aurora_sleep_commit *c;
 	struct device_node *np;
+	unsigned int i;
 	u32 offset;
-	int ret;
+	int ret = -ENODEV;
 
-	if (!dev || !rtk || !dev->of_node)
+	if (!dev || !dev->of_node || !peers[0].rtk)
 		return ERR_PTR(-EINVAL);
 	c = kzalloc_obj(*c);
 	if (!c)
 		return ERR_PTR(-ENOMEM);
 	c->dev = dev;
-	c->rtk = rtk;
-	c->cpu = aurora_g16_map_res(dev->of_node, "asc", AURORA_ASC_CPU_CONTROL, 8);
-	np = aurora_g16_ps_node(dev);
+	memcpy(c->peer, peers, sizeof(c->peer));
+	np = aurora_sleep_ps_node(dev);
 	if (np && !of_property_read_u32(np, "reg", &offset) && np->parent)
-		c->ps = aurora_g16_map_res(np->parent, NULL, offset, 4);
+		c->ps = aurora_sleep_map_res(np->parent, NULL, offset, 4);
 	of_node_put(np);
-	if (!c->cpu || !c->ps) {
-		aurora_g16_commit_free(c);
-		return ERR_PTR(-ENODEV);
+	if (!c->ps)
+		goto err;
+	if (bridge) {
+		c->count = 2;
+		c->bridge = bridge;
+		c->gating = gating;
+		if (!gating || !peers[1].rtk)
+			goto err;
+		for (i = 0; i < c->count; i++) {
+			c->cpu[i] = apple_mbox_ascwrap_v6_cpu_control(peers[i].mbox);
+			if (!c->cpu[i])
+				goto err;
+		}
+		np = of_parse_phandle(dev->of_node, "apple,pmp-report-entry", 0);
+		if (!np)
+			goto err;
+		ret = apple_pmp_report_entry_commit_owned(np, true);
+		if (ret) {
+			of_node_put(np);
+			goto err;
+		}
+		c->request = np;
+	} else {
+		c->count = 1;
+		c->cpu[0] = aurora_sleep_map_res(dev->of_node, "asc", AURORA_ASC_CPU_CONTROL, 8);
+		if (!c->cpu[0])
+			goto err;
 	}
-	ret = apple_sleep_coproc_register_first(dev, aurora_g16_commit_stop, c);
-	if (ret) {
-		aurora_g16_commit_free(c);
-		return ERR_PTR(ret);
-	}
+	ret = apple_sleep_coproc_register_first(dev, aurora_sleep_commit_stop, c);
+	if (ret)
+		goto err;
 	apple_sleep_coproc_set_ready(dev, true);
 	return c;
+err:
+	aurora_sleep_commit_free(c);
+	return ERR_PTR(ret);
 #else
 	return ERR_PTR(-EOPNOTSUPP);
 #endif
 }
 
-bool aurora_shim_g16_commit_finish(void *ptr, u32 *saved, bool *ok_out)
+bool aurora_shim_sleep_commit_finish(void *ptr, u32 *saved, bool *ok_out)
 {
-	struct aurora_g16_commit *c = ptr;
+	struct aurora_sleep_commit *c = ptr;
 	bool stopped = false;
 
-	if (ok_out)
-		*ok_out = false;
+	*ok_out = false;
 	if (!c)
 		return false;
 #if IS_REACHABLE(CONFIG_APPLE_SOC_SLEEP)
 	stopped = apple_sleep_coproc_stopped(c->dev) || c->ran;
 	apple_sleep_coproc_unregister(c->dev);
 	if (c->ran) {
-		if (c->idle_ret || c->lower_ret)
+		*saved = c->saved;
+		*ok_out = !c->idle_ret[0] && !c->idle_ret[1] && !c->request_ret && !c->lower_ret;
+		if (!*ok_out)
 			dev_warn(c->dev,
-				 "Stage A commit stop error: idle=%d lower=%d status=%#x ps=%#x->%#x\n",
-				 c->idle_ret, c->lower_ret, c->status, c->saved, c->lowered);
+				 "Stage A stop: idle=%d/%d PMP=%d lower=%d status=%#x/%#x ps=%#x->%#x\n",
+				 c->idle_ret[0], c->idle_ret[1], c->request_ret, c->lower_ret,
+				 c->status[0], c->status[1], c->saved, c->lowered);
 		else
-			dev_info(c->dev,
-				 "Stage A commit stop ok: idle_us=%u status=%#x ps=%#x->%#x\n",
-				 c->idle_us, c->status, c->saved, c->lowered);
-		if (saved)
-			*saved = c->saved;
-		if (ok_out)
-			*ok_out = (c->idle_ret == 0 && c->lower_ret == 0);
+			dev_info(c->dev, "Stage A stopped: idle_us=%u/%u ps=%#x->%#x\n",
+				 c->idle_us[0], c->idle_us[1], c->saved, c->lowered);
 	}
 #endif
-	aurora_g16_commit_free(c);
+	aurora_sleep_commit_free(c);
 	return stopped;
 }
 
