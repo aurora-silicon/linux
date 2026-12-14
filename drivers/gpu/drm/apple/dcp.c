@@ -4721,15 +4721,20 @@ void dcp_link_recovery_done(struct apple_dcp *dcp)
 
 /*
  * A display attached again DCP_HOTPLUG_REPLUG_GAP or longer after an
- * unplug began, a replug, gets its link recoveries back.
+ * unplug began, a replug, gets its link recoveries and its retrain power
+ * cycles back: it may be another display, and one display's spent budgets
+ * are not the next one's. A sink whose HPD bounces back sooner keeps them
+ * spent, so that its bounces stay bounded.
  */
 static void dcp_link_recovery_replugged_locked(struct apple_dcp *dcp)
 {
 	lockdep_assert_held(&dcp->relink_lock);
 	if (dcp->link_recovery_unplug_at &&
 	    time_after_eq(jiffies, dcp->link_recovery_unplug_at +
-			  DCP_HOTPLUG_REPLUG_GAP))
+			  DCP_HOTPLUG_REPLUG_GAP)) {
 		dcp->link_recovery_tries = 0;
+		WRITE_ONCE(dcp->tunnel_power_cycles, 0);
+	}
 	dcp->link_recovery_unplug_at = 0;
 }
 

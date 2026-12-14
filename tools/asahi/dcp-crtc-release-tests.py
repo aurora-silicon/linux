@@ -59,6 +59,9 @@ if '--recovery-ignores-unplug' in sys.argv:
     mutate('dcp.c', 'if (unplugged || dcp->typec_cable_connected ||', 'if ((unplugged && false) || dcp->typec_cable_connected ||')
 if '--recovery-bounce-resets' in sys.argv:
     mutate('dcp.c', '\t\t\t  DCP_HOTPLUG_REPLUG_GAP))', '\t\t\t  0))')
+if '--recovery-replug-keeps-power-cycles' in sys.argv:
+    mutate('dcp.c', '\t\tWRITE_ONCE(dcp->tunnel_power_cycles, 0);\n\t}\n\tdcp->link_recovery_unplug_at = 0;',
+           '\t}\n\tdcp->link_recovery_unplug_at = 0;')
 if '--recovery-unguarded-rollback' in sys.argv:
     mutate('dcp.c', '\t\t\tif (dcp->link_recovery_tries == tries)\n\t\t\t\tdcp->link_recovery_tries--;\n',
            '\t\t\tdcp->link_recovery_tries--;\n')
@@ -253,6 +256,7 @@ struct apple_dcp {
 	bool ext_idle_paused, crashed, typec_hpd_held, typec_follow_retiring;
 	u64 typec_generation, external_retries, tb_generation;
 	u32 typec_unplugs, typec_reconnect_tries, link_recovery_tries;
+	unsigned int tunnel_power_cycles;
 	int modesets_done, link_recovery_snap, typec_iomfb_hpd_ready;
 	struct { bool changing; } mode_state;
 	void *avep, *hdmi_hpd, *tb_dpin_ctx, *tb_dpin_set_active;
@@ -600,16 +604,19 @@ int main(void)
 	check("a sink IRQ the firmware did not take keeps it", kept());
 
 	reset(); dcp.typec_modeset_failed = dcp.link_recovery_unplug = true;
-	dcp.link_recovery_tries = 4; dcp.link_recovery_wq.work.pending = true;
+	dcp.link_recovery_tries = 4; dcp.tunnel_power_cycles = 2;
+	dcp.link_recovery_wq.work.pending = true;
 	unplug();
 	check("a display that leaves forgets the failed mode set of the one before",
 	      released() && !dcp.typec_modeset_failed && !dcp.link_recovery_unplug &&
 	      !dcp.link_recovery_wq.work.pending && dcp.link_recovery_unplug_at);
 	now_jiffies += 1000; replug();
 	check("a sink whose HPD bounces keeps its spent tries",
-	      dcp.link_recovery_tries == 4 && !dcp.link_recovery_unplug_at);
+	      dcp.link_recovery_tries == 4 && dcp.tunnel_power_cycles == 2 &&
+	      !dcp.link_recovery_unplug_at);
 	unplug(); now_jiffies += 3000; replug(); now_jiffies = 1000;
-	check("a display replugged gets its tries back", !dcp.link_recovery_tries);
+	check("a display replugged gets its tries back",
+	      !dcp.link_recovery_tries && !dcp.tunnel_power_cycles);
 
 	/* Every mode set keeps failing: 4 tries, 2, 4, 8 and 16 s apart, then none. */
 	{

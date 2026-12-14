@@ -3449,7 +3449,7 @@ static void dcp_typec_modeset_done(struct apple_dcp *dcp, int ret)
 		 */
 		dcp_link_recovery_done(dcp);
 		WRITE_ONCE(dcp->typec_modeset_failed, false);
-		dcp->tunnel_power_cycles = 0;
+		WRITE_ONCE(dcp->tunnel_power_cycles, 0);
 	}
 }
 
@@ -3531,11 +3531,14 @@ static int dcp_retrain_active_crtc(struct apple_connector *connector,
 			 */
 			if (!ret && !crtc->state->active && !counted &&
 			    dcp_retrain_power_cycles(dcp)) {
+				unsigned int cycles =
+					READ_ONCE(dcp->tunnel_power_cycles) + 1;
+
 				counted = true;
-				dcp->tunnel_power_cycles++;
+				WRITE_ONCE(dcp->tunnel_power_cycles, cycles);
 				dev_info(dcp->dev,
 					 "retrain: power-cycling the CRTC (%u/%u)\n",
-					 dcp->tunnel_power_cycles,
+					 cycles,
 					 DCP_TUNNEL_POWER_CYCLES);
 			}
 			if (!ret && !crtc->state->active)
@@ -4108,7 +4111,7 @@ void dcp_hotplug(struct work_struct *work)
 	dev_info(dcp->dev, "%s() connected:%d valid_mode:%d nr_modes:%u\n", __func__,
 		 connector->connected, READ_ONCE(dcp->mode_state.valid), dcp->nr_modes);
 	if (READ_ONCE(dcp->mode_state.valid))
-		dcp->tunnel_power_cycles = 0;
+		WRITE_ONCE(dcp->tunnel_power_cycles, 0);
 	/*
 	 * T604x: HPD went low, as when a sink just woken asserts it again with its full
 	 * mode list: the plug that follows reads that list, so a link recovery
@@ -4187,7 +4190,7 @@ void dcp_hotplug(struct work_struct *work)
 		   /* T6040 S2R: applied again once the link work is through. */
 		   !READ_ONCE(dcp->ext_relinking) &&
 		   (!dcp_uses_t6020_tunnel_flow(dcp) ||
-		    dcp->tunnel_power_cycles < DCP_TUNNEL_POWER_CYCLES)) {
+		    READ_ONCE(dcp->tunnel_power_cycles) < DCP_TUNNEL_POWER_CYCLES)) {
 		/*
 		 * A rebuilt T6020 tunnel and a Type-C output whose last mode set
 		 * failed are power cycled here; so is a fixed HDMI display whose
@@ -4203,7 +4206,7 @@ void dcp_hotplug(struct work_struct *work)
 		bool hdmi_cycle = xchg(&dcp->hdmi_hpd_retrain, false);
 		bool power_cycle = hdmi_cycle ||
 				   (dcp_retrain_power_cycles(dcp) &&
-				    dcp->tunnel_power_cycles < DCP_TUNNEL_POWER_CYCLES);
+				    READ_ONCE(dcp->tunnel_power_cycles) < DCP_TUNNEL_POWER_CYCLES);
 
 		if (!power_cycle && !dcp_hotplug_mark_bad(dcp, connector))
 			goto notify;

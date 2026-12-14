@@ -244,6 +244,7 @@ ASAHI_TESTS = {
                                   (['--recovery-during-modeset'], KILL),
                                   (['--recovery-ignores-unplug'], KILL),
                                   (['--recovery-bounce-resets'], KILL),
+                                  (['--recovery-replug-keeps-power-cycles'], KILL),
                                   (['--recovery-beside-relink'], KILL),
                                   (['--recovery-busy-gives-up'], KILL),
                                   (['--recovery-forgets-connect'], KILL),
