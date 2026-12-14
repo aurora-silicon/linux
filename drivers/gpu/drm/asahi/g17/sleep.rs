@@ -58,23 +58,49 @@ unsafe extern "C" {
     fn asahi_g17_commit_stops_firmware() -> bool;
 }
 
-/// Hold the snapshot here until a successful boot hands shutdown to the session.
-/// On error the firmware locals (including both RTKit clients) drop before the guard.
-pub(super) fn power_for_probe(
-    dev: &device::Device,
-) -> Result<kernel::types::ScopeGuard<Option<Carried>, impl FnOnce(Option<Carried>) + '_>> {
+/// Drops after the boot locals, including both RTKit clients.
+pub(super) struct Probe<'a> {
+    dev: &'a device::Device,
+    memory: Option<Carried>,
+    unwind: bool,
+}
+
+impl Probe<'_> {
+    pub(super) fn boot_primary(&mut self, primary: &mut super::Coprocessor) -> Result {
+        let result = primary.boot();
+        // The CPU can write memory even if the subsequent RTKit handshake fails.
+        self.unwind |= primary.running;
+        result
+    }
+
+    /// A retained session can still access the mappings even on boot failure.
+    pub(super) fn retain_session(&mut self) {
+        self.unwind = false;
+    }
+
+    pub(super) fn dismiss(mut self) -> Option<Carried> {
+        self.unwind = false;
+        self.memory.take()
+    }
+}
+
+impl Drop for Probe<'_> {
+    fn drop(&mut self) {
+        if self.unwind {
+            power_off_after_stop(self.dev, self.memory.take());
+        }
+    }
+}
+
+pub(super) fn power_for_probe(dev: &device::Device) -> Result<Probe<'_>> {
     // SAFETY: `dev` is the live GPU device.
     let raised = unsafe { asahi_g17_power_for_probe(dev.as_raw().cast()) };
     kernel::error::to_result(raised)?;
-    let mut guard = kernel::types::ScopeGuard::new_with_data(None, move |memory| {
-        if raised > 0 {
-            power_off_after_stop(dev, memory);
-        }
-    });
-    *guard = Some(crate::boot_memory::prepare(dev).inspect_err(|e| {
+    let mut probe = Probe { dev, memory: None, unwind: raised > 0 };
+    probe.memory = Some(crate::boot_memory::prepare(dev).inspect_err(|e| {
         dev_err!(dev, "GPU firmware snapshot failed: {:?}\n", e)
     })?);
-    Ok(guard)
+    Ok(probe)
 }
 
 fn power_off_after_stop(dev: &device::Device, memory: Option<Carried>) {

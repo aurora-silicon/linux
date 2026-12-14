@@ -2272,7 +2272,7 @@ impl Gpu {
         regs: regs::G17Resources,
     ) -> Result<Arc<Gpu>> {
         // A probe after an unbind finds the domain off.
-        let probe = sleep::power_for_probe(pdev.as_ref())?;
+        let mut probe = sleep::power_for_probe(pdev.as_ref())?;
         let id = regs.get_g17_id()?;
         let active_cores: u32 = id.core_masks.iter().map(|mask| mask.count_ones()).sum();
         let (variant, build_cfg) =
@@ -2575,7 +2575,7 @@ impl Gpu {
             },
             GFP_KERNEL,
         )?;
-        let firmware = Self::boot(pdev, dev, cfg, regs, geometry, &gpu.shared)?;
+        let firmware = Self::boot(pdev, dev, cfg, regs, geometry, &gpu.shared, &mut probe)?;
         *gpu.shared.boot_memory.lock() = probe.dismiss();
         gpu.shared
             .port
@@ -2837,6 +2837,7 @@ impl Gpu {
         regs: regs::G17Resources,
         geometry: mmu::UatGeometry,
         shared: &Arc<Shared>,
+        probe: &mut sleep::Probe<'_>,
     ) -> Result<KBox<Firmware>> {
         if cfg.profile != FirmwareProfile::M5PublishedRoots {
             return Err(ENODEV);
@@ -2963,6 +2964,7 @@ impl Gpu {
         // session's callbacks run this module's code, so the module is pinned first; once its
         // removal has begun nothing is started and the session is freed unstarted.
         retain_session().inspect_err(at("module pin"))?;
+        probe.retain_session();
         let mut retained = core::mem::ManuallyDrop::new(firmware);
         let session = &mut **retained;
         // M5 renders take 64-byte metrics records.
@@ -3080,9 +3082,10 @@ impl Gpu {
         regs: regs::G17Resources,
         geometry: mmu::UatGeometry,
         shared: &Arc<Shared>,
+        probe: &mut sleep::Probe<'_>,
     ) -> Result<KBox<Firmware>> {
         if cfg.profile.is_m5() {
-            return Self::boot_m5(pdev, dev, cfg, regs, geometry, shared);
+            return Self::boot_m5(pdev, dev, cfg, regs, geometry, shared, probe);
         }
         let at = |step: &'static str| {
             move |e: &Error| dev_err!(dev.as_ref(), "G17 boot failed at {}: {:?}\n", step, e)
@@ -3176,7 +3179,7 @@ impl Gpu {
             GFP_KERNEL,
         ).inspect_err(at("session"))?;
         let session = &mut *firmware;
-        session.primary.boot().inspect_err(at("primary RTKit"))?;
+        probe.boot_primary(&mut session.primary).inspect_err(at("primary RTKit"))?;
         if let Some(secondary) = session.secondary.as_mut() {
             secondary.boot().inspect_err(at("secondary RTKit"))?;
         }

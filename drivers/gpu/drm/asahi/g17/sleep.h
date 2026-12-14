@@ -9,7 +9,7 @@ struct asahi_g17_commit;
 struct device;
 struct resource;
 
-int asahi_g17_boot_l2(struct device *dev, struct resource *res);
+int asahi_g17_boot_l2(struct resource *res);
 
 int asahi_g17_pmp_request(struct device *dev, bool enable);
 struct asahi_g17_commit *asahi_g17_commit_prepare(struct device *dev,

@@ -337,26 +337,37 @@ static bool asahi_g17_power_live(u32 word)
 }
 
 /*
- * T8140 publishes the shared L2 separately, outside the GPU's memory-region
- * list. Its entries can still name the previous driver's leaf tables after
- * the firmware rebuilds its root. Save the reservation, never walk those
- * stale pointers to clear individual leaves.
+ * The firmware can rebuild its root while the shared L2 still names the
+ * previous driver's leaves. Some DTs reserve it outside memory-region.
  */
-int asahi_g17_boot_l2(struct device *dev, struct resource *res)
+int asahi_g17_boot_l2(struct resource *res)
 {
 	struct device_node *np __free(device_node) = NULL;
 	struct reserved_mem *mem;
-
-	if (!of_device_is_compatible(dev->of_node, "apple,agx-t8140") ||
-	    of_property_match_string(dev->of_node, "memory-region-names", "l2-pagetables") >= 0)
-		return 0;
+	phys_addr_t offset;
 
 	np = of_find_node_by_path("/reserved-memory/uat-l2-pagetables");
-	if (!np || !of_device_is_available(np) || of_property_read_bool(np, "reusable"))
-		return -ENODEV;
+	if (!np)
+		return 0;
+	if (!of_device_is_available(np) || of_property_read_bool(np, "reusable") ||
+	    of_property_count_u32_elems(np, "reg") != of_n_addr_cells(np) + of_n_size_cells(np))
+		return -EINVAL;
 	mem = of_reserved_mem_lookup(np);
 	if (!mem || !mem->base || !IS_ALIGNED(mem->base, SZ_16K) || mem->size != SZ_16K)
 		return -EINVAL;
+
+	/* The linear-map UAT walker needs struct pages for this reservation. */
+	if (!of_property_read_bool(np, "no-map")) {
+		if (!IS_ALIGNED(mem->base, PAGE_SIZE) || !IS_ALIGNED(mem->size, PAGE_SIZE))
+			return -EINVAL;
+		for (offset = 0; offset < mem->size; offset += PAGE_SIZE) {
+			unsigned long pfn = PHYS_PFN(mem->base + offset);
+
+			if (!pfn_valid(pfn) || !page_is_ram(pfn) ||
+			    !PageReserved(pfn_to_page(pfn)))
+				return -EINVAL;
+		}
+	}
 
 	*res = DEFINE_RES_MEM(mem->base, mem->size);
 	return 1;

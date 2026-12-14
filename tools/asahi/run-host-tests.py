@@ -1158,7 +1158,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('recovery-state-eio', 'drop-generation-check',
                                    'wrong-j813-pipe'), []),
     'g17-reload-tests.py': [([], PASS)] + mutations(
-        '--mutation', ('skip-l2', 'skip-unwind', 'unsafe-copy', 'skip-withdraw'), []),
+        '--mutation', ('skip-l2', 'double-map', 'allow-reusable', 'allow-ram',
+                       'require-l2', 'skip-unwind', 'skip-started', 'lower-live',
+                       'lower-retained', 'unsafe-copy', 'skip-withdraw'), []),
     'g17-resource-tests.py': [([], PASS)],
     'g17-shared-pool-tests.py': [([], PASS)],
     'g17-submit-placement-tests.py': [([], PASS)]

@@ -8,7 +8,10 @@ import subprocess
 import tempfile
 
 parser = argparse.ArgumentParser()
-parser.add_argument('--mutation', choices=['skip-l2', 'skip-unwind', 'unsafe-copy', 'skip-withdraw'])
+parser.add_argument('--mutation', choices=[
+    'skip-l2', 'double-map', 'allow-reusable', 'allow-ram',
+    'require-l2', 'skip-unwind', 'skip-started', 'lower-live',
+    'lower-retained', 'unsafe-copy', 'skip-withdraw'])
 mutation = parser.parse_args().mutation
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -55,19 +58,30 @@ static int asahi_g17_ps_map(struct device *d, struct device_node **n, struct reg
 #define of_property_read_u32(...) (-ENOENT)
 #define regmap_read(m,o,p) (*(p) = (m)->word, 0)
 static int reset, lower, fail, step, down;
-static bool t8140 = true, named, reusable;
+static bool present, available = true, reusable, nomap = true, resolved = true;
+static int cells = 4, bad_page;
+typedef uintptr_t phys_addr_t;
 #define SZ_16K 16384
+#define PAGE_SIZE 4096
 #define IS_ALIGNED(x,n) (!((x) & ((n)-1)))
-#define of_device_is_compatible(np,c) (t8140 && !strcmp(c, "apple,agx-t8140"))
-#define of_property_match_string(np,p,n) (named ? 0 : -1)
-#define of_find_node_by_path(p) (!strcmp(p, "/reserved-memory/uat-l2-pagetables") ? &node : NULL)
-#define of_device_is_available(np) true
-#define of_property_read_bool(np,p) reusable
+#define of_find_node_by_path(p) (present && !strcmp(p, "/reserved-memory/uat-l2-pagetables") ? &node : NULL)
+#define of_device_is_available(np) available
+#define of_property_read_bool(np,p) (!strcmp(p, "reusable") ? reusable : !strcmp(p, "no-map") && nomap)
+#define of_property_count_u32_elems(np,p) cells
+#define of_n_addr_cells(np) 2
+#define of_n_size_cells(np) 2
 struct resource { uintptr_t start, size; };
 struct reserved_mem { uintptr_t base, size; };
-static unsigned char l2[SZ_16K] __attribute__((aligned(SZ_16K)));
-static struct reserved_mem l2_mem = { (uintptr_t)l2, sizeof(l2) };
-#define of_reserved_mem_lookup(np) (&l2_mem)
+static unsigned char pages[3 * SZ_16K] __attribute__((aligned(SZ_16K)));
+#define l2 (pages + SZ_16K)
+static struct reserved_mem l2_mem = { (uintptr_t)l2, SZ_16K };
+#define of_reserved_mem_lookup(np) (resolved ? &l2_mem : NULL)
+#define PHYS_PFN(p) ((p) / PAGE_SIZE)
+#define last_page(pfn) ((pfn) == PHYS_PFN((uintptr_t)l2 + SZ_16K - 1))
+#define pfn_valid(pfn) (bad_page != 1 || !last_page(pfn))
+#define page_is_ram(pfn) (bad_page != 2 || !last_page(pfn))
+#define pfn_to_page(pfn) (pfn)
+#define PageReserved(pfn) (bad_page != 3 || !last_page(pfn))
 #define DEFINE_RES_MEM(p,s) ((struct resource){ p, s })
 
 static int asahi_g17_asc_reset(struct device *d) { return reset; }
@@ -120,18 +134,36 @@ void controls(void)
     const u32 policy = PS_AUTO_ENABLE | PS_AUTO | PS_MIN;
 
     struct resource res;
-    t8140 = false;
-    assert(!asahi_g17_boot_l2(&dev, &res));
-    t8140 = named = true;
-    assert(!asahi_g17_boot_l2(&dev, &res));
-    named = false;
+    assert(asahi_g17_boot_l2(&res) == 0);
+    present = true;
+    available = false;
+    assert(asahi_g17_boot_l2(&res) == -EINVAL);
+    available = true;
     reusable = true;
-    assert(asahi_g17_boot_l2(&dev, &res) == -ENODEV);
+    assert(asahi_g17_boot_l2(&res) == -EINVAL);
     reusable = false;
-    l2_mem.size--;
-    assert(asahi_g17_boot_l2(&dev, &res) == -EINVAL);
-    l2_mem.size++;
-    assert(asahi_g17_boot_l2(&dev, &res) == 1 && res.start == (uintptr_t)l2);
+    resolved = false;
+    assert(asahi_g17_boot_l2(&res) == -EINVAL);
+    resolved = true;
+    cells = 8;
+    assert(asahi_g17_boot_l2(&res) == -EINVAL);
+    cells = 4;
+    l2_mem.base = 0;
+    assert(asahi_g17_boot_l2(&res) == -EINVAL);
+    l2_mem.base = (uintptr_t)l2 + 1;
+    assert(asahi_g17_boot_l2(&res) == -EINVAL);
+    l2_mem.base = (uintptr_t)l2;
+    l2_mem.size = 0;
+    assert(asahi_g17_boot_l2(&res) == -EINVAL);
+    l2_mem.size = SZ_16K - 1;
+    assert(asahi_g17_boot_l2(&res) == -EINVAL);
+    l2_mem.size = SZ_16K;
+    assert(asahi_g17_boot_l2(&res) == 1 && res.start == (uintptr_t)l2 && res.size == SZ_16K);
+    nomap = false;
+    assert(asahi_g17_boot_l2(&res) == 1);
+    for (bad_page = 1; bad_page <= 3; bad_page++)
+        assert(asahi_g17_boot_l2(&res) == -EINVAL);
+    bad_page = 0;
 
     assert(probe(off) == -ENODATA && !ps.handoff && !step);
     assert(!probe(idle) && ps.handoff == idle && !step);
@@ -172,9 +204,10 @@ void *setup(int mode)
     ps.handoff_failed = false;
     reset = -EOPNOTSUPP;
     lower = mode == 2 ? -EIO : 0;
+    present = mode != 5;
     reusable = mode == 3;
     map.word = mode == 0 ? 0x1f0023ff : 0x0f002300;
-    memset(l2, 0, sizeof(l2));
+    memset(pages, 0, sizeof(pages));
     return &dev;
 }
 int stopped(void) { return down == 3 && !map.word; }
@@ -185,10 +218,12 @@ unsigned char *table(void) { return l2; }
 # One L2 descriptor names a populated MMIO leaf left over from an earlier boot.
 sleep = (GPU / 'sleep.rs').read_text()
 memory = (GPU.parent / 'boot_memory.rs').read_text()
-types = (ROOT / 'rust/kernel/types.rs').read_text()
+driver = (GPU / 'mod.rs').read_text()
+assert 'probe.boot_primary(&mut session.primary)' in driver
+assert driver.index('probe.retain_session()') < driver.index('core::mem::ManuallyDrop::new(firmware)')
+boot = driver[driver.index('    fn boot(&mut self)'):driver.index('    /// Starts the firmware endpoints')]
 pg = (GPU.parent / 'pgtable.rs').read_text()
-guard = types[types.index('pub struct ScopeGuard'):types.index('\n}', types.index('Drop for ScopeGuard')) + 2]
-probe = sleep[sleep.index('pub(super) fn power_for_probe'):sleep.index('impl Shared {')]
+probe = sleep[sleep.index('pub(super) struct Probe'):sleep.index('impl Shared {')]
 snapshot = memory[memory.index('pub(crate) fn prepare'):memory.index('#[kernel::macros')]
 prepare = pg[pg.index('    fn prepare_tables('):pg.index('    /// Walk IOVAs')]
 rust = r'''
@@ -202,14 +237,14 @@ pub mod kernel {
     pub mod error {
         pub fn to_result(n: i32) -> super::super::Result { if n < 0 { Err(n) } else { Ok(()) } }
     }
-    pub mod types {
-        use std::ops::{Deref,DerefMut};
-''' + guard + r'''
-    }
 }
 macro_rules! dev_info { ($dev:expr, $($arg:tt)*) => { println!($($arg)*) }; }
 macro_rules! dev_err { ($dev:expr, $($arg:tt)*) => { println!($($arg)*) }; }
 #[repr(C)] struct Resource { start: *mut u8, size: usize }
+impl Resource {
+    fn start(&self) -> usize { self.start as usize }
+    fn size(&self) -> usize { self.size }
+}
 struct Mem(Resource);
 enum MemFlag { WB }
 impl Mem {
@@ -222,14 +257,27 @@ fn clean_poc(_: *const u8, _: usize) {}
 fn poc_barrier() {}
 mod device {
     use super::*;
-    pub struct Device(pub *mut (), pub std::cell::UnsafeCell<[u8; 8]>);
+    pub struct Device {
+        pub raw: *mut (),
+        pub root: std::cell::UnsafeCell<[u8; 8]>,
+        pub alias: &'static CStr,
+        pub offset: isize,
+        pub size: usize,
+    }
     impl Device {
-        pub fn as_raw(&self) -> *mut () { self.0 }
+        pub fn as_raw(&self) -> *mut () { self.raw }
         pub fn of_node(&self) -> Option<&Self> { Some(self) }
-        pub fn get_property(&self, _: &CStr) -> Result<Vec<u8>> { Ok(b"pagetables\0fw-text\0".to_vec()) }
+        pub fn get_property(&self, _: &CStr) -> Result<Vec<u8>> {
+            let mut names = b"pagetables\0fw-text\0".to_vec();
+            names.extend(self.alias.to_bytes_with_nul());
+            Ok(names)
+        }
         pub fn reserved_mem_region_to_resource_byname(&self, name: &CStr) -> Result<Resource> {
+            if name == self.alias {
+                return Ok(Resource { start: unsafe { table().offset(self.offset) }, size: self.size });
+            }
             assert_eq!(name, c"pagetables");
-            Ok(Resource { start: self.1.get().cast(), size: 8 })
+            Ok(Resource { start: self.root.get().cast(), size: 8 })
         }
     }
 }
@@ -238,7 +286,7 @@ unsafe extern "C" {
     fn setup(mode: i32) -> *mut ();
     fn stopped() -> i32;
     fn table() -> *mut u8;
-    fn asahi_g17_boot_l2(dev: *mut (), res: *mut Resource) -> i32;
+    fn asahi_g17_boot_l2(res: *mut Resource) -> i32;
     fn asahi_g17_power_for_probe(dev: *mut ()) -> i32;
     fn asahi_g17_power_off_after_stop(dev: *mut ()) -> bool;
 }
@@ -248,9 +296,28 @@ mod boot_memory {
     'KVVec::from_elem(0u8, mem.size(), GFP_KERNEL)?', 'vec![0; mem.size()]').replace(
     'regions.push(Region::new(res)?, GFP_KERNEL)?;', 'regions.push(Region::new(res)?);').replace(
     'CStr::from_bytes_with_nul(name)?', 'CStr::from_bytes_with_nul(name).unwrap()') + r'''
+    pub fn count(memory: &Carried) -> usize { memory.regions.len() }
 }
 use boot_memory::Carried;
-''' + probe.replace('pub(super) ', '') + r'''
+struct Cpu(Result);
+impl Cpu { fn start(&self) -> Result { self.0 } }
+struct RtKit(Result);
+impl RtKit {
+    fn with(&self, f: impl FnOnce(&Self) -> Result) -> Result { f(self) }
+    fn boot(&self) -> Result {
+        unsafe { *table().add(192 * 8) = 3 };
+        self.0
+    }
+}
+struct Coprocessor { cpu: Cpu, running: bool, rtkit: RtKit }
+impl Coprocessor {
+''' + boot + r'''
+}
+mod sleep {
+    use super::*;
+''' + probe.replace('fn power_off_after_stop(', 'pub(super) fn power_off_after_stop(') + r'''
+}
+use sleep::{power_for_probe, power_off_after_stop};
 const UAT_PGMSK: usize = 16383;
 enum Missing { Skip, Admit }
 struct Table;
@@ -265,11 +332,48 @@ impl Table {
 fn main() {
     unsafe { controls() };
     let map = || Table.prepare_tables(0xfffffc2180000000..0xfffffc2180004000, Missing::Admit);
+    const PAGE: isize = 16384;
+    let device = |mode, alias, offset, size| device::Device {
+        raw: unsafe { setup(mode) }, root: std::cell::UnsafeCell::new([0; 8]), alias, offset, size,
+    };
+    let absent = device(5, c"", 0, 0);
+    assert_eq!(boot_memory::count(&boot_memory::prepare(&absent).unwrap()), 1);
+    for name in [c"shared-l2", c"l2-pagetables", c"other"] {
+        for (offset, size, expected) in [(0, PAGE, 2), (-PAGE, 3 * PAGE, 2), (PAGE, PAGE, 3)] {
+            let dev = device(0, name, offset, size as usize);
+            let memory = boot_memory::prepare(&dev).unwrap();
+            assert_eq!(boot_memory::count(&memory), expected);
+            unsafe { *table().add(192 * 8) = 3 };
+            assert_eq!(memory.put_back(), 1);
+            assert_eq!(map(), Ok(()));
+        }
+        let dev = device(0, name, 0, PAGE as usize / 2);
+        assert!(matches!(boot_memory::prepare(&dev), Err(EINVAL)));
+    }
+    // A deferred start leaves a live handoff alone. A failed handshake or
+    // a later failure after a successful handshake must restore the table.
+    for (start, handshake) in [(Err(-517), Ok(())), (Ok(()), Err(-5)), (Ok(()), Ok(()))] {
+        let dev = device(0, c"", 0, 0);
+        let mut probe = power_for_probe(&dev).unwrap();
+        {
+            let mut primary = Coprocessor { cpu: Cpu(start), running: false, rtkit: RtKit(handshake) };
+            assert_eq!(probe.boot_primary(&mut primary), start.and(handshake));
+        }
+        assert_eq!(map(), if start.is_ok() { Err(EBUSY) } else { Ok(()) });
+        drop(probe);
+        assert_eq!(unsafe { stopped() }, i32::from(start.is_ok()));
+        assert_eq!(map(), Ok(()));
+    }
+    let dev = device(1, c"", 0, 0);
+    let mut retained = power_for_probe(&dev).unwrap();
+    retained.retain_session();
+    drop(retained);
+    assert_eq!(unsafe { stopped() }, 0);
     for mode in 0..5 {
-        let dev = device::Device(unsafe { setup(mode) }, std::cell::UnsafeCell::new([0; 8]));
+        let dev = device(mode, c"", 0, 0);
         let probe = power_for_probe(&dev);
         if mode == 3 {
-            assert!(matches!(probe, Err(ENODEV)));
+            assert!(matches!(probe, Err(EINVAL)));
             assert_eq!(unsafe { stopped() }, 1);
             continue;
         }
@@ -293,8 +397,22 @@ fn main() {
 
 if mutation == 'skip-l2':
     rust = rust.replace('if extra == 1 {', 'if false {')
+elif mutation == 'double-map':
+    rust = rust.replace('l2 = None;', '();')
+elif mutation == 'allow-reusable':
+    code = code.replace('of_property_read_bool(np, "reusable")', 'false')
+elif mutation == 'allow-ram':
+    code = code.replace('!of_property_read_bool(np, "no-map")', 'false')
+elif mutation == 'require-l2':
+    code = code.replace('if (!np)\n\t\treturn 0;', 'if (!np) return -EINVAL;')
 elif mutation == 'skip-unwind':
-    rust = rust.replace('if raised > 0 {', 'if false {')
+    rust = rust.replace('unwind: raised > 0', 'unwind: false')
+elif mutation == 'skip-started':
+    rust = rust.replace('self.unwind |= primary.running;', '')
+elif mutation == 'lower-live':
+    rust = rust.replace('unwind: raised > 0', 'unwind: true')
+elif mutation == 'lower-retained':
+    rust = rust.replace('self.unwind = false;', '', 1)
 elif mutation == 'unsafe-copy':
     rust = rust.replace('if unsafe { asahi_g17_power_off_after_stop(dev.as_raw().cast()) } {',
                         'if unsafe { asahi_g17_power_off_after_stop(dev.as_raw().cast()) } || true {')

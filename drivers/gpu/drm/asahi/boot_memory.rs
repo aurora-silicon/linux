@@ -25,7 +25,7 @@ use kernel::{
 };
 
 unsafe extern "C" {
-    fn asahi_g17_boot_l2(dev: *mut core::ffi::c_void, res: *mut Resource) -> core::ffi::c_int;
+    fn asahi_g17_boot_l2(res: *mut Resource) -> core::ffi::c_int;
 }
 
 /// Save the current handoff before the probe writes the firmware's memory.
@@ -84,6 +84,16 @@ impl Carried {
     fn new(dev: &device::Device) -> Result<Self> {
         let node = dev.of_node().ok_or(ENODEV)?;
         let names: KVec<u8> = node.get_property(c"memory-region-names")?;
+        let mut resource = MaybeUninit::uninit();
+        // SAFETY: The helper initializes the entire resource on return of 1.
+        let extra = unsafe { asahi_g17_boot_l2(resource.as_mut_ptr()) };
+        kernel::error::to_result(extra)?;
+        let mut l2 = if extra == 1 {
+            // SAFETY: The helper resolved and validated the shared table.
+            Some(unsafe { resource.assume_init() })
+        } else {
+            None
+        };
         let mut regions = KVec::new();
         for name in names.split_inclusive(|byte| *byte == 0) {
             let name = CStr::from_bytes_with_nul(name).map_err(|_| EINVAL)?;
@@ -91,15 +101,19 @@ impl Carried {
                 continue;
             }
             let res = node.reserved_mem_region_to_resource_byname(name)?;
+            // A named mapping may already cover the shared table under any name.
+            if let Some(table) = &l2 {
+                let end = res.start().checked_add(res.size()).ok_or(EINVAL)?;
+                let table_end = table.start().checked_add(table.size()).ok_or(EINVAL)?;
+                if res.start() <= table.start() && table_end <= end {
+                    l2 = None;
+                } else if res.start() < table_end && table.start() < end {
+                    return Err(EINVAL);
+                }
+            }
             regions.push(Region::new(res)?, GFP_KERNEL)?;
         }
-        let mut l2 = MaybeUninit::uninit();
-        // SAFETY: The helper borrows the device and initializes a complete resource on 1.
-        let extra = unsafe { asahi_g17_boot_l2(dev.as_raw().cast(), l2.as_mut_ptr()) };
-        kernel::error::to_result(extra)?;
-        if extra == 1 {
-            // SAFETY: The resource describes the boot loader's reserved shared table.
-            let res = unsafe { l2.assume_init() };
+        if let Some(res) = l2 {
             regions.push(Region::new(res)?, GFP_KERNEL)?;
         }
         if regions.is_empty() {
