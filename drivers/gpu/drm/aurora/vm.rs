@@ -1645,18 +1645,22 @@ impl Vm {
     /// not finished, the pair stays mapped here and out of use, and the firmware quarantine
     /// pins this VM (ASID and page tables) until the job is done or a GPU recovery retires it.
     fn release_classic_render(vm: &Arc<Vm>) {
-        let mut guard = vm.classic_render_pipe.lock();
-        /* A queue that attached meanwhile keeps the pair. */
-        if vm.active_queues.load(Ordering::Acquire) != 0 {
-            return;
-        }
-        /* The pair goes, and with it a claim a KICK took for one never leased. */
-        {
-            let mut c = vm.classic_render_claim.lock();
-            c.leased = false;
-            drop(c.kept.take());
-        }
-        let Some(mut st) = guard.take() else {
+        let _prep = vm.classic_render_prep.lock();
+        let st = {
+            let mut guard = vm.classic_render_pipe.lock();
+            /* A queue that attached meanwhile keeps the pair. */
+            if vm.active_queues.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            /* The pair goes, and with it a claim a KICK took for one never leased. */
+            {
+                let mut c = vm.classic_render_claim.lock();
+                c.leased = false;
+                drop(c.kept.take());
+            }
+            guard.take()
+        };
+        let Some(mut st) = st else {
             return;
         };
         let drained = Self::classic_render_idle(&st);
@@ -1672,12 +1676,10 @@ impl Vm {
             fw, pipe, claim, ..
         } = st;
         if drained {
-            if vm
-                .classic_render_mapped_pair
-                .swap(u32::MAX, Ordering::AcqRel)
-                != u32::MAX
-            {
+            if vm.classic_render_mapped_pair.load(Ordering::Acquire) != u32::MAX {
                 vm.unmap_classic_render_ranges();
+                vm.classic_render_mapped_pair
+                    .store(u32::MAX, Ordering::Release);
             }
             fw.return_classic_render_pipe(pipe);
         } else {
@@ -1715,13 +1717,18 @@ impl Vm {
     /// Called when firmware reclaims this VM's quarantined render pair `pair_id`: unmap it.
     /// A VM leases no other pair while this one is still mapped (`reclaim_before_lease`).
     pub(crate) fn release_quarantined_classic_render(&self, pair_id: u32) {
-        let _guard = self.classic_render_pipe.lock();
-        if self
-            .classic_render_mapped_pair
-            .compare_exchange(pair_id, u32::MAX, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+        /* Serialized by the quarantined pair's unique ownership in `fw`: no other pair can be
+         * leased or mapped while `classic_render_mapped_pair == pair_id` (`reclaim_before_lease`).
+         * Unmap before clearing `classic_render_mapped_pair` without holding `classic_render_pipe`
+         * so `classic_render_pipe` never nests `vm.inner`. */
+        if self.classic_render_mapped_pair.load(Ordering::Acquire) == pair_id {
             self.unmap_classic_render_ranges();
+            let _ = self.classic_render_mapped_pair.compare_exchange(
+                pair_id,
+                u32::MAX,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
     }
 
@@ -2345,8 +2352,8 @@ impl Vm {
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
     ) -> Result {
-        let mut st_guard = self.classic_compute_state.lock();
-        if st_guard.is_some() {
+        let _prep = self.classic_render_prep.lock();
+        if self.classic_compute_ready() {
             return Ok(());
         }
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
@@ -2421,7 +2428,7 @@ impl Vm {
                 return Err(e);
             }
         }
-        *st_guard = Some(state);
+        *self.classic_compute_state.lock() = Some(state);
         self.classic_compute_mapped.store(true, Ordering::Release);
         Ok(())
     }
@@ -2486,8 +2493,8 @@ impl Vm {
         seeds: u32,
     ) -> Result {
         use crate::rt::classic;
-        let mut guard = self.classic_scs.lock();
-        if guard.is_some() {
+        let _prep = self.classic_render_prep.lock();
+        if self.classic_scs_seeds() != 0 {
             return Ok(());
         }
         /* Stock `Placement::check` (g16/slots.rs:184-200). */
@@ -2590,7 +2597,7 @@ impl Vm {
                 return Err(e);
             }
         }
-        *guard = Some(set);
+        *self.classic_scs.lock() = Some(set);
         self.classic_scs_seeds.store(seeds, Ordering::Release);
         Ok(())
     }
@@ -2658,10 +2665,9 @@ impl Vm {
         pool_gva: u64,
         seeds: u32,
     ) -> Result {
-        const CHUNK: usize = 0x1000;
+        const CHUNK: usize = 512;
         let rows = (seeds / crate::rt::classic::SEEDS_PER_ROW) as usize;
-        let mut chunk: KVec<u8> = KVec::with_capacity(CHUNK, GFP_KERNEL)?;
-        chunk.resize(CHUNK, 0, GFP_KERNEL)?;
+        let mut chunk = [0u8; CHUNK];
         for (mem, bytes, is_list) in [
             (state, seeds as usize * 8, false),
             (list, rows * crate::rt::classic::ROW_STRIDE as usize, true),
@@ -2714,8 +2720,8 @@ impl Vm {
         seeds: u32,
     ) -> Result {
         use crate::rt::classic;
-        let mut guard = self.classic_scs_render.lock();
-        if guard.is_some() {
+        let _prep = self.classic_render_prep.lock();
+        if self.classic_scs_render_seeds() != 0 {
             return Ok(());
         }
         if seeds <= classic::BASE_SEEDS
@@ -2778,7 +2784,7 @@ impl Vm {
                 return Err(e);
             }
         }
-        *guard = Some(set);
+        *self.classic_scs_render.lock() = Some(set);
         self.classic_scs_render_seeds
             .store(seeds, Ordering::Release);
         Ok(())
@@ -3166,6 +3172,10 @@ impl Vm {
                 return Err(EIO);
             }
             let guard = self.classic_render_pipe.lock();
+            if self.classic_render_preparing.load(Ordering::Acquire) {
+                drop(guard);
+                return Ok(ClassicRenderLock::Kept(None));
+            }
             let Some(st) = guard.as_ref() else {
                 return Err(ENOMEM);
             };
@@ -3194,6 +3204,12 @@ impl Vm {
             polls += 1;
             kernel::time::delay::fsleep(Delta::from_micros(CLASSIC_DRAIN_POLL_US));
         }
+    }
+
+    /// Currently mapped Classic render pair ID, if any (lock-free).
+    pub(crate) fn classic_render_mapped_pair_id(&self) -> Option<u32> {
+        let id = self.classic_render_mapped_pair.load(Ordering::Acquire);
+        (id != u32::MAX).then_some(id)
     }
 
     /// Drain retired host timestamps for the VM's Classic render pair outside `Queue::inner` and

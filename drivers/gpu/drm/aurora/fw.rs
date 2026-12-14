@@ -1059,7 +1059,7 @@ impl ClassicEngineTrack {
                 waits,
                 since: now,
             },
-            GFP_KERNEL,
+            GFP_NOWAIT,
         );
     }
 
@@ -1097,13 +1097,13 @@ impl ClassicEngineTrack {
     /// allocates in the kick gate, and its place among the VMs publishing one.
     pub(crate) fn claim_render(&mut self, vm_id: u32, mesh: bool) -> Result {
         let pending = self.pub_renders.len() + 1;
-        self.active_renders.reserve(pending, GFP_KERNEL)?;
+        self.active_renders.reserve(pending, GFP_NOWAIT)?;
         if mesh {
             let pending = self.pub_mesh.len() + 1;
-            self.active_mesh.reserve(pending, GFP_KERNEL)?;
-            self.pub_mesh.reserve(1, GFP_KERNEL)?;
+            self.active_mesh.reserve(pending, GFP_NOWAIT)?;
+            self.pub_mesh.reserve(1, GFP_NOWAIT)?;
         }
-        self.pub_renders.push(vm_id, GFP_KERNEL)?;
+        self.pub_renders.push(vm_id, GFP_NOWAIT)?;
         if mesh {
             let _ = self.pub_mesh.push_within_capacity(vm_id);
         }
@@ -7928,13 +7928,13 @@ impl Firmware {
         /* Room for this claim's `classic_note_compute`, which runs in the kick gate and must
          * not allocate: one entry per claim still publishing. */
         let pending = tr.pub_comps.len() + 1;
-        tr.active_comps.reserve(pending, GFP_KERNEL)?;
+        tr.active_comps.reserve(pending, GFP_NOWAIT)?;
         if rt {
             let pending = tr.pub_rt.len() + 1;
-            tr.active_rt.reserve(pending, GFP_KERNEL)?;
-            tr.pub_rt.reserve(1, GFP_KERNEL)?;
+            tr.active_rt.reserve(pending, GFP_NOWAIT)?;
+            tr.pub_rt.reserve(1, GFP_NOWAIT)?;
         }
-        tr.pub_comps.push(vm_id, GFP_KERNEL)?;
+        tr.pub_comps.push(vm_id, GFP_NOWAIT)?;
         if rt {
             let _ = tr.pub_rt.push_within_capacity(vm_id);
         }
