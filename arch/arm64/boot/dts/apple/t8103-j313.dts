@@ -101,9 +101,6 @@
 
 		multi-touch {
 			apple,touch-states;
-			apple,palm-classes;
-			/* Raw tool width, conditional on the controller's hand class. */
-			apple,palm-class-tool-major = <1200>;
 		};
 	};
 };
