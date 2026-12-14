@@ -733,6 +733,8 @@ struct dcp_indicator_frame {
 	struct dcp_rect src;
 	/* In native scanout coordinates; the swap adds the notch rows. */
 	struct dcp_rect dst;
+	/* Visible indicator bounds in native scanout coordinates (no min-surface pad). */
+	struct dcp_rect vis;
 	bool used_dot;
 };
 
@@ -790,6 +792,8 @@ struct apple_dcp {
 	bool retain_dma;
 	/* RTKit session handed over running by a boot stage (apple,rtkit-handoff) */
 	bool rtkit_adopted;
+	/* Fixed-port adopted DPTX release deferred until IOMFB is active */
+	bool adopted_dptx_release_pending;
 	/*
 	 * Allocates AFK rings where the DMA API cannot, on an adopted
 	 * J713 external DCP whose DART only takes the retained allocator.

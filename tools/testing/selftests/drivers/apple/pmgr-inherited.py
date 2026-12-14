@@ -65,7 +65,6 @@ typedef unsigned long long resource_size_t;
 #define dev_dbg(...) ((void)0)
 #define dev_info(...) ((void)0)
 #define dev_err_ratelimited(...) ((void)0)
-#define dev_err_probe(dev,err,...) (err)
 #define usleep_range(...) ((void)0)
 #define __iomem
 #define WRITE_ONCE(x,v) ((x)=(v))
@@ -79,6 +78,8 @@ struct device_node {
     bool inherited, firmware, status;
 };
 struct device { struct device_node *of_node; };
+static int dev_err_probe(struct device *d, int err, const char *fmt, ...)
+{ (void)d; (void)fmt; return err; }
 struct platform_device { struct device dev; };
 struct dev_pm_ops { int (*runtime_suspend)(struct device *); };
 struct dev_pm_domain { struct dev_pm_ops ops; };
@@ -205,7 +206,7 @@ static int __apple_pmgr_ps_set(struct generic_pm_domain *g, u32 state, bool auto
     return 0;
 }
 '''
-    names = ["apple_pmgr_ps_set",
+    names = ["apple_pmgr_ps_linux_owned", "apple_pmgr_ps_set",
              "apple_pmgr_ps_is_active", "apple_pmgr_ps_check_inherited", "apple_pmgr_ps_power_on",
              "apple_pmgr_ps_power_off", "apple_pmgr_reset_assert", "apple_pmgr_reset_deassert",
              "apple_pmgr_reset_reset", "apple_pmgr_reset_status", "apple_pmgr_reset_xlate",
@@ -339,7 +340,8 @@ int main(void)
                 "APPLE_PMGR_PS_PWRGATE, false, false, true);", 1),
             "unchecked-active-state": program.replace("return -EBUSY;", "return 0;", 1),
             "reset-without-ownership": program.replace(
-                "ps->firmware_owned || ps->inherited_on", "ps->firmware_owned", 1),
+                "!ps->firmware_owned && !ps->inherited_on && !ps->auto_managed",
+                "!ps->firmware_owned && !ps->auto_managed", 1),
             "kept-domain-gated": program.replace(
                 " ||\n\t     apple_sleep_domain_kept(ps->dev->of_node)", "", 1),
             "s2idle-keeps-domain": program.replace(

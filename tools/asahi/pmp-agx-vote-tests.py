@@ -28,23 +28,45 @@ HEADER = 'drivers/pmdomain/apple/pmp-agx-vote.h'
 # the first review round, when begin() did not refuse while stopped and the
 # retry deadline was not distinguished from the 1 ms owed-set kick.
 CONTROLS = [
-    ('owed-set-branch', '\tif (v->users && !v->voted && !v->failures)\n\t\treturn 1;\n', ''),
-    ('owed-failures', 'if (v->users && !v->voted && !v->failures)\n\t\treturn 1;', 'if (v->users && !v->voted)\n\t\treturn 1;'),
-    ('stopped-in-begin', 'v->users++;\n	if (!v->enabled || v->stopped)\n		return 0;', 'v->users++;\n	if (!v->enabled)\n		return 0;'),
-    ('stopped-in-decide', 'if (!v->enabled || v->stopped)\n\t\treturn v->voted ? AGX_VOTE_CLEAR : AGX_VOTE_NONE;',
+    ('owed-set-branch', '\tif (v->users && !v->voted && !v->failures)\n\t\treturn AGX_VOTE_DELAY_NOW;\n', ''),
+    ('owed-failures', 'if (v->users && !v->voted && !v->failures)\n\t\treturn AGX_VOTE_DELAY_NOW;',
+     'if (v->users && !v->voted)\n\t\treturn AGX_VOTE_DELAY_NOW;'),
+    ('stopped-in-begin', 'v->users++;\n\tif (!v->enabled || agx_vote_stopped(v))\n\t\treturn AGX_VOTE_DELAY_NONE;',
+     'v->users++;\n\tif (!v->enabled)\n\t\treturn AGX_VOTE_DELAY_NONE;'),
+    ('stopped-in-decide', 'if (!v->enabled || agx_vote_stopped(v))\n\t\treturn v->voted ? AGX_VOTE_CLEAR : AGX_VOTE_NONE;',
      'if (!v->enabled)\n\t\treturn v->voted ? AGX_VOTE_CLEAR : AGX_VOTE_NONE;'),
     ('wrap-reached', 'return (agx_sms_t)(now - t) >= 0;', 'return now >= t;'),
-    ('set-write-ends', 'return agx_vote_reached(now, at) ? 1 : at - now;', 'return agx_vote_reached(now, at) ? 0 : at - now;'),
+    ('set-write-ends', 'return agx_vote_reached(now, at) ? AGX_VOTE_DELAY_NOW : at - now;',
+     'return agx_vote_reached(now, at) ? AGX_VOTE_DELAY_NONE : at - now;'),
     ('retry-dropped-when-idle',
      '\telse if (!v->users && !v->voted && v->failures)\n'
      '\t\t/* The write outlasted the operation: arm the retry from the failure state\n'
      '\t\t * itself. The caller clears failures when this reconcile finds nobody waiting\n'
      '\t\t * (decide returns NONE), so it fires once. */\n'
      '\t\tat = agx_vote_retry_reached(v, now) ? now : v->retry_at;\n', ''),
-    ('begin-backoff-kick', 'return (!v->failures || agx_vote_retry_reached(v, now)) ? 1 : v->retry_at - now;', 'return (void)now, 1;'),
-    ('begin-no-retry-arm', 'return (!v->failures || agx_vote_retry_reached(v, now)) ? 1 : v->retry_at - now;', 'return (void)now, 0;'),
-    ('begin-drops-users', '	v->users++;\n	if (!v->enabled || v->stopped)', '	if (!v->enabled || v->stopped)'),
+    ('begin-backoff-kick',
+     'return (!v->failures || agx_vote_retry_reached(v, now)) ?\n\t\tAGX_VOTE_DELAY_NOW : v->retry_at - now;',
+     'return (void)now, AGX_VOTE_DELAY_NOW;'),
+    ('begin-no-retry-arm',
+     'return (!v->failures || agx_vote_retry_reached(v, now)) ?\n\t\tAGX_VOTE_DELAY_NOW : v->retry_at - now;',
+     'return (void)now, AGX_VOTE_DELAY_NONE;'),
+    ('begin-drops-users', '\tv->users++;\n\tif (!v->enabled || agx_vote_stopped(v))',
+     '\tif (!v->enabled || agx_vote_stopped(v))'),
     ('retry-revival', '|| (agx_ms_t)(v->retry_at - now) > AGX_VOTE_RETRY_MS', ''),
+    ('arm-pushes-deadline', '\t\tif (!immediate && (agx_sms_t)(at - v->timer_at) >= 0)\n\t\t\treturn false;\n', ''),
+    ('overdue-immediate-suppressed',
+     '\t\tif (!immediate && (agx_sms_t)(at - v->timer_at) >= 0)\n\t\t\treturn false;',
+     '\t\tif ((agx_sms_t)(at - v->timer_at) >= 0)\n\t\t\treturn false;'),
+    ('arm-while-stopped', 'if (delay_ms == AGX_VOTE_DELAY_NONE || agx_vote_stopped(v))',
+     'if (delay_ms == AGX_VOTE_DELAY_NONE)'),
+    ('idle-clamp-dropped', 'return idle_ms > AGX_VOTE_IDLE_MS_MAX ? AGX_VOTE_IDLE_MS_MAX : idle_ms;',
+     'return idle_ms;'),
+    ('zero-idle-decide-bypass',
+     'if (v->voted && agx_vote_reached(now, v->idle_at + agx_vote_idle_hold(v->idle_ms)))',
+     'if (v->voted && agx_vote_reached(now, v->idle_at + v->idle_ms))'),
+    ('disable-during-set', 'if (!v->enabled)\n\t\treturn v->voted ? AGX_VOTE_DELAY_NOW : AGX_VOTE_DELAY_NONE;',
+     'if (!v->enabled)\n\t\treturn AGX_VOTE_DELAY_NONE;'),
+    ('stop-reasons-clobber', 'v->stop_mask &= ~reason;', '(void)reason; v->stop_mask = 0;'),
 ]
 
 

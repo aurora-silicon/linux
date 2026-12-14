@@ -97,7 +97,9 @@ def main():
     parts = [function(gate, "static struct device_node *__init gate_find_one("),
              function(gate, "static int __init gate_gpu_pmp_link("),
              function(gate, "static int __init gate_gpu_auto_pm("),
+             function(report, "static struct apple_pmp_report *\napple_pmp_report_find_rcu("),
              function(report, "static struct device_node *apple_pmp_report_t6030_entry("),
+             function(report, "static int apple_pmp_report_wait_disp_14("),
              function(report, "static int apple_pmp_report_wait_t6030_14("),
              function(report, "int apple_pmp_report_wait_supplier_ready("),
              function(report, "static struct apple_pmp_report *apple_pmp_report_of_entry("),
@@ -136,7 +138,7 @@ def main():
             ("duplicate-report", "\t\tif (report) {", "\t\tif (false) {"),
             ("disabled-report", "!of_device_is_available(report) ||", "false ||"),
             ("report-phandle-shape", 'of_property_count_u32_elems(report, "apple,pmp") != 1', "false"),
-            ("supplier-identity", "pmp == supplier->of_node && entry ?", "entry ?"),
+            ("supplier-identity", "pmp == supplier->of_node && entry ?", "supplier && entry ?"),
             ("entry-shape", 'of_property_count_u32_elems(child, "reg") != 1', "false"),
             ("duplicate-entry", "if (entry ||", "if (false ||"),
             ("disabled-entry", "!of_device_is_available(child) ||", "false ||"),
@@ -172,15 +174,7 @@ def main():
     if args.mutations:
         t8122_mutations = [
             ("t8122-config-scope", "if (!IS_ENABLED(CONFIG_APPLE_T8122_GPU_PMP_LINK))", "if (false)"),
-            ("t8122-report-compat", 'for_each_compatible_node(np, NULL, "apple,t8122-pmp-v2-report")',
-             'for_each_compatible_node(np, NULL, "apple,t6030-pmp-v2-report")'),
-            ("t8122-duplicate-report", "\t\tif (report) {", "\t\tif (false) {"),
-            ("t8122-disabled-report", "!of_device_is_available(report) ||", "false ||"),
-            ("t8122-report-phandle-shape", 'of_property_count_u32_elems(report, "apple,pmp") != 1', "false"),
-            ("t8122-supplier-identity", "pmp == supplier->of_node && entry ?", "supplier && entry ?"),
-            ("t8122-readiness-error", "apple_pmp_report_wait_ready(entry, msecs_to_jiffies(timeout_ms)) : -ENODEV;",
-             "(apple_pmp_report_wait_ready(entry, msecs_to_jiffies(timeout_ms)), 0) : -ENODEV;"),
-            ("t8122-entry-reference", "\tof_node_put(entry);\n\tof_node_put(pmp);", "\tof_node_put(pmp);"),
+            ("t8122-report-compat", '"apple,t8122-pmp-v2-report"', '"apple,t6030-pmp-v2-report"'),
         ]
         for name, old, new in t8122_mutations:
             assert t8122.count(old) == 1, (name, t8122.count(old))

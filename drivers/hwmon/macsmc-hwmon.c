@@ -144,6 +144,8 @@ struct macsmc_hwmon_sensors {
 
 /* How long the firmware gets to leave or re-enter its system mode */
 #define MACSMC_FAN_MODE_TIMEOUT_MS	10000
+/* How long an individual fan gets to leave manual mode after AUTO */
+#define MACSMC_FAN_AUTO_SETTLE_MS	3000
 #define MACSMC_FAN_MODE_POLL_MS		100
 
 #define MACSMC_DIE_MIN_MC		-40000
@@ -568,6 +570,7 @@ static void macsmc_hwmon_fan_pending(struct macsmc_hwmon_fan *fan)
 static int macsmc_hwmon_fan_set_auto(struct macsmc_hwmon *hwmon,
 				     struct macsmc_hwmon_fan *fan)
 {
+	unsigned long timeout;
 	u8 mode;
 	int ret;
 
@@ -584,11 +587,17 @@ static int macsmc_hwmon_fan_set_auto(struct macsmc_hwmon *hwmon,
 	/* A sibling may still need the unlock. Verify this fan separately. */
 	if (fan->release_pending && (fan->mode.info.flags & APPLE_SMC_READABLE)) {
 		fan->guard_held = false;
-		ret = macsmc_hwmon_fan_read_mode(hwmon, fan, &mode);
-		if (ret)
-			return ret;
-		if (mode != MACSMC_FAN_MODE_AUTO && mode != MACSMC_FAN_MODE_SYSTEM)
-			return -EBUSY;
+		timeout = jiffies + msecs_to_jiffies(MACSMC_FAN_AUTO_SETTLE_MS);
+		for (;;) {
+			ret = macsmc_hwmon_fan_read_mode(hwmon, fan, &mode);
+			if (ret)
+				return ret;
+			if (mode == MACSMC_FAN_MODE_AUTO || mode == MACSMC_FAN_MODE_SYSTEM)
+				break;
+			if (time_after(jiffies, timeout))
+				return -EBUSY;
+			msleep(MACSMC_FAN_MODE_POLL_MS);
+		}
 	}
 	macsmc_hwmon_fan_released(hwmon, fan);
 	return 0;

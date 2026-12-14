@@ -145,8 +145,8 @@ static void dcp_indicator_publish(struct apple_dcp *dcp,
 		vis = dcp_ind_visible_from_frame(frame->shown.mask, frame->used_dot,
 						 dcp_indicator_panel(dcp),
 						 frame->geometry.scanout_y,
-						 frame->dst.x, frame->dst.y,
-						 frame->dst.w, frame->dst.h);
+						 frame->vis.x, frame->vis.y,
+						 frame->vis.w, frame->vis.h);
 	spin_lock_irqsave(&ci->lock, flags);
 	changed = !dcp_ind_visible_equal(ci->visible, vis);
 	if (changed)
@@ -369,6 +369,16 @@ dcp_indicator_draw(struct apple_dcp *dcp, struct dcp_ind_presentation shown,
 	}
 	frame->src = (struct dcp_rect){ .w = width, .h = height };
 	frame->dst = (struct dcp_rect){ .x = left, .y = top, .w = width, .h = height };
+	if (use_dot) {
+		int vis_x, vis_y, vis_w, vis_h;
+
+		dcp_privacy_dot_bounds(&dot, &vis_x, &vis_y, &vis_w, &vis_h);
+		frame->vis = (struct dcp_rect){
+			.x = vis_x, .y = vis_y, .w = vis_w, .h = vis_h,
+		};
+	} else {
+		frame->vis = frame->dst;
+	}
 	frame->used_dot = use_dot;
 	return frame;
 }
