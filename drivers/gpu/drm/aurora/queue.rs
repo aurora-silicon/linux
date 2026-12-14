@@ -13,7 +13,7 @@ use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::drm::syncobj::SyncObj;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
-use kernel::sync::{new_mutex, Arc, Mutex};
+use kernel::sync::{new_mutex, new_spinlock, Arc, Mutex, SpinLock};
 use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 use kernel::uapi;
 
@@ -6287,6 +6287,11 @@ pub(crate) struct Queue {
     /// A `shim::OutFence` (`into_raw`) kept for the next kick, or null: the fence its out-syncs
     /// get once it published, allocated before it commits (`OutFenceLease`).
     out_fence: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
+    /// Deferred `TimestampWrite` drops queued from `publish_backlog()` / `resolve_deferred()`,
+    /// pre-reserved in `prepare_kick_unlocked()` and drained in `kick_syncs()` / `Queue::drop()`
+    /// so `drm_gem_shmem_vunmap()` / `dma_resv_lock()` never runs on the fence-signaling path.
+    #[pin]
+    deferred_ts_drops: SpinLock<KVec<KVec<TimestampWrite>>>,
     #[pin]
     inner: Mutex<QueueInner>,
 }
@@ -7478,6 +7483,7 @@ impl Queue {
                 failed,
                 pending_kick <- new_mutex!(None),
                 out_fence: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+                deferred_ts_drops <- new_spinlock!(KVec::new()),
                 inner <- new_mutex!(QueueInner {
                     cons_bytes: 0,
                     /* Set once the queue exists: a failed init returns the pipe below. */
@@ -8221,6 +8227,7 @@ impl Queue {
         if in_syncs.len() > MAX_IN_SYNCS || out_syncs.len() > MAX_OUT_SYNCS {
             return Err(EINVAL);
         }
+        self.drain_deferred_ts_drops();
         self.stamp_slot.drain_retired_timestamps();
         self.render_stamp_slot.drain_retired_timestamps();
         if self.spec.is_classic() {
@@ -10364,7 +10371,7 @@ impl Queue {
                                         prio,
                                     },
                                     may_defer_doorbell(
-                                        is_m5 && !stamp_prep.has_stale_timestamps(),
+                                        is_m5,
                                         !parent_retired,
                                         cmds.get(ci + 1),
                                         drained,
@@ -11792,7 +11799,7 @@ impl Queue {
                                         prio,
                                     },
                                     may_defer_doorbell(
-                                        is_m5 && !stamp_prep.has_stale_timestamps(),
+                                        is_m5,
                                         rend_busy && m5_pair_busy,
                                         cmds.get(ci + 1),
                                         drained,
@@ -12513,19 +12520,89 @@ impl Queue {
         self.resolve_deferred(d, comp, rend, error);
     }
 
+    /// Pre-reserve capacity in `self.deferred_ts_drops` outside `Queue::inner` and off
+    /// `publish_backlog()` so `resolve_deferred()` never allocates or drops `TimestampWrite`s.
+    fn reserve_deferred_ts_drops(&self, extra: usize) -> Result {
+        if extra == 0 {
+            return Ok(());
+        }
+        let need_cap = {
+            let q = self.deferred_ts_drops.lock();
+            let need = q.len().saturating_add(extra);
+            (need > q.capacity()).then(|| need.max(q.capacity().saturating_mul(2)))
+        };
+        if let Some(cap) = need_cap {
+            let mut grown = KVec::with_capacity(cap, GFP_KERNEL)?;
+            let old = {
+                let mut q = self.deferred_ts_drops.lock();
+                if q.len().saturating_add(extra) > q.capacity() && grown.capacity() >= q.len() {
+                    let mut old = core::mem::take(&mut *q);
+                    for item in old.drain_all() {
+                        let _ = grown.push_within_capacity(item);
+                    }
+                    *q = grown;
+                    Some(old)
+                } else {
+                    Some(grown)
+                }
+            };
+            drop(old);
+        }
+        Ok(())
+    }
+
+    /// Stash `ts` for sleepable task-context drop in `kick_syncs()` / `Queue::drop()` without
+    /// allocating or acquiring `dma_resv_lock()` on the `dma_fence` signaling path.
+    fn defer_ts_drop(&self, ts: KVec<TimestampWrite>) {
+        if ts.is_empty() {
+            return;
+        }
+        let overflow = {
+            let mut q = self.deferred_ts_drops.lock();
+            q.push_within_capacity(ts).err().map(|e| e.0)
+        };
+        if let Some(ts) = overflow {
+            if let Some(ts) = self.stamp_slot.defer_timestamps(ts) {
+                /* Unreachable when pre-reserved; never acquire `dma_resv_lock` here. */
+                core::mem::forget(ts);
+            }
+        }
+    }
+
+    /// Release deferred `TimestampWrite` vmaps in sleepable task context (`kick_syncs` / `drop`).
+    fn drain_deferred_ts_drops(&self) {
+        let drops = {
+            let mut q = self.deferred_ts_drops.lock();
+            if q.is_empty() {
+                return;
+            }
+            core::mem::take(&mut *q)
+        };
+        drop(drops);
+    }
+
     fn resolve_deferred(
         &self,
-        d: Deferred,
+        mut d: Deferred,
         comp: [Option<Fence>; COMPUTE_CHANNELS_MAX],
         rend: [Option<Fence>; RENDER_PAIRS_MAX],
         error: Option<Error>,
     ) {
+        /* Move timestamp write lists off `Deferred` before returning so `drm_gem_shmem_vunmap()`
+         * / `dma_resv_lock()` never runs on the `publish_backlog()` fence-signaling path. */
+        let ts_writes = core::mem::take(&mut d.ts_writes);
         /* A replay's commands not published again end with its error, as stock fails a parked
          * replay's successors with it (`fail_replay`, g17/queue/render.rs:3312-3335). */
         let next = d.next;
-        for r in d.replay.into_iter().skip(next) {
+        for mut r in d.replay.into_iter().skip(next) {
+            if let Some(ts) = r.parked.timestamps.take() {
+                self.defer_ts_drop(ts);
+            }
             r.parked.fence.set_error(error.unwrap_or(ECANCELED));
             r.parked.fence.signal();
+        }
+        for (_, ts) in ts_writes {
+            self.defer_ts_drop(ts);
         }
         let Some(out) = d.out else {
             return;
@@ -13143,12 +13220,14 @@ impl Queue {
         let Some(mut owners) = self.fw.render_sibling_owners().try_lock() else {
             return false;
         };
+        let me = core::ptr::from_ref(self);
+        if owners.iter().any(|o| core::ptr::eq(o.0, me)) {
+            return true;
+        }
         if self.fw.render_pair_demand(owners.len()) + 1 > crate::fw::SKSM_RENDER_GRAPH_SLOTS {
             return false;
         }
-        owners
-            .push_within_capacity(SiblingOwner(core::ptr::from_ref(self)))
-            .is_ok()
+        owners.push_within_capacity(SiblingOwner(me)).is_ok()
     }
 
     /// Give the queue's claim on a second render pair back.
@@ -13336,6 +13415,11 @@ impl Queue {
                     }
                 }
             }
+        }
+        /* Pre-reserve deferred timestamp drop slots outside `self.inner` so `resolve_deferred()`
+         * never drops `TimestampWrite`s (`dma_resv_lock`) on the `publish_backlog()` path. */
+        if !prepared_ts.is_empty() {
+            self.reserve_deferred_ts_drops(prepared_ts.len())?;
         }
         /* Pre-grow backlog FIFOs outside `self.inner` so `keep_parts()` never blocks in reclaim. */
         let min_room = cmd_count.max(1);
@@ -15025,6 +15109,7 @@ impl PinnedDrop for Queue {
         let released = held.map(|held| self.release_held(held));
         /* A slot still registered (its pipe or graph quarantined) keeps its pending fences;
          * only the progress page, freed with this queue, is detached from it. */
+        self.drain_deferred_ts_drops();
         self.stamp_slot.drain_retired_timestamps();
         self.render_stamp_slot.drain_retired_timestamps();
         if self.spec.is_classic() {

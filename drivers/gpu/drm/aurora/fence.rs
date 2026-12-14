@@ -772,13 +772,10 @@ fn g17p_ticks(p: *const u64) -> [u64; 2] {
     g17p_pass(p)
 }
 
-/// A stamp slot entry's fence allocated before the kick gate (`StampSlot::prepare`), and what
-/// `push_full` replaced that may sleep when released. Declared before the kick gate's guard so
-/// that it is dropped after the gate.
+/// A stamp slot entry's fence allocated before the kick gate (`StampSlot::prepare`).
 pub(crate) struct StampPrep {
     fence: Option<Fence>,
     is_compute: bool,
-    stale: Option<KVec<TimestampWrite>>,
     /// A command published again after a restart dropped it (`prepare_replay`): its
     /// republications, this one included; 0 for a new command.
     replays: u8,
@@ -787,13 +784,6 @@ pub(crate) struct StampPrep {
     /// The command's barriers on earlier work of its queue, for `aurora_publish`
     /// (`ring::barrier_bits`).
     pub(crate) barriers: u8,
-}
-
-impl StampPrep {
-    /// Releasing displaced timestamp buffers can sleep.
-    pub(crate) fn has_stale_timestamps(&self) -> bool {
-        self.stale.is_some()
-    }
 }
 
 struct StampSlotInner {
@@ -1228,7 +1218,6 @@ impl StampSlot {
         Ok(StampPrep {
             fence: Some(Fence::from_fence(&fobj)),
             is_compute,
-            stale: None,
             replays: 0,
             watch: None,
             barriers: 0,
@@ -1248,7 +1237,6 @@ impl StampSlot {
         StampPrep {
             fence: Some(fence.clone()),
             is_compute,
-            stale: None,
             replays,
             watch,
             barriers: 0,
@@ -1307,9 +1295,19 @@ impl StampSlot {
             },
         );
         g.head = g.head.wrapping_add(1);
+        if let Some(ts) = old.timestamps.take() {
+            if g.retired_ts_len < STAMP_RING_SIZE {
+                let ridx = g.retired_ts_len;
+                g.retired_ts[ridx] = Some(ts);
+                g.retired_ts_len = ridx + 1;
+            } else {
+                /* Unreachable unless >STAMP_RING_SIZE timestamped commands retired without a
+                 * task-context drain; never unmap under `Queue::inner` or spinlock. */
+                core::mem::forget(ts);
+            }
+        }
         drop(g);
         shim::trace_publish(u8::from(is_compute), self.qid, stamp, &fence, prep.barriers);
-        prep.stale = old.timestamps.take();
         Ok((fence, stamp))
     }
 
@@ -1318,7 +1316,7 @@ impl StampSlot {
     /// entry's fence is signaled with `err`. Does nothing, and returns false, unless `stamp` is
     /// still the newest pending entry (for example after `abort_all()` took it).
     pub(crate) fn rollback(&self, stamp: u64, err: Error) -> bool {
-        let (fence, timestamps, replayed) = {
+        let (fence, replayed) = {
             let mut g = self.inner.lock();
             if g.head == g.tail || g.next_stamp != stamp {
                 return false;
@@ -1328,7 +1326,15 @@ impl StampSlot {
                 return false;
             }
             let fence = g.ring[idx].fence.take();
-            let timestamps = g.ring[idx].timestamps.take();
+            if let Some(ts) = g.ring[idx].timestamps.take() {
+                if g.retired_ts_len < STAMP_RING_SIZE {
+                    let ridx = g.retired_ts_len;
+                    g.retired_ts[ridx] = Some(ts);
+                    g.retired_ts_len = ridx + 1;
+                } else {
+                    core::mem::forget(ts);
+                }
+            }
             g.leaves(idx);
             let replayed = g.ring[idx].replays != 0;
             g.head = g.head.wrapping_sub(1);
@@ -1336,10 +1342,8 @@ impl StampSlot {
             if g.head == g.tail {
                 self.progress_ns.store(0, Ordering::Relaxed);
             }
-            (fence, timestamps, replayed)
+            (fence, replayed)
         };
-        /* Task context: the timestamp vmaps may be released here. */
-        drop(timestamps);
         /* A command published again keeps its fence in its queue's replay (`prepare_replay`),
          * which ends it. */
         if let Some(f) = fence.filter(|_| !replayed) {
@@ -1347,6 +1351,23 @@ impl StampSlot {
             f.signal();
         }
         true
+    }
+
+    /// Stash a timestamp write list to be unmapped/dropped later in `drain_retired_timestamps()`
+    /// outside `Queue::inner` and off `publish_backlog()`.
+    pub(crate) fn defer_timestamps(
+        &self,
+        ts: KVec<TimestampWrite>,
+    ) -> Option<KVec<TimestampWrite>> {
+        let mut g = self.inner.lock();
+        if g.retired_ts_len < STAMP_RING_SIZE {
+            let ridx = g.retired_ts_len;
+            g.retired_ts[ridx] = Some(ts);
+            g.retired_ts_len = ridx + 1;
+            None
+        } else {
+            Some(ts)
+        }
     }
 
     /// Release retired timestamp BO vmaps strictly in sleepable task context.
