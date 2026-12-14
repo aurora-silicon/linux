@@ -338,6 +338,8 @@ struct dcp_s2r_layout {
 	u32 disp_streams;
 	/* "pmc-dcp" counts the powered DCPs: T8132 and T8140 only */
 	bool pmc_dcp;
+	/* Firmware 27 power chain from leaf to root: FE, CPU, SYS on T6031. */
+	bool fe_first;
 	/*
 	 * From the device tree (dcp_s2r_layout_from_dt()): only the @*_mask bits of a
 	 * retention word are written, @*_off while off and the value read at probe back on.
