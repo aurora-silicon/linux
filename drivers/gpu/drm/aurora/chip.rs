@@ -1623,8 +1623,22 @@ pub(crate) struct OppTable {
     pub(crate) aux_freq_mhz: [u32; 16],
     pub(crate) aux_volt0_mv: [u32; 16],
     pub(crate) aux_volt1_mv: [u32; 16],
+    /// Whether `freq_mhz`..`sram1_mv` came from populated live DT `operating-points-v2` rows
+    /// rather than unfilled placeholders or the generic fallback table.
+    pub(crate) from_live_dt: bool,
     /// The HW data's main-domain rows on a board with its own table (`OppTable::load_m5_rows`).
     pub(crate) m5_rows: Option<M5PerfRows>,
+}
+
+/// Returns `true` when `n >= 2` DT OPP entries carry populated non-zero active frequencies and
+/// voltages (allowing an optional state-0 OFF entry with `freqs[0] == 0`). Rejects unfilled
+/// all-zero DT placeholder tables (e.g. `t6050-g17s-gpu-opp.dtsi` before boot-loader fill).
+pub(crate) fn dt_opp_states_populated(freqs: &[u32], volts: &[u32], n: usize) -> bool {
+    if n < 2 || n > freqs.len() || n > volts.len() {
+        return false;
+    }
+    let start = usize::from(freqs[0] == 0);
+    (start..n).all(|i| freqs[i] > 0 && freqs[i] <= 3000 && volts[i] > 0)
 }
 
 /// Why the boot loader's operating points were not taken (stock `g17/fw/m5/initdata.rs`
@@ -1932,6 +1946,7 @@ impl OppTable {
             aux_freq_mhz: [0; 16],
             aux_volt0_mv: [0; 16],
             aux_volt1_mv: [0; 16],
+            from_live_dt: false,
             m5_rows: None,
         };
 
@@ -1965,10 +1980,15 @@ impl OppTable {
             &mut opp.aux_volt0_mv,
             &mut opp.aux_volt1_mv,
         );
-        if aux_n >= 2 {
-            opp.aux_count = aux_n.min(16);
+        let aux_used = aux_n.min(16);
+        if dt_opp_states_populated(&opp.aux_freq_mhz, &opp.aux_volt0_mv, aux_used) {
+            opp.aux_count = aux_used;
             opp.aux_lanes = aux_lanes;
             opp.aux_sram_floor_mv = aux_floor;
+        } else {
+            opp.aux_freq_mhz.fill(0);
+            opp.aux_volt0_mv.fill(0);
+            opp.aux_volt1_mv.fill(0);
         }
 
         let mut raw_f = [0u32; MAX_OPPS];
@@ -1986,29 +2006,31 @@ impl OppTable {
         );
         opp.lanes = lanes;
 
-        if raw_n >= 2 {
-            /* Preserve exact DT order when state 0 is already 0 MHz (e.g. T8140 16-OPP / M5 14-OPP) */
+        let raw_used = raw_n.min(MAX_OPPS);
+        if raw_used >= 2 {
+            /* Preserve exact DT order when state 0 is already 0 MHz (e.g. T8140 16-OPP / M5 14-OPP),
+             * provided the active states are actually populated (not zero placeholders). */
             let has_off = raw_f[0] == 0;
-            if has_off {
-                let n = raw_n.min(MAX_OPPS);
-                for i in 0..n {
+            if has_off && dt_opp_states_populated(&raw_f, &raw_v, raw_used) {
+                for i in 0..raw_used {
                     opp.freq_mhz[i] = raw_f[i];
                     opp.volt_mv[i] = raw_v[i].clamp(100, 1100);
                     opp.sram_mv[i] = raw_s[i].max(opp.volt_mv[i]).max(sram_floor_mv).min(1100);
                     opp.volt1_mv[i] = raw_v1[i].clamp(100, 1100);
                     opp.sram1_mv[i] = raw_s1[i].max(opp.volt1_mv[i]).max(sram_floor_mv).min(1100);
                 }
-                opp.count = n;
+                opp.count = raw_used;
+                opp.from_live_dt = true;
                 return opp;
             }
 
             /* Otherwise prepend state 0 (off) and sort active states ascending */
             let mut n = 1usize;
-            for i in 0..raw_n {
+            for i in 0..raw_used {
                 if n >= MAX_OPPS {
                     break;
                 }
-                if raw_f[i] == 0 || raw_f[i] > 3000 {
+                if raw_f[i] == 0 || raw_f[i] > 3000 || raw_v[i] == 0 {
                     continue;
                 }
                 let mv = raw_v[i].clamp(100, 1100);
@@ -2046,6 +2068,7 @@ impl OppTable {
                         .max(opp.sram1_mv[i - 1]);
                 }
                 opp.count = n;
+                opp.from_live_dt = true;
                 return opp;
             }
         }
@@ -2079,5 +2102,12 @@ impl OppTable {
             opp.sram1_mv[i] = DEF_SRAM[i].max(sram_floor_mv);
         }
         opp
+    }
+
+    /// M5 firmware requires both a populated main GPU OPP table and a CS/AFR auxiliary table
+    /// (from the boot loader's live DT/ADT handoff or validated `m5_rows`); booting M5 firmware
+    /// with the generic fallback OPPs or an empty auxiliary table crashes firmware on probe.
+    pub(crate) fn m5_has_valid_opps(&self) -> bool {
+        self.m5_rows.is_some() || (self.from_live_dt && self.aux_count >= 2)
     }
 }

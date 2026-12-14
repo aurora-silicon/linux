@@ -15123,4 +15123,57 @@ mod tests {
         );
         assert!(!cap_pro.is_active());
     }
+
+    #[test]
+    fn test_m5_live_dt_opp_validation_and_fallback_refusal() {
+        /* Unfilled all-zero DT placeholder tables (before boot-loader ADT fill) must be rejected. */
+        let zeros = [0u32; 14];
+        assert!(!chip::dt_opp_states_populated(&zeros, &zeros, 14));
+        assert!(!chip::dt_opp_states_populated(&zeros, &zeros, 1));
+
+        /* Populated M5 main table: state 0 is OFF (0 MHz), states 1..14 have live MHz and mV. */
+        let mut main_f = [0u32; 14];
+        let mut main_v = [0u32; 14];
+        main_v[0] = 125;
+        for i in 1..14 {
+            main_f[i] = chip::M5_STATE_MHZ[i];
+            main_v[i] = 600 + (i as u32) * 30;
+        }
+        assert!(chip::dt_opp_states_populated(&main_f, &main_v, 14));
+
+        /* A single missing active voltage rejects the table. */
+        let mut bad_v = main_v;
+        bad_v[7] = 0;
+        assert!(!chip::dt_opp_states_populated(&main_f, &bad_v, 14));
+
+        /* Populated M5 AFR/CS aux table: all 14 rows active (starting at 24 MHz). */
+        let mut aux_f = main_f;
+        aux_f[0] = 24;
+        assert!(chip::dt_opp_states_populated(&aux_f, &main_v, 14));
+
+        /* OppTable::m5_has_valid_opps refuses generic fallback or missing aux table. */
+        let mut opp = chip::OppTable {
+            count: 9,
+            lanes: 1,
+            freq_mhz: [0; chip::MAX_OPPS],
+            main_aux_freq_mhz: [0; chip::MAX_OPPS],
+            volt_mv: [0; chip::MAX_OPPS],
+            sram_mv: [0; chip::MAX_OPPS],
+            volt1_mv: [0; chip::MAX_OPPS],
+            sram1_mv: [0; chip::MAX_OPPS],
+            aux_count: 0,
+            aux_lanes: 1,
+            aux_sram_floor_mv: 0,
+            aux_freq_mhz: [0; 16],
+            aux_volt0_mv: [0; 16],
+            aux_volt1_mv: [0; 16],
+            from_live_dt: false,
+            m5_rows: None,
+        };
+        assert!(!opp.m5_has_valid_opps());
+        opp.from_live_dt = true;
+        assert!(!opp.m5_has_valid_opps());
+        opp.aux_count = 14;
+        assert!(opp.m5_has_valid_opps());
+    }
 }
