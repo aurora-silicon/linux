@@ -201,6 +201,11 @@ ASAHI_TESTS = {
                                    'drop-cbc-bounds',
                                    'drop-once-clear',
                                    'drop-rpc-heap-check',
+                                   'ignore-ina-mode',
+                                   'reverse-ina-channels',
+                                   'ignore-ina-reset',
+                                   'ignore-host-write',
+                                   'ignore-host-mode',
                                    'drop-pmu-power-cap',
                                    'drop-pmu-power-plm-gate',
                                    'drop-580-msgq-seq',
@@ -227,7 +232,9 @@ ASAHI_TESTS = {
     'nouveau-gp10x-iccsense-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-fxp8-8',
                                    'drop-signed-shunt',
-                                   'drop-pascal-plm-gate'), out()),
+                                   'drop-pascal-plm-gate',
+                                   'swallow-power-error',
+                                   'ignore-missing-rails'), out()),
     'nouveau-gp10x-pcie-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-gen5-speed-clamp',
                                    'drop-gp100-ver-bit16',
@@ -959,6 +966,11 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('locked-fence-status', 'unpruned-same-chain',
                                    'unpruned-cross-chain', 'double-probe',
                                    'skip-settled-failure'), []),
+    'g17-timestamp-copies-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-render-feature', 'drop-compute-feature',
+                                   'drop-copy-fanout', 'wrong-render-end-slot',
+                                   'drop-has-outputs-copies', 'allow-misaligned-copy',
+                                   'allow-zero-handle-offset'), out()),
     'g17-publication-lazy-tests.py': [([], PASS)]
         + mutations('--mutation', ('eager-activate', 'cycle-target-some',
                                    'skip-error-phase', 'defer-error-revoke',

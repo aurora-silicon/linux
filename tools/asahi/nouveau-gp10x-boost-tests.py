@@ -195,13 +195,22 @@ static int gp100_bios_therm_policy_rated_c(struct nvkm_bios *bios)
 	return fake_policy_c;
 }
 
+enum gp100_clk_src_mode {
+	GP100_SRC_NAFLL = 0,
+	GP100_SRC_SPPLL0,
+	GP100_SRC_GPCPLL,
+	GP100_SRC_PMU_NAFLL,
+	GP100_SRC_UNKNOWN,
+};
+
 struct nvkm_clk { struct nvkm_subdev subdev; u32 base_khz; u32 boost_khz; };
 struct gp100_clk {
 	struct nvkm_clk base;
 	u32 sppll0_khz;
 	u32 hw_max_khz;
 	u32 base_gpc_khz;
-	u32 cur_khz, cur_src, cur_ddiv, cur_gpcpll_coeff, boot_uv, boot_gpc_khz;
+	enum gp100_clk_src_mode cur_src;
+	u32 cur_khz, cur_ddiv, cur_gpcpll_coeff, boot_uv, boot_gpc_khz;
 	int therm_target_c;
 	int therm_throttle_c;
 	int therm_hyst_c;
@@ -216,7 +225,7 @@ struct gp100_clk {
 	u32 pin_up_max_uv;
 	ktime_t pin_up_tick;
 	bool pin_up_failed;
-	bool gpc_writable, boot_saved, reclocked, gpcpll_valid;
+	bool gpc_writable, boot_saved, reclocked, gpcpll_valid, gpcpll_dirty;
 	struct { struct { u32 max_freq; } vco1; } gpcpll;
 	bool pmu_nafll, nafll_dirty;
 };
@@ -256,6 +265,7 @@ GUARD_MOCKS = r"""
 #define gp100_clk_sync_slaves_locked(c,k) true
 #define gp100_clk_restore_boot_locked(c) (-EINVAL)
 #define gp100_gpcpll_powerdown_locked(c) ((void)0)
+#define gp100_gpcpll_recover_locked(c) ((void)0)
 #define gp100_clk_park_sppll0_locked(c,d) (0)
 #define gp100_clk_apply_gpcpll_locked(c,p) ((c)->cur_khz = (p)->khz, 0)
 #define gp100_clk_apply_pmu_nafll_locked(c,p) (-ENODEV)
@@ -858,7 +868,8 @@ def main():
 
     clk_c = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp100.c"
     source = clk_c.read_text()
-    plans = source[source.index("enum gp100_clk_apply_mode {"):source.index("struct gp100_slave_clk {")]
+    plans = (source[source.index("enum gp100_clk_apply_mode {"):source.index("enum gp100_clk_src_mode {")] +
+             source[source.index("struct gp100_clk_plan {"):source.index("struct gp100_slave_clk {")])
     funcs = "\n".join([
         extract_func(clk_c, "gp100_clk_lowest_opp_khz(u32 sppll0_khz)\n"),
         extract_func(clk_c, "gp100_clk_therm_hyst_c("),
