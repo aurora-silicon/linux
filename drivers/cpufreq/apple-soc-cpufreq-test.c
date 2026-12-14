@@ -104,7 +104,13 @@ static struct cft_ctx *cft_setup(struct kunit *test,
 		hrtimer_cancel(&prev->priv->verify_timer);
 		ctx->priv->cpu_dev = prev->priv->cpu_dev;
 	} else {
-		ctx->priv->cpu_dev = kunit_device_register(test, "apple-cpufreq-test");
+		static atomic_t device_id = ATOMIC_INIT(0);
+		char name[32];
+
+		/* The previous driver's kobject may still be awaiting release. */
+		snprintf(name, sizeof(name), "apple-cpufreq-test-%u",
+			 atomic_inc_return(&device_id));
+		ctx->priv->cpu_dev = kunit_device_register(test, name);
 	}
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx->priv->cpu_dev);
 	cft_priv_init(ctx->priv, ctx->regs, info, pstate);
@@ -117,6 +123,7 @@ static struct cft_ctx *cft_setup(struct kunit *test,
 	ctx->policy->fast_switch_enabled = info->verify_transition;
 	ctx->policy->driver_data = ctx->priv;
 	ctx->priv->policy = ctx->policy;
+	ctx->priv->unique_pstates = apple_soc_cpufreq_pstates_unique(ctx->table);
 
 	test->priv = ctx;
 	return ctx;
@@ -1460,6 +1467,72 @@ static void cft_test_t6030_lazy_fast_switch(struct kunit *test)
 }
 
 /*
+ * PS1 starts at 1 on both clusters. A thermal cap arriving while DVFS is
+ * busy must replay the lowest real OPP and remember the original request.
+ */
+static void cft_test_t6031_busy_cap(struct kunit *test)
+{
+	struct cpufreq_frequency_table tables[][4] = {
+		{
+			{ .driver_data = 1, .frequency = 1020000 },
+			{ .driver_data = 2, .frequency = 1320000 },
+			{ .driver_data = 6, .frequency = 2568000 },
+			{ .frequency = CPUFREQ_TABLE_END },
+		}, {
+			{ .driver_data = 2, .frequency = 1092000 },
+			{ .driver_data = 3, .frequency = 1356000 },
+			{ .driver_data = 21, .frequency = 4056000 },
+			{ .frequency = CPUFREQ_TABLE_END },
+		},
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(tables); i++) {
+		struct cft_ctx *ctx = cft_setup(test, &soc_t6031_info, 1);
+		struct cpufreq_frequency_table *low = &tables[i][0];
+		struct cpufreq_frequency_table *high = &tables[i][2];
+		struct apple_cpu_priv *priv = ctx->priv;
+		unsigned int freq;
+		int moved;
+
+		memcpy(ctx->table, tables[i], sizeof(tables[i]));
+		ctx->policy->min = low->frequency;
+		ctx->policy->max = high->frequency;
+		ctx->policy->cur = apple_soc_cpufreq_pstate_freq(ctx->policy, 1);
+		KUNIT_ASSERT_EQ(test, ctx->policy->cur, low->frequency);
+
+		cft_set_cmd(ctx->regs, APPLE_DVFS_CMD_BUSY | 1);
+		KUNIT_ASSERT_TRUE(test, cft_lazy_request(ctx, 2, &freq));
+		KUNIT_EXPECT_EQ(test, freq, high->frequency);
+		KUNIT_EXPECT_EQ(test, priv->pending_pstate, high->driver_data);
+		KUNIT_ASSERT_TRUE(test, cft_lazy_cap(ctx, low->driver_data, low->frequency,
+						     &moved));
+		KUNIT_EXPECT_EQ(test, moved, low->driver_data);
+		KUNIT_EXPECT_EQ(test, priv->pending_pstate, low->driver_data);
+		KUNIT_EXPECT_EQ(test, priv->asked_pstate, high->driver_data);
+		KUNIT_EXPECT_EQ(test, priv->expected_pstate, 1U);
+		KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_BUSY | 1);
+
+		/* Only Everest needs a write to move from the alias to level 2. */
+		cft_set_cmd(ctx->regs, 1);
+		KUNIT_EXPECT_EQ(test, cft_verify(ctx), low->driver_data != 1);
+		KUNIT_EXPECT_EQ(test, priv->pending_pstate, -1);
+		KUNIT_EXPECT_EQ(test, priv->expected_pstate, low->driver_data);
+		KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs),
+				low->driver_data == 1 ? 1ULL : APPLE_DVFS_CMD_SET | 2);
+		KUNIT_EXPECT_EQ(test, ctx->policy->cur, low->frequency);
+
+		KUNIT_ASSERT_TRUE(test, cft_lazy_cap(ctx, high->driver_data, high->frequency,
+						     &moved));
+		KUNIT_EXPECT_EQ(test, moved, high->driver_data);
+		KUNIT_EXPECT_EQ(test, cft_cmd(ctx->regs), APPLE_DVFS_CMD_SET | high->driver_data);
+		KUNIT_EXPECT_EQ(test, ctx->policy->cur, high->frequency);
+		KUNIT_EXPECT_FALSE(test, cft_verify(ctx));
+		KUNIT_EXPECT_FALSE(test, priv->transition_failed);
+	}
+}
+
+/*
  * T6031 Everest's OPP table starts at P-state 2 because hardware P-state 1 is
  * a dummy clone of P-state 2, while Sawtooth has OPP 1 directly. Inheriting
  * PS1 = 1 at init must preserve the policy on Everest while unknown states and
@@ -2515,10 +2588,194 @@ static void cft_test_park_debugfs(struct kunit *test)
 			   "cpus 0-1 parks 2 restores 2 failed 1 enabled 0\n");
 }
 
+/*
+ * Differential equivalence between the indexed fast-switch clamp fast path
+ * and the full two-pass OPP scan across T6031 Everest (20 OPPs, levels 2..21)
+ * and Sawtooth (6 OPPs, levels 1..6), out-of-range and inverted bounds,
+ * active freq_qos constraints, disabled/boost OPPs, aliases, and thermal caps.
+ */
+static void cft_check_clamp_table(struct kunit *test, struct cft_ctx *ctx,
+				  struct cpufreq_frequency_table *table,
+				  unsigned int nr_entries)
+{
+	const unsigned int bounds[] = {
+		0, 500000, table[0].frequency, table[0].frequency + 10000,
+		table[nr_entries / 2].frequency,
+		table[nr_entries - 1].frequency - 10000,
+		table[nr_entries - 1].frequency, 5000000,
+	};
+	const unsigned int caps[] = { 1, 2, 10, 21, 31 };
+	unsigned int i, j, k, c;
+
+	ctx->policy->freq_table = table;
+	ctx->priv->unique_pstates = apple_soc_cpufreq_pstates_unique(table);
+
+	for (i = 0; i < ARRAY_SIZE(bounds); i++) {
+		for (j = 0; j < ARRAY_SIZE(bounds); j++) {
+			ctx->policy->min = bounds[i];
+			ctx->policy->max = bounds[j];
+			ctx->priv->policy_min_freq = bounds[i];
+			ctx->priv->policy_max_freq = bounds[j];
+
+			for (c = 0; c < ARRAY_SIZE(caps); c++) {
+				ctx->priv->cap_pstate = caps[c];
+				for (k = 0; k < nr_entries; k++) {
+					unsigned int p = table[k].driver_data;
+					unsigned int f = table[k].frequency;
+					unsigned int slow, fast;
+
+					ctx->priv->policy_bounds_valid = false;
+					slow = apple_soc_cpufreq_clamp_pstate(ctx->priv, p);
+					fast = apple_soc_cpufreq_clamp_pstate_freq(ctx->priv, p, f);
+					KUNIT_EXPECT_EQ_MSG(test, fast, slow,
+							    "min=%u max=%u cap=%u idx=%u p=%u f=%u",
+							    bounds[i], bounds[j], caps[c], k, p, f);
+
+					ctx->priv->policy_bounds_valid = true;
+					slow = apple_soc_cpufreq_clamp_pstate(ctx->priv, p);
+					fast = apple_soc_cpufreq_clamp_pstate_freq(ctx->priv, p, f);
+					KUNIT_EXPECT_EQ_MSG(test, fast, slow,
+							    "cached min=%u max=%u cap=%u idx=%u p=%u f=%u",
+							    bounds[i], bounds[j], caps[c], k, p, f);
+				}
+			}
+		}
+	}
+	ctx->priv->policy_bounds_valid = false;
+	ctx->priv->cap_pstate = ctx->priv->info->max_pstate;
+}
+
+static void cft_test_clamp_fast_path_equivalence(struct kunit *test)
+{
+	struct cpufreq_frequency_table everest[] = {
+		{ .driver_data = 2,  .frequency = 1092000 },
+		{ .driver_data = 3,  .frequency = 1356000 },
+		{ .driver_data = 4,  .frequency = 1596000 },
+		{ .driver_data = 5,  .frequency = 1884000 },
+		{ .driver_data = 6,  .frequency = 2172000 },
+		{ .driver_data = 7,  .frequency = 2424000 },
+		{ .driver_data = 8,  .frequency = 2616000 },
+		{ .driver_data = 9,  .frequency = 2808000 },
+		{ .driver_data = 10, .frequency = 2988000 },
+		{ .driver_data = 11, .frequency = 3144000 },
+		{ .driver_data = 12, .frequency = 3288000 },
+		{ .driver_data = 13, .frequency = 3420000 },
+		{ .driver_data = 14, .frequency = 3516000 },
+		{ .driver_data = 15, .frequency = 3576000 },
+		{ .driver_data = 16, .frequency = 3624000 },
+		{ .driver_data = 17, .frequency = 3708000 },
+		{ .driver_data = 18, .frequency = 3780000 },
+		{ .driver_data = 19, .frequency = 3864000 },
+		{ .driver_data = 20, .frequency = 3960000 },
+		{ .driver_data = 21, .frequency = 4056000,
+		  .flags = CPUFREQ_BOOST_FREQ },
+		{ .frequency = CPUFREQ_TABLE_END },
+	};
+	struct cpufreq_frequency_table sawtooth[] = {
+		{ .driver_data = 1, .frequency = 1020000 },
+		{ .driver_data = 2, .frequency = 1320000 },
+		{ .driver_data = 3, .frequency = 1704000 },
+		{ .driver_data = 4, .frequency = 2088000 },
+		{ .driver_data = 5, .frequency = 2484000 },
+		{ .driver_data = 6, .frequency = 2568000 },
+		{ .frequency = CPUFREQ_TABLE_END },
+	};
+	struct cpufreq_frequency_table dup[] = {
+		{ .driver_data = 2, .frequency = 1092000 },
+		{ .driver_data = 2, .frequency = 2172000 },
+		{ .driver_data = 4, .frequency = 3288000 },
+		{ .frequency = CPUFREQ_TABLE_END },
+	};
+	struct cpufreq_frequency_table zero_freq[] = {
+		{ .driver_data = 2, .frequency = 0 },
+		{ .driver_data = 3, .frequency = 1356000 },
+		{ .frequency = CPUFREQ_TABLE_END },
+	};
+	struct cft_ctx *ctx = cft_setup(test, &soc_t6031_info, 2);
+	struct freq_qos_request qos_min = {}, qos_max = {};
+	unsigned int i, freq;
+
+	/* Table uniqueness invariant checks. */
+	KUNIT_EXPECT_TRUE(test, apple_soc_cpufreq_pstates_unique(everest));
+	KUNIT_EXPECT_TRUE(test, apple_soc_cpufreq_pstates_unique(sawtooth));
+	KUNIT_EXPECT_FALSE(test, apple_soc_cpufreq_pstates_unique(dup));
+	KUNIT_EXPECT_FALSE(test, apple_soc_cpufreq_pstates_unique(zero_freq));
+
+	/* Exhaustive differential check on T6031 Everest (20 OPPs) and Sawtooth (6 OPPs). */
+	cft_check_clamp_table(test, ctx, everest, ARRAY_SIZE(everest) - 1);
+	cft_check_clamp_table(test, ctx, sawtooth, ARRAY_SIZE(sawtooth) - 1);
+
+	/* Disabled OPP (CPUFREQ_ENTRY_INVALID) and boost ceiling drop. */
+	everest[10].frequency = CPUFREQ_ENTRY_INVALID;
+	KUNIT_EXPECT_TRUE(test, apple_soc_cpufreq_pstates_unique(everest));
+	cft_check_clamp_table(test, ctx, everest, ARRAY_SIZE(everest) - 1);
+	everest[10].frequency = 3144000;
+
+	/* Non-unique P-state table falls back to slow path cleanly. */
+	cft_check_clamp_table(test, ctx, dup, ARRAY_SIZE(dup) - 1);
+
+	/* Active freq_qos constraints, including inverted QoS bounds and cpuinfo caps. */
+	ctx->policy->freq_table = everest;
+	ctx->priv->unique_pstates = apple_soc_cpufreq_pstates_unique(everest);
+	ctx->policy->cpuinfo.min_freq = 1356000;
+	ctx->policy->cpuinfo.max_freq = 3960000; /* Boost OPP 21 excluded */
+	freq_constraints_init(&ctx->policy->constraints);
+	KUNIT_ASSERT_GE(test, freq_qos_add_request(&ctx->policy->constraints,
+						   &qos_min, FREQ_QOS_MIN, 1884000), 0);
+	KUNIT_ASSERT_GE(test, freq_qos_add_request(&ctx->policy->constraints,
+						   &qos_max, FREQ_QOS_MAX, 4056000), 0);
+	for (i = 0; i < ARRAY_SIZE(everest) - 1; i++) {
+		unsigned int p = everest[i].driver_data;
+		unsigned int f = everest[i].frequency;
+
+		KUNIT_EXPECT_EQ(test,
+				apple_soc_cpufreq_clamp_pstate_freq(ctx->priv, p, f),
+				apple_soc_cpufreq_clamp_pstate(ctx->priv, p));
+	}
+	/* Boost OPP 21 (4056 MHz) clamps down to cpuinfo.max_freq (OPP 20, 3960 MHz). */
+	KUNIT_EXPECT_EQ(test,
+			apple_soc_cpufreq_clamp_pstate_freq(ctx->priv, 21, 4056000), 20U);
+	/* Inverted QoS bounds (qos_min 3500 MHz > qos_max 2000 MHz): ceiling wins. */
+	KUNIT_ASSERT_GE(test, freq_qos_update_request(&qos_min, 3500000), 0);
+	KUNIT_ASSERT_GE(test, freq_qos_update_request(&qos_max, 2000000), 0);
+	for (i = 0; i < ARRAY_SIZE(everest) - 1; i++) {
+		unsigned int p = everest[i].driver_data;
+		unsigned int f = everest[i].frequency;
+
+		KUNIT_EXPECT_EQ(test,
+				apple_soc_cpufreq_clamp_pstate_freq(ctx->priv, p, f),
+				apple_soc_cpufreq_clamp_pstate(ctx->priv, p));
+	}
+	/* Inherited level-1 alias on Everest still resolves through slow path. */
+	KUNIT_EXPECT_EQ(test, apple_soc_cpufreq_clamp_pstate(ctx->priv, 1), 5U);
+	freq_qos_remove_request(&qos_max);
+	freq_qos_remove_request(&qos_min);
+
+	/* End-to-end fast-switch lazy_request across all 20 Everest OPPs. */
+	memset(&ctx->policy->constraints, 0, sizeof(ctx->policy->constraints));
+	ctx->policy->min = 1092000;
+	ctx->policy->max = 4056000;
+	ctx->priv->cap_pstate = 18;
+	ctx->priv->cap_freq = 3780000;
+	for (i = 0; i < ARRAY_SIZE(everest) - 1; i++) {
+		unsigned int expected_p = min_t(unsigned int, everest[i].driver_data, 18);
+		unsigned int expected_f = expected_p == everest[i].driver_data ?
+					  everest[i].frequency : 3780000;
+
+		cft_lazy_request(ctx, i, &freq);
+		KUNIT_EXPECT_EQ(test, freq, expected_f);
+		KUNIT_EXPECT_EQ(test, ctx->priv->expected_pstate, expected_p);
+		KUNIT_EXPECT_EQ(test, FIELD_GET(APPLE_DVFS_CMD_PS1, cft_cmd(ctx->regs)),
+				(u64)expected_p);
+	}
+}
+
 static struct kunit_case apple_soc_cpufreq_test_cases[] = {
 	KUNIT_CASE(cft_test_lazy_policy_limits_and_handoff),
+	KUNIT_CASE(cft_test_clamp_fast_path_equivalence),
 	KUNIT_CASE(cft_test_t6030_lazy_fast_switch),
 	KUNIT_CASE(cft_test_t6031_inherited_pstate_alias),
+	KUNIT_CASE(cft_test_t6031_busy_cap),
 	KUNIT_CASE(cft_test_t8132_lazy_fast_switch),
 	KUNIT_CASE(cft_test_t8142_lazy_fast_switch),
 	KUNIT_CASE_PARAM(cft_test_layout, cft_layout_gen_params),
