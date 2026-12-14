@@ -4996,6 +4996,7 @@ mod tests {
                 );
             }
             assert!(fresh.0 == used.0 && fresh.1 == used.1);
+            assert_eq!(fresh.1, [0u8; 0x40]);
             let mut fresh_m5 = [0u8; 0x100];
             let mut used_m5 = [0xeeu8; 0x100];
             for c in [&mut fresh_m5, &mut used_m5] {
@@ -6395,6 +6396,29 @@ mod tests {
     /// (g17/runtime/compute_exit.rs:124-134, 469-477, 742-747), and only once; its graphs then
     /// wait in the quarantine for that kill's acknowledgement, which a recovery does not stand
     /// in for (`quarantine_settled`). A drained one whose compute did not fail goes back as before.
+    #[test]
+    fn test_next_freelist_gen_wraps_nonzero() {
+        use queue::next_freelist_gen;
+        assert_eq!(next_freelist_gen(0), 1);
+        assert_eq!(next_freelist_gen(1), 2);
+        assert_eq!(next_freelist_gen(41), 42);
+        assert_eq!(next_freelist_gen(u64::MAX), 1);
+    }
+
+    #[test]
+    fn test_g17p_compute_pool_settled_before_release() {
+        use queue::compute_quarantine_pool_settled;
+        /* M5 and unused pools never hold quarantine after kill ack. */
+        assert!(compute_quarantine_pool_settled(true, true, || false, false, false));
+        assert!(compute_quarantine_pool_settled(false, false, || false, false, false));
+        /* G17P used pool: clean drain with settled counters recycles without a restart. */
+        assert!(compute_quarantine_pool_settled(false, true, || true, false, false));
+        /* G17P used pool: unsettled counters stay quarantined until restart or stop. */
+        assert!(!compute_quarantine_pool_settled(false, true, || false, false, false));
+        assert!(compute_quarantine_pool_settled(false, true, || false, true, false));
+        assert!(compute_quarantine_pool_settled(false, true, || false, false, true));
+    }
+
     #[test]
     fn test_failed_context_killed_once_before_pooling() {
         use queue::{graph_release, quarantine_settled, GraphRelease};
@@ -7997,6 +8021,36 @@ mod tests {
             assert_eq!(kept(!grows, true), grows);
             assert!(!kept(!grows, false));
         }
+    }
+
+    /// G17P: automatic high-water tiler heap growth (`g17p_tvb_auto_target` and `tvb_auto_step`),
+    /// matching stock `automatic_target_for`: grow to 3x demand once 2x demand no longer fits,
+    /// capped at `G17P_PB_NORMAL_BLOCKS`, and respect deferral/headroom even on an idle pair.
+    #[test]
+    fn test_g17p_tvb_auto_growth() {
+        use queue::{g17p_tvb_auto_target as target, tvb_auto_step as step, TvbStep};
+        /* 48 initial blocks = 192 pages: <= 96 pages (half) holds, 97 pages grows to 73 blocks. */
+        assert_eq!(target(0, 48), None);
+        assert_eq!(target(96, 48), None);
+        assert_eq!(target(97, 48), Some(73));
+        /* Full 48-block overflow (192 pages) triples to 144 blocks; next overflow (576) to 432. */
+        assert_eq!(target(192, 48), Some(144));
+        assert_eq!(target(576, 144), Some(432));
+        /* Clamped to normal maximum (1118 blocks) and holds once reached. */
+        assert_eq!(target(2000, 432), Some(cmd::G17P_PB_NORMAL_BLOCKS));
+        assert_eq!(target(4000, cmd::G17P_PB_NORMAL_BLOCKS), None);
+        /* Optional growth defers/holds on headroom or retry window even when idle. */
+        assert_eq!(
+            step(48, 144, true, false, true),
+            TvbStep::Grow { idle: true }
+        );
+        assert_eq!(
+            step(48, 144, false, false, true),
+            TvbStep::Grow { idle: false }
+        );
+        assert_eq!(step(48, 144, true, true, true), TvbStep::Hold);
+        assert_eq!(step(48, 144, true, false, false), TvbStep::Defer);
+        assert_eq!(step(144, 144, true, false, true), TvbStep::Hold);
     }
 
     /// A18 Pro: a command another client's job keeps out of mesh admission is never waited for in
@@ -12913,6 +12967,12 @@ mod tests {
         assert_eq!(value(0x101d1), Some(0x403dd));
         assert_eq!(value(0x0d479), Some(8));
         assert_eq!(value(0x1a0e9), Some(0x70));
+        let mut aux_args = args;
+        aux_args.ray.auxiliary = 0x1234_5678;
+        cmd::encode_sksm_compute_g17p(&mut d, &aux_args);
+        let aux_rq = regs(&d);
+        let aux_val = |r: u32| aux_rq.iter().find(|&&(x, _)| x == r).map(|&(_, v)| v);
+        assert_eq!(aux_val(0x0d479), Some(0x1234_5678));
         assert_eq!(value(0x1a141), Some(0));
         assert_eq!(value(0x107a1), Some(0x160_0000));
         /* Everything else in order, as without scratch. */
