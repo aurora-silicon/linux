@@ -14,7 +14,12 @@ Description:
 		A cutout attached to the top edge has y and top_radius zero.
 		The notch_rows field is the number of rows omitted when the
 		panel uses its notch-free timing. The coordinates are always
-		in the full-panel coordinate space.
+		in native physical panel pixels, independent of compositor
+		integer or fractional scaling and of display-controller scaled
+		virtual modes. Userspace compositors and shells mapping these
+		values into logical layout coordinates must divide by the
+		effective output scale factor (equivalently multiply by
+		logical_width / panel_width and logical_height / panel_height).
 
 What:		/sys/class/drm/cardN-eDP-M/camera_above_active_area
 Date:		December 2026
@@ -62,11 +67,17 @@ Description:
 
 		x y w h:
 			Four unsigned integers giving the bounding rectangle of
-			the presented indicator in native active-mode scanout
-			pixels (origin at the upper-left of the active scanout,
-			so matching the full panel when uncropped and relative
-			to the visible top edge in notch-hidden mode). Reads
-			"0 0 0 0" when state is "off".
+			the presented indicator in native physical active-mode
+			scanout pixels (origin at the upper-left of the active
+			scanout, so matching the full panel when uncropped and
+			relative to the visible top edge in notch-hidden mode).
+			Values are always in native physical panel pixels,
+			independent of compositor integer or fractional display
+			scaling and of display-controller scaled virtual modes;
+			userspace must divide by the effective output scale
+			factor (logical_width / panel_width) to convert into
+			logical coordinates. Reads "0 0 0 0" when state is
+			"off".
 
 		style:
 			none    - when state is "off"
