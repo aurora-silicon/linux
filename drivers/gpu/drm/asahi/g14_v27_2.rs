@@ -2362,6 +2362,9 @@ impl Runtime {
                     fsleep(Delta::from_micros(20));
                     if let Err(e) = self.advance(state) { self.fail_all(state, e); return; }
                 }
+                if state.retired_total < ordinal {
+                    self.notify.retry();
+                }
             }
         }
         while !state.inflight.is_empty() {
