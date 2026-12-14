@@ -90,7 +90,13 @@ echo "::endgroup::"
 
 echo "::group::build"
 build_started=$SECONDS
-mk Image.gz modules dtbs
+# Use a single boot target. Parallel Image.gz and vmlinuz.efi builds
+# would run separate sub-makes that both write arch/arm64/boot/Image.
+image_target=Image
+if grep -qx 'CONFIG_EFI_ZBOOT=y' "$O/.config" && grep -qx 'CONFIG_KERNEL_ZSTD=y' "$O/.config"; then
+	image_target=vmlinuz.efi
+fi
+mk "$image_target" modules dtbs
 printf 'Kernel compile and link: %s seconds\n' "$((SECONDS - build_started))"
 echo "::endgroup::"
 
@@ -146,12 +152,17 @@ else
 	rm -f "$M/lib/modules/$KREL/build" "$M/lib/modules/$KREL/source"
 
 	TAR=(tar --sort=name --mtime="$KBUILD_BUILD_TIMESTAMP" --owner=0 --group=0 --numeric-owner)
-	cp "$O/arch/arm64/boot/Image.gz" "$D/Image-$KREL.gz"
+	# Match Kbuild's cmd_gzip for the existing standalone asset.
+	gzip -n -9 < "$O/arch/arm64/boot/Image" > "$D/Image-$KREL.gz"
 	cp "$O/.config" "$D/config-$KREL"
 	cp "$O/System.map" "$D/System.map-$KREL"
 	"${TAR[@]}" --zstd -C "$M" -cf "$D/modules-$KREL.tar.zst" "lib/modules/$KREL"
 	"${TAR[@]}" --zstd -C "$O/arch/arm64/boot/dts" -cf "$D/dtbs-$KREL.tar.zst" \
 		$(cd "$O/arch/arm64/boot/dts" && find . -name '*.dtb' | sort)
+fi
+if [[ $image_target == vmlinuz.efi ]]; then
+	python3 "$S/.github/scripts/kernel-release-zboot.py" "$O/arch/arm64/boot" \
+		"$D/Image-$KREL.gz" "$D/zboot-$KREL.efi"
 fi
 cp "$O/certs/signing_key.x509" "$D/module-signing-cert-$KREL.der"
 git -C "$S" rev-parse HEAD > "$D/source.commit"

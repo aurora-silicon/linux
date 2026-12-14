@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Offline regressions for the release smoke gate."""
+import gzip
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import runpy
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,6 +17,68 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 collect = runpy.run_path(str(HERE / 'kernel-smoke-collect.py'))['collect']
+
+
+class ZbootRelease(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.image = bytearray(512)
+        self.image[56:60] = b'ARM\x64'
+        struct.pack_into('<Q', self.image, 16, 1024)
+        self.padded = self.image.ljust(1024, b'\0')
+        (self.root / 'Image').write_bytes(self.image)
+        self.archive = self.root / 'Image-test.gz'
+        self.archive.write_bytes(gzip.compress(self.image))
+        self.wrapper = self.root / 'vmlinuz.efi'
+        self.output = self.root / 'zboot-test.efi'
+        self.write_wrapper(self.padded)
+
+    def write_wrapper(self, payload):
+        compressed = subprocess.check_output(['zstd', '-qc'], input=payload)
+        header = bytearray(512)
+        header[:2], header[4:8], header[24:28] = b'MZ', b'zimg', b'zstd'
+        struct.pack_into('<II', header, 8, len(header), len(compressed))
+        struct.pack_into('<I', header, 60, 64)
+        header[64:70] = b'PE\0\0\x64\xaa'
+        self.wrapper.write_bytes(header + compressed + struct.pack('<I', len(payload)))
+
+    def stage(self, success):
+        result = subprocess.run([sys.executable, HERE / 'kernel-release-zboot.py',
+                                 self.root, self.archive, self.output], capture_output=True)
+        self.assertEqual(result.returncode == 0, success, result.stderr)
+        if success:
+            self.assertEqual(self.output.read_bytes(), self.wrapper.read_bytes())
+        else:
+            self.assertFalse(self.output.exists())
+            self.assertIn(b'zboot:', result.stderr)
+
+    def test_raw_and_arch_padded_archives(self):
+        for image in (self.image, self.padded):
+            self.archive.write_bytes(gzip.compress(image))
+            self.stage(True)
+            self.output.unlink()
+
+    def test_wrong_release_or_partial_padding(self):
+        for image in (self.image[:-1] + b'x', self.padded[:-1]):
+            self.archive.write_bytes(gzip.compress(image))
+            self.stage(False)
+
+    def test_changed_payload_or_nonzero_padding(self):
+        for index in (128, -1):
+            changed = self.padded.copy()
+            changed[index] = 1
+            self.write_wrapper(changed)
+            self.stage(False)
+
+    def test_bad_wrapper(self):
+        original = self.wrapper.read_bytes()
+        for index in (4, 11, 15, 24, 68, -1):
+            changed = bytearray(original)
+            changed[index] ^= 1
+            self.wrapper.write_bytes(changed)
+            self.stage(False)
 
 
 class SmokeGate(unittest.TestCase):
