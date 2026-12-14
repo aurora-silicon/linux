@@ -229,7 +229,7 @@ static const struct hwmon_channel_info * const nouveau_info[] = {
 	HWMON_CHANNEL_INFO(pwm,
 			   HWMON_PWM_INPUT | HWMON_PWM_ENABLE),
 	HWMON_CHANNEL_INFO(power,
-			   HWMON_P_INPUT | HWMON_P_CAP_MAX | HWMON_P_CRIT),
+			   HWMON_P_INPUT | HWMON_P_MAX | HWMON_P_CRIT),
 	NULL
 };
 
@@ -250,12 +250,14 @@ nouveau_power_is_visible(const void *data, u32 attr, int channel)
 	struct nouveau_drm *drm = nouveau_drm((struct drm_device *)data);
 	struct nvkm_iccsense *iccsense = nvxx_iccsense(drm);
 
-	if (!iccsense || !iccsense->data_valid || list_empty(&iccsense->rails))
+	if (!iccsense)
 		return 0;
 
 	switch (attr) {
 	case hwmon_power_input:
-		return 0444;
+		if (iccsense->data_valid && !list_empty(&iccsense->rails))
+			return 0444;
+		return 0;
 	case hwmon_power_max:
 		if (iccsense->power_w_max)
 			return 0444;
@@ -510,6 +512,7 @@ nouveau_power_read(struct device *dev, u32 attr, int channel, long *val)
 	struct drm_device *drm_dev = dev_get_drvdata(dev);
 	struct nouveau_drm *drm = nouveau_drm(drm_dev);
 	struct nvkm_iccsense *iccsense = nvxx_iccsense(drm);
+	int power;
 
 	if (!iccsense)
 		return -EOPNOTSUPP;
@@ -518,13 +521,19 @@ nouveau_power_read(struct device *dev, u32 attr, int channel, long *val)
 	case hwmon_power_input:
 		if (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON)
 			return -EINVAL;
-		*val = nvkm_iccsense_read_all(iccsense);
+		/* The PMU rail can disappear on resume after hwmon registration. */
+		if (!iccsense->data_valid || list_empty(&iccsense->rails))
+			return -ENODATA;
+		power = nvkm_iccsense_read_all(iccsense);
+		if (power < 0)
+			return power;
+		*val = power;
 		break;
 	case hwmon_power_max:
-		*val = iccsense->power_w_max;
+		*val = (long)iccsense->power_w_max * 1000L;
 		break;
 	case hwmon_power_crit:
-		*val = iccsense->power_w_crit;
+		*val = (long)iccsense->power_w_crit * 1000L;
 		break;
 	default:
 		return -EOPNOTSUPP;

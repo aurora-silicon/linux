@@ -40,7 +40,7 @@ struct dcp_backlight_state {
 	bool dpms_off;
 	bool core_blank;
 	bool suspended;
-	/* wake_lit() cleared blank/suspend before the backlight core resumed. */
+	/* Core resume still owes a notification at the unchanged level. */
 	bool wake_resume_pending;
 	bool dirty;
 	bool in_flight;
@@ -227,13 +227,12 @@ static inline int dcp_bl_request(struct dcp_backlight_state *state, u32 nits,
 		return -ENODATA;
 	if (nits > state->maximum)
 		return -ERANGE;
-	wake_resume = state->wake_resume_pending && !core_blank && !suspended;
+	wake_resume = state->wake_resume_pending && state->core_blank == core_blank && !suspended;
 	state->wake_resume_pending = false;
 	/*
 	 * A blank or suspend change arrives with the level unchanged: it is not
 	 * a request, so a loader level below the floor stays.  The same holds
-	 * for the resume notification that follows dcp_bl_wake_lit(), which
-	 * cleared core_blank and suspended ahead of it.
+	 * for a matching resume after firmware sleep or an early power-on.
 	 */
 	if (nits != state->target || (!wake_resume &&
 				      state->core_blank == core_blank &&
@@ -319,7 +318,12 @@ static inline int dcp_bl_dpms(struct dcp_backlight_state *state, bool on)
 /*
  * Desktop 26.x power cycles reset the deferred retry budget as dcp_bl_dpms()
  * does, while keeping an uncontrolled inherited/default level untouched until
- * userspace chooses one.
+ * userspace chooses one.  A power change jumps; a target chosen while off is
+ * restored on enable.  The power-on that ends a system sleep comes before the
+ * backlight core's resume clears its suspend and blank marks: the first
+ * present would carry 0 nits, and the firmware turns the backlight on at that
+ * level.  Light it now, as dcp_bl_wake_lit() does on firmware 27; the core's
+ * resume then changes nothing, or restores a blank of the user's own.
  */
 static inline void dcp_bl_desktop_power(struct dcp_backlight_state *state,
 					bool on)
@@ -329,26 +333,28 @@ static inline void dcp_bl_desktop_power(struct dcp_backlight_state *state,
 	state->retries = 0;
 	state->retry_report = false;
 	state->dpms_off = !on;
+	if (on && state->suspended) {
+		/* As dcp_bl_wake_lit(): the core's resume that follows is no request. */
+		state->wake_resume_pending = true;
+		state->suspended = false;
+		state->core_blank = false;
+	}
 	if (state->controlled)
 		dcp_bl_jump(state);
 }
 
 /*
- * For the first present after a firmware 27 power-on, which arrives before
- * DRM's DPMS-on and the backlight core's resume clear those flags.  Remember
- * if blank or suspend was set so the matching resume notification is not
- * mistaken for a new brightness request that would raise a loader level
- * below the floor.
+ * Firmware 27 may present before DPMS-on and core resume. Only those
+ * two conditions end here. An independent blank survives the wake.
  */
 static inline int dcp_bl_wake_lit(struct dcp_backlight_state *state)
 {
 	if (!state->ready)
 		return -ENODATA;
-	if (state->core_blank || state->suspended)
+	if (state->suspended)
 		state->wake_resume_pending = true;
 	state->dpms_off = false;
 	state->suspended = false;
-	state->core_blank = false;
 	state->controlled = true;
 	state->retries = 0;
 	dcp_bl_jump(state);

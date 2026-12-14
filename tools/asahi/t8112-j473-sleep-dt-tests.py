@@ -63,6 +63,8 @@ def compile_dtb(tree, output, dtc, board, mutation):
         text += "\n&sleep { /delete-property/ apple,sleep-tested; };\n"
     elif mutation == "drop-pcie-axi2af":
         text += '\n&pcie0 { reg-names = "config", "rc", "port0", "port1", "port2", "port3"; };\n'
+    elif mutation == "drop-pmp-dart-dapf":
+        text += '\n&pmp_dart { /delete-property/ apple,dapf-ranges; /delete-property/ apple,dapf-ctrl; };\n'
 
     subprocess.run([dtc, "-@", "-q", "-I", "dts", "-O", "dtb", "-o", str(dtb)],
                    input=text.encode("utf-8"), check=True)
@@ -97,6 +99,17 @@ def check_dtb(dtb):
     if "axi2af" not in pcie_regs:
         raise AssertionError(f"{dtb.name}: {pcie0}/reg-names={pcie_regs} missing axi2af")
 
+    pmp_dart = symbol(dtb, "pmp_dart")
+    pmp_regs = tuple(fdtget(dtb, pmp_dart, "reg-names", "s"))
+    if pmp_regs != ("dart", "dapf"):
+        raise AssertionError(f"{dtb.name}: {pmp_dart}/reg-names={pmp_regs}, expected ('dart', 'dapf')")
+    dapf_ranges = fdtget(dtb, pmp_dart, "apple,dapf-ranges", "u")
+    if len(dapf_ranges) != 64:
+        raise AssertionError(f"{dtb.name}: {pmp_dart}/apple,dapf-ranges has {len(dapf_ranges)} u32 cells, expected 64 (16 64-bit pairs)")
+    dapf_ctrl = tuple(int(word) for word in fdtget(dtb, pmp_dart, "apple,dapf-ctrl", "u"))
+    if dapf_ctrl != (0x31,) * 16:
+        raise AssertionError(f"{dtb.name}: {pmp_dart}/apple,dapf-ctrl={dapf_ctrl}, expected 16x 0x31")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -106,7 +119,7 @@ def main():
     parser.add_argument(
         "--mutation",
         choices=("drop-wake-reasons", "drop-sleep-ssps", "wrong-wake-bit",
-                 "drop-sleep-tested", "drop-pcie-axi2af"),
+                 "drop-sleep-tested", "drop-pcie-axi2af", "drop-pmp-dart-dapf"),
     )
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)

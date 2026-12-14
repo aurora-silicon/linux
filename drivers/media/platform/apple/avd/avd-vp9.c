@@ -1451,6 +1451,19 @@ static void avd_vp9_stop(struct avd_ctx *ctx)
 	ctx->scratch_sized = false;
 }
 
+/*
+ * The segmentation map holds a 3-bit segment id for each 8x8 block of the
+ * picture, 24 bytes per 64x64 superblock. Sized from the width alone (eight
+ * superblock rows), it overflowed its 16 KiB page once a picture had more
+ * than about 43700 blocks (1440x2048 and up): the decoder wrote and read the
+ * bottom of the map outside the buffer.
+ */
+VISIBLE_IF_KUNIT u32 avd_vp9_seg_map_size(u32 width, u32 height)
+{
+	return DIV_ROUND_UP(width, 64) * DIV_ROUND_UP(height, 64) * 24;
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_vp9_seg_map_size);
+
 static int avd_vp9_start(struct avd_ctx *ctx)
 {
 	struct avd_vp9_ctx *vp9_ctx;
@@ -1464,7 +1477,8 @@ static int avd_vp9_start(struct avd_ctx *ctx)
 	vp9_ctx->b = &vp9_ctx->bank[0];
 	for (unsigned int i = 0; i < ARRAY_SIZE(vp9_ctx->seg_buf); i++) {
 		ret = avd_buf_alloc(ctx->dev, &vp9_ctx->seg_buf[i],
-				    DIV_ROUND_UP(fmt_width(ctx), 8) * 24);
+				    avd_vp9_seg_map_size(fmt_width(ctx),
+							 fmt_height(ctx)));
 		if (ret)
 			goto err_free_ctx;
 	}
