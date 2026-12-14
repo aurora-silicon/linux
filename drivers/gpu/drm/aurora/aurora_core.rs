@@ -9720,7 +9720,11 @@ mod tests {
         ));
         let push = |ts: bool| {
             let mut prep = Value::value(slot.prepare(false))?;
-            let cells = if ts { Some(KVec::new()) } else { None };
+            let cells = if ts {
+                Some(Value::value(fence::TsDropNode::new(KVec::new()))?)
+            } else {
+                None
+            };
             Value::value(slot.push_full(&mut prep, cells, FwTimes::None))
         };
         let same = |a: &Option<Fence>, b: &Fence| a.as_ref().is_some_and(|a| a.raw() == b.raw());

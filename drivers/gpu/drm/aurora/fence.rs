@@ -91,6 +91,52 @@ impl Drop for TimestampWrite {
     }
 }
 
+/// Intrusive singly-linked list node owning a command's host timestamp writes so it can be
+/// linked onto `TsDropList` under a leaf spinlock with zero allocation and zero capacity limit.
+pub(crate) struct TsDropNode {
+    pub(crate) writes: KVec<TimestampWrite>,
+    next: Option<KBox<TsDropNode>>,
+}
+
+impl TsDropNode {
+    pub(crate) fn new(writes: KVec<TimestampWrite>) -> Result<KBox<Self>> {
+        Ok(KBox::new(Self { writes, next: None }, GFP_KERNEL)?)
+    }
+}
+
+/// Unbounded O(1) LIFO list of `KBox<TsDropNode>`s: pushing never allocates or fails, and
+/// draining swaps the head pointer and drops nodes iteratively in sleepable task context.
+pub(crate) struct TsDropList {
+    head: Option<KBox<TsDropNode>>,
+}
+
+impl TsDropList {
+    pub(crate) const fn new() -> Self {
+        Self { head: None }
+    }
+
+    pub(crate) fn push(&mut self, mut node: KBox<TsDropNode>) {
+        node.next = self.head.take();
+        self.head = Some(node);
+    }
+
+    pub(crate) fn take_all(&mut self) -> Self {
+        Self {
+            head: self.head.take(),
+        }
+    }
+}
+
+impl Drop for TsDropList {
+    fn drop(&mut self) {
+        let mut cur = self.head.take();
+        while let Some(mut node) = cur {
+            cur = node.next.take();
+            drop(node);
+        }
+    }
+}
+
 /// Where a command's start and end ticks come from: a record the queue owns, keeps mapped
 /// while the command can retire, and zeroes before each use (stock
 /// g17/queue/render/memory.rs:799-829), or, for SKSM compute, the firmware's completion record.
@@ -461,7 +507,7 @@ struct StampEntry {
     fence: Option<Fence>,
     /// Firmware reported this command failed and stores no stamp for it (`fail_entry`).
     failed: Option<Error>,
-    timestamps: Option<KVec<TimestampWrite>>,
+    timestamps: Option<KBox<TsDropNode>>,
     is_compute: bool,
     fw_times: FwTimes,
     /// The firmware kick timestamp of an SKSM command (`set_kick`), which a compute command's
@@ -760,7 +806,7 @@ pub(crate) struct SetMember {
 pub(crate) struct Parked {
     pub(crate) stamp: u64,
     pub(crate) fence: Fence,
-    pub(crate) timestamps: Option<KVec<TimestampWrite>>,
+    pub(crate) timestamps: Option<KBox<TsDropNode>>,
     /// Its republications so far.
     pub(crate) replays: u8,
     /// The watchdog's account of it, if it was the oldest pending command (`set_head_watch`).
@@ -792,8 +838,7 @@ struct StampSlotInner {
     head: usize,
     tail: usize,
     ring: [StampEntry; STAMP_RING_SIZE],
-    retired_ts: [Option<KVec<TimestampWrite>>; STAMP_RING_SIZE],
-    retired_ts_len: usize,
+    retired_ts: TsDropList,
     vm_status_ptr: *mut uapi::drm_aurora_vm_status_page,
     /// The owning file's busy time, charged from firmware ticks (`set_usage`).
     usage: Option<Arc<EngineTime>>,
@@ -1059,8 +1104,7 @@ impl StampSlot {
                 head: 0,
                 tail: 0,
                 ring: [const { StampEntry::empty() }; STAMP_RING_SIZE],
-                retired_ts: [const { None }; STAMP_RING_SIZE],
-                retired_ts_len: 0,
+                retired_ts: TsDropList::new(),
                 vm_status_ptr,
                 usage: None,
                 failed_unsettled: 0,
@@ -1250,7 +1294,7 @@ impl StampSlot {
     pub(crate) fn push_full(
         &self,
         prep: &mut StampPrep,
-        timestamps: Option<KVec<TimestampWrite>>,
+        timestamps: Option<KBox<TsDropNode>>,
         fw_times: FwTimes,
     ) -> Result<(Fence, u64)> {
         let fence = prep.fence.take().ok_or(EINVAL)?;
@@ -1296,15 +1340,7 @@ impl StampSlot {
         );
         g.head = g.head.wrapping_add(1);
         if let Some(ts) = old.timestamps.take() {
-            if g.retired_ts_len < STAMP_RING_SIZE {
-                let ridx = g.retired_ts_len;
-                g.retired_ts[ridx] = Some(ts);
-                g.retired_ts_len = ridx + 1;
-            } else {
-                /* Unreachable unless >STAMP_RING_SIZE timestamped commands retired without a
-                 * task-context drain; never unmap under `Queue::inner` or spinlock. */
-                core::mem::forget(ts);
-            }
+            g.retired_ts.push(ts);
         }
         drop(g);
         shim::trace_publish(u8::from(is_compute), self.qid, stamp, &fence, prep.barriers);
@@ -1327,13 +1363,7 @@ impl StampSlot {
             }
             let fence = g.ring[idx].fence.take();
             if let Some(ts) = g.ring[idx].timestamps.take() {
-                if g.retired_ts_len < STAMP_RING_SIZE {
-                    let ridx = g.retired_ts_len;
-                    g.retired_ts[ridx] = Some(ts);
-                    g.retired_ts_len = ridx + 1;
-                } else {
-                    core::mem::forget(ts);
-                }
+                g.retired_ts.push(ts);
             }
             g.leaves(idx);
             let replayed = g.ring[idx].replays != 0;
@@ -1353,39 +1383,16 @@ impl StampSlot {
         true
     }
 
-    /// Stash a timestamp write list to be unmapped/dropped later in `drain_retired_timestamps()`
-    /// outside `Queue::inner` and off `publish_backlog()`.
-    pub(crate) fn defer_timestamps(
-        &self,
-        ts: KVec<TimestampWrite>,
-    ) -> Option<KVec<TimestampWrite>> {
-        let mut g = self.inner.lock();
-        if g.retired_ts_len < STAMP_RING_SIZE {
-            let ridx = g.retired_ts_len;
-            g.retired_ts[ridx] = Some(ts);
-            g.retired_ts_len = ridx + 1;
-            None
-        } else {
-            Some(ts)
-        }
+    /// Link a timestamp write node onto `retired_ts` for sleepable task-context release in
+    /// `drain_retired_timestamps()` (O(1), unbounded, never allocates, never fails).
+    pub(crate) fn defer_timestamps(&self, ts: KBox<TsDropNode>) {
+        self.inner.lock().retired_ts.push(ts);
     }
 
     /// Release retired timestamp BO vmaps strictly in sleepable task context.
     pub(crate) fn drain_retired_timestamps(&self) {
-        let mut to_drop: [Option<KVec<TimestampWrite>>; STAMP_RING_SIZE] =
-            [const { None }; STAMP_RING_SIZE];
-        let count = {
-            let mut g = self.inner.lock();
-            let n = g.retired_ts_len;
-            for i in 0..n {
-                to_drop[i] = g.retired_ts[i].take();
-            }
-            g.retired_ts_len = 0;
-            n
-        };
-        for item in to_drop[..count].iter_mut() {
-            let _ = item.take();
-        }
+        let drops = self.inner.lock().retired_ts.take_all();
+        drop(drops);
     }
 
     /// The fence of the command with `stamp` while it is pending.
@@ -1565,8 +1572,8 @@ impl StampSlot {
     pub(crate) fn attach_timestamps(
         &self,
         stamp: u64,
-        timestamps: Option<KVec<TimestampWrite>>,
-    ) -> Option<KVec<TimestampWrite>> {
+        timestamps: Option<KBox<TsDropNode>>,
+    ) -> Option<KBox<TsDropNode>> {
         let timestamps = timestamps?;
         let mut g = self.inner.lock();
         let idx = g.head.wrapping_sub(1) & STAMP_RING_MASK;
@@ -2375,23 +2382,16 @@ impl StampSlot {
                     inner.late_kicks[at] = inner.ring[idx].kick & 0xff_ffff_ffff;
                     inner.late_next = inner.late_next.wrapping_add(1);
                 }
-                if let Some(ts_list) = g.ring[idx].timestamps.take() {
+                if let Some(ts_node) = g.ring[idx].timestamps.take() {
                     if failed.is_none() {
                         /* In ns, as GET_TIME (stock `ticks_to_ns`, g17/completion.rs:95-100). */
                         let ts_val = shim::counter_to_ns(gpu_ts, shim::timer_freq());
                         let ns = fw_times.user_ns(words.as_ref(), ts_val);
-                        for tw in ts_list.iter() {
+                        for tw in ts_node.writes.iter() {
                             tw.write_hardirq(ns[tw.which]);
                         }
                     }
-                    if g.retired_ts_len < STAMP_RING_SIZE {
-                        let ridx = g.retired_ts_len;
-                        g.retired_ts[ridx] = Some(ts_list);
-                        g.retired_ts_len = ridx + 1;
-                    } else {
-                        /* Keep attached to avoid vunmap in hard-IRQ; will drain in task context. */
-                        g.ring[idx].timestamps = Some(ts_list);
-                    }
+                    g.retired_ts.push(ts_node);
                 }
                 let fence = g.ring[idx].fence.take();
                 if let (Some(f), Some(err)) = (fence.as_ref(), failed) {
@@ -2494,14 +2494,8 @@ impl StampSlot {
             let mut g = self.inner.lock();
             while g.tail != g.head {
                 let idx = g.tail & STAMP_RING_MASK;
-                if let Some(ts_list) = g.ring[idx].timestamps.take() {
-                    if g.retired_ts_len < STAMP_RING_SIZE {
-                        let ridx = g.retired_ts_len;
-                        g.retired_ts[ridx] = Some(ts_list);
-                        g.retired_ts_len = ridx + 1;
-                    } else {
-                        g.ring[idx].timestamps = Some(ts_list);
-                    }
+                if let Some(ts_node) = g.ring[idx].timestamps.take() {
+                    g.retired_ts.push(ts_node);
                 }
                 /* A traversal the watchdog fails still runs until firmware retires it; one
                  * firmware reported failed no longer runs. */

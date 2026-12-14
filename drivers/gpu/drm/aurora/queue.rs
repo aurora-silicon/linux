@@ -13,7 +13,7 @@ use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::drm::syncobj::SyncObj;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
-use kernel::sync::{new_mutex, new_spinlock, Arc, Mutex, SpinLock};
+use kernel::sync::{new_mutex, Arc, Mutex};
 use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 use kernel::uapi;
 
@@ -28,7 +28,7 @@ use crate::cmd::{
 use crate::driver::AuroraDrmDevice;
 use crate::fence::{
     self, EngineTime, FwSource, FwTimes, Parked, ReplayDecision, SetMember, StampPrep, StampSlot,
-    TimestampWrite,
+    TimestampWrite, TsDropNode,
 };
 use crate::file::{AuroraFile, FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
@@ -6287,11 +6287,6 @@ pub(crate) struct Queue {
     /// A `shim::OutFence` (`into_raw`) kept for the next kick, or null: the fence its out-syncs
     /// get once it published, allocated before it commits (`OutFenceLease`).
     out_fence: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
-    /// Deferred `TimestampWrite` drops queued from `publish_backlog()` / `resolve_deferred()`,
-    /// pre-reserved in `prepare_kick_unlocked()` and drained in `kick_syncs()` / `Queue::drop()`
-    /// so `drm_gem_shmem_vunmap()` / `dma_resv_lock()` never runs on the fence-signaling path.
-    #[pin]
-    deferred_ts_drops: SpinLock<KVec<KVec<TimestampWrite>>>,
     #[pin]
     inner: Mutex<QueueInner>,
 }
@@ -6517,7 +6512,7 @@ struct Deferred {
     nowait_retries: u8,
     /// Pre-resolved host timestamp writes (mapped outside `Queue::inner` at KICK), keyed by
     /// `DecodedCmd::end_cons`, so `publish_backlog()` never locks `vm.inner` or `gem_vmap`.
-    ts_writes: KVec<(u32, KVec<TimestampWrite>)>,
+    ts_writes: KVec<(u32, KBox<TsDropNode>)>,
     /// Its KICK's other parts, when it was kept in more than one (`KickParts`).
     parts: Option<Arc<KickParts>>,
 }
@@ -7483,7 +7478,6 @@ impl Queue {
                 failed,
                 pending_kick <- new_mutex!(None),
                 out_fence: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
-                deferred_ts_drops <- new_spinlock!(KVec::new()),
                 inner <- new_mutex!(QueueInner {
                     cons_bytes: 0,
                     /* Set once the queue exists: a failed init returns the pipe below. */
@@ -7585,7 +7579,7 @@ impl Queue {
         &self,
         cmd: &ring::DecodedCmd,
         is_compute: bool,
-    ) -> Result<Option<KVec<TimestampWrite>>> {
+    ) -> Result<Option<KBox<TsDropNode>>> {
         if !cmd.has_timestamps {
             return Ok(None);
         }
@@ -7612,7 +7606,7 @@ impl Queue {
         if out.is_empty() {
             Ok(None)
         } else {
-            Ok(Some(out))
+            Ok(Some(TsDropNode::new(out)?))
         }
     }
 
@@ -8227,7 +8221,6 @@ impl Queue {
         if in_syncs.len() > MAX_IN_SYNCS || out_syncs.len() > MAX_OUT_SYNCS {
             return Err(EINVAL);
         }
-        self.drain_deferred_ts_drops();
         self.stamp_slot.drain_retired_timestamps();
         self.render_stamp_slot.drain_retired_timestamps();
         if self.spec.is_classic() {
@@ -8479,7 +8472,7 @@ impl Queue {
         fw_waits: &mut FwWaits,
         waits: KVec<Fence>,
         inputs: KVec<Fence>,
-        prepared_ts: &mut KVec<(u32, KVec<TimestampWrite>)>,
+        prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>,
         outputs: &mut KickOutputs,
         out: &mut OutFenceLease<'_>,
         resumed: bool,
@@ -12001,7 +11994,7 @@ impl Queue {
             } else if head.is_none() && res.is_ok() && !plan.is_empty() {
                 /* What the KICK kept, in its lanes; the firmware waits it adopted are taken again
                  * at their publication. */
-                let k = self.keep_parts(
+                kept = Some(self.keep_parts(
                     &mut g,
                     plan,
                     KVec::new(),
@@ -12009,12 +12002,7 @@ impl Queue {
                     prepared_ts,
                     fw_waits,
                     out,
-                );
-                if k.is_err() && last_fence.is_none() {
-                    g.ring_renders = kick_start_renders;
-                    g.advance_cons(kick_start_cons);
-                }
-                kept = Some(k);
+                ));
             } else if head.is_none() && res.is_ok() && fw_waits.untaken() {
                 db.flush();
                 /* A KICK that published no command: its outputs still come after its
@@ -12034,6 +12022,13 @@ impl Queue {
                     },
                 ));
             }
+        }
+        if head.is_none()
+            && last_fence.is_none()
+            && (res.is_err() || kept.as_ref().is_some_and(Result::is_err))
+        {
+            g.ring_renders = kick_start_renders;
+            g.advance_cons(kick_start_cons);
         }
         cmds.clear();
         g.cmds_scratch = cmds;
@@ -12328,7 +12323,7 @@ impl Queue {
         plan: KeepPlan,
         waits: KVec<Fence>,
         mut inputs: KVec<Fence>,
-        prepared_ts: &mut KVec<(u32, KVec<TimestampWrite>)>,
+        prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>,
         fw_waits: &mut FwWaits,
         out: &mut OutFenceLease<'_>,
     ) -> Result<Fence> {
@@ -12374,7 +12369,7 @@ impl Queue {
         }
         let mut seqs = KVec::with_capacity(n, GFP_NOWAIT)?;
         /* Pre-allocate every part's timestamp vec before mutating `g` or taking `out.fence`. */
-        let mut ts_vecs: KVec<KVec<(u32, KVec<TimestampWrite>)>> =
+        let mut ts_vecs: KVec<KVec<(u32, KBox<TsDropNode>)>> =
             KVec::with_capacity(n, GFP_NOWAIT)?;
         for p in plan.parts.iter() {
             let want_ts = if prepared_ts.is_empty() {
@@ -12520,67 +12515,6 @@ impl Queue {
         self.resolve_deferred(d, comp, rend, error);
     }
 
-    /// Pre-reserve capacity in `self.deferred_ts_drops` outside `Queue::inner` and off
-    /// `publish_backlog()` so `resolve_deferred()` never allocates or drops `TimestampWrite`s.
-    fn reserve_deferred_ts_drops(&self, extra: usize) -> Result {
-        if extra == 0 {
-            return Ok(());
-        }
-        let need_cap = {
-            let q = self.deferred_ts_drops.lock();
-            let need = q.len().saturating_add(extra);
-            (need > q.capacity()).then(|| need.max(q.capacity().saturating_mul(2)))
-        };
-        if let Some(cap) = need_cap {
-            let mut grown = KVec::with_capacity(cap, GFP_KERNEL)?;
-            let old = {
-                let mut q = self.deferred_ts_drops.lock();
-                if q.len().saturating_add(extra) > q.capacity() && grown.capacity() >= q.len() {
-                    let mut old = core::mem::take(&mut *q);
-                    for item in old.drain_all() {
-                        let _ = grown.push_within_capacity(item);
-                    }
-                    *q = grown;
-                    Some(old)
-                } else {
-                    Some(grown)
-                }
-            };
-            drop(old);
-        }
-        Ok(())
-    }
-
-    /// Stash `ts` for sleepable task-context drop in `kick_syncs()` / `Queue::drop()` without
-    /// allocating or acquiring `dma_resv_lock()` on the `dma_fence` signaling path.
-    fn defer_ts_drop(&self, ts: KVec<TimestampWrite>) {
-        if ts.is_empty() {
-            return;
-        }
-        let overflow = {
-            let mut q = self.deferred_ts_drops.lock();
-            q.push_within_capacity(ts).err().map(|e| e.0)
-        };
-        if let Some(ts) = overflow {
-            if let Some(ts) = self.stamp_slot.defer_timestamps(ts) {
-                /* Unreachable when pre-reserved; never acquire `dma_resv_lock` here. */
-                core::mem::forget(ts);
-            }
-        }
-    }
-
-    /// Release deferred `TimestampWrite` vmaps in sleepable task context (`kick_syncs` / `drop`).
-    fn drain_deferred_ts_drops(&self) {
-        let drops = {
-            let mut q = self.deferred_ts_drops.lock();
-            if q.is_empty() {
-                return;
-            }
-            core::mem::take(&mut *q)
-        };
-        drop(drops);
-    }
-
     fn resolve_deferred(
         &self,
         mut d: Deferred,
@@ -12588,21 +12522,21 @@ impl Queue {
         rend: [Option<Fence>; RENDER_PAIRS_MAX],
         error: Option<Error>,
     ) {
-        /* Move timestamp write lists off `Deferred` before returning so `drm_gem_shmem_vunmap()`
-         * / `dma_resv_lock()` never runs on the `publish_backlog()` fence-signaling path. */
+        /* Link timestamp write nodes onto `stamp_slot.retired_ts` (O(1), unbounded, zero alloc)
+         * so `drm_gem_shmem_vunmap()` / `dma_resv_lock()` never runs on `publish_backlog()`. */
         let ts_writes = core::mem::take(&mut d.ts_writes);
         /* A replay's commands not published again end with its error, as stock fails a parked
          * replay's successors with it (`fail_replay`, g17/queue/render.rs:3312-3335). */
         let next = d.next;
         for mut r in d.replay.into_iter().skip(next) {
             if let Some(ts) = r.parked.timestamps.take() {
-                self.defer_ts_drop(ts);
+                self.stamp_slot.defer_timestamps(ts);
             }
             r.parked.fence.set_error(error.unwrap_or(ECANCELED));
             r.parked.fence.signal();
         }
         for (_, ts) in ts_writes {
-            self.defer_ts_drop(ts);
+            self.stamp_slot.defer_timestamps(ts);
         }
         let Some(out) = d.out else {
             return;
@@ -13291,7 +13225,7 @@ impl Queue {
         &self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         prod_bytes: u32,
-    ) -> Result<KVec<(u32, KVec<TimestampWrite>)>> {
+    ) -> Result<KVec<(u32, KBox<TsDropNode>)>> {
         let (cons_start, ring_vmap_ptr) = {
             let g = self.inner.lock();
             if g.destroyed
@@ -13336,7 +13270,7 @@ impl Queue {
         let mut render_targets: KVec<(SksmTargetLayout, uapi::drm_aurora_pkt_render)> = KVec::new();
         let mut need_g17p_mesh = false;
         let mut need_m5_mesh = false;
-        let mut prepared_ts: KVec<(u32, KVec<TimestampWrite>)> = KVec::new();
+        let mut prepared_ts: KVec<(u32, KBox<TsDropNode>)> = KVec::new();
         while let Some((cmd, is_nop)) = ring::read_next(
             ring_view,
             ring_mask,
@@ -13393,6 +13327,7 @@ impl Queue {
                         l.tpc >= layout.tpc
                             && l.record >= layout.record
                             && l.tilemap >= layout.tilemap
+                            && l.segment >= layout.segment
                     });
                     if !covered {
                         render_targets.push((layout, cmd.render), GFP_KERNEL)?;
@@ -13415,11 +13350,6 @@ impl Queue {
                     }
                 }
             }
-        }
-        /* Pre-reserve deferred timestamp drop slots outside `self.inner` so `resolve_deferred()`
-         * never drops `TimestampWrite`s (`dma_resv_lock`) on the `publish_backlog()` path. */
-        if !prepared_ts.is_empty() {
-            self.reserve_deferred_ts_drops(prepared_ts.len())?;
         }
         /* Pre-grow backlog FIFOs outside `self.inner` so `keep_parts()` never blocks in reclaim. */
         let min_room = cmd_count.max(1);
@@ -13468,10 +13398,11 @@ impl Queue {
         }
         /* Fold any pending backlog commands into SKSM pool/target/mesh requirements before
          * building optional siblings so a brand-new sibling is never installed undersized. */
-        let (bl_tpc, bl_rec) = {
+        let (bl_tpc, bl_rec, bl_seg) = {
             let g = self.inner.lock();
             let mut bl_tpc: Option<(SksmTargetLayout, uapi::drm_aurora_pkt_render)> = None;
             let mut bl_rec: Option<(SksmTargetLayout, uapi::drm_aurora_pkt_render)> = None;
+            let mut bl_seg: Option<(SksmTargetLayout, uapi::drm_aurora_pkt_render)> = None;
             for d in g.backlog.iter().flat_map(Fifo::iter) {
                 for cmd in d.cmds.iter().skip(d.next) {
                     if cmd.pkt_type == compute_pkt {
@@ -13498,6 +13429,12 @@ impl Queue {
                         if bl_rec.as_ref().is_none_or(|(l, _)| layout.record > l.record) {
                             bl_rec = Some((layout, cmd.render));
                         }
+                        if bl_seg
+                            .as_ref()
+                            .is_none_or(|(l, _)| layout.segment > l.segment)
+                        {
+                            bl_seg = Some((layout, cmd.render));
+                        }
                         if is_m5 {
                             if let Ok(need) = self.m5_render_need(cmd) {
                                 if max_m5_rend.is_none_or(|m| need.blocks > m.blocks) {
@@ -13518,11 +13455,14 @@ impl Queue {
                     }
                 }
             }
-            (bl_tpc, bl_rec)
+            (bl_tpc, bl_rec, bl_seg)
         };
-        for item in [bl_tpc, bl_rec].into_iter().flatten() {
+        for item in [bl_tpc, bl_rec, bl_seg].into_iter().flatten() {
             let covered = render_targets.iter().any(|(l, _)| {
-                l.tpc >= item.0.tpc && l.record >= item.0.record && l.tilemap >= item.0.tilemap
+                l.tpc >= item.0.tpc
+                    && l.record >= item.0.record
+                    && l.tilemap >= item.0.tilemap
+                    && l.segment >= item.0.segment
             });
             if !covered {
                 render_targets.push(item, GFP_KERNEL)?;
@@ -15109,7 +15049,6 @@ impl PinnedDrop for Queue {
         let released = held.map(|held| self.release_held(held));
         /* A slot still registered (its pipe or graph quarantined) keeps its pending fences;
          * only the progress page, freed with this queue, is detached from it. */
-        self.drain_deferred_ts_drops();
         self.stamp_slot.drain_retired_timestamps();
         self.render_stamp_slot.drain_retired_timestamps();
         if self.spec.is_classic() {
