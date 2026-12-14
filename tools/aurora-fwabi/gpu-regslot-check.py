@@ -36,8 +36,11 @@ FACTS = f'{ASAHI}/gpu-regslot-facts.json'
 # (file under drivers/gpu/drm/asahi, table constant, firmware build, GPU class, chip)
 BINDINGS = [
     ('hw/t8103.rs', 'REGISTERS_V27_2', '26B123', 'G13G', 't8103'),
+    ('hw/t600x.rs', 'REGISTERS_V27_2_T6000', '26B123', 'G13X', 't6000'),
+    ('hw/t600x.rs', 'REGISTERS_V27_2_T6001', '26B123', 'G13X', 't6001'),
     ('hw/t8112.rs', 'REGISTERS_V27_2', '26B123', 'G14G', 't8112'),
     ('hw/t602x.rs', 'REGISTERS_V27_2_T6020', '26B123', 'G14X', 't6020'),
+    ('hw/t602x.rs', 'REGISTERS_V27_2_T6021', '26B123', 'G14X', 't6021'),
 ]
 
 # The base M1 and M2 describe slot 0 without mapping it. G14X installs it.
@@ -125,22 +128,28 @@ def load_facts(path):
 
 
 def check_config(text, chip, cls, table_name, physical):
-    """Check the selected register table and the G14X default MCC mask."""
+    """Check the selected register table and the multi-cluster default MCC mask."""
     text = strip_comments(text)
-    config = f'HWCONFIG_{chip.upper()}' if cls == 'G14X' else 'HWCONFIG'
+    config = f'HWCONFIG_{chip.upper()}' if cls in ('G13X', 'G14X') else 'HWCONFIG'
     body = re.search(rf'\bconst {config}: [^;]*?\bv27_2:\s*Some\(HwConfigV27_2\s*\{{([^}}]*)\}}', text)
     if not body or not re.search(rf'\bregisters:\s*{table_name}\s*,', body[1]):
         raise ValueError(f'{config} does not select {table_name}')
     if cls in UNMAPPED_AIC:
         if 0 not in physical or len(physical[0][0]) != 1:
             raise ValueError('expected one physical AIC window in slot 0')
-    if cls != 'G14X':
+    if cls not in ('G13X', 'G14X'):
         return
     if 3 not in physical:
         raise ValueError('no physical MCache slot 3')
     bases, _ = physical[3]
     if len(set(bases)) != len(bases):
         raise ValueError('duplicate MCache window in slot 3')
+    windows_per_mcc = 4 if cls == 'G13X' else 1
+    if len(bases) % windows_per_mcc != 0:
+        raise ValueError(f'slot 3 has {len(bases)} windows, not a multiple of {windows_per_mcc}')
+    mccs = len(bases) // windows_per_mcc
+    if len({b >> 24 for b in bases}) != mccs:
+        raise ValueError(f'slot 3 does not cover {mccs} distinct MCC banks')
     active = re.search(r'\bactive_mccs:\s*Some\((\w+)\)\s*,', body[1])
     if not active:
         raise ValueError(f'{config} has no named active_mccs mask')
@@ -148,8 +157,8 @@ def check_config(text, chip, cls, table_name, physical):
     if not mask:
         raise ValueError(f'{active[1]} must set one low bit per MCC')
     count = re.search(rf'\bconst {mask[1]}: usize\s*=\s*({INT})\s*;', text)
-    if not count or num(count[1]) != len(bases):
-        raise ValueError(f'{mask[1]} must equal the {len(bases)} default MCache windows in slot 3')
+    if not count or num(count[1]) != mccs:
+        raise ValueError(f'{mask[1]} must equal the {mccs} default MCCs in slot 3')
 
 
 def check(root, facts_path):

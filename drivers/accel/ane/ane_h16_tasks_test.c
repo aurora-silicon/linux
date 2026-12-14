@@ -806,6 +806,15 @@ static void ane_hx_dma_h15_test(struct kunit *test)
 		KUNIT_ASSERT_EQ(test, ane_hx_task_stream_validate_hdr(text, size, 1, 1, 8,
 								      NULL, NULL), 0);
 		KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 8, bound), 0);
+		KUNIT_EXPECT_EQ(test, ane_hx_task_stream_validate_hdr(text, size - 4, 1, 1, 8,
+								      NULL, NULL), -ENOEXEC);
+		/* Move the source to the extended linear descriptor's BAR 5. */
+		put_unaligned_le32(DMA_RELOC(0x4d10, 5), text + size - 10 * 4);
+		bound[5] = 0x20000;
+		KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 8, bound), 0);
+		bound[5] = 0;
+		KUNIT_EXPECT_EQ(test, ane_hx_task_stream_dma_validate(text, size, 8, bound),
+				-ENOEXEC);
 		/* 15 rows of 0x1040 end past the source. */
 		size = dma_h15(text, 0x1040, extra);
 		KUNIT_ASSERT_EQ(test, ane_hx_task_stream_validate_hdr(text, size, 1, 1, 8,

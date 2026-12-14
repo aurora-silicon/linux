@@ -219,6 +219,10 @@ static inline void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked 
 #define NVBIOS_EXTDEV_INA219  0x4c
 #define NVBIOS_EXTDEV_INA3221 0x4e
 
+#define NV_PMU_APP_VERSION_GP10X_580 0x02525889U
+#define NV_PMU_UNIT_CLK 0x0d
+#define NV_PMU_UNIT_VOLT 0x0e
+
 static inline u64 div_u64(u64 dividend, u32 divisor)
 {
 	return dividend / divisor;
@@ -309,8 +313,15 @@ struct nvkm_pmu {
 };
 struct nvkm_pmu_fwif { const void *acr; };
 
+struct gp102_nafll { int unused; };
+static __attribute__((unused)) void gp102_nafll_fini(struct gp102_nafll *n)
+{
+	(void)n;
+}
+
 struct gp102_pmu {
 	struct nvkm_pmu base;
+	struct gp102_nafll nafll;
 	struct nvkm_memory *ss_mem;
 	struct mutex rpc_mutex;
 	u32 ss_msgq_off;
