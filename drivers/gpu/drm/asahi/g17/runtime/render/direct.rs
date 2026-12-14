@@ -501,13 +501,16 @@ impl Backend {
             return None;
         }
         let lease = self.shared.preparations.try_enter().ok()?;
-        let mut defer_lease = if deferred.can_defer_doorbell() && !deferred.has_pending_doorbell() {
+        let mut defer_lease = if deferred.can_defer_doorbell()
+            && !deferred.has_pending_doorbell_for(crate::g17::job::Engine::Render)
+        {
             self.shared.preparations.try_enter().ok()
         } else {
             None
         };
         let can_defer = deferred.can_defer_doorbell()
-            && (deferred.has_pending_doorbell() || defer_lease.is_some());
+            && (deferred.has_pending_doorbell_for(crate::g17::job::Engine::Render)
+                || defer_lease.is_some());
         let port = self.shared.port(&lease)?;
         if self.shared.crashed.load(Ordering::Acquire) || port.recovery_state().ok()? != 0 {
             return None;

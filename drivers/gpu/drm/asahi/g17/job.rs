@@ -566,17 +566,18 @@ impl<'a, B: InlineDoorbellBackend> InlineDoorbellGuard<'a, B> {
         &mut self.state
     }
 
-    /// First-and-last coalescing policy for a contiguous same-engine inline run.
+    /// Per-engine first-and-last coalescing policy across an inline submit batch.
     ///
-    /// The first command of a run (`active_inline_engine != engine`) rings
-    /// immediately so the GPU wakes while the CPU publishes the rest of the run;
-    /// middle commands (`1..N-2`) defer into the trailing command's ring (`N-1`).
+    /// The first command of each engine (`!started[engine]`) rings immediately so
+    /// firmware wakes while the CPU publishes the rest of the batch; middle
+    /// commands (`started[engine] && has_later_same_engine`) defer into that
+    /// engine's trailing command ring.
     pub(crate) fn should_defer(
-        active_inline_engine: Option<Engine>,
+        started: [bool; 2],
         engine: Option<Engine>,
-        next_same_engine: bool,
+        has_later_same_engine: bool,
     ) -> bool {
-        engine.is_some() && active_inline_engine == engine && next_same_engine
+        engine.is_some_and(|engine| started[engine.index()] && has_later_same_engine)
     }
 
     /// Flushes any pending doorbell immediately, latching the first error for [`Self::flush`].
