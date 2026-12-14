@@ -2486,6 +2486,9 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6031 = {
 	.floor_ordered_slots = true,
 	.floor_all_clients = true,
 	.floor_confirm = true,
+	.start_at_probe = true,
+	.floor_through_sleep_entry = true,
+	.sleep_keep = BIT_ULL(33),
 };
 
 /* The fast die-temperature report is the low two bytes of entry 0x1c1. */
@@ -3426,6 +3429,7 @@ int apple_pmp_report_check_t6030_ack(const struct device_node *entry)
 	rep = apple_pmp_report_of_entry(entry, &id);
 	if (rep && id < 64 &&
 	    (rep->offsets == &apple_pmp_offsets_t6030 ||
+	     rep->offsets == &apple_pmp_offsets_t6031 ||
 	     rep->offsets == &apple_pmp_offsets_t8122))
 		ret = apple_pmp_report_ready_ack(rep, id, true, true) ? 0 : -EIO;
 	rcu_read_unlock();

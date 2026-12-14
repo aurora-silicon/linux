@@ -349,6 +349,7 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 	/* Give DockChannel HID time to finish before idling MTP. */
 	helper->idle_late = of_device_is_compatible(helper->dev->of_node, "apple,t6050-mtp") ||
 			    of_device_is_compatible(helper->dev->of_node, "apple,t6030-mtp") ||
+			    of_device_is_compatible(helper->dev->of_node, "apple,t6031-mtp") ||
 			    of_device_is_compatible(helper->dev->of_node, "apple,t8122-mtp");
 	platform_set_drvdata(pdev, helper);
 
@@ -423,7 +424,8 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 		if (IS_ERR(helper->rtk))
 			return dev_err_probe(dev, PTR_ERR(helper->rtk),
 					     "Failed to adopt RTKit\n");
-		if (of_device_is_compatible(dev->of_node, "apple,t6030-mtp"))
+		if (of_device_is_compatible(dev->of_node, "apple,t6030-mtp") ||
+		    of_device_is_compatible(dev->of_node, "apple,t6031-mtp"))
 			apple_rtkit_set_oslog_echo(helper->rtk, true);
 
 		ret = devm_add_action_or_reset(dev, apple_rtkit_helper_release,
@@ -453,7 +455,8 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 	if (IS_ERR(helper->rtk))
 		return dev_err_probe(dev, PTR_ERR(helper->rtk),
 				     "Failed to initialize RTKit\n");
-	if (of_device_is_compatible(dev->of_node, "apple,t6030-mtp"))
+	if (of_device_is_compatible(dev->of_node, "apple,t6030-mtp") ||
+	    of_device_is_compatible(dev->of_node, "apple,t6031-mtp"))
 		apple_rtkit_set_oslog_echo(helper->rtk, true);
 
 	writel_relaxed(APPLE_ASC_CPU_CONTROL_RUN,
