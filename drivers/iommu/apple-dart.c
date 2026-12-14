@@ -6155,7 +6155,11 @@ static void apple_dart_free_irq(struct apple_dart *dart)
 {
 	if (dart->irq < 0)
 		return;
-	dart->host_irq_disabled = false;
+	if (dart->host_irq_disabled) {
+		WRITE_ONCE(dart->commands_gated, true);
+		dart->host_irq_disabled = false;
+		enable_irq(dart->irq);
+	}
 	if (!dart->preserve_display) {
 		free_irq(dart->irq, dart);
 		return;
@@ -8972,6 +8976,8 @@ int apple_dart_host_resume(struct device *dev)
 		WRITE_ONCE(dart->commands_gated, false);
 	ret = apple_dart_resume(dev);
 	if (ret) {
+		scoped_guard(spinlock_irqsave, &dart->lock)
+			WRITE_ONCE(dart->commands_gated, true);
 		dev_err(dev, "restore after its host came back failed: %d\n", ret);
 	} else {
 		if (dart->host_irq_disabled) {
