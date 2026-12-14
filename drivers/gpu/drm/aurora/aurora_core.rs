@@ -14381,4 +14381,27 @@ mod tests {
         assert_eq!(b3.wait_for_room(), Ok(()));
         assert!(!b3.full());
     }
+
+    #[test]
+    fn test_queue_budget_min_charge_and_terminal_wake() {
+        assert_eq!(queue::deferred_budget_units(0, 0, 0), queue::BUDGET_COMMAND_UNITS);
+        assert_eq!(queue::deferred_budget_units(0, 2, 1), queue::BUDGET_COMMAND_UNITS);
+        assert_eq!(
+            queue::deferred_budget_units(2, 3, 1),
+            2 * queue::BUDGET_COMMAND_UNITS + 4
+        );
+
+        let budget = ok!(queue::QueueBudget::with_limit(queue::BUDGET_COMMAND_UNITS));
+        let _hold = budget.charge(queue::deferred_budget_units(0, 0, 0));
+        assert!(budget.full());
+        /* When terminal health flips false while full, wait_for_room_while returns cleanly. */
+        let mut checks = 0u32;
+        assert!(budget
+            .wait_for_room_while(|| {
+                checks += 1;
+                checks < 2
+            })
+            .is_ok());
+        assert_eq!(checks, 2);
+    }
 }

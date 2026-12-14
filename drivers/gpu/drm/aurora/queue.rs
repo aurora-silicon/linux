@@ -13,7 +13,7 @@ use kernel::drm::gem::{BaseObject, IntoGEMObject};
 use kernel::drm::syncobj::SyncObj;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
-use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
+use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, CondVarTimeoutResult, Mutex};
 use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 use kernel::uapi;
 
@@ -6598,16 +6598,41 @@ impl QueueBudget {
         self.freed.notify_all();
     }
 
-    /// Sleep interruptibly until the queue has room or closes. Must be called without holding
-    /// `Queue::inner`, `Queue::pending_kick`, VM, or device locks.
-    pub(crate) fn wait_for_room(&self) -> Result {
+    /// Sleep interruptibly until the queue has room, closes, or `can_wait()` becomes false
+    /// (e.g. firmware crash or VM fault). Must be called without holding `Queue::inner`,
+    /// `Queue::pending_kick`, VM, or device locks.
+    pub(crate) fn wait_for_room_while(&self, mut can_wait: impl FnMut() -> bool) -> Result {
         let mut guard = self.wait.lock();
-        while self.full() {
-            if self.freed.wait_interruptible(&mut guard) {
-                return Err(ERESTARTSYS);
+        while self.full() && can_wait() {
+            match self.freed.wait_interruptible_timeout(
+                &mut guard,
+                kernel::time::msecs_to_jiffies(25),
+            ) {
+                CondVarTimeoutResult::Signal { .. } => return Err(ERESTARTSYS),
+                CondVarTimeoutResult::Woken { .. } | CondVarTimeoutResult::Timeout => {}
             }
         }
         Ok(())
+    }
+
+    /// Sleep interruptibly until the queue has room or closes.
+    #[allow(dead_code)]
+    pub(crate) fn wait_for_room(&self) -> Result {
+        self.wait_for_room_while(|| true)
+    }
+}
+
+/// Charge for a single retained deferred backlog entry: at least one command's worth of budget so
+/// empty or padding-only KICKs cannot accumulate unbounded FIFO entries behind a foreign fence.
+pub(crate) const fn deferred_budget_units(cmds: usize, waits: usize, inputs: usize) -> usize {
+    let raw = cmds
+        .saturating_mul(BUDGET_COMMAND_UNITS)
+        .saturating_add(waits)
+        .saturating_add(inputs);
+    if raw < BUDGET_COMMAND_UNITS {
+        BUDGET_COMMAND_UNITS
+    } else {
+        raw
     }
 }
 
@@ -8487,9 +8512,14 @@ impl Queue {
         let mut pending = loop {
             let pending = self.pending_kick.lock();
             let is_resumed = pending.as_ref().is_some_and(|saved| saved.matches(args));
-            if !is_resumed && self.budget.full() {
+            if !is_resumed
+                && self.budget.full()
+                && self.fw.is_healthy()
+                && !self.vm.is_faulted()
+            {
                 drop(pending);
-                self.budget.wait_for_room()?;
+                self.budget
+                    .wait_for_room_while(|| self.fw.is_healthy() && !self.vm.is_faulted())?;
                 continue;
             }
             break pending;
@@ -12933,12 +12963,7 @@ impl Queue {
                 p.why,
                 p.gate.as_ref().or(w.last()).or(i.last()),
             );
-            let units = p
-                .cmds
-                .len()
-                .saturating_mul(BUDGET_COMMAND_UNITS)
-                .saturating_add(w.len())
-                .saturating_add(i.len());
+            let units = deferred_budget_units(p.cmds.len(), w.len(), i.len());
             let d = Deferred {
                 waits: w,
                 inputs: i,
