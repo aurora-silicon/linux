@@ -2758,6 +2758,22 @@ impl CompScan {
     }
 }
 
+/// M5 submission history uses buckets of 25,000 firmware ticks. Skip an
+/// unavailable host clock instead of indexing the ring in unknown units.
+pub(crate) fn m5_history_slot(
+    counter: u64,
+    frequency: u64,
+    period: u64,
+    count: u64,
+) -> Option<usize> {
+    if frequency == 0 || period == 0 || count == 0 || count > 256 {
+        return None;
+    }
+    let ticks = crate::qos::firmware_time(counter, frequency);
+    let idx = (ticks % period) / 25_000;
+    (idx < count).then_some(idx as usize)
+}
+
 /// TTB1 attributes for the SKSM bundle and completion rings, respectively. HAL200
 /// uses stock G17's private firmware views (g17/initdata.rs, build_bundle). Keep
 /// HAL300 uncached, including GPU access to its upper completion mapping.
@@ -7186,14 +7202,11 @@ impl Firmware {
                 }
                 let period = w0 | (w1 << 32);
                 let count = w2 | (w3 << 32);
-                if period == 0 || count == 0 || count > 256 {
+                let Some(idx) =
+                    m5_history_slot(shim::timer_counter(), shim::timer_freq(), period, count)
+                else {
                     return;
-                }
-                let ticks = shim::timer_counter();
-                let idx = ((ticks % period) / 25_000) as usize;
-                if idx >= count as usize {
-                    return;
-                }
+                };
                 let slot_ptr = base.add(off_slots + idx);
                 let nv = core::ptr::read_volatile(slot_ptr).wrapping_add(submissions);
                 core::ptr::write_volatile(slot_ptr, nv);

@@ -796,6 +796,21 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_submission_history() {
+        use fw::m5_history_slot as slot;
+
+        let hz = 1_000_000_000;
+        assert_eq!(qos::firmware_time(hz, hz), 24_000_000);
+        assert_eq!(slot(1_041_666, hz, 100_000, 4), Some(0));
+        assert_eq!(slot(1_041_667, hz, 100_000, 4), Some(1));
+        assert_eq!(slot(4_166_667, hz, 100_000, 4), Some(0));
+        assert_eq!(slot(25_000, 24_000_000, 100_000, 4), Some(1));
+        assert_eq!(slot(25_000, 0, 100_000, 4), None);
+        assert_eq!(slot(hz, hz, 0, 4), None);
+        assert_eq!(slot(1_041_667, hz, 100_000, 1), None);
+    }
+
+    #[test]
     fn test_sksm_ring_ptes() {
         let g17p = ok!(chip::lookup_by_id(0x8140));
         assert_eq!(
