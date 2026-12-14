@@ -1192,6 +1192,7 @@ struct FragOffsets {
     pm_scratch: u16,
     key: [u16; 2],
     frag_status: u16,
+    frag_event_control: Option<u16>,
     partial: Option<PartialOffsets>,
 }
 
@@ -1358,6 +1359,7 @@ impl FragOffsets {
         let mut key_0 = None;
         let mut key_1 = None;
         let mut frag_status = None;
+        let mut frag_event_control = None;
 
         for (idx, w) in m.iter().enumerate() {
             match w.reg {
@@ -1381,6 +1383,7 @@ impl FragOffsets {
                 0x10211 => set_first(&mut key_0, mb, idx)?,
                 0x10420 => set_first(&mut key_1, mb, idx)?,
                 0x14080 => set_first(&mut frag_status, mb, idx)?,
+                0x0a741 => set_first(&mut frag_event_control, mb, idx)?,
                 _ => {}
             }
         }
@@ -1402,6 +1405,7 @@ impl FragOffsets {
             pm_scratch: pm_scratch?,
             key: [key_0?, key_1?],
             frag_status: frag_status?,
+            frag_event_control,
             partial,
         })
     }
@@ -1863,6 +1867,7 @@ impl TemplateSlot {
             rce: [ta_rce, frag_rce],
             register_counts,
             kick_flags,
+            fragment_event_control_offset: frag_off.frag_event_control,
         })
     }
 }
