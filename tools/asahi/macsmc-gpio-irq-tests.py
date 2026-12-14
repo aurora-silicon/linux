@@ -74,6 +74,7 @@ static void assign_bit(unsigned long nr, unsigned long *a, bool v) { if (v) set_
 #define IRQ_MODE_BOTH 4
 #define SMC_EV_GPIO 0x7202
 #define IRQ_MODE_UNSET 0xff
+#define _SMC_KEY(s) (((smc_key)(s)[0] << 24) | ((smc_key)(s)[1] << 16) | ((smc_key)(s)[2] << 8) | (smc_key)(s)[3])
 static const char hex_asc[] = "0123456789abcdef";
 #define hex_asc_lo(x) hex_asc[((x) & 0x0f)]
 #define hex_asc_hi(x) hex_asc[((x) & 0xf0) >> 4]
@@ -174,8 +175,11 @@ int main(void)
 	/* 8. the first unlock of a masked line states the enable (0), then never again */
 	reset(&g); sync(&g, 0x19); assert(nwr == 1 && wr[0].key == KEY("gP19") && wr[0].val == (CMD_IRQ_ENABLE | 0));
 	nwr = 0; sync(&g, 0x19); assert(nwr == 0);
+	/* 9. apple,smc-low-gpio (gp) ignores SMC_EV_GPIO events */
+	reset(&g); g.base_key = KEY("gp\0\0"); mapped[9] = true;
+	assert(macsmc_gpio_event(&g.nb, (unsigned long)SMC_EV_GPIO << 16 | 9 << 8, NULL) == NOTIFY_DONE && !nnested && !nwr);
 	assert(!g.irq_lock.held);
-	puts("macsmc gpio irq: 8 cases passed");
+	puts("macsmc gpio irq: 9 cases passed");
 	return 0;
 }
 """

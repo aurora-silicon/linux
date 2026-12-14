@@ -3638,7 +3638,7 @@ static void apple_pcie_sd_port_off(struct apple_pcie *pcie, struct apple_pcie_po
 	WRITE_ONCE(port->link_failed, true);
 	apple_pcie_port_rmw_clear(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
 	rmw_clear(PORT_PERST_OFF, port->base + pcie->hw->port_perst);
-	gpiod_set_value_cansleep(port->perst, 1);
+	gpiod_direction_output(port->perst, 1);
 	if (port->pwren_gpio)
 		gpiod_set_value_cansleep(port->pwren_gpio, 0);
 	port->sd_off = true;
@@ -3666,6 +3666,7 @@ static void apple_pcie_sd_release_rp(struct apple_pcie_port *port);
 static void apple_pcie_sd_power_down(struct apple_pcie *pcie, struct apple_pcie_port *port)
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	bool link_was_failed = READ_ONCE(port->link_failed);
 	struct pci_dev *rp, *dev, *tmp;
 	int ret;
 
@@ -3748,17 +3749,22 @@ static void apple_pcie_sd_power_down(struct apple_pcie *pcie, struct apple_pcie_
 	/*
 	 * Save and gate the port's DART while PERST is still deasserted so neither
 	 * runtime PM nor system suspend reads its registers while the port is down.
+	 * If link_failed is already set (for example after a failed deep-sleep
+	 * restore), preserve any earlier saved DART/T8132 state and sd_lost_power
+	 * instead of snapshotting an unrestored port.
 	 */
 	if (port->sd_dart) {
-		apple_dart_state_save(port->sd_dart);
+		if (!link_was_failed)
+			apple_dart_state_save(port->sd_dart);
 		apple_dart_quiesce_commands(port->sd_dart);
 	}
 
 	mutex_lock(&pcie->lock);
-	if (apple_pcie_sd_uses_t8132_restore(pcie, port))
+	if (!link_was_failed && apple_pcie_sd_uses_t8132_restore(pcie, port))
 		apple_pcie_t8132_save_port(port);
 	apple_pcie_sd_port_off(pcie, port);
-	port->sd_lost_power = false;
+	if (!link_was_failed)
+		port->sd_lost_power = false;
 	mutex_unlock(&pcie->lock);
 
 	pci_dev_put(rp);
@@ -3806,17 +3812,19 @@ static int apple_pcie_sd_resume_dart(struct device *dart)
 static int apple_pcie_sd_power_up(struct apple_pcie *pcie, struct apple_pcie_port *port)
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	bool t8132_restore = apple_pcie_sd_uses_t8132_restore(pcie, port);
+	bool restored_t8132;
 	struct pci_dev *rp;
 	u16 lnksta = 0;
 	int attempt, ret;
 	u32 stat;
 
 	mutex_lock(&pcie->lock);
-	if (port->sd_lost_power && apple_pcie_sd_uses_t8132_restore(pcie, port)) {
+	restored_t8132 = port->sd_lost_power && t8132_restore;
+	if (restored_t8132) {
 		ret = apple_pcie_t8132_port_clock(port);
 		if (ret)
 			goto off;
-		apple_pcie_t8132_port_limits(port);
 		apple_pcie_t8132_port_routes(port);
 	}
 	if (port->pwren_gpio) {
@@ -3825,9 +3833,15 @@ static int apple_pcie_sd_power_up(struct apple_pcie *pcie, struct apple_pcie_por
 			goto off;
 		msleep(pcie->hw->pwren_on_ms ?: 100);
 	}
-	/* As probe does: the endpoint reset, then training with its endpoint-reset retries. */
+	/*
+	 * As probe does: the endpoint reset, then training with its endpoint-reset retries.
+	 * PORT_PERST_OFF resets the root-port DBI core, so apply the T8132 RC tunables and
+	 * link limits after each reset once PORT_STATUS_READY is set.
+	 */
 	ret = apple_pcie_port_reset_endpoint(pcie, port);
 	for (attempt = 0; !ret; attempt++) {
+		if (t8132_restore)
+			apple_pcie_t8132_port_limits(port);
 		apple_pcie_port_writel(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
 		ret = readl_relaxed_poll_timeout(port->base + PORT_LINKSTS, stat,
 						 stat & PORT_LINKSTS_UP, 1000,
@@ -3866,6 +3880,8 @@ static int apple_pcie_sd_power_up(struct apple_pcie *pcie, struct apple_pcie_por
 	WRITE_ONCE(port->link_failed, false);
 	port->sd_off = false;
 	port->sd_lost_power = false;
+	if (restored_t8132)
+		apple_pcie_port_writel(port, port->saved_intmask, PORT_INTMSK);
 	apple_pcie_port_enable_irq(port);
 	if (pcie->t8132_sleep)
 		apple_sleep_apcie_port_up(port->idx);
@@ -3939,10 +3955,11 @@ static void apple_pcie_sd_work(struct work_struct *work)
 	}
 
 	/*
-	 * If probe left the link down with a card in, the root port is still up: save its
-	 * state and hold its DART before apple_pcie_sd_power_up() resets the port.
+	 * If probe or sleep resume left the link down with a card in, the root port is
+	 * still active on the bus: park it first so its root port and DART are held and
+	 * any attached endpoint is unbound before apple_pcie_sd_power_up() resets it.
 	 */
-	if (!port->sd_off && !READ_ONCE(port->link_failed)) {
+	if (!port->sd_off) {
 		apple_pcie_sd_power_down(port->pcie, port);
 		if (!port->sd_off)
 			return;
@@ -7157,6 +7174,7 @@ static int apple_pcie_t8132_resume_noirq(struct apple_pcie *pcie)
 		}
 		ret = apple_pcie_t8132_port_restore(port);
 		if (ret) {
+			port->sd_lost_power = true;
 			apple_pcie_t8132_port_failed(port, ret, true);
 			continue;
 		}
@@ -10119,7 +10137,7 @@ static int apple_pcie_resume_noirq(struct device *dev)
 		ret = apple_radio_resume_noirq(pcie);
 		if (!ret && (pm_resume_via_firmware() || apple_sleep_s2idle_apcie_lowered())) {
 			list_for_each_entry(port, &pcie->ports, entry)
-				if (port->sd_off)
+				if (port->sd_off || READ_ONCE(port->link_failed))
 					port->sd_lost_power = true;
 		}
 		return ret;

@@ -508,7 +508,9 @@ ASAHI_TESTS = {
                                    'rp-pm-not-masked', 'dart-restore-err-ignored',
                                    'rescan-root-bus', 'remove-drops-dart',
                                    'stopping-allows-suspend', 'dart-retain-skips-module-get',
-                                   'dart-suspend-ignores-hold'), out(), PASS),
+                                   'dart-suspend-ignores-hold', 'link-failed-skips-park',
+                                   'intmask-not-restored', 'radio-save-clobbers-sd-off',
+                                   'limits-before-reset'), out(), PASS),
     'macsmc-gpio-irq-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('no-ack', 'stale-mode', 'any-event'), out(), PASS),
     'brcmf-assoc-tests.py': [(out('--output'), PASS)]

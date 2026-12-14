@@ -515,6 +515,8 @@ static int macsmc_gpio_event(struct notifier_block *nb, unsigned long event, voi
 
 	if ((event >> 16) != SMC_EV_GPIO)
 		return NOTIFY_DONE;
+	if (smcgp->base_key != (smc_key)_SMC_KEY("gP\0\0"))
+		return NOTIFY_DONE;
 	if (offset >= MAX_GPIO) {
 		dev_err_ratelimited(smcgp->dev, "GPIO event for line %u out of range\n", offset);
 		return NOTIFY_BAD;
@@ -650,7 +652,8 @@ static int macsmc_gpio_init_irq(struct macsmc_gpio *smcgp)
 	unsigned int i;
 	u32 val;
 
-	if (!of_property_read_bool(smcgp->dev->of_node, "interrupt-controller"))
+	if (!of_property_read_bool(smcgp->dev->of_node, "interrupt-controller") ||
+	    smcgp->base_key != (smc_key)_SMC_KEY("gP\0\0"))
 		return 0;
 
 	mutex_init(&smcgp->irq_lock);

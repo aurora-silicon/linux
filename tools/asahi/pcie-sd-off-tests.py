@@ -50,7 +50,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = ROOT / "drivers/pci/controller/pcie-apple.c"
+RADIO_DRIVER = ROOT / "drivers/pci/controller/pcie-apple-radio.c"
 DART_DRIVER = ROOT / "drivers/iommu/apple-dart.c"
+
+RADIO_FUNCTIONS = (
+    "apple_radio_ports_save",
+)
 
 DART_FUNCTIONS = (
     "apple_dart_retain_reset_hold",
@@ -202,6 +207,55 @@ MUTATIONS = {
         "\tif (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated))\n",
         "\tif (dart->pmp_sleep_managed && READ_ONCE(dart->pmp_wake_gated))\n",
     ),
+    "link-failed-skips-park": (
+        "\tif (!port->sd_off) {\n"
+        "\t\tapple_pcie_sd_power_down(port->pcie, port);\n",
+        "\tif (!port->sd_off && !READ_ONCE(port->link_failed)) {\n"
+        "\t\tapple_pcie_sd_power_down(port->pcie, port);\n",
+    ),
+    "intmask-not-restored": (
+        "\tif (restored_t8132)\n"
+        "\t\tapple_pcie_port_writel(port, port->saved_intmask, PORT_INTMSK);\n",
+        "\t(void)restored_t8132;\n",
+    ),
+    "radio-save-clobbers-sd-off": (
+        "\t\tif (port->sd_off) {\n"
+        "\t\t\to->up = false;\n"
+        "\t\t\tcontinue;\n"
+        "\t\t}\n",
+        "\t\t/* clobber */\n",
+    ),
+    "limits-before-reset": (
+        "\t\tapple_pcie_t8132_port_routes(port);\n"
+        "\t}\n"
+        "\tif (port->pwren_gpio) {\n"
+        "\t\tret = gpiod_set_value_cansleep(port->pwren_gpio, 1);\n"
+        "\t\tif (ret)\n"
+        "\t\t\tgoto off;\n"
+        "\t\tmsleep(pcie->hw->pwren_on_ms ?: 100);\n"
+        "\t}\n"
+        "\t/*\n"
+        "\t * As probe does: the endpoint reset, then training with its endpoint-reset retries.\n"
+        "\t * PORT_PERST_OFF resets the root-port DBI core, so apply the T8132 RC tunables and\n"
+        "\t * link limits after each reset once PORT_STATUS_READY is set.\n"
+        "\t */\n"
+        "\tret = apple_pcie_port_reset_endpoint(pcie, port);\n"
+        "\tfor (attempt = 0; !ret; attempt++) {\n"
+        "\t\tif (t8132_restore)\n"
+        "\t\t\tapple_pcie_t8132_port_limits(port);\n",
+        "\t\tapple_pcie_t8132_port_limits(port);\n"
+        "\t\tapple_pcie_t8132_port_routes(port);\n"
+        "\t}\n"
+        "\tif (port->pwren_gpio) {\n"
+        "\t\tret = gpiod_set_value_cansleep(port->pwren_gpio, 1);\n"
+        "\t\tif (ret)\n"
+        "\t\t\tgoto off;\n"
+        "\t\tmsleep(pcie->hw->pwren_on_ms ?: 100);\n"
+        "\t}\n"
+        "\tret = apple_pcie_port_reset_endpoint(pcie, port);\n"
+        "\tfor (attempt = 0; !ret; attempt++) {\n"
+        "\t\t(void)t8132_restore;\n",
+    ),
 }
 
 FIXTURE = r"""
@@ -228,11 +282,18 @@ typedef int irqreturn_t;
 #define PORT_LTSSMCTL 0x00080
 #define PORT_LTSSMCTL_START BIT(0)
 #define PORT_INTSTAT 0x00100
+#define PORT_INTMSK 0x00104
+#define PORT_MSICFG 0x00124
+#define PORT_MSIBASE 0x00128
 #define PORT_LINKSTS 0x00208
 #define PORT_LINKSTS_UP BIT(0)
 #define PORT_STATUS 0x00804
 #define PORT_STATUS_READY BIT(0)
 #define PORT_PERST_OFF BIT(0)
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define for_each_set_bit(bit, addr, size) \
+	for ((bit) = 0; (bit) < (int)(size); (bit)++) \
+		if (((addr)[0] >> (bit)) & 1UL)
 #define LINK_RESET_RETRIES 3
 #define USEC_PER_MSEC 1000
 #define PCI_EXP_LNKSTA 0x12
@@ -421,6 +482,9 @@ struct pci_host_bridge {
 
 struct hw_info {
 	u32 port_perst;
+	u32 port_msimap;
+	u32 port_msiaddr;
+	u32 port_msiaddr_hi;
 	bool t8132_sleep;
 	unsigned int pwren_on_ms;
 };
@@ -443,6 +507,10 @@ struct apple_pcie_port {
 	u32 idx;
 	u32 linksts;
 	bool link_failed;
+	u32 saved_intmask;
+	unsigned long sid_map[1];
+	unsigned int sid_map_sz;
+	u32 saved_rid2sid[16];
 	struct list_head entry;
 	struct gpio_desc *pwren_gpio;
 	struct gpio_desc *card_detect;
@@ -607,6 +675,34 @@ static int pci_load_and_free_saved_state(struct pci_dev *dev, struct pci_saved_s
 	return 0;
 }
 static void kfree(const void *p) { free((void *)p); }
+struct apple_radio_port {
+	struct apple_pcie_port *port;
+	bool up;
+	u32 msi[32];
+	u32 msicfg;
+	u32 msibase;
+	u32 msiaddr;
+	u32 msiaddr_hi;
+};
+
+struct apple_radio_sleep {
+	struct apple_pcie *pcie;
+	unsigned int nothers;
+	struct apple_radio_port other[2];
+};
+
+static u32 port_rid2sid_offset(struct apple_pcie_port *port, int idx)
+{
+	(void)port;
+	return 0x400 + 4 * (u32)idx;
+}
+
+static int op_seq;
+static int reset_ep_calls, last_reset_ep_seq;
+static int last_limits_seq, last_ltssm_start_seq;
+static int intmask_write_calls, last_intmask_write_seq;
+static int last_irq_enable_seq;
+static int poll_link_fail_count;
 static int t8132_save_calls;
 static int t8132_clock_calls, t8132_limits_calls, t8132_routes_calls;
 static int t8132_clock_ret;
@@ -617,14 +713,16 @@ static void apple_pcie_t8132_save_port(struct apple_pcie_port *port)
 }
 static int apple_pcie_t8132_port_clock(struct apple_pcie_port *port)
 {
-	(void)port;
 	t8132_clock_calls++;
+	if (!t8132_clock_ret && port->base)
+		*(u32 *)(port->base + PORT_INTMSK) = 0xffffffffU;
 	return t8132_clock_ret;
 }
 static void apple_pcie_t8132_port_limits(struct apple_pcie_port *port)
 {
 	(void)port;
 	t8132_limits_calls++;
+	last_limits_seq = ++op_seq;
 }
 static void apple_pcie_t8132_port_routes(struct apple_pcie_port *port)
 {
@@ -758,21 +856,31 @@ static int port_irq_enable_calls;
 static int sleep_port_up_calls;
 
 #define readl_relaxed_poll_timeout(addr, val, cond, sleep_us, timeout_us) ({ \
+	int __poll_rc; \
 	(void)(sleep_us); (void)(timeout_us); \
 	(val) = *(u32 *)(addr); \
-	poll_link_ret ? poll_link_ret : ((cond) ? 0 : -ETIMEDOUT); \
+	if (poll_link_fail_count > 0) { \
+		poll_link_fail_count--; \
+		__poll_rc = -ETIMEDOUT; \
+	} else { \
+		__poll_rc = poll_link_ret ? poll_link_ret : ((cond) ? 0 : -ETIMEDOUT); \
+	} \
+	__poll_rc; \
 })
 
 static int apple_pcie_port_reset_endpoint(struct apple_pcie *pcie,
 					  struct apple_pcie_port *port)
 {
 	(void)pcie; (void)port;
+	reset_ep_calls++;
+	last_reset_ep_seq = ++op_seq;
 	return reset_ep_ret;
 }
 static void apple_pcie_port_enable_irq(struct apple_pcie_port *port)
 {
 	(void)port;
 	port_irq_enable_calls++;
+	last_irq_enable_seq = ++op_seq;
 }
 static void apple_sleep_apcie_port_up(u32 idx)
 {
@@ -782,13 +890,21 @@ static void apple_sleep_apcie_port_up(u32 idx)
 
 static u32 apple_pcie_port_readl(struct apple_pcie_port *port, u32 reg)
 {
-	assert(reg == PORT_LINKSTS);
-	return port->linksts;
+	if (reg == PORT_LINKSTS)
+		return port->linksts;
+	assert(port->base != NULL);
+	return *(u32 *)(port->base + reg);
 }
 static void apple_pcie_port_writel(struct apple_pcie_port *port, u32 val, u32 reg)
 {
 	assert(port->base != NULL);
 	*(u32 *)(port->base + reg) = val;
+	if (reg == PORT_LTSSMCTL && (val & PORT_LTSSMCTL_START))
+		last_ltssm_start_seq = ++op_seq;
+	if (reg == PORT_INTMSK) {
+		intmask_write_calls++;
+		last_intmask_write_seq = ++op_seq;
+	}
 }
 
 static int downs, ups;
@@ -847,7 +963,13 @@ static void apple_pcie_sd_power_down(struct apple_pcie *pcie, struct apple_pcie_
 """
 
 TESTS = r"""
-static const struct hw_info test_hw = { .port_perst = 0x82c, .t8132_sleep = true };
+static const struct hw_info test_hw = {
+	.port_perst = 0x82c,
+	.port_msimap = 0x200,
+	.port_msiaddr = 0x168,
+	.port_msiaddr_hi = 0x16c,
+	.t8132_sleep = true,
+};
 
 static void reset_globals(void)
 {
@@ -870,6 +992,12 @@ static void reset_globals(void)
 	t8132_save_calls = 0;
 	t8132_clock_calls = t8132_limits_calls = t8132_routes_calls = 0;
 	t8132_clock_ret = 0;
+	op_seq = 0;
+	reset_ep_calls = last_reset_ep_seq = 0;
+	last_limits_seq = last_ltssm_start_seq = 0;
+	intmask_write_calls = last_intmask_write_seq = 0;
+	last_irq_enable_seq = 0;
+	poll_link_fail_count = 0;
 	rescan_calls = 0;
 	last_rescan_bus = NULL;
 	reset_ep_ret = poll_link_ret = 0;
@@ -993,7 +1121,7 @@ static void test_power_up_retries(void)
 	apple_pcie_sd_work(&port.sd_work.work);
 	assert(port.sd_off && port.sd_retries == 0 && port.sd_work.queued == 1);
 
-	/* 3. Probe link failure with card in (sd_off=false, link_failed=true) triggers power-up */
+	/* 3. Sleep-resume link_failed with card in (sd_off=false, link_failed=true) parks first */
 	reset_globals();
 	stub_power_down = true;
 	port = (struct apple_pcie_port){
@@ -1002,7 +1130,7 @@ static void test_power_up_retries(void)
 	};
 	cd.level = 1;
 	apple_pcie_sd_work(&port.sd_work.work);
-	assert(downs == 0 && ups == 1 && port.sd_off && port.sd_retries == 1);
+	assert(downs == 1 && ups == 1 && port.sd_off && port.sd_retries == 1);
 	assert(port.sd_work.queued == 1 && port.sd_work.last_delay == 500);
 
 	/* 4. Probe link failure (sd_off=false, link_failed=false, linksts=0) saves RP/DART first */
@@ -1422,6 +1550,94 @@ static void test_power_up_dart_restore(void)
 	assert(dart_pdev.dev.dev_refs == 0 && dart_pdev.dev.rpm_refs == 0);
 }
 
+static void test_link_failed_park_and_t8132_restore(void)
+{
+	struct device host_dev;
+	struct device_node port_np;
+	struct apple_pcie pcie;
+	struct apple_pcie_port port;
+	struct pci_bus root_bus, sub_bus;
+	struct pci_dev rp, ep;
+	struct gpio_desc cd = { .level = 1 };
+	struct apple_radio_sleep rs;
+
+	/*
+	 * 1. Deep-sleep resume left sd_off=false, link_failed=true, sd_lost_power=true
+	 *    with a card present: apple_pcie_sd_work() must park the port first (acquiring
+	 *    sd_rp_held/sd_rp_state/sd_dart, removing ep, preserving pre-sleep DART/T8132
+	 *    state and sd_lost_power), then power up, apply T8132 port_limits AFTER each
+	 *    endpoint reset and BEFORE LTSSM start, restore PORT_INTMSK before enabling IRQ,
+	 *    resume DART, restore RP config, and rescan ONLY sub_bus (never root_bus).
+	 */
+	reset_globals();
+	setup_bus(&pcie, &host_dev, &port_np, &port, &root_bus, &sub_bus, &rp, &ep);
+	port.card_detect = &cd;
+	port.sd_off = false;
+	port.link_failed = true;
+	port.sd_lost_power = true;
+	port.saved_intmask = 0xfffffeefU;
+	port_regs[PORT_INTMSK / 4] = 0xffffffffU;
+	port_regs[PORT_LINKSTS / 4] = PORT_LINKSTS_UP;
+	poll_link_fail_count = 1; /* force one endpoint-reset retry */
+	use_real_power_up = true;
+
+	apple_pcie_sd_work(&port.sd_work.work);
+	assert(downs == 1 && ups == 1);
+	assert(!port.sd_off && !port.link_failed && !port.sd_lost_power);
+	assert(ep.removed == 1);
+	assert(dart_state_save_calls == 0 && dart_quiesce_calls == 1);
+	assert(t8132_save_calls == 0);
+	assert(t8132_clock_calls == 1 && t8132_routes_calls == 1);
+	assert(reset_ep_calls == 2 && t8132_limits_calls == 2);
+	assert(last_reset_ep_seq < last_limits_seq && last_limits_seq < last_ltssm_start_seq);
+	assert(port_regs[PORT_INTMSK / 4] == 0xfffffeefU);
+	assert(intmask_write_calls == 1 && last_intmask_write_seq < last_irq_enable_seq);
+	assert(port_irq_enable_calls == 1);
+	assert(dart_host_resume_calls == 1);
+	assert(rp.save_calls == 1 && rp.restore_calls == 1);
+	assert(rescan_calls == 1 && last_rescan_bus == &sub_bus);
+	assert(port.sd_rp_held == NULL && port.sd_rp_state == NULL && port.sd_dart == NULL);
+	assert(rp.dev.dev_refs == 0 && rp.dev.rpm_refs == 0);
+	assert(dart_pdev.dev.dev_refs == 0 && dart_pdev.dev.rpm_refs == 0);
+
+	/*
+	 * 2. Consecutive empty-slot deep sleeps: apple_radio_ports_save() must not
+	 *    overwrite port->saved_intmask while port->sd_off is true, and card
+	 *    insertion afterwards restores the preserved mask before enabling IRQ.
+	 */
+	reset_globals();
+	setup_bus(&pcie, &host_dev, &port_np, &port, &root_bus, &sub_bus, &rp, &ep);
+	port.card_detect = &cd;
+	port.saved_intmask = 0xfffffe01U;
+	real_apple_pcie_sd_power_down(&pcie, &port);
+	assert(port.sd_off);
+	/* Simulate post-power-loss hardware reset value in PORT_INTMSK across 2 sleeps */
+	port_regs[PORT_INTMSK / 4] = 0xffffffffU;
+	port.linksts = 0;
+	rs = (struct apple_radio_sleep){
+		.pcie = &pcie,
+		.nothers = 1,
+		.other = { { .port = &port, .up = true } },
+	};
+	apple_radio_ports_save(&rs);
+	assert(!rs.other[0].up);
+	assert(port.saved_intmask == 0xfffffe01U);
+	port.sd_lost_power = true;
+	apple_radio_ports_save(&rs);
+	assert(!rs.other[0].up);
+	assert(port.saved_intmask == 0xfffffe01U);
+
+	port_regs[PORT_LINKSTS / 4] = PORT_LINKSTS_UP;
+	use_real_power_up = true;
+	apple_pcie_sd_work(&port.sd_work.work);
+	assert(!port.sd_off && !port.link_failed && !port.sd_lost_power);
+	assert(port_regs[PORT_INTMSK / 4] == 0xfffffe01U);
+	assert(intmask_write_calls == 1 && last_intmask_write_seq < last_irq_enable_seq);
+	assert(reset_ep_calls == 1 && t8132_limits_calls == 1);
+	assert(last_reset_ep_seq < last_limits_seq && last_limits_seq < last_ltssm_start_seq);
+	assert(rescan_calls == 1 && last_rescan_bus == &sub_bus);
+}
+
 int main(void)
 {
 	test_work_decisions();
@@ -1429,6 +1645,7 @@ int main(void)
 	test_pm_notify();
 	test_power_down_errors();
 	test_power_up_dart_restore();
+	test_link_failed_park_and_t8132_restore();
 	test_modular_unload_and_retained_dart_recovery();
 	puts("pcie sd-off tests: all cases passed");
 	return 0;
@@ -1454,11 +1671,14 @@ def main():
     args = ap.parse_args()
     dart_src = DART_DRIVER.read_text()
     pcie_src = DRIVER.read_text()
+    radio_src = RADIO_DRIVER.read_text()
     dart_body = "\n#define THIS_MODULE (&dart_module)\n" + "".join(
         cut(dart_src, name) for name in DART_FUNCTIONS
     ) + "\n#undef THIS_MODULE\n"
     pcie_body = "\n#define THIS_MODULE (&pcie_module)\n" + "".join(
         cut(pcie_src, name) for name in PCIE_FUNCTIONS
+    ) + "".join(
+        cut(radio_src, name) for name in RADIO_FUNCTIONS
     ) + "\n#undef THIS_MODULE\n"
     pcie_body = pcie_body.replace(
         "static void apple_pcie_sd_power_down(",
