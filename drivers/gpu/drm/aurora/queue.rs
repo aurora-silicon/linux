@@ -13692,12 +13692,9 @@ impl Queue {
                         .map_or(a, |b| a.fold(b))
                     },
                 );
-                (
-                    rest().any(|c| c.pkt_type == compute),
-                    rest().any(|c| c.pkt_type != compute),
-                    scs,
-                    render_scs,
-                )
+                let computes = rest().any(|c| c.pkt_type == compute);
+                let renders = rest().any(|c| c.pkt_type != compute);
+                (computes, renders, scs, render_scs)
             };
             /* The VM's compute pool, or SCS-capable units, a kept compute needs, made here,
              * outside the queue's lock. */

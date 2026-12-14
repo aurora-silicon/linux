@@ -10352,6 +10352,7 @@ impl Firmware {
     ) {
         if ev < MAX_QIDS && user_stamp_cpu != 0 {
             let tiling_seen = watch
+                .as_ref()
                 .filter(|w| w.tiling_stamp_cpu != 0)
                 // SAFETY: a watched tiling stamp cell lives as long as the registration.
                 .map_or(0, |w| unsafe {
