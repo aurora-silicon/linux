@@ -14,6 +14,7 @@
 #include <drm/drm_mode.h>
 #include <linux/atomic.h>
 #include <linux/backlight.h>
+#include <linux/bitmap.h>
 #include <linux/device.h>
 #include <linux/ioport.h>
 #include <linux/list.h>
@@ -595,8 +596,9 @@ struct apple_dcp_hw_data {
 	 */
 	bool v27_idle_cache;
 	/*
-	 * Qualified for DRM_FORMAT_MOD_APPLE_INTERCHANGE scanout on
-	 * DCP_FIRMWARE_H17P profiles. Other H17P targets stay linear-only
+	 * Qualified for single-surface DRM_FORMAT_MOD_APPLE_INTERCHANGE
+	 * scanout on DCP_FIRMWARE_H17P profiles; see
+	 * dcp_supports_interchange(). Other H17P targets stay linear-only
 	 * until qualified on hardware.
 	 */
 	bool supports_interchange;
@@ -2458,6 +2460,26 @@ static inline bool dcp_surface_element_geometry(const struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 ||
 	       dcp->hw.surface_element_geometry;
+}
+
+/*
+ * Whether this DCP may advertise DRM_FORMAT_MOD_APPLE_INTERCHANGE on its
+ * scanout planes. Non-H17P profiles support Interchange across multi-surface
+ * swaps (bounded by zpos <= 1 in apple_probe_per_dcp()). On H17P firmware
+ * (DCP_FIRMWARE_H17P), submitting any second swap surface (such as the
+ * reserved capture indicator slot) over an Interchange primary surface
+ * triggers a per-frame display FIFO underrun (LTR monitor FIFO level 0) that
+ * blanks most of the panel. Restrict H17P Interchange to single-surface
+ * pipelines that opt in via hw.supports_interchange.
+ */
+static inline bool dcp_supports_interchange(const struct apple_dcp *dcp)
+{
+	if (dcp->fw_compat != DCP_FIRMWARE_H17P)
+		return true;
+	if (dcp->camera_ind.has_surf ||
+	    bitmap_weight(dcp->iomfb_surfaces, DCP_MAX_PLANES) > 1)
+		return false;
+	return dcp->hw.supports_interchange;
 }
 
 /*

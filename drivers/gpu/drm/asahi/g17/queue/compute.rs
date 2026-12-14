@@ -314,6 +314,9 @@ struct Graph {
     program: ComputeProgram,
     /// The firmware takes MCache tables in compute kick entries.
     mcache: bool,
+    /// Number of MCache ranges written into each non-M5 descriptor slot by its
+    /// previous publication, so `write_in_place` clears only shrinking tails.
+    mcache_slots: [u8; DESCRIPTORS],
 }
 
 /// The firmware-shared objects of one compute QID but its descriptor ring, allocated before a
@@ -457,6 +460,7 @@ impl Graph {
             board,
             program,
             mcache,
+            mcache_slots: [0; DESCRIPTORS],
         }
     }
 
@@ -580,9 +584,11 @@ impl Graph {
         fence(Ordering::SeqCst);
     }
     fn vacate_ring(&mut self) -> Option<DescriptorRing> {
+        self.mcache_slots = [0; DESCRIPTORS];
         self.ring.take()
     }
     fn rearm_ring(&mut self, ring: DescriptorRing) -> Option<DescriptorRing> {
+        self.mcache_slots = [0; DESCRIPTORS];
         self.ring.replace(ring)
     }
     /// `cursors`: this publication's snapshot (M5), else a fresh read.
@@ -3718,17 +3724,19 @@ impl Queue {
         let result = (|| -> Result {
             work.add_submitted_kicks(1)?;
             accounted = true;
+            let slot = kick_timestamp.slot() % DESCRIPTORS;
             let object = &mut self.graph.ring.as_mut().ok_or(EAGAIN)?.object;
-            let offset = kick_timestamp.slot() % DESCRIPTORS * COMPUTE_DESCRIPTOR_SIZE;
+            let offset = slot * COMPUTE_DESCRIPTOR_SIZE;
             if let Some(m5_args) = &m5_args {
                 object.edit::<crate::g17::fw::m5::compute::Descriptor>(offset,
                     |descriptor| descriptor.write_in_place(m5_args))?;
             } else {
                 let args = legacy_args.as_ref().ok_or(EIO)?;
-                object.initialize::<ComputeDescriptor>(offset, |descriptor| {
-                    descriptor.write_zeroed(args)?;
-                    descriptor.write_mcache(mcache_writes, mcache_context)
+                let prev_mcache = usize::from(self.graph.mcache_slots[slot]);
+                object.edit::<ComputeDescriptor>(offset, |descriptor| {
+                    descriptor.write_in_place(args, mcache_writes, mcache_context, prev_mcache)
                 })?;
+                self.graph.mcache_slots[slot] = mcache_writes.len() as u8;
             }
             // From here the firmware may store through this descriptor (`ring_owed`).
             self.newest_kick = Some(kick_timestamp.get());
