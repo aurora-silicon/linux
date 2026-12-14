@@ -342,6 +342,22 @@ DRIVER_OWN = {
 IMAGE_AREA = 'GPU loaded-image sizes and segment VAs (per driver block)'
 
 
+def join_rows(root):
+    """One MT7932 image table, including the shared 27.2 image."""
+    join = module('mt7932-join-gen')
+    directory = root / join.DRIVER
+    firmware = (directory / 'firmware.h').read_text()
+    try:
+        join.check(json.loads(join.FACTS.read_text()), (directory / 'protocol.h').read_text(), firmware)
+    except ValueError as error:
+        status, note = 'COMPUTED', str(error)
+    else:
+        status, note = 'GENERATED', 'bound by mt7932-join-gen.py'
+    lines = [i for i, line in enumerate(firmware.splitlines(), 1) if 'mt7932_join_length(' in line]
+    return [{'area': 'MT7932 station request', 'repo': 'linux', 'path': f'{join.DRIVER}/firmware.h',
+             'symbol': 'mt7932_join_length', 'lines': lines, 'input': 'ipsw', 'status': status, 'note': note}]
+
+
 def pmp_rows(root):
     """Report each explicit sleep range under its own driver profile."""
     pmp = module('pmp-window-check')
@@ -557,6 +573,7 @@ def scan(roots):
         rows.append(mt7932_config_row(roots['linux']))
         rows += image_rows()
         rows += pmp_rows(roots['linux'])
+        rows += join_rows(roots['linux'])
     return rows
 
 

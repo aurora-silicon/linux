@@ -1607,7 +1607,17 @@ static int ane_h16_map(void *ctx)
 		return ret;
 	for (i = 0; i < b->soc->dapf_count; i++) {
 		u64 page = round_down(b->ranges[i][0], SZ_16K);
+		unsigned int j;
+		bool dup = false;
 
+		for (j = 0; j < i; j++) {
+			if (round_down(b->ranges[j][0], SZ_16K) == page) {
+				dup = true;
+				break;
+			}
+		}
+		if (dup)
+			continue;
 		ret = ane_h16_map_range(h, page, page, SZ_16K,
 					IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO);
 		if (ret)
@@ -3303,8 +3313,9 @@ int ane_h16_backend_probe(struct platform_device *pdev, const struct ane_fw_plat
 		ret = -EINVAL;
 		if (!start || end < start || round_down(start, SZ_16K) != round_down(end, SZ_16K))
 			goto free;
+		/* Allow disjoint records sharing one 16 KiB page (e.g. T6031 PMGR). */
 		for (j = 0; j < i; j++)
-			if (round_down(start, SZ_16K) == round_down(h->boot.ranges[j][0], SZ_16K))
+			if (!(end < h->boot.ranges[j][0] || start > h->boot.ranges[j][1]))
 				goto free;
 	}
 	if (!ane_h16_debugfs_users++)

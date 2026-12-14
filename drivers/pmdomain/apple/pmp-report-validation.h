@@ -4,6 +4,7 @@
 
 #include <linux/bitops.h>
 #include <linux/errno.h>
+#include <linux/string.h>
 #include <linux/types.h>
 #include <linux/unaligned.h>
 
@@ -22,6 +23,7 @@
 
 #define PMP_SOC_DEVICE_SIZE	0x7c
 #define PMP_SOC_DEVICE_ACK	BIT(1)
+#define PMP_SOC_DEVICE_NAME	0x74
 #define PMP_PTD_RANGE_SIZE	32
 #define PMP_PTD_RANGE_REQUEST	10
 #define PMP_PTD_RANGE_ACK	11
@@ -142,6 +144,28 @@ static inline int apple_pmp_record_of_id(const u8 *table, size_t len, u32 id)
 		return -ENOENT;
 	for (pos = 0; pos < len; pos += PMP_SOC_DEVICE_SIZE) {
 		if (get_unaligned_le32(table + pos) != id)
+			continue;
+		if (found >= 0)
+			return -ENOENT;
+		found = pos / PMP_SOC_DEVICE_SIZE;
+	}
+	return found;
+}
+
+/*
+ * The index of the soc-device record named @name (eight bytes, NUL padded), or
+ * -ENOENT if no record or more than one is. The index of a device differs from
+ * SoC to SoC; its name does not.
+ */
+static inline int apple_pmp_record_of_name(const u8 *table, size_t len, const char *name)
+{
+	int found = -ENOENT;
+	size_t pos;
+
+	if (!table || !len || len % PMP_SOC_DEVICE_SIZE)
+		return -ENOENT;
+	for (pos = 0; pos < len; pos += PMP_SOC_DEVICE_SIZE) {
+		if (memcmp(table + pos + PMP_SOC_DEVICE_NAME, name, 8))
 			continue;
 		if (found >= 0)
 			return -ENOENT;

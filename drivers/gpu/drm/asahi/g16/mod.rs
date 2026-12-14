@@ -986,6 +986,7 @@ impl Firmware {
                 compute_cmds,
                 render_uma_pool,
                 pb_record_pool,
+                cfg.wide_render_scs(),
             );
             let graph = graph::Graphs::finish(dev, graph_session, &private_factory)?;
             let slot = KBox::<Firmware>::new_uninit(GFP_KERNEL)?;
@@ -1051,6 +1052,19 @@ impl Firmware {
         }
         Ok((firmware, private_factory, client_aliases))
     }
+}
+
+// VM_CREATE also supplies the range used by the file's kernel allocators.
+// User bind exclusions alone cannot keep those allocations out of the wide map.
+fn check_scs_kernel_range(wide: bool, range: &Range<u64>) -> Result {
+    if wide
+        && vm::reserved_ranges()
+            .iter()
+            .any(|r| range.start < r.end && r.start < range.end)
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
 }
 
 impl gpu::Gpu for Gpu {
@@ -1148,6 +1162,7 @@ impl gpu::Gpu for Gpu {
     }
 
     fn new_vm(&self, kernel_range: Range<u64>) -> Result<mmu::Vm> {
+        check_scs_kernel_range(self.cfg.wide_render_scs(), &kernel_range)?;
         vm::new_vm(self, kernel_range, 0, None)
     }
     fn new_vm_for_file(
@@ -1156,6 +1171,7 @@ impl gpu::Gpu for Gpu {
         file_id: u64,
         memory: &Arc<crate::memacct::Client>,
     ) -> Result<mmu::Vm> {
+        check_scs_kernel_range(self.cfg.wide_render_scs(), &kernel_range)?;
         vm::new_vm(self, kernel_range, file_id, Some(memory.clone()))
     }
     fn vm_closed(&self, vm: &mmu::Vm) {

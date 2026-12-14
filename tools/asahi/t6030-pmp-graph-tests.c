@@ -783,7 +783,15 @@ static int apple_pmp_native_records(struct apple_pmp_report *rep)
 /* The extracted probe compares rep->offsets with the T6001 table and tells the AGX vote that a report came back. This harness has neither: the table is empty and
  * never matches, and the call does nothing. */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t600x;
-static void apple_pmp_agx_activity_resume(void) {}
+static void __attribute__((unused)) apple_pmp_agx_activity_resume(void) {}
+static void __attribute__((unused)) apple_pmp_agx_publish_report(struct apple_pmp_report *rep)
+{
+	(void)rep;
+}
+static void __attribute__((unused)) apple_pmp_agx_unpublish_report(struct apple_pmp_report *rep)
+{
+	(void)rep;
+}
 /* Floor admission is covered independently by the pmp-floor fixture. */
 static int pmp_floor_probe(struct apple_pmp_report *rep)
 {

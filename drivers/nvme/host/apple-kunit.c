@@ -597,6 +597,7 @@ struct apple_nvme_late_cqe_test_state {
 	struct apple_nvme_late_cqe_ops ops;
 	ktime_t now;
 	bool lock_seen_held;
+	bool lock_state_unknown;
 	unsigned int post_iter;
 	struct apple_nvme_queue *post_q;
 	struct request *post_req;
@@ -632,7 +633,11 @@ static void apple_nvme_test_late_delay(struct apple_nvme *anv)
 	unsigned int iter = st->ops.wait_iters;
 
 	if (IS_ENABLED(CONFIG_LOCKDEP)) {
-		if (lockdep_is_held(&anv->lock))
+		int held = lockdep_is_held(&anv->lock);
+
+		if (held < 0)
+			st->lock_state_unknown = true;
+		else if (held)
 			st->lock_seen_held = true;
 	} else if (spin_trylock(&anv->lock)) {
 		spin_unlock(&anv->lock);
@@ -790,6 +795,7 @@ static void apple_nvme_test_irq_polled_inflight_waits_late_cqe(struct kunit *tes
 	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 8U);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_state_unknown);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
 
 	/*
@@ -814,6 +820,7 @@ static void apple_nvme_test_irq_polled_inflight_waits_late_cqe(struct kunit *tes
 	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 1U);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, APPLE_NVME_LATE_CQE_US);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_state_unknown);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
 
 	/* Complete the remaining admin request cleanly before teardown. */
@@ -860,6 +867,7 @@ static void apple_nvme_test_late_cqe_lockless_wait(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 7U);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_state_unknown);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
 
 	/* Poller claims CQE on iteration 5 with irq_inflight == 0. */
@@ -874,6 +882,7 @@ static void apple_nvme_test_late_cqe_lockless_wait(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(anv->polled_cqes));
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 5U);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_state_unknown);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
 
 	/* Queues disabled on iteration 4 abort wait immediately. */
@@ -887,6 +896,7 @@ static void apple_nvme_test_late_cqe_lockless_wait(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_NONE);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 4U);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_state_unknown);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
 	apple_nvme_enable_queue(&anv->ioq);
 
@@ -901,6 +911,7 @@ static void apple_nvme_test_late_cqe_lockless_wait(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_NONE);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 3U);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_state_unknown);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
 	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_LIVE);
 
@@ -935,6 +946,7 @@ static void apple_nvme_test_late_cqe_empty_and_relock_race(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_nvme_irq(0, anv), IRQ_NONE);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, APPLE_NVME_LATE_CQE_US);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_state_unknown);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
 
 	/* CQE landing after timeout expiry but before relock is not missed. */
@@ -954,6 +966,7 @@ static void apple_nvme_test_late_cqe_empty_and_relock_race(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, APPLE_NVME_LATE_CQE_US);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 1U);
+	KUNIT_EXPECT_FALSE(test, st.lock_state_unknown);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
 
 	/*
@@ -989,6 +1002,7 @@ static void apple_nvme_test_late_cqe_empty_and_relock_race(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, READ_ONCE(anv->irq_inflight), 0U);
 	KUNIT_EXPECT_EQ(test, st.ops.wait_iters, 10U);
 	KUNIT_EXPECT_EQ(test, st.ops.lock_roundtrips, 2U);
+	KUNIT_EXPECT_FALSE(test, st.lock_state_unknown);
 	KUNIT_EXPECT_FALSE(test, st.lock_seen_held);
 
 	anv->late_cqe_ops = NULL;
