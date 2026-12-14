@@ -11,7 +11,7 @@ name: Apple build and KUnit
 
 on:
   pull_request:
-    branches: [main, integration/aurora, aurora-wip]
+    branches: [main, integration/aurora, aurora-wip, feat/drm-aurora]
     types: [opened, synchronize, reopened, labeled]
     paths:
       - 'arch/arm64/configs/**'
@@ -19,6 +19,7 @@ on:
       - 'drivers/dma/apple-sio*'
       - 'drivers/gpu/drm/apple/**'
       - 'drivers/gpu/drm/asahi/**'
+      - 'drivers/gpu/drm/aurora/**'
       - 'drivers/hid/spi-hid/**'
       - 'drivers/iommu/**'
       - 'drivers/media/platform/apple/**'
@@ -49,7 +50,7 @@ on:
       - 'scripts/ci/apple-kunit.py'
       - '.github/workflows/apple-build-kunit.yml'
   pull_request_target:
-    branches: [main, integration/aurora, aurora-wip]
+    branches: [main, integration/aurora, aurora-wip, feat/drm-aurora]
     types: [opened, synchronize, reopened, labeled]
     paths:
       - 'arch/arm64/configs/**'
@@ -57,6 +58,7 @@ on:
       - 'drivers/dma/apple-sio*'
       - 'drivers/gpu/drm/apple/**'
       - 'drivers/gpu/drm/asahi/**'
+      - 'drivers/gpu/drm/aurora/**'
       - 'drivers/hid/spi-hid/**'
       - 'drivers/iommu/**'
       - 'drivers/media/platform/apple/**'
@@ -88,13 +90,14 @@ on:
       - '.github/workflows/apple-build-kunit.yml'
   # Same paths as pull_request, so an unrelated merge does not start the jobs.
   push:
-    branches: [main, integration/aurora]
+    branches: [main, integration/aurora, feat/drm-aurora]
     paths:
       - 'arch/arm64/configs/**'
       - 'drivers/accel/ane/**'
       - 'drivers/dma/apple-sio*'
       - 'drivers/gpu/drm/apple/**'
       - 'drivers/gpu/drm/asahi/**'
+      - 'drivers/gpu/drm/aurora/**'
       - 'drivers/hid/spi-hid/**'
       - 'drivers/iommu/**'
       - 'drivers/media/platform/apple/**'
