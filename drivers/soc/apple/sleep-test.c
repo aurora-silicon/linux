@@ -1519,10 +1519,100 @@ static void apple_sleep_test_ave_boot_cycle(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_sleep_ave_boot_cycle(s), 0);
 }
 
+static void apple_sleep_test_t8103_commit_restore(struct kunit *test)
+{
+	struct apple_sleep *s;
+	struct t8103_sleep *t;
+	u32 *fake_ps, *fake_aon;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	fake_ps = kunit_kcalloc(test, 0x400 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_ps);
+	fake_aon = kunit_kcalloc(test, 0x100 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_aon);
+
+	s->ps = (void __iomem *)fake_ps;
+	s->ps_aon = (void __iomem *)fake_aon;
+
+	/*
+	 * 1. Always-on commit lower/restore: already-off (atc0/1_usb) and
+	 *    auto-gated (debug_usb/debug_auth) domains stay untouched, active
+	 *    domains return to target 0xf, and clock-gated msg returns to 4.
+	 */
+	fake_aon[0x98 / sizeof(u32)] = 0x00000300;
+	fake_aon[0xa0 / sizeof(u32)] = 0x00000300;
+	fake_aon[0x88 / sizeof(u32)] = 0x000002ff;
+	fake_aon[0x90 / sizeof(u32)] = 0x000002ff;
+	fake_aon[0xb8 / sizeof(u32)] = 0x1000030f;
+	fake_aon[0xc0 / sizeof(u32)] = 0x1000030f;
+	fake_aon[0x58 / sizeof(u32)] = 0x00000300;
+	fake_aon[0x78 / sizeof(u32)] = 0x00000244;
+
+	t8103_lower_aon(s, t);
+	KUNIT_EXPECT_EQ(test, t->aon_lowered, (u8)(BIT(2) | BIT(3) | BIT(7)));
+	KUNIT_EXPECT_EQ(test, fake_aon[0x98 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0xa0 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0xb8 / sizeof(u32)], 0x1000030fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0xc0 / sizeof(u32)], 0x1000030fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x58 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x88 / sizeof(u32)] & PS_TARGET, 0U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x90 / sizeof(u32)] & PS_TARGET, 0U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x78 / sizeof(u32)] & PS_TARGET, 0U);
+
+	/* Simulate hardware settling PS_ACTUAL to 0 before wake restore. */
+	fake_aon[0x88 / sizeof(u32)] = 0x00000300;
+	fake_aon[0x90 / sizeof(u32)] = 0x00000300;
+	fake_aon[0x78 / sizeof(u32)] = 0x00000300;
+
+	t8103_restore_aon(s, t);
+	KUNIT_EXPECT_EQ(test, t->aon_lowered, (u8)0);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x98 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0xa0 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0xb8 / sizeof(u32)], 0x1000030fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0xc0 / sizeof(u32)], 0x1000030fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x58 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x88 / sizeof(u32)], 0x0000000fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x90 / sizeof(u32)], 0x0000000fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x78 / sizeof(u32)], 0x00000004U);
+
+	/*
+	 * 2. apcie/gpio restore: preserve BIT(13) and PS_AUTO_ENABLE on
+	 *    auto-gated apcie_gp and pcie_ref, restore active domains even
+	 *    when only commit_lowered is set, and skip already-off domains.
+	 */
+	t->commit_saved[11] = 0x1000230f;	/* apcie_gp: auto-gated off, BIT(13) */
+	t->commit_saved[12] = 0x000002ff;	/* apcie: active */
+	t->commit_saved[13] = 0x1400024f;	/* pcie_ref: auto-gated at state 4 */
+	t->commit_saved[14] = 0x000002ff;	/* gpio: active, lowered only */
+	t->commit_off = BIT(11) | BIT(12) | BIT(13);
+	t->commit_lowered = BIT(12) | BIT(13) | BIT(14);
+
+	t8103_restore_apcie_gpio(s, t);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x3e8 / sizeof(u32)],
+			(u32)(PS_AUTO_ENABLE | BIT(13) | 0xf));
+	KUNIT_EXPECT_EQ(test, fake_ps[0x348 / sizeof(u32)], 0x0000000fU);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x1a0 / sizeof(u32)],
+			(u32)(PS_AUTO_ENABLE | 0xf));
+	KUNIT_EXPECT_EQ(test, fake_ps[0x130 / sizeof(u32)], 0x0000000fU);
+
+	/* Off domain (PS_TARGET == 0) must not be forced on. */
+	fake_ps[0x3e8 / sizeof(u32)] = 0x00000300;
+	t->commit_saved[11] = 0x00000300;
+	t->commit_off = BIT(11);
+	t->commit_lowered = 0;
+
+	t8103_restore_apcie_gpio(s, t);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x3e8 / sizeof(u32)], 0x00000300U);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_adt_ps),
 	KUNIT_CASE(apple_sleep_test_adt_profiles),
 	KUNIT_CASE(apple_sleep_test_ave_boot_cycle),
+	KUNIT_CASE(apple_sleep_test_t8103_commit_restore),
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
 	KUNIT_CASE(apple_sleep_test_j716c_inventory),

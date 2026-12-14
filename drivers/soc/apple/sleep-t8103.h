@@ -407,7 +407,8 @@ static struct t8103_sleep {
 	/* The t8103_commit_off words this commit lowered, as it found them */
 	u16 commit_lowered;
 	u32 commit_saved[ARRAY_SIZE(t8103_commit_off)];
-	u8 aon_commit_off;
+	u8 aon_lowered;
+	u32 aon_saved[ARRAY_SIZE(t8103_aon_commit_off)];
 	u32 cg_saved[ARRAY_SIZE(t8103_cg_commit_off)];
 	/* The quiesce's blocks, what it found there, and whether it ran */
 	void __iomem *acc[2];
@@ -895,6 +896,62 @@ static int t8103_sleep_display_off(struct apple_sleep *s)
 	return 0;
 }
 
+static void t8103_lower_aon(struct apple_sleep *s, struct t8103_sleep *t)
+{
+	unsigned int i;
+
+	t->aon_lowered = 0;
+	for (i = 0; i < ARRAY_SIZE(t8103_aon_commit_off); i++) {
+		void __iomem *reg = s->ps_aon + t8103_aon_commit_off[i];
+		u32 av = readl(reg);
+
+		t->aon_saved[i] = av;
+		if (!FIELD_GET(PS_ACTUAL, av))
+			continue;
+		t->aon_lowered |= BIT(i);
+		writel((av & ~(PS_TARGET | PS_AUTO_ENABLE)) | BIT(8) | BIT(9), reg);
+		readl_poll_timeout_atomic(reg, av, !FIELD_GET(PS_ACTUAL, av), 1, 10000);
+	}
+}
+
+static void t8103_restore_apcie_gpio(struct apple_sleep *s, struct t8103_sleep *t)
+{
+	unsigned int i;
+
+	/*
+	 * Restore the apcie and gpio domains parents-first with their pre-sleep
+	 * state words (preserving BIT(13) and PS_AUTO_ENABLE on auto-gated
+	 * domains such as apcie_gp and pcie_ref), skipping any domain that was
+	 * already off (PS_TARGET == 0).
+	 */
+	for (i = ARRAY_SIZE(t8103_commit_off); i > T8103_COMMIT_OFF_APCIE_START; i--) {
+		unsigned int idx = i - 1;
+
+		if (((t->commit_off | t->commit_lowered) & BIT(idx)) &&
+		    FIELD_GET(PS_TARGET, t->commit_saved[idx]))
+			sleep_ps_restore(s->ps + t8103_commit_off[idx], t->commit_saved[idx]);
+	}
+}
+
+static void t8103_restore_aon(struct apple_sleep *s, struct t8103_sleep *t)
+{
+	unsigned int i;
+
+	/*
+	 * Restore only the always-on domains this commit lowered, with their
+	 * pre-sleep state words: already-off domains (idle atc0/1_usb) and
+	 * auto-gated domains (debug_usb/debug_auth) stay untouched, and
+	 * clock-gated domains (msg, target 4) return to their pre-sleep target.
+	 */
+	for (i = ARRAY_SIZE(t8103_aon_commit_off); i > 0; i--) {
+		unsigned int idx = i - 1;
+
+		if (t->aon_lowered & BIT(idx))
+			sleep_ps_restore(s->ps_aon + t8103_aon_commit_off[idx], t->aon_saved[idx]);
+	}
+	t->aon_lowered = 0;
+}
+
 static void t8103_pre_smc_down(struct apple_sleep *s);
 
 /* Reversible: every word the commit and the wake write, saved. Nothing is written. */
@@ -1285,22 +1342,11 @@ static void t8103_pre_smc_down(struct apple_sleep *s)
 		t->commit_off |= BIT(T8103_COMMIT_OFF_GFX);
 	}
 	t8103_pmp_stop(s);
-	t->aon_commit_off = 0;
-	for (i = 0; i < ARRAY_SIZE(t8103_aon_commit_off); i++) {
-		void __iomem *reg = s->ps_aon + t8103_aon_commit_off[i];
-		u32 av = readl(reg);
-
-		if (!FIELD_GET(PS_ACTUAL, av)) {
-			t->aon_commit_off |= BIT(i);
-			continue;
-		}
-		writel((av & ~(PS_TARGET | PS_AUTO_ENABLE)) | BIT(8) | BIT(9), reg);
-		if (!readl_poll_timeout_atomic(reg, av, !FIELD_GET(PS_ACTUAL, av), 1, 10000))
-			t->aon_commit_off |= BIT(i);
-	}
+	t8103_lower_aon(s, t);
 	for (i = 1; i < ARRAY_SIZE(t8103_commit_off) - 1; i++) {
 		unsigned int b;
 
+		t->commit_saved[i] = readl(s->ps + t8103_commit_off[i]);
 		if (!sleep_ps_on(s, t8103_commit_off[i])) {
 			t->commit_off |= BIT(i);
 			continue;
@@ -1313,7 +1359,6 @@ static void t8103_pre_smc_down(struct apple_sleep *s)
 			writel(2, t->bridges[b] + T8103_BRIDGE_82BC);
 			writel(4, t->bridges[b] + T8103_BRIDGE_82BC);
 		}
-		t->commit_saved[i] = readl(s->ps + t8103_commit_off[i]);
 		t->commit_lowered |= BIT(i);
 		sleep_ps_lower(s, t8103_commit_off[i]);
 		if (!sleep_ps_wait_off(s, t8103_commit_off[i]))
@@ -1382,9 +1427,11 @@ static void t8103_sleep_commit_regs(struct apple_sleep *s)
 	}
 	/* gpio, the last of t8103_commit_off, once SEP and the SMC are done with it */
 	i = ARRAY_SIZE(t8103_commit_off) - 1;
+	t->commit_saved[i] = readl(s->ps + t8103_commit_off[i]);
 	if (!sleep_ps_on(s, t8103_commit_off[i])) {
 		t->commit_off |= BIT(i);
 	} else {
+		t->commit_lowered |= BIT(i);
 		sleep_ps_lower(s, t8103_commit_off[i]);
 		if (!sleep_ps_wait_off(s, t8103_commit_off[i]))
 			t->commit_off |= BIT(i);
@@ -1591,16 +1638,7 @@ static void t8103_sleep_wake(struct apple_sleep *s)
 		if (t->cg_commit_off & BIT(i))
 			sleep_ps_restore(s->ps + t8103_cg_commit_off[i], t->cg_saved[i]);
 	}
-	/*
-	 * The apcie and gpio domains the commit found off or couldn't lower, parents first; the
-	 * PMGR driver brings back the ones it lowered.
-	 */
-	for (i = ARRAY_SIZE(t8103_commit_off); i > T8103_COMMIT_OFF_APCIE_START; i--) {
-		unsigned int idx = i - 1;
-
-		if (t->commit_off & BIT(idx))
-			sleep_ps_restore(s->ps + t8103_commit_off[idx], 0xf);
-	}
+	t8103_restore_apcie_gpio(s, t);
 	if (t->commit_lowered & BIT(T8103_COMMIT_OFF_PMP))
 		pmp_ret = sleep_ps_restore(s->ps + t8103_commit_off[T8103_COMMIT_OFF_PMP],
 					   t->commit_saved[T8103_COMMIT_OFF_PMP]);
@@ -1625,12 +1663,7 @@ static void t8103_sleep_wake(struct apple_sleep *s)
 		}
 	}
 	t->commit_lowered = 0;
-	for (i = ARRAY_SIZE(t8103_aon_commit_off); i > 0; i--) {
-		unsigned int idx = i - 1;
-
-		if (t->aon_commit_off & BIT(idx))
-			sleep_ps_restore(s->ps_aon + t8103_aon_commit_off[idx], 0xf);
-	}
+	t8103_restore_aon(s, t);
 	/*
 	 * The sleep reset every AP pin with the gpio domain, and the pin controller's driver
 	 * puts back only the ones it configured: all of them back now, before any device
