@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
-obj-$(CONFIG_ARCH_APPLE) += capture-privacy.o
 obj-$(CONFIG_APPLE_MCC_BOOT_DMA) += mcc-boot-dma.o
 
 obj-$(CONFIG_APPLE_J613_DISPLAY_SYNC) += j613-display.o
@@ -59,6 +58,7 @@ apple-tunable-y = tunable.o
 obj-$(CONFIG_APPLE_TUNABLE_KUNIT_TEST) += tunable-test.o
 
 obj-$(CONFIG_APPLE_AOP) += aop.o
+obj-$(CONFIG_APPLE_AOP_VOICETRIGGER) += aop_voicetrigger.o
 
 obj-$(CONFIG_APPLE_SEP_FV_INTERFACE) += fv_shim.o
 obj-$(CONFIG_APPLE_SEP_HDCP_INTERFACE) += hdcp_shim.o

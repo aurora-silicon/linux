@@ -109,6 +109,14 @@ properties:
       coprocessor. A display takes a second coprocessor as its pair only
       while one is left for every external display that is present.
 
+  apple,fw27-vrr-live:
+    type: boolean
+    description:
+      The internal panel on this coprocessor supports firmware 27 adaptive
+      sync (A500 parameter 15, VRR=YES). Set only on machines with a
+      qualified panel (such as T6041 mini-LED MacBook Pros); OLED panels
+      whose firmware crashes on non-zero minimum refresh rates omit it.
+
   iommus:
     maxItems: 1
 
@@ -226,12 +234,15 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     maximum: 3
     description: |
-      Swap slot the kernel reserves for the software camera indicator, a
-      kernel-owned overlay on the internal panel that the camera driver shows
-      while it streams. A camera whose apple,camera-indicator names this
-      display waits for the overlay before it captures. The slot must not be
-      enabled in apple,iomfb-surfaces. Userspace cannot use the slot. This is a
-      software indicator, not a privacy guarantee.
+      Swap slot reserved for the capture privacy indicator on this board's
+      built-in panel: a slot the display firmware composites above every slot
+      enabled in apple,iomfb-surfaces, which must not enable it. While a
+      camera or microphone wired to this display (apple,camera-indicator,
+      apple,hpai-indicator, apple,lpai-indicator) captures, the kernel fills
+      the slot in every swap, and it admits a capture only once the firmware
+      reports a present that carried the indicator. Userspace never sees the
+      slot. The indicator protects against userspace on a trusted kernel, not
+      against the kernel or the display firmware.
 
   apple,power-lut-data-x:
     $ref: /schemas/types.yaml#/definitions/uint8-array
@@ -836,8 +847,32 @@ allOf:
           items:
             - const: clock-154
             - const: clock-194
-        apple,clock-ids: false
         apple,firmware-physical-regs: false
+  # The T8140 DCP's two clocks are its disp0 provider clocks 0x154 and 0x194
+  # (ADT /arm-io/disp0 clock-ids): firmware 27 asks for them by index in
+  # this order. Other DCPs with these clock names have no provider clocks.
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8140-dcp
+    then:
+      properties:
+        apple,clock-ids:
+          items:
+            - const: 0x154
+            - const: 0x194
+    else:
+      if:
+        not:
+          properties:
+            compatible:
+              contains:
+                enum: ['apple,t6050-dcp', 'apple,t6050-dcpext',
+                       'apple,t8142-dcp', 'apple,t8142-dcpext']
+      then:
+        properties:
+          apple,clock-ids: false
   # T8142 runs both 26.x and 27.0 DCP firmware. The 26.x paths use the first
   # clock; firmware 27 asks for the provider clocks of apple,clock-ids by
   # index, as firmware-0 and firmware-1.

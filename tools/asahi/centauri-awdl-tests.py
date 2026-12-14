@@ -224,7 +224,11 @@ struct centauri_awdl {
 	struct centauri_wifi *wifi;
 	struct net_device *netdev;
 	bool following;
+	bool defaults_loaded;
 	u8 max_peers;
+	__le32 default_self_metric;
+	struct cen_awdl_mif_sync_params default_mif_sync;
+	u8 default_xel_head[4];
 	u8 master_channel;
 	u8 country[3];
 	char arpa[CEN_AWDL_ARPA_MAX + 1];
@@ -981,6 +985,37 @@ int main(void)
 		assert(!cen_awdl_note_data_peer(dp, m, t0 + 22));
 	}
 
+	/* Firmware defaults capability gate: empty reply, zero peers, failed then valid. */
+	{
+		struct centauri_awdl cap;
+		u8 zero_caps[8];
+		u8 good_caps[8];
+		u8 zval = 0, gval = 16;
+
+		memset(&cap, 0, sizeof(cap));
+		cen_awdl_init_defaults(&cap);
+		assert(cap.max_peers == 0);
+		assert(!cap.defaults_loaded);
+
+		/* Empty reply must not mark defaults_loaded or accept support. */
+		assert(cen_awdl_apply_defaults(&cap, 0, reply, 0) == -EOPNOTSUPP);
+		assert(!cap.defaults_loaded && cap.max_peers == 0);
+
+		/* Zero peer count in CAPS TLV must be refused. */
+		size_t zlen = cen_awdl_append_tlv(zero_caps, sizeof(zero_caps), 0,
+						  CEN_AWDL_TLV_CAPS, &zval, 1);
+		assert(cen_awdl_apply_defaults(&cap, 0, zero_caps, zlen) == -EOPNOTSUPP);
+		assert(!cap.defaults_loaded && cap.max_peers == 0);
+
+		/* Failed query leaves defaults_loaded false so a later valid reply works. */
+		size_t glen = cen_awdl_append_tlv(good_caps, sizeof(good_caps), 0,
+						  CEN_AWDL_TLV_CAPS, &gval, 1);
+		assert(cen_awdl_apply_defaults(&cap, -EIO, good_caps, glen) == -EIO);
+		assert(!cap.defaults_loaded && cap.max_peers == 0);
+		assert(cen_awdl_apply_defaults(&cap, 0, good_caps, glen) == 0);
+		assert(cap.defaults_loaded && cap.max_peers == 16);
+	}
+
 	puts("PASS: Centauri AWDL protocol helpers");
 	return 0;
 }
@@ -1030,6 +1065,7 @@ def main():
             extract_fn(c_src, "cen_awdl_rx_time"),
             extract_fn(c_src, "cen_awdl_append_tlv"),
             extract_fn(c_src, "cen_awdl_parse_defaults"),
+            extract_fn(c_src, "cen_awdl_apply_defaults"),
             extract_fn(c_src, "cen_awdl_fill_sync_state"),
             extract_fn(c_src, "cen_awdl_build_advert"),
             extract_fn(c_src, "cen_awdl_build_start_payload"),
@@ -1295,6 +1331,24 @@ def main():
                 "\t\tif (!slot || (slot->active &&\n\t\t\t      (!p->active || time_before(p->last, slot->last))))",
                 "\t\tif (!slot || time_before(slot->last, p->last))",
                 "cen_awdl_idle_data_peers(dp, t0 + 61 * HZ + CEN_AWDL_PEER_IDLE",
+            ),
+            (
+                "empty-defaults-accepted",
+                "\tif (!reply || !reply_size)\n\t\treturn -EOPNOTSUPP;\n",
+                "\tif (!reply || !reply_size) { awdl->defaults_loaded = true; return 0; }\n",
+                "cen_awdl_apply_defaults(&cap, 0, reply, 0) == -EOPNOTSUPP",
+            ),
+            (
+                "zero-peers-accepted",
+                "\tif (!awdl->max_peers)\n\t\treturn -EOPNOTSUPP;\n",
+                "",
+                "cen_awdl_apply_defaults(&cap, 0, zero_caps, zlen) == -EOPNOTSUPP",
+            ),
+            (
+                "failed-defaults-cached",
+                "\tif (query_ret)\n\t\treturn query_ret;\n",
+                "\tif (query_ret) { awdl->defaults_loaded = true; return query_ret; }\n",
+                "!cap.defaults_loaded && cap.max_peers == 0",
             ),
         ]
         for name, old, new, expected_msg in controls:

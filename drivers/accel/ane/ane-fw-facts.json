@@ -28,6 +28,27 @@
    }
   },
   {
+   "soc": "t8140",
+   "build": "26b123",
+   "also": [
+    "26B131"
+   ],
+   "text_size": "0xbc000",
+   "data_size": "0x2b0000",
+   "text_dva": "0x10000000000",
+   "env": [
+    [
+     "0xb4f80",
+     "0x4000"
+    ],
+    [
+     "0xb8f80",
+     "0x20"
+    ]
+   ],
+   "code_pin": "41229f2ba4ce5a4bf1bd4adcfd6224b0533cd4ee3a2ac0f13e283548050ae1e5"
+  },
+  {
    "soc": "t8142",
    "build": "26b123",
    "also": [

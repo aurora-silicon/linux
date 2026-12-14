@@ -51,10 +51,18 @@ struct centauri_awdl { int unused; };
 
 struct centauri_alpha { unsigned char *bar; };
 
+enum centauri_wowlan_trigger {
+	CEN_WOWLAN_NONE,
+	CEN_WOWLAN_DISCONNECT,
+	CEN_WOWLAN_ANY,
+};
+
 struct centauri_wifi {
 	int lock, fwlog_lock;
-	bool transport_paused, connected, connecting, disconnect_pending, stopping;
+	bool transport_paused, connected, connecting, disconnect_pending, disconnect_event, stopping;
 	bool pm_failed, configured;
+	bool wowlan_armed, wowlan_sleep;
+	enum centauri_wowlan_trigger wowlan_armed_trigger, wowlan_sleep_trigger;
 	void *scan_request;
 	bool host_sleep_sent, transport_sleep_sent;
 	struct centauri_alpha a;
@@ -246,15 +254,21 @@ MUTATIONS = {
     'awdl-before-refusal': (
         "\tif (busy)\n\t\treturn -EBUSY;\n", "\t(void)busy;\n", "awdl_suspends == 0"),
     'no-recheck': (
-        "\tif (wifi_sleep_busy_locked(wifi)) {\n\t\tmutex_unlock(&wifi->lock);\n"
+        "\tif (alpha_suspend_busy(wifi, wifi->wowlan_armed)) {\n"
+        "\t\twifi->wowlan_armed = false;\n"
+        "\t\twifi->wowlan_armed_trigger = CEN_WOWLAN_NONE;\n"
+        "\t\tmutex_unlock(&wifi->lock);\n"
         "\t\tcentauri_awdl_resume(wifi->awdl);\n",
-        "\tif (false) {\n\t\tmutex_unlock(&wifi->lock);\n"
+        "\tif (false) {\n"
+        "\t\twifi->wowlan_armed = false;\n"
+        "\t\twifi->wowlan_armed_trigger = CEN_WOWLAN_NONE;\n"
+        "\t\tmutex_unlock(&wifi->lock);\n"
         "\t\tcentauri_awdl_resume(wifi->awdl);\n",
         "centauri_wifi_suspend(&control) == -EBUSY"),
     'no-restart-on-failure': (
         "\tif (ret)\n\t\tcentauri_awdl_resume(wifi->awdl);\n", "", "awdl_resumes == 1"),
     'ignore-disconnect-pending': (
-        " || wifi->disconnect_pending", "", "centauri_wifi_suspend(&control) == -EBUSY"),
+        "wifi->disconnect_pending || ", "", "centauri_wifi_suspend(&control) == -EBUSY"),
 }
 
 
@@ -267,7 +281,7 @@ def main():
     root = args.source_root or Path(__file__).resolve().parents[2]
     source = (root / "drivers/net/wireless/apple/centauri/centauri_wifi.c").read_text()
     production = "\n\n".join(block(source, name) for name in
-                              ("wifi_sleep_busy_locked", "centauri_wifi_suspend_alpha",
+                              ("alpha_suspend_busy", "centauri_wifi_suspend_alpha",
                                "centauri_wifi_suspend"))
     if args.mutation:
         old, new, _ = MUTATIONS[args.mutation]

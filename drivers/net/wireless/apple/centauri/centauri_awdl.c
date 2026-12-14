@@ -1036,7 +1036,7 @@ static void cen_awdl_push_fe0a_locked(struct centauri_awdl *awdl)
 
 static void cen_awdl_init_defaults(struct centauri_awdl *awdl)
 {
-	awdl->max_peers = 16;
+	awdl->max_peers = 0;
 	awdl->master_channel = 6;
 	awdl->country[0] = 'U';
 	awdl->country[1] = 'S';
@@ -1494,9 +1494,48 @@ static int cen_awdl_open_ring_locked(struct centauri_awdl *awdl,
 	return 0;
 }
 
-static int cen_awdl_start_locked(struct centauri_awdl *awdl)
+static int cen_awdl_apply_defaults(struct centauri_awdl *awdl, int query_ret,
+				   const u8 *reply, size_t reply_size)
+{
+	if (query_ret)
+		return query_ret;
+	if (!reply || !reply_size)
+		return -EOPNOTSUPP;
+	awdl->max_peers = 0;
+	cen_awdl_parse_defaults(awdl, reply, reply_size);
+	if (!awdl->max_peers)
+		return -EOPNOTSUPP;
+	awdl->defaults_loaded = true;
+	awdl->default_self_metric = awdl->election.self_metric;
+	awdl->default_mif_sync = awdl->mif_sync;
+	memcpy(awdl->default_xel_head, awdl->extra_election,
+	       sizeof(awdl->default_xel_head));
+	return 0;
+}
+
+static int cen_awdl_query_defaults_locked(struct centauri_awdl *awdl)
 {
 	size_t reply_size = sizeof(awdl->reply_buf);
+	int ret;
+
+	lockdep_assert_held(centauri_wifi_lock_ptr(awdl->wifi));
+	ret = cen_awdl_cmd(awdl, CEN_AWDL_CMD_GET_DEFAULTS,
+			   NULL, 0, awdl->reply_buf, &reply_size);
+	ret = cen_awdl_apply_defaults(awdl, ret, awdl->reply_buf,
+				      min(reply_size, sizeof(awdl->reply_buf)));
+	if (!ret)
+		dev_dbg(centauri_wifi_dev(awdl->wifi),
+			"AWDL firmware sync defaults: %*ph\n",
+			(int)sizeof(awdl->extra_election),
+			awdl->extra_election);
+	else
+		dev_dbg(centauri_wifi_dev(awdl->wifi),
+			"AWDL default query unavailable: %d\n", ret);
+	return ret;
+}
+
+static int cen_awdl_start_locked(struct centauri_awdl *awdl)
+{
 	size_t start_size;
 	int ret;
 
@@ -1512,28 +1551,9 @@ static int cen_awdl_start_locked(struct centauri_awdl *awdl)
 		return ret;
 
 	if (!awdl->defaults_loaded) {
-		ret = cen_awdl_cmd(awdl,
-				   CEN_AWDL_CMD_GET_DEFAULTS,
-				   NULL, 0, awdl->reply_buf,
-				   &reply_size);
-		if (!ret && reply_size) {
-			cen_awdl_parse_defaults(awdl, awdl->reply_buf,
-						min(reply_size,
-						    sizeof(awdl->reply_buf)));
-			dev_dbg(centauri_wifi_dev(awdl->wifi),
-				"AWDL firmware sync defaults: %*ph\n",
-				(int)sizeof(awdl->extra_election),
-				awdl->extra_election);
-		} else {
-			dev_dbg(centauri_wifi_dev(awdl->wifi),
-				"AWDL default query returned %d; using built-in defaults\n",
-				ret);
-		}
-		awdl->defaults_loaded = true;
-		awdl->default_self_metric = awdl->election.self_metric;
-		awdl->default_mif_sync = awdl->mif_sync;
-		memcpy(awdl->default_xel_head, awdl->extra_election,
-		       sizeof(awdl->default_xel_head));
+		ret = cen_awdl_query_defaults_locked(awdl);
+		if (ret)
+			return ret;
 	}
 	/*
 	 * Start values as traced: self metric 65, PSF periods 110/0 and 0xfe00
@@ -2972,6 +2992,18 @@ int centauri_awdl_register(struct centauri_wifi *wifi,
 	eth_hw_addr_random(netdev);
 	SET_NETDEV_DEV(netdev, centauri_wifi_dev(wifi));
 	strscpy(netdev->name, "awdl%d", IFNAMSIZ);
+
+	mutex_lock(centauri_wifi_lock_ptr(wifi));
+	ret = cen_awdl_query_defaults_locked(awdl);
+	mutex_unlock(centauri_wifi_lock_ptr(wifi));
+	if (ret) {
+		dev_info(centauri_wifi_dev(wifi),
+			 "AWDL firmware defaults unavailable (%d); skipping awdl0\n",
+			 ret);
+		free_netdev(netdev);
+		kfree(awdl);
+		return 0;
+	}
 
 	ret = register_netdev(netdev);
 	if (ret) {
