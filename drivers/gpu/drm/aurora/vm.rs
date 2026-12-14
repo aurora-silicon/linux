@@ -1314,6 +1314,7 @@ impl Vm {
                 return Err(e);
             }
         };
+        vm.uat.note_vm_created();
         crate::shim::vma_allow(vm.status_bo.as_raw(), owner_file)?;
         Ok(vm)
     }
@@ -3754,9 +3755,11 @@ impl PinnedDrop for Vm {
             keep_address_space = true;
         }
         if keep_address_space {
+            self.uat.note_address_space_leaked();
             /* User BOs go away; anything still walking these tables sees only the scratch
              * page, which is kept along with the tables and the ASID. */
             self.evict_user_mappings_to_scratch();
+            self.uat.note_vm_dropped();
             return;
         }
         shim::dma_free(
@@ -3767,5 +3770,6 @@ impl PinnedDrop for Vm {
         );
         // SAFETY: the ASID no longer points at the page tables and nothing else uses them.
         unsafe { ManuallyDrop::drop(&mut self.inner.lock().pt) };
+        self.uat.note_vm_dropped();
     }
 }

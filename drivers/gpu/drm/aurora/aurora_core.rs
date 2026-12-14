@@ -21,6 +21,7 @@ mod resources;
 mod ring;
 mod rt;
 mod shim;
+mod sleep;
 mod target;
 mod template;
 mod uat;
@@ -14472,5 +14473,394 @@ mod tests {
         assert!(!vm::should_evict_abandoned_vm(true, true, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, false, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, true, false, 0));
+    }
+
+    #[test]
+    fn test_stage_a_eligibility() {
+        use sleep::{FabricSnapshot, StageAController, StageAQuiescence};
+
+        let quiet = StageAQuiescence { healthy: true, ..Default::default() };
+        let classic = ok!(chip::lookup_by_id(0x8132));
+        let neo = ok!(chip::lookup_by_id(0x8140));
+        let mut ctl = StageAController::new();
+        assert_eq!(ctl.arm(ctl.can_restart(classic), quiet, 0), Err(EOPNOTSUPP));
+        assert!(ctl.arm(ctl.can_restart(neo), quiet, 0).is_ok());
+        ok!(ctl.cancel());
+        ctl.fabric = FabricSnapshot::capture(classic, 0x0100_1000, |_| 1);
+        assert!(ctl.arm(ctl.can_restart(classic), quiet, 0).is_ok());
+        ok!(ctl.cancel());
+        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
+            assert_eq!(ctl.arm(ctl.can_restart(spec), quiet, 0), Err(EOPNOTSUPP));
+        }
+    }
+
+    #[test]
+    fn test_stage_a_dual_asc_order_and_failures() {
+        use sleep::Asc::{Gfx, Gfx1};
+        use sleep::WakeStep::*;
+        use sleep::{CompleteAction, StageAController, StageAQuiescence, StageAState};
+
+        let quiet = StageAQuiescence { healthy: true, ..Default::default() };
+        let mut ctl = StageAController::new();
+        let neo = ok!(chip::lookup_by_id(0x8140));
+        let generation = ok!(ctl.arm(ctl.can_restart(neo), quiet, 9));
+        ok!(ctl.begin_prepare(true, quiet, 9));
+        assert_eq!(sleep::STOP_ORDER, [Gfx, Gfx1]);
+
+        let mut abort = ctl;
+        abort.abort_prepare_before_commit();
+        assert!(matches!(abort.state(), StageAState::Armed { .. }));
+        ok!(abort.begin_prepare(true, quiet, 9));
+        assert_eq!(abort.on_complete(false, false, false, 9, false),
+                   CompleteAction::AbortedBeforeStop);
+        assert!(abort.allows_open());
+        for (ran, ok) in [(false, false), (true, false)] {
+            let mut failed = ctl;
+            assert!(matches!(failed.on_complete(ran, ok, true, 10, false),
+                             CompleteAction::PinFailed { .. }));
+            assert!(!failed.allows_open());
+        }
+
+        assert_eq!(ctl.on_complete(true, true, true, 10, false),
+                   CompleteAction::WarmRestart { generation });
+        let expected = [
+            Raise, Bridge, Auto, Pmp, Gating, Rings, Restart(Gfx1), Restart(Gfx),
+            PowerOnDone(Gfx), PowerOnDone(Gfx1),
+        ];
+        for fail in 0..=expected.len() {
+            let mut attempt = ctl;
+            let mut seen = [None; 10];
+            let mut count = 0;
+            let result = sleep::wake_g17p(|step| {
+                if let Some(slot) = seen.get_mut(count) {
+                    *slot = Some(step);
+                }
+                count += 1;
+                if count == fail + 1 { Err(EIO) } else { Ok(()) }
+            });
+            let n = (fail + 1).min(expected.len());
+            assert_eq!(count, n);
+            assert_eq!(&seen[..n], &expected.map(Some)[..n]);
+            attempt.finish_restart(result.is_ok());
+            if fail == expected.len() {
+                assert_eq!(attempt.state(), StageAState::Running);
+                assert_eq!(attempt.epoch(), 1);
+            } else {
+                assert!(matches!(attempt.state(), StageAState::FailedPinned { .. }));
+                assert_eq!(attempt.epoch(), 0);
+                assert!(!attempt.allows_open());
+            }
+        }
+    }
+
+    #[test]
+    fn test_stage_a_cached_pool_restart() {
+        use CachedFamily::{Context, Descriptor, Qrec};
+
+        let mut pool = fw::FwPoolInner::default();
+        let sizes = [0xc000, 0xc000, fw::SKSM_RENDER_QUEUE_SIZE];
+        let mut previous = [0; 3];
+        for cycle in 0..4 {
+            for (i, family) in [Context, Descriptor, Qrec].into_iter().enumerate() {
+                let size = sizes[i];
+                assert!(pool.reserve_cached(family, size));
+                pool.stats.allocated(family, true);
+                let va = ok!(pool.alloc_va(size));
+                if cycle != 0 {
+                    assert_eq!(va, previous[i]);
+                }
+                previous[i] = va;
+                pool.retain(fw::RetainedFwObj::kunit_entry(family, 17, true));
+            }
+            assert_eq!(pool.cached.total_objs, 3);
+            assert_eq!(pool.stats.qrec_retained, 1);
+            let retained = pool.release_cached();
+            assert_eq!(retained.len(), 3);
+            assert!(pool.cached.is_released());
+            assert!(!pool.reserve_cached(Qrec, sizes[2]));
+            assert_eq!(pool.cached.total_objs, 0);
+            assert_eq!(pool.cached.qrec_count, 0);
+            assert_eq!(pool.cached.ctx_count, 0);
+            assert_eq!(pool.cached.desc_bytes, 0);
+            assert_eq!(pool.stats.qrec_fresh, 0);
+            assert_eq!(pool.stats.qrec_retained, 0);
+            assert_eq!(pool.stats.ctx_retained, 0);
+            assert_eq!(pool.stats.desc_retained, 0);
+            for (va, size) in previous.into_iter().zip(sizes) {
+                pool.return_va(va, size);
+            }
+            pool.cached.reset();
+            assert!(pool.take_qrec(u64::MAX, u64::MAX).is_none());
+            assert!(pool.take_ctx(u64::MAX).is_none());
+        }
+    }
+
+    #[test]
+    fn test_stage_a_fabric_restore() {
+        use core::cell::Cell;
+        use sleep::FabricSnapshot;
+
+        const BASE: usize = 0x0100_0000;
+        const SIZE: u64 = 0x0100_1000;
+        let spec = ok!(chip::lookup_by_id(0x8132));
+        let boot = |off: usize| 0x8000_0000 | off as u32;
+        let mut captured = 0;
+        let snapshot = FabricSnapshot::capture(spec, SIZE, |off| {
+            captured += 1;
+            boot(off)
+        });
+        assert_eq!(captured, 29);
+
+        // Mix retained and reset words. Track the final read relative to the last write.
+        let lost = [BASE + 0x24c, BASE + 0x104, BASE + 0x600, BASE + 0xc00, BASE];
+        let mut writes = [(0, 0); 5];
+        let mut count = 0;
+        let mut reads = 0;
+        let last_read = Cell::new(None);
+        snapshot.restore(
+            spec,
+            SIZE,
+            |off| {
+                reads += 1;
+                last_read.set(Some(off));
+                if lost.contains(&off) { 0 } else { boot(off) }
+            },
+            |off, val| {
+                last_read.set(None);
+                if let Some(slot) = writes.get_mut(count) {
+                    *slot = (off, val);
+                }
+                count += 1;
+            },
+        );
+        assert_eq!(count, lost.len());
+        assert_eq!(writes, lost.map(|off| (off, boot(off))));
+        assert_eq!(reads, 30);
+        assert_eq!(last_read.get(), Some(BASE));
+
+        // A later wake loses auto-gating alone. Still flush through unchanged global control.
+        let mut reads = 0;
+        let mut writes = 0;
+        let mut restored = None;
+        snapshot.restore(
+            spec,
+            SIZE,
+            |off| {
+                reads += 1;
+                last_read.set(Some(off));
+                if off == BASE + 0x600 { 0 } else { boot(off) }
+            },
+            |off, val| {
+                writes += 1;
+                restored = Some((off, val));
+            },
+        );
+        assert_eq!(writes, 1);
+        assert_eq!(restored, Some((BASE + 0x600, boot(BASE + 0x600))));
+        assert_eq!(reads, 30);
+        assert_eq!(last_read.get(), Some(BASE));
+
+        // No reset means no writes and no extra read-back.
+        let mut reads = 0;
+        let mut writes = 0;
+        snapshot.restore(
+            spec,
+            SIZE,
+            |off| {
+                reads += 1;
+                boot(off)
+            },
+            |_, _| writes += 1,
+        );
+        assert_eq!(reads, 29);
+        assert_eq!(writes, 0);
+    }
+
+    #[test]
+    fn test_stage_a_fabric_restore_guards() {
+        use sleep::FabricSnapshot;
+
+        let classic = ok!(chip::lookup_by_id(0x8132));
+        let g15s = ok!(chip::lookup_by_id(0x6030));
+        let g17p = ok!(chip::lookup_by_id(0x8140));
+        let size = 0x0100_1000;
+        let valid = FabricSnapshot::capture(classic, size, |_| 1);
+        let mut reads = 0;
+        let mut writes = 0;
+        let mut read = |_| {
+            reads += 1;
+            0
+        };
+        let mut write = |_, _| writes += 1;
+        FabricSnapshot::EMPTY.restore(classic, size, &mut read, &mut write);
+        for (spec, len) in [(classic, size - 1), (g15s, 0x0100_0000), (g17p, size)] {
+            let invalid = FabricSnapshot::capture(spec, len, &mut read);
+            invalid.restore(classic, size, &mut read, &mut write);
+            valid.restore(spec, len, &mut read, &mut write);
+        }
+        assert_eq!(reads, 0);
+        assert_eq!(writes, 0);
+    }
+
+    #[test]
+    fn test_stage_a_s2r_state_machine_and_aborts() {
+        use sleep::{CompleteAction, PrepareAction, StageAController, StageAQuiescence, StageAState};
+
+        let quiet = StageAQuiescence {
+            healthy: true,
+            ..StageAQuiescence::default()
+        };
+
+        /* 1. Unsupported chip refuses arming. */
+        let mut ctl = StageAController::new();
+        assert!(ctl.allows_open());
+        assert_eq!(ctl.arm(false, quiet, 0), Err(EOPNOTSUPP));
+        assert_eq!(ctl.state(), StageAState::Running);
+
+        /* 2. Every non-quiescent condition refuses arming and keeps admission open. */
+        for busy in [
+            StageAQuiescence { open_files: 1, ..quiet },
+            StageAQuiescence { live_vms: 1, ..quiet },
+            StageAQuiescence { active_kicks: 1, ..quiet },
+            StageAQuiescence { quarantined_classic_comp: 1, ..quiet },
+            StageAQuiescence { quarantined_classic_render: 1, ..quiet },
+            StageAQuiescence { quarantined_sksm_comp: 1, ..quiet },
+            StageAQuiescence { quarantined_sksm_render: 1, ..quiet },
+            StageAQuiescence { held_kills: 1, ..quiet },
+            StageAQuiescence { address_space_leaked: true, ..quiet },
+            StageAQuiescence { recovery_active: true, ..quiet },
+            StageAQuiescence { healthy: false, ..quiet },
+            StageAQuiescence { stopped: true, ..quiet },
+        ] {
+            assert_eq!(ctl.arm(true, busy, 0), Err(EBUSY));
+            assert_eq!(ctl.state(), StageAState::Running);
+            assert!(ctl.allows_open());
+        }
+
+        /* 3. Unarmed firmware sleep is refused; unarmed s2idle skips while holding genpd. */
+        assert_eq!(ctl.begin_prepare(true, quiet, 0), Err(EBUSY));
+        assert_eq!(
+            ctl.begin_prepare(false, quiet, 0),
+            Ok(PrepareAction::SkipNonFirmware)
+        );
+        assert!(ctl.holds_genpd_noirq(false));
+
+        /* 4. Arm closes admission; cancel cleanly reopens admission. */
+        let gen1 = ok!(ctl.arm(true, quiet, 5));
+        assert!(!ctl.allows_open());
+        assert!(matches!(
+            ctl.state(),
+            StageAState::Armed { generation, pre_resume_count: 5 } if generation == gen1
+        ));
+        assert_eq!(ctl.begin_prepare(false, quiet, 5), Err(EBUSY)); /* s2idle refused when armed */
+        assert_eq!(ctl.cancel(), Ok(()));
+        assert_eq!(ctl.state(), StageAState::Running);
+        assert!(ctl.allows_open());
+
+        /* 5. Aborted suspend BEFORE commit stop restores Running cleanly. */
+        let gen2 = ok!(ctl.arm(true, quiet, 5));
+        assert_eq!(
+            ctl.begin_prepare(true, quiet, 5),
+            Ok(PrepareAction::ArmCommitStop { generation: gen2 })
+        );
+        assert!(ctl.holds_genpd_noirq(true));
+        assert_eq!(ctl.cancel(), Err(EBUSY)); /* cannot cancel once Quiesced */
+        assert_eq!(
+            ctl.on_complete(false, false, false, 5, false),
+            CompleteAction::AbortedBeforeStop
+        );
+        assert_eq!(ctl.state(), StageAState::Running);
+        assert_eq!(ctl.restart_count(), 0);
+        assert!(ctl.allows_open());
+
+        /* 6. Failed commit-prepare rollback returns cleanly to Armed so operator can cancel. */
+        let _ = ok!(ctl.arm(true, quiet, 5));
+        assert!(ctl.begin_prepare(true, quiet, 5).is_ok());
+        ctl.abort_prepare_before_commit();
+        assert!(matches!(ctl.state(), StageAState::Armed { .. }));
+        assert_eq!(ctl.cancel(), Ok(()));
+
+        /* 7. Genuine physical S2R (commit ok + pm_resume_via_firmware + resume counter advance)
+         *    warms firmware and advances restart_count & epoch. */
+        let gen3 = ok!(ctl.arm(true, quiet, 5));
+        assert_eq!(
+            ctl.begin_prepare(true, quiet, 5),
+            Ok(PrepareAction::ArmCommitStop { generation: gen3 })
+        );
+        assert_eq!(
+            ctl.on_complete(true, true, true, 6, false),
+            CompleteAction::WarmRestart { generation: gen3 }
+        );
+        assert!(!ctl.allows_open());
+        ctl.finish_restart(true);
+        assert_eq!(ctl.state(), StageAState::Running);
+        assert_eq!(ctl.restart_count(), 1);
+        assert_eq!(ctl.epoch(), 1);
+        assert!(ctl.allows_open());
+
+        /* 8. Dark wake stays parked until real non-dark wake advances resume counter. */
+        let gen4 = ok!(ctl.arm(true, quiet, 6));
+        assert!(ctl.begin_prepare(true, quiet, 6).is_ok());
+        assert_eq!(
+            ctl.on_complete(true, true, true, 7, true),
+            CompleteAction::DeferDarkWake
+        );
+        assert!(matches!(ctl.state(), StageAState::Stopped { .. }));
+        assert_eq!(ctl.begin_prepare(true, quiet, 7), Ok(PrepareAction::KeepParked));
+        let mut failed = ctl;
+        failed.park_failed();
+        assert!(matches!(failed.state(), StageAState::FailedPinned { .. }));
+        assert_eq!(failed.cancel(), Err(EBUSY));
+        let mut aborted = ctl;
+        assert_eq!(
+            aborted.on_complete(false, false, true, 7, false),
+            CompleteAction::PinFailed { reason: "no_physical_wake" }
+        );
+        assert_eq!(
+            ctl.on_complete(false, false, true, 8, false),
+            CompleteAction::WarmRestart { generation: gen4 }
+        );
+        ctl.finish_restart(true);
+        assert_eq!(ctl.restart_count(), 2);
+
+        /* 9. A stopped ASC without a resume counter advance stays pinned. */
+        let mut ctl_ab = StageAController::new();
+        let _ = ok!(ctl_ab.arm(true, quiet, 10));
+        assert!(ctl_ab.begin_prepare(true, quiet, 10).is_ok());
+        assert_eq!(
+            ctl_ab.on_complete(true, true, true, 10, false),
+            CompleteAction::PinFailed { reason: "no_physical_wake" }
+        );
+        assert!(!ctl_ab.allows_open());
+        assert_eq!(ctl_ab.cancel(), Err(EBUSY));
+        assert_eq!(ctl_ab.arm(true, quiet, 11), Err(EBUSY));
+
+        /* 10. A failed stop must stay pinned even if the first wake was dark. */
+        for dark_wake in [false, true] {
+            let mut ctl_ce = StageAController::new();
+            let _ = ok!(ctl_ce.arm(true, quiet, 10));
+            assert!(ctl_ce.begin_prepare(true, quiet, 10).is_ok());
+            assert_eq!(
+                ctl_ce.on_complete(true, false, true, 11, dark_wake),
+                CompleteAction::PinFailed { reason: "commit_stop_failed" }
+            );
+            assert!(!ctl_ce.allows_open());
+            assert_eq!(ctl_ce.begin_prepare(true, quiet, 11), Err(EBUSY));
+        }
+
+        /* 11. Warm restart handshake failure -> FailedPinned! */
+        let mut ctl_wf = StageAController::new();
+        let _ = ok!(ctl_wf.arm(true, quiet, 10));
+        assert!(ctl_wf.begin_prepare(true, quiet, 10).is_ok());
+        assert!(matches!(
+            ctl_wf.on_complete(true, true, true, 11, false),
+            CompleteAction::WarmRestart { .. }
+        ));
+        ctl_wf.finish_restart(false);
+        assert!(matches!(
+            ctl_wf.state(),
+            StageAState::FailedPinned { reason: "warm_restart_failed" }
+        ));
+        assert!(!ctl_wf.allows_open());
     }
 }
