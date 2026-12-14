@@ -62,6 +62,7 @@ struct apple_dcp {
     enum { DCP_HIB_NONE, DCP_HIB_RESTARTING } hib_phase;
     int ext_idle_lock, hpd_mutex, ext_idle_wq, ext_idle_err;
     bool ext_idle_initialized, ext_idle_domains_off, ext_idle_paused, ext_idle_armed;
+    bool t6041_ext_idle;
     bool s2r_domains_up, s2r_pmc_off, s2r_pmc_restore, s2r_fw_down;
 };
 static void dcp_pmc_forget(struct apple_dcp *dcp) {}

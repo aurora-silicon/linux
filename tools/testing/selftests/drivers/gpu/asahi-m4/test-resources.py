@@ -3,10 +3,12 @@
 """Compile the actual M4 resource allocators against a CPU-only allocation recorder."""
 from common import kernel_root, output_dir, rustc
 from pathlib import Path
+from re import M, S, match, search
 import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 
@@ -191,7 +193,9 @@ pub mod g16 {
                 Arc::new(Self(crate::cleanup::Deferred::new(objects)?), 0)
             }
         }
-        pub struct Factory;
+        pub struct Factory { pub wide_render_scs: bool }
+        #[allow(non_upper_case_globals)]
+        pub const Factory: Factory = Factory { wide_render_scs: false };
         std::thread_local!{
             pub static RENDER_UMA_POOL: std::cell::RefCell<Option<Arc<super::resources::RenderUmaPool>>> = const { std::cell::RefCell::new(None) };
             pub static PB_RECORD_POOL: std::cell::RefCell<Option<Arc<super::resources::PbRecordPool>>> = const { std::cell::RefCell::new(None) };
@@ -1537,6 +1541,113 @@ pub mod g16 {
         assert_eq!(p.needed_slots(),g16::hw::sizes::BASE_PB_SLOTS);
         // Normal cross-VM switch back to VM1 reuses displaced slot 0 rather than claiming slot 2.
         assert_eq!(p.pick_slot(&vm1,false),Some(0));
+    }
+
+    // Runnable independently with --exact resources::g15c_scs_intervals.
+    #[test]
+    fn g15c_scs_intervals() {
+        use g16::hw::{client as c, sizes};
+        use g16::slots::Placement;
+        use std::ops::Range;
+
+        let lower = __LOWER_ALIAS__;
+        let count = sizes::SCS_COMPUTE_UNITS as u64;
+        let render = sizes::BASE_PB_SLOTS as u64;
+        assert_eq!((count, render), (2, 2));
+        let compute_pair = c::scs_compute_pool(0)..c::scs_compute_pool(count);
+        let render_pair = c::scs_render_pool(0)..c::scs_render_pool(render);
+        assert_eq!(compute_pair, 0x7060000000..0x7080000000);
+        assert_eq!(render_pair, 0x70d0000000..0x70f0000000);
+        assert_eq!(lower.start, 0x70f1000000);
+        assert_eq!(lower.end, __SELF_CHECK__);
+        assert!(lower.end + g16::hw::PAGE <= c::CLIENT_APERTURE.end);
+        assert_eq!(c::DYNAMIC.end, compute_pair.start);
+        assert_eq!(c::pb_heap(0) + c::PB_HEAP_SIZE, render_pair.start);
+        let stride = c::SCS_POOL_WINDOW;
+        let max = Placement::Scs { seeds: g16::rt::MAX_SCS_SEEDS };
+        assert_eq!(max.check(), Ok(()));
+        assert_eq!(max.seeds(), 64512);
+        assert_eq!(Placement::Scs { seeds: max.seeds() + 512 }.check(), Err(E2BIG));
+        let rows = max.seeds() as usize / g16::rt::SEEDS_PER_ROW as usize;
+        assert!(rows * g16::fw::buffer::uma_pools::POOL_TABLE_STRIDE <= 0x4000);
+        for i in 0..count {
+            assert_eq!(max.freelist(i) + max.freelist_bytes() as u64, c::scs_compute_pool(i + 1));
+            assert_eq!(c::scs_render_pool(i) + g16::rt::window_bytes(max.seeds()),
+                       c::scs_render_pool(i + 1));
+            assert!(max.list(i) + 0x4000 <= max.state(i) + c::COMPUTE_PREEMPT_OFF);
+            assert!(max.state(i) + c::COMPUTE_CONTEXT_OFF + 0x80000 <= c::scs_compute_records(i + 1));
+            let record = c::scs_render_records(i);
+            assert!(record + c::RENDER_LIST_OFF + 0x4000 <= record + c::RENDER_DESCRIPTOR_OFF);
+            assert!(record + c::RENDER_DESCRIPTOR_OFF + 0x4000 <= c::render_base(i + 1));
+        }
+        assert!(c::scs_compute_records(count) <= c::PB_HEAP);
+        assert_eq!((sizes::BASE_RENDER_SLOTS, sizes::RENDER_SLOTS), (2, 48));
+        for i in 0..sizes::RENDER_SLOTS as u64 {
+            let (tpc, map) = if i < sizes::BASE_RENDER_SLOTS as u64 {
+                (c::TPC_SIZE, c::TILEMAP_SIZE)
+            } else {
+                (c::TPC_SLOT_SIZE, c::TILEMAP_SLOT_SIZE)
+            };
+            assert!(c::TPC + c::pass_off(i) + tpc <= c::pass_tilemap(i));
+            assert!(c::pass_tilemap(i) + map <= c::pass_base(i + 1));
+            assert!(c::pass_base(i + 1) <= c::DYNAMIC.start);
+        }
+
+        // Half-open ranges allow touching endpoints. Mutate just the stride.
+        let overlaps = |a: Range<u64>, b: Range<u64>| a.start < b.end && b.start < a.end;
+        let ct = c::CT..c::CT + c::CT_SIZE;
+        let large = c::large_compute_pool(0)..c::large_compute_pool(sizes::LARGE_COMPUTE_UMA_WINDOWS as u64);
+        for (width, collision) in [(stride, false), (2 * stride, true)] {
+            let pair = |start: u64, n: u64| start..start.checked_add(n.checked_mul(width).unwrap()).unwrap();
+            assert_eq!(overlaps(pair(compute_pair.start, count), ct.clone()), collision);
+            assert_eq!(overlaps(pair(compute_pair.start, count), large.clone()), collision);
+            assert_eq!(overlaps(pair(render_pair.start, render), lower.clone()), collision);
+            assert_eq!(pair(render_pair.start, render).end > c::CLIENT_APERTURE.end, collision);
+        }
+    }
+
+    #[test]
+    fn g15c_render_scs_population_is_atomic_and_immutable() {
+        use g16::{object::{Factory, FAIL_FW_ALLOC}, rt::ScsSeeds};
+        __SCS_POOLS__
+        struct Arena {
+            pools: PoolSet,
+            scs: sync::SetOnce<ScsPools>,
+        }
+        impl Arena {
+            __ENSURE_SCS__
+        }
+        let vm = mmu::Vm::new();
+        let mut base = Objects::new();
+        let arena = Arena { pools: PoolSet::new(&mut base, &Factory).unwrap(), scs: sync::SetOnce::new() };
+        let one = ScsSeeds { needed: 48640, pool: 48640 };
+        // Warm both descriptor leases so failure indices cover just the private
+        // auxiliary, pool, freelist and row table of each base allocator.
+        let mut warm = Objects::new();
+        drop(arena.pools.scs(&mut warm, &Factory, one.pool).unwrap());
+        drop(warm);
+        for failure in 1..=8 {
+            FAIL_FW_ALLOC.with(|c| c.set(failure));
+            assert_eq!(arena.ensure_scs(&Factory, &vm, one), Err(ENOMEM));
+            assert!(arena.scs.as_ref().is_none());
+            assert_eq!(arena.pools.seeds(), g16::rt::BASE_SEEDS);
+        }
+        arena.ensure_scs(&Factory, &vm, one).unwrap();
+        let scs = arena.scs.as_ref().unwrap();
+        let objects = &scs._objects.objects;
+        for i in 0..2 {
+            let start = g16::hw::client::scs_render_pool(i);
+            for (address, size) in [(start, 190 << 20), (start + (190 << 20), 4 << 20)] {
+                let obj = objects.iter().find(|obj| obj.gva == Some(address)).unwrap();
+                assert_eq!(obj.size, size);
+                assert!(base.objects.iter().all(|b| b.gva != obj.gva));
+            }
+        }
+        arena.ensure_scs(&Factory, &vm, one).unwrap();
+        let larger = ScsSeeds { needed: 49152, pool: 49152 };
+        assert_eq!(arena.ensure_scs(&Factory, &vm, larger), Err(E2BIG));
+        assert_eq!(arena.scs.as_ref().unwrap().pools.seeds(), one.pool);
+        assert_eq!(arena.pools.seeds(), g16::rt::BASE_SEEDS);
     }
 
     #[test]fn render_allocators_use_distinct_uma_slots_within_firmware_window(){
@@ -6296,6 +6407,14 @@ budget += r'''
 source=source.replace('__BUDGET__',budget.replace('//!','//'))
 source = source.replace('__LIVE_TOKEN__' ,item((production/'vm.rs').read_text(),'pub(crate) struct LiveToken')).replace('__LIVE_DROP__',item((production/'vm.rs').read_text(),'impl Drop for LiveToken'))
 resources_source = (production/'resources.rs').read_text()
+aliases = re.findall(r'^\s+(0x[0-9a-f]+\.\.0x[0-9a-f]+),$', (production/'object.rs').read_text(), re.M)
+assert len(aliases) == 1, aliases
+self_check = re.search(r'const SELF_CHECK_LOWER: u64 = (0x[0-9a-f]+);', hw)[1]
+source = (source.replace('__LOWER_ALIAS__', aliases[0])
+          .replace('__SELF_CHECK__', self_check)
+          .replace('__SCS_POOLS__', item(resources_source, 'pub(crate) struct ScsPools {'))
+          .replace('__ENSURE_SCS__', item(resources_source, 'fn ensure_scs(')
+                   .replace('super::rt::ScsSeeds', 'ScsSeeds')))
 for placeholder, source_text, declaration in (
     ('__WAKE_PUBLISH__', mod_source, 'pub(crate) fn wake_publish('),
     ('__WAKE_CLOSED_VM_RECLAIM__', mod_source, 'pub(crate) fn wake_closed_vm_reclaim('),
@@ -6409,7 +6528,9 @@ occ_code = (
     + item(resources_source, 'impl Drop for ComputeUmaOccupancy {')
 )
 map_client_at_fn = item(object_source, 'pub(crate) fn map_client_at(')
-assert 'object.cached_cpu' in map_client_at_fn and 'hw::client::DYNAMIC' in map_client_at_fn, 'map_client_at must reject cached CPU objects and bound gva inside DYNAMIC'
+assert 'object.cached_cpu' in map_client_at_fn
+assert 'hw::client::dynamic(private.wide_render_scs)' in map_client_at_fn
+assert 'gva < dynamic.start || end > dynamic.end' in map_client_at_fn
 assert map_client_at_fn.index('self.mappings.reserve(1, GFP_KERNEL)?;') < map_client_at_fn.index('vm.map_at('), 'map_client_at must reserve mapping storage before mapping'
 pools_source = (production/'pools.rs').read_text()
 pb_epoch_inner = item(pools_source, 'pub(crate) struct PbEpochInner {')
@@ -6588,6 +6709,480 @@ source = source.replace('__HW__','\n'.join([module(hw,n) for n in ('client','siz
 vm_rs = (production/'vm.rs').read_text()
 max_vms_per_file = next(line for line in vm_rs.splitlines() if line.startswith('const MAX_VMS_PER_FILE: u32 = ')).split('=')[1].strip().rstrip(';')
 source = source.replace('__MAX_VMS_PER_FILE__', max_vms_per_file)
+# Compile the actual VM reservations, VA limits and self-check extents alongside
+# the allocation recorder. Only the alias allocator chooses addresses dynamically.
+config = module(hw, 't6031')
+assert 'supports_render_scs: false,' in config
+assert 'max_mesh_workgroups: 0,' in config and 'deep_sleep: false,' in config
+ias = int(search(r'uat_ias: (\d+),', config)[1])
+alias = search(r'^\s+(0x[0-9a-f]+\.\.0x[0-9a-f]+),$', alloc_private_in_fn, M)[1]
+checks = item(object_source, 'pub(crate) fn self_check(')
+def check_pages(name):
+    array = search(r'let ' + name + r' = \[(.*?)\];', checks, S)[1]
+    return array.count('pte::')
+
+limits = '\n'.join(line for line in hw.splitlines() if match(
+    r'pub\(crate\) const (USER_RANGE|UPPER|HOST|HOST_SIZE):', line))
+backend = (production / 'mod.rs').read_text()
+assert backend.count('check_scs_kernel_range(self.cfg.wide_render_scs(), &kernel_range)?;') == 2
+assert 'cfg.wide_render_scs(),' in item(backend, 'fn start_backend(')
+assert 'Some(hw::client::dynamic(wide))' in item(object_source, 'pub(crate) fn alloc_dynamic_client(')
+source += f'''
+mod scs_inputs {{
+    use crate::{{Result, EINVAL}};
+    use std::ops::Range;
+    {limits}
+    {module(hw, 'va')}
+    pub const IAS: u32 = {ias};
+    pub const ALIASES: Range<u64> = {alias};
+    pub const HIGH: u64 = {check_pages('window')};
+    pub const LOW: u64 = {check_pages('lower')};
+    pub mod vm {{
+        use std::ops::Range;
+        {item(vm_rs, 'pub(crate) fn reserved_ranges(')}
+    }}
+    pub(crate) {item(backend, 'fn check_scs_kernel_range(')}
+    #[path="{production}/fw/initdata.rs"] pub mod initdata;
+}}
+'''
+source += r'''
+use g16::rt;
+mod render_scs {
+    //! Exercise the actual client placements and the allocation recorder together.
+    //! Check owners first, then the objects inside each owner, including reserved slack.
+
+    use crate::g16::{
+        fw::buffer,
+        hw::{client as c, sizes as z, PAGE},
+        object::{test_cmds, test_unit_cmds, Factory, Objects},
+        pools::{Allocator, PoolSet},
+        resources::PbRecordPool,
+        slots::{ComputeSlot, PassSlot, Placement},
+    };
+    use crate::scs_inputs::{self as input, va};
+    use crate::{mmu, rt, rt_scs, sync::SetOnce, Result, E2BIG, EBUSY, EINVAL, ENOMEM};
+    use std::ops::Range;
+
+    type Span = Range<u64>;
+
+    fn valid(bounds: Span, spans: &mut [Span]) -> bool {
+        spans.sort_unstable_by_key(|s| s.start);
+        let mut end = bounds.start;
+        for s in spans {
+            if s.start < end || s.start >= s.end || s.end > bounds.end || (s.start | s.end) % PAGE != 0
+            {
+                return false;
+            }
+            end = s.end;
+        }
+        true
+    }
+
+    fn objects(o: &Objects) -> Vec<Span> {
+        o.objects
+            .iter()
+            .filter_map(|obj| {
+                let start = obj.gva? - obj.offset as u64;
+                Some(start..start.checked_add(obj.mapped as u64).unwrap())
+            })
+            .collect()
+    }
+
+    fn pool_spans(p: Placement, k: u64) -> [Span; 3] {
+        let list = p.list(k);
+        let free = p.freelist(k);
+        [
+            p.pool(k)..p.pool(k) + p.pool_bytes() as u64,
+            free..free + p.freelist_bytes() as u64,
+            list..list + PAGE,
+        ]
+    }
+
+    fn passes(map: &mut Vec<Span>) {
+        assert_eq!((z::BASE_RENDER_SLOTS, z::RENDER_SLOTS), (2, 48));
+        for i in 0..z::RENDER_SLOTS as u64 {
+            let mut o = Objects::new();
+            let pass = PassSlot::new(&mut o, i, 1, &test_cmds(i)).unwrap();
+            let (stride, tpc, tilemap) = if i < 2 { (32, 16, 8) } else { (8, 2, 1) };
+            let slot = c::pass_base(i)..c::pass_base(i + 1);
+            assert_eq!(slot.end - slot.start, stride << 20);
+            assert_eq!(
+                (pass.tpc.size, pass.tilemap.size),
+                (tpc << 20, tilemap << 20)
+            );
+            let mut records = objects(&o);
+            assert_eq!(records.len(), 10);
+            // The work pages are hints for dynamic lower aliases. Reserve them here too.
+            records.push(c::FS_WORK_PAGE + c::pass_off(i)..c::FS_WORK_PAGE + c::pass_off(i) + PAGE);
+            records.push(c::TA_WORK_PAGE + c::pass_off(i)..c::TA_WORK_PAGE + c::pass_off(i) + PAGE);
+            assert!(valid(slot.clone(), &mut records));
+            map.push(slot);
+        }
+        assert_eq!(c::pass_base(48), 0x703b000000);
+    }
+
+    fn compute(map: &mut Vec<Span>, wide: bool) {
+        let factory = Factory {
+            wide_render_scs: wide,
+        };
+        assert_eq!(z::COMPUTE_UNITS, 64);
+        assert_eq!((z::SCS_COMPUTE_UNITS, z::CT_BUFS), (2, 0));
+        assert_eq!(
+            c::scs_compute_pool(0)..c::scs_compute_pool(2),
+            0x7060000000..0x7080000000
+        );
+        assert_eq!(c::CT, c::scs_compute_pool(2));
+        // CT has no active buffers. Its first hypothetical buffer would overlap UMA.
+        for k in 0..z::CT_BUFS as u64 {
+            let start = c::CT + k * c::CT_STRIDE;
+            map.push(start..start + c::CT_SIZE);
+        }
+        let mut ordinary = Objects::new();
+        for k in 0..z::COMPUTE_UNITS as u64 {
+            ComputeSlot::new_shared_in(&mut ordinary, k, &test_unit_cmds(k)).unwrap();
+        }
+        assert_eq!(objects(&ordinary).len(), 3 * z::COMPUTE_UNITS);
+        map.extend(objects(&ordinary));
+        let scs = Placement::Scs {
+            seeds: rt::MAX_SCS_SEEDS,
+        };
+        assert_eq!(scs.seeds(), 64512);
+        for k in 0..2 {
+            let mut o = Objects::new();
+            ComputeSlot::new_in(&mut o, &factory, k, k as u32, scs, &test_unit_cmds(k)).unwrap();
+            let spans = objects(&o);
+            assert_eq!(spans.len(), 6);
+            let [pool, free, table] = pool_spans(scs, k);
+            assert!(spans.contains(&pool) && spans.contains(&free) && spans.contains(&table));
+            assert_eq!(free.end, c::scs_compute_pool(k + 1));
+            map.extend(spans);
+        }
+        // Mutually exclusive shared-pool formats. Each includes all replacement slots.
+        for (seeds, count) in [(z::BASE_COMPUTE_SEEDS, 26), (z::T6031_COMPUTE_SEEDS, 6)] {
+            let p = Placement::shared_compute(seeds);
+            assert_eq!(z::compute_uma_windows(seeds), count);
+            p.check().unwrap();
+            let mut profile = map.clone();
+            for k in 0..count as u64 {
+                let mut spans = pool_spans(p, k);
+                if count == 6 {
+                    let window = c::large_compute_pool(k)..c::large_compute_pool(k + 1);
+                    assert_eq!(window.end - window.start, 136 << 20);
+                    assert!(valid(window.clone(), &mut spans));
+                    profile.push(window);
+                } else {
+                    profile.extend(spans);
+                }
+            }
+            for owner in &profile[map.len()..] {
+                let mut bad = profile.clone();
+                bad.push(owner.start..owner.start + PAGE);
+                assert!(!valid(c::CLIENT_APERTURE, &mut bad));
+            }
+            assert!(valid(c::CLIENT_APERTURE, &mut profile));
+            profile.push(c::CT..c::CT + c::CT_SIZE);
+            assert!(!valid(c::CLIENT_APERTURE, &mut profile));
+        }
+    }
+
+    fn dynamic_lists(wide: bool) -> Span {
+        let range = c::dynamic(wide);
+        let stride = buffer::PAGE_LIST_SIZE as u64 + PAGE;
+        let count = (range.end - range.start) / stride;
+        assert_eq!(count, if wide { 1706 } else { 10922 });
+        let mut lists = Vec::new();
+        for i in 0..count {
+            let start = range.start + i * stride;
+            let end = start + buffer::PAGE_LIST_SIZE as u64;
+            lists.extend([start..end, end..end + PAGE]);
+        }
+        assert!(valid(range.clone(), &mut lists));
+        lists[0].end += PAGE;
+        assert!(!valid(range.clone(), &mut lists));
+        let factory = Factory {
+            wide_render_scs: wide,
+        };
+        let records = PbRecordPool::new().unwrap();
+        let (first, _) = records.take(&factory).unwrap();
+        assert_eq!(first.pages_gpu, range.start);
+        records.inner.lock().next_pages_slot = count - 1;
+        let (last, _) = records.take(&factory).unwrap();
+        assert_eq!(last.pages_gpu + stride, range.start + count * stride);
+        assert_eq!(records.take(&factory).err(), Some(ENOMEM));
+        range
+    }
+
+    fn render(map: &mut Vec<Span>, wide: bool) {
+        let factory = Factory {
+            wide_render_scs: wide,
+        };
+        let mut base = Objects::new();
+        let pools = PoolSet::new(&mut base, &factory).unwrap();
+        for k in z::BASE_PB_SLOTS..z::MAX_VM_PB_SLOTS {
+            Allocator::new(&mut base, &factory, k as u64, pools.heap(), Placement::Base).unwrap();
+        }
+        let mut ordinary = objects(&base);
+        assert_eq!(ordinary.len(), 1 + z::MAX_VM_PB_SLOTS * 4);
+        assert!(ordinary.contains(&(c::pb_heap(0)..c::pb_heap(1))));
+        for k in 0..z::MAX_VM_PB_SLOTS as u64 {
+            let pages = c::render_pb_pages(k);
+            ordinary.push(pages..pages + c::PB_PAGE_LIST_SIZE);
+        }
+        map.extend(ordinary);
+        let limit = rt::render_geometry(wide).max_seeds;
+        assert_eq!(limit, if wide { 130048 } else { 64512 });
+        let mut o = Objects::new();
+        let pair = pools.scs(&mut o, &factory, limit).unwrap();
+        assert_eq!(pair.seeds(), limit);
+        let spans = objects(&o);
+        assert_eq!(spans.len(), 8);
+        for i in 0..2 {
+            let pool = c::render_scs_pool(i, wide);
+            let free = pool + u64::from(limit) * rt::SEED_BYTES;
+            let end = free + rt::freelist_bytes(limit);
+            let records = c::scs_render_records(i);
+            assert!(spans.contains(&(pool..free)));
+            assert!(spans.contains(&(free..end)));
+            assert_eq!(end - pool, if wide { 512 << 20 } else { 256 << 20 });
+            for off in [c::RENDER_LIST_OFF, c::RENDER_DESCRIPTOR_OFF] {
+                assert!(spans.contains(&(records + off..records + off + PAGE)));
+            }
+        }
+        map.extend(spans);
+    }
+
+    #[test]
+    fn client_map() {
+        let [context, hole] = input::vm::reserved_ranges();
+        assert_eq!(hole, c::CLIENT_APERTURE);
+        assert_eq!(hole, 0x7000000000..0x7100000000);
+        assert_eq!(context, 0x1000000000..0x1000010000);
+        assert_eq!(PAGE, 1 << 14);
+        let top = 1u64 << input::IAS;
+        assert_eq!(top, 1 << 42);
+        assert_eq!(input::USER_RANGE, PAGE..top - 2 * PAGE);
+        let mut exclusions = [context, hole.clone()];
+        assert!(valid(input::USER_RANGE, &mut exclusions));
+        assert!(valid(c::COMPACT_WINDOW, &mut exclusions));
+        for range in exclusions {
+            let below = range.start - PAGE;
+            for request in [
+                range.start..range.start + PAGE,
+                range.end - PAGE..range.end,
+                below..below + (512 << 20),
+                below..range.end + PAGE,
+            ] {
+                assert_eq!(input::check_scs_kernel_range(true, &request), Err(EINVAL));
+                assert_eq!(input::check_scs_kernel_range(false, &request), Ok(()));
+            }
+            assert!(input::check_scs_kernel_range(true, &(range.start - PAGE..range.start)).is_ok());
+            assert!(input::check_scs_kernel_range(true, &(range.end..range.end + PAGE)).is_ok());
+        }
+        assert_eq!(input::UPPER, !(top - 1));
+        assert_eq!(input::HOST_SIZE, 1 << 36);
+        assert_eq!(input::HOST, 0xfffffc2000000000);
+        assert_eq!(va::SELF_CHECK, 0xfffffc2ff8000000);
+        assert_eq!(va::SELF_CHECK_LOWER, 0x70ff000000);
+        let host = input::HOST..input::HOST.checked_add(input::HOST_SIZE).unwrap();
+        assert_eq!(host.start, input::UPPER + 2 * input::HOST_SIZE);
+        assert_eq!(va::FW_ALLOC.start, host.start);
+        assert_eq!(va::FW_ALLOC.end, va::SELF_CHECK);
+        assert!(valid(
+            host,
+            &mut [
+                va::FW_ALLOC,
+                va::SELF_CHECK..va::SELF_CHECK + input::HIGH * PAGE
+            ]
+        ));
+        assert_eq!((input::HIGH, input::LOW), (5, 4));
+        assert_eq!(input::ALIASES, 0x70f1000000..va::SELF_CHECK_LOWER);
+        // Each of the 64 CDM and 96 TA/FS work images fits one page plus a guard.
+        use crate::g16::fw::work::{compute, fs, ta};
+        for size in [compute::WORK_SIZE, fs::WORK_SIZE, ta::WORK_SIZE] {
+            assert!(size > 0 && size as u64 <= PAGE);
+        }
+        let mut aliases = Vec::new();
+        for i in 0..z::COMPUTE_UNITS + 2 * z::RENDER_SLOTS {
+            let p = input::ALIASES.start + i as u64 * 2 * PAGE;
+            aliases.extend([p..p + PAGE, p + PAGE..p + 2 * PAGE]);
+        }
+        assert!(valid(input::ALIASES, &mut aliases));
+        assert_eq!(c::dynamic(true), 0x705b000000..0x7060000000);
+        assert_eq!(c::dynamic(false), 0x7040000000..0x7060000000);
+        for wide in [false, true] {
+            // G15C keeps the G15S UMA and parameter object sizes.
+            use input::initdata::{id, BOOTSTRAP_START as boot, G15S_26B123 as abi};
+            let mut map = vec![
+                boot..boot + abi.object_size[id::UMA] as u64,
+                boot + 0x8000..boot + 0x8000 + abi.object_size[id::PARAMETER] as u64,
+                input::ALIASES,
+                va::SELF_CHECK_LOWER..va::SELF_CHECK_LOWER + input::LOW * PAGE,
+                dynamic_lists(wide),
+            ];
+            for k in 0..(z::COMPUTE_UNITS + z::SCS_COMPUTE_UNITS) as u64 {
+                let work = c::WORK_PAGE + k * c::CWORK_STRIDE;
+                map.push(work..work + PAGE);
+            }
+            passes(&mut map);
+            render(&mut map, wide);
+            compute(&mut map, wide);
+            assert!(valid(hole.clone(), &mut map));
+            // Force a collision with every single recorded owner, including later extensions.
+            for i in 0..map.len() {
+                let mut bad = map.clone();
+                bad.push(map[i].start..map[i].start + PAGE);
+                assert!(!valid(hole.clone(), &mut bad), "owner {i}");
+            }
+            for bad in [
+                hole.start - PAGE..hole.start,
+                hole.end..hole.end + PAGE,
+                hole.start + 1..hole.start + PAGE,
+                hole.start..hole.start,
+                c::scs_render_pool(1)..c::scs_render_pool(1) + c::WIDE_RENDER_WINDOW,
+                c::scs_compute_pool(1)..c::scs_compute_pool(1) + c::WIDE_RENDER_WINDOW,
+            ] {
+                let mut broken = map.clone();
+                broken.push(bad);
+                assert!(!valid(hole.clone(), &mut broken));
+            }
+            println!("wide={wide}: {} owners, each collision rejected", map.len());
+        }
+    }
+
+    __SCS_POOLS__
+
+    // Only the base pools and the VM's one-time slot participate in ensure_scs.
+    struct Arena {
+        pools: PoolSet,
+        scs: SetOnce<ScsPools>,
+    }
+
+    impl Arena {
+        __ENSURE_SCS__
+    }
+
+    #[test]
+    fn queue_replacement() {
+        let factory = Factory { wide_render_scs: true };
+        let vm = mmu::Vm::new();
+        let mut base = factory.objects(&vm);
+        let arena = Arena {
+            pools: PoolSet::new(&mut base, &factory).unwrap(),
+            scs: SetOnce::new(),
+        };
+        let geometry = rt::render_geometry(factory.wide_render_scs);
+        let seeds = |pages: [u16; 2]| rt::ScsSeeds {
+            needed: rt_scs::required_seeds(&geometry, 40, &pages).unwrap(),
+            pool: rt_scs::pool_seeds(&geometry, 40, pages).unwrap(),
+        };
+        let first = seeds([989, 0]);
+        let both = seeds([989; 2]);
+        assert_eq!((first.needed, first.pool), (48640, 88576));
+        assert_eq!((both.needed, both.pool), (88576, 88576));
+        arena.ensure_scs(&factory, &vm, first).unwrap();
+        let installed = || &arena.scs.as_ref().unwrap().pools;
+        assert_eq!(installed().seeds(), 88576);
+        let owners = || [0, 1].map(|i| installed().unit(i).unwrap().uma_lease());
+        let original = owners();
+
+        // The single stage fits even though a fresh pool would reserve more.
+        let later = seeds([1509, 0]);
+        assert_eq!((later.needed, later.pool), (69120, 130048));
+        arena.ensure_scs(&factory, &vm, later).unwrap();
+        assert_eq!(installed().seeds(), 88576);
+        for (old, current) in original.iter().zip(owners()) {
+            assert!(crate::sync::Arc::ptr_eq(old, &current));
+        }
+
+        // Adding the other stage must reuse both owners, even after a refused growth.
+        arena.ensure_scs(&factory, &vm, both).unwrap();
+        assert_eq!(arena.ensure_scs(&factory, &vm, seeds([1509; 2])), Err(E2BIG));
+        assert_eq!(installed().seeds(), 88576);
+        arena.ensure_scs(&factory, &vm, both).unwrap();
+        for (old, current) in original.iter().zip(owners()) {
+            assert!(crate::sync::Arc::ptr_eq(old, &current));
+        }
+    }
+
+    #[test]
+    fn concurrent_render_pools() {
+        use crate::g16::object::FAIL_FW_ALLOC;
+
+        let factory = Factory {
+            wide_render_scs: true,
+        };
+        let mut base = Objects::new();
+        let pools = PoolSet::new_with_slots(&mut base, &factory, [5, 9]).unwrap();
+        let mut o = Objects::new();
+        for seeds in [0, 88575, 130049, 130560, u32::MAX] {
+            assert_eq!(pools.scs(&mut o, &factory, seeds).err(), Some(E2BIG));
+            assert!(o.objects.is_empty());
+        }
+        assert_eq!(pools.scs(&mut o, &Factory, 88576).err(), Some(E2BIG));
+        assert_eq!(Placement::Scs { seeds: 88576 }.check(), Err(E2BIG));
+        assert_eq!(Placement::Scs { seeds: 65024 }.check(), Err(E2BIG));
+
+        // Warm descriptor leases, then interrupt each private allocation of both owners.
+        let mut warm = Objects::new();
+        drop(pools.scs(&mut warm, &factory, 88576).unwrap());
+        drop(warm);
+        for n in 1..=8 {
+            let mut partial = Objects::new();
+            FAIL_FW_ALLOC.with(|f| f.set(n));
+            assert_eq!(pools.scs(&mut partial, &factory, 88576).err(), Some(ENOMEM));
+        }
+        let pair = pools.scs(&mut o, &factory, 88576).unwrap();
+        let a = pair.prepare(0, 1).unwrap();
+        let b = pair.prepare(1, 2).unwrap();
+        assert_ne!(a.uma_mgr, b.uma_mgr);
+        assert_ne!(a.submitted_fw, b.submitted_fw);
+        assert_eq!([a.parameter_id, b.parameter_id], [5, 9]);
+        let at = |gva| o.objects.iter().find(|x| x.gva == Some(gva)).unwrap();
+        for (i, start) in [0x70d0000000u64, 0x703b000000].into_iter().enumerate() {
+            let state = start + (346 << 20);
+            let list = c::scs_render_records(i as u64) + c::RENDER_LIST_OFF;
+            assert_eq!(at(start).size, 346 << 20);
+            assert_eq!(at(state).size, 4 << 20);
+            assert_eq!(at(list).size, PAGE as usize);
+            let lease = pair.unit(i).unwrap().uma_lease();
+            let d = &lease.descriptor;
+            assert_eq!(d.r64(0x14).unwrap(), state);
+            assert_eq!(d.r32(0x1c).unwrap(), 0x80000);
+            assert_eq!(d.r32(0x24).unwrap(), 88576);
+            assert_eq!(d.r32(0x2c).unwrap(), 88576);
+            assert_eq!(d.r64(0x30).unwrap(), list);
+            assert_eq!(d.r32(0x48).unwrap(), 1384);
+            for row in 0..173 {
+                let addr = start + ((row as u64) << 21);
+                assert_eq!(at(list).r64(row * 64).unwrap(), addr | (1 << 61));
+            }
+            assert_eq!(at(list).r64(173 * 64).unwrap(), 0);
+            assert_eq!(at(state).r64(0).unwrap(), start);
+            assert_eq!(at(state).r64(88575 * 8).unwrap(), state - 4096);
+            assert_eq!(at(state).r64(88576 * 8).unwrap(), 0);
+            // The independent table capacity check also refuses a short object.
+            let short = crate::g16::object::FwObject::view(at(list), 0, 173 * 64 - 1).unwrap();
+            assert_eq!(
+                crate::g16::slots::init_uma_rows(&short, start, 88576),
+                Err(EINVAL)
+            );
+        }
+        pair.publish_batch(0, a.uma_submitted, 1).unwrap();
+        pair.publish_batch(1, b.uma_submitted, 1).unwrap();
+        for i in 0..2 {
+            assert!(!pair.retired(i).unwrap());
+            assert_eq!(pair.prepare(i, 3).err(), Some(EBUSY));
+        }
+        pair.note_retired(1, b.uma_submitted, 1).unwrap();
+        assert!(pair.retired(1).unwrap());
+        assert!(!pair.retired(0).unwrap());
+        pair.note_retired(0, a.uma_submitted, 1).unwrap();
+        assert!(pair.retired(0).unwrap());
+    }
+}
+'''
+source = source.replace('__SCS_POOLS__', item(resources_source, 'pub(crate) struct ScsPools {'))
+source = source.replace('__ENSURE_SCS__', item(resources_source, 'fn ensure_scs('))
 (out/'check-resources.rs').write_text(source)
 log = ''
 for command in [
@@ -6600,7 +7195,7 @@ for command in [
     (out/'resource-host.log').write_text(log)
     if result.returncode:
         raise SystemExit(result.returncode)
-files = ['graph.rs', 'slots.rs', 'pools.rs', 'pools/lifetime.rs', 'pools/uma_shrink.rs', 'fw/buffer.rs', 'fw/graph.rs', 'fw/work.rs', 'hw.rs', 'resources.rs', 'budget.rs', 'mod.rs', 'poll.rs', 'vm.rs']
+files = ['object.rs', 'rt.rs', 'graph.rs', 'slots.rs', 'pools.rs', 'pools/lifetime.rs', 'pools/uma_shrink.rs', 'fw/buffer.rs', 'fw/graph.rs', 'fw/work.rs', 'hw.rs', 'resources.rs', 'budget.rs', 'mod.rs', 'poll.rs', 'vm.rs']
 test_count = int(next(line.split()[3] for line in log.splitlines() if line.startswith('test result: ok.')))
 (out/'resource-host.json').write_text(json.dumps({
     'result': 'pass', 'tests': test_count,
