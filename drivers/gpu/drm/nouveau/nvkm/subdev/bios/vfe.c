@@ -28,6 +28,15 @@
 #define NVBIOS_VFE_EQU_MINMAX	0x02
 #define NVBIOS_VFE_EQU_COMPARE	0x03
 
+/* Discard at least one bit, rounding to nearest with ties to even. */
+static u64
+nvbios_f32_round(u64 value, unsigned int shift)
+{
+	u64 half = BIT_ULL(shift - 1);
+
+	return (value + (half - 1) + ((value >> shift) & 1)) >> shift;
+}
+
 static u32
 nvbios_f32_from_s64(s64 v)
 {
@@ -41,7 +50,7 @@ nvbios_f32_from_s64(s64 v)
 
 	if (v < 0) {
 		sign = BIT(31);
-		mag = (u64)(-v);
+		mag = -(u64)v;
 	} else {
 		mag = (u64)v;
 	}
@@ -53,7 +62,7 @@ nvbios_f32_from_s64(s64 v)
 		mant = (u32)(mag << (23 - msb)) & 0x7fffffU;
 	} else {
 		int sh = msb - 23;
-		u64 r = (mag >> sh) + ((mag >> (sh - 1)) & 1ULL);
+		u64 r = nvbios_f32_round(mag, sh);
 
 		if (r >= BIT_ULL(24)) {
 			r >>= 1;
@@ -125,10 +134,10 @@ nvbios_f32_mul(u32 a, u32 b)
 	exp = ea + eb - 127;
 
 	if (prod & BIT_ULL(47)) {
-		prod = (prod + BIT_ULL(23)) >> 24;
+		prod = nvbios_f32_round(prod, 24);
 		exp++;
 	} else {
-		prod = (prod + BIT_ULL(22)) >> 23;
+		prod = nvbios_f32_round(prod, 23);
 	}
 
 	if (prod & BIT_ULL(24)) {
@@ -150,8 +159,8 @@ nvbios_f32_add(u32 a, u32 b)
 	u32 sa = a & BIT(31), sb = b & BIT(31);
 	int ea = (int)((a >> 23) & 0xff), eb = (int)((b >> 23) & 0xff);
 	u32 ma = a & 0x7fffffU, mb = b & 0x7fffffU;
-	u64 fa, fb, res;
-	int diff, er;
+	u64 res;
+	int diff, shift, er;
 
 	if (!ea)
 		return b;
@@ -175,27 +184,23 @@ nvbios_f32_add(u32 a, u32 b)
 	if (diff > 26)
 		return sa | ((u32)ea << 23) | (ma & 0x7fffffU);
 
-	fa = (u64)ma << 3;
-	fb = ((u64)mb << 3) >> diff;
-	er = ea;
+	/*
+	 * Align at the smaller exponent so subtraction keeps every bit
+	 * of the temperature correction. The larger significand needs at
+	 * most 24 + 26 bits. Normalize the exact result before rounding.
+	 */
+	res = (u64)ma << diff;
+	res = sa == sb ? res + mb : res - mb;
+	if (!res)
+		return 0;
 
-	if (sa == sb) {
-		res = fa + fb;
-		if (res & BIT_ULL(27)) {
-			res = (res + 1ULL) >> 1;
-			er++;
-		}
-	} else {
-		res = fa - fb;
-		if (!res)
-			return 0;
-		while (!(res & BIT_ULL(26)) && er > 0) {
-			res <<= 1;
-			er--;
-		}
-	}
+	shift = fls64(res) - 24;
+	er = eb + shift;
+	if (shift > 0)
+		res = nvbios_f32_round(res, shift);
+	else
+		res <<= -shift;
 
-	res = (res + 4ULL) >> 3;
 	if (res & BIT_ULL(24)) {
 		res >>= 1;
 		er++;
