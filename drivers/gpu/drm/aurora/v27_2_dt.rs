@@ -263,10 +263,16 @@ impl V27_2DtConfig {
         let mut aux_cs = [EMPTY_PSTATE; MAX_AUX_STATES];
         let mut aux_afr = [EMPTY_PSTATE; MAX_AUX_STATES];
         let (aux_cs_count, aux_afr_count) = if soc.has_csafr {
-            (
-                load_opp_table(dev, c"apple,cs-opp", &mut aux_cs)?,
-                load_opp_table(dev, c"apple,afr-opp", &mut aux_afr)?,
-            )
+            let cs_n = load_opp_table(dev, c"apple,cs-opp", &mut aux_cs)?;
+            let afr_n = load_opp_table(dev, c"apple,afr-opp", &mut aux_afr)?;
+            let csafr_min_sram_mv = read_u32_opt(dev, c"apple,csafr-min-sram-microvolt")
+                .map_or(min_sram_mv, |uv| uv / 1000);
+            for st in Iterator::chain(aux_cs[..cs_n].iter_mut(), aux_afr[..afr_n].iter_mut()) {
+                for rail in 0..st.volt_count.min(4) {
+                    st.sram_mv[rail] = st.volt_mv[rail].max(csafr_min_sram_mv);
+                }
+            }
+            (cs_n, afr_n)
         } else {
             (0, 0)
         };

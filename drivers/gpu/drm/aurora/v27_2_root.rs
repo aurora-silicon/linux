@@ -402,6 +402,34 @@ const F32_8_0: u32 = 0x4100_0000;
 const F32_8_2: u32 = 0x4103_3333;
 const F32_9_0: u32 = 0x4110_0000;
 
+const F32_9_838: u32 = 0x411d_6873;
+const F32_9_819: u32 = 0x411d_1aa0;
+const F32_9_826: u32 = 0x411d_374c;
+const F32_9_799: u32 = 0x411c_c8b4;
+const F32_13_0: u32 = 0x4150_0000;
+
+const COEF_A_T600X: &[&[u32]] = &[
+    &[F32_9_838],
+    &[F32_9_819],
+    &[F32_9_826],
+    &[F32_9_799],
+    &[F32_9_799],
+    &[F32_9_826],
+    &[F32_9_819],
+    &[F32_9_838],
+];
+
+const COEF_B_T600X: &[&[u32]] = &[
+    &[F32_13_0],
+    &[F32_13_0],
+    &[F32_13_0],
+    &[F32_13_0],
+    &[F32_13_0],
+    &[F32_13_0],
+    &[F32_13_0],
+    &[F32_13_0],
+];
+
 const COEF_T8112: &[&[u32]] = &[&[0, 0, 0, 0, F32_5_3, 0, F32_5_3, F32_5_3]];
 
 const COEF_A_T602X: &[&[u32]] = &[
@@ -481,8 +509,8 @@ pub(crate) static V27_2_SOC_PARAMS: [V27_2SocParams; 6] = [
         idle_off_standby_timer_default: 0,
         global_unk_54: 0xffff,
         sram_k: SoftF32::SRAM_K_1_02,
-        unk_coef_a: &[],
-        unk_coef_b: &[],
+        unk_coef_a: COEF_A_T600X,
+        unk_coef_b: COEF_B_T600X,
         global_tab: None,
         has_csafr: false,
         fast_sensor_mask: [0x8080, 0],
@@ -514,8 +542,8 @@ pub(crate) static V27_2_SOC_PARAMS: [V27_2SocParams; 6] = [
         idle_off_standby_timer_default: 0,
         global_unk_54: 0xffff,
         sram_k: SoftF32::SRAM_K_1_02,
-        unk_coef_a: &[],
-        unk_coef_b: &[],
+        unk_coef_a: COEF_A_T600X,
+        unk_coef_b: COEF_B_T600X,
         global_tab: None,
         has_csafr: false,
         fast_sensor_mask: [0x8080_8080, 0],

@@ -11733,16 +11733,12 @@ impl Firmware {
     /// deep sleep drains in-flight work, quiesces background workers, and registers the IRQ-off
     /// `apple-sleep` commit-stop callback.
     pub(crate) fn sleep_prepare(&self, deep: bool) -> Result {
-        if self.spec.is_tier3() {
-            if let Some(rt) = self.tier3.lock().clone() {
-                rt.sleep_prepare(deep, &self.crashed)?;
-            }
-            if !deep {
-                self.sleep_holds_pd.store(false, Ordering::Release);
-                return Ok(());
-            }
-        }
         if !deep {
+            if self.spec.is_tier3() {
+                if let Some(rt) = self.tier3.lock().clone() {
+                    rt.sleep_prepare(false, &self.crashed)?;
+                }
+            }
             self.sleep_holds_pd.store(false, Ordering::Release);
             return Ok(());
         }
@@ -11795,6 +11791,14 @@ impl Firmware {
         }
 
         self.cancel_sleep_workers();
+        if self.spec.is_tier3() {
+            if let Some(rt) = self.tier3.lock().clone() {
+                if let Err(e) = rt.sleep_prepare(true, &self.crashed) {
+                    self.sleeping.store(false, Ordering::Release);
+                    return Err(e);
+                }
+            }
+        }
         self.release_m5_gating_hold();
 
         let pri = self.rtk_pri.load(Ordering::Acquire) as *mut bindings::apple_rtkit;
@@ -12022,7 +12026,9 @@ impl Firmware {
                         } else if !self.spec.is_tier3() {
                             self.sksm_preboot_hw_setup();
                         }
-                        let _ = shim::sleep_power_auto_on(self.raw_dev, saved_ps);
+                        if !self.spec.is_tier3() {
+                            let _ = shim::sleep_power_auto_on(self.raw_dev, saved_ps);
+                        }
                         let _ = shim::sleep_pmp_request(self.raw_dev, true);
                         self.sleep_restart_firmware()
                     })

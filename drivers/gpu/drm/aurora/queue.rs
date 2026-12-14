@@ -8909,6 +8909,7 @@ impl Queue {
         let Some((prod_bytes, _)) = submission else {
             return Ok(Next::Done);
         };
+        let _gate = self.fw.enter_kick_gate()?;
         let wait_ms = self.wait_timeout_ms();
         for f in waits.iter() {
             shim::fence_wait(f.raw(), wait_ms)?;
