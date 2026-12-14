@@ -196,7 +196,7 @@ void dcp_external_ready(struct apple_dcp *dcp);
 void dcp_external_retry(struct apple_dcp *dcp, const char *why, int error,
 			unsigned int base_ms);
 void dcp_external_retry_work(struct work_struct *work);
-void dcp_dptx_sink_irq(struct apple_dcp *dcp);
+int dcp_dptx_sink_irq(struct apple_dcp *dcp);
 void dcp_tb_event_work(struct work_struct *work);
 void dcp_queue_typec_reconnect(struct apple_dcp *dcp, unsigned long delay);
 int dcp_dptx_recover_irq(struct apple_dcp *dcp);
@@ -270,6 +270,11 @@ void dcp_peer_release_26_6(struct apple_dcp *dcp);
 void dcp_peer_bound_26_6(struct apple_dcp *dcp);
 
 bool dcp_notch_mode_known(struct apple_dcp *dcp, const struct drm_display_mode *mode);
+
+struct seq_file;
+struct dcp_m4_ioreport_sample;
+void iomfb_ioreport_show(struct seq_file *m,
+			 const struct dcp_m4_ioreport_sample *sample);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 struct drm_device;

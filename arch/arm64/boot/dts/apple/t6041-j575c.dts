@@ -1092,12 +1092,12 @@
 	 * speed for both fans from userspace and returns them to firmware
 	 * control when the request is dropped.
 	 */
-	fan-F0Ac {
+	fan-f0ac {
 		apple,fan-mode = "F0md";
 		apple,fan-manual-control;
 	};
 
-	fan-F1Ac {
+	fan-f1ac {
 		apple,fan-mode = "F1md";
 		apple,fan-manual-control;
 	};
@@ -2049,6 +2049,14 @@
 		interrupts-extended = <&pinctrl 106 IRQ_TYPE_LEVEL_LOW>;
 		sound-name-prefix = "Jack";
 	};
+};
+
+&i2c5 {
+	status = "okay";
+};
+
+&ps_i2c5 {
+	status = "okay";
 };
 
 &aop {
