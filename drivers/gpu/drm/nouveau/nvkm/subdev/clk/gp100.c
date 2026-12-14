@@ -2323,9 +2323,11 @@ gp100_clk_enforce_guard(struct nvkm_clk *base)
 				 ? nvkm_volt_max_uv(device->volt, temp)
 				 : (cur_uv > 0 ? (u32)cur_uv : 0);
 		}
-		hw_cap_khz = clk->gpcpll_valid
-			     ? max(clk->sppll0_khz, clk->gpcpll.vco1.max_freq)
-			     : clk->sppll0_khz;
+		hw_cap_khz = (clk->pmu_nafll && nvkm_pmu_nafll_ready(device->pmu))
+			     ? clk->hw_max_khz
+			     : (clk->gpcpll_valid
+				? max(clk->sppll0_khz, clk->gpcpll.vco1.max_freq)
+				: clk->sppll0_khz);
 		if (!bios || cur_uv <= 0 ||
 		    (device->volt && nvkm_volt_can_set(device->volt) && !max_uv) ||
 		    (max_uv && (u32)cur_uv > max_uv) ||
