@@ -220,6 +220,19 @@ ASAHI_TESTS = {
                                  'drop-multi-image-bounds',
                                  'truncate-mhz-before-khz',
                                  'coarse-min-uv-search'), out()),
+    'nouveau-gp10x-pmu-nafll-tests.py': [(out(), PASS)]
+        + mutations('--mutate', ('drop-fw-version-gate',
+                                 'drop-vin-cal-check',
+                                 'drop-volt-bounds',
+                                 'drop-fll-gpc-master-req',
+                                 'drop-snap-ndiv-min',
+                                 'drop-snap-ndiv-max',
+                                 'drop-lut-verify',
+                                 'drop-halt-fail-closed',
+                                 'drop-slave-clk-info-req',
+                                 'drop-ss-bounds-check',
+                                 'drop-dirty-nafll-check',
+                                 'strand-on-pmu-restore-fail'), out()),
     'nouveau-gp10x-nafll-vbios-tests.py': [(out(), PASS)]
         + mutations('--mutate', ('no-range-check',
                                  'reject-lower', 'relax-mixed', 'stale-fr', 'ignore-scale',
@@ -794,6 +807,9 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('fields', 'range', 'timestamp', 'age', 'delivery',
                                    'quarantine', 'epoch', 'cutoff', 'whole-batch', 'legacy-format', 'read-drain'), out()),
     'g17-admission-deadline-tests.py': [([], PASS)],
+    'g17-render-burst-spread-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-hysteresis', 'drop-spread',
+                                   'ignore-overlap', 'ignore-compute-mediated'), []),
     'g17-admission-order-tests.py': [([], PASS)]
         + mutations('--mutation', ('no-held-free', 'no-held-sibling', 'no-held-refusal', 'no-held-pick',
                                    'no-held-spare', 'no-held-other', 'no-held-cancel', 'no-held-killed',
@@ -1165,6 +1181,12 @@ ASAHI_TESTS = {
     'g17-render-direct-recovery-tests.py': [([], PASS)]
         + mutations('--mutation', ('recovery-state-eio', 'drop-generation-check',
                                    'wrong-j813-pipe'), []),
+    'g17-reload-tests.py': [([], PASS)] + mutations(
+        '--mutation', ('skip-l2', 'double-map', 'allow-reusable', 'allow-ram',
+                       'require-l2', 'skip-unwind', 'skip-started', 'lower-live',
+                       'lower-retained', 'unsafe-copy', 'skip-withdraw',
+                       'busy-live', 'wrong-target', 'auto-target', 'partial-off', 'busy-off', 'auto-off',
+                       'skip-detached', 'restore-retained', 'early-id'), []),
     'g17-resource-tests.py': [([], PASS)],
     'g17-shared-pool-tests.py': [([], PASS)],
     'g17-submit-placement-tests.py': [([], PASS)]

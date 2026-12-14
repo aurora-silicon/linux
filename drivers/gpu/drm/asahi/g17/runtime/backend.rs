@@ -689,8 +689,18 @@ impl job::Backend for Backend {
         use crate::g17::command::Validated;
         let Some(policy) = self.shared.render_policy else { return Ok(()) };
         let priority = self.context.policy().priority();
+        // Refuse unrepresentable scratch before reserving pools or queueing work.
+        let gen1 = self.shared.m5_board.is_some_and(|board| board.g17p_regs());
         match command {
             Validated::Render { pass, resources, plan, .. } => {
+                if gen1 {
+                    if let Some(stages) = resources.as_deref().and_then(|p| p.stage_scs_ref()) {
+                        for stage in stages {
+                            stage.scratch.gen1(stage.auxiliary_allocation)?;
+                            stage.intersection.register_words(true)?;
+                        }
+                    }
+                }
                 *plan = Some(
                     if self.shared.m5_board.is_some_and(|board| board.default_render_resources()) {
                         policy.plan_with_pass_floor(resources.as_deref(), pass, priority)?
@@ -710,7 +720,15 @@ impl job::Backend for Backend {
                     *pair_window = window;
                 }
             }
-            Validated::Compute { resources, plan, m5_scratch, cdm_auxiliary_allocation, .. } => {
+            Validated::Compute {
+                resources, plan, m5_scratch, cdm_auxiliary_allocation, intersections, ..
+            } => {
+                if gen1 {
+                    m5_scratch.gen1(*cdm_auxiliary_allocation)?;
+                    if let Some(tables) = intersections {
+                        tables.m5.register_words(true)?;
+                    }
+                }
                 if let Some(programs) = resources {
                     *plan = Some(policy.plan_compute_scs(programs, priority, m5_scratch.layout(),
                         *cdm_auxiliary_allocation)?);
