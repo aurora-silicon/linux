@@ -2128,6 +2128,10 @@ static const struct of_device_id apple_dpxbar_ids[] = {
 		.data = &apple_dpxbar_hw_t6030,
 	},
 	{
+		.compatible = "apple,t6031-display-crossbar",
+		.data = &apple_dpxbar_hw_t8122,
+	},
+	{
 		.compatible = "apple,t8140-display-crossbar",
 		.data = &apple_dpxbar_hw_t8140,
 	},

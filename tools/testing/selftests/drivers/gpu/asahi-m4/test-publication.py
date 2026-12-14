@@ -1084,6 +1084,7 @@ impl QueueBehindSlots{
         self.compute_available && (pipe == 0 || n > hw::sizes::PIPE1_COMPUTE_START)
     }
     fn pass_available(&self,_n:usize)->bool{self.pass_available}
+    fn abandoned_compute_pipes(&self)->u32{0}
 }
 mod resources { pub const BASE_COMPUTE_UNITS: usize = 2; }
 struct QueueBehindPools{exhausted:bool,can_pipeline:bool,block_pipeline_vm:Option<u32>}

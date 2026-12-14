@@ -8,6 +8,16 @@
    "also": [
     "26B131"
    ],
+   "text_size": "0x11c000",
+   "data_size": "0x128000",
+   "text_crc": "0x3a8e1457"
+  },
+  {
+   "soc": "t6001",
+   "build": "26B123",
+   "also": [
+    "26B131"
+   ],
    "text_size": "0x13c000",
    "data_size": "0x134000",
    "text_crc": "0x24812842"

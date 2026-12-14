@@ -297,10 +297,12 @@ static void relink_test_settle(struct kunit *test, struct relink_test *t)
 {
 	int i;
 
-	for (i = 0; i < 8; i++) {
+	for (i = 0; i < 16; i++) {
+		bool hotplug_ran;
+
 		flush_delayed_work(&t->dcp.announce_wq);
-		flush_work(&t->con.hotplug_wq);
-		if (!work_pending(&t->con.hotplug_wq) &&
+		hotplug_ran = flush_work(&t->con.hotplug_wq);
+		if (!hotplug_ran && !work_busy(&t->con.hotplug_wq) &&
 		    (t->dcp.announce.holding || !delayed_work_pending(&t->dcp.announce_wq)))
 			return;
 	}
@@ -407,6 +409,8 @@ static struct relink_test *relink_test_init(struct kunit *test)
 	mutex_init(&dcp->dcpavserv.lock);
 	dcp_modes_init(dcp);
 	spin_lock_init(&dcp->metadata.lock);
+	spin_lock_init(&dcp->hdr.lock);
+	spin_lock_init(&dcp->backlight.lock);
 	spin_lock_init(&dcp->mode_state.lock);
 	INIT_DELAYED_WORK(&dcp->announce_wq, dcp_announce_work);
 	INIT_DELAYED_WORK(&dcp->hotplug_retrain_retry_wq, relink_test_noop);
@@ -635,6 +639,7 @@ static void relink_active_hdmi_fail_test(struct kunit *test)
 	t->trains = false;
 	dcp_mode_invalidate(&t->dcp.mode_state);
 	relink_test_hotplug(t);
+	relink_test_settle(test, t);
 
 	KUNIT_EXPECT_EQ(test, t->con.base.state->link_status, DRM_LINK_STATUS_BAD);
 	KUNIT_EXPECT_TRUE(test, t->dcp.hotplug_retrain_stopped);

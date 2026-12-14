@@ -865,6 +865,34 @@ static void apple_sleep_test_t8103_gates(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_sleep_gate_failed(s, true));
 }
 
+/*
+ * T8103 supports 13.5.0 DCP S2R (gated on apple,display-power) and legacy GPU
+ * commit-stop S2R, while older (< 13.5) T8103 stubs and T8112 13.5 remain
+ * demoted to s2idle.
+ */
+static void apple_sleep_test_t8103_legacy_fw_policy(struct kunit *test)
+{
+	static const u32 fw_13_5_0[3] = { 13, 5, 0 };
+	static const u32 fw_13_5_1[3] = { 13, 5, 1 };
+	static const u32 fw_13_3_0[3] = { 13, 3, 0 };
+	static const u32 fw_12_3_0[3] = { 12, 3, 0 };
+
+	KUNIT_EXPECT_TRUE(test, t8103_sleep_soc.display_power_dt);
+	KUNIT_EXPECT_TRUE(test, t8103_sleep_soc.display_legacy_no_wake);
+	KUNIT_EXPECT_TRUE(test, t8103_sleep_soc.display_13_5_wake);
+
+	KUNIT_EXPECT_TRUE(test, t8112_sleep_soc.display_legacy_no_wake);
+	KUNIT_EXPECT_FALSE(test, t8112_sleep_soc.display_13_5_wake);
+
+	KUNIT_EXPECT_FALSE(test, t6000_sleep_soc.display_legacy_no_wake);
+	KUNIT_EXPECT_FALSE(test, t6000_sleep_soc.display_13_5_wake);
+
+	KUNIT_EXPECT_TRUE(test, sleep_dcp_is_13_5(NULL, fw_13_5_0));
+	KUNIT_EXPECT_FALSE(test, sleep_dcp_is_13_5(NULL, fw_13_5_1));
+	KUNIT_EXPECT_FALSE(test, sleep_dcp_is_13_5(NULL, fw_13_3_0));
+	KUNIT_EXPECT_FALSE(test, sleep_dcp_is_13_5(NULL, fw_12_3_0));
+}
+
 struct apple_sleep_test_coproc_state {
 	struct apple_sleep *saved_sleep;
 	struct apple_sleep_coproc saved_coprocs[SLEEP_COPROCS];
@@ -1004,7 +1032,7 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
 		0x110, 0x120, 0x138, 0x538, 0x540, 0x548, 0xc00,
 	};
 	static const u32 t8132_active_ps[] = {
-		0x290, 0x2a0, 0x2e8, 0x380, 0x390,
+		0x288, 0x290, 0x298, 0x2a0, 0x2a8, 0x2e8, 0x380, 0x390,
 	};
 	static const u32 wake_aon[] = {
 		0x90, 0xb0, 0xc0,
@@ -1513,6 +1541,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),
 	KUNIT_CASE(apple_sleep_test_slp_ddr_voters),
 	KUNIT_CASE(apple_sleep_test_t8103_gates),
+	KUNIT_CASE(apple_sleep_test_t8103_legacy_fw_policy),
 	KUNIT_CASE(apple_sleep_test_coproc_lowers),
 	KUNIT_CASE(apple_sleep_test_coproc_quiesced),
 	KUNIT_CASE(apple_sleep_test_s2idle_safety),
