@@ -8559,9 +8559,9 @@ mod tests {
             let mut cmd = ring::DecodedCmd::zeroed();
             cmd.attachments.ranges[0] = (start, start + 0x1000);
             cmd.attachments.count = 1;
-            ok!(Footprint::of(&cmd))
+            Footprint::of(&cmd)
         };
-        let a = fp(0x10_0000);
+        let a = ok!(fp(0x10_0000));
 
         /* 1-pair M5 Pro: 64-entry window for pair 0; pair 1 retired is u64::MAX. */
         let mut live1: [Option<LiveRender>; 64] = [None; 64];

@@ -290,7 +290,7 @@ impl FwWaits {
     }
 
     /// Number of live firmware waits currently held.
-    #[cfg(CONFIG_KUNIT)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn live_count(&self) -> usize {
         self.live_foreign_count(None)
     }
@@ -396,7 +396,7 @@ pub(crate) fn publication_waits(f: &Fence, vm: u32, out: &mut KVec<Fence>) -> Re
 /// command, `carries`), the inputs staying until the kick has published; an input firmware
 /// cannot take, or whose kick a recovery since (`rgen`) may have killed, or a kick with no
 /// command left to carry it, becomes a host wait among `waits`.
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn settle_inputs(
     inputs: &mut KVec<Fence>,
     waits: &mut KVec<Fence>,
@@ -1459,6 +1459,22 @@ const SKSM_PB_CLUSTER_AFFINITY_OFF: usize = 0x10;
 const SKSM_GRAPH_CURSORS_OFF: usize = 0x8000;
 const SKSM_GRAPH_ITEMS_OFF: usize = 0x4000;
 const SKSM_SUPPORT_STAMP_OFF: usize = 0x300;
+
+/// M5 firmware owns two usage records per descriptor until both stages retire.
+/// Reserve the upper half of the graph's uncached, firmware-only TA support
+/// page. The GPU status pages live in the separately mapped render state.
+const M5_USAGE_BYTES: usize = 64;
+const M5_USAGE_BASE: usize = PAGE_SIZE / 2;
+const _: () = {
+    assert!(SKSM_SUPPORT_STAMP_OFF + 64 <= M5_USAGE_BASE);
+    assert!(M5_USAGE_BASE + SKSM_RENDER_SLOTS_MAX * 2 * M5_USAGE_BYTES <= PAGE_SIZE);
+};
+
+fn m5_render_usage(support: u64, slot: usize) -> (usize, [u64; 2]) {
+    let offset = M5_USAGE_BASE + slot * 2 * M5_USAGE_BYTES;
+    let ta = support + offset as u64;
+    (offset, [ta, ta + M5_USAGE_BYTES as u64])
+}
 
 /// End of the M5 render graphs' control rings in the canonical range (`SksmRenderLayout`).
 const M5_RENDER_CTRL_END: u64 = 0x81_0000_0000 + 32 * 0x0800_0000;
@@ -11731,7 +11747,21 @@ impl Queue {
                             sksm_state_pages(is_m5, self.num_clusters);
                         let deflake_va = sr.state_gva + state_off as u64;
                         let ta_status_va = deflake_va + ta_page as u64;
-                        let ta_usage_fw_va = state_obj.gpu_va + (state_off + ta_page) as u64;
+                        let [ta_usage_fw_va, fs_usage_fw_va] = if is_m5 {
+                            let (off, usage) = m5_render_usage(sr.ta_support.gpu_va, rslot);
+                            // SAFETY: rslot owns this pair within the support page until
+                            // retirement. The ring publish orders these WC stores.
+                            unsafe {
+                                core::ptr::write_bytes(
+                                    sr.ta_support.cpu.add(off),
+                                    0,
+                                    2 * M5_USAGE_BYTES,
+                                );
+                            }
+                            usage
+                        } else {
+                            [0; 2]
+                        };
                         let fs_status_va = deflake_va + fs_page as u64;
                         let fs_status_fw_va = state_obj.gpu_va + (state_off + fs_page) as u64;
                         let aux_fb_va = deflake_va + aux_page as u64;
@@ -11917,7 +11947,7 @@ impl Queue {
                             ta_usage_fw_va,
                             fs_status_va,
                             fs_status_fw_va,
-                            fs_usage_fw_va: fs_status_fw_va,
+                            fs_usage_fw_va,
                             aux_fb_va,
                             timestamp_va: ts_va,
                             sgx_2104,
@@ -14634,6 +14664,26 @@ impl PinnedDrop for Queue {
 #[kernel::macros::kunit_tests(aurora_kick_outputs)]
 mod kick_output_tests {
     use super::*;
+
+    #[test]
+    fn m5_usage_records_are_private() {
+        let support = 0x1_0000;
+        let state = support + PAGE_SIZE as u64;
+        let mut end = support + SKSM_SUPPORT_STAMP_OFF as u64 + 64;
+        for slot in 0..SKSM_RENDER_SLOTS_MAX {
+            let (off, [ta, fs]) = m5_render_usage(support, slot);
+            assert_eq!(ta, support + off as u64);
+            assert!(ta >= end);
+            assert_eq!(fs, ta + 64);
+            end = fs + 64;
+            assert!(end <= state);
+            for clusters in [2, 4, 8] {
+                let (t, f, _) = sksm_state_pages(true, clusters);
+                let base = state + (slot * SKSM_STATE_SLOT_STRIDE) as u64;
+                assert!(end <= base + t as u64 && end <= base + f as u64);
+            }
+        }
+    }
 
     fn retry_timeline() -> Result<bool> {
         let timeline = SyncObj::new_kunit()?;
