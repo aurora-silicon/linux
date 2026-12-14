@@ -6,9 +6,11 @@
  * Copyright (C) Aurora Silicon Contributors
  */
 
+#include <linux/arch_topology.h>
 #include <linux/atomic.h>
 #include <linux/completion.h>
 #include <linux/cpufreq.h>
+#include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-fence.h>
@@ -37,6 +39,7 @@
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/topology.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/soc/apple/clpc.h>
@@ -137,6 +140,8 @@ struct dma_fence *aurora_shim_out_published(struct dma_fence *fence, u32 vm);
 void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx);
 void aurora_shim_backlog_kick(void *backlog);
 int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online);
+bool aurora_shim_max_cap_selftest(const unsigned long *caps, unsigned int nr,
+				  u64 *mask_out);
 bool aurora_shim_backlog_arm(void *backlog, u32 slot, struct dma_fence *fence);
 void aurora_shim_backlog_stop(void *backlog);
 void aurora_shim_backlog_free(void *backlog);
@@ -915,13 +920,97 @@ void *aurora_shim_work_alloc(void (*fn)(void *), void *ctx)
 	return item;
 }
 
+/*
+ * Pure helper shared by the KUnit test: sets *@mask_out to the bitmask of indices
+ * holding the highest capacity in @caps[0..@nr) and returns true iff that is a
+ * strict, non-empty subset of all @nr CPUs.
+ */
+static bool aurora_select_max_cap_mask(const unsigned long *caps,
+				       unsigned int nr, u64 *mask_out)
+{
+	unsigned long max_cap = 0;
+	unsigned int i, count = 0;
+	u64 mask = 0;
+
+	if (!caps || !nr || nr > 64) {
+		if (mask_out)
+			*mask_out = 0;
+		return false;
+	}
+	for (i = 0; i < nr; i++)
+		max_cap = max(max_cap, caps[i]);
+	for (i = 0; i < nr; i++) {
+		if (caps[i] == max_cap) {
+			mask |= BIT_ULL(i);
+			count++;
+		}
+	}
+	if (mask_out)
+		*mask_out = mask;
+	return count > 0 && count < nr;
+}
+
+/*
+ * Sets @mask to the possible CPUs of the highest capacity. Returns whether that
+ * is a strict, non-empty subset of the possible CPUs: false where every CPU has
+ * the same capacity or nothing describes CPU capacities.
+ */
+static bool aurora_max_capacity_cpus(struct cpumask *mask)
+{
+	unsigned long max_cap = 0;
+	unsigned int cpu;
+
+	for_each_possible_cpu(cpu)
+		max_cap = max(max_cap, arch_scale_cpu_capacity(cpu));
+	cpumask_clear(mask);
+	for_each_possible_cpu(cpu) {
+		if (arch_scale_cpu_capacity(cpu) == max_cap)
+			cpumask_set_cpu(cpu, mask);
+	}
+	return !cpumask_empty(mask) && !cpumask_equal(mask, cpu_possible_mask);
+}
+
+/*
+ * Pick an online CPU of the highest capacity for event/completion work so a
+ * submission or IRQ passing through an efficiency core does not pin GPU work
+ * onto E-cores. Returns @cur when @cur is already at maximum capacity (including
+ * uniform topologies) or -1 if no max-capacity CPU is online.
+ */
+static int aurora_pick_max_cap_online_cpu(int cur)
+{
+	unsigned long max_cap = 0;
+	int cpu, best = -1;
+
+	for_each_possible_cpu(cpu)
+		max_cap = max(max_cap, arch_scale_cpu_capacity(cpu));
+	if (cur >= 0 && arch_scale_cpu_capacity(cur) == max_cap)
+		return cur;
+	for_each_online_cpu(cpu) {
+		if (arch_scale_cpu_capacity(cpu) == max_cap) {
+			best = cpu;
+			if (cpu >= cur)
+				break;
+		}
+	}
+	return best;
+}
+
 bool aurora_shim_work_queue(void *work_ctx)
 {
 	struct aurora_work_ctx *item = work_ctx;
+	int cur, target;
+	bool queued;
 
 	if (!item)
 		return false;
-	return schedule_work(&item->work);
+	cur = get_cpu();
+	target = aurora_pick_max_cap_online_cpu(cur);
+	if (target >= 0 && target != cur)
+		queued = schedule_work_on(target, &item->work);
+	else
+		queued = schedule_work(&item->work);
+	put_cpu();
+	return queued;
 }
 
 void aurora_shim_work_disable(void *work_ctx)
@@ -1565,6 +1654,7 @@ static void aurora_backlog_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
 void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx)
 {
 	struct aurora_backlog *b = kzalloc(sizeof(*b), GFP_KERNEL);
+	cpumask_var_t max_cpus;
 
 	if (!b)
 		return NULL;
@@ -1580,6 +1670,12 @@ void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx)
 		return NULL;
 	}
 	sched_set_fifo_low(b->worker->task);
+	if (zalloc_cpumask_var(&max_cpus, GFP_KERNEL)) {
+		if (aurora_max_capacity_cpus(max_cpus) &&
+		    cpumask_intersects(max_cpus, cpu_online_mask))
+			set_cpus_allowed_ptr(b->worker->task, max_cpus);
+		free_cpumask_var(max_cpus);
+	}
 	return b;
 }
 
@@ -1860,11 +1956,18 @@ static void aurora_backlog_probe_fn(void *ctx)
 int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online)
 {
 	struct aurora_backlog_probe p = { .cpus = 0, .policy = -1, .prio = -1 };
+	cpumask_var_t max_cpus;
 	void *b;
 	int ret = 0;
 
 	init_completion(&p.done);
 	*online = num_online_cpus();
+	if (zalloc_cpumask_var(&max_cpus, GFP_KERNEL)) {
+		if (aurora_max_capacity_cpus(max_cpus) &&
+		    cpumask_intersects(max_cpus, cpu_online_mask))
+			*online = cpumask_weight_and(max_cpus, cpu_online_mask);
+		free_cpumask_var(max_cpus);
+	}
 	b = aurora_shim_backlog_alloc(aurora_backlog_probe_fn, &p);
 	if (!b)
 		return -ENOMEM;
@@ -1877,6 +1980,12 @@ int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online)
 	*policy = p.policy;
 	*prio = p.prio;
 	return ret;
+}
+
+bool aurora_shim_max_cap_selftest(const unsigned long *caps, unsigned int nr,
+				  u64 *mask_out)
+{
+	return aurora_select_max_cap_mask(caps, nr, mask_out);
 }
 
 /*

@@ -6490,6 +6490,36 @@ mod tests {
         assert_eq!(prio, 1);
     }
 
+    /// Heterogeneous CPU capacity selection keeps backlog/event work on the highest-capacity
+    /// cores and leaves uniform or single-CPU topologies unrestricted.
+    #[test]
+    fn test_max_capacity_cpu_selection() {
+        /* M4 Pro: P-cores (0, 5..=13) at 1024, E-cores (1..=4) at 384. */
+        let m4pro: [core::ffi::c_ulong; 14] = [
+            1024, 384, 384, 384, 384, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024,
+        ];
+        let (restricted, mask) = shim::max_cap_selftest(&m4pro);
+        assert!(restricted);
+        assert_eq!(mask, (1u64 << 0) | (0x1ffu64 << 5));
+
+        /* T6050 M5 Pro mixed big-core capacities (0x31a and 0x400): only 0x400 selected. */
+        let t6050: [core::ffi::c_ulong; 6] = [0x31a, 0x31a, 0x400, 0x400, 0x31a, 0x400];
+        let (restricted, mask) = shim::max_cap_selftest(&t6050);
+        assert!(restricted);
+        assert_eq!(mask, (1u64 << 2) | (1u64 << 3) | (1u64 << 5));
+
+        /* Uniform capacity: not a strict subset, so nothing is restricted. */
+        let uniform: [core::ffi::c_ulong; 4] = [1024, 1024, 1024, 1024];
+        let (restricted, mask) = shim::max_cap_selftest(&uniform);
+        assert!(!restricted);
+        assert_eq!(mask, 0xf);
+
+        /* Single CPU or empty: never restricted. */
+        let single: [core::ffi::c_ulong; 1] = [1024];
+        assert_eq!(shim::max_cap_selftest(&single), (false, 1));
+        assert_eq!(shim::max_cap_selftest(&[]), (false, 0));
+    }
+
     /// GPU memory is admitted with stock's limits for user VMs without idle reclaim (memacct.rs
     /// `Ledger::admit`): a user object, a GEM object or a userptr, stays within half of RAM per
     /// client and 67% per device, counting user objects only, and a refusal takes nothing. Kernel
