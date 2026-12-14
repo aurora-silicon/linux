@@ -111,7 +111,7 @@ capacities += '\n' + re.search(r'pub\(crate\) const WIDE_RENDER_WINDOW: u64 = .*
 g17 = (ROOT / 'drivers/gpu/drm/asahi/g17/command.rs').read_text()
 # The stage-prefix offset and the render payload reader precede the parser.
 g17_parser = g17[g17.index('/// Where a render command\'s stage-prefix fields start'):g17.index('#[derive(Clone, Copy, PartialEq, Eq)]')]
-g17_constants = '\n'.join(re.findall(r'const (?:RENDER_BASE_SIZE|COMPUTE_BASE_SIZE|ATTACHMENT_KINDS): usize = .*?;|const (?:RENDER_TIMESTAMP_COPIES|COMPUTE_TIMESTAMP_COPIES): Range<usize> = .*?;', g17, re.S))
+g17_constants = '\n'.join(re.findall(r'const (?:RENDER_BASE_SIZE|COMPUTE_BASE_SIZE|ATTACHMENT_KINDS): usize = .*?;', g17, re.S))
 reader = (ROOT / 'drivers/gpu/drm/asahi/util.rs').read_text()
 reader = reader[reader.index('pub(crate) unsafe trait AnyBitPattern:'):]
 harness = r'''
@@ -347,15 +347,21 @@ fn g17_extensions_keep_canonical_offsets() {
     assert_eq!(u64::from_le_bytes(intersection.0[8..16].try_into().unwrap()),0x4000);
     drop(parser);
     for index in 0..8 {
-        for offset_only in [false,true] {
-            let ts=uapi::drm_asahi_timestamp {handle:u32::from(!offset_only),offset:u32::from(offset_only)};
-            let mut r=render(); r.ts_frag_end_copies[index]=ts;
-            let wire=entry(CMD_RENDER,&data(&r),[NONE;2]);
-            assert!(g17::Parser::new(&wire,&mut attachments).next().is_err());
-            let mut c=compute(); c.ts_end_copies[index]=ts;
-            let wire=entry(CMD_COMPUTE,&data(&c),[NONE;2]);
-            assert!(g17::Parser::new(&wire,&mut attachments).next().is_err());
-        }
+        let ts=uapi::drm_asahi_timestamp {handle:index as u32 + 1,offset:index as u32 * 8};
+        let mut r=render(); r.ts_frag_end_copies[index]=ts;
+        let wire=entry(CMD_RENDER,&data(&r),[NONE;2]);
+        let mut parser=g17::Parser::new(&wire,&mut attachments);
+        let parsed=parser.next().unwrap().unwrap();
+        let g17::Payload::Render(cmd,..)=parsed.payload else { panic!("wrong engine") };
+        assert_eq!((cmd.ts_frag_end_copies[index].handle,cmd.ts_frag_end_copies[index].offset),(ts.handle,ts.offset));
+        drop(parser);
+        let mut c=compute(); c.ts_end_copies[index]=ts;
+        let wire=entry(CMD_COMPUTE,&data(&c),[NONE;2]);
+        let mut parser=g17::Parser::new(&wire,&mut attachments);
+        let parsed=parser.next().unwrap().unwrap();
+        let g17::Payload::Compute(cmd,..)=parsed.payload else { panic!("wrong engine") };
+        assert_eq!((cmd.ts_end_copies[index].handle,cmd.ts_end_copies[index].offset),(ts.handle,ts.offset));
+        drop(parser);
     }
 }
 #[test]

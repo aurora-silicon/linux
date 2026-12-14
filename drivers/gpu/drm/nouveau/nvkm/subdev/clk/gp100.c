@@ -2871,11 +2871,9 @@ static void
 gp100_clk_stop_polling(struct nvkm_clk *base)
 {
 	struct gp100_clk *clk = gp100_clk(base);
-	struct nvkm_device *device = base->subdev.device;
 
 	gp100_devfreq_fini(base, &clk->devfreq);
 	WRITE_ONCE(clk->guard_active, false);
-	WRITE_ONCE(clk->force_boot_mclk_pending, false);
 	cancel_delayed_work_sync(&clk->guard_work);
 }
 
@@ -2883,8 +2881,10 @@ static void
 gp100_clk_fini(struct nvkm_clk *base)
 {
 	struct gp100_clk *clk = gp100_clk(base);
+	struct nvkm_device *device = base->subdev.device;
 
 	gp100_clk_stop_polling(base);
+	WRITE_ONCE(clk->force_boot_mclk_pending, false);
 	mutex_lock(&clk->lock);
 	clk->boost_accum_ms = 0;
 	clk->pwr_sustained_capped = false;
