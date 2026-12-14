@@ -9,13 +9,16 @@
 #include <core/option.h>
 #include <subdev/bar.h>
 #include <subdev/bios/bit.h>
+#include <subdev/fb.h>
 #include <subdev/gpio.h>
+#include <subdev/therm.h>
 #include <nvfw/pmu.h>
 
 #define GP102_FAN_COOLER_SET	0x10650
 #define GP102_FAN_POLICY_SET	0x11060
 #define GP102_FAN_COOLER_GET	0x12280
 #define GP102_FAN_PERIOD_MS	200
+#define GP102_FAN_SPIN_GRACE_MS	4000
 
 static const u8 *
 gp102_fan_table(struct nvkm_bios *bios, u32 ptr, u8 header, u8 stride)
@@ -74,6 +77,7 @@ gp102_fan_config(struct nvkm_device *device, struct gp102_fan *fan, u8 *policy)
 		return -EOPNOTSUPP;
 	rise = DIV_ROUND_UP((pivot - stop) * spin_rpm, rpm);
 	WRITE_ONCE(fan->base.spin_temp, DIV_ROUND_UP(stop + rise, 32));
+	WRITE_ONCE(fan->base.pivot_temp, DIV_ROUND_UP(pivot, 32));
 	fan->stop_duty = p[0x11];
 	fan->pivot_duty = p[0x12];
 	return 0;
@@ -87,6 +91,7 @@ static int
 gp102_fan_rpc(struct gp102_fan *fan, u32 offset, u8 *group, u16 stride, bool query)
 {
 	struct nvkm_pmu *pmu = fan->pmu;
+	struct nvkm_ram *ram = pmu->subdev.device->fb ? pmu->subdev.device->fb->ram : NULL;
 	struct {
 		struct nv_pmu_rpc_hdr hdr;
 		u8 id, command, pad[2];
@@ -104,10 +109,12 @@ gp102_fan_rpc(struct gp102_fan *fan, u32 offset, u8 *group, u16 stride, bool que
 	if (nvkm_rd32(pmu->subdev.device, 0x000000) == ~0U)
 		return -ENODEV;
 	if (group) {
+		nvkm_ram_fb_pause_lock(ram);
 		nvkm_kmap(fan->mem);
 		nvkm_wobj(fan->mem, offset, group, 16 + stride);
 		nvkm_done(fan->mem);
 		nvkm_bar_flush(pmu->subdev.device->bar);
+		nvkm_ram_fb_pause_unlock(ram);
 	}
 
 	ret = nvkm_pmu_rpc(pmu, NV_PMU_UNIT_FAN, &rpc, 20 + stride);
@@ -120,11 +127,15 @@ gp102_fan_rpc(struct gp102_fan *fan, u32 offset, u8 *group, u16 stride, bool que
 		return -EIO;
 	}
 	if (query) {
-		if (nvkm_rd32(pmu->subdev.device, 0x000000) == ~0U)
+		nvkm_ram_fb_pause_lock(ram);
+		if (nvkm_rd32(pmu->subdev.device, 0x000000) == ~0U) {
+			nvkm_ram_fb_pause_unlock(ram);
 			return -ENODEV;
+		}
 		nvkm_kmap(fan->mem);
 		nvkm_robj(fan->mem, offset + 16, group + 16, stride);
 		nvkm_done(fan->mem);
+		nvkm_ram_fb_pause_unlock(ram);
 	}
 	return 0;
 }
@@ -200,12 +211,19 @@ gp102_fan_sample(struct gp102_fan *fan)
 {
 	u8 group[64] __aligned(4) = {};
 	const u8 *slot = group + 16;
+	unsigned long requested;
+	struct nvkm_therm *therm = fan->pmu->subdev.device->therm;
 	u64 timestamp;
 	u32 rpm, pwm;
 	u8 duty;
-	int ret;
+	int temp, ret;
 
 	gp102_fan_group(group, 0x16);
+	/*
+	 * The PMU timestamp orders samples. Use host time at the start of
+	 * the query so a delayed reply cannot extend the life of old data.
+	 */
+	requested = jiffies;
 	ret = gp102_fan_rpc(fan, GP102_FAN_COOLER_GET, group, 48, true);
 	if (ret)
 		return ret;
@@ -217,7 +235,17 @@ gp102_fan_sample(struct gp102_fan *fan)
 	    rpm > 10000 || pwm > BIT(16))
 		return -EIO;
 	if (timestamp == fan->timestamp)
-		return 0;
+		return nvkm_pmu_fan_stale(&fan->base) ? -ETIMEDOUT : 0;
+
+	/*
+	 * The query can queue behind other PMU traffic. Discard an expired
+	 * reply but remember its timestamp so it cannot be replayed as new.
+	 * The previous sample is already stale, blocking hwmon and boost.
+	 * Keep polling for a fresh sample unless this was the initial GET.
+	 */
+	fan->timestamp = timestamp;
+	if (time_after(jiffies, requested + HZ))
+		return fan->base.running ? 0 : -ETIMEDOUT;
 
 	/*
 	 * SET acknowledges the object update before the periodic controller
@@ -237,18 +265,33 @@ gp102_fan_sample(struct gp102_fan *fan)
 		return -EIO;
 	}
 
-	fan->timestamp = timestamp;
 	/*
 	 * This RPM policy can idle at zero even with PWM above its first
-	 * point. A manual floor above that point or measured duty at the
-	 * running pivot requires tach feedback. Inhibit boost during
-	 * spin-up without latching a fault or stopping the controller.
+	 * point, and cold-start loads cross spin_temp before the PMU PI loop
+	 * ramps past rotor breakaway duty. Allow a bounded spin-up window
+	 * below pivot_temp before latching a zero-RPM stall, while keeping
+	 * immediate boost inhibition for commanded floors and pivot duty.
 	 */
+	temp = therm ? nvkm_therm_temp_get(therm) : -ENODEV;
+	if (rpm) {
+		fan->spin_waiting = false;
+		WRITE_ONCE(fan->base.spin_stalled, false);
+	} else if (temp >= fan->base.spin_temp) {
+		if (!fan->spin_waiting) {
+			fan->spin_since = requested;
+			fan->spin_waiting = true;
+		} else if (time_after_eq(jiffies, fan->spin_since +
+					 msecs_to_jiffies(GP102_FAN_SPIN_GRACE_MS))) {
+			WRITE_ONCE(fan->base.spin_stalled, true);
+		}
+	} else if (temp >= 0) {
+		fan->spin_waiting = false;
+	}
 	WRITE_ONCE(fan->base.spin_required,
 		   fan->floor > fan->stop_duty || duty >= fan->pivot_duty);
 	WRITE_ONCE(fan->base.duty, duty);
 	WRITE_ONCE(fan->base.rpm, rpm);
-	WRITE_ONCE(fan->base.sampled, jiffies);
+	WRITE_ONCE(fan->base.sampled, requested);
 	return 0;
 }
 
@@ -263,7 +306,7 @@ gp102_fan_work(struct work_struct *work)
 		goto out;
 
 	ret = gp102_fan_sample(fan);
-	if (ret || nvkm_pmu_fan_stale(&fan->base)) {
+	if (ret) {
 		WRITE_ONCE(fan->base.fault, true);
 		nvkm_error(&fan->pmu->subdev, "fan feedback lost (%d), blocking boost\n", ret);
 		goto out;
@@ -323,6 +366,8 @@ gp102_fan_start(struct gp102_fan *fan, struct nvkm_pmu *pmu,
 	fan->timestamp = 0;
 	fan->floor = 0;
 	fan->below_floor = false;
+	fan->spin_waiting = false;
+	WRITE_ONCE(fan->base.spin_stalled, false);
 	ret = gp102_fan_rpc(fan, GP102_FAN_COOLER_SET, fan->cooler, 80, false);
 	if (!ret)
 		ret = gp102_fan_rpc(fan, GP102_FAN_POLICY_SET, policy, 112, false);

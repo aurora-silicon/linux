@@ -49,6 +49,10 @@ def build_source(mutation: str | None) -> str:
         "gp102_ram missing .fb_active_get hook"
     assert ".fb_active_put = gp100_ram_fb_active_put" in ram102_txt, \
         "gp102_ram missing .fb_active_put hook"
+    assert ".fb_pause_lock = gp100_ram_fb_pause_lock" in ram102_txt, \
+        "gp102_ram missing .fb_pause_lock hook"
+    assert ".fb_pause_unlock = gp100_ram_fb_pause_unlock" in ram102_txt, \
+        "gp102_ram missing .fb_pause_unlock hook"
     assert ".sched_idle = gk104_fifo_sched_idle" in fifo_gp100_txt, \
         "gp100_fifo missing .sched_idle hook"
     assert ".busy = gk104_runq_busy" in fifo_gk104_txt, \
@@ -164,6 +168,10 @@ def build_source(mutation: str | None) -> str:
                "((stat & 0xfff00000U) == 0xbad00000U || !(stat & 0xe0008000U));")
         assert old in fifo_helpers, "mutation target missing"
         fifo_helpers = fifo_helpers.replace(old, new, 1)
+    elif mutation == "drop-fb-pause-lock":
+        old = "down_write(&gr->pause_lock);"
+        assert old in ram_disp_and_park, "mutation target missing"
+        ram_disp_and_park = ram_disp_and_park.replace(old, "").replace("up_write(&gr->pause_lock);", "")
     elif mutation is not None:
         raise ValueError(f"unknown mutation: {mutation}")
 
@@ -240,6 +248,24 @@ struct mutex { int locked; };
 static void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = 1; }
 static void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = 0; }
 
+static int g_fb_pause_writers;
+struct rw_semaphore { int readers, writers; };
+static __attribute__((unused)) void init_rwsem(struct rw_semaphore *s) { s->readers = s->writers = 0; }
+static __attribute__((unused)) void down_read(struct rw_semaphore *s) { assert(!s->writers); s->readers++; }
+static __attribute__((unused)) void up_read(struct rw_semaphore *s) { assert(s->readers > 0); s->readers--; }
+static __attribute__((unused)) void down_write(struct rw_semaphore *s)
+{
+	assert(!s->writers && !s->readers);
+	s->writers = 1;
+	g_fb_pause_writers++;
+}
+static __attribute__((unused)) void up_write(struct rw_semaphore *s)
+{
+	assert(s->writers == 1);
+	s->writers = 0;
+	g_fb_pause_writers--;
+}
+
 static void usleep_range(unsigned int a, unsigned int b) { (void)a; (void)b; }
 
 struct nvkm_subdev { struct nvkm_device *device; };
@@ -304,6 +330,8 @@ struct nvkm_ram;
 struct nvkm_ram_func {
 	void (*fb_active_get)(struct nvkm_ram *);
 	void (*fb_active_put)(struct nvkm_ram *);
+	void (*fb_pause_lock)(struct nvkm_ram *);
+	void (*fb_pause_unlock)(struct nvkm_ram *);
 };
 struct gp100_ram_idle;
 struct nvkm_ram {
@@ -333,6 +361,7 @@ struct gp100_ram_saved {
 
 struct gp100_ram_idle {
 	struct mutex mclk_lock;
+	struct rw_semaphore pause_lock;
 	struct gp100_ram_saved saved;
 	struct gp100_ram_vbios_cfg boot_cfg;
 	struct gp100_ram_vbios_cfg high_cfg;
@@ -441,9 +470,11 @@ static void nvkm_wr32(struct nvkm_device *dev, u32 addr, u32 val)
 			dev->hw.pfifo_disables++;
 		dev->hw.pfifo_fb_iface = val;
 	} else if (addr == GP100_PPWR_OUTPUT_SET && (val & GP100_PPWR_FB_PAUSE)) {
+		assert(g_fb_pause_writers == 1);
 		dev->hw.fb_pause_stat |= GP100_PPWR_FB_PAUSE;
 		dev->hw.fb_pause_sets++;
 	} else if (addr == GP100_PPWR_OUTPUT_CLR && (val & GP100_PPWR_FB_PAUSE)) {
+		assert(g_fb_pause_writers == 1);
 		dev->hw.fb_pause_stat &= ~GP100_PPWR_FB_PAUSE;
 		dev->hw.fb_pause_clrs++;
 	}
