@@ -4323,6 +4323,61 @@ static void test_mtp_contact_properties(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&msc->mtp_palm, 13, 0, 0, false),
 			MTP_PALM_CANDIDATE);
 }
+
+static void test_mtp_light_palm_landing(struct kunit *test)
+{
+	__be32 limit = cpu_to_be32(1200);
+	struct property states = { .name = "apple,touch-states" };
+	struct property floor = {
+		.name = "apple,palm-class-tool-major", .length = sizeof(limit),
+		.value = &limit, .next = &states,
+	};
+	struct property classes = { .name = "apple,palm-classes", .next = &floor };
+	struct device_node node = { .properties = &classes };
+	struct {
+		struct tp_header header;
+		struct tp_finger fingers[3];
+	} frame = { .header.num_fingers = 3 };
+	struct magicmouse_lifecycle_state *st;
+	struct magicmouse_sc *msc;
+	struct input_mt_slot *slots;
+	int i;
+
+	st = magicmouse_lifecycle_setup(test, BUS_HOST, HOST_VENDOR_ID_APPLE,
+					0, HID_TYPE_SPI_MOUSE);
+	msc = kunit_kzalloc(test, sizeof(*msc), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, msc);
+	msc->hdev = st->hdev;
+	hid_set_drvdata(st->hdev, msc);
+	magicmouse_parse_mtp_dt(st->hdev, msc, &node);
+	st->input = input_allocate_device();
+	KUNIT_ASSERT_NOT_NULL(test, st->input);
+	msc->input = st->input;
+	KUNIT_ASSERT_EQ(test, magicmouse_setup_input_mtp(st->input, st->hdev), 0);
+
+	/* A typing brush can look like a tap from the very first report. */
+	for (i = 0; i < ARRAY_SIZE(frame.fingers); i++) {
+		frame.fingers[i].unknown1 = cpu_to_le16((MAGICMOUSE_MTP_STATE_MAKE_TOUCH << 8) |
+						       (i + 1));
+		frame.fingers[i].touch_major = cpu_to_le16(173);
+	}
+	frame.fingers[0].unknown2 = cpu_to_le16(12);
+	frame.fingers[0].tool_major = cpu_to_le16(1690);
+	/* A narrow finger with a hand class and a wide thumb must both survive. */
+	frame.fingers[1].unknown2 = cpu_to_le16(6);
+	frame.fingers[1].tool_major = cpu_to_le16(1144);
+	frame.fingers[2].unknown2 = cpu_to_le16(1);
+	frame.fingers[2].tool_major = cpu_to_le16(2368);
+
+	KUNIT_ASSERT_EQ(test, magicmouse_raw_event_mtp(st->hdev, NULL, (u8 *)&frame,
+						      sizeof(frame)), 1);
+	slots = st->input->mt->slots;
+	for (i = 0; i < ARRAY_SIZE(frame.fingers); i++) {
+		KUNIT_ASSERT_TRUE(test, input_mt_is_active(&slots[i]));
+		KUNIT_EXPECT_EQ(test, input_mt_get_value(&slots[i], ABS_MT_TOOL_TYPE),
+				i == 0 ? MT_TOOL_PALM : MT_TOOL_FINGER);
+	}
+}
 #endif
 
 static void test_mtp_tool_resolution(struct kunit *test)
@@ -4491,6 +4546,7 @@ static struct kunit_case magicmouse_lifecycle_test_cases[] = {
 	KUNIT_CASE(test_probe_spi_reset_report_null_no_deref),
 #if IS_ENABLED(CONFIG_OF)
 	KUNIT_CASE(test_mtp_contact_properties),
+	KUNIT_CASE(test_mtp_light_palm_landing),
 #endif
 	KUNIT_CASE(test_mtp_tool_resolution),
 	KUNIT_CASE(test_tp26_input_streams),
