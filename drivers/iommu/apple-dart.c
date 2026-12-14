@@ -37,6 +37,7 @@
 #include <linux/soc/apple/dart-cio.h>
 #include <linux/soc/apple/dart-sleep.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
+#include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/sleep.h>
 #include <linux/soc/apple/t8132.h>
 #include <linux/of.h>
@@ -464,6 +465,8 @@ struct apple_dart {
 	u32 power_retained : 1;
 	/* State a consumer saved for a firmware-driven suspend and will restore. */
 	u32 sleep_saved : 1;
+	/* apple,keep-live-across-sleep: its consumer stays running through sleep. */
+	u32 keep_live : 1;
 	/* Its prepare list stopped the streams, and TLB commands wait for the restore. */
 	u32 sleep_gated : 1;
 	/* Locked roots may hold firmware slots that mirror Linux mappings. */
@@ -7009,10 +7012,13 @@ static int apple_dart_probe(struct platform_device *pdev)
 	dart->restore_on_power_up = cold_ane_gen3 ||
 				    of_property_read_bool(dev->of_node,
 							  "apple,restore-on-power-up");
+	dart->keep_live =
+		of_property_read_bool(dev->of_node, "apple,keep-live-across-sleep");
 	ret = apple_dart_dapf_parse(pdev, dart);
 	if (ret)
 		return ret;
-	if (!dart->dapf_count && dart->hw->type == DART_T8020 &&
+	if (!dart->dapf_count &&
+	    (dart->hw->type == DART_T8020 || dart->hw->type == DART_T6000) &&
 	    platform_get_resource_byname(pdev, IORESOURCE_MEM, "dapf")) {
 		/* Read back once the DART is powered, below. */
 		dart->dapf = devm_platform_ioremap_resource_byname(pdev, "dapf");
@@ -8700,6 +8706,16 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	    READ_ONCE(dart->commands_gated) || READ_ONCE(dart->pmp_wake_gated))
 		return 0;
 
+	/*
+	 * Ensure the DART's PMGR power domain has cleared APPLE_PMGR_BUSY
+	 * before any DART MMIO or reset runs (e.g. during rpm_get_suppliers()).
+	 */
+	ret = apple_pmgr_ps_verify_state(dev, true);
+	if (ret && ret != -EINVAL && ret != -EOPNOTSUPP && ret != -EPERM) {
+		dev_err(dev, "power domain did not settle on before DART resume (%d)\n", ret);
+		return ret;
+	}
+
 	/* Locked DARTs can't be restored, and they should not need it */
 	if (dart->locked) {
 		/*
@@ -9289,9 +9305,47 @@ int apple_dart_display_restore(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(apple_dart_display_restore);
 
+/*
+ * A live USB controller still issues DMA during suspend, so keep both
+ * its DART and the supplier domain awake through the noirq phase.
+ * Hibernation cannot retain either across power loss. Keep all its
+ * callbacks on the normal path to restore the image kernel's mappings.
+ */
+static int apple_dart_pm_suspend(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	if (!dart->keep_live)
+		return apple_dart_system_suspend(dev);
+
+	device_set_awake_path(dev);
+	return 0;
+}
+
+static int apple_dart_pm_resume(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	return dart->keep_live ? 0 : apple_dart_system_resume(dev);
+}
+
+static int apple_dart_pm_suspend_noirq(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	return dart->keep_live ? 0 : apple_dart_sys_suspend_noirq(dev);
+}
+
+static int apple_dart_pm_resume_noirq(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	return dart->keep_live ? 0 : apple_dart_sys_resume_noirq(dev);
+}
+
 static const struct dev_pm_ops apple_dart_pm_ops = {
-	.suspend = pm_sleep_ptr(apple_dart_system_suspend),
-	.resume = pm_sleep_ptr(apple_dart_system_resume),
+	.suspend = pm_sleep_ptr(apple_dart_pm_suspend),
+	.resume = pm_sleep_ptr(apple_dart_pm_resume),
 	.freeze = pm_sleep_ptr(apple_dart_system_suspend),
 	.thaw = pm_sleep_ptr(apple_dart_system_resume),
 	.poweroff = pm_sleep_ptr(apple_dart_system_suspend),
@@ -9300,7 +9354,12 @@ static const struct dev_pm_ops apple_dart_pm_ops = {
 #else
 	.restore = pm_sleep_ptr(apple_dart_system_resume),
 #endif
-	NOIRQ_SYSTEM_SLEEP_PM_OPS(apple_dart_sys_suspend_noirq, apple_dart_sys_resume_noirq)
+	.suspend_noirq = pm_sleep_ptr(apple_dart_pm_suspend_noirq),
+	.resume_noirq = pm_sleep_ptr(apple_dart_pm_resume_noirq),
+	.freeze_noirq = pm_sleep_ptr(apple_dart_sys_suspend_noirq),
+	.thaw_noirq = pm_sleep_ptr(apple_dart_sys_resume_noirq),
+	.poweroff_noirq = pm_sleep_ptr(apple_dart_sys_suspend_noirq),
+	.restore_noirq = pm_sleep_ptr(apple_dart_sys_resume_noirq),
 	RUNTIME_PM_OPS(apple_dart_suspend, apple_dart_resume, NULL)
 };
 
@@ -9343,6 +9402,27 @@ static int apple_dart_drained(struct apple_dart *dart)
 			return -EBUSY;
 	return 0;
 }
+
+int apple_dart_wait_drained(struct device *dev, unsigned int timeout_us)
+{
+	struct apple_dart *dart;
+	int ret;
+
+	if (!dev)
+		return -ENODEV;
+	dart = dev_get_drvdata(dev);
+	if (!dart || !dart->hw)
+		return -ENODEV;
+	if (dart->hw->type != DART_T8110 || dart->hw->gen3)
+		return -EOPNOTSUPP;
+	if (pm_runtime_suspended(dev))
+		return 0;
+	if (read_poll_timeout(apple_dart_drained, ret, ret != -EBUSY,
+			      10, timeout_us, false, dart))
+		return -EBUSY;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_dart_wait_drained);
 
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
 /* The internal display DART of a DCP consumer (its firmware or display stream). */
@@ -9975,6 +10055,7 @@ static int apple_dart_t8020_display_streams(struct apple_dart *dart, u32 streams
  */
 int apple_dart_display_keep(struct device *dev, u32 streams, bool save)
 {
+	static DEFINE_MUTEX(keep_lock);
 	/* Two DARTs (DCP and display) for each of the T6041's five display processors. */
 	static struct { struct apple_dart *dart; u32 tcr[32]; u32 ttbr[32][4]; } keep[10];
 	struct apple_dart *dart = dev_get_drvdata(dev);
@@ -9983,6 +10064,8 @@ int apple_dart_display_keep(struct device *dev, u32 streams, bool save)
 
 	if (!dart)
 		return -ENODEV;
+	/* Runtime idle workers and panel DPMS may allocate slots concurrently. */
+	guard(mutex)(&keep_lock);
 	for (k = 0; k < ARRAY_SIZE(keep) && keep[k].dart && keep[k].dart != dart; k++)
 		;
 	if (k == ARRAY_SIZE(keep))
