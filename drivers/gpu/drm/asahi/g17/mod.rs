@@ -42,7 +42,7 @@ mod trace;
 pub(crate) use dependency::inherited_error;
 mod capacity;
 mod event;
-mod feed;
+pub(crate) mod feed;
 mod fence;
 mod freelist;
 pub(crate) mod fw;
