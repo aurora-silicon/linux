@@ -2204,7 +2204,33 @@ extern "C" fn channel_ack_work_cb(ctx: *mut c_void) {
 
 /// How long after an event pass the stamps of commands firmware finished are read again while
 /// they lag that event: stock's rescan hrtimer (`RESCAN_POLL_US`, g17/mod.rs:2119-2150).
-const STAMP_RESCAN_NS: u64 = 50_000;
+pub(crate) const STAMP_RESCAN_NS: u64 = 50_000;
+
+/// Active-flight stamp poll cadence on Classic 27.2 GPUs (`g16/poll.rs` parity).
+///
+/// Classic render publication must advance both TA and FS notifier thresholds to the pair's
+/// newest submitted draw ordinal so firmware never skips TA service-stamp updates on fast tail
+/// flights (`g16/engine.rs:3720-3726`). With depth > 1 (e.g. a 3-buffer swapchain), raising the
+/// threshold suppresses intermediate EP 0x20 completion IRQs until the newest frame drains; polling
+/// active Classic user stamps every 25 us retires completed frames immediately while later frames
+/// are still executing, keeping the GPU pipelined, and stops as soon as all slots drain.
+pub(crate) const CLASSIC_STAMP_POLL_NS: u64 = 25_000;
+
+/// Stamp rescan/poll hrtimer period for `spec`.
+pub(crate) const fn stamp_rescan_period_ns(spec: &ChipSpec) -> u64 {
+    if spec.is_classic() {
+        CLASSIC_STAMP_POLL_NS
+    } else {
+        STAMP_RESCAN_NS
+    }
+}
+
+/// Whether 24-bit hardware stamp `hw_stamp` has monotonically advanced past `retired`.
+#[inline]
+pub(crate) const fn classic_stamp_advanced(hw_stamp: u64, retired: u64) -> bool {
+    let delta = (hw_stamp as u32).wrapping_sub(retired as u32) & 0x00ff_ffff;
+    delta != 0 && delta < 0x0080_0000
+}
 
 extern "C" fn stamp_rescan_cb(ctx: *mut c_void) -> bool {
     if ctx.is_null() {
@@ -3864,6 +3890,15 @@ impl Firmware {
         let floor_pct = feed_floor_pct(spec);
         let fq = shim::feed_qos_alloc(floor_pct);
         fw.feed_qos.store(fq as usize as u64, Ordering::Release);
+        let rt = shim::hrtimer_alloc(
+            stamp_rescan_cb,
+            Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
+            stamp_rescan_period_ns(spec),
+        );
+        if rt.is_null() {
+            return Err(ENOMEM);
+        }
+        fw.stamp_rescan.store(rt as usize as u64, Ordering::Release);
 
         if spec.is_classic() {
             let cw = shim::work_alloc(
@@ -3940,15 +3975,6 @@ impl Firmware {
             }
             fw.channel_ack_work
                 .store(aw as usize as u64, Ordering::Release);
-            let rt = shim::hrtimer_alloc(
-                stamp_rescan_cb,
-                Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
-                STAMP_RESCAN_NS,
-            );
-            if rt.is_null() {
-                return Err(ENOMEM);
-            }
-            fw.stamp_rescan.store(rt as usize as u64, Ordering::Release);
             if spec.is_m5_family() {
                 let iw = shim::delayed_work_alloc(
                     m5_gating_idle_work_cb,
@@ -6360,16 +6386,17 @@ impl Firmware {
         }
     }
 
-    /// The stamp rescan (`stamp_rescan_cb`), in hard-IRQ context: retire every SKSM slot whose
-    /// stamps must be read again (`StampSlot::needs_rescan`), up to its stamp cell. A completion
-    /// can lag the event that reports it, and no other event comes for it: stock reads the stamps
-    /// again every 50 us while a finished command is not retired (`queue_poll`,
-    /// g17/mod.rs:2119-2150), or while a noted completion is not observed on a pair with work in
-    /// flight (`render_needs_rescan`, g17/runtime/render.rs:1852-1880). True while one still
-    /// lags, to read them again.
+    /// The stamp rescan (`stamp_rescan_cb`), in hard-IRQ context: on Classic, poll active slots'
+    /// user stamps while work is in flight so pipelined frames retire without waiting for the
+    /// pair's raised notifier threshold (`g16/poll.rs` parity); on SKSM, retire every slot whose
+    /// stamps lag an event (`StampSlot::needs_rescan`, `g17/mod.rs:2119-2150`). Returns true while
+    /// the timer should re-arm.
     fn rescan_stamps(&self) -> bool {
         if !self.is_healthy() {
             return false;
+        }
+        if self.spec.is_classic() {
+            return self.rescan_classic_stamps();
         }
         let _guard = self.event_lock.lock();
         /* No stamp event here: the walk only, without the whole-ring read. */
@@ -6403,6 +6430,45 @@ impl Firmware {
             self.maybe_queue_feed_work();
         }
         lagging
+    }
+
+    /// Classic active-flight stamp poll in hard-IRQ context: retire any slot whose hardware user
+    /// stamp advanced past its retired stamp and keep re-arming only while work remains in flight.
+    fn rescan_classic_stamps(&self) -> bool {
+        let gpu_ts = shim::timer_counter();
+        let now_ns = crate::fence::now_ns();
+        let mut retired = 0u32;
+        let mut any_in_flight = false;
+        {
+            let _guard = self.event_lock.lock();
+            let slots = self.slots.lock();
+            for ent in slots.iter().flatten() {
+                if ent.slot.in_flight() == 0 {
+                    continue;
+                }
+                let stamp = ent.user_stamp_cpu as *mut u8;
+                // SAFETY: as in `retire_qid_hardirq`, under `slots`.
+                let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
+                if classic_stamp_advanced(hw_stamp, ent.slot.retired_lockless()) {
+                    let asid = ent.asid;
+                    retired += ent
+                        .slot
+                        .retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
+                            self.feed.note(asid, start, end, now_ns);
+                        });
+                }
+                any_in_flight |= ent.slot.in_flight() > 0;
+            }
+        }
+        if retired != 0 {
+            if !any_in_flight {
+                self.classic_power_drained();
+            }
+            self.progress.notify();
+            self.sweep_quarantine_soon();
+            self.maybe_queue_feed_work();
+        }
+        any_in_flight
     }
 
     fn stamp_rescan(&self) -> *mut shim::HrTimerCtx {
@@ -6737,6 +6803,9 @@ impl Firmware {
             )
         };
         shim::trace_doorbell(1, ch as u32, 0, rc);
+        if rc == 0 && self.is_healthy() {
+            shim::hrtimer_arm(self.stamp_rescan());
+        }
         to_result(rc)
     }
 

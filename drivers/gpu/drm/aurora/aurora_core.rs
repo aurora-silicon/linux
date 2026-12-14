@@ -14452,4 +14452,26 @@ mod tests {
         assert!(det.rescan_wanted(now_ns + fw::FeedDetector::FEED_LINGER_NS + 1));
         assert!(!det.rescan_wanted(now_ns + fw::FeedDetector::BOUND_LINGER_NS + 1));
     }
+
+    #[test]
+    fn test_classic_stamp_rescan_policy() {
+        let mut saw_classic = false;
+        let mut saw_sksm = false;
+        for spec in &chip::CHIPS {
+            if spec.is_classic() {
+                saw_classic = true;
+                assert_eq!(fw::stamp_rescan_period_ns(spec), fw::CLASSIC_STAMP_POLL_NS);
+            } else {
+                saw_sksm = true;
+                assert_eq!(fw::stamp_rescan_period_ns(spec), fw::STAMP_RESCAN_NS);
+            }
+        }
+        assert!(saw_classic && saw_sksm);
+        assert!(!fw::classic_stamp_advanced(10, 10));
+        assert!(fw::classic_stamp_advanced(11, 10));
+        assert!(!fw::classic_stamp_advanced(9, 10));
+        /* 24-bit wraparound: 0x00ff_ffff -> 0x0000_0001 advances by 2. */
+        assert!(fw::classic_stamp_advanced(0x0000_0001, 0x00ff_ffff));
+        assert!(!fw::classic_stamp_advanced(0x00ff_ffff, 0x0000_0001));
+    }
 }
