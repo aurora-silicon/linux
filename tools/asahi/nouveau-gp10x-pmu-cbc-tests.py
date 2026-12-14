@@ -196,6 +196,10 @@ static inline void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked 
 #define NVBIOS_EXTDEV_INA3221 0x4e
 #define NV_PMU_UNIT_PERF 0x13
 
+#define NV_PMU_APP_VERSION_GP10X_580 0x02525889U
+#define NV_PMU_UNIT_CLK 0x0d
+#define NV_PMU_UNIT_VOLT 0x0e
+
 static inline u64 div_u64(u64 dividend, u32 divisor)
 {
 	return dividend / divisor;
@@ -297,7 +301,9 @@ struct gp102_pmu {
 	u8  rpc_seq;
 	bool rtos_ready;
 	bool ina_validated;
+	int nafll;
 };
+static void gp102_nafll_fini(void *n) { (void)n; }
 #define gp102_pmu_of(p) container_of((p), struct gp102_pmu, base)
 
 struct nvkm_ram { u64 size; };
@@ -942,6 +948,7 @@ static void test_ltc_cbc_and_vmm(void)
 	g_write_cbc_base_updates_reg = false;
 	assert(gp100_ltc_init_cbc(&ltc) == -EIO);
 	assert(!ltc.cbc_ready);
+	assert(g_write_cbc_base_val == ltc.tag_base);
 
 	/* Happy path: WRITE_CBC_BASE matches readback, chunked clear runs */
 	g_write_cbc_base_updates_reg = true;

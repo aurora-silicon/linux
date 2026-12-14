@@ -1398,10 +1398,15 @@ nouveau_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	struct drm_file *filp = file->private_data;
 	struct drm_device *dev = filp->minor->dev;
 	long ret;
+	int idx;
+
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
 
 	ret = pm_runtime_get_sync(dev->dev);
 	if (ret < 0 && ret != -EACCES) {
 		pm_runtime_put_autosuspend(dev->dev);
+		drm_dev_exit(idx);
 		return ret;
 	}
 
@@ -1416,6 +1421,7 @@ nouveau_drm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 
 	pm_runtime_mark_last_busy(dev->dev);
 	pm_runtime_put_autosuspend(dev->dev);
+	drm_dev_exit(idx);
 	return ret;
 }
 

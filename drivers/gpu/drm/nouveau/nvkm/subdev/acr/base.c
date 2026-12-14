@@ -220,6 +220,23 @@ nvkm_acr_bootstrap_falcons(struct nvkm_device *device, unsigned long mask)
 	return 0;
 }
 
+/* Address of a LS falcon's image in WPR, or 0 if it isn't there. */
+u64
+nvkm_acr_lsf_image(struct nvkm_device *device, enum nvkm_acr_lsf_id id)
+{
+	struct nvkm_acr *acr = device->acr;
+	struct nvkm_acr_lsf *lsf;
+
+	if (acr) {
+		list_for_each_entry(lsf, &acr->lsf, head) {
+			if (lsf->id == id && lsf->img)
+				return acr->wpr_start + lsf->img;
+		}
+	}
+
+	return 0;
+}
+
 bool
 nvkm_acr_managed_falcon(struct nvkm_device *device, enum nvkm_acr_lsf_id id)
 {
@@ -303,7 +320,8 @@ nvkm_acr_oneinit(struct nvkm_subdev *subdev)
 
 		nvkm_falcon_put(lsfw->falcon, subdev);
 
-		if (!(lsf = kmalloc_obj(*lsf)))
+		lsf = kzalloc_obj(*lsf);
+		if (!lsf)
 			return -ENOMEM;
 		lsf->func = lsfw->func;
 		lsf->falcon = lsfw->falcon;
@@ -334,6 +352,13 @@ nvkm_acr_oneinit(struct nvkm_subdev *subdev)
 
 	if (!acr->wpr_fw || acr->wpr_comp)
 		wpr_size = acr->func->wpr_layout(acr);
+
+	list_for_each_entry(lsfw, &acr->lsfw, head) {
+		list_for_each_entry(lsf, &acr->lsf, head) {
+			if (lsf->id == lsfw->id)
+				lsf->img = lsfw->offset.img;
+		}
+	}
 
 	/* Allocate/Locate WPR + fill ucode blob pointer.
 	 *

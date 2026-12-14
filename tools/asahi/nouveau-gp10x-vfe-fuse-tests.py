@@ -188,6 +188,8 @@ static int fls64(u64 x)
 struct nvkm_bios {
 	u8 data[4096];
 	u32 size;
+	u32 image0_size;
+	u32 imaged_addr;
 	u32 vfe_fuse_mask;
 	u32 vfe_fuse_f32[32];
 };
