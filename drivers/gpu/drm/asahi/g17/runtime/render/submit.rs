@@ -441,6 +441,11 @@ impl Backend {
                     super::super::now_ns(),
                     0,
                 )?;
+                if pools && published == 0 && deferred.render.is_empty() {
+                    published += firmware
+                        .queues
+                        .vacate_shareable_compute_pool(&firmware.init, None)?;
+                }
                 if published != 0 {
                     fence(Ordering::SeqCst);
                     firmware.primary.notify(crate::g17::MSG_CONTROL_NOTIFY)?;

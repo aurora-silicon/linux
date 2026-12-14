@@ -2628,6 +2628,19 @@ impl Queue {
             && !self.source_hint.has_readers(&self.source_readers)
             && !self.kill_unfinished()
     }
+    /// An open client's idle compute queue whose USC backing may be given back
+    /// under lower-VA pressure or after prolonged idleness.
+    ///
+    /// Enforces the same kill-in-flight guard as [`Self::vacate_candidate`] and
+    /// requires the owning context to have no compute commands queued
+    /// (`!compute_claimed()`), so a submitting owner never loses its pool before
+    /// publication and the released backing is freed rather than stashed in spares.
+    pub(crate) fn shareable_vacate_candidate(&self) -> bool {
+        self.shareable()
+            && self.pool.populated()
+            && !self.kill_unfinished()
+            && !self.context().is_some_and(|context| context.compute_claimed())
+    }
     /// A recycled killed queue still holding the backing its killed work used.
     pub(crate) fn recycled_pending(&self) -> bool {
         self.needs_fresh_backing
