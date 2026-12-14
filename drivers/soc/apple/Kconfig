@@ -341,6 +341,18 @@ config APPLE_AOP
 
 	  Say 'y' here if you have an Apple laptop.
 
+config APPLE_AOP_VOICETRIGGER
+	tristate "Apple AOP voice trigger"
+	depends on APPLE_AOP
+	depends on PM_SLEEP
+	help
+	  The wake-word detector that runs on the "Always-on" Processor. It
+	  listens with a detection model userspace gives it and reports each
+	  detection through /dev/aop-voicetrigger; no audio reaches the host.
+	  The AOP keeps listening through suspend-to-idle.
+
+	  Say 'm' here if you want a wake word on an Apple laptop.
+
 config APPLE_SEP_FV_INTERFACE
 	bool
 
@@ -515,6 +527,19 @@ config APPLE_CLPC
 
 	  Say 'y' or 'm' here if you have an Apple SoC.
 
+config APPLE_AURA_HIBERNATE
+	def_bool y
+	depends on ARCH_APPLE && HIBERNATION && OF_EARLY_FLATTREE
+	help
+	  Under aura, the boot loader and the firmware keep memory alive
+	  below Linux's allocations, and on Apple M4 Pro boots the boot
+	  firmware places it at a different address every time. With
+	  aura's fixed layout (/chosen/aura,hibernate-layout) this keeps
+	  every reserved range out of the hibernation image; without it,
+	  hibernation and resume are refused instead of overwriting the
+	  running boot loader. The refusal is part of the hibernation
+	  support of these machines, so the option cannot be turned off.
+
 config APPLE_DISPLAY_GATE
 	bool "Apple internal display enable gate"
 	depends on ARCH_APPLE || (COMPILE_TEST && KUNIT)
@@ -655,6 +680,27 @@ config APPLE_AURORA_BOOT_SECURITY_LOCKDOWN
 	  interfaces are then refused. A boot in audit or off mode is not
 	  locked down by this option; lockdown= on the command line still
 	  applies.
+
+config APPLE_AURORA_BOOT_SECURITY_KUNIT_TEST
+	tristate "KUnit tests for the Aurora boot security record" if !KUNIT_ALL_TESTS
+	depends on APPLE_AURORA_BOOT_SECURITY=y && KUNIT && OF_DYNAMIC
+	default KUNIT_ALL_TESTS
+	help
+	  Build boot records in the live device tree and check what the
+	  driver decides from them: which Stage 1 measurement makes the
+	  chain enforced, when a claimed "verified" state is demoted, which
+	  records are ignored, and what every file in
+	  /sys/firmware/aurora/boot_security/ shows for absent, empty,
+	  unterminated, short, long and oversized properties. The built-in
+	  init suite adds and removes a test /chosen/aurora,boot-security
+	  and skips when APPLE_AURORA_BOOT_SECURITY_LOCKDOWN is set. Both
+	  suites skip while the boot-security state is in use. The IMA
+	  submission case skips when IMA is enabled. No hardware is touched.
+
+	  The suites need the driver built in: a modular driver without a
+	  boot record does not load, and with one its state is in use.
+
+	  If unsure, say N.
 
 endmenu
 

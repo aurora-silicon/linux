@@ -109,7 +109,11 @@ mod g17 {
 ''' + timeouts + r'''
     }
     pub(crate) mod preparation { pub(crate) ''' + queue_wait + r''' }
-    pub(crate) mod context { pub(crate) const RENDER_CHANNEL_PENDING: i32 = -1000; }
+    pub(crate) mod context {
+        pub(crate) const RENDER_CHANNEL_PENDING: i32 = -1000;
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(crate) enum WorkStateBusy { Order, Full }
+    }
     pub(crate) mod dependency { pub(crate) const PRODUCER_FAILED: i32 = crate::ECANCELED; }
     pub(crate) mod availability { pub(crate) use crate::Availability; }
     pub(crate) mod recovery {
@@ -203,17 +207,25 @@ pub struct VmStatus;
 impl VmStatus { fn get(&self) -> i32 { 0 } }
 pub struct WorkState { returns: Availability }
 impl WorkState {
-    fn acquire(&self, engine: g17::job::Engine) -> Result<u32> {
+    fn acquire_detailed(&self, engine: g17::job::Engine) -> Result<std::result::Result<u32, g17::context::WorkStateBusy>> {
         assert_eq!(engine, g17::job::Engine::Render);
-        Ok(1)
+        Ok(Ok(1))
+    }
+    fn acquire(&self, engine: g17::job::Engine) -> Result<u32> {
+        match self.acquire_detailed(engine)? {
+            Ok(w) => Ok(w),
+            Err(_) => Err(EBUSY),
+        }
     }
     fn returns(&self) -> &Availability { &self.returns }
+    fn turn_domain(&self) -> &Availability { &self.returns }
 }
 pub struct Completion {
     status: Arc<VmStatus>, fence: CompletionFence, work: WorkState, consumer: Cell<bool>,
     lease: RefCell<Option<RenderLease>>,
 }
 impl Completion {
+    fn sources(&self) -> Option<()> { None }
     fn status(&self) -> &Arc<VmStatus> { &self.status }
     fn fence(&self) -> CompletionFence { self.fence.clone() }
     fn work_state(&self) -> Result<&WorkState> { Ok(&self.work) }
@@ -267,6 +279,7 @@ pub type PublicationBatch<'a> = DeferredBatch;
 impl DeferredBatch {
     fn new() -> Self { Self { failed: Vec::new(), finished: 0 } }
     fn ensure(&mut self) -> Result<&mut DeferredBatch> { Ok(self) }
+    fn doorbells_mut(&mut self) -> Option<&mut ()> { None }
     fn is_idle(&self) -> bool { self.failed.is_empty() }
     fn finish(&mut self) {
         assert!(!STATE_HELD.with(Cell::get), "fences signal off the device mutex");
@@ -332,9 +345,12 @@ pub struct Backend {
     refusal: Cell<Refusal>, kick: Cell<Option<Option<KickDependency>>>,
 }
 impl Backend {
+    fn sources_published(&self, _: &Packet) -> Result<bool> { unreachable!() }
+    fn wait_render_sources(&self, _: &Packet, _: &mut WaitClock, _: bool) -> Result { Ok(()) }
     fn admission_open(&self) -> Result { Ok(()) }
     fn render_pairs(&self, _: &Packet) -> u8 { 1 }
     fn render_direct(&self, _: &Arc<Packet>, _: u8, _: &mut rt::PublicationBatch<'_>) -> Option<Result> { None }
+    fn flush_inline_doorbell_inner(&self, _: &mut ()) -> Result { Ok(()) }
     fn acquire_render_with_ids(&self, _: &Arc<Packet>, early: Option<RenderLease>, _: bool) -> Result<(RenderLease, bool)> {
         Ok((early.unwrap_or(RenderLease(1)), false))
     }
@@ -561,7 +577,10 @@ MUTATIONS = {
                        '        self.wait_domain(&self.shared.progress,')],
     'ioctl-waits': [('        if !sleep {\n            return Err(FALLBACK);\n        }\n'
                      '        let deadline = self.wait_deadline(clock, crate::g17::preparation::QUEUE_WAIT_NS)?;',
-                     '        let deadline = self.wait_deadline(clock, crate::g17::preparation::QUEUE_WAIT_NS)?;')],
+                     '        let deadline = self.wait_deadline(clock, crate::g17::preparation::QUEUE_WAIT_NS)?;'),
+                    ('                    } else if !sleep {\n                        return Err(FALLBACK);\n'
+                     '                    } else if packet.completion.sources().is_some()',
+                     '                    } else if packet.completion.sources().is_some()')],
     'busy-waits-here': [('                    } else if error == EBUSY {\n',
                          '                    } else if false {\n')],
     # The refusal itself: a parked or not yet signalled failed command is no dependency.

@@ -59,6 +59,10 @@ impl platform::Driver for Driver {
         true
     }
 
+    fn pm_ops() -> Option<&'static kernel::bindings::dev_pm_ops> {
+        crate::driver::sleep_refuse_ops()
+    }
+
     fn probe<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
         info: Option<&'bound Self::IdInfo>,

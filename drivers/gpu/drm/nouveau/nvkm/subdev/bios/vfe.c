@@ -491,6 +491,48 @@ nvbios_vfe_gpc_max_khz(struct nvkm_bios *bios, u32 uv, s32 temp_c,
 	return 0;
 }
 
+/*
+ * Lowest temperature of the VFE temperature variable's valid input range:
+ * the coolest point at which the VBIOS V/F curve is defined.
+ */
+int
+nvbios_vfe_temp_min_c(struct nvkm_bios *bios, s32 *temp_c)
+{
+	struct bit_entry bit_P;
+	u32 vfe, vbase;
+	u8 ver, hsz, vsz, vcnt, i;
+
+	if (bit_entry(bios, 'P', &bit_P) || bit_P.version != 2 ||
+	    bit_P.length < 0x24)
+		return -ENOENT;
+
+	vfe = nvbios_rd32(bios, bit_P.offset + 0x20);
+	if (!vfe)
+		return -ENOENT;
+
+	ver  = nvbios_rd08(bios, vfe + 0x00);
+	hsz  = nvbios_rd08(bios, vfe + 0x01);
+	vsz  = nvbios_rd08(bios, vfe + 0x02);
+	vcnt = nvbios_rd08(bios, vfe + 0x03);
+	if (ver != 0x30 || vsz < 0x11)
+		return -EINVAL;
+
+	vbase = vfe + hsz;
+	for (i = 0; i < vcnt; i++) {
+		u32 v = vbase + (u32)i * vsz;
+		u32 rmin = nvbios_rd32(bios, v + 0x01);
+
+		if (nvbios_rd08(bios, v + 0x00) != NVBIOS_VFE_VAR_TEMP)
+			continue;
+		if (!nvbios_f32_is_finite(rmin))
+			return -ERANGE;
+		*temp_c = nvbios_f32_to_s32(rmin);
+		return 0;
+	}
+
+	return -ENOENT;
+}
+
 int
 nvbios_vfe_rel_max_uv(struct nvkm_bios *bios, u8 rel_idx, s32 temp_c,
 		      u32 *rel_uv)

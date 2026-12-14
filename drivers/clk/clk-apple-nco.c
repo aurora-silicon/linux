@@ -84,6 +84,7 @@ struct applnco_channel {
 
 	struct applnco_regs saved;	/* over a system sleep */
 	bool suspended;
+	struct applnco_regs hib_saved;	/* over a hibernation */
 };
 
 #define to_applnco_channel(_hw) container_of(_hw, struct applnco_channel, hw)
@@ -136,9 +137,9 @@ static void applnco_compute_tables(struct applnco_tables *tbl)
 	tbl->inv[0] = 0;
 }
 
-static bool applnco_div_out_of_range(unsigned int div)
+static bool applnco_div_out_of_range(u64 div)
 {
-	unsigned int coarse = div / 4;
+	u64 coarse = div / 4;
 
 	return coarse < COARSE_DIV_OFFSET ||
 		coarse >= COARSE_DIV_OFFSET + LFSR_TBLSIZE;
@@ -170,17 +171,21 @@ static int applnco_set_rate(struct clk_hw *hw, unsigned long rate,
 {
 	struct applnco_channel *chan = to_applnco_channel(hw);
 	unsigned long flags;
+	u64 divisor, remainder;
 	u32 div, inc1, inc2;
 	bool was_enabled;
 
-	div = 2 * parent_rate / rate;
-	inc1 = 2 * parent_rate - div * rate;
-	inc2 = inc1 - rate;
-
-	if (applnco_div_out_of_range(div))
+	/* INC1 and INC2 are signed, with -rate the most negative increment. */
+	if (!rate || rate > BIT(31) || parent_rate > U64_MAX / 2)
 		return -EINVAL;
 
-	div = applnco_div_translate(chan->tbl, div);
+	divisor = div64_u64_rem(2ULL * parent_rate, rate, &remainder);
+	if (applnco_div_out_of_range(divisor))
+		return -EINVAL;
+
+	div = applnco_div_translate(chan->tbl, divisor);
+	inc1 = remainder;
+	inc2 = inc1 - rate;
 
 	spin_lock_irqsave(&chan->lock, flags);
 	was_enabled = applnco_is_enabled(hw);
@@ -191,7 +196,7 @@ static int applnco_set_rate(struct clk_hw *hw, unsigned long rate,
 	writel_relaxed(inc2, chan->base + REG_INC2);
 
 	/* Presumably a neutral initial value for accumulator */
-	writel_relaxed(1 << 31, chan->base + REG_ACCINIT);
+	writel_relaxed(BIT(31), chan->base + REG_ACCINIT);
 
 	if (was_enabled)
 		applnco_enable_nolock(hw);
@@ -216,14 +221,14 @@ static unsigned long applnco_recalc_rate(struct clk_hw *hw,
 	 * We don't support wraparound of accumulator
 	 * nor the edge case of both increments being zero
 	 */
-	if (inc1 >= (1 << 31) || inc2 < (1 << 31) || (inc1 == 0 && inc2 == 0))
+	if (inc1 >= BIT(31) || inc2 < BIT(31))
 		return 0;
 
 	/* Scale both sides of division by incbase to maintain precision */
 	incbase = inc1 - inc2;
 
-	return div64_u64(((u64) parent_rate) * 2 * incbase,
-			((u64) div) * incbase + inc1);
+	return mul_u64_u64_div_u64(parent_rate, 2ULL * incbase,
+				   (u64)div * incbase + inc1);
 }
 
 static int applnco_determine_rate(struct clk_hw *hw,
@@ -233,6 +238,8 @@ static int applnco_determine_rate(struct clk_hw *hw,
 			   (2 * (COARSE_DIV_OFFSET + LFSR_TBLSIZE)) + 1;
 	unsigned long hi = req->best_parent_rate / (2 * COARSE_DIV_OFFSET);
 
+	lo = max(lo, req->min_rate);
+	hi = min3(hi, req->max_rate, BIT(31));
 	if (lo > hi)
 		return -EINVAL;
 
@@ -340,8 +347,53 @@ static int applnco_resume_early(struct device *dev)
 	return 0;
 }
 
+/*
+ * A cold boot resets the channels before a hibernation image is restored,
+ * while MCA and ASoC resume expecting an enabled channel to keep its divider
+ * and increments. Save them once the clock users are frozen and write them
+ * back when the restore went through a boot.
+ */
+static int applnco_freeze_noirq(struct device *dev)
+{
+	struct clk_hw_onecell_data *onecell_data = dev_get_drvdata(dev);
+	unsigned long flags;
+	unsigned int i;
+
+	for (i = 0; i < onecell_data->num; i++) {
+		struct applnco_channel *chan = to_applnco_channel(onecell_data->hws[i]);
+
+		spin_lock_irqsave(&chan->lock, flags);
+		applnco_read_regs(chan, &chan->hib_saved);
+		spin_unlock_irqrestore(&chan->lock, flags);
+	}
+
+	return 0;
+}
+
+static int applnco_restore_noirq(struct device *dev)
+{
+	struct clk_hw_onecell_data *onecell_data = dev_get_drvdata(dev);
+	unsigned long flags;
+	unsigned int i;
+
+	if (!pm_hibernate_restored_cold())
+		return 0;
+
+	for (i = 0; i < onecell_data->num; i++) {
+		struct applnco_channel *chan = to_applnco_channel(onecell_data->hws[i]);
+
+		spin_lock_irqsave(&chan->lock, flags);
+		applnco_write_regs(chan, &chan->hib_saved);
+		spin_unlock_irqrestore(&chan->lock, flags);
+	}
+
+	return 0;
+}
+
 static const struct dev_pm_ops applnco_pm_ops = {
 	LATE_SYSTEM_SLEEP_PM_OPS(applnco_suspend_late, applnco_resume_early)
+	.freeze_noirq = applnco_freeze_noirq,
+	.restore_noirq = applnco_restore_noirq,
 };
 
 static int applnco_probe(struct platform_device *pdev)
@@ -447,6 +499,7 @@ static void applnco_test_determine_rate_bounds(struct kunit *test)
 	for (i = 0; i < 4; i++) {
 		struct clk_rate_request req = {
 			.best_parent_rate = i,
+			.max_rate = ULONG_MAX,
 			.rate = 1,
 		};
 
@@ -458,10 +511,12 @@ static void applnco_test_determine_rate_bounds(struct kunit *test)
 		unsigned long parent = parents[i];
 		struct clk_rate_request req_lo = {
 			.best_parent_rate = parent,
+			.max_rate = ULONG_MAX,
 			.rate = 0,
 		};
 		struct clk_rate_request req_hi = {
 			.best_parent_rate = parent,
+			.max_rate = ULONG_MAX,
 			.rate = parent,
 		};
 		u64 div_lo, div_hi;
@@ -491,6 +546,7 @@ static void applnco_test_determine_rate_nco_ref(struct kunit *test)
 {
 	struct clk_rate_request req = {
 		.best_parent_rate = 900000000,
+		.max_rate = ULONG_MAX,
 		.rate = 1,
 	};
 
@@ -506,14 +562,69 @@ static void applnco_test_determine_rate_nco_ref(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, applnco_determine_rate(NULL, &req), 0);
 	KUNIT_EXPECT_EQ(test, req.rate, 300000UL);
 
-	/* Upper-bound computation does not overflow at ULONG_MAX. */
+	/* At ULONG_MAX the minimum divisor output can exceed the increment range. */
 	req.best_parent_rate = ULONG_MAX;
 	req.rate = ULONG_MAX;
+	if (BITS_PER_LONG == 64)
+		KUNIT_EXPECT_EQ(test, applnco_determine_rate(NULL, &req), -EINVAL);
+	else
+		KUNIT_EXPECT_EQ(test, applnco_determine_rate(NULL, &req), 0);
+}
+
+static void applnco_test_rate_limits(struct kunit *test)
+{
+	struct clk_rate_request req = {
+		.best_parent_rate = 900000000,
+		.rate = 12288000,
+		.min_rate = 225000001,
+		.max_rate = ULONG_MAX,
+	};
+
+	KUNIT_EXPECT_EQ(test, applnco_determine_rate(NULL, &req), -EINVAL);
+	req.min_rate = 0;
+	req.max_rate = 219512;
+	KUNIT_EXPECT_EQ(test, applnco_determine_rate(NULL, &req), -EINVAL);
+	req.max_rate = 219513;
 	KUNIT_ASSERT_EQ(test, applnco_determine_rate(NULL, &req), 0);
-	KUNIT_EXPECT_EQ(test, req.rate, ULONG_MAX / (2 * COARSE_DIV_OFFSET));
+	KUNIT_EXPECT_EQ(test, req.rate, 219513UL);
+}
+
+static void applnco_test_rate_roundtrip(struct kunit *test)
+{
+	static const unsigned long rates[] = {
+		219513, 11289600, 12288000, 24576000, 148500000, 225000000,
+	};
+	struct applnco_regs regs = { .ctrl = CTRL_ENABLE };
+	struct applnco_channel chan = { .base = (__force void __iomem *)&regs };
+	unsigned int i;
+
+	chan.tbl = kunit_kzalloc(test, sizeof(*chan.tbl), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, chan.tbl);
+	applnco_compute_tables(chan.tbl);
+	spin_lock_init(&chan.lock);
+
+	/* A divisor of 2^32 + 8 must not alias the smallest legal divisor. */
+	KUNIT_EXPECT_EQ(test, applnco_set_rate(&chan.hw, 1, BIT(31) + 4), -EINVAL);
+	KUNIT_EXPECT_EQ(test, applnco_set_rate(&chan.hw, 0, 900000000), -EINVAL);
+	KUNIT_EXPECT_EQ(test, regs.accinit, 0U);
+
+	for (i = 0; i < ARRAY_SIZE(rates); i++) {
+		KUNIT_ASSERT_EQ(test, applnco_set_rate(&chan.hw, rates[i], 900000000), 0);
+		KUNIT_EXPECT_EQ(test, applnco_recalc_rate(&chan.hw, 900000000), rates[i]);
+		KUNIT_EXPECT_TRUE(test, applnco_is_enabled(&chan.hw));
+	}
+
+#ifdef CONFIG_64BIT
+	/* Exact division with INC2 = INT_MIN overflows a 64-bit numerator. */
+	KUNIT_ASSERT_EQ(test, applnco_set_rate(&chan.hw, BIT(31), BIT(33)), 0);
+	KUNIT_EXPECT_EQ(test, applnco_recalc_rate(&chan.hw, BIT(33)), BIT(31));
+	KUNIT_EXPECT_EQ(test, applnco_set_rate(&chan.hw, BIT(31) + 1, BIT(33) + 4), -EINVAL);
+#endif
 }
 
 static struct kunit_case applnco_test_cases[] = {
+	KUNIT_CASE(applnco_test_rate_limits),
+	KUNIT_CASE(applnco_test_rate_roundtrip),
 	KUNIT_CASE(applnco_test_determine_rate_bounds),
 	KUNIT_CASE(applnco_test_determine_rate_nco_ref),
 	{}

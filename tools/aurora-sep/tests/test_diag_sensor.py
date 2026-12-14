@@ -59,6 +59,7 @@ static inline bool atomic_try_cmpxchg(atomic_t *v, int *old, int new_)
 #define atomic_xchg(v, i) __atomic_exchange_n(&(v)->counter, (i), __ATOMIC_SEQ_CST)
 typedef struct { int64_t counter; } atomic64_t;
 #define atomic64_read(v) __atomic_load_n(&(v)->counter, __ATOMIC_SEQ_CST)
+#define atomic64_set(v, i) __atomic_store_n(&(v)->counter, (i), __ATOMIC_SEQ_CST)
 static inline int64_t atomic64_cmpxchg(atomic64_t *v, int64_t old, int64_t new_)
 {
     __atomic_compare_exchange_n(&v->counter, &old, new_, false,

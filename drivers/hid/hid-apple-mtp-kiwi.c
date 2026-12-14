@@ -51,6 +51,9 @@
 #include <linux/soc/apple/panel-notch.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+#include <kunit/static_stub.h>
+#endif
 
 #include "hid-ids.h"
 
@@ -114,6 +117,7 @@ struct kiwi {
 	int res_x, res_y;
 	u32 notch_band;	/* ABS_Y positions hidden above the picture, 0: none */
 	spinlock_t lock;	/* serialises kiwi_raw_event() against kiwi_input_open() */
+	bool input_ready;	/* protected by lock: input device is registered */
 	bool have_base;
 	int rowmean[KIWI_ROWS];	/* per-row mean of the last frame, pre-removal */
 	u8 cand_hot[(KIWI_CELLS + 7) / 8];	/* hot-cell map of the baseline candidate */
@@ -976,10 +980,12 @@ static int kiwi_raw_event(struct hid_device *hdev, struct hid_report *report,
 
 	spin_lock_irqsave(&k->lock, flags);
 	k->rx_reports++;
-	if (size == KIWI_FRAME_SIZE && data[0] == KIWI_MAGIC)
-		kiwi_frame(k, data);
-	else
+	if (size == KIWI_FRAME_SIZE && data[0] == KIWI_MAGIC) {
+		if (k->input_ready)
+			kiwi_frame(k, data);
+	} else {
 		k->rx_bad++;
+	}
 	spin_unlock_irqrestore(&k->lock, flags);
 	return 0;
 }
@@ -1043,9 +1049,58 @@ static struct input_dev *kiwi_alloc_input(struct hid_device *hdev, struct kiwi *
 	return input;
 }
 
+static int kiwi_hid_parse(struct hid_device *hdev)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(kiwi_hid_parse, hdev);
+#endif
+	return hid_parse(hdev);
+}
+
+static int kiwi_hid_hw_start(struct hid_device *hdev, unsigned int connect_mask)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(kiwi_hid_hw_start, hdev, connect_mask);
+#endif
+	return hid_hw_start(hdev, connect_mask);
+}
+
+static void kiwi_hid_hw_stop(struct hid_device *hdev)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(kiwi_hid_hw_stop, hdev);
+#endif
+	hid_hw_stop(hdev);
+}
+
+static int kiwi_input_register(struct input_dev *input)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(kiwi_input_register, input);
+#endif
+	return input_register_device(input);
+}
+
+static void kiwi_input_unregister(struct input_dev *input)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(kiwi_input_unregister, input);
+#endif
+	input_unregister_device(input);
+}
+
+static struct dentry *kiwi_debugfs_create_dir(struct hid_device *hdev)
+{
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+	KUNIT_STATIC_STUB_REDIRECT(kiwi_debugfs_create_dir, hdev);
+#endif
+	return debugfs_create_dir("hid-apple-mtp-kiwi", NULL);
+}
+
 static int kiwi_probe(struct hid_device *hdev, const struct hid_device_id *id)
 {
 	struct kiwi *kiwi;
+	unsigned long flags;
 	u32 size_x, size_y, mm_x, mm_y;
 	int ret;
 
@@ -1067,18 +1122,29 @@ static int kiwi_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	spin_lock_init(&kiwi->lock);
 	hid_set_drvdata(hdev, kiwi);
 
-	ret = hid_parse(hdev);
+	ret = kiwi_hid_parse(hdev);
 	if (ret)
 		return ret;
 
 	kiwi->input = kiwi_alloc_input(hdev, kiwi);
 	if (!kiwi->input)
 		return -ENOMEM;
-	ret = input_register_device(kiwi->input);
+
+	ret = kiwi_hid_hw_start(hdev, HID_CONNECT_HIDRAW);
 	if (ret)
 		return ret;
 
-	kiwi->dbg = debugfs_create_dir("hid-apple-mtp-kiwi", NULL);
+	ret = kiwi_input_register(kiwi->input);
+	if (ret) {
+		kiwi_hid_hw_stop(hdev);
+		return ret;
+	}
+
+	spin_lock_irqsave(&kiwi->lock, flags);
+	kiwi->input_ready = true;
+	spin_unlock_irqrestore(&kiwi->lock, flags);
+
+	kiwi->dbg = kiwi_debugfs_create_dir(hdev);
 	debugfs_create_u64("drop_hold", 0444, kiwi->dbg, &kiwi->drop_hold);
 	debugfs_create_u64("skip_frames", 0444, kiwi->dbg, &kiwi->skip_frames);
 	debugfs_create_u64("base_retakes", 0444, kiwi->dbg, &kiwi->base_retakes);
@@ -1088,19 +1154,23 @@ static int kiwi_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	debugfs_create_u64("input_frames", 0444, kiwi->dbg, &kiwi->input_frames);
 	debugfs_create_u64("hot_resyncs", 0444, kiwi->dbg, &kiwi->hot_resyncs);
 
-	return hid_hw_start(hdev, HID_CONNECT_HIDRAW);
+	return 0;
 }
 
 static void kiwi_remove(struct hid_device *hdev)
 {
 	struct kiwi *k = hid_get_drvdata(hdev);
+	unsigned long flags;
 
 	debugfs_remove_recursive(k->dbg);
+	spin_lock_irqsave(&k->lock, flags);
+	k->input_ready = false;
+	spin_unlock_irqrestore(&k->lock, flags);
 	/* stop the transport first: a frame still in flight would otherwise
 	 * reach kiwi_report() on an already unregistered input device
 	 */
-	hid_hw_stop(hdev);
-	input_unregister_device(k->input);
+	kiwi_hid_hw_stop(hdev);
+	kiwi_input_unregister(k->input);
 }
 
 static const struct hid_device_id kiwi_devices[] = {
@@ -1122,3 +1192,295 @@ module_hid_driver(kiwi_driver);
 
 MODULE_DESCRIPTION("Apple MTP touch-screen (kiwi) interface");
 MODULE_LICENSE("GPL");
+
+#if IS_BUILTIN(CONFIG_KUNIT) && !defined(MODULE)
+#include <kunit/test.h>
+#include <linux/device/devres.h>
+#include <linux/dcache.h>
+
+struct kiwi_test_state {
+	struct hid_device *hdev;
+	struct dentry *dbg_parent;
+	void *devres_grp;
+	int parse_ret;
+	int start_ret;
+	int input_reg_ret;
+	unsigned int seq;
+	unsigned int start_seq;
+	unsigned int input_reg_seq;
+	unsigned int stop_seq;
+	unsigned int input_unreg_seq;
+	unsigned int input_reg_calls;
+	unsigned int stop_calls;
+	unsigned int input_unreg_calls;
+	unsigned int dbg_create_calls;
+	u8 *early_frame;
+	bool saw_hot_at_reg;
+	u64 rx_reports_at_reg;
+};
+
+static struct kiwi_test_state *kiwi_test_ctx;
+
+static const struct property_entry kiwi_test_props[] = {
+	PROPERTY_ENTRY_U32("touchscreen-size-x", 3024),
+	PROPERTY_ENTRY_U32("touchscreen-size-y", 1986),
+	PROPERTY_ENTRY_U32("touchscreen-x-mm", 302),
+	PROPERTY_ENTRY_U32("touchscreen-y-mm", 198),
+	{ }
+};
+
+static const struct software_node kiwi_test_swnode = {
+	.name = "kiwi-test",
+	.properties = kiwi_test_props,
+};
+
+static int kiwi_test_hid_parse(struct hid_device *hdev)
+{
+	struct kiwi_test_state *st = kiwi_test_ctx;
+
+	if (!st || hdev != st->hdev)
+		return hid_parse(hdev);
+	return st->parse_ret;
+}
+
+static int kiwi_test_hid_hw_start(struct hid_device *hdev,
+				  unsigned int connect_mask)
+{
+	struct kiwi_test_state *st = kiwi_test_ctx;
+
+	if (!st || hdev != st->hdev)
+		return hid_hw_start(hdev, connect_mask);
+	st->start_seq = ++st->seq;
+	if (!st->start_ret && st->early_frame)
+		kiwi_raw_event(hdev, NULL, st->early_frame, KIWI_FRAME_SIZE);
+	return st->start_ret;
+}
+
+static void kiwi_test_hid_hw_stop(struct hid_device *hdev)
+{
+	struct kiwi_test_state *st = kiwi_test_ctx;
+
+	if (!st || hdev != st->hdev) {
+		hid_hw_stop(hdev);
+		return;
+	}
+	st->stop_calls++;
+	st->stop_seq = ++st->seq;
+}
+
+static int kiwi_test_input_register(struct input_dev *input)
+{
+	struct kiwi_test_state *st = kiwi_test_ctx;
+	struct kiwi *k;
+
+	if (!st || input->dev.parent != &st->hdev->dev)
+		return input_register_device(input);
+	st->input_reg_calls++;
+	st->input_reg_seq = ++st->seq;
+	k = hid_get_drvdata(st->hdev);
+	if (k) {
+		st->rx_reports_at_reg = k->rx_reports;
+		st->saw_hot_at_reg = k->have_hot;
+	}
+	return st->input_reg_ret;
+}
+
+static void kiwi_test_input_unregister(struct input_dev *input)
+{
+	struct kiwi_test_state *st = kiwi_test_ctx;
+
+	if (!st || input->dev.parent != &st->hdev->dev) {
+		input_unregister_device(input);
+		return;
+	}
+	st->input_unreg_calls++;
+	st->input_unreg_seq = ++st->seq;
+}
+
+static struct dentry *kiwi_test_debugfs_create_dir(struct hid_device *hdev)
+{
+	struct kiwi_test_state *st = kiwi_test_ctx;
+
+	if (!st || hdev != st->hdev)
+		return debugfs_create_dir("hid-apple-mtp-kiwi", NULL);
+	st->dbg_create_calls++;
+	if (!st->dbg_parent)
+		return ERR_PTR(-ENODEV);
+	return debugfs_create_dir("hid-apple-mtp-kiwi", st->dbg_parent);
+}
+
+static void kiwi_test_cleanup(void *data)
+{
+	struct kiwi_test_state *st = data;
+
+	kiwi_test_ctx = NULL;
+	debugfs_remove_recursive(st->dbg_parent);
+	st->dbg_parent = NULL;
+	if (st->hdev) {
+		if (st->devres_grp) {
+			devres_release_group(&st->hdev->dev, st->devres_grp);
+			st->devres_grp = NULL;
+		}
+		device_remove_software_node(&st->hdev->dev);
+		put_device(&st->hdev->dev);
+		st->hdev = NULL;
+	}
+}
+
+static struct kiwi_test_state *kiwi_test_setup(struct kunit *test)
+{
+	struct kiwi_test_state *st;
+	int ret;
+
+	st = kunit_kzalloc(test, sizeof(*st), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, st);
+
+	st->hdev = hid_allocate_device();
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, st->hdev);
+	ret = device_add_software_node(&st->hdev->dev, &kiwi_test_swnode);
+	if (ret) {
+		put_device(&st->hdev->dev);
+		st->hdev = NULL;
+		KUNIT_FAIL_AND_ABORT(test, "device_add_software_node failed: %d", ret);
+	}
+	st->devres_grp = devres_open_group(&st->hdev->dev, NULL, GFP_KERNEL);
+	if (!st->devres_grp) {
+		device_remove_software_node(&st->hdev->dev);
+		put_device(&st->hdev->dev);
+		st->hdev = NULL;
+		KUNIT_FAIL_AND_ABORT(test, "devres_open_group failed");
+	}
+	if (IS_ENABLED(CONFIG_DEBUG_FS)) {
+		st->dbg_parent = debugfs_create_dir(test->name, NULL);
+		if (IS_ERR_OR_NULL(st->dbg_parent))
+			st->dbg_parent = NULL;
+	}
+	kiwi_test_ctx = st;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, kiwi_test_cleanup, st),
+			0);
+
+	kunit_activate_static_stub(test, kiwi_hid_parse, kiwi_test_hid_parse);
+	kunit_activate_static_stub(test, kiwi_hid_hw_start,
+				   kiwi_test_hid_hw_start);
+	kunit_activate_static_stub(test, kiwi_hid_hw_stop,
+				   kiwi_test_hid_hw_stop);
+	kunit_activate_static_stub(test, kiwi_input_register,
+				   kiwi_test_input_register);
+	kunit_activate_static_stub(test, kiwi_input_unregister,
+				   kiwi_test_input_unregister);
+	kunit_activate_static_stub(test, kiwi_debugfs_create_dir,
+				   kiwi_test_debugfs_create_dir);
+	return st;
+}
+
+static void kiwi_test_probe_start_failure_no_debugfs_leak(struct kunit *test)
+{
+	struct kiwi_test_state *st = kiwi_test_setup(test);
+	struct dentry *d;
+
+	st->start_ret = -EIO;
+	KUNIT_EXPECT_EQ(test, kiwi_probe(st->hdev, NULL), -EIO);
+
+	/* Driver core releases devm allocations immediately on probe failure. */
+	devres_release_group(&st->hdev->dev, st->devres_grp);
+	st->devres_grp = NULL;
+
+	/* No debugfs directory may survive probe failure, nor premature input reg. */
+	KUNIT_EXPECT_EQ(test, st->dbg_create_calls, 0U);
+	if (IS_ENABLED(CONFIG_DEBUG_FS) && st->dbg_parent) {
+		d = debugfs_lookup("hid-apple-mtp-kiwi", st->dbg_parent);
+		KUNIT_EXPECT_TRUE(test, IS_ERR_OR_NULL(d));
+		if (!IS_ERR_OR_NULL(d))
+			dput(d);
+	}
+	KUNIT_EXPECT_EQ(test, st->input_reg_calls, 0U);
+}
+
+static void kiwi_test_probe_orders_start_before_input(struct kunit *test)
+{
+	struct kiwi_test_state *st = kiwi_test_setup(test);
+	struct dentry *d;
+
+	st->input_reg_ret = -ENOMEM;
+	KUNIT_EXPECT_EQ(test, kiwi_probe(st->hdev, NULL), -ENOMEM);
+
+	/* Transport must start before input registration and stop on error. */
+	KUNIT_EXPECT_GT(test, st->start_seq, 0U);
+	KUNIT_EXPECT_GT(test, st->input_reg_seq, st->start_seq);
+	KUNIT_EXPECT_EQ(test, st->stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st->dbg_create_calls, 0U);
+	if (IS_ENABLED(CONFIG_DEBUG_FS) && st->dbg_parent) {
+		d = debugfs_lookup("hid-apple-mtp-kiwi", st->dbg_parent);
+		KUNIT_EXPECT_TRUE(test, IS_ERR_OR_NULL(d));
+		if (!IS_ERR_OR_NULL(d))
+			dput(d);
+	}
+}
+
+static void kiwi_test_raw_event_gated_and_clean_remove(struct kunit *test)
+{
+	struct kiwi_test_state *st = kiwi_test_setup(test);
+	struct dentry *d;
+	struct kiwi *k;
+	u8 *frame;
+
+	frame = kunit_kzalloc(test, KIWI_FRAME_SIZE, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, frame);
+	frame[0] = KIWI_MAGIC;
+	st->early_frame = frame;
+
+	KUNIT_ASSERT_EQ(test, kiwi_probe(st->hdev, NULL), 0);
+	k = hid_get_drvdata(st->hdev);
+	KUNIT_ASSERT_NOT_NULL(test, k);
+
+	/* Early frame during hid_hw_start() must not run kiwi_frame() before input reg. */
+	KUNIT_EXPECT_GT(test, st->start_seq, 0U);
+	KUNIT_EXPECT_GT(test, st->input_reg_seq, st->start_seq);
+	KUNIT_EXPECT_EQ(test, st->rx_reports_at_reg, 1ULL);
+	KUNIT_EXPECT_FALSE(test, st->saw_hot_at_reg);
+
+	/* Once probe finishes, debugfs exists and frames process normally. */
+	KUNIT_EXPECT_EQ(test, st->dbg_create_calls, 1U);
+	if (IS_ENABLED(CONFIG_DEBUG_FS) && st->dbg_parent) {
+		d = debugfs_lookup("hid-apple-mtp-kiwi", st->dbg_parent);
+		KUNIT_EXPECT_FALSE(test, IS_ERR_OR_NULL(d));
+		if (!IS_ERR_OR_NULL(d))
+			dput(d);
+	}
+
+	kiwi_raw_event(st->hdev, NULL, frame, KIWI_FRAME_SIZE);
+	KUNIT_EXPECT_EQ(test, k->rx_reports, 2ULL);
+	KUNIT_EXPECT_TRUE(test, k->have_hot);
+	KUNIT_EXPECT_EQ(test, k->cand_age, 1);
+
+	/* Remove must drop debugfs, stop transport before unregistering input, and gate frames. */
+	kiwi_remove(st->hdev);
+	KUNIT_EXPECT_EQ(test, st->stop_calls, 1U);
+	KUNIT_EXPECT_EQ(test, st->input_unreg_calls, 1U);
+	KUNIT_EXPECT_LT(test, st->stop_seq, st->input_unreg_seq);
+	if (IS_ENABLED(CONFIG_DEBUG_FS) && st->dbg_parent) {
+		d = debugfs_lookup("hid-apple-mtp-kiwi", st->dbg_parent);
+		KUNIT_EXPECT_TRUE(test, IS_ERR_OR_NULL(d));
+		if (!IS_ERR_OR_NULL(d))
+			dput(d);
+	}
+
+	kiwi_raw_event(st->hdev, NULL, frame, KIWI_FRAME_SIZE);
+	KUNIT_EXPECT_EQ(test, k->cand_age, 1);
+}
+
+static struct kunit_case kiwi_test_cases[] = {
+	KUNIT_CASE(kiwi_test_probe_start_failure_no_debugfs_leak),
+	KUNIT_CASE(kiwi_test_probe_orders_start_before_input),
+	KUNIT_CASE(kiwi_test_raw_event_gated_and_clean_remove),
+	{}
+};
+
+static struct kunit_suite kiwi_test_suite = {
+	.name = "hid-apple-mtp-kiwi",
+	.test_cases = kiwi_test_cases,
+};
+
+kunit_test_suite(kiwi_test_suite);
+#endif

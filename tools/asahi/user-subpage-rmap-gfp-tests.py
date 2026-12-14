@@ -207,6 +207,7 @@ struct folio {
 	struct page page;
 	unsigned long index;
 	void *mapping;
+	unsigned int order;
 	bool locked;
 	bool anon;
 	bool ksm;
@@ -215,6 +216,16 @@ struct folio {
 	bool swapbacked;
 };
 #define VM_BUG_ON_FOLIO(cond, f) assert(!(cond))
+static struct folio *page_folio(struct page *p)
+{
+	return container_of(p, struct folio, page);
+}
+static unsigned long page_pgoff(const struct folio *f, const struct page *p)
+{
+	return f->index + (unsigned long)(p - &f->page);
+}
+static unsigned int folio_order(const struct folio *f) { return f->order; }
+static bool folio_test_large(const struct folio *f) { return f->order > 0; }
 static bool folio_test_locked(const struct folio *f) { return f->locked; }
 static bool folio_test_anon(const struct folio *f) { return f->anon; }
 static bool folio_test_ksm(const struct folio *f) { return f->ksm; }
@@ -288,7 +299,7 @@ struct mm_subpage {
 
 struct mm_subpage_owner {
 	struct mm_subpage_pool *pool;
-	struct folio *folio;
+	struct page *page;
 	struct anon_vma *anon_root;
 	struct mm_subpage_rmap *rmap;
 	unsigned int shift;
@@ -296,6 +307,11 @@ struct mm_subpage_owner {
 	bool droppable;
 	struct mm_subpage slots[SUBPAGES_PER_PAGE];
 };
+
+static struct folio *owner_folio(const struct mm_subpage_owner *owner)
+{
+	return page_folio(owner->page);
+}
 
 struct subpage_retired_root;
 struct mm_subpage_move {
@@ -310,7 +326,8 @@ struct mm_subpage_move {
 static unsigned int mm_subpage_offset(const struct mm_subpage *s) { return s->index << s->shift; }
 static unsigned int mm_subpage_shift(const struct mm_subpage *s) { return s->shift; }
 static unsigned long mm_subpage_size(const struct mm_subpage *s) { return 1UL << s->shift; }
-static struct folio *mm_subpage_folio(struct mm_subpage *s) { return s->owner->folio; }
+static struct page *mm_subpage_page(struct mm_subpage *s) { return s->owner->page; }
+static struct folio *mm_subpage_folio(struct mm_subpage *s) { return owner_folio(s->owner); }
 static struct anon_vma *mm_subpage_anon_root(const struct mm_subpage *s) { return s->owner->anon_root; }
 static bool mm_subpage_is_droppable(const struct mm_subpage *s) { return s->owner->droppable; }
 static void mm_subpage_hold_anon_root(struct mm_subpage *s, struct anon_vma *r, bool d)
@@ -347,7 +364,7 @@ static void init_owner(struct mm_subpage_pool *pool, struct folio *folio,
 	memset(owner, 0, sizeof(*owner));
 	folio->locked = true;
 	owner->pool = pool;
-	owner->folio = folio;
+	owner->page = &folio->page;
 	owner->shift = SUBPAGE_SHIFT;
 	for (unsigned int i = 0; i < SUBPAGES_PER_PAGE; i++) {
 		owner->slots[i].owner = owner;

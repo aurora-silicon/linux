@@ -133,6 +133,23 @@
 	/delete-property/ power-domains;
 };
 
+&i2c0 {
+	status = "okay";
+};
+
+&i2c4 {
+	status = "okay";
+};
+
+/* The Air policy keeps the HDMI and card reader buses off. */
+&ps_i2c0 {
+	status = "okay";
+};
+
+&ps_i2c4 {
+	status = "okay";
+};
+
 &sound_jack {
 	compatible = "apple,j604-macaudio-jack", "apple,macaudio";
 	model = "MacBook Pro J604 Jack";
@@ -140,6 +157,8 @@
 
 &aop_audio {
 	apple,chassis-name = "J604";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 	apple,machine-kind = "MacBook Pro";
 };
 
@@ -158,6 +177,7 @@
 		SDZ-supply = <&speaker_sdz>;
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
+		apple,shutdown-dance;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Left Woofer 1";
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
@@ -171,6 +191,7 @@
 		SDZ-supply = <&speaker_sdz>;
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
+		apple,shutdown-dance;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Left Woofer 2";
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
@@ -184,6 +205,7 @@
 		SDZ-supply = <&speaker_sdz>;
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
+		apple,shutdown-dance;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Left Tweeter";
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
@@ -197,6 +219,7 @@
 		SDZ-supply = <&speaker_sdz>;
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
+		apple,shutdown-dance;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Right Woofer 1";
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
@@ -210,6 +233,7 @@
 		SDZ-supply = <&speaker_sdz>;
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
+		apple,shutdown-dance;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Right Woofer 2";
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
@@ -223,6 +247,7 @@
 		SDZ-supply = <&speaker_sdz>;
 		apple,sdz-group-fail-closed;
 		apple,deferred-shutdown;
+		apple,shutdown-dance;
 		#sound-dai-cells = <0>;
 		sound-name-prefix = "Right Tweeter";
 		interrupts-extended = <&pinctrl_ap 14 IRQ_TYPE_LEVEL_LOW>;
@@ -273,6 +298,13 @@
 					reg = <1>;
 					typec3_connector_ss: endpoint {
 						remote-endpoint = <&atcphy3_typec_lanes>;
+					};
+				};
+
+				port@2 {
+					reg = <2>;
+					typec3_connector_tbt: endpoint {
+						remote-endpoint = <&usb4_3_acio_tbt>;
 					};
 				};
 			};
@@ -334,6 +366,15 @@
 	/* ADT /arm-io/wlan module-instance */
 	brcm,board-type = "apple,guam";
 	wakeup-source;
+};
+
+/* The SMC's wake reasons (J604 ADT, smc-pmu event_name-bitN). */
+&smc {
+	apple,wake-reasons = <0 8 9 10 11 12 13 40 41 42 43 44 45 48>;
+	apple,wake-reason-names = "pwrbtn", "lid", "sdconn", "codec", "charger",
+				  "ipd", "wifibt", "acattach", "acdetach",
+				  "USB-C_plug", "USB2_plug", "USB2_wake", "aupo",
+				  "rtc";
 };
 
 &bluetooth0 {
@@ -405,10 +446,47 @@
 
 /*
  * The SD card reader, a GL9755 (ADT pci-bridge2/pcie-sdreader), powered by
- * the SMC's gP19 (function-sd_pwr_en).
+ * the SMC's gP19 (function-sd_pwr_en). Its stream is SID 1 on dart-apcie2
+ * (ADT pcie-sdreader iommu-parent mapper-apcie2, reg 1); the port runs
+ * ordinary RID-to-SID routing next to the managed radio port.
+ *
+ * Explicit status = "okay" is required on ps_apcie_gp and ps_apcie_sys_gp
+ * so t8132_pmgr_policy() does not inject status = "disabled" from the J713
+ * baseline and block dart_apcie2 from probing; keep ps_apcie_sys_gp
+ * always-on while pcie0 has no explicit power-domains reference.
+ *
+ * The GL9755's card detect and write protect are active high (ADT
+ * pcie-sdreader card-detect-polarity and write-protect-polarity = 1).
  */
+&ps_apcie_gp {
+	apple,always-on;
+	status = "okay";
+};
+
+&ps_apcie_sys_gp {
+	apple,always-on;
+	status = "okay";
+};
+
 &port02 {
 	pwren-gpios = <&smc_gpio 0x19 GPIO_ACTIVE_HIGH>;
+	status = "okay";
+
+	sdhci0: mmc@0,0 {
+		compatible = "pci17a0,9755";
+		reg = <0x20000 0 0 0 0>;
+		cd-inverted;
+		wp-inverted;
+	};
+};
+
+&dart_apcie2 {
+	status = "okay";
+};
+
+&pcie0 {
+	iommu-map = <0x100 &dart_apcie0 1 2>,
+		    <0x200 &dart_apcie2 1 1>;
 };
 
 /*
@@ -439,13 +517,11 @@
  * read returns sixteen zero bytes and apple_sep gates the sensor.
  */
 &mesa {
+	compatible = "apple,mesa-r3-fingerprint", "apple,mesa-fingerprint";
 	/delete-property/ spi-cpol;
 	spi-cpha;
-	/*
-	 * Per-device factory data from this Mac's own iBoot system container:
-	 * the calibration, and the signed root key the nonce session loads.
-	 */
-	firmware-name = "apple/mesacal-j604.bin", "apple/msrk-j604.bin";
+	/* Per-device factory data from this Mac's own iBoot system container. */
+	firmware-name = "apple/mesacal-j604.bin";
 };
 
 #include "hwmon-common.dtsi"
@@ -575,11 +651,11 @@
 	mux-controls = <&atc0_dpxbar 0>, <&atc1_dpxbar 0>,
 		       <&atc0_dpxbar 1>, <&atc0_dpxbar 2>,
 		       <&atc1_dpxbar 1>, <&atc1_dpxbar 2>,
-		       <&atc3_dpxbar 0>;
+		       <&atc3_dpxbar 0>, <&atc3_dpxbar 1>, <&atc3_dpxbar 2>;
 	mux-control-names = "typec0", "typec1",
 			    "typec0-dpin0", "typec0-dpin1",
 			    "typec1-dpin0", "typec1-dpin1",
-			    "typec2";
+			    "typec2", "typec2-dpin0", "typec2-dpin1";
 	apple,typec-mux-indices = <2 2 2>;
 	apple,typec-dptx-phys = <0 1 3>;
 
@@ -640,11 +716,11 @@
 	mux-controls = <&atc0_dpxbar 0>, <&atc1_dpxbar 0>,
 		       <&atc0_dpxbar 1>, <&atc0_dpxbar 2>,
 		       <&atc1_dpxbar 1>, <&atc1_dpxbar 2>,
-		       <&atc3_dpxbar 0>;
+		       <&atc3_dpxbar 0>, <&atc3_dpxbar 1>, <&atc3_dpxbar 2>;
 	mux-control-names = "typec0", "typec1",
 			    "typec0-dpin0", "typec0-dpin1",
 			    "typec1-dpin0", "typec1-dpin1",
-			    "typec2";
+			    "typec2", "typec2-dpin0", "typec2-dpin1";
 	apple,typec-mux-indices = <4 4 4>;
 	apple,typec-dptx-phys = <0 1 3>;
 
@@ -779,3 +855,89 @@
 };
 
 #include "t8132-j713-j715-dpaudio.dtsi"
+
+/*
+ * USB4/Thunderbolt host routers. ACIO0 behind "USB-C Left Front" (hpm0, ATC0)
+ * and ACIO1 behind "USB-C Left Rear" (hpm1, ATC1) are wired as on the J713;
+ * ACIO3 behind "USB-C Right" (hpm3, ATC3) as on the J773g. The J604 ADT
+ * carries the same link, PCIe adapter and NHI tunables and DROMs as those
+ * boards for all three routers.
+ */
+#include "t8132-j713-usb4.dtsi"
+#include "t8132-j713-usb4-tunables.dtsi"
+#include "t8132-j773g-usb4-tunables.dtsi"
+
+/ {
+	aliases {
+		usb4-3-acio = &usb4_3_acio;
+		usb4-3-nhi = &usb4_3_nhi;
+		usb4-3-pcie-adapter = &usb4_3_acio;
+	};
+};
+
+&ps_atc3_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio {
+	status = "okay";
+};
+
+&ps_atc3_cio_pcie {
+	status = "okay";
+};
+
+&ps_atc3_cio_usb {
+	status = "okay";
+};
+
+&usb4_3_mbox {
+	status = "okay";
+};
+
+&usb4_3_acio {
+	status = "okay";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* 1: USB4 port */
+		port@1 {
+			reg = <1>;
+			usb4_3_acio_tbt: endpoint {
+				remote-endpoint = <&typec3_connector_tbt>;
+			};
+		};
+	};
+};
+
+#include "macbook-pro-14-lcd-camera-cutout.dtsi"
+
+/*
+ * J604 CLPC per-cluster all-core and sustained CPU-rail limits (applied
+ * outside the low-power platform profile, i.e. balanced and performance on
+ * both AC and battery; J604 has no High Power mode):
+ * - P-cluster all-core ceiling 3936 MHz, sustained floor 3096 MHz.
+ * - E-cluster ceiling 2808 MHz only while E is near saturation and P-cores
+ *   are busy across the 100 ms window (avoiding the 2892 MHz power cliff
+ *   while leaving E-only and partial-E workloads uncapped).
+ * - Sustained CPU power target 13.5 W summed across the CPU cluster rails
+ *   (PP0b P-cluster + PPbb E-cluster, excluding GPU PP1b and display).
+ * - Wiring apple,smc also enables the existing low-power SMC PHPC power
+ *   budgeting loop whenever the boot loader passes Low Power mode values.
+ */
+&cpufreq_e {
+	apple,slow-cluster-busy-max-mhz = <2808>;
+};
+
+&cpufreq_p {
+	apple,all-core-frequency-max-mhz = <3936>;
+	apple,sustained-frequency-min-mhz = <3096>;
+};
+
+&clpc {
+	apple,smc = <&smc>;
+	apple,sustained-power-key-ids = "PP0b", "PPbb";
+	apple,sustained-power-mw = <13500>;
+};
