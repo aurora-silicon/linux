@@ -1160,6 +1160,25 @@ int dcp_iboot_suspend(struct apple_dcp *dcp)
 			if (!(readl(ib->coproc + DCP_IBOOT_CPU_CONTROL) &
 			      DCP_IBOOT_CPU_CONTROL_RUN))
 				return 0;
+			/*
+			 * Cycle 1 stopped RTKit and detached its mailbox. If
+			 * firmware restarted the dormant DCP on wake, re-attach
+			 * and boot RTKit before sending a new sleep_stop().
+			 */
+			dcp_iboot_darts_dark(ib, false);
+			ret = apple_rtkit_warm_restart(dcp->rtk);
+			if (!ret)
+				ret = apple_rtkit_mbox_restore(dcp->rtk);
+			if (!ret)
+				ret = apple_rtkit_boot(dcp->rtk);
+			if (ret) {
+				dev_warn(dcp->dev,
+					 "dormant iBoot DCP S2R: mailbox restart failed (%d)\n",
+					 ret);
+				apple_rtkit_mailbox_off(dcp->rtk);
+				dcp_iboot_darts_dark(ib, true);
+				return ret;
+			}
 			ib->s2r_stopped = false;
 		}
 		if (!ib->coproc || IS_ERR_OR_NULL(dcp->rtk)) {
@@ -1250,8 +1269,11 @@ int dcp_iboot_suspend(struct apple_dcp *dcp)
 	return 0;
 
 err_poll:
-	if (ib->s2r_was_ready)
+	if (ib->s2r_was_ready) {
 		WRITE_ONCE(ib->ready, true);
+		if (ib->disp.usbc)
+			dcp_iboot_hpd_event(ib);
+	}
 	if (ib->drm.mode_config.poll_enabled)
 		drm_kms_helper_poll_enable(&ib->drm);
 	return ret;
@@ -1262,8 +1284,27 @@ int dcp_iboot_resume(struct apple_dcp *dcp)
 	struct dcp_iboot *ib = dcp->iboot;
 	int ret;
 
-	if (!ib || !ib->s2r_stopped || ib->dormant)
+	if (!ib || !ib->s2r_stopped)
 		return 0;
+
+	if (ib->dormant) {
+		if (!pm_resume_via_firmware() || !ib->coproc_psd ||
+		    !ib->coproc || IS_ERR_OR_NULL(dcp->rtk))
+			return 0;
+		if ((readl(ib->coproc_psd + 0x80) & 7) ||
+		    !(readl(ib->coproc + DCP_IBOOT_CPU_CONTROL) &
+		      DCP_IBOOT_CPU_CONTROL_RUN))
+			return 0;
+		dcp_iboot_darts_dark(ib, false);
+		ret = apple_rtkit_sleep_return(dcp->rtk,
+					       ib->coproc + DCP_IBOOT_CPU_CONTROL);
+		dev_info(dcp->dev, "dormant iBoot DCP S2R resume: ret=%d\n", ret);
+		if (!ret)
+			ib->s2r_stopped = false;
+		else
+			dcp_iboot_darts_dark(ib, true);
+		return 0;
+	}
 
 	if (pm_resume_via_firmware() && ib->coproc_psd) {
 		u32 psd = readl(ib->coproc_psd + 0x80);
@@ -1284,8 +1325,11 @@ int dcp_iboot_resume(struct apple_dcp *dcp)
 	dev_info(dcp->dev, "iBoot DCP S2R resume: ret=%d\n", ret);
 	if (!ret) {
 		ib->s2r_stopped = false;
-		if (ib->s2r_was_ready)
+		if (ib->s2r_was_ready) {
 			WRITE_ONCE(ib->ready, true);
+			if (ib->disp.usbc)
+				dcp_iboot_hpd_event(ib);
+		}
 		if (ib->drm.mode_config.poll_enabled)
 			drm_kms_helper_poll_enable(&ib->drm);
 	} else if (pm_resume_via_firmware()) {
