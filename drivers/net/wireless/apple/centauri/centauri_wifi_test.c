@@ -729,7 +729,6 @@ static void centauri_cqm_rssi_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, U32_MAX, &last, -100), -1);
 }
 
-<<<<<<< HEAD
 /* WPA2 with TKIP only: group, one pairwise suite, PSK, capabilities. */
 static const u8 rsn_tkip[] = {
 	0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,
@@ -796,7 +795,6 @@ static void centauri_mic_failure_key_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, mic_failure_key(0, 0), -1);
 }
 
-<<<<<<< HEAD
 static void centauri_eht_caps_test(struct kunit *test)
 {
 	struct ieee80211_he_cap_elem he = {};
@@ -864,8 +862,8 @@ static void centauri_eht_caps_test(struct kunit *test)
 	/* Truncated element is rejected. */
 	elem[1]--;
 	KUNIT_EXPECT_EQ(test, eht_caps_from_elem(&he, elem, &base), 0U);
-||||||| b146bb268d0a
-=======
+}
+
 static atomic_t centauri_test_kick_runs;
 
 static void centauri_test_link_worker(struct work_struct *work)
@@ -915,7 +913,6 @@ static void centauri_wifi_unregister_quiesces_kick_test(struct kunit *test)
 	centauri_wifi_kick(c);
 	centauri_wifi_unregister(c);
 	KUNIT_EXPECT_EQ(test, atomic_read(&centauri_test_kick_runs), 1);
->>>>>>> 0db87a822c26
 }
 
 static struct kunit_case centauri_wifi_cases[] = {
@@ -940,12 +937,8 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_cqm_rssi_test),
 	KUNIT_CASE(centauri_tkip_test),
 	KUNIT_CASE(centauri_mic_failure_key_test),
-<<<<<<< HEAD
 	KUNIT_CASE(centauri_eht_caps_test),
-||||||| b146bb268d0a
-=======
 	KUNIT_CASE(centauri_wifi_unregister_quiesces_kick_test),
->>>>>>> 0db87a822c26
 	{}
 };
 
