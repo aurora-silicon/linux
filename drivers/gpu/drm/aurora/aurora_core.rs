@@ -14700,7 +14700,9 @@ mod tests {
                 exp_tail,
             );
         }
+    }
 
+    #[test]
     fn test_sg_seek_index_equivalence() {
         assert_eq!(shim::sg_seek_index_selftest(), 0);
     }
@@ -14748,7 +14750,9 @@ mod tests {
         let t8132 = ok!(chip::lookup_by_id(0x8132));
         assert!(t6030.has_flag(chip::CHIP_F_RENDER_BESIDE_LONG_COMPUTE));
         assert!(!t8132.has_flag(chip::CHIP_F_RENDER_BESIDE_LONG_COMPUTE));
+    }
 
+    #[test]
     fn test_sleep_after_commit_and_fabric_snapshot() {
         use fw::{sleep_after_commit, SleepOutcome};
 
@@ -14757,7 +14761,9 @@ mod tests {
         assert_eq!(sleep_after_commit(true, false), SleepOutcome::HoldStopped);
         assert_eq!(sleep_after_commit(true, true), SleepOutcome::Restart);
         assert_eq!(shim::sleep_fabric_selftest(), 0);
+    }
 
+    #[test]
     fn test_classic_governor_fresh_window_after_long_idle() {
         let mut g = power::Governor::new(8);
         let t0 = 1_000_000_000u64;
