@@ -7588,6 +7588,8 @@ static int apple_sleep_enter_prepare(struct apple_sleep *s)
 	if (!ret && xchg(&sleep_refuse_late, false)) {
 		step = "test: refuse_late";
 		ret = -EBUSY;
+		/* The next sleep, from a lid or idle, is a dry run again until asked anew. */
+		WRITE_ONCE(sleep_untested_commit, false);
 		dev_info(s->dev, "test: refused at the last check (refuse_late)\n");
 	}
 	if (ret && s->soc->regions)
