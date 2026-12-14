@@ -958,6 +958,9 @@ ASAHI_TESTS = {
     'g17-render-template-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip_ta_vdm_patch',
                                    'skip_frag_eot_patch', 'skip_key_width_check'), []),
+    'g17-target-gtp6-size-tests.py': [([], PASS)]
+        + mutations('--mutation', ('divisor-24', 'below-macos-floor',
+                                   'under-clear-used', 'page-round-used'), []),
     'g17-m5-render-template-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip_ta_vdm_patch',
                                    'skip_frag_eot_patch', 'skip_common26_shift',
