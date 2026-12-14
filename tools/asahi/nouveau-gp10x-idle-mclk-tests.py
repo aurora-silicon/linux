@@ -97,6 +97,11 @@ def build_source(mutation: str | None) -> str:
         fifo_idle,
     ])
 
+    ram_counter = extract_block(
+        ram_txt,
+        "static bool\ngp100_ram_poll_mask(",
+        "static void\ngp100_ram_fb_flush(",
+    )
     ram_disp_and_park = extract_block(
         ram_txt,
         "bool\ngp100_ram_display_active(",
@@ -191,11 +196,14 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 
+#define U32_MAX UINT32_MAX
 #define BIT(nr) (1U << (nr))
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 #define container_of(ptr, type, member) \
 	((type *)((char *)(ptr) - offsetof(type, member)))
 
+#define GP100_TRIM_FBPA_CNTR_CFG	0x132128
+#define GP100_TRIM_FBPA_CNTR_CNT	0x13212c
 #define GP100_DRAMPLL_REG		0x132000
 #define GP100_TRIM_MCLK_ALT		0x137300
 #define GP100_PPWR_OUTPUT_SET		0x10a7e0
@@ -251,6 +259,7 @@ struct mutex { int locked; };
 static void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = 1; }
 static void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = 0; }
 
+static void udelay(unsigned int us) { (void)us; }
 static void usleep_range(unsigned int a, unsigned int b) { (void)a; (void)b; }
 
 struct nvkm_subdev { struct nvkm_device *device; };
@@ -387,6 +396,8 @@ struct mock_hw {
 	int drampll_switches;
 	bool fail_next_switch;
 	u32 mclk_mhz;
+	u32 counter_cfg, reset_value, raw_count;
+	int counter_writes, starts;
 };
 
 struct nvkm_device {
@@ -404,6 +415,13 @@ static u32 nvkm_rd32(struct nvkm_device *dev, u32 addr)
 {
 	int i;
 
+	if (addr == GP100_TRIM_FBPA_CNTR_CFG)
+		return dev->hw.counter_cfg;
+	if (addr == GP100_TRIM_FBPA_CNTR_CNT) {
+		if (dev->hw.counter_cfg == BIT(24))
+			return dev->hw.reset_value;
+		return dev->hw.raw_count ? dev->hw.raw_count : dev->hw.mclk_mhz * 25;
+	}
 	if (addr == 0x000000) return dev->hw.pmc_boot0;
 	if (addr == 0x000200) return dev->hw.pmc_enable;
 	if (addr == GP100_PGRAPH_STATUS) return 0;
@@ -448,6 +466,12 @@ static u32 nvkm_rd32(struct nvkm_device *dev, u32 addr)
 
 static void nvkm_wr32(struct nvkm_device *dev, u32 addr, u32 val)
 {
+	if (addr == GP100_TRIM_FBPA_CNTR_CFG) {
+		dev->hw.counter_cfg = val;
+		dev->hw.counter_writes++;
+		if (val & BIT(20))
+			dev->hw.starts++;
+	}
 	if (addr == GP100_PFIFO_FB_IFACE) {
 		if ((dev->hw.pfifo_fb_iface & 1U) && !(val & 1U))
 			dev->hw.pfifo_disables++;
@@ -476,17 +500,7 @@ static void gp100_ram_enter_self_refresh(struct nvkm_device *dev, u32 v200)
 	(void)v200;
 }
 
-static bool gp100_ram_poll_mask(struct nvkm_device *dev, u32 addr, u32 mask,
-				u32 val, u32 timeout_us)
-{
-	(void)timeout_us;
-	return (nvkm_rd32(dev, addr) & mask) == val;
-}
-
-static u32 gp100_ram_measure_mclk_mhz(struct nvkm_device *dev)
-{
-	return dev->hw.mclk_mhz;
-}
+""" + ram_counter + r"""
 
 static bool gp100_ram_switch_refmpll(struct nvkm_device *dev, u32 fbpa_mask,
 				     const struct gp100_ram_vbios_cfg *cfg,
@@ -531,6 +545,50 @@ static bool gp100_ram_switch_drampll(struct nvkm_device *dev, u32 fbpa_mask,
 /* ==== EXACT KERNEL CODE UNDER TEST ==== */
 """ + fifo_helpers + "\n" + ram_disp_and_park + "\n" + df_step + r"""
 /* ==== TEST HARNESS ==== */
+
+static void test_ram_counter(void)
+{
+	struct nvkm_device dev = {};
+	struct mock_hw *hw = &dev.hw;
+
+	hw->counter_cfg = 7;
+	hw->mclk_mhz = 403;
+	assert(gp100_ram_measure_mclk_mhz(&dev) == 403);
+	assert(hw->counter_cfg == 7 && hw->counter_writes == 4 && hw->starts == 1);
+
+	/* A stuck counter must not yield its old reading. */
+	hw->reset_value = 25 * 403;
+	assert(!gp100_ram_measure_mclk_mhz(&dev));
+	assert(hw->counter_cfg == 7 && hw->starts == 1);
+	hw->reset_value = U32_MAX;
+	assert(!gp100_ram_measure_mclk_mhz(&dev));
+	assert(hw->counter_cfg == 7 && hw->starts == 1);
+
+	hw->reset_value = 0;
+	hw->raw_count = U32_MAX;
+	assert(!gp100_ram_measure_mclk_mhz(&dev));
+	assert(hw->counter_cfg == 7);
+	hw->raw_count = 0x000fffff;
+	assert(gp100_ram_measure_mclk_mhz(&dev) == 41943);
+
+	hw->counter_cfg = U32_MAX;
+	hw->counter_writes = 0;
+	assert(!gp100_ram_measure_mclk_mhz(&dev));
+	assert(!hw->counter_writes);
+
+	/* On loss, leave the counter alone after the failed sample. */
+	hw->counter_cfg = 7;
+	hw->raw_count = U32_MAX;
+	hw->pmc_boot0 = U32_MAX;
+	assert(!gp100_ram_measure_mclk_mhz(&dev));
+	assert(hw->counter_writes == 2);
+
+	/* A zero timeout exercises the final poll directly. */
+	hw->fb_pause_stat = U32_MAX;
+	assert(!gp100_ram_poll_mask(&dev, GP100_PPWR_OUTPUT_STAT, BIT(2), BIT(2), 0));
+	hw->fb_pause_stat = BIT(2);
+	assert(gp100_ram_poll_mask(&dev, GP100_PPWR_OUTPUT_STAT, BIT(2), BIT(2), 0));
+}
 
 static void test_display_active_guard(void)
 {
@@ -923,6 +981,7 @@ static void test_park_unpark_transitions(void)
 
 int main(void)
 {
+	test_ram_counter();
 	test_display_active_guard();
 	test_idle_mclk_state_machine();
 	test_park_unpark_transitions();

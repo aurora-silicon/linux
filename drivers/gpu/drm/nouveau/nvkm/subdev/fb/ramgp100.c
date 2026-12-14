@@ -27,6 +27,7 @@
 #include <linux/jiffies.h>
 #include <linux/math64.h>
 #include <linux/mutex.h>
+#include <linux/slab.h>
 
 #include <engine/fifo.h>
 #include <subdev/bios.h>
@@ -243,39 +244,54 @@ gp100_ram_poll_mask(struct nvkm_device *device, u32 reg, u32 mask, u32 val,
 		    unsigned int timeout_us)
 {
 	unsigned int i;
+	u32 v;
 
 	for (i = 0; i < timeout_us; i += 5) {
-		u32 v = nvkm_rd32(device, reg);
-
-		if (v == 0xffffffffU)
+		v = nvkm_rd32(device, reg);
+		if (v == U32_MAX)
 			return false;
 		if ((v & mask) == val)
 			return true;
 		udelay(5);
 	}
-	return (nvkm_rd32(device, reg) & mask) == val;
+	v = nvkm_rd32(device, reg);
+	return v != U32_MAX && (v & mask) == val;
 }
 
 static u32
 gp100_ram_measure_mclk_mhz(struct nvkm_device *device)
 {
 	u32 save = nvkm_rd32(device, GP100_TRIM_FBPA_CNTR_CFG);
-	u32 cnt;
+	u32 cnt, mhz = 0;
 	int i;
+
+	if (save == U32_MAX)
+		return 0;
 
 	nvkm_wr32(device, GP100_TRIM_FBPA_CNTR_CFG, BIT(24));
 	for (i = 0; i < 20; i++) {
 		usleep_range(5, 10);
-		if (!nvkm_rd32(device, GP100_TRIM_FBPA_CNTR_CNT))
+		cnt = nvkm_rd32(device, GP100_TRIM_FBPA_CNTR_CNT);
+		if (!cnt || cnt == U32_MAX)
 			break;
 	}
+	/* Only start a measurement after observing the counter at zero. */
+	if (cnt)
+		goto restore;
+
 	nvkm_wr32(device, GP100_TRIM_FBPA_CNTR_CFG,
 		  BIT(20) | BIT(16) | 2700 | 0x30000000);
 	usleep_range(200, 300);
-	cnt = nvkm_rd32(device, GP100_TRIM_FBPA_CNTR_CNT) & 0x000fffff;
+	cnt = nvkm_rd32(device, GP100_TRIM_FBPA_CNTR_CNT);
+	if (cnt != U32_MAX)
+		mhz = ((cnt & 0x000fffff) * 40) / 1000;
+
+restore:
+	if (cnt == U32_MAX && nvkm_rd32(device, 0x000000) == U32_MAX)
+		return 0;
 	nvkm_wr32(device, GP100_TRIM_FBPA_CNTR_CFG, BIT(24));
 	nvkm_wr32(device, GP100_TRIM_FBPA_CNTR_CFG, save);
-	return (cnt * 40) / 1000;
+	return mhz;
 }
 
 static void
@@ -1931,6 +1947,8 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram, bool allow_qdr)
 	struct gp100_refmpll_plan rplan = {};
 	struct gp100_drampll_plan dplan = {};
 	struct gp100_ram_vbios_cfg cfg, boot_cfg;
+	struct gp100_ram_idle *gr = ram->gp100_idle;
+	struct gp100_ram_idle *new_idle __free(kfree) = NULL;
 	struct gp100_ram_saved s = {};
 	u32 fbpa_mask;
 	u32 mclk_before, mclk_after, target_mhz, target_out_mhz;
@@ -2067,6 +2085,12 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram, bool allow_qdr)
 	fbpa_mask = gp100_ram_active_fbpa_mask(device);
 	if (!fbpa_mask)
 		return 0;
+	if (!gr) {
+		/* Reserve the state needed to park MCLK before raising it. */
+		new_idle = kzalloc_obj(*new_idle);
+		if (!new_idle)
+			return 0;
+	}
 
 	if (cfg.use_drampll && !patram_loaded) {
 		ret = gp100_ram_train_load(ram);
@@ -2175,33 +2199,28 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram, bool allow_qdr)
 
 	mclk_after = gp100_ram_measure_mclk_mhz(device);
 	if (pll_ok && train_ok) {
-		struct gp100_ram_idle *gr = ram->gp100_idle;
-
 		if (!gr) {
-			gr = kzalloc_obj(*gr);
-			if (gr) {
-				mutex_init(&gr->mclk_lock);
-				ram->gp100_idle = gr;
-			}
+			gr = no_free_ptr(new_idle);
+			mutex_init(&gr->mclk_lock);
+			ram->gp100_idle = gr;
 		}
-		if (gr) {
-			mutex_lock(&gr->mclk_lock);
-			gr->saved = s;
-			gr->boot_cfg = boot_cfg;
-			gr->high_cfg = cfg;
-			gr->rplan = rplan;
-			gr->dplan = dplan;
-			gr->fbpa_mask = fbpa_mask;
-			gr->boot_mhz = mclk_before;
-			gr->high_mhz = mclk_after;
-			gr->high_200 = final_200;
-			gr->use_drampll = cfg.use_drampll;
-			gr->last_active_jiffies = jiffies;
-			gr->parked = false;
-			gr->transitioning = false;
-			gr->idle_park_ready = true;
-			mutex_unlock(&gr->mclk_lock);
-		}
+
+		mutex_lock(&gr->mclk_lock);
+		gr->saved = s;
+		gr->boot_cfg = boot_cfg;
+		gr->high_cfg = cfg;
+		gr->rplan = rplan;
+		gr->dplan = dplan;
+		gr->fbpa_mask = fbpa_mask;
+		gr->boot_mhz = mclk_before;
+		gr->high_mhz = mclk_after;
+		gr->high_200 = final_200;
+		gr->use_drampll = cfg.use_drampll;
+		gr->last_active_jiffies = jiffies;
+		gr->parked = false;
+		gr->transitioning = false;
+		gr->idle_park_ready = true;
+		mutex_unlock(&gr->mclk_lock);
 	}
 	if (cfg.use_drampll)
 		nvkm_info(subdev,
