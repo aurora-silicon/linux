@@ -129,6 +129,10 @@ pub(crate) struct Packet {
     pub(crate) order: Order,
     pub(crate) completion: Arc<Completion>,
     pub(crate) footprint: Option<Arc<super::hazard::Footprint>>,
+    /// A compute command's hold on its owner's spare compute backing.
+    _claim: Option<super::context::ComputeClaim>,
+    /// A render command's hold on its context's armed render pool.
+    _render_claim: Option<super::freelist::RenderClaim>,
     /// Number of render passes in the submit ioctl that created this packet.
     pub(crate) batch_renders: u16,
     inputs: KVVec<Fence>,
@@ -175,6 +179,8 @@ impl Packet {
         inputs: KVVec<Fence>,
         shared_inputs: Option<super::sync_input::CommandInputs>,
         producers: Option<Producers>,
+        claim: Option<super::context::ComputeClaim>,
+        render_claim: Option<super::freelist::RenderClaim>,
         charge: super::queue::budget::Charge,
     ) -> Result<Arc<Self>> {
         if command.is_none() {
@@ -191,6 +197,8 @@ impl Packet {
             order,
             completion,
             footprint,
+            _claim: claim,
+            _render_claim: render_claim,
             batch_renders,
             inputs,
             shared_inputs,
@@ -418,14 +426,23 @@ fn check_status(fence: &Fence) -> Result {
     }
 }
 
+/// Minimal per-submit inline doorbell lifecycle for [`InlineDoorbellGuard`].
+pub(crate) trait InlineDoorbellBackend {
+    /// Per-submit inline doorbell coalescing state.
+    type InlineDoorbell;
+    fn begin_inline_doorbells(&self) -> Self::InlineDoorbell;
+    /// Flush any deferred inline work doorbell recorded in `doorbells`.
+    fn flush_inline_doorbell(&self, doorbells: &mut Self::InlineDoorbell) -> Result;
+}
+
 /// The backend retains visible packets through exact retirement or processor stop.
 /// It performs all completion signalling after releasing the device mutex.
-pub(crate) trait Backend: Send + Sync {
+pub(crate) trait Backend: InlineDoorbellBackend + Send + Sync {
     /// Device detector retained by render completions after queue teardown.
-    fn input_sources(&self, _inputs: &[crate::file::SyncItem])
+    fn input_sources(&self, _inputs: &super::sync_input::CollectedInputs)
         -> Option<Arc<super::sync_input::Sources>> { None }
     /// Firmware input sources for a render consumer (same-execution M5 queues only).
-    fn render_input_sources(&self, _inputs: &[crate::file::SyncItem])
+    fn render_input_sources(&self, _inputs: &super::sync_input::CollectedInputs)
         -> Option<Arc<super::sync_input::Sources>> { None }
 
     fn feed(&self) -> Option<Arc<super::feed::Feed>> {
@@ -466,6 +483,12 @@ pub(crate) trait Backend: Send + Sync {
     /// Validate compute sizing without reserving a physical channel. Queued
     /// commands may wait on a host signal submitted after this ioctl returns.
     fn ensure_compute(&self, command: &super::command::Validated) -> Result;
+    /// Re-arm a vacated render pool in the client's SUBMIT ioctl before any command is queued,
+    /// so cgroup/capacity refusals fail SUBMIT rather than publication. The returned claim keeps
+    /// the pool armed until each render command holds its own ([`Self::claim_render`]).
+    fn provision_render(&self) -> Result<Option<super::freelist::RenderClaim>> { Ok(None) }
+    /// Per-command hold on the context's armed render pool ([`Self::provision_render`]).
+    fn claim_render(&self) -> Option<super::freelist::RenderClaim> { None }
     fn render_scs_blocks(&self, pages: [u16; 2]) -> Result<usize> {
         if pages != [0; 2] { return Err(EINVAL); }
         Ok(super::fw::freelist::RENDER_BLOCKS)
@@ -497,7 +520,14 @@ pub(crate) trait Backend: Send + Sync {
     /// The watchdog stopped renewing `packet`: it is failed as timed out next, if it is published.
     fn gave_up(&self, _packet: &Arc<Packet>, _why: &super::timeout::GaveUp) {}
     /// Return true only after taking publication ownership and recording its result.
-    fn try_early(&self, packet: &Arc<Packet>) -> bool;
+    /// When `defer_doorbell` is true, an inline direct publication may defer its
+    /// work doorbell into `doorbells` to coalesce with a following same-engine run.
+    fn try_early(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut Self::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> bool;
     /// Non-blocking publication attempt for a queued packet whose dependencies have
     /// signalled. `None` leaves the packet to `prepare()` / `publish()`.
     fn try_publish_queued(&self, _packet: &Arc<Packet>) -> Option<Result> {
@@ -508,6 +538,65 @@ pub(crate) trait Backend: Send + Sync {
         false
     }
     fn count_backlog(&self, packet: &Packet);
+}
+
+/// RAII guard that guarantees any deferred inline work doorbell is rung on
+/// every exit path (engine switch, non-inline command, early error, or loop end).
+pub(crate) struct InlineDoorbellGuard<'a, B: InlineDoorbellBackend> {
+    backend: &'a B,
+    state: B::InlineDoorbell,
+    error: Option<Error>,
+}
+
+impl<'a, B: InlineDoorbellBackend> InlineDoorbellGuard<'a, B> {
+    pub(crate) fn new(backend: &'a B) -> Self {
+        Self {
+            backend,
+            state: backend.begin_inline_doorbells(),
+            error: None,
+        }
+    }
+
+    pub(crate) fn state_mut(&mut self) -> &mut B::InlineDoorbell {
+        &mut self.state
+    }
+
+    /// First-and-last coalescing policy for a contiguous same-engine inline run.
+    ///
+    /// The first command of a run (`active_inline_engine != engine`) rings
+    /// immediately so the GPU wakes while the CPU publishes the rest of the run;
+    /// middle commands (`1..N-2`) defer into the trailing command's ring (`N-1`).
+    pub(crate) fn should_defer(
+        active_inline_engine: Option<Engine>,
+        engine: Option<Engine>,
+        next_same_engine: bool,
+    ) -> bool {
+        engine.is_some() && active_inline_engine == engine && next_same_engine
+    }
+
+    /// Flushes any pending doorbell immediately, latching the first error for [`Self::flush`].
+    pub(crate) fn flush_now(&mut self) {
+        if let Err(error) = self.backend.flush_inline_doorbell(&mut self.state) {
+            if self.error.is_none() {
+                self.error = Some(error);
+            }
+        }
+    }
+
+    /// Flushes any pending doorbell and returns any latched flush error.
+    pub(crate) fn flush(&mut self) -> Result {
+        self.flush_now();
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+impl<B: InlineDoorbellBackend> Drop for InlineDoorbellGuard<'_, B> {
+    fn drop(&mut self) {
+        self.flush_now();
+    }
 }
 
 struct Job<B: Backend> {
@@ -1355,6 +1444,8 @@ impl<B: Backend> Scheduler<B> {
         dependencies: KVVec<Fence>,
         early: bool,
         publication: Option<super::completion::PreparedPublication>,
+        doorbells: &mut InlineDoorbellGuard<'_, B>,
+        defer_doorbell: bool,
     ) -> Result<Fences> {
         let dependency_count = dependencies.len();
         super::trace::schedule(&packet, 0, dependency_count as i32);
@@ -1371,7 +1462,15 @@ impl<B: Backend> Scheduler<B> {
             if let Some(publication) = publication {
                 publication.activate();
             }
-            let inline = early && self.backend.try_early(&packet);
+            let inline = early
+                && self
+                    .backend
+                    .try_early(&packet, doorbells.state_mut(), defer_doorbell);
+            if !inline {
+                // Wake firmware for any earlier deferred inline commands before
+                // handing this non-inline job to the RT scheduler.
+                doorbells.flush_now();
+            }
             let queued_reason = if dependency_count != 0 {
                 2
             } else if early {
@@ -1508,7 +1607,15 @@ impl<B: Backend> Scheduler<B> {
         };
         // All fallible scheduler setup precedes early hardware publication. The
         // scheduler still owns watchdog, credits and cancellation after push.
-        let inline = early && self.backend.try_early(&packet);
+        let inline = early
+            && self
+                .backend
+                .try_early(&packet, doorbells.state_mut(), defer_doorbell);
+        if !inline {
+            // Wake firmware for any earlier deferred inline commands before
+            // handing this non-inline job to drm_sched.
+            doorbells.flush_now();
+        }
         // Why a command was queued instead of published inline (phase 2).
         let queued_reason = if dependency_count != 0 {
             2

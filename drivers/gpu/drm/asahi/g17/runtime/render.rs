@@ -1531,8 +1531,8 @@ impl Registry {
         for word in self.completion_seen.iter_mut() {
             *word = 0;
         }
-        self.compute_building = false;
-        self.compute_scheduler_building = false;
+        // The prepared compute aperture and scheduler (`prepared_shared`, `prepared_scheduler`) are
+        // not firmware state until installed: the rebuilt init data installs them as before.
         self.replay_outer_wait = None;
         self.replay_consumer_wait = None;
         self.sync_render_holds();
