@@ -1644,11 +1644,22 @@ static int dcp_m4_runtime_backlight_enable(void *cookie, bool enabled)
 		return 0;
 	WRITE_ONCE(dcp->owner->edr_bl_off, false);
 	if (dcp_has_panel(dcp->owner)) {
-		if (dcp_backlight_resend(dcp->owner) ||
-		    dcp_backlight_pending(dcp->owner))
+		int ret = dcp_backlight_try_resend(dcp->owner);
+
+		if (ret > 0) {
 			iomfb_m4_backlight_kick(dcp->owner);
-		else
+		} else if (ret == -EBUSY) {
 			WRITE_ONCE(dcp->bl_enable_resend, true);
+			/*
+			 * Re-check in case dcp_backlight_complete() finished
+			 * before bl_enable_resend became visible.
+			 */
+			smp_mb();
+			if (dcp_backlight_try_resend(dcp->owner) > 0) {
+				WRITE_ONCE(dcp->bl_enable_resend, false);
+				iomfb_m4_backlight_kick(dcp->owner);
+			}
+		}
 	}
 	return 0;
 }
@@ -4052,7 +4063,7 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 		dcp_backlight_complete(dcp->owner, present.sequence, !ret);
 	if (xchg(&dcp->bl_enable_resend, false) && !ret &&
 	    dcp_has_panel(dcp->owner) &&
-	    (dcp_backlight_resend(dcp->owner) || dcp_backlight_pending(dcp->owner)))
+	    dcp_backlight_try_resend(dcp->owner) > 0)
 		iomfb_m4_backlight_kick(dcp->owner);
 	if (!ret && edr.active) {
 		if (edr.clear_restart)
@@ -4080,6 +4091,18 @@ static void iomfb_m4_matrix_lost(struct iomfb_m4 *dcp)
 		dcp->ctm_pending = true;
 	if (dcp->adapt_active)
 		dcp->adapt_pending = true;
+}
+
+static void iomfb_m4_panel_power_off(struct iomfb_m4 *dcp)
+{
+	iomfb_m4_matrix_lost(dcp);
+	if (!dcp->external && dcp->owner) {
+		dcp->owner->edr_restart = true;
+		dcp->owner->edr_ramping = false;
+		WRITE_ONCE(dcp->owner->edr_bl_off, true);
+		WRITE_ONCE(dcp->bl_enable_resend, false);
+		dcp_backlight_reset_resend(dcp->owner);
+	}
 }
 
 /*
@@ -4528,15 +4551,8 @@ static int dcp_m4_set_power_state(struct iomfb_m4 *dcp, bool on)
 		dcp_m4_failed(dcp, ret);
 	}
 	/* The firmware may lose the panel's matrix and EDR state with the display off. */
-	if (!ret && !on) {
-		iomfb_m4_matrix_lost(dcp);
-		if (!dcp->external && dcp->owner) {
-			dcp->owner->edr_restart = true;
-			dcp->owner->edr_ramping = false;
-			WRITE_ONCE(dcp->owner->edr_bl_off, true);
-			WRITE_ONCE(dcp->bl_enable_resend, false);
-		}
-	}
+	if (!ret && !on)
+		iomfb_m4_panel_power_off(dcp);
 	/* A display powered back up starts outside the idle cache. */
 	if (!ret && on) {
 		dcp->runtime->idle_state = 0;
