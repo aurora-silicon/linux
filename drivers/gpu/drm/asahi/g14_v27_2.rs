@@ -14,7 +14,8 @@
 //! consumes those rings (the firmware waits for space in them) and retires completed commands.
 //! Completion follows the queue's retired position, which the firmware advances in order. There
 //! is a delayed service run while waiting for firmware to free a pool slot or make room on
-//! a submission or device-control ring. These changes need not generate a notification.
+//! a submission or device-control ring, or when a service pass leaves compute commands
+//! outstanding. These changes need not generate a notification.
 
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2359,7 +2360,6 @@ impl Runtime {
             let front = &state.inflight[0];
             let (ordinal, started, stamp) = (front.ordinal, front.started, front.stamp);
             let expected = stamp.raw();
-            let mut late_retry = false;
             // The completion stamp is written before the firmware's post-processing advances the
             // retired position, and that advance sends no message. If the front command's stamp
             // is there but its position is not, wait briefly, and if it still lags re-arm service
@@ -2373,7 +2373,6 @@ impl Runtime {
                     fsleep(Delta::from_micros(20));
                     if let Err(e) = self.advance(state) { self.fail_all(state, e); return; }
                 }
-                late_retry = state.retired_total < ordinal;
             }
             if state.retired_total >= ordinal {
                 if let Ok(done) = state.inflight.remove(0) {
@@ -2424,9 +2423,12 @@ impl Runtime {
                 self.fail_all(state, ETIMEDOUT);
                 return;
             }
-            if late_retry {
-                self.notify.retry();
-            }
+            // Compute commands share a notification slot. A wakeup can cover a batch
+            // while only its prefix has retired, even before the next stamp is visible.
+            // Recheck the cursor until the queue drains or the command times out.
+            // Arm here, before pump publishes fresh work, to keep normal submissions
+            // and fully retired batches interrupt driven.
+            self.notify.retry();
             break;
         }
         if !self.healthy() {

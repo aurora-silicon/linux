@@ -503,6 +503,8 @@ static ktime_t now_ms;
 #define usleep_range(a, b) ((void)0)
 #define udelay(us) ((void)0)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define gp100_clk_refresh_temp(c, p, uv, d) ((void)(c), (void)(p), (void)(uv), (void)(d), true)
+#define gp100_clk_device_lost(b) ((void)(b), false)
 """
 
 HARNESS_TESTS = r"""
@@ -1138,7 +1140,7 @@ static void test_clock_read_errors(void)
 	struct gp100_clk_plan plan = { .m = 1, .n = 100, .p = 1, .khz = 2700000 };
 
 	/* An unreadable boot mux must not authorize PLL powerdown. */
-	assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan));
+	assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan, 1000000));
 	d.fail_reg = GPC_MUX;
 	d.fail_at = 1;
 	d.gpc_cfg_writes = 0;
@@ -1149,7 +1151,7 @@ static void test_clock_read_errors(void)
 	/* Keep cleanup pending through either failed configuration flush. */
 	for (u32 i = 1; i <= 2; i++) {
 		d.fail_at = 0;
-		assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan));
+		assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan, 1000000));
 		d.fail_reg = GPC_CFG;
 		d.fail_at = i;
 		d.reads = 0;
@@ -1162,7 +1164,7 @@ static void test_clock_read_errors(void)
 	d.fail_reg = GPC_SEL;
 	d.fail_at = 3;
 	d.reads = 0;
-	assert(gp100_clk_apply_gpcpll_locked(&clk, &plan) == -EIO);
+	assert(gp100_clk_apply_gpcpll_locked(&clk, &plan, 1000000) == -EIO);
 	assert(clk.cur_src == GP100_SRC_UNKNOWN && clk.gpcpll_dirty);
 	assert(d.clk_regs[GPC_CFG] & GP100_PLL_CFG_ENABLE);
 	assert(!gp100_clk_restore_boot_locked(&clk));
@@ -1191,7 +1193,7 @@ static void test_parked_pll_cleanup(void)
 	struct gp100_clk_plan plan = { .m = 1, .n = 100, .p = 1, .khz = 2700000 };
 
 	for (int i = 0; i < 3; i++) {
-		assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan));
+		assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan, 1000000));
 		d.gpc_cfg_writes = 0;
 		gp100_gpcpll_recover_locked(&clk);
 		assert(!d.gpc_cfg_writes && clk.gpcpll_dirty);
@@ -1246,7 +1248,7 @@ static void test_unverified_boost(void)
 
 	/* Hardware selected the PLL, but the last verified rate was idle. */
 	d.clk_regs[GPC_SEL] = clk.boot_nafll_sel;
-	assert(gp100_clk_apply_gpcpll_locked(&clk, &plan) == -EIO);
+	assert(gp100_clk_apply_gpcpll_locked(&clk, &plan, 1000000) == -EIO);
 	assert(d.clk_regs[GPC_SEL] & GP100_TRIM_GPC_NAFLL_SEL_EN);
 	assert(clk.cur_src == GP100_SRC_UNKNOWN && clk.cur_khz <= clk.sppll0_khz);
 	now_ms = 1001;
@@ -1287,7 +1289,7 @@ static void test_gpc_reselect(void)
 	};
 	struct gp100_clk_plan plan = { .m = 1, .n = 100, .p = 1, .khz = 2700000 };
 
-	assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan));
+	assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan, 1000000));
 
 	/* The select write succeeds but its readback still shows main. */
 	d.stale_main = true;
@@ -1296,7 +1298,7 @@ static void test_gpc_reselect(void)
 
 	/* The original coefficients alone cannot prove the PLL is selected. */
 	d.stale_main = false;
-	assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan));
+	assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan, 1000000));
 	assert(d.clk_regs[GPC_SEL] & GP100_TRIM_GPC_NAFLL_SEL_EN);
 	assert(d.clk_regs[GPC_CFG] & GP100_PLL_CFG_ENABLE);
 
@@ -1344,9 +1346,9 @@ static void test_gpc_restore(bool reject_main)
 
 	if (reject_main) {
 		/* The PLL locks but selecting it and rolling back both fail. */
-		assert(gp100_clk_apply_gpcpll_locked(&clk, &plan) == -EIO);
+		assert(gp100_clk_apply_gpcpll_locked(&clk, &plan, 1000000) == -EIO);
 	} else {
-		assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan));
+		assert(!gp100_clk_apply_gpcpll_locked(&clk, &plan, 1000000));
 		d.reject_boot_mux = true;
 		assert(gp100_clk_restore_boot_locked(&clk) == -EIO);
 	}
