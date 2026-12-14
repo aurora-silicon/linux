@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 #include <linux/atomic.h>
+#include <linux/bug.h>
 #include <linux/cpumask.h>
 #include <linux/dma-fence.h>
 #include <linux/jiffies.h>
@@ -16,10 +17,11 @@
 #include "rt_events.h"
 
 struct asahi_g17_rt_events {
-	struct mutex stop_lock;
+	struct mutex stop_lock; /* serializes flush against stop/destroy */
 	spinlock_t lock;
 	bool stopping;
 	struct kthread_worker *worker;
+	struct task_struct *task;
 	struct kthread_work work;
 	void (*cb)(void *);
 	void *ctx;
@@ -98,9 +100,11 @@ struct asahi_g17_rt_events *asahi_g17_rt_events_create(void (*cb)(void *), void 
 	kthread_init_work(&rt->work, asahi_g17_rt_events_work);
 	rt->worker = kthread_create_worker(0, "aurora_g17_rt_ev");
 	if (IS_ERR(rt->worker)) {
+		mutex_destroy(&rt->stop_lock);
 		kfree(rt);
 		return NULL;
 	}
+	WRITE_ONCE(rt->task, rt->worker->task);
 	WRITE_ONCE(rt_ev_task, rt->worker->task);
 	sched_set_fifo_low(rt->worker->task);
 	if (zalloc_cpumask_var(&max_cpus, GFP_KERNEL)) {
@@ -130,7 +134,7 @@ void asahi_g17_rt_events_flush(struct asahi_g17_rt_events *rt)
 	struct kthread_worker *worker;
 	unsigned long flags;
 
-	if (!rt)
+	if (!rt || WARN_ON_ONCE(current == READ_ONCE(rt->task)))
 		return;
 	mutex_lock(&rt->stop_lock);
 	spin_lock_irqsave(&rt->lock, flags);
@@ -159,6 +163,7 @@ void *asahi_g17_rt_events_stop(struct asahi_g17_rt_events *rt)
 		if (READ_ONCE(rt_ev_task) == worker->task)
 			WRITE_ONCE(rt_ev_task, NULL);
 		kthread_destroy_worker(worker);
+		WRITE_ONCE(rt->task, NULL);
 		ctx = rt->ctx;
 		rt->ctx = NULL;
 	}
@@ -171,6 +176,7 @@ void asahi_g17_rt_events_free(struct asahi_g17_rt_events *rt)
 	if (!rt)
 		return;
 	asahi_g17_rt_events_stop(rt);
+	mutex_destroy(&rt->stop_lock);
 	kfree(rt);
 }
 

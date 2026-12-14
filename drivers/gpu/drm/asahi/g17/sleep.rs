@@ -392,8 +392,7 @@ impl Shared {
         self.cancel_timer(&self.poll);
         self.cancel_timer(&self.idle);
         self.cancel_timer(&self.housekeeping_timer);
-        // SAFETY: An initialized, pinned work field of this Shared.
-        unsafe { bindings::flush_work(Work::raw_get(&self.work)) };
+        self.flush_event_workers();
     }
 
     /// Waits for what's been published to retire. The event worker keeps running meanwhile, and
@@ -602,9 +601,7 @@ impl Shared {
                 // domain only has to be off for the sleep.
                 self.sleeping.store(false, Ordering::Release);
                 self.queue_events();
-                // SAFETY: An initialized, pinned work field of this Shared.
-                unsafe { bindings::flush_work(Work::raw_get(&self.work)) };
-                self.flush_rt_events();
+                self.flush_event_workers();
                 self.sleeping.store(true, Ordering::Release);
                 self.join_event_workers();
                 self.pmp_request(false);
