@@ -29,9 +29,11 @@ const NO_VERTEX_CLUSTERING: u32 =
     uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
 const WHOLE_ATTACHMENTS: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
 const MESH_OUTPUT: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT;
-/// Render flags every tier takes (stock g16/command.rs:573-592, g17/command.rs:65-72).
-/// `FEW_PRIMITIVES` is gated per chip via `ChipSpec::supports_few_primitives()`.
-const RENDER_FLAGS: u32 = PROCESS_EMPTY_TILES | DBIAS_IS_INT | MESH_OUTPUT;
+/// Render flags every tier takes (stock g16/command.rs:573-592, g17/command.rs:65-72,
+/// `include/uapi/drm/aurora_drm.h:483`). `FEW_PRIMITIVES` is an advisory performance hint accepted
+/// on every tier and masked off at ISP encoding when `!spec.supports_few_primitives()` (matching
+/// stock `g17/command.rs:71, 921`).
+const RENDER_FLAGS: u32 = PROCESS_EMPTY_TILES | DBIAS_IS_INT | FEW_PRIMITIVES | MESH_OUTPUT;
 /// Render flags only the HAL300 command set takes (stock g17/command.rs:69, 842-849).
 const M5_RENDER_FLAGS: u32 = SHADER_WRITES | WHOLE_ATTACHMENTS;
 
@@ -118,25 +120,17 @@ impl RenderLimits {
     /// (no vertex clustering flag from generation 16, AS builds from generation 15, which every
     /// Classic GPU here is), HAL200 and HAL300 g17/command.rs:842-849 and 999-1013.
     pub(crate) fn of(spec: &crate::chip::ChipSpec) -> Self {
-        let few_prims = if spec.supports_few_primitives() {
-            FEW_PRIMITIVES
-        } else {
-            0
-        };
         let (render_flags, compute_flags) = if spec.is_classic() {
             let clustering = if spec.gpu_gen < 16 {
                 NO_VERTEX_CLUSTERING
             } else {
                 0
             };
-            (
-                RENDER_FLAGS | few_prims | clustering,
-                AS_BUILD | NO_QUERY_ACCESS,
-            )
+            (RENDER_FLAGS | clustering, AS_BUILD | NO_QUERY_ACCESS)
         } else if spec.is_m5_family() {
-            (RENDER_FLAGS | few_prims | M5_RENDER_FLAGS, M5_COMPUTE_FLAGS)
+            (RENDER_FLAGS | M5_RENDER_FLAGS, M5_COMPUTE_FLAGS)
         } else {
-            (RENDER_FLAGS | few_prims, AS_BUILD | NO_QUERY_ACCESS)
+            (RENDER_FLAGS, AS_BUILD | NO_QUERY_ACCESS)
         };
         Self {
             max_tile_buffer: spec.max_tile_buffer_bytes,

@@ -3531,7 +3531,6 @@ mod tests {
         use uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS as NO_QUERY;
         use uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_USES_MATRIX as MATRIX;
         use uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION as VISIBLE;
-        use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES as FEW;
         use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT as MESH;
         use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING as NO_CLUSTER;
         use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SHADER_WRITES as WRITES;
@@ -3539,6 +3538,7 @@ mod tests {
         use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS as WHOLE;
         const COMMON: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES
             | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_DBIAS_IS_INT
+            | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES
             | MESH;
         let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
         let rsz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
@@ -3588,13 +3588,9 @@ mod tests {
         let tiers = [
             (0x8122, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x6030, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
-            (0x8132, COMMON | FEW, AS_BUILD | NO_QUERY),
-            (0x8140, COMMON | FEW, AS_BUILD | NO_QUERY),
-            (
-                0x6050,
-                COMMON | FEW | WRITES | WHOLE,
-                MATRIX | VISIBLE | NO_QUERY,
-            ),
+            (0x8132, COMMON, AS_BUILD | NO_QUERY),
+            (0x8140, COMMON, AS_BUILD | NO_QUERY),
+            (0x6050, COMMON | WRITES | WHOLE, MATRIX | VISIBLE | NO_QUERY),
         ];
         for (id, takes, comp_takes) in tiers {
             let spec = ok!(chip::lookup_by_id(id));
@@ -14436,11 +14432,13 @@ mod tests {
             );
         }
 
-        /* FEW_PRIMITIVES is disabled on G15G/G15S and enabled on G16G+ (stock g16/hw.rs:836). */
+        /* FEW_PRIMITIVES is accepted as an advisory hint per UAPI 3.3 (aurora_drm.h:483) and
+         * masked off at ISP encoding on G15G (stock g16/hw.rs:836), while enabled on G15S
+         * (g16/hw.rs:520) and G16G (g16/hw.rs:322). */
         assert!(!spec.supports_few_primitives());
-        assert!(!t6030.supports_few_primitives());
+        assert!(t6030.supports_few_primitives());
         assert!(t8132.supports_few_primitives());
-        assert_eq!(
+        assert_ne!(
             ring::RenderLimits::of(spec).render_flags
                 & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES,
             0,
@@ -14468,6 +14466,13 @@ mod tests {
             spec.gpu_gen,
             spec.supports_few_primitives(),
         );
+        let geo_g15s = cmd::ClassicGeometry::new(
+            &few_pkt,
+            0x1000_0000,
+            2,
+            t6030.gpu_gen,
+            t6030.supports_few_primitives(),
+        );
         let geo_g16g = cmd::ClassicGeometry::new(
             &few_pkt,
             0x1000_0000,
@@ -14476,6 +14481,7 @@ mod tests {
             t8132.supports_few_primitives(),
         );
         assert_eq!(geo_g15g.isp_control & 1, 0);
+        assert_eq!(geo_g15s.isp_control & 1, 1);
         assert_eq!(geo_g16g.isp_control & 1, 1);
 
         /* T8122 27.2 handoff validation rejects older firmware ABIs before firmware boot. */

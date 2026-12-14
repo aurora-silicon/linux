@@ -70,8 +70,10 @@ pub(crate) const CHIP_F_HANDOFF_POWERED: u32 = 1 << 10;
 /// 8-byte producer header before TX ring records; stock `G15S_26B123`), rather than
 /// `TxLayout::StateBlock` (completion pointer at +0x10, no TX ring header; `V26B123` / `G15G_26B123`).
 pub(crate) const CHIP_F_CLASSIC_RING_HEADER: u32 = 1 << 11;
-/// Hardware/firmware accepts `DRM_AURORA_RENDER_FEW_PRIMITIVES` (stock `g16/hw.rs`: enabled on
-/// G16G/G17+, explicitly disabled on G15G T8122 and G15S T6030).
+/// Hardware/firmware supports the ISP `FEW_PRIMITIVES` control bit (`isp_control |= 1`, stock
+/// `g16/hw.rs:322, 520, 836`: enabled on G15S/G16G/G17+, disabled on G15G T8122).
+/// `DRM_AURORA_RENDER_FEW_PRIMITIVES` is accepted as an advisory hint on every tier per
+/// `include/uapi/drm/aurora_drm.h:483` and masked off at ISP encoding when this bit is absent.
 pub(crate) const CHIP_F_FEW_PRIMITIVES: u32 = 1 << 12;
 
 /// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
@@ -1294,7 +1296,7 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
         HostBlockMode::MultiCluster3,
         49152,
         1024,
-        CHIP_F_CLASSIC_RING_HEADER,
+        CHIP_F_CLASSIC_RING_HEADER | CHIP_F_FEW_PRIMITIVES,
         1,
         0x02_9000_0000,
         &MMIO_PROFILE_G15X,
