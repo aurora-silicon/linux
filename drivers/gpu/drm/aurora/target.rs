@@ -150,10 +150,23 @@ impl SksmTargetLayout {
         align_up(self.record, PAGE_SIZE as u64)
     }
 
-    /// Bytes of a record that a render clears before it is used.
+    /// Clear only this render's record, even if a larger stride was retained.
     #[inline]
-    pub(crate) fn record_span(&self) -> u64 {
-        align_up(self.record, 64)
+    pub(crate) fn clear_range(
+        &self,
+        is_m5: bool,
+        slot: usize,
+        stride: usize,
+        bytes: usize,
+    ) -> Option<core::ops::Range<usize>> {
+        let span = if is_m5 {
+            self.record_stride()
+        } else {
+            align_up(self.record, 64)
+        };
+        let start = slot.checked_mul(stride)?;
+        let end = start.checked_add(span as usize)?;
+        (span <= stride as u64 && end <= bytes).then_some(start..end)
     }
 }
 
@@ -732,9 +745,9 @@ impl SksmTargets {
 
     /// GPU VA and kernel address of the grown records object, if one is in use.
     #[inline]
-    pub(crate) fn records(&self) -> Option<(u64, *mut u8)> {
+    pub(crate) fn records(&self) -> Option<(u64, *mut u8, usize)> {
         let r = self.records.as_ref()?;
-        Some((r.gva, r.cpu()?))
+        Some((r.gva, r.cpu()?, r.bytes as usize))
     }
 
     /// GPU VA of the grown TPC object, if one is in use.

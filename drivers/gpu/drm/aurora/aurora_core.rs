@@ -10585,6 +10585,17 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_record_clear_range() {
+        let layout = target::SksmTargetLayout::new(&render_target(32, 32, 1, 32, false), 2);
+        let clear = |m5, slot, stride, bytes| layout.clear_range(m5, slot, stride, bytes);
+        assert_eq!(clear(true, 1, 0x8000, 0xc000), Some(0x8000..0xc000));
+        assert_eq!(clear(false, 1, 0x8000, 0xc000), Some(0x8000..0x9200));
+        assert_eq!(clear(true, 1, 0x8000, 0xbfff), None);
+        assert_eq!(clear(true, 0, 0x2000, 0x8000), None);
+        assert_eq!(clear(true, usize::MAX, 0x4000, usize::MAX), None);
+    }
+
+    #[test]
     fn test_sksm_target_growth() {
         use target::{
             plan_growth, stamp_passed, target_arena_end, target_arena_start, Growth,

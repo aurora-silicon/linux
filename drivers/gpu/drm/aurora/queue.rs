@@ -5467,10 +5467,12 @@ impl SksmRenderGraph {
 
     /// GPU VA and kernel address of the records object renders use: a grown one, or `bulk`'s.
     #[inline]
-    fn records_in_use(&self, bulk: &SksmRenderBulk) -> (u64, *mut u8) {
-        self.targets
-            .records()
-            .unwrap_or((self.target_rec_gva, bulk.target_rec.cpu))
+    fn records_in_use(&self, bulk: &SksmRenderBulk) -> (u64, *mut u8, usize) {
+        self.targets.records().unwrap_or((
+            self.target_rec_gva,
+            bulk.target_rec.cpu,
+            bulk.target_rec.size,
+        ))
     }
 
     /// GPU VA of the TPC object renders use.
@@ -11708,6 +11710,10 @@ impl Queue {
                         let ordinal = sr.submitted;
                         let is_first = ordinal == 0;
                         let rslot = (ordinal as usize) % sksm_render_slots(is_m5);
+                        let (rec_gva, rec_cpu, bytes) = sr.records_in_use(bulk);
+                        let clear = layout
+                            .clear_range(is_m5, rslot, sr.targets.stride() as usize, bytes)
+                            .ok_or(ERANGE)?;
                         let rec_slot = (ordinal as usize) % SKSM_RENDER_REC_SLOTS;
                         if render_power.is_some() {
                             /* The cores must be on, under the hold, for the pair's registration. */
@@ -11907,18 +11913,12 @@ impl Queue {
                             && fragment_busy
                             && cur_ta_st.wrapping_sub(prev_target) >= 0x8000_0000;
                         let (tilemap_va, layermeta_va, heapmeta_va) = {
-                            let stride = sr.targets.stride() as usize;
-                            let (rec_gva, rec_cpu) = sr.records_in_use(bulk);
-                            let base_off = rslot * stride;
-                            let base_va = rec_gva + base_off as u64;
-                            let rec_used = layout.record_span() as usize;
-                            /* Write-combined: cleared with stores only, ordered with the commands
-                             * by the publish below (stock `Target::prepare`,
-                             * g17/buffer/target.rs:417-435). */
-                            // SAFETY: the records object in use maps `sksm_render_slots * stride` bytes at
-                            // `rec_cpu`, and `rec_used <= stride`: `ensure_targets` made `stride` hold
-                            // `layout.record`, rounded up to 64 bytes within the page-aligned stride.
-                            unsafe { core::ptr::write_bytes(rec_cpu.add(base_off), 0, rec_used) };
+                            let base_va = rec_gva + clear.start as u64;
+                            // SAFETY: clear_range checked the slot and backing before commit.
+                            // Publication orders the WC stores with the commands.
+                            unsafe {
+                                core::ptr::write_bytes(rec_cpu.add(clear.start), 0, clear.len())
+                            };
                             (
                                 base_va,
                                 base_va + layout.layer_off,
