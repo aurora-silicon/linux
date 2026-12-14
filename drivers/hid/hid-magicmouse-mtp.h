@@ -131,7 +131,7 @@ static_assert(sizeof(struct tp_header) == 38);
 struct mtp_palm_config {
 	u16 wide_hand;
 	u16 min_tool;
-	bool metric;
+	bool allow_light_landing;
 };
 
 /*
@@ -144,7 +144,7 @@ static inline struct mtp_palm_config magicmouse_mtp_limits(u16 tool_res)
 	unsigned int width = tool_res ? 12U * tool_res : 1200;
 
 	return (struct mtp_palm_config) {
-		.metric = tool_res != 0,
+		.allow_light_landing = tool_res != 0,
 		.wide_hand = min_t(unsigned int, width, S16_MAX),
 		.min_tool = min_t(unsigned int, DIV_ROUND_UP(width * 85, 100),
 				  S16_MAX + 1),
@@ -346,11 +346,11 @@ magicmouse_mtp_palm_signal(const struct mtp_palm_config *cfg, u8 class,
 	 * immediately only at landing and only with a full tool ellipse
 	 * as large as a circle of diameter min_tool. Signed 16-bit axes
 	 * keep the product in range. With unknown tool units a wide
-	 * finger can exceed both limits. Require an independently broad
-	 * touch or a second class report before latching that path.
+	 * finger can exceed both limits. An isolated contact then needs
+	 * a broad touch or a second hand report.
 	 */
 	if (tool > cfg->wide_hand && minor <= tool && 2 * minor >= cfg->min_tool) {
-		if (landing && (cfg->metric || broad) &&
+		if (landing && (cfg->allow_light_landing || broad) &&
 		    tool * minor >= cfg->min_tool * cfg->min_tool)
 			return MTP_PALM_CONFIRMED;
 
@@ -390,7 +390,7 @@ magicmouse_mtp_excludes_click(const unsigned long *palms, const unsigned long *c
 }
 
 static inline void
-magicmouse_mtp_update_palms(const struct mtp_palm_config *cfg,
+magicmouse_mtp_update_palms(struct mtp_palm_config cfg,
 			    unsigned long *palm_ids,
 			    unsigned long *palm_classed,
 			    unsigned long *landed,
@@ -405,9 +405,28 @@ magicmouse_mtp_update_palms(const struct mtp_palm_config *cfg,
 	u8 id, state;
 	bool surface;
 
-	if (!cfg || !palm_ids || !palm_classed || !landed ||
+	if (!palm_ids || !palm_classed || !landed ||
 	    count < 0 || (!records && count > 0))
 		return;
+
+	/*
+	 * A rolling palm can split off a light contact for just one
+	 * surface report. Require independent evidence on the pad:
+	 * a previously confirmed palm must still be down in this frame.
+	 * Check before classifying so record order cannot affect the
+	 * result. A new path still needs its own hand class and ellipse.
+	 */
+	if (!cfg.allow_light_landing && count > 1 && !bitmap_empty(palm_ids, U8_MAX + 1)) {
+		for (i = 0; i < count; i++) {
+			f = (const struct tp_finger *)(records + i * sizeof(*f));
+			id = magicmouse_mtp_contact_id(f);
+			if (test_bit(id, palm_ids) && test_bit(id, landed) &&
+			    magicmouse_mtp_on_surface(true, f)) {
+				cfg.allow_light_landing = true;
+				break;
+			}
+		}
+	}
 
 	bitmap_zero(palms, U8_MAX + 1);
 	bitmap_zero(classed, U8_MAX + 1);
@@ -430,7 +449,7 @@ magicmouse_mtp_update_palms(const struct mtp_palm_config *cfg,
 		surface = magicmouse_mtp_on_surface(true, f);
 		if (surface || test_bit(id, landed))
 			__set_bit(id, seen);
-		signal = magicmouse_mtp_palm_signal(cfg, magicmouse_mtp_contact_class(f),
+		signal = magicmouse_mtp_palm_signal(&cfg, magicmouse_mtp_contact_class(f),
 						    magicmouse_le16_to_int(f->tool_major),
 						    magicmouse_le16_to_int(f->tool_minor),
 						    magicmouse_le16_to_int(f->touch_major),

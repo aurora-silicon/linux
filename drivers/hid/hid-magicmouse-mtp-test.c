@@ -157,56 +157,56 @@ static void test_palm_tool_area_and_path_reuse(struct kunit *test)
 
 	/* Small edge finger with hand class 7 or 12 stays a finger. */
 	f = make_finger(4, MAGICMOUSE_MTP_STATE_TOUCHING, 12, 700, 850, 40);
-	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
-	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
+	magicmouse_mtp_update_palms(cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
+	magicmouse_mtp_update_palms(cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_FALSE(test, test_bit(4, palm_ids));
 	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(palm_ids, palm_classed, 4));
 
 	/* Resting palm (class 7, major 1800): excludes click on frame 1; marks palm on frame 2. */
 	f = make_finger(5, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 7, 1200, 1800, 150);
-	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
+	magicmouse_mtp_update_palms(cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_FALSE(test, test_bit(5, palm_ids));
 	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(palm_ids, palm_classed, 5));
 
 	f = make_finger(5, MAGICMOUSE_MTP_STATE_TOUCHING, 7, 1200, 1800, 150);
-	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
+	magicmouse_mtp_update_palms(cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_TRUE(test, test_bit(5, palm_ids));
 	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(palm_ids, palm_classed, 5));
 
 	/* State 7 (OUT_OF_RANGE) clears palm mark so next-frame path ID reuse starts clean. */
 	f = make_finger(5, MAGICMOUSE_MTP_STATE_OUT_OF_RANGE, 0, 0, 0, 0);
-	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
+	magicmouse_mtp_update_palms(cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_FALSE(test, test_bit(5, palm_ids));
 
 	f = make_finger(5, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 2, 700, 800, 130);
-	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
+	magicmouse_mtp_update_palms(cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_FALSE(test, test_bit(5, palm_ids));
 	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(palm_ids, palm_classed, 5));
 
 	/* A wide thumb alone is insufficient. Only a hand class can confirm. */
 	f = make_finger(6, MAGICMOUSE_MTP_STATE_TOUCHING, 1, 700, 2400, 140);
 	f.tool_minor = cpu_to_le16(1500);
-	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
+	magicmouse_mtp_update_palms(cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(palm_ids, palm_classed, 6));
 	f.unknown2 = cpu_to_le16(7);
-	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
+	magicmouse_mtp_update_palms(cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_FALSE(test, test_bit(6, palm_ids));
-	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
+	magicmouse_mtp_update_palms(cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_TRUE(test, test_bit(6, palm_ids));
 
 	/* State 0 (idle slot) also clears stale palm state. */
 	f = make_finger(6, MAGICMOUSE_MTP_STATE_NONE, 0, 0, 0, 0);
-	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
+	magicmouse_mtp_update_palms(cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_FALSE(test, test_bit(6, palm_ids));
 
 	/* Empty frame clears all active palm bits; NULL records with count > 0 is ignored. */
 	f = make_finger(7, MAGICMOUSE_MTP_STATE_TOUCHING, 7, 2400, 2400, 140);
 	f.tool_minor = cpu_to_le16(1200);
-	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
+	magicmouse_mtp_update_palms(cfg, palm_ids, palm_classed, landed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_TRUE(test, test_bit(7, palm_ids));
-	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, landed, NULL, 1);
+	magicmouse_mtp_update_palms(cfg, palm_ids, palm_classed, landed, NULL, 1);
 	KUNIT_EXPECT_TRUE(test, test_bit(7, palm_ids));
-	magicmouse_mtp_update_palms(&cfg, palm_ids, palm_classed, landed, NULL, 0);
+	magicmouse_mtp_update_palms(cfg, palm_ids, palm_classed, landed, NULL, 0);
 	KUNIT_EXPECT_FALSE(test, test_bit(7, palm_ids));
 }
 
@@ -221,30 +221,30 @@ static void test_palm_class_flicker(struct kunit *test)
 	/* A finger can have a wide ellipse, then one hand-class report. */
 	f = make_finger(1, MAGICMOUSE_MTP_STATE_TOUCHING, 2, 200, 2475, 80);
 	f.tool_minor = cpu_to_le16(1300);
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)&f, 1);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)&f, 1);
 	f.unknown2 = cpu_to_le16(7);
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)&f, 1);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(palms, classed, 1));
 	KUNIT_EXPECT_FALSE(test, test_bit(1, palms));
 	f.unknown2 = cpu_to_le16(2);
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)&f, 1);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(palms, classed, 1));
 
 	/* The same class flicker at landing cannot take a light finger either. */
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, NULL, 0);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, NULL, 0);
 	f.unknown2 = cpu_to_le16(7);
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)&f, 1);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_FALSE(test, test_bit(1, palms));
 	KUNIT_EXPECT_TRUE(test, test_bit(1, classed));
 	f.unknown2 = cpu_to_le16(2);
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)&f, 1);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(palms, classed, 1));
 
 	/* After lift, an independently broad contact can confirm at once. */
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, NULL, 0);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, NULL, 0);
 	f.unknown2 = cpu_to_le16(7);
 	f.touch_major = cpu_to_le16(680);
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)&f, 1);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_TRUE(test, test_bit(1, palms));
 }
 
@@ -261,23 +261,57 @@ static void test_palm_approach_and_mixed_touch(struct kunit *test)
 	/* A light hand can be classified twice before landing. */
 	f[0] = make_finger(3, MAGICMOUSE_MTP_STATE_HOVER, 13, 91, 1398, 0);
 	f[0].tool_minor = cpu_to_le16(650);
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)f, 1);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)f, 1);
 	KUNIT_EXPECT_FALSE(test, test_bit(3, palms));
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)f, 1);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)f, 1);
 	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_on_surface(true, f));
 	KUNIT_EXPECT_TRUE(test, test_bit(3, palms));
 
 	/* Preserve the palm through a class flicker alongside a flat thumb. */
 	f[0] = make_finger(3, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 2, 150, 980, 130);
 	f[1] = make_finger(9, MAGICMOUSE_MTP_STATE_TOUCHING, 1, 700, 2100, 40);
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)f, 2);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)f, 2);
 	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(palms, classed, 3));
 	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(palms, classed, 9));
 
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)f, 0);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)f, 0);
 	f[0] = make_finger(3, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 7, 180, 1200, 10);
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)f, 1);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)f, 1);
 	KUNIT_EXPECT_FALSE(test, test_bit(3, palms));
+}
+
+static void test_palm_split_contact(struct kunit *test)
+{
+	const struct mtp_palm_config cfg = magicmouse_mtp_limits(0);
+	DECLARE_BITMAP(landed, U8_MAX + 1) = {};
+	DECLARE_BITMAP(palms, U8_MAX + 1) = {};
+	DECLARE_BITMAP(classed, U8_MAX + 1) = {};
+	struct tp_finger f[4];
+
+	/* Establish a palm, then put it last in the next frame. */
+	f[3] = make_finger(1, MAGICMOUSE_MTP_STATE_TOUCHING, 7, 1303, 2852, 748);
+	f[3].tool_minor = cpu_to_le16(1940);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)&f[3], 1);
+	KUNIT_ASSERT_TRUE(test, test_bit(1, palms));
+
+	/* One-frame brush, a finger with a hand class and a wide thumb. */
+	f[0] = make_finger(4, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 6, 254, 1836, 35);
+	f[0].tool_minor = cpu_to_le16(1178);
+	f[1] = make_finger(5, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 6, 173, 1144, 61);
+	f[1].tool_minor = cpu_to_le16(878);
+	f[2] = make_finger(6, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 1, 700, 2368, 100);
+	f[2].tool_minor = cpu_to_le16(1600);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)f, 4);
+	KUNIT_EXPECT_TRUE(test, test_bit(4, palms));
+	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(palms, classed, 5));
+	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(palms, classed, 6));
+
+	/* A palm that left or is lifting cannot confirm a new contact. */
+	f[0].unknown1 = cpu_to_le16((MAGICMOUSE_MTP_STATE_MAKE_TOUCH << 8) | 7);
+	f[3].unknown1 = cpu_to_le16((MAGICMOUSE_MTP_STATE_BREAK_TOUCH << 8) | 1);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)f, 4);
+	KUNIT_EXPECT_FALSE(test, test_bit(7, palms));
+	KUNIT_EXPECT_TRUE(test, test_bit(7, classed));
 }
 
 static void test_unconfigured_pad(struct kunit *test)
@@ -296,11 +330,11 @@ static void test_unconfigured_pad(struct kunit *test)
 	f[1] = make_finger(1, MAGICMOUSE_MTP_STATE_TOUCHING, 7, 115, 2475, 20);
 	KUNIT_ASSERT_TRUE(test, magicmouse_mtp_select_paths(&paths, false, f, 2));
 	KUNIT_EXPECT_EQ(test, paths, MTP_PATH_ID);
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)f, 2);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)f, 2);
 	KUNIT_EXPECT_FALSE(test, test_bit(0, palms));
 	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(palms, classed, 0));
 	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(palms, classed, 1));
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)f, 2);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)f, 2);
 	KUNIT_EXPECT_TRUE(test, magicmouse_mtp_excludes_click(palms, classed, 0));
 	KUNIT_EXPECT_FALSE(test, test_bit(1, palms));
 
@@ -310,11 +344,11 @@ static void test_unconfigured_pad(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, paths, MTP_PATH_ID);
 	f[0] = make_finger(0, MAGICMOUSE_MTP_STATE_TOUCHING, 1, 100, 400, 0);
 	KUNIT_ASSERT_TRUE(test, magicmouse_mtp_select_paths(&paths, false, f, 1));
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)f, 1);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)f, 1);
 	KUNIT_EXPECT_TRUE(test, test_bit(0, palms));
 	KUNIT_ASSERT_TRUE(test, magicmouse_mtp_select_paths(&paths, false, f, 0));
 	KUNIT_EXPECT_EQ(test, paths, MTP_PATH_UNDECIDED);
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)f, 0);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)f, 0);
 	KUNIT_EXPECT_FALSE(test, test_bit(0, palms));
 
 	f[0] = make_finger(2, 0, 0, 180, 400, 40);
@@ -401,7 +435,7 @@ static void test_mtp_ellipse_and_debounce(struct kunit *test)
 	f[0].tool_minor = cpu_to_le16(690);
 	f[1] = make_finger(8, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 12, 740, 1690, 0);
 	f[1].tool_minor = cpu_to_le16(400);
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)f, 2);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)f, 2);
 	KUNIT_EXPECT_TRUE(test, test_bit(5, palms));
 	KUNIT_EXPECT_FALSE(test, test_bit(8, palms));
 	KUNIT_EXPECT_TRUE(test, test_bit(8, classed));
@@ -410,17 +444,18 @@ static void test_mtp_ellipse_and_debounce(struct kunit *test)
 	f[0] = make_finger(8, MAGICMOUSE_MTP_STATE_TOUCHING, 12, 740, 1690, 0);
 	f[0].tool_minor = cpu_to_le16(400);
 	f[1] = make_finger(5, MAGICMOUSE_MTP_STATE_TOUCHING, 2, 155, 900, 0);
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)f, 2);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)f, 2);
 	KUNIT_EXPECT_TRUE(test, test_bit(5, palms));
 	KUNIT_EXPECT_TRUE(test, test_bit(8, palms));
 
-	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, NULL, 0);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, NULL, 0);
 	KUNIT_EXPECT_TRUE(test, bitmap_empty(palms, U8_MAX + 1));
 	KUNIT_EXPECT_TRUE(test, bitmap_empty(classed, U8_MAX + 1));
 }
 
 static struct kunit_case magicmouse_mtp_test_cases[] = {
 	KUNIT_CASE(test_unconfigured_pad),
+	KUNIT_CASE(test_palm_split_contact),
 	KUNIT_CASE(test_palm_approach_and_mixed_touch),
 	KUNIT_CASE(test_parse_dimensions_j713_and_invalid),
 	KUNIT_CASE(test_validate_report_bounds),
