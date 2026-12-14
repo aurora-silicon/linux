@@ -686,6 +686,14 @@ fn render_covered(cmd: &ring::DecodedCmd) -> bool {
     cmd.render.ta_prior_render != 0 || cmd.render.frag_prior_render != 0
 }
 
+/// A fragment-only compute wait can indirectly order a render on a
+/// sibling pair only while that pair has work in flight (g17/queue/render.rs).
+fn ta_waits_for_compute(cmd: &DecodedCmd, is_m5: bool, pairs: usize, other_busy: bool) -> bool {
+    let ordered_indirect = is_m5 && pairs > 1 && other_busy;
+    cmd.render.ta_prior_compute != 0
+        || (ordered_indirect && cmd.render.frag_prior_compute != 0)
+}
+
 /// Renders a busy pair of a queue running sustained heavy renders holds before its next render goes
 /// to the queue's idle pair (stock `SIBLING_BACKLOG`, g17/pairs.rs:180-183).
 const RENDER_SIBLING_BACKLOG: usize = 1;
@@ -755,6 +763,7 @@ pub(crate) fn render_pair(
 #[derive(Clone, Copy)]
 pub(crate) struct Footprint {
     ranges: ring::Attachments,
+    whole: bool,
 }
 
 impl Footprint {
@@ -762,6 +771,9 @@ impl Footprint {
     pub(crate) fn of(cmd: &ring::DecodedCmd) -> Option<Self> {
         (cmd.attachments.count != 0).then_some(Self {
             ranges: cmd.attachments,
+            whole: cmd.render.render_flags
+                & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS
+                != 0,
         })
     }
 
@@ -795,9 +807,16 @@ fn prior_fragment(
     footprint: &Footprint,
     retired: u64,
     stamp: u64,
+    single_pair: bool,
 ) -> Option<(u32, u64)> {
     for prev in (retired.saturating_add(1)..stamp).rev().take(live.len()) {
         if let Some(entry) = &live[prev as usize % live.len()] {
+            // Without a barrier, two whole passes have no partial tile
+            // hazard (stock g17/hazard.rs). Keep looking for older split
+            // passes. Multiple pairs retain their existing range ordering.
+            if single_pair && footprint.whole && entry.footprint.whole {
+                continue;
+            }
             if entry.stamp == prev && footprint.overlaps(&entry.footprint) {
                 return Some(entry.fs_kick);
             }
@@ -11637,6 +11656,7 @@ impl Queue {
                                     f,
                                     rend_slot.retired_lockless(),
                                     stamp_val,
+                                    self.spec.render_pairs() == 1,
                                 );
                                 if other_busy {
                                     hazards[other_pair] = self
@@ -12106,7 +12126,7 @@ impl Queue {
 
                         let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
                         /* Same-pair fragment dependency hazard (M5 / AGX): on M5, whenever render B
-                         * depends on render A's fragment output (or overlapping attachments), promote
+                         * depends on A's fragment output or has a tile-store hazard, promote
                          * the wait onto TA (class 2) so TA(B) never overlaps 3D(A) on the same pair.
                          * On G17P HAL200, honor split TA vs FS barriers; independent passes always
                          * keep full TA-over-3D overlap.
@@ -12115,8 +12135,11 @@ impl Queue {
                         let mut ta_deps = [(0u32, 0u64, 0u64);
                             RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS];
                         let mut ta_deps_len = 0usize;
-                        let prior_render = cmd.render.ta_prior_render != 0
-                            || (is_m5 && cmd.render.frag_prior_render != 0);
+                        let prior_render = if is_m5 {
+                            render_covered(cmd)
+                        } else {
+                            cmd.render.ta_prior_render != 0
+                        };
                         /* Exact render prefixes only narrow the other pair's wait.
                          * Keep this pair's class-2 TA wait on its newest fragment. */
                         if ordinal > 0 && prior_render {
@@ -12136,13 +12159,7 @@ impl Queue {
                         }
                         let comp_dep_class = m5_dependency_class(is_m5);
                         let mut ta_waited_comp = false;
-                        /* On 2-pair M5 queues with the other pair busy, promote a fragment-only
-                         * compute wait onto TA so ordered partial rendering cannot race a compute
-                         * dependency on the sibling pair (stock g17/queue/render.rs:985,1071). */
-                        let ordered_indirect = is_m5 && other_busy;
-                        if cmd.render.ta_prior_compute != 0
-                            || (ordered_indirect && cmd.render.frag_prior_compute != 0)
-                        {
+                        if ta_waits_for_compute(cmd, is_m5, self.spec.render_pairs(), other_busy) {
                             for &(cqid, cts) in prior_comp_kicks.iter().flatten() {
                                 ta_deps[ta_deps_len] = (cqid, cts, comp_dep_class);
                                 ta_deps_len += 1;
@@ -14692,6 +14709,50 @@ mod kick_output_tests {
                 assert!(end <= base + t as u64 && end <= base + f as u64);
             }
         }
+    }
+
+    #[test]
+    fn test_m5_render_overlap() {
+        let mut cmd = DecodedCmd::zeroed();
+        cmd.attachments.count = 1;
+        cmd.attachments.ranges[0] = (0x4000, 0x8000);
+        cmd.render.render_flags = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
+        let fp = Footprint::of(&cmd);
+        assert!(fp.is_some());
+        let Some(whole) = fp else { return };
+        let split = Footprint {
+            whole: false,
+            ..whole
+        };
+        let entry = |stamp, footprint| {
+            Some(LiveRender {
+                stamp,
+                seq: stamp,
+                ord: stamp,
+                fs_kick: (7, stamp),
+                footprint,
+            })
+        };
+        // render.tvb reuses one whole target without a render barrier.
+        let live = [entry(2, whole), entry(1, split)];
+        assert!(!render_covered(&cmd));
+        assert_eq!(prior_fragment(&live, &whole, 1, 3, true), None);
+        assert_eq!(prior_fragment(&live, &whole, 0, 3, true), Some((7, 1)));
+        assert_eq!(prior_fragment(&live, &split, 0, 3, true), Some((7, 2)));
+        assert_eq!(prior_fragment(&live, &whole, 1, 3, false), Some((7, 2)));
+        // Either explicit render prefix bypasses the whole-pass exception.
+        cmd.render.frag_prior_render = 1;
+        assert!(render_covered(&cmd));
+        cmd.render.frag_prior_render = 0;
+        cmd.render.ta_prior_render = 1;
+        assert!(render_covered(&cmd));
+        cmd.render.ta_prior_render = 0;
+        cmd.render.frag_prior_compute = 1;
+        assert!(!ta_waits_for_compute(&cmd, true, 1, false));
+        assert!(!ta_waits_for_compute(&cmd, true, 2, false));
+        assert!(ta_waits_for_compute(&cmd, true, 2, true));
+        cmd.render.ta_prior_compute = 1;
+        assert!(ta_waits_for_compute(&cmd, true, 1, false));
     }
 
     fn retry_timeline() -> Result<bool> {
