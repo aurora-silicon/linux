@@ -505,11 +505,20 @@ nvkm_therm = {
 	.intr = nvkm_therm_intr,
 };
 
+static const struct nvkm_subdev_func
+nvkm_therm_nointr = {
+	.dtor = nvkm_therm_dtor,
+	.oneinit = nvkm_therm_oneinit,
+	.init = nvkm_therm_init,
+	.fini = nvkm_therm_fini,
+};
+
 void
 nvkm_therm_ctor(struct nvkm_therm *therm, struct nvkm_device *device, enum nvkm_subdev_type type,
 		int inst, const struct nvkm_therm_func *func)
 {
-	nvkm_subdev_ctor(&nvkm_therm, device, type, inst, &therm->subdev);
+	nvkm_subdev_ctor(func->intr ? &nvkm_therm : &nvkm_therm_nointr,
+			 device, type, inst, &therm->subdev);
 	therm->func = func;
 
 	nvkm_alarm_init(&therm->alarm, nvkm_therm_alarm);

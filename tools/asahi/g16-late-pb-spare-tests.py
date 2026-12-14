@@ -52,7 +52,7 @@ POOLS_FNS = (
     'pub(crate) fn pick_slot_in_mask_blocks_mode(', 'pub(crate) fn exhausted_for_mask_mode(',
     'pub(crate) fn publish_flight(', 'pub(crate) fn retire_flight(', 'fn is_vm_last(',
     'fn note_vm_last(', 'pub(crate) fn quarantine_flight(', 'pub(crate) fn bind(',
-    'pub(crate) fn retire_epoch(', 'pub(crate) fn invalidate(',
+    'pub(crate) fn retire_epoch(', 'pub(crate) fn invalidate(', 'fn release(',
 )
 
 
@@ -170,7 +170,7 @@ impl PbEpoch {
     fn records_lease(&self) -> Arc<PbRecordLease> { Arc::new(Lease) }
 }
 fn epoch(vm: &Arc<VmState>) -> Arc<PbEpoch> { Arc::new(PbEpoch { _vm: vm.clone(), exposed: AtomicBool::new(true) }) }
-#[derive(Default)] struct PbStats { kept: u64 }
+#[derive(Default)] struct PbStats { kept: u64, released: u64 }
 struct Pools {
     stats: PbStats,
     owners: [Option<Arc<PbEpoch>>; sizes::PB_SLOTS],
@@ -189,6 +189,7 @@ struct Pools {
     undisplaced: [bool; sizes::PB_SLOTS],
     inflight: [u32; sizes::PB_SLOTS],
     quarantined: [bool; sizes::PB_SLOTS],
+    abandoned: [Option<u64>; sizes::PB_SLOTS],
     quarantined_epochs: [Option<Arc<PbEpoch>>; sizes::PB_SLOTS],
     vm_last: [Option<Arc<PbEpoch>>; VM_LAST_ENTRIES],
     closed_vm_last: bool,
@@ -200,7 +201,7 @@ impl Pools {
                pending_vms: Default::default(), pending_arenas: Default::default(), pending_uma: Default::default(),
                binds: [0; sizes::PB_SLOTS], keep: [false; sizes::PB_SLOTS], active: None, pub_seq: 0,
                slot_seq: [0; sizes::PB_SLOTS], undisplaced: [false; sizes::PB_SLOTS], inflight: [0; sizes::PB_SLOTS],
-               quarantined: [false; sizes::PB_SLOTS], quarantined_epochs: Default::default(),
+               quarantined: [false; sizes::PB_SLOTS], abandoned: [None; sizes::PB_SLOTS], quarantined_epochs: Default::default(),
                vm_last: std::array::from_fn(|_| None), closed_vm_last: false }
     }
     fn quarantined_mask(&self) -> u32 {

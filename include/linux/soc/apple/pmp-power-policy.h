@@ -14,7 +14,8 @@
 #define APPLE_PMP_POWER_STALE_NS 3000000000ULL
 
 struct apple_pmp_power_policy {
-	unsigned long long last_ns, change_ns, tune_ns;
+	/* zero_ns: the last zero CPU rail read since the last real sample, or 0. */
+	unsigned long long last_ns, change_ns, tune_ns, zero_ns;
 	long long credit_mj;
 	int sustainable_mw, allowed_mw, total_mw, filtered_mc;
 	unsigned int level[3], next_release, good;
@@ -90,6 +91,30 @@ static inline void apple_pmp_power_fail(struct apple_pmp_power_policy *s)
 	s->good = 0;
 }
 
+/* Shift policy timestamps forward by the paused span across system sleep or an
+ * aborted suspend so paused time neither counts as a telemetry gap nor refills
+ * the energy bucket, while preserving the pre-suspend sample age and any
+ * already-expired budget.
+ */
+static inline void apple_pmp_power_resume(struct apple_pmp_power_policy *s,
+					  unsigned long long pause_ns,
+					  unsigned long long now)
+{
+	unsigned long long paused;
+
+	if (!pause_ns || now <= pause_ns)
+		return;
+	paused = now - pause_ns;
+	if (s->last_ns && s->last_ns <= pause_ns)
+		s->last_ns += paused;
+	if (s->zero_ns && s->zero_ns <= pause_ns)
+		s->zero_ns += paused;
+	if (s->change_ns && s->change_ns <= pause_ns)
+		s->change_ns += paused;
+	if (s->tune_ns && s->tune_ns <= pause_ns)
+		s->tune_ns += paused;
+}
+
 /* Release the largest weighted restriction, round-robin on ties. */
 static inline void apple_pmp_power_release(struct apple_pmp_power_policy *s,
 					   unsigned long long now,
@@ -113,6 +138,18 @@ static inline void apple_pmp_power_release(struct apple_pmp_power_policy *s,
 	s->change_ns = now;
 }
 
+/* Time since the SMC last answered a rail read. A zero CPU rail read is an
+ * answer: apple_pmp_power_missing() bounds a run of them itself, so a real
+ * sample after a held run is no telemetry gap.
+ */
+static inline unsigned long long apple_pmp_power_since(const struct apple_pmp_power_policy *s,
+						       unsigned long long now)
+{
+	unsigned long long seen = s->zero_ns > s->last_ns ? s->zero_ns : s->last_ns;
+
+	return seen ? now - seen : 0;
+}
+
 /* On an unbudgeted board die temperature does not drive an energy bucket.
  * While every die sensor is dark (-ENODATA) and the SMC rails were read, keep
  * the rail sum and sample timestamp current so a >2 s idle dark span does not
@@ -129,11 +166,13 @@ static inline void apple_pmp_power_dark(struct apple_pmp_power_policy *s,
 
 	if (!s->unbudgeted)
 		return;
-	if (dt > 2000000000ULL) {
+	if (apple_pmp_power_since(s, now) > 2000000000ULL) {
 		apple_pmp_power_fail(s);
 		s->last_ns = now;
+		s->zero_ns = 0;
 		return;
 	}
+	s->zero_ns = 0;
 	if (s->last_ns && dt < 400000000ULL)
 		return;
 	s->last_ns = now;
@@ -141,6 +180,30 @@ static inline void apple_pmp_power_dark(struct apple_pmp_power_policy *s,
 	for (i = 0; i < 3; i++)
 		if (s->active & (1U << i))
 			s->total_mw += mw[i];
+}
+
+/* A rail read that the SMC answered with zero on both CPU rails carries no
+ * sample. An unbudgeted board takes no limit from the rails, so it holds the
+ * levels while the zero read comes at most 2 s after the last real sample, and
+ * fails closed on every zero read after that. The time of the last real sample
+ * never moves: the CPU guard and the GPU still expire the levels
+ * APPLE_PMP_POWER_STALE_NS after it, and only a real sample starts recovery.
+ * A budgeted board fails closed at once, as before, so missing telemetry never
+ * refills its energy bucket. Returns true if held.
+ */
+static inline bool apple_pmp_power_missing(struct apple_pmp_power_policy *s,
+					   unsigned long long now)
+{
+	if (!s->unbudgeted) {
+		apple_pmp_power_fail(s);
+		s->last_ns = now;
+		return false;
+	}
+	s->zero_ns = now;
+	if (s->last_ns && now - s->last_ns <= 2000000000ULL)
+		return true;
+	apple_pmp_power_fail(s);
+	return false;
 }
 
 static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
@@ -154,13 +217,15 @@ static inline void apple_pmp_power_sample(struct apple_pmp_power_policy *s,
 	 */
 	static const unsigned int weight[3] = {1, 1, 4};
 	unsigned int i, chosen = 3;
-	bool gap = dt > 2000000000ULL;
+	bool gap = apple_pmp_power_since(s, now) > 2000000000ULL;
 
 	if (error || gap) {
 		apple_pmp_power_fail(s);
 		s->last_ns = now;
+		s->zero_ns = 0;
 		return;
 	}
+	s->zero_ns = 0;
 	/* Repeated reads do not advance the control clock or confirmation. */
 	if (s->last_ns && dt < 400000000ULL)
 		return;
