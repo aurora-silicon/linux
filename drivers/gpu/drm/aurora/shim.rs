@@ -228,6 +228,7 @@ extern "C" {
         out: *mut u32,
         count: usize,
     ) -> c_int;
+    fn aurora_shim_of_read_os_fw_version(dev: *mut bindings::device, out: *mut u32) -> c_int;
     fn aurora_shim_of_read_opps(
         dev: *mut bindings::device,
         freq_mhz: *mut u32,
@@ -1511,6 +1512,15 @@ pub(crate) fn timer_counter() -> u64 {
 pub(crate) fn of_read_u32_array(dev: *mut bindings::device, prop: &CStr, out: &mut [u32]) -> i32 {
     // SAFETY: `dev` is valid or null; `out` slice provides valid writable buffer.
     unsafe { aurora_shim_of_read_u32_array(dev, prop.as_char_ptr(), out.as_mut_ptr(), out.len()) }
+}
+
+/// Read the booted system firmware release `[major, minor, patch]` from the GPU node's
+/// `apple,firmware-version` property, falling back to `/chosen/aurora,os-fw-version` (or
+/// `asahi,os-fw-version`).
+#[inline]
+pub(crate) fn of_read_os_fw_version(dev: *mut bindings::device, out: &mut [u32; 3]) -> i32 {
+    // SAFETY: `dev` is valid or null; `out` points to 3 writable `u32`s.
+    unsafe { aurora_shim_of_read_os_fw_version(dev, out.as_mut_ptr()) }
 }
 
 #[inline]

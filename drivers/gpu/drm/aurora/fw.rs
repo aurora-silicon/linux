@@ -3539,7 +3539,9 @@ impl Firmware {
                 stats_draining: AtomicBool::new(false),
                 /* Stock reads the state on firmwares that report it, V26A428 (`g17/stats.rs:122-
                  * 129`), from the M5 board's state table (`g17/mod.rs:2738-2742`). */
-                state_mhz: if spec.is_m5_family() {
+                state_mhz: if spec.is_g17p_silicon() && spec.is_m5_family() {
+                    Some(&crate::chip::J700_STATE_MHZ[..11])
+                } else if spec.is_m5_family() {
                     Some(&crate::chip::M5_STATE_MHZ[..])
                 } else {
                     None
@@ -3653,8 +3655,8 @@ impl Firmware {
                 sksm_queues: AtomicU32::new(0),
                 render_sibling_owners <- new_mutex!(KVec::new()),
                 sksm_target_arena <- new_mutex!(VaArena::new(
-                    target_arena_start(spec.is_m5_family()),
-                    target_arena_end(spec.is_m5_family()),
+                    target_arena_start(spec.is_m5_family(), spec.is_g17p_silicon()),
+                    target_arena_end(spec.is_m5_family(), spec.is_g17p_silicon()),
                 )),
                 m5_pool_arena <- new_mutex!(if spec.is_m5_family() {
                     VaArena::new(M5_POOL_ARENA_START, crate::vm::M5_CANONICAL_RESV_END)
@@ -4108,7 +4110,7 @@ impl Firmware {
             .store(pb_desc.cpu as usize as u64, Ordering::Release);
         self.sksm_policy_cpu
             .store(policy.cpu as usize as u64, Ordering::Release);
-        if self.spec.is_m5_family() {
+        if self.spec.is_m5_family() && !self.spec.is_common26_graph() {
             // SAFETY: `priv_cluster` is `0x180000` bytes; M5 `status_config` starts at `0x00ea80`.
             let sc_ptr = unsafe { priv_cluster.cpu.add(0x00ea80) };
             self.m5_status_cfg_cpu
@@ -4682,7 +4684,9 @@ impl Firmware {
                 core::ptr::write_volatile(p, v | 1);
             }
         }
-        if !self.spec.is_m5_family() && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64 {
+        if (!self.spec.is_m5_family() || self.spec.has_flag(CHIP_F_FABRIC_BRIDGE))
+            && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64
+        {
             // SAFETY: bounds checked above.
             unsafe {
                 let p = self.sgx_base.add(regs::SGX_G17_GATING_CTRL).cast::<u32>();
@@ -4770,7 +4774,9 @@ impl Firmware {
         );
         self.sec_event_ring_ptr
             .store(owned.data.sec_event_ring as usize as u64, Ordering::Release);
-        let pri_status_a_off: usize = if self.spec.is_m5_family() {
+        let pri_status_a_off: usize = if self.spec.is_common26_graph() {
+            initdata::COMMON26B123_PRI_STATUS_A_OFF
+        } else if self.spec.is_m5_family() {
             initdata::m5_pri_status_a_off(self.profile.abi_id)
         } else {
             0x00ee40
@@ -5873,7 +5879,9 @@ impl Firmware {
         if pol_cpu.is_null() {
             return 0;
         }
-        let tally_off: usize = if self.spec.is_m5_family() {
+        let tally_off: usize = if self.spec.is_common26_graph() {
+            0x0e75
+        } else if self.spec.is_m5_family() {
             0x1c99
         } else {
             0x0e51
@@ -6682,20 +6690,25 @@ impl Firmware {
         unsafe { shim::clean_range(pp_cpu.add(off & !63), 64) };
     }
 
-    /// Install an M5 compute or render `PagePoolDescriptor` row (`cmd::encode_sksm_page_pool_m5`)
-    /// at `slot` (0x40-byte stride).
+    /// Install an M5 / common26 compute or render `PagePoolDescriptor` row
+    /// (`cmd::encode_sksm_page_pool_m5`) at `slot` (`0x20`-byte stride on `j813_forms`,
+    /// `0x40`-byte stride on M5).
     pub(crate) fn sksm_install_page_pool_m5(&self, slot: u32, row: &[u8; 0x40]) {
         let pp_cpu = self.sksm_pp_cpu.load(Ordering::Acquire) as usize as *mut u8;
-        let off = (slot as usize) * 0x40;
-        if pp_cpu.is_null() || off + 0x40 > PAGE_SIZE {
+        let j813 = self.spec.m5.is_some_and(|b| b.j813_forms);
+        let g17p = self.spec.m5.is_some_and(|b| b.g17p_regs);
+        let stride = if j813 { 0x20usize } else { 0x40usize };
+        let copy_len = if g17p { 0x18usize } else { stride };
+        let off = (slot as usize) * stride;
+        if pp_cpu.is_null() || off + stride > PAGE_SIZE {
             return;
         }
-        // SAFETY: `off + 0x40 <= PAGE_SIZE` inside `page_pool_desc`.
+        // SAFETY: `off + copy_len <= off + stride <= PAGE_SIZE` inside `page_pool_desc`.
         unsafe {
-            core::ptr::copy_nonoverlapping(row.as_ptr(), pp_cpu.add(off), 0x40);
+            core::ptr::copy_nonoverlapping(row.as_ptr(), pp_cpu.add(off), copy_len);
         }
         // SAFETY: aligned cache clean.
-        unsafe { shim::clean_range(pp_cpu.add(off), 64) };
+        unsafe { shim::clean_range(pp_cpu.add(off & !63), 64) };
     }
 
     /// Publish an SKSM command's queues (`owners`) in the QoS table before its work is exposed,
@@ -7064,7 +7077,9 @@ impl Firmware {
         if pol_cpu.is_null() {
             return;
         }
-        let tally_off: usize = if self.spec.is_m5_family() {
+        let tally_off: usize = if self.spec.is_common26_graph() {
+            0x0e75
+        } else if self.spec.is_m5_family() {
             0x1c99
         } else {
             0x0e51
@@ -11075,7 +11090,7 @@ impl Firmware {
                 self.halt_asc_cpu();
             }
             if !is_classic
-                && !self.spec.is_m5_family()
+                && (!self.spec.is_m5_family() || self.spec.has_flag(CHIP_F_FABRIC_BRIDGE))
                 && !self.sgx_base.is_null()
                 && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64
             {

@@ -279,6 +279,12 @@ pub(crate) struct SksmComputeArgs {
     pub(crate) resource_policy: u64,
     /// M5: the board takes the G17D host encodings (`M5Board::g17d_forms`).
     pub(crate) g17d: bool,
+    /// Common 26B123 / J813 compute completion forms (`M5Board::j813_forms`).
+    pub(crate) j813_forms: bool,
+    /// Common 26B123 on G17P silicon: G17P compute register program (`M5Board::g17p_regs`).
+    pub(crate) g17p_regs: bool,
+    /// Common 26A428 / 26B123 compute tail (+6 byte insert at `0xfac`).
+    pub(crate) common26_tail: bool,
     /// The dispatch's ray-query scratch and intersection tables (`DRM_AURORA_SUB_RAY_QUERY`).
     pub(crate) ray: crate::rt::ComputeRay,
 }
@@ -493,42 +499,102 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
      * an auxiliary control of 0; a single compute channel's identity 1/1, a submit sequence of 0
      * and the queue's own count of earlier compute kicks as the completion ordinal (g17/queue/
      * compute.rs:3376-3422). */
-    let (obj_ids, pred_id, curr_id, submit_seq, ordinal, preempt_state, aux_control) = if a.g17d {
-        (
-            0x0000_0001_0000_0001u64,
-            1,
-            1,
-            0,
-            a.kick_count,
-            0x1480u64,
-            0,
-        )
-    } else {
-        (
-            (u64::from(pred_id) << 32) | u64::from(curr_id),
-            pred_id,
-            curr_id,
-            u64::from(m5_ordinal),
-            m5_ordinal,
-            0x1b80,
-            u64::from(a.parent_pipelined),
-        )
-    };
+    let (obj_ids, pred_id, curr_id, submit_seq, ordinal, preempt_state, aux_control) =
+        if a.g17d || a.g17p_regs {
+            (
+                0x0000_0001_0000_0001u64,
+                1,
+                1,
+                0,
+                a.kick_count,
+                0x1480u64,
+                0,
+            )
+        } else {
+            (
+                (u64::from(pred_id) << 32) | u64::from(curr_id),
+                pred_id,
+                curr_id,
+                u64::from(m5_ordinal),
+                m5_ordinal,
+                0x1b80,
+                u64::from(a.parent_pipelined),
+            )
+        };
 
     let scratch = a.ray.gen2;
     let scs = scratch.enabled();
     let ift = a.ray.tables.m5_words();
-    let ckpt_add: u16 = 2 * u16::from(a.matrix_ops) + 2 * u16::from(scs);
     put_u32(d, 0x000, 3);
     put_u64(d, 0x004, submit_seq);
     put_u32(d, 0x00c, a.context_id);
     put_u64(d, 0x010, a.work_state_va);
-    put_u16(d, 0x018, 37 + ckpt_add);
-    put_u16(d, 0x01a, 39 + ckpt_add);
-    put_u16(d, 0x01c, 39 + ckpt_add);
-    put_u16(d, 0x01e, 40 + ckpt_add);
+    if a.g17p_regs {
+        let scs_add = u16::from(scs);
+        put_u16(d, 0x018, 34 + scs_add);
+        put_u16(d, 0x01a, 35 + scs_add);
+        put_u16(d, 0x01c, 35 + scs_add);
+        put_u16(d, 0x01e, 36 + scs_add);
+    } else {
+        let ckpt_add: u16 = 2 * u16::from(a.matrix_ops) + 2 * u16::from(scs);
+        put_u16(d, 0x018, 37 + ckpt_add);
+        put_u16(d, 0x01a, 39 + ckpt_add);
+        put_u16(d, 0x01c, 39 + ckpt_add);
+        put_u16(d, 0x01e, 40 + ckpt_add);
+    }
 
-    let n_main = {
+    let n_main = if a.g17p_regs {
+        let mut rw = RegWriter::new(d, 0x040);
+        if scs {
+            rw.push(0x17d9, 1);
+        }
+        rw.push(0x1a510, pre);
+        rw.push(0x1a420, a.cdm_base_va);
+        rw.push(0x1a4d0, pre + preempt_state);
+        rw.push(0x1a4d8, pre + preempt_state + 8);
+        rw.push(0x1a4e0, pre + preempt_state + 16);
+        rw.push(0x1a4e8, pre + preempt_state + 24);
+        rw.push(0x1a440, 0x1_5402_4201);
+        rw.push(0x1a458, dispatch);
+        rw.push(0x101d9, 0x1c);
+        rw.push(0x1a089, ift[0]);
+        rw.push(0x1a091, ift[1]);
+        rw.push(0x1a059, ift[2]);
+        rw.push(0x1a061, ift[3]);
+        rw.push(0x1a0b9, ift[4]);
+        rw.push(0x1a0c1, ift[5]);
+        rw.push(0x101d1, scratch.size_word());
+        rw.push(
+            0x0d479,
+            if a.ray.auxiliary != 0 {
+                u64::from(a.ray.auxiliary)
+            } else if scs {
+                8
+            } else {
+                0
+            },
+        );
+        rw.push(0x1a0e9, scratch.stack_word());
+        rw.push(0x107a1, scratch.window_word());
+        rw.push(0x0a599, a.resource_policy);
+        rw.push(0x0d411, 0x0002_0000_0001);
+        rw.push(0x1a540, obj_ids);
+        rw.push(0x014a9, obj_ids);
+        rw.push(0x0a351, obj_ids);
+        rw.push(0x10201, key);
+        rw.push(0x10428, key);
+        rw.push(0x14028, u64::from(a.free_list_slot));
+        rw.push(0x14070, a.usage_gva | 1);
+        rw.push(0x10229, op + region * 2 + 0x800);
+        rw.push(0x140a8, op + aux_off);
+        rw.push(0x10099, op + region + 0x405);
+        rw.push(0x10091, op + region * 2 + 0x400);
+        rw.push(0x0a5c1, op + 5);
+        rw.push(0x0a5c9, op + region);
+        rw.push(0x1a440, 0x1_5402_4209);
+        rw.push(0x0a599, 0x0060_0040_0020);
+        rw.count
+    } else {
         let mut rw = RegWriter::new(d, 0x040);
         if scs {
             rw.push(0x17e1, 1);
@@ -618,11 +684,25 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
     put_u64(d, 0xf8c, a.ts_start_va);
     put_u64(d, 0xf94, a.ts_end_va);
 
-    /* M5 tail starting at +0xfac */
-    put_u64(d, 0xfac, a.free_list_control_va);
-    d[0xfb4] = u8::from(a.free_list_control_va != 0);
-    put_u64(d, 0xfc5, a.usage_fw_va);
-    put_u64(d, 0xfcd, 1);
+    /* M5 tail starting at +0xfac (+6 byte insert on Common 26A428 / 26B123). */
+    let tail_off = if a.common26_tail { 0xfac + 6 } else { 0xfac };
+    put_u64(d, tail_off, a.free_list_control_va);
+    d[tail_off + 8] = u8::from(a.free_list_control_va != 0);
+    if a.j813_forms {
+        const J813_EVENT_META: [u8; 16] =
+            [0, 0, 0x55, 0x01, 0, 0, 0, 0, 0, 0, 0x85, 0, 0, 0, 0, 0];
+        d[tail_off + 9..tail_off + 25].copy_from_slice(&J813_EVENT_META);
+    }
+    put_u64(d, tail_off + 0x19, a.usage_fw_va);
+    put_u64(
+        d,
+        tail_off + 0x21,
+        if a.j813_forms {
+            0x0400_0000_0000_0002
+        } else {
+            1
+        },
+    );
 }
 
 /// Encode 0x200-byte SKSM KickEntry for a compute submission.
@@ -642,6 +722,8 @@ pub(crate) fn encode_sksm_kick_entry(
     context_id: u32,
     is_m5: bool,
     g17d: bool,
+    j813_forms: bool,
+    g17p_regs: bool,
     matrix_ops: bool,
     scs: bool,
 ) {
@@ -681,9 +763,13 @@ pub(crate) fn encode_sksm_kick_entry(
         parent_ts | (u64::from(qid) << 40),
     );
     if is_m5 {
-        /* With the G17D forms the implicit parent always takes the completion class (stock
-         * g17/fw/m5/compute.rs:54-78 `parent_dependency`, `counted_forms`). */
-        let ptype: u64 = if parent_pipelined && !g17d { 2 } else { 1 };
+        /* With the G17D or J813 forms the implicit parent always takes the completion class
+         * (stock g17/fw/m5/compute.rs:54-78 `parent_dependency`, `counted_forms`). */
+        let ptype: u64 = if parent_pipelined && !g17d && !j813_forms {
+            2
+        } else {
+            1
+        };
         dep_types |= ptype << (dep_count * 2);
     }
     dep_count += 1;
@@ -695,7 +781,11 @@ pub(crate) fn encode_sksm_kick_entry(
         | (0xffffu64 << 48);
     put_u64(dst, 0x020, dep_ctrl);
 
-    if is_m5 {
+    if is_m5 && j813_forms {
+        /* Common 26B123 / J813 compute kick waits on event 64 + context in word 1, without
+         * the entry-signal gate (stock g17/fw/m5/compute.rs:117-123 `kick_event_mask`). */
+        put_u64(dst, 0x130, 1u64 << (context_id & 63));
+    } else if is_m5 {
         /* The context's pool event, 64 x 2 + the context, and with the G17D forms the
          * entry-signal gate, event 254 (stock g17/fw/m5/compute.rs:106-133 `kick_event_mask`). */
         put_u64(dst, 0x138, 1u64 << (context_id & 63));
@@ -709,7 +799,9 @@ pub(crate) fn encode_sksm_kick_entry(
     /* The main array's first checkpoint (stock `ComputeDescriptor::register_bindings`,
      * g17/fw/compute.rs:736-751): one more with the G17P SCS enable; on M5 two more with the SCS
      * bracket and two with the matrix one (`bindings`, g17/fw/m5/compute.rs:449-457). */
-    let ckpt0: u64 = if is_m5 {
+    let ckpt0: u64 = if is_m5 && g17p_regs {
+        34 + u64::from(scs)
+    } else if is_m5 {
         37 + 2 * u64::from(scs) + 2 * u64::from(matrix_ops)
     } else {
         39 + u64::from(scs)
@@ -1037,6 +1129,51 @@ pub(crate) fn encode_sksm_freelist_m5(
         put_u32(ctrl, 0x7c, 1);
         put_u32(ctrl, 0x80, 1);
     }
+}
+
+/// Initialize single-cluster common26 (`j813_forms`) compute or render FreeListControl (0x100 B).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_sksm_freelist_j813(
+    ctrl: &mut [u8],
+    slot: u32,
+    dir_va: u64,
+    freelist_va: u64,
+    submitted_va: u64,
+    blocks: u32,
+    dir_entries: u32,
+    block_bytes: usize,
+    is_render: bool,
+) {
+    ctrl[..0x100].fill(0);
+    let pages = blocks * ((block_bytes >> 12) as u32);
+    put_u32(ctrl, 0x00, if is_render { 1 } else { 3 });
+    put_u32(ctrl, 0x08, slot);
+    put_u32(ctrl, 0x10, 1);
+    put_u64(ctrl, 0x14, dir_va);
+    put_u32(ctrl, 0x1c, dir_entries);
+    put_u32(ctrl, 0x24, pages);
+    put_u32(ctrl, 0x2c, pages);
+    put_u64(ctrl, 0x30, freelist_va);
+    put_u32(ctrl, 0x48, blocks * 8);
+    put_u64(ctrl, 0x4c, submitted_va);
+    put_u32(ctrl, 0x5c, u32::from(!is_render));
+    put_u32(ctrl, 0x60, if is_render { 2 } else { 1 });
+}
+
+/// Encode a G17P-silicon `PagePoolDescriptor` row (`g17p_regs`) for Common 26B123:
+/// 32-byte row with shifted directory entries and page counts.
+pub(crate) fn encode_sksm_page_pool_g17p_m5(
+    row: &mut [u8],
+    dir_va: u64,
+    blocks: usize,
+    dir_entries: u32,
+    block_bytes: usize,
+) {
+    let pages = (blocks as u64) * ((block_bytes as u64) >> 12);
+    row[..0x40].fill(0);
+    put_u64(row, 0x00, (u64::from(dir_entries) << 41) | (dir_va >> 7));
+    put_u64(row, 0x08, pages << 33);
+    put_u64(row, 0x10, pages);
 }
 
 /// Encode an M5 (G17S) compute or render `PagePoolDescriptor` row (0x40 B) in the G17S block
@@ -2915,6 +3052,12 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) stages: [crate::resources::StagePlan; 2],
     /// M5: the board takes the G17D host encodings (`M5Board::g17d_forms`).
     pub(crate) g17d: bool,
+    /// Common 26B123 single-cluster forms (`M5Board::j813_forms`).
+    pub(crate) j813_forms: bool,
+    /// G17P silicon register encodings on Common 26B123 (`M5Board::g17p_regs`).
+    pub(crate) g17p_regs: bool,
+    /// Common 26A428 / 26B123 +6-byte render tail shift (`M5Board::common26_graph`).
+    pub(crate) common26_tail: bool,
     /// M5: the render's mesh class (`resources::MESH_CLASS_*`), from its version-2 program list.
     pub(crate) mesh_class: u8,
     /// M5: the TA mesh rendering buffer register (0x1ca48) of a task-stage render, else 0.
@@ -3722,7 +3865,9 @@ pub(crate) fn encode_sksm_render_m5(
         8 => (0x0030_0640, 4),
         _ => (0x0020_0440, 4),
     };
-    let disp_ctrl: u64 = if clusters > 4 {
+    let disp_ctrl: u64 = if a.g17p_regs {
+        0x8860
+    } else if clusters > 4 {
         0x10c0_88fc
     } else {
         0x10c0_8860
@@ -3744,7 +3889,15 @@ pub(crate) fn encode_sksm_render_m5(
     let deflake_stream = v.deflake_stream;
     let vdm = v.vdm;
 
-    let isp_sample_ctrl: u64 = {
+    let isp_sample_ctrl: u64 = if a.g17p_regs {
+        let uw = if p.utile_width_px == 16 { 16u64 } else { 32u64 };
+        let uh = if p.utile_height_px == 16 {
+            16u64
+        } else {
+            32u64
+        };
+        (u64::from(p.sample_size_bytes) * uw * uh * (1u64 << d.samples_log2)).div_ceil(2048)
+    } else {
         let s = 1u32 << d.samples_log2;
         if s <= 1 {
             0
@@ -3772,7 +3925,7 @@ pub(crate) fn encode_sksm_render_m5(
             u64::from(v & 0x1f) << 16
         }
     };
-    let m5_aux_flags: u64 = 0x10_c000
+    let m5_aux_flags: u64 = (if a.g17p_regs { 0xc000 } else { 0x10_c000 })
         | u64::from(
             (p.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES) != 0,
         )
@@ -3790,20 +3943,34 @@ pub(crate) fn encode_sksm_render_m5(
             p.stencil_base != 0 && ((p.zls_ctrl & (1 << 14)) != 0 || (p.zls_ctrl & (1 << 18)) == 0),
         ) << 19);
 
-    let m5_tile_state: u64 = 0x20_0003_6011
-        | ((d.tiles_x - 1) << 42)
-        | ((d.tiles_y - 1) << 52)
-        | ((d.utile_config & 0xf000) << 26)
-        | if p.layers > 1 { 1u64 << 32 } else { 0 };
+    let m5_tile_state: u64 = if a.g17p_regs {
+        0x3717fu64
+            | (1u64 << 37)
+            | ((d.utile_config & 0xf000) << 28)
+            | ((d.tiles_x - 1) << 44)
+            | ((d.tiles_y - 1) << 53)
+            | if p.layers > 1 { 1u64 << 32 } else { 0 }
+    } else {
+        0x20_0003_6011
+            | ((d.tiles_x - 1) << 42)
+            | ((d.tiles_y - 1) << 52)
+            | ((d.utile_config & 0xf000) << 26)
+            | if p.layers > 1 { 1u64 << 32 } else { 0 }
+    };
 
-    /* ---- M5 TA Descriptor (0x9a0 B, 92 registers at +0x60) ---- */
+    /* ---- M5 / Common26 TA Descriptor (0x9a0 B, register program at +0x60) ---- */
     let n_ta = {
         let mut rw = RegWriter::new(ta, 0x060);
+        if a.j813_forms {
+            rw.push(0x01748, 1);
+        }
         rw.push(0x10141, 0x200);
         rw.push(0x1c039, tilemap);
         rw.push(0x1c9c8, tilemap);
-        rw.push(0x1c041, gtp(1));
-        rw.push(0x1c9d0, gtp(1));
+        if !a.j813_forms {
+            rw.push(0x1c041, gtp(1));
+            rw.push(0x1c9d0, gtp(1));
+        }
         rw.push(0x1c0a1, tpc);
         rw.push(0x1c031, heapmeta);
         rw.push(0x1c9c0, heapmeta);
@@ -3819,18 +3986,22 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x1c950, v.deflake);
         rw.push(0x1c930, 0);
         rw.push(0x1c880, vdm);
-        rw.push(0x1c948, gtp(4));
-        rw.push(0x1c888, gtp(5));
-        rw.push(0x1c890, seg_ctrl);
-        rw.push(0x1c918, seg_idx);
+        if !a.j813_forms {
+            rw.push(0x1c948, gtp(4));
+            rw.push(0x1c888, gtp(5));
+            rw.push(0x1c890, seg_ctrl);
+            rw.push(0x1c918, seg_idx);
+        }
         rw.push(0x1c079, layermeta);
         rw.push(0x1c9d8, layermeta);
-        rw.push(0x1c089, gtp(2));
-        rw.push(0x1c9e0, gtp(2));
-        rw.push(0x16c41, gtp(6) & !0x7f);
-        rw.push(0x1ca40, gtp(6) & !0x7f);
-        rw.push(0x1c9a8, min_free_tvb);
-        rw.push(0x1c920, gtp(7) & !0x3f);
+        if !a.j813_forms {
+            rw.push(0x1c089, gtp(2));
+            rw.push(0x1c9e0, gtp(2));
+            rw.push(0x16c41, gtp(6) & !0x7f);
+            rw.push(0x1ca40, gtp(6) & !0x7f);
+            rw.push(0x1c9a8, min_free_tvb);
+            rw.push(0x1c920, gtp(7) & !0x3f);
+        }
         rw.push(0x10151, 0);
         rw.push(0x1c199, 0);
         rw.push(0x1c1a1, 0);
@@ -3843,25 +4014,27 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x1c8f8, disp_ctrl);
         rw.push(0x1c0b1, d.region_size);
         rw.push(0x1c850, d.region_size);
-        rw.push(0x10131, 0x88);
+        rw.push(0x10131, if a.g17p_regs { p.ppp_multisamplectl } else { 0x88 });
         rw.push(0x10121, p.ppp_ctrl);
         rw.push(0x10129, d.pixels);
         rw.push(0x101b9, d.screen);
-        rw.push(0x1c069, d.x_blocks_10);
-        rw.push(0x1c071, d.y_blocks_10);
+        rw.push(0x1c069, if a.g17p_regs { d.x_blocks_9 } else { d.x_blocks_10 });
+        rw.push(0x1c071, if a.g17p_regs { d.y_blocks_9 } else { d.y_blocks_10 });
         rw.push(0x1c081, d.macro_tiles);
         rw.push(0x1c0a9, d.utile_slots);
-        rw.push(0x1ca50, d.screen);
-        rw.push(0x1ca58, d.utile_config);
-        rw.push(0x1ca60, 0x200);
-        rw.push(0x1ca70, d.x_blocks_10);
-        rw.push(0x1ca78, d.y_blocks_10);
-        rw.push(0x1ca68, d.macro_tiles);
+        if !a.g17p_regs {
+            rw.push(0x1ca50, d.screen);
+            rw.push(0x1ca58, d.utile_config);
+            rw.push(0x1ca60, 0x200);
+            rw.push(0x1ca70, d.x_blocks_10);
+            rw.push(0x1ca78, d.y_blocks_10);
+            rw.push(0x1ca68, d.macro_tiles);
+        }
         rw.push(0x10171, 0x100);
         rw.push(0x10169, d.layer_mode);
         rw.push(0x1c8e0, u64::MAX);
         rw.push(0x1c8e8, u64::MAX);
-        rw.push(0x1c898, 0x700);
+        rw.push(0x1c898, if a.g17p_regs { 0 } else { 0x700 });
         rw.push(0x101e1, 0x1c);
         rw.push(0x1c9e8, d.layer_mode & 0x47ff);
         rw.push(0x1a099, 0);
@@ -3876,7 +4049,7 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x1a149, 0);
         rw.push(0x10799, 0x00ff_0000);
         /* A task-stage render's mesh rendering buffer follows the scratch-window register, also
-         * in the G17D forms (stock `tiling_with_scratch_into`, render_registers.rs:403-436). */
+         * in the G17D/J813 forms (stock `tiling_with_scratch_into`, render_registers.rs:403-453). */
         if a.mesh_storage != 0 {
             rw.push(0x1ca48, a.mesh_storage);
         }
@@ -3893,9 +4066,12 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x14320, key);
         rw.push(0x14308, u64::from(a.fl_slot));
         rw.push(0x14318, a.ta_status_va | 1);
+        if a.j813_forms {
+            rw.push(0x01740, 1);
+        }
         rw.push(0x0a739, 0);
         rw.push(0x1c880, deflake_stream);
-        rw.push(0x1c898, 0x701);
+        rw.push(0x1c898, if a.g17p_regs { 1 } else { 0x701 });
         rw.count
     };
     let ta_rce = (n_ta - 3) as u16;
@@ -3924,7 +4100,7 @@ pub(crate) fn encode_sksm_render_m5(
     ta[0x7b0] = a.pass_seq;
     ta[0x7b1] = a.pass_seq;
     put_u64(ta, 0x7d6, deflake_stream);
-    put_u64(ta, 0x85e, 0x700); /* dispatch mirror */
+    put_u64(ta, 0x85e, if a.g17p_regs { 0 } else { 0x700 }); /* dispatch mirror */
     put_u32(ta, 0x86e, (a.ta_ids >> 32) as u32);
     put_u32(ta, 0x876, u32::MAX);
     put_u32(
@@ -3943,23 +4119,26 @@ pub(crate) fn encode_sksm_render_m5(
     put_u64(ta, 0x8ce, a.ta_ids & 0xffff_ffff);
     put_u64(ta, 0x8fe, a.timestamp_va);
     put_u64(ta, 0x906, a.timestamp_va + 8);
-    put_u64(ta, 0x92e, a.fl_ctrl_va);
-    ta[0x936] = 1;
-    put_u64(ta, 0x937, v.tail_descriptor);
-    put_u64(ta, 0x93f, a.ta_usage_fw_va);
-    put_u64(ta, 0x947, ctx_token);
+    let ta_tail_shift = if a.common26_tail { 6 } else { 0 };
+    put_u64(ta, 0x92e + ta_tail_shift, a.fl_ctrl_va);
+    ta[0x936 + ta_tail_shift] = 1;
+    put_u64(ta, 0x937 + ta_tail_shift, v.tail_descriptor);
+    put_u64(ta, 0x93f + ta_tail_shift, a.ta_usage_fw_va);
+    put_u64(ta, 0x947 + ta_tail_shift, ctx_token);
 
     let stencil_word = v.stencil_word;
 
-    /* ---- M5 Fragment Descriptor (0x2240 B, 92 main + 17 store + 24 resume + 12 load) ---- */
+    /* ---- M5 / Common26 Fragment Descriptor (0x2240 B) ---- */
     let n_f0 = {
         let mut rw = RegWriter::new(fs, 0x0a0);
         rw.push(0x01739, 1);
         rw.push(0x10009, d.utile_config);
         rw.push(0x15379, p.eot.rsrc_spec);
         rw.push(0x15381, v.eot_va);
-        rw.push(0x153b1, p.eot.rsrc_spec << 32);
-        rw.push(0x153b9, v.eot_va);
+        if !a.g17p_regs {
+            rw.push(0x153b1, p.eot.rsrc_spec << 32);
+            rw.push(0x153b9, v.eot_va);
+        }
         rw.push(0x15369, p.bg.rsrc_spec);
         rw.push(0x15371, v.bg_va);
         rw.push(0x15131, u64::from(p.isp_merge_upper_x));
@@ -3969,11 +4148,22 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x15071, 0);
         rw.push(0x16058, 0);
         rw.push(0x10019, p.ppp_multisamplectl);
-        rw.push(0x16469, d.macro_size);
+        rw.push(if a.g17p_regs { 0x100b1 } else { 0x16469 }, d.macro_size);
         rw.push(0x16030, d.macro_size);
-        rw.push(0x16471, d.screen);
-        rw.push(0x10791, 0x2000_00ff_0200);
+        rw.push(if a.g17p_regs { 0x100d9 } else { 0x16471 }, d.screen);
+        rw.push(
+            0x10791,
+            if a.g17p_regs {
+                0x00ff_0200
+            } else {
+                0x2000_00ff_0200
+            },
+        );
         rw.push(0x16098, a.heapmeta_va);
+        if a.g17p_regs {
+            rw.push(0x15109, p.isp_scissor_base);
+            rw.push(0x15101, p.isp_dbias_base);
+        }
         rw.push(0x15021, m5_aux_flags);
         rw.push(
             0x15211,
@@ -4018,11 +4208,13 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x16020, 0);
         rw.push(0x16451, 0);
         rw.push(0x15359, 0);
-        rw.push(0x16138, frag_disp);
+        rw.push(if a.g17p_regs { 0x100b8 } else { 0x16138 }, frag_disp);
         rw.push(0x16461, a.aux_fb_va);
         rw.push(0x16090, a.aux_fb_va);
         rw.push(0x101e9, 0x1c);
-        rw.push(0x160a8, 0);
+        if !a.j813_forms {
+            rw.push(0x160a8, 0);
+        }
         rw.push(0x16068, m5_tile_state);
         rw.push(0x1a0a9, 0);
         rw.push(0x1a0b1, 0);
@@ -4039,7 +4231,7 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x0a341, a.fs_ids);
         rw.push(0x1c838, u64::from(a.pb_slot));
         rw.push(0x1ca28, a.pm_scratch);
-        rw.push(0x0a741, 3);
+        rw.push(0x0a741, if a.j813_forms { 0 } else { 3 });
         rw.push(0x10211, key);
         rw.push(0x10420, key);
         rw.push(0x14048, u64::from(a.fl_slot));
@@ -4047,7 +4239,9 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x01731, 1);
         rw.push(0x0a741, 0);
         rw.push(0x16020, 1);
-        rw.push(0x160a8, 0x20);
+        if !a.j813_forms {
+            rw.push(0x160a8, 0x20);
+        }
         rw.push(0x16068, 0x4_0000);
         rw.count
     };
@@ -4082,8 +4276,10 @@ pub(crate) fn encode_sksm_render_m5(
         let mut rw = RegWriter::new(fs, 0x7c0);
         rw.push(0x15379, p.partial_eot.rsrc_spec);
         rw.push(0x15381, v.peot_va);
-        rw.push(0x153b1, p.partial_eot.rsrc_spec << 32);
-        rw.push(0x153b9, v.peot_va);
+        if !a.g17p_regs {
+            rw.push(0x153b1, p.partial_eot.rsrc_spec << 32);
+            rw.push(0x153b9, v.peot_va);
+        }
         rw.push(
             0x10039,
             ((d.tile_config | 0x20_0000) & !(1 << 16)) | (u64::from(store_empty) << 16),
@@ -4109,8 +4305,10 @@ pub(crate) fn encode_sksm_render_m5(
         let mut rw = RegWriter::new(fs, 0xee0);
         rw.push(0x15379, p.partial_eot.rsrc_spec);
         rw.push(0x15381, v.peot_va);
-        rw.push(0x153b1, p.partial_eot.rsrc_spec << 32);
-        rw.push(0x153b9, v.peot_va);
+        if !a.g17p_regs {
+            rw.push(0x153b1, p.partial_eot.rsrc_spec << 32);
+            rw.push(0x153b9, v.peot_va);
+        }
         rw.push(0x15369, p.partial_bg.rsrc_spec);
         rw.push(0x15371, v.pbg_va);
         rw.push(0x10039, (d.tile_config & !(1 << 16)) | 0x20_0000);
@@ -4145,8 +4343,10 @@ pub(crate) fn encode_sksm_render_m5(
             ((d.tile_config | 0x20_0000) & !(1 << 16)) | (u64::from(load_empty) << 16),
         );
         rw.push(0x15309, stencil_word);
-        rw.push(0x153b1, p.eot.rsrc_spec << 32);
-        rw.push(0x153b9, v.eot_va);
+        if !a.g17p_regs {
+            rw.push(0x153b1, p.eot.rsrc_spec << 32);
+            rw.push(0x153b9, v.eot_va);
+        }
         rw.push(0x15329, p.depth_base);
         rw.push(0x153c1, p.depth_comp_base);
         rw.push(0x15339, p.stencil_base);
@@ -4233,12 +4433,13 @@ pub(crate) fn encode_sksm_render_m5(
     put_u64(fs, 0x2168, a.fs_ids & 0xffff_ffff);
     put_u64(fs, 0x2198, a.timestamp_va + 16);
     put_u64(fs, 0x21a0, a.timestamp_va + 24);
-    put_u64(fs, 0x21c8, a.fl_ctrl_va);
-    fs[0x21d0] = 1;
-    put_u64(fs, 0x21d9, a.fs_usage_fw_va);
-    put_u64(fs, 0x21e1, ctx_token);
-    put_u32(fs, 0x2209, 1);
-    fs[0x220d] = 1;
+    let fs_tail_shift = if a.common26_tail { 6 } else { 0 };
+    put_u64(fs, 0x21c8 + fs_tail_shift, a.fl_ctrl_va);
+    fs[0x21d0 + fs_tail_shift] = 1;
+    put_u64(fs, 0x21d9 + fs_tail_shift, a.fs_usage_fw_va);
+    put_u64(fs, 0x21e1 + fs_tail_shift, ctx_token);
+    put_u32(fs, 0x2209 + fs_tail_shift, 1);
+    fs[0x220d + fs_tail_shift] = 1;
 
     (
         [Some((0x060, ta_rce as u8)), None, None, None],

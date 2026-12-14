@@ -34,6 +34,12 @@ const LOW_PAGE_POOL_DESCRIPTORS: u64 = 0x70_0184_0000;
 const LOW_COMPLETION_RINGS: [u64; 2] = [0x70_03f0_0000, 0x70_03f2_8000];
 const LOW_RENDER_PAGE_LIST: u64 = 0x70_0000_0000;
 const LOW_COMPUTE_POOL_PAGE_LIST: u64 = 0x70_0200_0000;
+/* Common 26A428 / 26B123 context-0 low aliases */
+const COMMON26_LOW_PB_DESCRIPTORS: u64 = 0x72_0183_8000;
+const COMMON26_LOW_PAGE_POOL_DESCRIPTORS: u64 = 0x72_0184_0000;
+const COMMON26_LOW_COMP_BASE: u64 = 0x72_0184_8000;
+/// Primary StatusA offset inside `priv_cluster` for Common 26B123 (`0x00f180`).
+pub(crate) const COMMON26B123_PRI_STATUS_A_OFF: usize = 0x00f180;
 
 /* =========================================================================
  * Data-Driven MMIO Register-Map Builder (uses ChipSpec.mmio + live sgx_phys)
@@ -560,7 +566,7 @@ fn populate_g17p_hwdata(
 }
 
 #[inline]
-const fn m5_hw_reloc(off: usize) -> usize {
+const fn m5_hw_reloc(off: usize, hw_data_insert: bool) -> usize {
     let base = if off < 0x640 {
         off
     } else if off < 0xe90 {
@@ -584,10 +590,21 @@ const fn m5_hw_reloc(off: usize) -> usize {
     } else {
         off + 0x12c
     };
-    if base >= 0x267c {
+    if hw_data_insert && base >= 0x267c {
         base + 8
     } else {
         base
+    }
+}
+
+/// Convert a post-insert M5 Pro HW-data offset to a board's actual offset (8 bytes lower past
+/// `0x2684` on boards without the M5 Pro insert).
+#[inline]
+const fn m5_hw_off(off: usize, hw_data_insert: bool) -> usize {
+    if !hw_data_insert && off >= 0x2684 {
+        off - 8
+    } else {
+        off
     }
 }
 
@@ -726,6 +743,386 @@ const M5_27_3_HW_DATA_BANDS: &[(usize, usize, usize)] =
 const M5_27_3_HW_FORCED_IDLE_TIMEOUT_OFF: usize = 0x2720;
 const M5_27_3_HW_FORCED_IDLE_TIMEOUT_MS: u32 = 5000;
 
+/* Common 26A428 -> 26B123 policy and status-config tables & bands (for single-cluster common26
+ * boards such as J700 26B123). */
+const COMMON26B123_POLICY_SIZE: usize = 0x7860;
+const COMMON26_STATUS_CONFIG_SIZE: usize = 0x6d0;
+const COMMON26B123_STATUS_CONFIG_SIZE: usize = 0x6d8;
+const COMMON26_POLICY_STATE_PTR: usize = 0x3d30;
+const COMMON26_POLICY_AON_PTD_PTR: usize = 0x64d8;
+const COMMON26_STATUS_CONFIG_LINK_WORD: usize = 0x6c4;
+const COMMON26_STATUS_CONFIG_LINK_PTR: usize = 0x6c8;
+
+#[rustfmt::skip]
+const M5_25G76_STATUS_CONFIG_WORDS: &[(usize, u32)] = &[
+    (0x010, 0x0000_001f), (0x014, 0x3e0a_3d71), (0x018, 0x401a_e148),
+    (0x01c, 0x0000_0028), (0x020, 0x0000_0001), (0x0c8, 0x0000_2af8),
+    (0x0cc, 0x0000_1f40), (0x0d8, 0x4198_0000), (0x0dc, 0x3d0f_5c28),
+    (0x0f0, 0x0000_26ac), (0x0f4, 0x0000_00c8), (0x108, 0x42c8_0000),
+    (0x10c, 0x43c8_0000), (0x110, 0x0000_00c8), (0x128, 0x0000_0001),
+    (0x12c, 0x0000_5eb0), (0x130, 0x3e80_0000), (0x134, 0x3f99_999a),
+    (0x158, 0x0000_000e), (0x1c0, 0x0000_0001), (0x1c4, 0x0000_0001),
+    (0x1c8, 0x0000_0002), (0x1cc, 0x0000_0001), (0x1d0, 0x0000_0001),
+    (0x1d4, 0x0000_0001), (0x1d8, 0x0000_0001), (0x588, 0x0000_0001),
+    (0x58c, 0x0000_000a), (0x590, 0x0000_0dac), (0x594, 0x0000_03e8),
+    (0x598, 0x0000_0bb8), (0x59c, 0x0000_02bc), (0x5cc, 0x0000_0001),
+    (0x5d0, 0x0000_0004), (0x5dc, 0x0000_1f40), (0x5e0, 0x0000_00c8),
+    (0x5e4, 0x0000_0fa0), (0x5e8, 0x0000_012c), (0x5ec, 0x0000_07d0),
+    (0x5f0, 0x0000_012c), (0x5f4, 0x0000_03e8), (0x5f8, 0x0000_012c),
+    (0x600, 0x0000_0001), (0x604, 0x4170_0000), (0x608, 0x40a0_0000),
+    (0x60c, 0x0000_0020), (0x610, 0x0000_04b0), (0x620, 0x0000_044c),
+];
+
+#[rustfmt::skip]
+const M5_25G76_POLICY_WORDS: &[(usize, u32)] = &[
+    (0x3d98, 0xffff_ffff), (0x3db0, 0xffff_ffff), (0x5244, 0x0003_0d40),
+    (0x5248, 0x0003_0d40), (0x5250, 0x0000_0004), (0x5254, 0x3f80_0000),
+    (0x526c, 0x0000_0001), (0x5270, 0x0000_0001), (0x5280, 0x0000_0064),
+    (0x5284, 0x0000_0001), (0x5288, 0x0000_04b0), (0x5290, 0x0000_0064),
+    (0x52a0, 0x0000_0004), (0x52a4, 0x3f80_0000), (0x52ac, 0x0000_0001),
+    (0x52b0, 0x0000_0001), (0x52c0, 0x0000_0064), (0x52c4, 0x0000_0001),
+    (0x52c8, 0x0000_04b0), (0x52d0, 0x0000_0064), (0x5300, 0x3f82_8f5c),
+    (0x5304, 0x3f82_8f5c), (0x5308, 0x3f82_8f5c), (0x530c, 0x3f82_8f5c),
+    (0x5310, 0x3f82_8f5c), (0x5314, 0x3f82_8f5c), (0x5318, 0x3f82_8f5c),
+    (0x531c, 0x3f82_8f5c), (0x5320, 0x3f82_8f5c), (0x5324, 0x3f82_8f5c),
+    (0x5328, 0x3f82_8f5c), (0x532c, 0x3f82_8f5c), (0x5330, 0x3f82_8f5c),
+    (0x5bf8, 0x0000_0271), (0x5c04, 0x3f7f_2e9f), (0x5c0c, 0x3b51_6154),
+    (0x5c14, 0x3ca5_9586), (0x5c20, 0x46bd_6000), (0x5c24, 0x40a9_0fe4),
+    (0x5c2c, 0xbd4a_c5b4), (0x5c30, 0x0000_0028), (0x5c34, 0x0000_04b0),
+    (0x5c38, 0x0000_04b0), (0x5c44, 0x0000_5eb0), (0x5c78, 0x0000_04b0),
+    (0x5cb0, 0x0000_0008), (0x5cbc, 0x3f00_0000), (0x5cc4, 0x3f00_0000),
+    (0x5ccc, 0x3f99_999a), (0x5cd8, 0x4780_0000), (0x5cdc, 0x3e80_0000),
+    (0x5ce8, 0x0000_0028), (0x5cec, 0x0000_04b0), (0x5cfc, 0x0000_5eb0),
+    (0x5d08, 0x0000_0010), (0x5d10, 0x0005_dc00), (0x5d68, 0x0000_004a),
+    (0x5d70, 0x0000_005a), (0x5d74, 0x0000_0032), (0x5d78, 0x0000_0006),
+    (0x5d80, 0x0000_0006), (0x5d84, 0x0000_0001), (0x5d8c, 0x3f4c_cccd),
+    (0x5d90, 0x3f7e_b852), (0x5d94, 0x3e4c_cccd), (0x5d98, 0x3ba3_d70a),
+    (0x5d9c, 0x3f14_4b3c), (0x5da0, 0x3f14_4b3c), (0x5da8, 0x42be_0000),
+    (0x5dac, 0x4029_eb85), (0x5db0, 0x4029_eb85), (0x5db4, 0x4139_435e),
+    (0x5db8, 0x0000_0064), (0x5dbc, 0x0000_04b0), (0x5dc0, 0x0000_0064),
+    (0x5dcc, 0x0000_004a), (0x5dd4, 0x0000_0001), (0x5e00, 0x0000_0064),
+    (0x5e20, 0x0000_0401), (0x5e24, 0x0000_6400), (0x5e2c, 0x001f_4000),
+    (0x5e30, 0x0000_c800), (0x5e34, 0x000f_a000), (0x5e38, 0x0001_2c00),
+    (0x5e3c, 0x0007_d000), (0x5e40, 0x0001_2c00), (0x5e44, 0x0003_e800),
+    (0x5e48, 0x0001_2c00), (0x5e4c, 0x0000_0100), (0x5ea4, 0x0000_0001),
+    (0x5ed0, 0x0000_0001), (0x74d8, 0x4780_0000), (0x74dc, 0x4220_0000),
+    (0x74e0, 0x4496_0000), (0x74e4, 0x0000_062a), (0x74f8, 0x0000_0028),
+    (0x7500, 0x42c8_0000), (0x7504, 0x0000_04b0), (0x750c, 0x3f4c_cccd),
+    (0x7510, 0x3e4c_cccd), (0x7550, 0xdcdc_fbfa), (0x7558, 0x0000_1f40),
+    (0x7560, 0x0000_0004), (0x7574, 0x3f80_0000), (0x757c, 0x3d0f_5c28),
+    (0x7588, 0x4780_0000), (0x758c, 0x4198_0000), (0x7598, 0x0000_0028),
+    (0x759c, 0x0000_04b0), (0x75a0, 0x0000_04b0), (0x75ac, 0x0000_2af8),
+    (0x75e0, 0x0000_04b0), (0x77f8, 0x0000_0002), (0x77fc, 0x4200_0006),
+    (0x7a10, 0xb852_0000), (0x7a14, 0x0000_3f7e), (0x7a18, 0xd70a_0000),
+    (0x7a1c, 0x0000_3ba3), (0x7a24, 0x0000_43c8), (0x7a30, 0x0000_4780),
+    (0x7a34, 0x0000_42c8), (0x7a3c, 0x0384_bac8), (0x7a40, 0x03e8_0000),
+    (0x7a44, 0x03e8_0000), (0x7a4c, 0x8000_0000), (0x7a50, 0x26ac_453b),
+    (0x7a84, 0x03e8_0000), (0x7aa0, 0x00c8_0000), (0x7b58, 0x0000_04b0),
+    (0x7b6c, 0x0000_0001), (0x7ba0, 0x0000_0101), (0x7ba4, 0x0000_0200),
+    (0x7bbc, 0x0002_3f00), (0x7bc0, 0x0000_0100), (0x7bc4, 0x0000_0100),
+    (0x7bdc, 0x0002_4000), (0x7be0, 0x0000_0100), (0x7be4, 0x0000_0100),
+    (0x7bfc, 0x0002_4100), (0x7c48, 0x0000_0001), (0x7c50, 0x0000_5eb0),
+    (0x7c54, 0x0000_5eb0), (0x7c58, 0x0000_5eb0), (0x7c68, 0x3f80_0000),
+    (0x7c6c, 0x0000_0004), (0x7c70, 0x0000_0008), (0x7c74, 0x0002_ee00),
+    (0x7d44, 0x0000_007c), (0x7d50, 0x3f77_bdef), (0x7d58, 0x3d04_2108),
+    (0x7d60, 0x3e0a_3d71), (0x7d6c, 0x4780_0000), (0x7d70, 0x401a_e148),
+    (0x7d7c, 0x0000_0028), (0x7d80, 0x0000_04b0), (0x7d84, 0x0000_04b0),
+    (0x7d8c, 0x46bd_6000), (0x7d90, 0x0000_5eb0), (0x7d9c, 0x0000_00f8),
+    (0x7da4, 0x005a_d200), (0x7dc4, 0x0000_04b0), (0x7e04, 0x0000_0001),
+    (0x7ed4, 0x0000_0032), (0x7ed8, 0x0000_0001), (0x7ee0, 0x3f63_8e39),
+    (0x7ee4, 0x3f2a_aaab), (0x7ee8, 0x3de3_8e39), (0x7eec, 0x3eaa_aaab),
+    (0x7ef0, 0xbecc_cccd), (0x7ef4, 0xbf4c_cccd), (0x7efc, 0x4780_0000),
+    (0x7f00, 0xc0a0_0000), (0x7f04, 0xc0a0_0000), (0x7f0c, 0x0000_0064),
+    (0x7f10, 0x0000_04b0), (0x7f14, 0x0000_0064), (0x7f1c, 0x45fa_0000),
+    (0x7f20, 0x0000_0578), (0x7f28, 0x0000_000e), (0x7f2c, 0x0000_0048),
+    (0x7f30, 0x0000_0018), (0x7f34, 0x001a_5e00), (0x7f3c, 0x0008_ca00),
+    (0x7f48, 0x4780_0000), (0x7f70, 0x0000_1f40), (0x7f74, 0x0000_0004),
+    (0x7f78, 0x0000_09c4), (0x7f7c, 0x0000_0258), (0x7f80, 0x0000_0002),
+    (0x7f84, 0x0000_0004), (0x7f88, 0x0000_0032), (0x7fb8, 0x4780_0000),
+    (0x7fc8, 0x0000_0028), (0x7fcc, 0x0000_04b0), (0x8098, 0x0000_0001),
+    (0x80ac, 0x0000_000a), (0x80b8, 0x0000_0001), (0x8174, 0xac00_0000),
+    (0x8178, 0xe800_000d), (0x817c, 0xb800_0003), (0x8180, 0xb000_000b),
+    (0x8184, 0xb000_0004), (0x8188, 0xbc00_0004), (0x818c, 0x2000_0002),
+    (0x8198, 0x0000_0001), (0x81b4, 0x0000_0004), (0x81c0, 0x3f78_0000),
+    (0x81c8, 0x3d00_0000), (0x81d0, 0x40a0_0000), (0x81dc, 0x4780_0000),
+    (0x81e0, 0x4170_0000), (0x81ec, 0x0000_044c), (0x81f0, 0x0000_04b0),
+    (0x81f4, 0x0000_04b0), (0x8200, 0x0000_04b0), (0x8234, 0x0000_04b0),
+    (0x827c, 0x0000_0064), (0x8290, 0xdcdc_fbfa), (0x8298, 0x0000_007d),
+    (0x829c, 0x0000_0001), (0x8ee0, 0xdcdc_fbfb), (0x8ee8, 0x0000_0001),
+    (0xaeec, 0x41c8_0000), (0xaef0, 0x41c8_0000), (0xb6a8, 0x6730_5452),
+    (0xb6e8, 0x0000_0001), (0xb728, 0x5243_464c), (0xb72c, 0x4758_464c),
+    (0xb738, 0x4758_4c50), (0xb748, 0x0000_0001), (0xb7a8, 0x0000_0001),
+    (0xb7b4, 0x42b7_3333), (0xb7f4, 0x449b_8000), (0xb834, 0x42bc_0000),
+    (0xb8e0, 0x0000_186a),
+];
+
+const COMMON26_POLICY_BANDS: &[(usize, usize, isize)] = &[
+    (0x0000, 0x009c, 0),
+    (0x00a0, 0x0200, 0x10),
+    (0x09b8, 0x295c, 0x10),
+    (0x2960, 0x29c1, 0x29),
+    (0x2a01, 0x2a05, 0x8d),
+    (0x2a08, 0x2e5c, 0x90),
+    (0x2e6c, 0x2e70, 0x9c),
+    (0x2e78, 0x2e7c, 0x74),
+    (0x2f37, 0x2f43, -0x2b),
+    (0x2f43, 0x2f53, 0x71),
+    (0x2f58, 0x3260, 0x70),
+    (0x3c98, 0x3cac, 0x98),
+    (0x5cac, 0x5cb4, 0x98),
+    (0x63a4, 0x63f4, 0xa0),
+    (0x6458, 0x645c, 0x78),
+    (0x6460, 0x6468, 0x78),
+    (0x651c, 0x66a8, 0x6f8),
+    (0x6a18, 0x6a1c, 0x710),
+];
+const COMMON26_POLICY_NEW_WORDS: &[(usize, u32)] = &[
+    (0x009c, 1),
+    (0x00a0, 1),
+    (0x00a4, 1),
+    (0x00a8, 1),
+    (0x0104, 0x3f82_8f5c),
+    (0x0b4c, 1),
+    (0x2a88, 0x7148_0000),
+    (0x2a90, 0x0064_0000),
+    (0x30b0, 0x42c8_0000),
+    (0x6520, 1),
+];
+const COMMON26B123_POLICY_BANDS: &[(usize, usize, usize)] = &[
+    (0x0000, 0x2f0c, 0x00),
+    (0x2f0c, 0x2f18, 0x10),
+    (0x2fb4, 0x6da0, 0x18),
+];
+const COMMON26B123_POLICY_NEW_WORDS: &[(usize, u32)] = &[(0x2f28, 5000)];
+
+const COMMON26_STATUS_CONFIG_BANDS: &[(usize, usize, isize)] = &[
+    (0x000, 0x1dc, 0),
+    (0x4e0, 0x518, 0x0c),
+    (0x518, 0x528, 0x14),
+    (0x530, 0x534, 0x0c),
+    (0x554, 0x584, 0x0c),
+    (0x584, 0x5a8, 0x1c),
+    (0x5cc, 0x628, 0x18),
+];
+const COMMON26_STATUS_CONFIG_NEW_WORDS: &[(usize, u32)] =
+    &[(0x1dc, 1), (0x1e0, 29000), (0x4e8, 0x0001_0001)];
+const COMMON26B123_STATUS_CONFIG_BANDS: &[(usize, usize, usize)] = &[
+    (0x000, 0x59c, 0),
+    (0x59c, 0x5b4, 4),
+    (0x5b4, 0x6d0, 8),
+];
+const COMMON26B123_STATUS_CONFIG_NEW_WORDS: &[(usize, u32)] = &[(0x5b8, 5000)];
+const COMMON26_REGION_C_NEW_WORDS: &[(usize, u32)] =
+    &[(0x038, 1), (0x9b0, 0x200), (0x9dc, 50), (0xe0c, 250)];
+
+fn relocate_signed(bands: &[(usize, usize, isize)], off: usize) -> Option<usize> {
+    for &(start, end, delta) in bands {
+        if off >= start && off < end {
+            return off.checked_add_signed(delta);
+        }
+    }
+    None
+}
+
+fn write_relocated_signed(
+    words: &[(usize, u32)],
+    source_base: usize,
+    bands: &[(usize, usize, isize)],
+    out: &mut [u8],
+) {
+    for &(off, val) in words {
+        if off < source_base {
+            continue;
+        }
+        for (i, byte) in val.to_le_bytes().into_iter().enumerate() {
+            if byte == 0 {
+                continue;
+            }
+            if let Some(target) = relocate_signed(bands, off - source_base + i) {
+                if let Some(slot) = out.get_mut(target) {
+                    *slot = byte;
+                }
+            }
+        }
+    }
+}
+
+/// Relocate a Common26 26A428 block into its 26B123 layout (handles sparse bands with gaps).
+fn relayout_common26_sparse(
+    buf: &mut [u8],
+    bands: &[(usize, usize, usize)],
+    new_words: &[(usize, u32)],
+) {
+    for &(start, end, delta) in bands.iter().rev() {
+        buf.copy_within(start..end, start + delta);
+    }
+    let mut prev_end = 0usize;
+    for &(start, end, delta) in bands {
+        let dst = start + delta;
+        if dst > prev_end {
+            buf[prev_end..dst].fill(0);
+        }
+        prev_end = dst + (end - start);
+    }
+    if prev_end < buf.len() {
+        buf[prev_end..].fill(0);
+    }
+    for &(off, val) in new_words {
+        put_u32(buf, off, val);
+    }
+}
+
+/// Encode the Common 26B123 policy block (`0x7860` B at `bundle + 0x5380`) from the 25G76
+/// policy words, Common26 additions, and 26B123 band relocation.
+pub(crate) fn encode_common26b123_policy(
+    bundle: &mut [u8],
+    policy_state_va: u64,
+    aon_ptd_va: u64,
+) {
+    const M5_25G76_POLICY_BASE: usize = 0x5240;
+    const M5_25G76_POLICY_END: usize = 0x5240 + 0x6a40;
+    for &(off, val) in M5_25G76_POLICY_WORDS {
+        if (0x3380..0x4400).contains(&off) {
+            put_u32(bundle, 0x34c0 + (off - 0x3380), val);
+        }
+    }
+    let pol = 0x5380usize;
+    if bundle.len() < pol + COMMON26B123_POLICY_SIZE {
+        return;
+    }
+    let p = &mut bundle[pol..pol + COMMON26B123_POLICY_SIZE];
+    p.fill(0);
+    for &(off, val) in M5_25G76_POLICY_WORDS {
+        if (M5_25G76_POLICY_BASE..M5_25G76_POLICY_END).contains(&off) {
+            write_relocated_signed(&[(off, val)], M5_25G76_POLICY_BASE, COMMON26_POLICY_BANDS, p);
+        }
+    }
+    for index in 0..512usize {
+        for (bi, byte) in (i16::MAX as u16).to_le_bytes().into_iter().enumerate() {
+            if let Some(target) = relocate_signed(COMMON26_POLICY_BANDS, 0x1c97 + index * 2 + bi) {
+                if let Some(slot) = p.get_mut(target) {
+                    *slot = byte;
+                }
+            }
+        }
+    }
+    for &(off, val) in COMMON26_POLICY_NEW_WORDS {
+        put_u32(p, off, val);
+    }
+    put_u64(p, COMMON26_POLICY_STATE_PTR, policy_state_va);
+    put_u64(p, COMMON26_POLICY_AON_PTD_PTR, aon_ptd_va);
+    relayout_common26_sparse(p, COMMON26B123_POLICY_BANDS, COMMON26B123_POLICY_NEW_WORDS);
+}
+
+/// Encode the Common 26B123 Region C (`0xe60` B extent for G17P) from J700's 25G83 Region C
+/// shifted by +4 at `0x38..0xe78` plus Common26 additions.
+pub(crate) fn encode_common26_g17p_region_c(rc: &mut [u8]) {
+    if rc.len() < 0x1000 {
+        return;
+    }
+    rc.fill(0);
+    put_u32(rc, 0x0024, 0xbb8);
+    put_u32(rc, 0x0030, 1);
+    put_u32(rc, 0x0034, 1);
+    put_u32(rc, 0x003c, 0x78);
+    put_u16(rc, 0x0054, 0xffff);
+    put_u16(rc, 0x0056, 0x28);
+    put_u16(rc, 0x0058, 0xffff);
+    put_u32(rc, 0x005e, 1);
+    put_u32(rc, 0x0062, 1);
+    put_u32(rc, 0x0066, 3);
+    rc[0x006a] = 1;
+    put_u32(rc, 0x0078, 1);
+    put_u32(rc, 0x007c, 1);
+    put_u32(rc, 0x0080, 1);
+    put_u32(rc, 0x0084, 9550);
+    put_u32(rc, 0x0088, 0x3e8);
+    put_u32(rc, 0x008c, 0x3e8);
+    put_u32(rc, 0x0098, 0x3e8);
+    put_u32(rc, 0x009c, 0x3000_001d);
+    put_u32(rc, 0x00a0, 0x3100_0002);
+    put_u32(rc, 0x07c4, 0x7d0);
+    put_u32(rc, 0x07c8, 0x3f80_0000);
+    put_u32(rc, 0x07cc, 0x3f4c_cccd);
+    put_u32(rc, 0x07d0, 0x3e4c_cccd);
+    put_u32(rc, 0x07d4, 0x3f66_6666);
+    put_u32(rc, 0x07d8, 0x3dcc_cccd);
+    put_u32(rc, 0x07dc, 0x3e80_0000);
+    put_u32(rc, 0x07e0, 0x3f19_999a);
+    put_u32(rc, 0x07e4, 0x3f66_6666);
+    put_u32(rc, 0x07e8, 6);
+    put_u32(rc, 0x07ec, 1);
+    put_u32(rc, 0x07f0, 1);
+    put_u32(rc, 0x07f4, 0x64);
+    put_u32(rc, 0x07f8, 0x64);
+    put_u32(rc, 0x0998, 0x28);
+    put_u32(rc, 0x099c, 0x0a);
+    put_u32(rc, 0x09a0, 0xfa);
+    put_u32(rc, 0x09a4, 1);
+    put_u32(rc, 0x09b8, 2);
+    put_u32(rc, 0x09bc, 40);
+    put_u32(rc, 0x09c0, 5);
+    put_u32(rc, 0x09c8, 0x28);
+    put_u32(rc, 0x09cc, 50);
+    put_u32(rc, 0x09d0, 1);
+    put_u32(rc, 0x0e1d, 1);
+    put_u32(rc, 0x0e39, 3);
+    put_u32(rc, 0x0e3d, 1);
+
+    rc.copy_within(0x0038..0x0e78, 0x003c);
+    rc[0x0038..0x003c].fill(0);
+    for &(off, val) in COMMON26_REGION_C_NEW_WORDS {
+        put_u32(rc, off, val);
+    }
+}
+
+/// Encode the Common 26B123 `status_config` (`0x6d8` B at `priv_cluster + 0x00ea80`).
+pub(crate) fn encode_common26b123_status_config(sc: &mut [u8], status_b_va: u64) {
+    if sc.len() < COMMON26B123_STATUS_CONFIG_SIZE {
+        return;
+    }
+    sc.fill(0);
+    write_relocated_signed(
+        M5_25G76_STATUS_CONFIG_WORDS,
+        0,
+        COMMON26_STATUS_CONFIG_BANDS,
+        &mut sc[..COMMON26_STATUS_CONFIG_SIZE],
+    );
+    for &(off, val) in COMMON26_STATUS_CONFIG_NEW_WORDS {
+        put_u32(sc, off, val);
+    }
+    let words: [u32; 6] = core::array::from_fn(|i| {
+        let at = 0x5a4 + i * 4;
+        u32::from_le_bytes([sc[at], sc[at + 1], sc[at + 2], sc[at + 3]])
+    });
+    for (i, val) in [
+        words[0], words[5], words[1], words[2], words[3], words[4], 0, 0,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        put_u32(sc, 0x59c + i * 4, val);
+    }
+    for row in 0..16usize {
+        for col in 0..16usize {
+            let active = row != 0 && col != 0;
+            put_u16(
+                sc,
+                0x1e8 + 2 * (row * 16 + col),
+                if active { (col * 0x1000 - 1) as u16 } else { 0 },
+            );
+            sc[0x3e8 + row * 16 + col] = if active { (col * 0x10 - 1) as u8 } else { 0 };
+        }
+    }
+    put_u32(sc, COMMON26_STATUS_CONFIG_LINK_WORD, 1);
+    put_u64(sc, COMMON26_STATUS_CONFIG_LINK_PTR, status_b_va + 0xe71c);
+    relayout_common26_sparse(
+        &mut sc[..COMMON26B123_STATUS_CONFIG_SIZE],
+        COMMON26B123_STATUS_CONFIG_BANDS,
+        COMMON26B123_STATUS_CONFIG_NEW_WORDS,
+    );
+}
+
 /// Compile-time check that `bands` is contiguous from 0, has non-decreasing deltas,
 /// and expands cleanly to `final_size`.
 const fn bands_valid(bands: &[(usize, usize, usize)], final_size: usize) -> bool {
@@ -802,14 +1199,15 @@ fn populate_m5_hwdata(
         (0x26e8, 0x0000_0001),
     ];
 
+    let board = spec.m5.unwrap_or(&crate::chip::M5_J714);
+    let ins = board.hw_data_insert;
     for &(off, val) in M5_PLAT {
-        put_u32(hw, m5_hw_reloc(off), val);
+        put_u32(hw, m5_hw_reloc(off, ins), val);
     }
     for i in 0..12 {
-        put_u32(hw, m5_hw_reloc(0x25b4 + i * 4), u32::MAX);
+        put_u32(hw, m5_hw_reloc(0x25b4 + i * 4, ins), u32::MAX);
     }
 
-    let board = spec.m5.unwrap_or(&crate::chip::M5_J714);
     /* A board with its own table (`M5Board::perf_states`) takes its rows from it, with this
      * part's loader voltages where they checked out (`OppTable::load_m5_rows`). */
     let rows = opp.m5_rows.map(|r| r.states);
@@ -818,7 +1216,7 @@ fn populate_m5_hwdata(
     let aux_rows = opp.m5_rows.and_then(|r| r.aux);
     let has_aux = aux_rows.is_some() || opp.aux_count >= 2;
     let n_states: u32 = match rows {
-        Some(r) => (r.len() - 1) as u32,
+        Some(_) => board.perf_state_count,
         None => (opp.count.saturating_sub(1)).clamp(1, 13) as u32,
     };
     /* Core slots: the board's, whichever cores are fused off (stock `set_m5_core_counts`). */
@@ -840,14 +1238,21 @@ fn populate_m5_hwdata(
         put_u32(hw, 0x1048, cores);
     }
     put_u32(hw, 0x2660, 0);
-    put_u32(hw, 0x268c, enabled_cores); /* M5_HW_ENABLED_CORES */
-    /* min parameter buffer (already post-insert offset) */
-    put_u32(hw, 0x26b0, board.min_parameter_buffer);
-    put_u32(hw, 0x271c, 2000); /* pause timeout us (0x2714 + 8) */
-    put_u32(hw, 0x2728, 0);
-    put_u32(hw, 0x272c, 1); /* already post-insert offset */
-    put_u32(hw, 0x283a + 8, 1);
-    put_u32(hw, 0x283e + 8, 1);
+    put_u32(hw, m5_hw_off(0x268c, ins), enabled_cores); /* M5_HW_ENABLED_CORES */
+    /* min parameter buffer */
+    put_u32(hw, m5_hw_off(0x26b0, ins), board.min_parameter_buffer);
+    put_u32(hw, m5_hw_off(0x271c, ins), 2000); /* pause timeout us */
+    put_u32(hw, m5_hw_off(0x2728, ins), 0);
+    put_u32(hw, m5_hw_off(0x272c, ins), 1);
+    if board.common26_graph {
+        put_u64(hw, m5_hw_off(0x2730, ins), 1);
+        put_u32(hw, m5_hw_off(0x2738, ins), 256);
+    }
+    put_u32(hw, m5_hw_off(0x283a + 8, ins), 1);
+    put_u32(hw, m5_hw_off(0x283e + 8, ins), 1);
+    for &(off, val) in board.hw_words {
+        put_u32(hw, off, val);
+    }
 
     let max_idx = opp.count.saturating_sub(1);
     let used = (n_states as usize) + 1;
@@ -987,13 +1392,17 @@ fn populate_m5_hwdata(
         }
     }
 
-    /* Completion rings (all 4 slots on M5 @ 0x70_0184_8000 + slot*0x28000) & QoS/kick_shared pointers */
-    const M5_LOW_COMP_BASE: u64 = 0x70_0184_8000;
+    /* Completion rings (all 4 slots) & QoS/kick_shared pointers */
+    let low_comp_base: u64 = if board.common26_graph {
+        COMMON26_LOW_COMP_BASE
+    } else {
+        0x70_0184_8000
+    };
     const M5_COMP_STRIDE: u64 = 0x2_8000;
     let _ = comp1_va;
     for slot in 0..4usize {
-        let base = (0x2734 + 8) + slot * 0x20;
-        let low_va = M5_LOW_COMP_BASE + (slot as u64) * M5_COMP_STRIDE;
+        let base = m5_hw_off(0x2734 + 8, ins) + slot * 0x20;
+        let low_va = low_comp_base + (slot as u64) * M5_COMP_STRIDE;
         let high_va = comp0_va + (slot as u64) * M5_COMP_STRIDE;
         put_u64(hw, base, low_va);
         put_u64(hw, base + 0x08, high_va);
@@ -1001,15 +1410,21 @@ fn populate_m5_hwdata(
         put_u32(hw, base + 0x14, 0x40);
         put_u32(hw, base + 0x18, slot as u32);
     }
-    put_u64(hw, 0x27cc + 8, qos_va);
-    put_u64(hw, 0x27dc, kick_shared_va);
-    if abi_id == FwAbiId::V27_3 && hw.len() >= M5_HW_DATA_SIZE {
+    put_u64(hw, m5_hw_off(0x27cc + 8, ins), qos_va);
+    put_u64(hw, m5_hw_off(0x27dc, ins), kick_shared_va);
+    if !board.common26_graph && abi_id == FwAbiId::V27_3 && hw.len() >= M5_HW_DATA_SIZE {
         relocate_in_place(&mut hw[..M5_HW_DATA_SIZE], M5_27_3_HW_DATA_BANDS);
         put_u32(
             hw,
             M5_27_3_HW_FORCED_IDLE_TIMEOUT_OFF,
             M5_27_3_HW_FORCED_IDLE_TIMEOUT_MS,
         );
+    }
+
+    if board.common26_graph {
+        encode_common26b123_policy(hw, policy_state_va, aon_ptd_va);
+        encode_common26_g17p_region_c(rc);
+        return;
     }
 
     /* Stock's two words in the shared cluster's 0x1048-byte block, at +0x3380 on 25G76 and
@@ -1305,47 +1720,99 @@ pub(crate) fn populate_sksm_bundle(
     out: &mut InitData,
 ) {
     let is_m5 = spec.is_m5_family();
+    let is_c26 = spec.is_common26_graph();
     let abi_id = out.profile.abi_id;
-    let m5_27_2 = is_m5 && m5_uses_27_2_layout(abi_id);
-    let sh_delta = if is_m5 {
+    let m5_27_2 = is_m5 && !is_c26 && m5_uses_27_2_layout(abi_id);
+    let sh_delta = if is_m5 && !is_c26 {
         m5_shared_post_policy_delta(abi_id)
     } else {
         0
     };
-    let pr_delta = if is_m5 {
+    let pr_delta = if is_m5 && !is_c26 {
         m5_priv_post_status_cfg_delta(abi_id)
     } else {
         0
     };
     let bva = out.bundle.gpu_va;
     let pva = out.priv_cluster.gpu_va;
-    let pri_mc_off: usize = if is_m5 { 0x2a380 + sh_delta } else { 0x1e5c0 };
-    let sec_mc_off: usize = if is_m5 { 0x2e840 + sh_delta } else { 0x22a80 };
-    let rep_off: usize = if is_m5 { 0x182c0 + sh_delta } else { 0x0c500 };
+    let pri_mc_off: usize = if is_c26 {
+        0x1f540
+    } else if is_m5 {
+        0x2a380 + sh_delta
+    } else {
+        0x1e5c0
+    };
+    let sec_mc_off: usize = if is_c26 {
+        0x23a00
+    } else if is_m5 {
+        0x2e840 + sh_delta
+    } else {
+        0x22a80
+    };
+    let rep_off: usize = if is_c26 {
+        0x0d480
+    } else if is_m5 {
+        0x182c0 + sh_delta
+    } else {
+        0x0c500
+    };
     let policy_off: usize = if is_m5 { 0x05380 } else { 0x05240 };
-    let pri_status_a_off: usize = if is_m5 {
+    let pri_status_a_off: usize = if is_c26 {
+        COMMON26B123_PRI_STATUS_A_OFF
+    } else if is_m5 {
         m5_pri_status_a_off(abi_id)
     } else {
         0x00ee40
     };
-    let sec_status_a_off: usize = if is_m5 { 0x0c34c0 + pr_delta } else { 0x0c3100 };
-    let sec_ctrl_off: usize = if is_m5 {
+    let sec_status_a_off: usize = if is_c26 {
+        0x0c3440
+    } else if is_m5 {
+        0x0c34c0 + pr_delta
+    } else {
+        0x0c3100
+    };
+    let sec_ctrl_off: usize = if is_c26 {
+        0x177700
+    } else if is_m5 {
         0x177780 + pr_delta
     } else {
         0x1770c0 + 0x300
     };
-    let sec_cfg_off: usize = if is_m5 {
+    let sec_cfg_off: usize = if is_c26 {
+        0x177740
+    } else if is_m5 {
         0x1777c0 + pr_delta
     } else {
         0x1770c0 + 0x340
     };
-    let sec_aux_status_off: usize = if is_m5 {
+    let sec_aux_status_off: usize = if is_c26 {
+        0x1777c0
+    } else if is_m5 {
         0x177880 + pr_delta
     } else {
         0x1770c0 + 0x3c0
     };
     let pwr_state_off: usize = if is_m5 { 0x00ea80 } else { 0x00e780 };
+    let low_pb_va = if is_c26 {
+        COMMON26_LOW_PB_DESCRIPTORS
+    } else {
+        LOW_PB_DESCRIPTORS
+    };
+    let low_pp_va = if is_c26 {
+        COMMON26_LOW_PAGE_POOL_DESCRIPTORS
+    } else {
+        LOW_PAGE_POOL_DESCRIPTORS
+    };
+    let low_comp_base = if is_c26 {
+        COMMON26_LOW_COMP_BASE
+    } else {
+        0x70_0184_8000
+    };
 
+    const C26B123_WORK_OFFS: [usize; 12] = [
+        0x11d40, 0x17d40, 0x1dd40, 0x10540, 0x16540, 0x1c540, 0x0ed40, 0x14d40, 0x1ad40, 0x0d540,
+        0x13540, 0x19540,
+    ];
     const M5_WORK_OFFS: [usize; 12] = [
         0x1cb80, 0x22b80, 0x28b80, 0x1b380, 0x21380, 0x27380, 0x19b80, 0x1fb80, 0x25b80, 0x18380,
         0x1e380, 0x24380,
@@ -1357,6 +1824,7 @@ pub(crate) fn populate_sksm_bundle(
     const GRID_OFFS: [usize; 12] = [
         0x0c0, 0x1c0, 0x2c0, 0x080, 0x180, 0x280, 0x040, 0x140, 0x240, 0x000, 0x100, 0x200,
     ];
+    const C26B123_VIEWS: [u64; 5] = [0x2880, 0x34c0, 0x4540, 0xcc00, 0xcc80];
     const M5_VIEWS: [u64; 5] = [0x2880, 0x34c0, 0x4540, 0x17a40, 0x17ac0];
     const HAL200_VIEWS: [u64; 5] = [0x2740, 0x3380, 0x4400, 0xbc80, 0xbd00];
 
@@ -1386,18 +1854,13 @@ pub(crate) fn populate_sksm_bundle(
         put_u64(pp, 0x30, c_pages);
 
         if let Some(u) = uat {
-            let _ =
-                u.map_lower_fw_pages(LOW_PB_DESCRIPTORS, out.pb_desc.pages(), PTE_GPU_SHARED_RW);
-            let _ = u.map_lower_fw_pages(
-                LOW_PAGE_POOL_DESCRIPTORS,
-                out.page_pool_desc.pages(),
-                PTE_GPU_SHARED_RW,
-            );
+            let _ = u.map_lower_fw_pages(low_pb_va, out.pb_desc.pages(), PTE_GPU_SHARED_RW);
+            let _ = u.map_lower_fw_pages(low_pp_va, out.page_pool_desc.pages(), PTE_GPU_SHARED_RW);
             if is_m5 {
                 for slot in 0..4u64 {
                     let off = slot * 0x2_8000;
                     let _ = u.map_lower_fw_pages(
-                        0x70_0184_8000 + off,
+                        low_comp_base + off,
                         out.comp_ring0.pages_slice(off as usize, 0x2_0000),
                         PTE_GPU_SHARED_RW,
                     );
@@ -1435,16 +1898,22 @@ pub(crate) fn populate_sksm_bundle(
             out.qos.gpu_va,
         );
     } else {
-        /* Populate architecture-defined AON PTD records at region_a + 0x2000 */
-        // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
-        let ra = unsafe { out.region_a.as_mut_slice() };
-        if ra.len() >= 0x2000 + spec.aon_ptd_records.len() * 12 {
-            for (i, rec) in spec.aon_ptd_records.iter().enumerate() {
-                for (w, &val) in rec.iter().enumerate() {
-                    put_u32(ra, 0x2000 + i * 12 + w * 4, val);
+        let has_aon = spec.m5.is_none_or(|b| b.aon_ptd);
+        let aon_ptd_va = if has_aon {
+            /* Populate architecture-defined AON PTD records at region_a + 0x2000 */
+            // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
+            let ra = unsafe { out.region_a.as_mut_slice() };
+            if ra.len() >= 0x2000 + spec.aon_ptd_records.len() * 12 {
+                for (i, rec) in spec.aon_ptd_records.iter().enumerate() {
+                    for (w, &val) in rec.iter().enumerate() {
+                        put_u32(ra, 0x2000 + i * 12 + w * 4, val);
+                    }
                 }
             }
-        }
+            out.region_a.gpu_va + 0x2000
+        } else {
+            0
+        };
         populate_m5_hwdata(
             spec,
             abi_id,
@@ -1457,16 +1926,24 @@ pub(crate) fn populate_sksm_bundle(
             out.qos.gpu_va,
             out.lower_uma.gpu_va,            /* 16 KiB-aligned M5 kick_shared */
             pva + sec_aux_status_off as u64, /* M5 policy_state */
-            out.region_a.gpu_va + 0x2000,    /* M5 AON PTD */
+            aon_ptd_va,                      /* M5 AON PTD (0 when board has none) */
         );
     }
 
-    let work_offs = if is_m5 {
+    let work_offs = if is_c26 {
+        &C26B123_WORK_OFFS
+    } else if is_m5 {
         &M5_WORK_OFFS
     } else {
         &HAL200_WORK_OFFS
     };
-    let views = if is_m5 { &M5_VIEWS } else { &HAL200_VIEWS };
+    let views = if is_c26 {
+        &C26B123_VIEWS
+    } else if is_m5 {
+        &M5_VIEWS
+    } else {
+        &HAL200_VIEWS
+    };
 
     /* Primary MainConfig */
     put_u64(bundle, pri_mc_off, bva);
@@ -1535,9 +2012,9 @@ pub(crate) fn populate_sksm_bundle(
             out.region_a.gpu_va
         },
     );
-    put_u64(bundle, pri_mc_off + 0x2d8, LOW_PB_DESCRIPTORS);
+    put_u64(bundle, pri_mc_off + 0x2d8, low_pb_va);
     put_u64(bundle, pri_mc_off + 0x2e0, out.pb_desc.gpu_va);
-    put_u64(bundle, pri_mc_off + 0x2e8, LOW_PAGE_POOL_DESCRIPTORS);
+    put_u64(bundle, pri_mc_off + 0x2e8, low_pp_va);
     put_u64(bundle, pri_mc_off + 0x2f0, out.page_pool_desc.gpu_va);
     put_u32(bundle, pri_mc_off + 0x32c, 1);
     put_u32(bundle, pri_mc_off + 0x344, 0xabcd_abcd);
@@ -1568,9 +2045,14 @@ pub(crate) fn populate_sksm_bundle(
         [ssa + 0x240, ssa + 0xa6ac0, ssa + 0x280, ssa + 0xafac0],
     );
     put_ch(bundle, sec_mc_off, 15, [ssa + 0x2d2c0, 0, 0, 0]);
-    put_u64(bundle, sec_mc_off + 0x2d8, LOW_PB_DESCRIPTORS);
-    put_u64(bundle, sec_mc_off + 0x2e8, LOW_PAGE_POOL_DESCRIPTORS);
-    put_u32(bundle, sec_mc_off + 0x300, if is_m5 { 0x0c } else { 0x04 });
+    put_u64(bundle, sec_mc_off + 0x2d8, low_pb_va);
+    put_u64(bundle, sec_mc_off + 0x2e8, low_pp_va);
+    put_u32(
+        bundle,
+        sec_mc_off + 0x300,
+        spec.m5
+            .map_or(if is_m5 { 0x0c } else { 0x04 }, |b| b.secondary_kind),
+    );
     put_u64(
         bundle,
         sec_mc_off + if is_m5 { 0x481 } else { 0x471 },
@@ -1596,7 +2078,31 @@ pub(crate) fn populate_sksm_bundle(
     put_u32(priv_buf, pri_status_a_off + 0x04, 1);
     put_u32(priv_buf, sec_status_a_off + 0x04, 1);
     put_u32(priv_buf, 0x340 + 0x04, 1);
-    if is_m5 {
+    if is_c26 {
+        let status_b_va = pva + 0x340;
+        let cfg_rel = pwr_state_off - 0x340; /* 0xe740 */
+        /* 26B123 status_config shifts 0x6c4 -> 0x6cc (+8). */
+        let link_off = COMMON26_STATUS_CONFIG_LINK_WORD + 8;
+        put_u64(priv_buf, 0x340 + 0x4ac0, out.fwctl.gpu_va);
+        put_u64(priv_buf, 0x340 + 0x4ac8, out.fwctl.gpu_va + 0x40);
+        put_u32(priv_buf, 0x340 + 0xe714, 1);
+        put_u32(priv_buf, 0x340 + 0xe71c, 0);
+        put_u64(
+            priv_buf,
+            0x340 + 0xe720,
+            status_b_va + (cfg_rel + link_off) as u64,
+        );
+        if priv_buf.len() >= pwr_state_off + COMMON26B123_STATUS_CONFIG_SIZE {
+            encode_common26b123_status_config(
+                &mut priv_buf[pwr_state_off..pwr_state_off + COMMON26B123_STATUS_CONFIG_SIZE],
+                status_b_va,
+            );
+        }
+        if sec_cfg_off + 0x80 <= priv_buf.len() {
+            fill_words(&mut priv_buf[sec_cfg_off..sec_cfg_off + 0x80], G17P_SEC_CFG);
+            put_u32(priv_buf, sec_cfg_off + 0x10, 2);
+        }
+    } else if is_m5 {
         let status_b_va = pva + 0x340;
         let cfg_rel = pwr_state_off - 0x340; /* 0xe740 */
         let link_off = if m5_27_2 { 0x784 } else { 0x774 };

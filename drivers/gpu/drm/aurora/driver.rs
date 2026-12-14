@@ -156,6 +156,10 @@ impl platform::Driver for AuroraPlatformDriver {
             let mut spec = chip::lookup_by_id(chip_id).ok_or(ENODEV)?;
             let dev = pdev.as_ref();
             let raw_dev = dev.as_raw();
+            let mut fw_ver = [0u32; 3];
+            if crate::shim::of_read_os_fw_version(raw_dev, &mut fw_ver) == 0 {
+                spec = chip::select_sksm_for_fw(spec, fw_ver);
+            }
             // SAFETY: `pdev` embeds `struct device` at `bindings::platform_device::dev`.
             let raw_pdev =
                 unsafe { kernel::container_of!(raw_dev, bindings::platform_device, dev) };
@@ -214,6 +218,8 @@ impl platform::Driver for AuroraPlatformDriver {
                         ENODEV
                     },
                 )?;
+                chip::select_m5_board(spec);
+            } else if spec.m5.is_some() {
                 chip::select_m5_board(spec);
             }
             if let Some(board) = spec.m5 {
@@ -287,6 +293,15 @@ impl platform::Driver for AuroraPlatformDriver {
                         changed,
                         board.board,
                     ),
+                    Some(Err(why)) if board.loader_required => {
+                        dev_err!(
+                            dev,
+                            "Aurora GPU: refusing to start board {} without valid boot-loader DT operating points ({:?})\n",
+                            board.board,
+                            why,
+                        );
+                        return Err(ENODEV);
+                    }
                     Some(Err(chip::LoaderOppError::NotFilled)) => dev_info!(
                         dev,
                         "Aurora GPU: DT operating points not filled, board {}'s tables\n",
@@ -298,6 +313,14 @@ impl platform::Driver for AuroraPlatformDriver {
                         why,
                         board.board,
                     ),
+                    None if board.loader_required => {
+                        dev_err!(
+                            dev,
+                            "Aurora GPU: refusing to start board {} without boot-loader DT operating points\n",
+                            board.board,
+                        );
+                        return Err(ENODEV);
+                    }
                     None => {}
                 }
             }

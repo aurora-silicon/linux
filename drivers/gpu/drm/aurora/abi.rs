@@ -12,6 +12,7 @@ use kernel::uapi;
 pub(crate) const ROOT_VER_CLASSIC_G16G_27_2: u64 = 0x0c8a_836f_0392_04b8;
 pub(crate) const ROOT_VER_CLASSIC_G15_27_2: u64 = 0x0c8a_836f_0394_04b8;
 pub(crate) const ROOT_VER_HAL200_26_6: u64 = 0x0c8a_a322_0396_04c0;
+pub(crate) const ROOT_VER_G17P_26B123: u64 = 0x0c8b_6339_8398_04c0;
 pub(crate) const ROOT_VER_HAL300_27_0: u64 = 0x0c8e_0339_8728_04c0;
 pub(crate) const ROOT_VER_HAL300_27_2: u64 = 0x0c8e_4339_8728_04c0;
 
@@ -164,8 +165,8 @@ pub(crate) static PROFILE_HAL300_27_3: AbiProfile = AbiProfile {
     compute_ti_spill_launch: false,
 };
 
-/// Profile of the booted firmware. Classic parts run 27.2 and G17P runs 26.6.2; on M5 the
-/// device tree's `apple,firmware-version` names the build (27.0 when it is absent).
+/// Profile of the booted firmware. Classic parts run 27.2; SKSM parts read the booted firmware
+/// release from the device tree's `apple,firmware-version` or `/chosen/aurora,os-fw-version`.
 pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'static AbiProfile {
     match spec.sched_tier {
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_CLASSIC if spec.is_classic_g15() => {
@@ -173,9 +174,10 @@ pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'s
         }
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_CLASSIC => &PROFILE_CLASSIC_27_2,
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 => &PROFILE_HAL200_26_6_2,
+        _ if spec.is_common26_graph() => &PROFILE_HAL300_27_2,
         _ => {
             let mut ver = [0u32; 3];
-            if shim::of_read_u32_array(dev, c"apple,firmware-version", &mut ver) != 0 {
+            if shim::of_read_os_fw_version(dev, &mut ver) != 0 {
                 return &PROFILE_HAL300_27_0;
             }
             match (ver[0], ver[1]) {
@@ -197,6 +199,7 @@ pub(crate) const fn root_version_word(spec: &ChipSpec, prof: &AbiProfile) -> u64
             }
         }
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 => ROOT_VER_HAL200_26_6,
+        _ if spec.is_common26_graph() => ROOT_VER_G17P_26B123,
         _ => match prof.abi_id {
             FwAbiId::V27_0 => ROOT_VER_HAL300_27_0,
             _ => ROOT_VER_HAL300_27_2,

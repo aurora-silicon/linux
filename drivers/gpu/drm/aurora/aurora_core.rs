@@ -405,8 +405,8 @@ mod tests {
 
     #[test]
     fn test_chip_table_coverage() {
-        /* The families of driver.rs `OF_TABLE`; T6050 has three boards. */
-        assert_eq!(chip::CHIPS.len(), 6);
+        /* The families of driver.rs `OF_TABLE`; T6050 has three boards, T8140 has 26.6.2 and 27.2. */
+        assert_eq!(chip::CHIPS.len(), 7);
         for id in [0x6030, 0x8132, 0x8140, 0x6050] {
             assert!(chip::lookup_by_id(id).is_some());
         }
@@ -1629,6 +1629,9 @@ mod tests {
                 resource_control: resources::DEFAULT_RESOURCE_CONTROL,
                 resource_policy: resources::DEFAULT_RESOURCE_POLICY,
                 g17d: false,
+                j813_forms: false,
+                g17p_regs: false,
+                common26_tail: false,
                 ray: rt::ComputeRay::default(),
             };
             cmd::encode_sksm_compute_m5(&mut d, &args);
@@ -1701,6 +1704,9 @@ mod tests {
             resource_control: 0x94b,
             resource_policy: 0x200_0040_0020,
             g17d: false,
+            j813_forms: false,
+            g17p_regs: false,
+            common26_tail: false,
             ray: rt::ComputeRay::default(),
         };
         cmd::encode_sksm_compute_m5(&mut d, &margs);
@@ -1793,6 +1799,8 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
+                false,
             );
             let types = u64::from_le_bytes([
                 ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186],
@@ -1814,6 +1822,8 @@ mod tests {
             32,
             6,
             true,
+            false,
+            false,
             false,
             true,
             false,
@@ -1869,6 +1879,8 @@ mod tests {
             6,
             true,
             true,
+            false,
+            false,
             false,
             false,
         );
@@ -2091,6 +2103,9 @@ mod tests {
                 fs_ids: 0x5_0000_0006,
                 stages: resources::RENDER_DEFAULT_STAGES,
                 g17d: false,
+                j813_forms: false,
+                g17p_regs: false,
+                common26_tail: false,
                 mesh_class: resources::MESH_CLASS_NONE,
                 mesh_storage: 0,
                 ray: [rt::StageRay::default(); 2],
@@ -2342,6 +2357,9 @@ mod tests {
                 fs_ids: 0x5_0000_0006 + (n << 32),
                 stages: resources::RENDER_DEFAULT_STAGES,
                 g17d: false,
+                j813_forms: false,
+                g17p_regs: false,
+                common26_tail: false,
                 mesh_class: resources::MESH_CLASS_NONE,
                 mesh_storage: 0,
                 ray: [rt::StageRay::default(); 2],
@@ -2914,7 +2932,11 @@ mod tests {
         }
         /* Stock's tile buffers: 64 KiB on M5 only, 48 KiB on G15S, G16G and G17P. */
         for c in crate::chip::CHIPS.iter() {
-            let want = if c.m5.is_some() { 65536 } else { 49152 };
+            let want = if c.m5.is_some() && !c.is_g17p_silicon() {
+                65536
+            } else {
+                49152
+            };
             assert_eq!(c.max_tile_buffer_bytes, want);
         }
     }
@@ -3987,7 +4009,7 @@ mod tests {
                 check(&lay.client_ranges(), &lay.lower_ranges());
             }
             for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
-                let lay = queue::SksmRenderLayout::new(is_m5, pair);
+                let lay = queue::SksmRenderLayout::new(is_m5, false, pair);
                 check(&lay.client_ranges(), &lay.lower_ranges());
                 let (n, blk, stride) = lay.tvb_geometry();
                 assert!(n >= 1 && blk as u64 <= stride);
@@ -4049,7 +4071,7 @@ mod tests {
             }
             for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
                 assert_eq!(
-                    queue::SksmRenderLayout::new(is_m5, pair).pinned_bytes(),
+                    queue::SksmRenderLayout::new(is_m5, false, pair).pinned_bytes(),
                     render_kib * 1024
                 );
             }
@@ -4303,11 +4325,11 @@ mod tests {
     #[test]
     fn test_m5_tvb_initial_size_and_pb_header() {
         let rd = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
-        let slice = queue::sksm_render_compact_slice(true);
+        let slice = queue::sksm_render_compact_slice(true, false);
         /* Every M5 render graph starts with stock's 16 MiB heap floor: 32 blocks of 512 KiB at a
          * 544 KiB stride (32 KiB guards), inside its own slice; G17P is unchanged. */
         for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
-            let lay = queue::SksmRenderLayout::new(true, pair);
+            let lay = queue::SksmRenderLayout::new(true, false, pair);
             assert_eq!(lay.tvb_geometry(), (32, 0x80000, 0x88000));
             assert_eq!(lay.tvb_bytes(), 16 << 20);
             let (va, len) = lay.range(queue::RendObj::Tvb);
@@ -4322,7 +4344,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                queue::SksmRenderLayout::new(false, pair).tvb_geometry(),
+                queue::SksmRenderLayout::new(false, false, pair).tvb_geometry(),
                 (48, 0x20000, 0x28000)
             );
         }
@@ -4626,10 +4648,10 @@ mod tests {
             }
         }
         /* An M5 render graph has no pool of its own: its owners' renders get theirs. */
-        let lay = queue::SksmRenderLayout::new(true, 2);
+        let lay = queue::SksmRenderLayout::new(true, false, 2);
         assert_eq!(lay.range(queue::RendObj::Pool), (0, 0));
         assert_ne!(
-            queue::SksmRenderLayout::new(false, 2)
+            queue::SksmRenderLayout::new(false, false, 2)
                 .range(queue::RendObj::Pool)
                 .1,
             0
@@ -9121,7 +9143,7 @@ mod tests {
                 check(&lay.lower_ranges(), &lay.bulk_lower_ranges(), &kept);
             }
             for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
-                let lay = queue::SksmRenderLayout::new(is_m5, pair);
+                let lay = queue::SksmRenderLayout::new(is_m5, false, pair);
                 let kept: KVec<(u64, u64)> = queue::SKSM_RENDER_MAPS
                     .iter()
                     .filter(|m| !m.bulk)
@@ -10098,9 +10120,11 @@ mod tests {
         };
         /* M5's 64 MiB slices leave its arena from 0x10_8200_0000, G17P's 32 MiB ones from
          * 0x10_4200_0000. */
-        let m5_arena = target_arena_end(true) - target_arena_start(true);
-        let neo_arena = target_arena_end(false) - target_arena_start(false);
+        let m5_arena = target_arena_end(true, false) - target_arena_start(true, false);
+        let neo_arena = target_arena_end(false, false) - target_arena_start(false, false);
         assert_eq!((m5_arena, neo_arena), (0x7e00_0000, 0x3e00_0000));
+        let j700_272_arena = target_arena_end(true, true) - target_arena_start(true, true);
+        assert_eq!(j700_272_arena, 0x1e00_0000);
         let def_m5 = TpcGeometry::default_for(true);
         let def_neo = TpcGeometry::default_for(false);
         let layout = |w, h, layers, utile, clusters| {
@@ -10237,13 +10261,19 @@ mod tests {
         ))
         .bytes(true);
         let mut windows = [
-            VaArena::new(target_arena_start(true), target_arena_end(true)),
-            VaArena::new(target_arena_start(true), target_arena_end(true)),
+            VaArena::new(
+                target_arena_start(true, false),
+                target_arena_end(true, false),
+            ),
+            VaArena::new(
+                target_arena_start(true, false),
+                target_arena_end(true, false),
+            ),
         ];
         for w in windows.iter_mut() {
             assert_eq!(
                 w.alloc(big_bytes, chip::PAGE_SIZE as u64),
-                Ok(target_arena_start(true))
+                Ok(target_arena_start(true, false))
             );
             assert_eq!(w.alloc(m5_arena, chip::PAGE_SIZE as u64), Err(ENOMEM));
         }
@@ -10256,7 +10286,7 @@ mod tests {
         assert!(!stamp_passed(0xffff_ff00, 0x100));
 
         /* First fit, ranges given back, no overlap. */
-        let base = target_arena_start(true);
+        let base = target_arena_start(true, false);
         let mut a = VaArena::new(base, base + 0x10_0000);
         assert_eq!(a.bytes(), 0x10_0000);
         let pg = chip::PAGE_SIZE as u64;
@@ -12240,6 +12270,9 @@ mod tests {
             resource_control: resources::DEFAULT_RESOURCE_CONTROL,
             resource_policy: resources::DEFAULT_RESOURCE_POLICY,
             g17d: false,
+            j813_forms: false,
+            g17p_regs: false,
+            common26_tail: false,
             ray: rt::ComputeRay::default(),
         };
         cmd::encode_sksm_compute_g17p(&mut d, &args);
@@ -12289,6 +12322,8 @@ mod tests {
                 0xffff_fc20_0020_0000,
                 32,
                 6,
+                false,
+                false,
                 false,
                 false,
                 false,
@@ -12431,7 +12466,7 @@ mod tests {
             assert!(!ring::render_ray(spec));
             m5 += 1;
         }
-        assert_eq!(m5, 3);
+        assert_eq!(m5, 4);
     }
 
     /// An M5 dispatch with ray-query scratch, with and without matrix: `0x17e1 = 1` first (before
@@ -12505,6 +12540,9 @@ mod tests {
                 resource_control: resources::DEFAULT_RESOURCE_CONTROL,
                 resource_policy: resources::DEFAULT_RESOURCE_POLICY,
                 g17d: false,
+                j813_forms: false,
+                g17p_regs: false,
+                common26_tail: false,
                 ray: rt::ComputeRay::default(),
             };
             cmd::encode_sksm_compute_m5(&mut d, &args);
@@ -12567,6 +12605,8 @@ mod tests {
                     32,
                     6,
                     true,
+                    false,
+                    false,
                     false,
                     matrix_ops,
                     scs,
@@ -13584,6 +13624,9 @@ mod tests {
             fs_ids: 0x5_0000_0006,
             stages: resources::RENDER_DEFAULT_STAGES,
             g17d: false,
+            j813_forms: false,
+            g17p_regs: false,
+            common26_tail: false,
             mesh_class: resources::MESH_CLASS_NONE,
             mesh_storage: 0,
             ray: [rt::StageRay::default(); 2],
@@ -14330,5 +14373,412 @@ mod tests {
         assert!(!vm::should_evict_abandoned_vm(true, true, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, false, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, true, false, 0));
+    }
+
+    #[test]
+    fn test_j700_26b123_profile_initdata_pools_and_commands() {
+        let rd32 = |b: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes(ok!((*ok!(b.get(off..off + 4))).try_into()))
+        };
+        let rd64 = |b: &[u8], off: usize| -> u64 {
+            u64::from_le_bytes(ok!((*ok!(b.get(off..off + 8))).try_into()))
+        };
+
+        /* 1. Firmware-version selection: 26.6.2 / < 27.2 keeps HAL200; >= 27.2 picks Common 26B123. */
+        let hal200 = ok!(chip::lookup_by_id(0x8140));
+        assert!(!hal200.is_m5_family() && !hal200.is_g17p_silicon() && !hal200.is_common26_graph());
+        assert!(core::ptr::eq(
+            chip::select_sksm_for_fw(hal200, [0, 0, 0]),
+            hal200
+        ));
+        assert!(core::ptr::eq(
+            chip::select_sksm_for_fw(hal200, [26, 6, 2]),
+            hal200
+        ));
+        assert!(core::ptr::eq(
+            chip::select_sksm_for_fw(hal200, [27, 1, 9]),
+            hal200
+        ));
+        let j700 = chip::select_sksm_for_fw(hal200, [27, 2, 0]);
+        assert!(j700.is_m5_family() && j700.is_g17p_silicon() && j700.is_common26_graph());
+        assert_eq!(j700.max_tile_buffer_bytes, 49152);
+        assert!(j700.has_flag(chip::CHIP_F_FABRIC_BRIDGE));
+        assert!(!j700.has_flag(chip::CHIP_F_M5_FW_PREP));
+        let limits = ring::RenderLimits::of(j700);
+        assert!(!limits.samples8);
+        assert_eq!(limits.max_tile_buffer, 49152);
+        let prof = abi::select_profile(j700, core::ptr::null_mut());
+        assert_eq!(prof.abi_id, abi::PROFILE_HAL300_27_2.abi_id);
+        assert_eq!(abi::root_version_word(j700, prof), abi::ROOT_VER_G17P_26B123);
+
+        /* 2. Loader OPP rows: J700 DT has 16 rows, picked at J700_LOADER_ROWS with 765 mV SRAM floor. */
+        let board = ok!(j700.m5);
+        assert!(
+            board.loader_required
+                && board.j813_forms
+                && board.g17p_regs
+                && board.common26_graph
+        );
+        let table = ok!(board.perf_states);
+        let pick = ok!(board.loader_rows);
+        assert_eq!(pick.len(), 11);
+        let mut hz = [0u64; 16];
+        let mut core = [[0u32; chip::M5_PERF_TABLES]; 16];
+        let sram = [[0u32; chip::M5_PERF_TABLES]; 16];
+        let cells = [1u32; 16];
+        let sram_cells = [0u32; 16];
+        let empty = chip::M5PerfRows::with_loader_voltages(
+            board,
+            table,
+            chip::LoaderOpps {
+                hz: &hz,
+                core_uv: &core,
+                sram_uv: &sram,
+                cells: &cells,
+                sram_cells: &sram_cells,
+            },
+            None,
+        );
+        assert_eq!(empty.loader, Err(chip::LoaderOppError::NotFilled));
+        for (state, &src) in pick.iter().enumerate() {
+            hz[src] = u64::from(table[state].0) * 1_000_000;
+            /* Shift active states by +5 mV to verify per-part loader voltage adoption + 765 mV floor. */
+            let delta = if state > 0 { 5 } else { 0 };
+            core[src][0] = (table[state].1[0] + delta) * 1000;
+        }
+        let rows = chip::M5PerfRows::with_loader_voltages(
+            board,
+            table,
+            chip::LoaderOpps {
+                hz: &hz,
+                core_uv: &core,
+                sram_uv: &sram,
+                cells: &cells,
+                sram_cells: &sram_cells,
+            },
+            None,
+        );
+        assert_eq!(rows.loader, Ok(13));
+        assert_eq!(rows.states[0].1[0], 125);
+        assert_eq!(rows.states[0].2[0], 765);
+        assert_eq!(rows.states[1].1[0], 610);
+        assert_eq!(rows.states[1].2[0], 765);
+        assert_eq!(rows.states[6].1[0], 805);
+        assert_eq!(rows.states[6].2[0], 805);
+        let short_rows = chip::M5PerfRows::with_loader_voltages(
+            board,
+            table,
+            chip::LoaderOpps {
+                hz: &hz[..15],
+                core_uv: &core[..15],
+                sram_uv: &sram[..15],
+                cells: &cells[..15],
+                sram_cells: &sram_cells[..15],
+            },
+            None,
+        );
+        assert!(short_rows.loader.is_err());
+
+        /* 3. Compact render layout (48 MiB slices, Metrics mapped in kernel-lower VM) & target arena. */
+        let rlay = queue::SksmRenderLayout::new(true, true, 0);
+        assert_eq!(rlay.range(queue::RendObj::Metrics), (0x10_0202_0000, 0x4000));
+        assert!(rlay
+            .lower_ranges()
+            .contains(&rlay.range(queue::RendObj::Metrics)));
+        assert_eq!(
+            (
+                target::target_arena_start(true, true),
+                target::target_arena_end(true, true)
+            ),
+            (0x10_6200_0000, 0x10_8000_0000)
+        );
+
+        /* 4. J813 0x40-byte run-list pools and 24-byte G17P page-pool descriptor (word 3 preserved). */
+        let play = queue::SksmPoolLayout::m5_with_blocks(board, false, 0x84_0000_0000, 8);
+        assert_eq!(play.blk_bytes, 0x10_0000);
+        let mut tbl: KVVec<u8> = ok!(KVVec::with_capacity(play.table_bytes, GFP_KERNEL));
+        ok!(tbl.resize(play.table_bytes, 0, GFP_KERNEL));
+        play.encode_tables(&mut tbl);
+        let run_base = (board.dir_entries() as usize) * 8;
+        let first_blk = 0x84_0000_0000u64 + play.table_bytes as u64;
+        assert_eq!(
+            rd64(&tbl, run_base),
+            first_blk | ((0x10_0000u64 >> 12) << 52)
+        );
+        assert_eq!(
+            rd64(&tbl, run_base + 0x40),
+            (first_blk + 0x10_0000) | ((0x10_0000u64 >> 12) << 52)
+        );
+        let (mut fl_ctrl, mut fl_row) = ([0u8; 0x100], [0u8; 0x40]);
+        play.encode_m5_freelist(32, 0xffff_fe00_0030_0000, [0; 8], &mut fl_ctrl, &mut fl_row);
+        assert_eq!(rd32(&fl_ctrl, 0x00), 3);
+        assert_eq!(rd32(&fl_ctrl, 0x08), 32);
+        assert_eq!(rd64(&fl_ctrl, 0x14), 0x84_0000_0000);
+        assert_eq!(rd32(&fl_ctrl, 0x48), 8 * 8);
+        assert_eq!(
+            rd64(&fl_row, 0x00),
+            (u64::from(board.dir_entries()) << 41) | (0x84_0000_0000u64 >> 7)
+        );
+        assert_eq!(rd64(&fl_row, 0x18), 0);
+
+        /* 5. Common 26B123 InitData graph layout (all large buffers on heap). */
+        let mut root: KVec<u8> = KVec::new();
+        let mut region_a: KVec<u8> = KVec::new();
+        let mut bundle: KVec<u8> = KVec::new();
+        let mut priv_cluster: KVec<u8> = KVec::new();
+        let mut policy: KVec<u8> = KVec::new();
+        let mut qos: KVec<u8> = KVec::new();
+        let mut zero_page: KVec<u8> = KVec::new();
+        let mut log_buf: KVec<u8> = KVec::new();
+        let mut fwctl: KVec<u8> = KVec::new();
+        let mut pb_desc: KVec<u8> = KVec::new();
+        let mut pp_desc: KVec<u8> = KVec::new();
+        let mut comp_ring0: KVec<u8> = KVec::new();
+        let mut comp_ring1: KVec<u8> = KVec::new();
+        ok!(root.resize(0xc000, 0, GFP_KERNEL));
+        ok!(region_a.resize(0x4000, 0, GFP_KERNEL));
+        ok!(bundle.resize(0x30000, 0, GFP_KERNEL));
+        ok!(priv_cluster.resize(0x180000, 0, GFP_KERNEL));
+        ok!(policy.resize(0x4000, 0, GFP_KERNEL));
+        ok!(qos.resize(0x4000, 0, GFP_KERNEL));
+        ok!(zero_page.resize(0x4000, 0, GFP_KERNEL));
+        ok!(log_buf.resize(0x4000, 0, GFP_KERNEL));
+        ok!(fwctl.resize(0x4000, 0, GFP_KERNEL));
+        ok!(pb_desc.resize(0x4000, 0, GFP_KERNEL));
+        ok!(pp_desc.resize(0x4000, 0, GFP_KERNEL));
+        ok!(comp_ring0.resize(0xa0000, 0, GFP_KERNEL));
+        ok!(comp_ring1.resize(0x4000, 0, GFP_KERNEL));
+        let buf = |v: &mut KVec<u8>, gpu_va: u64| initdata::FwBuf {
+            cpu: v.as_mut_ptr(),
+            pages_ptr: core::ptr::null(),
+            nr_pages: 0,
+            gpu_va,
+            size: v.len(),
+        };
+        let mut idata = initdata::InitData {
+            profile: prof,
+            root: buf(&mut root, 0xffff_fc20_0010_0000),
+            region_a: buf(&mut region_a, 0xffff_fc20_0011_0000),
+            fwctl: buf(&mut fwctl, 0xffff_fc20_0012_0000),
+            log_buf: buf(&mut log_buf, 0xffff_fc20_0013_0000),
+            bundle: buf(&mut bundle, 0xffff_fc20_0014_0000),
+            priv_cluster: buf(&mut priv_cluster, 0xffff_fc20_0020_0000),
+            hwdata_b: initdata::FwBuf::empty(),
+            policy: buf(&mut policy, 0xffff_fc20_0040_0000),
+            qos: buf(&mut qos, 0xffff_fc20_0041_0000),
+            zero_page: buf(&mut zero_page, 0xffff_fc20_0042_0000),
+            pb_desc: buf(&mut pb_desc, 0xffff_fc20_0043_0000),
+            page_pool_desc: buf(&mut pp_desc, 0xffff_fc20_0044_0000),
+            comp_ring0: buf(&mut comp_ring0, 0xffff_fc20_0050_0000),
+            comp_ring1: buf(&mut comp_ring1, 0xffff_fc20_0060_0000),
+            lower_uma: initdata::FwBuf::empty(),
+            lower_param: initdata::FwBuf::empty(),
+            pri_ctrl_state: core::ptr::null_mut(),
+            sec_ctrl_state: core::ptr::null_mut(),
+            pri_devctl_ring: core::ptr::null_mut(),
+            sec_devctl_ring: core::ptr::null_mut(),
+            event_state: core::ptr::null_mut(),
+            event_ring: core::ptr::null_mut(),
+            sec_event_state: core::ptr::null_mut(),
+            sec_event_ring: core::ptr::null_mut(),
+            work_states: [core::ptr::null_mut(); 12],
+            work_rings: [core::ptr::null_mut(); 12],
+            ready_ctrl_word: core::ptr::null_mut(),
+            pri_devctl_prod: 0,
+        };
+        let topo = chip::Topology::discover(j700, core::ptr::null_mut(), 0, false);
+        let mut opp = chip::OppTable {
+            count: 10,
+            lanes: 1,
+            freq_mhz: [0; chip::MAX_OPPS],
+            main_aux_freq_mhz: [0; chip::MAX_OPPS],
+            volt_mv: [0; chip::MAX_OPPS],
+            sram_mv: [0; chip::MAX_OPPS],
+            volt1_mv: [0; chip::MAX_OPPS],
+            sram1_mv: [0; chip::MAX_OPPS],
+            aux_count: 0,
+            aux_lanes: 0,
+            aux_sram_floor_mv: 0,
+            aux_freq_mhz: [0; 16],
+            aux_volt0_mv: [0; 16],
+            aux_volt1_mv: [0; 16],
+            m5_rows: Some(rows),
+        };
+        for i in 0..10usize {
+            opp.freq_mhz[i] = chip::J700_STATE_MHZ[i + 1];
+            opp.volt_mv[i] = 650 + (i as u32) * 35;
+            opp.sram_mv[i] = (740 + (i as u32) * 20).max(765);
+        }
+        initdata::populate_sksm_bundle(j700, &topo, None, &opp, &mut idata);
+        assert_eq!(rd64(&root, 0x00), abi::ROOT_VER_G17P_26B123);
+        assert_eq!(rd64(&root, 0x18), 0xffff_fc20_0014_0000 + 0x1f540);
+        assert_eq!(rd32(&root, 0x8000 + 0x28), 1);
+        assert_eq!(rd64(&root, 0x8000 + 0x18), 0xffff_fc20_0014_0000 + 0x23a00);
+        assert_eq!(rd32(&bundle, 0x23a00 + 0x300), 4);
+        assert_eq!(rd64(&bundle, 0x2728), 1);
+        assert_eq!(rd32(&bundle, 0x2730), 256);
+        assert_eq!(rd32(&bundle, 0x2660), 4);
+        assert_eq!(rd32(&bundle, 0x2684), 5);
+
+        /* 6. Compute descriptor & kick entry for G17P 26B123. */
+        let mut cd: KVec<u8> = KVec::new();
+        ok!(cd.resize(0x1000, 0, GFP_KERNEL));
+        let cargs = cmd::SksmComputeArgs {
+            desc_low_va: 0x70_0404_0000,
+            preempt_gva: 0x11_0400_0000,
+            operand_gva: 0x11_0401_0000,
+            usage_gva: 0x11_0402_0000,
+            usage_fw_va: 0xffff_fc20_0080_0000,
+            cdm_base_va: 0x40_0010_0000,
+            cdm_end_va: 0x40_0010_0100,
+            sampler_heap_va: 0,
+            sampler_count: 0,
+            usc_exec_base: 0x100_0000_0000,
+            work_state_va: 0x80_0001_0000,
+            work_state_word: 0x2a,
+            free_list_slot: 32,
+            free_list_control_va: 0xffff_fc20_0081_0000,
+            stamp_va: 0x80_0002_0000,
+            aux_stamp_va: 0x80_0002_0008,
+            status_va: [0x80_0003_0000, 0x80_0003_0008],
+            ts_start_va: 0x80_0004_0000,
+            ts_end_va: 0x80_0004_0008,
+            qid: 32,
+            context_id: 6,
+            context_generation: 1,
+            kick_ts: 1,
+            kick_count: 3,
+            parent_pipelined: true,
+            stamp_val: 0x100,
+            num_clusters: 1,
+            matrix_ops: false,
+            resource_control: resources::J813_DEFAULT_RESOURCE_CONTROL,
+            resource_policy: resources::G17P_DEFAULT_RESOURCE_POLICY,
+            g17d: false,
+            j813_forms: true,
+            g17p_regs: true,
+            common26_tail: true,
+            ray: rt::ComputeRay::default(),
+        };
+        cmd::encode_sksm_compute_m5(&mut cd, &cargs);
+        assert_eq!(rd32(&cd, 0x748), 36);
+        assert_eq!(rd64(&cd, 0xfb2), cargs.free_list_control_va);
+        assert_eq!(rd64(&cd, 0xfb2 + 0x21), 0x0400_0000_0000_0002);
+        let mut ke = [0u8; 0x200];
+        cmd::encode_sksm_kick_entry(
+            &mut ke,
+            32,
+            2,
+            1,
+            0,
+            true,
+            &[],
+            0xffff_fc20_0010_0000,
+            0x70_0404_0000,
+            0xffff_fc20_0020_0000,
+            32,
+            6,
+            true,
+            false,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(rd64(&ke, 0x130), 1 << 6);
+        assert_eq!(rd64(&ke, 0x138), 0);
+        assert_eq!(rd64(&ke, 0x150) >> 43, 34);
+        assert_eq!(rd64(&ke, 0x180), 1);
+
+        /* 7. Render descriptors + TemplateSlot round-trip for G17P 26B123. */
+        let mut ta: KVBox<[u8; template::TA_BYTES]> =
+            ok!(KVBox::new([0u8; template::TA_BYTES], GFP_KERNEL));
+        let mut fs: KVBox<[u8; template::FRAGMENT_BYTES]> =
+            ok!(KVBox::new([0u8; template::FRAGMENT_BYTES], GFP_KERNEL));
+        let pkt = uapi::drm_aurora_pkt_render {
+            vdm_ctrl_stream_base: 0x40_0010_0000,
+            isp_scissor_base: 0x40_0020_0000,
+            width_px: 640,
+            height_px: 480,
+            layers: 1,
+            samples: 1,
+            utile_width_px: 32,
+            utile_height_px: 32,
+            sample_size_bytes: 4,
+            ..Default::default()
+        };
+        let mut rargs = cmd::SksmRenderArgs {
+            pkt: &pkt,
+            usc_exec_base: 0x100_0000_0000,
+            context_id: 6,
+            context_generation: 1,
+            pb_slot: 2,
+            cluster_affinity: 0,
+            fl_slot: 129,
+            fl_ctrl_va: 0xffff_fc20_0081_0000,
+            kick_record_va: 0xffff_fc20_0082_0000,
+            pb_va: 0x10_0200_0000,
+            scene_va: 0x10_0208_0000,
+            scene_end_va: 0x10_0208_4000,
+            pm_scratch: 0x10_0204_0000,
+            pm_metric: 0x10_0202_0000,
+            tilemap_va: 0x10_0210_0000,
+            layermeta_va: 0x10_0211_0000,
+            heapmeta_va: 0x10_0212_0000,
+            tpc_va: 0x10_0220_0000,
+            tpc_size: 0x10000,
+            gtp_va: [0; 8],
+            deflake_va: 0x10_0230_0000,
+            ta_status_va: 0x80_0003_0000,
+            fs_status_va: 0x80_0003_0040,
+            fs_status_fw_va: 0xffff_fc20_0083_0000,
+            aux_fb_va: 0x10_0240_0000,
+            ta_usage_fw_va: 0xffff_fc20_0084_0000,
+            fs_usage_fw_va: 0xffff_fc20_0085_0000,
+            timestamp_va: 0x80_0004_0000,
+            ta_qid: 1,
+            fs_qid: 2,
+            ta_desc_low_va: 0x70_0404_0000,
+            fs_desc_low_va: 0x70_0404_4000,
+            ta_stamp_va: 0x80_0002_0000,
+            ta_aux_stamp_va: 0x80_0002_0008,
+            fs_stamp_va: 0x80_0002_0010,
+            fs_aux_stamp_va: 0x80_0002_0018,
+            ordinal: 0,
+            ta_kick_ts: 1,
+            fs_kick_ts: 1,
+            pass_seq: 1,
+            stamp_val: 0x100,
+            sgx_2104: 0,
+            sgx_210c: 0,
+            num_clusters: 1,
+            fragment_busy: false,
+            ta_notify: true,
+            work_state_word: 0x40,
+            ta_ids: 0x5_0000_0007,
+            fs_ids: 0x5_0000_0006,
+            stages: resources::RENDER_DEFAULT_STAGES,
+            g17d: false,
+            j813_forms: true,
+            g17p_regs: true,
+            common26_tail: true,
+            mesh_class: resources::MESH_CLASS_NONE,
+            mesh_storage: 0,
+            ray: [rt::StageRay::default(); 2],
+        };
+        let mut tpl = ok!(template::TemplateSlot::new_for(true));
+        let ((ta_rce, fs_rce), p0) = template::encode(&mut ta, &mut fs, 0, &rargs, &mut tpl);
+        assert!(ta_rce[0].is_some() && fs_rce[0].is_some());
+        assert_eq!(p0, template::Path::Full);
+        assert_eq!(rd64(&ta[..], 0x934), rargs.fl_ctrl_va);
+        assert_eq!(rd64(&fs[..], 0x21ce), rargs.fl_ctrl_va);
+        rargs.ordinal = 1;
+        rargs.stamp_val = 0x200;
+        let ((_, _), p1) = template::encode(&mut ta, &mut fs, 0, &rargs, &mut tpl);
+        assert_eq!(p1, template::Path::Verified);
+        rargs.ordinal = 2;
+        rargs.stamp_val = 0x300;
+        let ((_, _), p2) = template::encode(&mut ta, &mut fs, 0, &rargs, &mut tpl);
+        assert_eq!(p2, template::Path::Patched);
     }
 }

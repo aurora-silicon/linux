@@ -168,6 +168,7 @@ u64 aurora_shim_timer_freq(void);
 u64 aurora_shim_timer_counter(void);
 int aurora_shim_of_read_u32_array(struct device *dev, const char *prop,
 				  u32 *out, size_t count);
+int aurora_shim_of_read_os_fw_version(struct device *dev, u32 *out);
 struct aurora_clpc_ctx;
 int aurora_shim_of_read_opps(struct device *dev, u32 *freq_mhz, u32 *volt_mv,
 			     u32 *sram_mv, u32 *volt1_mv, u32 *sram1_mv,
@@ -2408,6 +2409,71 @@ int aurora_shim_of_read_u32_array(struct device *dev, const char *prop,
 	if (!dev || !dev->of_node)
 		return -ENODEV;
 	return of_property_read_u32_array(dev->of_node, prop, out, count);
+}
+
+static int parse_os_fw_version_str(const char *s, u32 *out)
+{
+	const char *p = s;
+	u32 vals[3] = { 0, 0, 0 };
+	int part = 0;
+
+	if (!s || !*s)
+		return -EINVAL;
+
+	while (*p && part < 3) {
+		u32 v = 0;
+		bool any = false;
+
+		while (*p >= '0' && *p <= '9') {
+			if (v > (U32_MAX - 9U) / 10U)
+				return -ERANGE;
+			v = v * 10U + (u32)(*p - '0');
+			p++;
+			any = true;
+		}
+		if (!any)
+			return -EINVAL;
+		vals[part++] = v;
+		if (*p == '.') {
+			p++;
+			continue;
+		}
+		if (*p == '\0')
+			break;
+		return -EINVAL;
+	}
+	if (part < 2 || *p != '\0')
+		return -EINVAL;
+
+	out[0] = vals[0];
+	out[1] = vals[1];
+	out[2] = vals[2];
+	return 0;
+}
+
+int aurora_shim_of_read_os_fw_version(struct device *dev, u32 *out)
+{
+	struct device_node *chosen;
+	const char *str = NULL;
+	int ret;
+
+	if (!out)
+		return -EINVAL;
+	if (dev && dev->of_node &&
+	    !of_property_read_u32_array(dev->of_node, "apple,firmware-version",
+					out, 3))
+		return 0;
+
+	chosen = of_find_node_by_path("/chosen");
+	if (!chosen)
+		return -ENOENT;
+	ret = of_property_read_string(chosen, "aurora,os-fw-version", &str);
+	if (ret)
+		ret = of_property_read_string(chosen, "asahi,os-fw-version", &str);
+	if (!ret)
+		ret = parse_os_fw_version_str(str, out);
+	of_node_put(chosen);
+	return ret;
 }
 
 int aurora_shim_of_read_opps(struct device *dev, u32 *freq_mhz, u32 *volt_mv,

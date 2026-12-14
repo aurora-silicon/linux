@@ -52,16 +52,16 @@ const M5_TAIL_BYTES: u64 = 0x4_0000;
 /// pair's objects in its client's compact window only (g17/buffer/compact.rs, target.rs
 /// `Object::new`); on G17P from one device-wide arena, since they are aliased in the firmware's
 /// lower table too. The TA and register lists carry 32-bit offsets from `0x10_0000_0000` there.
-pub(crate) const fn target_arena_start(is_m5: bool) -> u64 {
-    SKSM_RENDER_COMPACT_BASE + 32 * sksm_render_compact_slice(is_m5)
+pub(crate) const fn target_arena_start(is_m5: bool, g17p_compact: bool) -> u64 {
+    SKSM_RENDER_COMPACT_BASE + 32 * sksm_render_compact_slice(is_m5, g17p_compact)
 }
 
-/// End of the grown-target arena: on M5 the end of the 4 GiB compact window (Mesa hands the
-/// kernel `[0x10_0000_0000, 0x18_0000_0000)`, `agx_m5_va.h`); on G17P the end of the range Mesa
-/// keeps out of its compact alias heap for the kernel (`AGX_G17P_VDM_ALIAS_RESERVED_END`,
-/// `agx_va_runtime_hole.h`).
-pub(crate) const fn target_arena_end(is_m5: bool) -> u64 {
-    if is_m5 {
+/// End of the grown-target arena: on M5 HAL300 the end of the 4 GiB compact window (Mesa hands
+/// the kernel `[0x10_0000_0000, 0x18_0000_0000)`, `agx_m5_va.h`); on G17P HAL200 (both 26.6.2
+/// and 27.2 common26) the end of the range Mesa keeps out of its compact alias heap for the
+/// kernel (`AGX_G17P_VDM_ALIAS_RESERVED_END`, `agx_va_runtime_hole.h`).
+pub(crate) const fn target_arena_end(is_m5: bool, g17p_compact: bool) -> u64 {
+    if is_m5 && !g17p_compact {
         0x11_0000_0000
     } else {
         0x10_8000_0000

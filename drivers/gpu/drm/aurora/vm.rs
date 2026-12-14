@@ -1282,8 +1282,8 @@ impl Vm {
                 sksm_wn <- new_spinlock!(WnTable::new()),
                 classic_render_mapped_pair: AtomicU32::new(u32::MAX),
                 target_window <- new_mutex!(VaArena::new(
-                    target_arena_start(true),
-                    target_arena_end(true),
+                    target_arena_start(true, spec.is_g17p_silicon()),
+                    target_arena_end(true, spec.is_g17p_silicon()),
                 )),
                 classic_compute_state <- new_mutex!(None),
                 classic_compute_mapped: AtomicBool::new(false),
@@ -1757,7 +1757,7 @@ impl Vm {
          * 0x10_0200_0000 (`target_arena_start`) and the grown-target arena above them, to
          * 0x10_8000_0000 on G17P and 0x11_0000_0000 on M5 (`target.rs`). */
         if !spec.is_classic()
-            && va < target_arena_end(spec.is_m5_family())
+            && va < target_arena_end(spec.is_m5_family(), spec.is_g17p_silicon())
             && end > SKSM_COMPACT_RESV_START
         {
             return true;
