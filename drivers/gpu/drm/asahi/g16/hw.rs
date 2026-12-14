@@ -151,6 +151,11 @@ impl Config {
         self.gpu_generation >= 15 && self.max_mesh_workgroups > 0
     }
 
+    /// G16G supports the depth-only ZLS mode. G15 shares this backend.
+    pub(crate) const fn supports_zls_depth_only(&self) -> bool {
+        self.gpu_generation == 16 && matches!(self.gpu_variant, crate::hw::GpuVariant::G)
+    }
+
     pub(crate) const fn core_slots(&self) -> u32 {
         self.num_clusters * self.num_cores_per_cluster
     }
