@@ -177,8 +177,6 @@ static int dcp_ext272_map(struct apple_dcp *dcp, struct dcp_ext272 *x)
 		from = x->np[i];
 		if (!x->np[i] || of_property_read_u32(x->np[i], "reg", &off))
 			return -ENODEV;
-		if (!IS_ENABLED(CONFIG_APPLE_SLEEP))
-			return -EOPNOTSUPP;
 		/* -ENODEV: the sleep driver has not probed yet; -EOPNOTSUPP: no deep sleep. */
 		ret = apple_sleep_domain_check(x->np[i]);
 		if (ret)
