@@ -1484,6 +1484,7 @@ struct KickOutputs {
     heap: KVec<OutSync>,
     anchor: Option<OutputAnchor>,
     published: bool,
+    burst: bool,
 }
 
 struct PendingKick {
@@ -8597,7 +8598,7 @@ impl Queue {
         };
         self.kick_core(
             ddev,
-            Some((prod_bytes, file)),
+            Some(prod_bytes),
             &mut fw_waits,
             waits,
             inputs,
@@ -8605,8 +8606,16 @@ impl Queue {
             outputs,
             out,
             resumed,
-        )
-        .map(|_| ())
+        )?;
+
+        // A successful KICK can leave work in the backlog. Refresh the feed hint
+        // for its submitter too, before it can block waiting for the output.
+        if let Some((util_min, duration_ms)) = self.fw.syncobj_wait_hint() {
+            file.set_syncobj_wait_hint(util_min, duration_ms);
+        } else if outputs.burst {
+            file.set_syncobj_wait_hint(512, 8);
+        }
+        Ok(())
     }
 
     fn prepare_outputs(
@@ -8694,6 +8703,7 @@ impl Queue {
             heap: heap_out,
             anchor: anchor_idx.map(|index| OutputAnchor { index, scope }),
             published: false,
+            burst: false,
         })
     }
 
@@ -8708,7 +8718,7 @@ impl Queue {
     fn kick_core(
         &self,
         _ddev: &AuroraDrmDevice<kernel::drm::Registered>,
-        submission: Option<(u32, &kernel::drm::File<AuroraFile>)>,
+        ring_prod: Option<u32>,
         fw_waits: &mut FwWaits,
         waits: KVec<Fence>,
         inputs: KVec<Fence>,
@@ -8717,7 +8727,6 @@ impl Queue {
         out: &mut OutFenceLease<'_>,
         resumed: bool,
     ) -> Result<Next> {
-        let ring_prod = submission.map(|(prod, _)| prod);
         /* Bound on the waits below on this queue's own work (installs, WorkNodes, admission). */
         let wait_ms = self.wait_timeout_ms();
 
@@ -12254,7 +12263,7 @@ impl Queue {
             }
         }
         let burst = cfg!(CONFIG_UCLAMP_TASK)
-            && submission.is_some()
+            && ring_prod.is_some()
             && !resumed
             && kept.is_none()
             && res.is_ok()
@@ -12338,15 +12347,7 @@ impl Queue {
             }
         };
         outputs.attach(final_fence)?;
-        // Provide the feed's 20 ms P-core capacity hint during active refill-bound or
-        // GPU-bound streams (stock g17/feed.rs), falling back to the 8 ms burst hint.
-        if let Some((_, file)) = submission {
-            if let Some((util_min, duration_ms)) = self.fw.syncobj_wait_hint() {
-                file.set_syncobj_wait_hint(util_min, duration_ms);
-            } else if burst && n == 1 {
-                file.set_syncobj_wait_hint(512, 8);
-            }
-        }
+        outputs.burst = burst && n == 1;
         Ok(Next::Done)
     }
 
