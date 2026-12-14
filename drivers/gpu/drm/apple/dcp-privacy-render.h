@@ -342,7 +342,7 @@ dcp_privacy_pixel(const struct dcp_privacy_layout *g, unsigned int mask,
  * of the diameter. No glow, no backing, no outline.
  */
 #define DCP_PRIVACY_DOT_PT		6
-#define DCP_PRIVACY_DOT_GAP_PT		8
+#define DCP_PRIVACY_DOT_GAP_PT		5
 #define DCP_PRIVACY_DOT_BLEND_PERCENT	20
 /* Pixels per point: 1 at about 110 ppi, 2 on the 2x panels (220-254 ppi). */
 #define DCP_PRIVACY_PPI_PER_SCALE	110
@@ -468,6 +468,33 @@ static inline bool dcp_privacy_dot_layout(int width, int height, int notch_rows,
 	d->cx = cx - left * unit;
 	d->cy = cy - top * unit;
 	return true;
+}
+
+/*
+ * Visible bounding rectangle of @d in native scanout pixels, excluding any
+ * DCP_PRIVACY_MIN_SURFACE transparent padding.
+ */
+static inline void dcp_privacy_dot_bounds(const struct dcp_privacy_dot *d,
+					  int *x, int *y, int *w, int *h)
+{
+	int unit = DCP_PRIVACY_UNIT;
+	int x0 = d->x + (d->cx - d->radius) / unit - 1;
+	int y0 = d->y + (d->cy - d->radius) / unit - 1;
+	int x1 = d->x + (d->cx + d->radius + unit - 1) / unit + 1;
+	int y1 = d->y + (d->cy + d->radius + unit - 1) / unit + 1;
+
+	if (x0 < d->x)
+		x0 = d->x;
+	if (y0 < d->y)
+		y0 = d->y;
+	if (x1 > d->x + d->width)
+		x1 = d->x + d->width;
+	if (y1 > d->y + d->height)
+		y1 = d->y + d->height;
+	*x = x0;
+	*y = y0;
+	*w = x1 - x0;
+	*h = y1 - y0;
 }
 
 /*
