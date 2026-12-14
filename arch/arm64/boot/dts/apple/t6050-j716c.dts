@@ -284,13 +284,6 @@
 			apple,power-method = <2>;
 			firmware-name = "apple/tpmtfw-j716c.bin";
 			apple,touch-states;
-			/*
-			 * A light palm brush can last only one surface report.
-			 * With a hand class, fingers reached 1144 raw tool
-			 * units and palm contacts started at 1378.
-			 */
-			apple,palm-classes;
-			apple,palm-class-tool-major = <1200>;
 		};
 
 		keyboard {
