@@ -10,16 +10,6 @@
  * and K114c.
  */
 
-/* ATC1_CIO_AUSS's other parent; kept as the boot loader leaves it */
-&ps_auss {
-	status = "okay";
-};
-
-/* The CIO reconfig request controller (clock gate CIO1_RECONFIG_V) */
-&cio_reconfig0 {
-	status = "okay";
-};
-
 &ps_atc1_cio {
 	power-domains = <&ps_atc1_common>;
 	status = "okay";

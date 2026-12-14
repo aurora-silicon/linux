@@ -737,6 +737,93 @@ pub(crate) struct SksmTargets {
     retired: KVec<(GrownObj, u32)>,
 }
 
+/// Growth planned under `Queue::inner`, allocated outside it, then installed back under it.
+pub(crate) struct TargetGrowthPlan {
+    is_m5: bool,
+    has_gtp: bool,
+    from: VaFrom,
+    geometry: Option<TpcGeometry>,
+    stride: Option<u64>,
+    need: u64,
+    cur_retired_len: usize,
+}
+
+/// Grown target objects allocated outside `Queue::inner` for lockless swap-in under it.
+pub(crate) struct TargetGrowthAlloc {
+    geometry: Option<TpcGeometry>,
+    stride: Option<u64>,
+    tpc: Option<GrownObj>,
+    records: Option<GrownObj>,
+    retired_buf: KVec<(GrownObj, u32)>,
+}
+
+impl TargetGrowthPlan {
+    /// Allocate and map the planned objects outside `Queue::inner` (`GFP_KERNEL` + `vm.inner`).
+    pub(crate) fn allocate(
+        &self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        vm: &Vm,
+    ) -> core::result::Result<TargetGrowthAlloc, TargetRefusal> {
+        let refuse = |err: Error| TargetRefusal {
+            err,
+            need: self.need,
+            avail: SksmTargets::arena(self.from, fw, vm).1,
+        };
+        let retired_buf = KVec::with_capacity(self.cur_retired_len + 2, GFP_KERNEL)
+            .map_err(|_| refuse(ENOMEM))?;
+        let tpc = match self.geometry {
+            Some(geometry) => Some(
+                GrownObj::alloc(
+                    ddev,
+                    fw,
+                    vm,
+                    self.from,
+                    geometry.bytes(self.has_gtp),
+                    false,
+                    WHOLE,
+                )
+                .map_err(refuse)?,
+            ),
+            None => None,
+        };
+        let records = match self.stride {
+            Some(stride) => {
+                let bytes = sat_mul(stride, sksm_render_slots(self.is_m5) as u64);
+                match GrownObj::alloc(ddev, fw, vm, self.from, bytes, true, WHOLE) {
+                    Ok(obj) => Some(obj),
+                    Err(e) => {
+                        if let Some(t) = tpc {
+                            t.discard(vm);
+                        }
+                        return Err(refuse(e));
+                    }
+                }
+            }
+            None => None,
+        };
+        Ok(TargetGrowthAlloc {
+            geometry: self.geometry,
+            stride: self.stride,
+            tpc,
+            records,
+            retired_buf,
+        })
+    }
+}
+
+impl TargetGrowthAlloc {
+    /// Discard unconsumed objects outside `Queue::inner` when the target no longer needs them.
+    pub(crate) fn discard(self, vm: &Vm) {
+        if let Some(t) = self.tpc {
+            t.discard(vm);
+        }
+        if let Some(r) = self.records {
+            r.discard(vm);
+        }
+    }
+}
+
 impl SksmTargets {
     pub(crate) const fn new(is_m5: bool, has_gtp: bool) -> Self {
         Self {
@@ -805,30 +892,35 @@ impl SksmTargets {
         }
     }
 
-    /// Free the replaced objects whose last render has finished on both TA and fragment, given
-    /// the stamps firmware last wrote for each. Process context only.
-    pub(crate) fn sweep(&mut self, vm: &Vm, ta: u32, fs: u32) {
-        let done = |st: u32| stamp_passed(ta, st) && stamp_passed(fs, st);
+    /// Collect retired objects whose renders have completed into `out` without acquiring
+    /// `vm.inner`; the caller discards them outside `Queue::inner`.
+    pub(crate) fn take_retired(&mut self, ta: u32, fs: u32, out: &mut KVec<GrownObj>) {
         let mut i = 0;
         while i < self.retired.len() {
-            if done(self.retired[i].1) {
+            let done = stamp_passed(ta, self.retired[i].1) && stamp_passed(fs, self.retired[i].1);
+            if done {
                 let (obj, _) = self.retired.swap_remove(i);
-                obj.discard(vm);
+                if let Err(PushError(obj)) = out.push_within_capacity(obj) {
+                    let _ = self.retired.push_within_capacity((obj, 0));
+                    break;
+                }
             } else {
                 i += 1;
             }
         }
     }
 
-    /// Whether the objects in use must grow to hold `layout` (`ensure` grows them), without
-    /// allocating: the refusal `ensure` would make when no objects can ever hold it (E2BIG). A
-    /// KICK refuses that at once and leaves the growth itself to the backlog worker.
-    pub(crate) fn must_grow(
+    /// Plan any target growth required for `layout` without allocating. Returns `Ok(None)` when
+    /// the current objects already hold `layout`.
+    pub(crate) fn plan_growth_unlocked(
         &self,
         fw: &Firmware,
         vm: &Vm,
         layout: &SksmTargetLayout,
-    ) -> core::result::Result<bool, TargetRefusal> {
+    ) -> core::result::Result<Option<TargetGrowthPlan>, TargetRefusal> {
+        if self.holds(layout) {
+            return Ok(None);
+        }
         let is_m5 = self.is_m5;
         let has_gtp = self.has_gtp;
         let from = self.va_from();
@@ -841,83 +933,78 @@ impl SksmTargets {
                     avail,
                 },
             )?;
-        Ok(growth != Growth::default())
-    }
-
-    /// Make the objects in use hold `layout`, growing whichever does not: a new object is
-    /// allocated and mapped in `vm` before it replaces the one in use. A replaced grown object
-    /// is kept until the render with target stamp `busy` has finished, or freed now when no
-    /// render may use it (`busy == None`). Each object that grew stays grown even if the other
-    /// then fails to.
-    pub(crate) fn ensure(
-        &mut self,
-        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
-        fw: &Arc<Firmware>,
-        vm: &Vm,
-        layout: &SksmTargetLayout,
-        busy: Option<u32>,
-    ) -> core::result::Result<(), TargetRefusal> {
-        let is_m5 = self.is_m5;
-        let has_gtp = self.has_gtp;
-        let from = self.va_from();
-        let refuse = |err: Error, need: u64| TargetRefusal {
-            err,
-            need,
-            avail: Self::arena(from, fw, vm).1,
-        };
-        let growth = plan_growth_with(
-            self.stride,
-            &self.geometry,
-            layout,
+        if growth == Growth::default() {
+            return Ok(None);
+        }
+        Ok(Some(TargetGrowthPlan {
             is_m5,
             has_gtp,
-            Self::arena(from, fw, vm).0,
-        )
-        .map_err(|e| {
-            refuse(
-                e,
-                growth_from_default_with(layout, has_gtp).bytes_with(is_m5, has_gtp),
-            )
-        })?;
-        if growth == Growth::default() {
-            return Ok(());
-        }
-        let need = growth.bytes_with(is_m5, has_gtp);
-        if busy.is_some() {
-            self.retired
-                .reserve(2, GFP_KERNEL)
-                .map_err(|_| refuse(ENOMEM, need))?;
-        }
-        if let Some(geometry) = growth.geometry {
-            let obj = GrownObj::alloc(ddev, fw, vm, from, geometry.bytes(has_gtp), false, WHOLE)
-                .map_err(|e| refuse(e, need))?;
-            if let Some(old) = self.tpc.replace(obj) {
-                self.retire(vm, old, busy);
-            }
-            self.geometry = geometry;
-        }
-        if let Some(stride) = growth.stride {
-            let bytes = sat_mul(stride, sksm_render_slots(is_m5) as u64);
-            let obj = GrownObj::alloc(ddev, fw, vm, from, bytes, true, WHOLE)
-                .map_err(|e| refuse(e, need))?;
-            if let Some(old) = self.records.replace(obj) {
-                self.retire(vm, old, busy);
-            }
-            self.stride = stride;
-        }
-        Ok(())
+            from,
+            geometry: growth.geometry,
+            stride: growth.stride,
+            need: growth.bytes_with(is_m5, has_gtp),
+            cur_retired_len: self.retired.len(),
+        }))
     }
 
-    fn retire(&mut self, vm: &Vm, old: GrownObj, busy: Option<u32>) {
+    /// Install objects allocated outside `Queue::inner` with zero allocation. Replaced objects
+    /// that can be freed immediately are returned in `discard_out` so `vm.inner` is never locked
+    /// under `Queue::inner`.
+    pub(crate) fn install_growth(
+        &mut self,
+        mut alloc: TargetGrowthAlloc,
+        busy: Option<u32>,
+        discard_out: &mut KVec<GrownObj>,
+    ) {
+        if busy.is_some() && alloc.retired_buf.capacity() >= self.retired.len() + 2 {
+            let mut new_retired = core::mem::take(&mut alloc.retired_buf);
+            for item in self.retired.drain_all() {
+                if let Err(PushError(item)) = new_retired.push_within_capacity(item) {
+                    core::mem::forget(item.0);
+                }
+            }
+            self.retired = new_retired;
+        }
+        if let (Some(geometry), Some(obj)) = (alloc.geometry, alloc.tpc.take()) {
+            let need_tpc = geometry.bytes(self.is_m5) > self.geometry.bytes(self.is_m5);
+            if need_tpc {
+                if let Some(old) = self.tpc.replace(obj) {
+                    self.retire_noalloc(old, busy, discard_out);
+                }
+                self.geometry = geometry;
+            } else {
+                let _ = discard_out.push_within_capacity(obj);
+            }
+        }
+        if let (Some(stride), Some(obj)) = (alloc.stride, alloc.records.take()) {
+            if stride > self.stride {
+                if let Some(old) = self.records.replace(obj) {
+                    self.retire_noalloc(old, busy, discard_out);
+                }
+                self.stride = stride;
+            } else {
+                let _ = discard_out.push_within_capacity(obj);
+            }
+        }
+    }
+
+    fn retire_noalloc(
+        &mut self,
+        old: GrownObj,
+        busy: Option<u32>,
+        discard_out: &mut KVec<GrownObj>,
+    ) {
         match busy {
             Some(st) => {
                 if let Err(PushError((obj, _))) = self.retired.push_within_capacity((old, st)) {
-                    /* Unreachable: `ensure` reserved room for both objects. Never free memory a
-                     * running render may use. */
                     core::mem::forget(obj);
                 }
             }
-            None => old.discard(vm),
+            None => {
+                if let Err(PushError(obj)) = discard_out.push_within_capacity(old) {
+                    core::mem::forget(obj);
+                }
+            }
         }
     }
 

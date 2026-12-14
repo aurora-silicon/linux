@@ -731,7 +731,7 @@ mod tests {
         let mut cons = 240u32;
         let mut pkt_buf = [0u8; 256];
         let res = ok!(ring::read_next(
-            &buf,
+            ring::RingView::from_slice(&buf),
             255,
             &mut cons,
             240 + hdr.size_bytes,
@@ -4788,7 +4788,7 @@ mod tests {
             KillNow::Now
         );
         /* The ledger is pressed past seven eighths of its limit (stock `memory_pressed`). */
-        let ledger = gem::Ledger::new(800, 400);
+        let ledger = ok!(kernel::sync::Arc::new(gem::Ledger::new(800, 400), GFP_KERNEL));
         let first = gem::MemReservation::kernel(&ledger, 700);
         assert!(!ledger.pressed());
         let second = gem::MemReservation::kernel(&ledger, 1);
@@ -6519,7 +6519,7 @@ mod tests {
         );
         assert_eq!(gem::pct_of(199, gem::CLIENT_UNRECLAIMABLE_PCT), 99);
         assert_eq!(gem::pct_of(100 * page, gem::UNRECLAIMABLE_PCT), 67 * page);
-        let ledger = gem::Ledger::new(67 * page, 50 * page);
+        let ledger = ok!(Arc::new(gem::Ledger::new(67 * page, 50 * page), GFP_KERNEL));
         let a = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
         let b = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
 
@@ -9732,7 +9732,11 @@ mod tests {
         ));
         let push = |ts: bool| {
             let mut prep = Value::value(slot.prepare(false))?;
-            let cells = if ts { Some(KVec::new()) } else { None };
+            let cells = if ts {
+                Some(Value::value(fence::TsDropNode::new(KVec::new()))?)
+            } else {
+                None
+            };
             Value::value(slot.push_full(&mut prep, cells, FwTimes::None))
         };
         let same = |a: &Option<Fence>, b: &Fence| a.as_ref().is_some_and(|a| a.raw() == b.raw());
@@ -11120,7 +11124,7 @@ mod tests {
         ));
         ok!(pkt_buf.resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL));
         let (cmd, is_nop) = ok!(ok!(ring::read_next(
-            &ring_mem,
+            ring::RingView::from_slice(&ring_mem),
             ring_bytes as u32 - 1,
             &mut cons,
             n as u32,
@@ -14917,5 +14921,37 @@ mod tests {
         assert_eq!(rd32(&ta_desc, 0x0892), 0);
         assert_eq!(ta_desc[0x0932], 79);
         assert_eq!(fs_desc[0x21cc], 84);
+    }
+
+    #[test]
+    fn test_review10_hardening_helpers() {
+        use core::sync::atomic::AtomicU32;
+
+        /* Non-zero ID allocator skips 0 on wrap-around. */
+        let ctr = AtomicU32::new(u32::MAX);
+        assert_eq!(file::alloc_nonzero_id(&ctr), u32::MAX);
+        assert_eq!(file::alloc_nonzero_id(&ctr), 1);
+        assert_eq!(file::alloc_nonzero_id(&ctr), 2);
+
+        /* RTKit shmem alignment rejects zero, overflow, and oversized firmware requests. */
+        assert_eq!(fw::rtkit_shmem_aligned_size(0), None);
+        assert_eq!(fw::rtkit_shmem_aligned_size(1), Some(chip::PAGE_SIZE));
+        assert_eq!(
+            fw::rtkit_shmem_aligned_size(chip::PAGE_SIZE),
+            Some(chip::PAGE_SIZE)
+        );
+        assert_eq!(fw::rtkit_shmem_aligned_size(usize::MAX), None);
+        assert_eq!(fw::rtkit_shmem_aligned_size((64 << 20) + 1), None);
+        assert_eq!(fw::rtkit_shmem_aligned_size(64 << 20), Some(64 << 20));
+
+        /* VM object quota is bounded and kept for process fair-share admission. */
+        let spec = ok!(chip::lookup_by_id(0x8132));
+        let quota = ok!(file::FileQuota::new(spec));
+        assert!(file::QuotaKind::VmObject.kept());
+        assert!(quota.pool(file::QuotaKind::VmObject) > 0);
+        let claim = ok!(quota.claim(file::QuotaKind::VmObject));
+        assert_eq!(quota.held(file::QuotaKind::VmObject), 1);
+        drop(claim);
+        assert_eq!(quota.held(file::QuotaKind::VmObject), 0);
     }
 }

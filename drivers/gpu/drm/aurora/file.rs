@@ -29,6 +29,21 @@ use crate::vm::Vm;
 
 const MAX_VM_BIND_OPS: usize = 1024;
 const MAX_KICK_SYNCS: usize = 4096;
+/// Maximum live VMs a single DRM file descriptor may hold (`VM_CREATE`).
+const MAX_VMS_PER_FILE: usize = 64;
+/// Device-wide pool of live VM objects shared across processes (`QuotaKind::VmObject`).
+const MAX_DEVICE_VMS: u32 = 512;
+
+/// Allocate a non-zero u32 ID from `counter`, skipping `0` on wrap-around.
+#[inline]
+pub(crate) fn alloc_nonzero_id(counter: &core::sync::atomic::AtomicU32) -> u32 {
+    loop {
+        let id = counter.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
 
 /// Device-wide pools whose entries VMs and queues hold.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -41,6 +56,8 @@ pub(crate) enum QuotaKind {
     SksmRenderGraph,
     /// A Classic render `(TA, FS)` pipe pair, held by a VM.
     ClassicRenderPair,
+    /// A live `Vm` object created via `VM_CREATE` (bounds unqueued VM allocations).
+    VmObject,
 }
 
 impl QuotaKind {
@@ -48,11 +65,11 @@ impl QuotaKind {
     /// Classic render pair, which a VM keeps until its last queue detaches (stock
     /// `queue_share.rs` `may_take_held`, :56-61).
     pub(crate) const fn kept(self) -> bool {
-        matches!(self, Self::Vm | Self::ClassicRenderPair)
+        matches!(self, Self::Vm | Self::ClassicRenderPair | Self::VmObject)
     }
 }
 
-const QUOTA_KINDS: usize = 4;
+const QUOTA_KINDS: usize = 5;
 
 /// Entries of the device's pools one process holds.
 struct ProcessShare {
@@ -109,6 +126,7 @@ impl FileQuota {
                     MAX_QUEUE_POOL,
                     crate::fw::SKSM_RENDER_GRAPH_SLOTS as u32,
                     crate::fw::CLASSIC_RENDER_MAX_PAIRS as u32,
+                    MAX_DEVICE_VMS,
                 ],
                 processes <- new_mutex!(KVec::new()),
             }),
@@ -409,7 +427,12 @@ impl AuroraFile {
         if args.flags != 0 {
             return Err(EINVAL);
         }
-        let vm_id = reg.next_vm_id.fetch_add(1, Ordering::Relaxed);
+        let inner = file.inner();
+        if inner.vms.lock().len() >= MAX_VMS_PER_FILE {
+            return Err(ENOSPC);
+        }
+        let vm_claim = inner.quota.claim(QuotaKind::VmObject)?;
+        let vm_id = alloc_nonzero_id(&reg.next_vm_id);
         let raw_file = core::ptr::from_ref::<drm::File<Self>>(file) as *mut bindings::drm_file;
         let vm = Vm::new(
             dev,
@@ -417,7 +440,10 @@ impl AuroraFile {
             raw_file,
             reg.spec,
             reg.uat.clone(),
-            file.inner().quota.clone(),
+            inner.quota.clone(),
+            vm_claim,
+            &reg.ledger,
+            &inner.mem,
             vm_id,
             args.kernel_start,
             args.kernel_end,
@@ -426,8 +452,13 @@ impl AuroraFile {
         let kstart = vm.kernel_start;
         let kend = vm.kernel_end;
 
-        let inner = file.inner();
-        inner.vms.lock().push(UserVm(vm), GFP_KERNEL)?;
+        {
+            let mut vms = inner.vms.lock();
+            if vms.len() >= MAX_VMS_PER_FILE {
+                return Err(ENOSPC);
+            }
+            vms.push(UserVm(vm), GFP_KERNEL)?;
+        }
 
         args.vm_id = vm_id;
         args.kernel_start = kstart;
@@ -782,7 +813,7 @@ impl AuroraFile {
         let vm = file.inner().find_vm(args.vm_id)?;
         /* The queue holds this claim for its compute QID; a quarantine takes it over. */
         let claim = file.inner().quota.claim(QuotaKind::Queue)?;
-        let queue_id = reg.next_queue_id.fetch_add(1, Ordering::Relaxed);
+        let queue_id = alloc_nonzero_id(&reg.next_queue_id);
         let raw_file = core::ptr::from_ref::<drm::File<Self>>(file) as *mut bindings::drm_file;
         let q = Queue::new(
             dev,

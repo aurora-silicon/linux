@@ -103,7 +103,7 @@ struct nvkm_therm {
 int nvkm_therm_temp_get(struct nvkm_therm *);
 int nvkm_therm_fan_sense(struct nvkm_therm *);
 bool nvkm_therm_fan_hw_controlled(struct nvkm_therm *therm);
-bool nvkm_therm_fan_degraded(struct nvkm_therm *therm);
+bool nvkm_therm_fan_degraded(struct nvkm_therm *therm, int temp);
 int nvkm_therm_cstate(struct nvkm_therm *, int, int);
 void nvkm_therm_clkgate_init(struct nvkm_therm *,
 			     const struct nvkm_therm_clkgate_pack *);
@@ -119,4 +119,6 @@ int gk104_therm_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struc
 int gm107_therm_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_therm **);
 int gm200_therm_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_therm **);
 int gp100_therm_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_therm **);
+int gp102_therm_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
+		    struct nvkm_therm **ptherm);
 #endif

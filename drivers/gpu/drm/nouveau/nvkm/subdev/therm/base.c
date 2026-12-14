@@ -39,16 +39,28 @@ nvkm_therm_fan_hw_controlled(struct nvkm_therm *therm)
 {
 	if (!therm)
 		return true;
+	if (therm->subdev.device->pmu && therm->subdev.device->pmu->fan)
+		return true;
 	if (therm->func->fan_hw_controlled)
 		return therm->func->fan_hw_controlled(therm);
 	return nvkm_pmu_fan_controlled(therm->subdev.device);
 }
 
 bool
-nvkm_therm_fan_degraded(struct nvkm_therm *therm)
+nvkm_therm_fan_degraded(struct nvkm_therm *therm, int temp)
 {
 	if (!therm || !therm->func->fan_degraded)
 		return false;
+	if (therm->subdev.device->pmu && therm->subdev.device->pmu->fan) {
+		struct nvkm_pmu_fan *fan = therm->subdev.device->pmu->fan;
+
+		if (nvkm_pmu_fan_stale(fan) || temp < 0)
+			return true;
+		return !READ_ONCE(fan->rpm) &&
+		       (READ_ONCE(fan->spin_required) ||
+			READ_ONCE(fan->spin_stalled) ||
+			temp >= READ_ONCE(fan->pivot_temp));
+	}
 	return therm->func->fan_degraded(therm);
 }
 
@@ -505,11 +517,20 @@ nvkm_therm = {
 	.intr = nvkm_therm_intr,
 };
 
+static const struct nvkm_subdev_func
+nvkm_therm_nointr = {
+	.dtor = nvkm_therm_dtor,
+	.oneinit = nvkm_therm_oneinit,
+	.init = nvkm_therm_init,
+	.fini = nvkm_therm_fini,
+};
+
 void
 nvkm_therm_ctor(struct nvkm_therm *therm, struct nvkm_device *device, enum nvkm_subdev_type type,
 		int inst, const struct nvkm_therm_func *func)
 {
-	nvkm_subdev_ctor(&nvkm_therm, device, type, inst, &therm->subdev);
+	nvkm_subdev_ctor(func->intr ? &nvkm_therm : &nvkm_therm_nointr,
+			 device, type, inst, &therm->subdev);
 	therm->func = func;
 
 	nvkm_alarm_init(&therm->alarm, nvkm_therm_alarm);
