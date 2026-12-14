@@ -140,6 +140,7 @@
 	/* PMP, CLPC and AP agents, once the PMP runs */
 	apple,static-voters = <0 1 3>;
 	apple,pmp = <&pmp0>;
+	apple,pmp-voter = <0>;
 };
 
 #include "t6050-k116s-pmp-tunables.dtsi"
@@ -289,7 +290,7 @@
 
 /*
  * The AOP, its sensors and the microphone array (t6050-aop.dtsi). The chassis name is the
- * microphone card's identity (AppleK116HPAI).
+ * microphone card's identity (AppleK116Mic).
  */
 &aop_audio {
 	apple,chassis-name = "K116";

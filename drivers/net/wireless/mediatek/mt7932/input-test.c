@@ -301,7 +301,143 @@ static void mt7932_rx_switch_announced_test(struct kunit *test)
 	}
 }
 
+struct mt_idle_rx_test {
+	struct mt7932 m;
+	struct ieee80211_supported_band band;
+	struct ieee80211_channel channel;
+	struct pci_dev pdev;
+	unsigned int wakes;
+};
+
+static void mt_idle_rx_wake(struct mt7932 *m)
+{
+	struct mt_idle_rx_test *ctx = container_of(m, struct mt_idle_rx_test, m);
+
+	ctx->wakes++;
+}
+
+static void mt_idle_rx_free(void *data)
+{
+	struct mt7932 *m = data;
+
+	free_netdev(m->netdev);
+	wiphy_free(m->wiphy);
+}
+
+static void mt7932_idle_rx_test(struct kunit *test)
+{
+	static const struct cfg80211_ops ops = {};
+	const u8 mac[ETH_ALEN] = { 2, 3, 4, 5, 6, 7 };
+	u8 packet[RX_HEADER + 16 + ETH_HLEN + MT7932_MAGIC_LEN] = {};
+	u8 *eth = packet + RX_HEADER + 16;
+	struct mt7932_event loss = { .packet = packet, .length = 53 };
+	struct mt_idle_rx_test *ctx;
+	struct mt7932 *m;
+	unsigned long flags;
+	int i;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	m = &ctx->m;
+	m->pdev = &ctx->pdev;
+	m->wiphy = wiphy_new(&ops, 0);
+	KUNIT_ASSERT_NOT_NULL(test, m->wiphy);
+	m->netdev = alloc_etherdev(sizeof(m));
+	if (!m->netdev) {
+		wiphy_free(m->wiphy);
+		KUNIT_FAIL(test, "alloc_etherdev failed");
+		return;
+	}
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, mt_idle_rx_free, m), 0);
+	ctx->channel.center_freq = 5180;
+	ctx->channel.band = NL80211_BAND_5GHZ;
+	ctx->band.channels = &ctx->channel;
+	ctx->band.n_channels = 1;
+	m->wiphy->bands[NL80211_BAND_5GHZ] = &ctx->band;
+	spin_lock_init(&m->response_lock);
+	spin_lock_init(&m->data_lock);
+	init_completion(&m->disconnect_done);
+	m->data_ready = true;
+	m->rf_ready = true;
+	m->connected = true;
+	m->peer_valid = true;
+	m->peer_wtbl = 5;
+	m->tx[0].count = 512;
+	m->idle.requested = true;
+	m->idle.filtering = true;
+	m->idle.match_enabled = true;
+	m->idle_test_wake = mt_idle_rx_wake;
+	memcpy(m->mac, mac, ETH_ALEN);
+	netif_stop_queue(m->netdev);
+	mt_data_clean(m);
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->netdev));
+	m->bss_active = true;
+	packet[37] = 1;
+	packet[38] = 3;
+	spin_lock_irqsave(&m->response_lock, flags);
+	mt_bss_presence(m, &loss);
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(m->netdev));
+
+	/* Translated QoS retry with group 4. Only the final subframe matches. */
+	put_unaligned_le32(sizeof(packet) | (2U << 27), packet);
+	put_unaligned_le32(5 | BIT(14) | rx_cipher(4), packet + 4);
+	put_unaligned_le32(BIT(13) | 2, packet + 8);
+	put_unaligned_le32((36U << 8) | BIT(16), packet + 12);
+	put_unaligned_le16(0x0888, packet + RX_HEADER);
+	put_unaligned_be16(MT7932_ETH_P_WOL, eth + 12);
+	memset(eth + ETH_HLEN, 0xff, ETH_ALEN);
+	for (i = 1; i <= 16; i++)
+		memcpy(eth + ETH_HLEN + i * ETH_ALEN, mac, ETH_ALEN);
+	mt_packet_receive(m, packet, sizeof(packet));
+	put_unaligned_le32(BIT(13), packet + 8);
+	put_unaligned_le32(6 | BIT(14) | rx_cipher(4), packet + 4);
+	mt_packet_receive(m, packet, sizeof(packet));
+	put_unaligned_le32(5 | BIT(14), packet + 4);
+	mt_packet_receive(m, packet, sizeof(packet));
+	put_unaligned_le32(5 | BIT(14) | rx_cipher(4) | MT7932_RXD1_CIPHER_LEN_MISMATCH,
+			   packet + 4);
+	mt_packet_receive(m, packet, sizeof(packet));
+	KUNIT_EXPECT_EQ(test, m->rx_wrong_peer, 1);
+	KUNIT_EXPECT_EQ(test, m->rx_unprotected, 2);
+	KUNIT_EXPECT_EQ(test, m->idle.rx_validated, 0);
+	KUNIT_EXPECT_EQ(test, ctx->wakes, 0);
+
+	put_unaligned_le32(5 | BIT(14) | rx_cipher(4), packet + 4);
+	eth[ETH_HLEN] = 0;
+	packet[16] = 3;
+	mt_packet_receive(m, packet, sizeof(packet));
+	packet[16] = 2;
+	mt_packet_receive(m, packet, sizeof(packet));
+	KUNIT_EXPECT_EQ(test, ctx->wakes, 0);
+	eth[ETH_HLEN] = 0xff;
+	packet[16] = 1;
+	mt_packet_receive(m, packet, sizeof(packet));
+	mt_packet_receive(m, packet, sizeof(packet));
+	KUNIT_EXPECT_EQ(test, m->rx_duplicate, 1);
+	KUNIT_EXPECT_EQ(test, m->idle.rx_validated, 3);
+	KUNIT_EXPECT_EQ(test, m->station_rx_packets, 3);
+	KUNIT_EXPECT_EQ(test, m->rx_ethernet, 0);
+	KUNIT_EXPECT_EQ(test, ctx->wakes, 1);
+	KUNIT_EXPECT_EQ(test, m->idle.pm_wakeup_calls, 1);
+
+	/* A fresh sequence still passes RX, without a second wake. */
+	put_unaligned_le16(16, packet + RX_HEADER + 8);
+	mt_packet_receive(m, packet, sizeof(packet));
+	KUNIT_EXPECT_EQ(test, m->idle.rx_validated, 4);
+	KUNIT_EXPECT_EQ(test, ctx->wakes, 1);
+	put_unaligned_le32(0x44, packet + 40);
+	spin_lock_irqsave(&m->response_lock, flags);
+	mt_link_event(m, &loss);
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	KUNIT_EXPECT_FALSE(test, m->idle.match_enabled);
+	KUNIT_EXPECT_TRUE(test, m->idle_disconnect);
+	KUNIT_EXPECT_TRUE(test, mt7932_s2idle_report(&m->idle));
+	KUNIT_EXPECT_FALSE(test, mt7932_s2idle_report(&m->idle));
+}
+
 static struct kunit_case mt7932_input_test_cases[] = {
+	KUNIT_CASE(mt7932_idle_rx_test),
 	KUNIT_CASE(mt7932_rx_decrypted_test),
 	KUNIT_CASE(mt7932_rx_plaintext_test),
 	KUNIT_CASE(mt7932_rx_mismatch_test),

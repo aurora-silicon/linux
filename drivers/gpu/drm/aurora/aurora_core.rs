@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! Clean-slate, lean, lock-minimal Rust DRM GPU driver for Apple Silicon AGX
-//! (G15S, G16G, G17P, G17S, and G17C).
+//! (G15S, G16G, G16S, G17P, G17S, and G17C).
 
 mod abi;
 mod admission;
@@ -22,6 +22,8 @@ mod ring;
 mod rt;
 mod shim;
 mod sleep;
+#[allow(dead_code)]
+mod t6040_v26b123;
 mod target;
 mod template;
 mod uat;
@@ -52,6 +54,7 @@ mod tests {
     use kernel::init::InPlaceInit;
     use kernel::prelude::*;
     use kernel::uapi;
+    use t6040_v26b123 as v;
     use target::tvb;
 
     /// The value of `$e`, an `Option` or a `Result`. Without one the case fails through KUnit's
@@ -538,8 +541,8 @@ mod tests {
     #[test]
     fn test_chip_table_coverage() {
         /* The families of driver.rs `OF_TABLE`; T6050 has three boards. */
-        assert_eq!(chip::CHIPS.len(), 6);
-        for id in [0x6030, 0x8132, 0x8140, 0x6050] {
+        assert_eq!(chip::CHIPS.len(), 7);
+        for id in [0x6030, 0x8132, 0x6040, 0x8140, 0x6050] {
             assert!(chip::lookup_by_id(id).is_some());
         }
         assert!(chip::lookup_by_id(0x8103).is_none());
@@ -813,6 +816,12 @@ mod tests {
 
     #[test]
     fn test_sksm_ring_ptes() {
+        let single = ok!(chip::lookup_by_id(0x6040));
+        assert_eq!(
+            fw::sksm_ring_ptes(single),
+            (uat::PTE_FW_SHARED_RW, uat::PTE_GPU_FW_SHARED_RW)
+        );
+        assert_eq!(fw::render_queue_pte(single, 0), uat::PTE_FW_SHARED_RW);
         let g17p = ok!(chip::lookup_by_id(0x8140));
         assert_eq!(
             fw::sksm_ring_ptes(g17p),
@@ -891,7 +900,7 @@ mod tests {
         let mut cons = 240u32;
         let mut pkt_buf = [0u8; 256];
         let res = ok!(ring::read_next(
-            &buf,
+            ring::RingView::from_slice(&buf),
             255,
             &mut cons,
             240 + hdr.size_bytes,
@@ -1743,126 +1752,33 @@ mod tests {
         assert_eq!(slot.retired_lockless(), 0x0100_0001);
     }
 
-    #[test]
-    fn test_m5_freelist_and_compute_encoder() {
-        let mut fl = [0u8; 0x100];
-        for is_render in [false, true] {
-            cmd::encode_sksm_freelist_m5(
-                &mut fl,
-                32,
-                0x11_0410_0000,
-                0x11_0490_0000,
-                0xffff_fc20_0040_0000,
-                8,
-                chip::M5_J714.dir_entries(),
-                chip::M5_J714.block_bytes(),
-                chip::PAGE_SIZE,
-                is_render,
-            );
-            /* G17S compute sets (+0x7c == 1, +0x80 == 1); render sets (+0x7c == 0, +0x80 == 4) */
-            let (exp_7c, exp_80) = if is_render {
-                (0u32, 4u32)
-            } else {
-                (1u32, 1u32)
-            };
-            assert_eq!(
-                u32::from_le_bytes([fl[0x7c], fl[0x7d], fl[0x7e], fl[0x7f]]),
-                exp_7c
-            );
-            assert_eq!(
-                u32::from_le_bytes([fl[0x80], fl[0x81], fl[0x82], fl[0x83]]),
-                exp_80
-            );
-        }
+    fn rd16(buf: &[u8], off: usize) -> u16 {
+        u16::from_le_bytes(ok!(ok!(buf.get(off..off + 2)).try_into()))
+    }
 
-        let mut d: KVec<u8> = ok!(KVec::with_capacity(0x1000, GFP_KERNEL));
-        ok!(d.resize(0x1000, 0, GFP_KERNEL));
-        for (kc, exp_ord, exp_pred, exp_curr) in
-            [(0u32, 1u32, 1u32, 1u32), (1, 2, 1, 2), (2, 3, 2, 3)]
-        {
-            // Primary, first sibling, then primary again.
-            let channel_index = kc % 2;
-            let local = u64::from(kc / 2);
-            let shared = u64::from(kc);
-            assert_eq!(queue::compute_kick_count(false, shared, local), kc / 2);
-            let args = cmd::SksmComputeArgs {
-                desc_low_va: 0x70_0404_0000,
-                preempt_gva: 0x11_0408_0000,
-                operand_gva: 0x11_040a_0000,
-                usage_gva: 0x11_0409_0000,
-                usage_fw_va: 0xffff_fc20_0050_0000,
-                cdm_base_va: 0x5a_fd00_0000,
-                cdm_end_va: 0x5a_fd00_0200,
-                sampler_heap_va: 0,
-                sampler_count: 0,
-                usc_exec_base: 0x100_0000_0000,
-                work_state_va: 0xffff_fc20_0060_0000,
-                work_state_word: 0,
-                free_list_slot: 32,
-                free_list_control_va: 0xffff_fc20_0070_0000,
-                stamp_va: 0xffff_fc20_0080_0300,
-                aux_stamp_va: 0xffff_fc20_0080_0308,
-                status_va: [0xffff_fc20_0080_0310, 0xffff_fc20_0080_0318],
-                ts_start_va: 0xffff_fc20_0090_0000,
-                ts_end_va: 0xffff_fc20_0090_0008,
-                qid: 32,
-                channel_index,
-                context_id: 6,
-                context_generation: 1,
-                kick_ts: u64::from(kc) + 1,
-                kick_count: queue::compute_kick_count(true, shared, local),
-                parent_pipelined: kc == 0,
-                stamp_val: (kc + 1) * 0x100,
-                num_clusters: 2,
-                matrix_ops: false,
-                resource_control: resources::DEFAULT_RESOURCE_CONTROL,
-                resource_policy: resources::DEFAULT_RESOURCE_POLICY,
-                g17d: false,
-                ray: rt::ComputeRay::default(),
-            };
-            cmd::encode_sksm_compute_m5(&mut d, &args);
-            let sub_seq = u64::from_le_bytes([
-                *ok!(d.get(4)),
-                *ok!(d.get(5)),
-                *ok!(d.get(6)),
-                *ok!(d.get(7)),
-                *ok!(d.get(8)),
-                *ok!(d.get(9)),
-                *ok!(d.get(10)),
-                *ok!(d.get(11)),
-            ]);
-            let pred = u32::from_le_bytes([
-                *ok!(d.get(0xf20)),
-                *ok!(d.get(0xf21)),
-                *ok!(d.get(0xf22)),
-                *ok!(d.get(0xf23)),
-            ]);
-            let curr = u64::from_le_bytes([
-                *ok!(d.get(0xf68)),
-                *ok!(d.get(0xf69)),
-                *ok!(d.get(0xf6a)),
-                *ok!(d.get(0xf6b)),
-                *ok!(d.get(0xf6c)),
-                *ok!(d.get(0xf6d)),
-                *ok!(d.get(0xf6e)),
-                *ok!(d.get(0xf6f)),
-            ]);
-            let ord = u32::from_le_bytes([
-                *ok!(d.get(0xf70)),
-                *ok!(d.get(0xf71)),
-                *ok!(d.get(0xf72)),
-                *ok!(d.get(0xf73)),
-            ]);
-            assert_eq!(sub_seq, u64::from(exp_ord));
-            assert_eq!(pred, exp_pred);
-            assert_eq!(curr, u64::from(exp_curr));
-            assert_eq!(ord, exp_ord);
-            assert_eq!(
-                u32::from_le_bytes(ok!((*ok!(d.get(0xf58..0xf5c))).try_into())),
-                channel_index
-            );
+    fn rd32(buf: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(ok!(ok!(buf.get(off..off + 4)).try_into()))
+    }
+
+    fn rd64(buf: &[u8], off: usize) -> u64 {
+        u64::from_le_bytes(ok!(ok!(buf.get(off..off + 8)).try_into()))
+    }
+
+    fn compute_checkpoints(d: &[u8]) -> [u16; 4] {
+        [0x18, 0x1a, 0x1c, 0x1e].map(|off| rd16(d, off))
+    }
+
+    fn descriptor_regs(d: &[u8], start: usize, count: usize) -> KVec<(u32, u64)> {
+        let mut regs = KVec::new();
+        for i in 0..count {
+            let off = start + 12 * i;
+            ok!(regs.push((rd32(d, off), rd64(d, off + 4)), GFP_KERNEL));
         }
-        let margs = cmd::SksmComputeArgs {
+        regs
+    }
+
+    fn compute_args() -> cmd::SksmComputeArgs {
+        cmd::SksmComputeArgs {
             desc_low_va: 0x70_0404_0000,
             preempt_gva: 0x11_0408_0000,
             operand_gva: 0x11_040a_0000,
@@ -1891,52 +1807,140 @@ mod tests {
             parent_pipelined: true,
             stamp_val: 0x100,
             num_clusters: 2,
+            matrix_ops: false,
+            resource_control: resources::DEFAULT_RESOURCE_CONTROL,
+            resource_policy: resources::DEFAULT_RESOURCE_POLICY,
+            g17d: false,
+            ray: rt::ComputeRay::default(),
+        }
+    }
+
+    fn render_args(pkt: &uapi::drm_aurora_pkt_render) -> cmd::SksmRenderArgs<'_> {
+        cmd::SksmRenderArgs {
+            pkt,
+            usc_exec_base: 0x100_0000_0000,
+            context_id: 6,
+            context_generation: 1,
+            pb_slot: 2,
+            cluster_affinity: 0,
+            fl_slot: 129,
+            fl_ctrl_va: 0xffff_fc20_0030_0000,
+            kick_record_va: 0xffff_fc20_0031_0000,
+            pb_va: 0xffff_fc20_0032_0000,
+            scene_va: 0xffff_fc20_0032_0480,
+            scene_end_va: 0xffff_fc20_0032_2c00,
+            pm_scratch: 0x0204_0040,
+            pm_metric: 0x0202_0041,
+            tilemap_va: 0x10_0210_0000,
+            layermeta_va: 0x10_0210_1000,
+            heapmeta_va: 0x10_0210_2000,
+            tpc_va: 0x10_0218_0000,
+            tpc_size: 0x4000,
+            gtp_va: [0; 8],
+            deflake_va: 0x10_0208_0000,
+            ta_status_va: 0x10_0208_4000,
+            fs_status_va: 0x10_0208_8000,
+            fs_status_fw_va: 0xffff_fc20_0033_8000,
+            aux_fb_va: 0x10_0208_c000,
+            ta_usage_fw_va: 0xffff_fc20_0033_4000,
+            fs_usage_fw_va: 0xffff_fc20_0033_8000,
+            timestamp_va: 0xffff_fc20_0034_0000,
+            ta_qid: 0,
+            render_channel: 0,
+            fs_qid: 1,
+            ta_desc_low_va: 0x71_0008_0000,
+            fs_desc_low_va: 0x71_0008_4000,
+            ta_stamp_va: 0xffff_fc20_0035_0300,
+            ta_aux_stamp_va: 0xffff_fc20_0035_0308,
+            fs_stamp_va: 0xffff_fc20_0036_0300,
+            fs_aux_stamp_va: 0xffff_fc20_0036_0308,
+            ordinal: 0,
+            ta_kick_ts: 0x100,
+            fs_kick_ts: 0x100,
+            pass_seq: 0,
+            stamp_val: 0x100,
+            sgx_2104: 0,
+            sgx_210c: 0,
+            num_clusters: 1,
+            fragment_busy: false,
+            ta_notify: true,
+            work_state_word: 0x40,
+            ta_ids: 0x5_0000_0007,
+            fs_ids: 0x5_0000_0006,
+            stages: resources::RENDER_DEFAULT_STAGES,
+            g17d: false,
+            mesh_class: resources::MESH_CLASS_NONE,
+            mesh_storage: 0,
+            ray: [rt::StageRay::default(); 2],
+        }
+    }
+
+    #[test]
+    fn test_m5_freelist_and_compute_encoder() {
+        let mut fl = [0u8; 0x100];
+        for is_render in [false, true] {
+            cmd::encode_sksm_freelist_m5(
+                &mut fl,
+                32,
+                0x11_0410_0000,
+                0x11_0490_0000,
+                0xffff_fc20_0040_0000,
+                8,
+                chip::M5_J714.dir_entries(),
+                chip::M5_J714.block_bytes(),
+                chip::PAGE_SIZE,
+                is_render,
+            );
+            /* G17S compute sets (+0x7c == 1, +0x80 == 1); render sets (+0x7c == 0, +0x80 == 4) */
+            let (exp_7c, exp_80) = if is_render { (0, 4) } else { (1, 1) };
+            assert_eq!(rd32(&fl, 0x7c), exp_7c);
+            assert_eq!(rd32(&fl, 0x80), exp_80);
+        }
+
+        let mut d: KVec<u8> = ok!(KVec::with_capacity(0x1000, GFP_KERNEL));
+        ok!(d.resize(0x1000, 0, GFP_KERNEL));
+        for (kc, exp_ord, exp_pred, exp_curr) in
+            [(0u32, 1u32, 1u32, 1u32), (1, 2, 1, 2), (2, 3, 2, 3)]
+        {
+            // Primary, first sibling, then primary again.
+            let channel_index = kc % 2;
+            let local = u64::from(kc / 2);
+            let shared = u64::from(kc);
+            assert_eq!(queue::compute_kick_count(false, shared, local), kc / 2);
+            let args = cmd::SksmComputeArgs {
+                channel_index,
+                kick_ts: u64::from(kc) + 1,
+                kick_count: queue::compute_kick_count(true, shared, local),
+                parent_pipelined: kc == 0,
+                stamp_val: (kc + 1) * 0x100,
+                ..compute_args()
+            };
+            cmd::encode_sksm_compute_m5(&mut d, &args);
+            assert_eq!(rd64(&d, 4), u64::from(exp_ord));
+            assert_eq!(rd32(&d, 0xf20), exp_pred);
+            assert_eq!(rd64(&d, 0xf68), u64::from(exp_curr));
+            assert_eq!(rd32(&d, 0xf70), exp_ord);
+            assert_eq!(rd32(&d, 0xf58), channel_index);
+        }
+        let margs = cmd::SksmComputeArgs {
             matrix_ops: true,
             resource_control: 0x94b,
             resource_policy: 0x200_0040_0020,
-            g17d: false,
-            ray: rt::ComputeRay::default(),
+            ..compute_args()
         };
         cmd::encode_sksm_compute_m5(&mut d, &margs);
         /* The plan's resource words land in the main program's first resource writes. */
         let reg_value = |d: &[u8], reg: u32| -> Option<u64> {
-            let n = u32::from_le_bytes([
-                *ok!(d.get(0x748)),
-                *ok!(d.get(0x749)),
-                *ok!(d.get(0x74a)),
-                *ok!(d.get(0x74b)),
-            ]) as usize;
-            (0..n).map(|i| 0x40 + i * 12).find_map(|o| {
-                let r = u32::from_le_bytes([
-                    *ok!(d.get(o)),
-                    *ok!(d.get(o + 1)),
-                    *ok!(d.get(o + 2)),
-                    *ok!(d.get(o + 3)),
-                ]);
-                let mut v = [0u8; 8];
-                v.copy_from_slice(&*ok!(d.get(o + 4..o + 12)));
-                (r == reg).then_some(u64::from_le_bytes(v))
-            })
+            (0..rd32(d, 0x748) as usize)
+                .map(|i| 0x40 + i * 12)
+                .find(|&o| rd32(d, o) == reg)
+                .map(|o| rd64(d, o + 4))
         };
         assert_eq!(reg_value(&d, 0x0d4a1), Some(0x94b));
         assert_eq!(reg_value(&d, 0x0a599), Some(0x200_0040_0020));
-        assert_eq!(
-            u16::from_le_bytes([*ok!(d.get(0x18)), *ok!(d.get(0x19))]),
-            39
-        );
-        assert_eq!(
-            u16::from_le_bytes([*ok!(d.get(0x1e)), *ok!(d.get(0x1f))]),
-            42
-        );
-        assert_eq!(
-            u32::from_le_bytes([
-                *ok!(d.get(0x748)),
-                *ok!(d.get(0x749)),
-                *ok!(d.get(0x74a)),
-                *ok!(d.get(0x74b))
-            ]),
-            42
-        );
+        assert_eq!(rd16(&d, 0x18), 39);
+        assert_eq!(rd16(&d, 0x1e), 42);
+        assert_eq!(rd32(&d, 0x748), 42);
         /* The M5 Pro's operand state (stock g17/fw/compute.rs:223 `TWO_BY_TEN`), then the M5
          * Max's (`FOUR_BY_TEN`, :232). */
         let op = margs.operand_gva;
@@ -1988,10 +1992,7 @@ mod tests {
                 false,
                 false,
             );
-            let types = u64::from_le_bytes([
-                ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186],
-                ke[0x187],
-            ]);
+            let types = rd64(&ke, 0x180);
             assert_eq!(types, class);
         }
         cmd::encode_sksm_kick_entry(
@@ -2012,13 +2013,10 @@ mod tests {
             true,
             false,
         );
-        let hdr = u64::from_le_bytes([ke[0], ke[1], ke[2], ke[3], ke[4], ke[5], ke[6], ke[7]]);
-        let r0 = u64::from_le_bytes([
-            ke[0x150], ke[0x151], ke[0x152], ke[0x153], ke[0x154], ke[0x155], ke[0x156], ke[0x157],
-        ]);
+        let hdr = rd64(&ke, 0);
+        let r0 = rd64(&ke, 0x150);
         assert_ne!(hdr & (1u64 << 63), 0);
         assert_eq!(r0 >> 43, 39);
-        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(ok!((*ok!(b.get(o..o + 8))).try_into()));
         assert_eq!(rd64(&ke, 0x140), 0);
 
         /* The G17D forms (stock g17/fw/m5/compute.rs:106-178): the qualified tuple (preemption
@@ -2093,13 +2091,9 @@ mod tests {
             false,
         );
         /* M5 TA implicit parent on kick #1 must be class 1 (completion), never 3; event_mask=0 */
-        let ta_dep = u64::from_le_bytes([
-            ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186], ke[0x187],
-        ]);
+        let ta_dep = rd64(&ke, 0x180);
         assert_eq!(ta_dep, 1);
-        let ta_ev = u64::from_le_bytes([
-            ke[0x140], ke[0x141], ke[0x142], ke[0x143], ke[0x144], ke[0x145], ke[0x146], ke[0x147],
-        ]);
+        let ta_ev = rd64(&ke, 0x140);
         assert_eq!(ta_ev, 0);
 
         /* M5 TA with same-pair prior-FS + cross-engine compute deps: class 2 + class 2 + parent class 1 = 0x1a */
@@ -2121,9 +2115,7 @@ mod tests {
             None,
             false,
         );
-        let ta_dep2 = u64::from_le_bytes([
-            ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186], ke[0x187],
-        ]);
+        let ta_dep2 = rd64(&ke, 0x180);
         assert_eq!(ta_dep2, 0x1a);
 
         cmd::encode_sksm_render_kick_entry(
@@ -2150,11 +2142,8 @@ mod tests {
             false,
         );
         /* M5 FS: own TA dep (1) + implicit parent (3 << 2) = 0xd */
-        let fs_dep = u64::from_le_bytes([
-            ke[0x180], ke[0x181], ke[0x182], ke[0x183], ke[0x184], ke[0x185], ke[0x186], ke[0x187],
-        ]);
+        let fs_dep = rd64(&ke, 0x180);
         assert_eq!(fs_dep, 0xd);
-        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(ok!((*ok!(b.get(o..o + 8))).try_into()));
         assert_eq!(rd64(&ke, 0x020) & 0xffff_ffff, 0b11);
 
         /* The G17D forms: the fragment kick names its parent's predecessor after the self-parent,
@@ -2225,25 +2214,7 @@ mod tests {
                 ..Default::default()
             };
             let rargs = cmd::SksmRenderArgs {
-                pkt: &pkt,
-                usc_exec_base: 0x100_0000_0000,
-                context_id: 6,
-                context_generation: 1,
-                pb_slot: 2,
-                cluster_affinity: 0,
-                fl_slot: 129,
-                fl_ctrl_va: 0xffff_fc20_0030_0000,
-                kick_record_va: 0xffff_fc20_0031_0000,
-                pb_va: 0xffff_fc20_0032_0000,
-                scene_va: 0xffff_fc20_0032_0480,
-                scene_end_va: 0xffff_fc20_0032_2c00,
-                pm_scratch: 0x0204_0040,
-                pm_metric: 0x0202_0041,
-                tilemap_va: 0x10_0210_0000,
-                layermeta_va: 0x10_0210_1000,
                 heapmeta_va: 0x10_0210_1000,
-                tpc_va: 0x10_0218_0000,
-                tpc_size: 0x4000,
                 gtp_va: [
                     0x10_0218_0000,
                     0x10_0238_0000,
@@ -2254,41 +2225,11 @@ mod tests {
                     0x10_02b8_c000,
                     0x10_02b9_0000,
                 ],
-                deflake_va: 0x10_0208_0000,
-                ta_status_va: 0x10_0208_4000,
-                fs_status_va: 0x10_0208_8000,
-                fs_status_fw_va: 0xffff_fc20_0033_8000,
-                aux_fb_va: 0x10_0208_c000,
-                ta_usage_fw_va: 0xffff_fc20_0033_4000,
-                fs_usage_fw_va: 0xffff_fc20_0033_8000,
-                timestamp_va: 0xffff_fc20_0034_0000,
-                ta_qid: 0,
-                render_channel: 0,
-                fs_qid: 1,
-                ta_desc_low_va: 0x71_0008_0000,
-                fs_desc_low_va: 0x71_0008_4000,
-                ta_stamp_va: 0xffff_fc20_0035_0300,
-                ta_aux_stamp_va: 0xffff_fc20_0035_0308,
-                fs_stamp_va: 0xffff_fc20_0036_0300,
-                fs_aux_stamp_va: 0xffff_fc20_0036_0308,
-                ordinal: 0,
                 ta_kick_ts: 1,
                 fs_kick_ts: 1,
                 pass_seq: 1,
-                stamp_val: 0x100,
-                sgx_2104: 0,
-                sgx_210c: 0,
                 num_clusters: 2,
-                fragment_busy: false,
-                ta_notify: true,
-                work_state_word: 0x40,
-                ta_ids: 0x5_0000_0007,
-                fs_ids: 0x5_0000_0006,
-                stages: resources::RENDER_DEFAULT_STAGES,
-                g17d: false,
-                mesh_class: resources::MESH_CLASS_NONE,
-                mesh_storage: 0,
-                ray: [rt::StageRay::default(); 2],
+                ..render_args(&pkt)
             };
             cmd::encode_sksm_render_m5(&mut ta, &mut fs, &rargs);
             /* The TA tail's descriptor value carries the mesh class's usage hint (stock
@@ -2318,21 +2259,7 @@ mod tests {
             assert_eq!(rd64(&ta, 0x18), 2 | (1 << 32));
             /* A task-stage render binds the mesh rendering buffer right after 0x10799: one more
              * register (stock `tiling_with_scratch_into`). */
-            let ta_regs = |ta: &[u8]| {
-                let n = u32::from_le_bytes([
-                    *ok!(ta.get(0x768)),
-                    *ok!(ta.get(0x769)),
-                    *ok!(ta.get(0x76a)),
-                    *ok!(ta.get(0x76b)),
-                ]) as usize;
-                let mut regs: KVec<(u32, u64)> = KVec::new();
-                for i in 0..n {
-                    let off = 0x60 + i * 12;
-                    let reg = u32::from_le_bytes(ok!((*ok!(ta.get(off..off + 4))).try_into()));
-                    ok!(regs.push((reg, rd64(ta, off + 4)), GFP_KERNEL));
-                }
-                regs
-            };
+            let ta_regs = |ta: &[u8]| descriptor_regs(ta, 0x60, rd32(ta, 0x768) as usize);
             cmd::encode_sksm_render_m5(&mut ta, &mut fs, &rargs);
             let plain = ta_regs(&ta);
             assert!(!plain.iter().any(|&(r, _)| r == 0x1ca48));
@@ -2528,26 +2455,13 @@ mod tests {
         /* Render `n` of the pass in ring slot `slot`: every per-render input moves with `n`. */
         fn args(p: &uapi::drm_aurora_pkt_render, n: u64, slot: u64) -> cmd::SksmRenderArgs<'_> {
             cmd::SksmRenderArgs {
-                pkt: p,
-                usc_exec_base: 0x100_0000_0000,
-                context_id: 6,
-                context_generation: 1,
-                pb_slot: 2,
-                cluster_affinity: 0,
-                fl_slot: 129,
-                fl_ctrl_va: 0xffff_fc20_0030_0000,
                 kick_record_va: 0xffff_fc20_0031_0000 + n * 0x100,
-                pb_va: 0xffff_fc20_0032_0000,
                 scene_va: 0xffff_fc20_0032_0480 + n * 0x40,
-                scene_end_va: 0xffff_fc20_0032_2c00,
                 pm_scratch: 0x0204_0040 + n,
                 pm_metric: 0x0202_0041 + n,
                 tilemap_va: 0x10_0210_0000 + n * 0x4000,
                 layermeta_va: 0x10_0210_1000 + n * 0x4000,
                 heapmeta_va: 0x10_0210_2000 + n * 0x4000,
-                tpc_va: 0x10_0218_0000,
-                tpc_size: 0x4000,
-                gtp_va: [0; 8],
                 deflake_va: 0x10_0208_0000 + n * 0x1_0000,
                 ta_status_va: 0x10_0208_4000 + n * 0x40,
                 fs_status_va: 0x10_0208_8000 + n * 0x40,
@@ -2556,33 +2470,19 @@ mod tests {
                 ta_usage_fw_va: 0xffff_fc20_0033_4000 + n * 0x20,
                 fs_usage_fw_va: 0xffff_fc20_0033_8000 + n * 0x20,
                 timestamp_va: 0xffff_fc20_0034_0000 + n * 0x20,
-                ta_qid: 0,
-                render_channel: 0,
-                fs_qid: 1,
                 ta_desc_low_va: 0x71_0008_0000 + slot * 0x8000,
                 fs_desc_low_va: 0x71_0008_4000 + slot * 0x8000,
-                ta_stamp_va: 0xffff_fc20_0035_0300,
-                ta_aux_stamp_va: 0xffff_fc20_0035_0308,
-                fs_stamp_va: 0xffff_fc20_0036_0300,
-                fs_aux_stamp_va: 0xffff_fc20_0036_0308,
                 ordinal: n,
                 ta_kick_ts: 0x100 + n,
                 fs_kick_ts: 0x100 + n,
                 pass_seq: n as u8,
                 stamp_val: 0x100 + n as u32,
-                sgx_2104: 0,
-                sgx_210c: 0,
                 num_clusters: 2,
                 fragment_busy: n % 2 == 1,
-                ta_notify: true,
                 work_state_word: 0x40 + n as u32,
                 ta_ids: 0x5_0000_0007 + (n << 32),
                 fs_ids: 0x5_0000_0006 + (n << 32),
-                stages: resources::RENDER_DEFAULT_STAGES,
-                g17d: false,
-                mesh_class: resources::MESH_CLASS_NONE,
-                mesh_storage: 0,
-                ray: [rt::StageRay::default(); 2],
+                ..render_args(p)
             }
         }
         /* A ring slot's two commands, filled with `fill`. */
@@ -2709,7 +2609,6 @@ mod tests {
             (fs0 + 0xee0, &[0x15381, 0x153b9, 0x15371, 0x15309]),
             (fs0 + 0x1600, &[0x15371, 0x15309, 0x153b9]),
         ];
-        let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(ok!((*ok!(b.get(o..o + 4))).try_into()));
         for (base, regs) in programs {
             let count = rd32(&want, base + 0x708) as usize;
             let mut taken = [false; 32];
@@ -3150,9 +3049,15 @@ mod tests {
             assert_eq!(decode(&r, &classic).err(), Some(EINVAL));
             assert!(decode(&r, &m5).is_ok());
         }
-        /* Stock's tile buffers: 64 KiB on M5 only, 48 KiB on G15S, G16G and G17P. */
+        /* Stock's tile buffers: 64 KiB on M5, 32 KiB on T6040 (G16S), 48 KiB on G15S/G16G/G17P. */
         for c in crate::chip::CHIPS.iter() {
-            let want = if c.m5.is_some() { 65536 } else { 49152 };
+            let want = if c.m5.is_some() {
+                65536
+            } else if c.is_sksm_v26b123() {
+                32768
+            } else {
+                49152
+            };
             assert_eq!(c.max_tile_buffer_bytes, want);
         }
     }
@@ -4996,6 +4901,7 @@ mod tests {
                 );
             }
             assert!(fresh.0 == used.0 && fresh.1 == used.1);
+            assert_eq!(rd32(&fresh.0, 0x60), if is_render { 3 } else { 2 });
             assert_eq!(fresh.1, [0u8; 0x40]);
             let mut fresh_m5 = [0u8; 0x100];
             let mut used_m5 = [0xeeu8; 0x100];
@@ -5023,8 +4929,6 @@ mod tests {
          * `create` leaves them, on the M5 Pro's and the M5 Max's geometry, render pair and
          * compute QID alike, whatever firmware and the previous owner left in them. Only the
          * control's firmware-completed counter differs: it carries the host submitted count. */
-        let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(ok!((*ok!(b.get(o..o + 4))).try_into()));
-        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(ok!((*ok!(b.get(o..o + 8))).try_into()));
         let state_va = 0xffff_fe00_0030_0000u64;
         for board in [&chip::M5_J714, &chip::M5_J716C] {
             let dir_entries = board.dir_entries() as usize;
@@ -5265,7 +5169,7 @@ mod tests {
             KillNow::Now
         );
         /* The ledger is pressed past seven eighths of its limit (stock `memory_pressed`). */
-        let ledger = gem::Ledger::new(800, 400);
+        let ledger = ok!(kernel::sync::Arc::new(gem::Ledger::new(800, 400), GFP_KERNEL));
         let first = gem::MemReservation::kernel(&ledger, 700);
         assert!(!ledger.pressed());
         let second = gem::MemReservation::kernel(&ledger, 1);
@@ -7178,7 +7082,7 @@ mod tests {
         assert!(top <= 1024);
         assert!(non_top <= top);
         let live = top_cpu_util_min(non_top, top);
-        assert!(live >= WAIT_UTIL_MIN_BASE && live <= 1024);
+        assert!((WAIT_UTIL_MIN_BASE..=1024).contains(&live));
         if non_top > 0 && non_top < top {
             assert!(live > non_top);
         }
@@ -7223,7 +7127,7 @@ mod tests {
         );
         assert_eq!(gem::pct_of(199, gem::CLIENT_UNRECLAIMABLE_PCT), 99);
         assert_eq!(gem::pct_of(100 * page, gem::UNRECLAIMABLE_PCT), 67 * page);
-        let ledger = gem::Ledger::new(67 * page, 50 * page);
+        let ledger = ok!(Arc::new(gem::Ledger::new(67 * page, 50 * page), GFP_KERNEL));
         let a = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
         let b = ok!(Arc::new(gem::FileMem::new(), GFP_KERNEL));
 
@@ -10559,7 +10463,11 @@ mod tests {
         ));
         let push = |ts: bool| {
             let mut prep = Value::value(slot.prepare(false))?;
-            let cells = if ts { Some(KVec::new()) } else { None };
+            let cells = if ts {
+                Some(Value::value(fence::TsDropNode::new(KVec::new()))?)
+            } else {
+                None
+            };
             Value::value(slot.push_full(&mut prep, cells, FwTimes::None))
         };
         let same = |a: &Option<Fence>, b: &Fence| a.as_ref().is_some_and(|a| a.raw() == b.raw());
@@ -11959,7 +11867,7 @@ mod tests {
         ));
         ok!(pkt_buf.resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL));
         let (cmd, is_nop) = ok!(ok!(ring::read_next(
-            &ring_mem,
+            ring::RingView::from_slice(&ring_mem),
             ring_bytes as u32 - 1,
             &mut cons,
             n as u32,
@@ -12072,12 +11980,6 @@ mod tests {
         let topo = chip::Topology::discover(spec, core::ptr::null_mut(), 0, false);
         let opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
 
-        let rd32 = |buf: &[u8], off: usize| -> u32 {
-            u32::from_le_bytes(ok!((*ok!(buf.get(off..off + 4))).try_into()))
-        };
-        let rd64 = |buf: &[u8], off: usize| -> u64 {
-            u64::from_le_bytes(ok!((*ok!(buf.get(off..off + 8))).try_into()))
-        };
         let mk_buf = |v: &mut KVVec<u8>, va: u64| -> initdata::FwBuf {
             initdata::FwBuf {
                 cpu: v.as_mut_ptr(),
@@ -13069,69 +12971,18 @@ mod tests {
     #[test]
     fn test_g17p_compute_ray_words_and_kick() {
         let mut d = [0u8; 0x1000];
-        let regs = |d: &[u8]| -> KVec<(u32, u64)> {
-            let n = usize::from(u16::from_le_bytes([*ok!(d.get(0x748)), *ok!(d.get(0x749))]));
-            let mut v = KVec::new();
-            for i in 0..n {
-                let o = 0x40 + i * 12;
-                let r = u32::from_le_bytes([
-                    *ok!(d.get(o)),
-                    *ok!(d.get(o + 1)),
-                    *ok!(d.get(o + 2)),
-                    *ok!(d.get(o + 3)),
-                ]);
-                let mut w = [0u8; 8];
-                w.copy_from_slice(ok!(d.get(o + 4..o + 12)));
-                ok!(v.push((r, u64::from_le_bytes(w)), GFP_KERNEL));
-            }
-            v
-        };
-        let ckpt = |d: &[u8]| -> [u16; 4] {
-            [0x18, 0x1a, 0x1c, 0x1e].map(|o| {
-                u16::from_le_bytes([
-                    d.get(o).copied().unwrap_or(0),
-                    d.get(o + 1).copied().unwrap_or(0),
-                ])
-            })
-        };
         let mut args = cmd::SksmComputeArgs {
-            desc_low_va: 0x70_0404_0000,
             preempt_gva: 0x70_0410_0000,
             operand_gva: 0x70_0412_0000,
             usage_gva: 0x70_0411_0000,
-            usage_fw_va: 0xffff_fc20_0050_0000,
-            cdm_base_va: 0x5a_fd00_0000,
-            cdm_end_va: 0x5a_fd00_0200,
-            sampler_heap_va: 0,
-            sampler_count: 0,
-            usc_exec_base: 0x100_0000_0000,
-            work_state_va: 0xffff_fc20_0060_0000,
-            work_state_word: 0,
             free_list_slot: 1,
-            free_list_control_va: 0xffff_fc20_0070_0000,
-            stamp_va: 0xffff_fc20_0080_0300,
-            aux_stamp_va: 0xffff_fc20_0080_0308,
-            status_va: [0xffff_fc20_0080_0310, 0xffff_fc20_0080_0318],
-            ts_start_va: 0xffff_fc20_0090_0000,
-            ts_end_va: 0xffff_fc20_0090_0008,
             qid: 1,
-            channel_index: 0,
-            context_id: 6,
-            context_generation: 1,
-            kick_ts: 1,
-            kick_count: 0,
-            parent_pipelined: true,
-            stamp_val: 0x100,
             num_clusters: 1,
-            matrix_ops: false,
-            resource_control: resources::DEFAULT_RESOURCE_CONTROL,
-            resource_policy: resources::DEFAULT_RESOURCE_POLICY,
-            g17d: false,
-            ray: rt::ComputeRay::default(),
+            ..compute_args()
         };
         cmd::encode_sksm_compute_g17p(&mut d, &args);
-        let plain = regs(&d);
-        assert_eq!(ckpt(&d), [39, 40, 40, 41]);
+        let plain = descriptor_regs(&d, 0x40, usize::from(rd16(&d, 0x748)));
+        assert_eq!(compute_checkpoints(&d), [39, 40, 40, 41]);
         assert_eq!(plain.len(), 41);
         assert!(plain.iter().all(|&(r, _)| r != 0x017d9));
         args.ray = ok!(rt::ComputeRay::new(
@@ -13139,8 +12990,8 @@ mod tests {
             rt::Tier::G17p
         ));
         cmd::encode_sksm_compute_g17p(&mut d, &args);
-        let rq = regs(&d);
-        assert_eq!(ckpt(&d), [40, 41, 41, 42]);
+        let rq = descriptor_regs(&d, 0x40, usize::from(rd16(&d, 0x748)));
+        assert_eq!(compute_checkpoints(&d), [40, 41, 41, 42]);
         assert_eq!(rq.len(), 42);
         assert_eq!(rq.first().copied(), Some((0x017d9, 1)));
         let value = |r: u32| rq.iter().find(|&&(x, _)| x == r).map(|&(_, v)| v);
@@ -13156,7 +13007,7 @@ mod tests {
         let mut aux_args = args;
         aux_args.ray.auxiliary = 0x1234_5678;
         cmd::encode_sksm_compute_g17p(&mut d, &aux_args);
-        let aux_rq = regs(&d);
+        let aux_rq = descriptor_regs(&d, 0x40, usize::from(rd16(&d, 0x748)));
         let aux_val = |r: u32| aux_rq.iter().find(|&&(x, _)| x == r).map(|&(_, v)| v);
         assert_eq!(aux_val(0x0d479), Some(0x1234_5678));
         assert_eq!(value(0x1a141), Some(0));
@@ -13187,11 +13038,8 @@ mod tests {
                 false,
                 scs,
             );
-            let hdr = u64::from_le_bytes([ke[0], ke[1], ke[2], ke[3], ke[4], ke[5], ke[6], ke[7]]);
-            let r0 = u64::from_le_bytes([
-                ke[0x150], ke[0x151], ke[0x152], ke[0x153], ke[0x154], ke[0x155], ke[0x156],
-                ke[0x157],
-            ]);
+            let hdr = rd64(&ke, 0);
+            let r0 = rd64(&ke, 0x150);
             assert_eq!(hdr >> 61 & 1, u64::from(scs));
             assert_eq!(r0 >> 43, 39 + u64::from(scs));
         }
@@ -13336,74 +13184,21 @@ mod tests {
     #[test]
     fn test_m5_compute_ray_words_and_kick() {
         let mut d = [0u8; 0x1000];
-        let regs = |d: &[u8]| -> KVec<(u32, u64)> {
-            let n = usize::from(u16::from_le_bytes([*ok!(d.get(0x748)), *ok!(d.get(0x749))]));
-            let mut v = KVec::new();
-            for i in 0..n {
-                let o = 0x40 + i * 12;
-                let r = u32::from_le_bytes([
-                    *ok!(d.get(o)),
-                    *ok!(d.get(o + 1)),
-                    *ok!(d.get(o + 2)),
-                    *ok!(d.get(o + 3)),
-                ]);
-                let mut w = [0u8; 8];
-                w.copy_from_slice(ok!(d.get(o + 4..o + 12)));
-                ok!(v.push((r, u64::from_le_bytes(w)), GFP_KERNEL));
-            }
-            v
-        };
-        let ckpt = |d: &[u8]| -> [u16; 4] {
-            [0x18, 0x1a, 0x1c, 0x1e].map(|o| {
-                u16::from_le_bytes([
-                    d.get(o).copied().unwrap_or(0),
-                    d.get(o + 1).copied().unwrap_or(0),
-                ])
-            })
-        };
         let mut q = mesa_ray_query(0x0080_0000_2801_00e8, 0x10_0040_0000);
         q.auxiliary = 16;
         let ray = ok!(rt::ComputeRay::new(&q, rt::Tier::M5));
         for matrix_ops in [false, true] {
             let m = u16::from(matrix_ops);
             let mut args = cmd::SksmComputeArgs {
-                desc_low_va: 0x70_0404_0000,
-                preempt_gva: 0x11_0408_0000,
-                operand_gva: 0x11_040a_0000,
-                usage_gva: 0x11_0409_0000,
-                usage_fw_va: 0xffff_fc20_0050_0000,
-                cdm_base_va: 0x5a_fd00_0000,
-                cdm_end_va: 0x5a_fd00_0200,
-                sampler_heap_va: 0,
-                sampler_count: 0,
-                usc_exec_base: 0x100_0000_0000,
-                work_state_va: 0xffff_fc20_0060_0000,
-                work_state_word: 0,
-                free_list_slot: 32,
-                free_list_control_va: 0xffff_fc20_0070_0000,
-                stamp_va: 0xffff_fc20_0080_0300,
-                aux_stamp_va: 0xffff_fc20_0080_0308,
-                status_va: [0xffff_fc20_0080_0310, 0xffff_fc20_0080_0318],
-                ts_start_va: 0xffff_fc20_0090_0000,
-                ts_end_va: 0xffff_fc20_0090_0008,
-                qid: 32,
-                channel_index: 0,
-                context_id: 6,
-                context_generation: 1,
-                kick_ts: 1,
-                kick_count: 0,
-                parent_pipelined: true,
-                stamp_val: 0x100,
-                num_clusters: 2,
                 matrix_ops,
-                resource_control: resources::DEFAULT_RESOURCE_CONTROL,
-                resource_policy: resources::DEFAULT_RESOURCE_POLICY,
-                g17d: false,
-                ray: rt::ComputeRay::default(),
+                ..compute_args()
             };
             cmd::encode_sksm_compute_m5(&mut d, &args);
-            let plain = regs(&d);
-            assert_eq!(ckpt(&d), [37 + 2 * m, 39 + 2 * m, 39 + 2 * m, 40 + 2 * m]);
+            let plain = descriptor_regs(&d, 0x40, usize::from(rd16(&d, 0x748)));
+            assert_eq!(
+                compute_checkpoints(&d),
+                [37 + 2 * m, 39 + 2 * m, 39 + 2 * m, 40 + 2 * m]
+            );
             let pv = |r: u32| plain.iter().find(|&&(x, _)| x == r).map(|&(_, v)| v);
             assert_eq!(pv(0x1a089), Some(0));
             assert_eq!(pv(0x101d1), Some(0));
@@ -13414,8 +13209,11 @@ mod tests {
             assert!(plain.iter().all(|&(r, _)| r != 0x17e1 && r != 0x17d9));
             args.ray = ray;
             cmd::encode_sksm_compute_m5(&mut d, &args);
-            let rq = regs(&d);
-            assert_eq!(ckpt(&d), [39 + 2 * m, 41 + 2 * m, 41 + 2 * m, 42 + 2 * m]);
+            let rq = descriptor_regs(&d, 0x40, usize::from(rd16(&d, 0x748)));
+            assert_eq!(
+                compute_checkpoints(&d),
+                [39 + 2 * m, 41 + 2 * m, 41 + 2 * m, 42 + 2 * m]
+            );
             assert_eq!(rq.len(), plain.len() + 2);
             assert_eq!(rq.first().copied(), Some((0x17e1, 1)));
             if matrix_ops {
@@ -13465,12 +13263,8 @@ mod tests {
                     matrix_ops,
                     scs,
                 );
-                let hdr =
-                    u64::from_le_bytes([ke[0], ke[1], ke[2], ke[3], ke[4], ke[5], ke[6], ke[7]]);
-                let r0 = u64::from_le_bytes([
-                    ke[0x150], ke[0x151], ke[0x152], ke[0x153], ke[0x154], ke[0x155], ke[0x156],
-                    ke[0x157],
-                ]);
+                let hdr = rd64(&ke, 0);
+                let r0 = rd64(&ke, 0x150);
                 assert_eq!(hdr >> 61 & 1, u64::from(scs));
                 assert_eq!(hdr >> 63, u64::from(matrix_ops));
                 assert_eq!(
@@ -14380,32 +14174,6 @@ mod tests {
     /// 1661-1673), and the stage's kick bit 61 (g17/queue/render.rs:1490-1493).
     #[test]
     fn test_g17p_render_ray_words_and_kick() {
-        let regs = |d: &[u8], at: usize, n_at: usize| -> KVec<(u32, u64)> {
-            let n = usize::from(u16::from_le_bytes([
-                *ok!(d.get(n_at)),
-                *ok!(d.get(n_at + 1)),
-            ]));
-            let mut v = KVec::new();
-            for i in 0..n {
-                let o = at + i * 12;
-                let r = u32::from_le_bytes([
-                    *ok!(d.get(o)),
-                    *ok!(d.get(o + 1)),
-                    *ok!(d.get(o + 2)),
-                    *ok!(d.get(o + 3)),
-                ]);
-                let mut w = [0u8; 8];
-                w.copy_from_slice(ok!(d.get(o + 4..o + 12)));
-                ok!(v.push((r, u64::from_le_bytes(w)), GFP_KERNEL));
-            }
-            v
-        };
-        let u16_at = |d: &[u8], o: usize| -> u16 {
-            u16::from_le_bytes([
-                d.get(o).copied().unwrap_or(0),
-                d.get(o + 1).copied().unwrap_or(0),
-            ])
-        };
         let pkt = uapi::drm_aurora_pkt_render {
             vdm_ctrl_stream_base: 0x5a_fd00_0000,
             isp_scissor_base: 0x5a_fe00_0000,
@@ -14426,66 +14194,10 @@ mod tests {
         ok!(ta.resize(0x9c0, 0u8, GFP_KERNEL));
         let mut fs = KVec::new();
         ok!(fs.resize(0x2240, 0u8, GFP_KERNEL));
-        let base = cmd::SksmRenderArgs {
-            pkt: &pkt,
-            usc_exec_base: 0x100_0000_0000,
-            context_id: 6,
-            context_generation: 1,
-            pb_slot: 2,
-            cluster_affinity: 0,
-            fl_slot: 129,
-            fl_ctrl_va: 0xffff_fc20_0030_0000,
-            kick_record_va: 0xffff_fc20_0031_0000,
-            pb_va: 0xffff_fc20_0032_0000,
-            scene_va: 0xffff_fc20_0032_0480,
-            scene_end_va: 0xffff_fc20_0032_2c00,
-            pm_scratch: 0x0204_0040,
-            pm_metric: 0x0202_0041,
-            tilemap_va: 0x10_0210_0000,
-            layermeta_va: 0x10_0210_1000,
-            heapmeta_va: 0x10_0210_2000,
-            tpc_va: 0x10_0218_0000,
-            tpc_size: 0x4000,
-            gtp_va: [0; 8],
-            deflake_va: 0x10_0208_0000,
-            ta_status_va: 0x10_0208_4000,
-            fs_status_va: 0x10_0208_8000,
-            fs_status_fw_va: 0xffff_fc20_0033_8000,
-            aux_fb_va: 0x10_0208_c000,
-            ta_usage_fw_va: 0xffff_fc20_0033_4000,
-            fs_usage_fw_va: 0xffff_fc20_0033_8000,
-            timestamp_va: 0xffff_fc20_0034_0000,
-            ta_qid: 0,
-            render_channel: 0,
-            fs_qid: 1,
-            ta_desc_low_va: 0x71_0008_0000,
-            fs_desc_low_va: 0x71_0008_4000,
-            ta_stamp_va: 0xffff_fc20_0035_0300,
-            ta_aux_stamp_va: 0xffff_fc20_0035_0308,
-            fs_stamp_va: 0xffff_fc20_0036_0300,
-            fs_aux_stamp_va: 0xffff_fc20_0036_0308,
-            ordinal: 0,
-            ta_kick_ts: 0x100,
-            fs_kick_ts: 0x100,
-            pass_seq: 0,
-            stamp_val: 0x100,
-            sgx_2104: 0,
-            sgx_210c: 0,
-            num_clusters: 1,
-            fragment_busy: false,
-            ta_notify: true,
-            work_state_word: 0x40,
-            ta_ids: 0x5_0000_0007,
-            fs_ids: 0x5_0000_0006,
-            stages: resources::RENDER_DEFAULT_STAGES,
-            g17d: false,
-            mesh_class: resources::MESH_CLASS_NONE,
-            mesh_storage: 0,
-            ray: [rt::StageRay::default(); 2],
-        };
+        let base = render_args(&pkt);
         let (ta0, fs0) = cmd::encode_sksm_render_g17p(&mut ta, &mut fs, &base);
-        let ta_plain = regs(&ta, 0x60, 0x768);
-        let fs_plain = regs(&fs, 0xa0, 0x7a8);
+        let ta_plain = descriptor_regs(&ta, 0x60, usize::from(rd16(&ta, 0x768)));
+        let fs_plain = descriptor_regs(&fs, 0xa0, usize::from(rd16(&fs, 0x7a8)));
         assert_eq!((ta_plain.len(), fs_plain.len()), (73, 89));
         assert_eq!((ta0[0], fs0[0]), (Some((0x060, 71)), Some((0x0a0, 86))));
         let both = cmd::SksmRenderArgs {
@@ -14493,20 +14205,20 @@ mod tests {
             ..base
         };
         let (ta1, fs1) = cmd::encode_sksm_render_g17p(&mut ta, &mut fs, &both);
-        let ta_rq = regs(&ta, 0x60, 0x768);
-        let fs_rq = regs(&fs, 0xa0, 0x7a8);
+        let ta_rq = descriptor_regs(&ta, 0x60, usize::from(rd16(&ta, 0x768)));
+        let fs_rq = descriptor_regs(&fs, 0xa0, usize::from(rd16(&fs, 0x7a8)));
         assert_eq!((ta_rq.len(), fs_rq.len()), (74, 90));
         assert_eq!((ta1[0], fs1[0]), (Some((0x060, 72)), Some((0x0a0, 87))));
         assert_eq!(
-            [u16_at(&ta, 0x38), u16_at(&ta, 0x3a), u16_at(&ta, 0x3c)],
+            [rd16(&ta, 0x38), rd16(&ta, 0x3a), rd16(&ta, 0x3c)],
             [72, 74, 74]
         );
         assert_eq!(
             [
-                u16_at(&fs, 0x80),
-                u16_at(&fs, 0x82),
-                u16_at(&fs, 0x84),
-                u16_at(&fs, 0x88)
+                rd16(&fs, 0x80),
+                rd16(&fs, 0x82),
+                rd16(&fs, 0x84),
+                rd16(&fs, 0x88)
             ],
             [87, 88, 88, 90]
         );
@@ -15079,7 +14791,7 @@ mod tests {
                 None,
                 scs,
             );
-            let hdr = u64::from_le_bytes([ke[0], ke[1], ke[2], ke[3], ke[4], ke[5], ke[6], ke[7]]);
+            let hdr = rd64(&ke, 0);
             assert_eq!(hdr >> 61 & 1, u64::from(scs));
         }
     }
@@ -15090,9 +14802,6 @@ mod tests {
         let prof = abi::select_profile(spec, core::ptr::null_mut());
         let opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
 
-        let rd64 = |buf: &[u8], off: usize| -> u64 {
-            u64::from_le_bytes(ok!((*ok!(buf.get(off..off + 8))).try_into()))
-        };
         let mk_buf = |v: &mut KVVec<u8>, va: u64| -> initdata::FwBuf {
             initdata::FwBuf {
                 cpu: v.as_mut_ptr(),
@@ -15797,5 +15506,474 @@ mod tests {
         assert_eq!(fw::kick_gate_sleep_step(false, true), fw::KickGateStep::Enter);
         assert_eq!(fw::kick_gate_sleep_step(true, false), fw::KickGateStep::Keep);
         assert_eq!(fw::kick_gate_sleep_step(true, true), fw::KickGateStep::Wait);
+    }
+
+    /* Expand each wire offset separately so KUnit reports the failing field. */
+    macro_rules! check_words {
+        ($read:ident, $buf:expr; $($offset:expr => $value:expr),+ $(,)?) => {
+            $(assert_eq!($read($buf, $offset), $value);)+
+        };
+    }
+
+    fn wire_buf(size: usize) -> KVVec<u8> {
+        ok!(KVVec::from_elem(0, size, GFP_KERNEL))
+    }
+
+    fn register_off(slot: usize) -> usize {
+        v::V26B123_REGISTER_MAP_OFF + slot * v::V26B123_REGISTER_MAP_ENTRY_SIZE
+    }
+
+    #[test]
+    fn test_v26b123_register_table_and_remap() {
+        let mut hw = wire_buf(v::V26B123_HWDATA_ALLOC_SIZE);
+        let windows = &v::T6040_REGISTER_WINDOWS;
+        let mut mapped_instances = 0usize;
+        let mut saw_slot41 = false;
+        let map = |va, phys, span, _| {
+            mapped_instances += 1;
+            saw_slot41 |= (phys, va, span) == (0x2_88e1_c000, 0xffff_fc21_8046_8000, 0x8000);
+            Ok(())
+        };
+        ok!(v::populate_v26b123_register_table(&mut hw, windows, 0, map));
+        /* Slots 3 and 20 each map four instances. */
+        assert_eq!(mapped_instances, 31);
+        assert!(saw_slot41);
+
+        /* Reserved slots, read-only slot 4, GPTBAT (32 -> 37) and the last window (43 -> 48). */
+        let reserved = [
+            2, 5, 6, 7, 8, 25, 26, 27, 32, 35, 43, 47, 52, 53, 54, 55, 58,
+        ];
+        for slot in reserved {
+            let off = register_off(slot);
+            assert_eq!(rd64(&hw, off), 0);
+            assert_eq!(rd32(&hw, off + 0x20), 2);
+        }
+        let gptbat = register_off(37);
+        let last = register_off(48);
+        check_words!(rd64, &hw;
+            register_off(4) => 0x5_0244_c000, gptbat => v::GPTBAT_PHYS,
+            gptbat + 8 => 0xffff_fc21_8041_0000, gptbat + 0x18 => 0xd6_0000,
+            last => 0x2_88e6_0000, last + 0x18 => 0xe6_0000,
+        );
+        check_words!(rd32, &hw;
+            register_off(4) + 0x20 => 0, gptbat + 0x10 => 0x2_0000,
+            gptbat + 0x14 => 0x2_0000, gptbat + 0x20 => 2, last + 0x10 => 0x58,
+        );
+
+        let ignore = |_, _, _, _| Ok(());
+        assert!(v::populate_v26b123_register_table(&mut hw, &windows[..24], 0, ignore).is_err());
+        assert_eq!(v::v26b123_register_slot(25), None);
+        assert_eq!(v::v26b123_register_slot(43), Some(48));
+    }
+
+    #[test]
+    fn test_v26b123_hwdata_and_power_config() {
+        let states_a = ok!(v::v26b123_parse_perf_map(&[
+            0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 15, 0, 0, 0, 0, 0,
+        ]));
+        let states_b = ok!(v::v26b123_parse_perf_map(&[
+            0, 1, 2, 3, 4, 6, 7, 9, 11, 13, 15, 0, 0, 0, 0, 0,
+        ]));
+        let mut leakage = [0u32; 56];
+        leakage[0] = 0x4120_0000;
+        leakage[1] = 0x4130_0000;
+        leakage[32] = 0x4080_0000;
+        leakage[33] = 0x40a0_0000;
+        leakage[52] = 0x4000_0000;
+        leakage[54] = 0x3f80_0000;
+        let cal = v::T6040Calibration {
+            states_a,
+            states_b,
+            relative_a: [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
+            relative_b: [0, 0, 7, 14, 21, 35, 50, 64, 78, 92, 100],
+            sram_min_mv: 810,
+            leakage,
+            max_power_mw: 70_000,
+            active_mcc_mask: None,
+            aon_table: None,
+            clusters: 2,
+            core_mask: 0xfffff,
+            base_pstate: 1,
+        };
+
+        let mut opps = ok!(KVVec::from_elem(v::V26b123Opp::default(), 16, GFP_KERNEL));
+        for (i, opp) in opps.iter_mut().enumerate() {
+            opp.cells = 2;
+            opp.freq_hz = i as u64 * 100_000_000;
+            if i != 0 {
+                opp.volt_uv[0] = 600_000 + i as u32 * 25_000;
+                opp.volt_uv[1] = 605_000 + i as u32 * 25_000;
+            }
+        }
+        assert!(cal.check_opps(&opps).is_ok());
+        assert!(cal.check_cores(&[0x3ff, 0x3ff]).is_ok());
+        assert!(cal.check_cores(&[0x3ff, 0x1ff]).is_err());
+
+        let mut aux_opps = ok!(KVVec::from_elem(v::V26b123Opp::default(), 4, GFP_KERNEL));
+        for (i, opp) in aux_opps.iter_mut().enumerate() {
+            opp.cells = 1;
+            opp.freq_hz = (i as u64 + 1) * 300_000_000;
+            opp.volt_uv[0] = 700_000 + i as u32 * 50_000;
+        }
+
+        let mut hw = wire_buf(v::V26B123_HWDATA_ALLOC_SIZE);
+        ok!(v::populate_v26b123_register_table(
+            &mut hw,
+            &v::T6040_REGISTER_WINDOWS,
+            0,
+            |_, _, _, _| Ok(()),
+        ));
+        let hw_args = v::V26b123HwDataArgs {
+            chip_id: 0x6040,
+            active_cores: 20,
+            opps: &opps,
+            cs_opps: Some(&aux_opps),
+            afr_opps: &aux_opps,
+            cal: &cal,
+            perf_a_replicate_lanes: false,
+            gptbat_va: 0xffff_fc21_8041_0000,
+            gptbat_size: v::GPTBAT_SIZE,
+            completion_low: [0x70_03f0_0000, 0x70_03f2_8000],
+            completion_high: [0xffff_fc20_0048_0000, 0xffff_fc20_0070_0000],
+            qos_va: 0xffff_fc20_0080_0000,
+            auxiliary_va: 0xffff_fc20_0090_0000,
+            relative_words: None,
+            legacy_hw_overlay: &[],
+            overrides: &v::T6040_HWDATA_OVERRIDES,
+        };
+        ok!(v::populate_v26b123_hwdata(&mut hw, &hw_args));
+
+        /* The register map survives the HWData writes. Check both relative ladders, the
+         * T6040 override, completion rings, QoS and policy tail. */
+        check_words!(rd64, &hw;
+            register_off(37) => v::GPTBAT_PHYS, 0x0fa0 => 0xffff_fc21_8041_0000,
+            0x2740 => 0x70_03f0_0000, 0x2788 => 0xffff_fc20_0070_0000,
+            0x27d8 => 0xffff_fc20_0080_0000, 0x27e0 => 0xffff_fc20_0090_0000,
+        );
+        check_words!(rd32, &hw;
+            0x0fa8 => v::GPTBAT_SIZE, 0x0fb0 => 0x6040, 0x1044 => 12, 0x10a4 => 20,
+            0x10d4 => 19, 0x10dc => 20, 0x19e4 => 0, 0x19e4 + 10 * 4 => 0x42c8_0000,
+            0x1a24 + 10 * 4 => 0x42c8_0000, 0x268c => 20, 0x271c => 150, 0x2734 => 1,
+            0x2844 => 0x10000, 0x2848 => 0x10000,
+        );
+
+        /* PowerConfig (0x6c48 bytes in 0x8000 alloc) */
+        let mut pwr = wire_buf(v::V26B123_POWER_CONFIG_ALLOC_SIZE);
+        let pwr_args = v::V26b123PowerConfigArgs {
+            config_va: 0xffff_fc20_0100_0000,
+            aon_va: 0xffff_fc20_c050_0000,
+            startup_word: 0xdead_beef,
+            max_power_mw: 70_000,
+            leakage: &leakage,
+            legacy_power_overlay: &[],
+        };
+        ok!(v::populate_v26b123_power_config(&mut pwr, &pwr_args));
+        check_words!(rd32, &pwr;
+            0x0004 => 200_000, 0x009c => 1, 0x00d0 => 0x3f82_8f5c,
+            0x09f0 => v::u32_to_f32_bits(70_000), 0x09fc => v::neg_1000_div_u32_f32_bits(70_000),
+            0x0a14 => 70_000, 0x0ac8 => 0, 0x0acc => 70_000, 0x0ae0 => 0x5dc00,
+            0x2a2c => v::u32_to_f32_bits(70_000), 0x6348 => u32::from_be_bytes(*b"g0TR"),
+            0x6a7c => 0xdead_beef, 0x6ac8 => 1, 0x6ad4 => 0x4120_0000,
+            0x6ad4 + 54 * 4 => 0x3f80_0000,
+        );
+        check_words!(rd64, &pwr; 0x3b98 => 0xffff_fc20_0100_0080, 0x6340 => 0xffff_fc20_c050_0000);
+    }
+
+    #[test]
+    fn test_v26b123_power_state_region_c_aon_main_root_initbm() {
+        /* PowerState with all 6 T6040 overrides */
+        let mut ps = wire_buf(v::V26B123_POWER_STATE_ALLOC_SIZE);
+        ok!(v::populate_v26b123_power_state(
+            &mut ps,
+            70_000,
+            &v::T6040_POWER_STATE_OVERRIDES,
+        ));
+        check_words!(rd32, &ps;
+            0x010 => 31, 0x014 => 0x3d25_bea1, 0x018 => 0x3f4f_2e49, 0x0d8 => 0x4214_0000,
+            0x0dc => 0x414e_eeee, 0x12c => 70_000, 0x130 => 0x3ecf_2e49, 0x134 => 0x3e3b_d7b3,
+            0x640 => 900,
+        );
+
+        /* RegionC with +4 shift after +0x38 */
+        let mut rc = wire_buf(v::V26B123_REGION_C_SIZE);
+        ok!(v::populate_v26b123_region_c(&mut rc, &v::T6040_REGION_C, 70_000));
+        check_words!(rd32, &rc;
+            0x0024 => 0xbb8, 0x0030 => 1, 0x0038 => 1, 0x0040 => 0x78, 0x0088 => 70_000,
+            0x07c8 => 1500, 0x09dc => 50, 0x09e4 => 1, 0x09e8 => 0x0102_0200,
+            0x0e0c => 250, 0x0e21 => 1, 0x0e3d => 3, 0x0e41 => 1,
+        );
+        assert_eq!(*ok!(rc.get(0x006e)), 1);
+
+        /* AON table */
+        let mut aon = [0u8; v::V26B123_AON_TABLE_SIZE];
+        ok!(v::populate_v26b123_aon_table(&mut aon, &v::T6040_AON_SENSORS));
+        check_words!(rd32, &aon;
+            0 => u32::from_be_bytes(*b"g0TR"), 4 => 0x006b_0001, 8 => 0x0000_1401,
+            24 => u32::from_be_bytes(*b"r0TR"), 28 => 0x00c1_0001, 36 => 0,
+        );
+
+        /* MainConfig */
+        let mut mc = wire_buf(v::MAIN_CONFIG_SIZE);
+        let bva = 0xffff_fc20_0050_0000u64;
+        let pva = 0xffff_fc20_0100_0000u64;
+        let mc_args = v::V26b123MainConfigArgs {
+            hw_data_va: 0xffff_fc20_0091_0000,
+            main_config_va: bva + v::MAIN_CONFIG_OFF as u64,
+            state_grid_va: pva,
+            status_a_va: pva + v::STATUS_A_OFF as u64,
+            work_rings_va: bva + v::WORK_RINGS_OFF as u64,
+            view_va: [1, 2, 3, 4, 5],
+            firmware_area_va: [0xffff_fc20_0041_0000; 2],
+            zero_page_va: 0xffff_fc20_0054_0000,
+            pb_descriptors_low_va: 0x70_0183_8000,
+            pb_descriptors_va: 0xffff_fc20_0060_0000,
+            page_pool_descriptors_low_va: 0x70_0184_0000,
+            page_pool_descriptors_va: 0xffff_fc20_0060_4000,
+            power_config_va: 0xffff_fc20_0092_0000,
+        };
+        ok!(v::populate_v26b123_main_config(&mut mc, &mc_args));
+        check_words!(rd64, &mc;
+            0x000 => 0xffff_fc20_0091_0000, 0x1a0 + 0x18 => bva + v::DEVCTL_RING_OFF as u64,
+            0x471 => 0, 0x481 => 0xffff_fc20_0092_0000,
+        );
+        check_words!(rd32, &mc; 0x300 => 4, 0x32c => 0, 0x344 => 0, 0x3e0 => 0xff);
+
+        /* MergedRoot */
+        let mut root = [0u8; v::V26B123_MERGED_ROOT_SIZE];
+        let root_args = v::V26b123MergedRootArgs {
+            region_a_va: 0xffff_fc20_0010_0000,
+            main_config_va: bva + v::MAIN_CONFIG_OFF as u64,
+            region_c_va: 0xffff_fc20_0020_0000,
+            status_a_va: pva + v::STATUS_A_OFF as u64,
+            status_b_va: pva + v::STATUS_B_OFF as u64,
+            power_state_va: 0xffff_fc20_0017_0000,
+            config_va: pva + v::CONFIG_OFF as u64,
+            uat_ias: 42,
+            uat_oas: 42,
+        };
+        ok!(v::populate_v26b123_merged_root(&mut root, &root_args));
+        check_words!(rd64, &root;
+            0x00 => v::ROOT_VER_V26B123_HAL200, 0xa8 => pva + v::STATUS_A_OFF as u64,
+            0xb0 => pva + v::STATUS_B_OFF as u64, 0xb8 => 0xffff_fc20_0017_0000,
+            0xc0 => pva + v::CONFIG_OFF as u64,
+        );
+        check_words!(rd32, &root; 0x28 => 0, 0x2c => 1);
+
+        /* InitBufferManager (tag = 5, 0x18 bytes) */
+        let mut bm = [0u8; v::SKSM_INIT_BUFFER_MANAGER_SIZE];
+        ok!(v::encode_sksm_init_buffer_manager(
+            &mut bm,
+            7,
+            3,
+            0xffff_fc20_0123_4000,
+            0x400
+        ));
+        check_words!(rd32, &bm; 0x00 => 5, 0x04 => 7, 0x08 => 3, 0x14 => 0x400);
+        assert_eq!(rd64(&bm, 0x0c), 0xffff_fc20_0123_4000);
+    }
+
+    #[test]
+    fn test_t6040_v26b123_protocol_and_layout() {
+        /* ChipSpec & ABI profile */
+        let spec = ok!(chip::lookup_by_id(0x6040));
+        assert!(spec.is_sksm_v26b123());
+        assert!(spec.has_sksm_gtp_slices());
+        assert!(!spec.is_m5_family());
+        assert!(!spec.is_classic());
+        assert!(spec.has_flag(chip::CHIP_F_CLEAN_TABLES));
+        assert!(spec.has_flag(chip::CHIP_F_PAGE_TLBI));
+        assert!(spec.has_flag(chip::CHIP_F_NATIVE_GPU_PERMS));
+        assert_eq!(spec.max_tile_buffer_bytes, 32768);
+        assert_eq!(spec.max_mesh_workgroups, 256);
+        let prof = abi::select_profile(spec, core::ptr::null_mut());
+        assert_eq!(
+            abi::root_version_word(spec, prof),
+            abi::ROOT_VER_SKSM_26B123
+        );
+
+        /* Native GPU PTE translation: AP_GPU (2<<6) -> AP_FW_GPU (0<<6), PXN=read, UXN=write. */
+        let rw = uat::to_native_gpu_pte(uat::PTE_GPU_SHARED_RW);
+        let ro = uat::to_native_gpu_pte(uat::PTE_GPU_SHARED_RO);
+        assert_eq!(rw & (3u64 << 6), 0);
+        assert_eq!(ro & (3u64 << 6), 0);
+        assert_ne!(rw & (1u64 << 53), 0);
+        assert_ne!(rw & (1u64 << 54), 0);
+        assert_ne!(ro & (1u64 << 53), 0);
+        assert_eq!(ro & (1u64 << 54), 0);
+        assert_eq!(
+            uat::to_native_gpu_pte(uat::PTE_FW_SHARED_RW),
+            uat::PTE_FW_SHARED_RW
+        );
+
+        /* V25G83/26B123 PointerBlock layout (producer @ +0x50, no recovery slot) */
+        assert_eq!(cmd::sksm_pointer_prod_off(true), 0x50);
+        assert_eq!(cmd::sksm_pointer_prod_off(false), 0x40);
+        let mut pb = [0xffu8; 0x80];
+        cmd::encode_sksm_pointer_block_v25g83(&mut pb);
+        check_words!(rd32, &pb; 0x40 => 0, 0x50 => 0, 0x60 => cmd::SKSM_ITEM_RING_ENTRIES);
+
+        /* Compute & Render layouts for 2-cluster T6040 (GTP enabled, zero VA overlap) */
+        assert_ne!((uat::PTE_GPU_FW_SHARED_RW | uat::PTE_NG) & uat::PTE_NG, 0);
+        let clay = queue::SksmComputeLayout::new_for(false, true, 32);
+        let (op_va, op_sz) = clay.range(queue::CompObj::Operand);
+        let (cpool_va, _) = clay.range(queue::CompObj::Pool);
+        assert_eq!(op_sz, 0x44000);
+        assert!(op_va + op_sz <= cpool_va);
+
+        let rlay = queue::SksmRenderLayout::new_for(cmd::PbLayout::new(false, 24 << 30), true, 0);
+        let (trec_va, trec_sz) = rlay.range(queue::RendObj::TargetRec);
+        let (tpc_va, tpc_sz) = rlay.range(queue::RendObj::Tpc);
+        let (tvb_va, tvb_sz) = rlay.range(queue::RendObj::Tvb);
+        assert_eq!(tpc_sz, 0x00a4_0000);
+        assert!(trec_va + trec_sz <= tpc_va);
+        assert!(tpc_va + tpc_sz <= tvb_va);
+        assert!(
+            tvb_va + tvb_sz
+                <= queue::SKSM_RENDER_COMPACT_BASE + queue::sksm_render_compact_slice(false)
+        );
+
+        /* V25F84 compute descriptor & kick entry encoding */
+        let mut cdesc = ok!(KVec::from_elem(0u8, 0x1000, GFP_KERNEL));
+        let cargs = cmd::SksmComputeArgs {
+            preempt_gva: 0x70_0418_0000,
+            operand_gva: 0x70_041a_0000,
+            usage_gva: 0x70_0419_0000,
+            usage_fw_va: 0xffff_fc20_2100_0000,
+            cdm_base_va: 0x10_1000_0000,
+            cdm_end_va: 0x10_1000_1000,
+            sampler_heap_va: 0x10_1000_2000,
+            sampler_count: 1,
+            usc_exec_base: 0x10_0000_0000,
+            work_state_va: 0xffff_fc20_2200_4000,
+            work_state_word: 1,
+            free_list_slot: 33,
+            free_list_control_va: 0xffff_fc20_2400_0000,
+            stamp_va: 0xffff_fc20_1000_0300,
+            aux_stamp_va: 0xffff_fc20_1000_0308,
+            status_va: [0xffff_fc20_2000_0000, 0xffff_fc20_2000_4000],
+            ts_start_va: 0xffff_fc20_2300_1000,
+            ts_end_va: 0xffff_fc20_2300_1008,
+            context_id: 5,
+            ..compute_args()
+        };
+        cmd::encode_sksm_compute_v25f84(&mut cdesc, &cargs);
+        check_words!(rd16, &cdesc; 0x018 => 34, 0x01a => 35, 0x01c => 35, 0x01e => 36);
+        check_words!(rd32, &cdesc;
+            0x748 => ((36 * 12) << 16) | 36, 0x0fba => 0x6c00_0001, 0x0fbe => 6,
+        );
+        assert_eq!(cdesc[0x0fc5], 0x5f);
+        assert_eq!(cdesc[0x0fc6], 4);
+
+        let mut ke = [0u8; 0x200];
+        cmd::encode_sksm_kick_entry_v25f84(
+            &mut ke,
+            32,
+            2,
+            1,
+            0,
+            &[],
+            0xffff_fc20_3000_0000,
+            0x70_0404_0000,
+            0xffff_fc20_3100_0000,
+            0,
+            5,
+            false,
+        );
+        assert_eq!(rd64(&ke, 0x150) >> 43, 34);
+
+        /* V25G83 render descriptor encoding (83 TA regs + 91 FS regs) */
+        let mut ta_desc = ok!(KVec::from_elem(0u8, 0x1000, GFP_KERNEL));
+        let mut fs_desc = ok!(KVec::from_elem(0u8, 0x3000, GFP_KERNEL));
+        let rpkt = uapi::drm_aurora_pkt_render {
+            width_px: 1920,
+            height_px: 1080,
+            layers: 1,
+            samples: 1,
+            utile_width_px: 32,
+            utile_height_px: 32,
+            sample_size_bytes: 16,
+            ..Default::default()
+        };
+        let tpc_geom = target::TpcGeometry::default_for(true);
+        let gtp_va = tpc_geom.gtp_va(0x10_02c0_0000, true);
+        let rargs = cmd::SksmRenderArgs {
+            usc_exec_base: 0x10_0000_0000,
+            context_id: 5,
+            ta_desc_low_va: 0x70_6008_0000,
+            fs_desc_low_va: 0x70_6008_4000,
+            ta_stamp_va: 0xffff_fc20_4000_0300,
+            ta_aux_stamp_va: 0xffff_fc20_4000_0308,
+            fs_stamp_va: 0xffff_fc20_4001_0300,
+            fs_aux_stamp_va: 0xffff_fc20_4001_0308,
+            ta_kick_ts: 1,
+            fs_kick_ts: 1,
+            pass_seq: 1,
+            pb_va: 0xffff_fc20_4100_0000,
+            scene_va: 0xffff_fc20_4103_8000,
+            scene_end_va: 0xffff_fc20_4103_9c00,
+            pm_scratch: 0x10_0204_0000,
+            pm_metric: 0x10_0202_0000,
+            fl_ctrl_va: 0xffff_fc20_4200_0000,
+            kick_record_va: 0xffff_fc20_4300_4000,
+            tilemap_va: 0x10_0280_0000,
+            heapmeta_va: 0x10_0280_0400,
+            layermeta_va: 0x10_0280_0200,
+            tpc_va: 0x10_02c0_0000,
+            tpc_size: 0x20000,
+            gtp_va,
+            ta_usage_fw_va: 0xffff_fc20_4400_4000,
+            fs_status_fw_va: 0xffff_fc20_4400_8000,
+            fs_usage_fw_va: 0xffff_fc20_4400_8000,
+            timestamp_va: 0xffff_fc20_4500_1000,
+            sgx_2104: 0x100,
+            sgx_210c: 0x200,
+            num_clusters: 2,
+            fragment_busy: true,
+            ta_notify: false,
+            work_state_word: 1,
+            ta_ids: 1,
+            fs_ids: 2,
+            ..render_args(&rpkt)
+        };
+        let (ta_rce, fs_rce) = cmd::encode_sksm_render_v25g83(&mut ta_desc, &mut fs_desc, &rargs);
+        assert_eq!(ta_rce[0], Some((0x060, 81)));
+        assert_eq!(fs_rce[0], Some((0x0a0, 87)));
+        assert_eq!(rd32(&ta_desc, 0x060 + 0x708), ((83 * 12) << 16) | 83);
+        assert_eq!(rd32(&fs_desc, 0x0a0 + 0x708), ((91 * 12) << 16) | 91);
+        assert_eq!(rd32(&ta_desc, 0x0892), 0);
+        assert_eq!(ta_desc[0x0932], 79);
+        assert_eq!(fs_desc[0x21cc], 84);
+    }
+
+    #[test]
+    fn test_review10_hardening_helpers() {
+        use core::sync::atomic::AtomicU32;
+
+        /* Non-zero ID allocator skips 0 on wrap-around. */
+        let ctr = AtomicU32::new(u32::MAX);
+        assert_eq!(file::alloc_nonzero_id(&ctr), u32::MAX);
+        assert_eq!(file::alloc_nonzero_id(&ctr), 1);
+        assert_eq!(file::alloc_nonzero_id(&ctr), 2);
+
+        /* RTKit shmem alignment rejects zero, overflow, and oversized firmware requests. */
+        assert_eq!(fw::rtkit_shmem_aligned_size(0), None);
+        assert_eq!(fw::rtkit_shmem_aligned_size(1), Some(chip::PAGE_SIZE));
+        assert_eq!(
+            fw::rtkit_shmem_aligned_size(chip::PAGE_SIZE),
+            Some(chip::PAGE_SIZE)
+        );
+        assert_eq!(fw::rtkit_shmem_aligned_size(usize::MAX), None);
+        assert_eq!(fw::rtkit_shmem_aligned_size((64 << 20) + 1), None);
+        assert_eq!(fw::rtkit_shmem_aligned_size(64 << 20), Some(64 << 20));
+
+        /* VM object quota is bounded and kept for process fair-share admission. */
+        let spec = ok!(chip::lookup_by_id(0x8132));
+        let quota = ok!(file::FileQuota::new(spec));
+        assert!(file::QuotaKind::VmObject.kept());
+        assert!(quota.pool(file::QuotaKind::VmObject) > 0);
+        let claim = ok!(quota.claim(file::QuotaKind::VmObject));
+        assert_eq!(quota.held(file::QuotaKind::VmObject), 1);
+        drop(claim);
+        assert_eq!(quota.held(file::QuotaKind::VmObject), 0);
     }
 }

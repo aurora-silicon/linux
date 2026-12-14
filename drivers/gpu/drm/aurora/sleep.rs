@@ -382,6 +382,7 @@ impl StageAController {
     }
 
     /// Called from `.prepare`: enforce true deep sleep and strict zero-client quiescence.
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn begin_prepare(
         &mut self,
         via_firmware: bool,

@@ -175,12 +175,19 @@ matrix sent is the adaptation applied after the CRTC's matrix, and with the
 CRTC's matrix back to none the adaptation alone. Whether the firmware applies
 the matrix is a hardware question.
 
+The m4-no-swap-seq case runs the actual page-flip and no-swap event helpers.
+An M4 commit that sends no swap (a CRTC-only one) completes with the flip
+sequence as it stands, plus the whole refresh periods since the last flip,
+not 0, and without moving the flip clock: flips one refresh apart stay one
+step apart around it, and the next flip never counts below it.
+
 run-native-m4-kms.py defaults to dry run; --compile-only needs libdrm development
 headers and never opens DRM. Explicit --execute requires root, an exact fresh
 source/Image/boot identity, the common appledrm module, a stopped display
 manager and the independent unqualified-candidate rollback guard. It resolves
 the internal CRTC through the eDP encoder mask, performs 60 bounded flips, a
-CRTC-only atomic commit, then 20 blank/unblank cycles. The operator owns desktop stop
+CRTC-only atomic commit, then 20 blank/unblank cycles. Each flip must advance
+the event sequence, and the CRTC-only commit must not take it back. The operator owns desktop stop
 and restart plus kernel health monitoring; the runner never disarms rollback.
 This hardware runner is excluded from ordinary selftest execution.
 
