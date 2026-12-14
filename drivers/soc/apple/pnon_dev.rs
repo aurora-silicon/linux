@@ -130,8 +130,9 @@ struct State {
 }
 
 /// Whether `op` (already on [`pnon::USER_OPS`]) may be sent now. A request
-/// that changes the enclave's nonce state needs the owner context; the
-/// commit also needs an open transaction this file signed something in.
+/// that changes the enclave's nonce state needs the owner context; creating a
+/// main policy needs an open nonce transaction, and the commit also needs a
+/// policy signed in that transaction.
 fn gate(op: u32, req: &[u8], st: State) -> Result<()> {
     if st.stray {
         return Err(EBUSY);
@@ -142,6 +143,7 @@ fn gate(op: u32, req: &[u8], st: State) -> Result<()> {
         OP_BEGIN_LOCAL | OP_RESET_LOCAL | OP_COMMIT_LOCAL if !st.owner => Err(ENOKEY),
         _ if needs_owner(op) && !st.owner => Err(ENOKEY),
         OP_BEGIN_LOCAL if st.txn => Err(EBUSY),
+        OP_CREATE_MAIN if !st.txn => Err(EPERM),
         OP_COMMIT_LOCAL if !st.txn || !st.signed => Err(EPERM),
         _ => Ok(()),
     }
@@ -609,6 +611,7 @@ mod tests {
         let commit = request(OP_COMMIT_LOCAL, TXN_REQUEST_LEN);
         let read = request(0x0e, HEADER_LEN);
         let create = request(OP_CREATE_PAIRED, 0x100);
+        let create_main = request(OP_CREATE_MAIN, 0x100);
         let none = State::default();
         let owner = State {
             owner: true,
@@ -636,13 +639,14 @@ mod tests {
         assert_eq!(gate(OP_RESET_LOCAL, &reset, none), Err(ENOKEY));
         assert_eq!(gate(OP_COMMIT_LOCAL, &commit, none), Err(ENOKEY));
         assert_eq!(gate(OP_CREATE_PAIRED, &create, none), Err(ENOKEY));
-        assert_eq!(
-            gate(OP_CREATE_MAIN, &request(OP_CREATE_MAIN, 0x100), none),
-            Err(ENOKEY)
-        );
+        assert_eq!(gate(OP_CREATE_MAIN, &create_main, none), Err(ENOKEY));
         // With it: one transaction at a time.
         assert_eq!(gate(OP_BEGIN_LOCAL, &txn, owner), Ok(()));
         assert_eq!(gate(OP_BEGIN_LOCAL, &txn, open), Err(EBUSY));
+        // Main policy creation requires an open nonce transaction.
+        assert_eq!(gate(OP_CREATE_MAIN, &create_main, owner), Err(EPERM));
+        assert_eq!(gate(OP_CREATE_MAIN, &create_main, open), Ok(()));
+        assert_eq!(gate(OP_CREATE_MAIN, &create_main, signed), Ok(()));
         // The commit needs the transaction and a signed policy in it.
         assert_eq!(gate(OP_COMMIT_LOCAL, &commit, owner), Err(EPERM));
         assert_eq!(gate(OP_COMMIT_LOCAL, &commit, open), Err(EPERM));
