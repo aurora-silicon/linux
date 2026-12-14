@@ -8847,6 +8847,22 @@ static int atcphy_map_resources(struct platform_device *pdev, struct apple_atcph
 			return dev_err_probe(atcphy->dev, PTR_ERR(addr),
 					     "Unable to map pipehandler regs\n");
 		atcphy->regs.pipehandler = addr;
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "usb2phy");
+		if (res) {
+			addr = devm_ioremap_resource(&pdev->dev, res);
+			if (IS_ERR(addr))
+				return dev_err_probe(atcphy->dev, PTR_ERR(addr),
+						     "Unable to map usb2phy regs\n");
+			atcphy->regs.usb2phy = addr;
+		}
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "usb2evt");
+		if (res) {
+			addr = devm_ioremap_resource(&pdev->dev, res);
+			if (IS_ERR(addr))
+				return dev_err_probe(atcphy->dev, PTR_ERR(addr),
+						     "Unable to map usb2evt regs\n");
+			atcphy->regs.usb2evt = addr;
+		}
 		return 0;
 	}
 
@@ -10754,6 +10770,14 @@ static bool atcphy_t8152_resume_fw(struct apple_atcphy *atcphy)
 			PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
 		set32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN,
 		      PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+		if (atcphy->fixed_usb3) {
+			int ret = atcphy_configure(atcphy, APPLE_ATCPHY_MODE_USB3);
+
+			if (!ret && atcphy->host_active)
+				ret = atcphy_usb3_route(atcphy, true);
+			if (ret)
+				dev_warn(atcphy->dev, "fixed-USB3 resume failed: %d\n", ret);
+		}
 	}
 	return true;
 }
