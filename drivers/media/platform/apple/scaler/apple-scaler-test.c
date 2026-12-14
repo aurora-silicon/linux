@@ -2432,6 +2432,74 @@ static void asc_test_watchdog_enables_irq_before_finish(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, obs.irq_depth_at_complete, 0);
 }
 
+static int asc_test_stub_force_suspend_fail(struct device *dev)
+{
+	return -EBUSY;
+}
+
+static int asc_test_stub_force_suspend_ok(struct device *dev)
+{
+	return 0;
+}
+
+/*
+ * If pm_runtime_force_suspend() fails during system sleep, the PM core does
+ * not call asc_resume(). asc_suspend() must still cancel the watchdog and
+ * resume m2m_dev so future jobs are not permanently wedged behind QUEUE_PAUSED.
+ */
+static void asc_test_suspend_error_resumes_m2m(struct kunit *test)
+{
+	struct asc_test_m2m_priv *priv;
+	struct v4l2_m2m_dev *m2m;
+	struct apple_scaler *asc;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "asc-suspend-err");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m = v4l2_m2m_init(&asc_test_hold_m2m_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_action, m2m), 0);
+
+	priv = kunit_kzalloc(test, sizeof(*priv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, priv);
+	priv->dev = dev;
+	priv->m2m_dev = m2m;
+	mutex_init(&priv->lock);
+	priv->m2m_ctx = v4l2_m2m_ctx_init(m2m, priv, asc_test_queue_init);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, priv->m2m_ctx);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_ctx_action,
+							priv->m2m_ctx), 0);
+
+	v4l2_m2m_set_src_buffered(priv->m2m_ctx, true);
+	v4l2_m2m_set_dst_buffered(priv->m2m_ctx, true);
+	v4l2_m2m_get_src_vq(priv->m2m_ctx)->streaming = 1;
+	v4l2_m2m_get_dst_vq(priv->m2m_ctx)->streaming = 1;
+
+	asc = asc_kunit_alloc_dev(dev, m2m, false, NULL, 0);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
+
+	mod_delayed_work(system_percpu_wq, asc_kunit_watchdog(asc), msecs_to_jiffies(60000));
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(asc_kunit_watchdog(asc)));
+
+	kunit_activate_static_stub(test, asc_force_suspend, asc_test_stub_force_suspend_fail);
+	KUNIT_EXPECT_EQ(test, asc_suspend(dev), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(asc_kunit_watchdog(asc)));
+
+	priv->pending = 1;
+	v4l2_m2m_try_schedule(priv->m2m_ctx);
+	KUNIT_EXPECT_EQ(test, priv->run_count, 1U);
+
+	/* Successful suspend keeps m2m_dev paused until resume. */
+	kunit_activate_static_stub(test, asc_force_suspend, asc_test_stub_force_suspend_ok);
+	KUNIT_EXPECT_EQ(test, asc_suspend(dev), 0);
+	priv->pending = 1;
+	v4l2_m2m_try_schedule(priv->m2m_ctx);
+	KUNIT_EXPECT_EQ(test, priv->run_count, 1U);
+	v4l2_m2m_resume(m2m);
+	KUNIT_EXPECT_EQ(test, priv->run_count, 2U);
+}
+
 static void asc_test_msr23_dummy_work(struct work_struct *work)
 {
 	msleep(20);
@@ -2992,6 +3060,7 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_irq_syncs_watchdog_before_finish),
 	KUNIT_CASE(asc_test_watchdog_enables_irq_before_finish),
 	KUNIT_CASE(asc_test_unbind_drains_job_and_defers_free),
+	KUNIT_CASE(asc_test_suspend_error_resumes_m2m),
 	KUNIT_CASE_PARAM(asc_test_prepare_output_ok, asc_prep_gen_params),
 	KUNIT_CASE_PARAM(asc_test_prepare_output_rejects, asc_prep_gen_params),
 	KUNIT_CASE_PARAM(asc_test_prepare_capture, asc_prep_gen_params),
