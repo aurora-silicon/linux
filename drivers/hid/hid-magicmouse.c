@@ -4241,8 +4241,8 @@ static void test_mtp_contact_properties(struct kunit *test)
 
 static void check_mtp_light_palm_landing(struct kunit *test, bool legacy)
 {
-	/* An older DTB must not override the common landing rule. */
-	__be32 limit = cpu_to_be32(2475);
+	/* An older DTB must not override the common two-report rule. */
+	__be32 limit = cpu_to_be32(1200);
 	struct property states = { .name = "apple,touch-states" };
 	struct property floor = {
 		.name = "apple,palm-class-tool-major", .length = sizeof(limit),
@@ -4291,6 +4291,15 @@ static void check_mtp_light_palm_landing(struct kunit *test, bool legacy)
 	KUNIT_ASSERT_EQ(test, magicmouse_raw_event_mtp(st->hdev, NULL, (u8 *)&frame,
 						      sizeof(frame)), 1);
 	slots = st->input->mt->slots;
+	KUNIT_ASSERT_TRUE(test, input_mt_is_active(&slots[0]));
+	KUNIT_EXPECT_EQ(test, input_mt_get_value(&slots[0], ABS_MT_TOOL_TYPE), MT_TOOL_FINGER);
+	KUNIT_EXPECT_TRUE(test, test_bit(1, msc->mtp_palm_classed));
+
+	for (i = 0; i < ARRAY_SIZE(frame.fingers); i++)
+		frame.fingers[i].unknown1 = cpu_to_le16((MAGICMOUSE_MTP_STATE_TOUCHING << 8) |
+						       (i + 1));
+	KUNIT_ASSERT_EQ(test, magicmouse_raw_event_mtp(st->hdev, NULL, (u8 *)&frame,
+						      sizeof(frame)), 1);
 	for (i = 0; i < ARRAY_SIZE(frame.fingers); i++) {
 		KUNIT_ASSERT_TRUE(test, input_mt_is_active(&slots[i]));
 		KUNIT_EXPECT_EQ(test, input_mt_get_value(&slots[i], ABS_MT_TOOL_TYPE),

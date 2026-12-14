@@ -131,6 +131,7 @@ static_assert(sizeof(struct tp_header) == 38);
 struct mtp_palm_config {
 	u16 wide_hand;
 	u16 min_tool;
+	bool metric;
 };
 
 /*
@@ -143,6 +144,7 @@ static inline struct mtp_palm_config magicmouse_mtp_limits(u16 tool_res)
 	unsigned int width = tool_res ? 12U * tool_res : 1200;
 
 	return (struct mtp_palm_config) {
+		.metric = tool_res != 0,
 		.wide_hand = min_t(unsigned int, width, S16_MAX),
 		.min_tool = min_t(unsigned int, DIV_ROUND_UP(width * 85, 100),
 				  S16_MAX + 1),
@@ -334,6 +336,8 @@ static inline enum mtp_palm_signal
 magicmouse_mtp_palm_signal(const struct mtp_palm_config *cfg, u8 class,
 			   int tool, int minor, int touch, bool landing)
 {
+	bool broad = touch >= 680;
+
 	if (!magicmouse_mtp_hand_class(class))
 		return MTP_PALM_CLEAR;
 
@@ -341,11 +345,13 @@ magicmouse_mtp_palm_signal(const struct mtp_palm_config *cfg, u8 class,
 	 * A light hand can brush the glass for one report. Confirm it
 	 * immediately only at landing and only with a full tool ellipse
 	 * as large as a circle of diameter min_tool. Signed 16-bit axes
-	 * keep the product in range. A brief class change on a finger
-	 * already pointing must never take the rest of its stroke.
+	 * keep the product in range. With unknown tool units a wide
+	 * finger can exceed both limits. Require an independently broad
+	 * touch or a second class report before latching that path.
 	 */
 	if (tool > cfg->wide_hand && minor <= tool && 2 * minor >= cfg->min_tool) {
-		if (landing && tool * minor >= cfg->min_tool * cfg->min_tool)
+		if (landing && (cfg->metric || broad) &&
+		    tool * minor >= cfg->min_tool * cfg->min_tool)
 			return MTP_PALM_CONFIRMED;
 
 		/* Two wide reports can identify a hand even on approach. */
@@ -353,7 +359,7 @@ magicmouse_mtp_palm_signal(const struct mtp_palm_config *cfg, u8 class,
 	}
 
 	/* Missing or thin tool ellipse: require a broad touch as well. */
-	if (tool >= cfg->min_tool && touch >= 680)
+	if (tool >= cfg->min_tool && broad)
 		return MTP_PALM_CANDIDATE;
 
 	return MTP_PALM_CLEAR;

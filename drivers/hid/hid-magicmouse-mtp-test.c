@@ -230,9 +230,20 @@ static void test_palm_class_flicker(struct kunit *test)
 	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(palms, classed, 1));
 
-	/* An idle path can be reused by a genuine first-frame palm. */
+	/* The same class flicker at landing cannot take a light finger either. */
 	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, NULL, 0);
 	f.unknown2 = cpu_to_le16(7);
+	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)&f, 1);
+	KUNIT_EXPECT_FALSE(test, test_bit(1, palms));
+	KUNIT_EXPECT_TRUE(test, test_bit(1, classed));
+	f.unknown2 = cpu_to_le16(2);
+	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)&f, 1);
+	KUNIT_EXPECT_FALSE(test, magicmouse_mtp_excludes_click(palms, classed, 1));
+
+	/* After lift, an independently broad contact can confirm at once. */
+	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, NULL, 0);
+	f.unknown2 = cpu_to_le16(7);
+	f.touch_major = cpu_to_le16(680);
 	magicmouse_mtp_update_palms(&cfg, palms, classed, landed, (const u8 *)&f, 1);
 	KUNIT_EXPECT_TRUE(test, test_bit(1, palms));
 }
@@ -321,7 +332,7 @@ static void test_contact_class_capabilities(struct kunit *test)
 	struct tp_finger f[2];
 
 	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&cfg, 13, 1527, 760, 201, true),
-			MTP_PALM_CONFIRMED);
+			MTP_PALM_CANDIDATE);
 	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&cfg, 9, 1527, 760, 900, true),
 			MTP_PALM_CLEAR);
 	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&cfg, 7, 1020, 0, 680, true),
@@ -342,7 +353,7 @@ static void test_contact_class_capabilities(struct kunit *test)
 
 static void test_mtp_hand_ellipse(struct kunit *test)
 {
-	const struct mtp_palm_config cfg = magicmouse_mtp_limits(0);
+	const struct mtp_palm_config cfg = magicmouse_mtp_limits(100);
 	const struct mtp_palm_config metric = magicmouse_mtp_limits(200);
 	const struct mtp_palm_config large = magicmouse_mtp_limits(S16_MAX);
 
@@ -379,7 +390,7 @@ static void test_mtp_hand_ellipse(struct kunit *test)
 
 static void test_mtp_ellipse_and_debounce(struct kunit *test)
 {
-	const struct mtp_palm_config cfg = magicmouse_mtp_limits(0);
+	const struct mtp_palm_config cfg = magicmouse_mtp_limits(100);
 	DECLARE_BITMAP(landed, U8_MAX + 1) = {};
 	DECLARE_BITMAP(palms, U8_MAX + 1) = {};
 	DECLARE_BITMAP(classed, U8_MAX + 1) = {};
