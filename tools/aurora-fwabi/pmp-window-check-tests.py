@@ -12,6 +12,9 @@ pmp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pmp)
 
 EDITS = {
+    'fixed-size': ('Some((0x3c000, 0x5c000))', 'Some((0x3c000, 0x5b000))'),
+    'fixed-source': ('Some((0x3c000, 0x5c000)),\n    sram_backup_data: false',
+                     'Some((0x3c000, 0x5c000)),\n    sram_backup_data: true'),
     'base-size': ('Some((0x3c000, 0x68000))', 'Some((0x3c000, 0x67000))'),
     'pro-start': ('Some((0x61000, 0x7d000))', 'Some((0x62000, 0x7d000))'),
     'pro-fixed': ('Some((0x61000, 0x7d000)),\n    sram_backup_data: true',
@@ -25,7 +28,7 @@ EDITS = {
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--mutation', choices=[*EDITS, 'static-dt', 'dt-order', 'update', 'missing'])
+    ap.add_argument('--mutation', choices=[*EDITS, 'static-dt', 'dt-order', 'update', 'fixed-move', 'missing'])
     arg = ap.parse_args().mutation
     src, trees = pmp.sources(pmp.ROOT)
     facts = json.loads(pmp.FACTS.read_text())
@@ -43,13 +46,16 @@ def main():
         trees['t8132.dtsi'] = trees['t8132.dtsi'].replace(old, '"apple,t6000-pmp-v2", "apple,t8132-pmp-v2"')
     elif arg == 'update':
         facts['builds']['26B131']['t8132'][1] = '0x67000'
+    elif arg == 'fixed-move':
+        for build in ('26B123', '26B131'):
+            facts['builds'][build]['t8140'][0] = '0x3d000'
     elif arg == 'missing':
         del facts['builds']['26B123']['t6041']
     errors, bound = pmp.check(src, trees, facts)
-    if arg == 'base-size' and bound != {'HW_CFG_T6041'}:
+    if arg == 'base-size' and bound != {'HW_CFG_T6041', 'HW_CFG_T8140'}:
         raise SystemExit('a size change must affect only the changed profile')
     assert not errors, '\n'.join(errors)
-    assert bound == {'HW_CFG_T6041', 'HW_CFG_T8132'}
+    assert bound == {'HW_CFG_T6041', 'HW_CFG_T8132', 'HW_CFG_T8140'}
     print(f'PASS: {len(bound)} PMP profiles checked against {len(pmp.BUILDS)} builds')
     return 0
 

@@ -6,6 +6,7 @@ The fallback stores the old offset and a size. Both M4 images move the
 data start on 27.2. The driver has to read the start from the running
 firmware when the loader supplies no range. A static DT range would take
 precedence on both releases and leave one of them with the wrong start.
+A fixed fallback is valid only when every checked image agrees on the range.
 """
 import json
 import re
@@ -17,7 +18,7 @@ DRIVER = 'drivers/soc/apple/pmp.rs'
 DTS = 'arch/arm64/boot/dts/apple'
 FACTS = Path(__file__).with_name('pmp-windows.json')
 # PMP compatible suffix -> DT file prefixes sharing that PMP
-BINDINGS = {'t8132': ('t8132',), 't6041': ('t6040', 't6041', 't604x')}
+BINDINGS = {'t8132': ('t8132',), 't6041': ('t6040', 't6041', 't604x'), 't8140': ('t8140',)}
 BUILDS = ('25G83', '26B123', '26B131')
 
 
@@ -69,12 +70,15 @@ def check(src, trees, facts):
         cfg = ''.join(configs[0].split())
         windows = [tuple(int(x, 0) for x in facts['builds'][build][soc]) for build in BUILDS]
         legacy, new, update = windows
+        moving = 'sram_backup_data:true,' in cfg
         if (any(len(pair) != 2 or any(x <= 0 or x % 4096 for x in pair) for pair in windows)
-                or new != update or legacy[0] + 4096 != new[0] or legacy[1] != new[1]):
+                or new != update or legacy[1] != new[1]
+                or new[0] != legacy[0] + (4096 if moving else 0)):
             errors.append(f'{name}: review the changed window layout')
             continue
-        if f'sram_backup:Some(({legacy[0]:#x},{legacy[1]:#x})),' not in cfg or 'sram_backup_data:true,' not in cfg:
-            errors.append(f'{name}: expected the legacy range and the firmware data offset')
+        if (f'sram_backup:Some(({legacy[0]:#x},{legacy[1]:#x})),' not in cfg
+                or not (moving or 'sram_backup_data:false,' in cfg)):
+            errors.append(f'{name}: expected the legacy range and an explicit offset source')
             continue
         files = {k: v for k, v in trees.items() if k.startswith(prefixes)}
         if not any(re.search(r'\bcompatible\s*=\s*' + re.escape(compatible), s) for s in files.values()):
@@ -82,7 +86,7 @@ def check(src, trees, facts):
             continue
         stale = [k for k, v in files.items() if re.search(r'\bapple,sram-keep\s*=', v)]
         if stale:
-            errors.append(f'{name}: a fixed DT range masks the firmware offset in {stale}')
+            errors.append(f'{name}: a fixed DT range masks the checked fallback in {stale}')
             continue
         bound.add(name)
     return errors, bound
