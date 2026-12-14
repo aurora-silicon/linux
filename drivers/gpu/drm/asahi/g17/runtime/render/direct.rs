@@ -37,6 +37,7 @@ pub(in crate::g17::runtime) struct Loan {
     fragment_compute:
         [crate::g17::fw::kick::KickDependency; crate::g17::pairs::COMPUTE_CHANNELS_MAX],
     fragment_compute_count: usize,
+    sibling: super::dependencies::SiblingRenderDependencies,
     /// `Registry::sibling_render_in_flight` when the pair was lent.
     sibling_in_flight: bool,
 }
@@ -273,15 +274,12 @@ impl crate::g17::Firmware {
         if self.recovery.pending() || self.recovery.generation() != generation {
             return Ok(None);
         }
-        // Check cross-pair dependencies before sampling host growth (which resets
-        // firmware page high-water): `Pair::own_dependencies` only sees `slot`, and
-        // `publication_barriers` skips same-owner renders covered by `wait_through[0]`,
-        // so any sibling pair with live prefix-covered work (resident or borrowed,
-        // under either `wait_through[0]` or `tiling_wait_through[0]`) must fall back
-        // to the device-mutex path.
-        if self.queues.has_other_pair_dependencies(slot, owner, packet)? {
-            return Ok(None);
-        }
+        // Snapshot cross-pair sibling prefix dependencies before sampling host
+        // growth (which resets firmware page high-water): `Pair::own_dependencies`
+        // only sees `slot`, and `publication_barriers` skips same-owner renders
+        // covered by `wait_through[0]`, so capture sibling render/tiling prefixes
+        // here under the brief device-mutex hold and merge them off-lock.
+        let sibling = self.queues.sibling_render_dependencies(slot, owner, packet)?;
         if self.queues.render.owner_parked_other_through(
             owner,
             usize::from(slot),
@@ -429,6 +427,7 @@ impl crate::g17::Firmware {
             compute_count,
             fragment_compute,
             fragment_compute_count,
+            sibling,
             sibling_in_flight: self.queues.sibling_render_in_flight(slot, owner),
         }))
     }
@@ -566,6 +565,7 @@ impl Backend {
             // Every M5 compute publisher takes `m5_outer`, so it is held only from the outer
             // room observation through the publication below.
             let mut dependencies = pair.own_dependencies(self.owner, packet)?;
+            loan.sibling.merge_into(&mut dependencies)?;
             dependencies.compute[..loan.compute_count]
                 .copy_from_slice(&loan.compute[..loan.compute_count]);
             dependencies.compute_count = loan.compute_count;
