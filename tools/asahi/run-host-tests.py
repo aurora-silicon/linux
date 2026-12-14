@@ -211,6 +211,15 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('keep-fb-null-intr',
                                    'keep-pmu-null-intr',
                                    'keep-therm-null-intr'), out()),
+    'nouveau-gp10x-pmu-nafll-tests.py': [(out(), PASS)]
+        + mutations('--mutate', ('drop-fw-version-gate',
+                                 'drop-vin-cal-check',
+                                 'drop-volt-bounds',
+                                 'drop-fll-gpc-master-req',
+                                 'drop-snap-ndiv-min',
+                                 'drop-snap-ndiv-max',
+                                 'drop-lut-verify',
+                                 'drop-halt-fail-closed'), out()),
     'nouveau-gp10x-nafll-vbios-tests.py': [(out(), PASS)]
         + mutations('--mutate', ('no-range-check',
                                  'reject-lower', 'relax-mixed', 'stale-fr', 'ignore-scale',
