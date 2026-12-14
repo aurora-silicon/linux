@@ -67,8 +67,6 @@ examples:
 
             multi-touch {
                 apple,touch-states;
-                apple,palm-classes;
-                apple,palm-class-tool-major = <1200>;
             };
         };
     };

@@ -13,7 +13,9 @@ description: |
   Contact record capabilities shared by the SPI and DockChannel transports.
   The trackpad reports the sensor geometry separately. The units of its
   tool ellipse need not match the position or the touching patch. Leave
-  unknown quantities unspecified.
+  unknown quantities unspecified. Older kernels selected palm policies
+  from the deprecated properties below. These properties are ignored by
+  the shared classifier.
 
 select: false
 
@@ -35,60 +37,38 @@ properties:
       whether the controller supplies a reliable hand class.
 
   apple,palm-debounce:
+    deprecated: true
     type: boolean
-    description:
-      The controller's palm classes (6 and above) flicker onto fingers
-      for single reports, so a contact counts as a palm once two
-      consecutive reports class it as one, whatever its tool area.
+    description: Require two consecutive hand classes.
 
   apple,palm-tool-area:
+    deprecated: true
     $ref: /schemas/types.yaml#/definitions/uint32-array
-    description:
-      Raw tool major axis limits for a trackpad whose hand classes are
-      6, 7, 8 and 12. The scale, when specified, is apple,tool-resolution.
-      Existing users of this property have 10 micrometres per unit.
-      A contact in a hand class whose axis passes the first value on two
-      consecutive reports is a palm, and so is a contact on the surface
-      whose axis passes the second value, whatever its class. The force
-      of a palm, or of a contact past either value in a hand class, does
-      not count towards the click the host derives from the contacts'
-      force. The first value is below the second, and neither is above
-      32767, the largest axis the record's signed 16-bit field holds.
+    description: Legacy raw tool major axis limits.
     items:
-      - description: Axis that marks a hand-class contact on two
-          consecutive reports.
+      - description: Hand class threshold for two consecutive reports.
         maximum: 32767
-      - description: Axis wider than any finger, marking a contact on
-          the surface at once.
+      - description: Surface contact threshold independent of class.
         maximum: 32767
 
   apple,palm-classes:
+    deprecated: true
     type: boolean
-    description:
-      The trackpad controller classes every contact it reports (thumb,
-      finger or palm). A contact it classes as a palm is a palm once its
-      tool area is larger than apple,palm-class-tool-major.
+    description: Use the controller class and a board-specific width floor.
 
   apple,palm-class-tool-major:
+    deprecated: true
     $ref: /schemas/types.yaml#/definitions/uint32
     minimum: 1
     maximum: 32767
-    description:
-      Tool area, in the units of the controller's reports, above which a
-      contact the controller classes as a palm is a palm. No smaller
-      than the largest tool area a finger reaches on this trackpad, so
-      that a finger the class flickers on while a hand lands is never
-      taken for a palm.
-      The driver reads it from this node; there is no default.
+    description: Legacy raw tool major axis limit for a hand class.
 
   apple,palm-tool-major:
+    deprecated: true
     $ref: /schemas/types.yaml#/definitions/uint32
     minimum: 1
     maximum: 32767
-    description:
-      Tool area, in the units of the controller's reports, above which a
-      contact is a palm whatever its class. Only for trackpads on which
-      no finger reaches this area.
+    description: Legacy raw tool major axis limit independent of class.
 
 dependentRequired:
   apple,palm-classes: [ "apple,palm-class-tool-major" ]
