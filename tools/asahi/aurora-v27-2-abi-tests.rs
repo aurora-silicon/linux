@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
-//! Host tests of the drm/aurora Tier 3 (G13/G14) firmware 27.2 ABI and render encoders.
+//! Host tests of the drm/aurora Tier 3 (G13/G14) firmware 27.2 ABI, render encoders,
+//! tiling calculator, and double-buffered command pool state machine.
 #![allow(dead_code)]
 
 #[path = "../../drivers/gpu/drm/aurora/v27_2_abi.rs"]
@@ -7,3 +8,9 @@ mod v27_2_abi;
 
 #[path = "../../drivers/gpu/drm/aurora/v27_2_render.rs"]
 mod v27_2_render;
+
+#[path = "../../drivers/gpu/drm/aurora/v27_2_tiling.rs"]
+mod v27_2_tiling;
+
+#[path = "../../drivers/gpu/drm/aurora/v27_2_pool.rs"]
+mod v27_2_pool;
