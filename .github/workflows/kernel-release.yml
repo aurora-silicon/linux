@@ -147,8 +147,9 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
     runs-on: >-
       ${{ github.repository == 'aurora-silicon/linux' &&
-          (github.event_name != 'pull_request' ||
-           github.event.pull_request.head.repo.full_name == github.repository) &&
+          github.event_name != 'pull_request' &&
+          (needs.plan.outputs.channel == 'edge' || needs.plan.outputs.channel == 'nightly' ||
+           needs.plan.outputs.channel == 'stable') &&
           'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 345
     concurrency:

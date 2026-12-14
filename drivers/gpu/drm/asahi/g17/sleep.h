@@ -21,6 +21,7 @@ struct asahi_g17_commit *asahi_g16_commit_prepare_ex(struct device *dev, struct 
 struct asahi_g17_commit *asahi_g16_stop_now(struct device *dev, struct apple_rtkit *rtk,
 					    u64 sram_offset, size_t save_len, size_t restore_len);
 int asahi_g16_sram_restore(void);
+void asahi_g16_fabric_capture(struct device *dev);
 bool asahi_g17_commit_finish(struct asahi_g17_commit *c, u32 *saved);
 bool asahi_g17_commit_required(void);
 bool asahi_g17_commit_stops_firmware(void);
