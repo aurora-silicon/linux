@@ -111,11 +111,15 @@ fn sksm_compute_watch(qid: u32, is_m5: bool, sched_va: u64) -> crate::fw::Progre
 
 /// As `sksm_compute_watch`, for a render pair, which stock kills only once its owner closed it
 /// (g17/runtime/compute_exit.rs:640-690).
-fn sksm_render_watch(fs_qid: u32) -> crate::fw::ProgressWatch {
+fn sksm_render_watch(graph: &SksmRenderGraph) -> crate::fw::ProgressWatch {
     crate::fw::ProgressWatch {
         timeout_ms: 0,
-        tiling_stamp_cpu: 0,
-        unit: fs_qid,
+        tiling_stamp_cpu: if graph.is_m5 {
+            graph.ta_support.cpu as usize + SKSM_SUPPORT_STAMP_OFF
+        } else {
+            0
+        },
+        unit: graph.fs_qid,
         sksm: Some(crate::fw::SksmWatch {
             render: true,
             kill_sched_va: 0,
@@ -5670,7 +5674,7 @@ impl SksmRenderGraph {
                 (sr.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
                 vm.asid(),
                 sr.ta_qid,
-                Some(sksm_render_watch(sr.fs_qid)),
+                Some(sksm_render_watch(&sr)),
             );
             return Ok(sr);
         }
@@ -6118,14 +6122,14 @@ impl SksmRenderGraph {
         }
         fw.sync_and_tlbi_fw();
 
-        /* Hard-IRQ retirement triggers on fs_qid completion stamp; track TA & FS PointerBlocks */
+        /* Register both completion cells on M5 for the lifetime of the pair. */
         fw.register_slot(
             fs_qid,
             render_stamp_slot.clone(),
             (g.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
             vm.asid(),
             ta_qid,
-            Some(sksm_render_watch(fs_qid)),
+            Some(sksm_render_watch(&g)),
         );
         g.register_queues();
         g.last_reset_gen = fw.reset_generation();

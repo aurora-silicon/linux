@@ -2402,6 +2402,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_m5_render_stamp() {
+        use fence::m5_render_stamp as done;
+
+        assert_eq!(done(0x200, 0x201, 1), 1);
+        assert_eq!(done(0x2ff, 0x200, 1), 1);
+        assert_eq!(done(0x100, 0x200, 1), 1);
+        assert_eq!(done(0x200, 0x300, 1), 2);
+        assert_eq!(done(0x300, 0x200, 1), 2);
+        assert_eq!(done(0, 0xffff_ff00, 0xff_fffe), 0xff_ffff);
+        assert_eq!(done(0, 0x100, 0xff_ffff), 0);
+        assert_eq!(done(0x100, 0x100, 0x100_0000), 1);
+        assert_eq!(done(0x8000_0200, 0x200, 1), 1);
+    }
+
     /// M5 render commands go through templates as stock's (g17/fw/m5/render_template.rs): a
     /// pass's first render is encoded in full, its next one admits the template once a patched
     /// copy matched a full encode, and a slot holding it then gets exactly stock's per-render

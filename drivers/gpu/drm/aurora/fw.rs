@@ -5174,9 +5174,7 @@ impl Firmware {
                 if ent.slot.in_flight() == 0 {
                     return false;
                 }
-                let stamp = ent.user_stamp_cpu as *mut u8;
-                // SAFETY: registered `user_stamp_cpu` is live while under `slots`.
-                let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
+                let hw_stamp = Self::completion_stamp(ent);
                 let delta = (hw_stamp as u32)
                     .wrapping_sub(ent.slot.retired_lockless() as u32)
                     & 0x00ff_ffff;
@@ -5196,9 +5194,7 @@ impl Firmware {
             if ent.slot.in_flight() == 0 {
                 continue;
             }
-            let stamp = ent.user_stamp_cpu as *mut u8;
-            // SAFETY: as above, under `slots`.
-            let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
+            let hw_stamp = Self::completion_stamp(ent);
             let delta = (hw_stamp as u32)
                 .wrapping_sub(ent.slot.retired_lockless() as u32)
                 & 0x00ff_ffff;
@@ -5211,8 +5207,7 @@ impl Firmware {
                 .retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
                     self.feed.note(asid, start, end, now_ns);
                 });
-            // SAFETY: as above.
-            let now = unsafe { Self::read_user_stamp(stamp) };
+            let now = Self::completion_stamp(ent);
             lagging |= ent.slot.needs_rescan(now, now_ns);
         }
         drop(slots);
@@ -6288,6 +6283,29 @@ impl Firmware {
         }
     }
 
+    /// Normal IRQ and rescan retirement. Fault and stopped-queue settlement
+    /// have their own evidence and continue to use the single stamp.
+    fn completion_stamp(ent: &SlotEntry) -> u64 {
+        let fs = ent.user_stamp_cpu as *mut u8;
+        // Only M5 render registrations watch a tiling cell on SKSM.
+        let ta = ent
+            .watch
+            .filter(|w| w.sksm.is_some())
+            .map_or(0, |w| w.tiling_stamp_cpu);
+        if ta == 0 {
+            // SAFETY: the slots lock pins the registered cell.
+            return unsafe { Self::read_user_stamp(fs) };
+        }
+        // SAFETY: both aligned WC cells live until unregister under the same lock.
+        let (fs, ta) = unsafe {
+            (
+                u32::from_le(core::ptr::read_volatile(fs.cast::<u32>())),
+                u32::from_le(core::ptr::read_volatile(ta as *const u32)),
+            )
+        };
+        crate::fence::m5_render_stamp(ta, fs, ent.slot.retired_lockless())
+    }
+
     /// The completion stamp in a pipe's `user_stamp` cell (24 bits, `stamp * 0x100` on the wire).
     ///
     /// # Safety
@@ -6422,10 +6440,7 @@ impl Firmware {
         }
         let slots = self.slots.lock();
         let lagging = slots[ev as usize].as_ref().is_some_and(|ent| {
-            let stamp = ent.user_stamp_cpu as *mut u8;
-            // SAFETY: a registered `user_stamp_cpu` is the pipe's or graph's live stamp cell; it
-            // outlives the registration.
-            let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
+            let hw_stamp = Self::completion_stamp(ent);
             let now_ns = crate::fence::now_ns();
             ent.slot.request_rescan(now_ns);
             let asid = ent.asid;
@@ -6436,8 +6451,7 @@ impl Firmware {
             if self.spec.is_classic() {
                 return false;
             }
-            // SAFETY: as above.
-            let now = unsafe { Self::read_user_stamp(stamp) };
+            let now = Self::completion_stamp(ent);
             ent.slot.needs_rescan(now, now_ns)
         });
         let drained =
@@ -6491,9 +6505,7 @@ impl Firmware {
         let mut lagging = false;
         let mut retired = 0;
         for ent in slots.iter().flatten() {
-            let stamp = ent.user_stamp_cpu as *mut u8;
-            // SAFETY: as in `retire_qid_hardirq`, under `slots`.
-            let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
+            let hw_stamp = Self::completion_stamp(ent);
             if !ent.slot.needs_rescan(hw_stamp, now_ns) {
                 continue;
             }
@@ -6503,8 +6515,7 @@ impl Firmware {
                 .retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
                     self.feed.note(asid, start, end, now_ns);
                 });
-            // SAFETY: as above.
-            let now = unsafe { Self::read_user_stamp(stamp) };
+            let now = Self::completion_stamp(ent);
             lagging |= ent.slot.needs_rescan(now, now_ns);
         }
         drop(slots);
