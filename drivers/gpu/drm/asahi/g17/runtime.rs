@@ -5941,7 +5941,7 @@ impl super::Shared {
         }
         self.forget_port();
         let firmware = self.state.lock().take();
-        if let Some(mut firmware) = firmware { firmware.finish_stopped_queues(); }
+        self.finish_detached(firmware);
     }
 
     /// Joins construction and complete host teardown, including RTKit drops.
@@ -5969,23 +5969,28 @@ impl super::Shared {
             }
             state.take()
         };
-        if let Some(mut firmware) = firmware {
-            if !firmware.init.has_engine_retirement_witness() {
-                // Engines may still write into the session's pages after the processors
-                // stop, and nothing here proves they have stopped: keep the session. Its
-                // callbacks run this module's code: the start pinned the module, so this
-                // only confirms the pin.
-                if super::retain_session().is_err() {
-                    dev_err!(self.dev.as_ref(), "GPU session kept without a module pin\n");
-                }
-                core::mem::forget(firmware);
-                return;
+        self.finish_detached(firmware);
+        // A fatal stop may already have detached and destroyed the RTKit clients.
+        self.power_off_after_stop();
+    }
+
+    /// Both stop paths hold the stop mutex through RTKit destruction.
+    fn finish_detached(&self, firmware: Option<KBox<super::Firmware>>) {
+        let Some(mut firmware) = firmware else { return };
+        if !firmware.init.has_engine_retirement_witness() {
+            // Engines may still write into the session's pages after the processors
+            // stop, and nothing here proves they have stopped: keep the session. Its
+            // callbacks run this module's code: the start pinned the module, so this
+            // only confirms the pin.
+            if super::retain_session().is_err() {
+                dev_err!(self.dev.as_ref(), "GPU session kept without a module pin\n");
             }
-            firmware.finish_stopped_queues();
-            // RTKit destruction still dereferences the mailbox provider.
-            drop(firmware);
-            self.power_off_after_stop();
+            // A later unbind must never restore memory under a retained engine.
+            self.boot_memory.lock().take();
+            core::mem::forget(firmware);
+            return;
         }
+        firmware.finish_stopped_queues();
     }
 }
 
