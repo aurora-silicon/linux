@@ -14338,6 +14338,35 @@ mod tests {
     }
 
     #[test]
+    fn test_classic_long_compute_gap_deadline_and_priority_yield() {
+        let now = 5_000_000_000u64;
+        /* A compute that retired 2 s ago must not reopen a fresh 50 ms gap at discovery time. */
+        let stale_ret = now - 2_000_000_000;
+        assert!(fw::classic_long_compute_gap_deadline(stale_ret, now) < now);
+        /* A recent retirement keeps the remaining portion of the 50 ms window open. */
+        let recent_ret = now - 10_000_000;
+        assert_eq!(
+            fw::classic_long_compute_gap_deadline(recent_ret, now),
+            recent_ret + fw::CLASSIC_LONG_COMPUTE_GAP_NS
+        );
+        /* Zero fallback uses discovery time when no retirement timestamp was recorded. */
+        assert_eq!(
+            fw::classic_long_compute_gap_deadline(0, now),
+            now + fw::CLASSIC_LONG_COMPUTE_GAP_NS
+        );
+
+        /* High-priority long compute yielding for the gap must not outrank a lower-priority queue. */
+        let mut tr = fw::ClassicEngineTrack::new();
+        let high = fw::ClassicTurn { queue: 1, prio: 1 };
+        let low = fw::ClassicTurn { queue: 2, prio: 3 };
+        tr.note_waiter(low, 20, None, now);
+        tr.note_waiter(high, 10, None, now);
+        assert!(tr.outranked(20, low.prio));
+        tr.forget_waiter(high.queue);
+        assert!(!tr.outranked(20, low.prio));
+    }
+
+    #[test]
     fn test_classic_long_compute_render_separation() {
         use fence::note_compute_ewma_us;
         use fw::{

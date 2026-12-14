@@ -890,6 +890,13 @@ pub(crate) const fn classic_compute_is_long(ewma_us: u32, started_ns: u64, now: 
         || now.saturating_sub(started_ns) >= classic_long_compute_inflight_ns(ewma_us)
 }
 
+/// Deadline for the post-long-compute fairness gap: anchored at the recorded retirement timestamp
+/// when present so stale completions do not inject a fresh 50 ms window upon later discovery.
+pub(crate) const fn classic_long_compute_gap_deadline(retired_ns: u64, now_mono: u64) -> u64 {
+    let base = if retired_ns != 0 { retired_ns } else { now_mono };
+    base.saturating_add(CLASSIC_LONG_COMPUTE_GAP_NS)
+}
+
 /// The last unsignaled fence of `list` from `vm_id` itself goes to `to_wait`; signaled ones leave.
 fn same_vm_fences(list: &mut KVec<(u32, Fence)>, vm_id: u32, to_wait: &mut Option<Fence>) {
     let mut i = 0usize;
@@ -1016,10 +1023,11 @@ impl ClassicEngineTrack {
             if shim::fence_is_signaled(self.comp_timing[i].fence.raw()) {
                 let done = self.comp_timing.swap_remove(i);
                 if track_gap && classic_sends_long_compute(done.slot.compute_ewma_us()) {
-                    let ret_ns = done.slot.retired_at_ns().max(now_mono);
-                    self.long_compute_gap_ns = self
-                        .long_compute_gap_ns
-                        .max(ret_ns.saturating_add(CLASSIC_LONG_COMPUTE_GAP_NS));
+                    let deadline = classic_long_compute_gap_deadline(
+                        done.slot.retired_at_ns(),
+                        now_mono,
+                    );
+                    self.long_compute_gap_ns = self.long_compute_gap_ns.max(deadline);
                 }
             } else {
                 i += 1;
@@ -1134,7 +1142,7 @@ impl ClassicEngineTrack {
 
     /// `turn` of `vm_id` is kept out, waiting for `waits` if any. Best effort: without room it
     /// is not ordered.
-    fn note_waiter(&mut self, turn: ClassicTurn, vm_id: u32, waits: Option<Fence>, now: u64) {
+    pub(crate) fn note_waiter(&mut self, turn: ClassicTurn, vm_id: u32, waits: Option<Fence>, now: u64) {
         if let Some(w) = self.waiting.iter_mut().find(|w| w.queue == turn.queue) {
             w.prio = turn.prio;
             w.waits = waits;
@@ -1159,7 +1167,7 @@ impl ClassicEngineTrack {
     }
 
     /// Whether another VM's queue of a higher class waits for the slot (`classic_outranked`).
-    fn outranked(&self, vm_id: u32, prio: u8) -> bool {
+    pub(crate) fn outranked(&self, vm_id: u32, prio: u8) -> bool {
         classic_outranked(vm_id, prio, self.waiting.iter().map(|w| (w.vm_id, w.prio)))
     }
 
@@ -7926,7 +7934,9 @@ impl Firmware {
             && now_mono < tr.long_compute_gap_ns
             && tr.waiting.iter().any(|w| w.queue != turn.queue)
         {
-            tr.note_waiter(turn, vm_id, None, now);
+            /* Keep a gap-ineligible long compute out of priority arbitration so a lower-priority
+             * waiting queue is not outranked into a 50 ms idle livelock. */
+            tr.forget_waiter(turn.queue);
             return Ok(ClassicClaim::Blocked(None));
         }
         tr.active_rt
