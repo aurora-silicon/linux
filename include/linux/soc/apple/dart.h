@@ -219,6 +219,16 @@ static inline int apple_dart_host_resume(struct device *dev) { return -EOPNOTSUP
 static inline int apple_dart_host_restart(struct device *dev) { return -EOPNOTSUPP; }
 #endif
 
+#if IS_REACHABLE(CONFIG_APPLE_DART)
+/* Wait for TLB commands and per-port outstanding DMA to drain before cutting power. */
+int apple_dart_wait_drained(struct device *dev, unsigned int timeout_us);
+#else
+static inline int apple_dart_wait_drained(struct device *dev, unsigned int timeout_us)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+
 /*
  * The physical range behind a buffer a co-processor's firmware names, for a CPU mapping:
  * contiguous over every IOMMU page it touches, in DRAM outside System RAM. The flags
@@ -252,6 +262,8 @@ u32 apple_dart_enabled_streams(struct device *dev);
 int apple_dart_display_keep(struct device *dev, u32 streams, bool save);
 /* The display streams turned off read disabled and the DART has nothing in flight. */
 int apple_dart_display_streams_idle(struct device *dev, u32 streams);
+void apple_dart_display_unpowered(struct device *dev);
+int apple_dart_display_restore(struct device *dev);
 /* A GAPF slice released before its coprocessor's CPU domain comes up after a wake. */
 int apple_dart_gapf_ready(struct device *dev);
 /* A display DART whose domain goes off at runtime while others still map into it. */
@@ -291,6 +303,15 @@ static inline int apple_dart_display_streams_saved(struct device *dev, u32 strea
 }
 
 static inline u32 apple_dart_enabled_streams(struct device *dev)
+{
+	return 0;
+}
+
+static inline void apple_dart_display_unpowered(struct device *dev)
+{
+}
+
+static inline int apple_dart_display_restore(struct device *dev)
 {
 	return 0;
 }

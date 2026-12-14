@@ -911,8 +911,8 @@ fn write_power(_: &super::Firmware, f:&mut kernel::fmt::Formatter<'_>)->kernel::
         assert 'for &role in firmware.roles()' in stats_rs
         stats_rs = stats_rs.replace('for &role in firmware.roles()', 'for &role in &[]', 1)
     policy = '\n'.join(item(stats_rs, signature) for signature in
-                       ['pub(super) const fn max_age_ns', 'pub(super) const fn reports_pstate',
-                        'pub(super) fn qualify('])
+                       ['pub(super) const fn max_age_ns', 'pub(crate) const fn reports_pstate',
+                        'pub(crate) fn qualify('])
     # The rings take the family's statistics tags and control power rule from
     # InitData; build those production methods into the fixture's InitData.
     initdata = (DRIVER / 'g17/initdata.rs').read_text()

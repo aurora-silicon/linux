@@ -66,10 +66,13 @@ def fixture():
     # A stampless retirement defers its Retired before it keeps the group for its stamps.
     ordered(item(render, 'fn retire_front_command('), 'if stampless {\n            retirement::note_stampless(',
             'defer(Deferred::Retired(', 'front.stamps_owed = true;')
-    # The watchdog path retires and fails the pair in one hold; its batch finishes after it.
+    # The watchdog path reports, then retires and fails the pair in one hold; its batch finishes
+    # after it.
     ordered(item(settle, 'pub(in crate::g17) fn timeout_render('),
-            'firmware.fail_render_packet(packet, ETIMEDOUT, &mut deferred)', 'deferred.finish();')
-    ordered(item(settle, 'pub(super) fn fail_render_packet('), 'pair.expire_stamp_wait(packet, stamps, state)?;',
+            'firmware.report_render_timeout_first(packet)',
+            'firmware.fail_render_packet_reported(packet, ETIMEDOUT, reported, &mut deferred)', 'deferred.finish();')
+    ordered(item(settle, 'pub(super) fn fail_render_packet('), 'self.fail_render_packet_reported(packet, error, false, deferred)')
+    ordered(item(settle, 'fn fail_render_packet_reported('), 'pair.expire_stamp_wait(packet, stamps, state)?;',
             'pair.retire(None, generation, state, host,', 'pair.fail_after_observation(packet, error, host,')
     # A first signal gives the lease back without ending a quarantine (the `complete` mock).
     ordered(item(completion, 'fn complete_with_compute('),

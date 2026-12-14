@@ -36,6 +36,9 @@ def main():
     overlay = (ROOT / 'drivers/soc/apple/t6030-pmp.dtso').read_text()
     entries = []
     gpu_requests = []
+    # The engines' own requests (ANE0, ISP, AVE, AVD, the scaler, JPEG): soc-device records 5, 6, 0xa-0xd.
+    engine_regs = {0x5, 0x6, 0xa, 0xb, 0xc, 0xd}
+    engine_requests = []
     for node in re.findall(r'report@[0-9a-f]+\s*\{(.*?)\n\s*\};', overlay, re.S):
         reg = int(re.search(r'reg = <(0x[0-9a-f]+|[0-9]+)>', node)[1], 0)
         # The GPU's AGX request (reg 4) is made by the GPU driver through
@@ -47,24 +50,50 @@ def main():
             assert not any(p in node for p in ('apple,always-on;', 'apple,no-ack;',
                                                'apple,defer-startup-ack;', 'apple,irq-safe;'))
             continue
+        # The engines request their soc-device through genpd while their drivers run them, never through
+        # the PMP start: keep them out of the startup graph as well, and require that none can seed a
+        # request or hold the start. Only ANE0's record has the ACK flag.
+        if reg in engine_regs:
+            engine_requests.append(reg)
+            assert not any(p in node for p in ('apple,always-on;', 'apple,defer-startup-ack;', 'apple,irq-safe;'))
+            assert ('apple,no-ack;' in node) == (reg != 0x5)
+            continue
         entries.append((reg, 'apple,always-on;' in node, 'apple,no-ack;' in node, 'apple,defer-startup-ack;' in node,
                         'apple,irq-safe;' in node))
     assert len(entries) == 4
     assert len(gpu_requests) == 1
+    assert sorted(engine_requests) == sorted(engine_regs)
     entry_data = ',\n'.join('{%d, %d, %d, %d, %d}' % e for e in entries)
     names = ['static int apple_pmp_report_record(', 'static int apple_pmp_report_bit(', 'static int apple_pmp_start_check_layout(',
              'static int apple_pmp_start_describe(', 'static void apple_pmp_start_finish(',
              'static bool apple_pmp_start_stopping(', 'static void apple_pmp_start_work(',
              'static void apple_pmp_start_drain(', 'static int apple_pmp_start_init(',
              'static int apple_pmp_start_wait(', 'int apple_pmp_report_wait_ready(',
-             'static int apple_pmp_report_set_state(', 'static void apple_pmp_report_dvfs_write(',
+             'static int apple_pmp_report_set_state(',
              'static int apple_pmp_report_entry_set_state(',
              'static int apple_pmp_report_entry_power_on(', 'static int apple_pmp_report_entry_power_off(',
              'static void apple_pmp_report_entry_free(', 'static int apple_pmp_report_entry_probe(',
              'static int apple_pmp_report_probe(', 'static struct device_node *apple_pmp_report_t6030_entry(',
              'static int apple_pmp_report_wait_t6030_14(', 'int apple_pmp_report_wait_supplier_ready(']
+    if 'static void apple_pmp_report_replay_dvfs(' in source:
+        names[:0] = ['static void apple_pmp_report_write_dvfs(',
+                     'static void apple_pmp_report_replay_dvfs(',
+                     'static void apple_pmp_report_entry_dvfs(',
+                     'static int apple_pmp_report_parse_dvfs(']
+    else:
+        names.insert(0, 'static void apple_pmp_report_dvfs_write(')
+    # Skip the forward declaration of the seed check.
+    seed = re.search(r'static bool apple_pmp_start_holding_nonseed\([^;]*?\n\{', source)[0]
+    names.extend(['static bool apple_pmp_report_of(', seed,
+                  'void apple_pmp_report_sleep(', 'void apple_pmp_report_wake('])
+    entry_type = re.search(r'struct apple_pmp_report_entry \{.*?\n\};', source, re.S)[0]
     if 'static bool apple_pmp_report_running(' in source:
         names.insert(0, 'static bool apple_pmp_report_running(')
+    if 'static struct apple_pmp_report *\napple_pmp_report_find_rcu(' in source:
+        names.insert(0, 'static struct apple_pmp_report *\napple_pmp_report_find_rcu(')
+    if 'static int apple_pmp_report_wait_disp_14(' in source:
+        names.insert(names.index('static int apple_pmp_report_wait_t6030_14('),
+                     'static int apple_pmp_report_wait_disp_14(')
     # Deferred-request acknowledgement (T8112), where the source has it.
     if 'static int apple_pmp_report_defer_ready(' in source:
         names.insert(names.index('int apple_pmp_report_wait_ready('), 'static int apple_pmp_report_defer_ready(')
@@ -78,6 +107,13 @@ def main():
                         'static int apple_pmp_report_entry_suspend_noirq(',
                         'static int apple_pmp_report_entry_resume_noirq(']
     offsets = re.search(r'static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = \{.*?\n\};', source, re.S)[0]
+    start_stop = re.search(r'static void apple_pmp_start_stop\([^;]*?\n\{', source)
+    if start_stop:
+        names.insert(names.index('static void apple_pmp_start_drain('),
+                     start_stop[0])
+    if 'static void apple_pmp_put_node(' in source:
+        names.insert(names.index('static int apple_pmp_report_probe('),
+                     'static void apple_pmp_put_node(')
     handoff = ''
     handoff_fn = 'static bool apple_pmp_report_pmp_handed_over('
     if handoff_fn in source:
@@ -106,7 +142,10 @@ def main():
     dram_attrs = ('#pragma GCC diagnostic push\n'
                   '#pragma GCC diagnostic ignored "-Wunused-parameter"\n' +
                   dram_attrs + '#pragma GCC diagnostic pop\n')
-    code = (('#define HAVE_SLEEP_RELEASE 1\n' if sleep else '') + offsets + '\n' + validation +
+    code = (('#define HAVE_SLEEP_RELEASE 1\n' if sleep else '') +
+            ('#define HAVE_START_BEFORE_RELEASE 1\n' if start_stop else '') +
+            entry_type + '\n' +
+            offsets + '\n' + validation +
             '\n' + dram_attrs + '\n' + functions)
     # The actual overlay must still describe a halted supplier and disabled DMA/mailbox.
     assert overlay.count('status = \"disabled\";') >= 3
@@ -156,6 +195,13 @@ def main():
             ('irq-safe-without-property', 'of_property_read_bool(node, "apple,irq-safe")', 'true'),
             ('skip-supplier-wait', 'apple_pmp_report_wait_ready(entry, msecs_to_jiffies(timeout_ms))', '((void)timeout_ms, 0)'),
         ]
+        if 'static void apple_pmp_report_replay_dvfs(' in source:
+            controls += [
+                ('release-invalid', 'ent->dvfs_on : PMP_DVFS_VALID', 'ent->dvfs_on : 0'),
+                ('replay-empty', 'if (rep->dvfs_shadow[i])', 'if (true)'),
+                ('skip-wake-replay', 'apple_pmp_report_replay_dvfs(rep);\n\t\t\twant',
+                 '(void)0;\n\t\t\twant'),
+            ]
         if sleep:
             controls += [
                 ('sleep-releases-unacked', '!(readq(rep->base + rep->offsets->actual) & BIT_ULL(ent->id))', 'false'),

@@ -39,6 +39,7 @@ pub(crate) const CONTEXT_MAX: u8 = 0x3f;
 
 const KICK_TIMESTAMP_BITS: u32 = 40;
 const KICK_TIMESTAMP_MASK: u64 = (1 << KICK_TIMESTAMP_BITS) - 1;
+const KICK_TIMESTAMP_HALF: u64 = 1 << (KICK_TIMESTAMP_BITS - 1);
 const KICK_SLOT_MASK: u64 = KICK_SLOTS as u64 - 1;
 /// GPU addresses packed into kick entries are 32-byte aligned and 43 bits wide.
 const PACKED_VA_SHIFT: u32 = 5;
@@ -100,6 +101,13 @@ impl KickTimestamp {
         Self(self.0.wrapping_sub(1) & KICK_TIMESTAMP_MASK)
     }
 
+    /// Returns true when `self` follows `other` in modular 40-bit kick order
+    /// (valid for live kicks of one queue in the same epoch, which are at most `KICK_SLOTS` apart).
+    pub(crate) const fn is_later_than(self, other: Self) -> bool {
+        let delta = self.0.wrapping_sub(other.0) & KICK_TIMESTAMP_MASK;
+        delta != 0 && delta < KICK_TIMESTAMP_HALF
+    }
+
     /// Returns the completion value of this kick: the timestamp in bits 39:0
     /// and `pass_seq`, the low byte of the logical queue's render-pass count,
     /// in bits 47:40.
@@ -136,6 +144,11 @@ impl KickDependency {
     /// Returns the queue that was kicked.
     pub(crate) const fn qid(self) -> u8 {
         self.qid
+    }
+
+    /// Returns the kick timestamp on [`Self::qid`].
+    pub(crate) const fn timestamp(self) -> KickTimestamp {
+        self.timestamp
     }
 
     /// Returns the dependency word: the timestamp in bits 39:0 and the QID in

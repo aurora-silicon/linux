@@ -123,6 +123,14 @@
  * the interrupts keep the CPU awake, so it switches within one sample.
  */
 #define BRCMF_PS_NAP_BUSY_FPS		50
+#define BRCMF_PS_NAP_BULK_FPS		250
+#define BRCMF_PS_NAP_IDLE_TICKS		3
+#define BRCMF_PS_NAP_IDLE_DTIM		3
+#define BRCMF_PS_NAP_IDLE_FPS		2
+#define BRCMF_PS_NAP_BUSY_TIMEOUT_MS	200
+#define BRCMF_PS_NAP_DEEP_TIMEOUT_MS	10
+#define BRCMF_PS_NAP_BCN_RET_MS		10
+#define BRCMF_PS_NAP_BCN_RET_DEFAULT_MS	50
 #define BRCMF_PS_NAP_SAMPLE_MS		1000
 
 #define BRCMF_LPAS_UNICAST_FILTER_ID	100
@@ -1173,6 +1181,7 @@ s32 brcmf_notify_escan_complete(struct brcmf_cfg80211_info *cfg,
 	/* to this functon and might cause a double cfg80211_scan_done      */
 	scan_request = cfg->scan_request;
 	cfg->scan_request = NULL;
+	WRITE_ONCE(cfg->scan_busy_deferred, false);
 
 	timer_delete_sync(&cfg->escan_timeout);
 
@@ -1277,8 +1286,8 @@ int brcmf_cfg80211_del_iface(struct wiphy *wiphy, struct wireless_dev *wdev)
 	if (ndev) {
 		if (test_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status) &&
 		    cfg->escan_info.ifp == netdev_priv(ndev))
-			brcmf_notify_escan_complete(cfg, netdev_priv(ndev),
-						    true, true);
+			brcmf_notify_escan_complete(cfg, netdev_priv(ndev), true,
+						    !READ_ONCE(cfg->scan_busy_deferred));
 
 		brcmf_fil_iovar_int_set(netdev_priv(ndev), "mpc", 1);
 	}
@@ -1405,6 +1414,146 @@ done:
 	return err;
 }
 
+/*
+ * Nothing on the host side is joining, connected, leaving or running an AP,
+ * and no internal (PNO) escan owns the engine, which would explain a refusal.
+ */
+static bool brcmf_wedge_idle(struct brcmf_cfg80211_info *cfg)
+{
+	return !cfg->suspended && !cfg->int_escan_map &&
+	       !brcmf_get_vif_state_any(cfg, BRCMF_VIF_STATUS_CONNECTING) &&
+	       !brcmf_get_vif_state_any(cfg, BRCMF_VIF_STATUS_CONNECTED) &&
+	       !brcmf_get_vif_state_any(cfg, BRCMF_VIF_STATUS_DISCONNECTING) &&
+	       !brcmf_get_vif_state_any(cfg, BRCMF_VIF_STATUS_AP_CREATED);
+}
+
+/*
+ * The firmware's join engine has wedged (see join_wedge.h). Nothing short of
+ * reloading the firmware brings it back, so ask the bus to do that.
+ */
+static void brcmf_wedge_recover(struct brcmf_cfg80211_info *cfg,
+				enum brcmf_wedge_kind kind)
+{
+	const char *reason = brcmf_wedge_reason(kind);
+
+	if (kind == BRCMF_WEDGE_NONE)
+		return;
+
+	wiphy_err(cfg->wiphy, "join engine wedged: %s\n", reason);
+	if (!brcmf_bus_fw_wedged(cfg->pub->bus_if, reason))
+		wiphy_err(cfg->wiphy,
+			  "the firmware was not reloaded; reload brcmfmac to recover\n");
+}
+
+static void brcmf_wedge_escan_result(struct brcmf_cfg80211_info *cfg, s32 err)
+{
+	enum brcmf_wedge_kind kind = BRCMF_WEDGE_NONE;
+	bool idle = err == -EBUSY && brcmf_wedge_idle(cfg);
+	bool first = false;
+
+	spin_lock_bh(&cfg->wedge_lock);
+	if (!err) {
+		brcmf_wedge_scan_started(&cfg->wedge);
+	} else if (err == -EBUSY) {
+		kind = brcmf_wedge_scan_busy(&cfg->wedge, jiffies, idle);
+		first = cfg->wedge.busy_count == 1;
+		if (kind != BRCMF_WEDGE_NONE)
+			brcmf_wedge_init(&cfg->wedge);
+	}
+	spin_unlock_bh(&cfg->wedge_lock);
+
+	if (first)
+		wiphy_info(cfg->wiphy,
+			   "firmware refused a scan as busy with nothing joining or connected\n");
+	brcmf_wedge_recover(cfg, kind);
+}
+
+/* Joins are timed only on the primary interface (see join_wedge.h). */
+static bool brcmf_wedge_timed_vif(struct brcmf_cfg80211_info *cfg,
+				  struct brcmf_cfg80211_vif *vif)
+{
+	return vif == cfg->p2p.bss_idx[P2PAPI_BSSCFG_PRIMARY].vif;
+}
+
+/*
+ * An interface other than @self is connected, joining, leaving or an AP. A
+ * snapshot taken without a lock, as in brcmf_get_vif_state_any(): best effort.
+ */
+static bool brcmf_wedge_peer_busy(struct brcmf_cfg80211_info *cfg,
+				  struct brcmf_cfg80211_vif *self)
+{
+	struct brcmf_cfg80211_vif *vif;
+
+	list_for_each_entry(vif, &cfg->vif_list, list) {
+		if (vif == self)
+			continue;
+		if (test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state) ||
+		    test_bit(BRCMF_VIF_STATUS_CONNECTING, &vif->sme_state) ||
+		    test_bit(BRCMF_VIF_STATUS_DISCONNECTING, &vif->sme_state) ||
+		    test_bit(BRCMF_VIF_STATUS_AP_CREATED, &vif->sme_state))
+			return true;
+	}
+	return false;
+}
+
+static void brcmf_wedge_join_started_now(struct brcmf_cfg80211_info *cfg,
+					 struct brcmf_cfg80211_vif *vif)
+{
+	if (!brcmf_wedge_timed_vif(cfg, vif))
+		return;
+	spin_lock_bh(&cfg->wedge_lock);
+	brcmf_wedge_join_started(&cfg->wedge, jiffies);
+	spin_unlock_bh(&cfg->wedge_lock);
+}
+
+static void brcmf_wedge_join_not_taken(struct brcmf_cfg80211_info *cfg,
+				       struct brcmf_cfg80211_vif *vif)
+{
+	if (!brcmf_wedge_timed_vif(cfg, vif))
+		return;
+	spin_lock_bh(&cfg->wedge_lock);
+	brcmf_wedge_join_aborted(&cfg->wedge);
+	spin_unlock_bh(&cfg->wedge_lock);
+}
+
+/*
+ * Account for the outcome of a join, and say why a failed one failed: the
+ * status userspace sees is always WLAN_STATUS_AUTH_TIMEOUT, whatever the
+ * firmware reported.
+ */
+static enum brcmf_wedge_kind
+brcmf_wedge_join_result(struct brcmf_cfg80211_info *cfg,
+			struct brcmf_cfg80211_vif *vif,
+			const struct brcmf_event_msg *e, const u8 *bssid,
+			bool completed)
+{
+	enum brcmf_wedge_kind kind = BRCMF_WEDGE_NONE;
+	unsigned long now = jiffies;
+	unsigned long start = 0;
+	bool timed = false;
+	bool peer_busy;
+
+	if (brcmf_wedge_timed_vif(cfg, vif)) {
+		peer_busy = brcmf_wedge_peer_busy(cfg, vif);
+		spin_lock_bh(&cfg->wedge_lock);
+		start = cfg->wedge.join_start;
+		timed = cfg->wedge.join_pending;
+		kind = brcmf_wedge_join_done(&cfg->wedge, now, completed,
+					     peer_busy);
+		if (kind != BRCMF_WEDGE_NONE)
+			brcmf_wedge_init(&cfg->wedge);
+		spin_unlock_bh(&cfg->wedge_lock);
+	}
+
+	if (!completed)
+		wiphy_info(cfg->wiphy,
+			   "join to %pM failed after %d ms: firmware event %s (%u), status %u, reason %u\n",
+			   bssid, timed ? (int)jiffies_to_msecs(now - start) : -1,
+			   brcmf_fweh_event_name(e->event_code), e->event_code,
+			   e->status, e->reason);
+	return kind;
+}
+
 static s32
 brcmf_run_escan(struct brcmf_cfg80211_info *cfg, struct brcmf_if *ifp,
 		struct cfg80211_scan_request *request)
@@ -1451,6 +1600,7 @@ brcmf_run_escan(struct brcmf_cfg80211_info *cfg, struct brcmf_if *ifp,
 	/* Association or another firmware scan can temporarily own the radio. */
 	if (err == -EBADE && fwerr == -BRCMF_FW_BUSY)
 		err = -EBUSY;
+	brcmf_wedge_escan_result(cfg, err);
 	if (err) {
 		if (err == -EBUSY)
 			brcmf_dbg(INFO, "system busy : escan canceled\n");
@@ -1549,6 +1699,21 @@ brcmf_cfg80211_scan(struct wiphy *wiphy, struct cfg80211_scan_request *request)
 		  timeout, request->n_channels);
 
 	err = brcmf_do_escan(vif->ifp, request);
+	if (err == -EBUSY && cfg->escan_info.run == brcmf_run_escan &&
+	    brcmf_wedge_idle(cfg)) {
+		/*
+		 * The firmware is busy with nothing on the host side to explain
+		 * it. Returning -EBUSY would leave the request with nobody to
+		 * retry it: no scan event follows, and iwd waits for one forever.
+		 * Take the request and report it aborted shortly, so userspace
+		 * retries on its own schedule and a wedged firmware keeps being
+		 * counted (see join_wedge.h).
+		 */
+		WRITE_ONCE(cfg->scan_busy_deferred, true);
+		mod_timer(&cfg->escan_timeout,
+			  jiffies + msecs_to_jiffies(BRCMF_WEDGE_BUSY_ABORT_MS));
+		return 0;
+	}
 	if (err == -EBUSY)
 		goto scan_cleanup;
 	if (err)
@@ -2788,6 +2953,7 @@ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 	join_params = drvr->join_param_handler.get_struct_for_connect(
 		cfg, &join_params_size, params);
 
+	brcmf_wedge_join_started_now(cfg, ifp->vif);
 	if (join_params) {
 		err = brcmf_fil_bsscfg_data_set(ifp, "join", join_params,
 						join_params_size);
@@ -2824,8 +2990,10 @@ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 		bphy_err(drvr, "BRCMF_C_SET_SSID failed (%d)\n", err);
 
 done:
-	if (err)
+	if (err) {
 		clear_bit(BRCMF_VIF_STATUS_CONNECTING, &ifp->vif->sme_state);
+		brcmf_wedge_join_not_taken(cfg, ifp->vif);
+	}
 	brcmf_dbg(TRACE, "Exit\n");
 	return err;
 }
@@ -3638,6 +3806,53 @@ brcmf_cfg80211_dump_station(struct wiphy *wiphy, struct wireless_dev *wdev,
 	return -ENOENT;
 }
 
+/* Call with ps_nap.lock held. Best-effort beacon listen/return update. */
+static void brcmf_ps_nap_set_dtim(struct brcmf_cfg80211_info *cfg,
+				  struct brcmf_if *ifp, u8 dtim, u32 bcn_ret)
+{
+	s32 fwerr = 0;
+	int err;
+
+	if (cfg->ps_nap.dtim_unsupported)
+		return;
+
+	err = brcmf_fil_iovar_int_set_fwerr(ifp, "bcn_li_bcn", 0, &fwerr);
+	if (!err)
+		err = brcmf_fil_iovar_int_set_fwerr(ifp, "bcn_li_dtim", dtim,
+						    &fwerr);
+	if (err) {
+		if ((err == -EBADE && fwerr == -BRCMF_FW_UNSUPPORTED) ||
+		    err == -EOPNOTSUPP) {
+			brcmf_dbg(INFO,
+				  "adaptive bcn_li_dtim=%u unsupported (%d, fw %d), disabling\n",
+				  dtim, err, fwerr);
+			cfg->ps_nap.dtim_unsupported = true;
+		} else {
+			brcmf_dbg(INFO,
+				  "adaptive bcn_li_dtim=%u failed (%d, fw %d), will retry\n",
+				  dtim, err, fwerr);
+		}
+		return;
+	}
+	cfg->ps_nap.applied_dtim = dtim;
+
+	err = brcmf_fil_iovar_int_set(ifp, "pm2_bcn_sleep_ret", bcn_ret);
+	if (err) {
+		brcmf_dbg(INFO,
+			  "adaptive pm2_bcn_sleep_ret=%u failed (%d), will retry\n",
+			  bcn_ret, err);
+		return;
+	}
+	cfg->ps_nap.applied_bcn_ret_ms = bcn_ret;
+}
+
+static void brcmf_ps_nap_roamed(struct brcmf_cfg80211_info *cfg)
+{
+	mutex_lock(&cfg->ps_nap.lock);
+	cfg->ps_nap.dtim_prd_valid = false;
+	mutex_unlock(&cfg->ps_nap.lock);
+}
+
 /* Call with ps_nap.lock held. */
 static void brcmf_ps_nap_start(struct brcmf_cfg80211_info *cfg)
 {
@@ -3651,7 +3866,7 @@ static void brcmf_ps_nap_start(struct brcmf_cfg80211_info *cfg)
 
 /*
  * Write the nap again and restart the sampler from the idle state. Used when
- * the firmware may no longer hold what ps_nap.busy says: after the primary
+ * the firmware may no longer hold what ps_nap tracks: after the primary
  * interface comes back up and after resume. Call with ps_nap.lock held.
  */
 static void brcmf_ps_nap_resync(struct brcmf_cfg80211_info *cfg,
@@ -3660,12 +3875,15 @@ static void brcmf_ps_nap_resync(struct brcmf_cfg80211_info *cfg,
 	if (!cfg->ps_nap.armed || !cfg->ps_nap.up)
 		return;
 
+	cfg->ps_nap.idle_ticks = 0;
+	cfg->ps_nap.dtim_prd_valid = false;
+	brcmf_ps_nap_set_dtim(cfg, ifp, 1, BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
 	if (brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
 				    BRCMF_PS_NAP_TIMEOUT_MS)) {
-		/* Leave busy set so the next idle sample writes the nap. */
-		cfg->ps_nap.busy = true;
+		/* Leave applied_ret_ms 0 so the next sample retries. */
+		cfg->ps_nap.applied_ret_ms = 0;
 	} else {
-		cfg->ps_nap.busy = false;
+		cfg->ps_nap.applied_ret_ms = BRCMF_PS_NAP_TIMEOUT_MS;
 	}
 	brcmf_ps_nap_start(cfg);
 }
@@ -3677,14 +3895,36 @@ static void brcmf_ps_nap_resync(struct brcmf_cfg80211_info *cfg,
  */
 static void brcmf_ps_nap_stop(struct brcmf_cfg80211_info *cfg, bool disarm)
 {
+	bool restore_dtim = false;
+
 	mutex_lock(&cfg->ps_nap.lock);
+	if (cfg->ps_nap.up &&
+	    (cfg->ps_nap.applied_dtim > 1 ||
+	     (cfg->ps_nap.applied_bcn_ret_ms &&
+	      cfg->ps_nap.applied_bcn_ret_ms != BRCMF_PS_NAP_BCN_RET_DEFAULT_MS)))
+		restore_dtim = true;
 	if (disarm)
 		cfg->ps_nap.armed = false;
 	else
 		cfg->ps_nap.up = false;
+	cfg->ps_nap.idle_ticks = 0;
+	cfg->ps_nap.dtim_prd_valid = false;
 	mutex_unlock(&cfg->ps_nap.lock);
 	/* The work rechecks armed and up under the lock and does not requeue. */
 	cancel_delayed_work_sync(&cfg->ps_nap.work);
+
+	if (restore_dtim) {
+		struct brcmf_if *ifp = brcmf_get_ifp(cfg->pub, 0);
+
+		mutex_lock(&cfg->ps_nap.lock);
+		if (ifp && check_vif_up(ifp->vif) &&
+		    (cfg->ps_nap.applied_dtim > 1 ||
+		     (cfg->ps_nap.applied_bcn_ret_ms &&
+		      cfg->ps_nap.applied_bcn_ret_ms != BRCMF_PS_NAP_BCN_RET_DEFAULT_MS)))
+			brcmf_ps_nap_set_dtim(cfg, ifp, 1,
+					      BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
+		mutex_unlock(&cfg->ps_nap.lock);
+	}
 }
 
 static void brcmf_ps_nap_work(struct work_struct *work)
@@ -3693,8 +3933,10 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 		container_of(to_delayed_work(work), struct brcmf_cfg80211_info,
 			     ps_nap.work);
 	struct brcmf_if *ifp = brcmf_get_ifp(cfg->pub, 0);
-	unsigned long frames, now = jiffies;
-	bool busy;
+	unsigned long frames, now = jiffies, dt;
+	u64 fps;
+	u32 want_ret, want_bcn_ret;
+	u8 want_dtim;
 
 	mutex_lock(&cfg->ps_nap.lock);
 	if (!cfg->ps_nap.armed || !cfg->ps_nap.up || !ifp ||
@@ -3702,21 +3944,101 @@ static void brcmf_ps_nap_work(struct work_struct *work)
 		goto out;
 
 	frames = ifp->ndev->stats.rx_packets + ifp->ndev->stats.tx_packets;
-	busy = (frames - cfg->ps_nap.frames) * HZ >
-	       BRCMF_PS_NAP_BUSY_FPS * (now - cfg->ps_nap.stamp);
+	dt = now - cfg->ps_nap.stamp;
+	if (!dt)
+		dt = 1;
+	fps = div64_ul((u64)(frames - cfg->ps_nap.frames) * HZ, dt);
 	cfg->ps_nap.frames = frames;
 	cfg->ps_nap.stamp = now;
 
-	if (busy != cfg->ps_nap.busy &&
-	    !brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
-				     busy ? BRCMF_PS_MAX_TIMEOUT_MS :
-					    BRCMF_PS_NAP_TIMEOUT_MS))
-		cfg->ps_nap.busy = busy;
+	if (fps <= BRCMF_PS_NAP_IDLE_FPS) {
+		if (cfg->ps_nap.idle_ticks < BRCMF_PS_NAP_IDLE_TICKS)
+			cfg->ps_nap.idle_ticks++;
+	} else {
+		cfg->ps_nap.idle_ticks = 0;
+	}
+
+	bool queried_dtim = false;
+
+	if (cfg->ps_nap.idle_ticks >= BRCMF_PS_NAP_IDLE_TICKS) {
+		want_ret = BRCMF_PS_NAP_DEEP_TIMEOUT_MS;
+		if (!cfg->ps_nap.dtim_unsupported &&
+		    test_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state)) {
+			want_bcn_ret = BRCMF_PS_NAP_BCN_RET_MS;
+			if (cfg->ps_nap.dtim_prd_valid &&
+			    cfg->ps_nap.applied_bcn_ret_ms == BRCMF_PS_NAP_BCN_RET_MS) {
+				want_dtim = cfg->ps_nap.applied_dtim;
+			} else {
+				u32 dtim_prd = 1;
+
+				if (!brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_DTIMPRD,
+							   &dtim_prd)) {
+					queried_dtim = true;
+					if (dtim_prd >= 1 && dtim_prd < 3)
+						want_dtim = min_t(int, BRCMF_PS_NAP_IDLE_DTIM,
+								  6 / (int)dtim_prd);
+					else
+						want_dtim = 1;
+				} else {
+					want_dtim = 1;
+				}
+			}
+		} else {
+			cfg->ps_nap.dtim_prd_valid = false;
+			want_dtim = 1;
+			want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+		}
+	} else if (fps <= BRCMF_PS_NAP_BUSY_FPS) {
+		cfg->ps_nap.dtim_prd_valid = false;
+		want_ret = BRCMF_PS_NAP_TIMEOUT_MS;
+		want_dtim = 1;
+		want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+	} else if (fps <= BRCMF_PS_NAP_BULK_FPS) {
+		cfg->ps_nap.dtim_prd_valid = false;
+		want_ret = BRCMF_PS_NAP_BUSY_TIMEOUT_MS;
+		want_dtim = 1;
+		want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+	} else {
+		cfg->ps_nap.dtim_prd_valid = false;
+		want_ret = BRCMF_PS_MAX_TIMEOUT_MS;
+		want_dtim = 1;
+		want_bcn_ret = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+	}
+
+	if (want_dtim != cfg->ps_nap.applied_dtim ||
+	    want_bcn_ret != cfg->ps_nap.applied_bcn_ret_ms)
+		brcmf_ps_nap_set_dtim(cfg, ifp, want_dtim, want_bcn_ret);
+
+	if (queried_dtim && cfg->ps_nap.applied_dtim == want_dtim &&
+	    cfg->ps_nap.applied_bcn_ret_ms == want_bcn_ret)
+		cfg->ps_nap.dtim_prd_valid = true;
+
+	if (want_ret != cfg->ps_nap.applied_ret_ms &&
+	    !brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret", want_ret))
+		cfg->ps_nap.applied_ret_ms = want_ret;
 
 	queue_delayed_work(system_power_efficient_wq, &cfg->ps_nap.work,
 			   msecs_to_jiffies(BRCMF_PS_NAP_SAMPLE_MS));
 out:
 	mutex_unlock(&cfg->ps_nap.lock);
+}
+
+/*
+ * Best-effort dynamic RX-chain power save (2x2 -> 1x1 SMPS during quiet
+ * windows). Probe via get first so unsupported firmware never errors.
+ */
+static void brcmf_set_rxchain_pwrsave(struct brcmf_if *ifp, bool enable)
+{
+	s32 rxchain_ps = 0;
+
+	if (brcmf_fil_iovar_int_get(ifp, "rxchain_pwrsave_enable", &rxchain_ps))
+		return;
+
+	if (enable) {
+		brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_quiet_time", 10);
+		brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_pps", 10);
+	}
+	brcmf_fil_iovar_int_set(ifp, "rxchain_pwrsave_enable", enable ? 1 : 0);
 }
 
 static s32
@@ -3743,7 +4065,19 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 	if (ifp->bsscfgidx == 0)
 		brcmf_ps_nap_stop(cfg, true);
 	if (!check_vif_up(ifp->vif)) {
-
+		if (ifp->bsscfgidx == 0 && enabled && timeout < 0 &&
+		    ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION) {
+			mutex_lock(&cfg->ps_nap.lock);
+			cfg->ps_nap.armed = true;
+			cfg->ps_nap.applied_ret_ms = 0;
+			if (!cfg->ps_nap.applied_bcn_ret_ms)
+				cfg->ps_nap.applied_bcn_ret_ms = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+			if (!cfg->ps_nap.applied_dtim)
+				cfg->ps_nap.applied_dtim = 1;
+			cfg->ps_nap.idle_ticks = 0;
+			cfg->ps_nap.dtim_prd_valid = false;
+			mutex_unlock(&cfg->ps_nap.lock);
+		}
 		brcmf_dbg(INFO, "Device is not ready, storing the value in cfg_info struct\n");
 		goto done;
 	}
@@ -3763,9 +4097,13 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 		else
 			bphy_err(drvr, "error (%d)\n", err);
 	}
+	if (ifp->bsscfgidx == 0)
+		brcmf_set_rxchain_pwrsave(ifp, pm == PM_FAST &&
+					  ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION);
 
 	/* Nap only where the load can be watched: see BRCMF_PS_NAP_BUSY_FPS. */
-	nap = timeout < 0 && pm == PM_FAST && ifp->bsscfgidx == 0;
+	nap = timeout < 0 && pm == PM_FAST && ifp->bsscfgidx == 0 &&
+	      ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION;
 	err = brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
 				nap ? BRCMF_PS_NAP_TIMEOUT_MS :
 				min_t(u32, timeout, BRCMF_PS_MAX_TIMEOUT_MS));
@@ -3773,7 +4111,13 @@ brcmf_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev,
 		bphy_err(drvr, "Unable to set pm timeout, (%d)\n", err);
 	} else if (nap) {
 		mutex_lock(&cfg->ps_nap.lock);
-		cfg->ps_nap.busy = false;
+		cfg->ps_nap.applied_ret_ms = BRCMF_PS_NAP_TIMEOUT_MS;
+		if (!cfg->ps_nap.applied_bcn_ret_ms)
+			cfg->ps_nap.applied_bcn_ret_ms = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+		if (!cfg->ps_nap.applied_dtim)
+			cfg->ps_nap.applied_dtim = 1;
+		cfg->ps_nap.idle_ticks = 0;
+		cfg->ps_nap.dtim_prd_valid = false;
 		cfg->ps_nap.armed = true;
 		/* Going down already stopped the sampler: leave it to up. */
 		if (cfg->ps_nap.up)
@@ -4085,7 +4429,9 @@ void brcmf_abort_scanning(struct brcmf_cfg80211_info *cfg)
 	set_bit(BRCMF_SCAN_STATUS_ABORT, &cfg->scan_status);
 	if (cfg->int_escan_map || cfg->scan_request) {
 		escan->escan_state = WL_ESCAN_STATE_IDLE;
-		brcmf_notify_escan_complete(cfg, escan->ifp, true, true);
+		/* A deferred busy refusal never started a firmware scan. */
+		brcmf_notify_escan_complete(cfg, escan->ifp, true,
+					    !READ_ONCE(cfg->scan_busy_deferred));
 	}
 	clear_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status);
 	clear_bit(BRCMF_SCAN_STATUS_ABORT, &cfg->scan_status);
@@ -4093,12 +4439,14 @@ void brcmf_abort_scanning(struct brcmf_cfg80211_info *cfg)
 
 static void brcmf_cfg80211_escan_timeout_worker(struct work_struct *work)
 {
-	struct brcmf_cfg80211_info *cfg =
-			container_of(work, struct brcmf_cfg80211_info,
-				     escan_timeout_work);
+	struct brcmf_cfg80211_info *cfg;
+	bool deferred;
 
-	brcmf_inform_bss(cfg);
-	brcmf_notify_escan_complete(cfg, cfg->escan_info.ifp, true, true);
+	cfg = container_of(work, struct brcmf_cfg80211_info, escan_timeout_work);
+	deferred = READ_ONCE(cfg->scan_busy_deferred);
+	if (!deferred)
+		brcmf_inform_bss(cfg);
+	brcmf_notify_escan_complete(cfg, cfg->escan_info.ifp, true, !deferred);
 }
 
 static void brcmf_escan_timeout(struct timer_list *t)
@@ -4108,7 +4456,8 @@ static void brcmf_escan_timeout(struct timer_list *t)
 	struct brcmf_pub *drvr = cfg->pub;
 
 	if (cfg->int_escan_map || cfg->scan_request) {
-		bphy_err(drvr, "timer expired\n");
+		if (!READ_ONCE(cfg->scan_busy_deferred))
+			bphy_err(drvr, "timer expired\n");
 		schedule_work(&cfg->escan_timeout_work);
 	}
 }
@@ -5332,6 +5681,10 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
 
 	brcmf_dbg(TRACE, "Enter\n");
 
+	/* Radio stayed off across a dark wake; do not touch dead firmware. */
+	if (cfg->pub->bus_if->dark_held)
+		return 0;
+
 	if (cfg->wowl.active) {
 		if (cfg->wowl.lpas) {
 			cfg80211_report_wowlan_wakeup(&ifp->vif->wdev, NULL,
@@ -5359,12 +5712,22 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
 		   ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION &&
 		   test_bit(BRCMF_VIF_STATUS_READY, &ifp->vif->sme_state)) {
 		u32 pm_mode;
+		int pm_err;
 		bool pending, was_canceling;
 
 		/* Keep the configured power mode across wireless reinitialization. */
-		err = brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_PM, &pm_mode);
-		if (err)
+		pm_err = brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_PM, &pm_mode);
+		if (pm_err) {
+			if (!cfg->radio_downed) {
+				err = pm_err;
+				goto out;
+			}
+			err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
+			if (!err)
+				cfg->radio_downed = false;
+			err = err ?: pm_err;
 			goto out;
+		}
 		/*
 		 * DOWN ends any firmware join. Ignore that join's events from here,
 		 * and let the next connect admit a replacement only once none is
@@ -5397,9 +5760,26 @@ static s32 brcmf_cfg80211_resume(struct wiphy *wiphy)
 		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
 		if (err)
 			goto out;
+		cfg->radio_downed = false;
 		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, pm_mode);
 		brcmf_dbg(CONN, "wireless reinit pm=%u result=%d\n", pm_mode,
 			  err);
+	} else if (cfg->radio_downed) {
+		u32 pm_mode;
+		int pm_err;
+
+		pm_err = brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_PM, &pm_mode);
+		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
+		if (err)
+			goto out;
+		cfg->radio_downed = false;
+		if (!pm_err) {
+			err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PM, pm_mode);
+			brcmf_dbg(CONN, "wireless radio up pm=%u result=%d\n", pm_mode,
+				  err);
+		} else {
+			err = pm_err;
+		}
 	}
 out:
 	cfg->suspended = false;
@@ -5562,6 +5942,10 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 	/* LPAS owns pm2_sleep_ret until resume re-arms the nap sampler. */
 	cancel_delayed_work_sync(&cfg->ps_nap.work);
 
+	/* Still suspended from before a dark wake; keep firmware untouched. */
+	if (cfg->pub->bus_if->dark_held)
+		goto exit;
+
 	/* if the primary net_device is not READY there is nothing
 	 * we can do but pray resume goes smoothly.
 	 */
@@ -5582,6 +5966,7 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 	 * interface (AP and P2P-GO included) and suspends again without it.
 	 */
 	if (wowl && cfg->pub->bus_if->wowl_s2idle_only &&
+	    !cfg->pub->bus_if->wowl_deep_relay &&
 	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE) {
 		bphy_info_once(cfg->pub,
 			       "WoWLAN wakes only from suspend-to-idle here, sleeping without it\n");
@@ -5612,6 +5997,17 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 		}
 		/* Configure MPC */
 		brcmf_set_mpc(ifp, 1);
+
+		/*
+		 * Bring the firmware radio down when sleeping without WoWLAN
+		 * so an un-aborted background scan cannot keep emitting events
+		 * or assert the host wake line across S2R commit. Record this
+		 * so brcmf_cfg80211_resume() brings the radio back up for any
+		 * interface type (including non-station s2idle).
+		 */
+		cfg->radio_downed = false;
+		if (!brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1))
+			cfg->radio_downed = true;
 
 	} else if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL)) {
 		/* Configure WOWL parameters */
@@ -7868,6 +8264,8 @@ brcmf_bss_roaming_done(struct brcmf_cfg80211_info *cfg,
 	brcmf_get_assoc_ies(cfg, ifp);
 	memcpy(profile->bssid, e->addr, ETH_ALEN);
 	brcmf_update_bss_info(cfg, ifp);
+	if (ifp->bsscfgidx == 0)
+		brcmf_ps_nap_roamed(cfg);
 
 	buf = kzalloc(WL_BSS_INFO_MAX, GFP_KERNEL);
 	if (buf == NULL) {
@@ -7958,6 +8356,7 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 	struct brcmf_cfg80211_profile *profile = &ifp->vif->profile;
 	struct brcmf_cfg80211_connect_info *conn_info = cfg_to_conn(cfg);
 	struct cfg80211_connect_resp_params conn_params;
+	enum brcmf_wedge_kind wedge = BRCMF_WEDGE_NONE;
 	bool authorized;
 
 	brcmf_dbg(TRACE, "Enter\n");
@@ -7996,6 +8395,8 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 				  &ifp->vif->sme_state);
 			conn_params.status = WLAN_STATUS_AUTH_TIMEOUT;
 		}
+		wedge = brcmf_wedge_join_result(cfg, ifp->vif, e,
+						profile->bssid, completed);
 		/* A join without a BSSID that failed names no BSS. */
 		if (!is_zero_ether_addr(profile->bssid))
 			conn_params.links[0].bssid = profile->bssid;
@@ -8015,6 +8416,7 @@ brcmf_bss_connect_done(struct brcmf_cfg80211_info *cfg,
 		brcmf_dbg(CONN, "Report connect result - connection %s\n",
 			  completed ? "succeeded" : "failed");
 	}
+	brcmf_wedge_recover(cfg, wedge);
 	brcmf_dbg(TRACE, "Exit\n");
 	return 0;
 }
@@ -8391,6 +8793,8 @@ static s32 wl_init_priv(struct brcmf_cfg80211_info *cfg)
 	err = brcmf_init_priv_mem(cfg);
 	if (err)
 		return err;
+	spin_lock_init(&cfg->wedge_lock);
+	brcmf_wedge_init(&cfg->wedge);
 	brcmf_register_event_handlers(cfg);
 	mutex_init(&cfg->usr_sync);
 	brcmf_init_escan(cfg);
@@ -9055,12 +9459,12 @@ static int brcmf_setup_wiphybands(struct brcmf_cfg80211_info *cfg)
 	struct brcmf_pub *drvr = cfg->pub;
 	struct brcmf_if *ifp = brcmf_get_ifp(drvr, 0);
 	struct wiphy *wiphy = cfg_to_wiphy(cfg);
-	u32 nmode;
+	u32 nmode = 0;
 	u32 vhtmode = 0;
 	/* 2GHZ, 5GHZ, 60GHZ, 6GHZ */
 	u32 bw_cap[4] = { 0, 0, 0, 0 };
-	u32 rxchain;
-	u32 txchain;
+	u32 rxchain = 0;
+	u32 txchain = 0;
 	u32 nrxchain;
 	u32 ntxchain;
 	int err;
@@ -9070,8 +9474,8 @@ static int brcmf_setup_wiphybands(struct brcmf_cfg80211_info *cfg)
 	u32 rxstreams = 0;
 	u32 txbf_bfe_cap = 0;
 	u32 txbf_bfr_cap = 0;
-	u8 he_enable;
-	struct brcmf_he_defcap he_cap;
+	u8 he_enable = 0;
+	struct brcmf_he_defcap he_cap = {};
 	u32 ldpc_cap = 0;
 	u32 stbc_rx = 0;
 	u32 stbc_tx = 0;
@@ -9627,6 +10031,24 @@ static s32 brcmf_config_dongle(struct brcmf_cfg80211_info *cfg)
 
 	brcmf_configure_arp_nd_offload(ifp, true);
 
+	if (ifp->bsscfgidx == 0) {
+		bool enable_ps = cfg->pwr_save &&
+				 wdev->iftype == NL80211_IFTYPE_STATION;
+
+		brcmf_set_rxchain_pwrsave(ifp, enable_ps);
+		if (enable_ps &&
+		    !brcmf_fil_iovar_int_set(ifp, "pm2_sleep_ret",
+					     BRCMF_PS_NAP_TIMEOUT_MS)) {
+			mutex_lock(&cfg->ps_nap.lock);
+			cfg->ps_nap.applied_ret_ms = BRCMF_PS_NAP_TIMEOUT_MS;
+			cfg->ps_nap.applied_bcn_ret_ms = BRCMF_PS_NAP_BCN_RET_DEFAULT_MS;
+			cfg->ps_nap.applied_dtim = 1;
+			cfg->ps_nap.idle_ticks = 0;
+			cfg->ps_nap.armed = true;
+			mutex_unlock(&cfg->ps_nap.lock);
+		}
+	}
+
 	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_FAKEFRAG, 1);
 	if (err) {
 		bphy_err(drvr, "failed to set frameburst mode\n");
@@ -9682,10 +10104,18 @@ s32 brcmf_cfg80211_up(struct net_device *ndev)
 	mutex_lock(&cfg->usr_sync);
 	err = __brcmf_cfg80211_up(ifp);
 	if (!err && ifp->bsscfgidx == 0) {
+		brcmf_set_rxchain_pwrsave(ifp, cfg->pwr_save &&
+					  ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION);
 		/* Bring the nap back if power save kept it armed over down. */
 		mutex_lock(&cfg->ps_nap.lock);
 		cfg->ps_nap.up = true;
-		brcmf_ps_nap_resync(cfg, ifp);
+		if (cfg->ps_nap.armed)
+			brcmf_ps_nap_resync(cfg, ifp);
+		else if (cfg->ps_nap.applied_dtim > 1 ||
+			 (cfg->ps_nap.applied_bcn_ret_ms &&
+			  cfg->ps_nap.applied_bcn_ret_ms != BRCMF_PS_NAP_BCN_RET_DEFAULT_MS))
+			brcmf_ps_nap_set_dtim(cfg, ifp, 1,
+					      BRCMF_PS_NAP_BCN_RET_DEFAULT_MS);
 		mutex_unlock(&cfg->ps_nap.lock);
 	}
 	mutex_unlock(&cfg->usr_sync);

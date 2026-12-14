@@ -113,10 +113,12 @@ static struct {
 	atomic_t stac;
 	atomic_t stac_onlines;
 	atomic_t pnon;
+	atomic_t xars;
 	atomic_t sse;
 	atomic_t sse_events;
 	atomic_t hibe;
 	atomic_t skdl;
+	atomic_t srep;
 	atomic_t xarm_failures;
 	atomic_t unhandled;
 	/* Failure counts that cover one bind: they start at 0 when it registers. */
@@ -670,6 +672,35 @@ static ssize_t local_policy_digest_show(struct device *dev,
 }
 static DEVICE_ATTR_ADMIN_RO(local_policy_digest);
 
+static ssize_t xars_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	const char *state;
+
+	switch (atomic_read(&sep_diag.xars)) {
+	case SEP_DIAG_XARS_READY:
+		state = "ready";
+		break;
+	case SEP_DIAG_XARS_READONLY:
+		state = "readonly";
+		break;
+	case SEP_DIAG_XARS_ABSENT:
+		state = "absent";
+		break;
+	case SEP_DIAG_XARS_FLUSHED:
+		state = "flushed";
+		break;
+	case SEP_DIAG_XARS_FAILED:
+		state = "failed";
+		break;
+	default:
+		state = "pending";
+		break;
+	}
+	return sysfs_emit(buf, "%s\n", state);
+}
+static DEVICE_ATTR_RO(xars);
+
 static ssize_t sep_diag_offer_emit(char *buf, atomic_t *state)
 {
 	switch (atomic_read(state)) {
@@ -710,6 +741,13 @@ static ssize_t skdl_show(struct device *dev, struct device_attribute *attr,
 	return sep_diag_offer_emit(buf, &sep_diag.skdl);
 }
 static DEVICE_ATTR_RO(skdl);
+
+static ssize_t srep_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	return sep_diag_offer_emit(buf, &sep_diag.srep);
+}
+static DEVICE_ATTR_RO(srep);
 
 static ssize_t xarm_failures_show(struct device *dev,
 				  struct device_attribute *attr, char *buf)
@@ -803,10 +841,12 @@ static struct attribute *sep_diag_attrs[] = {
 	&dev_attr_stac_onlines.attr,
 	&dev_attr_pnon.attr,
 	&dev_attr_local_policy_digest.attr,
+	&dev_attr_xars.attr,
 	&dev_attr_sse.attr,
 	&dev_attr_sse_events.attr,
 	&dev_attr_hibe.attr,
 	&dev_attr_skdl.attr,
+	&dev_attr_srep.attr,
 	&dev_attr_xarm_failures.attr,
 	&dev_attr_unhandled_messages.attr,
 	&dev_attr_sensor_bringup_failures.attr,
@@ -844,6 +884,10 @@ int sep_diag_register(struct device *dev, const char *profile,
 	atomic_set(&sep_diag.trusted, SEP_DIAG_TRUSTED_UNKNOWN);
 	/* So do the failure counts: they are documented as counts since probe. */
 	sep_diag_bind_counts_reset(&sep_diag.bind);
+	/* And the attach and bring-up times and the key store's state. */
+	atomic64_set(&sep_diag.attach_ns, 0);
+	atomic64_set(&sep_diag.ready_ns, 0);
+	atomic_set(&sep_diag.keystore, SEP_DIAG_KEYSTORE_UNKNOWN);
 
 	ret = devm_device_add_group(dev, &sep_diag_group);
 	if (ret)
@@ -916,6 +960,11 @@ void sep_diag_set_pnon(int state, const u8 *digest, size_t len)
 	atomic_set(&sep_diag.pnon, state);
 }
 
+void sep_diag_set_xars(int state)
+{
+	atomic_set(&sep_diag.xars, state);
+}
+
 unsigned int sep_diag_xarm_failed(void)
 {
 	return (unsigned int)atomic_inc_return(&sep_diag.xarm_failures);
@@ -932,6 +981,9 @@ void sep_diag_set_offer(u8 endpoint, int state)
 		break;
 	case SEP_DIAG_EP_SKDL:
 		atomic_set(&sep_diag.skdl, state);
+		break;
+	case SEP_DIAG_EP_SREP:
+		atomic_set(&sep_diag.srep, state);
 		break;
 	}
 }

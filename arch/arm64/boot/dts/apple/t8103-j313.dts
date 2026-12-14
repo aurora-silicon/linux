@@ -37,6 +37,7 @@
 
 &dcp {
 	apple,camera-indicator-surface = <3>;
+	apple,panel-camera-above-active-area;
 
 	panel: panel {
 		compatible = "apple,panel-j313", "apple,panel";
@@ -199,6 +200,8 @@
 &aop_audio {
 	apple,chassis-name = "J313";
 	apple,machine-kind = "MacBook Air";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 };
 
 / {
@@ -371,6 +374,7 @@
 
 &isp {
 	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 	apple,platform-id = <1>;
 };
 

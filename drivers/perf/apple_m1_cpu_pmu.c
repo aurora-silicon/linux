@@ -21,6 +21,7 @@
 #include <asm/perf_event.h>
 
 #define M1_PMU_NR_COUNTERS		10
+#define T8152_PMU_NR_COUNTERS		8
 
 #define M1_PMU_CFG_EVENT		GENMASK(7, 0)
 
@@ -841,6 +842,16 @@ static int t6050_pmu_get_event_idx(struct pmu_hw_events *cpuc,
 	return __m1_pmu_get_event_idx(cpuc, t6050_pmu_event_affinity(evtype));
 }
 
+static int t8152_pmu_get_event_idx(struct pmu_hw_events *cpuc,
+				   struct perf_event *event)
+{
+	unsigned int evtype = event->hw.config_base & M4_PMU_CFG_EVENT;
+
+	return __m1_pmu_get_event_idx(cpuc,
+				      t6050_pmu_event_affinity(evtype) &
+				      M4_PMU_CNTR_MASK);
+}
+
 static int m3_pmu_get_event_idx(struct pmu_hw_events *cpuc,
 				struct perf_event *event)
 {
@@ -974,14 +985,14 @@ static void m1_pmu_init_pmceid(struct arm_pmu *pmu)
 	}
 }
 
-static void m1_pmu_reset(void *info)
+static void __m1_pmu_reset(unsigned int nr_counters)
 {
 	int i;
 
 	__m1_pmu_set_mode(PMCR0_IMODE_OFF);
 	apple_pmu_wfi_freeze_set(false);
 
-	for (i = 0; i < M1_PMU_NR_COUNTERS; i++) {
+	for (i = 0; i < nr_counters; i++) {
 		m1_pmu_disable_counter(i);
 		m1_pmu_disable_counter_interrupt(i);
 		m1_pmu_write_hw_counter(0, i);
@@ -990,15 +1001,25 @@ static void m1_pmu_reset(void *info)
 	isb();
 }
 
-static int m1_pmu_set_event_filter(struct hw_perf_event *event,
-				   struct perf_event_attr *attr)
+static void m1_pmu_reset(void *info)
+{
+	__m1_pmu_reset(M1_PMU_NR_COUNTERS);
+}
+
+static void t8152_pmu_reset(void *info)
+{
+	__m1_pmu_reset(T8152_PMU_NR_COUNTERS);
+}
+
+static int m1_pmu_filter_modes(struct hw_perf_event *event,
+			       const struct perf_event_attr *attr,
+			       bool (*in_hyp)(void))
 {
 	unsigned long config_base = 0;
 
-	if (!attr->exclude_guest && !is_kernel_in_hyp_mode()) {
-		pr_debug("ARM performance counters do not support mode exclusion\n");
+	if (!attr->exclude_guest && !in_hyp())
 		return -EOPNOTSUPP;
-	}
+
 	if (!attr->exclude_kernel)
 		config_base |= M1_PMU_CFG_COUNT_KERNEL;
 	if (!attr->exclude_user)
@@ -1011,6 +1032,17 @@ static int m1_pmu_set_event_filter(struct hw_perf_event *event,
 	event->config_base = config_base;
 
 	return 0;
+}
+
+static int m1_pmu_set_event_filter(struct hw_perf_event *event,
+				   struct perf_event_attr *attr)
+{
+	int ret = m1_pmu_filter_modes(event, attr, is_kernel_in_hyp_mode);
+
+	if (ret)
+		pr_debug("ARM performance counters do not support mode exclusion\n");
+
+	return ret;
 }
 
 static int m1_pmu_init(struct arm_pmu *cpu_pmu, u32 flags)
@@ -1129,6 +1161,16 @@ static int m3_pmu_t6030_init(struct arm_pmu *cpu_pmu)
 	return ret;
 }
 
+/* The M3 Max (T6031) has the M3 Pro's Everest and Sawtooth cores. */
+static int m3_pmu_t6031_init(struct arm_pmu *cpu_pmu)
+{
+	int ret = m3_pmu_init(cpu_pmu);
+
+	if (!ret)
+		cpu_pmu->name = "apple_t6031_pmu";
+	return ret;
+}
+
 static int m3_pmu_t8122_init(struct arm_pmu *cpu_pmu)
 {
 	int ret = m3_pmu_init(cpu_pmu);
@@ -1172,6 +1214,30 @@ static int t8142_pmu_init(struct arm_pmu *cpu_pmu)
 	return ret;
 }
 
+/*
+ * The M6 (T8152) cores share the T6050/T8142 16-bit event numbering and
+ * counter-7 / counter-2..7 affinities on both E and P clusters, but only
+ * expose counters 0-7: PMC8 stays at zero for every event tried and PMC9
+ * raises an undefined instruction exception. Restrict the counter mask,
+ * allocator, and reset callback to counters 0-7 so neither counter is
+ * touched, while leaving m1_pmu_reset() untouched for older variants.
+ */
+static int t8152_pmu_init(struct arm_pmu *cpu_pmu)
+{
+	int ret = t6050_pmu_init(cpu_pmu);
+
+	if (ret)
+		return ret;
+
+	cpu_pmu->name		= "apple_t8152_pmu";
+	cpu_pmu->get_event_idx	= t8152_pmu_get_event_idx;
+	cpu_pmu->reset		= t8152_pmu_reset;
+
+	bitmap_zero(cpu_pmu->cntr_mask, ARMPMU_MAX_HWEVENTS);
+	bitmap_from_u64(cpu_pmu->cntr_mask, M4_PMU_CNTR_MASK);
+	return 0;
+}
+
 static int m4_pmu_t8132_init(struct arm_pmu *cpu_pmu)
 {
 	cpu_pmu->name = "apple_t8132_pmu";
@@ -1186,12 +1252,14 @@ static int m4_pmu_t8140_init(struct arm_pmu *cpu_pmu)
 
 static const struct of_device_id m1_pmu_of_device_ids[] = {
 	{ .compatible = "apple,t6030-pmu",	.data = m3_pmu_t6030_init, },
+	{ .compatible = "apple,t6031-pmu",	.data = m3_pmu_t6031_init, },
 	{ .compatible = "apple,t8122-pmu",	.data = m3_pmu_t8122_init, },
 	{ .compatible = "apple,t8132-pmu",	.data = m4_pmu_t8132_init, },
 	{ .compatible = "apple,t8140-pmu",	.data = m4_pmu_t8140_init, },
 	{ .compatible = "apple,t6040-pmu",	.data = m4_pmu_t6040_init, },
 	{ .compatible = "apple,t6050-pmu",	.data = t6050_pmu_init, },
 	{ .compatible = "apple,t8142-pmu",	.data = t8142_pmu_init, },
+	{ .compatible = "apple,t8152-pmu",	.data = t8152_pmu_init, },
 	{ .compatible = "apple,avalanche-pmu",	.data = m2_pmu_avalanche_init, },
 	{ .compatible = "apple,blizzard-pmu",	.data = m2_pmu_blizzard_init, },
 	{ .compatible = "apple,icestorm-pmu",	.data = m1_pmu_ice_init, },

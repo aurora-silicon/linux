@@ -71,12 +71,16 @@ struct apple_isp {
 	bool ipc_quiescing;
 	bool fw_idle;
 	struct delayed_work fw_idle_work;
+	struct delayed_work fw_recover_work;
+	bool fw_recovering;
 	struct isp_channel *chan_io, *chan_sm, *chan_tm, *chan_bt;
 	struct isp_channel *ipc_stale;
 	bool ipc_failed;
 	const struct hardware *hw;
 	struct { bool started; } fw;
+	bool face_detection;
 	void *dev, *wq, *cmd_virt, *dcp;
+	bool capture_indicator_asserted;
 	u64 cmd_iova;
 	unsigned int current_ch;
 };
@@ -157,6 +161,16 @@ static int isp_cmd_ch_stop(struct apple_isp *isp, int ch)
 	return stop_error;
 }
 
+static int isp_cmd_ch_face_detection_stop(struct apple_isp *isp, int ch)
+{
+	return 0;
+}
+
+static int isp_cmd_ch_face_detection_disable(struct apple_isp *isp, int ch)
+{
+	return 0;
+}
+
 static int isp_cmd_ch_buffer_return(struct apple_isp *isp, int ch)
 {
 	returns++;
@@ -174,7 +188,7 @@ static bool apple_isp_camera_indicator(const struct apple_isp *isp)
 	return isp->dcp;
 }
 
-static int apple_isp_dcp_indicator_set(void *dcp, bool on)
+static int apple_isp_privacy_set(struct apple_isp *isp, bool on)
 {
 	return 0;
 }
@@ -281,6 +295,19 @@ static void flush_workqueue(void *wq)
 {
 }
 
+/* The ANE endpoint (isp-ane.c): these fixtures run without one. */
+static void isp_ane_unset(struct apple_isp *isp)
+{
+}
+
+static void isp_ane_detach(struct apple_isp *isp)
+{
+}
+
+static void isp_ane_firmware_failed(struct apple_isp *isp)
+{
+}
+
 static int pm_runtime_resume_and_get(void *dev)
 {
 	return 0;
@@ -291,7 +318,7 @@ static void pm_runtime_put_sync(void *dev)
 	halts++;
 }
 
-static void apple_isp_firmware_halt(struct apple_isp *isp);
+static bool apple_isp_firmware_halt(struct apple_isp *isp);
 
 static void disable_irq(int irq)
 {

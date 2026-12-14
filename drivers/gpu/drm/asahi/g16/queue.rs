@@ -16,7 +16,7 @@
 //! EINVAL for a malformed layout, E2BIG beyond the largest SCS-capable UMA pool; a render
 //! whose scratch exceeds the reservation is refused (EINVAL), as on the M4 Pro. The
 //! reservation also sizes the SCS-capable render pools its VM creates for it
-//! ([`super::rt::pool_seeds`]).
+//! ([`crate::rt_scs::pool_seeds`]).
 //!
 //! QUEUE_DESTROY (dropping the queue) drains: the scheduler entity is torn down first, which
 //! waits (killable) until every accepted job has been handed to the engine; the engine then runs
@@ -261,16 +261,12 @@ impl Queue {
         sync_count: usize,
         bytes: &[u8],
         objects: Pin<&xarray::XArray<KBox<file::Object>>>,
+        outputs_published: &mut bool,
     ) -> Result {
         if sync_count > command::MAX_SYNCS {
             return Err(EINVAL);
         }
-        let parsed = command::parse_stream(
-            bytes,
-            self.cfg.num_clusters,
-            self.cfg.gpu_generation,
-            self.cfg.supports_few_primitives,
-        )?;
+        let parsed = command::parse_stream(bytes, self.cfg)?;
         if self.shared.crashed.load(Ordering::Acquire) {
             return Err(EIO);
         }
@@ -282,12 +278,12 @@ impl Queue {
         let guard = self.vm.vm.retain_first_job()?;
         let submission = prepared.validate(
             &command::Context {
+                wide_render_scs: self.cfg.wide_render_scs(),
                 vm: &self.vm.vm,
                 usc_base: self.state.usc_base,
                 active_cores: self.active_cores,
                 render_scs: self.render_scs,
-                max_tile_buffer: self.cfg.max_tile_buffer,
-                supports_few_primitives: self.cfg.supports_few_primitives,
+                cfg: self.cfg,
             },
             &mut self.proof,
         )?;
@@ -317,6 +313,7 @@ impl Queue {
             quarantined_pb_mask: self.shared.quarantined_pb_mask.load(Ordering::Acquire),
             next_pb_slot: &self.shared.next_pb_slot,
             active_render_vms: &self.shared.active_render_vms,
+            compute_seeds: self.cfg.compute_seeds,
         };
         let resources = self
             .vm
@@ -361,6 +358,7 @@ impl Queue {
         // to the scheduler so ENOMEM refuses cleanly without leaving an accepted job behind.
         // If `scheduler.push` later fails, dropping `job` signals `published` with ECANCELED.
         syncs.publish(&published)?;
+        *outputs_published = true;
         self.scheduler.push(job, self.shared.clone())?;
         // Accepted: retain bounded per-engine accounting for later submissions.
         self.accepted[command::RENDER] += submission.counts[command::RENDER];
@@ -372,7 +370,7 @@ impl Queue {
 impl crate::queue::Queue for Queue {
     /// RENDER_RAY_QUERY: the largest scratch layouts of the queue's vertex and fragment stages.
     /// A render's UMA pool serves both stages of one render at a time, so their extra pages add
-    /// up ([`super::rt::required_seeds`]).
+    /// up ([`crate::rt_scs::required_seeds`]).
     fn reserve_render_scs(&mut self, layouts: [u64; 2]) -> Result {
         if !self.cfg.supports_render_scs {
             if layouts == [0; 2] {
@@ -387,7 +385,8 @@ impl crate::queue::Queue for Queue {
             super::rt::ScratchRequest::new(layouts[0])?.pages(),
             super::rt::ScratchRequest::new(layouts[1])?.pages(),
         ];
-        super::rt::required_seeds(self.active_cores, &pages)?;
+        let geometry = super::rt::render_geometry(self.cfg.wide_render_scs());
+        crate::rt_scs::required_seeds(&geometry, self.active_cores, &pages)?;
         self.render_scs = pages;
         Ok(())
     }
@@ -403,17 +402,29 @@ impl crate::queue::Queue for Queue {
     ) -> Result {
         let sync_count = syncs.len();
         let mut syncs = Syncs::new(syncs, in_sync_count);
-        match self.submit_job(id, &mut syncs, sync_count, cmdbuf_raw, objects) {
+        let mut outputs_published = false;
+        match self.submit_job(
+            id,
+            &mut syncs,
+            sync_count,
+            cmdbuf_raw,
+            objects,
+            &mut outputs_published,
+        ) {
             Ok(()) => Ok(()),
             Err(error) => {
                 // A refused submission leaves the VM usable unless the device is lost.
                 self.vm.status.record_if_device_loss(error);
-                // No work has been accepted. A restarted ioctl must leave output
-                // syncobjs untouched; do not expose an internal restart errno fence.
-                if error != ERESTARTSYS {
+                let result = super::fence::submit_result(outputs_published, Err(error));
+                // No work has been accepted. A restarted ioctl or an unpublished memory/capacity
+                // refusal (DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED) must leave output syncobjs
+                // untouched; do not expose an internal restart or refusal errno fence.
+                if error != ERESTARTSYS
+                    && !super::fence::untouched_refusal(outputs_published, &result)
+                {
                     syncs.refuse(&self.timeline, error);
                 }
-                Err(error)
+                result
             }
         }
     }

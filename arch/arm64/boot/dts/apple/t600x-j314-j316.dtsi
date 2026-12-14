@@ -299,16 +299,16 @@
 	status = "okay";
 };
 
-&ps_atc0_common {
-	apple,always-on;
+&ps_atc0_pcie {
+	/delete-property/ apple,always-on;
 };
 
-&ps_atc1_common {
-	apple,always-on;
+&ps_atc1_pcie {
+	/delete-property/ apple,always-on;
 };
 
-&ps_atc2_common {
-	apple,always-on;
+&ps_atc2_pcie {
+	/delete-property/ apple,always-on;
 };
 
 &usb4_0_acio {
@@ -771,6 +771,8 @@
 
 /* Type-C PHYs */
 &atcphy0 {
+	apple,idle-power-off;
+
 	ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -792,6 +794,8 @@
 };
 
 &atcphy1 {
+	apple,idle-power-off;
+
 	ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -813,6 +817,8 @@
 };
 
 &atcphy2 {
+	apple,idle-power-off;
+
 	ports {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -859,8 +865,27 @@
        status = "okay";
 };
 
+&aop_audio {
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
+};
+
 &aop {
-       status = "okay";
+	status = "okay";
+
+	/*
+	 * Every 14" and 16" M1 Pro/Max MacBook Pro has the same AOP-hosted
+	 * inertial sensor. The child only binds once the AOP firmware announces
+	 * the service, and the sensor starts only with the calibration that the
+	 * bootloader copies in from the Apple device tree.
+	 */
+	accel {
+		compatible = "apple,t6000-aop-accel", "apple,aop-accel";
+	};
+
+	gyro {
+		compatible = "apple,t6000-aop-gyro", "apple,aop-gyro";
+	};
 };
 
 /* The sensor is on the logic board, in the base. */

@@ -6,6 +6,7 @@
 #ifndef __APPLE_PLANE_H__
 #define __APPLE_PLANE_H__
 
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_plane.h>
 
 #include <linux/types.h>
@@ -15,15 +16,12 @@
 struct apple_plane {
 	struct drm_plane base;
 	u32 iomfb_surf;
-	/* Reserved for the kernel camera indicator; userspace may not use it. */
-	bool indicator;
-	/* The kernel commit in flight, compared by pointer only. */
-	const struct drm_atomic_commit *indicator_commit;
 };
 
 #define to_apple_plane(x) container_of(x, struct apple_plane, base)
 
 struct dcp_fb_reference;
+struct drm_framebuffer;
 struct drm_format_info;
 struct drm_mode_fb_cmd2;
 
@@ -32,11 +30,18 @@ struct apple_plane_state {
 	struct dcp_surface surf;
 	struct dcp_rect src_rect;
 	struct dcp_rect dst_rect;
+	struct dcp_rect scaled_dst;
+	bool has_scaled_dst;
 	u64 iova;
 	struct dcp_fb_reference *retirement;
 };
 
 #define to_apple_plane_state(x) container_of(x, struct apple_plane_state, base)
+
+int apple_surface_describe(struct drm_framebuffer *fb, bool premultiplied,
+			   enum drm_color_encoding encoding, enum drm_color_range range,
+			   u32 surface_id, bool element_geometry,
+			   struct dcp_surface *surf, u64 *iova);
 
 struct drm_plane *apple_plane_init(struct drm_device *dev,
 				   unsigned long possible_crtcs,

@@ -75,6 +75,18 @@ config PHY_APPLE_DPTX
 	  This driver provides support for DisplayPort and is used on the
 	  Mac mini (M2 and M2 Pro, 2023).
 
+config PHY_APPLE_DPTX_KUNIT_TEST
+	bool "KUnit tests for Apple DPTX PHY" if !KUNIT_ALL_TESTS
+	depends on PHY_APPLE_DPTX && KUNIT
+	depends on PHY_APPLE_DPTX=m || KUNIT=y
+	default KUNIT_ALL_TESTS
+	help
+	  Build KUnit tests for the Apple DPTX PHY driver into the driver.
+	  They check T6050 probe ordering, upfront configure validation, and
+	  locking without accessing hardware.
+
+	  If unsure, say N.
+
 config PHY_APPLE_T6050_DP
 	tristate "Apple T6050 DisplayPort and Type-C combo PHY"
 	depends on ARCH_APPLE || COMPILE_TEST

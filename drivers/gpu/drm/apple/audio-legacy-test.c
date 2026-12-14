@@ -124,6 +124,8 @@ static struct snd_pcm_substream *dcpaud_legacy_setup(struct kunit *test,
 	dcpaud->dev = &pdev->dev;
 	dcpaud->dcp_dev = &pdev->dev;
 	mutex_init(&dcpaud->data_lock);
+	mutex_init(&dcpaud->runtime_lock);
+	dcpaud->runtime_live = true;
 	INIT_DELAYED_WORK(&dcpaud->void_work, dcpaud_void_work);
 	dcpaud->connected = true;
 	dcpaud->substream = sub;
@@ -423,6 +425,7 @@ static void dcpaud_legacy_unplugged_void_buffer(struct kunit *test)
 	sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
 	dcpaud->substream = sub;
 	mutex_init(&dcpaud->data_lock);
+	mutex_init(&dcpaud->runtime_lock);
 	INIT_DELAYED_WORK(&dcpaud->void_work, dcpaud_void_work);
 	KUNIT_ASSERT_EQ(test,
 			kunit_add_action_or_reset(test, dcpaud_legacy_prealloc_free, sub),
@@ -518,6 +521,7 @@ static void dcpaud_legacy_unplugged_hotplug_managed_buffer(struct kunit *test)
 	sub->stream = SNDRV_PCM_STREAM_PLAYBACK;
 	dcpaud->substream = sub;
 	mutex_init(&dcpaud->data_lock);
+	mutex_init(&dcpaud->runtime_lock);
 	INIT_DELAYED_WORK(&dcpaud->void_work, dcpaud_void_work);
 	dma->dev = dma_dev;
 	chan->device = dma;
@@ -715,6 +719,7 @@ static void dcpaud_legacy_plugged_close_unplug_reopen_vmalloc(struct kunit *test
 	dcpaud->productattrs = kunit_kzalloc(test, DCPAUD_PRODUCTATTRS_MAXSIZE, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dcpaud->productattrs);
 	mutex_init(&dcpaud->data_lock);
+	mutex_init(&dcpaud->runtime_lock);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	mutex_init(&dcpaud->link_lock);
 #endif
@@ -899,6 +904,7 @@ dcpaud_legacy_open_enodev_setup(struct kunit *test, struct dcpaud_legacy_test **
 	dcpaud->connected = true;
 	dcpaud->connection_cookie = 5;
 	mutex_init(&dcpaud->data_lock);
+	mutex_init(&dcpaud->runtime_lock);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 	mutex_init(&dcpaud->link_lock);
 #endif
@@ -1012,12 +1018,40 @@ static void dcpaud_legacy_open_enodev_keeps_held_link(struct kunit *test)
 #endif
 #endif
 
+static noinline void dcpaud_legacy_poison_stack(void)
+{
+	u8 poison[256];
+
+	memset(poison, 0xff, sizeof(poison));
+	barrier_data(poison);
+}
+
+static void dcpaud_legacy_refine_fmt_mask_zeroes_upper_bits(struct kunit *test)
+{
+	const u64 mask = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE |
+			 BIT_ULL(40);
+	struct snd_mask m;
+	unsigned int i;
+
+	snd_mask_any(&m);
+	dcpaud_legacy_poison_stack();
+	KUNIT_ASSERT_EQ(test, dcpaud_refine_fmt_mask(&m, mask), 1);
+	KUNIT_EXPECT_EQ(test, m.bits[0], lower_32_bits(mask));
+	KUNIT_EXPECT_EQ(test, m.bits[1], upper_32_bits(mask));
+	for (i = 2; i < ARRAY_SIZE(m.bits); i++)
+		KUNIT_EXPECT_EQ(test, m.bits[i], 0U);
+
+	snd_mask_any(&m);
+	KUNIT_EXPECT_EQ(test, dcpaud_refine_fmt_mask(&m, 0), -EINVAL);
+}
+
 static struct kunit_case dcpaud_legacy_cases[] = {
 	KUNIT_CASE(dcpaud_legacy_stop_waits_for_dma),
 	KUNIT_CASE(dcpaud_legacy_suspend_waits_for_dma),
 	KUNIT_CASE(dcpaud_legacy_failed_start),
 	KUNIT_CASE(dcpaud_legacy_void_takes_no_reference),
 	KUNIT_CASE(dcpaud_legacy_elements_capacity),
+	KUNIT_CASE(dcpaud_legacy_refine_fmt_mask_zeroes_upper_bits),
 	KUNIT_CASE(dcpaud_legacy_unplugged_void_buffer),
 	KUNIT_CASE(dcpaud_legacy_unplugged_hotplug_managed_buffer),
 	KUNIT_CASE(dcpaud_legacy_plugged_close_unplug_reopen_vmalloc),
