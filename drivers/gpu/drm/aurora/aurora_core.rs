@@ -8548,6 +8548,75 @@ mod tests {
     /// own renders (`an_own_overlap_prefers_its_pair`,
     /// `overlaps_on_two_own_pairs_prefer_the_newer_and_never_wait`, g17/hazard.rs:225-250), and
     /// a render joining a full pair goes to the other (`pick_for`, g17/queue/admission.rs).
+    /// Live-render overlap and recovery clear must use `render_depth(true, pairs)`
+    /// rather than dividing by `RENDER_PAIRS_MAX`: on 1-pair M5 Pro (64-slot window),
+    /// stamps 32..63 belong to pair 0, not an absent pair 1.
+    #[test]
+    fn test_render_live_pair_indexing() {
+        use queue::{clear_live_render_pair, find_live_render_overlap, Footprint, LiveRender};
+
+        let fp = |start: u64| {
+            let mut cmd = ring::DecodedCmd::zeroed();
+            cmd.attachments.ranges[0] = (start, start + 0x1000);
+            cmd.attachments.count = 1;
+            ok!(Footprint::of(&cmd))
+        };
+        let a = fp(0x10_0000);
+
+        /* 1-pair M5 Pro: 64-entry window for pair 0; pair 1 retired is u64::MAX. */
+        let mut live1: [Option<LiveRender>; 64] = [None; 64];
+        live1[45] = Some(LiveRender {
+            stamp: 45,
+            seq: 10,
+            ord: 45,
+            fs_kick: (7, 0x4500),
+            footprint: a,
+        });
+        assert_eq!(
+            find_live_render_overlap(&live1, 1, [0, u64::MAX], &a, Some(0), 0),
+            Some((0, (7, 0x4500), 45))
+        );
+        assert_eq!(
+            find_live_render_overlap(&live1, 1, [0, u64::MAX], &a, None, 0),
+            Some((0, (7, 0x4500), 45))
+        );
+        /* Clearing absent pair 1 is a no-op; clearing pair 0 clears slots 32..63 too. */
+        clear_live_render_pair(&mut live1, 1, 1);
+        assert!(live1[45].is_some());
+        clear_live_render_pair(&mut live1, 0, 1);
+        assert!(live1[45].is_none());
+
+        /* 2-pair M5 Max: two 32-entry windows (pair 0 = 0..32, pair 1 = 32..64). */
+        let mut live2: [Option<LiveRender>; 64] = [None; 64];
+        live2[5] = Some(LiveRender {
+            stamp: 5,
+            seq: 1,
+            ord: 5,
+            fs_kick: (3, 0x500),
+            footprint: a,
+        });
+        live2[32 + 9] = Some(LiveRender {
+            stamp: 9,
+            seq: 2,
+            ord: 12,
+            fs_kick: (4, 0x900),
+            footprint: a,
+        });
+        assert_eq!(
+            find_live_render_overlap(&live2, 2, [0, 0], &a, Some(0), 0),
+            Some((0, (3, 0x500), 5))
+        );
+        assert_eq!(
+            find_live_render_overlap(&live2, 2, [0, 0], &a, Some(1), 0),
+            Some((1, (4, 0x900), 12))
+        );
+        clear_live_render_pair(&mut live2, 0, 2);
+        assert!(live2[5].is_none());
+        assert!(live2[32 + 9].is_some());
+        clear_live_render_pair(&mut live2, 1, 2);
+        assert!(live2[32 + 9].is_none());
+    }
+
     #[test]
     fn test_render_join() {
         use queue::{render_join, render_pair, Footprint};

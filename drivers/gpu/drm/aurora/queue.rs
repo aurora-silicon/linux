@@ -758,12 +758,12 @@ impl Footprint {
 /// slot, its place among the queue's renders, its queue ordinal (`ring::number_cmd`), its fragment
 /// kick and its footprint.
 #[derive(Clone, Copy)]
-struct LiveRender {
-    stamp: u64,
-    seq: u64,
-    ord: u64,
-    fs_kick: (u32, u64),
-    footprint: Footprint,
+pub(crate) struct LiveRender {
+    pub(crate) stamp: u64,
+    pub(crate) seq: u64,
+    pub(crate) ord: u64,
+    pub(crate) fs_kick: (u32, u64),
+    pub(crate) footprint: Footprint,
 }
 
 /// An API pass split into streams can have no barrier between them. Look back only
@@ -806,6 +806,55 @@ pub(crate) fn render_join<'a>(
         .filter_map(|(pair, seq)| seq.map(|s| (s, pair)))
         .max()
         .map(|(_, pair)| pair)
+}
+
+/// Clear all live renders recorded for `pair` in a `pairs`-pair M5 live window
+/// (`pairs * render_depth(true, pairs)` entries).
+pub(crate) fn clear_live_render_pair(
+    live: &mut [Option<LiveRender>],
+    pair: usize,
+    pairs: usize,
+) {
+    let per_pair = render_depth(true, pairs);
+    if pair < pairs {
+        if let Some(slot) = live.get_mut(pair * per_pair..(pair + 1) * per_pair) {
+            slot.fill(None);
+        }
+    }
+}
+
+/// Find the newest unretired render in `live` (indexed as `pairs` contiguous
+/// `render_depth(true, pairs)` slices) past ordinal `after` overlapping `footprint`.
+pub(crate) fn find_live_render_overlap(
+    live: &[Option<LiveRender>],
+    pairs: usize,
+    retired: [u64; RENDER_PAIRS_MAX],
+    footprint: &Footprint,
+    pair: Option<usize>,
+    after: u64,
+) -> Option<(usize, (u32, u64), u64)> {
+    let per_pair = render_depth(true, pairs);
+    let entries = live.iter().enumerate().filter_map(|(i, e)| {
+        let p = i / per_pair;
+        if p >= pairs || p >= RENDER_PAIRS_MAX {
+            return None;
+        }
+        e.as_ref()
+            .filter(|e| {
+                pair.is_none_or(|want| want == p)
+                    && e.stamp > retired[p]
+                    && uncovered(e.ord, after)
+            })
+            .map(|e| (p, e))
+    });
+    let join = render_join(
+        footprint,
+        entries.clone().map(|(p, e)| (p, e.seq, &e.footprint)),
+    )?;
+    entries
+        .filter(|(p, e)| *p == join && footprint.overlaps(&e.footprint))
+        .max_by_key(|(_, e)| e.seq)
+        .map(|(p, e)| (p, e.fs_kick, e.ord))
 }
 
 /// Whether a KICK that keeps compute commands for the backlog worker takes a QID claim for a
@@ -6674,10 +6723,9 @@ impl QueueInner {
 
     /// Forget the renders in flight recorded for `pair`: a recovery killed them, or the pair's
     /// graph went.
-    fn forget_live(&mut self, pair: usize) {
+    fn forget_live(&mut self, pair: usize, pairs: usize) {
         if let Some(live) = self.render_live.as_mut() {
-            let per_pair = live.len() / RENDER_PAIRS_MAX;
-            live[pair * per_pair..(pair + 1) * per_pair].fill(None);
+            clear_live_render_pair(live, pair, pairs);
         }
     }
 
@@ -9831,8 +9879,9 @@ impl Queue {
                         if g.last_sksm_reset_gen != prep_rgen {
                             g.last_sksm_reset_gen = prep_rgen;
                             self.keep_surviving_kicks(&mut g);
-                            g.forget_live(0);
-                            g.forget_live(1);
+                            let pairs = self.spec.render_pairs();
+                            g.forget_live(0, pairs);
+                            g.forget_live(1, pairs);
                         }
                         if is_compute {
                             if comp_ch == 0 && g.sksm_compute.is_none() {
@@ -13548,31 +13597,20 @@ impl Queue {
         after: u64,
     ) -> Option<(usize, (u32, u64), u64)> {
         let live = g.render_live.as_ref()?;
-        let per_pair = live.len() / RENDER_PAIRS_MAX;
         let retired = [
             self.render_stamp_slot.retired_lockless(),
             g.render_sibling
                 .as_ref()
                 .map_or(u64::MAX, |sib| sib.slot.retired_lockless()),
         ];
-        let entries = live.iter().enumerate().filter_map(|(i, e)| {
-            let p = i / per_pair;
-            e.as_ref()
-                .filter(|e| {
-                    pair.is_none_or(|want| want == p)
-                        && e.stamp > retired[p]
-                        && uncovered(e.ord, after)
-                })
-                .map(|e| (p, e))
-        });
-        let join = render_join(
+        find_live_render_overlap(
+            live,
+            self.spec.render_pairs(),
+            retired,
             footprint,
-            entries.clone().map(|(p, e)| (p, e.seq, &e.footprint)),
-        )?;
-        entries
-            .filter(|(p, e)| *p == join && footprint.overlaps(&e.footprint))
-            .max_by_key(|(_, e)| e.seq)
-            .map(|(p, e)| (p, e.fs_kick, e.ord))
+            pair,
+            after,
+        )
     }
 
     /// Whether render pair `pair` of `g` has renders in flight.
@@ -13953,7 +13991,7 @@ impl Queue {
                         g.render_sibling_claimed = false;
                         g.last_fs_kick[1] = None;
                         g.render_order[1] = 0;
-                        g.forget_live(1);
+                        g.forget_live(1, q.spec.render_pairs());
                         Some(g.render_sibling.take())
                     }
                     _ => None,
