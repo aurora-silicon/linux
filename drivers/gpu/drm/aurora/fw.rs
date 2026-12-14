@@ -3351,7 +3351,8 @@ pub(crate) struct Firmware {
     /// Both ASC CPUs are stopped (`shutdown`): firmware runs nothing any more.
     halted: AtomicBool,
     fault_count: AtomicU64,
-    /// Number of SGX fault banks (derived from live cluster count, 1..=8).
+    /// Number of SGX fault banks scanned via `0xd800` (from `ChipSpec::fault_banks`; `0` means
+    /// read-only `SGX+0xd8c0`/`0xd8c8` without touching the `0xd800` selector).
     fault_banks: usize,
     fw_event_log_budget: AtomicU32,
     fw_event_log_last_tick: AtomicU64,
@@ -5262,11 +5263,22 @@ impl Firmware {
                             select_unambiguous_fault(&entries[..n])
                         };
                         let (finfo, faddr, fault_conflict) =
-                            if self.fault_banks == 0
-                                || self.sgx_base.is_null()
-                                || self.sgx_size <= 0xd8d0
-                            {
+                            if self.sgx_base.is_null() || self.sgx_size <= 0xd8d0 {
                                 (0, 0, false)
+                            } else if self.fault_banks == 0 {
+                                /* SKSM chips without a Classic bank-selector inventory: read
+                                 * `SGX+0xd8c0`/`0xd8c8` directly without writing `0xd800` so
+                                 * `g17p_restart_verdict()` and `m5_restart_verdict()` still get
+                                 * live fault info and ASID blame. */
+                                (
+                                    core::ptr::read_volatile(
+                                        self.sgx_base.add(0xd8c0).cast::<u64>(),
+                                    ),
+                                    core::ptr::read_volatile(
+                                        self.sgx_base.add(0xd8c8).cast::<u64>(),
+                                    ),
+                                    false,
+                                )
                             } else if self.spec.has_flag(CHIP_F_IDLE_POWER_OFF) {
                                 self.uat
                                     .while_gpu_powered(CLASSIC_HANDOFF_POWERED, read_faults)

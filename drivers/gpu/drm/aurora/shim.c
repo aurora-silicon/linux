@@ -3601,7 +3601,7 @@ u32 aurora_shim_pcore_wait_util_min(void)
 		if (cap < max_cap && cap > second_cap)
 			second_cap = cap;
 	}
-	if (!second_cap || max_cap <= second_cap)
+	if (!second_cap || max_cap <= second_cap || max_cap <= 512)
 		return 512;
 	return clamp_t(u32, (second_cap + max_cap) / 2, 512, max_cap - 1);
 }
