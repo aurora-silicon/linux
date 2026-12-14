@@ -66,7 +66,9 @@ Description:
 			Number of reserved rows at the top edge omitted in
 			notch-free timing (0 when the panel has no notch).
 		safe_area <x> <y> <width> <height>
-			Unobstructed safe rectangle in full-panel native pixels.
+			Unobstructed safe rectangle in full-panel native pixels,
+			clear of both reserved notch rows and rounded display
+			corners.
 		cutout <x> <y> <width> <height> <top_radius> <bottom_radius> <join_left> <join_right>
 			Camera cutout bounding box, corner radii, and concave
 			top-edge join fillet radii in full-panel native pixels.

@@ -1820,7 +1820,7 @@ static ssize_t panel_geometry_show(struct device *kdev, struct device_attribute 
 	width_mm = dcp->panel.width_mm > 0 ? dcp->panel.width_mm : 0;
 	height_mm = dcp->panel.full_height_mm > 0 ? dcp->panel.full_height_mm :
 		    (dcp->panel.height_mm > 0 ? dcp->panel.height_mm : 0);
-	adj_mm = dcp->notch_rows ?
+	adj_mm = (dcp->notch_rows && height_mm) ?
 		 dcp_notch_free_mm(height_mm, dcp->panel.adj_height_mm,
 				   g->panel_height, g->panel_height - dcp->notch_rows) :
 		 0;

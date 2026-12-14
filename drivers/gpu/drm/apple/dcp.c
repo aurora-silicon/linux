@@ -9526,7 +9526,7 @@ static void dcp_read_notch(struct apple_dcp *dcp)
 			dev_warn(dcp->dev, "invalid panel cutout join radius\n");
 		}
 	}
-	geo.safe_top = dcp->notch_rows;
+	dcp_panel_default_safe_insets(&geo, dcp->notch_rows);
 	if (of_property_present(np, "apple,panel-safe-insets")) {
 		u32 cells[4];
 
@@ -9535,7 +9535,7 @@ static void dcp_read_notch(struct apple_dcp *dcp)
 						cells, ARRAY_SIZE(cells)) &&
 		    dcp_panel_safe_insets_valid(cells[0], cells[1], cells[2], cells[3],
 						geo.panel_width, geo.panel_height,
-						dcp->notch_rows)) {
+						dcp->notch_rows, &geo.corners)) {
 			geo.safe_top = cells[0];
 			geo.safe_bottom = cells[1];
 			geo.safe_left = cells[2];
