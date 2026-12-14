@@ -14331,4 +14331,28 @@ mod tests {
         assert!(!vm::should_evict_abandoned_vm(true, false, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, true, false, 0));
     }
+
+    #[test]
+    fn test_classic_share_budget_contention() {
+        assert!(!fw::classic_share_contended(None, 1_000_000_000));
+        let t0 = 1_000_000_000u64;
+        assert!(fw::classic_share_contended(Some(t0), t0));
+        assert!(fw::classic_share_contended(
+            Some(t0),
+            t0 + fw::CLASSIC_SHARE_WINDOW_NS - 1
+        ));
+        assert!(!fw::classic_share_contended(
+            Some(t0),
+            t0 + fw::CLASSIC_SHARE_WINDOW_NS
+        ));
+
+        /* Uncontended: stacking a second compute flight is permitted. */
+        assert!(!fw::classic_compute_share_capped(false, true, false));
+        assert!(!fw::classic_compute_share_capped(false, false, true));
+        /* Contended: first compute flight is always permitted; a second flight while one is
+         * active or publishing is held back so waiting VMs can enter between commands. */
+        assert!(!fw::classic_compute_share_capped(true, false, false));
+        assert!(fw::classic_compute_share_capped(true, true, false));
+        assert!(fw::classic_compute_share_capped(true, false, true));
+    }
 }

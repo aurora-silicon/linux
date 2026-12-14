@@ -835,6 +835,9 @@ pub(crate) struct ClassicEngineTrack {
     /// The queue whose render priming its pair's parameter buffer waits for the engine to drain,
     /// and the fence it waits for: no other queue publishes meanwhile (`drain_holder`).
     drain_for: Option<ClassicWaiter>,
+    /// When a command of one VM was last held behind another VM's work (drm/asahi #5417
+    /// `contended_ns`): symmetric compute share budget contention signal.
+    contended_ns: Option<u64>,
 }
 
 /// The queue a Classic claim is for and its priority class: `REALTIME - priority` (HIGH 1, MEDIUM
@@ -859,6 +862,29 @@ struct ClassicWaiter {
 /// How long a waiter that waits for no fence stays ahead of lower classes: its worker retries
 /// within this once its blocker is gone; one that stopped (its kick ended) falls out after it.
 pub(crate) const CLASSIC_WAITER_GRACE_NS: u64 = 20_000_000;
+
+/// Duration a Classic engine stays contended after another VM waits behind published work
+/// (drm/asahi #5417 `SHARE_WINDOW_NS = 500 ms`, bridging typing/scrolling compositor pauses).
+pub(crate) const CLASSIC_SHARE_WINDOW_NS: u64 = 500_000_000;
+
+/// Whether the Classic compute share budget is currently contended at `now`.
+pub(crate) const fn classic_share_contended(contended_ns: Option<u64>, now: u64) -> bool {
+    match contended_ns {
+        Some(at) => now.saturating_sub(at) < CLASSIC_SHARE_WINDOW_NS,
+        None => false,
+    }
+}
+
+/// Whether a Classic compute claim of `vm_id` must wait behind its own in-flight compute while
+/// the engine is contended (`contended == true`): caps to 1 in-flight compute so waiting VMs
+/// (e.g. a compositor) can enter between commands (drm/asahi #5417).
+pub(crate) const fn classic_compute_share_capped(
+    contended: bool,
+    own_active: bool,
+    own_publishing: bool,
+) -> bool {
+    contended && (own_active || own_publishing)
+}
 
 /// Whether a waiter still counts: while its fence (`waits`: `Some(signalled)`) is unsignalled,
 /// and for `CLASSIC_WAITER_GRACE_NS` after `since` without one.
@@ -934,7 +960,16 @@ impl ClassicEngineTrack {
             waiting: KVec::new(),
             initbm: None,
             drain_for: None,
+            contended_ns: None,
         }
+    }
+
+    fn note_contention(&mut self, now: u64) {
+        self.contended_ns = Some(now);
+    }
+
+    fn is_contended(&self, now: u64) -> bool {
+        classic_share_contended(self.contended_ns, now)
     }
 
     /// Whether another queue's render priming its pair's parameter buffer waits for the engine
@@ -7809,14 +7844,28 @@ impl Firmware {
         other_vms_fences(&mut tr.active_comps, vm_id, &mut to_wait);
         other_vms_fences(&mut tr.active_renders, vm_id, &mut to_wait);
         if let Some(f) = to_wait {
+            tr.note_contention(now);
             tr.note_waiter(turn, vm_id, Some(f.clone()), now);
             return Ok(ClassicClaim::Blocked(Some(f)));
         }
         if tr.pub_comps.iter().any(|&id| id != vm_id)
             || tr.pub_renders.iter().any(|&id| id != vm_id)
         {
+            tr.note_contention(now);
             tr.note_waiter(turn, vm_id, None, now);
             return Ok(ClassicClaim::Blocked(None));
+        }
+        /* While another VM recently contended for the engine, keep at most one compute flight
+         * active per VM so waiting compositor frames enter between compute commands (#5417). */
+        let own_comp = tr
+            .active_comps
+            .iter()
+            .rev()
+            .find(|(id, f)| *id == vm_id && !shim::fence_is_signaled(f.raw()))
+            .map(|(_, f)| f.clone());
+        let own_pub = tr.pub_comps.contains(&vm_id);
+        if classic_compute_share_capped(tr.is_contended(now), own_comp.is_some(), own_pub) {
+            return Ok(ClassicClaim::Blocked(own_comp));
         }
         tr.active_rt
             .retain(|(_, f)| !shim::fence_is_signaled(f.raw()));
@@ -7909,10 +7958,14 @@ impl Firmware {
         }
         let peer = tr.render_blockers(vm_id, mesh, &mut to_wait);
         if let Some(f) = to_wait {
+            tr.note_contention(now);
             tr.note_waiter(turn, vm_id, Some(f.clone()), now);
             return Ok(ClassicClaim::Blocked(Some(f)));
         }
         if peer || tr.outranked(vm_id, turn.prio) {
+            if peer {
+                tr.note_contention(now);
+            }
             /* Another VM publishing, or a higher class of another VM waiting: it goes first. */
             tr.note_waiter(turn, vm_id, None, now);
             return Ok(ClassicClaim::Blocked(None));
