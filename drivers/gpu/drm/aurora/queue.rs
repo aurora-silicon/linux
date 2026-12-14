@@ -3182,6 +3182,23 @@ fn zero_fw_obj_except(obj: &FwObj, keep_off: usize, keep_len: usize) {
     obj.clean_all();
 }
 
+fn seed_pointer_blocks(buf: &mut [u8], offsets: [usize; 2], v26: bool) {
+    for off in offsets {
+        let block = &mut buf[off..off + 0x80];
+        if v26 {
+            cmd::encode_sksm_pointer_block_v25g83(block);
+        } else {
+            cmd::encode_sksm_pointer_block(block);
+        }
+    }
+}
+
+enum RenderProducers {
+    Fragment,
+    Tiling,
+    Both,
+}
+
 /// Byte offset of the KickEntry for kick timestamp `ts` in a 256-entry kick ring.
 #[inline]
 fn kick_entry_off(ts: u64) -> usize {
@@ -3981,17 +3998,7 @@ impl SksmComputeGraph {
         // SAFETY: `graph` is 48 KiB coherent DMA memory.
         unsafe {
             let gs = core::slice::from_raw_parts_mut(graph.cpu, 0xc000);
-            if is_v26b123 {
-                cmd::encode_sksm_pointer_block_v25g83(&mut gs[0x0100..0x0180]);
-                cmd::encode_sksm_pointer_block_v25g83(
-                    &mut gs[SKSM_GRAPH_CURSORS_OFF..SKSM_GRAPH_CURSORS_OFF + 0x80],
-                );
-            } else {
-                cmd::encode_sksm_pointer_block(&mut gs[0x0100..0x0180]);
-                cmd::encode_sksm_pointer_block(
-                    &mut gs[SKSM_GRAPH_CURSORS_OFF..SKSM_GRAPH_CURSORS_OFF + 0x80],
-                );
-            }
+            seed_pointer_blocks(gs, [0x0100, SKSM_GRAPH_CURSORS_OFF], is_v26b123);
             put_u64(gs, 0x0208, gva + 0x0200);
             cmd::encode_sksm_queue_record(
                 &mut gs[0x0000..0x00c0],
@@ -5528,34 +5535,21 @@ impl SksmRenderGraph {
             // SAFETY: `queues` is 0x1c000 bytes coherent DMA memory.
             unsafe {
                 let qs = core::slice::from_raw_parts_mut(queues.cpu, 0x1c000);
-                if is_v26b123 {
-                    cmd::encode_sksm_pointer_block_v25g83(&mut qs[0x9000..0x9080]);
-                    cmd::encode_sksm_pointer_block_v25g83(&mut qs[0x9080..0x9100]);
-                } else {
-                    cmd::encode_sksm_pointer_block(&mut qs[0x9000..0x9080]);
-                    cmd::encode_sksm_pointer_block(&mut qs[0x9080..0x9100]);
-                }
+                seed_pointer_blocks(qs, [0x9000, 0x9080], is_v26b123);
                 put_u64(qs, 0xa008, qbase + 0xa000);
-                cmd::encode_sksm_queue_record(
-                    &mut qs[ta_qoff..ta_qoff + qrec_stride],
-                    is_m5,
-                    qbase + 0x9000,
-                    qbase + 0xc000,
-                    work_head_va,
-                    scheduler_va,
-                    policy,
-                    owner_pid,
-                );
-                cmd::encode_sksm_queue_record(
-                    &mut qs[fs_qoff..fs_qoff + qrec_stride],
-                    is_m5,
-                    qbase + 0x9080,
-                    qbase + 0x10000,
-                    work_head_va,
-                    scheduler_va,
-                    policy,
-                    owner_pid,
-                );
+                for (off, cursors, items) in [(ta_qoff, 0x9000, 0xc000), (fs_qoff, 0x9080, 0x10000)]
+                {
+                    cmd::encode_sksm_queue_record(
+                        &mut qs[off..off + qrec_stride],
+                        is_m5,
+                        qbase + cursors,
+                        qbase + items,
+                        work_head_va,
+                        scheduler_va,
+                        policy,
+                        owner_pid,
+                    );
+                }
             }
             queues.clean_all();
 
@@ -5719,45 +5713,21 @@ impl SksmRenderGraph {
         self.fs_item_prod = (self.fs_item_prod + 1) % SKSM_ITEM_RING_ENTRIES;
     }
 
-    fn publish_fs_item_prod(&self) {
+    /// M5 publishes both producers under one pair of barriers, fragment first.
+    #[inline(always)]
+    fn publish_item_prods(&self, stages: RenderProducers) {
         shim::dsb_sy();
-        let prod_off = 0x9080 + cmd::sksm_pointer_prod_off(self.is_v26b123);
-        // SAFETY: `prod_off + 4 <= 0x1c000`.
+        let rel = cmd::sksm_pointer_prod_off(self.is_v26b123);
+        // SAFETY: both pointer blocks lie within queues[0x9000..0x9100].
         unsafe {
-            core::ptr::write_volatile(
-                self.queues.cpu.add(prod_off).cast::<u32>(),
-                self.fs_item_prod.to_le(),
-            );
-        }
-        shim::dsb_sy();
-    }
-
-    fn publish_ta_item_prod(&self) {
-        shim::dsb_sy();
-        let prod_off = 0x9000 + cmd::sksm_pointer_prod_off(self.is_v26b123);
-        // SAFETY: `prod_off + 4 <= 0x1c000`.
-        unsafe {
-            core::ptr::write_volatile(
-                self.queues.cpu.add(prod_off).cast::<u32>(),
-                self.ta_item_prod.to_le(),
-            );
-        }
-        shim::dsb_sy();
-    }
-
-    fn publish_item_prods(&self) {
-        shim::dsb_sy();
-        let prod_rel = cmd::sksm_pointer_prod_off(self.is_v26b123);
-        // SAFETY: `0x9000..0x9100` lies inside `queues`.
-        unsafe {
-            core::ptr::write_volatile(
-                self.queues.cpu.add(0x9080 + prod_rel).cast::<u32>(),
-                self.fs_item_prod.to_le(),
-            );
-            core::ptr::write_volatile(
-                self.queues.cpu.add(0x9000 + prod_rel).cast::<u32>(),
-                self.ta_item_prod.to_le(),
-            );
+            if !matches!(stages, RenderProducers::Tiling) {
+                let fs = self.queues.cpu.add(0x9080 + rel).cast::<u32>();
+                core::ptr::write_volatile(fs, self.fs_item_prod.to_le());
+            }
+            if !matches!(stages, RenderProducers::Fragment) {
+                let ta = self.queues.cpu.add(0x9000 + rel).cast::<u32>();
+                core::ptr::write_volatile(ta, self.ta_item_prod.to_le());
+            }
         }
         shim::dsb_sy();
     }
@@ -7356,6 +7326,75 @@ pub(crate) fn render_scs_pages(
 }
 
 impl Queue {
+    #[inline]
+    fn sksm_target_layout(&self, cmd: &DecodedCmd) -> SksmTargetLayout {
+        SksmTargetLayout::new_for(&cmd.render, self.num_clusters, !self.spec.is_sksm_v26b123())
+    }
+
+    #[inline]
+    fn register_mailbox(&self, qid: u32, kick_gva: u64, dm: u64, prio: u8, error: &str) {
+        self.fw.published_or_lost(
+            self.fw
+                .sksm_register_ksm_queue_mailbox(qid, kick_gva, dm, prio),
+            error,
+        );
+    }
+
+    /// TA owns the PB. M5 puts its PB slot in the fragment QID field too.
+    #[inline(always)]
+    fn encode_render_configs(
+        &self,
+        sr: &SksmRenderGraph,
+        cfg: &mut [u8],
+        install: bool,
+        seeds: [u64; 2],
+    ) {
+        let fragment = if sr.is_m5 { sr.pb_slot } else { sr.fs_qid };
+        let encode = |dst: &mut [u8], dm, kick, ring, qid, seed| {
+            let ta = dm == 0;
+            cmd::encode_sksm_queue_config(
+                dst,
+                kick,
+                ring,
+                qid,
+                install,
+                self.policy.prio,
+                dm,
+                self.policy.policy,
+                self.vm.asid(),
+                sr.fl_ctrl.gpu_va,
+                sr.fl_gen,
+                sr.fl_slot,
+                sr.ctx.scheduler_va(),
+                sr.ctx.qos_id(),
+                true,
+                sr.owner_pid,
+                if ta { sr.pb_graph.gpu_va } else { 0 },
+                if ta { sr.pb_token } else { u64::MAX },
+                if ta { sr.pb_slot } else { u32::MAX },
+                if ta { fragment } else { u32::MAX },
+                Some(seed),
+                true,
+            );
+        };
+        encode(
+            &mut cfg[..0xc0],
+            0,
+            sr.ta_kick_gva,
+            sr.ta_kick_ring.gpu_va,
+            sr.ta_qid,
+            seeds[0],
+        );
+        encode(
+            &mut cfg[0x100..],
+            1,
+            sr.fs_kick_gva,
+            sr.fs_kick_ring.gpu_va,
+            sr.fs_qid,
+            seeds[1],
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
@@ -8132,64 +8171,12 @@ impl Queue {
             } else {
                 init_seed
             };
-            let scheduler_va = sr.ctx.scheduler_va();
-            let pb_va = sr.pb_graph.gpu_va;
-            // SAFETY: `records.cpu` covers `0x200` bytes.
-            unsafe {
-                let ta_cfg = core::slice::from_raw_parts_mut(sr.records.cpu, 0xc0);
-                cmd::encode_sksm_queue_config(
-                    ta_cfg,
-                    sr.ta_kick_gva,
-                    sr.ta_kick_ring.gpu_va,
-                    sr.ta_qid,
-                    !reconfig,
-                    prio,
-                    0, /* TA */
-                    self.policy.policy,
-                    self.vm.asid(),
-                    sr.fl_ctrl.gpu_va,
-                    sr.fl_gen,
-                    sr.fl_slot,
-                    scheduler_va,
-                    sr.ctx.qos_id(),
-                    true,
-                    sr.owner_pid,
-                    pb_va,
-                    sr.pb_token,
-                    sr.pb_slot,
-                    sr.pb_slot, /* M5 puts pb_slot in fragment_qid */
-                    Some(ta_seed),
-                    true,
-                );
-                let fs_cfg = core::slice::from_raw_parts_mut(sr.records.cpu.add(0x100), 0xc0);
-                cmd::encode_sksm_queue_config(
-                    fs_cfg,
-                    sr.fs_kick_gva,
-                    sr.fs_kick_ring.gpu_va,
-                    sr.fs_qid,
-                    !reconfig,
-                    prio,
-                    1, /* FS */
-                    self.policy.policy,
-                    self.vm.asid(),
-                    sr.fl_ctrl.gpu_va,
-                    sr.fl_gen,
-                    sr.fl_slot,
-                    scheduler_va,
-                    sr.ctx.qos_id(),
-                    true,
-                    sr.owner_pid,
-                    0,
-                    u64::MAX,
-                    u32::MAX,
-                    u32::MAX,
-                    Some(init_seed),
-                    true,
-                );
-            }
+            // SAFETY: the two configuration records occupy the first 0x1c0 bytes.
+            let cfg = unsafe { core::slice::from_raw_parts_mut(sr.records.cpu, 0x1c0) };
+            self.encode_render_configs(sr, cfg, !reconfig, [ta_seed, init_seed]);
             sr.append_ta_item(ta_cfg_va);
             sr.append_fs_item(fs_cfg_va);
-            sr.publish_item_prods();
+            sr.publish_item_prods(RenderProducers::Both);
             let ring = 1u8 << prio;
             self.fw.submit_sksm_work_pair_m5(
                 &mut room,
@@ -9063,11 +9050,7 @@ impl Queue {
                             }
                         }
                     } else if !is_compute {
-                        let layout = SksmTargetLayout::new_for(
-                            &cmd.render,
-                            self.num_clusters,
-                            !self.spec.is_sksm_v26b123(),
-                        );
+                        let layout = self.sksm_target_layout(cmd);
                         if g.sksm_render.is_none() {
                             return Err(ENOMEM);
                         }
@@ -10240,13 +10223,17 @@ impl Queue {
                                 own_qid,
                                 &mut comp_deps[comp_deps_len..],
                             );
-                            let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
+                            let ke_off = kick_entry_off(kick_ts);
                             // SAFETY: `ke_off + 0x200 <= 0x20000`.
                             unsafe {
                                 let ke = core::slice::from_raw_parts_mut(
                                     sc.kick_ring.cpu.add(ke_off),
                                     0x200,
                                 );
+                                let deps = &comp_deps[..comp_deps_len];
+                                let queue_va = sc.graph.gpu_va;
+                                let asid = self.vm.asid();
+                                let scs = cmd.compute_ray.scratch();
                                 if is_v26b123 {
                                     cmd::encode_sksm_kick_entry_v25f84(
                                         ke,
@@ -10254,13 +10241,13 @@ impl Queue {
                                         prio,
                                         kick_ts,
                                         parent_ts,
-                                        &comp_deps[..comp_deps_len],
+                                        deps,
                                         desc_fw_va,
                                         desc_low_va,
-                                        sc.graph.gpu_va,
+                                        queue_va,
                                         qos_slot,
-                                        self.vm.asid(),
-                                        cmd.compute_ray.scratch(),
+                                        asid,
+                                        scs,
                                     );
                                 } else {
                                     cmd::encode_sksm_kick_entry(
@@ -10270,16 +10257,16 @@ impl Queue {
                                         kick_ts,
                                         parent_ts,
                                         parent_pipelined,
-                                        &comp_deps[..comp_deps_len],
+                                        deps,
                                         desc_fw_va,
                                         desc_low_va,
-                                        sc.graph.gpu_va,
+                                        queue_va,
                                         qos_slot,
-                                        self.vm.asid(),
+                                        asid,
                                         is_m5,
                                         is_m5 && crate::chip::m5_board().g17d_forms,
                                         matrix_ops,
-                                        cmd.compute_ray.scratch(),
+                                        scs,
                                     );
                                 }
                                 if let Some(count) = mcache_count {
@@ -10321,21 +10308,14 @@ impl Queue {
                                         u64::MAX,
                                         u32::MAX,
                                         u32::MAX,
-                                        if is_m5 && is_first {
-                                            Some(prev_ts)
-                                        } else {
-                                            None
-                                        },
+                                        (is_m5 && is_first).then_some(prev_ts),
                                         is_m5 || cfg_update,
                                     );
                                 }
+                                let ann = core::slice::from_raw_parts_mut(rbase.add(0x800), 0x40);
                                 if is_m5 {
-                                    let notif =
-                                        core::slice::from_raw_parts_mut(rbase.add(0x800), 0x40);
-                                    cmd::encode_sksm_kick_predecessor(notif, comp_qid, kick_ts);
+                                    cmd::encode_sksm_kick_predecessor(ann, comp_qid, kick_ts);
                                 } else {
-                                    let ann =
-                                        core::slice::from_raw_parts_mut(rbase.add(0x800), 0x40);
                                     cmd::encode_sksm_kick_announce(ann, comp_qid, prio, 2, kick_ts);
                                     if is_first {
                                         /* Names the same parent as the kick entry, as stock's
@@ -10379,80 +10359,58 @@ impl Queue {
                                         }
                                     }
                                 }
-                                self.fw.sksm_qos_publish(
-                                    &comp_slot,
-                                    stamp_val,
-                                    &[QosOwner {
-                                        qid: comp_qid as u8,
-                                        qos: qos_slot as u8,
-                                        dm: 2,
-                                    }],
-                                    scheduler_va,
-                                    qos_class,
-                                    qos_share,
-                                );
+                            }
+                            self.fw.sksm_qos_publish(
+                                &comp_slot,
+                                stamp_val,
+                                &[QosOwner {
+                                    qid: comp_qid as u8,
+                                    qos: qos_slot as u8,
+                                    dm: 2,
+                                }],
+                                scheduler_va,
+                                qos_class,
+                                qos_share,
+                            );
+                            if !is_m5 {
                                 if is_v26b123 && sc.registered != Some(prio) {
-                                    self.fw.published_or_lost(
-                                        self.fw.sksm_register_ksm_queue_mailbox(
-                                            comp_qid,
-                                            sc.kick_gva,
-                                            2,
-                                            prio,
-                                        ),
+                                    self.register_mailbox(
+                                        comp_qid,
+                                        sc.kick_gva,
+                                        2,
+                                        prio,
                                         "compute KSM mailbox register refused",
                                     );
                                     sc.registered = Some(prio);
                                 }
                                 sc.append_item(desc_fw_va);
-                                if emit_cfg {
-                                    sc.append_item(cfg_va);
-                                }
-                                sc.append_item(ann_va);
-                                if is_first {
-                                    sc.append_item(pred_va);
-                                }
-                                sc.publish_item_prod();
-                                sc.rec_item_end[rslot] = Some(sc.item_prod);
-                                sc.desc_item_end[dslot] = Some(sc.item_prod);
-                                /* First on its ring: the queue's first kick of this class. */
-                                let ring = 1u8 << prio;
-                                self.fw.submit_sksm_work_slot(
-                                    sk_room,
-                                    sc.graph.gpu_va,
-                                    comp_qid,
-                                    sc.item_prod as u16,
-                                    sc.started & ring == 0,
-                                );
+                            }
+                            if is_m5 || emit_cfg {
+                                sc.append_item(cfg_va);
+                            }
+                            sc.append_item(ann_va);
+                            if !is_m5 && is_first {
+                                sc.append_item(pred_va);
+                            }
+                            sc.publish_item_prod();
+                            sc.rec_item_end[rslot] = Some(sc.item_prod);
+                            sc.desc_item_end[dslot] = Some(sc.item_prod);
+                            /* Only the first non-M5 kick of this class opens its ring. */
+                            let ring = if is_m5 { 0 } else { 1u8 << prio };
+                            self.fw.submit_sksm_work_slot(
+                                sk_room,
+                                sc.graph.gpu_va,
+                                comp_qid,
+                                sc.item_prod as u16,
+                                !is_m5 && sc.started & ring == 0,
+                            );
+                            if !is_m5 {
                                 sc.started |= ring;
                                 self.fw.published_or_lost(
                                     self.fw.ring_sksm_mailbox_doorbell(2, prio),
                                     "compute doorbell refused",
                                 );
                             } else {
-                                self.fw.sksm_qos_publish(
-                                    &comp_slot,
-                                    stamp_val,
-                                    &[QosOwner {
-                                        qid: comp_qid as u8,
-                                        qos: qos_slot as u8,
-                                        dm: 2,
-                                    }],
-                                    scheduler_va,
-                                    qos_class,
-                                    qos_share,
-                                );
-                                sc.append_item(cfg_va);
-                                sc.append_item(ann_va);
-                                sc.publish_item_prod();
-                                sc.rec_item_end[rslot] = Some(sc.item_prod);
-                                sc.desc_item_end[dslot] = Some(sc.item_prod);
-                                self.fw.submit_sksm_work_slot(
-                                    sk_room,
-                                    sc.graph.gpu_va,
-                                    comp_qid,
-                                    sc.item_prod as u16,
-                                    false,
-                                );
                                 self.fw.published_or_lost(
                                     self.fw.sksm_submit_m5_compute(
                                         comp_qid,
@@ -11105,9 +11063,9 @@ impl Queue {
                         let g17d = is_m5 && crate::chip::m5_board().g17d_forms;
                         let SksmPolicy {
                             prio,
-                            policy,
                             qos_class: row_qos_class,
                             qos_share,
+                            ..
                         } = self.policy;
                         let qos_slot = sr.ctx.qos_id();
                         let scheduler_va = sr.ctx.scheduler_va();
@@ -11417,49 +11375,27 @@ impl Queue {
                             ray: cmd.render_ray,
                         };
 
-                        let (ta_rce, fs_rce) = if let Some(tpl) = sr.template.as_deref_mut() {
-                            if is_m5 {
-                                // SAFETY: `desc_off + 0x8000 <= descriptors.size`; the slot's
-                                // commands are the host's until the kick below names them.
-                                let (ta_dst, fs_dst) = unsafe {
-                                    let ta = sr.descriptors.cpu.add(desc_off);
-                                    (
-                                        &mut *ta.cast::<[u8; template::TA_BYTES]>(),
-                                        &mut *ta
-                                            .add(template::FRAGMENT_OFFSET)
-                                            .cast::<[u8; template::FRAGMENT_BYTES]>(),
-                                    )
-                                };
-                                template::encode(ta_dst, fs_dst, rslot, &rargs, tpl).0
-                            } else {
-                                // SAFETY: `desc_off + 0x8000 <= descriptors.size`; the slot's
-                                // commands are the host's until the kick below names them.
-                                let (ta_dst, fs_dst) = unsafe {
-                                    let ta = sr.descriptors.cpu.add(desc_off);
-                                    (
-                                        &mut *ta.cast::<[u8; template::G17P_TA_BYTES]>(),
-                                        &mut *ta
-                                            .add(template::FRAGMENT_OFFSET)
-                                            .cast::<[u8; template::FRAGMENT_BYTES]>(),
-                                    )
-                                };
-                                template::encode_g17p(ta_dst, fs_dst, rslot, &rargs, tpl).0
-                            }
-                        } else {
-                            // SAFETY: `desc_off + 0x8000 <= descriptors.size`.
-                            unsafe {
-                                let ta_dst = core::slice::from_raw_parts_mut(
-                                    sr.descriptors.cpu.add(desc_off),
-                                    0x1000,
-                                );
-                                let fs_dst = core::slice::from_raw_parts_mut(
-                                    sr.descriptors.cpu.add(desc_off + 0x4000),
-                                    0x3000,
-                                );
-                                if is_v26b123 {
-                                    cmd::encode_sksm_render_v25g83(ta_dst, fs_dst, &rargs)
+                        // SAFETY: the slot is host-owned until publication. TA occupies at most
+                        // 0x1000 bytes, FS at most 0x3000 at +0x4000, within the 0x8000-byte slot.
+                        let (ta_rce, fs_rce) = unsafe {
+                            let ta = sr.descriptors.cpu.add(desc_off);
+                            let fs = ta.add(template::FRAGMENT_OFFSET);
+                            if let Some(tpl) = sr.template.as_deref_mut() {
+                                let fs = &mut *fs.cast::<[u8; template::FRAGMENT_BYTES]>();
+                                if is_m5 {
+                                    let ta = &mut *ta.cast::<[u8; template::TA_BYTES]>();
+                                    template::encode(ta, fs, rslot, &rargs, tpl).0
                                 } else {
-                                    cmd::encode_sksm_render_g17p(ta_dst, fs_dst, &rargs)
+                                    let ta = &mut *ta.cast::<[u8; template::G17P_TA_BYTES]>();
+                                    template::encode_g17p(ta, fs, rslot, &rargs, tpl).0
+                                }
+                            } else {
+                                let ta = core::slice::from_raw_parts_mut(ta, 0x1000);
+                                let fs = core::slice::from_raw_parts_mut(fs, 0x3000);
+                                if is_v26b123 {
+                                    cmd::encode_sksm_render_v25g83(ta, fs, &rargs)
+                                } else {
+                                    cmd::encode_sksm_render_g17p(ta, fs, &rargs)
                                 }
                             }
                         };
@@ -11475,7 +11411,8 @@ impl Queue {
                             /* As for compute: ordered by the publish below. */
                             core::ptr::write_bytes(rbase.add(SKSM_REC_TS_OFF), 0, 0x20);
                             if emit_init_bm {
-                                let init_bm = core::slice::from_raw_parts_mut(rbase.add(0x400), 0x18);
+                                let init_bm =
+                                    core::slice::from_raw_parts_mut(rbase.add(0x400), 0x18);
                                 cmd::encode_sksm_init_buffer_manager(
                                     init_bm,
                                     self.vm.asid(),
@@ -11485,72 +11422,21 @@ impl Queue {
                                 );
                             }
                             if emit_cfg {
-                                let ta_cfg = core::slice::from_raw_parts_mut(rbase, 0xc0);
-                                cmd::encode_sksm_queue_config(
-                                    ta_cfg,
-                                    sr.ta_kick_gva,
-                                    sr.ta_kick_ring.gpu_va,
-                                    sr.ta_qid,
-                                    is_first,
-                                    prio,
-                                    0,
-                                    policy,
-                                    self.vm.asid(),
-                                    sr.fl_ctrl.gpu_va,
-                                    sr.fl_gen,
-                                    sr.fl_slot,
-                                    scheduler_va,
-                                    qos_slot,
-                                    true,
-                                    sr.owner_pid,
-                                    pb_va,
-                                    sr.pb_token,
-                                    sr.pb_slot,
-                                    if is_m5 { sr.pb_slot } else { sr.fs_qid },
-                                    Some(prev_seed),
-                                    true,
-                                );
-                                let fs_cfg =
-                                    core::slice::from_raw_parts_mut(rbase.add(0x100), 0xc0);
-                                cmd::encode_sksm_queue_config(
-                                    fs_cfg,
-                                    sr.fs_kick_gva,
-                                    sr.fs_kick_ring.gpu_va,
-                                    sr.fs_qid,
-                                    is_first,
-                                    prio,
-                                    1,
-                                    policy,
-                                    self.vm.asid(),
-                                    sr.fl_ctrl.gpu_va,
-                                    sr.fl_gen,
-                                    sr.fl_slot,
-                                    scheduler_va,
-                                    qos_slot,
-                                    true,
-                                    sr.owner_pid,
-                                    0,
-                                    u64::MAX,
-                                    u32::MAX,
-                                    u32::MAX,
-                                    Some(prev_seed),
-                                    true,
-                                );
+                                let cfg = core::slice::from_raw_parts_mut(rbase, 0x1c0);
+                                self.encode_render_configs(sr, cfg, is_first, [prev_seed; 2]);
                             }
+                            let ta = core::slice::from_raw_parts_mut(rbase.add(0x200), 0x40);
+                            let fs = core::slice::from_raw_parts_mut(rbase.add(0x300), 0x40);
                             if is_m5 {
-                                let ta_n = core::slice::from_raw_parts_mut(rbase.add(0x200), 0x40);
-                                let fs_n = core::slice::from_raw_parts_mut(rbase.add(0x300), 0x40);
-                                cmd::encode_sksm_kick_predecessor(ta_n, sr.ta_qid, kick_ts);
-                                cmd::encode_sksm_kick_predecessor(fs_n, sr.fs_qid, kick_ts);
+                                cmd::encode_sksm_kick_predecessor(ta, sr.ta_qid, kick_ts);
+                                cmd::encode_sksm_kick_predecessor(fs, sr.fs_qid, kick_ts);
                             } else {
-                                let ta_a = core::slice::from_raw_parts_mut(rbase.add(0x200), 0x40);
-                                let fs_a = core::slice::from_raw_parts_mut(rbase.add(0x300), 0x40);
-                                cmd::encode_sksm_kick_announce(ta_a, sr.ta_qid, prio, 0, kick_ts);
-                                cmd::encode_sksm_kick_announce(fs_a, sr.fs_qid, prio, 1, kick_ts);
+                                cmd::encode_sksm_kick_announce(ta, sr.ta_qid, prio, 0, kick_ts);
+                                cmd::encode_sksm_kick_announce(fs, sr.fs_qid, prio, 1, kick_ts);
                             }
                         }
 
-                        let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
+                        let ke_off = kick_entry_off(kick_ts);
                         /* Same-pair fragment dependency hazard (M5 / AGX): on M5, whenever render B
                          * depends on render A's fragment output (or overlapping attachments), promote
                          * the wait onto TA (class 2) so TA(B) never overlaps 3D(A) on the same pair.
@@ -11608,78 +11494,62 @@ impl Queue {
                             }
                         }
 
-                        if !is_m5 {
-                            /* Exact G17P HAL200 sequence:
-                             * 1. FS prefix (desc [+ cfg]) -> publish FS prefix
-                             * 2. FS KickEntry commit -> FS KickAnnounce -> publish FS kick
-                             * 3. TA KickEntry commit
-                             * 4. QoS publish (FS, then TA) -> KSM register pair (with power hold)
-                             * 5. Accounting counters (+2 work, +2 freelist, +1 pb) -> TA items
-                             * 6. Release power hold BEFORE advancing outer work-ring producers
-                             * 7. Outer work-pair (FS, then TA) -> pipe-0 doorbell */
-                            sr.append_fs_item(fs_desc_fw_va);
-                            if emit_cfg {
-                                sr.append_fs_item(fs_cfg_va);
-                            }
-                            sr.publish_fs_item_prod();
-
-                            // SAFETY: `ke_off + 0x200 <= 0x20000`.
-                            unsafe {
-                                let fs_ke = core::slice::from_raw_parts_mut(
-                                    sr.fs_kick_ring.cpu.add(ke_off),
-                                    0x200,
-                                );
-                                cmd::encode_sksm_render_kick_entry(
-                                    fs_ke,
-                                    false,
-                                    true,
-                                    sr.fs_qid,
-                                    prio,
-                                    kick_ts,
-                                    prev_ts,
-                                    &fs_deps[..fs_deps_len],
-                                    fs_desc_fw_va,
-                                    fs_desc_low_va,
-                                    sr.fs_qva,
-                                    qos_slot,
-                                    fs_rce,
-                                    false,
-                                    None,
-                                    cmd.render_ray[1].scratch.enabled(),
-                                );
-                            }
-                            shim::dsb_sy();
-
-                            sr.append_fs_item(fs_ann_va);
-                            sr.publish_fs_item_prod();
-
-                            // SAFETY: `ke_off + 0x200 <= 0x20000`.
-                            unsafe {
-                                let ta_ke = core::slice::from_raw_parts_mut(
+                        // M5 writes TA first. HAL200 publishes the FS announcement between kicks.
+                        let encode_ta = |sr: &SksmRenderGraph| {
+                            // SAFETY: each kick ring has 256 slots of 0x200 bytes.
+                            let ta = unsafe {
+                                core::slice::from_raw_parts_mut(
                                     sr.ta_kick_ring.cpu.add(ke_off),
                                     0x200,
-                                );
-                                cmd::encode_sksm_render_kick_entry(
-                                    ta_ke,
-                                    false,
-                                    false,
-                                    sr.ta_qid,
-                                    prio,
-                                    kick_ts,
-                                    prev_ts,
-                                    &ta_deps[..ta_deps_len],
-                                    ta_desc_fw_va,
-                                    ta_desc_low_va,
-                                    sr.ta_qva,
-                                    qos_slot,
-                                    ta_rce,
-                                    false,
-                                    None,
-                                    cmd.render_ray[0].scratch.enabled(),
-                                );
-                            }
-                            shim::dsb_sy();
-
+                                )
+                            };
+                            cmd::encode_sksm_render_kick_entry(
+                                ta,
+                                is_m5,
+                                false,
+                                sr.ta_qid,
+                                prio,
+                                kick_ts,
+                                prev_ts,
+                                &ta_deps[..ta_deps_len],
+                                ta_desc_fw_va,
+                                ta_desc_low_va,
+                                sr.ta_qva,
+                                qos_slot,
+                                ta_rce,
+                                g17d,
+                                None,
+                                !is_m5 && cmd.render_ray[0].scratch.enabled(),
+                            );
+                        };
+                        let encode_fs = |sr: &SksmRenderGraph| {
+                            // SAFETY: each kick ring has 256 slots of 0x200 bytes.
+                            let fs = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    sr.fs_kick_ring.cpu.add(ke_off),
+                                    0x200,
+                                )
+                            };
+                            cmd::encode_sksm_render_kick_entry(
+                                fs,
+                                is_m5,
+                                true,
+                                sr.fs_qid,
+                                prio,
+                                kick_ts,
+                                prev_ts,
+                                &fs_deps[..fs_deps_len],
+                                fs_desc_fw_va,
+                                fs_desc_low_va,
+                                sr.fs_qva,
+                                qos_slot,
+                                fs_rce,
+                                g17d,
+                                if is_m5 { ancestor } else { None },
+                                !is_m5 && cmd.render_ray[1].scratch.enabled(),
+                            );
+                        };
+                        let publish_qos = |sr: &SksmRenderGraph| {
                             /* Fragment then tiling, as stock publishes a render's two owners
                              * (`qos_publish_pair`, g17/port.rs:1055-1077). */
                             self.fw.sksm_qos_publish(
@@ -11701,25 +11571,47 @@ impl Queue {
                                 row_qos_class,
                                 qos_share,
                             );
+                        };
+                        if is_m5 {
+                            encode_ta(sr);
+                            encode_fs(sr);
+                        } else {
+                            /* HAL200 submission order:
+                             * 1. FS prefix (desc [+ cfg]) -> publish FS prefix
+                             * 2. FS KickEntry commit -> FS KickAnnounce -> publish FS kick
+                             * 3. TA KickEntry commit
+                             * 4. QoS publish (FS, then TA) -> KSM registration
+                             * 5. Accounting counters (+2 work, +2 freelist, +1 pb) -> TA items
+                             * 6. Release power hold BEFORE advancing outer work-ring producers
+                             * 7. Outer work-pair (FS, then TA) -> pipe-0 doorbell */
+                            sr.append_fs_item(fs_desc_fw_va);
+                            if emit_cfg {
+                                sr.append_fs_item(fs_cfg_va);
+                            }
+                            sr.publish_item_prods(RenderProducers::Fragment);
 
+                            encode_fs(sr);
+                            shim::dsb_sy();
+                            sr.append_fs_item(fs_ann_va);
+                            sr.publish_item_prods(RenderProducers::Fragment);
+
+                            encode_ta(sr);
+                            shim::dsb_sy();
+                            publish_qos(sr);
                             if sr.registered != Some(prio) {
                                 if is_v26b123 {
-                                    self.fw.published_or_lost(
-                                        self.fw.sksm_register_ksm_queue_mailbox(
-                                            sr.fs_qid,
-                                            sr.fs_kick_gva,
-                                            1,
-                                            prio,
-                                        ),
+                                    self.register_mailbox(
+                                        sr.fs_qid,
+                                        sr.fs_kick_gva,
+                                        1,
+                                        prio,
                                         "FS KSM mailbox register refused",
                                     );
-                                    self.fw.published_or_lost(
-                                        self.fw.sksm_register_ksm_queue_mailbox(
-                                            sr.ta_qid,
-                                            sr.ta_kick_gva,
-                                            0,
-                                            prio,
-                                        ),
+                                    self.register_mailbox(
+                                        sr.ta_qid,
+                                        sr.ta_kick_gva,
+                                        0,
+                                        prio,
                                         "TA KSM mailbox register refused",
                                     );
                                 } else {
@@ -11734,29 +11626,30 @@ impl Queue {
                                 }
                                 sr.registered = Some(prio);
                             }
+                        }
 
-                            /* Freshly initialize this retired WriteCombined WorkNode (0xc8 B only,
-                             * submitted=2) & commit accounting counters before releasing power hold. */
-                            // SAFETY: the context object is 48 KiB WriteCombined, `wn_idx < 63`, `pb_counter_off` & `fl_state + 0` are coherent.
-                            unsafe {
-                                publish_sksm_work_node_wc(
-                                    sr.ctx.cpu(),
-                                    sr.ctx.va(),
-                                    wn_idx,
-                                    wn_word,
-                                    RENDER_WN_KICKS,
-                                    wn_kicks,
-                                );
+                        // SAFETY: the context covers 48 KiB, wn_idx < 63, and the free-list
+                        // and PB counter offsets lie inside the graph's live DMA allocations.
+                        unsafe {
+                            publish_sksm_work_node_wc(
+                                sr.ctx.cpu(),
+                                sr.ctx.va(),
+                                wn_idx,
+                                wn_word,
+                                RENDER_WN_KICKS,
+                                wn_kicks,
+                            );
 
-                                let fp = sr.fl_state.cpu.cast::<u64>();
-                                let fv = u64::from_le(core::ptr::read_volatile(fp)).wrapping_add(2);
-                                core::ptr::write_volatile(fp, fv.to_le());
+                            let fp = sr.fl_state.cpu.cast::<u64>();
+                            let fv = u64::from_le(core::ptr::read_volatile(fp)).wrapping_add(2);
+                            core::ptr::write_volatile(fp, fv.to_le());
 
-                                let pb_cnt = sr.pb_graph.cpu.add(pb_counter_off).cast::<u32>();
-                                let pnv =
-                                    u32::from_le(core::ptr::read_volatile(pb_cnt)).wrapping_add(1);
-                                core::ptr::write_volatile(pb_cnt, pnv.to_le());
-                            }
+                            let pb_cnt = sr.pb_graph.cpu.add(pb_counter_off).cast::<u32>();
+                            let pnv =
+                                u32::from_le(core::ptr::read_volatile(pb_cnt)).wrapping_add(1);
+                            core::ptr::write_volatile(pb_cnt, pnv.to_le());
+                        }
+                        if !is_m5 {
                             if emit_init_bm {
                                 sr.append_ta_item(init_bm_va);
                                 sr.pb_initialized = true;
@@ -11766,7 +11659,7 @@ impl Queue {
                                 sr.append_ta_item(ta_cfg_va);
                             }
                             sr.append_ta_item(ta_ann_va);
-                            sr.publish_ta_item_prod();
+                            sr.publish_item_prods(RenderProducers::Tiling);
                             sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
                             sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
 
@@ -11793,94 +11686,8 @@ impl Queue {
                                 "render doorbell refused",
                             );
                         } else {
-                            /* M5 HAL300 render submission */
-                            // SAFETY: `ke_off + 0x200 <= 0x20000` and accounting cells are coherent.
-                            unsafe {
-                                let ta_ke = core::slice::from_raw_parts_mut(
-                                    sr.ta_kick_ring.cpu.add(ke_off),
-                                    0x200,
-                                );
-                                cmd::encode_sksm_render_kick_entry(
-                                    ta_ke,
-                                    true,
-                                    false,
-                                    sr.ta_qid,
-                                    prio,
-                                    kick_ts,
-                                    prev_ts,
-                                    &ta_deps[..ta_deps_len],
-                                    ta_desc_fw_va,
-                                    ta_desc_low_va,
-                                    sr.ta_qva,
-                                    qos_slot,
-                                    ta_rce,
-                                    g17d,
-                                    None,
-                                    false,
-                                );
-                                let fs_ke = core::slice::from_raw_parts_mut(
-                                    sr.fs_kick_ring.cpu.add(ke_off),
-                                    0x200,
-                                );
-                                cmd::encode_sksm_render_kick_entry(
-                                    fs_ke,
-                                    true,
-                                    true,
-                                    sr.fs_qid,
-                                    prio,
-                                    kick_ts,
-                                    prev_ts,
-                                    &fs_deps[..fs_deps_len],
-                                    fs_desc_fw_va,
-                                    fs_desc_low_va,
-                                    sr.fs_qva,
-                                    qos_slot,
-                                    fs_rce,
-                                    g17d,
-                                    ancestor,
-                                    false,
-                                );
-                                publish_sksm_work_node_wc(
-                                    sr.ctx.cpu(),
-                                    sr.ctx.va(),
-                                    wn_idx,
-                                    wn_word,
-                                    RENDER_WN_KICKS,
-                                    wn_kicks,
-                                );
-
-                                let fp = sr.fl_state.cpu.cast::<u64>();
-                                let fv = u64::from_le(core::ptr::read_volatile(fp)).wrapping_add(2);
-                                core::ptr::write_volatile(fp, fv.to_le());
-
-                                let pb_cnt = sr.pb_graph.cpu.add(pb_counter_off).cast::<u32>();
-                                let pnv =
-                                    u32::from_le(core::ptr::read_volatile(pb_cnt)).wrapping_add(1);
-                                core::ptr::write_volatile(pb_cnt, pnv.to_le());
-                            }
                             shim::dsb_sy();
-                            /* Fragment then tiling, as stock publishes a render's two owners
-                             * (`qos_publish_pair`, g17/port.rs:1055-1077). */
-                            self.fw.sksm_qos_publish(
-                                &rend_slot,
-                                stamp_val,
-                                &[
-                                    QosOwner {
-                                        qid: sr.fs_qid as u8,
-                                        qos: qos_slot as u8,
-                                        dm: 1,
-                                    },
-                                    QosOwner {
-                                        qid: sr.ta_qid as u8,
-                                        qos: qos_slot as u8,
-                                        dm: 0,
-                                    },
-                                ],
-                                scheduler_va,
-                                row_qos_class,
-                                qos_share,
-                            );
-
+                            publish_qos(sr);
                             /* The host port is configured at the pair's first kick of a class. The
                              * G17D firmware takes no host-only render kicks (stock initdata.rs:3079
                              * `host_only_render_kicks: false`). */
@@ -11921,7 +11728,7 @@ impl Queue {
                             } else {
                                 sr.append_ta_item(ta_ann_va);
                                 sr.append_fs_item(fs_ann_va);
-                                sr.publish_item_prods();
+                                sr.publish_item_prods(RenderProducers::Both);
                                 sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
                                 sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
                                 self.fw.submit_sksm_work_pair_m5(
@@ -13476,11 +13283,7 @@ impl Queue {
                     )?;
                     render_scs = render_scs.fold(s);
                 } else {
-                    let layout = SksmTargetLayout::new_for(
-                        &cmd.render,
-                        self.num_clusters,
-                        !self.spec.is_sksm_v26b123(),
-                    );
+                    let layout = self.sksm_target_layout(&cmd);
                     let covered = render_targets.iter().any(|(l, _)| {
                         l.tpc >= layout.tpc
                             && l.record >= layout.record
@@ -13577,11 +13380,7 @@ impl Queue {
                             max_g17p_comp = max_g17p_comp.max(need);
                         }
                     } else {
-                        let layout = SksmTargetLayout::new_for(
-                            &cmd.render,
-                            self.num_clusters,
-                            !self.spec.is_sksm_v26b123(),
-                        );
+                        let layout = self.sksm_target_layout(cmd);
                         if bl_tpc
                             .as_ref()
                             .is_none_or(|(l, _)| layout.tpc > l.tpc || layout.tilemap > l.tilemap)

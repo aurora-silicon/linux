@@ -99,18 +99,9 @@ pub(crate) const fn to_native_gpu_pte(pte: u64) -> u64 {
     if (pte & (3 << 6)) != PTE_AP_GPU {
         return pte;
     }
-    let pxn = (pte & PTE_PXN) != 0;
-    let uxn = (pte & PTE_UXN) != 0;
-    let can_read = !pxn;
-    let can_write = uxn != pxn;
-    let mut out = (pte & !((3 << 6) | PTE_PXN | PTE_UXN)) | PTE_AP_FW_GPU;
-    if can_read {
-        out |= PTE_PXN;
-    }
-    if can_write {
-        out |= PTE_UXN;
-    }
-    out
+    /* Native read is !PXN, native write is UXN ^ PXN. */
+    let flip_write = if pte & PTE_PXN != 0 { PTE_UXN } else { 0 };
+    (pte & !PTE_AP_GPU) ^ PTE_PXN ^ flip_write
 }
 
 #[inline]
@@ -1313,36 +1304,31 @@ impl Uat {
         let mut kpt = PgTable::new(dev)?;
         let mut klpt = PgTable::new(dev)?;
         klpt.native_gpu = spec.has_flag(crate::chip::CHIP_F_NATIVE_GPU_PERMS);
-        if spec.is_m5_family() {
-            /* Pre-populate M5 kernel-lower top-level L2 links before firmware starts:
-             * entry 1 (0x10.. compact/pool), entry 7 (0x70.. descriptor/completion tables),
-             * and entry 8 (0x80.. canonical queue/ring arena). */
-            for idx in [1usize, 7, 8] {
-                klpt.prealloc_l2(idx)?;
-            }
-        } else if spec.is_sksm_v26b123() {
-            /* Single-ASC 26B123 firmware samples kernel-lower L1 entries only at startup:
-             * pre-populate entry 1 (0x10.. compact render window) and entry 7 (0x70.. tables). */
-            for idx in [1usize, 7] {
-                klpt.prealloc_l2(idx)?;
+        /* Firmware samples these kernel-lower links at startup: compact render and tables,
+         * plus the canonical queue arena on M5. */
+        let m5 = spec.is_m5_family();
+        let merged = spec.is_sksm_v26b123();
+        if m5 || merged {
+            klpt.prealloc_l2(1)?;
+            klpt.prealloc_l2(7)?;
+            if m5 {
+                klpt.prealloc_l2(8)?;
             }
         }
         let mut secondary_l1_cpu = core::ptr::null_mut();
 
         if let Some(ref pt) = mem_pagetables {
-            let clear_start = if spec.uat_mode == UatMode::PublishedRoots {
-                3
-            } else {
-                2
-            };
             kpt.adopt_l1(pt.cpu.cast::<u64>(), pt.phys, pt.is_wb);
-            if !spec.is_sksm_v26b123() {
-                for i in clear_start..kpt.l1_count {
-                    // SAFETY: `i < kpt.l1_count` inside L1 page.
-                    unsafe { core::ptr::write_volatile(kpt.l1_cpu.add(i), 0) };
-                    // SAFETY: inside L1 page.
-                    shim::clean_range(unsafe { kpt.l1_cpu.add(i).cast::<u8>() }, 8);
-                }
+            let clear_start = match spec.uat_mode {
+                _ if merged => kpt.l1_count,
+                UatMode::PublishedRoots => 3,
+                _ => 2,
+            };
+            for i in clear_start..kpt.l1_count {
+                // SAFETY: `i < kpt.l1_count` inside L1 page.
+                unsafe { core::ptr::write_volatile(kpt.l1_cpu.add(i), 0) };
+                // SAFETY: inside L1 page.
+                shim::clean_range(unsafe { kpt.l1_cpu.add(i).cast::<u8>() }, 8);
             }
             if spec.secondary_root_offset != 0
                 && pt.size >= spec.secondary_root_offset + (PAGE_SIZE as u64)
@@ -1379,14 +1365,12 @@ impl Uat {
 
         if spec.uat_mode == UatMode::PublishedRoots && handoff_from_dt && !handoff_cpu.is_null() {
             let h = handoff_cpu;
-            let init_slot: u32 = if spec.is_m5_family() {
-                0xffff
-            } else if spec.is_sksm_v26b123() {
-                u32::MAX
-            } else {
-                0
+            let init_slot = match (m5, merged) {
+                (true, _) => 0xffff,
+                (_, true) => u32::MAX,
+                _ => 0,
             };
-            let init_unk2: u8 = if spec.is_m5_family() { 1 } else { 0 };
+            let init_unk2 = u8::from(m5);
             // SAFETY: `handoff_cpu` maps the DT `handoff` reserved region (>= PAGE_SIZE).
             unsafe {
                 core::ptr::write_volatile(&raw mut (*h).magic_ap, PPL_MAGIC_V2.to_le());
@@ -1435,14 +1419,11 @@ impl Uat {
         shim::clean_range(ttbat_cpu.cast::<u8>(), PAGE_SIZE);
         shim::tlbi_vmalle1os();
 
-        let (pt_phys, pt_size, pt_cpu, pt_wb) = mem_pagetables
-            .as_ref()
-            .map(|r| (r.phys, r.size, r.cpu, r.is_wb))
-            .unwrap_or((0, 0, core::ptr::null_mut(), false));
-        let (l2_phys, l2_size, l2_cpu, l2_wb) = mem_l2_pagetables
-            .as_ref()
-            .map(|r| (r.phys, r.size, r.cpu, r.is_wb))
-            .unwrap_or((0, 0, core::ptr::null_mut(), false));
+        let region = |r: &ReservedRegion| (r.phys, r.size, r.cpu, r.is_wb);
+        let (pt_phys, pt_size, pt_cpu, pt_wb) =
+            mem_pagetables.as_ref().map(region).unwrap_or_default();
+        let (l2_phys, l2_size, l2_cpu, l2_wb) =
+            mem_l2_pagetables.as_ref().map(region).unwrap_or_default();
 
         let uat = kernel::sync::Arc::pin_init(
             pin_init!(Self {
@@ -1815,21 +1796,14 @@ impl Uat {
         if kpt.l1_count > 2 && (roots[2] & (PTE_VALID | PTE_TABLE)) == (PTE_VALID | PTE_TABLE) {
             let fw_l2_pa = roots[2] & PTE_ADDR_MASK;
             let mut new_remap: *mut u8 = core::ptr::null_mut();
-            let fw_l2_cpu = if self.pagetables_phys != 0
-                && fw_l2_pa >= self.pagetables_phys
-                && fw_l2_pa + (PAGE_SIZE as u64) <= self.pagetables_phys + self.pagetables_size
-            {
-                let off = (fw_l2_pa - self.pagetables_phys) as usize;
-                // SAFETY: offset is verified within `pagetables_size`.
-                unsafe { self.pagetables_cpu.add(off).cast::<u64>() }
-            } else if self.l2_pagetables_phys != 0
-                && fw_l2_pa >= self.l2_pagetables_phys
-                && fw_l2_pa + (PAGE_SIZE as u64)
-                    <= self.l2_pagetables_phys + self.l2_pagetables_size
-            {
-                let off = (fw_l2_pa - self.l2_pagetables_phys) as usize;
-                // SAFETY: offset is verified within `l2_pagetables_size`.
-                unsafe { self.l2_pagetables_cpu.add(off).cast::<u64>() }
+            let offset = |base: u64, size: u64| {
+                (base != 0 && fw_l2_pa >= base && fw_l2_pa + PAGE_SIZE as u64 <= base + size)
+                    .then(|| (fw_l2_pa - base) as usize)
+            };
+            let fw_l2_cpu = if let Some(off) = offset(self.pagetables_phys, self.pagetables_size) {
+                self.pagetables_cpu.wrapping_add(off).cast::<u64>()
+            } else if let Some(off) = offset(self.l2_pagetables_phys, self.l2_pagetables_size) {
+                self.l2_pagetables_cpu.wrapping_add(off).cast::<u64>()
             } else {
                 let mapped = shim::memremap(fw_l2_pa, PAGE_SIZE, self.pagetables_wb);
                 if mapped.is_null() {

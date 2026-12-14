@@ -142,10 +142,8 @@ impl SksmTargetLayout {
         let layer_off = align_up(tilemap, 0x1000);
         let heap_off = sat_add(layer_off, if layers > 1 { 0x100 } else { 0 });
         let record = sat_add(heap_off, 0x200);
-        let few = allow_few_primitives
-            && (pkt.render_flags
-                & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES)
-                != 0;
+        let few_flag = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES;
+        let few = allow_few_primitives && pkt.render_flags & few_flag != 0;
         let groups = if few { 1 } else { clusters };
         Self {
             tilemap,
@@ -170,13 +168,13 @@ impl SksmTargetLayout {
     }
 }
 
-/// How a TPC object is laid out: the TPC and, on M5, the tiler's slices after it, placed by the
+/// A TPC object holds the TPC and, on M5 and T6040, the tiler's slices after it, placed by the
 /// capacity of the TPC and of each segment's tile map.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TpcGeometry {
     /// TPC bytes the object holds.
     pub(crate) tpc: u64,
-    /// M5: tile-map bytes each of the `M5_SEGMENTS` segments holds; zero on G17P.
+    /// Tile-map bytes per GTP segment on M5 and T6040, zero on G17P.
     pub(crate) segment: u64,
 }
 
@@ -360,14 +358,13 @@ impl Growth {
 
 /// The objects `layout` needs beyond a graph's default objects, each as small as holds it.
 pub(crate) fn growth_from_default_with(layout: &SksmTargetLayout, has_gtp: bool) -> Growth {
+    let default = TpcGeometry::default_for(has_gtp);
     Growth {
         stride: (layout.record > DEFAULT_RECORD_STRIDE).then_some(layout.record_stride()),
-        geometry: (!TpcGeometry::default_for(has_gtp).holds(layout, has_gtp)).then_some(
-            TpcGeometry {
-                tpc: align_up(layout.tpc, PAGE_SIZE as u64),
-                segment: if has_gtp { layout.segment } else { 0 },
-            },
-        ),
+        geometry: (!default.holds(layout, has_gtp)).then_some(TpcGeometry {
+            tpc: align_up(layout.tpc, PAGE_SIZE as u64),
+            segment: if has_gtp { layout.segment } else { 0 },
+        }),
     }
 }
 
@@ -396,8 +393,7 @@ pub(crate) fn plan_growth_with(
     if !is_m5 && (layout.record_stride() > G17P_RECORD_MAX || layout.tpc > G17P_TPC_MAX) {
         return Err(E2BIG);
     }
-    let alone = growth_from_default_with(layout, has_gtp);
-    if alone.bytes_with(is_m5, has_gtp) > arena_bytes {
+    if growth_from_default_with(layout, has_gtp).bytes_with(is_m5, has_gtp) > arena_bytes {
         return Err(E2BIG);
     }
     Ok(Growth {
@@ -772,25 +768,16 @@ impl TargetGrowthPlan {
         };
         let retired_buf = KVec::with_capacity(self.cur_retired_len + 2, GFP_KERNEL)
             .map_err(|_| refuse(ENOMEM))?;
-        let tpc = match self.geometry {
-            Some(geometry) => Some(
-                GrownObj::alloc(
-                    ddev,
-                    fw,
-                    vm,
-                    self.from,
-                    geometry.bytes(self.has_gtp),
-                    false,
-                    WHOLE,
-                )
-                .map_err(refuse)?,
-            ),
-            None => None,
-        };
+        let alloc = |bytes, cpu| GrownObj::alloc(ddev, fw, vm, self.from, bytes, cpu, WHOLE);
+        let tpc = self
+            .geometry
+            .map(|g| alloc(g.bytes(self.has_gtp), false))
+            .transpose()
+            .map_err(refuse)?;
         let records = match self.stride {
             Some(stride) => {
                 let bytes = sat_mul(stride, sksm_render_slots(self.is_m5) as u64);
-                match GrownObj::alloc(ddev, fw, vm, self.from, bytes, true, WHOLE) {
+                match alloc(bytes, true) {
                     Ok(obj) => Some(obj),
                     Err(e) => {
                         if let Some(t) = tpc {
@@ -925,14 +912,13 @@ impl SksmTargets {
         let has_gtp = self.has_gtp;
         let from = self.va_from();
         let (arena, avail) = Self::arena(from, fw, vm);
-        let growth =
-            plan_growth_with(self.stride, &self.geometry, layout, is_m5, has_gtp, arena).map_err(
-                |err| TargetRefusal {
-                    err,
-                    need: growth_from_default_with(layout, has_gtp).bytes_with(is_m5, has_gtp),
-                    avail,
-                },
-            )?;
+        let refuse = |err| TargetRefusal {
+            err,
+            need: growth_from_default_with(layout, has_gtp).bytes_with(is_m5, has_gtp),
+            avail,
+        };
+        let growth = plan_growth_with(self.stride, &self.geometry, layout, is_m5, has_gtp, arena)
+            .map_err(refuse)?;
         if growth == Growth::default() {
             return Ok(None);
         }
