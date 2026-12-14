@@ -1187,6 +1187,9 @@ ASAHI_TESTS = {
                                    'ring-new-before-flush-mismatch',
                                    'drop-lease-before-matching-ring',
                                    'defer-first-command'), []),
+    'g17-bounded-early-render-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-rt-gate', 'drop-budget-cap', 'drop-fallback-stop',
+                                   'cap-compute', 'defer-last-inline-head'), []),
     'g17-m5-rt-scheduler-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-wdog-slot-guard', 'drop-deadline-check', 'drop-in-task-guard'), []),
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]
