@@ -450,6 +450,18 @@ static int add_registry(struct nvkm_gsp *gsp, const char *key,
 	return 0;
 }
 
+static bool has_registry_key(struct nvkm_gsp *gsp, const char *key)
+{
+	struct registry_list_entry *reg;
+
+	list_for_each_entry(reg, &gsp->registry_list, head) {
+		if (!strcasecmp(reg->key, key))
+			return true;
+	}
+
+	return false;
+}
+
 static int add_registry_num(struct nvkm_gsp *gsp, const char *key, u32 value)
 {
 	return add_registry(gsp, key, REGISTRY_TABLE_ENTRY_TYPE_DWORD,
@@ -592,6 +604,14 @@ static const struct nv_gsp_registry_entries r535_registry_entries[] = {
 };
 #define NV_GSP_REG_NUM_ENTRIES ARRAY_SIZE(r535_registry_entries)
 
+/*
+ * Cap GSP-RM PCIe link speed to Gen3 and lock at load on external-facing /
+ * Thunderbolt-attached PCIe links to prevent Gen4 link-speed transitions from
+ * resetting endpoint config space or hard-locking the host.
+ * Bit 31: LOCK_AT_LOAD_ENABLE; bits 9:4: ALLOW_GEN{4,5,6}_DISABLE.
+ */
+#define NV_REG_RM_PCIE_LINK_SPEED_EXTERNAL_CAP	0x800002A0U
+
 /**
  * strip - strips all characters in 'reject' from 's'
  * @s: string to strip
@@ -694,6 +714,14 @@ r535_gsp_rpc_set_registry(struct nvkm_gsp *gsp)
 		}
 
 		kfree(p);
+	}
+
+	if (nvkm_gsp_is_external_pcie(gsp) &&
+	    !has_registry_key(gsp, "RMPcieLinkSpeed")) {
+		ret = add_registry_num(gsp, "RMPcieLinkSpeed",
+				       NV_REG_RM_PCIE_LINK_SPEED_EXTERNAL_CAP);
+		if (ret)
+			goto fail;
 	}
 
 	rpc = nvkm_gsp_rpc_get(gsp, NV_VGPU_MSG_FUNCTION_SET_REGISTRY, gsp->registry_rpc_size);
@@ -920,6 +948,11 @@ r535_gsp_set_system_info(struct nvkm_gsp *gsp)
 	info->maxUserVa = TASK_SIZE;
 	info->pciConfigMirrorBase = device->pci->func->cfg.addr;
 	info->pciConfigMirrorSize = device->pci->func->cfg.size;
+	if (nvkm_gsp_is_external_pcie(gsp)) {
+		info->bGpuBehindBridge = !!pci_upstream_bridge(pdev->pdev);
+		info->bUpstreamL0sUnsupported = true;
+		info->bUpstreamL1Unsupported = true;
+	}
 	r535_gsp_acpi_info(gsp, &info->acpiMethodData);
 
 	return nvkm_gsp_rpc_wr(gsp, info, NVKM_GSP_RPC_REPLY_NOSEQ);

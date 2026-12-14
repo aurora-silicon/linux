@@ -193,6 +193,11 @@ r570_gsp_set_system_info(struct nvkm_gsp *gsp)
 	r570_gsp_acpi_info(gsp, &info->acpiMethodData);
 	info->bIsPrimary = video_is_primary_device(device->dev);
 	info->bPreserveVideoMemoryAllocations = false;
+	if (nvkm_gsp_is_external_pcie(gsp)) {
+		info->bGpuBehindBridge = !!pci_upstream_bridge(pdev);
+		info->bUpstreamL0sUnsupported = true;
+		info->bUpstreamL1Unsupported = true;
+	}
 
 	return nvkm_gsp_rpc_wr(gsp, info, NVKM_GSP_RPC_REPLY_NOSEQ);
 }
