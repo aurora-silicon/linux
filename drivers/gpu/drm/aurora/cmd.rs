@@ -960,7 +960,7 @@ pub(crate) fn encode_sksm_queue_context_item(
     put_u64(dst, 0x178, 0x003f_ffff_ffff_ffff);
 }
 
-/// Initialize G17P compute or render FreeListControl (0x68 B) and FreeListState (+0x00 = 1).
+/// Initialize G17P compute or render FreeListControl (0x68 B) and zeroed FreeListState.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_sksm_freelist_g17p(
     ctrl: &mut [u8],
@@ -991,9 +991,6 @@ pub(crate) fn encode_sksm_freelist_g17p(
     put_u32(ctrl, 0x60, if is_render { 3 } else { 1 });
 
     state[..0x40].fill(0);
-    if !is_render {
-        put_u64(state, 0x00, 1);
-    }
 }
 
 /// Initialize M5 (G17S) compute or render FreeListControl (0x100 B).

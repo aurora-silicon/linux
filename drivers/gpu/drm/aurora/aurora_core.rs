@@ -4651,6 +4651,7 @@ mod tests {
                 );
             }
             assert!(fresh.0 == used.0 && fresh.1 == used.1);
+            assert_eq!(fresh.1, [0u8; 0x40]);
             let mut fresh_m5 = [0u8; 0x100];
             let mut used_m5 = [0xeeu8; 0x100];
             for c in [&mut fresh_m5, &mut used_m5] {
@@ -6057,6 +6058,20 @@ mod tests {
         assert_eq!(next_freelist_gen(1), 2);
         assert_eq!(next_freelist_gen(41), 42);
         assert_eq!(next_freelist_gen(u64::MAX), 1);
+    }
+
+    #[test]
+    fn test_g17p_compute_pool_settled_before_release() {
+        use queue::compute_quarantine_pool_settled;
+        /* M5 and unused pools never hold quarantine after kill ack. */
+        assert!(compute_quarantine_pool_settled(true, true, || false, false, false));
+        assert!(compute_quarantine_pool_settled(false, false, || false, false, false));
+        /* G17P used pool: clean drain with settled counters recycles without a restart. */
+        assert!(compute_quarantine_pool_settled(false, true, || true, false, false));
+        /* G17P used pool: unsettled counters stay quarantined until restart or stop. */
+        assert!(!compute_quarantine_pool_settled(false, true, || false, false, false));
+        assert!(compute_quarantine_pool_settled(false, true, || false, true, false));
+        assert!(compute_quarantine_pool_settled(false, true, || false, false, true));
     }
 
     #[test]
