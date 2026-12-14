@@ -195,6 +195,14 @@ struct gp100_clk {
 	ktime_t pin_up_tick;
 	bool pin_up_failed;
 };
+
+static u32 gp100_clk_therm_recover_khz(struct gp100_clk *clk, u32 next_cap,
+				       int temp_c)
+{
+	(void)clk;
+	(void)temp_c;
+	return next_cap;
+}
 """
 
 HARNESS_TESTS = r"""
