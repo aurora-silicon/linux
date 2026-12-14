@@ -327,6 +327,7 @@ extern "C" {
     fn sep_ta_bio_is_detached() -> bool;
     fn sep_ta_bio_has_image() -> bool;
     fn sep_ta_bio_take_image(out: *mut u8, max: usize) -> isize;
+    fn sep_ta_bio_wait_lift_ms(ms: c_uint) -> bool;
     fn sep_ta_bio_wait_ms(ms: c_uint) -> bool;
 }
 
@@ -377,6 +378,11 @@ pub(crate) fn ta_bio_take_image(out: &mut [u8]) -> Result<usize> {
     } else {
         Ok(rc as usize)
     }
+}
+
+pub(crate) fn ta_bio_wait_lift_ms(ms: u32) -> bool {
+    // SAFETY: the shim owns and synchronizes the wait queue and touch state.
+    unsafe { sep_ta_bio_wait_lift_ms(ms) }
 }
 
 pub(crate) fn ta_bio_wait_ms(ms: u32) -> bool {

@@ -516,20 +516,6 @@ impl Drop for OpenEnrolment<'_> {
     }
 }
 
-enum ImageOutcome {
-    // `complete` flag from 0xbfe
-    Progress {
-        stage: u32,
-        percent: u32,
-        complete: bool,
-        has_template: bool,
-    },
-    // The capture did not count; the guidance says why.
-    Retry(bio::Guidance),
-    NoFinger,
-    Failed(u32),
-}
-
 enum CaptureWait {
     Ready(u32),
     AccessoryReady,

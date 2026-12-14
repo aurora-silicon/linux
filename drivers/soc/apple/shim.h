@@ -426,6 +426,7 @@ void sep_ta_bio_notify_detach(void);
 bool sep_ta_bio_is_detached(void);
 bool sep_ta_bio_has_image(void);
 ssize_t sep_ta_bio_take_image(u8 *out, size_t max);
+bool sep_ta_bio_wait_lift_ms(unsigned int ms);
 bool sep_ta_bio_wait_ms(unsigned int ms);
 
 #endif /* SEP_SHIM_H */

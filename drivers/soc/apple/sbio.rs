@@ -17,9 +17,32 @@ enum CaptureMode {
     AccessoryOnly,
 }
 
+enum ImageOutcome {
+    // `complete` flag from 0xbfe
+    Progress {
+        keyboard: Option<TaIdleGuard>,
+        stage: u32,
+        percent: u32,
+        complete: bool,
+        has_template: bool,
+    },
+    // The capture did not count; the guidance says why.
+    Retry(bio::Guidance),
+    NoFinger,
+    Failed(u32),
+}
+
 enum CaptureSource {
     Local(u32),
     Accessory([u8; stac_ops::ACCESSORY_ID_LEN]),
+}
+
+impl CaptureSource {
+    // Only the winning reader controls rearm. Drop an idle keyboard's
+    // guard immediately when the onboard sensor supplied the image.
+    fn keyboard_guard(&self, guard: TaIdleGuard) -> Option<TaIdleGuard> {
+        matches!(self, Self::Accessory(_)).then_some(guard)
+    }
 }
 
 /// Stop the keyboard on every exit, including when the onboard sensor wins.
@@ -30,6 +53,33 @@ impl Drop for TaIdleGuard {
         if self.0 {
             crate::shim::ta_bio_idle();
         }
+    }
+}
+
+// A timeout must not turn a held finger into a second placement. Recheck
+// cancellation on each wake, including one racing with a release report.
+fn wait_keyboard_lift(
+    live: impl Fn() -> bool,
+    detached: impl Fn() -> bool,
+    now: impl Fn() -> u64,
+    mut wait: impl FnMut(u32) -> bool,
+) -> core::result::Result<(), Option<u32>> {
+    let deadline = now().saturating_add(u64::from(LIFT_WAIT_MS) * 1_000_000);
+    let mut lifted = false;
+    loop {
+        if !live() {
+            return Err(None);
+        }
+        if detached() {
+            return Err(Some(ENROL_STATUS_SENSOR));
+        }
+        if lifted {
+            return Ok(());
+        }
+        if now() >= deadline {
+            return Err(Some(ENROL_STATUS_TIMEOUT));
+        }
+        lifted = wait(LIFT_IRQ_WAIT_MS);
     }
 }
 
@@ -521,6 +571,44 @@ fn admissible_orphan_target(
 #[::kernel::macros::kunit_tests(apple_sep_enrol_admission)]
 mod admission_tests {
     use super::*;
+
+    #[test]
+    fn rearm_follows_the_latest_reader() {
+        let local = CaptureSource::Local(1);
+        let keyboard = CaptureSource::Accessory([0; stac_ops::ACCESSORY_ID_LEN]);
+        for source in [&keyboard, &local, &keyboard] {
+            // Inert guards keep this test independent of physical devices.
+            let guard = source.keyboard_guard(TaIdleGuard(false));
+            assert_eq!(guard.is_some(), matches!(source, CaptureSource::Accessory(_)));
+        }
+    }
+
+    #[test]
+    fn keyboard_lift_requires_release_and_honours_cancel() {
+        use core::cell::Cell;
+
+        let time = Cell::new(0u64);
+        let now = || time.get() * 1_000_000;
+        let tick = |ms| time.set(time.get() + u64::from(ms));
+        let held = |ms| {
+            tick(ms);
+            false
+        };
+        assert_eq!(
+            wait_keyboard_lift(|| time.get() < 50, || false, now, held),
+            Err(None)
+        );
+        assert!(time.get() < 50 + u64::from(LIFT_IRQ_WAIT_MS));
+        assert_eq!(
+            wait_keyboard_lift(|| true, || false, now, held),
+            Err(Some(ENROL_STATUS_TIMEOUT))
+        );
+        assert_eq!(wait_keyboard_lift(|| true, || false, now, |_| true), Ok(()));
+        assert_eq!(
+            wait_keyboard_lift(|| true, || true, now, |_| true),
+            Err(Some(ENROL_STATUS_SENSOR))
+        );
+    }
 
     fn ready() -> EnrolPrerequisites {
         EnrolPrerequisites {
@@ -3567,6 +3655,9 @@ impl SepData {
         };
 
         let source = match self.await_capture(onboard_armed, ta_armed) {
+            CaptureWait::Timeout if onboard_online && !onboard_armed => {
+                return bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR);
+            }
             CaptureWait::Ready(n) => CaptureSource::Local(n),
             CaptureWait::AccessoryReady => {
                 if onboard_armed {
@@ -3904,8 +3995,9 @@ impl SepData {
                 break Some(Err(ENROL_STATUS_TOO_MANY));
             }
 
-            match self.enrol_one_image(counter, onboard_online) {
+            let keyboard = match self.enrol_one_image(counter, onboard_online) {
                 ImageOutcome::Progress {
+                    keyboard,
                     stage,
                     percent,
                     complete,
@@ -3938,6 +4030,7 @@ impl SepData {
                         enrolment_completed = true;
                         break Some(Ok(()));
                     }
+                    keyboard
                 }
                 ImageOutcome::Retry(cause) => {
                     counter = counter.saturating_add(1);
@@ -3951,30 +4044,45 @@ impl SepData {
                     ) {
                         self.bio_wake();
                     }
+                    None
                 }
                 ImageOutcome::NoFinger => {
                     break Some(Err(ENROL_STATUS_TIMEOUT));
                 }
                 ImageOutcome::Failed(status) => break Some(Err(status)),
-            }
+            };
 
             // Each enrolment touch is a new placement: stop imaging and arm
             // the next capture when the finger is lifted, as macOS does, not
             // after a fixed pause. A spent budget ends the run at the top of
             // the loop without waiting for the lift.
             if counter < ENROL_MAX_CAPTURES {
-                if onboard_online {
+                if let Some(_guard) = keyboard {
+                    // Keep the winning keyboard armed until its release edge.
+                    // Dropping the guard idles it even on cancellation.
+                    match wait_keyboard_lift(
+                        || {
+                            self.capture_live()
+                                && bio::enrol_is_live(
+                                    &self.bio_session.lock(),
+                                    self.capture_epoch.load(Relaxed),
+                                )
+                        },
+                        shim::ta_bio_is_detached,
+                        shim::boottime_ns,
+                        shim::ta_bio_wait_lift_ms,
+                    ) {
+                        Ok(()) => {}
+                        Err(None) => break None,
+                        Err(Some(status)) => break Some(Err(status)),
+                    }
+                } else {
                     if self.paused_at_ns.load(Relaxed) == 0 {
                         self.pause_after_touch(c"enrol");
                     }
                     if !self.await_finger_lift(c"enrol") {
                         break None;
                     }
-                } else {
-                    const TA_ENROL_REPOSITION_MS: i64 = 1800;
-                    kernel::time::delay::fsleep(kernel::time::Delta::from_millis(
-                        TA_ENROL_REPOSITION_MS,
-                    ));
                 }
             }
         };
@@ -4956,7 +5064,7 @@ impl SepData {
         } else {
             false
         };
-        let _ta_guard = TaIdleGuard(ta_armed);
+        let ta_guard = TaIdleGuard(ta_armed);
 
         let onboard_armed = if onboard_online {
             match sensor::start_capture() {
@@ -5114,7 +5222,7 @@ impl SepData {
                 };
                 match crate::shim::ta_bio_take_image(&mut raw.0) {
                     Ok(n) if n == crate::sbio::TA_RAW_FRAME_BYTES => {}
-                    _ => return ImageOutcome::Retry(bio::Guidance::LiftAndMove),
+                    _ => return ImageOutcome::Failed(ENROL_STATUS_SENSOR),
                 }
 
                 if self
@@ -5175,6 +5283,7 @@ impl SepData {
         };
 
         ImageOutcome::Progress {
+            keyboard: source.keyboard_guard(ta_guard),
             stage,
             percent,
             complete: parsed.complete(),
@@ -5193,6 +5302,9 @@ impl SepData {
     fn await_capture_within(&self, wait_ms: u64, onboard_armed: bool, ta_armed: bool) -> CaptureWait {
         let mut onboard_active = onboard_armed;
         let mut ta_active = ta_armed;
+        // A keyboard image can still win after an SPI failure. Preserve the
+        // failure for verify recovery if no other reader supplies a frame.
+        let mut no_frame = CaptureWait::Timeout;
 
         // Capture blocks on the data-ready interrupt; the SPI status read below
         // still gates every frame, so a missed or spurious interrupt costs at
@@ -5223,7 +5335,10 @@ impl SepData {
                 }
                 if crate::shim::ta_bio_is_detached() {
                     if !onboard_active {
-                        return CaptureWait::Abandon;
+                        return match no_frame {
+                            CaptureWait::Timeout => CaptureWait::Abandon,
+                            failure => failure,
+                        };
                     }
                     ta_active = false;
                 }
@@ -5233,6 +5348,7 @@ impl SepData {
                 match sensor::status() {
                     Ok(st) => Some(st),
                     Err(_) if ta_active => {
+                        no_frame = CaptureWait::Abandon;
                         onboard_active = false;
                         None
                     }
@@ -5245,6 +5361,7 @@ impl SepData {
             if let Some(st) = st {
                 if st.state == sensor::STATE_NEEDS_PATCH {
                     if ta_active {
+                        no_frame = CaptureWait::Fault(st.state);
                         onboard_active = false;
                     } else {
                         return CaptureWait::Fault(st.state);
@@ -5289,7 +5406,7 @@ impl SepData {
         if onboard_active {
             let _ = sensor::status();
         }
-        CaptureWait::Timeout
+        no_frame
     }
 
     pub(crate) fn on_sbio(&self, msg: Message) {

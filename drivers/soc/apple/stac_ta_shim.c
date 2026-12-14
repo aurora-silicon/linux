@@ -64,12 +64,39 @@ static struct {
 	.done = COMPLETION_INITIALIZER(sep_ta_rx.done),
 };
 
+/*
+ * A placement brackets the image with two 10-byte reports (including
+ * the report ID). See aurora-silicon/linux#4426, comment 7517364670.
+ * Require both edges in this arm cycle. Never infer lift from elapsed time.
+ */
+enum ta_touch {
+	TA_WAIT_DOWN,
+	TA_DOWN,
+	TA_WAIT_UP,
+	TA_UP,
+	TA_INVALID,
+};
+
+static enum ta_touch ta_touch_event(enum ta_touch state, u8 id, size_t len)
+{
+	if (id == TA_BIO_REPORT_IMAGE)
+		return state == TA_DOWN ? TA_WAIT_UP : TA_INVALID;
+	if (id != TA_BIO_REPORT_FINGER || len != 9)
+		return state;
+	if (state == TA_WAIT_DOWN)
+		return TA_DOWN;
+	if (state == TA_WAIT_UP)
+		return TA_UP;
+	return TA_INVALID;
+}
+
 /* Biometric image capture state from the keyboard's Mesa sensor. */
 static struct {
 	spinlock_t lock;
 	wait_queue_head_t wq;
 	bool armed;
 	bool img_ready;
+	enum ta_touch touch;
 	bool detached;
 	u8 *img_buf;
 	size_t img_len;
@@ -92,8 +119,9 @@ static void sep_ta_report(void *ctx, struct apple_ta_device *ta, u8 id,
 		bool bad_len = false;
 
 		spin_lock_irqsave(&sep_ta_bio.lock, flags);
-		if (sep_ta_bio.armed && sep_ta_bio.img_buf) {
+		if (sep_ta_bio.armed && !sep_ta_bio.img_ready && sep_ta_bio.img_buf) {
 			if (len == TA_BIO_IMAGE_BODY_LEN) {
+				sep_ta_bio.touch = ta_touch_event(sep_ta_bio.touch, id, len);
 				memcpy(sep_ta_bio.img_buf, data, len);
 				sep_ta_bio.img_len = len;
 				sep_ta_bio.img_ready = true;
@@ -108,8 +136,16 @@ static void sep_ta_report(void *ctx, struct apple_ta_device *ta, u8 id,
 				len, TA_BIO_IMAGE_BODY_LEN);
 		return;
 	}
-	if (id == TA_BIO_REPORT_FINGER)
+	if (id == TA_BIO_REPORT_FINGER) {
+		spin_lock_irqsave(&sep_ta_bio.lock, flags);
+		if (sep_ta_bio.armed || sep_ta_bio.touch == TA_WAIT_UP) {
+			sep_ta_bio.touch = ta_touch_event(sep_ta_bio.touch, id, len);
+			if (sep_ta_bio.touch == TA_UP)
+				wake_up_all(&sep_ta_bio.wq);
+		}
+		spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
 		return;
+	}
 	if (id == TA_BIO_REPORT_ERROR) {
 		pr_debug("apple-sep: ta bio error report (len=%zu)\n", len);
 		return;
@@ -368,6 +404,7 @@ ssize_t sep_stac_ta_read(u8 id, u8 *buf, size_t len)
 static void sep_ta_bio_clear_locked(void)
 {
 	lockdep_assert_held(&sep_ta_bio.lock);
+	sep_ta_bio.touch = TA_WAIT_DOWN;
 	sep_ta_bio.armed = false;
 	sep_ta_bio.img_ready = false;
 	if (sep_ta_bio.img_buf && sep_ta_bio.img_len) {
@@ -473,6 +510,23 @@ ssize_t sep_ta_bio_take_image(u8 *out, size_t max)
 	}
 	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
 	return ret;
+}
+
+static bool sep_ta_lift_done(void)
+{
+	unsigned long flags;
+	bool done;
+
+	spin_lock_irqsave(&sep_ta_bio.lock, flags);
+	done = sep_ta_bio.touch == TA_UP || sep_ta_bio.detached;
+	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
+	return done;
+}
+
+bool sep_ta_bio_wait_lift_ms(unsigned int ms)
+{
+	wait_event_timeout(sep_ta_bio.wq, sep_ta_lift_done(), msecs_to_jiffies(ms));
+	return sep_ta_lift_done() && !sep_ta_bio_is_detached();
 }
 
 bool sep_ta_bio_wait_ms(unsigned int ms)
@@ -669,6 +723,10 @@ void sep_stac_ta_grace_cancel(void)
 	cancel_delayed_work(&sep_ta.grace_work);
 }
 
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_ENABLED(CONFIG_APPLE_SEP_KUNIT_TEST)
+#include "stac_ta_shim_test.c"
+#endif
+
 #else /* !IS_REACHABLE(CONFIG_HID_APPLE_TA) */
 
 int sep_stac_ta_register(void *ctx, sep_stac_ta_event_fn attached,
@@ -704,6 +762,7 @@ void sep_ta_bio_notify_detach(void) {}
 bool sep_ta_bio_is_detached(void) { return true; }
 bool sep_ta_bio_has_image(void) { return false; }
 ssize_t sep_ta_bio_take_image(u8 *out, size_t max) { return -ENODEV; }
+bool sep_ta_bio_wait_lift_ms(unsigned int ms) { return false; }
 bool sep_ta_bio_wait_ms(unsigned int ms) { return false; }
 
 #endif
