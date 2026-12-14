@@ -5446,7 +5446,12 @@ impl Backend {
         true
     }
 
-    pub(super) fn try_compute_queued(&self, packet: &Arc<super::job::Packet>) -> Option<Result> {
+    pub(super) fn try_compute_queued(
+        &self,
+        packet: &Arc<super::job::Packet>,
+        doorbells: &mut InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> Option<Result> {
         if !self.traversal_inline(packet)
             || packet.has_failed_input()
             || packet.completion.check_source_inputs().is_err()
@@ -5469,17 +5474,34 @@ impl Backend {
             return Some(Err(ECANCELED));
         }
         let mut deferred = self.publication_batch();
+        deferred.set_doorbell(doorbells, defer_doorbell);
         let result = match self.compute_direct_packet(packet, &mut deferred) {
             Some(result) => result,
-            None => match deferred.ensure() {
-                Ok(batch) => self.compute_inline(packet, batch),
-                Err(error) => Err(error),
-            },
+            None => {
+                let flush = deferred
+                    .doorbells_mut()
+                    .map_or(Ok(()), |d| self.flush_inline_doorbell_inner(d));
+                if let Err(error) = flush {
+                    Err(error)
+                } else {
+                    match deferred.ensure() {
+                        Ok(batch) => self.compute_inline(packet, batch),
+                        Err(error) => Err(error),
+                    }
+                }
+            }
         };
         if matches!(result, Err(error) if error == render::FALLBACK) && !packet.is_published() {
             deferred.finish_batch();
+            drop(deferred);
+            self.flush_inline_doorbell_now(doorbells);
             packet.abandon_publication();
             return None;
+        }
+        if result.is_err() {
+            if let Some(doorbells) = deferred.doorbells_mut() {
+                self.flush_inline_doorbell_now(doorbells);
+            }
         }
         self.hold_claim(None);
         self.release_outer(crate::g17::job::Engine::Compute);

@@ -775,7 +775,12 @@ impl Backend {
         true
     }
 
-    pub(in crate::g17) fn try_render_queued(&self, packet: &Arc<Packet>) -> Option<Result> {
+    pub(in crate::g17) fn try_render_queued(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut super::super::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> Option<Result> {
         if !self.traversal_inline(packet)
             || packet.has_failed_input()
             || packet.completion.check_source_inputs().is_err()
@@ -811,10 +816,14 @@ impl Backend {
             return Some(Err(ECANCELED));
         }
         let mut deferred = self.publication_batch();
+        deferred.set_doorbell(doorbells, defer_doorbell);
         let result = self.render_with_lease(packet, Some(admission), &mut deferred);
+        let direct_handled = deferred.direct_handled();
         if matches!(result, Err(error) if error == FALLBACK) && !packet.is_published() {
             let lease = packet.completion.detach_render_lease();
             deferred.finish_batch();
+            drop(deferred);
+            self.flush_inline_doorbell_now(doorbells);
             drop(lease);
             packet.abandon_publication();
             return None;
@@ -822,6 +831,13 @@ impl Backend {
         self.release_outer(crate::g17::job::Engine::Render);
         self.release_backlog(packet);
         let result = self.finish_publication_inline(packet, result, &mut deferred);
+        drop(deferred);
+        let result = if !direct_handled {
+            let flush = self.flush_inline_doorbell_inner(doorbells);
+            result.and(flush)
+        } else {
+            result
+        };
         Some(result)
     }
 }

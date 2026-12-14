@@ -329,6 +329,37 @@ impl<B: Backend> Queue<B> {
         Ok(())
     }
 
+    fn flush_rt_batch(&mut self, engine: Engine) -> Result {
+        let scheduler = match engine {
+            Engine::Render => self.render.as_mut(),
+            Engine::Compute => self.compute.as_mut(),
+        };
+        if let Some(sched) = scheduler {
+            sched.flush_rt_batch()?;
+        }
+        Ok(())
+    }
+
+    fn end_rt_batches(&mut self) -> Result {
+        let mut first_err = None;
+        if let Some(sched) = self.render.as_mut() {
+            if let Err(err) = sched.end_rt_batch() {
+                first_err = Some(err);
+            }
+        }
+        if let Some(sched) = self.compute.as_mut() {
+            if let Err(err) = sched.end_rt_batch() {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn prune_frontier(&mut self, index: usize) {
         outstanding::prune_engine(
             &mut self.frontiers[index],
@@ -1067,9 +1098,26 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                     .as_ref()
                     .is_some_and(Scheduler::uses_rt_scheduler),
             );
+            if room[Engine::Render.index()] > 1 {
+                if let Some(sched) = self.render.as_mut() {
+                    sched.begin_rt_batch(room[Engine::Render.index()])?;
+                }
+            }
+            if room[Engine::Compute.index()] > 1 {
+                if let Some(sched) = self.compute.as_mut() {
+                    sched.begin_rt_batch(room[Engine::Compute.index()])?;
+                }
+            }
             let total = pending.len();
+            let mut prev_engine: Option<Engine> = None;
             for i in 0..total {
                 let engine = pending[i].command.as_ref().map(Engine::of);
+                if let Some(prev) = prev_engine {
+                    if Some(prev) != engine {
+                        self.flush_rt_batch(prev)?;
+                    }
+                }
+                prev_engine = engine;
                 let has_later_same_engine = if let Some(engine) = engine {
                     remaining[engine.index()] -= 1;
                     render_early.has_later_inline(Some(engine), remaining[engine.index()])
@@ -1105,10 +1153,12 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                     started[engine.index()] = has_later_same_engine;
                 }
             }
+            self.end_rt_batches()?;
             doorbells.flush()?;
             aggregate.mark_source_enqueued();
             Ok(())
         })();
+        let _ = self.end_rt_batches();
         // Queued commands need their outputs to carry the submission's fence. A refusal, or a
         // restart (a compute command's provisioning waits interruptibly), before the first one was
         // queued leaves them untouched.

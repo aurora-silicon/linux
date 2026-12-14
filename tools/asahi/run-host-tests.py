@@ -1203,6 +1203,20 @@ ASAHI_TESTS = {
     'g17-bounded-early-render-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-rt-gate', 'drop-budget-cap', 'drop-fallback-stop',
                                    'cap-compute', 'defer-last-inline-head'), []),
+    'g17-rt-drain-batch-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-flush-before-arm-cb',
+                                   'skip-flush-before-slow-path',
+                                   'skip-flush-on-error',
+                                   'ring-every-queued',
+                                   'defer-first-queued',
+                                   'skip-backlog-before-unlock',
+                                   'skip-reap-at-credits',
+                                   'skip-try-render-queued-doorbell',
+                                   'skip-try-compute-queued-doorbell',
+                                   'skip-submit-batch-flush',
+                                   'skip-render-direct-nondefer-flush',
+                                   'skip-host-only-doorbell-flush',
+                                   'ignore-batch-flush-error'), []),
     'g17-m5-rt-scheduler-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-wdog-slot-guard', 'drop-deadline-check', 'drop-in-task-guard'), []),
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]

@@ -1021,10 +1021,15 @@ impl job::Backend for Backend {
         }
     }
 
-    fn try_publish_queued(&self, packet: &Arc<Packet>) -> Option<Result> {
+    fn try_publish_queued(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut Self::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> Option<Result> {
         match packet.engine() {
-            Engine::Render => self.try_render_queued(packet),
-            Engine::Compute => self.try_compute_queued(packet),
+            Engine::Render => self.try_render_queued(packet, doorbells, defer_doorbell),
+            Engine::Compute => self.try_compute_queued(packet, doorbells, defer_doorbell),
         }
     }
 
