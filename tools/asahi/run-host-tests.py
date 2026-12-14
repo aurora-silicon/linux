@@ -1202,7 +1202,7 @@ ASAHI_TESTS = {
         '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',
                        'root-populate', 'uncharged-compute', 'charged-kit'], []),
     'asahi-idle-vm-reclaim-feature-tests.py': [([], PASS)] + mutations(
-        '--mutation', ['drop-g17', 'drop-m5', 'report-g16'], []),
+        '--mutation', ['drop-g16', 'drop-g17', 'drop-m5', 'report-g15'], []),
     'asahi-held-ceiling-tests.py': [([], PASS)] + mutations(
         '--mutation', ['skip-populate', 'skip-g16-ledger', 'no-unregister',
                        'late-unregister', 'every-bind-looks',
