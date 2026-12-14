@@ -27,8 +27,8 @@
 //! holds a `Vm` reference. The registry drops its reference once the shared lifetime reports the
 //! client's handle closed ([`mmu::Vm::is_closed`]), via the shared close hook. After the last
 //! queue, job or retained resource owner releases it, preallocated cleanup releases the slot
-//! outside the completion mutex (failed jobs are retained until reboot, and their VM's slot
-//! with them).
+//! outside the completion mutex. Quarantined firmware storage may retain a binding after
+//! the last job guard has drained the user mappings.
 //!
 //! User page tables are cleaned to the point of coherency by the shared `pgtable.rs` (enabled by
 //! the adopted UAT); user objects are prepared at creation (`gpu::Gpu::prepare_new_objects`).

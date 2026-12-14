@@ -371,6 +371,22 @@ nvbios_clk_prog_gpc_vfe(struct nvkm_bios *bios, u8 *vfe_idx, u16 *fmax_mhz)
 	return 0;
 }
 
+static bool
+nvbios_vfe_clamp_var(u32 rmin, u32 rmax, u32 *val)
+{
+	if (!nvbios_f32_is_finite(*val) ||
+	    !nvbios_f32_is_finite(rmin) ||
+	    !nvbios_f32_is_finite(rmax) ||
+	    nvbios_f32_cmp(rmin, rmax) > 0)
+		return false;
+
+	if (nvbios_f32_cmp(*val, rmin) < 0)
+		*val = rmin;
+	if (nvbios_f32_cmp(*val, rmax) > 0)
+		*val = rmax;
+	return true;
+}
+
 static int
 nvbios_vfe_eval_idx(struct nvkm_bios *bios, u8 vfe_idx, u32 uv, s32 temp_c,
 		    u32 *out_f32)
@@ -409,27 +425,34 @@ nvbios_vfe_eval_idx(struct nvkm_bios *bios, u8 vfe_idx, u32 uv, s32 temp_c,
 	/*
 	 * Populate single variables first; use conservative worst-bin
 	 * out_range_min for fused silicon speedo so we never exceed
-	 * the card's guaranteed safe V/F curve.
+	 * the card's guaranteed safe V/F curve. Clamp each variable to
+	 * its VBIOS [out_range_min, out_range_max] so out-of-range
+	 * inputs (such as NAFLL LUT voltages above the VFE rail max)
+	 * stay on the calibrated domain instead of extrapolating.
 	 */
 	for (i = 0; i < vcnt; i++) {
 		u32 v = vbase + (u32)i * vsz;
 		u8 typ = nvbios_rd08(bios, v + 0x00);
 		u32 rmin = nvbios_rd32(bios, v + 0x01);
+		u32 rmax = nvbios_rd32(bios, v + 0x05);
 
 		switch (typ) {
 		case NVBIOS_VFE_VAR_VOLT:
 			vars[i] = nvbios_f32_from_s64(uv);
-			var_valid[i] = true;
+			var_valid[i] = nvbios_vfe_clamp_var(rmin, rmax,
+							    &vars[i]);
 			break;
 		case NVBIOS_VFE_VAR_TEMP:
 			vars[i] = nvbios_f32_from_s64(temp_c);
-			var_valid[i] = true;
+			var_valid[i] = nvbios_vfe_clamp_var(rmin, rmax,
+							    &vars[i]);
 			break;
 		case NVBIOS_VFE_VAR_FUSE:
 			/* Only use finite positive lower bound (e.g. speedo). */
 			if (!(rmin & BIT(31)) && ((rmin >> 23) & 0xff) < 0xfe) {
 				vars[i] = rmin;
-				var_valid[i] = true;
+				var_valid[i] = nvbios_vfe_clamp_var(rmin, rmax,
+								    &vars[i]);
 			}
 			break;
 		default:
@@ -441,6 +464,8 @@ nvbios_vfe_eval_idx(struct nvkm_bios *bios, u8 vfe_idx, u32 uv, s32 temp_c,
 	for (i = 0; i < vcnt; i++) {
 		u32 v = vbase + (u32)i * vsz;
 		u8 typ = nvbios_rd08(bios, v + 0x00);
+		u32 rmin = nvbios_rd32(bios, v + 0x01);
+		u32 rmax = nvbios_rd32(bios, v + 0x05);
 		u32 p0 = nvbios_rd32(bios, v + 0x09);
 		u8 i0 = p0 & 0xff;
 		u8 i1 = (p0 >> 8) & 0xff;
@@ -455,11 +480,75 @@ nvbios_vfe_eval_idx(struct nvkm_bios *bios, u8 vfe_idx, u32 uv, s32 temp_c,
 			vars[i] = nvbios_f32_mul(vars[i0], vars[i1]);
 		else
 			vars[i] = nvbios_f32_add(vars[i0], vars[i1]);
-		var_valid[i] = nvbios_f32_is_finite(vars[i]);
+		var_valid[i] = nvbios_vfe_clamp_var(rmin, rmax, &vars[i]);
 	}
 
 	return nvbios_vfe_eval_equ(bios, ebase, esz, ecnt, vfe_idx,
 				   vars, var_valid, vcnt, 0, out_f32);
+}
+
+static bool
+nvbios_vfe_range_ok(struct nvkm_bios *bios, u32 offset, u32 len)
+{
+	u64 start = offset;
+	u64 end;
+
+	if (!bios || !len || len > bios->size)
+		return false;
+
+	if (bios->imaged_addr && offset < bios->image0_size) {
+		if ((u64)offset + len > bios->image0_size)
+			return false;
+	} else if (bios->imaged_addr && offset >= bios->image0_size) {
+		start = (u64)(offset - bios->image0_size) + bios->imaged_addr;
+	}
+
+	if (start > bios->size)
+		return false;
+
+	end = start + len;
+	return end >= start && end <= bios->size;
+}
+
+/*
+ * Parse the optional VBIOS BIT 'P' v2 (+0x98) factory clock frequency offset
+ * table for GPC2CLK (clock domain index 0). Factory-overclocked Pascal boards
+ * store their validated V/F curve delta here in kHz (type 1 = static kHz).
+ */
+static s32
+nvbios_vfe_gpc_factory_delta_khz(struct nvkm_bios *bios)
+{
+	struct bit_entry bit_P;
+	u32 tbl;
+	u8 ver, hsz, dom_esz, dom_cnt, typ;
+	s32 delta_khz;
+
+	if (!bios || bit_entry(bios, 'P', &bit_P) || bit_P.version != 2 ||
+	    bit_P.length < 0x9c ||
+	    !nvbios_vfe_range_ok(bios, bit_P.offset + 0x98, 4))
+		return 0;
+
+	tbl = nvbios_rd32(bios, bit_P.offset + 0x98);
+	if (!tbl || !nvbios_vfe_range_ok(bios, tbl, 0x06))
+		return 0;
+
+	ver = nvbios_rd08(bios, tbl + 0x00);
+	hsz = nvbios_rd08(bios, tbl + 0x01);
+	dom_esz = nvbios_rd08(bios, tbl + 0x02);
+	dom_cnt = nvbios_rd08(bios, tbl + 0x03);
+	if (ver != 0x10 || hsz < 0x06 || dom_esz < 0x05 || !dom_cnt ||
+	    !nvbios_vfe_range_ok(bios, tbl, (u32)hsz + dom_esz))
+		return 0;
+
+	typ = nvbios_rd08(bios, tbl + hsz + 0x00);
+	if (typ != 0x01)
+		return 0;
+
+	delta_khz = (s32)nvbios_rd32(bios, tbl + hsz + 0x01);
+	if (delta_khz < -500000 || delta_khz > 500000)
+		return 0;
+
+	return delta_khz;
 }
 
 int
@@ -469,7 +558,8 @@ nvbios_vfe_gpc_max_khz(struct nvkm_bios *bios, u32 uv, s32 temp_c,
 	u32 f2_f32;
 	u8 vfe_idx;
 	u16 fmax_mhz = 0;
-	s32 mhz2;
+	s32 mhz2, delta_khz;
+	s64 khz;
 	int ret;
 
 	ret = nvbios_clk_prog_gpc_vfe(bios, &vfe_idx, &fmax_mhz);
@@ -481,13 +571,23 @@ nvbios_vfe_gpc_max_khz(struct nvkm_bios *bios, u32 uv, s32 temp_c,
 		return ret;
 
 	mhz2 = nvbios_f32_to_s32(f2_f32);
-	if (mhz2 <= 0 || (u32)mhz2 > U32_MAX / 1000U)
+	if (mhz2 <= 0 || (u32)mhz2 > S32_MAX / 1000U)
 		return -EINVAL;
 
-	if (fmax_mhz && mhz2 > fmax_mhz)
-		mhz2 = fmax_mhz;
+	/* Convert to kHz before integer truncation (0x447a0000 = 1000.0f). */
+	khz = nvbios_f32_to_s32(nvbios_f32_mul(f2_f32, 0x447a0000U));
+	if (khz <= 0)
+		return -EINVAL;
 
-	*gpc2_khz = (u32)mhz2 * 1000U;
+	if (fmax_mhz && khz > (s64)fmax_mhz * 1000LL)
+		khz = (s64)fmax_mhz * 1000LL;
+
+	delta_khz = nvbios_vfe_gpc_factory_delta_khz(bios);
+	khz += delta_khz;
+	if (khz <= 0 || khz > U32_MAX)
+		return -EINVAL;
+
+	*gpc2_khz = (u32)khz;
 	return 0;
 }
 
@@ -578,12 +678,13 @@ nvbios_vfe_gpc_min_uv(struct nvkm_bios *bios, u32 gpc2_khz, s32 temp_c,
 	}
 
 	/*
-	 * Binary search [min_uv, max_uv] to 6.25 mV resolution so the
-	 * returned voltage is guaranteed to satisfy nvbios_vfe_gpc_max_khz().
+	 * Binary search [min_uv, max_uv] to 1 uV resolution so the returned
+	 * voltage never overshoots a regulator step boundary (e.g. 6.25 mV or
+	 * 25 mV PWM steps) while still guaranteeing nvbios_vfe_gpc_max_khz().
 	 */
 	lo = min_uv;
 	hi = max_uv;
-	while (hi - lo > 6250U) {
+	while (hi - lo > 1U) {
 		u32 mid = lo + (hi - lo) / 2U;
 
 		ret = nvbios_vfe_gpc_max_khz(bios, mid, temp_c, &f_khz);
