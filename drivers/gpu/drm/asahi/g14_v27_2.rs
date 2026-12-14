@@ -1980,6 +1980,9 @@ impl Runtime {
     fn log_silent_hang(&self, state: &State, work: &str) {
         state.root.log_timeout(&self.dev);
         state.fault.log(&self.dev);
+        if !state.rendering.is_empty() {
+            self.log_render_recovery(state);
+        }
         // The Fender performance state: the operating point index in bits 3:0, bit 4 while a
         // change is pending.
         dev_err!(self.dev, "GPU: {} timed out at Fender performance state {:#x}\n", work,
