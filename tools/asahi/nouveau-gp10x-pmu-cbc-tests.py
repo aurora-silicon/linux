@@ -194,6 +194,7 @@ static inline void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked 
 #define NVBIOS_EXTDEV_INA209  0x0c
 #define NVBIOS_EXTDEV_INA219  0x4c
 #define NVBIOS_EXTDEV_INA3221 0x4e
+#define NV_PMU_UNIT_PERF 0x13
 
 static inline u64 div_u64(u64 dividend, u32 divisor)
 {

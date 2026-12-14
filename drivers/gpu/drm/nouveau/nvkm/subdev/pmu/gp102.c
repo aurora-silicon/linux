@@ -962,6 +962,20 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 	cmd.rpc_dmem_size = rpc_size;
 	cmd.rpc_dmem_ptr = (u32)fhdr.heap_offset + hdr_bytes;
 
+	/*
+	 * GP10x 580 LS PMU PERF tasks expect the inline FBQ layout where the
+	 * unpadded length includes scratch and rpc_dmem_ptr is slot-relative.
+	 */
+	if (gp102->app_version == 0x02525889U &&
+	    unit_id == NV_PMU_UNIT_PERF) {
+		fhdr.heap_size = hdr_bytes + rpc_size;
+		fhdr.heap_offset = 0;
+		cmd.hdr.ctrl_flags = BIT(0);
+		cmd.cmd_type = 0;
+		cmd.rpc_dmem_size = 0;
+		cmd.rpc_dmem_ptr = hdr_bytes;
+	}
+
 	nvkm_fo64(gp102->ss_mem, elem_off, 0,
 		  NV_PMU_FBQ_CMD_ELEMENT_SIZE / 8);
 	nvkm_kmap(gp102->ss_mem);
