@@ -14910,4 +14910,92 @@ mod tests {
         ));
         assert!(!ctl_wf.allows_open());
     }
+
+    #[test]
+    fn test_stage_c_classic_live_client_s2r() {
+        use sleep::{
+            CompleteAction, PrepareAction, StageAController, StageAQuiescence, StageAState,
+        };
+
+        let classic = ok!(chip::lookup_by_id(0x8132));
+        let neo = ok!(chip::lookup_by_id(0x8140));
+        let g15s = ok!(chip::lookup_by_id(0x6030));
+        assert!(sleep::live_clients_supported(classic));
+        assert!(!sleep::live_clients_supported(neo));
+        assert!(!sleep::live_clients_supported(g15s));
+        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
+            assert!(!sleep::live_clients_supported(spec));
+        }
+
+        let live = StageAQuiescence {
+            open_files: 6,
+            live_vms: 2,
+            healthy: true,
+            ..Default::default()
+        };
+        assert!(!live.is_quiescent());
+        assert!(live.is_quiescent_live());
+
+        /* 1. Unarmed auto live-client deep sleep succeeds with live clients/VMs. */
+        let mut ctl = StageAController::new();
+        assert_eq!(
+            ctl.begin_prepare_live(true, live, 4, true),
+            Ok(PrepareAction::ArmCommitStop { generation: 1 })
+        );
+        assert!(matches!(
+            ctl.state(),
+            StageAState::Quiesced {
+                generation: 1,
+                pre_resume_count: 4,
+                auto_live: true,
+            }
+        ));
+        assert!(!ctl.allows_open());
+        assert!(ctl.holds_genpd_noirq(true));
+        assert_eq!(
+            ctl.on_complete(true, true, true, 5, false),
+            CompleteAction::WarmRestart { generation: 1 }
+        );
+        ctl.finish_restart(true);
+        assert_eq!(ctl.state(), StageAState::Running);
+        assert!(ctl.allows_open());
+        assert_eq!(ctl.restart_count(), 1);
+        assert_eq!(ctl.epoch(), 1);
+
+        /* 2. Active kicks, quarantine, leak, or recovery still refuse live-client S2R. */
+        for busy in [
+            StageAQuiescence { active_kicks: 1, ..live },
+            StageAQuiescence { quarantined_classic_render: 1, ..live },
+            StageAQuiescence { address_space_leaked: true, ..live },
+            StageAQuiescence { recovery_active: true, ..live },
+        ] {
+            assert!(!busy.is_quiescent_live());
+            assert_eq!(ctl.begin_prepare_live(true, busy, 5, true), Err(EBUSY));
+            assert_eq!(ctl.state(), StageAState::Running);
+            assert_eq!(ctl.last_outcome(), "refused_busy");
+        }
+
+        /* 3. Prepare-time abort rolls auto_live back to Running (not Armed). */
+        assert!(ctl.begin_prepare_live(true, live, 5, true).is_ok());
+        ctl.abort_prepare_before_commit();
+        assert_eq!(ctl.state(), StageAState::Running);
+        assert!(ctl.allows_open());
+
+        /* 4. Pre-commit sleep abort returns cleanly to Running. */
+        assert!(ctl.begin_prepare_live(true, live, 5, true).is_ok());
+        assert_eq!(
+            ctl.on_complete(false, false, false, 5, false),
+            CompleteAction::AbortedBeforeStop
+        );
+        assert_eq!(ctl.state(), StageAState::Running);
+        assert!(ctl.allows_open());
+
+        /* 5. s2idle stays SkipNonFirmware; non-Stage-C (allow_auto_live=false) stays refused. */
+        assert_eq!(
+            ctl.begin_prepare_live(false, live, 5, true),
+            Ok(PrepareAction::SkipNonFirmware)
+        );
+        assert_eq!(ctl.begin_prepare_live(true, live, 5, false), Err(EBUSY));
+        assert_eq!(ctl.last_outcome(), "refused_unarmed");
+    }
 }

@@ -28,6 +28,13 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
     }
 }
 
+/// Whether automatic live-client deep sleep (Stage C) is supported on `spec`.
+/// Classic HAL200 preserves UAT page tables and per-VM queues in DRAM across warm
+/// RTKit restart, requiring only submission quiescence and post-wake pool invalidation.
+pub(crate) fn live_clients_supported(spec: &ChipSpec) -> bool {
+    spec.is_classic() && supported(spec)
+}
+
 /// Missing mappings have size zero. Dual ASC CPU control lives in the mailbox providers.
 pub(crate) fn mmio_supported(spec: &ChipSpec, asc: u64, sgx: u64) -> bool {
     if spec.is_classic() {
@@ -170,25 +177,30 @@ impl StageAQuiescence {
             + self.held_kills
     }
 
-    /// True only when zero clients, zero VMs, zero active/quarantined work, no leaked address
-    /// spaces, no active recovery, and live healthy firmware are confirmed.
+    /// True only when zero active/quarantined work, no leaked address spaces, no active
+    /// recovery, and live healthy firmware are confirmed (live DRM clients and VMs allowed).
     #[inline]
-    pub(crate) const fn is_quiescent(&self) -> bool {
-        self.open_files == 0
-            && self.live_vms == 0
-            && self.active_kicks == 0
+    pub(crate) const fn is_quiescent_live(&self) -> bool {
+        self.active_kicks == 0
             && self.quarantined_total() == 0
             && !self.address_space_leaked
             && !self.recovery_active
             && self.healthy
             && !self.stopped
     }
+
+    /// True only when zero clients, zero VMs, zero active/quarantined work, no leaked address
+    /// spaces, no active recovery, and live healthy firmware are confirmed.
+    #[inline]
+    pub(crate) const fn is_quiescent(&self) -> bool {
+        self.open_files == 0 && self.live_vms == 0 && self.is_quiescent_live()
+    }
 }
 
-/// Device-owned Stage A controlled-restart state machine.
+/// Device-owned Stage A/C controlled-restart state machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StageAState {
-    /// Normal operation: client opens allowed, unarmed firmware sleep refused.
+    /// Normal operation: client opens allowed.
     Running,
     /// Privileged one-shot restart armed; new client opens refused until cancel or S2R completion.
     Armed {
@@ -199,6 +211,7 @@ pub(crate) enum StageAState {
     Quiesced {
         generation: u64,
         pre_resume_count: u64,
+        auto_live: bool,
     },
     /// Commit-time stop ran; dark wake deferred restart until a full physical resume.
     Stopped {
@@ -351,17 +364,43 @@ impl StageAController {
         }
     }
 
-    /// Called from `.prepare`: enforce true deep sleep and zero-client quiescence.
+    /// Called from `.prepare`: enforce true deep sleep and strict zero-client quiescence.
     pub(crate) fn begin_prepare(
         &mut self,
         via_firmware: bool,
         q: StageAQuiescence,
         cur_resume_count: u64,
     ) -> Result<PrepareAction> {
+        self.begin_prepare_live(via_firmware, q, cur_resume_count, false)
+    }
+
+    /// Called from `.prepare`: when `allow_auto_live` is true on `Running` during genuine
+    /// firmware-driven sleep, allow live clients/VMs once active work has drained.
+    pub(crate) fn begin_prepare_live(
+        &mut self,
+        via_firmware: bool,
+        q: StageAQuiescence,
+        cur_resume_count: u64,
+        allow_auto_live: bool,
+    ) -> Result<PrepareAction> {
         match self.state {
             StageAState::Running => {
                 if !via_firmware {
                     Ok(PrepareAction::SkipNonFirmware)
+                } else if allow_auto_live {
+                    if !q.is_quiescent_live() {
+                        self.last_outcome = "refused_busy";
+                        return Err(EBUSY);
+                    }
+                    let generation = self.next_generation;
+                    self.next_generation = self.next_generation.wrapping_add(1).max(1);
+                    self.state = StageAState::Quiesced {
+                        generation,
+                        pre_resume_count: cur_resume_count,
+                        auto_live: true,
+                    };
+                    self.last_outcome = "quiesced_live";
+                    Ok(PrepareAction::ArmCommitStop { generation })
                 } else {
                     /* Unarmed firmware-driven sleep is refused so live firmware is never cut. */
                     self.last_outcome = "refused_unarmed";
@@ -381,6 +420,7 @@ impl StageAController {
                 self.state = StageAState::Quiesced {
                     generation,
                     pre_resume_count: cur_resume_count,
+                    auto_live: false,
                 };
                 self.last_outcome = "quiesced";
                 Ok(PrepareAction::ArmCommitStop { generation })
@@ -412,16 +452,22 @@ impl StageAController {
         }
     }
 
-    /// Roll back `Quiesced -> Armed` if registering the commit-time stop hook failed in `.prepare`.
+    /// Roll back `Quiesced` if registering the commit-time stop hook failed in `.prepare`:
+    /// back to `Running` for automatic live-client sleep, or `Armed` for explicit one-shot arm.
     pub(crate) fn abort_prepare_before_commit(&mut self) {
         if let StageAState::Quiesced {
             generation,
             pre_resume_count,
+            auto_live,
         } = self.state
         {
-            self.state = StageAState::Armed {
-                generation,
-                pre_resume_count,
+            self.state = if auto_live {
+                StageAState::Running
+            } else {
+                StageAState::Armed {
+                    generation,
+                    pre_resume_count,
+                }
             };
             self.last_outcome = "prepare_failed";
         }
@@ -440,6 +486,7 @@ impl StageAController {
             StageAState::Quiesced {
                 generation,
                 pre_resume_count,
+                ..
             } => (generation, pre_resume_count, false),
             StageAState::Stopped {
                 generation,
