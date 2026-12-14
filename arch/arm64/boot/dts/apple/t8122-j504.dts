@@ -179,6 +179,8 @@
 
 &aop_audio {
 	apple,chassis-name = "J504";
+	apple,hpai-indicator = <&dcp>;
+	apple,lpai-indicator = <&dcp>;
 	apple,machine-kind = "MacBook Pro";
 };
 
@@ -316,6 +318,8 @@
 
 &isp {
 	apple,platform-id = <4>;
+	apple,camera-indicator = <&dcp>;
+	apple,camera-privacy-led;
 };
 
 /* Touch ID; its data-ready line (AP GPIO 199) is left out, so it polls. */

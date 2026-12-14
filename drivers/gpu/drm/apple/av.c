@@ -510,13 +510,17 @@ bool dcp_audiosrv_replaced(struct device *dev, u64 gen)
  */
 int dcp_audiosrv_open(struct device *dev)
 {
-	struct apple_dcp *dcp = dev_get_drvdata(dev);
-	struct audiosrv_data *asrv = dcp->audiosrv;
+	struct apple_dcp *dcp;
+	struct audiosrv_data *asrv;
 	struct apple_epic_service *srv;
 	u8 reply[32];
 	bool replaced;
 	u64 gen;
 	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(dcp_audiosrv_open, dev);
+	dcp = dev_get_drvdata(dev);
+	asrv = dcp->audiosrv;
 
 	if (!asrv)
 		return -ENODEV;
@@ -614,8 +618,10 @@ static void av_audiosrv_close(struct apple_dcp *dcp, struct audiosrv_data *asrv,
 
 void dcp_audiosrv_close(struct device *dev)
 {
-	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	struct apple_dcp *dcp;
 
+	KUNIT_STATIC_STUB_REDIRECT(dcp_audiosrv_close, dev);
+	dcp = dev_get_drvdata(dev);
 	if (dcp->audiosrv)
 		av_audiosrv_close(dcp, dcp->audiosrv, NULL);
 }
@@ -1291,6 +1297,27 @@ static bool av_audiosrv_published(struct audiosrv_data *asrv,
 	return asrv->srv == service;
 }
 
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
+/*
+ * Firmware 27 can publish audio while the primary display request is
+ * still provisional. Wait for the link handshake, including after wake.
+ * A converter can pulse HPD low for an interrupt, so use the route and
+ * the held port rather than sampling the pin.
+ */
+static bool av_native_sink_present(struct apple_dcp *dcp)
+{
+	if (!dcp_is_v27_external(dcp))
+		return true;
+	/* Pair with the handshake publication in dcp_dptx_connect_raw(). */
+	if (!smp_load_acquire(&dcp->external_link_ready) ||
+	    !READ_ONCE(dcp->dptxport[0].connected))
+		return false;
+
+	return READ_ONCE(dcp->typec_cable_connected) ||
+	       (dcp->hdmi_hpd && !READ_ONCE(dcp->active_typec_route));
+}
+#endif
+
 void av_service_connect(struct apple_dcp *dcp)
 {
 	struct apple_epic_service *service;
@@ -1346,7 +1373,8 @@ void av_service_connect(struct apple_dcp *dcp)
 		}
 		scoped_guard(mutex, &asrv->plug_lock) {
 			if (asrv->audio_dev)
-				dcpaud_connect(asrv->audio_dev, asrv->plugged);
+				dcpaud_connect(asrv->audio_dev,
+					       asrv->plugged && av_native_sink_present(dcp));
 		}
 		goto out;
 	}

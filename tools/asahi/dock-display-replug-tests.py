@@ -58,6 +58,7 @@ FUNCTIONS = [
     ('iomfb', 'iomfb_uses_queue'), ('iomfb', 'iomfb_present_begun_h17p'),
     ('dcp', 'dcp_swap_watchdog_arm'), ('dcp', 'dcp_swap_watchdog_keep'),
     ('dcp', 'dcp_swap_watchdog_cancel'), ('dcp', 'dcp_swap_watchdog_complete'),
+    ('h17p', 'dcp_present_abort_h17p'), ('iomfb', 'iomfb_hold_scanout_h17p'),
     ('iomfb', 'iomfb_present_lost'), ('iomfb', 'iomfb_retire_present_locked_h17p'),
     ('iomfb', 'iomfb_retire_dropped_present_h17p'),
     ('dcp', 'dcp_swap_watchdog'), ('dcp', 'dcp_typec_keep_dptx_on_dpms'),
@@ -196,7 +197,8 @@ struct dptx_port { bool connected, enabled; struct apple_epic_service *service; 
 struct apple_connector { const char *sink; bool connected; };
 struct apple_crtc { int unused; };
 struct dcp_present_state_h17p {
-	bool pending, accepted;
+	bool pending, accepted, aborted, has_last_aborted;
+	u32 last_aborted;
 	u32 swap_id;
 	unsigned int nr_retired;
 	u32 retired[IOMFB_DROPPED_MAX];
@@ -207,7 +209,8 @@ struct iomfb_scanout_h17p { int link; };
 struct apple_dcp {
 	void *dev;
 	int fw_compat, fixed_connector_type;
-	struct { int iomfb_method_profile; } hw;
+	struct { int iomfb_method_profile, v27_peer_role; } hw;
+	struct { bool active; } peer_frames;
 	void *active_typec_route, *avep, *hdmi_hpd;
 	struct mutex external_lock;
 	bool ext26_pm_preparing, external_stopped, external_stop_deferred;
@@ -222,7 +225,7 @@ struct apple_dcp {
 	struct { bool valid; } mode_state;
 	u64 typec_unplugs, crtc_unplugs;
 	bool typec_cable_connected, typec_crtc_off, vrr_enabled, vrr_failed, external_native;
-	bool crashed, ext_relinking, usb4_output;
+	bool crashed, ext_relinking, usb4_output, t6041_ext_idle;
 	unsigned int swap_watchdog_retrains;
 	unsigned long swap_watchdog_deadline;
 	struct delayed_work swap_watchdog_wq, typec_reconnect_wq, placeholder_edid_wq;
@@ -252,6 +255,8 @@ static void dcp_backlight_desktop_finish(struct apple_dcp *d, u32 id, bool a, bo
 static void iomfb_present_failed_h17p(struct apple_dcp *d) { (void)d; failed++; }
 static bool iomfb_present_brightness_only_h17p(struct apple_dcp *d) { (void)d; return false; }
 static bool iomfb_channels_idle(struct apple_dcp *d) { (void)d; return true; }
+enum { DCP_PEER_NONE, DCP_PEER_AUTO, DCP_PEER_PRIMARY };
+static bool dcp_peer_swap_aborted_v27(struct apple_dcp *d, u32 id) { (void)d; (void)id; return false; }
 static void dcp_peer_record_retired_v27(struct apple_dcp *d, u32 id) { (void)d; (void)id; }
 static void iomfb_queue_advance(struct apple_dcp *d) { (void)d; advanced++; }
 #define list_add_tail(a, b) ((void)(a), (void)(b))
@@ -279,6 +284,8 @@ static void av_service_disconnect(struct apple_dcp *d) { (void)d; }
 static void dcp_hdcp_quiesce(struct apple_dcp *d) { (void)d; }
 static void dcp_clamshell_crtc(struct apple_dcp *d, bool on) { (void)d; (void)on; }
 static void dcp_ext_release(struct apple_dcp *d) { (void)d; }
+static int dcp_ext_idle_wake(struct apple_dcp *d) { (void)d; return 0; }
+static void dcp_ext_idle_kick(struct apple_dcp *d) { (void)d; }
 static void reinit_completion(void *c) { (void)c; }
 static bool dptx_service_available(struct dptx_port *p) { return p->service; }
 static int dptxport_set_hpd(struct apple_epic_service *s, bool on) { (void)s; if (!on) hpd_lows++; return 0; }

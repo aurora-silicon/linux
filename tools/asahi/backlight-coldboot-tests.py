@@ -66,9 +66,11 @@ struct dcp_backlight_state {
  dirty,in_flight,fade,fading,level_known,report_valid;
 };
 struct desktop { bool trial_powered,ext_pipe_off; };
+enum { DCP_PEER_NONE, DCP_PEER_AUTO, DCP_PEER_PRIMARY, DCP_PEER_SECONDARY };
 struct apple_dcp {
+ bool peer_quarantined;
  int fw_compat,connector_type;
- struct { int iomfb_method_profile; } hw;
+ struct { int iomfb_method_profile, v27_peer_role; } hw;
  struct desktop *desktop;
  struct { struct dcp_backlight_state state; int lock; } backlight;
  struct { bool update; u32 maximum; } brightness;
@@ -109,6 +111,7 @@ static void dcp_backlight_kick(struct apple_dcp *p) { assert(p->backlight.state.
 static bool dcp_dpms_power_on(struct apple_dcp *p) { (void)p;powers++;return false; }
 static void enable_pipe(struct apple_dcp *p) { if(!pipe_failure)p->pipe_enabled_h17p=true; }
 static void iomfb_poweron_h17p(struct apple_dcp *p) { enable_pipe(p); }
+static int dcp_peer_poweron_v27(struct apple_dcp *p) { (void)p; assert(false); return -EIO; }
 static void iomfb_poweron_v27(struct apple_dcp *p) { enable_pipe(p); }
 #define POWER_STUB(name) static void name(struct apple_dcp *p) { (void)p; }
 POWER_STUB(iomfb_poweron_v12_3)
@@ -235,7 +238,7 @@ static int iomfb_configure_backlight_h17p(struct apple_dcp *dcp,u32 max,bool inh
 }
 '''
     funcs = ['dcp_uses_soft_dpms']
-    if 'static void _dcp_poweron(' in source:
+    if '_dcp_poweron(' in source:
         funcs.append('_dcp_poweron')
     funcs.extend(('dcp_poweron', 'dcp_work_backlight_fallback'))
     return PRELUDE + state + active + admission + dpms + adapter + '\n'.join(function(source, n) for n in
