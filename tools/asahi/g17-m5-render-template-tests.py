@@ -594,6 +594,34 @@ mod tests {
     }
 
     #[test]
+    fn gen1_rejects_empty_payload_and_auxiliary_override_on_both_stages() {
+        use super::fw::m5::compute::ScratchRequest as Request;
+        let empty = Request::new((1 << 24) | 8).unwrap();
+        let valid = Request::new((1 << 32) | (1 << 24) | 8).unwrap();
+        assert!(empty.enabled());
+        assert!(empty.gen1(0).is_err());
+        assert!(valid.gen1(16).is_err());
+        assert!(!Request::NONE.gen1(0).unwrap().enabled());
+        for ta in [false, true] {
+            for (scratch, auxiliary) in [(empty, 0), (valid, 16)] {
+                let (mut pass, mut resources) = base_render(1, 0);
+                let (args, mut controls, extra, inputs, low) = make_inputs_and_controls(
+                    &mut pass, &mut resources, 0, &GEN1_REGS, true, false,
+                );
+                let stage = if ta { &mut controls.ta } else { &mut controls.fragment };
+                stage.scs.scratch = scratch;
+                stage.scs.auxiliary_allocation = auxiliary;
+                let mut ws: KBox<Workspace> = zero_box();
+                let mut bytes = vec![0u8; COMMAND_STORAGE_BYTES];
+                let dispatch = FragmentDispatch { words: [0; 2] };
+                assert!(encode_into(
+                    &mut bytes, low, &args, &controls, extra, dispatch, &inputs, &mut ws,
+                ).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn m5_render_template_matches_full_across_boards_modes_and_wraparound() {
         let mut ring: Vec<Vec<u8>> = (0..RECORDS)
             .map(|_| vec![0u8; COMMAND_STORAGE_BYTES])

@@ -205,11 +205,15 @@ fn scs_registers(
     scs: crate::g17::render_resources::StageScratch,
     gen1: bool,
 ) -> Result<(u64, u64, u64)> {
-    if gen1 && scs.scratch.enabled() {
-        let scratch = scs.scratch.gen1()?;
+    if gen1 {
+        let scratch = scs.scratch.gen1(scs.auxiliary_allocation)?;
         Ok((scratch.size_word(), scratch.tail_word(), 0))
     } else {
-        Ok((scs.scratch.size_word(), u64::from(scs.auxiliary_allocation), scs.scratch.driver_word()))
+        Ok((
+            scs.scratch.size_word(),
+            u64::from(scs.auxiliary_allocation),
+            scs.scratch.driver_word(),
+        ))
     }
 }
 
