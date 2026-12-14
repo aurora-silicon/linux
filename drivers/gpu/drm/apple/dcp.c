@@ -12243,6 +12243,9 @@ VISIBLE_IF_KUNIT void dcp_platform_shutdown(struct platform_device *pdev)
 	if (dcp && iomfb_is_m4(dcp)) {
 		if (dcp->hdmi_hpd_irq)
 			disable_irq(dcp->hdmi_hpd_irq);
+		dcp_hdmi_disable(dcp);
+		disable_delayed_work_sync(&dcp->hdmi_settle_wq);
+		disable_delayed_work_sync(&dcp->hdmi_recheck_wq);
 		disable_delayed_work_sync(&dcp->hdmi_sync_wq);
 		dcp_t8132_hdmi_disconnect(dcp);
 		dcp_comp_unbind(&pdev->dev, NULL, NULL);
