@@ -1321,11 +1321,10 @@ impl G18Session {
             let slot = &mut self.roles[role.index()];
             Pin::new(&mut slot.rtkit).warm_restart()?;
             let (control, _) = slot.provider.cpu_state()?;
-            if control & ASCWRAP_V8_CPU_RUN == 0 {
-                slot.provider.start_cpu()?;
-            } else {
+            if control & ASCWRAP_V8_CPU_RUN != 0 {
                 dev_info!(dev.as_ref(), "G18_SLEEP {} adopted: RUN set after PSD power-on\n", role.name());
             }
+            slot.provider.start_cpu()?;
             slot.started = true;
             let started = Instant::<Monotonic>::now();
             let booted = Pin::new(&mut slot.rtkit).boot();

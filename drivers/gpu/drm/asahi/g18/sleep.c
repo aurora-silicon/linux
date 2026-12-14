@@ -240,9 +240,9 @@ bool asahi_g18_commit_finish(struct asahi_g18_commit *c)
 	if (!c)
 		return false;
 
-	apple_sleep_coproc_unregister(c->dev);
 	apple_sleep_coproc_set_ready(c->dev, false);
 	stopped = apple_sleep_coproc_stopped(c->dev) || c->ran;
+	apple_sleep_coproc_unregister(c->dev);
 
 	if (stopped) {
 		dev_info(c->dev,

@@ -429,11 +429,12 @@ int apple_mbox_ascwrap_v6_start_cpu(struct apple_mbox *mbox)
 	}
 
 	if (mbox->hw->is_ascwrap_v8) {
-		/* As m1n1 asc_cpu_start(): set RUN at reg[0] + 0x44. */
+		/* As m1n1 asc_cpu_start(): set RUN at reg[0] + 0x44 if not already set. */
 		cpu_control = (u8 __iomem *)mbox->wrapper_regs +
 			      APPLE_ASCWRAP_V8_CPU_CONTROL;
 		val = readl(cpu_control);
-		writel(val | APPLE_ASCWRAP_V8_CPU_RUN, cpu_control);
+		if (!(val & APPLE_ASCWRAP_V8_CPU_RUN))
+			writel(val | APPLE_ASCWRAP_V8_CPU_RUN, cpu_control);
 	} else {
 		cpu_control = (u8 __iomem *)mbox->wrapper_regs +
 			      APPLE_ASCWRAP_V6_CPU_CONTROL;
