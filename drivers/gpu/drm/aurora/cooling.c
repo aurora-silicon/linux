@@ -301,6 +301,13 @@ int aurora_cooling_register(struct device *dev, struct aurora_cooling **out)
 		atomic_set(&cooling->zone_active, 1);
 		queue_delayed_work(system_freezable_wq, &cooling->zone_poll, 0);
 	}
+#else
+	if (!cooling->pmp_node) {
+		/* Neither PMP telemetry nor thermal zones are reachable: do not leave a
+		 * non-polling ZoneBackstop permanently fail-closed at S1. */
+		kfree(cooling);
+		return 0;
+	}
 #endif
 
 	*out = cooling;

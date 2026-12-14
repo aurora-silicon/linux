@@ -14334,7 +14334,16 @@ mod tests {
 
     #[test]
     fn test_classic_cooling_and_clpc_ceilings() {
-        /* 1) Thermal cooling ceiling steps down 1 state per level and always hits S1 at max. */
+        /* 1) Thermal cooling ceiling steps down 1 state per level and always hits S1 at max;
+         *    PMP effective cooling combines governor, PMP power-budget state (including lease
+         *    expiry fail-closed = COOLING_MAX), and hotspot backstop. */
+        assert_eq!(power::effective_pmp_cooling_level(0, 5, 2), 5);
+        assert_eq!(
+            power::effective_pmp_cooling_level(0, power::COOLING_MAX, 0),
+            power::COOLING_MAX
+        );
+        assert_eq!(power::effective_pmp_cooling_level(6, 2, 3), 6);
+        assert_eq!(power::effective_pmp_cooling_level(1, 2, 7), 7);
         assert_eq!(power::cooling_ceiling(9, 0), 9);
         assert_eq!(power::cooling_ceiling(9, 1), 8);
         assert_eq!(power::cooling_ceiling(9, 7), 2);

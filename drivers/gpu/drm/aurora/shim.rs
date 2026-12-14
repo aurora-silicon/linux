@@ -1730,6 +1730,7 @@ pub(crate) struct CoolingSample {
     pub(crate) err: i32,
     pub(crate) temperature: i64,
     pub(crate) governor: u32,
+    pub(crate) power: u32,
     pub(crate) backstop: u32,
     pub(crate) zone_seq: u64,
     pub(crate) release_mc: i64,
@@ -1826,11 +1827,11 @@ pub(crate) fn cooling_sample(ctx: *mut CoolingCtx, now: u64, idle: bool) -> Cool
             &mut zone_reconfirm,
         )
     };
-    let _ = power;
     CoolingSample {
         err,
         temperature,
         governor,
+        power,
         backstop,
         zone_seq,
         release_mc,
