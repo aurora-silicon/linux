@@ -136,7 +136,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-hysteresis-deadband',
                                    'drop-sensor-err-failsafe',
                                    'drop-pmu-active-fallback', 'ignore-missing-policy',
-                                   'reverse-probe'), out()),
+                                   'reverse-probe', 'ignore-divider-rejection'), out()),
     'nouveau-gp10x-boost-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('react-only-at-limit', 'target-as-limit',
                                    'ignore-sensor-limit', 'drop-recovery',
