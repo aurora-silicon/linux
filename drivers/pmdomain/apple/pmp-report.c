@@ -2225,6 +2225,9 @@ static int apple_pmp_report_resume(struct device *dev)
 	WRITE_ONCE(f->suspended, false);
 	if (!f->stopped && !f->admitted && !f->why)
 		queue_delayed_work(system_freezable_power_efficient_wq, &f->start_work, 0);
+	/* The PMP runs again by now: woken in its resume_early, or never stopped (s2idle). */
+	if (f->admitted && !f->stopped)
+		pmp_floor_reclaim_ps(f);
 	pmp_floor_prime(f);
 	pmp_floor_queue(f);
 	mutex_unlock(&f->lock);
