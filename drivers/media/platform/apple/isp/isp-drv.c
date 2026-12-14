@@ -978,24 +978,33 @@ static void apple_isp_resume_work(struct work_struct *work)
 	apple_isp_video_resume(isp);
 }
 
+/* Suspend an active stream ahead of the ANE peer's sleep notifier. */
+static void apple_isp_pm_suspend_stream(struct apple_isp *isp)
+{
+	KUNIT_STATIC_STUB_REDIRECT(apple_isp_pm_suspend_stream, isp);
+	apple_isp_video_suspend(isp);
+}
+
 /* Start a stream that a system sleep stopped again, from process context. */
 static void apple_isp_pm_restart(struct apple_isp *isp)
 {
 	KUNIT_STATIC_STUB_REDIRECT(apple_isp_pm_restart, isp);
-	if (test_bit(ISP_STATE_SLEEPING, &isp->state))
+	if (test_bit(ISP_STATE_SLEEPING, &isp->state) || isp->fw_sleep_stopped)
 		queue_work(system_freezable_wq, &isp->resume_work);
 }
 
 /*
  * Idle firmware that starts again from its own memory is stopped before a
- * system sleep begins, as macOS's camera service powers an idle ISP off
- * before the kernel sleeps: the sleep then finds it off, as after a stream.
+ * system sleep or hibernation begins, as macOS's camera service powers an
+ * idle ISP off before the kernel sleeps: the sleep then finds it off, as
+ * after a stream.
  *
  * With an ANE peer, a stream stops here too: the ANE powers off at its own
- * PM_SUSPEND_PREPARE, which runs after this one (pm_nb.priority 1), and the
- * ISP firmware must have let go of its endpoint by then. The stream starts
- * again only after the ANE's PM_POST_SUSPEND (pm_post_nb.priority -1): until
- * then the ANE refuses a new endpoint.
+ * PM_SUSPEND_PREPARE / PM_HIBERNATION_PREPARE / PM_RESTORE_PREPARE, which
+ * runs after this one (pm_nb.priority 1), and the ISP firmware must have let
+ * go of its endpoint by then. The stream starts again only after the ANE's
+ * matching post event (pm_post_nb.priority -1): until then the ANE refuses a
+ * new endpoint.
  *
  * A notifier that refuses the sleep gets the post event sent only to the
  * notifiers before it (pm_notifier_call_chain_robust()). When that refusal
@@ -1011,13 +1020,15 @@ static int apple_isp_pm_notify(struct notifier_block *nb, unsigned long event,
 
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
-		if (READ_ONCE(isp->ane))
-			apple_isp_video_suspend(isp);
-		fallthrough;
 	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		if (READ_ONCE(isp->ane))
+			apple_isp_pm_suspend_stream(isp);
 		apple_isp_firmware_flush(isp);
 		break;
 	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
 		if (!isp->pm_post_armed)
 			apple_isp_pm_restart(isp);
 		break;
@@ -1032,9 +1043,13 @@ static int apple_isp_pm_post_notify(struct notifier_block *nb, unsigned long eve
 
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
 		isp->pm_post_armed = true;
 		break;
 	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
 		isp->pm_post_armed = false;
 		apple_isp_pm_restart(isp);
 		break;

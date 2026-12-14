@@ -367,6 +367,7 @@ static u32 nvkm_pmu_nafll_snap_khz(struct nvkm_pmu *pmu, u32 khz)
 	(void)khz;
 	return 0;
 }
+#define U32_MAX (~0U)
 #define GP100_THERM_DEFAULT_THROTTLE_C 95
 
 static int fake_policy_c;
@@ -376,6 +377,14 @@ static int gp100_bios_therm_policy_rated_c(struct nvkm_bios *bios)
 	return fake_policy_c;
 }
 
+enum gp100_clk_src_mode {
+	GP100_SRC_NAFLL = 0,
+	GP100_SRC_SPPLL0,
+	GP100_SRC_GPCPLL,
+	GP100_SRC_PMU_NAFLL,
+	GP100_SRC_UNKNOWN,
+};
+
 struct nvkm_clk { struct nvkm_subdev subdev; u32 base_khz; u32 boost_khz; };
 struct gp100_clk {
 	struct nvkm_clk base;
@@ -384,7 +393,8 @@ struct gp100_clk {
 	u32 sppll0_khz;
 	u32 hw_max_khz;
 	u32 base_gpc_khz;
-	u32 cur_khz, cur_src, cur_ddiv, cur_gpcpll_coeff, boot_uv, boot_gpc_khz;
+	enum gp100_clk_src_mode cur_src;
+	u32 cur_khz, cur_ddiv, cur_gpcpll_coeff, boot_uv, boot_gpc_khz;
 	int therm_target_c;
 	int therm_throttle_c;
 	int therm_hyst_c;
@@ -403,10 +413,18 @@ struct gp100_clk {
 	bool pin_up_failed;
 	u32 boot_drop_from_uv;
 	bool boot_sync_pending, block_sync;
-	bool gpc_writable, boot_saved, reclocked, gpcpll_valid;
+	bool gpc_writable, boot_saved, reclocked, gpcpll_valid, gpcpll_dirty;
 	struct { struct { u32 max_freq; } vco1; } gpcpll;
 	bool pmu_nafll, nafll_dirty;
 };
+
+static u32 gp100_clk_therm_recover_khz(struct gp100_clk *clk, u32 next_cap,
+				       int temp_c)
+{
+	(void)clk;
+	(void)temp_c;
+	return next_cap;
+}
 
 static void gp100_clk_update_nafll_therm_cap_locked(struct gp100_clk *clk,
 						    int temp_c, u32 floor_khz)
@@ -504,6 +522,7 @@ static int gp100_clk_restore_boot_locked(struct gp100_clk *c)
 	c->reclocked = false;
 	return 0;
 }
+#define gp100_gpcpll_recover_locked(c) ((void)0)
 #define gp100_clk_park_sppll0_locked(c,d) (0)
 #define nvkm_error nvkm_info
 #define gp100_clk_apply_pmu_nafll_locked(c,p) (-ENODEV)
@@ -853,9 +872,12 @@ static void test_pwm_boundary(void)
 	assert(!gp100_clk_apply_plan_locked(&c, &plan, GP100_APPLY_AUTO));
 	assert(v.base.writes == 3 && v.base.uv == (int)plan.req_uv);
 	b.threshold_uv--;
+	assert(gp100_clk_refine_uv(&dev, TOP_OPP, 54, 700000, 922000) == 920000);
+	b.threshold_uv++;
+	assert(gp100_clk_refine_uv(&dev, TOP_OPP, 54, 700000, 922000) == 922000);
+	b.threshold_uv--;
 	b.fail_uv = 920000;
-	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, GP100_PLAN_LIMIT, &plan));
-	assert(plan.req_uv > 920000 && plan.req_uv <= 940000);
+	assert(gp100_clk_refine_uv(&dev, TOP_OPP, 54, 700000, 922000) == 922000);
 	b.fail_uv = 0;
 	c.boot_uv = 920001;
 	assert(!gp100_clk_plan_gpc_locked(&c, TOP_OPP, GP100_PLAN_LIMIT, &plan));
@@ -1441,7 +1463,7 @@ static void test_guard_live_curve(void)
 		struct nvkm_therm t = { .temp = 54 };
 		struct nvkm_volt v = { .uv = 925000, .recover = i == 1 };
 		struct nvkm_bios b = {
-			.ceiling = HWMAX, .threshold_uv = 925000,
+			.ceiling = HWMAX, .threshold_uv = 900000,
 			.fail_uv = i == 2 ? 0 : 925000,
 		};
 		struct nvkm_device dev = { .therm = &t, .volt = &v, .bios = &b };
@@ -2492,7 +2514,8 @@ def main():
 
     clk_c = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp100.c"
     source = clk_c.read_text()
-    plans = source[source.index("enum gp100_clk_apply_mode {"):source.index("struct gp100_slave_clk {")]
+    plans = (source[source.index("enum gp100_clk_apply_mode {"):source.index("enum gp100_clk_src_mode {")] +
+             source[source.index("struct gp100_clk_plan {"):source.index("struct gp100_slave_clk {")])
     volt_c = clk_c.parent.parent / "volt/gp100.c"
     sor_defs = [line for line in volt_c.read_text().splitlines()
                 if line.startswith(("#define GP100_PDISP_SOR_PWM_", "#define GP100_SOR_PWM_POLL_US",

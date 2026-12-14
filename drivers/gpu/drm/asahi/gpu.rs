@@ -1018,10 +1018,14 @@ impl GpuManager::ver {
         profile: GraphProfile,
     ) -> Result<Arc<GpuManager::ver>> {
         let dyncfg = Self::make_dyncfg(dev, res, cfg, &uat)?;
-        let (private_end, timestamp_range) = match profile {
-            GraphProfile::Native => (IOVA_KERN_PRIV_RANGE.end, IOVA_KERN_TIMESTAMP_RANGE),
+        let (private_end, timestamp_range, shared_wc) = match profile {
+            GraphProfile::Native => (IOVA_KERN_PRIV_RANGE.end, IOVA_KERN_TIMESTAMP_RANGE, false),
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-            GraphProfile::G14V27_2 => (IOVA_G14_V27_2_TIMESTAMP_RANGE.start, IOVA_G14_V27_2_TIMESTAMP_RANGE),
+            GraphProfile::G14V27_2 => (
+                IOVA_G14_V27_2_TIMESTAMP_RANGE.start,
+                IOVA_G14_V27_2_TIMESTAMP_RANGE,
+                true,
+            ),
         };
 
         let mut alloc = KernelAllocators {
@@ -1046,7 +1050,8 @@ impl GpuManager::ver {
                 true,
                 fmt!("Kernel Shared"),
                 false,
-            )?,
+            )?
+            .with_wc(shared_wc),
             shared_ro: alloc::DefaultAllocator::new(
                 dev,
                 uat.kernel_vm(),
@@ -1068,7 +1073,8 @@ impl GpuManager::ver {
                 true,
                 fmt!("Kernel GPU Shared"),
                 false,
-            )?,
+            )?
+            .with_wc(shared_wc),
             gpu_ro: alloc::DefaultAllocator::new(
                 dev,
                 uat.kernel_vm(),
