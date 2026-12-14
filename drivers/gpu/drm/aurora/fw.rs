@@ -7848,9 +7848,7 @@ impl Firmware {
         let target = self.wedge_target.lock().clone();
         let ddev = target.as_ref().and_then(|dev| dev.registration_guard());
         let mut prepared = owner.zip(ddev.as_deref()).and_then(|(o, dev)| {
-            o.prepare(dev, self.spec.is_m5_family(), || {
-                self.tvb_current(req) && self.tvb_bound(req)
-            })
+            o.prepare(dev, || self.tvb_current(req) && self.tvb_bound(req))
             .ok()
         });
 

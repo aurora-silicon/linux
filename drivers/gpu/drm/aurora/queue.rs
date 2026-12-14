@@ -2064,6 +2064,25 @@ pub(crate) const fn tvb_step(
     }
 }
 
+/// Only whole extensions count. Speculative growth may stop short on
+/// memory or VA pressure. A failed first chunk still reports the error.
+pub(crate) fn tvb_chunks(
+    want: usize,
+    partial: bool,
+    mut allocate: impl FnMut(usize) -> Result,
+) -> Result {
+    let mut left = want;
+    while left != 0 {
+        let n = left.min(TVB_EXTENSION_BLOCKS);
+        match allocate(n) {
+            Ok(()) => left -= n,
+            Err(e) if partial && left < want && (e == ENOMEM || e == ENOSPC) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Tiler heap extensions mapped in `vm` and not yet in their graph: each leaves `vm` before it
 /// is freed.
 struct PendingExtensions<'a> {
@@ -2071,10 +2090,23 @@ struct PendingExtensions<'a> {
     exts: KVec<GrownObj>,
 }
 
+impl PendingExtensions<'_> {
+    fn commit(mut self, growth: &mut tvb::Growth, added: usize) {
+        for ext in core::mem::take(&mut self.exts) {
+            if let Err(PushError(ext)) = growth.exts.push_within_capacity(ext) {
+                // Unreachable after reserve and the backing count recheck.
+                // A published block must stay pinned.
+                core::mem::forget(ext);
+            }
+        }
+        growth.grown += added;
+    }
+}
+
 impl Drop for PendingExtensions<'_> {
     fn drop(&mut self) {
-        for ext in self.exts.iter() {
-            self.vm.unmap_internal_ranges(&[(ext.gva, ext.bytes)]);
+        while let Some(ext) = self.exts.pop() {
+            ext.discard(self.vm);
         }
     }
 }
@@ -2084,13 +2116,15 @@ impl Drop for PendingExtensions<'_> {
 #[derive(Copy, Clone)]
 pub(crate) struct SksmRenderLayout {
     is_m5: bool,
+    pb: cmd::PbLayout,
     cbase: u64,
     ctrl_base: u64,
     pool_gva: u64,
 }
 
 impl SksmRenderLayout {
-    pub(crate) fn new(is_m5: bool, pair_idx: u32) -> Self {
+    pub(crate) fn new(pb: cmd::PbLayout, pair_idx: u32) -> Self {
+        let is_m5 = pb.m5;
         let slot = u64::from(pair_idx) & 31;
         /* Compact-window layout inside [0x10_0200_0000 .. 0x10_4200_0000) (32 x 32 MiB slices,
          * cleanly inside Mesa's reserved [0x10_0200_0000 .. 0x10_8000_0000) G17P arena and
@@ -2111,6 +2145,7 @@ impl SksmRenderLayout {
         };
         Self {
             is_m5,
+            pb,
             cbase,
             ctrl_base,
             pool_gva,
@@ -2120,7 +2155,7 @@ impl SksmRenderLayout {
     /// Bytes of the PB page list aliased into the client VM.
     #[inline]
     pub(crate) fn pb_page_bytes(&self) -> u64 {
-        cmd::sksm_pb_page_list_geometry(self.is_m5).1 as u64
+        self.pb.page_bytes as u64
     }
 
     /// Render slots: descriptors, state and target records (`sksm_render_slots`).
@@ -2172,7 +2207,10 @@ impl SksmRenderLayout {
                 slots * SKSM_STATE_SLOT_STRIDE as u64,
             ),
             RendObj::PbPageList => (self.cbase, self.pb_page_bytes()),
-            RendObj::Metrics => (self.cbase + 0x0002_0000, PAGE_SIZE as u64),
+            RendObj::Metrics => {
+                let off = if self.is_m5 { 0x30000 } else { 0x20000 };
+                (self.cbase + off, PAGE_SIZE as u64)
+            }
             RendObj::PbScratch => (self.cbase + 0x0004_0000, 4 * PAGE_SIZE as u64),
             RendObj::PbDiscard => (self.cbase + 0x0006_0000, 2 * PAGE_SIZE as u64),
             RendObj::Tvb => {
@@ -4575,7 +4613,7 @@ pub(crate) struct SksmRenderGraph {
     pub(crate) ctx: ContextBinding<Arc<SksmContext>>,
     pb_graph: Arc<FwObj>,
     pb_page_list_client: u64,
-    pb_page_bytes: u64,
+    pb_layout: cmd::PbLayout,
     metrics: FwObj,
     metrics_client_gva: u64,
     pb_scratch_gva: u64,
@@ -4757,7 +4795,7 @@ impl Drop for RenderQids {
 impl SksmRenderGraph {
     #[inline]
     fn layout(&self) -> SksmRenderLayout {
-        SksmRenderLayout::new(self.is_m5, crate::fw::sksm_render_pair_of(self.ta_qid))
+        SksmRenderLayout::new(self.pb_layout, crate::fw::sksm_render_pair_of(self.ta_qid))
     }
 
     /// Every client-VM range this graph maps (from `SKSM_RENDER_MAPS`).
@@ -4781,7 +4819,7 @@ impl SksmRenderGraph {
             RendObj::State => MapPages::Pages(&bulk()?.state_obj.pages),
             RendObj::PbPageList => MapPages::Pages(
                 self.pb_graph
-                    .pages_slice(0x8000, self.pb_page_bytes as usize),
+                    .pages_slice(self.pb_layout.pages_off, self.pb_layout.page_bytes),
             ),
             RendObj::Metrics => MapPages::Pages(&self.metrics.pages),
             RendObj::PbScratch => MapPages::Pages(bulk()?.pb_aux.range(0, 4 * PAGE_SIZE)?),
@@ -5057,6 +5095,7 @@ impl SksmRenderGraph {
                 generation: vm.asid_generation(),
                 vm: vm.clone(),
                 pb: self.pb_graph.clone(),
+                pb_layout: self.pb_layout,
                 growth: self.tvb_growth.clone(),
             },
         );
@@ -5185,40 +5224,45 @@ impl SksmRenderGraph {
         [0x300, 0x304, 0x308, Self::M5_PB_RESET].map(|o| self.m5_pb_word(o))
     }
 
-    /// Keep the high-water sample across the worker handoff. A light pass
-    /// needs neither the growth lock nor a read of the four drain cursors.
+    /// M5 busy growth belongs to firmware. Sample only on the next
+    /// submission after exact retirement, keeping the peak across handoff.
     fn idle_heap_target(&self) -> Option<usize> {
+        if !self.is_drained() {
+            return None;
+        }
         let peak = self.m5_pb_word(Self::M5_PB_PEAK_PAGES);
-        cmd::m5_idle_target(peak, self.tvb_blocks)?;
+        self.pb_layout.m5_idle_target(peak, self.tvb_blocks)?;
         let blocks = self.tvb_blocks + self.tvb_growth.try_lock()?.grown;
-        let target = cmd::m5_idle_target(peak, blocks)?;
+        let target = self.pb_layout.m5_idle_target(peak, blocks)?;
         if self
             .tvb_deferred
             .is_some_and(|t| Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY)
         {
             return None;
         }
-        self.is_drained().then_some(target)
+        Some(target)
     }
 
     /// Queue lock, no stamps pending and both item rings drained, or after
     /// release acknowledgment. No engine can take a block during this update.
-    fn install_idle_heap(&self, blocks: usize, gva: u64, added: usize, read: usize) {
+    fn install_idle_heap(
+        &self,
+        blocks: usize,
+        added: impl ExactSizeIterator<Item = u64>,
+        read: usize,
+    ) {
         let base = self.pb_graph.cpu;
-        // SAFETY: the first 0x8000 bytes are private to this drained pair.
-        // The client list that follows holds every block up to M5_PB_CAPACITY.
-        let header = unsafe { core::slice::from_raw_parts_mut(base, 0x8000) };
-        let (total, pages) =
-            cmd::m5_idle_heap(header, blocks, gva, added, self.tvb_stride, read, |i, p| {
-                // SAFETY: aligned page-list word within the bounds above.
-                unsafe {
-                    core::ptr::write_volatile(base.add(0x8000 + i * 4).cast::<u32>(), p.to_le())
-                }
-            });
+        let layout = self.pb_layout;
+        let off = layout.pages_off;
+        // SAFETY: the private state and block table end at the first client page.
+        let header = unsafe { core::slice::from_raw_parts_mut(base, off) };
+        let (total, pages) = layout.m5_idle_heap(header, blocks, added, read, |i, p| {
+            // SAFETY: every inventory slot has space for all its aligned page words.
+            unsafe { core::ptr::write_volatile(base.add(off + i * 4).cast::<u32>(), p.to_le()) }
+        });
         self.pb_graph.clean_range(0, 0xc0);
-        self.pb_graph.clean_range(0x4000, cmd::M5_PB_CAPACITY * 8);
-        self.pb_graph
-            .clean_range(0x8000, self.pb_page_bytes as usize);
+        self.pb_graph.clean_range(0x4000, layout.slots * 8);
+        self.pb_graph.clean_range(off, layout.page_bytes);
         shim::dsb_sy();
         put_u32(header, 0x300, total);
         self.pb_graph.clean_range(0x300, 64);
@@ -5240,52 +5284,35 @@ impl SksmRenderGraph {
         target: usize,
     ) -> Result {
         let (before, blocks) = {
-            let mut growth = self.tvb_growth.lock();
+            let growth = self.tvb_growth.lock();
             let before = self.m5_inventory();
             let blocks = self.tvb_blocks + growth.grown;
             if target <= blocks
-                || target > cmd::M5_PB_NORMAL_BLOCKS
-                || !cmd::m5_idle_inventory(before, blocks)
+                || target > self.pb_layout.slots / 3
+                || !self.pb_layout.m5_idle_inventory(before, blocks)
             {
                 return Err(EAGAIN);
             }
-            growth.exts.reserve(1, GFP_KERNEL)?;
             (before, blocks)
         };
-        let n = target - blocks;
-        let bytes = (n * self.tvb_blk_bytes) as u64;
-        // Leave one eighth of the device budget free for mandatory allocations.
-        if !ddev.registration_data_with(|reg| {
-            let limit = reg.ledger.device_limit();
-            limit == 0 || reg.ledger.device_used().saturating_add(bytes) <= limit - limit / 8
-        }) {
-            return Err(ENOMEM);
-        }
-        let ext =
-            GrownObj::new_m5_blocks(ddev, &self.fw, vm, n, self.tvb_blk_bytes, self.tvb_stride)?;
-        let gva = ext.gva;
+        let want = target - blocks;
+        let (made, added) = self.prepare_extensions(ddev, vm, want, true)?;
         let mut growth = self.tvb_growth.lock();
-        let gate = self.fw.kick_gate(true).ok().flatten();
+        let _gate = self.fw.kick_gate(true)?.ok_or(EAGAIN)?;
         if self.tvb_blocks + growth.grown != blocks
-            || gate.is_none()
             || !self.fw.is_healthy()
             || self.fw.reset_generation() != generation
             || !self.is_drained()
             || self.m5_inventory() != before
         {
-            drop(gate);
-            drop(growth);
-            ext.discard(vm);
             return Err(EAGAIN);
         }
-        if let Err(PushError(ext)) = growth.exts.push_within_capacity(ext) {
-            drop(gate);
-            drop(growth);
-            ext.discard(vm);
-            return Err(ENOMEM);
+        // The unchanged backing count also preserves the reserved extension slots.
+        made.commit(&mut growth, added.len());
+        self.install_idle_heap(blocks, added.iter().copied(), before[2] as usize);
+        if added.len() < want {
+            self.tvb_deferred = Some(Instant::<Monotonic>::now());
         }
-        growth.grown += n;
-        self.install_idle_heap(blocks, gva, n, before[2] as usize);
         // Start a fresh high-water sample only after the worker consumed it.
         // SAFETY: aligned control word of the drained graph under the kick gate.
         unsafe {
@@ -5363,6 +5390,53 @@ impl SksmRenderGraph {
         step
     }
 
+    /// Allocate without the growth lock or kick gate. PendingExtensions
+    /// owns all mappings until the generation and inventory are rechecked.
+    fn prepare_extensions<'a>(
+        &self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        vm: &'a Vm,
+        want: usize,
+        partial: bool,
+    ) -> Result<(PendingExtensions<'a>, KVec<u64>)> {
+        let count = want.div_ceil(TVB_EXTENSION_BLOCKS);
+        self.tvb_growth.lock().exts.reserve(count, GFP_KERNEL)?;
+        let mut made = PendingExtensions {
+            vm,
+            exts: KVec::with_capacity(count, GFP_KERNEL)?,
+        };
+        let mut added = KVec::with_capacity(want, GFP_KERNEL)?;
+        tvb_chunks(want, partial, |n| {
+            let allocate = if self.is_m5 {
+                // Admit each chunk against the ledger including earlier chunks.
+                let bytes = (n * self.tvb_blk_bytes) as u64;
+                if !ddev.registration_data_with(|reg| {
+                    let limit = reg.ledger.device_limit();
+                    limit == 0
+                        || reg.ledger.device_used().saturating_add(bytes) <= limit - limit / 8
+                }) {
+                    return Err(ENOMEM);
+                }
+                GrownObj::new_m5_blocks
+            } else {
+                GrownObj::new_blocks
+            };
+            let ext = allocate(ddev, &self.fw, vm, n, self.tvb_blk_bytes, self.tvb_stride)?;
+            let gva = ext.gva;
+            if let Err(PushError(ext)) = made.exts.push_within_capacity(ext) {
+                ext.discard(vm);
+                return Err(EIO);
+            }
+            for i in 0..n as u64 {
+                added
+                    .push_within_capacity(gva + i * self.tvb_stride)
+                    .map_err(|_| EIO)?;
+            }
+            Ok(())
+        })?;
+        Ok((made, added))
+    }
+
     /// Allocate up to `want` blocks for a heap of `blocks` blocks and add them to the PB graph
     /// (`grow_tvb`). Whether the heap got all of them: an `idle` growth that stops short (out of
     /// memory or of arena VA) fails with that error, a busy one keeps the whole extensions made.
@@ -5375,43 +5449,7 @@ impl SksmRenderGraph {
         idle: bool,
     ) -> Result<bool> {
         let generation = self.fw.reset_generation();
-        let count = want.div_ceil(TVB_EXTENSION_BLOCKS);
-        self.tvb_growth.lock().exts.reserve(count, GFP_KERNEL)?;
-        let mut made = PendingExtensions {
-            vm,
-            exts: KVec::with_capacity(count, GFP_KERNEL)?,
-        };
-        let mut added = KVec::with_capacity(want, GFP_KERNEL)?;
-        while added.len() < want {
-            let n = (want - added.len()).min(TVB_EXTENSION_BLOCKS);
-            let ext = match GrownObj::new_blocks(
-                ddev,
-                &self.fw,
-                vm,
-                n,
-                self.tvb_blk_bytes,
-                self.tvb_stride,
-            ) {
-                Ok(ext) => ext,
-                /* Out of memory or of arena VA: keep the whole extensions made so far. */
-                Err(e) if (e == ENOMEM || e == ENOSPC) && !idle => break,
-                Err(e) => return Err(e),
-            };
-            let gva = ext.gva;
-            if let Err(PushError(ext)) = made.exts.push_within_capacity(ext) {
-                /* Unreachable: `count` extensions at most. */
-                vm.unmap_internal_ranges(&[(ext.gva, ext.bytes)]);
-                return Err(ENOMEM);
-            }
-            for i in 0..n as u64 {
-                added
-                    .push_within_capacity(gva + i * self.tvb_stride)
-                    .map_err(|_| ENOMEM)?;
-            }
-        }
-        if added.is_empty() {
-            return Ok(false);
-        }
+        let (made, added) = self.prepare_extensions(ddev, vm, want, !idle)?;
 
         /* A firmware growth or recovery may have won the race during mapping.
          * Drop the gate and mutex before PendingExtensions rolls anything back. */
@@ -5440,7 +5478,7 @@ impl SksmRenderGraph {
         if grown.pages.is_some() {
             self.pb_graph.clean_range(0, 0xc0);
             self.pb_graph
-                .clean_range(cmd::G17P_PB_PAGE_LIST, self.pb_page_bytes as usize);
+                .clean_range(cmd::G17P_PB_PAGE_LIST, self.pb_layout.page_bytes);
         }
         /* The blocks are in the table before the inventory names them: `total`, then
          * `committed`. */
@@ -5455,13 +5493,7 @@ impl SksmRenderGraph {
             self.fw
                 .sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
         }
-        for ext in core::mem::take(&mut made.exts) {
-            if let Err(PushError(ext)) = growth.exts.push_within_capacity(ext) {
-                /* Unreachable: reserved above. The PB graph names its blocks now. */
-                core::mem::forget(ext);
-            }
-        }
-        growth.grown += added.len();
+        made.commit(&mut growth, added.len());
         Ok(added.len() == want)
     }
 
@@ -5569,15 +5601,15 @@ impl SksmRenderGraph {
         if self.is_m5 {
             /* M5: the client-writable page list only; firmware's PB state is reset through the
              * control block the return path re-armed. */
-            let (pl_off, pl_bytes, _) = cmd::sksm_pb_page_list_geometry(self.is_m5);
-            cmd::encode_sksm_pb_page_list(pb, self.is_m5, &block_gvas[..n]);
-            self.pb_graph.clean_range(pl_off, pl_bytes);
+            cmd::encode_sksm_pb_page_list(pb, self.pb_layout, &block_gvas[..n]);
+            self.pb_graph
+                .clean_range(self.pb_layout.pages_off, self.pb_layout.page_bytes);
         } else {
             /* G17P: the whole PB graph as `create` encodes it (page list, control, counter and
              * scene state), installed again by `bind_vm`. */
             cmd::encode_sksm_pb_graph(
                 pb,
-                self.is_m5,
+                self.pb_layout,
                 self.pb_graph.gpu_va,
                 self.pb_page_list_client,
                 self.metrics_client_gva,
@@ -5936,8 +5968,10 @@ impl SksmRenderGraph {
 
         let res = (|| -> Result<KBox<Self>> {
             /* Every address and size below comes from the layout `SKSM_RENDER_MAPS` is walked with. */
-            let lay = SksmRenderLayout::new(is_m5, pair_idx);
-            let (pb_page_list_client, pb_page_bytes) = lay.range(RendObj::PbPageList);
+            let ram = ddev.registration_data_with(|reg| reg.topo.total_system_ram);
+            let pb_layout = cmd::PbLayout::new(is_m5, ram);
+            let lay = SksmRenderLayout::new(pb_layout, pair_idx);
+            let (pb_page_list_client, _) = lay.range(RendObj::PbPageList);
             let (metrics_client_gva, metrics_bytes) = lay.range(RendObj::Metrics);
             let (pb_scratch_gva, _) = lay.range(RendObj::PbScratch);
             let (pb_discard_gva, _) = lay.range(RendObj::PbDiscard);
@@ -5977,7 +6011,7 @@ impl SksmRenderGraph {
                 fw.alloc_fw_obj_wc_nosync(SKSM_RENDER_REC_SLOTS * SKSM_RENDER_REC_STRIDE, false)?;
 
             /* Parameter Buffer Graph + compact aliases for page_list, metrics, scratch, discard */
-            let pb_bytes: usize = if is_m5 { cmd::M5_PB_BYTES } else { 0x48000 };
+            let pb_bytes = pb_layout.bytes();
             let pb_graph = fw.alloc_fw_obj_wc_nosync(pb_bytes, true)?;
             let metrics =
                 fw.alloc_fw_obj_with_lower_nosync(metrics_bytes as usize, metrics_client_gva)?;
@@ -5994,7 +6028,7 @@ impl SksmRenderGraph {
                 let pb_slice = core::slice::from_raw_parts_mut(pb_graph.cpu, pb_bytes);
                 cmd::encode_sksm_pb_graph(
                     pb_slice,
-                    is_m5,
+                    pb_layout,
                     pb_graph.gpu_va,
                     pb_page_list_client,
                     metrics_client_gva,
@@ -6077,7 +6111,7 @@ impl SksmRenderGraph {
                 ctx: ContextBinding::new(ctx.clone()),
                 pb_graph: Arc::new(pb_graph, GFP_KERNEL)?,
                 pb_page_list_client,
-                pb_page_bytes,
+                pb_layout,
                 metrics,
                 metrics_client_gva,
                 pb_scratch_gva,
@@ -6273,7 +6307,9 @@ impl SksmRenderGraph {
         }
         if self.is_m5 {
             if self.tvb_growth.lock().grown != 0 {
-                self.install_idle_heap(0, self.tvb_gva, self.tvb_blocks, 0);
+                let primary =
+                    (0..self.tvb_blocks).map(|i| self.tvb_gva + i as u64 * self.tvb_stride);
+                self.install_idle_heap(0, primary, 0);
             }
             self.tvb_deferred = None;
         }

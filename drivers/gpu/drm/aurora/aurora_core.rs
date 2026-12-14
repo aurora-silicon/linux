@@ -4217,7 +4217,7 @@ mod tests {
                 check(&lay.client_ranges(), &lay.lower_ranges());
             }
             for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
-                let lay = queue::SksmRenderLayout::new(is_m5, pair);
+                let lay = queue::SksmRenderLayout::new(cmd::PbLayout::new(is_m5, 24 << 30), pair);
                 check(&lay.client_ranges(), &lay.lower_ranges());
                 let (n, blk, stride) = lay.tvb_geometry();
                 assert!(n >= 1 && blk as u64 <= stride);
@@ -4279,7 +4279,8 @@ mod tests {
             }
             for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
                 assert_eq!(
-                    queue::SksmRenderLayout::new(is_m5, pair).pinned_bytes(),
+                    queue::SksmRenderLayout::new(cmd::PbLayout::new(is_m5, 24 << 30), pair)
+                        .pinned_bytes(),
                     render_kib * 1024
                 );
             }
@@ -4384,10 +4385,10 @@ mod tests {
     #[test]
     fn test_tvb_firmware_step_and_budget() {
         for (m5, slots, bytes) in [
-            (true, cmd::M5_PB_CAPACITY, 0x80000u64),
+            (true, cmd::PbLayout::new(true, 24 << 30).slots, 0x80000u64),
             (false, cmd::G17P_PB_BLOCK_SLOTS, 0x20000),
         ] {
-            let layout = tvb::Layout::new(m5);
+            let layout = tvb::Layout::new(cmd::PbLayout::new(m5, 24 << 30));
             let limit = 128 << 20;
             let room = limit - limit / 8;
             assert_eq!(layout.step(48, room - 10 * bytes, limit), 10);
@@ -4405,15 +4406,15 @@ mod tests {
         for (m5, size, slots, table, control, stride) in [
             (
                 true,
-                cmd::M5_PB_BYTES,
-                cmd::M5_PB_CAPACITY,
+                cmd::PbLayout::new(true, 24 << 30).bytes(),
+                cmd::PbLayout::new(true, 24 << 30).slots,
                 0x4000,
                 0x300,
                 17u32,
             ),
             (false, 0x48000, 0xd1a, 0x40000, 0x20000, 5),
         ] {
-            let layout = tvb::Layout::new(m5);
+            let layout = tvb::Layout::new(cmd::PbLayout::new(m5, 24 << 30));
             let gva = target::target_arena_start(m5);
             let first = ((gva - 0x10_0000_0000) / 0x8000) as u32;
             let mut words: KVVec<u32> = ok!(KVVec::with_capacity(size / 4, GFP_KERNEL));
@@ -4542,7 +4543,7 @@ mod tests {
     #[test]
     fn test_tvb_firmware_race_rollback() {
         for m5 in [true, false] {
-            let layout = tvb::Layout::new(m5);
+            let layout = tvb::Layout::new(cmd::PbLayout::new(m5, 24 << 30));
             let gva = target::target_arena_start(m5);
             let before = [48, 48, 40];
             // Consumption is allowed up to committed. Neither a second publisher
@@ -4590,7 +4591,7 @@ mod tests {
             ok!(out.resize(BYTES, 0, GFP_KERNEL));
             cmd::encode_sksm_pb_graph(
                 &mut out,
-                false,
+                cmd::PbLayout::new(false, 24 << 30),
                 0xffff_fe00_0010_0000,
                 0x10_0200_0000,
                 0x10_0202_0000,
@@ -4720,13 +4721,38 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_tvb_chunks() {
+        let mut chunks = [0; 3];
+        let mut i = 0;
+        ok!(queue::tvb_chunks(145, true, |n| {
+            chunks[i] = n;
+            i += 1;
+            Ok(())
+        }));
+        assert_eq!(chunks, [64, 64, 17]);
+        for err in [ENOMEM, ENOSPC, EIO] {
+            let mut made = 0;
+            let result = queue::tvb_chunks(145, true, |n| {
+                if made != 0 {
+                    return Err(err);
+                }
+                made += n;
+                Ok(())
+            });
+            assert_eq!(made, 64);
+            assert_eq!(result, if err == EIO { Err(err) } else { Ok(()) });
+            assert_eq!(queue::tvb_chunks(64, true, |_| Err(err)), Err(err));
+        }
+    }
+
+    #[test]
     fn test_m5_tvb_initial_size_and_pb_header() {
         let rd = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
         let slice = queue::sksm_render_compact_slice(true);
         /* Every M5 render graph starts with stock's 16 MiB heap floor: 32 blocks of 512 KiB at a
          * 544 KiB stride (32 KiB guards), inside its own slice; G17P is unchanged. */
         for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
-            let lay = queue::SksmRenderLayout::new(true, pair);
+            let lay = queue::SksmRenderLayout::new(cmd::PbLayout::new(true, 24 << 30), pair);
             assert_eq!(lay.tvb_geometry(), (32, 0x80000, 0x88000));
             assert_eq!(lay.tvb_bytes(), 16 << 20);
             let (va, len) = lay.range(queue::RendObj::Tvb);
@@ -4741,12 +4767,17 @@ mod tests {
                 }
             }
             assert_eq!(
-                queue::SksmRenderLayout::new(false, pair).tvb_geometry(),
+                queue::SksmRenderLayout::new(cmd::PbLayout::new(false, 24 << 30), pair)
+                    .tvb_geometry(),
                 (48, 0x20000, 0x28000)
             );
         }
-        assert_eq!(cmd::M5_PB_CAPACITY, 1023);
-        assert_eq!(cmd::M5_PB_NORMAL_BLOCKS, 341);
+        let layout = cmd::PbLayout::new(true, 24 << 30);
+        assert_eq!((layout.slots, layout.slots / 3), (2475, 825));
+        assert_eq!((layout.pages_off, layout.page_bytes), (0xc000, 0x28000));
+        assert_eq!(cmd::PbLayout::new(true, 16 << 30).slots, 1650);
+        assert_eq!(cmd::PbLayout::new(true, u64::MAX).slots, 2673);
+        assert_eq!(cmd::PbLayout::new(true, 0).slots, 99);
 
         /* The PB graph of a fresh 32-block heap, whatever the memory held before. */
         let n = cmd::M5_TVB_BLOCKS;
@@ -4754,14 +4785,14 @@ mod tests {
         for (i, b) in blocks.iter_mut().take(n).enumerate() {
             *b = 0x10_03c0_0000 + (i as u64) * 0x88000;
         }
-        let mut pb: KVVec<u8> = ok!(KVVec::with_capacity(cmd::M5_PB_BYTES, GFP_KERNEL));
-        ok!(pb.resize(cmd::M5_PB_BYTES, 0xee, GFP_KERNEL));
+        let mut pb: KVVec<u8> = ok!(KVVec::with_capacity(layout.bytes(), GFP_KERNEL));
+        ok!(pb.resize(layout.bytes(), 0xee, GFP_KERNEL));
         cmd::encode_sksm_pb_graph(
             &mut pb,
-            true,
+            layout,
             0xffff_fe00_0010_0000,
             0x10_0200_0000,
-            0x10_0202_0000,
+            0x10_0203_0000,
             0xffff_fe00_0020_0000,
             &*ok!(blocks.get(..n)),
             0x10_0204_0000,
@@ -4769,14 +4800,14 @@ mod tests {
             3,
         );
         let pages = (n * 16) as u32;
-        assert_eq!(rd(&pb, 0x30), 0x10000); /* page list bytes */
+        assert_eq!(rd(&pb, 0x30), 0x28000); /* page list bytes */
         assert_eq!(rd(&pb, 0x34), pages);
-        assert_eq!(rd(&pb, 0x38), 1023); /* capacity */
+        assert_eq!(rd(&pb, 0x38), 2475); /* capacity */
         assert_eq!(rd(&pb, 0x3c), n as u32);
         assert_eq!(rd(&pb, 0x54), pages - 1);
         assert_eq!(rd(&pb, 0x58), 0x80000);
-        assert_eq!(rd(&pb, 0x7c), 1023 * 16); /* maximum */
-        assert_eq!(rd(&pb, 0x80), 341 * 16); /* normal maximum */
+        assert_eq!(rd(&pb, 0x7c), 2475 * 16); /* maximum */
+        assert_eq!(rd(&pb, 0x80), 825 * 16); /* normal maximum */
         /* The heap is below the normal maximum, and the page list holds the maximum. */
         assert!(rd(&pb, 0x34) < rd(&pb, 0x80) && rd(&pb, 0x80) < rd(&pb, 0x7c));
         assert!(rd(&pb, 0x7c) as usize * 4 <= rd(&pb, 0x30) as usize);
@@ -4787,7 +4818,7 @@ mod tests {
         assert_eq!(rd(&pb, 0x360), 1);
         /* Block table and page list name exactly the heap's blocks; every other slot of the
          * capacity is zero. */
-        for slot in 0..cmd::M5_PB_CAPACITY {
+        for slot in 0..layout.slots {
             let first = if slot < n {
                 ((*ok!(blocks.get(slot)) - 0x10_0000_0000) / 0x8000) as u32
             } else {
@@ -4797,30 +4828,35 @@ mod tests {
             assert_eq!(rd(&pb, 0x4000 + slot * 8 + 4), 0);
             for p in 0..16usize {
                 let want = if slot < n { first + p as u32 } else { 0 };
-                assert_eq!(rd(&pb, 0x8000 + (slot * 16 + p) * 4), want);
+                assert_eq!(rd(&pb, layout.pages_off + (slot * 16 + p) * 4), want);
             }
         }
         /* The bytes past the capacity, to the graph's end, are zero too. */
-        assert!(pb[0x8000 + 1023 * 16 * 4..].iter().all(|&b| b == 0));
-        assert!(pb[0x4000 + 1023 * 8..0x8000].iter().all(|&b| b == 0));
+        assert!(pb[layout.pages_off + 2475 * 16 * 4..]
+            .iter()
+            .all(|&b| b == 0));
+        assert!(pb[0x4000 + 2475 * 8..layout.pages_off]
+            .iter()
+            .all(|&b| b == 0));
     }
 
     #[test]
     fn test_m5_idle_growth() {
         const BASE: usize = cmd::M5_TVB_BLOCKS;
         const N: u32 = BASE as u32;
-        const SLOTS: u32 = cmd::M5_PB_CAPACITY as u32;
-        assert_eq!(cmd::m5_idle_target(256, BASE), None);
-        assert_eq!(cmd::m5_idle_target(257, BASE), Some(49));
-        assert_eq!(cmd::m5_idle_target(512, BASE), Some(96));
-        assert_eq!(cmd::m5_idle_target(768, 96), None);
-        assert_eq!(cmd::m5_idle_target(769, 96), Some(145));
-        assert_eq!(cmd::m5_idle_target(u32::MAX, 145), Some(341));
-        assert_eq!(cmd::m5_idle_target(u32::MAX, 341), None);
-        assert!(cmd::m5_idle_inventory([N, N, 0, 0], BASE));
-        assert!(cmd::m5_idle_inventory([N, N, 1, 0], BASE));
-        assert!(cmd::m5_idle_inventory([1, 1, SLOTS + 1 - 96, 0], 96));
-        assert!(cmd::m5_idle_inventory([1, 1, SLOTS + 1 - N, 0], BASE));
+        const LAYOUT: cmd::PbLayout = cmd::PbLayout::new(true, 24 << 30);
+        const SLOTS: u32 = LAYOUT.slots as u32;
+        assert_eq!(LAYOUT.m5_idle_target(256, BASE), None);
+        assert_eq!(LAYOUT.m5_idle_target(257, BASE), Some(49));
+        assert_eq!(LAYOUT.m5_idle_target(512, BASE), Some(96));
+        assert_eq!(LAYOUT.m5_idle_target(768, 96), None);
+        assert_eq!(LAYOUT.m5_idle_target(769, 96), Some(145));
+        assert_eq!(LAYOUT.m5_idle_target(u32::MAX, 145), Some(825));
+        assert_eq!(LAYOUT.m5_idle_target(u32::MAX, 825), None);
+        assert!(LAYOUT.m5_idle_inventory([N, N, 0, 0], BASE));
+        assert!(LAYOUT.m5_idle_inventory([N, N, 1, 0], BASE));
+        assert!(LAYOUT.m5_idle_inventory([1, 1, SLOTS + 1 - 96, 0], 96));
+        assert!(LAYOUT.m5_idle_inventory([1, 1, SLOTS + 1 - N, 0], BASE));
         for invalid in [
             [N, N - 1, 0, 0],
             [N, N, 0, 1],
@@ -4828,30 +4864,30 @@ mod tests {
             [N, N, SLOTS, 0],
             [SLOTS, SLOTS, SLOTS - N, 0],
         ] {
-            assert!(!cmd::m5_idle_inventory(invalid, BASE));
+            assert!(!LAYOUT.m5_idle_inventory(invalid, BASE));
         }
-        let mut pb: KVVec<u8> = ok!(KVVec::with_capacity(cmd::M5_PB_BYTES, GFP_KERNEL));
-        ok!(pb.resize(cmd::M5_PB_BYTES, 0, GFP_KERNEL));
-        let (h, list) = pb.split_at_mut(0x8000);
+        let mut pb: KVVec<u8> = ok!(KVVec::with_capacity(LAYOUT.bytes(), GFP_KERNEL));
+        ok!(pb.resize(LAYOUT.bytes(), 0, GFP_KERNEL));
+        let (h, list) = pb.split_at_mut(LAYOUT.pages_off);
         let rd = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
         // Wrap, append two separately mapped extensions and return to the pool.
         for (blocks, gva, read, n, total) in [
-            (0, 0x10_03c0_0000, 1000, BASE, 9),
-            (BASE, 0x10_8200_0000, 1000, 96, 73),
-            (96, 0x10_a000_0000, 1000, 341, 318),
+            (0, 0x10_03c0_0000, 2452, BASE, 9),
+            (BASE, 0x10_8200_0000, 2452, 96, 73),
+            (96, 0x10_a000_0000, 2452, 825, 802),
             (0, 0x10_03c0_0000, 0, BASE, N),
         ] {
-            let (cursor, pages) =
-                cmd::m5_idle_heap(h, blocks, gva, n - blocks, 0x88000, read, |i, page| {
-                    abi::put_u32(list, i * 4, page)
-                });
+            let addresses = (0..n - blocks).map(|i| gva + i as u64 * 0x88000);
+            let (cursor, pages) = LAYOUT.m5_idle_heap(h, blocks, addresses, read, |i, page| {
+                abi::put_u32(list, i * 4, page)
+            });
             abi::put_u32(h, 0x300, cursor);
             assert_eq!((cursor, pages), (total, n as u32 * 16));
             assert_eq!(
                 [rd(h, 0x34), rd(h, 0x3c), rd(h, 0x40), rd(h, 0x54)],
                 [pages, total, read as u32, pages - 1]
             );
-            for i in 0..1023 {
+            for i in 0..LAYOUT.slots {
                 let first = if i < BASE {
                     0x780 + i * 17
                 } else if i >= n {
@@ -4861,8 +4897,8 @@ mod tests {
                 } else {
                     0x14000 + (i - 96) * 17
                 };
-                assert_eq!(rd(h, 0x4000 + (read + i) % 1023 * 8), first as u32);
-                if i < cmd::M5_PB_NORMAL_BLOCKS {
+                assert_eq!(rd(h, 0x4000 + (read + i) % LAYOUT.slots * 8), first as u32);
+                if i < LAYOUT.slots / 3 {
                     for p in 0..16 {
                         let expected = if i < n { (first + p) as u32 } else { 0 };
                         assert_eq!(rd(list, (i * 16 + p) * 4), expected);
@@ -4872,9 +4908,10 @@ mod tests {
         }
         // The first primary block has been consumed. The page count still
         // describes all backing, but the list starts at the second block.
-        let (total, pages) = cmd::m5_idle_heap(h, BASE, 0x10_8200_0000, 1, 0x88000, 1, |i, p| {
-            abi::put_u32(list, i * 4, p)
-        });
+        let (total, pages) =
+            LAYOUT.m5_idle_heap(h, BASE, [0x10_8200_0000].into_iter(), 1, |i, p| {
+                abi::put_u32(list, i * 4, p)
+            });
         assert_eq!((total, pages), (33, 33 * 16));
         assert_eq!(rd(list, 0), 0x780 + 17);
         assert_eq!(rd(list, 31 * 16 * 4), 0x10400);
@@ -4883,7 +4920,7 @@ mod tests {
     #[test]
     fn test_pb_page_list_reseed() {
         for is_m5 in [false, true] {
-            let total: usize = if is_m5 { cmd::M5_PB_BYTES } else { 0x48000 };
+            let total = cmd::PbLayout::new(is_m5, 24 << 30).bytes();
             let nblocks = if is_m5 { cmd::M5_TVB_BLOCKS } else { 48 };
             let stride: u64 = if is_m5 { 0x88000 } else { 0x28000 };
             let mut blocks = [0u64; 48];
@@ -4894,7 +4931,7 @@ mod tests {
             ok!(fresh.resize(total, 0, GFP_KERNEL));
             cmd::encode_sksm_pb_graph(
                 &mut fresh,
-                is_m5,
+                cmd::PbLayout::new(is_m5, 24 << 30),
                 0xffff_fe00_0010_0000,
                 0x10_0200_0000,
                 0x10_0202_0000,
@@ -4907,16 +4944,17 @@ mod tests {
             let mut graph: KVVec<u8> = ok!(KVVec::with_capacity(total, GFP_KERNEL));
             ok!(graph.extend_from_slice(&fresh, GFP_KERNEL));
             /* The page list alone (the part the client can write) re-encodes exactly. */
-            let (off, len, _) = cmd::sksm_pb_page_list_geometry(is_m5);
+            let layout = cmd::PbLayout::new(is_m5, 24 << 30);
+            let (off, len) = (layout.pages_off, layout.page_bytes);
             (*ok!(graph.get_mut(off..off + len))).fill(0xee);
-            cmd::encode_sksm_pb_page_list(&mut graph, is_m5, &*ok!(blocks.get(..nblocks)));
+            cmd::encode_sksm_pb_page_list(&mut graph, layout, &*ok!(blocks.get(..nblocks)));
             assert!(graph[..] == fresh[..]);
             /* An owner change re-encodes the whole graph: whatever firmware or the previous
              * owner left anywhere in it, the result is the fresh graph. */
             graph.fill(0xee);
             cmd::encode_sksm_pb_graph(
                 &mut graph,
-                is_m5,
+                cmd::PbLayout::new(is_m5, 24 << 30),
                 0xffff_fe00_0010_0000,
                 0x10_0200_0000,
                 0x10_0202_0000,
@@ -5068,10 +5106,10 @@ mod tests {
             }
         }
         /* An M5 render graph has no pool of its own: its owners' renders get theirs. */
-        let lay = queue::SksmRenderLayout::new(true, 2);
+        let lay = queue::SksmRenderLayout::new(cmd::PbLayout::new(true, 24 << 30), 2);
         assert_eq!(lay.range(queue::RendObj::Pool), (0, 0));
         assert_ne!(
-            queue::SksmRenderLayout::new(false, 2)
+            queue::SksmRenderLayout::new(cmd::PbLayout::new(false, 24 << 30), 2)
                 .range(queue::RendObj::Pool)
                 .1,
             0
@@ -9674,7 +9712,7 @@ mod tests {
                 check(&lay.lower_ranges(), &lay.bulk_lower_ranges(), &kept);
             }
             for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
-                let lay = queue::SksmRenderLayout::new(is_m5, pair);
+                let lay = queue::SksmRenderLayout::new(cmd::PbLayout::new(is_m5, 24 << 30), pair);
                 let kept: KVec<(u64, u64)> = queue::SKSM_RENDER_MAPS
                     .iter()
                     .filter(|m| !m.bulk)

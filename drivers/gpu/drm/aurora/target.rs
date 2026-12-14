@@ -944,6 +944,7 @@ pub(crate) mod tvb {
         pub(crate) generation: u8,
         pub(crate) vm: Arc<Vm>,
         pub(crate) pb: Arc<FwObj>,
+        pub(crate) pb_layout: cmd::PbLayout,
         pub(crate) growth: Arc<Mutex<Growth>>,
     }
 
@@ -968,20 +969,16 @@ pub(crate) mod tvb {
     }
 
     impl Layout {
-        pub(crate) fn new(m5: bool) -> Self {
-            let (primary, bytes, stride) = SksmRenderLayout::new(m5, 0).tvb_geometry();
-            let (slots, control, table) = if m5 {
-                (cmd::M5_PB_CAPACITY, 0x300, 0x4000)
+        pub(crate) fn new(pb: cmd::PbLayout) -> Self {
+            let (primary, bytes, stride) = SksmRenderLayout::new(pb, 0).tvb_geometry();
+            let (control, table) = if pb.m5 {
+                (0x300, 0x4000)
             } else {
-                (
-                    cmd::G17P_PB_BLOCK_SLOTS,
-                    cmd::G17P_PB_CONTROL,
-                    cmd::G17P_PB_BLOCK_TABLE,
-                )
+                (cmd::G17P_PB_CONTROL, cmd::G17P_PB_BLOCK_TABLE)
             };
             Self {
-                m5,
-                slots,
+                m5: pb.m5,
+                slots: pb.slots,
                 control,
                 table,
                 primary,
@@ -1125,10 +1122,9 @@ pub(crate) mod tvb {
         pub(crate) fn prepare(
             &self,
             ddev: &AuroraDrmDevice<kernel::drm::Registered>,
-            m5: bool,
             current: impl FnOnce() -> bool,
         ) -> Result<Prepared<'_>> {
-            let layout = Layout::new(m5);
+            let layout = Layout::new(self.pb_layout);
             let (fw, used, limit) = ddev.registration_data_with(|reg| {
                 (
                     reg.fw.clone(),
@@ -1151,7 +1147,7 @@ pub(crate) mod tvb {
             };
             // All page allocation, ledger charging and UAT work is outside driver locks
             // and the kick gate. The VM and its VA reservation stay pinned across recycle.
-            let allocate = if m5 {
+            let allocate = if layout.m5 {
                 GrownObj::new_m5_blocks
             } else {
                 GrownObj::new_blocks
