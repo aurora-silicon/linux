@@ -168,6 +168,10 @@ u64 aurora_shim_timer_freq(void);
 u64 aurora_shim_timer_counter(void);
 int aurora_shim_of_read_u32_array(struct device *dev, const char *prop,
 				  u32 *out, size_t count);
+int aurora_shim_of_read_u32_array_exact(struct device *dev, const char *prop,
+					u32 *out, size_t count);
+int aurora_shim_of_read_u64_array_exact(struct device *dev, const char *prop,
+					u64 *out, size_t count);
 struct aurora_clpc_ctx;
 int aurora_shim_of_read_opps(struct device *dev, u32 *freq_mhz, u32 *volt_mv,
 			     u32 *sram_mv, u32 *volt1_mv, u32 *sram1_mv,
@@ -2411,6 +2415,36 @@ int aurora_shim_of_read_u32_array(struct device *dev, const char *prop,
 	if (!dev || !dev->of_node)
 		return -ENODEV;
 	return of_property_read_u32_array(dev->of_node, prop, out, count);
+}
+
+int aurora_shim_of_read_u32_array_exact(struct device *dev, const char *prop,
+					u32 *out, size_t count)
+{
+	int n;
+
+	if (!dev || !dev->of_node)
+		return -ENODEV;
+	n = of_property_count_u32_elems(dev->of_node, prop);
+	if (n < 0)
+		return n;
+	if ((size_t)n != count)
+		return -EINVAL;
+	return of_property_read_u32_array(dev->of_node, prop, out, count);
+}
+
+int aurora_shim_of_read_u64_array_exact(struct device *dev, const char *prop,
+					u64 *out, size_t count)
+{
+	int n;
+
+	if (!dev || !dev->of_node)
+		return -ENODEV;
+	n = of_property_count_u64_elems(dev->of_node, prop);
+	if (n < 0)
+		return n;
+	if ((size_t)n != count)
+		return -EINVAL;
+	return of_property_read_u64_array(dev->of_node, prop, out, count);
 }
 
 int aurora_shim_of_read_opps(struct device *dev, u32 *freq_mhz, u32 *volt_mv,

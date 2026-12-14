@@ -3531,6 +3531,7 @@ mod tests {
         use uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS as NO_QUERY;
         use uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_USES_MATRIX as MATRIX;
         use uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION as VISIBLE;
+        use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES as FEW;
         use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT as MESH;
         use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING as NO_CLUSTER;
         use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_SHADER_WRITES as WRITES;
@@ -3538,7 +3539,6 @@ mod tests {
         use uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS as WHOLE;
         const COMMON: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES
             | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_DBIAS_IS_INT
-            | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES
             | MESH;
         let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
         let rsz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
@@ -3586,10 +3586,15 @@ mod tests {
         };
         /* (chip, render flags taken, compute flags taken) */
         let tiers = [
+            (0x8122, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x6030, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
-            (0x8132, COMMON, AS_BUILD | NO_QUERY),
-            (0x8140, COMMON, AS_BUILD | NO_QUERY),
-            (0x6050, COMMON | WRITES | WHOLE, MATRIX | VISIBLE | NO_QUERY),
+            (0x8132, COMMON | FEW, AS_BUILD | NO_QUERY),
+            (0x8140, COMMON | FEW, AS_BUILD | NO_QUERY),
+            (
+                0x6050,
+                COMMON | FEW | WRITES | WHOLE,
+                MATRIX | VISIBLE | NO_QUERY,
+            ),
         ];
         for (id, takes, comp_takes) in tiers {
             let spec = ok!(chip::lookup_by_id(id));
@@ -14430,5 +14435,95 @@ mod tests {
                 exp_tail,
             );
         }
+
+        /* FEW_PRIMITIVES is disabled on G15G/G15S and enabled on G16G+ (stock g16/hw.rs:836). */
+        assert!(!spec.supports_few_primitives());
+        assert!(!t6030.supports_few_primitives());
+        assert!(t8132.supports_few_primitives());
+        assert_eq!(
+            ring::RenderLimits::of(spec).render_flags
+                & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES,
+            0,
+        );
+        assert_ne!(
+            ring::RenderLimits::of(t8132).render_flags
+                & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES,
+            0,
+        );
+        let few_pkt = uapi::drm_aurora_pkt_render {
+            width_px: 64,
+            height_px: 64,
+            layers: 1,
+            samples: 1,
+            sample_size_bytes: 8,
+            utile_width_px: 32,
+            utile_height_px: 32,
+            render_flags: uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES,
+            ..Default::default()
+        };
+        let geo_g15g = cmd::ClassicGeometry::new(
+            &few_pkt,
+            0x1000_0000,
+            1,
+            spec.gpu_gen,
+            spec.supports_few_primitives(),
+        );
+        let geo_g16g = cmd::ClassicGeometry::new(
+            &few_pkt,
+            0x1000_0000,
+            1,
+            t8132.gpu_gen,
+            t8132.supports_few_primitives(),
+        );
+        assert_eq!(geo_g15g.isp_control & 1, 0);
+        assert_eq!(geo_g16g.isp_control & 1, 1);
+
+        /* T8122 27.2 handoff validation rejects older firmware ABIs before firmware boot. */
+        assert!(abi::validate_t8122_handoff(
+            abi::T8122_HANDOFF_VERSION,
+            abi::T8122_FW_COMPAT_27_2,
+            abi::T8122_SEG_VAS_27_2,
+            abi::T8122_SEG_FLAGS_27_2,
+        ));
+        assert!(!abi::validate_t8122_handoff(
+            abi::T8122_HANDOFF_VERSION,
+            [14, 8, 3],
+            abi::T8122_SEG_VAS_27_2,
+            abi::T8122_SEG_FLAGS_27_2,
+        ));
+        assert!(!abi::validate_t8122_handoff(
+            abi::T8122_HANDOFF_VERSION,
+            [26, 6, 2],
+            abi::T8122_SEG_VAS_27_2,
+            abi::T8122_SEG_FLAGS_27_2,
+        ));
+        assert!(!abi::validate_t8122_handoff(
+            1,
+            abi::T8122_FW_COMPAT_27_2,
+            abi::T8122_SEG_VAS_27_2,
+            abi::T8122_SEG_FLAGS_27_2,
+        ));
+        let mut bad_vas = abi::T8122_SEG_VAS_27_2;
+        bad_vas[2] = 0xffff_fc00_0010_0000;
+        assert!(!abi::validate_t8122_handoff(
+            abi::T8122_HANDOFF_VERSION,
+            abi::T8122_FW_COMPAT_27_2,
+            bad_vas,
+            abi::T8122_SEG_FLAGS_27_2,
+        ));
+        assert!(!abi::validate_t8122_handoff(
+            abi::T8122_HANDOFF_VERSION,
+            abi::T8122_FW_COMPAT_27_2,
+            abi::T8122_SEG_VAS_27_2,
+            [0x1, 0x10, 0x1],
+        ));
+        assert_eq!(
+            abi::validate_device_handoff(spec, core::ptr::null_mut()),
+            Err(ENODEV),
+        );
+        assert_eq!(
+            abi::validate_device_handoff(t8132, core::ptr::null_mut()),
+            Ok(()),
+        );
     }
 }

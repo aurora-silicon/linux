@@ -6,6 +6,7 @@
 use crate::chip::ChipSpec;
 use crate::shim;
 use kernel::bindings;
+use kernel::prelude::*;
 use kernel::uapi;
 
 /* Verified InitData root version words */
@@ -163,6 +164,59 @@ pub(crate) static PROFILE_HAL300_27_3: AbiProfile = AbiProfile {
     initdata_root_size: 0xc000,
     compute_ti_spill_launch: false,
 };
+
+/// T8122 (G15G / M3) 27.2 (`26B123`) boot-loader handoff contract (stock `g16/hw.rs:810, 846-860`,
+/// `g16/adt.rs:134-167`). Older macOS firmware (14.8.3 / 26.6.2) uses the same DT compatible
+/// (`apple,agx-t8122`) with incompatible `apple,firmware-compat` or segment layout and must be
+/// refused before firmware boot.
+pub(crate) const T8122_HANDOFF_VERSION: u32 = 2;
+pub(crate) const T8122_FW_COMPAT_27_2: [u32; 3] = [27, 2, 0];
+pub(crate) const T8122_SEG_VAS_27_2: [u64; 3] = [
+    0xffff_fc00_0000_0000,
+    0xffff_fc00_0006_4000,
+    0xffff_fc00_0011_8000,
+];
+pub(crate) const T8122_SEG_FLAGS_27_2: [u32; 3] = [0x1, 0x10, 0x0];
+
+/// Returns whether a T8122 boot-loader handoff describes the qualified 27.2 (`26B123`) G15G ABI.
+pub(crate) const fn validate_t8122_handoff(
+    version: u32,
+    compat: [u32; 3],
+    vas: [u64; 3],
+    flags: [u32; 3],
+) -> bool {
+    version == T8122_HANDOFF_VERSION
+        && compat[0] == T8122_FW_COMPAT_27_2[0]
+        && compat[1] == T8122_FW_COMPAT_27_2[1]
+        && compat[2] == T8122_FW_COMPAT_27_2[2]
+        && vas[0] == T8122_SEG_VAS_27_2[0]
+        && vas[1] == T8122_SEG_VAS_27_2[1]
+        && vas[2] == T8122_SEG_VAS_27_2[2]
+        && flags[0] == T8122_SEG_FLAGS_27_2[0]
+        && flags[1] == T8122_SEG_FLAGS_27_2[1]
+        && flags[2] == T8122_SEG_FLAGS_27_2[2]
+}
+
+/// Validates that the device tree's firmware compatibility and handoff layout match a supported
+/// ABI before powering domains or booting firmware.
+pub(crate) fn validate_device_handoff(spec: &ChipSpec, dev: *mut bindings::device) -> Result {
+    if spec.chip_id != 0x8122 {
+        return Ok(());
+    }
+    let mut version = [0u32; 1];
+    let mut compat = [0u32; 3];
+    let mut vas = [0u64; 3];
+    let mut flags = [0u32; 3];
+    if shim::of_read_u32_array_exact(dev, c"apple,m3-handoff-version", &mut version) != 0
+        || shim::of_read_u32_array_exact(dev, c"apple,firmware-compat", &mut compat) != 0
+        || shim::of_read_u64_array_exact(dev, c"apple,firmware-segment-vas", &mut vas) != 0
+        || shim::of_read_u32_array_exact(dev, c"apple,firmware-segment-flags", &mut flags) != 0
+        || !validate_t8122_handoff(version[0], compat, vas, flags)
+    {
+        return Err(ENODEV);
+    }
+    Ok(())
+}
 
 /// Profile of the booted firmware. Classic parts run 27.2 and G17P runs 26.6.2; on M5 the
 /// device tree's `apple,firmware-version` names the build (27.0 when it is absent).

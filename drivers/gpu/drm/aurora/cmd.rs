@@ -1388,6 +1388,7 @@ impl ClassicGeometry {
         heap_gva: u64,
         num_clusters: u32,
         gpu_gen: u32,
+        supports_few_primitives: bool,
     ) -> Self {
         let w = r.width_px.max(1);
         let h = r.height_px.max(1);
@@ -1406,8 +1407,9 @@ impl ClassicGeometry {
         let empty = (r.render_flags
             & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_PROCESS_EMPTY_TILES)
             != 0;
-        let few =
-            (r.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES) != 0;
+        let few = supports_few_primitives
+            && (r.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES)
+                != 0;
         let dbias_int =
             (r.render_flags & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_DBIAS_IS_INT) != 0;
 

@@ -157,6 +157,15 @@ impl platform::Driver for AuroraPlatformDriver {
             let mut spec = chip::lookup_by_id(chip_id).ok_or(ENODEV)?;
             let dev = pdev.as_ref();
             let raw_dev = dev.as_raw();
+            if let Err(err) = crate::abi::validate_device_handoff(spec, raw_dev) {
+                dev_info!(
+                    dev,
+                    "Aurora GPU: refusing unsupported firmware/handoff ABI on {} ({:#x})\n",
+                    spec.name,
+                    spec.chip_id,
+                );
+                return Err(err);
+            }
             // SAFETY: `pdev` embeds `struct device` at `bindings::platform_device::dev`.
             let raw_pdev =
                 unsafe { kernel::container_of!(raw_dev, bindings::platform_device, dev) };

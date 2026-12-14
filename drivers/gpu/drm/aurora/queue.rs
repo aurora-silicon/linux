@@ -9105,6 +9105,7 @@ impl Queue {
                                 0,
                                 self.num_clusters,
                                 self.spec.gpu_gen,
+                                self.spec.supports_few_primitives(),
                             );
                             if probe_geo.tpc_bytes > CLASSIC_TPC_BYTES as u64
                                 || probe_geo.tilemap_bytes > CLASSIC_TILEMAP_BYTES as u64
@@ -10930,6 +10931,7 @@ impl Queue {
                             acq.heap_gva,
                             self.num_clusters,
                             self.spec.gpu_gen,
+                            self.spec.supports_few_primitives(),
                         );
                         let pipe: &mut crate::fw::ClassicRenderPipe = &mut st.pipe;
                         if reset_changed {

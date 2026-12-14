@@ -70,6 +70,9 @@ pub(crate) const CHIP_F_HANDOFF_POWERED: u32 = 1 << 10;
 /// 8-byte producer header before TX ring records; stock `G15S_26B123`), rather than
 /// `TxLayout::StateBlock` (completion pointer at +0x10, no TX ring header; `V26B123` / `G15G_26B123`).
 pub(crate) const CHIP_F_CLASSIC_RING_HEADER: u32 = 1 << 11;
+/// Hardware/firmware accepts `DRM_AURORA_RENDER_FEW_PRIMITIVES` (stock `g16/hw.rs`: enabled on
+/// G16G/G17+, explicitly disabled on G15G T8122 and G15S T6030).
+pub(crate) const CHIP_F_FEW_PRIMITIVES: u32 = 1 << 12;
 
 /// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
 /// page whether it is powered, under the handoff lock (stock g16/hw.rs:1155-1159).
@@ -775,6 +778,11 @@ impl ChipSpec {
     }
 
     #[inline]
+    pub(crate) const fn supports_few_primitives(&self) -> bool {
+        self.has_flag(CHIP_F_FEW_PRIMITIVES)
+    }
+
+    #[inline]
     pub(crate) const fn is_classic_g16(&self) -> bool {
         matches!(self.classic_abi, ClassicWireAbi::G16)
     }
@@ -1304,7 +1312,11 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
         /* Stock TILE_BUFFER_48K: macOS 26B123 programs 48 KiB tiles (g16/hw.rs:294). */
         49152,
         1024,
-        CHIP_F_AXI2AF | CHIP_F_PMP_GPU_PREP | CHIP_F_IDLE_POWER_OFF | CHIP_F_HANDOFF_POWERED,
+        CHIP_F_AXI2AF
+            | CHIP_F_PMP_GPU_PREP
+            | CHIP_F_IDLE_POWER_OFF
+            | CHIP_F_HANDOFF_POWERED
+            | CHIP_F_FEW_PRIMITIVES,
         CLASSIC_VM_COMPUTE_PIPES as u8,
         0x03_0000_0000,
         &MMIO_PROFILE_G16G,
@@ -1318,7 +1330,11 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
         'P',
         200,
         TIER_HAL200,
-        CHIP_F_DUAL_ASC | CHIP_F_RAY_TRAVERSAL | CHIP_F_FABRIC_BRIDGE | CHIP_F_SKSM_AWAIT_ACK,
+        CHIP_F_DUAL_ASC
+            | CHIP_F_RAY_TRAVERSAL
+            | CHIP_F_FABRIC_BRIDGE
+            | CHIP_F_SKSM_AWAIT_ACK
+            | CHIP_F_FEW_PRIMITIVES,
         5,
         62,
         0,
@@ -1341,7 +1357,8 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
             | CHIP_F_CLEAN_TABLES
             | CHIP_F_M5_FW_PREP
             | CHIP_F_SKSM_AWAIT_ACK
-            | CHIP_F_M5_COMPUTE_RESOURCES,
+            | CHIP_F_M5_COMPUTE_RESOURCES
+            | CHIP_F_FEW_PRIMITIVES,
         5,
         62,
         SPARSE_RO_OFFSET_G17,
@@ -1366,7 +1383,8 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
             | CHIP_F_CLEAN_TABLES
             | CHIP_F_M5_FW_PREP
             | CHIP_F_SKSM_AWAIT_ACK
-            | CHIP_F_M5_COMPUTE_RESOURCES,
+            | CHIP_F_M5_COMPUTE_RESOURCES
+            | CHIP_F_FEW_PRIMITIVES,
         5,
         62,
         SPARSE_RO_OFFSET_G17,
@@ -1391,7 +1409,8 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
             | CHIP_F_CLEAN_TABLES
             | CHIP_F_M5_FW_PREP
             | CHIP_F_SKSM_AWAIT_ACK
-            | CHIP_F_M5_COMPUTE_RESOURCES,
+            | CHIP_F_M5_COMPUTE_RESOURCES
+            | CHIP_F_FEW_PRIMITIVES,
         5,
         62,
         SPARSE_RO_OFFSET_G17,

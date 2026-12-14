@@ -1424,7 +1424,8 @@ impl Uat {
 
     fn ppl_magic(&self) -> u64 {
         let mut ver = [0u32; 1];
-        if shim::of_read_u32_array(self.dev, c"apple,g16-handoff-version", &mut ver) == 0
+        if (shim::of_read_u32_array(self.dev, c"apple,g16-handoff-version", &mut ver) == 0
+            || shim::of_read_u32_array(self.dev, c"apple,m3-handoff-version", &mut ver) == 0)
             && ver[0] >= 2
         {
             return PPL_MAGIC_V3;
