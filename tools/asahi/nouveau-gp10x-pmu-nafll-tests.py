@@ -48,6 +48,29 @@ MUTATIONS = {
         "\tif (ret || (cpuctl & GP102_NAFLL_FLCN_CPUCTL_HALTED)) {",
         "\t(void)cpuctl;\n\tif (ret) {",
     ),
+    "drop-slave-clk-info-req": (
+        "\tif (clk_dom_mask & BIT(1)) {\n"
+        "\t\tif (!info->xbar_fmax_mhz || !info->xbar_ratio)\n"
+        "\t\t\treturn -EINVAL;",
+        "\tif (clk_dom_mask & BIT(1)) {",
+    ),
+    "drop-ss-bounds-check": (
+        "\tss_size = nvkm_memory_size(ss_mem);\n"
+        "\tif (!len || (u64)ss_off > ss_size || len > ss_size - ss_off)\n"
+        "\t\treturn -EINVAL;",
+        "\tss_size = nvkm_memory_size(ss_mem);\n\t(void)ss_size;",
+    ),
+    "drop-dirty-nafll-check": (
+        "\tif (clk->cur_src == GP100_SRC_PMU_NAFLL || clk->nafll_dirty) {",
+        "\tif (clk->cur_src == GP100_SRC_PMU_NAFLL) {",
+    ),
+    "strand-on-pmu-restore-fail": (
+        "\t\t} else {\n"
+        "\t\t\tu32 park_ddiv = 2, park_khz;",
+        "\t\t} else {\n"
+        "\t\t\treturn -ENODEV;\n"
+        "\t\t\tu32 park_ddiv = 2, park_khz;",
+    ),
 }
 
 
@@ -76,6 +99,8 @@ typedef int64_t s64;
 #define GFP_KERNEL 0
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define smp_load_acquire(p) (*(p))
+#define smp_store_release(p, v) (*(p) = (v))
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #define max(a, b) ((a) > (b) ? (a) : (b))
 #define max_t(t, a, b) max((t)(a), (t)(b))
@@ -124,7 +149,12 @@ static inline u32 get_le32(const u8 *b)
 struct nvkm_bar { int dummy; };
 struct nvkm_memory {
 	u8 data[0x200000];
+	u64 size;
 };
+static u64 nvkm_memory_size(struct nvkm_memory *m)
+{
+	return m->size ? m->size : sizeof(m->data);
+}
 struct nvkm_bios {
 	u8 data[4096];
 	u32 size;
@@ -132,14 +162,18 @@ struct nvkm_bios {
 	u32 imaged_addr;
 	bool valid_clk;
 };
+struct nvkm_pmu;
 struct nvkm_device {
 	struct nvkm_bios *bios;
 	struct nvkm_bar *bar;
+	struct nvkm_pmu *pmu;
 	u32 lut_cfg;
 	u32 lut_ctl;
 	u32 fuse_rev;
 	u32 fuse_gpc0;
 	u32 fuse_delta[16];
+	u32 nafll_sel_reg;
+	int nafll_sel_writes;
 	bool gpu_lost;
 };
 struct nvkm_subdev { struct nvkm_device *device; };
@@ -250,7 +284,17 @@ static u32 nvkm_rd32(struct nvkm_device *d, u32 addr)
 		return d->fuse_delta[0];
 	if (addr == 0x02166cU)
 		return d->fuse_delta[10];
+	if (addr == 0x132844U)
+		return d->nafll_sel_reg;
 	return 0;
+}
+
+static void nvkm_wr32(struct nvkm_device *d, u32 addr, u32 val)
+{
+	if (addr == 0x132844U) {
+		d->nafll_sel_reg = val;
+		d->nafll_sel_writes++;
+	}
 }
 
 static int nvkm_pmu_rpc(struct nvkm_pmu *pmu, u8 unit_id, void *rpc, u16 rpc_size)
@@ -611,28 +655,246 @@ static void test_builder_rejection_edges(void)
 	fll.entries[0].ref_freq_mhz = 405;
 	fll.entries[0].mdiv = 16;
 	assert(gp102_nafll_build_fll_grp(&fll, buf, sizeof(buf), &len, &mask, &master) == -EINVAL);
+
+	/* Missing parsed slave clock info for an active slave domain must fail */
+	{
+		struct gp102_nafll_clk_info ci = {
+			.gpc_fmax_mhz = 4000,
+			.xbar_fmax_mhz = 0,
+			.xbar_ratio = 0,
+			.sys_fmax_mhz = 3417,
+			.sys_ratio = 89,
+		};
+		u8 pbuf[GP102_NAFLL_CLK_PROG_LEN];
+
+		assert(gp102_nafll_build_clk_prog(&ci, 0x0b, pbuf, sizeof(pbuf)) == -EINVAL);
+	}
+
+	/* Super-surface out-of-bounds offset must fail before nvkm_wobj */
+	{
+		struct nvkm_bios bios;
+		struct nvkm_device dev;
+		struct nvkm_pmu pmu;
+		struct nvkm_bar bar;
+		struct nvkm_memory *small_ss = calloc(1, sizeof(*small_ss));
+
+		assert(small_ss != NULL);
+		build_gp104_fixture(&bios, &dev, &pmu, &bar);
+		small_ss->size = 0x10000U;
+		assert(gp102_nafll_boardobj_set(&pmu, small_ss, NV_PMU_UNIT_VOLT,
+						NV_PMU_SS_OFF_VOLT_DEV_SET,
+						buf, GP102_NAFLL_VOLT_DEV_LEN,
+						NV_PMU_VOLT_CLASS_DEVICE, 0x40) == -EINVAL);
+		free(small_ss);
+	}
+}
+
+static void test_dirty_nafll_restore_safety(void)
+{
+	struct nvkm_bios bios;
+	struct nvkm_device dev;
+	struct nvkm_pmu pmu;
+	struct nvkm_bar bar;
+	struct gp100_clk clk;
+
+	build_gp104_fixture(&bios, &dev, &pmu, &bar);
+	dev.pmu = &pmu;
+
+	/*
+	 * Scenario 1: PMU halted while running at boosted PMU NAFLL.
+	 * restore_boot_locked() must NOT return an error stranded at boost
+	 * and must NOT flip GP100_TRIM_GPC_NAFLL_SEL; it must park on SPPLL0
+	 * at <= boot_gpc_khz and keep nafll_dirty set.
+	 */
+	memset(&clk, 0, sizeof(clk));
+	clk.base.subdev.device = &dev;
+	clk.boot_saved = true;
+	clk.gpc_writable = true;
+	clk.pmu_nafll = false;
+	clk.nafll_dirty = true;
+	clk.cur_src = GP100_SRC_PMU_NAFLL;
+	clk.cur_khz = 3670312U;
+	clk.boot_gpc_khz = 1215000U;
+	clk.sppll0_khz = 1620000U;
+	clk.boot_nafll_sel = GP100_TRIM_GPC_NAFLL_SEL_EN;
+	dev.nafll_sel_writes = 0;
+	g_mock_nafll_ready = false;
+	g_mock_sppll0_parks = 0;
+
+	assert(gp100_clk_restore_boot_locked(&clk) == 0);
+	assert(clk.cur_src == GP100_SRC_SPPLL0);
+	assert(clk.cur_khz <= clk.boot_gpc_khz);
+	assert(clk.nafll_dirty);
+	assert(g_mock_sppll0_parks == 1);
+	assert(dev.nafll_sel_writes == 0);
+
+	/*
+	 * Scenario 2: Already parked on SPPLL0 (and Vcore dropped to boot_uv)
+	 * while hardware NAFLL is still dirty after a PMU halt. A subsequent
+	 * restore_boot_locked() must NOT flip GP100_TRIM_GPC_NAFLL_SEL back
+	 * onto the unreset high-clock NAFLL.
+	 */
+	dev.nafll_sel_writes = 0;
+	g_mock_sppll0_parks = 0;
+	assert(gp100_clk_restore_boot_locked(&clk) == 0);
+	assert(clk.cur_src == GP100_SRC_SPPLL0);
+	assert(clk.cur_khz <= clk.boot_gpc_khz);
+	assert(clk.nafll_dirty);
+	assert(dev.nafll_sel_writes == 0);
+
+	/*
+	 * Scenario 3: Healthy PMU resets hardware NAFLL cleanly, clears
+	 * nafll_dirty, and restores GP100_SRC_NAFLL.
+	 */
+	g_mock_nafll_ready = true;
+	g_mock_nafll_set_ret = 0;
+	dev.nafll_sel_writes = 0;
+	assert(gp100_clk_restore_boot_locked(&clk) == 0);
+	assert(clk.cur_src == GP100_SRC_NAFLL);
+	assert(!clk.nafll_dirty);
+	assert(dev.nafll_sel_writes == 1);
 }
 
 int main(void)
 {
 	test_init_and_builders();
 	test_builder_rejection_edges();
+	test_dirty_nafll_restore_safety();
 	puts("PASS nouveau-gp10x-pmu-nafll-tests");
 	return 0;
 }
 """
 
 
+CLK_RESTORE_SHIM = r"""
+#define GP100_TRIM_GPC_NAFLL_SEL 0x132844U
+#define GP100_TRIM_GPC_NAFLL_SEL_EN BIT(0)
+#define GP100_TRIM_GPC_ALT_SRC 0x132840U
+#define GP100_TRIM_GPC_ALT_SRC_MASK 0x3U
+#define GP100_TRIM_GPC_ALT_SRC_SPPLL0 0x1U
+#define GP100_TRIM_GPC_ALT_DIV 0x132848U
+#define GP100_TRIM_GPC_ALT_DIV_EN BIT(0)
+#define GP100_TRIM_GPC_ALT_DIV_MASK 0x3fU
+
+enum gp100_clk_src_mode {
+	GP100_SRC_NAFLL = 0,
+	GP100_SRC_SPPLL0,
+	GP100_SRC_GPCPLL,
+	GP100_SRC_PMU_NAFLL,
+};
+
+struct nvkm_clk { struct nvkm_subdev subdev; };
+struct gp100_clk {
+	struct nvkm_clk base;
+	bool boot_saved;
+	bool gpc_writable;
+	bool pmu_nafll;
+	bool nafll_dirty;
+	bool reclocked;
+	enum gp100_clk_src_mode cur_src;
+	u32 cur_khz;
+	u32 cur_ddiv;
+	u32 cur_gpcpll_coeff;
+	u32 sppll0_khz;
+	u32 boot_gpc_khz;
+	u32 boot_gpc_mux;
+	u32 boot_nafll_sel;
+	u32 boot_alt_src;
+	u32 boot_alt_div;
+};
+
+static bool g_mock_nafll_ready;
+static int g_mock_nafll_set_ret;
+static int g_mock_sppll0_parks;
+
+static bool nvkm_pmu_nafll_ready(struct nvkm_pmu *pmu)
+{
+	(void)pmu;
+	return g_mock_nafll_ready;
+}
+
+static int nvkm_pmu_nafll_set_khz(struct nvkm_pmu *pmu, u32 gpc2_khz)
+{
+	(void)pmu;
+	(void)gpc2_khz;
+	return g_mock_nafll_set_ret;
+}
+
+static u32 gp100_clk_select_sppll0_khz(u32 sppll0_khz, u32 max_khz,
+				       u32 min_khz, u32 *ddiv_out)
+{
+	u32 ddiv;
+
+	for (ddiv = 0; ddiv <= 62; ddiv++) {
+		u32 f = (sppll0_khz * 2U) / (2U + ddiv);
+
+		if (f <= max_khz && f >= min_khz) {
+			if (ddiv_out)
+				*ddiv_out = ddiv;
+			return f;
+		}
+	}
+	return 0;
+}
+
+static int gp100_clk_park_sppll0_locked(struct gp100_clk *clk, u32 ddiv)
+{
+	(void)clk;
+	(void)ddiv;
+	g_mock_sppll0_parks++;
+	return 0;
+}
+
+static int gp100_gpcpll_powerdown_locked(struct gp100_clk *clk)
+{
+	(void)clk;
+	return 0;
+}
+
+static int gp100_gpc_mux_switch(struct nvkm_device *device, u32 val)
+{
+	(void)device;
+	(void)val;
+	return 0;
+}
+
+static void usleep_range(unsigned long lo, unsigned long hi)
+{
+	(void)lo;
+	(void)hi;
+}
+"""
+
+
+def extract_func(path: Path, signature: str) -> str:
+    lines = path.read_text().splitlines(keepends=True)
+    matches = [i for i, line in enumerate(lines) if line.startswith(signature)]
+    assert len(matches) == 1, f"expected 1 match for {signature!r} in {path}, got {len(matches)}"
+    start = matches[0]
+    if start > 0 and lines[start - 1].startswith("static "):
+        start -= 1
+    end = next(i for i in range(start + 1, len(lines)) if lines[i] == "}\n")
+    return "".join(lines[start:end + 1])
+
+
 def build_source(mutation: str | None) -> str:
     nafll_h = (ROOT / "drivers/gpu/drm/nouveau/include/nvkm/subdev/bios/nafll.h").read_text()
     priv_h = (ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_nafll_priv.h").read_text()
     src = (ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/pmu/gp102_nafll.c").read_text()
+    clk_restore = extract_func(
+        ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp100.c",
+        "gp100_clk_restore_boot_locked(",
+    )
 
+    combined = src + "\n" + clk_restore
     if mutation is not None:
         old, new = MUTATIONS[mutation]
-        if old not in src:
+        if old not in combined:
             raise SystemExit(f"mutation {mutation!r} anchor not found")
-        src = src.replace(old, new, 1)
+        if old in src:
+            src = src.replace(old, new, 1)
+        else:
+            clk_restore = clk_restore.replace(old, new, 1)
 
     def strip_includes(text: str) -> str:
         out = []
@@ -648,6 +910,8 @@ def build_source(mutation: str | None) -> str:
         HARNESS_STUBS,
         strip_includes(priv_h),
         strip_includes(src),
+        CLK_RESTORE_SHIM,
+        clk_restore,
         HARNESS_TESTS,
     ])
 

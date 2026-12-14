@@ -13,6 +13,7 @@
 
 #include <linux/math64.h>
 #include <linux/slab.h>
+#include <linux/smp.h>
 #include <linux/unaligned.h>
 
 #include <core/memory.h>
@@ -103,11 +104,6 @@ gp102_nafll_parse_clk_info(struct nvkm_bios *bios,
 	u8 i;
 
 	memset(info, 0, sizeof(*info));
-	info->gpc_fmax_mhz = 4000;
-	info->xbar_fmax_mhz = 3695;
-	info->sys_fmax_mhz = 3417;
-	info->xbar_ratio = 97;
-	info->sys_ratio = 89;
 
 	if (!bios || bit_entry(bios, 'C', &bit_C) || bit_C.version != 2 ||
 	    bit_C.length < 0x10 ||
@@ -355,14 +351,18 @@ gp102_nafll_build_clk_prog(const struct gp102_nafll_clk_info *info,
 	u8 slave_cnt = 0;
 	u8 *s;
 
-	if (!info || !buf || len < GP102_NAFLL_CLK_PROG_LEN)
+	if (!info || !buf || len < GP102_NAFLL_CLK_PROG_LEN || !info->gpc_fmax_mhz)
 		return -EINVAL;
 
 	if (clk_dom_mask & BIT(1)) {
+		if (!info->xbar_fmax_mhz || !info->xbar_ratio)
+			return -EINVAL;
 		prog_mask |= BIT(1);
 		slave_cnt++;
 	}
 	if (clk_dom_mask & BIT(3)) {
+		if (!info->sys_fmax_mhz || !info->sys_ratio)
+			return -EINVAL;
 		prog_mask |= BIT(2);
 		slave_cnt++;
 	}
@@ -626,12 +626,17 @@ gp102_nafll_boardobj_set(struct nvkm_pmu *pmu, struct nvkm_memory *ss_mem,
 	struct nvkm_falcon *falcon = &pmu->falcon;
 	struct nv_pmu_rpc_hdr *hdr;
 	size_t rpc_len = 20U + scratch_len;
+	u64 ss_size;
 	u8 *rpc_buf;
 	u32 cpuctl;
 	int ret;
 
 	if (nvkm_rd32(device, 0x000000) == ~0U)
 		return -ENODEV;
+
+	ss_size = nvkm_memory_size(ss_mem);
+	if (!len || (u64)ss_off > ss_size || len > ss_size - ss_off)
+		return -EINVAL;
 
 	rpc_buf = kzalloc(rpc_len, GFP_KERNEL);
 	if (!rpc_buf)
@@ -766,7 +771,8 @@ gp102_nafll_init(struct gp102_nafll *nafll, struct nvkm_pmu *pmu,
 	u32 min_uv, max_uv;
 	int ret;
 
-	WRITE_ONCE(nafll->ready, false);
+	/* Pairs with smp_load_acquire() in gp102_nafll_ready(). */
+	smp_store_release(&nafll->ready, false);
 
 	if (!bios || !ss_mem || app_version != NV_PMU_APP_VERSION_GP10X_580 ||
 	    nvkm_rd32(device, 0x000000) == ~0U)
@@ -929,7 +935,8 @@ gp102_nafll_init(struct gp102_nafll *nafll, struct nvkm_pmu *pmu,
 	}
 
 	nafll->gpc_master = gpc_master;
-	WRITE_ONCE(nafll->ready, true);
+	/* Publish gpc_master before ready; pairs with gp102_nafll_ready(). */
+	smp_store_release(&nafll->ready, true);
 	nvkm_info(subdev,
 		  "PMU NAFLL ready (ref=%u MHz mdiv=%u step=%u kHz vin=0x%x dom=0x%x)\n",
 		  gpc_master.ref_freq_mhz, gpc_master.mdiv,
@@ -948,14 +955,17 @@ out:
 void
 gp102_nafll_fini(struct gp102_nafll *nafll)
 {
-	if (nafll)
-		WRITE_ONCE(nafll->ready, false);
+	if (nafll) {
+		/* Pairs with smp_load_acquire() in gp102_nafll_ready(). */
+		smp_store_release(&nafll->ready, false);
+	}
 }
 
 bool
 gp102_nafll_ready(const struct gp102_nafll *nafll)
 {
-	return nafll && READ_ONCE(nafll->ready);
+	/* Pairs with smp_store_release() in gp102_nafll_{init,fini,set_khz}. */
+	return nafll && smp_load_acquire(&nafll->ready);
 }
 
 u32
@@ -1030,7 +1040,8 @@ gp102_nafll_set_khz(struct gp102_nafll *nafll, struct nvkm_pmu *pmu,
 	kfree(buf);
 
 	if (ret || (cpuctl & GP102_NAFLL_FLCN_CPUCTL_HALTED)) {
-		WRITE_ONCE(nafll->ready, false);
+		/* Pairs with smp_load_acquire() in gp102_nafll_ready(). */
+		smp_store_release(&nafll->ready, false);
 		nvkm_error(subdev,
 			   "PMU NAFLL set %u kHz failed (ret=%d cpuctl=0x%08x); falling back to GPCPLL\n",
 			   gpc2_khz, ret, cpuctl);

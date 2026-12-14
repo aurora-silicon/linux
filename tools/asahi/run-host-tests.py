@@ -220,7 +220,11 @@ ASAHI_TESTS = {
                                  'drop-snap-ndiv-min',
                                  'drop-snap-ndiv-max',
                                  'drop-lut-verify',
-                                 'drop-halt-fail-closed'), out()),
+                                 'drop-halt-fail-closed',
+                                 'drop-slave-clk-info-req',
+                                 'drop-ss-bounds-check',
+                                 'drop-dirty-nafll-check',
+                                 'strand-on-pmu-restore-fail'), out()),
     'nouveau-gp10x-nafll-vbios-tests.py': [(out(), PASS)]
         + mutations('--mutate', ('no-range-check',
                                  'reject-lower', 'relax-mixed', 'stale-fr', 'ignore-scale',
