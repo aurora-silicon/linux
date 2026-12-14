@@ -5671,10 +5671,25 @@ impl Firmware {
                          * only while the handoff page says it is powered (stock
                          * g16/boot.rs:530-547 `while_powered`, for `fault_scan`). */
                         let read_fault = || {
-                            (
-                                core::ptr::read_volatile(self.sgx_base.add(0xd8c0).cast::<u64>()),
-                                core::ptr::read_volatile(self.sgx_base.add(0xd8c8).cast::<u64>()),
-                            )
+                            let i0 = core::ptr::read_volatile(self.sgx_base.add(0xd8c0).cast::<u64>());
+                            let a0 = core::ptr::read_volatile(self.sgx_base.add(0xd8c8).cast::<u64>());
+                            if i0 != 0 || a0 != 0 || !self.spec.is_sksm_v26b123() {
+                                return (i0, a0);
+                            }
+                            let sel_ptr = self.sgx_base.add(0xd800).cast::<u64>();
+                            let saved = core::ptr::read_volatile(sel_ptr);
+                            let mut out = (i0, a0);
+                            for bank in 0u64..2 {
+                                core::ptr::write_volatile(sel_ptr, (saved & !1) | bank);
+                                let fi = core::ptr::read_volatile(self.sgx_base.add(0xd8c0).cast::<u64>());
+                                let fa = core::ptr::read_volatile(self.sgx_base.add(0xd8c8).cast::<u64>());
+                                if fi != 0 || fa != 0 {
+                                    out = (fi, fa);
+                                    break;
+                                }
+                            }
+                            core::ptr::write_volatile(sel_ptr, saved);
+                            out
                         };
                         let (finfo, faddr) = if self.sgx_base.is_null() || self.sgx_size <= 0xd8d0 {
                             (0, 0)
@@ -8610,14 +8625,18 @@ impl Firmware {
     /// `entry`, g17/initdata.rs:2122-2142): the walk ends at the first record without VALID (bit
     /// 0); bits 1 and 2 are GUILTY and CANCELLED, bits 4-10 the queue.
     fn log_g17p_recovery_table(&self, priv_cpu: *mut u8, gen: u64) {
-        const TABLE_OFF: usize = 0x340 + 0x40b8;
+        let table_off: usize = if self.spec.is_sksm_v26b123() {
+            t6040_v26b123::STATUS_B_OFF + 0x40b8
+        } else {
+            0x340 + 0x40b8
+        };
         const RECORDS: usize = 256;
         const SHOWN: usize = 16;
         if priv_cpu.is_null() || self.raw_dev.is_null() {
             return;
         }
         // SAFETY: `priv_cluster` covers the status block, the table included, while firmware runs.
-        let table = unsafe { priv_cpu.add(TABLE_OFF) };
+        let table = unsafe { priv_cpu.add(table_off) };
         shim::flush_inval_range(table, RECORDS * 8);
         // SAFETY: `raw_dev` is live for `Firmware` lifetime.
         let dev: &kernel::device::Device =

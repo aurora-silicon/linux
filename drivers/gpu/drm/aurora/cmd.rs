@@ -1176,12 +1176,9 @@ pub(crate) fn encode_sksm_freelist_g17p(
     if !is_render {
         put_u32(ctrl, 0x5c, 1);
     }
-    put_u32(ctrl, 0x60, if is_render { 3 } else { 1 });
+    put_u32(ctrl, 0x60, if is_render { 3 } else { 2 });
 
     state[..0x40].fill(0);
-    if !is_render {
-        put_u64(state, 0x00, 1);
-    }
 }
 
 /// Initialize M5 (G17S) compute or render FreeListControl (0x100 B).

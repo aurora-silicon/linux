@@ -2526,6 +2526,7 @@ pub(crate) struct SksmComputeGraph {
     stamp_base: u64,
     last_reset_gen: u64,
     needs_reconfig: bool,
+    needs_steady_cfg: bool,
     kick_ring: FwObj,
     kick_gva: u64,
     descriptors: FwObj,
@@ -3729,7 +3730,7 @@ impl SksmComputeGraph {
         if self.is_m5 {
             pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         } else {
-            pool.install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         }
         self.fw.sync_and_tlbi_fw();
         /* The record's work slot word goes with each owner change (`set_context`), whether or
@@ -3908,16 +3909,16 @@ impl SksmComputeGraph {
         } else {
             None
         };
-        let preempt = fw.alloc_fw_obj_with_lower_nosync(preempt_bytes as usize, preempt_gva)?;
-        let usage = fw.alloc_fw_obj_with_lower_nosync(usage_bytes as usize, usage_gva)?;
-        let operand = fw.alloc_fw_obj_with_lower_nosync(operand_bytes as usize, operand_gva)?;
+        let preempt = fw.alloc_fw_obj_with_lower_wc_nosync(preempt_bytes as usize, preempt_gva)?;
+        let usage = fw.alloc_fw_obj_with_lower_wc_nosync(usage_bytes as usize, usage_gva)?;
+        let operand = fw.alloc_fw_obj_with_lower_wc_nosync(operand_bytes as usize, operand_gva)?;
         let context_high = if is_m5 {
             None
         } else {
             Some(fw.alloc_fw_obj_nosync(0x20000, false)?)
         };
-        let fl_ctrl = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
-        let fl_state = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+        let fl_ctrl = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, true)?;
+        let fl_state = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, true)?;
         let retained_charge = charge_retained(
             ddev,
             &[
@@ -4003,6 +4004,7 @@ impl SksmComputeGraph {
             stamp_base: 0,
             last_reset_gen: 0,
             needs_reconfig: false,
+            needs_steady_cfg: false,
             kick_ring,
             kick_gva,
             descriptors,
@@ -7985,7 +7987,7 @@ impl Queue {
             return Ok(cmd.compute_plan.geometry.blocks);
         }
         let scratch = cmd.compute_ray.gen1;
-        if !scratch.enabled() || self.spec.is_classic() {
+        if self.spec.is_classic() || (!scratch.enabled() && !self.spec.is_sksm_v26b123()) {
             return Ok(0);
         }
         crate::rt::g17p_compute_blocks(self.num_cores, scratch.pages())
@@ -10524,8 +10526,10 @@ impl Queue {
                             );
                             let (wn_word, wn_idx) = (wn_held.word, wn_held.idx);
                             compute_wn[comp_ch].open = Some(wn_held);
-                            let emit_cfg = !is_m5 && (is_first || sc.needs_reconfig);
+                            let cfg_update = !is_m5 && (is_first || sc.needs_reconfig);
+                            let emit_cfg = cfg_update || (!is_m5 && sc.needs_steady_cfg);
                             sc.needs_reconfig = false;
+                            sc.needs_steady_cfg = cfg_update;
                             let (prev_ts, kick_ts) = self.fw.qid_next_ts(comp_qid);
                             comp_slot.set_kick(stamp_val, kick_ts);
                             comp_slot.set_ray(
@@ -10746,7 +10750,7 @@ impl Queue {
                                         sc.fl_slot,
                                         scheduler_va,
                                         qos_slot,
-                                        is_first || emit_cfg,
+                                        is_m5 || cfg_update,
                                         sc.owner_pid,
                                         0,
                                         u64::MAX,
@@ -10757,7 +10761,7 @@ impl Queue {
                                         } else {
                                             None
                                         },
-                                        is_first || emit_cfg,
+                                        is_m5 || cfg_update,
                                     );
                                 }
                                 if is_m5 {

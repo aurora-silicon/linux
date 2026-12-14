@@ -4516,6 +4516,10 @@ mod tests {
                 );
             }
             assert!(fresh.0 == used.0 && fresh.1 == used.1);
+            let unk_60 = u32::from_le_bytes(fresh.0[0x60..0x64].try_into().unwrap_or([0; 4]));
+            let state_0 = u64::from_le_bytes(fresh.1[0x00..0x08].try_into().unwrap_or([0; 8]));
+            assert_eq!(unk_60, if is_render { 3 } else { 2 });
+            assert_eq!(state_0, 0);
             let mut fresh_m5 = [0u8; 0x100];
             let mut used_m5 = [0xeeu8; 0x100];
             for c in [&mut fresh_m5, &mut used_m5] {
@@ -14748,6 +14752,7 @@ mod tests {
         assert_eq!(rd32(&pb, 0x60), cmd::SKSM_ITEM_RING_ENTRIES);
 
         /* Compute & Render layouts for 2-cluster T6040 (GTP enabled, zero VA overlap) */
+        assert_ne!((uat::PTE_GPU_FW_SHARED_RW | uat::PTE_NG) & uat::PTE_NG, 0);
         let clay = queue::SksmComputeLayout::new_for(false, true, 32);
         let (op_va, op_sz) = clay.range(queue::CompObj::Operand);
         let (cpool_va, _) = clay.range(queue::CompObj::Pool);

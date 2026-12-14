@@ -36,7 +36,7 @@ const PTE_AP_FW: u64 = 1 << 6;
 const PTE_AP_GPU: u64 = 2 << 6;
 
 const PTE_AF: u64 = 1 << 10;
-const PTE_NG: u64 = 1 << 11;
+pub(crate) const PTE_NG: u64 = 1 << 11;
 const PTE_PXN: u64 = 1 << 53;
 const PTE_UXN: u64 = 1 << 54;
 const PTE_GPU_ACCESS: u64 = 1 << 55;
