@@ -1224,6 +1224,17 @@ ASAHI_TESTS = {
                                    'skip-render-direct-nondefer-flush',
                                    'skip-host-only-doorbell-flush',
                                    'ignore-batch-flush-error'), []),
+    'g17-direct-render-batch-tests.py': [([], PASS)]
+        + mutations('--mutation', ('ignore-missed-event-break',
+                                   'skip-unused-rollback',
+                                   'merge-different-slots',
+                                   'skip-clear-missed-mirror',
+                                   'skip-note-missed-mirror',
+                                   'allow-sources-in-batch',
+                                   'skip-batch-doorbell-flush',
+                                   'skip-fast-observe-clear',
+                                   'early-return-discard-prepared',
+                                   'drop-published-wdog-on-err'), []),
     'g17-m5-rt-scheduler-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-wdog-slot-guard', 'drop-deadline-check', 'drop-in-task-guard'), []),
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]
