@@ -14,6 +14,7 @@ mod ratelimit;
 mod apfs_read;
 mod attach;
 mod bio;
+mod capture;
 mod catacomb;
 mod control;
 mod der;
@@ -25,6 +26,13 @@ mod hibe;
 mod hwrng;
 mod image;
 mod key;
+mod key_command;
+mod key_context;
+mod key_context_state;
+mod key_device;
+mod key_request;
+mod key_result;
+mod key_wait;
 mod keybag;
 mod keybag_identity;
 mod os_identity;
@@ -54,6 +62,7 @@ mod transfer;
 mod trusted;
 mod userbag;
 mod xarm;
+mod xars;
 mod xart_apfs;
 mod xart_guard;
 mod xart_store;
@@ -152,16 +161,16 @@ const LATE_ATTACH_DEFERS: u32 = 3;
 const BRINGUP_PAUSE_STEP_MS: u32 = 100;
 
 // How long the bring-up waits for the key store to be advertised, and a
-// trusted-key caller for the bring-up to end. Both waits end on the event
-// itself (the EP_SKS advertisement, `trusted_ready`), so a healthy boot never
-// waits this long; on expiry the key store counts as absent and callers get
-// an error. The bound covers a J700 that advertised the key store about 43 s
-// after boot (commit fdcf9537f07b), about twice that. Regular-root boots now
-// see it within 2 s of attach on every Mac; why the J700 was that slow, and
-// whether an early (initrd) load still is, is open:
-// https://github.com/aurora-silicon/linux/issues/2323. A trusted-key caller
-// waits inside key_construction_mutex: see issue 2313.
-const EXCHANGE_TIMEOUT_MS: time::Msecs = 90000;
+// caller outside key_construction_mutex (sysfs `complete_attach`,
+// `/dev/sep-key`) for the bring-up to end. Both waits end on the event itself
+// (the EP_SKS advertisement, `trusted_ready`), so a healthy boot never waits
+// this long; on expiry the key store counts as absent and callers get an
+// error. The bring-up wait counts quiet time since the last message from the
+// enclave and the caller wait starts when the caller asks, so neither counts
+// time before probe. Across 545 J700 boots, probe to key store open took
+// 1.448-1.466 s, root or initrd load alike; a key store seen "43 s after boot"
+// was a late module load: https://github.com/aurora-silicon/linux/issues/2323.
+const EXCHANGE_TIMEOUT_MS: time::Msecs = 15000;
 
 const PHASE_ATTACH: u32 = 0;
 const PHASE_EXCHANGE: u32 = 1;
@@ -184,6 +193,12 @@ static_assert!(SLEEP_DRAIN_MS as u64 > SBIO_TIMEOUT_MS as u64);
 // item to stop once its operation has ended. It is stopped in the same way,
 // so it gets the same bound as a capture draining before sleep.
 const WORKER_EXIT_WAIT_MS: time::Msecs = SLEEP_DRAIN_MS;
+
+// How long a /dev/sep-bio open or capture start waits for a touch-gated
+// /dev/sep-key call to give the sensor up: the call's capture ends the same
+// way as one ended for sleep, so it gets the same bound.
+const BIO_PREEMPT_WAIT_MS: u32 = SLEEP_DRAIN_MS;
+const BIO_PREEMPT_POLL_MS: u32 = 10;
 
 const SKS_ALLOC: usize = 0x8000;
 
@@ -287,6 +302,25 @@ fn boottime_ms() -> u64 {
     shim::boottime_ns() / 1_000_000
 }
 
+/// Locks `m` once it is free, waiting no later than `deadline_ms` (boot
+/// time); `None` if it is still held then. Polls every `poll_ms`, so it suits
+/// locks whose holders keep them briefly. A free lock is taken even when the
+/// deadline has already passed.
+fn lock_until<T>(m: &Mutex<T>, deadline_ms: u64, poll_ms: i64) -> Option<MutexGuard<'_, T>> {
+    loop {
+        if let Some(guard) = m.try_lock() {
+            return Some(guard);
+        }
+        if boottime_ms() >= deadline_ms {
+            return None;
+        }
+        kernel::time::delay::fsleep(kernel::time::Delta::from_millis(poll_ms));
+    }
+}
+
+/// How often a deadline-bound caller looks at a busy buffer-slot lock again.
+const OOL_LOCK_POLL_MS: i64 = 1;
+
 struct Hex<'a>(&'a [u8]);
 
 impl kernel::fmt::Display for Hex<'_> {
@@ -309,6 +343,40 @@ const SKS_LOCK_STATE_VARIANT: u32 = 1;
 #[derive(Clone, Copy)]
 enum LockState {
     Unlocked,
+}
+
+/// A Unix user's own biometric user: the designation of its key bag
+/// (`userbag::bag_designation`) and the uid whose catacomb file it uses.
+/// A Touch ID match for one of that bag's keys runs in this user's domain,
+/// as macOS matches against the logged-in user's catacomb: a match against
+/// another user's templates does not satisfy the key.
+///
+/// `gen` is the bag's lock generation when the subject was taken
+/// (`userbag::LoadedBags`): a lock or logout since then changes it, and a
+/// match for a subject whose bag has moved on is not reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BioSubject {
+    pub(crate) user: i32,
+    pub(crate) uid: u32,
+    pub(crate) gen: u64,
+}
+
+/// Routes Touch ID to a bag user while a touch-gated call or an enrolment
+/// runs, under `catacomb_writer`; the configured user again when it ends, on
+/// every path.
+pub(crate) struct SubjectScope<'a>(&'a SepData);
+
+impl<'a> SubjectScope<'a> {
+    pub(crate) fn new(sep: &'a SepData, subject: BioSubject) -> Self {
+        *sep.bio_subject.lock() = Some(subject);
+        SubjectScope(sep)
+    }
+}
+
+impl Drop for SubjectScope<'_> {
+    fn drop(&mut self) {
+        *self.0.bio_subject.lock() = None;
+    }
 }
 
 impl LockState {
@@ -492,6 +560,9 @@ enum RestoreOutcome {
     Failed,
     // 0x8002 cold-transition; tolerated only for the lockout record, never a catacomb
     EmptyTolerated,
+    // A bag user's catacomb answered 0x8002 and the enclave then listed none
+    // of its identities: its saved templates did not come back.
+    LoadedEmpty,
 }
 
 const PRIVATE_TYPE_CATACOMB_MASTER: u8 = 0xF2;
@@ -775,6 +846,10 @@ struct SepData {
     templates_restored: Atomic<bool>,
     // Provisional cold restore; COMPLETE_INIT must still prove the device view.
     cold_restore_candidate: Atomic<bool>,
+    /// Every attach step of the cold restore succeeded, whatever the
+    /// configured user's identity count: enough for a match in a bag user's
+    /// own domain, whose catacomb is loaded and checked on its own.
+    components_restored: Atomic<bool>,
     // The enclave answered the stored master Catacomb with a refusal this
     // boot: the stored enrolment cannot be restored.
     stored_set_refused: Atomic<bool>,
@@ -803,6 +878,11 @@ struct SepData {
     // password re-arm); `match_context_generation` numbers them for the log.
     #[pin]
     match_context: Mutex<Option<[u8; crate::scrd::SCRD_ACM_HANDLE_LEN]>>,
+    // The subject the open match operation was opened for (None for the
+    // configured user): a later touch of the prompt reuses it only for the
+    // same subject, at the same bag lock generation.
+    #[pin]
+    match_scope_subject: Mutex<Option<BioSubject>>,
     match_context_generation: Atomic<u32>,
 
     // Every live cold-match credential: the SCRD contexts that a flags-0
@@ -818,6 +898,17 @@ struct SepData {
     // logout (see `userbag::LoadedBags`).
     #[pin]
     user_bags: Mutex<userbag::LoadedBags>,
+
+    // Touch ID's failed attempts, lockout and after-boot wait of each account
+    // that matches in its own domain; `bio_lockout` and `bio_after_boot` are
+    // the configured user's.
+    #[pin]
+    account_gates: Mutex<userbag::AccountGates>,
+
+    // The biometric user a match addresses while a touch-gated call on a
+    // user-bag key waits (see `BioSubject`); none means the configured user.
+    #[pin]
+    bio_subject: Mutex<Option<BioSubject>>,
 
     // The sensor stayed powered and registered after the last verify, so the
     // next verify captures without a new bring-up, as macOS does. Cleared by
@@ -959,6 +1050,21 @@ struct SepData {
     /// finish in time: the enclave is left unused rather than hung.
     sep_unusable: Atomic<bool>,
 
+    // The xART control endpoint (see `xars`): lazily registered buffers,
+    // shutdown barrier state, single in-flight exchange and discovery facts.
+    #[pin]
+    ool_xars: Mutex<Option<OolPair>>,
+    #[pin]
+    xars_barrier_lock: Mutex<xars::BarrierState>,
+    xars_barrier_state: Atomic<u32>,
+    #[pin]
+    xars_rx: Mutex<xars::Exchange>,
+    #[pin]
+    xars_wq: CondVar,
+    xars_named: Atomic<bool>,
+    xars_layout: Atomic<u32>,
+    xars_shutdown_writes: Atomic<u32>,
+
     // What discovery said about the endpoints the driver checks and sends
     // nothing to (see `sse`, `hibe`, `skdl`, `srep`).
     sse_named: Atomic<bool>,
@@ -990,7 +1096,18 @@ struct SepData {
 
     // /dev/sep-key: P-256 keys created inside the SEP (see `key`).
     #[pin]
-    key_dev: Mutex<Option<shim::BioChardev>>,
+    key_dev: Mutex<Option<key_device::Registration>>,
+    key_calls: Atomic<u32>,
+    key_context_generation: Atomic<u64>,
+    #[pin]
+    key_contexts: Mutex<KVec<Arc<key_context::Context>>>,
+    key_context_queue: workqueue::OwnedQueue,
+    key_auth_queue: workqueue::OwnedQueue,
+    #[pin]
+    key_commands: Mutex<key_command::State>,
+    #[pin]
+    capture: Mutex<capture::State>,
+    key_sensor_waiting: Atomic<bool>,
 
     // /dev/sep-key: one identity-bag load, operation and unload at a time.
     // The device's ioctls run concurrently (a touch wait must not block
@@ -1007,6 +1124,9 @@ struct SepData {
     key_touch_active: Atomic<bool>,
     /// `SEP_KEY_CANCEL`: ends the touch-gated operation that is waiting.
     key_touch_cancel: Atomic<bool>,
+    /// `/dev/sep-bio` opens and capture starts waiting for a touch-gated call
+    /// to give the sensor up.
+    bio_wants_sensor: Atomic<u32>,
     /// An unconfirmed credential disposal disables private key operations.
     key_context_failed: Atomic<bool>,
     // The enclave status of the last /dev/sep-key signature (self-test).
@@ -1021,6 +1141,10 @@ struct SepData {
     // (SEP_BIO_REQUIRE_PASSWORD): every verify is refused without a capture
     // until a password authentication re-arms it. Never recorded.
     bio_after_boot: Atomic<bool>,
+
+    // SEP_BIO_REQUIRE_PASSWORD was called this boot: each account with its
+    // own fingerprints then also waits for its own password (`account_gates`).
+    bio_after_boot_asked: Atomic<bool>,
 
     // The refusal of a verify during a lockout has been logged.
     bio_lockout_logged: Atomic<bool>,
@@ -1220,6 +1344,12 @@ impl SepData {
         let ool_pnon = Self::alloc_ool(dev, pnon::EP_PNON, pnon::OOL_SIZE_PNON, (0, 0))?;
         // hibe: one enclave page each way; sized from its layout on discovery.
         let ool_hibe = Self::alloc_ool(dev, hibe::EP_HIBE, hibe::HIBE_OOL_INBOUND, (0, 0))?;
+        let ool_xars = Self::alloc_ool(
+            dev,
+            xars::EP_XARS,
+            xars::OOL_SIZE_XARS,
+            (xars::OOL_SIZE_XARS, xars::OOL_SIZE_XARS),
+        )?;
         let dma_ring = dma::Coherent::<u8>::zeroed_slice(dev, DMA_RING_SIZE, GFP_KERNEL)?;
 
         let keystore_only = attach::requested();
@@ -1350,12 +1480,16 @@ impl SepData {
                 factory_records <- new_mutex!(None),
                 templates_restored: Atomic::new(false),
                 cold_restore_candidate: Atomic::new(false),
+                components_restored: Atomic::new(false),
                 stored_set_refused: Atomic::new(false),
                 enrol_material <- new_mutex!(None),
                 match_context <- new_mutex!(None),
+                match_scope_subject <- new_mutex!(None),
                 match_context_generation: Atomic::new(0),
                 cold_match_contexts <- new_mutex!(KVec::new()),
                 user_bags <- new_mutex!(userbag::LoadedBags::new()),
+                account_gates <- new_mutex!(userbag::AccountGates::new()),
+                bio_subject <- new_mutex!(None),
                 sensor_kept: Atomic::new(false),
                 sensor_reset_in_capture: Atomic::new(false),
                 bg_ops_ready: Atomic::new(false),
@@ -1409,6 +1543,14 @@ impl SepData {
                 hibe_wq <- new_condvar!("SepData::hibe_wq"),
                 hibernating: Atomic::new(false),
                 sep_unusable: Atomic::new(false),
+                ool_xars <- new_mutex!(Some(ool_xars)),
+                xars_barrier_lock <- new_mutex!(xars::BarrierState::Idle),
+                xars_barrier_state: Atomic::new(xars::BarrierState::Idle as u32),
+                xars_rx <- new_mutex!(xars::Exchange::new()),
+                xars_wq <- new_condvar!("SepData::xars_wq"),
+                xars_named: Atomic::new(false),
+                xars_layout: Atomic::new(0),
+                xars_shutdown_writes: Atomic::new(0),
                 sse_named: Atomic::new(false),
                 sse_layout: Atomic::new(0),
                 hibe_named: Atomic::new(false),
@@ -1427,14 +1569,24 @@ impl SepData {
                 bio_dev <- new_mutex!(None),
                 rearm_dev <- new_mutex!(None),
                 key_dev <- new_mutex!(None),
+                key_calls: Atomic::new(0),
+                key_context_generation: Atomic::new(0),
+                key_contexts <- new_mutex!(KVec::new()),
+                key_context_queue: workqueue::OwnedQueue::new_ordered(c"sep_context")?,
+                key_auth_queue: workqueue::OwnedQueue::new_ordered(c"sep_auth")?,
+                key_commands <- new_mutex!(key_command::State::new()),
+                capture <- new_mutex!(capture::State::new()),
+                key_sensor_waiting: Atomic::new(false),
                 key_bag_lock <- new_mutex!(()),
                 key_touch <- new_mutex!(None),
                 key_touch_active: Atomic::new(false),
                 key_touch_cancel: Atomic::new(false),
+                bio_wants_sensor: Atomic::new(0),
                 key_context_failed: Atomic::new(false),
                 last_key_status: Atomic::new(0),
                 bio_lockout: Atomic::new(false),
                 bio_after_boot: Atomic::new(false),
+                bio_after_boot_asked: Atomic::new(false),
                 bio_lockout_logged: Atomic::new(false),
                 bio_nomatch_streak: Atomic::new(0),
                 enclave_failures_owed: Atomic::new(false),
@@ -2514,7 +2666,21 @@ impl SepData {
     }
 
     fn register_ool(&self, slot: &Mutex<Option<OolPair>>) -> Result<()> {
-        let guard = slot.lock();
+        self.register_ool_by(slot, None)
+    }
+
+    /// As [`Self::register_ool`]. With `deadline_ms` (boot time) each control
+    /// request is sent only while its whole reply timeout still ends by the
+    /// deadline, so the caller's budget bounds the registration.
+    fn register_ool_by(&self, slot: &Mutex<Option<OolPair>>, deadline_ms: Option<u64>) -> Result<()> {
+        // With a deadline, a competing holder of the slot may delay us only
+        // until the deadline. Every holder keeps it for a bounded copy or a
+        // field update, never across a mailbox exchange, so in practice this
+        // waits for at most one such holder.
+        let guard = match deadline_ms {
+            None => slot.lock(),
+            Some(d) => lock_until(slot, d, OOL_LOCK_POLL_MS).ok_or(ETIMEDOUT)?,
+        };
         if guard.as_ref().is_some_and(|b| b.registered) {
             return Ok(());
         }
@@ -2538,12 +2704,22 @@ impl SepData {
         // drop the buffer lock before blocking control requests; the drain path takes it
         drop(guard);
 
-        self.control_request_required(&proto::op_ool_inbound_size(endpoint, declared_in as u32))?;
-        self.control_request_required(&proto::op_ool_inbound_addr(endpoint, in_iova))?;
-        self.control_request_required(&proto::op_ool_outbound_size(endpoint, declared_out as u32))?;
-        self.control_request_required(&proto::op_ool_outbound_addr(endpoint, out_iova))?;
+        for op in [
+            proto::op_ool_inbound_size(endpoint, declared_in as u32),
+            proto::op_ool_inbound_addr(endpoint, in_iova),
+            proto::op_ool_outbound_size(endpoint, declared_out as u32),
+            proto::op_ool_outbound_addr(endpoint, out_iova),
+        ] {
+            if deadline_ms.is_some_and(|d| boottime_ms().saturating_add(u64::from(op.timeout_ms())) > d) {
+                return Err(ETIMEDOUT);
+            }
+            self.control_request_required(&op)?;
+        }
 
         {
+            // No deadline here: the enclave now holds the buffers, so they
+            // must be marked registered (teardown then never frees them) even
+            // if that costs one short holder's wait past the deadline.
             // deref first, or the guard's inherent as_mut wins over Option::as_mut
             let mut guard = slot.lock();
             let pair: &mut Option<OolPair> = &mut guard;
@@ -2695,6 +2871,13 @@ impl SepData {
                 done.reply.status,
                 done.reply.length
             );
+        }
+
+        if done.reply.status == xarm::STATUS_OK
+            && xarm::is_write(req.opcode)
+            && self.xars_is_closing()
+        {
+            self.xars_shutdown_writes.fetch_add(1, Relaxed);
         }
 
         if done.reply_bytes > 0 {
@@ -2907,7 +3090,7 @@ impl SepData {
         timeout_ms: time::Msecs,
     ) -> Option<(crate::scrd::ScrdReply, KVec<u8>)> {
         let _exchange = self.scrd_exchange_lock.lock();
-        if !self.ool_registered(&self.ool_scrd) {
+        if !self.scrd_ensure_ready_locked() {
             return None;
         }
         if self.scrd_zero_buffers().is_err() {
@@ -2969,17 +3152,19 @@ impl SepData {
         Some((reply, response))
     }
 
-    fn scrd_ready(&self) -> bool {
+    fn scrd_ensure_ready_locked(&self) -> bool {
         if self.ool_registered(&self.ool_scrd) {
             return true;
         }
         if !self.endpoint_present(proto::EP_SCRD) {
             return false;
         }
-        if self.register_ool(&self.ool_scrd).is_err() {
-            return false;
-        }
-        true
+        self.register_ool(&self.ool_scrd).is_ok()
+    }
+
+    fn scrd_ready(&self) -> bool {
+        let _exchange = self.scrd_exchange_lock.lock();
+        self.scrd_ensure_ready_locked()
     }
 
     fn scrd_command(&self, cmd: &crate::scrd::ScrdCommand) -> Option<(i32, KVec<u8>)> {
@@ -3475,6 +3660,8 @@ impl SepData {
         Self::queue_stac_online(this.clone());
         // The enclave's account of the LocalPolicy that admitted this boot.
         Self::queue_pnon_digest(this.clone());
+        // Record xars availability; OOL is registered lazily at shutdown.
+        this.xars_attach();
         Self::arm_settle(this);
     }
 
@@ -3548,9 +3735,12 @@ impl SepData {
                     ro_store.replay_delivered_reads(&prior_reads);
                 }
                 *store = ro;
+                // xars_attach() reads the store under its lock: release it first.
+                drop(store);
                 // diag/xart must not keep reading "enabled" (keystore_only=2
                 // without a guard opened the store writable at probe).
                 diag::xart_state(false, None);
+                self.xars_attach();
                 return Err(e);
             }
         };
@@ -3561,6 +3751,7 @@ impl SepData {
         *self.host_store.lock() = Some(host);
         *self.bio_index.lock() = index;
         diag::xart_state(writable, guard);
+        self.xars_attach();
         self.keystore_only.store(false, Relaxed);
         *cached = None;
         drop(cached);
@@ -3641,6 +3832,8 @@ impl SepData {
 
             xarm::EP_XARM => self.on_xarm(msg),
 
+            xars::EP_XARS => self.on_xars(msg),
+
             proto::EP_SBIO => self.on_sbio(msg),
 
             proto::EP_SKS => self.on_sks(msg),
@@ -3711,6 +3904,7 @@ impl SepData {
                     self.stac_discovered(&f);
                     self.hdcp_discovered(&f);
                     self.pnon_discovered(&f);
+                    self.xars_discovered(&f);
                     self.sse_discovered(&f);
                     self.hibe_discovered(&f);
                     self.skdl_discovered(&f);
@@ -3765,8 +3959,13 @@ impl SepData {
         self.sbio_wq.notify_all();
         self.sks_wq.notify_all();
         self.scrd_wq.notify_all();
+        self.xars_wq.notify_all();
         self.hdcp_wq.notify_all();
         pm::unregister();
+        self.cancel_key(ENODEV);
+        self.cancel_context_commands(ENODEV);
+        self.revoke_key_contexts(ENODEV);
+        self.key_auth_queue.drain();
         // Release any capture start still held for a resume that will not be
         // reported now.
         self.sleep_finished();
@@ -3780,6 +3979,12 @@ impl SepData {
         drop(dev);
         let dev = self.key_dev.lock().take();
         drop(dev);
+        // Files outlive the registration; their calls end before the
+        // hardware goes.
+        key_device::wait_for_calls(self);
+        // After the calls: a grant an AUTH still in flight set is disposed
+        // of with the rest.
+        self.remove_key_contexts();
 
         self.rng_shutdown.store(true, Relaxed);
         self.control_wq.notify_all();
@@ -3789,6 +3994,7 @@ impl SepData {
         self.stac_wq.notify_all();
         self.pnon_wq.notify_all();
         self.hibe_wq.notify_all();
+        self.xars_wq.notify_all();
         if let Some(mut handle) = self.rng.lock().take() {
             handle.unregister();
         }
@@ -3821,6 +4027,7 @@ impl SepData {
 
         for slot in [
             &self.ool_xarm,
+            &self.ool_xars,
             &self.ool_sbio,
             &self.ool_sks,
             &self.ool_scrd,

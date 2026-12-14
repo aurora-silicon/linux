@@ -1011,15 +1011,15 @@ static void t8152_pmu_reset(void *info)
 	__m1_pmu_reset(T8152_PMU_NR_COUNTERS);
 }
 
-static int m1_pmu_set_event_filter(struct hw_perf_event *event,
-				   struct perf_event_attr *attr)
+static int m1_pmu_filter_modes(struct hw_perf_event *event,
+			       const struct perf_event_attr *attr,
+			       bool (*in_hyp)(void))
 {
 	unsigned long config_base = 0;
 
-	if (!attr->exclude_guest && !is_kernel_in_hyp_mode()) {
-		pr_debug("ARM performance counters do not support mode exclusion\n");
+	if (!attr->exclude_guest && !in_hyp())
 		return -EOPNOTSUPP;
-	}
+
 	if (!attr->exclude_kernel)
 		config_base |= M1_PMU_CFG_COUNT_KERNEL;
 	if (!attr->exclude_user)
@@ -1032,6 +1032,17 @@ static int m1_pmu_set_event_filter(struct hw_perf_event *event,
 	event->config_base = config_base;
 
 	return 0;
+}
+
+static int m1_pmu_set_event_filter(struct hw_perf_event *event,
+				   struct perf_event_attr *attr)
+{
+	int ret = m1_pmu_filter_modes(event, attr, is_kernel_in_hyp_mode);
+
+	if (ret)
+		pr_debug("ARM performance counters do not support mode exclusion\n");
+
+	return ret;
 }
 
 static int m1_pmu_init(struct arm_pmu *cpu_pmu, u32 flags)
@@ -1150,6 +1161,16 @@ static int m3_pmu_t6030_init(struct arm_pmu *cpu_pmu)
 	return ret;
 }
 
+/* The M3 Max (T6031) has the M3 Pro's Everest and Sawtooth cores. */
+static int m3_pmu_t6031_init(struct arm_pmu *cpu_pmu)
+{
+	int ret = m3_pmu_init(cpu_pmu);
+
+	if (!ret)
+		cpu_pmu->name = "apple_t6031_pmu";
+	return ret;
+}
+
 static int m3_pmu_t8122_init(struct arm_pmu *cpu_pmu)
 {
 	int ret = m3_pmu_init(cpu_pmu);
@@ -1231,6 +1252,7 @@ static int m4_pmu_t8140_init(struct arm_pmu *cpu_pmu)
 
 static const struct of_device_id m1_pmu_of_device_ids[] = {
 	{ .compatible = "apple,t6030-pmu",	.data = m3_pmu_t6030_init, },
+	{ .compatible = "apple,t6031-pmu",	.data = m3_pmu_t6031_init, },
 	{ .compatible = "apple,t8122-pmu",	.data = m3_pmu_t8122_init, },
 	{ .compatible = "apple,t8132-pmu",	.data = m4_pmu_t8132_init, },
 	{ .compatible = "apple,t8140-pmu",	.data = m4_pmu_t8140_init, },

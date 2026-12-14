@@ -29,6 +29,15 @@ stores to. For every build with facts this check proves:
                shift) or a Finalize record (`fin + 0x..`) passes the field test;
                the render timestamp_op stores both Timestamp words and its
                `at + 0x..` writes pass the field test
+  G14X         for a G14X build (StartCompute and FinishCompute records
+               only): START_COMPUTE and FINISH_COMPUTE equal its opcodes,
+               START_COMPUTE_BYTES + COMPUTE_G14X.start_shift and
+               FINISH_COMPUTE_BYTES equal its advances, each shifted
+               StartCompute word (FIELDS but the pointee and parameters
+               pointers, which only the G14G layout writes) is a field at its
+               offset + start_shift, START_REGISTERS and START_EVENT_SLOT_G14X
+               are fields at their own offsets, and the FinishCompute literal
+               writes pass the field test
 
 Usage: tools/aurora-fwabi/gpu-g14-records-check.py [--facts JSON] [--source FILE] [--render FILE]
 """
@@ -62,6 +71,11 @@ FIELDS = [
     ('start_compute', 'START_FLAG', 8),
     ('start_compute', 'START_SEQUENCE', 8),
 ]
+# G14X: the layout whose start_shift moves FIELDS, the FIELDS it does not write (G14G parameter setup) and the
+# (record, constant, width) words it writes at their own offsets.
+G14X_LAYOUT = 'COMPUTE_G14X'
+G14X_SKIP = ('START_POINTEE', 'START_PARAMETERS')
+G14X_FIELDS = [('start_compute', 'START_REGISTERS', 8), ('start_compute', 'START_EVENT_SLOT_G14X', 4)]
 # encode_compute's record base variable -> record.
 LITERAL_BASES = {'at': 'timestamp', 'finish': 'finish_compute'}
 # render encoder -> (RENDER_G14G member, start record, finalize record, start helper, finalize size constant)
@@ -72,7 +86,7 @@ RENDER = [
 RENDER_LAYOUT = 'RENDER_G14G'
 # START_FLAG (`1 << 31`) is checked but is not an inventory row.
 BINDINGS = sorted({('g14_v27_2_abi.rs', s) for s, _ in OPCODES + SIZES} |
-                  {('g14_v27_2_abi.rs', f[1]) for f in FIELDS} |
+                  {('g14_v27_2_abi.rs', f[1]) for f in FIELDS + G14X_FIELDS} |
                   {('g14_v27_2_abi.rs', r[5]) for r in RENDER})
 
 
@@ -194,6 +208,40 @@ def check_render(abi, render, build, where, fields, errs):
                 errs.append(f'{enc} writes {r} +{off:#x} ({width} bytes), not a field the {where} driver stores')
 
 
+def start_shift(text):
+    """COMPUTE_G14X.start_shift, or None."""
+    body = re.search(r'const ' + G14X_LAYOUT + r': ComputeLayout = ComputeLayout \{(.*?)\n\};', text, re.S)
+    m = body and re.search(r'\bstart_shift: (0x[0-9a-fA-F_]+|\d+),', body.group(1))
+    return int(m.group(1).replace('_', ''), 0) if m else None
+
+
+def check_g14x(text, build, where, fields, lits, errs):
+    rec, c = build['records'], consts(text)
+    shift = start_shift(text)
+    if shift is None:
+        errs.append(f'{G14X_LAYOUT}.start_shift not found in {SOURCE.name}')
+        return
+    for sym, r in OPCODES[:1] + OPCODES[2:3]:
+        if c.get(sym) != num(rec[r]['opcode']):
+            errs.append(f'{sym} = {c.get(sym)}, but the {where} driver stores {num(rec[r]["opcode"]):#x} at +0 of {r}')
+    for sym, r, add in (('START_COMPUTE_BYTES', 'start_compute', shift), ('FINISH_COMPUTE_BYTES', 'finish_compute', 0)):
+        adv = int(rec[r]['advance'], 16)
+        if c.get(sym) is None or c[sym] + add != adv:
+            errs.append(f'{sym} + {add:#x} = {c.get(sym)}, but the {where} driver advances its stream {adv:#x} past {r}')
+        if max(o + z for o, z in fields[r]) != adv:
+            errs.append(f'facts {where}: {r} fields end at {max(o + z for o, z in fields[r]):#x}, not at the advance {adv:#x}')
+    words = [(r, sym, w, shift) for r, sym, w in FIELDS if sym not in G14X_SKIP] + [(r, sym, w, 0) for r, sym, w in G14X_FIELDS]
+    for r, sym, width, add in words:
+        v = c.get(sym)
+        if v is None:
+            errs.append(f'{sym}: not an integer constant in {SOURCE.name}')
+        elif not is_field(fields[r], v + add, width):
+            errs.append(f'{sym} + {add:#x} = {v + add:#x} ({width} bytes) is not a field the {where} driver stores in {r}')
+    for r, off, width in lits:
+        if r in fields and not is_field(fields[r], off, width):
+            errs.append(f'{ENCODER} writes {r} +{off:#x} ({width} bytes), not a field the {where} driver stores')
+
+
 def check(text, facts, render=None):
     errs = []
     c = consts(text)
@@ -207,6 +255,9 @@ def check(text, facts, render=None):
         where = f'{build["build"]} {build["gpu"]}'
         rec = build['records']
         fields = {k: [(int(o, 16), z) for o, z in v['fields']] for k, v in rec.items()}
+        if build['gpu'] == 'G14X':
+            check_g14x(text, build, where, fields, lits, errs)
+            continue
         def val(sym):
             if sym not in c:
                 errs.append(f'{sym}: not an integer constant in {SOURCE.name}')
@@ -255,6 +306,7 @@ def main():
     rw += len(render_timestamp(fn_body(render, RENDER_TIMESTAMP))[1])
     print(f'PASS: {len(OPCODES) + 1} opcode words, {len(SIZES)} record sizes, {len(FIELDS)} StartCompute words and '
           f'{len(lits)} Timestamp/FinishCompute literal writes match the builder records; '
+          f'G14X: {len(FIELDS) - len(G14X_SKIP)} shifted and {len(G14X_FIELDS)} own StartCompute words; '
           f'render: {2 * len(RENDER) + 2} opcode words, {2 * len(RENDER)} record sizes and {rw} literal writes match')
     return 0
 
