@@ -945,6 +945,13 @@ pub(crate) fn spare_buffer(published: u64, slot: usize) -> bool {
     published & (1 << slot) == 0
 }
 
+/// Whether slot `slot`'s last published command used its second buffer: the complement of
+/// [`spare_buffer`], used by retirement and registration queries to inspect the published
+/// tracking record and cursor while leaving the spare untouched.
+pub(crate) fn published_buffer(published: u64, slot: usize) -> bool {
+    published & (1 << slot) != 0
+}
+
 /// Outcome of attempting to enable optional runtime idle power-off after `keep-powered` and
 /// the boot job already succeeded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2164,11 +2171,16 @@ mod tests {
                 owner[c] = slot;
                 // Never the buffer the slot last published.
                 assert_ne!(c, last[slot]);
+                assert_ne!(spare_buffer(published, slot), published_buffer(published, slot));
+                if last[slot] != usize::MAX {
+                    assert_eq!(pool_command(slot, published_buffer(published, slot)), last[slot]);
+                }
                 // Every third slot's publication fails once: the retry takes the same spare.
                 if (slot + round) % 3 == 0 {
                     assert_eq!(pool_command(slot, spare_buffer(published, slot)), c);
                 }
                 published ^= 1 << slot;
+                assert_eq!(pool_command(slot, published_buffer(published, slot)), c);
                 last[slot] = c;
             }
         }
