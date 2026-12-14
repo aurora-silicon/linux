@@ -63,6 +63,7 @@ def mutations(flag, names, base, expect=KILL):
 ASAHI_TESTS = {
     'amdgpu-vcn-rlc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-vcn-header-bounds', 'drop-rlc-csb-enomem'), out()),
+    'nouveau-gp10x-counter-tests.py': [(out(), PASS)],
     'nouveau-gp10x-reclock-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-fbvddq-match-guard', 'drop-gddr5-type04-req', 'drop-fbpa-fuse-mask', 'drop-qdr-mr8-bits', 'drop-nonqdr-stepdown-r200'), out()),
     'amdgpu-vm-16k-tests.py': [(out(), PASS)]
@@ -130,6 +131,7 @@ ASAHI_TESTS = {
                                    'drop-nonposted-fault-migrate',
                                    'drop-vm-bind-page-check',
                                    'drop-push-iomem', 'drop-acquire-iomap-np'), out()),
+    'nouveau-gp10x-vfe-math-tests.py': [(out(), PASS)],
     'nouveau-gp10x-fan-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-hysteresis-deadband',
                                    'drop-sensor-err-failsafe',
@@ -160,10 +162,13 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('merge-peak', 'first-match', 'snap-outlier',
                                    'no-nesting', 'drop-open-interval',
                                    'no-restart', 'no-reset',
-                                   'underflow'), out()),
+                                   'underflow', 'early-fence', 'early-poll'), out()),
+    'nouveau-gp10x-pmu-load-tests.py': [(out(), PASS)],
     'nouveau-gp10x-idle-mclk-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-disp-active-guard',
                                    'drop-idle-hysteresis',
+                                   'reuse-idle-sample',
+                                   'park-without-sample',
                                    'drop-unpark-on-pin',
                                    'unpark-while-busy',
                                    'drop-force-boot-mclk-lock',
@@ -316,6 +321,30 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-pmc-enable',
                                    'drop-reset-pmc-check',
                                    'drop-enabled-check'), out()),
+    'nouveau-surprise-removal-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-disconnected-cb', 'probe-lost-clock',
+                                   'flush-lost-vmm',
+                                   'drop-timer-gone-check',
+                                   'drop-timer-all-ones',
+                                   'drop-sec2-gone-check',
+                                   'drop-ttm-fault-unplug-guard',
+                                   'drop-gem-close-unplug-guard',
+                                   'drop-gem-del-unplug-guard', 'skip-ttm-drain',
+                                   'touch-detached-mmu',
+                                   'double-dma-unmap',
+                                   'late-coherent-free',
+                                   'encrypted-streaming',
+                                   'oversized-streaming',
+                                   'keep-import-sg',
+                                   'vmap-after-unplug',
+                                   'always-read-boot0',
+                                   'drop-intr-all-ones-check',
+                                   'drop-vm-open-unplug-guard',
+                                   'drop-vm-close-unplug-guard',
+                                   'drop-vm-access-unplug-guard',
+                                   'drop-gem-mmap-unplug-guard',
+                                   'eager-mode-config-cleanup',
+                                   'drop-ioctl-unplug-guard'), out()),
     'xe-16k-nonposted-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('ring-ctl-page-size', 'guc-page-shift',
                                    'emit-pte-page-size', 'query-min-align-4k',

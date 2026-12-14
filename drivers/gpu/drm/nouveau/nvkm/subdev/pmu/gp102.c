@@ -415,6 +415,18 @@ gp102_pmu_parse_init_msg(struct gp102_pmu *gp102)
 	nvkm_done(gp102->ss_mem);
 }
 
+static bool
+gp102_pmu_device_lost(struct nvkm_device *device)
+{
+	if (nvkm_device_is_gone(device))
+		return true;
+	if (nvkm_rd32(device, 0x000000) != ~0U)
+		return false;
+
+	nvkm_device_mark_gone(device);
+	return true;
+}
+
 /* Only before RTOS initialization. A running RTOS must be detached. */
 static void
 gp102_pmu_restore_preos(struct gp102_pmu *gp102)
@@ -426,7 +438,7 @@ gp102_pmu_restore_preos(struct gp102_pmu *gp102)
 	gp102_nafll_fini(&gp102->nafll);
 	gp102->rtos_ready = false;
 
-	if (gp102->falcon_held && nvkm_rd32(device, 0x000000) != ~0U) {
+	if (gp102->falcon_held && !gp102_pmu_device_lost(device)) {
 		u32 sctl_pre = nvkm_falcon_rd32(falcon, 0x240);
 		u32 eng_pre = nvkm_falcon_rd32(falcon, 0x3c0);
 		u32 sctl_post, cpuctl_post, eng_post;
@@ -441,12 +453,13 @@ gp102_pmu_restore_preos(struct gp102_pmu *gp102)
 			  "PMU reset_eng diag: sctl %08x->%08x eng %08x->%08x cpuctl=%08x\n",
 			  sctl_pre, sctl_post, eng_pre, eng_post, cpuctl_post);
 	}
+
 	if (gp102->falcon_held) {
 		nvkm_falcon_put(falcon, subdev);
 		gp102->falcon_held = false;
 	}
 
-	if (nvkm_rd32(device, 0x000000) != 0xffffffffU)
+	if (!gp102_pmu_device_lost(device))
 		nvkm_devinit_preos(device->devinit);
 }
 
@@ -648,7 +661,7 @@ gp102_pmu_detach_rtos(struct gp102_pmu *gp102)
 			   ret, drpc.hdr.flcn_status, drpc.hdr.exec_time_pmu_ns);
 		return false;
 	}
-	if (nvkm_rd32(subdev->device, 0x000000) == ~0U)
+	if (gp102_pmu_device_lost(subdev->device))
 		return false;
 	plm = nvkm_falcon_rd32(falcon, 0x3c4);
 	if (plm == ~0U)
@@ -684,7 +697,8 @@ gp102_pmu_shutdown(struct gp102_pmu *gp102, int init_error)
 	struct nvkm_subdev *subdev = &pmu->subdev;
 	bool detached = false;
 
-	if (gp102->rtos_ready && gp102->falcon_held && init_error != -ENODEV)
+	if (gp102->rtos_ready && gp102->falcon_held && init_error != -ENODEV &&
+	    !nvkm_device_is_gone(subdev->device))
 		detached = gp102_pmu_detach_rtos(gp102);
 
 	gp102_nafll_fini(&gp102->nafll);
@@ -702,7 +716,7 @@ gp102_pmu_shutdown(struct gp102_pmu *gp102, int init_error)
 		nvkm_falcon_put(&pmu->falcon, subdev);
 		gp102->falcon_held = false;
 	}
-	if (init_error && detached && nvkm_rd32(subdev->device, 0x000000) != ~0U)
+	if (init_error && detached && !gp102_pmu_device_lost(subdev->device))
 		nvkm_devinit_preos(subdev->device->devinit);
 }
 
@@ -767,7 +781,7 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 	mutex_lock(&gp102->rpc_mutex);
 	nvkm_ram_fb_pause_lock(ram);
 
-	if (!gp102->rtos_ready || nvkm_rd32(device, 0x000000) == ~0U) {
+	if (!gp102->rtos_ready || gp102_pmu_device_lost(device)) {
 		ret = -ENODEV;
 		goto out;
 	}
@@ -827,6 +841,10 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 	nvkm_wobj(gp102->ss_mem, elem_off + hdr_bytes, rpc, rpc_size);
 	nvkm_done(gp102->ss_mem);
 	nvkm_bar_flush(device->bar);
+	if (nvkm_device_is_gone(device)) {
+		ret = -ENODEV;
+		goto out;
+	}
 
 	next_head = (head + 1) % NV_PMU_FBQ_CMD_NUM_ELEMENTS;
 	nvkm_falcon_wr32(falcon, cmdq_reg, next_head);
@@ -851,7 +869,7 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 			    (nvkm_falcon_rd32(falcon, 0x100) & 0x00000010))
 				break;
 		);
-		if (nvkm_rd32(device, 0x000000) == ~0U) {
+		if (gp102_pmu_device_lost(device)) {
 			ret = -ENODEV;
 			goto out;
 		}

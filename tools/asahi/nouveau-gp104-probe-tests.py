@@ -25,6 +25,7 @@ struct drm_device { struct { int num_crtc; } mode_config; };
 struct nouveau_drm {
     struct nvkm_device *nvkm;
     struct drm_device *dev;
+    struct { int bdev; } ttm;
     void *sched_wq;
     struct { struct { struct { int chipset, ram_size; } info; } device; } client;
 };
@@ -36,7 +37,9 @@ static enum { OK, PCI, WORKQUEUE, CLIENT, TTM, BIOS, CREATE, DISPLAY } fail;
 static bool clock_pending, fan_pending, pci_disabled;
 static void gp100_clk_quiesce(void *clk)
 {
-    assert(clk == &card && clock_pending && fan_pending);
+    assert(clk == &card && clock_pending);
+    if (card.nvkm->pmu && card.nvkm->pmu->fan)
+        assert(fan_pending);
     clock_pending = false;
 }
 static void stop(struct nvkm_pmu_fan *fan)
@@ -100,6 +103,7 @@ static void drained(void)
 #define nouveau_vga_fini(d) drained()
 #define nouveau_cli_fini(c) drained()
 #define destroy_workqueue(w) drained()
+#define ttm_device_disable_swapout(b) ((void)(b))
 """
 
 TEST = r"""
@@ -121,9 +125,13 @@ int main(void)
     }
     /* A partially constructed device may not have published its fan. */
     pmu.fan = NULL;
+    clock_pending = true;
     nouveau_drm_quiesce_pollers(&card);
+    assert(!clock_pending);
     device.pmu = NULL;
+    clock_pending = true;
     nouveau_drm_quiesce_pollers(&card);
+    assert(!clock_pending);
     return 0;
 }
 """
