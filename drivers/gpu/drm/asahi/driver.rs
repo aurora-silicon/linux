@@ -929,8 +929,6 @@ impl AsahiPlatformDriver {
     ) -> Result<AsahiPlatformDriverData<'bound>> {
         // SAFETY: The GPU performs DMA through a UAT whose output width is part of the SoC config.
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(cfg.uat_oas)?)? };
-        // Before anything writes the firmware's memory: a probe after an unbind boots it again.
-        crate::boot_memory::prepare(pdev.as_ref())?;
         let resources = regs::Resources::new(pdev)?;
         let drm = drm::UnregisteredDevice::<AsahiDrmDriver>::new(pdev, Ok(()))?;
         // SAFETY: Every adapter calls close_binding in unbind before devres;
@@ -947,6 +945,7 @@ impl AsahiPlatformDriver {
         let reg = match unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0) } {
             Ok(reg) => reg,
             Err(error) => {
+                dev_err!(pdev.as_ref(), "G17 DRM registration failed: {:?}\n", error);
                 gpu.shutdown();
                 return Err(error);
             }
@@ -961,6 +960,7 @@ impl AsahiPlatformDriver {
         ) {
             Ok(handle) => handle,
             Err(error) => {
+                dev_err!(pdev.as_ref(), "G17 stats registration failed: {:?}\n", error);
                 gpu.shutdown();
                 return Err(error);
             }

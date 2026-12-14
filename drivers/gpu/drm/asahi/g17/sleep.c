@@ -15,11 +15,14 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
 #include <linux/soc/apple/mailbox.h>
+#include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/sleep.h>
@@ -216,36 +219,46 @@ static struct device_node *asahi_g17_ps_node(struct device *dev)
 	return np;
 }
 
-static int asahi_g17_ps(struct device *dev, struct regmap **regmap, u32 *offset)
+static int asahi_g17_power_node(struct device *dev, struct device_node **np, u32 *offset)
 {
-	struct device_node *np;
 	int ret;
 
 	if (asahi_g17_m5_provider(dev)) {
-		struct device_node *request, *parent;
+		struct device_node *request;
 
-		ret = asahi_g17_m5_nodes(dev, &np, &request, offset);
-		if (ret)
-			return ret;
-		of_node_put(request);
-		parent = of_get_parent(np);
-		*regmap = parent ? syscon_node_to_regmap(parent) : ERR_PTR(-EINVAL);
-		ret = PTR_ERR_OR_ZERO(*regmap);
-		of_node_put(parent);
-		of_node_put(np);
+		ret = asahi_g17_m5_nodes(dev, np, &request, offset);
+		if (!ret)
+			of_node_put(request);
 		return ret;
 	}
-	np = asahi_g17_ps_node(dev);
-	if (!np)
+	*np = asahi_g17_ps_node(dev);
+	if (!*np)
 		return -EINVAL;
-	ret = of_property_read_u32(np, "reg", offset);
-	if (!ret) {
-		*regmap = np->parent ? syscon_node_to_regmap(np->parent) : ERR_PTR(-EINVAL);
-		ret = PTR_ERR_OR_ZERO(*regmap);
+	ret = of_property_read_u32(*np, "reg", offset);
+	if (ret) {
+		of_node_put(*np);
+		*np = NULL;
 	}
-	of_node_put(np);
-
 	return ret;
+}
+
+static int asahi_g17_ps_map(struct device *dev, struct device_node **np,
+			    struct regmap **regmap, u32 *offset)
+{
+	int ret;
+
+	ret = asahi_g17_power_node(dev, np, offset);
+	if (ret)
+		return ret;
+	*regmap = (*np)->parent ? syscon_node_to_regmap((*np)->parent) : ERR_PTR(-EINVAL);
+	return PTR_ERR_OR_ZERO(*regmap);
+}
+
+static int asahi_g17_ps(struct device *dev, struct regmap **regmap, u32 *offset)
+{
+	struct device_node *np __free(device_node) = NULL;
+
+	return asahi_g17_ps_map(dev, &np, regmap, offset);
 }
 
 /* Automatic power management off. Returns the word as it was in @saved. */
@@ -279,11 +292,13 @@ int asahi_g17_power_lower(struct device *dev)
 	if (ret)
 		return ret;
 
-	regmap_write(regmap, offset,
-		     (val & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS | PS_TARGET)) | PS_FLAGS);
+	ret = regmap_write(regmap, offset,
+			   (val & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS | PS_TARGET)) | PS_FLAGS);
+	if (ret)
+		return ret;
 
 	ret = regmap_read_poll_timeout(regmap, offset, cur,
-				       !FIELD_GET(PS_ACTUAL, cur) && !(cur & PS_BUSY),
+				       !(cur & (PS_ACTUAL | PS_TARGET | PS_BUSY | PS_AUTO_ENABLE)),
 				       PS_POLL_US, PS_TIMEOUT_US);
 	dev_dbg(dev, "GPU domain %#x, now %#x\n", val, cur);
 
@@ -294,11 +309,10 @@ int asahi_g17_power_lower(struct device *dev)
  * The automatic state to raise with: apple,sleep-ps-auto if the DT has it, else the saved one.
  *
  * The floor (bits 19:16) as well, from apple,sleep-ps-min if the DT has it. The sleep
- * controller's wake replay writes the GFX word whole, with a zero floor, and the raise keeps
- * whatever floor it finds. The boot's word has floor 4, and the domain idles at state 4
+ * controller's wake replay writes the GFX word whole, with a zero floor, so restore the
+ * saved floor. The boot's word has floor 4, and the domain idles at state 4
  * between jobs. With floor 0 it goes fully off between jobs after every wake instead, and a
- * long-lived client's compute kick then occasionally never starts. Without the property the
- * floor stays as found.
+ * long-lived client's compute kick then occasionally never starts.
  */
 static u32 asahi_g17_ps_on(struct device *dev, u32 val, u32 saved)
 {
@@ -307,27 +321,94 @@ static u32 asahi_g17_ps_on(struct device *dev, u32 val, u32 saved)
 	val &= ~(PS_AUTO_ENABLE | PS_AUTO | PS_BUSY | PS_FLAGS | PS_ACTUAL | PS_TARGET);
 	if (!of_property_read_u32(dev->of_node, "apple,sleep-ps-min", &ps_min))
 		val = (val & ~PS_MIN) | FIELD_PREP(PS_MIN, ps_min & 0xf);
+	else
+		val = (val & ~PS_MIN) | (saved & PS_MIN);
 
 	if (!of_property_read_u32(dev->of_node, "apple,sleep-ps-auto", &ps_auto))
 		return val | FIELD_PREP(PS_AUTO, ps_auto) | FIELD_PREP(PS_TARGET, PS_ACTIVE);
 	return val | (saved & PS_AUTO) | FIELD_PREP(PS_TARGET, PS_ACTIVE);
 }
 
-/* The domain's word, and whether the domain is on. */
-int asahi_g17_power_word(struct device *dev, u32 *val, bool *active)
+/* An auto-idled domain can answer SGX accesses without a forced raise. */
+static bool asahi_g17_power_live(u32 word)
 {
+	return FIELD_GET(PS_ACTUAL, word) == PS_ACTIVE ||
+	       ((word & PS_AUTO_ENABLE) && (word & PS_TARGET));
+}
+
+/*
+ * T8140 publishes the shared L2 separately, outside the GPU's memory-region
+ * list. Its entries can still name the previous driver's leaf tables after
+ * the firmware rebuilds its root. Save the reservation, never walk those
+ * stale pointers to clear individual leaves.
+ */
+int asahi_g17_boot_l2(struct device *dev, struct resource *res)
+{
+	struct device_node *np __free(device_node) = NULL;
+	struct reserved_mem *mem;
+
+	if (!of_device_is_compatible(dev->of_node, "apple,agx-t8140") ||
+	    of_property_match_string(dev->of_node, "memory-region-names", "l2-pagetables") >= 0)
+		return 0;
+
+	np = of_find_node_by_path("/reserved-memory/uat-l2-pagetables");
+	if (!np || !of_device_is_available(np) || of_property_read_bool(np, "reusable"))
+		return -ENODEV;
+	mem = of_reserved_mem_lookup(np);
+	if (!mem || !mem->base || !IS_ALIGNED(mem->base, SZ_16K) || mem->size != SZ_16K)
+		return -EINVAL;
+
+	*res = DEFINE_RES_MEM(mem->base, mem->size);
+	return 1;
+}
+
+/* Return one for a domain this probe raised, zero for a live handoff. */
+int asahi_g17_power_for_probe(struct device *dev)
+{
+	struct device_node *np __free(device_node) = NULL;
 	struct regmap *regmap;
-	u32 offset;
+	u32 offset, word, saved;
+	bool live;
 	int ret;
 
-	ret = asahi_g17_ps(dev, &regmap, &offset);
+	ret = asahi_g17_ps_map(dev, &np, &regmap, &offset);
 	if (ret)
 		return ret;
-	ret = regmap_read(regmap, offset, val);
+	ret = regmap_read(regmap, offset, &word);
 	if (ret)
 		return ret;
-	*active = FIELD_GET(PS_ACTUAL, *val) == PS_ACTIVE;
-	return 0;
+	dev_info(dev, "GPU domain at probe: %#x\n", word);
+	live = asahi_g17_power_live(word);
+	ret = apple_pmgr_ps_handoff(np, live ? word : 0, &saved);
+	if (ret)
+		return dev_err_probe(dev, ret, "GPU power handoff unavailable\n");
+	if (live)
+		return 0;
+	/* Only a deliberately lowered domain is ours to bring back. */
+	if (word & (PS_TARGET | PS_BUSY))
+		return -EIO;
+
+	ret = asahi_g17_power_raise(dev, saved);
+	if (!ret)
+		ret = regmap_read(regmap, offset, &word);
+	if (!ret) {
+		dev_info(dev, "GPU domain raised: %#x\n", word);
+		ret = asahi_g17_power_auto_on(dev, saved);
+	}
+	if (!ret)
+		ret = asahi_g17_pmp_request(dev, true);
+	if (!ret)
+		ret = regmap_read(regmap, offset, &word);
+	if (!ret && !asahi_g17_power_live(word))
+		ret = -EIO;
+	if (ret) {
+		/* Even a timed-out raise may have changed the target. */
+		asahi_g17_power_off_after_stop(dev);
+		apple_pmgr_ps_invalidate_handoff(np);
+		return dev_err_probe(dev, ret, "GPU domain restore failed\n");
+	}
+	dev_info(dev, "GPU domain restored: %#x (saved %#x)\n", word, saved);
+	return 1;
 }
 
 /*
@@ -335,7 +416,7 @@ int asahi_g17_power_word(struct device *dev, u32 *val, bool *active)
  * stopped processor resumes where it stopped: only a reset makes the next start
  * boot the firmware from its vector. A mailbox without a reset has none to give.
  */
-int asahi_g17_asc_reset(struct device *dev)
+static int asahi_g17_asc_reset(struct device *dev)
 {
 	struct reset_control *reset;
 	struct device_node *np;
@@ -359,6 +440,33 @@ int asahi_g17_asc_reset(struct device *dev)
 	return ret;
 }
 
+/* Both ASCs have stopped. Only reset or a confirmed power-off makes their RAM reusable. */
+bool asahi_g17_power_off_after_stop(struct device *dev)
+{
+	int reset, request, automatic, lower;
+	u32 saved;
+
+	reset = asahi_g17_asc_reset(dev);
+	request = asahi_g17_pmp_request(dev, false);
+	/* The PMP may still access GPU counters until withdrawal succeeds. */
+	automatic = request ? -ECANCELED : asahi_g17_power_auto_off(dev, &saved);
+	lower = automatic ? -ECANCELED : asahi_g17_power_lower(dev);
+	dev_info(dev, "GPU domain at stop: reset=%d PMP=%d auto=%d lower=%d\n",
+		 reset, request, automatic, lower);
+	if (lower) {
+		struct device_node *np;
+		u32 offset;
+
+		/* Never accept a partially stopped device as a live boot handoff. */
+		if (!asahi_g17_power_node(dev, &np, &offset)) {
+			apple_pmgr_ps_invalidate_handoff(np);
+			of_node_put(np);
+		}
+		dev_err(dev, "GPU power-off failed (%d), reload unsafe\n", lower);
+	}
+	return !reset || !lower;
+}
+
 static void asahi_g16_fabric_restore(struct device *dev);
 
 /* The target on, and wait for it. */
@@ -376,7 +484,9 @@ int asahi_g17_power_raise(struct device *dev, u32 saved)
 		return ret;
 	dev_dbg(dev, "GPU domain before raising it: %#x\n", val);
 
-	regmap_write(regmap, offset, asahi_g17_ps_on(dev, val, saved));
+	ret = regmap_write(regmap, offset, asahi_g17_ps_on(dev, val, saved));
+	if (ret)
+		return ret;
 
 	ret = regmap_read_poll_timeout(regmap, offset, cur,
 				       FIELD_GET(PS_ACTUAL, cur) == PS_ACTIVE,
