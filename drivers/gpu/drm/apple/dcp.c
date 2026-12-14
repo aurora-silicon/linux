@@ -11227,7 +11227,9 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 		dcp->hw.adopt_live_session = false;
 		if (of_property_present(dev->of_node, "apple,ext-idle-power")) {
 			ret = dcp_ext272_init_native(dcp);
-			if (ret)
+			if (ret == -EOPNOTSUPP)
+				dev_info(dev, "ext272: deep sleep unavailable, continuing without external S2R\n");
+			else if (ret)
 				return ret;
 		}
 	}

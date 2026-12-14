@@ -1297,6 +1297,7 @@ struct apple_sleep {
 };
 
 static struct apple_sleep *apple_sleep;
+static bool apple_sleep_unavailable;
 /* Publication/removal only; never acquired in the saved-context callback. */
 static DEFINE_MUTEX(apple_sleep_smc_lock);
 static bool apple_sleep_t6050_full(const struct apple_sleep *s);
@@ -3803,12 +3804,28 @@ static int sleep_ps_offset(struct apple_sleep *s, struct device_node *pd)
 	return off;
 }
 
+static bool apple_sleep_has_mailbox(void)
+{
+	struct device_node *chosen;
+	bool present;
+
+	chosen = of_find_node_by_path("/chosen");
+	if (!chosen)
+		return false;
+	present = of_property_present(chosen, "aurora,s2r-mailbox");
+	of_node_put(chosen);
+	return present;
+}
+
 int apple_sleep_domain_check(struct device_node *pd)
 {
 	int off;
 
-	if (!apple_sleep)
+	if (!apple_sleep) {
+		if (READ_ONCE(apple_sleep_unavailable) || !apple_sleep_has_mailbox())
+			return -EOPNOTSUPP;
 		return -ENODEV;
+	}
 	off = sleep_ps_offset(apple_sleep, pd);
 	return off < 0 ? off : 0;
 }
@@ -9368,6 +9385,7 @@ static int apple_sleep_map_mailbox(struct apple_sleep *s)
 	ret = of_property_read_u64(chosen, "aurora,s2r-mailbox", &pa);
 	of_node_put(chosen);
 	if (ret) {
+		WRITE_ONCE(apple_sleep_unavailable, true);
 		dev_info(s->dev, "no aurora,s2r-mailbox from the boot object: no deep sleep\n");
 		return -ENODEV;
 	}
@@ -9378,14 +9396,18 @@ static int apple_sleep_map_mailbox(struct apple_sleep *s)
 	s->mbox_pa = pa;
 
 	/* aura wrote it with the MMU off, so nothing of it can be in a cache. */
-	if (s->mbox->magic != AURA_S2R_MAGIC)
+	if (s->mbox->magic != AURA_S2R_MAGIC) {
+		WRITE_ONCE(apple_sleep_unavailable, true);
 		return dev_err_probe(s->dev, -EINVAL, "bad mailbox magic %llx\n",
 				     s->mbox->magic);
+	}
 	/* Probe can run on any CPU. Logical CPU 0 is always the boot CPU. */
-	if (s->mbox->boot_mpidr != cpu_logical_map(0))
+	if (s->mbox->boot_mpidr != cpu_logical_map(0)) {
+		WRITE_ONCE(apple_sleep_unavailable, true);
 		return dev_err_probe(s->dev, -EINVAL,
 				     "mailbox is for CPU %llx, not this boot CPU\n",
 				     s->mbox->boot_mpidr);
+	}
 
 	return 0;
 }

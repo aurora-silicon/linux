@@ -177,7 +177,9 @@ static int dcp_ext272_map(struct apple_dcp *dcp, struct dcp_ext272 *x)
 		from = x->np[i];
 		if (!x->np[i] || of_property_read_u32(x->np[i], "reg", &off))
 			return -ENODEV;
-		/* -ENODEV: the sleep driver has not probed yet. */
+		if (!IS_ENABLED(CONFIG_APPLE_SLEEP))
+			return -EOPNOTSUPP;
+		/* -ENODEV: the sleep driver has not probed yet; -EOPNOTSUPP: no deep sleep. */
 		ret = apple_sleep_domain_check(x->np[i]);
 		if (ret)
 			return ret == -ENODEV ? -EPROBE_DEFER : ret;
@@ -360,24 +362,68 @@ static int dcp_ext272_power_down(struct apple_dcp *dcp)
 			x->min[i] = readl(x->ps[i]) & DCP_PS_MIN;
 		x->min_saved = true;
 	}
-	x->powered_off = true;
-	for (i = 0; !ret && i < EXT272_NPS; i++) {
+	{
 		unsigned int cpu_idx = x->fe_first ? 1 : EXT272_CPU;
+		unsigned int lowered = 0, j;
+		bool ret_gated = false;
+		u32 now = 0;
 
-		val = readl(x->ps[i]);
-		if (val & (DCP_PS_AUTO_ENABLE | DCP_PS_MIN))
-			writel(val & ~(DCP_PS_AUTO_ENABLE | DCP_PS_FLAGS | DCP_PS_MIN), x->ps[i]);
-		if (i == cpu_idx) {
-			writel(DCP_RET_FF_GATED, x->gates + x->ret_ff);
-			if (x->has_ret_mem)
-				writel(DCP_RET_MEM_GATED, x->gates + x->ret_mem);
+		for (i = 0; !ret && i < EXT272_NPS; i++) {
+			val = readl(x->ps[i]);
+			if (val & (DCP_PS_AUTO_ENABLE | DCP_PS_MIN))
+				writel(val & ~(DCP_PS_AUTO_ENABLE | DCP_PS_FLAGS | DCP_PS_MIN),
+				       x->ps[i]);
+			if (i == cpu_idx) {
+				writel(DCP_RET_FF_GATED, x->gates + x->ret_ff);
+				if (x->has_ret_mem)
+					writel(DCP_RET_MEM_GATED, x->gates + x->ret_mem);
+				ret_gated = true;
+			}
+			ret = apple_sleep_domain_set(x->np[i], false);
+			if (!ret)
+				lowered = i + 1;
 		}
-		ret = apple_sleep_domain_set(x->np[i], false);
-	}
-	x->off_at = ktime_get_boottime();
-	if (ret)
+		x->off_at = ktime_get_boottime();
+		if (!ret) {
+			x->powered_off = true;
+			return dcp_ext272_step(x, "power-off", 0);
+		}
 		dev_err(dcp->dev, "ext272: %pOFn not off: %d\n", x->np[i - 1], ret);
-	return dcp_ext272_step(x, "power-off", ret);
+		if (ret_gated && lowered <= cpu_idx) {
+			val = readl(x->ps[cpu_idx]) & ~(DCP_PS_AUTO_ENABLE | DCP_PS_STATE);
+			writel(val | DCP_PS_ACTIVE, x->ps[cpu_idx]);
+			if (!readl_poll_timeout(x->ps[cpu_idx], now,
+						FIELD_GET(DCP_PS_ACTUAL, now) == DCP_PS_ACTIVE,
+						10, EXT272_POWER_US)) {
+				writel(DCP_RET_FF_ON, x->gates + x->ret_ff);
+				if (x->has_ret_mem)
+					writel(DCP_RET_MEM_ON, x->gates + x->ret_mem);
+			}
+			apple_sleep_domain_set(x->np[cpu_idx], true);
+		}
+		for (j = lowered; j-- > 0;) {
+			if (j == cpu_idx) {
+				val = readl(x->ps[cpu_idx]) & ~(DCP_PS_AUTO_ENABLE | DCP_PS_STATE);
+				writel(val | DCP_PS_ACTIVE, x->ps[cpu_idx]);
+				if (!readl_poll_timeout(x->ps[cpu_idx], now,
+							FIELD_GET(DCP_PS_ACTUAL, now) ==
+							DCP_PS_ACTIVE,
+							10, EXT272_POWER_US)) {
+					writel(DCP_RET_FF_ON, x->gates + x->ret_ff);
+					if (x->has_ret_mem)
+						writel(DCP_RET_MEM_ON, x->gates + x->ret_mem);
+				}
+			}
+			apple_sleep_domain_set(x->np[j], true);
+		}
+		if (x->min_saved) {
+			for (j = 0; j < EXT272_NPS; j++)
+				writel((readl(x->ps[j]) & ~(DCP_PS_MIN | DCP_PS_FLAGS)) |
+				       x->min[j], x->ps[j]);
+			x->min_saved = false;
+		}
+		return dcp_ext272_step(x, "power-off", ret);
+	}
 }
 
 /* SYS, then FE, then the CPU (auto-enable once it reads on), its retention word, the floors */

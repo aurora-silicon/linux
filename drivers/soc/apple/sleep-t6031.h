@@ -338,6 +338,7 @@ static struct t6031_sleep {
 	bool mem_saved;
 
 	bool disp_ext_staged;
+	u32 perf_ring_20000_saved;
 	u64 ptd_disp_cleared;
 	u32 perf_soc_saved;
 	u32 perf_dcs_saved;
@@ -1432,9 +1433,12 @@ static void t6031_quiesce_pcie_ports(struct apple_sleep *s)
 	if (!sleep_ps_on(s, T6031_PS_APCIE_PHY_SW))
 		return;
 	/* Take manual ownership of GP domains before quiescing ports and PHYs. */
-	t6031_ps_set_on(s, T6031_PS_APCIE_GP, 0x0000000f, 0);
-	t6031_ps_set_on(s, T6031_PS_APCIE_SYS_GP, 0x0f0000ff, 0);
-	t6031_ps_set_on(s, T6031_PS_APCIE_PHY_SW, 0x0f00000f, 0);
+	if (!t6031_ps_set_on(s, T6031_PS_APCIE_GP, 0x0000000f, 0) ||
+	    !t6031_ps_set_on(s, T6031_PS_APCIE_SYS_GP, 0x0f0000ff, 0) ||
+	    !t6031_ps_set_on(s, T6031_PS_APCIE_PHY_SW, 0x0f00000f, 0)) {
+		dev_warn(s->dev, "T6031 sleep: GP PCIe power-on for quiesce timed out\n");
+		return;
+	}
 	t6031_quiesce_run(t6031_quiesce_sd_pre, ARRAY_SIZE(t6031_quiesce_sd_pre));
 	t6031_perst_assert(s, 1, 2559);
 	t6031_quiesce_post_port(t6031_quiesce_sd_post, ARRAY_SIZE(t6031_quiesce_sd_post));
@@ -1488,8 +1492,9 @@ static void t6031_gp_clk_off(struct apple_sleep *s)
 		       t6031.ge_axi + T6031_GP_AXI_CTRL);
 	writel(readl(clk + T6031_GP_CLK_CTRL) & ~T6031_GP_CLK_RUN, clk + T6031_GP_CLK_CTRL);
 	writel(readl(clk + T6031_GP_CLK_CTRL) | T6031_GP_CLK_OFF, clk + T6031_GP_CLK_CTRL);
-	readl_poll_timeout_atomic(clk + T6031_GP_CLK_CTRL, v, v & T6031_GP_CLK_BUSY,
-				  1, T6031_GP_POLL_US);
+	if (readl_poll_timeout_atomic(clk + T6031_GP_CLK_CTRL, v, v & T6031_GP_CLK_BUSY,
+				      1, T6031_GP_POLL_US))
+		t6031.gp_park_ret = -ETIMEDOUT;
 	writel(readl(clk + T6031_GP_CLK_CTRL) & ~T6031_GP_CLK_ENABLE, clk + T6031_GP_CLK_CTRL);
 	if (readl_poll_timeout_atomic(clk + T6031_GP_CLK_CTRL, v, !(v & T6031_GP_CLK_BUSY),
 				      1, T6031_GP_POLL_US))
@@ -1507,7 +1512,7 @@ static bool t6031_gp_poll(struct apple_sleep *s, void __iomem *r, u32 bit, const
 	return false;
 }
 
-static void t6031_gp_clocks_wake(struct apple_sleep *s)
+static bool t6031_gp_clocks_wake(struct apple_sleep *s)
 {
 	void __iomem *k = t6031.gp_clk;
 	u32 v;
@@ -1519,16 +1524,21 @@ static void t6031_gp_clocks_wake(struct apple_sleep *s)
 	writel(readl(k + T6031_GP_CLK_CTRL) & ~(T6031_GP_CLK_OFF2 | T6031_GP_CLK_OFF),
 	       k + T6031_GP_CLK_CTRL);
 	if (readl_poll_timeout_atomic(k + T6031_GP_CLK_CTRL, v, !(v & T6031_GP_CLK_BUSY),
-				      1, T6031_GP_POLL_US))
+				      1, T6031_GP_POLL_US)) {
 		dev_warn(s->dev, "T6031 wake: GP clkgen busy after ungate: %#x\n", v);
+		return false;
+	}
 	writel(readl(k + T6031_GP_CLK_CTRL) | T6031_GP_CLK_ENABLE, k + T6031_GP_CLK_CTRL);
 	if (readl_poll_timeout_atomic(k + T6031_GP_CLK_CTRL, v, !(v & T6031_GP_CLK_BUSY),
-				      1, T6031_GP_POLL_US))
+				      1, T6031_GP_POLL_US)) {
 		dev_warn(s->dev, "T6031 wake: GP clkgen busy after enable: %#x\n", v);
+		return false;
+	}
 	writel(readl(k + T6031_GP_CLK_CTRL) | T6031_GP_CLK_RUN, k + T6031_GP_CLK_CTRL);
+	return true;
 }
 
-static void t6031_gp_common_wake(struct apple_sleep *s)
+static bool t6031_gp_common_wake(struct apple_sleep *s)
 {
 	void __iomem *ctrl = t6031.gp_phy + T6031_GP_PHY_CTRL;
 	void __iomem *run = t6031.gp_phy + T6031_GP_PHY_RUN;
@@ -1537,13 +1547,13 @@ static void t6031_gp_common_wake(struct apple_sleep *s)
 
 	writel(0, rc + APCIE_RC_ZERO);
 	if (!t6031_gp_poll(s, common, BIT(31), "reference clock"))
-		return;
+		return false;
 	writel(readl(ctrl) | T6031_GP_PHY_REQ0, ctrl);
 	if (!t6031_gp_poll(s, ctrl, T6031_GP_PHY_ACK0, "CLK0"))
-		return;
+		return false;
 	writel(readl(ctrl) | T6031_GP_PHY_REQ1, ctrl);
 	if (!t6031_gp_poll(s, ctrl, T6031_GP_PHY_ACK1, "CLK1"))
-		return;
+		return false;
 	writel(readl(ctrl) & ~T6031_GP_PHY_RESET, ctrl);
 
 	writel(readl(run) | T6031_GP_PHY_RUN_EN, run);
@@ -1551,13 +1561,13 @@ static void t6031_gp_common_wake(struct apple_sleep *s)
 	sleep_tunable_apply_changed(t6031.gp_ip, t6031.gp_ip_lanes_t);
 	writel(readl(run) | T6031_GP_PHY_RUN_EN2, run);
 	if (!t6031_gp_poll(s, t6031.gp_phy + T6031_GP_PHY_READY, BIT(0), "PHY ready"))
-		return;
+		return false;
 	writel(readl(common) | BIT(0), common);
 	writel(readl(ctrl) | T6031_GP_PHY_UP, ctrl);
 
 	writel(0x140, rc + APCIE_RC_READY_CFG);
 	writel(BIT(0), rc + APCIE_RC_READY_START);
-	t6031_gp_poll(s, rc + APCIE_RC_READY_STAT, BIT(0), "root complex");
+	return t6031_gp_poll(s, rc + APCIE_RC_READY_STAT, BIT(0), "root complex");
 }
 
 static void t6031_apcie_wake(struct apple_sleep *s)
@@ -1582,12 +1592,14 @@ static void t6031_apcie_wake(struct apple_sleep *s)
 	void __iomem *pinctrl = t6031.qblk[T6031_QBLK_PINCTRL];
 	bool gpio_on = sleep_ps_on(s, T6031_PS_GPIO);
 	unsigned int i;
-	bool phy_ok;
+	bool ps_ok = true, phy_ok, common_ok = false;
 
-	for (i = 0; i < ARRAY_SIZE(t6031_pcie_on_ps); i++)
-		t6031_ps_set_on(s, t6031_pcie_on_ps[i].word,
-				t6031_pcie_on_ps[i].active,
-				t6031_pcie_on_ps[i].auto_val);
+	for (i = 0; i < ARRAY_SIZE(t6031_pcie_on_ps); i++) {
+		if (!t6031_ps_set_on(s, t6031_pcie_on_ps[i].word,
+				     t6031_pcie_on_ps[i].active,
+				     t6031_pcie_on_ps[i].auto_val))
+			ps_ok = false;
+	}
 
 	if (t6031.ge_axi && sleep_ps_on(s, T6031_PS_APCIE_SYS_GE)) {
 		for (i = 0; i < ARRAY_SIZE(ge_axi_wake); i++)
@@ -1615,12 +1627,15 @@ static void t6031_apcie_wake(struct apple_sleep *s)
 	}
 	t6030_delay_us(1600);
 
-	if (s->gp_pcie_undescribed || !t6031.gp_phy)
+	if (s->gp_pcie_undescribed || !t6031.gp_phy || !ps_ok)
 		return;
-	t6031_gp_clocks_wake(s);
+	if (!t6031_gp_clocks_wake(s))
+		return;
 	phy_ok = t6031_ps_set_on(s, T6031_PS_APCIE_PHY_SW, 0x0f00000f, 0);
 	if (phy_ok)
-		t6031_gp_common_wake(s);
+		common_ok = t6031_gp_common_wake(s);
+	if (!common_ok)
+		return;
 	/*
 	 * Re-enable AUTO_ENABLE on APCIE_GP once PHY & RC are ready. Keep
 	 * APCIE_SYS_GP (apple,no-auto-pm) and APCIE_PHY_SW in manual ON state
@@ -1826,11 +1841,14 @@ static int t6031_sleep_map_regs(struct apple_sleep *s)
 	t6031.qblk[T6031_QBLK_PCIE_DART1] = t6030_map_phandle(s, "apple,pcie-darts", 1);
 
 	{
-		u64 hid4 = t6030_dc_unblock();
+		u64 hid4;
 
+		preempt_disable();
+		hid4 = t6030_dc_unblock();
 		t6030_clean_range((unsigned long)t8142_el1_wfi_stub,
 				  (unsigned long)t8142_el1_wfi_stub_end);
 		t6030_dc_reblock(hid4);
+		preempt_enable();
 	}
 
 	ret = apple_sleep_read_wake_sources(s);
@@ -1999,6 +2017,7 @@ static void t6031_sleep_prepare_regs(struct apple_sleep *s)
 	t6031_media_down(s);
 	writel(0x20, s->cluster + 0x10);
 	readl_poll_timeout_atomic(s->cluster + 0x10, v, !(v & BIT(4)), 1, 5000);
+	t6031.perf_ring_20000_saved = readl(t6031.perf_ring + 0x20000);
 	writel(0x00, t6031.perf_ring + 0x20000);
 	readl_poll_timeout_atomic(t6031.perf_ring + 0x20250, v, !(v & BIT(1)), 1, 2000);
 	writel(0x00, s->cluster + 0x14);
@@ -2112,7 +2131,7 @@ static void t6031_sleep_undo_regs(struct apple_sleep *s)
 			readl_poll_timeout_atomic(s->cluster + 0x14, v, !(v & BIT(4)), 1, 5000);
 			writel(0x2f, s->cluster + 0x14);
 		}
-		writel(1, t6031.perf_ring + 0x20000);
+		writel(t6031.perf_ring_20000_saved, t6031.perf_ring + 0x20000);
 		t6031_disp_children_up(s);
 		t6031_media_up(s);
 		if (t6031.ptd_disp_cleared && t6031.ptd_read && t6031.ptd_update) {
@@ -2562,7 +2581,10 @@ static void t6031_pmgr_state_save(struct apple_sleep *s)
 		const struct t6031_perf_ring *pr = &t6031_perf_rings[k];
 		void __iomem *b = pr->gpu ? gpu : t6031.perf_ring;
 
-		t6031.perf_rings_saved[k] = b ? readl(b + pr->off) : 0;
+		if (!pr->gpu && pr->off == 0x20000 && t6031.disp_ext_staged)
+			t6031.perf_rings_saved[k] = t6031.perf_ring_20000_saved;
+		else
+			t6031.perf_rings_saved[k] = b ? readl(b + pr->off) : 0;
 	}
 	t6031.pmgr_state_saved = true;
 }
@@ -2626,7 +2648,7 @@ static void t6031_restore_rings_saved(struct apple_sleep *s)
 		t6031_perf_rings_set(s, true);
 		return;
 	}
-	for (i = 0; i < ARRAY_SIZE(t6031_perf_rings); i++) {
+	for (i = ARRAY_SIZE(t6031_perf_rings); i-- > 0;) {
 		const struct t6031_perf_ring *pr = &t6031_perf_rings[i];
 		void __iomem *b = pr->gpu ? gpu : t6031.perf_ring;
 
@@ -2683,9 +2705,13 @@ static void t6031_sleep_commit_regs(struct apple_sleep *s)
 
 	/* GP PHY park, PHY_SW, clocks, and 8 PCIe/ANS domains. */
 	t6031_gp_phy_park(s);
+	if (t6031.gp_park_ret && t6031.gp_park_ret != -ENODEV)
+		t6031_sleep_failed("GP PCIe PHY park");
 	if (!t6031_ps_set_off(s, T6031_PS_APCIE_PHY_SW, 0x0400004f, 0x04000340))
 		t6031_sleep_failed("APCIE_PHY_SW power word");
 	t6031_gp_clk_off(s);
+	if (t6031.gp_park_ret && t6031.gp_park_ret != -ENODEV)
+		t6031_sleep_failed("GP PCIe clock gate");
 	for (i = 0; i < ARRAY_SIZE(t6031_pcie_off_ps); i++) {
 		if (!t6031_ps_set_off(s, t6031_pcie_off_ps[i].word,
 				      t6031_pcie_off_ps[i].active,
