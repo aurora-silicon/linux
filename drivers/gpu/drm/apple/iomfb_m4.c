@@ -407,6 +407,7 @@ struct dcp_m4_runtime;
 static void dcp_m4_ext_async_work(struct work_struct *work);
 static int dcp_m4_set_power_state(struct iomfb_m4 *dcp, bool on);
 static void iomfb_m4_backlight_kick(struct apple_dcp *owner);
+static void iomfb_m4_backlight_kick_defer(struct apple_dcp *owner);
 static int iomfb_m4_power_gate(struct iomfb_m4 *dcp);
 static int iomfb_m4_power_ungate(struct iomfb_m4 *dcp);
 static void iomfb_m4_gate_work(struct work_struct *work);
@@ -1647,7 +1648,7 @@ static int dcp_m4_runtime_backlight_enable(void *cookie, bool enabled)
 		int ret = dcp_backlight_try_resend(dcp->owner);
 
 		if (ret > 0) {
-			iomfb_m4_backlight_kick(dcp->owner);
+			iomfb_m4_backlight_kick_defer(dcp->owner);
 		} else if (ret == -EBUSY) {
 			WRITE_ONCE(dcp->bl_enable_resend, true);
 			/*
@@ -1657,7 +1658,7 @@ static int dcp_m4_runtime_backlight_enable(void *cookie, bool enabled)
 			smp_mb();
 			if (dcp_backlight_try_resend(dcp->owner) > 0) {
 				WRITE_ONCE(dcp->bl_enable_resend, false);
-				iomfb_m4_backlight_kick(dcp->owner);
+				iomfb_m4_backlight_kick_defer(dcp->owner);
 			}
 		}
 	}
@@ -4064,7 +4065,7 @@ static int iomfb_m4_swap(struct iomfb_m4 *dcp, const struct dcp_m4_frame *frame)
 	if (xchg(&dcp->bl_enable_resend, false) && !ret &&
 	    dcp_has_panel(dcp->owner) &&
 	    dcp_backlight_try_resend(dcp->owner) > 0)
-		iomfb_m4_backlight_kick(dcp->owner);
+		iomfb_m4_backlight_kick_defer(dcp->owner);
 	if (!ret && edr.active) {
 		if (edr.clear_restart)
 			dcp->owner->edr_restart = false;
@@ -7635,6 +7636,21 @@ static void iomfb_m4_backlight_kick(struct apple_dcp *owner)
 	if (dcp && dcp->runtime && !READ_ONCE(owner->quiescing))
 		queue_delayed_work(dcp->runtime->wq, &dcp->backlight_work,
 				   msecs_to_jiffies(DCP_M4_BL_FLIP_WAIT_MS));
+}
+
+/*
+ * Reset the delayed-work deadline to a full wait window on D594 wake resends:
+ * dcp_backlight_dpms(true) pre-queues backlight_work before Swap #1, so plain
+ * queue_delayed_work() would be a no-op and let Swap #2 fire within a frame of
+ * DCP enabling LTM.
+ */
+static void iomfb_m4_backlight_kick_defer(struct apple_dcp *owner)
+{
+	struct iomfb_m4 *dcp = owner->v26_6;
+
+	if (dcp && dcp->runtime && !READ_ONCE(owner->quiescing))
+		mod_delayed_work(dcp->runtime->wq, &dcp->backlight_work,
+				 msecs_to_jiffies(DCP_M4_BL_FLIP_WAIT_MS));
 }
 
 void iomfb_m4_configure_backlight(struct apple_dcp *owner)

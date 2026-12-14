@@ -1104,6 +1104,7 @@ static bool iomfb_is_v14_7(struct apple_dcp *dcp) { (void)dcp; return false; }
 static bool iomfb_is_m4(struct apple_dcp *dcp) { return dcp->v26_6!=NULL; }
 static bool dcp_has_panel(struct apple_dcp *dcp) { return dcp && dcp->v26_6 && !dcp->v26_6->external; }
 static void iomfb_m4_backlight_kick(struct apple_dcp *owner);
+static void iomfb_m4_backlight_kick_defer(struct apple_dcp *owner);
 static unsigned deferred_kicks;
 static void dcp_backlight_kick(struct apple_dcp *dcp) { assert(dcp->v26_6); deferred_kicks++; }
 static void drm_framebuffer_get(struct drm_framebuffer *fb) { fb->refs++; }
@@ -1225,7 +1226,8 @@ static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
         'static ssize_t panel_adaptation_show(', 'static int iomfb_m4_parse_adaptation(',
         'static ssize_t panel_adaptation_store(',
         'int iomfb_m4_present_at(', 'int iomfb_m4_present(', 'int iomfb_m4_blank(',
-        'static void iomfb_m4_backlight_work(', 'static void iomfb_m4_backlight_kick('))
+        'static void iomfb_m4_backlight_work(', 'static void iomfb_m4_backlight_kick(',
+        'static void iomfb_m4_backlight_kick_defer('))
 
 
 def blank(root):
@@ -1799,26 +1801,35 @@ int main(void)
     assert(owner.edr_restart && !owner.edr_ramping && owner.edr_hm == DCP_EDR_UNITY);
     assert(!dcp_m4_runtime_backlight_enable(&runtime, false));
     assert(owner.edr_bl_off);
-    dcp.backlight_work.pending = false;
-    q_before = dcp.backlight_work.queues;
+    /*
+     * Even when dcp_backlight_dpms(true) pre-queued backlight_work earlier during
+     * resume (leaving e.g. 7 ms remaining), D594 must push the deadline back out to
+     * the full DCP_M4_BL_FLIP_WAIT_MS via mod_delayed_work().
+     */
+    dcp.backlight_work.pending = true;
+    dcp.backlight_work.delay = 7;
+    unsigned m_before = dcp.backlight_work.mods;
     assert(!dcp_m4_runtime_backlight_enable(&runtime, true));
     assert(!owner.edr_bl_off && !dcp.bl_enable_resend);
-    assert(dcp_backlight_pending(&owner) && dcp.backlight_work.queues == q_before + 1);
+    assert(dcp_backlight_pending(&owner) && dcp.backlight_work.mods == m_before + 1);
+    assert(dcp.backlight_work.pending && dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS);
     assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
     assert(!owner.edr_restart && owner.edr_ramping);
     assert(owner.edr_hm == DCP_EDR_STEP_UP + 1 && carried_nits == 125);
 
-    /* D594 arriving while Swap #1 backlight is in flight latches and retries on completion. */
+    /* D594 arriving while Swap #1 backlight is in flight latches and defers on completion. */
     jiffies += 2 * HZ;
     owner.edr_restart = true;
     owner.edr_bl_off = true;
-    dcp.backlight_work.pending = false;
+    dcp.backlight_work.pending = true;
+    dcp.backlight_work.delay = 5;
     assert(!dcp_bl_request(&owner.backlight.state, 140, false, false));
-    q_before = dcp.backlight_work.queues;
+    m_before = dcp.backlight_work.mods;
     inject_d594_in_swap = true;
     assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
     assert(!owner.edr_bl_off && !dcp.bl_enable_resend);
-    assert(dcp_backlight_pending(&owner) && dcp.backlight_work.queues == q_before + 1);
+    assert(dcp_backlight_pending(&owner) && dcp.backlight_work.mods == m_before + 1);
+    assert(dcp.backlight_work.pending && dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS);
     assert(owner.edr_restart && !owner.edr_ramping && carried_nits == 140);
 
     /*
@@ -1837,10 +1848,10 @@ int main(void)
     /* Same-cycle repeat inside HZ: rate limited, zero kicks, no stale latch. */
     jiffies += HZ / 2;
     dcp.backlight_work.pending = false;
-    q_before = dcp.backlight_work.queues;
+    m_before = dcp.backlight_work.mods;
     assert(!dcp_m4_runtime_backlight_enable(&runtime, true));
     assert(!dcp_backlight_pending(&owner) && !dcp.bl_enable_resend);
-    assert(dcp.backlight_work.queues == q_before);
+    assert(dcp.backlight_work.mods == m_before);
 
     /* Second power cycle at +500 ms from Cycle 1 resend: fresh resend fires. */
     assert(!dcp_m4_set_power_state(&dcp, false));
@@ -1849,43 +1860,55 @@ int main(void)
     assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
     assert(!dcp_backlight_pending(&owner) && !owner.backlight.state.in_flight);
     dcp.backlight_work.pending = false;
-    q_before = dcp.backlight_work.queues;
+    m_before = dcp.backlight_work.mods;
     assert(!dcp_m4_runtime_backlight_enable(&runtime, true));
     assert(!owner.edr_bl_off && !dcp.bl_enable_resend);
-    assert(dcp_backlight_pending(&owner) && dcp.backlight_work.queues == q_before + 1);
+    assert(dcp_backlight_pending(&owner) && dcp.backlight_work.mods == m_before + 1);
+    assert(dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS);
     assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
     assert(!dcp_backlight_pending(&owner));
 
     /* Same-cycle repeat at exact +HZ boundary stays rate limited without latching. */
     jiffies += HZ;
     dcp.backlight_work.pending = false;
-    q_before = dcp.backlight_work.queues;
+    m_before = dcp.backlight_work.mods;
     assert(!dcp_m4_runtime_backlight_enable(&runtime, true));
     assert(!dcp_backlight_pending(&owner) && !dcp.bl_enable_resend);
-    assert(dcp.backlight_work.queues == q_before);
+    assert(dcp.backlight_work.mods == m_before);
 
     /* Third power cycle at exact +HZ boundary still gets its own resend. */
     assert(!dcp_m4_set_power_state(&dcp, false));
     assert(!dcp_m4_set_power_state(&dcp, true));
     assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
     dcp.backlight_work.pending = false;
-    q_before = dcp.backlight_work.queues;
+    m_before = dcp.backlight_work.mods;
     assert(!dcp_m4_runtime_backlight_enable(&runtime, true));
     assert(!owner.edr_bl_off && !dcp.bl_enable_resend);
-    assert(dcp_backlight_pending(&owner) && dcp.backlight_work.queues == q_before + 1);
+    assert(dcp_backlight_pending(&owner) && dcp.backlight_work.mods == m_before + 1);
+    assert(dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS);
     assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
 
-    /* In-flight D594 on a rapid second power cycle (no +2s jump) still latches and retries. */
+    /* In-flight D594 on a rapid second power cycle (no +2s jump) still latches and defers. */
     assert(!dcp_m4_set_power_state(&dcp, false));
     assert(!dcp_m4_set_power_state(&dcp, true));
-    dcp.backlight_work.pending = false;
+    dcp.backlight_work.pending = true;
+    dcp.backlight_work.delay = 3;
     assert(!dcp_bl_request(&owner.backlight.state, 160, false, false));
-    q_before = dcp.backlight_work.queues;
+    m_before = dcp.backlight_work.mods;
     inject_d594_in_swap = true;
     assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
     assert(!owner.edr_bl_off && !dcp.bl_enable_resend);
-    assert(dcp_backlight_pending(&owner) && dcp.backlight_work.queues == q_before + 1);
+    assert(dcp_backlight_pending(&owner) && dcp.backlight_work.mods == m_before + 1);
+    assert(dcp.backlight_work.delay == DCP_M4_BL_FLIP_WAIT_MS);
     assert(carried_nits == 160);
+
+    /* Deferred kick obeys quiescing guard. */
+    owner.quiescing = true;
+    dcp.backlight_work.pending = false;
+    m_before = dcp.backlight_work.mods;
+    iomfb_m4_backlight_kick_defer(&owner);
+    assert(dcp.backlight_work.mods == m_before && !dcp.backlight_work.pending);
+    owner.quiescing = false;
     mutex_unlock(&dcp.lock);
     puts("PASS M4 brightness-only swaps defer while frames flow and fall back on a static display");
     return 0;
