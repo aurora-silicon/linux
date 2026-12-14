@@ -10,6 +10,7 @@
 #include <linux/soc/apple/j613-display.h>
 #include <kunit/visibility.h>
 #include <linux/aperture.h>
+#include <linux/capture_privacy.h>
 #include <linux/component.h>
 #include <linux/completion.h>
 #include <linux/dma-fence.h>
@@ -199,94 +200,9 @@ static struct notifier_block apple_drm_pm_nb = {
 };
 
 /* Component readiness is later than platform probe/bind. */
-static DEFINE_MUTEX(apple_g15_display_lock);
-static struct device *apple_t6030_display;
-static struct device *apple_t6031_display;
-static struct device *apple_t8132_display;
+static DEFINE_MUTEX(apple_drm_display_lock);
 #define APPLE_DRM_PUBLISHED_MAX 8
 static struct device *apple_drm_published[APPLE_DRM_PUBLISHED_MAX];
-
-/* The publication slot of a G15/G16 SoC's internal display subsystem, or NULL. */
-static struct device **apple_g15_display_slot(struct device *dev)
-{
-	if (of_device_is_compatible(dev->of_node, "apple,t6030-display-subsystem"))
-		return &apple_t6030_display;
-	if (of_device_is_compatible(dev->of_node, "apple,t6031-display-subsystem"))
-		return &apple_t6031_display;
-	if (of_device_is_compatible(dev->of_node, "apple,t8132-display-subsystem"))
-		return &apple_t8132_display;
-	return NULL;
-}
-
-static int apple_g15_display_publish(struct device *dev)
-{
-	struct device **slot = apple_g15_display_slot(dev);
-
-	if (!slot)
-		return 0;
-	guard(mutex)(&apple_g15_display_lock);
-	if (*slot)
-		return *slot == dev ? 0 : -EBUSY;
-	*slot = get_device(dev);
-	return 0;
-}
-
-static void apple_g15_display_withdraw(struct device *dev)
-{
-	struct device **slot = apple_g15_display_slot(dev);
-	struct device *old = NULL;
-
-	if (!slot)
-		return;
-	scoped_guard(mutex, &apple_g15_display_lock) {
-		if (*slot == dev) {
-			old = *slot;
-			*slot = NULL;
-		}
-	}
-	put_device(old);
-}
-
-/* Initial G15/G16 firmware startup must follow successful native display setup.
- * The component's device lock does not serialize component bind/unbind, so
- * publish separately. This lock protects only publication and a device link;
- * no display calls or firmware RPC run while it is held.
- */
-static int apple_g15_link_device(struct device *consumer, const char *machine,
-				 const char *gpu, struct device **display)
-{
-	struct device_link *link;
-
-	if (!of_machine_is_compatible(machine) || !consumer->of_node ||
-	    !of_device_is_compatible(consumer->of_node, gpu))
-		return -ENODEV;
-	guard(mutex)(&apple_g15_display_lock);
-	if (!*display)
-		return -EPROBE_DEFER;
-	link = device_link_add(consumer, *display, DL_FLAG_AUTOREMOVE_CONSUMER);
-	return link ? 0 : -EINVAL;
-}
-
-int apple_drm_t6030_link_device(struct device *consumer)
-{
-	return apple_g15_link_device(consumer, "apple,t6030", "apple,agx-t6030",
-				     &apple_t6030_display);
-}
-EXPORT_SYMBOL_GPL(apple_drm_t6030_link_device);
-
-int apple_drm_t6031_link_device(struct device *consumer)
-{
-	return apple_g15_link_device(consumer, "apple,t6031", "apple,agx-t6031",
-				     &apple_t6031_display);
-}
-EXPORT_SYMBOL_GPL(apple_drm_t6031_link_device);
-
-int apple_drm_t8132_link_device(struct device *consumer)
-{
-	return apple_g15_link_device(consumer, "apple,t8132", "apple,agx-t8132",
-				     &apple_t8132_display);
-}
-EXPORT_SYMBOL_GPL(apple_drm_t8132_link_device);
 
 static int apple_drm_display_publish(struct device *dev)
 {
@@ -295,7 +211,7 @@ static int apple_drm_display_publish(struct device *dev)
 
 	if (!dev->of_node)
 		return 0;
-	guard(mutex)(&apple_g15_display_lock);
+	guard(mutex)(&apple_drm_display_lock);
 	for (i = 0; i < ARRAY_SIZE(apple_drm_published); i++) {
 		if (apple_drm_published[i] == dev)
 			return 0;
@@ -316,7 +232,7 @@ static void apple_drm_display_withdraw(struct device *dev)
 	struct device *old = NULL;
 	int i;
 
-	scoped_guard(mutex, &apple_g15_display_lock) {
+	scoped_guard(mutex, &apple_drm_display_lock) {
 		for (i = 0; i < ARRAY_SIZE(apple_drm_published); i++) {
 			if (apple_drm_published[i] == dev) {
 				old = apple_drm_published[i];
@@ -328,6 +244,11 @@ static void apple_drm_display_withdraw(struct device *dev)
 	put_device(old);
 }
 
+/* Initial G15/G16 firmware startup must follow successful native display setup.
+ * The component's device lock does not serialize component bind/unbind, so
+ * publish separately. This lock protects only publication and a device link;
+ * no display calls or firmware RPC run while it is held.
+ */
 int apple_drm_link_device(struct device *consumer,
 			  const struct device_node *display_node)
 {
@@ -336,7 +257,7 @@ int apple_drm_link_device(struct device *consumer,
 
 	if (!consumer || !consumer->of_node || !display_node)
 		return -EINVAL;
-	guard(mutex)(&apple_g15_display_lock);
+	guard(mutex)(&apple_drm_display_lock);
 	for (i = 0; i < ARRAY_SIZE(apple_drm_published); i++) {
 		if (apple_drm_published[i] &&
 		    apple_drm_published[i]->of_node == display_node) {
@@ -765,6 +686,9 @@ static void apple_crtc_atomic_enable(struct drm_crtc *crtc,
 	/* The mode set of the enable has run: a sink still without one has a bad link. */
 	WRITE_ONCE(dcp->typec_enable_pending, false);
 	dcp_typec_follow_done(locked);
+	/* Lit again: the capture privacy core re-arms what is running. */
+	if (crtc_state->active)
+		dcp_indicator_crtc_lit(dcp, true);
 	return;
 
 failed:
@@ -789,6 +713,7 @@ static void apple_crtc_atomic_disable(struct drm_crtc *crtc,
 	crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
 
 	if (crtc_state->active_changed && !crtc_state->active) {
+		dcp_indicator_crtc_lit(platform_get_drvdata(apple_crtc->dcp), false);
 		dcp_poweroff(apple_crtc->dcp);
 		if (apple_crtc->fabric_held) {
 			apple_crtc->fabric_held = false;
@@ -1927,9 +1852,22 @@ static bool apple_dcp_owns_capture_indicator(struct apple_dcp *dcp)
 static ssize_t capture_privacy_indicator_show(struct device *kdev,
 					      struct device_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "kernel\n");
+	/* capture_privacy.mode=0: the desktop shows its own. */
+	return sysfs_emit(buf, "%s\n", capture_privacy_enforced() ? "kernel" : "none");
 }
 static DEVICE_ATTR_RO(capture_privacy_indicator);
+
+static ssize_t capture_indicator_show(struct device *kdev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+
+	if (!dcp || !dcp->camera_ind.has_surf)
+		return -ENODEV;
+	return dcp_indicator_sysfs_show(dcp, buf);
+}
+static DEVICE_ATTR_RO(capture_indicator);
 
 static int apple_connector_late_register(struct drm_connector *connector)
 {
@@ -1956,9 +1894,20 @@ static int apple_connector_late_register(struct drm_connector *connector)
 		if (ret)
 			goto remove_camera;
 	}
+	if (dcp && dcp->camera_ind.has_surf) {
+		ret = device_create_file(connector->kdev, &dev_attr_capture_indicator);
+		if (ret)
+			goto remove_privacy;
+		dcp_indicator_connector_register(dcp, connector->kdev);
+	}
 	ret = apple_connector_backlight_late_register(to_apple_connector(connector));
 	if (!ret)
 		return 0;
+	if (dcp && dcp->camera_ind.has_surf) {
+		dcp_indicator_connector_unregister(dcp);
+		device_remove_file(connector->kdev, &dev_attr_capture_indicator);
+	}
+remove_privacy:
 	device_remove_file(connector->kdev, &dev_attr_capture_privacy_indicator);
 remove_camera:
 	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
@@ -1971,8 +1920,13 @@ remove_notch:
 
 static void apple_connector_early_unregister(struct drm_connector *connector)
 {
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+
 	apple_connector_backlight_early_unregister(to_apple_connector(connector));
+	if (dcp)
+		dcp_indicator_connector_unregister(dcp);
 	/* Nothing if they were never created. */
+	device_remove_file(connector->kdev, &dev_attr_capture_indicator);
 	device_remove_file(connector->kdev, &dev_attr_capture_privacy_indicator);
 	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
 	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
@@ -2536,10 +2490,7 @@ static int apple_connector_attach_underscan(struct drm_connector *connector)
 
 static int apple_connector_attach_scaling_mode(struct drm_connector *connector)
 {
-	static const u32 mask = BIT(DRM_MODE_SCALE_NONE) |
-				BIT(DRM_MODE_SCALE_FULLSCREEN) |
-				BIT(DRM_MODE_SCALE_CENTER) |
-				BIT(DRM_MODE_SCALE_ASPECT);
+	u32 mask = dcp_scaling_mode_mask(connector->connector_type);
 	u8 def = dcp_default_scaling_mode(connector->connector_type);
 	int ret;
 
@@ -2735,25 +2686,10 @@ static int apple_probe_per_dcp(struct device *dev,
 		zpos++;
 	}
 
-	if (dcp_data->camera_ind.has_surf) {
-		struct drm_plane *ind_plane;
-
-		ind_plane = apple_plane_init(drm, 1U << num, dcp_data->camera_ind.surf,
-					     supports_l10r, supports_xrgb2101010,
-					     dcp_data->hw.iomfb_method_profile ==
-						     DCP_IOMFB_METHODS_H17G,
-					     false,
-					     DRM_PLANE_TYPE_OVERLAY, false,
-					     supports_premultiplied,
-					     dcp_is_ext26(dcp_data),
-					     element_geometry);
-		if (IS_ERR(ind_plane))
-			return PTR_ERR(ind_plane);
-		ret = drm_plane_create_zpos_immutable_property(ind_plane, zpos++);
-		if (ret)
-			return ret;
-		dcp_indicator_attach_plane(dcp_data, ind_plane);
-	}
+	/*
+	 * The indicator is a driver-internal swap surface, not a plane (see
+	 * dcp-indicator.c); it binds once dcp_link() has given the DCP its CRTC.
+	 */
 
 	/*
 	 * Even though we have an overlay plane, we cannot expose it to legacy
@@ -2805,6 +2741,7 @@ static int apple_probe_per_dcp(struct device *dev,
 	    !dcp_fw_compat_is_desktop(dcp)) {
 		dcp_link(dcp, crtc, NULL);
 		*encoder = NULL;
+		dcp_indicator_bind(dcp_data);
 		return 0;
 	}
 
@@ -2816,8 +2753,12 @@ static int apple_probe_per_dcp(struct device *dev,
 	enc->base.possible_crtcs = *crtc_mask;
 	*encoder = &enc->base;
 
-	return apple_connector_create(drm, dcp, crtc, enc, connector_type,
-				      dcp_ext);
+	ret = apple_connector_create(drm, dcp, crtc, enc, connector_type,
+				     dcp_ext);
+	/* Once dcp_link() gave the DCP its CRTC: the provider needs it. */
+	if (!ret)
+		dcp_indicator_bind(dcp_data);
+	return ret;
 }
 
 /*
@@ -2888,9 +2829,9 @@ static bool apple_typec_port_scaling_supported(struct platform_device **dcp,
 
 /*
  * Create a connector per physical Type-C port and attach it to every
- * pipeline that can drive it. The M2 Pro/Max laptops append a second
- * connector per port for a dock's second DP tunnel, preserving primary
- * connector names. T6050 instead exposes one connector per port/pipeline
+ * pipeline that can drive it. Append the second tunnel connector
+ * after the primary connectors, even when the two inputs take turns
+ * using one pipeline. T6050 instead exposes one connector per port/pipeline
  * pair: tunnel allocation chooses which connector is connected, without
  * changing any encoder's advertised CRTC mask after registration. Pairs
  * whose route carries DP tunnels only come last, so adding such a route
@@ -2902,7 +2843,8 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 {
 	unsigned int n, nr_ports = dcp_typec_nr_ports();
 	bool fixed = dcp_typec_fixed_crtcs();
-	unsigned int slots = fixed ? num_dcp : (dcp_typec_dual_stream() ? 2 : 1);
+	bool dual = !fixed && dcp_typec_dual_stream();
+	unsigned int slots = fixed ? num_dcp : 2;
 	/*
 	 * Connectors are created in passes, by connector group; on T6050, in a
 	 * group, the tunnel-only port/pipeline pairs after the others.
@@ -2910,10 +2852,6 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 	unsigned int passes = dcp_typec_nr_passes();
 	int i, ret;
 
-	/* Keep the existing physical-port connector numbers stable. On the
-	 * M2 Pro/Max laptops, append one more connector per port for a second
-	 * USB4 DP tunnel.
-	 */
 	for (n = 0; n < passes * nr_ports * slots; n++) {
 		unsigned int pass = n / (nr_ports * slots);
 		unsigned int idx = n % (nr_ports * slots);
@@ -2924,6 +2862,9 @@ static int apple_probe_typec_ports(struct drm_device *drm,
 		bool secondary = idx >= nr_ports;
 		char port[16];
 		u32 mask = 0;
+
+		if (secondary && !fixed && !dual && !dcp_typec_port_has_alternate(port_idx))
+			continue;
 
 		/* Only a failed T8122 dcpext could drive it: no connector. */
 		if (dcp_typec_port_unusable(port_idx)) {
@@ -3578,15 +3519,8 @@ static int apple_drm_init(struct device *dev)
 	drm_client_setup_with_fourcc(&apple->drm, DRM_FORMAT_XRGB8888);
 
 	/* A subsequent successful platform probe retries deferred GPU probes. */
-	ret = apple_g15_display_publish(dev);
-	if (ret) {
-		t8132_ext_drm_fini(&apple->drm);
-		drm_dev_unregister(&apple->drm);
-		goto err_unbind;
-	}
 	ret = apple_drm_display_publish(dev);
 	if (ret) {
-		apple_g15_display_withdraw(dev);
 		t8132_ext_drm_fini(&apple->drm);
 		drm_dev_unregister(&apple->drm);
 		goto err_unbind;
@@ -3616,7 +3550,6 @@ static void apple_drm_uninit(struct device *dev)
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
 
 	apple_drm_display_withdraw(dev);
-	apple_g15_display_withdraw(dev);
 
 	/* An aborted takeover leaves its DCPs running until the reboot. */
 	if (apple->aborted)
@@ -3874,12 +3807,8 @@ static void apple_drm_resume_outputs(struct apple_drm_private *apple)
 	/* Have userspace set the mode of a CRTC resumed disabled again. */
 	if (dropped && apple_drm_hold_resume_events(apple, dropped))
 		dropped = 0;
+	/* Each CRTC lit again re-arms the capture indicator (dcp_indicator_crtc_lit()). */
 	drm_mode_config_helper_resume(&apple->drm);
-	drm_for_each_crtc(crtc, &apple->drm) {
-		if (t8132_ext_crtc(crtc))
-			continue;
-		dcp_indicator_display_resumed(platform_get_drvdata(to_apple_crtc(crtc)->dcp));
-	}
 	if (dropped)
 		drm_kms_helper_hotplug_event(&apple->drm);
 }
@@ -4143,3 +4072,22 @@ MODULE_LICENSE("Dual MIT/GPL");
  * dcp_pmu_temperature()), so have the SMC battery registered by then.
  */
 MODULE_SOFTDEP("pre: mux-apple-display-crossbar atc-t6050-dp macsmc-power");
+
+#if IS_ENABLED(CONFIG_DRM_APPLE_KUNIT_TEST)
+void apple_test_connector_reset(struct drm_connector *connector)
+{
+	apple_connector_reset(connector);
+}
+
+struct drm_connector_state *
+apple_test_connector_duplicate_state(struct drm_connector *connector)
+{
+	return apple_connector_duplicate_state(connector);
+}
+
+void apple_test_connector_destroy_state(struct drm_connector *connector,
+					struct drm_connector_state *state)
+{
+	apple_connector_destroy_state(connector, state);
+}
+#endif

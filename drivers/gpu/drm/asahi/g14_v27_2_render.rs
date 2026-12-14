@@ -14,7 +14,7 @@ use crate::m3::agx_attachments::Attachments;
 use crate::m3::agx_uapi::UapiRenderCommand;
 use crate::{buffer, fw};
 use core::mem::offset_of;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 use kernel::{
     device, new_mutex,
     prelude::*,
@@ -71,6 +71,8 @@ pub(crate) struct QueueRender {
     buffer: buffer::BufferG14V13_5,
     ualloc: Arc<Mutex<crate::alloc::DefaultAllocator>>,
     binding: Pin<KBox<Mutex<Option<Binding>>>>,
+    /// Runtime publication turn when a packet of this queue was last published, for priority aging.
+    last_served: AtomicU64,
 }
 
 pub(crate) struct Prep {
@@ -143,7 +145,16 @@ impl QueueRender {
             buffer,
             ualloc,
             binding: KBox::pin_init(new_mutex!(None), GFP_KERNEL)?,
+            last_served: AtomicU64::new(0),
         })
+    }
+
+    pub(crate) fn last_served(&self) -> u64 {
+        self.last_served.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_served(&self, turn: u64) {
+        self.last_served.store(turn, Ordering::Relaxed);
     }
 
     /// A new parameter buffer binding or producer update waits for existing scenes to retire.

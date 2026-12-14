@@ -1390,10 +1390,12 @@ impl<'a> EnqueueOrdering<'a> {
 #[kunit_tests(asahi_g17_cross_engine_timestamps)]
 mod tests {
     use super::*;
-    use crate::g17::{fence::independent, job::fence_status, status::VmStatus};
+    use crate::g17::{
+        fence::{independent, test_contexts},
+        job::fence_status,
+        status::VmStatus,
+    };
     use outstanding::Status as _;
-
-    static TEST_KEY: Pin<&LockClassKey> = kernel::static_lock_class!();
 
     struct TestEntry {
         ready: Fence,
@@ -1539,7 +1541,7 @@ mod tests {
 
     #[test]
     fn a_chain_behind_a_stalled_head_takes_one_link_per_command() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_count"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_reach_count");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (links, _writer, _chain) = chain_behind_a_stalled_writer(&contexts, &status, 32);
         // The first render links the writer; every later one only its predecessor, whose
@@ -1551,7 +1553,7 @@ mod tests {
 
     #[test]
     fn a_reduced_chain_still_publishes_after_its_stalled_head() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_order"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_reach_order");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (_, writer, chain) = chain_behind_a_stalled_writer(&contexts, &status, 8);
         // Every render finishes first. None may publish, or release its successors early, while
@@ -1570,7 +1572,7 @@ mod tests {
 
     #[test]
     fn a_reduced_chain_still_fails_when_its_head_fails() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_error"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_reach_error");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (_, writer, chain) = chain_behind_a_stalled_writer(&contexts, &status, 8);
         for (publication, _) in chain.iter() {
@@ -1585,7 +1587,7 @@ mod tests {
 
     #[test]
     fn a_newest_predecessor_that_does_not_reach_keeps_the_older_link() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_newest"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_reach_newest");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let mut lists = lists();
         // A writes timestamps; B, newer, waits for nothing on the render queue (barrier NONE)
@@ -1605,7 +1607,7 @@ mod tests {
 
     #[test]
     fn independent_producers_keep_one_link_each() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_mn"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_reach_mn");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let mut lists = lists();
         // Compute timestamp writers independent of each other, and renders covering all of them
@@ -1623,7 +1625,7 @@ mod tests {
 
     #[test]
     fn a_rule_that_links_nothing_reaches_nothing() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_rules"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_reach_rules");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let mut lists = lists();
         // R1 writes timestamps. Query-accessing compute Q covers R1 but takes no cross-engine
@@ -1657,7 +1659,7 @@ mod tests {
     #[test]
     fn transitive_render_chains_publication_without_host_wait() {
         let none = frontier([]);
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_ts_test"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_ts_test");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         // Compute A writes a timestamp (has pending ordered host publication).
@@ -1732,7 +1734,7 @@ mod tests {
 
     #[test]
     fn predecessor_failing_after_prune_propagates_to_same_engine_successor() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_fail_test"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_fail_test");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         let (comp_a, pub_a) = test_entry(&contexts, &status, Some(true));
@@ -1786,7 +1788,7 @@ mod tests {
     #[test]
     fn query_access_waits_while_timestamped_overlap_chains_in_both_directions() {
         let none = frontier([]);
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_dir_test"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_dir_test");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         let (rend_a, pub_ra) = test_entry(&contexts, &status, Some(true));
@@ -1871,7 +1873,7 @@ mod tests {
     #[test]
     fn settled_timestamp_free_publication_drops_contagion_and_host_waits() {
         let none = frontier([]);
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_settle"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_settle");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         let (rend_a, pub_a) = test_entry(&contexts, &status, Some(true));
@@ -1954,7 +1956,7 @@ mod tests {
     #[test]
     fn failed_settled_same_engine_entry_adds_host_wait() {
         let none = frontier([]);
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_settled_err"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_settled_err");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         let (rend_a, pub_a) = test_entry(&contexts, &status, Some(true));
@@ -2036,7 +2038,7 @@ mod tests {
 
     #[test]
     fn compute_with_outputs_and_no_predecessors_publishes_on_finish() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_comp_pub"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_comp_pub");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         let empty = frontier([]);
@@ -2083,7 +2085,7 @@ mod tests {
     #[test]
     fn no_query_access_compute_behind_render_chains_ordered_publication() {
         let none = frontier([]);
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_comp_chain"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_comp_chain");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         let (rend_a, pub_a) = test_entry(&contexts, &status, Some(true));
@@ -2151,7 +2153,7 @@ mod tests {
     #[test]
     fn query_access_waits_only_on_timestamp_writer_not_timestamp_free_chain() {
         let none = frontier([]);
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_nots_chain"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_nots_chain");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         // Render A writes a timestamp; Render B has no timestamps and chains behind A.
@@ -2200,7 +2202,7 @@ mod tests {
 
     #[test]
     fn pruned_timestamp_waits_preserve_writers_across_outputs_and_rules() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_ts_prune"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_ts_prune");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let mut lists = lists();
 
