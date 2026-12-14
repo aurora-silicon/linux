@@ -65,8 +65,13 @@ struct pci_dev { struct device dev; };
 struct brcmf_pcie_console { u32 base_addr, buf_addr, bufsize, read_idx;
  u32 scan_idx; u8 scan_line[8]; u8 scan_len; };
 struct brcmf_pcie_shared_info { u32 tcm_base_address; struct brcmf_pcie_console console; };
+typedef int spinlock_t;
+static inline void spin_lock(spinlock_t *l) { (void)l; }
+static inline void spin_unlock(spinlock_t *l) { (void)l; }
+struct brcmf_pcie_recovery_budget { u32 count; unsigned long window; };
 struct brcmf_pciedev_info { enum brcmf_pcie_state state; struct pci_dev *pdev;
- size_t tcm_size; struct brcmf_pcie_shared_info shared; bool fw_dead, reset_wanted; u32 recoveries; unsigned long recovery_window; };
+ size_t tcm_size; struct brcmf_pcie_shared_info shared; spinlock_t recovery_lock;
+ bool fw_dead, reset_wanted; struct brcmf_pcie_recovery_budget crash_budget, wedge_budget; };
 struct pcie_priv { struct brcmf_pciedev_info *devinfo; };
 struct brcmf_bus { enum brcmf_bus_state state; struct device *dev; struct { struct pcie_priv *pcie; } bus_priv; };
 struct brcmf_proto { void *pd; };
@@ -183,9 +188,39 @@ int main(void)
  stall(BRCMF_PCIE_CTL_STALL_MAX);
  /* A death past the limit asks for no reset, so the end of a system sleep replays none. */
  assert(crashes == BRCMF_PCIE_RECOVERY_MAX && bus.state == BRCMF_BUS_UP && !devinfo.reset_wanted &&
-        strstr(last_err, "not resetting"));
+        devinfo.fw_dead && strstr(last_err, "not resetting"));
  devinfo.fw_dead = false; jiffies += BRCMF_PCIE_RECOVERY_WINDOW_S * HZ; stall(BRCMF_PCIE_CTL_STALL_MAX);
  assert(crashes == BRCMF_PCIE_RECOVERY_MAX + 1 && bus.state == BRCMF_BUS_DOWN); cases++;
+ /* A wedge past its budget skips reload without marking the live firmware dead,
+  * reopens after the window, and leaves the crash watchdog and crash budget intact. */
+ reset();
+ for (u32 i = 1; i <= BRCMF_PCIE_RECOVERY_MAX; i++) {
+  devinfo.fw_dead = devinfo.reset_wanted = false; bus.state = BRCMF_BUS_UP; jiffies += 10 * HZ;
+  assert(brcmf_pcie_fw_wedged(&pdev.dev, "join engine wedged"));
+  assert(crashes == i && devinfo.fw_dead && devinfo.reset_wanted && strstr(last_err, "firmware wedged"));
+ }
+ devinfo.fw_dead = devinfo.reset_wanted = false; bus.state = BRCMF_BUS_UP; jiffies += 10 * HZ;
+ assert(!brcmf_pcie_fw_wedged(&pdev.dev, "join engine wedged"));
+ assert(crashes == BRCMF_PCIE_RECOVERY_MAX && bus.state == BRCMF_BUS_UP && !devinfo.fw_dead &&
+        !devinfo.reset_wanted && strstr(last_err, "skipping reload") && !strstr(last_err, "firmware died"));
+ /* Window reopens without any manual fw_dead clear once the ten minutes pass. */
+ jiffies += BRCMF_PCIE_RECOVERY_WINDOW_S * HZ;
+ assert(brcmf_pcie_fw_wedged(&pdev.dev, "join engine wedged"));
+ assert(crashes == BRCMF_PCIE_RECOVERY_MAX + 1 && devinfo.fw_dead && bus.state == BRCMF_BUS_DOWN); cases++;
+ /* A real crash after the wedge budget is spent is still caught and recovered. */
+ reset();
+ for (u32 i = 1; i <= BRCMF_PCIE_RECOVERY_MAX; i++) {
+  devinfo.fw_dead = devinfo.reset_wanted = false; bus.state = BRCMF_BUS_UP; jiffies += 10 * HZ;
+  assert(brcmf_pcie_fw_wedged(&pdev.dev, "join engine wedged"));
+ }
+ devinfo.fw_dead = devinfo.reset_wanted = false; bus.state = BRCMF_BUS_UP; jiffies += 10 * HZ;
+ assert(!brcmf_pcie_fw_wedged(&pdev.dev, "join engine wedged"));
+ assert(!devinfo.fw_dead);
+ put32(SHARED, 0x10007 | BRCMF_PCIE_SHARED_TRAP); put32(SHARED + BRCMF_SHARED_TRAP_ADDR_OFFSET, 0x800);
+ put32(0x800, 4); put32(0x804, 0x1234);
+ stall(1);
+ assert(crashes == BRCMF_PCIE_RECOVERY_MAX + 1 && bus.state == BRCMF_BUS_DOWN &&
+        devinfo.fw_dead && devinfo.reset_wanted && strstr(last_err, "trap in shared RAM")); cases++;
  /* msgbuf counts stalled control requests in a row and clears the count on a reply. */
  struct brcmf_msgbuf mb = { 0 }; struct brcmf_proto proto = { &mb }; struct brcmf_pub drvr = { &bus, &proto };
  mb.drvr = &drvr; u8 buf[8]; int fwerr; u32 rl;
@@ -207,12 +242,17 @@ MUTATIONS = {
                 '\t\t++console->scan_len;'),
     'line-start': ('pcie', '\t\t\tconsole->scan_len = sizeof(marker) - 1;\n\t\t\tcontinue;',
                    '\t\t\tconsole->scan_len = 0;\n\t\t\tcontinue;'),
-    'once': ('pcie', '\tif (xchg(&devinfo->fw_dead, true))\n\t\treturn false;', '\tdevinfo->fw_dead = true;'),
-    'rate-limit': ('pcie', '\tif (++devinfo->recoveries > BRCMF_PCIE_RECOVERY_MAX) {', '\tif (false) {'),
+    'once': ('pcie', '\tif (READ_ONCE(*fw_dead))\n\t\treturn -EALREADY;', '\t(void)0;'),
+    'rate-limit': ('pcie', '\tif (budget->count >= BRCMF_PCIE_RECOVERY_MAX) {', '\tif (false) {'),
     'reset-wanted': ('pcie', '\tWRITE_ONCE(devinfo->reset_wanted, true);\n', ''),
-    'wanted-over-limit': ('pcie', '\tif (xchg(&devinfo->fw_dead, true))\n\t\treturn false;\n',
-                          '\tif (xchg(&devinfo->fw_dead, true))\n\t\treturn false;\n'
-                          '\tWRITE_ONCE(devinfo->reset_wanted, true);\n'),
+    'wanted-over-limit': ('pcie', '\tif (count == -ENOSPC) {\n',
+                          '\tif (count == -ENOSPC) {\n'
+                          '\t\tWRITE_ONCE(devinfo->reset_wanted, true);\n'),
+    'wedge-sticky-dead': ('pcie', '\t\tif (fatal)\n\t\t\tWRITE_ONCE(*fw_dead, true);',
+                          '\t\tWRITE_ONCE(*fw_dead, true);'),
+    'shared-wedge-budget': ('pcie', '\tstruct brcmf_pcie_recovery_budget *budget =\n'
+                            '\t\tfatal ? &devinfo->crash_budget : &devinfo->wedge_budget;',
+                            '\tstruct brcmf_pcie_recovery_budget *budget = &devinfo->crash_budget;'),
     'trap-bound': ('pcie', '\t\tif (brcmf_pcie_tcm_range_valid(devinfo->tcm_size, addr, 8))', '\t\tif (true)'),
     'stall-reset': ('msgbuf', '\tmsgbuf->ctl_stalls = 0;\n', ''),
     'ring-full': ('msgbuf', '\t\tif (err == -ENOMEM)\n', '\t\tif (false)\n'),
@@ -229,10 +269,13 @@ def main():
     defines = ''.join(define(sources['pcie'], n) for n in (
         'BRCMF_PCIE_SHARED_ASSERT_BUILT', 'BRCMF_PCIE_SHARED_ASSERT', 'BRCMF_PCIE_SHARED_TRAP',
         'BRCMF_SHARED_FLAGS_OFFSET', 'BRCMF_SHARED_TRAP_ADDR_OFFSET', 'BRCMF_CONSOLE_WRITEIDX_OFFSET',
-        'BRCMF_PCIE_CTL_STALL_MAX', 'BRCMF_PCIE_RECOVERY_MAX', 'BRCMF_PCIE_RECOVERY_WINDOW_S'))
+        'BRCMF_PCIE_CTL_STALL_MAX')) + ''.join(define(sources['pcie.h'], n) for n in (
+        'BRCMF_PCIE_RECOVERY_MAX', 'BRCMF_PCIE_RECOVERY_WINDOW_S'))
     bodies = {
-        'pcie': function(sources['pcie.h'], 'brcmf_pcie_tcm_range_valid') + ''.join(function(sources['pcie'], n) for n in (
-            'brcmf_pcie_fw_died', 'brcmf_pcie_console_trapped', 'brcmf_pcie_ctl_stall')),
+        'pcie': ''.join(function(sources['pcie.h'], n) for n in (
+            'brcmf_pcie_tcm_range_valid', 'brcmf_pcie_recovery_claim')) + ''.join(function(sources['pcie'], n) for n in (
+            'brcmf_pcie_recover', 'brcmf_pcie_fw_died', 'brcmf_pcie_console_trapped',
+            'brcmf_pcie_ctl_stall', 'brcmf_pcie_fw_wedged')),
         'msgbuf': function(sources['msgbuf'], 'brcmf_msgbuf_query_dcmd_len'),
     }
     if args.mutation:

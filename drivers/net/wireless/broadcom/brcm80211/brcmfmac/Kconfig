@@ -20,7 +20,8 @@ config BRCMFMAC_KUNIT_TEST
 	  Covers passive and active scan budgets, all-band scans, minimum
 	  deadlines and saturation for oversized channel counts. Also test
 	  the bounds check for firmware-supplied offsets into the PCIe TCM,
-	  and the detection of a firmware whose join engine has wedged.
+	  the PCIe crash/wedge recovery budget state machine, and the
+	  detection of a firmware whose join engine has wedged.
 	  These tests run under KUnit and are not needed for normal operation.
 
 config BRCMFMAC_PROTO_MSGBUF

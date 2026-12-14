@@ -16,6 +16,7 @@
 #include <linux/bcma/bcma.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
+#include <linux/spinlock.h>
 #include <linux/suspend.h>
 #include <linux/kthread.h>
 #include <linux/io.h>
@@ -345,9 +346,6 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
 
 /* Stalled control requests in a row before a silent dongle counts as dead. */
 #define BRCMF_PCIE_CTL_STALL_MAX		3
-/* Firmware recoveries allowed per window before the driver gives up. */
-#define BRCMF_PCIE_RECOVERY_MAX			5
-#define BRCMF_PCIE_RECOVERY_WINDOW_S		600
 
 #define BRCMF_PCIE_CFGREG_STATUS_CMD		0x4
 #define BRCMF_PCIE_CFGREG_PM_CSR		0x4C
@@ -473,12 +471,13 @@ struct brcmf_pciedev_info {
 	struct brcmf_mp_device *settings;
 	struct brcmf_otp_params otp;
 	bool fwseed;
+	spinlock_t recovery_lock; /* protects fw_dead and recovery budgets */
 	bool fw_dead;
 	bool d3_suspended; /* Block IRQ BAR access, including across D0 sleep. */
 	/* A firmware death asked for a reset that has not run yet. */
 	bool reset_wanted;
-	u32 recoveries;
-	unsigned long recovery_window;
+	struct brcmf_pcie_recovery_budget crash_budget;
+	struct brcmf_pcie_recovery_budget wedge_budget;
 #ifdef DEBUG
 	u32 console_interval;
 	bool console_active;
@@ -1018,36 +1017,49 @@ brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *devinfo, u32 htod_mb_data)
  * keeps dying is left alone after BRCMF_PCIE_RECOVERY_MAX resets in
  * BRCMF_PCIE_RECOVERY_WINDOW_S seconds. Returns true when it starts a reset.
  */
-static bool brcmf_pcie_fw_died(struct brcmf_pciedev_info *devinfo,
-			       const char *reason)
+static bool brcmf_pcie_recover(struct brcmf_pciedev_info *devinfo,
+			       const char *reason, bool fatal)
 {
 	struct device *dev = &devinfo->pdev->dev;
 	struct brcmf_bus *bus = dev_get_drvdata(dev);
+	struct brcmf_pcie_recovery_budget *budget =
+		fatal ? &devinfo->crash_budget : &devinfo->wedge_budget;
+	int count;
 
-	if (xchg(&devinfo->fw_dead, true))
+	spin_lock(&devinfo->recovery_lock);
+	count = brcmf_pcie_recovery_claim(&devinfo->fw_dead, budget, jiffies,
+					  fatal);
+	spin_unlock(&devinfo->recovery_lock);
+
+	if (count == -EALREADY)
 		return false;
-
-	if (!devinfo->recoveries ||
-	    time_after(jiffies, devinfo->recovery_window +
-				BRCMF_PCIE_RECOVERY_WINDOW_S * HZ)) {
-		devinfo->recovery_window = jiffies;
-		devinfo->recoveries = 0;
-	}
-	if (++devinfo->recoveries > BRCMF_PCIE_RECOVERY_MAX) {
-		brcmf_err(bus, "firmware died (%s), %d resets in %d s, not resetting again\n",
-			  reason, BRCMF_PCIE_RECOVERY_MAX,
-			  BRCMF_PCIE_RECOVERY_WINDOW_S);
+	if (count == -ENOSPC) {
+		if (fatal)
+			brcmf_err(bus, "firmware died (%s), %d resets in %d s, not resetting again\n",
+				  reason, BRCMF_PCIE_RECOVERY_MAX,
+				  BRCMF_PCIE_RECOVERY_WINDOW_S);
+		else
+			brcmf_err(bus, "firmware wedged (%s), %d resets in %d s, skipping reload\n",
+				  reason, BRCMF_PCIE_RECOVERY_MAX,
+				  BRCMF_PCIE_RECOVERY_WINDOW_S);
 		return false;
 	}
 
-	brcmf_err(bus, "firmware died (%s), resetting the chip (%u/%u)\n",
-		  reason, devinfo->recoveries, (u32)BRCMF_PCIE_RECOVERY_MAX);
+	brcmf_err(bus, "firmware %s (%s), resetting the chip (%d/%u)\n",
+		  fatal ? "died" : "wedged", reason, count,
+		  (u32)BRCMF_PCIE_RECOVERY_MAX);
 	/* Fail further firmware commands at once instead of timing out. */
 	if (bus)
 		brcmf_bus_change_state(bus, BRCMF_BUS_DOWN);
 	WRITE_ONCE(devinfo->reset_wanted, true);
 	brcmf_fw_crashed(dev);
 	return true;
+}
+
+static bool brcmf_pcie_fw_died(struct brcmf_pciedev_info *devinfo,
+			       const char *reason)
+{
+	return brcmf_pcie_recover(devinfo, reason, true);
 }
 
 /*
@@ -1134,8 +1146,9 @@ static void brcmf_pcie_ctl_stall(struct device *dev, u32 stalls)
 
 /*
  * The common layer saw the firmware stop doing its job while still answering
- * commands (a wedged join engine). Recover it the way a dead firmware is
- * recovered, under the same reset budget.
+ * commands (a wedged join engine). Recover it under its own reset budget; if
+ * the budget is spent, skip the reload without marking the running firmware
+ * dead.
  */
 static bool brcmf_pcie_fw_wedged(struct device *dev, const char *reason)
 {
@@ -1145,7 +1158,7 @@ static bool brcmf_pcie_fw_wedged(struct device *dev, const char *reason)
 	if (devinfo->state != BRCMFMAC_PCIE_STATE_UP || READ_ONCE(devinfo->fw_dead))
 		return false;
 
-	return brcmf_pcie_fw_died(devinfo, reason);
+	return brcmf_pcie_recover(devinfo, reason, false);
 }
 
 static void brcmf_pcie_handle_mb_data(struct brcmf_pciedev_info *devinfo, u32 data)
@@ -3087,7 +3100,9 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 	if (ret)
 		goto fail;
 
+	spin_lock(&devinfo->recovery_lock);
 	WRITE_ONCE(devinfo->fw_dead, false);
+	spin_unlock(&devinfo->recovery_lock);
 	devinfo->state = BRCMFMAC_PCIE_STATE_UP;
 
 	ret = brcmf_pcie_init_ringbuffers(devinfo);
@@ -3432,6 +3447,7 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return ret;
 
 	devinfo->pdev = pdev;
+	spin_lock_init(&devinfo->recovery_lock);
 	mutex_init(&devinfo->l1_hold_lock);
 	INIT_WORK(&devinfo->l1_hold_work, brcmf_pcie_l1_hold_work);
 	init_waitqueue_head(&devinfo->setup_wait);

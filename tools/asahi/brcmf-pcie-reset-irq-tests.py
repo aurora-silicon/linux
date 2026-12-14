@@ -79,6 +79,9 @@ typedef uint32_t u32;
 enum brcmf_bus_state { BRCMF_BUS_DOWN, BRCMF_BUS_UP };
 enum brcmf_pcie_state { BRCMFMAC_PCIE_STATE_DOWN, BRCMFMAC_PCIE_STATE_UP };
 
+typedef int spinlock_t;
+static inline void spin_lock(spinlock_t *l) { (void)l; }
+static inline void spin_unlock(spinlock_t *l) { (void)l; }
 struct mutex { int held; };
 struct work_struct { int dummy; };
 struct device { void *drvdata; };
@@ -96,6 +99,7 @@ struct brcmf_commonring { int dummy; };
 struct ring { struct brcmf_commonring commonring; };
 struct firmware { const u8 *data; u32 size; };
 struct brcmf_pciedev_info {
+	spinlock_t recovery_lock;
 	bool fw_dead;
 	struct {
 		struct ring *commonrings[BRCMF_NROF_COMMON_MSGRINGS], *flowrings;
