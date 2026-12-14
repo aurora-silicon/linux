@@ -115,7 +115,10 @@ static void tipd_pd_test_cleanup(void *data)
 	struct tipd_pd_test_ctx *ctx = data;
 
 	cd321x_stop_work(&ctx->cd);
-	tps6598x_drop_partner(&ctx->cd.tps, 0);
+	tps6598x_unregister_partner_pd(&ctx->cd.tps);
+	if (!IS_ERR(ctx->cd.tps.partner))
+		typec_unregister_partner(ctx->cd.tps.partner);
+	ctx->cd.tps.partner = NULL;
 	typec_unregister_port(ctx->cd.tps.port);
 }
 

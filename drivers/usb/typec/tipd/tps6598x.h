@@ -726,7 +726,7 @@ void tipd_decode_pd_contract(u16 pwr_status, u32 rdo, u32 pdo,
 unsigned int tipd_parse_rx_source_caps(const u8 *buf, size_t len,
 				       u32 pdos[PDO_MAX_OBJECTS]);
 int devm_tps6598_psy_register(struct tps6598x *tps);
-void tps6598x_drop_partner(struct tps6598x *tps, u32 status);
+void tps6598x_unregister_partner_pd(struct tps6598x *tps);
 int sn201202x_select_irq_get(struct device_node *np, bool *select_polled);
 void cd321x_mux_failed(struct cd321x *cd321x, const char *what, int ret, bool held);
 void cd321x_mux_gave_up(struct cd321x *cd321x, unsigned int retries, unsigned int held_ms);

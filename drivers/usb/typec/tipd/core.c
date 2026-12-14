@@ -326,7 +326,7 @@ static int tps6598x_connect(struct tps6598x *tps, u32 status)
 	return 0;
 }
 
-static void tps6598x_unregister_partner_pd(struct tps6598x *tps)
+VISIBLE_IF_KUNIT void tps6598x_unregister_partner_pd(struct tps6598x *tps)
 {
 	if (tps->partner)
 		typec_partner_set_usb_power_delivery(tps->partner, NULL);
@@ -335,6 +335,7 @@ static void tps6598x_unregister_partner_pd(struct tps6598x *tps)
 	usb_power_delivery_unregister(tps->partner_pd);
 	tps->partner_pd = NULL;
 }
+EXPORT_SYMBOL_IF_KUNIT(tps6598x_unregister_partner_pd);
 
 static int tps6598x_update_partner_source_caps(struct tps6598x *tps,
 					       const u32 *pdos,
@@ -390,7 +391,7 @@ static int tps6598x_update_partner_source_caps(struct tps6598x *tps,
 	return 0;
 }
 
-VISIBLE_IF_KUNIT void tps6598x_drop_partner(struct tps6598x *tps, u32 status)
+static void tps6598x_drop_partner(struct tps6598x *tps, u32 status)
 {
 	if (tps->partner_altmode_dp) {
 		typec_altmode_update_active(tps->partner_altmode_dp, false);
@@ -405,7 +406,6 @@ VISIBLE_IF_KUNIT void tps6598x_drop_partner(struct tps6598x *tps, u32 status)
 	typec_set_pwr_role(tps->port, TPS_STATUS_TO_TYPEC_PORTROLE(status));
 	typec_set_vconn_role(tps->port, TPS_STATUS_TO_TYPEC_VCONN(status));
 }
-EXPORT_SYMBOL_IF_KUNIT(tps6598x_drop_partner);
 
 /* The mux provider knows whether this is a fixed host or a switched PHY. */
 static bool tps6598x_safe_after_role(struct tps6598x *tps)
@@ -1561,6 +1561,42 @@ static bool cd321x_dp_joins_usb(struct cd321x *cd321x, const struct cd321x_statu
 	       typec_mux_dp_joins_usb(cd321x->mux);
 }
 
+static void cd321x_drop_partner_pd(struct cd321x *cd321x)
+{
+	tps6598x_unregister_partner_pd(&cd321x->tps);
+	cd321x->cur_nr_source_caps = 0;
+	memset(cd321x->cur_source_caps, 0, sizeof(cd321x->cur_source_caps));
+}
+
+static void cd321x_sync_partner_pd(struct cd321x *cd321x,
+				   const struct cd321x_status *st, bool is_pd)
+{
+	struct tps6598x *tps = &cd321x->tps;
+	int ret;
+
+	if (is_pd && st->nr_source_caps) {
+		if (!tps->partner_source_caps ||
+		    st->nr_source_caps != cd321x->cur_nr_source_caps ||
+		    memcmp(st->source_caps, cd321x->cur_source_caps,
+			   st->nr_source_caps * sizeof(u32))) {
+			ret = tps6598x_update_partner_source_caps(tps, st->source_caps,
+								  st->nr_source_caps);
+			if (ret) {
+				dev_warn(tps->dev,
+					 "failed to register partner source caps: %d\n",
+					 ret);
+				cd321x->cur_nr_source_caps = 0;
+			} else {
+				memcpy(cd321x->cur_source_caps, st->source_caps,
+				       st->nr_source_caps * sizeof(u32));
+				cd321x->cur_nr_source_caps = st->nr_source_caps;
+			}
+		}
+	} else if (tps->partner_pd) {
+		cd321x_drop_partner_pd(cd321x);
+	}
+}
+
 static void cd321x_update_work(struct work_struct *work)
 {
 	struct cd321x *cd321x = container_of(to_delayed_work(work),
@@ -1731,13 +1767,11 @@ static void cd321x_update_work(struct work_struct *work)
 			typec_unregister_altmode(tps->partner_altmode_dp);
 			tps->partner_altmode_dp = NULL;
 		}
-		tps6598x_unregister_partner_pd(tps);
+		cd321x_drop_partner_pd(cd321x);
 		if (!IS_ERR(tps->partner))
 			typec_unregister_partner(tps->partner);
 		tps->partner = NULL;
 		cd321x->cur_partner_is_pd = false;
-		cd321x->cur_nr_source_caps = 0;
-		memset(cd321x->cur_source_caps, 0, sizeof(cd321x->cur_source_caps));
 	}
 
 	/* If there was a disconnection, set PHY to off */
@@ -1809,29 +1843,7 @@ static void cd321x_update_work(struct work_struct *work)
 		typec_partner_set_identity(tps->partner);
 	}
 
-	if (is_pd && st.nr_source_caps) {
-		if (!tps->partner_source_caps ||
-		    st.nr_source_caps != cd321x->cur_nr_source_caps ||
-		    memcmp(st.source_caps, cd321x->cur_source_caps,
-			   st.nr_source_caps * sizeof(u32))) {
-			ret = tps6598x_update_partner_source_caps(tps, st.source_caps,
-								  st.nr_source_caps);
-			if (ret) {
-				dev_warn(tps->dev,
-					 "failed to register partner source caps: %d\n",
-					 ret);
-				cd321x->cur_nr_source_caps = 0;
-			} else {
-				memcpy(cd321x->cur_source_caps, st.source_caps,
-				       st.nr_source_caps * sizeof(u32));
-				cd321x->cur_nr_source_caps = st.nr_source_caps;
-			}
-		}
-	} else if (tps->partner_pd) {
-		tps6598x_unregister_partner_pd(tps);
-		cd321x->cur_nr_source_caps = 0;
-		memset(cd321x->cur_source_caps, 0, sizeof(cd321x->cur_source_caps));
-	}
+	cd321x_sync_partner_pd(cd321x, &st, is_pd);
 
 	/* The CD321x firmware owns VDM discovery and Enter Mode. Publish the
 	 * discovered DP mode only after it reports an entered DP connection;

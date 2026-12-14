@@ -116,6 +116,7 @@ static void typec_unregister_partner(void *p) { (void)p;event('P'); }
 /* These fixtures never enter DP on the partner, so its altmode stays NULL. */
 static void typec_altmode_update_active(void *a,bool v) { (void)a;(void)v;assert(!"no partner DP altmode here"); }
 static void typec_unregister_altmode(void *a) { (void)a;assert(!"no partner DP altmode here"); }
+static void tps6598x_unregister_partner_pd(struct tps6598x *t) { (void)t; }
 #define typec_set_pwr_opmode(...) ((void)0)
 #define typec_set_pwr_role(...) ((void)0)
 #define typec_set_vconn_role(...) ((void)0)
