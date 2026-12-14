@@ -1076,6 +1076,10 @@ fn retain_start_failure(
     }
 }
 
+extern "C" {
+    fn asahi_g16_fabric_capture(dev: *mut core::ffi::c_void);
+}
+
 /// Brings the firmware to READY.
 #[inline(never)]
 pub(crate) fn start(
@@ -1103,6 +1107,12 @@ pub(crate) fn start(
             dev_err!(d, "PMP AGX vote failed: {}\n", ret);
             return Err(Error::from_errno(ret));
         }
+    }
+    if cfg.deep_sleep {
+        // Snapshot boot-programmed AGX fabric (GFXCAXI2AF) tunables while ps_gfx is
+        // actively powered and auto-PM is still off, after any host AXI2AF enables.
+        // SAFETY: `d` is the bound GPU device.
+        unsafe { asahi_g16_fabric_capture(d.as_raw().cast()) };
     }
     let id = regs.identity(cfg)?;
     dev_info!(

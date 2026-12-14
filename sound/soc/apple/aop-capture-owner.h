@@ -353,7 +353,7 @@ static int aop_capture_pcm_mark_owner(struct device *dev, struct snd_pcm *pcm,
 		scoped_guard(mutex, &aop_capture_gate_lock)
 			gate = aop_capture_gate_slot(dev, prop);
 		if (gate) {
-			ret = devm_add_action(dev, aop_capture_gate_drop, gate);
+			ret = devm_add_action_or_reset(dev, aop_capture_gate_drop, gate);
 			if (ret)
 				return ret;
 		}
