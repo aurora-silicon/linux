@@ -14519,4 +14519,21 @@ mod tests {
         pt.write_user(va, 2 * page, prot, |i| 0x9_0000_0000 + (i as u64) * page);
         assert_eq!(pt.clear_range(va, 2 * page), 2);
     }
+
+    #[test]
+    fn test_fault_bank_inventory_and_persistent_kill_ack() {
+        assert_eq!(ok!(chip::lookup_by_id(0x8132)).fault_banks, 8);
+        assert_eq!(ok!(chip::lookup_by_id(0x6030)).fault_banks, 2);
+        assert_eq!(ok!(chip::lookup_by_id(0x8140)).fault_banks, 0);
+        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
+            assert_eq!(spec.fault_banks, 0);
+        }
+
+        let acked = core::sync::atomic::AtomicBool::new(false);
+        assert!(!queue::persist_kill_ack(&acked, 0x42, |_| false));
+        assert!(queue::persist_kill_ack(&acked, 0x42, |c| c == 0x42));
+        /* Even after the rolling cookie ring evicts 0x42, the latched ack stays true. */
+        assert!(queue::persist_kill_ack(&acked, 0x42, |_| false));
+        assert!(!queue::persist_kill_ack(&acked, 0, |_| true));
+    }
 }

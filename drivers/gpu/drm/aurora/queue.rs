@@ -2558,6 +2558,8 @@ pub(crate) struct SksmComputeGraph {
     /// Whether the next kick names this QID's previous kick as its parent.
     kick_parent: KickParent,
     kill_cookie: u64,
+    /// Persists firmware kill ack even if the rolling cookie ring wraps.
+    kill_acked: AtomicBool,
     quarantine_rgen: u64,
     pinned_vm: Option<Arc<Vm>>,
     /// While quarantined: the claim of the file whose queue left the graph there.
@@ -3663,6 +3665,10 @@ impl SksmComputeGraph {
         u64::from_le_bytes(first) == submitted && second == first
     }
 
+    fn observe_kill_ack(&self, was_killed: impl Fn(u64) -> bool) -> bool {
+        persist_kill_ack(&self.kill_acked, self.kill_cookie, was_killed)
+    }
+
     /// Whether the quarantine can let this graph go (`killed_compute_pool_settled`).
     pub(crate) fn can_reclaim(
         &self,
@@ -3674,10 +3680,11 @@ impl SksmComputeGraph {
             return stopped;
         }
         let killed = self.kill_cookie != 0;
+        let acked = killed && self.observe_kill_ack(was_killed);
         killed_compute_pool_settled(
             self.is_m5,
             killed,
-            killed && was_killed(self.kill_cookie),
+            acked,
             || self.is_drained(),
             || self.pool_counters_settled(),
             cur_rgen > self.quarantine_rgen,
@@ -4035,6 +4042,7 @@ impl SksmComputeGraph {
             started: 0,
             kick_parent: KickParent::none(),
             kill_cookie: 0,
+            kill_acked: AtomicBool::new(false),
             quarantine_rgen: 0,
             pinned_vm: None,
             quarantine_claim: None,
@@ -4316,6 +4324,7 @@ impl SksmComputeGraph {
                 /* Firmware runs nothing of its work any more. */
                 g.last_target_stamp = 0;
                 g.kill_cookie = 0;
+                g.kill_acked.store(false, Ordering::Release);
                 drop(g.quarantine_claim.take());
                 /* Its kicks ran: firmware bound the queue to the quarantined owner's context,
                  * which the pooled graph keeps until its next owner's binding is consumed. */
@@ -4585,6 +4594,8 @@ pub(crate) struct SksmRenderGraph {
     cluster_affinity: u32,
     aux_fb_dirty: [bool; SKSM_RENDER_SLOTS_MAX],
     kill_cookie: u64,
+    /// Persists firmware kill ack even if the rolling cookie ring wraps.
+    kill_acked: AtomicBool,
     quarantine_rgen: u64,
     pinned_vm: Option<Arc<Vm>>,
     /// While quarantined: the claim of the file whose queue left the graph there.
@@ -5353,6 +5364,10 @@ impl SksmRenderGraph {
         }
     }
 
+    fn observe_kill_ack(&self, was_killed: impl Fn(u64) -> bool) -> bool {
+        persist_kill_ack(&self.kill_acked, self.kill_cookie, was_killed)
+    }
+
     /// Whether the quarantine can let this graph go (`quarantine_settled`).
     pub(crate) fn can_reclaim(
         &self,
@@ -5364,9 +5379,10 @@ impl SksmRenderGraph {
             return stopped;
         }
         let killed = self.kill_cookie != 0;
+        let acked = killed && self.observe_kill_ack(was_killed);
         quarantine_settled(
             killed,
-            killed && was_killed(self.kill_cookie),
+            acked,
             || self.is_drained(),
             cur_rgen > self.quarantine_rgen,
             stopped,
@@ -5917,6 +5933,7 @@ impl SksmRenderGraph {
                 registered: None,
                 aux_fb_dirty: [true; SKSM_RENDER_SLOTS_MAX],
                 kill_cookie: 0,
+                kill_acked: AtomicBool::new(false),
                 quarantine_rgen: 0,
                 pinned_vm: None,
                 quarantine_claim: None,
@@ -6109,6 +6126,7 @@ impl SksmRenderGraph {
                 /* As for compute: firmware runs nothing of its work any more. */
                 g.last_target_stamp = 0;
                 g.kill_cookie = 0;
+                g.kill_acked.store(false, Ordering::Release);
                 drop(g.quarantine_claim.take());
                 /* As for compute: firmware bound the pair to the quarantined owner's context. */
                 drop(g.ctx.consumed());
@@ -7390,6 +7408,26 @@ pub(crate) fn killed_compute_pool_settled(
         return true;
     }
     restarted || (drained() && counters_settled())
+}
+
+/// Latches a firmware kill acknowledgement onto a quarantined graph so subsequent kills rotating
+/// the rolling cookie history never drop an already-observed acknowledgement.
+pub(crate) fn persist_kill_ack(
+    acked: &AtomicBool,
+    cookie: u64,
+    was_killed: impl Fn(u64) -> bool,
+) -> bool {
+    if cookie == 0 {
+        return false;
+    }
+    if acked.load(Ordering::Acquire) {
+        return true;
+    }
+    if was_killed(cookie) {
+        acked.store(true, Ordering::Release);
+        return true;
+    }
+    false
 }
 
 /// Advance a graph's monotonic free-list generation and force QueueConfig / M5 install
@@ -14058,6 +14096,7 @@ impl Queue {
                         sc.read_item_done(),
                     );
                     sc.kill_cookie = kill_cookie;
+                    sc.kill_acked.store(false, Ordering::Release);
                     sc.quarantine_rgen = self.fw.reset_generation();
                     sc.pinned_vm = Some(self.vm.clone());
                     sc.quarantine_claim = claim.take();
@@ -14094,6 +14133,7 @@ impl Queue {
                 sc.read_item_done(),
             );
             sc.kill_cookie = kill_cookie;
+            sc.kill_acked.store(false, Ordering::Release);
             sc.quarantine_rgen = self.fw.reset_generation();
             sc.pinned_vm = Some(self.vm.clone());
             sc.quarantine_claim = claim.take();
@@ -14186,6 +14226,7 @@ impl Queue {
                         (d_ta << 16) | (d_fs & 0xffff),
                     );
                     sr.kill_cookie = kill_cookie;
+                    sr.kill_acked.store(false, Ordering::Release);
                     sr.quarantine_rgen = self.fw.reset_generation();
                     sr.pinned_vm = Some(self.vm.clone());
                     sr.quarantine_claim = claim.take();
@@ -14216,6 +14257,7 @@ impl Queue {
                 (d_ta << 16) | (d_fs & 0xffff),
             );
             sr.kill_cookie = kill_cookie;
+            sr.kill_acked.store(false, Ordering::Release);
             sr.quarantine_rgen = self.fw.reset_generation();
             sr.pinned_vm = Some(self.vm.clone());
             sr.quarantine_claim = claim.take();

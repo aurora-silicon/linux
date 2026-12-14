@@ -3646,7 +3646,7 @@ impl Firmware {
                 shutdown_done: AtomicBool::new(false),
                 halted: AtomicBool::new(false),
                 fault_count: AtomicU64::new(0),
-                fault_banks: (topo.num_clusters_total as usize).clamp(1, 8),
+                fault_banks: usize::from(spec.fault_banks).min(8),
                 fw_event_log_budget: AtomicU32::new(16),
                 fw_event_log_last_tick: AtomicU64::new(0),
                 reset_gen: AtomicU64::new(0),
@@ -5262,7 +5262,10 @@ impl Firmware {
                             select_unambiguous_fault(&entries[..n])
                         };
                         let (finfo, faddr, fault_conflict) =
-                            if self.sgx_base.is_null() || self.sgx_size <= 0xd8d0 {
+                            if self.fault_banks == 0
+                                || self.sgx_base.is_null()
+                                || self.sgx_size <= 0xd8d0
+                            {
                                 (0, 0, false)
                             } else if self.spec.has_flag(CHIP_F_IDLE_POWER_OFF) {
                                 self.uat

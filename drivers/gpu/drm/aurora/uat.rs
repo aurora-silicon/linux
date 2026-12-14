@@ -1159,6 +1159,32 @@ unsafe impl Send for Uat {}
 // SAFETY: Shared access uses fine-grained leaf locks and atomics.
 unsafe impl Sync for Uat {}
 
+/// Unwind guard freeing the zeroed TTBR1 page if `Uat::new` fails before ownership transfers.
+struct EmptyTtb1Guard {
+    dev: *mut bindings::device,
+    cpu: *mut u8,
+    dma: u64,
+}
+
+impl EmptyTtb1Guard {
+    fn new(dev: *mut bindings::device, cpu: *mut u8, dma: u64) -> Self {
+        Self { dev, cpu, dma }
+    }
+
+    fn disarm(&mut self) {
+        self.cpu = core::ptr::null_mut();
+        self.dma = 0;
+    }
+}
+
+impl Drop for EmptyTtb1Guard {
+    fn drop(&mut self) {
+        if !self.cpu.is_null() {
+            shim::dma_free(self.dev, PAGE_SIZE, self.cpu, self.dma);
+        }
+    }
+}
+
 impl Uat {
     pub(crate) fn new(
         dev: *mut bindings::device,
@@ -1206,6 +1232,7 @@ impl Uat {
         } else {
             (core::ptr::null_mut(), 0)
         };
+        let mut empty_ttb1_guard = EmptyTtb1Guard::new(dev, empty_ttb1_cpu, empty_ttb1_dma);
 
         let mut kpt = PgTable::new(dev)?;
         let mut klpt = PgTable::new(dev)?;
@@ -1322,7 +1349,7 @@ impl Uat {
             .map(|r| (r.phys, r.size, r.cpu, r.is_wb))
             .unwrap_or((0, 0, core::ptr::null_mut(), false));
 
-        kernel::sync::Arc::pin_init(
+        let uat = kernel::sync::Arc::pin_init(
             pin_init!(Self {
                 dev,
                 spec,
@@ -1365,7 +1392,9 @@ impl Uat {
                 binding_published: AtomicU64::new(0),
             }),
             GFP_KERNEL,
-        )
+        )?;
+        empty_ttb1_guard.disarm();
+        Ok(uat)
     }
 
     pub(crate) fn map_kernel_fw_range(

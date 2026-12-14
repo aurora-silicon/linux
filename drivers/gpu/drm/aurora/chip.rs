@@ -153,6 +153,8 @@ pub(crate) struct ChipSpec {
     /// on two pipes at once stalls one of them and firmware recovers the GPU about half a second
     /// later (linux#5416); stock's `MAX_VM_COMPUTE_PIPES`, 2, on the T8132. 0 for SKSM.
     pub(crate) vm_compute_pipes: u8,
+    /// Hardware MMU fault banks scanned on Classic fault events (0 on SKSM).
+    pub(crate) fault_banks: u8,
     pub(crate) max_power_budget: u32,
     pub(crate) vm_start: u64,
     pub(crate) vm_end: u64,
@@ -1114,6 +1116,7 @@ const fn classic_42(
     max_tile: u32,
     extra_flags: u32,
     vm_compute_pipes: u8,
+    fault_banks: u8,
     default_sgx_phys: u64,
     mmio: &'static MmioProfile,
 ) -> ChipSpec {
@@ -1134,6 +1137,7 @@ const fn classic_42(
         max_tile_buffer_bytes: max_tile,
         max_mesh_workgroups: 1024,
         vm_compute_pipes,
+        fault_banks,
         max_power_budget: 0,
         vm_start: VM_START_DEFAULT,
         vm_end: VM_END_42BIT,
@@ -1190,6 +1194,7 @@ const fn sksm_spec(
          * so with 0 it refuses the mesh shaders that would spill. */
         max_mesh_workgroups: if hal_gen >= 300 { 0 } else { 1024 },
         vm_compute_pipes: 0,
+        fault_banks: 0,
         max_power_budget,
         vm_start: VM_START_DEFAULT,
         vm_end: VM_END_42BIT,
@@ -1217,6 +1222,7 @@ pub(crate) static CHIPS: [ChipSpec; 6] = [
         49152,
         0,
         1,
+        2,
         0x02_9000_0000,
         &MMIO_PROFILE_G15X,
     ),
@@ -1232,6 +1238,7 @@ pub(crate) static CHIPS: [ChipSpec; 6] = [
         49152,
         CHIP_F_AXI2AF | CHIP_F_PMP_GPU_PREP | CHIP_F_IDLE_POWER_OFF,
         CLASSIC_VM_COMPUTE_PIPES as u8,
+        8,
         0x03_0000_0000,
         &MMIO_PROFILE_G16G,
     ),
