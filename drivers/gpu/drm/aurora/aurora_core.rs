@@ -7002,6 +7002,124 @@ mod tests {
         wc.clean_range(0, 64);
     }
 
+    /// M5 compute kicks' QueueConfigs go to an object firmware reads through a cached leaf, one
+    /// that differs from the uncached records' only in its cache attribute (as stock's
+    /// `set_fw_cached_prefix` checks), while the notifications, the install's configuration and
+    /// every tick firmware writes stay uncached. G17P keeps its configurations in `records`.
+    #[test]
+    fn test_m5_comp_cfg_records_fw_cached() {
+        use queue::{sksm_comp_cfg_at as at, CompCfgAt};
+        const ATTR_SHIFT: u32 = 2;
+        const ATTR_MASK: u64 = 7;
+        const CACHED: u64 = 0;
+        const UNCACHED: u64 = 2;
+        let attr = |pte: u64| (pte >> ATTR_SHIFT) & ATTR_MASK;
+        let cfg = fw::FW_OBJ_WC_FW_CACHED_PTE;
+        let records = fw::fw_obj_wc_pte(false);
+        let ticks = fw::fw_obj_wc_pte(true);
+        assert_eq!(cfg, uat::PTE_FW_CACHED_RW);
+        assert_eq!(records, uat::PTE_FW_SHARED_RW);
+        assert_eq!(ticks, uat::PTE_GPU_FW_SHARED_RW);
+        assert_eq!(attr(cfg), CACHED);
+        assert_eq!(attr(records), UNCACHED);
+        assert_eq!(attr(ticks), UNCACHED);
+        /* Same access, AF, UXN, GPU access and global bit: only the cache attribute changes. */
+        assert_eq!(cfg ^ records, (CACHED ^ UNCACHED) << ATTR_SHIFT);
+        /* M5: every slot's configuration is in the cached object, 4 KiB apart. */
+        for slot in 0..64 {
+            assert_eq!(at(true, slot), CompCfgAt::Cached(slot * 0x1000));
+            /* G17P unchanged: the start of its 8 KiB slot in the uncached records. */
+            assert_eq!(at(false, slot), CompCfgAt::Records(slot * 0x2000));
+        }
+        /* All compute graph slots fit within the Descriptor retention budget. */
+        let mut pool = fw::FwPoolInner::default();
+        for _ in 0..fw::SKSM_COMP_GRAPH_SLOTS {
+            assert!(pool.reserve_cached(CachedFamily::Descriptor, queue::SKSM_COMP_CFG_BYTES));
+        }
+        assert_eq!(
+            pool.cached.desc_bytes,
+            fw::SKSM_COMP_GRAPH_SLOTS * queue::SKSM_COMP_CFG_BYTES
+        );
+        assert!(pool.cached.desc_bytes <= fw::FW_CACHED_DESC_MAX_BYTES);
+    }
+
+    /// The M5 configuration object holds every record slot's QueueConfig whole, aligned and
+    /// apart from its neighbours', in whole pages; in the uncached records a G17P configuration
+    /// stays apart from the predecessor, the announcement and the ticks of its slot.
+    #[test]
+    fn test_m5_comp_cfg_records_layout() {
+        use queue::{
+            sksm_comp_cfg_at as at, CompCfgAt, SKSM_COMP_ANN_OFF, SKSM_COMP_CFG_BYTES,
+            SKSM_COMP_CFG_STRIDE, SKSM_COMP_PRED_OFF, SKSM_QUEUE_CONFIG_BYTES,
+        };
+        assert_eq!(SKSM_QUEUE_CONFIG_BYTES, 0xc0);
+        assert_eq!(SKSM_COMP_CFG_STRIDE, 0x1000);
+        assert_eq!(SKSM_COMP_CFG_BYTES, 64 * 0x1000);
+        assert_eq!(SKSM_COMP_CFG_BYTES % chip::PAGE_SIZE, 0);
+        assert_eq!(SKSM_COMP_PRED_OFF, 0x400);
+        assert_eq!(SKSM_COMP_ANN_OFF, 0x800);
+        let mut end = 0usize;
+        for slot in 0..64 {
+            let off = ok!(match at(true, slot) {
+                CompCfgAt::Cached(off) => Some(off),
+                CompCfgAt::Records(_) => None,
+            });
+            /* Aligned for the encoder's 64-bit fields and to a cache line of its own. */
+            assert_eq!(off % 0x100, 0);
+            assert!(off >= end);
+            end = off + SKSM_QUEUE_CONFIG_BYTES;
+            assert!(end <= (slot + 1) * SKSM_COMP_CFG_STRIDE);
+            assert!(end <= SKSM_COMP_CFG_BYTES);
+            let rec = ok!(match at(false, slot) {
+                CompCfgAt::Records(rec) => Some(rec),
+                CompCfgAt::Cached(_) => None,
+            });
+            /* G17P: configuration, predecessor, announcement and ticks of the slot are apart. */
+            let regions = [
+                (rec, SKSM_QUEUE_CONFIG_BYTES),
+                (rec + SKSM_COMP_PRED_OFF, 0x40),
+                (rec + SKSM_COMP_ANN_OFF, 0x40),
+                (rec + 0x1000, 0x10),
+            ];
+            for (i, &(a, alen)) in regions.iter().enumerate() {
+                assert!(a + alen <= (slot + 1) * 0x2000);
+                for &(b, blen) in &regions[i + 1..] {
+                    assert!(a + alen <= b || b + blen <= a);
+                }
+            }
+        }
+        /* Past the last slot: nothing. */
+        let last = ok!(match at(true, 63) {
+            CompCfgAt::Cached(last) => Some(last),
+            CompCfgAt::Records(_) => None,
+        });
+        assert_eq!(last + SKSM_COMP_CFG_STRIDE, SKSM_COMP_CFG_BYTES);
+    }
+
+    /// A graph's retained charge counts its configuration object on M5, exactly, and nothing
+    /// more on G17P, whose 128 KiB high context is its only extra object, as before.
+    #[test]
+    fn test_retained_bytes_counts_cfg_records() {
+        use queue::{retained_bytes, SKSM_COMP_CFG_BYTES};
+        let objs = [0x20000usize, 0x100000, 0xc000, 0x4000, 0x80000];
+        let base: u64 = objs.iter().map(|&s| s as u64).sum();
+        /* M5: no high context, the configuration object. */
+        assert_eq!(
+            retained_bytes(
+                objs.iter().copied(),
+                [None, Some(SKSM_COMP_CFG_BYTES)].into_iter()
+            ),
+            base + 0x40000
+        );
+        /* G17P: the high context, no configuration object. */
+        assert_eq!(
+            retained_bytes(objs.iter().copied(), [Some(0x20000), None].into_iter()),
+            base + 0x20000
+        );
+        /* Render: no extra object. */
+        assert_eq!(retained_bytes(objs.iter().copied(), core::iter::empty()), base);
+    }
+
     /// A queue's deferred publication runs on a kthread worker of its own at the lowest real-time
     /// priority, bound to no CPU, as stock's submission worker (`asahi_g17_rt_sub_create`,
     /// g17/rt_events.c:310-333: `kthread_create_worker(0, ...)`, `sched_set_fifo_low`), not on a
@@ -7021,6 +7139,71 @@ mod tests {
         /* Real-time, at the lowest priority (`sched_set_fifo_low`). */
         assert_eq!(policy, SCHED_FIFO);
         assert_eq!(prio, 1);
+    }
+
+    /// Capacity-derived `uclamp_min` steering for blocking syncobj waiters and backlog workers:
+    /// preserves 512 on symmetric CPUs and systems whose non-top cores already sit below 512,
+    /// while exceeding higher non-top capacities (such as M5 Max's 794-capacity M-cores) with
+    /// thermal headroom below top capacity (1024).
+    #[test]
+    fn test_top_cpu_util_min() {
+        use fw::{backlog_cpu_util_min, top_cpu_util_min, WAIT_UTIL_MIN_BASE, WAIT_UTIL_MIN_CAP};
+        /* Symmetric or degenerate capacity tables fall back to 512, with no backlog override. */
+        assert_eq!(top_cpu_util_min(0, 1024), WAIT_UTIL_MIN_BASE);
+        assert_eq!(top_cpu_util_min(0, 0), WAIT_UTIL_MIN_BASE);
+        assert_eq!(top_cpu_util_min(1024, 1024), WAIT_UTIL_MIN_BASE);
+        assert_eq!(backlog_cpu_util_min(0, 1024), 0);
+        assert_eq!(backlog_cpu_util_min(1024, 1024), 0);
+
+        /* Non-top capacities below 512 (e.g. E-cores at 456 or 510 vs 1024) keep 512. */
+        assert_eq!(top_cpu_util_min(456, 1024), 512);
+        assert_eq!(top_cpu_util_min(510, 1024), 512);
+        assert_eq!(backlog_cpu_util_min(456, 1024), 512);
+
+        /* M5 Max (M-cores 794 vs P/Super-cores 1024): strictly above 794, capped at 896 < 1024. */
+        let m5 = top_cpu_util_min(794, 1024);
+        assert_eq!(m5, WAIT_UTIL_MIN_CAP);
+        assert!(m5 > 794 && m5 < 1024);
+        assert_eq!(backlog_cpu_util_min(794, 1024), WAIT_UTIL_MIN_CAP);
+
+        /* Intermediate and high non-top capacities always stay strictly above non-top and <= top. */
+        assert_eq!(top_cpu_util_min(512, 1024), 768);
+        assert_eq!(top_cpu_util_min(600, 1024), 812);
+        assert_eq!(top_cpu_util_min(920, 1024), 921);
+        assert_eq!(top_cpu_util_min(1023, 1024), 1024);
+        assert_eq!(top_cpu_util_min(300, 500), 301);
+
+        /* Live host/KUnit capacity lookup produces valid bounds and a legal uclamp value. */
+        let (non_top, top) = shim::cpu_capacity_bounds();
+        assert!(top <= 1024);
+        assert!(non_top <= top);
+        let live = top_cpu_util_min(non_top, top);
+        assert!(live >= WAIT_UTIL_MIN_BASE && live <= 1024);
+        if non_top > 0 && non_top < top {
+            assert!(live > non_top);
+        }
+    }
+
+    /// When a backlog dependency fence signals before `arm()` attaches its callback, the worker
+    /// retries publication once immediately in the same turn and falls back to `kick()` once that
+    /// one-shot budget is spent; timed retries (`Retry`/`Later`) always yield via `kick()`.
+    #[test]
+    fn test_backlog_signal_during_arm_retry() {
+        use queue::{backlog_arm_action, BacklogArmAction};
+        /* Armed wait: sleep until the callback fires. */
+        assert_eq!(backlog_arm_action(true, true, false, 1), BacklogArmAction::Done);
+        assert_eq!(backlog_arm_action(true, true, false, 0), BacklogArmAction::Done);
+        /* Signalled during arm with budget: immediate in-worker retry. */
+        assert_eq!(
+            backlog_arm_action(true, false, false, 1),
+            BacklogArmAction::RetryNow
+        );
+        /* Signalled during arm after budget spent: yield via normal kick fallback. */
+        assert_eq!(backlog_arm_action(true, false, false, 0), BacklogArmAction::Kick);
+        /* Non-wait timed retry (`Next::Retry` / `Next::Later`): always kick. */
+        assert_eq!(backlog_arm_action(false, false, true, 1), BacklogArmAction::Kick);
+        /* Idle / Done: finish turn cleanly. */
+        assert_eq!(backlog_arm_action(false, false, false, 1), BacklogArmAction::Done);
     }
 
     /// GPU memory is admitted with stock's limits for user VMs without idle reclaim (memacct.rs

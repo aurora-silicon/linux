@@ -544,6 +544,45 @@ const SKSM_COMP_DESC_SLOTS: usize = SKSM_COMP_WINDOW;
 const SKSM_COMP_REC_SLOTS: usize = 64;
 const SKSM_COMP_DESC_STRIDE: usize = 0x4000;
 const SKSM_COMP_REC_STRIDE: usize = 0x2000;
+/// Offset in a compute record slot of its G17P predecessor.
+pub(crate) const SKSM_COMP_PRED_OFF: usize = 0x400;
+/// Offset in a compute record slot of its M5 notification or G17P announcement.
+pub(crate) const SKSM_COMP_ANN_OFF: usize = 0x800;
+/// Bytes of a QueueConfig record.
+pub(crate) const SKSM_QUEUE_CONFIG_BYTES: usize = 0xc0;
+/// M5: stride of the record slots' QueueConfigs in the configuration object firmware reads
+/// through a cached mapping (`SksmComputeGraph::cfg_records`), 4 KiB per slot.
+pub(crate) const SKSM_COMP_CFG_STRIDE: usize = 0x1000;
+/// M5: size of `SksmComputeGraph::cfg_records`, whole pages.
+pub(crate) const SKSM_COMP_CFG_BYTES: usize = SKSM_COMP_REC_SLOTS * SKSM_COMP_CFG_STRIDE;
+const _: () = assert!(
+    SKSM_QUEUE_CONFIG_BYTES <= SKSM_COMP_CFG_STRIDE
+        && SKSM_QUEUE_CONFIG_BYTES <= SKSM_COMP_PRED_OFF
+        && SKSM_COMP_CFG_BYTES % crate::chip::PAGE_SIZE == 0
+);
+
+/// Where a compute record slot's per-kick QueueConfig is (`SksmComputeGraph::cfg_record`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CompCfgAt {
+    /// M5: at this offset in the firmware-cached `cfg_records`.
+    Cached(usize),
+    /// G17P: at this offset, the start of the slot, in the uncached `records`.
+    Records(usize),
+}
+
+/// Where record slot `rslot`'s per-kick QueueConfig is. Firmware alone reads it, and the host
+/// rewrites it only once firmware's item ring consumed the last publication naming the slot
+/// (`SksmComputeGraph::slot_consumed`): on M5 firmware reads it through a cached mapping, as
+/// stock's (`cached_records`, g17/queue/compute.rs:363-370, `record_ref` 3186-3212). The slot's
+/// notification and every word firmware writes (G17P ticks; M5 ticks are in `m5_ticks`) stay in
+/// the uncached `records`.
+pub(crate) const fn sksm_comp_cfg_at(is_m5: bool, rslot: usize) -> CompCfgAt {
+    if is_m5 {
+        CompCfgAt::Cached(rslot * SKSM_COMP_CFG_STRIDE)
+    } else {
+        CompCfgAt::Records(rslot * SKSM_COMP_REC_STRIDE)
+    }
+}
 
 /// Compute channels one queue holds at most: the most firmware compute queues a board spreads a
 /// queue over (stock `COMPUTE_CHANNELS_MAX`, g17/pairs.rs:31-37).
@@ -2696,6 +2735,9 @@ pub(crate) struct SksmComputeGraph {
     graph: FwObj,
     support: FwObj,
     records: FwObj,
+    /// M5: the record slots' QueueConfigs (`sksm_comp_cfg_at`), mapped firmware-cached; None on
+    /// G17P, whose configurations stay in `records`.
+    cfg_records: Option<FwObj>,
     /// M5: each record slot's `[start, end]` ticks, 16 bytes a slot, mapped writable by the GPU
     /// as well as firmware (stock `m5_timestamps`, g17/queue/compute.rs:324-327). Ticks in the
     /// firmware-only records stay zero on M5.
@@ -2780,13 +2822,21 @@ struct SksmComputeBulk {
 fn charge_retained(
     ddev: &AuroraDrmDevice<kernel::drm::Registered>,
     objs: &[&FwObj],
-    extra: Option<&FwObj>,
+    extras: &[Option<&FwObj>],
 ) -> gem::MemReservation {
-    let mut bytes = extra.map_or(0, |o| o.size as u64);
-    for o in objs {
-        bytes += o.size as u64;
-    }
+    let bytes = retained_bytes(
+        objs.iter().map(|o| o.size),
+        extras.iter().map(|o| o.map(|o| o.size)),
+    );
     ddev.registration_data_with(|reg| gem::MemReservation::kernel(&reg.ledger, bytes))
+}
+
+/// Bytes `charge_retained` charges: every object's, and each extra object a graph has.
+pub(crate) fn retained_bytes(
+    objs: impl Iterator<Item = usize>,
+    extras: impl Iterator<Item = Option<usize>>,
+) -> u64 {
+    objs.chain(extras.flatten()).map(|size| size as u64).sum()
 }
 
 /// The words a context gives the WorkNodes of its work storage (`Vm::claim_sksm_wn`): one
@@ -4084,11 +4134,23 @@ impl SksmComputeGraph {
          * them (g17/queue/compute.rs:272-277; g17/freelist.rs:745-771). */
         let support = fw.alloc_fw_obj_wc_nosync(if is_m5 { PAGE_SIZE } else { 0xc000 }, false)?;
         /* The queue records (configuration, predecessor, announcement) and the ticks firmware
-         * writes are write-combined, as stock maps them (g17/queue/compute.rs:323-335). */
+         * writes are write-combined, as stock maps them (g17/queue/compute.rs:323-335). On M5 they
+         * hold the install's configuration and the notifications; its kicks' configurations are
+         * in `cfg_records` below. */
         let records =
             fw.alloc_fw_obj_wc_nosync(SKSM_COMP_REC_SLOTS * SKSM_COMP_REC_STRIDE, false)?;
         let m5_ticks = if is_m5 {
             Some(fw.alloc_fw_obj_wc_nosync(SKSM_COMP_REC_SLOTS * 16, true)?)
+        } else {
+            None
+        };
+        /* M5: the per-kick QueueConfigs, which only firmware reads, mapped firmware-cached and
+         * write-combined for the CPU, as stock maps them (`cached_records`,
+         * g17/queue/compute.rs:363-370): the item publish's `dsb sy` orders the stores before the
+         * producer. Retained with the graph, which is freed only once firmware stopped
+         * (`graph_release`, `quarantine_exit`). */
+        let cfg_records = if is_m5 {
+            Some(fw.alloc_fw_obj_wc_fw_cached_nosync(SKSM_COMP_CFG_BYTES)?)
         } else {
             None
         };
@@ -4116,7 +4178,7 @@ impl SksmComputeGraph {
                 &fl_ctrl,
                 &fl_state,
             ],
-            context_high.as_ref(),
+            &[context_high.as_ref(), cfg_records.as_ref()],
         );
         /* Compute free-list slots occupy 1..=128 as `qid + 1`; render pools occupy 129..=255. */
         let fl_slot = qid + 1;
@@ -4185,6 +4247,7 @@ impl SksmComputeGraph {
             graph,
             support,
             records,
+            cfg_records,
             m5_ticks,
             ctx: ContextBinding::new(ctx.clone()),
             preempt,
@@ -4319,6 +4382,19 @@ impl SksmComputeGraph {
                 )
             }
         }
+    }
+
+    /// Where record slot `rslot`'s QueueConfig is (`sksm_comp_cfg_at`): its CPU pointer, with
+    /// `SKSM_QUEUE_CONFIG_BYTES` bytes, and the address its item names.
+    fn cfg_record(&self, rslot: usize) -> (*mut u8, u64) {
+        let (obj, off) = match (sksm_comp_cfg_at(self.is_m5, rslot), &self.cfg_records) {
+            (CompCfgAt::Cached(off), Some(cfg)) => (cfg, off),
+            (CompCfgAt::Records(off), _) => (&self.records, off),
+            /* Not reached: an M5 graph has its configuration object (`create`). */
+            (CompCfgAt::Cached(_), None) => (&self.records, rslot * SKSM_COMP_REC_STRIDE),
+        };
+        // SAFETY: `rslot < SKSM_COMP_REC_SLOTS`, so `off + SKSM_QUEUE_CONFIG_BYTES <= obj.size`.
+        (unsafe { obj.cpu.add(off) }, obj.gpu_va + off as u64)
     }
 
     /// Blocks of the pool in use: the grown pool's, or the default pool's.
@@ -6254,7 +6330,7 @@ impl SksmRenderGraph {
                     &fl_ctrl,
                     &fl_state,
                 ],
-                None,
+                &[],
             );
 
             ctx.note_qid(ta_qid);
@@ -7987,6 +8063,45 @@ struct Released {
     rend_claim: Option<QuotaClaim>,
 }
 
+/// Action after [`backlog_work`] tries to arm its dependency callback(s).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BacklogArmAction {
+    /// Armed or nothing left to publish: end this worker turn.
+    Done,
+    /// A waited fence already signalled before arm and the bounded retry budget remains: drop
+    /// the inner lock and immediately re-enter `publish_backlog()` in this same worker turn.
+    RetryNow,
+    /// Requeue the worker via `w.kick()` and end this turn (bounded fallback or timed retry).
+    Kick,
+}
+
+/// Decide the post-arm action for one [`backlog_work`] turn.
+///
+/// Only a fence wait whose `arm()` returned false (signalled before the callback attached) takes
+/// the immediate in-worker retry, and at most once per turn (`retries_left > 0`). Timed retries
+/// (`Next::Retry` / `Next::Later`) always end the turn with `Kick` so teardown boundaries remain
+/// intact.
+pub(crate) const fn backlog_arm_action(
+    is_wait: bool,
+    armed: bool,
+    needs_kick: bool,
+    retries_left: u8,
+) -> BacklogArmAction {
+    if is_wait {
+        if armed {
+            BacklogArmAction::Done
+        } else if retries_left > 0 {
+            BacklogArmAction::RetryNow
+        } else {
+            BacklogArmAction::Kick
+        }
+    } else if needs_kick {
+        BacklogArmAction::Kick
+    } else {
+        BacklogArmAction::Done
+    }
+}
+
 /// The backlog worker (`shim::Backlog`): publish what the queue's kept kicks no longer wait
 /// for, then wait for the next one's dependency.
 ///
@@ -7997,21 +8112,35 @@ struct Released {
 unsafe extern "C" fn backlog_work(ctx: *mut core::ffi::c_void) {
     // SAFETY: `ctx` is the queue, which stops the worker before it goes (`close_backlog`).
     let q = unsafe { &*ctx.cast::<Queue>() };
-    let next = q.publish_backlog();
-    match next {
-        Next::Retry => fsleep(Delta::from_micros(50)),
-        Next::Later => fsleep(Delta::from_micros((ABANDON_GRACE_NS / 1000) as i64)),
-        _ => {}
-    }
-    let g = q.inner.lock();
-    let Some(w) = g.worker.as_ref() else {
-        return;
-    };
-    match next {
-        Next::Wait(f) if w.arm(0, &f) => {}
-        Next::Wait2(a, b) if w.arm(0, &a) & w.arm(1, &b) => {}
-        Next::Wait(_) | Next::Wait2(..) | Next::Retry | Next::Later => w.kick(),
-        Next::Done | Next::Idle => {}
+    let mut retries_left = 1u8;
+    loop {
+        let next = q.publish_backlog();
+        match next {
+            Next::Retry => fsleep(Delta::from_micros(50)),
+            Next::Later => fsleep(Delta::from_micros((ABANDON_GRACE_NS / 1000) as i64)),
+            _ => {}
+        }
+        let g = q.inner.lock();
+        let Some(w) = g.worker.as_ref() else {
+            return;
+        };
+        let (is_wait, armed, needs_kick) = match next {
+            Next::Wait(f) => (true, w.arm(0, &f), false),
+            Next::Wait2(a, b) => (true, w.arm(0, &a) & w.arm(1, &b), false),
+            Next::Retry | Next::Later => (false, false, true),
+            Next::Done | Next::Idle => (false, false, false),
+        };
+        match backlog_arm_action(is_wait, armed, needs_kick, retries_left) {
+            BacklogArmAction::Done => return,
+            BacklogArmAction::RetryNow => {
+                retries_left -= 1;
+                drop(g);
+            }
+            BacklogArmAction::Kick => {
+                w.kick();
+                return;
+            }
+        }
     }
 }
 
@@ -8363,8 +8492,12 @@ impl Queue {
             u32::MAX,
             Some(watch),
         );
-        let worker =
-            shim::Backlog::new(backlog_work, Arc::as_ptr(&q).cast_mut().cast()).ok_or(ENOMEM)?;
+        let worker = shim::Backlog::new_with_util_min(
+            backlog_work,
+            Arc::as_ptr(&q).cast_mut().cast(),
+            q.fw.backlog_util_min(),
+        )
+        .ok_or(ENOMEM)?;
         /* G17P: work a restart kept is held for the worker's decision (`settle_restart`). */
         if !q.spec.is_classic() && !q.spec.is_m5_family() {
             q.stamp_slot.set_replay_worker(worker.as_raw());
@@ -11044,9 +11177,9 @@ impl Queue {
                             let desc_fw_va = sc.descriptors.gpu_va + desc_off as u64;
                             let desc_low_va = sc.desc_gva + desc_off as u64;
                             let rec_off = rslot * SKSM_COMP_REC_STRIDE;
-                            let cfg_va = sc.records.gpu_va + rec_off as u64;
-                            let pred_va = sc.records.gpu_va + (rec_off + 0x400) as u64;
-                            let ann_va = sc.records.gpu_va + (rec_off + 0x800) as u64;
+                            let (cfg_cpu, cfg_va) = sc.cfg_record(rslot);
+                            let pred_va = sc.records.gpu_va + (rec_off + SKSM_COMP_PRED_OFF) as u64;
+                            let ann_va = sc.records.gpu_va + (rec_off + SKSM_COMP_ANN_OFF) as u64;
                             let (ticks_cpu, ts_va) = sc.ticks(rslot);
                             /* G17P: the words a restart reads to tell whether it ran. */
                             if !is_m5 {
@@ -11202,14 +11335,18 @@ impl Queue {
                             }
 
                             /* Write QueueConfig (only when needed) & Announce/Notification records */
-                            // SAFETY: `rec_off + 0x840 <= records.size`; `ticks_cpu` has 0x10 bytes.
+                            // SAFETY: `rec_off + 0x840 <= records.size`; `ticks_cpu` has 0x10
+                            // bytes; `cfg_cpu` has `SKSM_QUEUE_CONFIG_BYTES` (`cfg_record`).
                             unsafe {
                                 let rbase = sc.records.cpu.add(rec_off);
                                 /* No ticks until this command's are written (`FwTimes`); the
                                  * publish below orders the stores. */
                                 core::ptr::write_bytes(ticks_cpu, 0, 0x10);
                                 if is_m5 || emit_cfg {
-                                    let cfg = core::slice::from_raw_parts_mut(rbase, 0xc0);
+                                    let cfg = core::slice::from_raw_parts_mut(
+                                        cfg_cpu,
+                                        SKSM_QUEUE_CONFIG_BYTES,
+                                    );
                                     cmd::encode_sksm_queue_config(
                                         cfg,
                                         sc.kick_gva,
@@ -13125,7 +13262,7 @@ impl Queue {
             if let Some((util_min, duration_ms)) = self.fw.syncobj_wait_hint() {
                 file.set_syncobj_wait_hint(util_min, duration_ms);
             } else if burst && n == 1 {
-                file.set_syncobj_wait_hint(512, 8);
+                file.set_syncobj_wait_hint(self.fw.wait_util_min(), 8);
             }
         }
         Ok(Next::Done)
