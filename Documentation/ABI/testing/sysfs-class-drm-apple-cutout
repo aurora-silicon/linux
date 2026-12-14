@@ -22,15 +22,66 @@ Contact:	dri-devel@lists.freedesktop.org
 Description:
 		Read-only outer corner radii of the built-in display's active
 		area. Present only when the panel describes its corner radii.
-		The file contains two space-separated unsigned integers, in
-		native panel pixels:
+		The file contains four space-separated unsigned integers, in
+		native full-panel pixels, clockwise from the upper-left corner:
 
-		top_radius bottom_radius
+		top_left top_right bottom_right bottom_left
 
-		Zero indicates sharp 90-degree corners. The radii are always
+		Zero indicates a sharp 90-degree corner. The radii are always
 		in the full-panel coordinate space; when notch-hidden mode
 		crops the top band, the active scanout starts below the top
 		corners.
+
+What:		/sys/class/drm/cardN-eDP-M/panel_geometry
+Date:		December 2026
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		Read-only full display geometry of the built-in panel, in
+		native full-panel pixels (origin at the upper-left corner of
+		the physical panel) plus physical dimensions for millimetre
+		conversion. Present whenever the panel describes its native
+		size in Device Tree. Each line is "<key> <values...>":
+
+		panel_width <px>
+			Full native panel width in pixels.
+		panel_height <px>
+			Full native panel height in pixels, including any
+			reserved notch rows.
+		width_mm <mm>
+			Physical active width of the full panel in millimetres
+			(0 if unknown).
+		height_mm <mm>
+			Physical active height of the full panel in millimetres
+			(0 if unknown).
+		adj_height_mm <mm>
+			Physical height below the reserved notch rows in
+			millimetres (0 when notch_rows is 0 or height_mm is 0).
+		ppi <ppi>
+			Native pixel density in pixels per inch, derived from
+			panel_width and width_mm (0 if width_mm is 0).
+		corner_radius <top_left> <top_right> <bottom_right> <bottom_left>
+			Outer active-area corner radii clockwise from upper-left
+			in native pixels (0 for sharp 90-degree corners).
+		notch_rows <px>
+			Number of reserved rows at the top edge omitted in
+			notch-free timing (0 when the panel has no notch).
+		safe_area <x> <y> <width> <height>
+			Unobstructed safe rectangle in full-panel native pixels.
+		cutout <x> <y> <width> <height> <top_radius> <bottom_radius> <join_left> <join_right>
+			Camera cutout bounding box, corner radii, and concave
+			top-edge join fillet radii in full-panel native pixels.
+			All eight fields are zero when the panel has no cutout.
+			A top-edge notch has y and top_radius zero and optional
+			non-zero join_left/join_right concave fillets where its
+			vertical walls meet the top edge; a floating pill has
+			y > 0, top_radius > 0, and join_left/join_right zero.
+		camera_above_active_area <0|1>
+			1 when the built-in camera sits in the bezel above the
+			active display area with no cutout, 0 otherwise.
+		scanout_offset_y <px>
+			Current vertical crop offset of the active scanout in
+			full-panel native pixels (0 in full-panel mode or on
+			non-notched displays; notch_rows in notch-hidden mode).
 
 What:		/sys/class/drm/cardN-eDP-M/camera_above_active_area
 Date:		December 2026

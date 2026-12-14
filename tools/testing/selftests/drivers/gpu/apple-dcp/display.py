@@ -687,8 +687,8 @@ def modes(root):
 
 
 def panel_corner_radius(root):
-    """Outer screen corner radius validation (dcp-notch.h) with and without
-    camera cutout geometry."""
+    """Full built-in panel geometry validation (dcp-notch.h): per-corner radii,
+    top-edge notch concave joins, floating pill, safe area insets, and PPI."""
     notch_h = (root / 'drivers/gpu/drm/apple/dcp-notch.h').read_text()
     return r'''
 #include <assert.h>
@@ -706,6 +706,11 @@ struct drm_display_mode {
 ''' + notch_h.replace('static inline ', 'static inline __attribute__((unused)) ') + r'''
 int main(void)
 {
+    struct dcp_panel_cutout air13 = {
+        .panel_width = 2560, .panel_height = 1664,
+        .x = 1125, .y = 0, .width = 310, .height = 58,
+        .top_radius = 0, .bottom_radius = 20,
+    };
     struct dcp_panel_cutout mbp16 = {
         .panel_width = 3456, .panel_height = 2234,
         .x = 1544, .y = 0, .width = 368, .height = 63,
@@ -718,30 +723,83 @@ int main(void)
     };
     struct dcp_panel_cutout none = {};
 
-    /* Valid panels with cutout geometry. */
-    assert(dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 39, 0, true }, &mbp16));
-    assert(dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 62, 62, true }, &k114));
-    assert(dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 0, 0, true }, &mbp16));
+    /* Valid full-panel geometries: Air 13 notch, Pro 16 notch, K114 pill, Neo, asymmetric. */
+    struct dcp_panel_geometry g_air13 = {
+        .panel_width = 2560, .panel_height = 1664,
+        .corners = { 34, 34, 0, 0, true },
+        .cutout_join_left = 9, .cutout_join_right = 9,
+        .safe_top = 64, .valid = true,
+    };
+    struct dcp_panel_geometry g_mbp16 = {
+        .panel_width = 3456, .panel_height = 2234,
+        .corners = { 39, 39, 0, 0, true },
+        .cutout_join_left = 10, .cutout_join_right = 10,
+        .safe_top = 74, .valid = true,
+    };
+    struct dcp_panel_geometry g_k114 = {
+        .panel_width = 3024, .panel_height = 1986,
+        .corners = { 62, 62, 62, 62, true },
+        .cutout_join_left = 0, .cutout_join_right = 0,
+        .safe_top = 96, .valid = true,
+    };
+    struct dcp_panel_geometry g_neo = {
+        .panel_width = 2408, .panel_height = 1506,
+        .corners = { 34, 34, 0, 0, true },
+        .valid = true,
+    };
+    struct dcp_panel_geometry g_asym = {
+        .panel_width = 2408, .panel_height = 1506,
+        .corners = { 40, 30, 10, 20, true },
+        .safe_top = 16, .safe_bottom = 8, .safe_left = 4, .safe_right = 4,
+        .valid = true,
+    };
+    assert(dcp_panel_geometry_valid(&g_air13, &air13, 64));
+    assert(dcp_panel_geometry_valid(&g_mbp16, &mbp16, 74));
+    assert(dcp_panel_geometry_valid(&g_k114, &k114, 96));
+    assert(dcp_panel_geometry_valid(&g_neo, &none, 0));
+    assert(dcp_panel_geometry_valid(&g_asym, &none, 0));
 
-    /* Valid panels without cutout geometry (Neo rounded top, classic/iMac square). */
-    assert(dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 34, 0, true }, &none));
-    assert(dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 0, 0, true }, &none));
-    assert(dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 512, 512, true }, NULL));
+    /* Standalone corner radius checks without panel dimensions. */
+    assert(dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 34, 34, 0, 0, true }, 0, 0));
+    assert(dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 512, 512, 512, 512, true }, 0, 0));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 34, 34, 0, 0, false }, 0, 0));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 513, 0, 0, 0, true }, 0, 0));
 
-    /* Unset descriptor is rejected. */
-    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 34, 0, false }, &none));
+    /* Per-corner overlap rejection (overflow-safe). */
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 1729, 1728, 0, 0, true }, 3456, 2234));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 0, 0, 1729, 1728, true }, 3456, 2234));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 1118, 0, 0, 1117, true }, 3456, 2234));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 0, 1118, 1117, 0, true }, 3456, 2234));
 
-    /* Bounds against cutout panel dimensions (no overlap or u32 wraparound). */
-    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 1729, 0, true }, &mbp16));
-    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 0, 1729, true }, &mbp16));
-    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 1118, 1117, true }, &mbp16));
-    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 2235, 0, true }, &mbp16));
+    /* Cutout join radius invariants: forbidden on pill / no-cutout, bounded on top-edge notch. */
+    assert(!dcp_panel_cutout_join_valid(1, 0, &k114, &g_k114.corners));
+    assert(!dcp_panel_cutout_join_valid(0, 1, &none, &g_neo.corners));
+    assert(!dcp_panel_cutout_join_valid(44, 10, &mbp16, &g_mbp16.corners));
+    assert(dcp_panel_cutout_join_valid(43, 43, &mbp16, &g_mbp16.corners));
+    assert(!dcp_panel_cutout_join_valid(10, 1506, &mbp16, &g_mbp16.corners));
 
-    /* Upper bound without cutout dimensions. */
-    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 513, 0, true }, &none));
-    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 0, 513, true }, &none));
+    /* Safe-area insets invariants. */
+    assert(!dcp_panel_safe_insets_valid(63, 0, 0, 0, 2560, 1664, 64));
+    assert(!dcp_panel_safe_insets_valid(1664, 0, 0, 0, 2560, 1664, 64));
+    assert(!dcp_panel_safe_insets_valid(64, 1600, 0, 0, 2560, 1664, 64));
+    assert(!dcp_panel_safe_insets_valid(64, 0, 1280, 1280, 2560, 1664, 64));
 
-    puts("PASS: panel corner radius validation with and without cutout geometry");
+    /* Panel-size mismatch with cutout is rejected. */
+    struct dcp_panel_geometry g_bad_size = g_air13;
+    g_bad_size.panel_width = 2562;
+    assert(!dcp_panel_geometry_valid(&g_bad_size, &air13, 64));
+
+    /* PPI derivation across all Mac panel families. */
+    assert(dcp_panel_ppi(3456, 345) == 254);
+    assert(dcp_panel_ppi(3024, 302) == 254);
+    assert(dcp_panel_ppi(2560, 290) == 224);
+    assert(dcp_panel_ppi(2880, 327) == 224);
+    assert(dcp_panel_ppi(2408, 279) == 219);
+    assert(dcp_panel_ppi(2560, 286) == 227);
+    assert(dcp_panel_ppi(4480, 522) == 218);
+    assert(dcp_panel_ppi(2560, 0) == 0);
+
+    puts("PASS: full panel geometry validation (per-corner radii, notch joins, pill, safe area, PPI)");
     return 0;
 }
 '''
