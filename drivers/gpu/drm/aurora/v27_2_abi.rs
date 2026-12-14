@@ -988,7 +988,7 @@ pub(crate) fn spare_buffer(published: u64, slot: usize) -> bool {
 /// Whether slot `slot`'s last published command used its second buffer: the complement of
 /// [`spare_buffer`], used by retirement and registration queries to inspect the published
 /// tracking record and cursor while leaving the spare untouched.
-pub(crate) fn published_buffer(published: u64, slot: usize) -> bool {
+pub(crate) const fn published_buffer(published: u64, slot: usize) -> bool {
     published & (1 << slot) != 0
 }
 
