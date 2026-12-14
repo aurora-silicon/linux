@@ -47,7 +47,10 @@ struct dev_pm_ops {
  pm_fn suspend,resume,freeze,thaw,poweroff,restore;
  pm_fn suspend_noirq,resume_noirq,freeze_noirq,thaw_noirq,poweroff_noirq,restore_noirq;
 };
-static bool apple_dart_hib_defer_reimport(void *node){return false;}
+static bool hib_defer;
+static bool apple_dart_hib_defer_reimport(void *node){return hib_defer;}
+static unsigned display_irq_disabled;
+static void apple_dart_display_irq_disable(struct apple_dart *d){assert(d);display_irq_disabled++;}
 static int pm_runtime_resume_and_get(struct device *d){assert(0);return 0;}
 static void apple_dart_reimport_locked(struct apple_dart *d){assert(0);}
 static void pm_runtime_put(struct device *d){assert(0);}
@@ -98,8 +101,15 @@ int main(void){
  assert(pm->freeze(&d)==7&&!d.awake&&!pm->freeze_noirq(&d));
  assert(!pm->thaw_noirq(&d)&&pm->thaw(&d)==8);
  assert(pm->poweroff(&d)==7&&!d.awake&&!pm->poweroff_noirq(&d));
- assert(!pm->restore_noirq(&d)&&pm->restore(&d)==8);
+ assert(!pm->restore_noirq(&d)&&pm->restore(&d)==8&&!display_irq_disabled);
  assert(forced_suspend==2&&forced_resume==2);
+ // Deferred display/locked S4 restore masks the shared fault IRQ until consumer power-up.
+ a.display_unpowered=true;a.restore_pending=false;
+ assert(!pm->restore(&d)&&a.restore_pending&&display_irq_disabled==1&&forced_resume==2);
+ a.display_unpowered=false;a.restore_pending=false;
+ a.locked=true;hib_defer=true;
+ assert(!pm->restore(&d)&&a.restore_pending&&display_irq_disabled==2&&forced_resume==2);
+ a.locked=false;hib_defer=false;a.restore_pending=false;
  assert(pm->freeze_noirq==apple_dart_sys_suspend_noirq&&pm->thaw_noirq==apple_dart_sys_resume_noirq);
  assert(pm->poweroff_noirq==apple_dart_sys_suspend_noirq&&pm->restore_noirq==apple_dart_sys_resume_noirq);
  a.keep_live=false;
