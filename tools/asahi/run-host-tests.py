@@ -1174,6 +1174,7 @@ ASAHI_TESTS = {
                                    'skip-error-zero-owner-check', 'skip-fail-unpublished-release'), []),
     'g17-idle-open-compute-vacate-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-claimed-guard', 'skip-kill-guard',
+                                   'skip-channel-error-guard', 'skip-config-guard',
                                    'ignore-vacancy-pending', 'ignore-idle-timeout',
                                    'skip-pressure-vacate', 'skip-idle-open-vacate',
                                    'propagate-ebusy-pressure', 'propagate-ebusy-idle',

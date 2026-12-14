@@ -84,6 +84,14 @@ def build_fixture(compute_src, runtime_src, mutation=None):
         )
     elif mutation == 'skip-kill-guard':
         cand_fn = cand_fn.replace('&& !self.kill_unfinished()', '')
+    elif mutation == 'skip-channel-error-guard':
+        replaced = cand_fn.replace('&& !self.channel_error', '')
+        assert replaced != cand_fn, 'skip-channel-error-guard had no effect'
+        cand_fn = replaced
+    elif mutation == 'skip-config-guard':
+        replaced = cand_fn.replace('&& self.configuration.is_none()', '')
+        assert replaced != cand_fn, 'skip-config-guard had no effect'
+        cand_fn = replaced
     elif mutation == 'ignore-vacancy-pending':
         pressure_fn = pressure_fn.replace('.any(|queue| queue.vacancy_pending())', '.any(|_| false)')
     elif mutation == 'ignore-idle-timeout':
@@ -169,6 +177,9 @@ struct Queue {{
     primary: bool,
     shareable: bool,
     pool: Pool,
+    channel_error: bool,
+    configuration: Option<()>,
+    needs_fresh_backing: bool,
     kill_unfinished: bool,
     vacancy_pending: bool,
     last_published: u64,
@@ -185,6 +196,9 @@ impl Queue {{
             primary: true,
             shareable: true,
             pool: Pool {{ populated: true }},
+            channel_error: false,
+            configuration: None,
+            needs_fresh_backing: false,
             kill_unfinished: false,
             vacancy_pending: false,
             last_published,
@@ -274,22 +288,36 @@ impl Registry {{
 fn main() {{
     let init = InitData;
 
-    // 1. Pressure reclaim picks oldest eligible idle open queue, skipping claimed/killed/excluded/teardown.
+    // 1. Pressure reclaim picks oldest eligible idle open queue, skipping
+    //    claimed/killed/channel_error/configuring/needs_fresh_backing/excluded/teardown.
     {{
         let mut q_claimed = Queue::new(10, 1, 1, true); // oldest but compute_claimed -> must skip
         let mut q_killed = Queue::new(11, 2, 2, false);
         q_killed.kill_unfinished = true; // kill in flight -> must skip
+        let mut q_cherr = Queue::new(16, 8, 2, false);
+        q_cherr.channel_error = true; // channel error ack pending -> must keep owner & backing
+        let mut q_cfg = Queue::new(17, 9, 2, false);
+        q_cfg.configuration = Some(()); // configuration in flight -> must skip
+        let mut q_fresh = Queue::new(18, 10, 2, false);
+        q_fresh.needs_fresh_backing = true; // needs fresh backing -> must skip
         let mut q_teardown = Queue::new(12, 3, 3, false);
         q_teardown.context = Some(Arc::new(Context {{ claimed: AtomicBool::new(false), releasing: true }}));
         let q_excluded = Queue::new(13, 4, 4, false); // exclude_owner = Some(4)
         let q_oldest_ok = Queue::new(14, 5, 10, false); // oldest eligible -> MUST be chosen
         let q_newer_ok = Queue::new(15, 6, 20, false);
-        let mut reg = Registry::new(vec![q_claimed, q_killed, q_teardown, q_excluded, q_oldest_ok, q_newer_ok]);
+        let mut reg = Registry::new(vec![
+            q_claimed, q_killed, q_cherr, q_cfg, q_fresh, q_teardown, q_excluded, q_oldest_ok, q_newer_ok,
+        ]);
 
         assert_eq!(reg.vacate_shareable_compute_pool(&init, Some(4)).unwrap(), 1);
         assert!(reg.compute_queue_mut(14).unwrap().vacated, "oldest eligible queue 14 must be vacated");
         assert!(!reg.compute_queue_mut(10).unwrap().vacated, "claimed queue 10 must not be vacated");
         assert!(!reg.compute_queue_mut(11).unwrap().vacated, "kill-unfinished queue 11 must not be vacated");
+        assert!(!reg.compute_queue_mut(16).unwrap().vacated, "channel_error queue 16 must not be vacated");
+        assert_eq!(reg.compute_queue_mut(16).unwrap().owner, Some(8), "channel_error queue must keep owner");
+        assert!(!reg.compute_queue_mut(17).unwrap().vacated, "configuring queue 17 must not be vacated");
+        assert_eq!(reg.compute_queue_mut(17).unwrap().owner, Some(9), "configuring queue must keep owner");
+        assert!(!reg.compute_queue_mut(18).unwrap().vacated, "needs_fresh_backing queue 18 must not be vacated");
         assert!(!reg.compute_queue_mut(12).unwrap().vacated, "teardown queue 12 must not be vacated");
         assert!(!reg.compute_queue_mut(13).unwrap().vacated, "excluded owner 4 must not be vacated");
         assert!(!reg.compute_queue_mut(15).unwrap().vacated, "only one queue vacated per pass");
@@ -404,6 +432,8 @@ def main():
         choices=(
             'skip-claimed-guard',
             'skip-kill-guard',
+            'skip-channel-error-guard',
+            'skip-config-guard',
             'ignore-vacancy-pending',
             'ignore-idle-timeout',
             'skip-pressure-vacate',
