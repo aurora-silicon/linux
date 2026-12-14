@@ -2395,8 +2395,19 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t600x = {
 	.floor_all_clients = true,
 };
 
+/*
+ * T6020/T6021 (M2 Pro/Max), from their PMP tables: the T6031 apertures
+ * (SOC-DEV-PS-REQ 0x200, SOC-DEV-PS-ACK 0x208, SOC-DEV-DVFS 0x210..0x23f,
+ * DVFS-STATE 0x8). EACC0, PACC0 and PACC1 own SOC-DEV-DVFS entries 0 to 2, in
+ * soc-device record order, and macOS's sleep entry on J414s publishes a valid
+ * level 0 to all three, so a CPU memory floor is stored to each. Only PACC0 and
+ * PACC1 are in the soc-device PS group; their PS requests are claimed as on
+ * T6031. T6022 adds a second die's clusters, which this floor does not cover.
+ */
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t602x = {
 	PMP_PTD_OFFSETS(0x200, 0x208),
+	.floor_ordered_slots = true,
+	.floor_all_clients = true,
 };
 
 /*

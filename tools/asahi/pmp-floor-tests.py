@@ -964,6 +964,10 @@ static const struct apple_pmp_report_offsets offs = {
 };
 /* T6030: ID-ordered records, but the legacy floor admission. */
 static const struct apple_pmp_report_offsets offs_t6030 = { .status = 0x10, .devices_ordered = true };
+/* T602x: the T6031 apertures and ordered slots, without the record-ID order. */
+static const struct apple_pmp_report_offsets offs_t602x = {
+	.status = 0x10, .actual = 0x2080, .tgt_read = 0x2000, .floor_ordered_slots = true,
+};
 static struct apple_pmp_report rep = { regs, &offs };
 static struct pmp_floor f;
 
@@ -1107,6 +1111,35 @@ int main(void)
 	put32(sdev + 10 * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_DVFS, 0);
 	poll();
 	assert(f.admitted && !f.why && f.layout.clients == 3);
+
+	/*
+	 * J414c (T6021): seven records without a DVFS slot, then EACC0, PACC0,
+	 * PACC1 and AGX. Its PS group holds both P clusters but not EACC0: the
+	 * word goes to all three entries, and only the P clusters are claimed.
+	 */
+	reset();
+	memset(sdev, 0, sizeof(sdev));
+	{
+		static const char *names[] = { "DCS", "AMCC", "IOA0", "IOA1", "IOA2", "IOA3", "IOA6",
+					       "EACC0", "PACC0", "PACC1", "AGX", "ANE0", "ISP0", "DISP0" };
+
+		for (int i = 0; i < 14; i++) {
+			put32(sdev + i * PMP_FLOOR_REC_SIZE, i + 1);
+			memcpy(sdev + i * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_NAME, names[i], strlen(names[i]));
+			if (i >= 7)
+				put32(sdev + i * PMP_FLOOR_REC_SIZE + PMP_FLOOR_REC_DVFS, i == 12 ? 1 : 2);
+		}
+	}
+	rep.offsets = &offs_t602x;
+	group = 0x07fffe01e3ffff00ULL;
+	regs[offs_t602x.status / 8] = PMP_REPORT_READY;
+	regs[0x80 / 8] = 0x1234;
+	poll();
+	assert(f.admitted && !f.why && f.layout.clients == 3 && f.others == 2 && !warns);
+	assert((char *)f.update == (char *)regs + 0x11088);
+	assert((char *)f.other[0] == (char *)regs + 0x11080 && (char *)f.other[1] == (char *)regs + 0x11090);
+	assert(f.ps_mask == (BIT_ULL(8) | BIT_ULL(9)) && f.ps_claimed == f.ps_mask);
+	assert(regs[offs_t602x.tgt_read / 8] == f.ps_mask);
 
 	printf("pmp-floor: start worker transient DVFS-STATE retry passed\n");
 	return 0;
