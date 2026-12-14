@@ -63,6 +63,16 @@ pub(crate) const CHIP_F_M5_COMPUTE_RESOURCES: u32 = 1 << 8;
 /// `powered: Some(0x648)`, `idle_power_off: true`, which the T8132 runs). The G15S 26B123 layout
 /// keeps the GPU powered instead, without that byte (g16/hw.rs:497-517).
 pub(crate) const CHIP_F_IDLE_POWER_OFF: u32 = 1 << 9;
+/// Invalidate UAT ranges one page at a time (`tlbi vae1os`, stock `UatQuirks::page_tlbi`).
+pub(crate) const CHIP_F_PAGE_TLBI: u32 = 1 << 10;
+/// Store GPU-only client/lower-table leaves as AP 0 with PXN=read / UXN=write (stock
+/// `UatQuirks::native_gpu_permissions`).
+pub(crate) const CHIP_F_NATIVE_GPU_PERMS: u32 = 1 << 11;
+/// Single-ASC SKSM 26B123 (`V25F84`/`V25G83`) firmware protocol (M4 Pro T6040 on macOS 27.2):
+/// merged-root InitData, status-word InitAck, Mailbox KSM queue registration, `V25F84` compute
+/// and `V25G83` render register programs, `InitBufferManager` lead command, and `0x13` scheduler
+/// state release.
+pub(crate) const CHIP_F_SKSM_V26B123: u32 = 1 << 12;
 
 /// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
 /// page whether it is powered, under the handoff lock (stock g16/hw.rs:1155-1159).
@@ -779,6 +789,20 @@ impl ChipSpec {
         self.hal_gen >= 300
     }
 
+    /// Whether the GPU runs the single-ASC SKSM 26B123 (`V25F84`/`V25G83`) firmware protocol
+    /// (M4 Pro T6040 on macOS 27.2).
+    #[inline]
+    pub(crate) const fn is_sksm_v26b123(&self) -> bool {
+        self.has_flag(CHIP_F_SKSM_V26B123)
+    }
+
+    /// Whether SKSM render targets carry the multi-cluster GTP tiler parameter slices
+    /// (`gtp[1,2,4,5,6,7]`) after the TPC: M5 HAL300 and 2-cluster T6040 `V25G83`.
+    #[inline]
+    pub(crate) const fn has_sksm_gtp_slices(&self) -> bool {
+        self.is_m5_family() || self.is_sksm_v26b123()
+    }
+
     /// Whether cross-queue compute firmware waits require DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
     /// (the M5 boards that take firmware cross-queue waits; g17/runtime/backend.rs:184-186).
     pub(crate) fn compute_visible_completion(&self) -> bool {
@@ -913,6 +937,46 @@ static MMIO_PROFILE_G16G: MmioProfile = MmioProfile {
     force_rw_pte: false,
     empty_rw_mask: 0,
 };
+
+static MMIO_G16S_WINS: [MmioWin; 25] = [
+    w(0, 1, true, false, 0x5_0241_4000, 0x04000, 0, 0),
+    w(3, 4, true, false, 0x2_201c_4000, 0x18000, 0x200_0000, 0),
+    w(4, 1, false, false, 0x5_0244_c000, 0x04000, 0, 0),
+    w(9, 1, true, false, 0x5_003d_0000, 0x04000, 0, 0),
+    w(10, 1, false, false, 0x5_003c_0000, 0x04000, 0, 0),
+    w(11, 1, true, false, 0x5_003d_8000, 0x04000, 0, 0),
+    w(12, 1, true, false, 0x4_8565_c000, 0x04000, 0, 0),
+    w(14, 1, false, false, 0x5_0040_0000, 0x10000, 0, 0),
+    w(15, 1, false, false, 0x5_0cdc_0000, 0x04000, 0, 0),
+    w(17, 1, true, true, 0x0000_0000, 0x21400, 0, 0),
+    w(20, 4, true, false, 0x2_8b00_0000, 0x40000, 0x20_0000, 0),
+    w(22, 1, true, false, 0x2_8900_0000, 0x08000, 0, 0),
+    w(26, 1, true, true, 0x00d0_4000, 0x08000, 0, 0x00d0_4000),
+    w(28, 1, true, true, 0x00d5_8000, 0x08000, 0, 0x00d5_8000),
+    w(29, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
+    w(31, 1, true, true, 0x00d4_0000, 0x04000, 0, 0x00d4_0000),
+    w(32, 1, true, true, 0x00d6_0000, 0x20000, 0, 0x00d6_0000),
+    w(33, 1, true, true, 0x00d4_4000, 0x04000, 0, 0x00d4_4000),
+    w(34, 1, true, true, 0x00d4_c000, 0x00200, 0, 0x00d4_c000),
+    w(35, 1, true, true, 0x00e0_0000, 0x04000, 0, 0x00e0_0000),
+    w(37, 1, true, true, 0x00e4_0000, 0x04000, 0, 0x00e4_0000),
+    w(39, 1, true, true, 0x00e0_8000, 0x08000, 0, 0),
+    w(40, 1, true, true, 0x00e1_c000, 0x04000, 0, 0x00e1_c000),
+    w(41, 1, true, true, 0x00e1_f800, 0x04000, 0, 0),
+    w(43, 1, true, true, 0x00e6_0000, 0x00058, 0, 0x00e6_0000),
+];
+static MMIO_PROFILE_G16S: MmioProfile = MmioProfile {
+    windows: &MMIO_G16S_WINS,
+    max_slots: 60,
+    force_rw_pte: false,
+    empty_rw_mask: 0,
+};
+
+static AON_PTD_G16S: [[u32; 3]; 3] = [
+    [0x6730_5452, 0x006b_0001, 0x0000_1401], /* g0TR */
+    [0x6731_5452, 0x00b5_0001, 0x0000_1401], /* g1TR */
+    [0x7230_5452, 0x00c1_0001, 0x0000_1401], /* r0TR */
+];
 
 static MMIO_G17P_WINS: [MmioWin; 18] = [
     w(0, 1, true, false, 0x3_0101_4000, 0x04000, 0, 0),
@@ -1181,14 +1245,23 @@ const fn sksm_spec(
         flags,
         first_user_asid: first_asid,
         last_user_asid: last_asid,
-        /* 64 KiB tiles on M5 only; stock programs 48 KiB on the A18 Pro
-         * (g17/fw/variant.rs:194). */
-        max_tile_buffer_bytes: if m5.is_some() { 65536 } else { 49152 },
-        /* M5: stock reports 0, nobody having measured how many mesh workgroups an M5 runs at
-         * once (hw/t6050.rs:53, t8142.rs:51; g17/mod.rs:274-277): userspace takes the bound as
-         * the slots of its mesh spill pool, and a bound too low can deadlock its mesh shaders,
-         * so with 0 it refuses the mesh shaders that would spill. */
-        max_mesh_workgroups: if hal_gen >= 300 { 0 } else { 1024 },
+        /* 64 KiB tiles on M5, 32 KiB on T6040 (G16S), 48 KiB on A18 Pro
+         * (stock g17/fw/variant.rs:194,239). */
+        max_tile_buffer_bytes: if m5.is_some() {
+            65536
+        } else if (flags & CHIP_F_SKSM_V26B123) != 0 {
+            32768
+        } else {
+            49152
+        },
+        /* M5: stock reports 0; T6040: measured 256 (stock hw/t6040.rs:87); A18 Pro: 1024. */
+        max_mesh_workgroups: if hal_gen >= 300 {
+            0
+        } else if (flags & CHIP_F_SKSM_V26B123) != 0 {
+            256
+        } else {
+            1024
+        },
         vm_compute_pipes: 0,
         max_power_budget,
         vm_start: VM_START_DEFAULT,
@@ -1205,7 +1278,7 @@ const fn sksm_spec(
     }
 }
 
-pub(crate) static CHIPS: [ChipSpec; 6] = [
+pub(crate) static CHIPS: [ChipSpec; 7] = [
     classic_42(
         "Apple G15S (M3 Pro)",
         0x6030,
@@ -1234,6 +1307,29 @@ pub(crate) static CHIPS: [ChipSpec; 6] = [
         CLASSIC_VM_COMPUTE_PIPES as u8,
         0x03_0000_0000,
         &MMIO_PROFILE_G16G,
+    ),
+    /* M4 Pro (T6040, G16S) on macOS 27.2 (26B123) single-ASC SKSM firmware. */
+    sksm_spec(
+        "Apple G16S (M4 Pro)",
+        0x6040,
+        16,
+        'S',
+        200,
+        TIER_HAL200,
+        CHIP_F_RAY_TRAVERSAL
+            | CHIP_F_CLEAN_TABLES
+            | CHIP_F_PAGE_TLBI
+            | CHIP_F_NATIVE_GPU_PERMS
+            | CHIP_F_SKSM_V26B123,
+        5,
+        62,
+        0,
+        0,
+        0,
+        0x02_8800_0000,
+        &MMIO_PROFILE_G16S,
+        &AON_PTD_G16S,
+        None,
     ),
     sksm_spec(
         "Apple G17P (A18 Pro)",
@@ -1545,6 +1641,242 @@ pub(crate) struct OppTable {
     pub(crate) aux_volt1_mv: [u32; 16],
     /// The HW data's main-domain rows on a board with its own table (`OppTable::load_m5_rows`).
     pub(crate) m5_rows: Option<M5PerfRows>,
+    /// Validated v2 loader calibration for single-ASC T6040 (26B123) GPUs.
+    pub(crate) t6040_cal: Option<T6040Calibration>,
+}
+
+/// Validated per-chip v2 calibration supplied by the boot loader for two-cluster T6040 GPUs
+/// (stock `g17/calibration.rs`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct T6040Calibration {
+    pub(crate) states_a: [u8; 11],
+    pub(crate) states_b: [u8; 11],
+    pub(crate) relative_a: [u32; 11],
+    pub(crate) relative_b: [u32; 11],
+    pub(crate) sram_min_mv: u32,
+    pub(crate) leakage: [u32; 56],
+    pub(crate) max_power_mw: u32,
+    pub(crate) core_mask: u32,
+    pub(crate) opp_freq_mhz: [u32; 16],
+    pub(crate) opp_volt_mv: [[u32; 2]; 16],
+    pub(crate) cs_count: usize,
+    pub(crate) cs_freq_mhz: [u32; 16],
+    pub(crate) cs_volt_mv: [u32; 16],
+    pub(crate) afr_count: usize,
+    pub(crate) afr_freq_mhz: [u32; 16],
+    pub(crate) afr_volt_mv: [u32; 16],
+}
+
+impl T6040Calibration {
+    fn validate_active(values: [u32; 16]) -> Result<[u32; 11], kernel::error::Error> {
+        if values[11..].iter().any(|&v| v != 0) {
+            return Err(kernel::error::code::EINVAL);
+        }
+        let mut out = [0u32; 11];
+        out.copy_from_slice(&values[..11]);
+        Ok(out)
+    }
+
+    fn validate_map(values: [u32; 16]) -> Result<[u8; 11], kernel::error::Error> {
+        let active = Self::validate_active(values)?;
+        if active[0] != 0
+            || active[10] != 15
+            || active.iter().any(|&v| v >= 16)
+            || active.windows(2).any(|p| p[0] >= p[1])
+        {
+            return Err(kernel::error::code::EINVAL);
+        }
+        let mut out = [0u8; 11];
+        for (dst, src) in out.iter_mut().zip(active.iter()) {
+            *dst = *src as u8;
+        }
+        Ok(out)
+    }
+
+    fn validate_relative(values: &[u32; 11]) -> bool {
+        values[0] == 0
+            && values[10] == 100
+            && values.windows(2).all(|p| p[0] <= p[1] && p[1] <= 100)
+    }
+
+    fn read_aux_domain(
+        dev: *mut bindings::device,
+        table: &CStr,
+    ) -> Result<(usize, [u32; 16], [u32; 16]), kernel::error::Error> {
+        let buf = LoaderOppsBuf::read(dev, table)?;
+        if buf.n < 2 || buf.n > 16 || buf.hz[0] != 0 {
+            return Err(kernel::error::code::EINVAL);
+        }
+        let mut freq = [0u32; 16];
+        let mut volt = [0u32; 16];
+        let mut prev = 0u32;
+        for i in 1..buf.n {
+            if buf.cells[i] < 1 {
+                return Err(kernel::error::code::EINVAL);
+            }
+            let mhz = (buf.hz[i] / 1_000_000) as u32;
+            let uv = buf.core_uv[i][0];
+            if mhz <= prev || !(400_000..=1_300_000).contains(&uv) {
+                return Err(kernel::error::code::EINVAL);
+            }
+            freq[i] = mhz;
+            volt[i] = uv / 1000;
+            prev = mhz;
+        }
+        volt[0] = volt[1];
+        Ok((buf.n, freq, volt))
+    }
+
+    /// Read and validate mandatory v2 calibration for a two-cluster T6040 GPU (stock
+    /// `Calibration::read` + `check_cores` + `check_perf_opps`, g17/calibration.rs).
+    pub(crate) fn load(
+        dev: *mut bindings::device,
+        topo: &Topology,
+    ) -> Result<Self, kernel::error::Error> {
+        use kernel::error::code::EINVAL;
+        let mut version = [0u32; 1];
+        if shim::of_read_u32_array(dev, c"apple,t6040-handoff-version", &mut version) != 0
+            || version[0] != 2
+        {
+            return Err(EINVAL);
+        }
+        let mut core_mask = [0u32; 1];
+        if shim::of_read_u32_array(dev, c"apple,core-mask", &mut core_mask) != 0
+            || core_mask[0] == 0
+            || (core_mask[0] & !0xfffff) != 0
+        {
+            return Err(EINVAL);
+        }
+        if topo.num_clusters_total != 2
+            || topo.core_masks[0] != u64::from(core_mask[0] & 0x3ff)
+            || topo.core_masks[1] != u64::from((core_mask[0] >> 10) & 0x3ff)
+        {
+            return Err(EINVAL);
+        }
+        let mut max_power = [0u32; 1];
+        let mut base_pstate = [0u32; 1];
+        if shim::of_read_u32_array(dev, c"apple,max-power-mw", &mut max_power) != 0
+            || !(1..=200_000).contains(&max_power[0])
+            || shim::of_read_u32_array(dev, c"apple,perf-base-pstate", &mut base_pstate) != 0
+            || base_pstate[0] != 1
+        {
+            return Err(EINVAL);
+        }
+        let mut map_a_raw = [0u32; 16];
+        let mut map_b_raw = [0u32; 16];
+        let mut rel_a_raw = [0u32; 16];
+        let mut rel_b_raw = [0u32; 16];
+        if shim::of_read_u32_array(dev, c"apple,perf-map-a", &mut map_a_raw) != 0
+            || shim::of_read_u32_array(dev, c"apple,perf-map-b", &mut map_b_raw) != 0
+            || shim::of_read_u32_array(dev, c"apple,perf-relative-a", &mut rel_a_raw) != 0
+            || shim::of_read_u32_array(dev, c"apple,perf-relative-b", &mut rel_b_raw) != 0
+        {
+            return Err(EINVAL);
+        }
+        let states_a = Self::validate_map(map_a_raw)?;
+        let states_b = Self::validate_map(map_b_raw)?;
+        let relative_a = Self::validate_active(rel_a_raw)?;
+        let relative_b = Self::validate_active(rel_b_raw)?;
+        if !Self::validate_relative(&relative_a)
+            || !Self::validate_relative(&relative_b)
+            || relative_b[1] != 0
+        {
+            return Err(EINVAL);
+        }
+
+        let mut core_leak = [0u32; 2];
+        let mut sram_leak = [0u32; 2];
+        let mut cs_leak = [0u32; 1];
+        let mut afr_leak = [0u32; 1];
+        if shim::of_read_u32_array(dev, c"apple,core-leak-coef", &mut core_leak) != 0
+            || shim::of_read_u32_array(dev, c"apple,sram-leak-coef", &mut sram_leak) != 0
+            || shim::of_read_u32_array(dev, c"apple,cs-leak-coef", &mut cs_leak) != 0
+            || shim::of_read_u32_array(dev, c"apple,afr-leak-coef", &mut afr_leak) != 0
+        {
+            return Err(EINVAL);
+        }
+        if core_leak
+            .iter()
+            .chain(sram_leak.iter())
+            .chain(cs_leak.iter())
+            .chain(afr_leak.iter())
+            .any(|&v| !(0x3f80_0000..0x4780_0000).contains(&v))
+        {
+            return Err(EINVAL);
+        }
+        let mut leakage = [0u32; 56];
+        leakage[0] = core_leak[0];
+        leakage[1] = core_leak[1];
+        leakage[32] = sram_leak[0];
+        leakage[33] = sram_leak[1];
+        leakage[52] = cs_leak[0];
+        leakage[54] = afr_leak[0];
+
+        /* Main 16-state 2-cell OPP table (operating-points-v2). */
+        let main = LoaderOppsBuf::read(dev, c"operating-points-v2")?;
+        if main.n != 16 || main.hz[0] != 0 || main.cells[..16].iter().any(|&c| c != 2) {
+            return Err(EINVAL);
+        }
+        let mut opp_freq_mhz = [0u32; 16];
+        let mut opp_volt_mv = [[0u32; 2]; 16];
+        for i in 0..16 {
+            opp_freq_mhz[i] = (main.hz[i] / 1_000_000) as u32;
+            opp_volt_mv[i][0] = main.core_uv[i][0] / 1000;
+            opp_volt_mv[i][1] = main.core_uv[i][1] / 1000;
+        }
+        for sel in [&states_a, &states_b] {
+            let mut prev = 0u64;
+            for &idx in &sel[1..] {
+                let i = usize::from(idx);
+                let mhz = main.hz[i] / 1_000_000;
+                if mhz <= prev
+                    || !(400_000..=1_300_000).contains(&main.core_uv[i][0])
+                    || !(400_000..=1_300_000).contains(&main.core_uv[i][1])
+                {
+                    return Err(EINVAL);
+                }
+                prev = mhz;
+            }
+        }
+        let base_freq = u64::from(opp_freq_mhz[usize::from(states_a[1])]);
+        let top_freq = u64::from(opp_freq_mhz[usize::from(states_a[10])]);
+        if top_freq <= base_freq {
+            return Err(EINVAL);
+        }
+        for (i, &idx) in states_a.iter().enumerate() {
+            let freq = u64::from(opp_freq_mhz[usize::from(idx)]);
+            let expected = if i < 1 {
+                0
+            } else {
+                100 * (freq - base_freq) / (top_freq - base_freq)
+            };
+            if u64::from(relative_b[i]) != expected {
+                return Err(EINVAL);
+            }
+        }
+
+        let (cs_count, cs_freq_mhz, cs_volt_mv) = Self::read_aux_domain(dev, c"apple,cs-opp")?;
+        let (afr_count, afr_freq_mhz, afr_volt_mv) = Self::read_aux_domain(dev, c"apple,afr-opp")?;
+
+        Ok(Self {
+            states_a,
+            states_b,
+            relative_a,
+            relative_b,
+            sram_min_mv: 810,
+            leakage,
+            max_power_mw: max_power[0],
+            core_mask: core_mask[0],
+            opp_freq_mhz,
+            opp_volt_mv,
+            cs_count,
+            cs_freq_mhz,
+            cs_volt_mv,
+            afr_count,
+            afr_freq_mhz,
+            afr_volt_mv,
+        })
+    }
 }
 
 /// Why the boot loader's operating points were not taken (stock `g17/fw/m5/initdata.rs`
@@ -1832,6 +2164,18 @@ impl OppTable {
         self.m5_rows = Some(rows);
     }
 
+    /// Load mandatory v2 loader calibration for T6040 (26B123), failing closed on any missing or
+    /// invalid property.
+    pub(crate) fn load_t6040_calibration(
+        &mut self,
+        dev: *mut bindings::device,
+        topo: &Topology,
+    ) -> Result<(), kernel::error::Error> {
+        let cal = T6040Calibration::load(dev, topo)?;
+        self.t6040_cal = Some(cal);
+        Ok(())
+    }
+
     pub(crate) fn load(dev: *mut bindings::device, is_classic: bool, sram_floor_mv: u32) -> Self {
         const DEF_FREQ: [u32; 9] = [0, 338, 444, 618, 796, 924, 1056, 1200, 1380];
         const DEF_VOLT: [u32; 9] = [600, 600, 620, 650, 690, 730, 780, 840, 900];
@@ -1853,6 +2197,7 @@ impl OppTable {
             aux_volt0_mv: [0; 16],
             aux_volt1_mv: [0; 16],
             m5_rows: None,
+            t6040_cal: None,
         };
 
         /* Classic 27.2 (G15/G16): prefer preserved bootloader ADT `/arm-io/sgx` first so

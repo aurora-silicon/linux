@@ -1248,7 +1248,10 @@ impl Vm {
         let (scratch_page_cpu, scratch_page_dma) = shim::pt_alloc(raw_dev).ok_or(ENOMEM)?;
         shim::clean_range(scratch_page_cpu, PAGE_SIZE);
         let pt = match PgTable::new_user(raw_dev) {
-            Ok(pt) => pt,
+            Ok(mut pt) => {
+                pt.native_gpu = spec.has_flag(crate::chip::CHIP_F_NATIVE_GPU_PERMS);
+                pt
+            }
             Err(e) => {
                 shim::dma_free(raw_dev, PAGE_SIZE, scratch_page_cpu, scratch_page_dma);
                 return Err(e);

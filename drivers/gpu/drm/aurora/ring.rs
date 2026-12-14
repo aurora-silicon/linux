@@ -136,7 +136,9 @@ impl RenderLimits {
             render_flags,
             compute_flags,
             attachments: spec.is_m5_family() || spec.is_classic(),
-            compute_attachments: !spec.is_classic() && !spec.is_m5_family(),
+            compute_attachments: !spec.is_classic()
+                && !spec.is_m5_family()
+                && !spec.is_sksm_v26b123(),
             render_prior: spec.render_pairs() > 1,
             ray: rt_tier(spec),
             render_ray: render_ray(spec),

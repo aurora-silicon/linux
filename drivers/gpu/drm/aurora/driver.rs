@@ -128,6 +128,7 @@ kernel::of_device_table!(
     [
         (of::DeviceId::new(c"apple,agx-t6030"), 0x6030u32),
         (of::DeviceId::new(c"apple,agx-t8132"), 0x8132u32),
+        (of::DeviceId::new(c"apple,agx-t6040"), 0x6040u32),
         (of::DeviceId::new(c"apple,agx-t8140"), 0x8140u32),
         /* Every T6050 GPU node lists one of these (an M5 Max's starts with
          * "apple,agx-g17c"); the ID registers select the board (stock driver.rs:218-224). */
@@ -299,6 +300,24 @@ impl platform::Driver for AuroraPlatformDriver {
                         board.board,
                     ),
                     None => {}
+                }
+            } else if spec.is_sksm_v26b123() {
+                opp.load_t6040_calibration(raw_dev, &topo).inspect_err(|e| {
+                    dev_err!(
+                        dev,
+                        "Aurora GPU: T6040 v2 loader calibration missing or invalid ({:?})\n",
+                        e
+                    );
+                })?;
+                if let Some(cal) = opp.t6040_cal {
+                    dev_info!(
+                        dev,
+                        "Aurora GPU: T6040 v2 loader calibration loaded (max_power={} mW, core_mask={:#x}, cs={}, afr={})\n",
+                        cal.max_power_mw,
+                        cal.core_mask,
+                        cal.cs_count,
+                        cal.afr_count,
+                    );
                 }
             }
 
