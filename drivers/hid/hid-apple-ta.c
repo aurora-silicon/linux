@@ -302,6 +302,8 @@ static int apple_ta_raw_get(struct apple_ta_device *ta, u8 id,
 		kfree(sel);
 		if (ret < 0)
 			return ret;
+		if (ret != 2)
+			return -EIO;
 
 		tmp = kzalloc(len + 1, GFP_KERNEL);
 		if (!tmp)
@@ -1214,3 +1216,7 @@ module_hid_driver(apple_ta_driver);
 
 MODULE_DESCRIPTION("Apple Magic Keyboard Touch ID trusted-accessory transport");
 MODULE_LICENSE("GPL");
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_ENABLED(CONFIG_APPLE_SEP_KUNIT_TEST)
+#include "hid-apple-ta-test.c"
+#endif
