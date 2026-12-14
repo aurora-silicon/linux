@@ -2795,11 +2795,12 @@ static bool aurora_adt_decode_aux(const u8 *data, size_t len,
 	return true;
 }
 
-static u32 aurora_adt_count_mccs(const u8 *buf, size_t sz, size_t arm_io)
+static u32 aurora_adt_count_mccs(const u8 *buf, size_t sz, size_t arm_io,
+				 u32 cs_dies, u32 afr_dies)
 {
 	size_t mcc = 0, plen = 0, at;
 	const u8 *reg;
-	u32 count = 0, die0_count = 0, die1_count = 0;
+	u32 count = 0, die0_count = 0, die1_count = 0, dies;
 	bool in_die1 = false;
 	u64 die0_base = 0, next = 0;
 
@@ -2837,6 +2838,10 @@ static u32 aurora_adt_count_mccs(const u8 *buf, size_t sz, size_t arm_io)
 		next = base + size;
 		count++;
 	}
+	/* Each available clock table must cover the same dies as the MCC windows. */
+	dies = in_die1 ? 2 : 1;
+	if ((cs_dies && cs_dies != dies) || (afr_dies && afr_dies != dies))
+		return 0;
 	if (in_die1 && die1_count != die0_count)
 		return 0;
 	if (count < 1 || count > 64)
@@ -3082,7 +3087,8 @@ int aurora_shim_adt_read_gpu_classic(struct aurora_adt_gpu_classic *out)
 					      &out->afr_count,
 					      out->afr_sram_floor_mv,
 					      out->afr_freq_mhz, out->afr_volt_mv);
-		out->memory_controllers = aurora_adt_count_mccs(buf, sz, arm_io);
+		out->memory_controllers = aurora_adt_count_mccs(buf, sz, arm_io,
+								out->cs_dies, out->afr_dies);
 		p_clks = aurora_adt_get_prop(buf, sz, sgx,
 					     "gpu-pwr-sample-period-aic-clks", &plen);
 		if (p_clks && plen == 4)
