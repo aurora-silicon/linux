@@ -2933,6 +2933,20 @@ static void asc_test_msr23_film_grain_scaling_lut(struct kunit *test)
 
 	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
 
+	/* With no AR feedback the seed alone fixes all three windows.
+	 * Set the luma contribution to zero in both chroma predictors.
+	 */
+	fg->grain_seed = 0x1234;
+	fg->ar_coeffs_cb_plus_128[0] = 128;
+	fg->ar_coeffs_cr_plus_128[0] = 128;
+	KUNIT_ASSERT_EQ(test, msr23_build(&job, img, &out), 0);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4), 0xfffbffd9U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x2000), 0x00200020U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x4000), 0xfff0fff0U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x1ffc) >> 16, 0xffe8U);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x3ffc), 0x000e000eU);
+	KUNIT_EXPECT_EQ(test, msr23_word(img, T_MSR23_B4 + 0x5ffc), 0x003a003aU);
+
 	/* Y LUT word 0 packs entries 0..3; entry 1 is byte 1 */
 	w = msr23_word(img, T_MSR23_B4 + 0x6000);
 	KUNIT_EXPECT_EQ(test, (w >> 0) & 0xff, 2U);

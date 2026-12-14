@@ -734,6 +734,19 @@ int msr23_check_film_grain(const struct v4l2_ctrl_av1_film_grain *fg)
 	return 0;
 }
 
+/*
+ * MSR23 adds the random block offsets to template pixel (0, 0).
+ * AV1 starts at the AR border plus three offset steps: 3 + 2*3
+ * for Y and 3 + 1*3 for subsampled Cb/Cr. Keep the AR filter at 3.
+ * The last packed row is 72 for Y and 37 for chroma.
+ */
+#define AV1_TPL_Y_ORIGIN 9
+#define AV1_TPL_C_ORIGIN 6
+static_assert(AV1_TPL_Y_ORIGIN + MSR23_FG_TPL_DIM <= AV1_GRAIN_Y_H);
+static_assert(AV1_TPL_Y_ORIGIN + MSR23_FG_TPL_DIM <= AV1_GRAIN_Y_W);
+static_assert(AV1_TPL_C_ORIGIN + MSR23_FG_TPL_DIM / 2 <= AV1_GRAIN_C_H);
+static_assert(AV1_TPL_C_ORIGIN + MSR23_FG_TPL_DIM / 2 <= AV1_GRAIN_C_W);
+
 struct msr23_fg_scratch {
 	s16 y[AV1_GRAIN_Y_H][AV1_GRAIN_Y_W];
 	s16 cb[AV1_GRAIN_C_H][AV1_GRAIN_C_W];
@@ -910,15 +923,16 @@ static int msr23_film_grain(u32 *img, const struct msr23_job *job,
 		}
 	}
 
-	/* the templates: from offset 3 of each block, chroma repeated 2x2 */
+	/* Chroma samples repeat across 2x2 luma pixels. */
 	for (y = 0; y < MSR23_FG_TPL_DIM; y++) {
 		for (x = 0; x < MSR23_FG_TPL_DIM; x += 2) {
 			u32 woff = 4 * (y * MSR23_FG_TPL_DIM / 2 + x / 2);
-			s16 cbs = sc->cb[y / 2 + 3][x / 2 + 3];
-			s16 crs = sc->cr[y / 2 + 3][x / 2 + 3];
+			s16 cbs = sc->cb[y / 2 + AV1_TPL_C_ORIGIN][x / 2 + AV1_TPL_C_ORIGIN];
+			s16 crs = sc->cr[y / 2 + AV1_TPL_C_ORIGIN][x / 2 + AV1_TPL_C_ORIGIN];
 
 			W(img, MSR23_B4 + MSR23_FG_TPL_Y + woff,
-			  (u16)sc->y[y + 3][x + 3] | ((u32)(u16)sc->y[y + 3][x + 4] << 16));
+			  (u16)sc->y[y + AV1_TPL_Y_ORIGIN][x + AV1_TPL_Y_ORIGIN] |
+			  ((u32)(u16)sc->y[y + AV1_TPL_Y_ORIGIN][x + AV1_TPL_Y_ORIGIN + 1] << 16));
 			W(img, MSR23_B4 + MSR23_FG_TPL_CB + woff,
 			  (u16)cbs | ((u32)(u16)cbs << 16));
 			W(img, MSR23_B4 + MSR23_FG_TPL_CR + woff,
