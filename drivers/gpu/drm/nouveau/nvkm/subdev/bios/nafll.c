@@ -55,11 +55,34 @@
 static bool
 nvbios_range_ok(struct nvkm_bios *bios, u32 off, u32 len)
 {
+	u32 end;
+
 	if (!bios || !bios->size || !off || !len)
 		return false;
-	if (off > bios->size || len > bios->size - off)
+	if (len > U32_MAX - off)
 		return false;
-	return true;
+	end = off + len;
+
+	/*
+	 * nvkm_bios remaps logical offsets >= image0_size to imaged_addr.
+	 * Validate the complete translated extent so truncated tables in a
+	 * secondary image or tables straddling image0_size are rejected
+	 * before any nvbios_rd*() call.
+	 */
+	if (bios->imaged_addr && off >= bios->image0_size) {
+		u32 rel = off - bios->image0_size;
+
+		if (bios->imaged_addr > bios->size ||
+		    rel > bios->size - bios->imaged_addr ||
+		    len > bios->size - bios->imaged_addr - rel)
+			return false;
+		return true;
+	}
+
+	if (bios->imaged_addr && end > bios->image0_size)
+		return false;
+
+	return end <= bios->size;
 }
 
 /* All four clock table pointers use the BIT C v2 layout. */
@@ -448,14 +471,20 @@ nvbios_nafll_parse(struct nvkm_bios *bios, struct nvbios_vin_table *vin,
 
 		/* Program each domain through its first active FLL. Unlike
 		 * the VIN sharing mask, both LUT masks use table indices.
+		 * Every member of a broadcast group must share the same
+		 * reference clock and MDIV so one NDIV maps to one rate.
 		 */
 		for (j = 0; j < i; j++) {
 			if ((masters & BIT(j)) &&
 			    nafll->entries[j].clk_domain == e->clk_domain)
 				break;
 		}
-		if (j == i)
+		if (j == i) {
 			masters |= BIT(i);
+		} else if (nafll->entries[j].ref_freq_mhz != e->ref_freq_mhz ||
+			   nafll->entries[j].mdiv != e->mdiv) {
+			return -EINVAL;
+		}
 		nafll->entries[j].lut_broadcast_mask |= BIT(i);
 	}
 
@@ -512,6 +541,40 @@ nvbios_nafll_domain_regime(const struct nvbios_nafll_table *nafll, u8 domain,
 		return NVBIOS_NAFLL_REGIME_INVALID;
 	}
 	return regime;
+}
+
+static int
+nvbios_nafll_domain_scale_entry(const struct nvbios_nafll_table *nafll,
+				u8 domain,
+				const struct nvbios_nafll_entry **out)
+{
+	const struct nvbios_nafll_entry *first = NULL;
+	u8 i;
+
+	if (!nafll || nafll->count > NVBIOS_NAFLL_MAX_ENTRIES)
+		return -EINVAL;
+
+	for (i = 0; i < nafll->count; i++) {
+		const struct nvbios_nafll_entry *e = &nafll->entries[i];
+
+		if (e->type == NVBIOS_NAFLL_TYPE_DISABLED ||
+		    e->clk_domain != domain)
+			continue;
+		if (e->type != NVBIOS_NAFLL_TYPE_AVFS)
+			return -EINVAL;
+		if (!first) {
+			first = e;
+			continue;
+		}
+		if (e->ref_freq_mhz != first->ref_freq_mhz ||
+		    e->mdiv != first->mdiv)
+			return -EINVAL;
+	}
+	if (!first)
+		return -EINVAL;
+	if (out)
+		*out = first;
+	return 0;
 }
 
 enum nvbios_nafll_regime
@@ -678,15 +741,35 @@ nvbios_nafll_build_plan(struct nvkm_bios *bios, const struct nvbios_nafll_table 
 recompute:
 	next.fr_mask = 0;
 	for (i = 0; i < t.dom_count; i++) {
+		const struct nvbios_nafll_entry *fll = NULL;
 		enum nvbios_nafll_regime regime;
 		u16 common_mhz = 0;
+		u32 target_khz, check_khz;
 
 		if (!(next.domains & BIT(i)))
 			continue;
 		next.mhz[i] = limit * ratio[i] / 100;
 		if (!next.mhz[i])
 			return -ERANGE;
-		regime = nvbios_nafll_domain_regime(nafll, i, next.mhz[i] * 1000U,
+
+		ret = nvbios_nafll_domain_scale_entry(nafll, i, &fll);
+		if (ret)
+			return ret;
+
+		target_khz = (u32)next.mhz[i] * 1000U;
+		check_khz = target_khz;
+		if (fll->ref_freq_mhz || fll->mdiv) {
+			u8 ndiv = 0;
+
+			ret = nvbios_nafll_ndiv(fll, target_khz, &ndiv);
+			if (ret)
+				return ret;
+			ret = nvbios_nafll_ndiv_khz(fll, ndiv, &check_khz);
+			if (ret)
+				return ret;
+		}
+
+		regime = nvbios_nafll_domain_regime(nafll, i, check_khz,
 						    &common_mhz);
 		if (regime == NVBIOS_NAFLL_REGIME_INVALID) {
 			u32 bound;
@@ -695,8 +778,9 @@ recompute:
 				return -EINVAL;
 
 			/*
-			 * Between differing cutoffs the group cannot agree.
-			 * Drop to the last common fixed rate and recheck all
+			 * Between differing cutoffs (including after NDIV
+			 * floor quantization) the group cannot agree. Drop
+			 * to the last common fixed rate and recheck all
 			 * domains. Each domain forces at most one such drop.
 			 */
 			bound = nvbios_nafll_master_bound(common_mhz, ratio[i]);
@@ -870,9 +954,15 @@ nvbios_nafll_build_linked_luts(struct nvkm_bios *bios,
 	}
 
 	for (d = 0; d < 32; d++) {
+		const struct nvbios_nafll_entry *check = NULL;
+
 		if (!(ceil_plan.domains & BIT(d)))
 			continue;
-		if (!fll[d])
+		if (!fll[d] || !fll[d]->ref_freq_mhz || !fll[d]->mdiv)
+			return -EINVAL;
+		ret = nvbios_nafll_domain_scale_entry(nafll, d, &check);
+		if (ret || check->ref_freq_mhz != fll[d]->ref_freq_mhz ||
+		    check->mdiv != fll[d]->mdiv)
 			return -EINVAL;
 		upper[d] = NVBIOS_NAFLL_NDIV_MAX;
 	}
@@ -897,7 +987,9 @@ nvbios_nafll_build_linked_luts(struct nvkm_bios *bios,
 		}
 
 		for (d = 0; d < 32; d++) {
-			u32 eff_khz, cap_khz;
+			enum nvbios_nafll_regime regime;
+			u32 eff_khz, cap_khz, q_khz = 0;
+			u16 common_mhz = 0;
 			u8 ndiv;
 
 			if (!(ceil_plan.domains & BIT(d)))
@@ -913,6 +1005,35 @@ nvbios_nafll_build_linked_luts(struct nvkm_bios *bios,
 				goto fail;
 			if (ndiv > upper[d])
 				ndiv = upper[d];
+
+			ret = nvbios_nafll_ndiv_khz(fll[d], ndiv, &q_khz);
+			if (ret)
+				goto fail;
+			regime = nvbios_nafll_domain_regime(nafll, d, q_khz,
+							    &common_mhz);
+			if (regime == NVBIOS_NAFLL_REGIME_INVALID) {
+				if (!common_mhz) {
+					ret = -EINVAL;
+					goto fail;
+				}
+				ret = nvbios_nafll_ndiv(fll[d],
+							(u32)common_mhz * 1000U,
+							&ndiv);
+				if (ret)
+					goto fail;
+				if (ndiv > upper[d])
+					ndiv = upper[d];
+				ret = nvbios_nafll_ndiv_khz(fll[d], ndiv, &q_khz);
+				if (ret)
+					goto fail;
+				if (nvbios_nafll_domain_regime(nafll, d, q_khz,
+							       NULL) ==
+				    NVBIOS_NAFLL_REGIME_INVALID) {
+					ret = -EINVAL;
+					goto fail;
+				}
+			}
+
 			set->luts[d].ndiv[i] = ndiv;
 			upper[d] = ndiv;
 		}

@@ -128,13 +128,25 @@ MUTATIONS = {
     "linked-skip-ceil": ("\t\tif (req_mhz > ceil_plan.mhz[master])\n\t\t\treq_mhz = ceil_plan.mhz[master];",
                          "\t\t/* mutated: skip master ceiling clamp */"),
     "linked-skip-mono": ("\t\t\tif (ndiv > upper[d])\n\t\t\t\tndiv = upper[d];",
-                         "\t\t\t/* mutated: skip linked monotonic clamp */"),
+                         "\t\t\tif (false && ndiv > upper[d])\n\t\t\t\tndiv = upper[d];"),
     "linked-non-master": ("if (!(nafll->lut_master_mask & BIT(i)) ||",
                           "if (false ||"),
     "linked-dup-master": ("\t\t\tif (fll[e->clk_domain])\n\t\t\t\treturn -EINVAL;",
                           "\t\t\t/* mutated: allow duplicate master */"),
     "linked-partial-pub": ("fail:\n\tmemset(set, 0, sizeof(*set));",
                            "fail:\n\t/* mutated: leave partial lut_set on failure */"),
+    "drop-multi-image-extent": (
+        "\tif (bios->imaged_addr && off >= bios->image0_size) {",
+        "\tif (false && bios->imaged_addr && off >= bios->image0_size) {",
+    ),
+    "drop-broadcast-scale-check": (
+        "\t\tif (e->ref_freq_mhz != first->ref_freq_mhz ||\n\t\t    e->mdiv != first->mdiv)",
+        "\t\tif (false && (e->ref_freq_mhz != first->ref_freq_mhz ||\n\t\t    e->mdiv != first->mdiv))",
+    ),
+    "drop-quantized-regime-check": (
+        "\t\tif (fll->ref_freq_mhz || fll->mdiv) {",
+        "\t\tif (false && (fll->ref_freq_mhz || fll->mdiv)) {",
+    ),
 }
 
 
@@ -171,6 +183,8 @@ static inline u64 div64_u64(u64 dividend, u64 divisor)
 struct nvkm_bios {
 	u8 *data;
 	u32 size;
+	u32 image0_size;
+	u32 imaged_addr;
 };
 
 struct bit_entry {
@@ -180,23 +194,34 @@ struct bit_entry {
 	u16 offset;
 };
 
+static inline u32 nvbios_phys(struct nvkm_bios *b, u32 a, u32 sz)
+{
+	if (a >= b->image0_size && b->imaged_addr) {
+		a -= b->image0_size;
+		a += b->imaged_addr;
+	}
+	assert(a + sz <= b->size);
+	return a;
+}
+
 static inline u8 nvbios_rd08(struct nvkm_bios *b, u32 a)
 {
-	assert(a < b->size);
-	return b->data[a];
+	return b->data[nvbios_phys(b, a, 1)];
 }
 
 static inline u16 nvbios_rd16(struct nvkm_bios *b, u32 a)
 {
-	assert(a + 2 <= b->size);
-	return (u16)b->data[a] | ((u16)b->data[a + 1] << 8);
+	u32 p = nvbios_phys(b, a, 2);
+
+	return (u16)b->data[p] | ((u16)b->data[p + 1] << 8);
 }
 
 static inline u32 nvbios_rd32(struct nvkm_bios *b, u32 a)
 {
-	assert(a + 4 <= b->size);
-	return (u32)b->data[a] | ((u32)b->data[a + 1] << 8) |
-	       ((u32)b->data[a + 2] << 16) | ((u32)b->data[a + 3] << 24);
+	u32 p = nvbios_phys(b, a, 4);
+
+	return (u32)b->data[p] | ((u32)b->data[p + 1] << 8) |
+	       ((u32)b->data[p + 2] << 16) | ((u32)b->data[p + 3] << 24);
 }
 
 static u8 g_bit_c_ver = 2;
@@ -959,6 +984,127 @@ int main(void)
 		curve[0] = 0;
 		assert(nvbios_nafll_build_lut(&e, curve, 100, 3797000U, &lut) == -EINVAL &&
 		       !lut.count && !lut.ndiv[99]);
+	}
+
+	/* Regression 1: multi-image truncated VIN table must be rejected before read */
+	{
+		u8 rom[0x380];
+		struct nvkm_bios bios = {
+			.data = rom,
+			.size = sizeof(rom),
+			.image0_size = 0x100,
+			.imaged_addr = 0x300,
+		};
+		struct nvbios_vin_table vin;
+		u32 log_vin = 0x170; /* translates to 0x370: 16 bytes left, fits header+1 entry only */
+		u32 phys_vin = 0x370;
+
+		memset(rom, 0, sizeof(rom));
+		g_bit_c_present = true;
+		g_bit_c_ver = 2;
+		g_bit_c_off = 0x40;
+		g_bit_c_len = 0x30;
+		wr32(rom, 0x40 + 0x14, log_vin);
+		rom[phys_vin + 0] = 0x10; /* ver */
+		rom[phys_vin + 1] = 0x09; /* hdr_sz */
+		rom[phys_vin + 2] = 0x05; /* ent_sz */
+		rom[phys_vin + 3] = 0x03; /* ent_cnt=3 -> needs 9+15=24 bytes > 16 bytes left */
+		assert(nvbios_vin_parse(&bios, &vin) == -EINVAL && !vin.count);
+
+		/* Valid 1-entry table at same translated offset (9+5=14 <= 16 bytes) succeeds */
+		rom[phys_vin + 3] = 0x01;
+		wr32(rom, phys_vin + 5, (10U << 10) | (450U << 18)); /* slope=10mV, icpt=450mV */
+		rom[phys_vin + 9 + 0] = NVBIOS_VIN_TYPE_V10;
+		rom[phys_vin + 9 + 1] = 0x01;
+		rom[phys_vin + 9 + 2] = NVBIOS_VIN_ID_GPC0;
+		assert(nvbios_vin_parse(&bios, &vin) == 0 && vin.count == 1);
+	}
+
+	/* Regression 2: broadcast peers with mismatched MDIV/ref must be rejected */
+	{
+		u8 rom[1024];
+		struct nvkm_bios bios = { .data = rom, .size = sizeof(rom) };
+		struct nvbios_nafll_table fll = {};
+		struct nvbios_nafll_lut_set set;
+		const u32 dom = 0x280, prog = 0x300;
+		const u32 d = dom + 7, p = prog + 8;
+		u32 curve[2] = { 900000U, 1000000U };
+
+		build_valid_rom(rom, sizeof(rom));
+		/* Enable peer FLL entry [1] on same domain with mismatched MDIV=15 */
+		memcpy(rom + 0x106 + 15, rom + 0x106, 15);
+		rom[0x106 + 15 + 2] = 4;
+		wr16(rom, 0x106 + 15 + 7, 15U | BIT(5));
+		assert(nvbios_nafll_parse(&bios, NULL, &fll) == -EINVAL && !fll.count);
+
+		/* Also reject mismatched peer MDIV passed directly into linked LUT builder */
+		build_valid_rom(rom, sizeof(rom));
+		wr32(rom, g_bit_c_off + 8, dom);
+		wr32(rom, g_bit_c_off + 12, prog);
+		memcpy(rom + dom, (u8[]){ 0x10, 7, 9, 1, 0, 0, 0 }, 7);
+		memcpy(rom + d, (u8[]){ 1, 0, 0 }, 3);
+		memcpy(rom + prog, (u8[]){ 0x10, 8, 13, 1, 3, 1, 2, 1 }, 8);
+		rom[p + 0] = 0x20; wr16(rom, p + 1, 2000); rom[p + 13] = 0xff;
+		fll.count = 2;
+		fll.lut_master_mask = BIT(0);
+		fll.entries[0].type = NVBIOS_NAFLL_TYPE_AVFS;
+		fll.entries[0].clk_domain = 0;
+		fll.entries[0].ref_freq_mhz = 405;
+		fll.entries[0].mdiv = 16;
+		fll.entries[0].ffr_cutoff_freq_mhz = 900;
+		fll.entries[0].lut_broadcast_mask = BIT(0) | BIT(1);
+		fll.entries[1] = fll.entries[0];
+		fll.entries[1].mdiv = 15;
+		assert(nvbios_nafll_build_linked_luts(&bios, &fll, 0, curve, 2,
+						      1000, &set) == -EINVAL);
+	}
+
+	/* Regression 3: NDIV floor quantization re-entering mixed cutoff band */
+	{
+		u8 rom[1024];
+		struct nvkm_bios bios = { .data = rom, .size = sizeof(rom) };
+		struct nvbios_nafll_table fll = {};
+		struct nvbios_nafll_plan plan;
+		struct nvbios_nafll_lut_set set;
+		const u32 dom = 0x280, prog = 0x300;
+		const u32 d = dom + 7, p = prog + 8;
+		u32 curve[2] = { 900000U, 1000000U };
+		u32 q_khz = 0;
+
+		build_valid_rom(rom, sizeof(rom));
+		wr32(rom, g_bit_c_off + 8, dom);
+		wr32(rom, g_bit_c_off + 12, prog);
+		memcpy(rom + dom, (u8[]){ 0x10, 7, 9, 1, 0, 0, 0 }, 7);
+		memcpy(rom + d, (u8[]){ 1, 0, 0 }, 3);
+		memcpy(rom + prog, (u8[]){ 0x10, 8, 13, 1, 3, 1, 2, 1 }, 8);
+		rom[p + 0] = 0x20; wr16(rom, p + 1, 2000); rom[p + 13] = 0xff;
+
+		/*
+		 * 405 MHz / 16 = 25.3125 MHz step. Request 1000 MHz quantizes to
+		 * NDIV 39 = 987.1875 MHz, which lands strictly between 960 and 990 MHz
+		 * (INVALID mixed regime). Exact plan must reject; bounded plan and
+		 * linked LUT builder must replan down to <= 960 MHz (NDIV 37, FFR).
+		 */
+		fll.count = 2;
+		fll.lut_master_mask = BIT(0);
+		fll.entries[0].type = NVBIOS_NAFLL_TYPE_AVFS;
+		fll.entries[0].clk_domain = 0;
+		fll.entries[0].ref_freq_mhz = 405;
+		fll.entries[0].mdiv = 16;
+		fll.entries[0].ffr_cutoff_freq_mhz = 960;
+		fll.entries[0].lut_broadcast_mask = BIT(0) | BIT(1);
+		fll.entries[1] = fll.entries[0];
+		fll.entries[1].ffr_cutoff_freq_mhz = 990;
+
+		assert(nvbios_nafll_plan(&bios, &fll, 0, 1000, &plan) == -EINVAL);
+		assert(nvbios_nafll_plan_at_most(&bios, &fll, 0, 1000, &plan) == 0);
+		assert(plan.mhz[0] == 960 && !plan.fr_mask);
+		assert(nvbios_nafll_build_linked_luts(&bios, &fll, 0, curve, 2,
+						      1000, &set) == 0);
+		assert(set.luts[0].ndiv[1] == 37);
+		assert(nvbios_nafll_ndiv_khz(&fll.entries[0], set.luts[0].ndiv[1],
+					     &q_khz) == 0);
+		assert(nvbios_nafll_regime(&fll, 0, q_khz) == NVBIOS_NAFLL_REGIME_FFR);
 	}
 
 	printf("gp10x-nafll-vbios-tests: all passed\n");

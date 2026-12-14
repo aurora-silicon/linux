@@ -249,7 +249,10 @@ ASAHI_TESTS = {
                                  'lut-early-pub',
                                  'linked-round-up', 'linked-skip-ceil',
                                  'linked-skip-mono', 'linked-non-master',
-                                 'linked-dup-master', 'linked-partial-pub'), out()),
+                                 'linked-dup-master', 'linked-partial-pub',
+                                 'drop-multi-image-extent',
+                                 'drop-broadcast-scale-check',
+                                 'drop-quantized-regime-check'), out()),
     'nouveau-falcon-oneinit-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-pmc-enable',
                                    'drop-reset-pmc-check',
