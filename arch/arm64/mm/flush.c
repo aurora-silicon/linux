@@ -21,9 +21,6 @@ EXPORT_SYMBOL_GPL(dcache_clean_poc);
 /* Direct backing-page PoC clean+invalidate for non-coherent WC shmem GEM pages. */
 EXPORT_SYMBOL_GPL(dcache_clean_inval_poc);
 
-/* Direct backing-page PoC invalidation when returning CPU-only WC shmem GEM pages. */
-EXPORT_SYMBOL_GPL(dcache_inval_poc);
-
 void sync_icache_aliases(unsigned long start, unsigned long end)
 {
 	if (icache_is_aliasing()) {

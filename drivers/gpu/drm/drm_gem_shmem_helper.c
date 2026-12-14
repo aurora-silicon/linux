@@ -277,15 +277,16 @@ static void drm_gem_shmem_pages_changed(struct drm_gem_shmem_object *shmem)
 /*
  * On non-coherent arm64 devices, shmem allocates, zeroes and swaps pages
  * through the cacheable linear map while write-combined user VMAs map them
- * Normal-NC. Maintain the backing page's linear-map alias directly to PoC
- * (infallible and never SWIOTLB-bounced): clean+invalidate before exposing a
- * newly fetched page to a WC mapping so a later dma_map_sgtable() cannot flush
- * stale dirty linear-map lines over userspace's WC writes, and invalidate when
- * returning CPU-only WC pages to shmem/swap without an active sgt.
+ * Normal-NC. Clean and invalidate the backing page's linear-map alias directly
+ * to PoC (infallible and never SWIOTLB-bounced): before exposing a newly
+ * fetched page to a WC mapping so stale dirty linear-map lines cannot overwrite
+ * WC writes, and when returning WC pages without an active sgt so speculative
+ * clean lines are dropped without discarding any dirty SWIOTLB copy-back lines
+ * written to the linear map during dma_unmap_sgtable().
  */
 #ifdef CONFIG_ARM64
 static void drm_gem_shmem_sync_wc_page(struct drm_gem_shmem_object *shmem,
-				       struct page *page, bool for_cpu)
+				       struct page *page)
 {
 	struct device *dev = shmem->base.dev->dev;
 	unsigned long start;
@@ -294,14 +295,11 @@ static void drm_gem_shmem_sync_wc_page(struct drm_gem_shmem_object *shmem,
 		return;
 
 	start = (unsigned long)page_address(page);
-	if (for_cpu)
-		dcache_inval_poc(start, start + PAGE_SIZE);
-	else
-		dcache_clean_inval_poc(start, start + PAGE_SIZE);
+	dcache_clean_inval_poc(start, start + PAGE_SIZE);
 }
 #else
 static inline void drm_gem_shmem_sync_wc_page(struct drm_gem_shmem_object *shmem,
-					      struct page *page, bool for_cpu)
+					      struct page *page)
 {
 }
 #endif
@@ -336,7 +334,7 @@ static int drm_gem_shmem_get_pages_locked(struct drm_gem_shmem_object *shmem)
 		unsigned long i, npages = obj->size >> PAGE_SHIFT;
 
 		for (i = 0; i < npages; i++)
-			drm_gem_shmem_sync_wc_page(shmem, pages[i], false);
+			drm_gem_shmem_sync_wc_page(shmem, pages[i]);
 	}
 #endif
 
@@ -371,7 +369,7 @@ void drm_gem_shmem_put_pages_locked(struct drm_gem_shmem_object *shmem)
 			unsigned long i, npages = obj->size >> PAGE_SHIFT;
 
 			for (i = 0; i < npages; i++)
-				drm_gem_shmem_sync_wc_page(shmem, shmem->pages[i], true);
+				drm_gem_shmem_sync_wc_page(shmem, shmem->pages[i]);
 		}
 #endif
 
@@ -656,7 +654,7 @@ static struct page *drm_gem_shmem_cpu_page_locked(struct drm_gem_shmem_object *s
 	page = shmem_read_mapping_page(mapping, index);
 	if (IS_ERR(page))
 		return page;
-	drm_gem_shmem_sync_wc_page(shmem, page, false);
+	drm_gem_shmem_sync_wc_page(shmem, page);
 	shmem->cpu_pages[index] = page;
 	shmem->cpu_pages_count++;
 	drm_gem_shmem_pages_changed(shmem);
@@ -683,7 +681,7 @@ static void drm_gem_shmem_put_cpu_pages_locked(struct drm_gem_shmem_object *shme
 		if (!shmem->cpu_pages[i])
 			continue;
 		if (!shmem->sgt)
-			drm_gem_shmem_sync_wc_page(shmem, shmem->cpu_pages[i], true);
+			drm_gem_shmem_sync_wc_page(shmem, shmem->cpu_pages[i]);
 		folio = page_folio(shmem->cpu_pages[i]);
 		folio_mark_dirty(folio);
 		folio_mark_accessed(folio);
