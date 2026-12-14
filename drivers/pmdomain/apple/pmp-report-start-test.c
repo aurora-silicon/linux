@@ -131,6 +131,7 @@ static struct pst *pst_new(struct kunit *test)
 	INIT_LIST_HEAD(&t->st.list);
 	INIT_WORK(&t->st.work, apple_pmp_start_work);
 	init_completion(&t->st.started);
+	init_completion(&t->st.enable_done);
 	init_completion(&t->st.waiters_done);
 	t->rep.start = &t->st;
 
@@ -503,10 +504,8 @@ static struct pst *pst_new_dvfs(struct kunit *test,
 	ent->report_node = rep_node;
 	ent->id = PST_NONSEED_ID;
 	ent->no_ack = no_ack;
-	ent->dvfs = true;
 	ent->dvfs_entry = PST_DVFS_ENTRY;
 	ent->dvfs_on = PST_DVFS_ON;
-	ent->dvfs_off = PST_DVFS_OFF;
 	if (no_ack)
 		t->rep.no_ack |= BIT_ULL(PST_NONSEED_ID);
 
@@ -665,6 +664,92 @@ static void pmp_start_nonseed_no_ack_skips_poll_test(struct kunit *test)
 	pst_drain(t);
 }
 
+/* A release during sleep must replace the old level when the PMP wakes. */
+static void pmp_dvfs_sleep_release_test(struct kunit *test)
+{
+	struct apple_pmp_report_entry *ent;
+	struct pst *t = pst_new_dvfs(test, &ent, true);
+	unsigned long flags;
+
+	t->st.ready = true;
+	KUNIT_ASSERT_EQ(test, apple_pmp_report_entry_power_on(&ent->genpd), 0);
+	t->rep.defer = true;
+	KUNIT_ASSERT_EQ(test, apple_pmp_report_entry_power_off(&ent->genpd), 0);
+	KUNIT_EXPECT_EQ(test, t->regs[PST_DVFS_MMIO_IDX], PST_DVFS_ON);
+	KUNIT_EXPECT_EQ(test, t->rep.dvfs_shadow[PST_DVFS_SLOT], PST_DVFS_OFF);
+
+	/* An untouched slot must survive replay, even next to a release. */
+	t->regs[PST_DVFS_MMIO_IDX - 1] = PST_DVFS_ON;
+	spin_lock_irqsave(&t->rep.lock, flags);
+	apple_pmp_report_replay_dvfs(&t->rep);
+	spin_unlock_irqrestore(&t->rep.lock, flags);
+	KUNIT_EXPECT_EQ(test, t->regs[PST_DVFS_MMIO_IDX - 1], PST_DVFS_ON);
+	KUNIT_EXPECT_EQ(test, t->regs[PST_DVFS_MMIO_IDX], PST_DVFS_OFF);
+	pst_drain(t);
+}
+
+static void pst_cancel_ready_work(void *data)
+{
+	struct apple_pmp_report *rep = data;
+
+	cancel_delayed_work_sync(&rep->ready_work);
+}
+
+/* Deferred ready_work replays power requests, DVFS levels and valid-zero releases. */
+static void pmp_ready_work_replay_test(struct kunit *test)
+{
+	struct apple_pmp_report_entry *ent;
+	struct pst *t = pst_new_dvfs(test, &ent, true);
+	const u64 foreign = BIT_ULL(63);
+	const u64 sentinel = 0xfeedfaceULL;
+
+	t->rep.start = NULL;
+	t->rep.defer = true;
+	INIT_DELAYED_WORK(&t->rep.ready_work, apple_pmp_report_ready_work);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, pst_cancel_ready_work, &t->rep), 0);
+
+	/*
+	 * Bit 0 is acknowledged; PST_NONSEED_ID is no_ack and absent from
+	 * actual; bit 5 is known-but-off and must clear; bit 63 is unrelated
+	 * and must survive.
+	 */
+	t->rep.known = PST_SEED | BIT_ULL(PST_NONSEED_ID);
+	t->rep.shadow = PST_ACK | BIT_ULL(PST_NONSEED_ID);
+	t->rep.dvfs_shadow[0] = PST_DVFS_OFF;
+	t->rep.dvfs_shadow[PST_DVFS_SLOT] = PST_DVFS_ON;
+	t->rep.dvfs_shadow[2] = 0;
+	t->regs[PST_DVFS_MMIO_IDX + 1] = sentinel;
+
+	pst_write(t, pst_dvfs_offsets.tgt_read, foreign | PST_SEED);
+	pst_write(t, pst_dvfs_offsets.status, PMP_REPORT_READY);
+	pst_write(t, pst_dvfs_offsets.actual, PST_ACK);
+
+	apple_pmp_report_ready_work(&t->rep.ready_work.work);
+	KUNIT_EXPECT_EQ(test, t->rep.polls, 0U);
+	KUNIT_EXPECT_EQ(test, t->rep.ready_want, PST_ACK);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->rep.ready_work));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->rep.defer));
+	KUNIT_EXPECT_EQ(test, t->regs[pst_dvfs_offsets.tgt_write / sizeof(u64)],
+			foreign | PST_ACK | BIT_ULL(PST_NONSEED_ID));
+	KUNIT_EXPECT_EQ(test, t->regs[PST_DVFS_MMIO_IDX - 1], PST_DVFS_OFF);
+	KUNIT_EXPECT_EQ(test, t->regs[PST_DVFS_MMIO_IDX], PST_DVFS_ON);
+	KUNIT_EXPECT_EQ(test, t->regs[PST_DVFS_MMIO_IDX + 1], sentinel);
+
+	/* A pure no_ack shadow masks want to 0 and skips ACK polling. */
+	t->rep.defer = true;
+	t->rep.ready_want = ~0ULL;
+	t->rep.shadow = BIT_ULL(PST_NONSEED_ID);
+	pst_write(t, pst_dvfs_offsets.actual, 0);
+	apple_pmp_report_ready_work(&t->rep.ready_work.work);
+	KUNIT_EXPECT_EQ(test, t->rep.polls, 0U);
+	KUNIT_EXPECT_EQ(test, t->rep.ready_want, 0ULL);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->rep.ready_work));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(t->rep.defer));
+	KUNIT_EXPECT_EQ(test, t->regs[pst_dvfs_offsets.tgt_write / sizeof(u64)],
+			foreign | BIT_ULL(PST_NONSEED_ID));
+	pst_drain(t);
+}
+
 static struct kunit_case pmp_start_cases[] = {
 	KUNIT_CASE(pmp_start_t6030_deferred_external_test),
 	KUNIT_CASE(pmp_start_t6030_external_first_test),
@@ -687,6 +772,8 @@ static struct kunit_case pmp_start_cases[] = {
 	KUNIT_CASE(pmp_start_seed_withdraw_guard_test),
 	KUNIT_CASE(pmp_start_nonseed_failed_start_test),
 	KUNIT_CASE(pmp_start_nonseed_no_ack_skips_poll_test),
+	KUNIT_CASE(pmp_dvfs_sleep_release_test),
+	KUNIT_CASE(pmp_ready_work_replay_test),
 	{}
 };
 
