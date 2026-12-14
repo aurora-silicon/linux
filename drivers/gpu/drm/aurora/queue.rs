@@ -6341,15 +6341,6 @@ impl QueueInner {
         }
     }
 
-    /// Forget the renders in flight recorded for `pair`: a recovery killed them, or the pair's
-    /// graph went.
-    fn forget_live(&mut self, pair: usize) {
-        if let Some(live) = self.render_live.as_mut() {
-            let per_pair = live.len() / RENDER_PAIRS_MAX;
-            live[pair * per_pair..(pair + 1) * per_pair].fill(None);
-        }
-    }
-
     /// The graph of render pair `pair`: the queue's own for 0, else its second pair's.
     fn render_graph(&mut self, pair: usize) -> Result<&mut SksmRenderGraph> {
         match pair {
@@ -9430,8 +9421,9 @@ impl Queue {
                         if g.last_sksm_reset_gen != prep_rgen {
                             g.last_sksm_reset_gen = prep_rgen;
                             self.keep_surviving_kicks(&mut g);
-                            g.forget_live(0);
-                            g.forget_live(1);
+                            if let Some(live) = g.render_live.as_mut() {
+                                live.fill(None);
+                            }
                         }
                         if is_compute {
                             let need = self.compute_pool_need(cmd)?;
@@ -13122,13 +13114,32 @@ impl Queue {
         after: u64,
     ) -> Option<(usize, (u32, u64), u64)> {
         let live = g.render_live.as_ref()?;
-        let per_pair = live.len() / RENDER_PAIRS_MAX;
         let retired = [
             self.render_stamp_slot.retired_lockless(),
             g.render_sibling
                 .as_ref()
                 .map_or(u64::MAX, |sib| sib.slot.retired_lockless()),
         ];
+        Self::live_render_overlap(
+            live,
+            self.spec.render_pairs(),
+            retired,
+            footprint,
+            pair,
+            after,
+        )
+    }
+
+    fn live_render_overlap(
+        live: &[Option<LiveRender>],
+        pairs: usize,
+        retired: [u64; RENDER_PAIRS_MAX],
+        footprint: &Footprint,
+        pair: Option<usize>,
+        after: u64,
+    ) -> Option<(usize, (u32, u64), u64)> {
+        // Match the writer: one 64-slot window or two 32-slot windows.
+        let per_pair = render_depth(true, pairs);
         let entries = live.iter().enumerate().filter_map(|(i, e)| {
             let p = i / per_pair;
             e.as_ref()
@@ -14520,7 +14531,10 @@ impl Queue {
                             g.render_sibling_claimed = false;
                             g.last_fs_kick[1] = None;
                             g.render_order[1] = 0;
-                            g.forget_live(1);
+                            if let Some(live) = g.render_live.as_mut() {
+                                // The primary pair still owns the first window.
+                                live[render_depth(true, q.spec.render_pairs())..].fill(None);
+                            }
                             Some((g.render_sibling.take(), q.vm.clone(), q.fw.clone()))
                         }
                         _ => None,
@@ -15190,6 +15204,45 @@ impl PinnedDrop for Queue {
         if let Some(released) = released {
             self.finish_held(released);
         }
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_render_overlap)]
+mod render_overlap_tests {
+    use super::*;
+
+    #[test]
+    fn test_upper_half_render_hazard() {
+        let mut live = KVVec::new();
+        assert!(live.resize(64, None, GFP_KERNEL).is_ok());
+        let mut ranges = ring::Attachments {
+            ranges: [(0, 0); ring::MAX_ATTACHMENTS],
+            count: 1,
+        };
+        ranges.ranges[0] = (0x1000, 0x2000);
+        let footprint = Footprint { ranges };
+        let kick = (7, 105);
+        live[33] = Some(LiveRender {
+            stamp: 33,
+            seq: 33,
+            ord: 33,
+            fs_kick: kick,
+            footprint,
+        });
+
+        // An older exact prefix leaves stamp 33 uncovered on a single pair.
+        let lookup = |pairs, retired, pair, after| {
+            Queue::live_render_overlap(&live, pairs, retired, &footprint, pair, after)
+        };
+        let pending = [32, u64::MAX];
+        assert_eq!(lookup(1, pending, Some(0), 32), Some((0, kick, 33)));
+        assert_eq!(lookup(1, pending, None, 32), Some((0, kick, 33)));
+        assert_eq!(lookup(1, pending, Some(0), 33), None);
+        assert_eq!(lookup(1, [33, u64::MAX], Some(0), 32), None);
+
+        // The same slot belongs to the sibling on a two-pair queue.
+        assert_eq!(lookup(2, [0, 32], Some(0), 32), None);
+        assert_eq!(lookup(2, [0, 32], Some(1), 32), Some((1, kick, 33)));
     }
 }
 
