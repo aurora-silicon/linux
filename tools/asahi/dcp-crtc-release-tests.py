@@ -89,8 +89,11 @@ if '--recovery-keeps-unplug-mark' in sys.argv:
 if '--recovery-connect-asleep' in sys.argv:
     mutate('dcp.c', '\tif (dcp_ext_idle_wake(dcp)) {\n\t\tWRITE_ONCE(dcp->link_recovery_reconnect', '\tif (false) {\n\t\tWRITE_ONCE(dcp->link_recovery_reconnect')
 if '--recovery-desktop-reattaches' in sys.argv:
-    mutate('dcp.c', 'if (!unplugged && !READ_ONCE(dcp->typec_cable_connected))',
-           'if (!READ_ONCE(dcp->typec_cable_connected))')
+    # The desktop path no longer sees the unplug mark, and attaches the display
+    # anyway. The variable keeps its reader, as elsewhere here: a mutation that
+    # dropped the last read would fail to compile instead of failing a case.
+    mutate('dcp.c', '\t\t\t\tunplugged = dcp->link_recovery_unplug_at;\n',
+           '\t\t\t\tunplugged = false;\n')
 if '--recovery-desktop-reconnects' in sys.argv:
     mutate('dcp.c', 'if (!unplugged && !READ_ONCE(dcp->typec_cable_connected))', 'if (!unplugged)')
 if '--ignore-replug' in sys.argv:
