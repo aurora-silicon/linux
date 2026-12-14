@@ -1185,7 +1185,7 @@ ASAHI_TESTS = {
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]
         + mutations('--mutation', ('reject-staged', 'skip-render-tiling',
                                    'skip-tiling-prefix', 'skip-compute-resolve',
-                                   'skip-eagain-fallback', 'skip-other-pair-guard',
+                                   'skip-eagain-fallback', 'skip-sibling-merge',
                                    'skip-borrowed-sibling', 'skip-tiling-sibling'), []),
     'g17-m5-governor-stop-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-stop-gate', 'drop-ineligible-restore',
@@ -1292,7 +1292,7 @@ ASAHI_TESTS = {
     'g17-resource-tests.py': [([], PASS)],
     'g17-shared-pool-tests.py': [([], PASS)],
     'g17-submit-placement-tests.py': [([], PASS)]
-        + mutations('--mutation', ('restrict-uniform', 'record-efficiency', 'ignore-first'), []),
+        + mutations('--mutation', ('restrict-uniform', 'record-efficiency', 'ignore-first', 'unpin-rt-events'), []),
     'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',
                        'root-populate', 'uncharged-compute', 'charged-kit'], []),
