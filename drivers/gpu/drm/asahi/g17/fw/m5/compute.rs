@@ -243,6 +243,12 @@ impl ScratchRequest {
     fn checkpoints(self) -> [u16; 4] {
         CHECKPOINTS.map(|count| count + if self.enabled() { 2 } else { 0 })
     }
+    // The pool planner uses the larger Gen2 envelope. The register file
+    // still needs the actual Gen1 section end and tail reservation.
+    pub(crate) fn gen1(self) -> Result<super::super::compute::ScratchRequest> {
+        super::super::compute::ScratchRequest::new(self.layout)
+    }
+
     fn g17p_checkpoints(self) -> [u16; 4] {
         G17P_CHECKPOINTS.map(|count| count + u16::from(self.enabled()))
     }
@@ -294,6 +300,17 @@ impl IntersectionTables {
     }
 
     pub(crate) fn enabled(self) -> bool { self.pool != 0 }
+
+    pub(crate) fn register_words(self, gen1: bool) -> Result<[u64; 6]> {
+        if gen1 && self.enabled() {
+            // Gen1 addresses the table directly and has a fixed pool window.
+            return Ok(super::super::compute::IntersectionTables::new(
+                self.pool, self.pool_bytes, self.first, self.count,
+                self.default_program, self.default_control,
+            )?.words());
+        }
+        Ok(self.words())
+    }
 
     pub(crate) fn words(self) -> [u64; 6] {
         if !self.enabled() { return [0; 6]; }
@@ -627,7 +644,7 @@ impl Descriptor {
         }
 
         let ids = r.object_ids;
-        let intersection = r.intersection.words();
+        let intersection = r.intersection.register_words(r.g17p_regs)?;
         let key = work_key(r.context_id, r.work_state);
         let scratch_enabled = r.scratch.enabled();
 
@@ -670,15 +687,14 @@ impl Descriptor {
             emit!(0x1a061, intersection[3]);
             emit!(0x1a0b9, intersection[4]);
             emit!(0x1a0c1, intersection[5]);
-            emit!(0x101d1, r.scratch.size_word());
+            let scratch = r.scratch.gen1()?;
+            emit!(0x101d1, scratch.size_word());
             emit!(
                 0x0d479,
                 if r.auxiliary_allocation != 0 {
                     u64::from(r.auxiliary_allocation)
-                } else if scratch_enabled {
-                    8
                 } else {
-                    0
+                    scratch.tail_word()
                 }
             );
             emit!(0x1a0e9, r.scratch.stack_word());
@@ -979,6 +995,13 @@ mod tests {
             assert!(entries.iter().any(|w| { w.reg } == 0x1a458 && { w.value } == 0x10c0_8860));
             assert!(entries.iter().any(|w| { w.reg } == 0x0d479 && { w.value } == if scratch_on { 8 } else { 0 }));
             if scratch_on {
+                let expected = super::super::super::compute::IntersectionTables::new(
+                    0x10_0004_0000, 0x4000, 0, 4, 0, 0,
+                ).unwrap().words();
+                let value = |reg| entries.iter().find(|w| w.reg == reg).unwrap().value;
+                let words = [0x1a089, 0x1a091, 0x1a059, 0x1a061, 0x1a0b9, 0x1a0c1].map(value);
+                assert!(words == expected);
+                assert_eq!(value(0x101d1), args.registers.scratch.gen1().unwrap().size_word());
                 assert_eq!({ entries[0].reg }, 0x17d9);
                 assert_eq!({ entries[0].value }, 1);
             }
