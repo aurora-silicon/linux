@@ -27,7 +27,7 @@
 //!
 //! Hardware authorization (`0x14`) runs automatically during pairing or when
 //! root writes 1 to the keyboard's `touchid/authorize` sysfs attribute
-//! (requiring a MacBook Touch ID double-press).
+//! (requiring a double-press of the Mac power button).
 //!
 //! The identity, the nonce and anything else the keyboard answers are never
 //! logged.
@@ -538,6 +538,41 @@ fn ta_set_logical(
     ta_command(report, reply_id, cap, timeout_ms)
 }
 
+/// Check the host slot again after a clear. The GET response alone does
+/// not establish that the keyboard will accept a new pairing.
+fn ensure_slot_free(
+    channel: &mut impl TaChannel,
+    attach: &mut Attach,
+    host: &[u8],
+) -> core::result::Result<(), PairStop> {
+    let mut cleared_once = false;
+    loop {
+        let seq = attach.next_sequence();
+        let io = |e| PairStop::Transport(seq, e);
+        let kb = |e| PairStop::Keyboard(seq, e);
+        let cmd = wire::command(wire::cmd::PAIRING_CHECK, seq, host)
+            .map_err(|e| io(e.to_errno()))?;
+        let reply = channel
+            .command(&cmd, wire::reply::PAIRING_CHECK, wire::PAIRING_CHECK_REPLY_LEN, REPLY_MS)
+            .map_err(io)?;
+        if !wire::parse_pairing_check(&reply, seq).map_err(kb)? {
+            return Ok(());
+        }
+        if cleared_once {
+            return Err(PairStop::KeyboardPaired);
+        }
+        let len = 1 + stac_ops::WORD;
+        let cleared = channel.read(wire::get::UNPAIR, len).map_err(io)?;
+        if cleared.len() != len {
+            return Err(kb(WireError::Length));
+        }
+        if cleared[0] != wire::get::UNPAIR {
+            return Err(kb(WireError::Id));
+        }
+        cleared_once = true;
+    }
+}
+
 impl SepData {
     /// The accessory handshake, run on the shim's identify work (so the client
     /// lock is held): bring the keyboard to where it answers its identity, read
@@ -669,23 +704,19 @@ impl SepData {
         };
         let (id, identity) = (guard.attach.id, guard.attach.identity);
 
+        // A previous PairingFinish may have persisted even if the manifest
+        // read failed. Never clear a slot on the strength of cached state.
+        match self.stac_query_pairing(&id) {
+            Query::State(s) if s.paired => return Err(PairStop::KeyboardPaired),
+            Query::State(_) => {}
+            _ => return Err(PairStop::Enclave(Op::PairingState.opcode())),
+        }
+
         // Step 2: the keyboard checks the host object, at the sequence carried
         // from the identity. Its 137-byte body is too large for a direct SET on
         // USB, so it goes over the 0xfe transport; a fresh pairing uses that
         // form, not a direct SET 0x60 (which is the already-paired session's).
-        let check_seq = guard.attach.next_sequence();
-        let c = wire::command(wire::cmd::PAIRING_CHECK, check_seq, &host).map_err(|_| io(check_seq, -12))?;
-        let r = ta_set_logical(&c, wire::reply::PAIRING_CHECK, wire::PAIRING_CHECK_REPLY_LEN, REPLY_MS)
-            .map_err(|e| io(check_seq, e))?;
-        if wire::parse_pairing_check(&r, check_seq).map_err(|e| kb(check_seq, e))? {
-            dev_info_ratelimited!(
-                self.dev,
-                "stac: keyboard reports stale pairing with this host; clearing slot via GET 0x44\n"
-            );
-            if let Err(e) = ta_read(wire::get::UNPAIR, 5) {
-                dev_warn_ratelimited!(self.dev, "stac: stale slot unpair read failed ({})\n", e);
-            }
-        }
+        ensure_slot_free(&mut ShimChannel, &mut guard.attach, &host)?;
 
         // Step 3: the keyboard's pairing ephemeral point, then 0x03.
         let eph_seq = guard.attach.next_sequence();
@@ -733,7 +764,9 @@ impl SepData {
         let body = self.stac_body(Op::PairingFinish, &finish, 0)?;
         stac_ops::expect_empty(&body).map_err(|_| PairStop::Enclave(Op::PairingFinish.opcode()))?;
 
-        // The manifest, handed to the enclave as after a pairing.
+        // PairingFinish can persist on both ends. On a manifest failure
+        // reconnect to re-query pairing and retry the manifest through the
+        // session path. Do not replay pairing or assume rollback undoes it.
         let r = ta_read(wire::get::MANIFEST, wire::MANIFEST_READ_LEN).map_err(|e| io(8, e))?;
         let manifest = wire::parse_manifest(&r).map_err(|e| kb(8, e))?;
         let req = stac_ops::manifest_request(&id, true, manifest).map_err(|_| io(8, -22))?;
@@ -882,7 +915,7 @@ impl SepData {
         let Some(auth) = self.mint_scrd_accessory_auth_handle(wait_ms) else {
             dev_warn_ratelimited!(
                 self.dev,
-                "stac: authorize needs MacBook Touch ID double-press (write 1 to touchid/authorize, then double-press within 15s)\n"
+                "stac: authorize needs a double-press of the Mac power button (write 1 to touchid/authorize, then double-press within 15s)\n"
             );
             return Err(EACCES);
         };
@@ -1012,7 +1045,7 @@ impl SepData {
             return None;
         }
         let session_on = self.stac_ta_session.load(Relaxed);
-        if !runs_read_only(action) && !(session_on && runs_with_session(action)) {
+        if !(runs_read_only(action) || session_on && runs_with_session(action)) {
             dev_info_ratelimited!(
                 self.dev,
                 "stac: keyboard {:?}: next step {} held ({})\n",
@@ -1057,7 +1090,7 @@ impl SepData {
                         if s.paired && !s.authorized {
                             dev_info_ratelimited!(
                                 self.dev,
-                                "stac: to authorize for Touch ID, write 1 to touchid/authorize and double-press MacBook Touch ID\n"
+                                "stac: to authorize for Touch ID, write 1 to touchid/authorize and double-press the Mac power button\n"
                             );
                         }
                     }
@@ -1223,6 +1256,8 @@ mod tests {
         /// checked. The version echo carries no sequence and is not recorded.
         cmd_seqs: KVec<(u8, u32)>,
         good_tag: bool,
+        slot: bool,
+        clear: core::result::Result<(u8, usize, bool), i32>,
     }
 
     impl Recorder {
@@ -1231,6 +1266,8 @@ mod tests {
                 ops: KVec::new(),
                 cmd_seqs: KVec::new(),
                 good_tag: true,
+                slot: false,
+                clear: Ok((wire::get::UNPAIR, 5, false)),
             }
         }
     }
@@ -1241,6 +1278,12 @@ mod tests {
             let mut v = KVec::new();
             v.push(id, GFP_KERNEL).unwrap();
             match id {
+                wire::get::UNPAIR => {
+                    let (id, len, remains) = self.clear?;
+                    v[0] = id;
+                    v.resize(len, 0, GFP_KERNEL).unwrap();
+                    self.slot = remains;
+                }
                 wire::get::TAG => {
                     let mut body = wire::VERSION_BODY;
                     if !self.good_tag {
@@ -1265,12 +1308,20 @@ mod tests {
             self.ops.push(Op::Command(cmd[0], reply_id), GFP_KERNEL).unwrap();
             // Record the sequence of every stepped command (a report id and a
             // little-endian step word); the version echo carries no step.
-            if cmd[0] != wire::cmd::VERSION && cmd.len() >= 1 + stac_ops::WORD {
+            if cmd[0] != wire::cmd::VERSION && cmd.len() > stac_ops::WORD {
                 let step = u32::from_le_bytes([cmd[1], cmd[2], cmd[3], cmd[4]]);
                 self.cmd_seqs.push((cmd[0], step), GFP_KERNEL).unwrap();
             }
             if reply_id == 0 {
                 return Ok(KVec::new());
+            }
+            if reply_id == wire::reply::PAIRING_CHECK {
+                let mut r = KVec::new();
+                r.push(reply_id, GFP_KERNEL).unwrap();
+                r.extend_from_slice(&cmd[1..5], GFP_KERNEL).unwrap();
+                let paired = u8::from(self.slot);
+                r.extend_from_slice(&[paired, paired, 0], GFP_KERNEL).unwrap();
+                return Ok(r);
             }
             // The identity point reply: [id][u32 step 1][u32 status 0][point],
             // the point led by the uncompressed-point byte.
@@ -1281,6 +1332,27 @@ mod tests {
             r.push(0x04, GFP_KERNEL).unwrap();
             r.resize(wire::POINT_REPLY_LEN, 0x11, GFP_KERNEL).unwrap();
             Ok(r)
+        }
+    }
+
+    #[test]
+    fn stale_slot_requires_a_complete_clear_and_fresh_confirmation() {
+        let id = wire::get::UNPAIR;
+        for (clear, success, checks) in [
+            (Err(-5), false, 1),
+            (Ok((id, 4, false)), false, 1),
+            (Ok((0, 5, false)), false, 1),
+            (Ok((id, 5, true)), false, 2),
+            (Ok((id, 5, false)), true, 2),
+        ] {
+            let mut ch = Recorder::new();
+            let mut attach = stac_ta_handshake(&mut ch).unwrap();
+            ch.slot = true;
+            ch.clear = clear;
+            let seq = attach.next_seq;
+            assert_eq!(ensure_slot_free(&mut ch, &mut attach, &[0; 133]).is_ok(), success);
+            assert_eq!(attach.next_seq, seq + checks);
+            assert_eq!(ch.ops.iter().filter(|op| **op == Op::Read(id)).count(), 1);
         }
     }
 

@@ -3333,7 +3333,7 @@ impl SepData {
         if wait_ms > 0 {
             dev_info_ratelimited!(
                 self.dev,
-                "stac: double-press the MacBook Touch ID button now (waiting up to {} s)...\n",
+                "stac: double-press the Mac power button (built-in Touch ID on laptops) now (waiting up to {} s)...\n",
                 wait_ms / 1000
             );
         }

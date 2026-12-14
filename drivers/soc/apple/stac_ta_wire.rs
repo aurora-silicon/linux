@@ -64,7 +64,7 @@ pub(crate) mod get {
     pub(crate) const UID: u8 = 0x41;
     /// The fresh connection nonce the host-object operation binds to.
     pub(crate) const NONCE: u8 = 0x4c;
-    /// Clears the keyboard's pairing slot (`AppleTrustedAccessory::unpairGated`).
+    /// Clears the keyboard's pairing slot.
     pub(crate) const UNPAIR: u8 = 0x44;
     /// The accessory's manifest, after a pairing.
     pub(crate) const MANIFEST: u8 = 0x45;
@@ -165,7 +165,7 @@ pub(crate) fn command(id: u8, step: u32, payload: &[u8]) -> Result<KVec<u8>> {
     Ok(out)
 }
 
-/// The session key computation command (0x62, AppleTrustedAccessory::computeSessionKey):
+/// The session key computation command (0x62):
 /// `[0x62][u32 step][65B host_ephemeral][u32 att_len][256B zero-padded host_attestation]` (330 bytes).
 pub(crate) fn session_material_command(
     step: u32,
@@ -285,7 +285,7 @@ pub(crate) fn xfe_frame(
     index: usize,
 ) -> Result<[u8; XFE_FRAME_LEN]> {
     let n = xfe_frame_count(body.len());
-    if body.len() <= XFE_DIRECT_MAX || n < 2 || n > XFE_COUNT_MAX || index >= n {
+    if body.len() <= XFE_DIRECT_MAX || !(2..=XFE_COUNT_MAX).contains(&n) || index >= n {
         return Err(EINVAL);
     }
     let offset = index * XFE_CHUNK;
@@ -379,7 +379,7 @@ pub(crate) fn parse_point_reply(
 }
 
 /// The pairing-check reply (step 2): whether the keyboard holds a pairing
-/// with this host (`AppleTrustedAccessory::queryPairing`):
+/// with this host:
 /// `[0x42][u32 step][u8 paired_this_host][u8 paired_any_host][u8 remaining_slots]`.
 pub(crate) fn parse_pairing_check(
     report: &[u8],
