@@ -14331,4 +14331,36 @@ mod tests {
         assert!(!vm::should_evict_abandoned_vm(true, false, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, true, false, 0));
     }
+
+    #[test]
+    fn test_review10_hardening_helpers() {
+        use core::sync::atomic::AtomicU32;
+
+        /* Non-zero ID allocator skips 0 on wrap-around. */
+        let ctr = AtomicU32::new(u32::MAX);
+        assert_eq!(file::alloc_nonzero_id(&ctr), u32::MAX);
+        assert_eq!(file::alloc_nonzero_id(&ctr), 1);
+        assert_eq!(file::alloc_nonzero_id(&ctr), 2);
+
+        /* RTKit shmem alignment rejects zero, overflow, and oversized firmware requests. */
+        assert_eq!(fw::rtkit_shmem_aligned_size(0), None);
+        assert_eq!(fw::rtkit_shmem_aligned_size(1), Some(chip::PAGE_SIZE));
+        assert_eq!(
+            fw::rtkit_shmem_aligned_size(chip::PAGE_SIZE),
+            Some(chip::PAGE_SIZE)
+        );
+        assert_eq!(fw::rtkit_shmem_aligned_size(usize::MAX), None);
+        assert_eq!(fw::rtkit_shmem_aligned_size((64 << 20) + 1), None);
+        assert_eq!(fw::rtkit_shmem_aligned_size(64 << 20), Some(64 << 20));
+
+        /* VM object quota is bounded and kept for process fair-share admission. */
+        let spec = ok!(chip::lookup_by_id(0x8132));
+        let quota = ok!(file::FileQuota::new(spec));
+        assert!(file::QuotaKind::VmObject.kept());
+        assert!(quota.pool(file::QuotaKind::VmObject) > 0);
+        let claim = ok!(quota.claim(file::QuotaKind::VmObject));
+        assert_eq!(quota.held(file::QuotaKind::VmObject), 1);
+        drop(claim);
+        assert_eq!(quota.held(file::QuotaKind::VmObject), 0);
+    }
 }

@@ -1131,6 +1131,10 @@ pub(crate) struct Vm {
     pub(crate) status_bo: ARef<AuroraBo>,
     pub(crate) status_mmap_offset: u64,
     status_vmap: kernel::drm::gem::shmem::VMapOwned<gem::AuroraGemData, PAGE_SIZE>,
+    /// Ledger reservation covering the pinned status, scratch, and L0 page-table pages.
+    _reservation: gem::MemReservation,
+    /// Per-process / device-wide VM object quota claim.
+    _vm_claim: QuotaClaim,
     owner_file: *mut bindings::drm_file,
     active_queues: AtomicU32,
     /// A firmware quarantine may hold this VM (set once, never cleared).
@@ -1218,6 +1222,9 @@ impl Vm {
         spec: &'static ChipSpec,
         uat: Arc<Uat>,
         quota: Arc<FileQuota>,
+        vm_claim: QuotaClaim,
+        ledger: &Arc<gem::Ledger>,
+        file_mem: &Arc<gem::FileMem>,
         id: u32,
         req_kstart: u64,
         req_kend: u64,
@@ -1245,6 +1252,11 @@ impl Vm {
             }
             (req_kstart, req_kend)
         };
+
+        /* Charge the pinned status BO, scratch page, and L0 page table against the client/device
+         * ledger before allocating them. */
+        let reservation =
+            gem::MemReservation::user_pinned(ledger, (3 * PAGE_SIZE) as u64, file_mem)?;
 
         let status_bo = gem::create_internal_bo(ddev, PAGE_SIZE, true)?;
         let status_mmap_offset = status_bo.create_mmap_offset()?;
@@ -1291,6 +1303,8 @@ impl Vm {
                 status_bo,
                 status_mmap_offset,
                 status_vmap,
+                _reservation: reservation,
+                _vm_claim: vm_claim,
                 owner_file,
                 active_queues: AtomicU32::new(0),
                 quarantined: AtomicBool::new(false),

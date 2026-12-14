@@ -231,6 +231,17 @@ impl MemReservation {
         })
     }
 
+    /// A user object whose pages are pinned immediately (e.g. userptr or VM status/PT pages).
+    pub(crate) fn user_pinned(
+        ledger: &Arc<Ledger>,
+        bytes: u64,
+        file: &Arc<FileMem>,
+    ) -> Result<Self> {
+        let res = Self::user(ledger, bytes, file)?;
+        res.note_resident();
+        Ok(res)
+    }
+
     /// A kernel object: counted, never refused, and not in the user objects' check (stock
     /// `kernel_resident`, memacct.rs:41-50, 436-441).
     pub(crate) fn kernel(ledger: &Arc<Ledger>, bytes: u64) -> Self {

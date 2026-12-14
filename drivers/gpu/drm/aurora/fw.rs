@@ -3454,8 +3454,8 @@ pub(crate) struct Firmware {
     sksm_queues: AtomicU32,
     #[pin]
     /* M5 Max: the queues holding a second render pair, claimed or bound
-     * (`queue::Queue::claim_render_sibling`). Taken before a queue's lock is tried, never
-     * waited for under one. */
+     * (`queue::Queue::try_claim_render_sibling`). Taken before a queue's lock is tried
+     * (`reclaim_render_siblings`), or via `try_lock()` only when a queue's lock is held. */
     render_sibling_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
     #[pin]
     /* GPU VA of the render graphs' grown target objects (`target.rs`). A leaf lock: held only
@@ -3585,6 +3585,8 @@ impl Firmware {
         };
         let sksm_qos = Arc::pin_init(SksmQos::new(), GFP_KERNEL)?;
         let classic_initbm_live = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
+        let render_sibling_owners_init =
+            KVec::with_capacity(SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL)?;
         let fw = Arc::pin_init(
             pin_init!(Self {
                 raw_dev,
@@ -3720,7 +3722,7 @@ impl Firmware {
                 held_kills <- new_mutex!(KVec::new()),
                 kill_beside_at: AtomicU64::new(0),
                 sksm_queues: AtomicU32::new(0),
-                render_sibling_owners <- new_mutex!(KVec::new()),
+                render_sibling_owners <- new_mutex!(render_sibling_owners_init),
                 sksm_target_arena <- new_mutex!(VaArena::new(
                     target_arena_start(spec.is_m5_family()),
                     target_arena_end(spec.is_m5_family()),
