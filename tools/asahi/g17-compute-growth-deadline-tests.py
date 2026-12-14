@@ -130,8 +130,9 @@ impl Registry{
 }
 struct Primary;impl Primary{fn notify(&self,_:u32)->Result{Ok(())}}
 struct Firmware{queues:Registry,uat:(),init:(),primary:Primary}
-impl Firmware{fn scan_compute(&mut self,_:Option<()>,_:&mut DeferredBatch)->Result{Ok(())}}
-struct DeferredBatch;impl DeferredBatch{fn publication()->Result<Self>{Ok(Self)}fn finish(&mut self){}}
+impl Firmware{fn scan_compute(&mut self,_:Option<()>,batch:&mut DeferredBatch)->Result{batch.scans+=1;Ok(())}}
+struct DeferredBatch{scans:usize,finishes:usize}
+impl DeferredBatch{fn finish(&mut self){self.finishes+=1;}}
 impl Backend{
  fn wait_release(&self,_:&Available,_:u64,admission:&Admission<'_>)->Result{
   let _=admission.slice_ms()?;
@@ -146,7 +147,9 @@ fn main(){
   let b=Backend{owner:1,context:Context,shared:Shared{preparations:Gate,progress:Available,channels:Available,crashed:AtomicBool::new(false),state:State(Mutex::new(Some(Box::new(Firmware{uat:(),init:(),primary:Primary,queues:Registry{compute:vec![Some(Entry{reservation:ComputeReservation,queue:QueueSlot::new(Some(Box::new(Queue{fresh})))})]}}))))}};
   let check=||{if cancel&&now_ns()>=10_000_000{Err(ECANCELED)}else{Ok(())}};
   let admission=Admission::new(20_000_000,&check);
-  assert_eq!(b.grow_compute(42,&admission),Err(if cancel{ECANCELED}else{EBUSY}),"growth must propagate cancel/deadline");
+  let mut batch=DeferredBatch{scans:0,finishes:0};
+  assert_eq!(b.grow_compute(42,&admission,&mut batch),Err(if cancel{ECANCELED}else{EBUSY}),"growth must propagate cancel/deadline");
+  assert!(batch.scans>0&&batch.scans==batch.finishes,"growth must drain every scan in the caller's batch");
   assert_eq!(now_ns(),if cancel{10_000_000}else{20_000_000});
   assert!(ABORTED.load(Ordering::SeqCst));assert!(!ALIAS.load(Ordering::SeqCst)&&!PAGES.load(Ordering::SeqCst));
   assert_eq!(RESERVED.load(Ordering::SeqCst),!fresh,"only unpublished QIDs may return without firmware release");
@@ -160,6 +163,7 @@ fn main(){
 def main():
     source = fixture()
     mutants = [('fixed', source, ''),
+               ('skip-drain', source.replace('            deferred.finish();', ''), 'growth must drain every scan'),
                ('ignore-shared-deadline', source.replace('if now_ns() >= self.deadline.get()', 'if false').replace('if remaining == 0 { return Err(EBUSY); }', ''), 'growth admission exceeded'),
                ('keep-growth-alias', source.replace('        drop(alias.take());', ''), 'growth aliases must precede'),
                ('drop-unused-pages', source.replace('firmware.queues.put_back(self.owner, Some(unused), None, None)', 'drop(unused)'), 'must go back to their owner')]

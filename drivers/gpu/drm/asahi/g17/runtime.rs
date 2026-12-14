@@ -1338,7 +1338,11 @@ impl Registry {
         if count <= cap && forced == 0 {
             return Ok((0, next));
         }
-        let mut candidates: KVec<(u64, u8)> = KVec::with_capacity(count, GFP_KERNEL)?;
+        // A pass sends at most four releases. Keep just those oldest keys
+        // so a channel wait never allocates a candidate list under the mutex.
+        const RELEASES_PER_PASS: usize = 4;
+        let mut oldest = [(u64::MAX, u8::MAX); RELEASES_PER_PASS];
+        let mut candidates = 0usize;
         for queue in self
             .compute
             .iter()
@@ -1348,13 +1352,16 @@ impl Registry {
         {
             // Recycled killed queues sort first (time 0) and count beyond the cap.
             let key = if queue.needs_fresh_backing() { 0 } else { queue.released_at() };
-            candidates.push((key, queue.qid()), GFP_KERNEL)?;
+            let candidate = (key, queue.qid());
+            if candidate < oldest[RELEASES_PER_PASS - 1] {
+                oldest[RELEASES_PER_PASS - 1] = candidate;
+                oldest.sort_unstable();
+            }
+            candidates += 1;
         }
-        // Recycled and expired pools are the oldest keys and sort first.
-        candidates.sort_unstable();
-        let excess = candidates.len().saturating_sub(cap).max(forced);
+        let excess = candidates.saturating_sub(cap).max(forced);
         let mut published = 0;
-        for (_, qid) in candidates.iter().take(excess.min(4)) {
+        for (_, qid) in oldest.iter().take(excess.min(candidates)) {
             let mut queue = self
                 .compute
                 .iter_mut()
@@ -2110,7 +2117,12 @@ impl Backend {
         (installed, None, none())
     }
 
-    fn grow_compute(&self, required: super::freelist::ComputeCapacity, admission: &Admission<'_>) -> Result {
+    fn grow_compute(
+        &self,
+        required: super::freelist::ComputeCapacity,
+        admission: &Admission<'_>,
+        deferred: &mut DeferredBatch,
+    ) -> Result {
         admission.check()?;
         {
             let state = self.shared.state.lock();
@@ -2137,7 +2149,6 @@ impl Backend {
         // growth needs them.
         let mut pages = None;
         let mut alias = None;
-        let mut deferred = DeferredBatch::publication()?;
         let mut growth = None;
         // Set when the owner holds no queue any more. Until growth begins, its queue is an idle
         // channel that another owner's admission may share away (`share_idle`); only
@@ -2156,7 +2167,7 @@ impl Backend {
                 let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
                 if !lease.is_current() { return Err(EAGAIN); }
                 if self.shared.crashed.load(Ordering::Acquire) { return Err(EIO); }
-                firmware.scan_compute(None, &mut deferred)?;
+                firmware.scan_compute(None, deferred)?;
                 // Release sibling channels before growing the primary channel so undersized
                 // sibling pools are detached and later re-acquired at the grown capacity.
                 firmware.queues.drain_compute_siblings(self.owner, &mut retired_siblings)?;
@@ -2319,7 +2330,12 @@ impl Backend {
         bound.map(|()| Some(true))
     }
 
-    fn build_compute(&self, required: super::freelist::ComputeCapacity, admission: &Admission<'_>) -> Result {
+    fn build_compute(
+        &self,
+        required: super::freelist::ComputeCapacity,
+        admission: &Admission<'_>,
+        deferred: &mut DeferredBatch,
+    ) -> Result {
         admission.check()?;
         self.admission_open()?;
         let min_span = self.compute_lower_span(required);
@@ -2369,7 +2385,11 @@ impl Backend {
                         }
                         return Ok(());
                     }
-                    Rebind::Grow => { drop(state); drop(lease); return self.grow_compute(required, admission); }
+                    Rebind::Grow => {
+                        drop(state);
+                        drop(lease);
+                        return self.grow_compute(required, admission, deferred);
+                    }
                     Rebind::Rearm(qid) => Err(qid),
                     Rebind::Fresh => {
                         // This owner's backing may still be on its way back from a queue.
@@ -2596,13 +2616,16 @@ impl DeferredBatch {
     }
     /// One publication can quarantine only its selected physical queue/pair.
     /// VM-wide settlement is a separate transaction before publishing its error.
-    fn publication() -> Result<Self> {
-        Self::with_capacity(2 * Self::DEPTH, 0)
+    fn publication(flags: kernel::alloc::Flags) -> Result<Self> {
+        Ok(Self {
+            values: KVVec::with_capacity(2 * Self::DEPTH, flags)?,
+            ..Self::empty()
+        })
     }
     /// The reclaim transaction of a capacity wait: also room for every vacated
     /// compute pool and render pool it gives back, which `finish` frees off-lock.
     fn reclaim() -> Result<Self> {
-        let mut batch = Self::publication()?;
+        let mut batch = Self::publication(GFP_KERNEL)?;
         batch.vacated = KVVec::with_capacity(QIDS, GFP_KERNEL)?;
         batch.render = KVVec::with_capacity(crate::hw::t8140::queues::RENDER_SLOTS, GFP_KERNEL)?;
         Ok(batch)
@@ -2690,7 +2713,7 @@ impl DeferredBatch {
     /// Healthy submissions keep the small publication collector unchanged.
     fn reserve_replays(&mut self, commands: usize) -> Result {
         self.values
-            .reserve(2 * commands + 2 * Self::DEPTH, GFP_KERNEL)?;
+            .reserve(2 * commands + 2 * Self::DEPTH, GFP_NOWAIT)?;
         Ok(())
     }
     /// Applies lock-visible side effects of collecting `value` (poisoning VM
@@ -2826,10 +2849,10 @@ impl SparePool {
     fn new() -> Result<Self> {
         Ok(Self {
             slots: [
-                Some(KBox::new(DeferredBatch::publication()?, GFP_KERNEL)?),
-                Some(KBox::new(DeferredBatch::publication()?, GFP_KERNEL)?),
-                Some(KBox::new(DeferredBatch::publication()?, GFP_KERNEL)?),
-                Some(KBox::new(DeferredBatch::publication()?, GFP_KERNEL)?),
+                Some(KBox::new(DeferredBatch::publication(GFP_KERNEL)?, GFP_KERNEL)?),
+                Some(KBox::new(DeferredBatch::publication(GFP_KERNEL)?, GFP_KERNEL)?),
+                Some(KBox::new(DeferredBatch::publication(GFP_KERNEL)?, GFP_KERNEL)?),
+                Some(KBox::new(DeferredBatch::publication(GFP_KERNEL)?, GFP_KERNEL)?),
             ],
             next_overflow_owner: 0,
             overflow: KVVec::with_capacity(2 * DeferredBatch::DEPTH, GFP_KERNEL)?,
@@ -2890,7 +2913,9 @@ impl<'a> PublicationBatch<'a> {
         let taken = self.spare.lock().pop();
         let batch = match taken {
             Some(batch) => batch,
-            None => KBox::new(DeferredBatch::publication()?, GFP_KERNEL)?,
+            // A publisher can already owe a fence. If all spares are lent,
+            // propagate ENOMEM through the existing unpublished failure path.
+            None => KBox::new(DeferredBatch::publication(GFP_NOWAIT)?, GFP_NOWAIT)?,
         };
         Ok(&mut **self.batch.insert(batch))
     }
@@ -3978,24 +4003,27 @@ impl Backend {
         Ok(())
     }
 
-    fn ensure_compute(&self, required: super::freelist::ComputeCapacity, admission: &Admission<'_>) -> Result {
-        admission.check()?;
-        let mut deferred = DeferredBatch::publication()?;
+    fn ensure_compute(
+        &self,
+        required: super::freelist::ComputeCapacity,
+        admission: &Admission<'_>,
+        deferred: &mut DeferredBatch,
+    ) -> Result {
         loop {
             admission.check()?;
             let observed = self.shared.progress.observe();
             let pending = (|| {
                 let mut state = self.shared.state.lock();
                 let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
-                firmware.replay_compute(&mut deferred)?;
+                firmware.replay_compute(deferred)?;
                 firmware
                     .queues
-                    .release_compute_witness(&firmware.init, &firmware.port, self.owner, &mut deferred)
+                    .release_compute_witness(&firmware.init, &firmware.port, self.owner, deferred)
             })();
             deferred.finish();
             let pending = pending?;
             if !pending {
-                match self.build_compute(required, admission) {
+                match self.build_compute(required, admission, deferred) {
                     Err(error) if error == EAGAIN => continue,
                     result => return result,
                 }
@@ -5188,7 +5216,10 @@ impl Backend {
                 if !bound {
                     demand.get_or_insert_with(|| ComputeDemand::new(&self.shared));
                     admission.timed(AdmissionWait::Channel, || {
-                        Backend::ensure_compute(self, required, &admission)
+                        // The unbound retry drained the publication batch off-lock.
+                        // Reuse it for the witness and any growth pass. Allocating a
+                        // new batch here could reclaim against this packet's fence.
+                        Backend::ensure_compute(self, required, &admission, deferred)
                     })?;
                     admission.check()?;
                 }
@@ -5778,7 +5809,14 @@ impl Backend {
         min_span: u64,
     ) -> Result<bool> {
         admission.check()?;
-        let mut deferred = DeferredBatch::reclaim()?;
+        // Only SUBMIT can reclaim backing. A publisher still observes control
+        // progress and sends forced releases, but leaves vacated objects for
+        // service_compute_pools in the event worker's preallocated batch.
+        let mut deferred = if reclaim_backing {
+            DeferredBatch::reclaim()?
+        } else {
+            DeferredBatch::empty()
+        };
         let pools = reclaim_backing && self.lower_window_short(min_span);
         let result: Result = (|| {
             // A short reclaim transaction obeys the same session/epoch gate as
@@ -6006,7 +6044,7 @@ mod shared_capacity_tests {
 
     #[test]
     fn a_reclaim_has_room_for_the_render_pools_it_gives_back() {
-        let publication = DeferredBatch::publication().unwrap();
+        let publication = DeferredBatch::publication(GFP_KERNEL).unwrap();
         let reclaim = DeferredBatch::reclaim().unwrap();
         assert!(!publication.render_backing_room());
         assert!(!publication.vacated_room());
