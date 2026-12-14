@@ -716,8 +716,7 @@ gp100_clk_update_power_cap_locked(struct gp100_clk *clk, enum gp100_power_poll p
 	 * undercount sustained boost; recharge only at idle/low clocks
 	 * (<= SPPLL0), bounded per tick.
 	 */
-	if (!sustained || clk->hw_max_khz <= sustained ||
-	    clk->pwr_cap_khz < sustained)
+	if (!sustained || clk->hw_max_khz <= sustained)
 		return;
 
 	/* Keep a tighter measured limit until the sensor is probed again. */
