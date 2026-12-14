@@ -2774,12 +2774,11 @@ pub(crate) fn m5_history_slot(
     (idx < count).then_some(idx as usize)
 }
 
-/// TTB1 attributes for the SKSM bundle and completion rings, respectively. HAL200
-/// uses stock G17's private firmware views (g17/initdata.rs, build_bundle). Keep
-/// HAL300 uncached, including GPU access to its upper completion mapping.
+/// Both SKSM bundles are firmware-private and cached. HAL300 completion
+/// rings retain their separate uncached, GPU-visible upper mapping.
 pub(crate) const fn sksm_ring_ptes(spec: &ChipSpec) -> (u64, u64) {
     if spec.is_m5_family() {
-        (PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW)
+        (PTE_FW_CACHED_RW, PTE_GPU_FW_SHARED_RW)
     } else {
         (PTE_FW_CACHED_RW, PTE_FW_CACHED_RW)
     }
@@ -4193,10 +4192,16 @@ impl Firmware {
         let fwctl = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
         let log_buf = self.pool.alloc(0x10000, PTE_FW_SHARED_RW)?;
         /* init_store owns these mappings from before the first InitData message until
-         * after shutdown stops both ASCs. They need no pool retention on drop. The host
-         * writes the bundle through WC and publish_work_prod orders each slot. */
+         * after shutdown stops both ASCs. They need no pool retention on drop.
+         * M5 uses a WB host mapping like stock's fixed_controller. Clean the
+         * initial image below, then each work and devctl record before publish.
+         * Ring cursors remain WC in priv_cluster. */
         let (bundle_pte, completion_pte) = sksm_ring_ptes(self.spec);
-        let bundle = self.pool.alloc_raw_wc(0x34000, bundle_pte, true)?;
+        let bundle = if self.spec.is_m5_family() {
+            self.pool.alloc(0x34000, bundle_pte)?
+        } else {
+            self.pool.alloc_raw_wc(0x34000, bundle_pte, true)?
+        };
         let priv_cluster = self.pool.alloc_raw_wc(0x180000, PTE_FW_SHARED_RW, true)?;
         let policy = self.pool.alloc(0x4000, PTE_FW_SHARED_RW)?;
         let qos = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
@@ -7016,12 +7021,15 @@ impl Firmware {
         Ok(())
     }
 
-    /// Write one 0x18-byte `SksmWorkSlot` at producer `prod` of `ring`, in the write-combined
-    /// bundle: `publish_work_prod` orders it before the producer.
+    /// Write one slot. On M5 clean each slot separately, including a pair
+    /// straddling the ring end. The first DSB in `publish_work_prod` completes
+    /// the cleans before firmware can see the new producer.
     ///
     /// # Safety
     /// `ring` is a live 256-slot SKSM work ring and `prod < 256`.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn write_work_slot(
+        &self,
         ring: *mut SksmWorkSlot,
         prod: u32,
         queue_va: u64,
@@ -7039,6 +7047,9 @@ impl Firmware {
             core::ptr::write_volatile(&raw mut (*slot).items_end, items_end.to_le());
             core::ptr::write_volatile(&raw mut (*slot).qid, qid as u8);
             core::ptr::write_volatile(&raw mut (*slot).first, u8::from(first));
+            if self.spec.is_m5_family() {
+                shim::clean_range_nodsb(slot.cast(), core::mem::size_of::<SksmWorkSlot>());
+            }
         }
     }
 
@@ -7070,7 +7081,7 @@ impl Firmware {
         let prod = tx.work_prod[ch] & 0xff;
         // SAFETY: `try_reserve` checked the ring; `prod < 256`.
         unsafe {
-            Self::write_work_slot(
+            self.write_work_slot(
                 tx.work_rings[ch],
                 prod,
                 queue_va,
@@ -7104,8 +7115,8 @@ impl Firmware {
         let p_ta = tx.work_prod[ch_ta] & 0xff;
         // SAFETY: `try_reserve` checked both rings; `p_fs, p_ta < 256`.
         unsafe {
-            Self::write_work_slot(tx.work_rings[ch_fs], p_fs, fs_qva, 1, fs_qid, fs_end, first);
-            Self::write_work_slot(tx.work_rings[ch_ta], p_ta, ta_qva, 0, ta_qid, ta_end, first);
+            self.write_work_slot(tx.work_rings[ch_fs], p_fs, fs_qva, 1, fs_qid, fs_end, first);
+            self.write_work_slot(tx.work_rings[ch_ta], p_ta, ta_qva, 0, ta_qid, ta_end, first);
         }
         Self::publish_work_prod(&mut tx, ch_fs, (p_fs + 1) & 0xff);
         Self::publish_work_prod(&mut tx, ch_ta, (p_ta + 1) & 0xff);
@@ -7132,8 +7143,8 @@ impl Firmware {
         let p1 = (p0 + 1) & 0xff;
         // SAFETY: `try_reserve` checked the ring; `p0, p1 < 256`.
         unsafe {
-            Self::write_work_slot(tx.work_rings[ch], p0, fs_qva, 2, fs_qid, fs_end, first);
-            Self::write_work_slot(tx.work_rings[ch], p1, ta_qva, 2, ta_qid, ta_end, first);
+            self.write_work_slot(tx.work_rings[ch], p0, fs_qva, 2, fs_qid, fs_end, first);
+            self.write_work_slot(tx.work_rings[ch], p1, ta_qva, 2, ta_qid, ta_end, first);
         }
         Self::publish_work_prod(&mut tx, ch, (p0 + 2) & 0xff);
     }

@@ -817,10 +817,10 @@ mod tests {
             fw::sksm_ring_ptes(g17p),
             (uat::PTE_FW_CACHED_RW, uat::PTE_FW_CACHED_RW)
         );
-        for spec in chip::CHIPS.iter().filter(|s| s.chip_id == 0x6050) {
+        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
             assert_eq!(
                 fw::sksm_ring_ptes(spec),
-                (uat::PTE_FW_SHARED_RW, uat::PTE_GPU_FW_SHARED_RW)
+                (uat::PTE_FW_CACHED_RW, uat::PTE_GPU_FW_SHARED_RW)
             );
         }
     }
