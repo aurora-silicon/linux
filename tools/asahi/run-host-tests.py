@@ -1197,7 +1197,7 @@ ASAHI_TESTS = {
     'g17-resource-tests.py': [([], PASS)],
     'g17-shared-pool-tests.py': [([], PASS)],
     'g17-submit-placement-tests.py': [([], PASS)]
-        + mutations('--mutation', ('restrict-uniform', 'record-efficiency', 'ignore-first'), []),
+        + mutations('--mutation', ('restrict-uniform', 'record-efficiency', 'ignore-first', 'unpin-rt-events'), []),
     'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',
                        'root-populate', 'uncharged-compute', 'charged-kit'], []),

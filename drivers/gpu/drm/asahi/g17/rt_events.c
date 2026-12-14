@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 #include <linux/atomic.h>
+#include <linux/cpumask.h>
 #include <linux/dma-fence.h>
 #include <linux/jiffies.h>
 #include <linux/kthread.h>
+#include <linux/mutex.h>
 #include <linux/preempt.h>
 #include <linux/processor.h>
 #include <linux/refcount.h>
@@ -11,7 +13,10 @@
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
+#include "rt_events.h"
+
 struct asahi_g17_rt_events {
+	struct mutex stop_lock;
 	spinlock_t lock;
 	bool stopping;
 	struct kthread_worker *worker;
@@ -40,6 +45,7 @@ struct asahi_g17_rt_sub {
 
 struct asahi_g17_rt_events *asahi_g17_rt_events_create(void (*cb)(void *), void *ctx);
 void asahi_g17_rt_events_queue(struct asahi_g17_rt_events *rt);
+void asahi_g17_rt_events_flush(struct asahi_g17_rt_events *rt);
 void *asahi_g17_rt_events_stop(struct asahi_g17_rt_events *rt);
 void asahi_g17_rt_events_free(struct asahi_g17_rt_events *rt);
 void asahi_g17_rt_ev_begin_inline(void);
@@ -75,10 +81,12 @@ static void asahi_g17_rt_events_work(struct kthread_work *work)
 struct asahi_g17_rt_events *asahi_g17_rt_events_create(void (*cb)(void *), void *ctx)
 {
 	struct asahi_g17_rt_events *rt;
+	cpumask_var_t max_cpus;
 
 	rt = kzalloc(sizeof(*rt), GFP_KERNEL);
 	if (!rt)
 		return NULL;
+	mutex_init(&rt->stop_lock);
 	spin_lock_init(&rt->lock);
 	rt->stopping = false;
 	rt->cb = cb;
@@ -91,6 +99,12 @@ struct asahi_g17_rt_events *asahi_g17_rt_events_create(void (*cb)(void *), void 
 	}
 	WRITE_ONCE(rt_ev_task, rt->worker->task);
 	sched_set_fifo_low(rt->worker->task);
+	if (zalloc_cpumask_var(&max_cpus, GFP_KERNEL)) {
+		if (asahi_max_capacity_cpus(max_cpus) &&
+		    cpumask_intersects(max_cpus, cpu_online_mask))
+			kthread_affine_preferred(rt->worker->task, max_cpus);
+		free_cpumask_var(max_cpus);
+	}
 	wake_up_process(rt->worker->task);
 	return rt;
 }
@@ -107,6 +121,22 @@ void asahi_g17_rt_events_queue(struct asahi_g17_rt_events *rt)
 	spin_unlock_irqrestore(&rt->lock, flags);
 }
 
+void asahi_g17_rt_events_flush(struct asahi_g17_rt_events *rt)
+{
+	struct kthread_worker *worker;
+	unsigned long flags;
+
+	if (!rt)
+		return;
+	mutex_lock(&rt->stop_lock);
+	spin_lock_irqsave(&rt->lock, flags);
+	worker = (!rt->stopping) ? rt->worker : NULL;
+	spin_unlock_irqrestore(&rt->lock, flags);
+	if (worker)
+		kthread_flush_work(&rt->work);
+	mutex_unlock(&rt->stop_lock);
+}
+
 void *asahi_g17_rt_events_stop(struct asahi_g17_rt_events *rt)
 {
 	struct kthread_worker *worker;
@@ -115,6 +145,7 @@ void *asahi_g17_rt_events_stop(struct asahi_g17_rt_events *rt)
 
 	if (!rt)
 		return NULL;
+	mutex_lock(&rt->stop_lock);
 	spin_lock_irqsave(&rt->lock, flags);
 	rt->stopping = true;
 	worker = rt->worker;
@@ -127,6 +158,7 @@ void *asahi_g17_rt_events_stop(struct asahi_g17_rt_events *rt)
 		ctx = rt->ctx;
 		rt->ctx = NULL;
 	}
+	mutex_unlock(&rt->stop_lock);
 	return ctx;
 }
 
