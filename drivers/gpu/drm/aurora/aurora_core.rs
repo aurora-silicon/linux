@@ -14473,5 +14473,8 @@ mod tests {
         /* 24-bit wraparound: 0x00ff_ffff -> 0x0000_0001 advances by 2. */
         assert!(fw::classic_stamp_advanced(0x0000_0001, 0x00ff_ffff));
         assert!(!fw::classic_stamp_advanced(0x00ff_ffff, 0x0000_0001));
+        /* Classic priv_cluster KTrace (+0x00c0) and Statistics (+0x0100) ring state offsets. */
+        assert_eq!(initdata::CLASSIC_KTRACE_STATE_OFF, 0x00c0);
+        assert_eq!(initdata::CLASSIC_STATS_STATE_OFF, 0x0100);
     }
 }

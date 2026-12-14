@@ -24,9 +24,13 @@ pub(crate) const CLASSIC_LOWER_UMA_VA: u64 = 0x70_0000_0000;
 pub(crate) const CLASSIC_LOWER_PARAM_VA: u64 = 0x70_0000_8000;
 pub(crate) const CLASSIC_LOG_BUF_SIZE: usize = 0x10000;
 /// Size of Classic 27.2 `priv_cluster` covering all firmware-private rings, `FIRMWARE_DATA`,
-/// `LOG_ENTRIES` (`0x28800`), `LOG_DATA` (`0x79800` at `+0x78000..+0xf1800`), and `KTRACE_DATA`
-/// (`0x9000` at `+0xf4000..+0xfd000`).
+/// `LOG_ENTRIES` (`0x28800`), `LOG_DATA` (`0x79800` at `+0x78000..+0xf1800`), `KTRACE_DATA`
+/// (`+0x0a000`), and `STATISTICS_DATA` (`+0xf4000..+0xfd000`).
 pub(crate) const CLASSIC_PRIV_CLUSTER_SIZE: usize = 0x100000;
+/// Classic `priv_cluster` byte offsets of the KTrace (`+0x00c0`, 512 entries) and Statistics
+/// (`+0x0100`, 256 entries) ring states (`rt + 0x1e0` / `rt + 0x1f0`).
+pub(crate) const CLASSIC_KTRACE_STATE_OFF: usize = 0x00c0;
+pub(crate) const CLASSIC_STATS_STATE_OFF: usize = 0x0100;
 
 /* G17P (T8140) context-0 low aliases */
 const LOW_PB_DESCRIPTORS: u64 = 0x70_0183_8000;
@@ -1854,9 +1858,9 @@ pub(crate) fn populate_classic_bundle(
     put_u64(bundle, rt + 0x1c8, pva + 0x05000);
     put_u64(bundle, rt + 0x1d0, pva + 0x00180);
     put_u64(bundle, rt + 0x1d8, pva + 0x4c000);
-    put_u64(bundle, rt + 0x1e0, pva + 0x000c0);
+    put_u64(bundle, rt + 0x1e0, pva + CLASSIC_KTRACE_STATE_OFF as u64);
     put_u64(bundle, rt + 0x1e8, pva + 0x0a000);
-    put_u64(bundle, rt + 0x1f0, pva + 0x00100);
+    put_u64(bundle, rt + 0x1f0, pva + CLASSIC_STATS_STATE_OFF as u64);
     put_u64(bundle, rt + 0x1f8, pva + 0xf4000);
     put_u64(bundle, rt + 0x200, pva + 0x78000);
 

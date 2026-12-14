@@ -4397,9 +4397,17 @@ impl Firmware {
         );
         self.sec_event_ring_ptr
             .store(owned.data.sec_event_ring as usize as u64, Ordering::Release);
-        // SAFETY: `priv_cluster` is `CLASSIC_PRIV_CLUSTER_SIZE` (0x100000) bytes; stats ring state sits at +0x00c0.
+        // SAFETY: `priv_cluster` is `CLASSIC_PRIV_CLUSTER_SIZE` (0x100000) bytes; Classic KTrace
+        // ring state sits at +0x00c0 (512 entries) and Statistics ring state sits at +0x0100
+        // (256 entries), matching `initdata::CLASSIC_*_STATE_OFF`.
+        self.trace_state_ptr.store(
+            unsafe { owned.data.priv_cluster.cpu.add(initdata::CLASSIC_KTRACE_STATE_OFF) } as usize
+                as u64,
+            Ordering::Release,
+        );
         self.stats_state_ptr.store(
-            unsafe { owned.data.priv_cluster.cpu.add(0x00c0) } as usize as u64,
+            unsafe { owned.data.priv_cluster.cpu.add(initdata::CLASSIC_STATS_STATE_OFF) } as usize
+                as u64,
             Ordering::Release,
         );
         self.priv_cpu_ptr.store(
