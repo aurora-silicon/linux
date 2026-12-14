@@ -655,14 +655,14 @@ pub(crate) struct Started<'a> {
     pub(crate) resources: crate::regs::Resources<'a>,
 }
 
-/// The 27.2 record layout of the GPU family. G13G and G14G share one; G14X (the
-/// multi-cluster G14S and G14C) has its own.
+/// The 27.2 record layout of the GPU family. G13 and G14G share one; G14X (the
+/// multi-cluster G14S, G14C and G14D) has its own.
 pub(crate) fn family_layout(cfg: &hw::HwConfig) -> Result<&'static g14_v27_2_abi::Layout> {
     match (cfg.gpu_gen, cfg.gpu_variant) {
         (hw::GpuGen::G13, _) | (hw::GpuGen::G14, hw::GpuVariant::G) => {
             Ok(&g14_v27_2_abi::LAYOUT_G14G)
         }
-        (hw::GpuGen::G14, hw::GpuVariant::S | hw::GpuVariant::C) => {
+        (hw::GpuGen::G14, hw::GpuVariant::S | hw::GpuVariant::C | hw::GpuVariant::D) => {
             Ok(&g14_v27_2_abi::LAYOUT_G14X)
         }
         _ => Err(ENODEV),
@@ -717,6 +717,7 @@ pub(crate) fn start<'a>(
     let board = gpu::BoardV27_2 {
         sgx: sgx.start(), sgx_size: sgx.size(), copy_bytes, chip, layout,
         id_unk18: resources.id_unk18(),
+        id_clusters: resources.id_clusters(),
     };
 
     // SAFETY: the mask is the UAT's physical width.
@@ -3094,5 +3095,49 @@ impl gpu::Gpu for Backend {
         // Initial tables were mirrored at start(), and any newly allocated L2 tables are
         // mirrored dynamically by the kernel UAT's attached firmware window.
         <GpuManagerG14V13_5 as gpu::Gpu>::map_timestamp_buffer(&self.graph, bo, range, window)
+    }
+}
+
+#[kernel::prelude::kunit_tests(asahi_g14_v27_2_hw)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t6002_and_t6022_have_dual_die_27_2_profiles() {
+        let t6002 = &hw::t600x::HWCONFIG_T6002;
+        let t6002_layout = family_layout(t6002).unwrap();
+        assert_eq!(t6002_layout.firmware_word, g14_v27_2_abi::LAYOUT_G14G.firmware_word);
+        let t6002_v27 = t6002.v27_2.as_ref().expect("T6002 v27_2 profile");
+        assert_eq!(t6002_v27.active_mccs, Some(0xffff));
+        assert_ne!(t6002_v27.writable & (1 << 7), 0);
+        assert_ne!(t6002_v27.writable & (1 << 13), 0);
+        let temp_t6002 = t6002_v27.registers.iter().find(|r| r.slot == 1).unwrap();
+        assert_eq!(temp_t6002.die_stride, hw::DIE_STRIDE_V27_2);
+        assert_eq!(temp_t6002.size, 0x4000);
+        assert!(t6002_v27.registers.iter().any(|r| r.slot == 7 && r.install == Some(0)));
+        assert!(g14_v27_2_abi::sensor_masks_valid(
+            t6002.fast_sensor_mask,
+            t6002.fast_sensor_mask_alt,
+            t6002_layout.sensor_entries,
+            t6002_layout.die1_words.is_some(),
+        ));
+
+        let t6022 = &hw::t602x::HWCONFIG_T6022;
+        let t6022_layout = family_layout(t6022).unwrap();
+        assert_eq!(t6022_layout.firmware_word, g14_v27_2_abi::LAYOUT_G14X.firmware_word);
+        let t6022_v27 = t6022.v27_2.as_ref().expect("T6022 v27_2 profile");
+        assert_eq!(t6022_v27.active_mccs, Some(0xffff));
+        assert_ne!(t6022_v27.writable & (1 << 13), 0);
+        assert_ne!(t6022_v27.writable & (1 << 18), 0);
+        let temp_t6022 = t6022_v27.registers.iter().find(|r| r.slot == 1).unwrap();
+        assert_eq!(temp_t6022.die_stride, hw::DIE_STRIDE_V27_2);
+        let afr_t6022 = t6022_v27.registers.iter().find(|r| r.slot == 18).unwrap();
+        assert_eq!(afr_t6022.die_stride, hw::DIE_STRIDE_V27_2);
+        assert!(g14_v27_2_abi::sensor_masks_valid(
+            t6022.fast_sensor_mask,
+            t6022.fast_sensor_mask_alt,
+            t6022_layout.sensor_entries,
+            t6022_layout.die1_words.is_some(),
+        ));
     }
 }
