@@ -326,9 +326,22 @@ struct FragOffsets {
 
 /// The registers of the program at `base` in `cmd`, with the byte offset of each value: its
 /// count follows the entries (`PROGRAM_AREA`).
-fn program(cmd: &[u8], base: usize) -> Option<impl Iterator<Item = (u32, u16)> + '_> {
-    let count = cmd.get(base + PROGRAM_AREA + 8..base + PROGRAM_AREA + 12)?;
-    let count = u32::from_le_bytes(count.try_into().ok()?) as usize;
+fn program(
+    cmd: &[u8],
+    base: usize,
+    is_m5: bool,
+) -> Option<impl Iterator<Item = (u32, u16)> + '_> {
+    let raw = cmd.get(base + PROGRAM_AREA + 8..base + PROGRAM_AREA + 12)?;
+    let raw = u32::from_le_bytes(raw.try_into().ok()?);
+    let count = if is_m5 {
+        raw as usize
+    } else {
+        let n = (raw & 0xffff) as usize;
+        if (raw >> 16) as usize != n * REGISTER_BYTES {
+            return None;
+        }
+        n
+    };
     if count * REGISTER_BYTES > PROGRAM_AREA {
         return None;
     }
@@ -341,9 +354,9 @@ fn program(cmd: &[u8], base: usize) -> Option<impl Iterator<Item = (u32, u16)> +
 
 /// Find the first value of each register of `want` in the program at `base` (stock
 /// `set_first`); a register listed twice takes its first and second values, in order.
-fn find<const N: usize>(cmd: &[u8], base: usize, want: [u32; N]) -> Option<[u16; N]> {
+fn find<const N: usize>(cmd: &[u8], base: usize, is_m5: bool, want: [u32; N]) -> Option<[u16; N]> {
     let mut found = [None; N];
-    for (reg, at) in program(cmd, base)? {
+    for (reg, at) in program(cmd, base, is_m5)? {
         if let Some(i) = (0..N).find(|&i| want[i] == reg && found[i].is_none()) {
             found[i] = Some(at);
         }
@@ -358,10 +371,11 @@ fn find<const N: usize>(cmd: &[u8], base: usize, want: [u32; N]) -> Option<[u16;
 impl TaOffsets {
     /// Stock `TaOffsets::discover`, render_template.rs:1210-1286: `0x1c880` is first the VDM
     /// stream, then the deflake stream.
-    fn discover(ta: &[u8]) -> Option<Self> {
+    fn discover(ta: &[u8], is_m5: bool) -> Option<Self> {
         let r = find(
             ta,
             TA_PROGRAM,
+            is_m5,
             [
                 0x1c039, 0x1c9c8, 0x1c031, 0x1c9c0, 0x10111, 0x1c9b0, 0x1c880, 0x10119, 0x1c9b8,
                 0x1c950, 0x1c880, 0x1c079, 0x1c9d8, 0x1ca30, 0x16c39, 0x1c910, 0x1ca10, 0x014a1,
@@ -390,12 +404,13 @@ impl FragOffsets {
     fn discover(fs: &[u8], is_m5: bool) -> Option<Self> {
         let [_, store, resume, load] = FRAGMENT_PROGRAMS;
         if is_m5 {
-            let s = find(fs, store, [0x15381, 0x153b9])?;
-            let r = find(fs, resume, [0x15381, 0x153b9, 0x15371, 0x15309])?;
-            let l = find(fs, load, [0x15371, 0x15309, 0x153b9])?;
+            let s = find(fs, store, true, [0x15381, 0x153b9])?;
+            let r = find(fs, resume, true, [0x15381, 0x153b9, 0x15371, 0x15309])?;
+            let l = find(fs, load, true, [0x15371, 0x15309, 0x153b9])?;
             let m = find(
                 fs,
                 FRAGMENT_PROGRAMS[0],
+                true,
                 [
                     0x15381, 0x153b9, 0x15371, 0x16098, 0x15301, 0x15309, 0x15311, 0x16429,
                     0x16060, 0x16461, 0x16090, 0x160e0, 0x01499, 0x0a341, 0x1ca28, 0x10211,
@@ -432,12 +447,13 @@ impl FragOffsets {
                 },
             });
         }
-        let s = find(fs, store, [0x15381])?;
-        let r = find(fs, resume, [0x15381, 0x15371, 0x15309])?;
-        let l = find(fs, load, [0x15371, 0x15309])?;
+        let s = find(fs, store, false, [0x15381])?;
+        let r = find(fs, resume, false, [0x15381, 0x15371, 0x15309])?;
+        let l = find(fs, load, false, [0x15371, 0x15309])?;
         let m = find(
             fs,
             FRAGMENT_PROGRAMS[0],
+            false,
             [
                 0x15381, 0x15371, 0x16098, 0x15109, 0x15101, 0x15301, 0x15309, 0x15311, 0x16429,
                 0x16060, 0x16461, 0x16090, 0x160e0, 0x01499, 0x0a341, 0x1ca28, 0x10211, 0x10420,
@@ -890,7 +906,7 @@ impl TemplateSlot {
             return Path::Full;
         };
         let ta_len = self.ta_len();
-        let offsets = TaOffsets::discover(&self.work_ta[..ta_len])
+        let offsets = TaOffsets::discover(&self.work_ta[..ta_len], self.is_m5)
             .zip(FragOffsets::discover(&self.work_fs, self.is_m5));
         let (Some((ta_off, fs_off)), Some(e)) = (offsets, self.entries[v].as_deref_mut()) else {
             self.clear(v);

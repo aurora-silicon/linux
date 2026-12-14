@@ -2,8 +2,9 @@
 /*
  * Apple Silicon DCP HDMI-CEC adapter driver
  *
- * Drives the compact EPIC "dcpav-cec-interface-epic" service on RTKit endpoint
- * 0x2b (AV_AUDIO_ENDPOINT_DESKTOP) for built-in HDMI ports behind an on-board
+ * Drives the EPIC "dcpav-cec-interface-epic" service on compact RTKit endpoint
+ * 0x2b (AV_AUDIO_ENDPOINT_DESKTOP) and classic endpoint 0x29 (AV_ENDPOINT,
+ * class "DCPDPCECInterface") for built-in HDMI ports behind an on-board
  * DisplayPort-to-HDMI converter with CEC tunneling over AUX.
  */
 
@@ -59,6 +60,7 @@ struct dcp_cec {
 	bool enabled;
 	bool rx_enabled;
 	bool stopping;
+	bool sleeping;
 	bool terminate_pending;
 	bool pa_invalidate_pending;
 	bool hpd_event_pending;
@@ -66,6 +68,8 @@ struct dcp_cec {
 	bool pa_event_pending;
 	u16 pa_event_val;
 	bool poll_pa_pending;
+	bool pa_reconcile_pending;
+	bool la_sync_pending;
 
 	u64 tx_seq;
 	u64 tx_active_seq;
@@ -218,7 +222,7 @@ static int dcp_cec_ensure_open(struct dcp_cec *cec,
 	guard(mutex)(&cec->open_lock);
 
 	scoped_guard(spinlock_irqsave, &cec->lock) {
-		if (cec->stopping || cec->srv != srv || cec->gen != gen)
+		if (cec->stopping || cec->sleeping || cec->srv != srv || cec->gen != gen)
 			return -ESTALE;
 		if (cec->opened_gen == gen)
 			return 0;
@@ -227,14 +231,21 @@ static int dcp_cec_ensure_open(struct dcp_cec *cec,
 
 	ret = dcp_cec_cmd_open(srv);
 	if (ret) {
-		dev_warn(cec->dcp->dev, "CEC: failed to open EPIC service: %d\n",
-			 ret);
+		/*
+		 * The interface is gone, as across an S2R stop until the
+		 * firmware announces its replacement; that one is opened then.
+		 */
+		if (ret == -ENODEV)
+			dev_dbg(cec->dcp->dev, "CEC: EPIC service is gone\n");
+		else
+			dev_warn(cec->dcp->dev,
+				 "CEC: failed to open EPIC service: %d\n", ret);
 		return ret;
 	}
 
 	scoped_guard(spinlock_irqsave, &cec->lock) {
 		if (cec->srv == srv && cec->gen == gen &&
-		    !cec->stopping && cec->close_gen == cgen) {
+		    !cec->stopping && !cec->sleeping && cec->close_gen == cgen) {
 			cec->opened_gen = gen;
 		} else {
 			/* An instance replaced meanwhile took its open with it. */
@@ -290,6 +301,7 @@ static void dcp_cec_close_client(struct dcp_cec *cec, bool queue_invalidate)
 		if (queue_invalidate && !cec->stopping) {
 			cec->pa_event_pending = false;
 			cec->poll_pa_pending = false;
+			cec->pa_reconcile_pending = false;
 			cec->pa_invalidate_pending = true;
 			if (!srv)
 				queue_work(system_dfl_wq, &cec->lifecycle_work);
@@ -327,7 +339,7 @@ static void dcp_cec_tx_work(struct work_struct *work)
 {
 	struct dcp_cec *cec = container_of(work, struct dcp_cec, tx_work);
 
-	while (!READ_ONCE(cec->stopping)) {
+	while (!READ_ONCE(cec->stopping) && !READ_ONCE(cec->sleeping)) {
 		struct cec_adapter *adap = READ_ONCE(cec->adap);
 		struct apple_epic_service *srv = NULL;
 		struct cec_msg msg;
@@ -339,7 +351,7 @@ static void dcp_cec_tx_work(struct work_struct *work)
 		u8 status;
 
 		scoped_guard(spinlock_irqsave, &cec->lock) {
-			if (cec->stopping || !cec->tx_pending || !cec->enabled) {
+			if (cec->stopping || cec->sleeping || !cec->tx_pending || !cec->enabled) {
 				cec->tx_pending = false;
 				return;
 			}
@@ -448,9 +460,12 @@ static void dcp_cec_lifecycle_open(struct dcp_cec *cec,
 	    pa == CEC_PHYS_ADDR_INVALID)
 		return;
 
-	scoped_guard(spinlock_irqsave, &cec->lock)
+	scoped_guard(spinlock_irqsave, &cec->lock) {
 		has_newer_pa = cec->pa_event_pending ||
 			       cec->pa_invalidate_pending;
+		if (!has_newer_pa && cec->srv == srv && cec->gen == gen)
+			cec->pa_reconcile_pending = false;
+	}
 	if (!has_newer_pa && dcp_cec_gen_current(cec, srv, gen))
 		cec_s_phys_addr(adap, pa, false);
 }
@@ -459,7 +474,7 @@ static void dcp_cec_lifecycle_work(struct work_struct *work)
 {
 	struct dcp_cec *cec = container_of(work, struct dcp_cec, lifecycle_work);
 
-	while (!READ_ONCE(cec->stopping)) {
+	while (!READ_ONCE(cec->stopping) && !READ_ONCE(cec->sleeping)) {
 		struct cec_adapter *adap = READ_ONCE(cec->adap);
 		struct apple_epic_service *term_srv = NULL;
 		struct apple_epic_service *srv = NULL;
@@ -472,10 +487,14 @@ static void dcp_cec_lifecycle_work(struct work_struct *work)
 		bool do_pa = false;
 		u16 pa_val = CEC_PHYS_ADDR_INVALID;
 		bool do_poll_pa = false;
+		bool do_pa_reconcile = false;
+		bool do_la_sync = false;
+		bool sync_enabled = false;
+		u16 sync_la_mask = 0;
 		u64 gen = 0;
 
 		scoped_guard(spinlock_irqsave, &cec->lock) {
-			if (cec->stopping)
+			if (cec->stopping || cec->sleeping)
 				return;
 
 			if (cec->terminate_pending) {
@@ -509,6 +528,19 @@ static void dcp_cec_lifecycle_work(struct work_struct *work)
 				srv = afk_service_get(cec->srv);
 				gen = cec->gen;
 				do_pa = !!srv;
+			} else if (cec->la_sync_pending) {
+				cec->la_sync_pending = false;
+				sync_enabled = cec->enabled;
+				sync_la_mask = sync_enabled ? cec->la_mask : 0;
+				if (cec->srv && cec->opened_gen == cec->gen) {
+					srv = afk_service_get(cec->srv);
+					do_la_sync = !!srv;
+				}
+			} else if (cec->pa_reconcile_pending) {
+				cec->pa_reconcile_pending = false;
+				srv = afk_service_get(cec->srv);
+				gen = cec->gen;
+				do_pa_reconcile = !!srv;
 			} else if (cec->poll_pa_pending) {
 				cec->poll_pa_pending = false;
 				srv = afk_service_get(cec->srv);
@@ -570,6 +602,31 @@ static void dcp_cec_lifecycle_work(struct work_struct *work)
 			continue;
 		}
 
+		if (do_la_sync) {
+			dcp_cec_cmd_set_la_mask(srv, sync_enabled, sync_la_mask);
+			afk_service_put(srv);
+			continue;
+		}
+
+		if (do_pa_reconcile) {
+			u16 pa = CEC_PHYS_ADDR_INVALID;
+
+			if (adap) {
+				int ret = dcp_cec_ensure_open(cec, srv, gen);
+
+				if (ret >= 0)
+					ret = dcp_cec_cmd_get_edid_attrs(srv, &pa);
+				if (dcp_cec_gen_current(cec, srv, gen)) {
+					if (!ret && pa != CEC_PHYS_ADDR_INVALID)
+						cec_s_phys_addr(adap, pa, false);
+					else
+						cec_phys_addr_invalidate(adap);
+				}
+			}
+			afk_service_put(srv);
+			continue;
+		}
+
 		if (do_poll_pa) {
 			u16 pa = CEC_PHYS_ADDR_INVALID;
 
@@ -604,12 +661,19 @@ static int dcp_cec_adap_enable(struct cec_adapter *adap, bool enable)
 	scoped_guard(spinlock_irqsave, &cec->lock) {
 		if (cec->stopping || cec->adap != adap)
 			return enable ? -ENODEV : 0;
+		if (cec->sleeping && enable)
+			return -EBUSY;
 		cec->la_mask = 0;
 		WRITE_ONCE(cec->enabled, enable);
 		WRITE_ONCE(cec->rx_enabled, enable);
 		if (!enable) {
 			cec->tx_seq++;
 			cec->tx_pending = false;
+		}
+		if (cec->sleeping) {
+			if (cec->srv && cec->opened_gen == cec->gen)
+				cec->la_sync_pending = true;
+			return 0;
 		}
 		srv = afk_service_get(cec->srv);
 		gen = cec->gen;
@@ -679,11 +743,18 @@ static int dcp_cec_adap_log_addr(struct cec_adapter *adap, u8 logical_addr)
 		if (cec->stopping || cec->adap != adap)
 			return logical_addr == CEC_LOG_ADDR_INVALID ?
 			       0 : -ENODEV;
+		if (cec->sleeping && logical_addr != CEC_LOG_ADDR_INVALID)
+			return -EBUSY;
 		if (logical_addr == CEC_LOG_ADDR_INVALID) {
 			cec->la_mask = 0;
 		} else {
 			added = BIT(logical_addr) & ~cec->la_mask;
 			cec->la_mask |= added;
+		}
+		if (cec->sleeping) {
+			if (cec->srv && cec->opened_gen == cec->gen)
+				cec->la_sync_pending = true;
+			return 0;
 		}
 		la_mask = cec->la_mask;
 		enabled = cec->enabled;
@@ -727,7 +798,7 @@ static int dcp_cec_adap_transmit(struct cec_adapter *adap, u8 attempts,
 
 	/* Called under adap->lock: never block or call cec_transmit_* here. */
 	scoped_guard(spinlock_irqsave, &cec->lock) {
-		if (cec->stopping || cec->adap != adap)
+		if (cec->stopping || cec->sleeping || cec->adap != adap)
 			return -ENODEV;
 		cec->tx_active_seq = ++cec->tx_seq;
 		cec->tx_started = jiffies;
@@ -796,16 +867,38 @@ static struct dcp_cec *dcp_cec_ensure_state(struct apple_dcp *dcp)
 	return cec;
 }
 
+static bool dcp_cec_classic_capable(struct apple_dcp *dcp)
+{
+	if (!dcp)
+		return false;
+
+	switch (dcp->fw_compat) {
+	case DCP_FIRMWARE_V_27_0:
+	case DCP_FIRMWARE_IBOOT:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool dcp_cec_endpoint_supported(struct apple_dcp *dcp, u32 endpoint)
+{
+	if (endpoint == AV_AUDIO_ENDPOINT_DESKTOP)
+		return true;
+	return endpoint == AV_ENDPOINT && dcp_cec_classic_capable(dcp);
+}
+
 /*
- * Only compact endpoint 0x2b publishes dcpav-cec-interface-epic (13.x/14.x use
- * 0x29 and do not get an adapter). Firmware 27.x announces the interface only
- * once HPD rises, so register as soon as 0x2b is live to let CEC_CAP_NEEDS_HPD
- * clients configure /dev/cecN before a sink is plugged in.
+ * Compact endpoint 0x2b publishes "dcpav-cec-interface-epic" and classic
+ * endpoint 0x29 publishes "DCPDPCECInterface" (same Group 0 / Group 2 wire
+ * layout on firmware 27.2). Register as soon as the AV endpoint is live so
+ * CEC_CAP_NEEDS_HPD clients can configure /dev/cecN before a sink is plugged
+ * in.
  */
 static bool dcp_cec_has_endpoint(struct apple_dcp *dcp)
 {
 	if (!IS_ERR_OR_NULL(dcp->avep) &&
-	    dcp->avep->endpoint == AV_AUDIO_ENDPOINT_DESKTOP)
+	    dcp_cec_endpoint_supported(dcp, dcp->avep->endpoint))
 		return true;
 	return !!READ_ONCE(dcp->sleep_v27_ep[AV_AUDIO_ENDPOINT_DESKTOP - 0x20]);
 }
@@ -827,6 +920,8 @@ static void dcp_cec_stop_and_drain(struct dcp_cec *cec)
 		cec->hpd_event_pending = false;
 		cec->pa_event_pending = false;
 		cec->poll_pa_pending = false;
+		cec->pa_reconcile_pending = false;
+		cec->la_sync_pending = false;
 		if (cec->terminate_pending) {
 			cec->terminate_pending = false;
 			if (cec->srv && cec->gen == cec->terminate_gen) {
@@ -874,7 +969,8 @@ static void dcp_cec_stop_and_drain(struct dcp_cec *cec)
 	}
 }
 
-int dcp_cec_register(struct apple_dcp *dcp)
+int dcp_cec_register_connector(struct apple_dcp *dcp,
+			       struct drm_connector *conn)
 {
 	struct cec_connector_info conn_info;
 	struct cec_adapter *adap;
@@ -882,7 +978,7 @@ int dcp_cec_register(struct apple_dcp *dcp)
 	int ret;
 
 	if (!dcp || dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA ||
-	    !dcp->fixed_connector || !dcp_cec_has_endpoint(dcp))
+	    !conn || !dcp_cec_has_endpoint(dcp))
 		return 0;
 
 	cec = dcp_cec_ensure_state(dcp);
@@ -898,7 +994,7 @@ int dcp_cec_register(struct apple_dcp *dcp)
 		return PTR_ERR(adap);
 
 	adap->xfer_timeout_ms = DCP_CEC_ADAP_XFER_TIMEOUT_MS;
-	cec_fill_conn_info_from_drm(&conn_info, &dcp->fixed_connector->base);
+	cec_fill_conn_info_from_drm(&conn_info, conn);
 	cec_s_conn_info(adap, &conn_info);
 
 	scoped_guard(spinlock_irqsave, &cec->rx_lock) {
@@ -935,6 +1031,13 @@ int dcp_cec_register(struct apple_dcp *dcp)
 	}
 
 	return 0;
+}
+
+int dcp_cec_register(struct apple_dcp *dcp)
+{
+	return dcp_cec_register_connector(dcp,
+					  dcp && dcp->fixed_connector ?
+					  &dcp->fixed_connector->base : NULL);
 }
 
 void dcp_cec_unregister(struct apple_dcp *dcp)
@@ -976,7 +1079,7 @@ void dcp_cec_poll_edid(struct apple_dcp *dcp)
 
 	cec = dcp->cec;
 	scoped_guard(spinlock_irqsave, &cec->lock) {
-		if (!cec->stopping && cec->srv) {
+		if (!cec->stopping && !cec->sleeping && cec->srv) {
 			cec->poll_pa_pending = true;
 			queue_work(system_dfl_wq, &cec->lifecycle_work);
 		}
@@ -994,6 +1097,45 @@ bool dcp_cec_busy(struct apple_dcp *dcp)
 	return work_busy(&cec->lifecycle_work) || work_busy(&cec->tx_work);
 }
 
+void dcp_cec_pm_sleep(struct apple_dcp *dcp, bool sleep)
+{
+	struct dcp_cec *cec;
+
+	if (!dcp || !dcp->cec)
+		return;
+
+	cec = dcp->cec;
+	if (sleep) {
+		scoped_guard(spinlock_irqsave, &cec->lock) {
+			if (cec->sleeping)
+				return;
+			cec->sleeping = true;
+			cec->tx_seq++;
+			cec->tx_pending = false;
+			cec->poll_pa_pending = false;
+			cec->pa_reconcile_pending = false;
+		}
+		cancel_work_sync(&cec->tx_work);
+		cancel_work_sync(&cec->lifecycle_work);
+		return;
+	}
+
+	scoped_guard(spinlock_irqsave, &cec->lock) {
+		if (!cec->sleeping)
+			return;
+		cec->sleeping = false;
+		if (!cec->stopping && cec->adap) {
+			if (cec->srv && !cec->hpd_event_pending &&
+			    !cec->pa_event_pending)
+				cec->pa_reconcile_pending = true;
+			if (cec->srv || cec->pa_invalidate_pending ||
+			    cec->hpd_event_pending || cec->pa_event_pending ||
+			    cec->la_sync_pending)
+				queue_work(system_dfl_wq, &cec->lifecycle_work);
+		}
+	}
+}
+
 void dcp_cec_service_init(struct apple_epic_service *service, const char *name,
 			  const char *class, s64 unit)
 {
@@ -1003,7 +1145,7 @@ void dcp_cec_service_init(struct apple_epic_service *service, const char *name,
 
 	if (!dcp || dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA ||
 	    READ_ONCE(dcp->active_typec_route) ||
-	    service->ep->endpoint != AV_AUDIO_ENDPOINT_DESKTOP)
+	    !dcp_cec_endpoint_supported(dcp, service->ep->endpoint))
 		return;
 
 	cec = dcp_cec_ensure_state(dcp);
@@ -1037,11 +1179,13 @@ void dcp_cec_service_init(struct apple_epic_service *service, const char *name,
 		cec->hpd_event_pending = false;
 		cec->pa_event_pending = false;
 		cec->poll_pa_pending = false;
+		cec->pa_reconcile_pending = false;
+		cec->la_sync_pending = false;
 		if (old) {
 			cec->tx_seq++;
 			cec->tx_pending = false;
 		}
-		if (!cec->stopping && cec->adap)
+		if (!cec->stopping && !cec->sleeping && cec->adap)
 			queue_work(system_dfl_wq, &cec->lifecycle_work);
 	}
 
@@ -1059,7 +1203,7 @@ int dcp_cec_service_report(struct apple_epic_service *service,
 	ktime_t now;
 	int ret;
 
-	if (!cec || service->ep->endpoint != AV_AUDIO_ENDPOINT_DESKTOP)
+	if (!cec || !dcp_cec_endpoint_supported(dcp, service->ep->endpoint))
 		return 0;
 
 	ret = dcp_cec_parse_report(data, data_size, &rpt);
@@ -1077,7 +1221,7 @@ int dcp_cec_service_report(struct apple_epic_service *service,
 		scoped_guard(spinlock_irqsave, &cec->lock) {
 			if (cec->srv != service)
 				break;
-			if (!cec->stopping) {
+			if (!cec->stopping && !cec->sleeping) {
 				cec->terminate_pending = true;
 				cec->terminate_gen = cec->gen;
 				cec->terminate_chan = retire_chan;
@@ -1087,6 +1231,8 @@ int dcp_cec_service_report(struct apple_epic_service *service,
 				cec->hpd_event_pending = false;
 				cec->pa_event_pending = false;
 				cec->poll_pa_pending = false;
+				cec->pa_reconcile_pending = false;
+				cec->la_sync_pending = false;
 				queue_work(system_dfl_wq, &cec->lifecycle_work);
 			} else {
 				retire_srv = cec->srv;
@@ -1096,6 +1242,13 @@ int dcp_cec_service_report(struct apple_epic_service *service,
 				cec->close_gen++;
 				cec->tx_seq++;
 				cec->tx_pending = false;
+				cec->hpd_event_pending = false;
+				cec->pa_event_pending = false;
+				cec->poll_pa_pending = false;
+				cec->pa_reconcile_pending = false;
+				cec->la_sync_pending = false;
+				if (!cec->stopping)
+					cec->pa_invalidate_pending = true;
 				cec->gen++;
 			}
 		}
@@ -1144,8 +1297,10 @@ int dcp_cec_service_report(struct apple_epic_service *service,
 					cec->tx_pending = false;
 					cec->pa_event_pending = false;
 					cec->poll_pa_pending = false;
+					cec->pa_reconcile_pending = false;
 				}
-				queue_work(system_dfl_wq, &cec->lifecycle_work);
+				if (!cec->sleeping)
+					queue_work(system_dfl_wq, &cec->lifecycle_work);
 			}
 		}
 		break;
@@ -1154,9 +1309,11 @@ int dcp_cec_service_report(struct apple_epic_service *service,
 		scoped_guard(spinlock_irqsave, &cec->lock) {
 			if (!cec->stopping && cec->srv == service) {
 				cec->pa_invalidate_pending = false;
+				cec->pa_reconcile_pending = false;
 				cec->pa_event_pending = true;
 				cec->pa_event_val = rpt.phys_addr;
-				queue_work(system_dfl_wq, &cec->lifecycle_work);
+				if (!cec->sleeping)
+					queue_work(system_dfl_wq, &cec->lifecycle_work);
 			}
 		}
 		break;
@@ -1194,11 +1351,14 @@ void dcp_cec_service_teardown(struct apple_epic_service *service)
 			cec->hpd_event_pending = false;
 			cec->pa_event_pending = false;
 			cec->poll_pa_pending = false;
+			cec->pa_reconcile_pending = false;
+			cec->la_sync_pending = false;
 			cec->gen++;
 			owned = true;
 			if (!cec->stopping) {
 				cec->pa_invalidate_pending = true;
-				queue_work(system_dfl_wq, &cec->lifecycle_work);
+				if (!cec->sleeping)
+					queue_work(system_dfl_wq, &cec->lifecycle_work);
 			}
 		}
 	}
@@ -1264,30 +1424,105 @@ static void dcp_cec_avep_cleanup(void *data)
 	cec->owned_avep = NULL;
 }
 
+static const struct apple_epic_service_ops dcp_cec_classic_ops[] = {
+	{
+		.name = "DCPAVSimpleVideoInterface",
+		.reusable = true,
+		.singleton = true,
+		.init = dcp_cec_unused_init,
+		.report = dcp_cec_unused_report,
+		.teardown = dcp_cec_unused_teardown,
+	},
+	{
+		.name = "DCPAVAudioInterface",
+		.reusable = true,
+		.singleton = true,
+		.init = dcp_cec_unused_init,
+		.report = dcp_cec_unused_report,
+		.teardown = dcp_cec_unused_teardown,
+	},
+	DCP_CEC_CLASSIC_SERVICE_OPS,
+	{}
+};
+
+static void dcp_cec_iboot_init(struct apple_epic_service *service,
+			       const char *name, const char *class, s64 unit)
+{
+	if (name && strstr(name, "dcpav-cec-interface")) {
+		service->cookie = (void *)1UL;
+		dcp_cec_service_init(service, name, class, unit);
+	} else {
+		service->cookie = NULL;
+	}
+}
+
+static int dcp_cec_iboot_report(struct apple_epic_service *service,
+				enum epic_subtype type,
+				const void *data, size_t data_size)
+{
+	if (service->cookie)
+		return dcp_cec_service_report(service, type, data, data_size);
+	return 0;
+}
+
+static void dcp_cec_iboot_teardown(struct apple_epic_service *service)
+{
+	if (service->cookie)
+		dcp_cec_service_teardown(service);
+	else
+		afk_service_disable(service);
+}
+
+static const struct apple_epic_service_ops dcp_cec_iboot_ops = {
+	.name = "dcpav-cec-iboot",
+	.reusable = true,
+	.init = dcp_cec_iboot_init,
+	.report = dcp_cec_iboot_report,
+	.teardown = dcp_cec_iboot_teardown,
+};
+
 /*
- * Start compact endpoint 0x2b on HDMI DCPs when audio did not start dcp->avep
- * (e.g. appledrm.hdmi_audio=0 or !CONFIG_DRM_APPLE_AUDIO). dcp_start() and
- * dcp_start_desktop_external() are one-shot per device bind, and
+ * Start AV endpoint 0x2b (compact) or 0x29 (classic, fw 27.2 / iBoot) on
+ * HDMI DCPs when audio did not start dcp->avep (e.g. appledrm.hdmi_audio=0
+ * or !CONFIG_DRM_APPLE_AUDIO). dcp_start(), dcp_start_desktop_external(),
+ * and dcp_iboot_start() are one-shot per device bind, and
  * avep_cleanup_registered guards against registering duplicate devm actions.
  */
 int dcp_cec_init_avep(struct apple_dcp *dcp)
 {
+	const struct apple_epic_service_ops *ops;
 	struct apple_dcp_afkep *ep;
 	struct dcp_cec *cec;
+	u32 endpoint;
 	int ret;
 
 	if (!dcp || dcp->fixed_connector_type != DRM_MODE_CONNECTOR_HDMIA ||
-	    !IS_ERR_OR_NULL(dcp->avep) || !afk_compact_av_capable(dcp) ||
-	    !apple_rtkit_has_endpoint(dcp->rtk, AV_AUDIO_ENDPOINT_DESKTOP))
+	    !IS_ERR_OR_NULL(dcp->avep))
+		return 0;
+
+	if (afk_compact_av_capable(dcp)) {
+		endpoint = AV_AUDIO_ENDPOINT_DESKTOP;
+		ops = dcp_cec_desktop_ops;
+	} else if (dcp_cec_classic_capable(dcp)) {
+		endpoint = AV_ENDPOINT;
+		ops = dcp_cec_classic_ops;
+	} else {
+		return 0;
+	}
+
+	if (!apple_rtkit_has_endpoint(dcp->rtk, endpoint))
 		return 0;
 
 	cec = dcp_cec_ensure_state(dcp);
 	if (!cec)
 		return -ENOMEM;
 
-	ep = afk_init(dcp, AV_AUDIO_ENDPOINT_DESKTOP, dcp_cec_desktop_ops);
+	ep = afk_init(dcp, endpoint, ops);
 	if (IS_ERR(ep))
 		return PTR_ERR(ep);
+
+	if (dcp->fw_compat == DCP_FIRMWARE_IBOOT)
+		ep->unmatched_ops = &dcp_cec_iboot_ops;
 
 	cec->owned_avep = ep;
 	if (!cec->avep_cleanup_registered) {
@@ -1298,11 +1533,12 @@ int dcp_cec_init_avep(struct apple_dcp *dcp)
 		cec->avep_cleanup_registered = true;
 	}
 
-	ep->debugfs_entry = dcp->ep_debugfs[AV_AUDIO_ENDPOINT_DESKTOP - 0x20];
-	dcp->avep = ep;
-	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && dcp->desktop)
-		WRITE_ONCE(dcp->desktop->graph[AV_AUDIO_ENDPOINT_DESKTOP - 0x20],
-			   ep);
+	ep->debugfs_entry = dcp->ep_debugfs[endpoint - 0x20];
+	/* Pairs with smp_load_acquire() in dcp_iboot_rtk_recv(). */
+	smp_store_release(&dcp->avep, ep);
+	if (dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP && dcp->desktop &&
+	    endpoint == AV_AUDIO_ENDPOINT_DESKTOP)
+		WRITE_ONCE(dcp->desktop->graph[endpoint - 0x20], ep);
 
 	ret = afk_start(ep);
 	if (ret)
