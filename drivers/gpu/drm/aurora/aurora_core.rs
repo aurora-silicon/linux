@@ -14349,6 +14349,20 @@ mod tests {
         assert_eq!(power::cooling_ceiling(9, 7), 2);
         assert_eq!(power::cooling_ceiling(9, power::COOLING_MAX), 1);
         assert_eq!(power::cooling_ceiling(10, power::COOLING_MAX), 1);
+        /* Next thermal-sample deadline stays bounded to [1 ms, SAMPLE_NS] without starving. */
+        assert_eq!(power::next_cooling_sample_ns(None, 10_000_000), power::SAMPLE_NS);
+        assert_eq!(
+            power::next_cooling_sample_ns(Some(10_000_000), 10_000_000),
+            power::SAMPLE_NS
+        );
+        assert_eq!(
+            power::next_cooling_sample_ns(Some(10_000_000), 12_000_000),
+            3_000_000
+        );
+        assert_eq!(
+            power::next_cooling_sample_ns(Some(10_000_000), 15_000_000),
+            1_000_000
+        );
         assert_eq!(power::cooling_ceiling(7, power::COOLING_MAX), 1);
 
         /* 2) CLPC low-power cap steps monotonically from top down to S1. */

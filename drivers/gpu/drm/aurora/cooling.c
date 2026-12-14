@@ -293,7 +293,14 @@ int aurora_cooling_register(struct device *dev, struct aurora_cooling **out)
 	}
 #endif
 
-	atomic_set(&cooling->state, cooling->pmp ? AURORA_COOLING_MAX : 0);
+	/*
+	 * Start governor state at 0; PMP hotspot backstop and PMP power-budget
+	 * telemetry already fail closed until live telemetry confirms cool
+	 * conditions, whereas leaving governor state at AURORA_COOLING_MAX
+	 * would permanently clamp the GPU to S1 when CONFIG_THERMAL is absent
+	 * or cooling-device registration fails.
+	 */
+	atomic_set(&cooling->state, 0);
 
 #if IS_REACHABLE(CONFIG_THERMAL)
 	INIT_DELAYED_WORK(&cooling->zone_poll, aurora_zone_poll_fn);

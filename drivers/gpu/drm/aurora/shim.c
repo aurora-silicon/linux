@@ -106,6 +106,7 @@ void aurora_shim_work_disable(void *work_ctx);
 void aurora_shim_work_destroy(void *work_ctx);
 void *aurora_shim_delayed_work_alloc(void (*fn)(void *), void *ctx);
 bool aurora_shim_delayed_work_arm(void *dwork_ctx, unsigned int delay_ms);
+bool aurora_shim_delayed_work_mod(void *dwork_ctx, unsigned int delay_ms);
 void aurora_shim_delayed_work_cancel(void *dwork_ctx);
 void aurora_shim_delayed_work_destroy(void *dwork_ctx);
 void *aurora_shim_hrtimer_alloc(bool (*fn)(void *), void *ctx, u64 period_ns);
@@ -985,6 +986,22 @@ bool aurora_shim_delayed_work_arm(void *dwork_ctx, unsigned int delay_ms)
 		return false;
 	return queue_delayed_work(system_dfl_wq, &item->dwork,
 				  msecs_to_jiffies(delay_ms));
+}
+
+/*
+ * Run or reschedule the work on system_dfl_wq after delay_ms. Unlike
+ * aurora_shim_delayed_work_arm(), this shortens an already-pending longer
+ * timer so a 20 ms utilization poll or 250 ms startup poll does not delay
+ * thermal telemetry sampling. Never sleeps.
+ */
+bool aurora_shim_delayed_work_mod(void *dwork_ctx, unsigned int delay_ms)
+{
+	struct aurora_dwork_ctx *item = dwork_ctx;
+
+	if (!item)
+		return false;
+	return mod_delayed_work(system_dfl_wq, &item->dwork,
+				msecs_to_jiffies(delay_ms));
 }
 
 /* Cancel a pending run and wait for a running one; a later arm queues it again. */

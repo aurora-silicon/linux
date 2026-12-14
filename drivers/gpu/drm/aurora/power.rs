@@ -38,6 +38,16 @@ pub(crate) fn read_due(last: Option<u64>, now: u64) -> bool {
     last.is_none_or(|last| now.wrapping_sub(last) >= SAMPLE_NS)
 }
 
+/// Remaining nanoseconds until the next thermal telemetry sample is due, floored at 1 ms so a
+/// busy GPU with thermal cooling attached polls at most every `SAMPLE_NS` even during a single
+/// long dispatch without starving rapid submissions.
+pub(crate) fn next_cooling_sample_ns(last: Option<u64>, now: u64) -> u64 {
+    let rem = last.map_or(SAMPLE_NS, |prev| {
+        SAMPLE_NS.saturating_sub(now.wrapping_sub(prev))
+    });
+    rem.clamp(1_000_000, SAMPLE_NS)
+}
+
 /// Effective PMP cooling level combining the thermal-framework governor state, PMP GPU
 /// power-budget state (which fails closed to `COOLING_MAX` on telemetry loss or lease expiry),
 /// and the hotspot backstop level (matches `drm/asahi` `g16/power.rs:497`).

@@ -128,6 +128,7 @@ extern "C" {
         ctx: *mut c_void,
     ) -> *mut DelayedWorkCtx;
     fn aurora_shim_delayed_work_arm(dwork_ctx: *mut DelayedWorkCtx, delay_ms: c_uint) -> bool;
+    fn aurora_shim_delayed_work_mod(dwork_ctx: *mut DelayedWorkCtx, delay_ms: c_uint) -> bool;
     fn aurora_shim_delayed_work_cancel(dwork_ctx: *mut DelayedWorkCtx);
     fn aurora_shim_delayed_work_destroy(dwork_ctx: *mut DelayedWorkCtx);
     fn aurora_shim_hrtimer_alloc(
@@ -884,6 +885,17 @@ pub(crate) fn delayed_work_arm(dwork_ctx: *mut DelayedWorkCtx, delay_ms: u32) ->
     }
     // SAFETY: `dwork_ctx` was returned by `delayed_work_alloc` and not yet destroyed.
     unsafe { aurora_shim_delayed_work_arm(dwork_ctx, delay_ms) }
+}
+
+/// Run or reschedule `dwork_ctx` after `delay_ms`, shortening an already-pending longer expiry.
+/// Never sleeps.
+#[inline]
+pub(crate) fn delayed_work_mod(dwork_ctx: *mut DelayedWorkCtx, delay_ms: u32) -> bool {
+    if dwork_ctx.is_null() {
+        return false;
+    }
+    // SAFETY: `dwork_ctx` was returned by `delayed_work_alloc` and not yet destroyed.
+    unsafe { aurora_shim_delayed_work_mod(dwork_ctx, delay_ms) }
 }
 
 /// Cancel a pending run and wait for a running one. Sleeps.

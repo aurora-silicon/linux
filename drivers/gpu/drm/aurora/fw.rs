@@ -6368,9 +6368,10 @@ impl Firmware {
     /// The Classic governor's service (stock g16/power.rs:526-602 `service_power`), applying both
     /// thermal cooling (PMP / thermal-zone backstop + thermal framework cdev + PMP power budget)
     /// and CLPC low-power ceilings. Always runs in task/workqueue context (never hardirq):
-    /// cooling telemetry is sampled under `classic_cooling` (sleepable mutex) outside
-    /// `classic_power` (`SpinLockIrq`) so `apple_pmp_gpu_power_state()` never nests under a
-    /// HARDIRQ-safe lock.
+    /// `classic_cooling` (sleepable mutex) serializes the entire sample-to-publish transaction
+    /// while `classic_power` (`SpinLockIrq`, taken in hardirq by `classic_power_drained`) is only
+    /// nested inside it around non-sleeping state updates so `apple_pmp_gpu_power_state()` never
+    /// runs under a HARDIRQ-safe lock and no concurrent worker can overwrite a newer thermal clamp.
     pub(crate) fn classic_power_service(&self, publishing: bool) {
         let now = self.power_now();
         /* Busy at the top state inside a window whose close is armed: the service would change
@@ -6378,6 +6379,7 @@ impl Firmware {
         if publishing && now < self.classic_power_steady.load(Ordering::Acquire) {
             return;
         }
+        let mut c = self.classic_cooling.lock();
         let (ready, was_busy) = {
             let p = self.classic_power.lock();
             (p.ready, p.gov.is_busy())
@@ -6386,49 +6388,51 @@ impl Firmware {
             return;
         }
         let cooling_now = crate::fence::now_ns();
-        let (has_cooling, cooling_level, idle_poll_ns) = {
-            let mut c = self.classic_cooling.lock();
-            if c.cooling.is_null() {
-                (false, 0u32, None)
-            } else {
-                /* Always sample before the first job after idle (drm/asahi #5529) and every
-                 * SAMPLE_NS during sustained activity. */
-                if power::read_due(c.last_cooling_ns, cooling_now) || (publishing && !was_busy) {
-                    let s = shim::cooling_sample(c.cooling, cooling_now, !was_busy && !publishing);
-                    let level = if shim::cooling_has_pmp(c.cooling) {
-                        power::effective_pmp_cooling_level(s.governor, s.power, s.backstop)
-                    } else {
-                        let limits = s.limits_valid.then_some(power::ZoneLimits {
-                            release_mc: s.release_mc,
-                            hot_mc: s.hot_mc,
-                            critical_mc: s.critical_mc,
-                        });
-                        let z = c.zone_backstop.sample_cached(
-                            cooling_now,
-                            s.zone_seq,
-                            s.temperature,
-                            limits,
-                            s.err != 0,
-                            s.zone_reconfirm,
-                        );
-                        c.zone_backstop.observe(cooling_now, s.governor);
-                        z.max(s.governor)
-                    };
-                    c.cached_cooling_level = level;
-                    c.last_cooling_ns = Some(cooling_now);
-                }
-                /* Keep polling while idle at boot or during thermal recovery until the backstop
-                 * confirms the temperature and releases its limit (drm/asahi #5529). */
-                let poll_ns = if shim::cooling_has_pmp(c.cooling) {
-                    let ms = shim::cooling_startup_poll_ms(c.cooling);
-                    (ms > 0).then_some(u64::from(ms) * 1_000_000)
+        let (has_cooling, cooling_level, cooling_due_ns, idle_poll_ns) = if c.cooling.is_null() {
+            (false, 0u32, None, None)
+        } else {
+            /* Always sample before the first job after idle (drm/asahi #5529) and every
+             * SAMPLE_NS during sustained activity. */
+            if power::read_due(c.last_cooling_ns, cooling_now) || (publishing && !was_busy) {
+                let s = shim::cooling_sample(c.cooling, cooling_now, !was_busy && !publishing);
+                let level = if shim::cooling_has_pmp(c.cooling) {
+                    power::effective_pmp_cooling_level(s.governor, s.power, s.backstop)
                 } else {
-                    c.zone_backstop
-                        .is_unsettled()
-                        .then_some(power::ZONE_POLL_FAST_NS)
+                    let limits = s.limits_valid.then_some(power::ZoneLimits {
+                        release_mc: s.release_mc,
+                        hot_mc: s.hot_mc,
+                        critical_mc: s.critical_mc,
+                    });
+                    let z = c.zone_backstop.sample_cached(
+                        cooling_now,
+                        s.zone_seq,
+                        s.temperature,
+                        limits,
+                        s.err != 0,
+                        s.zone_reconfirm,
+                    );
+                    c.zone_backstop.observe(cooling_now, s.governor);
+                    z.max(s.governor)
                 };
-                (true, c.cached_cooling_level, poll_ns)
+                c.cached_cooling_level = level;
+                c.last_cooling_ns = Some(cooling_now);
             }
+            /* Keep polling while idle at boot or during thermal recovery until the backstop
+             * confirms the temperature and releases its limit (drm/asahi #5529). */
+            let poll_ns = if shim::cooling_has_pmp(c.cooling) {
+                let ms = shim::cooling_startup_poll_ms(c.cooling);
+                (ms > 0).then_some(u64::from(ms) * 1_000_000)
+            } else {
+                c.zone_backstop
+                    .is_unsettled()
+                    .then_some(power::ZONE_POLL_FAST_NS)
+            };
+            (
+                true,
+                c.cached_cooling_level,
+                Some(power::next_cooling_sample_ns(c.last_cooling_ns, cooling_now)),
+                poll_ns,
+            )
         };
         let clpc = self.clpc_ctx.load(Ordering::Acquire) as usize as *const shim::ClpcCtx;
         let (cap_level, cap_max) = shim::clpc_power_cap_level(clpc);
@@ -6454,6 +6458,11 @@ impl Firmware {
                 p.gov.busy(now);
             }
             let mut next = p.gov.next_check(now, limit);
+            if p.gov.is_busy() {
+                if let Some(ns) = cooling_due_ns {
+                    next = Some(next.map_or(ns, |cur| cur.min(ns)));
+                }
+            }
             if let Some(ns) = idle_poll_ns {
                 next = Some(next.map_or(ns, |cur| cur.min(ns)));
             }
@@ -6461,8 +6470,8 @@ impl Firmware {
                 0
             } else {
                 p.gov.steady_until(limit).map_or(0, |until| {
-                    if has_cooling {
-                        until.min(now.wrapping_add(power::SAMPLE_NS))
+                    if let Some(ns) = cooling_due_ns {
+                        until.min(now.wrapping_add(ns))
                     } else {
                         until
                     }
@@ -6471,14 +6480,19 @@ impl Firmware {
             (next, steady)
         };
         if let Some(ns) = next {
-            shim::delayed_work_arm(
-                self.classic_power_work(),
-                ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32,
-            );
+            let delay_ms = ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32;
+            /* Shorten any already-pending 20 ms busy poll or 250 ms startup poll to honor the
+             * thermal sampling cadence across single long dispatches. */
+            if has_cooling {
+                shim::delayed_work_mod(self.classic_power_work(), delay_ms);
+            } else {
+                shim::delayed_work_arm(self.classic_power_work(), delay_ms);
+            }
         }
-        /* Set after the arm above: cap the fast-path horizon to SAMPLE_NS when thermal cooling
-         * is active so sustained bursts still re-sample telemetry every 5 ms. */
+        /* Set after the arm above: cap the fast-path horizon to the next thermal sample when
+         * cooling is active so sustained bursts still re-sample telemetry every 5 ms. */
         self.classic_power_steady.store(steady, Ordering::Release);
+        drop(c);
     }
 
     /// Every Classic submission retired: the governor's engine drained (stock g16/poll.rs:1886-
