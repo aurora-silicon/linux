@@ -900,12 +900,14 @@ static int apple_pmc_floor_set(struct apple_pmc *pmc,
 static int apple_pmc_cluster_set(struct apple_pmc *pmc,
 				 struct apple_pmc_domain *dom, bool on)
 {
-	u32 mask = BIT(dom->bit), val;
+	u32 mask = BIT(dom->bit), val, rb_val;
 	unsigned long flags;
-	int ret;
+	bool prev_on;
+	int ret, rb;
 
 	raw_spin_lock_irqsave(&pmc->lock, flags);
 	val = readl(pmc->clusters + APPLE_PMC_CLUSTER_CTRL);
+	prev_on = !!(val & mask);
 	writel(on ? val | mask : val & ~mask,
 	       pmc->clusters + APPLE_PMC_CLUSTER_CTRL);
 	raw_spin_unlock_irqrestore(&pmc->lock, flags);
@@ -913,9 +915,23 @@ static int apple_pmc_cluster_set(struct apple_pmc *pmc,
 	ret = readl_poll_timeout_atomic(pmc->clusters + APPLE_PMC_CLUSTER_STATUS,
 					val, !!(val & mask) == on, 1,
 					APPLE_PMC_CLUSTER_TIMEOUT_US);
-	if (ret)
+	if (ret) {
+		raw_spin_lock_irqsave(&pmc->lock, flags);
+		rb_val = readl(pmc->clusters + APPLE_PMC_CLUSTER_CTRL);
+		writel(prev_on ? rb_val | mask : rb_val & ~mask,
+		       pmc->clusters + APPLE_PMC_CLUSTER_CTRL);
+		raw_spin_unlock_irqrestore(&pmc->lock, flags);
+
+		rb = readl_poll_timeout_atomic(pmc->clusters + APPLE_PMC_CLUSTER_STATUS,
+					       rb_val, !!(rb_val & mask) == prev_on, 1,
+					       APPLE_PMC_CLUSTER_TIMEOUT_US);
 		dev_err(pmc->dev, "%s: cluster bit %u did not turn %s (status %#x)\n",
 			dom->genpd.name, dom->bit, str_on_off(on), val);
+		if (rb)
+			dev_err(pmc->dev,
+				"%s: cluster bit %u rollback to %s failed (status %#x)\n",
+				dom->genpd.name, dom->bit, str_on_off(prev_on), rb_val);
+	}
 	return ret;
 }
 
@@ -953,6 +969,35 @@ static int apple_pmc_interface_update(struct apple_pmc *pmc, u32 offset,
 }
 
 /*
+ * Caller holds pmc->lock. Write boost first and BWR second; if BWR fails,
+ * restore boost to @restore_boost and optionally report rollback failure.
+ */
+static int apple_pmc_interface_write_pair(struct apple_pmc *pmc,
+					  struct apple_pmc_domain *dom,
+					  bool boost_val, bool bwr_val,
+					  bool restore_boost,
+					  bool *rollback_failed)
+{
+	const struct apple_pmc_hw *hw = pmc->hw;
+	int ret;
+
+	if (rollback_failed)
+		*rollback_failed = false;
+	ret = apple_pmc_interface_update(pmc, hw->boost_enable, dom->boost_bit, boost_val);
+	if (ret)
+		return ret;
+	ret = apple_pmc_interface_update(pmc, hw->bwr_enable, dom->bwr_bit, bwr_val);
+	if (ret) {
+		int rb = apple_pmc_interface_update(pmc, hw->boost_enable,
+						    dom->boost_bit, restore_boost);
+		if (rollback_failed)
+			*rollback_failed = !!rb;
+	}
+
+	return ret;
+}
+
+/*
  * Caller holds pmc->lock. Set or clear the boost and BWR enables of a display
  * pipe. If the BWR enable does not take the change, put the boost enable back
  * to what it was: genpd keeps the domain in its old state when a callback
@@ -962,20 +1007,10 @@ static int apple_pmc_interface_update(struct apple_pmc *pmc, u32 offset,
 static int apple_pmc_interface_apply(struct apple_pmc *pmc,
 				     struct apple_pmc_domain *dom, bool on)
 {
-	const struct apple_pmc_hw *hw = pmc->hw;
-	bool boost;
-	int ret;
+	bool boost = apple_pmc_interface_read(pmc, pmc->hw->boost_enable) &
+		     BIT(dom->boost_bit);
 
-	boost = apple_pmc_interface_read(pmc, hw->boost_enable) & BIT(dom->boost_bit);
-	ret = apple_pmc_interface_update(pmc, hw->boost_enable, dom->boost_bit, on);
-	if (!ret) {
-		ret = apple_pmc_interface_update(pmc, hw->bwr_enable, dom->bwr_bit, on);
-		if (ret)
-			apple_pmc_interface_update(pmc, hw->boost_enable,
-						   dom->boost_bit, boost);
-	}
-
-	return ret;
+	return apple_pmc_interface_write_pair(pmc, dom, on, on, boost, NULL);
 }
 
 /*
@@ -1247,15 +1282,8 @@ static int apple_pmc_interface_consumer_set(struct apple_pmc_domain *dom, bool o
 		bool boost = apple_pmc_interface_read(pmc, hw->boost_enable) &
 			     BIT(dom->boost_bit);
 
-		ret = apple_pmc_interface_update(pmc, hw->boost_enable, dom->boost_bit,
-						 dom->consumer_boost);
-		if (!ret) {
-			ret = apple_pmc_interface_update(pmc, hw->bwr_enable, dom->bwr_bit,
-							 dom->consumer_bwr);
-			if (ret)
-				apple_pmc_interface_update(pmc, hw->boost_enable,
-							   dom->boost_bit, boost);
-		}
+		ret = apple_pmc_interface_write_pair(pmc, dom, dom->consumer_boost,
+						     dom->consumer_bwr, boost, NULL);
 		if (!ret) {
 			dom->consumer_off = false;
 			if (dom->has_dvmr) {
@@ -1264,20 +1292,16 @@ static int apple_pmc_interface_consumer_set(struct apple_pmc_domain *dom, bool o
 			}
 		}
 	} else {
+		bool rb_failed;
+
 		dom->consumer_bwr = apple_pmc_interface_read(pmc, hw->bwr_enable) &
 				    BIT(dom->bwr_bit);
 		dom->consumer_boost = apple_pmc_interface_read(pmc, hw->boost_enable) &
 				      BIT(dom->boost_bit);
-		ret = apple_pmc_interface_update(pmc, hw->boost_enable, dom->boost_bit, false);
-		if (!ret) {
-			ret = apple_pmc_interface_update(pmc, hw->bwr_enable, dom->bwr_bit, false);
-			if (ret) {
-				if (apple_pmc_interface_update(pmc, hw->boost_enable,
-							       dom->boost_bit,
-							       dom->consumer_boost))
-					dom->consumer_off = true;
-			}
-		}
+		ret = apple_pmc_interface_write_pair(pmc, dom, false, false,
+						     dom->consumer_boost, &rb_failed);
+		if (ret && rb_failed)
+			dom->consumer_off = true;
 		if (!ret) {
 			dom->consumer_off = true;
 			if (dom->has_dvmr) {
@@ -1336,6 +1360,50 @@ apple_pmc_domain_by_node_rcu(const struct device_node *np, bool consumer_only)
 }
 
 /*
+ * Validate and scan one node's power-domains phandles for an unambiguous
+ * display-pipe PMC interface (when @check_iface is true) and optionally a
+ * single next firmware-owned consumer-switched PMGR parent (@next_pmgr).
+ */
+static int apple_pmc_scan_power_domains(struct device_node *np,
+					bool check_iface,
+					struct device_node **found,
+					struct device_node **next_pmgr)
+{
+	struct of_phandle_iterator it;
+	const struct property *prop;
+	int len, rc;
+
+	prop = of_find_property(np, "power-domains", &len);
+	if (prop && (!len || (len % sizeof(__be32))))
+		return -EINVAL;
+
+	of_for_each_phandle(&it, rc, np, "power-domains", "#power-domain-cells", -1) {
+		if (!it.node)
+			continue;
+		if (check_iface &&
+		    (of_property_present(it.node, "apple,bwr-bit") ||
+		     of_property_present(it.node, "apple,boost-bit"))) {
+			if (!apple_pmc_is_interface_node(it.node, false) ||
+			    (*found && *found != it.node)) {
+				of_node_put(it.node);
+				return -EINVAL;
+			}
+			if (!*found)
+				*found = of_node_get(it.node);
+		}
+		if (next_pmgr && apple_pmc_is_consumer_pmgr(it.node)) {
+			if (*next_pmgr) {
+				of_node_put(it.node);
+				return -EINVAL;
+			}
+			*next_pmgr = of_node_get(it.node);
+		}
+	}
+
+	return rc == -ENOENT ? 0 : rc;
+}
+
+/*
  * The display-pipe interface node controlled by @consumer: either named
  * directly by apple,pmc-interface (consumer-switched), or attached as an
  * unambiguous parent of its firmware-owned consumer-switched PMGR power
@@ -1375,9 +1443,7 @@ apple_pmc_consumer_interface_np(struct device *consumer, bool *consumer_only)
 
 	cur = of_node_get(consumer->of_node);
 	for (depth = 0; cur; depth++) {
-		struct of_phandle_iterator it;
-		bool on_pmgr = depth > 0;
-		int j, rc;
+		int j;
 
 		if (depth > APPLE_PMC_MAX_PMGR_CHAIN) {
 			err = -ELOOP;
@@ -1393,44 +1459,9 @@ apple_pmc_consumer_interface_np(struct device *consumer, bool *consumer_only)
 		cur = NULL;
 		next = NULL;
 
-		prop = of_find_property(seen[depth], "power-domains", &len);
-		if (prop && (!len || (len % sizeof(__be32)))) {
-			err = -EINVAL;
+		err = apple_pmc_scan_power_domains(seen[depth], depth > 0, &found, &next);
+		if (err)
 			goto out;
-		}
-		of_for_each_phandle(&it, rc, seen[depth], "power-domains",
-				    "#power-domain-cells", -1) {
-			if (!it.node)
-				continue;
-			if (on_pmgr &&
-			    (of_property_present(it.node, "apple,bwr-bit") ||
-			     of_property_present(it.node, "apple,boost-bit"))) {
-				if (!apple_pmc_is_interface_node(it.node, false)) {
-					of_node_put(it.node);
-					err = -EINVAL;
-					goto out;
-				}
-				if (found && found != it.node) {
-					of_node_put(it.node);
-					err = -EINVAL;
-					goto out;
-				}
-				if (!found)
-					found = of_node_get(it.node);
-			}
-			if (apple_pmc_is_consumer_pmgr(it.node)) {
-				if (next) {
-					of_node_put(it.node);
-					err = -EINVAL;
-					goto out;
-				}
-				next = of_node_get(it.node);
-			}
-		}
-		if (rc != -ENOENT) {
-			err = rc;
-			goto out;
-		}
 		cur = next;
 		next = NULL;
 	}
@@ -1458,41 +1489,12 @@ static struct device_node *
 apple_pmc_pmgr_direct_interface_np(struct device *pmgr_dev)
 {
 	struct device_node *found = NULL;
-	struct of_phandle_iterator it;
-	const struct property *prop;
-	int len, rc, err = 0;
+	int err;
 
 	if (!pmgr_dev || !apple_pmc_is_consumer_pmgr(pmgr_dev->of_node))
 		return ERR_PTR(-ENODEV);
 
-	prop = of_find_property(pmgr_dev->of_node, "power-domains", &len);
-	if (prop && (!len || (len % sizeof(__be32))))
-		return ERR_PTR(-EINVAL);
-
-	of_for_each_phandle(&it, rc, pmgr_dev->of_node, "power-domains",
-			    "#power-domain-cells", -1) {
-		if (!it.node)
-			continue;
-		if (!of_property_present(it.node, "apple,bwr-bit") &&
-		    !of_property_present(it.node, "apple,boost-bit"))
-			continue;
-		if (!apple_pmc_is_interface_node(it.node, false)) {
-			of_node_put(it.node);
-			err = -EINVAL;
-			goto out;
-		}
-		if (found && found != it.node) {
-			of_node_put(it.node);
-			err = -EINVAL;
-			goto out;
-		}
-		if (!found)
-			found = of_node_get(it.node);
-	}
-	if (rc != -ENOENT)
-		err = rc;
-
-out:
+	err = apple_pmc_scan_power_domains(pmgr_dev->of_node, true, &found, NULL);
 	if (err) {
 		of_node_put(found);
 		return ERR_PTR(err);
@@ -1770,8 +1772,8 @@ static int apple_pmc_cluster_add(struct apple_pmc *pmc, struct device_node *np)
  * The domain is IRQ safe, since the PMGR power states that depend on it
  * are, and genpd only takes an IRQ-safe subdomain under an IRQ-safe parent.
  */
-static int apple_pmc_interface_init(struct apple_pmc *pmc,
-				    struct apple_pmc_domain *dom)
+static bool apple_pmc_interface_prepare(struct apple_pmc *pmc,
+					struct apple_pmc_domain *dom)
 {
 	bool on = (pmc->saved_bwr & BIT(dom->bwr_bit)) &&
 		  (pmc->saved_boost & BIT(dom->boost_bit));
@@ -1783,6 +1785,14 @@ static int apple_pmc_interface_init(struct apple_pmc *pmc,
 	dom->genpd.power_on = apple_pmc_domain_power_on;
 	dom->genpd.power_off = apple_pmc_domain_power_off;
 
+	return on;
+}
+
+static int __maybe_unused apple_pmc_interface_init(struct apple_pmc *pmc,
+						   struct apple_pmc_domain *dom)
+{
+	bool on = apple_pmc_interface_prepare(pmc, dom);
+
 	return pm_genpd_init(&dom->genpd, NULL, !on);
 }
 
@@ -1793,7 +1803,7 @@ static int apple_pmc_interface_add(struct apple_pmc *pmc, struct device_node *np
 	struct device *dev = pmc->dev;
 	struct apple_pmc_domain *dom;
 	u32 bwr, boost, dvmr = 0;
-	bool has_dvmr = false;
+	bool has_dvmr = false, on;
 	int ret;
 
 	if (!hw->bwr_enable || !hw->boost_enable)
@@ -1840,23 +1850,14 @@ static int apple_pmc_interface_add(struct apple_pmc *pmc, struct device_node *np
 		return 0;
 	}
 
-	ret = apple_pmc_interface_init(pmc, dom);
-	if (ret) {
-		dev_err_probe(dev, ret, "%pOF: genpd init failed\n", np);
-		apple_pmc_domain_destroy(dom);
+	on = apple_pmc_interface_prepare(pmc, dom);
+	ret = apple_pmc_domain_register(pmc, dom, !on, true);
+	if (ret)
 		return ret;
-	}
-	list_add_tail(&dom->list, &pmc->domains);
 	pmc->bwr_bits |= BIT(bwr);
 	pmc->boost_bits |= BIT(boost);
 	if (dom->has_dvmr)
 		pmc->dvmr_bits |= BIT(dom->dvmr_bit);
-
-	ret = of_genpd_add_subdomains(np, &dom->genpd);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "%pOF: failed to join parent domain\n",
-				     np);
 
 	return 0;
 }
@@ -2014,6 +2015,86 @@ static void apple_pmc_release(void *data)
 	raw_spin_unlock_irqrestore(&pmc->lock, flags);
 }
 
+static void __iomem *apple_pmc_ioremap_min(struct platform_device *pdev,
+					   const char *name,
+					   resource_size_t min_size,
+					   bool optional)
+{
+	struct resource *res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
+
+	if (!res)
+		return optional ? NULL : ERR_PTR(-EINVAL);
+	if (resource_size(res) < min_size)
+		return ERR_PTR(-EINVAL);
+
+	return devm_ioremap_resource(&pdev->dev, res);
+}
+
+static void apple_pmc_dvmr_unmap(struct apple_pmc *pmc)
+{
+	if (pmc->dvmr_ctl)
+		devm_iounmap(pmc->dev, pmc->dvmr_ctl);
+	if (pmc->dvmr_pop)
+		devm_iounmap(pmc->dev, pmc->dvmr_pop);
+	pmc->dvmr_ctl = NULL;
+	pmc->dvmr_pop = NULL;
+}
+
+static void apple_pmc_dvmr_map(struct platform_device *pdev, struct apple_pmc *pmc)
+{
+	struct device *dev = pmc->dev;
+	struct resource *ctl_res, *pop_res;
+
+	if (!pmc->hw->dvmr_bits)
+		return;
+	ctl_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dvmr-ctl");
+	pop_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dvmr-pop");
+	if (!ctl_res || !pop_res)
+		return;
+	if (resource_size(ctl_res) < APPLE_PMC_DVMR_CTL_SIZE ||
+	    resource_size(pop_res) < APPLE_PMC_DVMR_POP_SIZE) {
+		dev_warn(dev, "DVMR register windows too small\n");
+		return;
+	}
+	/*
+	 * dvmr-pop is shared with apple-sleep and apple-dcp ("pmc-dcp"), which
+	 * map it without claiming the region.
+	 */
+	pmc->dvmr_ctl = devm_ioremap(dev, ctl_res->start, resource_size(ctl_res));
+	pmc->dvmr_pop = devm_ioremap(dev, pop_res->start, resource_size(pop_res));
+	if (!pmc->dvmr_ctl || !pmc->dvmr_pop) {
+		dev_warn(dev, "failed to map DVMR registers\n");
+		apple_pmc_dvmr_unmap(pmc);
+	}
+}
+
+static int apple_pmc_map_regions(struct platform_device *pdev, struct apple_pmc *pmc)
+{
+	const struct apple_pmc_hw *hw = pmc->hw;
+	resource_size_t voters_min = (hw->agents - 1) * hw->agent_stride +
+				     (hw->has_pending ? 8 : 4);
+	resource_size_t rails_min = max(hw->agent_state + 4 * hw->agents,
+					hw->rail_enable + 4 * hw->rails);
+
+	if (hw->bwr_enable && hw->boost_enable)
+		rails_min = max_t(resource_size_t, rails_min,
+				  max(hw->bwr_enable, hw->boost_enable) + sizeof(u32));
+
+	pmc->voters = apple_pmc_ioremap_min(pdev, "voters", voters_min, false);
+	if (IS_ERR(pmc->voters))
+		return PTR_ERR(pmc->voters);
+	pmc->rails = apple_pmc_ioremap_min(pdev, "rails", rails_min, false);
+	if (IS_ERR(pmc->rails))
+		return PTR_ERR(pmc->rails);
+	pmc->clusters = apple_pmc_ioremap_min(pdev, "clusters",
+					      APPLE_PMC_CLUSTER_STATUS + sizeof(u32),
+					      true);
+	if (IS_ERR(pmc->clusters))
+		return PTR_ERR(pmc->clusters);
+	apple_pmc_dvmr_map(pdev, pmc);
+	return 0;
+}
+
 static int apple_pmc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2081,55 +2162,14 @@ static int apple_pmc_probe(struct platform_device *pdev)
 	INIT_LIST_HEAD(&pmc->domains);
 
 	if (pmc->hw->rails > APPLE_PMC_MAX_RAILS ||
-	    pmc->hw->agents > APPLE_PMC_MAX_AGENTS ||
+	    !pmc->hw->agents || pmc->hw->agents > APPLE_PMC_MAX_AGENTS ||
 	    pmc->hw->dcs_max >= APPLE_PMC_MAX_STATES)
 		return -EINVAL;
 	INIT_DELAYED_WORK(&pmc->dcs_work, apple_pmc_dcs_work);
 
-	pmc->voters = devm_platform_ioremap_resource_byname(pdev, "voters");
-	if (IS_ERR(pmc->voters))
-		return PTR_ERR(pmc->voters);
-	pmc->rails = devm_platform_ioremap_resource_byname(pdev, "rails");
-	if (IS_ERR(pmc->rails))
-		return PTR_ERR(pmc->rails);
-	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "clusters")) {
-		pmc->clusters = devm_platform_ioremap_resource_byname(pdev, "clusters");
-		if (IS_ERR(pmc->clusters))
-			return PTR_ERR(pmc->clusters);
-	}
-	if (pmc->hw->dvmr_bits) {
-		struct resource *ctl_res, *pop_res;
-
-		ctl_res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
-						       "dvmr-ctl");
-		pop_res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
-						       "dvmr-pop");
-		if (ctl_res && pop_res) {
-			if (resource_size(ctl_res) < APPLE_PMC_DVMR_CTL_SIZE ||
-			    resource_size(pop_res) < APPLE_PMC_DVMR_POP_SIZE) {
-				dev_warn(dev, "DVMR register windows too small\n");
-			} else {
-				/*
-				 * dvmr-pop is shared with apple-sleep and
-				 * apple-dcp ("pmc-dcp"), which map it without
-				 * claiming the region.
-				 */
-				pmc->dvmr_ctl = devm_ioremap(dev, ctl_res->start,
-							     resource_size(ctl_res));
-				pmc->dvmr_pop = devm_ioremap(dev, pop_res->start,
-							     resource_size(pop_res));
-				if (!pmc->dvmr_ctl || !pmc->dvmr_pop) {
-					dev_warn(dev, "failed to map DVMR registers\n");
-					if (pmc->dvmr_ctl)
-						devm_iounmap(dev, pmc->dvmr_ctl);
-					if (pmc->dvmr_pop)
-						devm_iounmap(dev, pmc->dvmr_pop);
-					pmc->dvmr_ctl = NULL;
-					pmc->dvmr_pop = NULL;
-				}
-			}
-		}
-	}
+	ret = apple_pmc_map_regions(pdev, pmc);
+	if (ret)
+		return ret;
 
 	/* An unpowered PMC reads all-ones; do not write to it. */
 	for (rail = 0; rail < pmc->hw->rails; rail++) {
@@ -2148,10 +2188,7 @@ static int apple_pmc_probe(struct platform_device *pdev)
 		pmc->saved_dvmr_pop = readl(pmc->dvmr_pop);
 		if (pmc->saved_dvmr_ctl == ~0U || pmc->saved_dvmr_pop == ~0U) {
 			dev_warn(dev, "DVMR registers not responding\n");
-			devm_iounmap(dev, pmc->dvmr_ctl);
-			devm_iounmap(dev, pmc->dvmr_pop);
-			pmc->dvmr_ctl = NULL;
-			pmc->dvmr_pop = NULL;
+			apple_pmc_dvmr_unmap(pmc);
 		}
 	}
 	apple_pmc_ap_seed_boot(pmc);
@@ -2251,15 +2288,18 @@ static int apple_pmc_probe(struct platform_device *pdev)
 	return 0;
 }
 
+#define APPLE_PMC_HW_COMMON \
+	.agent_stride = 0x4000, \
+	.agent_state = 0x0, \
+	.rail_enable = 0x2000, \
+	.dcs_rail = 0, \
+	.ap_agent = 3
+
 static const struct apple_pmc_hw apple_pmc_hw_t8132 = {
-	.agent_stride = 0x4000,
+	APPLE_PMC_HW_COMMON,
 	.agents = 4,
 	.rails = 2,
-	.agent_state = 0x0,
-	.rail_enable = 0x2000,
-	.dcs_rail = 0,
 	.dcs_max = 5,
-	.ap_agent = 3,
 	.has_pending = true,
 	.bwr_enable = 0x2020,
 	.boost_enable = 0x2028,
@@ -2267,31 +2307,24 @@ static const struct apple_pmc_hw apple_pmc_hw_t8132 = {
 };
 
 static const struct apple_pmc_hw apple_pmc_hw_t8140 = {
-	.agent_stride = 0x4000,
+	APPLE_PMC_HW_COMMON,
 	.agents = 4,
 	.rails = 4,
-	.agent_state = 0x0,
-	.rail_enable = 0x2000,
-	.dcs_rail = 0,
 	.dcs_max = 4,
-	.ap_agent = 3,
 };
 
 /*
- * T8142: the AppleT8142PMC accessors put the floors at agent << 14, the
- * per-agent states at 0x106000 and the static voter enables at 0x108000;
+ * T8142 and T8152: the AppleT8142PMC accessors put the floors at agent << 14,
+ * the per-agent states at 0x106000 and the static voter enables at 0x108000;
  * rails DCS, SOC and DISP (ADT voter-rail-data). The PMC clamps a floor to
- * DCS 7 and SOC 4.
+ * DCS 7 and SOC 4. T8152 uses the same voter interface with rails at
+ * 0x3029c6000.
  */
 static const struct apple_pmc_hw apple_pmc_hw_t8142 = {
-	.agent_stride = 0x4000,
+	APPLE_PMC_HW_COMMON,
 	.agents = 4,
 	.rails = 3,
-	.agent_state = 0x0,
-	.rail_enable = 0x2000,
-	.dcs_rail = 0,
 	.dcs_max = 7,
-	.ap_agent = 3,
 };
 
 /*
@@ -2302,27 +2335,11 @@ static const struct apple_pmc_hw apple_pmc_hw_t8142 = {
  * DISP_INT arbitrates zero floors is not known.
  */
 static const struct apple_pmc_hw apple_pmc_hw_t6040 = {
-	.agent_stride = 0x4000,
+	APPLE_PMC_HW_COMMON,
 	.agents = 4,
 	.rails = 4,
-	.agent_state = 0x0,
-	.rail_enable = 0x2000,
-	.dcs_rail = 0,
 	.dcs_max = 5,
 	.agent_rails = GENMASK(1, 0),
-	.ap_agent = 3,
-};
-
-/* T8152 uses the T8142 voter interface with its rails at 0x3029c6000. */
-static const struct apple_pmc_hw apple_pmc_hw_t8152 = {
-	.agent_stride = 0x4000,
-	.agents = 4,
-	.rails = 3,
-	.agent_state = 0x0,
-	.rail_enable = 0x2000,
-	.dcs_rail = 0,
-	.dcs_max = 7,
-	.ap_agent = 3,
 };
 
 /*
@@ -2334,15 +2351,11 @@ static const struct apple_pmc_hw apple_pmc_hw_t8152 = {
  * on T6040.
  */
 static const struct apple_pmc_hw apple_pmc_hw_t6050 = {
-	.agent_stride = 0x4000,
+	APPLE_PMC_HW_COMMON,
 	.agents = 5,
 	.rails = 4,
-	.agent_state = 0x0,
-	.rail_enable = 0x2000,
-	.dcs_rail = 0,
 	.dcs_max = 6,
 	.agent_rails = GENMASK(1, 0),
-	.ap_agent = 3,
 	.has_pending = true,
 };
 
@@ -2433,7 +2446,7 @@ static const struct of_device_id apple_pmc_of_match[] = {
 	{ .compatible = "apple,t8132-pmc", .data = &apple_pmc_hw_t8132 },
 	{ .compatible = "apple,t8140-pmc", .data = &apple_pmc_hw_t8140 },
 	{ .compatible = "apple,t8142-pmc", .data = &apple_pmc_hw_t8142 },
-	{ .compatible = "apple,t8152-pmc", .data = &apple_pmc_hw_t8152 },
+	{ .compatible = "apple,t8152-pmc", .data = &apple_pmc_hw_t8142 },
 	{ .compatible = "apple,t6041-pmc", .data = &apple_pmc_hw_t6040 },
 	{}
 };

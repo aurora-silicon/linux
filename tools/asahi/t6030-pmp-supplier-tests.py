@@ -94,10 +94,12 @@ def main():
     section = kconfig.split("config APPLE_T6030_GPU_PMP_LINK\n", 1)[1].split("\nconfig ", 1)[0]
     assert '\n\tbool\n' in "\n" + section and "\n\tdefault n\n" in section
     assert "depends on APPLE_DISPLAY_GATE" in section
+    helpers = [function(report, "static bool apple_pmp_report_fw_valid("),
+               function(report, "static bool apple_pmp_report_ready_ack("),
+               function(report, "static struct apple_pmp_report *\napple_pmp_report_find_rcu(")]
     parts = [function(gate, "static struct device_node *__init gate_find_one("),
              function(gate, "static int __init gate_gpu_pmp_link("),
              function(gate, "static int __init gate_gpu_auto_pm("),
-             function(report, "static struct apple_pmp_report *\napple_pmp_report_find_rcu("),
              function(report, "static struct device_node *apple_pmp_report_t6030_entry("),
              function(report, "static int apple_pmp_report_wait_disp_14("),
              function(report, "static int apple_pmp_report_wait_t6030_14("),
@@ -109,7 +111,7 @@ def main():
     offsets = re.search(r'static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = \{.*?\n\};', report, re.S)
     offsets_t8122 = re.search(r'static const struct apple_pmp_report_offsets apple_pmp_offsets_t8122 = \{.*?\n\};', report, re.S)
     assert offsets and offsets_t8122
-    code = offsets.group() + "\n" + offsets_t8122.group() + "\n" + function(report, "static int apple_pmp_start_wait(") + "\n" + function(report, "int apple_pmp_report_wait_ready(") + "\n" + "\n".join(parts)
+    code = offsets.group() + "\n" + offsets_t8122.group() + "\n" + "\n".join(helpers) + "\n" + function(report, "static int apple_pmp_start_wait(") + "\n" + function(report, "int apple_pmp_report_wait_ready(") + "\n" + "\n".join(parts)
     # Existing managed-start consumers must remain byte-identical.
     consumers = ["int apple_pmp_report_wait_ready(", "static int apple_pmp_start_wait("]
     consumer_hashes = {name: digest(function(report, name)) for name in consumers}
@@ -148,8 +150,9 @@ def main():
             ("readiness-error", "apple_pmp_report_wait_ready(entry, msecs_to_jiffies(timeout_ms)) : -ENODEV;",
              "(apple_pmp_report_wait_ready(entry, msecs_to_jiffies(timeout_ms)), 0) : -ENODEV;"),
             ("managed-owner", '.starts_pmp = IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK)', '.starts_pmp = false'),
-            ("managed-ack", 'status == PMP_REPORT_READY && (ack & BIT_ULL(id))', '((void)ack, status == PMP_REPORT_READY)'),
-            ("managed-ready", 'status == PMP_REPORT_READY && (ack & BIT_ULL(id))', '((void)status, (ack & BIT_ULL(id)))'),
+            ("managed-ack", 'return (tgt & bit) && (actual & bit);', 'return ((void)actual, (tgt & bit) != 0);'),
+            ("managed-ready", 'if (exact_status ? status != PMP_REPORT_READY : !(status & PMP_REPORT_READY))',
+             'if (((void)exact_status, (void)status, false))'),
             ("entry-reference", "\tof_node_put(entry);\n\tof_node_put(pmp);", "\tof_node_put(pmp);"),
             ("gate-config", "IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) && gate_soc == &gate_t6030", "gate_soc == &gate_t6030"),
             ("gate-phandle-shape", 'of_property_count_u32_elems(gpu, "apple,pmp") != 1', "false"),

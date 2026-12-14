@@ -304,8 +304,10 @@ struct audiosrv_data;
 struct dcp_panel {
 	/// panel width in millimeter
 	int width_mm;
-	/// panel height in millimeter
+	/// panel height in millimeter (may reflect adj-height-mm if statically cropped)
 	int height_mm;
+	/// full uncropped panel height in millimeter
+	int full_height_mm;
 	/// height below the notch rows (adj-height-mm), 0 if not given
 	u32 adj_height_mm;
 	/// panel has a mini-LED backlight
@@ -1604,6 +1606,7 @@ struct apple_dcp {
 	/* The panel's notch rows (apple,notch-height), shown or not; 0: no notch. */
 	u32 notch_rows;
 	struct dcp_panel_cutout cutout;
+	struct dcp_panel_geometry panel_geom;
 	bool camera_above_active_area;
 	/* Active rows of the full panel, notch rows included (from its modes). */
 	u32 notch_panel_rows;

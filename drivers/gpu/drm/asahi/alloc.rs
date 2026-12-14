@@ -873,25 +873,19 @@ impl HeapAllocator {
 
         // A client VM's heap grows with what the client submits (scene buffers are sized
         // from its render targets), so its blocks count against that client's limit, like
-        // the client's own objects, and not as kernel memory.
+        // the client's own objects, and not as kernel memory. Map them write-combined (as
+        // G16/G17/G18 per-VM GPU heaps already do) so CPU zeroing on allocation and hole
+        // reuse never leaves dirty WB cache lines racing non-coherent GPU/firmware traffic.
         let (mut obj, charge) = match self.vm.memory_client() {
             Some(client) => {
                 let commit = crate::memacct::LEDGER.admit(client, size_aligned as u64)?;
-                let obj = crate::gem::new_kernel_object_user_charged(&self.dev, size_aligned)?;
+                let obj = crate::gem::new_kernel_object_wc_user_charged(&self.dev, size_aligned)?;
                 let charge = crate::memacct::Charge::user(commit, None);
                 charge.set_held(true);
                 (obj, Some(charge))
             }
             None => (crate::gem::new_kernel_object(&self.dev, size_aligned)?, None),
         };
-        if self.cpu_maps && debug_enabled(DebugFlags::FillAllocations) {
-            let obj_size = obj.size();
-            if let Ok(vmap) = obj.vmap() {
-                for off in 0..obj_size {
-                    vmap.try_write8(0xde, off)?;
-                }
-            }
-        }
 
         let gpu_ptr = self.top;
         let mapping = obj
@@ -910,7 +904,15 @@ impl HeapAllocator {
             // Create virtual mapping here ahead of time so that the vmap() in
             // alloc_inner() does not take the the object's dma_resv lock while
             // the mm lock is locked. mmu::Vm requires the opposite lock order.
-            obj.vmap()?;
+            // Mapping after map_at() ensures dma_map_sgtable cleans fresh shmem
+            // pages before any write-combined CPU access.
+            let obj_size = obj.size();
+            let vmap = obj.vmap()?;
+            if debug_enabled(DebugFlags::FillAllocations) {
+                for off in 0..obj_size {
+                    vmap.try_write8(0xde, off)?;
+                }
+            }
         }
 
         self.mm
