@@ -3796,11 +3796,11 @@ static void t6050_wake_source_report(struct apple_sleep *s)
 			dev_info(s->dev, "wake status set: GFX %u\n", b);
 }
 
-/* Only the SMC's lines are latched: its own wake, whatever else was armed. */
-static bool t6050_smc_woke_alone(struct apple_sleep *s)
+/* Only the SMC's lines (and MTP dock IRQ when allowed) are latched. */
+static bool t6050_smc_woke_alone(struct apple_sleep *s, bool allow_mtp_dock)
 {
 	struct apple_sleep_region_state *r = s->region;
-	u32 smc[T6050_WAKE_WORDS] = {};
+	u32 allowed[T6050_WAKE_WORDS] = {};
 	unsigned int i;
 	bool any = false;
 
@@ -3808,13 +3808,15 @@ static bool t6050_smc_woke_alone(struct apple_sleep *s)
 		return false;
 	for (i = 0; i < ARRAY_SIZE(t6050_wake_names); i++) {
 		u32 id = t6050_wake_names[i].id;
+		bool ok = strstarts(t6050_wake_names[i].name, "SMC.") ||
+			  (allow_mtp_dock &&
+			   !strcmp(t6050_wake_names[i].name, "MTP.DOCK.CHANNELS.AP0.IRQ"));
 
-		if (strstarts(t6050_wake_names[i].name, "SMC.") &&
-		    id / 32 < T6050_WAKE_WORDS)
-			smc[id / 32] |= BIT(id % 32);
+		if (ok && id / 32 < T6050_WAKE_WORDS)
+			allowed[id / 32] |= BIT(id % 32);
 	}
 	for (i = 0; i < T6050_WAKE_WORDS; i++) {
-		if (r->wake_status[i] & ~smc[i])
+		if (r->wake_status[i] & ~allowed[i])
 			return false;
 		any |= !!r->wake_status[i];
 	}

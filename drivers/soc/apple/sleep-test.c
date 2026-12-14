@@ -1237,6 +1237,116 @@ static void apple_sleep_test_external_dark_wake(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
 }
 
+static void apple_sleep_test_lid_closed_mtp_dock_dark_wake(struct kunit *test)
+{
+	struct apple_sleep_test_ext_wake_saved *saved;
+	struct apple_sleep *s;
+	const u32 smc_bit = 161;	/* T8132 SMC.CPUWakeupAP */
+	const u32 mtp_dock_bit = 85;	/* T8132 MTP.DOCK.CHANNELS.AP0.IRQ */
+	const u32 mtp_outbox_bit = 104;	/* T8132 MTP.OutboxNotEmpty */
+	const u32 spmi_bit = 145;	/* T8132 NUB.SPMI0.SW3 */
+
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+	saved->sleep = apple_sleep;
+	saved->smc_woke_alone = READ_ONCE(sleep_smc_woke_alone);
+	saved->lid_closed = READ_ONCE(sleep_lid_closed);
+	saved->radio_woke = READ_ONCE(sleep_radio_woke);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_ext_wake_restore,
+						  saved), 0);
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->soc = &t8132_sleep_soc;
+	apple_sleep = s;
+	memset(s->wake_armed, 0xff, sizeof(s->wake_armed));
+
+	/* 1. SMC alone: strict SMC-only and lid-closed dark wake both hold. */
+	memset(s->wake_status, 0, sizeof(s->wake_status));
+	s->wake_status[smc_bit / 32] = BIT(smc_bit % 32);
+	s->smc_woke_alone = apple_sleep_smc_woke_alone(s);
+	s->smc_lid_wake_alone = apple_sleep_smc_lid_wake_alone(s);
+	KUNIT_EXPECT_TRUE(test, s->smc_woke_alone);
+	KUNIT_EXPECT_TRUE(test, s->smc_lid_wake_alone);
+	KUNIT_EXPECT_TRUE(test, apple_sleep_wake_smc_only());
+	pm_suspend_clear_flags();
+	WRITE_ONCE(pm_dark_wake_irq, 0);
+	apple_sleep_port_wake(true, 71);
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, READ_ONCE(pm_dark_wake_irq), 71U);
+
+	/* 2. MTP.DOCK.CHANNELS.AP0.IRQ alone: lid-closed dark wake only. */
+	memset(s->wake_status, 0, sizeof(s->wake_status));
+	s->wake_status[mtp_dock_bit / 32] = BIT(mtp_dock_bit % 32);
+	s->smc_woke_alone = apple_sleep_smc_woke_alone(s);
+	s->smc_lid_wake_alone = apple_sleep_smc_lid_wake_alone(s);
+	KUNIT_EXPECT_FALSE(test, s->smc_woke_alone);
+	KUNIT_EXPECT_TRUE(test, s->smc_lid_wake_alone);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_wake_smc_only());
+	pm_suspend_clear_flags();
+	WRITE_ONCE(pm_dark_wake_irq, 0);
+	apple_sleep_port_wake(true, 72);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	apple_sleep_lid_closed_wake(77);
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, READ_ONCE(pm_dark_wake_irq), 77U);
+
+	/* 3. SMC + MTP.DOCK.CHANNELS.AP0.IRQ: lid-closed dark wake only. */
+	memset(s->wake_status, 0, sizeof(s->wake_status));
+	s->wake_status[smc_bit / 32] |= BIT(smc_bit % 32);
+	s->wake_status[mtp_dock_bit / 32] |= BIT(mtp_dock_bit % 32);
+	s->smc_woke_alone = apple_sleep_smc_woke_alone(s);
+	s->smc_lid_wake_alone = apple_sleep_smc_lid_wake_alone(s);
+	KUNIT_EXPECT_FALSE(test, s->smc_woke_alone);
+	KUNIT_EXPECT_TRUE(test, s->smc_lid_wake_alone);
+	KUNIT_EXPECT_FALSE(test, apple_sleep_wake_smc_only());
+	pm_suspend_clear_flags();
+	WRITE_ONCE(pm_dark_wake_irq, 0);
+	apple_sleep_port_wake(true, 73);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	apple_sleep_lid_closed_wake(88);
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, READ_ONCE(pm_dark_wake_irq), 88U);
+
+	/* 4. MTP.DOCK + MTP.OutboxNotEmpty (input activity): full wake. */
+	memset(s->wake_status, 0, sizeof(s->wake_status));
+	s->wake_status[mtp_dock_bit / 32] |= BIT(mtp_dock_bit % 32);
+	s->wake_status[mtp_outbox_bit / 32] |= BIT(mtp_outbox_bit % 32);
+	s->smc_woke_alone = apple_sleep_smc_woke_alone(s);
+	s->smc_lid_wake_alone = apple_sleep_smc_lid_wake_alone(s);
+	KUNIT_EXPECT_FALSE(test, s->smc_woke_alone);
+	KUNIT_EXPECT_FALSE(test, s->smc_lid_wake_alone);
+	pm_suspend_clear_flags();
+	WRITE_ONCE(pm_dark_wake_irq, 0);
+	apple_sleep_lid_closed_wake(89);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+
+	/* 5. MTP.DOCK + NUB.SPMI0.SW3 (power button): full wake. */
+	memset(s->wake_status, 0, sizeof(s->wake_status));
+	s->wake_status[mtp_dock_bit / 32] |= BIT(mtp_dock_bit % 32);
+	s->wake_status[spmi_bit / 32] |= BIT(spmi_bit % 32);
+	s->smc_woke_alone = apple_sleep_smc_woke_alone(s);
+	s->smc_lid_wake_alone = apple_sleep_smc_lid_wake_alone(s);
+	KUNIT_EXPECT_FALSE(test, s->smc_woke_alone);
+	KUNIT_EXPECT_FALSE(test, s->smc_lid_wake_alone);
+	pm_suspend_clear_flags();
+	WRITE_ONCE(pm_dark_wake_irq, 0);
+	apple_sleep_lid_closed_wake(90);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+
+	/* 6. Zero wake sources latched: neither dark-wake flag is set. */
+	memset(s->wake_status, 0, sizeof(s->wake_status));
+	s->smc_woke_alone = apple_sleep_smc_woke_alone(s);
+	s->smc_lid_wake_alone = apple_sleep_smc_lid_wake_alone(s);
+	KUNIT_EXPECT_FALSE(test, s->smc_woke_alone);
+	KUNIT_EXPECT_FALSE(test, s->smc_lid_wake_alone);
+	pm_suspend_clear_flags();
+	WRITE_ONCE(pm_dark_wake_irq, 0);
+	apple_sleep_lid_closed_wake(91);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+}
+
 /*
  * A coprocessor explicitly disabled in a board DT (such as internal panel dcp
  * or laptop trackpad mtp on a desktop Mac) does not fail or warn as unbound,
@@ -1547,6 +1657,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_s2idle_safety),
 	KUNIT_CASE(apple_sleep_test_t8132_amcc1_stop),
 	KUNIT_CASE(apple_sleep_test_external_dark_wake),
+	KUNIT_CASE(apple_sleep_test_lid_closed_mtp_dock_dark_wake),
 	KUNIT_CASE(apple_sleep_test_disabled_gate),
 	KUNIT_CASE(apple_sleep_test_t8152_topology),
 	{}
