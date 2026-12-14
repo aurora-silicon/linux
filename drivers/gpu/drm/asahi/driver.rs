@@ -639,6 +639,14 @@ impl platform::Driver for AsahiPlatformDriver {
                 }
                 return AsahiPlatformDriver::probe_t8122(pdev);
             }
+            ProbeConfig::M3(crate::m3::Chip::T6032) => {
+                // The shared G16 backend owns the handoffs its T6032 row describes (27.2).
+                #[cfg(CONFIG_DRM_ASAHI_G16)]
+                if crate::g16::claims(pdev.as_ref(), &crate::g16::hw::t6032::CONFIG) {
+                    return Err(ENODEV);
+                }
+                return Err(crate::m3::refuse_probe(pdev, crate::m3::Chip::T6032));
+            }
             ProbeConfig::M3(chip) => return Err(crate::m3::refuse_probe(pdev, *chip)),
             #[cfg(CONFIG_DRM_ASAHI_M5)]
             ProbeConfig::M5 => return AsahiPlatformDriver::probe_m5(pdev),

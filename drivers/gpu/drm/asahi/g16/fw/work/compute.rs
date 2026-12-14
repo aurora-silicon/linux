@@ -32,10 +32,12 @@ pub(crate) const DESCRIPTOR_COUNTER: usize = DESCRIPTOR + super::super::graph::m
 pub(crate) const DESCRIPTOR_COMPLETED: usize = DESCRIPTOR + super::super::graph::manager::COMPLETED;
 pub(crate) const NOTIFIER: usize = 0xc00;
 pub(crate) const PREEMPT_SIZE: usize = 0x4000;
+/// Largest preemption buffer across all layouts (`0x8000` for 8 clusters on G15D).
+pub(crate) const MAX_PREEMPT_SIZE: usize = 0x8000;
 pub(crate) const AUX_SIZE: usize = 0x4000;
 pub(crate) const CONTEXT_STORE_SIZE: usize = 0x40000;
 /// The largest context store of any layout; the client VA layout has room for it.
-pub(crate) const MAX_CONTEXT_STORE_SIZE: usize = 0x80000;
+pub(crate) const MAX_CONTEXT_STORE_SIZE: usize = 0x100000;
 pub(crate) const POOL_SIZE: usize = 0x2000000;
 pub(crate) const POOL_STATE_SIZE: usize = 0x20000;
 pub(crate) const PAGE_LIST_SIZE: usize = 0x4000;
@@ -83,6 +85,8 @@ pub(crate) struct Layout {
     /// Offset of the four preemption saved-state pointers (`0x1a4d0..0x1a4e8`) in the
     /// preemption buffer.
     pub(crate) preempt_tail: u64,
+    /// Bytes of the preemption buffer (`0x4000` for <=4 clusters, `0x8000` for 8 clusters).
+    pub(crate) preempt_size: usize,
     /// Whether to emit G15 register `0x12091 = 0x1c` immediately before `0x101d9`.
     pub(crate) has_reg_12091: bool,
     /// Whether to emit HAL200 USC-base register `0x10071`.
@@ -109,6 +113,7 @@ pub(crate) const V25G83: Layout = Layout {
     cached: 0x8c0,
     work_ticks: None,
     preempt_tail: 0x1480,
+    preempt_size: PREEMPT_SIZE,
     has_reg_12091: false,
     has_usc_base_reg: true,
     context_store_offsets: [0, 0xf400, 0x1e800, 0x1f000],
@@ -126,6 +131,7 @@ pub(crate) const V26B123: Layout = Layout {
     cached: 0x8e0,
     work_ticks: Some((0x7ec, 0x7f4)),
     preempt_tail: 0x1480,
+    preempt_size: PREEMPT_SIZE,
     has_reg_12091: false,
     has_usc_base_reg: true,
     context_store_offsets: [0, 0xf400, 0x1e800, 0x1f000],
@@ -143,6 +149,7 @@ pub(crate) const V26B123_G15S: Layout = Layout {
     cached: 0x8e0,
     work_ticks: Some((0x7ec, 0x7f4)),
     preempt_tail: 0x1b80,
+    preempt_size: PREEMPT_SIZE,
     has_reg_12091: true,
     has_usc_base_reg: false,
     context_store_offsets: [0, 0x1e400, 0x3c800, 0x3d800],
@@ -170,6 +177,18 @@ pub(crate) const V26B123_G15C: Layout = Layout {
     ..V26B123_G15S
 };
 
+/// G15D (eight clusters, two dies): G15C scaled to eight clusters.
+/// - Preemption tail sits at `0xd80 + 8 * 0x700 = 0x4580` in a 32 KiB preemption buffer.
+/// - Context store holds two banks of `8 * 10 * 0x1800 + 0x400 = 0x78400` plus two `0x4000`
+///   (`8 * 0x800`) tails inside 1 MiB.
+pub(crate) const V26B123_G15D: Layout = Layout {
+    preempt_tail: 0xd80 + 8 * 0x700,
+    preempt_size: MAX_PREEMPT_SIZE,
+    context_store_offsets: [0, 0x78400, 0xf0800, 0xf4800],
+    context_store_size: MAX_CONTEXT_STORE_SIZE,
+    ..V26B123_G15C
+};
+
 const fn valid(l: &Layout) -> bool {
     l.completion == GENERATION + l.generation_bytes
         && l.auxiliary == l.completion + 0x10
@@ -177,7 +196,8 @@ const fn valid(l: &Layout) -> bool {
         && l.target + 4 <= l.cached
         && l.cached <= SEQ_EMBEDDED
         && SEQ_EMBEDDED + SEQ_SIZE <= NOTIFIER
-        && l.preempt_tail + 0x20 <= PREEMPT_SIZE as u64
+        && l.preempt_tail + 0x20 <= l.preempt_size as u64
+        && l.preempt_size <= MAX_PREEMPT_SIZE
         && l.context_store_size <= MAX_CONTEXT_STORE_SIZE
         && l.context_store_offsets[3] + 0x1000 <= l.context_store_size as u64
 }
@@ -186,6 +206,7 @@ const _: () = assert!(
         && valid(&V26B123)
         && valid(&V26B123_G15S)
         && valid(&V26B123_G15C)
+        && valid(&V26B123_G15D)
         && REGS + (SEL.len() + 5) * 12 <= HEAD_ACTIVE_SIZE
         && HEAD_ACTIVE_SIZE <= BODY_ACTIVE_START
         && BODY_ACTIVE_START <= GENERATION

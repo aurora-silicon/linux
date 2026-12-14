@@ -54,7 +54,8 @@ pub(crate) struct Config {
     pub(crate) uat_ias: u32,
     /// Output (physical) address bits of the UAT.
     pub(crate) uat_oas: u32,
-    /// Clusters and cores per cluster.
+    /// Dies, clusters, and cores per cluster.
+    pub(crate) num_dies: u32,
     pub(crate) num_clusters: u32,
     pub(crate) num_cores_per_cluster: u32,
     /// Qualified identification register values.
@@ -161,6 +162,7 @@ const _: () = {
         &t8132::CONFIG,
         &t6030::CONFIG,
         &t6031::CONFIG,
+        &t6032::CONFIG,
         &t6034::CONFIG,
         &t8122::CONFIG,
     ];
@@ -184,6 +186,7 @@ pub(crate) mod t8132 {
         gpu_revision: 0x10,
         uat_ias: 42,
         uat_oas: 42,
+        num_dies: 1,
         num_clusters: 1,
         num_cores_per_cluster: 10,
         hw_ids: &[HwId {
@@ -455,6 +458,7 @@ pub(crate) mod t6030 {
         gpu_revision: 0x11,
         uat_ias: 42,
         uat_oas: 42,
+        num_dies: 1,
         num_clusters: 2,
         num_cores_per_cluster: 10,
         hw_ids: &[HwId {
@@ -631,6 +635,7 @@ pub(crate) mod t6031 {
         gpu_revision: 0x12,
         uat_ias: 42,
         uat_oas: 42,
+        num_dies: 1,
         num_clusters: 4,
         num_cores_per_cluster: 10,
         // As the G15 backend reads a J516c.
@@ -773,6 +778,99 @@ pub(crate) mod t6034 {
     };
 }
 
+/// T6032 (G15D, M3 Ultra, two dies, 8 clusters / 80 physical core slots) on macOS 27.2
+/// (`26B123` `armfw_g15d.im4p`, builds a000 and b000).
+///
+/// Computed from the 26B123 IPSW and J575D ADT (no hardware in the lab): dual-die register
+/// windows on slots 1, 3, 13, and 18 (+0x20_0000_0000 die stride), 8 cluster voltage lanes,
+/// 2-die CS/AFR tables, 80-bit core masks across three words, 32 KiB compute preemption
+/// buffer (`preempt_tail = 0x4580`), and 1 MiB compute context store.
+pub(crate) mod t6032 {
+    use super::super::fw::initdata;
+    use super::{t6031, Config, FirmwareBuild, FwLayout, HwId, UPPER};
+
+    const fn shift_boot_filled<const N: usize>(base: &[(u32, u32)], delta: u32) -> [(u32, u32); N] {
+        let mut out = [(0u32, 0u32); N];
+        let mut i = 0;
+        while i < N {
+            let (off, len) = base[i];
+            out[i] = (if off >= 0x1000 { off + delta } else { off }, len);
+            i += 1;
+        }
+        out
+    }
+
+    pub(crate) const BOOT_FILLED_A000: [(u32, u32); 45] =
+        shift_boot_filled(t6031::BOOT_FILLED_B000, 0x410d);
+    pub(crate) const BOOT_FILLED_B000: [(u32, u32); 45] =
+        shift_boot_filled(t6031::BOOT_FILLED_B000, 0x40f0);
+
+    pub(crate) const CONFIG: Config = Config {
+        chip_id: 0x6032,
+        gpu_variant: crate::hw::GpuVariant::D,
+        num_dies: 2,
+        num_clusters: 8,
+        num_cores_per_cluster: 10,
+        // Family 7, variant 4 (G15C/G15D), B0 (0x10) or C0 (0x20); 2 dies, 4 clusters/die,
+        // 10 cores/cluster.
+        hw_ids: &[
+            HwId {
+                version: 0x07041000,
+                counts: 0x0002040a,
+                version_mask: 0xffffff00,
+                counts_mask: 0x000fffff,
+            },
+            HwId {
+                version: 0x07042000,
+                counts: 0x0002040a,
+                version_mask: 0xffffff00,
+                counts_mask: 0x000fffff,
+            },
+        ],
+        adt_compatible: b"gpu,t6032",
+        perf_tables: 8,
+        display_compatible: b"apple,t6032-display-subsystem\0",
+        layouts: &[&LAYOUT],
+        firmware: &[
+            FirmwareBuild {
+                name: "Apple GFX 26B123 G15D (build b000, iBoot-filled ranges zeroed)",
+                text_size: LAYOUT.text_size,
+                data_size: LAYOUT.data_size,
+                entropy: &[[0x603fa, 0x604dd]],
+                boot_filled: &BOOT_FILLED_B000,
+                text_sha256: [
+                    0x4b, 0x7f, 0x0c, 0x08, 0x4d, 0xda, 0x5c, 0xc3, 0x24, 0x39, 0x8c, 0x26, 0x13,
+                    0x57, 0x54, 0x0c, 0xcc, 0x1c, 0xb2, 0x95, 0x0f, 0xfb, 0x97, 0x6a, 0x3c, 0xc0,
+                    0xa3, 0xef, 0x06, 0xf1, 0xe2, 0xd3,
+                ],
+            },
+            FirmwareBuild {
+                name: "Apple GFX 26B123 G15D (build a000, iBoot-filled ranges zeroed)",
+                text_size: LAYOUT.text_size,
+                data_size: LAYOUT.data_size,
+                entropy: &[[0x60417, 0x604fa]],
+                boot_filled: &BOOT_FILLED_A000,
+                text_sha256: [
+                    0x9f, 0xe5, 0x83, 0xb8, 0x3a, 0xe6, 0x51, 0xb1, 0xcd, 0x55, 0x1b, 0x8c, 0x89,
+                    0x8d, 0x8b, 0xae, 0xce, 0x7d, 0x6f, 0x57, 0xbb, 0x15, 0xb8, 0xe0, 0x32, 0x85,
+                    0xaa, 0xe1, 0x4a, 0x8a, 0x1a, 0xe1,
+                ],
+            },
+        ],
+        ..t6031::CONFIG
+    };
+
+    pub(crate) const LAYOUT: FwLayout = FwLayout {
+        name: "26B123 G15D",
+        segment_vas: &[UPPER, UPPER + 0x64000, UPPER + 0x18c000],
+        text_size: 0x64000,
+        data_size: 0x130000,
+        abi: super::FwAbi::V26B123G15D,
+        initdata: &initdata::G15D_26B123,
+        ..t6031::LAYOUT
+    };
+}
+
 /// The handoff marker aura publishes for the T8132, T6030 and T6031 GPUs.
 pub(crate) const G16_HANDOFF_PROPERTY: &core::ffi::CStr = c"apple,g16-handoff-version";
 
@@ -795,6 +893,7 @@ pub(crate) mod t8122 {
         gpu_revision: 0x20,
         uat_ias: 42,
         uat_oas: 42,
+        num_dies: 1,
         // One cluster of ten core slots; eight or ten are enabled.
         num_clusters: 1,
         num_cores_per_cluster: 10,
@@ -960,6 +1059,8 @@ pub(crate) enum FwAbi {
     V26B123G15S,
     /// [`Self::V26B123G15S`] with the compute and fragment values of four clusters.
     V26B123G15C,
+    /// [`Self::V26B123G15C`] scaled to eight clusters (two dies) for G15D.
+    V26B123G15D,
 }
 
 impl FwAbi {
@@ -969,7 +1070,10 @@ impl FwAbi {
     /// M3 (T8122, J615); the T6030 runs the same firmware interface. HAL200 firmware implies the
     /// launch and does not report it.
     pub(crate) const fn compute_ti_spill_launch(self) -> bool {
-        matches!(self, Self::V26B123G15S | Self::V26B123G15C)
+        matches!(
+            self,
+            Self::V26B123G15S | Self::V26B123G15C | Self::V26B123G15D
+        )
     }
 
     /// Offset of the table installed in root[1] after startup, and the
@@ -977,7 +1081,7 @@ impl FwAbi {
     pub(crate) const fn live_root_table(self) -> (u64, u64) {
         match self {
             Self::V25G83 | Self::V26B123 => (4 * PAGE, 0x00200000000004cb),
-            Self::V26B123G15S | Self::V26B123G15C => (3 * PAGE, 0x403),
+            Self::V26B123G15S | Self::V26B123G15C | Self::V26B123G15D => (3 * PAGE, 0x403),
         }
     }
 }
@@ -1341,8 +1445,8 @@ pub(crate) mod client {
     // clear of [`DYNAMIC`] and [`SCS_POOLS`] and leaving 7.25 MiB guard above each unit's
     // 32.75 MiB footprint (`0x20c0000`). Every alias is inside Mesa's reserved hole.
     pub(crate) const EXT_COMPUTE_POOL_STRIDE: u64 = 0x02100000;
-    pub(crate) const EXT_COMPUTE_REC_BASE: u64 = 0x70b4000000;
-    pub(crate) const EXT_COMPUTE_REC_STRIDE: u64 = 0x00100000;
+    pub(crate) const EXT_COMPUTE_REC_BASE: u64 = 0x70b3000000;
+    pub(crate) const EXT_COMPUTE_REC_STRIDE: u64 = 0x00120000;
     pub(crate) const fn compute_base(k: u64) -> u64 {
         if k < 2 {
             0x7001000000 + k * 0x04000000
@@ -1377,7 +1481,7 @@ pub(crate) mod client {
         if k < 2 {
             compute_base(k) + 0x2080000
         } else {
-            EXT_COMPUTE_REC_BASE + (k - 2) * EXT_COMPUTE_REC_STRIDE + 0x40000
+            EXT_COMPUTE_REC_BASE + (k - 2) * EXT_COMPUTE_REC_STRIDE + 0x20000
         }
     }
     // A shared compute UMA pool of more than the base seeds, its freelist and its pool table,
@@ -1677,7 +1781,7 @@ pub(crate) mod sizes {
     pub(crate) const FLIGHTS: usize = 64;
     /// The largest context store of a compute unit (four clusters), which every unit's interval
     /// has room for.
-    pub(crate) const CONTEXT_STORE_MAX: u64 = 0x80000;
+    pub(crate) const CONTEXT_STORE_MAX: u64 = 0x100000;
     /// Retained compute units per VM at most. Non-SCS compute VMs share one UMA descriptor,
     /// pool, and hardware UMA slot (`1..=32`) across all units, so unit count is bounded by
     /// the 26B123 compute work ring (`(COMPUTE_UNITS - 1) * MAX_COMPUTE_RING_ENTRIES < 256`,

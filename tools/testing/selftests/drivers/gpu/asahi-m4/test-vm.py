@@ -142,10 +142,14 @@ fn live_root_tests() {
         hw::FwAbi::V26B123,
         hw::FwAbi::V26B123G15S,
         hw::FwAbi::V26B123G15C,
+        hw::FwAbi::V26B123G15D,
     ] {
         let mut w = Window::blank();
         w.abi = abi;
-        let compact = matches!(abi, hw::FwAbi::V26B123G15S | hw::FwAbi::V26B123G15C);
+        let compact = matches!(
+            abi,
+            hw::FwAbi::V26B123G15S | hw::FwAbi::V26B123G15C | hw::FwAbi::V26B123G15D
+        );
         let g15_table = (w.root.pa + 3 * hw::PAGE) | 0x403;
         let g16_table = (w.root.pa + 4 * hw::PAGE) | 0x00200000000004cb;
         let (table, other) = if compact { (g15_table, g16_table) } else { (g16_table, g15_table) };

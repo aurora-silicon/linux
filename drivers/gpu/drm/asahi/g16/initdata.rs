@@ -231,18 +231,32 @@ pub(crate) fn build(
     // The firmware's CS and AFR rows take the ADT's states as they are.
     let aux = adt.fabric.map(|fabric| {
         fabric.aux.map(|states| wire::AuxTable {
+            dies: states.dies,
             count: states.count,
             frequency: states.frequency_mhz,
             voltage: states.mv,
             sram_floor: states.sram_floor_mv,
+            voltage_die1: states.mv_die1,
+            sram_floor_die1: states.sram_floor_die1_mv,
         })
     });
     if let Some(aux) = &aux {
         for (name, table) in ["CS", "AFR"].into_iter().zip(aux) {
+            if table.dies != layout.aux_dies {
+                dev_err!(
+                    dev,
+                    "G16: {} clock domain has {} die(s) in ADT, layout expects {}\n",
+                    name,
+                    table.dies,
+                    layout.aux_dies
+                );
+                return Err(ENOTSUPP);
+            }
             dev_info!(
                 dev,
-                "G16: {} clock domain: {} states, top {} MHz at {} mV, SRAM floor {} mV\n",
+                "G16: {} clock domain: {} die(s), {} states, top {} MHz at {} mV, SRAM floor {} mV\n",
                 name,
+                table.dies,
                 table.count,
                 table.frequency[table.count - 1],
                 table.voltage[table.count - 1],
@@ -251,16 +265,15 @@ pub(crate) fn build(
         }
     }
     let memory_controllers = adt.fabric.map_or(0, |fabric| fabric.memory_controllers);
-    for entry in layout.loaders {
-        // The banked window is one per memory controller, so a machine with fewer has no
-        // registers behind some of it.
-        if adt.fabric.is_some() && entry.banks() > 1 && entry.banks() != memory_controllers as usize
-        {
+    if adt.fabric.is_some() {
+        // Slot 3 holds one window per memory controller; dual-die layouts also bank slots 1 and 18.
+        let mcc = &layout.loaders[3];
+        if mcc.banks() != memory_controllers as usize {
             dev_err!(
                 dev,
                 "G16: {} memory controllers in the ADT, {} in the register map\n",
                 memory_controllers,
-                entry.banks()
+                mcc.banks()
             );
             return Err(ENOTSUPP);
         }
