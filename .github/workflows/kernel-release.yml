@@ -178,7 +178,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             bc bison flex libelf-dev libssl-dev libdw-dev zlib1g-dev cmake \
             ccache cpio kmod rsync zstd xz-utils python3 \
-            fakeroot libarchive-tools
+            fakeroot libarchive-tools bsdextrautils
 
       - name: Install makepkg (for make pacman-pkg)
         continue-on-error: true
