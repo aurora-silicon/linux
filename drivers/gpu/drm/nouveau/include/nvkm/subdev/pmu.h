@@ -44,6 +44,10 @@ bool nvkm_pmu_ls_ready(struct nvkm_pmu *pmu);
 int nvkm_pmu_rpc(struct nvkm_pmu *pmu, u8 unit_id, void *rpc, u16 rpc_size);
 int nvkm_pmu_write_cbc_base(struct nvkm_pmu *pmu, u32 cbc_base);
 int nvkm_pmu_power_mw(struct nvkm_pmu *pmu, u32 *mw);
+bool nvkm_pmu_nafll_ready(struct nvkm_pmu *pmu);
+u32 nvkm_pmu_nafll_snap_khz(struct nvkm_pmu *pmu, u32 target_khz);
+u32 nvkm_pmu_nafll_step_khz(struct nvkm_pmu *pmu);
+int nvkm_pmu_nafll_set_khz(struct nvkm_pmu *pmu, u32 gpc2_khz);
 
 int gt215_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);
 int gf100_pmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_pmu **);

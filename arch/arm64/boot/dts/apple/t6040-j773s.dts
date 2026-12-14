@@ -160,11 +160,35 @@
 	status = "okay";
 };
 
+/*
+ * The SMC of this board places its shared buffers lower than the SRAM window
+ * of t604x.dtsi: it asks for 0x5_0de5c000 to 0x5_0de64fff, below that
+ * window's start at 0x5_0de70000, so macsmc refuses them ("RTKit buffer
+ * request outside SRAM region") and does not start. Start the window at
+ * 0x5_0de00000 and keep its end.
+ */
 &smc {
+	reg = <0x5 0x0c600000 0x0 0x4000>,
+	      <0x5 0x0de00000 0x0 0x170000>;
 	status = "okay";
 };
 
 &smc_mbox {
+	status = "okay";
+};
+
+/*
+ * The SEP, as on the J575c: iBoot hands it over booted (ADT sep
+ * sepfw-booted, iop-sep,ascwrap-v6) at the t604x.dtsi addresses and
+ * interrupts, behind dart-sep with the same vm-base and vm-size. The sep
+ * alias lets the loader reserve the SEP firmware; apple_sep enables the SEP
+ * and its DART. The ADT has no Touch ID sensor (no spi2/mesa).
+ */
+&sep {
+	apple,no-biometric-sensor;
+};
+
+&sep_mbox {
 	status = "okay";
 };
 
@@ -433,6 +457,8 @@
  * speaker card.
  */
 &i2c1 {
+	status = "okay";
+
 	speaker: codec@38 {
 		compatible = "ti,sn012776", "ti,tas2764";
 		reg = <0x38>;
@@ -941,11 +967,6 @@
 	power-domain-names = "sys", "cpu", "mpm", "td", "base", "perf";
 	status = "okay";
 };
-
-/*
- * The SEP stays off: its driver only runs on boards whose Touch ID wiring was
- * read.
- */
 
 &t6040_sleep {
 	apple,gp-pcie = <&pcie0>;

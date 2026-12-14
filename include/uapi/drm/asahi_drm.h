@@ -729,6 +729,14 @@ enum drm_asahi_feature {
  */
 #define DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE ((1ULL) << 56)
 
+/*
+ * DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES: Native traversal with per-dispatch
+ * COMPUTE_RESOURCES and per-stage RENDER_RESOURCES_V2 SCS entries. Use the
+ * compute command's intersection fields, leave the legacy render ray-query
+ * and queue reservation fields zero. Independent of BOUNDED_AS_BUILD.
+ */
+#define DRM_ASAHI_FEATURE_RAY_QUERY_RESOURCES ((1ULL) << 57)
+
 #define DRM_ASAHI_PARAM_GROUP_VM_STATUS 1
 #define DRM_ASAHI_PARAM_GROUP_QUEUE_LIMITS 2
 

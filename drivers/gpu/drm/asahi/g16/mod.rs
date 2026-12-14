@@ -24,8 +24,8 @@
 //! - [`Gpu`] implements [`crate::gpu::Gpu`]: GET_PARAMS identity, VM creation (`new_vm`),
 //!   queues (`new_queue`, see [`queue`]) and timestamp buffers.
 //! - User VMs are shared-layer [`mmu::Vm`]s on a [`mmu::Uat::new_adopted`] UAT with tracked
-//!   status ([`mmu::Vm::with_tracked_status`]); `file.rs` handles VM_BIND, GEM, syncobjs,
-//!   VM_STATUS(_MIRROR) and MADVISE.
+//!   status and idle-VM residency reclaim ([`mmu::Vm::with_status`]); `file.rs` handles VM_BIND,
+//!   GEM, syncobjs, VM_STATUS(_MIRROR), GEM_RESIDENCY and MADVISE.
 //!
 //! # Locking
 //!
@@ -986,6 +986,7 @@ impl Firmware {
                 compute_cmds,
                 render_uma_pool,
                 pb_record_pool,
+                cfg.wide_render_scs(),
             );
             let graph = graph::Graphs::finish(dev, graph_session, &private_factory)?;
             let slot = KBox::<Firmware>::new_uninit(GFP_KERNEL)?;
@@ -1051,6 +1052,19 @@ impl Firmware {
         }
         Ok((firmware, private_factory, client_aliases))
     }
+}
+
+// VM_CREATE also supplies the range used by the file's kernel allocators.
+// User bind exclusions alone cannot keep those allocations out of the wide map.
+fn check_scs_kernel_range(wide: bool, range: &Range<u64>) -> Result {
+    if wide
+        && vm::reserved_ranges()
+            .iter()
+            .any(|r| range.start < r.end && r.start < range.end)
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
 }
 
 impl gpu::Gpu for Gpu {
@@ -1138,16 +1152,13 @@ impl gpu::Gpu for Gpu {
         true
     }
 
-    fn prepare_new_objects(&self) -> bool {
-        true
-    }
-
     // VM_BIND operations per call at most.
     fn bind_batch_limit(&self) -> Option<u32> {
         Some(params::MAX_BINDS)
     }
 
     fn new_vm(&self, kernel_range: Range<u64>) -> Result<mmu::Vm> {
+        check_scs_kernel_range(self.cfg.wide_render_scs(), &kernel_range)?;
         vm::new_vm(self, kernel_range, 0, None)
     }
     fn new_vm_for_file(
@@ -1156,6 +1167,7 @@ impl gpu::Gpu for Gpu {
         file_id: u64,
         memory: &Arc<crate::memacct::Client>,
     ) -> Result<mmu::Vm> {
+        check_scs_kernel_range(self.cfg.wide_render_scs(), &kernel_range)?;
         vm::new_vm(self, kernel_range, file_id, Some(memory.clone()))
     }
     fn vm_closed(&self, vm: &mmu::Vm) {
