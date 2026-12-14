@@ -263,6 +263,88 @@ int centauri_t6050_request_irqs(struct centauri_t6050_irqs *irqs, struct pci_dev
 	return 0;
 }
 
+int centauri_t6050_alpha_set_irq_wake(struct centauri_t6050 *c, bool enable)
+{
+	struct centauri_t6050_irqs *irqs = &c->alpha_irqs;
+	unsigned int i;
+	int ret;
+
+	if (!enable) {
+		if (!READ_ONCE(c->wowlan_irq_wake))
+			return 0;
+		WRITE_ONCE(c->wowlan_irq_wake, false);
+		for (i = 0; i < irqs->count; i++)
+			disable_irq_wake(pci_irq_vector(irqs->pdev, i));
+		return 0;
+	}
+	if (!irqs->pdev || !irqs->count)
+		return -ENODEV;
+	for (i = 0; i < irqs->count; i++) {
+		ret = enable_irq_wake(pci_irq_vector(irqs->pdev, i));
+		if (ret) {
+			while (i--)
+				disable_irq_wake(pci_irq_vector(irqs->pdev, i));
+			return ret;
+		}
+	}
+	WRITE_ONCE(c->wowlan_irq_wake, true);
+	return 0;
+}
+
+/*
+ * s2idle with WoWLAN armed (cfg80211 arms it only while associated): Alpha goes to
+ * host-power sleep with its rings up and its MSIs armed as wake interrupts, so the
+ * firmware's wake events end the sleep. If that cannot be set up the sleep goes on
+ * as an unarmed s2idle, as before.
+ */
+static void centauri_t6050_s2idle_wowlan_arm(struct centauri_t6050 *c)
+{
+	struct device *dev = &c->pdev->dev;
+	int ret, wake_ret;
+
+	c->s2idle_wowlan = false;
+	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE || !c->ipc || !c->wifi ||
+	    !c->alpha_irqs.count || !centauri_t6050_wifi_s2idle_wowlan_armed(c))
+		return;
+	ret = centauri_t6050_wifi_s2idle_suspend(c);
+	if (ret) {
+		dev_warn(dev, "WoWLAN s2idle: Alpha host sleep failed (%d); no Wi-Fi wake\n", ret);
+		return;
+	}
+	ret = centauri_t6050_alpha_set_irq_wake(c, true);
+	if (!ret) {
+		c->s2idle_wowlan = true;
+		dev_dbg(dev, "WoWLAN s2idle: Alpha MSIs armed for wake\n");
+		return;
+	}
+	dev_warn(dev, "WoWLAN s2idle: Alpha MSI wake not armed (%d); no Wi-Fi wake\n", ret);
+	wake_ret = centauri_t6050_wifi_resume(c);
+	if (wake_ret) {
+		dev_warn(dev, "Alpha host wake failed during WoWLAN unwind (%d)\n", wake_ret);
+		centauri_t6050_wifi_mark_failed(c);
+		apple_centauri_sleep_recovery_needed(c->pdev, wake_ret);
+	}
+}
+
+/* Returns true when this was a WoWLAN s2idle, whether or not Alpha woke cleanly. */
+static bool centauri_t6050_s2idle_wowlan_disarm(struct centauri_t6050 *c)
+{
+	int ret;
+
+	if (!c->s2idle_wowlan)
+		return false;
+	c->s2idle_wowlan = false;
+	centauri_t6050_alpha_set_irq_wake(c, false);
+	ret = centauri_t6050_wifi_resume(c);
+	if (ret) {
+		dev_err(&c->pdev->dev,
+			"WoWLAN s2idle: Alpha host wake failed (%d); scheduling recovery\n", ret);
+		centauri_t6050_wifi_mark_failed(c);
+		apple_centauri_sleep_recovery_needed(c->pdev, ret);
+	}
+	return true;
+}
+
 static irqreturn_t centauri_t6050_control_irq(int irq, void *data)
 {
 	return IRQ_HANDLED;
@@ -1434,7 +1516,11 @@ static int centauri_t6050_suspend(struct device *dev)
 	if (!apple_centauri_sleep_reboot(pdev)) {
 		switch (READ_ONCE(c->boot_phase)) {
 		case CEN_BOOT_READY:
-			return pci_save_state(pdev);
+			centauri_t6050_s2idle_wowlan_arm(c);
+			ret = pci_save_state(pdev);
+			if (ret)
+				centauri_t6050_s2idle_wowlan_disarm(c);
+			return ret;
 		case CEN_BOOT_FAILED:
 		case CEN_BOOT_STOPPED:
 			/*
@@ -1660,6 +1746,7 @@ static int centauri_t6050_resume(struct device *dev)
 		 * wake so completions whose interrupts fired while masked are
 		 * drained promptly.
 		 */
+		centauri_t6050_s2idle_wowlan_disarm(c);
 		if (READ_ONCE(c->boot_phase) == CEN_BOOT_READY && c->wifi)
 			centauri_t6050_wifi_s2idle_resume(c);
 		return 0;

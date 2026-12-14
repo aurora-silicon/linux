@@ -3108,6 +3108,11 @@ irqreturn_t centauri_t6050_alpha_irq(int irq, void *data)
 	struct centauri_t6050_wifi *wifi = smp_load_acquire(&c->wifi);
 	bool data_only;
 
+	/* Armed across a WoWLAN s2idle: any Alpha MSI ends the sleep. */
+	if (READ_ONCE(c->wowlan_irq_wake)) {
+		dev_dbg_ratelimited(&c->pdev->dev, "WoWLAN: Alpha MSI %d woke the host\n", irq);
+		pm_wakeup_hard_event(&c->pdev->dev);
+	}
 	/* Pairs with the release in register: data_irq[] is set before. */
 	if (!wifi || !smp_load_acquire(&wifi->irq_ready) ||
 	    READ_ONCE(wifi->stopping) || READ_ONCE(wifi->transport_paused))
@@ -3451,6 +3456,24 @@ bool centauri_t6050_wifi_wowlan_armed(struct centauri_t6050 *c)
 	return armed;
 }
 
+/*
+ * s2idle skips the firmware-sleep prepare, so pm_prepared stays clear: read what
+ * cfg80211's suspend set for this sleep (it runs before the PCI function's suspend).
+ */
+bool centauri_t6050_wifi_s2idle_wowlan_armed(struct centauri_t6050 *c)
+{
+	struct centauri_t6050_wifi *wifi = c->wifi;
+	bool armed;
+
+	if (!wifi)
+		return false;
+	mutex_lock(&wifi->lock);
+	armed = wifi->pm_wowlan_armed && wifi->connected && !wifi->command_failed &&
+		!READ_ONCE(wifi->stopping);
+	mutex_unlock(&wifi->lock);
+	return armed;
+}
+
 bool centauri_t6050_wifi_stalled(struct centauri_t6050 *c)
 {
 	struct centauri_t6050_wifi *wifi = c->wifi;
@@ -3749,8 +3772,14 @@ static void ps_restart(struct centauri_t6050_wifi *wifi)
 		schedule_delayed_work(&wifi->ps_work, 0);
 }
 
+/*
+ * With transport set, the firmware sleep: host-power sleep, then ACIPC transport sleep.
+ * Without it, an s2idle with WoWLAN armed: host-power sleep only, so Alpha keeps its
+ * rings and can still raise the MSIs that wake the host. The transport sleep would
+ * block those and stall the ACIPC wake if a firmware event fired while asleep.
+ */
 static int alpha_suspend(struct centauri_t6050 *c,
-			 struct centauri_t6050_wifi *wifi)
+			 struct centauri_t6050_wifi *wifi, bool transport)
 {
 	unsigned int i;
 	int ret;
@@ -3816,12 +3845,12 @@ static int alpha_suspend(struct centauri_t6050 *c,
 	if (READ_ONCE(wifi->rx_napi_on))
 		napi_synchronize(&wifi->rx_napi);
 	mutex_lock(&wifi->lock);
-	ret = alpha_transport_state(wifi, true);
+	ret = transport ? alpha_transport_state(wifi, true) : 0;
 	if (!ret) {
 		/* Both rings are quiesced. Jiffies do not count time asleep. */
 		wifi->ps_rx.last_unicast = 0;
 		wifi->ps_tx.last_unicast = 0;
-		wifi->transport_sleep_sent = true;
+		wifi->transport_sleep_sent = transport;
 		mutex_unlock(&wifi->lock);
 		rtnl_unlock();
 		return 0;
@@ -3853,7 +3882,20 @@ int centauri_t6050_wifi_suspend(struct centauri_t6050 *c)
 
 	if (!wifi)
 		return 0;
-	ret = alpha_suspend(c, wifi);
+	ret = alpha_suspend(c, wifi, true);
+	if (ret)
+		ps_restart(wifi);
+	return ret;
+}
+
+int centauri_t6050_wifi_s2idle_suspend(struct centauri_t6050 *c)
+{
+	struct centauri_t6050_wifi *wifi = c->wifi;
+	int ret;
+
+	if (!wifi)
+		return -ENODEV;
+	ret = alpha_suspend(c, wifi, false);
 	if (ret)
 		ps_restart(wifi);
 	return ret;
@@ -3939,8 +3981,13 @@ static int wifi_suspend(struct wiphy *wiphy, struct cfg80211_wowlan *wowlan)
 
 static int wifi_resume(struct wiphy *wiphy)
 {
+	struct centauri_t6050_wifi *wifi =
+		*(struct centauri_t6050_wifi **)wiphy_priv(wiphy);
+
 	/* Control owns recovery and fresh registration; old Wi-Fi state may be gone. */
-	(void)wiphy;
+	mutex_lock(&wifi->lock);
+	wifi->pm_wowlan_armed = false;
+	mutex_unlock(&wifi->lock);
 	return 0;
 }
 
