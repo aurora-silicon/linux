@@ -27,6 +27,7 @@
 #include <linux/jiffies.h>
 #include <linux/math64.h>
 #include <linux/mutex.h>
+#include <linux/rwsem.h>
 
 #include <engine/fifo.h>
 #include <subdev/bios.h>
@@ -1321,6 +1322,7 @@ gp100_ram_select_vbios_target(struct nvkm_subdev *subdev,
 
 struct gp100_ram_idle {
 	struct mutex mclk_lock; /* serializes runtime idle MCLK park/unpark */
+	struct rw_semaphore pause_lock; /* read: PMU VRAM access; write: FB_PAUSE */
 	struct gp100_ram_saved saved;
 	struct gp100_ram_vbios_cfg boot_cfg;
 	struct gp100_ram_vbios_cfg high_cfg;
@@ -1549,6 +1551,7 @@ gp100_ram_boot_mclk(struct nvkm_ram *ram)
 			gr = kzalloc_obj(*gr);
 			if (gr) {
 				mutex_init(&gr->mclk_lock);
+				init_rwsem(&gr->pause_lock);
 				ram->gp100_idle = gr;
 			}
 		}
@@ -1739,6 +1742,7 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park)
 			return -EBUSY;
 		}
 
+		down_write(&gr->pause_lock);
 		gp100_ram_fb_flush(device);
 		pfifo_sav = nvkm_rd32(device, GP100_PFIFO_FB_IFACE);
 		nvkm_wr32(device, GP100_PFIFO_FB_IFACE, pfifo_sav & ~1U);
@@ -1749,6 +1753,7 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park)
 			nvkm_wr32(device, GP100_PPWR_OUTPUT_CLR,
 				  GP100_PPWR_FB_PAUSE);
 			nvkm_wr32(device, GP100_PFIFO_FB_IFACE, pfifo_sav);
+			up_write(&gr->pause_lock);
 			WRITE_ONCE(gr->transitioning, false);
 			return -EBUSY;
 		}
@@ -1774,6 +1779,7 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park)
 					      GP100_PPWR_FB_PAUSE, 0, 10000);
 		nvkm_wr32(device, 0x9a0200, final_200);
 		nvkm_wr32(device, GP100_PFIFO_FB_IFACE, pfifo_sav);
+		up_write(&gr->pause_lock);
 
 		if (!pll_ok || !train_ok || !resumed) {
 			nvkm_warn(subdev,
@@ -1806,6 +1812,7 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park)
 			(void)nvkm_rd32(device, GP100_TRIM_MCLK_ALT);
 		}
 
+		down_write(&gr->pause_lock);
 		gp100_ram_fb_flush(device);
 		pfifo_sav = nvkm_rd32(device, GP100_PFIFO_FB_IFACE);
 		nvkm_wr32(device, GP100_PFIFO_FB_IFACE, pfifo_sav & ~1U);
@@ -1822,6 +1829,7 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park)
 				nvkm_wr32(device, GP100_DRAMPLL_REG,
 					  gr->saved.drampll_reg);
 			}
+			up_write(&gr->pause_lock);
 			WRITE_ONCE(gr->transitioning, false);
 			return -EBUSY;
 		}
@@ -1882,6 +1890,7 @@ gp100_ram_set_idle_park_locked(struct nvkm_ram *ram, bool park)
 					      GP100_PPWR_FB_PAUSE, 0, 10000);
 		nvkm_wr32(device, 0x9a0200, final_200);
 		nvkm_wr32(device, GP100_PFIFO_FB_IFACE, pfifo_sav);
+		up_write(&gr->pause_lock);
 
 		if (!resumed) {
 			nvkm_error(subdev, "ram: FB_PAUSE release ACK timeout on unpark\n");
@@ -2000,6 +2009,20 @@ gp100_ram_fb_active_put(struct nvkm_ram *ram)
 	WARN_ON_ONCE(atomic_dec_return(&gr->fb_active_count) < 0);
 }
 
+void
+gp100_ram_fb_pause_lock(struct nvkm_ram *ram)
+{
+	if (ram && ram->gp100_idle)
+		down_read(&ram->gp100_idle->pause_lock);
+}
+
+void
+gp100_ram_fb_pause_unlock(struct nvkm_ram *ram)
+{
+	if (ram && ram->gp100_idle)
+		up_read(&ram->gp100_idle->pause_lock);
+}
+
 int
 gp100_ram_init(struct nvkm_ram *ram)
 {
@@ -2093,6 +2116,8 @@ gp100_ram = {
 	.init = gp100_ram_init,
 	.fb_active_get = gp100_ram_fb_active_get,
 	.fb_active_put = gp100_ram_fb_active_put,
+	.fb_pause_lock = gp100_ram_fb_pause_lock,
+	.fb_pause_unlock = gp100_ram_fb_pause_unlock,
 };
 
 int

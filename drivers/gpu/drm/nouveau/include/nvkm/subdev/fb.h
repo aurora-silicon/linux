@@ -190,6 +190,8 @@ struct nvkm_ram_func {
 
 	void (*fb_active_get)(struct nvkm_ram *ram);
 	void (*fb_active_put)(struct nvkm_ram *ram);
+	void (*fb_pause_lock)(struct nvkm_ram *ram);
+	void (*fb_pause_unlock)(struct nvkm_ram *ram);
 };
 
 static inline void
@@ -204,5 +206,19 @@ nvkm_ram_fb_active_put(struct nvkm_ram *ram)
 {
 	if (ram && ram->func && ram->func->fb_active_put)
 		ram->func->fb_active_put(ram);
+}
+
+static inline void
+nvkm_ram_fb_pause_lock(struct nvkm_ram *ram)
+{
+	if (ram && ram->func && ram->func->fb_pause_lock)
+		ram->func->fb_pause_lock(ram);
+}
+
+static inline void
+nvkm_ram_fb_pause_unlock(struct nvkm_ram *ram)
+{
+	if (ram && ram->func && ram->func->fb_pause_unlock)
+		ram->func->fb_pause_unlock(ram);
 }
 #endif

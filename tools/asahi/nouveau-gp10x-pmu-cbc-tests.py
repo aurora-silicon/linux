@@ -162,6 +162,10 @@ def build_source(mutation: str | None) -> str:
         new = 'nvkm_boolopt(device->cfgopt, "NvPmuLs", true)'
         assert old in pmu_load_fn, "mutation target missing"
         pmu_load_fn = pmu_load_fn.replace(old, new, 1)
+    elif mutation == "drop-pmu-fb-pause-lock":
+        old = "nvkm_ram_fb_pause_lock(ram);"
+        assert old in pmu_rpc_fn, "mutation target missing"
+        pmu_rpc_fn = pmu_rpc_fn.replace(old, "(void)ram;", 1).replace("nvkm_ram_fb_pause_unlock(ram);", "", 1)
     elif mutation is not None:
         raise ValueError(f"unknown mutation: {mutation}")
 
@@ -214,6 +218,10 @@ static inline void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked 
 #define NVBIOS_EXTDEV_INA209  0x0c
 #define NVBIOS_EXTDEV_INA219  0x4c
 #define NVBIOS_EXTDEV_INA3221 0x4e
+
+#define NV_PMU_APP_VERSION_GP10X_580 0x02525889U
+#define NV_PMU_UNIT_CLK 0x0d
+#define NV_PMU_UNIT_VOLT 0x0e
 
 static inline u64 div_u64(u64 dividend, u32 divisor)
 {
@@ -305,8 +313,15 @@ struct nvkm_pmu {
 };
 struct nvkm_pmu_fwif { const void *acr; };
 
+struct gp102_nafll { int unused; };
+static __attribute__((unused)) void gp102_nafll_fini(struct gp102_nafll *n)
+{
+	(void)n;
+}
+
 struct gp102_pmu {
 	struct nvkm_pmu base;
+	struct gp102_nafll nafll;
 	struct nvkm_memory *ss_mem;
 	struct mutex rpc_mutex;
 	u32 ss_msgq_off;
@@ -326,6 +341,20 @@ struct gp102_pmu {
 
 struct nvkm_ram { u64 size; };
 struct nvkm_fb { struct nvkm_ram *ram; };
+
+static int g_fb_pause_depth;
+static __attribute__((unused)) void nvkm_ram_fb_pause_lock(struct nvkm_ram *ram)
+{
+	(void)ram;
+	assert(g_fb_pause_depth == 0);
+	g_fb_pause_depth++;
+}
+static __attribute__((unused)) void nvkm_ram_fb_pause_unlock(struct nvkm_ram *ram)
+{
+	(void)ram;
+	assert(g_fb_pause_depth == 1);
+	g_fb_pause_depth--;
+}
 
 struct nvkm_ltc;
 struct nvkm_ltc_func {
@@ -464,11 +493,15 @@ static u32 nvkm_rd32(struct nvkm_device *d, u32 addr)
 	return 0;
 }
 
-static void nvkm_kmap(struct nvkm_memory *m) { assert(!g_no_mapping && !m->kmap_depth); m->kmap_depth++; }
+static void nvkm_kmap(struct nvkm_memory *m)
+{
+	assert(!g_no_mapping && !m->kmap_depth && g_fb_pause_depth == 1);
+	m->kmap_depth++;
+}
 static void nvkm_done(struct nvkm_memory *m) { assert(m->kmap_depth == 1); m->kmap_depth--; }
 static void nvkm_fo64(struct nvkm_memory *m, u32 off, u64 val, u32 cnt)
 {
-	assert(m->kmap_depth == 0); /* must not nest kmap */
+	assert(m->kmap_depth == 0 && g_fb_pause_depth == 1); /* must not nest kmap */
 	assert((u64)off + (u64)cnt * 8ULL <= m->size);
 	for (u32 i = 0; i < cnt; i++)
 		memcpy(m->buf + off + i * 8, &val, 8);
@@ -495,7 +528,11 @@ static void nvkm_memory_unref(struct nvkm_memory **pm)
 		*pm = NULL;
 	}
 }
-static void nvkm_bar_flush(struct nvkm_bar *b) { if (b) b->flushes++; }
+static void nvkm_bar_flush(struct nvkm_bar *b)
+{
+	assert(g_fb_pause_depth == 1);
+	if (b) b->flushes++;
+}
 
 static int nvkm_ram_get(struct nvkm_device *d, int type, u8 page, u8 align,
 			u64 size, bool contig, bool back, struct nvkm_memory **pm)

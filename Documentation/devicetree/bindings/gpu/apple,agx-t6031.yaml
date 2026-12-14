@@ -63,6 +63,9 @@ properties:
 
   operating-points-v2: true
 
+  "#cooling-cells":
+    const: 2
+
   apple,cs-opp:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: Operating points of the CS clock domain.
