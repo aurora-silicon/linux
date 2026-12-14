@@ -150,10 +150,23 @@ impl SksmTargetLayout {
         align_up(self.record, PAGE_SIZE as u64)
     }
 
-    /// Bytes of a record that a render clears before it is used.
+    /// Clear only this render's record, even if a larger stride was retained.
     #[inline]
-    pub(crate) fn record_span(&self) -> u64 {
-        align_up(self.record, 64)
+    pub(crate) fn clear_range(
+        &self,
+        is_m5: bool,
+        slot: usize,
+        stride: usize,
+        bytes: usize,
+    ) -> Option<core::ops::Range<usize>> {
+        let span = if is_m5 {
+            self.record_stride()
+        } else {
+            align_up(self.record, 64)
+        };
+        let start = slot.checked_mul(stride)?;
+        let end = start.checked_add(span as usize)?;
+        (span <= stride as u64 && end <= bytes).then_some(start..end)
     }
 }
 
@@ -386,8 +399,12 @@ pub(crate) fn plan_growth(
 /// Whether a render whose target stamp is `target` has finished, given the stamp firmware last
 /// wrote (`current`): stamps are compared modulo 2^32, as `is_drained` does.
 #[inline]
-pub(crate) const fn stamp_passed(current: u32, target: u32) -> bool {
-    current.wrapping_sub(target) < 0x8000_0000
+pub(crate) fn stamp_passed(current: u32, target: u32, is_m5: bool) -> bool {
+    if is_m5 {
+        crate::fence::m5_stamp_covers(current, u64::from(target >> 8))
+    } else {
+        current.wrapping_sub(target) < 0x8000_0000
+    }
 }
 
 /// How a grown object lies in its GPU VA: whole, on an `align` boundary, or as blocks of `blk`
@@ -732,9 +749,9 @@ impl SksmTargets {
 
     /// GPU VA and kernel address of the grown records object, if one is in use.
     #[inline]
-    pub(crate) fn records(&self) -> Option<(u64, *mut u8)> {
+    pub(crate) fn records(&self) -> Option<(u64, *mut u8, usize)> {
         let r = self.records.as_ref()?;
-        Some((r.gva, r.cpu()?))
+        Some((r.gva, r.cpu()?, r.bytes as usize))
     }
 
     /// GPU VA of the grown TPC object, if one is in use.
@@ -776,7 +793,7 @@ impl SksmTargets {
     /// Free the replaced objects whose last render has finished on both TA and fragment, given
     /// the stamps firmware last wrote for each. Process context only.
     pub(crate) fn sweep(&mut self, vm: &Vm, ta: u32, fs: u32) {
-        let done = |st: u32| stamp_passed(ta, st) && stamp_passed(fs, st);
+        let done = |st: u32| stamp_passed(ta, st, self.is_m5) && stamp_passed(fs, st, self.is_m5);
         let mut i = 0;
         while i < self.retired.len() {
             if done(self.retired[i].1) {
@@ -927,6 +944,7 @@ pub(crate) mod tvb {
         pub(crate) generation: u8,
         pub(crate) vm: Arc<Vm>,
         pub(crate) pb: Arc<FwObj>,
+        pub(crate) pb_layout: cmd::PbLayout,
         pub(crate) growth: Arc<Mutex<Growth>>,
     }
 
@@ -951,20 +969,16 @@ pub(crate) mod tvb {
     }
 
     impl Layout {
-        pub(crate) fn new(m5: bool) -> Self {
-            let (primary, bytes, stride) = SksmRenderLayout::new(m5, 0).tvb_geometry();
-            let (slots, control, table) = if m5 {
-                (cmd::M5_PB_CAPACITY, 0x300, 0x4000)
+        pub(crate) fn new(pb: cmd::PbLayout) -> Self {
+            let (primary, bytes, stride) = SksmRenderLayout::new(pb, 0).tvb_geometry();
+            let (control, table) = if pb.m5 {
+                (0x300, 0x4000)
             } else {
-                (
-                    cmd::G17P_PB_BLOCK_SLOTS,
-                    cmd::G17P_PB_CONTROL,
-                    cmd::G17P_PB_BLOCK_TABLE,
-                )
+                (cmd::G17P_PB_CONTROL, cmd::G17P_PB_BLOCK_TABLE)
             };
             Self {
-                m5,
-                slots,
+                m5: pb.m5,
+                slots: pb.slots,
                 control,
                 table,
                 primary,
@@ -1108,10 +1122,9 @@ pub(crate) mod tvb {
         pub(crate) fn prepare(
             &self,
             ddev: &AuroraDrmDevice<kernel::drm::Registered>,
-            m5: bool,
             current: impl FnOnce() -> bool,
         ) -> Result<Prepared<'_>> {
-            let layout = Layout::new(m5);
+            let layout = Layout::new(self.pb_layout);
             let (fw, used, limit) = ddev.registration_data_with(|reg| {
                 (
                     reg.fw.clone(),
@@ -1134,7 +1147,7 @@ pub(crate) mod tvb {
             };
             // All page allocation, ledger charging and UAT work is outside driver locks
             // and the kick gate. The VM and its VA reservation stay pinned across recycle.
-            let allocate = if m5 {
+            let allocate = if layout.m5 {
                 GrownObj::new_m5_blocks
             } else {
                 GrownObj::new_blocks

@@ -943,6 +943,47 @@ const LATE_KICKS: usize = 16;
 /// How long an event's noted completion keeps the stamps read again (`needs_rescan`): stock's
 /// `RENDER_EVENT_MASK_GRACE_NS`, ten 50 us rescans (g17/runtime/render/observe.rs:10-13).
 const EVENT_NOTED_GRACE_NS: u64 = 500_000;
+
+/// The low byte belongs to the wire format. Never round a partial stamp down.
+const fn stamp_covers(raw: u32, published: u64) -> bool {
+    let delta = raw.wrapping_sub((published as u32) << 8);
+    delta & 0xff == 0 && delta < 0x8000_0000
+}
+
+/// Observe the complete wire word before using any data the kick produced.
+#[inline]
+pub(crate) fn m5_stamp_covers(raw: u32, published: u64) -> bool {
+    if !stamp_covers(raw, published) {
+        return false;
+    }
+    core::sync::atomic::fence(Ordering::Acquire);
+    true
+}
+
+/// Keep the last retired prefix when the CDM stamp is stale or partial.
+#[inline]
+pub(crate) fn m5_compute_stamp(raw: u32, retired: u64) -> u64 {
+    if m5_stamp_covers(raw, retired.wrapping_add(1)) {
+        u64::from(raw >> 8)
+    } else {
+        retired & 0x00ff_ffff
+    }
+}
+
+/// Newest contiguous prefix covered by both M5 stages, in 24-bit stamp units.
+/// An event can precede either store. Keep the previous frontier until both
+/// words are valid and cover at least the first outstanding command.
+pub(crate) fn m5_render_stamp(ta: u32, fs: u32, retired: u64) -> u64 {
+    let next = retired.wrapping_add(1);
+    if !stamp_covers(ta, next) || !stamp_covers(fs, next) {
+        return retired & 0x00ff_ffff;
+    }
+    let common = if stamp_newer(ta, fs) { fs } else { ta };
+    // Order the pass timestamps and fence publication after both stamp loads.
+    core::sync::atomic::fence(Ordering::Acquire);
+    u64::from(common >> 8)
+}
+
 /// Raw completion stamp `a` is newer than `b` (stock `retirement::stamp_newer`,
 /// g17/queue/compute/retirement.rs:56-59).
 pub(crate) const fn stamp_newer(a: u32, b: u32) -> bool {
