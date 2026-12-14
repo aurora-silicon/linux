@@ -540,15 +540,24 @@ properties:
       Two cells specify symmetric <top bottom> radii; four cells specify
       per-corner <top-left top-right bottom-right bottom-left> radii clockwise
       from the upper-left corner.
-    minItems: 2
-    maxItems: 4
+    oneOf:
+      - items:
+          - description: Top corner radius (top-left and top-right)
+          - description: Bottom corner radius (bottom-left and bottom-right)
+      - items:
+          - description: Top-left corner radius
+          - description: Top-right corner radius
+          - description: Bottom-right corner radius
+          - description: Bottom-left corner radius
 
   apple,panel-safe-insets:
     $ref: /schemas/types.yaml#/definitions/uint32-array
     description:
       Optional unobstructed safe-area insets from the edges of the full
       panel, in native full-panel pixels. When omitted, defaults to
-      <apple,notch-height 0 0 0>.
+      <max(apple,notch-height, top_left, top_right)
+      max(bottom_left, bottom_right) 0 0> so the safe area stays clear of
+      both reserved notch rows and rounded display corners.
     items:
       - description: Top safe inset (must be at least apple,notch-height)
       - description: Bottom safe inset
