@@ -52,6 +52,7 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// The G17 GPU, whose coprocessors must be stopped when the driver is unbound.
     g17: Option<Arc<g17::Gpu>>,
     legacy: Option<Arc<dyn gpu::Gpu>>,
+    legacy_pm_notify: Option<crate::pmgr::SleepPmNotify>,
     legacy_pmgr: Option<crate::pmgr::GpuTracking>,
     asc: Option<regs::AscControl<'bound>>,
     #[cfg(CONFIG_DRM_ASAHI_G16)]
@@ -311,9 +312,6 @@ unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_i
         return kernel::error::from_result(|| backend.sleep_prepare(deep).map(|_| 0));
     }
     if !deep {
-        if let Some(gpu) = data.legacy.as_ref() {
-            return kernel::error::from_result(|| gpu.sleep_pause_s2idle().map(|_| 0));
-        }
         return 0;
     }
     if let Some(gpu) = data.g17.as_ref() {
@@ -474,12 +472,9 @@ unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
     }
     if let Some(gpu) = data.g17.as_ref() {
         gpu.sleep_complete();
-    } else if let Some(gpu) = data.legacy.as_ref() {
-        gpu.sleep_unpause_s2idle();
-        if legacy_sleep(data).is_none() {
-            if let Some(asc) = data.asc.as_ref() {
-                gpu.sleep_complete(&|| asc.start_cpu());
-            }
+    } else if legacy_sleep(data).is_none() {
+        if let (Some(gpu), Some(asc)) = (data.legacy.as_ref(), data.asc.as_ref()) {
+            gpu.sleep_complete(&|| asc.start_cpu());
         }
     }
 }
@@ -612,8 +607,11 @@ impl platform::Driver for AsahiPlatformDriver {
         if let Some(backend) = this.g14_v27_2.as_ref() {
             backend.stop();
         }
+        if let Some(pm_notify) = this.legacy_pm_notify.as_ref() {
+            pm_notify.stop();
+        }
         if let Some(gpu) = this.legacy.as_ref() {
-            gpu.sleep_unpause_s2idle();
+            gpu.sleep_unpause();
         }
         if let Some(tracking) = this.legacy_pmgr.as_ref() {
             tracking.stop();
@@ -725,6 +723,7 @@ impl platform::Driver for AsahiPlatformDriver {
         };
         gpu.init()?;
         let legacy_pmgr = crate::pmgr::GpuTracking::start();
+        let legacy_pm_notify = crate::pmgr::SleepPmNotify::register(gpu.clone())?;
 
         let stats = gpu.stats_snapshot();
         let debug_stats = gpu.raw_stats_snapshot();
@@ -758,6 +757,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _reg: reg,
             g17: None,
             legacy,
+            legacy_pm_notify: Some(legacy_pm_notify),
             legacy_pmgr: Some(legacy_pmgr),
             asc: Some(asc),
             m3: None,
@@ -806,6 +806,7 @@ impl AsahiPlatformDriver {
             _reg: reg,
             g17: None,
             legacy: None,
+            legacy_pm_notify: None,
             legacy_pmgr: None,
             asc: None,
             #[cfg(CONFIG_DRM_ASAHI_G16)]
@@ -854,6 +855,7 @@ impl AsahiPlatformDriver {
             _reg: reg,
             g17: None,
             legacy: None,
+            legacy_pm_notify: None,
             legacy_pmgr: None,
             asc: None,
             m3: None,
@@ -915,6 +917,7 @@ impl AsahiPlatformDriver {
             _reg: reg,
             g17: None,
             legacy: None,
+            legacy_pm_notify: None,
             legacy_pmgr: None,
             asc: None,
             m3: Some(backend),
@@ -1003,6 +1006,7 @@ impl AsahiPlatformDriver {
             _reg: reg,
             g17: Some(gpu),
             legacy: None,
+            legacy_pm_notify: None,
             legacy_pmgr: None,
             asc: None,
             m3: None,
@@ -1055,6 +1059,7 @@ impl AsahiPlatformDriver {
             _reg: reg,
             g17: None,
             legacy: None,
+            legacy_pm_notify: None,
             legacy_pmgr: None,
             asc: None,
             m3: None,
@@ -1107,6 +1112,7 @@ impl AsahiPlatformDriver {
             _reg: reg,
             g17: None,
             legacy: None,
+            legacy_pm_notify: None,
             legacy_pmgr: None,
             asc: None,
             m3: None,
@@ -1182,6 +1188,7 @@ impl AsahiPlatformDriver {
                 _reg: reg,
                 g17: None,
                 legacy: None,
+                legacy_pm_notify: None,
                 legacy_pmgr: None,
                 asc: None,
                 m3: None,
@@ -1222,8 +1229,11 @@ impl Drop for AsahiPlatformDriverData<'_> {
         if let Some(m3) = self.m3.as_ref() {
             m3.stop();
         }
+        if let Some(pm_notify) = self.legacy_pm_notify.as_ref() {
+            pm_notify.stop();
+        }
         if let Some(gpu) = self.legacy.as_ref() {
-            gpu.sleep_unpause_s2idle();
+            gpu.sleep_unpause();
         }
         if let Some(tracking) = self.legacy_pmgr.as_ref() {
             tracking.stop();

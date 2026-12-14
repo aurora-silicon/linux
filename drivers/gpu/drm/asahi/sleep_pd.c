@@ -23,6 +23,7 @@
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/pm_domain.h>
+#include <linux/slab.h>
 #include <linux/suspend.h>
 #include <linux/types.h>
 
@@ -146,4 +147,81 @@ int asahi_sleep_pd_resume_noirq(struct device *dev)
 	dev_pm_genpd_remove_notifier(dev);
 	hold->active = false;
 	return 0;
+}
+
+struct asahi_sleep_pm_notify {
+	struct notifier_block nb;
+	void *ctx;
+	int (*pause)(void *ctx);
+	void (*unpause)(void *ctx);
+};
+
+static int asahi_sleep_pm_notify_cb(struct notifier_block *nb,
+				    unsigned long action, void *data)
+{
+	struct asahi_sleep_pm_notify *n =
+		container_of(nb, struct asahi_sleep_pm_notify, nb);
+	int ret;
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		ret = n->pause(n->ctx);
+		return ret ? notifier_from_errno(ret) : NOTIFY_OK;
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+		n->unpause(n->ctx);
+		return NOTIFY_OK;
+	default:
+		return NOTIFY_DONE;
+	}
+}
+
+/*
+ * Pause/unpause legacy GPU scheduling around the entire suspend and
+ * hibernation lifecycle, strictly before dpm_prepare() (and therefore before
+ * apple_pmgr_misc_prepare() regardless of dpm_list order) and strictly after
+ * dpm_complete() (after both apple_pmgr_misc_complete() and GPU resume).
+ */
+int asahi_sleep_pm_notify_register(void *ctx,
+				   int (*pause)(void *ctx),
+				   void (*unpause)(void *ctx),
+				   void **out_handle)
+{
+	struct asahi_sleep_pm_notify *n;
+	int ret;
+
+	n = kzalloc_obj(*n);
+	if (!n)
+		return -ENOMEM;
+
+	n->ctx = ctx;
+	n->pause = pause;
+	n->unpause = unpause;
+	n->nb.notifier_call = asahi_sleep_pm_notify_cb;
+
+	ret = register_pm_notifier(&n->nb);
+	if (ret) {
+		kfree(n);
+		return ret;
+	}
+
+	*out_handle = n;
+	return 0;
+}
+
+void *asahi_sleep_pm_notify_unregister(void *handle)
+{
+	struct asahi_sleep_pm_notify *n = handle;
+	void *ctx;
+
+	if (!n)
+		return NULL;
+
+	unregister_pm_notifier(&n->nb);
+	ctx = n->ctx;
+	kfree(n);
+	return ctx;
 }
