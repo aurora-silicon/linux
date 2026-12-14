@@ -92,6 +92,7 @@ typedef int16_t s16;
 
 #define BIT(n) (1U << (n))
 #define DIV_ROUND_CLOSEST_ULL(x, d) (((x) + ((d) / 2ULL)) / (d))
+#define kfree free
 #define kmalloc_objs(type, n) calloc((n), sizeof(type))
 
 static inline u64 div_u64(u64 dividend, u32 divisor) {{ return dividend / divisor; }}
@@ -155,7 +156,9 @@ static int bit_entry(struct nvkm_bios *b, u8 id, struct bit_entry *bit) {{
 
 static enum nvbios_extdev_type g_extdev_type = NVBIOS_EXTDEV_INA3221;
 static int nvbios_extdev_parse(struct nvkm_bios *b, u8 id, struct nvbios_extdev_func *f) {{
-	(void)b; (void)id;
+	(void)b;
+	if (id == 0xff)
+		return -EINVAL;
 	f->type = g_extdev_type;
 	return 0;
 }}
@@ -262,6 +265,30 @@ static void put32(u8 *b, size_t o, u32 v) {{
 	b[o+2] = (v >> 16) & 0xff; b[o+3] = (v >> 24) & 0xff;
 }}
 
+static void test_pmu_coverage(void) {{
+	struct pwr_rail_t rails[3] = {{0}};
+	struct nvbios_iccsense table = {{ .nr_entry = 3, .rail = rails }};
+
+	rails[0].mode = 1;
+	rails[0].extdev_id = 4;
+	rails[0].resistor_count = 3;
+	rails[0].resistors[2].enabled = true;
+	rails[0].resistors[2].uohm = 5000;
+	rails[2] = rails[0];
+	assert(nvkm_iccsense_pmu_covers(&table, 4));
+	rails[2].extdev_id = 7;
+	assert(!nvkm_iccsense_pmu_covers(&table, 4));
+	assert(!nvkm_iccsense_pmu_covers(&table, 7));
+	rails[2].mode = 0;
+	assert(nvkm_iccsense_pmu_covers(&table, 4));
+	rails[2].mode = 1;
+	rails[2].resistors[2].enabled = false;
+	assert(nvkm_iccsense_pmu_covers(&table, 4));
+	rails[2].resistors[2].enabled = true;
+	rails[2].resistors[2].uohm = 0;
+	assert(nvkm_iccsense_pmu_covers(&table, 4));
+}}
+
 int main(void) {{
 	test_power_read();
 	/* 1. GTX 1080 VBIOS ICCSENSE v2.0 UFXP8.8 entry (5/5/2 mOhm, cfg 0x7407) */
@@ -356,6 +383,13 @@ int main(void) {{
 	dev.chipset = 0x162;
 	assert(!nvkm_iccsense_i2c_plm_locked(&dev, 2, &plm_out));
 
+	/* A missing external device must not publish a partial table. */
+	rom[0x49] = 0xff;
+	memset(&tbl, 0, sizeof(tbl));
+	assert(nvbios_iccsense_parse(&bios, &tbl) == -EINVAL);
+	assert(!tbl.rail && !tbl.nr_entry);
+
+	test_pmu_coverage();
 	return 0;
 }}
 """
