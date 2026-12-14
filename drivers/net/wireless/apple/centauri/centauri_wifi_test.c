@@ -729,7 +729,6 @@ static void centauri_cqm_rssi_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cqm_rssi_event(-70, U32_MAX, &last, -100), -1);
 }
 
-<<<<<<< HEAD
 /* WPA2 with TKIP only: group, one pairwise suite, PSK, capabilities. */
 static const u8 rsn_tkip[] = {
 	0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,
