@@ -215,13 +215,21 @@ static void asahi_g17_rt_sub_run(struct asahi_g17_rt_sub *sub, bool nonblocking)
 		return;
 	if (atomic_cmpxchg(&sub->draining, 0, 1) != 0) {
 		atomic_set_release(&sub->recheck, 1);
-		if (nonblocking)
+		/*
+		 * Full barrier pairs with the barrier after clearing
+		 * sub->draining below so either we observe draining == 0
+		 * and requeue, or the active drainer observes recheck == 1.
+		 */
+		smp_mb();
+		if (nonblocking || atomic_read(&sub->draining) == 0)
 			asahi_g17_rt_sub_queue_locked(sub);
 		asahi_g17_rt_sub_leave(sub);
 		return;
 	}
 	for (;;) {
 		atomic_set(&sub->recheck, 0);
+		/* Order clearing recheck before scanning pending work in fn(). */
+		smp_mb();
 		if (READ_ONCE(sub->stopping))
 			break;
 		needs_worker = sub->fn(sub->ctx, nonblocking);
@@ -231,7 +239,12 @@ static void asahi_g17_rt_sub_run(struct asahi_g17_rt_sub *sub, bool nonblocking)
 			break;
 	}
 	atomic_set_release(&sub->draining, 0);
-	if (needs_worker || atomic_read_acquire(&sub->recheck))
+	/*
+	 * Pair with the CAS-fail path above: release+acquire does not
+	 * forbid store-load reordering on arm64.
+	 */
+	smp_mb();
+	if (needs_worker || atomic_xchg(&sub->recheck, 0))
 		asahi_g17_rt_sub_queue_locked(sub);
 	asahi_g17_rt_sub_leave(sub);
 }

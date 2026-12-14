@@ -961,10 +961,15 @@ impl<B: Backend> RtInner<B> {
                 return;
             }
             let Some(idx) = found_idx else {
+                let reaped_any = !reaped.is_empty();
                 drop(q);
                 drop(reaped);
                 // SAFETY: `sub` is live while `wdog` executes (`active_runs > 0`).
                 unsafe { asahi_g17_rt_sub_cancel_wdog(sub) };
+                if reaped_any {
+                    // SAFETY: `sub` is live while `wdog` executes (`active_runs > 0`).
+                    unsafe { asahi_g17_rt_sub_queue(sub) };
+                }
                 return;
             };
             let job = q.active[idx].take().unwrap();
