@@ -279,7 +279,7 @@ static void test_palm_approach_and_mixed_touch(struct kunit *test)
 
 static void test_unconfigured_pad(struct kunit *test)
 {
-	const struct mtp_palm_config cfg = magicmouse_mtp_fallback;
+	const struct mtp_palm_config cfg = magicmouse_mtp_fallback(0);
 	enum mtp_path_mode paths = MTP_PATH_UNDECIDED;
 	DECLARE_BITMAP(palms, U8_MAX + 1);
 	DECLARE_BITMAP(classed, U8_MAX + 1);
@@ -331,31 +331,69 @@ static void test_contact_class_capabilities(struct kunit *test)
 		.classes = MTP_HAND_RANGE,
 		.class_flicker = true,
 	};
-	const struct mtp_palm_config *fallback = &magicmouse_mtp_fallback;
+	const struct mtp_palm_config fallback = magicmouse_mtp_fallback(0);
 
 	/* A light hand in a typing exercise can be class 13 on approach. */
-	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&range, 13, 1527, 201, false),
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&range, 13, 1527, 0, 201, false),
 			MTP_PALM_CONFIRMED);
-	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&area, 13, 1527, 201, false),
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&area, 13, 1527, 0, 201, false),
 			MTP_PALM_CLEAR);
-	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&area, 12, 1527, 201, false),
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&area, 12, 1527, 0, 201, false),
 			MTP_PALM_CANDIDATE);
-	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&flicker, 13, 0, 0, false),
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&flicker, 13, 0, 0, 0, false),
 			MTP_PALM_CANDIDATE);
-	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&wide, 7, 2475, 900, true),
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&wide, 7, 2475, 0, 900, true),
 			MTP_PALM_CLEAR);
-	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&max, 7, S16_MAX, 900, true),
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&max, 7, S16_MAX, 0, 900, true),
 			MTP_PALM_CLEAR);
 
 	/* Both fallback minima are inclusive. Trackpad26 has its own class byte. */
-	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(fallback, 7, 1020, 680, true),
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&fallback, 7, 1020, 0, 680, true),
 			MTP_PALM_CANDIDATE);
-	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(fallback, 7, 1020, 679, true),
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&fallback, 7, 1020, 0, 679, true),
 			MTP_PALM_CLEAR);
-	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(fallback, 7, 1019, 680, true),
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&fallback, 7, 1019, 0, 680, true),
 			MTP_PALM_CLEAR);
-	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&magicmouse_tp26_caps, 12, 0, 0, true),
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&magicmouse_tp26_caps, 12, 0, 0, 0, true),
 			MTP_PALM_CLEAR);
+}
+
+static void test_mtp_hand_ellipse(struct kunit *test)
+{
+	const struct mtp_palm_config cfg = magicmouse_mtp_fallback(0);
+	const struct mtp_palm_config metric = magicmouse_mtp_fallback(200);
+	const struct mtp_palm_config large = magicmouse_mtp_fallback(S16_MAX);
+	const struct mtp_palm_config flicker = magicmouse_mtp_area_limits(true, 1200, 2200);
+
+	/* A light class-12 brush at first contact and the same tool at twice the scale. */
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&cfg, 12, 1690, 690, 173, true),
+			MTP_PALM_CONFIRMED);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&metric, 12, 1690, 690, 173, true),
+			MTP_PALM_CLEAR);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&metric, 12, 3380, 1380, 173, true),
+			MTP_PALM_CONFIRMED);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&large, 7, 32767, 32767, 800, true),
+			MTP_PALM_CLEAR);
+
+	/* Strict major limit, inclusive area limit and signed or absent minor. */
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&cfg, 7, 1200, 1200, 173, true),
+			MTP_PALM_CLEAR);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&cfg, 7, 1445, 720, 173, true),
+			MTP_PALM_CONFIRMED);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&cfg, 7, 1445, 719, 173, true),
+			MTP_PALM_CLEAR);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&cfg, 7, 2475, -1, 115, true),
+			MTP_PALM_CLEAR);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&cfg, 7, 2475, 300, 115, true),
+			MTP_PALM_CLEAR);
+
+	/* No first-frame shortcut for hover, a thumb or an explicit debounce rule. */
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&cfg, 12, 1690, 690, 173, false),
+			MTP_PALM_CLEAR);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&cfg, 1, 2368, 1900, 700, true),
+			MTP_PALM_CLEAR);
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&flicker, 12, 1690, 690, 173, true),
+			MTP_PALM_CANDIDATE);
 }
 
 static struct kunit_case magicmouse_mtp_test_cases[] = {
@@ -368,6 +406,7 @@ static struct kunit_case magicmouse_mtp_test_cases[] = {
 	KUNIT_CASE(test_palm_tool_area_and_path_reuse),
 	KUNIT_CASE(test_palm_classes_and_debounce_modes),
 	KUNIT_CASE(test_contact_class_capabilities),
+	KUNIT_CASE(test_mtp_hand_ellipse),
 	{}
 };
 

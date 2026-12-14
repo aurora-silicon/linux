@@ -1237,7 +1237,7 @@ static void magicmouse_tp26_update_palms(struct magicmouse_sc *msc,
 
 		if (!magicmouse_tp26_touching(c))
 			continue;
-		signal = magicmouse_mtp_palm_signal(&magicmouse_tp26_caps, c->class, 0, 0, true);
+		signal = magicmouse_mtp_palm_signal(&magicmouse_tp26_caps, c->class, 0, 0, 0, true);
 		magicmouse_mtp_record_path(msc->mtp_palm_ids, msc->mtp_palm_classed,
 					   palms, candidates, c->id, signal);
 	}
@@ -1448,7 +1448,7 @@ static int magicmouse_raw_event_mtp(struct hid_device *hdev,
 			return 0;
 		/* Process empty frames too, to retire the previous paths. */
 		if (msc->mtp_paths != MTP_PATH_POSITION)
-			cfg = magicmouse_mtp_fallback;
+			cfg = magicmouse_mtp_fallback(msc->mtp_tool_res);
 	}
 	if (magicmouse_mtp_palms_enabled(&cfg)) {
 		magicmouse_mtp_update_palms(&cfg, msc->mtp_palm_ids,
@@ -4299,7 +4299,7 @@ static void test_mtp_contact_properties(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, msc->mtp_palm.touch_states);
 	KUNIT_EXPECT_TRUE(test, msc->mtp_palm.immediate_release);
 	KUNIT_EXPECT_EQ(test, msc->mtp_palm.classes, MTP_HAND_SET);
-	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&msc->mtp_palm, 1, 2201, 0, false),
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&msc->mtp_palm, 1, 2201, 0, 0, false),
 			MTP_PALM_CLEAR);
 
 	/* The older class binding can confirm an oversize tool even during hover. */
@@ -4309,9 +4309,9 @@ static void test_mtp_contact_properties(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, msc->mtp_tool_res, 0);
 	KUNIT_EXPECT_EQ(test, msc->mtp_palm.classes, MTP_HAND_RANGE);
 	KUNIT_EXPECT_EQ(test, msc->mtp_palm.min_tool, 1201);
-	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&msc->mtp_palm, 1, 2200, 0, false),
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&msc->mtp_palm, 1, 2200, 0, 0, false),
 			MTP_PALM_CLEAR);
-	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&msc->mtp_palm, 1, 2201, 0, false),
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&msc->mtp_palm, 1, 2201, 0, 0, false),
 			MTP_PALM_CONFIRMED);
 
 	memset(msc, 0, sizeof(*msc));
@@ -4320,11 +4320,11 @@ static void test_mtp_contact_properties(struct kunit *test)
 	magicmouse_parse_mtp_dt(st->hdev, msc, &node);
 	KUNIT_EXPECT_EQ(test, msc->mtp_tool_res, 0);
 	KUNIT_EXPECT_TRUE(test, msc->mtp_palm.class_flicker);
-	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&msc->mtp_palm, 13, 0, 0, false),
+	KUNIT_EXPECT_EQ(test, magicmouse_mtp_palm_signal(&msc->mtp_palm, 13, 0, 0, 0, false),
 			MTP_PALM_CANDIDATE);
 }
 
-static void test_mtp_light_palm_landing(struct kunit *test)
+static void check_mtp_light_palm_landing(struct kunit *test, bool configured)
 {
 	__be32 limit = cpu_to_be32(1200);
 	struct property states = { .name = "apple,touch-states" };
@@ -4333,7 +4333,7 @@ static void test_mtp_light_palm_landing(struct kunit *test)
 		.value = &limit, .next = &states,
 	};
 	struct property classes = { .name = "apple,palm-classes", .next = &floor };
-	struct device_node node = { .properties = &classes };
+	struct device_node node = { .properties = configured ? &classes : &states };
 	struct {
 		struct tp_header header;
 		struct tp_finger fingers[3];
@@ -4363,11 +4363,14 @@ static void test_mtp_light_palm_landing(struct kunit *test)
 	}
 	frame.fingers[0].unknown2 = cpu_to_le16(12);
 	frame.fingers[0].tool_major = cpu_to_le16(1690);
+	frame.fingers[0].tool_minor = cpu_to_le16(690);
 	/* A narrow finger with a hand class and a wide thumb must both survive. */
 	frame.fingers[1].unknown2 = cpu_to_le16(6);
 	frame.fingers[1].tool_major = cpu_to_le16(1144);
+	frame.fingers[1].tool_minor = cpu_to_le16(878);
 	frame.fingers[2].unknown2 = cpu_to_le16(1);
 	frame.fingers[2].tool_major = cpu_to_le16(2368);
+	frame.fingers[2].tool_minor = cpu_to_le16(1600);
 
 	KUNIT_ASSERT_EQ(test, magicmouse_raw_event_mtp(st->hdev, NULL, (u8 *)&frame,
 						      sizeof(frame)), 1);
@@ -4377,6 +4380,16 @@ static void test_mtp_light_palm_landing(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, input_mt_get_value(&slots[i], ABS_MT_TOOL_TYPE),
 				i == 0 ? MT_TOOL_PALM : MT_TOOL_FINGER);
 	}
+}
+
+static void test_mtp_light_palm_landing(struct kunit *test)
+{
+	check_mtp_light_palm_landing(test, true);
+}
+
+static void test_mtp_default_landing(struct kunit *test)
+{
+	check_mtp_light_palm_landing(test, false);
 }
 #endif
 
@@ -4547,6 +4560,7 @@ static struct kunit_case magicmouse_lifecycle_test_cases[] = {
 #if IS_ENABLED(CONFIG_OF)
 	KUNIT_CASE(test_mtp_contact_properties),
 	KUNIT_CASE(test_mtp_light_palm_landing),
+	KUNIT_CASE(test_mtp_default_landing),
 #endif
 	KUNIT_CASE(test_mtp_tool_resolution),
 	KUNIT_CASE(test_tp26_input_streams),
