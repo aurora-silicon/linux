@@ -1205,9 +1205,17 @@ static int asc_runtime_resume(struct device *dev)
 
 static void msr23_flush_work(struct msr23 *m);
 
-static int asc_suspend(struct device *dev)
+VISIBLE_IF_KUNIT int asc_force_suspend(struct device *dev)
+{
+	KUNIT_STATIC_STUB_REDIRECT(asc_force_suspend, dev);
+	return pm_runtime_force_suspend(dev);
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_force_suspend);
+
+VISIBLE_IF_KUNIT int asc_suspend(struct device *dev)
 {
 	struct apple_scaler *asc = dev_get_drvdata(dev);
+	int ret;
 
 	/* MSR23: the core loses its state; asc_resume() restarts it. */
 	if (asc->m2m_dev)
@@ -1218,8 +1226,12 @@ static int asc_suspend(struct device *dev)
 			msr23_flush_work(asc->msr);
 		pm_runtime_suspend(asc->perf_dev);
 	}
-	return pm_runtime_force_suspend(dev);
+	ret = asc_force_suspend(dev);
+	if (ret && asc->m2m_dev)
+		v4l2_m2m_resume(asc->m2m_dev);
+	return ret;
 }
+EXPORT_SYMBOL_IF_KUNIT(asc_suspend);
 
 static void msr23_restart(struct msr23 *m);
 
