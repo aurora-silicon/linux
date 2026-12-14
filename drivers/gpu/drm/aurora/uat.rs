@@ -1154,6 +1154,8 @@ pub(crate) struct Uat {
     #[pin]
     asids: SpinLockIrq<AsidState>,
     #[pin]
+    ppl_host_lock: SpinLockIrq<()>,
+    #[pin]
     pub(crate) kernel_pt: Mutex<PgTable>,
     #[pin]
     pub(crate) kernel_lower_pt: Mutex<PgTable>,
@@ -1380,6 +1382,7 @@ impl Uat {
                     incarnations: [0; MAX_ASIDS],
                     owners: [0; MAX_ASIDS],
                 }),
+                ppl_host_lock <- new_spinlock_irq!(()),
                 kernel_pt <- new_mutex!(kpt),
                 kernel_lower_pt <- new_mutex!(klpt),
                 tlbi_count: AtomicU64::new(0),
@@ -1551,6 +1554,7 @@ impl Uat {
     /// the GPU up for `f` (stock g16/boot.rs:530-547 `while_powered`). Reading a GPU register
     /// while it is down takes an SError.
     pub(crate) fn while_gpu_powered<T>(&self, powered: usize, f: impl FnOnce() -> T) -> Option<T> {
+        let _ppl_host = self.ppl_host_lock.lock();
         if self.handoff_cpu.is_null() || !self.ppl_lock() {
             return None;
         }
@@ -1784,23 +1788,27 @@ impl Uat {
         };
 
         let use_ppl = self.spec.uat_mode == UatMode::PplHandoff && self.handoff_from_dt;
-        if use_ppl && !self.ppl_lock() {
-            self.asids.lock().bitmap &= !(1u64 << slot);
-            return Err(ETIMEDOUT);
-        }
-        // SAFETY: `slot < MAX_ASIDS` and `ttbat_cpu` holds `MAX_ASIDS` entries.
-        unsafe {
-            let e = self.ttbat_cpu.add(slot);
-            core::ptr::write_volatile(
-                &raw mut (*e).ttb0,
-                (ttb0_dma | PTE_VALID | ((slot as u64) << 48)).to_le(),
-            );
-            core::ptr::write_volatile(&raw mut (*e).ttb1, ttb1_val.to_le());
-            shim::clean_range(e.cast::<u8>(), core::mem::size_of::<TtbatEntry>());
-            shim::dsb_sy();
-        }
-        if use_ppl {
-            self.ppl_unlock();
+        {
+            let _ppl_host = use_ppl.then(|| self.ppl_host_lock.lock());
+            if use_ppl && !self.ppl_lock() {
+                drop(_ppl_host);
+                self.asids.lock().bitmap &= !(1u64 << slot);
+                return Err(ETIMEDOUT);
+            }
+            // SAFETY: `slot < MAX_ASIDS` and `ttbat_cpu` holds `MAX_ASIDS` entries.
+            unsafe {
+                let e = self.ttbat_cpu.add(slot);
+                core::ptr::write_volatile(
+                    &raw mut (*e).ttb0,
+                    (ttb0_dma | PTE_VALID | ((slot as u64) << 48)).to_le(),
+                );
+                core::ptr::write_volatile(&raw mut (*e).ttb1, ttb1_val.to_le());
+                shim::clean_range(e.cast::<u8>(), core::mem::size_of::<TtbatEntry>());
+                shim::dsb_sy();
+            }
+            if use_ppl {
+                self.ppl_unlock();
+            }
         }
         self.tlbi_asid(slot as u32);
         let binding = {
@@ -1843,20 +1851,23 @@ impl Uat {
         }
         let slot = asid as usize;
         let use_ppl = self.spec.uat_mode == UatMode::PplHandoff && self.handoff_from_dt;
-        if use_ppl && !self.ppl_lock() {
-            /* Do not modify TTBAT or recycle this ASID without holding the firmware handoff lock. */
-            return false;
-        }
-        // SAFETY: `slot < MAX_ASIDS`.
-        unsafe {
-            let e = self.ttbat_cpu.add(slot);
-            core::ptr::write_volatile(&raw mut (*e).ttb0, 0);
-            core::ptr::write_volatile(&raw mut (*e).ttb1, 0);
-            shim::clean_range(e.cast::<u8>(), core::mem::size_of::<TtbatEntry>());
-            shim::dsb_sy();
-        }
-        if use_ppl {
-            self.ppl_unlock();
+        {
+            let _ppl_host = use_ppl.then(|| self.ppl_host_lock.lock());
+            if use_ppl && !self.ppl_lock() {
+                /* Do not modify TTBAT or recycle this ASID without the firmware handoff lock. */
+                return false;
+            }
+            // SAFETY: `slot < MAX_ASIDS`.
+            unsafe {
+                let e = self.ttbat_cpu.add(slot);
+                core::ptr::write_volatile(&raw mut (*e).ttb0, 0);
+                core::ptr::write_volatile(&raw mut (*e).ttb1, 0);
+                shim::clean_range(e.cast::<u8>(), core::mem::size_of::<TtbatEntry>());
+                shim::dsb_sy();
+            }
+            if use_ppl {
+                self.ppl_unlock();
+            }
         }
         {
             let mut g = self.asids.lock();

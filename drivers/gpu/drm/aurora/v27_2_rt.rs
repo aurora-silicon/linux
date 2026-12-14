@@ -193,14 +193,26 @@ impl Tier3DmQueue {
     }
 
     fn push_command(&mut self, cmd_va: u64) -> Result<u32> {
+        self.push_commands(&[cmd_va])
+    }
+
+    fn push_commands(&mut self, cmd_vas: &[u64]) -> Result<u32> {
+        let count = u32::try_from(cmd_vas.len()).map_err(|_| EINVAL)?;
+        if count == 0 {
+            return Ok(self.head);
+        }
         let retired = self.retired_cursor();
-        let next = v27_2_abi::queue_head(QUEUE_CAPACITY, self.head, retired, 1).map_err(|e| {
+        let next = v27_2_abi::queue_head(QUEUE_CAPACITY, self.head, retired, count).map_err(|e| {
             match e {
                 QueueError::Full => EBUSY,
                 QueueError::Geometry => EIO,
             }
         })?;
-        wr64_vol(self.pointers.cpu, (self.head as usize) * 8, cmd_va);
+        let mut idx = self.head;
+        for &cmd_va in cmd_vas {
+            wr64_vol(self.pointers.cpu, (idx as usize) * 8, cmd_va);
+            idx = (idx + 1) % QUEUE_CAPACITY;
+        }
         shim::dsb_sy();
         self.head = next;
         wr32_vol(self.positions.cpu, 0x40, next);
@@ -1480,6 +1492,7 @@ impl Tier3Runtime {
                 s.render.active_render_vm = None;
                 return Err(EBUSY);
             };
+            let submit_res: Result<()> = (|| {
             let vm_changed = s.render.last_vm_uid != vm.uid();
             s.render.last_vm_uid = vm.uid();
             s.render.pb_token = Some(tok);
@@ -1667,8 +1680,6 @@ impl Tier3Runtime {
                     op,
                 )
                 .map_err(|_| EINVAL)?;
-                s.render.pb_initialized = true;
-                s.render.published_blocks = s.render.allocated_blocks;
             }
 
             v27_2_render::encode_vertex(
@@ -1708,10 +1719,10 @@ impl Tier3Runtime {
 
             /* Publish and ring FS (with TA->3D barrier) BEFORE TA (asahi/g14_v27_2.rs:1688). */
             let fs_first = !s.fs_queue.announced;
-            let _ = s
-                .fs_queue
-                .push_command(fs_cmd_va + v27_2_render::OWN_BARRIER_AT as u64)?;
-            let fs_head = s.fs_queue.push_command(fs_cmd_va)?;
+            let fs_head = s.fs_queue.push_commands(&[
+                fs_cmd_va + v27_2_render::OWN_BARRIER_AT as u64,
+                fs_cmd_va,
+            ])?;
             self.publish_tx_submission(
                 FS_SUBMISSION_RING,
                 1,
@@ -1724,12 +1735,14 @@ impl Tier3Runtime {
             self.send_doorbell(FS_DOORBELL)?;
 
             let ta_first = !s.ta_queue.announced;
-            if pb_op.is_some() {
-                let _ = s
-                    .ta_queue
-                    .push_command(ta_cmd_va + v27_2_render::INITBUF_AT as u64)?;
-            }
-            let ta_head = s.ta_queue.push_command(ta_cmd_va)?;
+            let ta_head = if pb_op.is_some() {
+                s.ta_queue.push_commands(&[
+                    ta_cmd_va + v27_2_render::INITBUF_AT as u64,
+                    ta_cmd_va,
+                ])?
+            } else {
+                s.ta_queue.push_command(ta_cmd_va)?
+            };
             self.publish_tx_submission(
                 TA_SUBMISSION_RING,
                 0,
@@ -1740,6 +1753,17 @@ impl Tier3Runtime {
             )?;
             s.ta_queue.announced = true;
             self.send_doorbell(TA_DOORBELL)?;
+            if pb_op.is_some() {
+                s.render.pb_initialized = true;
+                s.render.published_blocks = s.render.allocated_blocks;
+            }
+            Ok(())
+            })();
+            if let Err(e) = submit_res {
+                s.render.active_render_vm = None;
+                s.render.pb_slots.release(tok);
+                return Err(e);
+            }
             (fs_stamp, tok, ta_trk_cpu, ta_cur_cpu, fs_trk_cpu, fs_cur_cpu)
         };
 
@@ -1767,6 +1791,9 @@ impl Tier3Runtime {
         }
         {
             let mut s = self.submit.lock();
+            if res.is_err() {
+                s.render.pb_initialized = false;
+            }
             s.render.active_render_vm = None;
             s.render.pb_slots.release(tok);
         }
@@ -1930,7 +1957,10 @@ impl Tier3Runtime {
         if self.auto_pm_enabled.swap(false, Ordering::AcqRel) {
             let _ = shim::set_auto_pm(self.raw_dev, false);
         }
-        let _ = self.set_idle_policy(true, crashed);
+        if !self.idle_off_allowed.load(Ordering::Acquire) {
+            let _ = self.set_idle_policy(true, crashed);
+            self.idle_off_allowed.store(true, Ordering::Release);
+        }
         let start = Instant::<Monotonic>::now();
         while start.elapsed() < Delta::from_millis(500) {
             shim::dsb_ld();

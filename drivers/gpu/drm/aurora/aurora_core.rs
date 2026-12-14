@@ -15734,4 +15734,27 @@ mod tests {
         raw[0..4].copy_from_slice(&400_000_000u32.to_le_bytes());
         assert!(v27_2_dt::apply_adt_sram_table(&raw, &mut states, 750).is_err());
     }
+
+    #[test]
+    fn test_tier3_queue_drop_and_shutdown_guards() {
+        /* Tier 3 has no deferred backlog; publish_backlog() must observe Next::Idle so
+         * Queue::drop terminates. */
+        assert!(queue::tier3_empty_backlog_terminates());
+
+        /* Shutdown must never touch G17-only SGX_G17_GATING_CTRL on Tier 3, Classic, or M5. */
+        for id in [0x8103u32, 0x6000, 0x6001, 0x8112, 0x6020, 0x6021, 0x8122, 0x8132, 0x6050] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(!fw::shutdown_writes_g17_gating(spec));
+        }
+        assert!(fw::shutdown_writes_g17_gating(ok!(chip::lookup_by_id(0x8140))));
+
+        /* Atomic 2-command push (barrier+fragment or initbuf+vertex) rejects when only
+         * 1 slot is free. */
+        assert_eq!(
+            v27_2_abi::queue_head(128, 126, 0, 2),
+            Err(v27_2_abi::QueueError::Full)
+        );
+        assert_eq!(v27_2_abi::queue_head(128, 125, 0, 2), Ok(127));
+        assert_eq!(v27_2_abi::queue_head(128, 127, 2, 2), Ok(1));
+    }
 }

@@ -7392,6 +7392,13 @@ const KEPT_COMPUTE_NS: u64 = 300_000_000;
 /// `fail_stalled_replay`, g17/timeout.rs:31-35, g17/queue/render.rs:3343-3358).
 const REPLAY_STALL_NS: u64 = 10_000_000_000;
 
+const TIER3_EMPTY_BACKLOG_NEXT: Next = Next::Idle;
+
+#[cfg(CONFIG_KUNIT)]
+pub(crate) const fn tier3_empty_backlog_terminates() -> bool {
+    matches!(TIER3_EMPTY_BACKLOG_NEXT, Next::Idle)
+}
+
 /// What a pass over the backlog left (`Queue::kick_core`).
 enum Next {
     /// The kick, or the backlog's oldest kick, published.
@@ -8905,24 +8912,38 @@ impl Queue {
         waits: KVec<Fence>,
         inputs: KVec<Fence>,
         outputs: &mut KickOutputs,
+        out: &mut OutFenceLease<'_>,
     ) -> Result<Next> {
         let Some((prod_bytes, _)) = submission else {
-            return Ok(Next::Done);
+            return Ok(TIER3_EMPTY_BACKLOG_NEXT);
         };
-        let _gate = self.fw.enter_kick_gate()?;
+        let _gate = match self.fw.enter_kick_gate() {
+            Ok(g) => g,
+            Err(e) => return self.kick_failed(e, false, outputs, out).map(|()| Next::Done),
+        };
         let wait_ms = self.wait_timeout_ms();
         for f in waits.iter() {
-            shim::fence_wait(f.raw(), wait_ms)?;
+            if let Err(e) = shim::fence_wait(f.raw(), wait_ms) {
+                return self.kick_failed(e, false, outputs, out).map(|()| Next::Done);
+            }
         }
         for f in inputs.iter() {
-            shim::fence_wait(f.raw(), wait_ms)?;
+            if let Err(e) = shim::fence_wait(f.raw(), wait_ms) {
+                return self.kick_failed(e, false, outputs, out).map(|()| Next::Done);
+            }
         }
         let mut g = self.inner.lock();
         if g.destroyed || self.vm.is_faulted() {
-            return Err(EIO);
+            drop(g);
+            return self
+                .kick_failed(EIO, false, outputs, out)
+                .map(|()| Next::Done);
         }
         if !self.fw.is_healthy() {
-            return Err(ENODEV);
+            drop(g);
+            return self
+                .kick_failed(self.fw.stopped_error(), false, outputs, out)
+                .map(|()| Next::Done);
         }
         // SAFETY: `ring_vmap_ptr` maps `self.ring_bytes` bytes for the lifetime of `self`.
         let ring_slice =
@@ -8954,18 +8975,25 @@ impl Queue {
         if let Err(e) = decode_res {
             g.cmds_scratch = cmds;
             g.pkt_buf = pkt_buf;
-            return Err(e);
+            drop(g);
+            return self.kick_failed(e, false, outputs, out).map(|()| Next::Done);
+        }
+        if !cmds.is_empty() {
+            self.fw.poke_clpc();
         }
         self.vm.mark_binding_published();
         let asid = self.vm.asid();
         let usc_base = self.usc_exec_base;
+        let mut any_submitted = false;
         let mut exec_res: Result = Ok(());
         for cmd in cmds.iter() {
             let r = match u32::from(cmd.pkt_type) {
                 x if x == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE => {
+                    any_submitted = true;
                     self.fw.submit_tier3_compute(asid, usc_base, cmd)
                 }
                 x if x == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER => {
+                    any_submitted = true;
                     self.fw.submit_tier3_render(&self.vm, usc_base, cmd)
                 }
                 _ => Ok(()),
@@ -8980,7 +9008,11 @@ impl Queue {
         g.cmds_scratch = cmds;
         g.pkt_buf = pkt_buf;
         drop(g);
-        exec_res?;
+        if let Err(e) = exec_res {
+            return self
+                .kick_failed(e, any_submitted, outputs, out)
+                .map(|()| Next::Done);
+        }
         outputs.attach(shim::fence_stub())?;
         Ok(Next::Done)
     }
@@ -8998,7 +9030,7 @@ impl Queue {
         resumed: bool,
     ) -> Result<Next> {
         if self.spec.is_tier3() {
-            return self.kick_tier3(submission, waits, inputs, outputs);
+            return self.kick_tier3(submission, waits, inputs, outputs, out);
         }
         let ring_prod = submission.map(|(prod, _)| prod);
         /* Bound on the waits below on this queue's own work (installs, WorkNodes, admission). */
@@ -13357,7 +13389,7 @@ impl Queue {
     /// g17/queue/render.rs:3031-3192; compute's replay, g17/queue/compute.rs:1677-1760). Runs on
     /// the backlog worker, never while firmware is in recovery. `Some` while a decision waits.
     fn settle_restart(&self) -> Option<Next> {
-        if self.spec.is_classic() || self.spec.is_m5_family() {
+        if self.spec.is_classic_or_tier3() || self.spec.is_m5_family() {
             return None;
         }
         let mut next = None;

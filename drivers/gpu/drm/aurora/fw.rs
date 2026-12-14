@@ -3830,6 +3830,11 @@ unsafe impl Send for Firmware {}
 // SAFETY: Concurrent access is strictly synchronized.
 unsafe impl Sync for Firmware {}
 
+/// Only G17P (non-Classic, non-Tier 3, non-M5) programs `SGX_G17_GATING_CTRL` on shutdown.
+pub(crate) const fn shutdown_writes_g17_gating(spec: &ChipSpec) -> bool {
+    !spec.is_classic_or_tier3() && !spec.is_m5_family()
+}
+
 impl Firmware {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn boot(
@@ -12223,8 +12228,7 @@ impl Firmware {
             if !shim::mbox_stop_cpu(self.mbox_pri) {
                 self.halt_asc_cpu();
             }
-            if !is_classic
-                && !self.spec.is_m5_family()
+            if shutdown_writes_g17_gating(self.spec)
                 && !self.sgx_base.is_null()
                 && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64
             {
