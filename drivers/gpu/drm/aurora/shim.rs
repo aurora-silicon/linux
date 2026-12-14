@@ -267,6 +267,7 @@ extern "C" {
     ) -> c_int;
     fn aurora_shim_clpc_get(dev: *mut bindings::device, out: *mut *mut ClpcCtx) -> c_int;
     fn aurora_shim_clpc_has_gpu(ctx: *const ClpcCtx) -> bool;
+    fn aurora_shim_clpc_power_cap(ctx: *const ClpcCtx) -> u32;
     fn aurora_shim_clpc_set_effort(ctx: *mut ClpcCtx, effort_ptr: *mut c_void);
     fn aurora_shim_clpc_poke(ctx: *mut ClpcCtx);
     fn aurora_shim_clpc_put(ctx: *mut ClpcCtx);
@@ -1697,6 +1698,12 @@ pub(crate) fn clpc_poke(ctx: *mut ClpcCtx) {
         // SAFETY: `ctx` outlives all active kicks (dropped after DRM registration unbinds).
         unsafe { aurora_shim_clpc_poke(ctx) };
     }
+}
+
+#[inline]
+pub(crate) fn clpc_power_cap(ctx: *const ClpcCtx) -> u32 {
+    // SAFETY: `ctx` is null or a live `ClpcCtx`; `apple_clpc_gpu_power_cap` is lockless.
+    unsafe { aurora_shim_clpc_power_cap(ctx) }
 }
 
 pub(crate) fn feed_qos_alloc(floor_pct: u32) -> *mut FeedQosCtx {
