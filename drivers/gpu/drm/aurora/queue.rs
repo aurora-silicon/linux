@@ -6562,6 +6562,29 @@ const RETAINED: [usize; 2] = [SKSM_COMP_WINDOW, render_depth(false, 1)];
 const RETAINED_COMPUTE: usize = 0;
 const RETAINED_RENDER: usize = 1;
 
+/// A channel retires in order. Its newest kick without a visibility flush
+/// covers every older such kick, even across intervening visible kicks.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ComputeVisibility {
+    last_unflushed: Option<u64>,
+}
+
+impl ComputeVisibility {
+    pub(crate) fn publish(&mut self, stamp: u64, visible: bool) {
+        if !visible {
+            self.last_unflushed = Some(stamp);
+        }
+    }
+
+    pub(crate) fn pending(&self, slot: &StampSlot) -> Option<Fence> {
+        let stamp = self.last_unflushed?;
+        if stamp <= slot.retired_lockless() {
+            return None;
+        }
+        slot.pending_fence(stamp)
+    }
+}
+
 struct QueueInner {
     cons_bytes: u32,
     classic_comp: Option<KBox<ClassicCompPipe>>,
@@ -6571,6 +6594,7 @@ struct QueueInner {
     sksm_siblings: KVec<ComputeSibling>,
     /// Per compute channel, the order it last took a kick in (`compute_channel`).
     comp_order: [u64; COMPUTE_CHANNELS_MAX],
+    comp_visibility: [ComputeVisibility; COMPUTE_CHANNELS_MAX],
     comp_seq: u64,
     /// No sibling is bound before this time (ns): none could be, a moment ago.
     sibling_backoff_until: u64,
@@ -8001,6 +8025,7 @@ impl Queue {
                     sksm_compute: None,
                     sksm_siblings: KVec::new(),
                     comp_order: [0; COMPUTE_CHANNELS_MAX],
+                    comp_visibility: [ComputeVisibility::default(); COMPUTE_CHANNELS_MAX],
                     comp_seq: 0,
                     sibling_backoff_until: 0,
                     sksm_render: None,
@@ -9649,6 +9674,19 @@ impl Queue {
                      * bound where stock adds one. Everything below uses its graph and slot. */
                     let mut comp_ch = 0usize;
                     if is_compute && !self.spec.is_classic() && self.spec.compute_channels() > 1 {
+                        // A dependent dispatch runs on the primary. A sibling's
+                        // completion dependency is enough only for visible kicks.
+                        if cmd.compute.prior_compute != 0
+                            && self.spec.compute_visible_completion()
+                        {
+                            let wait = g.sksm_siblings.iter().enumerate().find_map(|(i, sib)| {
+                                g.comp_visibility[i + 1].pending(&sib.slot)
+                            });
+                            if let Some(f) = wait {
+                                blocked = Some((ci, tmp_cons, Some(f), KeepReason::Barrier));
+                                continue 'cmds;
+                            }
+                        }
                         let bound = 1 + g.sksm_siblings.len();
                         let mut chans = [(0usize, 0u64); COMPUTE_CHANNELS_MAX];
                         chans[0] = (self.stamp_slot.in_flight(), g.comp_order[0]);
@@ -11113,6 +11151,7 @@ impl Queue {
                             & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
                                 != 0;
                             let visible_ok = !self.spec.compute_visible_completion() || visible;
+                            g.comp_visibility[comp_ch].publish(stamp_val, visible_ok);
                             if self.spec.firmware_cross_waits()
                                 && visible_ok
                                 && !comp_slot.host_timestamps_pending()

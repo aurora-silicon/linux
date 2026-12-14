@@ -945,6 +945,27 @@ mod tests {
     }
 
     #[test]
+    fn test_vm_bind_break_before_make() {
+        let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+        let mut breaks = vm::BindBreaks::default();
+        let prot = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ;
+        let pg = 0x4000;
+        let va = 0x200_0000 - pg;
+        ok!(pt.prepare(va, 3 * pg));
+        assert_eq!(breaks.clear(&mut pt, va, 3 * pg, false), None);
+        pt.write_user(va, 3 * pg, prot, |_| 0x4000_0000);
+        assert_eq!(breaks.clear(&mut pt, va, 2 * pg, false), Some((va, 2 * pg)));
+        assert_eq!(pt.lookup(va), 0);
+        assert_eq!(pt.lookup(va + pg), 0);
+        assert_ne!(pt.lookup(va + 2 * pg), 0);
+        pt.write_user(va, 2 * pg, prot, |_| 0x5000_0000);
+        assert_eq!(pt.lookup(va) & uat::PTE_ADDR_MASK, 0x5000_0000);
+        assert_eq!(breaks.clear(&mut pt, va, pg, true), None);
+        assert_eq!(breaks.clear(&mut pt, va, pg, false), Some((va, pg)));
+        assert_eq!(breaks.clear(&mut pt, va, pg, false), None);
+    }
+
+    #[test]
     fn test_uat_batch_map_and_unmap() {
         let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
         let prot = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ
@@ -6817,6 +6838,27 @@ mod tests {
     }
 
     /// A compute kick's channel, as stock picks it (`compute_direct`, g17/runtime.rs:4040-4090).
+    #[test]
+    fn test_m5_sibling_visibility() {
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(32, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let mut channel = queue::ComputeVisibility::default();
+        let (_, first) = ok!(slot.push(true));
+        channel.publish(first, false);
+        let (_, second) = ok!(slot.push(true));
+        channel.publish(second, false);
+        let (_, third) = ok!(slot.push(true));
+        channel.publish(third, true);
+        slot.retire_hardirq(first, 0);
+        assert!(channel.pending(&slot).is_some());
+        slot.retire_hardirq(second, 0);
+        assert!(channel.pending(&slot).is_none());
+        assert_eq!(slot.in_flight(), 1);
+        slot.retire_hardirq(third, 0);
+    }
+
     #[test]
     fn test_compute_channel() {
         use queue::compute_channel as pick;
