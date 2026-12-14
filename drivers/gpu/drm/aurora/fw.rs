@@ -3547,12 +3547,27 @@ unsafe impl Send for Firmware {}
 // SAFETY: Concurrent access is strictly synchronized.
 unsafe impl Sync for Firmware {}
 
-/// Temporary uclamp minimum capacity for blocking syncobj waits (`drm/asahi` `a8614abecefd`):
-/// M5 uses 896 (above M-core capacity 794 and below P-core capacity 1024) so EAS wakes unpinned
-/// GPU fence waiters on P-cores rather than M-cores; G17P and Classic use 512.
-pub(crate) const fn syncobj_wait_util_min(is_m5: bool) -> u32 {
-    if is_m5 {
+/// CPU cluster frequency floor percentage for host-refill-bound feeds:
+/// Classic (stock `g16/feed.rs:32`) and M5 (stock `g17/feed.rs Policy::M5`) use 100%;
+/// G17P (stock `g17/feed.rs Policy::DEFAULT`) uses 50%.
+pub(crate) const fn feed_floor_pct(spec: &ChipSpec) -> u32 {
+    if spec.is_m5_family() || spec.is_classic() {
+        100
+    } else {
+        50
+    }
+}
+
+/// Temporary uclamp minimum capacity for blocking syncobj waits (`drm/asahi` `a8614abecefd`,
+/// `447ee0ae7fab`):
+/// M5 uses 896 (above M-core capacity 794 and below P-core capacity 1024); Classic G15/G16
+/// uses 768 (above M3 Max E-core capacity 550 and M4 E-core capacity, below P-core capacity
+/// 1024); G17P uses 512.
+pub(crate) const fn syncobj_wait_util_min(spec: &ChipSpec) -> u32 {
+    if spec.is_m5_family() {
         896
+    } else if spec.is_classic() {
+        768
     } else {
         512
     }
@@ -3845,8 +3860,8 @@ impl Firmware {
         }
         fw.feed_work
             .store(fw_work as usize as u64, Ordering::Release);
-        /* Match stock asahi/g17 Feed policy: 50% CPU cluster floor on G17P/Classic, 100% on M5. */
-        let floor_pct = if spec.is_m5_family() { 100 } else { 50 };
+        /* Match stock feed policies: 100% CPU cluster floor on Classic/M5, 50% on G17P. */
+        let floor_pct = feed_floor_pct(spec);
         let fq = shim::feed_qos_alloc(floor_pct);
         fw.feed_qos.store(fq as usize as u64, Ordering::Release);
 
@@ -5427,7 +5442,7 @@ impl Firmware {
         if (self.feed.wanted(now) && self.feed_applied.load(Ordering::Relaxed))
             || self.feed.bound(now)
         {
-            Some((syncobj_wait_util_min(self.spec.is_m5_family()), 20))
+            Some((syncobj_wait_util_min(self.spec), 20))
         } else {
             None
         }
