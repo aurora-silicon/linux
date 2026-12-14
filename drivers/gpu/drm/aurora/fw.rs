@@ -1488,6 +1488,18 @@ pub(crate) const fn kick_gate_step(recovering: bool, from_kick: bool) -> KickGat
     }
 }
 
+/// What a caller does at the kick gate while Stage C live-client sleep has paused new
+/// admissions (`sleeping`): user submissions and backlog workers wait (`wait_for_sleep = true`),
+/// while KICK fast paths and firmware workers cancelled by `stage_a_prepare()` never block
+/// (`wait_for_sleep = false`) to avoid AB-BA deadlocks with synchronous work cancellation.
+pub(crate) const fn kick_gate_sleep_step(sleeping: bool, wait_for_sleep: bool) -> KickGateStep {
+    match (sleeping, wait_for_sleep) {
+        (false, _) => KickGateStep::Enter,
+        (true, false) => KickGateStep::Keep,
+        (true, true) => KickGateStep::Wait,
+    }
+}
+
 pub(crate) struct KickGateGuard<'a> {
     fw: &'a Firmware,
 }
@@ -2145,6 +2157,12 @@ impl FwPool {
                 shim::fw_free(obj.handle);
             }
         }
+    }
+
+    /// True when every firmware-cached object is already in `cached_retained` (zero live).
+    pub(crate) fn all_cached_retained(&self) -> bool {
+        let g = self.inner.lock();
+        g.cached.total_objs == g.cached_retained.len()
     }
 
     /// Re-arm firmware-cached allocation accounting on fresh firmware boot.
@@ -3773,6 +3791,11 @@ pub(crate) struct Firmware {
     stage_a_commit: AtomicU64,
     /// GFX PMGR power state word captured at commit-time stop for post-wake restore.
     stage_a_saved_ps: AtomicU32,
+    /// Set while Stage C live-client deep sleep drains work and holds the device suspended.
+    sleep_paused: AtomicBool,
+    /// Monotonic warm-restart sleep epoch: live SKSM render pairs forget hardware
+    /// registrations when this advances (stock `g17/sleep.rs:630`).
+    sleep_epoch: AtomicU64,
 }
 
 /// RAII open-client counter guard held by [`crate::file::AuroraFile`].
@@ -4036,6 +4059,8 @@ impl Firmware {
                 stage_a <- new_mutex!(crate::sleep::StageAController::new()),
                 stage_a_commit: AtomicU64::new(0),
                 stage_a_saved_ps: AtomicU32::new(0),
+                sleep_paused: AtomicBool::new(false),
+                sleep_epoch: AtomicU64::new(0),
             }),
             GFP_KERNEL,
         )?;
@@ -8020,8 +8045,12 @@ impl Firmware {
             let mut growth = owner.map(|o| o.growth.lock());
             let Ok(Some(gate)) = self.kick_gate(true) else {
                 // Recovery can wait for publishers, never wait for it under the heap lock.
+                // Never wait on `sleep_paused` here: `stage_a_pause_sksm()` disables
+                // `sksm_event_work` synchronously while `sleep_paused` is set.
                 drop(growth);
-                if self.enter_kick_gate().is_err() || !self.tvb_current(req) {
+                if !matches!(self.enter_kick_gate_no_sleep_wait(), Ok(Some(_)))
+                    || !self.tvb_current(req)
+                {
                     return;
                 }
                 continue;
@@ -8198,22 +8227,60 @@ impl Firmware {
         }
     }
 
-    /// Acquire the submission exclusion gate, waiting up to 12 s if firmware recovery is active.
-    /// While held, `run_classic_recovery()` will wait for this guard to drop before publishing
-    /// SKSM `recovery_target` pointers or writing recovery `phase = 2`.
+    /// Acquire the submission exclusion gate, waiting up to 12 s if firmware recovery is active
+    /// or until Stage C system sleep finishes. While held, `run_classic_recovery()` and
+    /// `stage_c_drain()` wait for this guard to drop.
     pub(crate) fn enter_kick_gate(&self) -> Result<KickGateGuard<'_>> {
-        self.kick_gate(false)?.ok_or(EIO)
+        self.kick_gate_inner(false, true)?.ok_or(EIO)
+    }
+
+    /// Non-blocking submission exclusion gate for background housekeeping workers cancelled by
+    /// `stage_a_prepare()` (`classic_scrub_work`, `sksm_scrub_work`, `sksm_shrink_work`).
+    /// Returns `None` immediately when either recovery or Stage C sleep is active.
+    pub(crate) fn try_enter_kick_gate(&self) -> Option<KickGateGuard<'_>> {
+        self.kick_gate_inner(true, false).ok().flatten()
+    }
+
+    /// Wait for firmware recovery without blocking on `sleep_paused`, for `sksm_event_work`
+    /// (`reply_tvb`), which `stage_a_pause_sksm()` disables while `sleep_paused` is set.
+    fn enter_kick_gate_no_sleep_wait(&self) -> Result<Option<KickGateGuard<'_>>> {
+        self.kick_gate_inner(false, false)
     }
 
     /// The submission exclusion gate (`enter_kick_gate`) for a command: from a KICK
-    /// (`from_kick`) at once, or `None` while a firmware recovery runs, which the KICK leaves to
-    /// the backlog worker; elsewhere waiting up to 12 s for the recovery to end (`kick_gate_step`).
+    /// (`from_kick`) at once, or `None` while a firmware recovery or sleep pause runs, which the
+    /// KICK leaves to the backlog worker; elsewhere waiting up to 12 s for recovery and across
+    /// Stage C sleep (`kick_gate_step`, `kick_gate_sleep_step`).
     /// Stock's submit never waits for a recovery: it queues the job (`Engine::enqueue`,
     /// g16/engine.rs:1151-1179), and its engine, frozen for the recovery (g16/recovery.rs:578,
     /// 688), publishes it once the recovery has ended (g16/engine.rs:1229-1231).
     pub(crate) fn kick_gate(&self, from_kick: bool) -> Result<Option<KickGateGuard<'_>>> {
+        self.kick_gate_inner(from_kick, !from_kick)
+    }
+
+    fn kick_gate_inner(
+        &self,
+        from_kick: bool,
+        wait_for_sleep: bool,
+    ) -> Result<Option<KickGateGuard<'_>>> {
         let mut waited_ms: u32 = 0;
         loop {
+            let sleeping = self.sleep_paused.load(Ordering::Acquire);
+            match kick_gate_sleep_step(sleeping, wait_for_sleep) {
+                KickGateStep::Keep => return Ok(None),
+                KickGateStep::Wait => {
+                    if !self.healthy.load(Ordering::Acquire) {
+                        return Err(EIO);
+                    }
+                    if shim::cond_resched_or_fatal() {
+                        return Err(EINTR);
+                    }
+                    /* System sleep can last arbitrarily long; wait without the 12 s limit. */
+                    fsleep(Delta::from_millis(5));
+                    continue;
+                }
+                KickGateStep::Enter => {}
+            }
             let recovering = self.classic_recovery_active.load(Ordering::Acquire);
             match kick_gate_step(recovering, from_kick) {
                 KickGateStep::Keep => return Ok(None),
@@ -8234,7 +8301,9 @@ impl Firmware {
                 KickGateStep::Enter => {}
             }
             self.kick_in_flight.fetch_add(1, Ordering::AcqRel);
-            if !self.classic_recovery_active.load(Ordering::Acquire) {
+            if !self.classic_recovery_active.load(Ordering::Acquire)
+                && !self.sleep_paused.load(Ordering::Acquire)
+            {
                 return Ok(Some(KickGateGuard { fw: self }));
             }
             self.kick_in_flight.fetch_sub(1, Ordering::Release);
@@ -9780,7 +9849,7 @@ impl Firmware {
             if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() {
                 return;
             }
-            let Ok(_gate) = self.enter_kick_gate() else {
+            let Some(_gate) = self.try_enter_kick_gate() else {
                 return;
             };
             let now = Instant::now();
@@ -10262,7 +10331,7 @@ impl Firmware {
             if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() {
                 return;
             }
-            let Ok(_gate) = self.enter_kick_gate() else {
+            let Some(_gate) = self.try_enter_kick_gate() else {
                 return;
             };
             /* Compute pools first, then render bulks: render slots are tried as bits 32 and up
@@ -10323,9 +10392,10 @@ impl Firmware {
             if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() {
                 return;
             }
-            /* Each step runs outside a recovery (the kick gate): a recovery restarts the
-             * firmware's installed queues, and the step changes the lower table under one. */
-            let Ok(_gate) = self.enter_kick_gate() else {
+            /* Each step runs outside a recovery or sleep pause (non-blocking kick gate): a
+             * recovery restarts installed queues, and `stage_a_pause_sksm()` cancels this work
+             * while `sleep_paused` is set. */
+            let Some(_gate) = self.try_enter_kick_gate() else {
                 return;
             };
             let mut pool = self.sksm_comp_graphs.lock();
@@ -10339,7 +10409,7 @@ impl Firmware {
             if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() {
                 return;
             }
-            let Ok(_gate) = self.enter_kick_gate() else {
+            let Some(_gate) = self.try_enter_kick_gate() else {
                 return;
             };
             let mut pool = self.sksm_render_graphs.lock();
@@ -11285,6 +11355,10 @@ impl Firmware {
         self.reset_gen.load(Ordering::Acquire)
     }
 
+    pub(crate) fn sleep_epoch(&self) -> u64 {
+        self.sleep_epoch.load(Ordering::Acquire)
+    }
+
     /// Stop using firmware that broke its protocol (stock `fail_stop`, g16/poll.rs:232-235): no
     /// new work, every fence ends with EIO and every VM reads lost, while everything firmware
     /// may still use stays allocated until it stops (`stopped`). Any context.
@@ -11302,6 +11376,8 @@ impl Firmware {
         if !self.healthy.swap(false, Ordering::AcqRel) {
             return;
         }
+        self.sleep_paused.store(false, Ordering::Release);
+        self.progress.notify();
         let dev: Option<&kernel::device::Device> = (!self.raw_dev.is_null()).then(|| {
             // SAFETY: `raw_dev` is live for `Firmware` lifetime.
             unsafe { kernel::device::Device::from_raw(self.raw_dev) }
@@ -11588,13 +11664,16 @@ impl Firmware {
         }
     }
 
-    fn stage_a_register_stop(&self) -> Result<*mut c_void> {
+    fn stage_a_register_stop(&self, allow_live: bool) -> Result<*mut c_void> {
         if !self.stage_a_mmio_supported() {
             return Err(ENODEV);
         }
         let peers = crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role));
         let null = core::ptr::null_mut();
         if self.spec.is_classic() {
+            if self.any_work_in_flight() || self.kick_in_flight.load(Ordering::Acquire) != 0 {
+                return Err(EBUSY);
+            }
             return shim::sleep_commit_prepare(self.raw_dev, peers, null, null);
         }
 
@@ -11656,7 +11735,12 @@ impl Firmware {
             }
         }
         drop(tx);
-        if !self.stage_a_quiescence().is_quiescent() {
+        let q = self.stage_a_quiescence();
+        if !(if allow_live {
+            q.is_quiescent_live()
+        } else {
+            q.is_quiescent()
+        }) {
             return Err(EBUSY);
         }
         // SAFETY: both bridge words and the lower gating offset are inside the
@@ -11677,6 +11761,9 @@ impl Firmware {
         for work in [&self.event_pass_work, &self.sksm_event_work, &self.feed_work] {
             shim::work_disable(work.load(Ordering::Acquire) as usize as *mut _);
         }
+        let fq = self.feed_qos.load(Ordering::Acquire) as usize as *mut shim::FeedQosCtx;
+        let _ = shim::feed_qos_apply(fq, false);
+        self.feed_applied.store(false, Ordering::Relaxed);
         // The shared recovery worker can be queued by the last RESTART event.
         // Flush it before checking the firmware's recovery phase and ring cursors.
         shim::work_flush(self.classic_recovery_work.load(Ordering::Acquire) as usize as *mut _);
@@ -11690,7 +11777,9 @@ impl Firmware {
 
     fn stage_a_resume_workers(&self) {
         if self.spec.is_classic() {
+            shim::work_enable(self.feed_work.load(Ordering::Acquire) as usize as *mut _);
             self.classic_power_service(false);
+            shim::delayed_work_arm(self.classic_scrub_work(), 1);
             return;
         }
         self.set_clpc_ctx(self.clpc_ctx.load(Ordering::Acquire) as usize as *mut _);
@@ -11756,7 +11845,7 @@ impl Firmware {
 
     /// Only after both RUN bits cleared and ps_gfx reached OFF. Settle the mailbox
     /// runtime-PM references without a second register access to the unpowered ASCs.
-    fn stage_a_park_sksm(&self) -> Result {
+    fn stage_a_park_sksm(&self, allow_live: bool) -> Result {
         for mbox in [self.mbox_sec, self.mbox_pri] {
             // SAFETY: the provider owns this live mailbox and commit stopped its CPU.
             to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(mbox.cast()) })?;
@@ -11766,11 +11855,9 @@ impl Firmware {
         self.sksm_comp_graphs.lock().clear();
         self.sksm_render_graphs.lock().graphs.clear();
         self.killed_sched_pages.lock().pages.clear();
-        let pool = self.pool.inner.lock();
-        if pool.cached.total_objs != pool.cached_retained.len() {
+        if !allow_live && !self.pool.all_cached_retained() {
             return Err(EBUSY);
         }
-        drop(pool);
         self.stage_a_sksm_rings(false)
     }
 
@@ -11827,23 +11914,85 @@ impl Firmware {
         self.sksm_tx.lock().control_released = 0;
         self.sksm_compute_active.store(false, Ordering::Release);
         self.reset_sksm_statistics();
+        self.sleep_epoch.fetch_add(1, Ordering::AcqRel);
         self.stage_a_resume_workers();
         Ok(())
     }
 
-    /// PM `.prepare`: refuse unarmed firmware sleep and `s2idle` when armed; when armed and
-    /// quiescent on a genuine firmware sleep, pause workers and register the commit-time stop.
+    /// Stage C: pause new kick admissions and wait up to 3 s for active kicks and in-flight
+    /// firmware work to drain before committing a live-client deep sleep.
+    fn stage_c_drain(&self) -> Result {
+        const DRAIN_BUDGET_MS: u32 = 3_000;
+        const DRAIN_TICK_MS: u32 = 5;
+
+        self.sleep_paused.store(true, Ordering::Release);
+        /* Pair with `kick_gate`'s `kick_in_flight.fetch_add(AcqRel)` + `sleep_paused.load`. */
+        core::sync::atomic::fence(Ordering::SeqCst);
+
+        let mut waited_ms: u32 = 0;
+        loop {
+            if !self.is_healthy() || self.stopped() {
+                self.sleep_paused.store(false, Ordering::Release);
+                self.progress.notify();
+                return Err(EIO);
+            }
+            if self.kick_in_flight.load(Ordering::Acquire) == 0 && !self.any_work_in_flight() {
+                return Ok(());
+            }
+            if waited_ms >= DRAIN_BUDGET_MS {
+                self.sleep_paused.store(false, Ordering::Release);
+                self.progress.notify();
+                return Err(EBUSY);
+            }
+            fsleep(Delta::from_millis(i64::from(DRAIN_TICK_MS)));
+            waited_ms += DRAIN_TICK_MS;
+        }
+    }
+
+    /// PM `.prepare`: allow automatic live-client deep sleep on supported HAL200 devices
+    /// after draining active work; preserve strict armed zero-client Stage A/B elsewhere.
     pub(crate) fn stage_a_prepare(&self) -> Result {
         let via_fw = shim::pm_suspend_via_firmware();
+        let allow_auto_live = via_fw
+            && crate::sleep::live_clients_supported(self.spec)
+            && self.stage_a_available();
+        let paused_live = if allow_auto_live && self.stage_a.lock().allows_open() {
+            self.stage_c_drain()?;
+            true
+        } else {
+            false
+        };
         let action = {
             let mut g = self.stage_a.lock();
             let q = self.stage_a_quiescence();
-            g.begin_prepare(via_fw, q, shim::sleep_resume_count())?
+            match g.begin_prepare_live(via_fw, q, shim::sleep_resume_count(), allow_auto_live) {
+                Ok(act) => act,
+                Err(e) => {
+                    drop(g);
+                    if paused_live {
+                        self.sleep_paused.store(false, Ordering::Release);
+                        self.progress.notify();
+                    }
+                    return Err(e);
+                }
+            }
         };
         match action {
-            crate::sleep::PrepareAction::SkipNonFirmware => Ok(()),
-            crate::sleep::PrepareAction::KeepParked => shim::sleep_power_lower(self.raw_dev)
-                .inspect_err(|_| self.stage_a.lock().park_failed()),
+            crate::sleep::PrepareAction::SkipNonFirmware => {
+                if paused_live {
+                    self.sleep_paused.store(false, Ordering::Release);
+                    self.progress.notify();
+                }
+                Ok(())
+            }
+            crate::sleep::PrepareAction::KeepParked => {
+                let res = shim::sleep_power_lower(self.raw_dev);
+                if res.is_err() {
+                    self.stage_a.lock().park_failed();
+                    self.fail_stop("Stage A dark-wake re-sleep power lower failed");
+                }
+                res
+            }
             crate::sleep::PrepareAction::ArmCommitStop { .. } => {
                 /* Pause periodic workers so nothing touches registers or rings during suspend. */
                 shim::delayed_work_cancel(
@@ -11852,6 +12001,13 @@ impl Firmware {
                 );
                 shim::delayed_work_cancel(self.classic_power_work());
                 shim::delayed_work_cancel(self.classic_scrub_work());
+                if self.spec.is_classic() {
+                    shim::work_disable(self.feed_work.load(Ordering::Acquire) as usize as *mut _);
+                    let fq = self.feed_qos.load(Ordering::Acquire) as usize
+                        as *mut shim::FeedQosCtx;
+                    let _ = shim::feed_qos_apply(fq, false);
+                    self.feed_applied.store(false, Ordering::Relaxed);
+                }
                 // Only SKSM installs a RegionC effort pointer. Classic keeps the same CLPC
                 // context across abort and restart, with no pending work or PMGR busy vote.
                 shim::clpc_quiesce(self.clpc_ctx.load(Ordering::Acquire) as usize as *mut _);
@@ -11859,7 +12015,7 @@ impl Firmware {
                 if !self.spec.is_classic() {
                     self.stage_a_pause_sksm();
                 }
-                match self.stage_a_register_stop() {
+                match self.stage_a_register_stop(paused_live) {
                     Ok(commit) => {
                         self.stage_a_commit
                             .store(commit as usize as u64, Ordering::Release);
@@ -11868,6 +12024,10 @@ impl Firmware {
                     Err(e) => {
                         self.stage_a_resume_workers();
                         self.stage_a.lock().abort_prepare_before_commit();
+                        if paused_live {
+                            self.sleep_paused.store(false, Ordering::Release);
+                            self.progress.notify();
+                        }
                         Err(e)
                     }
                 }
@@ -11879,17 +12039,20 @@ impl Firmware {
     /// evidence (`pm_resume_via_firmware()` + resume counter advance), and warm-restart firmware.
     pub(crate) fn stage_a_complete(&self) {
         let commit = self.stage_a_commit.swap(0, Ordering::AcqRel) as usize as *mut c_void;
+        let auto_live = self.stage_a.lock().is_auto_live();
         let mut saved_ps = self.stage_a_saved_ps.load(Ordering::Acquire);
         let (commit_ran, commit_ok) = if commit.is_null() {
             (false, false)
         } else {
             let (ran, ok) = shim::sleep_commit_finish(commit, &mut saved_ps);
             let stopped = ran && ok
-                && (self.spec.is_classic() || self.stage_a_park_sksm().is_ok());
+                && (self.spec.is_classic() || self.stage_a_park_sksm(auto_live).is_ok());
             if stopped {
                 // The atomic stop cannot sleep. Drain retained mappings here only after
                 // RTKit idle, ASC RUN clear and GFX power-off have all been confirmed.
-                self.pool.release_cached();
+                if self.pool.all_cached_retained() {
+                    self.pool.release_cached();
+                }
                 self.stage_a_saved_ps.store(saved_ps, Ordering::Release);
             }
             (ran, stopped)
@@ -11908,7 +12071,11 @@ impl Firmware {
         match action {
             crate::sleep::CompleteAction::Noop
             | crate::sleep::CompleteAction::DeferDarkWake => {}
-            crate::sleep::CompleteAction::AbortedBeforeStop => self.stage_a_resume_workers(),
+            crate::sleep::CompleteAction::AbortedBeforeStop => {
+                self.stage_a_resume_workers();
+                self.sleep_paused.store(false, Ordering::Release);
+                self.progress.notify();
+            }
             crate::sleep::CompleteAction::PinFailed { reason } => {
                 if !self.raw_dev.is_null() {
                     // SAFETY: `raw_dev` is live for `Firmware` lifetime.
@@ -11920,6 +12087,9 @@ impl Firmware {
                         reason,
                     );
                 }
+                self.fail_stop(reason);
+                self.sleep_paused.store(false, Ordering::Release);
+                self.progress.notify();
             }
             crate::sleep::CompleteAction::WarmRestart { generation } => {
                 let res = if self.spec.is_classic() {
@@ -11929,6 +12099,11 @@ impl Firmware {
                 };
                 let ok = res.is_ok();
                 self.stage_a.lock().finish_restart(ok);
+                if !ok {
+                    self.fail_stop("Stage A/C S2R warm restart failed");
+                }
+                self.sleep_paused.store(false, Ordering::Release);
+                self.progress.notify();
                 if !self.raw_dev.is_null() {
                     // SAFETY: `raw_dev` is live for `Firmware` lifetime.
                     let dev: &kernel::device::Device =
@@ -12022,7 +12197,10 @@ impl Firmware {
                 }
             }
         }
-        self.classic_power_service(false);
+        /* Advance reset_gen so every live VM's ClassicRenderPool scrubs pass slots and emits
+         * fresh InitBM on its first post-wake render (stock g16/pools.rs:invalidate()). */
+        self.reset_gen.fetch_add(1, Ordering::AcqRel);
+        self.stage_a_resume_workers();
         Ok(())
     }
 
@@ -12036,6 +12214,8 @@ impl Firmware {
             shim::stage_a_sysfs_unregister(self.raw_dev);
         }
         let was_healthy = self.healthy.swap(false, Ordering::AcqRel);
+        self.sleep_paused.store(false, Ordering::Release);
+        self.progress.notify();
         let pending_commit = self.stage_a_commit.swap(0, Ordering::AcqRel) as usize as *mut c_void;
         if !pending_commit.is_null() {
             let mut saved = 0u32;
