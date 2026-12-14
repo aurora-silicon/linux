@@ -839,6 +839,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *a, char 
 	n = sysfs_emit(buf,
 		       "admitted=%u enabled=%u faulted=%u stopped=%u suspended=%u why=%s\n"
 		       "raised=%u on=%#llx word=%#llx initial=%#llx writes=%llu all=%u clients=%u confirm=%u\n"
+		       "ps_mask=%#llx ps_claimed=%#llx\n"
 		       "dvfs_state=%#llx/%#llx/%#llx/%#llx\n"
 		       "raises=%llu drops=%llu rate_limited=%llu superseded=%llu\n"
 		       "raise_confirmed=%llu raise_unconfirmed=%llu drop_confirmed=%llu drop_unconfirmed=%llu last_confirm_us=%llu\n"
@@ -847,6 +848,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *a, char 
 		       f->admitted, f->enabled, f->faulted, f->stopped, f->suspended, f->why ?: "-",
 		       f->gov.raised, f->on, f->word, f->initial, f->writes,
 		       f->all, f->all ? f->layout.clients : 1, f->confirm,
+		       f->ps_mask, f->ps_claimed,
 		       f->resp[0], f->resp[1], f->resp[2], f->resp[3],
 		       f->raises, f->drops, f->gov.rate_limited, f->superseded,
 		       f->raise_ok, f->raise_unconfirmed, f->drop_ok, f->drop_unconfirmed,
