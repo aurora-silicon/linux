@@ -9,7 +9,7 @@ use super::v27_2_render::EncodeError;
 /// RTKit doorbell message tags for firmware 27.2 submission and device-control rings.
 pub(crate) const MSG_TX_DOORBELL: u64 = 0x8300_0000_0000_0000;
 pub(crate) const MSG_FWCTL: u64 = 0x8400_0000_0000_0000;
-pub(crate) const DOORBELL_DEVCTRL: u64 = 0x10;
+pub(crate) const DOORBELL_DEVCTRL: u64 = 0x11;
 
 /// Data master and priority group indices matching the 27.2 channel directory.
 pub(crate) const TILER: usize = 0;
@@ -33,9 +33,9 @@ pub(crate) const EVENT_RING: usize = 13;
 pub(crate) const LOG_RINGS: usize = 14;
 pub(crate) const TRACE_RING: usize = 15;
 pub(crate) const STATISTICS_RING: usize = 16;
-pub(crate) const LOG_THREADS: usize = 6;
+pub(crate) const LOG_THREADS: usize = 9;
 pub(crate) const RX_RECORD_BYTES: usize = 0x48;
-pub(crate) const TX_SUBMISSION_BYTES: usize = 0x20;
+pub(crate) const TX_SUBMISSION_BYTES: usize = 0x18;
 pub(crate) const RING_RECORDS: u32 = 256;
 pub(crate) const TRACE_RECORDS: u32 = 512;
 
@@ -729,8 +729,9 @@ mod tests {
         assert_eq!(get64(&ctrl, 0x18), 0x1040);
 
         assert_eq!(channel_allocation_size(0), Some(0x30));
-        assert_eq!(channel_allocation_size(1), Some(256 * 0x20));
+        assert_eq!(channel_allocation_size(1), Some(256 * 0x18));
         assert_eq!(channel_allocation_size(25), Some(0x4000));
+        assert_eq!(channel_allocation_size(28), Some(9 * 0x30));
         assert_eq!(channel_allocation_size(31), Some(512 * 0x48));
         assert_eq!(channel_allocation_size(34), None);
     }
