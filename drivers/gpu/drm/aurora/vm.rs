@@ -58,9 +58,10 @@ pub(crate) const COMPUTE_LIST_BYTES: usize = 0x0000_4000; /* 16 KiB (16 x 64 B r
 /// UMA freelist seeds: one per 4 KiB of the 32 MiB pool.
 const UMA_SEEDS: usize = COMPUTE_POOL_BYTES / 0x1000;
 const COMPUTE_PREEMPT_BYTES: usize = 0x0000_4000;
+const MAX_COMPUTE_PREEMPT_BYTES: usize = 0x0000_8000; /* 32 KiB (8 clusters, G15D) */
 const COMPUTE_AUX_BYTES: usize = 0x0000_4000;
 const COMPUTE_CTX_STORE_BYTES: usize = 0x0004_0000; /* 256 KiB (<=2 clusters) */
-const MAX_COMPUTE_CTX_STORE_BYTES: usize = 0x0008_0000; /* 512 KiB (4 clusters, G15C) */
+const MAX_COMPUTE_CTX_STORE_BYTES: usize = 0x0010_0000; /* 1 MiB (8 clusters, G15D) */
 const C_POOL_GVA: u64 = 0x70_0400_0000;
 const C_STATE_GVA: u64 = 0x70_0600_0000;
 const C_LIST_GVA: u64 = 0x70_0602_0000;
@@ -116,11 +117,12 @@ pub(crate) const CLASSIC_RENDER_POOL_BYTES: usize = {
         + CLASSIC_RENDER_SLOTS * slot
 };
 
-/// Shmem bytes of one VM's Classic compute pool for a given seed count and context-store size.
-const fn classic_compute_vm_bytes(seeds: u32, ctx_bytes: usize) -> usize {
+/// Shmem bytes of one VM's Classic compute pool for a given seed count, preemption buffer,
+/// and context-store size.
+const fn classic_compute_vm_bytes(seeds: u32, preempt_bytes: usize, ctx_bytes: usize) -> usize {
     let pool_bytes = (seeds as u64 * crate::rt::classic::SEED_BYTES) as usize;
     let state_bytes = crate::rt::classic::freelist_bytes(seeds) as usize;
-    pool_bytes + state_bytes + COMPUTE_LIST_BYTES + COMPUTE_PREEMPT_BYTES + ctx_bytes
+    pool_bytes + state_bytes + COMPUTE_LIST_BYTES + preempt_bytes + ctx_bytes
 }
 
 /* Each pass slot maps pre/heap/scene/aux/list/TPC/tilemap inside its first 3.5 MiB:
@@ -150,8 +152,13 @@ pub(crate) const CLASSIC_RENDER_CLIENT_RANGES: [(u64, u64); 6 + CLASSIC_RENDER_S
 
 /// Every client-VM range of a VM's private Classic compute pool (`ensure_classic_compute_mapped`),
 /// parameterized by the family's base UMA pool seeds (8192 = 32 MiB on 1/2 clusters; 32768 =
-/// 128 MiB on G15C) and context-store size (256 KiB on 1/2 clusters; 512 KiB on 4 clusters).
-pub(crate) const fn classic_compute_client_ranges(seeds: u32, ctx_bytes: usize) -> [(u64, u64); 6] {
+/// 128 MiB on G15C/G15D), preemption buffer size (16 KiB on <=4 clusters; 32 KiB on 8 clusters),
+/// and context-store size (256 KiB on 1/2 clusters; 512 KiB on 4 clusters; 1 MiB on 8 clusters).
+pub(crate) const fn classic_compute_client_ranges(
+    seeds: u32,
+    preempt_bytes: usize,
+    ctx_bytes: usize,
+) -> [(u64, u64); 6] {
     let pool_bytes = seeds as u64 * crate::rt::classic::SEED_BYTES;
     let state_gva = C_POOL_GVA + pool_bytes;
     let state_bytes = crate::rt::classic::freelist_bytes(seeds);
@@ -163,14 +170,18 @@ pub(crate) const fn classic_compute_client_ranges(seeds: u32, ctx_bytes: usize) 
         (C_POOL_GVA, pool_bytes),
         (state_gva, state_bytes),
         (list_gva, COMPUTE_LIST_BYTES as u64),
-        (preempt_gva, COMPUTE_PREEMPT_BYTES as u64),
+        (preempt_gva, preempt_bytes as u64),
         (ctx_gva, ctx_bytes as u64),
         (aux_gva, COMPUTE_AUX_BYTES as u64),
     ]
 }
 
 const _: () = {
-    let base = classic_compute_client_ranges(UMA_SEEDS as u32, COMPUTE_CTX_STORE_BYTES);
+    let base = classic_compute_client_ranges(
+        UMA_SEEDS as u32,
+        COMPUTE_PREEMPT_BYTES,
+        COMPUTE_CTX_STORE_BYTES,
+    );
     assert!(
         base[0].0 == C_POOL_GVA
             && base[1].0 == C_STATE_GVA
@@ -179,8 +190,13 @@ const _: () = {
             && base[4].0 == C_CTX_STORE_GVA
             && base[5].0 == C_AUX_GVA
     );
-    let g15c = classic_compute_client_ranges(32768, 0x8_0000);
-    assert!(g15c[4].0 + g15c[4].1 <= R_POOL_GVA);
+    let g15d = classic_compute_client_ranges(
+        32768,
+        MAX_COMPUTE_PREEMPT_BYTES,
+        MAX_COMPUTE_CTX_STORE_BYTES,
+    );
+    assert!(g15d[3].0 + g15d[3].1 <= g15d[5].0);
+    assert!(g15d[4].0 + g15d[4].1 <= R_POOL_GVA);
 };
 
 #[derive(Copy, Clone)]
@@ -445,16 +461,19 @@ const _: () = assert!(
 /* Both units' windows fit before 0x70_8000_0000 and their records before the PB heap. */
 const _: () = assert!(
     classic_scs_pool_gva(CLASSIC_SCS_UNITS) <= 0x70_8000_0000
+        && C_PREEMPT_OFF + MAX_COMPUTE_PREEMPT_BYTES as u64 <= C_AUX_OFF
         && classic_scs_records_gva(CLASSIC_SCS_UNITS - 1)
             + C_CTX_STORE_OFF
             + MAX_COMPUTE_CTX_STORE_BYTES as u64
             <= PB_HEAP_GVA
 );
 
-/// Every client-VM range of SCS unit `k` with a pool of `seeds` and context store `ctx_bytes`.
-pub(crate) const fn classic_scs_ranges_with_ctx(
+/// Every client-VM range of SCS unit `k` with a pool of `seeds`, preemption buffer
+/// `preempt_bytes`, and context store `ctx_bytes`.
+pub(crate) const fn classic_scs_ranges_with_sizes(
     k: usize,
     seeds: u32,
+    preempt_bytes: usize,
     ctx_bytes: usize,
 ) -> [(u64, u64); 6] {
     let pool = classic_scs_pool_gva(k);
@@ -464,10 +483,19 @@ pub(crate) const fn classic_scs_ranges_with_ctx(
         (pool, pool_bytes),
         (pool + pool_bytes, crate::rt::classic::freelist_bytes(seeds)),
         (r + C_LIST_OFF, COMPUTE_LIST_BYTES as u64),
-        (r + C_PREEMPT_OFF, COMPUTE_PREEMPT_BYTES as u64),
+        (r + C_PREEMPT_OFF, preempt_bytes as u64),
         (r + C_CTX_STORE_OFF, ctx_bytes as u64),
         (r + C_AUX_OFF, COMPUTE_AUX_BYTES as u64),
     ]
+}
+
+/// Every client-VM range of SCS unit `k` with a pool of `seeds` and context store `ctx_bytes`.
+pub(crate) const fn classic_scs_ranges_with_ctx(
+    k: usize,
+    seeds: u32,
+    ctx_bytes: usize,
+) -> [(u64, u64); 6] {
+    classic_scs_ranges_with_sizes(k, seeds, COMPUTE_PREEMPT_BYTES, ctx_bytes)
 }
 
 /// Every client-VM range of SCS unit `k` with a pool of `seeds` and the default 256 KiB context store.
@@ -2351,8 +2379,9 @@ impl Vm {
             return Ok(());
         }
         let seeds = self.spec.classic_compute_seeds();
+        let preempt_bytes = self.spec.classic_compute_preempt_bytes();
         let ctx_bytes = self.spec.classic_compute_ctx_bytes();
-        let ranges = classic_compute_client_ranges(seeds, ctx_bytes);
+        let ranges = classic_compute_client_ranges(seeds, preempt_bytes, ctx_bytes);
         let pool_bytes = usize::try_from(ranges[0].1)?;
         let state_bytes = usize::try_from(ranges[1].1)?;
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
@@ -2360,14 +2389,14 @@ impl Vm {
         let charge = ddev.registration_data_with(|reg| {
             gem::MemReservation::kernel(
                 &reg.ledger,
-                classic_compute_vm_bytes(seeds, ctx_bytes) as u64,
+                classic_compute_vm_bytes(seeds, preempt_bytes, ctx_bytes) as u64,
             )
         });
         let dev = bound_dev.as_raw();
         let pool = PinnedPages::new(dev, pool_bytes)?;
         let pool_state = PinnedPages::new(dev, state_bytes)?;
         let page_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
-        let preempt = PinnedPages::new(dev, COMPUTE_PREEMPT_BYTES)?;
+        let preempt = PinnedPages::new(dev, preempt_bytes)?;
         let context_store = PinnedPages::new(dev, ctx_bytes)?;
 
         /* Seed this VM's private pool_state (`seeds` x 4 KiB freelist entries) & page_list. */
@@ -2466,6 +2495,7 @@ impl Vm {
         }
         let ranges = classic_compute_client_ranges(
             self.spec.classic_compute_seeds(),
+            self.spec.classic_compute_preempt_bytes(),
             self.spec.classic_compute_ctx_bytes(),
         );
         Ok((
@@ -2516,13 +2546,14 @@ impl Vm {
         {
             return Err(E2BIG);
         }
+        let preempt_bytes = self.spec.classic_compute_preempt_bytes();
         let ctx_bytes = self.spec.classic_compute_ctx_bytes();
         let pool_bytes = usize::try_from(u64::from(seeds) * classic::SEED_BYTES)?;
         let freelist_bytes = usize::try_from(classic::freelist_bytes(seeds))?;
         let unit_bytes = pool_bytes
             + freelist_bytes
             + COMPUTE_LIST_BYTES
-            + COMPUTE_PREEMPT_BYTES
+            + preempt_bytes
             + ctx_bytes;
         /* A kernel object: counted towards the device's limit, never refused (`gem::Ledger`). */
         let charge = ddev.registration_data_with(|reg| {
@@ -2533,11 +2564,11 @@ impl Vm {
         let mut units = KVec::with_capacity(CLASSIC_SCS_UNITS, GFP_KERNEL)?;
         for k in 0..CLASSIC_SCS_UNITS {
             let [(pool_gva, _), (state_gva, _), (list_gva, _), ..] =
-                classic_scs_ranges_with_ctx(k, seeds, ctx_bytes);
+                classic_scs_ranges_with_sizes(k, seeds, preempt_bytes, ctx_bytes);
             let pool = PinnedPages::new(dev, pool_bytes)?;
             let freelist = PinnedPages::new(dev, freelist_bytes)?;
             let page_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
-            let preempt = PinnedPages::new(dev, COMPUTE_PREEMPT_BYTES)?;
+            let preempt = PinnedPages::new(dev, preempt_bytes)?;
             let context_store = PinnedPages::new(dev, ctx_bytes)?;
             Self::seed_uma_pool(&freelist, &page_list, pool_gva, seeds)?;
             /* Write-combined, as stock's unit records and UMA page (g16/slots.rs:306-313). */
@@ -2590,7 +2621,10 @@ impl Vm {
         let map_res: Result<u32> = (|| {
             let mut g = self.inner.lock();
             for (k, u) in set.units.iter().enumerate() {
-                for (&range, pages) in classic_scs_ranges_with_ctx(k, seeds, ctx_bytes).iter().zip([
+                for (&range, pages) in
+                    classic_scs_ranges_with_sizes(k, seeds, preempt_bytes, ctx_bytes)
+                        .iter()
+                        .zip([
                     u.pool.pages(),
                     u.freelist.pages(),
                     u.page_list.pages(),
@@ -2618,10 +2652,16 @@ impl Vm {
 
     /// Unmap every client range of the VM's Classic SCS units with pools of `seeds`.
     fn unmap_classic_scs(&self, seeds: u32) {
+        let preempt_bytes = self.spec.classic_compute_preempt_bytes();
         let ctx_bytes = self.spec.classic_compute_ctx_bytes();
         let mut ranges = [(0u64, 0u64); 6 * CLASSIC_SCS_UNITS];
         for (k, chunk) in ranges.chunks_mut(6).enumerate() {
-            chunk.copy_from_slice(&classic_scs_ranges_with_ctx(k, seeds, ctx_bytes));
+            chunk.copy_from_slice(&classic_scs_ranges_with_sizes(
+                k,
+                seeds,
+                preempt_bytes,
+                ctx_bytes,
+            ));
         }
         self.unmap_internal_ranges(&ranges);
     }
@@ -3781,6 +3821,7 @@ impl PinnedDrop for Vm {
         if let Some(_comp) = self.classic_compute_state.lock().take() {
             self.unmap_internal_ranges(&classic_compute_client_ranges(
                 self.spec.classic_compute_seeds(),
+                self.spec.classic_compute_preempt_bytes(),
                 self.spec.classic_compute_ctx_bytes(),
             ));
         }
