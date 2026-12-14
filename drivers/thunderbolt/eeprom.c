@@ -280,7 +280,10 @@ struct tb_drom_entry_port {
 	u8 unknown4:2;
 } __packed;
 
-/* USB4 product descriptor */
+/*
+ * USB4 product descriptor. Packed: it follows variable-length DROM entries, so
+ * it can start at any offset, and TID sits at an odd 16-bit boundary on the wire.
+ */
 struct tb_drom_entry_desc {
 	struct tb_drom_entry_header header;
 	u16 bcdUSBSpec;
@@ -289,7 +292,7 @@ struct tb_drom_entry_desc {
 	u16 bcdProductFWRevision;
 	u32 TID;
 	u8 productHWRevision;
-};
+} __packed;
 
 /**
  * tb_drom_read_uid_only() - Read UID directly from DROM

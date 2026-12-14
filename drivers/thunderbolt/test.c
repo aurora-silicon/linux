@@ -5747,11 +5747,17 @@ static void tb_test_standby_domain_lifecycle(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, bus_find_device_by_name(&tb_bus_type, NULL, dom_name));
 	KUNIT_EXPECT_NULL(test, bus_find_device_by_name(&tb_bus_type, NULL, host_name));
 
-	/* Re-adding reclaims the domain index freed on removal */
+	/*
+	 * Re-adding registers a fresh standby domain under the same parent. Its
+	 * index need not be the one just freed: with CONFIG_DEBUG_KOBJECT_RELEASE
+	 * the old domain's release (and its index) can still be pending here.
+	 */
 	sd = tb_standby_domain_add(parent, &info);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sd);
-	dom_dev = bus_find_device_by_name(&tb_bus_type, NULL, dom_name);
+	dom_dev = device_find_any_child(parent);
 	KUNIT_ASSERT_NOT_NULL(test, dom_dev);
+	KUNIT_EXPECT_STREQ(test, dom_dev->type->name, "thunderbolt_domain");
+	KUNIT_EXPECT_EQ(test, strncmp(dev_name(dom_dev), "domain", 6), 0);
 	put_device(dom_dev);
 	tb_standby_domain_remove(sd);
 	kunit_device_unregister(test, parent);
