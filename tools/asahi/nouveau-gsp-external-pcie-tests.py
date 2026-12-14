@@ -56,7 +56,7 @@ def extract_function(text: str, name: str) -> str:
 
 
 def extract_define(text: str, name: str) -> str:
-    m = re.search(rf"^#define\s+{name}\b.*$", text, re.M)
+    m = re.search(rf"^#define\s+{name}\b(?:.*\\\n)*.*$", text, re.M)
     if not m:
         raise RuntimeError(f"could not locate #define {name}")
     return m.group(0)
@@ -74,17 +74,30 @@ def build_source(mutation: str | None) -> str:
     fn_set_reg = extract_function(r535_src, "r535_gsp_rpc_set_registry")
     fn_r535_sysinfo = extract_function(r535_src, "r535_gsp_set_system_info")
     fn_r570_sysinfo = extract_function(r570_src, "r570_gsp_set_system_info")
-    def_cap = extract_define(r535_src, "NV_REG_RM_PCIE_LINK_SPEED_EXTERNAL_CAP")
+    def_lock = extract_define(r535_src, "NV_REG_RM_PCIE_LINK_SPEED_EXTERNAL_LOCK")
+    def_pwr = extract_define(r535_src, "NV_REG_PCIE_POWER_CONTROL_EXTERNAL_NO_ASPM")
+    def_r535_pdb = extract_define(r535_src, "NV_GSP_R535_CL_PDB_EXTERNAL_NO_SWITCH")
+    def_r570_pdb = extract_define(r570_src, "NV_GSP_R570_CL_PDB_EXTERNAL_NO_SWITCH")
 
     if mutation == "drop-external-facing-walk":
         old = "if (parent->external_facing || parent->untrusted)"
         if old not in fn_is_ext:
             raise RuntimeError("expected ancestor external_facing walk")
         fn_is_ext = fn_is_ext.replace(old, "if (0 && parent->external_facing && parent->untrusted)")
-    elif mutation == "drop-link-speed-cap":
-        old = 'if (nvkm_gsp_is_external_pcie(gsp) &&\n\t    !has_registry_key(gsp, "RMPcieLinkSpeed"))'
+    elif mutation == "drop-link-speed-lock":
+        old = 'if (!has_registry_key(gsp, "RMPcieLinkSpeed"))'
         if old not in fn_set_reg:
             raise RuntimeError("expected RMPcieLinkSpeed injection guard")
+        fn_set_reg = fn_set_reg.replace(old, "if (0)")
+    elif mutation == "allow-gen2-gen3-switch":
+        old = "0x800002AAU"
+        if old not in def_lock:
+            raise RuntimeError("expected 0x800002AAU external lock value")
+        def_lock = def_lock.replace(old, "0x800002A0U")
+    elif mutation == "drop-pcie-power-control":
+        old = 'if (!has_registry_key(gsp, "PCIEPowerControl"))'
+        if old not in fn_set_reg:
+            raise RuntimeError("expected PCIEPowerControl injection guard")
         fn_set_reg = fn_set_reg.replace(old, "if (0)")
     elif mutation == "drop-registry-dedup":
         old = '!has_registry_key(gsp, "RMPcieLinkSpeed")'
@@ -128,6 +141,7 @@ typedef u32 NvU32;
 typedef u64 NvU64;
 
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#define BIT_ULL(nr) (1ULL << (nr))
 #define container_of(ptr, type, member) \\
 	((type *)((char *)(ptr) - offsetof(type, member)))
 #define WARN_ON(x) (x)
@@ -299,6 +313,7 @@ static inline struct nvkm_gsp *nvkm_gsp(struct nvkm_subdev *subdev)
 }}
 
 #define nvkm_error(s, fmt, ...) ((void)(s))
+#define nvkm_info(s, fmt, ...) ((void)(s))
 
 static char *kstrdup(const char *s, int gfp)
 {{
@@ -347,7 +362,10 @@ static const struct nv_gsp_registry_entries r535_registry_entries[] = {{
 }};
 #define NV_GSP_REG_NUM_ENTRIES ARRAY_SIZE(r535_registry_entries)
 
-{def_cap}
+{def_lock}
+{def_pwr}
+{def_r535_pdb}
+{def_r570_pdb}
 
 static char *NVreg_RegistryDwords;
 
@@ -412,6 +430,7 @@ typedef struct {{
 	u32 PCIDeviceID;
 	u32 PCISubDeviceID;
 	u32 PCIRevisionID;
+	NvU64 clPdbProperties;
 	NvBool bGpuBehindBridge;
 	NvBool bUpstreamL0sUnsupported;
 	NvBool bUpstreamL1Unsupported;
@@ -538,18 +557,21 @@ int main(void)
 	gsp.func = &gsp_func;
 	assert(!nvkm_gsp_is_external_pcie(&gsp));
 
-	/* Internal GPU gets zero RMPcieLinkSpeed override and untouched sysinfo */
+	/* Internal GPU gets zero RMPcieLinkSpeed/PCIEPowerControl override and untouched sysinfo */
 	NVreg_RegistryDwords = NULL;
 	assert(r535_gsp_rpc_set_registry(&gsp) == 0);
 	assert(captured_reg_count == 3);
 	assert(count_reg_key("RMPcieLinkSpeed", NULL) == 0);
+	assert(count_reg_key("PCIEPowerControl", NULL) == 0);
 
 	assert(r535_gsp_set_system_info(&gsp) == 0);
+	assert(rpc_sysinfo_buf.clPdbProperties == 0);
 	assert(!rpc_sysinfo_buf.bGpuBehindBridge);
 	assert(!rpc_sysinfo_buf.bUpstreamL0sUnsupported);
 	assert(!rpc_sysinfo_buf.bUpstreamL1Unsupported);
 
 	assert(r570_gsp_set_system_info(&gsp) == 0);
+	assert(rpc_sysinfo_buf.clPdbProperties == 0);
 	assert(!rpc_sysinfo_buf.bGpuBehindBridge);
 	assert(!rpc_sysinfo_buf.bUpstreamL0sUnsupported);
 	assert(!rpc_sysinfo_buf.bUpstreamL1Unsupported);
@@ -573,41 +595,53 @@ int main(void)
 	gpu.present = true;
 	assert(nvkm_gsp_is_external_pcie(&gsp));
 
-	/* External GPU injects RMPcieLinkSpeed=0x800002A0U by default */
+	/* External GPU injects RMPcieLinkSpeed=0x800002AAU and PCIEPowerControl=0x3 */
 	NVreg_RegistryDwords = NULL;
 	assert(r535_gsp_rpc_set_registry(&gsp) == 0);
-	assert(captured_reg_count == 4);
+	assert(captured_reg_count == 5);
 	assert(count_reg_key("RMPcieLinkSpeed", &val) == 1);
-	assert(val == 0x800002A0U);
+	assert(val == 0x800002AAU);
+	assert(count_reg_key("PCIEPowerControl", &val) == 1);
+	assert(val == 0x00000003U);
 
 	/* User override via NVreg_RegistryDwords wins without duplicating the key */
-	NVreg_RegistryDwords = "RMPcieLinkSpeed=0x80000000";
+	NVreg_RegistryDwords = "RMPcieLinkSpeed=0x80000000;PCIEPowerControl=0x0";
 	assert(r535_gsp_rpc_set_registry(&gsp) == 0);
-	assert(captured_reg_count == 4);
+	assert(captured_reg_count == 5);
 	assert(count_reg_key("RMPcieLinkSpeed", &val) == 1);
 	assert(val == 0x80000000U);
+	assert(count_reg_key("PCIEPowerControl", &val) == 1);
+	assert(val == 0U);
 
 	/* Case-insensitive dedup + coexistence with unrelated user keys */
 	NVreg_RegistryDwords = "OtherKey=7; rmpcielinkspeed=0x0";
 	assert(r535_gsp_rpc_set_registry(&gsp) == 0);
-	assert(captured_reg_count == 5);
+	assert(captured_reg_count == 6);
 	assert(count_reg_key("RMPcieLinkSpeed", &val) == 1);
 	assert(val == 0U);
+	assert(count_reg_key("PCIEPowerControl", &val) == 1);
+	assert(val == 0x00000003U);
 
-	/* Unrelated user key still gets default RMPcieLinkSpeed=0x800002A0U */
+	/* Unrelated user key still gets defaults */
 	NVreg_RegistryDwords = "OtherKey=42";
 	assert(r535_gsp_rpc_set_registry(&gsp) == 0);
-	assert(captured_reg_count == 5);
+	assert(captured_reg_count == 6);
 	assert(count_reg_key("RMPcieLinkSpeed", &val) == 1);
-	assert(val == 0x800002A0U);
+	assert(val == 0x800002AAU);
+	assert(count_reg_key("PCIEPowerControl", &val) == 1);
+	assert(val == 0x00000003U);
 
-	/* External GPU populates GspSystemInfo bridge/ASPM flags on both r535 and r570 */
+	/* External GPU populates GspSystemInfo clPdbProperties & bridge/ASPM flags on r535 and r570 */
 	assert(r535_gsp_set_system_info(&gsp) == 0);
+	assert(rpc_sysinfo_buf.clPdbProperties ==
+	       (BIT_ULL(8) | BIT_ULL(9) | BIT_ULL(13) | BIT_ULL(14) | BIT_ULL(19)));
 	assert(rpc_sysinfo_buf.bGpuBehindBridge == 1);
 	assert(rpc_sysinfo_buf.bUpstreamL0sUnsupported == 1);
 	assert(rpc_sysinfo_buf.bUpstreamL1Unsupported == 1);
 
 	assert(r570_gsp_set_system_info(&gsp) == 0);
+	assert(rpc_sysinfo_buf.clPdbProperties ==
+	       (BIT_ULL(8) | BIT_ULL(9) | BIT_ULL(14) | BIT_ULL(15) | BIT_ULL(20)));
 	assert(rpc_sysinfo_buf.bGpuBehindBridge == 1);
 	assert(rpc_sysinfo_buf.bUpstreamL0sUnsupported == 1);
 	assert(rpc_sysinfo_buf.bUpstreamL1Unsupported == 1);
@@ -652,7 +686,9 @@ def main() -> int:
         "--mutation",
         choices=[
             "drop-external-facing-walk",
-            "drop-link-speed-cap",
+            "drop-link-speed-lock",
+            "allow-gen2-gen3-switch",
+            "drop-pcie-power-control",
             "drop-registry-dedup",
             "drop-r535-sysinfo-flags",
             "drop-r570-sysinfo-flags",

@@ -325,7 +325,9 @@ ASAHI_TESTS = {
                                    'drop-ioctl-unplug-guard'), out()),
     'nouveau-gsp-external-pcie-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-external-facing-walk',
-                                   'drop-link-speed-cap',
+                                   'drop-link-speed-lock',
+                                   'allow-gen2-gen3-switch',
+                                   'drop-pcie-power-control',
                                    'drop-registry-dedup',
                                    'drop-r535-sysinfo-flags',
                                    'drop-r570-sysinfo-flags',

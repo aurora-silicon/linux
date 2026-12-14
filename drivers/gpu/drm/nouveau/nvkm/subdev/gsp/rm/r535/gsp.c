@@ -605,12 +605,28 @@ static const struct nv_gsp_registry_entries r535_registry_entries[] = {
 #define NV_GSP_REG_NUM_ENTRIES ARRAY_SIZE(r535_registry_entries)
 
 /*
- * Cap GSP-RM PCIe link speed to Gen3 and lock at load on external-facing /
- * Thunderbolt-attached PCIe links to prevent Gen4 link-speed transitions from
- * resetting endpoint config space or hard-locking the host.
- * Bit 31: LOCK_AT_LOAD_ENABLE; bits 9:4: ALLOW_GEN{4,5,6}_DISABLE.
+ * Lock GSP-RM PCIe link speed at load and disable Gen2-Gen6 dynamic speed
+ * transitions on external-facing / Thunderbolt-attached PCIe links:
+ * dynamic speed switching and retraining initiated by GSP-RM (including
+ * Gen1 -> Gen3 when the upstream bridge target is Gen1, or Gen4 excursions)
+ * resets endpoint config space or hard-locks the host on TB5 bridges.
+ * Bit 31: LOCK_AT_LOAD_ENABLE; bits 9:0: ALLOW_GEN{2,3,4,5,6}_DISABLE.
  */
-#define NV_REG_RM_PCIE_LINK_SPEED_EXTERNAL_CAP	0x800002A0U
+#define NV_REG_RM_PCIE_LINK_SPEED_EXTERNAL_LOCK	0x800002AAU
+
+/*
+ * Override RM PCIe power control and disable RM-driven ASPM on external
+ * PCIe links (bit 0: ENABLE, bit 1: OVERRIDE_RM, bits 5:4: ASPM_FALSE).
+ */
+#define NV_REG_PCIE_POWER_CONTROL_EXTERNAL_NO_ASPM	0x00000003U
+
+/*
+ * GspSystemInfo.clPdbProperties bits for r535 (clSyncWithGsp_IMPL):
+ * disable chipset ASPM L0s/L1 and PCIe Gen speed switching on external
+ * tunneled bridges.
+ */
+#define NV_GSP_R535_CL_PDB_EXTERNAL_NO_SWITCH	\
+	(BIT_ULL(8) | BIT_ULL(9) | BIT_ULL(13) | BIT_ULL(14) | BIT_ULL(19))
 
 /**
  * strip - strips all characters in 'reject' from 's'
@@ -716,12 +732,22 @@ r535_gsp_rpc_set_registry(struct nvkm_gsp *gsp)
 		kfree(p);
 	}
 
-	if (nvkm_gsp_is_external_pcie(gsp) &&
-	    !has_registry_key(gsp, "RMPcieLinkSpeed")) {
-		ret = add_registry_num(gsp, "RMPcieLinkSpeed",
-				       NV_REG_RM_PCIE_LINK_SPEED_EXTERNAL_CAP);
-		if (ret)
-			goto fail;
+	if (nvkm_gsp_is_external_pcie(gsp)) {
+		if (!has_registry_key(gsp, "RMPcieLinkSpeed")) {
+			nvkm_info(&gsp->subdev,
+				  "external PCIe GPU: locking GSP-RM PCIe link speed (0x%08x)\n",
+				  NV_REG_RM_PCIE_LINK_SPEED_EXTERNAL_LOCK);
+			ret = add_registry_num(gsp, "RMPcieLinkSpeed",
+					       NV_REG_RM_PCIE_LINK_SPEED_EXTERNAL_LOCK);
+			if (ret)
+				goto fail;
+		}
+		if (!has_registry_key(gsp, "PCIEPowerControl")) {
+			ret = add_registry_num(gsp, "PCIEPowerControl",
+					       NV_REG_PCIE_POWER_CONTROL_EXTERNAL_NO_ASPM);
+			if (ret)
+				goto fail;
+		}
 	}
 
 	rpc = nvkm_gsp_rpc_get(gsp, NV_VGPU_MSG_FUNCTION_SET_REGISTRY, gsp->registry_rpc_size);
@@ -949,6 +975,7 @@ r535_gsp_set_system_info(struct nvkm_gsp *gsp)
 	info->pciConfigMirrorBase = device->pci->func->cfg.addr;
 	info->pciConfigMirrorSize = device->pci->func->cfg.size;
 	if (nvkm_gsp_is_external_pcie(gsp)) {
+		info->clPdbProperties |= NV_GSP_R535_CL_PDB_EXTERNAL_NO_SWITCH;
 		info->bGpuBehindBridge = !!pci_upstream_bridge(pdev->pdev);
 		info->bUpstreamL0sUnsupported = true;
 		info->bUpstreamL1Unsupported = true;
