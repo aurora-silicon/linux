@@ -7486,9 +7486,12 @@ impl Firmware {
         }
         let [enable_off, target_off, reason_off] = power::m5_power_target_words(false);
         let mut guard = self.m5_power_cap.lock();
-        // SAFETY: `sc` points into live M5 `priv_cluster` (`status_config`, `>= 0x6c0` bytes) and
-        // `rc` points into live M5 `RegionC` (`0x1ca0` bytes).
+        let rc_line = power::REGION_C_POWER_BUDGET & !63;
+        // SAFETY: `sc` points into live WC M5 `priv_cluster` (`status_config`, `>= 0x6c0` bytes)
+        // and `rc` points into live cacheable M5 `RegionC` (`0x1ca0` bytes). Invalidate the
+        // Region C cacheline before sampling so any firmware/initdata rewrite is observed.
         let (status_mw, rc_mw) = unsafe {
+            shim::flush_inval_range(rc.add(rc_line), 64);
             (
                 u32::from_le(core::ptr::read_volatile(sc.add(target_off).cast::<u32>())),
                 u32::from_le(core::ptr::read_volatile(
@@ -7497,9 +7500,8 @@ impl Firmware {
             )
         };
         let writes = guard.evaluate(cap_mw, status_mw, rc_mw);
-        let mut wrote = false;
         if let Some((target_mw, reason)) = writes.status_target {
-            // SAFETY: offsets `[0x150, 0x154, 0x16c]` lie inside M5 `status_config`.
+            // SAFETY: offsets `[0x150, 0x154, 0x16c]` lie inside WC M5 `status_config`.
             unsafe {
                 core::ptr::write_volatile(sc.add(target_off).cast::<u32>(), target_mw.to_le());
                 core::ptr::write_volatile(sc.add(reason_off).cast::<u32>(), reason.to_le());
@@ -7509,20 +7511,18 @@ impl Firmware {
             unsafe {
                 core::ptr::write_volatile(sc.add(enable_off).cast::<u32>(), 1u32.to_le());
             }
-            wrote = true;
+            shim::dsb_sy();
         }
         if let Some(budget_mw) = writes.region_c_budget {
-            // SAFETY: `REGION_C_POWER_BUDGET` (`0x88`) lies inside M5 `RegionC`.
+            // SAFETY: `REGION_C_POWER_BUDGET` (`0x88`) lies inside cacheable M5 `RegionC`; clean
+            // its 64-byte cacheline (`0x80..0xbf`) to PoC so the non-coherent ASC observes it.
             unsafe {
                 core::ptr::write_volatile(
                     rc.add(power::REGION_C_POWER_BUDGET).cast::<u32>(),
                     budget_mw.to_le(),
                 );
+                shim::clean_range(rc.add(rc_line), 64);
             }
-            wrote = true;
-        }
-        if wrote {
-            shim::dsb_sy();
         }
         self.m5_cap_active
             .store(guard.is_active(), Ordering::Release);
@@ -12004,6 +12004,8 @@ impl Firmware {
         self.abort_all_slots(ENODEV);
         self.set_pmp_floor_busy(false);
         self.service_m5_power_cap(true);
+        self.m5_status_cfg_cpu.store(0, Ordering::Release);
+        self.sksm_policy_cpu.store(0, Ordering::Release);
         self.release_m5_gating_hold();
 
         let is_classic = self.spec.is_classic();
