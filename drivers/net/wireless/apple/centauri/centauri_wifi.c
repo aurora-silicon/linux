@@ -438,6 +438,31 @@ static void post_receive(struct centauri_wifi *wifi, unsigned int ring, u16 slot
 	put_unaligned_le32(slot + 1, descriptor + 12);
 }
 
+/*
+ * Post the consumed slots of @ring again. A descriptor's done flag can be
+ * visible before the firmware publishes the tail that releases its slot, and a
+ * head past that tail makes the firmware assert. Stop short of the tail; the
+ * next drain posts what is left.
+ */
+static bool refill_receive(struct centauri_wifi *wifi, unsigned int ring)
+{
+	bool posted = false;
+	u16 next;
+
+	/* Nothing was consumed yet, so no slot is owed. */
+	if (!wifi->rx_seen[ring])
+		return false;
+	while ((next = (wifi->rx_head[ring] + 1) % ring_size[ring]) != wifi->rx_next[ring] &&
+	       next != index_read(wifi, 1, ring)) {
+		post_receive(wifi, ring, wifi->rx_head[ring]);
+		wifi->rx_head[ring] = next;
+		dma_wmb();
+		index_write(wifi, 3, ring, next);
+		posted = true;
+	}
+	return posted;
+}
+
 static bool data_rx_frame(const u8 *packet, unsigned int capacity,
 			  unsigned int length, u32 footer, unsigned int *offset,
 			  unsigned int *frame_length)
@@ -1435,13 +1460,16 @@ static void drain_control(struct centauri_wifi *wifi, bool pm_command)
 	for (ring = 2; ring <= 4; ring++) {
 		unsigned int budget = ring_size[ring];
 
+		posted |= refill_receive(wifi, ring);
 		while (budget--) {
 			u16 slot = wifi->rx_next[ring], size, status, sequence;
 			u32 wire_command, command;
 			u8 *descriptor = wifi->a.window + TR_BASE + (ring - 1) * RING_SPAN + slot * 16;
 			u8 *packet = wifi->a.window + rx_buffer[ring] + slot * BUFFER_SIZE;
 
-			if (!(READ_ONCE(descriptor[15]) & 4))
+			/* A slot not posted again yet keeps its old done flag. */
+			if (slot == wifi->rx_head[ring] ||
+			    !(READ_ONCE(descriptor[15]) & 4))
 				break;
 			dma_rmb();
 			size = get_unaligned_le16(packet + 0x10);
@@ -1538,11 +1566,7 @@ static void drain_control(struct centauri_wifi *wifi, bool pm_command)
 				}
 			}
 		refill:
-			post_receive(wifi, ring, wifi->rx_head[ring]);
-			wifi->rx_head[ring] = (wifi->rx_head[ring] + 1) % ring_size[ring];
-			dma_wmb();
-			index_write(wifi, 3, ring, wifi->rx_head[ring]);
-			posted = true;
+			posted |= refill_receive(wifi, ring);
 		}
 	}
 	completions(wifi);
@@ -5746,7 +5770,8 @@ bool centauri_wifi_wowlan_event_pending(struct centauri *c)
 			u8 *descriptor = wifi->a.window + TR_BASE +
 					 (ring - 1) * RING_SPAN + slot * 16;
 
-			if (READ_ONCE(descriptor[15]) & 4) {
+			if (slot != wifi->rx_head[ring] &&
+			    READ_ONCE(descriptor[15]) & 4) {
 				pending = true;
 				break;
 			}
