@@ -221,6 +221,14 @@ struct gp100_clk {
 	bool pmu_nafll, nafll_dirty;
 };
 
+static u32 gp100_clk_therm_recover_khz(struct gp100_clk *clk, u32 next_cap,
+				       int temp_c)
+{
+	(void)clk;
+	(void)temp_c;
+	return next_cap;
+}
+
 static void gp100_clk_update_nafll_therm_cap_locked(struct gp100_clk *clk,
 						    int temp_c, u32 floor_khz)
 {

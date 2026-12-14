@@ -808,6 +808,42 @@ gp100_clk_update_nafll_therm_cap_locked(struct gp100_clk *clk, int temp_c,
 }
 
 /*
+ * When thermal recovery steps onto a higher quantized voltage rail (for
+ * example, 25 mV SOR PWM steps), advance the recovered cap to the top
+ * frequency already authorized by that quantized rail so a full voltage step
+ * is not wasted on partial frequency headroom.
+ */
+static u32
+gp100_clk_therm_recover_khz(struct gp100_clk *clk, u32 next_cap, int temp_c)
+{
+	struct nvkm_device *device = clk->base.subdev.device;
+	u32 lo_uv, max_uv, req_uv = 0, step_uv, vfe_khz = 0;
+
+	if (!device || !device->bios || !device->volt ||
+	    !nvkm_volt_can_set(device->volt))
+		return next_cap;
+
+	lo_uv = device->volt->min_uv ? device->volt->min_uv : clk->boot_uv;
+	max_uv = nvkm_volt_max_uv(device->volt, temp_c);
+	if (!lo_uv || max_uv < lo_uv)
+		return next_cap;
+
+	if (nvbios_vfe_gpc_min_uv(device->bios, next_cap, temp_c,
+				  lo_uv, max_uv, &req_uv))
+		return next_cap;
+
+	step_uv = nvkm_volt_round_uv(device->volt, req_uv);
+	if (!step_uv || step_uv > max_uv)
+		return next_cap;
+
+	if (nvbios_vfe_gpc_max_khz(device->bios, step_uv, temp_c, &vfe_khz))
+		return next_cap;
+
+	vfe_khz = min(vfe_khz, clk->hw_max_khz);
+	return max(next_cap, vfe_khz);
+}
+
+/*
  * Graduated thermal control around the target temperature: one step down
  * per guard poll while the GPU is at or above it, one step back up once the
  * GPU is a hysteresis band below, hold in between.
@@ -875,8 +911,13 @@ gp100_clk_update_therm_cap_locked(struct gp100_clk *clk, int temp_c)
 				  clk->therm_cap_khz / 2000);
 	} else if (temp_c <= soft_c - clk->therm_hyst_c &&
 		   clk->therm_cap_khz < clk->hw_max_khz) {
+		u32 next_cap;
+
 		clk->therm_cap_khz = min(clk->hw_max_khz,
 					 clk->therm_cap_khz + GP100_THERM_STEP_KHZ);
+		next_cap = gp100_clk_therm_recover_khz(clk, clk->therm_cap_khz,
+						       temp_c);
+		clk->therm_cap_khz = next_cap;
 	}
 }
 

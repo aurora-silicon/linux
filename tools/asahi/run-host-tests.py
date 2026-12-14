@@ -236,6 +236,12 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('keep-fb-null-intr',
                                    'keep-pmu-null-intr',
                                    'keep-therm-null-intr'), out()),
+    'nouveau-gp100-volt-round-tests.py': [(out(), PASS)]
+        + mutations('--mutate', ('ignore-sor-period',
+                                 'ignore-writable-guard',
+                                 'drop-round-uv-step',
+                                 'drop-max-uv-guard',
+                                 'drop-hw-max-clamp'), out()),
     'nouveau-gp10x-vfe-oc-tests.py': [(out(), PASS)]
         + mutations('--mutate', ('drop-factory-delta',
                                  'apply-delta-before-fmax',
