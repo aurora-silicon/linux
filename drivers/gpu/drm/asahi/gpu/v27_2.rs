@@ -92,8 +92,10 @@ pub(crate) struct BoardV27_2 {
     pub(crate) chip: &'static hw::HwConfigV27_2,
     /// The family's record layout.
     pub(crate) layout: &'static g14_v27_2_abi::Layout,
-    /// ID register +0x18 (G14X engine counts).
+    /// ID register +0x18 (G14X engine counts, G13 engine base nibbles).
     pub(crate) id_unk18: u32,
+    /// ID register +0x1c (G13 engine multiplier nibbles).
+    pub(crate) id_clusters: u32,
 }
 
 /// Firmware-visible facts of the root's queue that every compute command names.
@@ -1513,13 +1515,15 @@ impl RootV27_2 {
             return Err(EINVAL);
         }
         // Alarm sensors: the chip's fast-die selection per die, inside its sensor inventory (the
-        // 13.5 fast_sensor_mask_alt; a selection outside it is refused). The
-        // G13G/G14G layout holds one die of at most 32 sensors.
+        // 13.5 fast_sensor_mask_alt; a selection outside it is refused).
         let sensors = cfg.fast_sensor_mask;
         let inventory = cfg.fast_sensor_mask_alt;
-        if sensors[0] == 0 || (0..2).any(|die| (sensors[die] & !inventory[die]) != 0)
-            || (layout.die1_words.is_none()
-                && ((sensors[1] | inventory[1]) != 0 || ((sensors[0] | inventory[0]) >> 32) != 0)) {
+        if !g14_v27_2_abi::sensor_masks_valid(
+            sensors,
+            inventory,
+            layout.sensor_entries,
+            layout.die1_words.is_some(),
+        ) {
             return Err(EINVAL);
         }
         // The SRAM voltage of each operating point and voltage lane: published by the loader
@@ -1593,29 +1597,58 @@ impl RootV27_2 {
                 RegisterBaseV27_2::Sgx(offset) => board.sgx + offset,
             };
             let Some(va_offset) = reg.install else { continue; };
-            let subpage = physical as usize & mmu::UAT_PGMSK;
-            let span = (subpage + reg.size as usize + mmu::UAT_PGMSK) & !mmu::UAT_PGMSK;
+            let win = g14_v27_2_abi::register_window_layout(
+                physical,
+                reg.size,
+                reg.die_stride,
+                mmu::UAT_PGMSK,
+            )
+            .ok_or(EINVAL)?;
             let writable = mode(reg.slot) == 2;
-            let page_start = physical - subpage as u64;
+            let prot = if writable { mmu::PROT_FW_MMIO_RW } else { mmu::PROT_FW_MMIO_RO };
+            let page_start = physical - win.subpage as u64;
             let va = match va_offset {
                 0 => io_va,
                 offset => IOVA_KERN_MMIO_RANGE.start + offset,
             };
             let page = graph.uat.kernel_vm().map_io(
-                graph.dev.as_ref().as_ref(), va, page_start as usize, span,
-                if writable { mmu::PROT_FW_MMIO_RW } else { mmu::PROT_FW_MMIO_RO },
+                graph.dev.as_ref().as_ref(), va, page_start as usize, win.range_span, prot,
             )?;
-            if page.translate_offset(subpage)? != physical
-                || page.translate_offset(subpage + reg.size as usize - 1)? != physical + u64::from(reg.size) - 1 {
+            if page.translate_offset(win.subpage)? != physical
+                || page.translate_offset(win.subpage + reg.size as usize - 1)?
+                    != physical + u64::from(reg.size) - 1
+            {
                 return Err(EINVAL);
             }
-            write_record(&mut hw[TABLE_OFFSET + RECORD_BYTES * reg.slot..], physical,
-                page.iova() + subpage as u64, reg.size, reg.size, reg.relative, mode(reg.slot))
-                .map_err(|_| EINVAL)?;
-            if va_offset == 0 {
-                io_va = io_va.checked_add(span as u64).ok_or(EOVERFLOW)?;
-            }
+            let first_iova = page.iova() + win.subpage as u64;
             register_mappings.push(page, GFP_KERNEL)?;
+            if let Some(physical2) = win.second_physical {
+                let va2 = va.checked_add(win.range_span as u64).ok_or(EOVERFLOW)?;
+                let page2 = graph.uat.kernel_vm().map_io(
+                    graph.dev.as_ref().as_ref(), va2, physical2 as usize, win.range_span, prot,
+                )?;
+                if page2.iova() != va2
+                    || page2.translate_offset(0)? != physical2
+                    || page2.translate_offset(reg.size as usize - 1)?
+                        != physical2 + u64::from(reg.size) - 1
+                {
+                    return Err(EINVAL);
+                }
+                register_mappings.push(page2, GFP_KERNEL)?;
+            }
+            write_record(
+                &mut hw[TABLE_OFFSET + RECORD_BYTES * reg.slot..],
+                physical,
+                first_iova,
+                win.total_size,
+                win.range_size,
+                reg.relative,
+                mode(reg.slot),
+            )
+            .map_err(|_| EINVAL)?;
+            if va_offset == 0 {
+                io_va = io_va.checked_add(win.total_span as u64).ok_or(EOVERFLOW)?;
+            }
         }
         // The Fender SRAM the hardware block names (sgx_sram_ptr), in a mapping of its own,
         // apart from its register-table slot.
@@ -1690,13 +1723,19 @@ impl RootV27_2 {
         if g13 {
             // Inline words for G13 (T8103/T600x) firmware 27.2: derived from the 13.5
             // configuration and the chip's register capabilities (no CRE on G13).
+            let g13_masks = g14_v27_2_abi::g13_kick_masks(board.id_unk18, board.id_clusters);
+            let [ta_mask, frag_mask, comp_mask] = if g13_masks.contains(&0) {
+                [3, 7, 7]
+            } else {
+                g13_masks
+            };
             for (at, v) in [
                 // Sleep/wake handler and RTKit power callback enables matching G14.
                 (0xfc0, 1u32), (0xfc4, 1), (0xfd8, 1), (0xfdc, 1), (0xfe4, 1), (0xfec, 24000),
                 (0xff0, 1), (0xff4, pwr.power_sample_period), (0xffc, 1), (0x1000, 1), (0x1004, 1),
                 (0x1020, 0x1f), (0x1050, 1), (0x1054, 1), (0x1068, 0x31), (0x1088, 1),
                 (0x10a4, id.num_frags * id.num_clusters),
-                (0x2664, cfg.max_num_gps), (0x2668, 3), (0x266c, 7), (0x2670, 7),
+                (0x2664, cfg.max_num_gps), (0x2668, ta_mask), (0x266c, frag_mask), (0x2670, comp_mask),
                 (0x2684, id.total_active_cores),
                 (0x268c, 1), (0x26a8, 0xe_0000),
                 (0x26b0, 1), (0x26b4, 1), (0x26b8, 0), (0x26c0, 1), (0x26c4, 1),
