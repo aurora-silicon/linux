@@ -1562,7 +1562,15 @@ pub(crate) struct ClassicPower {
     effective: u32,
     /// Set once the boot has published the start state.
     ready: bool,
+    /// Optional thermal cooling device + PMP/zone telemetry context (detached before drop).
+    cooling: *mut shim::CoolingCtx,
+    zone_backstop: power::ZoneBackstop,
+    last_cooling_ns: Option<u64>,
+    cached_cooling_level: u32,
 }
+
+// SAFETY: `cooling` is only accessed under `Firmware::classic_power` and cleared before teardown.
+unsafe impl Send for ClassicPower {}
 
 /// G17P core power held for a render pair's first registration (`Firmware::hold_render_power`),
 /// released on drop.
@@ -3886,6 +3894,10 @@ impl Firmware {
                     gov: Governor::new(power::FLOOR),
                     effective: 1,
                     ready: false,
+                    cooling: core::ptr::null_mut(),
+                    zone_backstop: power::ZoneBackstop::new(),
+                    last_cooling_ns: None,
+                    cached_cooling_level: 0,
                 }),
                 classic_power_work: AtomicU64::new(0),
                 classic_scrub_work: AtomicU64::new(0),
@@ -6674,12 +6686,6 @@ impl Firmware {
         self.power_epoch.elapsed().as_nanos() as u64
     }
 
-    /// The Classic governor's service (stock g16/power.rs:526-602 `service_power`, without the
-    /// thermal and CLPC ceilings: the ceiling is the board's top state). It runs before every
-    /// publication (`publishing`; stock g16/engine.rs:1194 then `stat_publish`, 4536), which then
-    /// counts as busy, and from `classic_power_work` while the governor has something to check.
-    /// A changed state is written to the three GLOBALS selectors before the publication's
-    /// doorbell.
     /// Report GPU busy/idle transitions to the Apple PMP memory floor on edges only (linux#5387).
     pub(crate) fn set_pmp_floor_busy(&self, busy: bool) {
         if self.pmp_floor_busy.swap(busy, Ordering::AcqRel) != busy {
@@ -6687,6 +6693,32 @@ impl Firmware {
         }
     }
 
+    /// Attach or detach the Classic thermal cooling / backstop context. Passing null clears the
+    /// pointer under `classic_power` so no concurrent governor pass can observe a freed context.
+    pub(crate) fn set_cooling_ctx(&self, cooling: *mut shim::CoolingCtx) {
+        let arm_poll = {
+            let mut p = self.classic_power.lock();
+            p.cooling = cooling;
+            p.last_cooling_ns = None;
+            if !cooling.is_null() {
+                p.zone_backstop = power::ZoneBackstop::new();
+                p.cached_cooling_level = power::COOLING_MAX;
+                let _ = shim::cooling_arm_startup(cooling);
+                self.classic_power_steady.store(0, Ordering::Release);
+                p.ready
+            } else {
+                p.cached_cooling_level = 0;
+                false
+            }
+        };
+        if arm_poll {
+            shim::delayed_work_arm(self.classic_power_work(), 1);
+        }
+    }
+
+    /// The Classic governor's service (stock g16/power.rs:526-602 `service_power`), applying both
+    /// thermal cooling (PMP / thermal-zone backstop + thermal framework cdev) and CLPC low-power
+    /// ceilings. Runs before every publication (`publishing`) and from `classic_power_work`.
     pub(crate) fn classic_power_service(&self, publishing: bool) {
         let now = self.power_now();
         /* Busy at the top state inside a window whose close is armed: the service would change
@@ -6694,12 +6726,47 @@ impl Firmware {
         if publishing && now < self.classic_power_steady.load(Ordering::Acquire) {
             return;
         }
+        let cooling_now = crate::fence::now_ns();
+        let clpc = self.clpc_ctx.load(Ordering::Acquire) as usize as *const shim::ClpcCtx;
+        let (cap_level, cap_max) = shim::clpc_power_cap_level(clpc);
         let mut p = self.classic_power.lock();
         if !p.ready {
             return;
         }
-        let limit = p.gov.top;
         let busy = p.gov.is_busy();
+        let cooling_ceil = if !p.cooling.is_null() {
+            /* Always sample before the first job after idle (drm/asahi #5529) and every
+             * SAMPLE_NS during sustained activity. */
+            if power::read_due(p.last_cooling_ns, cooling_now) || (publishing && !busy) {
+                let s = shim::cooling_sample(p.cooling, cooling_now, !busy && !publishing);
+                let level = if shim::cooling_has_pmp(p.cooling) {
+                    s.backstop.max(s.governor)
+                } else {
+                    let limits = s.limits_valid.then_some(power::ZoneLimits {
+                        release_mc: s.release_mc,
+                        hot_mc: s.hot_mc,
+                        critical_mc: s.critical_mc,
+                    });
+                    let z = p.zone_backstop.sample_cached(
+                        cooling_now,
+                        s.zone_seq,
+                        s.temperature,
+                        limits,
+                        s.err != 0,
+                        s.zone_reconfirm,
+                    );
+                    p.zone_backstop.observe(cooling_now, s.governor);
+                    z.max(s.governor)
+                };
+                p.cached_cooling_level = level;
+                p.last_cooling_ns = Some(cooling_now);
+            }
+            power::cooling_ceiling(p.gov.top, p.cached_cooling_level)
+        } else {
+            p.gov.top
+        };
+        let clpc_ceil = power::clpc_cap_ceiling(p.gov.top, cap_level, cap_max);
+        let limit = p.gov.top.min(cooling_ceil).min(clpc_ceil).max(1);
         let target = p.gov.govern(now, limit, busy);
         if target != p.effective {
             self.classic_publish_pstate(target);
@@ -6708,16 +6775,42 @@ impl Firmware {
         if publishing {
             p.gov.busy(now);
         }
-        let next = p.gov.next_check(now, limit);
+        let mut next = p.gov.next_check(now, limit);
+        if !p.cooling.is_null() {
+            /* Keep polling while idle at boot or during thermal recovery until the backstop
+             * confirms the temperature and releases its limit (drm/asahi #5529). */
+            let idle_poll_ns = if shim::cooling_has_pmp(p.cooling) {
+                let ms = shim::cooling_startup_poll_ms(p.cooling);
+                (ms > 0).then_some(u64::from(ms) * 1_000_000)
+            } else {
+                p.zone_backstop
+                    .is_unsettled()
+                    .then_some(power::ZONE_POLL_FAST_NS)
+            };
+            if let Some(ns) = idle_poll_ns {
+                next = Some(next.map_or(ns, |cur| cur.min(ns)));
+            }
+        }
         if let Some(ns) = next {
             shim::delayed_work_arm(
                 self.classic_power_work(),
                 ns.div_ceil(1_000_000).min(u64::from(u32::MAX)) as u32,
             );
         }
-        /* Set after the arm above: the window's close is pending whenever a publication skips. */
-        self.classic_power_steady
-            .store(p.gov.steady_until(limit).unwrap_or(0), Ordering::Release);
+        /* Set after the arm above: cap the fast-path horizon to SAMPLE_NS when thermal cooling
+         * is active so sustained bursts still re-sample telemetry every 5 ms. */
+        let steady = if limit < p.gov.top {
+            0
+        } else {
+            p.gov.steady_until(limit).map_or(0, |until| {
+                if !p.cooling.is_null() {
+                    until.min(now.wrapping_add(power::SAMPLE_NS))
+                } else {
+                    until
+                }
+            })
+        };
+        self.classic_power_steady.store(steady, Ordering::Release);
     }
 
     /// Every Classic submission retired: the governor's engine drained (stock g16/poll.rs:1886-

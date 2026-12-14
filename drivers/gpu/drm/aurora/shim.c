@@ -186,6 +186,8 @@ int aurora_shim_of_read_opp_cells(struct device *dev, const char *table, u64 *hz
 				  size_t max_count);
 int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out);
 bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx);
+u32 aurora_shim_clpc_power_cap_level(const struct aurora_clpc_ctx *ctx,
+				     u32 *max_level);
 void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr);
 void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_release_now(struct aurora_clpc_ctx *ctx);
@@ -3045,6 +3047,19 @@ int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out)
 bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx)
 {
 	return ctx && ctx->gpu;
+}
+
+u32 aurora_shim_clpc_power_cap_level(const struct aurora_clpc_ctx *ctx,
+				     u32 *max_level)
+{
+	unsigned int max_lvl = 0;
+	unsigned int lvl = 0;
+
+	if (ctx && ctx->gpu)
+		lvl = apple_clpc_gpu_power_cap_level(ctx->gpu, &max_lvl);
+	if (max_level)
+		*max_level = max_lvl;
+	return lvl;
 }
 
 void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr)
