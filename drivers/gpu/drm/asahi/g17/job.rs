@@ -135,6 +135,9 @@ pub(crate) struct Packet {
     _render_claim: Option<super::freelist::RenderClaim>,
     /// Number of render passes in the submit ioctl that created this packet.
     pub(crate) batch_renders: u16,
+    /// True if this render belongs to an independent multi-render burst in its
+    /// submit ioctl and may spread across a two-pair owner's sibling render pair.
+    pub(crate) independent_burst: bool,
     inputs: KVVec<Fence>,
     /// The submission's own input fences ([`super::sync_input::Inputs`]), unless compute sources
     /// take them over in firmware.
@@ -176,6 +179,7 @@ impl Packet {
         completion: Arc<Completion>,
         footprint: Option<Arc<super::hazard::Footprint>>,
         batch_renders: u16,
+        independent_burst: bool,
         inputs: KVVec<Fence>,
         shared_inputs: Option<super::sync_input::CommandInputs>,
         producers: Option<Producers>,
@@ -200,6 +204,7 @@ impl Packet {
             _claim: claim,
             _render_claim: render_claim,
             batch_renders,
+            independent_burst,
             inputs,
             shared_inputs,
             producers,
