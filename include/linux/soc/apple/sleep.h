@@ -458,7 +458,10 @@ bool apple_sleep_s2idle_apcie_lowered(void);
 bool apple_sleep_s2idle_ans_failed(void);
 int apple_sleep_pcie_pwren_arm(struct device_node *perst_np,
 			       const struct apple_sleep_pcie_pwren *desc);
-int apple_sleep_pcie_port_quiesce_arm(const struct apple_sleep_pcie_port_quiesce *desc);
+int apple_sleep_pcie_port_quiesce_arm(struct device_node *perst_np,
+				      const struct apple_sleep_pcie_port_quiesce *desc);
+int apple_sleep_pcie_wake_perst_arm(struct device_node *perst_np,
+				    int pin, bool active_low);
 #else
 static inline const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void) { return NULL; }
 static inline bool apple_sleep_smc_defer_notice(void) { return false; }
@@ -839,7 +842,15 @@ static inline int apple_sleep_pcie_pwren_arm(struct device_node *perst_np,
 }
 
 static inline int
-apple_sleep_pcie_port_quiesce_arm(const struct apple_sleep_pcie_port_quiesce *desc)
+apple_sleep_pcie_port_quiesce_arm(struct device_node *perst_np,
+				  const struct apple_sleep_pcie_port_quiesce *desc)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int
+apple_sleep_pcie_wake_perst_arm(struct device_node *perst_np,
+				int pin, bool active_low)
 {
 	return -EOPNOTSUPP;
 }

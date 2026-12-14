@@ -1193,6 +1193,11 @@ struct apple_sleep {
 #define SLEEP_PCIE_QUIESCE_MAX	4
 	struct apple_sleep_pcie_port_quiesce pcie_quiesce[SLEEP_PCIE_QUIESCE_MAX];
 	unsigned int npcie_quiesce;
+	struct {
+		int pin;
+		bool active_low;
+	} pcie_wake_perst[SLEEP_PCIE_QUIESCE_MAX];
+	unsigned int npcie_wake_perst;
 	unsigned int pcie_quiesce_l2_ok;
 	unsigned int pcie_quiesce_l2_timeout;
 	u32 pcie_quiesce_l2_timeout_mask;
@@ -1716,6 +1721,7 @@ static void apple_sleep_pcie_port_quiesce_clear(struct apple_sleep *s)
 		return;
 	spin_lock_irqsave(&apple_sleep_pcie_pwren_lock, flags);
 	s->npcie_quiesce = 0;
+	s->npcie_wake_perst = 0;
 	s->pcie_quiesce_l2_ok = 0;
 	s->pcie_quiesce_l2_timeout = 0;
 	s->pcie_quiesce_l2_timeout_mask = 0;
@@ -1737,7 +1743,8 @@ static void apple_sleep_pcie_port_quiesce_report(struct apple_sleep *s)
 			 s->pcie_quiesce_l2_ok);
 }
 
-int apple_sleep_pcie_port_quiesce_arm(const struct apple_sleep_pcie_port_quiesce *desc)
+int apple_sleep_pcie_port_quiesce_arm(struct device_node *perst_np,
+				      const struct apple_sleep_pcie_port_quiesce *desc)
 {
 	struct apple_sleep *s = READ_ONCE(apple_sleep);
 	unsigned long flags;
@@ -1746,6 +1753,11 @@ int apple_sleep_pcie_port_quiesce_arm(const struct apple_sleep_pcie_port_quiesce
 
 	if (!s || !desc || !desc->port || !desc->phy || !desc->pme_turn_off ||
 	    (!desc->port_refclk && !desc->pipe_rst) || !desc->port_perst)
+		return -EINVAL;
+	if (desc->perst_pin >= 0 &&
+	    (!s->pins || !s->pins_np || !perst_np || perst_np != s->pins_np ||
+	     (u32)desc->perst_pin >= s->npins ||
+	     test_bit(desc->perst_pin, s->pins_skip)))
 		return -EINVAL;
 
 	spin_lock_irqsave(&apple_sleep_pcie_pwren_lock, flags);
@@ -1765,6 +1777,40 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_sleep_pcie_port_quiesce_arm);
+
+int apple_sleep_pcie_wake_perst_arm(struct device_node *perst_np,
+				    int pin, bool active_low)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+	unsigned long flags;
+	unsigned int i;
+	int ret = 0;
+
+	if (!s || !s->pins || !s->pins_np)
+		return -EOPNOTSUPP;
+	if (!perst_np || perst_np != s->pins_np || pin < 0 ||
+	    (u32)pin >= s->npins || test_bit(pin, s->pins_skip))
+		return -EINVAL;
+
+	spin_lock_irqsave(&apple_sleep_pcie_pwren_lock, flags);
+	for (i = 0; i < s->npcie_wake_perst; i++) {
+		if (s->pcie_wake_perst[i].pin == pin) {
+			s->pcie_wake_perst[i].active_low = active_low;
+			goto out;
+		}
+	}
+	if (s->npcie_wake_perst >= SLEEP_PCIE_QUIESCE_MAX) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	s->pcie_wake_perst[s->npcie_wake_perst].pin = pin;
+	s->pcie_wake_perst[s->npcie_wake_perst].active_low = active_low;
+	s->npcie_wake_perst++;
+out:
+	spin_unlock_irqrestore(&apple_sleep_pcie_pwren_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_pcie_wake_perst_arm);
 
 int apple_sleep_pcie_pwren_arm(struct device_node *perst_np,
 			       const struct apple_sleep_pcie_pwren *desc)
@@ -1877,6 +1923,8 @@ static void apple_sleep_pcie_ports_quiesce(struct apple_sleep *s)
 		}
 
 		if (q->perst_pin >= 0 && s->pins &&
+		    (u32)q->perst_pin < s->npins &&
+		    !test_bit(q->perst_pin, s->pins_skip) &&
 		    (!s->soc->ps.gpio || sleep_ps_on(s, s->soc->ps.gpio))) {
 			void __iomem *reg = s->pins + PIN_REG(q->perst_pin);
 			bool high = !q->perst_active_low;
@@ -1992,6 +2040,20 @@ static bool apple_sleep_pcie_pwren_hold_perst(struct apple_sleep *s,
 	return false;
 }
 
+static bool apple_sleep_pcie_wake_hold_perst(struct apple_sleep *s,
+					     unsigned int pin, bool *high)
+{
+	unsigned int i;
+
+	for (i = 0; i < s->npcie_wake_perst; i++) {
+		if (s->pcie_wake_perst[i].pin == (int)pin) {
+			*high = !s->pcie_wake_perst[i].active_low;
+			return true;
+		}
+	}
+	return false;
+}
+
 /* Before any device suspends, with the pins' domain on. Skipped pins aren't read. */
 static void sleep_pins_save(struct apple_sleep *s)
 {
@@ -2034,7 +2096,8 @@ void apple_sleep_restore_pins(void)
 
 		if (test_bit(pin, s->pins_skip))
 			continue;
-		if (apple_sleep_pcie_pwren_hold_perst(s, pin, &perst_high))
+		if (apple_sleep_pcie_pwren_hold_perst(s, pin, &perst_high) ||
+		    apple_sleep_pcie_wake_hold_perst(s, pin, &perst_high))
 			want = (want & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |
 			       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |
 			       (perst_high ? PIN_DATA : 0);

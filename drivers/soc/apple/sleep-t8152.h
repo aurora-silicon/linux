@@ -373,6 +373,16 @@ static void t8152_pre_commit(struct apple_sleep *s)
 				 (unsigned long)(s->ps_aon_commit + s->soc->ps_aon_all.count));
 	dcache_clean_poc((unsigned long)t8152_psd_saved,
 			 (unsigned long)t8152_psd_saved + sizeof(t8152_psd_saved));
+	dcache_clean_poc((unsigned long)&t8152_psd_lowered,
+			 (unsigned long)(&t8152_psd_lowered + 1));
+	dcache_clean_poc((unsigned long)&t8152_psd_fail_mask,
+			 (unsigned long)(&t8152_psd_fail_mask + 1));
+	dcache_clean_poc((unsigned long)&t8152_awake_ret,
+			 (unsigned long)(&t8152_awake_ret + 1));
+	dcache_clean_poc((unsigned long)t8152_awake_resp,
+			 (unsigned long)t8152_awake_resp + sizeof(t8152_awake_resp));
+	dcache_clean_poc((unsigned long)t8152_psd_disp_rem,
+			 (unsigned long)t8152_psd_disp_rem + sizeof(t8152_psd_disp_rem));
 	dcache_clean_poc((unsigned long)&t8152_apcie_lane_cfg,
 			 (unsigned long)(&t8152_apcie_lane_cfg + 1));
 	dcache_clean_poc((unsigned long)&t8152_apcie_lane_cfg_valid,
@@ -627,16 +637,12 @@ static void t8152_wake(struct apple_sleep *s)
 	 * Deep sleep resets every AP pin (including PCIe CLKREQ# pinmux and
 	 * PERST#). Put them back now, before APCIe PHY wake prep and pcie-apple
 	 * noirq link retraining, since M5/M6 NVMe takes its own early-resume
-	 * path and does not call apple_sleep_restore_pins(). Keep internal PCIe
-	 * PERST# pins (AP GPIO 3 and 5) asserted low until pcie-apple brings up
-	 * refclk cleanly, matching T6050/macOS.
+	 * path and does not call apple_sleep_restore_pins(). Any internal PCIe
+	 * PERST# pins armed from DT via apple_sleep_pcie_wake_perst_arm() stay
+	 * asserted until pcie-apple brings up refclk cleanly.
 	 */
 	s->pins_lost = s->pins_saved_valid;
 	apple_sleep_restore_pins();
-	if (s->pins && s->npins > 5) {
-		writel(readl(s->pins + 4 * 3) & ~1U, s->pins + 4 * 3);
-		writel(readl(s->pins + 4 * 5) & ~1U, s->pins + 4 * 5);
-	}
 
 	/*
 	 * iBoot leaves the T8152 APCIe block with the AUS5 PHY gated/cold,
@@ -710,12 +716,8 @@ static void t8152_wake(struct apple_sleep *s)
 					readl_poll_timeout_atomic(phyphy + 8, v,
 								  (v & 0x10) == 0x10,
 								  1, APCIE_POLL_US);
-				if (!t8152_apcie_prep_ret) {
+				if (!t8152_apcie_prep_ret)
 					writel(readl(phyphy + 4) & ~0x20, phyphy + 4);
-					readl_poll_timeout_atomic(phyphy + 8, v,
-								  v & BIT(0),
-								  1, APCIE_POLL_US);
-				}
 			}
 			if (!t8152_apcie_prep_ret) {
 				writel(readl(s->apcie_phy + APCIE_PHY_COMMON) | BIT(0),

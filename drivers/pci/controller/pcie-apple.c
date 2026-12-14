@@ -10801,18 +10801,20 @@ static int apple_pcie_hib_dev_wakeup_check(struct pci_dev *pdev, void *data)
 	if (!device_may_wakeup(&pdev->dev))
 		return 0;
 	/*
-	 * brcmfmac unconditionally calls device_wakeup_enable() at attach even
-	 * when WoWLAN is unconfigured or unsupported in deep sleep, and
-	 * apple_centauri declares wakeup-source for s2idle Alpha MSI wake.
-	 * Only keep a radio rail powered across deep sleep when its DT node
-	 * declares wakeup-source and the platform relays radio wakes through
-	 * the SMC.
+	 * brcmfmac and r8169 unconditionally enable device wakeup at attach
+	 * even when deep-sleep wake is unsupported, and apple_centauri
+	 * declares wakeup-source for s2idle Alpha MSI wake. Only keep an
+	 * endpoint powered/unquiesced across deep sleep when its DT node
+	 * declares wakeup-source (and for radios, when the platform relays
+	 * radio wakes through the SMC).
 	 */
 	if (pdev->driver &&
-	    (!strcmp(pdev->driver->name, "brcmfmac") ||
-	     !strcmp(pdev->driver->name, "apple_centauri")) &&
-	    (!of_property_read_bool(pdev->dev.of_node, "wakeup-source") ||
-	     !apple_sleep_radio_wake_relayed()))
+	    (((!strcmp(pdev->driver->name, "brcmfmac") ||
+	       !strcmp(pdev->driver->name, "apple_centauri")) &&
+	      (!of_property_read_bool(pdev->dev.of_node, "wakeup-source") ||
+	       !apple_sleep_radio_wake_relayed())) ||
+	     (!strcmp(pdev->driver->name, "r8169") &&
+	      !of_property_read_bool(pdev->dev.of_node, "wakeup-source"))))
 		return 0;
 
 	*wake = true;
@@ -10872,7 +10874,7 @@ static void apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie)
 
 	if (!pcie->hw->port_pme_turn_off)
 		return;
-	if (!pcie->hw->refbuf_off && (!pcie->axi2af || !pcie->hw->port_refclk))
+	if (!pcie->hw->pipe_rst && (!pcie->axi2af || !pcie->hw->port_refclk))
 		return;
 
 	list_for_each_entry(port, &pcie->ports, entry) {
@@ -10888,15 +10890,13 @@ static void apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie)
 			.perst_pin = -1,
 			.pipe_rst = pcie->hw->pipe_rst,
 		};
+		struct device_node *perst_np = NULL;
 
 		if (!port->hib_link_up || !port->base || !port->phy)
 			continue;
-		if (!pcie->hw->refbuf_off &&
-		    apple_pcie_hib_port_wakeup_armed(pcie, port))
+		if (apple_pcie_hib_port_wakeup_armed(pcie, port))
 			continue;
-		if (pcie->hw->refbuf_off && port->idx != 2)
-			continue;
-		if (pcie->hw->refbuf_off && port->np) {
+		if (pcie->hw->pipe_rst && port->np) {
 			struct of_phandle_args reset_args;
 
 			if (!of_parse_phandle_with_args(port->np, "reset-gpios",
@@ -10906,11 +10906,26 @@ static void apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie)
 					desc.perst_pin = reset_args.args[0];
 					desc.perst_active_low =
 						!!(reset_args.args[1] & GPIO_ACTIVE_LOW);
+					perst_np = reset_args.np;
+					apple_sleep_pcie_wake_perst_arm(perst_np,
+									desc.perst_pin,
+									desc.perst_active_low);
+				} else {
+					of_node_put(reset_args.np);
 				}
-				of_node_put(reset_args.np);
 			}
 		}
-		apple_sleep_pcie_port_quiesce_arm(&desc);
+		/*
+		 * T8152 ports with an SMC warm-reset sequence (N1 radio) hang
+		 * sleep commit if driven through L2/PERST#/PIPE_RST quiesce;
+		 * only hold their PERST# on wake via apple_sleep_pcie_wake_perst_arm().
+		 */
+		if (pcie->hw->pipe_rst && port->hib_warm_reset.count) {
+			of_node_put(perst_np);
+			continue;
+		}
+		apple_sleep_pcie_port_quiesce_arm(perst_np, &desc);
+		of_node_put(perst_np);
 	}
 }
 
