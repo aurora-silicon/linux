@@ -181,6 +181,21 @@ pub(crate) struct ClassicRenderAcquire {
     pub(crate) aux_gva: u64,
 }
 
+/// RAII guard for a Classic G16G TTB1 firmware alias of a pass slot's TPC pages.
+/// Declared before `tpc: PinnedPages` so TTB1 is unmapped and TLB-invalidated before the
+/// physical pages are returned to the kernel allocator.
+struct ClassicTpcFwMapping {
+    fw: Arc<Firmware>,
+    gpu_va: u64,
+    size: usize,
+}
+
+impl Drop for ClassicTpcFwMapping {
+    fn drop(&mut self) {
+        self.fw.unmap_fw_pages(self.gpu_va, self.size);
+    }
+}
+
 /// One pass slot's objects, in pinned pages (`PinnedPages`) except the scenes.
 struct ClassicRenderPassSlot {
     pre0: PinnedPages,
@@ -189,6 +204,8 @@ struct ClassicRenderPassSlot {
     heap_meta: PinnedPages,
     aux: PinnedPages,
     scene_list: PinnedPages,
+    /* Dropped BEFORE `tpc` so TTB1 never retains dangling PTEs to freed TPC pages. */
+    _tpc_fw_map: Option<ClassicTpcFwMapping>,
     tpc: PinnedPages,
     tilemap: PinnedPages,
     scene_user_fw: FwObj,
@@ -3454,10 +3471,18 @@ impl Vm {
             let tilemap = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[7])?;
 
             /* G15S reads `tpc_gva` from TTB0; only G16G needs a TTB1 firmware TPC alias. */
-            let tpc_fw = if is_g15_abi {
-                0
+            let (tpc_fw, tpc_fw_map) = if is_g15_abi {
+                (0, None)
             } else {
-                fw.map_fw_pages(tpc.range(0, CLASSIC_TPC_BYTES)?, true)?
+                let va = fw.map_fw_pages(tpc.range(0, CLASSIC_TPC_BYTES)?, true)?;
+                (
+                    va,
+                    Some(ClassicTpcFwMapping {
+                        fw: fw.clone(),
+                        gpu_va: va,
+                        size: CLASSIC_TPC_BYTES,
+                    }),
+                )
             };
             /* Write-combined, as stock g16 maps a pass slot's scenes (g16/slots.rs:557-659). */
             let scene_user_fw = fw.alloc_fw_obj_wc_nosync(0x10000, true)?;
@@ -3473,6 +3498,7 @@ impl Vm {
                     heap_meta,
                     aux,
                     scene_list,
+                    _tpc_fw_map: tpc_fw_map,
                     tpc,
                     tilemap,
                     scene_user_fw,

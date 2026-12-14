@@ -2100,8 +2100,17 @@ impl FwPool {
         let base_rel = gpu_va.wrapping_sub(self.spec.ttb1_base);
         for (i, &pa) in pages.iter().enumerate() {
             let rel = base_rel + (i as u64) * (PAGE_SIZE as u64);
-            self.uat
-                .map_kernel_fw_range(rel, pa, PAGE_SIZE as u64, pte_attrs)?;
+            if let Err(e) = self
+                .uat
+                .map_kernel_fw_range(rel, pa, PAGE_SIZE as u64, pte_attrs)
+            {
+                if i > 0 {
+                    self.uat
+                        .unmap_kernel_fw_range(base_rel, (i as u64) * (PAGE_SIZE as u64));
+                    self.uat.sync_and_mirror();
+                }
+                return Err(e);
+            }
         }
         self.uat.sync_and_mirror();
         Ok(gpu_va)
@@ -2479,6 +2488,20 @@ extern "C" fn rtkit_recv_cb(cookie: *mut c_void, ep: u8, msg: u64) {
     let _ = fw.handle_msg_irq(c.is_secondary, ep, msg);
 }
 
+/// Maximum firmware-requested host RTKit shared-memory buffer (64 MiB).
+pub(crate) const MAX_RTKIT_SHMEM_BYTES: usize = 64 << 20;
+
+/// Align a firmware-supplied RTKit shmem byte count up to `PAGE_SIZE` without wrapping overflow.
+pub(crate) const fn rtkit_shmem_aligned_size(raw: usize) -> Option<usize> {
+    if raw == 0 || raw > MAX_RTKIT_SHMEM_BYTES {
+        return None;
+    }
+    match raw.checked_add(PAGE_SIZE - 1) {
+        Some(s) => Some(s & !(PAGE_SIZE - 1)),
+        None => None,
+    }
+}
+
 extern "C" fn rtkit_shmem_setup_cb(
     cookie: *mut c_void,
     bfr: *mut bindings::apple_rtkit_shmem,
@@ -2511,7 +2534,9 @@ extern "C" fn rtkit_shmem_setup_cb(
     }
 
     /* Host-allocated RTKit buffer: allocate DMA & map into kernel UAT TTB1 */
-    let size = (b.size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    let Some(size) = rtkit_shmem_aligned_size(b.size) else {
+        return EINVAL.to_errno();
+    };
     let Some((cpu, dma)) = shim::dma_alloc(fw.raw_dev, size) else {
         return ENOMEM.to_errno();
     };
@@ -2552,9 +2577,14 @@ extern "C" fn rtkit_shmem_destroy_cb(cookie: *mut c_void, bfr: *mut bindings::ap
         b.iomem = core::ptr::null_mut();
         b.is_mapped = false;
     } else if !b.is_mapped && !b.buffer.is_null() {
-        let size = (b.size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let dma = b.private as usize as u64;
-        shim::dma_free(fw.raw_dev, size, b.buffer.cast::<u8>(), dma);
+        if let Some(size) = rtkit_shmem_aligned_size(b.size) {
+            let va = b.iova | (fw.spec.ttb1_base & !FW_ADDR_LOW44_MASK);
+            let rel = va.wrapping_sub(fw.spec.ttb1_base);
+            fw.uat.unmap_kernel_fw_range(rel, size as u64);
+            fw.uat.sync_and_mirror();
+            let dma = b.private as usize as u64;
+            shim::dma_free(fw.raw_dev, size, b.buffer.cast::<u8>(), dma);
+        }
         b.buffer = core::ptr::null_mut();
         b.private = core::ptr::null_mut();
     }
@@ -10105,6 +10135,14 @@ impl Firmware {
             PTE_FW_SHARED_RW
         };
         self.pool.map_pages(pages, pte)
+    }
+
+    pub(crate) fn unmap_fw_pages(&self, gpu_va: u64, size: usize) {
+        if gpu_va != 0 && size != 0 {
+            self.uat
+                .unmap_kernel_fw_range(gpu_va.wrapping_sub(self.spec.ttb1_base), size as u64);
+            self.uat.sync_and_mirror();
+        }
     }
 
     #[inline]

@@ -1134,6 +1134,12 @@ pub(crate) struct Uat {
     pub(crate) zero_page_dma: u64,
     pub(crate) scratch_page_cpu: *mut u8,
     pub(crate) scratch_page_dma: u64,
+    /// Optional `memremap` pointer from `post_wake_adopt_published_roots()`, unmapped on drop.
+    adopted_l2_remap: AtomicU64,
+    /// AP-side IRQ-disabling spinlock serializing Dekker `ppl_lock`..`ppl_unlock` across CPUs
+    /// and hard-IRQ `while_gpu_powered()` callers.
+    #[pin]
+    ppl_ap_lock: SpinLockIrq<()>,
     #[pin]
     asids: SpinLockIrq<AsidState>,
     #[pin]
@@ -1174,23 +1180,94 @@ impl Uat {
             }
         }
 
-        let (ttbat_cpu, ttbat_dma, ttbat_from_dt, ttbat_is_wb) = if let Some(ref r) = mem_ttbs {
-            (r.cpu.cast::<TtbatEntry>(), r.phys, true, r.is_wb)
-        } else {
-            let (c, d) = shim::dma_alloc(dev, PAGE_SIZE).ok_or(ENOMEM)?;
-            (c.cast::<TtbatEntry>(), d, false, true)
-        };
+        struct DmaPageGuard {
+            dev: *mut bindings::device,
+            cpu: *mut u8,
+            dma: u64,
+            owned: bool,
+        }
+        impl Drop for DmaPageGuard {
+            fn drop(&mut self) {
+                if self.owned && !self.cpu.is_null() {
+                    shim::dma_free(self.dev, PAGE_SIZE, self.cpu, self.dma);
+                }
+            }
+        }
 
-        let (handoff_cpu, handoff_dma, handoff_from_dt, handoff_is_wb) =
-            if let Some(ref r) = mem_handoff {
-                (r.cpu.cast::<UatHandoff>(), r.phys, true, r.is_wb)
+        let (ttbat_cpu, ttbat_dma, ttbat_from_dt, ttbat_is_wb, ttbat_guard) =
+            if let Some(ref r) = mem_ttbs {
+                (
+                    r.cpu.cast::<TtbatEntry>(),
+                    r.phys,
+                    true,
+                    r.is_wb,
+                    DmaPageGuard {
+                        dev,
+                        cpu: core::ptr::null_mut(),
+                        dma: 0,
+                        owned: false,
+                    },
+                )
             } else {
                 let (c, d) = shim::dma_alloc(dev, PAGE_SIZE).ok_or(ENOMEM)?;
-                (c.cast::<UatHandoff>(), d, false, true)
+                (
+                    c.cast::<TtbatEntry>(),
+                    d,
+                    false,
+                    true,
+                    DmaPageGuard {
+                        dev,
+                        cpu: c,
+                        dma: d,
+                        owned: true,
+                    },
+                )
+            };
+
+        let (handoff_cpu, handoff_dma, handoff_from_dt, handoff_is_wb, handoff_guard) =
+            if let Some(ref r) = mem_handoff {
+                (
+                    r.cpu.cast::<UatHandoff>(),
+                    r.phys,
+                    true,
+                    r.is_wb,
+                    DmaPageGuard {
+                        dev,
+                        cpu: core::ptr::null_mut(),
+                        dma: 0,
+                        owned: false,
+                    },
+                )
+            } else {
+                let (c, d) = shim::dma_alloc(dev, PAGE_SIZE).ok_or(ENOMEM)?;
+                (
+                    c.cast::<UatHandoff>(),
+                    d,
+                    false,
+                    true,
+                    DmaPageGuard {
+                        dev,
+                        cpu: c,
+                        dma: d,
+                        owned: true,
+                    },
+                )
             };
 
         let (zero_page_cpu, zero_page_dma) = shim::dma_alloc(dev, PAGE_SIZE).ok_or(ENOMEM)?;
+        let zero_guard = DmaPageGuard {
+            dev,
+            cpu: zero_page_cpu,
+            dma: zero_page_dma,
+            owned: true,
+        };
         let (scratch_page_cpu, scratch_page_dma) = shim::dma_alloc(dev, PAGE_SIZE).ok_or(ENOMEM)?;
+        let scratch_guard = DmaPageGuard {
+            dev,
+            cpu: scratch_page_cpu,
+            dma: scratch_page_dma,
+            owned: true,
+        };
 
         let mut kpt = PgTable::new(dev)?;
         let mut klpt = PgTable::new(dev)?;
@@ -1307,7 +1384,7 @@ impl Uat {
             .map(|r| (r.phys, r.size, r.cpu, r.is_wb))
             .unwrap_or((0, 0, core::ptr::null_mut(), false));
 
-        kernel::sync::Arc::pin_init(
+        let uat = kernel::sync::Arc::pin_init(
             pin_init!(Self {
                 dev,
                 spec,
@@ -1333,6 +1410,8 @@ impl Uat {
                 zero_page_dma,
                 scratch_page_cpu,
                 scratch_page_dma,
+                adopted_l2_remap: AtomicU64::new(0),
+                ppl_ap_lock <- new_spinlock_irq!(()),
                 asids <- new_spinlock_irq!(AsidState {
                     bitmap,
                     generations: [0; MAX_ASIDS],
@@ -1348,7 +1427,12 @@ impl Uat {
                 binding_published: AtomicU64::new(0),
             }),
             GFP_KERNEL,
-        )
+        )?;
+        core::mem::forget(ttbat_guard);
+        core::mem::forget(handoff_guard);
+        core::mem::forget(zero_guard);
+        core::mem::forget(scratch_guard);
+        Ok(uat)
     }
 
     pub(crate) fn map_kernel_fw_range(
@@ -1436,7 +1520,20 @@ impl Uat {
         }
     }
 
-    fn ppl_lock(&self) -> bool {
+    /// Run `f` under both AP-side IRQ-disabling spinlock (`ppl_ap_lock`) and firmware Dekker
+    /// mutual exclusion (`ppl_lock_locked`..`ppl_unlock_locked`). Serializes concurrent AP task
+    /// callers (`alloc_asid`/`free_asid`) and hard-IRQ callers (`while_gpu_powered`).
+    fn with_ppl_lock<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let _irq = self.ppl_ap_lock.lock();
+        if !self.ppl_lock_locked() {
+            return None;
+        }
+        let r = f();
+        self.ppl_unlock_locked();
+        Some(r)
+    }
+
+    fn ppl_lock_locked(&self) -> bool {
         if !self.handoff_from_dt || self.handoff_cpu.is_null() {
             return true;
         }
@@ -1489,7 +1586,7 @@ impl Uat {
         false
     }
 
-    fn ppl_unlock(&self) {
+    fn ppl_unlock_locked(&self) {
         if !self.handoff_from_dt || self.handoff_cpu.is_null() {
             return;
         }
@@ -1513,19 +1610,20 @@ impl Uat {
     /// the GPU up for `f` (stock g16/boot.rs:530-547 `while_powered`). Reading a GPU register
     /// while it is down takes an SError.
     pub(crate) fn while_gpu_powered<T>(&self, powered: usize, f: impl FnOnce() -> T) -> Option<T> {
-        if self.handoff_cpu.is_null() || !self.ppl_lock() {
+        if self.handoff_cpu.is_null() {
             return None;
         }
-        let p = self.handoff_cpu.cast::<u8>();
-        if self.handoff_is_wb {
-            // SAFETY: the handoff mapping is at least a page long.
-            shim::flush_inval_range(unsafe { p.add(powered & !63) }, 64);
-        }
-        // SAFETY: as above.
-        let on = unsafe { core::ptr::read_volatile(p.add(powered)) } != 0;
-        let r = on.then(f);
-        self.ppl_unlock();
-        r
+        self.with_ppl_lock(|| {
+            let p = self.handoff_cpu.cast::<u8>();
+            if self.handoff_is_wb {
+                // SAFETY: the handoff mapping is at least a page long.
+                shim::flush_inval_range(unsafe { p.add(powered & !63) }, 64);
+            }
+            // SAFETY: as above.
+            let on = unsafe { core::ptr::read_volatile(p.add(powered)) } != 0;
+            on.then(f)
+        })
+        .flatten()
     }
 
     /// Classic 27.2 pre-RUN PPL V3 + L1[2] + TTBAT[0] publication.
@@ -1648,6 +1746,7 @@ impl Uat {
 
         if kpt.l1_count > 2 && (roots[2] & (PTE_VALID | PTE_TABLE)) == (PTE_VALID | PTE_TABLE) {
             let fw_l2_pa = roots[2] & PTE_ADDR_MASK;
+            let mut new_remap: *mut u8 = core::ptr::null_mut();
             let fw_l2_cpu = if self.pagetables_phys != 0
                 && fw_l2_pa >= self.pagetables_phys
                 && fw_l2_pa + (PAGE_SIZE as u64) <= self.pagetables_phys + self.pagetables_size
@@ -1660,9 +1759,24 @@ impl Uat {
                 if mapped.is_null() {
                     return Err(ENOMEM);
                 }
+                new_remap = mapped;
                 mapped.cast::<u64>()
             };
-            kpt.adopt_l2(2, fw_l2_cpu, fw_l2_pa, true)?;
+            if let Err(e) = kpt.adopt_l2(2, fw_l2_cpu, fw_l2_pa, true) {
+                if !new_remap.is_null() {
+                    shim::mem_unmap(new_remap, self.pagetables_wb);
+                }
+                return Err(e);
+            }
+            if !new_remap.is_null() {
+                let prev = self
+                    .adopted_l2_remap
+                    .swap(new_remap as usize as u64, Ordering::AcqRel)
+                    as usize as *mut u8;
+                if !prev.is_null() {
+                    shim::mem_unmap(prev, self.pagetables_wb);
+                }
+            }
         }
 
         for i in 3..kpt.l1_count {
@@ -1732,23 +1846,26 @@ impl Uat {
         };
 
         let use_ppl = self.spec.uat_mode == UatMode::PplHandoff && self.handoff_from_dt;
-        if use_ppl && !self.ppl_lock() {
-            self.asids.lock().bitmap &= !(1u64 << slot);
-            return Err(ETIMEDOUT);
-        }
-        // SAFETY: `slot < MAX_ASIDS` and `ttbat_cpu` holds `MAX_ASIDS` entries.
-        unsafe {
-            let e = self.ttbat_cpu.add(slot);
-            core::ptr::write_volatile(
-                &raw mut (*e).ttb0,
-                (ttb0_dma | PTE_VALID | ((slot as u64) << 48)).to_le(),
-            );
-            core::ptr::write_volatile(&raw mut (*e).ttb1, ttb1_val.to_le());
-            shim::clean_range(e.cast::<u8>(), core::mem::size_of::<TtbatEntry>());
-            shim::dsb_sy();
-        }
+        let write_ttbat = || {
+            // SAFETY: `slot < MAX_ASIDS` and `ttbat_cpu` holds `MAX_ASIDS` entries.
+            unsafe {
+                let e = self.ttbat_cpu.add(slot);
+                core::ptr::write_volatile(
+                    &raw mut (*e).ttb0,
+                    (ttb0_dma | PTE_VALID | ((slot as u64) << 48)).to_le(),
+                );
+                core::ptr::write_volatile(&raw mut (*e).ttb1, ttb1_val.to_le());
+                shim::clean_range(e.cast::<u8>(), core::mem::size_of::<TtbatEntry>());
+                shim::dsb_sy();
+            }
+        };
         if use_ppl {
-            self.ppl_unlock();
+            if self.with_ppl_lock(write_ttbat).is_none() {
+                self.asids.lock().bitmap &= !(1u64 << slot);
+                return Err(ETIMEDOUT);
+            }
+        } else {
+            write_ttbat();
         }
         self.tlbi_asid(slot as u32);
         let binding = {
@@ -1791,20 +1908,23 @@ impl Uat {
         }
         let slot = asid as usize;
         let use_ppl = self.spec.uat_mode == UatMode::PplHandoff && self.handoff_from_dt;
-        if use_ppl && !self.ppl_lock() {
-            /* Do not modify TTBAT or recycle this ASID without holding the firmware handoff lock. */
-            return false;
-        }
-        // SAFETY: `slot < MAX_ASIDS`.
-        unsafe {
-            let e = self.ttbat_cpu.add(slot);
-            core::ptr::write_volatile(&raw mut (*e).ttb0, 0);
-            core::ptr::write_volatile(&raw mut (*e).ttb1, 0);
-            shim::clean_range(e.cast::<u8>(), core::mem::size_of::<TtbatEntry>());
-            shim::dsb_sy();
-        }
+        let clear_ttbat = || {
+            // SAFETY: `slot < MAX_ASIDS`.
+            unsafe {
+                let e = self.ttbat_cpu.add(slot);
+                core::ptr::write_volatile(&raw mut (*e).ttb0, 0);
+                core::ptr::write_volatile(&raw mut (*e).ttb1, 0);
+                shim::clean_range(e.cast::<u8>(), core::mem::size_of::<TtbatEntry>());
+                shim::dsb_sy();
+            }
+        };
         if use_ppl {
-            self.ppl_unlock();
+            if self.with_ppl_lock(clear_ttbat).is_none() {
+                /* Do not modify TTBAT or recycle this ASID without the firmware handoff lock. */
+                return false;
+            }
+        } else {
+            clear_ttbat();
         }
         {
             let mut g = self.asids.lock();
@@ -1860,6 +1980,16 @@ impl Uat {
 #[pinned_drop]
 impl PinnedDrop for Uat {
     fn drop(self: Pin<&mut Self>) {
+        let remap = self.adopted_l2_remap.swap(0, Ordering::AcqRel) as usize as *mut u8;
+        if !remap.is_null() {
+            shim::mem_unmap(remap, self.pagetables_wb);
+        }
+        shim::dma_free(
+            self.dev,
+            PAGE_SIZE,
+            self.scratch_page_cpu,
+            self.scratch_page_dma,
+        );
         shim::dma_free(self.dev, PAGE_SIZE, self.zero_page_cpu, self.zero_page_dma);
         if !self.handoff_from_dt {
             shim::dma_free(
