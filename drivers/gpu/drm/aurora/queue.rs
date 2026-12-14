@@ -724,26 +724,63 @@ pub(crate) fn render_pair(
         .map_or(0, |(i, _)| i)
 }
 
-/// The ranges a render's tile stores may write in its queue's VM.
+/// The ranges a render's tile stores may write in its queue's VM, plus any resolved backing GEM
+/// object byte spans so same-VM aliases mapped at disjoint VAs still order (drm/asahi #5645).
 #[derive(Clone, Copy)]
 pub(crate) struct Footprint {
     ranges: ring::Attachments,
+    objects: crate::vm::ObjectSpans,
 }
 
 impl Footprint {
-    /// The footprint of render `cmd`; `None` without attachments, as stock has none then.
+    /// The VA-only footprint of render `cmd`; `None` without attachments, as stock has none then.
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn of(cmd: &ring::DecodedCmd) -> Option<Self> {
         (cmd.attachments.count != 0).then_some(Self {
             ranges: cmd.attachments,
+            objects: crate::vm::ObjectSpans::empty(),
         })
     }
 
-    /// Whole coverage does not rule out reuse of the same bytes by a later render.
+    /// The footprint of render `cmd`, resolving backing GEM object spans in `vm` without ever
+    /// displacing the attachment VA ranges.
+    pub(crate) fn of_in_vm(cmd: &ring::DecodedCmd, vm: &Vm) -> Option<Self> {
+        (cmd.attachments.count != 0).then(|| Self {
+            ranges: cmd.attachments,
+            objects: vm.attachment_objects(&cmd.attachments.ranges[..cmd.attachments.count]),
+        })
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn with_objects(ranges: ring::Attachments, objects: crate::vm::ObjectSpans) -> Self {
+        Self { ranges, objects }
+    }
+
+    /// Whole coverage does not rule out reuse of the same bytes by a later render. Orders on VA
+    /// overlap, overlapping byte spans of the same backing GEM object across disjoint VAs, or
+    /// conservatively when both renders touch backing objects and either span list overflowed.
     pub(crate) fn overlaps(&self, other: &Self) -> bool {
         let mine = &self.ranges.ranges[..self.ranges.count];
         let theirs = &other.ranges.ranges[..other.ranges.count];
-        mine.iter()
+        if mine
+            .iter()
             .any(|a| theirs.iter().any(|b| a.0 < b.1 && b.0 < a.1))
+        {
+            return true;
+        }
+        if self.objects.any && other.objects.any {
+            if self.objects.overflow || other.objects.overflow {
+                return true;
+            }
+            let my_objs = &self.objects.spans[..self.objects.count];
+            let their_objs = &other.objects.spans[..other.objects.count];
+            return my_objs.iter().any(|a| {
+                their_objs
+                    .iter()
+                    .any(|b| a.object == b.object && a.start < b.end && b.start < a.end)
+            });
+        }
+        false
     }
 }
 
@@ -9458,7 +9495,10 @@ impl Queue {
                         if self.spec.render_pairs() > 1 {
                             /* The renders in flight its barriers do not cover: past its exact
                              * prefix, all of them without a barrier (`cross_pair_prior`). */
-                            let footprint = Footprint::of(cmd).filter(|_| g.render_live.is_some());
+                            let footprint = g
+    .render_live
+    .as_ref()
+    .and_then(|_| Footprint::of_in_vm(cmd, &self.vm));
                             let prior = cross_pair_prior(cmd, footprint.is_some());
                             let join = prior
                                 .zip(footprint.as_ref())
@@ -11593,7 +11633,10 @@ impl Queue {
                         };
                         /* Only the other pair may skip work. Its newest overlapping
                          * fragment past the requested prefix still gates tiling. */
-                        let footprint = Footprint::of(cmd).filter(|_| g.render_live.is_some());
+                        let footprint = g
+    .render_live
+    .as_ref()
+    .and_then(|_| Footprint::of_in_vm(cmd, &self.vm));
                         let mut hazards = [None; RENDER_PAIRS_MAX];
                         if let (Some(f), Some(live)) = (footprint.as_ref(), g.render_live.as_ref())
                         {
