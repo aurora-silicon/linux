@@ -4,6 +4,7 @@
 #include <linux/math64.h>
 #include <linux/freezer.h>
 #include <linux/module.h>
+#include <linux/ratelimit.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 
@@ -1329,7 +1330,12 @@ struct h16_program_binds {
 	struct ane_h16_process_binding bindings[ANE_H16_SURFACES];
 	struct ane_h16_process_binding scratch;
 	unsigned int count;
+	/* Which validator refused the program; valid on -ENOEXEC. */
+	unsigned int fail_stage;
 };
+
+/* LOAD refusals come from userspace input: log a burst, then stay quiet. */
+static DEFINE_RATELIMIT_STATE(h16_load_reject_rs, 5 * HZ, 8);
 
 /* Pure checks of the program and its process descriptors; nothing is mapped. */
 static int h16_program_bind(const struct ane_h16_program *p,
@@ -1339,16 +1345,21 @@ static int h16_program_bind(const struct ane_h16_program *p,
 {
 	int ret;
 
+	b->fail_stage = 1;
 	ret = ane_h16_fixed_sections_validate(&p->hwx, aux, aux_size);
-	if (!ret)
+	if (!ret) {
+		b->fail_stage = 2;
 		ret = ane_h16_process_bindings(&p->hwx, aux[ANE_H16_AUX_GENERIC],
 					       aux_size[ANE_H16_AUX_GENERIC], b->bindings,
 					       &b->count, &b->scratch);
-	if (!ret)
+	}
+	if (!ret) {
+		b->fail_stage = 3;
 		ret = ane_h16_operation_validate(&p->snapshot, &p->hwx,
 						 aux[ANE_H16_AUX_OPERATION],
 						 aux_size[ANE_H16_AUX_OPERATION],
 						 b->bindings, b->count, &b->scratch);
+	}
 	return ret;
 }
 
@@ -1542,6 +1553,8 @@ static int h16_session_load(struct ane_h16_session *s,
 	}
 
 	ret = ane_h16_hwx_snapshot_check(snapshot);
+	if (ret == -ENOEXEC && __ratelimit(&h16_load_reject_rs))
+		s->ops->log(s->ctx, "LOAD rejected: snapshot", (u64)-ret, 0);
 	if (ret)
 		goto relock_free;
 	p = kzalloc_obj(*p);
@@ -1554,8 +1567,15 @@ static int h16_session_load(struct ane_h16_session *s,
 	if (!ret)
 		ret = ane_h16_hwx_validate(snapshot->bytes, snapshot->size, &p->hwx);
 	/* An HWX runs only on the engine generation it was compiled for. */
-	if (!ret && p->hwx.subtype != s->transport->soc->hwx_subtype)
+	if (!ret && p->hwx.subtype != s->transport->soc->hwx_subtype) {
+		if (__ratelimit(&h16_load_reject_rs))
+			s->ops->log(s->ctx, "LOAD rejected: subtype", p->hwx.subtype,
+				    s->transport->soc->hwx_subtype);
 		ret = -ENOEXEC;
+	} else if (ret == -ENOEXEC && __ratelimit(&h16_load_reject_rs)) {
+		s->ops->log(s->ctx, "LOAD rejected: hwx", p->hwx.fail_at,
+			    snapshot->size);
+	}
 	if (ret)
 		goto relock_free;
 	p->snapshot = *snapshot;
@@ -1565,6 +1585,8 @@ static int h16_session_load(struct ane_h16_session *s,
 	 * the next LOAD is not blocked by it.
 	 */
 	ret = h16_program_bind(p, aux, aux_size, &binds);
+	if (ret == -ENOEXEC && __ratelimit(&h16_load_reject_rs))
+		s->ops->log(s->ctx, "LOAD rejected: bind", binds.fail_stage, 0);
 	if (ret)
 		goto relock_free;
 
@@ -1606,6 +1628,8 @@ static int h16_session_load(struct ane_h16_session *s,
 	ret = h16_program_map(s, p, aux, aux_size, &binds, &layout, unlock_session);
 	s->mapping--;
 	wake_up_all(&s->wake);
+	if (ret == -ENOEXEC && __ratelimit(&h16_load_reject_rs))
+		s->ops->log(s->ctx, "LOAD rejected: map", (u64)-ret, 0);
 
 	if (!ret) {
 		h16_drain(s);

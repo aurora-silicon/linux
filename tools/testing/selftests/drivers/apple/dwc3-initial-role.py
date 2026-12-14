@@ -62,6 +62,7 @@ typedef uint32_t u32;
 #define BIT(n) (1U<<(n))
 #define GENMASK(h,l) ((~0U<<(l)) & (~0U>>(31-(h))))
 #define FIELD_PREP(m,v) (((v)<<__builtin_ctz(m)) & (m))
+#define DWC3_GUID 0xc128
 #define DWC3_GCTL 0xc110
 #define DWC3_DCTL 0xc704
 #define DWC3_GCTL_PRTCAP_HOST 1
@@ -102,7 +103,7 @@ struct dwc3 {
     unsigned lock;
     struct { unsigned hwparams0; } hwparams;
     enum usb_dr_mode dr_mode;
-    u32 current_dr_role, gctl, dctl;
+    u32 current_dr_role, gctl, dctl, guid;
     unsigned num_usb2_ports, num_usb3_ports;
 };
 struct properties { bool xhci_run_in_s2idle; };
@@ -121,7 +122,9 @@ struct dwc3_apple {
     unsigned lock;
     int state;
     void *apple_regs, *reset, *usb2_phy;
-    bool reset_pending, core_active;
+    bool reset_pending, core_active, tunnel_hibernation, sleep_tunnel_taken;
+    int sleep_tunnel_result;
+    u32 sleep_guid;
     unsigned usb2_power_off_pending, usb3_power_off_pending;
     bool idle_rpm, rpm_held, pre_core_rpm, sleep_phy_wait, sleep_syscore;
     unsigned sleep_pm_lock;
@@ -142,6 +145,7 @@ static void udelay(unsigned n) { (void)n; }
 static u32 dwc3_readl(struct dwc3 *d,u32 off)
 {
     assert(io_ready);
+    if(off==DWC3_GUID) return d->guid;
     if(off==DWC3_GCTL) return d->gctl;
     assert(off==DWC3_DCTL);
     if(!stall_reset) d->dctl &= ~DWC3_DCTL_CSFTRST;
@@ -150,6 +154,7 @@ static u32 dwc3_readl(struct dwc3 *d,u32 off)
 static void dwc3_writel(struct dwc3 *d,u32 off,u32 value)
 {
     assert(io_ready);
+    if(off==DWC3_GUID) { d->guid=value; return; }
     if(off==DWC3_GCTL) { role_writes++; d->gctl=value; }
     else { assert(off==DWC3_DCTL); dctl_writes++; d->dctl=value; }
 }
@@ -179,7 +184,7 @@ static int dwc3_apple_core_stop(struct dwc3_apple *a) { (void)a; return stop_err
 '''
     cio_defines = "\n".join(line for line in apple.splitlines()
                             if line.startswith(("#define APPLE_DWC3_",
-                                                "#define DWC3_APPLE_T8140_PWRDNSCALE"))) + "\n"
+                                                "#define DWC3_APPLE_HIB_PWRDNSCALE"))) + "\n"
     program = preamble.replace("struct dwc3_apple {",
                                sleep_phase + "\n" + hw_defs(apple) + "struct dwc3_apple {", 1)
     program += enum + "\n" + cio_defines + function(core,"dwc3_set_prtcap")
@@ -213,6 +218,31 @@ err_free_event_buffers:
     for name in ["dwc3_apple_readl", "dwc3_apple_writel", "dwc3_apple_mask",
                  "dwc3_apple_setup_hibernation", "dwc3_apple_setup_cio", "dwc3_apple_core_start"]:
         program += function(apple,name)
+    atc = (root / "include/linux/phy/apple-atc.h").read_text()
+    start = atc.index("enum apple_t6050_cio_usb {")
+    program += atc[start:atc.index("};", start)+2] + "\n"
+    program += "\n".join(line for line in (apple+atc).splitlines()
+                         if line.startswith(("#define APPLE_T6050_CIO_USB_",
+                                             "#define DWC3_APPLE_SLEEP_GUID",
+                                             "#define DWC3_APPLE_TUNNEL_REINIT"))) + "\n"
+    program += r'''
+#define dev_info(dev,fmt,...) do { if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+#define pm_resume_via_firmware() false
+static int result, retained, keeps, restores, restarts;
+static bool dark;
+static bool pm_dark_wake(void) { return dark; }
+static int dwc3_apple_tunnel_phy(struct dwc3_apple *a, enum apple_t6050_cio_usb step)
+{
+    assert(step==APPLE_T6050_CIO_USB_RESULT || step==APPLE_T6050_CIO_USB_RETAINED);
+    return step==APPLE_T6050_CIO_USB_RESULT ? result : retained;
+}
+static bool dwc3_apple_tunnel_keep(struct dwc3_apple *a) { keeps++; return true; }
+static void dwc3_apple_core_restore(struct dwc3_apple *a, bool host, bool reset)
+{ assert(io_ready && host && !reset); restores++; }
+static int dwc3_apple_core_reinit(struct dwc3_apple *a, bool reset)
+{ assert(io_ready && !reset); restarts++; return 0; }
+'''
+    program += function(apple, "dwc3_apple_tunnel_resume")
     program += r'''
 static struct device dev;
 static struct dwc3_apple a;
@@ -282,6 +312,38 @@ int main(void)
     clean(); dev.of_node="apple,t8103-dwc3"; a.hw=&dwc3_apple_t8103_hw; stall_reset=false;
     assert(!dwc3_apple_core_start(&a,DWC3_APPLE_HOST) && cio_writes==5);
     puts("ok 6 - J713 native CIO values after core admission, old and device paths preserved");
+    clean(); a.hw=&dwc3_apple_t6050_hw;
+    /* A port without power control must not even read GCTL. */
+    dwc3_apple_setup_hibernation(&a);
+    assert(!role_writes && a.dwc.gctl==0xa5a50000);
+    io_ready=true; a.tunnel_hibernation=true;
+    u32 expected=(a.dwc.gctl & ~DWC3_GCTL_PWRDNSCALE_MASK) |
+                 DWC3_GCTL_PWRDNSCALE(DWC3_APPLE_HIB_PWRDNSCALE) | DWC3_GCTL_GBLHIBERNATIONEN;
+    dwc3_apple_setup_hibernation(&a);
+    assert(role_writes==1 && a.dwc.gctl==expected);
+    clean(); io_ready=true; a.hw=&dwc3_apple_t8140_hw;
+    dwc3_apple_setup_hibernation(&a);
+    assert(role_writes==1 && a.dwc.gctl==expected);
+    puts("ok 7 - T6050 hibernation requires port support and T8140 stays enabled");
+    result=APPLE_T6050_CIO_USB_LOST;
+    for(int n=0;n<4;n++) {
+        clean(); io_ready=true; a.tunnel_hibernation=true;
+        dark=n<3; keeps=restores=restarts=0;
+        retained=n==2 ? -ENOENT : APPLE_T6050_CIO_USB_KEPT;
+        a.sleep_guid=42;
+        if(!n) a.dwc.guid=DWC3_APPLE_SLEEP_GUID;
+        assert(dwc3_apple_tunnel_resume(&a)==(n==2));
+        assert(keeps==dark && restores==(n==1 || n==3) && restarts==(n==2));
+        if(!n) assert(a.dwc.guid==42);
+    }
+    for(int n=0;n<2;n++) {
+        clean(); a.tunnel_hibernation=true; dark=true;
+        result=n ? -EIO : APPLE_T6050_CIO_USB_LOST;
+        retained=-EIO;
+        assert(dwc3_apple_tunnel_resume(&a)==-EIO);
+        assert(!keeps);
+    }
+    puts("ok 8 - dark wake rearms retained and restarted hosts and stops on PHY faults");
     return 0;
 }
 '''
@@ -295,13 +357,18 @@ int main(void)
     no_cio = program.replace(
         ' || dwc3_apple_host_before_core_init(appledwc, state)', '', 1)
     assert no_cio != program
-    print("TAP version 13\n1..7",flush=True)
+    no_tunnel = program.replace(" && !appledwc->tunnel_hibernation", "", 1)
+    assert no_tunnel != program
+    no_rearm = program.replace("if (pm_dark_wake()) {", "if (false) {", 1)
+    assert no_rearm != program
+    print("TAP version 13\n1..9",flush=True)
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
     with tempfile.TemporaryDirectory(prefix="dwc3-initial-role-") as directory:
         tmp=Path(directory)
         compiler=shlex.split(os.environ.get("HOSTCC","cc"))
         for name,text in [("production",program),("late-initial-role",late),
-                          ("missing-retry-role",retry),("missing-native-cio",no_cio)]:
+                          ("missing-retry-role",retry),("missing-native-cio",no_cio),
+                          ("missing-tunnel-hibernation",no_tunnel),("missing-dark-keep",no_rearm)]:
             c=tmp/(name+".c")
             c.write_text(text)
             binary=tmp/name
@@ -311,7 +378,7 @@ int main(void)
             result=subprocess.run([str(binary)],capture_output=name!="production")
             if name=="production": result.check_returncode()
             elif result.returncode==0: raise RuntimeError(f"negative control passed: {name}")
-        print("ok 7 - late first-role, missing retry-role and native-CIO negative controls rejected")
+        print("ok 9 - role, native CIO, hibernation and dark wake negative controls rejected")
     return 0
 
 

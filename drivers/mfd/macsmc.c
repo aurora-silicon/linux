@@ -389,8 +389,21 @@ int apple_smc_enter_atomic(struct apple_smc *smc)
 	guard(mutex)(&smc->mutex);
 	int ret = apple_smc_saved_guard(smc);
 
-	if (ret)
-		return ret;
+	/*
+	 * Only the power-off and restart handlers enter atomic mode, and the
+	 * final MBSE command is all that follows. When the saved-state guard
+	 * refuses commands (a protocol fault, say), refusing this one too
+	 * would leave the machine running with no way to turn off or restart.
+	 * Skip the notification write and still enter atomic mode, so that
+	 * apple_smc_write_atomic() can send the final command.
+	 */
+	if (ret) {
+		dev_warn(smc->dev,
+			 "atomic: commands are refused (%d); only the final power command is sent\n",
+			 ret);
+		smc->atomic_mode = true;
+		return 0;
+	}
 
 	/*
 	 * Disable notifications since this is called before shutdown and no
@@ -410,6 +423,8 @@ int apple_smc_enter_atomic(struct apple_smc *smc)
 }
 EXPORT_SYMBOL(apple_smc_enter_atomic);
 
+static bool apple_smc_poll_in_flight(struct apple_smc *smc);
+
 int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, size_t size)
 {
 	guard(spinlock_irqsave)(&smc->lock);
@@ -419,9 +434,6 @@ int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, 
 	ktime_t t0;
 	s64 us;
 
-	ret = apple_smc_saved_guard(smc);
-	if (ret)
-		return ret;
 	if (size > SMC_MAX_SIZE || size == 0)
 		return -EINVAL;
 
@@ -429,6 +441,19 @@ int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, 
 		return -EIO;
 	if (!smc->atomic_mode)
 		return -EIO;
+	/*
+	 * The last power command may proceed after a saved-state fault, but
+	 * only a matching reply releases a pending command's ID and SRAM.
+	 * Leave the slot owned on timeout so a power-off retry can drain it.
+	 */
+	ret = apple_smc_saved_guard(smc);
+	if (ret) {
+		if (key != SMC_KEY(MBSE) || size != sizeof(u32))
+			return ret;
+		if (!apple_smc_poll_in_flight(smc))
+			return -EBUSY;
+		dev_warn(smc->dev, "atomic: issuing final power command after error %d\n", ret);
+	}
 	/*
 	 * A poll timeout or a mismatched reply does not cancel the command or
 	 * release its SRAM. Its late reply does: take it if it has arrived.
