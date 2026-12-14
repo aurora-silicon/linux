@@ -6181,19 +6181,32 @@ static bool apple_dart_has_live_rtkit_client(struct device_node *np)
 	struct of_phandle_args args;
 	struct device_node *client;
 	const char *handoff;
-	bool match;
+	int i;
 
 	for_each_node_with_property(client, "apple,rtkit-handoff") {
+		bool match = true;
+
 		if (!of_device_is_available(client) ||
 		    of_property_read_string(client, "apple,rtkit-handoff", &handoff) ||
 		    strcmp(handoff, "mtp-live-v1"))
 			continue;
-		if (of_parse_phandle_with_args(client, "iommus", "#iommu-cells",
-					       0, &args))
-			continue;
-		match = args.np == np;
-		of_node_put(args.np);
-		if (match) {
+		for (i = 0; ; i++) {
+			int ret = of_parse_phandle_with_args(client, "iommus",
+							     "#iommu-cells", i,
+							     &args);
+			if (ret == -ENOENT)
+				break;
+			if (ret) {
+				match = false;
+				break;
+			}
+			if (args.np != np)
+				match = false;
+			of_node_put(args.np);
+			if (!match)
+				break;
+		}
+		if (i > 0 && match) {
 			of_node_put(client);
 			return true;
 		}
@@ -7503,16 +7516,17 @@ params_done:
 		dart->retained_mtp = true;
 		dev_info(dev, "Retaining the live T8132 MTP bypass\n");
 	}
-	if (!dart->retained_mtp &&
-	    of_device_is_compatible(dev->of_node, "apple,t8142-dart") &&
+	if (!dart->retained_mtp && !dart->live_mtp &&
+	    dart->hw->type == DART_T8110 && !dart->hw->gen3 &&
+	    dart->version >= 0x0204 &&
 	    apple_dart_has_live_rtkit_client(dev->of_node)) {
 		/*
-		 * The T8142 TCR bypass bits do not read back, so the loader's
-		 * bypass cannot be confirmed from the registers; trust the
-		 * handoff, and refuse only a DART that cannot bypass at all.
+		 * DART v2.4 (T8142, T6050) TCR bypass bits do not read back,
+		 * so the loader's bypass cannot be confirmed from the
+		 * registers; trust the handoff, and refuse only a DART that
+		 * cannot bypass at all.
 		 */
-		if (dart->hw->type != DART_T8110 || dart->locked || tunneled ||
-		    !dart->supports_bypass) {
+		if (dart->locked || tunneled || !dart->supports_bypass) {
 			dev_err(dev, "Refusing a live coprocessor handoff on a DART that cannot bypass\n");
 			ret = -EINVAL;
 			goto err_clk_disable;
