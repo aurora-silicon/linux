@@ -5,11 +5,11 @@
 #   aurora-nightly  prerelease, daily from main when main moved since the last nightly
 #   v*              immutable stable release, built from a tag on main
 #
-# For main-branch pushes (aurora-edge), a newer push cancels any superseded
-# queued plan or running build so only the newest commit builds; an in-flight
-# publish still finishes atomically. Nightly builds finish and keep only the
-# newest waiting build. Publishing never runs twice at once for a channel and
-# never moves a channel tag backwards.
+# For main-branch pushes (aurora-edge), superseded queued plan jobs cancel
+# immediately, while an active build always finishes and publishes with at
+# most one newest waiting build queued behind it (preventing merge-train
+# build starvation). Nightly builds behave the same way. Publishing never
+# runs twice at once for a channel and never moves a channel tag backwards.
 #
 # workflow_dispatch builds without publishing (publish: none) or publishes
 # one rolling channel by hand (publish: edge | nightly). Pull requests that
@@ -71,7 +71,13 @@ env:
 
 jobs:
   plan:
-    runs-on: ubuntu-slim
+    runs-on: >-
+      ${{ vars.AURORA_SELF_HOSTED == 'on' &&
+          github.repository == 'aurora-silicon/linux' &&
+          github.ref == 'refs/heads/main' &&
+          !endsWith(github.actor, '[bot]') &&
+          (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+          fromJSON('["self-hosted","aurora-buildbox-api","x64"]') || 'ubuntu-slim' }}
     concurrency:
       group: kernel-release-plan-${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.run_id }}
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -108,10 +114,11 @@ jobs:
           *) echo "::error::unexpected trigger $EVENT $REF"; exit 1 ;;
           esac
           if [ "$channel" = nightly ]; then
-            sha=$(gh api "repos/$REPO/git/ref/heads/main" -q .object.sha)
-            # On a missing tag (the first nightly) gh api exits non-zero and
-            # prints the 404 body on stdout, so keep only a commit id.
-            last=$(gh api "repos/$REPO/git/ref/tags/aurora-nightly" -q .object.sha 2>/dev/null | grep -xE '[0-9a-f]{40}' || true)
+            api() { curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/$1"; }
+            sha=$(api "repos/$REPO/git/ref/heads/main" | jq -r '.object.sha // empty')
+            [ -n "$sha" ] || { echo "::error::cannot read refs/heads/main SHA"; exit 1; }
+            # On a missing tag (the first nightly) curl exits non-zero; keep only a commit id.
+            last=$(api "repos/$REPO/git/ref/tags/aurora-nightly" 2>/dev/null | jq -r '.object.sha // empty' | grep -xE '[0-9a-f]{40}' || true)
             if [ "$EVENT" = schedule ] && [ "$last" = "$sha" ]; then
               echo "main is still at the last nightly ($sha); nothing to build"
               build=false
@@ -159,7 +166,7 @@ jobs:
     timeout-minutes: 345
     concurrency:
       group: kernel-release-build-${{ (needs.plan.outputs.channel == 'edge' || needs.plan.outputs.channel == 'nightly') && needs.plan.outputs.channel || github.run_id }}
-      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:

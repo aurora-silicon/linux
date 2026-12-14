@@ -1596,9 +1596,9 @@ struct Shared {
     /// waits for another, and finished after the device mutex is released.
     #[pin]
     render_collector: Mutex<runtime::DeferredBatch>,
-    /// Restrict each scheduler's ordered submit queue to the creating CPU's cluster, beside the
-    /// event work. Single-die M5 parts leave schedulers unrestricted so queues created on one
-    /// thread do not contend on a single cluster under multi-queue load.
+    /// Restrict each scheduler's submit queue to the highest-capacity CPUs (`asahi_max_capacity_cpus`)
+    /// on heterogeneous topologies so run and free work stays off efficiency cores. Single-die M5
+    /// parts leave legacy drm_sched submit queues unrestricted.
     pin_scheduler_cluster: bool,
     /// The CPU of the last publication, `u32::MAX` before the first.
     submitter: AtomicU32,

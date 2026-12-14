@@ -980,21 +980,26 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             let mut work_states = work_states.into_iter();
             let backend = self.backend.clone();
             let mut doorbells = job::InlineDoorbellGuard::new(&*backend);
-            let mut active_inline_engine: Option<Engine> = None;
+            let mut remaining = [0usize; 2];
+            for entry in pending.iter() {
+                if let Some(engine) = entry.command.as_ref().map(Engine::of) {
+                    remaining[engine.index()] += 1;
+                }
+            }
+            let mut started = [false; 2];
             let total = pending.len();
             for i in 0..total {
                 let engine = pending[i].command.as_ref().map(Engine::of);
-                if active_inline_engine.is_some() && active_inline_engine != engine {
-                    doorbells.flush()?;
-                    active_inline_engine = None;
-                }
-                let next_same_engine = engine.is_some()
-                    && i + 1 < total
-                    && pending[i + 1].command.as_ref().map(Engine::of) == engine;
+                let has_later_same_engine = if let Some(engine) = engine {
+                    remaining[engine.index()] -= 1;
+                    remaining[engine.index()] > 0
+                } else {
+                    false
+                };
                 let defer_doorbell = job::InlineDoorbellGuard::<B>::should_defer(
-                    active_inline_engine,
+                    started,
                     engine,
-                    next_same_engine,
+                    has_later_same_engine,
                 );
                 let guard = guards.next().ok_or(EIO)?;
                 let inline_published = self.enqueue(
@@ -1010,11 +1015,11 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                     defer_doorbell,
                 )?;
                 enqueued += 1;
-                if !next_same_engine || !inline_published {
+                if !inline_published {
                     doorbells.flush()?;
-                    active_inline_engine = None;
-                } else {
-                    active_inline_engine = engine;
+                    started = [false; 2];
+                } else if let Some(engine) = engine {
+                    started[engine.index()] = has_later_same_engine;
                 }
             }
             doorbells.flush()?;

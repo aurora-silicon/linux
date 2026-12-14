@@ -146,11 +146,22 @@ ASAHI_TESTS = {
                                    'busy-by-achieved-clock',
                                    'step-from-cap',
                                    'drop-rate-limit', 'critical-at-boost', 'ignore-fan-failure',
+                                   'forget-thermal-fault', 'write-on-volt-error',
+                                   'forget-live-curve-fault',
+                                   'forget-voltage-fault', 'ignore-planner-voltage',
+                                   'ignore-writable-loss',
+                                   'ignore-read-only-change', 'ignore-read-only-limit',
+                                   'skip-stepdown-on-volt-error', 'raise-on-volt-error',
+                                   'strand-after-raise', 'ignore-raise-error',
+                                   'rewrite-after-raise',
                                    'relax-on-dropout',
                                    'discard-probe', 'repeat-probe', 'critical-skips-step',
                                    'zero-as-headroom', 'zero-loses-clamp',
                                    'zero-disables-sensor', 'zero-strands-cap', 'idle-loses-clamp',
                                    'replan-every-poll', 'no-failure-retry',
+                                   'skip-pin-stepdown', 'cache-pin-stepdown',
+                                   'raise-before-fan-check', 'skip-late-fan-check',
+                                   'reuse-previous-pin',
                                    'drop-volt-key',
                                    'drop-floor'), out()),
     'nouveau-gp102-clkgate-tests.py': [(out(), PASS)]
@@ -190,7 +201,21 @@ ASAHI_TESTS = {
                                    'drop-pbdma-status-busy-check',
                                    'narrow-pbdma-sem-mask',
                                    'drop-sched-runlist-fetch-guard',
-                                   'skip-bad0-engine-status'), out()),
+                                   'skip-bad0-engine-status',
+                                   'drop-fb-pause-lock'), out()),
+    'nouveau-gp104-fan-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-floor', 'drop-feedback-age', 'ignore-cooler-set',
+                                   'drop-link-check', 'date-at-reply', 'hide-stale-tach',
+                                   'ignore-duty-loss',
+                                   'ignore-manual-stall', 'ignore-spin-stall',
+                                   'ignore-pivot-stall', 'clear-stall-on-cool',
+                                   'delay-spin-check',
+                                   'ignore-feedback-regression',
+                                   'drop-fan-fb-pause-lock'), out()),
+    'nouveau-gp104-probe-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('skip-display-drain', 'skip-early-drain'), out()),
+    'nouveau-gp102-acr-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('whole-wpr', 'short-bld', 'wrap-bld', 'late-sentinel'), out()),
     'nouveau-gp10x-pmu-cbc-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-sec2-v2-gate',
                                    'drop-acr-v1-gate',
@@ -206,7 +231,13 @@ ASAHI_TESTS = {
                                    'drop-pmu-power-cap',
                                    'drop-pmu-power-plm-gate',
                                    'drop-580-msgq-seq',
-                                   'default-nvpmuls-true'), out()),
+                                   'drop-msgq-size',
+                                   'drop-msgq-head',
+                                   'drop-detach-notification',
+                                   'drop-detach-status',
+                                   'ignore-detach-failure',
+                                   'default-nvpmuls-true',
+                                   'drop-pmu-fb-pause-lock'), out()),
     'nouveau-gp10x-nvdec-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-pmu-ls-gate',
                                    'drop-wpr-image-check',
@@ -693,7 +724,9 @@ ASAHI_TESTS = {
                                      'clear-errors-on-start',
                                      'skip-remove-mailbox-off',
                                      'skip-remove-shutdown',
-                                     'admit-after-suspend-double-fail'), out())
+                                     'admit-after-suspend-double-fail',
+                                     'ignore-hib-off',
+                                     'free-v9-shmem-ignores-hib-off'), out())
         + [(out() + ['--ref', 'a8d2f37caf8953f54470eb4d54bfb21e903846d3'], KILL)],
     # A DCP whose firmware runs through the sleep holds its DP PHYs' domains.
     'dcp-sleep-phy-hold-tests.py': [([], PASS)]
@@ -1152,7 +1185,7 @@ ASAHI_TESTS = {
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]
         + mutations('--mutation', ('reject-staged', 'skip-render-tiling',
                                    'skip-tiling-prefix', 'skip-compute-resolve',
-                                   'skip-eagain-fallback', 'skip-other-pair-guard',
+                                   'skip-eagain-fallback', 'skip-sibling-merge',
                                    'skip-borrowed-sibling', 'skip-tiling-sibling'), []),
     'g17-m5-governor-stop-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-stop-gate', 'drop-ineligible-restore',
@@ -1259,7 +1292,7 @@ ASAHI_TESTS = {
     'g17-resource-tests.py': [([], PASS)],
     'g17-shared-pool-tests.py': [([], PASS)],
     'g17-submit-placement-tests.py': [([], PASS)]
-        + mutations('--mutation', ('restrict-uniform', 'record-efficiency', 'ignore-first'), []),
+        + mutations('--mutation', ('restrict-uniform', 'record-efficiency', 'ignore-first', 'unpin-rt-events'), []),
     'g17-queue-object-charge-tests.py': [([], PASS)] + mutations(
         '--mutation', ['drop-client', 'uncharged-backing', 'none-client', 'uncharged-pages',
                        'root-populate', 'uncharged-compute', 'charged-kit'], []),
@@ -1349,7 +1382,7 @@ ASAHI_TESTS = {
                                    'offset-sign', 'event-bit', 'wrong-control',
                                    'maverick-event', 'stowe-offset', 'reg-base', 'baku-limit',
                                    'abbey-limit', 'set-no-round', 'set-negative',
-                                   'init-sentinel'), out()),
+                                   'init-sentinel', 'init-wall-sentinel'), out()),
     'perf-mmap-alias-lifecycle-tests.py': [([], PASS)],
     'qspi-nvram-tests.py': [(out('--output'), PASS)],
     'radio-pm-tests.py': [([], PASS)],
