@@ -10074,27 +10074,43 @@ static int atcphy_suspend_noirq(struct device *dev)
 	return 0;
 }
 
+static bool atcphy_resume_via_firmware(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(atcphy_resume_via_firmware);
+	return pm_resume_via_firmware();
+}
+
+static bool atcphy_hibernate_restored_cold(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(atcphy_hibernate_restored_cold);
+	/*
+	 * Narrowing -ENODATA (missing loading-kernel record) to bool
+	 * intentionally fails safe as cold.
+	 */
+	return pm_hibernate_restored_cold();
+}
+
 /*
  * A PHY that didn't sleep in place had ATC0_COMMON lowered under it by a sleep that reached
- * its commit, behind its power domain's back, in any mode. In a DisplayPort mode the lanes
- * and the AUX channel went; with no controller bound, the PIPE's dummy PHY enable, without
- * which the next host's PIPE lock isn't acknowledged. Have the next PHY operation set the
- * tracked mode up again, as after the domain was off, before the display controller
- * connects the link anew or a controller starts.
+ * its commit, or reset across a cold hibernation restore, behind its power domain's back,
+ * in any mode. In a DisplayPort mode the lanes and the AUX channel went; with no controller
+ * bound, the PIPE's dummy PHY enable, without which the next host's PIPE lock isn't
+ * acknowledged. Have the next PHY operation set the tracked mode up again, as after the
+ * domain was off, before the display controller connects the link anew or a controller starts.
  */
-static void atcphy_sleep_lost_common(struct apple_atcphy *atcphy)
+static void atcphy_sleep_lost_common(struct apple_atcphy *atcphy, bool power_lost)
 {
 	if ((!atcphy->hw->has_t8140_dp &&
 	     !atcphy->hw->sleep_drops_common &&
 	     !of_device_is_compatible(atcphy->np, "apple,t8142-atcphy")) ||
-	    !atcphy->hw->restore_after_pd_off || !pm_resume_via_firmware())
+	    !atcphy->hw->restore_after_pd_off || !power_lost)
 		return;
 	WRITE_ONCE(atcphy->pd_state_forgotten, false);
 	WRITE_ONCE(atcphy->pd_was_off, true);
 	dev_dbg(atcphy->dev, "mode %d lost in the sleep: setting it up again\n", atcphy->mode);
 }
 
-static int atcphy_resume_noirq(struct device *dev)
+static int atcphy_resume_noirq_common(struct device *dev, bool power_lost)
 {
 	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
 
@@ -10102,13 +10118,16 @@ static int atcphy_resume_noirq(struct device *dev)
 	/* The ACIO consumer restores the PHY before its controller and rings. */
 	if (atcphy->cio_sleep.prepared)
 		return 0;
-	/* A real sleep took T8132's PHY state behind its power domain's back. */
-	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 && pm_resume_via_firmware()) {
+	/*
+	 * A real sleep or cold hibernation restore took T8132's PHY state
+	 * behind its power domain's back.
+	 */
+	if (atcphy->hw->gen == ATCPHY_GENERATION_T8132 && power_lost) {
 		WRITE_ONCE(atcphy->pd_state_forgotten, false);
 		WRITE_ONCE(atcphy->pd_was_off, true);
 	}
 	if (!atcphy->hibernated) {
-		atcphy_sleep_lost_common(atcphy);
+		atcphy_sleep_lost_common(atcphy, power_lost);
 		return 0;
 	}
 	apple_sleep_usb_set_asleep(false);
@@ -10132,6 +10151,16 @@ static int atcphy_resume_noirq(struct device *dev)
 	}
 
 	return 0;
+}
+
+static int atcphy_resume_noirq(struct device *dev)
+{
+	return atcphy_resume_noirq_common(dev, atcphy_resume_via_firmware());
+}
+
+static int atcphy_restore_noirq(struct device *dev)
+{
+	return atcphy_resume_noirq_common(dev, atcphy_hibernate_restored_cold());
 }
 
 static struct apple_atcphy *atcphy_from_usb2_phy(struct phy *phy)
@@ -10748,7 +10777,7 @@ static const struct dev_pm_ops atcphy_pm_ops = {
 	.freeze_noirq = pm_sleep_ptr(atcphy_suspend_noirq),
 	.thaw_noirq = pm_sleep_ptr(atcphy_resume_noirq),
 	.poweroff_noirq = pm_sleep_ptr(atcphy_suspend_noirq),
-	.restore_noirq = pm_sleep_ptr(atcphy_resume_noirq),
+	.restore_noirq = pm_sleep_ptr(atcphy_restore_noirq),
 };
 
 static const struct atcphy_hw atcphy_hw_t8103 = {
