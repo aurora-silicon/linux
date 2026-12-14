@@ -405,6 +405,122 @@ pub(crate) fn encode_sksm_compute_g17p(d: &mut [u8], a: &SksmComputeArgs) {
     d[0xfd3] = a.context_generation;
 }
 
+/// Encode wire-exact T6040 `V25F84` / `26B123` ComputeDescriptor (0x1000-byte prefix):
+/// 36 main registers (+1 with SCS), `OperandState::TWO_BY_TEN`, `0x0a599 = 0x132_0040_0020`,
+/// checkpoints `[34, 35, 35, 36] + scs`, and `V25F84` tail words (`+0xfba=0x6c00_0001`,
+/// `+0xfbe=6`, `+0xfc5=0x5f`, `+0xfc6=4`). Stock `g17/fw/compute.rs:472-526,701-707`.
+pub(crate) fn encode_sksm_compute_v25f84(d: &mut [u8], a: &SksmComputeArgs) {
+    d[..0x1000].fill(0);
+    let key = (u64::from(a.context_id) << 8) | u64::from(a.work_state_word & 0x3f);
+    let pre = a.preempt_gva;
+    let op = a.operand_gva;
+    let scratch = a.ray.gen1;
+    let ift = a.ray.tables.gen1_words();
+    let scs = u16::from(scratch.enabled());
+
+    put_u32(d, 0x000, 3);
+    put_u32(d, 0x00c, a.context_id);
+    put_u64(d, 0x010, a.work_state_va);
+    put_u16(d, 0x018, 34 + scs);
+    put_u16(d, 0x01a, 35 + scs);
+    put_u16(d, 0x01c, 35 + scs);
+    put_u16(d, 0x01e, 36 + scs);
+
+    let n_main = {
+        let mut rw = RegWriter::new(d, 0x040);
+        if scratch.enabled() {
+            rw.push(0x017d9, 1);
+        }
+        rw.push(0x1a510, pre);
+        rw.push(0x1a420, a.cdm_base_va);
+        rw.push(0x1a4d0, pre + 0x1480);
+        rw.push(0x1a4d8, pre + 0x1488);
+        rw.push(0x1a4e0, pre + 0x1490);
+        rw.push(0x1a4e8, pre + 0x1498);
+        rw.push(0x1a440, 0x1_5402_4201);
+        rw.push(0x1a458, 0x10c0_8860);
+        rw.push(0x101d9, 0x1c);
+        rw.push(0x1a089, ift[0]);
+        rw.push(0x1a091, ift[1]);
+        rw.push(0x1a059, ift[2]);
+        rw.push(0x1a061, ift[3]);
+        rw.push(0x1a0b9, ift[4]);
+        rw.push(0x1a0c1, ift[5]);
+        rw.push(0x101d1, scratch.size_word());
+        rw.push(0x0d479, scratch.tail_word(crate::rt::G17P_TAIL));
+        rw.push(0x1a0e9, scratch.stack_word());
+        rw.push(0x107a1, scratch.window_word());
+        rw.push(0x0a599, 0x0000_0132_0040_0020);
+        rw.push(0x0d411, 0x0002_0000_0001);
+        rw.push(0x1a540, SKSM_COMP_OBJ_IDS);
+        rw.push(0x014a9, SKSM_COMP_OBJ_IDS);
+        rw.push(0x0a351, SKSM_COMP_OBJ_IDS);
+        rw.push(0x10201, key);
+        rw.push(0x10428, key);
+        rw.push(0x14028, u64::from(a.free_list_slot));
+        rw.push(0x14070, a.usage_gva | 1);
+        /* TWO_BY_TEN (M4 Pro / T6040) operand-state offsets */
+        rw.push(0x10229, op + 0x3c800);
+        rw.push(0x140a8, op + 0x3d800);
+        rw.push(0x10099, op + 0x1e405);
+        rw.push(0x10091, op + 0x3c400);
+        rw.push(0x0a5c1, op + 0x0005);
+        rw.push(0x0a5c9, op + 0x1e000);
+        rw.push(0x1a440, 0x1_5402_4209);
+        rw.push(0x0a599, 0x0060_0040_0020);
+        rw.count
+    };
+    put_u64(d, 0x040 + 0x700, a.desc_low_va + 0x040);
+    put_u32(d, 0x040 + 0x708, ((n_main * 12) << 16) | n_main);
+
+    let n_alt = {
+        let mut rw = RegWriter::new(d, 0x760);
+        rw.push(0x10099, op + 0x0005);
+        rw.push(0x10091, op + 0x1e000);
+        rw.push(0x0a5c1, op + 0x1e405);
+        rw.push(0x0a5c9, op + 0x3c400);
+        rw.count
+    };
+    put_u64(d, 0x760 + 0x700, a.desc_low_va + 0x760);
+    put_u32(d, 0x760 + 0x708, ((n_alt * 12) << 16) | n_alt);
+
+    put_u64(d, 0xed8, pre);
+    put_u64(d, 0xee0, a.cdm_end_va);
+    put_u64(d, 0xf08, 0x1_5402_4201);
+    put_u32(d, 0xf20, SKSM_COMP_PRED_ID);
+    put_u32(d, 0xf28, u32::MAX);
+    put_u64(d, 0xf2c, a.sampler_heap_va);
+    put_u32(d, 0xf34, a.sampler_count);
+    put_u32(
+        d,
+        0xf38,
+        if a.sampler_count == 0 {
+            0
+        } else {
+            a.sampler_count.saturating_add(1)
+        },
+    );
+    put_u64(d, 0xf40, a.stamp_va);
+    put_u64(d, 0xf48, a.aux_stamp_va);
+    put_u32(d, 0xf50, a.stamp_val);
+    put_u32(d, 0xf54, a.qid);
+    put_u64(d, 0xf60, a.kick_ts);
+    put_u64(d, 0xf68, u64::from(SKSM_COMP_CURR_ID));
+    put_u32(d, 0xf70, a.kick_count);
+    put_u64(d, 0xf7c, a.status_va[0]);
+    put_u64(d, 0xf84, a.status_va[1]);
+    put_u64(d, 0xf8c, a.ts_start_va);
+    put_u64(d, 0xf94, a.ts_end_va);
+    put_u16(d, 0xfb0, 0x1a);
+    put_u64(d, 0xfb2, a.free_list_control_va);
+    put_u32(d, 0xfba, 0x6c00_0001);
+    d[0xfbe] = 0x06;
+    d[0xfc5] = 0x5f;
+    d[0xfc6] = 0x04;
+    put_u64(d, 0xfcb, a.usage_fw_va);
+    d[0xfd3] = a.context_generation;
+}
+
 /// Inline MCache range table offset inside a G17P HAL200 ComputeDescriptor
 /// (`RegisterArray` at `+0x040`, `mcache` field at `+0x600`, stock g17/fw/kick.rs:272,467).
 pub(crate) const G17P_MCACHE_OFFSET: usize = 0x040 + 0x600;
@@ -724,11 +840,83 @@ pub(crate) fn encode_sksm_kick_entry(
     }
 }
 
+/// Like `encode_sksm_kick_entry`, with the `V25F84` main register-array checkpoint (`34 + scs`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_sksm_kick_entry_v25f84(
+    dst: &mut [u8],
+    qid: u32,
+    prio: u8,
+    ts: u64,
+    parent_ts: u64,
+    extra_deps: &[(u32, u64, u64)],
+    desc_fw_va: u64,
+    desc_low_va: u64,
+    queue_va: u64,
+    qos_slot: u32,
+    context_id: u32,
+    scs: bool,
+) {
+    encode_sksm_kick_entry(
+        dst,
+        qid,
+        prio,
+        ts,
+        parent_ts,
+        false,
+        extra_deps,
+        desc_fw_va,
+        desc_low_va,
+        queue_va,
+        qos_slot,
+        context_id,
+        false,
+        false,
+        false,
+        scs,
+    );
+    let ckpt0 = 34 + u64::from(scs);
+    let r0 = ((desc_low_va + 0x040) >> 5) | (ckpt0 << 43);
+    put_u64(dst, 0x150, r0);
+}
+
+/// Producer cursor offset within an SKSM `PointerBlock`: `+0x50` on `V25G83`/`26B123` (T6040),
+/// `+0x40` on `26A428` (G17P and M5).
+#[inline]
+pub(crate) const fn sksm_pointer_prod_off(is_v26b123: bool) -> usize {
+    if is_v26b123 {
+        0x50
+    } else {
+        0x40
+    }
+}
+
 /// Initialize a 0x80-byte SKSM PointerBlock (26A428 layout: producer @ +0x40, recovery @ +0x50).
 pub(crate) fn encode_sksm_pointer_block(dst: &mut [u8]) {
     dst[..0x80].fill(0);
     put_u32(dst, 0x50, u32::MAX);
     put_u32(dst, 0x60, SKSM_ITEM_RING_ENTRIES);
+}
+
+/// Initialize a 0x80-byte SKSM `V25G83`/`26B123` PointerBlock (producer @ +0x50, no recovery slot).
+pub(crate) fn encode_sksm_pointer_block_v25g83(dst: &mut [u8]) {
+    dst[..0x80].fill(0);
+    put_u32(dst, 0x60, SKSM_ITEM_RING_ENTRIES);
+}
+
+/// Encode a 0x18-byte SKSM `InitBufferManager` lead command (tag = 5, stock `g17/fw/queue.rs:692`).
+pub(crate) fn encode_sksm_init_buffer_manager(
+    dst: &mut [u8],
+    context_id: u32,
+    pb_slot: u32,
+    pb_va: u64,
+    stamp_val: u32,
+) {
+    dst[..0x18].fill(0);
+    put_u32(dst, 0x00, 5);
+    put_u32(dst, 0x04, context_id);
+    put_u32(dst, 0x08, pb_slot);
+    put_u64(dst, 0x0c, pb_va);
+    put_u32(dst, 0x14, stamp_val);
 }
 
 /// Firmware scheduling profile of a SKSM queue (stock g17/fw/queue.rs:26-78 `Policy`): the
@@ -988,12 +1176,9 @@ pub(crate) fn encode_sksm_freelist_g17p(
     if !is_render {
         put_u32(ctrl, 0x5c, 1);
     }
-    put_u32(ctrl, 0x60, if is_render { 3 } else { 1 });
+    put_u32(ctrl, 0x60, if is_render { 3 } else { 2 });
 
     state[..0x40].fill(0);
-    if !is_render {
-        put_u64(state, 0x00, 1);
-    }
 }
 
 /// Initialize M5 (G17S) compute or render FreeListControl (0x100 B).
@@ -3546,6 +3731,479 @@ pub(crate) fn encode_sksm_render_g17p(
         [Some((0x060, 71 + ta_scs as u8)), None, None, None],
         [
             Some((0x0a0, 86 + fs_scs as u8)),
+            Some((0x7c0, 16)),
+            Some((0xee0, 23)),
+            Some((0x1600, 10)),
+        ],
+    )
+}
+
+/// Wire-exact T6040 `V25G83`/`26B123` TA (0x9c0 B, 83 regs + SCS) + Fragment (0x2240 B, 91 regs +
+/// SCS) render descriptor encoder (stock `g17/fw/render.rs` `ta_registers_25g83`,
+/// `fragment_registers_25g83`, `Deflake::TWO_CLUSTERS`, `TILE_STATE_BASE_25G83`).
+pub(crate) fn encode_sksm_render_v25g83(
+    ta: &mut [u8],
+    fs: &mut [u8],
+    a: &SksmRenderArgs<'_>,
+) -> (KickSlots, KickSlots) {
+    let p = a.pkt;
+    let mut d = SksmRenderPassDerived::compute(p, a.usc_exec_base);
+    /* `few_primitives = false` on T6040: clear bit 0 of aux_fb_flags (stock g17/command.rs:921). */
+    d.aux_fb_flags &= !1u64;
+    ta[..0x9c0].fill(0);
+    fs[..0x2240].fill(0);
+
+    let key = (u64::from(a.context_id) << 8) | u64::from(a.work_state_word & 0x3f);
+    let tilemap = compact_va(a.tilemap_va);
+    let layermeta = compact_va(a.layermeta_va);
+    let heapmeta = compact_va(a.heapmeta_va) | (1u64 << 63);
+    let tpc = compact_va(a.tpc_va);
+    let gtp = |i: usize| -> u64 {
+        let va = a.gtp_va[i];
+        if va == 0 {
+            0
+        } else {
+            compact_va(va)
+        }
+    };
+    let gtp1 = gtp(1);
+    let gtp2 = if p.layers > 1 { gtp(2) } else { 0 };
+    let gtp4 = gtp(4);
+    let gtp5 = gtp(5);
+    let gtp6 = gtp(6) & !127;
+    let gtp7 = gtp(7);
+    /* Deflake::TWO_CLUSTERS: sub-buffers at [+0xa0, +0x820], viewport=false. */
+    let deflake = compact_va(a.deflake_va) & 0xffff_ffff;
+    let deflake_a0 = compact_va(a.deflake_va + 0xa0) & 0xffff_ffff;
+    let deflake_820 = compact_va(a.deflake_va + 0x820) & 0xffff_ffff;
+    let vdm = compact_va(p.vdm_ctrl_stream_base);
+
+    let [ta_rt, fs_rt] = a.ray;
+    let ta_scs = u16::from(ta_rt.scratch.enabled());
+    let fs_scs = u16::from(fs_rt.scratch.enabled());
+    let ta_ift = ta_rt.tables.gen1_words();
+    let fs_ift = fs_rt.tables.gen1_words();
+
+    /* ---- TA Descriptor (0x9c0 B, 83 registers at +0x60, 84 with SCS) ---- */
+    put_u32(ta, 0x000, 0);
+    put_u64(ta, 0x004, a.ordinal.wrapping_mul(2).wrapping_add(1));
+    put_u32(ta, 0x00c, a.context_id);
+    put_u64(ta, 0x010, a.kick_record_va);
+    put_u32(ta, 0x018, a.pb_slot);
+    put_u64(ta, 0x020, a.pb_va);
+    put_u64(ta, 0x028, a.scene_va);
+    put_u64(ta, 0x030, a.scene_end_va);
+    put_u16(ta, 0x038, 81 + ta_scs);
+    put_u16(ta, 0x03a, 83 + ta_scs);
+    put_u16(ta, 0x03c, 83 + ta_scs);
+    put_u32(
+        ta,
+        0x048,
+        (a.ordinal as u32).wrapping_add((a.ordinal / 2) as u32),
+    );
+
+    let n_ta = {
+        let mut rw = RegWriter::new(ta, 0x060);
+        if ta_scs != 0 {
+            rw.push(0x017d9, 1);
+        }
+        rw.push(0x10141, 0x200);
+        rw.push(0x1c039, tilemap);
+        rw.push(0x1c9c8, tilemap);
+        rw.push(0x1c041, gtp1);
+        rw.push(0x1c9d0, gtp1);
+        rw.push(0x1c0a1, tpc);
+        rw.push(0x1c031, heapmeta);
+        rw.push(0x1c9c0, heapmeta);
+        rw.push(0x1c051, 0x003a_0012_006b_0003);
+        rw.push(0x1c061, 1);
+        rw.push(0x10149, d.utile_config);
+        rw.push(0x10139, p.ppp_multisamplectl);
+        rw.push(0x10111, deflake_820);
+        rw.push(0x1c9b0, deflake_820);
+        rw.push(0x10119, deflake_a0);
+        rw.push(0x1c9b8, deflake_a0);
+        rw.push(0x1c958, 1);
+        rw.push(0x1c950, deflake | (1u64 << 50));
+        rw.push(0x1c930, 0);
+        rw.push(0x1c880, vdm);
+        rw.push(0x1c948, gtp4);
+        rw.push(0x1c888, gtp5);
+        rw.push(0x1c890, 0x20_0440);
+        rw.push(0x1c918, 4);
+        rw.push(0x1c079, layermeta);
+        rw.push(0x1c9d8, layermeta);
+        rw.push(0x1c089, gtp2);
+        rw.push(0x1c9e0, gtp2);
+        rw.push(0x16c41, gtp6);
+        rw.push(0x1ca40, gtp6);
+        rw.push(0x1c9a8, 0x3c);
+        rw.push(0x1c920, gtp7);
+        rw.push(0x10151, 0);
+        rw.push(0x1c199, 0);
+        rw.push(0x1c1a1, 0);
+        rw.push(0x1c1a9, 0);
+        rw.push(0x1c1b1, 0);
+        rw.push(0x1c1b9, 0);
+        rw.push(0x1c8f8, 0x8860);
+        rw.push(0x1c0b1, d.region_size);
+        rw.push(0x1c850, d.region_size);
+        rw.push(0x10131, 0x88);
+        rw.push(0x10121, p.ppp_ctrl);
+        rw.push(0x10129, d.pixels);
+        rw.push(0x101b9, d.screen);
+        rw.push(0x1c069, d.x_blocks_9);
+        rw.push(0x1c071, d.y_blocks_9);
+        rw.push(0x1c081, d.macro_tiles);
+        rw.push(0x1c0a9, d.utile_slots);
+        rw.push(0x10171, 0x100);
+        rw.push(0x10169, d.layer_mode);
+        rw.push(0x0a309, 0);
+        rw.push(0x1c8e0, u64::MAX);
+        rw.push(0x1c8e8, u64::MAX);
+        rw.push(0x1c898, 0);
+        rw.push(0x101e1, 0x1c);
+        rw.push(0x1c9e8, d.layer_mode & 0x47ff);
+        rw.push(0x1a099, ta_ift[0]);
+        rw.push(0x1a0a1, ta_ift[1]);
+        rw.push(0x1a069, ta_ift[2]);
+        rw.push(0x1a071, ta_ift[3]);
+        rw.push(0x1a0c9, ta_ift[4]);
+        rw.push(0x1a0d1, ta_ift[5]);
+        rw.push(0x101c9, ta_rt.scratch.size_word());
+        rw.push(0x0d471, ta_rt.scratch.tail_word(crate::rt::G17P_TAIL));
+        rw.push(0x1a0f1, ta_rt.scratch.stack_word());
+        rw.push(0x10799, ta_rt.scratch.window_word());
+        rw.push(0x1c830, u64::from(a.pb_slot));
+        rw.push(0x1ca30, a.pm_scratch);
+        rw.push(0x16c39, a.pm_scratch);
+        rw.push(0x1c910, a.pm_metric);
+        rw.push(0x0a5a1, 0x0060_0040_0020);
+        rw.push(0x0d419, 0x0002_0000_0001);
+        rw.push(0x1ca10, a.ta_ids);
+        rw.push(0x014a1, a.ta_ids);
+        rw.push(0x0a349, a.ta_ids);
+        rw.push(0x10209, key);
+        rw.push(0x1c9f0, key);
+        rw.push(0x14320, key);
+        rw.push(0x14308, u64::from(a.fl_slot));
+        rw.push(0x14318, a.ta_status_va | 1);
+        rw.push(0x1c880, deflake_820);
+        rw.push(0x1c898, 1);
+        rw.count
+    };
+    put_u64(ta, 0x060 + 0x700, a.ta_desc_low_va + 0x060);
+    put_u32(ta, 0x060 + 0x708, ((n_ta * 12) << 16) | n_ta);
+
+    put_u64(ta, 0x780, a.tpc_va);
+    put_u64(ta, 0x788, a.tpc_size);
+    put_u32(ta, 0x79c, a.fs_qid);
+    put_u32(ta, 0x7a0, a.stamp_val);
+    /* `fragment_busy = false` on T6040 (stock V25G83). */
+    put_u32(ta, 0x7a4, 0);
+    put_u64(ta, 0x7a8, a.fs_kick_ts & 0x00ff_ffff_ffff);
+    ta[0x7b0] = a.pass_seq;
+    ta[0x7b1] = a.pass_seq;
+    put_u32(ta, 0x7d6, deflake_820 as u32);
+    put_u32(ta, 0x86e, (a.ta_ids >> 32) as u32);
+    put_u32(ta, 0x876, u32::MAX);
+    put_u64(ta, 0x87a, p.sampler_heap);
+    put_u32(ta, 0x882, p.sampler_count);
+    put_u32(
+        ta,
+        0x886,
+        if p.sampler_count == 0 {
+            0
+        } else {
+            p.sampler_count.saturating_add(1)
+        },
+    );
+    /* `unk_892 = 0` on V25G83 (stock g17/fw/render.rs:1323). */
+    put_u32(ta, 0x892, 0);
+    put_u64(ta, 0x8a6, a.ta_stamp_va);
+    put_u64(ta, 0x8ae, a.ta_aux_stamp_va);
+    put_u32(ta, 0x8b6, a.stamp_val);
+    put_u32(ta, 0x8ba, a.ta_qid);
+    put_u32(ta, 0x8c2, u32::from(a.ta_notify));
+    put_u64(
+        ta,
+        0x8c6,
+        (a.ta_kick_ts & 0x00ff_ffff_ffff) | (u64::from(a.pass_seq) << 40),
+    );
+    put_u64(ta, 0x8ce, a.ta_ids & 0xffff_ffff);
+    put_u32(ta, 0x8d6, a.ordinal as u32);
+    put_u64(ta, 0x8fe, a.timestamp_va);
+    /* TA_SLOT_INDEX_25G83 = 79 + scs (register 0x14308 index). */
+    ta[0x932] = 79 + ta_scs as u8;
+    put_u64(ta, 0x934, a.fl_ctrl_va);
+    ta[0x93c] = 1;
+    if a.ordinal == 0 {
+        ta[0x93e] = 0xd0;
+        ta[0x93f] = 0x91;
+    }
+    put_u64(ta, 0x945, a.ta_status_va);
+    ta[0x94d] = a.context_generation;
+
+    /* ---- Fragment Descriptor (0x2240 B, 91 registers at +0xa0, 92 with SCS) ---- */
+    let mut tile_state = 0x36011u64
+        | (1u64 << 37)
+        | ((d.utile_config & 0xf000) << 28)
+        | ((d.tiles_x - 1) << 44)
+        | ((d.tiles_y - 1) << 53);
+    if p.layers > 1 {
+        tile_state |= 1u64 << 32;
+    }
+
+    put_u32(fs, 0x000, 1);
+    put_u64(fs, 0x004, a.ordinal.wrapping_mul(2));
+    put_u32(fs, 0x00c, a.context_id);
+    put_u64(fs, 0x020, a.kick_record_va);
+    put_u64(fs, 0x028, a.pb_va);
+    put_u64(fs, 0x030, a.scene_va);
+    put_u64(fs, 0x038, a.scene_end_va);
+    put_u64(fs, 0x040, a.tilemap_va);
+    put_u64(fs, 0x048, p.ppp_multisamplectl);
+    put_u32(fs, 0x050, 1u32 << d.samples_log2);
+    put_u32(fs, 0x054, d.macro_size as u32);
+    put_u32(fs, 0x068, p.isp_merge_upper_x);
+    put_u32(fs, 0x06c, p.isp_merge_upper_y);
+    put_u64(fs, 0x078, d.tiles_x * d.tiles_y);
+    put_u16(fs, 0x080, 87 + fs_scs);
+    put_u16(fs, 0x082, 88 + fs_scs);
+    put_u16(fs, 0x084, 88 + fs_scs);
+    put_u16(fs, 0x088, 91 + fs_scs);
+    fs[0x090] = a.pass_seq;
+
+    let n_f0 = {
+        let mut rw = RegWriter::new(fs, 0x0a0);
+        rw.push(0x01739, 1);
+        if fs_scs != 0 {
+            rw.push(0x017d9, 1);
+        }
+        rw.push(0x10009, d.utile_config);
+        rw.push(0x15379, p.eot.rsrc_spec);
+        rw.push(0x15381, d.eot_va);
+        rw.push(0x15369, p.bg.rsrc_spec);
+        rw.push(0x15371, d.bg_va);
+        rw.push(0x15131, u64::from(p.isp_merge_upper_x));
+        rw.push(0x15139, u64::from(p.isp_merge_upper_y));
+        rw.push(0x100a1, 0);
+        rw.push(0x15069, 0);
+        rw.push(0x15071, 0);
+        rw.push(0x16058, 0);
+        rw.push(0x10019, p.ppp_multisamplectl);
+        rw.push(0x100b1, d.macro_size);
+        rw.push(0x16030, d.macro_size);
+        rw.push(0x100d9, d.screen);
+        rw.push(0x0a301, 0);
+        rw.push(0x10791, fs_rt.scratch.window_word() | (1 << 9));
+        rw.push(0x16098, a.heapmeta_va);
+        rw.push(0x15109, p.isp_scissor_base);
+        rw.push(0x15101, p.isp_dbias_base);
+        rw.push(0x15021, d.aux_fb_flags);
+        rw.push(
+            0x15211,
+            (u64::from(p.height_px) << 32) | u64::from(p.width_px),
+        );
+        rw.push(0x15049, 0x10_0000);
+        rw.push(0x10051, d.tib_blocks);
+        rw.push(0x15321, u64::from(p.isp_zls_pixels));
+        rw.push(0x15301, u64::from(p.depth_clear_value));
+        rw.push(0x15309, u64::from(d.stencil_clear));
+        rw.push(0x15311, p.isp_oclqry_base);
+        rw.push(0x15319, p.zls_ctrl);
+        rw.push(0x15349, 0x0404_0404);
+        rw.push(0x15351, 0);
+        rw.push(0x15329, p.depth_base);
+        rw.push(0x15331, p.depth_base);
+        rw.push(0x15339, p.stencil_base);
+        rw.push(0x15341, p.stencil_base);
+        rw.push(0x15231, 0);
+        rw.push(0x15221, 0);
+        rw.push(0x15239, 0);
+        rw.push(0x15229, 0);
+        rw.push(0x15401, u64::from(p.depth_stride_bytes));
+        rw.push(0x15421, u64::from(p.depth_stride_bytes));
+        rw.push(0x15409, u64::from(p.stencil_stride_bytes));
+        rw.push(0x15429, u64::from(p.stencil_stride_bytes));
+        rw.push(0x153c1, p.depth_comp_base);
+        rw.push(0x15411, u64::from(p.depth_comp_stride_bytes));
+        rw.push(0x153c9, p.depth_comp_base);
+        rw.push(0x15431, u64::from(p.depth_comp_stride_bytes));
+        rw.push(0x153d1, p.stencil_comp_base);
+        rw.push(0x15419, u64::from(p.stencil_comp_stride_bytes));
+        rw.push(0x153d9, p.stencil_comp_base);
+        rw.push(0x15439, u64::from(p.stencil_comp_stride_bytes));
+        rw.push(0x16429, a.tilemap_va);
+        rw.push(0x16060, a.layermeta_va);
+        rw.push(0x16431, (4 * d.region_size) << 24);
+        rw.push(0x10039, d.tile_config);
+        rw.push(0x16020, 0);
+        rw.push(0x16451, 0);
+        rw.push(0x15359, 0);
+        rw.push(0x100b8, 0x8860);
+        rw.push(0x16461, a.aux_fb_va);
+        rw.push(0x16090, a.aux_fb_va);
+        rw.push(0x101e9, 0x1c);
+        rw.push(0x160a8, 0);
+        rw.push(0x16068, tile_state);
+        rw.push(0x160b8, 0);
+        rw.push(0x1a0a9, fs_ift[0]);
+        rw.push(0x1a0b1, fs_ift[1]);
+        rw.push(0x1a079, fs_ift[2]);
+        rw.push(0x1a081, fs_ift[3]);
+        rw.push(0x1a0d9, fs_ift[4]);
+        rw.push(0x1a0e1, fs_ift[5]);
+        rw.push(0x101c1, fs_rt.scratch.size_word());
+        rw.push(0x0d469, fs_rt.scratch.tail_word(crate::rt::G17P_TAIL));
+        rw.push(0x1a0f9, fs_rt.scratch.stack_word());
+        rw.push(0x0a5a9, 0x0060_0040_0020);
+        rw.push(0x0d429, 0x0002_0000_0001);
+        rw.push(0x160e0, a.fs_ids);
+        rw.push(0x01499, a.fs_ids);
+        rw.push(0x0a341, a.fs_ids);
+        rw.push(0x1c838, u64::from(a.pb_slot));
+        rw.push(0x1ca28, a.pm_scratch);
+        rw.push(0x10211, key);
+        rw.push(0x10420, key);
+        rw.push(0x14048, u64::from(a.fl_slot));
+        rw.push(0x14080, a.fs_status_va | 1);
+        rw.push(0x01731, 1);
+        rw.push(0x16020, 1);
+        rw.push(0x16020, 0);
+        rw.push(0x160a8, 0x20);
+        rw.push(0x16068, 0x4_0000);
+        rw.count
+    };
+    put_u64(fs, 0x0a0 + 0x700, a.fs_desc_low_va + 0x0a0);
+    put_u32(fs, 0x0a0 + 0x708, ((n_f0 * 12) << 16) | n_f0);
+
+    let n_f1 = {
+        let mut rw = RegWriter::new(fs, 0x7c0);
+        rw.push(0x15379, p.partial_eot.rsrc_spec);
+        rw.push(0x15381, d.peot_va);
+        rw.push(0x10039, d.tile_config);
+        rw.push(0x15359, 0x20);
+        rw.push(0x15331, p.depth_base);
+        rw.push(0x153c9, p.depth_comp_base);
+        rw.push(0x15341, p.stencil_base);
+        rw.push(0x153d9, p.stencil_comp_base);
+        rw.push(0x15421, u64::from(p.depth_stride_bytes));
+        rw.push(0x15431, u64::from(p.depth_comp_stride_bytes));
+        rw.push(0x15429, u64::from(p.stencil_stride_bytes));
+        rw.push(0x15439, u64::from(p.stencil_comp_stride_bytes));
+        rw.push(0x15221, 0);
+        rw.push(0x15229, 0);
+        rw.push(0x15319, d.partial_zls_ctrl);
+        rw.push(0x15349, 0x0404_0404);
+        rw.count
+    };
+    put_u64(fs, 0x7c0 + 0x700, a.fs_desc_low_va + 0x7c0);
+    put_u32(fs, 0x7c0 + 0x708, ((n_f1 * 12) << 16) | n_f1);
+
+    let n_f2 = {
+        let mut rw = RegWriter::new(fs, 0xee0);
+        rw.push(0x15379, p.partial_eot.rsrc_spec);
+        rw.push(0x15381, d.peot_va);
+        rw.push(0x15369, p.partial_bg.rsrc_spec);
+        rw.push(0x15371, d.pbg_va);
+        rw.push(0x10039, d.tile_config & !(1u64 << 16));
+        rw.push(0x15359, 0x20);
+        rw.push(0x15331, p.depth_base);
+        rw.push(0x153c9, p.depth_comp_base);
+        rw.push(0x15341, p.stencil_base);
+        rw.push(0x153d9, p.stencil_comp_base);
+        rw.push(0x15421, u64::from(p.depth_stride_bytes));
+        rw.push(0x15431, u64::from(p.depth_comp_stride_bytes));
+        rw.push(0x15429, u64::from(p.stencil_stride_bytes));
+        rw.push(0x15439, u64::from(p.stencil_comp_stride_bytes));
+        rw.push(0x15221, 0);
+        rw.push(0x15229, 0);
+        rw.push(0x15309, u64::from(d.stencil_clear));
+        rw.push(0x15329, p.depth_base);
+        rw.push(0x153c1, p.depth_comp_base);
+        rw.push(0x15339, p.stencil_base);
+        rw.push(0x153d1, p.stencil_comp_base);
+        rw.push(0x15319, d.partial_zls_reload);
+        rw.push(0x15349, 0x0404_0404);
+        rw.count
+    };
+    put_u64(fs, 0xee0 + 0x700, a.fs_desc_low_va + 0xee0);
+    put_u32(fs, 0xee0 + 0x708, ((n_f2 * 12) << 16) | n_f2);
+
+    let n_f3 = {
+        let mut rw = RegWriter::new(fs, 0x1600);
+        rw.push(0x15369, p.partial_bg.rsrc_spec);
+        rw.push(0x15371, d.pbg_va);
+        rw.push(0x10039, d.tile_config | (1u64 << 16));
+        rw.push(0x15309, u64::from(d.stencil_clear));
+        rw.push(0x15329, p.depth_base);
+        rw.push(0x153c1, p.depth_comp_base);
+        rw.push(0x15339, p.stencil_base);
+        rw.push(0x153d1, p.stencil_comp_base);
+        rw.push(0x15319, d.partial_zls_reload);
+        rw.push(0x15349, 0x0404_0404);
+        rw.count
+    };
+    put_u64(fs, 0x1600 + 0x700, a.fs_desc_low_va + 0x1600);
+    put_u32(fs, 0x1600 + 0x708, ((n_f3 * 12) << 16) | n_f3);
+
+    put_u64(fs, 0x1d20, p.isp_dbias_base);
+    put_u64(fs, 0x1d30, p.isp_scissor_base);
+    put_u64(fs, 0x1d40, p.isp_oclqry_base);
+    put_u64(fs, 0x1e78, p.bg.rsrc_spec);
+    put_u64(fs, 0x1e80, d.bg_va);
+    put_u64(fs, 0x1ea8, p.partial_bg.rsrc_spec);
+    put_u64(fs, 0x1eb0, d.pbg_va);
+    put_u32(fs, 0x1ec0, 0x0404_0404);
+    put_u64(fs, 0x1f38, d.tib_blocks);
+    put_u64(fs, 0x1f40, d.aux_fb_flags);
+    put_u32(fs, 0x1f48, p.width_px);
+    put_u32(fs, 0x1f4c, p.height_px);
+    put_u64(fs, 0x1f50, 0x10_0000);
+    put_u64(fs, 0x1f58, d.tile_config);
+    put_u32(fs, 0x1f78, p.eot.rsrc_spec as u32);
+    put_u64(fs, 0x1f7c, d.eot_va);
+    put_u32(fs, 0x1f98, p.partial_eot.rsrc_spec as u32);
+    put_u64(fs, 0x1f9c, d.peot_va);
+    put_u32(fs, 0x1fa8, p.depth_clear_value);
+    put_u64(fs, 0x1fac, (d.tib_blocks << 33) | 0x300);
+
+    put_u32(fs, 0x2104, a.sgx_2104);
+    put_u32(fs, 0x2108, (a.fs_ids >> 32) as u32);
+    put_u32(fs, 0x210c, a.sgx_210c);
+    put_u32(fs, 0x2110, u32::MAX);
+    put_u32(fs, 0x2124, 1);
+    put_u32(fs, 0x2128, 1);
+    put_u64(fs, 0x2140, a.fs_stamp_va);
+    put_u64(fs, 0x2148, a.fs_aux_stamp_va);
+    put_u32(fs, 0x2150, a.stamp_val);
+    put_u32(fs, 0x2154, a.fs_qid);
+    put_u32(fs, 0x215c, u32::from(a.ordinal == 0));
+    put_u64(
+        fs,
+        0x2160,
+        (a.fs_kick_ts & 0x00ff_ffff_ffff) | (u64::from(a.pass_seq) << 40),
+    );
+    put_u64(fs, 0x2168, a.fs_ids & 0xffff_ffff);
+    put_u32(fs, 0x2170, a.ordinal as u32);
+    put_u64(fs, 0x2198, a.timestamp_va);
+    put_u64(fs, 0x21a0, a.timestamp_va + 8);
+    /* FRAGMENT_SLOT_INDEX_25G83 = 84 + scs (register 0x14048 index). */
+    fs[0x21cc] = 84 + fs_scs as u8;
+    put_u64(fs, 0x21ce, a.fl_ctrl_va);
+    fs[0x21d6] = 1;
+    put_u64(fs, 0x21d7, a.fs_status_va);
+    put_u64(fs, 0x21df, a.fs_status_fw_va);
+    fs[0x21e7] = a.context_generation;
+    fs[0x2208] = 1;
+    fs[0x220c] = 1;
+    fs[0x222d] = 1;
+
+    (
+        [Some((0x060, 81 + ta_scs as u8)), None, None, None],
+        [
+            Some((0x0a0, 87 + fs_scs as u8)),
             Some((0x7c0, 16)),
             Some((0xee0, 23)),
             Some((0x1600, 10)),

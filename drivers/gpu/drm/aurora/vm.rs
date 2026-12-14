@@ -35,7 +35,7 @@ use crate::shim::{self, PinnedPages};
 use crate::target::{target_arena_end, target_arena_start, VaArena};
 use crate::uat::{
     encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO, PTE_GPU_FW_SHARED_RW,
-    PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW,
+    PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW, PTE_NG,
 };
 
 const DEFAULT_KERNEL_HOLE_START: u64 = 0x70_0000_0000;
@@ -1277,7 +1277,10 @@ impl Vm {
         let (scratch_page_cpu, scratch_page_dma) = shim::pt_alloc(raw_dev).ok_or(ENOMEM)?;
         shim::clean_range(scratch_page_cpu, PAGE_SIZE);
         let pt = match PgTable::new_user(raw_dev) {
-            Ok(pt) => pt,
+            Ok(mut pt) => {
+                pt.native_gpu = spec.has_flag(crate::chip::CHIP_F_NATIVE_GPU_PERMS);
+                pt
+            }
             Err(e) => {
                 shim::dma_free(raw_dev, PAGE_SIZE, scratch_page_cpu, scratch_page_dma);
                 return Err(e);
@@ -3621,9 +3624,9 @@ impl Vm {
         self.map_internal_pages_with_prot(gva, pages, PTE_GPU_SHARED_RO)
     }
 
-    /// Map non-contiguous DMA pages into this VM's private kernel aperture (FW+GPU RW).
+    /// Map non-contiguous DMA pages into this VM's private kernel aperture (FW+GPU RW, non-global).
     pub(crate) fn map_internal_fw_pages(&self, gva: u64, pages: &[u64]) -> Result {
-        self.map_internal_pages_with_prot(gva, pages, PTE_GPU_FW_SHARED_RW)
+        self.map_internal_pages_with_prot(gva, pages, PTE_GPU_FW_SHARED_RW | PTE_NG)
     }
 
     /// Unmap internal driver VA ranges from this VM with one coalesced ASID TLBI

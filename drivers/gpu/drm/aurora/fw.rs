@@ -29,11 +29,13 @@ use crate::power::{self, Governor};
 use crate::qos::{QosOwner, SksmQos};
 use crate::regs;
 use crate::shim::{self, AppleMbox, IoRegion};
+use crate::t6040_v26b123;
 use crate::target::{
     target_arena_end, target_arena_start, VaArena, G17P_POOL_WINDOW, M5_POOL_ARENA_START,
 };
 use crate::uat::{
-    Uat, PTE_FW_CACHED_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
+    Uat, PTE_FW_CACHED_RW, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW,
+    PTE_GPU_SHARED_RW,
 };
 
 const FW_ADDR_LOW44_MASK: u64 = 0x0000_0fff_ffff_ffff;
@@ -2688,6 +2690,13 @@ struct OwnedInitData {
     _comp_ring1: Option<FwObj>,
     _lower_uma: Option<FwObj>,
     _lower_param: Option<FwObj>,
+    _v26b123_hwdata: Option<FwObj>,
+    _v26b123_power_cfg: Option<FwObj>,
+    _v26b123_power_state: Option<FwObj>,
+    _v26b123_aon: Option<FwObj>,
+    _v26b123_aux: Option<FwObj>,
+    _v26b123_fw_area: Option<FwObj>,
+    _v26b123_views: Option<[FwObj; 5]>,
     data: InitData,
 }
 
@@ -3768,8 +3777,8 @@ impl Firmware {
                     work_reserved: [0; 12],
                     work_states: [core::ptr::null_mut(); 12],
                     work_rings: [core::ptr::null_mut(); 12],
-                    devctl_prod: 1,
-                    devctl_posted: 1,
+                    devctl_prod: u32::from(!spec.is_sksm_v26b123()),
+                    devctl_posted: u64::from(!spec.is_sksm_v26b123()),
                 }),
                 qids <- new_spinlock_irq!(QidPool {
                     bitmap: [0; 2],
@@ -4044,11 +4053,483 @@ impl Firmware {
             _comp_ring1: None,
             _lower_uma: Some(lower_uma),
             _lower_param: Some(lower_param),
+            _v26b123_hwdata: None,
+            _v26b123_power_cfg: None,
+            _v26b123_power_state: None,
+            _v26b123_aon: None,
+            _v26b123_aux: None,
+            _v26b123_fw_area: None,
+            _v26b123_views: None,
+            data,
+        })
+    }
+
+    fn alloc_and_init_sksm_v26b123(
+        &self,
+        topo: &Topology,
+        opp: &OppTable,
+    ) -> Result<OwnedInitData> {
+        let cal_chip = opp.t6040_cal.as_ref().ok_or(EINVAL)?;
+        let p = self.profile;
+        let root = self
+            .pool
+            .alloc_raw_wc(p.initdata_root_size, PTE_FW_SHARED_RW, true)?;
+        let region_a = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
+        let fwctl = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
+        let log_buf = self.pool.alloc(0x10000, PTE_FW_SHARED_RW)?;
+        let bundle = self
+            .pool
+            .alloc_raw_wc(t6040_v26b123::V26B123_BUNDLE_SIZE, PTE_FW_SHARED_RW, true)?;
+        let priv_cluster = self.pool.alloc_raw_wc(
+            t6040_v26b123::V26B123_PRIV_CLUSTER_SIZE,
+            PTE_FW_SHARED_RW,
+            true,
+        )?;
+        let hwdata = self.pool.alloc_raw_wc(
+            t6040_v26b123::V26B123_HWDATA_ALLOC_SIZE,
+            PTE_FW_SHARED_RW,
+            true,
+        )?;
+        let power_cfg = self.pool.alloc_raw_wc(
+            t6040_v26b123::V26B123_POWER_CONFIG_ALLOC_SIZE,
+            PTE_FW_SHARED_RW,
+            true,
+        )?;
+        let power_state = self.pool.alloc_raw_wc(
+            t6040_v26b123::V26B123_POWER_STATE_ALLOC_SIZE,
+            PTE_FW_SHARED_RW,
+            true,
+        )?;
+        let policy = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
+        let aon = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
+        let aux = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
+        let fw_area = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
+        let views = [
+            self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
+            self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
+            self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
+            self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
+            self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
+        ];
+        let qos = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
+        let zero_page = self.pool.alloc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW)?;
+        let compute_sched = self.pool.alloc(PAGE_SIZE, PTE_FW_SHARED_RW)?;
+        // SAFETY: `compute_sched.cpu` is a 16 KiB coherent DMA allocation.
+        unsafe {
+            let cs = core::slice::from_raw_parts_mut(compute_sched.cpu, 0x40);
+            cs.fill(0);
+            put_u64(cs, 0x00, 0x0000_0100_0000_ffff);
+            put_u64(cs, 0x20, 0x0002_0000_0000_0000);
+            put_u64(cs, 0x30, 0x0000_0000_ff00_0000);
+        }
+        let pb_desc = self
+            .pool
+            .alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
+        let page_pool_desc = self
+            .pool
+            .alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
+        let comp_ring0 = self.pool.alloc(0x24000, PTE_GPU_FW_SHARED_RW)?;
+        let comp_ring1 = self.pool.alloc(0x24000, PTE_GPU_FW_SHARED_RW)?;
+
+        /* Zero host-owned buffers and initialize shared SKSM descriptor tables. */
+        // SAFETY: every newly allocated `FwObj` owns its disjoint DMA slice of `size` bytes.
+        unsafe {
+            core::slice::from_raw_parts_mut(region_a.cpu, region_a.size).fill(0);
+            core::slice::from_raw_parts_mut(fwctl.cpu, fwctl.size).fill(0);
+            core::slice::from_raw_parts_mut(bundle.cpu, bundle.size).fill(0);
+            core::slice::from_raw_parts_mut(priv_cluster.cpu, priv_cluster.size).fill(0);
+            core::slice::from_raw_parts_mut(qos.cpu, qos.size).fill(0);
+            core::slice::from_raw_parts_mut(aux.cpu, aux.size).fill(0);
+            core::slice::from_raw_parts_mut(fw_area.cpu, fw_area.size).fill(0);
+            for v in &views {
+                core::slice::from_raw_parts_mut(v.cpu, v.size).fill(0);
+            }
+            let pb = core::slice::from_raw_parts_mut(pb_desc.cpu, pb_desc.size);
+            pb.fill(0);
+            put_u32(pb, 0x00, 0x1_9000);
+            put_u32(pb, 0x04, 0x20);
+            put_u32(pb, 0x10, 0x7_7000);
+            put_u32(pb, 0x14, 0x80);
+            put_u32(pb, 0x18, 0x17);
+            put_u32(pb, 0x1c, 0x17);
+
+            let pp = core::slice::from_raw_parts_mut(page_pool_desc.cpu, page_pool_desc.size);
+            pp.fill(0);
+            put_u64(
+                pp,
+                0x00,
+                (0x4_0000u64 << 41) | (initdata::LOW_RENDER_PAGE_LIST >> 7),
+            );
+            put_u64(pp, 0x08, 0x3d40_0000_3400);
+            put_u64(pp, 0x10, 0x1d00);
+            let c_pages: u64 = 21 * 0x100;
+            put_u64(
+                pp,
+                0x20,
+                (0x4_0000u64 << 41) | (initdata::LOW_COMPUTE_POOL_PAGE_LIST >> 7),
+            );
+            put_u64(pp, 0x28, c_pages << 33);
+            put_u64(pp, 0x30, c_pages);
+        }
+
+        self.uat.map_lower_fw_pages(
+            initdata::LOW_PB_DESCRIPTORS,
+            &pb_desc.pages,
+            PTE_GPU_SHARED_RW,
+        )?;
+        self.uat.map_lower_fw_pages(
+            initdata::LOW_PAGE_POOL_DESCRIPTORS,
+            &page_pool_desc.pages,
+            PTE_GPU_SHARED_RW,
+        )?;
+        self.uat.map_lower_fw_pages(
+            initdata::LOW_COMPLETION_RINGS[0],
+            &comp_ring0.pages,
+            PTE_GPU_SHARED_RW,
+        )?;
+        self.uat.map_lower_fw_pages(
+            initdata::LOW_COMPLETION_RINGS[1],
+            &comp_ring1.pages,
+            PTE_GPU_SHARED_RW,
+        )?;
+
+        let cal = t6040_v26b123::V26b123Calibration {
+            states_a: cal_chip.states_a,
+            states_b: cal_chip.states_b,
+            relative_a: cal_chip.relative_a,
+            relative_b: cal_chip.relative_b,
+            sram_min_mv: cal_chip.sram_min_mv,
+            leakage: cal_chip.leakage,
+            max_power_mw: cal_chip.max_power_mw,
+            active_mcc_mask: None,
+            aon_table: None,
+            clusters: topo.num_clusters_total as usize,
+            core_mask: u64::from(cal_chip.core_mask),
+            base_pstate: 1,
+        };
+        let mut opps = [t6040_v26b123::V26b123Opp::default(); t6040_v26b123::V26B123_RAW_OPPS];
+        for (i, slot) in opps.iter_mut().enumerate() {
+            slot.freq_hz = u64::from(cal_chip.opp_freq_mhz[i]) * 1_000_000;
+            slot.volt_uv[0] = cal_chip.opp_volt_mv[i][0] * 1000;
+            slot.volt_uv[1] = cal_chip.opp_volt_mv[i][1] * 1000;
+            slot.cells = 2;
+        }
+        let mut cs_opps =
+            [t6040_v26b123::V26b123Opp::default(); t6040_v26b123::V26B123_AUX_PERF_STATES];
+        for (i, slot) in cs_opps.iter_mut().take(cal_chip.cs_count).enumerate() {
+            slot.freq_hz = u64::from(cal_chip.cs_freq_mhz[i]) * 1_000_000;
+            slot.volt_uv[0] = cal_chip.cs_volt_mv[i] * 1000;
+            slot.cells = 1;
+        }
+        let mut afr_opps =
+            [t6040_v26b123::V26b123Opp::default(); t6040_v26b123::V26B123_AUX_PERF_STATES];
+        for (i, slot) in afr_opps.iter_mut().take(cal_chip.afr_count).enumerate() {
+            slot.freq_hz = u64::from(cal_chip.afr_freq_mhz[i]) * 1_000_000;
+            slot.volt_uv[0] = cal_chip.afr_volt_mv[i] * 1000;
+            slot.cells = 1;
+        }
+
+        let sgx_phys = if self.sgx_phys != 0 {
+            self.sgx_phys
+        } else {
+            self.spec.default_sgx_phys
+        };
+        let mut windows = t6040_v26b123::T6040_REGISTER_WINDOWS;
+        cal.apply_mcc(&mut windows, sgx_phys)?;
+        let gptbat_va = windows
+            .iter()
+            .find(|w| {
+                w.phys == t6040_v26b123::GPTBAT_PHYS && w.size >= t6040_v26b123::GPTBAT_SIZE
+            })
+            .ok_or(EINVAL)?
+            .va;
+
+        // SAFETY: `hwdata` is an exclusive `V26B123_HWDATA_ALLOC_SIZE` DMA allocation.
+        let hw_buf = unsafe { core::slice::from_raw_parts_mut(hwdata.cpu, hwdata.size) };
+        t6040_v26b123::populate_v26b123_register_table(
+            hw_buf,
+            &windows,
+            sgx_phys,
+            |inst_va, inst_phys, span, flags| {
+                let pte_attr = if flags != 0 {
+                    PTE_FW_MMIO_RW
+                } else {
+                    PTE_FW_MMIO_RO
+                };
+                self.uat.map_kernel_fw_range(
+                    inst_va - self.spec.ttb1_base,
+                    inst_phys,
+                    span,
+                    pte_attr,
+                )
+            },
+        )?;
+        t6040_v26b123::populate_v26b123_hwdata(
+            hw_buf,
+            &t6040_v26b123::V26b123HwDataArgs {
+                chip_id: self.spec.chip_id,
+                active_cores: cal_chip.core_mask.count_ones(),
+                opps: &opps,
+                cs_opps: Some(&cs_opps[..cal_chip.cs_count]),
+                afr_opps: &afr_opps[..cal_chip.afr_count],
+                cal: &cal,
+                perf_a_replicate_lanes: false,
+                gptbat_va,
+                gptbat_size: t6040_v26b123::GPTBAT_SIZE,
+                completion_low: initdata::LOW_COMPLETION_RINGS,
+                completion_high: [comp_ring0.gpu_va, comp_ring1.gpu_va],
+                qos_va: qos.gpu_va,
+                auxiliary_va: aux.gpu_va,
+                relative_words: None,
+                legacy_hw_overlay: &[],
+                overrides: &t6040_v26b123::T6040_HWDATA_OVERRIDES,
+            },
+        )?;
+
+        let config_va = priv_cluster.gpu_va + t6040_v26b123::CONFIG_OFF as u64;
+        // SAFETY: plain kernel entropy helper.
+        let startup_word = unsafe { bindings::get_random_u32() };
+        // SAFETY: each `FwObj` below is an exclusive DMA allocation.
+        unsafe {
+            t6040_v26b123::populate_v26b123_aon_table(
+                core::slice::from_raw_parts_mut(aon.cpu, aon.size),
+                &t6040_v26b123::T6040_AON_SENSORS,
+            )?;
+            t6040_v26b123::populate_v26b123_power_config(
+                core::slice::from_raw_parts_mut(power_cfg.cpu, power_cfg.size),
+                &t6040_v26b123::V26b123PowerConfigArgs {
+                    config_va,
+                    aon_va: aon.gpu_va,
+                    startup_word,
+                    max_power_mw: cal.max_power_mw,
+                    leakage: &cal.leakage,
+                    legacy_power_overlay: &[],
+                },
+            )?;
+            t6040_v26b123::populate_v26b123_power_state(
+                core::slice::from_raw_parts_mut(power_state.cpu, power_state.size),
+                cal.max_power_mw,
+                &t6040_v26b123::T6040_POWER_STATE_OVERRIDES,
+            )?;
+            t6040_v26b123::populate_v26b123_region_c(
+                core::slice::from_raw_parts_mut(policy.cpu, policy.size),
+                &t6040_v26b123::T6040_REGION_C,
+                cal.max_power_mw,
+            )?;
+
+            let priv_buf = core::slice::from_raw_parts_mut(priv_cluster.cpu, priv_cluster.size);
+            put_u32(priv_buf, t6040_v26b123::STATUS_A_OFF + 0x04, 1);
+            put_u32(priv_buf, t6040_v26b123::STATUS_B_OFF + 0x04, 1);
+            put_u64(
+                priv_buf,
+                t6040_v26b123::STATUS_B_OFF + t6040_v26b123::STATUS_B_FWCTL_STATE_OFF,
+                fwctl.gpu_va,
+            );
+            put_u64(
+                priv_buf,
+                t6040_v26b123::STATUS_B_OFF + t6040_v26b123::STATUS_B_FWCTL_RING_OFF,
+                fwctl.gpu_va + t6040_v26b123::FWCTL_RING_OFF,
+            );
+
+            let bundle_buf = core::slice::from_raw_parts_mut(bundle.cpu, bundle.size);
+            let main_va = bundle.gpu_va + t6040_v26b123::MAIN_CONFIG_OFF as u64;
+            let status_a_va = priv_cluster.gpu_va + t6040_v26b123::STATUS_A_OFF as u64;
+            let status_b_va = priv_cluster.gpu_va + t6040_v26b123::STATUS_B_OFF as u64;
+            t6040_v26b123::populate_v26b123_main_config(
+                &mut bundle_buf[t6040_v26b123::MAIN_CONFIG_OFF
+                    ..t6040_v26b123::MAIN_CONFIG_OFF + t6040_v26b123::MAIN_CONFIG_SIZE],
+                &t6040_v26b123::V26b123MainConfigArgs {
+                    hw_data_va: hwdata.gpu_va,
+                    main_config_va: main_va,
+                    state_grid_va: priv_cluster.gpu_va,
+                    status_a_va,
+                    work_rings_va: bundle.gpu_va + t6040_v26b123::WORK_RINGS_OFF as u64,
+                    view_va: [
+                        views[0].gpu_va,
+                        views[1].gpu_va,
+                        views[2].gpu_va,
+                        views[3].gpu_va,
+                        views[4].gpu_va,
+                    ],
+                    firmware_area_va: [fw_area.gpu_va; 2],
+                    zero_page_va: zero_page.gpu_va,
+                    pb_descriptors_low_va: initdata::LOW_PB_DESCRIPTORS,
+                    pb_descriptors_va: pb_desc.gpu_va,
+                    page_pool_descriptors_low_va: initdata::LOW_PAGE_POOL_DESCRIPTORS,
+                    page_pool_descriptors_va: page_pool_desc.gpu_va,
+                    power_config_va: power_cfg.gpu_va,
+                },
+            )?;
+            t6040_v26b123::populate_v26b123_merged_root(
+                core::slice::from_raw_parts_mut(root.cpu, root.size),
+                &t6040_v26b123::V26b123MergedRootArgs {
+                    region_a_va: region_a.gpu_va,
+                    main_config_va: main_va,
+                    region_c_va: policy.gpu_va,
+                    status_a_va,
+                    status_b_va,
+                    power_state_va: power_state.gpu_va,
+                    config_va,
+                    uat_ias: 42,
+                    uat_oas: crate::uat::UAT_OAS_BITS as u32,
+                },
+            )?;
+        }
+
+        let mut work_states = [core::ptr::null_mut(); 12];
+        let mut work_rings = [core::ptr::null_mut(); 12];
+        for ch in 0..12 {
+            // SAFETY: channel offsets are verified within `priv_cluster` and `bundle`.
+            unsafe {
+                work_states[ch] = priv_cluster
+                    .cpu
+                    .add(t6040_v26b123::v26b123_work_state_offset(ch))
+                    .cast();
+                work_rings[ch] = bundle
+                    .cpu
+                    .add(t6040_v26b123::v26b123_work_ring_offset(ch))
+                    .cast();
+            }
+        }
+        // SAFETY: offsets are verified inside `priv_cluster` and `bundle`.
+        let (pri_ctrl_state, pri_devctl_ring, event_state, event_ring, ready_ctrl_word) = unsafe {
+            (
+                priv_cluster
+                    .cpu
+                    .add(t6040_v26b123::V26B123_CONTROL_STATE_OFF)
+                    .cast(),
+                bundle.cpu.add(t6040_v26b123::DEVCTL_RING_OFF).cast(),
+                priv_cluster
+                    .cpu
+                    .add(t6040_v26b123::STATUS_A_OFF + 0x40)
+                    .cast(),
+                priv_cluster
+                    .cpu
+                    .add(t6040_v26b123::STATUS_A_OFF + 0x2c0)
+                    .cast(),
+                priv_cluster
+                    .cpu
+                    .add(t6040_v26b123::STATUS_A_OFF + 0x14)
+                    .cast(),
+            )
+        };
+
+        let data = InitData {
+            profile: p,
+            root: root.as_fw_buf(),
+            region_a: region_a.as_fw_buf(),
+            fwctl: fwctl.as_fw_buf(),
+            log_buf: log_buf.as_fw_buf(),
+            bundle: bundle.as_fw_buf(),
+            priv_cluster: priv_cluster.as_fw_buf(),
+            hwdata_b: FwBuf::empty(),
+            policy: policy.as_fw_buf(),
+            qos: qos.as_fw_buf(),
+            zero_page: zero_page.as_fw_buf(),
+            pb_desc: pb_desc.as_fw_buf(),
+            page_pool_desc: page_pool_desc.as_fw_buf(),
+            comp_ring0: comp_ring0.as_fw_buf(),
+            comp_ring1: comp_ring1.as_fw_buf(),
+            lower_uma: FwBuf::empty(),
+            lower_param: FwBuf::empty(),
+            pri_ctrl_state,
+            sec_ctrl_state: core::ptr::null_mut(),
+            pri_devctl_ring,
+            sec_devctl_ring: core::ptr::null_mut(),
+            event_state,
+            event_ring,
+            sec_event_state: core::ptr::null_mut(),
+            sec_event_ring: core::ptr::null_mut(),
+            work_states,
+            work_rings,
+            ready_ctrl_word,
+            pri_devctl_prod: 0,
+        };
+
+        root.clean_all();
+        region_a.clean_all();
+        fwctl.clean_all();
+        bundle.clean_all();
+        priv_cluster.clean_all();
+        hwdata.clean_all();
+        power_cfg.clean_all();
+        power_state.clean_all();
+        policy.clean_all();
+        aon.clean_all();
+        aux.clean_all();
+        fw_area.clean_all();
+        for v in &views {
+            v.clean_all();
+        }
+        qos.clean_all();
+        zero_page.clean_all();
+        compute_sched.clean_all();
+        pb_desc.clean_all();
+        page_pool_desc.clean_all();
+        comp_ring0.clean_all();
+        comp_ring1.clean_all();
+
+        self.sksm_zero_cpu
+            .store(zero_page.cpu as usize as u64, Ordering::Release);
+        let seen = KVec::from_elem(0u64, COMP_RECORDS, GFP_KERNEL)?;
+        *self.comp_scan.lock() = CompScan {
+            seen,
+            ..CompScan::empty()
+        };
+        self.comp_records_cpu
+            .store(comp_ring0.cpu as usize as u64, Ordering::Release);
+        self.sksm_csched_va
+            .store(compute_sched.gpu_va, Ordering::Release);
+        self.sksm_qos.set_table(qos.cpu);
+        self.sksm_pp_cpu
+            .store(page_pool_desc.cpu as usize as u64, Ordering::Release);
+        self.sksm_pb_cpu
+            .store(pb_desc.cpu as usize as u64, Ordering::Release);
+        self.sksm_policy_cpu
+            .store(policy.cpu as usize as u64, Ordering::Release);
+        {
+            let mut tx = self.sksm_tx.lock();
+            tx.work_prod = [0; 12];
+            tx.work_reserved = [0; 12];
+            tx.work_states = data.work_states;
+            tx.work_rings = data.work_rings;
+            tx.devctl_prod = 0;
+            tx.devctl_posted = 0;
+        }
+
+        Ok(OwnedInitData {
+            _root: root,
+            _region_a: region_a,
+            _fwctl: fwctl,
+            _log_buf: log_buf,
+            _bundle: bundle,
+            _priv_cluster: priv_cluster,
+            _hwdata_b: None,
+            _policy: policy,
+            _qos: Some(qos),
+            _zero_page: Some(zero_page),
+            _compute_sched: Some(compute_sched),
+            _pb_desc: Some(pb_desc),
+            _page_pool_desc: Some(page_pool_desc),
+            _comp_ring0: Some(comp_ring0),
+            _comp_ring1: Some(comp_ring1),
+            _lower_uma: None,
+            _lower_param: None,
+            _v26b123_hwdata: Some(hwdata),
+            _v26b123_power_cfg: Some(power_cfg),
+            _v26b123_power_state: Some(power_state),
+            _v26b123_aon: Some(aon),
+            _v26b123_aux: Some(aux),
+            _v26b123_fw_area: Some(fw_area),
+            _v26b123_views: Some(views),
             data,
         })
     }
 
     fn alloc_and_init_sksm(&self, topo: &Topology, opp: &OppTable) -> Result<OwnedInitData> {
+        if self.spec.is_sksm_v26b123() {
+            return self.alloc_and_init_sksm_v26b123(topo, opp);
+        }
         let p = self.profile;
         let root = self
             .pool
@@ -4209,6 +4690,13 @@ impl Firmware {
             _comp_ring1: Some(comp_ring1),
             _lower_uma: kick_shared,
             _lower_param: None,
+            _v26b123_hwdata: None,
+            _v26b123_power_cfg: None,
+            _v26b123_power_state: None,
+            _v26b123_aon: None,
+            _v26b123_aux: None,
+            _v26b123_fw_area: None,
+            _v26b123_views: None,
             data,
         })
     }
@@ -4753,7 +5241,9 @@ impl Firmware {
                 core::ptr::write_volatile(p, v | 1);
             }
         }
-        if !self.spec.is_m5_family() && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64 {
+        if self.spec.has_flag(CHIP_F_FABRIC_BRIDGE)
+            && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64
+        {
             // SAFETY: bounds checked above.
             unsafe {
                 let p = self.sgx_base.add(regs::SGX_G17_GATING_CTRL).cast::<u32>();
@@ -4826,11 +5316,13 @@ impl Firmware {
             );
         }
 
+        let is_v26b123 = self.spec.is_sksm_v26b123();
         self.pool.reset_cached_released();
         let owned = self.alloc_and_init_sksm(topo, opp)?;
         let root_va = owned.data.root.gpu_va;
         let pri_ctrl = owned.data.pri_ctrl_state;
         let sec_ctrl = owned.data.sec_ctrl_state;
+        let ready_word = owned.data.ready_ctrl_word;
         self.event_state_ptr
             .store(owned.data.event_state as usize as u64, Ordering::Release);
         self.event_ring_ptr
@@ -4843,32 +5335,38 @@ impl Firmware {
             .store(owned.data.sec_event_ring as usize as u64, Ordering::Release);
         let pri_status_a_off: usize = if self.spec.is_m5_family() {
             initdata::m5_pri_status_a_off(self.profile.abi_id)
+        } else if is_v26b123 {
+            t6040_v26b123::STATUS_A_OFF
         } else {
             0x00ee40
         };
-        // SAFETY: `priv_cluster` is 0x180000 bytes; SKSM trace state is at `pri_status_a_off + 0x240`.
+        // SAFETY: `priv_cluster` covers `pri_status_a_off + 0x2c0`; SKSM trace state is at `+0x240`.
         self.trace_state_ptr.store(
             unsafe { owned.data.priv_cluster.cpu.add(pri_status_a_off + 0x240) } as usize as u64,
             Ordering::Release,
         );
-        // SAFETY: `priv_cluster` is 0x180000 bytes; SKSM stats state sits at `pri_status_a_off + 0x280`.
+        // SAFETY: `priv_cluster` covers `pri_status_a_off + 0x2c0`; SKSM stats state sits at `+0x280`.
         self.stats_state_ptr.store(
             unsafe { owned.data.priv_cluster.cpu.add(pri_status_a_off + 0x280) } as usize as u64,
             Ordering::Release,
         );
         /* The secondary's trace (+0x240) and stats (+0x280) sit 0x200 / 0x240 past its event ring
-         * state (status A + 0x40); stock drains every role's trace before stats
-         * (g17/runtime/events.rs:385-400). */
-        // SAFETY: `sec_event_state` is the secondary's status A + 0x40 in `priv_cluster`.
-        self.sec_trace_state_ptr.store(
-            unsafe { owned.data.sec_event_state.cast::<u8>().add(0x200) } as usize as u64,
-            Ordering::Release,
-        );
-        // SAFETY: `sec_event_state` is the secondary's status A + 0x40 in `priv_cluster`.
-        self.sec_stats_state_ptr.store(
-            unsafe { owned.data.sec_event_state.cast::<u8>().add(0x240) } as usize as u64,
-            Ordering::Release,
-        );
+         * state (status A + 0x40); single-ASC platforms have no secondary event state. */
+        if !owned.data.sec_event_state.is_null() {
+            // SAFETY: `sec_event_state` is the secondary's status A + 0x40 in `priv_cluster`.
+            self.sec_trace_state_ptr.store(
+                unsafe { owned.data.sec_event_state.cast::<u8>().add(0x200) } as usize as u64,
+                Ordering::Release,
+            );
+            // SAFETY: `sec_event_state` is the secondary's status A + 0x40 in `priv_cluster`.
+            self.sec_stats_state_ptr.store(
+                unsafe { owned.data.sec_event_state.cast::<u8>().add(0x240) } as usize as u64,
+                Ordering::Release,
+            );
+        } else {
+            self.sec_trace_state_ptr.store(0, Ordering::Release);
+            self.sec_stats_state_ptr.store(0, Ordering::Release);
+        }
         /* A firmware (re)start ends the statistics epoch (stock `observe_statistics_power`). */
         for cutoff in &self.pstate.cutoff {
             cutoff.store(STATS_NO_CUTOFF, Ordering::Relaxed);
@@ -4885,8 +5383,26 @@ impl Firmware {
         self.uat.sync_and_mirror();
         self.sksm_postboot_hw_setup();
 
-        /* 6. Send InitData to primary (and secondary) + await 0x09 ACK */
+        /* 6. Send InitData to primary (and secondary) + await 0x09 ACK (or StatusA +0x14 == 1) */
         self.send_sksm_initdata(rtk_pri, root_va, await_ack)?;
+        if is_v26b123 {
+            /* Single-ASC v26b123 acknowledges InitData via StatusA +0x14 == 1 (`InitAck::Status`),
+             * with no `POWER_ON_DONE` message and no opening DevCtl record. */
+            for _ in 0..3000 {
+                if self.crashed.load(Ordering::Acquire) != 0 {
+                    return Err(EIO);
+                }
+                if !ready_word.is_null() {
+                    shim::flush_inval_range(ready_word.cast::<u8>(), 4);
+                    // SAFETY: `ready_word` is `priv_cluster + STATUS_A_OFF + 0x14`.
+                    if unsafe { u32::from_le(core::ptr::read_volatile(ready_word)) } == 1 {
+                        return Ok(());
+                    }
+                }
+                fsleep(Delta::from_micros(1000));
+            }
+            return Err(ETIMEDOUT);
+        }
         if let Some(sec) = rtk_sec {
             self.send_sksm_initdata(sec, root_va + 0x8000, await_ack)?;
         }
@@ -5226,10 +5742,25 @@ impl Firmware {
                          * only while the handoff page says it is powered (stock
                          * g16/boot.rs:530-547 `while_powered`, for `fault_scan`). */
                         let read_fault = || {
-                            (
-                                core::ptr::read_volatile(self.sgx_base.add(0xd8c0).cast::<u64>()),
-                                core::ptr::read_volatile(self.sgx_base.add(0xd8c8).cast::<u64>()),
-                            )
+                            let i0 = core::ptr::read_volatile(self.sgx_base.add(0xd8c0).cast::<u64>());
+                            let a0 = core::ptr::read_volatile(self.sgx_base.add(0xd8c8).cast::<u64>());
+                            if i0 != 0 || a0 != 0 || !self.spec.is_sksm_v26b123() {
+                                return (i0, a0);
+                            }
+                            let sel_ptr = self.sgx_base.add(0xd800).cast::<u64>();
+                            let saved = core::ptr::read_volatile(sel_ptr);
+                            let mut out = (i0, a0);
+                            for bank in 0u64..2 {
+                                core::ptr::write_volatile(sel_ptr, (saved & !1) | bank);
+                                let fi = core::ptr::read_volatile(self.sgx_base.add(0xd8c0).cast::<u64>());
+                                let fa = core::ptr::read_volatile(self.sgx_base.add(0xd8c8).cast::<u64>());
+                                if fi != 0 || fa != 0 {
+                                    out = (fi, fa);
+                                    break;
+                                }
+                            }
+                            core::ptr::write_volatile(sel_ptr, saved);
+                            out
                         };
                         let (finfo, faddr) = if self.sgx_base.is_null() || self.sgx_size <= 0xd8d0 {
                             (0, 0)
@@ -5617,7 +6148,10 @@ impl Firmware {
                 w[13], w[14], w[15], w[16],
             );
         }
-        let (qid, stamp, engine) = match abi::decode_sksm_event7(words, self.spec.is_m5_family()) {
+        let (qid, stamp, engine) = match abi::decode_sksm_event7(
+            words,
+            self.spec.is_m5_family() || self.spec.is_sksm_v26b123(),
+        ) {
             abi::SksmEvent7::ComputeFault { qid, stamp } => (qid, stamp, None),
             abi::SksmEvent7::ChannelError {
                 engine, qid, stamp, ..
@@ -5947,6 +6481,8 @@ impl Firmware {
         }
         let tally_off: usize = if self.spec.is_m5_family() {
             0x1c99
+        } else if self.spec.is_sksm_v26b123() {
+            t6040_v26b123::V26B123_REGION_C_POWER_ASSERT_TALLY_OFF
         } else {
             0x0e51
         };
@@ -6992,8 +7528,13 @@ impl Firmware {
                 let pol = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
                 if !pol.is_null() {
                     /* SKSM RegionC live effort + override words: +0xe4/+0xe8 on HAL200,
-                     * +0xe8/+0xec on HAL300 (M5). */
-                    let effort_off: usize = if self.spec.is_m5_family() { 0xe8 } else { 0xe4 };
+                     * +0xe8/+0xec on HAL300 (M5) and v26b123 (+4 shifted RegionC). */
+                    let effort_off: usize =
+                        if self.spec.is_m5_family() || self.spec.is_sksm_v26b123() {
+                            0xe8
+                        } else {
+                            0xe4
+                        };
                     // SAFETY: SKSM `RegionC` is >= 0xe60 bytes (`0x1ca0` on M5).
                     let effort_ptr = unsafe { pol.add(effort_off) };
                     shim::clpc_set_effort(cur.raw(), effort_ptr);
@@ -7067,6 +7608,83 @@ impl Firmware {
                 return;
             }
         }
+    }
+
+    /// Register an SKSM queue KSM slot through the SGX firmware mailbox (`asahi/regs.rs:811-854`),
+    /// required by single-ASC `v26b123` (`QueueRegistration::Mailbox`) where queues are bound by
+    /// mailbox write + `KSM_RUN_SET` rather than direct `RegisterQueue` writes.
+    pub(crate) fn sksm_register_ksm_queue_mailbox(
+        &self,
+        qid: u32,
+        kick_gva: u64,
+        dm: u64,
+        prio: u8,
+    ) -> Result {
+        const ADDRESS_MASK: u64 = 0x0000_07ff_ffff_ffe0;
+        if qid >= MAX_QIDS || prio >= 4 || dm > 2 || (kick_gva & !ADDRESS_MASK) != 0 {
+            return Err(EINVAL);
+        }
+        if self.sgx_base.is_null() || self.sgx_size < (regs::KSM_RUN_CLEAR + 16) as u64 {
+            return Err(ENODEV);
+        }
+        let term = (3 * (4 - u64::from(prio)) + 0x3fe).wrapping_shl(54);
+        let descriptor = ((dm + 1) << 60) | kick_gva | term;
+        let tag = |reg: u64| reg | regs::KSM_MAILBOX_FLAGS | (u64::from(qid) << 43);
+        let bit = 1u64 << (qid & 63);
+        let (low, high) = if qid < 64 { (bit, 0) } else { (0, bit) };
+        let running = regs::KSM_RUNNING[usize::from(qid >= 64)];
+
+        let _tx = self.sksm_tx.lock();
+        // SAFETY: `sgx_base` is non-null and `sgx_size >= KSM_RUN_CLEAR + 16` covers all
+        // KSM mailbox/select/running/run-set/run-clear 64-bit registers (`<= 0x21088`).
+        let read64 = |off: usize| unsafe {
+            u64::from_le(core::ptr::read_volatile(
+                self.sgx_base.add(off).cast::<u64>(),
+            ))
+        };
+        // SAFETY: same bounds check as `read64`.
+        let write64 = |off: usize, val: u64| unsafe {
+            core::ptr::write_volatile(self.sgx_base.add(off).cast::<u64>(), val.to_le());
+        };
+
+        if (read64(running) & bit) != 0 {
+            write64(regs::KSM_RUN_CLEAR + 8, high);
+            write64(regs::KSM_RUN_CLEAR, low);
+        }
+        write64(regs::KSM_MAILBOX_TAG, tag(regs::KSM_SLOT_DESCRIPTOR));
+        write64(regs::KSM_MAILBOX_DATA, descriptor);
+        write64(regs::KSM_MAILBOX_TAG, tag(regs::KSM_SLOT_TIMESTAMP));
+        let _ = read64(regs::KSM_MAILBOX_DATA);
+        write64(regs::KSM_MAILBOX_TAG, tag(regs::KSM_SLOT_DESCRIPTOR));
+        let mut readback = read64(regs::KSM_MAILBOX_DATA);
+        if readback != descriptor {
+            write64(regs::KSM_SELECT, u64::from(qid));
+            write64(regs::KSM_SLOT_DESCRIPTOR as usize, descriptor);
+            readback = read64(regs::KSM_SLOT_DESCRIPTOR as usize);
+        }
+        if readback != descriptor {
+            if !self.raw_dev.is_null() {
+                // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                let dev: &kernel::device::Device =
+                    unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                dev_err!(
+                    dev,
+                    "KSM queue {} slot descriptor {:#x} did not take (reads {:#x})\n",
+                    qid,
+                    descriptor,
+                    readback,
+                );
+            }
+            return Err(EIO);
+        }
+        if (read64(running) & bit) == 0 {
+            write64(regs::KSM_RUN_SET + 8, high);
+            write64(regs::KSM_RUN_SET, low);
+        }
+        write64(regs::KSM_MAILBOX_TAG, tag(regs::KSM_SLOT_TIMESTAMP));
+        let _ = read64(regs::KSM_MAILBOX_DATA);
+        shim::dsb_sy();
+        Ok(())
     }
 
     /// Ring primary RTKit mailbox doorbell EP 0x21 for SKSM `(dm, prio)`.
@@ -7151,6 +7769,8 @@ impl Firmware {
         }
         let tally_off: usize = if self.spec.is_m5_family() {
             0x1c99
+        } else if self.spec.is_sksm_v26b123() {
+            t6040_v26b123::V26B123_REGION_C_POWER_ASSERT_TALLY_OFF
         } else {
             0x0e51
         };
@@ -7651,14 +8271,14 @@ impl Firmware {
                 core::ptr::read_volatile(sched_cpu.add(0x04)),
             ]
         };
-        let is_m5 = self.spec.is_m5_family();
-        let opcode = if is_m5 {
+        let use_m5_rel = self.spec.is_m5_family() || self.spec.is_sksm_v26b123();
+        let opcode = if use_m5_rel {
             abi::DEVCTL_M5_SCHED_RELEASE
         } else {
             abi::DEVCTL_G17P_SCHED_RELEASE
         };
 
-        let Ok(next) = self.sksm_devctl_post(!is_m5, |r| {
+        let Ok(next) = self.sksm_devctl_post(!use_m5_rel, |r| {
             put_u32(r, 0x00, opcode);
             r[0x08..0x0c].copy_from_slice(&id);
             put_u64(r, 0x0c, sched_va);
@@ -8090,14 +8710,18 @@ impl Firmware {
     /// `entry`, g17/initdata.rs:2122-2142): the walk ends at the first record without VALID (bit
     /// 0); bits 1 and 2 are GUILTY and CANCELLED, bits 4-10 the queue.
     fn log_g17p_recovery_table(&self, priv_cpu: *mut u8, gen: u64) {
-        const TABLE_OFF: usize = 0x340 + 0x40b8;
+        let table_off: usize = if self.spec.is_sksm_v26b123() {
+            t6040_v26b123::STATUS_B_OFF + 0x40b8
+        } else {
+            0x340 + 0x40b8
+        };
         const RECORDS: usize = 256;
         const SHOWN: usize = 16;
         if priv_cpu.is_null() || self.raw_dev.is_null() {
             return;
         }
         // SAFETY: `priv_cluster` covers the status block, the table included, while firmware runs.
-        let table = unsafe { priv_cpu.add(TABLE_OFF) };
+        let table = unsafe { priv_cpu.add(table_off) };
         shim::flush_inval_range(table, RECORDS * 8);
         // SAFETY: `raw_dev` is live for `Firmware` lifetime.
         let dev: &kernel::device::Device =
@@ -8317,6 +8941,10 @@ impl Firmware {
     /// Copy every active SKSM queue's live `producer (+0x40)` to `recovery_target (+0x50)`
     /// while firmware is parked in recovery `phase == 1`, before acknowledging `phase = 2`.
     fn publish_sksm_recovery_targets(&self) -> u32 {
+        if self.spec.is_sksm_v26b123() {
+            /* V26B123 PointerBlocks place `producer` at +0x50 and have no separate recovery target. */
+            return 0;
+        }
         let mut updated = 0u32;
         for slot in self.sksm_pblock_cpu.iter() {
             let ptr = slot.load(Ordering::Acquire) as usize as *mut u8;
@@ -8362,6 +8990,12 @@ impl Firmware {
                 (0x18000 + 0x5180, CLASSIC_RECOVERY_PHASE_OFF, "Classic 27.2")
             } else if is_m5 {
                 (0x340 + 0x4ad0, 0x340 + 0x4ae0, "M5 HAL300")
+            } else if self.spec.is_sksm_v26b123() {
+                (
+                    t6040_v26b123::STATUS_B_OFF + 0x48f0,
+                    t6040_v26b123::STATUS_B_OFF + 0x4900,
+                    "SKSM 26B123",
+                )
             } else {
                 (0x340 + 0x48f0, 0x340 + 0x4900, "G17P HAL200")
             };
@@ -11201,6 +11835,7 @@ impl Firmware {
             }
             if !is_classic
                 && !self.spec.is_m5_family()
+                && self.spec.has_flag(CHIP_F_FABRIC_BRIDGE)
                 && !self.sgx_base.is_null()
                 && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64
             {

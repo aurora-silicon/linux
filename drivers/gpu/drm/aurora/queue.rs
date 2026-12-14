@@ -1760,6 +1760,7 @@ pub(crate) const SKSM_COMPUTE_MAPS: [GraphMap<CompObj>; 6] = [
 #[derive(Copy, Clone)]
 pub(crate) struct SksmComputeLayout {
     is_m5: bool,
+    is_v26b123: bool,
     ctrl_base: u64,
     user_base: u64,
     pool_base: u64,
@@ -1767,6 +1768,10 @@ pub(crate) struct SksmComputeLayout {
 
 impl SksmComputeLayout {
     pub(crate) fn new(is_m5: bool, qid: u32) -> Self {
+        Self::new_for(is_m5, false, qid)
+    }
+
+    pub(crate) fn new_for(is_m5: bool, is_v26b123: bool, qid: u32) -> Self {
         let slot = u64::from(qid) & 31;
         let (ctrl_base, user_base, pool_base) = if is_m5 {
             /* M5: control rings in canonical arena [0x80_0400_0000..0x80_8400_0000) above Mesa's
@@ -1778,14 +1783,15 @@ impl SksmComputeLayout {
                 crate::target::M5_DEFAULT_POOLS + slot * crate::target::M5_DEFAULT_POOL_SLOT,
             )
         } else {
-            /* G17P: 32 x 32 MiB inside Mesa's [0x70_0000_0000..0x71_0000_0000) hole: the kick
-             * ring and descriptors in its first MiB and a quarter, the queue state from its second
-             * MiB and the USC pool from its third, the MiB after the operand object. */
+            /* G17P / T6040: 32 x 32 MiB inside Mesa's [0x70_0000_0000..0x71_0000_0000) hole:
+             * the kick ring and descriptors in its first MiB and a quarter, the queue state from
+             * its second MiB and the USC pool from its third, the MiB after the operand object. */
             let b = 0x70_0400_0000 + slot * 0x0200_0000;
             (b, b + 0x0010_0000, b + 0x0020_0000)
         };
         Self {
             is_m5,
+            is_v26b123,
             ctrl_base,
             user_base,
             pool_base,
@@ -1797,11 +1803,14 @@ impl SksmComputeLayout {
         SKSM_COMP_DESC_SLOTS
     }
 
-    /// Bytes of the operand-state object: the board's on M5 (`M5Board::operand`).
+    /// Bytes of the operand-state object: the board's on M5 (`M5Board::operand`), `0x44000`
+    /// (`TWO_BY_TEN`) on 2-cluster T6040 `v26b123`, `0x14000` on G17P.
     #[inline]
     fn operand_bytes(&self) -> u64 {
         if self.is_m5 {
             crate::chip::m5_board().operand.size
+        } else if self.is_v26b123 {
+            0x44000
         } else {
             0x14000
         }
@@ -1955,11 +1964,23 @@ pub(crate) const fn tvb_step(
     }
 }
 
+/* T6040 (2-cluster non-M5 with GTP slices): TargetRec [8..12 MiB), TPC+GTP [12..22.25 MiB),
+ * TVB [24..31.47 MiB) all fit inside the 32 MiB compact slice with zero overlap. */
+const _: () = {
+    let tpc_gtp_end = 0x0080_0000
+        + (sksm_render_slots(false) as u64) * DEFAULT_RECORD_STRIDE
+        + TpcGeometry::default_for(true).bytes(true);
+    let tvb_start = 0x0180_0000u64;
+    let tvb_end = tvb_start + (48u64 - 1) * 0x28000 + 0x20000;
+    assert!(tpc_gtp_end <= tvb_start);
+    assert!(tvb_end <= sksm_render_compact_slice(false));
+};
 /// GPU VA layout of the SKSM render graph of one `(TA, FS)` QID pair: where each object of
 /// `SKSM_RENDER_MAPS` sits and how large it is.
 #[derive(Copy, Clone)]
 pub(crate) struct SksmRenderLayout {
     is_m5: bool,
+    has_gtp: bool,
     cbase: u64,
     ctrl_base: u64,
     pool_gva: u64,
@@ -1967,6 +1988,10 @@ pub(crate) struct SksmRenderLayout {
 
 impl SksmRenderLayout {
     pub(crate) fn new(is_m5: bool, pair_idx: u32) -> Self {
+        Self::new_for(is_m5, is_m5, pair_idx)
+    }
+
+    pub(crate) fn new_for(is_m5: bool, has_gtp: bool, pair_idx: u32) -> Self {
         let slot = u64::from(pair_idx) & 31;
         /* Compact-window layout inside [0x10_0200_0000 .. 0x10_4200_0000) (32 x 32 MiB slices,
          * cleanly inside Mesa's reserved [0x10_0200_0000 .. 0x10_8000_0000) G17P arena and
@@ -1976,7 +2001,7 @@ impl SksmRenderLayout {
          *  - M5: control rings & descriptors in canonical arena [0x81_0000_0000..0x82_0000_0000)
          *        (above Mesa's [0x60..0x80] RO shadow, aliased RO into client VMs); no USC pool
          *        of its own (`M5_RENDER_POOL_ARENA`).
-         *  - G17P: 32 x 64 MiB inside Mesa's [0x70_0000_0000..0x71_0000_0000) hole at
+         *  - G17P / T6040: 32 x 64 MiB inside Mesa's [0x70_0000_0000..0x71_0000_0000) hole at
          *        [0x70_6000_0000..0x70_e000_0000), disjoint from Compute [0x70_0400_0000..0x70_4400_0000). */
         let (ctrl_base, pool_gva) = if is_m5 {
             (0x81_0000_0000u64 + slot * 0x0800_0000, 0)
@@ -1987,6 +2012,7 @@ impl SksmRenderLayout {
         };
         Self {
             is_m5,
+            has_gtp,
             cbase,
             ctrl_base,
             pool_gva,
@@ -2020,10 +2046,10 @@ impl SksmRenderLayout {
         }
     }
 
-    /// Bytes of the TPC (and, on M5, GTP slices) BO.
+    /// Bytes of the TPC (and, when `has_gtp`, GTP slices) BO.
     #[inline]
     pub(crate) fn target_bytes(&self) -> usize {
-        TpcGeometry::default_for(self.is_m5).bytes(self.is_m5) as usize
+        TpcGeometry::default_for(self.has_gtp).bytes(self.has_gtp) as usize
     }
 
     /// The graph's own USC pool, on G17P. An M5 render graph has none: each owner's renders get
@@ -2036,7 +2062,7 @@ impl SksmRenderLayout {
 
     /// `(gva, bytes)` of `obj`. The slice holds the PB pages from its start, the per-slot state
     /// from 512 KiB, the per-slot target records from 8 MiB with the TPC object after them, and
-    /// the TVB from 28 MiB on M5 (16 MiB on G17P).
+    /// the TVB from 28 MiB on M5 (24 MiB on non-M5 GTP platforms, 16 MiB on G17P).
     pub(crate) fn range(&self, obj: RendObj) -> (u64, u64) {
         let slots = self.slots() as u64;
         let target_gva = self.cbase + 0x0080_0000;
@@ -2057,7 +2083,13 @@ impl SksmRenderLayout {
             RendObj::PbDiscard => (self.cbase + 0x0006_0000, 2 * PAGE_SIZE as u64),
             RendObj::Tvb => {
                 let (n, blk, stride) = self.tvb_geometry();
-                let at = if self.is_m5 { 0x01c0_0000 } else { 0x0100_0000 };
+                let at = if self.is_m5 {
+                    0x01c0_0000
+                } else if self.has_gtp {
+                    0x0180_0000
+                } else {
+                    0x0100_0000
+                };
                 (self.cbase + at, ((n - 1) as u64) * stride + blk as u64)
             }
             RendObj::TargetRec => (target_gva, slots * DEFAULT_RECORD_STRIDE),
@@ -2473,11 +2505,14 @@ pub(crate) struct SksmComputeGraph {
     _retained_charge: gem::MemReservation,
     pub(crate) qid: u32,
     is_m5: bool,
+    is_v26b123: bool,
+    registered: Option<u8>,
     mapped_vm_id: u32,
     mapped_asid: u32,
     stamp_base: u64,
     last_reset_gen: u64,
     needs_reconfig: bool,
+    needs_steady_cfg: bool,
     kick_ring: FwObj,
     kick_gva: u64,
     descriptors: FwObj,
@@ -3520,7 +3555,7 @@ unsafe fn seed_sksm_ctx_state_wc(ctx_cpu: *mut u8, ctx_gpu_va: u64) {
 impl SksmComputeGraph {
     #[inline]
     fn layout(&self) -> SksmComputeLayout {
-        SksmComputeLayout::new(self.is_m5, self.qid)
+        SksmComputeLayout::new_for(self.is_m5, self.is_v26b123, self.qid)
     }
 
     /// Every client-VM range this graph maps (from `SKSM_COMPUTE_MAPS`).
@@ -3711,7 +3746,7 @@ impl SksmComputeGraph {
         if self.is_m5 {
             pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         } else {
-            pool.install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         }
         self.fw.sync_and_tlbi_fw();
         /* The record's work slot word goes with each owner change (`set_context`), whether or
@@ -3855,8 +3890,9 @@ impl SksmComputeGraph {
         stamp_slot: &Arc<StampSlot>,
     ) -> Result<KBox<Self>> {
         let is_m5 = spec.is_m5_family();
+        let is_v26b123 = spec.is_sksm_v26b123();
         /* Every address and size below comes from the layout `SKSM_COMPUTE_MAPS` is walked with. */
-        let lay = SksmComputeLayout::new(is_m5, qid);
+        let lay = SksmComputeLayout::new_for(is_m5, is_v26b123, qid);
         let (kick_gva, kick_bytes) = lay.range(CompObj::KickRing);
         let (desc_gva, desc_bytes) = lay.range(CompObj::Descriptors);
         let (preempt_gva, preempt_bytes) = lay.range(CompObj::Preempt);
@@ -3889,16 +3925,16 @@ impl SksmComputeGraph {
         } else {
             None
         };
-        let preempt = fw.alloc_fw_obj_with_lower_nosync(preempt_bytes as usize, preempt_gva)?;
-        let usage = fw.alloc_fw_obj_with_lower_nosync(usage_bytes as usize, usage_gva)?;
-        let operand = fw.alloc_fw_obj_with_lower_nosync(operand_bytes as usize, operand_gva)?;
+        let preempt = fw.alloc_fw_obj_with_lower_wc_nosync(preempt_bytes as usize, preempt_gva)?;
+        let usage = fw.alloc_fw_obj_with_lower_wc_nosync(usage_bytes as usize, usage_gva)?;
+        let operand = fw.alloc_fw_obj_with_lower_wc_nosync(operand_bytes as usize, operand_gva)?;
         let context_high = if is_m5 {
             None
         } else {
             Some(fw.alloc_fw_obj_nosync(0x20000, false)?)
         };
-        let fl_ctrl = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
-        let fl_state = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+        let fl_ctrl = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, true)?;
+        let fl_state = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, true)?;
         let retained_charge = charge_retained(
             ddev,
             &[
@@ -3945,10 +3981,17 @@ impl SksmComputeGraph {
         // SAFETY: `graph` is 48 KiB coherent DMA memory.
         unsafe {
             let gs = core::slice::from_raw_parts_mut(graph.cpu, 0xc000);
-            cmd::encode_sksm_pointer_block(&mut gs[0x0100..0x0180]);
-            cmd::encode_sksm_pointer_block(
-                &mut gs[SKSM_GRAPH_CURSORS_OFF..SKSM_GRAPH_CURSORS_OFF + 0x80],
-            );
+            if is_v26b123 {
+                cmd::encode_sksm_pointer_block_v25g83(&mut gs[0x0100..0x0180]);
+                cmd::encode_sksm_pointer_block_v25g83(
+                    &mut gs[SKSM_GRAPH_CURSORS_OFF..SKSM_GRAPH_CURSORS_OFF + 0x80],
+                );
+            } else {
+                cmd::encode_sksm_pointer_block(&mut gs[0x0100..0x0180]);
+                cmd::encode_sksm_pointer_block(
+                    &mut gs[SKSM_GRAPH_CURSORS_OFF..SKSM_GRAPH_CURSORS_OFF + 0x80],
+                );
+            }
             put_u64(gs, 0x0208, gva + 0x0200);
             cmd::encode_sksm_queue_record(
                 &mut gs[0x0000..0x00c0],
@@ -3970,11 +4013,14 @@ impl SksmComputeGraph {
             _retained_charge: retained_charge,
             qid,
             is_m5,
+            is_v26b123,
+            registered: None,
             mapped_vm_id: 0,
             mapped_asid: vm.asid(),
             stamp_base: 0,
             last_reset_gen: 0,
             needs_reconfig: false,
+            needs_steady_cfg: false,
             kick_ring,
             kick_gva,
             descriptors,
@@ -4064,7 +4110,7 @@ impl SksmComputeGraph {
 
     fn publish_item_prod(&self) {
         shim::dsb_sy();
-        let prod_off = SKSM_GRAPH_CURSORS_OFF + 0x40;
+        let prod_off = SKSM_GRAPH_CURSORS_OFF + cmd::sksm_pointer_prod_off(self.is_v26b123);
         // SAFETY: `prod_off + 4 <= 0xc000` inside `graph`.
         unsafe {
             core::ptr::write_volatile(
@@ -4377,6 +4423,9 @@ pub(crate) struct SksmRenderGraph {
     _retained_charge: gem::MemReservation,
     pub(crate) slot_id: u32,
     is_m5: bool,
+    is_v26b123: bool,
+    has_gtp: bool,
+    pb_initialized: bool,
     mapped_vm_id: u32,
     mapped_asid: u32,
     stamp_base: u64,
@@ -4588,7 +4637,11 @@ impl Drop for RenderQids {
 impl SksmRenderGraph {
     #[inline]
     fn layout(&self) -> SksmRenderLayout {
-        SksmRenderLayout::new(self.is_m5, crate::fw::sksm_render_pair_of(self.ta_qid))
+        SksmRenderLayout::new_for(
+            self.is_m5,
+            self.has_gtp,
+            crate::fw::sksm_render_pair_of(self.ta_qid),
+        )
     }
 
     /// Every client-VM range this graph maps (from `SKSM_RENDER_MAPS`).
@@ -5335,6 +5388,8 @@ impl SksmRenderGraph {
         render_stamp_slot: &Arc<StampSlot>,
     ) -> Result<KBox<Self>> {
         let is_m5 = spec.is_m5_family();
+        let is_v26b123 = spec.is_sksm_v26b123();
+        let has_gtp = spec.has_sksm_gtp_slices();
 
         let (ta_qid, fs_qid) = fw.alloc_render_qid_pair()?;
         let pair_idx = crate::fw::sksm_render_pair_of(ta_qid); /* 0..SKSM_RENDER_GRAPH_SLOTS */
@@ -5343,7 +5398,7 @@ impl SksmRenderGraph {
 
         let res = (|| -> Result<KBox<Self>> {
             /* Every address and size below comes from the layout `SKSM_RENDER_MAPS` is walked with. */
-            let lay = SksmRenderLayout::new(is_m5, pair_idx);
+            let lay = SksmRenderLayout::new_for(is_m5, has_gtp, pair_idx);
             let (pb_page_list_client, pb_page_bytes) = lay.range(RendObj::PbPageList);
             let (metrics_client_gva, metrics_bytes) = lay.range(RendObj::Metrics);
             let (pb_scratch_gva, _) = lay.range(RendObj::PbScratch);
@@ -5370,7 +5425,11 @@ impl SksmRenderGraph {
                 desc_gva,
                 !is_m5,
             )?;
-            let template = Some(template::TemplateSlot::new_for(is_m5)?);
+            let template = if is_v26b123 {
+                None
+            } else {
+                Some(template::TemplateSlot::new_for(is_m5)?)
+            };
             let queues = fw.alloc_fw_obj_wc_nosync(0x1c000, false)?;
             /* Support (stamp) pages, PB graph and free-list control and state: write-combined,
              * as stock maps them (g17/queue/render/memory.rs:205-210; g17/buffer.rs:931-936;
@@ -5469,8 +5528,13 @@ impl SksmRenderGraph {
             // SAFETY: `queues` is 0x1c000 bytes coherent DMA memory.
             unsafe {
                 let qs = core::slice::from_raw_parts_mut(queues.cpu, 0x1c000);
-                cmd::encode_sksm_pointer_block(&mut qs[0x9000..0x9080]);
-                cmd::encode_sksm_pointer_block(&mut qs[0x9080..0x9100]);
+                if is_v26b123 {
+                    cmd::encode_sksm_pointer_block_v25g83(&mut qs[0x9000..0x9080]);
+                    cmd::encode_sksm_pointer_block_v25g83(&mut qs[0x9080..0x9100]);
+                } else {
+                    cmd::encode_sksm_pointer_block(&mut qs[0x9000..0x9080]);
+                    cmd::encode_sksm_pointer_block(&mut qs[0x9080..0x9100]);
+                }
                 put_u64(qs, 0xa008, qbase + 0xa000);
                 cmd::encode_sksm_queue_record(
                     &mut qs[ta_qoff..ta_qoff + qrec_stride],
@@ -5508,6 +5572,9 @@ impl SksmRenderGraph {
                 _retained_charge: retained_charge,
                 slot_id,
                 is_m5,
+                is_v26b123,
+                has_gtp,
+                pb_initialized: false,
                 mapped_vm_id: 0,
                 mapped_asid: vm.asid(),
                 stamp_base: 0,
@@ -5553,7 +5620,7 @@ impl SksmRenderGraph {
                 target_rec_gva,
                 target_bytes,
                 tpc_gva,
-                targets: SksmTargets::new(is_m5),
+                targets: SksmTargets::new(is_m5, has_gtp),
                 fl_ctrl,
                 fl_state,
                 bulk: Some(bulk),
@@ -5654,7 +5721,7 @@ impl SksmRenderGraph {
 
     fn publish_fs_item_prod(&self) {
         shim::dsb_sy();
-        let prod_off = 0x9080 + 0x40;
+        let prod_off = 0x9080 + cmd::sksm_pointer_prod_off(self.is_v26b123);
         // SAFETY: `prod_off + 4 <= 0x1c000`.
         unsafe {
             core::ptr::write_volatile(
@@ -5667,7 +5734,7 @@ impl SksmRenderGraph {
 
     fn publish_ta_item_prod(&self) {
         shim::dsb_sy();
-        let prod_off = 0x9000 + 0x40;
+        let prod_off = 0x9000 + cmd::sksm_pointer_prod_off(self.is_v26b123);
         // SAFETY: `prod_off + 4 <= 0x1c000`.
         unsafe {
             core::ptr::write_volatile(
@@ -5680,14 +5747,15 @@ impl SksmRenderGraph {
 
     fn publish_item_prods(&self) {
         shim::dsb_sy();
+        let prod_rel = cmd::sksm_pointer_prod_off(self.is_v26b123);
         // SAFETY: `0x9000..0x9100` lies inside `queues`.
         unsafe {
             core::ptr::write_volatile(
-                self.queues.cpu.add(0x9080 + 0x40).cast::<u32>(),
+                self.queues.cpu.add(0x9080 + prod_rel).cast::<u32>(),
                 self.fs_item_prod.to_le(),
             );
             core::ptr::write_volatile(
-                self.queues.cpu.add(0x9000 + 0x40).cast::<u32>(),
+                self.queues.cpu.add(0x9000 + prod_rel).cast::<u32>(),
                 self.ta_item_prod.to_le(),
             );
         }
@@ -5743,6 +5811,7 @@ impl SksmRenderGraph {
         self.fl_gen = self.fl_gen.wrapping_add(1).max(1);
         self.ta_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
         self.fs_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
+        self.pb_initialized = false;
         self.needs_reconfig = true;
     }
 
@@ -7696,7 +7765,7 @@ impl Queue {
             return Ok(cmd.compute_plan.geometry.blocks);
         }
         let scratch = cmd.compute_ray.gen1;
-        if !scratch.enabled() || self.spec.is_classic() {
+        if self.spec.is_classic() || (!scratch.enabled() && !self.spec.is_sksm_v26b123()) {
             return Ok(0);
         }
         crate::rt::g17p_compute_blocks(self.num_cores, scratch.pages())
@@ -8994,7 +9063,11 @@ impl Queue {
                             }
                         }
                     } else if !is_compute {
-                        let layout = SksmTargetLayout::new(&cmd.render, self.num_clusters);
+                        let layout = SksmTargetLayout::new_for(
+                            &cmd.render,
+                            self.num_clusters,
+                            !self.spec.is_sksm_v26b123(),
+                        );
                         if g.sksm_render.is_none() {
                             return Err(ENOMEM);
                         }
@@ -9297,6 +9370,7 @@ impl Queue {
                             if sc.last_reset_gen != prep_rgen {
                                 sc.last_reset_gen = prep_rgen;
                                 sc.needs_reconfig = true;
+                                sc.registered = None;
                                 /* The recovery killed this queue's kicks still in flight: the next one
                                  * must not wait on them. */
                                 sc.kick_parent.clear();
@@ -9381,6 +9455,8 @@ impl Queue {
                             if sr.last_reset_gen != prep_rgen {
                                 sr.last_reset_gen = prep_rgen;
                                 sr.needs_reconfig = true;
+                                sr.pb_initialized = false;
+                                sr.registered = None;
                                 sr.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
                             }
                             if sr.is_m5 {
@@ -9482,7 +9558,7 @@ impl Queue {
                                     continue 'cmds;
                                 }
                             }
-                            if !sr.is_m5 {
+                            if !sr.is_m5 && !sr.is_v26b123 {
                                 /* Waiting for firmware to power the cores (or to take back a
                                  * release that did not retire) is the backlog worker's: the KICK
                                  * keeps the render, and the rest of the KICK. */
@@ -10015,8 +10091,10 @@ impl Queue {
                             );
                             let (wn_word, wn_idx) = (wn_held.word, wn_held.idx);
                             compute_wn[comp_ch].open = Some(wn_held);
-                            let emit_cfg = !is_m5 && (is_first || sc.needs_reconfig);
+                            let cfg_update = !is_m5 && (is_first || sc.needs_reconfig);
+                            let emit_cfg = cfg_update || (!is_m5 && sc.needs_steady_cfg);
                             sc.needs_reconfig = false;
+                            sc.needs_steady_cfg = cfg_update;
                             let (prev_ts, kick_ts) = self.fw.qid_next_ts(comp_qid);
                             comp_slot.set_kick(stamp_val, kick_ts);
                             comp_slot.set_ray(
@@ -10040,7 +10118,7 @@ impl Queue {
                             let pred_va = sc.records.gpu_va + (rec_off + 0x400) as u64;
                             let ann_va = sc.records.gpu_va + (rec_off + 0x800) as u64;
                             let (ticks_cpu, ts_va) = sc.ticks(rslot);
-                            /* G17P: the words a restart reads to tell whether it ran. */
+                            /* G17P / T6040: the words a restart reads to tell whether it ran. */
                             if !is_m5 {
                                 comp_slot.set_ticks(stamp_val, ticks_cpu.cast_const().cast());
                             }
@@ -10115,6 +10193,7 @@ impl Queue {
                                 ray: cmd.compute_ray,
                             };
 
+                            let is_v26b123 = sc.is_v26b123;
                             // SAFETY: `desc_off + 0x1000 <= descriptors.size`.
                             let mcache_count = unsafe {
                                 let dst = core::slice::from_raw_parts_mut(
@@ -10123,6 +10202,9 @@ impl Queue {
                                 );
                                 if is_m5 {
                                     cmd::encode_sksm_compute_m5(dst, &cargs);
+                                    None
+                                } else if is_v26b123 {
+                                    cmd::encode_sksm_compute_v25f84(dst, &cargs);
                                     None
                                 } else {
                                     cmd::encode_sksm_compute_g17p(dst, &cargs);
@@ -10165,24 +10247,41 @@ impl Queue {
                                     sc.kick_ring.cpu.add(ke_off),
                                     0x200,
                                 );
-                                cmd::encode_sksm_kick_entry(
-                                    ke,
-                                    comp_qid,
-                                    prio,
-                                    kick_ts,
-                                    parent_ts,
-                                    parent_pipelined,
-                                    &comp_deps[..comp_deps_len],
-                                    desc_fw_va,
-                                    desc_low_va,
-                                    sc.graph.gpu_va,
-                                    qos_slot,
-                                    self.vm.asid(),
-                                    is_m5,
-                                    is_m5 && crate::chip::m5_board().g17d_forms,
-                                    matrix_ops,
-                                    cmd.compute_ray.scratch(),
-                                );
+                                if is_v26b123 {
+                                    cmd::encode_sksm_kick_entry_v25f84(
+                                        ke,
+                                        comp_qid,
+                                        prio,
+                                        kick_ts,
+                                        parent_ts,
+                                        &comp_deps[..comp_deps_len],
+                                        desc_fw_va,
+                                        desc_low_va,
+                                        sc.graph.gpu_va,
+                                        qos_slot,
+                                        self.vm.asid(),
+                                        cmd.compute_ray.scratch(),
+                                    );
+                                } else {
+                                    cmd::encode_sksm_kick_entry(
+                                        ke,
+                                        comp_qid,
+                                        prio,
+                                        kick_ts,
+                                        parent_ts,
+                                        parent_pipelined,
+                                        &comp_deps[..comp_deps_len],
+                                        desc_fw_va,
+                                        desc_low_va,
+                                        sc.graph.gpu_va,
+                                        qos_slot,
+                                        self.vm.asid(),
+                                        is_m5,
+                                        is_m5 && crate::chip::m5_board().g17d_forms,
+                                        matrix_ops,
+                                        cmd.compute_ray.scratch(),
+                                    );
+                                }
                                 if let Some(count) = mcache_count {
                                     cmd::set_sksm_kick_entry_mcache(
                                         ke,
@@ -10216,7 +10315,7 @@ impl Queue {
                                         sc.fl_slot,
                                         scheduler_va,
                                         qos_slot,
-                                        is_first || emit_cfg,
+                                        is_m5 || cfg_update,
                                         sc.owner_pid,
                                         0,
                                         u64::MAX,
@@ -10227,7 +10326,7 @@ impl Queue {
                                         } else {
                                             None
                                         },
-                                        is_first || emit_cfg,
+                                        is_m5 || cfg_update,
                                     );
                                 }
                                 if is_m5 {
@@ -10292,6 +10391,18 @@ impl Queue {
                                     qos_class,
                                     qos_share,
                                 );
+                                if is_v26b123 && sc.registered != Some(prio) {
+                                    self.fw.published_or_lost(
+                                        self.fw.sksm_register_ksm_queue_mailbox(
+                                            comp_qid,
+                                            sc.kick_gva,
+                                            2,
+                                            prio,
+                                        ),
+                                        "compute KSM mailbox register refused",
+                                    );
+                                    sc.registered = Some(prio);
+                                }
                                 sc.append_item(desc_fw_va);
                                 if emit_cfg {
                                     sc.append_item(cfg_va);
@@ -10989,6 +11100,8 @@ impl Queue {
                             cmd::render_object_ids(sr.obj_pred).ok_or(EOVERFLOW)?;
                         let sk_room = room.as_mut().ok_or(ENODEV)?;
                         let is_m5 = sr.is_m5;
+                        let is_v26b123 = sr.is_v26b123;
+                        let has_gtp = sr.has_gtp;
                         let g17d = is_m5 && crate::chip::m5_board().g17d_forms;
                         let SksmPolicy {
                             prio,
@@ -11103,7 +11216,7 @@ impl Queue {
                                 );
                                 sr.aux_fb_dirty[rslot] = false;
                             }
-                            if !is_m5 {
+                            if !is_m5 && !is_v26b123 {
                                 let vp = core::slice::from_raw_parts_mut(
                                     state_obj.cpu.add(state_off + 0x900),
                                     0x28,
@@ -11225,7 +11338,7 @@ impl Queue {
                         };
                         let tpc_size = layout.tpc;
                         let tpc_va = sr.tpc_in_use();
-                        let gtp_va = sr.targets.geometry().gtp_va(tpc_va, is_m5);
+                        let gtp_va = sr.targets.geometry().gtp_va(tpc_va, has_gtp);
                         let (sgx_2104, sgx_210c) = self.fw.sgx_render_hw_ids();
                         let rargs = SksmRenderArgs {
                             pkt: &cmd.render,
@@ -11343,10 +11456,16 @@ impl Queue {
                                     sr.descriptors.cpu.add(desc_off + 0x4000),
                                     0x3000,
                                 );
-                                cmd::encode_sksm_render_g17p(ta_dst, fs_dst, &rargs)
+                                if is_v26b123 {
+                                    cmd::encode_sksm_render_v25g83(ta_dst, fs_dst, &rargs)
+                                } else {
+                                    cmd::encode_sksm_render_g17p(ta_dst, fs_dst, &rargs)
+                                }
                             }
                         };
 
+                        let init_bm_va = sr.records.gpu_va + (rec_off + 0x400) as u64;
+                        let emit_init_bm = is_v26b123 && !sr.pb_initialized;
                         /* Write QueueConfig & Announce/Notification records before item publication */
                         let prev_seed = prev_ts | (u64::from(pass_seq.wrapping_sub(1)) << 40);
                         // SAFETY: `rec_off + SKSM_REC_TS_OFF + 0x20 <= records.size`.
@@ -11355,6 +11474,16 @@ impl Queue {
                             /* No ticks until firmware writes this pass's (`FwTimes`). */
                             /* As for compute: ordered by the publish below. */
                             core::ptr::write_bytes(rbase.add(SKSM_REC_TS_OFF), 0, 0x20);
+                            if emit_init_bm {
+                                let init_bm = core::slice::from_raw_parts_mut(rbase.add(0x400), 0x18);
+                                cmd::encode_sksm_init_buffer_manager(
+                                    init_bm,
+                                    self.vm.asid(),
+                                    sr.pb_slot,
+                                    pb_va,
+                                    target_stamp,
+                                );
+                            }
                             if emit_cfg {
                                 let ta_cfg = core::slice::from_raw_parts_mut(rbase, 0xc0);
                                 cmd::encode_sksm_queue_config(
@@ -11574,14 +11703,35 @@ impl Queue {
                             );
 
                             if sr.registered != Some(prio) {
-                                /* Under the power hold taken before the kick gate. */
-                                self.fw.sksm_register_render_pair_g17p(
-                                    sr.fs_qid,
-                                    sr.fs_kick_gva,
-                                    sr.ta_qid,
-                                    sr.ta_kick_gva,
-                                    prio,
-                                );
+                                if is_v26b123 {
+                                    self.fw.published_or_lost(
+                                        self.fw.sksm_register_ksm_queue_mailbox(
+                                            sr.fs_qid,
+                                            sr.fs_kick_gva,
+                                            1,
+                                            prio,
+                                        ),
+                                        "FS KSM mailbox register refused",
+                                    );
+                                    self.fw.published_or_lost(
+                                        self.fw.sksm_register_ksm_queue_mailbox(
+                                            sr.ta_qid,
+                                            sr.ta_kick_gva,
+                                            0,
+                                            prio,
+                                        ),
+                                        "TA KSM mailbox register refused",
+                                    );
+                                } else {
+                                    /* Under the power hold taken before the kick gate. */
+                                    self.fw.sksm_register_render_pair_g17p(
+                                        sr.fs_qid,
+                                        sr.fs_kick_gva,
+                                        sr.ta_qid,
+                                        sr.ta_kick_gva,
+                                        prio,
+                                    );
+                                }
                                 sr.registered = Some(prio);
                             }
 
@@ -11606,6 +11756,10 @@ impl Queue {
                                 let pnv =
                                     u32::from_le(core::ptr::read_volatile(pb_cnt)).wrapping_add(1);
                                 core::ptr::write_volatile(pb_cnt, pnv.to_le());
+                            }
+                            if emit_init_bm {
+                                sr.append_ta_item(init_bm_va);
+                                sr.pb_initialized = true;
                             }
                             sr.append_ta_item(ta_desc_fw_va);
                             if emit_cfg {
@@ -13322,7 +13476,11 @@ impl Queue {
                     )?;
                     render_scs = render_scs.fold(s);
                 } else {
-                    let layout = SksmTargetLayout::new(&cmd.render, self.num_clusters);
+                    let layout = SksmTargetLayout::new_for(
+                        &cmd.render,
+                        self.num_clusters,
+                        !self.spec.is_sksm_v26b123(),
+                    );
                     let covered = render_targets.iter().any(|(l, _)| {
                         l.tpc >= layout.tpc
                             && l.record >= layout.record
@@ -13419,7 +13577,11 @@ impl Queue {
                             max_g17p_comp = max_g17p_comp.max(need);
                         }
                     } else {
-                        let layout = SksmTargetLayout::new(&cmd.render, self.num_clusters);
+                        let layout = SksmTargetLayout::new_for(
+                            &cmd.render,
+                            self.num_clusters,
+                            !self.spec.is_sksm_v26b123(),
+                        );
                         if bl_tpc
                             .as_ref()
                             .is_none_or(|(l, _)| layout.tpc > l.tpc || layout.tilemap > l.tilemap)

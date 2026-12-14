@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! Clean-slate, lean, lock-minimal Rust DRM GPU driver for Apple Silicon AGX
-//! (G15S, G16G, G17P, G17S, and G17C).
+//! (G15S, G16G, G16S, G17P, G17S, and G17C).
 
 mod abi;
 mod admission;
@@ -21,6 +21,8 @@ mod resources;
 mod ring;
 mod rt;
 mod shim;
+#[allow(dead_code)]
+mod t6040_v26b123;
 mod target;
 mod template;
 mod uat;
@@ -406,8 +408,8 @@ mod tests {
     #[test]
     fn test_chip_table_coverage() {
         /* The families of driver.rs `OF_TABLE`; T6050 has three boards. */
-        assert_eq!(chip::CHIPS.len(), 6);
-        for id in [0x6030, 0x8132, 0x8140, 0x6050] {
+        assert_eq!(chip::CHIPS.len(), 7);
+        for id in [0x6030, 0x8132, 0x6040, 0x8140, 0x6050] {
             assert!(chip::lookup_by_id(id).is_some());
         }
         assert!(chip::lookup_by_id(0x8103).is_none());
@@ -2912,9 +2914,15 @@ mod tests {
             assert_eq!(decode(&r, &classic).err(), Some(EINVAL));
             assert!(decode(&r, &m5).is_ok());
         }
-        /* Stock's tile buffers: 64 KiB on M5 only, 48 KiB on G15S, G16G and G17P. */
+        /* Stock's tile buffers: 64 KiB on M5, 32 KiB on T6040 (G16S), 48 KiB on G15S/G16G/G17P. */
         for c in crate::chip::CHIPS.iter() {
-            let want = if c.m5.is_some() { 65536 } else { 49152 };
+            let want = if c.m5.is_some() {
+                65536
+            } else if c.is_sksm_v26b123() {
+                32768
+            } else {
+                49152
+            };
             assert_eq!(c.max_tile_buffer_bytes, want);
         }
     }
@@ -4508,6 +4516,10 @@ mod tests {
                 );
             }
             assert!(fresh.0 == used.0 && fresh.1 == used.1);
+            let unk_60 = u32::from_le_bytes(fresh.0[0x60..0x64].try_into().unwrap_or([0; 4]));
+            let state_0 = u64::from_le_bytes(fresh.1[0x00..0x08].try_into().unwrap_or([0; 8]));
+            assert_eq!(unk_60, if is_render { 3 } else { 2 });
+            assert_eq!(state_0, 0);
             let mut fresh_m5 = [0u8; 0x100];
             let mut used_m5 = [0xeeu8; 0x100];
             for c in [&mut fresh_m5, &mut used_m5] {
@@ -14334,6 +14346,581 @@ mod tests {
         assert!(!vm::should_evict_abandoned_vm(true, true, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, false, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, true, false, 0));
+    }
+
+    #[test]
+    fn test_v26b123_register_table_and_remap() {
+        use t6040_v26b123 as v;
+
+        let rd32 = |buf: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes(ok!((*ok!(buf.get(off..off + 4))).try_into()))
+        };
+        let rd64 = |buf: &[u8], off: usize| -> u64 {
+            u64::from_le_bytes(ok!((*ok!(buf.get(off..off + 8))).try_into()))
+        };
+
+        let mut hw: KVVec<u8> = ok!(KVVec::with_capacity(v::V26B123_HWDATA_ALLOC_SIZE, GFP_KERNEL));
+        ok!(hw.resize(v::V26B123_HWDATA_ALLOC_SIZE, 0, GFP_KERNEL));
+
+        let mut mapped_instances = 0usize;
+        let mut saw_slot41 = false;
+        ok!(v::populate_v26b123_register_table(
+            &mut hw,
+            &v::T6040_REGISTER_WINDOWS,
+            0,
+            |va, phys, span, _flags| {
+                mapped_instances += 1;
+                if phys == 0x2_88e1_c000 && va == 0xffff_fc21_8046_8000 && span == 0x8000 {
+                    saw_slot41 = true;
+                }
+                Ok(())
+            },
+        ));
+        /* 25 windows: slot 3 has 4 instances, slot 20 has 4 instances -> 23 + 4 + 4 = 31 */
+        assert_eq!(mapped_instances, 31);
+        assert!(saw_slot41);
+
+        /* Verify unmapped shared/reserved slots have flags == 2 and phys == 0 */
+        for &slot in &[2usize, 5, 6, 7, 8, 25, 26, 27, 32, 35, 43, 47, 52, 53, 54, 55, 58] {
+            let off = v::V26B123_REGISTER_MAP_OFF + slot * v::V26B123_REGISTER_MAP_ENTRY_SIZE;
+            assert_eq!(rd64(&hw, off), 0);
+            assert_eq!(rd32(&hw, off + 0x20), 2);
+        }
+        /* Verify GPTBAT window (legacy slot 32 -> v26b123 slot 37) */
+        let gptbat_off = v::V26B123_REGISTER_MAP_OFF + 37 * v::V26B123_REGISTER_MAP_ENTRY_SIZE;
+        assert_eq!(rd64(&hw, gptbat_off), v::GPTBAT_PHYS);
+        assert_eq!(rd64(&hw, gptbat_off + 0x08), 0xffff_fc21_8041_0000);
+        assert_eq!(rd32(&hw, gptbat_off + 0x10), 0x2_0000);
+        assert_eq!(rd32(&hw, gptbat_off + 0x14), 0x2_0000);
+        assert_eq!(rd64(&hw, gptbat_off + 0x18), 0xd6_0000);
+        assert_eq!(rd32(&hw, gptbat_off + 0x20), 2);
+        /* Verify RO window (slot 4 stays slot 4, flags == 0) */
+        let ro_off = v::V26B123_REGISTER_MAP_OFF + 4 * v::V26B123_REGISTER_MAP_ENTRY_SIZE;
+        assert_eq!(rd64(&hw, ro_off), 0x5_0244_c000);
+        assert_eq!(rd32(&hw, ro_off + 0x20), 0);
+        /* Verify slot 43 -> slot 48 */
+        let s48_off = v::V26B123_REGISTER_MAP_OFF + 48 * v::V26B123_REGISTER_MAP_ENTRY_SIZE;
+        assert_eq!(rd64(&hw, s48_off), 0x2_88e6_0000);
+        assert_eq!(rd32(&hw, s48_off + 0x10), 0x58);
+        assert_eq!(rd64(&hw, s48_off + 0x18), 0xe6_0000);
+
+        /* Reject invalid slot count or bad remap */
+        assert!(v::populate_v26b123_register_table(
+            &mut hw,
+            &v::T6040_REGISTER_WINDOWS[..24],
+            0,
+            |_, _, _, _| Ok(()),
+        )
+        .is_err());
+        assert_eq!(v::v26b123_register_slot(25), None);
+        assert_eq!(v::v26b123_register_slot(43), Some(48));
+    }
+
+    #[test]
+    fn test_v26b123_hwdata_and_power_config() {
+        use t6040_v26b123 as v;
+
+        let rd32 = |buf: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes(ok!((*ok!(buf.get(off..off + 4))).try_into()))
+        };
+        let rd64 = |buf: &[u8], off: usize| -> u64 {
+            u64::from_le_bytes(ok!((*ok!(buf.get(off..off + 8))).try_into()))
+        };
+
+        let states_a = ok!(v::v26b123_parse_perf_map(&[
+            0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 15, 0, 0, 0, 0, 0,
+        ]));
+        let states_b = ok!(v::v26b123_parse_perf_map(&[
+            0, 1, 2, 3, 4, 6, 7, 9, 11, 13, 15, 0, 0, 0, 0, 0,
+        ]));
+        let mut leakage = [0u32; 56];
+        leakage[0] = 0x4120_0000;
+        leakage[1] = 0x4130_0000;
+        leakage[32] = 0x4080_0000;
+        leakage[33] = 0x40a0_0000;
+        leakage[52] = 0x4000_0000;
+        leakage[54] = 0x3f80_0000;
+        let cal = v::T6040Calibration {
+            states_a,
+            states_b,
+            relative_a: [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
+            relative_b: [0, 0, 7, 14, 21, 35, 50, 64, 78, 92, 100],
+            sram_min_mv: 810,
+            leakage,
+            max_power_mw: 70_000,
+            active_mcc_mask: None,
+            aon_table: None,
+            clusters: 2,
+            core_mask: 0xfffff,
+            base_pstate: 1,
+        };
+
+        let mut opps: KVVec<v::V26b123Opp> = ok!(KVVec::with_capacity(16, GFP_KERNEL));
+        for i in 0..16u64 {
+            let mut volt = [0u32; v::V26B123_PERF_LANES];
+            if i > 0 {
+                volt[0] = 600_000 + (i as u32) * 25_000;
+                volt[1] = 605_000 + (i as u32) * 25_000;
+            }
+            ok!(opps.push(
+                v::V26b123Opp {
+                    freq_hz: i * 100_000_000,
+                    volt_uv: volt,
+                    cells: 2,
+                },
+                GFP_KERNEL,
+            ));
+        }
+        assert!(cal.check_opps(&opps).is_ok());
+        assert!(cal.check_cores(&[0x3ff, 0x3ff]).is_ok());
+        assert!(cal.check_cores(&[0x3ff, 0x1ff]).is_err());
+
+        let mut aux_opps: KVVec<v::V26b123Opp> = ok!(KVVec::with_capacity(4, GFP_KERNEL));
+        for i in 0..4u64 {
+            let mut volt = [0u32; v::V26B123_PERF_LANES];
+            volt[0] = 700_000 + (i as u32) * 50_000;
+            ok!(aux_opps.push(
+                v::V26b123Opp {
+                    freq_hz: (i + 1) * 300_000_000,
+                    volt_uv: volt,
+                    cells: 1,
+                },
+                GFP_KERNEL,
+            ));
+        }
+
+        let mut hw: KVVec<u8> = ok!(KVVec::with_capacity(v::V26B123_HWDATA_ALLOC_SIZE, GFP_KERNEL));
+        ok!(hw.resize(v::V26B123_HWDATA_ALLOC_SIZE, 0, GFP_KERNEL));
+        ok!(v::populate_v26b123_register_table(
+            &mut hw,
+            &v::T6040_REGISTER_WINDOWS,
+            0,
+            |_, _, _, _| Ok(()),
+        ));
+        let hw_args = v::V26b123HwDataArgs {
+            chip_id: 0x6040,
+            active_cores: 20,
+            opps: &opps,
+            cs_opps: Some(&aux_opps),
+            afr_opps: &aux_opps,
+            cal: &cal,
+            perf_a_replicate_lanes: false,
+            gptbat_va: 0xffff_fc21_8041_0000,
+            gptbat_size: v::GPTBAT_SIZE,
+            completion_low: [0x70_03f0_0000, 0x70_03f2_8000],
+            completion_high: [0xffff_fc20_0048_0000, 0xffff_fc20_0070_0000],
+            qos_va: 0xffff_fc20_0080_0000,
+            auxiliary_va: 0xffff_fc20_0090_0000,
+            relative_words: None,
+            legacy_hw_overlay: &[],
+            overrides: &v::T6040_HWDATA_OVERRIDES,
+        };
+        ok!(v::populate_v26b123_hwdata(&mut hw, &hw_args));
+
+        /* Register table survived populate_v26b123_hwdata untouched */
+        let gptbat_reg = v::V26B123_REGISTER_MAP_OFF + 37 * v::V26B123_REGISTER_MAP_ENTRY_SIZE;
+        assert_eq!(rd64(&hw, gptbat_reg), v::GPTBAT_PHYS);
+        /* GPTBAT, chip_id, active_cores, T6040 override (0x10d4 -> 19) */
+        assert_eq!(rd64(&hw, 0x0fa0), 0xffff_fc21_8041_0000);
+        assert_eq!(rd32(&hw, 0x0fa8), v::GPTBAT_SIZE);
+        assert_eq!(rd32(&hw, 0x0fb0), 0x6040);
+        assert_eq!(rd32(&hw, 0x1044), 12);
+        assert_eq!(rd32(&hw, 0x10a4), 20);
+        assert_eq!(rd32(&hw, 0x10d4), 19);
+        assert_eq!(rd32(&hw, 0x10dc), 20);
+        assert_eq!(rd32(&hw, 0x268c), 20);
+        /* f32 relative ladders at +0x19e4 and +0x1a24 */
+        assert_eq!(rd32(&hw, 0x19e4), 0x0000_0000);
+        assert_eq!(rd32(&hw, 0x19e4 + 10 * 4), 0x42c8_0000);
+        assert_eq!(rd32(&hw, 0x1a24 + 10 * 4), 0x42c8_0000);
+        /* Completion rings, QoS VA, auxiliary VA, policy tail */
+        assert_eq!(rd32(&hw, 0x271c), 150);
+        assert_eq!(rd32(&hw, 0x2734), 1);
+        assert_eq!(rd64(&hw, 0x2740), 0x70_03f0_0000);
+        assert_eq!(rd64(&hw, 0x2788), 0xffff_fc20_0070_0000);
+        assert_eq!(rd64(&hw, 0x27d8), 0xffff_fc20_0080_0000);
+        assert_eq!(rd64(&hw, 0x27e0), 0xffff_fc20_0090_0000);
+        assert_eq!(rd32(&hw, 0x2844), 0x10000);
+        assert_eq!(rd32(&hw, 0x2848), 0x10000);
+
+        /* PowerConfig (0x6c48 bytes in 0x8000 alloc) */
+        let mut pwr: KVVec<u8> = ok!(KVVec::with_capacity(
+            v::V26B123_POWER_CONFIG_ALLOC_SIZE,
+            GFP_KERNEL,
+        ));
+        ok!(pwr.resize(v::V26B123_POWER_CONFIG_ALLOC_SIZE, 0, GFP_KERNEL));
+        let pwr_args = v::V26b123PowerConfigArgs {
+            config_va: 0xffff_fc20_0100_0000,
+            aon_va: 0xffff_fc20_c050_0000,
+            startup_word: 0xdead_beef,
+            max_power_mw: 70_000,
+            leakage: &leakage,
+            legacy_power_overlay: &[],
+        };
+        ok!(v::populate_v26b123_power_config(&mut pwr, &pwr_args));
+        assert_eq!(rd32(&pwr, 0x0004), 200_000);
+        assert_eq!(rd32(&pwr, 0x009c), 1);
+        assert_eq!(rd32(&pwr, 0x00d0), 0x3f82_8f5c); /* 0x00c0 + 0x10 */
+        assert_eq!(rd32(&pwr, 0x09f0), v::u32_to_f32_bits(70_000));
+        assert_eq!(rd32(&pwr, 0x09fc), v::neg_1000_div_u32_f32_bits(70_000));
+        assert_eq!(rd32(&pwr, 0x0a14), 70_000);
+        assert_eq!(rd32(&pwr, 0x0acc), 70_000);
+        assert_eq!(rd32(&pwr, 0x0ac8), 0); /* cleared zero range */
+        assert_eq!(rd32(&pwr, 0x0ae0), 0x5dc00);
+        assert_eq!(rd32(&pwr, 0x2a2c), v::u32_to_f32_bits(70_000));
+        assert_eq!(rd64(&pwr, 0x3b98), 0xffff_fc20_0100_0080);
+        assert_eq!(rd64(&pwr, 0x6340), 0xffff_fc20_c050_0000);
+        assert_eq!(rd32(&pwr, 0x6348), u32::from_be_bytes(*b"g0TR"));
+        assert_eq!(rd32(&pwr, 0x6a7c), 0xdead_beef);
+        assert_eq!(rd32(&pwr, 0x6ac8), 1);
+        assert_eq!(rd32(&pwr, 0x6ad4), 0x4120_0000);
+        assert_eq!(rd32(&pwr, 0x6ad4 + 54 * 4), 0x3f80_0000);
+    }
+
+    #[test]
+    fn test_v26b123_power_state_region_c_aon_main_root_initbm() {
+        use t6040_v26b123 as v;
+
+        let rd32 = |buf: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes(ok!((*ok!(buf.get(off..off + 4))).try_into()))
+        };
+        let rd64 = |buf: &[u8], off: usize| -> u64 {
+            u64::from_le_bytes(ok!((*ok!(buf.get(off..off + 8))).try_into()))
+        };
+
+        /* PowerState with all 6 T6040 overrides */
+        let mut ps: KVVec<u8> = ok!(KVVec::with_capacity(
+            v::V26B123_POWER_STATE_ALLOC_SIZE,
+            GFP_KERNEL,
+        ));
+        ok!(ps.resize(v::V26B123_POWER_STATE_ALLOC_SIZE, 0, GFP_KERNEL));
+        ok!(v::populate_v26b123_power_state(
+            &mut ps,
+            70_000,
+            &v::T6040_POWER_STATE_OVERRIDES,
+        ));
+        assert_eq!(rd32(&ps, 0x010), 31);
+        assert_eq!(rd32(&ps, 0x014), 0x3d25_bea1);
+        assert_eq!(rd32(&ps, 0x018), 0x3f4f_2e49);
+        assert_eq!(rd32(&ps, 0x0d8), 0x4214_0000);
+        assert_eq!(rd32(&ps, 0x0dc), 0x414e_eeee);
+        assert_eq!(rd32(&ps, 0x12c), 70_000);
+        assert_eq!(rd32(&ps, 0x130), 0x3ecf_2e49);
+        assert_eq!(rd32(&ps, 0x134), 0x3e3b_d7b3);
+        assert_eq!(rd32(&ps, 0x640), 900);
+
+        /* RegionC with +4 shift after +0x38 */
+        let mut rc: KVVec<u8> = ok!(KVVec::with_capacity(v::V26B123_REGION_C_SIZE, GFP_KERNEL));
+        ok!(rc.resize(v::V26B123_REGION_C_SIZE, 0, GFP_KERNEL));
+        ok!(v::populate_v26b123_region_c(&mut rc, &v::T6040_REGION_C, 70_000));
+        assert_eq!(rd32(&rc, 0x0024), 0xbb8);
+        assert_eq!(rd32(&rc, 0x0030), 1);
+        assert_eq!(rd32(&rc, 0x0038), 1);
+        assert_eq!(rd32(&rc, 0x0040), 0x78);
+        assert_eq!(*ok!(rc.get(0x006e)), 1);
+        assert_eq!(rd32(&rc, 0x0088), 70_000);
+        assert_eq!(rd32(&rc, 0x07c8), 1500);
+        assert_eq!(rd32(&rc, 0x09dc), 50);
+        assert_eq!(rd32(&rc, 0x09e4), 1);
+        assert_eq!(rd32(&rc, 0x09e8), 0x0102_0200);
+        assert_eq!(rd32(&rc, 0x0e0c), 250);
+        assert_eq!(rd32(&rc, 0x0e21), 1);
+        assert_eq!(rd32(&rc, 0x0e3d), 3);
+        assert_eq!(rd32(&rc, 0x0e41), 1);
+
+        /* AON table */
+        let mut aon = [0u8; v::V26B123_AON_TABLE_SIZE];
+        ok!(v::populate_v26b123_aon_table(&mut aon, &v::T6040_AON_SENSORS));
+        assert_eq!(rd32(&aon, 0), u32::from_be_bytes(*b"g0TR"));
+        assert_eq!(rd32(&aon, 4), 0x006b_0001);
+        assert_eq!(rd32(&aon, 8), 0x0000_1401);
+        assert_eq!(rd32(&aon, 24), u32::from_be_bytes(*b"r0TR"));
+        assert_eq!(rd32(&aon, 28), 0x00c1_0001);
+        assert_eq!(rd32(&aon, 36), 0);
+
+        /* MainConfig */
+        let mut mc: KVVec<u8> = ok!(KVVec::with_capacity(v::MAIN_CONFIG_SIZE, GFP_KERNEL));
+        ok!(mc.resize(v::MAIN_CONFIG_SIZE, 0, GFP_KERNEL));
+        let bva = 0xffff_fc20_0050_0000u64;
+        let pva = 0xffff_fc20_0100_0000u64;
+        let mc_args = v::V26b123MainConfigArgs {
+            hw_data_va: 0xffff_fc20_0091_0000,
+            main_config_va: bva + v::MAIN_CONFIG_OFF as u64,
+            state_grid_va: pva,
+            status_a_va: pva + v::STATUS_A_OFF as u64,
+            work_rings_va: bva + v::WORK_RINGS_OFF as u64,
+            view_va: [1, 2, 3, 4, 5],
+            firmware_area_va: [0xffff_fc20_0041_0000; 2],
+            zero_page_va: 0xffff_fc20_0054_0000,
+            pb_descriptors_low_va: 0x70_0183_8000,
+            pb_descriptors_va: 0xffff_fc20_0060_0000,
+            page_pool_descriptors_low_va: 0x70_0184_0000,
+            page_pool_descriptors_va: 0xffff_fc20_0060_4000,
+            power_config_va: 0xffff_fc20_0092_0000,
+        };
+        ok!(v::populate_v26b123_main_config(&mut mc, &mc_args));
+        assert_eq!(rd64(&mc, 0x000), 0xffff_fc20_0091_0000);
+        assert_eq!(rd64(&mc, 0x1a0 + 0x18), bva + v::DEVCTL_RING_OFF as u64);
+        assert_eq!(rd32(&mc, 0x300), 4);
+        assert_eq!(rd32(&mc, 0x32c), 0);
+        assert_eq!(rd32(&mc, 0x344), 0);
+        assert_eq!(rd32(&mc, 0x3e0), 0xff);
+        assert_eq!(rd64(&mc, 0x471), 0);
+        assert_eq!(rd64(&mc, 0x481), 0xffff_fc20_0092_0000);
+
+        /* MergedRoot */
+        let mut root = [0u8; v::V26B123_MERGED_ROOT_SIZE];
+        let root_args = v::V26b123MergedRootArgs {
+            region_a_va: 0xffff_fc20_0010_0000,
+            main_config_va: bva + v::MAIN_CONFIG_OFF as u64,
+            region_c_va: 0xffff_fc20_0020_0000,
+            status_a_va: pva + v::STATUS_A_OFF as u64,
+            status_b_va: pva + v::STATUS_B_OFF as u64,
+            power_state_va: 0xffff_fc20_0017_0000,
+            config_va: pva + v::CONFIG_OFF as u64,
+            uat_ias: 42,
+            uat_oas: 42,
+        };
+        ok!(v::populate_v26b123_merged_root(&mut root, &root_args));
+        assert_eq!(rd64(&root, 0x00), v::ROOT_VER_V26B123_HAL200);
+        assert_eq!(rd32(&root, 0x28), 0);
+        assert_eq!(rd32(&root, 0x2c), 1);
+        assert_eq!(rd64(&root, 0xa8), pva + v::STATUS_A_OFF as u64);
+        assert_eq!(rd64(&root, 0xb0), pva + v::STATUS_B_OFF as u64);
+        assert_eq!(rd64(&root, 0xb8), 0xffff_fc20_0017_0000);
+        assert_eq!(rd64(&root, 0xc0), pva + v::CONFIG_OFF as u64);
+
+        /* InitBufferManager (tag = 5, 0x18 bytes) */
+        let mut bm = [0u8; v::SKSM_INIT_BUFFER_MANAGER_SIZE];
+        ok!(v::encode_sksm_init_buffer_manager(
+            &mut bm,
+            7,
+            3,
+            0xffff_fc20_0123_4000,
+            0x400,
+        ));
+        assert_eq!(rd32(&bm, 0x00), 5);
+        assert_eq!(rd32(&bm, 0x04), 7);
+        assert_eq!(rd32(&bm, 0x08), 3);
+        assert_eq!(rd64(&bm, 0x0c), 0xffff_fc20_0123_4000);
+        assert_eq!(rd32(&bm, 0x14), 0x400);
+    }
+
+    #[test]
+    fn test_t6040_v26b123_protocol_and_layout() {
+        let rd32 = |buf: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap_or([0; 4]))
+        };
+        let rd64 = |buf: &[u8], off: usize| -> u64 {
+            u64::from_le_bytes(buf[off..off + 8].try_into().unwrap_or([0; 8]))
+        };
+
+        /* ChipSpec & ABI profile */
+        let spec = ok!(chip::lookup_by_id(0x6040));
+        assert!(spec.is_sksm_v26b123());
+        assert!(spec.has_sksm_gtp_slices());
+        assert!(!spec.is_m5_family());
+        assert!(!spec.is_classic());
+        assert!(spec.has_flag(chip::CHIP_F_CLEAN_TABLES));
+        assert!(spec.has_flag(chip::CHIP_F_PAGE_TLBI));
+        assert!(spec.has_flag(chip::CHIP_F_NATIVE_GPU_PERMS));
+        assert_eq!(spec.max_tile_buffer_bytes, 32768);
+        assert_eq!(spec.max_mesh_workgroups, 256);
+        let prof = abi::select_profile(spec, core::ptr::null_mut());
+        assert_eq!(
+            abi::root_version_word(spec, prof),
+            abi::ROOT_VER_SKSM_26B123
+        );
+
+        /* Native GPU PTE translation: AP_GPU (2<<6) -> AP_FW_GPU (0<<6), PXN=read, UXN=write. */
+        let rw = uat::to_native_gpu_pte(uat::PTE_GPU_SHARED_RW);
+        let ro = uat::to_native_gpu_pte(uat::PTE_GPU_SHARED_RO);
+        assert_eq!(rw & (3u64 << 6), 0);
+        assert_eq!(ro & (3u64 << 6), 0);
+        assert_ne!(rw & (1u64 << 53), 0);
+        assert_ne!(rw & (1u64 << 54), 0);
+        assert_ne!(ro & (1u64 << 53), 0);
+        assert_eq!(ro & (1u64 << 54), 0);
+        assert_eq!(
+            uat::to_native_gpu_pte(uat::PTE_FW_SHARED_RW),
+            uat::PTE_FW_SHARED_RW
+        );
+
+        /* V25G83/26B123 PointerBlock layout (producer @ +0x50, no recovery slot) */
+        assert_eq!(cmd::sksm_pointer_prod_off(true), 0x50);
+        assert_eq!(cmd::sksm_pointer_prod_off(false), 0x40);
+        let mut pb = [0xffu8; 0x80];
+        cmd::encode_sksm_pointer_block_v25g83(&mut pb);
+        assert_eq!(rd32(&pb, 0x40), 0);
+        assert_eq!(rd32(&pb, 0x50), 0);
+        assert_eq!(rd32(&pb, 0x60), cmd::SKSM_ITEM_RING_ENTRIES);
+
+        /* Compute & Render layouts for 2-cluster T6040 (GTP enabled, zero VA overlap) */
+        assert_ne!((uat::PTE_GPU_FW_SHARED_RW | uat::PTE_NG) & uat::PTE_NG, 0);
+        let clay = queue::SksmComputeLayout::new_for(false, true, 32);
+        let (op_va, op_sz) = clay.range(queue::CompObj::Operand);
+        let (cpool_va, _) = clay.range(queue::CompObj::Pool);
+        assert_eq!(op_sz, 0x44000);
+        assert!(op_va + op_sz <= cpool_va);
+
+        let rlay = queue::SksmRenderLayout::new_for(false, true, 0);
+        let (trec_va, trec_sz) = rlay.range(queue::RendObj::TargetRec);
+        let (tpc_va, tpc_sz) = rlay.range(queue::RendObj::Tpc);
+        let (tvb_va, tvb_sz) = rlay.range(queue::RendObj::Tvb);
+        assert_eq!(tpc_sz, 0x00a4_0000);
+        assert!(trec_va + trec_sz <= tpc_va);
+        assert!(tpc_va + tpc_sz <= tvb_va);
+        assert!(
+            tvb_va + tvb_sz
+                <= queue::SKSM_RENDER_COMPACT_BASE + queue::sksm_render_compact_slice(false)
+        );
+
+        /* V25F84 compute descriptor & kick entry encoding */
+        let mut cdesc = ok!(KVec::from_elem(0u8, 0x1000, GFP_KERNEL));
+        let cargs = cmd::SksmComputeArgs {
+            desc_low_va: 0x70_0404_0000,
+            preempt_gva: 0x70_0418_0000,
+            operand_gva: 0x70_041a_0000,
+            usage_gva: 0x70_0419_0000,
+            usage_fw_va: 0xffff_fc20_2100_0000,
+            cdm_base_va: 0x10_1000_0000,
+            cdm_end_va: 0x10_1000_1000,
+            sampler_heap_va: 0x10_1000_2000,
+            sampler_count: 1,
+            usc_exec_base: 0x10_0000_0000,
+            work_state_va: 0xffff_fc20_2200_4000,
+            work_state_word: 1,
+            free_list_slot: 33,
+            free_list_control_va: 0xffff_fc20_2400_0000,
+            stamp_va: 0xffff_fc20_1000_0300,
+            aux_stamp_va: 0xffff_fc20_1000_0308,
+            status_va: [0xffff_fc20_2000_0000, 0xffff_fc20_2000_4000],
+            ts_start_va: 0xffff_fc20_2300_1000,
+            ts_end_va: 0xffff_fc20_2300_1008,
+            qid: 32,
+            context_id: 5,
+            context_generation: 1,
+            kick_ts: 1,
+            kick_count: 0,
+            parent_pipelined: true,
+            stamp_val: 0x100,
+            num_clusters: 2,
+            matrix_ops: false,
+            resource_control: resources::DEFAULT_RESOURCE_CONTROL,
+            resource_policy: resources::DEFAULT_RESOURCE_POLICY,
+            g17d: false,
+            ray: rt::ComputeRay::default(),
+        };
+        cmd::encode_sksm_compute_v25f84(&mut cdesc, &cargs);
+        let rd16 = |buf: &[u8], off: usize| -> u16 {
+            u16::from_le_bytes(buf[off..off + 2].try_into().unwrap_or([0; 2]))
+        };
+        assert_eq!(rd16(&cdesc, 0x018), 34);
+        assert_eq!(rd16(&cdesc, 0x01a), 35);
+        assert_eq!(rd16(&cdesc, 0x01c), 35);
+        assert_eq!(rd16(&cdesc, 0x01e), 36);
+        assert_eq!(rd32(&cdesc, 0x748), ((36 * 12) << 16) | 36);
+        assert_eq!(rd32(&cdesc, 0x0fba), 0x6c00_0001);
+        assert_eq!(rd32(&cdesc, 0x0fbe), 6);
+        assert_eq!(cdesc[0x0fc5], 0x5f);
+        assert_eq!(cdesc[0x0fc6], 4);
+
+        let mut ke = [0u8; 0x200];
+        cmd::encode_sksm_kick_entry_v25f84(
+            &mut ke,
+            32,
+            2,
+            1,
+            0,
+            &[],
+            0xffff_fc20_3000_0000,
+            0x70_0404_0000,
+            0xffff_fc20_3100_0000,
+            0,
+            5,
+            false,
+        );
+        assert_eq!(rd64(&ke, 0x150) >> 43, 34);
+
+        /* V25G83 render descriptor encoding (83 TA regs + 91 FS regs) */
+        let mut ta_desc = ok!(KVec::from_elem(0u8, 0x1000, GFP_KERNEL));
+        let mut fs_desc = ok!(KVec::from_elem(0u8, 0x3000, GFP_KERNEL));
+        let rpkt = uapi::drm_aurora_pkt_render {
+            width_px: 1920,
+            height_px: 1080,
+            layers: 1,
+            samples: 1,
+            utile_width_px: 32,
+            utile_height_px: 32,
+            sample_size_bytes: 16,
+            ..Default::default()
+        };
+        let tpc_geom = target::TpcGeometry::default_for(true);
+        let gtp_va = tpc_geom.gtp_va(0x10_02c0_0000, true);
+        let rargs = cmd::SksmRenderArgs {
+            pkt: &rpkt,
+            usc_exec_base: 0x10_0000_0000,
+            context_id: 5,
+            context_generation: 1,
+            ta_qid: 0,
+            fs_qid: 1,
+            ta_desc_low_va: 0x70_6008_0000,
+            fs_desc_low_va: 0x70_6008_4000,
+            ta_stamp_va: 0xffff_fc20_4000_0300,
+            ta_aux_stamp_va: 0xffff_fc20_4000_0308,
+            fs_stamp_va: 0xffff_fc20_4001_0300,
+            fs_aux_stamp_va: 0xffff_fc20_4001_0308,
+            stamp_val: 0x100,
+            ordinal: 0,
+            ta_kick_ts: 1,
+            fs_kick_ts: 1,
+            pass_seq: 1,
+            pb_slot: 2,
+            cluster_affinity: 0,
+            pb_va: 0xffff_fc20_4100_0000,
+            scene_va: 0xffff_fc20_4103_8000,
+            scene_end_va: 0xffff_fc20_4103_9c00,
+            pm_scratch: 0x10_0204_0000,
+            pm_metric: 0x10_0202_0000,
+            fl_slot: 129,
+            fl_ctrl_va: 0xffff_fc20_4200_0000,
+            kick_record_va: 0xffff_fc20_4300_4000,
+            tilemap_va: 0x10_0280_0000,
+            heapmeta_va: 0x10_0280_0400,
+            layermeta_va: 0x10_0280_0200,
+            tpc_va: 0x10_02c0_0000,
+            tpc_size: 0x20000,
+            gtp_va,
+            deflake_va: 0x10_0208_0000,
+            ta_status_va: 0x10_0208_4000,
+            ta_usage_fw_va: 0xffff_fc20_4400_4000,
+            fs_status_va: 0x10_0208_8000,
+            fs_status_fw_va: 0xffff_fc20_4400_8000,
+            fs_usage_fw_va: 0xffff_fc20_4400_8000,
+            aux_fb_va: 0x10_0208_c000,
+            timestamp_va: 0xffff_fc20_4500_1000,
+            sgx_2104: 0x100,
+            sgx_210c: 0x200,
+            num_clusters: 2,
+            fragment_busy: true,
+            ta_notify: false,
+            work_state_word: 1,
+            ta_ids: 1,
+            fs_ids: 2,
+            stages: resources::RENDER_DEFAULT_STAGES,
+            g17d: false,
+            mesh_class: resources::MESH_CLASS_NONE,
+            mesh_storage: 0,
+            ray: [rt::StageRay::default(); 2],
+        };
+        let (ta_rce, fs_rce) = cmd::encode_sksm_render_v25g83(&mut ta_desc, &mut fs_desc, &rargs);
+        assert_eq!(ta_rce[0], Some((0x060, 81)));
+        assert_eq!(fs_rce[0], Some((0x0a0, 87)));
+        assert_eq!(rd32(&ta_desc, 0x060 + 0x708), ((83 * 12) << 16) | 83);
+        assert_eq!(rd32(&fs_desc, 0x0a0 + 0x708), ((91 * 12) << 16) | 91);
+        assert_eq!(rd32(&ta_desc, 0x0892), 0);
+        assert_eq!(ta_desc[0x0932], 79);
+        assert_eq!(fs_desc[0x21cc], 84);
     }
 
     #[test]
