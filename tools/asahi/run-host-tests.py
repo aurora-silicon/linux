@@ -632,7 +632,9 @@ ASAHI_TESTS = {
                                    'stop-after-teardown'), out()),
     'brcmf-recovery-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('stall-limit', 'trap-flag', 'console', 'line-start', 'once',
-                                   'rate-limit', 'stall-reset', 'ring-full', 'trap-bound'), out()),
+                                   'rate-limit', 'reset-wanted', 'wanted-over-limit',
+                                   'wedge-marks-dead', 'wedge-shared-budget', 'wedge-died-log',
+                                   'stall-reset', 'ring-full', 'trap-bound'), out()),
     'brcmf-roam-tests.py': [(out(), PASS)],
     'brcmf-shared-tcm-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('shared', 'htod-mb', 'dtoh-mb', 'ring-info', 'ring-mem', 'ring-idx',
