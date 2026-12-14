@@ -1621,7 +1621,14 @@ static int avd_av1_validate_sequence(struct avd_ctx *ctx,
  * is upscaled to, which goes into the header as it is and divides the scale
  * factors: superres only widens the frame, from frame_width to upscaled_width
  * (AV1 7.16), and without it the two are equal (AV1 5.9.8, superres_params()).
+ *
+ * The coded format bounds the buffers, not the frames in them: AV1 codes
+ * frames down to 1x1 (frame size override, reference scaling). Frames under
+ * 16 pixels a side do not decode; 4x4, 8x8 and 16x8 hang the firmware until
+ * the frame times out and the decoder is reset. Refuse them here.
  */
+#define AVD_AV1_MIN_FRAME	16
+
 VISIBLE_IF_KUNIT int
 avd_av1_check_frame_size(const struct v4l2_ctrl_av1_frame *frame, u32 width,
 			 u32 height)
@@ -1630,6 +1637,9 @@ avd_av1_check_frame_size(const struct v4l2_ctrl_av1_frame *frame, u32 width,
 
 	if (frame->frame_width_minus_1 >= width ||
 	    frame->frame_height_minus_1 >= height)
+		return -EINVAL;
+	if (frame->frame_width_minus_1 + 1 < AVD_AV1_MIN_FRAME ||
+	    frame->frame_height_minus_1 + 1 < AVD_AV1_MIN_FRAME)
 		return -EINVAL;
 
 	frame_width = frame->frame_width_minus_1 + 1;
