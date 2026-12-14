@@ -4239,10 +4239,10 @@ static void test_mtp_contact_properties(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, msc->mtp_tool_res, 0);
 }
 
-static void check_mtp_light_palm_landing(struct kunit *test, bool legacy)
+static void check_mtp_light_palm_landing(struct kunit *test, u16 legacy)
 {
 	/* An older DTB must not override the common two-report rule. */
-	__be32 limit = cpu_to_be32(1200);
+	__be32 limit = cpu_to_be32(legacy);
 	struct property states = { .name = "apple,touch-states" };
 	struct property floor = {
 		.name = "apple,palm-class-tool-major", .length = sizeof(limit),
@@ -4271,7 +4271,7 @@ static void check_mtp_light_palm_landing(struct kunit *test, bool legacy)
 	msc->input = st->input;
 	KUNIT_ASSERT_EQ(test, magicmouse_setup_input_mtp(st->input, st->hdev), 0);
 
-	/* A typing brush can look like a tap from the very first report. */
+	/* An isolated, light brush in unknown units needs a second report. */
 	for (i = 0; i < ARRAY_SIZE(frame.fingers); i++) {
 		frame.fingers[i].unknown1 = cpu_to_le16((MAGICMOUSE_MTP_STATE_MAKE_TOUCH << 8) |
 						       (i + 1));
@@ -4309,12 +4309,17 @@ static void check_mtp_light_palm_landing(struct kunit *test, bool legacy)
 
 static void test_mtp_light_palm_landing(struct kunit *test)
 {
-	check_mtp_light_palm_landing(test, true);
+	check_mtp_light_palm_landing(test, 1200);
+}
+
+static void test_mtp_legacy_high_floor(struct kunit *test)
+{
+	check_mtp_light_palm_landing(test, 2475);
 }
 
 static void test_mtp_default_landing(struct kunit *test)
 {
-	check_mtp_light_palm_landing(test, false);
+	check_mtp_light_palm_landing(test, 0);
 }
 #endif
 
@@ -4485,6 +4490,7 @@ static struct kunit_case magicmouse_lifecycle_test_cases[] = {
 #if IS_ENABLED(CONFIG_OF)
 	KUNIT_CASE(test_mtp_contact_properties),
 	KUNIT_CASE(test_mtp_light_palm_landing),
+	KUNIT_CASE(test_mtp_legacy_high_floor),
 	KUNIT_CASE(test_mtp_default_landing),
 #endif
 	KUNIT_CASE(test_mtp_tool_resolution),

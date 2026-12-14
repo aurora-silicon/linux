@@ -312,6 +312,12 @@ static void test_palm_split_contact(struct kunit *test)
 	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)f, 4);
 	KUNIT_EXPECT_FALSE(test, test_bit(7, palms));
 	KUNIT_EXPECT_TRUE(test, test_bit(7, classed));
+
+	/* No supporting palm remains when the next brush arrives. */
+	f[0].unknown1 = cpu_to_le16((MAGICMOUSE_MTP_STATE_MAKE_TOUCH << 8) | 8);
+	magicmouse_mtp_update_palms(cfg, palms, classed, landed, (const u8 *)f, 2);
+	KUNIT_EXPECT_FALSE(test, test_bit(8, palms));
+	KUNIT_EXPECT_TRUE(test, test_bit(8, classed));
 }
 
 static void test_unconfigured_pad(struct kunit *test)
