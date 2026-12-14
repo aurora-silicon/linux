@@ -15587,5 +15587,32 @@ mod tests {
         );
         assert_eq!(ctl.begin_prepare_live(true, live, 7, false), Err(EBUSY));
         assert_eq!(ctl.last_outcome(), "refused_unarmed");
+
+        /* 7. Dark-wake KeepParked failure pins auto_live controller closed (caller fail_stops). */
+        assert_eq!(
+            ctl.begin_prepare_live(true, live, 7, true),
+            Ok(PrepareAction::ArmCommitStop { generation: 5 })
+        );
+        assert_eq!(
+            ctl.on_complete(true, true, true, 8, true),
+            CompleteAction::DeferDarkWake
+        );
+        assert_eq!(
+            ctl.begin_prepare_live(true, live, 8, true),
+            Ok(PrepareAction::KeepParked)
+        );
+        ctl.park_failed();
+        assert!(matches!(
+            ctl.state(),
+            StageAState::FailedPinned { reason: "park_failed" }
+        ));
+        assert!(!ctl.allows_open());
+        assert_eq!(ctl.begin_prepare_live(true, live, 8, true), Err(EBUSY));
+
+        /* 8. Kick gate sleep-pause step: cancelled workers / KICK never block while sleeping. */
+        assert_eq!(fw::kick_gate_sleep_step(false, false), fw::KickGateStep::Enter);
+        assert_eq!(fw::kick_gate_sleep_step(false, true), fw::KickGateStep::Enter);
+        assert_eq!(fw::kick_gate_sleep_step(true, false), fw::KickGateStep::Keep);
+        assert_eq!(fw::kick_gate_sleep_step(true, true), fw::KickGateStep::Wait);
     }
 }
