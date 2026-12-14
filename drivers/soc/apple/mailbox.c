@@ -477,9 +477,11 @@ EXPORT_SYMBOL_GPL(apple_mbox_ascwrap_v6_stop_cpu);
 
 void __iomem *apple_mbox_ascwrap_v6_cpu_control(struct apple_mbox *mbox)
 {
-	if (!mbox || !mbox->hw->is_ascwrap_v6 || !mbox->wrapper_regs)
+	if (!mbox || !apple_mbox_has_cpu_lifecycle(mbox) || !mbox->wrapper_regs)
 		return NULL;
 
+	if (mbox->hw->is_ascwrap_v8)
+		return (u8 __iomem *)mbox->wrapper_regs + APPLE_ASCWRAP_V8_CPU_CONTROL;
 	return (u8 __iomem *)mbox->wrapper_regs + APPLE_ASCWRAP_V6_CPU_CONTROL;
 }
 EXPORT_SYMBOL_GPL(apple_mbox_ascwrap_v6_cpu_control);
@@ -487,8 +489,9 @@ EXPORT_SYMBOL_GPL(apple_mbox_ascwrap_v6_cpu_control);
 /* No lock and no runtime PM: the registers alone, as apple_mbox_ascwrap_v6_stop_cpu() has them. */
 void apple_mbox_ascwrap_v6_stop_cpu_atomic(struct apple_mbox *mbox)
 {
-	if (!mbox || !mbox->hw->is_ascwrap_v6 || !mbox->wrapper_regs ||
-	    !READ_ONCE(mbox->ascwrap_v6_cpu_running))
+	if (!mbox || !apple_mbox_has_cpu_lifecycle(mbox) || !mbox->wrapper_regs)
+		return;
+	if (!mbox->hw->is_ascwrap_v8 && !READ_ONCE(mbox->ascwrap_v6_cpu_running))
 		return;
 
 	apple_mbox_ascwrap_v6_run_off(mbox);
@@ -499,7 +502,7 @@ int apple_mbox_ascwrap_v6_cpu_stopped(struct apple_mbox *mbox)
 {
 	int ret = 0;
 
-	if (!mbox || !mbox->hw->is_ascwrap_v6 || !mbox->wrapper_regs)
+	if (!mbox || !apple_mbox_has_cpu_lifecycle(mbox) || !mbox->wrapper_regs)
 		return -EOPNOTSUPP;
 
 	mutex_lock(&mbox->lifecycle_lock);
