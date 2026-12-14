@@ -217,6 +217,7 @@ ASAHI_TESTS = {
                                  'apply-delta-before-fmax',
                                  'drop-delta-range-check',
                                  'drop-delta-bounds-check',
+                                 'drop-multi-image-bounds',
                                  'truncate-mhz-before-khz',
                                  'coarse-min-uv-search'), out()),
     'nouveau-falcon-oneinit-tests.py': [(out(), PASS)]

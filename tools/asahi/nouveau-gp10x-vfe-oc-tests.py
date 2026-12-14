@@ -30,9 +30,15 @@ MUTATIONS = {
         "\t/* mutated: drop delta range check */",
     ),
     "drop-delta-bounds-check": (
-        "\tif (!tbl || bios->size < 0x06 || tbl > bios->size - 0x06)\n"
+        "\tif (!tbl || !nvbios_vfe_range_ok(bios, tbl, 0x06))\n"
         "\t\treturn 0;",
         "\tif (!tbl)\n\t\treturn 0;",
+    ),
+    "drop-multi-image-bounds": (
+        "\t} else if (bios->imaged_addr && offset >= bios->image0_size) {\n"
+        "\t\tstart = (u64)(offset - bios->image0_size) + bios->imaged_addr;\n"
+        "\t}",
+        "\t}\n\t/* mutated: ignore multi-image translation */",
     ),
     "truncate-mhz-before-khz": (
         "\tkhz = nvbios_f32_to_s32(nvbios_f32_mul(f2_f32, 0x447a0000U));",
@@ -84,12 +90,24 @@ struct bit_entry {
 struct nvkm_bios {
 	u8 data[4096];
 	u32 size;
+	u32 image0_size;
+	u32 imaged_addr;
 	u16 bit_p_len;
 	bool strict_bounds;
 };
 
+static u32 nvbios_xlate(struct nvkm_bios *b, u32 a)
+{
+	if (a >= b->image0_size && b->imaged_addr) {
+		a -= b->image0_size;
+		a += b->imaged_addr;
+	}
+	return a;
+}
+
 static u8 nvbios_rd08(struct nvkm_bios *b, u32 a)
 {
+	a = nvbios_xlate(b, a);
 	if (b->strict_bounds)
 		assert(a < b->size);
 	return a < b->size ? b->data[a] : 0;
@@ -97,6 +115,7 @@ static u8 nvbios_rd08(struct nvkm_bios *b, u32 a)
 
 static u16 nvbios_rd16(struct nvkm_bios *b, u32 a)
 {
+	a = nvbios_xlate(b, a);
 	if (b->strict_bounds)
 		assert(a + 2 <= b->size);
 	if (a + 2 > b->size)
@@ -106,6 +125,7 @@ static u16 nvbios_rd16(struct nvkm_bios *b, u32 a)
 
 static u32 nvbios_rd32(struct nvkm_bios *b, u32 a)
 {
+	a = nvbios_xlate(b, a);
 	if (b->strict_bounds)
 		assert(a + 4 <= b->size);
 	if (a + 4 > b->size)
@@ -306,6 +326,43 @@ static void test_malformed_oc_table_ignored(void)
 	b.strict_bounds = true;
 	assert(nvbios_vfe_gpc_max_khz(&b, 950000, 82, &khz) == 0);
 	assert(khz == 3469750);
+
+	/*
+	 * Multi-image ROM: raw tbl (0x380) + 11 <= bios->size (0x500), but
+	 * after translating via image0_size (0x300) -> imaged_addr (0x478) the
+	 * header sits at 0x4f8..0x4fd and the 5-byte domain 0 entry at
+	 * 0x4fe..0x502 overflows bios->size (0x500). Must reject cleanly
+	 * without any OOB read.
+	 */
+	build_fixture(&b, false, 0);
+	b.image0_size = 0x300;
+	b.imaged_addr = 0x478;
+	wr32(&b, 0x80 + 0x98, 0x380);
+	wr08(&b, 0x4f8 + 0x00, 0x10);
+	wr08(&b, 0x4f8 + 0x01, 0x06);
+	wr08(&b, 0x4f8 + 0x02, 0x05);
+	wr08(&b, 0x4f8 + 0x03, 0x01);
+	wr08(&b, 0x4f8 + 0x06, 0x01);
+	b.strict_bounds = true;
+	assert(nvbios_vfe_gpc_max_khz(&b, 950000, 82, &khz) == 0);
+	assert(khz == 3469750);
+
+	/* Multi-image ROM where translated OC table fits cleanly must parse */
+	build_fixture(&b, false, 0);
+	b.size = 0x600;
+	b.image0_size = 0x300;
+	b.imaged_addr = 0x400;
+	/* Raw 0x380 translates to 0x480..0x48b inside 0x600 */
+	wr32(&b, 0x80 + 0x98, 0x380);
+	wr08(&b, 0x480 + 0x00, 0x10);
+	wr08(&b, 0x480 + 0x01, 0x06);
+	wr08(&b, 0x480 + 0x02, 0x05);
+	wr08(&b, 0x480 + 0x03, 0x01);
+	wr08(&b, 0x480 + 0x06, 0x01);
+	wr32(&b, 0x480 + 0x07, 102000U);
+	b.strict_bounds = true;
+	assert(nvbios_vfe_gpc_max_khz(&b, 950000, 82, &khz) == 0);
+	assert(khz == 3571750);
 }
 
 static void test_min_uv_1uv_precision(void)

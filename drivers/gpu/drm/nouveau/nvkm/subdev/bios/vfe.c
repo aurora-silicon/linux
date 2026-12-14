@@ -462,6 +462,29 @@ nvbios_vfe_eval_idx(struct nvkm_bios *bios, u8 vfe_idx, u32 uv, s32 temp_c,
 				   vars, var_valid, vcnt, 0, out_f32);
 }
 
+static bool
+nvbios_vfe_range_ok(struct nvkm_bios *bios, u32 offset, u32 len)
+{
+	u64 start = offset;
+	u64 end;
+
+	if (!bios || !len || len > bios->size)
+		return false;
+
+	if (bios->imaged_addr && offset < bios->image0_size) {
+		if ((u64)offset + len > bios->image0_size)
+			return false;
+	} else if (bios->imaged_addr && offset >= bios->image0_size) {
+		start = (u64)(offset - bios->image0_size) + bios->imaged_addr;
+	}
+
+	if (start > bios->size)
+		return false;
+
+	end = start + len;
+	return end >= start && end <= bios->size;
+}
+
 /*
  * Parse the optional VBIOS BIT 'P' v2 (+0x98) factory clock frequency offset
  * table for GPC2CLK (clock domain index 0). Factory-overclocked Pascal boards
@@ -476,11 +499,12 @@ nvbios_vfe_gpc_factory_delta_khz(struct nvkm_bios *bios)
 	s32 delta_khz;
 
 	if (!bios || bit_entry(bios, 'P', &bit_P) || bit_P.version != 2 ||
-	    bit_P.length < 0x9c)
+	    bit_P.length < 0x9c ||
+	    !nvbios_vfe_range_ok(bios, bit_P.offset + 0x98, 4))
 		return 0;
 
 	tbl = nvbios_rd32(bios, bit_P.offset + 0x98);
-	if (!tbl || bios->size < 0x06 || tbl > bios->size - 0x06)
+	if (!tbl || !nvbios_vfe_range_ok(bios, tbl, 0x06))
 		return 0;
 
 	ver = nvbios_rd08(bios, tbl + 0x00);
@@ -488,8 +512,7 @@ nvbios_vfe_gpc_factory_delta_khz(struct nvkm_bios *bios)
 	dom_esz = nvbios_rd08(bios, tbl + 0x02);
 	dom_cnt = nvbios_rd08(bios, tbl + 0x03);
 	if (ver != 0x10 || hsz < 0x06 || dom_esz < 0x05 || !dom_cnt ||
-	    hsz > bios->size - tbl ||
-	    dom_esz > bios->size - tbl - hsz)
+	    !nvbios_vfe_range_ok(bios, tbl, (u32)hsz + dom_esz))
 		return 0;
 
 	typ = nvbios_rd08(bios, tbl + hsz + 0x00);
