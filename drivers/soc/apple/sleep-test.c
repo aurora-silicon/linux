@@ -1608,11 +1608,116 @@ static void apple_sleep_test_t8103_commit_restore(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fake_ps[0x3e8 / sizeof(u32)], 0x00000300U);
 }
 
+struct t8103_ans_ps_test_ctx {
+	unsigned int calls;
+	u32 saved[2];
+	int ret;
+};
+
+static int t8103_test_ans_ps_restore(void __iomem *reg, u32 saved)
+{
+	struct t8103_ans_ps_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	if (ctx->calls < ARRAY_SIZE(ctx->saved))
+		ctx->saved[ctx->calls] = saved;
+	ctx->calls++;
+	if (ctx->ret)
+		return ctx->ret;
+	writel(saved, reg);
+	return 0;
+}
+
+static void apple_sleep_test_t8103_ans_fabric(struct kunit *test)
+{
+	static const u32 pre_sleep[ARRAY_SIZE(t8103_ans_regs)] = {
+		0x00000010, 0x00050020, 0x000a0040, 0x40010001, 0x01ffffff,
+		0x00200010, 0x00200040, 0x0080000a, 0x00000101,
+	};
+	static const u32 reset_defaults[ARRAY_SIZE(t8103_ans_regs)] = {
+		0x00000010, 0x0000ffff, 0x0000ffff, 0x00000004, 0x00000000,
+		0x01ff01ff, 0x01ff01ff, 0x01ff01ff, 0x00000001,
+	};
+	struct t8103_ans_ps_test_ctx ctx = {};
+	struct apple_sleep *s;
+	struct t8103_sleep *t;
+	u32 *fake_ps, *fake_ans;
+	unsigned int i;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	fake_ps = kunit_kcalloc(test, 0x400 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_ps);
+	fake_ans = kunit_kcalloc(test, 0x2000 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_ans);
+	s->ps = (void __iomem *)fake_ps;
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, t8103_ans_ps_restore,
+				   t8103_test_ans_ps_restore);
+
+	/* 1. Unmapped ans_fabric is a safe no-op. */
+	t8103_save_ans_fabric(s, t);
+	KUNIT_EXPECT_FALSE(test, t->ans_saved_valid);
+	t8103_restore_ans_fabric(s, t);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 0U);
+
+	/* 2. Powered-off ps_ans2 (no AUTO_ENABLE, PS_ACTUAL == 0) skips save. */
+	t->ans_fabric = (void __iomem *)fake_ans;
+	fake_ps[T8103_PS_ANS2 / sizeof(u32)] = 0x00000300;
+	t8103_save_ans_fabric(s, t);
+	KUNIT_EXPECT_FALSE(test, t->ans_saved_valid);
+
+	/* 3. Auto-gated ps_ans2 saves tunables, raises active on wake, restores, re-arms auto. */
+	fake_ps[T8103_PS_ANS2 / sizeof(u32)] = 0x1000230f;
+	for (i = 0; i < ARRAY_SIZE(t8103_ans_regs); i++)
+		fake_ans[t8103_ans_regs[i] / sizeof(u32)] = pre_sleep[i];
+
+	t8103_save_ans_fabric(s, t);
+	KUNIT_EXPECT_TRUE(test, t->ans_saved_valid);
+	KUNIT_EXPECT_EQ(test, t->ans_ps_saved, 0x1000230fU);
+
+	fake_ps[T8103_PS_ANS2 / sizeof(u32)] = 0x00000300;
+	for (i = 0; i < ARRAY_SIZE(t8103_ans_regs); i++)
+		fake_ans[t8103_ans_regs[i] / sizeof(u32)] = reset_defaults[i];
+
+	t8103_restore_ans_fabric(s, t);
+	KUNIT_EXPECT_FALSE(test, t->ans_saved_valid);
+	KUNIT_EXPECT_EQ(test, t->ans_wake_err, 0);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.saved[0], 0x1000230fU & ~PS_AUTO_ENABLE);
+	KUNIT_EXPECT_EQ(test, ctx.saved[1], 0x1000230fU);
+	KUNIT_EXPECT_EQ(test, fake_ps[T8103_PS_ANS2 / sizeof(u32)], 0x1000230fU);
+	for (i = 0; i < ARRAY_SIZE(t8103_ans_regs); i++)
+		KUNIT_EXPECT_EQ(test, fake_ans[t8103_ans_regs[i] / sizeof(u32)], pre_sleep[i]);
+
+	/* 4. Failed ps_ans2 raise fails closed without writing ans_fabric. */
+	ctx.calls = 0;
+	ctx.ret = -ETIMEDOUT;
+	t8103_save_ans_fabric(s, t);
+	for (i = 0; i < ARRAY_SIZE(t8103_ans_regs); i++)
+		fake_ans[t8103_ans_regs[i] / sizeof(u32)] = reset_defaults[i];
+
+	t8103_restore_ans_fabric(s, t);
+	KUNIT_EXPECT_EQ(test, t->ans_wake_err, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 1U);
+	KUNIT_EXPECT_EQ(test, fake_ans[0x38 / sizeof(u32)], 0x0000ffffU);
+
+	/* 5. Restore without a fresh save does not touch ps_ans2 or ans_fabric. */
+	ctx.calls = 0;
+	ctx.ret = 0;
+	t8103_restore_ans_fabric(s, t);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 0U);
+	KUNIT_EXPECT_EQ(test, fake_ans[0x38 / sizeof(u32)], 0x0000ffffU);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_adt_ps),
 	KUNIT_CASE(apple_sleep_test_adt_profiles),
 	KUNIT_CASE(apple_sleep_test_ave_boot_cycle),
 	KUNIT_CASE(apple_sleep_test_t8103_commit_restore),
+	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
 	KUNIT_CASE(apple_sleep_test_j716c_inventory),
