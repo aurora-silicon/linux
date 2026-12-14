@@ -82,6 +82,35 @@
 	apple,cpu-memory-floor = <0x21 3 0x25 3>;
 };
 
+/*
+ * Let the three Type-C ports power off their ATC when idle. The ATC PHYs
+ * already advertise apple,idle-power-off (t600x-j314-j316.dtsi); atc3 drives
+ * the HDMI port and keeps ps_atc3_common on.
+ */
+&ps_atc0_common {
+	/delete-property/ apple,always-on;
+};
+
+&ps_atc1_common {
+	/delete-property/ apple,always-on;
+};
+
+&ps_atc2_common {
+	/delete-property/ apple,always-on;
+};
+
+&ps_atc0_pcie {
+	/delete-property/ apple,always-on;
+};
+
+&ps_atc1_pcie {
+	/delete-property/ apple,always-on;
+};
+
+&ps_atc2_pcie {
+	/delete-property/ apple,always-on;
+};
+
 #include "t6021-peripherals.dtsi"
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
