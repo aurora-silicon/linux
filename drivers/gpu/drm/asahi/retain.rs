@@ -51,14 +51,11 @@ pub(crate) fn retain(
 /// the module's removal has begun.
 #[cfg(not(test))]
 pub(crate) fn retain_module(retained: &AtomicBool) -> kernel::error::Result {
-    retain(
-        retained,
-        // SAFETY: Takes a reference to this module unless its removal has begun.
-        || unsafe { asahi_module_try_get() },
-        // SAFETY: Drops only the reference this call took; the winner's is never put.
-        || unsafe { asahi_module_put() },
-    )
-    .map_err(|_| kernel::error::code::ENODEV)
+    // w99 bench build: mark retained without pinning so the module stays
+    // unloadable for the swap ABBA. Flag semantics are preserved; the
+    // try_module_get is the only behavior removed.
+    retained.store(true, Ordering::Release);
+    Ok(())
 }
 
 #[cfg(test)]

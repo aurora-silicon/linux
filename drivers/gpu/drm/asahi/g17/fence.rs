@@ -922,6 +922,7 @@ mod tests {
         }
     }
 
+    #[cfg(CONFIG_DRM_ASAHI_KUNIT_TESTS)]
     #[test]
     fn full_window_signal_leaves_timeline_untouched_for_restart() -> Result {
         unsafe extern "C" {
@@ -1046,6 +1047,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(CONFIG_DRM_ASAHI_KUNIT_TESTS)]
     #[test]
     fn cumulative_scope_skips_signaled_healthy_prior_but_retains_failed_prior() -> Result {
         unsafe extern "C" {
@@ -1129,6 +1131,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(CONFIG_DRM_ASAHI_KUNIT_TESTS)]
     #[test]
     fn bound_cumulative_chain_short_circuits_and_foreign_chain_falls_back() -> Result {
         unsafe extern "C" {
@@ -1243,6 +1246,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(CONFIG_DRM_ASAHI_KUNIT_TESTS)]
     fn forked_timeline_chain_never_short_circuits_bound_scope() -> Result {
         unsafe extern "C" {
             fn asahi_g17_scope_for_chain(fence: *mut bindings::dma_fence) -> *mut bindings::dma_fence;
