@@ -588,6 +588,54 @@ pub(crate) struct ClassicScsRender {
     param: Option<u32>,
 }
 
+/// Backing GEM object identity and clipped byte range `[start, end)` covered by a render
+/// attachment VA interval, used by `Footprint::overlaps()` to order same-VM aliases mapped at
+/// disjoint VAs (drm/asahi #5645).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ObjSpan {
+    pub(crate) object: usize,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+}
+
+pub(crate) const MAX_FOOTPRINT_OBJECTS: usize = 16;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ObjectSpans {
+    pub(crate) spans: [ObjSpan; MAX_FOOTPRINT_OBJECTS],
+    pub(crate) count: usize,
+    pub(crate) any: bool,
+    pub(crate) overflow: bool,
+}
+
+impl ObjectSpans {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            spans: [ObjSpan {
+                object: 0,
+                start: 0,
+                end: 0,
+            }; MAX_FOOTPRINT_OBJECTS],
+            count: 0,
+            any: false,
+            overflow: false,
+        }
+    }
+
+    pub(crate) fn push(&mut self, object: usize, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        self.any = true;
+        if let Some(slot) = self.spans.get_mut(self.count) {
+            *slot = ObjSpan { object, start, end };
+            self.count += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+}
+
 /// A user mapping of `size` bytes at the VA `Mappings` keys it by.
 pub(crate) struct VmMapping {
     pub(crate) size: u64,
@@ -3654,6 +3702,42 @@ impl Vm {
     }
 
     /// Resolve a writable user GPU VA covering an 8-byte timestamp cell to `(bo, byte_offset)`.
+    /// Resolve backing GEM object byte spans covered by a render's attachment VA intervals so
+    /// same-VM aliases mapped at disjoint VAs still order (drm/asahi #5645).
+    pub(crate) fn attachment_objects(&self, ranges: &[(u64, u64)]) -> ObjectSpans {
+        let mut out = ObjectSpans::empty();
+        if ranges.is_empty() {
+            return out;
+        }
+        let mut g = self.inner.lock();
+        for &(va_start, va_end) in ranges {
+            if va_end <= va_start {
+                continue;
+            }
+            g.mappings
+                .for_each_overlapping(va_start, va_end - va_start, |m_va, m| {
+                    let Some(bo) = m._bo.as_ref() else {
+                        return;
+                    };
+                    let ov_start = va_start.max(m_va);
+                    let ov_end = va_end.min(m_va.saturating_add(m.size));
+                    if ov_end <= ov_start {
+                        return;
+                    }
+                    let (obj_start, obj_end) = if m.single_page {
+                        (m.bo_offset, m.bo_offset.saturating_add(PAGE_SIZE as u64))
+                    } else {
+                        (
+                            m.bo_offset.saturating_add(ov_start - m_va),
+                            m.bo_offset.saturating_add(ov_end - m_va),
+                        )
+                    };
+                    out.push(bo.as_raw() as usize, obj_start, obj_end);
+                });
+        }
+        out
+    }
+
     pub(crate) fn lookup_bo_at_va(&self, va: u64) -> Option<(ARef<AuroraBo>, usize)> {
         let end = va.checked_add(8)?;
         let g = self.inner.lock();
