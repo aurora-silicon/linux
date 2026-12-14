@@ -221,6 +221,22 @@ const fn one_lane(states: [(u32, u32, u32); 14]) -> [M5AuxPerfState; 14] {
 /// initdata.rs:3624 `M5_PERF_LANES`).
 pub(crate) const M5_PERF_TABLES: usize = 8;
 
+/// Two-table states, the other tables 0 (stock initdata.rs `two_tables`).
+const fn two_tables(states: [(u32, [u32; 2], [u32; 2]); 14]) -> [M5PerfState; 14] {
+    let mut out = [(0, [0; M5_PERF_TABLES], [0; M5_PERF_TABLES]); 14];
+    let mut state = 0;
+    while state < 14 {
+        let (frequency, core, sram) = states[state];
+        out[state].0 = frequency;
+        out[state].1[0] = core[0];
+        out[state].1[1] = core[1];
+        out[state].2[0] = sram[0];
+        out[state].2[1] = sram[1];
+        state += 1;
+    }
+    out
+}
+
 /// Four-table states, the other tables 0 (stock initdata.rs:3686 `four_tables`).
 const fn four_tables(states: [(u32, [u32; 4], [u32; 4]); 14]) -> [M5PerfState; 14] {
     let mut out = [(0, [0; M5_PERF_TABLES], [0; M5_PERF_TABLES]); 14];
@@ -369,6 +385,36 @@ const OPERAND_FOUR_BY_TEN: M5Operand = M5Operand {
     size: 0x80000,
 };
 
+/// J714 ADT sgx perf-states / perf-states-sram: two tables (stock
+/// `g17/fw/m5/initdata.rs` `J714_GPU_PERF_STATES`).
+#[rustfmt::skip]
+static J714_GPU_PERF_STATES: [M5PerfState; 14] = two_tables([
+    (0, [125, 125], [775, 775]),
+    (338, [605, 605], [775, 775]),
+    (486, [620, 635], [775, 775]),
+    (636, [655, 655], [775, 775]),
+    (796, [705, 705], [775, 775]),
+    (888, [715, 715], [775, 775]),
+    (988, [745, 745], [775, 775]),
+    (1084, [770, 770], [775, 775]),
+    (1182, [800, 800], [800, 800]),
+    (1278, [840, 840], [840, 840]),
+    (1374, [880, 880], [880, 880]),
+    (1470, [925, 925], [925, 925]),
+    (1578, [1000, 1000], [1000, 1000]),
+    (1620, [1025, 1040], [1025, 1040]),
+]);
+
+/// J714 ADT afr-perf-states, identical to its cs-perf-states, with SRAM at max(775, core) mV
+/// (stock `g17/fw/m5/initdata.rs` `J714_AUX_PERF_STATES`).
+#[rustfmt::skip]
+static J714_AUX_PERF_STATES: [M5AuxPerfState; 14] = one_lane([
+    (24, 125, 775), (338, 590, 775), (486, 620, 775), (636, 645, 775),
+    (796, 685, 775), (888, 700, 775), (988, 745, 775), (1084, 770, 775),
+    (1182, 795, 795), (1278, 835, 835), (1374, 860, 860),
+    (1470, 900, 900), (1578, 960, 960), (1620, 990, 990),
+]);
+
 /// M5 Pro: two clusters of ten cores (stock `g17/fw/m5/initdata.rs:2968` `J714`, `hw/t6050.rs:11`
 /// `CONFIG`). The values the driver has always given the M5 Pro.
 pub(crate) static M5_J714: M5Board = M5Board {
@@ -379,8 +425,8 @@ pub(crate) static M5_J714: M5Board = M5Board {
     gpu_cores: 20,
     core_revision: (0x18, 4),
     perf_tables: 2,
-    perf_states: None,
-    aux_perf_states: None,
+    perf_states: Some(&J714_GPU_PERF_STATES),
+    aux_perf_states: Some(&J714_AUX_PERF_STATES),
     min_parameter_buffer: 0x0020_0000,
     render_pool: (0x40_0000, 1 << 32),
     idle_standby_us: 3500,
@@ -1785,50 +1831,65 @@ impl OppTable {
             aux: board.aux_perf_states.copied(),
             loader: Err(why),
         };
-        let main = match LoaderOppsBuf::read(dev, c"operating-points-v2") {
-            Ok(main) => main,
-            Err(e) if e == ENODEV => {
-                self.m5_rows = Some(board_rows(LoaderOppError::NotFilled));
-                return;
-            }
-            Err(_) => {
-                self.m5_rows = Some(board_rows(LoaderOppError::Shape));
-                return;
-            }
-        };
-        /* The AFR domain's table, which the CS domain's must equal (the HW data has one table
-         * for both), and their SRAM floor. */
-        let aux = (|| -> Result<Option<(LoaderOppsBuf, u32)>, LoaderOppError> {
-            let afr = match LoaderOppsBuf::read(dev, c"apple,afr-opp") {
-                Ok(afr) => afr,
-                Err(e) if e == ENODEV => return Ok(None),
-                Err(_) => return Err(LoaderOppError::Shape),
-            };
-            match LoaderOppsBuf::read(dev, c"apple,cs-opp") {
-                Ok(cs) => {
-                    let (c, a) = (cs.opps(), afr.opps());
-                    if c.hz != a.hz || c.cells != a.cells || c.core_uv != a.core_uv {
+        let rows = match LoaderOppsBuf::read(dev, c"operating-points-v2") {
+            Ok(main) => {
+                /* The AFR domain's table, which the CS domain's must equal (the HW data has one
+                 * table for both), and their SRAM floor. */
+                let aux = (|| -> Result<Option<(LoaderOppsBuf, u32)>, LoaderOppError> {
+                    let afr = match LoaderOppsBuf::read(dev, c"apple,afr-opp") {
+                        Ok(afr) => afr,
+                        Err(e) if e == ENODEV => return Ok(None),
+                        Err(_) => return Err(LoaderOppError::Shape),
+                    };
+                    match LoaderOppsBuf::read(dev, c"apple,cs-opp") {
+                        Ok(cs) => {
+                            let (c, a) = (cs.opps(), afr.opps());
+                            if c.hz != a.hz || c.cells != a.cells || c.core_uv != a.core_uv {
+                                return Err(LoaderOppError::Shape);
+                            }
+                        }
+                        Err(e) if e == ENODEV => {}
+                        Err(_) => return Err(LoaderOppError::Shape),
+                    }
+                    let mut floor = [0u32; 1];
+                    if shim::of_read_u32_array(dev, c"apple,csafr-min-sram-microvolt", &mut floor)
+                        != 0
+                    {
                         return Err(LoaderOppError::Shape);
                     }
+                    Ok(Some((afr, floor[0])))
+                })();
+                match aux {
+                    Ok(aux) => M5PerfRows::with_loader_voltages(
+                        board,
+                        table,
+                        main.opps(),
+                        aux.as_ref().map(|(afr, floor)| (afr.opps(), *floor)),
+                    ),
+                    Err(why) => board_rows(why),
                 }
-                Err(e) if e == ENODEV => {}
-                Err(_) => return Err(LoaderOppError::Shape),
             }
-            let mut floor = [0u32; 1];
-            if shim::of_read_u32_array(dev, c"apple,csafr-min-sram-microvolt", &mut floor) != 0 {
-                return Err(LoaderOppError::Shape);
-            }
-            Ok(Some((afr, floor[0])))
-        })();
-        let rows = match aux {
-            Ok(aux) => M5PerfRows::with_loader_voltages(
-                board,
-                table,
-                main.opps(),
-                aux.as_ref().map(|(afr, floor)| (afr.opps(), *floor)),
-            ),
-            Err(why) => board_rows(why),
+            Err(e) if e == ENODEV => board_rows(LoaderOppError::NotFilled),
+            Err(_) => board_rows(LoaderOppError::Shape),
         };
+        self.count = rows.states.len();
+        self.lanes = board.perf_tables;
+        for (i, &(mhz, core, sram)) in rows.states.iter().enumerate() {
+            self.freq_mhz[i] = mhz;
+            self.volt_mv[i] = core[0];
+            self.sram_mv[i] = sram[0];
+            self.volt1_mv[i] = if board.perf_tables >= 2 { core[1] } else { core[0] };
+            self.sram1_mv[i] = if board.perf_tables >= 2 { sram[1] } else { sram[0] };
+        }
+        if let Some(aux_rows) = rows.aux {
+            self.aux_count = aux_rows.len();
+            self.aux_lanes = aux_lanes(&aux_rows);
+            for (i, &(mhz, core, _)) in aux_rows.iter().enumerate() {
+                self.aux_freq_mhz[i] = mhz;
+                self.aux_volt0_mv[i] = core[0];
+                self.aux_volt1_mv[i] = core[1];
+            }
+        }
         self.m5_rows = Some(rows);
     }
 

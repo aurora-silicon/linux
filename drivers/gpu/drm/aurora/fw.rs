@@ -4682,7 +4682,7 @@ impl Firmware {
                 core::ptr::write_volatile(p, v | 1);
             }
         }
-        if !self.spec.is_m5_family() && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64 {
+        if self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64 {
             // SAFETY: bounds checked above.
             unsafe {
                 let p = self.sgx_base.add(regs::SGX_G17_GATING_CTRL).cast::<u32>();
