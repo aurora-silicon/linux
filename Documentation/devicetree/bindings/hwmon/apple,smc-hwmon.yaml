@@ -119,13 +119,14 @@ properties:
   apple,fan-guard-keys:
     $ref: /schemas/types.yaml#/definitions/string-array
     minItems: 1
-    maxItems: 16
+    maxItems: 32
     items:
       pattern: "^[A-Za-z0-9]{4}$"
     description:
       SMC FourCC keys of temperature channels (discovered with
-      apple,discover-temperatures, or described by temperature-* children)
-      that the driver watches while a fan is in manual mode from userspace.
+      apple,discover-temperatures, described by temperature-* children, or
+      listed in apple,soc-die-keys) that the driver watches while a fan is in
+      manual mode from userspace.
       When the hottest of them reaches apple,fan-guard-millicelsius (or
       cannot be read), every fan the driver may set runs at its maximum, and
       no manual target is accepted, until the hottest is

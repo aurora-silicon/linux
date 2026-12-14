@@ -468,7 +468,17 @@ struct cpufreq_policy { int constraints; };
 static struct cpufreq_policy policy;
 static int qos_min = -1, qos_adds;
 static bool freq_qos_request_active(struct freq_qos_request *r) { return r->active; }
+struct mutex { bool held; };
+static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
+static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
+#define scoped_guard(kind, lock) for (int _once = (mutex_lock(lock), 1); _once; _once = (mutex_unlock(lock), 0))
+static bool cpumask_test_cpu(unsigned int cpu, const unsigned long *mask) {
+ return cpu < 64 && ((*mask >> cpu) & 1UL);
+}
 static struct cpufreq_policy *cpufreq_cpu_get(int cpu) { (void)cpu; return &policy; }
+static struct cpufreq_policy *apple_clpc_cluster_policy_get(const struct apple_clpc_cluster *cl) {
+ (void)cl; return &policy;
+}
 static void cpufreq_cpu_put(struct cpufreq_policy *p) { (void)p; }
 static int freq_qos_add_request(int *c, struct freq_qos_request *r, int type, int v) {
  (void)c; assert(type==FREQ_QOS_MIN && !r->active); r->active=true; r->value=v; qos_min=v; qos_adds++; return 1;
@@ -495,6 +505,8 @@ struct apple_clpc {
  unsigned int ane_states[APPLE_CLPC_RAILS];
  u32 ane_cluster_khz;
  int ane_cpu;
+ struct mutex qos_lock;
+ bool policy_nb_added;
  struct freq_qos_request ane_qos;
  unsigned int ane_qos_khz;
  unsigned long ane_until;
@@ -845,7 +857,7 @@ static void check_t8152_ane(void) {
 // added on first use, for the vote hold after the last request, then drops it.
 static void check_t6040_ane(void) {
  struct apple_clpc_ane ane={0};
- struct apple_clpc c={.hw=&apple_clpc_hw_t6040,.has_pmc=true,.agent=1,.mask=3,.ane=&ane};
+ struct apple_clpc c={.hw=&apple_clpc_hw_t6040,.has_pmc=true,.policy_nb_added=true,.agent=1,.mask=3,.ane=&ane};
  c.ane_states[APPLE_CLPC_DCS]=c.hw->ane[APPLE_CLPC_DCS];
  c.ane_states[APPLE_CLPC_SOC]=c.hw->ane[APPLE_CLPC_SOC];
  c.ane_cpu=9; c.ane_cluster_khz=c.hw->ane_cluster_khz;
