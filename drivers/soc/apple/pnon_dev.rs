@@ -61,12 +61,16 @@ const RECORD_MAX: usize = 0x1000;
 pub(crate) const OWNER_MARKER: [u8; SCRD_ACM_HANDLE_LEN] = *b"aurora-owner-ctx";
 
 const OP_CREATE_PAIRED: u32 = 0x52;
+const OP_CREATE_MAIN: u32 = 0x4e;
 const OP_RESIGN: u32 = 0x13;
 const OP_CHECK: u32 = 0x50;
 
 /// The operations that carry the owner context.
 const fn needs_owner(op: u32) -> bool {
-    matches!(op, OP_CREATE_PAIRED | OP_RESIGN | OP_CHECK)
+    matches!(
+        op,
+        OP_CREATE_PAIRED | OP_CREATE_MAIN | OP_RESIGN | OP_CHECK
+    )
 }
 
 /// In a re-sign, the context's 16-bit length and the context follow the
@@ -79,7 +83,7 @@ const RESIGN_CONTEXT_AT: usize = HEADER_LEN + 8 + 0x4000;
 fn context_at(op: u32, req: &[u8]) -> Option<usize> {
     let n = SCRD_ACM_HANDLE_LEN;
     match op {
-        OP_CREATE_PAIRED | OP_CHECK if req.len() >= HEADER_LEN + 4 + 2 + n => {
+        OP_CREATE_PAIRED | OP_CREATE_MAIN | OP_CHECK if req.len() >= HEADER_LEN + 4 + 2 + n => {
             let at = req.len() - n;
             (req[at - 2..at] == [0x85, n as u8]).then_some(at)
         }
@@ -211,7 +215,9 @@ impl SepData {
                         self.pnon_signed.store(false, Relaxed);
                         self.pnon_txn.store(true, Relaxed);
                     }
-                    OP_CREATE_PAIRED | OP_RESIGN if result == 0 && self.pnon_txn.load(Relaxed) => {
+                    OP_CREATE_PAIRED | OP_CREATE_MAIN | OP_RESIGN
+                        if result == 0 && self.pnon_txn.load(Relaxed) =>
+                    {
                         self.pnon_signed.store(true, Relaxed)
                     }
                     OP_RESET_LOCAL => self.pnon_txn.store(false, Relaxed),
@@ -540,9 +546,9 @@ mod tests {
         for op in USER_OPS {
             assert_eq!(user_op(&request(op, HEADER_LEN)), Some(op));
         }
-        // Main-policy create, the remote nonce, the other commits and the
-        // policy updates never pass.
-        for op in [0x4e, 0x0c, 0x43, 0x06, 0x09, 0x4f, 0x53, 0x01, 0xffff_ffff] {
+        // The remote nonce, the other commits and the policy updates never
+        // pass.
+        for op in [0x0c, 0x43, 0x06, 0x09, 0x4f, 0x53, 0x01, 0xffff_ffff] {
             assert_eq!(user_op(&request(op, HEADER_LEN)), None);
         }
         // Nor a short request or the wrong signature.
@@ -569,17 +575,19 @@ mod tests {
 
     #[test]
     fn the_marker_is_taken_only_where_the_context_goes() {
-        // A create ends with tag 5 and the 16-byte context.
-        let mut r = request(OP_CREATE_PAIRED, 0x100);
-        let at = r.len() - 16;
-        r[at - 2] = 0x85;
-        r[at - 1] = 16;
-        assert_eq!(marker_place(OP_CREATE_PAIRED, &r), Err(EINVAL));
-        r[at..].copy_from_slice(&OWNER_MARKER);
-        assert_eq!(marker_place(OP_CREATE_PAIRED, &r), Ok(at));
-        // Anywhere else too (where the enclave might echo it): refused.
-        r[0x40..0x50].copy_from_slice(&OWNER_MARKER);
-        assert_eq!(marker_place(OP_CREATE_PAIRED, &r), Err(EINVAL));
+        // A create (paired recovery or main) ends with tag 5 and the 16-byte context.
+        for op in [OP_CREATE_PAIRED, OP_CREATE_MAIN] {
+            let mut r = request(op, 0x100);
+            let at = r.len() - 16;
+            r[at - 2] = 0x85;
+            r[at - 1] = 16;
+            assert_eq!(marker_place(op, &r), Err(EINVAL));
+            r[at..].copy_from_slice(&OWNER_MARKER);
+            assert_eq!(marker_place(op, &r), Ok(at));
+            // Anywhere else too (where the enclave might echo it): refused.
+            r[0x40..0x50].copy_from_slice(&OWNER_MARKER);
+            assert_eq!(marker_place(op, &r), Err(EINVAL));
+        }
         // Not as the last field: refused.
         let mut r = request(OP_CHECK, 0x100);
         r[0x40..0x50].copy_from_slice(&OWNER_MARKER);
@@ -628,6 +636,10 @@ mod tests {
         assert_eq!(gate(OP_RESET_LOCAL, &reset, none), Err(ENOKEY));
         assert_eq!(gate(OP_COMMIT_LOCAL, &commit, none), Err(ENOKEY));
         assert_eq!(gate(OP_CREATE_PAIRED, &create, none), Err(ENOKEY));
+        assert_eq!(
+            gate(OP_CREATE_MAIN, &request(OP_CREATE_MAIN, 0x100), none),
+            Err(ENOKEY)
+        );
         // With it: one transaction at a time.
         assert_eq!(gate(OP_BEGIN_LOCAL, &txn, owner), Ok(()));
         assert_eq!(gate(OP_BEGIN_LOCAL, &txn, open), Err(EBUSY));
@@ -650,6 +662,7 @@ mod tests {
             OP_RESET_LOCAL,
             OP_COMMIT_LOCAL,
             0x52,
+            0x4e,
             0x13,
             0x50,
         ] {

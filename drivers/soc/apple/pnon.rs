@@ -183,14 +183,13 @@ pub(crate) enum Outcome {
     Reply { result: u32 },
 }
 
-/// The operations root may send through `/dev/sep-pnon`, each answered with
-/// result 0 by an enclave when Linux sent it: the nonce reads, the pairing
-/// check, a local-policy nonce transaction (begin, reset; the commit is
+/// The operations root may send through `/dev/sep-pnon`: the nonce reads, the
+/// pairing check, a local-policy nonce transaction (begin, reset; the commit is
 /// checked on its own, see [`commit_frame_ok`]), creating the paired recovery
-/// policy of a new volume group, re-signing an existing policy under the
-/// proposed nonce, the policy check before a commit, and a named digest of a
-/// policy.
-pub(crate) const USER_OPS: [u32; 15] = [
+/// and main LocalPolicies of a new volume group, re-signing an existing policy
+/// under the proposed nonce, the policy check before a commit, and a named
+/// digest of a policy.
+pub(crate) const USER_OPS: [u32; 16] = [
     0x0b,
     0x0d,
     0x0e,
@@ -202,6 +201,7 @@ pub(crate) const USER_OPS: [u32; 15] = [
     OP_BEGIN_LOCAL,
     OP_RESET_LOCAL,
     0x52, // create the paired recovery policy of a volume group
+    0x4e, // create the main LocalPolicy of a volume group
     0x13, // re-sign one policy under the proposed local nonce
     0x50, // check a policy against its manifest
     0x3d, // a named digest of a policy
@@ -220,7 +220,7 @@ pub(crate) const TXN_REQUEST_LEN: usize = 0x124;
 pub(crate) const fn rewrites_policy_record(op: u32) -> bool {
     matches!(
         op,
-        OP_BEGIN_LOCAL | OP_COMMIT_LOCAL | OP_RESET_LOCAL | 0x52 | 0x13 | 0x50
+        OP_BEGIN_LOCAL | OP_COMMIT_LOCAL | OP_RESET_LOCAL | 0x52 | 0x4e | 0x13 | 0x50
     )
 }
 
