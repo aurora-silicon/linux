@@ -1466,6 +1466,10 @@ impl<B: Backend> Scheduler<B> {
         })
     }
 
+    pub(crate) fn uses_rt_scheduler(&self) -> bool {
+        self.rt.is_some()
+    }
+
     pub(crate) fn enqueue(
         &mut self,
         packet: Arc<Packet>,
@@ -1499,12 +1503,15 @@ impl<B: Backend> Scheduler<B> {
                 // handing this non-inline job to the RT scheduler.
                 doorbells.flush_now();
             }
+            // Why a command was queued instead of published inline (phase 2):
+            // 2 = waiting on dependencies, 3 = try_early() fell back,
+            // 4 = deferred by per-submit inline render budget.
             let queued_reason = if dependency_count != 0 {
                 2
             } else if early {
                 3
             } else {
-                0
+                4
             };
             super::trace::schedule(&packet, if inline { 1 } else { 2 }, queued_reason);
             let scheduled = if inline {
