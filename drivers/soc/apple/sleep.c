@@ -2184,14 +2184,27 @@ int apple_sleep_coproc_register_first(struct device *dev, int (*last_stop)(void 
 }
 EXPORT_SYMBOL_GPL(apple_sleep_coproc_register_first);
 
-u64 apple_sleep_resume_count(void)
+static struct aura_s2r_mailbox *apple_sleep_resume_mailbox(void)
 {
-	struct apple_sleep *s = apple_sleep;
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
 
 	if (!s || !s->mbox || s->mbox_lost)
-		return 0;
+		return NULL;
 
-	return READ_ONCE(s->mbox->resumes);
+	return s->mbox;
+}
+
+bool apple_sleep_resume_count_available(void)
+{
+	return !!apple_sleep_resume_mailbox();
+}
+EXPORT_SYMBOL_GPL(apple_sleep_resume_count_available);
+
+u64 apple_sleep_resume_count(void)
+{
+	struct aura_s2r_mailbox *mbox = apple_sleep_resume_mailbox();
+
+	return mbox ? READ_ONCE(mbox->resumes) : 0;
 }
 EXPORT_SYMBOL_GPL(apple_sleep_resume_count);
 

@@ -34,7 +34,7 @@ config DRM_AURORA_KUNIT_TEST
 	depends on DRM_AURORA && KUNIT=y && APPLE_SOC_SLEEP
 	default KUNIT_ALL_TESTS
 	help
-	  Test the GPU sleep commit callback's error handling without hardware.
+	  Check GPU domain and mailbox counts without accessing hardware.
 	  Verify that failures in either firmware instance, the PMP request
 	  or the power-domain transition preserve the first negative errno.
 	  The tests run as part of the Aurora driver. If unsure, say N.

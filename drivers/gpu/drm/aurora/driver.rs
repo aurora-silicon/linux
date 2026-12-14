@@ -531,7 +531,7 @@ impl platform::Driver for AuroraPlatformDriver {
             };
 
             fw.set_wedge_target(drm_aref.clone());
-            if fw.stage_a_supported() {
+            if fw.stage_a_available() {
                 if let Err(e) = crate::shim::stage_a_sysfs_register(
                     raw_dev,
                     Arc::as_ptr(&fw).cast::<c_void>().cast_mut(),

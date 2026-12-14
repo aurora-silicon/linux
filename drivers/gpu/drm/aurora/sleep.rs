@@ -3,23 +3,38 @@
 //! Stage A controlled same-driver warm firmware restart across true deep sleep (S2R).
 //!
 //! Keeps `drm_aurora` pinned (`retain_module`, `suppress_bind_attrs`) and never drops live pins
-//! or forces unload. J773g (G16G) and J700 (G17P) require an explicit
+//! or forces unload. Eligible HAL200 devices require an explicit
 //! privileged one-shot arm, strict zero-client / zero-quarantine quiescence, and affirmative
 //! physical-wake evidence (`pm_resume_via_firmware()` plus boot-object resume counter advance).
 
 use kernel::prelude::*;
 
-use crate::chip::ChipSpec;
+use crate::chip::{ChipSpec, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE};
+use crate::regs;
 
+/// HAL300 needs a different power sequence and firmware recovery layout.
 pub(crate) fn supported(spec: &ChipSpec) -> bool {
+    if spec.hal_gen != 200 {
+        return false;
+    }
     if spec.is_classic() {
-        spec.chip_id == 0x8132
+        spec.is_classic_g16()
+            && spec.has_flag(CHIP_F_AXI2AF)
+            && !spec.has_flag(CHIP_F_DUAL_ASC | CHIP_F_FABRIC_BRIDGE)
     } else {
-        spec.chip_id == 0x8140
-            && !spec.is_m5_family()
-            && spec.hal_gen == 200
-            && spec.has_flag(crate::chip::CHIP_F_DUAL_ASC)
-            && spec.has_flag(crate::chip::CHIP_F_FABRIC_BRIDGE)
+        spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
+            && spec.has_flag(CHIP_F_DUAL_ASC)
+            && spec.has_flag(CHIP_F_FABRIC_BRIDGE)
+    }
+}
+
+/// Missing mappings have size zero. Dual ASC CPU control lives in the mailbox providers.
+pub(crate) fn mmio_supported(spec: &ChipSpec, asc: u64, sgx: u64) -> bool {
+    if spec.is_classic() {
+        asc >= (regs::ASC_CPU_STATUS + 4) as u64 && FabricSnapshot::supported(spec, sgx)
+    } else {
+        let last = regs::SGX_G17_BRIDGE_CTRL_1.max(regs::SGX_G17_GATING_CTRL);
+        sgx >= (last + 4) as u64
     }
 }
 

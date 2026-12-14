@@ -200,6 +200,8 @@ void apple_sleep_coproc_unregister(struct device *dev);
  * sleep takes the deep path. False if no sleep driver can do that.
  */
 bool apple_sleep_request_deep_once(void);
+/* A valid boot mailbox can have a zero resume count before the first sleep. */
+bool apple_sleep_resume_count_available(void);
 u64 apple_sleep_resume_count(void);
 
 /*
@@ -490,6 +492,11 @@ static inline int apple_sleep_coproc_register_first(struct device *dev,
 }
 
 static inline bool apple_sleep_request_deep_once(void)
+{
+	return false;
+}
+
+static inline bool apple_sleep_resume_count_available(void)
 {
 	return false;
 }
