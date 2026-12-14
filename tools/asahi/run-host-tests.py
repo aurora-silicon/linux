@@ -340,6 +340,14 @@ ASAHI_TESTS = {
                                    'omit-rebind-tvb-init',
                                    'late-rebind-latch',
                                    'record-intra-ioctl-barrier'), []),
+    'legacy-pmgr-gpu-tracking-tests.py': [([], PASS)]
+        + mutations('--mutation', ('double-stop-tracking',
+                                   'busy-in-submit',
+                                   'drop-order-op-first',
+                                   'drop-order-active-before-put',
+                                   'no-rollback-on-eagain',
+                                   'start-tracking-before-init',
+                                   'duplicate-extern-in-g14'), []),
     # 11eccbedc3ed writes frames without a transport-wide lock.
     'mtp-tx-frame-tests.py': [(out(), PASS),
                               (out() + ['--old-transport', '11eccbedc3ed'], PASS)],

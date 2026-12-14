@@ -402,6 +402,9 @@ pub(crate) struct QueueJob {
     vm_bind: Arc<mmu::VmBind>,
     // Retain the VM when no sub-queue job exists; otherwise child jobs hold clones.
     _vm_job: Arc<mmu::VmJobGuard>,
+    // Declared before `op_guard` so drop releases the PMGR busy reference and
+    // active-job count before `pending_submissions` drops to zero.
+    pmgr_busy: Option<gpu::PmgrBusyGuard>,
     op_guard: Option<gpu::OpGuard>,
     sj_vtx: Option<SubQueueJob::ver>,
     sj_frag: Option<SubQueueJob::ver>,
@@ -544,6 +547,15 @@ impl sched::JobImpl for QueueJob::ver {
     fn prepare(job: &mut Self) -> Option<Fence> {
         mod_dev_dbg!(job.dev, "QueueJob {}: Checking runnability\n", job.id);
 
+        if let Some(guard) = job.dev.registration_guard() {
+            if let Some(fence) =
+                guard.registration_data_with(|reg_data| reg_data.gpu.sleep_gate_fence())
+            {
+                mod_dev_dbg!(job.dev, "QueueJob {}: Deferring while GPU sleeps\n", job.id);
+                return Some(fence);
+            }
+        }
+
         if let Some(sj) = job.sj_vtx.as_ref() {
             if let Some(fence) = sj.can_submit() {
                 mod_dev_dbg!(
@@ -683,6 +695,15 @@ impl sched::JobImpl for QueueJob::ver {
                 }
             };
 
+            // Confirm display and non-tiered fabric/DCS rails and record GPU
+            // activity in apple-pmgr-misc only once dependencies have resolved,
+            // before taking workqueue locks or exposing commands to firmware.
+            let pmgr_busy = if job.pmgr_busy.is_none() {
+                Some(gpu.acquire_pmgr_busy()?)
+            } else {
+                None
+            };
+
             if job.op_guard.is_none() {
                 job.op_guard = Some(gpu.start_op()?);
             }
@@ -743,6 +764,10 @@ impl sched::JobImpl for QueueJob::ver {
             core::mem::drop(vtx_job);
             mod_dev_dbg!(job.dev, "QueueJob {}: Drop fragment job\n", job.id);
             core::mem::drop(frag_job);
+
+            if let Some(busy) = pmgr_busy {
+                job.pmgr_busy = Some(busy);
+            }
 
             Ok(Some(Fence::from_fence(&job.fence)))
         });
@@ -1348,6 +1373,7 @@ impl Queue for Queue::ver {
                 dev: self.dev.clone(),
                 vm_bind: vm_bind.clone(),
                 _vm_job: vm_job.clone(),
+                pmgr_busy: None,
                 op_guard,
                 sj_vtx: self
                     .q_vtx
@@ -1594,6 +1620,7 @@ impl Queue for Queue::ver {
             unsafe { kernel::bindings::dma_fence_get_status(fence.raw()) }
         });
         if module_parameters::legacy_inline_submit.value() != 0
+            && !gpu.is_s2idle_paused()
             && can_submit_inline(dependencies_ready, previous_status)
             && job.can_submit_inline()
         {

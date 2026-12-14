@@ -48,6 +48,7 @@ mod microseq;
 mod mmu;
 mod object;
 mod pgtable;
+mod pmgr;
 mod queue;
 mod queue_share;
 mod regs;

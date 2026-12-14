@@ -24,6 +24,7 @@ use core::sync::atomic::{
 
 use kernel::{
     c_str,
+    dma_fence::{self, RawDmaFence},
     drm::gem::shmem,
     error::code::*,
     io::{
@@ -35,7 +36,10 @@ use kernel::{
         IoSysMap,
         Region, //
     },
-    macros::versions,
+    macros::{
+        versions,
+        vtable, //
+    },
     new_mutex,
     new_spinlock,
     new_work,
@@ -47,6 +51,7 @@ use kernel::{
             Guard, //
         },
         Arc,
+        LockClassKey,
         Mutex,
         SpinLock,
         UniqueArc, //
@@ -457,6 +462,39 @@ impl Drop for OpGuard {
     }
 }
 
+/// A guard representing one actively executing legacy GPU job in `apple-pmgr-misc`.
+///
+/// Acquired in `QueueJob::run()` once dependencies are resolved and before firmware submission.
+/// Releases the `apple-pmgr-misc` busy reference before decrementing the manager's active-job
+/// count, so sleep draining observing zero guarantees `gpu_busy == 0` in `apple-pmgr-misc`.
+pub(crate) struct PmgrBusyGuard {
+    busy: Option<crate::pmgr::GpuBusy>,
+    mgr: Arc<dyn GpuManagerPriv>,
+}
+
+impl Drop for PmgrBusyGuard {
+    fn drop(&mut self) {
+        core::mem::drop(self.busy.take());
+        self.mgr.end_pmgr_busy();
+    }
+}
+
+/// Fence held unsignalled while the legacy GPU pauses new jobs across `s2idle`.
+struct SleepGateFence;
+
+#[vtable]
+impl dma_fence::FenceOps for SleepGateFence {
+    fn get_driver_name<'a>(self: &'a dma_fence::FenceObject<Self>) -> &'a CStr {
+        c_str!("aurora")
+    }
+    fn get_timeline_name<'a>(self: &'a dma_fence::FenceObject<Self>) -> &'a CStr {
+        c_str!("sleep_gate")
+    }
+}
+
+static SLEEP_GATE_NAME: &CStr = c_str!("aurora_sleep_gate");
+static SLEEP_GATE_CLASS_KEY: Pin<&LockClassKey> = kernel::static_lock_class!();
+
 /// Set of global sequence IDs used in the driver.
 #[derive(Default)]
 pub(crate) struct SequenceIDs {
@@ -508,6 +546,15 @@ pub(crate) struct GpuManager {
     /// The sleep passed this device's suspend_noirq: nothing may reach the firmware until
     /// `sleep_complete()`.
     sleep_sealed: AtomicBool,
+    /// Number of legacy jobs currently holding a PMGR busy reference (running on the GPU, not
+    /// waiting on `in_sync` fences).
+    pmgr_active_jobs: AtomicU32,
+    /// Set between `sleep_pause_s2idle()` and `sleep_unpause_s2idle()`.
+    s2idle_paused: AtomicBool,
+    /// Unsignalled fence returned from `QueueJob::prepare()` while `s2idle_paused` is set.
+    #[pin]
+    s2idle_gate: SpinLock<Option<dma_fence::UserFence<SleepGateFence>>>,
+    s2idle_fence_ctx: dma_fence::FenceContexts,
     #[pin]
     rx_channels: Mutex<RxChannels::ver>,
     rx_work_state: AtomicU32,
@@ -749,6 +796,17 @@ pub(crate) trait Gpu: Send + Sync {
     fn timestamp_window_size(&self) -> u64 {
         0
     }
+    /// Fence held unsignalled while the GPU pauses new jobs across `s2idle`, so queued scheduler
+    /// jobs defer in `prepare()` instead of racing `apple_pmgr_misc_prepare()`.
+    fn sleep_gate_fence(&self) -> Option<dma_fence::Fence> {
+        None
+    }
+    /// Pause new legacy GPU jobs and drain active PMGR busy jobs before `s2idle`.
+    fn sleep_pause_s2idle(&self) -> Result {
+        Ok(())
+    }
+    /// Resume legacy GPU jobs deferred across `s2idle`.
+    fn sleep_unpause_s2idle(&self) {}
     /// Prepare the GPU firmware for a firmware-driven system sleep (S2R). `asc_ctl` is the
     /// mapped ASC_CPU_CONTROL register.
     fn sleep_prepare(&self, _asc_ctl: *mut u8) -> Result {
@@ -850,6 +908,8 @@ pub(crate) trait HibRestoreContain {
 trait GpuManagerPriv {
     /// Decrement the pending submission counter.
     fn end_op(&self);
+    /// Decrement the active PMGR busy-job counter after releasing the PMGR busy reference.
+    fn end_pmgr_busy(&self);
 }
 
 pub(crate) struct RtkitObject {
@@ -1381,6 +1441,9 @@ impl GpuManager::ver {
             GFP_KERNEL,
         )?;
 
+        let s2idle_fence_ctx =
+            dma_fence::FenceContexts::new(1, SLEEP_GATE_NAME, SLEEP_GATE_CLASS_KEY)?;
+
         let x = UniqueArc::pin_init(
             try_pin_init!(GpuManager::ver {
                 dev: dev.into(),
@@ -1394,6 +1457,10 @@ impl GpuManager::ver {
                 rtkit <- new_mutex!(None, "rtkit"),
                 sleep_stop <- new_mutex!(None, "sleep_stop"),
                 sleep_sealed: AtomicBool::new(false),
+                pmgr_active_jobs: AtomicU32::new(0),
+                s2idle_paused: AtomicBool::new(false),
+                s2idle_gate <- new_spinlock!(None, "s2idle_gate"),
+                s2idle_fence_ctx,
                 crashed: AtomicBool::new(false),
                 sleep_parked: AtomicBool::new(false),
                 sleep_commit: AtomicPtr::new(core::ptr::null_mut()),
@@ -1815,6 +1882,30 @@ impl GpuManager::ver {
         Ok(())
     }
 
+    pub(crate) fn is_s2idle_paused(&self) -> bool {
+        self.s2idle_paused.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn acquire_pmgr_busy(self: &Arc<GpuManager::ver>) -> Result<PmgrBusyGuard> {
+        if self.is_crashed() {
+            return Err(ENODEV);
+        }
+
+        // Count the job before confirming PMGR rails so concurrent sleep drain
+        // never observes zero while `apple_pmgr_gpu_busy_get()` is in flight.
+        self.pmgr_active_jobs.fetch_add(1, Ordering::AcqRel);
+        match crate::pmgr::GpuBusy::acquire() {
+            Ok(busy) => Ok(PmgrBusyGuard {
+                busy: Some(busy),
+                mgr: self.clone(),
+            }),
+            Err(err) => {
+                self.pmgr_active_jobs.fetch_sub(1, Ordering::Release);
+                Err(err)
+            }
+        }
+    }
+
     pub(crate) fn start_op(self: &Arc<GpuManager::ver>) -> Result<OpGuard> {
         if self.is_crashed() {
             return Err(ENODEV);
@@ -2035,21 +2126,21 @@ impl Gpu for GpuManager::ver {
         // User space is frozen, so nothing new is submitted: what the firmware still has in
         // flight gets SLEEP_SUSPEND_DRAIN_MS to finish, then the sleep is refused.
         let mut pending = 0u32;
+        let mut active = 0u32;
         for _ in 0..SLEEP_SUSPEND_DRAIN_MS / SLEEP_DRAIN_POLL_MS {
-            pending = self
-                .initdata
-                .globals
-                .with(|raw, _inner| raw.pending_submissions.load(Ordering::Acquire));
-            if pending == 0 {
+            pending = self.pending_ops();
+            active = self.pmgr_active_jobs.load(Ordering::Acquire);
+            if pending == 0 && active == 0 {
                 break;
             }
             kernel::time::delay::fsleep(Delta::from_millis(SLEEP_DRAIN_POLL_MS));
         }
-        if pending != 0 {
+        if pending != 0 || active != 0 {
             dev_warn!(
                 self.dev.as_ref(),
-                "{} submission(s) still pending: refusing the sleep\n",
-                pending
+                "{} submission(s) ({} active) still pending: refusing the sleep\n",
+                pending,
+                active
             );
             return Err(EBUSY);
         }
@@ -2248,6 +2339,62 @@ impl Gpu for GpuManager::ver {
         )
     }
 
+    fn sleep_gate_fence(&self) -> Option<dma_fence::Fence> {
+        if !self.s2idle_paused.load(Ordering::Acquire) {
+            return None;
+        }
+        self.s2idle_gate
+            .lock()
+            .as_ref()
+            .map(|fence| dma_fence::Fence::from_fence(fence))
+    }
+
+    fn sleep_pause_s2idle(&self) -> Result {
+        if self.is_crashed() {
+            return Ok(());
+        }
+        let fence: dma_fence::UserFence<SleepGateFence> =
+            self.s2idle_fence_ctx.new_fence(0, SleepGateFence)?.into();
+        let prev = {
+            let mut gate = self.s2idle_gate.lock();
+            self.s2idle_paused.store(true, Ordering::Release);
+            gate.replace(fence)
+        };
+        if let Some(prev) = prev {
+            prev.signal();
+        }
+        // User space is frozen; wait for jobs already executing on the GPU to
+        // release their PMGR busy references before apple_pmgr_misc_prepare().
+        for _ in 0..SLEEP_DRAIN_MS / 5 {
+            if self.pmgr_active_jobs.load(Ordering::Acquire) == 0 {
+                return Ok(());
+            }
+            fsleep(Delta::from_millis(5));
+        }
+        let left = self.pmgr_active_jobs.load(Ordering::Acquire);
+        if left != 0 {
+            self.sleep_unpause_s2idle();
+            dev_warn!(
+                self.dev.as_ref(),
+                "s2idle: sleep refused, {} GPU job(s) still active\n",
+                left
+            );
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    fn sleep_unpause_s2idle(&self) {
+        let fence = {
+            let mut gate = self.s2idle_gate.lock();
+            self.s2idle_paused.store(false, Ordering::Release);
+            gate.take()
+        };
+        if let Some(fence) = fence {
+            fence.signal();
+        }
+    }
+
     fn sleep_prepare(&self, asc_ctl: *mut u8) -> Result {
         if self.is_crashed() {
             dev_warn!(
@@ -2269,17 +2416,19 @@ impl Gpu for GpuManager::ver {
             }
             // User space is frozen by now: let the work already submitted retire.
             for _ in 0..SLEEP_DRAIN_MS / 5 {
-                if self.pending_ops() == 0 {
+                if self.pending_ops() == 0 && self.pmgr_active_jobs.load(Ordering::Acquire) == 0 {
                     break;
                 }
                 fsleep(Delta::from_millis(5));
             }
             let left = self.pending_ops();
-            if left != 0 {
+            let active = self.pmgr_active_jobs.load(Ordering::Acquire);
+            if left != 0 || active != 0 {
                 dev_warn!(
                     self.dev.as_ref(),
-                    "s2r: sleep refused, {} GPU submissions still running\n",
-                    left
+                    "s2r: sleep refused, {} GPU submissions ({} active) still running\n",
+                    left,
+                    active
                 );
                 return Err(EBUSY);
             }
@@ -2323,11 +2472,13 @@ impl Gpu for GpuManager::ver {
         }
         let _guard = self.rtkit.lock();
         let left = self.pending_ops();
-        if left != 0 {
+        let active = self.pmgr_active_jobs.load(Ordering::Acquire);
+        if left != 0 || active != 0 {
             dev_warn!(
                 self.dev.as_ref(),
-                "s2r: sleep refused, {} GPU submissions started after the prepare\n",
-                left
+                "s2r: sleep refused, {} GPU submissions ({} active) started after the prepare\n",
+                left,
+                active
             );
             return Err(EBUSY);
         }
@@ -2817,6 +2968,10 @@ impl GpuManagerPriv for GpuManager::ver {
         mod_dev_dbg!(self.dev, "OP end (pending: {})\n", val - 1);
         // SAFETY: Pairs with the begin call in start_op(); callable from any context.
         unsafe { kernel::bindings::apple_pmp_agx_activity_end() };
+    }
+
+    fn end_pmgr_busy(&self) {
+        self.pmgr_active_jobs.fetch_sub(1, Ordering::Release);
     }
 }
 
