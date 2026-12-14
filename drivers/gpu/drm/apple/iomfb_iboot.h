@@ -51,6 +51,7 @@ struct dcp_iboot {
 	/* The DRM device is registered and the session up. */
 	bool ready;
 	bool kms_work_ready;
+	bool dormant;
 	bool s2r_stopped;
 	bool s2r_was_ready;
 	void __iomem *coproc;
