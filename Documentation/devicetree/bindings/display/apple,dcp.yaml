@@ -41,6 +41,13 @@ properties:
               - apple,t6050-dcpext
               - apple,t8142-dcpext
           - const: apple,dcpext
+      - description:
+          T6034 (M3 Max) external display coprocessor, compatible with the
+          T6030 external handoff and 14.7 native external display path.
+        items:
+          - const: apple,t6034-dcpext
+          - const: apple,t6030-dcpext
+          - const: apple,dcpext
       - items:
           - const: apple,t8140-dcpext
           - const: apple,dcp
