@@ -2465,7 +2465,7 @@ mod render_early_budget_tests {
                     Some(Engine::Render),
                     has_later,
                 );
-                assert!(!defer, "head renders within cap=2 must ring immediately");
+                assert!(!defer);
                 budget.note_result(Some(Engine::Render), true);
                 started[Engine::Render.index()] = has_later;
                 early += 1;
