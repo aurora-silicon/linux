@@ -11656,6 +11656,35 @@ impl Firmware {
         if self.crashed.load(Ordering::Acquire) != 0 || !self.is_healthy() {
             return Err(EIO);
         }
+        if self.spec.has_flag(CHIP_F_IDLE_POWER_OFF) {
+            let (ctrl_state, devctl_ring) = {
+                let store = self.init_store.lock();
+                store.as_ref().map_or(
+                    (core::ptr::null_mut(), core::ptr::null_mut()),
+                    |o| (o.data.pri_ctrl_state, o.data.pri_devctl_ring),
+                )
+            };
+            if !ctrl_state.is_null() && !devctl_ring.is_null() {
+                if let Err(e) = self.submit_classic_devctl_rec(
+                    rtk,
+                    ctrl_state,
+                    devctl_ring,
+                    abi::DEVCTL_IDLE_POWER_OFF,
+                    1,
+                ) {
+                    if !self.raw_dev.is_null() {
+                        // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                        let dev: &kernel::device::Device =
+                            unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                        dev_warn!(
+                            dev,
+                            "Stage A: post-sleep idle_power_off re-arm failed: {:?}\n",
+                            e
+                        );
+                    }
+                }
+            }
+        }
         self.classic_power_service(false);
         Ok(())
     }

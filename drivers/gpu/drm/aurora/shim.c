@@ -3637,6 +3637,7 @@ void *aurora_shim_memcg_active(void)
 #define AURORA_PS_TARGET	GENMASK(3, 0)
 #define AURORA_PS_ACTIVE	0xf
 #define AURORA_PS_POLL_US	100
+#define AURORA_PS_BUSY_SETTLE_US 1000
 #define AURORA_PS_TIMEOUT_US	50000
 #define AURORA_ASC_CPU_CONTROL	0x44
 #define AURORA_ASC_CPU_STATUS	0x4
@@ -3839,6 +3840,20 @@ int aurora_shim_sleep_power_lower(struct device *dev)
 	ret = regmap_write(regmap, offset, val | AURORA_PS_FLAGS);
 	if (ret)
 		return ret;
+	if (of_device_is_compatible(dev->of_node, "apple,agx-t8132")) {
+		ret = regmap_read_poll_timeout(regmap, offset, cur,
+					       !FIELD_GET(AURORA_PS_ACTUAL, cur) &&
+					       !FIELD_GET(AURORA_PS_TARGET, cur) &&
+					       !(cur & AURORA_PS_AUTO_ENABLE),
+					       AURORA_PS_POLL_US, AURORA_PS_TIMEOUT_US);
+		if (!ret && (cur & AURORA_PS_BUSY)) {
+			/* T8132 GFX reaches off (ACTUAL=0) with BUSY latched. */
+			regmap_read_poll_timeout(regmap, offset, cur,
+						 !(cur & AURORA_PS_BUSY),
+						 AURORA_PS_POLL_US, AURORA_PS_BUSY_SETTLE_US);
+		}
+		return ret;
+	}
 	return regmap_read_poll_timeout(regmap, offset, cur,
 					!FIELD_GET(AURORA_PS_ACTUAL, cur) &&
 					!(cur & AURORA_PS_BUSY),
@@ -3931,6 +3946,7 @@ struct aurora_sleep_commit {
 	u32 lowered;
 	int request_ret;
 	int lower_ret;
+	bool lower_busy_latched;
 };
 
 static void aurora_sleep_commit_free(struct aurora_sleep_commit *c)
@@ -3960,6 +3976,8 @@ static void __iomem *aurora_sleep_map_res(struct device_node *np, const char *na
 		return NULL;
 	if (offset + len > resource_size(&res))
 		return NULL;
+	if (res.flags & IORESOURCE_MEM_NONPOSTED)
+		return ioremap_np(res.start + offset, len);
 	return ioremap(res.start + offset, len);
 }
 
@@ -4003,10 +4021,25 @@ static int aurora_sleep_commit_stop(void *data)
 	writel((val & ~(AURORA_PS_AUTO_ENABLE | AURORA_PS_BUSY |
 			AURORA_PS_FLAGS | AURORA_PS_TARGET)) |
 	       AURORA_PS_FLAGS, c->ps);
-	c->lower_ret = readl_poll_timeout_atomic(c->ps, c->lowered,
-						 !FIELD_GET(AURORA_PS_ACTUAL, c->lowered) &&
-						 !(c->lowered & AURORA_PS_BUSY),
-						 10, AURORA_PS_TIMEOUT_US);
+	if (!c->bridge) {
+		c->lower_ret = readl_poll_timeout_atomic(c->ps, c->lowered,
+							 !FIELD_GET(AURORA_PS_ACTUAL, c->lowered) &&
+							 !FIELD_GET(AURORA_PS_TARGET, c->lowered) &&
+							 !(c->lowered & AURORA_PS_AUTO_ENABLE),
+							 10, AURORA_PS_TIMEOUT_US);
+		if (!c->lower_ret && (c->lowered & AURORA_PS_BUSY)) {
+			/* T8132 GFX reaches off (ACTUAL=0) with BUSY latched (0xf002800). */
+			if (readl_poll_timeout_atomic(c->ps, c->lowered,
+						      !(c->lowered & AURORA_PS_BUSY),
+						      10, AURORA_PS_BUSY_SETTLE_US))
+				c->lower_busy_latched = true;
+		}
+	} else {
+		c->lower_ret = readl_poll_timeout_atomic(c->ps, c->lowered,
+							 !FIELD_GET(AURORA_PS_ACTUAL, c->lowered) &&
+							 !(c->lowered & AURORA_PS_BUSY),
+							 10, AURORA_PS_TIMEOUT_US);
+	}
 	return c->idle_ret[0] || c->idle_ret[1] || c->request_ret || c->lower_ret;
 }
 #endif
@@ -4093,8 +4126,9 @@ bool aurora_shim_sleep_commit_finish(void *ptr, u32 *saved, bool *ok_out)
 				 c->idle_ret[0], c->idle_ret[1], c->request_ret, c->lower_ret,
 				 c->status[0], c->status[1], c->saved, c->lowered);
 		else
-			dev_info(c->dev, "Stage A stopped: idle_us=%u/%u ps=%#x->%#x\n",
-				 c->idle_us[0], c->idle_us[1], c->saved, c->lowered);
+			dev_info(c->dev, "Stage A stopped: idle_us=%u/%u ps=%#x->%#x%s\n",
+				 c->idle_us[0], c->idle_us[1], c->saved, c->lowered,
+				 c->lower_busy_latched ? " (busy_latched)" : "");
 	}
 #endif
 	aurora_sleep_commit_free(c);
