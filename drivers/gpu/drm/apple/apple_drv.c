@@ -1787,6 +1787,19 @@ static ssize_t cutout_geometry_show(struct device *kdev, struct device_attribute
 }
 static DEVICE_ATTR_RO(cutout_geometry);
 
+static ssize_t corner_radius_show(struct device *kdev, struct device_attribute *attr,
+				  char *buf)
+{
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+
+	if (!dcp || !dcp->corner_radius.valid)
+		return -ENODEV;
+	return sysfs_emit(buf, "%u %u\n",
+			  dcp->corner_radius.top, dcp->corner_radius.bottom);
+}
+static DEVICE_ATTR_RO(corner_radius);
+
 static ssize_t camera_above_active_area_show(struct device *kdev,
 					     struct device_attribute *attr, char *buf)
 {
@@ -1884,10 +1897,15 @@ static int apple_connector_late_register(struct drm_connector *connector)
 		if (ret)
 			goto remove_notch;
 	}
+	if (dcp && dcp->corner_radius.valid) {
+		ret = device_create_file(connector->kdev, &dev_attr_corner_radius);
+		if (ret)
+			goto remove_cutout;
+	}
 	if (dcp && dcp->camera_above_active_area) {
 		ret = device_create_file(connector->kdev, &dev_attr_camera_above_active_area);
 		if (ret)
-			goto remove_cutout;
+			goto remove_corner_radius;
 	}
 	if (dcp && apple_dcp_owns_capture_indicator(dcp)) {
 		ret = device_create_file(connector->kdev, &dev_attr_capture_privacy_indicator);
@@ -1911,6 +1929,8 @@ remove_privacy:
 	device_remove_file(connector->kdev, &dev_attr_capture_privacy_indicator);
 remove_camera:
 	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
+remove_corner_radius:
+	device_remove_file(connector->kdev, &dev_attr_corner_radius);
 remove_cutout:
 	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
 remove_notch:
@@ -1929,6 +1949,7 @@ static void apple_connector_early_unregister(struct drm_connector *connector)
 	device_remove_file(connector->kdev, &dev_attr_capture_indicator);
 	device_remove_file(connector->kdev, &dev_attr_capture_privacy_indicator);
 	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
+	device_remove_file(connector->kdev, &dev_attr_corner_radius);
 	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
 	device_remove_file(connector->kdev, &dev_attr_notch);
 }

@@ -16,6 +16,22 @@ Description:
 		panel uses its notch-free timing. The coordinates are always
 		in the full-panel coordinate space.
 
+What:		/sys/class/drm/cardN-eDP-M/corner_radius
+Date:		December 2026
+Contact:	dri-devel@lists.freedesktop.org
+Description:
+		Read-only outer corner radii of the built-in display's active
+		area. Present only when the panel describes its corner radii.
+		The file contains two space-separated unsigned integers, in
+		native panel pixels:
+
+		top_radius bottom_radius
+
+		Zero indicates sharp 90-degree corners. The radii are always
+		in the full-panel coordinate space; when notch-hidden mode
+		crops the top band, the active scanout starts below the top
+		corners.
+
 What:		/sys/class/drm/cardN-eDP-M/camera_above_active_area
 Date:		December 2026
 Contact:	dri-devel@lists.freedesktop.org

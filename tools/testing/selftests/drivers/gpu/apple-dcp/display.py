@@ -686,6 +686,67 @@ def modes(root):
     return prefix + parser + '\n'.join(blobs) + '\nint main(void){' + '\n'.join(checks) + 'return 0;}'
 
 
+def panel_corner_radius(root):
+    """Outer screen corner radius validation (dcp-notch.h) with and without
+    camera cutout geometry."""
+    notch_h = (root / 'drivers/gpu/drm/apple/dcp-notch.h').read_text()
+    return r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define DCP_NOTCH_HOST 1
+struct drm_display_mode {
+    int clock, hdisplay, hsync_start, hsync_end, htotal;
+    int vdisplay, vsync_start, vsync_end, vtotal;
+    unsigned int flags;
+};
+''' + notch_h.replace('static inline ', 'static inline __attribute__((unused)) ') + r'''
+int main(void)
+{
+    struct dcp_panel_cutout mbp16 = {
+        .panel_width = 3456, .panel_height = 2234,
+        .x = 1544, .y = 0, .width = 368, .height = 63,
+        .top_radius = 0, .bottom_radius = 20,
+    };
+    struct dcp_panel_cutout k114 = {
+        .panel_width = 3024, .panel_height = 1986,
+        .x = 1453, .y = 16, .width = 118, .height = 64,
+        .top_radius = 32, .bottom_radius = 32,
+    };
+    struct dcp_panel_cutout none = {};
+
+    /* Valid panels with cutout geometry. */
+    assert(dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 39, 0, true }, &mbp16));
+    assert(dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 62, 62, true }, &k114));
+    assert(dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 0, 0, true }, &mbp16));
+
+    /* Valid panels without cutout geometry (Neo rounded top, classic/iMac square). */
+    assert(dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 34, 0, true }, &none));
+    assert(dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 0, 0, true }, &none));
+    assert(dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 512, 512, true }, NULL));
+
+    /* Unset descriptor is rejected. */
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 34, 0, false }, &none));
+
+    /* Bounds against cutout panel dimensions (no overlap or u32 wraparound). */
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 1729, 0, true }, &mbp16));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 0, 1729, true }, &mbp16));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 1118, 1117, true }, &mbp16));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 2235, 0, true }, &mbp16));
+
+    /* Upper bound without cutout dimensions. */
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 513, 0, true }, &none));
+    assert(!dcp_panel_corner_radius_valid(&(struct dcp_panel_corner_radius){ 0, 513, true }, &none));
+
+    puts("PASS: panel corner radius validation with and without cutout geometry");
+    return 0;
+}
+'''
+
+
 def notch(root):
     """Both notch geometries of a panel timing (dcp-notch.h), through the
     production parser and catalogue code: the notch-free twin is exactly the

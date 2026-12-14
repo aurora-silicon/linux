@@ -9451,6 +9451,28 @@ static void dcp_read_notch(struct apple_dcp *dcp)
 				dev_warn(dcp->dev, "invalid panel cutout geometry\n");
 		}
 	}
+	if (of_property_present(dcp->dev->of_node, "apple,panel-corner-radius")) {
+		u32 cells[2];
+
+		if (of_property_count_u32_elems(dcp->dev->of_node,
+						"apple,panel-corner-radius") == 2 &&
+		    !of_property_read_u32_array(dcp->dev->of_node,
+						"apple,panel-corner-radius",
+						cells, ARRAY_SIZE(cells))) {
+			struct dcp_panel_corner_radius corners = {
+				.top = cells[0],
+				.bottom = cells[1],
+				.valid = true,
+			};
+
+			if (dcp_panel_corner_radius_valid(&corners, &dcp->cutout))
+				dcp->corner_radius = corners;
+			else
+				dev_warn(dcp->dev, "invalid panel corner radius\n");
+		} else {
+			dev_warn(dcp->dev, "invalid panel corner radius\n");
+		}
+	}
 	dcp->notch_policy = boot_show_notch() ? DCP_NOTCH_SHOWN : DCP_NOTCH_HIDDEN;
 	if (!dcp_notch_dynamic(dcp) && dcp->notch_policy == DCP_NOTCH_HIDDEN)
 		dcp->notch_height = dcp->notch_rows;

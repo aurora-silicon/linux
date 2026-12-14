@@ -33,6 +33,11 @@ struct dcp_panel_cutout {
 	u32 top_radius, bottom_radius;
 };
 
+struct dcp_panel_corner_radius {
+	u32 top, bottom;
+	bool valid;
+};
+
 static inline bool dcp_panel_cutout_valid(const struct dcp_panel_cutout *cutout,
 					 u32 notch_rows)
 {
@@ -48,6 +53,23 @@ static inline bool dcp_panel_cutout_valid(const struct dcp_panel_cutout *cutout,
 	       cutout->top_radius <= height &&
 	       cutout->bottom_radius <= height - cutout->top_radius &&
 	       (cutout->y || !cutout->top_radius);
+}
+
+#define DCP_PANEL_MAX_CORNER_RADIUS 512U
+
+static inline bool
+dcp_panel_corner_radius_valid(const struct dcp_panel_corner_radius *corners,
+			      const struct dcp_panel_cutout *cutout)
+{
+	if (!corners->valid)
+		return false;
+	if (cutout && cutout->panel_width && cutout->panel_height)
+		return corners->top <= cutout->panel_width / 2 &&
+		       corners->bottom <= cutout->panel_width / 2 &&
+		       corners->top <= cutout->panel_height &&
+		       corners->bottom <= cutout->panel_height - corners->top;
+	return corners->top <= DCP_PANEL_MAX_CORNER_RADIUS &&
+	       corners->bottom <= DCP_PANEL_MAX_CORNER_RADIUS;
 }
 
 /* Values of the "notch" connector property. */
