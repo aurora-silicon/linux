@@ -30,7 +30,7 @@ use crate::qos::{QosOwner, SksmQos};
 use crate::regs;
 use crate::shim::{self, AppleMbox, IoRegion};
 use crate::target::{
-    target_arena_end, target_arena_start, VaArena, G17P_POOL_WINDOW, M5_POOL_ARENA_START,
+    target_arena_end, target_arena_start, tvb, VaArena, G17P_POOL_WINDOW, M5_POOL_ARENA_START,
 };
 use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
@@ -746,19 +746,98 @@ pub(crate) fn classic_pair_pick(pairs: &[PairLease], uid: u64) -> Option<(usize,
         .map(|i| (i, matches!(pairs[i], PairLease::Owned(_))))
 }
 
-#[derive(Copy, Clone, Default)]
-struct TvbGrowReq {
-    vm_slot: i32,
-    buffer_slot: u32,
-    counter: u32,
-    subpipe: u32,
-    halt_count: u64,
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TvbGrowReq {
+    /// Binding observed at IRQ ingress. Never sent on the wire.
+    pub(crate) token: u64,
+    pub(crate) vm_slot: i32,
+    pub(crate) buffer_slot: u32,
+    pub(crate) counter: u32,
+    pub(crate) subpipe: u32,
+    pub(crate) halt_count: u64,
 }
 
-struct TvbGrowQueue {
+impl TvbGrowReq {
+    pub(crate) fn current(self, healthy: bool, generation: u64) -> bool {
+        healthy && self.halt_count == generation
+    }
+
+    pub(crate) fn matches(self, token: u64, asid: u32) -> bool {
+        self.token != 0
+            && self.token == token
+            && self.subpipe < 64
+            && asid != 0
+            && (self.vm_slot == -1 || self.vm_slot as u32 == asid)
+    }
+
+    pub(crate) fn reply(self, r: &mut [u8], grew: bool) {
+        put_u32(r, 0x00, abi::DEVCTL_TVB_GROW_REPLY);
+        put_u32(r, 0x04, u32::from(grew));
+        put_u32(r, 0x08, self.buffer_slot);
+        put_u32(r, 0x0c, self.vm_slot as u32);
+        put_u32(r, 0x10, self.counter);
+        put_u32(r, 0x14, self.subpipe);
+        put_u64(r, 0x18, self.halt_count);
+    }
+}
+
+pub(crate) struct TvbGrowQueue {
+    owners: [Option<tvb::Owner>; SKSM_RENDER_GRAPH_SLOTS],
     ring: [TvbGrowReq; 32],
     head: usize,
     tail: usize,
+    blocked: bool,
+}
+
+impl TvbGrowQueue {
+    pub(crate) fn new() -> Self {
+        Self {
+            owners: [const { None }; SKSM_RENDER_GRAPH_SLOTS],
+            ring: [TvbGrowReq::default(); 32],
+            blocked: false,
+            head: 0,
+            tail: 0,
+        }
+    }
+
+    pub(crate) fn owner(&self, req: TvbGrowReq) -> Option<&tvb::Owner> {
+        self.owners[tvb::pair(req.buffer_slot)?]
+            .as_ref()
+            .filter(|o| {
+                req.matches(o.token, o.asid)
+                    && o.vm.asid() == o.asid
+                    && o.vm.asid_generation() == o.generation
+            })
+    }
+
+    /// Leave the active record at the tail until its reply is posted. Like stock,
+    /// coalesce duplicate requests from either ASC, including the one being serviced.
+    pub(crate) fn enqueue(&mut self, mut req: TvbGrowReq) -> bool {
+        req.token = tvb::pair(req.buffer_slot)
+            .and_then(|i| self.owners[i].as_ref())
+            .map_or(0, |o| o.token);
+        let mut i = self.tail;
+        while i != self.head {
+            if self.ring[i] == req {
+                return true;
+            }
+            i = (i + 1) % self.ring.len();
+        }
+        let next = (self.head + 1) % self.ring.len();
+        if next == self.tail {
+            self.blocked = true;
+            return false;
+        }
+        self.ring[self.head] = req;
+        self.head = next;
+        true
+    }
+
+    /// Whether the consumer must resume an event ring previously left full.
+    pub(crate) fn finish(&mut self) -> bool {
+        self.tail = (self.tail + 1) % self.ring.len();
+        core::mem::take(&mut self.blocked)
+    }
 }
 
 /// A `ChannelErrorAck` to post (stock g17/fw/channels.rs): the engine, the queue record the
@@ -2693,12 +2772,27 @@ impl CompScan {
     }
 }
 
-/// TTB1 attributes for the SKSM bundle and completion rings, respectively. HAL200
-/// uses stock G17's private firmware views (g17/initdata.rs, build_bundle). Keep
-/// HAL300 uncached, including GPU access to its upper completion mapping.
+/// M5 submission history uses buckets of 25,000 firmware ticks. Skip an
+/// unavailable host clock instead of indexing the ring in unknown units.
+pub(crate) fn m5_history_slot(
+    counter: u64,
+    frequency: u64,
+    period: u64,
+    count: u64,
+) -> Option<usize> {
+    if frequency == 0 || period == 0 || count == 0 || count > 256 {
+        return None;
+    }
+    let ticks = crate::qos::firmware_time(counter, frequency);
+    let idx = (ticks % period) / 25_000;
+    (idx < count).then_some(idx as usize)
+}
+
+/// Both SKSM bundles are firmware-private and cached. HAL300 completion
+/// rings retain their separate uncached, GPU-visible upper mapping.
 pub(crate) const fn sksm_ring_ptes(spec: &ChipSpec) -> (u64, u64) {
     if spec.is_m5_family() {
-        (PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW)
+        (PTE_FW_CACHED_RW, PTE_GPU_FW_SHARED_RW)
     } else {
         (PTE_FW_CACHED_RW, PTE_FW_CACHED_RW)
     }
@@ -2751,7 +2845,8 @@ struct SksmTxState {
 
 /// Snapshot a published record and advance the local cursor. Hand the slot back
 /// to SKSM before dispatch (asahi/g17/channel.rs, Events::next). Classic publishes
-/// the whole batch after handling it.
+/// the whole batch after handling it. A full TVB queue leaves the request
+/// on the ring for the worker to retry, with neither cursor advanced.
 ///
 /// # Safety
 /// The caller has observed the producer and issued a load barrier. It owns the
@@ -2762,9 +2857,11 @@ pub(crate) unsafe fn take_event(
     consumer: *mut u32,
     cons: &mut u32,
     classic: bool,
-) -> (u32, [u32; 17]) {
-    *cons = cons.wrapping_add(1) & 0xff;
+    enqueue: impl FnOnce(TvbGrowReq) -> bool,
+) -> Option<(u32, [u32; 17])> {
+    let next = cons.wrapping_add(1) & 0xff;
     if classic {
+        *cons = next;
         // SAFETY: the caller owns this slot until the batch completes. Keep Classic's
         // four payload loads for stamps and restarts, and its full dump otherwise.
         let tag = u32::from_le(unsafe { core::ptr::read_volatile(&raw const (*rec).tag) });
@@ -2777,7 +2874,7 @@ pub(crate) unsafe fn take_event(
             // SAFETY: `i` is within the published record.
             *word = u32::from_le(unsafe { core::ptr::read_volatile(&raw const (*rec).words[i]) });
         }
-        return (tag, words);
+        return Some((tag, words));
     }
 
     /* As in G17's read_words, fetch pairs of words from the WC mapping. */
@@ -2788,14 +2885,28 @@ pub(crate) unsafe fn take_event(
         pair[0] = value as u32;
         pair[1] = (value >> 32) as u32;
     }
+    let [tag, words @ ..] = raw;
+    if tag == abi::EVENT_TAG_TVB_GROW {
+        let [w0, w1, w2, w3, w4, w5, ..] = words;
+        if !enqueue(TvbGrowReq {
+            token: 0,
+            vm_slot: w0 as i32,
+            buffer_slot: w1,
+            counter: w2,
+            subpipe: w3,
+            halt_count: u64::from(w4) | (u64::from(w5) << 32),
+        }) {
+            return None;
+        }
+    }
+    *cons = next;
     /* Complete the loads before returning the slot. The WC cursor needs a
      * barrier after the store, with no cache line to clean. */
     shim::dsb_ld();
     // SAFETY: the caller is the sole consumer under event_lock.
     unsafe { core::ptr::write_volatile(consumer, cons.to_le()) };
     shim::dsb_sy();
-    let [tag, words @ ..] = raw;
-    (tag, words)
+    Some((tag, words))
 }
 
 /// Leave one slot empty so the wrapped cursors always distinguish full from empty.
@@ -2890,6 +3001,7 @@ pub(crate) fn m5_restart_blame(
 
 struct SlotEntry {
     slot: Arc<StampSlot>,
+    m5_compute: bool,
     user_stamp_cpu: usize,
     asid: u32,
     aux_qid: u32,
@@ -3474,7 +3586,7 @@ pub(crate) struct Firmware {
 
     #[pin]
     init_store: Mutex<Option<OwnedInitData>>,
-    /// The DRM device the wedged uevent goes to, from registration until `shutdown`.
+    /// Registered DRM device for the wedged uevent and TVB growth, until `shutdown`.
     #[pin]
     wedge_target: Mutex<Option<ARef<crate::driver::AuroraDrmDevice>>>,
     #[pin]
@@ -3816,17 +3928,7 @@ impl Firmware {
                 } else {
                     VaArena::new(G17P_POOL_WINDOW[1].start, G17P_POOL_WINDOW[1].end)
                 }),
-                sksm_tvb_queue <- new_spinlock_irq!(TvbGrowQueue {
-                    ring: [TvbGrowReq {
-                        vm_slot: 0,
-                        buffer_slot: 0,
-                        counter: 0,
-                        subpipe: 0,
-                        halt_count: 0,
-                    }; 32],
-                    head: 0,
-                    tail: 0,
-                }),
+                sksm_tvb_queue <- new_spinlock_irq!(TvbGrowQueue::new()),
                 classic_tx <- new_mutex!(ClassicTxState {
                     prod: [0; 12],
                     reserved: [0; 12],
@@ -4136,10 +4238,16 @@ impl Firmware {
         let fwctl = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
         let log_buf = self.pool.alloc(0x10000, PTE_FW_SHARED_RW)?;
         /* init_store owns these mappings from before the first InitData message until
-         * after shutdown stops both ASCs. They need no pool retention on drop. The host
-         * writes the bundle through WC and publish_work_prod orders each slot. */
+         * after shutdown stops both ASCs. They need no pool retention on drop.
+         * M5 uses a WB host mapping like stock's fixed_controller. Clean the
+         * initial image below, then each work and devctl record before publish.
+         * Ring cursors remain WC in priv_cluster. */
         let (bundle_pte, completion_pte) = sksm_ring_ptes(self.spec);
-        let bundle = self.pool.alloc_raw_wc(0x34000, bundle_pte, true)?;
+        let bundle = if self.spec.is_m5_family() {
+            self.pool.alloc(0x34000, bundle_pte)?
+        } else {
+            self.pool.alloc_raw_wc(0x34000, bundle_pte, true)?
+        };
         let priv_cluster = self.pool.alloc_raw_wc(0x180000, PTE_FW_SHARED_RW, true)?;
         let policy = self.pool.alloc(0x4000, PTE_FW_SHARED_RW)?;
         let qos = self.pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
@@ -5152,9 +5260,7 @@ impl Firmware {
                 if ent.slot.in_flight() == 0 {
                     return false;
                 }
-                let stamp = ent.user_stamp_cpu as *mut u8;
-                // SAFETY: registered `user_stamp_cpu` is live while under `slots`.
-                let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
+                let hw_stamp = Self::completion_stamp(ent);
                 let delta = (hw_stamp as u32)
                     .wrapping_sub(ent.slot.retired_lockless() as u32)
                     & 0x00ff_ffff;
@@ -5174,9 +5280,7 @@ impl Firmware {
             if ent.slot.in_flight() == 0 {
                 continue;
             }
-            let stamp = ent.user_stamp_cpu as *mut u8;
-            // SAFETY: as above, under `slots`.
-            let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
+            let hw_stamp = Self::completion_stamp(ent);
             let delta = (hw_stamp as u32)
                 .wrapping_sub(ent.slot.retired_lockless() as u32)
                 & 0x00ff_ffff;
@@ -5189,8 +5293,7 @@ impl Firmware {
                 .retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
                     self.feed.note(asid, start, end, now_ns);
                 });
-            // SAFETY: as above.
-            let now = unsafe { Self::read_user_stamp(stamp) };
+            let now = Self::completion_stamp(ent);
             lagging |= ent.slot.needs_rescan(now, now_ns);
         }
         drop(slots);
@@ -5252,8 +5355,17 @@ impl Firmware {
                 while cons != prod && processed < 256 {
                     let idx = (cons & 0xff) as usize;
                     // Both status areas and the 0x48-byte stride are 8-byte aligned.
-                    let (tag, words) =
-                        take_event(ring.add(idx), &raw mut (*st).consumer, &mut cons, classic);
+                    let Some((tag, words)) = take_event(
+                        ring.add(idx),
+                        &raw mut (*st).consumer,
+                        &mut cons,
+                        classic,
+                        |req| self.sksm_tvb_queue.lock().enqueue(req),
+                    ) else {
+                        // The TVB worker requests another pass when it frees space.
+                        processed = 256;
+                        break;
+                    };
                     if tag == abi::EVENT_TAG_STAMP {
                         /* 128-bit event completion bitmask across words[0..4] */
                         let [w0, w1, w2, w3, ..] = words;
@@ -5269,23 +5381,6 @@ impl Firmware {
                             }
                         }
                     } else if !classic && tag == abi::EVENT_TAG_TVB_GROW {
-                        let [w0, w1, w2, w3, w4, w5, ..] = words;
-                        let req = TvbGrowReq {
-                            vm_slot: w0 as i32,
-                            buffer_slot: w1,
-                            counter: w2,
-                            subpipe: w3,
-                            halt_count: u64::from(w4) | (u64::from(w5) << 32),
-                        };
-                        {
-                            let mut q = self.sksm_tvb_queue.lock();
-                            let next_head = (q.head + 1) & 31;
-                            if next_head != q.tail {
-                                let idx = q.head;
-                                q.ring[idx] = req;
-                                q.head = next_head;
-                            }
-                        }
                         let w = self.sksm_event_work.load(Ordering::Acquire) as usize
                             as *mut shim::WorkCtx;
                         let _ = shim::work_queue(w);
@@ -5721,7 +5816,7 @@ impl Firmware {
                 /* Work the stamp cell shows finished retires first; the named command fails
                  * only if it is one this queue has pending, and only then is its VM faulted. */
                 // SAFETY: as in `retire_qid_hardirq`.
-                let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+                let hw_stamp = unsafe { Self::read_user_stamp(ent) };
                 ent.slot.retire_hardirq(hw_stamp, gpu_ts);
                 if ent.slot.fail_entry(u64::from(stamp / 0x100), EIO) {
                     ent.slot.note_fault_hardirq(
@@ -6061,6 +6156,18 @@ impl Firmware {
         asserts_power: bool,
         fill: impl FnOnce(&mut [u8]),
     ) -> Result<(u32, u64)> {
+        self.sksm_devctl_try_post(asserts_power, |r| {
+            fill(r);
+            Ok(())
+        })
+    }
+
+    /// A fallible fill can discard a stale request without advancing the producer.
+    fn sksm_devctl_try_post(
+        &self,
+        asserts_power: bool,
+        fill: impl FnOnce(&mut [u8]) -> Result,
+    ) -> Result<(u32, u64)> {
         if !self.is_healthy() {
             return Err(EIO);
         }
@@ -6087,7 +6194,7 @@ impl Firmware {
                 let slice =
                     core::slice::from_raw_parts_mut(rec, core::mem::size_of::<FwDevctlRec>());
                 slice.fill(0);
-                fill(slice);
+                fill(slice)?;
                 shim::clean_range(rec, core::mem::size_of::<FwDevctlRec>());
                 if asserts_power {
                     self.inc_sksm_power_assert_tally();
@@ -6265,16 +6372,44 @@ impl Firmware {
         }
     }
 
+    /// Normal IRQ and rescan retirement. Fault and stopped-queue settlement
+    /// have their own evidence and continue to use the single stamp.
+    fn completion_stamp(ent: &SlotEntry) -> u64 {
+        let fs = ent.user_stamp_cpu as *mut u8;
+        // Only M5 render registrations watch a tiling cell on SKSM.
+        let ta = ent
+            .watch
+            .filter(|w| w.sksm.is_some())
+            .map_or(0, |w| w.tiling_stamp_cpu);
+        if ta == 0 {
+            // SAFETY: the slots lock pins the registered cell.
+            return unsafe { Self::read_user_stamp(ent) };
+        }
+        // SAFETY: both aligned WC cells live until unregister under the same lock.
+        let (fs, ta) = unsafe {
+            (
+                u32::from_le(core::ptr::read_volatile(fs.cast::<u32>())),
+                u32::from_le(core::ptr::read_volatile(ta as *const u32)),
+            )
+        };
+        crate::fence::m5_render_stamp(ta, fs, ent.slot.retired_lockless())
+    }
+
     /// The completion stamp in a pipe's `user_stamp` cell (24 bits, `stamp * 0x100` on the wire).
     ///
     /// # Safety
-    /// `p` must point to a live `user_stamp` cell of at least 64 bytes.
-    unsafe fn read_user_stamp(p: *mut u8) -> u64 {
+    /// The registration must still pin its stamp cell.
+    unsafe fn read_user_stamp(ent: &SlotEntry) -> u64 {
+        let p = ent.user_stamp_cpu as *mut u8;
         /* Every stamp cell is write-combined (SKSM support pages, Classic queue graphs), read as
          * stock reads a user stamp (g16/graph.rs:131; g17/port.rs:1022-1028). */
         // SAFETY: the caller guarantees `p` is a live `user_stamp` cell.
         let raw = u32::from_le(unsafe { core::ptr::read_volatile(p.cast::<u32>()) });
-        u64::from(raw / 0x100)
+        if ent.m5_compute {
+            crate::fence::m5_compute_stamp(raw, ent.slot.retired_lockless())
+        } else {
+            u64::from(raw / 0x100)
+        }
     }
 
     /// Hand every compute completion record firmware appended since the last walk to the slot
@@ -6336,7 +6471,7 @@ impl Firmware {
                     .and_then(Option::as_ref)
                     .is_some_and(|ent| {
                         // SAFETY: as in `retire_qid_hardirq`.
-                        let hw = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+                        let hw = unsafe { Self::read_user_stamp(ent) };
                         ent.slot.awaits_compute_record(hw)
                     })
             })
@@ -6399,12 +6534,9 @@ impl Firmware {
         }
         let slots = self.slots.lock();
         let lagging = slots[ev as usize].as_ref().is_some_and(|ent| {
-            let stamp = ent.user_stamp_cpu as *mut u8;
-            // SAFETY: a registered `user_stamp_cpu` is the pipe's or graph's live stamp cell; it
-            // outlives the registration.
-            let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
+            let hw_stamp = Self::completion_stamp(ent);
             let now_ns = crate::fence::now_ns();
-            ent.slot.note_event(now_ns);
+            ent.slot.request_rescan(now_ns);
             let asid = ent.asid;
             ent.slot
                 .retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
@@ -6413,8 +6545,7 @@ impl Firmware {
             if self.spec.is_classic() {
                 return false;
             }
-            // SAFETY: as above.
-            let now = unsafe { Self::read_user_stamp(stamp) };
+            let now = Self::completion_stamp(ent);
             ent.slot.needs_rescan(now, now_ns)
         });
         let drained =
@@ -6434,6 +6565,17 @@ impl Firmware {
             self.m5_last_busy
                 .store(shim::timer_counter(), Ordering::Relaxed);
             shim::delayed_work_arm(self.m5_idle_work(), M5_GATING_IDLE_MS);
+        }
+    }
+
+    /// An isolated render in a refill-bound stream has no following kick
+    /// to prompt another IRQ. Give its fragment stamp the normal bounded
+    /// rescan window from publication, even if the mailbox is still quiet.
+    pub(crate) fn probe_render_stamp(&self, slot: &StampSlot) {
+        let now = crate::fence::now_ns();
+        if self.feed.wanted(now) && !slot.sustained() {
+            slot.request_rescan(now);
+            shim::hrtimer_arm(self.stamp_rescan());
         }
     }
 
@@ -6457,9 +6599,7 @@ impl Firmware {
         let mut lagging = false;
         let mut retired = 0;
         for ent in slots.iter().flatten() {
-            let stamp = ent.user_stamp_cpu as *mut u8;
-            // SAFETY: as in `retire_qid_hardirq`, under `slots`.
-            let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
+            let hw_stamp = Self::completion_stamp(ent);
             if !ent.slot.needs_rescan(hw_stamp, now_ns) {
                 continue;
             }
@@ -6469,13 +6609,13 @@ impl Firmware {
                 .retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
                     self.feed.note(asid, start, end, now_ns);
                 });
-            // SAFETY: as above.
-            let now = unsafe { Self::read_user_stamp(stamp) };
+            let now = Self::completion_stamp(ent);
             lagging |= ent.slot.needs_rescan(now, now_ns);
         }
         drop(slots);
         if retired != 0 {
             self.note_m5_busy();
+            self.progress.notify();
             self.sweep_quarantine_soon();
             self.maybe_queue_feed_work();
         }
@@ -6657,7 +6797,7 @@ impl Firmware {
             return;
         };
         // SAFETY: as in `retire_qid_hardirq`; the caller still holds the pipe or graph.
-        let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+        let hw_stamp = unsafe { Self::read_user_stamp(&ent) };
         ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
         ent.slot.abort_all(ECANCELED);
         ent.slot.drain_retired_timestamps();
@@ -6954,12 +7094,15 @@ impl Firmware {
         Ok(())
     }
 
-    /// Write one 0x18-byte `SksmWorkSlot` at producer `prod` of `ring`, in the write-combined
-    /// bundle: `publish_work_prod` orders it before the producer.
+    /// Write one slot. On M5 clean each slot separately, including a pair
+    /// straddling the ring end. The first DSB in `publish_work_prod` completes
+    /// the cleans before firmware can see the new producer.
     ///
     /// # Safety
     /// `ring` is a live 256-slot SKSM work ring and `prod < 256`.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn write_work_slot(
+        &self,
         ring: *mut SksmWorkSlot,
         prod: u32,
         queue_va: u64,
@@ -6977,6 +7120,9 @@ impl Firmware {
             core::ptr::write_volatile(&raw mut (*slot).items_end, items_end.to_le());
             core::ptr::write_volatile(&raw mut (*slot).qid, qid as u8);
             core::ptr::write_volatile(&raw mut (*slot).first, u8::from(first));
+            if self.spec.is_m5_family() {
+                shim::clean_range_nodsb(slot.cast(), core::mem::size_of::<SksmWorkSlot>());
+            }
         }
     }
 
@@ -7008,7 +7154,7 @@ impl Firmware {
         let prod = tx.work_prod[ch] & 0xff;
         // SAFETY: `try_reserve` checked the ring; `prod < 256`.
         unsafe {
-            Self::write_work_slot(
+            self.write_work_slot(
                 tx.work_rings[ch],
                 prod,
                 queue_va,
@@ -7042,8 +7188,8 @@ impl Firmware {
         let p_ta = tx.work_prod[ch_ta] & 0xff;
         // SAFETY: `try_reserve` checked both rings; `p_fs, p_ta < 256`.
         unsafe {
-            Self::write_work_slot(tx.work_rings[ch_fs], p_fs, fs_qva, 1, fs_qid, fs_end, first);
-            Self::write_work_slot(tx.work_rings[ch_ta], p_ta, ta_qva, 0, ta_qid, ta_end, first);
+            self.write_work_slot(tx.work_rings[ch_fs], p_fs, fs_qva, 1, fs_qid, fs_end, first);
+            self.write_work_slot(tx.work_rings[ch_ta], p_ta, ta_qva, 0, ta_qid, ta_end, first);
         }
         Self::publish_work_prod(&mut tx, ch_fs, (p_fs + 1) & 0xff);
         Self::publish_work_prod(&mut tx, ch_ta, (p_ta + 1) & 0xff);
@@ -7070,8 +7216,8 @@ impl Firmware {
         let p1 = (p0 + 1) & 0xff;
         // SAFETY: `try_reserve` checked the ring; `p0, p1 < 256`.
         unsafe {
-            Self::write_work_slot(tx.work_rings[ch], p0, fs_qva, 2, fs_qid, fs_end, first);
-            Self::write_work_slot(tx.work_rings[ch], p1, ta_qva, 2, ta_qid, ta_end, first);
+            self.write_work_slot(tx.work_rings[ch], p0, fs_qva, 2, fs_qid, fs_end, first);
+            self.write_work_slot(tx.work_rings[ch], p1, ta_qva, 2, ta_qid, ta_end, first);
         }
         Self::publish_work_prod(&mut tx, ch, (p0 + 2) & 0xff);
     }
@@ -7140,14 +7286,11 @@ impl Firmware {
                 }
                 let period = w0 | (w1 << 32);
                 let count = w2 | (w3 << 32);
-                if period == 0 || count == 0 || count > 256 {
+                let Some(idx) =
+                    m5_history_slot(shim::timer_counter(), shim::timer_freq(), period, count)
+                else {
                     return;
-                }
-                let ticks = shim::timer_counter();
-                let idx = ((ticks % period) / 25_000) as usize;
-                if idx >= count as usize {
-                    return;
-                }
+                };
                 let slot_ptr = base.add(off_slots + idx);
                 let nv = core::ptr::read_volatile(slot_ptr).wrapping_add(submissions);
                 core::ptr::write_volatile(slot_ptr, nv);
@@ -7717,33 +7860,112 @@ impl Firmware {
         Ok(obj)
     }
 
-    /// Drain queued SKSM `EVENT_TAG_TVB_GROW` requests and reply `grew = 0` on
-    /// Primary DevCtl so firmware cleanly performs a partial render instead of
-    /// stalling TA forever waiting for host growth.
-    fn run_sksm_tvb_grow(&self) {
-        loop {
-            if !self.is_healthy() {
-                break;
-            }
-            let req = {
+    /// The render QID lease owns this PB index exclusively until graph drop.
+    pub(crate) fn register_tvb(&self, slot: u32, owner: tvb::Owner) {
+        if let Some(pair) = tvb::pair(slot) {
+            let old = self.sksm_tvb_queue.lock().owners[pair].replace(owner);
+            drop(old);
+        }
+    }
+
+    /// Called under the pair's growth mutex, before PB reset, unmap or QID reuse.
+    pub(crate) fn unregister_tvb(&self, slot: u32, token: u64) {
+        if let Some(pair) = tvb::pair(slot) {
+            let old = {
                 let mut q = self.sksm_tvb_queue.lock();
-                if q.head == q.tail {
-                    break;
-                }
-                let idx = q.tail;
-                q.tail = (q.tail + 1) & 31;
-                q.ring[idx]
+                q.owners[pair].take_if(|o| o.token == token)
             };
-            /* `TvbGrowReply` (0x08) counts toward `POWER_ASSERT_TALLY`. */
-            let _ = self.sksm_devctl_post_waiting(true, |r| {
-                put_u32(r, 0x00, abi::DEVCTL_TVB_GROW_REPLY);
-                put_u32(r, 0x04, 0); /* grew = 0 -> clean partial render */
-                put_u32(r, 0x08, req.buffer_slot);
-                put_u32(r, 0x0c, req.vm_slot as u32);
-                put_u32(r, 0x10, req.counter);
-                put_u32(r, 0x14, req.subpipe);
-                put_u64(r, 0x18, req.halt_count);
+            drop(old);
+        }
+    }
+
+    fn tvb_current(&self, req: TvbGrowReq) -> bool {
+        req.current(self.is_healthy(), self.reset_generation())
+    }
+
+    /// Called with the original owner's growth lock held. This excludes removal,
+    /// including a recycle back to the same VM and ASID while allocation slept.
+    fn tvb_bound(&self, req: TvbGrowReq) -> bool {
+        self.sksm_tvb_queue.lock().owner(req).is_some()
+    }
+
+    /// Service both ASCs on one work item. IRQ takes only the registry spinlock.
+    /// Clone references there, then drop it before DRM registration, allocation,
+    /// mapping, or taking the growth mutex. Never acquire a queue lock here.
+    fn run_sksm_tvb_grow(&self) {
+        while self.is_healthy() {
+            let (req, owner) = {
+                let q = self.sksm_tvb_queue.lock();
+                if q.head == q.tail {
+                    return;
+                }
+                let req = q.ring[q.tail];
+                (req, q.owner(req).cloned())
+            };
+            if self.tvb_current(req) {
+                self.reply_tvb(req, owner.as_ref());
+            }
+            if self.sksm_tvb_queue.lock().finish() {
+                self.request_event_pass();
+            }
+        }
+    }
+
+    fn reply_tvb(&self, req: TvbGrowReq, owner: Option<&tvb::Owner>) {
+        let target = self.wedge_target.lock().clone();
+        let ddev = target.as_ref().and_then(|dev| dev.registration_guard());
+        let mut prepared = owner.zip(ddev.as_deref()).and_then(|(o, dev)| {
+            o.prepare(dev, || self.tvb_current(req) && self.tvb_bound(req))
+            .ok()
+        });
+
+        // Lock order: growth -> nonblocking gate -> DevCtl TX -> registry (leaf).
+        // Reserve the reply before mutating the inventory. Full-ring retries drop
+        // all locks and the gate, then recheck the binding and recovery generation.
+        // A refused allocation still gets the original request back with grew = 0.
+        let mut polls = 0;
+        loop {
+            let mut growth = owner.map(|o| o.growth.lock());
+            let Ok(Some(gate)) = self.kick_gate(true) else {
+                // Recovery can wait for publishers, never wait for it under the heap lock.
+                drop(growth);
+                if self.enter_kick_gate().is_err() || !self.tvb_current(req) {
+                    return;
+                }
+                continue;
+            };
+            if !self.tvb_current(req) {
+                return;
+            }
+            let mut posted = false;
+            let result = self.sksm_devctl_try_post(true, |r| {
+                if !self.tvb_current(req) {
+                    return Err(ECANCELED);
+                }
+                let grew = self.tvb_bound(req)
+                    && prepared
+                        .as_mut()
+                        .zip(growth.as_deref_mut())
+                        .is_some_and(|(plan, state)| plan.commit(state));
+                req.reply(r, grew);
+                posted = true;
+                Ok(())
             });
+            drop(growth);
+            drop(gate);
+            match result {
+                Ok(_) => return,
+                Err(_) if !self.tvb_current(req) => return,
+                Err(EBUSY) if !posted && polls < 4000 => {
+                    polls += 1;
+                    fsleep(Delta::from_micros(50));
+                }
+                Err(_) => {
+                    // Never repeat a published producer, even if the doorbell failed.
+                    self.fail_stop("could not post TVB grow reply");
+                    return;
+                }
+            }
         }
     }
 
@@ -8767,8 +8989,7 @@ impl Firmware {
                                 ent.slot.kick_worker();
                             } else {
                                 // SAFETY: as in `retire_qid_hardirq`.
-                                let hw_stamp =
-                                    unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+                                let hw_stamp = unsafe { Self::read_user_stamp(ent) };
                                 ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
                             }
                             continue;
@@ -8790,8 +9011,7 @@ impl Firmware {
                                 && ent.asid == fault_asid
                                 && ent.reg_gen < fault_gen);
                         // SAFETY: as in `retire_qid_hardirq`.
-                        let hw_stamp =
-                            unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+                        let hw_stamp = unsafe { Self::read_user_stamp(ent) };
                         ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
                         if guilty {
                             ent.slot.note_fault_hardirq(
@@ -8861,7 +9081,7 @@ impl Firmware {
         /* What completed before the halt retires first: it is the progress a pair made. */
         for ent in slots.iter().flatten() {
             // SAFETY: as in `retire_qid_hardirq`.
-            let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+            let hw_stamp = unsafe { Self::read_user_stamp(ent) };
             ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
         }
         let is_render = |e: &SlotEntry| e.watch.is_some_and(|w| w.sksm.is_some_and(|s| s.render));
@@ -9053,7 +9273,7 @@ impl Firmware {
         let restart = self.reset_generation();
         for ent in slots.iter().flatten() {
             // SAFETY: as in `retire_qid_hardirq`.
-            let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+            let hw_stamp = unsafe { Self::read_user_stamp(ent) };
             ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
         }
         let is_render = |e: &SlotEntry| e.watch.is_some_and(|w| w.sksm.is_some_and(|s| s.render));
@@ -10482,6 +10702,7 @@ impl Firmware {
             let reg_gen = self.slot_reg_gen.fetch_add(1, Ordering::Relaxed);
             slots[ev as usize] = Some(SlotEntry {
                 slot,
+                m5_compute: self.spec.is_m5_family() && aux_qid == u32::MAX,
                 user_stamp_cpu,
                 asid,
                 aux_qid,

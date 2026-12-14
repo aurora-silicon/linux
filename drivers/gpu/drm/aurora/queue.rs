@@ -46,7 +46,7 @@ use crate::resources::{self, M5Policy, PoolGeometry, DEFAULT_POOL_BLOCKS};
 use crate::ring::{self, DecodedCmd};
 use crate::shim::{self, PinnedPages};
 use crate::target::{
-    target_arena_start, GrownObj, SksmTargetLayout, SksmTargets, TargetRefusal, TpcGeometry,
+    target_arena_start, tvb, GrownObj, SksmTargetLayout, SksmTargets, TargetRefusal, TpcGeometry,
     DEFAULT_RECORD_STRIDE,
 };
 use crate::template;
@@ -111,11 +111,15 @@ fn sksm_compute_watch(qid: u32, is_m5: bool, sched_va: u64) -> crate::fw::Progre
 
 /// As `sksm_compute_watch`, for a render pair, which stock kills only once its owner closed it
 /// (g17/runtime/compute_exit.rs:640-690).
-fn sksm_render_watch(fs_qid: u32) -> crate::fw::ProgressWatch {
+fn sksm_render_watch(graph: &SksmRenderGraph) -> crate::fw::ProgressWatch {
     crate::fw::ProgressWatch {
         timeout_ms: 0,
-        tiling_stamp_cpu: 0,
-        unit: fs_qid,
+        tiling_stamp_cpu: if graph.is_m5 {
+            graph.ta_support.cpu as usize + SKSM_SUPPORT_STAMP_OFF
+        } else {
+            0
+        },
+        unit: graph.fs_qid,
         sksm: Some(crate::fw::SksmWatch {
             render: true,
             kill_sched_va: 0,
@@ -552,9 +556,32 @@ const OUT_LEAVES: usize = COMPUTE_CHANNELS_MAX + RENDER_PAIRS_MAX;
 /// Compute kicks of a queue in flight on its channels before a new kick may run beside them on
 /// another channel (stock `SIBLING_MIN_IN_FLIGHT`, g17/pairs.rs:115-125).
 const SIBLING_MIN_IN_FLIGHT: usize = 2;
-/// How long a queue keeps to its bound compute channels after no sibling could be bound (stock
+/// How long a queue keeps to its bound compute channels after a headroom miss (stock
 /// `SIBLING_HEADROOM_BACKOFF_NS`, g17/pairs.rs:127-129).
 const SIBLING_HEADROOM_BACKOFF_NS: u64 = 10_000_000;
+
+/// M5 sibling channels share firmware command identities. Descriptor and
+/// record slots still advance independently on each channel.
+pub(crate) fn compute_kick_count(is_m5: bool, shared: u64, local: u64) -> u32 {
+    (if is_m5 { shared } else { local }) as u32
+}
+
+/// Visibility controls export to other queues. Independent commands of
+/// this owner can use siblings without exporting a completion source.
+/// Only the submitting task can claim a new QID. By publication time the
+/// worker has already bound what it could in prebuild, so pick among the
+/// bound channels without reporting a headroom miss.
+pub(crate) fn pick_compute_channel(
+    cmd: &DecodedCmd,
+    primary_pending: bool,
+    sustained: bool,
+    chans: &[(usize, u64)],
+    from_kick: bool,
+    can_add: bool,
+) -> Option<usize> {
+    let fans_out = cmd.compute.prior_compute == 0 && !primary_pending && sustained;
+    compute_channel(fans_out, chans, from_kick && can_add)
+}
 
 /// The compute channel of a queue a kick runs on, as stock picks it (`compute_direct`,
 /// g17/runtime.rs:4040-4090), from each channel's commands in flight and the order it last took
@@ -659,6 +686,14 @@ fn render_covered(cmd: &ring::DecodedCmd) -> bool {
     cmd.render.ta_prior_render != 0 || cmd.render.frag_prior_render != 0
 }
 
+/// A fragment-only compute wait can indirectly order a render on a
+/// sibling pair only while that pair has work in flight (g17/queue/render.rs).
+fn ta_waits_for_compute(cmd: &DecodedCmd, is_m5: bool, pairs: usize, other_busy: bool) -> bool {
+    let ordered_indirect = is_m5 && pairs > 1 && other_busy;
+    cmd.render.ta_prior_compute != 0
+        || (ordered_indirect && cmd.render.frag_prior_compute != 0)
+}
+
 /// Renders a busy pair of a queue running sustained heavy renders holds before its next render goes
 /// to the queue's idle pair (stock `SIBLING_BACKLOG`, g17/pairs.rs:180-183).
 const RENDER_SIBLING_BACKLOG: usize = 1;
@@ -728,6 +763,7 @@ pub(crate) fn render_pair(
 #[derive(Clone, Copy)]
 pub(crate) struct Footprint {
     ranges: ring::Attachments,
+    whole: bool,
 }
 
 impl Footprint {
@@ -735,6 +771,9 @@ impl Footprint {
     pub(crate) fn of(cmd: &ring::DecodedCmd) -> Option<Self> {
         (cmd.attachments.count != 0).then_some(Self {
             ranges: cmd.attachments,
+            whole: cmd.render.render_flags
+                & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS
+                != 0,
         })
     }
 
@@ -752,12 +791,12 @@ impl Footprint {
 /// slot, its place among the queue's renders, its queue ordinal (`ring::number_cmd`), its fragment
 /// kick and its footprint.
 #[derive(Clone, Copy)]
-struct LiveRender {
-    stamp: u64,
-    seq: u64,
-    ord: u64,
-    fs_kick: (u32, u64),
-    footprint: Footprint,
+pub(crate) struct LiveRender {
+    pub(crate) stamp: u64,
+    pub(crate) seq: u64,
+    pub(crate) ord: u64,
+    pub(crate) fs_kick: (u32, u64),
+    pub(crate) footprint: Footprint,
 }
 
 /// An API pass split into streams can have no barrier between them. Look back only
@@ -768,9 +807,16 @@ fn prior_fragment(
     footprint: &Footprint,
     retired: u64,
     stamp: u64,
+    single_pair: bool,
 ) -> Option<(u32, u64)> {
     for prev in (retired.saturating_add(1)..stamp).rev().take(live.len()) {
         if let Some(entry) = &live[prev as usize % live.len()] {
+            // Without a barrier, two whole passes have no partial tile
+            // hazard (stock g17/hazard.rs). Keep looking for older split
+            // passes. Multiple pairs retain their existing range ordering.
+            if single_pair && footprint.whole && entry.footprint.whole {
+                continue;
+            }
             if entry.stamp == prev && footprint.overlaps(&entry.footprint) {
                 return Some(entry.fs_kick);
             }
@@ -800,6 +846,55 @@ pub(crate) fn render_join<'a>(
         .filter_map(|(pair, seq)| seq.map(|s| (s, pair)))
         .max()
         .map(|(_, pair)| pair)
+}
+
+/// Clear all live renders recorded for `pair` in a `pairs`-pair M5 live window
+/// (`pairs * render_depth(true, pairs)` entries).
+pub(crate) fn clear_live_render_pair(
+    live: &mut [Option<LiveRender>],
+    pair: usize,
+    pairs: usize,
+) {
+    let per_pair = render_depth(true, pairs);
+    if pair < pairs {
+        if let Some(slot) = live.get_mut(pair * per_pair..(pair + 1) * per_pair) {
+            slot.fill(None);
+        }
+    }
+}
+
+/// Find the newest unretired render in `live` (indexed as `pairs` contiguous
+/// `render_depth(true, pairs)` slices) past ordinal `after` overlapping `footprint`.
+pub(crate) fn find_live_render_overlap(
+    live: &[Option<LiveRender>],
+    pairs: usize,
+    retired: [u64; RENDER_PAIRS_MAX],
+    footprint: &Footprint,
+    pair: Option<usize>,
+    after: u64,
+) -> Option<(usize, (u32, u64), u64)> {
+    let per_pair = render_depth(true, pairs);
+    let entries = live.iter().enumerate().filter_map(|(i, e)| {
+        let p = i / per_pair;
+        if p >= pairs || p >= RENDER_PAIRS_MAX {
+            return None;
+        }
+        e.as_ref()
+            .filter(|e| {
+                pair.is_none_or(|want| want == p)
+                    && e.stamp > retired[p]
+                    && uncovered(e.ord, after)
+            })
+            .map(|e| (p, e))
+    });
+    let join = render_join(
+        footprint,
+        entries.clone().map(|(p, e)| (p, e.seq, &e.footprint)),
+    )?;
+    entries
+        .filter(|(p, e)| *p == join && footprint.overlaps(&e.footprint))
+        .max_by_key(|(_, e)| e.seq)
+        .map(|(p, e)| (p, e.fs_kick, e.ord))
 }
 
 /// Whether a KICK that keeps compute commands for the backlog worker takes a QID claim for a
@@ -1405,6 +1500,22 @@ const SKSM_GRAPH_CURSORS_OFF: usize = 0x8000;
 const SKSM_GRAPH_ITEMS_OFF: usize = 0x4000;
 const SKSM_SUPPORT_STAMP_OFF: usize = 0x300;
 
+/// M5 firmware owns two usage records per descriptor until both stages retire.
+/// Reserve the upper half of the graph's uncached, firmware-only TA support
+/// page. The GPU status pages live in the separately mapped render state.
+const M5_USAGE_BYTES: usize = 64;
+const M5_USAGE_BASE: usize = PAGE_SIZE / 2;
+const _: () = {
+    assert!(SKSM_SUPPORT_STAMP_OFF + 64 <= M5_USAGE_BASE);
+    assert!(M5_USAGE_BASE + SKSM_RENDER_SLOTS_MAX * 2 * M5_USAGE_BYTES <= PAGE_SIZE);
+};
+
+fn m5_render_usage(support: u64, slot: usize) -> (usize, [u64; 2]) {
+    let offset = M5_USAGE_BASE + slot * 2 * M5_USAGE_BYTES;
+    let ta = support + offset as u64;
+    (offset, [ta, ta + M5_USAGE_BYTES as u64])
+}
+
 /// End of the M5 render graphs' control rings in the canonical range (`SksmRenderLayout`).
 const M5_RENDER_CTRL_END: u64 = 0x81_0000_0000 + 32 * 0x0800_0000;
 
@@ -1953,6 +2064,62 @@ pub(crate) const fn tvb_step(
     }
 }
 
+/// G17P: automatic tiler heap target from firmware's high-water page count
+/// (`Control.max_pages`), matching stock `automatic_target_for` (`g17/buffer.rs:337-354`):
+/// once twice the observed peak no longer fits, reserve three times it up to the normal max.
+pub(crate) const fn g17p_tvb_auto_target(used_pages: usize, current: usize) -> Option<usize> {
+    const MAX: usize = cmd::G17P_PB_NORMAL_BLOCKS;
+    const PAGES: usize = cmd::G17P_PB_BLOCK_PAGES;
+    if current >= MAX {
+        return None;
+    }
+    let need = used_pages.saturating_mul(2).div_ceil(PAGES);
+    let need = if need > MAX { MAX } else { need };
+    if need <= current {
+        return None;
+    }
+    let target = used_pages.saturating_mul(3).div_ceil(PAGES);
+    Some(if target > MAX { MAX } else { target })
+}
+
+/// Optional G17P automatic growth decision: unlike mandatory mesh growth, an automatic
+/// growth also respects deferral and device memory headroom when the pair is idle, so it
+/// never starves mandatory allocations or fails a render on OOM/ENOSPC.
+pub(crate) const fn tvb_auto_step(
+    blocks: usize,
+    target: usize,
+    idle: bool,
+    deferred: bool,
+    admitted: bool,
+) -> TvbStep {
+    if blocks >= target || deferred {
+        TvbStep::Hold
+    } else if !admitted {
+        TvbStep::Defer
+    } else {
+        TvbStep::Grow { idle }
+    }
+}
+
+/// Only whole extensions count. Speculative growth may stop short on
+/// memory or VA pressure. A failed first chunk still reports the error.
+pub(crate) fn tvb_chunks(
+    want: usize,
+    partial: bool,
+    mut allocate: impl FnMut(usize) -> Result,
+) -> Result {
+    let mut left = want;
+    while left != 0 {
+        let n = left.min(TVB_EXTENSION_BLOCKS);
+        match allocate(n) {
+            Ok(()) => left -= n,
+            Err(e) if partial && left < want && (e == ENOMEM || e == ENOSPC) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Tiler heap extensions mapped in `vm` and not yet in their graph: each leaves `vm` before it
 /// is freed.
 struct PendingExtensions<'a> {
@@ -1960,10 +2127,23 @@ struct PendingExtensions<'a> {
     exts: KVec<GrownObj>,
 }
 
+impl PendingExtensions<'_> {
+    fn commit(mut self, growth: &mut tvb::Growth, added: usize) {
+        for ext in core::mem::take(&mut self.exts) {
+            if let Err(PushError(ext)) = growth.exts.push_within_capacity(ext) {
+                // Unreachable after reserve and the backing count recheck.
+                // A published block must stay pinned.
+                core::mem::forget(ext);
+            }
+        }
+        growth.grown += added;
+    }
+}
+
 impl Drop for PendingExtensions<'_> {
     fn drop(&mut self) {
-        for ext in self.exts.iter() {
-            self.vm.unmap_internal_ranges(&[(ext.gva, ext.bytes)]);
+        while let Some(ext) = self.exts.pop() {
+            ext.discard(self.vm);
         }
     }
 }
@@ -1973,13 +2153,15 @@ impl Drop for PendingExtensions<'_> {
 #[derive(Copy, Clone)]
 pub(crate) struct SksmRenderLayout {
     is_m5: bool,
+    pb: cmd::PbLayout,
     cbase: u64,
     ctrl_base: u64,
     pool_gva: u64,
 }
 
 impl SksmRenderLayout {
-    pub(crate) fn new(is_m5: bool, pair_idx: u32) -> Self {
+    pub(crate) fn new(pb: cmd::PbLayout, pair_idx: u32) -> Self {
+        let is_m5 = pb.m5;
         let slot = u64::from(pair_idx) & 31;
         /* Compact-window layout inside [0x10_0200_0000 .. 0x10_4200_0000) (32 x 32 MiB slices,
          * cleanly inside Mesa's reserved [0x10_0200_0000 .. 0x10_8000_0000) G17P arena and
@@ -2000,6 +2182,7 @@ impl SksmRenderLayout {
         };
         Self {
             is_m5,
+            pb,
             cbase,
             ctrl_base,
             pool_gva,
@@ -2009,11 +2192,7 @@ impl SksmRenderLayout {
     /// Bytes of the PB page list aliased into the client VM.
     #[inline]
     pub(crate) fn pb_page_bytes(&self) -> u64 {
-        if self.is_m5 {
-            0x4000
-        } else {
-            0x10000
-        }
+        self.pb.page_bytes as u64
     }
 
     /// Render slots: descriptors, state and target records (`sksm_render_slots`).
@@ -2065,7 +2244,10 @@ impl SksmRenderLayout {
                 slots * SKSM_STATE_SLOT_STRIDE as u64,
             ),
             RendObj::PbPageList => (self.cbase, self.pb_page_bytes()),
-            RendObj::Metrics => (self.cbase + 0x0002_0000, PAGE_SIZE as u64),
+            RendObj::Metrics => {
+                let off = if self.is_m5 { 0x30000 } else { 0x20000 };
+                (self.cbase + off, PAGE_SIZE as u64)
+            }
             RendObj::PbScratch => (self.cbase + 0x0004_0000, 4 * PAGE_SIZE as u64),
             RendObj::PbDiscard => (self.cbase + 0x0006_0000, 2 * PAGE_SIZE as u64),
             RendObj::Tvb => {
@@ -2438,11 +2620,27 @@ impl SksmPoolLayout {
     /// (`ComputePool::initialize_control`, g17/freelist.rs:1190-1220, 1279-1285).
     fn reinstall_g17p(&self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj) {
         let mut completed = [0u8; 8];
-        let mut state = [0u8; 0x40];
         // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `0x54 + 8` is inside its first 0x80.
         unsafe {
             shim::flush_inval_range(fl_ctrl.cpu.add(0x40), 64);
             core::ptr::copy_nonoverlapping(fl_ctrl.cpu.add(0x54), completed.as_mut_ptr(), 8);
+        }
+        self.reinstall_g17p_completed(fw, fl_slot, fl_ctrl, fl_state, completed);
+    }
+
+    /// As `reinstall_g17p`, with the control's firmware-completed counter (+0x54) set to
+    /// `completed` (little endian) and the free-list state kept.
+    fn reinstall_g17p_completed(
+        &self,
+        fw: &Firmware,
+        fl_slot: u32,
+        fl_ctrl: &FwObj,
+        fl_state: &FwObj,
+        completed: [u8; 8],
+    ) {
+        let mut state = [0u8; 0x40];
+        // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `0x54 + 8` is inside its first 0x80.
+        unsafe {
             let cs = core::slice::from_raw_parts_mut(fl_ctrl.cpu, 0x80);
             cmd::encode_sksm_freelist_g17p(
                 cs,
@@ -2524,11 +2722,13 @@ pub(crate) struct SksmComputeGraph {
     grown_pool: Option<GrownPool>,
     fl_slot: u32,
     fl_gen: u64,
+    /// A compute kick ran since the pool in use was installed, so firmware has seen its free list.
+    pool_used: bool,
     item_prod: u32,
     desc_slots: usize,
     rec_item_end: [Option<u32>; SKSM_COMP_REC_SLOTS],
     desc_item_end: [Option<u32>; SKSM_COMP_DESC_SLOTS],
-    last_target_stamp: u32,
+    last_target_stamp: Option<u32>,
     submitted: u64,
     /// Since when (ns) a command has waited for a WorkNode (`claim_sksm_wn`).
     wn_since: Option<u64>,
@@ -3643,11 +3843,18 @@ impl SksmComputeGraph {
             return stopped;
         }
         let killed = self.kill_cookie != 0;
+        let restarted = cur_rgen > self.quarantine_rgen;
         quarantine_settled(
             killed,
             killed && was_killed(self.kill_cookie),
-            || self.is_drained(),
-            cur_rgen > self.quarantine_rgen,
+            || self.is_drained() && self.pool_settled(),
+            restarted,
+            stopped,
+        ) && compute_quarantine_pool_settled(
+            self.is_m5,
+            self.pool_used,
+            || self.is_drained() && self.freelist_counters_settled(),
+            restarted,
             stopped,
         )
     }
@@ -3685,16 +3892,29 @@ impl SksmComputeGraph {
         self.map_ranges(vm, false)?;
         /* Then, in `create`'s order, the freelist over the re-seeded pool tables (the previous
          * owner's was handed back with FreeListRelease when the graph was returned, or never
-         * ran anything). G17P encodes and installs it as a fresh graph has it. M5 writes the
-         * control header and the page-pool row as a fresh pool has them, carrying the
-         * firmware-completed counter, as stock re-arms a compute pool for its next owner
-         * (`g17/queue/compute.rs` `Queue::rearm`; `g17/freelist.rs` `ComputePool::write_pages`):
-         * the previous owner's firmware cursors in them no longer describe the re-seeded tables. */
+         * ran anything). M5 carries over the firmware-completed counter and host submitted state,
+         * while G17P reconciles `fl_ctrl + 0x54` (completed) to `fl_state + 0` (submitted) — a
+         * no-op after a settled return, and prevents a graph recycled from quarantine after a GPU
+         * restart (`restarted == true`) from carrying an unsettled counter mismatch into every
+         * subsequent owner (`ensure_m5_render_pool` uses the same reconciliation). */
         let pool = self.layout().pool();
         if self.is_m5 {
             pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         } else {
-            pool.install(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
+            let mut submitted = [0u8; 8];
+            // SAFETY: `fl_state` is a 16 KiB coherent DMA page; the host submitted counter is
+            // its first u64, little endian.
+            unsafe {
+                shim::flush_inval_range(self.fl_state.cpu, 64);
+                core::ptr::copy_nonoverlapping(self.fl_state.cpu, submitted.as_mut_ptr(), 8);
+            }
+            pool.reinstall_g17p_completed(
+                &self.fw,
+                self.fl_slot,
+                &self.fl_ctrl,
+                &self.fl_state,
+                submitted,
+            );
         }
         self.fw.sync_and_tlbi_fw();
         /* The record's work slot word goes with each owner change (`set_context`), whether or
@@ -3984,11 +4204,12 @@ impl SksmComputeGraph {
             grown_pool: None,
             fl_slot,
             fl_gen: 1,
+            pool_used: false,
             item_prod: 0,
             desc_slots,
             rec_item_end: [None; SKSM_COMP_REC_SLOTS],
             desc_item_end: [None; SKSM_COMP_DESC_SLOTS],
-            last_target_stamp: 0,
+            last_target_stamp: None,
             submitted: 0,
             wn_since: None,
             room_since: None,
@@ -4141,15 +4362,23 @@ impl SksmComputeGraph {
         let obj = GrownObj::new_pool(ddev, &self.fw, vm, bytes as u64)?;
         let gva = obj.gva;
         let pool = SksmPoolLayout::m5_with_blocks(board, false, gva, geometry.blocks);
+        let mut released = false;
         let installed = pool.seed_tables(obj.mem()).and_then(|()| {
-            if self.submitted > 0 && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
-                return Err(EIO);
+            if self.pool_used {
+                if !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
+                    return Err(EIO);
+                }
+                released = true;
             }
             Ok(())
         });
         if let Err(e) = installed {
             vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
             return Err(e);
+        }
+        if released {
+            self.fl_gen = next_freelist_gen(self.fl_gen);
+            self.pool_used = false;
         }
         pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         self.fw.sync_and_tlbi_fw();
@@ -4187,21 +4416,30 @@ impl SksmComputeGraph {
         if self.pool_blocks() >= blocks {
             return Ok(());
         }
-        if !self.is_drained() {
+        if !self.is_drained() || !self.pool_settled() {
             return Err(EAGAIN);
         }
         let bytes = SksmPoolLayout::g17p_with_blocks(false, 0, blocks).total as u64;
         let obj = GrownObj::new_g17p_pool(ddev, &self.fw, vm, bytes)?;
         let pool = SksmPoolLayout::g17p_with_blocks(false, obj.gva, blocks);
+        let mut released = false;
         let installed = pool.seed_tables(obj.mem()).and_then(|()| {
-            if self.submitted > 0 && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
-                return Err(EIO);
+            if self.pool_used {
+                if !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
+                    return Err(EIO);
+                }
+                released = true;
             }
             Ok(())
         });
         if let Err(e) = installed {
             vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
             return Err(e);
+        }
+        if released {
+            self.fl_gen = next_freelist_gen(self.fl_gen);
+            self.needs_reconfig = true;
+            self.pool_used = false;
         }
         pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         self.fw.sync_and_tlbi_fw();
@@ -4232,7 +4470,8 @@ impl SksmComputeGraph {
     /// `fl_gen`, forget the records' item ends, configure the queue again, and give an M5 graph
     /// its default pool back.
     fn reset_for_pool(&mut self) {
-        self.fl_gen = self.fl_gen.wrapping_add(1).max(1);
+        self.fl_gen = next_freelist_gen(self.fl_gen);
+        self.pool_used = false;
         self.rec_item_end = [None; SKSM_COMP_REC_SLOTS];
         self.desc_item_end = [None; SKSM_COMP_DESC_SLOTS];
         self.needs_reconfig = true;
@@ -4264,7 +4503,7 @@ impl SksmComputeGraph {
             }
             QuarantineExit::Keep => fw.quarantine_sksm_comp_graph(g),
             QuarantineExit::Recycle => {
-                if g.submitted > 0 && !g.ctx.release_freelist(g.fl_gen, g.fl_slot) {
+                if g.pool_used && !g.ctx.release_freelist(g.fl_gen, g.fl_slot) {
                     g.held_until_stop = true;
                     fw.quarantine_sksm_comp_graph(g);
                     return;
@@ -4273,7 +4512,7 @@ impl SksmComputeGraph {
                 g.reset_for_pool();
                 g.unbind_pinned_vm();
                 /* Firmware runs nothing of its work any more. */
-                g.last_target_stamp = 0;
+                g.last_target_stamp = None;
                 g.kill_cookie = 0;
                 drop(g.quarantine_claim.take());
                 /* Its kicks ran: firmware bound the queue to the quarantined owner's context,
@@ -4293,8 +4532,46 @@ impl SksmComputeGraph {
         if !self.items_consumed() {
             return false;
         }
-        self.last_target_stamp == 0
-            || self.stored_stamp().wrapping_sub(self.last_target_stamp) < 0x8000_0000
+        let Some(target) = self.last_target_stamp else {
+            return true;
+        };
+        target_stamp_drained(self.stored_stamp(), Some(target), self.is_m5)
+    }
+
+    /// Whether firmware's completed counter (`fl_ctrl + 0x54` on G17P, `+ 0x74` on M5) matches
+    /// the host's submitted counter (`fl_state + 0`), read twice with acquire fences so a torn
+    /// unaligned 8-byte carry cannot pass (stock `ComputePool::counters_settled`,
+    /// g17/freelist.rs:1264-1280).
+    fn freelist_counters_settled(&self) -> bool {
+        let completed_off = if self.is_m5 { 0x74 } else { 0x54 };
+        let read_completed = || -> [u8; 8] {
+            let mut bytes = [0u8; 8];
+            // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `completed_off + 8 <= 0x80`.
+            unsafe {
+                shim::flush_inval_range(self.fl_ctrl.cpu.add(0x40), 64);
+                let ptr = self.fl_ctrl.cpu.add(completed_off);
+                for (i, b) in bytes.iter_mut().enumerate() {
+                    *b = core::ptr::read_volatile(ptr.add(i));
+                }
+            }
+            bytes
+        };
+        // SAFETY: `fl_state` is a 16 KiB coherent DMA page; offset 0 holds the u64 submitted count.
+        let submitted = unsafe {
+            shim::flush_inval_range(self.fl_state.cpu, 64);
+            u64::from_le(core::ptr::read_volatile(self.fl_state.cpu.cast::<u64>()))
+        };
+        core::sync::atomic::fence(Ordering::Acquire);
+        let first = read_completed();
+        core::sync::atomic::fence(Ordering::Acquire);
+        let second = read_completed();
+        core::sync::atomic::fence(Ordering::Acquire);
+        u64::from_le_bytes(first) == submitted && second == first
+    }
+
+    /// Whether this graph's free-list pool is safe for immediate `FreeListRelease` on G17P.
+    fn pool_settled(&self) -> bool {
+        self.is_m5 || !self.pool_used || self.freelist_counters_settled()
     }
 
     /// Firmware consumed every item published on the queue (its done and read cursors).
@@ -4330,15 +4607,18 @@ impl SksmComputeGraph {
     /// stamp, `StampSlot::compute_fault`) and still holds commands of it that never run
     /// (`compute_fault_pending`).
     fn fault_pending(&self, fault: Option<u32>) -> bool {
+        let Some(target) = self.last_target_stamp else {
+            return false;
+        };
         fault.is_some()
             && self.submitted != 0
-            && compute_fault_pending(
-                fault,
-                self.items_consumed(),
-                self.stored_stamp(),
-                self.last_target_stamp,
-            )
+            && compute_fault_pending(fault, self.items_consumed(), self.stored_stamp(), target)
     }
+}
+
+/// Whether a graph with optional last target stamp has drained past it.
+pub(crate) fn target_stamp_drained(cur: u32, target: Option<u32>, is_m5: bool) -> bool {
+    target.is_none_or(|t| crate::target::stamp_passed(cur, t, is_m5))
 }
 
 /// Whether a compute queue's commands still wait on a failure the firmware reported: stock's
@@ -4466,9 +4746,9 @@ pub(crate) struct SksmRenderGraph {
     records: FwObj,
     /// The context the TA and FS records name and the one still bound by firmware.
     pub(crate) ctx: ContextBinding<Arc<SksmContext>>,
-    pb_graph: FwObj,
+    pb_graph: Arc<FwObj>,
     pb_page_list_client: u64,
-    pb_page_bytes: u64,
+    pb_layout: cmd::PbLayout,
     metrics: FwObj,
     metrics_client_gva: u64,
     pb_scratch_gva: u64,
@@ -4477,12 +4757,9 @@ pub(crate) struct SksmRenderGraph {
     tvb_blocks: usize,
     tvb_blk_bytes: usize,
     tvb_stride: u64,
-    /// M5: optional binding-local extension in the VM's own target window.
-    m5_tvb: Option<GrownObj>,
-    /// G17P: tiler heap extensions past the bulk's blocks (`grow_tvb`), mapped only in the VM the
-    /// graph is bound to; `unbind_vm` frees them. `tvb_grown` counts their blocks.
-    tvb_growth: KVec<GrownObj>,
-    tvb_grown: usize,
+    /// Shared with the SKSM event worker from first render publication until release.
+    tvb_growth: Arc<Mutex<tvb::Growth>>,
+    tvb_published: bool,
     /// Last failed M5 promotion or G17P busy growth. The next attempt waits
     /// `TVB_GROWTH_RETRY` from then.
     tvb_deferred: Option<Instant<Monotonic>>,
@@ -4514,7 +4791,7 @@ pub(crate) struct SksmRenderGraph {
     fs_item_prod: u32,
     ta_rec_item_end: [Option<u32>; SKSM_RENDER_REC_SLOTS],
     fs_rec_item_end: [Option<u32>; SKSM_RENDER_REC_SLOTS],
-    last_target_stamp: u32,
+    last_target_stamp: Option<u32>,
     submitted: u64,
     /// Since when (ns) a command has waited for a WorkNode (`claim_sksm_wn`).
     wn_since: Option<u64>,
@@ -4656,7 +4933,7 @@ impl Drop for RenderQids {
 impl SksmRenderGraph {
     #[inline]
     fn layout(&self) -> SksmRenderLayout {
-        SksmRenderLayout::new(self.is_m5, crate::fw::sksm_render_pair_of(self.ta_qid))
+        SksmRenderLayout::new(self.pb_layout, crate::fw::sksm_render_pair_of(self.ta_qid))
     }
 
     /// Every client-VM range this graph maps (from `SKSM_RENDER_MAPS`).
@@ -4680,7 +4957,7 @@ impl SksmRenderGraph {
             RendObj::State => MapPages::Pages(&bulk()?.state_obj.pages),
             RendObj::PbPageList => MapPages::Pages(
                 self.pb_graph
-                    .pages_slice(0x8000, self.pb_page_bytes as usize),
+                    .pages_slice(self.pb_layout.pages_off, self.pb_layout.page_bytes),
             ),
             RendObj::Metrics => MapPages::Pages(&self.metrics.pages),
             RendObj::PbScratch => MapPages::Pages(bulk()?.pb_aux.range(0, 4 * PAGE_SIZE)?),
@@ -4834,15 +5111,23 @@ impl SksmRenderGraph {
         let bytes = SksmPoolLayout::g17p_with_blocks(true, 0, blocks).total as u64;
         let obj = GrownObj::new_g17p_pool(ddev, &self.fw, vm, bytes)?;
         let pool = SksmPoolLayout::g17p_with_blocks(true, obj.gva, blocks);
+        let mut released = false;
         let installed = pool.seed_tables(obj.mem()).and_then(|()| {
-            if self.plan_pool_used && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
-                return Err(EIO);
+            if self.plan_pool_used {
+                if !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
+                    return Err(EIO);
+                }
+                released = true;
             }
             Ok(())
         });
         if let Err(e) = installed {
             vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
             return Err(e);
+        }
+        if released {
+            self.fl_gen = next_freelist_gen(self.fl_gen);
+            self.needs_reconfig = true;
         }
         pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         self.fw.sync_and_tlbi_fw();
@@ -4899,12 +5184,16 @@ impl SksmRenderGraph {
         let obj = GrownObj::new_render_pool(ddev, &self.fw, vm, bytes)?;
         let pool =
             SksmPoolLayout::m5_with_blocks(crate::chip::m5_board(), true, obj.gva, geometry.blocks);
+        let mut released = false;
         let installed = if pool.total as u64 != bytes {
             Err(EINVAL)
         } else {
             pool.seed_tables(obj.mem()).and_then(|()| {
-                if self.plan_pool_used && !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
-                    return Err(EIO);
+                if self.plan_pool_used {
+                    if !self.ctx.release_freelist(self.fl_gen, self.fl_slot) {
+                        return Err(EIO);
+                    }
+                    released = true;
                 }
                 Ok(())
             })
@@ -4912,6 +5201,10 @@ impl SksmRenderGraph {
         if let Err(e) = installed {
             vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
             return Err(e);
+        }
+        if released {
+            self.fl_gen = next_freelist_gen(self.fl_gen);
+            self.needs_reconfig = true;
         }
         if self.plan_pool.is_some() {
             pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
@@ -4945,21 +5238,45 @@ impl SksmRenderGraph {
         Ok(())
     }
 
+    /// Publish once per binding, before firmware can see a render. Recovery may
+    /// replay a published pair, so the request's halt count follows the device.
+    fn publish_tvb(&self, vm: &Arc<Vm>) {
+        self.fw.register_tvb(
+            self.pb_slot,
+            tvb::Owner {
+                token: self.pb_token,
+                asid: self.mapped_asid,
+                generation: vm.asid_generation(),
+                vm: vm.clone(),
+                pb: self.pb_graph.clone(),
+                pb_layout: self.pb_layout,
+                growth: self.tvb_growth.clone(),
+            },
+        );
+    }
+
+    /// Exclude the worker's cursor snapshot and commit before resetting or recycling
+    /// the PB. A worker still mapping an extension owns only private, pinned state.
+    fn unpublish_tvb(&mut self) {
+        if self.tvb_published {
+            let _growth = self.tvb_growth.lock();
+            self.fw.unregister_tvb(self.pb_slot, self.pb_token);
+            self.tvb_published = false;
+        }
+    }
+
     /// Remove every mapping of this graph from `vm`, and free its grown target objects, tiler
     /// heap extensions and M5 render pool, which only `vm` maps: the graph leaves `vm` only once
     /// no render may use them. The next `bind_vm` re-encodes the PB graph for the bulk's blocks
     /// alone. Never allocates.
     pub(crate) fn unbind_vm(&mut self, vm: &Vm) {
+        self.unpublish_tvb();
         vm.unmap_internal_ranges(&self.client_ranges());
         self.targets.release(vm);
-        for ext in self.tvb_growth.iter() {
-            vm.unmap_internal_ranges(&[(ext.gva, ext.bytes)]);
-        }
-        if let Some(ext) = self.m5_tvb.take() {
+        let growth = core::mem::take(&mut *self.tvb_growth.lock());
+        for ext in growth.exts {
             ext.discard(vm);
         }
-        self.tvb_growth.clear();
-        self.tvb_grown = 0;
         if let Some(pool) = self.plan_pool.take() {
             vm.unmap_internal_ranges(&[(pool.obj.gva, pool.obj.bytes)]);
         }
@@ -5022,7 +5339,7 @@ impl SksmRenderGraph {
         let busy = if self.is_drained() {
             None
         } else {
-            Some(self.last_target_stamp)
+            self.last_target_stamp
         };
         self.targets.ensure(ddev, &self.fw, vm, layout, busy)
     }
@@ -5049,7 +5366,7 @@ impl SksmRenderGraph {
     const M5_PB_RESET: usize = 0x360;
 
     fn m5_pb_word(&self, off: usize) -> u32 {
-        // SAFETY: aligned words of the 0xc000-byte M5 PB allocation, kept by this graph.
+        // SAFETY: aligned words of the M5 PB control, kept by this graph.
         unsafe {
             u32::from_le(core::ptr::read_volatile(
                 self.pb_graph.cpu.add(off).cast::<u32>(),
@@ -5061,77 +5378,102 @@ impl SksmRenderGraph {
         [0x300, 0x304, 0x308, Self::M5_PB_RESET].map(|o| self.m5_pb_word(o))
     }
 
+    /// M5 busy growth belongs to firmware. Sample only on the next
+    /// submission after exact retirement, keeping the peak across handoff.
+    fn idle_heap_target(&self) -> Option<usize> {
+        if !self.is_drained() {
+            return None;
+        }
+        let peak = self.m5_pb_word(Self::M5_PB_PEAK_PAGES);
+        self.pb_layout.m5_idle_target(peak, self.tvb_blocks)?;
+        let blocks = self.tvb_blocks + self.tvb_growth.try_lock()?.grown;
+        let target = self.pb_layout.m5_idle_target(peak, blocks)?;
+        if self
+            .tvb_deferred
+            .is_some_and(|t| Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY)
+        {
+            return None;
+        }
+        Some(target)
+    }
+
     /// Queue lock, no stamps pending and both item rings drained, or after
     /// release acknowledgment. No engine can take a block during this update.
-    fn install_idle_heap(&self, extra: Option<u64>, read: usize) {
+    fn install_idle_heap(
+        &self,
+        blocks: usize,
+        added: impl ExactSizeIterator<Item = u64>,
+        read: usize,
+    ) {
         let base = self.pb_graph.cpu;
-        // SAFETY: the first 0x8000 bytes are private to this drained pair.
-        // The client-visible 0x4000-byte page list follows, 77 * 16 words at most.
-        let header = unsafe { core::slice::from_raw_parts_mut(base, 0x8000) };
-        let (total, pages) = cmd::m5_idle_heap(
-            header,
-            self.tvb_gva,
-            extra,
-            self.tvb_stride,
-            read,
-            |i, p| {
-                // SAFETY: aligned page-list word within the bounds above.
-                unsafe {
-                    core::ptr::write_volatile(base.add(0x8000 + i * 4).cast::<u32>(), p.to_le())
-                }
-            },
-        );
+        let layout = self.pb_layout;
+        let off = layout.pages_off;
+        // SAFETY: the private state and block table end at the first client page.
+        let header = unsafe { core::slice::from_raw_parts_mut(base, off) };
+        let (total, pages) = layout.m5_idle_heap(header, blocks, added, read, |i, p| {
+            // SAFETY: every inventory slot has space for all its aligned page words.
+            unsafe { core::ptr::write_volatile(base.add(off + i * 4).cast::<u32>(), p.to_le()) }
+        });
         self.pb_graph.clean_range(0, 0xc0);
-        self.pb_graph.clean_range(0x4000, cmd::M5_PB_CAPACITY * 8);
-        self.pb_graph.clean_range(
-            0x8000,
-            cmd::M5_PB_NORMAL_BLOCKS * cmd::M5_PB_BLOCK_PAGES * 4,
-        );
+        self.pb_graph.clean_range(0x4000, layout.slots * 8);
+        self.pb_graph.clean_range(off, layout.page_bytes);
+        shim::dsb_sy();
         put_u32(header, 0x300, total);
         self.pb_graph.clean_range(0x300, 64);
+        shim::dsb_sy();
         put_u32(header, 0x304, total);
         self.pb_graph.clean_range(0x300, 64);
+        shim::dsb_sy();
         self.fw
             .sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
     }
 
-    /// One optional extension per binding. Failures leave the initial heap
-    /// usable. No allocation or mapping under the recovery gate.
+    /// Size the extension under the same lock as firmware growth. Recheck
+    /// both the inventory and the pinned backing after mapping the new blocks.
     fn promote_idle_heap(
         &mut self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         vm: &Vm,
         generation: u64,
-        before: [u32; 4],
+        target: usize,
     ) -> Result {
-        const N: usize = cmd::M5_PB_NORMAL_BLOCKS - cmd::M5_TVB_BLOCKS;
-        if !cmd::m5_idle_inventory(before) {
-            return Err(EAGAIN);
-        }
-        let bytes = (N * self.tvb_blk_bytes) as u64;
-        // Leave one eighth of the device budget free for mandatory allocations.
-        if !ddev.registration_data_with(|reg| {
-            let limit = reg.ledger.device_limit();
-            reg.ledger.device_used().saturating_add(bytes) <= limit - limit / 8
-        }) {
-            return Err(ENOMEM);
-        }
-        let ext =
-            GrownObj::new_m5_blocks(ddev, &self.fw, vm, N, self.tvb_blk_bytes, self.tvb_stride)?;
-        let gva = ext.gva;
-        let gate = self.fw.kick_gate(true).ok().flatten();
-        if gate.is_none()
+        let (before, blocks) = {
+            let growth = self.tvb_growth.lock();
+            let before = self.m5_inventory();
+            let blocks = self.tvb_blocks + growth.grown;
+            if target <= blocks
+                || target > self.pb_layout.slots / 3
+                || !self.pb_layout.m5_idle_inventory(before, blocks)
+            {
+                return Err(EAGAIN);
+            }
+            (before, blocks)
+        };
+        let want = target - blocks;
+        let (made, added) = self.prepare_extensions(ddev, vm, want, true)?;
+        let mut growth = self.tvb_growth.lock();
+        let _gate = self.fw.kick_gate(true)?.ok_or(EAGAIN)?;
+        if self.tvb_blocks + growth.grown != blocks
             || !self.fw.is_healthy()
             || self.fw.reset_generation() != generation
             || !self.is_drained()
             || self.m5_inventory() != before
         {
-            drop(gate);
-            ext.discard(vm);
             return Err(EAGAIN);
         }
-        self.m5_tvb = Some(ext);
-        self.install_idle_heap(Some(gva), before[2] as usize);
+        // The unchanged backing count also preserves the reserved extension slots.
+        made.commit(&mut growth, added.len());
+        self.install_idle_heap(blocks, added.iter().copied(), before[2] as usize);
+        if added.len() < want {
+            self.tvb_deferred = Some(Instant::<Monotonic>::now());
+        }
+        // Start a fresh high-water sample only after the worker consumed it.
+        // SAFETY: aligned control word of the drained graph under the kick gate.
+        unsafe {
+            let reset = self.pb_graph.cpu.add(Self::M5_PB_RESET);
+            core::ptr::write_volatile(reset.cast(), 1u32.to_le());
+        }
+        shim::dsb_sy();
         Ok(())
     }
 
@@ -5155,32 +5497,66 @@ impl SksmRenderGraph {
         vm: &Vm,
         required: usize,
         idle: bool,
+        mandatory: bool,
     ) -> Result {
-        let blocks = self.tvb_blocks + self.tvb_grown;
+        let blocks = self.tvb_blocks + self.tvb_growth.lock().grown;
         if blocks >= required {
             return Ok(());
         }
         let want = required - blocks;
+        let strict = idle && mandatory;
         let now = Instant::<Monotonic>::now();
-        let grown = self.append_tvb(ddev, vm, blocks, want, idle);
+        let grown = self.append_tvb(ddev, vm, blocks, want, idle, strict);
         if !matches!(grown, Ok(true)) {
             self.tvb_deferred = Some(now);
         }
         match grown {
-            Err(_) if !idle => Ok(()),
+            Err(_) if !strict => Ok(()),
             grown => grown.map(|_| ()),
         }
     }
 
-    /// G17P: what a render with mesh shading does about the tiler heap before it runs, as stock
-    /// plans `host_growth_target` (`tvb_step`). Never allocates; a busy growth the device's memory
-    /// does not admit is noted (`tvb_deferred`) and not tried again for `TVB_GROWTH_RETRY`.
+    /// G17P: read firmware's high-water page count (`Control.max_pages`) and return the automatic
+    /// tiler heap target when twice the peak no longer fits. Checks every render during early
+    /// binding warm-up and every eighth render thereafter while below `G17P_PB_NORMAL_BLOCKS`.
+    fn g17p_auto_tvb_target(&self) -> Option<usize> {
+        let blocks = self.tvb_blocks + self.tvb_growth.lock().grown;
+        if blocks >= cmd::G17P_PB_NORMAL_BLOCKS {
+            return None;
+        }
+        let since_bind = self.submitted.wrapping_sub(self.binding_start);
+        if since_bind == 0 || (since_bind >= 8 && since_bind % 8 != 0) {
+            return None;
+        }
+        if self
+            .tvb_deferred
+            .is_some_and(|t| Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY)
+        {
+            return None;
+        }
+        // SAFETY: `pb_graph` covers `G17P_PB_CONTROL + 0x80`; firmware writes `max_pages` at +0x40.
+        let used_pages = unsafe {
+            shim::flush_inval_range(self.pb_graph.cpu.add(cmd::G17P_PB_MAX_PAGES_OFF), 64);
+            u32::from_le(core::ptr::read_volatile(
+                self.pb_graph
+                    .cpu
+                    .add(cmd::G17P_PB_MAX_PAGES_OFF)
+                    .cast::<u32>(),
+            ))
+        };
+        g17p_tvb_auto_target(used_pages as usize, blocks)
+    }
+
+    /// G17P: what a render does about the tiler heap before it runs, as stock plans
+    /// `host_growth_target` (`tvb_step` / `tvb_auto_step`). Never allocates; a growth the device's
+    /// memory does not admit is noted (`tvb_deferred`) and not tried again for `TVB_GROWTH_RETRY`.
     fn tvb_growth(
         &mut self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         required: usize,
+        mandatory: bool,
     ) -> TvbStep {
-        let blocks = self.tvb_blocks + self.tvb_grown;
+        let blocks = self.tvb_blocks + self.tvb_growth.lock().grown;
         if blocks >= required {
             return TvbStep::Hold;
         }
@@ -5190,21 +5566,73 @@ impl SksmRenderGraph {
             .tvb_deferred
             .is_some_and(|t| now - t < TVB_GROWTH_RETRY);
         let bytes = ((required - blocks) * self.tvb_blk_bytes) as u64;
-        let admitted = idle
+        let admitted = (idle && mandatory)
             || ddev.registration_data_with(|reg| {
                 let limit = reg.ledger.device_limit();
                 reg.ledger.device_used().saturating_add(bytes) <= limit - limit / 8
             });
-        let step = tvb_step(blocks, required, idle, deferred, admitted);
+        let step = if mandatory {
+            tvb_step(blocks, required, idle, deferred, admitted)
+        } else {
+            tvb_auto_step(blocks, required, idle, deferred, admitted)
+        };
         if step == TvbStep::Defer {
             self.tvb_deferred = Some(now);
         }
         step
     }
 
+    /// Allocate without the growth lock or kick gate. PendingExtensions
+    /// owns all mappings until the generation and inventory are rechecked.
+    fn prepare_extensions<'a>(
+        &self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        vm: &'a Vm,
+        want: usize,
+        partial: bool,
+    ) -> Result<(PendingExtensions<'a>, KVec<u64>)> {
+        let count = want.div_ceil(TVB_EXTENSION_BLOCKS);
+        self.tvb_growth.lock().exts.reserve(count, GFP_KERNEL)?;
+        let mut made = PendingExtensions {
+            vm,
+            exts: KVec::with_capacity(count, GFP_KERNEL)?,
+        };
+        let mut added = KVec::with_capacity(want, GFP_KERNEL)?;
+        tvb_chunks(want, partial, |n| {
+            let allocate = if self.is_m5 {
+                // Admit each chunk against the ledger including earlier chunks.
+                let bytes = (n * self.tvb_blk_bytes) as u64;
+                if !ddev.registration_data_with(|reg| {
+                    let limit = reg.ledger.device_limit();
+                    limit == 0
+                        || reg.ledger.device_used().saturating_add(bytes) <= limit - limit / 8
+                }) {
+                    return Err(ENOMEM);
+                }
+                GrownObj::new_m5_blocks
+            } else {
+                GrownObj::new_blocks
+            };
+            let ext = allocate(ddev, &self.fw, vm, n, self.tvb_blk_bytes, self.tvb_stride)?;
+            let gva = ext.gva;
+            if let Err(PushError(ext)) = made.exts.push_within_capacity(ext) {
+                ext.discard(vm);
+                return Err(EIO);
+            }
+            for i in 0..n as u64 {
+                added
+                    .push_within_capacity(gva + i * self.tvb_stride)
+                    .map_err(|_| EIO)?;
+            }
+            Ok(())
+        })?;
+        Ok((made, added))
+    }
+
     /// Allocate up to `want` blocks for a heap of `blocks` blocks and add them to the PB graph
-    /// (`grow_tvb`). Whether the heap got all of them: an `idle` growth that stops short (out of
-    /// memory or of arena VA) fails with that error, a busy one keeps the whole extensions made.
+    /// (`grow_tvb`). Whether the heap got all of them: a `strict` idle growth that stops short
+    /// (out of memory or of arena VA) fails with that error; a busy or optional growth keeps the
+    /// whole extensions made.
     fn append_tvb(
         &mut self,
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
@@ -5212,45 +5640,21 @@ impl SksmRenderGraph {
         blocks: usize,
         want: usize,
         idle: bool,
+        strict: bool,
     ) -> Result<bool> {
-        let count = want.div_ceil(TVB_EXTENSION_BLOCKS);
-        self.tvb_growth.reserve(count, GFP_KERNEL)?;
-        let mut made = PendingExtensions {
-            vm,
-            exts: KVec::with_capacity(count, GFP_KERNEL)?,
-        };
-        let mut added = KVec::with_capacity(want, GFP_KERNEL)?;
-        while added.len() < want {
-            let n = (want - added.len()).min(TVB_EXTENSION_BLOCKS);
-            let ext = match GrownObj::new_blocks(
-                ddev,
-                &self.fw,
-                vm,
-                n,
-                self.tvb_blk_bytes,
-                self.tvb_stride,
-            ) {
-                Ok(ext) => ext,
-                /* Out of memory or of arena VA: keep the whole extensions made so far. */
-                Err(e) if (e == ENOMEM || e == ENOSPC) && !idle => break,
-                Err(e) => return Err(e),
-            };
-            let gva = ext.gva;
-            if let Err(PushError(ext)) = made.exts.push_within_capacity(ext) {
-                /* Unreachable: `count` extensions at most. */
-                vm.unmap_internal_ranges(&[(ext.gva, ext.bytes)]);
-                return Err(ENOMEM);
-            }
-            for i in 0..n as u64 {
-                added
-                    .push_within_capacity(gva + i * self.tvb_stride)
-                    .map_err(|_| ENOMEM)?;
-            }
-        }
-        if added.is_empty() {
-            return Ok(false);
-        }
+        let generation = self.fw.reset_generation();
+        let (made, added) = self.prepare_extensions(ddev, vm, want, !strict)?;
 
+        /* A firmware growth or recovery may have won the race during mapping.
+         * Drop the gate and mutex before PendingExtensions rolls anything back. */
+        let mut growth = self.tvb_growth.lock();
+        let _gate = self.fw.kick_gate(true)?.ok_or(EAGAIN)?;
+        if !self.fw.is_healthy()
+            || self.fw.reset_generation() != generation
+            || self.tvb_blocks + growth.grown != blocks
+        {
+            return Err(EAGAIN);
+        }
         let size = self.pb_graph.size;
         // SAFETY: `pb_graph` is the G17P PB graph `create` encoded, `size` bytes; this queue holds
         // the pair. The block table and control are read as firmware last wrote them.
@@ -5268,34 +5672,33 @@ impl SksmRenderGraph {
         if grown.pages.is_some() {
             self.pb_graph.clean_range(0, 0xc0);
             self.pb_graph
-                .clean_range(cmd::G17P_PB_PAGE_LIST, self.pb_page_bytes as usize);
+                .clean_range(cmd::G17P_PB_PAGE_LIST, self.pb_layout.page_bytes);
         }
         /* The blocks are in the table before the inventory names them: `total`, then
          * `committed`. */
+        shim::dsb_sy();
         put_u32(pb, cmd::G17P_PB_CONTROL, grown.total);
         self.pb_graph.clean_range(cmd::G17P_PB_CONTROL, 64);
+        shim::dsb_sy();
         put_u32(pb, cmd::G17P_PB_CONTROL + 4, grown.total);
         self.pb_graph.clean_range(cmd::G17P_PB_CONTROL, 64);
+        shim::dsb_sy();
         if let Some(pages) = grown.pages {
             self.fw
                 .sksm_install_pb_desc(self.pb_slot, self.pb_page_list_client, pages);
         }
-        for ext in core::mem::take(&mut made.exts) {
-            if let Err(PushError(ext)) = self.tvb_growth.push_within_capacity(ext) {
-                /* Unreachable: reserved above. The PB graph names its blocks now. */
-                core::mem::forget(ext);
-            }
-        }
-        self.tvb_grown += added.len();
+        made.commit(&mut growth, added.len());
         Ok(added.len() == want)
     }
 
     /// GPU VA and kernel address of the records object renders use: a grown one, or `bulk`'s.
     #[inline]
-    fn records_in_use(&self, bulk: &SksmRenderBulk) -> (u64, *mut u8) {
-        self.targets
-            .records()
-            .unwrap_or((self.target_rec_gva, bulk.target_rec.cpu))
+    fn records_in_use(&self, bulk: &SksmRenderBulk) -> (u64, *mut u8, usize) {
+        self.targets.records().unwrap_or((
+            self.target_rec_gva,
+            bulk.target_rec.cpu,
+            bulk.target_rec.size,
+        ))
     }
 
     /// GPU VA of the TPC object renders use.
@@ -5392,15 +5795,15 @@ impl SksmRenderGraph {
         if self.is_m5 {
             /* M5: the client-writable page list only; firmware's PB state is reset through the
              * control block the return path re-armed. */
-            let (pl_off, pl_bytes, _) = cmd::sksm_pb_page_list_geometry(self.is_m5);
-            cmd::encode_sksm_pb_page_list(pb, self.is_m5, &block_gvas[..n]);
-            self.pb_graph.clean_range(pl_off, pl_bytes);
+            cmd::encode_sksm_pb_page_list(pb, self.pb_layout, &block_gvas[..n]);
+            self.pb_graph
+                .clean_range(self.pb_layout.pages_off, self.pb_layout.page_bytes);
         } else {
             /* G17P: the whole PB graph as `create` encodes it (page list, control, counter and
              * scene state), installed again by `bind_vm`. */
             cmd::encode_sksm_pb_graph(
                 pb,
-                self.is_m5,
+                self.pb_layout,
                 self.pb_graph.gpu_va,
                 self.pb_page_list_client,
                 self.metrics_client_gva,
@@ -5535,7 +5938,7 @@ impl SksmRenderGraph {
                 (sr.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
                 vm.asid(),
                 sr.ta_qid,
-                Some(sksm_render_watch(sr.fs_qid)),
+                Some(sksm_render_watch(&sr)),
             );
             return Ok(sr);
         }
@@ -5606,7 +6009,7 @@ impl SksmRenderGraph {
         self.ta_rec_item_end.fill(None);
         self.fs_rec_item_end.fill(None);
         self.binding_start = self.submitted;
-        self.last_target_stamp = 0;
+        self.last_target_stamp = None;
         // The outer rings and KSM registration name the physical QIDs and kick
         // rings, which did not move. Keep their history, as in stock Pair::bind_owner.
         ctx.note_qid(self.ta_qid);
@@ -5759,8 +6162,10 @@ impl SksmRenderGraph {
 
         let res = (|| -> Result<KBox<Self>> {
             /* Every address and size below comes from the layout `SKSM_RENDER_MAPS` is walked with. */
-            let lay = SksmRenderLayout::new(is_m5, pair_idx);
-            let (pb_page_list_client, pb_page_bytes) = lay.range(RendObj::PbPageList);
+            let ram = ddev.registration_data_with(|reg| reg.topo.total_system_ram);
+            let pb_layout = cmd::PbLayout::new(is_m5, ram);
+            let lay = SksmRenderLayout::new(pb_layout, pair_idx);
+            let (pb_page_list_client, _) = lay.range(RendObj::PbPageList);
             let (metrics_client_gva, metrics_bytes) = lay.range(RendObj::Metrics);
             let (pb_scratch_gva, _) = lay.range(RendObj::PbScratch);
             let (pb_discard_gva, _) = lay.range(RendObj::PbDiscard);
@@ -5800,7 +6205,7 @@ impl SksmRenderGraph {
                 fw.alloc_fw_obj_wc_nosync(SKSM_RENDER_REC_SLOTS * SKSM_RENDER_REC_STRIDE, false)?;
 
             /* Parameter Buffer Graph + compact aliases for page_list, metrics, scratch, discard */
-            let pb_bytes: usize = if is_m5 { 0xc000 } else { 0x48000 };
+            let pb_bytes = pb_layout.bytes();
             let pb_graph = fw.alloc_fw_obj_wc_nosync(pb_bytes, true)?;
             let metrics =
                 fw.alloc_fw_obj_with_lower_nosync(metrics_bytes as usize, metrics_client_gva)?;
@@ -5817,7 +6222,7 @@ impl SksmRenderGraph {
                 let pb_slice = core::slice::from_raw_parts_mut(pb_graph.cpu, pb_bytes);
                 cmd::encode_sksm_pb_graph(
                     pb_slice,
-                    is_m5,
+                    pb_layout,
                     pb_graph.gpu_va,
                     pb_page_list_client,
                     metrics_client_gva,
@@ -5898,9 +6303,9 @@ impl SksmRenderGraph {
                 fs_support,
                 records,
                 ctx: ContextBinding::new(ctx.clone()),
-                pb_graph,
+                pb_graph: Arc::new(pb_graph, GFP_KERNEL)?,
                 pb_page_list_client,
-                pb_page_bytes,
+                pb_layout,
                 metrics,
                 metrics_client_gva,
                 pb_scratch_gva,
@@ -5909,9 +6314,8 @@ impl SksmRenderGraph {
                 tvb_blocks,
                 tvb_blk_bytes,
                 tvb_stride,
-                m5_tvb: None,
-                tvb_growth: KVec::new(),
-                tvb_grown: 0,
+                tvb_growth: Arc::pin_init(new_mutex!(tvb::Growth::default()), GFP_KERNEL)?,
+                tvb_published: false,
                 mesh_storage: None,
                 tvb_deferred: None,
                 state_gva,
@@ -5931,7 +6335,7 @@ impl SksmRenderGraph {
                 fs_item_prod: 0,
                 ta_rec_item_end: [None; SKSM_RENDER_REC_SLOTS],
                 fs_rec_item_end: [None; SKSM_RENDER_REC_SLOTS],
-                last_target_stamp: 0,
+                last_target_stamp: None,
                 submitted: 0,
                 wn_since: None,
                 room_since: None,
@@ -5985,14 +6389,14 @@ impl SksmRenderGraph {
         }
         fw.sync_and_tlbi_fw();
 
-        /* Hard-IRQ retirement triggers on fs_qid completion stamp; track TA & FS PointerBlocks */
+        /* Register both completion cells on M5 for the lifetime of the pair. */
         fw.register_slot(
             fs_qid,
             render_stamp_slot.clone(),
             (g.fs_support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
             vm.asid(),
             ta_qid,
-            Some(sksm_render_watch(fs_qid)),
+            Some(sksm_render_watch(&g)),
         );
         g.register_queues();
         g.last_reset_gen = fw.reset_generation();
@@ -6090,17 +6494,17 @@ impl SksmRenderGraph {
     /// Control.reset=1, renew `pb_token` and `fl_gen` so the next VM cleanly rebinds it, forget
     /// the records' item ends and configure it again.
     fn reset_for_pool(&mut self, fw: &Firmware) {
+        self.unpublish_tvb();
         if self.queues_published() {
             if let Some(old) = self.previous_queues.take() {
                 self.retire_queues(old);
             }
         }
-        if self.is_m5 {
-            if self.m5_tvb.is_some() {
-                self.install_idle_heap(None, 0);
-            }
-            self.tvb_deferred = None;
+        if self.is_m5 && self.tvb_growth.lock().grown != 0 {
+            let primary = (0..self.tvb_blocks).map(|i| self.tvb_gva + i as u64 * self.tvb_stride);
+            self.install_idle_heap(0, primary, 0);
         }
+        self.tvb_deferred = None;
         let control_off: usize = if self.is_m5 { 0x300 } else { 0x20000 };
         // SAFETY: `pb_graph` covers `control_off + 0x80`.
         unsafe {
@@ -6112,7 +6516,7 @@ impl SksmRenderGraph {
             self.pb_graph.clean_range(control_off, 0x80);
         }
         self.pb_token = fw.next_pb_token();
-        self.fl_gen = self.fl_gen.wrapping_add(1).max(1);
+        self.fl_gen = next_freelist_gen(self.fl_gen);
         self.ta_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
         self.fs_rec_item_end = [None; SKSM_RENDER_REC_SLOTS];
         self.needs_reconfig = true;
@@ -6134,7 +6538,10 @@ impl SksmRenderGraph {
             }
             QuarantineExit::Keep => fw.quarantine_sksm_render_graph(slot_id, g),
             QuarantineExit::Recycle => {
-                if g.queues_published() && !g.ctx.release_freelist(g.fl_gen, g.fl_slot) {
+                if g.queues_published()
+                    && g.plan_pool_used
+                    && !g.ctx.release_freelist(g.fl_gen, g.fl_slot)
+                {
                     g.held_until_stop = true;
                     fw.quarantine_sksm_render_graph(slot_id, g);
                     return;
@@ -6143,7 +6550,7 @@ impl SksmRenderGraph {
                 g.reset_for_pool(fw);
                 g.unbind_pinned_vm();
                 /* As for compute: firmware runs nothing of its work any more. */
-                g.last_target_stamp = 0;
+                g.last_target_stamp = None;
                 g.kill_cookie = 0;
                 drop(g.quarantine_claim.take());
                 // A canceled G17P checkout may still have the previous binding installed.
@@ -6194,11 +6601,11 @@ impl SksmRenderGraph {
         if !self.items_consumed() {
             return false;
         }
+        let Some(target) = self.last_target_stamp else {
+            return true;
+        };
         // SAFETY: `SKSM_SUPPORT_STAMP_OFF + 4 <= PAGE_SIZE`.
         unsafe {
-            if self.last_target_stamp == 0 {
-                return true;
-            }
             shim::flush_inval_range(self.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
             let ta_cur = u32::from_le(core::ptr::read_volatile(
                 self.ta_support
@@ -6206,7 +6613,7 @@ impl SksmRenderGraph {
                     .add(SKSM_SUPPORT_STAMP_OFF)
                     .cast::<u32>(),
             ));
-            if ta_cur.wrapping_sub(self.last_target_stamp) >= 0x8000_0000 {
+            if !target_stamp_drained(ta_cur, Some(target), self.is_m5) {
                 return false;
             }
             shim::flush_inval_range(self.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
@@ -6216,7 +6623,7 @@ impl SksmRenderGraph {
                     .add(SKSM_SUPPORT_STAMP_OFF)
                     .cast::<u32>(),
             ));
-            fs_cur.wrapping_sub(self.last_target_stamp) < 0x8000_0000
+            target_stamp_drained(fs_cur, Some(target), self.is_m5)
         }
     }
 }
@@ -6244,6 +6651,7 @@ impl PooledGraph for SksmRenderGraph {
 
 impl Drop for SksmRenderGraph {
     fn drop(&mut self) {
+        self.unpublish_tvb();
         /* Before the pinned VM (whose status page the slot writes) and the stamp cell go. */
         self.fw.finish_slot(self.fs_qid);
         self.unbind_pinned_vm();
@@ -6385,6 +6793,29 @@ const RETAINED: [usize; 2] = [SKSM_COMP_WINDOW, render_depth(false, 1)];
 const RETAINED_COMPUTE: usize = 0;
 const RETAINED_RENDER: usize = 1;
 
+/// A channel retires in order. Its newest kick without a visibility flush
+/// covers every older such kick, even across intervening visible kicks.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ComputeVisibility {
+    last_unflushed: Option<u64>,
+}
+
+impl ComputeVisibility {
+    pub(crate) fn publish(&mut self, stamp: u64, visible: bool) {
+        if !visible {
+            self.last_unflushed = Some(stamp);
+        }
+    }
+
+    pub(crate) fn pending(&self, slot: &StampSlot) -> Option<Fence> {
+        let stamp = self.last_unflushed?;
+        if stamp <= slot.retired_lockless() {
+            return None;
+        }
+        slot.pending_fence(stamp)
+    }
+}
+
 struct QueueInner {
     cons_bytes: u32,
     classic_comp: Option<KBox<ClassicCompPipe>>,
@@ -6394,6 +6825,7 @@ struct QueueInner {
     sksm_siblings: KVec<ComputeSibling>,
     /// Per compute channel, the order it last took a kick in (`compute_channel`).
     comp_order: [u64; COMPUTE_CHANNELS_MAX],
+    comp_visibility: [ComputeVisibility; COMPUTE_CHANNELS_MAX],
     comp_seq: u64,
     /// No sibling is bound before this time (ns): none could be, a moment ago.
     sibling_backoff_until: u64,
@@ -6604,10 +7036,9 @@ impl QueueInner {
 
     /// Forget the renders in flight recorded for `pair`: a recovery killed them, or the pair's
     /// graph went.
-    fn forget_live(&mut self, pair: usize) {
+    fn forget_live(&mut self, pair: usize, pairs: usize) {
         if let Some(live) = self.render_live.as_mut() {
-            let per_pair = live.len() / RENDER_PAIRS_MAX;
-            live[pair * per_pair..(pair + 1) * per_pair].fill(None);
+            clear_live_render_pair(live, pair, pairs);
         }
     }
 
@@ -7294,8 +7725,8 @@ const KEPT_COMPUTE_NS: u64 = 300_000_000;
 const REPLAY_STALL_NS: u64 = 10_000_000_000;
 
 /// What a pass over the backlog left (`Queue::kick_core`).
-enum Next {
-    /// The kick, or the backlog's oldest kick, published.
+pub(crate) enum Next {
+    /// The kick published, or the worker must select a lane again before sleeping.
     Done,
     /// The backlog is empty.
     Idle,
@@ -7310,6 +7741,30 @@ enum Next {
     /// or a queue to close for its open client waits for the firmware's recovery to end
     /// (`Queue::close_for_open_client`): look again `ABANDON_GRACE_NS` later.
     Later,
+}
+
+/// A gate blocks only its lane. Reselect to run a ready peer or arm
+/// both waits, retaining the original gate on the requeued part.
+pub(crate) fn requeue_next(blocker: Option<&Fence>, other_pending: bool) -> Next {
+    match blocker {
+        Some(_) if other_pending => Next::Done,
+        Some(f) => Next::Wait(f.clone()),
+        None => Next::Retry,
+    }
+}
+
+/// A committed prefix may be the only work in flight. Ring it and arm
+/// its watchdog before the worker can sleep on the rest of the kick.
+pub(crate) fn finish_backlog_pass<G, P: DoorbellPort>(
+    g: G,
+    db: &mut DoorbellBatch<P>,
+    published: bool,
+    arm: impl FnOnce(),
+) {
+    unlock_then_ring(g, db);
+    if published {
+        arm();
+    }
 }
 
 /// Which close took a queue's firmware state (`QueueInner::take_held`). Only the first does, as
@@ -7389,9 +7844,20 @@ pub(crate) const fn failed_open_owner(
 /// graph get no successor before that, as a stock queue whose context's kill is unfinished is not
 /// reusable and a recovery does not finish it (`Queue::reusable`, `kill_unfinished`,
 /// g17/queue/compute.rs:2196-2228; `Kill::unfinished`, g17/context.rs:279-310; a restart
-/// between a kill's publication and its acknowledgement does not count, `restarted_since`,
+/// between a kill's publication and its acknowledgment does not count, `restarted_since`,
 /// g17/context.rs:1466-1481). One with no kill goes once its work drained (`drained`), or once a
 /// recovery ran since its quarantine (`restarted`).
+/// Next non-zero free-list generation after firmware consumed `FreeListRelease`, matching stock
+/// `begin_growth` (g17/queue/compute.rs:2950) and `reset_for_pool`.
+pub(crate) const fn next_freelist_gen(gen: u64) -> u64 {
+    let next = gen.wrapping_add(1);
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
 pub(crate) fn quarantine_settled(
     killed: bool,
     kill_acked: bool,
@@ -7404,6 +7870,24 @@ pub(crate) fn quarantine_settled(
     } else {
         restarted || drained()
     }
+}
+
+/// Whether a quarantined compute graph's pool may be released (`FreeListRelease`) and recycled
+/// once `quarantine_settled` passes (stock `killed_pool_settled`, g17/queue/compute.rs:166-184).
+///
+/// On G17P (`!is_m5`), `ContextKill` acknowledgment or recovery cancellation can arrive while
+/// firmware still holds internal references to unretired kicks on that pool slot; sending
+/// `FreeListRelease` before `fl_ctrl.completed == fl_state.submitted` crashes RTKit (`FAR=0x8`,
+/// NULL + 8 on the released pool slot). Wait until stamps and pool counters drain, a subsequent
+/// GPU restart completes, or firmware stops.
+pub(crate) fn compute_quarantine_pool_settled(
+    is_m5: bool,
+    pool_used: bool,
+    drained_and_counters: impl FnOnce() -> bool,
+    restarted: bool,
+    stopped: bool,
+) -> bool {
+    is_m5 || !pool_used || stopped || restarted || drained_and_counters()
 }
 
 /// Where a graph the quarantine lets go goes (`quarantine_exit`).
@@ -7801,6 +8285,7 @@ impl Queue {
                     sksm_compute: None,
                     sksm_siblings: KVec::new(),
                     comp_order: [0; COMPUTE_CHANNELS_MAX],
+                    comp_visibility: [ComputeVisibility::default(); COMPUTE_CHANNELS_MAX],
                     comp_seq: 0,
                     sibling_backoff_until: 0,
                     sksm_render: None,
@@ -9391,23 +9876,29 @@ impl Queue {
                             );
                             return Err(r.err);
                         }
-                        /* G17P: the tiler heap of a render with mesh shading grows on the backlog
-                         * worker, as stock grows it at publication (`host_growth_target`,
-                         * g17/runtime/render/prepare.rs:925-990): the KICK keeps a render that
-                         * grows it, and the rest of the KICK, for the worker. */
-                        if !self.spec.is_m5_family()
-                            && cmd.render.render_flags
+                        /* G17P: grow the tiler heap on the backlog worker ahead of mesh renders
+                         * (mandatory floor) or automatically when firmware's `Control.max_pages`
+                         * high-water crosses half the current heap, matching stock
+                         * `host_growth_target` / `automatic_target_for` (`g17/buffer.rs:337-354`,
+                         * `g17/runtime/render/prepare.rs:925-990`). */
+                        if !self.spec.is_m5_family() {
+                            let mesh = cmd.render.render_flags
                                 & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT
-                                != 0
-                        {
-                            if let TvbStep::Grow { idle } =
-                                sr.tvb_growth(ddev, G17P_MESH_TVB_BLOCKS)
-                            {
-                                if prepare_on_worker(false, ring_prod.is_some()) {
-                                    blocked = Some((ci, tmp_cons, None, KeepReason::Pool));
-                                    continue 'cmds;
+                                != 0;
+                            let target = if mesh {
+                                Some(G17P_MESH_TVB_BLOCKS)
+                            } else {
+                                sr.g17p_auto_tvb_target()
+                            };
+                            if let Some(target) = target {
+                                if let TvbStep::Grow { idle } = sr.tvb_growth(ddev, target, mesh) {
+                                    if prepare_on_worker(false, ring_prod.is_some()) {
+                                        blocked = Some((ci, tmp_cons, None, KeepReason::Pool));
+                                        continue 'cmds;
+                                    }
+                                    db.flush();
+                                    sr.grow_tvb(ddev, &self.vm, target, idle, mesh)?;
                                 }
-                                sr.grow_tvb(ddev, &self.vm, G17P_MESH_TVB_BLOCKS, idle)?;
                             }
                         }
                         /* M5: a render whose object stage is an API task stage runs with the TA
@@ -9448,13 +9939,19 @@ impl Queue {
                      * bound where stock adds one. Everything below uses its graph and slot. */
                     let mut comp_ch = 0usize;
                     if is_compute && !self.spec.is_classic() && self.spec.compute_channels() > 1 {
-                        let visible = cmd.compute.compute_flags
-                            & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
-                            != 0;
-                        let fans_out = cmd.compute.prior_compute == 0
-                            && (!self.spec.compute_visible_completion() || visible)
-                            && !fw_waits.primary_pending(prep_rgen)
-                            && self.stamp_slot.sustained();
+                        // A dependent dispatch runs on the primary. A sibling's
+                        // completion dependency is enough only for visible kicks.
+                        if cmd.compute.prior_compute != 0
+                            && self.spec.compute_visible_completion()
+                        {
+                            let wait = g.sksm_siblings.iter().enumerate().find_map(|(i, sib)| {
+                                g.comp_visibility[i + 1].pending(&sib.slot)
+                            });
+                            if let Some(f) = wait {
+                                blocked = Some((ci, tmp_cons, Some(f), KeepReason::Barrier));
+                                continue 'cmds;
+                            }
+                        }
                         let bound = 1 + g.sksm_siblings.len();
                         let mut chans = [(0usize, 0u64); COMPUTE_CHANNELS_MAX];
                         chans[0] = (self.stamp_slot.in_flight(), g.comp_order[0]);
@@ -9464,41 +9961,31 @@ impl Queue {
                         let now = shim::timer_ns();
                         let can_add =
                             bound < self.spec.compute_channels() && now >= g.sibling_backoff_until;
-                        let picked = compute_channel(fans_out, &chans[..bound], can_add);
-                        /* A new sibling: bound on the backlog worker, under a claim the KICK
-                         * takes (`sibling_bind`). */
-                        let chosen = match picked {
-                            Some(ch) => Some(ch),
+                        comp_ch = match pick_compute_channel(
+                            cmd,
+                            fw_waits.primary_pending(prep_rgen),
+                            self.stamp_slot.sustained(),
+                            &chans[..bound],
+                            ring_prod.is_some(),
+                            can_add,
+                        ) {
+                            Some(ch) => ch,
                             None => {
-                                match sibling_bind(ring_prod.is_some(), g.sibling_claim.is_some()) {
-                                    SiblingBind::ClaimAndKeep => {
-                                        if g.sibling_claim.is_none() {
-                                            /* A new quota entry can sleep. */
-                                            db.flush();
-                                            g.sibling_claim =
-                                                self.quota.claim(QuotaKind::Queue).ok();
-                                        }
-                                        if g.sibling_claim.is_some() {
-                                            blocked = Some((ci, tmp_cons, None, KeepReason::Build));
-                                            continue 'cmds;
-                                        }
-                                        None
-                                    }
-                                    /* The worker binds it before it publishes (`prebuild`),
-                                     * outside the queue's lock: a claim taken since waits for
-                                     * the next. */
-                                    SiblingBind::Bind => None,
-                                    SiblingBind::NoSibling => None,
+                                if g.sibling_claim.is_none() {
+                                    /* A new quota entry can sleep. */
+                                    db.flush();
+                                    g.sibling_claim = self.quota.claim(QuotaKind::Queue).ok();
                                 }
+                                if g.sibling_claim.is_some() {
+                                    blocked = Some((ci, tmp_cons, None, KeepReason::Build));
+                                    continue 'cmds;
+                                }
+                                /* Only a refused claim starts the headroom backoff. */
+                                g.sibling_backoff_until =
+                                    now.saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                                compute_channel(true, &chans[..bound], false).unwrap_or(0)
                             }
                         };
-                        comp_ch = chosen.unwrap_or_else(|| {
-                            /* None could be bound: keep to the bound channels for a while
-                             * (`sibling_backoff_until` in stock, runtime.rs:4975). */
-                            g.sibling_backoff_until =
-                                now.saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
-                            compute_channel(fans_out, &chans[..bound], false).unwrap_or(0)
-                        });
                     }
                     let (comp_slot, comp_qid) = match comp_ch {
                         0 => (self.stamp_slot.clone(), self.qid),
@@ -9736,8 +10223,9 @@ impl Queue {
                         if g.last_sksm_reset_gen != prep_rgen {
                             g.last_sksm_reset_gen = prep_rgen;
                             self.keep_surviving_kicks(&mut g);
-                            g.forget_live(0);
-                            g.forget_live(1);
+                            let pairs = self.spec.render_pairs();
+                            g.forget_live(0, pairs);
+                            g.forget_live(1, pairs);
                         }
                         if is_compute {
                             if comp_ch == 0 && g.sksm_compute.is_none() {
@@ -9761,7 +10249,7 @@ impl Queue {
                                  * scratch (G17P) before its fence exists, once firmware drained
                                  * the graph (`POOL_DRAIN_LIMIT_NS`). */
                                 let (drained, since) = self.await_fw(
-                                    || Ok(sc.is_drained().then_some(())),
+                                    || Ok((sc.is_drained() && sc.pool_settled()).then_some(())),
                                     sc.grow_since,
                                     ring_prod.is_some(),
                                     POOL_DRAIN_LIMIT_NS,
@@ -9884,19 +10372,10 @@ impl Queue {
                                 sr.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
                             }
                             if sr.is_m5 {
-                                /* Amortize the shared counter read across eight submissions.
-                                 * A missed sample only postpones this optional extension. */
-                                if sr.m5_tvb.is_none()
-                                    && sr.submitted != 0
-                                    && sr.submitted % 8 == 0
-                                    && sr.m5_pb_word(SksmRenderGraph::M5_PB_PEAK_PAGES)
-                                        >= (cmd::M5_TVB_BLOCKS * cmd::M5_PB_BLOCK_PAGES) as u32
-                                    && rend_slot.in_flight() == 0
-                                    && sr.is_drained()
-                                    && !sr.tvb_deferred.is_some_and(|t| {
-                                        Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY
-                                    })
-                                {
+                                let target = (sr.submitted != 0 && rend_slot.in_flight() == 0)
+                                    .then(|| sr.idle_heap_target())
+                                    .flatten();
+                                if let Some(target) = target {
                                     if prepare_on_worker(false, ring_prod.is_some()) {
                                         /* Let plan_blocked advance the ring and hand this render
                                          * to the worker. An early EAGAIN would retry the same
@@ -9905,9 +10384,8 @@ impl Queue {
                                         continue 'cmds;
                                     }
                                     db.flush();
-                                    let before = sr.m5_inventory();
                                     if sr
-                                        .promote_idle_heap(ddev, &self.vm, prep_rgen, before)
+                                        .promote_idle_heap(ddev, &self.vm, prep_rgen, target)
                                         .is_err()
                                     {
                                         sr.tvb_deferred = Some(Instant::<Monotonic>::now());
@@ -10508,6 +10986,7 @@ impl Queue {
                                     }
                                     _ => self.render_stamp_slot.latest_pending(),
                                 });
+                            let shared_comp_seq = g.comp_seq;
                             let sc: &mut SksmComputeGraph = g.comp_graph(comp_ch)?;
                             let wn_turn = match (wn.take(), wn_share.take()) {
                                 (Some(claim), _) => WnTurn::Own(claim),
@@ -10526,7 +11005,8 @@ impl Queue {
                             let scheduler_va = sc.ctx.scheduler_va();
 
                             let is_first = sc.submitted == 0;
-                            let kick_count = sc.submitted as u32;
+                            let kick_count =
+                                compute_kick_count(is_m5, shared_comp_seq, sc.submitted);
                             let dslot = (sc.submitted as usize) % sc.desc_slots;
                             let rslot = (sc.submitted as usize) % SKSM_COMP_REC_SLOTS;
                             /* Nothing below fails: the work is published. The kick timestamp is taken
@@ -10565,6 +11045,7 @@ impl Queue {
                              * it (stock `parent_dependency`, `g17/fw/m5/compute.rs:54-60`). */
                             let parent_pipelined = parent_ts == 0 || parent_retired;
                             sc.submitted = sc.submitted.wrapping_add(1);
+                            sc.pool_used = true;
                             let wn_off = 0x4000 + wn_idx * 0x100;
                             let work_node_va = sc.ctx.va() + wn_off as u64;
 
@@ -10581,7 +11062,7 @@ impl Queue {
                                 comp_slot.set_ticks(stamp_val, ticks_cpu.cast_const().cast());
                             }
                             let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
-                            sc.last_target_stamp = target_stamp;
+                            sc.last_target_stamp = Some(target_stamp);
                             let support_va = sc.support.gpu_va;
 
                             /* Freshly initialize this retired WriteCombined WorkNode (0xc8 B only,
@@ -10629,6 +11110,7 @@ impl Queue {
                                 ts_start_va: ts_va,
                                 ts_end_va: ts_va + 8,
                                 qid: comp_qid,
+                                channel_index: comp_ch as u32,
                                 context_id: self.vm.asid(),
                                 context_generation: self.vm.asid_generation(),
                                 kick_ts,
@@ -10940,6 +11422,7 @@ impl Queue {
                             & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
                                 != 0;
                             let visible_ok = !self.spec.compute_visible_completion() || visible;
+                            g.comp_visibility[comp_ch].publish(stamp_val, visible_ok);
                             if self.spec.firmware_cross_waits()
                                 && visible_ok
                                 && !comp_slot.host_timestamps_pending()
@@ -11485,6 +11968,7 @@ impl Queue {
                                     f,
                                     rend_slot.retired_lockless(),
                                     stamp_val,
+                                    self.spec.render_pairs() == 1,
                                 );
                                 if other_busy {
                                     hazards[other_pair] = self
@@ -11536,6 +12020,10 @@ impl Queue {
                         let ordinal = sr.submitted;
                         let is_first = ordinal == 0;
                         let rslot = (ordinal as usize) % sksm_render_slots(is_m5);
+                        let (rec_gva, rec_cpu, bytes) = sr.records_in_use(bulk);
+                        let clear = layout
+                            .clear_range(is_m5, rslot, sr.targets.stride() as usize, bytes)
+                            .ok_or(ERANGE)?;
                         let rec_slot = (ordinal as usize) % SKSM_RENDER_REC_SLOTS;
                         if render_power.is_some() {
                             /* The cores must be on, under the hold, for the pair's registration. */
@@ -11544,6 +12032,10 @@ impl Queue {
                         /* Nothing below fails: the work is published. The kick timestamps are taken
                          * only now, so a failed attempt never leaves a gap in the chain. */
                         rollback.commit();
+                        if !sr.tvb_published {
+                            sr.publish_tvb(&self.vm);
+                            sr.tvb_published = true;
+                        }
                         if replay.is_some() {
                             if let Some(r) = head.as_mut().and_then(|h| h.replay.get_mut(h.next)) {
                                 r.parked.timestamps = rend_slot
@@ -11595,7 +12087,21 @@ impl Queue {
                             sksm_state_pages(is_m5, self.num_clusters);
                         let deflake_va = sr.state_gva + state_off as u64;
                         let ta_status_va = deflake_va + ta_page as u64;
-                        let ta_usage_fw_va = state_obj.gpu_va + (state_off + ta_page) as u64;
+                        let [ta_usage_fw_va, fs_usage_fw_va] = if is_m5 {
+                            let (off, usage) = m5_render_usage(sr.ta_support.gpu_va, rslot);
+                            // SAFETY: rslot owns this pair within the support page until
+                            // retirement. The ring publish orders these WC stores.
+                            unsafe {
+                                core::ptr::write_bytes(
+                                    sr.ta_support.cpu.add(off),
+                                    0,
+                                    2 * M5_USAGE_BYTES,
+                                );
+                            }
+                            usage
+                        } else {
+                            [0; 2]
+                        };
                         let fs_status_va = deflake_va + fs_page as u64;
                         let fs_status_fw_va = state_obj.gpu_va + (state_off + fs_page) as u64;
                         let aux_fb_va = deflake_va + aux_page as u64;
@@ -11694,41 +12200,26 @@ impl Queue {
                         );
 
                         let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
-                        sr.last_target_stamp = target_stamp;
+                        sr.last_target_stamp = Some(target_stamp);
                         let prev_target = target_stamp.wrapping_sub(0x100);
-                        // SAFETY: `fs_support.cpu` & `ta_support.cpu` + `SKSM_SUPPORT_STAMP_OFF` are valid u32 cells.
-                        let (cur_fs_st, cur_ta_st) = unsafe {
-                            let fs_s = u32::from_le(core::ptr::read_volatile(
-                                sr.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
-                            ));
-                            let fs_behind = fs_s.wrapping_sub(prev_target) >= 0x8000_0000;
-                            let ta_s = if is_m5 && ordinal > 0 && fs_behind {
-                                u32::from_le(core::ptr::read_volatile(
-                                    sr.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
-                                ))
-                            } else {
-                                prev_target
+                        let busy = |support: &FwObj| {
+                            // SAFETY: the graph pins both support pages through publication.
+                            let raw = unsafe {
+                                core::ptr::read_volatile(
+                                    support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
+                                )
                             };
-                            (fs_s, ta_s)
+                            !crate::target::stamp_passed(u32::from_le(raw), prev_target, is_m5)
                         };
-                        let fragment_busy =
-                            ordinal > 0 && cur_fs_st.wrapping_sub(prev_target) >= 0x8000_0000;
-                        let m5_pair_busy = is_m5
-                            && fragment_busy
-                            && cur_ta_st.wrapping_sub(prev_target) >= 0x8000_0000;
+                        let fragment_busy = ordinal > 0 && busy(&sr.fs_support);
+                        let m5_pair_busy = is_m5 && fragment_busy && busy(&sr.ta_support);
                         let (tilemap_va, layermeta_va, heapmeta_va) = {
-                            let stride = sr.targets.stride() as usize;
-                            let (rec_gva, rec_cpu) = sr.records_in_use(bulk);
-                            let base_off = rslot * stride;
-                            let base_va = rec_gva + base_off as u64;
-                            let rec_used = layout.record_span() as usize;
-                            /* Write-combined: cleared with stores only, ordered with the commands
-                             * by the publish below (stock `Target::prepare`,
-                             * g17/buffer/target.rs:417-435). */
-                            // SAFETY: the records object in use maps `sksm_render_slots * stride` bytes at
-                            // `rec_cpu`, and `rec_used <= stride`: `ensure_targets` made `stride` hold
-                            // `layout.record`, rounded up to 64 bytes within the page-aligned stride.
-                            unsafe { core::ptr::write_bytes(rec_cpu.add(base_off), 0, rec_used) };
+                            let base_va = rec_gva + clear.start as u64;
+                            // SAFETY: clear_range checked the slot and backing before commit.
+                            // Publication orders the WC stores with the commands.
+                            unsafe {
+                                core::ptr::write_bytes(rec_cpu.add(clear.start), 0, clear.len())
+                            };
                             (
                                 base_va,
                                 base_va + layout.layer_off,
@@ -11745,6 +12236,7 @@ impl Queue {
                             context_id: self.vm.asid(),
                             context_generation: self.vm.asid_generation(),
                             ta_qid: sr.ta_qid,
+                            render_channel: rend_pair as u32,
                             fs_qid: sr.fs_qid,
                             ta_desc_low_va,
                             fs_desc_low_va,
@@ -11780,7 +12272,7 @@ impl Queue {
                             ta_usage_fw_va,
                             fs_status_va,
                             fs_status_fw_va,
-                            fs_usage_fw_va: fs_status_fw_va,
+                            fs_usage_fw_va,
                             aux_fb_va,
                             timestamp_va: ts_va,
                             sgx_2104,
@@ -11935,7 +12427,7 @@ impl Queue {
 
                         let ke_off = ((kick_ts & 0xff) as usize) * 0x200;
                         /* Same-pair fragment dependency hazard (M5 / AGX): on M5, whenever render B
-                         * depends on render A's fragment output (or overlapping attachments), promote
+                         * depends on A's fragment output or has a tile-store hazard, promote
                          * the wait onto TA (class 2) so TA(B) never overlaps 3D(A) on the same pair.
                          * On G17P HAL200, honor split TA vs FS barriers; independent passes always
                          * keep full TA-over-3D overlap.
@@ -11944,8 +12436,11 @@ impl Queue {
                         let mut ta_deps = [(0u32, 0u64, 0u64);
                             RENDER_PAIRS_MAX + COMPUTE_CHANNELS_MAX + FW_WAITS];
                         let mut ta_deps_len = 0usize;
-                        let prior_render = cmd.render.ta_prior_render != 0
-                            || (is_m5 && cmd.render.frag_prior_render != 0);
+                        let prior_render = if is_m5 {
+                            render_covered(cmd)
+                        } else {
+                            cmd.render.ta_prior_render != 0
+                        };
                         /* Exact render prefixes only narrow the other pair's wait.
                          * Keep this pair's class-2 TA wait on its newest fragment. */
                         if ordinal > 0 && prior_render {
@@ -11965,13 +12460,7 @@ impl Queue {
                         }
                         let comp_dep_class = m5_dependency_class(is_m5);
                         let mut ta_waited_comp = false;
-                        /* On 2-pair M5 queues with the other pair busy, promote a fragment-only
-                         * compute wait onto TA so ordered partial rendering cannot race a compute
-                         * dependency on the sibling pair (stock g17/queue/render.rs:985,1071). */
-                        let ordered_indirect = is_m5 && other_busy;
-                        if cmd.render.ta_prior_compute != 0
-                            || (ordered_indirect && cmd.render.frag_prior_compute != 0)
-                        {
+                        if ta_waits_for_compute(cmd, is_m5, self.spec.render_pairs(), other_busy) {
                             for &(cqid, cts) in prior_comp_kicks.iter().flatten() {
                                 ta_deps[ta_deps_len] = (cqid, cts, comp_dep_class);
                                 ta_deps_len += 1;
@@ -12310,6 +12799,14 @@ impl Queue {
                                         drained,
                                     ),
                                 );
+                                if !rend_busy
+                                    && !other_busy
+                                    && batch_renders == 1
+                                    && render_backlog == 0
+                                    && outputs.len != 0
+                                {
+                                    self.fw.probe_render_stamp(&rend_slot);
+                                }
                             }
                         }
 
@@ -12496,10 +12993,8 @@ impl Queue {
                     if blocker.is_some() {
                         self.trace_keep(h.cmds.get(h.next), (reason, h.next), blocker.as_ref());
                     }
-                    requeued = Some(match blocker.as_ref() {
-                        Some(f) => Next::Wait(f.clone()),
-                        None => Next::Retry,
-                    });
+                    let other = g.backlog.get(h.lane ^ 1).is_some_and(|b| !b.is_empty());
+                    requeued = Some(requeue_next(blocker.as_ref(), other));
                     h.gate = blocker;
                     Self::requeue(&mut g, h);
                 }
@@ -12528,27 +13023,25 @@ impl Queue {
         if let Err(e) = res.as_ref() {
             if ![EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(e) {
                 g.mesh_ticket = [None, None];
+            } else if let Some(h) = head.take() {
+                Self::requeue(&mut g, h);
+                requeued = Some(Next::Retry);
             }
         }
         let last_was_compute = g.last_was_compute;
         if deferring {
+            let finish = |g, db: &mut _| {
+                finish_backlog_pass(g, db, last_fence.is_some(), || {
+                    self.fw.arm_progress_watchdog();
+                });
+            };
             if let Some(next) = requeued {
+                finish(g, &mut db);
                 return Ok(next);
             }
             if let Some(h) = head.take() {
-                /* The backlog's oldest kick: its outputs resolve once it has published, or
-                 * failed; a wait on the queue's own work that ran out has it tried again. */
-                if let Err(e) = res {
-                    if [EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(&e) {
-                        Self::requeue(&mut g, h);
-                        return Ok(Next::Retry);
-                    }
-                }
                 g.part_ended(&h);
-                unlock_then_ring(g, &mut db);
-                if last_fence.is_some() {
-                    self.fw.arm_progress_watchdog();
-                }
+                finish(g, &mut db);
                 self.finish_deferred(h, res.err());
                 return Ok(Next::Done);
             }
@@ -12819,6 +13312,7 @@ impl Queue {
                 1 + g.sksm_siblings.len(),
                 g.sibling_claim.is_some(),
             )
+            && shim::timer_ns() >= g.sibling_backoff_until
         {
             g.sibling_claim = self.quota.claim(QuotaKind::Queue).ok();
         }
@@ -13456,31 +13950,20 @@ impl Queue {
         after: u64,
     ) -> Option<(usize, (u32, u64), u64)> {
         let live = g.render_live.as_ref()?;
-        let per_pair = live.len() / RENDER_PAIRS_MAX;
         let retired = [
             self.render_stamp_slot.retired_lockless(),
             g.render_sibling
                 .as_ref()
                 .map_or(u64::MAX, |sib| sib.slot.retired_lockless()),
         ];
-        let entries = live.iter().enumerate().filter_map(|(i, e)| {
-            let p = i / per_pair;
-            e.as_ref()
-                .filter(|e| {
-                    pair.is_none_or(|want| want == p)
-                        && e.stamp > retired[p]
-                        && uncovered(e.ord, after)
-                })
-                .map(|e| (p, e))
-        });
-        let join = render_join(
+        find_live_render_overlap(
+            live,
+            self.spec.render_pairs(),
+            retired,
             footprint,
-            entries.clone().map(|(p, e)| (p, e.seq, &e.footprint)),
-        )?;
-        entries
-            .filter(|(p, e)| *p == join && footprint.overlaps(&e.footprint))
-            .max_by_key(|(_, e)| e.seq)
-            .map(|(p, e)| (p, e.fs_kick, e.ord))
+            pair,
+            after,
+        )
     }
 
     /// Whether render pair `pair` of `g` has renders in flight.
@@ -13788,7 +14271,11 @@ impl Queue {
                             0,
                         )?),
                         Need::ComputeSibling(claim) => {
-                            Prebuilt::ComputeSibling(self.build_compute_sibling(ddev, claim)?)
+                            let sib = self.build_compute_sibling(ddev, claim).inspect_err(|_| {
+                                self.inner.lock().sibling_backoff_until =
+                                    shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                            })?;
+                            Prebuilt::ComputeSibling(sib)
                         }
                         Need::RenderSibling(claim) => {
                             Prebuilt::RenderSibling(self.build_render_sibling(ddev, claim)?)
@@ -13861,7 +14348,7 @@ impl Queue {
                         g.render_sibling_claimed = false;
                         g.last_fs_kick[1] = None;
                         g.render_order[1] = 0;
-                        g.forget_live(1);
+                        g.forget_live(1, q.spec.render_pairs());
                         Some(g.render_sibling.take())
                     }
                     _ => None,
@@ -13885,7 +14372,7 @@ impl Queue {
     /// M5: build a sibling compute channel for the queue on the backlog worker, outside its lock
     /// (`prebuild`), as stock adds one on its publication worker when its compute fans out and
     /// every bound channel is busy (`try_add_compute_sibling`, g17/runtime.rs:2268-2360, 4995):
-    /// under the QID claim a KICK took (`sibling_bind`), a QID, a stamp slot for it, and a compute
+    /// under the KICK's QID claim, a QID, a stamp slot for it, and a compute
     /// graph on it, the QID's pooled one where it has one.
     fn build_compute_sibling(
         &self,
@@ -14005,10 +14492,10 @@ impl Queue {
     ) -> bool {
         let qid = sc.qid;
         let mut kept = false;
-        let mut drained = sc.is_drained();
+        let mut drained = sc.is_drained() && sc.pool_settled();
         if !drained && self.fw.is_healthy() {
             for _ in 0..10000 {
-                if sc.is_drained() {
+                if sc.is_drained() && sc.pool_settled() {
                     drained = true;
                     break;
                 }
@@ -14039,7 +14526,7 @@ impl Queue {
                 /* Firmware's scheduling state of the queue's context goes once all its graphs
                  * are released (`release_context`). */
                 sc.ctx.note_published();
-                let fl_ok = sc.ctx.release_freelist(sc.fl_gen, sc.fl_slot);
+                let fl_ok = !sc.pool_used || sc.ctx.release_freelist(sc.fl_gen, sc.fl_slot);
                 if fl_ok {
                     self.fw.finish_slot(qid);
                     sc.reset_for_pool();
@@ -14145,6 +14632,7 @@ impl Queue {
                 fsleep(Delta::from_micros(50));
             }
         }
+        sr.unpublish_tvb();
         self.vm.release_sksm_wns_of(slot);
         sr.stamp_base = slot.current_stamp();
         let slot_id = sr.slot_id;
@@ -14164,7 +14652,7 @@ impl Queue {
             if sr.queues_published() {
                 /* As for compute: the context's scheduling state goes with the queue. */
                 sr.ctx.note_published();
-                let fl_ok = sr.ctx.release_freelist(sr.fl_gen, sr.fl_slot);
+                let fl_ok = !sr.plan_pool_used || sr.ctx.release_freelist(sr.fl_gen, sr.fl_slot);
                 if fl_ok {
                     self.fw.finish_slot(sr.fs_qid);
                     sr.reset_for_pool(&self.fw);
@@ -14323,7 +14811,8 @@ impl Queue {
                 self.release_context(
                     comps().any(|g| g.submitted > 0) || rends().any(|g| g.queues_published()),
                     failed,
-                    || comps().all(|g| g.is_drained()) && rends().all(|g| g.is_drained()),
+                    || comps().all(|g| g.is_drained() && g.pool_settled())
+                        && rends().all(|g| g.is_drained()),
                     |fw| {
                         comps().any(|g| fw.channel_ack_pending(&[g.qid], true))
                             || rends().any(|g| fw.channel_ack_pending(&g.qids(), true))
@@ -14503,6 +14992,70 @@ impl PinnedDrop for Queue {
 #[kernel::macros::kunit_tests(aurora_kick_outputs)]
 mod kick_output_tests {
     use super::*;
+
+    #[test]
+    fn m5_usage_records_are_private() {
+        let support = 0x1_0000;
+        let state = support + PAGE_SIZE as u64;
+        let mut end = support + SKSM_SUPPORT_STAMP_OFF as u64 + 64;
+        for slot in 0..SKSM_RENDER_SLOTS_MAX {
+            let (off, [ta, fs]) = m5_render_usage(support, slot);
+            assert_eq!(ta, support + off as u64);
+            assert!(ta >= end);
+            assert_eq!(fs, ta + 64);
+            end = fs + 64;
+            assert!(end <= state);
+            for clusters in [2, 4, 8] {
+                let (t, f, _) = sksm_state_pages(true, clusters);
+                let base = state + (slot * SKSM_STATE_SLOT_STRIDE) as u64;
+                assert!(end <= base + t as u64 && end <= base + f as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn test_m5_render_overlap() {
+        let mut cmd = DecodedCmd::zeroed();
+        cmd.attachments.count = 1;
+        cmd.attachments.ranges[0] = (0x4000, 0x8000);
+        cmd.render.render_flags = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_WHOLE_ATTACHMENTS;
+        let fp = Footprint::of(&cmd);
+        assert!(fp.is_some());
+        let Some(whole) = fp else { return };
+        let split = Footprint {
+            whole: false,
+            ..whole
+        };
+        let entry = |stamp, footprint| {
+            Some(LiveRender {
+                stamp,
+                seq: stamp,
+                ord: stamp,
+                fs_kick: (7, stamp),
+                footprint,
+            })
+        };
+        // render.tvb reuses one whole target without a render barrier.
+        let live = [entry(2, whole), entry(1, split)];
+        assert!(!render_covered(&cmd));
+        assert_eq!(prior_fragment(&live, &whole, 1, 3, true), None);
+        assert_eq!(prior_fragment(&live, &whole, 0, 3, true), Some((7, 1)));
+        assert_eq!(prior_fragment(&live, &split, 0, 3, true), Some((7, 2)));
+        assert_eq!(prior_fragment(&live, &whole, 1, 3, false), Some((7, 2)));
+        // Either explicit render prefix bypasses the whole-pass exception.
+        cmd.render.frag_prior_render = 1;
+        assert!(render_covered(&cmd));
+        cmd.render.frag_prior_render = 0;
+        cmd.render.ta_prior_render = 1;
+        assert!(render_covered(&cmd));
+        cmd.render.ta_prior_render = 0;
+        cmd.render.frag_prior_compute = 1;
+        assert!(!ta_waits_for_compute(&cmd, true, 1, false));
+        assert!(!ta_waits_for_compute(&cmd, true, 2, false));
+        assert!(ta_waits_for_compute(&cmd, true, 2, true));
+        cmd.render.ta_prior_compute = 1;
+        assert!(ta_waits_for_compute(&cmd, true, 1, false));
+    }
 
     fn retry_timeline() -> Result<bool> {
         let timeline = SyncObj::new_kunit()?;

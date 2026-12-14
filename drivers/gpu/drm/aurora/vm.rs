@@ -838,6 +838,40 @@ impl Mappings {
     }
 }
 
+/// Track unmaps whose translations can survive until the final batch TLBI.
+/// Constant zero and scratch leaves are absent from the BO mapping tree,
+/// so use the page table itself to detect replacements.
+#[derive(Default)]
+pub(crate) struct BindBreaks {
+    pending: Option<(u64, u64)>,
+}
+
+impl BindBreaks {
+    /// Clear and clean old leaves. Return the range to invalidate before
+    /// installing a mapping, including earlier unmaps it intersects.
+    pub(crate) fn clear(
+        &mut self,
+        pt: &mut PgTable,
+        va: u64,
+        size: u64,
+        unmap: bool,
+    ) -> Option<(u64, u64)> {
+        let end = va + size;
+        if pt.clear_range(va, size) != 0 {
+            self.pending = Some(match self.pending {
+                Some((lo, hi)) => (lo.min(va), hi.max(end)),
+                None => (va, end),
+            });
+        }
+        let (lo, hi) = self.pending?;
+        if unmap || end <= lo || va >= hi {
+            return None;
+        }
+        self.pending = None;
+        Some((lo, hi - lo))
+    }
+}
+
 /// Downgrade every GPU-cached user leaf overlapping `[va, va + size)` to uncached in `pt`
 /// (`PgTable::reprot_user`), leaving uncached leaves and non-overlapping portions untouched.
 /// Returns `Some((lo, hi))` covering the rewritten span if any cached leaf overlapped, else
@@ -2061,6 +2095,7 @@ impl Vm {
         /* Bounding box of cached mappings inserted by earlier ops in this same batch, so an
          * intra-batch cached-map followed by an overlapping unmap/overwrite still downgrades. */
         let mut batch_cached: Option<(u64, u64)> = None;
+        let mut breaks = BindBreaks::default();
         for ((op, bo_opt), pages) in ops.iter().zip(pages) {
             if let Some((bc_lo, bc_hi)) = batch_cached {
                 let op_end = op.va + op.size;
@@ -2071,6 +2106,10 @@ impl Vm {
                         self.tlbi_range_or_dsb(asid, lo, hi - lo);
                     }
                 }
+            }
+            let unmap = op.op == uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_UNMAP;
+            if let Some((va, size)) = breaks.clear(&mut g.pt, op.va, op.size, unmap) {
+                self.tlbi_range_or_dsb(asid, va, size);
             }
             let mapped_bo = match op.op {
                 uapi::drm_aurora_vm_bind_op_type_DRM_AURORA_VM_BIND_OP_MAP => {
@@ -2102,10 +2141,7 @@ impl Vm {
                     g.pt.write_const(op.va, op.size, CONST_SCRATCH);
                     None
                 }
-                _ => {
-                    g.pt.clear_range(op.va, op.size);
-                    None
-                }
+                _ => None, // UNMAP was cleared above.
             };
             g.mappings.clear(op.va, op.size, dropped);
             if let Some((prot, single_page)) = mapped_bo {
