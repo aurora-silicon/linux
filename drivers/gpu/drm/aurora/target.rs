@@ -150,10 +150,23 @@ impl SksmTargetLayout {
         align_up(self.record, PAGE_SIZE as u64)
     }
 
-    /// Bytes of a record that a render clears before it is used.
+    /// Clear only this render's record, even if a larger stride was retained.
     #[inline]
-    pub(crate) fn record_span(&self) -> u64 {
-        align_up(self.record, 64)
+    pub(crate) fn clear_range(
+        &self,
+        is_m5: bool,
+        slot: usize,
+        stride: usize,
+        bytes: usize,
+    ) -> Option<core::ops::Range<usize>> {
+        let span = if is_m5 {
+            self.record_stride()
+        } else {
+            align_up(self.record, 64)
+        };
+        let start = slot.checked_mul(stride)?;
+        let end = start.checked_add(span as usize)?;
+        (span <= stride as u64 && end <= bytes).then_some(start..end)
     }
 }
 
@@ -386,8 +399,12 @@ pub(crate) fn plan_growth(
 /// Whether a render whose target stamp is `target` has finished, given the stamp firmware last
 /// wrote (`current`): stamps are compared modulo 2^32, as `is_drained` does.
 #[inline]
-pub(crate) const fn stamp_passed(current: u32, target: u32) -> bool {
-    current.wrapping_sub(target) < 0x8000_0000
+pub(crate) fn stamp_passed(current: u32, target: u32, is_m5: bool) -> bool {
+    if is_m5 {
+        crate::fence::m5_stamp_covers(current, u64::from(target >> 8))
+    } else {
+        current.wrapping_sub(target) < 0x8000_0000
+    }
 }
 
 /// How a grown object lies in its GPU VA: whole, on an `align` boundary, or as blocks of `blk`
@@ -732,9 +749,9 @@ impl SksmTargets {
 
     /// GPU VA and kernel address of the grown records object, if one is in use.
     #[inline]
-    pub(crate) fn records(&self) -> Option<(u64, *mut u8)> {
+    pub(crate) fn records(&self) -> Option<(u64, *mut u8, usize)> {
         let r = self.records.as_ref()?;
-        Some((r.gva, r.cpu()?))
+        Some((r.gva, r.cpu()?, r.bytes as usize))
     }
 
     /// GPU VA of the grown TPC object, if one is in use.
@@ -776,7 +793,7 @@ impl SksmTargets {
     /// Free the replaced objects whose last render has finished on both TA and fragment, given
     /// the stamps firmware last wrote for each. Process context only.
     pub(crate) fn sweep(&mut self, vm: &Vm, ta: u32, fs: u32) {
-        let done = |st: u32| stamp_passed(ta, st) && stamp_passed(fs, st);
+        let done = |st: u32| stamp_passed(ta, st, self.is_m5) && stamp_passed(fs, st, self.is_m5);
         let mut i = 0;
         while i < self.retired.len() {
             if done(self.retired[i].1) {
@@ -893,5 +910,294 @@ impl SksmTargets {
         }
         self.stride = DEFAULT_RECORD_STRIDE;
         self.geometry = TpcGeometry::default_for(self.is_m5);
+    }
+}
+
+pub(crate) mod tvb {
+    //! SKSM tiler heap growth while firmware owns the page list. A render pair publishes
+    //! only the PB and its backing inventory to the event worker. The queue may itself be
+    //! waiting for the tiler, so the worker must never acquire its lock.
+
+    use super::{target_arena_end, target_arena_start, GrownObj};
+    use crate::cmd;
+    use crate::driver::AuroraDrmDevice;
+    use crate::fw::{FwObj, SKSM_RENDER_GRAPH_SLOTS};
+    use crate::queue::SksmRenderLayout;
+    use crate::shim;
+    use crate::vm::Vm;
+    use kernel::alloc::kvec::PushError;
+    use kernel::prelude::*;
+    use kernel::sync::{Arc, Mutex};
+
+    /// The graph owns all committed extensions, including host promotions, until unbind.
+    #[derive(Default)]
+    pub(crate) struct Growth {
+        pub(crate) exts: KVec<GrownObj>,
+        pub(crate) grown: usize,
+    }
+
+    /// Taken under the event queue lock. No pointer into a queue or a movable graph.
+    #[derive(Clone)]
+    pub(crate) struct Owner {
+        pub(crate) token: u64,
+        pub(crate) asid: u32,
+        pub(crate) generation: u8,
+        pub(crate) vm: Arc<Vm>,
+        pub(crate) pb: Arc<FwObj>,
+        pub(crate) pb_layout: cmd::PbLayout,
+        pub(crate) growth: Arc<Mutex<Growth>>,
+    }
+
+    /// The first two PB descriptors are reserved. Pair numbers are independent of pool slots.
+    pub(crate) fn pair(slot: u32) -> Option<usize> {
+        let index = slot.checked_sub(2)? as usize;
+        (index < SKSM_RENDER_GRAPH_SLOTS).then_some(index)
+    }
+
+    const STEP: usize = 10;
+
+    /// The two wire layouts differ in table size, control offset and block geometry.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Layout {
+        m5: bool,
+        slots: usize,
+        control: usize,
+        table: usize,
+        primary: usize,
+        bytes: usize,
+        stride: u64,
+    }
+
+    impl Layout {
+        pub(crate) fn new(pb: cmd::PbLayout) -> Self {
+            let (primary, bytes, stride) = SksmRenderLayout::new(pb, 0).tvb_geometry();
+            let (control, table) = if pb.m5 {
+                (0x300, 0x4000)
+            } else {
+                (cmd::G17P_PB_CONTROL, cmd::G17P_PB_BLOCK_TABLE)
+            };
+            Self {
+                m5: pb.m5,
+                slots: pb.slots,
+                control,
+                table,
+                primary,
+                bytes,
+                stride,
+            }
+        }
+
+        /// Stock G17 firmware_target keeps one ring slot empty. Apply the same headroom
+        /// as Aurora's speculative growth, including the ledger's unlimited case.
+        pub(crate) fn step(self, blocks: usize, used: u64, limit: u64) -> usize {
+            let count = (self.slots - 1).saturating_sub(blocks).min(STEP);
+            let bytes = (count * self.bytes) as u64;
+            if limit != 0 && used.saturating_add(bytes) > limit - limit / 8 {
+                0
+            } else {
+                count
+            }
+        }
+
+        fn fits(self, pb: &FwObj) -> bool {
+            !pb.cpu.is_null()
+                && pb.cpu.cast::<u32>().is_aligned()
+                && pb.size >= self.table + self.slots * 8
+        }
+
+        fn cursors(self, pb: &FwObj) -> [usize; 3] {
+            // SAFETY: Both graphs have aligned control words in the first control cache line.
+            // Only the graph's growth lock holder reads the inventory for a host update.
+            unsafe {
+                let p = pb.cpu.add(self.control);
+                shim::flush_inval_range(p, 64);
+                [0, 4, 8]
+                    .map(|off| u32::from_le(core::ptr::read_volatile(p.add(off).cast())) as usize)
+            }
+        }
+
+        /// Only consumption of the previously committed prefix may race preparation
+        /// (stock G17 Cursors::permits_capacity). Preflight all writes before taking backing.
+        pub(crate) fn plan(
+            self,
+            before: [usize; 3],
+            after: [usize; 3],
+            gva: u64,
+            n: usize,
+        ) -> Option<Append> {
+            let [total, committed, read] = before;
+            let slots = self.slots;
+            if total >= slots
+                || committed != total
+                || read >= slots
+                || after[2] >= slots
+                || after[..2] != before[..2]
+                || n == 0
+                || n > STEP
+            {
+                return None;
+            }
+            let retained = (total + slots - read) % slots;
+            if retained + n >= slots
+                || (after[2] + slots - read) % slots > retained
+                || gva < target_arena_start(self.m5)
+                || gva % 0x8000 != 0
+                || gva.checked_add(n as u64 * self.stride)? > target_arena_end(self.m5)
+            {
+                return None;
+            }
+            Some(Append {
+                layout: self,
+                total,
+                n,
+                first: ((gva - cmd::COMPACT_USER_BASE) / 0x8000) as u32,
+            })
+        }
+    }
+
+    /// A validated append to a live ring. No mutable slice over firmware-owned state,
+    /// the client page list or scenes concurrently filled by queue submission.
+    pub(crate) struct Append {
+        layout: Layout,
+        total: usize,
+        n: usize,
+        first: u32,
+    }
+
+    impl Append {
+        /// Keep the mapping in the caller's rollback guard until all validation succeeds.
+        pub(crate) fn commit<T>(
+            self,
+            pb: &FwObj,
+            pending: &mut Option<T>,
+            extensions: &mut KVec<T>,
+        ) -> bool {
+            let l = self.layout;
+            if !l.fits(pb) {
+                return false;
+            }
+            let Some(ext) = pending.take() else {
+                return false;
+            };
+            if let Err(PushError(ext)) = extensions.push_within_capacity(ext) {
+                *pending = Some(ext);
+                return false;
+            }
+            let write = |offset: usize, value: u32| {
+                // SAFETY: plan checked the slots. Both PB allocations contain their complete
+                // block table and aligned control words. The growth mutex excludes host writers.
+                unsafe { core::ptr::write_volatile(pb.cpu.add(offset).cast(), value.to_le()) };
+            };
+            for i in 0..self.n {
+                let off = l.table + (self.total + i) % l.slots * 8;
+                write(off, self.first + i as u32 * (l.stride / 0x8000) as u32);
+                write(off + 4, 0);
+                pb.clean_range(off, 8);
+            }
+            // Both PB mappings are write-combined: clean_range alone is a no-op there.
+            // Order entries, total, committed, then the DevCtl producer.
+            let next = ((self.total + self.n) % l.slots) as u32;
+            shim::dsb_sy();
+            write(l.control, next);
+            pb.clean_range(l.control, 64);
+            shim::dsb_sy();
+            write(l.control + 4, next);
+            pb.clean_range(l.control, 64);
+            shim::dsb_sy();
+            true
+        }
+    }
+
+    /// A mapped extension belongs to this transaction until the reply has a ring slot.
+    pub(crate) struct Prepared<'a> {
+        owner: &'a Owner,
+        layout: Layout,
+        blocks: usize,
+        before: [usize; 3],
+        n: usize,
+        ext: Option<GrownObj>,
+    }
+
+    impl Owner {
+        pub(crate) fn prepare(
+            &self,
+            ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+            current: impl FnOnce() -> bool,
+        ) -> Result<Prepared<'_>> {
+            let layout = Layout::new(self.pb_layout);
+            let (fw, used, limit) = ddev.registration_data_with(|reg| {
+                (
+                    reg.fw.clone(),
+                    reg.ledger.device_used(),
+                    reg.ledger.device_limit(),
+                )
+            });
+            let (blocks, n, before) = {
+                let mut growth = self.growth.lock();
+                if !current() || !layout.fits(&self.pb) {
+                    return Err(EAGAIN);
+                }
+                let blocks = layout.primary + growth.grown;
+                let n = layout.step(blocks, used, limit);
+                if n == 0 {
+                    return Err(ENOSPC);
+                }
+                growth.exts.reserve(1, GFP_KERNEL)?;
+                (blocks, n, layout.cursors(&self.pb))
+            };
+            // All page allocation, ledger charging and UAT work is outside driver locks
+            // and the kick gate. The VM and its VA reservation stay pinned across recycle.
+            let allocate = if layout.m5 {
+                GrownObj::new_m5_blocks
+            } else {
+                GrownObj::new_blocks
+            };
+            let ext = allocate(ddev, &fw, &self.vm, n, layout.bytes, layout.stride)?;
+            let prepared = Prepared {
+                owner: self,
+                layout,
+                blocks,
+                n,
+                before,
+                ext: Some(ext),
+            };
+            if ddev.registration_data_with(|reg| reg.ledger.pressed()) {
+                return Err(ENOMEM);
+            }
+            Ok(prepared)
+        }
+    }
+
+    impl Prepared<'_> {
+        /// Called only for the still registered binding, with the growth lock, kick gate
+        /// and a reserved DevCtl record. Nothing after the ownership transfer can fail.
+        pub(crate) fn commit(&mut self, growth: &mut Growth) -> bool {
+            if self.layout.primary + growth.grown != self.blocks {
+                return false;
+            }
+            let Some(ext) = self.ext.as_ref() else {
+                return false;
+            };
+            let pb = &self.owner.pb;
+            let Some(plan) =
+                self.layout
+                    .plan(self.before, self.layout.cursors(pb), ext.gva, self.n)
+            else {
+                return false;
+            };
+            if !plan.commit(pb, &mut self.ext, &mut growth.exts) {
+                return false;
+            }
+            growth.grown += self.n;
+            true
+        }
+    }
+
+    impl Drop for Prepared<'_> {
+        fn drop(&mut self) {
+            if let Some(ext) = self.ext.take() {
+                ext.discard(&self.owner.vm);
+            }
+        }
     }
 }
