@@ -8720,7 +8720,9 @@ mod tests {
         let a = ok!(fp(0x10_0000));
 
         /* 1-pair M5 Pro: 64-entry window for pair 0; pair 1 retired is u64::MAX. */
-        let mut live1: [Option<LiveRender>; 64] = [None; 64];
+        // The full live windows exceed the kernel stack. Use the queue storage type.
+        let mut live1: KVVec<Option<LiveRender>> = KVVec::new();
+        ok!(live1.resize(64, None, GFP_KERNEL));
         live1[45] = Some(LiveRender {
             stamp: 45,
             seq: 10,
@@ -8743,7 +8745,8 @@ mod tests {
         assert!(live1[45].is_none());
 
         /* 2-pair M5 Max: two 32-entry windows (pair 0 = 0..32, pair 1 = 32..64). */
-        let mut live2: [Option<LiveRender>; 64] = [None; 64];
+        let mut live2: KVVec<Option<LiveRender>> = KVVec::new();
+        ok!(live2.resize(64, None, GFP_KERNEL));
         live2[5] = Some(LiveRender {
             stamp: 5,
             seq: 1,
