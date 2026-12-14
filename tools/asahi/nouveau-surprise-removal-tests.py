@@ -119,6 +119,33 @@ def build_source(mutation: str | None) -> str:
     if "ttm_device_fini" in extract_function(ttm_c, "nouveau_ttm_fini"):
         raise RuntimeError("TTM device destroyed on PCI removal")
 
+    disp_c = DRM_C.with_name("nouveau_display.c").read_text()
+    nv50_disp_c = (DRM_C.parent / "dispnv50/disp.c").read_text()
+    nv04_disp_c = (DRM_C.parent / "dispnv04/disp.c").read_text()
+    nv04_crtc_c = (DRM_C.parent / "dispnv04/crtc.c").read_text()
+    fn_disp_create = extract_function(disp_c, "nouveau_display_create")
+    fn_disp_conn_fini = extract_function(disp_c, "nouveau_display_connectors_fini_hw")
+    fn_disp_destroy = extract_function(disp_c, "nouveau_display_destroy")
+    fn_nv50_disp_destroy = extract_function(nv50_disp_c, "nv50_display_destroy")
+    fn_nv04_disp_destroy = extract_function(nv04_disp_c, "nv04_display_destroy")
+    fn_nv04_crtc_destroy = extract_function(nv04_crtc_c, "nv_crtc_destroy")
+
+    if "drmm_mode_config_init(dev)" not in fn_disp_create:
+        raise RuntimeError("mode_config must use drmm_mode_config_init()")
+    if "drmm_kzalloc(dev, sizeof(*disp)" not in fn_disp_create:
+        raise RuntimeError("nouveau_display must outlive deferred mode_config cleanup")
+    if "drm_mode_config_cleanup(" in fn_disp_create:
+        raise RuntimeError("nouveau_display_create must not manually cleanup drmm mode_config")
+    if "drm_mode_config_cleanup(" in fn_disp_destroy:
+        raise RuntimeError("nouveau_display_destroy must not cleanup mode_config on PCI removal")
+    for tok in ("nv50_wndw_fini_hw", "nv50_head_fini_hw", "nv50_mstm_del", "nvif_outp_dtor"):
+        if tok not in fn_nv50_disp_destroy:
+            raise RuntimeError(f"nv50_display_destroy missing HW teardown {tok}")
+    if "nvif_head_dtor" not in fn_nv04_disp_destroy:
+        raise RuntimeError("nv04_display_destroy missing CRTC HW teardown")
+    if "if (disp && disp->image[" not in fn_nv04_crtc_destroy:
+        raise RuntimeError("nv_crtc_destroy must guard NULL disp on deferred cleanup")
+
     if mutation == "drop-disconnected-cb":
         fn_gone = fn_gone.replace(
             "if (device->func && device->func->disconnected &&\n\t    device->func->disconnected(device)) {",
@@ -201,6 +228,11 @@ def build_source(mutation: str | None) -> str:
         fn_gem_mmap = fn_gem_mmap.replace(
             "if (!drm_dev_enter(gem->dev, &idx))\n\t\treturn -ENODEV;",
             "idx = 42;",
+        )
+    elif mutation == "eager-mode-config-cleanup":
+        fn_disp_destroy = fn_disp_destroy.replace(
+            "drm_kms_helper_poll_fini(dev);",
+            "drm_kms_helper_poll_fini(dev);\n\tdrm_mode_config_cleanup(dev);",
         )
 
     return f"""
@@ -426,6 +458,12 @@ struct drm_device {{
 	bool unplugged;
 	int enter_depth;
 	struct device *dev;
+	struct nouveau_drm *dev_private;
+	bool fb_active;
+	bool fb_poisoned;
+	bool mode_config_cleaned;
+	bool poll_fini_called;
+	struct nouveau_connector *mock_conn;
 }};
 
 struct device {{
@@ -464,10 +502,34 @@ struct nvkm_fb {{
 	struct nvkm_ram *ram;
 }};
 
+struct nouveau_display {{
+	int disp;
+	void (*dtor)(struct drm_device *dev);
+}};
+
+struct nouveau_connector {{
+	int irq;
+	int hpd;
+	int conn;
+	struct {{
+		int transfer;
+	}} aux;
+}};
+
+struct drm_connector {{
+	struct nouveau_connector *nv;
+}};
+
+struct drm_connector_list_iter {{
+	struct drm_device *dev;
+	bool yielded;
+}};
+
 struct nouveau_drm {{
 	struct nvkm_device *nvkm;
 	struct drm_device *dev;
 	struct nvkm_fb *fb;
+	struct nouveau_display *display;
 	bool freed;
 	int client_mutex;
 	struct {{ struct {{ int vmm; }} vmm; }} client;
@@ -868,6 +930,102 @@ static void test_flush(struct nvkm_vmm *vmm, int level)
 {fn_vm_close}
 
 {fn_vm_access}
+
+static int g_disp_seq;
+static int g_disp_dtor_seq;
+static int g_conn_irq_seq, g_conn_hpd_seq, g_conn_cec_seq, g_conn_dtor_seq;
+static int g_nvif_disp_dtor_seq;
+static int g_mode_config_cleanup_warns;
+
+static inline struct nouveau_display *nouveau_display(struct drm_device *dev)
+{{
+	return dev->dev_private->display;
+}}
+
+static inline struct nouveau_connector *nouveau_connector(struct drm_connector *c)
+{{
+	return c->nv;
+}}
+
+static void drm_kms_helper_poll_fini(struct drm_device *dev)
+{{
+	dev->poll_fini_called = true;
+}}
+
+static void drm_mode_config_cleanup(struct drm_device *dev)
+{{
+	dev->mode_config_cleaned = true;
+	if (dev->fb_active) {{
+		g_mode_config_cleanup_warns++;
+		dev->fb_poisoned = true;
+	}}
+}}
+
+static void drm_connector_list_iter_begin(struct drm_device *dev,
+					  struct drm_connector_list_iter *iter)
+{{
+	iter->dev = dev;
+	iter->yielded = false;
+}}
+
+static void drm_connector_list_iter_end(struct drm_connector_list_iter *iter)
+{{
+	(void)iter;
+}}
+
+static struct drm_connector g_mock_drm_conn;
+
+static struct drm_connector *
+mock_next_conn(struct drm_connector_list_iter *iter)
+{{
+	if (iter->yielded || !iter->dev->mock_conn)
+		return NULL;
+	iter->yielded = true;
+	g_mock_drm_conn.nv = iter->dev->mock_conn;
+	return &g_mock_drm_conn;
+}}
+
+#define nouveau_for_each_non_mst_connector_iter(c, iter) \
+	while (((c) = mock_next_conn(iter)) != NULL)
+
+static void nvif_event_dtor(int *ev)
+{{
+	if (*ev == 1)
+		g_conn_irq_seq = ++g_disp_seq;
+	else if (*ev == 2)
+		g_conn_hpd_seq = ++g_disp_seq;
+	*ev = 0;
+}}
+
+static void drm_dp_cec_unregister_connector(void *aux)
+{{
+	(void)aux;
+	g_conn_cec_seq = ++g_disp_seq;
+}}
+
+static void nvif_conn_dtor(int *conn)
+{{
+	if (*conn)
+		g_conn_dtor_seq = ++g_disp_seq;
+	*conn = 0;
+}}
+
+static void nvif_disp_dtor(int *disp)
+{{
+	if (*disp)
+		g_nvif_disp_dtor_seq = ++g_disp_seq;
+	*disp = 0;
+}}
+
+static void mock_disp_dtor(struct drm_device *dev)
+{{
+	(void)dev;
+	g_disp_dtor_seq = ++g_disp_seq;
+}}
+
+{fn_disp_conn_fini}
+
+{fn_disp_destroy}
 
 {fn_gem_mmap}
 
@@ -1383,6 +1541,57 @@ int main(void)
 	assert(g_fb_active_put_calls == 2);
 	assert(g_ttm_vm_close_calls == 2);
 
+	/*
+	 * Surprise removal while a display server (e.g. GDM/gnome-shell) holds
+	 * an open framebuffer: nouveau_display_destroy() must tear down HW/NVIF
+	 * objects in reverse order while leaving drm_mode_config alive so late
+	 * drm_fb_release() cleans up the framebuffer without poisoning fb_list.
+	 */
+	struct nouveau_connector disp_conn = {{
+		.irq = 1,
+		.hpd = 2,
+		.conn = 3,
+		.aux = {{ .transfer = 1 }},
+	}};
+	struct nouveau_display disp_obj = {{
+		.disp = 4,
+		.dtor = mock_disp_dtor,
+	}};
+	struct drm_device disp_ddev = {{
+		.unplugged = true,
+		.fb_active = true,
+		.mock_conn = &disp_conn,
+	}};
+	struct nouveau_drm disp_drm = {{
+		.dev = &disp_ddev,
+		.display = &disp_obj,
+	}};
+	disp_ddev.dev_private = &disp_drm;
+
+	g_disp_seq = 0;
+	g_disp_dtor_seq = g_conn_irq_seq = g_conn_hpd_seq = 0;
+	g_conn_cec_seq = g_conn_dtor_seq = g_nvif_disp_dtor_seq = 0;
+	g_mode_config_cleanup_warns = 0;
+
+	nouveau_display_destroy(&disp_ddev);
+	assert(disp_ddev.poll_fini_called);
+	assert(!disp_ddev.mode_config_cleaned);
+	assert(g_mode_config_cleanup_warns == 0);
+	assert(!disp_ddev.fb_poisoned);
+	assert(g_disp_dtor_seq > 0);
+	assert(g_conn_irq_seq > g_disp_dtor_seq);
+	assert(g_conn_hpd_seq > g_conn_irq_seq);
+	assert(g_conn_cec_seq > g_conn_hpd_seq);
+	assert(g_conn_dtor_seq > g_conn_cec_seq);
+	assert(g_nvif_disp_dtor_seq > g_conn_dtor_seq);
+
+	/* Late client fd close drops FB cleanly before drmm mode_config cleanup */
+	assert(!disp_ddev.fb_poisoned);
+	disp_ddev.fb_active = false;
+	drm_mode_config_cleanup(&disp_ddev);
+	assert(disp_ddev.mode_config_cleaned);
+	assert(g_mode_config_cleanup_warns == 0);
+
 	printf("nouveau-surprise-removal-tests: ALL PASSED\\n");
 	return 0;
 }}
@@ -1418,6 +1627,7 @@ def main() -> int:
             "drop-vm-close-unplug-guard",
             "drop-vm-access-unplug-guard",
             "drop-gem-mmap-unplug-guard",
+            "eager-mode-config-cleanup",
         ],
     )
     args = ap.parse_args()
