@@ -59,7 +59,8 @@ pub(crate) const COMPUTE_LIST_BYTES: usize = 0x0000_4000; /* 16 KiB (16 x 64 B r
 const UMA_SEEDS: usize = COMPUTE_POOL_BYTES / 0x1000;
 const COMPUTE_PREEMPT_BYTES: usize = 0x0000_4000;
 const COMPUTE_AUX_BYTES: usize = 0x0000_4000;
-const COMPUTE_CTX_STORE_BYTES: usize = 0x0004_0000; /* 256 KiB */
+const COMPUTE_CTX_STORE_BYTES: usize = 0x0004_0000; /* 256 KiB (<=2 clusters) */
+const MAX_COMPUTE_CTX_STORE_BYTES: usize = 0x0008_0000; /* 512 KiB (4 clusters, G15C) */
 const C_POOL_GVA: u64 = 0x70_0400_0000;
 const C_STATE_GVA: u64 = 0x70_0600_0000;
 const C_LIST_GVA: u64 = 0x70_0602_0000;
@@ -115,13 +116,14 @@ pub(crate) const CLASSIC_RENDER_POOL_BYTES: usize = {
         + CLASSIC_RENDER_SLOTS * slot
 };
 
-/// Shmem bytes of one VM's Classic compute pool (pool, its state and list, preemption buffer and
-/// context store), charged to the device memory budget like user BOs.
-const CLASSIC_COMPUTE_VM_BYTES: usize = COMPUTE_POOL_BYTES
-    + COMPUTE_STATE_BYTES
-    + COMPUTE_LIST_BYTES
-    + COMPUTE_PREEMPT_BYTES
-    + COMPUTE_CTX_STORE_BYTES;
+/// Shmem bytes of one VM's Classic compute pool for a given context-store size.
+const fn classic_compute_vm_bytes(ctx_bytes: usize) -> usize {
+    COMPUTE_POOL_BYTES
+        + COMPUTE_STATE_BYTES
+        + COMPUTE_LIST_BYTES
+        + COMPUTE_PREEMPT_BYTES
+        + ctx_bytes
+}
 
 /* Each pass slot maps pre/heap/scene/aux/list/TPC/tilemap inside its first 3.5 MiB:
  * the tilemap at +0x28_0000 is the highest object and ends the span. */
@@ -149,14 +151,16 @@ pub(crate) const CLASSIC_RENDER_CLIENT_RANGES: [(u64, u64); 6 + CLASSIC_RENDER_S
 };
 
 /// Every client-VM range of a VM's private Classic compute pool (`ensure_classic_compute_mapped`).
-const CLASSIC_COMPUTE_CLIENT_RANGES: [(u64, u64); 6] = [
-    (C_POOL_GVA, COMPUTE_POOL_BYTES as u64),
-    (C_STATE_GVA, COMPUTE_STATE_BYTES as u64),
-    (C_LIST_GVA, COMPUTE_LIST_BYTES as u64),
-    (C_PREEMPT_GVA, COMPUTE_PREEMPT_BYTES as u64),
-    (C_CTX_STORE_GVA, COMPUTE_CTX_STORE_BYTES as u64),
-    (C_AUX_GVA, COMPUTE_AUX_BYTES as u64),
-];
+const fn classic_compute_client_ranges(ctx_bytes: usize) -> [(u64, u64); 6] {
+    [
+        (C_POOL_GVA, COMPUTE_POOL_BYTES as u64),
+        (C_STATE_GVA, COMPUTE_STATE_BYTES as u64),
+        (C_LIST_GVA, COMPUTE_LIST_BYTES as u64),
+        (C_PREEMPT_GVA, COMPUTE_PREEMPT_BYTES as u64),
+        (C_CTX_STORE_GVA, ctx_bytes as u64),
+        (C_AUX_GVA, COMPUTE_AUX_BYTES as u64),
+    ]
+}
 
 #[derive(Copy, Clone)]
 pub(crate) struct ClassicRenderAcquire {
@@ -422,14 +426,16 @@ const _: () = assert!(
     classic_scs_pool_gva(CLASSIC_SCS_UNITS) <= 0x70_8000_0000
         && classic_scs_records_gva(CLASSIC_SCS_UNITS - 1)
             + C_CTX_STORE_OFF
-            + COMPUTE_CTX_STORE_BYTES as u64
+            + MAX_COMPUTE_CTX_STORE_BYTES as u64
             <= PB_HEAP_GVA
 );
 
-/// Every client-VM range of SCS unit `k` with a pool of `seeds`, in the order
-/// `ensure_classic_scs` maps them: pool, freelist, list, preemption buffer, context store and
-/// auxiliary record.
-pub(crate) const fn classic_scs_ranges(k: usize, seeds: u32) -> [(u64, u64); 6] {
+/// Every client-VM range of SCS unit `k` with a pool of `seeds` and context store `ctx_bytes`.
+pub(crate) const fn classic_scs_ranges_with_ctx(
+    k: usize,
+    seeds: u32,
+    ctx_bytes: usize,
+) -> [(u64, u64); 6] {
     let pool = classic_scs_pool_gva(k);
     let pool_bytes = seeds as u64 * crate::rt::classic::SEED_BYTES;
     let r = classic_scs_records_gva(k);
@@ -438,9 +444,14 @@ pub(crate) const fn classic_scs_ranges(k: usize, seeds: u32) -> [(u64, u64); 6] 
         (pool + pool_bytes, crate::rt::classic::freelist_bytes(seeds)),
         (r + C_LIST_OFF, COMPUTE_LIST_BYTES as u64),
         (r + C_PREEMPT_OFF, COMPUTE_PREEMPT_BYTES as u64),
-        (r + C_CTX_STORE_OFF, COMPUTE_CTX_STORE_BYTES as u64),
+        (r + C_CTX_STORE_OFF, ctx_bytes as u64),
         (r + C_AUX_OFF, COMPUTE_AUX_BYTES as u64),
     ]
+}
+
+/// Every client-VM range of SCS unit `k` with a pool of `seeds` and the default 256 KiB context store.
+pub(crate) const fn classic_scs_ranges(k: usize, seeds: u32) -> [(u64, u64); 6] {
+    classic_scs_ranges_with_ctx(k, seeds, COMPUTE_CTX_STORE_BYTES)
 }
 
 /// Encode a Classic compute UMA manager (`d`, at least 0xa0 bytes) at `desc_va` for UMA slot
@@ -2318,17 +2329,18 @@ impl Vm {
         if st_guard.is_some() {
             return Ok(());
         }
+        let ctx_bytes = self.spec.classic_compute_ctx_bytes();
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
         /* A kernel object: counted towards the device's limit, never refused (`gem::Ledger`). */
         let charge = ddev.registration_data_with(|reg| {
-            gem::MemReservation::kernel(&reg.ledger, CLASSIC_COMPUTE_VM_BYTES as u64)
+            gem::MemReservation::kernel(&reg.ledger, classic_compute_vm_bytes(ctx_bytes) as u64)
         });
         let dev = bound_dev.as_raw();
         let pool = PinnedPages::new(dev, COMPUTE_POOL_BYTES)?;
         let pool_state = PinnedPages::new(dev, COMPUTE_STATE_BYTES)?;
         let page_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
         let preempt = PinnedPages::new(dev, COMPUTE_PREEMPT_BYTES)?;
-        let context_store = PinnedPages::new(dev, COMPUTE_CTX_STORE_BYTES)?;
+        let context_store = PinnedPages::new(dev, ctx_bytes)?;
 
         /* Seed this VM's private pool_state (8192 x 4 KiB freelist entries) & page_list (16 x 2 MiB rows) */
         Self::seed_uma_tables(&pool_state, &page_list, C_POOL_GVA)?;
@@ -2367,10 +2379,11 @@ impl Vm {
             GFP_KERNEL,
         )?;
 
+        let ranges = classic_compute_client_ranges(ctx_bytes);
         let map_res: Result<u32> = (|| {
             let mut g = self.inner.lock();
-            /* In `CLASSIC_COMPUTE_CLIENT_RANGES` order, which teardown unmaps. */
-            for (&range, pages) in CLASSIC_COMPUTE_CLIENT_RANGES.iter().zip([
+            /* In `classic_compute_client_ranges` order, which teardown unmaps. */
+            for (&range, pages) in ranges.iter().zip([
                 state.pool.pages(),
                 state.pool_state.pages(),
                 state.page_list.pages(),
@@ -2386,7 +2399,7 @@ impl Vm {
             Ok(asid) => self.tlbi_bound(asid),
             Err(e) => {
                 /* Unmap (with TLBI) before `state` frees the pages. */
-                self.unmap_internal_ranges(&CLASSIC_COMPUTE_CLIENT_RANGES);
+                self.unmap_internal_ranges(&ranges);
                 return Err(e);
             }
         }
@@ -2466,13 +2479,14 @@ impl Vm {
         {
             return Err(E2BIG);
         }
+        let ctx_bytes = self.spec.classic_compute_ctx_bytes();
         let pool_bytes = usize::try_from(u64::from(seeds) * classic::SEED_BYTES)?;
         let freelist_bytes = usize::try_from(classic::freelist_bytes(seeds))?;
         let unit_bytes = pool_bytes
             + freelist_bytes
             + COMPUTE_LIST_BYTES
             + COMPUTE_PREEMPT_BYTES
-            + COMPUTE_CTX_STORE_BYTES;
+            + ctx_bytes;
         /* A kernel object: counted towards the device's limit, never refused (`gem::Ledger`). */
         let charge = ddev.registration_data_with(|reg| {
             gem::MemReservation::kernel(&reg.ledger, (unit_bytes * CLASSIC_SCS_UNITS) as u64)
@@ -2481,12 +2495,13 @@ impl Vm {
         let dev = bound_dev.as_raw();
         let mut units = KVec::with_capacity(CLASSIC_SCS_UNITS, GFP_KERNEL)?;
         for k in 0..CLASSIC_SCS_UNITS {
-            let [(pool_gva, _), (state_gva, _), (list_gva, _), ..] = classic_scs_ranges(k, seeds);
+            let [(pool_gva, _), (state_gva, _), (list_gva, _), ..] =
+                classic_scs_ranges_with_ctx(k, seeds, ctx_bytes);
             let pool = PinnedPages::new(dev, pool_bytes)?;
             let freelist = PinnedPages::new(dev, freelist_bytes)?;
             let page_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
             let preempt = PinnedPages::new(dev, COMPUTE_PREEMPT_BYTES)?;
-            let context_store = PinnedPages::new(dev, COMPUTE_CTX_STORE_BYTES)?;
+            let context_store = PinnedPages::new(dev, ctx_bytes)?;
             Self::seed_uma_pool(&freelist, &page_list, pool_gva, seeds)?;
             /* Write-combined, as stock's unit records and UMA page (g16/slots.rs:306-313). */
             let aux_fw = fw.alloc_fw_obj_wc_nosync(COMPUTE_AUX_BYTES, true)?;
@@ -2538,7 +2553,7 @@ impl Vm {
         let map_res: Result<u32> = (|| {
             let mut g = self.inner.lock();
             for (k, u) in set.units.iter().enumerate() {
-                for (&range, pages) in classic_scs_ranges(k, seeds).iter().zip([
+                for (&range, pages) in classic_scs_ranges_with_ctx(k, seeds, ctx_bytes).iter().zip([
                     u.pool.pages(),
                     u.freelist.pages(),
                     u.page_list.pages(),
@@ -2566,9 +2581,10 @@ impl Vm {
 
     /// Unmap every client range of the VM's Classic SCS units with pools of `seeds`.
     fn unmap_classic_scs(&self, seeds: u32) {
+        let ctx_bytes = self.spec.classic_compute_ctx_bytes();
         let mut ranges = [(0u64, 0u64); 6 * CLASSIC_SCS_UNITS];
         for (k, chunk) in ranges.chunks_mut(6).enumerate() {
-            chunk.copy_from_slice(&classic_scs_ranges(k, seeds));
+            chunk.copy_from_slice(&classic_scs_ranges_with_ctx(k, seeds, ctx_bytes));
         }
         self.unmap_internal_ranges(&ranges);
     }
@@ -3726,7 +3742,9 @@ impl PinnedDrop for Vm {
             }
         }
         if let Some(_comp) = self.classic_compute_state.lock().take() {
-            self.unmap_internal_ranges(&CLASSIC_COMPUTE_CLIENT_RANGES);
+            self.unmap_internal_ranges(&classic_compute_client_ranges(
+                self.spec.classic_compute_ctx_bytes(),
+            ));
         }
         if let Some(scs) = self.classic_scs.lock().take() {
             self.unmap_classic_scs(scs.seeds);

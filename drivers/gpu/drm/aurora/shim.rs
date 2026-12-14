@@ -228,6 +228,18 @@ extern "C" {
         out: *mut u32,
         count: usize,
     ) -> c_int;
+    fn aurora_shim_of_read_u32_array_exact(
+        dev: *mut bindings::device,
+        prop: *const c_char,
+        out: *mut u32,
+        count: usize,
+    ) -> c_int;
+    fn aurora_shim_of_read_u64_array_exact(
+        dev: *mut bindings::device,
+        prop: *const c_char,
+        out: *mut u64,
+        count: usize,
+    ) -> c_int;
     fn aurora_shim_of_read_opps(
         dev: *mut bindings::device,
         freq_mhz: *mut u32,
@@ -258,6 +270,7 @@ extern "C" {
         max_cells: usize,
         max_count: usize,
     ) -> c_int;
+    fn aurora_shim_adt_read_gpu_classic(out: *mut AdtGpuClassic) -> c_int;
     fn aurora_shim_adt_read_gpu_opps(
         freq_mhz: *mut u32,
         aux_freq_mhz: *mut u32,
@@ -1514,6 +1527,30 @@ pub(crate) fn of_read_u32_array(dev: *mut bindings::device, prop: &CStr, out: &m
 }
 
 #[inline]
+pub(crate) fn of_read_u32_array_exact(
+    dev: *mut bindings::device,
+    prop: &CStr,
+    out: &mut [u32],
+) -> i32 {
+    // SAFETY: `dev` is valid or null; `out` slice provides valid writable buffer.
+    unsafe {
+        aurora_shim_of_read_u32_array_exact(dev, prop.as_char_ptr(), out.as_mut_ptr(), out.len())
+    }
+}
+
+#[inline]
+pub(crate) fn of_read_u64_array_exact(
+    dev: *mut bindings::device,
+    prop: &CStr,
+    out: &mut [u64],
+) -> i32 {
+    // SAFETY: `dev` is valid or null; `out` slice provides valid writable buffer.
+    unsafe {
+        aurora_shim_of_read_u64_array_exact(dev, prop.as_char_ptr(), out.as_mut_ptr(), out.len())
+    }
+}
+
+#[inline]
 pub(crate) fn of_read_opps(
     dev: *mut bindings::device,
     freq: &mut [u32],
@@ -1614,6 +1651,38 @@ pub(crate) fn of_read_aux_opps(
         (0, 1, 0)
     } else {
         (n as usize, (lanes as usize).clamp(1, 2), floor_mv)
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub(crate) struct AdtGpuClassic {
+    pub(crate) rows: u32,
+    pub(crate) tables: u32,
+    pub(crate) freq_mhz: [u32; 16],
+    pub(crate) aux_freq_mhz: [u32; 16],
+    pub(crate) volt_mv: [[u32; 16]; 4],
+    pub(crate) sram_mv: [[u32; 16]; 4],
+    pub(crate) cs_count: u32,
+    pub(crate) cs_sram_floor_mv: u32,
+    pub(crate) cs_freq_mhz: [u32; 16],
+    pub(crate) cs_volt_mv: [u32; 16],
+    pub(crate) afr_count: u32,
+    pub(crate) afr_sram_floor_mv: u32,
+    pub(crate) afr_freq_mhz: [u32; 16],
+    pub(crate) afr_volt_mv: [u32; 16],
+    pub(crate) memory_controllers: u32,
+}
+
+#[inline]
+pub(crate) fn adt_read_gpu_classic() -> Option<AdtGpuClassic> {
+    let mut out = AdtGpuClassic::default();
+    // SAFETY: `out` is a valid `#[repr(C)]` struct matching `struct aurora_adt_gpu_classic`.
+    let n = unsafe { aurora_shim_adt_read_gpu_classic(&mut out) };
+    if n >= 2 && out.tables >= 1 && out.tables <= 4 {
+        Some(out)
+    } else {
+        None
     }
 }
 

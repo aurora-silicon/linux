@@ -127,6 +127,7 @@ kernel::of_device_table!(
     <AuroraPlatformDriver as platform::Driver>::IdInfo,
     [
         (of::DeviceId::new(c"apple,agx-t6030"), 0x6030u32),
+        (of::DeviceId::new(c"apple,agx-t6031"), 0x6031u32),
         (of::DeviceId::new(c"apple,agx-t8132"), 0x8132u32),
         (of::DeviceId::new(c"apple,agx-t8140"), 0x8140u32),
         /* Every T6050 GPU node lists one of these (an M5 Max's starts with
@@ -156,6 +157,7 @@ impl platform::Driver for AuroraPlatformDriver {
             let mut spec = chip::lookup_by_id(chip_id).ok_or(ENODEV)?;
             let dev = pdev.as_ref();
             let raw_dev = dev.as_raw();
+            crate::abi::validate_device_handoff(spec, raw_dev)?;
             // SAFETY: `pdev` embeds `struct device` at `bindings::platform_device::dev`.
             let raw_pdev =
                 unsafe { kernel::container_of!(raw_dev, bindings::platform_device, dev) };

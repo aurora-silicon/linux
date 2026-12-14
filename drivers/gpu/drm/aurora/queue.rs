@@ -10241,6 +10241,7 @@ impl Queue {
                                 compute_index: comp_idx,
                                 binding_generation: self.vm.binding_generation(),
                                 is_g15s: is_g15_abi,
+                                classic: self.spec.classic,
                                 ray: cmd.compute_ray,
                             };
 
@@ -11045,10 +11046,11 @@ impl Queue {
                                 target_stamp,
                                 &cmd.render_ray[0],
                             );
-                            cmd::encode_classic_fs_v26(
+                            cmd::encode_classic_fs_v26_for(
                                 fs_w,
                                 fs_s,
                                 is_g15_abi,
+                                self.spec.classic_fs_uma_ptc(),
                                 &rrefs,
                                 &prefs,
                                 &cmd.render,

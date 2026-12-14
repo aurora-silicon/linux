@@ -3882,7 +3882,11 @@ impl Firmware {
     }
 
     fn alloc_and_init_classic(&self, topo: &Topology, opp: &OppTable) -> Result<OwnedInitData> {
+        if !initdata::validate_classic_fabric(self.spec, opp, topo.num_cores_total) {
+            return Err(EOPNOTSUPP);
+        }
         let p = self.profile;
+        let cl = self.spec.classic_layout();
         /* Every initdata object is write-combined, as stock g16 maps its boot-session objects
          * (`Objects::alloc_split`, g16/object.rs:994-1020); the firmware side keeps its class. */
         let wc = |size: usize, pte: u64| self.pool.alloc_raw_wc(size, pte, true);
@@ -3892,7 +3896,7 @@ impl Firmware {
         let log_buf = wc(initdata::CLASSIC_LOG_BUF_SIZE, PTE_FW_SHARED_RW)?;
         let bundle = wc(0x8000, PTE_FW_CACHED_RW)?;
         let priv_cluster = wc(initdata::CLASSIC_PRIV_CLUSTER_SIZE, PTE_FW_SHARED_RW)?;
-        let hwdata_b = wc(0x8000, PTE_FW_SHARED_RW)?;
+        let hwdata_b = wc(cl.power_alloc_bytes, PTE_FW_SHARED_RW)?;
         let policy = wc(0x4000, PTE_FW_SHARED_RW)?;
         let lower_uma = wc(0x8000, PTE_GPU_FW_SHARED_RW)?;
         let lower_param = wc(0x8000, PTE_GPU_FW_SHARED_RW)?;
