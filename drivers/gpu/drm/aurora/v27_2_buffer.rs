@@ -197,6 +197,11 @@ impl PbSlotAllocator {
         }
     }
 
+    /// Completes initialization of a zero-filled `PbSlotAllocator` in place.
+    pub(crate) fn init_after_zero(&mut self) {
+        self.next_epoch = 1;
+    }
+
     /// Acquires a parameter-buffer slot, preferring to reclaim `prev` without rebinding if
     /// its epoch has not been evicted. Returns `(token, rebind)` or `None` if all 127 slots
     /// are currently active.

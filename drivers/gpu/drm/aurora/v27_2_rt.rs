@@ -123,6 +123,7 @@ struct Tier3DmQueue {
 }
 
 impl Tier3DmQueue {
+    #[inline(never)]
     fn new(
         pool: &Arc<FwPool>,
         layout: &Layout,
@@ -130,47 +131,50 @@ impl Tier3DmQueue {
         ring_idx: usize,
         priority_row: usize,
         event_slot: u32,
-    ) -> Result<Self> {
-        let queue = pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
-        let positions = pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
-        let pointers = pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
-        let scheduler = pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
-        let queue_stamps = pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
-        let user_stamp = pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
-        let fw_stamp = pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
+    ) -> Result<KBox<Self>> {
+        let q = KBox::init(
+            try_init!(Self {
+                queue: pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
+                positions: pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
+                pointers: pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
+                scheduler: pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
+                queue_stamps: pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
+                user_stamp: pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
+                fw_stamp: pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
+                dm,
+                ring_idx,
+                event_slot,
+                head: 0,
+                stamp_seq: 0,
+                announced: false,
+            }),
+            GFP_KERNEL,
+        )?;
 
-        put_u64(slice_mut(&queue_stamps), 8, queue_stamps.gpu_va);
-        v27_2_root::init_v27_2_scheduler_context(slice_mut(&scheduler), layout)?;
+        let queue_stamps_va = q.queue_stamps.gpu_va;
+        let positions_va = q.positions.gpu_va;
+        let pointers_va = q.pointers.gpu_va;
+        let queue_va = q.queue.gpu_va;
+        let scheduler_va = q.scheduler.gpu_va;
+
+        put_u64(slice_mut(&q.queue_stamps), 8, queue_stamps_va);
+        v27_2_root::init_v27_2_scheduler_context(slice_mut(&q.scheduler), layout)?;
         v27_2_root::put_v27_2_queue_header(
-            slice_mut(&queue),
+            slice_mut(&q.queue),
             layout,
             [
-                positions.gpu_va,
-                pointers.gpu_va,
-                queue_stamps.gpu_va,
-                queue.gpu_va + 0x90,
-                scheduler.gpu_va,
+                positions_va,
+                pointers_va,
+                queue_stamps_va,
+                queue_va + 0x90,
+                scheduler_va,
             ],
             priority_row,
         )?;
-        put_u32(slice_mut(&positions), 0x50, QUEUE_CAPACITY);
+        put_u32(slice_mut(&q.positions), 0x50, QUEUE_CAPACITY);
         shim::dsb_sy();
 
-        Ok(Self {
-            queue,
-            positions,
-            pointers,
-            scheduler,
-            queue_stamps,
-            user_stamp,
-            fw_stamp,
-            dm,
-            ring_idx,
-            event_slot,
-            head: 0,
-            stamp_seq: 0,
-            announced: false,
-        })
+        Ok(q)
     }
 
     fn next_stamp(&mut self) -> u32 {
@@ -219,48 +223,98 @@ struct Tier3CompPool {
 }
 
 impl Tier3CompPool {
-    fn new(pool: &Arc<FwPool>, layout: &Layout, preempt1: u64) -> Result<Self> {
+    #[inline(never)]
+    fn new(pool: &Arc<FwPool>, layout: &Layout, preempt1: u64) -> Result<KBox<Self>> {
         let cmd_pte = if layout.commands_read_by_gpu() {
             PTE_GPU_FW_SHARED_RW
         } else {
             PTE_FW_SHARED_RW
         };
-        let commands = pool.alloc_raw_wc(POOL_COMMANDS_BYTES, cmd_pte, true)?;
-        let streams = pool.alloc_raw_wc(POOL_STREAMS_BYTES, PTE_FW_SHARED_RW, true)?;
-        let tracking = pool.alloc_raw_wc(POOL_TRACKING_BYTES, PTE_FW_SHARED_RW, true)?;
-        let cursors = pool.alloc_raw_wc(POOL_CURSORS_BYTES, PTE_FW_SHARED_RW, true)?;
-        let stamps = pool.alloc_raw_wc(POOL_STAMPS_BYTES, PTE_FW_SHARED_RW, true)?;
         let preempt_sz = ((preempt1 as usize) + 0x4000 + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let preempt_buf =
-            pool.alloc_raw_wc(preempt_sz.max(PAGE_SIZE), PTE_GPU_FW_SHARED_RW, true)?;
+        let cp = KBox::init(
+            try_init!(Self {
+                commands: pool.alloc_raw_wc(POOL_COMMANDS_BYTES, cmd_pte, true)?,
+                streams: pool.alloc_raw_wc(POOL_STREAMS_BYTES, PTE_FW_SHARED_RW, true)?,
+                tracking: pool.alloc_raw_wc(POOL_TRACKING_BYTES, PTE_FW_SHARED_RW, true)?,
+                cursors: pool.alloc_raw_wc(POOL_CURSORS_BYTES, PTE_FW_SHARED_RW, true)?,
+                stamps: pool.alloc_raw_wc(POOL_STAMPS_BYTES, PTE_FW_SHARED_RW, true)?,
+                preempt_buf: pool.alloc_raw_wc(
+                    preempt_sz.max(PAGE_SIZE),
+                    PTE_GPU_FW_SHARED_RW,
+                    true,
+                )?,
+                state: PoolState::new(),
+                preempt1,
+            }),
+            GFP_KERNEL,
+        )?;
 
-        let trk = slice_mut(&tracking);
+        let cursors_va = cp.cursors.gpu_va;
+        let trk = slice_mut(&cp.tracking);
         for slot in 0..v27_2_abi::POOL_SLOTS {
             for buf in 0..v27_2_pool::POOL_BUFFERS {
                 if let Some(off) = v27_2_pool::slot_offsets(slot, buf) {
-                    put_u64(trk, off.tracking, cursors.gpu_va + off.cursor as u64);
+                    put_u64(trk, off.tracking, cursors_va + off.cursor as u64);
                 }
             }
         }
         shim::dsb_sy();
 
-        Ok(Self {
-            commands,
-            streams,
-            tracking,
-            cursors,
-            stamps,
-            preempt_buf,
-            state: PoolState::new(),
-            preempt1,
-        })
+        Ok(cp)
     }
 }
 
-/// Device-scoped Tier 3 parameter buffer & 2-slot double-buffered render scratch.
-struct Tier3RenderState {
-    pb_slots: PbSlotAllocator,
-    pb_token: Option<SlotToken>,
+/// Per-pass double-buffered render scratch (`TA` or `3D`), heap-boxed to keep
+/// `Tier3RenderState::new` kernel stack usage small.
+struct Tier3PassBufs {
+    cmd: FwObj,
+    stream: FwObj,
+    tracking: FwObj,
+    cursor: FwObj,
+    timestamps: FwObj,
+}
+
+impl Tier3PassBufs {
+    #[inline(never)]
+    fn new(pool: &Arc<FwPool>, cmd_pte: u64) -> Result<KBox<Self>> {
+        let p = KBox::new(
+            Self {
+                cmd: pool.alloc_raw_wc(PAGE_SIZE, cmd_pte, true)?,
+                stream: pool.alloc_raw_wc(PAGE_SIZE, PTE_FW_SHARED_RW, true)?,
+                tracking: pool.alloc_raw_wc(PAGE_SIZE, PTE_FW_SHARED_RW, true)?,
+                cursor: pool.alloc_raw_wc(PAGE_SIZE, PTE_FW_SHARED_RW, true)?,
+                timestamps: pool.alloc_raw_wc(PAGE_SIZE, PTE_FW_SHARED_RW, true)?,
+            },
+            GFP_KERNEL,
+        )?;
+        put_u64(slice_mut(&p.tracking), 0, p.cursor.gpu_va);
+        Ok(p)
+    }
+}
+
+/// Per-buffer render metadata (`scene`, `pb_info`, `control_word`).
+struct Tier3MetaBufs {
+    scene: FwObj,
+    pb_info: FwObj,
+    control_word: FwObj,
+}
+
+impl Tier3MetaBufs {
+    #[inline(never)]
+    fn new(pool: &Arc<FwPool>) -> Result<KBox<Self>> {
+        Ok(KBox::new(
+            Self {
+                scene: pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
+                pb_info: pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
+                control_word: pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
+            },
+            GFP_KERNEL,
+        )?)
+    }
+}
+
+/// Heap-boxed parameter-buffer backing allocations.
+struct Tier3PbBufs {
     page_list: FwObj,
     block_list: FwObj,
     block_ctl: FwObj,
@@ -268,23 +322,43 @@ struct Tier3RenderState {
     stats: FwObj,
     kernel_buf: FwObj,
     aux_fb: FwObj,
-    tvb_blocks: KVec<FwObj>,
-    ta_cmd: [FwObj; 2],
-    ta_stream: [FwObj; 2],
-    ta_tracking: [FwObj; 2],
-    ta_cursor: [FwObj; 2],
-    ta_timestamps: [FwObj; 2],
-    fs_cmd: [FwObj; 2],
-    fs_stream: [FwObj; 2],
-    fs_tracking: [FwObj; 2],
-    fs_cursor: [FwObj; 2],
-    fs_timestamps: [FwObj; 2],
-    scene_buf: [FwObj; 2],
-    pb_info_buf: [FwObj; 2],
-    control_word_buf: [FwObj; 2],
     scene_scratch: FwObj,
     tpc_buf: FwObj,
     tilemap_buf: FwObj,
+}
+
+impl Tier3PbBufs {
+    #[inline(never)]
+    fn new(pool: &Arc<FwPool>) -> Result<KBox<Self>> {
+        let pb = KBox::new(
+            Self {
+                page_list: pool.alloc_raw_wc(PB_PAGE_LIST_BYTES, PTE_GPU_FW_SHARED_RW, true)?,
+                block_list: pool.alloc_raw_wc(PB_BLOCK_LIST_BYTES, PTE_GPU_FW_SHARED_RW, true)?,
+                block_ctl: pool.alloc_raw_wc(PB_BLOCK_CTL_BYTES, PTE_GPU_FW_SHARED_RW, true)?,
+                counter: pool.alloc_raw_wc(PB_COUNTER_BYTES, PTE_GPU_FW_SHARED_RW, true)?,
+                stats: pool.alloc_raw_wc(PB_STATS_BYTES, PTE_GPU_FW_SHARED_RW, true)?,
+                kernel_buf: pool.alloc_raw_wc(PB_KERNEL_BUF_BYTES, PTE_FW_SHARED_RW, true)?,
+                aux_fb: pool.alloc_raw_wc(PB_AUX_FB_BYTES, PTE_GPU_FW_SHARED_RW, true)?,
+                scene_scratch: pool.alloc_raw_wc(0x20_0000, PTE_GPU_FW_SHARED_RW, true)?,
+                tpc_buf: pool.alloc_raw_wc(0x10_0000, PTE_GPU_FW_SHARED_RW, true)?,
+                tilemap_buf: pool.alloc_raw_wc(0x40_0000, PTE_GPU_FW_SHARED_RW, true)?,
+            },
+            GFP_KERNEL,
+        )?;
+        let _ = v27_2_buffer::init_pb_stats(slice_mut(&pb.stats));
+        Ok(pb)
+    }
+}
+
+/// Device-scoped Tier 3 parameter buffer & 2-slot double-buffered render scratch.
+struct Tier3RenderState {
+    pb_slots: KBox<PbSlotAllocator>,
+    pb_token: Option<SlotToken>,
+    pb: KBox<Tier3PbBufs>,
+    tvb_blocks: KVec<FwObj>,
+    ta: [KBox<Tier3PassBufs>; 2],
+    fs: [KBox<Tier3PassBufs>; 2],
+    meta: [KBox<Tier3MetaBufs>; 2],
     next_buf: usize,
     pb_initialized: bool,
     allocated_blocks: u32,
@@ -300,100 +374,70 @@ impl Tier3RenderState {
         TIER3_TVB_LOWER_BASE + (blk_idx as u64) * (PB_BLOCK_SIZE as u64)
     }
 
-    fn new(pool: &Arc<FwPool>, layout: &Layout) -> Result<Self> {
+    #[inline(never)]
+    fn new(pool: &Arc<FwPool>, layout: &Layout) -> Result<KBox<Self>> {
         let cmd_pte = if layout.commands_read_by_gpu() {
             PTE_GPU_FW_SHARED_RW
         } else {
             PTE_FW_SHARED_RW
         };
-        let page_list = pool.alloc_raw_wc(PB_PAGE_LIST_BYTES, PTE_GPU_FW_SHARED_RW, true)?;
-        let block_list = pool.alloc_raw_wc(PB_BLOCK_LIST_BYTES, PTE_GPU_FW_SHARED_RW, true)?;
-        let block_ctl = pool.alloc_raw_wc(PB_BLOCK_CTL_BYTES, PTE_GPU_FW_SHARED_RW, true)?;
-        let counter = pool.alloc_raw_wc(PB_COUNTER_BYTES, PTE_GPU_FW_SHARED_RW, true)?;
-        let stats = pool.alloc_raw_wc(PB_STATS_BYTES, PTE_GPU_FW_SHARED_RW, true)?;
-        let kernel_buf = pool.alloc_raw_wc(PB_KERNEL_BUF_BYTES, PTE_FW_SHARED_RW, true)?;
-        let aux_fb = pool.alloc_raw_wc(PB_AUX_FB_BYTES, PTE_GPU_FW_SHARED_RW, true)?;
-        let _ = v27_2_buffer::init_pb_stats(slice_mut(&stats));
+        let pb = Tier3PbBufs::new(pool)?;
+        let ta = [
+            Tier3PassBufs::new(pool, cmd_pte)?,
+            Tier3PassBufs::new(pool, cmd_pte)?,
+        ];
+        let fs = [
+            Tier3PassBufs::new(pool, cmd_pte)?,
+            Tier3PassBufs::new(pool, cmd_pte)?,
+        ];
+        let meta = [Tier3MetaBufs::new(pool)?, Tier3MetaBufs::new(pool)?];
 
-        let mut tvb_blocks = KVec::new();
+        let mut tvb_blocks = KVec::with_capacity(INITIAL_TVB_BLOCKS as usize, GFP_KERNEL)?;
         for blk_idx in 0..INITIAL_TVB_BLOCKS {
             let blk = pool.alloc_raw_wc(PB_BLOCK_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
             v27_2_buffer::encode_block_descriptor(
-                slice_mut(&block_list),
+                slice_mut(&pb.block_list),
                 blk_idx as usize,
                 Self::tvb_block_va(blk_idx),
             )
             .map_err(|_| EINVAL)?;
             tvb_blocks.push(blk, GFP_KERNEL)?;
         }
-        v27_2_buffer::encode_block_control(slice_mut(&block_ctl), INITIAL_TVB_BLOCKS)
+        v27_2_buffer::encode_block_control(slice_mut(&pb.block_ctl), INITIAL_TVB_BLOCKS)
             .map_err(|_| EINVAL)?;
-
-        let alloc_pair = |pte: u64| -> Result<[FwObj; 2]> {
-            Ok([
-                pool.alloc_raw_wc(PAGE_SIZE, pte, true)?,
-                pool.alloc_raw_wc(PAGE_SIZE, pte, true)?,
-            ])
-        };
-        let ta_cmd = alloc_pair(cmd_pte)?;
-        let ta_stream = alloc_pair(PTE_FW_SHARED_RW)?;
-        let ta_tracking = alloc_pair(PTE_FW_SHARED_RW)?;
-        let ta_cursor = alloc_pair(PTE_FW_SHARED_RW)?;
-        let ta_timestamps = alloc_pair(PTE_FW_SHARED_RW)?;
-        let fs_cmd = alloc_pair(cmd_pte)?;
-        let fs_stream = alloc_pair(PTE_FW_SHARED_RW)?;
-        let fs_tracking = alloc_pair(PTE_FW_SHARED_RW)?;
-        let fs_cursor = alloc_pair(PTE_FW_SHARED_RW)?;
-        let fs_timestamps = alloc_pair(PTE_FW_SHARED_RW)?;
-        let scene_buf = alloc_pair(PTE_GPU_FW_SHARED_RW)?;
-        let pb_info_buf = alloc_pair(PTE_GPU_FW_SHARED_RW)?;
-        let control_word_buf = alloc_pair(PTE_GPU_FW_SHARED_RW)?;
-
-        for i in 0..2 {
-            put_u64(slice_mut(&ta_tracking[i]), 0, ta_cursor[i].gpu_va);
-            put_u64(slice_mut(&fs_tracking[i]), 0, fs_cursor[i].gpu_va);
-        }
-        let scene_scratch = pool.alloc_raw_wc(0x20_0000, PTE_GPU_FW_SHARED_RW, true)?;
-        let tpc_buf = pool.alloc_raw_wc(0x10_0000, PTE_GPU_FW_SHARED_RW, true)?;
-        let tilemap_buf = pool.alloc_raw_wc(0x40_0000, PTE_GPU_FW_SHARED_RW, true)?;
         shim::dsb_sy();
 
-        Ok(Self {
-            pb_slots: PbSlotAllocator::new(),
-            pb_token: None,
-            page_list,
-            block_list,
-            block_ctl,
-            counter,
-            stats,
-            kernel_buf,
-            aux_fb,
-            tvb_blocks,
-            ta_cmd,
-            ta_stream,
-            ta_tracking,
-            ta_cursor,
-            ta_timestamps,
-            fs_cmd,
-            fs_stream,
-            fs_tracking,
-            fs_cursor,
-            fs_timestamps,
-            scene_buf,
-            pb_info_buf,
-            control_word_buf,
-            scene_scratch,
-            tpc_buf,
-            tilemap_buf,
-            next_buf: 0,
-            pb_initialized: false,
-            allocated_blocks: INITIAL_TVB_BLOCKS,
-            published_blocks: INITIAL_TVB_BLOCKS,
-            counter_seq: 0,
-            last_vm_uid: 0,
-            mapped_vms: KVec::new(),
-            active_render_vm: None,
-        })
+        let mut pb_slots_uninit = KBox::<PbSlotAllocator>::new_uninit(GFP_KERNEL)?;
+        // SAFETY: `PbSlotAllocator` consists solely of `bool`/`u64` fields where all-zero
+        // is valid (`in_use=false, epoch=0, last_used=0, clock=0`) and `init_after_zero()`
+        // sets `next_epoch = 1` before `assume_init`.
+        let pb_slots = unsafe {
+            let p = pb_slots_uninit.as_mut_ptr();
+            core::ptr::write_bytes(p, 0, 1);
+            (*p).init_after_zero();
+            pb_slots_uninit.assume_init()
+        };
+
+        Ok(KBox::new(
+            Self {
+                pb_slots,
+                pb_token: None,
+                pb,
+                tvb_blocks,
+                ta,
+                fs,
+                meta,
+                next_buf: 0,
+                pb_initialized: false,
+                allocated_blocks: INITIAL_TVB_BLOCKS,
+                published_blocks: INITIAL_TVB_BLOCKS,
+                counter_seq: 0,
+                last_vm_uid: 0,
+                mapped_vms: KVec::new(),
+                active_render_vm: None,
+            },
+            GFP_KERNEL,
+        )?)
     }
 
     fn ensure_tvb_mapped(&mut self, vm: &Arc<Vm>) -> Result {
@@ -437,7 +481,7 @@ impl Tier3RenderState {
                 }
             }
             if v27_2_buffer::encode_block_descriptor(
-                slice_mut(&self.block_list),
+                slice_mut(&self.pb.block_list),
                 blk_idx as usize,
                 lower_va,
             )
@@ -461,18 +505,21 @@ impl Tier3RenderState {
                 *cnt = target;
             }
         }
-        let _ = v27_2_buffer::encode_block_control(slice_mut(&self.block_ctl), self.allocated_blocks);
+        let _ = v27_2_buffer::encode_block_control(
+            slice_mut(&self.pb.block_ctl),
+            self.allocated_blocks,
+        );
         shim::dsb_sy();
         true
     }
 }
 
 struct Tier3SubmitInner {
-    compute_queue: Tier3DmQueue,
-    ta_queue: Tier3DmQueue,
-    fs_queue: Tier3DmQueue,
-    comp_pool: Tier3CompPool,
-    render: Tier3RenderState,
+    compute_queue: KBox<Tier3DmQueue>,
+    ta_queue: KBox<Tier3DmQueue>,
+    fs_queue: KBox<Tier3DmQueue>,
+    comp_pool: KBox<Tier3CompPool>,
+    render: KBox<Tier3RenderState>,
     comp_slot_stamp: [u32; v27_2_abi::POOL_SLOTS],
     last_comp_asid: u32,
 }
@@ -492,24 +539,11 @@ pub(crate) struct Tier3Runtime {
     sgx_size: u64,
     rtk: *mut bindings::apple_rtkit,
     channels: KVec<FwObj>,
-    _hardware: FwObj,
-    _records: KVec<FwObj>,
-    _controller: FwObj,
-    _ids: FwObj,
-    _pb_descriptor: Option<FwObj>,
-    _bufmgr_ctl: FwObj,
-    _log_payloads: FwObj,
-    _directory: FwObj,
+    _keepalive: KVec<FwObj>,
     status: FwObj,
-    _boot_page: FwObj,
     globals: FwObj,
     control: FwObj,
-    _flush_ring: FwObj,
-    _power: FwObj,
-    _extra: FwObj,
-    _gpu_anchor: FwObj,
     root: FwObj,
-    _boot_client_low: FwObj,
     compute_state_va: u64,
     tiler_state_va: u64,
     frag_state_va: u64,
@@ -519,7 +553,7 @@ pub(crate) struct Tier3Runtime {
     pub(crate) healthy: AtomicBool,
     recovery_gen: AtomicU32,
     #[pin]
-    submit: Mutex<Tier3SubmitInner>,
+    submit: Mutex<KBox<Tier3SubmitInner>>,
     #[pin]
     compute_lock: Mutex<()>,
     #[pin]
@@ -786,6 +820,7 @@ impl Tier3Runtime {
 
     /// Boot the Tier 3 (G13/G14) firmware 27.2 runtime through the 10-step
     /// handshake and BootJob verification.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn boot(
         raw_dev: *mut bindings::device,
@@ -826,7 +861,22 @@ impl Tier3Runtime {
             channels.push(obj, GFP_KERNEL)?;
         }
 
-        let hardware = pool.alloc_raw_wc(layout.hardware_bytes, PTE_FW_SHARED_RW, true)?;
+        let mut keepalive = KVec::with_capacity(20, GFP_KERNEL)?;
+        #[inline(never)]
+        fn alloc_ka(
+            pool: &Arc<FwPool>,
+            keepalive: &mut KVec<FwObj>,
+            size: usize,
+            pte: u64,
+        ) -> Result<(u64, usize)> {
+            let obj = pool.alloc_raw_wc(size, pte, true)?;
+            let va = obj.gpu_va;
+            let idx = keepalive.len();
+            keepalive.push(obj, GFP_KERNEL)?;
+            Ok((va, idx))
+        }
+
+        let (hardware_va, hw_idx) = alloc_ka(&pool, &mut keepalive, layout.hardware_bytes, PTE_FW_SHARED_RW)?;
         let board = V27_2BoardInput {
             soc,
             hw_cfg,
@@ -843,122 +893,165 @@ impl Tier3Runtime {
             has_sram_table: dt.has_sram_table,
             pwr: &pwr,
         };
-        v27_2_root::populate_v27_2_hwdata(&board, Some(&uat), slice_mut(&hardware))?;
+        v27_2_root::populate_v27_2_hwdata(&board, Some(&uat), slice_mut(&keepalive[hw_idx]))?;
 
-        let extra = pool.alloc_raw_wc(PAGE_SIZE, PTE_FW_SHARED_RW, true)?;
-        let temp_gen_va = extra.gpu_va + 0x80;
+        let (extra_va, _) = alloc_ka(&pool, &mut keepalive, PAGE_SIZE, PTE_FW_SHARED_RW)?;
+        let temp_gen_va = extra_va + 0x80;
 
-        let mut records = KVec::new();
         let mut record_vas = [0u64; 5];
         for (i, &(_, sz)) in layout.records.iter().enumerate() {
-            let obj = pool.alloc_raw_wc(sz.max(PAGE_SIZE), PTE_FW_SHARED_RW, true)?;
-            record_vas[i] = obj.gpu_va;
-            records.push(obj, GFP_KERNEL)?;
+            let (va, _) = alloc_ka(&pool, &mut keepalive, sz.max(PAGE_SIZE), PTE_FW_SHARED_RW)?;
+            record_vas[i] = va;
         }
         let tiler_state_va = record_vas[1];
         let frag_state_va = record_vas[2];
         let compute_state_va = record_vas[3];
 
-        let controller = pool.alloc_raw_wc(layout.controller_bytes, PTE_FW_SHARED_RW, true)?;
-        v27_2_root::populate_v27_2_controller(&board, temp_gen_va, slice_mut(&controller))?;
+        let (controller_va, ctrl_idx) =
+            alloc_ka(&pool, &mut keepalive, layout.controller_bytes, PTE_FW_SHARED_RW)?;
+        v27_2_root::populate_v27_2_controller(
+            &board,
+            temp_gen_va,
+            slice_mut(&keepalive[ctrl_idx]),
+        )?;
 
-        let ids = pool.alloc_raw_wc(layout.ids_bytes.max(PAGE_SIZE), PTE_FW_SHARED_RW, true)?;
-        let pb_descriptor = if layout.pb_descriptor {
-            Some(pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?)
+        let (ids_va, _) = alloc_ka(
+            &pool,
+            &mut keepalive,
+            layout.ids_bytes.max(PAGE_SIZE),
+            PTE_FW_SHARED_RW,
+        )?;
+
+        let pb_descriptor_va = if layout.pb_descriptor {
+            alloc_ka(&pool, &mut keepalive, PAGE_SIZE, PTE_GPU_FW_SHARED_RW)?.0
         } else {
-            None
+            0
         };
 
-        let bufmgr_ctl = pool.alloc_raw_wc(PAGE_SIZE, PTE_FW_SHARED_RW, true)?;
+        let (_, bufmgr_idx) = alloc_ka(&pool, &mut keepalive, PAGE_SIZE, PTE_FW_SHARED_RW)?;
         uat.map_lower_fw_pages(
             TIER3_BUFMGR_CTL_LOW_VA,
-            &bufmgr_ctl.pages,
+            &keepalive[bufmgr_idx].pages,
             PTE_GPU_SHARED_RW,
         )?;
         uat.map_kernel_fw_pages(
             TIER3_BUFMGR_CTL_HIGH_VA - TTB1_BASE_39BIT,
-            &bufmgr_ctl.pages,
+            &keepalive[bufmgr_idx].pages,
             PTE_FW_SHARED_RW,
         )?;
 
         let log_payload_bytes =
             V27_2_LOG_THREADS * (V27_2_RING_RECORDS as usize) * V27_2_LOG_PAYLOAD_BYTES;
-        let log_payloads = pool.alloc_raw_wc(log_payload_bytes, PTE_FW_SHARED_RW, true)?;
+        let (log_payloads_va, _) =
+            alloc_ka(&pool, &mut keepalive, log_payload_bytes, PTE_FW_SHARED_RW)?;
 
-        let directory =
-            pool.alloc_raw_wc(V27_2_DIRECTORY_BYTES.max(PAGE_SIZE), PTE_FW_SHARED_RW, true)?;
+        let (directory_va, dir_idx) = alloc_ka(
+            &pool,
+            &mut keepalive,
+            V27_2_DIRECTORY_BYTES.max(PAGE_SIZE),
+            PTE_FW_SHARED_RW,
+        )?;
         let daddrs = V27_2DirectoryAddrs {
             channels: chan_vas,
-            hardware_va: hardware.gpu_va,
+            hardware_va,
             record_vas,
-            controller_va: controller.gpu_va,
-            ids_va: ids.gpu_va,
-            pb_descriptor_va: pb_descriptor.as_ref().map_or(0, |p| p.gpu_va),
+            controller_va,
+            ids_va,
+            pb_descriptor_va,
             buffer_mgr_ctl_low_va: TIER3_BUFMGR_CTL_LOW_VA,
             buffer_mgr_ctl_high_va: TIER3_BUFMGR_CTL_HIGH_VA,
-            log_payloads_va: log_payloads.gpu_va,
+            log_payloads_va,
         };
-        v27_2_root::populate_v27_2_directory(layout, &daddrs, slice_mut(&directory))?;
+        v27_2_root::populate_v27_2_directory(layout, &daddrs, slice_mut(&keepalive[dir_idx]))?;
 
         let status = pool.alloc_raw_wc(PAGE_SIZE, PTE_FW_SHARED_RW, true)?;
-        let boot_page = pool.alloc_raw_wc(PAGE_SIZE, PTE_FW_SHARED_RW, true)?;
+        let (boot_page_va, _) = alloc_ka(&pool, &mut keepalive, PAGE_SIZE, PTE_FW_SHARED_RW)?;
+
         let globals =
             pool.alloc_raw_wc(layout.globals_bytes.max(PAGE_SIZE), PTE_FW_SHARED_RW, true)?;
         v27_2_root::populate_v27_2_globals(&board, slice_mut(&globals))?;
 
-        let flush_ring = pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?;
+        let (flush_ring_va, _) = alloc_ka(&pool, &mut keepalive, 0x4000, PTE_FW_SHARED_RW)?;
         let control = pool.alloc_raw_wc(layout.control_bytes, PTE_FW_SHARED_RW, true)?;
         v27_2_root::populate_v27_2_control(
             layout,
-            flush_ring.gpu_va,
-            flush_ring.gpu_va + 0x40,
+            flush_ring_va,
+            flush_ring_va + 0x40,
             slice_mut(&control),
         )?;
 
-        let power = pool.alloc_raw_wc(V27_2_POWER_BYTES.max(PAGE_SIZE), PTE_FW_SHARED_RW, true)?;
-        v27_2_root::populate_v27_2_power(&board, slice_ref(&controller), slice_mut(&power))?;
+        let (power_va, pwr_idx) = alloc_ka(
+            &pool,
+            &mut keepalive,
+            V27_2_POWER_BYTES.max(PAGE_SIZE),
+            PTE_FW_SHARED_RW,
+        )?;
+        v27_2_root::populate_v27_2_power(
+            &board,
+            slice_ref(&keepalive[ctrl_idx]),
+            slice_mut(&keepalive[pwr_idx]),
+        )?;
 
-        let gpu_anchor = pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?;
+        let _ = alloc_ka(&pool, &mut keepalive, PAGE_SIZE, PTE_GPU_FW_SHARED_RW)?;
 
         let boot_client_sz = ((preempt1 as usize) + 0x4000 + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let boot_client_low = pool.alloc_raw_wc(boot_client_sz, PTE_FW_SHARED_RW, true)?;
+        let (_, boot_cli_idx) = alloc_ka(&pool, &mut keepalive, boot_client_sz, PTE_FW_SHARED_RW)?;
         put_u32(
-            slice_mut(&boot_client_low),
+            slice_mut(&keepalive[boot_cli_idx]),
             (preempt1 as usize) + 0x2000,
             0x4000_0000,
         );
         uat.map_lower_fw_pages(
             TIER3_BOOT_CLIENT_LOW_VA,
-            &boot_client_low.pages,
+            &keepalive[boot_cli_idx].pages,
             PTE_GPU_SHARED_RW,
         )?;
 
         let root = pool.alloc_raw_wc(PAGE_SIZE, PTE_FW_SHARED_RW, true)?;
         let raddrs = V27_2RootAddrs {
-            boot_page_va: boot_page.gpu_va,
-            directory_va: directory.gpu_va,
+            boot_page_va,
+            directory_va,
             globals_va: globals.gpu_va,
             status_va: status.gpu_va,
             control_va: control.gpu_va,
-            power_va: power.gpu_va,
-            extra_va: extra.gpu_va,
+            power_va,
+            extra_va,
         };
         v27_2_root::populate_v27_2_root(hw_cfg, layout, &raddrs, slice_mut(&root))?;
 
-        let compute_queue = Tier3DmQueue::new(
-            &pool,
-            layout,
-            2,
-            V27_2_CHAN_COMPUTE_PRIO2,
-            2,
-            COMPUTE_EVENT_SLOT,
+        let submit_inner = KBox::new(
+            Tier3SubmitInner {
+                compute_queue: Tier3DmQueue::new(
+                    &pool,
+                    layout,
+                    2,
+                    V27_2_CHAN_COMPUTE_PRIO2,
+                    2,
+                    COMPUTE_EVENT_SLOT,
+                )?,
+                ta_queue: Tier3DmQueue::new(
+                    &pool,
+                    layout,
+                    0,
+                    TA_SUBMISSION_RING,
+                    RENDER_GROUP,
+                    TA_EVENT_SLOT,
+                )?,
+                fs_queue: Tier3DmQueue::new(
+                    &pool,
+                    layout,
+                    1,
+                    FS_SUBMISSION_RING,
+                    RENDER_GROUP,
+                    FS_EVENT_SLOT,
+                )?,
+                comp_pool: Tier3CompPool::new(&pool, layout, preempt1)?,
+                render: Tier3RenderState::new(&pool, layout)?,
+                comp_slot_stamp: [0; v27_2_abi::POOL_SLOTS],
+                last_comp_asid: 0,
+            },
+            GFP_KERNEL,
         )?;
-        let ta_queue =
-            Tier3DmQueue::new(&pool, layout, 0, TA_SUBMISSION_RING, RENDER_GROUP, TA_EVENT_SLOT)?;
-        let fs_queue =
-            Tier3DmQueue::new(&pool, layout, 1, FS_SUBMISSION_RING, RENDER_GROUP, FS_EVENT_SLOT)?;
-        let comp_pool = Tier3CompPool::new(&pool, layout, preempt1)?;
-        let render = Tier3RenderState::new(&pool, layout)?;
 
         shim::dsb_sy();
 
@@ -976,24 +1069,11 @@ impl Tier3Runtime {
                 sgx_size: sgx.size,
                 rtk,
                 channels,
-                _hardware: hardware,
-                _records: records,
-                _controller: controller,
-                _ids: ids,
-                _pb_descriptor: pb_descriptor,
-                _bufmgr_ctl: bufmgr_ctl,
-                _log_payloads: log_payloads,
-                _directory: directory,
+                _keepalive: keepalive,
                 status,
-                _boot_page: boot_page,
                 globals,
                 control,
-                _flush_ring: flush_ring,
-                _power: power,
-                _extra: extra,
-                _gpu_anchor: gpu_anchor,
                 root,
-                _boot_client_low: boot_client_low,
                 compute_state_va,
                 tiler_state_va,
                 frag_state_va,
@@ -1002,15 +1082,7 @@ impl Tier3Runtime {
                 auto_pm_enabled: AtomicBool::new(false),
                 healthy: AtomicBool::new(true),
                 recovery_gen: AtomicU32::new(0),
-                submit <- new_mutex!(Tier3SubmitInner {
-                    compute_queue,
-                    ta_queue,
-                    fs_queue,
-                    comp_pool,
-                    render,
-                    comp_slot_stamp: [0; v27_2_abi::POOL_SLOTS],
-                    last_comp_asid: 0,
-                }),
+                submit <- new_mutex!(submit_inner),
                 compute_lock <- new_mutex!(()),
                 render_lock <- new_mutex!(()),
                 event_lock <- new_mutex!(()),
@@ -1337,16 +1409,16 @@ impl Tier3Runtime {
             let mut s = self.submit.lock();
             let bidx = s.render.next_buf;
             shim::dsb_ld();
-            if rd32_vol(s.render.ta_tracking[bidx].cpu, 0x94) != 0
-                || rd32_vol(s.render.fs_tracking[bidx].cpu, 0x94) != 0
+            if rd32_vol(s.render.ta[bidx].tracking.cpu, 0x94) != 0
+                || rd32_vol(s.render.fs[bidx].tracking.cpu, 0x94) != 0
             {
                 return Err(EBUSY);
             }
             if scratch_layout.user_buffer_bytes > 0x4000
                 || 0x4000 + scratch_layout.tvb_heapmeta_bytes > 0x40000
-                || 0x40000 + scratch_layout.preempt_total_bytes > s.render.scene_scratch.size
-                || scratch_layout.tpc_bytes > s.render.tpc_buf.size
-                || scratch_layout.tvb_tilemap_bytes > s.render.tilemap_buf.size
+                || 0x40000 + scratch_layout.preempt_total_bytes > s.render.pb.scene_scratch.size
+                || scratch_layout.tpc_bytes > s.render.pb.tpc_buf.size
+                || scratch_layout.tvb_tilemap_bytes > s.render.pb.tilemap_buf.size
             {
                 return Err(ENOMEM);
             }
@@ -1367,41 +1439,41 @@ impl Tier3Runtime {
 
             let ta_stamp = s.ta_queue.next_stamp();
             let fs_stamp = s.fs_queue.next_stamp();
-            let ta_cmd_va = s.render.ta_cmd[bidx].gpu_va;
-            let ta_stream_va = s.render.ta_stream[bidx].gpu_va;
-            let ta_trk_va = s.render.ta_tracking[bidx].gpu_va;
-            let ta_ts_va = s.render.ta_timestamps[bidx].gpu_va;
-            let fs_cmd_va = s.render.fs_cmd[bidx].gpu_va;
-            let fs_stream_va = s.render.fs_stream[bidx].gpu_va;
-            let fs_trk_va = s.render.fs_tracking[bidx].gpu_va;
-            let fs_ts_va = s.render.fs_timestamps[bidx].gpu_va;
-            let ta_trk_cpu = s.render.ta_tracking[bidx].cpu;
-            let ta_cur_cpu = s.render.ta_cursor[bidx].cpu;
-            let fs_trk_cpu = s.render.fs_tracking[bidx].cpu;
-            let fs_cur_cpu = s.render.fs_cursor[bidx].cpu;
-            let scene27_va = s.render.scene_buf[bidx].gpu_va;
-            let info_va = s.render.pb_info_buf[bidx].gpu_va;
+            let ta_cmd_va = s.render.ta[bidx].cmd.gpu_va;
+            let ta_stream_va = s.render.ta[bidx].stream.gpu_va;
+            let ta_trk_va = s.render.ta[bidx].tracking.gpu_va;
+            let ta_ts_va = s.render.ta[bidx].timestamps.gpu_va;
+            let fs_cmd_va = s.render.fs[bidx].cmd.gpu_va;
+            let fs_stream_va = s.render.fs[bidx].stream.gpu_va;
+            let fs_trk_va = s.render.fs[bidx].tracking.gpu_va;
+            let fs_ts_va = s.render.fs[bidx].timestamps.gpu_va;
+            let ta_trk_cpu = s.render.ta[bidx].tracking.cpu;
+            let ta_cur_cpu = s.render.ta[bidx].cursor.cpu;
+            let fs_trk_cpu = s.render.fs[bidx].tracking.cpu;
+            let fs_cur_cpu = s.render.fs[bidx].cursor.cpu;
+            let scene27_va = s.render.meta[bidx].scene.gpu_va;
+            let info_va = s.render.meta[bidx].pb_info.gpu_va;
             let control_word_va = if !self.layout.render.scene_control_words.is_empty() {
-                Some(s.render.control_word_buf[bidx].gpu_va)
+                Some(s.render.meta[bidx].control_word.gpu_va)
             } else {
                 None
             };
 
-            slice_mut(&s.render.ta_cmd[bidx]).fill(0);
-            slice_mut(&s.render.ta_stream[bidx]).fill(0);
-            slice_mut(&s.render.ta_cursor[bidx]).fill(0);
-            slice_mut(&s.render.ta_tracking[bidx])[8..0x100].fill(0);
-            slice_mut(&s.render.fs_cmd[bidx]).fill(0);
-            slice_mut(&s.render.fs_stream[bidx]).fill(0);
-            slice_mut(&s.render.fs_cursor[bidx]).fill(0);
-            slice_mut(&s.render.fs_tracking[bidx])[8..0x100].fill(0);
-            slice_mut(&s.render.scene_buf[bidx]).fill(0);
-            slice_mut(&s.render.pb_info_buf[bidx]).fill(0);
-            slice_mut(&s.render.control_word_buf[bidx]).fill(0);
-            slice_mut(&s.render.scene_scratch)[..0x40000 + scratch_layout.preempt_total_bytes]
+            slice_mut(&s.render.ta[bidx].cmd).fill(0);
+            slice_mut(&s.render.ta[bidx].stream).fill(0);
+            slice_mut(&s.render.ta[bidx].cursor).fill(0);
+            slice_mut(&s.render.ta[bidx].tracking)[8..0x100].fill(0);
+            slice_mut(&s.render.fs[bidx].cmd).fill(0);
+            slice_mut(&s.render.fs[bidx].stream).fill(0);
+            slice_mut(&s.render.fs[bidx].cursor).fill(0);
+            slice_mut(&s.render.fs[bidx].tracking)[8..0x100].fill(0);
+            slice_mut(&s.render.meta[bidx].scene).fill(0);
+            slice_mut(&s.render.meta[bidx].pb_info).fill(0);
+            slice_mut(&s.render.meta[bidx].control_word).fill(0);
+            slice_mut(&s.render.pb.scene_scratch)[..0x40000 + scratch_layout.preempt_total_bytes]
                 .fill(0);
-            slice_mut(&s.render.tpc_buf)[..scratch_layout.tpc_bytes].fill(0);
-            slice_mut(&s.render.tilemap_buf)[..scratch_layout.tvb_tilemap_bytes].fill(0);
+            slice_mut(&s.render.pb.tpc_buf)[..scratch_layout.tpc_bytes].fill(0);
+            slice_mut(&s.render.pb.tilemap_buf)[..scratch_layout.tvb_tilemap_bytes].fill(0);
 
             let prev_tok = s.render.pb_token;
             let Some((tok, rebind_slot)) = s.render.pb_slots.acquire(prev_tok) else {
@@ -1417,38 +1489,38 @@ impl Tier3Runtime {
                 s.render.allocated_blocks,
             );
             s.render.counter_seq = s.render.counter_seq.wrapping_add(1);
-            wr32_vol(s.render.counter.cpu, 0, s.render.counter_seq);
+            wr32_vol(s.render.pb.counter.cpu, 0, s.render.counter_seq);
             let pb_params = v27_2_buffer::build_pb_info_params(
                 tok.slot,
-                s.render.page_list.gpu_va,
-                s.render.block_list.gpu_va,
-                s.render.block_ctl.gpu_va,
-                s.render.counter.gpu_va,
+                s.render.pb.page_list.gpu_va,
+                s.render.pb.block_list.gpu_va,
+                s.render.pb.block_ctl.gpu_va,
+                s.render.pb.counter.gpu_va,
             );
             v27_2_render::encode_pb_info(
-                slice_mut(&s.render.pb_info_buf[bidx]),
+                slice_mut(&s.render.meta[bidx].pb_info),
                 &self.layout.render,
                 &pb_params,
             )
             .map_err(|_| EINVAL)?;
 
-            let scratch_base = s.render.scene_scratch.gpu_va;
+            let scratch_base = s.render.pb.scene_scratch.gpu_va;
             let heapmeta_va = scratch_base + 0x4000;
             let preempt_va = scratch_base + 0x40000;
             let scene_refs = scratch_layout.build_scene_refs(
                 tok.slot,
                 scratch_base,
-                s.render.stats.gpu_va,
-                s.render.kernel_buf.gpu_va,
-                s.render.tilemap_buf.gpu_va,
-                s.render.tpc_buf.gpu_va,
+                s.render.pb.stats.gpu_va,
+                s.render.pb.kernel_buf.gpu_va,
+                s.render.pb.tilemap_buf.gpu_va,
+                s.render.pb.tpc_buf.gpu_va,
                 heapmeta_va,
                 preempt_va,
                 0,
                 0,
             );
             v27_2_render::encode_scene27(
-                slice_mut(&s.render.scene_buf[bidx]),
+                slice_mut(&s.render.meta[bidx].scene),
                 &self.layout.render,
                 scene_refs.user_buffer,
                 scene_refs.statistics,
@@ -1500,7 +1572,7 @@ impl Tier3Runtime {
                 scene27_va,
                 control_word_va,
                 info_va,
-                aux_fb_va: s.render.aux_fb.gpu_va,
+                aux_fb_va: s.render.pb.aux_fb.gpu_va,
                 usc_base: usc_exec_base,
                 family,
                 layout: &self.layout.render,
@@ -1588,7 +1660,7 @@ impl Tier3Runtime {
 
             if let Some(op) = pb_op {
                 v27_2_render::encode_buffer_op(
-                    &mut slice_mut(&s.render.ta_cmd[bidx])[v27_2_render::INITBUF_AT..],
+                    &mut slice_mut(&s.render.ta[bidx].cmd)[v27_2_render::INITBUF_AT..],
                     &ta_common,
                     tok.slot,
                     info_va,
@@ -1600,8 +1672,8 @@ impl Tier3Runtime {
             }
 
             v27_2_render::encode_vertex(
-                slice_mut(&s.render.ta_cmd[bidx]),
-                slice_mut(&s.render.ta_stream[bidx]),
+                slice_mut(&s.render.ta[bidx].cmd),
+                slice_mut(&s.render.ta[bidx].stream),
                 &ta_common,
                 &ta_qinfo,
                 self.tiler_state_va,
@@ -1614,15 +1686,15 @@ impl Tier3Runtime {
             )
             .map_err(|_| EINVAL)?;
             v27_2_render::encode_own_barrier(
-                &mut slice_mut(&s.render.fs_cmd[bidx])[v27_2_render::OWN_BARRIER_AT..],
+                &mut slice_mut(&s.render.fs[bidx].cmd)[v27_2_render::OWN_BARRIER_AT..],
                 &ta_qinfo,
                 ta_stamp,
                 fs_stamp,
             )
             .map_err(|_| EINVAL)?;
             v27_2_render::encode_fragment(
-                slice_mut(&s.render.fs_cmd[bidx]),
-                slice_mut(&s.render.fs_stream[bidx]),
+                slice_mut(&s.render.fs[bidx].cmd),
+                slice_mut(&s.render.fs[bidx].stream),
                 &fs_common,
                 &fs_qinfo,
                 self.frag_state_va,
@@ -1756,7 +1828,7 @@ impl Tier3Runtime {
                 }
                 if v27_2_abi::stopped_tiler(flags) {
                     let s = self.submit.lock();
-                    slice_mut(&s.render.tpc_buf).fill(0);
+                    slice_mut(&s.render.pb.tpc_buf).fill(0);
                     shim::dsb_sy();
                     break;
                 }

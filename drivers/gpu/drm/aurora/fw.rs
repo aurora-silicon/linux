@@ -4641,6 +4641,7 @@ impl Firmware {
         shim::dsb_sy();
     }
 
+    #[inline(never)]
     fn boot_tier3(&self, topo: &Topology, asc: &IoRegion, sgx: &IoRegion) -> Result {
         let rtk = self.init_rtkit_instance(0, false, true)?;
         let rt = crate::v27_2_rt::Tier3Runtime::boot(

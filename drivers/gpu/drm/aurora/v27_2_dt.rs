@@ -29,14 +29,10 @@ const DEF_SE_KP_1: SoftF32 = SoftF32::from_bits(0xc120_0000); /* -10.0 */
 
 /// Owned DT configuration loaded at probe for a G13/G14 firmware 27.2 GPU.
 pub(crate) struct V27_2DtConfig {
-    pub(crate) states: [V27_2PState; HW_PERF_ROWS],
-    pub(crate) state_count: usize,
-    pub(crate) aux_cs: [V27_2PState; MAX_AUX_STATES],
-    pub(crate) aux_cs_count: usize,
-    pub(crate) aux_afr: [V27_2PState; MAX_AUX_STATES],
-    pub(crate) aux_afr_count: usize,
-    pub(crate) zones: [V27_2PowerZone; MAX_ZONES],
-    pub(crate) zone_count: usize,
+    pub(crate) states: KVec<V27_2PState>,
+    pub(crate) aux_cs: KVec<V27_2PState>,
+    pub(crate) aux_afr: KVec<V27_2PState>,
+    pub(crate) zones: KVec<V27_2PowerZone>,
     pub(crate) copy_bytes: u32,
     pub(crate) has_sram_table: bool,
     pub(crate) perf_base_pstate: u32,
@@ -132,13 +128,13 @@ fn read_f32_req(dev: *mut bindings::device, prop: &CStr) -> Result<SoftF32> {
 fn load_opp_table(
     dev: *mut bindings::device,
     table: &CStr,
-    out: &mut [V27_2PState],
-) -> Result<usize> {
+    cap: usize,
+) -> Result<KVec<V27_2PState>> {
+    let cap = cap.min(HW_PERF_ROWS);
     let mut hz = [0u64; HW_PERF_ROWS];
     let mut pwr_mw = [0u32; HW_PERF_ROWS];
     let mut volt_mv = [0u32; HW_PERF_ROWS * 4];
     let mut cells = [0u32; HW_PERF_ROWS];
-    let cap = out.len().min(HW_PERF_ROWS);
     let n = shim::of_read_v27_2_opps(
         dev,
         table,
@@ -152,6 +148,7 @@ fn load_opp_table(
         return Err(EINVAL);
     }
     let count = (n as usize).min(cap);
+    let mut out = KVec::with_capacity(count, GFP_KERNEL)?;
     for i in 0..count {
         let freq_hz = u32::try_from(hz[i]).map_err(|_| EINVAL)?;
         let vc = (cells[i] as usize).min(4);
@@ -160,15 +157,18 @@ fn load_opp_table(
         }
         let mut vm = [0u32; 4];
         vm[..vc].copy_from_slice(&volt_mv[i * 4..i * 4 + vc]);
-        out[i] = V27_2PState {
-            freq_hz,
-            pwr_mw: pwr_mw[i],
-            volt_mv: vm,
-            volt_count: vc,
-            sram_mv: [0; 4],
-        };
+        out.push(
+            V27_2PState {
+                freq_hz,
+                pwr_mw: pwr_mw[i],
+                volt_mv: vm,
+                volt_count: vc,
+                sram_mv: [0; 4],
+            },
+            GFP_KERNEL,
+        )?;
     }
-    Ok(count)
+    Ok(out)
 }
 
 /// Apply loader `/chosen/aurora-gpu-resources/sgx/adt-perf-states-sram` onto
@@ -224,9 +224,10 @@ pub(crate) fn apply_adt_sram_table(
 
 impl V27_2DtConfig {
     /// Load all G13/G14 firmware 27.2 power and OPP parameters from Device Tree.
+    #[inline(never)]
     pub(crate) fn load(dev: *mut bindings::device, soc: &'static V27_2SocParams) -> Result<Self> {
-        let mut states = [EMPTY_PSTATE; HW_PERF_ROWS];
-        let state_count = load_opp_table(dev, c"operating-points-v2", &mut states)?;
+        let mut states = load_opp_table(dev, c"operating-points-v2", HW_PERF_ROWS)?;
+        let state_count = states.len();
         if state_count < 2 {
             return Err(EINVAL);
         }
@@ -235,7 +236,8 @@ impl V27_2DtConfig {
         let min_sram_mv = min_sram_microvolt / 1000;
 
         /* Apply optional loader SRAM calibration table under /chosen/aurora-gpu-resources/sgx. */
-        let mut sram_raw = [0u8; 16 * HW_PERF_ROWS * 8];
+        let mut sram_raw = KVec::new();
+        sram_raw.resize(16 * HW_PERF_ROWS * 8, 0u8, GFP_KERNEL)?;
         let sram_len = shim::of_read_adt_sram(&mut sram_raw);
         let has_sram_table = if sram_len > 0 {
             apply_adt_sram_table(
@@ -260,39 +262,38 @@ impl V27_2DtConfig {
             }
         }
 
-        let mut aux_cs = [EMPTY_PSTATE; MAX_AUX_STATES];
-        let mut aux_afr = [EMPTY_PSTATE; MAX_AUX_STATES];
-        let (aux_cs_count, aux_afr_count) = if soc.has_csafr {
-            let cs_n = load_opp_table(dev, c"apple,cs-opp", &mut aux_cs)?;
-            let afr_n = load_opp_table(dev, c"apple,afr-opp", &mut aux_afr)?;
+        let (aux_cs, aux_afr) = if soc.has_csafr {
+            let mut cs = load_opp_table(dev, c"apple,cs-opp", MAX_AUX_STATES)?;
+            let mut afr = load_opp_table(dev, c"apple,afr-opp", MAX_AUX_STATES)?;
             let csafr_min_sram_mv = read_u32_opt(dev, c"apple,csafr-min-sram-microvolt")
                 .map_or(min_sram_mv, |uv| uv / 1000);
-            for st in Iterator::chain(aux_cs[..cs_n].iter_mut(), aux_afr[..afr_n].iter_mut()) {
+            for st in Iterator::chain(cs.iter_mut(), afr.iter_mut()) {
                 for rail in 0..st.volt_count.min(4) {
                     st.sram_mv[rail] = st.volt_mv[rail].max(csafr_min_sram_mv);
                 }
             }
-            (cs_n, afr_n)
+            (cs, afr)
         } else {
-            (0, 0)
+            (KVec::new(), KVec::new())
         };
 
         let mut pz_raw = [0u32; MAX_ZONES * 3];
         let pz_n = shim::of_read_u32_var(dev, c"apple,power-zones", &mut pz_raw);
-        let mut zones = [EMPTY_ZONE; MAX_ZONES];
-        let mut zone_count = 0usize;
+        let mut zones = KVec::new();
         if pz_n > 0 {
             let n = (pz_n as usize).min(pz_raw.len());
             if n % 3 != 0 || n / 3 > MAX_ZONES {
                 return Err(EINVAL);
             }
-            for (i, chunk) in pz_raw[..n].chunks_exact(3).enumerate() {
-                zones[i] = V27_2PowerZone {
-                    target: chunk[0],
-                    target_offset: chunk[1],
-                    filter_tc: chunk[2],
-                };
-                zone_count = i + 1;
+            for chunk in pz_raw[..n].chunks_exact(3) {
+                zones.push(
+                    V27_2PowerZone {
+                        target: chunk[0],
+                        target_offset: chunk[1],
+                        filter_tc: chunk[2],
+                    },
+                    GFP_KERNEL,
+                )?;
             }
         }
 
@@ -327,13 +328,9 @@ impl V27_2DtConfig {
 
         Ok(Self {
             states,
-            state_count,
             aux_cs,
-            aux_cs_count,
             aux_afr,
-            aux_afr_count,
             zones,
-            zone_count,
             copy_bytes,
             has_sram_table,
             perf_base_pstate: read_u32_opt(dev, c"apple,perf-base-pstate").unwrap_or(1),
@@ -389,7 +386,7 @@ impl V27_2DtConfig {
 
     pub(crate) fn as_power_params(&self) -> V27_2PowerParams<'_> {
         V27_2PowerParams {
-            perf_states: &self.states[..self.state_count],
+            perf_states: &self.states,
             perf_base_pstate: self.perf_base_pstate,
             perf_max_pstate: self.perf_max_pstate,
             min_sram_microvolt: self.min_sram_microvolt,
@@ -433,14 +430,14 @@ impl V27_2DtConfig {
             se_kp: self.se_kp,
             se_kp_1: self.se_kp_1,
             se_reset_criteria: self.se_reset_criteria,
-            power_zones: &self.zones[..self.zone_count],
-            aux_cs: if self.aux_cs_count > 0 {
-                Some(&self.aux_cs[..self.aux_cs_count])
+            power_zones: &self.zones,
+            aux_cs: if !self.aux_cs.is_empty() {
+                Some(&self.aux_cs)
             } else {
                 None
             },
-            aux_afr: if self.aux_afr_count > 0 {
-                Some(&self.aux_afr[..self.aux_afr_count])
+            aux_afr: if !self.aux_afr.is_empty() {
+                Some(&self.aux_afr)
             } else {
                 None
             },
