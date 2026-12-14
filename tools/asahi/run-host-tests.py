@@ -212,6 +212,13 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('keep-fb-null-intr',
                                    'keep-pmu-null-intr',
                                    'keep-therm-null-intr'), out()),
+    'nouveau-gp10x-vfe-oc-tests.py': [(out(), PASS)]
+        + mutations('--mutate', ('drop-factory-delta',
+                                 'apply-delta-before-fmax',
+                                 'drop-delta-range-check',
+                                 'drop-delta-bounds-check',
+                                 'truncate-mhz-before-khz',
+                                 'coarse-min-uv-search'), out()),
     'nouveau-falcon-oneinit-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('drop-pmc-enable',
                                    'drop-reset-pmc-check',
