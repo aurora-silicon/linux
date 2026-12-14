@@ -3014,6 +3014,64 @@ static void apple_dart_test_t6000_display_streams_restore(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->inv[1].ttbr0, saved_ttbr0);
 }
 
+/*
+ * A locked T6000 DCP DART whose wake boot object keeps the requested active
+ * stream (stream 0) intact while an unused stream differs must resume cleanly,
+ * whereas a locked DART whose requested active stream lost its translations
+ * must still fail with -EIO and keep the stream off.
+ */
+static void apple_dart_test_t6000_locked_display_streams(struct kunit *test)
+{
+	const u32 streams = BIT(0);
+	const u32 saved_tcr = DART_T8020_TCR_TRANSLATE_ENABLE;
+	const u32 saved_ttbr0 = DART_T8020_TTBR_VALID | 0x5100;
+	struct apple_dart_test_t8020_ctx *ctx;
+	struct apple_dart_hw hw = apple_dart_hw_t6000;
+	struct apple_dart *dart;
+	void *regs;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->dev = kunit_device_register(test, "apple-dart-t6000-locked-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	regs = vzalloc(APPLE_DART_TEST_REGS_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_dart_test_vfree, regs), 0);
+
+	hw.invalidate_tlb = apple_dart_test_t8020_record_inv;
+	dart->regs = (__force void __iomem *)regs;
+	dart->hw = &hw;
+	dart->num_streams = 16;
+	dart->locked = true;
+	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
+	dev_set_drvdata(dart->dev, dart);
+	test->priv = ctx;
+
+	writel(DART_T8020_CONFIG_LOCK, dart->regs + DART_T8020_CONFIG);
+	writel(saved_tcr, dart->regs + DART_TCR(dart, 0));
+	writel(saved_ttbr0, dart->regs + DART_TTBR(dart, 0, 0));
+	writel(saved_tcr, dart->regs + DART_TCR(dart, 1));
+	writel(streams, dart->regs + dart->hw->enable_streams);
+
+	/* Unused stream 1 changes across power-down while stream 0 stays intact. */
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, streams, false, true), 0);
+	writel(0, dart->regs + DART_TCR(dart, 1));
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, streams, true, false), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->host_off));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->display_dark));
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + dart->hw->enable_streams) & streams, streams);
+
+	/* Active stream 0 itself losing its TTBR while locked must still fail with -EIO. */
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, streams, false, true), 0);
+	writel(0, dart->regs + DART_TTBR(dart, 0, 0));
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, streams, true, false), -EIO);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dart->host_off));
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + dart->hw->enable_streams) & streams, 0U);
+}
+
 /* A locked four-level stream with one firmware page, as a T6050 boot loader hands it over. */
 struct apple_dart_test_four {
 	struct apple_dart_master_cfg master;
@@ -3501,6 +3559,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_resume_retained_bypass_t8110),
 	KUNIT_CASE(apple_dart_test_t8020_display_streams_dark_order),
 	KUNIT_CASE(apple_dart_test_t6000_display_streams_restore),
+	KUNIT_CASE(apple_dart_test_t6000_locked_display_streams),
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
 	KUNIT_CASE(apple_dart_test_host_power_cycle),
 	KUNIT_CASE(apple_dart_test_host_power_lost),
