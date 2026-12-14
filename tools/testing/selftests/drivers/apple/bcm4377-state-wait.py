@@ -29,7 +29,7 @@ struct bcm4377_data {
     struct hci_dev *hdev;
     const struct bcm4377_hw *hw;
     char *bar2;
-    bool needs_reset, own_reset, rom_ready, reset_with_pci_lock;
+    bool needs_reset, own_reset, rom_ready, reset_with_pci_lock, unquiesce_pending;
     unsigned bootstage, rti_status;
     struct work_struct power_lost_work;
     bool power_lost_booting;
@@ -54,6 +54,8 @@ static unsigned ioread32(const void *addr) { assert(addr==resetting->bar2+resett
 #define test_and_set_bit(bit,p) ({ unsigned long mask=1UL<<(bit); bool old=*(p)&mask; *(p)|=mask; old; })
 #define xchg(ptr, value) ({ __typeof__(*(ptr)) old = *(ptr); *(ptr) = (value); old; })
 static void bt_dev_err(struct hci_dev *h,const char *fmt,...) { assert(h && h->data->hdev==h && fmt);errors++; }
+/* A restore from hibernation rebinds without an error. */
+static void bt_dev_info(struct hci_dev *h, const char *fmt, ...) { assert(h && h->data->hdev == h && fmt); }
 static void bt_dev_warn(struct hci_dev *h, const char *fmt, ...)
 {
     assert(h && h->data->hdev == h && fmt);
@@ -182,9 +184,12 @@ int main(void)
 
 
 def definition(source, name):
-    start = source.index(name)
-    start = source.rfind('\n', 0, start) + 1
-    brace = source.index('{', start)
+    signature = source.index(name)
+    brace = source.index('{', signature)
+    while ';' in source[signature:brace]:
+        signature = source.index(name, signature + len(name))
+        brace = source.index('{', signature)
+    start = source.rfind('\n', 0, signature) + 1
     depth, end = 1, brace + 1
     while depth:
         depth += (source[end] == '{') - (source[end] == '}')

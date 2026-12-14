@@ -6,6 +6,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/mm.h>
+#include <linux/mm_subpage.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/numa_balancing.h>
@@ -204,7 +205,28 @@ unsigned long __thp_vma_allowable_orders(struct vm_area_struct *vma,
 	if (!vma->vm_mm)		/* vdso */
 		return 0;
 
-	if (thp_disabled_by_hw() || vma_thp_disabled(vma, vm_flags, forced_collapse))
+	if (thp_disabled_by_hw())
+		return 0;
+
+#ifdef CONFIG_MM_SUBPAGE
+	if (mm_page_size(vma->vm_mm) != PAGE_SIZE) {
+		unsigned int cont_order = mm_subpage_contpte_order(vma->vm_mm);
+
+		if (!cont_order || !vma_is_anonymous(vma))
+			return 0;
+		if (type != TVA_PAGEFAULT && type != TVA_SMAPS)
+			return 0;
+		if (__vma_thp_disabled(vma, vm_flags, false))
+			return 0;
+		if (subpage_pmd_mm(vma->vm_mm))
+			orders &= BIT(cont_order) | BIT(get_order(SZ_2M));
+		else
+			orders &= BIT(cont_order);
+		if (!orders)
+			return 0;
+	} else
+#endif
+	if (vma_thp_disabled(vma, vm_flags, forced_collapse))
 		return 0;
 
 	/* khugepaged doesn't collapse DAX vma, but page fault is fine. */
@@ -3018,6 +3040,9 @@ spinlock_t *__pmd_trans_huge_lock(pmd_t *pmd, struct vm_area_struct *vma)
 {
 	spinlock_t *ptl;
 
+	/* A refault can race a walker after it requested demotion. */
+	if (subpage_pmd_mm(vma->vm_mm))
+		return NULL;
 	ptl = pmd_lock(vma->vm_mm, pmd);
 	if (likely(pmd_is_huge(*pmd)))
 		return ptl;
@@ -3483,6 +3508,11 @@ void __split_huge_pmd(struct vm_area_struct *vma, pmd_t *pmd,
 	spinlock_t *ptl;
 	struct mmu_notifier_range range;
 
+	if (subpage_pmd_mm(vma->vm_mm)) {
+		split_subpage_pmd(vma, pmd, address);
+		return;
+	}
+
 	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, vma->vm_mm,
 				address & HPAGE_PMD_MASK,
 				(address & HPAGE_PMD_MASK) + HPAGE_PMD_SIZE);
@@ -3510,9 +3540,11 @@ static inline void split_huge_pmd_if_needed(struct vm_area_struct *vma, unsigned
 	 * If the new address isn't hpage aligned and it could previously
 	 * contain an hugepage: check if we need to split an huge pmd.
 	 */
-	if (!IS_ALIGNED(address, HPAGE_PMD_SIZE) &&
-	    range_in_vma(vma, ALIGN_DOWN(address, HPAGE_PMD_SIZE),
-			 ALIGN(address, HPAGE_PMD_SIZE)))
+	unsigned long size = subpage_pmd_mm(vma->vm_mm) ?
+			     pmd_size_mm(vma->vm_mm) : HPAGE_PMD_SIZE;
+
+	if (!IS_ALIGNED(address, size) &&
+	    range_in_vma(vma, ALIGN_DOWN(address, size), ALIGN(address, size)))
 		split_huge_pmd_address(vma, address, false);
 }
 
@@ -4157,6 +4189,7 @@ static int __folio_split(struct folio *folio, unsigned int new_order,
 	struct folio *new_folio, *next;
 	int nr_shmem_dropped = 0;
 	enum ttu_flags ttu_flags = 0;
+	bool subpage_split = false;
 	pgoff_t end = 0;
 	int ret;
 
@@ -4262,6 +4295,13 @@ static int __folio_split(struct folio *folio, unsigned int new_order,
 		goto out_unlock;
 	}
 
+	if (is_anon) {
+		ret = mm_subpage_split_prepare(folio);
+		if (ret)
+			goto out_unlock;
+		subpage_split = true;
+	}
+
 	unmap_folio(folio);
 
 	/* block interrupt reentry in xa_lock and spinlock */
@@ -4294,6 +4334,9 @@ fail:
 		ttu_flags = TTU_USE_SHARED_ZEROPAGE;
 
 	remap_page(folio, 1 << old_order, ttu_flags);
+
+	if (subpage_split)
+		mm_subpage_split_finish(folio, old_order);
 
 	/*
 	 * Drop the mapping while the inode is still pinned. @folio stays

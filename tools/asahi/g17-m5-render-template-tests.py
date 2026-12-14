@@ -278,21 +278,23 @@ pub mod fw {
                 pub(crate) clusters: u32,
                 pub(crate) g17d: bool,
                 pub(crate) j813: bool,
+                pub(crate) g17p: bool,
             }
             impl Board {
                 pub(crate) const fn g17d_forms(&self) -> bool { self.g17d }
                 pub(crate) const fn j813_forms(&self) -> bool { self.j813 }
+                pub(crate) const fn g17p_regs(&self) -> bool { self.g17p }
             }
             pub(crate) static GRAPH_STD: Graph = Graph { common26: false };
             pub(crate) static GRAPH_COMMON26: Graph = Graph { common26: true };
             pub(crate) static J716C: Board = Board {
-                graph: &GRAPH_STD, clusters: 4, g17d: false, j813: false,
+                graph: &GRAPH_STD, clusters: 4, g17d: false, j813: false, g17p: false,
             };
             pub(crate) static J775D: Board = Board {
-                graph: &GRAPH_STD, clusters: 8, g17d: true, j813: false,
+                graph: &GRAPH_STD, clusters: 8, g17d: true, j813: false, g17p: false,
             };
             pub(crate) static J813: Board = Board {
-                graph: &GRAPH_COMMON26, clusters: 1, g17d: false, j813: true,
+                graph: &GRAPH_COMMON26, clusters: 1, g17d: false, j813: true, g17p: false,
             };
         }
         pub(crate) mod compute {
@@ -615,9 +617,11 @@ mod tests {
                 let (mut pass, mut resources) = base_render(layers, mesh_storage);
                 for i in 0u64..80 {
                     let ring_idx = (i as usize) % RECORDS;
-                    let (args, controls, extra, inputs, low) = make_inputs_and_controls(
+                    let (args, controls, extra, mut inputs, low) = make_inputs_and_controls(
                         &mut pass, &mut resources, i, board, scs, short_partial,
                     );
+                    let affinity = u32::from(board.clusters > 1);
+                    inputs.ta.ta_word_a = affinity;
                     let (enc, path) = encode(
                         &mut ring[ring_idx],
                         low,
@@ -642,6 +646,10 @@ mod tests {
                         i, board.clusters, board.graph.is_common26(), layers, scs, short_partial
                     );
 
+                    assert_eq!(
+                        u32::from_le_bytes(ring[ring_idx][0x1c..0x20].try_into().unwrap()),
+                        affinity,
+                    );
                     ref_storage.fill(0);
                     let ref_enc = encode_into(
                         &mut ref_storage,

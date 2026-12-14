@@ -16,7 +16,7 @@ Description:
 		unless noted. Unknown keys may be appended in future firmware
 		versions and must be ignored by readers.
 
-		Module parameter `asahi.stats_export` (default 1) controls
+		Module parameter `aurora.stats_export` (default 1) controls
 		whether the driver retains the values. When 0, the file shows
 		`unsupported` (the firmware messages are still polled but
 		discarded).

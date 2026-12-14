@@ -183,18 +183,6 @@
 		interrupts = <AIC_IRQ 1124 IRQ_TYPE_LEVEL_HIGH>;
 	};
 
-	apciec1_piodma: dma-controller@b22000000 {
-		compatible = "apple,t6030-pciec-piodma", "apple,pciec-piodma";
-		reg = <0xb 0x22000000 0x0 0x4000>,
-		      <0xb 0x22004000 0x0 0x4000>,
-		      <0xb 0x22008000 0x0 0x4000>,
-		      <0xb 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1136 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&usb4_1_pcie_dart 15>;
-		status = "disabled";
-	};
-
 	atc1_dpin0: displayport@b01e50000 {
 		compatible = "apple,t6030-dpin", "apple,dpin";
 		reg = <0xb 0x01e50000 0x0 0x4000>;
@@ -207,18 +195,6 @@
 		reg = <0xb 0x01e58000 0x0 0x4000>;
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1182 IRQ_TYPE_LEVEL_HIGH>;
-	};
-
-	apciec2_piodma: dma-controller@f22000000 {
-		compatible = "apple,t6030-pciec-piodma", "apple,pciec-piodma";
-		reg = <0xf 0x22000000 0x0 0x4000>,
-		      <0xf 0x22004000 0x0 0x4000>,
-		      <0xf 0x22008000 0x0 0x4000>,
-		      <0xf 0x20008000 0x0 0x4000>;
-		interrupt-parent = <&aic>;
-		interrupts = <AIC_IRQ 1194 IRQ_TYPE_LEVEL_HIGH>;
-		iommus = <&usb4_2_pcie_dart 15>;
-		status = "disabled";
 	};
 
 	atc2_dpin0: displayport@f01e50000 {
@@ -235,12 +211,9 @@
 		interrupts = <AIC_IRQ 1240 IRQ_TYPE_LEVEL_HIGH>;
 	};
 
-	mcc: memory-controller@3503c0000 {
+	mcc: memory-controller@220000000 {
 		compatible = "apple,t6030-mcc", "apple,mcc";
-		reg = <0x3 0x503c0000 0x0 0x20000>,
-		      <0x3 0x50478000 0x0 0x149c>,
-		      <0x3 0x50780000 0x0 0x4000>,
-		      <0x2 0x20000000 0x0 0x2000000>,
+		reg = <0x2 0x20000000 0x0 0x2000000>,
 		      <0x2 0x22000000 0x0 0x2000000>;
 	};
 
@@ -349,6 +322,34 @@
 
 	event_log_handler: event-log@350700000 {
 		compatible = "apple,t6030-event-log", "apple,soc-event-log";
+		/* ADT /arm-io/event-log-handler event-logs: <line reg offset> */
+		apple,event-logs = <0 0 0x380b8>,
+				   <0 0 0x76000>,
+				   <1 1 0x3c240>,
+				   <2 2 0x6c004>,
+				   <3 3 0x78000>,
+				   <4 4 0x3ff0>,
+				   <5 5 0x3ff0>,
+				   <6 6 0x3ff0>,
+				   <7 7 0x3ff0>,
+				   <8 8 0x3ff0>,
+				   <9 9 0xff0>,
+				   <10 10 0x2a00>,
+				   <11 11 0xff0>,
+				   <12 12 0x400c>,
+				   <13 13 0x400c>,
+				   <14 14 0x400c>,
+				   <15 15 0x3040>,
+				   <16 16 0x3040>,
+				   <17 17 0x3040>,
+				   <18 18 0x3fe0>,
+				   <19 19 0x3fe0>,
+				   <20 20 0x3fe0>,
+				   <21 21 0x1bfd0>,
+				   <22 22 0x3fe0>,
+				   <23 23 0xc25c>,
+				   <24 24 0xe00>,
+				   <25 25 0x1800>;
 		reg = <0x3 0x50700000 0x0 0xcc000>,
 		      <0x3 0x64280000 0x0 0x80000>,
 		      <0x3 0x50000000 0x0 0x70000>,
@@ -592,5 +593,31 @@
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 1078 IRQ_TYPE_LEVEL_HIGH>;
 		iommus = <&usb4_0_pcie_dart 15>;
+	};
+};
+
+&usb4_1_pcie_tunnel {
+	apciec1_piodma: dma@b22000000 {
+		compatible = "apple,t6030-pciec-piodma", "apple,pciec-piodma";
+		reg = <0xb 0x22000000 0x0 0x4000>,
+		      <0xb 0x22004000 0x0 0x4000>,
+		      <0xb 0x22008000 0x0 0x4000>,
+		      <0xb 0x20008000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1136 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&usb4_1_pcie_dart 15>;
+	};
+};
+
+&usb4_2_pcie_tunnel {
+	apciec2_piodma: dma@f22000000 {
+		compatible = "apple,t6030-pciec-piodma", "apple,pciec-piodma";
+		reg = <0xf 0x22000000 0x0 0x4000>,
+		      <0xf 0x22004000 0x0 0x4000>,
+		      <0xf 0x22008000 0x0 0x4000>,
+		      <0xf 0x20008000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1194 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&usb4_2_pcie_dart 15>;
 	};
 };

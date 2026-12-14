@@ -14,6 +14,9 @@
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/kexec.h>
+#include <linux/kthread.h>
+#include <linux/module.h>
 #include <linux/mfd/syscon.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
@@ -23,6 +26,7 @@
 #include <linux/pm.h>
 #include <linux/panic.h>
 #include <linux/pm_domain.h>
+#include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/soc/apple/dart.h>
 #include <linux/soc/apple/mailbox.h>
@@ -55,9 +59,15 @@ MODULE_PARM_DESC(sleep_refuse_before_send,
 		 "Test only: refuse the next prepared deep sleep before sending SEP SLEEP");
 
 static void (*sep_pm_event)(bool entering);
+/* Distinguishes hibernation from an ordinary suspend, and a resume from a
+ * saved image from one that was written or aborted. phase: 0 entering
+ * hibernation, 1 leaving it, 2 leaving it on a resume from an image.
+ */
+static void (*sep_pm_hib)(int phase);
 static int (*sep_pm_sleep)(void);
 static void (*sep_pm_wake)(void);
 static bool (*sep_pm_told)(void);
+static void (*sep_pm_shutdown)(void);
 /* In the device's .suspend, the only caller that can leave the request to the sleep. */
 static bool sep_pm_suspending;
 
@@ -69,15 +79,34 @@ static int sep_pm_notify(struct notifier_block *nb, unsigned long action,
 	if (!event)
 		return NOTIFY_DONE;
 
+	void (*hib)(int phase) = READ_ONCE(sep_pm_hib);
+
 	switch (action) {
-	case PM_SUSPEND_PREPARE:
 	case PM_HIBERNATION_PREPARE:
+		sep_diag_sleep(true);
+		event(true);
+		if (hib)
+			hib(0);
+		return NOTIFY_OK;
+	case PM_SUSPEND_PREPARE:
 	case PM_RESTORE_PREPARE:
 		sep_diag_sleep(true);
 		event(true);
 		return NOTIFY_OK;
-	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
+		/*
+		 * After a cold hibernation restore the enclave was started again by the boot:
+		 * let go of the old session before the requests held over the sleep are released
+		 * to it. An in-place test_resume keeps the live enclave session intact.
+		 */
+		if (hib && pm_hibernate_restored_cold())
+			hib(2);
+		event(false);
+		sep_diag_sleep(false);
+		if (hib && !pm_hibernate_restored_cold())
+			hib(1);
+		return NOTIFY_OK;
+	case PM_POST_SUSPEND:
 	case PM_POST_RESTORE:
 		event(false);
 		sep_diag_sleep(false);
@@ -89,6 +118,36 @@ static int sep_pm_notify(struct notifier_block *nb, unsigned long action,
 
 static struct notifier_block sep_pm_nb = {
 	.notifier_call = sep_pm_notify,
+};
+
+static int sep_reboot_notify(struct notifier_block *nb, unsigned long action,
+			     void *data)
+{
+	void (*shutdown)(void) = READ_ONCE(sep_pm_shutdown);
+
+	if (!shutdown)
+		return NOTIFY_DONE;
+
+	/*
+	 * A kexec reboot is not a power transition: the enclave keeps running
+	 * and the next kernel attaches to it with the store still mounted.
+	 */
+	if (kexec_in_progress)
+		return NOTIFY_DONE;
+
+	switch (action) {
+	case SYS_RESTART:
+	case SYS_HALT:
+	case SYS_POWER_OFF:
+		shutdown();
+		return NOTIFY_OK;
+	default:
+		return NOTIFY_DONE;
+	}
+}
+
+static struct notifier_block sep_reboot_nb = {
+	.notifier_call = sep_reboot_notify,
 };
 
 /* The enclave's own domain is the first one its node lists. */
@@ -313,7 +372,7 @@ static int sep_pm_commit_stop(void *data)
 	if (ret)
 		goto out;
 	c->sent = true;
-	while (!c->answered && !((c->state = readl(c->ps)) & SEP_PS_DEV_DISABLE) &&
+	while (!c->answered && !sep_ps_down(c->state = readl(c->ps)) &&
 	       c->answer_us < SEP_PM_TIMEOUT_US) {
 		ret = apple_mbox_poll_one(c->mbox);
 		if (ret < 0)
@@ -332,8 +391,17 @@ out:
 		return ret;
 	}
 	/* Preserve the failure reason without another hardware query. */
-	if (ret >= 0 && !c->answered)
-		ret = c->state & SEP_PS_DEV_DISABLE ? -EHOSTDOWN : -ETIMEDOUT;
+	if (ret >= 0 && !c->answered) {
+		if (c->state & SEP_PS_DEV_DISABLE)
+			ret = -EHOSTDOWN;
+		else if (FIELD_GET(SEP_PS_ACTUAL, c->state))
+			ret = -ETIMEDOUT;
+		/*
+		 * Otherwise the domain reads off without DEV_DISABLE: it took
+		 * the request and gated before the answer was polled for. Never
+		 * in place of an answer that reports an error.
+		 */
+	}
 	if (c->answered && c->reply_result)
 		ret = -EREMOTEIO;
 	/* Native cmsgSLEEP errors/abort/timeout are fatal, never cancellation. */
@@ -375,7 +443,7 @@ int sep_pm_commit_prepare(void *ptr, void *mbox, u64 msg0, u32 msg1, u64 reply, 
 		return -EOPNOTSUPP;
 	if (c->registered)
 		return -EBUSY;
-	/* Reject ACK/counting/PSD transports before any request or MMIO. */
+	/* Reject ACK/PSD transports before any request or MMIO. */
 	if (!apple_mbox_poll_one_supported(mbox))
 		return -EOPNOTSUPP;
 	np = of_parse_phandle(dev->of_node, "power-domains", 0);
@@ -519,35 +587,85 @@ const struct dev_pm_ops sep_pm_ops = {
 	.suspend_noirq = pm_sleep_ptr(sep_pm_suspend_noirq),
 };
 
-int sep_pm_register(void *ptr, void (*event)(bool entering), int (*sleep)(void),
-		    void (*wake)(void), bool (*told)(void))
+static int sep_pm_rebind_fn(void *data)
+{
+	struct device *dev = data;
+	int ret;
+
+	ret = device_reprobe(dev);
+	if (ret)
+		dev_err(dev, "hibernation: the driver did not bind again: %d\n", ret);
+	put_device(dev);
+	module_put_and_kthread_exit(0);
+}
+
+/*
+ * Unbind the driver from the enclave's device and bind it again, on a thread of its own: the
+ * unbind waits for the driver's work and unregisters this notifier, so neither may run it.
+ */
+int sep_pm_rebind(void *ptr)
+{
+	struct device *dev = ptr;
+	struct task_struct *t;
+
+	if (!try_module_get(THIS_MODULE))
+		return -ENODEV;
+	get_device(dev);
+	t = kthread_run(sep_pm_rebind_fn, dev, "sep-rebind");
+	if (IS_ERR(t)) {
+		put_device(dev);
+		module_put(THIS_MODULE);
+		return PTR_ERR(t);
+	}
+	return 0;
+}
+
+int sep_pm_register(void *ptr, void (*event)(bool entering),
+		    void (*hib)(int phase), int (*sleep)(void),
+		    void (*wake)(void), bool (*told)(void),
+		    void (*shutdown)(void))
 {
 	int ret;
 
 	WRITE_ONCE(sep_pm_event, event);
+	WRITE_ONCE(sep_pm_hib, hib);
 	WRITE_ONCE(sep_pm_sleep, sleep);
 	WRITE_ONCE(sep_pm_wake, wake);
 	WRITE_ONCE(sep_pm_told, told);
+	WRITE_ONCE(sep_pm_shutdown, shutdown);
 	ret = register_pm_notifier(&sep_pm_nb);
+	if (ret)
+		goto err_clear;
+
+	ret = register_reboot_notifier(&sep_reboot_nb);
 	if (ret) {
-		WRITE_ONCE(sep_pm_event, NULL);
-		WRITE_ONCE(sep_pm_sleep, NULL);
-		WRITE_ONCE(sep_pm_wake, NULL);
-		WRITE_ONCE(sep_pm_told, NULL);
-		return ret;
+		unregister_pm_notifier(&sep_pm_nb);
+		goto err_clear;
 	}
 
 	return 0;
+
+err_clear:
+	WRITE_ONCE(sep_pm_event, NULL);
+	WRITE_ONCE(sep_pm_hib, NULL);
+	WRITE_ONCE(sep_pm_sleep, NULL);
+	WRITE_ONCE(sep_pm_wake, NULL);
+	WRITE_ONCE(sep_pm_told, NULL);
+	WRITE_ONCE(sep_pm_shutdown, NULL);
+	return ret;
 }
 
 /* Returns only once no notifier call is still running. */
 void sep_pm_unregister(void)
 {
+	unregister_reboot_notifier(&sep_reboot_nb);
 	unregister_pm_notifier(&sep_pm_nb);
 	WRITE_ONCE(sep_pm_event, NULL);
+	WRITE_ONCE(sep_pm_hib, NULL);
 	WRITE_ONCE(sep_pm_sleep, NULL);
 	WRITE_ONCE(sep_pm_wake, NULL);
 	WRITE_ONCE(sep_pm_told, NULL);
+	WRITE_ONCE(sep_pm_shutdown, NULL);
 }
 
 static void sep_pm_release_domains(void *data)

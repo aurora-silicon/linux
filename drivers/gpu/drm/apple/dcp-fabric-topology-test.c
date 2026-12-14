@@ -102,7 +102,10 @@ static void topology_pipeline_identity_test(struct kunit *test)
 
 			dcp_typec_port_bind_connector(&t->port[p], false, connector, t->pdev[i]);
 			KUNIT_EXPECT_PTR_EQ(test, connector->dcp, NULL);
-			KUNIT_EXPECT_FALSE(test, dcp_typec_narrows(&t->dcp[i]));
+			/* Even a different tunnel owner must leave this fixed mask alone. */
+			dcp_typec_publish_owner(&t->route[p][i ^ 1], connector, true);
+			KUNIT_EXPECT_EQ(test, connector->port_encoder->possible_crtcs,
+					drm_crtc_mask(&t->crtc[i].base));
 			for (dpin = 0; dpin < DCP_FABRIC_DPIN_MAX; dpin++) {
 				route->tunnel_dpin = dpin;
 				KUNIT_EXPECT_PTR_EQ(test,
@@ -455,7 +458,8 @@ static void topology_route_disable_cleanup_test(struct kunit *test)
 /*
  * apple_typec_port_rgb8_only(): a Type-C port is 8-bit RGB only if one of
  * the pipelines in scope (all of them, or only @pipeline) is a candidate for
- * the port and runs the native26 (ext26) IOMFB method set.
+ * the port and runs the native26 (ext26) IOMFB method set or is a 14.7
+ * external pipe.
  */
 enum { RGB8_PLAIN, RGB8_EXT26, RGB8_NODATA, RGB8_PIPES };
 enum { RGB8_BOTH, RGB8_PLAIN_ONLY, RGB8_NODATA_EXT26, RGB8_NONE, RGB8_PORTS };
@@ -572,6 +576,97 @@ static void topology_rgb8_only_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, apple_typec_port_rgb8_only(all, 3, NULL, none));
 	KUNIT_EXPECT_FALSE(test, apple_typec_port_rgb8_only(all, 3, NULL,
 							    t->first + RGB8_PORTS));
+
+	/* A 14.7 external pipe has no PQ or 10-bit output either */
+	t->dcp[RGB8_PLAIN].fw_compat = DCP_FIRMWARE_V_14_7;
+	t->dcp[RGB8_PLAIN].external = true;
+	t->dcp[RGB8_PLAIN].external_native = true;
+	KUNIT_EXPECT_TRUE(test, apple_typec_port_rgb8_only(all, 3, plain, both));
+	KUNIT_EXPECT_TRUE(test, apple_typec_port_rgb8_only(all, 3, NULL, plain_only));
+	/* Only an external one: not the 14.7 panel DCP */
+	t->dcp[RGB8_PLAIN].external = false;
+	t->dcp[RGB8_PLAIN].external_native = false;
+	KUNIT_EXPECT_FALSE(test, apple_typec_port_rgb8_only(all, 3, NULL, plain_only));
+}
+
+struct topology_sleep_release {
+	struct apple_dcp_typec_route *route;
+	unsigned int calls;
+	bool routed;
+};
+
+/* The real one clears the cable flag, under the route that makes the pipe a Type-C output. */
+static int topology_sleep_disconnect(struct platform_device *pdev, u32 port)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct topology_sleep_release *r = test->priv;
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	r->calls++;
+	r->routed = dcp->active_typec_route == r->route && dcp_is_usb4_output(dcp);
+	WRITE_ONCE(dcp->typec_cable_connected, false);
+	return 0;
+}
+
+/*
+ * A tunnelled display whose CRTC the suspend powered off: the link is down, the
+ * cable still attached. The sleep's release drops the attachment before the route,
+ * so that nothing connected is left to refuse the sleep.
+ */
+static void topology_sleep_release_tunnel_test(struct kunit *test)
+{
+	struct dcp_topology_test *t = topology_init(test);
+	struct apple_dcp *dcp = &t->dcp[0];
+	struct apple_dcp_typec_route *route = &t->route[0][0];
+	struct apple_dcp_typec_port *port = &t->port[0];
+	struct topology_sleep_release r = { .route = route };
+	unsigned int pass;
+	s64 ms[2];
+
+	test->priv = &r;
+	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq, topology_noop);
+	kunit_activate_static_stub(test, dcp_dptx_disconnect_oob, topology_sleep_disconnect);
+	for (pass = 0; pass < 2; pass++) {
+		bool cable = !pass;
+
+		r.calls = 0;
+		r.routed = false;
+		scoped_guard(mutex, &dcp_typec_fabric_lock) {
+			route->tunnel = true;
+			route->tunnel_dpin = 0;
+			route->selected = true;
+			route->deactivate_xbar_done = true;
+			dcp->active_typec_route = route;
+			dcp->dptxport[0].connected = false;
+			dcp->typec_cable_connected = cable;
+			*dcp_tb_slot(port, 0) = route;
+		}
+		KUNIT_EXPECT_EQ(test, dcp_fabric_sleep_release(dcp, ms), 1);
+		KUNIT_EXPECT_EQ(test, r.calls, cable ? 1U : 0U);
+		KUNIT_EXPECT_EQ(test, r.routed, cable);
+		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->typec_cable_connected));
+		KUNIT_EXPECT_PTR_EQ(test, dcp->active_typec_route, NULL);
+		KUNIT_EXPECT_PTR_EQ(test, *dcp_tb_slot(port, 0), NULL);
+	}
+
+	/* A tunnelled display whose link is still up still refuses, untouched. */
+	r.calls = 0;
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		route->tunnel = true;
+		route->deactivate_xbar_done = true;
+		dcp->active_typec_route = route;
+		dcp->dptxport[0].connected = true;
+		dcp->typec_cable_connected = true;
+		*dcp_tb_slot(port, 0) = route;
+	}
+	KUNIT_EXPECT_EQ(test, dcp_fabric_sleep_release(dcp, ms), -EBUSY);
+	KUNIT_EXPECT_EQ(test, r.calls, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->typec_cable_connected));
+	KUNIT_EXPECT_PTR_EQ(test, dcp->active_typec_route, route);
+	scoped_guard(mutex, &dcp_typec_fabric_lock) {
+		dcp->active_typec_route = NULL;
+		*dcp_tb_slot(port, 0) = NULL;
+	}
 }
 
 static struct kunit_case dcp_topology_cases[] = {
@@ -583,6 +678,7 @@ static struct kunit_case dcp_topology_cases[] = {
 	KUNIT_CASE(topology_route_skip_test),
 	KUNIT_CASE(topology_route_disable_cleanup_test),
 	KUNIT_CASE(topology_rgb8_only_test),
+	KUNIT_CASE(topology_sleep_release_tunnel_test),
 	{}
 };
 

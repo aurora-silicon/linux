@@ -26,6 +26,13 @@
 #define CEN_BOOT_STOPPED 5
 #define SZ_16K 16384
 #define CEN_ARENA_SIZE 65536
+#define NOTIFY_DONE 0
+#define PM_SUSPEND_PREPARE 3
+#define PM_POST_SUSPEND 4
+/* The one owner of the model is the whole list. */
+#define cen_recovery_owners owner
+#define list_for_each_entry(p, head, member) for (p = (head); p; p = NULL)
+#define guard(type) guard_##type
 typedef uint16_t u16;
 typedef int64_t s64;
 typedef int64_t ktime_t;
@@ -61,7 +68,14 @@ struct centauri_t6050_rewake {
  void *firmware, *descriptor, *arena, *data;
  dma_addr_t firmware_dma, descriptor_dma, arena_dma;
  size_t firmware_size, arena_size;
+	bool host_reset_used;
  const struct apple_centauri_sleep_ops *ops;
+};
+
+struct notifier_block {
+	int (*notifier_call)(struct notifier_block *nb, unsigned long action,
+			     void *data);
+	int priority;
 };
 struct centauri_t6050_irqs { struct pci_dev *pdev; int count; };
 struct centauri_t6050 {
@@ -109,6 +123,7 @@ static bool centauri_t6050_ipc_fenced(struct centauri_t6050_ipc *p);
 static void centauri_t6050_release_ipc(struct centauri_t6050_ipc *p);
 static void mutex_lock(int *p) { assert(!*p); *p = 1; }
 static void mutex_unlock(int *p) { assert(*p); *p = 0; }
+static void guard_mutex(int *p) { assert(!*p); }
 static void device_lock(struct device *p) { mutex_lock(&p->locked); }
 static void device_unlock(struct device *p) { mutex_unlock(&p->locked); }
 static struct pci_dev *pci_get_slot(struct pci_bus *b, int devfn)
@@ -483,11 +498,51 @@ static void test_runtime_force_recycle(void)
  puts("runtime force_recycle ignores stale warm_done: PASS");
 }
 
+static void next_recovery(bool used)
+{
+	/* Later recovery of the same wake: the host's flag is still set. */
+	fixture();
+	publish_all();
+	warm_done = true;
+	owner.host_reset_used = used;
+	thaw_and_run();
+	assert(!refusals && removes == 3 && rescans == 1 && !live_allocations());
+}
+
+static void test_host_reset_used_once(void)
+{
+	recycle_ret = 0;
+	can_recycle_val = true;
+	next_recovery(false);
+	assert(!recycles && owner.host_reset_used);
+	next_recovery(owner.host_reset_used);
+	assert(recycles == 1 && owner.host_reset_used);
+	/* A veto at the host's default priority can leave warm_done set. */
+	if (cen_pm_nb.priority >= 0)
+		cen_pm_nb.notifier_call(&cen_pm_nb, PM_SUSPEND_PREPARE, NULL);
+	assert(warm_done && owner.host_reset_used);
+	/* Only the next suspend makes the host's next reset unused. */
+	cen_pm_nb.notifier_call(&cen_pm_nb, PM_POST_SUSPEND, NULL);
+	assert(owner.host_reset_used);
+	cen_pm_nb.notifier_call(&cen_pm_nb, PM_SUSPEND_PREPARE, NULL);
+	assert(!owner.host_reset_used);
+	next_recovery(owner.host_reset_used);
+	assert(!recycles && owner.host_reset_used);
+	/* A refused recovery enumerates nothing and leaves the reset unused. */
+	only_tuple(1, false);
+	force_pending = true;
+	warm_done = true;
+	thaw_and_run();
+	assert(refusals == 1 && !removes && !rescans && !owner.host_reset_used);
+	puts("host warm reset serves one enumeration per wake: PASS");
+}
+
 int main(void)
 {
  test_physical(); test_devices_only_and_aborted_suspend(); test_each_retained_tuple();
  test_pending_and_refusal_retry(); test_lost_port_and_identity(); test_callback_refusals();
  test_runtime_force_recycle();
+	test_host_reset_used_once();
  puts("PASS: production teardown/worker reset-domain and refusal suite");
  return 0;
 }

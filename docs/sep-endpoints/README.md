@@ -35,7 +35,8 @@ Each assertion is classified as:
 Every supported Apple silicon SEP advertises the same 12 endpoints
 (`cntl`, `sbio`, `scrd`, `sse`, `hdcp`, `xars`, `sks`, `xarm`, `hibe`,
 `pnon`, `skdl`, `stac`) across M1 Pro (T6000), M2 (T8112), M3 (T8122),
-M4 (T8132), M4 Pro (T6040) and A18 Pro (T8140).
+M4 (T8132), M4 Pro (T6040) and A18 Pro (T8140). The M5 Pro (T6050) SEP
+adds a 13th, `srep` (`0x1b`).
 
 | Ep | Endpoint | Public ioreg child | Linux coverage (`main`) | Coverage gaps / notes | Specification |
 | --- | --- | --- | --- | --- | --- |
@@ -51,6 +52,7 @@ M4 (T8132), M4 Pro (T6040) and A18 Pro (T8140).
 | `0x15` | `pnon` | No child visible | Read-only digest (`pnon.rs`, `diag/pnon`) | Reads blessed LocalPolicy nonce digest (`0x0e`) on 5-7 page layout (`0x05050707`) only; 2-4 page layout (`0x02020404`, M1 Pro 13.5 / A18 Pro 26.6.2) pending in draft PR #2810; additional read queries (remote/recovery digests, boot mode, pairing verification) and mutating LocalPolicy/hibernation transactions not yet implemented | [pnon](pnon.md) |
 | `0x17` | `skdl` | `CoreKDLDriver` / `CoreKDLUserClient` | Attach-only (`skdl.rs`, `diag/skdl`) | Sends nothing; generic-transfer boot framing and offender-list bounds check typed. Full support out of scope (Apple Pay / FairPlay deny-list only) | [skdl](skdl.md) |
 | `0x18` | `stac` | `AppleTrustedAccessoryManager` / `UserClient` | Power-state online (`stac.rs`, `diag/stac`) | Sends online (`0x0f`) at bring-up and after every enclave wake; Magic Keyboard with Touch ID pairing/session/auth ops and HID transport remain (earlier draft PR #1810 closed; needs per-device interface and lifecycle wiring) | [stac](stac.md) |
+| `0x1b` | `srep` | Not checked | Attach-only (`srep.rs`, `diag/srep`) | M5 Pro (T6050) only so far; layout two pages each way (`0x02020202`). Our own macOS 27.2 boot recording shows one empty request word at boot and an empty reply, nothing else; Linux sends nothing (no consumer, semantics of that word unknown) | — |
 
 The IORegistry captures include the AppleSEPManager subtree on T8112, macOS
 build 25G83, and the wider T6000 registry and class queries on build 25C56.

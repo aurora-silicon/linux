@@ -12,9 +12,11 @@
 #include <linux/iopoll.h>
 #include <linux/mfd/syscon.h>
 #include <linux/mm.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/regmap.h>
+#include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/dcp-v27-sleep.h>
 #include <linux/soc/apple/mailbox.h>
@@ -23,6 +25,7 @@
 #include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
 
+#include "fabric_sleep.h"
 #include "sleep.h"
 
 #define PS_AUTO_ENABLE		BIT(28)
@@ -310,6 +313,54 @@ static u32 asahi_g17_ps_on(struct device *dev, u32 val, u32 saved)
 	return val | (saved & PS_AUTO) | FIELD_PREP(PS_TARGET, PS_ACTIVE);
 }
 
+/* The domain's word, and whether the domain is on. */
+int asahi_g17_power_word(struct device *dev, u32 *val, bool *active)
+{
+	struct regmap *regmap;
+	u32 offset;
+	int ret;
+
+	ret = asahi_g17_ps(dev, &regmap, &offset);
+	if (ret)
+		return ret;
+	ret = regmap_read(regmap, offset, val);
+	if (ret)
+		return ret;
+	*active = FIELD_GET(PS_ACTUAL, *val) == PS_ACTIVE;
+	return 0;
+}
+
+/*
+ * Reset the coprocessor behind the GPU's mailbox. Its processors stopped, but a
+ * stopped processor resumes where it stopped: only a reset makes the next start
+ * boot the firmware from its vector. A mailbox without a reset has none to give.
+ */
+int asahi_g17_asc_reset(struct device *dev)
+{
+	struct reset_control *reset;
+	struct device_node *np;
+	int ret;
+
+	np = of_parse_phandle(dev->of_node, "mboxes", 0);
+	if (!np)
+		return -ENODEV;
+	reset = of_reset_control_get_optional_exclusive(np, NULL);
+	if (IS_ERR(reset)) {
+		of_node_put(np);
+		return PTR_ERR(reset);
+	}
+	if (!reset) {
+		of_node_put(np);
+		return -EOPNOTSUPP;
+	}
+	ret = reset_control_reset(reset);
+	reset_control_put(reset);
+	of_node_put(np);
+	return ret;
+}
+
+static void asahi_g16_fabric_restore(struct device *dev);
+
 /* The target on, and wait for it. */
 int asahi_g17_power_raise(struct device *dev, u32 saved)
 {
@@ -327,9 +378,12 @@ int asahi_g17_power_raise(struct device *dev, u32 saved)
 
 	regmap_write(regmap, offset, asahi_g17_ps_on(dev, val, saved));
 
-	return regmap_read_poll_timeout(regmap, offset, cur,
-					FIELD_GET(PS_ACTUAL, cur) == PS_ACTIVE,
-					PS_POLL_US, PS_TIMEOUT_US);
+	ret = regmap_read_poll_timeout(regmap, offset, cur,
+				       FIELD_GET(PS_ACTUAL, cur) == PS_ACTIVE,
+				       PS_POLL_US, PS_TIMEOUT_US);
+	if (!ret)
+		asahi_g16_fabric_restore(dev);
+	return ret;
 }
 
 /* Automatic power management as it was. */
@@ -385,7 +439,22 @@ struct asahi_g17_commit {
 	int raise_ret;
 	/* Whether the stop raises the domain first (asahi_g17_commit_raises()) */
 	bool raise;
+	/* Whether .prepare disabled AUTO_ENABLE and raised ps_gfx (restored on unwind) */
+	bool auto_disabled;
 };
+
+/*
+ * Whether .prepare clears PS_AUTO_ENABLE and raises ps_gfx to PS_ACTIVE with
+ * interrupts enabled before suspend_noirq / commit_stop touches ASC/RTKit/bridge
+ * MMIO. Applies whenever the GPU DT specifies a non-zero sleep floor
+ * (apple,sleep-ps-min) on non-M5 G17 SoCs where hardware AUTO_PM can auto-gate
+ * ps_gfx below PS_ACTIVE before commit_stop runs.
+ */
+static bool asahi_g17_prepare_disables_auto(struct device *dev)
+{
+	return !asahi_g17_m5_provider(dev) &&
+	       of_property_present(dev->of_node, "apple,sleep-ps-min");
+}
 
 /*
  * Whether the commit's stop raises the GPU's domain before it touches the coprocessor: on the
@@ -461,7 +530,7 @@ static int asahi_g17_commit_stop(void *data)
 	 * the raise, the word for the resume is the one found here, after the idle.
 	 */
 	val = readl(c->ps);
-	if (!c->raise)
+	if (!c->raise && !c->auto_disabled)
 		c->saved = val;
 	writel(val & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS), c->ps);
 	if (c->bridge) {
@@ -579,8 +648,141 @@ static void __iomem *asahi_g17_map(struct device_node *np, const char *name, int
 static size_t asahi_g16_sram_restore_len;
 static int asahi_g16_sram_save(struct device *dev, u64 offset, size_t save_len, size_t restore_len);
 
+static DEFINE_MUTEX(asahi_g16_fabric_lock);
+static struct {
+	struct device *dev;
+	void __iomem *io;
+	struct asahi_g16_fabric_snapshot snap;
+} asahi_g16_fabric;
+
+static void asahi_g16_fabric_release(void *data)
+{
+	struct device *dev = data;
+
+	mutex_lock(&asahi_g16_fabric_lock);
+	if (asahi_g16_fabric.dev == dev) {
+		if (asahi_g16_fabric.io)
+			iounmap(asahi_g16_fabric.io);
+		memset(&asahi_g16_fabric, 0, sizeof(asahi_g16_fabric));
+	}
+	mutex_unlock(&asahi_g16_fabric_lock);
+}
+
+/*
+ * Capture the boot-programmed AGX fabric (GFXCAXI2AF) tunables once while
+ * ps_gfx is held active with auto-PM disabled. No-op when the GPU's "sgx"
+ * window does not cover SGX_AGX_FABRIC (e.g. 16 MiB windows).
+ */
+static void asahi_g16_fabric_save(struct device *dev, void __iomem *ps)
+{
+	u32 orig, cur;
+	bool held = false;
+	int ret;
+
+	mutex_lock(&asahi_g16_fabric_lock);
+	if (asahi_g16_fabric.snap.valid && asahi_g16_fabric.dev == dev)
+		goto out_unlock;
+
+	if (asahi_g16_fabric.dev && asahi_g16_fabric.dev != dev) {
+		if (asahi_g16_fabric.io)
+			iounmap(asahi_g16_fabric.io);
+		memset(&asahi_g16_fabric, 0, sizeof(asahi_g16_fabric));
+	}
+
+	if (!asahi_g16_fabric.io) {
+		void __iomem *io = asahi_g17_map(dev->of_node, "sgx", 0,
+						 SGX_AGX_FABRIC,
+						 SGX_AGX_FABRIC_SIZE);
+		if (!io)
+			goto out_unlock;
+		ret = devm_add_action(dev, asahi_g16_fabric_release, dev);
+		if (ret) {
+			iounmap(io);
+			goto out_unlock;
+		}
+		asahi_g16_fabric.io = io;
+		asahi_g16_fabric.dev = dev;
+	}
+
+	orig = readl(ps);
+	if (FIELD_GET(PS_TARGET, orig) != PS_ACTIVE)
+		goto out_unlock;
+
+	if ((orig & PS_AUTO_ENABLE) || FIELD_GET(PS_ACTUAL, orig) != PS_ACTIVE) {
+		writel(asahi_g17_ps_on(dev, orig, orig), ps);
+		ret = readl_poll_timeout(ps, cur,
+					 FIELD_GET(PS_ACTUAL, cur) == PS_ACTIVE &&
+					 !(cur & PS_BUSY),
+					 PS_POLL_US, PS_TIMEOUT_US);
+		if (ret) {
+			dev_warn(dev, "AGX fabric save skipped: GFX domain %#x -> %#x (%d)\n",
+				 orig, cur, ret);
+			if (orig & PS_AUTO_ENABLE)
+				writel(asahi_g17_ps_on(dev, cur, orig) | PS_AUTO_ENABLE, ps);
+			goto out_unlock;
+		}
+		held = true;
+	}
+
+	asahi_g16_fabric_snapshot_capture(&asahi_g16_fabric.snap, asahi_g16_fabric.io);
+
+	if (held) {
+		cur = readl(ps);
+		writel(asahi_g17_ps_on(dev, cur, orig) | (orig & PS_AUTO_ENABLE), ps);
+	}
+	dev_dbg(dev, "AGX fabric tunables saved (%zu words)\n",
+		ARRAY_SIZE(asahi_g16_fabric_offs));
+out_unlock:
+	mutex_unlock(&asahi_g16_fabric_lock);
+}
+
+/*
+ * Cold-boot entry point: snapshot AGX fabric tunables while ps_gfx is already
+ * powered on with auto-PM disabled (before firmware enables idle gating, so
+ * platforms whose PMGR cannot raise an auto-gated domain directly in .prepare
+ * still capture their clean boot tunables without touching ps_gfx).
+ */
+void asahi_g16_fabric_capture(struct device *dev)
+{
+	struct device_node *np;
+	void __iomem *ps = NULL;
+	u32 offset;
+
+	np = asahi_g17_ps_node(dev);
+	if (np && !of_property_read_u32(np, "reg", &offset) && np->parent)
+		ps = asahi_g17_map(np->parent, NULL, 0, offset, 4);
+	of_node_put(np);
+	if (!ps)
+		return;
+
+	asahi_g16_fabric_save(dev, ps);
+	iounmap(ps);
+}
+
+static void asahi_g16_fabric_restore(struct device *dev)
+{
+	unsigned int restored;
+
+	mutex_lock(&asahi_g16_fabric_lock);
+	if (!asahi_g16_fabric.snap.valid || asahi_g16_fabric.dev != dev || !asahi_g16_fabric.io)
+		goto out_unlock;
+
+	restored = asahi_g16_fabric_snapshot_restore(&asahi_g16_fabric.snap, asahi_g16_fabric.io);
+	if (restored)
+		dev_info(dev, "AGX fabric tunables restored (%u/%zu words)\n",
+			 restored, ARRAY_SIZE(asahi_g16_fabric_offs));
+out_unlock:
+	mutex_unlock(&asahi_g16_fabric_lock);
+}
+
 static void asahi_g17_commit_free(struct asahi_g17_commit *c)
 {
+	if (c->auto_disabled && !c->ran && c->ps) {
+		u32 val = readl(c->ps);
+
+		writel(asahi_g17_ps_on(c->dev, val, c->saved) |
+		       (c->saved & PS_AUTO_ENABLE), c->ps);
+	}
 	if (c->g16_sram_saved && !c->ran)
 		asahi_g16_sram_restore_len = 0;
 	if (c->request) {
@@ -664,6 +866,30 @@ struct asahi_g17_commit *asahi_g17_commit_prepare(struct device *dev,
 					  4 * SGX_BRIDGE_WORDS);
 	if (!c->ps || !c->gating || (bridge && !c->bridge))
 		goto err;
+
+	if (asahi_g17_prepare_disables_auto(dev)) {
+		u32 val = readl(c->ps), cur;
+
+		c->entry = val;
+		c->saved = val;
+		if ((val & PS_AUTO_ENABLE) || FIELD_GET(PS_ACTUAL, val) != PS_ACTIVE) {
+			writel(asahi_g17_ps_on(dev, val, val), c->ps);
+			ret = readl_poll_timeout(c->ps, cur,
+						 FIELD_GET(PS_ACTUAL, cur) == PS_ACTIVE &&
+						 !(cur & PS_BUSY),
+						 PS_POLL_US, PS_TIMEOUT_US);
+			if (ret) {
+				dev_err(dev,
+					"GPU domain %#x did not reach active in prepare (%#x): %d\n",
+					val, cur, ret);
+				if (val & PS_AUTO_ENABLE)
+					writel(asahi_g17_ps_on(dev, cur, val) | PS_AUTO_ENABLE,
+					       c->ps);
+				goto err;
+			}
+			c->auto_disabled = true;
+		}
+	}
 
 	if (!asahi_g17_m5_provider(dev))
 		c->request = of_parse_phandle(dev->of_node, "apple,pmp-report-entry", 0);
@@ -773,6 +999,8 @@ struct asahi_g17_commit *asahi_g16_commit_prepare_ex(struct device *dev, struct 
 	c = asahi_g16_commit_alloc(dev, rtk);
 	if (IS_ERR(c))
 		return c;
+	if (!quiet)
+		asahi_g16_fabric_save(dev, c->ps);
 	if (save_len) {
 		ret = asahi_g16_sram_save(dev, sram_offset, save_len, restore_len);
 		if (ret)
@@ -887,6 +1115,7 @@ struct asahi_g17_commit *asahi_g16_stop_now(struct device *dev, struct apple_rtk
 	if (IS_ERR(c))
 		return c;
 
+	asahi_g16_fabric_save(dev, c->ps);
 	c->ran = true;
 
 	c->request = of_parse_phandle(dev->of_node, "apple,pmp-report-entry", 0);

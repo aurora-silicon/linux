@@ -19,18 +19,24 @@ select:
   properties:
     compatible:
       contains:
-        enum: ['apple,t6020-isp', 'apple,t6041-isp', 'apple,t8112-isp']
+        enum:
+          - apple,t6020-isp
+          - apple,t6031-isp
+          - apple,t6041-isp
+          - apple,t8112-isp
   required:
     - compatible
 
 properties:
   compatible:
-    items:
-      - enum:
-          - apple,t6020-isp
-          - apple,t6041-isp
-          - apple,t8112-isp
-      - const: apple,isp
+    oneOf:
+      - const: apple,t6031-isp
+      - items:
+          - enum:
+              - apple,t6020-isp
+              - apple,t6041-isp
+              - apple,t8112-isp
+          - const: apple,isp
 
   reg:
     items:
@@ -56,7 +62,7 @@ properties:
       - description: Third ISP DART stream
 
   power-domains:
-    minItems: 7
+    minItems: 6
     maxItems: 18
     description: Register-backed power domains required by the ISP.
 
@@ -92,13 +98,43 @@ properties:
     description:
       Firmware temporal-filter strength selected for the attached sensor.
 
+  apple,ane:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The Neural Engine the ISP firmware runs its ML noise reduction (MLVNR)
+      on. The two coprocessors exchange messages on rings in shared memory
+      and ring each other's doorbells.
+
+  apple,mlvnr-sensor-config:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    items:
+      - description: Default sensor configuration index to replace
+      - description: Sensor configuration index used when ANE MLVNR is active
+    description:
+      Optional. Pair of sensor configuration indices <from to>. When the ANE
+      peer endpoint is active for MLVNR, presets using configuration <from>
+      (such as a binned mode without MLVNR networks) switch to configuration
+      <to> with their crop rectangles scaled to <to>'s dimensions. Without
+      the ANE endpoint, the default presets on <from> are used.
+
   apple,camera-indicator:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
-      Optional. The display coprocessor asked to present the software camera
-      indicator while the camera streams. The request is best-effort and the
-      camera streams whether or not the indicator is shown. The indicator is
-      software, not a privacy guarantee.
+      Optional. The display next to this camera, whose built-in panel shows
+      the capture privacy indicator while the camera captures. A hardware
+      fact, set on every built-in camera that sits by a built-in panel,
+      whether or not the Mac also has a camera light. Capture waits until the
+      display reported a present carrying the indicator (see
+      Documentation/ABI/testing/sysfs-capture-privacy-indicator). On a camera
+      with apple,camera-privacy-led only when the user asked for it.
+
+  apple,camera-privacy-led:
+    type: boolean
+    description:
+      The camera has a hardware in-use light next to the lens that comes on
+      whenever the sensor is powered, with no software involved. A hardware
+      fact. Absent on cameras without one (MacBook Neo, MacBook Pro with
+      PROLED display).
 
   apple,center-stage:
     type: boolean
@@ -157,6 +193,25 @@ required:
   - apple,dart-vm-size
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6031-isp
+    then:
+      properties:
+        power-domains:
+          items:
+            - description: ISP CPU domain
+            - description: ISP FE domain
+            - description: ISP DPRX domain
+            - description: ISP secure domain
+            - description: ISP BE domain
+            - description: ISP CLR domain
+    else:
+      properties:
+        power-domains:
+          minItems: 7
   - if:
       properties:
         compatible:

@@ -161,7 +161,10 @@ int dcp_peer_modeset_v27(struct apple_dcp *dcp, u32 timing, u32 color, u32 min_v
 		limited = dcp_peer_limited_pair_locked(dcp, &prepared);
 		if (limited && !prepared)
 			goto unpause;
-		if (peer->peer_owner != dcp || !dcp_peer_transport_idle(dcp) ||
+		if (peer->peer_owner != dcp || peer->peer_waking ||
+		    READ_ONCE(peer->ext_idle_state) != DCP_EXT_IDLE_ON ||
+		    READ_ONCE(peer->sleep_v27_closed) ||
+		    !dcp_peer_transport_idle(dcp) ||
 		    !dcp_peer_transport_idle(peer) || peer->fixed_phy ||
 		    peer->nr_typec_routes || !peer->crtc ||
 		    !peer->crtc->base.state || peer->crtc->base.state->active ||
@@ -278,6 +281,7 @@ bool dcp_peer_mode_limited_v27(struct apple_dcp *dcp, u32 clock_khz)
 int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 		       struct drm_crtc_state *crtc_state)
 {
+	const struct drm_display_mode *phys = dcp_crtc_phys_mode(crtc_state);
 	u64 rate = dcp->dptxport[0].caps.total_rate;
 	struct drm_crtc_state *peer_state;
 	struct drm_crtc *peer_crtc;
@@ -286,10 +290,10 @@ int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 	if (!crtc_state->enable || !drm_atomic_crtc_needs_modeset(crtc_state) ||
 	    dcp->fw_compat != DCP_FIRMWARE_V_27_0 || !rate)
 		return 0;
-	pair = dcp_peer_needs_pair_v27(dcp, crtc_state->mode.clock);
+	pair = dcp_peer_needs_pair_v27(dcp, phys->clock);
 	dev_info(dcp->dev, "mode %ux%u@%u: %u kHz against one engine's %llu Hz: %s\n",
-		 crtc_state->mode.hdisplay, crtc_state->mode.vdisplay,
-		 drm_mode_vrefresh(&crtc_state->mode), crtc_state->mode.clock, rate,
+		 phys->hdisplay, phys->vdisplay,
+		 drm_mode_vrefresh(phys), phys->clock, rate,
 		 pair ? "needs the pair" : "one engine");
 	if (!pair)
 		return 0;
@@ -301,9 +305,9 @@ int dcp_peer_check_v27(struct apple_dcp *dcp, struct drm_atomic_commit *commit,
 		if (dcp_peer_limited_locked(dcp, &displays, &engines)) {
 			dev_info_ratelimited(dcp->dev,
 					     "mode %ux%u@%u refused: %u external displays on %u engines leave no pair\n",
-					     crtc_state->mode.hdisplay,
-					     crtc_state->mode.vdisplay,
-					     drm_mode_vrefresh(&crtc_state->mode),
+					     phys->hdisplay,
+					     phys->vdisplay,
+					     drm_mode_vrefresh(phys),
 					     displays, engines);
 			return -EINVAL;
 		}
