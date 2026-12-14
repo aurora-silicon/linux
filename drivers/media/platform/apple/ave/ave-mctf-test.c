@@ -960,8 +960,9 @@ static void ave_mctf_26b123_chips(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, m3->stream, 0U);
 	KUNIT_EXPECT_EQ(test, m3p->stream, 0U);
 	KUNIT_EXPECT_EQ(test, m4max->stream, 12U);
-	KUNIT_EXPECT_FALSE(test, m4max->qualified);
-	KUNIT_EXPECT_NULL(test, ave_mctf_qualified(AVE_FW_TEXT_CRC_T6041_26B123));
+	KUNIT_EXPECT_TRUE(test, m4max->qualified);
+	KUNIT_EXPECT_PTR_EQ(test, ave_mctf_qualified(AVE_FW_TEXT_CRC_T6041_26B123),
+			    m4max);
 	KUNIT_EXPECT_EQ(test, m4pro->stream, 12U);
 	KUNIT_EXPECT_TRUE(test, m4pro->qualified);
 	KUNIT_EXPECT_PTR_EQ(test, ave_mctf_qualified(AVE_FW_TEXT_CRC_T6040_26B123),
@@ -970,8 +971,6 @@ static void ave_mctf_26b123_chips(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, t8140->qualified);
 	KUNIT_EXPECT_PTR_EQ(test, ave_mctf_qualified(AVE_FW_TEXT_CRC_T8140_26B123),
 			    t8140);
-	KUNIT_EXPECT_EQ(test, ave_mctf_build_start(m4max, cmd, T26_START_BYTES,
-						   t.sess->mctf_iova, 16), -EOPNOTSUPP);
 
 	KUNIT_ASSERT_EQ(test, ave_mctf_build_start(t.l, m4, T26_START_BYTES,
 						   t.sess->mctf_iova, 16), 0);
@@ -979,6 +978,9 @@ static void ave_mctf_26b123_chips(struct kunit *test)
 						   t.sess->mctf_iova, 16), 0);
 	KUNIT_EXPECT_MEMEQ(test, cmd, m4, T26_START_BYTES);
 	KUNIT_ASSERT_EQ(test, ave_mctf_build_start(m3p, cmd, T26_START_BYTES,
+						   t.sess->mctf_iova, 16), 0);
+	KUNIT_EXPECT_MEMEQ(test, cmd, m4, T26_START_BYTES);
+	KUNIT_ASSERT_EQ(test, ave_mctf_build_start(m4max, cmd, T26_START_BYTES,
 						   t.sess->mctf_iova, 16), 0);
 	KUNIT_EXPECT_MEMEQ(test, cmd, m4, T26_START_BYTES);
 	KUNIT_ASSERT_EQ(test, ave_mctf_build_start(t8140, cmd, T26_START_BYTES,
@@ -1004,6 +1006,12 @@ static void ave_mctf_26b123_chips(struct kunit *test)
 							     &f), 0);
 		KUNIT_EXPECT_MEMEQ_MSG(test, cmd, m4, T26_PROCESS_BYTES,
 				       "m3p frame %u", n);
+		KUNIT_ASSERT_EQ(test, ave_mctf_build_process(m4max, cmd,
+							     T26_PROCESS_BYTES,
+							     t.sess->mctf_iova,
+							     &f), 0);
+		KUNIT_EXPECT_MEMEQ_MSG(test, cmd, m4, T26_PROCESS_BYTES,
+				       "m4max frame %u", n);
 	}
 }
 

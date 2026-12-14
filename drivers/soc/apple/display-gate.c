@@ -2471,15 +2471,17 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 	if (!ret)
 		ret = of_changeset_update_prop_string(cs, mbox, "status", "okay");
 	/*
-	 * Enable each display crossbar. T8122 crossbars hold ps_atcN_usb (and
-	 * its parent ps_atcN_common) via runtime PM while an output is
-	 * selected; older crossbars without runtime PM keep ps_atcN_common on.
+	 * Enable each display crossbar. T8122 and T6031 crossbars hold
+	 * ps_atcN_usb (and its parent ps_atcN_common) via runtime PM while an
+	 * output is selected; older crossbars without runtime PM keep
+	 * ps_atcN_common on.
 	 */
 	for (i = 0; i < nxbar && !ret; i++) {
 		if (!gate_node_in(xbar, i, xbar[i]))
 			ret = of_changeset_update_prop_string(cs, xbar[i], "status", "okay");
 		if (!ret && !gate_node_in(common, i, common[i]) &&
 		    !of_device_is_compatible(xbar[i], "apple,t8122-display-crossbar") &&
+		    !of_device_is_compatible(xbar[i], "apple,t6031-display-crossbar") &&
 		    !of_property_read_bool(common[i], "apple,always-on"))
 			ret = of_changeset_add_prop_bool(cs, common[i], "apple,always-on");
 	}
@@ -4255,7 +4257,9 @@ static int __init gate_t8132_pipe(struct of_changeset *cs, struct device_node *d
 	struct device_node *nodes[NR_NODES] = {};
 	struct of_phandle_args args;
 	bool available = of_device_is_available(dcp);
-	int phy, i, j, ret = -ENODEV;
+	int phy = of_property_match_string(dcp, "phy-names", "dp-phy");
+	bool fixed_phy = !typec || phy >= 0;
+	int i, j, ret = -ENODEV;
 
 	if (!gate_t8132_v27_memory(dcp)) {
 		*reason = "no firmware memory";
@@ -4265,12 +4269,11 @@ static int __init gate_t8132_pipe(struct of_changeset *cs, struct device_node *d
 		*reason = "no firmware clocks";
 		return -ENODEV;
 	}
-	if (!typec) {
+	if (fixed_phy) {
 		if (available) {
 			*reason = "fixed-DP processor already enabled";
 			return -ENODEV;
 		}
-		phy = of_property_match_string(dcp, "phy-names", "dp-phy");
 		if (phy < 0 ||
 		    of_parse_phandle_with_args(dcp, "phys", "#phy-cells", phy, &args)) {
 			*reason = "no fixed dp-phy";
@@ -4292,7 +4295,7 @@ static int __init gate_t8132_pipe(struct of_changeset *cs, struct device_node *d
 
 	for (i = 0; i < NR_NODES; i++) {
 		/* Type-C PHYs also serve USB. Only a fixed PHY belongs to this chain. */
-		if (i == PHY && typec)
+		if (i == PHY && !fixed_phy)
 			continue;
 		if (!nodes[i]) {
 			*reason = missing_reasons[i];
@@ -4353,13 +4356,16 @@ static int __init gate_t8132_prepare(struct of_changeset *cs, struct device_node
 		return 0;
 	for_each_compatible_node_scoped(dcp, NULL, "apple,t8132-dcpext") {
 		bool typec = gate_has_typec_routes(dcp);
+		bool fixed_phy = of_property_match_string(dcp, "phy-names", "dp-phy") >= 0;
+		bool enable_typec = typec && typec_driver;
 		struct device_node *dart = NULL;
 		const char *reason = NULL;
 
-		if (!modeset || !apple_t8132_dcpext_v27_2(dcp) || (typec && !typec_driver) ||
+		if (!modeset || !apple_t8132_dcpext_v27_2(dcp) ||
+		    (typec && !fixed_phy && !typec_driver) ||
 		    (legacy && (!typec || !of_device_is_available(dcp))))
 			continue;
-		ret = gate_t8132_pipe(cs, dcp, &dart, typec, &reason);
+		ret = gate_t8132_pipe(cs, dcp, &dart, enable_typec, &reason);
 		if (ret == -ENODEV) {
 			pr_info("apple-t8132-display: incomplete handoff for %pOF (%s)\n",
 				dcp, reason ? reason : "unknown");

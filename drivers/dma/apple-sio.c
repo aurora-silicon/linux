@@ -5,6 +5,7 @@
  * Copyright (C) The Asahi Linux Contributors
  */
 
+#include <kunit/static_stub.h>
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
 #include <linux/bits.h>
@@ -244,6 +245,8 @@ struct sio_data {
 	bool rpm_stopped;
 	/* Runtime/sleep stop and immediate return both failed; closed until restart. */
 	bool rtk_unavailable;
+	/* Hibernation restore left firmware unbooted; stays off until next boot. */
+	bool hib_off;
 	bool removing;
 	bool rtk_stopped;
 	bool rtk_shutdown_failed;
@@ -262,6 +265,8 @@ struct sio_data {
 	/* The channel configuration's threshold and limit words */
 	u32 fifo_threshold;
 	u32 cfg_word4;
+	/* Serializes handle 0 and the channel configuration caches. */
+	struct mutex config_lock;
 	void *shmem;
 	dma_addr_t shmem_iova;
 	void *responses;
@@ -288,8 +293,7 @@ struct sio_data {
 		bool acked[SIO_NTAGS];
 		/* The endpoint the request named, which its reply names too */
 		u8 ep[SIO_NTAGS];
-		/* A START, which STARTED answers rather than ACK */
-		bool start[SIO_NTAGS];
+		u8 type[SIO_NTAGS];
 		/* Which allocation holds the tag, known to the host only */
 		unsigned long generation;
 		unsigned long held_by[SIO_NTAGS];
@@ -915,7 +919,7 @@ static int sio_alloc_tag(struct sio_data *sio, u64 msg, bool atomic,
 	}
 
 	tags->ep[tag] = FIELD_GET(SIOMSG_EP, msg);
-	tags->start[tag] = FIELD_GET(SIOMSG_TYPE, msg) == MSG_START;
+	tags->type[tag] = FIELD_GET(SIOMSG_TYPE, msg);
 	tags->atomic[tag] = atomic;
 	tags->ack_callback[tag] = ack_callback;
 	tags->cookie[tag] = cookie;
@@ -939,7 +943,7 @@ static void sio_free_tag_locked(struct sio_data *sio, int tag)
 	tags->ack_callback[tag] = NULL;
 	tags->cookie[tag] = NULL;
 	tags->ep[tag] = 0;
-	tags->start[tag] = false;
+	tags->type[tag] = 0;
 	if (test_and_clear_bit(tag, tags->stale))
 		tags->nstale--;
 
@@ -2322,7 +2326,7 @@ static bool sio_reply_answers(struct sio_tagdata *tags, u8 tag, u8 type, u8 sioe
 		return false;
 	if (type == MSG_NACK)
 		return true;
-	return (type == MSG_STARTED) == tags->start[tag];
+	return (type == MSG_STARTED) == (tags->type[tag] == MSG_START);
 }
 
 /*
@@ -2425,6 +2429,14 @@ unknown:
 		 ep, msg);
 }
 
+static int sio_send_message(struct sio_data *sio, u64 msg, bool atomic)
+{
+	if (IS_ENABLED(CONFIG_APPLE_SIO_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(sio_send_message, sio, msg, atomic);
+
+	return apple_rtkit_send_message(sio->rtk, EP_SIO, msg, NULL, atomic);
+}
+
 static int _sio_send_siomsg(struct sio_data *sio, u64 msg, bool atomic,
 			    sio_ack_callback ack_callback, void *cookie)
 {
@@ -2437,8 +2449,7 @@ static int _sio_send_siomsg(struct sio_data *sio, u64 msg, bool atomic,
 
 	msg &= ~SIOMSG_TAG;
 	msg |= FIELD_PREP(SIOMSG_TAG, tag);
-	ret = apple_rtkit_send_message(sio->rtk, EP_SIO, msg, NULL,
-				       atomic);
+	ret = sio_send_message(sio, msg, atomic);
 	if (ret < 0) {
 		sio_cancel_tag(sio, tag, generation);
 		return ret;
@@ -2519,6 +2530,21 @@ static void sio_write_config(const struct sio_hw_data *hw, void *shmem,
 		memset(shmem + sizeof(*cfg), 0, sizeof(u32));
 }
 
+/* A timed-out CONFIGURE may still read handle 0 until its tag is freed. */
+static bool sio_config_stale(struct sio_data *sio)
+{
+	struct sio_tagdata *tags = &sio->tags;
+	int tag;
+
+	lockdep_assert_held(&sio->config_lock);
+	guard(spinlock_irqsave)(&tags->lock);
+	for_each_set_bit(tag, tags->stale, SIO_NTAGS) {
+		if (tags->type[tag] == MSG_CONFIGURE)
+			return true;
+	}
+	return false;
+}
+
 static int sio_device_config(struct dma_chan *chan,
 			     struct dma_slave_config *config)
 {
@@ -2574,8 +2600,7 @@ static int sio_device_config(struct dma_chan *chan,
 	 * To comply with dmaengine's interface we take the lazy path here:
 	 * we apply the configuration right away, we only allow the channel
 	 * to be configured once, which means subsequent calls to `device_config`
-	 * either return -EBUSY if the configuration differs, or they are
-	 * a no-op if the configuration is the same as the starting one.
+	 * either reapply the same configuration or return -EBUSY if it differs.
 	 *
 	 * This is the reasonable thing to do given that these sio channels
 	 * are tied to fixed peripherals, and what's more given that the
@@ -2591,6 +2616,9 @@ static int sio_device_config(struct dma_chan *chan,
 	 * restrictions. And this complexity would be for naught since it
 	 * doesn't even get exercised by the only planned consumer.
 	 */
+	guard(mutex)(&sio->config_lock);
+	if (READ_ONCE(sio->asleep))
+		return -EBUSY;
 	if (siochan->configured && memcmp(&siochan->cfg, &cfg, sizeof(cfg)))
 		return -EBUSY;
 
@@ -2600,6 +2628,11 @@ static int sio_device_config(struct dma_chan *chan,
 
 	if (READ_ONCE(sio->rtk_unavailable)) {
 		ret = -EIO;
+		goto out_rpm_put;
+	}
+
+	if (sio_config_stale(sio)) {
+		ret = -EBUSY;
 		goto out_rpm_put;
 	}
 
@@ -2710,7 +2743,8 @@ static void sio_free_v9_shmem(void *data)
 
 	if (sio->rtk_shutdown_failed)
 		return;
-	if (!sio->rpm_stopped && !sio->asleep && !sio->rtk_stopped) {
+	if (!sio->rpm_stopped && !sio->asleep && !sio->rtk_stopped &&
+	    !READ_ONCE(sio->hib_off)) {
 		/* An acknowledged shutdown must precede releasing firmware DMA targets. */
 		err = apple_rtkit_shutdown(sio->rtk);
 		if (err) {
@@ -2881,7 +2915,7 @@ static int sio_commit_stop(void *data)
 	unsigned int us;
 	int ret;
 
-	if (READ_ONCE(sio->rpm_stopped))
+	if (READ_ONCE(sio->rpm_stopped) || READ_ONCE(sio->hib_off))
 		return 0;
 
 	if (!sio->hw->commit_no_cpu_down)
@@ -2973,6 +3007,7 @@ static int sio_probe(struct platform_device *pdev)
 	}
 	if (hw->oslog_echo)
 		apple_rtkit_set_oslog_echo(sio->rtk, true);
+	mutex_init(&sio->config_lock);
 	sio_init_tags(sio);
 
 	dma = &sio->dma;
@@ -3151,7 +3186,8 @@ static void sio_remove(struct platform_device *pdev)
 		pm_runtime_put_noidle(&pdev->dev);
 	}
 	/* Quiesce RTKit report producers before the final drain and tasklet kill. */
-	if (!READ_ONCE(sio->rpm_stopped) && !READ_ONCE(sio->asleep)) {
+	if (!READ_ONCE(sio->rpm_stopped) && !READ_ONCE(sio->asleep) &&
+	    !READ_ONCE(sio->hib_off)) {
 		if (sio->arrays) {
 			int err = apple_rtkit_shutdown(sio->rtk);
 
@@ -3228,7 +3264,8 @@ static __maybe_unused int sio_suspend(struct device *dev)
 	struct sio_data *sio = dev_get_drvdata(dev);
 	int i, ret;
 
-	if (!sio_can_runtime_suspend(sio) || sio->asleep || sio->rpm_stopped)
+	if (!sio_can_runtime_suspend(sio) || sio->asleep || sio->rpm_stopped ||
+	    READ_ONCE(sio->hib_off))
 		return 0;
 	if (READ_ONCE(sio->removing))
 		return -EBUSY;
@@ -3265,6 +3302,8 @@ static __maybe_unused int sio_resume(struct device *dev)
 	struct sio_data *sio = dev_get_drvdata(dev);
 	int ret;
 
+	if (READ_ONCE(sio->hib_off))
+		return 0;
 	if (!READ_ONCE(sio->rpm_stopped) && !READ_ONCE(sio->rtk_unavailable))
 		return 0;
 
@@ -3306,30 +3345,60 @@ static __maybe_unused int sio_system_suspend(struct device *dev)
 	return sio_can_runtime_suspend(sio) ? pm_runtime_force_suspend(dev) : 0;
 }
 
+static __maybe_unused bool sio_resume_needs_idle_rearm(const struct sio_data *sio)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sio_resume_needs_idle_rearm, sio);
+	return pm_resume_via_firmware();
+}
+
 static __maybe_unused int sio_system_resume(struct device *dev)
 {
 	struct sio_data *sio = dev_get_drvdata(dev);
+	int ret;
 
 	if (sio->hw->stop_at_commit)
 		return 0;
-	return sio_can_runtime_suspend(sio) ? pm_runtime_force_resume(dev) : 0;
-}
-
-static __maybe_unused int sio_suspend_late(struct device *dev)
-{
-	struct sio_data *sio = dev_get_drvdata(dev);
-	int i, ret;
-
-	if (sio->asleep || sio->rpm_stopped) {
-		if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
-			apple_sleep_coproc_set_quiesced(dev);
+	if (!sio_can_runtime_suspend(sio))
 		return 0;
+
+	ret = pm_runtime_force_resume(dev);
+	if (ret)
+		return ret;
+
+	/*
+	 * A firmware-driven sleep power-cycles the SoC and leaves a
+	 * runtime-suspended SIO out of hardware reset (not in WFI). Where a
+	 * sibling consumer (such as sio_dart) keeps ps_sio_cpu powered, the
+	 * un-idled ASC holds ps_sio and ps_sio_cpu at active state instead of
+	 * clock-gating until SIO boots and idles again.
+	 */
+	if (sio_resume_needs_idle_rearm(sio) && READ_ONCE(sio->rpm_stopped) &&
+	    !READ_ONCE(sio->hib_off)) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret < 0) {
+			dev_warn(dev, "SIO idle re-arm after sleep failed: %d\n", ret);
+		} else {
+			pm_runtime_mark_last_busy(dev);
+			pm_runtime_put_autosuspend(dev);
+		}
 	}
 
-	if (!pm_suspend_via_firmware()) {
-		if (sio->hw->stop_at_commit)
-			device_set_wakeup_path(dev);
+	return 0;
+}
+
+static int sio_suspend_firmware(struct sio_data *sio)
+{
+	struct device *dev = sio->dev;
+	int i, ret;
+
+	if (READ_ONCE(sio->hib_off))
 		return 0;
+
+	/* The commit poll can consume a late CONFIGURE reply while RX is held. */
+	guard(mutex)(&sio->config_lock);
+	if (sio_config_stale(sio)) {
+		dev_err(dev, "CONFIGURE reply outstanding, refusing firmware sleep\n");
+		return -EBUSY;
 	}
 
 	for (i = 0; i < sio->nchannels; i++) {
@@ -3384,6 +3453,25 @@ static __maybe_unused int sio_suspend_late(struct device *dev)
 	WRITE_ONCE(sio->asleep, true);
 
 	return 0;
+}
+
+static __maybe_unused int sio_suspend_late(struct device *dev)
+{
+	struct sio_data *sio = dev_get_drvdata(dev);
+
+	if (sio->asleep || sio->rpm_stopped || READ_ONCE(sio->hib_off)) {
+		if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+			apple_sleep_coproc_set_quiesced(dev);
+		return 0;
+	}
+
+	if (!pm_suspend_via_firmware()) {
+		if (sio->hw->stop_at_commit)
+			device_set_wakeup_path(dev);
+		return 0;
+	}
+
+	return sio_suspend_firmware(sio);
 }
 
 static __maybe_unused int sio_resume_early(struct device *dev)
@@ -3471,6 +3559,8 @@ static int sio_restart_after_restore(struct sio_data *sio)
 	size_t size = SIO_SHMEM_SIZE;
 	int err;
 
+	KUNIT_STATIC_STUB_REDIRECT(sio_restart_after_restore, sio);
+
 	err = apple_rtkit_reinit(sio->rtk);
 	if (err)
 		return err;
@@ -3478,6 +3568,8 @@ static int sio_restart_after_restore(struct sio_data *sio)
 	err = apple_rtkit_boot(sio->rtk);
 	if (err)
 		return err;
+	/* The freshly booted firmware cannot reply to pre-hibernation calls. */
+	sio_release_stale(sio);
 	if (sio->firmware_only)
 		return 0;
 
@@ -3521,7 +3613,7 @@ static __maybe_unused int sio_hib_freeze(struct device *dev)
 	struct sio_data *sio = dev_get_drvdata(dev);
 	int i, ret;
 
-	if (sio->hw->commit_stop)
+	if (READ_ONCE(sio->hib_off) || sio->hw->commit_stop)
 		return sio_system_suspend(dev);
 	for (i = 0; i < sio->nchannels; i++) {
 		if (sio_chan_busy(&sio->channels[i])) {
@@ -3547,6 +3639,21 @@ static __maybe_unused int sio_hib_freeze(struct device *dev)
 	return 0;
 }
 
+static __maybe_unused void sio_restore_mailbox_off(struct sio_data *sio)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sio_restore_mailbox_off, sio);
+	apple_rtkit_mailbox_off(sio->rtk);
+}
+
+static __maybe_unused void sio_restore_halt_cpu(struct sio_data *sio)
+{
+	sio_restore_mailbox_off(sio);
+	writel(readl(sio->base + REG_CPU_CONTROL) & ~CPU_CONTROL_RUN,
+	       sio->base + REG_CPU_CONTROL);
+	writel(readl(sio->base + REG_CPU_CONTROL) & ~CPU_CONTROL_RUN,
+	       sio->base + REG_CPU_CONTROL);
+}
+
 /*
  * On the restored kernel: the firmware boots again on this kernel's buffers, once. The image holds
  * the mailbox and runtime PM state of the firmware that ran when it was taken: the mailbox goes
@@ -3559,28 +3666,39 @@ static __maybe_unused int sio_restore(struct device *dev)
 	struct sio_data *sio = dev_get_drvdata(dev);
 	int ret;
 
+	/*
+	 * Keep admission closed and runtime-resume short-circuited until the
+	 * firmware has booted again on this kernel's buffers.
+	 */
 	WRITE_ONCE(sio->rpm_stopped, false);
-	WRITE_ONCE(sio->rtk_unavailable, false);
+	WRITE_ONCE(sio->hib_off, true);
+	WRITE_ONCE(sio->rtk_unavailable, true);
 	ret = sio_system_resume(dev);
 	if (ret)
 		return ret;
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return ret;
-	apple_rtkit_mailbox_off(sio->rtk);
+	sio_restore_mailbox_off(sio);
 	if (readl(sio->base + REG_CPU_CONTROL) & CPU_CONTROL_RUN) {
-		WRITE_ONCE(sio->rtk_unavailable, true);
 		pm_runtime_put(dev);
 		dev_warn(dev, "firmware started by the boot that loaded the image: off until the next boot\n");
 		return 0;
 	}
 	ret = sio_restart_after_restore(sio);
-	pm_runtime_put(dev);
 	if (ret) {
-		WRITE_ONCE(sio->rtk_unavailable, true);
+		sio_restore_halt_cpu(sio);
+		if (readl(sio->base + REG_CPU_CONTROL) & CPU_CONTROL_RUN) {
+			dev_err(dev, "SIO CPU did not halt after failed restore; retaining DMA buffers\n");
+			sio->rtk_shutdown_failed = true;
+		}
+		pm_runtime_put(dev);
 		dev_err(dev, "firmware not booted again after the hibernation: %d\n", ret);
 		return 0;
 	}
+	WRITE_ONCE(sio->hib_off, false);
+	WRITE_ONCE(sio->rtk_unavailable, false);
+	pm_runtime_put(dev);
 	dev_info(dev, "firmware booted again after the hibernation restore\n");
 
 	return 0;
@@ -3626,4 +3744,34 @@ MODULE_LICENSE("Dual MIT/GPL");
 #include "apple-sio-probe-test.c"
 #include "apple-sio-boot-test.c"
 #include "apple-sio-msg-test.c"
+
+static void sio_config_sleep_handoff_test(struct kunit *test)
+{
+	struct sio_config_client *client = sio_test_config_clients(test);
+	struct sio_data *sio = client->chan->host;
+
+	/* The commit-stop path hands off without accessing a real mailbox. */
+	sio->hw = &sio_hw_t6050;
+
+	KUNIT_ASSERT_EQ(test, sio_test_configure(client), -ETIME);
+	KUNIT_EXPECT_EQ(test, sio_suspend_firmware(sio), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, sio->asleep);
+
+	sio_test_config_ack(client);
+	KUNIT_EXPECT_EQ(test, sio_suspend_firmware(sio), 0);
+	KUNIT_EXPECT_TRUE(test, sio->asleep);
+	KUNIT_EXPECT_EQ(test, sio_test_configure(client + 1), -EBUSY);
+}
+
+static struct kunit_case sio_sleep_test_cases[] = {
+	KUNIT_CASE(sio_config_sleep_handoff_test),
+	{}
+};
+
+static struct kunit_suite sio_sleep_test_suite = {
+	.name = "apple-sio-sleep",
+	.test_cases = sio_sleep_test_cases,
+};
+
+kunit_test_suite(sio_sleep_test_suite);
 #endif

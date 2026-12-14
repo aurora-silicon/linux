@@ -135,6 +135,9 @@ pub(crate) struct Packet {
     _render_claim: Option<super::freelist::RenderClaim>,
     /// Number of render passes in the submit ioctl that created this packet.
     pub(crate) batch_renders: u16,
+    /// True if this render belongs to an independent multi-render burst in its
+    /// submit ioctl and may spread across a two-pair owner's sibling render pair.
+    pub(crate) independent_burst: bool,
     inputs: KVVec<Fence>,
     /// The submission's own input fences ([`super::sync_input::Inputs`]), unless compute sources
     /// take them over in firmware.
@@ -176,6 +179,7 @@ impl Packet {
         completion: Arc<Completion>,
         footprint: Option<Arc<super::hazard::Footprint>>,
         batch_renders: u16,
+        independent_burst: bool,
         inputs: KVVec<Fence>,
         shared_inputs: Option<super::sync_input::CommandInputs>,
         producers: Option<Producers>,
@@ -200,6 +204,7 @@ impl Packet {
             _claim: claim,
             _render_claim: render_claim,
             batch_renders,
+            independent_burst,
             inputs,
             shared_inputs,
             producers,
@@ -426,9 +431,18 @@ fn check_status(fence: &Fence) -> Result {
     }
 }
 
+/// Minimal per-submit inline doorbell lifecycle for [`InlineDoorbellGuard`].
+pub(crate) trait InlineDoorbellBackend {
+    /// Per-submit inline doorbell coalescing state.
+    type InlineDoorbell;
+    fn begin_inline_doorbells(&self) -> Self::InlineDoorbell;
+    /// Flush any deferred inline work doorbell recorded in `doorbells`.
+    fn flush_inline_doorbell(&self, doorbells: &mut Self::InlineDoorbell) -> Result;
+}
+
 /// The backend retains visible packets through exact retirement or processor stop.
 /// It performs all completion signalling after releasing the device mutex.
-pub(crate) trait Backend: Send + Sync {
+pub(crate) trait Backend: InlineDoorbellBackend + Send + Sync {
     /// Device detector retained by render completions after queue teardown.
     fn input_sources(&self, _inputs: &super::sync_input::CollectedInputs)
         -> Option<Arc<super::sync_input::Sources>> { None }
@@ -511,7 +525,14 @@ pub(crate) trait Backend: Send + Sync {
     /// The watchdog stopped renewing `packet`: it is failed as timed out next, if it is published.
     fn gave_up(&self, _packet: &Arc<Packet>, _why: &super::timeout::GaveUp) {}
     /// Return true only after taking publication ownership and recording its result.
-    fn try_early(&self, packet: &Arc<Packet>) -> bool;
+    /// When `defer_doorbell` is true, an inline direct publication may defer its
+    /// work doorbell into `doorbells` to coalesce with a following same-engine run.
+    fn try_early(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut Self::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> bool;
     /// Non-blocking publication attempt for a queued packet whose dependencies have
     /// signalled. `None` leaves the packet to `prepare()` / `publish()`.
     fn try_publish_queued(&self, _packet: &Arc<Packet>) -> Option<Result> {
@@ -522,6 +543,66 @@ pub(crate) trait Backend: Send + Sync {
         false
     }
     fn count_backlog(&self, packet: &Packet);
+}
+
+/// RAII guard that guarantees any deferred inline work doorbell is rung on
+/// every exit path (engine switch, non-inline command, early error, or loop end).
+pub(crate) struct InlineDoorbellGuard<'a, B: InlineDoorbellBackend> {
+    backend: &'a B,
+    state: B::InlineDoorbell,
+    error: Option<Error>,
+}
+
+impl<'a, B: InlineDoorbellBackend> InlineDoorbellGuard<'a, B> {
+    pub(crate) fn new(backend: &'a B) -> Self {
+        Self {
+            backend,
+            state: backend.begin_inline_doorbells(),
+            error: None,
+        }
+    }
+
+    pub(crate) fn state_mut(&mut self) -> &mut B::InlineDoorbell {
+        &mut self.state
+    }
+
+    /// Per-engine first-and-last coalescing policy across an inline submit batch.
+    ///
+    /// The first command of each engine (`!started[engine]`) rings immediately so
+    /// firmware wakes while the CPU publishes the rest of the batch; middle
+    /// commands (`started[engine] && has_later_same_engine`) defer into that
+    /// engine's trailing command ring.
+    pub(crate) fn should_defer(
+        started: [bool; 2],
+        engine: Option<Engine>,
+        has_later_same_engine: bool,
+    ) -> bool {
+        engine.is_some_and(|engine| started[engine.index()] && has_later_same_engine)
+    }
+
+    /// Flushes any pending doorbell immediately, latching the first error for [`Self::flush`].
+    pub(crate) fn flush_now(&mut self) {
+        if let Err(error) = self.backend.flush_inline_doorbell(&mut self.state) {
+            if self.error.is_none() {
+                self.error = Some(error);
+            }
+        }
+    }
+
+    /// Flushes any pending doorbell and returns any latched flush error.
+    pub(crate) fn flush(&mut self) -> Result {
+        self.flush_now();
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+impl<B: InlineDoorbellBackend> Drop for InlineDoorbellGuard<'_, B> {
+    fn drop(&mut self) {
+        self.flush_now();
+    }
 }
 
 struct Job<B: Backend> {
@@ -756,11 +837,18 @@ impl<B: Backend> RtQueue<B> {
         {
             self.active_head += 1;
         }
+        let changed = self.active_head != old_head;
         if self.active_head >= self.active.len() && self.wdog_slot.is_none() {
             self.active.clear();
             self.active_head = 0;
+        } else if self.active_head >= 64 && self.active_head * 2 >= self.active.len() {
+            let shift = self.active_head;
+            self.active.drain(..shift);
+            self.active_head = 0;
+            if let Some(slot) = &mut self.wdog_slot {
+                *slot -= shift;
+            }
         }
-        let changed = self.active_head != old_head;
         if changed {
             if let Some(Some(job)) = self.active.get_mut(self.active_head) {
                 if job.deadline_ns == 0 {
@@ -873,10 +961,15 @@ impl<B: Backend> RtInner<B> {
                 return;
             }
             let Some(idx) = found_idx else {
+                let reaped_any = !reaped.is_empty();
                 drop(q);
                 drop(reaped);
                 // SAFETY: `sub` is live while `wdog` executes (`active_runs > 0`).
                 unsafe { asahi_g17_rt_sub_cancel_wdog(sub) };
+                if reaped_any {
+                    // SAFETY: `sub` is live while `wdog` executes (`active_runs > 0`).
+                    unsafe { asahi_g17_rt_sub_queue(sub) };
+                }
                 return;
             };
             let job = q.active[idx].take().unwrap();
@@ -895,7 +988,7 @@ impl<B: Backend> RtInner<B> {
 
         let (next_delay_ms, wake_sub, drop_head) = {
             let mut q = self.queue.lock();
-            q.wdog_slot = None;
+            let slot_idx = q.wdog_slot.take().unwrap_or(slot_idx);
             q.wdog_fence = None;
             let now_after = super::now_ns();
             let drop_head = if done_now {
@@ -1285,6 +1378,16 @@ impl Fences {
     }
 }
 
+/// Restricts an unbound high-priority G17 workqueue allocated in `rt_events.c` to `cpus`.
+#[no_mangle]
+extern "C" fn asahi_g17_wq_restrict(
+    wq: *mut bindings::workqueue_struct,
+    cpus: *const bindings::cpumask,
+) -> kernel::ffi::c_int {
+    // SAFETY: `wq` is an unbound high-priority workqueue and `cpus` is a valid cpumask.
+    unsafe { bindings::workqueue_restrict(wq, cpus, false, true) }
+}
+
 /// Sets `cpus` to the possible CPUs of the highest capacity. Returns whether that is a strict,
 /// non-empty subset of the possible CPUs: false where every CPU has the same capacity.
 fn max_capacity_cpus(cpus: &mut Cpumask) -> bool {
@@ -1363,12 +1466,18 @@ impl<B: Backend> Scheduler<B> {
         })
     }
 
+    pub(crate) fn uses_rt_scheduler(&self) -> bool {
+        self.rt.is_some()
+    }
+
     pub(crate) fn enqueue(
         &mut self,
         packet: Arc<Packet>,
         dependencies: KVVec<Fence>,
         early: bool,
         publication: Option<super::completion::PreparedPublication>,
+        doorbells: &mut InlineDoorbellGuard<'_, B>,
+        defer_doorbell: bool,
     ) -> Result<Fences> {
         let dependency_count = dependencies.len();
         super::trace::schedule(&packet, 0, dependency_count as i32);
@@ -1385,13 +1494,24 @@ impl<B: Backend> Scheduler<B> {
             if let Some(publication) = publication {
                 publication.activate();
             }
-            let inline = early && self.backend.try_early(&packet);
+            let inline = early
+                && self
+                    .backend
+                    .try_early(&packet, doorbells.state_mut(), defer_doorbell);
+            if !inline {
+                // Wake firmware for any earlier deferred inline commands before
+                // handing this non-inline job to the RT scheduler.
+                doorbells.flush_now();
+            }
+            // Why a command was queued instead of published inline (phase 2):
+            // 2 = waiting on dependencies, 3 = try_early() fell back,
+            // 4 = deferred by per-submit inline render budget.
             let queued_reason = if dependency_count != 0 {
                 2
             } else if early {
                 3
             } else {
-                0
+                4
             };
             super::trace::schedule(&packet, if inline { 1 } else { 2 }, queued_reason);
             let scheduled = if inline {
@@ -1522,7 +1642,15 @@ impl<B: Backend> Scheduler<B> {
         };
         // All fallible scheduler setup precedes early hardware publication. The
         // scheduler still owns watchdog, credits and cancellation after push.
-        let inline = early && self.backend.try_early(&packet);
+        let inline = early
+            && self
+                .backend
+                .try_early(&packet, doorbells.state_mut(), defer_doorbell);
+        if !inline {
+            // Wake firmware for any earlier deferred inline commands before
+            // handing this non-inline job to drm_sched.
+            doorbells.flush_now();
+        }
         // Why a command was queued instead of published inline (phase 2).
         let queued_reason = if dependency_count != 0 {
             2
