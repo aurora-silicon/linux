@@ -157,7 +157,13 @@ impl Config {
 }
 
 const _: () = {
-    let configs = [&t8132::CONFIG, &t6030::CONFIG, &t6031::CONFIG, &t8122::CONFIG];
+    let configs = [
+        &t8132::CONFIG,
+        &t6030::CONFIG,
+        &t6031::CONFIG,
+        &t6034::CONFIG,
+        &t8122::CONFIG,
+    ];
     let mut i = 0;
     while i < configs.len() {
         let pipes = configs[i].vm_compute_pipes;
@@ -745,6 +751,26 @@ pub(crate) mod t6031 {
         (0x5c816, 1),
         (0x5c817, 0x2d4),
     ];
+}
+
+/// T6034 has the same four physical G15C clusters, ID words and 26B123
+/// image as T6031. The enabled cores come from the powered core masks.
+/// Its ADT describes six MCC windows and the inherited display subsystem.
+pub(crate) mod t6034 {
+    use super::super::fw::initdata;
+    use super::{t6031, Config, FwLayout};
+
+    pub(crate) const CONFIG: Config = Config {
+        chip_id: 0x6034,
+        adt_compatible: b"gpu,t6034",
+        layouts: &[&LAYOUT],
+        ..t6031::CONFIG
+    };
+
+    const LAYOUT: FwLayout = FwLayout {
+        initdata: &initdata::G15C_26B123_SIX_MCC,
+        ..t6031::LAYOUT
+    };
 }
 
 /// The handoff marker aura publishes for the T8132, T6030 and T6031 GPUs.

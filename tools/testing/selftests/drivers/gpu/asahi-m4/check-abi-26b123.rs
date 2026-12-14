@@ -803,6 +803,31 @@ fn t6031() {
         drop(&mut bad);
         assert!(encode(&bad).is_err());
     }
+    // The two measured core masks have different fuses but leave all four
+    // clusters present. Only the first six memory-cache banks exist.
+    let narrow = &backend_hw::t6034::CONFIG;
+    let six = narrow.layouts[0].initdata;
+    assert_eq!(narrow.core_slots(), 40);
+    assert_eq!(narrow.perf_tables, 4);
+    assert_eq!(six.version, l.version);
+    assert_eq!(six.loaders[3].banks(), 6);
+    for bank in 0..6 {
+        assert_eq!(six.loaders[3].span(bank), l.loaders[3].span(bank));
+    }
+    assert!(six.loaders[3].span(6).is_err());
+    input.memory_controllers = 6;
+    for mask in [0x7b_5ed7_f5fdu64, 0x7b_5fc7_f5fd] {
+        input.enabled_cores = mask.count_ones();
+        let mut buffers = six.object_size.map(|size| vec![0xa5u8; size]);
+        wire::encode_for(six, &mut buffers.each_mut().map(|b| b.as_mut_slice()), &input, 10)
+            .unwrap();
+        let main = &buffers[id::MAIN];
+        assert_eq!((r32(main, 0x10a4), r64(main, 0x10a8)), (30, 0x3f));
+        assert_eq!((r32(main, 0x10dc), r32(main, 0x268c)), (40, 30));
+        let cache = &main[0x640 + 3 * 0x28..];
+        assert_eq!((r32(cache, 0x10), r32(cache, 0x14)), (6 * 0x18000, 0x18000));
+    }
+
     // The other layouts take one table and ignore the rest.
     for l in [&wire::G15S_26B123, &wire::G15G_26B123, &wire::V26B123] {
         assert!(l.aux_tables.is_none() && l.power_up_topology.is_none() && l.voltage_lanes == 1);
