@@ -592,12 +592,55 @@ int aurora_sleep_power_auto_off(struct device *dev, u32 *saved_out)
 	return regmap_write(regmap, offset, val & ~(PS_AUTO_ENABLE | PS_BUSY | PS_FLAGS));
 }
 
+/*
+ * genpd holds ps_gfx on across deep sleep so it does not re-enable a parent
+ * TVM gate cleared by firmware sleep (e.g. apple,t8132-gfx-tvm on M4/J713).
+ * Re-enable bit 0 before raising ps_gfx whenever the GFX domain's parent DT
+ * node carries that compatible (ported from drm/asahi g16/glue.c).
+ */
+static int aurora_sleep_tvm_enable(struct device *dev)
+{
+	struct device_node *gfx, *tvm;
+	void __iomem *reg;
+	u32 val;
+	int ret = 0;
+
+	if (!dev || !dev->of_node)
+		return 0;
+	gfx = of_parse_phandle(dev->of_node, "power-domains", 0);
+	if (!gfx)
+		return 0;
+	tvm = of_parse_phandle(gfx, "power-domains", 0);
+	of_node_put(gfx);
+	if (!tvm)
+		return 0;
+	if (!of_device_is_compatible(tvm, "apple,t8132-gfx-tvm")) {
+		of_node_put(tvm);
+		return 0;
+	}
+	reg = of_iomap(tvm, 0);
+	of_node_put(tvm);
+	if (!reg)
+		return -ENOMEM;
+	val = readl(reg);
+	dev_dbg(dev, "GFX TVM gate after sleep: %#x\n", val);
+	if (!(val & BIT(0))) {
+		writel(val | BIT(0), reg);
+		ret = readl_poll_timeout(reg, val, val & BIT(0), 1, 1000);
+	}
+	iounmap(reg);
+	return ret;
+}
+
 int aurora_sleep_power_raise(struct device *dev, u32 saved)
 {
 	struct regmap *regmap;
 	u32 offset, val, cur;
 	int ret;
 
+	ret = aurora_sleep_tvm_enable(dev);
+	if (ret)
+		return ret;
 	ret = aurora_sleep_ps(dev, &regmap, &offset);
 	if (ret)
 		return ret;
