@@ -8425,6 +8425,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_m5_compute_fanout() {
+        use queue::pick_compute_channel as pick;
+
+        let mut cmd = ring::DecodedCmd::zeroed();
+        let two = [(2, 1), (1, 2)];
+        assert_eq!(cmd.compute.compute_flags, 0);
+        assert_eq!(pick(&cmd, false, true, &two[..1], true, true), None);
+        // After binding the first sibling, the worker cannot request another
+        // claim. The next KICK can immediately request the third channel.
+        assert_eq!(pick(&cmd, false, true, &two, false, true), Some(1));
+        assert_eq!(pick(&cmd, false, true, &two, true, true), None);
+        let three = [(2, 1), (1, 2), (0, 0)];
+        assert_eq!(pick(&cmd, false, true, &three, false, false), Some(2));
+        assert_eq!(pick(&cmd, false, true, &two, true, false), Some(1));
+        assert_eq!(pick(&cmd, true, true, &two, true, true), Some(0));
+        assert_eq!(pick(&cmd, false, false, &two, true, true), Some(0));
+        cmd.compute.prior_compute = 1;
+        assert_eq!(pick(&cmd, false, true, &two, true, true), Some(0));
+    }
+
     /// A sibling compute channel is bound on the backlog worker, never in a KICK, as stock adds
     /// one on its publication worker (`try_add_compute_sibling` in `compute_packet`,
     /// g17/runtime.rs:4995): the KICK takes its QID claim and keeps the command; the worker binds

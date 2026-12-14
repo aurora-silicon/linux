@@ -556,7 +556,7 @@ const OUT_LEAVES: usize = COMPUTE_CHANNELS_MAX + RENDER_PAIRS_MAX;
 /// Compute kicks of a queue in flight on its channels before a new kick may run beside them on
 /// another channel (stock `SIBLING_MIN_IN_FLIGHT`, g17/pairs.rs:115-125).
 const SIBLING_MIN_IN_FLIGHT: usize = 2;
-/// How long a queue keeps to its bound compute channels after no sibling could be bound (stock
+/// How long a queue keeps to its bound compute channels after a headroom miss (stock
 /// `SIBLING_HEADROOM_BACKOFF_NS`, g17/pairs.rs:127-129).
 const SIBLING_HEADROOM_BACKOFF_NS: u64 = 10_000_000;
 
@@ -564,6 +564,23 @@ const SIBLING_HEADROOM_BACKOFF_NS: u64 = 10_000_000;
 /// record slots still advance independently on each channel.
 pub(crate) fn compute_kick_count(is_m5: bool, shared: u64, local: u64) -> u32 {
     (if is_m5 { shared } else { local }) as u32
+}
+
+/// Visibility controls export to other queues. Independent commands of
+/// this owner can use siblings without exporting a completion source.
+/// Only the submitting task can claim a new QID. By publication time the
+/// worker has already bound what it could in prebuild, so pick among the
+/// bound channels without reporting a headroom miss.
+pub(crate) fn pick_compute_channel(
+    cmd: &DecodedCmd,
+    primary_pending: bool,
+    sustained: bool,
+    chans: &[(usize, u64)],
+    from_kick: bool,
+    can_add: bool,
+) -> Option<usize> {
+    let fans_out = cmd.compute.prior_compute == 0 && !primary_pending && sustained;
+    compute_channel(fans_out, chans, from_kick && can_add)
 }
 
 /// The compute channel of a queue a kick runs on, as stock picks it (`compute_direct`,
@@ -9611,13 +9628,6 @@ impl Queue {
                      * bound where stock adds one. Everything below uses its graph and slot. */
                     let mut comp_ch = 0usize;
                     if is_compute && !self.spec.is_classic() && self.spec.compute_channels() > 1 {
-                        let visible = cmd.compute.compute_flags
-                            & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
-                            != 0;
-                        let fans_out = cmd.compute.prior_compute == 0
-                            && (!self.spec.compute_visible_completion() || visible)
-                            && !fw_waits.primary_pending(prep_rgen)
-                            && self.stamp_slot.sustained();
                         let bound = 1 + g.sksm_siblings.len();
                         let mut chans = [(0usize, 0u64); COMPUTE_CHANNELS_MAX];
                         chans[0] = (self.stamp_slot.in_flight(), g.comp_order[0]);
@@ -9627,41 +9637,31 @@ impl Queue {
                         let now = shim::timer_ns();
                         let can_add =
                             bound < self.spec.compute_channels() && now >= g.sibling_backoff_until;
-                        let picked = compute_channel(fans_out, &chans[..bound], can_add);
-                        /* A new sibling: bound on the backlog worker, under a claim the KICK
-                         * takes (`sibling_bind`). */
-                        let chosen = match picked {
-                            Some(ch) => Some(ch),
+                        comp_ch = match pick_compute_channel(
+                            cmd,
+                            fw_waits.primary_pending(prep_rgen),
+                            self.stamp_slot.sustained(),
+                            &chans[..bound],
+                            ring_prod.is_some(),
+                            can_add,
+                        ) {
+                            Some(ch) => ch,
                             None => {
-                                match sibling_bind(ring_prod.is_some(), g.sibling_claim.is_some()) {
-                                    SiblingBind::ClaimAndKeep => {
-                                        if g.sibling_claim.is_none() {
-                                            /* A new quota entry can sleep. */
-                                            db.flush();
-                                            g.sibling_claim =
-                                                self.quota.claim(QuotaKind::Queue).ok();
-                                        }
-                                        if g.sibling_claim.is_some() {
-                                            blocked = Some((ci, tmp_cons, None, KeepReason::Build));
-                                            continue 'cmds;
-                                        }
-                                        None
-                                    }
-                                    /* The worker binds it before it publishes (`prebuild`),
-                                     * outside the queue's lock: a claim taken since waits for
-                                     * the next. */
-                                    SiblingBind::Bind => None,
-                                    SiblingBind::NoSibling => None,
+                                if g.sibling_claim.is_none() {
+                                    /* A new quota entry can sleep. */
+                                    db.flush();
+                                    g.sibling_claim = self.quota.claim(QuotaKind::Queue).ok();
                                 }
+                                if g.sibling_claim.is_some() {
+                                    blocked = Some((ci, tmp_cons, None, KeepReason::Build));
+                                    continue 'cmds;
+                                }
+                                /* Only a refused claim starts the headroom backoff. */
+                                g.sibling_backoff_until =
+                                    now.saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                                compute_channel(true, &chans[..bound], false).unwrap_or(0)
                             }
                         };
-                        comp_ch = chosen.unwrap_or_else(|| {
-                            /* None could be bound: keep to the bound channels for a while
-                             * (`sibling_backoff_until` in stock, runtime.rs:4975). */
-                            g.sibling_backoff_until =
-                                now.saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
-                            compute_channel(fans_out, &chans[..bound], false).unwrap_or(0)
-                        });
                     }
                     let (comp_slot, comp_qid) = match comp_ch {
                         0 => (self.stamp_slot.clone(), self.qid),
@@ -12994,6 +12994,7 @@ impl Queue {
                 1 + g.sksm_siblings.len(),
                 g.sibling_claim.is_some(),
             )
+            && shim::timer_ns() >= g.sibling_backoff_until
         {
             g.sibling_claim = self.quota.claim(QuotaKind::Queue).ok();
         }
@@ -13952,7 +13953,11 @@ impl Queue {
                             0,
                         )?),
                         Need::ComputeSibling(claim) => {
-                            Prebuilt::ComputeSibling(self.build_compute_sibling(ddev, claim)?)
+                            let sib = self.build_compute_sibling(ddev, claim).inspect_err(|_| {
+                                self.inner.lock().sibling_backoff_until =
+                                    shim::timer_ns().saturating_add(SIBLING_HEADROOM_BACKOFF_NS);
+                            })?;
+                            Prebuilt::ComputeSibling(sib)
                         }
                         Need::RenderSibling(claim) => {
                             Prebuilt::RenderSibling(self.build_render_sibling(ddev, claim)?)
@@ -14049,7 +14054,7 @@ impl Queue {
     /// M5: build a sibling compute channel for the queue on the backlog worker, outside its lock
     /// (`prebuild`), as stock adds one on its publication worker when its compute fans out and
     /// every bound channel is busy (`try_add_compute_sibling`, g17/runtime.rs:2268-2360, 4995):
-    /// under the QID claim a KICK took (`sibling_bind`), a QID, a stamp slot for it, and a compute
+    /// under the KICK's QID claim, a QID, a stamp slot for it, and a compute
     /// graph on it, the QID's pooled one where it has one.
     fn build_compute_sibling(
         &self,
