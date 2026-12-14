@@ -15,7 +15,7 @@ def extract_func(path, signature):
     matches = [i for i, l in enumerate(lines) if l.startswith(signature)]
     assert len(matches) == 1, f"expected 1 match for {signature!r} in {path}, got {len(matches)}"
     s = matches[0]
-    if s > 0 and lines[s - 1].startswith("static "):
+    if s > 0 and (lines[s - 1].startswith("static ") or lines[s - 1] == "void\n"):
         s -= 1
     e = next(i for i in range(s + 1, len(lines)) if lines[i] == "}\n")
     return "".join(lines[s:e + 1])
@@ -64,8 +64,20 @@ def mutate(code, name):
         old = "\t    max_uv == clk->pin_up_max_uv &&"
         new = "\t    1 &&"
     elif name == "ignore-fan-failure":
-        old = " || nvkm_therm_fan_degraded(therm)"
+        old = " || nvkm_therm_fan_degraded(therm, temp)"
         new = ""
+    elif name == "forget-thermal-fault":
+        old = "clk, step_req, therm_fault, &plan"
+        new = "clk, step_req, false, &plan"
+    elif name == "write-on-volt-error":
+        old = "if (plan->need_volt && cur_uv <= 0) {"
+        new = old + "\n\t\tnvkm_volt_set_uv(device->volt, plan->req_uv, 1);"
+    elif name == "skip-stepdown-on-volt-error":
+        old = "plan->src != GP100_SRC_SPPLL0 || plan->khz > clk->cur_khz"
+        new = "true"
+    elif name == "raise-on-volt-error":
+        old = "plan->src != GP100_SRC_SPPLL0 || plan->khz > clk->cur_khz"
+        new = "plan->src != GP100_SRC_SPPLL0"
     elif name == "relax-on-dropout":
         old = "clk->pwr_cap_khz = min(clk->pwr_cap_khz, sustained);"
         new = "clk->pwr_cap_khz = sustained;"
@@ -105,10 +117,12 @@ def mutate(code, name):
 
 HARNESS_HEAD = r"""
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 typedef uint8_t u8;
 typedef uint32_t u32;
@@ -130,13 +144,17 @@ static s64 fake_step_ms = 1000;
 static ktime_t ktime_get(void) { fake_now_ms += fake_step_ms; return fake_now_ms; }
 static s64 ktime_ms_delta(ktime_t a, ktime_t b) { return a - b; }
 
-struct nvkm_bios;
 struct thrs { int temp; int hysteresis; };
 struct nvkm_therm {
-	bool degraded;
+	bool degraded, zero_rpm;
+	int temp, spin_temp;
 	struct { struct thrs thrs_down_clock, thrs_critical; } bios_sensor;
 };
-static bool nvkm_therm_fan_degraded(struct nvkm_therm *t) { return t->degraded; }
+static bool nvkm_therm_fan_degraded(struct nvkm_therm *t, int temp)
+{
+	assert(temp >= 0);
+	return t->degraded || (t->zero_rpm && temp >= t->spin_temp);
+}
 typedef uint64_t u64;
 #define GP100_PWR_STEP_KHZ 100000U
 #define GP100_PWR_SENSORLESS_BOOST_MS 30000U
@@ -158,10 +176,14 @@ static int nvkm_iccsense_read_all(struct nvkm_iccsense *icc)
 	icc->reads++;
 	return icc->reading;
 }
+struct nvkm_bios { u32 ceiling; };
+struct nvkm_volt { int uv, writes; };
 struct nvkm_device {
 	struct nvkm_iccsense *iccsense;
-	struct nvkm_therm *therm;
 	struct nvkm_bios *bios;
+	struct nvkm_pmu *pmu;
+	struct nvkm_therm *therm;
+	struct nvkm_volt *volt;
 };
 struct nvkm_subdev { struct nvkm_device *device; };
 #define GP100_THERM_DEFAULT_THROTTLE_C 95
@@ -173,13 +195,22 @@ static int gp100_bios_therm_policy_rated_c(struct nvkm_bios *bios)
 	return fake_policy_c;
 }
 
+enum gp100_clk_src_mode {
+	GP100_SRC_NAFLL = 0,
+	GP100_SRC_SPPLL0,
+	GP100_SRC_GPCPLL,
+	GP100_SRC_PMU_NAFLL,
+	GP100_SRC_UNKNOWN,
+};
+
 struct nvkm_clk { struct nvkm_subdev subdev; u32 base_khz; u32 boost_khz; };
 struct gp100_clk {
 	struct nvkm_clk base;
 	u32 sppll0_khz;
 	u32 hw_max_khz;
 	u32 base_gpc_khz;
-	u32 cur_khz;
+	enum gp100_clk_src_mode cur_src;
+	u32 cur_khz, cur_ddiv, cur_gpcpll_coeff, boot_uv, boot_gpc_khz;
 	int therm_target_c;
 	int therm_throttle_c;
 	int therm_hyst_c;
@@ -194,7 +225,79 @@ struct gp100_clk {
 	u32 pin_up_max_uv;
 	ktime_t pin_up_tick;
 	bool pin_up_failed;
+	bool gpc_writable, boot_saved, reclocked, gpcpll_valid, gpcpll_dirty;
+	struct { struct { u32 max_freq; } vco1; } gpcpll;
+	bool pmu_nafll, nafll_dirty;
 };
+
+static u32 gp100_clk_therm_recover_khz(struct gp100_clk *clk, u32 next_cap,
+				       int temp_c)
+{
+	(void)clk;
+	(void)temp_c;
+	return next_cap;
+}
+
+static void gp100_clk_update_nafll_therm_cap_locked(struct gp100_clk *clk,
+						    int temp_c, u32 floor_khz)
+{
+	(void)clk;
+	(void)temp_c;
+	(void)floor_khz;
+}
+"""
+
+GUARD_MOCKS = r"""
+#define gp100_clk(base) ((struct gp100_clk *)(base))
+#define mutex_lock(lock) ((void)0)
+#define mutex_unlock(lock) ((void)0)
+#define gp100_clk_device_lost(base) false
+#define gp100_clk_is_pinned(base) false
+#define nvkm_therm_temp_get(t) ((t)->temp)
+#define nvkm_volt_get(v) ((v)->uv)
+#define nvkm_volt_can_set(v) true
+#define nvkm_volt_max_uv(v, temp) 1000000U
+#define max(a, b) ((a) > (b) ? (a) : (b))
+#define nvbios_vfe_gpc_max_khz(b, uv, t, out) (*(out) = (b)->ceiling, 0)
+#define WRITE_ONCE(x,v) ((x) = (v))
+#define READ_ONCE(x) (x)
+#define gp100_clk_slaves_synced(c,k) true
+#define gp100_clk_sync_slaves_locked(c,k) true
+#define gp100_clk_restore_boot_locked(c) (-EINVAL)
+#define gp100_gpcpll_powerdown_locked(c) ((void)0)
+#define gp100_gpcpll_recover_locked(c) ((void)0)
+#define gp100_clk_park_sppll0_locked(c,d) (0)
+#define gp100_clk_apply_gpcpll_locked(c,p) ((c)->cur_khz = (p)->khz, 0)
+#define gp100_clk_apply_pmu_nafll_locked(c,p) (-ENODEV)
+#define nvkm_pmu_nafll_ready(p) false
+#define nvkm_pmu_nafll_set_khz(p,k) (-ENODEV)
+
+static int nvkm_volt_set_uv(struct nvkm_volt *v, u32 uv, int direction)
+{
+	v->writes++;
+	if (v->uv <= 0)
+		return -EIO;
+	assert(direction == -1);
+	v->uv = uv;
+	return 0;
+}
+"""
+
+GUARD_PLANNER = r"""
+static int gp100_clk_plan_gpc_locked(struct gp100_clk *c, u32 req, bool force_stepdown,
+				     struct gp100_clk_plan *plan)
+{
+	struct nvkm_therm *t = c->base.subdev.device->therm;
+
+	/* Recover between the guard's observation and the planner's second read. */
+	t->temp = 54;
+	t->degraded = false;
+	assert(!gp100_clk_therm_fault(t, nvkm_therm_temp_get(t), c->therm_throttle_c));
+	if (force_stepdown)
+		return gp100_clk_plan_safe_stepdown(c, req, 0, false, t->temp, plan);
+	*plan = (struct gp100_clk_plan){ .khz = req, .src = GP100_SRC_GPCPLL, .n = 1 };
+	return 0;
+}
 """
 
 HARNESS_TESTS = r"""
@@ -222,6 +325,64 @@ static struct gp100_clk mk(void)
 	c.therm_throttle_c = 89;
 	c.therm_hyst_c = 3;
 	return c;
+}
+
+static void test_guard_fault_recovery(void)
+{
+	struct nvkm_therm samples[] = {
+		{ .temp = -ENODEV },
+		{ .temp = 55, .zero_rpm = true, .spin_temp = 55 },
+		{ .temp = 48, .degraded = true },
+		{ .temp = 54, .zero_rpm = true, .spin_temp = 55 }, /* ordinary power cap only */
+	};
+	struct nvkm_bios bios = { .ceiling = HWMAX };
+	struct nvkm_volt v = { .uv = 1000000 };
+	struct nvkm_device dev = { .bios = &bios, .volt = &v };
+
+	for (int i = 0; i < 4; i++) {
+		struct gp100_clk c = mk();
+
+		dev.therm = &samples[i];
+		c.base.subdev.device = &dev;
+		c.gpc_writable = c.boot_saved = c.reclocked = c.gpcpll_valid = true;
+		c.gpcpll.vco1.max_freq = HWMAX;
+		if (i == 3)
+			c.pwr_cap_khz = BASE;
+		gp100_clk_enforce_guard(&c.base);
+		assert(c.cur_khz == (i == 3 ? BASE : gp100_clk_lowest_opp_khz(SPPLL0)));
+	}
+}
+
+static void test_fan_fault_voltage_loss(void)
+{
+	const int readings[] = { -EIO, 0, 1000000 };
+
+	for (unsigned int i = 0; i < sizeof(readings) / sizeof(readings[0]); i++) {
+		struct gp100_clk c = mk();
+		struct nvkm_therm t = { .temp = 55, .degraded = true };
+		struct nvkm_volt v = { .uv = readings[i] };
+		struct nvkm_device dev = { .therm = &t, .volt = &v };
+		struct gp100_clk_plan up = {
+			.src = GP100_SRC_SPPLL0, .khz = SPPLL0, .need_volt = true,
+			.req_uv = 750000,
+		};
+
+		c.base.subdev.device = &dev;
+		c.gpc_writable = c.boot_saved = c.reclocked = true;
+		c.cur_src = GP100_SRC_GPCPLL;
+		c.boot_uv = 750000;
+		c.boot_gpc_khz = 1215000;
+		gp100_clk_enforce_guard(&c.base);
+		assert(c.cur_src == GP100_SRC_SPPLL0);
+		assert(c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
+		if (readings[i] > 0) {
+			assert(v.writes == 1 && v.uv == (int)c.boot_uv);
+			continue;
+		}
+		assert(!v.writes);
+		assert(gp100_clk_apply_plan_locked(&c, &up, GP100_APPLY_AUTO) == -EIO);
+		assert(!v.writes && c.cur_khz == gp100_clk_lowest_opp_khz(SPPLL0));
+	}
 }
 
 static void test_therm_setup(void)
@@ -660,6 +821,8 @@ int main(void)
 	assert(gp100_clk_therm_fault(&t, 83, 83));
 	t.degraded = true;
 	assert(gp100_clk_therm_fault(&t, 50, 83));
+	test_guard_fault_recovery();
+	test_fan_fault_voltage_loss();
 	test_initial_power();
 	test_power_dropout();
 	test_zero_power();
@@ -695,11 +858,18 @@ def main():
                                                "no-failure-retry",
                                                "drop-volt-key",
                                                "ignore-fan-failure",
+                                               "forget-thermal-fault",
+                                               "write-on-volt-error",
+                                               "skip-stepdown-on-volt-error",
+                                               "raise-on-volt-error",
                                                "drop-floor"))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
     clk_c = ROOT / "drivers/gpu/drm/nouveau/nvkm/subdev/clk/gp100.c"
+    source = clk_c.read_text()
+    plans = (source[source.index("enum gp100_clk_apply_mode {"):source.index("enum gp100_clk_src_mode {")] +
+             source[source.index("struct gp100_clk_plan {"):source.index("struct gp100_slave_clk {")])
     funcs = "\n".join([
         extract_func(clk_c, "gp100_clk_lowest_opp_khz(u32 sppll0_khz)\n"),
         extract_func(clk_c, "gp100_clk_therm_hyst_c("),
@@ -712,6 +882,12 @@ def main():
         extract_func(clk_c, "gp100_clk_init_power_cap("),
         extract_func(clk_c, "gp100_clk_update_therm_cap_locked("),
         extract_func(clk_c, "gp100_clk_pin_replan_due("),
+        plans, GUARD_MOCKS,
+        extract_func(clk_c, "gp100_clk_select_sppll0_khz("),
+        extract_func(clk_c, "gp100_clk_plan_safe_stepdown("),
+        extract_func(clk_c, "gp100_clk_apply_plan_locked("),
+        GUARD_PLANNER,
+        extract_func(clk_c, "gp100_clk_enforce_guard("),
     ])
     if args.mutation:
         funcs = mutate(funcs, args.mutation)

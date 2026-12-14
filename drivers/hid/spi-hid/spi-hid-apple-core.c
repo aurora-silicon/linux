@@ -16,7 +16,6 @@
 
 //#define DEBUG 2
 
-#include <kunit/static_stub.h>
 #include <linux/atomic.h>
 #include <linux/crc16.h>
 #include <linux/delay.h>
@@ -1378,27 +1377,33 @@ void spihid_apple_core_shutdown(struct spi_device *spi)
 EXPORT_SYMBOL_GPL(spihid_apple_core_shutdown);
 
 #ifdef CONFIG_PM_SLEEP
-static int spihid_apple_core_suspend(struct device *dev)
+static int spihid_apple_core_suspend_common(struct device *dev,
+					    pm_message_t message,
+					    bool allow_wake)
 {
 	int ret;
 	struct spihid_apple *spihid = spi_get_drvdata(to_spi_device(dev));
 	/*
 	 * A firmware sleep wakes through the SMC, and an armed interrupt would be
-	 * counted as a wakeup event after every wake.
+	 * counted as a wakeup event after every wake. Hibernation transitions
+	 * (freeze/poweroff) must always power the controller off and leave
+	 * irq_wake_enabled clear so the saved image does not skip a full reset
+	 * or call disable_irq_wake() unbalanced on cold-boot restore.
 	 */
-	bool wake = device_may_wakeup(dev) && !pm_suspend_via_firmware();
+	bool wake = allow_wake && device_may_wakeup(dev) &&
+		    !pm_suspend_via_firmware();
 
 	if (!spihid->irq_enabled)
 		return 0;
 
 	if (spihid->tp.hid) {
-		ret = hid_driver_suspend(spihid->tp.hid, PMSG_SUSPEND);
+		ret = hid_driver_suspend(spihid->tp.hid, message);
 		if (ret < 0)
 			return ret;
 	}
 
 	if (spihid->kbd.hid) {
-		ret = hid_driver_suspend(spihid->kbd.hid, PMSG_SUSPEND);
+		ret = hid_driver_suspend(spihid->kbd.hid, message);
 		if (ret < 0) {
 			if (spihid->tp.hid)
 				hid_driver_resume(spihid->tp.hid);
@@ -1418,12 +1423,13 @@ static int spihid_apple_core_suspend(struct device *dev)
 	spihid_disable_irq(spihid);
 
 	/*
-	 * A wakeup device stays powered: the controller asserts its
-	 * interrupt on a key press or a trackpad click, which wakes the
-	 * system. Its state is kept, so resume does not reboot it.
+	 * A wakeup device stays powered during suspend: the controller
+	 * asserts its interrupt on a key press or a trackpad click, which
+	 * wakes the system. Its state is kept, so resume does not reboot it.
 	 */
 	spihid->irq_wake_enabled = false;
-	if (wake) {
+	if (wake && spihid->ops->enable_irq_wake &&
+	    spihid->ops->disable_irq_wake) {
 		ret = spihid->ops->enable_irq_wake(spihid->ops);
 		if (!ret) {
 			spihid->irq_wake_enabled = true;
@@ -1436,6 +1442,21 @@ static int spihid_apple_core_suspend(struct device *dev)
 	spihid->ops->power_off(spihid->ops);
 
 	return 0;
+}
+
+static int spihid_apple_core_suspend(struct device *dev)
+{
+	return spihid_apple_core_suspend_common(dev, PMSG_SUSPEND, true);
+}
+
+static int spihid_apple_core_freeze(struct device *dev)
+{
+	return spihid_apple_core_suspend_common(dev, PMSG_FREEZE, false);
+}
+
+static int spihid_apple_core_poweroff(struct device *dev)
+{
+	return spihid_apple_core_suspend_common(dev, PMSG_HIBERNATE, false);
 }
 
 static int spihid_wake_controller(struct spihid_apple *spihid)
@@ -1468,14 +1489,7 @@ static int spihid_wake_controller(struct spihid_apple *spihid)
 	return err < 0 ? err : 0;
 }
 
-static bool spihid_apple_core_is_cold_restore(void)
-{
-	KUNIT_STATIC_STUB_REDIRECT(spihid_apple_core_is_cold_restore);
-	return pm_hibernate_restored_cold() > 0;
-}
-
-static int spihid_apple_core_resume_common(struct device *dev,
-					   bool cold_restore)
+static int spihid_apple_core_resume(struct device *dev)
 {
 	int ret_tp = 0, ret_kbd = 0;
 	int err = 0;
@@ -1486,17 +1500,8 @@ static int spihid_apple_core_resume_common(struct device *dev,
 		if (err)
 			dev_warn(dev, "Failed to disable irq wake: %d\n", err);
 		spihid->irq_wake_enabled = false;
-		if (!cold_restore) {
-			/* Still powered and booted: just take interrupts again. */
-			err = spihid_start_controller(spihid, false);
-		} else {
-			/*
-			 * Cold hibernation restore powered off the system;
-			 * reset and boot the controller instead of assuming
-			 * its state survived.
-			 */
-			err = spihid_wake_controller(spihid);
-		}
+		/* Still powered and booted: just take interrupts again. */
+		err = spihid_start_controller(spihid, false);
 	} else {
 		err = spihid_wake_controller(spihid);
 	}
@@ -1517,27 +1522,16 @@ static int spihid_apple_core_resume_common(struct device *dev,
 
 	return ret_kbd;
 }
-
-static int spihid_apple_core_resume(struct device *dev)
-{
-	return spihid_apple_core_resume_common(dev, false);
-}
-
-static int spihid_apple_core_restore(struct device *dev)
-{
-	return spihid_apple_core_resume_common(dev,
-					       spihid_apple_core_is_cold_restore());
-}
 #endif
 
 const struct dev_pm_ops spihid_apple_core_pm = {
 #ifdef CONFIG_PM_SLEEP
 	.suspend = spihid_apple_core_suspend,
 	.resume = spihid_apple_core_resume,
-	.freeze = spihid_apple_core_suspend,
+	.freeze = spihid_apple_core_freeze,
 	.thaw = spihid_apple_core_resume,
-	.poweroff = spihid_apple_core_suspend,
-	.restore = spihid_apple_core_restore,
+	.poweroff = spihid_apple_core_poweroff,
+	.restore = spihid_apple_core_resume,
 #endif
 };
 EXPORT_SYMBOL_GPL(spihid_apple_core_pm);

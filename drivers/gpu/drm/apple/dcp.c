@@ -9505,6 +9505,17 @@ static void dcp_read_notch(struct apple_dcp *dcp)
 			dev_warn(dcp->dev, "invalid panel corner radius\n");
 		}
 	}
+	geo.corner_exponent = DCP_PANEL_CORNER_EXPONENT_CIRCULAR;
+	if (of_property_present(np, "apple,panel-corner-exponent")) {
+		u32 exp;
+
+		if (of_property_count_u32_elems(np, "apple,panel-corner-exponent") == 1 &&
+		    !of_property_read_u32(np, "apple,panel-corner-exponent", &exp) &&
+		    dcp_panel_corner_exponent_valid(exp))
+			geo.corner_exponent = exp;
+		else
+			dev_warn(dcp->dev, "invalid panel corner exponent\n");
+	}
 	if (of_property_present(np, "apple,panel-cutout-join-radius")) {
 		u32 cells[2];
 
