@@ -60,6 +60,7 @@
 
 &aop_audio {
 	apple,chassis-name = "J616";
+	apple,lpai-indicator = <&dcp>;
 };
 
 &sound {
@@ -222,3 +223,5 @@
 	apple,sleep-host-stop;
 	apple,display-power = <&dcp_power>;
 };
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

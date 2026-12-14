@@ -1503,6 +1503,91 @@ impl<I: Iterator<Item = (PhysicalAddr, usize)>> SegmentCursor<I> {
     }
 }
 
+/// Number of nonzero-offset seeks on a multi-segment scatterlist before lazily
+/// building a cumulative-end binary-search index. The first eligible seek
+/// stays on the linear cursor and performs no index allocation; repeated
+/// offset seeks then cost O(log S) instead of O(S).
+pub(crate) const SEGMENT_SEEK_INDEX_THRESHOLD: u8 = 1;
+
+/// Lazy cumulative-end index over a cached `(phys, len)` scatterlist slice.
+///
+/// Records exclusive logical byte ends for the longest valid, page-aligned,
+/// non-overflowing prefix of the scatterlist. Any offset past that prefix
+/// resumes linear scanning at the first unindexed segment so alignment,
+/// zero-length, and overflow validation stay identical to [`SegmentCursor`].
+pub(crate) enum SegmentSeekIndex {
+    Unbuilt(u8),
+    Ready(KVVec<usize>),
+    Failed,
+}
+
+impl SegmentSeekIndex {
+    pub(crate) const fn new() -> Self {
+        Self::Unbuilt(0)
+    }
+
+    /// Returns `(start_index, local_offset)` for seeking to `offset` in `segments`.
+    ///
+    /// Preserves the zero-offset and single-segment fast paths and avoids
+    /// allocating on the first nonzero seek. On allocation failure, falls back
+    /// permanently to the linear cursor (`(0, offset)`).
+    pub(crate) fn locate<P, L>(
+        &mut self,
+        segments: &[(P, L)],
+        offset: usize,
+        mut as_phys_len: impl FnMut(&(P, L)) -> Option<(PhysicalAddr, usize)>,
+    ) -> (usize, usize) {
+        if offset == 0 || (offset & UAT_PGMSK) != 0 || segments.len() <= 1 {
+            return (0, offset);
+        }
+        match self {
+            Self::Failed => return (0, offset),
+            Self::Unbuilt(seeks) => {
+                if *seeks < SEGMENT_SEEK_INDEX_THRESHOLD {
+                    *seeks += 1;
+                    return (0, offset);
+                }
+                match Self::build(segments, &mut as_phys_len) {
+                    Ok(ends) => *self = Self::Ready(ends),
+                    Err(_) => {
+                        *self = Self::Failed;
+                        return (0, offset);
+                    }
+                }
+            }
+            Self::Ready(_) => {}
+        }
+        let Self::Ready(ends) = self else {
+            return (0, offset);
+        };
+        let idx = ends.partition_point(|&end| end <= offset);
+        let prev_end = if idx == 0 { 0 } else { ends[idx - 1] };
+        (idx, offset - prev_end)
+    }
+
+    fn build<P, L>(
+        segments: &[(P, L)],
+        as_phys_len: &mut impl FnMut(&(P, L)) -> Option<(PhysicalAddr, usize)>,
+    ) -> Result<KVVec<usize>> {
+        let mut ends = KVVec::with_capacity(segments.len(), GFP_KERNEL_ACCOUNT)?;
+        let mut total = 0usize;
+        for seg in segments {
+            let Some((dma_addr, dma_len)) = as_phys_len(seg) else {
+                break;
+            };
+            if (dma_addr & (UAT_PGMSK as PhysicalAddr)) != 0 || (dma_len & UAT_PGMSK) != 0 {
+                break;
+            }
+            let Some(next) = total.checked_add(dma_len) else {
+                break;
+            };
+            total = next;
+            let _ = ends.push_within_capacity(total);
+        }
+        Ok(ends)
+    }
+}
+
 #[kernel::macros::kunit_tests(asahi_pgtable_segments)]
 mod tests {
     use super::*;
@@ -1542,6 +1627,37 @@ mod tests {
         assert!(SegmentCursor::new([(0x10_0004, PG)].into_iter(), 0, false).is_err());
         assert!(SegmentCursor::new([(0x10_0000, PG + 4)].into_iter(), 0, false).is_err());
         assert!(SegmentCursor::new([(0x10_0000, PG)].into_iter(), PG, false).is_err());
+    }
+
+    #[test]
+    fn seek_index_matches_linear_cursor_including_invalid_prefix() {
+        let segs = [
+            (0x10_0000 as PhysicalAddr, 2 * PG),
+            (0x20_0000, 0),
+            (0x30_0000, PG),
+            (0x40_0004, PG),
+            (0x50_0000, PG),
+        ];
+        let mut index = SegmentSeekIndex::new();
+
+        // The first eligible seek performs no index allocation.
+        assert_eq!(index.locate(&segs, PG, |&s| Some(s)), (0, PG));
+        assert!(matches!(index, SegmentSeekIndex::Unbuilt(1)));
+
+        // Second nonzero seek builds the index up to the invalid segment (len == 3).
+        let (idx, local) = index.locate(&segs, 2 * PG, |&s| Some(s));
+        assert!(matches!(index, SegmentSeekIndex::Ready(ref ends) if ends.len() == 3));
+        assert_eq!((idx, local), (2, 0));
+
+        // Compare linear vs indexed across valid, boundary, past-invalid, and unaligned offsets.
+        for off in [0, PG, 2 * PG, 3 * PG, 4 * PG, 5 * PG, 0x100] {
+            let (start, local) = index.locate(&segs, off, |&s| Some(s));
+            let linear =
+                SegmentCursor::new(segs.into_iter(), off, false).and_then(|mut c| c.next_page(0));
+            let indexed = SegmentCursor::new(segs[start..].iter().copied(), local, false)
+                .and_then(|mut c| c.next_page(0));
+            assert_eq!(indexed, linear);
+        }
     }
 }
 

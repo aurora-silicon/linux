@@ -119,6 +119,16 @@ nvkm_volt_max_uv(struct nvkm_volt *volt, int temp_c)
 	return volt->max_uv;
 }
 
+u32
+nvkm_volt_round_uv(struct nvkm_volt *volt, u32 uv)
+{
+	if (!volt)
+		return uv;
+	if (volt->func && volt->func->round_uv)
+		return volt->func->round_uv(volt, uv);
+	return uv;
+}
+
 int
 nvkm_volt_map_min(struct nvkm_volt *volt, u8 id)
 {

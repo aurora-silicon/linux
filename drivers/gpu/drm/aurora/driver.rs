@@ -101,12 +101,10 @@ pub(crate) struct AuroraPlatformDriver;
 
 pub(crate) struct AuroraPlatformData<'bound> {
     _drm_dev: ARef<AuroraDrmDevice>,
-    _reg: drm::Registration<'bound, AuroraDrmDriver>,
+    reg: Option<drm::Registration<'bound, AuroraDrmDriver>>,
     fw: Arc<Firmware>,
     _uat: Arc<Uat>,
-    _sgx: IoRegion,
-    _asc: IoRegion,
-    _clpc: ClpcGuard,
+    _clpc: Arc<ClpcGuard>,
     _pm: PmGuard,
 }
 
@@ -117,7 +115,9 @@ unsafe impl Sync for AuroraPlatformData<'_> {}
 
 impl Drop for AuroraPlatformData<'_> {
     fn drop(&mut self) {
-        self.fw.set_clpc_ctx(core::ptr::null_mut());
+        /* Unregister the DRM device first so no new ioctls can enter before firmware shutdown. */
+        drop(self.reg.take());
+        self.fw.set_clpc_ctx(None);
         self.fw.shutdown();
     }
 }
@@ -171,7 +171,7 @@ impl platform::Driver for AuroraPlatformDriver {
                 unsafe { kernel::container_of!(raw_dev, bindings::platform_device, dev) };
 
             /* Acquire optional CLPC GPU demand handle before powering GPU (honors -EPROBE_DEFER) */
-            let clpc = ClpcGuard::get(raw_dev)?;
+            let clpc = Arc::new(ClpcGuard::get(raw_dev)?, GFP_KERNEL)?;
 
             /* Stage 1: Power domains & runtime PM */
             let family = if chip_id == 0x6050 {
@@ -348,8 +348,8 @@ impl platform::Driver for AuroraPlatformDriver {
                 &opp,
                 uat.clone(),
                 ledger.clone(),
-                &asc,
-                &sgx,
+                asc,
+                sgx,
             )?;
             /* Stopped GPU firmware does not start again on this boot (Classic re-probes time
              * out on the GFX power domain, G17P fails RTKit endpoint discovery), and it calls
@@ -358,10 +358,10 @@ impl platform::Driver for AuroraPlatformDriver {
                 fw.shutdown();
                 return Err(e);
             }
-            fw.set_clpc_ctx(clpc.raw());
+            fw.set_clpc_ctx(Some(clpc.clone()));
             pm.post_fw_ready();
             if !fw.is_healthy() {
-                fw.set_clpc_ctx(core::ptr::null_mut());
+                fw.set_clpc_ctx(None);
                 fw.shutdown();
                 return Err(EIO);
             }
@@ -392,7 +392,7 @@ impl platform::Driver for AuroraPlatformDriver {
             })() {
                 Ok(pair) => pair,
                 Err(e) => {
-                    fw.set_clpc_ctx(core::ptr::null_mut());
+                    fw.set_clpc_ctx(None);
                     fw.shutdown();
                     return Err(e);
                 }
@@ -430,11 +430,9 @@ impl platform::Driver for AuroraPlatformDriver {
 
             Ok(AuroraPlatformData {
                 _drm_dev: drm_aref,
-                _reg: reg,
+                reg: Some(reg),
                 fw,
                 _uat: uat,
-                _sgx: sgx,
-                _asc: asc,
                 _clpc: clpc,
                 _pm: pm,
             })

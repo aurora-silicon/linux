@@ -181,6 +181,21 @@ pub(crate) struct ClassicRenderAcquire {
     pub(crate) aux_gva: u64,
 }
 
+/// RAII guard for a Classic G16G TTB1 firmware alias of a pass slot's TPC pages.
+/// Declared before `tpc: PinnedPages` so TTB1 is unmapped and TLB-invalidated before the
+/// physical pages are returned to the kernel allocator.
+struct ClassicTpcFwMapping {
+    fw: Arc<Firmware>,
+    gpu_va: u64,
+    size: usize,
+}
+
+impl Drop for ClassicTpcFwMapping {
+    fn drop(&mut self) {
+        self.fw.unmap_fw_pages(self.gpu_va, self.size);
+    }
+}
+
 /// One pass slot's objects, in pinned pages (`PinnedPages`) except the scenes.
 struct ClassicRenderPassSlot {
     pre0: PinnedPages,
@@ -189,6 +204,8 @@ struct ClassicRenderPassSlot {
     heap_meta: PinnedPages,
     aux: PinnedPages,
     scene_list: PinnedPages,
+    /* Dropped BEFORE `tpc` so TTB1 never retains dangling PTEs to freed TPC pages. */
+    _tpc_fw_map: Option<ClassicTpcFwMapping>,
     tpc: PinnedPages,
     tilemap: PinnedPages,
     scene_user_fw: FwObj,
@@ -1114,6 +1131,10 @@ pub(crate) struct Vm {
     pub(crate) status_bo: ARef<AuroraBo>,
     pub(crate) status_mmap_offset: u64,
     status_vmap: kernel::drm::gem::shmem::VMapOwned<gem::AuroraGemData, PAGE_SIZE>,
+    /// Ledger reservation covering the pinned status, scratch, and L0 page-table pages.
+    _reservation: gem::MemReservation,
+    /// Per-process / device-wide VM object quota claim.
+    _vm_claim: QuotaClaim,
     owner_file: *mut bindings::drm_file,
     active_queues: AtomicU32,
     /// A firmware quarantine may hold this VM (set once, never cleared).
@@ -1201,6 +1222,9 @@ impl Vm {
         spec: &'static ChipSpec,
         uat: Arc<Uat>,
         quota: Arc<FileQuota>,
+        vm_claim: QuotaClaim,
+        ledger: &Arc<gem::Ledger>,
+        file_mem: &Arc<gem::FileMem>,
         id: u32,
         req_kstart: u64,
         req_kend: u64,
@@ -1228,6 +1252,11 @@ impl Vm {
             }
             (req_kstart, req_kend)
         };
+
+        /* Charge the pinned status BO, scratch page, and L0 page table against the client/device
+         * ledger before allocating them. */
+        let reservation =
+            gem::MemReservation::user_pinned(ledger, (3 * PAGE_SIZE) as u64, file_mem)?;
 
         let status_bo = gem::create_internal_bo(ddev, PAGE_SIZE, true)?;
         let status_mmap_offset = status_bo.create_mmap_offset()?;
@@ -1274,6 +1303,8 @@ impl Vm {
                 status_bo,
                 status_mmap_offset,
                 status_vmap,
+                _reservation: reservation,
+                _vm_claim: vm_claim,
                 owner_file,
                 active_queues: AtomicU32::new(0),
                 quarantined: AtomicBool::new(false),
@@ -3454,10 +3485,18 @@ impl Vm {
             let tilemap = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[7])?;
 
             /* G15S reads `tpc_gva` from TTB0; only G16G needs a TTB1 firmware TPC alias. */
-            let tpc_fw = if is_g15_abi {
-                0
+            let (tpc_fw, tpc_fw_map) = if is_g15_abi {
+                (0, None)
             } else {
-                fw.map_fw_pages(tpc.range(0, CLASSIC_TPC_BYTES)?, true)?
+                let va = fw.map_fw_pages(tpc.range(0, CLASSIC_TPC_BYTES)?, true)?;
+                (
+                    va,
+                    Some(ClassicTpcFwMapping {
+                        fw: fw.clone(),
+                        gpu_va: va,
+                        size: CLASSIC_TPC_BYTES,
+                    }),
+                )
             };
             /* Write-combined, as stock g16 maps a pass slot's scenes (g16/slots.rs:557-659). */
             let scene_user_fw = fw.alloc_fw_obj_wc_nosync(0x10000, true)?;
@@ -3473,6 +3512,7 @@ impl Vm {
                     heap_meta,
                     aux,
                     scene_list,
+                    _tpc_fw_map: tpc_fw_map,
                     tpc,
                     tilemap,
                     scene_user_fw,

@@ -97,14 +97,18 @@ pub(crate) fn fw_wait_merge(have: &mut [Option<FwSource>], src: FwSource) -> Opt
 /// watchdog does (`Firmware::check_sksm_head`), with the scheduler page of its context, which
 /// the ContextKill of an M5 command that timed out names (stock kills only M5 compute queues
 /// while their owner keeps them open, g17/queue/compute/exit.rs:162-197).
-fn sksm_compute_watch(qid: u32, is_m5: bool, sched_va: u64) -> crate::fw::ProgressWatch {
+fn sksm_compute_watch(
+    qid: u32,
+    is_m5: bool,
+    ctx: &Arc<SksmContext>,
+) -> crate::fw::ProgressWatch {
     crate::fw::ProgressWatch {
         timeout_ms: 0,
         tiling_stamp_cpu: 0,
         unit: qid,
         sksm: Some(crate::fw::SksmWatch {
             render: false,
-            kill_sched_va: if is_m5 { sched_va } else { 0 },
+            kill_ctx: is_m5.then(|| ctx.clone()),
         }),
     }
 }
@@ -118,7 +122,7 @@ fn sksm_render_watch(fs_qid: u32) -> crate::fw::ProgressWatch {
         unit: fs_qid,
         sksm: Some(crate::fw::SksmWatch {
             render: true,
-            kill_sched_va: 0,
+            kill_ctx: None,
         }),
     }
 }
@@ -2748,6 +2752,7 @@ impl CtxReturnMark {
 ///  +0x4000 + wn_idx*0x100: dynamically leased WorkNode (0xc8 B, indices 0..63)
 ///  +0x8100: WorkHead
 ///  +0x8200 + wn_idx*0x40: per-node submitted u32 counter (own 64 B cell)
+#[pin_data(PinnedDrop)]
 pub(crate) struct SksmContext {
     fw: Arc<Firmware>,
     page: FwObj,
@@ -2760,6 +2765,10 @@ pub(crate) struct SksmContext {
     /// held while the context lives, as stock's context and retained records hold its lease
     /// (`QosLease`, g17/context.rs:104-155).
     qos_id: u8,
+    /// Serializes watchdog and teardown ContextKill against `kill_cookie` so teardown never
+    /// observes an uncommitted watchdog cookie and a context is killed at most once.
+    #[pin]
+    kill_lock: Mutex<()>,
     /// The cookie of the context's `ContextKill`, 0 before: a context is killed at most once.
     kill_cookie: core::sync::atomic::AtomicU64,
     /// A graph published work naming the context: firmware has scheduling state of it, which
@@ -2792,8 +2801,8 @@ impl SksmContext {
         /* Firmware reaches the page through a graph checked out without a build, which does not
          * sync the tables: sync them here, once. */
         fw.sync_and_tlbi_fw();
-        Ok(Arc::new(
-            Self {
+        Arc::pin_init(
+            pin_init!(Self {
                 fw: fw.clone(),
                 page,
                 mark: CtxReturnMark::new(),
@@ -2804,12 +2813,13 @@ impl SksmContext {
                     core::sync::atomic::AtomicU64::new(0),
                     core::sync::atomic::AtomicU64::new(0),
                 ],
+                kill_lock <- new_mutex!(()),
                 kill_cookie: core::sync::atomic::AtomicU64::new(0),
                 published: core::sync::atomic::AtomicBool::new(false),
                 wn_words: WnWords::new(),
-            },
+            }),
             GFP_KERNEL,
-        )?)
+        )
     }
 
     /// The scheduler page queue records, configurations and kicks name.
@@ -2863,41 +2873,35 @@ impl SksmContext {
     /// not have taken yet still counts, so the page is kept.
     fn kill(self: &Arc<Self>, cookie: u64, post: bool, failed: bool) -> u64 {
         self.poison();
+        let _guard = self.kill_lock.lock();
         let held = self.kill_cookie.load(Ordering::Acquire);
         if held != 0 || !post {
             return held;
         }
-        if let Err(held) =
-            self.kill_cookie
-                .compare_exchange(0, cookie, Ordering::AcqRel, Ordering::Acquire)
-        {
-            return held;
-        }
+        self.kill_cookie.store(cookie, Ordering::Release);
         self.fw.kill_or_hold(self, cookie, failed);
         cookie
     }
 
-    /// The kill of a graph of this context its slot's watchdog posted (`watchdog`, 0 for none),
-    /// else the context's, posting one with `cookie` if `post` (`kill`).
-    fn graph_kill(self: &Arc<Self>, watchdog: u64, cookie: u64, post: bool, failed: bool) -> u64 {
-        if watchdog != 0 {
-            self.note_kill(watchdog);
-            return watchdog;
+    /// Post a watchdog `ContextKill` for this context if it has not already been killed.
+    /// Publishes `kill_cookie` only after `sksm_context_kill()` is accepted so concurrent
+    /// `Queue::drop` never adopts an unposted cookie. Returns `None` if already killed.
+    pub(crate) fn watchdog_kill(&self, cookie: u64) -> Option<bool> {
+        let _guard = self.kill_lock.lock();
+        if self.kill_cookie.load(Ordering::Acquire) != 0 {
+            return None;
         }
-        self.kill(cookie, post, failed)
+        let killed = self.fw.sksm_context_kill(self.scheduler_va(), cookie);
+        if killed {
+            self.poison();
+            self.kill_cookie.store(cookie, Ordering::Release);
+        }
+        Some(killed)
     }
 
     fn note_published(&self) {
         self.mark.expose();
         self.published.store(true, Ordering::Relaxed);
-    }
-
-    /// The watchdog killed the context with `cookie` (`ProgressWatch::kill_sched_va`).
-    fn note_kill(&self, cookie: u64) {
-        self.poison();
-        let _ = self
-            .kill_cookie
-            .compare_exchange(0, cookie, Ordering::AcqRel, Ordering::Acquire);
     }
 
     pub(crate) fn poison(&self) {
@@ -2913,23 +2917,29 @@ impl SksmContext {
     }
 }
 
-impl Drop for SksmContext {
+#[pinned_drop]
+impl PinnedDrop for SksmContext {
     /// A killed context's page stays allocated, under the QIDs that named it, until each is bound
     /// elsewhere (`KilledSchedPages`).
-    fn drop(&mut self) {
+    fn drop(self: Pin<&mut Self>) {
         let seen = self.qid_mask() != 0;
         let killed = self.killed();
-        if killed || self.poisoned() {
-            self.page.set_ctx_return(0, true);
+        let poisoned = self.poisoned();
+        let qid_mask = self.qid_mask();
+        let qos_id = self.qos_id;
+        // SAFETY: `page` (`FwObj`) is `Unpin` and `self` is being dropped.
+        let this = unsafe { self.get_unchecked_mut() };
+        if killed || poisoned {
+            this.page.set_ctx_return(0, true);
             if killed {
-                let page = core::mem::replace(&mut self.page, FwObj::empty());
-                self.fw.park_killed_sched_page(self.qid_mask(), page);
+                let page = core::mem::replace(&mut this.page, FwObj::empty());
+                this.fw.park_killed_sched_page(qid_mask, page);
             }
         } else {
-            let fence = self.mark.fence(|| self.fw.control_fence());
-            self.page.set_ctx_return(fence, false);
+            let fence = this.mark.fence(|| this.fw.control_fence());
+            this.page.set_ctx_return(fence, false);
         }
-        self.fw.sksm_qos_release_id(self.qos_id, seen);
+        this.fw.sksm_qos_release_id(qos_id, seen);
     }
 }
 
@@ -3750,7 +3760,7 @@ impl SksmComputeGraph {
                 (sc.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
                 vm.asid(),
                 u32::MAX,
-                Some(sksm_compute_watch(qid, sc.is_m5, ctx.scheduler_va())),
+                Some(sksm_compute_watch(qid, sc.is_m5, ctx)),
             );
             return Ok(sc);
         }
@@ -4026,7 +4036,7 @@ impl SksmComputeGraph {
             (g.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
             vm.asid(),
             u32::MAX,
-            Some(sksm_compute_watch(qid, g.is_m5, g.ctx.scheduler_va())),
+            Some(sksm_compute_watch(qid, g.is_m5, &g.ctx)),
         );
         g.fw.register_sksm_queue(
             qid,
@@ -7096,6 +7106,10 @@ impl<T> Fifo<T> {
         self.slots.get_mut(self.head).and_then(Option::as_mut)
     }
 
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        self.slots[self.head..].iter().flatten()
+    }
+
     /// Room for one more at either end. Never between a `pop_front` and its `put_back`: it reuses
     /// the slots the taken ones left.
     pub(crate) fn reserve(&mut self) -> Result {
@@ -7447,6 +7461,10 @@ struct OutFenceLease<'a> {
 }
 
 impl<'a> OutFenceLease<'a> {
+    fn empty(queue: &'a Queue) -> Self {
+        Self { queue, fence: None }
+    }
+
     fn take(queue: &'a Queue) -> Self {
         let p = queue
             .out_fence
@@ -7568,6 +7586,15 @@ impl Queue {
         let total_ring_bo_size = ring_bytes as usize;
         let mut pkt_buf = KVec::with_capacity(ring::MAX_PKT_BYTES as usize, GFP_KERNEL)?;
         pkt_buf.resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL)?;
+        /* Pre-size scratch and G17P replay retention buffers at queue creation so
+         * `publish_backlog()` never enters `GFP_KERNEL` direct reclaim. */
+        let cmds_scratch = KVec::with_capacity(KICK_BATCH, GFP_KERNEL)?;
+        let mut retained = [KVVec::new(), KVVec::new()];
+        if !spec.is_classic() && !spec.is_m5_family() {
+            for (store, &n) in retained.iter_mut().zip(RETAINED.iter()) {
+                store.resize(n, None, GFP_KERNEL)?;
+            }
+        }
         let ring_bo = gem::create_internal_bo(ddev, total_ring_bo_size, false)?;
         let ring_mmap_offset = ring_bo.create_mmap_offset()?;
         let ring_vmap = ring_bo.owned_vmap::<0>()?;
@@ -7732,9 +7759,9 @@ impl Queue {
                     replay_seen: [0; 2],
                     destroyed: false,
                     closed: Closed::Open,
-                    cmds_scratch: KVec::new(),
+                    cmds_scratch,
                     pkt_buf,
-                    retained: [KVVec::new(), KVVec::new()],
+                    retained,
                     mesh_ticket: [None, None],
                     backlog: [Fifo::new(), Fifo::new()],
                     lane_seq: [1; LANES],
@@ -8831,8 +8858,8 @@ impl Queue {
         }
 
         // SAFETY: the ring BO's vmap covers `self.ring_bytes` bytes of the pinned shmem BO.
-        let ring_slice =
-            unsafe { core::slice::from_raw_parts(g.ring_vmap_ptr, self.ring_bytes as usize) };
+        let ring_view =
+            unsafe { ring::RingView::from_raw(g.ring_vmap_ptr, self.ring_bytes as usize) };
 
         let ring_mask = self.ring_bytes - 1;
         let render_limits = ring::RenderLimits::of(self.spec);
@@ -8874,7 +8901,7 @@ impl Queue {
                     &mut g,
                     (cons, prod_bytes),
                     (why, &mut index),
-                    ring_slice,
+                    ring_view,
                     ring_mask,
                     &render_limits,
                     compute_resources.as_ref(),
@@ -8883,10 +8910,13 @@ impl Queue {
                 .and_then(|()| self.keep_parts(&mut g, plan, waits, inputs, fw_waits, out));
             g.pkt_buf = pkt_buf;
             drop(g);
-            return self.kept_outputs(kept, resumed, outputs, out);
+            return self.finish_kept_kick(ddev, kept, resumed, outputs, out);
         }
         let mut cmds = core::mem::take(&mut g.cmds_scratch);
         let mut pkt_buf = core::mem::take(&mut g.pkt_buf);
+        /* Defer `unclaim_render_sibling()` until after `g` drops so `render_sibling_owners` is
+         * never blocking-locked while holding `self.inner`. */
+        let mut unclaim_sibling = false;
         /* One per render pair: each pair's graph keeps its own WorkNodes. */
         let mut render_wn: [SharedWn<'_>; RENDER_PAIRS_MAX] =
             core::array::from_fn(|_| SharedWn::new(self.spec.is_m5_family()));
@@ -8916,14 +8946,14 @@ impl Queue {
             /* A kept kick's commands, decoded at its KICK; the ring then has nothing for it. */
             if let Some(h) = head.as_ref() {
                 for cmd in h.cmds.iter().skip(h.next).take(KICK_BATCH) {
-                    cmds.push(cmd.clone(), GFP_KERNEL)?;
+                    cmds.push_within_capacity(cmd.clone()).map_err(|_| ENOMEM)?;
                 }
                 drained = h.next + cmds.len() == h.cmds.len();
             }
             /* Numbered from the renders taken so far: those of the batch that commit take them. */
             let mut renders = g.ring_renders;
             while let Some((mut cmd, is_nop)) = ring::read_next(
-                ring_slice,
+                ring_view,
                 ring_mask,
                 &mut tmp_cons,
                 prod_bytes,
@@ -9252,9 +9282,12 @@ impl Queue {
                                 .zip(footprint.as_ref())
                                 .and_then(|(after, f)| self.render_overlap(&g, f, None, after))
                                 .map(|(pair, _, _)| pair);
-                            let Some(pair) =
-                                self.pick_render_pair(&mut g, join, ring_prod.is_some())
-                            else {
+                            let Some(pair) = self.pick_render_pair(
+                                &mut g,
+                                join,
+                                ring_prod.is_some(),
+                                &mut unclaim_sibling,
+                            ) else {
                                 /* The second pair is bound on the backlog worker. */
                                 blocked = Some((ci, tmp_cons, None, KeepReason::Build));
                                 continue 'cmds;
@@ -10011,10 +10044,32 @@ impl Queue {
                     }
 
                     /* The command's fence, allocated before the kick gate; declared before the gate's
-                     * guard, so what the push replaces is released after the gate. */
+                     * guard, so what the push replaces is released after the gate. Inside the
+                     * backlog worker (`ring_prod.is_none()`, dma_fence signaling critical section),
+                     * use `GFP_NOWAIT` so publication never blocks in direct reclaim. */
                     let mut stamp_prep: StampPrep = if let Some((f, n, w)) = replay.as_ref() {
                         let slot = if is_compute { &comp_slot } else { &rend_slot };
                         slot.prepare_replay(f, is_compute, n.saturating_add(1), *w)
+                    } else if ring_prod.is_none() {
+                        let prep = if is_compute {
+                            comp_slot.prepare_with_flags(true, GFP_NOWAIT)
+                        } else if self.spec.is_classic() {
+                            classic_render
+                                .as_ref()
+                                .and_then(|(st, _)| st.as_ref())
+                                .ok_or(ENODEV)?
+                                .stamp_slot
+                                .prepare_with_flags(false, GFP_NOWAIT)
+                        } else {
+                            rend_slot.prepare_with_flags(false, GFP_NOWAIT)
+                        };
+                        match prep {
+                            Ok(p) => p,
+                            Err(e) => {
+                                db.flush();
+                                return Err(e);
+                            }
+                        }
                     } else if is_compute {
                         db.prepare_fence(|flags| comp_slot.prepare_with_flags(true, flags))?
                     } else if self.spec.is_classic() {
@@ -12361,7 +12416,7 @@ impl Queue {
          * work keeps out, as stock's G16 engine keeps such a command pending (g16/engine.rs:1-13),
          * or from an SKSM queue's first compute or render command, whose graph the worker builds;
          * or a KICK that published no command, whose outputs still come after its in-fences. */
-        let mut kept: Option<Result<Fence>> = None;
+        let mut kept: Option<Result<(Fence, bool)>> = None;
         let mut requeued: Option<Next> = None;
         /* A KICK that kept commands and then met a wait it would retry keeps the rest too: its
          * kept commands are past the ring's consumer already, and a KICK never waits. */
@@ -12378,7 +12433,7 @@ impl Queue {
                     &mut g,
                     (cons, prod_bytes),
                     (KeepReason::Room, &mut kick_index),
-                    ring_slice,
+                    ring_view,
                     ring_mask,
                     &render_limits,
                     compute_resources.as_ref(),
@@ -12433,19 +12488,30 @@ impl Queue {
         let last_was_compute = g.last_was_compute;
         if deferring {
             if let Some(next) = requeued {
+                unlock_then_ring(g, &mut db);
+                if unclaim_sibling {
+                    self.unclaim_render_sibling();
+                }
                 return Ok(next);
             }
             if let Some(h) = head.take() {
                 /* The backlog's oldest kick: its outputs resolve once it has published, or
-                 * failed; a wait on the queue's own work that ran out has it tried again. */
+                 * failed; a wait on the queue's own work or `GFP_NOWAIT` pressure retries. */
                 if let Err(e) = res {
-                    if [EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT].contains(&e) {
+                    if [EAGAIN, EINTR, ERESTARTSYS, ETIMEDOUT, ENOMEM].contains(&e) {
                         Self::requeue(&mut g, h);
-                        return Ok(Next::Retry);
+                        unlock_then_ring(g, &mut db);
+                        if unclaim_sibling {
+                            self.unclaim_render_sibling();
+                        }
+                        return Ok(if e == ENOMEM { Next::Later } else { Next::Retry });
                     }
                 }
                 g.part_ended(&h);
                 unlock_then_ring(g, &mut db);
+                if unclaim_sibling {
+                    self.unclaim_render_sibling();
+                }
                 if last_fence.is_some() {
                     self.fw.arm_progress_watchdog();
                 }
@@ -12462,8 +12528,17 @@ impl Queue {
             && outputs.len != 0
             && g.wait_burst.note(shim::timer_ns());
         unlock_then_ring(g, &mut db);
+        if unclaim_sibling {
+            self.unclaim_render_sibling();
+        }
         if let Some(kept) = kept {
-            return self.kept_outputs(kept, resumed || last_fence.is_some(), outputs, out);
+            return self.finish_kept_kick(
+                ddev,
+                kept,
+                resumed || last_fence.is_some(),
+                outputs,
+                out,
+            );
         }
 
         if let Err(e) = res {
@@ -12614,7 +12689,7 @@ impl Queue {
         g: &mut QueueInner,
         span: (u32, u32),
         why: (KeepReason, &mut usize),
-        ring_slice: &[u8],
+        ring_view: ring::RingView,
         ring_mask: u32,
         render_limits: &ring::RenderLimits,
         compute_resources: Option<&ring::PlanResources<'_>>,
@@ -12624,7 +12699,7 @@ impl Queue {
         let (reason, index) = why;
         let mut renders = g.ring_renders;
         while let Some((mut cmd, is_nop)) = ring::read_next(
-            ring_slice,
+            ring_view,
             ring_mask,
             &mut cons,
             prod,
@@ -12689,7 +12764,7 @@ impl Queue {
         mut inputs: KVec<Fence>,
         fw_waits: &mut FwWaits,
         out: &mut OutFenceLease<'_>,
-    ) -> Result<Fence> {
+    ) -> Result<(Fence, bool)> {
         fw_waits.drain_into(&mut inputs)?;
         let compute = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
         let all = || plan.parts.iter().flat_map(|p| p.cmds.iter());
@@ -12833,16 +12908,37 @@ impl Queue {
                 return Err(ENOMEM);
             }
         }
-        if was_idle
+        let wake = was_idle
             .iter()
             .zip(per_lane)
-            .any(|(idle, n)| *idle && n > 0)
-        {
-            if let Some(w) = g.worker.as_ref() {
-                w.kick();
+            .any(|(idle, n)| *idle && n > 0);
+        Ok((fence, wake))
+    }
+
+    /// Finish a KICK that deferred work into the backlog: pre-allocate/map the VM pools, graphs,
+    /// and render targets in the KICK caller's context (charged to its memcg) BEFORE waking the
+    /// backlog worker and publishing the unresolved `aurora_out` fence to userspace syncobjs.
+    fn finish_kept_kick(
+        &self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        kept: Result<(Fence, bool)>,
+        published: bool,
+        outputs: &mut KickOutputs,
+        out: &mut OutFenceLease<'_>,
+    ) -> Result<Next> {
+        let kept_fence = match kept {
+            Ok((fence, wake)) => {
+                self.mem.charging(|| self.prebuild(ddev));
+                if wake {
+                    if let Some(w) = self.inner.lock().worker.as_ref() {
+                        w.kick();
+                    }
+                }
+                Ok(fence)
             }
-        }
-        Ok(fence)
+            Err(e) => Err(e),
+        };
+        self.kept_outputs(kept_fence, published, outputs, out)
     }
 
     /// The outputs of a KICK kept in the backlog (`keep_parts`): the fence that resolves once
@@ -12964,15 +13060,13 @@ impl Queue {
         if let Some(next) = self.settle_restart() {
             return next;
         }
-        /* What it allocates for the file's kicks (graphs, pools, targets) is charged to the
-         * file's memory cgroup, as in its KICK: stock builds a client's backing on its worker
-         * under the client's (`memacct::Client::charging`, g17/runtime.rs:2195, 2380,
-         * g17/runtime/render/prepare.rs:251-253). */
-        self.mem.charging(|| loop {
-            /* What the kept kicks need built, outside the queue's lock. */
-            self.prebuild(&reg);
+        /* Backlog publication is the sole dma_fence signaling path for deferred `aurora_out`
+         * fences: VM pools, graphs, and targets were pre-allocated in `KICK` under `self.mem`
+         * before `aurora_out` was published. Never charge client memcg or allocate `GFP_KERNEL`
+         * fences inside this signaling critical section. */
+        loop {
             let mut outputs = KickOutputs::default();
-            let mut out = OutFenceLease::take(self);
+            let mut out = OutFenceLease::empty(self);
             match self.kick_core(
                 &reg,
                 None,
@@ -12987,7 +13081,7 @@ impl Queue {
                 Ok(next) => return next,
                 Err(_) => return Next::Retry,
             }
-        })
+        }
     }
 
     /// G17P: decide on the work a firmware restart kept on the queue's compute channel and on
@@ -13452,6 +13546,7 @@ impl Queue {
         g: &mut QueueInner,
         join: Option<usize>,
         from_kick: bool,
+        unclaim_sibling: &mut bool,
     ) -> Option<usize> {
         let mut pairs = [(0usize, 0u64, false); RENDER_PAIRS_MAX];
         let own = &self.render_stamp_slot;
@@ -13463,7 +13558,7 @@ impl Queue {
                 sib.slot.sustained(),
             );
         } else if !g.render_sibling_claimed && pairs[0].0 == 0 {
-            g.render_sibling_claimed = self.claim_render_sibling();
+            g.render_sibling_claimed = self.try_claim_render_sibling();
         }
         let held = if g.render_sibling_claimed { 2 } else { 1 };
         let mut pair = render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX), join);
@@ -13486,7 +13581,7 @@ impl Queue {
                 SiblingBind::NoSibling => false,
             };
             if !keep_claim {
-                self.unclaim_render_sibling();
+                *unclaim_sibling = true;
                 g.render_sibling_claimed = false;
             }
             pair = 0;
@@ -13496,14 +13591,15 @@ impl Queue {
         Some(pair)
     }
 
-    /// Claim a second render pair for the queue while one stays for the first pair of every open
-    /// queue, as stock claims an owner's sibling only from surplus (`claim_sibling`,
-    /// g17/queue/admission.rs:653-703).
-    fn claim_render_sibling(&self) -> bool {
-        let mut owners = self.fw.render_sibling_owners().lock();
-        if self.fw.render_pair_demand(owners.len()) + 1 > crate::fw::SKSM_RENDER_GRAPH_SLOTS
-            || owners.reserve(1, GFP_KERNEL).is_err()
-        {
+    /// Non-blockingly claim a second render pair for the queue while one stays for the first pair
+    /// of every open queue, as stock claims an owner's sibling only from surplus (`claim_sibling`,
+    /// g17/queue/admission.rs:653-703). Uses `try_lock()` so holding `self.inner` never inverts
+    /// lock order with `reclaim_render_siblings()` or stalls on its release window.
+    fn try_claim_render_sibling(&self) -> bool {
+        let Some(mut owners) = self.fw.render_sibling_owners().try_lock() else {
+            return false;
+        };
+        if self.fw.render_pair_demand(owners.len()) + 1 > crate::fw::SKSM_RENDER_GRAPH_SLOTS {
             return false;
         }
         owners
@@ -13571,7 +13667,7 @@ impl Queue {
                 let rest = || {
                     g.backlog
                         .iter()
-                        .filter_map(Fifo::first)
+                        .flat_map(Fifo::iter)
                         .flat_map(|d| d.cmds.iter().skip(d.next))
                 };
                 /* The SCS-capable pool its computes with scratch run on (`kick_core`'s
@@ -13598,12 +13694,9 @@ impl Queue {
                         .map_or(a, |b| a.fold(b))
                     },
                 );
-                (
-                    rest().any(|c| c.pkt_type == compute),
-                    rest().any(|c| c.pkt_type != compute),
-                    scs,
-                    render_scs,
-                )
+                let computes = rest().any(|c| c.pkt_type == compute);
+                let renders = rest().any(|c| c.pkt_type != compute);
+                (computes, renders, scs, render_scs)
             };
             /* The VM's compute pool, or SCS-capable units, a kept compute needs, made here,
              * outside the queue's lock. */
@@ -13641,7 +13734,7 @@ impl Queue {
                     let rest = || {
                         g.backlog
                             .iter()
-                            .filter_map(Fifo::first)
+                            .flat_map(Fifo::iter)
                             .flat_map(|d| d.cmds.iter().skip(d.next))
                     };
                     let computes = rest().any(|c| c.pkt_type == compute);
@@ -13739,6 +13832,67 @@ impl Queue {
                 Ok(Built::Nothing) | Err(_) => {}
             }
             break;
+        }
+        /* Pre-grow SKSM render target objects, G17P mesh TVB, and M5 mesh storage for kept
+         * renders before publishing the deferred `aurora_out` fence. */
+        let mut guard = self.inner.lock();
+        let g = &mut *guard;
+        if g.closed != Closed::Open || self.vm.is_faulted() {
+            return;
+        }
+        let compute = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        let is_m5 = self.spec.is_m5_family();
+        let mut need_g17p_mesh = false;
+        let mut need_m5_mesh = false;
+        for d in g.backlog.iter().flat_map(Fifo::iter) {
+            for cmd in d.cmds.iter().skip(d.next) {
+                if cmd.pkt_type == compute {
+                    continue;
+                }
+                let layout = SksmTargetLayout::new(&cmd.render, self.num_clusters);
+                if let Some(sr) = g.sksm_render.as_mut() {
+                    if matches!(sr.targets.must_grow(&self.fw, &self.vm, &layout), Ok(true)) {
+                        let _ = sr.ensure_targets(ddev, &self.vm, &layout);
+                    }
+                }
+                if let Some(sib) = g.render_sibling.as_mut() {
+                    if matches!(
+                        sib.graph.targets.must_grow(&self.fw, &self.vm, &layout),
+                        Ok(true)
+                    ) {
+                        let _ = sib.graph.ensure_targets(ddev, &self.vm, &layout);
+                    }
+                }
+                if !is_m5
+                    && cmd.render.render_flags
+                        & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT
+                        != 0
+                {
+                    need_g17p_mesh = true;
+                }
+                if cmd.has_resources && cmd.render_plan.mesh_class == resources::MESH_CLASS_TASK {
+                    need_m5_mesh = true;
+                }
+            }
+        }
+        if need_g17p_mesh {
+            if let Some(sr) = g.sksm_render.as_mut() {
+                if let TvbStep::Grow { idle } = sr.tvb_growth(ddev, G17P_MESH_TVB_BLOCKS) {
+                    let _ = sr.grow_tvb(ddev, &self.vm, G17P_MESH_TVB_BLOCKS, idle);
+                }
+            }
+        }
+        if need_m5_mesh {
+            if let Some(sr) = g.sksm_render.as_mut() {
+                if sr.mesh_storage.is_none() {
+                    let _ = sr.mesh_storage_register(ddev, &self.vm);
+                }
+            }
+            if let Some(sib) = g.render_sibling.as_mut() {
+                if sib.graph.mesh_storage.is_none() {
+                    let _ = sib.graph.mesh_storage_register(ddev, &self.vm);
+                }
+            }
         }
     }
 
@@ -13954,8 +14108,7 @@ impl Queue {
                     /* Release timed out: keep VM/ASID pinned (user BOs go to the scratch page
                      * once userspace has released the VM and no queue uses it). The context is
                      * killed, by the watchdog already or here. */
-                    let kill_cookie = sc.ctx.graph_kill(
-                        slot.watchdog_kill(),
+                    let kill_cookie = sc.ctx.kill(
                         (u64::from(qid) + 1) | (sc.submitted.wrapping_add(1) << 16),
                         true,
                         failed,
@@ -13987,8 +14140,7 @@ impl Queue {
              * still running. Ask a healthy firmware to stop this compute context before
              * quarantining so abandoned queues do not accumulate live scheduler state on
              * RTKit; an unhealthy one keeps the graph until it stops (shutdown). */
-            let kill_cookie = sc.ctx.graph_kill(
-                slot.watchdog_kill(),
+            let kill_cookie = sc.ctx.kill(
                 (u64::from(qid) + 1) | (sc.submitted.wrapping_add(1) << 16),
                 kill,
                 failed,

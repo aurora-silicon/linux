@@ -983,9 +983,6 @@ pub(crate) struct StampSlot {
     retired_at_ns: AtomicU64,
     /// SKSM: the watchdog allowance of the queue this slot belongs to, ms (`set_allowance`).
     allowance_ms: AtomicU32,
-    /// M5: the cookie of the ContextKill the watchdog posted for this slot's timed-out compute
-    /// context, which the queue's teardown takes over instead of posting another; 0 for none.
-    watchdog_kill: AtomicU64,
     /// SKSM compute: the stamp of the newest command the firmware reported failed
     /// (`note_compute_fault`), with bit 32 set; 0 for none.
     compute_fault: AtomicU64,
@@ -1096,7 +1093,6 @@ impl StampSlot {
             newest_retired: AtomicU64::new(0),
             retired_at_ns: AtomicU64::new(0),
             allowance_ms: AtomicU32::new(0),
-            watchdog_kill: AtomicU64::new(0),
             compute_fault: AtomicU64::new(0),
             collateral: AtomicU64::new(0),
             running_restart: AtomicU64::new(0),
@@ -2038,17 +2034,6 @@ impl StampSlot {
 
     pub(crate) fn allowance_ms(&self) -> u32 {
         self.allowance_ms.load(Ordering::Relaxed)
-    }
-
-    /// M5: the watchdog posted ContextKill `cookie` for this slot's timed-out compute context.
-    pub(crate) fn set_watchdog_kill(&self, cookie: u64) {
-        self.watchdog_kill.store(cookie, Ordering::Release);
-    }
-
-    /// The cookie of the ContextKill the watchdog posted for this slot (`set_watchdog_kill`),
-    /// or 0.
-    pub(crate) fn watchdog_kill(&self) -> u64 {
-        self.watchdog_kill.load(Ordering::Acquire)
     }
 
     /// The firmware failed the command of this compute slot whose raw completion stamp is

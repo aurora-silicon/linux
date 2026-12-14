@@ -337,16 +337,47 @@ fn volatile_copy_chunk(dst: &mut [u8], src: *const u8) {
     }
 }
 
+/// Raw pointer view of a shared ring buffer; avoids creating `&[u8]` over
+/// memory userspace may mutate concurrently.
+#[derive(Clone, Copy)]
+pub(crate) struct RingView {
+    ptr: *const u8,
+    len: usize,
+}
+
+impl RingView {
+    /// Create a view over `len` bytes starting at `ptr`.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must remain valid for volatile reads of `len` bytes for the lifetime
+    /// of this `RingView`.
+    #[inline]
+    pub(crate) unsafe fn from_raw(ptr: *const u8, len: usize) -> Self {
+        Self { ptr, len }
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    #[inline]
+    pub(crate) fn from_slice(data: &[u8]) -> Self {
+        Self {
+            ptr: data.as_ptr(),
+            len: data.len(),
+        }
+    }
+}
+
 #[inline]
-fn copy_from_ring(dst: &mut [u8], ring_data: &[u8], ring_mask: u32, offset: u32) {
+fn copy_from_ring(dst: &mut [u8], ring_data: RingView, ring_mask: u32, offset: u32) {
     let ring_size = (ring_mask as usize) + 1;
     let pos = (offset & ring_mask) as usize;
     let first = dst.len().min(ring_size - pos);
     /* Single-copy volatile read so compiler never elides or reloads shared user memory */
-    // SAFETY: `pos + first <= ring_size <= ring_data.len()`.
-    volatile_copy_chunk(&mut dst[..first], unsafe { ring_data.as_ptr().add(pos) });
+    // SAFETY: `read_next` verified `!ring_data.ptr.is_null()` and `ring_size <= ring_data.len`,
+    // so `pos + first <= ring_size <= ring_data.len`.
+    volatile_copy_chunk(&mut dst[..first], unsafe { ring_data.ptr.add(pos) });
     if dst.len() > first {
-        volatile_copy_chunk(&mut dst[first..], ring_data.as_ptr());
+        volatile_copy_chunk(&mut dst[first..], ring_data.ptr);
     }
 }
 
@@ -704,7 +735,7 @@ pub(crate) fn barrier_bits(cmd: &DecodedCmd) -> u8 {
 }
 
 pub(crate) fn read_next(
-    ring_data: &[u8],
+    ring_data: RingView,
     ring_mask: u32,
     cons: &mut u32,
     prod: u32,
@@ -712,6 +743,10 @@ pub(crate) fn read_next(
     limits: &RenderLimits,
     resources: Option<&PlanResources<'_>>,
 ) -> Result<Option<(DecodedCmd, bool)>> {
+    let ring_size = ring_mask.wrapping_add(1);
+    if ring_data.ptr.is_null() || ring_size == 0 || (ring_size as usize) > ring_data.len {
+        return Err(EINVAL);
+    }
     if (prod & 7) != 0 || (*cons & 7) != 0 {
         return Err(EINVAL);
     }
@@ -719,7 +754,7 @@ pub(crate) fn read_next(
     if avail == 0 {
         return Ok(None);
     }
-    if avail > ring_mask.wrapping_add(1) || avail < HDR_SIZE as u32 || (avail & 7) != 0 {
+    if avail > ring_size || avail < HDR_SIZE as u32 || (avail & 7) != 0 {
         return Err(EINVAL);
     }
 
