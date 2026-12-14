@@ -3088,22 +3088,28 @@ static int dcp_v14_external_wait_normal(struct apple_dcp_v14 *v14)
 	ktime_t start = ktime_get();
 	struct iomfb_scalar_property *p;
 	unsigned int pumped = 0;
+	long left;
 	int ret;
 
 	lockdep_assert_held(&v14->lock);
 	for (;;) {
 		p = iomfb_property_find_scalar(&v14->props, 0, "NormalModeActive");
-		if (!p || p->value) {
+		if ((!p && !pumped) || (p && p->value)) {
 			if (pumped)
 				dev_dbg(v14->dev, "display timings running %lld us after power-on\n",
 					ktime_us_delta(ktime_get(), start));
 			return 0;
 		}
+		if (!p) {
+			dev_warn(v14->dev, "display timings withdrawn before running\n");
+			return -ENODEV;
+		}
 		if (v14->failed)
 			return -EIO;
-		if (!time_before(jiffies, deadline))
+		left = (long)(deadline - jiffies);
+		if (left <= 0)
 			break;
-		ret = dcp_v14_pump(v14, deadline - jiffies);
+		ret = dcp_v14_pump(v14, left);
 		pumped++;
 		if (ret == -ETIMEDOUT)
 			break;

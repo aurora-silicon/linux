@@ -16,6 +16,7 @@ enum v14_nm_step {
 	V14_NM_OTHER,		/* an unrelated callback */
 	V14_NM_NORMAL_0,	/* D104 NormalModeActive = 0 */
 	V14_NM_NORMAL_1,	/* D104 NormalModeActive = 1 */
+	V14_NM_REMOVE,		/* D107 NormalModeActive removed */
 	V14_NM_TIMEOUT,		/* nothing arrived in time */
 	V14_NM_ERROR,		/* a callback that failed */
 };
@@ -38,6 +39,15 @@ static int v14_nm_d104(struct apple_dcp_v14 *v14, bool value)
 	return dcp_v14_callback(v14, D(104), in, sizeof(in), NULL, 0);
 }
 
+/* D107: a 64-byte key removed on unplug. */
+static int v14_nm_d107(struct apple_dcp_v14 *v14)
+{
+	u8 in[64] = {};
+
+	strscpy((char *)in, "NormalModeActive", sizeof(in));
+	return dcp_v14_callback(v14, D(107), in, sizeof(in), NULL, 0);
+}
+
 static int v14_nm_pump(struct apple_dcp_v14 *v14, unsigned long timeout)
 {
 	struct v14_nm *s = v14_nm_current;
@@ -51,6 +61,8 @@ static int v14_nm_pump(struct apple_dcp_v14 *v14, unsigned long timeout)
 		return v14_nm_d104(v14, false);
 	case V14_NM_NORMAL_1:
 		return v14_nm_d104(v14, true);
+	case V14_NM_REMOVE:
+		return v14_nm_d107(v14);
 	case V14_NM_TIMEOUT:
 		return -ETIMEDOUT;
 	case V14_NM_ERROR:
@@ -211,6 +223,18 @@ static void v14_nm_session_failed(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, s->pumps, 0U);
 }
 
+/* Removing NormalModeActive mid-wait (unplug) fails without marking session failed. */
+static void v14_nm_removed_mid_wait(struct kunit *test)
+{
+	static const enum v14_nm_step steps[] = { V14_NM_OTHER, V14_NM_REMOVE };
+	struct v14_nm *s = v14_nm_setup(test, steps, ARRAY_SIZE(steps));
+
+	KUNIT_ASSERT_EQ(test, v14_nm_d104(s->v14, false), 0);
+	KUNIT_EXPECT_EQ(test, v14_nm_wait(s), -ENODEV);
+	KUNIT_EXPECT_EQ(test, s->pumps, 2U);
+	KUNIT_EXPECT_FALSE(test, s->v14->failed);
+}
+
 static struct kunit_case v14_nm_cases[] = {
 	KUNIT_CASE(v14_nm_not_reported),
 	KUNIT_CASE(v14_nm_already_running),
@@ -220,6 +244,7 @@ static struct kunit_case v14_nm_cases[] = {
 	KUNIT_CASE(v14_nm_timeout),
 	KUNIT_CASE(v14_nm_callback_failed),
 	KUNIT_CASE(v14_nm_session_failed),
+	KUNIT_CASE(v14_nm_removed_mid_wait),
 	{}
 };
 

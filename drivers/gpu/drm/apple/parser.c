@@ -1203,7 +1203,7 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 		out->automatic_rgb8_quirk = handle->automatic_1080p180_rgb8;
 	}
 
-	if (!internal && handle->shared_colors && out->best.score < 0 &&
+	if (!internal && !is_virtual && handle->shared_colors && out->best.score < 0 &&
 	    out->sdr.score < 0 && out->sdr_rgb.score < 0 && out->sdr_444.score < 0) {
 		ret = parse_shared_colors(handle, &timing, out);
 		if (ret)

@@ -3856,23 +3856,22 @@ struct device_node *dcp_ext_cpu_domain(const struct device_node *np)
 	if (dcp_ext_domain_is(ps, "_fe")) {
 		const char *fe_label = NULL, *cpu_label = NULL;
 		size_t prefix;
+		bool match = false;
 
-		of_property_read_string(ps, "label", &fe_label);
 		parent = of_parse_phandle(ps, "power-domains", 0);
+		if (dcp_ext_domain_is(parent, "_cpu") &&
+		    !of_property_read_string(ps, "label", &fe_label) &&
+		    !of_property_read_string(parent, "label", &cpu_label)) {
+			prefix = strlen(fe_label) - strlen("_fe");
+			match = strlen(cpu_label) - strlen("_cpu") == prefix &&
+				!strncmp(fe_label, cpu_label, prefix);
+		}
 		of_node_put(ps);
-		ps = parent;
-		if (!dcp_ext_domain_is(ps, "_cpu") || !fe_label ||
-		    of_property_read_string(ps, "label", &cpu_label)) {
-			of_node_put(ps);
+		if (!match) {
+			of_node_put(parent);
 			return NULL;
 		}
-		prefix = strlen(fe_label) - strlen("_fe");
-		if (strlen(cpu_label) - strlen("_cpu") != prefix ||
-		    strncmp(fe_label, cpu_label, prefix)) {
-			of_node_put(ps);
-			return NULL;
-		}
-		return ps;
+		return parent;
 	}
 	if (!dcp_ext_domain_is(ps, "_cpu")) {
 		of_node_put(ps);
