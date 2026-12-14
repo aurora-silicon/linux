@@ -677,6 +677,9 @@ struct apple_pcie {
 	ktime_t			t6050_link_up;
 	/* Endpoint requests warm reset after link shutdown (no radio wake armed). */
 	bool			t6050_reset_before_sleep;
+	/* Functions the endpoint driver will re-enumerate after a warm reset. */
+	u8			t6050_reset_slot;
+	u8			t6050_retired_fns;
 	/* Endpoint kept its firmware alive for this sleep; skip the wake warm reset. */
 	bool			t6050_keep_alive;
 	unsigned long		t6050_parked;
@@ -815,12 +818,15 @@ struct apple_pcie_port {
 	unsigned int		storm_trips;
 	struct delayed_work	storm_work;
 	bool			no_refclk_gating;
+	/* Under the host's managed contract: its DART carries apple,managed-sids */
+	bool			managed;
 	void __iomem		*intr2axi;	/* adopt_link: this port's */
 	u8			adopted_bus;	/* adopt_link: the secondary bus */
 	unsigned long		adopted_slots;	/* adopt_link: RID2SID slots routed (slot == SID) */
 	struct gpio_desc	*pwren;		/* adopt_link: endpoint power, if Linux trained */
 	bool			powered;	/* cold train: pwren raised, port not parked yet */
 	struct device		*cold_dart;	/* a parked port's DART: gated while the port is parked */
+	struct pci_dev		*cold_pm_hold;	/* runtime PM disabled until the port returns */
 	struct pci_saved_state	*cold_rp_state;	/* a parked port's root port, as it was before the park */
 	/* t8132_sleep: what a deep sleep takes from the port, and what sets it up again */
 	struct gpio_desc	*sleep_perst;
@@ -2168,7 +2174,7 @@ static void apple_pcie_port_teardown(struct apple_pcie_port *port)
 	/* Busy managed admission has not acquired or programmed this IRQ block. */
 	if (port->base &&
 	    (port->domain ||
-	     (!port->pcie->managed_sids && !port->pcie->hw->adopt_link)))
+	     (!port->managed && !port->pcie->hw->adopt_link)))
 		apple_pcie_port_writel(port, ~0, PORT_INTMSK);
 
 	if (port->pcie->hw->adopt_link && port->domain)
@@ -3472,6 +3478,29 @@ static int apple_pcie_port_reset_endpoint(struct apple_pcie *pcie,
 					  stat & PORT_STATUS_READY, 100, 250000);
 }
 
+/*
+ * A port of a managed host runs the managed contract when the DART its bus
+ * maps to through the host's iommu-map carries apple,managed-sids, as the
+ * radio's does. Any other port (the J604's SD card reader, behind a DART of
+ * its own) uses the ordinary RID-to-SID routing. A port whose DART cannot be
+ * told keeps the managed contract.
+ */
+static bool apple_pcie_port_is_managed(struct apple_pcie_port *port)
+{
+	struct of_phandle_args dart = {};
+	bool managed = true;
+	u32 bus;
+
+	if (!port->pcie->managed_sids)
+		return false;
+	if (of_property_read_u32_index(port->np, "bus-range", 0, &bus) ||
+	    of_map_iommu_id(port->pcie->dev->of_node, bus << 8, &dart) || !dart.np)
+		return true;
+	managed = of_property_present(dart.np, "apple,managed-sids");
+	of_node_put(dart.np);
+	return managed;
+}
+
 static void apple_pcie_t6030_unlink_port_dart(void *data)
 {
 	struct apple_pcie_port *port = data;
@@ -3694,7 +3723,8 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
 		port->base = NULL;
 		goto err_teardown;
 	}
-	if (pcie->managed_sids) {
+	port->managed = apple_pcie_port_is_managed(port);
+	if (port->managed) {
 		ret = apple_pcie_managed_admit(port);
 		if (ret)
 			goto err_teardown;
@@ -3790,7 +3820,7 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
 		/* U-Boot may already have brought up a conventional root port. */
 		link_stat = apple_pcie_port_readl(port, PORT_LINKSTS);
 		if (!(link_stat & PORT_LINKSTS_UP)) {
-			if (pcie->managed_sids) {
+			if (port->managed) {
 				ret = apple_pcie_radio_check_cold(port);
 				if (ret)
 					goto err_teardown;
@@ -3818,7 +3848,7 @@ static int apple_pcie_setup_port(struct apple_pcie *pcie,
 	if (ret)
 		goto err_teardown;
 
-	if (pcie->managed_sids || pcie->hw->adopt_link)
+	if (port->managed || pcie->hw->adopt_link)
 		goto rid2sid_ready;
 
 	/* Reset all RID/SID mappings, and check for RAZ/WI registers */
@@ -3907,7 +3937,7 @@ rid2sid_ready:
 		if (left)
 			dev_info(pcie->dev, "%pOF link up after %ldms\n", np,
 				 (timeout - left) * 1000 / HZ);
-		else if (pcie->managed_sids) {
+		else if (port->managed) {
 			ret = -ETIMEDOUT;
 			goto err_teardown;
 		}
@@ -4559,10 +4589,10 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
 		return -EBUSY;
 	}
 
-	if (port->pcie->managed_sids || port->pcie->hw->sid_indexed_rid2sid) {
+	if (port->managed || port->pcie->hw->sid_indexed_rid2sid) {
 		if (sid >= port->sid_map_sz ||
-		    (pcie->managed_sids && (!rid || !sid || sid >= 16 ||
-					  !(pcie->managed_sids & BIT(sid)))))
+		    (port->managed && (!rid || !sid || sid >= 16 ||
+				       !(pcie->managed_sids & BIT(sid)))))
 			idx = -EINVAL;
 		else if (test_and_set_bit(sid, port->sid_map))
 			idx = -EBUSY;
@@ -4573,7 +4603,7 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
 		if (idx < 0)
 			idx = -ENOSPC;
 	}
-	if (idx >= 0 && pcie->managed_sids) {
+	if (idx >= 0 && port->managed) {
 		unsigned int other;
 
 		for (other = 0; other < 16; other++) {
@@ -4588,7 +4618,7 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
 		}
 	}
 	if (idx >= 0) {
-		if (pcie->managed_sids) {
+		if (port->managed) {
 			err = apple_pcie_managed_word(pcie->managed_sids, rid, sid, &val);
 			if (err) {
 				bitmap_release_region(port->sid_map, idx, 0);
@@ -4599,7 +4629,7 @@ static int apple_pcie_enable_device(struct pci_host_bridge *bridge, struct pci_d
 			val = PORT_RID2SID_VALID | (sid << PORT_RID2SID_SID_SHIFT) | rid;
 		}
 		readback = apple_pcie_rid2sid_write(port, idx, val);
-		if ((pcie->managed_sids || pcie->hw->sid_indexed_rid2sid) && readback != val) {
+		if ((port->managed || pcie->hw->sid_indexed_rid2sid) && readback != val) {
 			dev_err(&pdev->dev, "RID-to-SID readback %#x expected %#x\n",
 				readback, val);
 			/* Reserve the failed slot; do not enable or recycle it. */
@@ -4637,7 +4667,7 @@ static void apple_pcie_disable_device(struct pci_host_bridge *bridge, struct pci
 					    port_rid2sid_offset(port, idx));
 		if ((val & 0xffff) == rid) {
 			val = apple_pcie_rid2sid_write(port, idx, 0);
-			if (port->pcie->managed_sids && val) {
+			if (port->managed && val) {
 				dev_err(&pdev->dev,
 					"RID invalidation failed; retaining SID slot %d\n", idx);
 				break;
@@ -6589,6 +6619,14 @@ static void apple_pcie_t6050_cold_rescan(struct apple_pcie *pcie, struct apple_p
 		/* Should the root port be runtime-suspended, its resume restores this too */
 		if (!restored && port->cold_rp_state)
 			pci_load_saved_state(rp, port->cold_rp_state);
+	}
+	/* The host can answer again and the saved image is in place. */
+	if (port->cold_pm_hold) {
+		pm_runtime_enable(&port->cold_pm_hold->dev);
+		pci_dev_put(port->cold_pm_hold);
+		port->cold_pm_hold = NULL;
+	}
+	if (rp) {
 		pm_runtime_get_sync(&rp->dev);
 		if (!restored) {
 			pci_set_power_state(rp, PCI_D0);
@@ -6724,6 +6762,7 @@ static int apple_pcie_t6050_pm_notify(struct notifier_block *nb, unsigned long a
 	/* A suspend that never shuts the link down gives no reset: the last wake's doesn't count */
 	pcie->t6050_warm_done = false;
 	pcie->t6050_link_up = 0;
+	pcie->t6050_retired_fns = 0;
 	pcie->t6050_reset_before_sleep = false;
 	pcie->t6050_keep_alive = false;
 	/*
@@ -7012,11 +7051,13 @@ EXPORT_SYMBOL_GPL(apple_pcie_t6050_link_up_time);
  * sleeping. This does not implement selective radio wake or hold a reset signal asserted.
  * The wake resets the endpoint again before the link comes up.
  */
-void apple_pcie_t6050_sleep_reset(struct pci_dev *bridge)
+void apple_pcie_t6050_sleep_reset(struct pci_dev *control, u8 retired_fns)
 {
-	struct apple_pcie *pcie = apple_pcie_t6050_from_bridge(bridge);
+	struct apple_pcie *pcie = apple_pcie_t6050_from_bridge(control->bus->self);
 
 	if (pcie && pcie->t6050_warm.count) {
+		pcie->t6050_reset_slot = PCI_SLOT(control->devfn);
+		pcie->t6050_retired_fns = retired_fns;
 		pcie->t6050_keep_alive = false;
 		pcie->t6050_reset_before_sleep = true;
 	}
@@ -7035,10 +7076,44 @@ void apple_pcie_t6050_sleep_keep_alive(struct pci_dev *bridge)
 
 	if (pcie) {
 		pcie->t6050_keep_alive = true;
+		pcie->t6050_retired_fns = 0;
 		pcie->t6050_reset_before_sleep = false;
 	}
 }
 EXPORT_SYMBOL_GPL(apple_pcie_t6050_sleep_keep_alive);
+
+static bool apple_pcie_t6050_config_unavailable(struct pci_host_bridge *bridge,
+						struct pci_dev *dev)
+{
+	struct apple_pcie *pcie = pci_host_bridge_priv(bridge);
+	struct pci_dev *rp = dev->bus->self;
+	struct apple_pcie_port *port;
+
+	if (pm_suspend_target_state != PM_SUSPEND_MEM)
+		return false;
+
+	/*
+	 * A parked root cannot answer until the SMC restores power. The
+	 * unpark path owns a separate saved image and restores it before
+	 * rescan. As soon as the port is accessible, normal PM applies.
+	 */
+	if (dev->bus == bridge->bus && !PCI_FUNC(dev->devfn)) {
+		port = apple_pcie_port_from_root(pcie, dev);
+		return port && port->cold_rp_state &&
+		       (READ_ONCE(pcie->t6050_cold_lost) & BIT(port->idx));
+	}
+
+	/*
+	 * Only a completed reset retires the secondary functions. Control
+	 * is still present in ROM and must resume to start re-enumeration.
+	 */
+	return pcie->t6050_woke && pcie->t6050_warm_done &&
+	       !pcie->t6050_keep_alive && !pcie->t6050_lost &&
+	       !READ_ONCE(pcie->t6050_down) && rp && rp->bus == bridge->bus &&
+	       apple_pcie_port_from_root(pcie, rp) == pcie->t6050_port &&
+	       PCI_SLOT(dev->devfn) == pcie->t6050_reset_slot &&
+	       (pcie->t6050_retired_fns & BIT(PCI_FUNC(dev->devfn)));
+}
 
 /* In the noirq suspend, the link just shut down for the sleep. */
 static int apple_pcie_t6050_reset_for_sleep(struct apple_pcie *pcie)
@@ -7272,12 +7347,14 @@ static int apple_pcie_probe(struct platform_device *pdev)
 		u32 ids[15];
 		int count = of_property_count_u32_elems(dev->of_node, "apple,managed-sids");
 
+		/*
+		 * The node names the managed SIDs. The radio's bind checks
+		 * them against each function's iommu-map entry and IDs.
+		 */
 		if (!of_device_is_compatible(dev->of_node, "apple,t8132-pcie") ||
-		    !apple_t8132_managed_radio() || count <= 0 || count > 15)
+		    count <= 0 || count > 15)
 			return -EINVAL;
 		ret = of_property_read_u32_array(dev->of_node, "apple,managed-sids", ids, count);
-		if (!ret && (count != 2 || ids[0] != 1 || ids[1] != 2))
-			ret = -EINVAL;
 		if (!ret)
 			ret = apple_pcie_managed_sid_mask(ids, count, &pcie->managed_sids);
 		if (ret)
@@ -7449,6 +7526,8 @@ static int apple_pcie_probe(struct platform_device *pdev)
 		pci_walk_bus(bridge->bus, apple_pcie_tunnel_keep_d0, NULL);
 	if (pcie->hw->adopt_link)
 		apple_pcie_t6050_sleep_probe(pdev, pcie);
+	if (pcie->t6050_pm_nb.notifier_call)
+		bridge->resume_config_unavailable = apple_pcie_t6050_config_unavailable;
 	apple_pcie_t8132_sleep_probe(pdev, pcie);
 
 	apple_radio_register(pdev, pcie);
@@ -9094,6 +9173,31 @@ static int apple_pcie_neo_resume_noirq(struct apple_pcie *pcie)
 	return 0;
 }
 
+/*
+ * The PM core will enable runtime PM on each child at the end of its
+ * early resume. A resume queued at thaw can then race the unpark work
+ * and try to power up a root port whose config space is still off.
+ *
+ * Nest one disable before the children resume. Keep it across dark
+ * wakes and failed link attempts, until cold_rescan can load the saved
+ * image. A port left parked stays unavailable until it is brought up.
+ */
+static void apple_pcie_t6050_hold_parked_pm(struct apple_pcie *pcie)
+{
+	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(pcie);
+	struct apple_pcie_port *port;
+
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (port->cold_pm_hold || !port->cold_rp_state ||
+		    !(READ_ONCE(pcie->t6050_cold_lost) & BIT(port->idx)))
+			continue;
+
+		port->cold_pm_hold = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
+		if (port->cold_pm_hold)
+			pm_runtime_disable(&port->cold_pm_hold->dev);
+	}
+}
+
 /* The PCI core's resume_noirq is done everywhere, the radio functions' included. */
 static int apple_pcie_resume_early(struct device *dev)
 {
@@ -9102,8 +9206,10 @@ static int apple_pcie_resume_early(struct device *dev)
 	if (pcie && pcie->neo_cold)
 		complete_all(&pcie->neo_noirq_done);
 	/* T6050: the ports parked for the sleep, now that the SMC can power their endpoints */
-	if (pcie && pcie->t6050_parked)
+	if (pcie && pcie->t6050_parked) {
 		apple_pcie_t6050_unpark_cold_early(pcie);
+		apple_pcie_t6050_hold_parked_pm(pcie);
+	}
 	return 0;
 }
 

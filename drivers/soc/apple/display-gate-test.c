@@ -1269,7 +1269,7 @@ static void __init gate_t8122_dcpext_alias_window(struct kunit *test)
 	of_changeset_destroy(&cs);
 }
 
-/* A legacy crossbar without T8122 runtime PM still pins ATC common on. */
+/* A legacy crossbar without runtime PM still pins ATC common on. */
 static void __init gate_t8122_dcpext_xbar_legacy_common(struct kunit *test)
 {
 	gt_t8122_dcpext_firmware(test, gt_v14_7, gt_v14_7);
@@ -1280,6 +1280,31 @@ static void __init gate_t8122_dcpext_xbar_legacy_common(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T8122_XBAR0));
 	KUNIT_EXPECT_TRUE(test, of_property_read_bool(gt_node(test, GT_T8122_ATC0_COMMON),
 						      "apple,always-on"));
+}
+
+/* A T6031 crossbar uses runtime PM and does not pin ATC common on. */
+static void __init gate_t8122_dcpext_xbar_t6031_common(struct kunit *test)
+{
+	static const char * const compat[] = {
+		"apple,t6031-display-crossbar",
+		"apple,t6020-display-crossbar",
+	};
+	struct gate_test *t = test->priv;
+
+	gt_t8122_dcpext_firmware(test, gt_v14_7, gt_v14_7);
+	gt_remove(test, GT_T8122_XBAR0, "compatible");
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_string_array(&t->cs,
+							   gt_node(test, GT_T8122_XBAR0),
+							   "compatible", compat,
+							   ARRAY_SIZE(compat)),
+			0);
+	gt_run(test);
+	gt_expect_enabled(test);
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T8122_DCPEXT));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T8122_XBAR0));
+	KUNIT_EXPECT_FALSE(test, of_property_read_bool(gt_node(test, GT_T8122_ATC0_COMMON),
+						       "apple,always-on"));
 }
 
 /* The case and suite structs outlive init: only the functions are init code. */
@@ -1368,6 +1393,7 @@ static struct kunit_case gate_t8122_cases[] __refdata = {
 	KUNIT_CASE(gate_t8122_dcpext_v27_2_no_panel_window),
 	KUNIT_CASE(gate_t8122_dcpext_alias_window),
 	KUNIT_CASE(gate_t8122_dcpext_xbar_legacy_common),
+	KUNIT_CASE(gate_t8122_dcpext_xbar_t6031_common),
 	KUNIT_CASE(gate_t8122_enabled_again),
 	{}
 };
@@ -1439,15 +1465,46 @@ static struct property *gt_max_display_status __initdata;
 
 static int __init gt_max_suite_init(struct kunit_suite *suite)
 {
-	struct device_node *np = of_find_node_by_path("/display-subsystem");
+	struct device_node *display __free(device_node) =
+		of_find_node_by_path("/display-subsystem");
+	struct of_changeset cs;
+	unsigned int i;
+	int ret;
 
-	gt_max_live = !!np;
-	of_node_put(np);
+	gt_max_live = !!display;
 	if (gt_max_live)
 		return 0;
-	return of_overlay_fdt_apply(gt_t6041_max.fixture,
-				    gt_t6041_max.fixture_end - gt_t6041_max.fixture,
-				    &gt_fixture_t6041, NULL);
+	ret = of_overlay_fdt_apply(gt_t6041_max.fixture,
+				   gt_t6041_max.fixture_end - gt_t6041_max.fixture,
+				   &gt_fixture_t6041, NULL);
+	if (ret)
+		return ret;
+
+	/*
+	 * Root children become platform devices as soon as their status
+	 * changes. Claim the synthetic processors and display for the life
+	 * of the overlay: a real DCP probe would disable the test routes
+	 * from inside the gate's OF reconfiguration notifier.
+	 */
+	for (i = 0; i < ARRAY_SIZE(t6041_max_stages); i++) {
+		const struct gate_staged *st = &t6041_max_stages[i];
+		struct device_node *dcp __free(device_node) =
+			of_find_node_by_path(st->nodes[st->nr - 1]);
+
+		if (!dcp || !of_node_check_flag(dcp, OF_OVERLAY) || of_device_is_available(dcp))
+			return -EINVAL;
+		of_node_set_flag(dcp, OF_POPULATED);
+	}
+	display = of_find_node_by_path("/display-subsystem");
+	if (!display || !of_node_check_flag(display, OF_OVERLAY) || of_device_is_available(display))
+		return -EINVAL;
+	of_node_set_flag(display, OF_POPULATED);
+	of_changeset_init(&cs);
+	ret = of_changeset_update_prop_string(&cs, display, "status", "okay");
+	if (!ret)
+		ret = of_changeset_apply(&cs);
+	of_changeset_destroy(&cs);
+	return ret;
 }
 
 static int __init gt_max_init(struct kunit *test)
@@ -1607,17 +1664,30 @@ static void __init gate_t6041_max_second_usbc(struct kunit *test)
 	gt_max_expect_display(test, BIT(0) | BIT(1) | BIT(2));
 }
 
+static void __init gt_max_expect_no_device(struct kunit *test, const char *path)
+{
+	struct platform_device *pdev = of_find_device_by_node(gt_node(test, path));
+
+	KUNIT_EXPECT_NULL_MSG(test, pdev, "%s was populated as a platform device", path);
+	platform_device_put(pdev);
+}
+
 /* With all four filled, every external chain comes up, dcpext3's last. */
 static void __init gate_t6041_max_all_externals(struct kunit *test)
 {
 	unsigned int i;
 
-	for (i = 0; i < 4; i++)
+	for (i = 0; i < ARRAY_SIZE(t6041_max_stages); i++)
 		gt_max_fill(test, i);
 	gt_max_run(test);
-	for (i = 0; i < 4; i++)
+	for (i = 0; i < ARRAY_SIZE(t6041_max_stages); i++) {
+		const struct gate_staged *st = &t6041_max_stages[i];
+
 		gt_max_expect_chain(test, i, true);
+		gt_max_expect_no_device(test, st->nodes[st->nr - 1]);
+	}
 	gt_max_expect_display(test, BIT(0) | BIT(1) | BIT(2) | BIT(3));
+	gt_max_expect_no_device(test, "/display-subsystem");
 }
 
 /*

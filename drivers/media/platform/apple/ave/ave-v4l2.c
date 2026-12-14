@@ -38,12 +38,16 @@
 #define AVE_DEFAULT_W		1920
 #define AVE_DEFAULT_H		1080
 /*
- * Buffer counts are limited so the queues of a few concurrent sessions fit
- * the encoder's 4 GiB DART window next to their session buffers: each queue
- * may use this much, counting every buffer at the power-of-two size the DMA
- * layer maps it with. That is 16 OUTPUT frames at 3840x2160.
+ * Buffer counts are limited so the queues of concurrent sessions
+ * (AVE_MAX_SESSIONS = 2) fit the encoder's 4 GiB DART window next to their
+ * session buffers: each queue may use this much, counting every buffer at the
+ * power-of-two size the DMA layer maps it with. 512 MiB gives up to
+ * AVE_MAX_QUEUE_BUFS (16) OUTPUT frames for both 8-bit NV12 (16 MiB slots,
+ * 256 MiB total) and 10-bit P010 (32 MiB slots, 512 MiB total) at 3840x2160
+ * and 4096x2304, keeping headroom above AVE_MAX_SLOTS + 1 (8) for
+ * VIDIOC_CREATE_BUFS.
  */
-#define AVE_OUTPUT_BUDGET	(256 * SZ_1M)
+#define AVE_OUTPUT_BUDGET	(512 * SZ_1M)
 #define AVE_CAPTURE_BUDGET	(128 * SZ_1M)
 #define AVE_MAX_QUEUE_BUFS	16
 #define AVE_RESTART_TRIES	10
@@ -158,6 +162,15 @@ static void ave_fill_coded(struct v4l2_pix_format_mplane *f)
 	memset(f->reserved, 0, sizeof(f->reserved));
 }
 
+static void ave_copy_colorimetry(struct v4l2_pix_format_mplane *dst,
+				 const struct v4l2_pix_format_mplane *src)
+{
+	dst->colorspace = src->colorspace;
+	dst->xfer_func = src->xfer_func;
+	dst->ycbcr_enc = src->ycbcr_enc;
+	dst->quantization = src->quantization;
+}
+
 static void ave_reset_fmts(struct ave_ctx *ctx)
 {
 	struct v4l2_pix_format_mplane *src = &ctx->src_fmt, *dst = &ctx->dst_fmt;
@@ -182,10 +195,7 @@ static void ave_reset_fmts(struct ave_ctx *ctx)
 	src->xfer_func = V4L2_XFER_FUNC_DEFAULT;
 	src->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
 	src->quantization = V4L2_QUANTIZATION_LIM_RANGE;
-	dst->colorspace = src->colorspace;
-	dst->xfer_func = src->xfer_func;
-	dst->ycbcr_enc = src->ycbcr_enc;
-	dst->quantization = src->quantization;
+	ave_copy_colorimetry(dst, src);
 	ctx->colorimetry_set = false;
 
 	ctx->timeperframe = (struct v4l2_fract){ 1, 30 };
@@ -255,7 +265,14 @@ static int ave_g_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 
 static int ave_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
-	ave_fill_coded(&f->fmt.pix_mp);
+	struct ave_ctx *ctx = ave_file_to_ctx(file);
+	struct v4l2_pix_format_mplane *dst = &f->fmt.pix_mp;
+
+	/* CAPTURE dimensions are read-only. The encoder uses the whole frame. */
+	dst->width = ctx->src_fmt.width;
+	dst->height = ctx->src_fmt.height;
+	ave_fill_coded(dst);
+	ave_copy_colorimetry(dst, &ctx->src_fmt);
 	return 0;
 }
 
@@ -265,12 +282,8 @@ static int ave_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
 
 	ave_fill_raw(ctx->ave, pix, ctx->dst_fmt.pixelformat);
-	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT) {
-		pix->colorspace = ctx->src_fmt.colorspace;
-		pix->xfer_func = ctx->src_fmt.xfer_func;
-		pix->ycbcr_enc = ctx->src_fmt.ycbcr_enc;
-		pix->quantization = ctx->src_fmt.quantization;
-	}
+	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT)
+		ave_copy_colorimetry(pix, &ctx->src_fmt);
 	return 0;
 }
 
@@ -301,30 +314,34 @@ static void ave_sync_hevc_profile(struct ave_ctx *ctx)
 	}
 }
 
+/* Both queues use one plane. Colorimetry does not affect its layout. */
+static bool ave_same_layout(const struct v4l2_pix_format_mplane *a,
+			    const struct v4l2_pix_format_mplane *b)
+{
+	return a->pixelformat == b->pixelformat &&
+	       a->width == b->width && a->height == b->height &&
+	       a->plane_fmt[0].bytesperline == b->plane_fmt[0].bytesperline &&
+	       a->plane_fmt[0].sizeimage == b->plane_fmt[0].sizeimage;
+}
+
 static int ave_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct ave_ctx *ctx = ave_file_to_ctx(file);
-	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
-	struct vb2_queue *out_vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
-						   V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
-	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
-	bool raw_ok;
+	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
+	int ret;
 
-	if (vb2_is_busy(vq))
+	/* Allocating either queue commits the coded format. */
+	if (vb2_is_busy(v4l2_m2m_get_dst_vq(m2m)) ||
+	    vb2_is_busy(v4l2_m2m_get_src_vq(m2m)))
 		return -EBUSY;
-	/* The coded format comes first; the raw side follows its size. */
-	ave_fill_coded(pix);
-	/* A raw format the new codec cannot take (P010 for H.264) becomes NV12. */
-	raw_ok = ave_raw_fmt_ok(ctx->ave, pix->pixelformat, ctx->src_fmt.pixelformat);
-	if (!raw_ok && vb2_is_busy(out_vq))
-		return -EBUSY;
-	pix->colorspace = ctx->src_fmt.colorspace;
-	pix->xfer_func = ctx->src_fmt.xfer_func;
-	pix->ycbcr_enc = ctx->src_fmt.ycbcr_enc;
-	pix->quantization = ctx->src_fmt.quantization;
-	ctx->dst_fmt = *pix;
-	if (!raw_ok)
-		ave_fill_raw(ctx->ave, &ctx->src_fmt, pix->pixelformat);
+
+	ret = ave_try_fmt_cap(file, priv, f);
+	if (ret)
+		return ret;
+
+	/* Apply the new codec's size limits and fall back to NV12 if needed. */
+	ctx->dst_fmt = f->fmt.pix_mp;
+	ave_fill_raw(ctx->ave, &ctx->src_fmt, ctx->dst_fmt.pixelformat);
 	ave_sync_hevc_profile(ctx);
 	return 0;
 }
@@ -332,29 +349,37 @@ static int ave_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 static int ave_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct ave_ctx *ctx = ave_file_to_ctx(file);
-	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
-	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
-	bool explicit_color = pix->colorspace != V4L2_COLORSPACE_DEFAULT;
+	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
+	struct v4l2_pix_format_mplane dst = ctx->dst_fmt;
+	struct v4l2_format fmt = *f;
+	struct v4l2_pix_format_mplane *src = &fmt.fmt.pix_mp;
 	int ret;
 
-	if (vb2_is_busy(vq))
+	if (vb2_is_busy(v4l2_m2m_get_src_vq(m2m)))
 		return -EBUSY;
-	ret = ave_try_fmt_out(file, priv, f);
+
+	ret = ave_try_fmt_out(file, priv, &fmt);
 	if (ret)
 		return ret;
-	ctx->src_fmt = *pix;
-	if (explicit_color)
-		ctx->colorimetry_set = true;
-	ave_sync_hevc_profile(ctx);
 
 	/* The coded size follows the raw size (crop is the whole frame). */
-	ctx->dst_fmt.width = pix->width;
-	ctx->dst_fmt.height = pix->height;
-	ctx->dst_fmt.colorspace = pix->colorspace;
-	ctx->dst_fmt.xfer_func = pix->xfer_func;
-	ctx->dst_fmt.ycbcr_enc = pix->ycbcr_enc;
-	ctx->dst_fmt.quantization = pix->quantization;
-	ave_fill_coded(&ctx->dst_fmt);
+	dst.width = src->width;
+	dst.height = src->height;
+	ave_fill_coded(&dst);
+	/* TRY_FMT can hide a P010 request incompatible with the allocated codec. */
+	if (vb2_is_busy(v4l2_m2m_get_dst_vq(m2m)) &&
+	    (!ave_same_layout(&dst, &ctx->dst_fmt) ||
+	     (f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010 &&
+	      src->pixelformat != V4L2_PIX_FMT_P010)))
+		return -EBUSY;
+
+	ave_copy_colorimetry(&dst, src);
+	if (f->fmt.pix_mp.colorspace != V4L2_COLORSPACE_DEFAULT)
+		ctx->colorimetry_set = true;
+	ctx->src_fmt = *src;
+	ctx->dst_fmt = dst;
+	f->fmt.pix_mp = *src;
+	ave_sync_hevc_profile(ctx);
 	return 0;
 }
 
@@ -1796,4 +1821,380 @@ static struct kunit_suite ave_v4l2_teardown_test_suite = {
 };
 
 kunit_test_suite(ave_v4l2_teardown_test_suite);
+
+struct ave_fmt_test {
+	struct ave_dev ave;
+	struct ave_ctx ctx;
+	struct file file;
+	struct v4l2_ctrl *bitrate;
+	struct v4l2_ctrl *h264;
+};
+
+static void ave_fmt_cleanup(void *data)
+{
+	struct ave_fmt_test *t = data;
+
+	if (!IS_ERR_OR_NULL(t->ctx.fh.m2m_ctx)) {
+		guard(mutex)(&t->ave.vdev_lock);
+		v4l2_m2m_ctx_release(t->ctx.fh.m2m_ctx);
+	}
+	v4l2_ctrl_handler_free(&t->ctx.hdl);
+	v4l2_m2m_release(t->ave.m2m_dev);
+}
+
+static int ave_fmt_init(struct kunit *test)
+{
+	struct ave_fmt_test *t;
+	struct ave_ctx *ctx;
+	int ret;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	if (!t)
+		return -ENOMEM;
+	test->priv = t;
+	ctx = &t->ctx;
+	t->file.private_data = &ctx->fh;
+	ctx->ave = &t->ave;
+	t->ave.layout = &ave_layout_9003_78_0;
+	mutex_init(&t->ave.vdev_lock);
+	t->ave.m2m_dev = v4l2_m2m_init(&ave_m2m_ops);
+	if (IS_ERR(t->ave.m2m_dev))
+		return PTR_ERR(t->ave.m2m_dev);
+	ret = kunit_add_action_or_reset(test, ave_fmt_cleanup, t);
+	if (ret)
+		return ret;
+
+	ave_reset_fmts(ctx);
+	ret = ave_init_ctrls(ctx);
+	if (ret)
+		return ret;
+
+	t->bitrate = v4l2_ctrl_find(&ctx->hdl, V4L2_CID_MPEG_VIDEO_BITRATE);
+	t->h264 = v4l2_ctrl_find(&ctx->hdl, V4L2_CID_MPEG_VIDEO_H264_PROFILE);
+	if (!t->bitrate || !t->h264 || !ctx->hevc_profile_ctrl)
+		return -EINVAL;
+	ret = v4l2_ctrl_s_ctrl(t->bitrate, 8000000);
+	if (ret)
+		return ret;
+	ret = v4l2_ctrl_s_ctrl(t->h264, V4L2_MPEG_VIDEO_H264_PROFILE_HIGH);
+	if (ret)
+		return ret;
+
+	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(t->ave.m2m_dev, ctx, ave_queue_init);
+	return PTR_ERR_OR_ZERO(ctx->fh.m2m_ctx);
+}
+
+/* DMABUF allocates real vb2 slots without needing a device or a DMA mapping. */
+static void ave_fmt_reqbufs(struct kunit *test, enum v4l2_buf_type type, u32 count)
+{
+	struct ave_fmt_test *t = test->priv;
+	struct v4l2_requestbuffers req = {
+		.type = type,
+		.memory = V4L2_MEMORY_DMABUF,
+		.count = count,
+	};
+	struct vb2_queue *vq = v4l2_m2m_get_vq(t->ctx.fh.m2m_ctx, type);
+	int ret;
+
+	scoped_guard(mutex, &t->ave.vdev_lock)
+		ret = v4l2_m2m_ioctl_reqbufs(&t->file, &t->ctx.fh, &req);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, vb2_is_busy(vq), !!count);
+}
+
+static struct v4l2_format ave_fmt_request(u32 fourcc, u32 width, u32 height)
+{
+	struct v4l2_format f = {
+		.fmt.pix_mp = {
+			.pixelformat = fourcc,
+			.width = width,
+			.height = height,
+		},
+	};
+
+	if (fourcc == V4L2_PIX_FMT_HEVC || fourcc == V4L2_PIX_FMT_H264)
+		f.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	else
+		f.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	return f;
+}
+
+struct ave_fmt_state {
+	struct v4l2_format out;
+	struct v4l2_format cap;
+	s32 bitrate;
+	s32 hevc;
+	s32 h264;
+	bool automatic;
+	bool explicit_color;
+};
+
+static void ave_fmt_read(struct kunit *test, struct ave_fmt_state *state)
+{
+	struct ave_fmt_test *t = test->priv;
+	struct ave_ctx *ctx = &t->ctx;
+
+	memset(state, 0, sizeof(*state));
+	state->out.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	state->cap.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	KUNIT_ASSERT_EQ(test, ave_g_fmt_out(&t->file, &ctx->fh, &state->out), 0);
+	KUNIT_ASSERT_EQ(test, ave_g_fmt_cap(&t->file, &ctx->fh, &state->cap), 0);
+	state->bitrate = v4l2_ctrl_g_ctrl(t->bitrate);
+	state->h264 = v4l2_ctrl_g_ctrl(t->h264);
+	state->hevc = v4l2_ctrl_g_ctrl(ctx->hevc_profile_ctrl);
+	KUNIT_EXPECT_EQ(test, state->bitrate, 8000000);
+	KUNIT_EXPECT_EQ(test, state->h264, V4L2_MPEG_VIDEO_H264_PROFILE_HIGH);
+	state->automatic = ctx->hevc_profile_auto;
+	state->explicit_color = ctx->colorimetry_set;
+	KUNIT_EXPECT_EQ(test, ctx->bitrate, state->bitrate);
+	KUNIT_EXPECT_EQ(test, ctx->h264_profile, state->h264);
+	KUNIT_EXPECT_EQ(test, ctx->hevc_profile, state->hevc);
+}
+
+static void ave_fmt_unchanged(struct kunit *test, const struct ave_fmt_state *before)
+{
+	struct ave_fmt_state after;
+
+	ave_fmt_read(test, &after);
+	KUNIT_EXPECT_MEMEQ(test, &before->out, &after.out, sizeof(after.out));
+	KUNIT_EXPECT_MEMEQ(test, &before->cap, &after.cap, sizeof(after.cap));
+	KUNIT_EXPECT_EQ(test, before->bitrate, after.bitrate);
+	KUNIT_EXPECT_EQ(test, before->hevc, after.hevc);
+	KUNIT_EXPECT_EQ(test, before->h264, after.h264);
+	KUNIT_EXPECT_EQ(test, before->automatic, after.automatic);
+	KUNIT_EXPECT_EQ(test, before->explicit_color, after.explicit_color);
+}
+
+/* TRY must be harmless even when the subsequent SET will be refused. */
+static void ave_fmt_negotiate(struct kunit *test, struct v4l2_format *f, int expected)
+{
+	struct ave_fmt_test *t = test->priv;
+	struct v4l2_format trial, original;
+	struct ave_fmt_state before;
+	int ret;
+
+	memcpy(&trial, f, sizeof(trial));
+	memcpy(&original, f, sizeof(original));
+	ave_fmt_read(test, &before);
+	if (V4L2_TYPE_IS_OUTPUT(f->type))
+		ret = ave_try_fmt_out(&t->file, &t->ctx.fh, &trial);
+	else
+		ret = ave_try_fmt_cap(&t->file, &t->ctx.fh, &trial);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	ave_fmt_unchanged(test, &before);
+
+	if (V4L2_TYPE_IS_OUTPUT(f->type))
+		ret = ave_s_fmt_out(&t->file, &t->ctx.fh, f);
+	else
+		ret = ave_s_fmt_cap(&t->file, &t->ctx.fh, f);
+	KUNIT_EXPECT_EQ(test, ret, expected);
+	if (expected == -EBUSY) {
+		KUNIT_EXPECT_MEMEQ(test, f, &original, sizeof(*f));
+		ave_fmt_unchanged(test, &before);
+	} else {
+		KUNIT_EXPECT_MEMEQ(test, f, &trial, sizeof(*f));
+	}
+}
+
+static void ave_fmt_busy_capture_test(struct kunit *test)
+{
+	struct ave_fmt_test *t = test->priv;
+	struct v4l2_format out = ave_fmt_request(V4L2_PIX_FMT_NV12, 320, 240);
+	struct v4l2_format cap = ave_fmt_request(V4L2_PIX_FMT_H264, 0, 0);
+	u32 size;
+
+	ave_fmt_negotiate(test, &out, 0);
+	size = t->ctx.dst_fmt.plane_fmt[0].sizeimage;
+	ave_fmt_reqbufs(test, cap.type, 1);
+	ave_fmt_negotiate(test, &cap, -EBUSY);
+	out = ave_fmt_request(V4L2_PIX_FMT_P010, 3840, 2160);
+	out.fmt.pix_mp.colorspace = V4L2_COLORSPACE_BT2020;
+	ave_fmt_negotiate(test, &out, -EBUSY);
+
+	ave_fmt_reqbufs(test, cap.type, 0);
+	ave_fmt_negotiate(test, &out, 0);
+	KUNIT_EXPECT_EQ(test, t->ctx.dst_fmt.width, 3840);
+	KUNIT_EXPECT_EQ(test, t->ctx.dst_fmt.height, 2160);
+	KUNIT_EXPECT_GT(test, t->ctx.dst_fmt.plane_fmt[0].sizeimage, size);
+	KUNIT_EXPECT_EQ(test, t->ctx.hevc_profile, V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10);
+	KUNIT_EXPECT_TRUE(test, t->ctx.hevc_profile_auto);
+}
+
+static void ave_fmt_busy_output_test(struct kunit *test)
+{
+	struct ave_fmt_test *t = test->priv;
+	struct v4l2_format out = ave_fmt_request(V4L2_PIX_FMT_P010, 3840, 2160);
+	struct v4l2_format cap = ave_fmt_request(V4L2_PIX_FMT_H264, 320, 240);
+
+	ave_fmt_negotiate(test, &out, 0);
+	ave_fmt_reqbufs(test, out.type, 1);
+	KUNIT_ASSERT_EQ(test, t->ctx.src_fmt.pixelformat, V4L2_PIX_FMT_P010);
+	out = ave_fmt_request(V4L2_PIX_FMT_NV12, 320, 240);
+	ave_fmt_negotiate(test, &out, -EBUSY);
+	ave_fmt_negotiate(test, &cap, -EBUSY);
+
+	ave_fmt_reqbufs(test, out.type, 0);
+	ave_fmt_negotiate(test, &cap, 0);
+	KUNIT_EXPECT_EQ(test, t->ctx.src_fmt.width, 3840);
+	KUNIT_EXPECT_EQ(test, t->ctx.src_fmt.height, 2160);
+	KUNIT_EXPECT_EQ(test, t->ctx.src_fmt.pixelformat, V4L2_PIX_FMT_NV12);
+	KUNIT_EXPECT_EQ(test, t->ctx.hevc_profile, V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
+	KUNIT_EXPECT_FALSE(test, t->ctx.hevc_profile_auto);
+}
+
+static void ave_fmt_busy_h264_test(struct kunit *test)
+{
+	struct v4l2_format cap = ave_fmt_request(V4L2_PIX_FMT_H264, 0, 0);
+	struct v4l2_format out = ave_fmt_request(V4L2_PIX_FMT_NV12, 320, 240);
+
+	ave_fmt_negotiate(test, &out, 0);
+	ave_fmt_negotiate(test, &cap, 0);
+	ave_fmt_reqbufs(test, cap.type, 1);
+	out = ave_fmt_request(V4L2_PIX_FMT_P010, 320, 240);
+	ave_fmt_negotiate(test, &out, -EBUSY);
+	ave_fmt_reqbufs(test, cap.type, 0);
+	ave_fmt_negotiate(test, &out, 0);
+	KUNIT_EXPECT_EQ(test, out.fmt.pix_mp.pixelformat, V4L2_PIX_FMT_NV12);
+}
+
+static void ave_fmt_compatible_test(struct kunit *test)
+{
+	struct ave_fmt_test *t = test->priv;
+	struct v4l2_format out = ave_fmt_request(V4L2_PIX_FMT_NV12, 640, 480);
+	struct v4l2_format cap = ave_fmt_request(V4L2_PIX_FMT_H264, 640, 480);
+	struct v4l2_format larger = ave_fmt_request(V4L2_PIX_FMT_HEVC, 640, 480);
+
+	out.fmt.pix_mp.plane_fmt[0].bytesperline = 1024;
+	ave_fmt_negotiate(test, &out, 0);
+	KUNIT_ASSERT_EQ(test, ave_ctx_codec(&t->ctx), AVE_CODEC_HEVC);
+	ave_fmt_reqbufs(test, out.type, 1);
+	ave_fmt_negotiate(test, &cap, -EBUSY);
+	larger.fmt.pix_mp.plane_fmt[0].sizeimage = SZ_32M;
+	ave_fmt_negotiate(test, &larger, -EBUSY);
+
+	ave_fmt_reqbufs(test, out.type, 0);
+	ave_fmt_negotiate(test, &larger, 0);
+	KUNIT_EXPECT_EQ(test, t->ctx.dst_fmt.plane_fmt[0].sizeimage, SZ_32M);
+	ave_fmt_negotiate(test, &cap, 0);
+	KUNIT_EXPECT_EQ(test, ave_ctx_codec(&t->ctx), AVE_CODEC_H264);
+	KUNIT_EXPECT_MEMEQ(test, &out.fmt.pix_mp, &t->ctx.src_fmt, sizeof(t->ctx.src_fmt));
+
+	ave_fmt_reqbufs(test, cap.type, 1);
+	out.fmt.pix_mp.plane_fmt[0].bytesperline = 640;
+	ave_fmt_negotiate(test, &out, 0);
+	KUNIT_EXPECT_EQ(test, t->ctx.src_fmt.plane_fmt[0].bytesperline, 640);
+	KUNIT_EXPECT_MEMEQ(test, &cap.fmt.pix_mp, &t->ctx.dst_fmt, sizeof(t->ctx.dst_fmt));
+}
+
+static void ave_fmt_capture_size_test(struct kunit *test)
+{
+	static const struct v4l2_area sizes[] = { { 0, 0 }, { 320, 240 }, { 3840, 2160 } };
+	struct v4l2_format out = ave_fmt_request(V4L2_PIX_FMT_NV12, 1919, 1079);
+	struct ave_fmt_state before;
+	struct v4l2_format cap;
+
+	ave_fmt_negotiate(test, &out, 0);
+	KUNIT_ASSERT_EQ(test, out.fmt.pix_mp.width, 1920);
+	KUNIT_ASSERT_EQ(test, out.fmt.pix_mp.height, 1080);
+	ave_fmt_read(test, &before);
+	for (unsigned int i = 0; i < ARRAY_SIZE(sizes); i++) {
+		cap = ave_fmt_request(V4L2_PIX_FMT_HEVC, sizes[i].width, sizes[i].height);
+		ave_fmt_negotiate(test, &cap, 0);
+		KUNIT_EXPECT_EQ(test, cap.fmt.pix_mp.width, 1920);
+		KUNIT_EXPECT_EQ(test, cap.fmt.pix_mp.height, 1080);
+		ave_fmt_unchanged(test, &before);
+	}
+}
+
+static void ave_fmt_codec_limit_test(struct kunit *test)
+{
+	struct ave_fmt_test *t = test->priv;
+	struct v4l2_format cap = ave_fmt_request(V4L2_PIX_FMT_H264, 0, 0);
+	struct v4l2_format out = ave_fmt_request(V4L2_PIX_FMT_NV12, 4096, 2304);
+
+	ave_fmt_negotiate(test, &cap, 0);
+	ave_fmt_negotiate(test, &out, 0);
+	KUNIT_ASSERT_EQ(test, out.fmt.pix_mp.height, 2304);
+
+	cap = ave_fmt_request(V4L2_PIX_FMT_HEVC, 320, 240);
+	ave_fmt_negotiate(test, &cap, 0);
+	KUNIT_EXPECT_EQ(test, cap.fmt.pix_mp.width, 4096);
+	KUNIT_EXPECT_EQ(test, cap.fmt.pix_mp.height, 2176);
+	KUNIT_EXPECT_EQ(test, t->ctx.src_fmt.width, 4096);
+	KUNIT_EXPECT_EQ(test, t->ctx.src_fmt.height, 2176);
+}
+
+static void ave_fmt_expect_color(struct kunit *test, const struct v4l2_pix_format_mplane *pix)
+{
+	struct ave_fmt_state state;
+
+	ave_fmt_read(test, &state);
+	KUNIT_EXPECT_TRUE(test, state.explicit_color);
+	KUNIT_EXPECT_EQ(test, state.out.fmt.pix_mp.colorspace, pix->colorspace);
+	KUNIT_EXPECT_EQ(test, state.out.fmt.pix_mp.xfer_func, pix->xfer_func);
+	KUNIT_EXPECT_EQ(test, state.out.fmt.pix_mp.ycbcr_enc, pix->ycbcr_enc);
+	KUNIT_EXPECT_EQ(test, state.out.fmt.pix_mp.quantization, pix->quantization);
+	KUNIT_EXPECT_EQ(test, state.cap.fmt.pix_mp.colorspace, pix->colorspace);
+	KUNIT_EXPECT_EQ(test, state.cap.fmt.pix_mp.xfer_func, pix->xfer_func);
+	KUNIT_EXPECT_EQ(test, state.cap.fmt.pix_mp.ycbcr_enc, pix->ycbcr_enc);
+	KUNIT_EXPECT_EQ(test, state.cap.fmt.pix_mp.quantization, pix->quantization);
+}
+
+static void ave_fmt_colorimetry_test(struct kunit *test)
+{
+	struct ave_fmt_test *t = test->priv;
+	struct v4l2_format out = ave_fmt_request(V4L2_PIX_FMT_P010, 1920, 1080);
+	struct v4l2_pix_format_mplane *pix = &out.fmt.pix_mp;
+	struct v4l2_pix_format_mplane expected;
+	struct v4l2_format cap = ave_fmt_request(V4L2_PIX_FMT_HEVC, 0, 0);
+
+	pix->colorspace = V4L2_COLORSPACE_BT2020;
+	pix->xfer_func = V4L2_XFER_FUNC_SMPTE2084;
+	pix->ycbcr_enc = V4L2_YCBCR_ENC_BT2020;
+	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	expected = *pix;
+	ave_fmt_negotiate(test, &out, 0);
+	ave_fmt_expect_color(test, &expected);
+
+	ave_fmt_negotiate(test, &cap, 0);
+	ave_fmt_expect_color(test, &expected);
+	KUNIT_EXPECT_MEMEQ(test, &cap.fmt.pix_mp, &t->ctx.dst_fmt, sizeof(t->ctx.dst_fmt));
+	ave_fmt_reqbufs(test, cap.type, 1);
+	out = ave_fmt_request(V4L2_PIX_FMT_P010, 1920, 1080);
+	ave_fmt_negotiate(test, &out, 0);
+	ave_fmt_expect_color(test, &expected);
+
+	out = ave_fmt_request(V4L2_PIX_FMT_NV12, 320, 240);
+	pix->colorspace = V4L2_COLORSPACE_REC709;
+	pix->xfer_func = V4L2_XFER_FUNC_709;
+	pix->ycbcr_enc = V4L2_YCBCR_ENC_709;
+	pix->quantization = V4L2_QUANTIZATION_LIM_RANGE;
+	expected = *pix;
+	ave_fmt_negotiate(test, &out, -EBUSY);
+
+	pix->width = 1920;
+	pix->height = 1080;
+	ave_fmt_negotiate(test, &out, 0);
+	ave_fmt_expect_color(test, &expected);
+	KUNIT_EXPECT_EQ(test, t->ctx.hevc_profile, V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
+}
+
+static struct kunit_case ave_fmt_cases[] = {
+	KUNIT_CASE(ave_fmt_busy_capture_test),
+	KUNIT_CASE(ave_fmt_busy_output_test),
+	KUNIT_CASE(ave_fmt_busy_h264_test),
+	KUNIT_CASE(ave_fmt_compatible_test),
+	KUNIT_CASE(ave_fmt_capture_size_test),
+	KUNIT_CASE(ave_fmt_codec_limit_test),
+	KUNIT_CASE(ave_fmt_colorimetry_test),
+	{}
+};
+
+static struct kunit_suite ave_fmt_suite = {
+	.name = "apple-ave-formats",
+	.init = ave_fmt_init,
+	.test_cases = ave_fmt_cases,
+};
+
+kunit_test_suite(ave_fmt_suite);
 #endif
