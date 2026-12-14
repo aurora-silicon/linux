@@ -2673,7 +2673,7 @@ pub(crate) struct SksmComputeGraph {
     desc_slots: usize,
     rec_item_end: [Option<u32>; SKSM_COMP_REC_SLOTS],
     desc_item_end: [Option<u32>; SKSM_COMP_DESC_SLOTS],
-    last_target_stamp: u32,
+    last_target_stamp: Option<u32>,
     submitted: u64,
     /// Since when (ns) a command has waited for a WorkNode (`claim_sksm_wn`).
     wn_since: Option<u64>,
@@ -4133,7 +4133,7 @@ impl SksmComputeGraph {
             desc_slots,
             rec_item_end: [None; SKSM_COMP_REC_SLOTS],
             desc_item_end: [None; SKSM_COMP_DESC_SLOTS],
-            last_target_stamp: 0,
+            last_target_stamp: None,
             submitted: 0,
             wn_since: None,
             room_since: None,
@@ -4418,7 +4418,7 @@ impl SksmComputeGraph {
                 g.reset_for_pool();
                 g.unbind_pinned_vm();
                 /* Firmware runs nothing of its work any more. */
-                g.last_target_stamp = 0;
+                g.last_target_stamp = None;
                 g.kill_cookie = 0;
                 drop(g.quarantine_claim.take());
                 /* Its kicks ran: firmware bound the queue to the quarantined owner's context,
@@ -4438,8 +4438,10 @@ impl SksmComputeGraph {
         if !self.items_consumed() {
             return false;
         }
-        (!self.is_m5 && self.last_target_stamp == 0)
-            || crate::target::stamp_passed(self.stored_stamp(), self.last_target_stamp, self.is_m5)
+        let Some(target) = self.last_target_stamp else {
+            return true;
+        };
+        target_stamp_drained(self.stored_stamp(), Some(target), self.is_m5)
     }
 
     /// Firmware consumed every item published on the queue (its done and read cursors).
@@ -4475,15 +4477,18 @@ impl SksmComputeGraph {
     /// stamp, `StampSlot::compute_fault`) and still holds commands of it that never run
     /// (`compute_fault_pending`).
     fn fault_pending(&self, fault: Option<u32>) -> bool {
+        let Some(target) = self.last_target_stamp else {
+            return false;
+        };
         fault.is_some()
             && self.submitted != 0
-            && compute_fault_pending(
-                fault,
-                self.items_consumed(),
-                self.stored_stamp(),
-                self.last_target_stamp,
-            )
+            && compute_fault_pending(fault, self.items_consumed(), self.stored_stamp(), target)
     }
+}
+
+/// Whether a graph with optional last target stamp has drained past it.
+pub(crate) fn target_stamp_drained(cur: u32, target: Option<u32>, is_m5: bool) -> bool {
+    target.is_none_or(|t| crate::target::stamp_passed(cur, t, is_m5))
 }
 
 /// Whether a compute queue's commands still wait on a failure the firmware reported: stock's
@@ -4656,7 +4661,7 @@ pub(crate) struct SksmRenderGraph {
     fs_item_prod: u32,
     ta_rec_item_end: [Option<u32>; SKSM_RENDER_REC_SLOTS],
     fs_rec_item_end: [Option<u32>; SKSM_RENDER_REC_SLOTS],
-    last_target_stamp: u32,
+    last_target_stamp: Option<u32>,
     submitted: u64,
     /// Since when (ns) a command has waited for a WorkNode (`claim_sksm_wn`).
     wn_since: Option<u64>,
@@ -5185,7 +5190,7 @@ impl SksmRenderGraph {
         let busy = if self.is_drained() {
             None
         } else {
-            Some(self.last_target_stamp)
+            self.last_target_stamp
         };
         self.targets.ensure(ddev, &self.fw, vm, layout, busy)
     }
@@ -5815,7 +5820,7 @@ impl SksmRenderGraph {
         self.ta_rec_item_end.fill(None);
         self.fs_rec_item_end.fill(None);
         self.binding_start = self.submitted;
-        self.last_target_stamp = 0;
+        self.last_target_stamp = None;
         // The outer rings and KSM registration name the physical QIDs and kick
         // rings, which did not move. Keep their history, as in stock Pair::bind_owner.
         ctx.note_qid(self.ta_qid);
@@ -6141,7 +6146,7 @@ impl SksmRenderGraph {
                 fs_item_prod: 0,
                 ta_rec_item_end: [None; SKSM_RENDER_REC_SLOTS],
                 fs_rec_item_end: [None; SKSM_RENDER_REC_SLOTS],
-                last_target_stamp: 0,
+                last_target_stamp: None,
                 submitted: 0,
                 wn_since: None,
                 room_since: None,
@@ -6355,7 +6360,7 @@ impl SksmRenderGraph {
                 g.reset_for_pool(fw);
                 g.unbind_pinned_vm();
                 /* As for compute: firmware runs nothing of its work any more. */
-                g.last_target_stamp = 0;
+                g.last_target_stamp = None;
                 g.kill_cookie = 0;
                 drop(g.quarantine_claim.take());
                 // A canceled G17P checkout may still have the previous binding installed.
@@ -6406,11 +6411,11 @@ impl SksmRenderGraph {
         if !self.items_consumed() {
             return false;
         }
+        let Some(target) = self.last_target_stamp else {
+            return true;
+        };
         // SAFETY: `SKSM_SUPPORT_STAMP_OFF + 4 <= PAGE_SIZE`.
         unsafe {
-            if !self.is_m5 && self.last_target_stamp == 0 {
-                return true;
-            }
             shim::flush_inval_range(self.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
             let ta_cur = u32::from_le(core::ptr::read_volatile(
                 self.ta_support
@@ -6418,7 +6423,7 @@ impl SksmRenderGraph {
                     .add(SKSM_SUPPORT_STAMP_OFF)
                     .cast::<u32>(),
             ));
-            if !crate::target::stamp_passed(ta_cur, self.last_target_stamp, self.is_m5) {
+            if !target_stamp_drained(ta_cur, Some(target), self.is_m5) {
                 return false;
             }
             shim::flush_inval_range(self.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
@@ -6428,7 +6433,7 @@ impl SksmRenderGraph {
                     .add(SKSM_SUPPORT_STAMP_OFF)
                     .cast::<u32>(),
             ));
-            crate::target::stamp_passed(fs_cur, self.last_target_stamp, self.is_m5)
+            target_stamp_drained(fs_cur, Some(target), self.is_m5)
         }
     }
 }
@@ -10827,7 +10832,7 @@ impl Queue {
                                 comp_slot.set_ticks(stamp_val, ticks_cpu.cast_const().cast());
                             }
                             let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
-                            sc.last_target_stamp = target_stamp;
+                            sc.last_target_stamp = Some(target_stamp);
                             let support_va = sc.support.gpu_va;
 
                             /* Freshly initialize this retired WriteCombined WorkNode (0xc8 B only,
@@ -11965,7 +11970,7 @@ impl Queue {
                         );
 
                         let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
-                        sr.last_target_stamp = target_stamp;
+                        sr.last_target_stamp = Some(target_stamp);
                         let prev_target = target_stamp.wrapping_sub(0x100);
                         let busy = |support: &FwObj| {
                             // SAFETY: the graph pins both support pages through publication.

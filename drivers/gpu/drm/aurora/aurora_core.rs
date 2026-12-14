@@ -2453,6 +2453,13 @@ mod tests {
         assert_eq!(done(1, 0xff_ffff), 0xff_ffff);
         assert_eq!(done(0, 0xff_ffff), 0);
         assert_eq!(done(0x100, 0x100_0000), 1);
+        /* Idle/post-quarantine graphs have None target and drain regardless of stale stamps. */
+        assert!(queue::target_stamp_drained(0x8000_0000, None, true));
+        assert!(queue::target_stamp_drained(0x201, None, true));
+        /* Wrapped target 0 still requires an aligned, covering hardware stamp on M5. */
+        assert!(!queue::target_stamp_drained(0x8000_0000, Some(0), true));
+        assert!(!queue::target_stamp_drained(0x201, Some(0), true));
+        assert!(queue::target_stamp_drained(0, Some(0), true));
     }
 
     #[test]
