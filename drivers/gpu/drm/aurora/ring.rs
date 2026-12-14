@@ -235,7 +235,11 @@ pub(crate) fn rt_tier(spec: &crate::chip::ChipSpec) -> rt::Tier {
 /// `supports_render_scs`: the T6030 and T8132, 303, 495, every Classic GPU here), never on M5
 /// (`render_ray_query: false`).
 pub(crate) fn render_ray(spec: &crate::chip::ChipSpec) -> bool {
-    matches!(rt_tier(spec), rt::Tier::G17p | rt::Tier::Classic)
+    match rt_tier(spec) {
+        rt::Tier::G17p => true,
+        rt::Tier::Classic => spec.classic_layout().supports_render_scs,
+        rt::Tier::M5 | rt::Tier::None => false,
+    }
 }
 
 /// What a queue can plan from a compute or render packet's `DRM_AURORA_SUB_RESOURCES`: the

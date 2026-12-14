@@ -2864,6 +2864,8 @@ struct aurora_adt_gpu_classic {
 	u32 afr_freq_mhz[16];
 	u32 afr_volt_mv[16];
 	u32 memory_controllers;
+	u32 power_sample_clks;
+	u32 avg_power_filter_tc_ms;
 };
 
 int aurora_shim_adt_read_gpu_classic(struct aurora_adt_gpu_classic *out);
@@ -2881,8 +2883,8 @@ int aurora_shim_adt_read_gpu_classic(struct aurora_adt_gpu_classic *out)
 	bool found = false;
 	void *map;
 	u8 *buf;
-	size_t sz, arm_io = 0, sgx = 0, plen = 0;
-	const u8 *p_cnt, *p_tbl, *p_states, *p_sram, *p_cs, *p_afr;
+	size_t sz, arm_io = 0, sgx = 0, pmgr = 0, clpc = 0, plen = 0;
+	const u8 *p_cnt, *p_tbl, *p_states, *p_sram, *p_cs, *p_afr, *p_clks, *p_tc;
 	u32 count, tables = 1, i, t;
 	u32 raw_f[32], raw_sf[32];
 	u32 raw_v[4][32], raw_sv[4][32];
@@ -3001,7 +3003,7 @@ int aurora_shim_adt_read_gpu_classic(struct aurora_adt_gpu_classic *out)
 						    out->freq_mhz, out->aux_freq_mhz,
 						    &out->volt_mv[0][0], &out->sram_mv[0][0], 16)) {
 		rows = 11;
-	} else if (count <= 16) {
+	} else if (count <= (tables > 1 ? 11U : 16U)) {
 		bool ok = true;
 
 		for (i = 0; i < count; i++) {
@@ -3034,6 +3036,17 @@ int aurora_shim_adt_read_gpu_classic(struct aurora_adt_gpu_classic *out)
 					      &out->afr_sram_floor_mv,
 					      out->afr_freq_mhz, out->afr_volt_mv);
 		out->memory_controllers = aurora_adt_count_mccs(buf, sz, arm_io);
+		p_clks = aurora_adt_get_prop(buf, sz, sgx,
+					     "gpu-pwr-sample-period-aic-clks", &plen);
+		if (p_clks && plen == 4)
+			out->power_sample_clks = aurora_adt_le32(p_clks);
+		if (!aurora_adt_find_child(buf, sz, arm_io, "pmgr", &pmgr) &&
+		    !aurora_adt_find_child(buf, sz, pmgr, "clpc", &clpc)) {
+			p_tc = aurora_adt_get_prop(buf, sz, clpc,
+						   "cpu-avg-limiter-input-tc", &plen);
+			if (p_tc && plen == 4)
+				out->avg_power_filter_tc_ms = aurora_adt_le32(p_tc);
+		}
 	}
 
 out:

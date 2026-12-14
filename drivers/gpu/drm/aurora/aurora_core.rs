@@ -13402,7 +13402,7 @@ mod tests {
         use rt::classic::Seeds;
         let layout = 0x0130_0000_6001_0070;
         for spec in crate::chip::CHIPS.iter().filter(|s| s.is_classic()) {
-            assert!(ring::render_ray(spec));
+            assert_eq!(ring::render_ray(spec), spec.classic_layout().supports_render_scs);
             assert_eq!(
                 queue::render_scs_pages(spec, 18, 3, [layout, layout]),
                 Ok([989, 989])
@@ -14340,6 +14340,10 @@ mod tests {
         assert!(spec.is_classic());
         assert!(spec.is_classic_g15());
         assert!(spec.is_multicluster_host_block());
+        assert_eq!(spec.max_tile_buffer_bytes, 32768);
+        assert_eq!(spec.max_mesh_workgroups, 0);
+        assert!(!ring::render_ray(spec));
+        assert_eq!(spec.classic_compute_seeds(), 32768);
         assert_eq!(spec.classic_compute_ctx_bytes(), 0x80000);
         let prof = abi::select_profile(spec, core::ptr::null_mut());
         assert_eq!(abi::root_version_word(spec, prof), 0x0c8a_836f_0496_04b8);
@@ -14371,17 +14375,33 @@ mod tests {
             opp.afr_volt_mv[i] = 700 + (i as u32) * 60;
         }
         opp.memory_controllers = 8;
+        /* Non-default machine power-sampling period (10 ms @ 24 MHz, 200 ms TC -> 20 samples). */
+        opp.power_sample_clks = 240_000;
+        opp.avg_power_filter_tc_ms = 200;
 
-        /* Fabric validation accepts full 4-cluster + CS/AFR + 8-MCC ADT and rejects gaps. */
+        /* Fabric validation accepts full 4-cluster + CS/AFR + 8-MCC + power sampling ADT and
+         * rejects missing/invalid tables, row overflows, or absent/too-short power sampling. */
         assert!(initdata::validate_classic_fabric(spec, &opp, 40));
         let mut bad = opp;
         bad.tables = 1;
+        assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
+        bad = opp;
+        bad.count = 12;
         assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
         bad = opp;
         bad.cs_count = 0;
         assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
         bad = opp;
         bad.memory_controllers = 6;
+        assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
+        bad = opp;
+        bad.power_sample_clks = 0;
+        assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
+        bad = opp;
+        bad.avg_power_filter_tc_ms = 0;
+        assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
+        bad = opp;
+        bad.avg_power_filter_tc_ms = 10;
         assert!(!initdata::validate_classic_fabric(spec, &bad, 40));
 
         let rd32 = |b: &[u8], off: usize| -> u32 {
@@ -14540,9 +14560,14 @@ mod tests {
         assert_eq!(rd32(&hwdata_b, 0x2870 + 0x10 + 0x408), 800);
         assert_eq!(rd32(&hwdata_b, 0x2c88 + 0x28 + 0x408), 800);
         assert_eq!(rd32(&hwdata_b, 0x279e + 0x10), 0);
-        assert_eq!(rd32(&hwdata_b, 0x2b48 + 0x408), 8333);
-        assert_eq!(rd32(&hwdata_b, 0x2c10 + 0x408), 8333);
-        assert_eq!(rd32(&hwdata_b, 0x29e4 + 0x408), 29 * 4);
+        assert_eq!(rd32(&hwdata_b, 0x04), 240_000);
+        assert_eq!(rd32(&hwdata_b, 0x08), 240_000);
+        assert_eq!(rd32(&hwdata_b, 0x2b48 + 0x408), 10_000);
+        assert_eq!(rd32(&hwdata_b, 0x2c10 + 0x408), 10_000);
+        assert_eq!(rd32(&hwdata_b, 0x2bbc + 0x408), initdata::f32_bits(10_000, 1));
+        assert_eq!(rd32(&hwdata_b, 0x29e4 + 0x408), 20 * 4);
+        assert_eq!(rd32(&hwdata_b, 0x29f0 + 0x408), initdata::f32_bits(19, 20));
+        assert_eq!(rd32(&hwdata_b, 0x29f8 + 0x408), initdata::f32_bits(1, 20));
     }
 
     #[test]
@@ -14633,7 +14658,16 @@ mod tests {
         assert_eq!(rd64(0x900 + 0x198), p.context_store_gva + 0x78800);
         assert_eq!(rd64(0x900 + 0x1a0), p.context_store_gva + 0x7a800);
 
-        /* SCS context store range carries the full 512 KiB window on G15C. */
+        /* Base compute VA ranges carry 128 MiB pool + 4 MiB freelist + 512 KiB context store
+         * below R_POOL_GVA (0x70_1000_0000); SCS context store carries 512 KiB. */
+        let cr = vm::classic_compute_client_ranges(
+            spec.classic_compute_seeds(),
+            spec.classic_compute_ctx_bytes(),
+        );
+        assert_eq!(cr[0], (0x70_0400_0000, 0x0800_0000));
+        assert_eq!(cr[1], (0x70_0c00_0000, 0x0040_0000));
+        assert_eq!(cr[4].1, 0x8_0000);
+        assert!(cr[4].0 + cr[4].1 <= 0x70_1000_0000);
         let r = vm::classic_scs_ranges_with_ctx(0, 8192, spec.classic_compute_ctx_bytes());
         assert_eq!(r[4], (0x70_b808_0000, 0x8_0000));
         assert_eq!(spec.classic_fs_uma_ptc(), 0x60_0040_0020);

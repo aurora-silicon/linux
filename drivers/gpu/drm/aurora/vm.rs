@@ -116,13 +116,11 @@ pub(crate) const CLASSIC_RENDER_POOL_BYTES: usize = {
         + CLASSIC_RENDER_SLOTS * slot
 };
 
-/// Shmem bytes of one VM's Classic compute pool for a given context-store size.
-const fn classic_compute_vm_bytes(ctx_bytes: usize) -> usize {
-    COMPUTE_POOL_BYTES
-        + COMPUTE_STATE_BYTES
-        + COMPUTE_LIST_BYTES
-        + COMPUTE_PREEMPT_BYTES
-        + ctx_bytes
+/// Shmem bytes of one VM's Classic compute pool for a given seed count and context-store size.
+const fn classic_compute_vm_bytes(seeds: u32, ctx_bytes: usize) -> usize {
+    let pool_bytes = (seeds as u64 * crate::rt::classic::SEED_BYTES) as usize;
+    let state_bytes = crate::rt::classic::freelist_bytes(seeds) as usize;
+    pool_bytes + state_bytes + COMPUTE_LIST_BYTES + COMPUTE_PREEMPT_BYTES + ctx_bytes
 }
 
 /* Each pass slot maps pre/heap/scene/aux/list/TPC/tilemap inside its first 3.5 MiB:
@@ -150,17 +148,40 @@ pub(crate) const CLASSIC_RENDER_CLIENT_RANGES: [(u64, u64); 6 + CLASSIC_RENDER_S
     r
 };
 
-/// Every client-VM range of a VM's private Classic compute pool (`ensure_classic_compute_mapped`).
-const fn classic_compute_client_ranges(ctx_bytes: usize) -> [(u64, u64); 6] {
+/// Every client-VM range of a VM's private Classic compute pool (`ensure_classic_compute_mapped`),
+/// parameterized by the family's base UMA pool seeds (8192 = 32 MiB on 1/2 clusters; 32768 =
+/// 128 MiB on G15C) and context-store size (256 KiB on 1/2 clusters; 512 KiB on 4 clusters).
+pub(crate) const fn classic_compute_client_ranges(seeds: u32, ctx_bytes: usize) -> [(u64, u64); 6] {
+    let pool_bytes = seeds as u64 * crate::rt::classic::SEED_BYTES;
+    let state_gva = C_POOL_GVA + pool_bytes;
+    let state_bytes = crate::rt::classic::freelist_bytes(seeds);
+    let list_gva = state_gva + state_bytes;
+    let preempt_gva = list_gva + 0x1_0000;
+    let aux_gva = list_gva + 0x2_0000;
+    let ctx_gva = list_gva + 0x6_0000;
     [
-        (C_POOL_GVA, COMPUTE_POOL_BYTES as u64),
-        (C_STATE_GVA, COMPUTE_STATE_BYTES as u64),
-        (C_LIST_GVA, COMPUTE_LIST_BYTES as u64),
-        (C_PREEMPT_GVA, COMPUTE_PREEMPT_BYTES as u64),
-        (C_CTX_STORE_GVA, ctx_bytes as u64),
-        (C_AUX_GVA, COMPUTE_AUX_BYTES as u64),
+        (C_POOL_GVA, pool_bytes),
+        (state_gva, state_bytes),
+        (list_gva, COMPUTE_LIST_BYTES as u64),
+        (preempt_gva, COMPUTE_PREEMPT_BYTES as u64),
+        (ctx_gva, ctx_bytes as u64),
+        (aux_gva, COMPUTE_AUX_BYTES as u64),
     ]
 }
+
+const _: () = {
+    let base = classic_compute_client_ranges(UMA_SEEDS as u32, COMPUTE_CTX_STORE_BYTES);
+    assert!(
+        base[0].0 == C_POOL_GVA
+            && base[1].0 == C_STATE_GVA
+            && base[2].0 == C_LIST_GVA
+            && base[3].0 == C_PREEMPT_GVA
+            && base[4].0 == C_CTX_STORE_GVA
+            && base[5].0 == C_AUX_GVA
+    );
+    let g15c = classic_compute_client_ranges(32768, 0x8_0000);
+    assert!(g15c[4].0 + g15c[4].1 <= R_POOL_GVA);
+};
 
 #[derive(Copy, Clone)]
 pub(crate) struct ClassicRenderAcquire {
@@ -2329,21 +2350,28 @@ impl Vm {
         if st_guard.is_some() {
             return Ok(());
         }
+        let seeds = self.spec.classic_compute_seeds();
         let ctx_bytes = self.spec.classic_compute_ctx_bytes();
+        let ranges = classic_compute_client_ranges(seeds, ctx_bytes);
+        let pool_bytes = usize::try_from(ranges[0].1)?;
+        let state_bytes = usize::try_from(ranges[1].1)?;
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
         /* A kernel object: counted towards the device's limit, never refused (`gem::Ledger`). */
         let charge = ddev.registration_data_with(|reg| {
-            gem::MemReservation::kernel(&reg.ledger, classic_compute_vm_bytes(ctx_bytes) as u64)
+            gem::MemReservation::kernel(
+                &reg.ledger,
+                classic_compute_vm_bytes(seeds, ctx_bytes) as u64,
+            )
         });
         let dev = bound_dev.as_raw();
-        let pool = PinnedPages::new(dev, COMPUTE_POOL_BYTES)?;
-        let pool_state = PinnedPages::new(dev, COMPUTE_STATE_BYTES)?;
+        let pool = PinnedPages::new(dev, pool_bytes)?;
+        let pool_state = PinnedPages::new(dev, state_bytes)?;
         let page_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
         let preempt = PinnedPages::new(dev, COMPUTE_PREEMPT_BYTES)?;
         let context_store = PinnedPages::new(dev, ctx_bytes)?;
 
-        /* Seed this VM's private pool_state (8192 x 4 KiB freelist entries) & page_list (16 x 2 MiB rows) */
-        Self::seed_uma_tables(&pool_state, &page_list, C_POOL_GVA)?;
+        /* Seed this VM's private pool_state (`seeds` x 4 KiB freelist entries) & page_list. */
+        Self::seed_uma_pool(&pool_state, &page_list, ranges[0].0, seeds)?;
 
         /* Write-combined, as stock g16's per-VM objects (g16/object.rs:695-885). */
         let aux_fw = fw.alloc_fw_obj_wc_nosync(COMPUTE_AUX_BYTES, true)?;
@@ -2352,9 +2380,15 @@ impl Vm {
         fw.sync_and_tlbi_fw();
         // SAFETY: this new coherent page is private until the first submission.
         unsafe {
-            init_classic_base_manager(
+            encode_classic_compute_uma_manager(
                 core::slice::from_raw_parts_mut(page.cpu, UMA_COUNTER_OFF + 8),
                 page.gpu_va,
+                1,
+                ranges[1].0,
+                ranges[2].0,
+                page.gpu_va + UMA_COUNTER_OFF as u64,
+                seeds,
+                crate::rt::classic::freelist_records(seeds),
             );
         }
         page.clean_range(0, 0x200);
@@ -2379,7 +2413,6 @@ impl Vm {
             GFP_KERNEL,
         )?;
 
-        let ranges = classic_compute_client_ranges(ctx_bytes);
         let map_res: Result<u32> = (|| {
             let mut g = self.inner.lock();
             /* In `classic_compute_client_ranges` order, which teardown unmaps. */
@@ -2431,13 +2464,17 @@ impl Vm {
                 p.submitted.to_le(),
             );
         }
+        let ranges = classic_compute_client_ranges(
+            self.spec.classic_compute_seeds(),
+            self.spec.classic_compute_ctx_bytes(),
+        );
         Ok((
             ClassicComputePoolRefs {
-                pool_state_gva: C_STATE_GVA,
-                page_list_gva: C_LIST_GVA,
-                preempt_gva: C_PREEMPT_GVA,
-                aux_gva: C_AUX_GVA,
-                context_store_gva: C_CTX_STORE_GVA,
+                pool_state_gva: ranges[1].0,
+                page_list_gva: ranges[2].0,
+                preempt_gva: ranges[3].0,
+                aux_gva: ranges[5].0,
+                context_store_gva: ranges[4].0,
                 aux_fw: p.aux_fw.gpu_va,
                 descriptor_fw: page.gpu_va,
                 counter_fw: page.gpu_va + UMA_COUNTER_OFF as u64,
@@ -3743,6 +3780,7 @@ impl PinnedDrop for Vm {
         }
         if let Some(_comp) = self.classic_compute_state.lock().take() {
             self.unmap_internal_ranges(&classic_compute_client_ranges(
+                self.spec.classic_compute_seeds(),
                 self.spec.classic_compute_ctx_bytes(),
             ));
         }

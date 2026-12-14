@@ -1672,6 +1672,8 @@ pub(crate) struct AdtGpuClassic {
     pub(crate) afr_freq_mhz: [u32; 16],
     pub(crate) afr_volt_mv: [u32; 16],
     pub(crate) memory_controllers: u32,
+    pub(crate) power_sample_clks: u32,
+    pub(crate) avg_power_filter_tc_ms: u32,
 }
 
 #[inline]

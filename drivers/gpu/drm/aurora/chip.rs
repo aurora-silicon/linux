@@ -171,6 +171,15 @@ pub(crate) struct ClassicLayout {
     pub(crate) power_alloc_bytes: usize,
     /// Skip the `0x279e` ceiling slot that lies inside G15C's wider sensor tables.
     pub(crate) power_skip_tail_ceiling: bool,
+    /// Require machine ADT power-sampling parameters (`gpu-pwr-sample-period-aic-clks` and
+    /// `cpu-avg-limiter-input-tc`) instead of fallback constants before firmware start.
+    pub(crate) require_power_sampling: bool,
+    /// Advertised mesh workgroups bound (`0` when unmeasured so spilling mesh shaders are refused).
+    pub(crate) max_mesh_workgroups: u32,
+    /// Whether render-stage ray-query scratch (SCS) is supported on this Classic family.
+    pub(crate) supports_render_scs: bool,
+    /// Base compute UMA pool seeds (`8192` = 32 MiB on 1/2 clusters, `32768` = 128 MiB on G15C).
+    pub(crate) compute_seeds: u32,
     /// Preemption buffer saved-state tail offset (`0xd80 + 0x700 * clusters`).
     pub(crate) compute_preempt_tail: u64,
     /// Four sub-offsets inside the compute context store buffer.
@@ -200,6 +209,10 @@ pub(crate) static CLASSIC_LAYOUT_G16G: ClassicLayout = ClassicLayout {
     power_temp_shift: 0,
     power_alloc_bytes: 0x8000,
     power_skip_tail_ceiling: false,
+    require_power_sampling: false,
+    max_mesh_workgroups: 1024,
+    supports_render_scs: true,
+    compute_seeds: 8192,
     compute_preempt_tail: 0x1480,
     compute_ctx_offs: [0, 0xf400, 0x1e800, 0x1f000],
     compute_ctx_bytes: 0x40000,
@@ -222,6 +235,10 @@ pub(crate) static CLASSIC_LAYOUT_G15S: ClassicLayout = ClassicLayout {
     power_temp_shift: 0,
     power_alloc_bytes: 0x8000,
     power_skip_tail_ceiling: false,
+    require_power_sampling: false,
+    max_mesh_workgroups: 1024,
+    supports_render_scs: true,
+    compute_seeds: 8192,
     compute_preempt_tail: 0x1b80,
     compute_ctx_offs: [0, 0x1e400, 0x3c800, 0x3d800],
     compute_ctx_bytes: 0x40000,
@@ -258,6 +275,10 @@ pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
     power_temp_shift: 0x1018,
     power_alloc_bytes: 0xc000,
     power_skip_tail_ceiling: true,
+    require_power_sampling: true,
+    max_mesh_workgroups: 0,
+    supports_render_scs: false,
+    compute_seeds: 32768,
     compute_preempt_tail: 0x2980,
     compute_ctx_offs: [0, 0x3c400, 0x78800, 0x7a800],
     compute_ctx_bytes: 0x80000,
@@ -925,6 +946,11 @@ impl ChipSpec {
     }
 
     #[inline]
+    pub(crate) const fn classic_compute_seeds(&self) -> u32 {
+        self.classic_layout().compute_seeds
+    }
+
+    #[inline]
     pub(crate) const fn classic_fs_uma_ptc(&self) -> u64 {
         self.classic_layout().fs_uma_ptc
     }
@@ -1329,7 +1355,7 @@ const fn classic_42(
         first_user_asid: 1,
         last_user_asid: 63,
         max_tile_buffer_bytes: max_tile,
-        max_mesh_workgroups: 1024,
+        max_mesh_workgroups: classic.max_mesh_workgroups,
         vm_compute_pipes,
         max_power_budget: 0,
         vm_start: VM_START_DEFAULT,
@@ -1428,7 +1454,8 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
         100,
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
-        49152,
+        /* Stock TILE_BUFFER_32K on T6031 26B123 (g16/hw.rs:670). */
+        32768,
         0,
         CLASSIC_VM_COMPUTE_PIPES as u8,
         0x04_0800_0000,
@@ -1775,6 +1802,10 @@ pub(crate) struct OppTable {
     pub(crate) afr_volt_mv: [u32; 16],
     /// Memory controllers counted from ADT `/arm-io/mcc` `reg` (0 when absent).
     pub(crate) memory_controllers: u32,
+    /// Machine ADT GPU power-sampling period in 24 MHz AIC ticks (`gpu-pwr-sample-period-aic-clks`).
+    pub(crate) power_sample_clks: u32,
+    /// Machine ADT average power filter time constant in ms (`cpu-avg-limiter-input-tc`).
+    pub(crate) avg_power_filter_tc_ms: u32,
     /// The HW data's main-domain rows on a board with its own table (`OppTable::load_m5_rows`).
     pub(crate) m5_rows: Option<M5PerfRows>,
 }
@@ -2108,6 +2139,8 @@ impl OppTable {
             afr_freq_mhz: [0; 16],
             afr_volt_mv: [0; 16],
             memory_controllers: 0,
+            power_sample_clks: 0,
+            avg_power_filter_tc_ms: 0,
             m5_rows: None,
         };
 
@@ -2116,38 +2149,42 @@ impl OppTable {
          * and per-cluster voltages, CS/AFR tables and MCC count are decoded directly. */
         if is_classic {
             if let Some(adt) = shim::adt_read_gpu_classic() {
-                let n = (adt.rows as usize).min(11).min(MAX_OPPS);
-                let tables = (adt.tables as usize).clamp(1, MAX_CLASSIC_CLUSTERS);
-                opp.tables = tables;
-                for i in 0..n {
-                    opp.freq_mhz[i] = adt.freq_mhz[i];
-                    opp.main_aux_freq_mhz[i] = adt.aux_freq_mhz[i];
-                    for t in 0..tables {
-                        let v = adt.volt_mv[t][i].clamp(100, 1100);
-                        let s = adt.sram_mv[t][i].max(v).min(1100);
-                        opp.cluster_volt_mv[t][i] = v;
-                        opp.cluster_sram_mv[t][i] = s;
+                if adt.tables <= 1 || adt.rows <= 11 {
+                    let n = (adt.rows as usize).min(11).min(MAX_OPPS);
+                    let tables = (adt.tables as usize).clamp(1, MAX_CLASSIC_CLUSTERS);
+                    opp.tables = tables;
+                    for i in 0..n {
+                        opp.freq_mhz[i] = adt.freq_mhz[i];
+                        opp.main_aux_freq_mhz[i] = adt.aux_freq_mhz[i];
+                        for t in 0..tables {
+                            let v = adt.volt_mv[t][i].clamp(100, 1100);
+                            let s = adt.sram_mv[t][i].max(v).min(1100);
+                            opp.cluster_volt_mv[t][i] = v;
+                            opp.cluster_sram_mv[t][i] = s;
+                        }
+                        opp.volt_mv[i] = opp.cluster_volt_mv[0][i];
+                        opp.sram_mv[i] = opp.cluster_sram_mv[0][i];
+                        opp.volt1_mv[i] = opp.cluster_volt_mv[if tables > 1 { 1 } else { 0 }][i];
+                        opp.sram1_mv[i] = opp.cluster_sram_mv[if tables > 1 { 1 } else { 0 }][i];
                     }
-                    opp.volt_mv[i] = opp.cluster_volt_mv[0][i];
-                    opp.sram_mv[i] = opp.cluster_sram_mv[0][i];
-                    opp.volt1_mv[i] = opp.cluster_volt_mv[if tables > 1 { 1 } else { 0 }][i];
-                    opp.sram1_mv[i] = opp.cluster_sram_mv[if tables > 1 { 1 } else { 0 }][i];
+                    if adt.cs_count >= 2 && adt.cs_count <= 16 {
+                        opp.cs_count = adt.cs_count as usize;
+                        opp.cs_sram_floor_mv = adt.cs_sram_floor_mv;
+                        opp.cs_freq_mhz = adt.cs_freq_mhz;
+                        opp.cs_volt_mv = adt.cs_volt_mv;
+                    }
+                    if adt.afr_count >= 2 && adt.afr_count <= 16 {
+                        opp.afr_count = adt.afr_count as usize;
+                        opp.afr_sram_floor_mv = adt.afr_sram_floor_mv;
+                        opp.afr_freq_mhz = adt.afr_freq_mhz;
+                        opp.afr_volt_mv = adt.afr_volt_mv;
+                    }
+                    opp.memory_controllers = adt.memory_controllers;
+                    opp.power_sample_clks = adt.power_sample_clks;
+                    opp.avg_power_filter_tc_ms = adt.avg_power_filter_tc_ms;
+                    opp.count = n;
+                    return opp;
                 }
-                if adt.cs_count >= 2 && adt.cs_count <= 16 {
-                    opp.cs_count = adt.cs_count as usize;
-                    opp.cs_sram_floor_mv = adt.cs_sram_floor_mv;
-                    opp.cs_freq_mhz = adt.cs_freq_mhz;
-                    opp.cs_volt_mv = adt.cs_volt_mv;
-                }
-                if adt.afr_count >= 2 && adt.afr_count <= 16 {
-                    opp.afr_count = adt.afr_count as usize;
-                    opp.afr_sram_floor_mv = adt.afr_sram_floor_mv;
-                    opp.afr_freq_mhz = adt.afr_freq_mhz;
-                    opp.afr_volt_mv = adt.afr_volt_mv;
-                }
-                opp.memory_controllers = adt.memory_controllers;
-                opp.count = n;
-                return opp;
             }
         }
 
@@ -2271,5 +2308,24 @@ impl OppTable {
             opp.sram1_mv[i] = DEF_SRAM[i].max(sram_floor_mv);
         }
         opp
+    }
+
+    /// Derive Classic power-sampling wire parameters `(power_sample_clks, power_sample_us,
+    /// filter_samples)` from live ADT properties at the 24 MHz Apple Silicon system counter.
+    /// Returns `None` if either property is absent/zero or yields fewer than 2 filter samples.
+    pub(crate) fn classic_power_sampling(&self) -> Option<(u32, u32, u32)> {
+        if self.power_sample_clks == 0 || self.avg_power_filter_tc_ms == 0 {
+            return None;
+        }
+        let us = u32::try_from((u64::from(self.power_sample_clks) * 1_000_000) / 24_000_000).ok()?;
+        if us == 0 {
+            return None;
+        }
+        let samples = u32::try_from((u64::from(self.avg_power_filter_tc_ms) * 1000) / u64::from(us))
+            .ok()?;
+        if samples < 2 || samples.checked_mul(4).is_none() {
+            return None;
+        }
+        Some((self.power_sample_clks, us, samples))
     }
 }
