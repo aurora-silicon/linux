@@ -2414,11 +2414,10 @@ impl Gpu for GpuManager::ver {
         if let Some(prev) = prev {
             prev.signal();
         }
-        // Runs in PM_SUSPEND_PREPARE / PM_HIBERNATION_PREPARE before dpm_prepare():
-        // wait for every admitted job to finish and release its PMGR busy and
-        // `op_guard` references before apple_pmgr_misc_prepare() marks
-        // apple_pmgr_gpu.sleeping = true and before deep-sleep prepare checks
-        // `pending_ops()`.
+        // Runs in dpm_prepare() after freeze_processes(): wait for every admitted
+        // job to finish and release its PMGR busy and `op_guard` references before
+        // apple_pmgr_misc_suspend() marks apple_pmgr_gpu.sleeping = true in
+        // dpm_suspend() and before deep-sleep prepare checks `pending_ops()`.
         for _ in 0..SLEEP_DRAIN_MS / 5 {
             if self.sleep_admitted_jobs.load(Ordering::Acquire) == 0
                 && self.pmgr_active_jobs.load(Ordering::Acquire) == 0

@@ -351,7 +351,9 @@ ASAHI_TESTS = {
                                    'duplicate-extern-in-g14',
                                    'inline-parks-on-sleep-gate',
                                    'pmgr-guard-attached-after-run-job',
-                                   'no-pm-notifier-pause',
+                                   'no-dpm-prepare-pause',
+                                   'pause-in-pm-notifier',
+                                   'pmgr-gpu-sleep-in-prepare',
                                    'admit-outside-sleep-gate',
                                    'op-guard-in-submit'), []),
     # 11eccbedc3ed writes frames without a transport-wide lock.

@@ -13,10 +13,4 @@ int asahi_sleep_pd_suspend_noirq_hold(struct device *dev, bool hold_firmware);
 int asahi_sleep_pd_resume_noirq(struct device *dev);
 void asahi_sleep_pd_hold_deep(struct device *dev, bool hold);
 
-int asahi_sleep_pm_notify_register(void *ctx,
-				   int (*pause)(void *ctx),
-				   void (*unpause)(void *ctx),
-				   void **out_handle);
-void *asahi_sleep_pm_notify_unregister(void *handle);
-
 #endif

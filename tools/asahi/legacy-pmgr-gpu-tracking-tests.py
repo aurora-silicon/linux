@@ -3,6 +3,7 @@
 """Host tests for legacy G13/G14 apple-pmgr-misc GPU duty-cycle tracking.
 
 Verifies structural invariants across:
+  - drivers/soc/apple/apple-pmgr-misc.c
   - drivers/gpu/drm/asahi/sleep_pd.c
   - drivers/gpu/drm/asahi/pmgr.rs
   - drivers/gpu/drm/asahi/g14_v27_2.rs
@@ -24,6 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 ASAHI = ROOT / 'drivers/gpu/drm/asahi'
+PMGR_MISC = ROOT / 'drivers/soc/apple/apple-pmgr-misc.c'
 
 MUTATIONS = (
     'double-stop-tracking',
@@ -36,7 +38,9 @@ MUTATIONS = (
     'duplicate-extern-in-g14',
     'inline-parks-on-sleep-gate',
     'pmgr-guard-attached-after-run-job',
-    'no-pm-notifier-pause',
+    'no-dpm-prepare-pause',
+    'pause-in-pm-notifier',
+    'pmgr-gpu-sleep-in-prepare',
     'admit-outside-sleep-gate',
     'op-guard-in-submit',
 )
@@ -70,7 +74,9 @@ def extract_item(source, signature, attributes=False):
     return source[start:end]
 
 
-def inspect_structure(sleep_pd_src, pmgr_src, g14_src, driver_src, gpu_src, queue_src):
+def inspect_structure(
+    pmgr_misc_src, sleep_pd_src, pmgr_src, g14_src, driver_src, gpu_src, queue_src
+):
     cfg_gate = (
         '#[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", '
         'all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]'
@@ -81,55 +87,71 @@ def inspect_structure(sleep_pd_src, pmgr_src, g14_src, driver_src, gpu_src, queu
         and 'fn apple_pmgr_gpu_tracking_stop();' in pmgr_src
         and 'fn apple_pmgr_gpu_busy_get() -> kernel::ffi::c_int;' in pmgr_src
         and 'fn apple_pmgr_gpu_busy_put();' in pmgr_src
-        and 'fn asahi_sleep_pm_notify_register(' in pmgr_src
-        and 'fn asahi_sleep_pm_notify_unregister(' in pmgr_src
+        and 'register_pm_notifier' not in sleep_pd_src
+        and 'PM_SUSPEND_PREPARE' not in sleep_pd_src
+        and 'asahi_sleep_pm_notify' not in pmgr_src
     )
     g14_shares_pmgr = (
         'apple_pmgr_gpu_' not in g14_src and 'use crate::pmgr::{' in g14_src
     )
 
-    pm_cb = extract_item(sleep_pd_src, 'static int asahi_sleep_pm_notify_cb(')
-    pm_notifier_c_ok = (
-        'case PM_SUSPEND_PREPARE:' in pm_cb
-        and 'case PM_HIBERNATION_PREPARE:' in pm_cb
-        and 'case PM_RESTORE_PREPARE:' in pm_cb
-        and 'case PM_POST_SUSPEND:' in pm_cb
-        and 'case PM_POST_HIBERNATION:' in pm_cb
-        and 'case PM_POST_RESTORE:' in pm_cb
-        and 'notifier_from_errno(ret)' in pm_cb
-        and 'register_pm_notifier(&n->nb)' in sleep_pd_src
-        and 'unregister_pm_notifier(&n->nb)' in sleep_pd_src
+    pmgr_prep = extract_item(
+        pmgr_misc_src, 'static int __maybe_unused apple_pmgr_misc_prepare('
+    )
+    pmgr_susp = extract_item(
+        pmgr_misc_src, 'static int __maybe_unused apple_pmgr_misc_suspend('
+    )
+    pmgr_res = extract_item(
+        pmgr_misc_src, 'static int __maybe_unused apple_pmgr_misc_resume('
+    )
+    pmgr_confirm = extract_item(
+        pmgr_misc_src, 'static int apple_pmgr_gpu_confirm_rails('
+    )
+    pmgr_ops = extract_item(
+        pmgr_misc_src, 'static const struct dev_pm_ops apple_pmgr_misc_pm_ops = {'
+    )
+    pmgr_dpm_order_ok = (
+        'apple_pmgr_gpu_sleep_set(NULL, false);' in pmgr_prep
+        and 'apple_pmgr_gpu_sleep_set(NULL, true);' not in pmgr_prep
+        and 'misc->gpu_sleeping = true;' in pmgr_susp
+        and 'apple_pmgr_gpu_sleep_set(NULL, true);' in pmgr_susp
+        and 'misc->gpu_sleeping = false;' in pmgr_res
+        and 'apple_pmgr_gpu_sleep_set(NULL, false);' in pmgr_res
+        and 'if (misc->gpu_sleeping)' in pmgr_confirm
+        and 'SET_SYSTEM_SLEEP_PM_OPS(apple_pmgr_misc_suspend,' in pmgr_ops
+        and 'apple_pmgr_misc_resume)' in pmgr_ops
     )
 
     probe_fn = extract_item(driver_src, "    fn probe<'bound>(")
     init_pos = probe_fn.find('gpu.init()?;')
     start_pos = probe_fn.find('crate::pmgr::GpuTracking::start()')
-    notify_pos = probe_fn.find('crate::pmgr::SleepPmNotify::register(')
     reg_pos = probe_fn.find('drm::Registration::new(')
     probe_order_ok = (
-        init_pos >= 0 and start_pos >= 0 and notify_pos >= 0 and reg_pos >= 0
-        and init_pos < start_pos < notify_pos < reg_pos
+        init_pos >= 0 and start_pos >= 0 and reg_pos >= 0
+        and init_pos < start_pos < reg_pos
     )
 
     unbind_fn = extract_item(driver_src, "    fn unbind<'bound>(")
     drop_impl = extract_item(driver_src, "impl Drop for AsahiPlatformDriverData<'_> {")
     sleep_prep = extract_item(driver_src, 'unsafe extern "C" fn sleep_prepare(')
     sleep_comp = extract_item(driver_src, 'unsafe extern "C" fn sleep_complete(')
-    unbind_notify = unbind_fn.find('pm_notify.stop();')
+    prep_pause = sleep_prep.find('gpu.sleep_pause()')
+    prep_not_deep = sleep_prep.find('if !deep {')
+    prep_rollback = sleep_prep.find('gpu.sleep_unpause()')
+    comp_unpause = sleep_comp.find('gpu.sleep_unpause()')
     unbind_unpause = unbind_fn.find('gpu.sleep_unpause();')
     unbind_track = unbind_fn.find('tracking.stop();')
-    drop_notify = drop_impl.find('pm_notify.stop();')
     drop_unpause = drop_impl.find('gpu.sleep_unpause();')
     drop_track = drop_impl.find('tracking.stop();')
     driver_wiring_ok = (
-        pm_notifier_c_ok
-        and unbind_notify >= 0 and unbind_unpause >= 0 and unbind_track >= 0
-        and unbind_notify < unbind_unpause < unbind_track
-        and drop_notify >= 0 and drop_unpause >= 0 and drop_track >= 0
-        and drop_notify < drop_unpause < drop_track
-        # Must NOT pause/unpause in dpm_prepare/dpm_complete (races apple-pmgr-misc).
-        and 'sleep_pause' not in sleep_prep
-        and 'sleep_unpause' not in sleep_comp
+        pmgr_dpm_order_ok
+        and prep_pause >= 0 and prep_not_deep >= 0 and prep_rollback >= 0
+        and prep_pause < prep_not_deep < prep_rollback
+        and comp_unpause >= 0
+        and unbind_unpause >= 0 and unbind_track >= 0
+        and unbind_unpause < unbind_track
+        and drop_unpause >= 0 and drop_track >= 0
+        and drop_unpause < drop_track
     )
 
     qj_struct = extract_item(queue_src, 'pub(crate) struct QueueJob {')
@@ -225,6 +247,7 @@ def inspect_structure(sleep_pd_src, pmgr_src, g14_src, driver_src, gpu_src, queu
 
 
 def build_harness(mutation=None):
+    pmgr_misc_src = PMGR_MISC.read_text()
     sleep_pd_src = (ASAHI / 'sleep_pd.c').read_text()
     pmgr_src = (ASAHI / 'pmgr.rs').read_text()
     g14_src = (ASAHI / 'g14_v27_2.rs').read_text()
@@ -307,10 +330,18 @@ def build_harness(mutation=None):
         assert attach_snip in queue_src and after_snip in queue_src
         queue_src = queue_src.replace(attach_snip, '', 1)
         queue_src = queue_src.replace(after_snip, after_snip + attach_snip, 1)
-    elif mutation == 'no-pm-notifier-pause':
-        old = '        let legacy_pm_notify = crate::pmgr::SleepPmNotify::register(gpu.clone())?;'
+    elif mutation == 'no-dpm-prepare-pause':
+        old = '        if let Err(err) = gpu.sleep_pause() {'
         assert old in driver_src
-        driver_src = driver_src.replace(old, '', 1)
+        driver_src = driver_src.replace(old, '        if false {', 1)
+    elif mutation == 'pause-in-pm-notifier':
+        sleep_pd_src += '\n/* PM_SUSPEND_PREPARE register_pm_notifier(&n->nb) */\n'
+    elif mutation == 'pmgr-gpu-sleep-in-prepare':
+        old = '\t\t\tapple_pmgr_gpu_sleep_set(NULL, false);'
+        assert old in pmgr_misc_src
+        pmgr_misc_src = pmgr_misc_src.replace(
+            old, '\t\t\tapple_pmgr_gpu_sleep_set(NULL, true);', 1
+        )
     elif mutation == 'admit-outside-sleep-gate':
         old = '        self.sleep_admitted_jobs.fetch_add(1, Ordering::AcqRel);'
         assert old in gpu_src
@@ -320,7 +351,7 @@ def build_harness(mutation=None):
         assert old in queue_src
         queue_src = queue_src.replace(old, 'op_guard: Some(gpu.start_op()?),', 1)
 
-    flags = inspect_structure(sleep_pd_src, pmgr_src, g14_src, driver_src, gpu_src, queue_src)
+    flags = inspect_structure(pmgr_misc_src, sleep_pd_src, pmgr_src, g14_src, driver_src, gpu_src, queue_src)
     flag_defs = '\n'.join(
         f'const {k}: bool = {"true" if v else "false"};' for k, v in flags.items()
     )
@@ -608,15 +639,15 @@ struct SimulatedQueueJob {{
 }}
 
 fn test_structural_invariants() {{
-    assert!(PMGR_CFG_OK, "pmgr.rs must gate C symbols on reachable CONFIG_APPLE_PMGR_MISC and declare PM notifier FFI");
+    assert!(PMGR_CFG_OK, "pmgr.rs must gate C symbols on reachable CONFIG_APPLE_PMGR_MISC and avoid pre-freeze PM notifier");
     assert!(G14_SHARES_PMGR, "g14_v27_2.rs must share crate::pmgr without duplicate extern C");
     assert!(
         PROBE_ORDER_OK,
-        "GpuTracking::start() and SleepPmNotify::register() must follow gpu.init()? and precede DRM register"
+        "GpuTracking::start() must follow gpu.init()? and precede DRM register"
     );
     assert!(
         DRIVER_WIRING_OK,
-        "driver.rs must wire SleepPmNotify via PM_SUSPEND_PREPARE/PM_POST_SUSPEND and stop in unbind/Drop before unpause/tracking"
+        "driver.rs must pause in dpm_prepare with error rollback, unpause in dpm_complete/unbind/Drop, and apple-pmgr-misc must gate gpu_sleeping in .suspend/.resume"
     );
     assert!(QUEUE_JOB_FIELD_ORDER_OK, "QueueJob must declare sleep_admit before op_guard");
     assert!(PUB_GUARD_ORDER_OK, "PublishedPmgrGuard must drop _pmgr_busy before _sleep_admit");
@@ -661,22 +692,25 @@ fn test_busy_refcount_and_drop_order() {{
     reset_pmgr();
     let gpu = FakeGpuManager::new();
 
-    // Job waiting on in_sync holds op_guard from submit, no PMGR busy or admission yet.
+    // Job waiting on in_sync holds no op_guard, PMGR busy, or sleep admission yet
+    // (op_guard is deferred out of Queue::submit() into QueueJob::run()).
     let mut job = SimulatedQueueJob {{
         inline_result: 0,
         sleep_admit: None,
-        _op_guard: Some(gpu.start_op().unwrap()),
+        _op_guard: None,
         fence: FakeJobFence::new(),
     }};
     assert_eq!(PMGR_BUSY.load(Ordering::SeqCst), 0);
     assert_eq!(gpu.pmgr_active_jobs.load(Ordering::SeqCst), 0);
     assert_eq!(gpu.sleep_admitted_jobs.load(Ordering::SeqCst), 0);
-    assert_eq!(gpu.pending_ops.load(Ordering::SeqCst), 1);
+    assert_eq!(gpu.pending_ops.load(Ordering::SeqCst), 0);
 
-    // prepare() admits atomically; run() acquires pmgr_busy and transfers both to JobFence.
+    // prepare() admits atomically; run() acquires pmgr_busy and op_guard, transferring PMGR to JobFence.
     job.sleep_admit = Some(gpu.try_admit_for_sleep().unwrap());
     assert_eq!(gpu.sleep_admitted_jobs.load(Ordering::SeqCst), 1);
     let busy1 = gpu.acquire_pmgr_busy().unwrap();
+    job._op_guard = Some(gpu.start_op().unwrap());
+    assert_eq!(gpu.pending_ops.load(Ordering::SeqCst), 1);
     job.fence.attach(Box::new(PublishedPmgrGuard::new(
         busy1,
         job.sleep_admit.take(),
