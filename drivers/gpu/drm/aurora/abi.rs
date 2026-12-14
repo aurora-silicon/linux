@@ -219,7 +219,7 @@ pub(crate) fn validate_device_handoff(spec: &ChipSpec, dev: *mut bindings::devic
     let mut compat = [0u32; 3];
     let mut vas = [0u64; 3];
     let mut flags = [0u32; 3];
-    if shim::of_read_u32_array_exact(dev, c"apple,m3-handoff-version", &mut version) != 0
+    if shim::of_read_u32_array_exact(dev, expected.property, &mut version) != 0
         || shim::of_read_u32_array_exact(dev, c"apple,firmware-compat", &mut compat) != 0
         || shim::of_read_u64_array_exact(dev, c"apple,firmware-segment-vas", &mut vas) != 0
         || shim::of_read_u32_array_exact(dev, c"apple,firmware-segment-flags", &mut flags) != 0

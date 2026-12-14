@@ -14592,6 +14592,7 @@ mod tests {
 
         /* Handoff contract accepts 27.2 G15C and rejects pre-27.2 or mismatched segment VAs. */
         let h = ok!(cl.handoff.as_ref());
+        assert_eq!(h.property, c"apple,g16-handoff-version");
         assert!(abi::validate_classic_handoff(
             h,
             2,

@@ -138,6 +138,7 @@ pub(crate) const MAX_CLASSIC_CLUSTERS: usize = 4;
 /// can also appear under older macOS stub firmware (e.g. 14.x / 26.6.2).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ClassicHandoff {
+    pub(crate) property: &'static CStr,
     pub(crate) version: u32,
     pub(crate) compat: [u32; 3],
     pub(crate) seg_vas: [u64; 3],
@@ -256,6 +257,7 @@ pub(crate) static CLASSIC_LAYOUT_G15S: ClassicLayout = ClassicLayout {
 pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G15C_27_2,
     handoff: Some(ClassicHandoff {
+        property: c"apple,g16-handoff-version",
         version: 2,
         compat: [27, 2, 0],
         seg_vas: [
