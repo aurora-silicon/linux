@@ -975,6 +975,11 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('no-executed-route', 'no-executed-input', 'kill-twice', 'executed-on-m5',
                                    'unsafe-wait', 'guilty-waits-delay', 'no-guilty-input', 'owed-blocks-kill', 'quarantined-idle',
                                    'open-owed-skipped', 'post-latch-swallowed', 'close-pairs-only', 'reserve-fails-pass'), []),
+    'g17-compute-inplace-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-scs-tail-clear', 'skip-mcache-tail-clear',
+                                   'skip-unk-f9c-clear', 'skip-g17p-tail-zero',
+                                   'revert-to-initialize', 'skip-mcache-slot-reset',
+                                   'skip-mcache-slot-update', 'zero-unk-fd4'), []),
     'g17-mcache-table-tests.py': [([], PASS)]
         + mutations('--mutation', ('render-table', 'fragment-writer', 'compute-dropped', 'compute-on-m5',
                                    'class', 'line-end', 'inline-bound', 'kick-bit'), []),

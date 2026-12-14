@@ -66,6 +66,7 @@ def build_and_run_rust_tests(mutation: str | None = None):
 
     fw_kick = fw_kick.replace('use kernel::prelude::*;', 'use crate::kernel::prelude::*;')
     fw_compute = fw_compute.replace('use kernel::prelude::*;', 'use crate::kernel::prelude::*;')
+    fw_compute = fw_compute.replace('kernel::transmute::FromBytes', 'crate::kernel::transmute::FromBytes')
     fw_render = fw_render.replace('use kernel::prelude::*;', 'use crate::kernel::prelude::*;')
     fw_render = fw_render.replace('pub(crate) mod storage;', 'pub(crate) mod storage {}')
     fw_render_template = fw_render_template.replace('use kernel::prelude::*;', 'use crate::kernel::prelude::*;')
@@ -100,6 +101,9 @@ def build_and_run_rust_tests(mutation: str | None = None):
 #![allow(dead_code, unused_imports, unused_variables, unused_parens)]
 
 pub mod kernel {
+    pub mod transmute {
+        pub unsafe trait FromBytes {}
+    }
     pub mod prelude {
         pub type Error = i32;
         pub type Result<T = ()> = core::result::Result<T, Error>;
