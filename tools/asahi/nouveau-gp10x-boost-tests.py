@@ -194,6 +194,7 @@ struct gp100_clk {
 	u32 pin_up_max_uv;
 	ktime_t pin_up_tick;
 	bool pin_up_failed;
+	bool pmu_nafll;
 };
 
 static u32 gp100_clk_therm_recover_khz(struct gp100_clk *clk, u32 next_cap,
@@ -202,6 +203,14 @@ static u32 gp100_clk_therm_recover_khz(struct gp100_clk *clk, u32 next_cap,
 	(void)clk;
 	(void)temp_c;
 	return next_cap;
+}
+
+static void gp100_clk_update_nafll_therm_cap_locked(struct gp100_clk *clk,
+						    int temp_c, u32 floor_khz)
+{
+	(void)clk;
+	(void)temp_c;
+	(void)floor_khz;
 }
 """
 
