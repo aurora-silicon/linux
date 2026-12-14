@@ -723,6 +723,36 @@ gp100_volt_fini(struct nvkm_volt *base, bool suspend)
 	return ret;
 }
 
+static u32
+gp100_volt_round_uv(struct nvkm_volt *base, u32 req_uv)
+{
+	struct gp100_volt *volt = gp100_volt(base);
+	u32 period, duty = 0;
+	s64 uv;
+	int ret;
+
+	mutex_lock(&volt->lock);
+	period = (volt->mode == GP100_VOLT_MODE_SOR_PWM)
+		 ? volt->sor_period : volt->period;
+	if (!volt->writable || !period || volt->psv.scale_uv <= 0) {
+		mutex_unlock(&volt->lock);
+		return req_uv;
+	}
+
+	ret = gp100_volt_calc_duty(&volt->psv, period, base->min_uv,
+				   base->max_uv, req_uv, &duty);
+	if (ret) {
+		mutex_unlock(&volt->lock);
+		return req_uv;
+	}
+
+	uv = volt->psv.base_uv +
+	     div_s64((s64)duty * volt->psv.scale_uv, period);
+	mutex_unlock(&volt->lock);
+
+	return (uv > 0 && uv <= U32_MAX) ? (u32)uv : req_uv;
+}
+
 static const struct nvkm_volt_func
 gp100_volt_func = {
 	.oneinit = gp100_volt_oneinit,
@@ -731,6 +761,7 @@ gp100_volt_func = {
 	.volt_set = gp100_volt_set,
 	.can_set = gp100_volt_can_set,
 	.max_uv_get = gp100_volt_max_uv_get,
+	.round_uv = gp100_volt_round_uv,
 	.set_id = gp100_volt_set_id,
 };
 
