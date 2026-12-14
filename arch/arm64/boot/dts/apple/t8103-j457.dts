@@ -25,6 +25,7 @@
 
 &dcp {
 	apple,camera-indicator-surface = <3>;
+	apple,panel-corner-radius = <0 0>;
 
 	panel: panel {
 		compatible = "apple,panel-j457", "apple,panel";

@@ -3,4 +3,6 @@
 &dcp {
 	/* The camera housing is centred and meets the active top edge. */
 	apple,panel-cutout = <3456 2234 1544 0 368 63 0 20>;
+	/* Top corners rounded (~3.87 mm at 254 ppi); bottom corners square. */
+	apple,panel-corner-radius = <39 0>;
 };
