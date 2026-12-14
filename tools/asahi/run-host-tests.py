@@ -136,7 +136,7 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-hysteresis-deadband',
                                    'drop-sensor-err-failsafe',
                                    'drop-pmu-active-fallback', 'ignore-missing-policy',
-                                   'reverse-probe'), out()),
+                                   'reverse-probe', 'ignore-divider-rejection'), out()),
     'nouveau-gp10x-boost-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('react-only-at-limit', 'target-as-limit',
                                    'ignore-sensor-limit', 'drop-recovery',
@@ -158,6 +158,17 @@ ASAHI_TESTS = {
                                    'elcg-no-restore', 'sys-no-restore',
                                    'fini-without-enable', 'oob-engine',
                                    'elcg-gate-sec2', 'dedup-engine'), out()),
+    'nouveau-gp10x-vfe-fuse-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('round-integer', 'cache-rounded',
+                                   'accept-low', 'partial-field',
+                                   'short-reg-table', 'raw-width', 'ignore-scaling',
+                                   'ignore-effective', 'signed-reply', 'wrap-offset',
+                                   'map-after-set', 'read-after-status',
+                                   'skip-type-check', 'ignore-override',
+                                   'vfield-any-id', 'vfield-any-reg',
+                                   'parse-any-range', 'parse-swap-ver',
+                                   'valid-no-max', 'wrong-version', 'ignore-mismatch',
+                                   'empty-raw', 'no-clear'), out()),
     'nouveau-gp10x-devfreq-load-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('merge-peak', 'first-match', 'snap-outlier',
                                    'no-nesting', 'drop-open-interval',
