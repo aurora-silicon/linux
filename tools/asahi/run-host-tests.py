@@ -653,6 +653,9 @@ ASAHI_TESTS = {
     'backlight-coldboot-tests.py': [(out('--output'), PASS), (out('--output') + ['--negative-controls'], PASS)],
     'dcp14-backlight-tests.py': [([], PASS)],
     'dcp14-panel-tests.py': [([], PASS)],
+    'hda-nvidia-msi-cap-tests.py': [([], PASS)] + mutations(
+        '--mutation', ('drop-nvidia-cap-guard', 'drop-tcsel-cap-guard',
+                       'drop-msi-read-fallback'), []),
     'devcoredump-init-tests.py': [([], PASS)],
     'display26-tests.py': [([], PASS)],
     # The old revision publishes the fd before copy_to_user() succeeds.
