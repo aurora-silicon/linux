@@ -15064,6 +15064,53 @@ mod tests {
     }
 
     #[test]
+    fn test_stage_b_capabilities() {
+        use chip::{CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE};
+
+        let mut classic = *ok!(chip::lookup_by_id(0x8132));
+        let mut dual = *ok!(chip::lookup_by_id(0x8140));
+        // Neither path relies on the identity of the part carrying the capabilities.
+        classic.chip_id = 0;
+        dual.chip_id = 0;
+        assert!(sleep::supported(&classic));
+        assert!(sleep::supported(&dual));
+        assert!(!sleep::supported(ok!(chip::lookup_by_id(0x6030))));
+
+        classic.flags |= CHIP_F_DUAL_ASC;
+        assert!(!sleep::supported(&classic));
+        classic.flags &= !(CHIP_F_DUAL_ASC | CHIP_F_AXI2AF);
+        assert!(!sleep::supported(&classic));
+        for flag in [CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE] {
+            let mut missing = dual;
+            missing.flags &= !flag;
+            assert!(!sleep::supported(&missing));
+        }
+        // Even a dual-ASC part with a bridge cannot use HAL200 recovery offsets on HAL300.
+        dual.hal_gen = 300;
+        assert!(!sleep::supported(&dual));
+        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
+            let mut bridged = *spec;
+            bridged.flags |= CHIP_F_FABRIC_BRIDGE | CHIP_F_DUAL_ASC;
+            assert!(!sleep::supported(&bridged));
+        }
+    }
+
+    #[test]
+    fn test_stage_b_mmio_bounds() {
+        let classic = ok!(chip::lookup_by_id(0x8132));
+        let dual = ok!(chip::lookup_by_id(0x8140));
+        let asc = (regs::ASC_CPU_STATUS + 4) as u64;
+        let bridge = (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64;
+        let fabric = 0x0100_1000;
+        assert!(sleep::mmio_supported(classic, asc, fabric));
+        assert!(!sleep::mmio_supported(classic, asc - 1, fabric));
+        assert!(!sleep::mmio_supported(classic, asc, fabric - 1));
+        assert!(sleep::mmio_supported(dual, 0, bridge));
+        assert!(!sleep::mmio_supported(dual, 0, bridge - 1));
+        assert!(!sleep::mmio_supported(dual, asc, 0));
+    }
+
+    #[test]
     fn test_stage_a_dual_asc_order_and_failures() {
         use sleep::Asc::{Gfx, Gfx1};
         use sleep::WakeStep::*;

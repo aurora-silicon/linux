@@ -4506,9 +4506,7 @@ impl Firmware {
         let is_g15s = self.spec.is_multicluster_host_block();
         // Probe holds the domain. Keep auto-PM off until the idle policy is ready.
         // A missing power vote disables Stage A without failing ordinary GPU probe.
-        let capture = self.stage_a_supported()
-            && !self.sgx_base.is_null()
-            && crate::sleep::FabricSnapshot::supported(self.spec, self.sgx_size)
+        let capture = self.stage_a_mmio_supported()
             && shim::g16_hold_for_snapshot(self.raw_dev).is_ok();
         self.classic_enable_axi2af();
         if capture {
@@ -4918,7 +4916,7 @@ impl Firmware {
             return;
         }
         if self.spec.has_flag(CHIP_F_FABRIC_BRIDGE)
-            && self.sgx_size > (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64
+            && self.sgx_size >= (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64
         {
             for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
                 // SAFETY: bounds checked above.
@@ -4946,7 +4944,7 @@ impl Firmware {
                 core::ptr::write_volatile(p, v | 1);
             }
         }
-        if !self.spec.is_m5_family() && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64 {
+        if !self.spec.is_m5_family() && self.sgx_size >= (regs::SGX_G17_GATING_CTRL + 4) as u64 {
             // SAFETY: bounds checked above.
             unsafe {
                 let p = self.sgx_base.add(regs::SGX_G17_GATING_CTRL).cast::<u32>();
@@ -11367,10 +11365,26 @@ impl Firmware {
         Ok(ClientOpenGuard(self.clone()))
     }
 
-    /// Only the audited chip and platform pairs expose Stage A controls.
-    #[inline]
-    pub(crate) fn stage_a_supported(&self) -> bool {
-        crate::sleep::supported(self.spec) && shim::stage_a_supported(self.spec.is_classic())
+    // Classic captures its fabric before RTKit starts. Check live peers only after boot.
+    fn stage_a_mmio_supported(&self) -> bool {
+        let asc = if self.asc_base.is_null() { 0 } else { self.asc_size };
+        let sgx = if self.sgx_base.is_null() { 0 } else { self.sgx_size };
+        cfg!(CONFIG_APPLE_SOC_SLEEP)
+            && crate::sleep::supported(self.spec)
+            && crate::sleep::mmio_supported(self.spec, asc, sgx)
+    }
+
+    fn stage_a_supported(&self) -> bool {
+        self.stage_a_mmio_supported()
+            && shim::stage_a_supported(
+                self.raw_dev,
+                self.spec.is_classic(),
+                crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role)),
+            )
+    }
+
+    pub(crate) fn stage_a_available(&self) -> bool {
+        self.stage_a_supported() && self.stage_a.lock().can_restart(self.spec)
     }
 
     /// Snapshot every active-client, VM, kick, quarantine, leak, and recovery counter.
@@ -11470,18 +11484,15 @@ impl Firmware {
     }
 
     fn stage_a_register_stop(&self) -> Result<*mut c_void> {
+        if !self.stage_a_mmio_supported() {
+            return Err(ENODEV);
+        }
         let peers = crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role));
         let null = core::ptr::null_mut();
         if self.spec.is_classic() {
             return shim::sleep_commit_prepare(self.raw_dev, peers, null, null);
         }
 
-        if self.sgx_base.is_null()
-            || self.sgx_size <= (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64
-            || peers.iter().any(|p| p.rtk.is_null() || p.mbox.is_null())
-        {
-            return Err(ENODEV);
-        }
         // Workers are joined and admission is closed. No queued reply may name a
         // queue record from the old session after its backing has been released.
         let ack = self.channel_acks.lock();
@@ -11915,7 +11926,8 @@ impl Firmware {
             return;
         }
         // Driver data drops before devres. Drain sysfs callbacks while Firmware is live.
-        if self.stage_a_supported() {
+        // The sleep mailbox may have been lost since registration.
+        if !self.raw_dev.is_null() {
             shim::stage_a_sysfs_unregister(self.raw_dev);
         }
         let was_healthy = self.healthy.swap(false, Ordering::AcqRel);
@@ -12061,7 +12073,7 @@ impl Firmware {
             if !is_classic
                 && !self.spec.is_m5_family()
                 && !self.sgx_base.is_null()
-                && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64
+                && self.sgx_size >= (regs::SGX_G17_GATING_CTRL + 4) as u64
             {
                 // SAFETY: bounds checked above.
                 unsafe {
@@ -12081,7 +12093,7 @@ impl Firmware {
         if !is_classic
             && self.spec.has_flag(CHIP_F_FABRIC_BRIDGE)
             && !self.sgx_base.is_null()
-            && self.sgx_size > (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64
+            && self.sgx_size >= (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64
         {
             for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
                 // SAFETY: bounds checked above.

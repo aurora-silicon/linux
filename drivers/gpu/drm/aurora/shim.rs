@@ -77,7 +77,11 @@ extern "C" {
     fn aurora_shim_sleep_power_raise(dev: *mut bindings::device, saved: u32) -> i32;
     fn aurora_shim_sleep_power_auto_on(dev: *mut bindings::device, saved: u32) -> i32;
     fn aurora_shim_rtkit_sleep_return(rtk: *mut bindings::apple_rtkit, cpu: *mut u8) -> i32;
-    fn aurora_shim_stage_a_supported(classic: bool) -> bool;
+    fn aurora_shim_stage_a_supported(
+        dev: *mut bindings::device,
+        classic: bool,
+        peers: *const SleepPeer,
+    ) -> bool;
     fn aurora_shim_g17_pmp_restore(dev: *mut bindings::device) -> i32;
     fn aurora_shim_clpc_quiesce(ctx: *mut ClpcCtx);
     fn aurora_shim_stage_a_sysfs_unregister(dev: *mut bindings::device);
@@ -2112,9 +2116,13 @@ pub(crate) fn g17_pmp_restore(dev: *mut bindings::device) -> Result {
     to_result(unsafe { aurora_shim_g17_pmp_restore(dev) })
 }
 
-pub(crate) fn stage_a_supported(classic: bool) -> bool {
-    // SAFETY: checks the platform compatible and kernel configuration.
-    unsafe { aurora_shim_stage_a_supported(classic) }
+pub(crate) fn stage_a_supported(
+    dev: *mut bindings::device,
+    classic: bool,
+    peers: [SleepPeer; 2],
+) -> bool {
+    // SAFETY: the bound device owns both records' handles. The check retains no pointers.
+    unsafe { aurora_shim_stage_a_supported(dev, classic, peers.as_ptr()) }
 }
 
 pub(crate) fn clpc_quiesce(ctx: *mut ClpcCtx) {
