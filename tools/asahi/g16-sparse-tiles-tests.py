@@ -124,6 +124,12 @@ mod g17 {
     }
 }
 
+mod mmu {
+    pub fn idle_vm_reclaim_feature() -> u64 {
+        0
+    }
+}
+
 mod hw {
     pub mod sizes {
         pub const TILE_BUFFER_48K: u32 = 48 * 1024;

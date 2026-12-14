@@ -24,8 +24,8 @@
 //! - [`Gpu`] implements [`crate::gpu::Gpu`]: GET_PARAMS identity, VM creation (`new_vm`),
 //!   queues (`new_queue`, see [`queue`]) and timestamp buffers.
 //! - User VMs are shared-layer [`mmu::Vm`]s on a [`mmu::Uat::new_adopted`] UAT with tracked
-//!   status ([`mmu::Vm::with_tracked_status`]); `file.rs` handles VM_BIND, GEM, syncobjs,
-//!   VM_STATUS(_MIRROR) and MADVISE.
+//!   status and idle-VM residency reclaim ([`mmu::Vm::with_status`]); `file.rs` handles VM_BIND,
+//!   GEM, syncobjs, VM_STATUS(_MIRROR), GEM_RESIDENCY and MADVISE.
 //!
 //! # Locking
 //!
@@ -1149,10 +1149,6 @@ impl gpu::Gpu for Gpu {
     /// G16 programs no fault mode into the firmware: an unmapped shader access behaves as the
     /// firmware's default fault mode makes it. `fault_control` (default 0xb) stays the opt-out.
     fn soft_faults(&self) -> bool {
-        true
-    }
-
-    fn prepare_new_objects(&self) -> bool {
         true
     }
 

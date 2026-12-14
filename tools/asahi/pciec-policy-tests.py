@@ -2925,6 +2925,8 @@ static bool apple_cio_recovering(struct apple_cio *acio)
 {
     return acio->resume_recovery_active;
 }
+/* linux#6133: WAKE re-exposes the idle-port standby domain. */
+static void apple_cio_standby_start(struct apple_cio *acio) { (void)acio; }
 static int apple_cio_stop(struct apple_cio *acio, enum apple_cio_awake awake)
 {
     (void)awake;

@@ -31,7 +31,9 @@
 #include <core/option.h>
 #include <subdev/acr.h>
 #include <subdev/bar.h>
+#include <subdev/bios.h>
 #include <subdev/bios/extdev.h>
+#include <subdev/bios/vfe.h>
 #include <subdev/devinit.h>
 #include <subdev/gsp.h>
 #include <subdev/iccsense.h>
@@ -412,6 +414,18 @@ gp102_pmu_parse_init_msg(struct gp102_pmu *gp102)
 	nvkm_done(gp102->ss_mem);
 }
 
+static bool
+gp102_pmu_device_lost(struct nvkm_device *device)
+{
+	if (nvkm_device_is_gone(device))
+		return true;
+	if (nvkm_rd32(device, 0x000000) != ~0U)
+		return false;
+
+	nvkm_device_mark_gone(device);
+	return true;
+}
+
 static void
 gp102_pmu_restore_preos(struct gp102_pmu *gp102)
 {
@@ -422,7 +436,7 @@ gp102_pmu_restore_preos(struct gp102_pmu *gp102)
 	gp102_nafll_fini(&gp102->nafll);
 	gp102->rtos_ready = false;
 
-	if (gp102->falcon_held) {
+	if (gp102->falcon_held && !gp102_pmu_device_lost(device)) {
 		u32 sctl_pre = nvkm_falcon_rd32(falcon, 0x240);
 		u32 eng_pre = nvkm_falcon_rd32(falcon, 0x3c0);
 		u32 sctl_post, cpuctl_post, eng_post;
@@ -436,12 +450,192 @@ gp102_pmu_restore_preos(struct gp102_pmu *gp102)
 		nvkm_info(subdev,
 			  "PMU reset_eng diag: sctl %08x->%08x eng %08x->%08x cpuctl=%08x\n",
 			  sctl_pre, sctl_post, eng_pre, eng_post, cpuctl_post);
+	}
+
+	if (gp102->falcon_held) {
 		nvkm_falcon_put(falcon, subdev);
 		gp102->falcon_held = false;
 	}
 
-	if (nvkm_rd32(device, 0x000000) != 0xffffffffU)
+	if (!gp102_pmu_device_lost(device))
 		nvkm_devinit_preos(device->devinit);
+}
+
+static void gp102_pmu_fini(struct nvkm_pmu *pmu);
+
+static int
+gp102_pmu_vfe_var_cmd(struct nvkm_pmu *pmu, u8 command, u32 scratch)
+{
+	struct nv_pmu_rpc_perf_board_obj_grp_cmd *rpc;
+	const u32 size = struct_size(rpc, scratch, scratch / 4);
+	int ret;
+
+	rpc = kzalloc(size, GFP_KERNEL);
+	if (!rpc)
+		return -ENOMEM;
+
+	rpc->hdr.unit_id = NV_PMU_UNIT_PERF;
+	rpc->hdr.function = NV_PMU_PERF_RPC_BOARD_OBJ_GRP_CMD;
+	rpc->class_id = NV_PMU_PERF_CLASS_VFE_VAR;
+	rpc->command = command;
+
+	ret = gp102_pmu_rpc(pmu, NV_PMU_UNIT_PERF, rpc, size);
+	if (!ret && rpc->hdr.flcn_status) {
+		nvkm_debug(&pmu->subdev, "VFE_VAR cmd %u: flcn_status=0x%02x\n",
+			   command, rpc->hdr.flcn_status);
+		ret = -EIO;
+	}
+
+	kfree(rpc);
+	return ret;
+}
+
+/* Write a group header naming object 0 only; leaves the object zeroed. */
+static void
+gp102_pmu_vfe_var_hdr(struct gp102_pmu *gp102, u32 off, u32 obj_size)
+{
+	nvkm_fo64(gp102->ss_mem, off, 0, (NV_PMU_VFE_VAR_HDR_SIZE + obj_size) / 8);
+	nvkm_kmap(gp102->ss_mem);
+	nvkm_wo32(gp102->ss_mem, off + 0x00, NV_PMU_BOARD_OBJ_GRP_TYPE_E255 |
+					     NV_PMU_PERF_CLASS_VFE_VAR << 16);
+	nvkm_wo32(gp102->ss_mem, off + 0x04, 1); /* object slots */
+	nvkm_wo32(gp102->ss_mem, off + 0x08, BIT(0)); /* object mask */
+	nvkm_wo32(gp102->ss_mem, off + NV_PMU_VFE_VAR_HDR_SIZE,
+		  NV_PMU_VFE_VAR_TYPE_FUSE);
+	nvkm_done(gp102->ss_mem);
+}
+
+static void
+gp102_pmu_vfe_fuse_seg(struct gp102_pmu *gp102, u32 off,
+		       const struct nvbios_vfield *vf)
+{
+	nvkm_wo32(gp102->ss_mem, off + 0x00, 1); /* one segment */
+	nvkm_wo32(gp102->ss_mem, off + 0x04, 1); /* a register */
+	nvkm_wo32(gp102->ss_mem, off + 0x08, vf->lo | (u32)vf->hi << 8);
+	nvkm_wo32(gp102->ss_mem, off + 0x0c, vf->addr);
+}
+
+/* Both the returned version and the firmware's check must agree. */
+static bool
+gp102_pmu_vfe_fuse_valid(const struct nvbios_vfe_fuse *fuse, u32 ver, u32 raw, s32 val)
+{
+	/*
+	 * Only unsigned, unity-scale readings have a verified conversion.
+	 * Widen before adding the signed offset so a wrap cannot turn an
+	 * inconsistent reply into an apparently valid speed bin.
+	 */
+	if (fuse->is_signed || fuse->scale != 0x1000)
+		return false;
+	if (raw >= BIT_ULL(fuse->val.hi - fuse->val.lo + 1) ||
+	    (s64)raw + fuse->offset != val)
+		return false;
+
+	return (ver & 0xff) == fuse->expected_ver && !(ver & 0xff00) &&
+	       raw && nvbios_vfe_fuse_valid(fuse, val);
+}
+
+static int
+gp102_pmu_vfe_fuse_read(struct gp102_pmu *gp102, u8 idx,
+			const struct nvbios_vfe_fuse *fuse, s32 *val)
+{
+	struct nvkm_pmu *pmu = &gp102->base;
+	struct nvkm_subdev *subdev = &pmu->subdev;
+	struct nvkm_bar *bar = subdev->device->bar;
+	u32 off = NV_PMU_SS_OFF_VFE_VAR_SET;
+	u32 eff, raw, ver;
+	int ret;
+
+	if (gp102_pmu_device_lost(subdev->device))
+		return -ENODEV;
+	gp102_pmu_vfe_var_hdr(gp102, off, NV_PMU_VFE_VAR_SET_SIZE);
+	off += NV_PMU_VFE_VAR_HDR_SIZE;
+	nvkm_kmap(gp102->ss_mem);
+	nvkm_wo32(gp102->ss_mem, off + 0x004, fuse->rmin);
+	nvkm_wo32(gp102->ss_mem, off + 0x008, fuse->rmax);
+	nvkm_wo32(gp102->ss_mem, off + 0x144, fuse->is_signed);
+	nvkm_wo32(gp102->ss_mem, off + 0x148, fuse->def);
+	nvkm_wo32(gp102->ss_mem, off + 0x14c, fuse->is_signed |
+					      (u32)fuse->expected_ver << 8 |
+					      BIT(24)); /* check version */
+	nvkm_wo32(gp102->ss_mem, off + 0x150, (u32)fuse->use_default << 8);
+	nvkm_wo32(gp102->ss_mem, off + 0x154, fuse->scale);
+	nvkm_wo32(gp102->ss_mem, off + 0x158, fuse->offset);
+	nvkm_wo32(gp102->ss_mem, off + 0x15c, fuse->val.id |
+					      (u32)fuse->ver.id << 8);
+	gp102_pmu_vfe_fuse_seg(gp102, off + 0x160, &fuse->val);
+	gp102_pmu_vfe_fuse_seg(gp102, off + 0x1a0, &fuse->ver);
+	nvkm_done(gp102->ss_mem);
+	nvkm_bar_flush(bar);
+
+	ret = gp102_pmu_vfe_var_cmd(pmu, NV_PMU_BOARD_OBJ_GRP_CMD_SET,
+				    NV_PMU_VFE_VAR_SET_SIZE);
+	if (ret)
+		return ret;
+
+	if (gp102_pmu_device_lost(subdev->device))
+		return -ENODEV;
+	off = NV_PMU_SS_OFF_VFE_VAR_STATUS;
+	gp102_pmu_vfe_var_hdr(gp102, off, NV_PMU_VFE_VAR_STATUS_SIZE);
+	nvkm_bar_flush(bar);
+
+	ret = gp102_pmu_vfe_var_cmd(pmu, NV_PMU_BOARD_OBJ_GRP_CMD_GET_STATUS,
+				    NV_PMU_VFE_VAR_STATUS_SIZE);
+	if (ret)
+		return ret;
+
+	if (gp102_pmu_device_lost(subdev->device))
+		return -ENODEV;
+	off += NV_PMU_VFE_VAR_HDR_SIZE;
+	nvkm_kmap(gp102->ss_mem);
+	eff = nvkm_ro32(gp102->ss_mem, off + 0x10);
+	raw = nvkm_ro32(gp102->ss_mem, off + 0x18);
+	ver = nvkm_ro32(gp102->ss_mem, off + 0x1c);
+	nvkm_done(gp102->ss_mem);
+
+	nvkm_debug(subdev, "VFE var %u version %u/%u%s\n",
+		   idx, ver & 0xff, fuse->expected_ver,
+		   ver & 0xff00 ? ", mismatch" : "");
+
+	/*
+	 * The V/F curve trusts this value with the core voltage, so a read
+	 * that is not plainly good keeps the worst-bin curve instead.
+	 */
+	if (!gp102_pmu_vfe_fuse_valid(fuse, ver, raw, eff))
+		return -ERANGE;
+
+	*val = eff;
+	return 0;
+}
+
+/*
+ * The speed-bin fuse that selects this GPU's V/F curve is only readable by
+ * the PMU.  Without it the VFE evaluator assumes the slowest bin.
+ */
+static void
+gp102_pmu_vfe_fuses(struct gp102_pmu *gp102)
+{
+	struct nvkm_subdev *subdev = &gp102->base.subdev;
+	struct nvkm_bios *bios = subdev->device->bios;
+	struct nvbios_vfe_fuse fuse;
+	int ret;
+	s32 val;
+	u8 i;
+
+	for (i = 0; (ret = nvbios_vfe_fuse_parse(bios, i, &fuse)) != -ENOENT; i++) {
+		if (ret)
+			continue;
+
+		ret = gp102_pmu_vfe_fuse_read(gp102, i, &fuse, &val);
+		if (!ret)
+			ret = nvbios_vfe_set_fuse_val(bios, i, val);
+		if (ret) {
+			nvbios_vfe_clear_fuse_vals(bios);
+			nvkm_warn(subdev, "VFE fuse %u unreadable (%d); assuming slowest speed bin\n",
+				  i, ret);
+			return;
+		}
+		nvkm_info(subdev, "using validated VFE fuse %u\n", i);
+	}
 }
 
 static int
@@ -456,6 +650,9 @@ gp102_pmu_init(struct nvkm_pmu *pmu)
 	s64 elapsed;
 	u64 ss_va;
 	int ret;
+
+	/* A resume that falls back to PRE_OS must drop the previous curve. */
+	nvbios_vfe_clear_fuse_vals(device->bios);
 
 	if (!nvkm_acr_managed_falcon(device, NVKM_ACR_LSF_PMU)) {
 		nvkm_debug(subdev, "PMU not ACR-managed; leaving PRE_OS active\n");
@@ -593,6 +790,13 @@ gp102_pmu_init(struct nvkm_pmu *pmu)
 		return ret;
 	}
 
+	gp102_pmu_vfe_fuses(gp102);
+	if (gp102_pmu_device_lost(device)) {
+		nvbios_vfe_clear_fuse_vals(device->bios);
+		gp102_pmu_fini(pmu);
+		return -ENODEV;
+	}
+
 	ret = gp102_nafll_init(&gp102->nafll, pmu, gp102->ss_mem,
 			       gp102->app_version);
 	if (ret)
@@ -623,19 +827,26 @@ gp102_pmu_detach_rtos(struct gp102_pmu *gp102)
 		.hdr.function = 0x01,
 		.b_halt = 0,
 	};
-	u32 plm_pre = nvkm_falcon_rd32(falcon, 0x3c4);
-	u32 plm_post;
+	u32 plm;
 	int ret;
 
 	ret = gp102_pmu_rpc_q(pmu, 0, NV_PMU_UNIT_INIT_DGPU,
 			      &drpc, sizeof(drpc));
-	plm_post = nvkm_falcon_rd32(falcon, 0x3c4);
+	if (ret || drpc.hdr.flcn_status || !drpc.hdr.exec_time_pmu_ns) {
+		nvkm_error(subdev, "PMU DETACH incomplete: ret=%d status=%u ns=%u\n",
+			   ret, drpc.hdr.flcn_status, drpc.hdr.exec_time_pmu_ns);
+		return;
+	}
+	if (gp102_pmu_device_lost(subdev->device))
+		return;
+	plm = nvkm_falcon_rd32(falcon, 0x3c4);
+	if (plm == ~0U)
+		return;
 	nvkm_debug(subdev,
-		   "PMU DETACH HPQ ret=%d st=0x%02x ns=%u plm=0x%08x->0x%08x\n",
-		   ret, drpc.hdr.flcn_status, drpc.hdr.exec_time_pmu_ns,
-		   plm_pre, plm_post);
+		   "PMU DETACH HPQ ret=%d st=0x%02x ns=%u plm=0x%08x\n",
+		   ret, drpc.hdr.flcn_status, drpc.hdr.exec_time_pmu_ns, plm);
 
-	if ((plm_post & 0x00000010U) != 0U) {
+	if (plm & BIT(4)) {
 		nvkm_falcon_wr32(falcon, 0x0a4, 0x00000001);
 		nvkm_falcon_wr32(falcon, 0x058, 0x00000001);
 		nvkm_falcon_wr32(falcon, 0x004, 0x00000008);
@@ -660,7 +871,8 @@ gp102_pmu_fini(struct nvkm_pmu *pmu)
 	struct nvkm_subdev *subdev = &pmu->subdev;
 	struct nvkm_falcon *falcon = &pmu->falcon;
 
-	if (gp102->rtos_ready && gp102->falcon_held)
+	if (gp102->rtos_ready && gp102->falcon_held &&
+	    !nvkm_device_is_gone(subdev->device))
 		gp102_pmu_detach_rtos(gp102);
 
 	gp102_nafll_fini(&gp102->nafll);
@@ -670,7 +882,8 @@ gp102_pmu_fini(struct nvkm_pmu *pmu)
 	flush_work(&pmu->recv.work);
 
 	if (gp102->falcon_held) {
-		nvkm_falcon_wr32(falcon, 0x014, 0xffffffff);
+		if (!gp102_pmu_device_lost(subdev->device))
+			nvkm_falcon_wr32(falcon, 0x014, 0xffffffff);
 		nvkm_falcon_put(falcon, subdev);
 		gp102->falcon_held = false;
 	}
@@ -723,7 +936,7 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 
 	mutex_lock(&gp102->rpc_mutex);
 
-	if (!gp102->rtos_ready) {
+	if (!gp102->rtos_ready || gp102_pmu_device_lost(device)) {
 		ret = -ENODEV;
 		goto out;
 	}
@@ -760,12 +973,13 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 	cmd.rpc_dmem_ptr = (u32)fhdr.heap_offset + hdr_bytes;
 
 	/*
-	 * GP10x 580 LS PMU CLK and VOLT tasks expect the inline FBQ layout
-	 * where the unpadded length includes scratch and rpc_dmem_ptr is
-	 * relative to the FBQ slot.
+	 * GP10x 580 LS PMU CLK, VOLT, and PERF tasks expect the inline FBQ
+	 * layout where the unpadded length includes scratch and rpc_dmem_ptr
+	 * is relative to the FBQ slot.
 	 */
 	if (gp102->app_version == NV_PMU_APP_VERSION_GP10X_580 &&
-	    (unit_id == NV_PMU_UNIT_CLK || unit_id == NV_PMU_UNIT_VOLT)) {
+	    (unit_id == NV_PMU_UNIT_CLK || unit_id == NV_PMU_UNIT_VOLT ||
+	     unit_id == NV_PMU_UNIT_PERF)) {
 		fhdr.heap_size = hdr_bytes + rpc_size;
 		fhdr.heap_offset = 0;
 		cmd.hdr.ctrl_flags = BIT(0);
@@ -782,6 +996,10 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 	nvkm_wobj(gp102->ss_mem, elem_off + hdr_bytes, rpc, rpc_size);
 	nvkm_done(gp102->ss_mem);
 	nvkm_bar_flush(device->bar);
+	if (nvkm_device_is_gone(device)) {
+		ret = -ENODEV;
+		goto out;
+	}
 
 	next_head = (head + 1) % NV_PMU_FBQ_CMD_NUM_ELEMENTS;
 	nvkm_falcon_wr32(falcon, cmdq_reg, next_head);
@@ -798,6 +1016,10 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 			    (nvkm_falcon_rd32(falcon, 0x100) & 0x00000010))
 				break;
 		);
+		if (gp102_pmu_device_lost(device)) {
+			ret = -ENODEV;
+			goto out;
+		}
 		if (elapsed < 0 || mhead == mtail) {
 			nvkm_warn(subdev,
 				  "PMU RPC unit=0x%02x seq=%u timeout (cmdq=%u tail=%u msgq=%u/%u cpuctl=0x%08x exci=0x%08x mbox0=0x%08x mbox1=0x%08x bar0err=0x%08x fecs=%08x/%08x/%08x gpccs=%08x/%08x)\n",
@@ -1016,8 +1238,14 @@ gp102_pmu_power_mw(struct nvkm_pmu *pmu, u32 *mw)
 					  s->i2c_port, s->addr, mfg, die);
 				return -ENODEV;
 			}
-			(void)gp102_pmu_i2c_rd16(pmu, s->i2c_port, s->addr,
+			ret = gp102_pmu_i2c_rd16(pmu, s->i2c_port, s->addr,
 						 0x00, &cfg);
+			if (ret)
+				return ret;
+
+			if (!nvkm_iccsense_ina3221_valid(cfg, s->rail_mask))
+				return -ENODATA;
+
 			nvkm_info(subdev,
 				  "PMU I2C INA3221 verified on port %u addr 0x%02x (mfg=0x%04x die=0x%04x cfg=0x%04x rails=0x%x)\n",
 				  s->i2c_port, s->addr, mfg, die, cfg,

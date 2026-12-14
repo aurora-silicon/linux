@@ -205,6 +205,22 @@
 #include "hwmon-laptop.dtsi"
 
 &smc_hwmon {
+	/*
+	 * With one CPU loaded at a time for 10 seconds, its listed probe
+	 * warmed by 20 to 33 C, 14 to 25 C more than any other probe.
+	 * TVD0 responded to both CPU and GPU load; TVDG showed the
+	 * strongest response to GPU load.
+	 * Keep TCMb as the SoC temperature source; TVD0 is a separate probe.
+	 */
+	apple,temperature-labels = "TCMb:SoC Temperature",
+				   "Tm00:Core 0", "Tm0C:Core 1", "Tm0O:Core 2",
+				   "Tm0X:Core 3", "Tm0g:Core 4", "Tm0p:Core 5",
+				   "Tm1M:Core 6", "Tm1Y:Core 7", "Tm1k:Core 8",
+				   "Tm1x:Core 9", "Tm29:Core 10", "Tm2L:Core 11",
+				   "Tp00:Core 12", "Tp0C:Core 13", "Tp0O:Core 14",
+				   "Tp0X:Core 15", "Tp0g:Core 16", "Tp0p:Core 17",
+				   "TVD0:SoC Die Probe", "TVDG:GPU Temperature";
+
 	/delete-node/ temperature-th0x;
 	/delete-node/ temperature-tb0t;
 	/delete-node/ temperature-tchp;

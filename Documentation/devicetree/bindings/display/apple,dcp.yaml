@@ -550,6 +550,24 @@ properties:
           - description: Bottom-right corner radius
           - description: Bottom-left corner radius
 
+  apple,panel-corner-exponent:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: |
+      Optional superellipse exponent for outer rounded display corners,
+      expressed in thousandths (milli-units). The corner boundary is
+      inscribed in [0, R] x [0, R] (tangent to both straight edges at
+      (R, 0) and (0, R)) via |(R - x)/R|^p + |(R - y)/R|^p = 1 with
+      R = apple,panel-corner-radius and p = exponent / 1000.
+
+      2000 (default when omitted) represents a pure circular arc (p = 2.0);
+      values above 2000 describe continuous-curvature (squircle) corners
+      that sit closer to the corner vertex at 45 degrees while remaining
+      bounded within [0, R] x [0, R] so circular clearance at R is a
+      conservative upper bound for all valid exponents.
+    minimum: 2000
+    maximum: 10000
+    default: 2000
+
   apple,panel-safe-insets:
     $ref: /schemas/types.yaml#/definitions/uint32-array
     description:

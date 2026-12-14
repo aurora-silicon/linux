@@ -173,6 +173,14 @@ static int gp100_bios_therm_policy_rated_c(struct nvkm_bios *bios)
 	return fake_policy_c;
 }
 
+enum gp100_clk_src_mode {
+	GP100_SRC_NAFLL = 0,
+	GP100_SRC_SPPLL0,
+	GP100_SRC_GPCPLL,
+	GP100_SRC_PMU_NAFLL,
+	GP100_SRC_UNKNOWN,
+};
+
 struct nvkm_clk { struct nvkm_subdev subdev; u32 base_khz; u32 boost_khz; };
 struct gp100_clk {
 	struct nvkm_clk base;
@@ -180,6 +188,7 @@ struct gp100_clk {
 	u32 hw_max_khz;
 	u32 base_gpc_khz;
 	u32 cur_khz;
+	enum gp100_clk_src_mode cur_src;
 	int therm_target_c;
 	int therm_throttle_c;
 	int therm_hyst_c;
@@ -196,6 +205,14 @@ struct gp100_clk {
 	bool pin_up_failed;
 	bool pmu_nafll;
 };
+
+static u32 gp100_clk_therm_recover_khz(struct gp100_clk *clk, u32 next_cap,
+				       int temp_c)
+{
+	(void)clk;
+	(void)temp_c;
+	return next_cap;
+}
 
 static void gp100_clk_update_nafll_therm_cap_locked(struct gp100_clk *clk,
 						    int temp_c, u32 floor_khz)

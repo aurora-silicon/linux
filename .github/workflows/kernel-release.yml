@@ -5,9 +5,11 @@
 #   aurora-nightly  prerelease, daily from main when main moved since the last nightly
 #   v*              immutable stable release, built from a tag on main
 #
-# A running edge or nightly build always finishes and publishes; a newer one
-# waits, and only the newest waiting build is kept. Publishing never runs twice
-# at once for a channel and never moves a channel tag backwards.
+# For main-branch pushes (aurora-edge), a newer push cancels any superseded
+# queued plan or running build so only the newest commit builds; an in-flight
+# publish still finishes atomically. Nightly builds finish and keep only the
+# newest waiting build. Publishing never runs twice at once for a channel and
+# never moves a channel tag backwards.
 #
 # workflow_dispatch builds without publishing (publish: none) or publishes
 # one rolling channel by hand (publish: edge | nightly). Pull requests that
@@ -71,6 +73,9 @@ env:
 jobs:
   plan:
     runs-on: ubuntu-slim
+    concurrency:
+      group: kernel-release-plan-${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     outputs:
       channel: ${{ steps.plan.outputs.channel }}
       sha: ${{ steps.plan.outputs.sha }}
@@ -155,7 +160,7 @@ jobs:
     timeout-minutes: 345
     concurrency:
       group: kernel-release-build-${{ (needs.plan.outputs.channel == 'edge' || needs.plan.outputs.channel == 'nightly') && needs.plan.outputs.channel || github.run_id }}
-      cancel-in-progress: false
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -179,12 +184,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             bc bison flex libelf-dev libssl-dev libdw-dev zlib1g-dev cmake \
             ccache cpio kmod rsync zstd xz-utils python3 \
-            fakeroot libarchive-tools
-
-      - name: Install makepkg (for make pacman-pkg)
-        continue-on-error: true
-        # makepkg looks pacman up at start and exits without it.
-        run: sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 makepkg pacman-package-manager
+            fakeroot libarchive-tools bsdextrautils makepkg pacman-package-manager
+          command -v hexdump
+          command -v makepkg
+          command -v pacman
 
       - name: Install Rust
         run: |
@@ -392,6 +395,11 @@ jobs:
           artifact-ids: ${{ needs.build.outputs.artifact || 'missing' }}
           path: dist
 
+      - name: Verify the downloaded release contents
+        env:
+          PKGBASE: ${{ needs.plan.outputs.pkgbase }}
+        run: bash .github/scripts/kernel-smoke-packages.sh dist "$PKGBASE"
+
       - name: Check shard logs against the built kernel
         shell: bash
         env:
@@ -472,7 +480,7 @@ jobs:
 
           Modules are signed with a key generated for this build only and discarded after it (certificate: \`module-signing-cert-$krel.der\`). These are not the lab-signed fleet kits.
 
-          Assets: \`Image-$krel.gz\`, \`modules-$krel.tar.zst\` (/lib/modules tree), \`dtbs-$krel.tar.zst\`, \`config-$krel\`, \`System.map-$krel\`, Arch packages (\`make pacman-pkg\`, when they built) and \`SHA256SUMS\`.
+          Assets: \`Image-$krel.gz\`, \`modules-$krel.tar.zst\` (/lib/modules tree), \`dtbs-$krel.tar.zst\`, \`config-$krel\`, \`System.map-$krel\`, Arch runtime and headers packages, and \`SHA256SUMS\`.
 
           With EFI zboot and Zstandard, \`zboot-$krel.efi\` is the unsigned kernel input for UKI builders.
 

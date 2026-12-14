@@ -81,6 +81,76 @@ class ZbootRelease(unittest.TestCase):
             self.stage(False)
 
 
+class ReleasePackages(unittest.TestCase):
+    def test_efi_release_asset(self):
+        base = 'linux-aurora-edge-bin'
+        files = ('kernel.release', 'source.commit', 'Image-test.gz', 'config-test',
+                 'System.map-test', 'modules-test.tar.zst', 'dtbs-test.tar.zst',
+                 'module-signing-cert-test.der', f'{base}-1.pkg.tar.zst',
+                 f'{base}-headers-1.pkg.tar.zst')
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            for name in files:
+                (out / name).write_text('test\n')
+            (out / 'config-test').write_text('CONFIG_EFI_ZBOOT=y\nCONFIG_KERNEL_ZSTD=y\n')
+
+            def check(ok):
+                result = subprocess.run(['bash', str(HERE / 'kernel-smoke-packages.sh'), tmp, base],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+
+            wrapper = out / 'zboot-test.efi'
+            wrapper.write_bytes(b'efi')
+            (out / 'SHA256SUMS').write_text(''.join(
+                f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in out.iterdir()))
+            check(True)
+            wrapper.write_bytes(b'wrong')
+            check(False)
+            wrapper.unlink()
+            check(False)
+
+    def test_required_assets(self):
+        base = 'linux-aurora-edge-bin'
+        version = '7.3.0_aurora_edge-123-aarch64.pkg.tar.zst'
+        runtime = f'{base}-{version}'
+        headers = f'{base}-headers-{version}'
+        files = ['kernel.release', 'source.commit', 'Image-test.gz', 'config-test',
+                 'System.map-test', 'modules-test.tar.zst', 'dtbs-test.tar.zst',
+                 'module-signing-cert-test.der', runtime, headers]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+
+            def check(ok):
+                result = subprocess.run(['bash', str(HERE / 'kernel-smoke-packages.sh'), tmp, base],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+
+            for name in files:
+                (out / name).write_text('test\n')
+            digest = hashlib.sha256(b'test\n').hexdigest()
+            (out / 'SHA256SUMS').write_text(''.join(f'{digest}  {f}\n' for f in files))
+            check(True)
+            for name in files + ['SHA256SUMS']:
+                with self.subTest(missing=name):
+                    path = out / name
+                    data = path.read_bytes()
+                    path.unlink()
+                    check(False)
+                    path.write_bytes(data)
+            (out / runtime).write_bytes(b'')
+            check(False)
+            (out / runtime).write_text('different\n')
+            check(False)
+            (out / runtime).write_text('test\n')
+            other = headers.replace('-123-', '-124-')
+            (out / other).write_text('test\n')
+            with (out / 'SHA256SUMS').open('a') as sums:
+                sums.write(f'{digest}  {other}\n')
+            check(False)
+            (out / headers).unlink()
+            check(False)
+
+
 class SmokeGate(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
