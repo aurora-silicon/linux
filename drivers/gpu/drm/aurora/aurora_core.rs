@@ -7141,6 +7141,49 @@ mod tests {
         assert_eq!(prio, 1);
     }
 
+    /// Capacity-derived `uclamp_min` steering for blocking syncobj waiters and backlog workers:
+    /// preserves 512 on symmetric CPUs and systems whose non-top cores already sit below 512,
+    /// while exceeding higher non-top capacities (such as M5 Max's 794-capacity M-cores) with
+    /// thermal headroom below top capacity (1024).
+    #[test]
+    fn test_top_cpu_util_min() {
+        use fw::{backlog_cpu_util_min, top_cpu_util_min, WAIT_UTIL_MIN_BASE, WAIT_UTIL_MIN_CAP};
+        /* Symmetric or degenerate capacity tables fall back to 512, with no backlog override. */
+        assert_eq!(top_cpu_util_min(0, 1024), WAIT_UTIL_MIN_BASE);
+        assert_eq!(top_cpu_util_min(0, 0), WAIT_UTIL_MIN_BASE);
+        assert_eq!(top_cpu_util_min(1024, 1024), WAIT_UTIL_MIN_BASE);
+        assert_eq!(backlog_cpu_util_min(0, 1024), 0);
+        assert_eq!(backlog_cpu_util_min(1024, 1024), 0);
+
+        /* Non-top capacities below 512 (e.g. E-cores at 456 or 510 vs 1024) keep 512. */
+        assert_eq!(top_cpu_util_min(456, 1024), 512);
+        assert_eq!(top_cpu_util_min(510, 1024), 512);
+        assert_eq!(backlog_cpu_util_min(456, 1024), 512);
+
+        /* M5 Max (M-cores 794 vs P/Super-cores 1024): strictly above 794, capped at 896 < 1024. */
+        let m5 = top_cpu_util_min(794, 1024);
+        assert_eq!(m5, WAIT_UTIL_MIN_CAP);
+        assert!(m5 > 794 && m5 < 1024);
+        assert_eq!(backlog_cpu_util_min(794, 1024), WAIT_UTIL_MIN_CAP);
+
+        /* Intermediate and high non-top capacities always stay strictly above non-top and <= top. */
+        assert_eq!(top_cpu_util_min(512, 1024), 768);
+        assert_eq!(top_cpu_util_min(600, 1024), 812);
+        assert_eq!(top_cpu_util_min(920, 1024), 921);
+        assert_eq!(top_cpu_util_min(1023, 1024), 1024);
+        assert_eq!(top_cpu_util_min(300, 500), 301);
+
+        /* Live host/KUnit capacity lookup produces valid bounds and a legal uclamp value. */
+        let (non_top, top) = shim::cpu_capacity_bounds();
+        assert!(top <= 1024);
+        assert!(non_top <= top);
+        let live = top_cpu_util_min(non_top, top);
+        assert!(live >= WAIT_UTIL_MIN_BASE && live <= 1024);
+        if non_top > 0 && non_top < top {
+            assert!(live > non_top);
+        }
+    }
+
     /// GPU memory is admitted with stock's limits for user VMs without idle reclaim (memacct.rs
     /// `Ledger::admit`): a user object, a GEM object or a userptr, stays within half of RAM per
     /// client and 67% per device, counting user objects only, and a refusal takes nothing. Kernel

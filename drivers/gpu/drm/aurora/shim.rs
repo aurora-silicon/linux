@@ -211,6 +211,7 @@ extern "C" {
     fn aurora_shim_backlog_alloc(
         fn_cb: unsafe extern "C" fn(*mut c_void),
         ctx: *mut c_void,
+        util_min: u32,
     ) -> *mut c_void;
     #[cfg(CONFIG_KUNIT = "y")]
     fn aurora_shim_backlog_selftest(
@@ -317,6 +318,7 @@ extern "C" {
         rtk: *mut bindings::apple_rtkit,
         util_min: c_int,
     ) -> c_int;
+    fn aurora_shim_cpu_capacity_bounds(max_non_top_out: *mut u32, top_out: *mut u32);
     fn aurora_shim_module_try_get() -> bool;
     fn aurora_shim_userptr_pin(
         dev: *mut bindings::device,
@@ -1254,9 +1256,22 @@ impl Backlog {
     /// Run `fn_cb(ctx)` from the backlog's work, on a kthread worker of its own, bound to no CPU,
     /// at the lowest real-time priority, as stock's submission worker
     /// (`asahi_g17_rt_sub_create`, g17/rt_events.c:310-333). `None` when it cannot be made.
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new(fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void) -> Option<Self> {
+        Self::new_with_util_min(fn_cb, ctx, 0)
+    }
+
+    /// Like [`Self::new`], ensuring the kthread worker's `uclamp_min` is at least `util_min`
+    /// when non-zero and `CONFIG_UCLAMP_TASK` is enabled, so the scheduler steers it onto
+    /// top-capacity CPUs without pinning CPU affinity.
+    pub(crate) fn new_with_util_min(
+        fn_cb: unsafe extern "C" fn(*mut c_void),
+        ctx: *mut c_void,
+        util_min: u32,
+    ) -> Option<Self> {
         // SAFETY: the caller keeps `ctx` valid until `stop` returns.
-        core::ptr::NonNull::new(unsafe { aurora_shim_backlog_alloc(fn_cb, ctx) }).map(Self)
+        core::ptr::NonNull::new(unsafe { aurora_shim_backlog_alloc(fn_cb, ctx, util_min) })
+            .map(Self)
     }
 
     /// Run the function soon.
@@ -1773,6 +1788,15 @@ pub(crate) fn feed_qos_destroy(ctx: *mut FeedQosCtx) {
 pub(crate) fn rtkit_set_rx_util_min(rtk: *mut bindings::apple_rtkit, util_min: i32) -> i32 {
     // SAFETY: NULL is ignored; valid RTKit handle is live while caller holds it.
     unsafe { aurora_shim_rtkit_set_rx_util_min(rtk, util_min) }
+}
+
+/// Asymmetric CPU capacity bounds `(max_non_top, top)` on the 0..1024 scale across possible CPUs.
+/// On symmetric systems `max_non_top` is `0`.
+pub(crate) fn cpu_capacity_bounds() -> (u32, u32) {
+    let (mut max_non_top, mut top) = (0u32, 0u32);
+    // SAFETY: both out-pointers are valid for the duration of the call.
+    unsafe { aurora_shim_cpu_capacity_bounds(&mut max_non_top, &mut top) };
+    (max_non_top, top)
 }
 
 pub(crate) struct UserptrPin {

@@ -8439,8 +8439,12 @@ impl Queue {
             u32::MAX,
             Some(watch),
         );
-        let worker =
-            shim::Backlog::new(backlog_work, Arc::as_ptr(&q).cast_mut().cast()).ok_or(ENOMEM)?;
+        let worker = shim::Backlog::new_with_util_min(
+            backlog_work,
+            Arc::as_ptr(&q).cast_mut().cast(),
+            q.fw.backlog_util_min(),
+        )
+        .ok_or(ENOMEM)?;
         /* G17P: work a restart kept is held for the worker's decision (`settle_restart`). */
         if !q.spec.is_classic() && !q.spec.is_m5_family() {
             q.stamp_slot.set_replay_worker(worker.as_raw());
@@ -13205,7 +13209,7 @@ impl Queue {
             if let Some((util_min, duration_ms)) = self.fw.syncobj_wait_hint() {
                 file.set_syncobj_wait_hint(util_min, duration_ms);
             } else if burst && n == 1 {
-                file.set_syncobj_wait_hint(512, 8);
+                file.set_syncobj_wait_hint(self.fw.wait_util_min(), 8);
             }
         }
         Ok(Next::Done)

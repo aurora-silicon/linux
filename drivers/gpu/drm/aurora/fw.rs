@@ -1645,6 +1645,57 @@ impl FwObj {
     }
 }
 
+/// Base `uclamp_min` floor (half of `SCHED_CAPACITY_SCALE`) for syncobj wait hints on symmetric
+/// systems and systems whose non-top CPUs already sit below 512.
+pub(crate) const WAIT_UTIL_MIN_BASE: u32 = 512;
+/// Upper cap on the midpoint-derived `uclamp_min` floor (7/8 of `SCHED_CAPACITY_SCALE`), leaving
+/// thermal headroom below 1024 on top-capacity CPUs while still sitting strictly above non-top
+/// capacities like M5 Max's 794-capacity M-cores.
+pub(crate) const WAIT_UTIL_MIN_CAP: u32 = 896;
+
+/// Compute the `uclamp_min` floor that steers latency-sensitive GPU waiters and workers onto
+/// top-capacity CPUs on asymmetric systems from the machine's actual CPU capacities
+/// `(max_non_top, top)`, without chip or board gates.
+///
+/// On symmetric systems (`max_non_top == 0`) or when `max_non_top < 512`, returns `512` (capped
+/// below `top`). When `max_non_top >= 512` (e.g. 794 vs 1024 on M5 Max), picks the midpoint
+/// between `max_non_top` and `top`, capped at `896` (or `max_non_top + 1` if `max_non_top >= 896`),
+/// so `util_fits_cpu()` and `rt_task_fits_capacity()` reject non-top CPUs.
+pub(crate) const fn top_cpu_util_min(max_non_top: u32, top: u32) -> u32 {
+    if top == 0 || max_non_top == 0 || max_non_top >= top {
+        return WAIT_UTIL_MIN_BASE;
+    }
+    if max_non_top < WAIT_UTIL_MIN_BASE {
+        return if WAIT_UTIL_MIN_BASE < top {
+            WAIT_UTIL_MIN_BASE
+        } else {
+            max_non_top + 1
+        };
+    }
+    let mid = max_non_top + (top - max_non_top) / 2;
+    let capped = if mid > WAIT_UTIL_MIN_CAP {
+        WAIT_UTIL_MIN_CAP
+    } else {
+        mid
+    };
+    if capped > max_non_top {
+        capped
+    } else {
+        max_non_top + 1
+    }
+}
+
+/// Optional `uclamp_min` floor for `aurora_backlog` kthreads: non-zero only on asymmetric systems,
+/// where it matches [`top_cpu_util_min`] so the scheduler keeps the worker on top-capacity CPUs
+/// even if the RT default clamp sysctl is lowered.
+pub(crate) const fn backlog_cpu_util_min(max_non_top: u32, top: u32) -> u32 {
+    if top == 0 || max_non_top == 0 || max_non_top >= top {
+        0
+    } else {
+        top_cpu_util_min(max_non_top, top)
+    }
+}
+
 /// The firmware leaf of a write-combined object (`Firmware::alloc_fw_obj_wc_nosync`): uncached,
 /// writable by the GPU too when `gpu_accessible`.
 pub(crate) const fn fw_obj_wc_pte(gpu_accessible: bool) -> u64 {
@@ -3517,6 +3568,10 @@ pub(crate) struct Firmware {
     feed_work: AtomicU64,
     feed_applied: AtomicBool,
     rx_util_applied: AtomicI32,
+    /// Capacity-derived `uclamp_min` floor for blocking syncobj wait hints (`top_cpu_util_min`).
+    wait_util_min: u32,
+    /// Capacity-derived `uclamp_min` floor for `aurora_backlog` kthreads (`backlog_cpu_util_min`).
+    backlog_util_min: u32,
     sgx_2104: AtomicU32,
     sgx_210c: AtomicU32,
     sksm_compute_active: AtomicBool,
@@ -3765,6 +3820,9 @@ impl Firmware {
 
         let sksm_qos = Arc::pin_init(SksmQos::new(), GFP_KERNEL)?;
         let classic_initbm_live = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
+        let (max_non_top_cap, top_cap) = shim::cpu_capacity_bounds();
+        let wait_util_min = top_cpu_util_min(max_non_top_cap, top_cap);
+        let backlog_util_min = backlog_cpu_util_min(max_non_top_cap, top_cap);
         let fw = Arc::pin_init(
             pin_init!(Self {
                 raw_dev,
@@ -3819,6 +3877,8 @@ impl Firmware {
                 feed_work: AtomicU64::new(0),
                 feed_applied: AtomicBool::new(false),
                 rx_util_applied: AtomicI32::new(-1),
+                wait_util_min,
+                backlog_util_min,
                 sgx_2104: AtomicU32::new(
                     if !sgx.base.is_null() && sgx.size > 0xe01420 {
                         sgx.read32(0xe0141c) & 1
@@ -5592,6 +5652,16 @@ impl Firmware {
         }
     }
 
+    /// Capacity-derived `uclamp_min` floor for blocking syncobj waits (`top_cpu_util_min`).
+    pub(crate) fn wait_util_min(&self) -> u32 {
+        self.wait_util_min
+    }
+
+    /// Capacity-derived `uclamp_min` floor for `aurora_backlog` kthreads (`backlog_cpu_util_min`).
+    pub(crate) fn backlog_util_min(&self) -> u32 {
+        self.backlog_util_min
+    }
+
     /// Temporary uclamp capacity hint `(util_min, duration_ms)` for blocking syncobj waits on
     /// active refill-bound or GPU-bound streams (stock `Feed::wait_hint`, g17/feed.rs:670-682).
     pub(crate) fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
@@ -5599,7 +5669,7 @@ impl Firmware {
         if (self.feed.wanted(now) && self.feed_applied.load(Ordering::Relaxed))
             || self.feed.bound(now)
         {
-            Some((512, 20))
+            Some((self.wait_util_min, 20))
         } else {
             None
         }

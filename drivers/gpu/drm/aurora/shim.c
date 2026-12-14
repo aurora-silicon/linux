@@ -6,10 +6,12 @@
  * Copyright (C) Aurora Silicon Contributors
  */
 
+#include <linux/arch_topology.h>
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/completion.h>
 #include <linux/cpufreq.h>
+#include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-fence.h>
@@ -41,6 +43,8 @@
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/topology.h>
+#include <uapi/linux/sched/types.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/suspend.h>
@@ -140,7 +144,7 @@ struct dma_fence *aurora_shim_out_arm(void *prealloc,
 void aurora_shim_out_keep(struct dma_fence *fence, u32 vm, u64 backlog,
 			  u64 seq);
 struct dma_fence *aurora_shim_out_published(struct dma_fence *fence, u32 vm);
-void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx);
+void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx, u32 util_min);
 void aurora_shim_backlog_kick(void *backlog);
 int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online);
 bool aurora_shim_backlog_arm(void *backlog, u32 slot, struct dma_fence *fence);
@@ -196,6 +200,7 @@ bool aurora_shim_feed_qos_apply(void *ctx, bool enabled);
 void aurora_shim_feed_qos_begin_stop(void *ctx);
 void aurora_shim_feed_qos_destroy(void *ctx);
 int aurora_shim_rtkit_set_rx_util_min(struct apple_rtkit *rtk, int util_min);
+void aurora_shim_cpu_capacity_bounds(u32 *max_non_top_out, u32 *top_out);
 bool aurora_shim_module_try_get(void);
 int aurora_shim_userptr_pin(struct device *dev, u64 userptr, u64 size,
 			    bool readonly, struct page ***pages_out,
@@ -1584,7 +1589,7 @@ static void aurora_backlog_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
 	aurora_backlog_queue(w->b);
 }
 
-void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx)
+void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx, u32 util_min)
 {
 	struct aurora_backlog *b = kzalloc(sizeof(*b), GFP_KERNEL);
 
@@ -1602,6 +1607,23 @@ void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx)
 		return NULL;
 	}
 	sched_set_fifo_low(b->worker->task);
+#ifdef CONFIG_UCLAMP_TASK
+	if (util_min > 0) {
+		u32 floor = min_t(u32, util_min, SCHED_CAPACITY_SCALE);
+
+		if (b->worker->task->uclamp_req[UCLAMP_MIN].value < floor) {
+			struct sched_attr attr = {
+				.sched_policy = SCHED_FIFO,
+				.sched_priority = 1,
+				.sched_flags = SCHED_FLAG_KEEP_ALL |
+					       SCHED_FLAG_UTIL_CLAMP_MIN,
+				.sched_util_min = floor,
+			};
+
+			sched_setattr_nocheck(b->worker->task, &attr);
+		}
+	}
+#endif
 	return b;
 }
 
@@ -1887,7 +1909,7 @@ int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online)
 
 	init_completion(&p.done);
 	*online = num_online_cpus();
-	b = aurora_shim_backlog_alloc(aurora_backlog_probe_fn, &p);
+	b = aurora_shim_backlog_alloc(aurora_backlog_probe_fn, &p, 0);
 	if (!b)
 		return -ENOMEM;
 	aurora_shim_backlog_kick(b);
@@ -3366,6 +3388,32 @@ int aurora_shim_rtkit_set_rx_util_min(struct apple_rtkit *rtk, int util_min)
 	if (!rtk)
 		return -ENODEV;
 	return apple_rtkit_set_rx_util_min(rtk, util_min);
+}
+
+/*
+ * Report the machine's asymmetric CPU capacity bounds on the 0..1024 scale:
+ * @top_out is the highest possible CPU capacity and @max_non_top_out is the
+ * highest capacity strictly below @top_out (0 on symmetric systems).
+ */
+void aurora_shim_cpu_capacity_bounds(u32 *max_non_top_out, u32 *top_out)
+{
+	unsigned long top = 0;
+	unsigned long non_top = 0;
+	unsigned int cpu;
+
+	for_each_possible_cpu(cpu)
+		top = max(top, arch_scale_cpu_capacity(cpu));
+	for_each_possible_cpu(cpu) {
+		unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+		if (cap < top)
+			non_top = max(non_top, cap);
+	}
+	if (max_non_top_out)
+		*max_non_top_out = (u32)min_t(unsigned long, non_top,
+					      SCHED_CAPACITY_SCALE);
+	if (top_out)
+		*top_out = (u32)min_t(unsigned long, top, SCHED_CAPACITY_SCALE);
 }
 
 /*
