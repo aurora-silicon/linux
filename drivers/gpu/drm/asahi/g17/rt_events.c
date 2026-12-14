@@ -25,13 +25,17 @@ struct asahi_g17_rt_events {
 	void *ctx;
 };
 
+static DEFINE_MUTEX(rt_sub_wq_lock);
+static struct workqueue_struct *rt_sub_wq;
+static unsigned int rt_sub_wq_users;
+
 struct asahi_g17_rt_sub {
 	refcount_t refs;
 	spinlock_t lock;
 	bool stopping;
 	unsigned int active_runs;
-	struct kthread_worker *worker;
-	struct kthread_work work;
+	struct workqueue_struct *wq;
+	struct work_struct work;
 	struct delayed_work wdog;
 	struct dma_fence_cb cb;
 	struct dma_fence *wait_fence;
@@ -175,8 +179,8 @@ static void asahi_g17_rt_sub_queue_locked(struct asahi_g17_rt_sub *sub)
 	unsigned long flags;
 
 	spin_lock_irqsave(&sub->lock, flags);
-	if (!sub->stopping && sub->worker)
-		kthread_queue_work(sub->worker, &sub->work);
+	if (!sub->stopping && sub->wq)
+		queue_work(sub->wq, &sub->work);
 	spin_unlock_irqrestore(&sub->lock, flags);
 }
 
@@ -282,7 +286,7 @@ void asahi_g17_rt_ev_end_inline(void)
 	}
 }
 
-static void asahi_g17_rt_sub_work(struct kthread_work *work)
+static void asahi_g17_rt_sub_work(struct work_struct *work)
 {
 	struct asahi_g17_rt_sub *sub =
 		container_of(work, struct asahi_g17_rt_sub, work);
@@ -351,15 +355,29 @@ struct asahi_g17_rt_sub *asahi_g17_rt_sub_create(const char *name,
 	atomic_set(&sub->cb_done, 1);
 	atomic_set(&sub->draining, 0);
 	atomic_set(&sub->recheck, 0);
-	kthread_init_work(&sub->work, asahi_g17_rt_sub_work);
+	INIT_WORK(&sub->work, asahi_g17_rt_sub_work);
 	INIT_DELAYED_WORK(&sub->wdog, asahi_g17_rt_sub_wdog_work);
-	sub->worker = kthread_create_worker(0, "%s", name);
-	if (IS_ERR(sub->worker)) {
+	mutex_lock(&rt_sub_wq_lock);
+	if (!rt_sub_wq) {
+		cpumask_var_t max_cpus;
+
+		rt_sub_wq = alloc_workqueue("aurora_g17_sub",
+					    WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM, 0);
+		if (rt_sub_wq && zalloc_cpumask_var(&max_cpus, GFP_KERNEL)) {
+			if (asahi_max_capacity_cpus(max_cpus) &&
+			    cpumask_intersects(max_cpus, cpu_online_mask))
+				asahi_g17_wq_restrict(rt_sub_wq, max_cpus);
+			free_cpumask_var(max_cpus);
+		}
+	}
+	if (!rt_sub_wq) {
+		mutex_unlock(&rt_sub_wq_lock);
 		kfree(sub);
 		return NULL;
 	}
-	sched_set_fifo_low(sub->worker->task);
-	wake_up_process(sub->worker->task);
+	rt_sub_wq_users++;
+	sub->wq = rt_sub_wq;
+	mutex_unlock(&rt_sub_wq_lock);
 	return sub;
 }
 
@@ -419,7 +437,7 @@ void asahi_g17_rt_sub_cancel_wdog(struct asahi_g17_rt_sub *sub)
 
 void *asahi_g17_rt_sub_destroy(struct asahi_g17_rt_sub *sub)
 {
-	struct kthread_worker *worker;
+	struct workqueue_struct *wq;
 	unsigned long flags;
 	void *ctx;
 
@@ -427,12 +445,12 @@ void *asahi_g17_rt_sub_destroy(struct asahi_g17_rt_sub *sub)
 		return NULL;
 	spin_lock_irqsave(&sub->lock, flags);
 	sub->stopping = true;
-	worker = sub->worker;
-	sub->worker = NULL;
+	wq = sub->wq;
+	sub->wq = NULL;
 	spin_unlock_irqrestore(&sub->lock, flags);
 
-	if (worker)
-		kthread_destroy_worker(worker);
+	if (wq)
+		cancel_work_sync(&sub->work);
 	cancel_delayed_work_sync(&sub->wdog);
 	for (;;) {
 		unsigned int runs;
@@ -458,5 +476,17 @@ void *asahi_g17_rt_sub_destroy(struct asahi_g17_rt_sub *sub)
 	sub->ctx = NULL;
 	if (refcount_dec_and_test(&sub->refs))
 		kfree(sub);
+	if (wq) {
+		struct workqueue_struct *to_destroy = NULL;
+
+		mutex_lock(&rt_sub_wq_lock);
+		if (rt_sub_wq_users > 0 && --rt_sub_wq_users == 0) {
+			to_destroy = rt_sub_wq;
+			rt_sub_wq = NULL;
+		}
+		mutex_unlock(&rt_sub_wq_lock);
+		if (to_destroy)
+			destroy_workqueue(to_destroy);
+	}
 	return ctx;
 }

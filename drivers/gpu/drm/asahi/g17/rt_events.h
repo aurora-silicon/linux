@@ -5,7 +5,9 @@
 #include <linux/types.h>
 
 struct cpumask;
+struct workqueue_struct;
 
 bool asahi_max_capacity_cpus(struct cpumask *mask);
+int asahi_g17_wq_restrict(struct workqueue_struct *wq, const struct cpumask *cpus);
 
 #endif

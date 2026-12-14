@@ -837,11 +837,18 @@ impl<B: Backend> RtQueue<B> {
         {
             self.active_head += 1;
         }
+        let changed = self.active_head != old_head;
         if self.active_head >= self.active.len() && self.wdog_slot.is_none() {
             self.active.clear();
             self.active_head = 0;
+        } else if self.active_head >= 64 && self.active_head * 2 >= self.active.len() {
+            let shift = self.active_head;
+            self.active.drain(..shift);
+            self.active_head = 0;
+            if let Some(slot) = &mut self.wdog_slot {
+                *slot -= shift;
+            }
         }
-        let changed = self.active_head != old_head;
         if changed {
             if let Some(Some(job)) = self.active.get_mut(self.active_head) {
                 if job.deadline_ns == 0 {
@@ -976,7 +983,7 @@ impl<B: Backend> RtInner<B> {
 
         let (next_delay_ms, wake_sub, drop_head) = {
             let mut q = self.queue.lock();
-            q.wdog_slot = None;
+            let slot_idx = q.wdog_slot.take().unwrap_or(slot_idx);
             q.wdog_fence = None;
             let now_after = super::now_ns();
             let drop_head = if done_now {
@@ -1364,6 +1371,16 @@ impl Fences {
     pub(crate) fn status(&self) -> i32 {
         completion_fence_status(&self.completed)
     }
+}
+
+/// Restricts an unbound high-priority G17 workqueue allocated in `rt_events.c` to `cpus`.
+#[no_mangle]
+extern "C" fn asahi_g17_wq_restrict(
+    wq: *mut bindings::workqueue_struct,
+    cpus: *const bindings::cpumask,
+) -> kernel::ffi::c_int {
+    // SAFETY: `wq` is an unbound high-priority workqueue and `cpus` is a valid cpumask.
+    unsafe { bindings::workqueue_restrict(wq, cpus, false, true) }
 }
 
 /// Sets `cpus` to the possible CPUs of the highest capacity. Returns whether that is a strict,
