@@ -880,8 +880,9 @@ static const struct ane_h16_profile ane_t6030_profiles_26b123[] __maybe_unused =
 };
 
 /*
- * T6031 (M3 Max) H15 27.2 (26B123/26B131) preload: traced fallback plus the
- * computed erebus pc5x rule with text_env, patchbay values and tunables zeroed.
+ * M3 Max (J516c) 27.2 (26B123) preload: TEXT 0xc8000, DATA 0x2a4000.
+ * Same patchbay cell shape as T8122 (GKTS, ECAP, ARcM mutable; ABOI, ZSOI
+ * fixed), shifted 0x260 bytes earlier in DATA.
  */
 static const struct ane_h16_preload_cell ane_h15_patchbay_26b123_t6031[] = {
 	{ "GKTS", 0x65f0, 8, true },
