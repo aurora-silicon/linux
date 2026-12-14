@@ -15,6 +15,7 @@ static const char *const apple_sleep_test_profiles[] = {
 	"apple,t6050-sleep",
 	"apple,t6050-j716c-sleep",
 	"apple,t6000-sleep",
+	"apple,t6001-sleep",
 	"apple,t8103-sleep",
 	"apple,t8112-sleep",
 	"apple,t8122-sleep",
@@ -329,6 +330,29 @@ static void apple_sleep_test_j716c_inventory(struct kunit *test)
 		KUNIT_EXPECT_TRUE(test, apple_sleep_test_has(max, word));
 		KUNIT_EXPECT_FALSE(test, apple_sleep_test_has(common, word));
 	}
+}
+
+/* T6001 runs T6000's profile, untested, with its own CPU count and SEP required. */
+static void apple_sleep_test_t6001_inventory(struct kunit *test)
+{
+	const struct apple_sleep_soc *max = &t6001_sleep_soc;
+	struct apple_sleep_soc *copy = kunit_kzalloc(test, sizeof(*copy), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, copy);
+	KUNIT_EXPECT_EQ(test, apple_sleep_profile_validate(max), 0);
+	KUNIT_EXPECT_PTR_EQ(test, max->unavailable_reason, NULL);
+	KUNIT_EXPECT_TRUE(test, max->ops == &t6000_sleep_ops);
+	KUNIT_EXPECT_TRUE(test, max->untested);
+	KUNIT_EXPECT_FALSE(test, t6000_sleep_soc.untested);
+	KUNIT_EXPECT_EQ(test, max->cpu_count, 10U);
+	KUNIT_EXPECT_FALSE(test, max->display_no_restart);
+	KUNIT_EXPECT_TRUE(test, max->require_enclave);
+	KUNIT_EXPECT_FALSE(test, t6000_sleep_soc.require_enclave);
+	memcpy(copy, max, sizeof(*copy));
+	copy->untested = t6000_sleep_soc.untested;
+	copy->cpu_count = t6000_sleep_soc.cpu_count;
+	copy->require_enclave = t6000_sleep_soc.require_enclave;
+	KUNIT_EXPECT_MEMEQ(test, copy, &t6000_sleep_soc, sizeof(*copy));
 }
 
 /* An inventory must never authorize unqualified hardware entry callbacks. */
@@ -1530,6 +1554,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_j716c_full),
 	KUNIT_CASE(apple_sleep_test_j714s_unchanged),
 	KUNIT_CASE(apple_sleep_test_region_rejects_bad_inventory),
+	KUNIT_CASE(apple_sleep_test_t6001_inventory),
 	KUNIT_CASE(apple_sleep_test_known_profiles),
 	KUNIT_CASE(apple_sleep_test_ops),
 	KUNIT_CASE(apple_sleep_test_words),

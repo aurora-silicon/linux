@@ -935,6 +935,11 @@ struct apple_sleep_soc {
 	 * ops->before_enclave runs before the request.
 	 */
 	bool enclave_first;
+	/*
+	 * SEP runs whether or not its driver binds, and only a sleep request from apple_sep
+	 * takes it down: without one registered, the sleep is refused.
+	 */
+	bool require_enclave;
 	/* The wait after the SMC's answer to slpa, if not the driver's */
 	unsigned int smc_settle_ms;
 	/* SEP's word: DEV_DISABLE, and not an actual state of 0, says that it is down */
@@ -4620,6 +4625,10 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 	if (apple_sleep_gate_failed(s, apple_sleep_enclave_registered()))
 		refused = true;
 
+	if (s->soc->require_enclave && !apple_sleep_enclave_registered()) {
+		dev_err(s->dev, "refused: apple_sep is not bound, so SEP has no sleep request\n");
+		return -ENODEV;
+	}
 	if (refused)
 		return -EBUSY;
 
@@ -10320,6 +10329,8 @@ static int apple_sleep_profile_check(struct apple_sleep *s)
 	return 0;
 }
 
+static int t6001_sleep_inventory(struct apple_sleep *s);
+
 static int apple_sleep_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -10339,6 +10350,11 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	s->soc = of_device_get_match_data(dev);
 	if (!s->soc)
 		return -ENODEV;
+	/* Reject an inherited T6000 controller on Max before any hardware setup. */
+	ret = t6001_sleep_inventory(s);
+	if (ret)
+		return ret;
+
 	/* The SoC's, until apple_sleep_alloc_books() reads a SoC with ps_adt's from the ADT */
 	s->ps_all = s->soc->ps_all;
 	s->ps_aon_all = s->soc->ps_aon_all;
@@ -12215,6 +12231,271 @@ static const struct apple_sleep_soc t8142_sleep_soc = {
 #include "sleep-t6020.h"
 
 /*
+ * T6001 has a South PMGR block and twice as many memory controllers as
+ * T6000. The T6000 operations cover both through their T6001 branches.
+ * Sleep on this SoC is untested, and its inventory rejects apple,sleep-tested:
+ * deep sleep is offered only on request and stops before the commit unless asked.
+ */
+static const struct apple_sleep_soc t6001_sleep_soc = {
+	.ops = &t6000_sleep_ops,
+	.early_context = true,
+	.untested = true,
+	.boot_wfi_delay_ms = 3,
+	.wdt_wd1 = true,
+	.no_pmu_notes = true,
+	.smc_gen1_keys = true,
+	.smc_before_peers = true,
+	.enclave_first = true,
+	.require_enclave = true,
+	.commit_stops_cpus = true,
+	.pmu_usid = 0xf,
+	.ndisp = 1,
+	.cpu_cluster_affinity = 1,
+	.cpu_clusters = 3,
+	.cpu_cores_per_cluster = 4,
+	.cpu_start_stride = 4,
+	.cpu_count = 10,
+	.cluster_cpu = { 4 * T6000_CLUSTER_EACC, 4 * T6000_CLUSTER_PACC0, 4 * T6000_CLUSTER_PACC1 },
+	.ncluster_cpu = 3,
+	.wake_mask = T6000_WAKE_MASK,
+	.wake_status = T6000_WAKE_STATUS,
+	.wake_words = T6000_WAKE_WORDS,
+	.wake_last_word = T6000_WAKE_LAST_WORD,
+	.wake_names = t6000_wake_names,
+	.nwake_names = ARRAY_SIZE(t6000_wake_names),
+	.ps = {
+		.gpio = T6000_PS_GPIO,
+	},
+};
+
+/*
+ * J314c's two E and eight P cores. Aff2 distinguishes E from P, so
+ * selecting it as the cluster would alias P1 to P0. Check both the DT
+ * inventory and Linux's possible targets without assuming logical order.
+ */
+static int j314c_cpu_inventory(struct apple_sleep *s)
+{
+	struct device_node *cpu_np;
+	unsigned int cpu;
+	u32 seen = 0;
+	int ret;
+
+	if (num_possible_cpus() != s->soc->cpu_count || num_present_cpus() != s->soc->cpu_count)
+		return -EINVAL;
+
+	ret = apple_sleep_validate_cpu_topology(s);
+	if (ret)
+		return ret;
+
+	for_each_of_cpu_node(cpu_np) {
+		u64 id;
+
+		if (of_property_count_u32_elems(cpu_np, "reg") != 2 ||
+		    of_property_read_u64(cpu_np, "reg", &id) ||
+		    of_property_count_strings(cpu_np, "enable-method") != 1 ||
+		    of_property_match_string(cpu_np, "enable-method", "spin-table") ||
+		    of_property_count_u32_elems(cpu_np, "cpu-release-addr") != 2 ||
+		    !(id <= 1 || (id >= 0x10100 && id <= 0x10103) ||
+		      (id >= 0x10200 && id <= 0x10203)))
+			goto invalid;
+
+		for_each_possible_cpu(cpu)
+			if (cpu_logical_map(cpu) == id)
+				break;
+		if (cpu >= nr_cpu_ids || seen & sleep_cpu_start_bit(s, id))
+			goto invalid;
+		seen |= sleep_cpu_start_bit(s, id);
+	}
+
+	return seen == (GENMASK(11, 4) | GENMASK(1, 0)) ? 0 : -EINVAL;
+
+invalid:
+	of_node_put(cpu_np);
+	return -EINVAL;
+}
+
+static bool j314c_sleep_set(struct device_node *np, const char *prop,
+			    const u32 *expected, int count)
+{
+	unsigned long seen = 0;
+	int i, j;
+	u32 value;
+
+	if (count > BITS_PER_LONG || of_property_count_u32_elems(np, prop) != count)
+		return false;
+	for (i = 0; i < count; i++) {
+		if (of_property_read_u32_index(np, prop, i, &value))
+			return false;
+		for (j = 0; j < count; j++)
+			if (expected[j] == value)
+				break;
+		if (j == count || (seen & BIT(j)))
+			return false;
+		seen |= BIT(j);
+	}
+	return true;
+}
+
+static bool j314c_sleep_endpoint(struct device_node *np, const char *prop,
+				 const char *compatible, resource_size_t base)
+{
+	struct device_node *target __free(device_node) = of_parse_phandle(np, prop, 0);
+	struct resource res;
+
+	return target && of_property_count_u32_elems(np, prop) == 1 &&
+	       of_device_is_available(target) && of_device_is_compatible(target, compatible) &&
+	       !of_address_to_resource(target, 0, &res) && res.start == base;
+}
+
+/*
+ * J314c 13.5 inventory only. These are ANS windows, not the similarly
+ * named PCIe host resources. Never map, retain or replay a DT recipe here.
+ */
+static bool j314c_ans_table(struct device_node *np, const char *prop,
+			    const u32 expected[][3], int count, resource_size_t size)
+{
+	u32 off, mask, val;
+	int i;
+
+	if (of_property_count_u32_elems(np, prop) != count * 3)
+		return false;
+
+	for (i = 0; i < count; i++) {
+		if (of_property_read_u32_index(np, prop, i * 3, &off) ||
+		    of_property_read_u32_index(np, prop, i * 3 + 1, &mask) ||
+		    of_property_read_u32_index(np, prop, i * 3 + 2, &val))
+			return false;
+		if ((off & 3) || size < sizeof(u32) || off > size - sizeof(u32) ||
+		    !mask || (val & ~mask))
+			return false;
+		if (off != expected[i][0] || mask != expected[i][1] || val != expected[i][2])
+			return false;
+	}
+	return true;
+}
+
+static int j314c_ans_inventory(void)
+{
+	static const struct {
+		const char *name;
+		resource_size_t start, size;
+	} win[] = {
+		{ "nvme", 0x393cc0000ULL, 0x40000 },
+		{ "ans", 0x38f400000ULL, 0x4000 },
+		{ "axi2af", 0x391000000ULL, 0x18000 },
+		{ "storage-lane", 0x393b90000ULL, 0xc000 },
+	};
+	static const u32 axi[][3] = {
+		{ 0x000, 0x00000003, 0x00000001 },
+		{ 0x010, 0x0fff0000, 0x000d0000 },
+		{ 0x014, 0x0000003f, 0x00000001 },
+		{ 0x018, 0x0000003f, 0x00000001 },
+		{ 0x01c, 0x0000003f, 0x00000003 },
+		{ 0x020, 0x0000003f, 0x00000003 },
+		{ 0x024, 0x0000003f, 0x00000003 },
+		{ 0x028, 0x0000003f, 0x00000003 },
+		{ 0x02c, 0x0000003f, 0x00000003 },
+		{ 0x030, 0x0000003f, 0x00000003 },
+		{ 0x034, 0x0000003f, 0x00000003 },
+		{ 0x400, 0x400103ff, 0x40010001 },
+		{ 0x600, 0x01ffffff, 0x01ffffff },
+	};
+	static const u32 lane[][3] = {
+		{ 0x4100, 0x00080000, 0 },
+		{ 0x4104, 0x00001000, 0 },
+	};
+	struct device_node *np __free(device_node) = of_find_node_by_path("/soc/nvme@393cc0000");
+	struct resource res;
+	const char *name;
+	int i, n;
+
+	if (!np || !of_device_is_available(np) ||
+	    !of_device_is_compatible(np, "apple,t6000-nvme-ans2") ||
+	    !of_device_is_compatible(np, "apple,nvme-ans2") ||
+	    of_property_count_strings(np, "compatible") != 2)
+		return -EINVAL;
+
+	n = of_property_count_strings(np, "reg-names");
+	if ((n != 2 && n != 4) || of_property_count_u32_elems(np, "reg") != 4 * n)
+		return -EINVAL;
+	for (i = 0; i < n; i++) {
+		if (of_property_read_string_index(np, "reg-names", i, &name) ||
+		    strcmp(name, win[i].name) || of_address_to_resource(np, i, &res) ||
+		    res.start != win[i].start || res.end != win[i].start + win[i].size - 1)
+			return -EINVAL;
+	}
+
+	/* The stock T6000 provider: its sleep restarts ANS without either table. */
+	if (n == 2 && !of_property_present(np, "apple,tunable-axi2af") &&
+	    !of_property_present(np, "apple,tunable-storage-lane"))
+		return 0;
+	if (n != 4 ||
+	    !j314c_ans_table(np, "apple,tunable-axi2af", axi, ARRAY_SIZE(axi), win[2].size) ||
+	    !j314c_ans_table(np, "apple,tunable-storage-lane", lane, ARRAY_SIZE(lane), win[3].size))
+		return -EINVAL;
+
+	return 0;
+}
+
+static int t6001_sleep_inventory(struct apple_sleep *s)
+{
+	static const u32 wake[] = {
+		12, 14, 26, 27, 40, 43, 49, 50, 51, 52, 54, 85, 90,
+		126, 127, 128, 129, 130, 131, 132, 133,
+	};
+	static const u32 skip[] = { 114, 115, 119 };
+	struct device *dev = s->dev;
+	struct device_node *np = dev->of_node;
+	bool t6001 = of_machine_is_compatible("apple,t6001");
+	bool j314c = of_machine_is_compatible("apple,j314c");
+	const int windows = 27;
+	struct resource res;
+	const char *name;
+	int i, ret;
+
+	if (s->soc != &t6001_sleep_soc && !t6001 && !j314c)
+		return 0;
+	if (!t6001 || !j314c || s->soc != &t6001_sleep_soc ||
+	    of_property_count_strings(np, "compatible") != 1 ||
+	    !of_device_is_compatible(np, "apple,t6001-sleep"))
+		return dev_err_probe(dev, -ENODEV, "T6001 sleep controller or board mismatch\n");
+	/* The binding forbids it: no T6001 has been through its full sleeps and wakes yet. */
+	if (of_property_read_bool(np, "apple,sleep-tested"))
+		return dev_err_probe(dev, -EINVAL, "apple,sleep-tested is not allowed on T6001\n");
+
+	/* Two address cells and two size cells on this bus. Reject partial tuples. */
+	if (of_property_count_u32_elems(np, "reg") != 4 * windows ||
+	    of_property_count_strings(np, "reg-names") != windows)
+		return dev_err_probe(dev, -EINVAL, "incomplete T6001 sleep windows\n");
+	for (i = 0; i < windows; i++) {
+		if (of_property_read_string_index(np, "reg-names", i, &name) ||
+		    of_property_match_string(np, "reg-names", name) != i ||
+		    of_address_to_resource(np, i, &res) ||
+		    t6001_sleep_check_window(name, res.start, resource_size(&res)))
+			return dev_err_probe(dev, -EINVAL, "invalid T6001 window %d\n", i);
+	}
+
+	if (!j314c_sleep_endpoint(np, "apple,display-coprocessors", "apple,t6000-dcp",
+				  0x38bc00000ULL) ||
+	    !j314c_sleep_endpoint(np, "apple,pinctrl", "apple,t6000-pinctrl", 0x39b028000ULL))
+		return dev_err_probe(dev, -EINVAL, "invalid J314c display or pin controller\n");
+	if (!j314c_sleep_set(np, "apple,wake-enable", wake, ARRAY_SIZE(wake)) ||
+	    !j314c_sleep_set(np, "apple,pinctrl-skip-pins", skip, ARRAY_SIZE(skip)))
+		return dev_err_probe(dev, -EINVAL, "invalid J314c wake or pin inventory\n");
+
+	ret = j314c_cpu_inventory(s);
+	if (ret)
+		return dev_err_probe(dev, ret, "invalid J314c CPU inventory\n");
+
+	ret = j314c_ans_inventory();
+	if (ret)
+		return dev_err_probe(dev, ret, "invalid J314c ANS wake resources\n");
+
+	/* Validate the profile before consulting any opt-in. */
+	return apple_sleep_profile_check(s);
+}
+
+/*
  * Qualified profiles expose system sleep. Inventory-only profiles match for a
  * precise refusal and cannot reach hardware preparation or suspend_set_ops().
  * T8142 and T8122 remain opt-in and require their separate physical-commit gate.
@@ -12228,6 +12509,7 @@ static const struct of_device_id apple_sleep_of_match[] = {
 	{ .compatible = "apple,t6050-sleep", .data = &t6050_sleep_soc },
 	{ .compatible = "apple,t6050-j716c-sleep", .data = &t6050_j716c_sleep_soc },
 	{ .compatible = "apple,t6000-sleep", .data = &t6000_sleep_soc },
+	{ .compatible = "apple,t6001-sleep", .data = &t6001_sleep_soc },
 	{ .compatible = "apple,t8103-sleep", .data = &t8103_sleep_soc },
 	{ .compatible = "apple,t8112-sleep", .data = &t8112_sleep_soc },
 	{ .compatible = "apple,t8122-sleep", .data = &t8122_sleep_soc },
