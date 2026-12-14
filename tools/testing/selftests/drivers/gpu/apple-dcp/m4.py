@@ -38,6 +38,10 @@ typedef uint64_t u64;
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 #define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
 #define check_mul_overflow(a, b, d) __builtin_mul_overflow(a, b, d)
+#define DRM_FORMAT_XRGB8888 0x34325258U
+#define DRM_FORMAT_ARGB8888 0x34325241U
+#define DRM_FORMAT_XRGB2101010 0x30335258U
+#define DRM_FORMAT_ARGB2101010 0x30335241U
 #define DRM_FORMAT_MOD_LINEAR 0ULL
 #define DRM_FORMAT_MOD_APPLE_INTERCHANGE ((0x0cULL << 56) | 3)
 static inline unsigned long roundup_pow_of_two(unsigned long n) {
@@ -369,8 +373,6 @@ def plane(root):
     present = header_body((root / APPLE / 'iomfb_m4_present.h').read_text())
     atomic = block(source, 'static int apple_plane_atomic_check_v26_6(')
     return production(root) + r'''
-#define DRM_FORMAT_XRGB8888 0x34325258U
-#define DRM_FORMAT_ARGB8888 0x34325241U
 #define DRM_PLANE_NO_SCALING (1U << 16)
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define PTR_ERR(p) ((intptr_t)(p))
@@ -765,7 +767,7 @@ struct apple_dart_cio { int unused; };
 struct apple_dcp_afkep { int unused; };
 struct dptx_port { bool enabled,connected; void *service; };
 struct apple_dcp { bool t8132_release_late; struct dptx_port dptxport[2]; struct apple_dcp_afkep *dptxep; };
-struct dcp_m4_runtime { unsigned count; bool ext_qn; };
+struct dcp_m4_runtime { unsigned count; bool ext_qn, qualified; };
 struct iomfb_m4 {
     struct apple_dcp *owner;
     struct device *dev;
@@ -785,6 +787,7 @@ static void trace(const char *s) { strcat(steps,s); strcat(steps," "); }
 static bool tx_open=true,rx_open=true,wake_fails;
 static void dcp_m4_failed(struct iomfb_m4 *d,int error) { if(!d->error) d->error=error; }
 static int dcp_m4_runtime_live(struct dcp_m4_runtime *r) { (void)r; return 0; }
+static int dcp_m4_runtime_health(struct dcp_m4_runtime *r) { (void)r; return 0; }
 static int dcp_m4_runtime_call(struct dcp_m4_runtime *r,unsigned method,bool remote,
     const void *in,u32 in_size,void *out,u32 out_size)
 { (void)r;(void)remote;(void)in;(void)in_size;(void)out;(void)out_size; assert(method==500); trace("A500"); return 0; }
@@ -836,9 +839,12 @@ int main(void)
     /* Idle, then a deep sleep: no service is announced during either wake. */
     for(int runtime=1;runtime>=0;runtime--) {
         steps[0]=0;
+        r.qualified=true;
         assert(!iomfb_m4_ext_stop(&dcp,runtime));
         assert(!strcmp(steps,"A500 idle stop dart-off dart-off cpu-off "));
         assert(dcp.ext_stopped && dcp.gated && dcp.ext_idle_stopped==runtime && !tx_open);
+        /* Its DARTs went off: it runs again only after a full check. */
+        assert(!r.qualified);
         assert(owner.dptxport[0].enabled && owner.dptxport[0].service==&ep);
         steps[0]=0;
         assert(!iomfb_m4_ext_start(&dcp,runtime));
@@ -858,11 +864,81 @@ int main(void)
 '''
 
 
+def ext_qualify(root):
+    """An external DCP runs the full checks (its firmware DART walk) until one
+    passes once it has started and runs, then only the failure latch, as the
+    internal DCP after its KMS activation; a stop takes that away. With that,
+    one direct swap in flight is the default."""
+    backend = (root / APPLE / 'iomfb_m4.c').read_text()
+    depth = '\n'.join(line for line in backend.splitlines()
+                      if line.startswith(('#define DCP_M4_EXT_INFLIGHT',
+                                          'static unsigned int t8132_ext_swap_depth =')))
+    return PREFIX + depth + r'''
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define smp_load_acquire(p) (*(p))
+struct iomfb_m4 { int error; bool external, gated, ext_stopped; };
+struct dcp_m4_runtime { struct iomfb_m4 *dcp; bool done, qualified; };
+static int checks, check_error;
+static int dcp_m4_runtime_health(struct dcp_m4_runtime *r)
+{ checks++; return r->dcp->error ?: check_error; }
+''' + block(backend, 'static int dcp_m4_runtime_live(') + r'''
+int main(void)
+{
+    struct iomfb_m4 internal = {0}, ext = { .external = true };
+    struct dcp_m4_runtime ri = { .dcp = &internal, .done = true };
+    struct dcp_m4_runtime r = { .dcp = &ext };
+
+    /* The internal DCP is qualified by its KMS activation only. */
+    assert(!dcp_m4_runtime_live(&ri) && !dcp_m4_runtime_live(&ri));
+    assert(checks == 2 && !ri.qualified);
+
+    /* An external one: not during its startup, nor while a check fails. */
+    checks = 0;
+    assert(!dcp_m4_runtime_live(&r) && checks == 1 && !r.qualified);
+    r.done = true;
+    check_error = -EIO;
+    assert(dcp_m4_runtime_live(&r) == -EIO && checks == 2 && !r.qualified);
+    check_error = 0;
+    /* Gated or stopped, a check proves nothing about the run to come. */
+    ext.gated = true;
+    assert(!dcp_m4_runtime_live(&r) && !r.qualified);
+    ext.gated = false;
+    ext.ext_stopped = true;
+    assert(!dcp_m4_runtime_live(&r) && !r.qualified);
+    ext.ext_stopped = false;
+    /* The first check that passes while it runs: then only the latch. */
+    checks = 0;
+    assert(!dcp_m4_runtime_live(&r) && checks == 1 && r.qualified);
+    for (int i = 0; i < 1000; i++)
+        assert(!dcp_m4_runtime_live(&r));
+    assert(checks == 1);
+    ext.error = -ETIMEDOUT;
+    assert(dcp_m4_runtime_live(&r) == -ETIMEDOUT && checks == 1);
+    ext.error = 0;
+    /* After a stop (iomfb_m4_ext_stop() clears it), a full check again. */
+    r.qualified = false;
+    assert(!dcp_m4_runtime_live(&r) && checks == 2 && r.qualified);
+    puts("PASS an external DCP is qualified by its first passing check while it runs, until it stops");
+    /* Each flip event its own frame's by default; depth 2 stays settable. */
+    assert(t8132_ext_swap_depth == 1 && DCP_M4_EXT_INFLIGHT == 2);
+    puts("PASS external direct swaps default to one in flight, two allowed");
+    return 0;
+}
+'''
+
+
 def backend(root):
     """The actual present/blank and panel-matrix paths over a bounded mock transport."""
     backend = (root / APPLE / 'iomfb_m4.c').read_text()
     iomfb_h = (root / APPLE / 'iomfb.h').read_text()
     core = (root / 'drivers/gpu/drm/drm_color_mgmt.c').read_text()
+    edr = (root / APPLE / 'dcp-edr.h').read_text()
+    edr_helpers = '\n'.join(line for line in edr.splitlines()
+                            if line.startswith(('#define DCP_EDR_UNITY', '#define DCP_EDR_STEP_UP')))
+    for name in ('static inline u32 dcp_edr_target(', 'static inline u32 dcp_edr_next(',
+                 'static inline u64 dcp_binary64_ratio('):
+        edr_helpers += '\n' + block(edr, name)
     backlight = (root / APPLE / 'dcp_backlight.c').read_text()
     functions = '\n'.join(block(backlight, name) for name in (
         'bool dcp_backlight_active(', 'int dcp_backlight_dpms(',
@@ -895,8 +971,6 @@ static u64 mul_u32_u32(u32 x,u32 y) { return (u64)x*y; }
         block(iomfb_h, 'struct iomfb_set_matrix_resp {') + ' __attribute__((packed));\n' + r'''
 _Static_assert(sizeof(struct iomfb_set_matrix_req) == 80, "set_matrix request");
 _Static_assert(sizeof(struct iomfb_set_matrix_resp) == 4, "set_matrix response");
-#define DRM_FORMAT_XRGB8888 0x34325258U
-#define DRM_FORMAT_ARGB8888 0x34325241U
 #define DCP_FIRMWARE_H17P 1
 #define DCP_FIRMWARE_V_27_0 3
 #define DCP_IOMFB_METHODS_H17G 2
@@ -948,6 +1022,9 @@ struct apple_dcp {
     struct { struct dcp_backlight_state state; int lock; } backlight;
     int fw_compat;
     struct { int iomfb_method_profile; } hw;
+    struct { u32 peak_nits, edr_ceiling; } panel;
+    u32 edr_hm, edr_sdr;
+    bool output_edr, edr_restart, edr_sent, edr_ramping;
     bool quiescing;
 };
 struct drm_format_info { u32 format; unsigned num_planes; };
@@ -1075,17 +1152,31 @@ static void d590_done(struct dcp_m4_runtime *r,struct dcp_m4_swap_state *swap)
     assert(!dcp_m4_swap_record_done(swap,publications));
     if(!forget_d590) r->swap_done_ts=d590_at(publications);
 }
+#define min_t(t,a,b) min((t)(a),(t)(b))
+#define clamp(v,lo,hi) clamp_val(v,lo,hi)
+#define GENMASK_ULL(h,l) ((UINT64_MAX << (l)) & (UINT64_MAX >> (63 - (h))))
+''' + edr_helpers + '\n' + block(backend, 'struct dcp_m4_edr_plan {') + ';\n' + \
+        block(backend, 'static void dcp_m4_plan_edr(') + r'''
 static int dcp_m4_runtime_swap_brightness(struct dcp_m4_runtime *r,
-    const struct dcp_m4_frame *frame,bool brightness,u32 nits)
+    const struct dcp_m4_frame *frame,bool brightness,u32 nits,const struct dcp_m4_edr_plan *edr)
 {
     u8 bytes[0x1bd8],reply[12]={0};
     struct dcp_m4_swap_state swap={0};
     u32 before=r->dcp->owner->backlight.state.actual;
     assert(r->dcp->lock==1);
     event('S');
-    assert(!dcp_m4_swap_encode(bytes,sizeof(bytes),++publications,frame,brightness,nits));
+    if (!r->dcp->owner->output_edr && !r->dcp->owner->edr_hm)
+        assert(!edr);
+    bool encode = edr && edr->encode;
+    assert(!dcp_m4_swap_encode(bytes,sizeof(bytes),++publications,frame,
+                               !encode && brightness,encode ? 0 : nits));
+    if (encode)
+        dcp_m4_swap_set_edr(bytes, edr->bri_nits, edr->scale_f64,
+                            edr->set_headroom, edr->headroom_f64,
+                            edr->set_limit, edr->limit_f64);
     assert(!dcp_m4_swap_begin(&swap,publications));
-    carried_brightness=brightness; carried_nits=nits;
+    carried_brightness=bytes[DCP_M4_SWAP_BL_UPDATE];
+    carried_nits=encode ? edr->bri_nits : nits;
     if(order) assert(!dcp_m4_swap_record_reply(&swap,reply,sizeof(reply)));
     else d590_done(r,&swap);
     assert(!dcp_m4_swap_take_completion(&swap));
@@ -1632,6 +1723,30 @@ int main(void)
     (void)scheduled; (void)cancelled; (void)ungates; (void)ons_at_ungate;
     (void)power_offs; (void)power_ons; (void)matrix_calls; (void)adapt_queued;
     (void)deferred_kicks;
+    /* A completed zero is a real level. Ordinary flips must not relight it. */
+    owner.quiescing = false;
+    owner.output_edr = true;
+    owner.panel.peak_nits = 1600;
+    owner.panel.edr_ceiling = 16000;
+    owner.edr_hm = 4000;
+    owner.edr_ramping = true;
+    assert(!dcp_bl_init(&owner.backlight.state, 500, true, 120, false, 0));
+    assert(!dcp_bl_request(&owner.backlight.state, 0, false, false));
+    mutex_lock(&dcp.lock);
+    assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
+    assert(carried_brightness && !carried_nits && !owner.edr_ramping);
+    assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
+    assert(!carried_brightness && !owner.backlight.state.actual);
+
+    /* A dark flip after power loss leaves restart for the first lit swap. */
+    owner.edr_restart = true;
+    assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
+    assert(owner.edr_restart && !owner.edr_ramping);
+    assert(!dcp_bl_request(&owner.backlight.state, 120, false, false));
+    assert(!iomfb_m4_swap(&dcp, &dcp.active_frame));
+    assert(!owner.edr_restart && owner.edr_ramping);
+    assert(owner.edr_hm == DCP_EDR_STEP_UP + 1 && carried_nits == 125);
+    mutex_unlock(&dcp.lock);
     puts("PASS M4 brightness-only swaps defer while frames flow and fall back on a static display");
     return 0;
 }
@@ -1701,6 +1816,151 @@ int main(void)
             }
         }
         printf("PASS %%s: %%s\n", c->name, ret ? "refused" : "adopted");
+    }
+    return 0;
+}
+'''
+
+
+def no_swap_seq(root):
+    """A commit that sends no swap completes with the flip sequence as it stands."""
+    dcp = (root / APPLE / 'dcp.c').read_text()
+    functions = '\n'.join(block(dcp, name) for name in (
+        'static void send_vblank_event(',
+        'static u64 dcp_crtc_next_flip_seq(',
+        'static u64 dcp_crtc_flip_seq_at(',
+        'static void dcp_crtc_send_page_flip_event(',
+        'void dcp_drm_crtc_page_flip(',
+        'void dcp_drm_crtc_no_swap(',
+    ))
+    return r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <limits.h>
+#include <stddef.h>
+typedef uint64_t u64;
+typedef int64_t s64;
+typedef s64 ktime_t;
+#define KTIME_MIN INT64_MIN
+#define NSEC_PER_SEC 1000000000LL
+#define NSEC_PER_USEC 1000LL
+#define DRM_EVENT_VBLANK 0x01
+#define DRM_EVENT_FLIP_COMPLETE 0x02
+#define max_t(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))
+#define ktime_sub(a, b) ((a) - (b))
+#define ktime_to_ns(t) (t)
+#define ktime_sub_us(t, us) ((t) - (s64)(us) * NSEC_PER_USEC)
+#define ktime_us_delta(a, b) (((a) - (b)) / NSEC_PER_USEC)
+static u64 div_u64(u64 n, unsigned d) { return n / d; }
+static u64 div64_u64(u64 n, u64 d) { return n / d; }
+struct timespec64 { s64 tv_sec; long tv_nsec; };
+static struct timespec64 ktime_to_timespec64(ktime_t t)
+{
+    return (struct timespec64){t / NSEC_PER_SEC, t % NSEC_PER_SEC};
+}
+struct drm_display_mode { int hz; };
+static int drm_mode_vrefresh(const struct drm_display_mode *m) { return m->hz; }
+struct drm_device { int event_lock; };
+struct drm_crtc { struct drm_device *dev; struct drm_display_mode mode; };
+struct drm_pending_event { int sent; ktime_t at; };
+struct drm_event { unsigned type; };
+struct drm_event_vblank {
+    struct drm_event base; unsigned tv_sec, tv_usec, sequence;
+};
+struct drm_pending_vblank_event {
+    struct drm_pending_event base; unsigned pipe;
+    union { struct drm_event base; struct drm_event_vblank vbl; } event;
+};
+struct apple_crtc {
+    struct drm_crtc base; struct drm_pending_vblank_event *event;
+    u64 flip_seq; ktime_t flip_seq_time;
+};
+struct apple_dcp { struct apple_crtc *crtc; ktime_t swap_start; };
+#define spin_lock_irqsave(p, flags) do { (flags) = 0; assert(!*(p)); *(p) = 1; } while (0)
+#define spin_unlock_irqrestore(p, flags) do { (void)(flags); assert(*(p)); *(p) = 0; } while (0)
+static unsigned drm_crtc_index(struct drm_crtc *c) { (void)c; return 1; }
+static void drm_send_event_timestamp_locked(struct drm_device *dev,
+                                            struct drm_pending_event *e, ktime_t at)
+{
+    assert(dev->event_lock);
+    assert(!e->sent++);
+    e->at = at;
+}
+static unsigned vblank_events;
+static void drm_crtc_send_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e)
+{
+    assert(c->dev->event_lock);
+    assert(!e->base.sent++);
+    vblank_events++;
+}
+''' + functions + r'''
+
+#define MS(x) ((ktime_t)((x) * 1000000.0))
+static struct drm_device dev;
+static struct apple_crtc crtc = {.base = {.dev = &dev, .mode = {.hz = 60}}};
+static struct apple_dcp dcp = {.crtc = &crtc, .swap_start = KTIME_MIN};
+
+static unsigned flip(ktime_t at)
+{
+    struct drm_pending_vblank_event e = {.event.base.type = DRM_EVENT_FLIP_COMPLETE};
+    crtc.event = &e;
+    dcp_drm_crtc_page_flip(&dcp, at);
+    assert(!crtc.event && e.base.sent == 1 && e.base.at == at && e.pipe == 1);
+    return e.event.vbl.sequence;
+}
+
+static unsigned no_swap(ktime_t at)
+{
+    struct drm_pending_vblank_event e = {.event.base.type = DRM_EVENT_FLIP_COMPLETE};
+    u64 seq = crtc.flip_seq;
+    ktime_t clock = crtc.flip_seq_time;
+    crtc.event = &e;
+    dcp_drm_crtc_no_swap(&dcp, at);
+    assert(!crtc.event && e.base.sent == 1 && e.base.at == at && e.pipe == 1 && !dev.event_lock);
+    assert(e.event.vbl.tv_sec == at / NSEC_PER_SEC);
+    /* The flip clock belongs to the swaps. */
+    assert(crtc.flip_seq == seq && crtc.flip_seq_time == clock);
+    return e.event.vbl.sequence;
+}
+
+int main(void)
+{
+    const double f = 1000.0 / 60;
+    ktime_t t0 = MS(1000);
+
+    /* Before the first flip there is nothing to count from. */
+    assert(no_swap(MS(500)) == 0);
+    assert(flip(t0) == 1);
+    /* Mid-refresh: the sequence stays, it does not drop to 0. */
+    assert(no_swap(t0 + MS(5)) == 1);
+    assert(no_swap(t0 + MS(16)) == 1);
+    /* The next flip one refresh later is still one step on, not two. */
+    assert(flip(t0 + MS(f)) == 2);
+    /* Whole refreshes since the last flip count; the next flip goes past them. */
+    assert(no_swap(t0 + MS(f) + MS(2.5 * f)) == 4);
+    assert(flip(t0 + MS(f) + MS(3 * f)) == 5);
+    /* A no-swap event right after a flip, and one stamped before it. */
+    assert(no_swap(t0 + MS(4 * f)) == 5);
+    assert(no_swap(t0 + MS(3.9 * f)) == 5);
+    /* Long idle: an estimate that the next flip never undercuts. */
+    {
+        unsigned idle = no_swap(t0 + MS(4 * f) + MS(10000));
+        assert(idle == 5 + 600 - 1 || idle == 5 + 600);
+        assert(flip(t0 + MS(4 * f) + MS(10000) + MS(f)) > idle);
+    }
+    /* No refresh rate: no estimate, the sequence still holds. */
+    crtc.base.mode.hz = 0;
+    assert(no_swap(t0 + MS(20000)) == crtc.flip_seq);
+    crtc.base.mode.hz = 60;
+    /* Other event types and no pending event go the way they did. */
+    {
+        struct drm_pending_vblank_event e = {.event.base.type = DRM_EVENT_VBLANK};
+        crtc.event = &e;
+        dcp_drm_crtc_no_swap(&dcp, t0 + MS(20001));
+        assert(!crtc.event && vblank_events == 1 && e.base.sent == 1);
+        dcp_drm_crtc_no_swap(&dcp, t0 + MS(20002));
+        assert(vblank_events == 1 && !dev.event_lock);
     }
     return 0;
 }

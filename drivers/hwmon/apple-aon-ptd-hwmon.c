@@ -345,6 +345,7 @@ static const struct of_device_id apple_ptd_of_match[] = {
 	{ .compatible = "apple,t6050-aon-ptd" },
 	{ .compatible = "apple,t8132-aon-ptd" },
 	{ .compatible = "apple,t8142-aon-ptd" },
+	{ .compatible = "apple,t8152-aon-ptd" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, apple_ptd_of_match);

@@ -5,6 +5,7 @@
  * Copyright (C) The Asahi Linux Contributors
  */
 
+#include <kunit/static_stub.h>
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
 #include <linux/bits.h>
@@ -262,6 +263,8 @@ struct sio_data {
 	/* The channel configuration's threshold and limit words */
 	u32 fifo_threshold;
 	u32 cfg_word4;
+	/* Serializes handle 0 and the channel configuration caches. */
+	struct mutex config_lock;
 	void *shmem;
 	dma_addr_t shmem_iova;
 	void *responses;
@@ -288,8 +291,7 @@ struct sio_data {
 		bool acked[SIO_NTAGS];
 		/* The endpoint the request named, which its reply names too */
 		u8 ep[SIO_NTAGS];
-		/* A START, which STARTED answers rather than ACK */
-		bool start[SIO_NTAGS];
+		u8 type[SIO_NTAGS];
 		/* Which allocation holds the tag, known to the host only */
 		unsigned long generation;
 		unsigned long held_by[SIO_NTAGS];
@@ -640,9 +642,10 @@ static int sio_t6041_check_node(struct device_node *np, u32 *addr, u32 *size)
 	nwindows = sio_t6030_windows(np, windows, ARRAY_SIZE(windows));
 	if (nwindows < 0)
 		return nwindows;
-	/* T6050's ADT has no ASC-wrapper tunables. */
+	/* T6050's and T8152's ADTs have no ASC-wrapper tunables. */
 	return sio_t6041_collect(params, nparams, windows, nwindows, addr, size,
-				 of_device_is_compatible(np, "apple,t6050-sio"));
+				 of_device_is_compatible(np, "apple,t6050-sio") ||
+				 of_device_is_compatible(np, "apple,t8152-sio"));
 }
 
 static int sio_t6041_check_boot_tables(struct device *dev)
@@ -651,9 +654,10 @@ static int sio_t6041_check_boot_tables(struct device *dev)
 	u32 size[ARRAY_SIZE(sio_t6041_params)] = {};
 
 	if (sio_t6041_check_node(dev->of_node, addr, size)) {
-		/* T8140 and T8142 still run their firmware, and say so once they do. */
+		/* T8140, T8142 and T8152 still run their firmware, and say so once they do. */
 		if (!of_device_is_compatible(dev->of_node, "apple,t8140-sio") &&
-		    !of_device_is_compatible(dev->of_node, "apple,t8142-sio"))
+		    !of_device_is_compatible(dev->of_node, "apple,t8142-sio") &&
+		    !of_device_is_compatible(dev->of_node, "apple,t8152-sio"))
 			dev_err(dev, "boot tables are not T6041 SIO tables; leaving the SIO stopped\n");
 		return -ENODEV;
 	}
@@ -813,6 +817,12 @@ static bool sio_t6050_board(void)
 static const struct of_device_id sio_of_match[] = {
 	{ .compatible = "apple,t6050-sio", .data = &sio_hw_t6050 },
 	{ .compatible = "apple,t6041-sio", .data = &sio_hw_t6041 },
+	/*
+	 * T6031 (M3 Max): the J516C boot loader passes the T6041 tables (the same
+	 * six, at the same sizes, in the 1 TiB window), and the firmware times out
+	 * on 0x23 when they come in the generic order without the 0x2a scalar.
+	 */
+	{ .compatible = "apple,t6031-sio", .data = &sio_hw_t6041 },
 	{ .compatible = "apple,t8140-sio", .data = &sio_hw_t8140 },
 	/*
 	 * T8142 (M5): the J813/J815 ADT describes the SIO tables as T8140's
@@ -820,6 +830,12 @@ static const struct of_device_id sio_of_match[] = {
 	 * DMA shim records).
 	 */
 	{ .compatible = "apple,t8142-sio", .data = &sio_hw_t8140 },
+	/*
+	 * T8152 (M6): the J873g ADT describes the SIO tables as T8140's
+	 * (firmware remapped at 1 TiB, 36-byte DMA shim records) without
+	 * ASC-wrapper tunables.
+	 */
+	{ .compatible = "apple,t8152-sio", .data = &sio_hw_t8140 },
 	/*
 	 * T8132 (M4): the J773g ADT describes the SIO tables as T8140's and
 	 * its DisplayPort audio channels alike ([2, 0, 0x800, 0x800, 0x800, 0]).
@@ -901,7 +917,7 @@ static int sio_alloc_tag(struct sio_data *sio, u64 msg, bool atomic,
 	}
 
 	tags->ep[tag] = FIELD_GET(SIOMSG_EP, msg);
-	tags->start[tag] = FIELD_GET(SIOMSG_TYPE, msg) == MSG_START;
+	tags->type[tag] = FIELD_GET(SIOMSG_TYPE, msg);
 	tags->atomic[tag] = atomic;
 	tags->ack_callback[tag] = ack_callback;
 	tags->cookie[tag] = cookie;
@@ -925,7 +941,7 @@ static void sio_free_tag_locked(struct sio_data *sio, int tag)
 	tags->ack_callback[tag] = NULL;
 	tags->cookie[tag] = NULL;
 	tags->ep[tag] = 0;
-	tags->start[tag] = false;
+	tags->type[tag] = 0;
 	if (test_and_clear_bit(tag, tags->stale))
 		tags->nstale--;
 
@@ -2308,7 +2324,7 @@ static bool sio_reply_answers(struct sio_tagdata *tags, u8 tag, u8 type, u8 sioe
 		return false;
 	if (type == MSG_NACK)
 		return true;
-	return (type == MSG_STARTED) == tags->start[tag];
+	return (type == MSG_STARTED) == (tags->type[tag] == MSG_START);
 }
 
 /*
@@ -2411,6 +2427,14 @@ unknown:
 		 ep, msg);
 }
 
+static int sio_send_message(struct sio_data *sio, u64 msg, bool atomic)
+{
+	if (IS_ENABLED(CONFIG_APPLE_SIO_KUNIT_TEST))
+		KUNIT_STATIC_STUB_REDIRECT(sio_send_message, sio, msg, atomic);
+
+	return apple_rtkit_send_message(sio->rtk, EP_SIO, msg, NULL, atomic);
+}
+
 static int _sio_send_siomsg(struct sio_data *sio, u64 msg, bool atomic,
 			    sio_ack_callback ack_callback, void *cookie)
 {
@@ -2423,8 +2447,7 @@ static int _sio_send_siomsg(struct sio_data *sio, u64 msg, bool atomic,
 
 	msg &= ~SIOMSG_TAG;
 	msg |= FIELD_PREP(SIOMSG_TAG, tag);
-	ret = apple_rtkit_send_message(sio->rtk, EP_SIO, msg, NULL,
-				       atomic);
+	ret = sio_send_message(sio, msg, atomic);
 	if (ret < 0) {
 		sio_cancel_tag(sio, tag, generation);
 		return ret;
@@ -2505,6 +2528,21 @@ static void sio_write_config(const struct sio_hw_data *hw, void *shmem,
 		memset(shmem + sizeof(*cfg), 0, sizeof(u32));
 }
 
+/* A timed-out CONFIGURE may still read handle 0 until its tag is freed. */
+static bool sio_config_stale(struct sio_data *sio)
+{
+	struct sio_tagdata *tags = &sio->tags;
+	int tag;
+
+	lockdep_assert_held(&sio->config_lock);
+	guard(spinlock_irqsave)(&tags->lock);
+	for_each_set_bit(tag, tags->stale, SIO_NTAGS) {
+		if (tags->type[tag] == MSG_CONFIGURE)
+			return true;
+	}
+	return false;
+}
+
 static int sio_device_config(struct dma_chan *chan,
 			     struct dma_slave_config *config)
 {
@@ -2560,8 +2598,7 @@ static int sio_device_config(struct dma_chan *chan,
 	 * To comply with dmaengine's interface we take the lazy path here:
 	 * we apply the configuration right away, we only allow the channel
 	 * to be configured once, which means subsequent calls to `device_config`
-	 * either return -EBUSY if the configuration differs, or they are
-	 * a no-op if the configuration is the same as the starting one.
+	 * either reapply the same configuration or return -EBUSY if it differs.
 	 *
 	 * This is the reasonable thing to do given that these sio channels
 	 * are tied to fixed peripherals, and what's more given that the
@@ -2577,6 +2614,9 @@ static int sio_device_config(struct dma_chan *chan,
 	 * restrictions. And this complexity would be for naught since it
 	 * doesn't even get exercised by the only planned consumer.
 	 */
+	guard(mutex)(&sio->config_lock);
+	if (READ_ONCE(sio->asleep))
+		return -EBUSY;
 	if (siochan->configured && memcmp(&siochan->cfg, &cfg, sizeof(cfg)))
 		return -EBUSY;
 
@@ -2586,6 +2626,11 @@ static int sio_device_config(struct dma_chan *chan,
 
 	if (READ_ONCE(sio->rtk_unavailable)) {
 		ret = -EIO;
+		goto out_rpm_put;
+	}
+
+	if (sio_config_stale(sio)) {
+		ret = -EBUSY;
 		goto out_rpm_put;
 	}
 
@@ -2959,6 +3004,7 @@ static int sio_probe(struct platform_device *pdev)
 	}
 	if (hw->oslog_echo)
 		apple_rtkit_set_oslog_echo(sio->rtk, true);
+	mutex_init(&sio->config_lock);
 	sio_init_tags(sio);
 
 	dma = &sio->dma;
@@ -3301,21 +3347,16 @@ static __maybe_unused int sio_system_resume(struct device *dev)
 	return sio_can_runtime_suspend(sio) ? pm_runtime_force_resume(dev) : 0;
 }
 
-static __maybe_unused int sio_suspend_late(struct device *dev)
+static int sio_suspend_firmware(struct sio_data *sio)
 {
-	struct sio_data *sio = dev_get_drvdata(dev);
+	struct device *dev = sio->dev;
 	int i, ret;
 
-	if (sio->asleep || sio->rpm_stopped) {
-		if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
-			apple_sleep_coproc_set_quiesced(dev);
-		return 0;
-	}
-
-	if (!pm_suspend_via_firmware()) {
-		if (sio->hw->stop_at_commit)
-			device_set_wakeup_path(dev);
-		return 0;
+	/* The commit poll can consume a late CONFIGURE reply while RX is held. */
+	guard(mutex)(&sio->config_lock);
+	if (sio_config_stale(sio)) {
+		dev_err(dev, "CONFIGURE reply outstanding, refusing firmware sleep\n");
+		return -EBUSY;
 	}
 
 	for (i = 0; i < sio->nchannels; i++) {
@@ -3370,6 +3411,25 @@ static __maybe_unused int sio_suspend_late(struct device *dev)
 	WRITE_ONCE(sio->asleep, true);
 
 	return 0;
+}
+
+static __maybe_unused int sio_suspend_late(struct device *dev)
+{
+	struct sio_data *sio = dev_get_drvdata(dev);
+
+	if (sio->asleep || sio->rpm_stopped) {
+		if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+			apple_sleep_coproc_set_quiesced(dev);
+		return 0;
+	}
+
+	if (!pm_suspend_via_firmware()) {
+		if (sio->hw->stop_at_commit)
+			device_set_wakeup_path(dev);
+		return 0;
+	}
+
+	return sio_suspend_firmware(sio);
 }
 
 static __maybe_unused int sio_resume_early(struct device *dev)
@@ -3464,6 +3524,8 @@ static int sio_restart_after_restore(struct sio_data *sio)
 	err = apple_rtkit_boot(sio->rtk);
 	if (err)
 		return err;
+	/* The freshly booted firmware cannot reply to pre-hibernation calls. */
+	sio_release_stale(sio);
 	if (sio->firmware_only)
 		return 0;
 
@@ -3612,4 +3674,34 @@ MODULE_LICENSE("Dual MIT/GPL");
 #include "apple-sio-probe-test.c"
 #include "apple-sio-boot-test.c"
 #include "apple-sio-msg-test.c"
+
+static void sio_config_sleep_handoff_test(struct kunit *test)
+{
+	struct sio_config_client *client = sio_test_config_clients(test);
+	struct sio_data *sio = client->chan->host;
+
+	/* The commit-stop path hands off without accessing a real mailbox. */
+	sio->hw = &sio_hw_t6050;
+
+	KUNIT_ASSERT_EQ(test, sio_test_configure(client), -ETIME);
+	KUNIT_EXPECT_EQ(test, sio_suspend_firmware(sio), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, sio->asleep);
+
+	sio_test_config_ack(client);
+	KUNIT_EXPECT_EQ(test, sio_suspend_firmware(sio), 0);
+	KUNIT_EXPECT_TRUE(test, sio->asleep);
+	KUNIT_EXPECT_EQ(test, sio_test_configure(client + 1), -EBUSY);
+}
+
+static struct kunit_case sio_sleep_test_cases[] = {
+	KUNIT_CASE(sio_config_sleep_handoff_test),
+	{}
+};
+
+static struct kunit_suite sio_sleep_test_suite = {
+	.name = "apple-sio-sleep",
+	.test_cases = sio_sleep_test_cases,
+};
+
+kunit_test_suite(sio_sleep_test_suite);
 #endif

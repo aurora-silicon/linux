@@ -509,10 +509,31 @@ allOf:
         compatible:
           contains:
             const: apple,t6020-pcie
+          not:
+            contains:
+              const: apple,t6020-pcie-ge
     then:
       properties:
         reg-names:
           minItems: 10
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t6020-pcie-ge
+    then:
+      properties:
+        reg:
+          maxItems: 5
+        reg-names:
+          items:
+            - const: config
+            - const: rc
+            - const: port0
+            - const: phy0
+            - const: ltssm0
+        interrupts:
+          maxItems: 1
   - if:
       properties:
         compatible:
@@ -842,22 +863,32 @@ allOf:
                               - const: port3
                               - const: axi2af
                       else:
-                        properties:
-                          reg:
-                            maxItems: 10
-                          reg-names:
-                            minItems: 3
-                            items:
-                              - const: config
-                              - const: rc
-                              - const: port0
-                              - const: port1
-                              - const: port2
-                              - const: port3
-                              - const: phy0
-                              - const: phy1
-                              - const: phy2
-                              - const: phy3
+                        if:
+                          properties:
+                            compatible:
+                              contains:
+                                const: apple,t6020-pcie-ge
+                        then:
+                          properties:
+                            reg:
+                              maxItems: 5
+                        else:
+                          properties:
+                            reg:
+                              maxItems: 10
+                            reg-names:
+                              minItems: 3
+                              items:
+                                - const: config
+                                - const: rc
+                                - const: port0
+                                - const: port1
+                                - const: port2
+                                - const: port3
+                                - const: phy0
+                                - const: phy1
+                                - const: phy2
+                                - const: phy3
       patternProperties:
         "^pci@":
           properties:

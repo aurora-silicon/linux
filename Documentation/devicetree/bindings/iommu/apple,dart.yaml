@@ -40,6 +40,7 @@ properties:
           - apple,t8152-jpeg-dart
           - apple,t8152-apr-dart
           - apple,t8152-ane-dart
+          - apple,t8152-scaler-dart
           - apple,t8152-disp-isoc-dart
           - apple,t8152-sep-dart
           - apple,t8152-sio-dart
@@ -191,6 +192,15 @@ properties:
       left. For a DART that keeps its values through a sleep in which the
       SoC's sleep engine runs its consumer, but whose address filter only
       takes effect once written again.
+
+  apple,keep-live-across-sleep:
+    type: boolean
+    description: >
+      Set when the DART's consumer keeps its power and clock through
+      suspend-to-idle and suspend-to-RAM and continues to issue DMA,
+      as the T6050 USB controllers do. The DART must remain powered and
+      programmed during those transitions. This does not apply to
+      hibernation, which loses the DART state across power-off.
 
   apple,sleep-prepare:
     $ref: /schemas/types.yaml#/definitions/uint32-matrix
@@ -417,6 +427,7 @@ allOf:
               - apple,t8152-jpeg-dart
               - apple,t8152-apr-dart
               - apple,t8152-ane-dart
+              - apple,t8152-scaler-dart
               - apple,t8152-disp-isoc-dart
               - apple,t8152-sep-dart
               - apple,t8152-sio-dart
@@ -475,6 +486,7 @@ allOf:
               - apple,t8152-jpeg-dart
               - apple,t8152-apr-dart
               - apple,t8152-ane-dart
+              - apple,t8152-scaler-dart
     then:
       required:
         - power-domains

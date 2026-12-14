@@ -66,6 +66,7 @@ typedef uint8_t u8;typedef uint16_t u16;typedef uint32_t u32;typedef uint64_t u6
 #define dev_dbg(...) ((void)0)
 #define dev_warn(...) ((void)0)
 #define dev_warn_ratelimited(...) ((void)0)
+#define dev_err_ratelimited(...) ((void)0)
 #define EXPORT_SYMBOL_IF_KUNIT(...)
 #define spin_lock_irqsave(l,f) ((f)=0)
 #define spin_unlock_irqrestore(l,f) ((void)(f))

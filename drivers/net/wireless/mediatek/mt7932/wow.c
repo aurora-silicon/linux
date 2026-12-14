@@ -35,7 +35,29 @@ int mt_wow_suspend(struct wiphy *wiphy, struct cfg80211_wowlan *wow)
 	WRITE_ONCE(m->wow_detect, 0);
 	if (!wow)
 		return 0;
-	/* Only S2R hands the radio to the firmware; s2idle and hibernation leave. */
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE && pm_suspend_no_platform()) {
+		if (detect != MT7932_WOW_DETECT_MAGIC || wow->any ||
+		    wow->gtk_rekey_failure || wow->eap_identity_req ||
+		    wow->four_way_handshake || wow->rfkill_release || wow->n_patterns ||
+		    wow->patterns || wow->tcp || wow->nd_config ||
+		    !pci_dev_msi_enabled(m->pdev))
+			return 1;
+		spin_lock_irqsave(&m->response_lock, flags);
+		associated = mt_wow_associated_locked(m) && !test_bit(0, &m->recovery);
+		if (associated) {
+			m->wow_report = false;
+			m->idle.matched = false;
+			m->idle.noirq_drain = 0;
+			m->idle.irq_thread = 0;
+			m->idle.rx_validated = 0;
+			m->idle.match_hits = 0;
+			m->idle.pm_wakeup_calls = 0;
+			WRITE_ONCE(m->idle.requested, true);
+		}
+		spin_unlock_irqrestore(&m->response_lock, flags);
+		return associated ? 0 : 1;
+	}
+	/* Only S2R hands the radio to the firmware. */
 	if (!detect || pm_suspend_target_state != PM_SUSPEND_MEM || pm_suspend_no_platform())
 		return 1;
 	spin_lock_irqsave(&m->response_lock, flags);
@@ -49,7 +71,22 @@ int mt_wow_suspend(struct wiphy *wiphy, struct cfg80211_wowlan *wow)
 
 int mt_wow_resume(struct wiphy *wiphy)
 {
-	WRITE_ONCE(mt_from_wiphy(wiphy)->wow_detect, 0);
+	struct cfg80211_wowlan_wakeup wakeup = {
+		.magic_pkt = true,
+		.pattern_idx = -1,
+	};
+	struct mt7932 *m = mt_from_wiphy(wiphy);
+	unsigned long flags;
+	bool report;
+
+	WRITE_ONCE(m->wow_detect, 0);
+	/* A sibling may have aborted suspend before our PCI callback. */
+	mt_idle_reopen(m);
+	spin_lock_irqsave(&m->response_lock, flags);
+	report = mt7932_s2idle_report(&m->idle);
+	spin_unlock_irqrestore(&m->response_lock, flags);
+	if (report)
+		cfg80211_report_wowlan_wakeup(&m->wdev, &wakeup, GFP_KERNEL);
 	return 0;
 }
 
