@@ -91,6 +91,39 @@ def build_fixture(compute_src, runtime_src, mutation=None):
             'if published >= budget || now.saturating_sub(since) < COMPUTE_OPEN_IDLE_NS {',
             'if published >= budget {',
         )
+    elif mutation == 'propagate-ebusy-pressure':
+        replaced = pressure_fn.replace(
+            'Err(error) if error == EAGAIN || error == EBUSY => Ok(0),',
+            'Err(error) if error == EAGAIN => Ok(0),',
+        )
+        assert replaced != pressure_fn, 'propagate-ebusy-pressure had no effect'
+        pressure_fn = replaced
+    elif mutation == 'propagate-ebusy-idle':
+        replaced = idle_fn.replace(
+            '                Err(error) if error == EBUSY => {\n'
+            '                    self.compute_pool_idle[slot] = (0, 0);\n'
+            '                    continue;\n'
+            '                }\n',
+            '',
+        )
+        assert replaced != idle_fn, 'propagate-ebusy-idle had no effect'
+        idle_fn = replaced
+    elif mutation == 'skip-recheck-pressure':
+        replaced = pressure_fn.replace(
+            '        if !queue.shareable_vacate_candidate() || queue.owner() == exclude_owner {\n'
+            '            return Ok(0);\n'
+            '        }\n',
+            '',
+        )
+        assert replaced != pressure_fn, 'skip-recheck-pressure had no effect'
+        pressure_fn = replaced
+    elif mutation == 'skip-recheck-idle':
+        replaced = idle_fn.replace(
+            'if !queue.shareable_vacate_candidate() || !queue.share_idle()? {',
+            'if !queue.share_idle()? {',
+        )
+        assert replaced != idle_fn, 'skip-recheck-idle had no effect'
+        idle_fn = replaced
     elif mutation is not None:
         raise ValueError(f'unknown mutation {mutation!r}')
 
@@ -100,7 +133,8 @@ def build_fixture(compute_src, runtime_src, mutation=None):
 
     return f'''
 #![allow(dead_code)]
-use std::cell::{{RefCell, RefMut}};
+use std::cell::{{Cell, RefCell, RefMut}};
+use std::sync::atomic::{{AtomicBool, Ordering}};
 use std::sync::Arc;
 
 type Result<T = ()> = std::result::Result<T, i32>;
@@ -112,11 +146,11 @@ const COMPUTE_OPEN_IDLE_NS: u64 = 30_000_000_000;
 struct InitData;
 
 struct Context {{
-    claimed: bool,
+    claimed: AtomicBool,
     releasing: bool,
 }}
 impl Context {{
-    fn compute_claimed(&self) -> bool {{ self.claimed }}
+    fn compute_claimed(&self) -> bool {{ self.claimed.load(Ordering::Relaxed) }}
 }}
 
 struct Teardown;
@@ -141,6 +175,7 @@ struct Queue {{
     context: Option<Arc<Context>>,
     vacated: bool,
     eagain_on_vacate: bool,
+    ebusy_on_vacate: bool,
 }}
 impl Queue {{
     fn new(qid: u8, owner: u64, last_published: u64, claimed: bool) -> Self {{
@@ -153,9 +188,10 @@ impl Queue {{
             kill_unfinished: false,
             vacancy_pending: false,
             last_published,
-            context: Some(Arc::new(Context {{ claimed, releasing: false }})),
+            context: Some(Arc::new(Context {{ claimed: AtomicBool::new(claimed), releasing: false }})),
             vacated: false,
             eagain_on_vacate: false,
+            ebusy_on_vacate: false,
         }}
     }}
     fn qid(&self) -> u8 {{ self.qid }}
@@ -174,6 +210,7 @@ impl Queue {{
     }}
     fn vacate(&mut self, _init: &InitData) -> Result {{
         if self.eagain_on_vacate {{ return Err(EAGAIN); }}
+        if self.ebusy_on_vacate {{ return Err(EBUSY); }}
         self.vacated = true;
         self.vacancy_pending = true;
         self.pool.populated = false;
@@ -201,6 +238,7 @@ struct Registry {{
     compute: Vec<Option<Entry>>,
     teardown: Teardown,
     compute_pool_idle: Vec<(u64, u64)>,
+    claim_on_sibling_check: Cell<Option<u64>>,
 }}
 impl Registry {{
     fn new(queues: Vec<Queue>) -> Self {{
@@ -209,12 +247,23 @@ impl Registry {{
             compute: queues.into_iter().map(|q| Some(Entry::new(q))).collect(),
             teardown: Teardown,
             compute_pool_idle: vec![(0, 0); n],
+            claim_on_sibling_check: Cell::new(None),
         }}
     }}
     fn compute_queue_mut(&mut self, qid: u8) -> Option<RefMut<'_, Queue>> {{
         self.compute.iter().flatten().filter_map(|e| e.queue.as_deref()).find(|q| q.qid == qid)
     }}
     fn owner_has_sibling(&self, owner: u64) -> bool {{
+        if self.claim_on_sibling_check.get() == Some(owner) {{
+            self.claim_on_sibling_check.set(None);
+            for q in self.compute.iter().flatten().filter_map(|e| e.queue.as_deref()) {{
+                if q.owner == Some(owner) {{
+                    if let Some(ctx) = q.context() {{
+                        ctx.claimed.store(true, Ordering::Relaxed);
+                    }}
+                }}
+            }}
+        }}
         self.compute.iter().flatten().filter_map(|e| e.queue.as_deref())
             .any(|q| q.owner == Some(owner) && !q.primary)
     }}
@@ -231,7 +280,7 @@ fn main() {{
         let mut q_killed = Queue::new(11, 2, 2, false);
         q_killed.kill_unfinished = true; // kill in flight -> must skip
         let mut q_teardown = Queue::new(12, 3, 3, false);
-        q_teardown.context = Some(Arc::new(Context {{ claimed: false, releasing: true }}));
+        q_teardown.context = Some(Arc::new(Context {{ claimed: AtomicBool::new(false), releasing: true }}));
         let q_excluded = Queue::new(13, 4, 4, false); // exclude_owner = Some(4)
         let q_oldest_ok = Queue::new(14, 5, 10, false); // oldest eligible -> MUST be chosen
         let q_newer_ok = Queue::new(15, 6, 20, false);
@@ -285,6 +334,64 @@ fn main() {{
         assert!(reg.compute_queue_mut(31).unwrap().vacated, "q_active must vacate once idle 30s");
     }}
 
+    // 4. Transient EBUSY from vacate() is treated as a transient miss, never propagated.
+    {{
+        let mut q_busy = Queue::new(40, 15, 10, false);
+        q_busy.ebusy_on_vacate = true;
+        let mut reg = Registry::new(vec![q_busy]);
+        assert_eq!(
+            reg.vacate_shareable_compute_pool(&init, None),
+            Ok(0),
+            "pressure vacate must treat transient EBUSY as a miss"
+        );
+        assert!(!reg.compute_queue_mut(40).unwrap().vacated);
+    }}
+    {{
+        let mut q_busy = Queue::new(41, 16, 10, false);
+        q_busy.ebusy_on_vacate = true;
+        let q_ok = Queue::new(42, 17, 20, false);
+        let mut reg = Registry::new(vec![q_busy, q_ok]);
+        assert_eq!(reg.vacate_idle_open_compute_pools(&init, 1_000_000_000, 4), Ok(0));
+        assert_eq!(
+            reg.vacate_idle_open_compute_pools(&init, 35_000_000_000, 4),
+            Ok(1),
+            "idle vacate must skip transient EBUSY and continue to remaining slots"
+        );
+        assert_eq!(reg.compute_pool_idle[0], (0, 0), "EBUSY slot must clear idle timer");
+        assert!(!reg.compute_queue_mut(41).unwrap().vacated);
+        assert!(reg.compute_queue_mut(42).unwrap().vacated);
+    }}
+
+    // 5. TOCTOU: concurrent ComputeClaim arriving after QueueGuard drop must abort share_idle().
+    {{
+        let q_race = Queue::new(50, 20, 10, false);
+        let mut reg = Registry::new(vec![q_race]);
+        reg.claim_on_sibling_check.set(Some(20));
+        assert_eq!(
+            reg.vacate_shareable_compute_pool(&init, None),
+            Ok(0),
+            "pressure vacate must re-check shareable_vacate_candidate() after reacquiring QueueGuard"
+        );
+        let q = reg.compute_queue_mut(50).unwrap();
+        assert!(!q.vacated, "claimed queue must not be vacated after TOCTOU");
+        assert_eq!(q.owner, Some(20), "claimed queue must not be detached by share_idle()");
+    }}
+    {{
+        let q_race = Queue::new(51, 21, 10, false);
+        let mut reg = Registry::new(vec![q_race]);
+        assert_eq!(reg.vacate_idle_open_compute_pools(&init, 1_000_000_000, 4), Ok(0));
+        reg.claim_on_sibling_check.set(Some(21));
+        assert_eq!(
+            reg.vacate_idle_open_compute_pools(&init, 35_000_000_000, 4),
+            Ok(0),
+            "idle vacate must re-check shareable_vacate_candidate() after reacquiring QueueGuard"
+        );
+        assert_eq!(reg.compute_pool_idle[0], (0, 0), "TOCTOU abort must clear idle timer");
+        let q = reg.compute_queue_mut(51).unwrap();
+        assert!(!q.vacated, "claimed queue must not be vacated after TOCTOU");
+        assert_eq!(q.owner, Some(21), "claimed queue must not be detached by share_idle()");
+    }}
+
     println!("PASS g17-idle-open-compute-vacate-tests");
 }}
 '''
@@ -301,6 +408,10 @@ def main():
             'ignore-idle-timeout',
             'skip-pressure-vacate',
             'skip-idle-open-vacate',
+            'propagate-ebusy-pressure',
+            'propagate-ebusy-idle',
+            'skip-recheck-pressure',
+            'skip-recheck-idle',
         ),
     )
     args = parser.parse_args()

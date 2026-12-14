@@ -1438,12 +1438,15 @@ impl Registry {
             return Ok(0);
         };
         let mut queue = self.compute_queue_mut(qid).ok_or(EIO)?;
+        if !queue.shareable_vacate_candidate() || queue.owner() == exclude_owner {
+            return Ok(0);
+        }
         if !queue.share_idle()? {
             return Ok(0);
         }
         match queue.vacate(init) {
             Ok(()) => Ok(1),
-            Err(error) if error == EAGAIN => Ok(0),
+            Err(error) if error == EAGAIN || error == EBUSY => Ok(0),
             Err(error) => Err(error),
         }
     }
@@ -1502,7 +1505,7 @@ impl Registry {
                 self.compute_pool_idle[slot] = (0, 0);
                 continue;
             };
-            if !queue.share_idle()? {
+            if !queue.shareable_vacate_candidate() || !queue.share_idle()? {
                 self.compute_pool_idle[slot] = (0, 0);
                 continue;
             }
@@ -1514,6 +1517,10 @@ impl Registry {
                 Err(error) if error == EAGAIN => {
                     self.compute_pool_idle[slot] = (0, 0);
                     break;
+                }
+                Err(error) if error == EBUSY => {
+                    self.compute_pool_idle[slot] = (0, 0);
+                    continue;
                 }
                 Err(error) => return Err(error),
             }

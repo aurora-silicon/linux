@@ -1175,7 +1175,9 @@ ASAHI_TESTS = {
     'g17-idle-open-compute-vacate-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-claimed-guard', 'skip-kill-guard',
                                    'ignore-vacancy-pending', 'ignore-idle-timeout',
-                                   'skip-pressure-vacate', 'skip-idle-open-vacate'), []),
+                                   'skip-pressure-vacate', 'skip-idle-open-vacate',
+                                   'propagate-ebusy-pressure', 'propagate-ebusy-idle',
+                                   'skip-recheck-pressure', 'skip-recheck-idle'), []),
     'g17-compute-multi-channel-feature-tests.py': [([], PASS)]
         + mutations('--mutation', ('always-multi', 'never-multi', 'not-reported', 'per-board-gate',
                                    'colliding-bit', 'unsynced-binding', 'forms-gate',
