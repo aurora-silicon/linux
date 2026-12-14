@@ -718,6 +718,7 @@ int msr23_check_film_grain(const struct v4l2_ctrl_av1_film_grain *fg)
 	/* the AV1 ranges; the scaling points strictly increase (7.18.3.4) */
 	if (fg->ar_coeff_lag > 3 || fg->grain_scaling_minus_8 > 3 ||
 	    fg->ar_coeff_shift_minus_6 > 3 || fg->grain_scale_shift > 3 ||
+	    fg->cb_offset > 511 || fg->cr_offset > 511 ||
 	    fg->num_y_points > V4L2_AV1_MAX_NUM_Y_POINTS ||
 	    fg->num_cb_points > V4L2_AV1_MAX_NUM_CB_POINTS ||
 	    fg->num_cr_points > V4L2_AV1_MAX_NUM_CR_POINTS)

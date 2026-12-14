@@ -1942,6 +1942,17 @@ static void asc_test_msr23_film_grain(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, msr23_word(img, MSR23_B0 + 0x64) & GENMASK(21, 17),
 			(u32)(BIT(17) | BIT(19) | BIT(20) | BIT(21)));
 
+	/* Chroma offsets have nine bits in the AV1 syntax and MSR23. */
+	fg->cb_offset = 511;
+	fg->cr_offset = 511;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), 0);
+	fg->cb_offset = 512;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	fg->cb_offset = 256;
+	fg->cr_offset = 512;
+	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
+	fg->cr_offset = 256;
+
 	/* the scaling points must strictly increase */
 	fg->point_y_value[1] = 0;
 	KUNIT_EXPECT_EQ(test, msr23_check(&job), -EINVAL);
