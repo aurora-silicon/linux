@@ -237,8 +237,11 @@ static inline u32 dcp_isqrt_u64(u64 x)
 
 /*
  * Minimum horizontal inset (in native pixels) so that a point at vertical
- * distance @y from a rounded corner edge of radius @radius clears the corner
- * arc (dcp_panel_corner_clears(y, inset, radius) is true).
+ * distance @y from a rounded corner edge of radius @radius clears the circular
+ * corner arc (dcp_panel_corner_clears(y, inset, radius) is true). Because
+ * apple,panel-corner-exponent defines an inscribed superellipse in
+ * [0, R] x [0, R] with p >= 2.0 (u_x^p + u_y^p <= u_x^2 + u_y^2), this circular
+ * inset is also a conservative clearance bound for every valid corner_exponent.
  */
 static inline u32 dcp_panel_corner_x_inset(u32 radius, u32 y)
 {

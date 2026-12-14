@@ -75,9 +75,13 @@ Description:
 		corner_exponent <milli>
 			Superellipse exponent of the outer rounded corners in
 			thousandths (2000 = circular arc p = 2.0, default when
-			not overridden in Device Tree; values above 2000
-			describe continuous-curvature corners matching
-			corner_radius at 45 degrees).
+			not overridden in Device Tree). The corner curve is
+			inscribed in [0, R] x [0, R] via
+			|(R - x)/R|^p + |(R - y)/R|^p = 1 with
+			p = corner_exponent / 1000, tangent at (R, 0) and
+			(0, R); values above 2000 sit closer to the corner
+			vertex at 45 degrees so circular clearance at R clears
+			all valid exponents.
 		notch_rows <px>
 			Number of reserved rows at the top edge omitted in
 			notch-free timing (0 when the panel has no notch).

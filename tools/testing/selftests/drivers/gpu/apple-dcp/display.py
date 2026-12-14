@@ -853,6 +853,7 @@ int main(void)
     assert(dcp_panel_corner_x_inset(62, 62) == 0);
     assert(dcp_panel_corner_x_inset(62, 96) == 0);
     const u32 test_radii[] = { 1, 34, 39, 62 };
+    const u32 test_exps[] = { 2, 3, 4, 10 };
     for (size_t ri = 0; ri < sizeof(test_radii) / sizeof(test_radii[0]); ri++) {
         u32 r = test_radii[ri];
         for (u32 y = 0; y <= r + 2; y++) {
@@ -860,6 +861,18 @@ int main(void)
             assert(dcp_panel_corner_clears(y, x, r));
             if (x > 0)
                 assert(!dcp_panel_corner_clears(y, x - 1, r));
+            if (y < r && x < r) {
+                double ux = (double)(r - x) / (double)r;
+                double uy = (double)(r - y) / (double)r;
+                for (size_t ei = 0; ei < sizeof(test_exps) / sizeof(test_exps[0]); ei++) {
+                    double px = 1.0, py = 1.0;
+                    for (u32 k = 0; k < test_exps[ei]; k++) {
+                        px *= ux;
+                        py *= uy;
+                    }
+                    assert(px + py <= 1.0 + 1e-12);
+                }
+            }
         }
     }
 
