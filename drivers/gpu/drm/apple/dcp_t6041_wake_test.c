@@ -418,10 +418,11 @@ static int dcp_t6041_desktop_start_stub(struct apple_dcp *host, bool cold)
 	return ctx->start_ret;
 }
 
-static void dcp_t6041_desktop_pipe_off_stub(struct apple_dcp *dcp,
+static bool dcp_t6041_desktop_pipe_off_stub(struct apple_dcp *dcp,
 					    bool pipe_unplugged)
 {
 	dcp_t6041_desktop_dpms_cur->pipe_off_calls++;
+	return true;
 }
 
 static void dcp_t6041_desktop_pipe_on_stub(struct apple_dcp *dcp)
@@ -687,9 +688,19 @@ static void dcp_t6041_ext_relink_policy(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_ext_relinks(host));
 	KUNIT_EXPECT_TRUE(test, dcp_ext_relinks(ext));
 	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[3]);
+	ext->hw.external_processor = true;
+	ext->desktop_external = true;
+	ext->fw_compat = DCP_FIRMWARE_V_27_0;
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_ext_idle_supported(ext));
+	ext->v27_methods = iomfb_v27_methods("27.2.0");
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_ext_idle_supported(ext));
+	chains[3].fabric = (void __iomem *)1;
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_ext_idle_supported(ext));
+	chains[3].fabric = NULL;
 	ext_node.phandle = 0x104;
 	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[0]);
 	ext_node.phandle = 0x999;
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_ext_idle_supported(ext));
 	KUNIT_EXPECT_FALSE(test, dcp_ext_relinks(ext));
 	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), NULL);
 
@@ -701,6 +712,7 @@ static void dcp_t6041_ext_relink_policy(struct kunit *test)
 	ext->peer_endpoint = 0;
 	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), NULL);
 	ext->peer_endpoint = 1;
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_ext_idle_supported(ext));
 	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[3]);
 	ext->peer_endpoint = 2;
 	KUNIT_EXPECT_PTR_EQ(test, dcp_ext_chain(host, ext), &chains[2]);
@@ -730,12 +742,183 @@ static void dcp_t6041_ext_relink_policy(struct kunit *test)
 	WRITE_ONCE(dcp_t6041_host, saved_host);
 }
 
+static void dcp_t6041_opaque_x_noop_find_darts(struct apple_dcp *dcp)
+{
+}
+
+/*
+ * Restarting T6041's internal DCP wipes the firmware's opaque-X property (0x4f):
+ * dcp_t6041_start_internal_hw() must reset opaque_x_state back to WAITING on a
+ * firmware 27.2 panel so the next completed present re-sends it, while leaving
+ * non-panel and non-v27 pipes untouched.
+ */
+static void dcp_t6041_start_internal_hw_resets_opaque_x(struct kunit *test)
+{
+	struct apple_dcp *host = kunit_kzalloc(test, sizeof(*host), GFP_KERNEL);
+	struct dcp_panel_identity *panel =
+		kunit_kzalloc(test, sizeof(*panel), GFP_KERNEL);
+	struct device dev = {};
+	const struct dcp_method_entry *methods = iomfb_v27_methods("27.2.0");
+	u32 rsys = 0xf0, rfe = 0xf0, rcpu = 0xf0, gapf = 0, pg_a = 0, pg_b = 0;
+	u32 pmc_reg = 0;
+	void __iomem *domains[3] = {
+		(void __iomem *)&rsys,
+		(void __iomem *)&rfe,
+		(void __iomem *)&rcpu,
+	};
+	struct dcp_t6041_chain main_chain = {
+		.name = "disp0",
+		.is_main = true,
+		.gapf = (void __iomem *)&gapf,
+		.pg_a = (void __iomem *)&pg_a,
+		.pg_b = (void __iomem *)&pg_b,
+		.domains = domains,
+		.num_domains = ARRAY_SIZE(domains),
+	};
+	bool saved_int_down = dcp_t6041_internal_down;
+	bool saved_int_words = dcp_t6041_internal_words;
+
+	KUNIT_ASSERT_NOT_NULL(test, host);
+	KUNIT_ASSERT_NOT_NULL(test, panel);
+	KUNIT_ASSERT_NOT_NULL(test, methods);
+
+	iomfb_queue_init(host);
+	host->dev = &dev;
+	host->rtk = (struct apple_rtkit *)0x1;
+	host->sleep_host_stop = true;
+	host->pmc_up = true;
+	host->t6041_power.main_chain = &main_chain;
+	host->t6041_power.pmc_dcp = (void __iomem *)&pmc_reg;
+	host->fw_compat = DCP_FIRMWARE_V_27_0;
+	host->hw.iomfb_method_profile = DCP_IOMFB_METHODS_DEFAULT;
+	host->v27_methods = methods;
+	host->xrgb_x_alpha = true;
+	host->panel_identity = panel;
+
+	kunit_activate_static_stub(test, dcp_s2r_find_darts,
+				   dcp_t6041_opaque_x_noop_find_darts);
+
+	/* Firmware 27.2 panel: restart clears READY back to WAITING. */
+	KUNIT_ASSERT_EQ(test, iomfb_v27_opaque_x_id(host), 0x4fU);
+	atomic_set(&host->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_start_internal_hw(host, true), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&host->iomfb.opaque_x_state),
+			IOMFB_OPAQUE_X_WAITING);
+
+	/* Without a panel identity: state is left untouched. */
+	host->panel_identity = NULL;
+	atomic_set(&host->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_start_internal_hw(host, true), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&host->iomfb.opaque_x_state),
+			IOMFB_OPAQUE_X_READY);
+
+	/* Non-firmware-27 panel: state is left untouched. */
+	host->panel_identity = panel;
+	host->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	atomic_set(&host->iomfb.opaque_x_state, IOMFB_OPAQUE_X_READY);
+	KUNIT_EXPECT_EQ(test, dcp_t6041_start_internal_hw(host, true), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&host->iomfb.opaque_x_state),
+			IOMFB_OPAQUE_X_READY);
+
+	WRITE_ONCE(dcp_t6041_internal_down, saved_int_down);
+	dcp_t6041_internal_words = saved_int_words;
+}
+
+/*
+ * Runtime idle gating of the DP2HDMI converter rail requires the fixed HDMI
+ * PHY to be off, no active Type-C route on the pipe, HPD definitively low,
+ * and a working wake interrupt.
+ */
+static void dcp_t6041_dp2hdmi_idle_guards(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	void *sentinel = dcp;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	/* Missing fixed HDMI prerequisites. */
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, 0));
+
+	dcp->desktop_external = true;
+	dcp->fixed_phy = sentinel;
+	dcp->hdmi_hpd = sentinel;
+	dcp->hdmi_hpd_irq = 1;
+	dcp->dp2hdmi_pwren = sentinel;
+
+	/* Never drop the converter rail while the fixed DP PHY is still powered. */
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, 0));
+
+	dcp->fixed_phy_off = true;
+
+	/* Never drop when HPD is high (plugged) or unreadable (negative error). */
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, 1));
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, -EIO));
+
+	/* Never drop if the pipe has been lent to a Type-C route. */
+	dcp->active_typec_route = sentinel;
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, 0));
+	dcp->active_typec_route = NULL;
+
+	/* All preconditions satisfied with HPD low. */
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, 0));
+	dcp->hdmi_hpd_irq = 0;
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_dp2hdmi_can_idle_off(dcp, 0));
+}
+
+static void dcp_t6041_ext_idle_refusal(struct kunit *test)
+{
+	u32 run = APPLE_DCP_COPROC_CPU_CONTROL_RUN;
+	int refused = APPLE_RTKIT_IDLE_RETAINED;
+
+	KUNIT_EXPECT_TRUE(test, dcp_t6041_ext_idle_can_undo(refused, run, false));
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_ext_idle_can_undo(refused, 0, false));
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_ext_idle_can_undo(refused, run, true));
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_ext_idle_can_undo(-ETIMEDOUT, run, false));
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_ext_idle_can_undo(-ETIME, run, false));
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_ext_idle_can_undo(-EINVAL, run, false));
+	KUNIT_EXPECT_FALSE(test, dcp_t6041_ext_idle_can_undo(-EIO, run, false));
+}
+
+static void dcp_t6041_ext_idle_host_stop(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct device dev = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dev_set_drvdata(&dev, dcp);
+	mutex_init(&dcp->ext_idle_lock);
+	INIT_DELAYED_WORK(&dcp->ext_idle_wq, dcp_ext_idle_off_work);
+	dcp->ext_idle_initialized = true;
+	dcp->ext_idle_armed = true;
+	KUNIT_EXPECT_EQ(test, dcp_t6041_ext_idle_prepare_one(&dev, NULL), 0);
+	KUNIT_EXPECT_TRUE(test, dcp->ext_idle_armed);
+
+	dcp->t6041_ext_idle = true;
+	KUNIT_EXPECT_EQ(test, dcp_t6041_ext_idle_prepare_one(&dev, NULL), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->ext_idle_armed);
+
+	/* Unlike an independently managed pipe, a failed pipe cannot stay dark. */
+	dcp->ext_idle_state = DCP_EXT_IDLE_FAILED;
+	dcp->ext_idle_power = DCP_EXT_POWER_OFF;
+	dcp->ext_idle_domains_off = true;
+	dcp->ext_idle_err = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, dcp_t6041_ext_idle_prepare_one(&dev, NULL), -ETIMEDOUT);
+	dcp->ext_idle_err = 0;
+	KUNIT_EXPECT_EQ(test, dcp_t6041_ext_idle_prepare_one(&dev, NULL), -EIO);
+	dcp->ext_idle_power = DCP_EXT_POWER_UNCERTAIN;
+	KUNIT_EXPECT_EQ(test, dcp_t6041_ext_idle_prepare_one(&dev, NULL), -EIO);
+}
+
 static struct kunit_case dcp_t6041_wake_cases[] = {
+	KUNIT_CASE(dcp_t6041_dp2hdmi_idle_guards),
+	KUNIT_CASE(dcp_t6041_ext_idle_refusal),
+	KUNIT_CASE(dcp_t6041_ext_idle_host_stop),
 	KUNIT_CASE(dcp_t6041_wake_shown_swap),
 	KUNIT_CASE(dcp_t6041_s2idle_guards),
 	KUNIT_CASE(dcp_t6041_dpms_policy),
 	KUNIT_CASE(dcp_t6041_v26_6_desktop_dpms),
 	KUNIT_CASE(dcp_t6041_ext_relink_policy),
+	KUNIT_CASE(dcp_t6041_start_internal_hw_resets_opaque_x),
 	{}
 };
 

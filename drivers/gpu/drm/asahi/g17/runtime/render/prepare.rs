@@ -652,6 +652,8 @@ impl super::super::Backend {
             Ok((prepared, storage)) => (Some(prepared), Some(storage), None),
             Err(error) => (None, None, Some(error)),
         };
+        // Set right before the new graph's first handoff to the firmware.
+        let mut handed = false;
         let result = {
             let mut state = self.shared.state.lock();
             let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
@@ -678,6 +680,7 @@ impl super::super::Backend {
                 }
                 let storage = storage.take().ok_or(EIO)?;
                 firmware.queues.buffers.can_release(buffer.0)?;
+                handed = true;
                 prepared.as_mut().ok_or(EIO)?.finish_install(
                     &parked,
                     alloc,
@@ -699,7 +702,15 @@ impl super::super::Backend {
             })()
         };
         // Rejected candidate mappings disappear before the PB identity
-        // returns, while the original installed kick owner stays live.
+        // returns, while the original installed kick owner stays live. A graph
+        // refused before its handoff goes at once: a contended install retried
+        // until it wins would otherwise keep every discarded graph until the
+        // next control record.
+        if result.is_err() && !handed {
+            if let Some(prepared) = prepared.as_ref() {
+                prepared.withdraw_exposure();
+            }
+        }
         drop(prepared);
         drop(storage);
         // Views a returning pair gives up because its VM closed meanwhile; they drop after the
@@ -787,6 +798,8 @@ impl super::super::Backend {
             Ok(binding) => (Some(binding), None),
             Err(error) => (None, Some(error)),
         };
+        // Set right before the new graph's first handoff to the firmware.
+        let mut handed = false;
         let (result, grow_ready) = {
             let mut state = self.shared.state.lock();
             let firmware = (*state).as_deref_mut().ok_or(ENODEV)?;
@@ -826,6 +839,7 @@ impl super::super::Backend {
                         super::super::now_ns(),
                     )?;
                 }
+                handed = true;
                 pair.bind_owner(
                     prepared.as_mut().ok_or(EIO)?,
                     alloc,
@@ -861,6 +875,12 @@ impl super::super::Backend {
             }
             (result, firmware.render_grow_ready())
         };
+        // A graph refused before its handoff goes at once (see `install_parked_pair`).
+        if result.is_err() && !handed {
+            if let Some(prepared) = prepared.as_ref() {
+                prepared.withdraw_exposure();
+            }
+        }
         drop(prepared);
         if result.is_err() {
             if let Some((id, _)) = buffer {

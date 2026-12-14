@@ -163,6 +163,9 @@ static void atcphy_test_usb3_validate_device(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_HOST, 0, NULL), 0);
 	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_DEVICE, 0, NULL), -EOPNOTSUPP);
 	atcphy->hw = &atcphy_hw_t8103;
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_HOST, 0, NULL), 0);
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_DEVICE, 0, NULL), -EOPNOTSUPP);
+	atcphy->hw = &atcphy_hw_t6030;
 	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_USB_DEVICE, 0, NULL), 0);
 	KUNIT_EXPECT_EQ(test, atcphy_usb3_validate(phy, PHY_MODE_DP, 0, NULL), -EOPNOTSUPP);
 }
@@ -2130,6 +2133,14 @@ static void atcphy_test_idle_power_off_dt(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, hw, &atcphy_hw_t8132);
 	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np, false));
 
+	/* T6030 DP-only PHY attaches to ps_atc3_usb (parents ps_atc3_usb_aon, ps_atc3_common). */
+	np = of_find_node_by_path("/atc-idle-pm-test/atcphy3-t6030-dp-usb");
+	KUNIT_ASSERT_NOT_NULL(test, np);
+	of_node_put_kunit(test, np);
+	hw = atcphy_test_match_hw(test, np);
+	KUNIT_EXPECT_PTR_EQ(test, hw, &atcphy_hw_t6030);
+	KUNIT_EXPECT_TRUE(test, atcphy_can_idle_power_off(hw, np, true));
+
 	/* T6030 DP-only PHY attaches directly to ps_atc3_common under always-on ps_lw30. */
 	np = of_find_node_by_path("/atc-idle-pm-test/atcphy3-t6030-dp");
 	KUNIT_ASSERT_NOT_NULL(test, np);
@@ -3010,10 +3021,82 @@ static void atcphy_test_dpphy_submode(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atcphy_dpphy_validate(phy, PHY_MODE_USB_HOST, 0, &opts), -EINVAL);
 }
 
+static void atcphy_test_t8103_bist_reentry_and_usb3_dp_recovery(struct kunit *test)
+{
+	struct apple_atcphy *atcphy = atcphy_test_alloc_t8103_dp(test);
+	struct phy *phy = kunit_kzalloc(test, sizeof(*phy), GFP_KERNEL);
+	void *pipe = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	void __iomem *core = atcphy->regs.core;
+	void __iomem *pipe_io;
+
+	KUNIT_ASSERT_NOT_NULL(test, phy);
+	KUNIT_ASSERT_NOT_NULL(test, pipe);
+	pipe_io = (__force void __iomem *)pipe;
+	atcphy->regs.pipehandler = pipe_io;
+	phy_set_drvdata(phy, atcphy);
+
+	/*
+	 * Simulate T6000/T8103 in USB3_DP: first host BIST leaves every BIST
+	 * register clean so a second BIST after DP-preserving usb3_power_off()
+	 * starts from the exact same post-reset state.
+	 */
+	atcphy->mode = APPLE_ATCPHY_MODE_USB3_DP;
+	atcphy->typec_mode = APPLE_ATCPHY_MODE_USB3_DP;
+	writel(ACIOPHY_TOP_PHY_STAT_LN0_UNK0, core + ACIOPHY_TOP_PHY_STAT);
+	writel(PIPEHANDLER_NATIVE_RESET | FIELD_PREP(PIPEHANDLER_NATIVE_POWER_DOWN, 2),
+	       pipe_io + PIPEHANDLER_NONSELECTED_OVERRIDE);
+
+	KUNIT_EXPECT_EQ(test, atcphy_configure_pipehandler_usb3_host_t8103(atcphy), 0);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_TOP_BIST_CIOPHY_CFG1), 0U);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_TOP_BIST_OV_CFG), 0U);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_TOP_BIST_PHY_CFG0) &
+			(u32)ACIOPHY_TOP_BIST_PHY_CFG0_LN0_RESET_N, 0U);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_TOP_BIST_PHY_CFG1) &
+			(u32)ACIOPHY_TOP_BIST_PHY_CFG1_LN0_PWR_DOWN, 0U);
+	KUNIT_EXPECT_EQ(test, readl(pipe_io + PIPEHANDLER_NONSELECTED_OVERRIDE) &
+			(u32)PIPEHANDLER_NATIVE_RESET, 0U);
+
+	/* Park PIPE via usb3_power_off() in USB3_DP; DP lanes stay active. */
+	atcphy->pipe_state = ATCPHY_PIPEHANDLER_STATE_USB3;
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_power_off(phy), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB3_DP);
+	KUNIT_EXPECT_EQ(test, atcphy->pipe_state, ATCPHY_PIPEHANDLER_STATE_DUMMY);
+	KUNIT_EXPECT_NE(test, readl(pipe_io + PIPEHANDLER_NONSELECTED_OVERRIDE) &
+			(u32)PIPEHANDLER_NATIVE_RESET, 0U);
+
+	/* Second BIST succeeds and leaves BIST registers clean. */
+	KUNIT_EXPECT_EQ(test, atcphy_configure_pipehandler_usb3_host_t8103(atcphy), 0);
+	KUNIT_EXPECT_EQ(test, readl(core + ACIOPHY_TOP_BIST_CIOPHY_CFG1), 0U);
+	KUNIT_EXPECT_EQ(test, readl(pipe_io + PIPEHANDLER_NONSELECTED_OVERRIDE) &
+			(u32)PIPEHANDLER_NATIVE_RESET, 0U);
+
+	/*
+	 * A PIPE/BIST-only failure sets mode_dirty + pipe_dirty; parking via
+	 * usb3_power_off() clears both without dropping USB3_DP, whereas a real
+	 * lane-dirty mark (pipe_dirty == false) is preserved.
+	 */
+	atcphy->mode_dirty = true;
+	atcphy->pipe_dirty = true;
+	atcphy->pipe_pending = true;
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_power_off(phy), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB3_DP);
+	KUNIT_EXPECT_FALSE(test, atcphy->pipe_pending);
+	KUNIT_EXPECT_FALSE(test, atcphy->mode_dirty);
+	KUNIT_EXPECT_FALSE(test, atcphy->pipe_dirty);
+
+	atcphy->mode_dirty = true;
+	atcphy->pipe_dirty = false;
+	KUNIT_EXPECT_EQ(test, atcphy_usb3_power_off(phy), 0);
+	KUNIT_EXPECT_EQ(test, atcphy->mode, APPLE_ATCPHY_MODE_USB3_DP);
+	KUNIT_EXPECT_TRUE(test, atcphy->mode_dirty);
+	KUNIT_EXPECT_FALSE(test, atcphy->pipe_dirty);
+}
+
 static struct kunit_case atcphy_t8103_dp_test_cases[] = {
 	KUNIT_CASE(atcphy_test_t8103_dp_stop),
 	KUNIT_CASE(atcphy_test_t8103_dp_stop_guards),
 	KUNIT_CASE(atcphy_test_dpphy_submode),
+	KUNIT_CASE(atcphy_test_t8103_bist_reentry_and_usb3_dp_recovery),
 	{}
 };
 

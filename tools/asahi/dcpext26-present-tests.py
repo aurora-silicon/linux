@@ -35,6 +35,8 @@ struct apple_dcp { bool native,crashed,ext26_blocked,ext26_early_complete;u32 ex
 static int submit_result;static bool begin_allowed=true;
 static unsigned failures,events,armed,watchdogs,completed,sent,published,aborts;static u64 completion_time;static u32 published_rows;
 static void dcp_indicator_swap_abort(struct apple_dcp *d) { (void)d;aborts++; }
+static bool dcp_indicator_scanout_held(struct apple_dcp *d) { (void)d; return false; }
+static unsigned int ind_started; static void dcp_indicator_swap_started(struct apple_dcp *d, u32 id) { (void)d; (void)id; ind_started++; }
 static void dcp_notch_scanned_out(struct apple_dcp *d,u32 rows) { (void)d;published++;published_rows=rows; }
 static bool dcp_is_ext26(struct apple_dcp *d) { return d->native; }
 static int dcp_present_submit(struct apple_dcp *d,u32 id,bool ok) { (void)d;(void)id;(void)ok;return submit_result; }
@@ -52,7 +54,7 @@ static void dcp_swap_complete_id(struct apple_dcp *d, u32 id, bool shown)
 static u64 ktime_get(void) { return 30; }
 static u64 dcp_swap_time(void) { return 40; }
 static void dcp_swap_watchdog_arm(struct apple_dcp *d) { (void)d;watchdogs++; }
-static bool dcp_present_begin(struct apple_dcp *d,u32 id) { (void)d;assert(id);return begin_allowed; }
+static bool dcp_present_begin(struct apple_dcp *d,u32 id,u64 attachment) { (void)d;(void)attachment;assert(id);return begin_allowed; }
 static void dcp_arm_retained_framebuffers(struct apple_dcp *d,u32 id) { (void)d;(void)id;armed++; }
 static void dcp_h17p_prepare_swap(struct apple_dcp *d) { assert(!d->native); }
 static void dcp_swap_submit(struct apple_dcp *d,bool oob,void *r,void (*cb)(struct apple_dcp *,void *,void *),void *c) { (void)d;(void)r;(void)cb;(void)c;assert(!oob);sent++; }
