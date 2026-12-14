@@ -127,6 +127,25 @@ impl Policy {
         gpu_bound_rx_util_min: None,
         ..Self::DEFAULT
     };
+
+    /// The T6041 policy (M4 Max, J614c/J616c/J575c).
+    pub(crate) const T6041: Self = Self {
+        // Matching Policy::M5 (below P-core capacity 1024), so EAS util_fits_cpu()
+        // wakes unpinned GPU fence waiters on P-cores rather than E-cores or mid-OPP.
+        wait_util_min: 896,
+        ..Self::DEFAULT
+    };
+
+    /// Select the feed policy for a G17 GPU.
+    pub(crate) const fn for_chip(m5: bool, chip_id: u32) -> &'static Self {
+        if m5 {
+            &Self::M5
+        } else if chip_id == 0x6041 {
+            &Self::T6041
+        } else {
+            &Self::DEFAULT
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1345,5 +1364,22 @@ mod detector_tests {
         assert_eq!(Policy::M5.wait_util_min, 896);
         assert!(Policy::M5.wait_util_min > 794);
         assert!(Policy::M5.wait_util_min < 1024);
+    }
+
+    #[test]
+    fn t6041_wait_util_min_targets_p_cores() {
+        assert_eq!(Policy::T6041.wait_util_min, 896);
+        assert_eq!(Policy::T6041.wait_util_min, Policy::M5.wait_util_min);
+        assert!(Policy::T6041.wait_util_min < 1024);
+        assert_eq!(Policy::T6041.floor_percent, Policy::DEFAULT.floor_percent);
+        assert_eq!(Policy::T6041.wait_hint_ms, Policy::DEFAULT.wait_hint_ms);
+        assert_eq!(
+            Policy::T6041.gpu_bound_rx_util_min,
+            Policy::DEFAULT.gpu_bound_rx_util_min
+        );
+        assert_eq!(Policy::for_chip(false, 0x6041).wait_util_min, 896);
+        assert_eq!(Policy::for_chip(false, 0x6040).wait_util_min, 512);
+        assert_eq!(Policy::for_chip(false, 0x8140).wait_util_min, 512);
+        assert_eq!(Policy::for_chip(true, 0x6050).wait_util_min, 896);
     }
 }
