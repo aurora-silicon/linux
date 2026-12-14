@@ -2452,18 +2452,21 @@ extern "C" fn rtkit_crashed_cb(cookie: *mut c_void, _crashlog: *const c_void, _s
     // SAFETY: `fw` outlives `apple_rtkit_free`.
     let fw = unsafe { &*c.fw };
     fw.crashed.store(1, Ordering::Release);
-    fw.healthy.store(false, Ordering::Release);
     fw.fault_count.fetch_add(1, Ordering::Relaxed);
-    fw.reset_gen.fetch_add(1, Ordering::AcqRel);
-    if !fw.raw_dev.is_null() {
-        // SAFETY: `raw_dev` is valid for Firmware lifetime.
-        let dev: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(fw.raw_dev) };
-        dev_err!(
-            dev,
-            "Aurora GPU firmware crashed; aborting in-flight fences\n"
-        );
+    if fw.healthy.load(Ordering::Acquire) {
+        fw.fail_stop("Aurora GPU firmware crashed; aborting in-flight fences");
+    } else {
+        if !fw.raw_dev.is_null() {
+            // SAFETY: `raw_dev` is valid for Firmware lifetime.
+            let dev: &kernel::device::Device =
+                unsafe { kernel::device::Device::from_raw(fw.raw_dev) };
+            dev_err!(
+                dev,
+                "Aurora GPU firmware crashed; aborting in-flight fences\n"
+            );
+        }
+        fw.abort_all_slots(EIO);
     }
-    fw.abort_all_slots(EIO);
 }
 
 extern "C" fn rtkit_recv_early_cb(cookie: *mut c_void, ep: u8, msg: u64) -> bool {
@@ -3071,8 +3074,7 @@ struct SksmTimeout {
     asid: u32,
     ev: u32,
     render: bool,
-    kill_sched_va: u64,
-    slot: Arc<StampSlot>,
+    kill_ctx: Option<Arc<crate::queue::SksmContext>>,
     at_head_ms: u64,
     allowance_ms: u32,
     shared: u8,
@@ -3127,7 +3129,7 @@ const SKSM_EXCUSE_LIMIT: u32 = SKSM_ALLOWANCE_MAX_MS.div_ceil(SKSM_POLL_MS);
 /// pair whose oldest pending command makes no progress for `timeout_ms` fail-stops the GPU, as
 /// stock G16 fail-stops on its administrative completion-stamp deadline (`check_hangs`,
 /// g16/recovery.rs:196-300).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct ProgressWatch {
     pub(crate) timeout_ms: u32,
     /// A render pair's tiling (TA) stamp cell, whose moves are progress too, as in stock's
@@ -3141,12 +3143,12 @@ pub(crate) struct ProgressWatch {
 }
 
 /// What the SKSM watchdog needs of a queue's slot besides the slot itself.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct SksmWatch {
     pub(crate) render: bool,
-    /// M5 compute: the scheduler page of the slot's context, which the ContextKill of a
-    /// timed-out command names; 0 elsewhere.
-    pub(crate) kill_sched_va: u64,
+    /// M5 compute: the slot's context, held by `Arc` so its scheduler page stays alive across
+    /// `report_sksm_timeout()` and its `ContextKill` serializes with `Queue::drop`.
+    pub(crate) kill_ctx: Option<Arc<crate::queue::SksmContext>>,
 }
 
 struct KilledCookies {
@@ -8399,7 +8401,8 @@ impl Firmware {
             }
 
             if phase == 1 && self.healthy.load(Ordering::Acquire) {
-                shim::flush_inval_range(gen_ptr.cast::<u8>(), 64);
+                'phase1: {
+                    shim::flush_inval_range(gen_ptr.cast::<u8>(), 64);
                 // SAFETY: `gen_ptr` is within live `priv_cluster`.
                 let fw_gen = u64::from_le(unsafe { core::ptr::read_volatile(gen_ptr) });
                 /* Exact Apple UAT fault_info layout:
@@ -8493,6 +8496,9 @@ impl Firmware {
                 }
                 if !drained {
                     self.fail_stop("kick publishers did not leave the kick gate for a recovery");
+                }
+                if !drained || !self.healthy.load(Ordering::Acquire) {
+                    break 'phase1;
                 }
 
                 /* G17P: every command still pending was in flight or queued at the restart. Each
@@ -8672,6 +8678,7 @@ impl Firmware {
                         self.reclaim_quarantined_sksm();
                     }
                 }
+                }
             }
         }
         self.classic_recovery_active.store(false, Ordering::Release);
@@ -8718,7 +8725,11 @@ impl Firmware {
             let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
             ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
         }
-        let is_render = |e: &SlotEntry| e.watch.is_some_and(|w| w.sksm.is_some_and(|s| s.render));
+        let is_render = |e: &SlotEntry| {
+            e.watch
+                .as_ref()
+                .is_some_and(|w| w.sksm.as_ref().is_some_and(|s| s.render))
+        };
         let owner = |(q, e): &(usize, &SlotEntry)| {
             e.reg_gen == blamed_gen
                 && blamed_qid >= 0
@@ -8910,7 +8921,11 @@ impl Firmware {
             let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
             ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
         }
-        let is_render = |e: &SlotEntry| e.watch.is_some_and(|w| w.sksm.is_some_and(|s| s.render));
+        let is_render = |e: &SlotEntry| {
+            e.watch
+                .as_ref()
+                .is_some_and(|w| w.sksm.as_ref().is_some_and(|s| s.render))
+        };
         let blamed = slots
             .iter()
             .enumerate()
@@ -9430,7 +9445,7 @@ impl Firmware {
                 continue;
             };
             retired_at = retired_at.max(e.slot.newest_retired().1);
-            let Some(w) = e.watch.and_then(|w| w.sksm) else {
+            let Some(w) = e.watch.as_ref().and_then(|w| w.sksm.as_ref()) else {
                 continue;
             };
             let mine = |q: u32| 1u128.checked_shl(q).is_some_and(|bit| own & bit != 0);
@@ -10417,10 +10432,11 @@ impl Firmware {
                 facts.retired_at = facts.retired_at.max(at);
             }
             for i in 0..slots.len() {
-                let Some(w) = slots[i].as_ref().and_then(|e| e.watch) else {
-                    continue;
+                let is_sksm = match slots[i].as_ref().and_then(|e| e.watch.as_ref()) {
+                    Some(w) => w.sksm.is_some(),
+                    None => continue,
                 };
-                if w.sksm.is_some() {
+                if is_sksm {
                     /* While firmware recovers, no head moves and nothing is settled: stock's
                      * retirement waits the recovery out too (`retire`, recovery state,
                      * g17/queue/compute.rs:1440-1468). Look again a poll later. */
@@ -10442,6 +10458,9 @@ impl Firmware {
                 let Some(e) = slots[i].as_mut() else {
                     continue;
                 };
+                let Some(mut w) = e.watch.clone() else {
+                    continue;
+                };
                 if w.tiling_stamp_cpu != 0 {
                     // SAFETY: a watched tiling stamp cell lives as long as the registration.
                     let t = unsafe { Self::read_stamp_word(w.tiling_stamp_cpu as *mut u8) };
@@ -10453,7 +10472,6 @@ impl Firmware {
                 let Some(since) = e.slot.progress_since() else {
                     continue;
                 };
-                let mut w = w;
                 if e.slot.head_long() {
                     w.timeout_ms = classic_long_deadline_ms(w.timeout_ms);
                 }
@@ -10593,7 +10611,9 @@ impl Firmware {
                         && slots.iter().enumerate().any(|(j, o)| {
                             j != i
                                 && o.as_ref().is_some_and(|o| {
-                                    o.watch.is_some_and(|w| w.sksm.is_some_and(|w| !w.render))
+                                    o.watch
+                                        .as_ref()
+                                        .is_some_and(|w| w.sksm.as_ref().is_some_and(|w| !w.render))
                                         && o.slot.head_long()
                                 })
                         }))
@@ -10605,7 +10625,7 @@ impl Firmware {
                 .enumerate()
                 .filter(|&(j, _)| j != i)
                 .filter_map(|(_, o)| o.as_ref())
-                .filter(|o| o.asid != asid && o.watch.is_some_and(|w| w.sksm.is_some()))
+                .filter(|o| o.asid != asid && o.watch.as_ref().is_some_and(|w| w.sksm.is_some()))
                 .filter_map(|o| Some((o.slot.head_published()?, o)))
                 .filter(|&(published, _)| published < own)
                 .min_by_key(|&(published, _)| published)
@@ -10630,7 +10650,11 @@ impl Firmware {
                 head.next_expiry = now.saturating_add(poll_ns);
                 e.slot.set_head_watch(head.account());
                 if why != Renewal::Allowance {
-                    let render = e.watch.and_then(|w| w.sksm).is_some_and(|w| w.render);
+                    let render = e
+                        .watch
+                        .as_ref()
+                        .and_then(|w| w.sksm.as_ref())
+                        .is_some_and(|w| w.render);
                     self.log_sksm_renewal(
                         why,
                         render,
@@ -10644,13 +10668,12 @@ impl Firmware {
                 }
                 None
             } else {
-                let w = e.watch.and_then(|w| w.sksm);
+                let w = e.watch.as_ref().and_then(|w| w.sksm.as_ref());
                 Some(SksmTimeout {
                     asid,
                     ev: i as u32,
                     render: w.is_some_and(|w| w.render),
-                    kill_sched_va: w.map_or(0, |w| w.kill_sched_va),
-                    slot: e.slot.clone(),
+                    kill_ctx: w.and_then(|w| w.kill_ctx.clone()),
                     at_head_ms,
                     allowance_ms: allowance,
                     shared: head.shared,
@@ -10685,7 +10708,7 @@ impl Firmware {
     fn fail_sksm_vm(slots: &[Option<SlotEntry>; MAX_QIDS as usize], t: &mut SksmTimeout) {
         let mut marked = false;
         for o in slots.iter().flatten() {
-            if o.asid != t.asid || !o.watch.is_some_and(|w| w.sksm.is_some()) {
+            if o.asid != t.asid || !o.watch.as_ref().is_some_and(|w| w.sksm.is_some()) {
                 continue;
             }
             if !marked {
@@ -10789,15 +10812,13 @@ impl Firmware {
                 t.failed_commands,
             );
         }
-        if t.kill_sched_va == 0 || t.slot.watchdog_kill() != 0 {
+        let Some(ref ctx) = t.kill_ctx else {
             return;
-        }
+        };
         let cookie = SKSM_WATCHDOG_KILL | (u64::from(t.ev) + 1) | (t.at_head_ms << 8);
-        t.slot.set_watchdog_kill(cookie);
-        let killed = self.sksm_context_kill(t.kill_sched_va, cookie);
-        if !killed {
-            t.slot.set_watchdog_kill(0);
-        }
+        let Some(killed) = ctx.watchdog_kill(cookie) else {
+            return;
+        };
         if let Some(dev) = dev {
             dev_warn!(
                 dev,

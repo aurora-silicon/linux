@@ -97,14 +97,18 @@ pub(crate) fn fw_wait_merge(have: &mut [Option<FwSource>], src: FwSource) -> Opt
 /// watchdog does (`Firmware::check_sksm_head`), with the scheduler page of its context, which
 /// the ContextKill of an M5 command that timed out names (stock kills only M5 compute queues
 /// while their owner keeps them open, g17/queue/compute/exit.rs:162-197).
-fn sksm_compute_watch(qid: u32, is_m5: bool, sched_va: u64) -> crate::fw::ProgressWatch {
+fn sksm_compute_watch(
+    qid: u32,
+    is_m5: bool,
+    ctx: &Arc<SksmContext>,
+) -> crate::fw::ProgressWatch {
     crate::fw::ProgressWatch {
         timeout_ms: 0,
         tiling_stamp_cpu: 0,
         unit: qid,
         sksm: Some(crate::fw::SksmWatch {
             render: false,
-            kill_sched_va: if is_m5 { sched_va } else { 0 },
+            kill_ctx: is_m5.then(|| ctx.clone()),
         }),
     }
 }
@@ -118,7 +122,7 @@ fn sksm_render_watch(fs_qid: u32) -> crate::fw::ProgressWatch {
         unit: fs_qid,
         sksm: Some(crate::fw::SksmWatch {
             render: true,
-            kill_sched_va: 0,
+            kill_ctx: None,
         }),
     }
 }
@@ -2748,6 +2752,7 @@ impl CtxReturnMark {
 ///  +0x4000 + wn_idx*0x100: dynamically leased WorkNode (0xc8 B, indices 0..63)
 ///  +0x8100: WorkHead
 ///  +0x8200 + wn_idx*0x40: per-node submitted u32 counter (own 64 B cell)
+#[pin_data(PinnedDrop)]
 pub(crate) struct SksmContext {
     fw: Arc<Firmware>,
     page: FwObj,
@@ -2760,6 +2765,10 @@ pub(crate) struct SksmContext {
     /// held while the context lives, as stock's context and retained records hold its lease
     /// (`QosLease`, g17/context.rs:104-155).
     qos_id: u8,
+    /// Serializes watchdog and teardown ContextKill against `kill_cookie` so teardown never
+    /// observes an uncommitted watchdog cookie and a context is killed at most once.
+    #[pin]
+    kill_lock: Mutex<()>,
     /// The cookie of the context's `ContextKill`, 0 before: a context is killed at most once.
     kill_cookie: core::sync::atomic::AtomicU64,
     /// A graph published work naming the context: firmware has scheduling state of it, which
@@ -2792,8 +2801,8 @@ impl SksmContext {
         /* Firmware reaches the page through a graph checked out without a build, which does not
          * sync the tables: sync them here, once. */
         fw.sync_and_tlbi_fw();
-        Ok(Arc::new(
-            Self {
+        Arc::pin_init(
+            pin_init!(Self {
                 fw: fw.clone(),
                 page,
                 mark: CtxReturnMark::new(),
@@ -2804,12 +2813,13 @@ impl SksmContext {
                     core::sync::atomic::AtomicU64::new(0),
                     core::sync::atomic::AtomicU64::new(0),
                 ],
+                kill_lock <- new_mutex!(()),
                 kill_cookie: core::sync::atomic::AtomicU64::new(0),
                 published: core::sync::atomic::AtomicBool::new(false),
                 wn_words: WnWords::new(),
-            },
+            }),
             GFP_KERNEL,
-        )?)
+        )
     }
 
     /// The scheduler page queue records, configurations and kicks name.
@@ -2863,41 +2873,35 @@ impl SksmContext {
     /// not have taken yet still counts, so the page is kept.
     fn kill(self: &Arc<Self>, cookie: u64, post: bool, failed: bool) -> u64 {
         self.poison();
+        let _guard = self.kill_lock.lock();
         let held = self.kill_cookie.load(Ordering::Acquire);
         if held != 0 || !post {
             return held;
         }
-        if let Err(held) =
-            self.kill_cookie
-                .compare_exchange(0, cookie, Ordering::AcqRel, Ordering::Acquire)
-        {
-            return held;
-        }
+        self.kill_cookie.store(cookie, Ordering::Release);
         self.fw.kill_or_hold(self, cookie, failed);
         cookie
     }
 
-    /// The kill of a graph of this context its slot's watchdog posted (`watchdog`, 0 for none),
-    /// else the context's, posting one with `cookie` if `post` (`kill`).
-    fn graph_kill(self: &Arc<Self>, watchdog: u64, cookie: u64, post: bool, failed: bool) -> u64 {
-        if watchdog != 0 {
-            self.note_kill(watchdog);
-            return watchdog;
+    /// Post a watchdog `ContextKill` for this context if it has not already been killed.
+    /// Publishes `kill_cookie` only after `sksm_context_kill()` is accepted so concurrent
+    /// `Queue::drop` never adopts an unposted cookie. Returns `None` if already killed.
+    pub(crate) fn watchdog_kill(&self, cookie: u64) -> Option<bool> {
+        let _guard = self.kill_lock.lock();
+        if self.kill_cookie.load(Ordering::Acquire) != 0 {
+            return None;
         }
-        self.kill(cookie, post, failed)
+        let killed = self.fw.sksm_context_kill(self.scheduler_va(), cookie);
+        if killed {
+            self.poison();
+            self.kill_cookie.store(cookie, Ordering::Release);
+        }
+        Some(killed)
     }
 
     fn note_published(&self) {
         self.mark.expose();
         self.published.store(true, Ordering::Relaxed);
-    }
-
-    /// The watchdog killed the context with `cookie` (`ProgressWatch::kill_sched_va`).
-    fn note_kill(&self, cookie: u64) {
-        self.poison();
-        let _ = self
-            .kill_cookie
-            .compare_exchange(0, cookie, Ordering::AcqRel, Ordering::Acquire);
     }
 
     pub(crate) fn poison(&self) {
@@ -2913,23 +2917,29 @@ impl SksmContext {
     }
 }
 
-impl Drop for SksmContext {
+#[pinned_drop]
+impl PinnedDrop for SksmContext {
     /// A killed context's page stays allocated, under the QIDs that named it, until each is bound
     /// elsewhere (`KilledSchedPages`).
-    fn drop(&mut self) {
+    fn drop(self: Pin<&mut Self>) {
         let seen = self.qid_mask() != 0;
         let killed = self.killed();
-        if killed || self.poisoned() {
-            self.page.set_ctx_return(0, true);
+        let poisoned = self.poisoned();
+        let qid_mask = self.qid_mask();
+        let qos_id = self.qos_id;
+        // SAFETY: `page` (`FwObj`) is `Unpin` and `self` is being dropped.
+        let this = unsafe { self.get_unchecked_mut() };
+        if killed || poisoned {
+            this.page.set_ctx_return(0, true);
             if killed {
-                let page = core::mem::replace(&mut self.page, FwObj::empty());
-                self.fw.park_killed_sched_page(self.qid_mask(), page);
+                let page = core::mem::replace(&mut this.page, FwObj::empty());
+                this.fw.park_killed_sched_page(qid_mask, page);
             }
         } else {
-            let fence = self.mark.fence(|| self.fw.control_fence());
-            self.page.set_ctx_return(fence, false);
+            let fence = this.mark.fence(|| this.fw.control_fence());
+            this.page.set_ctx_return(fence, false);
         }
-        self.fw.sksm_qos_release_id(self.qos_id, seen);
+        this.fw.sksm_qos_release_id(qos_id, seen);
     }
 }
 
@@ -3750,7 +3760,7 @@ impl SksmComputeGraph {
                 (sc.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
                 vm.asid(),
                 u32::MAX,
-                Some(sksm_compute_watch(qid, sc.is_m5, ctx.scheduler_va())),
+                Some(sksm_compute_watch(qid, sc.is_m5, ctx)),
             );
             return Ok(sc);
         }
@@ -4026,7 +4036,7 @@ impl SksmComputeGraph {
             (g.support.cpu as usize) + SKSM_SUPPORT_STAMP_OFF,
             vm.asid(),
             u32::MAX,
-            Some(sksm_compute_watch(qid, g.is_m5, g.ctx.scheduler_va())),
+            Some(sksm_compute_watch(qid, g.is_m5, &g.ctx)),
         );
         g.fw.register_sksm_queue(
             qid,
@@ -8831,8 +8841,8 @@ impl Queue {
         }
 
         // SAFETY: the ring BO's vmap covers `self.ring_bytes` bytes of the pinned shmem BO.
-        let ring_slice =
-            unsafe { core::slice::from_raw_parts(g.ring_vmap_ptr, self.ring_bytes as usize) };
+        let ring_view =
+            unsafe { ring::RingView::from_raw(g.ring_vmap_ptr, self.ring_bytes as usize) };
 
         let ring_mask = self.ring_bytes - 1;
         let render_limits = ring::RenderLimits::of(self.spec);
@@ -8874,7 +8884,7 @@ impl Queue {
                     &mut g,
                     (cons, prod_bytes),
                     (why, &mut index),
-                    ring_slice,
+                    ring_view,
                     ring_mask,
                     &render_limits,
                     compute_resources.as_ref(),
@@ -8923,7 +8933,7 @@ impl Queue {
             /* Numbered from the renders taken so far: those of the batch that commit take them. */
             let mut renders = g.ring_renders;
             while let Some((mut cmd, is_nop)) = ring::read_next(
-                ring_slice,
+                ring_view,
                 ring_mask,
                 &mut tmp_cons,
                 prod_bytes,
@@ -12376,7 +12386,7 @@ impl Queue {
                     &mut g,
                     (cons, prod_bytes),
                     (KeepReason::Room, &mut kick_index),
-                    ring_slice,
+                    ring_view,
                     ring_mask,
                     &render_limits,
                     compute_resources.as_ref(),
@@ -12612,7 +12622,7 @@ impl Queue {
         g: &mut QueueInner,
         span: (u32, u32),
         why: (KeepReason, &mut usize),
-        ring_slice: &[u8],
+        ring_view: ring::RingView,
         ring_mask: u32,
         render_limits: &ring::RenderLimits,
         compute_resources: Option<&ring::PlanResources<'_>>,
@@ -12622,7 +12632,7 @@ impl Queue {
         let (reason, index) = why;
         let mut renders = g.ring_renders;
         while let Some((mut cmd, is_nop)) = ring::read_next(
-            ring_slice,
+            ring_view,
             ring_mask,
             &mut cons,
             prod,
@@ -13952,8 +13962,7 @@ impl Queue {
                     /* Release timed out: keep VM/ASID pinned (user BOs go to the scratch page
                      * once userspace has released the VM and no queue uses it). The context is
                      * killed, by the watchdog already or here. */
-                    let kill_cookie = sc.ctx.graph_kill(
-                        slot.watchdog_kill(),
+                    let kill_cookie = sc.ctx.kill(
                         (u64::from(qid) + 1) | (sc.submitted.wrapping_add(1) << 16),
                         true,
                         failed,
@@ -13985,8 +13994,7 @@ impl Queue {
              * still running. Ask a healthy firmware to stop this compute context before
              * quarantining so abandoned queues do not accumulate live scheduler state on
              * RTKit; an unhealthy one keeps the graph until it stops (shutdown). */
-            let kill_cookie = sc.ctx.graph_kill(
-                slot.watchdog_kill(),
+            let kill_cookie = sc.ctx.kill(
                 (u64::from(qid) + 1) | (sc.submitted.wrapping_add(1) << 16),
                 kill,
                 failed,

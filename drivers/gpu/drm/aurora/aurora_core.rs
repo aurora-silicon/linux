@@ -729,7 +729,7 @@ mod tests {
         let mut cons = 240u32;
         let mut pkt_buf = [0u8; 256];
         let res = ok!(ring::read_next(
-            &buf,
+            ring::RingView::from_slice(&buf),
             255,
             &mut cons,
             240 + hdr.size_bytes,
@@ -11108,7 +11108,7 @@ mod tests {
         ));
         ok!(pkt_buf.resize(ring::MAX_PKT_BYTES as usize, 0, GFP_KERNEL));
         let (cmd, is_nop) = ok!(ok!(ring::read_next(
-            &ring_mem,
+            ring::RingView::from_slice(&ring_mem),
             ring_bytes as u32 - 1,
             &mut cons,
             n as u32,
