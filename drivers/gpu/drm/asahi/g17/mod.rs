@@ -2017,15 +2017,19 @@ impl Shared {
         };
     }
 
-    fn flush_event_workers(&self) {
-        // SAFETY: An initialized, pinned work field of this Shared.
-        unsafe { kernel::bindings::flush_work(Work::raw_get(&self.work)) };
+    pub(super) fn flush_rt_events(&self) {
         let rt = self.rt_events.load(Ordering::Acquire);
         if !rt.is_null() {
             // SAFETY: `rt` stays allocated until `PinnedDrop for Shared` runs; `flush`
             // serializes against `stop` under its mutex while `rt->worker` is live.
             unsafe { asahi_g17_rt_events_flush(rt) };
         }
+    }
+
+    fn flush_event_workers(&self) {
+        // SAFETY: An initialized, pinned work field of this Shared.
+        unsafe { kernel::bindings::flush_work(Work::raw_get(&self.work)) };
+        self.flush_rt_events();
     }
 
     fn stop_rt_events(&self) {
