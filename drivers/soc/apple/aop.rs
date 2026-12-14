@@ -1384,10 +1384,13 @@ static HALTED_AT_UNBIND: Atomic<bool> = Atomic::new(false);
 /// ([`AopData::remap_fw_regions_cold`]).
 static COLD_REPROBE: Atomic<bool> = Atomic::new(false);
 
-/// The firmware regions mapped in the default domain now (phys, IOVA, size):
-/// -1 until the first probe takes them from the device tree; a cold probe
-/// replaces them with those of the boot that resumed the image.
-const FW_SET_MAX: usize = 8;
+/// Bound both the cold-resume scratch array and the saved set. The T8132
+/// AOP's memory-region list has 18 entries including MMIO windows. Round
+/// up to the next power of two, keeping the scratch array below 1 KiB.
+const FW_SET_MAX: usize = 32;
+
+/// Number of regions mapped in the default domain, or -1 to use the
+/// original device tree until the first successful cold remap.
 static FW_CUR_LEN: AtomicI32 = AtomicI32::new(-1);
 static FW_CUR: [[AtomicU64; 3]; FW_SET_MAX] =
     [const { [const { AtomicU64::new(0) }; 3] }; FW_SET_MAX];
@@ -2358,9 +2361,8 @@ impl AopData {
     ///
     /// Nothing is stored: [`Self::fw_set_load`] returns the device tree's set
     /// until a resume from disk replaced it, so only
-    /// [`Self::remap_fw_regions_cold`] records a set. The device tree may list
-    /// more regions than [`FW_SET_MAX`] (18 on the T8132 AOP: the firmware
-    /// segments plus its MMIO windows), and the probe must not fail on that.
+    /// [`Self::remap_fw_regions_cold`] records a set. Normal probe must
+    /// remain independent of the cold-resume limit [`FW_SET_MAX`].
     fn check_fw_regions(
         dev: &device::Device,
         ec0p: u64,
@@ -4011,6 +4013,18 @@ impl platform::Driver for AopDriver {
         info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let matched: &'static AopHwConfig = info.ok_or(ENODEV)?;
+
+        // OF lists all children. Its fwnode iterator lists only available
+        // ones. Do not start the coprocessor when the board has explicitly
+        // disabled every service. A tree without any service descriptions
+        // still gets normal firmware discovery.
+        let dev = pdev.as_ref();
+        if dev.of_node().is_some_and(|n| n.children().next().is_some())
+            && dev.fwnode().is_some_and(|n| n.children().next().is_none())
+        {
+            return Err(ENODEV);
+        }
+
         let cfg = matched.for_regions(AopData::has_fw_regions(pdev.as_ref()));
         if !core::ptr::eq(cfg, matched) {
             dev_info!(

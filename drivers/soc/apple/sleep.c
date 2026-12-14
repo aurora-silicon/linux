@@ -725,9 +725,12 @@ struct apple_sleep_soc {
 	bool display_no_restart;
 	/*
 	 * Legacy (< 14) internal display firmware has no deep-sleep wake restart path on this SoC:
-	 * keep s2idle as the default when DCP reports apple,firmware-compat major < 14.
+	 * keep s2idle as the default when DCP reports apple,firmware-compat major < 14, unless
+	 * display_13_5_wake is set and the DCP runs firmware 13.5.0.
 	 */
 	bool display_legacy_no_wake;
+	/* Internal DCP firmware 13.5.0 has a deep-sleep wake restart path on this SoC. */
+	bool display_13_5_wake;
 	bool strict_gate_inventory;
 	/* Fail closed if a gate_coprocs DT entry is missing or an unbound must_stop runs. */
 	bool gate_fail_closed;
@@ -7981,11 +7984,6 @@ static int apple_sleep_enter(suspend_state_t state)
 	}
 	sleep_note(s, 0x40);
 	ret = apple_sleep_cpus_hold(s);
-	/* As on macOS, the display goes off before the GPU. */
-	if (!ret) {
-		sleep_note(s, 0x41);
-		ret = sleep_display_off(s);
-	}
 	if (!ret) {
 		sleep_note(s, 0x42);
 		ret = apple_sleep_coprocs_check(s);
@@ -7993,6 +7991,11 @@ static int apple_sleep_enter(suspend_state_t state)
 	/* Cover the platform's own preparation, after the PM core's early check. */
 	if (!ret && pm_wakeup_pending())
 		ret = -EBUSY;
+	/* As on macOS, the display goes off before the GPU. */
+	if (!ret) {
+		sleep_note(s, 0x41);
+		ret = sleep_display_off(s);
+	}
 	if (!ret) {
 		sleep_note(s, 0x43);
 		ret = apple_sleep_enclave_stop(s);
@@ -8321,6 +8324,53 @@ static void apple_sleep_ave_find(struct apple_sleep *s)
 	}
 }
 
+static bool apple_sleep_ave_boot_cycled;
+
+/*
+ * Firmware leaves the AVE complex on at boot (CLUSTER_UP_DONE set) while the
+ * encoder domains are off. On macOS 27.2 firmware, raising an encoder domain
+ * under that inherited boot state leaves the encoder DARTs readable but raises
+ * SError on any register write until the complex has been cycled once through
+ * off and back on.
+ */
+static bool apple_sleep_ave_boot_cycle_needed(const struct apple_sleep *s)
+{
+	unsigned int i;
+	u32 val;
+
+	if (!s->soc->has_ave || !s->cluster || !s->ps)
+		return false;
+	val = readl(s->cluster + CLUSTER_AVE);
+	if (!(val & CLUSTER_ON) || (val & CLUSTER_PENDING))
+		return false;
+	for (i = 0; i < s->soc->nave_domains; i++) {
+		if (readl(s->ps + s->soc->ave_domains[i]) & (PS_BUSY | PS_ACTUAL))
+			return false;
+	}
+	return true;
+}
+
+/* Return 1 after a complete cycle, 0 if skipped, or a negative error. */
+static int apple_sleep_ave_boot_cycle(struct apple_sleep *s)
+{
+	u32 val;
+	int ret;
+
+	if (!apple_sleep_ave_boot_cycle_needed(s))
+		return 0;
+
+	writel(CLUSTER_UP_DONE, s->cluster + CLUSTER_AVE);
+	ret = readl_poll_timeout_atomic(s->cluster + CLUSTER_AVE, val, !val, 1,
+					CLUSTER_TIMEOUT_US);
+	if (ret) {
+		dev_warn(s->dev, "AVE complex didn't go off at boot: %#x\n", val);
+		return ret;
+	}
+
+	ret = apple_sleep_ave_pd_on(&s->ave_pd);
+	return ret ?: 1;
+}
+
 /* The complex as the parent of the encoders' domains, or left to .prepare if none is enabled. */
 static int apple_sleep_ave_pd_init(struct apple_sleep *s)
 {
@@ -8331,6 +8381,21 @@ static int apple_sleep_ave_pd_init(struct apple_sleep *s)
 	apple_sleep_ave_find(s);
 	if (!s->ave_nchildren)
 		return 0;
+
+	/*
+	 * Cycle once before linking subdomains (which may defer until PMGR and
+	 * PMC register theirs), so an encoder DART probing before deferred
+	 * linking completes sees a cleanly powered complex. Only mark done once
+	 * a cycle actually completes; propagate any timeout through child ref
+	 * cleanup so a failed raise never publishes an active genpd provider.
+	 */
+	if (!apple_sleep_ave_boot_cycled) {
+		ret = apple_sleep_ave_boot_cycle(s);
+		if (ret < 0)
+			goto err_children;
+		if (ret > 0)
+			apple_sleep_ave_boot_cycled = true;
+	}
 
 	s->ave_pd.name = "ave_complex";
 	s->ave_pd.power_on = apple_sleep_ave_pd_on;
@@ -8343,13 +8408,8 @@ static int apple_sleep_ave_pd_init(struct apple_sleep *s)
 		if (ret)
 			pm_genpd_remove(&s->ave_pd);
 	}
-	if (ret) {
-		for (i = 0; i < s->ave_nchildren; i++)
-			of_node_put(s->ave_children[i]);
-		s->ave_nchildren = 0;
-		s->ave_linked = 0;
-		return ret;
-	}
+	if (ret)
+		goto err_children;
 	s->ave_pd_owned = true;
 	ret = devm_add_action_or_reset(s->dev, apple_sleep_ave_pd_remove, s);
 	if (ret)
@@ -8364,6 +8424,13 @@ static int apple_sleep_ave_pd_init(struct apple_sleep *s)
 	}
 
 	return 0;
+
+err_children:
+	for (i = 0; i < s->ave_nchildren; i++)
+		of_node_put(s->ave_children[i]);
+	s->ave_nchildren = 0;
+	s->ave_linked = 0;
+	return ret;
 }
 
 static int apple_sleep_smc_scope_begin(void)
@@ -9693,6 +9760,23 @@ static void apple_sleep_map_debug_port(struct apple_sleep *s)
 }
 
 /*
+ * Matches dcp_check_firmware_version() in drivers/gpu/drm/apple/dcp.c:
+ * 13.5.0 firmware is identified either directly via apple,firmware-compat
+ * <13 5 0>, or via legacy m1n1's <13 3 0> compat paired with
+ * apple,firmware-version <13 5 0>.
+ */
+static bool sleep_dcp_is_13_5(const struct device_node *disp, const u32 fw[3])
+{
+	u32 ver[3];
+
+	if (fw[0] == 13 && fw[1] == 5 && fw[2] == 0)
+		return true;
+	return fw[0] == 13 && fw[1] == 3 && fw[2] == 0 &&
+	       !of_property_read_u32_array(disp, "apple,firmware-version", ver, 3) &&
+	       ver[0] == 13 && ver[1] == 5 && ver[2] == 0;
+}
+
+/*
  * The parts of the machine every deep sleep needs that its device tree leaves out. Each one
  * missing has every deep sleep refused once the devices have suspended, so the suspend fails
  * and s2idle, which needs none of them, never runs: deep sleep can't be the default there.
@@ -9721,19 +9805,20 @@ static unsigned int apple_sleep_undescribed(struct apple_sleep *s)
 	/*
 	 * On SoCs whose legacy 12.x/13.x display firmware has no deep-sleep wake restart path,
 	 * the commit stops the coprocessor cold and the panel stays off until reboot.
+	 * SoCs with display_13_5_wake support 13.5.0 restart (gated on apple,display-power).
 	 */
 	if (disp && of_device_is_available(disp) && s->soc->display_legacy_no_wake &&
 	    !of_property_read_u32_array(disp, "apple,firmware-compat", fw, 3) &&
-	    fw[0] < 14) {
+	    fw[0] < 14 &&
+	    !(s->soc->display_13_5_wake && sleep_dcp_is_13_5(disp, fw))) {
 		dev_warn(s->dev, "deep sleep: %pOF firmware-compat %u.%u.%u has no deep-sleep wake path\n",
 			 disp, fw[0], fw[1], fw[2]);
 		missing++;
 	}
 
 	/*
-	 * On SoCs whose GPU driver supports deep sleep only on the 27.2 firmware handoff,
-	 * older firmware-compat routes to the legacy backend which refuses every deep sleep
-	 * with -EBUSY in prepare.
+	 * On SoCs whose legacy GPU deep-sleep path has not been qualified, firmware-compat < 27
+	 * keeps s2idle as the default until both GPU commit-stop and wake restart are enabled.
 	 */
 	if (s->gpu_np && of_device_is_available(s->gpu_np) &&
 	    !of_property_read_u32_array(s->gpu_np, "apple,firmware-compat", fw, 3) &&
@@ -10715,9 +10800,9 @@ static const u32 t8132_ps_aon_macos_on[] = {
 /*
  * Strictly non-wake T8132 power words used across suspend-to-idle:
  *  - s2idle_ps_off: fpwm1, dpa_p, qspi, dptx_phy, dpa4 (no wake sources)
- *  - s2idle_ps_extra: pms_c1ppt, soc_rc, i2c0/2/4, spi0/1/3/5
+ *  - s2idle_ps_extra: pms_c1ppt, soc_rc, spi0/1/3/5
  *    (disabled/unowned-in-DT non-wake words left on by the wake engine after
- *    deep sleep; active DT domains such as i2c1/3, aes, spi2/4 are excluded)
+ *    deep sleep. Active DT domains such as i2c0-4, aes, spi2/4 are excluded.)
  *  - s2idle_aon_off: nub_spi0, nub_ocla
  *  - s2idle_aon_auto: AON AUTO_ENABLE-capable blocks that wake on bus access
  */
@@ -10726,7 +10811,7 @@ static const u32 t8132_s2idle_ps_off[] = {
 };
 
 static const u32 t8132_s2idle_ps_extra[] = {
-	0x168, 0x170, 0x288, 0x298, 0x2a8, 0x2f0, 0x370, 0x388, 0x3b8,
+	0x168, 0x170, 0x2f0, 0x370, 0x388, 0x3b8,
 };
 
 static const u32 t8132_s2idle_aon_off[] = {
