@@ -14410,4 +14410,27 @@ mod tests {
         assert!(bound.bound(last_now + fw::FeedDetector::BOUND_LINGER_NS - 1));
         assert!(!bound.bound(last_now + fw::FeedDetector::BOUND_LINGER_NS));
     }
+
+    #[test]
+    fn test_feed_detector_no_mod16_eviction_and_independent_rescan() {
+        let hz = 24_000_000u64;
+        let det = fw::FeedDetector::new(hz);
+        let pass_ticks = 4_800u64; // 200 us
+        let gap_ticks = 2_400u64; // 100 us (refill-bound)
+        let mut t = 1_000_000u64;
+        let mut now_ns = 1_000_000_000u64;
+        /* Replay 48 alternating passes across ASID 5 and ASID 21 (5 == 21 mod 16). */
+        for i in 0..48u32 {
+            let asid = if i % 2 == 0 { 5 } else { 21 };
+            det.note(asid, t, t + pass_ticks, now_ns);
+            t += pass_ticks + gap_ticks;
+            now_ns += 300_000;
+        }
+        assert!(det.wanted(now_ns));
+        assert!(det.rescan_wanted(now_ns));
+        /* Rescan stays eligible past 8 ms FEED_LINGER_NS until 20 ms BOUND_LINGER_NS. */
+        assert!(!det.wanted(now_ns + fw::FeedDetector::FEED_LINGER_NS + 1));
+        assert!(det.rescan_wanted(now_ns + fw::FeedDetector::FEED_LINGER_NS + 1));
+        assert!(!det.rescan_wanted(now_ns + fw::FeedDetector::BOUND_LINGER_NS + 1));
+    }
 }

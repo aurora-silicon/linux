@@ -2277,15 +2277,16 @@ pub(crate) struct FeedDetector {
     min_run_ticks: u64,
     turnaround_busy_sum_ticks: u64,
     last_end: AtomicU64,
-    context_tag: [AtomicU32; 16],
-    context_end: [AtomicU64; 16],
-    context_streak: [AtomicU32; 16],
-    context_run_start: [AtomicU64; 16],
+    context_tag: [AtomicU32; crate::chip::MAX_ASIDS],
+    context_end: [AtomicU64; crate::chip::MAX_ASIDS],
+    context_streak: [AtomicU32; crate::chip::MAX_ASIDS],
+    context_run_start: [AtomicU64; crate::chip::MAX_ASIDS],
     overlap_until: AtomicU64,
     idle: AtomicU64,
     busy: AtomicU64,
     streak: AtomicU32,
     until: AtomicU64,
+    rescan_until: AtomicU64,
     bound_until: AtomicU64,
     active: AtomicBool,
     pending: AtomicBool,
@@ -2316,15 +2317,16 @@ impl FeedDetector {
             turnaround_busy_sum_ticks: (counter_hz / Self::TURNAROUND_MAX_PASS_PER_SEC)
                 * Self::EWMA_WINDOW,
             last_end: AtomicU64::new(0),
-            context_tag: [const { AtomicU32::new(u32::MAX) }; 16],
-            context_end: [const { AtomicU64::new(0) }; 16],
-            context_streak: [const { AtomicU32::new(0) }; 16],
-            context_run_start: [const { AtomicU64::new(0) }; 16],
+            context_tag: [const { AtomicU32::new(u32::MAX) }; crate::chip::MAX_ASIDS],
+            context_end: [const { AtomicU64::new(0) }; crate::chip::MAX_ASIDS],
+            context_streak: [const { AtomicU32::new(0) }; crate::chip::MAX_ASIDS],
+            context_run_start: [const { AtomicU64::new(0) }; crate::chip::MAX_ASIDS],
             overlap_until: AtomicU64::new(0),
             idle: AtomicU64::new(0),
             busy: AtomicU64::new(0),
             streak: AtomicU32::new(0),
             until: AtomicU64::new(0),
+            rescan_until: AtomicU64::new(0),
             bound_until: AtomicU64::new(0),
             active: AtomicBool::new(false),
             pending: AtomicBool::new(false),
@@ -2345,7 +2347,7 @@ impl FeedDetector {
         if start == 0 || end <= start || self.max_refill_ticks == 0 || self.min_run_ticks == 0 {
             return;
         }
-        let slot = (context as usize) & 15;
+        let slot = (context as usize) & (crate::chip::MAX_ASIDS - 1);
         let global_prev = self.last_end.fetch_max(end, Ordering::AcqRel);
         /* Drop fully subsumed intervals against the global frontier. */
         if global_prev != 0 && end <= global_prev {
@@ -2454,6 +2456,8 @@ impl FeedDetector {
         let turnaround_exposed = busy_sum <= self.turnaround_busy_sum_ticks
             && idle_sum.saturating_mul(turnaround_div) >= busy_sum;
         if refill_bound || turnaround_exposed {
+            self.rescan_until
+                .fetch_max(now_ns.saturating_add(Self::BOUND_LINGER_NS), Ordering::AcqRel);
             if ctx_sustained {
                 self.until
                     .fetch_max(now_ns.saturating_add(Self::FEED_LINGER_NS), Ordering::AcqRel);
@@ -2470,6 +2474,15 @@ impl FeedDetector {
     #[inline]
     pub(crate) fn wanted(&self, now_ns: u64) -> bool {
         !self.stopping.load(Ordering::Acquire) && now_ns < self.until.load(Ordering::Acquire)
+    }
+
+    /// Whether refill-bound or turnaround-exposed activity warrants isolated-render completion
+    /// rescanning, independent of the stricter per-context sustained CPU-floor boost gate.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn rescan_wanted(&self, now_ns: u64) -> bool {
+        !self.stopping.load(Ordering::Acquire)
+            && now_ns < self.rescan_until.load(Ordering::Acquire)
     }
 
     #[inline]
