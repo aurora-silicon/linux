@@ -2590,6 +2590,85 @@ pub mod g16 {
         assert_eq!(sync::Arc::strong_count(&lease4), 1);
     }
 
+    #[test]fn private_scs_quarantined_uma_slot_routes_fresh_scs_around_held_slot(){
+        use g16::hw::sizes::COMPUTE_UNITS;
+        use g16::resources::{pick_scs_compute_slots, ComputeArena};
+        use g16::slots::ComputeSlot;
+        let mut o=Objects::new();let mut s=Slots::new().unwrap();
+        let factory=g16::object::Factory;
+        // Helper: private SCS arena bound to a single hardware unit/UMA slot `slot`.
+        let make_scs = |o: &mut Objects, slots: [usize; 2]| {
+            let mut units = KVec::new();
+            for (local, &hw_slot) in slots.iter().enumerate() {
+                units.push(
+                    ComputeSlot::new_in(
+                        o,
+                        &factory,
+                        local as u64,
+                        hw_slot as u32,
+                        g16::slots::Placement::Base,
+                        &crate::g16::object::test_unit_cmds(hw_slot as u64),
+                    )
+                    .unwrap(),
+                    0,
+                )
+                .unwrap();
+            }
+            ComputeArena { compute: units, render: None, hw_slots: Some(slots), shared_uma: None }
+        };
+        // Bystander on UMA slot 2 + 3 so pipe-0 retirement releases abandoned compute units.
+        let vb = vm(6200);
+        let prep_b = make_scs(&mut o, [2, 3]);
+        // 4 distinct private SCS aborts on slot 0, each followed by a clean pipe-0 retirement on
+        // slot 2/3, permanently quarantine UMA slot 0 while leaving compute unit 0 unquarantined.
+        for i in 0..4u64 {
+            let vf = vm(6210 + i);
+            let prep_f = make_scs(&mut o, [0, 0]);
+            let mut cf = Claims::new();
+            let kf = s.claim_compute_for_pipe(&prep_f, &mut cf, Some(vf.id), 0).unwrap().unwrap();
+            assert_eq!(kf, 0);
+            cf.compute_pipe = 0;
+            cf.uma_private = 1u32 << 0;
+            s.hold_compute_slot(kf, &vf, &prep_f).unwrap();
+            s.publish(&mut cf).unwrap();
+            s.note_private_uma_published(&cf);
+            s.abandon(&mut cf);
+            let mut cb = Claims::new();
+            let kb = s.claim_compute_for_pipe(&prep_b, &mut cb, Some(vb.id), 0).unwrap().unwrap();
+            cb.compute_pipe = 0;
+            cb.uma_private = 1u32 << kb;
+            s.hold_compute_slot(kb, &vb, &prep_b).unwrap();
+            s.publish(&mut cb).unwrap();
+            s.note_private_uma_published(&cb);
+            s.retire(&mut cb).unwrap();
+            s.retire_private_uma(&cb);
+        }
+        assert_eq!(s.quarantined_compute_mask(), 0, "compute unit 0 released after clean pipe-0 retire");
+        assert_eq!(s.quarantined_compute_uma_mask(), 1u32 << 0, "UMA slot 0 permanently quarantined after 4 distinct private leases");
+        // Fresh SCS allocation must account for quarantined UMA slots and select [1, 2], not [0, 1].
+        let chosen = pick_scs_compute_slots(
+            s.quarantined_compute_mask(),
+            s.quarantined_compute_uma_mask(),
+            COMPUTE_UNITS,
+        );
+        assert_eq!(chosen, [1, 2]);
+        assert!(!s.compute_uma_quarantined((1u32 << chosen[0]) | (1u32 << chosen[1])));
+        let v_fresh = vm(6299);
+        let prep_fresh = make_scs(&mut o, chosen);
+        for _ in 0..2 {
+            let mut cf = Claims::new();
+            let kf = s.claim_compute_for_pipe(&prep_fresh, &mut cf, Some(v_fresh.id), 0).unwrap().unwrap();
+            assert!(kf == 1 || kf == 2);
+            cf.compute_pipe = 0;
+            cf.uma_private = 1u32 << kf;
+            s.hold_compute_slot(kf, &v_fresh, &prep_fresh).unwrap();
+            s.publish(&mut cf).unwrap();
+            s.note_private_uma_published(&cf);
+            s.retire(&mut cf).unwrap();
+            s.retire_private_uma(&cf);
+        }
+    }
+
     #[test]fn offlock_scrub_cleans_displaced_slot_and_skips_sync_scrub_on_same_vm_claim(){
         let mut o=Objects::new();let mut s=Slots::new().unwrap();let arena=arenas(&mut o);
         let render=sync::Arc::new(arena.render,0).unwrap();
@@ -3167,7 +3246,11 @@ pub mod g16 {
         assert_eq!(s.claim_compute_for_pipe(&prep_full,&mut c_p1,Some(other.id),1).unwrap(),Some(p1_start));
         s.hold_vm(&c_p1,&other).unwrap();s.publish(&mut c_p1).unwrap();s.retire(&mut c_p1).unwrap();
         // Brand-new SCS compute VM skips quarantined unit 0 and binds [1, 2] (mask 0b110), both < PIPE1_COMPUTE_START.
-        let scs_slots = pick_scs_compute_slots(s.quarantined_compute_mask(), g16::hw::sizes::COMPUTE_UNITS);
+        let scs_slots = pick_scs_compute_slots(
+            s.quarantined_compute_mask(),
+            s.quarantined_compute_uma_mask(),
+            g16::hw::sizes::COMPUTE_UNITS,
+        );
         assert_eq!(scs_slots, [1, 2]);
         let mut scs_units=KVec::new();
         for (local, &hw_slot) in scs_slots.iter().enumerate() {
@@ -3186,8 +3269,10 @@ pub mod g16 {
             s.hold_vm(&cs,&fresh).unwrap();s.publish(&mut cs).unwrap();s.retire(&mut cs).unwrap();
         }
         // Up to 4 quarantines in 0..PIPE1_COMPUTE_START stay inside pipe-0-exclusive 0..6; beyond that falls back cleanly.
-        assert_eq!(pick_scs_compute_slots(0b001111, g16::hw::sizes::COMPUTE_UNITS), [4, 5]);
-        assert_eq!(pick_scs_compute_slots(0b111111, g16::hw::sizes::COMPUTE_UNITS), [6, 7]);
+        assert_eq!(pick_scs_compute_slots(0b001111, 0, g16::hw::sizes::COMPUTE_UNITS), [4, 5]);
+        assert_eq!(pick_scs_compute_slots(0b111111, 0, g16::hw::sizes::COMPUTE_UNITS), [6, 7]);
+        assert_eq!(pick_scs_compute_slots(0, 1u32 << 0, g16::hw::sizes::COMPUTE_UNITS), [1, 2]);
+        assert_eq!(pick_scs_compute_slots(1u64 << 1, 1u32 << 0, g16::hw::sizes::COMPUTE_UNITS), [2, 3]);
         // Twin fix: pick_base_pb_slots skips quarantined warm PB slots and falls back to EXT_PB_SLOTS.
         assert_eq!(pick_base_pb_slots(0, 0), [0, 1]);
         assert_eq!(pick_base_pb_slots(3, 1u32 << 3), [4, 5]);
