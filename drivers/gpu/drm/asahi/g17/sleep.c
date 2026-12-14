@@ -1154,6 +1154,9 @@ static int asahi_g15c_commit_stop(void *data)
 	ret = read_poll_timeout_atomic(apple_rtkit_mailbox_status, c->words[0],
 				       c->words[0] & G16_MBOX_STOPPED, 10, 10000, false,
 				       c->rtk[0]);
+	/* A failed read also has the stopped bit set. Do not touch the ASC. */
+	if (!ret && c->words[0] == U32_MAX)
+		ret = -EIO;
 	if (ret) {
 		c->idle[0] = ret;
 		return ret;
@@ -1163,8 +1166,11 @@ static int asahi_g15c_commit_stop(void *data)
 	if (!asahi_g15c_gfx_on(v))
 		return -EIO;
 	c->status[0] = readl(c->cpu[0]);
+	if (c->status[0] == U32_MAX)
+		return -EIO;
 	writel(0, c->cpu[0]);
-	readl(c->cpu[0]);
+	if (readl(c->cpu[0]) == U32_MAX)
+		return -EIO;
 	writel(0, c->cpu[0]);
 	if (c->request)
 		c->request_ret = apple_pmp_report_entry_withdraw_polled(c->request);
@@ -1179,7 +1185,8 @@ static int asahi_g15c_commit_stop(void *data)
 		return -EIO;
 	writel((c->words[1] & ~PS_TARGET) | PS_FLAGS, c->ps);
 	c->lower_ret = readl_poll_timeout_atomic(c->ps, c->lowered,
-						 !(c->lowered & (PS_ACTUAL | PS_TARGET | PS_BUSY)),
+						 !(c->lowered & (PS_ACTUAL | PS_TARGET |
+								 PS_BUSY | PS_AUTO_ENABLE)),
 						 10, PS_TIMEOUT_US);
 	return c->lower_ret;
 }

@@ -45,6 +45,7 @@ model = r"""
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#define U32_MAX UINT32_MAX
 #define BIT(n) (1u << (n))
 #define GENMASK(hi, lo) ((~0U >> (31 - (hi))) & (~0U << (lo)))
 typedef uint32_t u32;
@@ -57,6 +58,7 @@ struct asahi_g17_commit {
     u32 status[1], words[2], saved, lowered, entry;
 };
 static u32 rail, control;
+static bool bad_flush;
 static unsigned int reads, break_at, writes, idle, mail, request, lower;
 static char events[64];
 static void note(char ch)
@@ -72,6 +74,8 @@ static u32 readl(u32 *reg)
     if (reg == &control) {
         assert(rail == 0x0f0003ff);
         note('r');
+        if (bad_flush && !control)
+            return U32_MAX;
     } else {
         assert(reg == &rail);
         if (++reads == break_at)
@@ -93,7 +97,7 @@ static void writel(u32 word, u32 *reg)
         note('m');
     } else {
         assert(writes == 2 && word == 0x0f0003f0);
-        rail = lower ? 0x0f000b00 : 0x0f000100;
+        rail = 0x0f000100 | lower;
         note('g');
     }
 }
@@ -113,7 +117,7 @@ static u32 apple_rtkit_mailbox_status(void *rtk)
 {
     assert(rtk);
     note('s');
-    return mail ? 0x2c : 0x2e;
+    return mail == 2 ? U32_MAX : mail ? 0x2c : 0x2e;
 }
 static int apple_pmp_report_entry_withdraw_polled(void *entry)
 {
@@ -148,27 +152,34 @@ int main(void)
                 assert(!asahi_g15c_gfx_on(v | BIT(b)));
         }
     }
-    for (unsigned int i = 0; i <= 10; ++i) {
+    for (unsigned int i = 0; i <= 14; ++i) {
         c = (struct asahi_g17_commit) {
             .ps = &rail, .cpu = { &control }, .rtk = { &control },
             .request = i == 10 ? NULL : &rail,
         };
         events[0] = 0;
         rail = i ? good : 0x0f000b00;
-        control = 0x10;
+        control = i == 12 ? U32_MAX : 0x10;
         reads = writes = 0;
         idle = i == 1;
-        mail = i == 2;
+        mail = i == 11 ? 2 : i == 2;
         request = i == 3;
-        lower = i == 4;
+        lower = i == 4 ? PS_BUSY : i == 14 ? PS_AUTO_ENABLE : 0;
+        bad_flush = i == 13;
         break_at = 0;
         assert(asahi_g15c_commit_check(&c) == (i ? 0 : -ETIMEDOUT));
-        assert(!c.ran && !events[0] && !writes && control == 0x10);
+        assert(!c.ran && !events[0] && !writes && control == (i == 12 ? U32_MAX : 0x10));
         reads = 0;
         if (i >= 5 && i <= 8)
             break_at = i - 4;
         int ret = asahi_g15c_commit_stop(&c);
-        assert((ret == 0) == (i >= 9));
+        assert((ret == 0) == (i == 9 || i == 10));
+        if (i == 11 || i == 12) {
+            assert(ret == -EIO && !writes && !strchr(events, 'w'));
+            assert(!strcmp(events, i == 11 ? "ixs" : "ixsr"));
+        }
+        if (bad_flush)
+            assert(ret == -EIO && !writes && !strcmp(events, "ixsrwr"));
         if (!i || i == 5)
             assert(!events[0] && !c.ran);
         if (i == 1 || i == 2 || i == 6)
@@ -177,14 +188,14 @@ int main(void)
             assert(!writes);
         if (i == 8)
             assert(writes == 1);
-        if (i == 4)
+        if (lower)
             assert(c.lower_ret == -ETIMEDOUT);
-        if (i >= 9) {
+        if (i == 9 || i == 10) {
             assert(!strcmp(events, i == 9 ? "ixsrwrwpmg" : "ixsrwrwmg"));
             assert(c.ran && c.saved == good && c.lowered == 0x0f000100);
         }
     }
-    puts("PASS G15C power states and 11 commit paths");
+    puts("PASS G15C power states and 15 commit paths");
     return 0;
 }
 """
