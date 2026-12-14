@@ -137,8 +137,8 @@ impl Backend {
         let Some(firmware) = (*state).as_deref_mut() else {
             return Ok(());
         };
-        // A pair of this context that holds guilty work counts for a kill only after a restart
-        // since this close (`Pair::guilty_for_kill`). Only the first close counts: the kernel
+        // A pair of this context that holds guilty work counts for a kill from this close on
+        // (`Pair::guilty_for_kill`). Only the first close counts: the kernel
         // may have closed this queue on its client's behalf already (`Firmware::close_failed_owners`),
         // and its teardown entry may be released and reclaimed since. Closing it again would
         // release its scheduler twice.
@@ -174,6 +174,18 @@ impl Backend {
         self.shared.channels.notify();
         self.shared.queue_events();
         Ok(())
+    }
+}
+
+impl job::InlineDoorbellBackend for Backend {
+    type InlineDoorbell = super::InlineDoorbell;
+
+    fn begin_inline_doorbells(&self) -> Self::InlineDoorbell {
+        super::InlineDoorbell::new()
+    }
+
+    fn flush_inline_doorbell(&self, doorbells: &mut Self::InlineDoorbell) -> Result {
+        self.flush_inline_doorbell_finish(doorbells)
     }
 }
 
@@ -213,12 +225,15 @@ impl job::Backend for Backend {
     fn render_depth(&self) -> u32 {
         u32::from(self.render_depth)
     }
-    fn input_sources(&self, inputs: &[crate::file::SyncItem])
+    fn input_sources(&self, inputs: &crate::g17::sync_input::CollectedInputs)
         -> Option<Arc<crate::g17::sync_input::Sources>>
     {
         use crate::g17::{fence, sync_input};
         use sync_input::{refuse, Refusal};
-        let count = inputs.iter().filter(|s| s.fence.is_some()).count();
+        let count = inputs.len();
+        if count == 0 {
+            return None;
+        }
         let mut heads = KVec::with_capacity(count, GFP_KERNEL).ok()?;
         let mut sources: KVec<sync_input::Source> = KVec::with_capacity(count, GFP_KERNEL).ok()?;
         let mut source_keys: KVec<Option<(u64, u64)>> = KVec::with_capacity(count, GFP_KERNEL).ok()?;
@@ -235,11 +250,12 @@ impl job::Backend for Backend {
             }
             Some(port.generation())
         });
-        for input in inputs.iter().filter_map(|input| input.fence.as_ref()) {
-            let status = job::fence_status(input);
-            if status > 0 { continue; }
-            if status < 0 { return refuse(Refusal::Failed); }
-            let Some(leaves) = sync_input::collect_coalesced(input) else {
+        for item in inputs.iter() {
+            let input = &item.head;
+            let Some(leaves) = item.leaves.as_deref() else {
+                let status = job::fence_status(input);
+                if status > 0 { continue; }
+                if status < 0 { return refuse(Refusal::Failed); }
                 sync_input::note_refusal(Refusal::Collect);
                 kept_host = true;
                 continue;
@@ -247,8 +263,14 @@ impl job::Backend for Backend {
             let mut input_converted = false;
             let mut input_retained: KVec<Fence> = KVec::new();
             for leaf in &*leaves {
-                if leaf.status > 0 { continue; }
-                if leaf.status < 0 { return refuse(Refusal::Failed); }
+                let leaf_status = if leaf.status < 0 {
+                    leaf.status
+                } else {
+                    // SAFETY: `leaf` owns a live `dma_fence` reference inside `inputs`.
+                    unsafe { sync_input::fence_status_raw(leaf.fence) }
+                };
+                if leaf_status > 0 { continue; }
+                if leaf_status < 0 { return refuse(Refusal::Failed); }
                 // SAFETY: Collection owns each leaf until this lookup finishes.
                 let Some(submission) = (unsafe { fence::exported_source_raw(leaf.fence) }) else {
                     // SAFETY: As above.
@@ -421,7 +443,7 @@ impl job::Backend for Backend {
         sync_input::Sources::new(heads, sources, coalesced_errors, publication_waits, chain).ok()
     }
 
-    fn render_input_sources(&self, inputs: &[crate::file::SyncItem])
+    fn render_input_sources(&self, inputs: &crate::g17::sync_input::CollectedInputs)
         -> Option<Arc<crate::g17::sync_input::Sources>>
     {
         use crate::g17::{fence, queue::render::RENDER_INPUT_SOURCES_MAX, sync_input};
@@ -430,7 +452,10 @@ impl job::Backend for Backend {
         if !self.firmware_render_consumers() || consumer_share == 0 {
             return refuse(Refusal::ConsumerRender);
         }
-        let count = inputs.iter().filter(|s| s.fence.is_some()).count();
+        let count = inputs.len();
+        if count == 0 {
+            return None;
+        }
         let mut heads = KVec::with_capacity(count, GFP_KERNEL).ok()?;
         let mut sources: KVec<sync_input::Source> = KVec::with_capacity(count, GFP_KERNEL).ok()?;
         let mut source_keys: KVec<Option<(u64, u64)>> = KVec::with_capacity(count, GFP_KERNEL).ok()?;
@@ -448,11 +473,12 @@ impl job::Backend for Backend {
             }
             Some(port.generation())
         });
-        for input in inputs.iter().filter_map(|input| input.fence.as_ref()) {
-            let status = job::fence_status(input);
-            if status > 0 { continue; }
-            if status < 0 { return refuse(Refusal::Failed); }
-            let Some(leaves) = sync_input::collect_coalesced(input) else {
+        for item in inputs.iter() {
+            let input = &item.head;
+            let Some(leaves) = item.leaves.as_deref() else {
+                let status = job::fence_status(input);
+                if status > 0 { continue; }
+                if status < 0 { return refuse(Refusal::Failed); }
                 sync_input::note_refusal(Refusal::Collect);
                 kept_host = true;
                 continue;
@@ -460,8 +486,14 @@ impl job::Backend for Backend {
             let mut input_converted = false;
             let mut input_retained: KVec<Fence> = KVec::new();
             for leaf in &*leaves {
-                if leaf.status > 0 { continue; }
-                if leaf.status < 0 { return refuse(Refusal::Failed); }
+                let leaf_status = if leaf.status < 0 {
+                    leaf.status
+                } else {
+                    // SAFETY: `leaf` owns a live `dma_fence` reference inside `inputs`.
+                    unsafe { sync_input::fence_status_raw(leaf.fence) }
+                };
+                if leaf_status > 0 { continue; }
+                if leaf_status < 0 { return refuse(Refusal::Failed); }
                 // SAFETY: Collection owns each leaf until this lookup finishes.
                 let Some(submission) = (unsafe { fence::exported_source_raw(leaf.fence) }) else {
                     // SAFETY: As above.
@@ -658,9 +690,15 @@ impl job::Backend for Backend {
         let Some(policy) = self.shared.render_policy else { return Ok(()) };
         let priority = self.context.policy().priority();
         match command {
-            Validated::Render { resources, plan, .. } => {
-                let programs = resources.as_deref().ok_or(EINVAL)?;
-                *plan = Some(policy.plan(programs, priority)?);
+            Validated::Render { pass, resources, plan, .. } => {
+                *plan = Some(
+                    if self.shared.m5_board.is_some_and(|board| board.default_render_resources()) {
+                        policy.plan_with_pass_floor(resources.as_deref(), pass, priority)?
+                    } else {
+                        let programs = resources.as_deref().ok_or(EINVAL)?;
+                        policy.plan(programs, priority)?
+                    },
+                );
                 // The M5 target layout refuses the passes the M5 path cannot run. Derive it
                 // here, so that SUBMIT returns the refusal before anything is queued, and keep
                 // the window its pairs reserve for choosing their count (`render_pairs`).
@@ -953,10 +991,15 @@ impl job::Backend for Backend {
         result.unwrap_or(Decision::Own)
     }
 
-    fn try_early(&self, packet: &Arc<Packet>) -> bool {
+    fn try_early(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut Self::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> bool {
         match packet.engine() {
-            Engine::Render => self.try_render_early(packet),
-            Engine::Compute => self.try_compute_early(packet),
+            Engine::Render => self.try_render_early(packet, doorbells, defer_doorbell),
+            Engine::Compute => self.try_compute_early(packet, doorbells, defer_doorbell),
         }
     }
 
