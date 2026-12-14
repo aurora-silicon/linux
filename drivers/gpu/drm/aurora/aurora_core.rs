@@ -15182,4 +15182,69 @@ mod tests {
         opp.aux_count = 14;
         assert!(opp.m5_has_valid_opps());
     }
+
+    #[test]
+    fn test_uat_geometry_39bit_and_42bit() {
+        let g16g = ok!(chip::lookup_by_id(0x8132));
+        assert_eq!(g16g.uat_ias_bits, 42);
+        assert_eq!(g16g.uat_oas_bits, 42);
+        assert_eq!(g16g.uat_l1_entries(), 64);
+        assert_eq!(g16g.uat_pa_mask(), 0x0000_03ff_ffff_c000);
+        assert_eq!(g16g.fw_mmio_aperture_va(), initdata::FW_MMIO_APERTURE_42BIT);
+        assert_eq!(g16g.fw_scratch_va(), initdata::FW_SCRATCH_VA_42BIT);
+
+        /* Invalid L1 counts (non-power-of-two, < 4, or > 64) are rejected. */
+        for bad in [0usize, 2, 3, 7, 12, 128] {
+            assert!(uat::PgTable::new_with_l1(core::ptr::null_mut(), bad).is_err());
+        }
+
+        /* 39-bit IAS / 40-bit OAS geometry: 8 L1 entries, 40-bit PA mask, 39-bit TTB1 base. */
+        let mut pt39 = ok!(uat::PgTable::new_with_l1(core::ptr::null_mut(), 8));
+        assert_eq!(pt39.l1_count, 8);
+        assert!(pt39.prealloc_l2(7).is_ok());
+        assert!(pt39.prealloc_l2(8).is_err());
+
+        let va = 7u64 << uat::L1_SHIFT;
+        let phys = 0x80_0000_4000u64;
+        let pte = uat::encode_fw_pte(phys, uat::PTE_FW_SHARED_RW);
+        assert!(pt39
+            .map_fw_range(va, phys, chip::PAGE_SIZE as u64, uat::PTE_FW_SHARED_RW)
+            .is_ok());
+        assert_eq!(pt39.lookup(va), pte);
+        pt39.unmap_range(va, chip::PAGE_SIZE as u64);
+        assert_eq!(pt39.lookup(va), 0);
+
+        /* FwRoot encodes the chip's actual L1 entry count, VA mask, and OAS PA mask. */
+        let spec39 = chip::ChipSpec {
+            uat_ias_bits: 39,
+            uat_oas_bits: 40,
+            ttb1_base: 0xffff_ff80_0000_0000,
+            ..*g16g
+        };
+        assert_eq!(spec39.uat_l1_entries(), 8);
+        assert_eq!(spec39.uat_pa_mask(), 0x0000_00ff_ffff_c000);
+        let prof = abi::select_profile(&spec39, core::ptr::null_mut());
+        let mut root_buf = [0u8; 0x100];
+        initdata::fill_fw_root(
+            &mut root_buf,
+            &spec39,
+            prof,
+            0x1000,
+            0x2000,
+            0x3000,
+            0x4000,
+            0x5000,
+            0x6000,
+            0x7000,
+            0,
+        );
+        /* FwRoot.levels[0] starts at offset 0x34: config([u8;4]), entries(u16), page_size(u16),
+         * unk_08(u64), pa_mask(u64), va_mask(u64). */
+        let l1_entries = u16::from_le_bytes([root_buf[0x38], root_buf[0x39]]);
+        let pa_mask = u64::from_le_bytes(root_buf[0x44..0x4c].try_into().unwrap());
+        let va_mask = u64::from_le_bytes(root_buf[0x4c..0x54].try_into().unwrap());
+        assert_eq!(l1_entries, 8);
+        assert_eq!(pa_mask, 0x0000_00ff_ffff_c000);
+        assert_eq!(va_mask, 7u64 << 36);
+    }
 }

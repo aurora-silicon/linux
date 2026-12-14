@@ -168,6 +168,8 @@ pub(crate) struct ChipSpec {
     pub(crate) vm_start: u64,
     pub(crate) vm_end: u64,
     pub(crate) vm_kernel_min_size: u64,
+    pub(crate) uat_ias_bits: u32,
+    pub(crate) uat_oas_bits: u32,
     pub(crate) ttb1_base: u64,
     pub(crate) fw_host_va_base: u64,
     pub(crate) sparse_ro_offset: u64,
@@ -759,6 +761,31 @@ impl ChipSpec {
         (self.last_user_asid - self.first_user_asid + 1) as usize
     }
 
+    /// Number of L1 page-table entries (`1 << (uat_ias_bits - L1_SHIFT)`):
+    /// 8 on 39-bit IAS parts (G13/G14), 64 on 42-bit IAS parts (G15+).
+    #[inline]
+    pub(crate) const fn uat_l1_entries(&self) -> usize {
+        1usize << (self.uat_ias_bits - crate::uat::L1_SHIFT)
+    }
+
+    /// Physical address mask for UAT descriptors (`(1 << uat_oas_bits) - PAGE_SIZE`).
+    #[inline]
+    pub(crate) const fn uat_pa_mask(&self) -> u64 {
+        (1u64 << self.uat_oas_bits) - (PAGE_SIZE as u64)
+    }
+
+    /// Firmware MMIO register-map aperture base VA inside TTB1.
+    #[inline]
+    pub(crate) const fn fw_mmio_aperture_va(&self) -> u64 {
+        self.ttb1_base + 0x21_8000_0000
+    }
+
+    /// Firmware scratch SRAM base VA inside TTB1.
+    #[inline]
+    pub(crate) const fn fw_scratch_va(&self) -> u64 {
+        self.ttb1_base + 0x21_8100_0000
+    }
+
     #[inline]
     pub(crate) const fn has_flag(&self, f: u32) -> bool {
         (self.flags & f) != 0
@@ -1191,6 +1218,8 @@ const fn classic_42(
         vm_start: VM_START_DEFAULT,
         vm_end: VM_END_42BIT,
         vm_kernel_min_size: VM_KERNEL_MIN_DEFAULT,
+        uat_ias_bits: 42,
+        uat_oas_bits: 42,
         ttb1_base: TTB1_BASE_42BIT,
         fw_host_va_base: HOST_VA_42BIT,
         sparse_ro_offset: 0,
@@ -1249,6 +1278,8 @@ const fn sksm_spec(
         vm_start: VM_START_DEFAULT,
         vm_end: VM_END_42BIT,
         vm_kernel_min_size: VM_KERNEL_MIN_DEFAULT,
+        uat_ias_bits: 42,
+        uat_oas_bits: 42,
         ttb1_base: TTB1_BASE_42BIT,
         fw_host_va_base: HOST_VA_42BIT,
         sparse_ro_offset: sparse_ro,

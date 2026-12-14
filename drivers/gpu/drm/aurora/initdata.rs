@@ -61,7 +61,7 @@ pub(crate) fn populate_mmio_regmap(
         spec.default_sgx_phys
     };
 
-    let mut cursor_va = FW_MMIO_APERTURE_42BIT;
+    let mut cursor_va = spec.fw_mmio_aperture_va();
 
     for w in wins {
         let slot = w.slot as usize;
@@ -146,8 +146,8 @@ pub(crate) fn fill_fw_root(
     extra1_va: u64,
     role: u32,
 ) {
-    let l1_entries: u16 = crate::uat::L1_ENTRIES as u16;
-    let pa_mask: u64 = (1u64 << crate::uat::UAT_OAS_BITS) - (PAGE_SIZE as u64);
+    let l1_entries: u16 = spec.uat_l1_entries() as u16;
+    let pa_mask: u64 = spec.uat_pa_mask();
     let root = FwRoot {
         version: abi::root_version_word(spec, prof).to_le(),
         region_a_va: region_a_va.to_le(),
@@ -1771,7 +1771,7 @@ pub(crate) fn populate_classic_bundle(
     } else {
         spec.default_sgx_phys
     };
-    let scratch_va = FW_SCRATCH_VA_42BIT;
+    let scratch_va = spec.fw_scratch_va();
     let scratch_ptr = if is_mc_hb {
         scratch_va + 0x12068
     } else {

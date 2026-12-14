@@ -17,8 +17,7 @@ pub(crate) const PT_ENTRIES: usize = PAGE_SIZE / 8; // 2048
 pub(crate) const L1_SHIFT: u32 = 36;
 pub(crate) const L2_SHIFT: u32 = 25;
 pub(crate) const L3_SHIFT: u32 = 14;
-/// Every supported part has a 42-bit input and output address space: 64 L1 entries.
-pub(crate) const UAT_OAS_BITS: u32 = 42;
+/// Maximum L1 page-table entries across supported UAT geometries (42-bit IAS = 64; 39-bit IAS = 8).
 pub(crate) const L1_ENTRIES: usize = 64;
 
 /* Exact Apple UAT PTE bitfields */
@@ -195,16 +194,26 @@ unsafe impl Send for PgTable {}
 
 impl PgTable {
     pub(crate) fn new(dev: *mut bindings::device) -> Result<Self> {
-        Self::new_inner(dev, false)
+        Self::new_inner(dev, L1_ENTRIES, false)
+    }
+
+    pub(crate) fn new_with_l1(dev: *mut bindings::device, l1_count: usize) -> Result<Self> {
+        Self::new_inner(dev, l1_count, false)
     }
 
     /// A client VM's tables: every table page is charged to the caller's memory cgroup.
     pub(crate) fn new_user(dev: *mut bindings::device) -> Result<Self> {
-        Self::new_inner(dev, true)
+        Self::new_inner(dev, L1_ENTRIES, true)
     }
 
-    fn new_inner(dev: *mut bindings::device, accounted: bool) -> Result<Self> {
-        let l1_count = L1_ENTRIES;
+    pub(crate) fn new_user_with_l1(dev: *mut bindings::device, l1_count: usize) -> Result<Self> {
+        Self::new_inner(dev, l1_count, true)
+    }
+
+    fn new_inner(dev: *mut bindings::device, l1_count: usize, accounted: bool) -> Result<Self> {
+        if !l1_count.is_power_of_two() || l1_count < 4 || l1_count > L1_ENTRIES {
+            return Err(EINVAL);
+        }
         let gfp = if accounted {
             GFP_KERNEL_ACCOUNT
         } else {
@@ -1207,8 +1216,8 @@ impl Uat {
             (core::ptr::null_mut(), 0)
         };
 
-        let mut kpt = PgTable::new(dev)?;
-        let mut klpt = PgTable::new(dev)?;
+        let mut kpt = PgTable::new_with_l1(dev, spec.uat_l1_entries())?;
+        let mut klpt = PgTable::new_with_l1(dev, spec.uat_l1_entries())?;
         if spec.is_m5_family() {
             /* Pre-populate M5 kernel-lower top-level L2 links before firmware starts:
              * entry 1 (0x10.. compact/pool), entry 7 (0x70.. descriptor/completion tables),

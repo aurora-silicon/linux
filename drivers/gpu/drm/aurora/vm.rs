@@ -1353,7 +1353,7 @@ impl Vm {
 
         let (scratch_page_cpu, scratch_page_dma) = shim::pt_alloc(raw_dev).ok_or(ENOMEM)?;
         shim::clean_range(scratch_page_cpu, PAGE_SIZE);
-        let pt = match PgTable::new_user(raw_dev) {
+        let pt = match PgTable::new_user_with_l1(raw_dev, spec.uat_l1_entries()) {
             Ok(pt) => pt,
             Err(e) => {
                 shim::dma_free(raw_dev, PAGE_SIZE, scratch_page_cpu, scratch_page_dma);

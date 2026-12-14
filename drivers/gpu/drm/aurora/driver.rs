@@ -247,7 +247,11 @@ impl platform::Driver for AuroraPlatformDriver {
             )?;
             crate::shim::sleep_pd_init(raw_dev)?;
 
-            let mask = DmaMask::new::<42>();
+            let mask = if spec.uat_oas_bits <= 40 {
+                DmaMask::new::<40>()
+            } else {
+                DmaMask::new::<42>()
+            };
             // SAFETY: DMA mask setup during probe before any DMA allocations.
             unsafe { pdev.dma_set_mask_and_coherent(mask) }?;
 
