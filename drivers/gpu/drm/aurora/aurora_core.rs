@@ -2418,6 +2418,23 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_publication_and_compute_stamps() {
+        use fence::m5_compute_stamp as done;
+
+        for raw in [0x100, 0x201, 0x2ff, 0x301, 0x8000_0200] {
+            assert!(!target::stamp_passed(raw, 0x200, true));
+            assert_eq!(done(raw, 1), 1);
+        }
+        assert!(target::stamp_passed(0x201, 0x200, false));
+        assert!(target::stamp_passed(0, 0xffff_ff00, true));
+        assert_eq!(done(0x200, 1), 2);
+        assert_eq!(done(0x300, 1), 3);
+        assert_eq!(done(1, 0xff_ffff), 0xff_ffff);
+        assert_eq!(done(0, 0xff_ffff), 0);
+        assert_eq!(done(0x100, 0x100_0000), 1);
+    }
+
+    #[test]
     fn test_m5_render_stamp() {
         use fence::m5_render_stamp as done;
 
@@ -10754,6 +10771,7 @@ mod tests {
         }
 
         /* Firmware stamps compare modulo 2^32. */
+        let stamp_passed = |raw, target| stamp_passed(raw, target, false);
         assert!(stamp_passed(0x100, 0x100));
         assert!(stamp_passed(0x200, 0x100));
         assert!(!stamp_passed(0x100, 0x200));

@@ -399,8 +399,12 @@ pub(crate) fn plan_growth(
 /// Whether a render whose target stamp is `target` has finished, given the stamp firmware last
 /// wrote (`current`): stamps are compared modulo 2^32, as `is_drained` does.
 #[inline]
-pub(crate) const fn stamp_passed(current: u32, target: u32) -> bool {
-    current.wrapping_sub(target) < 0x8000_0000
+pub(crate) fn stamp_passed(current: u32, target: u32, is_m5: bool) -> bool {
+    if is_m5 {
+        crate::fence::m5_stamp_covers(current, u64::from(target >> 8))
+    } else {
+        current.wrapping_sub(target) < 0x8000_0000
+    }
 }
 
 /// How a grown object lies in its GPU VA: whole, on an `align` boundary, or as blocks of `blk`
@@ -789,7 +793,7 @@ impl SksmTargets {
     /// Free the replaced objects whose last render has finished on both TA and fragment, given
     /// the stamps firmware last wrote for each. Process context only.
     pub(crate) fn sweep(&mut self, vm: &Vm, ta: u32, fs: u32) {
-        let done = |st: u32| stamp_passed(ta, st) && stamp_passed(fs, st);
+        let done = |st: u32| stamp_passed(ta, st, self.is_m5) && stamp_passed(fs, st, self.is_m5);
         let mut i = 0;
         while i < self.retired.len() {
             if done(self.retired[i].1) {

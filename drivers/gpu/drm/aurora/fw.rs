@@ -2987,6 +2987,7 @@ pub(crate) fn m5_restart_blame(
 
 struct SlotEntry {
     slot: Arc<StampSlot>,
+    m5_compute: bool,
     user_stamp_cpu: usize,
     asid: u32,
     aux_qid: u32,
@@ -5748,7 +5749,7 @@ impl Firmware {
                 /* Work the stamp cell shows finished retires first; the named command fails
                  * only if it is one this queue has pending, and only then is its VM faulted. */
                 // SAFETY: as in `retire_qid_hardirq`.
-                let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+                let hw_stamp = unsafe { Self::read_user_stamp(ent) };
                 ent.slot.retire_hardirq(hw_stamp, gpu_ts);
                 if ent.slot.fail_entry(u64::from(stamp / 0x100), EIO) {
                     ent.slot.note_fault_hardirq(
@@ -6315,7 +6316,7 @@ impl Firmware {
             .map_or(0, |w| w.tiling_stamp_cpu);
         if ta == 0 {
             // SAFETY: the slots lock pins the registered cell.
-            return unsafe { Self::read_user_stamp(fs) };
+            return unsafe { Self::read_user_stamp(ent) };
         }
         // SAFETY: both aligned WC cells live until unregister under the same lock.
         let (fs, ta) = unsafe {
@@ -6330,13 +6331,18 @@ impl Firmware {
     /// The completion stamp in a pipe's `user_stamp` cell (24 bits, `stamp * 0x100` on the wire).
     ///
     /// # Safety
-    /// `p` must point to a live `user_stamp` cell of at least 64 bytes.
-    unsafe fn read_user_stamp(p: *mut u8) -> u64 {
+    /// The registration must still pin its stamp cell.
+    unsafe fn read_user_stamp(ent: &SlotEntry) -> u64 {
+        let p = ent.user_stamp_cpu as *mut u8;
         /* Every stamp cell is write-combined (SKSM support pages, Classic queue graphs), read as
          * stock reads a user stamp (g16/graph.rs:131; g17/port.rs:1022-1028). */
         // SAFETY: the caller guarantees `p` is a live `user_stamp` cell.
         let raw = u32::from_le(unsafe { core::ptr::read_volatile(p.cast::<u32>()) });
-        u64::from(raw / 0x100)
+        if ent.m5_compute {
+            crate::fence::m5_compute_stamp(raw, ent.slot.retired_lockless())
+        } else {
+            u64::from(raw / 0x100)
+        }
     }
 
     /// Hand every compute completion record firmware appended since the last walk to the slot
@@ -6398,7 +6404,7 @@ impl Firmware {
                     .and_then(Option::as_ref)
                     .is_some_and(|ent| {
                         // SAFETY: as in `retire_qid_hardirq`.
-                        let hw = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+                        let hw = unsafe { Self::read_user_stamp(ent) };
                         ent.slot.awaits_compute_record(hw)
                     })
             })
@@ -6724,7 +6730,7 @@ impl Firmware {
             return;
         };
         // SAFETY: as in `retire_qid_hardirq`; the caller still holds the pipe or graph.
-        let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+        let hw_stamp = unsafe { Self::read_user_stamp(&ent) };
         ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
         ent.slot.abort_all(ECANCELED);
         ent.slot.drain_retired_timestamps();
@@ -8901,8 +8907,7 @@ impl Firmware {
                                 ent.slot.kick_worker();
                             } else {
                                 // SAFETY: as in `retire_qid_hardirq`.
-                                let hw_stamp =
-                                    unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+                                let hw_stamp = unsafe { Self::read_user_stamp(ent) };
                                 ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
                             }
                             continue;
@@ -8924,8 +8929,7 @@ impl Firmware {
                                 && ent.asid == fault_asid
                                 && ent.reg_gen < fault_gen);
                         // SAFETY: as in `retire_qid_hardirq`.
-                        let hw_stamp =
-                            unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+                        let hw_stamp = unsafe { Self::read_user_stamp(ent) };
                         ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
                         if guilty {
                             ent.slot.note_fault_hardirq(
@@ -8995,7 +8999,7 @@ impl Firmware {
         /* What completed before the halt retires first: it is the progress a pair made. */
         for ent in slots.iter().flatten() {
             // SAFETY: as in `retire_qid_hardirq`.
-            let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+            let hw_stamp = unsafe { Self::read_user_stamp(ent) };
             ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
         }
         let is_render = |e: &SlotEntry| e.watch.is_some_and(|w| w.sksm.is_some_and(|s| s.render));
@@ -9187,7 +9191,7 @@ impl Firmware {
         let restart = self.reset_generation();
         for ent in slots.iter().flatten() {
             // SAFETY: as in `retire_qid_hardirq`.
-            let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+            let hw_stamp = unsafe { Self::read_user_stamp(ent) };
             ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
         }
         let is_render = |e: &SlotEntry| e.watch.is_some_and(|w| w.sksm.is_some_and(|s| s.render));
@@ -10616,6 +10620,7 @@ impl Firmware {
             let reg_gen = self.slot_reg_gen.fetch_add(1, Ordering::Relaxed);
             slots[ev as usize] = Some(SlotEntry {
                 slot,
+                m5_compute: self.spec.is_m5_family() && aux_qid == u32::MAX,
                 user_stamp_cpu,
                 asid,
                 aux_qid,

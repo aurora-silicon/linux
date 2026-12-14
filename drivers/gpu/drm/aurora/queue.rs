@@ -4400,8 +4400,8 @@ impl SksmComputeGraph {
         if !self.items_consumed() {
             return false;
         }
-        self.last_target_stamp == 0
-            || self.stored_stamp().wrapping_sub(self.last_target_stamp) < 0x8000_0000
+        (!self.is_m5 && self.last_target_stamp == 0)
+            || crate::target::stamp_passed(self.stored_stamp(), self.last_target_stamp, self.is_m5)
     }
 
     /// Firmware consumed every item published on the queue (its done and read cursors).
@@ -6372,7 +6372,7 @@ impl SksmRenderGraph {
         }
         // SAFETY: `SKSM_SUPPORT_STAMP_OFF + 4 <= PAGE_SIZE`.
         unsafe {
-            if self.last_target_stamp == 0 {
+            if !self.is_m5 && self.last_target_stamp == 0 {
                 return true;
             }
             shim::flush_inval_range(self.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
@@ -6382,7 +6382,7 @@ impl SksmRenderGraph {
                     .add(SKSM_SUPPORT_STAMP_OFF)
                     .cast::<u32>(),
             ));
-            if ta_cur.wrapping_sub(self.last_target_stamp) >= 0x8000_0000 {
+            if !crate::target::stamp_passed(ta_cur, self.last_target_stamp, self.is_m5) {
                 return false;
             }
             shim::flush_inval_range(self.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
@@ -6392,7 +6392,7 @@ impl SksmRenderGraph {
                     .add(SKSM_SUPPORT_STAMP_OFF)
                     .cast::<u32>(),
             ));
-            fs_cur.wrapping_sub(self.last_target_stamp) < 0x8000_0000
+            crate::target::stamp_passed(fs_cur, self.last_target_stamp, self.is_m5)
         }
     }
 }
@@ -11892,26 +11892,17 @@ impl Queue {
                         let target_stamp = (stamp_val as u32).wrapping_mul(0x100);
                         sr.last_target_stamp = target_stamp;
                         let prev_target = target_stamp.wrapping_sub(0x100);
-                        // SAFETY: `fs_support.cpu` & `ta_support.cpu` + `SKSM_SUPPORT_STAMP_OFF` are valid u32 cells.
-                        let (cur_fs_st, cur_ta_st) = unsafe {
-                            let fs_s = u32::from_le(core::ptr::read_volatile(
-                                sr.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
-                            ));
-                            let fs_behind = fs_s.wrapping_sub(prev_target) >= 0x8000_0000;
-                            let ta_s = if is_m5 && ordinal > 0 && fs_behind {
-                                u32::from_le(core::ptr::read_volatile(
-                                    sr.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
-                                ))
-                            } else {
-                                prev_target
+                        let busy = |support: &FwObj| {
+                            // SAFETY: the graph pins both support pages through publication.
+                            let raw = unsafe {
+                                core::ptr::read_volatile(
+                                    support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
+                                )
                             };
-                            (fs_s, ta_s)
+                            !crate::target::stamp_passed(u32::from_le(raw), prev_target, is_m5)
                         };
-                        let fragment_busy =
-                            ordinal > 0 && cur_fs_st.wrapping_sub(prev_target) >= 0x8000_0000;
-                        let m5_pair_busy = is_m5
-                            && fragment_busy
-                            && cur_ta_st.wrapping_sub(prev_target) >= 0x8000_0000;
+                        let fragment_busy = ordinal > 0 && busy(&sr.fs_support);
+                        let m5_pair_busy = is_m5 && fragment_busy && busy(&sr.ta_support);
                         let (tilemap_va, layermeta_va, heapmeta_va) = {
                             let base_va = rec_gva + clear.start as u64;
                             // SAFETY: clear_range checked the slot and backing before commit.
