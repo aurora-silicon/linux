@@ -1407,7 +1407,7 @@ pub(crate) const RENDER_G14G: RenderLayout = RenderLayout {
         registers: None,
         start: &[shift(0, 0x1b4, 0)],
         start_bytes: 0x1b4,
-        statistics: 4,
+        statistics: 8,
         wait_for_idle: 0x1_0000,
     },
     scene_bytes: 0x48,
@@ -1435,7 +1435,7 @@ pub(crate) const RENDER_G14G: RenderLayout = RenderLayout {
 ///   and +0xc50 where the G14G one reads +0x908, +0x918, +0x930.. and +0x968.
 /// - StartVertex 0x1a4 and StartFragment 0x1bc bytes: the register list address at +0x14, the
 ///   G14G words from there on 8 bytes later, the G14G job-parameter pointers (+0x4, +0xc)
-///   zero. StartFragment and FinalizeFragment name the 3D statistics record +8 (G14G +4). The
+///   zero. StartFragment and FinalizeFragment name the 3D statistics record +8 (as on G14G). The
 ///   wait for idle is the one word 1 in both; G14G waits on the pipe (0x100, 0x10000).
 /// - Scene 0x10 bytes longer at the front, as the 13.5 G14X scene: StartFragment names
 ///   scene +0x4c (G14G +0x3c); the G14S firmware reads scene +0x38 where G14G reads +0x28 and
@@ -3177,7 +3177,7 @@ mod tests {
         assert_eq!(v.stream(), [0x19c, 0x1e8, 0x1ec, 0x238]);
         assert_eq!(f.stream(), [0x1b4, 0x200, 0x204, 0x250]);
         assert_eq!((v.wait_for_idle, f.wait_for_idle), (0x100, 0x1_0000));
-        assert_eq!((v.statistics, f.statistics), (4, 4));
+        assert_eq!((v.statistics, f.statistics), (4, 8));
         assert_eq!(r.scene_bytes, 0x48);
         for offset in [0x18, 0x30, 0x3c] {
             assert_eq!(r.scene_at(offset), Some(offset));
