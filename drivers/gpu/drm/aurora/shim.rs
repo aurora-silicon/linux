@@ -173,9 +173,17 @@ extern "C" {
     fn aurora_shim_timeline_detach(timeline: *mut c_void);
     fn aurora_shim_timeline_node_alloc() -> *mut c_void;
     fn aurora_shim_timeline_node_free(node: *mut c_void);
+    #[cfg(CONFIG_KUNIT)]
     fn aurora_shim_timeline_arm(
         timeline: *mut c_void,
         node: *mut c_void,
+        fence: *mut bindings::dma_fence,
+        point: u64,
+    );
+    fn aurora_shim_timeline_arm_syncobj(
+        timeline: *mut c_void,
+        node: *mut c_void,
+        syncobj: *mut bindings::drm_syncobj,
         fence: *mut bindings::dma_fence,
         point: u64,
     );
@@ -1091,9 +1099,9 @@ impl OutFence {
         core::ptr::NonNull::new(p).map(Self)
     }
 
-    /// A fence that ends once the non-null `fences` (at most five, `AURORA_OUT_CHILDREN`: the
-    /// newest command of each compute channel and each render pair of the queue) have, carrying
-    /// `error`, or else the first error among them. Cannot fail.
+    /// A fence that ends once the non-null `fences` (at most eight, `AURORA_OUT_CHILDREN`: the
+    /// newest command of each compute channel and render pair plus pending foreign host-timestamp
+    /// writers) have, carrying `error`, or else the first error among them. Cannot fail.
     pub(crate) fn arm(
         self,
         fences: &[*mut bindings::dma_fence],
@@ -1164,8 +1172,9 @@ impl ProgressTimeline {
         (!p.is_null()).then(|| Self(core::sync::atomic::AtomicPtr::new(p)))
     }
 
-    /// Arm a completion callback for `fence` at cumulative `point`.
+    /// Arm a completion callback for `fence` at cumulative `point` (KUnit helper).
     /// Callers hold `&Queue`, so `arm` cannot race with `detach()` in `Queue`'s `PinnedDrop::drop`.
+    #[cfg(CONFIG_KUNIT)]
     pub(crate) fn arm(&self, node: TimelineNode, fence: &kernel::dma_fence::Fence, point: u64) {
         let tl = self.0.load(core::sync::atomic::Ordering::Acquire);
         if tl.is_null() {
@@ -1178,6 +1187,36 @@ impl ProgressTimeline {
             aurora_shim_timeline_arm(
                 tl,
                 raw_node,
+                kernel::dma_fence::RawDmaFence::raw(fence),
+                point,
+            )
+        };
+    }
+
+    /// Arm the progress-page tracker immediately after installing `fence` at `point` in `obj`.
+    /// When `obj`'s previous fence is not the chain node installed by our immediately prior
+    /// tracked cumulative point, also waits on that predecessor so `completed_timeline` never
+    /// overtakes `dma_fence_chain_signaled()`.
+    pub(crate) fn arm_syncobj(
+        &self,
+        node: TimelineNode,
+        obj: &kernel::drm::syncobj::SyncObj,
+        fence: &kernel::dma_fence::Fence,
+        point: u64,
+    ) {
+        let tl = self.0.load(core::sync::atomic::Ordering::Acquire);
+        if tl.is_null() {
+            return;
+        }
+        let raw_node = node.0.as_ptr();
+        core::mem::forget(node);
+        // SAFETY: `tl` is live until `detach()`, `raw_node` transfers ownership to C,
+        // and `obj` and `fence` are live.
+        unsafe {
+            aurora_shim_timeline_arm_syncobj(
+                tl,
+                raw_node,
+                obj.as_raw(),
                 kernel::dma_fence::RawDmaFence::raw(fence),
                 point,
             )
@@ -1201,7 +1240,7 @@ impl Drop for ProgressTimeline {
     }
 }
 
-/// Resolve `fence`, from [`OutFence::defer`]: it ends once the non-null `fences` (at most five, as
+/// Resolve `fence`, from [`OutFence::defer`]: it ends once the non-null `fences` (at most eight, as
 /// for [`OutFence::arm`]) have, carrying `error` unless it took one of theirs first. Once per
 /// fence.
 pub(crate) fn out_resolve(

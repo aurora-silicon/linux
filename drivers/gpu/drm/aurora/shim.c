@@ -48,6 +48,7 @@
 #include <linux/workqueue.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_shmem_helper.h>
+#include <drm/drm_syncobj.h>
 
 #ifdef CONFIG_ARM64
 #include <asm/arch_timer.h>
@@ -141,6 +142,9 @@ void *aurora_shim_timeline_node_alloc(void);
 void aurora_shim_timeline_node_free(void *node);
 void aurora_shim_timeline_arm(void *timeline, void *node,
 			      struct dma_fence *fence, u64 point);
+void aurora_shim_timeline_arm_syncobj(void *timeline, void *node,
+				      struct drm_syncobj *syncobj,
+				      struct dma_fence *fence, u64 point);
 void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx);
 void aurora_shim_backlog_kick(void *backlog);
 int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online);
@@ -1197,9 +1201,11 @@ bool aurora_shim_fence_is_signaled(struct dma_fence *fence)
 
 /*
  * The fences a submission's outputs cover: the newest command of each of up to
- * three compute channels and two render pairs of its queue.
+ * three compute channels and two render pairs of its queue, plus up to three
+ * adopted foreign host-timestamp writer fences (`FOREIGN_TS_MAX`), matching
+ * `AURORA_FENCE_LEAVES_MAX`.
  */
-#define AURORA_OUT_CHILDREN 5
+#define AURORA_OUT_CHILDREN 8
 
 /*
  * A kick's output fence: it signals once its children have, the latest
@@ -1528,14 +1534,24 @@ struct aurora_timeline {
 	struct kref ref;
 	u64 *completed_ptr;
 	u64 completed;
+	/*
+	 * Last dma_fence_chain installed by a tracked cumulative submission on
+	 * this queue. When the next cumulative submission chains directly behind
+	 * this same fence, @pending already orders its predecessor and no extra
+	 * callback or dma_fence_chain irq_work is needed on the fast path.
+	 */
+	struct dma_fence *last_chain;
 	struct list_head pending;
 };
 
 struct aurora_timeline_node {
 	struct list_head link;
 	struct dma_fence_cb cb;
+	struct dma_fence_cb prev_cb;
+	struct dma_fence *prev_fence;
 	struct aurora_timeline *tl;
 	u64 point;
+	atomic_t remaining;
 	bool done;
 };
 
@@ -1544,6 +1560,7 @@ static void aurora_timeline_release(struct kref *ref)
 	struct aurora_timeline *tl =
 		container_of(ref, struct aurora_timeline, ref);
 
+	dma_fence_put(tl->last_chain);
 	kfree(tl);
 }
 
@@ -1563,13 +1580,17 @@ void *aurora_shim_timeline_alloc(u64 *completed_ptr)
 void aurora_shim_timeline_detach(void *p)
 {
 	struct aurora_timeline *tl = p;
+	struct dma_fence *old_chain;
 	unsigned long flags;
 
 	if (!tl)
 		return;
 	spin_lock_irqsave(&tl->lock, flags);
 	tl->completed_ptr = NULL;
+	old_chain = tl->last_chain;
+	tl->last_chain = NULL;
 	spin_unlock_irqrestore(&tl->lock, flags);
+	dma_fence_put(old_chain);
 	kref_put(&tl->ref, aurora_timeline_release);
 }
 
@@ -1605,9 +1626,16 @@ static void aurora_timeline_mark_done(struct aurora_timeline_node *node)
 
 	list_for_each_entry_safe(cur, tmp, &freed, link) {
 		list_del(&cur->link);
+		dma_fence_put(cur->prev_fence);
 		kfree(cur);
 		kref_put(&tl->ref, aurora_timeline_release);
 	}
+}
+
+static void aurora_timeline_part_done(struct aurora_timeline_node *node)
+{
+	if (atomic_dec_and_test(&node->remaining))
+		aurora_timeline_mark_done(node);
 }
 
 static void aurora_timeline_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
@@ -1615,23 +1643,40 @@ static void aurora_timeline_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
 	struct aurora_timeline_node *node =
 		container_of(cb, struct aurora_timeline_node, cb);
 
-	aurora_timeline_mark_done(node);
+	aurora_timeline_part_done(node);
 }
 
-void aurora_shim_timeline_arm(void *p, void *prealloc,
-			      struct dma_fence *fence, u64 point)
+static void aurora_timeline_prev_cb(struct dma_fence *fence,
+				    struct dma_fence_cb *cb)
 {
-	struct aurora_timeline *tl = p;
-	struct aurora_timeline_node *node = prealloc;
+	struct aurora_timeline_node *node =
+		container_of(cb, struct aurora_timeline_node, prev_cb);
+
+	aurora_timeline_part_done(node);
+}
+
+static void aurora_timeline_arm_inner(struct aurora_timeline *tl,
+				      struct aurora_timeline_node *node,
+				      struct dma_fence *fence,
+				      struct dma_fence *prev,
+				      struct dma_fence *chain_ref,
+				      u64 point)
+{
+	struct dma_fence *old_chain = NULL;
+	struct dma_fence *drop_prev = NULL;
+	struct dma_fence *arm_prev = NULL;
 	unsigned long flags;
 
 	if (!tl || !node || !fence || !point) {
+		dma_fence_put(prev);
+		dma_fence_put(chain_ref);
 		kfree(node);
 		return;
 	}
 	node->tl = tl;
 	node->point = point;
 	node->done = false;
+	node->prev_fence = NULL;
 
 	spin_lock_irqsave(&tl->lock, flags);
 	if (point <= tl->completed ||
@@ -1640,15 +1685,92 @@ void aurora_shim_timeline_arm(void *p, void *prealloc,
 				      struct aurora_timeline_node,
 				      link)->point)) {
 		spin_unlock_irqrestore(&tl->lock, flags);
+		dma_fence_put(prev);
+		dma_fence_put(chain_ref);
 		kfree(node);
 		return;
 	}
+	if (prev && prev != tl->last_chain) {
+		/*
+		 * Predecessor was not installed by this queue's immediately
+		 * prior tracked cumulative submission (e.g., an ordinary
+		 * TIMELINE_SYNCOBJ point or another queue's point). Wait on it
+		 * too so completed_timeline never runs ahead of
+		 * dma_fence_chain_signaled().
+		 */
+		arm_prev = prev;
+		node->prev_fence = prev;
+		atomic_set(&node->remaining, 2);
+	} else {
+		drop_prev = prev;
+		atomic_set(&node->remaining, 1);
+	}
+	old_chain = tl->last_chain;
+	tl->last_chain = chain_ref;
 	kref_get(&tl->ref);
 	list_add_tail(&node->link, &tl->pending);
 	spin_unlock_irqrestore(&tl->lock, flags);
 
+	dma_fence_put(old_chain);
+	dma_fence_put(drop_prev);
+
+	if (arm_prev &&
+	    dma_fence_add_callback(arm_prev, &node->prev_cb,
+				   aurora_timeline_prev_cb))
+		aurora_timeline_part_done(node);
+
 	if (dma_fence_add_callback(fence, &node->cb, aurora_timeline_cb))
-		aurora_timeline_mark_done(node);
+		aurora_timeline_part_done(node);
+}
+
+void aurora_shim_timeline_arm(void *p, void *prealloc,
+			      struct dma_fence *fence, u64 point)
+{
+	aurora_timeline_arm_inner(p, prealloc, fence, NULL, NULL, point);
+}
+
+void aurora_shim_timeline_arm_syncobj(void *p, void *prealloc,
+				      struct drm_syncobj *syncobj,
+				      struct dma_fence *fence, u64 point)
+{
+	struct dma_fence *chain_ref = NULL;
+	struct dma_fence *prev = NULL;
+	struct dma_fence *head = drm_syncobj_fence_get(syncobj);
+
+	if (head) {
+		struct dma_fence *found = head;
+		struct dma_fence_chain *c = to_dma_fence_chain(found);
+
+		if (c && c->base.seqno == point && c->fence == fence) {
+			chain_ref = found;
+		} else {
+			/*
+			 * Another submit may have chained a newer point on top
+			 * of ours: walk back to our exact chain node. If a
+			 * concurrent walk already pruned our signalled node,
+			 * `found` is the predecessor chain node to wait on.
+			 */
+			if (dma_fence_chain_find_seqno(&found, point) == 0 &&
+			    found) {
+				c = to_dma_fence_chain(found);
+				if (c && c->base.seqno == point &&
+				    c->fence == fence)
+					chain_ref = found;
+				else
+					prev = found;
+			} else {
+				dma_fence_put(found);
+			}
+		}
+		if (chain_ref) {
+			c = to_dma_fence_chain(chain_ref);
+			rcu_read_lock();
+			prev = dma_fence_get_rcu_safe(&c->prev);
+			rcu_read_unlock();
+		}
+	}
+
+	aurora_timeline_arm_inner(p, prealloc, fence, prev, chain_ref, point);
 }
 
 /*

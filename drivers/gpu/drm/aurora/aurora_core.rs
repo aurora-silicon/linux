@@ -3196,13 +3196,95 @@ mod tests {
         /* Large render (>= 1920x1080) latches proactively even at peak_pages == 0. */
         assert!(m5_tvb_should_latch(0, 1920, 1080));
         assert!(m5_tvb_should_latch(0, 2560, 1440));
-        /* Once latched, any drained, non-deferred, unpromoted pair promotes immediately. */
-        assert!(m5_tvb_should_promote(true, false, 0, true, false));
-        assert!(!m5_tvb_should_promote(false, false, 0, true, false));
-        assert!(!m5_tvb_should_promote(true, true, 0, true, false));
-        assert!(!m5_tvb_should_promote(true, false, 1, true, false));
-        assert!(!m5_tvb_should_promote(true, false, 0, false, false));
-        assert!(!m5_tvb_should_promote(true, false, 0, true, true));
+        /* Once latched and after the first render clears initial reset (`submitted > 0`), any
+         * drained, non-deferred, unpromoted pair promotes immediately; cheap guards short-circuit
+         * before evaluating `deferred` or touching firmware cache lines via `drained`. */
+        let mut drained_calls = 0u32;
+        assert!(m5_tvb_should_promote(
+            true,
+            false,
+            1,
+            0,
+            || false,
+            || {
+                drained_calls += 1;
+                true
+            }
+        ));
+        assert_eq!(drained_calls, 1);
+
+        let mut never_def = 0u32;
+        let mut never_drn = 0u32;
+        assert!(!m5_tvb_should_promote(
+            false,
+            false,
+            1,
+            0,
+            || {
+                never_def += 1;
+                false
+            },
+            || {
+                never_drn += 1;
+                true
+            },
+        ));
+        assert!(!m5_tvb_should_promote(
+            true,
+            true,
+            1,
+            0,
+            || {
+                never_def += 1;
+                false
+            },
+            || {
+                never_drn += 1;
+                true
+            },
+        ));
+        assert!(!m5_tvb_should_promote(
+            true,
+            false,
+            0,
+            0,
+            || {
+                never_def += 1;
+                false
+            },
+            || {
+                never_drn += 1;
+                true
+            },
+        ));
+        assert!(!m5_tvb_should_promote(
+            true,
+            false,
+            1,
+            1,
+            || {
+                never_def += 1;
+                false
+            },
+            || {
+                never_drn += 1;
+                true
+            },
+        ));
+        assert!(!m5_tvb_should_promote(
+            true,
+            false,
+            1,
+            0,
+            || true,
+            || {
+                never_drn += 1;
+                true
+            },
+        ));
+        assert_eq!(never_def, 0);
+        assert_eq!(never_drn, 0);
+        assert!(!m5_tvb_should_promote(true, false, 1, 0, || false, || false));
     }
 
     /// `ProgressTimeline` publishes `drm_aurora_queue_progress.completed_timeline` in strict
@@ -3248,6 +3330,60 @@ mod tests {
         tl.detach();
         assert_eq!(slot_a.retire_hardirq(s8, 1), 1);
         assert_eq!(page.completed_timeline, 7);
+    }
+
+    /// A cumulative point chained behind an untracked ordinary timeline point (e.g. a deferred
+    /// non-cumulative KICK A at T:1 followed by an empty sole-cumulative KICK B at T:2 using
+    /// the signalled stub) must wait for T:1 before publishing T:2 on `completed_timeline`,
+    /// while subsequent cumulative points (T:3) stay on the direct single-callback fast path.
+    #[test]
+    fn test_progress_timeline_waits_for_untracked_predecessor() {
+        use kernel::dma_fence::RawDmaFence;
+        let mut page = uapi::drm_aurora_queue_progress {
+            ring_cons: 0,
+            pad: 0,
+            completed_timeline: 0,
+        };
+        let syncobj = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(23, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (f1, s1) = ok!(slot.push(false));
+        let (f3, s3) = ok!(slot.push(false));
+
+        /* KICK A: ordinary (non-cumulative) timeline output T:1 backed by unsignalled f1. */
+        syncobj.add_point(ok!(kernel::dma_fence::FenceChain::new()), &f1, 1);
+        let chain1 = ok!(syncobj.fence_get());
+        assert!(!shim::fence_is_signaled(chain1.raw()));
+
+        /* KICK B: empty kick with signalled stub and sole cumulative output T:2. */
+        // SAFETY: `page` outlives `tl` and `tl.detach()` runs before `page` drops.
+        let tl = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page.completed_timeline) });
+        let stub = shim::fence_stub();
+        syncobj.add_point(ok!(kernel::dma_fence::FenceChain::new()), &stub, 2);
+        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &syncobj, &stub, 2);
+        let chain2 = ok!(syncobj.fence_get());
+        /* T:1 has not signalled: neither the syncobj chain nor completed_timeline may report 2. */
+        assert!(!shim::fence_is_signaled(chain2.raw()));
+        assert_eq!(page.completed_timeline, 0);
+
+        /* KICK C: normal cumulative output T:3 chained directly behind T:2 (fast path). */
+        syncobj.add_point(ok!(kernel::dma_fence::FenceChain::new()), &f3, 3);
+        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &syncobj, &f3, 3);
+        assert_eq!(page.completed_timeline, 0);
+
+        /* Retire T:1 (f1): chain1 signals via irq_work and completed_timeline advances to 2,
+         * while T:3 stays pending until f3 retires. */
+        assert_eq!(slot.retire_hardirq(s1, 1), 1);
+        ok!(shim::fence_wait(chain1.raw(), 1000));
+        ok!(shim::fence_wait(chain2.raw(), 1000));
+        assert_eq!(page.completed_timeline, 2);
+
+        /* Retire T:3 (f3): completed_timeline advances synchronously to 3. */
+        assert_eq!(slot.retire_hardirq(s3, 1), 1);
+        assert_eq!(page.completed_timeline, 3);
+        tl.detach();
     }
 
     /// Classic renders of different VMs run side by side unless either has mesh shading, and
@@ -6612,12 +6748,13 @@ mod tests {
         slot.abort_all(ECANCELED);
     }
 
-    /// Transitive `has_host_ts` tracking on a consumer queue (`ForeignTsWriters`), recomputation
-    /// of `FwWaits::has_host_ts()` in `settled()`, and `Deferred` `no_query_access` gating.
+    /// Transitive `has_host_ts` tracking on a consumer queue (`ForeignTsWriters`), out-of-order
+    /// slot retirement preservation via `OutFence` leaves, recomputation of `FwWaits::has_host_ts()`
+    /// in `settled()`, inline capacity bounds, and `Deferred` `no_query_access` gating.
     #[test]
     fn test_fw_wait_transitive_host_ts_and_settle() {
         use kernel::dma_fence::RawDmaFence;
-        use queue::{deferred_no_query_access, ForeignTsWriters, FwWaits, FW_WAITS};
+        use queue::{deferred_no_query_access, ForeignTsWriters, FwWaits, FOREIGN_TS_MAX};
         const VM: u32 = 12;
 
         /* Producer queue P exports a fence with pending host-written timestamps. */
@@ -6637,16 +6774,16 @@ mod tests {
         fence::export_source(&f_p, src_p);
 
         /* Consumer queue Q adopts P's fence with NO_QUERY_ACCESS and retains it in
-         * `ForeignTsWriters` when taking the firmware wait. */
+         * `ForeignTsWriters` without heap allocation. */
         let mut q_waits = FwWaits::new();
         assert!(q_waits.adopt(&f_p, VM, true));
         assert!(q_waits.has_host_ts());
         assert!(q_waits.settled(false, 0, src_p.gen));
         let mut q_foreign = ForeignTsWriters::new();
-        ok!(q_foreign.reserve_for(FW_WAITS));
+        assert!(q_foreign.can_record(&q_waits));
         let mut deps = [(0, 0, 0); 8];
         assert_eq!(q_waits.take(false, 0, &mut deps), 1);
-        q_foreign.record_from_reserved(&q_waits);
+        q_foreign.record(&q_waits);
 
         /* Subsequent query-reading submit on Q sees the pending foreign timestamp writer. */
         let pending = q_foreign.first_pending();
@@ -6654,8 +6791,8 @@ mod tests {
         assert_eq!(pending.as_ref().map(|f| f.raw()), Some(f_p.raw()));
         assert!(q_foreign.has_pending());
 
-        /* Queue Q's own exported source carries `has_host_ts = true` while P is pending,
-         * so a 3rd queue R with query access keeps a host wait instead of adopting in FW. */
+        /* Queue Q exports its own slot fence with `has_host_ts = slot_q.host_timestamps_pending()`
+         * (`false`) and arms its visible output fence over `[f_q1, snapshot_pending()]`. */
         let slot_q = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(32, 0, core::ptr::null_mut()),
             GFP_KERNEL,
@@ -6670,30 +6807,33 @@ mod tests {
                 render: true,
                 vm: VM,
                 gen: 7,
-                has_host_ts: slot_q.host_timestamps_pending() || q_foreign.has_pending(),
+                has_host_ts: slot_q.host_timestamps_pending(),
             },
         );
-        // SAFETY: `f_q1` holds a reference.
-        assert!(unsafe { fence::fw_source(f_q1.raw()) }.is_some_and(|s| s.has_host_ts));
+        let snap = q_foreign.snapshot_pending();
+        let foreign_f = ok!(snap[0].as_ref());
+        assert_eq!(foreign_f.raw(), f_p.raw());
+        let out_q1 = ok!(shim::OutFence::new()).arm(&[f_q1.raw(), foreign_f.raw()], None);
+
+        /* Out-of-order retirement: retire Q's slot BEFORE P's host write completes.
+         * Q's visible output fence must stay unsignalled until P retires, so a query-reading
+         * 3rd queue R still keeps a host wait instead of skipping Q's fence, while a
+         * non-query queue Q2 still adopts P in firmware without a host stall. */
+        assert_eq!(slot_q.retire_hardirq(s_q1, 1), 1);
+        assert!(shim::fence_is_signaled(f_q1.raw()));
+        assert!(!shim::fence_is_signaled(out_q1.raw()));
         let mut r_waits = FwWaits::new();
-        assert!(!r_waits.adopt(&f_q1, VM, false));
+        assert!(!r_waits.adopt(&out_q1, VM, false));
+        let mut q2_waits = FwWaits::new();
+        assert!(q2_waits.adopt(&out_q1, VM, true));
+        assert!(q2_waits.has_host_ts());
 
         /* Another FwWaits still holding f_p untaken (to verify settled() recomputes has_host_ts). */
         let mut untaken_waits = FwWaits::new();
         assert!(untaken_waits.adopt(&f_p, VM, true));
         assert!(untaken_waits.has_host_ts());
 
-        /* Once P's fence signals, Q's foreign writer clears, Q's next export has
-         * `has_host_ts = false`, and `FwWaits::settled()` clears `has_host_ts` on both
-         * untaken and already-taken channels. */
-        assert_eq!(slot_p.retire_hardirq(s_p, 1), 1);
-        assert!(q_foreign.first_pending().is_none());
-        assert!(!q_foreign.has_pending());
-        assert!(untaken_waits.settled(true, 0, src_p.gen));
-        assert!(!untaken_waits.has_host_ts());
-        assert!(q_waits.settled(false, 0, src_p.gen));
-        assert!(!q_waits.has_host_ts());
-
+        /* Push Q's second command before P retires, wrapped with P in out_q2. */
         let (f_q2, s_q2) = ok!(slot_q.push(false));
         fence::export_source(
             &f_q2,
@@ -6703,12 +6843,68 @@ mod tests {
                 render: true,
                 vm: VM,
                 gen: 7,
-                has_host_ts: slot_q.host_timestamps_pending() || q_foreign.has_pending(),
+                has_host_ts: slot_q.host_timestamps_pending(),
             },
         );
-        // SAFETY: `f_q2` holds a reference.
-        assert!(unsafe { fence::fw_source(f_q2.raw()) }.is_some_and(|s| !s.has_host_ts));
-        assert!(r_waits.adopt(&f_q2, VM, false));
+        let out_q2 = ok!(shim::OutFence::new()).arm(&[f_q2.raw(), f_p.raw()], None);
+
+        /* Once P's fence signals (after P's host timestamps are written), out_q1 signals,
+         * Q's foreign writer clears, out_q2 drops its signalled P leaf so even query-reading R
+         * adopts f_q2 in firmware, and `FwWaits::settled()` clears `has_host_ts`. */
+        assert_eq!(slot_p.retire_hardirq(s_p, 1), 1);
+        assert!(shim::fence_is_signaled(out_q1.raw()));
+        assert!(!shim::fence_is_signaled(out_q2.raw()));
+        assert!(q_foreign.first_pending().is_none());
+        assert!(!q_foreign.has_pending());
+        assert!(untaken_waits.settled(true, 0, src_p.gen));
+        assert!(!untaken_waits.has_host_ts());
+        assert!(q_waits.settled(false, 0, src_p.gen));
+        assert!(!q_waits.has_host_ts());
+        assert!(r_waits.adopt(&out_q2, VM, false));
+        assert!(!r_waits.has_host_ts());
+
+        /* Inline capacity guard: FOREIGN_TS_MAX distinct foreign contexts fit, a 4th unsignalled
+         * context is rejected by `can_record()` instead of being dropped, and updating an
+         * existing context still fits. */
+        let mut cap_foreign = ForeignTsWriters::new();
+        let mut cap_slots: KVec<kernel::sync::Arc<fence::StampSlot>> = KVec::new();
+        let mut cap_stamps: KVec<u64> = KVec::new();
+        for i in 0..=FOREIGN_TS_MAX {
+            let slot = ok!(kernel::sync::Arc::pin_init(
+                fence::StampSlot::new_with_base(40 + i as u32, 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            ));
+            let (f, s) = ok!(slot.push(true));
+            fence::export_source(
+                &f,
+                fence::FwSource {
+                    qid: 40 + i as u32,
+                    ts: 0x500 + i as u64,
+                    render: false,
+                    vm: VM,
+                    gen: 7,
+                    has_host_ts: true,
+                },
+            );
+            let mut w = FwWaits::new();
+            assert!(w.adopt(&f, VM, true));
+            if i < FOREIGN_TS_MAX {
+                assert!(cap_foreign.can_record(&w));
+                cap_foreign.record(&w);
+            } else {
+                assert!(!cap_foreign.can_record(&w));
+                assert!(w.first_host_ts_fence().is_some());
+                /* Retiring one existing context reopens a slot for the 4th writer. */
+                assert_eq!(ok!(cap_slots.first()).retire_hardirq(*ok!(cap_stamps.first()), 1), 1);
+                assert!(cap_foreign.can_record(&w));
+                cap_foreign.record(&w);
+            }
+            ok!(cap_slots.push(slot, GFP_KERNEL));
+            ok!(cap_stamps.push(s, GFP_KERNEL));
+        }
+        for (slot, s) in cap_slots.iter().zip(cap_stamps.iter()).skip(1) {
+            assert_eq!(slot.retire_hardirq(*s, 1), 1);
+        }
 
         /* Deferred worker `no_query_access` requires both KICK flag and per-compute flags. */
         let mut render_cmd = ring::DecodedCmd::zeroed();
@@ -6723,8 +6919,7 @@ mod tests {
         assert!(deferred_no_query_access(true, &[render_cmd.clone(), comp_nqa.clone()]));
         assert!(!deferred_no_query_access(true, &[render_cmd, comp_nqa, comp_qa]));
 
-        assert_eq!(slot_q.retire_hardirq(s_q2, 1), 2);
-        let _ = s_q1;
+        assert_eq!(slot_q.retire_hardirq(s_q2, 1), 1);
     }
 
     /// A compute kick's channel, as stock picks it (`compute_direct`, g17/runtime.rs:4040-4090).
