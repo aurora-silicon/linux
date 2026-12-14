@@ -140,6 +140,35 @@ impl<const N: usize> Lifetime<N> {
         }
         !busy || ready > self.reserve
     }
+    /// Maximum additional claims [`Self::admits`] will accept from the current state.
+    pub(crate) fn admissible(&self) -> u32 {
+        let mut available = 0u32;
+        let mut ready = 0u32;
+        let mut busy = false;
+        for (k, u) in self.units.iter().enumerate() {
+            if self.available(k) {
+                available += 1;
+            }
+            match u.state {
+                State::Fresh | State::Retired => {
+                    if self.ordered || self.available(k) {
+                        ready += 1;
+                    }
+                }
+                State::Preparing | State::Published => busy = true,
+                _ => {}
+            }
+        }
+        if self.reserve == 0 || available == 0 {
+            return available;
+        }
+        let by_reserve = if busy {
+            ready.saturating_sub(self.reserve)
+        } else {
+            1 + ready.saturating_sub(1).saturating_sub(self.reserve)
+        };
+        available.min(by_reserve)
+    }
     /// Monotonic publication sequence counter.
     pub(crate) fn sequence(&self) -> u64 {
         self.sequence
@@ -744,5 +773,34 @@ mod tests {
         assert!(l.available(0));
         assert!(!l.available(1));
         assert!(!l.available(3));
+    }
+    #[test]
+    fn admissible_matches_admits_across_idle_and_busy_states() {
+        let mut l = Lifetime::<6>::new(true).reserve(1);
+        // Idle with 6 fresh units: 1st admitted because !busy, then 4 more leaving 1 reserve.
+        assert_eq!(l.admissible(), 5);
+        assert!(l.claim(0) && l.publish_on(0, 0) && l.retire(0));
+        // 1 undisplaced retired + 5 fresh, idle: 4 claims admitted (1 head + 3 folded).
+        assert_eq!(l.admissible(), 4);
+        assert!(l.admits(0) && l.claim(1));
+        assert_eq!(l.admissible(), 3);
+        for k in 2..=4 {
+            assert!(l.admits(0) && l.claim(k));
+        }
+        assert_eq!(l.admissible(), 0);
+        assert!(!l.admits(0));
+        for k in 1..=4 {
+            l.cancel(k);
+        }
+        assert_eq!(l.admissible(), 4);
+        // With only 1 available unit and nothing in flight, 1 claim is still admitted for release.
+        for k in 1..=4 {
+            assert!(l.claim(k) && l.publish_on(k, 0));
+            l.abandon(k);
+        }
+        assert_eq!(l.admissible(), 1);
+        assert!(l.admits(0) && l.claim(5));
+        assert_eq!(l.admissible(), 0);
+        assert!(!l.admits(0));
     }
 }

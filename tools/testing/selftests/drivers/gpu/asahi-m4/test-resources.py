@@ -2271,6 +2271,325 @@ pub mod g16 {
         drop(occ_b);
     }
 
+    #[test]fn compute_prefix_sizing_respects_reserve_after_retirement(){
+        use g16::hw::sizes::COMPUTE_UNITS;
+        use g16::resources::ComputeArena;
+        use g16::slots::ComputeSlot;
+        let mut o=Objects::new();let mut s=Slots::new().unwrap();
+        let factory=g16::object::Factory;
+        let mut units=KVec::new();
+        for k in 0..COMPUTE_UNITS {
+            units.push(ComputeSlot::new(&mut o,&factory,k as u64,&crate::g16::object::test_unit_cmds(k as u64)).unwrap(),0).unwrap();
+        }
+        let prep=ComputeArena{compute:units,render:None,hw_slots:None,shared_uma:None};
+        let a=vm(6101);
+        let mask=prep.compute_slot_mask().unwrap();
+        // Retire one pipe-0 command so unit 0 holds the undisplaced retirement slot (63 units available).
+        let mut c0=Claims::new();
+        let k0=s.claim_compute_for_pipe(&prep,&mut c0,Some(a.id),0).unwrap().unwrap();
+        s.hold_compute_slot(k0,&a,&prep).unwrap();
+        s.publish(&mut c0).unwrap();
+        s.retire(&mut c0).unwrap();
+        // Across 3 consecutive attempts with a 63-command barrier-free batch, prefix sizing must
+        // plan the exact reserve-adjusted count (1 head + 61 folded = 62) with zero EAGAIN/rollback.
+        for _ in 0..3 {
+            assert_eq!(s.free_compute_in_mask_for_pipe(mask,0) as usize, COMPUTE_UNITS - 2);
+            let mut batch=Claims::new();
+            let head=s.claim_compute_for_pipe(&prep,&mut batch,Some(a.id),0).unwrap().expect("head claim");
+            s.hold_compute_slot(head,&a,&prep).unwrap();
+            let more=s.free_compute_in_mask_for_pipe(mask,0) as usize;
+            assert_eq!(more, COMPUTE_UNITS - 3, "reserve-adjusted fold count after head claim");
+            let planned=more.min(62);
+            for _ in 0..planned {
+                let k=s.claim_compute_for_pipe(&prep,&mut batch,Some(a.id),0).unwrap().expect("planned fold claim must never hit EAGAIN");
+                s.hold_compute_slot(k,&a,&prep).unwrap();
+            }
+            assert_eq!(batch.slot_count as usize, COMPUTE_UNITS - 2);
+            assert_eq!(s.free_compute_in_mask_for_pipe(mask,0), 0);
+            assert!(s.claim_compute_for_pipe(&prep,&mut batch,Some(a.id),0).unwrap().is_none());
+            s.publish(&mut batch).unwrap();
+            s.retire(&mut batch).unwrap();
+        }
+    }
+
+    #[test]fn pre_abort_peer_retirement_preserves_dirty_uma_record_protection(){
+        use g16::hw::sizes::{BASE_COMPUTE_SEEDS, COMPUTE_UNITS};
+        use g16::resources::{ComputeArena, SharedComputeUma};
+        use g16::slots::ComputeSlot;
+        let mut o=Objects::new();let mut s=Slots::new().unwrap();
+        let factory=g16::object::Factory;
+        let v=vm(6102);
+        let (bind_v,live_v,_)=g16::vm::test_live_token();
+        let uma0=SharedComputeUma::new(&factory,&bind_v,&v.vm,&live_v,0,0,BASE_COMPUTE_SEEDS).unwrap();
+        drop(bind_v);
+        let mut uv=KVec::new();
+        for k in 0..COMPUTE_UNITS {
+            uv.push(ComputeSlot::new(&mut o,&factory,k as u64,&crate::g16::object::test_unit_cmds(k as u64)).unwrap(),0).unwrap();
+        }
+        let prep0=ComputeArena{compute:uv,render:None,hw_slots:None,shared_uma:Some(uma0.clone())};
+        let b=vm(6103);
+        let (bind_b,live_b,_)=g16::vm::test_live_token();
+        let uma1=SharedComputeUma::new(&factory,&bind_b,&b.vm,&live_b,1,0,BASE_COMPUTE_SEEDS).unwrap();
+        drop(bind_b);
+        let mut ub=KVec::new();
+        for k in 0..COMPUTE_UNITS {
+            ub.push(ComputeSlot::new(&mut o,&factory,k as u64,&crate::g16::object::test_unit_cmds(k as u64)).unwrap(),0).unwrap();
+        }
+        let prep1=ComputeArena{compute:ub,render:None,hw_slots:None,shared_uma:Some(uma1.clone())};
+        // Two pipes publish flights sharing record 0 on hardware compute UMA slot 0.
+        let rec0=s.bind_compute_uma(&uma0).unwrap().expect("initial rec 0");
+        assert_eq!(rec0, 0);
+        let mut cp0=Claims::new();
+        let kp0=s.claim_compute_for_pipe(&prep0,&mut cp0,Some(v.id),0).unwrap().unwrap();
+        cp0.compute_pipe=0;cp0.uma_rec=rec0 as u8;cp0.uma_slot=0;
+        s.hold_compute_slot(kp0,&v,&prep0).unwrap();
+        s.publish(&mut cp0).unwrap();
+        s.note_compute_uma_published(&cp0,&uma0,1);
+        let rec_peer=s.bind_compute_uma(&uma0).unwrap().expect("live shared rec 0 for pipe 1 peer");
+        assert_eq!(rec_peer, 0);
+        let mut cp1=Claims::new();
+        let kp1=s.claim_compute_for_pipe(&prep0,&mut cp1,Some(v.id),1).unwrap().unwrap();
+        cp1.compute_pipe=1;cp1.uma_rec=rec_peer as u8;cp1.uma_slot=0;
+        s.hold_compute_slot(kp1,&v,&prep0).unwrap();
+        s.publish(&mut cp1).unwrap();
+        s.note_compute_uma_published(&cp1,&uma0,1);
+        // Pipe 0 aborts on record 0; then the pre-abort pipe-1 peer retires cleanly.
+        s.abandon(&mut cp0);
+        assert!(s.compute_uma_quarantined(1u32 << 0));
+        s.retire(&mut cp1).unwrap();
+        s.retire_compute_uma(&cp1,&uma0,1);
+        // Bystander on slot 1 retires cleanly on pipe 0 to release slot 0's abandonment.
+        let rec_b=s.bind_compute_uma(&uma1).unwrap().unwrap();
+        let mut cb=Claims::new();
+        let kb=s.claim_compute_for_pipe(&prep1,&mut cb,Some(b.id),0).unwrap().unwrap();
+        cb.compute_pipe=0;cb.uma_rec=rec_b as u8;cb.uma_slot=1;
+        s.hold_compute_slot(kb,&b,&prep1).unwrap();
+        s.publish(&mut cb).unwrap();
+        s.note_compute_uma_published(&cb,&uma1,1);
+        s.retire(&mut cb).unwrap();
+        s.retire_compute_uma(&cb,&uma1,1);
+        assert!(!s.compute_uma_quarantined(1u32 << 0));
+        // Dirty bit for record 0 must still be set: next bind must choose record 1, and aborting
+        // record 1 must permanently quarantine slot 0 so bind_compute_uma cannot rebind record 0.
+        let v2=vm(6104);
+        let (bind_v2,live_v2,_)=g16::vm::test_live_token();
+        let uma0_b=SharedComputeUma::new(&factory,&bind_v2,&v2.vm,&live_v2,0,0,BASE_COMPUTE_SEEDS).unwrap();
+        drop(bind_v2);
+        let mut uv2=KVec::new();
+        for k in 0..COMPUTE_UNITS {
+            uv2.push(ComputeSlot::new(&mut o,&factory,k as u64,&crate::g16::object::test_unit_cmds(k as u64)).unwrap(),0).unwrap();
+        }
+        let prep0_b=ComputeArena{compute:uv2,render:None,hw_slots:None,shared_uma:Some(uma0_b.clone())};
+        let rec1=s.bind_compute_uma(&uma0_b).unwrap().expect("clean rec 1");
+        assert_eq!(rec1, 1);
+        let mut c2=Claims::new();
+        let k2=s.claim_compute_for_pipe(&prep0_b,&mut c2,Some(v2.id),0).unwrap().unwrap();
+        c2.compute_pipe=0;c2.uma_rec=rec1 as u8;c2.uma_slot=0;
+        s.hold_compute_slot(k2,&v2,&prep0_b).unwrap();
+        s.publish(&mut c2).unwrap();
+        s.note_compute_uma_published(&c2,&uma0_b,1);
+        s.abandon(&mut c2);
+        // Even after another bystander retires on pipe 0, slot 0 stays permanently quarantined.
+        let rec_b2=s.bind_compute_uma(&uma1).unwrap().unwrap();
+        let mut cb2=Claims::new();
+        let kb2=s.claim_compute_for_pipe(&prep1,&mut cb2,Some(b.id),0).unwrap().unwrap();
+        cb2.compute_pipe=0;cb2.uma_rec=rec_b2 as u8;cb2.uma_slot=1;
+        s.hold_compute_slot(kb2,&b,&prep1).unwrap();
+        s.publish(&mut cb2).unwrap();
+        s.note_compute_uma_published(&cb2,&uma1,1);
+        s.retire(&mut cb2).unwrap();
+        s.retire_compute_uma(&cb2,&uma1,1);
+        assert!(s.compute_uma_quarantined(1u32 << 0), "pre-abort peer must not erase rec 0 dirty bit");
+        let v3=vm(6105);
+        let (bind_v3,live_v3,_)=g16::vm::test_live_token();
+        let uma0_c=SharedComputeUma::new(&factory,&bind_v3,&v3.vm,&live_v3,0,0,BASE_COMPUTE_SEEDS).unwrap();
+        drop(bind_v3);
+        assert!(s.bind_compute_uma(&uma0_c).is_err(), "bind_compute_uma must not rebind dirty rec 0");
+    }
+
+    #[test]fn repeated_aborts_deduplicate_uma_leases_and_release_cleanly_on_drop_or_overwrite(){
+        use g16::hw::sizes::{BASE_COMPUTE_SEEDS, COMPUTE_UNITS};
+        use g16::resources::{ComputeArena, SharedComputeUma};
+        use g16::slots::ComputeSlot;
+        let mut o=Objects::new();
+        let factory=g16::object::Factory;
+        // Part A: two aborted flights sharing the same manager must not leak Arc references.
+        let v=vm(6110);
+        let (bind_v,live_v,_)=g16::vm::test_live_token();
+        let uma_a=SharedComputeUma::new(&factory,&bind_v,&v.vm,&live_v,0,0,BASE_COMPUTE_SEEDS).unwrap();
+        drop(bind_v);
+        let lease_a=uma_a.uma_lease.clone();
+        let mut uv=KVec::new();
+        for k in 0..COMPUTE_UNITS {
+            uv.push(ComputeSlot::new(&mut o,&factory,k as u64,&crate::g16::object::test_unit_cmds(k as u64)).unwrap(),0).unwrap();
+        }
+        let prep_a=ComputeArena{compute:uv,render:None,hw_slots:None,shared_uma:Some(uma_a.clone())};
+        {
+            let mut s=Slots::new().unwrap();
+            let rec0=s.bind_compute_uma(&uma_a).unwrap().unwrap();
+            let mut c0=Claims::new();
+            let k0=s.claim_compute_for_pipe(&prep_a,&mut c0,Some(v.id),0).unwrap().unwrap();
+            c0.compute_pipe=0;c0.uma_rec=rec0 as u8;c0.uma_slot=0;
+            s.hold_compute_slot(k0,&v,&prep_a).unwrap();
+            s.publish(&mut c0).unwrap();
+            s.note_compute_uma_published(&c0,&uma_a,1);
+            let rec1=s.bind_compute_uma(&uma_a).unwrap().unwrap();
+            assert_eq!(rec1, rec0);
+            let mut c1=Claims::new();
+            let k1=s.claim_compute_for_pipe(&prep_a,&mut c1,Some(v.id),1).unwrap().unwrap();
+            c1.compute_pipe=1;c1.uma_rec=rec1 as u8;c1.uma_slot=0;
+            s.hold_compute_slot(k1,&v,&prep_a).unwrap();
+            s.publish(&mut c1).unwrap();
+            s.note_compute_uma_published(&c1,&uma_a,1);
+            s.abandon(&mut c0);
+            s.abandon(&mut c1);
+            // Distinct slot ownership holds only one deduplicated copy each inside Slots.
+            drop(prep_a);
+            assert_eq!(sync::Arc::strong_count(&uma_a), 2, "deduplicated manager ref in Slots");
+            assert_eq!(sync::Arc::strong_count(&lease_a), 3, "local + uma_a + deduplicated lease ref");
+        }
+        // Dropping Slots releases both manager and lease completely (zero leaked strong counts).
+        assert_eq!(sync::Arc::strong_count(&uma_a), 1, "manager refcount clean after Slots drop");
+        drop(uma_a);
+        assert_eq!(sync::Arc::strong_count(&lease_a), 1, "lease refcount clean after Slots drop");
+
+        // Part B: two distinct managers aborting consecutively stay retained until Slots drops,
+        // and a clean post-abort overwrite on a once-aborted slot releases the prior aborted lease.
+        let v1=vm(6111);
+        let (b1,l1,_)=g16::vm::test_live_token();
+        let uma1=SharedComputeUma::new(&factory,&b1,&v1.vm,&l1,0,0,BASE_COMPUTE_SEEDS).unwrap();
+        drop(b1);
+        let lease1=uma1.uma_lease.clone();
+        let v2=vm(6112);
+        let (b2,l2,_)=g16::vm::test_live_token();
+        let uma2=SharedComputeUma::new(&factory,&b2,&v2.vm,&l2,0,0,BASE_COMPUTE_SEEDS).unwrap();
+        drop(b2);
+        let lease2=uma2.uma_lease.clone();
+        let vb=vm(6113);
+        let (bb,lb,_)=g16::vm::test_live_token();
+        let umab=SharedComputeUma::new(&factory,&bb,&vb.vm,&lb,1,0,BASE_COMPUTE_SEEDS).unwrap();
+        drop(bb);
+        let mut u1=KVec::new();let mut u2=KVec::new();let mut ub=KVec::new();
+        for k in 0..COMPUTE_UNITS {
+            u1.push(ComputeSlot::new(&mut o,&factory,k as u64,&crate::g16::object::test_unit_cmds(k as u64)).unwrap(),0).unwrap();
+            u2.push(ComputeSlot::new(&mut o,&factory,k as u64,&crate::g16::object::test_unit_cmds(k as u64)).unwrap(),0).unwrap();
+            ub.push(ComputeSlot::new(&mut o,&factory,k as u64,&crate::g16::object::test_unit_cmds(k as u64)).unwrap(),0).unwrap();
+        }
+        let prep1=ComputeArena{compute:u1,render:None,hw_slots:None,shared_uma:Some(uma1.clone())};
+        let prep2=ComputeArena{compute:u2,render:None,hw_slots:None,shared_uma:Some(uma2.clone())};
+        let prepb=ComputeArena{compute:ub,render:None,hw_slots:None,shared_uma:Some(umab.clone())};
+        {
+            let mut s=Slots::new().unwrap();
+            // Abort uma1 on slot 0 rec 0, release slot 0 via bystander on slot 1.
+            let r1=s.bind_compute_uma(&uma1).unwrap().unwrap();
+            let mut c1=Claims::new();
+            let k1=s.claim_compute_for_pipe(&prep1,&mut c1,Some(v1.id),0).unwrap().unwrap();
+            c1.compute_pipe=0;c1.uma_rec=r1 as u8;c1.uma_slot=0;
+            s.hold_compute_slot(k1,&v1,&prep1).unwrap();
+            s.publish(&mut c1).unwrap();
+            s.note_compute_uma_published(&c1,&uma1,1);
+            s.abandon(&mut c1);
+            drop(prep1);
+            let rb=s.bind_compute_uma(&umab).unwrap().unwrap();
+            let mut cb=Claims::new();
+            let kb=s.claim_compute_for_pipe(&prepb,&mut cb,Some(vb.id),0).unwrap().unwrap();
+            cb.compute_pipe=0;cb.uma_rec=rb as u8;cb.uma_slot=1;
+            s.hold_compute_slot(kb,&vb,&prepb).unwrap();
+            s.publish(&mut cb).unwrap();
+            s.note_compute_uma_published(&cb,&umab,1);
+            s.retire(&mut cb).unwrap();
+            s.retire_compute_uma(&cb,&umab,1);
+            // Both uma1 and lease1 stay explicitly retained until slot 0 is cleanly overwritten.
+            assert_eq!(sync::Arc::strong_count(&uma1), 2);
+            // Clean post-abort retirement of uma2 on slot 0 rec 1 releases uma1 + lease1.
+            let r2=s.bind_compute_uma(&uma2).unwrap().unwrap();
+            assert_ne!(r2, r1);
+            let mut c2=Claims::new();
+            let k2=s.claim_compute_for_pipe(&prep2,&mut c2,Some(v2.id),0).unwrap().unwrap();
+            c2.compute_pipe=0;c2.uma_rec=r2 as u8;c2.uma_slot=0;
+            s.hold_compute_slot(k2,&v2,&prep2).unwrap();
+            s.publish(&mut c2).unwrap();
+            s.note_compute_uma_published(&c2,&uma2,1);
+            s.retire(&mut c2).unwrap();
+            s.retire_compute_uma(&c2,&uma2,1);
+            drop(prep2);
+            assert_eq!(sync::Arc::strong_count(&uma1), 1, "clean overwrite releases prior aborted manager");
+            assert_eq!(sync::Arc::strong_count(&lease1), 2, "only local + uma1 hold lease1");
+            assert_eq!(sync::Arc::strong_count(&uma2), 1, "clean manager dropped on retire");
+            assert_eq!(sync::Arc::strong_count(&lease2), 3, "local + uma2 + retained_uma hold lease2");
+            drop(prepb);
+        }
+        drop(uma1);
+        drop(uma2);
+        assert_eq!(sync::Arc::strong_count(&lease1), 1);
+        assert_eq!(sync::Arc::strong_count(&lease2), 1);
+
+        // Part C: two distinct managers aborting consecutively on slot 0 both stay retained until
+        // Slots drops (permanent quarantine), with zero leaked references afterward.
+        let v3=vm(6114);
+        let (b3,l3,_)=g16::vm::test_live_token();
+        let uma3=SharedComputeUma::new(&factory,&b3,&v3.vm,&l3,0,0,BASE_COMPUTE_SEEDS).unwrap();
+        drop(b3);
+        let lease3=uma3.uma_lease.clone();
+        let v4=vm(6115);
+        let (b4,l4,_)=g16::vm::test_live_token();
+        let uma4=SharedComputeUma::new(&factory,&b4,&v4.vm,&l4,0,0,BASE_COMPUTE_SEEDS).unwrap();
+        drop(b4);
+        let lease4=uma4.uma_lease.clone();
+        let mut u3=KVec::new();let mut u4=KVec::new();let mut ub2=KVec::new();
+        for k in 0..COMPUTE_UNITS {
+            u3.push(ComputeSlot::new(&mut o,&factory,k as u64,&crate::g16::object::test_unit_cmds(k as u64)).unwrap(),0).unwrap();
+            u4.push(ComputeSlot::new(&mut o,&factory,k as u64,&crate::g16::object::test_unit_cmds(k as u64)).unwrap(),0).unwrap();
+            ub2.push(ComputeSlot::new(&mut o,&factory,k as u64,&crate::g16::object::test_unit_cmds(k as u64)).unwrap(),0).unwrap();
+        }
+        let prep3=ComputeArena{compute:u3,render:None,hw_slots:None,shared_uma:Some(uma3.clone())};
+        let prep4=ComputeArena{compute:u4,render:None,hw_slots:None,shared_uma:Some(uma4.clone())};
+        let prepb2=ComputeArena{compute:ub2,render:None,hw_slots:None,shared_uma:Some(umab.clone())};
+        {
+            let mut s=Slots::new().unwrap();
+            let r3=s.bind_compute_uma(&uma3).unwrap().unwrap();
+            let mut c3=Claims::new();
+            let k3=s.claim_compute_for_pipe(&prep3,&mut c3,Some(v3.id),0).unwrap().unwrap();
+            c3.compute_pipe=0;c3.uma_rec=r3 as u8;c3.uma_slot=0;
+            s.hold_compute_slot(k3,&v3,&prep3).unwrap();
+            s.publish(&mut c3).unwrap();
+            s.note_compute_uma_published(&c3,&uma3,1);
+            s.abandon(&mut c3);
+            drop(prep3);
+            let rb=s.bind_compute_uma(&umab).unwrap().unwrap();
+            let mut cb=Claims::new();
+            let kb=s.claim_compute_for_pipe(&prepb2,&mut cb,Some(vb.id),0).unwrap().unwrap();
+            cb.compute_pipe=0;cb.uma_rec=rb as u8;cb.uma_slot=1;
+            s.hold_compute_slot(kb,&vb,&prepb2).unwrap();
+            s.publish(&mut cb).unwrap();
+            s.note_compute_uma_published(&cb,&umab,1);
+            s.retire(&mut cb).unwrap();
+            s.retire_compute_uma(&cb,&umab,1);
+            let r4=s.bind_compute_uma(&uma4).unwrap().unwrap();
+            assert_ne!(r4, r3);
+            let mut c4=Claims::new();
+            let k4=s.claim_compute_for_pipe(&prep4,&mut c4,Some(v4.id),0).unwrap().unwrap();
+            c4.compute_pipe=0;c4.uma_rec=r4 as u8;c4.uma_slot=0;
+            s.hold_compute_slot(k4,&v4,&prep4).unwrap();
+            s.publish(&mut c4).unwrap();
+            s.note_compute_uma_published(&c4,&uma4,1);
+            s.abandon(&mut c4);
+            drop(prep4);
+            assert!(s.compute_uma_quarantined(1u32 << 0));
+            assert_eq!(sync::Arc::strong_count(&uma3), 2, "first aborted manager stays pinned");
+            assert_eq!(sync::Arc::strong_count(&uma4), 2, "second aborted manager stays pinned");
+            assert_eq!(sync::Arc::strong_count(&lease3), 3, "first aborted lease stays pinned");
+            assert_eq!(sync::Arc::strong_count(&lease4), 3, "second aborted lease stays pinned");
+            drop(prepb2);
+        }
+        assert_eq!(sync::Arc::strong_count(&uma3), 1);
+        assert_eq!(sync::Arc::strong_count(&uma4), 1);
+        drop(uma3);
+        drop(uma4);
+        assert_eq!(sync::Arc::strong_count(&lease3), 1);
+        assert_eq!(sync::Arc::strong_count(&lease4), 1);
+    }
+
     #[test]fn offlock_scrub_cleans_displaced_slot_and_skips_sync_scrub_on_same_vm_claim(){
         let mut o=Objects::new();let mut s=Slots::new().unwrap();let arena=arenas(&mut o);
         let render=sync::Arc::new(arena.render,0).unwrap();
@@ -2465,7 +2784,8 @@ pub mod g16 {
             vm::VmState{id:1,slot:1,generation:1,vm:vm::MockVm::new()},0,
         ).unwrap();
         let mut s=Slots::new().unwrap();
-        assert_eq!(s.free_compute_in(hw::sizes::COMPUTE_UNITS),hw::sizes::COMPUTE_UNITS as u32);
+        // COMPUTE_RESERVE = 1 keeps one available unit idle while compute is in flight.
+        assert_eq!(s.free_compute_in(hw::sizes::COMPUTE_UNITS),(hw::sizes::COMPUTE_UNITS-1) as u32);
         // Claim 4 units into one Claims for a compute horizon, publish, and retire in order.
         let mut claims=Claims::new();
         for i in 0..4 {
@@ -2474,7 +2794,7 @@ pub mod g16 {
             assert_eq!(claims.slot_count,(i+1) as u32);
             assert_eq!(claims.slot[i],k as u32);
         }
-        assert_eq!(s.free_compute_in(hw::sizes::COMPUTE_UNITS),(hw::sizes::COMPUTE_UNITS-4) as u32);
+        assert_eq!(s.free_compute_in(hw::sizes::COMPUTE_UNITS),(hw::sizes::COMPUTE_UNITS-5) as u32);
         s.hold_vm(&claims,&a).unwrap();
         s.hold_arenas(&claims,&prep);
         s.publish(&mut claims).unwrap();
@@ -2483,14 +2803,14 @@ pub mod g16 {
         assert_eq!(s.compute_published(),0);
         // Unit 3 (the newest retired) holds the displacement slot; COMPUTE_RESERVE = 1 keeps one
         // available unit idle while compute is in flight, so a batch claims COMPUTE_UNITS - 2.
-        assert_eq!(s.free_compute_in(hw::sizes::COMPUTE_UNITS),(hw::sizes::COMPUTE_UNITS-1) as u32);
+        assert_eq!(s.free_compute_in(hw::sizes::COMPUTE_UNITS),(hw::sizes::COMPUTE_UNITS-2) as u32);
         // Claiming all admitted units then releasing restores availability cleanly.
         let mut batch=Claims::new();
         while s.claim_compute_for(&prep,&mut batch,Some(a.id)).unwrap().is_some() {}
         assert_eq!(batch.slot_count as usize,hw::sizes::COMPUTE_UNITS-2);
-        assert_eq!(s.free_compute_in(hw::sizes::COMPUTE_UNITS),1);
+        assert_eq!(s.free_compute_in(hw::sizes::COMPUTE_UNITS),0);
         s.release(&mut batch);
-        assert_eq!(s.free_compute_in(hw::sizes::COMPUTE_UNITS),(hw::sizes::COMPUTE_UNITS-1) as u32);
+        assert_eq!(s.free_compute_in(hw::sizes::COMPUTE_UNITS),(hw::sizes::COMPUTE_UNITS-2) as u32);
     }
 
     #[test]fn multi_pass_render_batch_claims_ordered_retirement_and_publish_batch(){
