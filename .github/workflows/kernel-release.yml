@@ -178,12 +178,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             bc bison flex libelf-dev libssl-dev libdw-dev zlib1g-dev cmake \
             ccache cpio kmod rsync zstd xz-utils python3 \
-            fakeroot libarchive-tools
-
-      - name: Install makepkg (for make pacman-pkg)
-        continue-on-error: true
-        # makepkg looks pacman up at start and exits without it.
-        run: sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 makepkg pacman-package-manager
+            fakeroot libarchive-tools bsdextrautils makepkg pacman-package-manager
+          command -v hexdump
+          command -v makepkg
+          command -v pacman
 
       - name: Install Rust
         run: |
@@ -391,6 +389,11 @@ jobs:
           artifact-ids: ${{ needs.build.outputs.artifact || 'missing' }}
           path: dist
 
+      - name: Verify the downloaded release contents
+        env:
+          PKGBASE: ${{ needs.plan.outputs.pkgbase }}
+        run: bash .github/scripts/kernel-smoke-packages.sh dist "$PKGBASE"
+
       - name: Check shard logs against the built kernel
         shell: bash
         env:
@@ -471,7 +474,7 @@ jobs:
 
           Modules are signed with a key generated for this build only and discarded after it (certificate: \`module-signing-cert-$krel.der\`). These are not the lab-signed fleet kits.
 
-          Assets: \`Image-$krel.gz\`, \`modules-$krel.tar.zst\` (/lib/modules tree), \`dtbs-$krel.tar.zst\`, \`config-$krel\`, \`System.map-$krel\`, Arch packages (\`make pacman-pkg\`, when they built) and \`SHA256SUMS\`.
+          Assets: \`Image-$krel.gz\`, \`modules-$krel.tar.zst\` (/lib/modules tree), \`dtbs-$krel.tar.zst\`, \`config-$krel\`, \`System.map-$krel\`, Arch runtime and headers packages, and \`SHA256SUMS\`.
 
           Build: $RUN_URL
           EOF
