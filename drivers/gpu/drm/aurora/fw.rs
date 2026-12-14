@@ -6770,6 +6770,9 @@ impl Firmware {
                 wr64(0x21068, low);
             }
             if advance {
+                /* Apply any active CLPC low-power GPU cap while holding `sksm_tx` (after the
+                 * submission's slot fence is live), serialized against `run_m5_gating_idle()`. */
+                self.service_m5_power_cap(false);
                 wr64(0x4090, tag + 0x10);
                 wr64(0x4098, 1);
                 /* Hold G17_GATING_HOLD persistently across doorbell & active compute work */
@@ -6850,6 +6853,9 @@ impl Firmware {
                 first,
             );
         }
+        if self.spec.is_m5_family() {
+            self.service_m5_power_cap(false);
+        }
         Self::publish_work_prod(&mut tx, ch, (prod + 1) & 0xff);
     }
 
@@ -6876,6 +6882,9 @@ impl Firmware {
         unsafe {
             Self::write_work_slot(tx.work_rings[ch_fs], p_fs, fs_qva, 1, fs_qid, fs_end, first);
             Self::write_work_slot(tx.work_rings[ch_ta], p_ta, ta_qva, 0, ta_qid, ta_end, first);
+        }
+        if self.spec.is_m5_family() {
+            self.service_m5_power_cap(false);
         }
         Self::publish_work_prod(&mut tx, ch_fs, (p_fs + 1) & 0xff);
         Self::publish_work_prod(&mut tx, ch_ta, (p_ta + 1) & 0xff);
@@ -6905,6 +6914,7 @@ impl Firmware {
             Self::write_work_slot(tx.work_rings[ch], p0, fs_qva, 2, fs_qid, fs_end, first);
             Self::write_work_slot(tx.work_rings[ch], p1, ta_qva, 2, ta_qid, ta_end, first);
         }
+        self.service_m5_power_cap(false);
         Self::publish_work_prod(&mut tx, ch, (p0 + 2) & 0xff);
     }
 
@@ -6927,15 +6937,13 @@ impl Firmware {
         }
     }
 
-    /// Lockless hot-path CLPC GPU demand poke (lifts DCS memory & fabric floor) and M5
-    /// low-power GPU cap propagation (`status_config` power target with Region C fallback).
+    /// Lockless hot-path CLPC GPU demand poke (lifts DCS memory & fabric floor). M5 low-power
+    /// GPU cap propagation runs under `sksm_tx` at publication time so `run_m5_gating_idle()`
+    /// cannot race ahead of publication and restore the power target.
     #[inline]
     pub(crate) fn poke_clpc(&self) {
         let p = self.clpc_ctx.load(Ordering::Acquire) as usize as *mut shim::ClpcCtx;
         shim::clpc_poke(p);
-        if self.spec.is_m5_family() {
-            self.service_m5_power_cap(false);
-        }
     }
 
     /// Apply or restore CLPC's low-power GPU cap on M5 (`drm/asahi` `d66564acbf5f`, `#5738`).
@@ -7384,6 +7392,9 @@ impl Firmware {
                     wr64(0x21068, low);
                 }
             }
+            /* Apply any active CLPC low-power cap under `sksm_tx` before ringing the doorbell so
+             * `run_m5_gating_idle()` cannot observe zero in-flight work and undo it. */
+            self.service_m5_power_cap(false);
             for qid in [fs_qid, ta_qid] {
                 let tag = 0x0020_0800_0002_1008u64 | (u64::from(qid) << 44);
                 wr64(0x4090, tag + 0x10);
@@ -7423,6 +7434,9 @@ impl Firmware {
             let wr64 = |off: usize, val: u64| {
                 core::ptr::write_volatile(self.sgx_base.add(off).cast::<u64>(), val);
             };
+            /* Apply any active CLPC low-power cap under `sksm_tx` before ringing the doorbell so
+             * `run_m5_gating_idle()` cannot observe zero in-flight work and undo it. */
+            self.service_m5_power_cap(false);
             for qid in [fs_qid, ta_qid] {
                 let tag = 0x0020_0800_0002_1008u64 | (u64::from(qid) << 44);
                 wr64(0x4090, tag + 0x10);
