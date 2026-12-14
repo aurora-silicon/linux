@@ -57,6 +57,7 @@ pub(crate) const PROBE: Config = Config {
         deflake: crate::g17::fw::render::Deflake::TWO_CLUSTERS,
         compute_blocks: crate::g17::fw::freelist::COMPUTE_BLOCKS,
     },
+    feed_policy: &crate::g17::feed::Policy::M5,
 };
 
 /// The J813 on the M5 graph: [`PROBE`] with the GPU's identity and the J813 board. It runs

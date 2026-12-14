@@ -96,6 +96,7 @@ const BASE: Config = Config {
         deflake: fw::render::Deflake::TWO_CLUSTERS,
         compute_blocks: fw::freelist::COMPUTE_BLOCKS,
     },
+    feed_policy: &crate::g17::feed::Policy::DEFAULT,
 };
 
 /// Chip identifier written to the hardware data.

@@ -303,6 +303,8 @@ pub(crate) struct Config {
     pub(crate) firmware: fw::variant::Firmware,
     /// Layouts of the command buffers that follow the GPU's core layout.
     pub(crate) core_layout: CoreLayout,
+    /// CPU feed policy for this SoC configuration.
+    pub(crate) feed_policy: &'static feed::Policy,
 }
 
 /// Layouts of the firmware command buffers that follow a SoC's GPU core layout.
@@ -2421,11 +2423,7 @@ impl Gpu {
         // Firmware command timestamps count the system time base at its own 24 MHz, not at
         // the CPU counter's rate (CNTFRQ_EL0 is 1 GHz on T6040 and T8140).
         let feed = feed::Feed::new(
-            if m5 {
-                &feed::Policy::M5
-            } else {
-                &feed::Policy::DEFAULT
-            },
+            cfg.feed_policy,
             crate::hw::t8140::resources::COMMAND_TIMESTAMP_HZ,
         )?;
         let alternate = cfg.core_layout.cores.is_some_and(|(clusters, cores)| {

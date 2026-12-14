@@ -85,6 +85,7 @@ const BASE: Config = Config {
         deflake: crate::g17::fw::render::Deflake::ONE_CLUSTER,
         compute_blocks: crate::g17::fw::freelist::COMPUTE_BLOCKS,
     },
+    feed_policy: &crate::g17::feed::Policy::DEFAULT,
 };
 
 /// J700 on the common macOS 27.2 graph. Only the exactly identified 26B123 image selects it;
@@ -99,6 +100,7 @@ const CONFIG_26B123: Config = Config {
     region_c: None,
     m5: Some(&crate::g17::fw::m5::initdata::J700_26B123),
     firmware: crate::g17::fw::variant::Firmware::Identified(&[BUILD_26B123]),
+    feed_policy: &crate::g17::feed::Policy::M5,
     ..BASE
 };
 

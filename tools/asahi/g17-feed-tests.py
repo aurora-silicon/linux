@@ -45,8 +45,28 @@ def item(source, signature):
 def build_harness(mutation=None):
     feed_src = (G17 / 'feed.rs').read_text()
     comp_src = (G17 / 'completion.rs').read_text()
+    mod_src = (G17 / 'mod.rs').read_text()
 
     assert 'feed.note_pass(self.context_id,' in comp_src, 'expected per-context note_pass call'
+    assert "pub(crate) feed_policy: &'static feed::Policy," in mod_src, (
+        'expected Config::feed_policy field in g17/mod.rs'
+    )
+    assert 'feed::Feed::new(\n            cfg.feed_policy,' in mod_src, (
+        'expected Feed::new(cfg.feed_policy, ...) in g17/mod.rs'
+    )
+    assert 'chip_id' not in feed_src, 'feed.rs must not branch on chip_id'
+    for hw_file, expected in (
+        ('t6040.rs', '&crate::g17::feed::Policy::DEFAULT'),
+        ('t6041.rs', '&crate::g17::feed::Policy::DEFAULT'),
+        ('t6050.rs', '&crate::g17::feed::Policy::M5'),
+        ('t8140.rs', '&crate::g17::feed::Policy::DEFAULT'),
+        ('t8140.rs', '&crate::g17::feed::Policy::M5'),
+        ('t8142.rs', '&crate::g17::feed::Policy::M5'),
+    ):
+        hw_src = (G17.parent / 'hw' / hw_file).read_text()
+        assert f'feed_policy: {expected},' in hw_src, (
+            f'expected {hw_file} to set feed_policy: {expected}'
+        )
 
     consts = []
     for name in (

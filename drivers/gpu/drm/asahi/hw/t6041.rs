@@ -63,6 +63,7 @@ pub(super) const BASE: Config = Config {
         deflake: fw::render::Deflake::FOUR_CLUSTERS,
         compute_blocks: 160,
     },
+    feed_policy: &crate::g17::feed::Policy::DEFAULT,
 };
 
 /// The 40-core M4 Max. 25F84 runs this configuration; 25G83 runs [`CONFIG_25G83`], 26B123 runs

@@ -148,6 +148,7 @@ pub(crate) const CONFIG: Config = Config {
         deflake: crate::g17::fw::render::Deflake::TWO_CLUSTERS,
         compute_blocks: crate::g17::fw::freelist::COMPUTE_BLOCKS,
     },
+    feed_policy: &crate::g17::feed::Policy::M5,
 };
 
 /// M5 Max: ID variant 4, GPU variant C, HAL generation 300 like the M5 Pro.
@@ -310,6 +311,7 @@ pub(crate) const CONFIG_MAX: Config = Config {
         deflake: crate::g17::fw::render::Deflake::FOUR_CLUSTERS,
         compute_blocks: crate::g17::fw::freelist::COMPUTE_BLOCKS,
     },
+    feed_policy: &crate::g17::feed::Policy::M5,
 };
 
 /// M5 Ultra (J775D, two dies, G17D) on bare metal: both roles publish their kernel roots, the
@@ -425,6 +427,7 @@ pub(crate) const CONFIG_ULTRA: Config = Config {
         deflake: crate::g17::fw::render::Deflake::TWO_CLUSTERS,
         compute_blocks: crate::g17::fw::freelist::COMPUTE_BLOCKS,
     },
+    feed_policy: &crate::g17::feed::Policy::M5,
 };
 
 // Each compute operand bank holds 6 KiB per core slot of the board.
