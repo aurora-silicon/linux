@@ -5,11 +5,11 @@
 #   aurora-nightly  prerelease, daily from main when main moved since the last nightly
 #   v*              immutable stable release, built from a tag on main
 #
-# For main-branch pushes (aurora-edge), a newer push cancels any superseded
-# queued plan or running build so only the newest commit builds; an in-flight
-# publish still finishes atomically. Nightly builds finish and keep only the
-# newest waiting build. Publishing never runs twice at once for a channel and
-# never moves a channel tag backwards.
+# For main-branch pushes (aurora-edge), superseded queued plan jobs cancel
+# immediately, while an active build always finishes and publishes with at
+# most one newest waiting build queued behind it (preventing merge-train
+# build starvation). Nightly builds behave the same way. Publishing never
+# runs twice at once for a channel and never moves a channel tag backwards.
 #
 # workflow_dispatch builds without publishing (publish: none) or publishes
 # one rolling channel by hand (publish: edge | nightly). Pull requests that
@@ -166,7 +166,7 @@ jobs:
     timeout-minutes: 345
     concurrency:
       group: kernel-release-build-${{ (needs.plan.outputs.channel == 'edge' || needs.plan.outputs.channel == 'nightly') && needs.plan.outputs.channel || github.run_id }}
-      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:

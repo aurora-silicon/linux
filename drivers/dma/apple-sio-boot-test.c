@@ -471,11 +471,169 @@ static void sio_hib_off_pm_noop_test(struct kunit *test)
 	/* If firmware was unexpectedly running at restore, commit_stop refuses deep sleep. */
 	WRITE_ONCE(sio->hib_fw_running, true);
 	KUNIT_EXPECT_EQ(test, sio_commit_stop(sio), -EBUSY);
+	KUNIT_EXPECT_EQ(test, sio_suspend_firmware(sio), -EBUSY);
 	KUNIT_EXPECT_EQ(test, sio_suspend_late(dev), 0);
 	KUNIT_EXPECT_EQ(test, sio_system_resume(dev), 0);
 	KUNIT_EXPECT_EQ(test, sio_hib_freeze(dev), 0);
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->hib_off));
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rtk_unavailable));
+}
+
+struct sio_restore_test_ctx {
+	unsigned int mbox_off_calls;
+	unsigned int restart_calls;
+	int restart_ret;
+	bool set_run_before_fail;
+};
+
+static void sio_test_restore_mailbox_off(struct sio_data *sio)
+{
+	struct sio_restore_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	ctx->mbox_off_calls++;
+}
+
+static int sio_test_restart_after_restore(struct sio_data *sio)
+{
+	struct sio_restore_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	ctx->restart_calls++;
+	if (ctx->set_run_before_fail)
+		writel(CPU_CONTROL_RUN, sio->base + REG_CPU_CONTROL);
+	return ctx->restart_ret;
+}
+
+/*
+ * When hibernation restore leaves SIO off until the next boot (either because
+ * the boot that loaded the image already started SIO, or because re-booting
+ * SIO failed), runtime suspend, s2idle, and subsequent hibernation must keep
+ * admission closed without touching RTKit; deep sleep is refused while
+ * CPU_CONTROL_RUN remains set and permitted once the CPU is halted.
+ */
+static void sio_restore_off_until_next_boot_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "apple-sio-restore-test");
+	struct sio_restore_test_ctx ctx = {};
+	struct sio_data *sio;
+	struct sio_chan *chan;
+	u32 *regs;
+	int reg_ret;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	sio = kunit_kzalloc(test, struct_size(sio, channels, 1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sio);
+	regs = kunit_kcalloc(test, (REG_CPU_CONTROL / sizeof(u32)) + 1,
+			     sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+
+	sio->dev = dev;
+	sio->hw = &sio_hw_t6050;
+	sio->base = (void __iomem *)regs;
+	sio->nchannels = 1;
+	mutex_init(&sio->config_lock);
+	spin_lock_init(&sio->tags.lock);
+	dev_set_drvdata(dev, sio);
+
+	chan = &sio->channels[0];
+	chan->host = sio;
+	spin_lock_init(&chan->vc.lock);
+	INIT_LIST_HEAD(&chan->vc.desc_issued);
+
+	pm_runtime_set_active(dev);
+	pm_runtime_enable(dev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, sio_test_pm_runtime_disable, dev),
+			0);
+
+	reg_ret = apple_sleep_coproc_register(dev, (void __iomem *)0x1000, false,
+					      sio_commit_stop, sio);
+	if (!reg_ret) {
+		sio->commit_registered = true;
+		KUNIT_ASSERT_EQ(test,
+				kunit_add_action_or_reset(test, sio_test_coproc_unregister, dev),
+				0);
+	}
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, sio_restore_mailbox_off,
+				   sio_test_restore_mailbox_off);
+	kunit_activate_static_stub(test, sio_restart_after_restore,
+				   sio_test_restart_after_restore);
+
+	/* 1. Loader boot already started SIO: RUN bit set -> off & refuse deep sleep. */
+	regs[REG_CPU_CONTROL / sizeof(u32)] = CPU_CONTROL_RUN;
+	KUNIT_EXPECT_EQ(test, sio_restore(dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx.mbox_off_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.restart_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rtk_unavailable));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->hib_off));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->hib_fw_running));
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
+
+	/* s2idle succeeds without arming asleep/wakeup_path; deep sleep returns -EBUSY. */
+	sio->hw = &sio_hw_t6000;
+	KUNIT_EXPECT_EQ(test, sio_suspend_late(dev), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->asleep));
+	KUNIT_EXPECT_FALSE(test, device_wakeup_path(dev));
+	KUNIT_EXPECT_EQ(test, sio_commit_stop(sio), -EBUSY);
+	sio->hw = &sio_hw_t6050;
+	KUNIT_EXPECT_EQ(test, sio_suspend_firmware(sio), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->asleep));
+	if (sio->commit_registered)
+		KUNIT_EXPECT_FALSE(test, apple_sleep_coproc_stopped(dev));
+	KUNIT_EXPECT_EQ(test, sio_resume_early(dev), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rtk_unavailable));
+
+	/* Runtime suspend, resume, and subsequent hibernation short-circuit while off. */
+	sio->hw = &sio_hw_generic;
+	chan->pending = 1;
+	KUNIT_EXPECT_EQ(test, sio_suspend(dev), 0);
+	KUNIT_EXPECT_EQ(test, sio_resume(dev), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rtk_unavailable));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->hib_off));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->hib_fw_running));
+	KUNIT_EXPECT_EQ(test, sio_hib_freeze(dev), 0);
+	KUNIT_EXPECT_EQ(test, sio_system_resume(dev), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rtk_unavailable));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->hib_off));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->hib_fw_running));
+	chan->pending = 0;
+
+	/*
+	 * 2. Failed restart after setting CPU_CONTROL_RUN must silence the
+	 *    mailbox, clear CPU_CONTROL_RUN, keep SIO off, and allow sleep once halted.
+	 */
+	sio->hw = &sio_hw_t6050;
+	regs[REG_CPU_CONTROL / sizeof(u32)] = 0;
+	ctx.mbox_off_calls = 0;
+	ctx.restart_calls = 0;
+	ctx.restart_ret = -ETIMEDOUT;
+	ctx.set_run_before_fail = true;
+	KUNIT_EXPECT_EQ(test, sio_restore(dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx.restart_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.mbox_off_calls, 2U);
+	KUNIT_EXPECT_EQ(test, regs[REG_CPU_CONTROL / sizeof(u32)] & CPU_CONTROL_RUN, 0U);
+	KUNIT_EXPECT_FALSE(test, sio->rtk_shutdown_failed);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rtk_unavailable));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->hib_off));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->hib_fw_running));
+	KUNIT_EXPECT_EQ(test, sio_suspend_firmware(sio), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->asleep));
+	KUNIT_EXPECT_EQ(test, sio_commit_stop(sio), 0);
+	if (sio->commit_registered)
+		KUNIT_EXPECT_TRUE(test, apple_sleep_coproc_stopped(dev));
+
+	/* 3. A subsequent clean restore clears the off/unavailable state. */
+	ctx.mbox_off_calls = 0;
+	ctx.restart_calls = 0;
+	ctx.restart_ret = 0;
+	ctx.set_run_before_fail = false;
+	KUNIT_EXPECT_EQ(test, sio_restore(dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx.restart_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx.mbox_off_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->rtk_unavailable));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->hib_off));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->hib_fw_running));
 }
 
 static struct kunit_case sio_boot_test_cases[] = {
@@ -489,6 +647,7 @@ static struct kunit_case sio_boot_test_cases[] = {
 	KUNIT_CASE(sio_rtk_unavailable_rejects_issue_test),
 	KUNIT_CASE(sio_rpm_stopped_sleep_ready_test),
 	KUNIT_CASE(sio_hib_off_pm_noop_test),
+	KUNIT_CASE(sio_restore_off_until_next_boot_test),
 	{}
 };
 

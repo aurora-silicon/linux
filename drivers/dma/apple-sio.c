@@ -245,7 +245,7 @@ struct sio_data {
 	bool rpm_stopped;
 	/* Runtime/sleep stop and immediate return both failed; closed until restart. */
 	bool rtk_unavailable;
-	/* Left off by hibernation restore until the next cold boot. */
+	/* Hibernation restore left firmware unbooted; stays off until next boot. */
 	bool hib_off;
 	/* Unexpectedly found running on hibernation restore: refuse deep sleep. */
 	bool hib_fw_running;
@@ -3371,6 +3371,11 @@ static int sio_suspend_firmware(struct sio_data *sio)
 	struct device *dev = sio->dev;
 	int i, ret;
 
+	if (READ_ONCE(sio->hib_fw_running))
+		return -EBUSY;
+	if (READ_ONCE(sio->hib_off))
+		return 0;
+
 	/* The commit poll can consume a late CONFIGURE reply while RX is held. */
 	guard(mutex)(&sio->config_lock);
 	if (sio_config_stale(sio)) {
@@ -3541,6 +3546,8 @@ static int sio_restart_after_restore(struct sio_data *sio)
 	size_t size = SIO_SHMEM_SIZE;
 	int err;
 
+	KUNIT_STATIC_STUB_REDIRECT(sio_restart_after_restore, sio);
+
 	err = apple_rtkit_reinit(sio->rtk);
 	if (err)
 		return err;
@@ -3620,6 +3627,21 @@ static __maybe_unused int sio_hib_freeze(struct device *dev)
 	return 0;
 }
 
+static __maybe_unused void sio_restore_mailbox_off(struct sio_data *sio)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sio_restore_mailbox_off, sio);
+	apple_rtkit_mailbox_off(sio->rtk);
+}
+
+static __maybe_unused void sio_restore_halt_cpu(struct sio_data *sio)
+{
+	sio_restore_mailbox_off(sio);
+	writel(readl(sio->base + REG_CPU_CONTROL) & ~CPU_CONTROL_RUN,
+	       sio->base + REG_CPU_CONTROL);
+	writel(readl(sio->base + REG_CPU_CONTROL) & ~CPU_CONTROL_RUN,
+	       sio->base + REG_CPU_CONTROL);
+}
+
 /*
  * On the restored kernel: the firmware boots again on this kernel's buffers, once. The image holds
  * the mailbox and runtime PM state of the firmware that ran when it was taken: the mailbox goes
@@ -3632,33 +3654,42 @@ static __maybe_unused int sio_restore(struct device *dev)
 	struct sio_data *sio = dev_get_drvdata(dev);
 	int ret;
 
+	/*
+	 * Keep admission closed and runtime-resume short-circuited until the
+	 * firmware has booted again on this kernel's buffers.
+	 */
 	WRITE_ONCE(sio->rpm_stopped, false);
-	if (!READ_ONCE(sio->hib_off))
-		WRITE_ONCE(sio->rtk_unavailable, false);
+	WRITE_ONCE(sio->hib_off, true);
+	WRITE_ONCE(sio->rtk_unavailable, true);
 	ret = sio_system_resume(dev);
 	if (ret)
 		return ret;
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
 		return ret;
-	apple_rtkit_mailbox_off(sio->rtk);
+	sio_restore_mailbox_off(sio);
 	if (readl(sio->base + REG_CPU_CONTROL) & CPU_CONTROL_RUN) {
-		WRITE_ONCE(sio->hib_off, true);
 		WRITE_ONCE(sio->hib_fw_running, true);
-		WRITE_ONCE(sio->rtk_unavailable, true);
 		if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
 			apple_sleep_coproc_set_ready(dev, false);
 		pm_runtime_put(dev);
-		dev_WARN(dev, "firmware started by the boot that loaded the image: off until the next boot; refusing deep sleep\n");
+		dev_warn(dev, "firmware started by the boot that loaded the image: off until the next boot; refusing deep sleep\n");
 		return 0;
 	}
 	ret = sio_restart_after_restore(sio);
 	if (ret) {
-		WRITE_ONCE(sio->hib_off, true);
-		WRITE_ONCE(sio->hib_fw_running, false);
-		WRITE_ONCE(sio->rtk_unavailable, true);
-		if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
-			apple_sleep_coproc_set_quiesced(dev);
+		sio_restore_halt_cpu(sio);
+		if (readl(sio->base + REG_CPU_CONTROL) & CPU_CONTROL_RUN) {
+			dev_err(dev, "SIO CPU did not halt after failed restore; retaining DMA buffers\n");
+			sio->rtk_shutdown_failed = true;
+			WRITE_ONCE(sio->hib_fw_running, true);
+			if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+				apple_sleep_coproc_set_ready(dev, false);
+		} else {
+			WRITE_ONCE(sio->hib_fw_running, false);
+			if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+				apple_sleep_coproc_set_quiesced(dev);
+		}
 		pm_runtime_put(dev);
 		dev_err(dev, "firmware not booted again after the hibernation: %d\n", ret);
 		return 0;
