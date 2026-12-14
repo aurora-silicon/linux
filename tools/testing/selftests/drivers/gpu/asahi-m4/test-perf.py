@@ -72,6 +72,19 @@ image_tables = node({'name': b'device-tree\0'}, [node({'name': b'arm-io\0'}, [
 ])])
 blob_tables = out / 'measured-perf-tables.adt'
 blob_tables.write_bytes(image_tables)
+
+# Synthetic CS and AFR tables on two dies with matching frequencies.
+def two_dies(count):
+    table = aux_states(count)
+    return struct.pack('<QQ', 2, count) + table[16:-8] * 2 + table[-8:] * 2
+
+dual = out / 'dual-fabric.adt'
+dual_reg = mcc_reg + [(base + (1 << 37), size) for base, size in mcc_reg[-8:]]
+dual.write_bytes(node({'name': b'device-tree\0'}, [node({'name': b'arm-io\0'}, [
+    node({'name': b'sgx\0', 'cs-perf-states': two_dies(7), 'afr-perf-states': two_dies(6)}),
+    node({'name': b'mcc\0', 'reg': b''.join(struct.pack('<QQ', *w) for w in dual_reg)}),
+])]))
+
 backend = root / 'drivers/gpu/drm/asahi/g16'
 source = r'''
 #![allow(dead_code)]
@@ -419,6 +432,20 @@ fn g15s_power_config_uses_the_encoded_ceiling_and_machine_adt_limiter() {
         assert_eq!((aux.frequency_mhz[count-1],aux.mv[count-1]),(24+200*(count as u32-1),605+40*(count as u32-1)));
         assert_eq!(aux.frequency_mhz[count],0);
     }
+    // Keep the total count unchanged but give the clocks and MCCs different die counts.
+    let dual = include_bytes!("@DUAL@");
+    assert_eq!(perf::parse_fabric(dual).unwrap().memory_controllers, 16);
+    for (image, stride) in [(MEASURED_TABLES, 1u64 << 37), (dual.as_slice(), 8 * 0x2000000)] {
+        let mut bad = image.to_vec();
+        let first = property_offset(&bad, b"reg") + 36 + 3 * 16;
+        let half = perf::parse_fabric(image).unwrap().memory_controllers as usize / 2;
+        for i in 0..half {
+            let at = first + (half + i) * 16;
+            let addr = 0x20000000 + stride + i as u64 * 0x2000000;
+            bad[at..at+8].copy_from_slice(&addr.to_le_bytes());
+        }
+        assert_eq!(perf::parse_fabric(&bad), Err(perf::Error::Shape));
+    }
     // A tree without them, or with a table of another shape, is refused.
     assert_eq!(perf::parse_fabric(MEASURED),Err(perf::Error::Missing));
     for (name,at,value) in [(b"cs-perf-states".as_slice(),0,2),(b"afr-perf-states",8,5),(b"cs-perf-states",8,17),
@@ -431,7 +458,7 @@ fn g15s_power_config_uses_the_encoded_ceiling_and_machine_adt_limiter() {
 '''
 for marker, value in {'PARSER': backend / 'adt/perf.rs', 'ENCODER': backend / 'fw/initdata.rs',
                       'SELECT': backend / 'board/data.rs', 'FIXTURE': blob,
-                      'FIXTURE_CLPC': blob_clpc, 'FIXTURE_TABLES': blob_tables}.items():
+                      'FIXTURE_CLPC': blob_clpc, 'FIXTURE_TABLES': blob_tables, 'DUAL': dual}.items():
     source = source.replace('@' + marker + '@', str(value))
 path = out / 'perf.rs'
 path.write_text(source)

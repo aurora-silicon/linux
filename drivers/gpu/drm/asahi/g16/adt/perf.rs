@@ -432,6 +432,11 @@ pub(crate) fn parse_fabric(data: &[u8]) -> Result<Fabric, Error> {
     if in_die1 && die1_count != die0_count {
         return Err(Error::Shape);
     }
+    // The total alone cannot distinguish one contiguous group from two dies.
+    let dies = if in_die1 { 2 } else { 1 };
+    if aux.iter().any(|states| states.dies != dies) {
+        return Err(Error::Shape);
+    }
     if !(1..=u64::BITS).contains(&memory_controllers) {
         return Err(Error::Shape);
     }
