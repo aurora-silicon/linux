@@ -1455,7 +1455,7 @@ impl Uat {
         {
             return PPL_MAGIC_V3;
         }
-        if self.spec.gpu_gen >= 15 {
+        if self.spec.gpu_gen >= 15 || self.spec.is_tier3() {
             PPL_MAGIC_V3
         } else {
             PPL_MAGIC_V2
@@ -1564,6 +1564,11 @@ impl Uat {
         if self.handoff_from_dt && !self.handoff_cpu.is_null() {
             let h = self.handoff_cpu;
             let magic = self.ppl_magic();
+            let (cur_slot, unk2) = if self.spec.is_tier3() {
+                (0u32, 0u8)
+            } else {
+                (0xffffu32, 1u8)
+            };
             // SAFETY: `handoff_cpu` is valid for writes.
             unsafe {
                 core::ptr::write_volatile(&raw mut (*h).magic_fw, 0);
@@ -1571,8 +1576,8 @@ impl Uat {
                 core::ptr::write_volatile(&raw mut (*h).lock_ap, 0);
                 core::ptr::write_volatile(&raw mut (*h).lock_fw, 0);
                 core::ptr::write_volatile(&raw mut (*h).turn, 0);
-                core::ptr::write_volatile(&raw mut (*h).cur_slot, 0xffffu32.to_le());
-                core::ptr::write_volatile(&raw mut (*h).unk2, 1);
+                core::ptr::write_volatile(&raw mut (*h).cur_slot, cur_slot.to_le());
+                core::ptr::write_volatile(&raw mut (*h).unk2, unk2);
                 shim::zero_region(
                     (&raw mut (*h).flush).cast::<u8>(),
                     core::mem::size_of::<[UatFlushInfo; MAX_ASIDS + 1]>(),
@@ -1702,6 +1707,11 @@ impl Uat {
         Ok((roots, fw_l2))
     }
 
+    #[inline]
+    pub(crate) fn ttbat_phys(&self) -> u64 {
+        self.ttbat_dma
+    }
+
     pub(crate) fn sync_and_mirror(&self) {
         /* Every write to the kernel and lower tables cleaned its own entries as it was made
          * (`PgTable` writers: `write_leaves`, `clear_range`, `reclaim_empty`, `get_l3`,
@@ -1750,12 +1760,16 @@ impl Uat {
             (free, generation)
         };
 
-        let kpt_dma = if self.spec.uat_mode == UatMode::PublishedRoots {
+        let kpt_dma = if self.spec.uat_mode == UatMode::PublishedRoots || self.spec.is_tier3() {
             self.kernel_pt.lock().l1_dma
         } else {
             0
         };
-        let ttb1_val = user_ttb1_entry(self.spec.uat_mode, kpt_dma, self.empty_ttb1_dma, slot);
+        let ttb1_val = if self.spec.is_tier3() {
+            user_ttb1_entry(UatMode::PublishedRoots, kpt_dma, self.empty_ttb1_dma, slot)
+        } else {
+            user_ttb1_entry(self.spec.uat_mode, kpt_dma, self.empty_ttb1_dma, slot)
+        };
 
         let use_ppl = self.spec.uat_mode == UatMode::PplHandoff && self.handoff_from_dt;
         if use_ppl && !self.ppl_lock() {

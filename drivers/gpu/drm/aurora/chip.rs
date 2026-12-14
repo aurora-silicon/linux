@@ -38,9 +38,12 @@ pub(crate) const CLASSIC_VM_COMPUTE_PIPES: usize = 2;
 
 const VM_START_DEFAULT: u64 = 0x0000_0000_0000_4000;
 const VM_END_42BIT: u64 = 0x0000_02ff_fff8_0000;
+const VM_END_39BIT: u64 = 0x0000_006f_ffff_8000;
 const VM_KERNEL_MIN_DEFAULT: u64 = 0x0000_0002_0000_0000;
 const TTB1_BASE_42BIT: u64 = 0xffff_fc00_0000_0000;
+const TTB1_BASE_39BIT: u64 = 0xffff_ff80_0000_0000;
 const HOST_VA_42BIT: u64 = 0xffff_fc20_0000_0000;
+const HOST_VA_39BIT: u64 = 0xffff_ffa0_0000_0000;
 const SPARSE_RO_OFFSET_G17: u64 = 0x0000_0040_0000_0000;
 
 /* Chip behavior flags (architectural capabilities & firmware protocols) */
@@ -90,6 +93,7 @@ pub(crate) enum ClassicWireAbi {
     None,
     G15,
     G16,
+    Tier3,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -793,7 +797,17 @@ impl ChipSpec {
 
     #[inline]
     pub(crate) const fn is_classic(&self) -> bool {
-        self.sched_tier == uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_CLASSIC
+        matches!(self.classic_abi, ClassicWireAbi::G15 | ClassicWireAbi::G16)
+    }
+
+    #[inline]
+    pub(crate) const fn is_tier3(&self) -> bool {
+        matches!(self.classic_abi, ClassicWireAbi::Tier3)
+    }
+
+    #[inline]
+    pub(crate) const fn is_classic_or_tier3(&self) -> bool {
+        self.is_classic() || self.is_tier3()
     }
 
     #[inline]
@@ -843,7 +857,7 @@ impl ChipSpec {
     /// M5 boards that do so in stock (`M5Board::firmware_cross_waits`;
     /// g17/runtime/backend.rs:181-186).
     pub(crate) fn firmware_cross_waits(&self) -> bool {
-        if self.is_classic() {
+        if self.is_classic_or_tier3() {
             return false;
         }
         self.m5.is_none_or(|board| board.firmware_cross_waits)
@@ -1293,7 +1307,64 @@ const fn sksm_spec(
     }
 }
 
-pub(crate) static CHIPS: [ChipSpec; 7] = [
+static MMIO_PROFILE_TIER3_EMPTY: MmioProfile = MmioProfile {
+    windows: &[],
+    max_slots: 60,
+    force_rw_pte: false,
+    empty_rw_mask: 0,
+};
+
+#[allow(clippy::too_many_arguments)]
+const fn tier3_39(
+    name: &'static str,
+    chip_id: u32,
+    gpu_gen: u32,
+    variant: char,
+    uat_oas_bits: u32,
+    default_sgx_phys: u64,
+) -> ChipSpec {
+    ChipSpec {
+        name,
+        chip_id,
+        gpu_gen,
+        gpu_variant: variant as u32,
+        hal_gen: 100,
+        sched_tier: TIER_CLASSIC,
+        uat_mode: UatMode::PplHandoff,
+        classic_abi: ClassicWireAbi::Tier3,
+        host_block: HostBlockMode::None,
+        flags: CHIP_F_CLEAN_TABLES,
+        first_user_asid: 1,
+        last_user_asid: 63,
+        max_tile_buffer_bytes: 32768,
+        max_mesh_workgroups: 0,
+        vm_compute_pipes: 1,
+        max_power_budget: 0,
+        vm_start: VM_START_DEFAULT,
+        vm_end: VM_END_39BIT,
+        vm_kernel_min_size: VM_KERNEL_MIN_DEFAULT,
+        uat_ias_bits: 39,
+        uat_oas_bits,
+        ttb1_base: TTB1_BASE_39BIT,
+        fw_host_va_base: HOST_VA_39BIT,
+        sparse_ro_offset: 0,
+        secondary_root_offset: 0,
+        default_sgx_phys,
+        mmio: &MMIO_PROFILE_TIER3_EMPTY,
+        aon_ptd_records: &AON_PTD_EMPTY,
+        classic_power_policy: &[],
+        classic_state_bound: None,
+        m5: None,
+    }
+}
+
+pub(crate) static CHIPS: [ChipSpec; 13] = [
+    tier3_39("Apple G13G (M1)", 0x8103, 13, 'G', 40, 0x02_0400_0000),
+    tier3_39("Apple G13S (M1 Pro)", 0x6000, 13, 'S', 42, 0x04_0400_0000),
+    tier3_39("Apple G13C (M1 Max)", 0x6001, 13, 'C', 42, 0x04_0400_0000),
+    tier3_39("Apple G14G (M2)", 0x8112, 14, 'G', 40, 0x02_0400_0000),
+    tier3_39("Apple G14S (M2 Pro)", 0x6020, 14, 'S', 42, 0x04_0400_0000),
+    tier3_39("Apple G14C (M2 Max)", 0x6021, 14, 'C', 42, 0x04_0400_0000),
     classic_42(
         "Apple G15G (M3)",
         0x8122,
@@ -1464,8 +1535,11 @@ pub(crate) fn select_t6050(id_version: u32, id_counts: u32) -> Option<&'static C
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct Topology {
     pub(crate) gpu_revision: u32,
+    pub(crate) gpu_rev_id: u32,
     pub(crate) id_version_raw: u32,
     pub(crate) id_counts_raw: u32,
+    pub(crate) id_unk18_raw: u32,
+    pub(crate) core_mask_wide: u128,
     pub(crate) num_dies: u32,
     pub(crate) num_clusters_total: u32,
     pub(crate) num_cores_per_cluster: u32,
@@ -1487,8 +1561,11 @@ impl Topology {
     ) -> Self {
         let mut t = Self {
             gpu_revision: 0,
+            gpu_rev_id: 3,
             id_version_raw: 0,
             id_counts_raw: 0,
+            id_unk18_raw: 0,
+            core_mask_wide: 0,
             num_dies: 1,
             num_clusters_total: 1,
             num_cores_per_cluster: 8,
@@ -1510,33 +1587,60 @@ impl Topology {
             };
             let id_ver = rd(regs::SGX_ID_VERSION);
             let counts = rd(regs::SGX_ID_COUNTS_1);
+            let id_unk18 = rd(regs::SGX_ID_UNK18);
+            let id_clusters = rd(regs::SGX_ID_CLUSTERS);
+            let family = (id_ver >> 24) & 0xff;
             let cores_per_cl = counts & 0xff;
-            let cl_per_die = (counts >> 8) & 0xff;
-            let dies = (counts >> 16) & 0xf;
 
             t.id_version_raw = id_ver;
             t.id_counts_raw = counts;
+            t.id_unk18_raw = id_unk18;
             t.gpu_revision = (id_ver >> 8) & 0xff;
+            t.gpu_rev_id = match t.gpu_revision {
+                0x00 => 1,
+                0x01 => 2,
+                0x10 => 3,
+                0x11 => 4,
+                0x20 => 5,
+                0x21 => 6,
+                _ => 3,
+            };
 
             if cores_per_cl != 0 {
                 t.num_cores_per_cluster = cores_per_cl;
             }
-            if dies != 0 {
-                t.num_dies = dies.clamp(1, MAX_DIES);
-            }
-            if cl_per_die != 0 {
-                t.num_clusters_total = (cl_per_die * t.num_dies).clamp(1, MAX_CLUSTERS as u32);
-            }
-
-            let total_slots = t.num_clusters_total * t.num_cores_per_cluster;
             let mut raw = [0u32; 3];
-            raw[0] = rd(regs::SGX_CORE_MASK_G14X_0);
-            if total_slots > 32 {
-                raw[1] = rd(regs::SGX_CORE_MASK_G14X_1);
+            if matches!(family, 4 | 5) {
+                /* G13 and G14G store core masks at 0xd01500/0xd01514 and cluster count in
+                 * SGX_ID_CLUSTERS[19:12]. */
+                let clusters = (id_clusters >> 12) & 0xff;
+                if clusters != 0 {
+                    t.num_clusters_total = clusters.clamp(1, MAX_CLUSTERS as u32);
+                }
+                raw[0] = rd(regs::SGX_CORE_MASK_0);
+                raw[1] = rd(regs::SGX_CORE_MASK_1);
+            } else {
+                let cl_per_die = (counts >> 8) & 0xff;
+                let dies = (counts >> 16) & 0xf;
+                if dies != 0 {
+                    t.num_dies = dies.clamp(1, MAX_DIES);
+                }
+                if cl_per_die != 0 {
+                    t.num_clusters_total =
+                        (cl_per_die * t.num_dies).clamp(1, MAX_CLUSTERS as u32);
+                }
+                let total_slots = t.num_clusters_total * t.num_cores_per_cluster;
+                raw[0] = rd(regs::SGX_CORE_MASK_G14X_0);
+                if total_slots > 32 {
+                    raw[1] = rd(regs::SGX_CORE_MASK_G14X_1);
+                }
+                if total_slots > 64 {
+                    raw[2] = rd(regs::SGX_CORE_MASK_G14X_2);
+                }
             }
-            if total_slots > 64 {
-                raw[2] = rd(regs::SGX_CORE_MASK_G14X_2);
-            }
+            t.core_mask_wide = u128::from(raw[0])
+                | (u128::from(raw[1]) << 32)
+                | (u128::from(raw[2]) << 64);
             if raw[0] != 0 || raw[1] != 0 || raw[2] != 0 {
                 unpack_core_masks(&mut t, spec.gpu_gen, &raw);
             }

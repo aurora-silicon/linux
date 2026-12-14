@@ -231,7 +231,7 @@ impl drm::file::DriverFile for AuroraFile {
         ];
         let (quota, spec, fw) =
             device.registration_data_with(|reg| (reg.quota.clone(), reg.spec, reg.fw.clone()));
-        let engines = if spec.is_classic() || spec.is_m5_family() {
+        let engines = if spec.is_classic_or_tier3() || spec.is_m5_family() {
             TILING
         } else {
             G17P

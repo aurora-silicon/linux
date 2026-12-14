@@ -120,7 +120,8 @@ impl RenderLimits {
     /// (no vertex clustering flag from generation 16, AS builds from generation 15, which every
     /// Classic GPU here is), HAL200 and HAL300 g17/command.rs:842-849 and 999-1013.
     pub(crate) fn of(spec: &crate::chip::ChipSpec) -> Self {
-        let (render_flags, compute_flags) = if spec.is_classic() {
+        let classic_or_tier3 = spec.is_classic_or_tier3();
+        let (render_flags, compute_flags) = if classic_or_tier3 {
             let clustering = if spec.gpu_gen < 16 {
                 NO_VERTEX_CLUSTERING
             } else {
@@ -132,7 +133,8 @@ impl RenderLimits {
             } else {
                 0
             };
-            (BASE_RENDER_FLAGS | mesh | clustering, AS_BUILD | NO_QUERY_ACCESS)
+            let as_build = if spec.gpu_gen >= 15 { AS_BUILD } else { 0 };
+            (BASE_RENDER_FLAGS | mesh | clustering, as_build | NO_QUERY_ACCESS)
         } else if spec.is_m5_family() {
             (RENDER_FLAGS | M5_RENDER_FLAGS, M5_COMPUTE_FLAGS)
         } else {
@@ -141,11 +143,11 @@ impl RenderLimits {
         Self {
             max_tile_buffer: spec.max_tile_buffer_bytes,
             samples8: spec.is_m5_family(),
-            classic: spec.is_classic(),
+            classic: classic_or_tier3,
             render_flags,
             compute_flags,
-            attachments: spec.is_m5_family() || spec.is_classic(),
-            compute_attachments: !spec.is_classic() && !spec.is_m5_family(),
+            attachments: spec.is_m5_family() || classic_or_tier3,
+            compute_attachments: !classic_or_tier3 && !spec.is_m5_family(),
             render_prior: spec.render_pairs() > 1,
             ray: rt_tier(spec),
             render_ray: render_ray(spec),

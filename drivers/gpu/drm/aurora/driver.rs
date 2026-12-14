@@ -180,6 +180,12 @@ kernel::of_device_table!(
     OF_TABLE,
     <AuroraPlatformDriver as platform::Driver>::IdInfo,
     [
+        (of::DeviceId::new(c"apple,agx-t8103"), 0x8103u32),
+        (of::DeviceId::new(c"apple,agx-t6000"), 0x6000u32),
+        (of::DeviceId::new(c"apple,agx-t6001"), 0x6001u32),
+        (of::DeviceId::new(c"apple,agx-t8112"), 0x8112u32),
+        (of::DeviceId::new(c"apple,agx-t6020"), 0x6020u32),
+        (of::DeviceId::new(c"apple,agx-t6021"), 0x6021u32),
         (of::DeviceId::new(c"apple,agx-t8122"), 0x8122u32),
         (of::DeviceId::new(c"apple,agx-t6030"), 0x6030u32),
         (of::DeviceId::new(c"apple,agx-t8132"), 0x8132u32),
@@ -223,7 +229,7 @@ impl platform::Driver for AuroraPlatformDriver {
             let clpc = ClpcGuard::get(raw_dev)?;
             /* Acquire optional thermal cooling / PMP telemetry backstop for Classic GPUs
              * (honors -EPROBE_DEFER when an enabled apple,pmp telemetry provider has not probed). */
-            let cooling = if spec.is_classic() {
+            let cooling = if spec.is_classic_or_tier3() {
                 Some(CoolingGuard::register(raw_dev)?)
             } else {
                 None
@@ -242,7 +248,7 @@ impl platform::Driver for AuroraPlatformDriver {
             );
             let pm = PmGuard::attach(
                 raw_dev,
-                spec.is_classic(),
+                spec.is_classic_or_tier3(),
                 spec.has_flag(crate::chip::CHIP_F_PMP_GPU_PREP),
             )?;
             crate::shim::sleep_pd_init(raw_dev)?;
@@ -348,7 +354,7 @@ impl platform::Driver for AuroraPlatformDriver {
             } else {
                 720
             };
-            let mut opp = OppTable::load(raw_dev, spec.is_classic(), sram_floor_mv);
+            let mut opp = OppTable::load(raw_dev, spec.is_classic_or_tier3(), sram_floor_mv);
             if let Some(board) = spec.m5 {
                 opp.load_m5_rows(raw_dev, board);
                 match opp.m5_rows.map(|r| r.loader) {

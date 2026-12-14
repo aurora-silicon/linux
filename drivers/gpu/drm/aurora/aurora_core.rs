@@ -26,10 +26,20 @@ mod template;
 mod uat;
 #[allow(dead_code)]
 mod v27_2_abi;
+#[allow(dead_code)]
+mod v27_2_buffer;
+mod v27_2_dt;
 mod v27_2_hw;
+#[allow(dead_code)]
+mod v27_2_pool;
 #[allow(dead_code)]
 mod v27_2_render;
 mod v27_2_root;
+mod v27_2_rt;
+#[allow(dead_code)]
+mod v27_2_sched;
+#[allow(dead_code)]
+mod v27_2_tiling;
 mod vm;
 
 kernel::module_platform_driver! {
@@ -411,12 +421,15 @@ mod tests {
 
     #[test]
     fn test_chip_table_coverage() {
-        /* The families of driver.rs `OF_TABLE`; T6050 has three boards. */
-        assert_eq!(chip::CHIPS.len(), 7);
-        for id in [0x8122, 0x6030, 0x8132, 0x8140, 0x6050] {
+        /* The families of driver.rs `OF_TABLE`: 6 Tier 3 G13/G14 + 3 Classic G15/G16
+         * + G17P + 3 T6050 boards. */
+        assert_eq!(chip::CHIPS.len(), 13);
+        for id in [
+            0x8103, 0x6000, 0x6001, 0x8112, 0x6020, 0x6021, 0x8122, 0x6030, 0x8132, 0x8140, 0x6050,
+        ] {
             assert!(chip::lookup_by_id(id).is_some());
         }
-        assert!(chip::lookup_by_id(0x8103).is_none());
+        assert!(chip::lookup_by_id(0xdead).is_none());
         assert_eq!(ok!(chip::lookup_by_id(0x6050)).gpu_variant, 'S' as u32);
 
         /* T6050 boards by ID register (stock hw/t6050.rs `config`): family 0xb, variant 3 (M5
@@ -446,7 +459,10 @@ mod tests {
         assert_eq!(compute(max), (1, true, true, true));
         assert_eq!(compute(ultra), (1, false, false, false));
         for spec in chip::CHIPS.iter().filter(|spec| spec.m5.is_none()) {
-            assert_eq!(compute(spec), (1, !spec.is_classic(), false, false));
+            assert_eq!(
+                compute(spec),
+                (1, !spec.is_classic_or_tier3(), false, false)
+            );
         }
 
         assert!(chip::select_t6050(0x0b06_1100, 0x0001_040a).is_none());
@@ -2918,11 +2934,11 @@ mod tests {
             assert_eq!(decode(&r, &classic).err(), Some(EINVAL));
             assert!(decode(&r, &m5).is_ok());
         }
-        /* Stock's tile buffers: 64 KiB on M5, 32 KiB on G15G (T8122), 48 KiB on G15S/G16G/G17P. */
+        /* Stock's tile buffers: 64 KiB on M5, 32 KiB on G13/G14/G15G (T8122), 48 KiB on G15S/G16G/G17P. */
         for c in crate::chip::CHIPS.iter() {
             let want = if c.m5.is_some() {
                 65536
-            } else if c.gpu_gen == 15 && c.gpu_variant == 'G' as u32 {
+            } else if c.gpu_gen <= 14 || (c.gpu_gen == 15 && c.gpu_variant == 'G' as u32) {
                 32768
             } else {
                 49152
@@ -3700,6 +3716,26 @@ mod tests {
         ok!(hw.resize(0x2000, 0, GFP_KERNEL));
         for spec in &chip::CHIPS {
             hw.fill(0);
+            if spec.is_tier3() {
+                let cfg = ok!(v27_2_hw::lookup_v27_2_hw(spec.chip_id));
+                let _ = ok!(v27_2_hw::populate_v27_2_regmap(
+                    cfg,
+                    spec.default_sgx_phys,
+                    0x100_0000,
+                    None,
+                    &mut hw,
+                ));
+                let base_off = v27_2_hw::V27_2_REGMAP_OFFSET;
+                let s17 = base_off + 17 * entry_sz;
+                let s17_pa = u64::from_le_bytes(ok!((*ok!(hw.get(s17..s17 + 8))).try_into()));
+                let s17_va = u64::from_le_bytes(ok!((*ok!(hw.get(s17 + 8..s17 + 16))).try_into()));
+                let s17_sz =
+                    u32::from_le_bytes(ok!((*ok!(hw.get(s17 + 0x10..s17 + 0x14))).try_into()));
+                assert_eq!(s17_pa, spec.default_sgx_phys);
+                assert!(s17_va >= v27_2_hw::V27_2_MMIO_VA_BASE);
+                assert_ne!(s17_sz, 0);
+                continue;
+            }
             initdata::populate_mmio_regmap(spec, spec.default_sgx_phys, None, &mut hw);
             /* Slot 0 is always populated with a non-zero physical base and FW aperture VA */
             let base_pa = u64::from_le_bytes(ok!((*ok!(hw.get(0x640..0x648))).try_into()));
@@ -15639,5 +15675,63 @@ mod tests {
             assert_eq!(rd64(&root, 0xa8), raddrs.status_va);
             assert_eq!(rd64(&root, 0xc0), raddrs.extra_va);
         }
+    }
+
+    #[test]
+    fn test_tier3_chip_specs_and_dt_sram() {
+        for (id, oas) in [
+            (0x8103u32, 40u32),
+            (0x6000, 42),
+            (0x6001, 42),
+            (0x8112, 40),
+            (0x6020, 42),
+            (0x6021, 42),
+        ] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(spec.is_tier3());
+            assert!(!spec.is_classic());
+            assert!(spec.is_classic_or_tier3());
+            assert_eq!((spec.uat_ias_bits, spec.uat_oas_bits), (39, oas));
+            assert_eq!(spec.uat_l1_entries(), 8);
+            assert_eq!(spec.hal_gen, 100);
+            assert_eq!(spec.max_tile_buffer_bytes, 32768);
+            let lim = ring::RenderLimits::of(spec);
+            assert!(lim.classic);
+            assert!(!lim.samples8);
+            assert_eq!(lim.ray, rt::Tier::None);
+            assert!(!lim.render_ray);
+        }
+
+        /* Verify loader adt-perf-states-sram parsing and validation. */
+        let mut states = [
+            v27_2_root::V27_2PState {
+                freq_hz: 396_000_000,
+                pwr_mw: 1000,
+                volt_mv: [600, 0, 0, 0],
+                volt_count: 1,
+                sram_mv: [0; 4],
+            },
+            v27_2_root::V27_2PState {
+                freq_hz: 1_398_000_000,
+                pwr_mw: 11000,
+                volt_mv: [980, 0, 0, 0],
+                volt_count: 1,
+                sram_mv: [0; 4],
+            },
+        ];
+        let mut raw = [0u8; 16];
+        raw[0..4].copy_from_slice(&396_000_000u32.to_le_bytes());
+        raw[4..8].copy_from_slice(&780u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&1_398_000_000u32.to_le_bytes());
+        raw[12..16].copy_from_slice(&990u32.to_le_bytes());
+        assert_eq!(
+            ok!(v27_2_dt::apply_adt_sram_table(&raw, &mut states, 750)),
+            true
+        );
+        assert_eq!(states[0].sram_mv[0], 780);
+        assert_eq!(states[1].sram_mv[0], 990);
+        /* Frequency mismatch rejects table. */
+        raw[0..4].copy_from_slice(&400_000_000u32.to_le_bytes());
+        assert!(v27_2_dt::apply_adt_sram_table(&raw, &mut states, 750).is_err());
     }
 }

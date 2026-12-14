@@ -270,6 +270,24 @@ extern "C" {
         max_cells: usize,
         max_count: usize,
     ) -> c_int;
+    fn aurora_shim_of_read_v27_2_opps(
+        dev: *mut bindings::device,
+        table: *const c_char,
+        hz: *mut u64,
+        pwr_mw: *mut u32,
+        volt_mv: *mut u32,
+        cells: *mut u32,
+        max_cells: usize,
+        max_count: usize,
+    ) -> c_int;
+    fn aurora_shim_of_read_adt_sram(out: *mut u8, max_bytes: usize) -> c_int;
+    fn aurora_shim_of_read_u32_var(
+        dev: *mut bindings::device,
+        prop: *const c_char,
+        out: *mut u32,
+        max_count: usize,
+    ) -> c_int;
+    fn aurora_shim_pmp_t602x_agx_vote(enable: bool) -> c_int;
     fn aurora_shim_adt_read_gpu_opps(
         freq_mhz: *mut u32,
         aux_freq_mhz: *mut u32,
@@ -1672,6 +1690,54 @@ pub(crate) fn of_read_aux_opps(
     } else {
         (n as usize, (lanes as usize).clamp(1, 2), floor_mv)
     }
+}
+
+#[inline]
+pub(crate) fn of_read_v27_2_opps(
+    dev: *mut bindings::device,
+    table: &CStr,
+    hz: &mut [u64],
+    pwr_mw: &mut [u32],
+    volt_mv: &mut [u32],
+    cells: &mut [u32],
+    max_cells: usize,
+) -> i32 {
+    let max_count = hz
+        .len()
+        .min(pwr_mw.len())
+        .min(cells.len())
+        .min(volt_mv.len() / max_cells.max(1));
+    // SAFETY: slices have capacity for `max_count` entries and `max_count * max_cells` volts.
+    unsafe {
+        aurora_shim_of_read_v27_2_opps(
+            dev,
+            table.as_char_ptr(),
+            hz.as_mut_ptr(),
+            pwr_mw.as_mut_ptr(),
+            volt_mv.as_mut_ptr(),
+            cells.as_mut_ptr(),
+            max_cells,
+            max_count,
+        )
+    }
+}
+
+#[inline]
+pub(crate) fn of_read_adt_sram(out: &mut [u8]) -> i32 {
+    // SAFETY: `out` is a valid writable byte slice of length `out.len()`.
+    unsafe { aurora_shim_of_read_adt_sram(out.as_mut_ptr(), out.len()) }
+}
+
+#[inline]
+pub(crate) fn of_read_u32_var(dev: *mut bindings::device, prop: &CStr, out: &mut [u32]) -> i32 {
+    // SAFETY: `out` is a valid writable u32 slice of length `out.len()`.
+    unsafe { aurora_shim_of_read_u32_var(dev, prop.as_char_ptr(), out.as_mut_ptr(), out.len()) }
+}
+
+#[inline]
+pub(crate) fn pmp_t602x_agx_vote(enable: bool) -> Result {
+    // SAFETY: delegates to PMP driver's synchronized T602x AGX vote bridge.
+    kernel::error::to_result(unsafe { aurora_shim_pmp_t602x_agx_vote(enable) })
 }
 
 #[inline]

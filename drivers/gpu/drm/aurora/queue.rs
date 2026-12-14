@@ -7783,7 +7783,7 @@ impl Queue {
             u32::try_from(kernel::current!().group_leader().pid()).map_err(|_| EOVERFLOW)?;
         /* Stock creates a queue's context, its scheduler page and work storage, with the queue
          * (g17/runtime.rs:1701-1715, g17/context.rs:402-470). */
-        let sksm_ctx = if spec.is_classic() {
+        let sksm_ctx = if spec.is_classic_or_tier3() {
             None
         } else {
             Some(SksmContext::new(ddev, &fw)?)
@@ -7998,7 +7998,7 @@ impl Queue {
         /* The queue detaches itself when dropped. */
         attach.keep();
         q.inner.lock().classic_comp = classic_comp;
-        if !q.spec.is_classic() {
+        if !q.spec.is_classic_or_tier3() {
             q.fw.note_sksm_queue(true);
             /* Every open queue may need a render graph for its first pair: other queues' idle
              * second pairs go back while there are too few. */
@@ -8016,18 +8016,20 @@ impl Queue {
             unit: event_id,
             sksm: None,
         };
-        q.fw.register_slot(
-            event_id,
-            q.stamp_slot.clone(),
-            user_stamp_cpu,
-            q.vm.asid(),
-            u32::MAX,
-            Some(watch),
-        );
+        if !q.spec.is_tier3() {
+            q.fw.register_slot(
+                event_id,
+                q.stamp_slot.clone(),
+                user_stamp_cpu,
+                q.vm.asid(),
+                u32::MAX,
+                Some(watch),
+            );
+        }
         let worker =
             shim::Backlog::new(backlog_work, Arc::as_ptr(&q).cast_mut().cast()).ok_or(ENOMEM)?;
         /* G17P: work a restart kept is held for the worker's decision (`settle_restart`). */
-        if !q.spec.is_classic() && !q.spec.is_m5_family() {
+        if !q.spec.is_classic_or_tier3() && !q.spec.is_m5_family() {
             q.stamp_slot.set_replay_worker(worker.as_raw());
             q.render_stamp_slot.set_replay_worker(worker.as_raw());
         }
@@ -8897,6 +8899,91 @@ impl Queue {
     /// `sksm_graph_from_worker`, ...), or comes behind kept work of its lane, is kept in the
     /// backlog (`keep_parts`), and the KICK's outputs get a fence that resolves once all it kept
     /// has published.
+    fn kick_tier3(
+        &self,
+        submission: Option<(u32, &kernel::drm::File<AuroraFile>)>,
+        waits: KVec<Fence>,
+        inputs: KVec<Fence>,
+        outputs: &mut KickOutputs,
+    ) -> Result<Next> {
+        let Some((prod_bytes, _)) = submission else {
+            return Ok(Next::Done);
+        };
+        let wait_ms = self.wait_timeout_ms();
+        for f in waits.iter() {
+            shim::fence_wait(f.raw(), wait_ms)?;
+        }
+        for f in inputs.iter() {
+            shim::fence_wait(f.raw(), wait_ms)?;
+        }
+        let mut g = self.inner.lock();
+        if g.destroyed || self.vm.is_faulted() {
+            return Err(EIO);
+        }
+        if !self.fw.is_healthy() {
+            return Err(ENODEV);
+        }
+        // SAFETY: `ring_vmap_ptr` maps `self.ring_bytes` bytes for the lifetime of `self`.
+        let ring_slice =
+            unsafe { core::slice::from_raw_parts(g.ring_vmap_ptr, self.ring_bytes as usize) };
+        let ring_mask = self.ring_bytes - 1;
+        let render_limits = ring::RenderLimits::of(self.spec);
+        let mut cmds = core::mem::take(&mut g.cmds_scratch);
+        let mut pkt_buf = core::mem::take(&mut g.pkt_buf);
+        let mut tmp_cons = g.cons_bytes;
+        let mut renders = g.ring_renders;
+        cmds.clear();
+        let decode_res: Result = (|| {
+            while let Some((mut cmd, is_nop)) = ring::read_next(
+                ring_slice,
+                ring_mask,
+                &mut tmp_cons,
+                prod_bytes,
+                &mut pkt_buf,
+                &render_limits,
+                None,
+            )? {
+                if !is_nop {
+                    ring::number(&mut cmd, &mut renders);
+                    cmds.push(cmd, GFP_KERNEL)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = decode_res {
+            g.cmds_scratch = cmds;
+            g.pkt_buf = pkt_buf;
+            return Err(e);
+        }
+        self.vm.mark_binding_published();
+        let asid = self.vm.asid();
+        let usc_base = self.usc_exec_base;
+        let mut exec_res: Result = Ok(());
+        for cmd in cmds.iter() {
+            let r = match u32::from(cmd.pkt_type) {
+                x if x == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE => {
+                    self.fw.submit_tier3_compute(asid, usc_base, cmd)
+                }
+                x if x == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER => {
+                    self.fw.submit_tier3_render(asid, usc_base, cmd)
+                }
+                _ => Ok(()),
+            };
+            if let Err(e) = r {
+                exec_res = Err(e);
+                break;
+            }
+        }
+        g.ring_renders = renders;
+        g.advance_cons(tmp_cons);
+        g.cmds_scratch = cmds;
+        g.pkt_buf = pkt_buf;
+        drop(g);
+        exec_res?;
+        outputs.attach(shim::fence_stub())?;
+        Ok(Next::Done)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn kick_core(
         &self,
@@ -8909,6 +8996,9 @@ impl Queue {
         out: &mut OutFenceLease<'_>,
         resumed: bool,
     ) -> Result<Next> {
+        if self.spec.is_tier3() {
+            return self.kick_tier3(submission, waits, inputs, outputs);
+        }
         let ring_prod = submission.map(|(prod, _)| prod);
         /* Bound on the waits below on this queue's own work (installs, WorkNodes, admission). */
         let wait_ms = self.wait_timeout_ms();
@@ -14441,6 +14531,14 @@ impl Queue {
         } = held;
         let mut keep_qid_quarantined = false;
         let mut quarantined_vm = false;
+        if self.spec.is_tier3() {
+            return Released {
+                keep_qid: false,
+                quarantined_vm: false,
+                qid_claim,
+                rend_claim,
+            };
+        }
         if let Some(mut pipe) = comp_pipe {
             // SAFETY: offsets lie within `fw_scratch` (`CL_PIPE_SCRATCH_BYTES` = 0x5000).
             let drained = unsafe {
@@ -14551,7 +14649,7 @@ impl Queue {
         if !keep_qid {
             self.fw.free_qid(self.qid);
         }
-        if !self.spec.is_classic() {
+        if !self.spec.is_classic_or_tier3() {
             /* The graphs returned above, and any pooled compute graph of the QID freed above,
              * can now go idle. */
             self.fw.arm_sksm_idle_shrink(SKSM_GRAPH_IDLE_SHRINK);
@@ -14585,7 +14683,7 @@ impl Queue {
     /// tells (`StampSlot::kick_worker`), never during a recovery: `Some(Next::Later)` while one
     /// runs.
     fn close_for_open_client(&self) -> Option<Next> {
-        let g17p = !self.spec.is_classic() && !self.spec.is_m5_family();
+        let g17p = !self.spec.is_classic_or_tier3() && !self.spec.is_m5_family();
         /* Every pass of the worker asks: a VM that did not fail costs no lock. */
         let vm_failed = self.vm.is_faulted();
         if !g17p || !vm_failed {

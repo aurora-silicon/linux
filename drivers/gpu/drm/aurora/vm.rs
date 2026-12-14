@@ -1668,7 +1668,7 @@ impl Vm {
     /// mappings are its owner's to change.
     fn evict_if_abandoned(&self) {
         if should_evict_abandoned_vm(
-            self.spec.is_classic(),
+            self.spec.is_classic_or_tier3(),
             self.user_released.load(Ordering::Acquire),
             self.quarantined.load(Ordering::Acquire),
             self.active_queues.load(Ordering::Acquire),
@@ -1862,7 +1862,7 @@ impl Vm {
         /* SKSM (G17P & M5) render compact internal window: the render graphs' slices from
          * 0x10_0200_0000 (`target_arena_start`) and the grown-target arena above them, to
          * 0x10_8000_0000 on G17P and 0x11_0000_0000 on M5 (`target.rs`). */
-        if !spec.is_classic()
+        if !spec.is_classic_or_tier3()
             && va < target_arena_end(spec.is_m5_family())
             && end > SKSM_COMPACT_RESV_START
         {
