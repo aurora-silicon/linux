@@ -331,7 +331,14 @@ pub(crate) fn encode_sksm_compute_g17p(d: &mut [u8], a: &SksmComputeArgs) {
         rw.push(0x1a0b9, ift[4]);
         rw.push(0x1a0c1, ift[5]);
         rw.push(0x101d1, scratch.size_word());
-        rw.push(0x0d479, scratch.tail_word(crate::rt::G17P_TAIL));
+        rw.push(
+            0x0d479,
+            if a.ray.auxiliary == 0 {
+                scratch.tail_word(crate::rt::G17P_TAIL)
+            } else {
+                u64::from(a.ray.auxiliary)
+            },
+        );
         rw.push(0x1a0e9, scratch.stack_word());
         /* Gen1 publishes no level region: the driver word stays zero. */
         rw.push(0x1a141, 0);

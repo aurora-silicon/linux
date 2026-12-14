@@ -12463,6 +12463,12 @@ mod tests {
         assert_eq!(value(0x101d1), Some(0x403dd));
         assert_eq!(value(0x0d479), Some(8));
         assert_eq!(value(0x1a0e9), Some(0x70));
+        let mut aux_args = args;
+        aux_args.ray.auxiliary = 0x1234_5678;
+        cmd::encode_sksm_compute_g17p(&mut d, &aux_args);
+        let aux_rq = regs(&d);
+        let aux_val = |r: u32| aux_rq.iter().find(|&&(x, _)| x == r).map(|&(_, v)| v);
+        assert_eq!(aux_val(0x0d479), Some(0x1234_5678));
         assert_eq!(value(0x1a141), Some(0));
         assert_eq!(value(0x107a1), Some(0x160_0000));
         /* Everything else in order, as without scratch. */
