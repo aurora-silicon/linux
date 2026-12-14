@@ -8063,6 +8063,45 @@ struct Released {
     rend_claim: Option<QuotaClaim>,
 }
 
+/// Action after [`backlog_work`] tries to arm its dependency callback(s).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BacklogArmAction {
+    /// Armed or nothing left to publish: end this worker turn.
+    Done,
+    /// A waited fence already signalled before arm and the bounded retry budget remains: drop
+    /// the inner lock and immediately re-enter `publish_backlog()` in this same worker turn.
+    RetryNow,
+    /// Requeue the worker via `w.kick()` and end this turn (bounded fallback or timed retry).
+    Kick,
+}
+
+/// Decide the post-arm action for one [`backlog_work`] turn.
+///
+/// Only a fence wait whose `arm()` returned false (signalled before the callback attached) takes
+/// the immediate in-worker retry, and at most once per turn (`retries_left > 0`). Timed retries
+/// (`Next::Retry` / `Next::Later`) always end the turn with `Kick` so teardown boundaries remain
+/// intact.
+pub(crate) const fn backlog_arm_action(
+    is_wait: bool,
+    armed: bool,
+    needs_kick: bool,
+    retries_left: u8,
+) -> BacklogArmAction {
+    if is_wait {
+        if armed {
+            BacklogArmAction::Done
+        } else if retries_left > 0 {
+            BacklogArmAction::RetryNow
+        } else {
+            BacklogArmAction::Kick
+        }
+    } else if needs_kick {
+        BacklogArmAction::Kick
+    } else {
+        BacklogArmAction::Done
+    }
+}
+
 /// The backlog worker (`shim::Backlog`): publish what the queue's kept kicks no longer wait
 /// for, then wait for the next one's dependency.
 ///
@@ -8073,21 +8112,35 @@ struct Released {
 unsafe extern "C" fn backlog_work(ctx: *mut core::ffi::c_void) {
     // SAFETY: `ctx` is the queue, which stops the worker before it goes (`close_backlog`).
     let q = unsafe { &*ctx.cast::<Queue>() };
-    let next = q.publish_backlog();
-    match next {
-        Next::Retry => fsleep(Delta::from_micros(50)),
-        Next::Later => fsleep(Delta::from_micros((ABANDON_GRACE_NS / 1000) as i64)),
-        _ => {}
-    }
-    let g = q.inner.lock();
-    let Some(w) = g.worker.as_ref() else {
-        return;
-    };
-    match next {
-        Next::Wait(f) if w.arm(0, &f) => {}
-        Next::Wait2(a, b) if w.arm(0, &a) & w.arm(1, &b) => {}
-        Next::Wait(_) | Next::Wait2(..) | Next::Retry | Next::Later => w.kick(),
-        Next::Done | Next::Idle => {}
+    let mut retries_left = 1u8;
+    loop {
+        let next = q.publish_backlog();
+        match next {
+            Next::Retry => fsleep(Delta::from_micros(50)),
+            Next::Later => fsleep(Delta::from_micros((ABANDON_GRACE_NS / 1000) as i64)),
+            _ => {}
+        }
+        let g = q.inner.lock();
+        let Some(w) = g.worker.as_ref() else {
+            return;
+        };
+        let (is_wait, armed, needs_kick) = match next {
+            Next::Wait(f) => (true, w.arm(0, &f), false),
+            Next::Wait2(a, b) => (true, w.arm(0, &a) & w.arm(1, &b), false),
+            Next::Retry | Next::Later => (false, false, true),
+            Next::Done | Next::Idle => (false, false, false),
+        };
+        match backlog_arm_action(is_wait, armed, needs_kick, retries_left) {
+            BacklogArmAction::Done => return,
+            BacklogArmAction::RetryNow => {
+                retries_left -= 1;
+                drop(g);
+            }
+            BacklogArmAction::Kick => {
+                w.kick();
+                return;
+            }
+        }
     }
 }
 

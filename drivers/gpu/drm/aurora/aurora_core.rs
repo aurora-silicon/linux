@@ -7184,6 +7184,28 @@ mod tests {
         }
     }
 
+    /// When a backlog dependency fence signals before `arm()` attaches its callback, the worker
+    /// retries publication once immediately in the same turn and falls back to `kick()` once that
+    /// one-shot budget is spent; timed retries (`Retry`/`Later`) always yield via `kick()`.
+    #[test]
+    fn test_backlog_signal_during_arm_retry() {
+        use queue::{backlog_arm_action, BacklogArmAction};
+        /* Armed wait: sleep until the callback fires. */
+        assert_eq!(backlog_arm_action(true, true, false, 1), BacklogArmAction::Done);
+        assert_eq!(backlog_arm_action(true, true, false, 0), BacklogArmAction::Done);
+        /* Signalled during arm with budget: immediate in-worker retry. */
+        assert_eq!(
+            backlog_arm_action(true, false, false, 1),
+            BacklogArmAction::RetryNow
+        );
+        /* Signalled during arm after budget spent: yield via normal kick fallback. */
+        assert_eq!(backlog_arm_action(true, false, false, 0), BacklogArmAction::Kick);
+        /* Non-wait timed retry (`Next::Retry` / `Next::Later`): always kick. */
+        assert_eq!(backlog_arm_action(false, false, true, 1), BacklogArmAction::Kick);
+        /* Idle / Done: finish turn cleanly. */
+        assert_eq!(backlog_arm_action(false, false, false, 1), BacklogArmAction::Done);
+    }
+
     /// GPU memory is admitted with stock's limits for user VMs without idle reclaim (memacct.rs
     /// `Ledger::admit`): a user object, a GEM object or a userptr, stays within half of RAM per
     /// client and 67% per device, counting user objects only, and a refusal takes nothing. Kernel
