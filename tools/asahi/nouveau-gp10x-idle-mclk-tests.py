@@ -118,9 +118,17 @@ def build_source(mutation: str | None) -> str:
         new = "(0 && gp100_ram_display_active(device)) ||"
         assert old in ram_disp_and_park, "mutation target missing"
         ram_disp_and_park = ram_disp_and_park.replace(old, new, 1)
+    elif mutation == "reuse-idle-sample":
+        old = "*sample_ms = 0;"
+        assert old in df_step, "mutation target missing"
+        df_step = df_step.replace(old, "", 1)
+    elif mutation == "park-without-sample":
+        old = "if (!parked && add &&"
+        assert old in df_step, "mutation target missing"
+        df_step = df_step.replace(old, "if (!parked &&", 1)
     elif mutation == "drop-idle-hysteresis":
-        old = "if (!parked && *idle_ms >= GP100_MCLK_IDLE_PARK_MS)"
-        new = "if (!parked && *idle_ms >= 0)"
+        old = "if (!parked && add && *idle_ms >= GP100_MCLK_IDLE_PARK_MS)"
+        new = "if (!parked && add)"
         assert old in df_step, "mutation target missing"
         df_step = df_step.replace(old, new, 1)
     elif mutation == "drop-unpark-on-pin":
@@ -625,46 +633,66 @@ static void test_display_active_guard(void)
 
 static void test_idle_mclk_state_machine(void)
 {
-	u32 idle_ms = 0;
+	u32 idle_ms = 0, sample_ms;
 	int i;
 
 	/* Must accumulate full 3000 ms of <=5% idle before parking (dt capped at 500ms) */
-	assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 0, 5000)
+	sample_ms = 5000;
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 0, &sample_ms)
 	       == GP100_MCLK_IDLE_NONE);
 	assert(idle_ms == 500);
+
+	/* Repeated target requests cannot reuse a single idle sample. */
+	for (i = 0; i < 30; i++)
+		assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 0, &sample_ms)
+		       == GP100_MCLK_IDLE_NONE);
+	assert(idle_ms == 500);
 	for (i = 0; i < 4; i++) {
-		assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 20, 500)
+		sample_ms = 500;
+		assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 20, &sample_ms)
 		       == GP100_MCLK_IDLE_NONE);
 	}
 	assert(idle_ms == 2500);
 	/* 6th step hits 3000 ms -> PARK */
-	assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 50, 500)
+	sample_ms = 500;
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 50, &sample_ms)
+	       == GP100_MCLK_IDLE_PARK);
+
+	/* A deferred park still needs a fresh sample before retrying. */
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 50, &sample_ms)
+	       == GP100_MCLK_IDLE_NONE);
+	sample_ms = 100;
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, false, false, false, true, 50, &sample_ms)
 	       == GP100_MCLK_IDLE_PARK);
 
 	/* Once parked, staying idle emits NONE */
-	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, false, true, 0, 100)
+	sample_ms = 100;
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, false, true, 0, &sample_ms)
 	       == GP100_MCLK_IDLE_NONE);
 
 	/* Load spike (>=10% busy) unparks immediately and clears idle_ms */
-	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, false, true, 100, 100)
+	sample_ms = 100;
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, false, true, 100, &sample_ms)
 	       == GP100_MCLK_IDLE_UNPARK);
-	assert(idle_ms == 0);
+	assert(idle_ms == 0 && sample_ms == 0);
 
-	/* User pstate pin unparks immediately */
+	/* A pin must still wake memory without a new sample. */
 	idle_ms = 3000;
-	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, true, false, true, 0, 100)
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, true, false, true, 0, &sample_ms)
 	       == GP100_MCLK_IDLE_UNPARK);
 	assert(idle_ms == 0);
 
 	/* Active display hotplug unparks immediately */
 	idle_ms = 3000;
-	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, true, true, 0, 100)
+	sample_ms = 100;
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, true, true, 0, &sample_ms)
 	       == GP100_MCLK_IDLE_UNPARK);
 	assert(idle_ms == 0);
 
 	/* Non-min core frequency request unparks immediately */
 	idle_ms = 3000;
-	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, false, false, 0, 100)
+	sample_ms = 100;
+	assert(gp100_devfreq_idle_mclk_step(&idle_ms, true, false, false, false, 0, &sample_ms)
 	       == GP100_MCLK_IDLE_UNPARK);
 	assert(idle_ms == 0);
 }

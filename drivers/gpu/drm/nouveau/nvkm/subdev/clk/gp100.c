@@ -2964,10 +2964,11 @@ static void
 gp100_clk_busy(struct nvkm_clk *base, bool busy)
 {
 	struct gp100_clk *clk = gp100_clk(base);
-	ktime_t now = ktime_get();
 	unsigned long flags;
+	ktime_t now;
 
 	spin_lock_irqsave(&clk->busy_lock, flags);
+	now = ktime_get();
 	if (busy) {
 		if (!clk->busy_count++)
 			clk->busy_since = now;
@@ -2977,16 +2978,21 @@ gp100_clk_busy(struct nvkm_clk *base, bool busy)
 	spin_unlock_irqrestore(&clk->busy_lock, flags);
 }
 
-/* Fence-outstanding time since the previous call, in ns. */
+/*
+ * Timestamp the end of the sample under the same lock as fence changes.
+ * A poll delayed before acquiring the lock can otherwise predate the
+ * start of the interval it is about to charge.
+ */
 u64
-gp100_clk_take_busy_ns(struct nvkm_clk *base)
+gp100_clk_take_busy_ns(struct nvkm_clk *base, ktime_t *stamp)
 {
 	struct gp100_clk *clk = gp100_clk(base);
-	ktime_t now = ktime_get();
 	unsigned long flags;
+	ktime_t now;
 	u64 ns;
 
 	spin_lock_irqsave(&clk->busy_lock, flags);
+	now = ktime_get();
 	ns = clk->busy_ns;
 	if (clk->busy_count) {
 		ns += ktime_to_ns(ktime_sub(now, clk->busy_since));
@@ -2994,6 +3000,7 @@ gp100_clk_take_busy_ns(struct nvkm_clk *base)
 	}
 	clk->busy_ns = 0;
 	spin_unlock_irqrestore(&clk->busy_lock, flags);
+	*stamp = now;
 	return ns;
 }
 

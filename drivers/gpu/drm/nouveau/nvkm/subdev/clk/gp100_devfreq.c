@@ -73,8 +73,12 @@ enum gp100_mclk_idle_action {
 static enum gp100_mclk_idle_action
 gp100_devfreq_idle_mclk_step(u32 *idle_ms, bool parked, bool pinned,
 			     bool disp_active, bool at_min_freq,
-			     u32 busy_norm, u32 dt_ms)
+			     u32 busy_norm, u32 *sample_ms)
 {
+	u32 dt_ms = *sample_ms;
+
+	/* A governor can request multiple targets without sampling again. */
+	*sample_ms = 0;
 	if (pinned || disp_active || !at_min_freq ||
 	    busy_norm >= GP100_MCLK_WAKE_NORM_MIN) {
 		*idle_ms = 0;
@@ -87,7 +91,7 @@ gp100_devfreq_idle_mclk_step(u32 *idle_ms, bool parked, bool pinned,
 		if (*idle_ms < GP100_MCLK_IDLE_PARK_MS)
 			*idle_ms = min_t(u32, *idle_ms + add,
 					 GP100_MCLK_IDLE_PARK_MS);
-		if (!parked && *idle_ms >= GP100_MCLK_IDLE_PARK_MS)
+		if (!parked && add && *idle_ms >= GP100_MCLK_IDLE_PARK_MS)
 			return GP100_MCLK_IDLE_PARK;
 	} else {
 		*idle_ms = 0;
@@ -173,41 +177,45 @@ gp100_devfreq_reset(struct gp100_devfreq *df)
 		  GP100_PMU_IDLE_COUNT_RESET);
 	nvkm_wr32(device, GP100_PMU_IDLE_INTR_STATUS, 1);
 
-	gp100_clk_take_busy_ns(df->clk);
+	gp100_clk_take_busy_ns(df->clk, &df->last_update);
 	df->busy_time = 0;
 	df->total_time = 0;
-	df->last_update = ktime_get();
 }
 
-static void
+static int
 gp100_devfreq_update_util(struct gp100_devfreq *df)
 {
 	struct nvkm_device *device = df->clk->subdev.device;
 	u64 busy_cycles, total_cycles, fence_ns;
 	u32 intr_status, norm, fence_norm = 0;
-	ktime_t now = ktime_get();
+	ktime_t now;
 
-	df->total_time = ktime_us_delta(now, df->last_update);
-	fence_ns = gp100_clk_take_busy_ns(df->clk);
-	if (df->total_time > 0)
-		fence_norm = (u32)min_t(u64, GP100_PMU_BUSY_NORM_MAX,
-					div64_u64(fence_ns * GP100_PMU_BUSY_NORM_MAX,
-						  (u64)df->total_time * 1000U));
+	/* Validate the whole sample before consuming either load interval. */
+	busy_cycles = nvkm_rd32(device, GP100_PMU_IDLE_COUNT(GP100_PMU_IDLE_CNTR_BUSY));
+	if (busy_cycles == U32_MAX)
+		goto failed;
+	total_cycles = nvkm_rd32(device, GP100_PMU_IDLE_COUNT(GP100_PMU_IDLE_CNTR_TOTAL));
+	if (total_cycles == U32_MAX)
+		goto failed;
+	intr_status = nvkm_rd32(device, GP100_PMU_IDLE_INTR_STATUS);
+	if (intr_status == U32_MAX)
+		goto failed;
 
-	busy_cycles = nvkm_rd32(device,
-				GP100_PMU_IDLE_COUNT(GP100_PMU_IDLE_CNTR_BUSY)) &
-		      GP100_PMU_IDLE_COUNT_MASK;
-	total_cycles = nvkm_rd32(device,
-				 GP100_PMU_IDLE_COUNT(GP100_PMU_IDLE_CNTR_TOTAL)) &
-		       GP100_PMU_IDLE_COUNT_MASK;
-	intr_status = nvkm_rd32(device, GP100_PMU_IDLE_INTR_STATUS) & 1U;
-
+	fence_ns = gp100_clk_take_busy_ns(df->clk, &now);
 	nvkm_wr32(device, GP100_PMU_IDLE_COUNT(GP100_PMU_IDLE_CNTR_BUSY),
 		  GP100_PMU_IDLE_COUNT_RESET);
 	nvkm_wr32(device, GP100_PMU_IDLE_COUNT(GP100_PMU_IDLE_CNTR_TOTAL),
 		  GP100_PMU_IDLE_COUNT_RESET);
 
-	if (intr_status) {
+	df->total_time = ktime_us_delta(now, df->last_update);
+	if (df->total_time > 0)
+		fence_norm = (u32)min_t(u64, GP100_PMU_BUSY_NORM_MAX,
+					div64_u64(fence_ns * GP100_PMU_BUSY_NORM_MAX,
+						  (u64)df->total_time * 1000U));
+
+	busy_cycles &= GP100_PMU_IDLE_COUNT_MASK;
+	total_cycles &= GP100_PMU_IDLE_COUNT_MASK;
+	if (intr_status & 1U) {
 		norm = GP100_PMU_BUSY_NORM_MAX;
 		nvkm_wr32(device, GP100_PMU_IDLE_INTR_STATUS, 1);
 	} else if (!total_cycles || busy_cycles > total_cycles) {
@@ -232,6 +240,10 @@ gp100_devfreq_update_util(struct gp100_devfreq *df)
 	df->last_norm = norm;
 	df->last_dt_ms = (u32)min_t(u64, div_u64(df->total_time, 1000U), 500U);
 	df->last_update = now;
+	return 0;
+
+failed:
+	return gp100_devfreq_lost(df) ? -ENODEV : -EIO;
 }
 
 static unsigned long
@@ -357,7 +369,7 @@ gp100_devfreq_target(struct device *dev, unsigned long *freq, u32 flags)
 								disp_active,
 								*freq <= df->min_hz,
 								df->last_norm,
-								df->last_dt_ms);
+								&df->last_dt_ms);
 			if (mclk_act == GP100_MCLK_IDLE_UNPARK)
 				gp100_devfreq_apply_idle_mclk(df, mclk_act);
 		}
@@ -410,12 +422,12 @@ gp100_devfreq_get_dev_status(struct device *dev,
 	if (ret)
 		return ret;
 
-	gp100_devfreq_update_util(df);
+	ret = gp100_devfreq_update_util(df);
+	if (ret)
+		return ret;
 
 	status->busy_time = ktime_to_ns(df->busy_time);
 	status->total_time = ktime_to_ns(df->total_time);
-
-	gp100_devfreq_reset(df);
 	return 0;
 }
 
