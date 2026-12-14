@@ -38,6 +38,18 @@ pub(crate) fn read_due(last: Option<u64>, now: u64) -> bool {
     last.is_none_or(|last| now.wrapping_sub(last) >= SAMPLE_NS)
 }
 
+/// Effective PMP cooling level combining the thermal-framework governor state, PMP GPU
+/// power-budget state (which fails closed to `COOLING_MAX` on telemetry loss or lease expiry),
+/// and the hotspot backstop level (matches `drm/asahi` `g16/power.rs:497`).
+pub(crate) const fn effective_pmp_cooling_level(governor: u32, power: u32, backstop: u32) -> u32 {
+    let a = if governor > power { governor } else { power };
+    if a > backstop {
+        a
+    } else {
+        backstop
+    }
+}
+
 /// Performance-state ceiling for thermal cooling `level` (0..=COOLING_MAX) under `top`:
 /// one state per level below `top`, clamping to S1 at full cooling (`COOLING_MAX`).
 pub(crate) fn cooling_ceiling(top: u32, level: u32) -> u32 {
