@@ -2728,9 +2728,9 @@ mod tests {
         assert_eq!(decode(&older, &single).err(), Some(EINVAL));
         let prior = uapi::drm_aurora_pkt_render {
             ta_prior_render: 1,
-            ta_prior_compute: 1,
+            ta_prior_compute: 2,
             frag_prior_render: 1,
-            frag_prior_compute: 1,
+            frag_prior_compute: 3,
             ..good
         };
         assert!(decode(&prior, &m5).is_ok());
@@ -2748,7 +2748,7 @@ mod tests {
                 ..good
             },
             uapi::drm_aurora_pkt_render {
-                frag_prior_compute: 2,
+                frag_prior_compute: 1 << 32,
                 ..good
             },
         ] {
@@ -2923,10 +2923,11 @@ mod tests {
             (compute, 0),
         ];
         let mut renders = 0;
+        let mut computes = 0;
         let mut targets = [None; 10];
         for ((t, prior), target) in order.iter().zip(targets.iter_mut()) {
             let mut c = packet(*t, *prior);
-            ring::number(&mut c, &mut renders);
+            ring::number(&mut c, &mut renders, &mut computes);
             *target = ring::render_target(&c);
         }
         assert_eq!(renders, 5);
@@ -3018,6 +3019,165 @@ mod tests {
         assert_eq!(long.through(3, 0), Through::Newest);
         assert_eq!(long.through(4, 0), Through::At(mark(4, 0, 1004)));
         assert_eq!(long.through(n, 1), Through::Newest);
+    }
+
+    /// Exact per-stage compute prefixes (`ComputeLog` + `resolve_render_compute_deps`):
+    /// on G17P (`promote_frag_to_ta == false`), TA waits through `ta_target` and FS waits through
+    /// newer `frag_target`; on M5 (`promote_frag_to_ta == true`), `frag_target` is unconditionally
+    /// promoted onto TA (`ta_target.max(frag_target)`) for R1/R8 partial-render safety while
+    /// keeping exact-prefix narrowing; stale slots left behind by sequence holes are ignored.
+    #[test]
+    fn test_render_exact_compute_prior_and_log() {
+        use crate::queue::{
+            comp_kick_through, resolve_render_compute_deps, CompThrough, ComputeLog, ComputeMark,
+            RenderLog, RenderMark, Through, COMPUTE_LOG, RENDER_LOG,
+        };
+        let render_ty = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        let compute_ty = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+
+        /* Sequence numbering across computes c1..c4 and renders with split TA/FS prefixes. */
+        let mut renders = 0u64;
+        let mut computes = 0u64;
+        for _ in 0..4 {
+            let mut c = ring::DecodedCmd::zeroed();
+            c.pkt_type = compute_ty;
+            ring::number(&mut c, &mut renders, &mut computes);
+        }
+        assert_eq!(computes, 4);
+        let mut r = ring::DecodedCmd::zeroed();
+        r.pkt_type = render_ty;
+        r.render.ta_prior_compute = 3; // c2 (4 + 1 - 3)
+        r.render.frag_prior_compute = 1; // c4 (4 + 1 - 1)
+        ring::number(&mut r, &mut renders, &mut computes);
+        assert_eq!(ring::render_compute_targets(&r), (Some(2), Some(4)));
+
+        /* Out-of-range count-back waits for none. */
+        r.render.ta_prior_compute = 5;
+        r.render.frag_prior_compute = 0;
+        assert_eq!(ring::render_compute_targets(&r), (None, None));
+
+        /* Multi-channel ComputeLog: c1 on ch0 (kick 10), c2 on ch1 (kick 20),
+         * c3 on ch0 (kick 11), c4 on ch2 (kick 30). */
+        let mut log = ok!(ComputeLog::new());
+        let mk = |seq: u64, ch: u8, kick: u64| ComputeMark {
+            seq,
+            kick,
+            stamp: seq,
+            ch,
+        };
+        log.note(mk(1, 0, 10));
+        log.note(mk(2, 1, 20));
+        log.note(mk(3, 0, 11));
+        log.note(mk(4, 2, 30));
+
+        let prior_kicks = [
+            Some((50u32, 11u64)),
+            Some((51u32, 20u64)),
+            Some((52u32, 30u64)),
+        ];
+        assert_eq!(
+            comp_kick_through(prior_kicks[0], log.through(2, 0)),
+            Some((50, 10))
+        );
+        assert_eq!(
+            comp_kick_through(prior_kicks[1], log.through(2, 1)),
+            Some((51, 20))
+        );
+        assert_eq!(comp_kick_through(prior_kicks[2], log.through(2, 2)), None);
+
+        /* G17P split prefix (`promote_frag_to_ta == false`): ta_target = c2 -> (ch0:10, ch1:20)
+         * on TA; frag_target = c4 -> ch0 advances to 11 and ch2 adds 30 on FS, while ch1 stays
+         * covered by TA (kick 20) and is not duplicated on FS. */
+        let mut ta_deps = [(0u32, 0u64, 0u64); 8];
+        let mut fs_deps = [(0u32, 0u64, 0u64); 4];
+        let (ta_n, fs_n) = resolve_render_compute_deps(
+            &log,
+            &prior_kicks,
+            Some(2),
+            Some(4),
+            false,
+            1,
+            &mut ta_deps,
+            &mut fs_deps,
+        );
+        assert_eq!(ta_n, 2);
+        assert_eq!(ta_deps[..ta_n], [(50, 10, 1), (51, 20, 1)]);
+        assert_eq!(fs_n, 2);
+        assert_eq!(fs_deps[..fs_n], [(50, 11, 1), (52, 30, 1)]);
+
+        /* M5 unconditional promotion (`promote_frag_to_ta == true`, R1/R8): frag_target is
+         * always promoted onto TA regardless of other_busy, while preserving exact-prefix
+         * narrowing (ta=None, frag=c2 waits only through c2 on TA, skipping c3/c4, with 0 FS). */
+        let (ta_n_m5_narrow, fs_n_m5_narrow) = resolve_render_compute_deps(
+            &log,
+            &prior_kicks,
+            None,
+            Some(2),
+            true,
+            1,
+            &mut ta_deps,
+            &mut fs_deps,
+        );
+        assert_eq!(ta_n_m5_narrow, 2);
+        assert_eq!(ta_deps[..ta_n_m5_narrow], [(50, 10, 1), (51, 20, 1)]);
+        assert_eq!(fs_n_m5_narrow, 0);
+
+        let (ta_n2, fs_n2) = resolve_render_compute_deps(
+            &log,
+            &prior_kicks,
+            Some(2),
+            Some(4),
+            true,
+            1,
+            &mut ta_deps,
+            &mut fs_deps,
+        );
+        assert_eq!(ta_n2, 3);
+        assert_eq!(ta_deps[..ta_n2], [(50, 11, 1), (51, 20, 1), (52, 30, 1)]);
+        assert_eq!(fs_n2, 0);
+
+        /* Overflow past 128 entries falls back conservatively to Newest. */
+        let mut long = ok!(ComputeLog::new());
+        let n = COMPUTE_LOG as u64 + 3;
+        for seq in 1..=n {
+            long.note(mk(seq, 0, 500 + seq));
+        }
+        assert_eq!(long.through(3, 0), CompThrough::Newest);
+        assert_eq!(long.through(4, 0), CompThrough::At(mk(4, 0, 504)));
+        assert_eq!(long.through(n, 1), CompThrough::Newest);
+
+        /* Stale-slot hole guard (`ComputeLog` and `RenderLog`): skipping seq 129 leaves seq 1
+         * sitting in slot 1 while seq 130 evicts seq 2 (on ch 0 / pair 0). Looking up through
+         * target 5 on ch 0 / pair 0 must ignore the 128-stale seq 1 slot and return Newest. */
+        let mut comp_hole = ok!(ComputeLog::new());
+        comp_hole.note(mk(1, 0, 10));
+        comp_hole.note(mk(2, 0, 11));
+        for seq in 3..=(COMPUTE_LOG as u64) {
+            comp_hole.note(mk(seq, 1, 100 + seq));
+        }
+        /* Skip COMPUTE_LOG + 1 (129); note COMPUTE_LOG + 2 (130), overwriting slot 2. */
+        comp_hole.note(mk(COMPUTE_LOG as u64 + 2, 1, 900));
+        assert_eq!(comp_hole.through(5, 0), CompThrough::Newest);
+        assert_eq!(comp_hole.through(1, 0), CompThrough::Newest);
+        assert_eq!(comp_hole.through(5, 1), CompThrough::At(mk(5, 1, 105)));
+
+        let mut rend_hole = ok!(RenderLog::new());
+        let rmk = |seq: u64, pair: u8, kick: u64| RenderMark {
+            seq,
+            kick,
+            stamp: seq,
+            pair,
+            initbm: false,
+        };
+        rend_hole.note(rmk(1, 0, 10));
+        rend_hole.note(rmk(2, 0, 11));
+        for seq in 3..=(RENDER_LOG as u64) {
+            rend_hole.note(rmk(seq, 1, 100 + seq));
+        }
+        rend_hole.note(rmk(RENDER_LOG as u64 + 2, 1, 900));
+        assert_eq!(rend_hole.through(5, 0), Through::Newest);
+        assert_eq!(rend_hole.through(1, 0), Through::Newest);
+        assert_eq!(rend_hole.through(5, 1), Through::At(rmk(5, 1, 105)));
     }
 
     /// Classic renders of different VMs run side by side unless either has mesh shading, and
