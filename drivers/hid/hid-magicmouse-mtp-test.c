@@ -396,6 +396,36 @@ static void test_mtp_hand_ellipse(struct kunit *test)
 			MTP_PALM_CANDIDATE);
 }
 
+static void test_mtp_ellipse_and_debounce(struct kunit *test)
+{
+	const struct mtp_palm_config cfg = magicmouse_mtp_fallback(0);
+	DECLARE_BITMAP(palms, U8_MAX + 1) = {};
+	DECLARE_BITMAP(classed, U8_MAX + 1) = {};
+	struct tp_finger f[2];
+
+	/* One wide ellipse, one thin ellipse with a broad surface patch. */
+	f[0] = make_finger(5, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 12, 173, 1690, 0);
+	f[0].tool_minor = cpu_to_le16(690);
+	f[1] = make_finger(8, MAGICMOUSE_MTP_STATE_MAKE_TOUCH, 12, 740, 1690, 0);
+	f[1].tool_minor = cpu_to_le16(400);
+	magicmouse_mtp_update_palms(&cfg, palms, classed, (const u8 *)f, 2);
+	KUNIT_EXPECT_TRUE(test, test_bit(5, palms));
+	KUNIT_EXPECT_FALSE(test, test_bit(8, palms));
+	KUNIT_EXPECT_TRUE(test, test_bit(8, classed));
+
+	/* Reorder records. The first mark sticks and the second matures. */
+	f[0] = make_finger(8, MAGICMOUSE_MTP_STATE_TOUCHING, 12, 740, 1690, 0);
+	f[0].tool_minor = cpu_to_le16(400);
+	f[1] = make_finger(5, MAGICMOUSE_MTP_STATE_TOUCHING, 2, 155, 900, 0);
+	magicmouse_mtp_update_palms(&cfg, palms, classed, (const u8 *)f, 2);
+	KUNIT_EXPECT_TRUE(test, test_bit(5, palms));
+	KUNIT_EXPECT_TRUE(test, test_bit(8, palms));
+
+	magicmouse_mtp_update_palms(&cfg, palms, classed, NULL, 0);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(palms, U8_MAX + 1));
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(classed, U8_MAX + 1));
+}
+
 static struct kunit_case magicmouse_mtp_test_cases[] = {
 	KUNIT_CASE(test_unconfigured_pad),
 	KUNIT_CASE(test_palm_approach_and_mixed_touch),
@@ -407,6 +437,7 @@ static struct kunit_case magicmouse_mtp_test_cases[] = {
 	KUNIT_CASE(test_palm_classes_and_debounce_modes),
 	KUNIT_CASE(test_contact_class_capabilities),
 	KUNIT_CASE(test_mtp_hand_ellipse),
+	KUNIT_CASE(test_mtp_ellipse_and_debounce),
 	{}
 };
 
