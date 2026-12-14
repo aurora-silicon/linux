@@ -952,26 +952,35 @@ gp100_clk_pin_replan_due(struct gp100_clk *clk, u32 up_khz, int temp_c,
 	return true;
 }
 
-static u32
+static int
 gp100_clk_measure_cntr(struct gp100_clk *clk, u32 cfg_reg, u32 cnt_reg,
 		       u32 src_field, u32 scale)
 {
 	struct nvkm_subdev *subdev = &clk->base.subdev;
 	struct nvkm_device *device = subdev->device;
-	u32 save, val, cnt = 0;
-	int retries;
+	u32 save, val;
+	int retries, khz = 0;
 
 	mutex_lock(&clk->lock);
+	if (gp100_clk_device_lost(&clk->base))
+		goto lost;
 
 	save = nvkm_rd32(device, cfg_reg);
+	if (save == U32_MAX)
+		goto invalid;
 
 	/* Reset and disable the counter before sampling. */
 	nvkm_wr32(device, cfg_reg, GP100_CNTR_CFG_RESET);
-	(void)nvkm_rd32(device, cfg_reg);
+	val = nvkm_rd32(device, cfg_reg);
+	if (val == U32_MAX)
+		goto out_restore;
 
 	for (retries = GP100_CNTR_SETTLE_RETRIES; retries > 0; retries--) {
 		udelay(5);
-		if (!nvkm_rd32(device, cnt_reg))
+		val = nvkm_rd32(device, cnt_reg);
+		if (val == U32_MAX)
+			goto out_restore;
+		if (!val)
 			break;
 	}
 
@@ -985,21 +994,42 @@ gp100_clk_measure_cntr(struct gp100_clk *clk, u32 cfg_reg, u32 cnt_reg,
 	      (GP100_CNTR_XTAL_CLKS & GP100_CNTR_CFG_NOOFIPCLKS_MASK) |
 	      src_field;
 	nvkm_wr32(device, cfg_reg, val);
-	(void)nvkm_rd32(device, cfg_reg);
+	val = nvkm_rd32(device, cfg_reg);
+	if (val == U32_MAX)
+		goto out_restore;
 
 	usleep_range(120, 200);
 
-	cnt = (nvkm_rd32(device, cnt_reg) & 0x000fffff) *
-	      GP100_CNTR_KHZ_PER_TICK * scale;
+	/* Check the full read before masking it down to a 20-bit count. */
+	val = nvkm_rd32(device, cnt_reg);
+	if (val != U32_MAX)
+		khz = (val & 0x000fffff) * GP100_CNTR_KHZ_PER_TICK * scale;
 
 out_restore:
+	/* A failed TRIM read alone does not prove the link is down. */
+	if (val == U32_MAX && gp100_clk_device_lost(&clk->base))
+		goto lost;
 	nvkm_wr32(device, cfg_reg, GP100_CNTR_CFG_RESET);
-	(void)nvkm_rd32(device, cfg_reg);
+	if (nvkm_rd32(device, cfg_reg) == U32_MAX) {
+		if (gp100_clk_device_lost(&clk->base))
+			goto lost;
+		khz = 0;
+	}
 	nvkm_wr32(device, cfg_reg, save);
-	(void)nvkm_rd32(device, cfg_reg);
+	if (nvkm_rd32(device, cfg_reg) == U32_MAX)
+		goto invalid;
 
+out:
 	mutex_unlock(&clk->lock);
-	return cnt;
+	return khz;
+
+invalid:
+	khz = 0;
+	if (!gp100_clk_device_lost(&clk->base))
+		goto out;
+lost:
+	khz = -ENODEV;
+	goto out;
 }
 
 static u32
@@ -1011,7 +1041,8 @@ gp100_clk_read_sppll0(struct nvkm_device *device)
 	u32 m = coef & 0xff;
 	u32 khz;
 
-	if (!(ctrl & GP100_SPPLL0_ENABLE) || !m || !n || !device->crystal)
+	if (ctrl == U32_MAX || !(ctrl & GP100_SPPLL0_ENABLE) ||
+	    !m || !n || !device->crystal)
 		return 0;
 
 	khz = device->crystal * n / m;
@@ -1157,14 +1188,6 @@ gp100_clk_read(struct nvkm_clk *base, enum nv_clk_src src)
 		return device->crystal;
 	case nv_clk_src_href:
 		return 100000;
-	default:
-		break;
-	}
-
-	if (gp100_clk_device_lost(base))
-		return -ENODEV;
-
-	switch (src) {
 	case nv_clk_src_gpc:
 		return gp100_clk_measure_cntr(clk,
 					      GP100_TRIM_GPC_CNTR_CFG,
@@ -2539,6 +2562,24 @@ gp100_clk_update_pstates(struct gp100_clk *clk)
 	}
 }
 
+/* Only save a clock we can park and restore from the captured registers. */
+static bool
+gp100_clk_boot_valid(const struct gp100_clk *clk)
+{
+	return clk->boot_gpc_khz && clk->boot_gpcpll_cfg != U32_MAX &&
+	       clk->boot_gpcpll_coeff != U32_MAX && clk->boot_gpc_mux != U32_MAX &&
+	       clk->boot_nafll_sel != U32_MAX && clk->boot_alt_src != U32_MAX &&
+	       clk->boot_alt_div != U32_MAX;
+}
+
+static bool
+gp100_slave_boot_valid(const struct gp100_slave_clk *s)
+{
+	return s->boot_khz && s->boot_cfg != U32_MAX && s->boot_coeff != U32_MAX &&
+	       s->boot_mux != U32_MAX && s->boot_alt_src != U32_MAX &&
+	       s->boot_alt_div != U32_MAX && (s->is_sys || s->boot_sel_vco != U32_MAX);
+}
+
 static int
 gp100_clk_init(struct nvkm_clk *base)
 {
@@ -2558,15 +2599,15 @@ gp100_clk_init(struct nvkm_clk *base)
 	atomic_set(&clk->lost, 0);
 
 	plm = nvkm_rd32(device, GP100_TRIM_GPC_BCAST_PLM);
-	clk->gpc_writable = !!(plm & GP100_TRIM_PLM_W_L0);
-	clk->sys_writable = !!(nvkm_rd32(device, GP100_TRIM_SYS_PLM) &
-			       GP100_TRIM_PLM_W_L0);
+	clk->gpc_writable = plm != U32_MAX && (plm & GP100_TRIM_PLM_W_L0);
+	plm = nvkm_rd32(device, GP100_TRIM_SYS_PLM);
+	clk->sys_writable = plm != U32_MAX && (plm & GP100_TRIM_PLM_W_L0);
 	clk->sppll0_khz = gp100_clk_read_sppll0(device);
 	gp100_clk_therm_setup(clk);
 	clk->base_gpc_khz = gp100_clk_bios_base_khz(base);
 
 	if (!clk->boot_saved) {
-		int xbar_khz, sys_khz;
+		int khz;
 
 		clk->boot_gpcpll_cfg = nvkm_rd32(device, GP100_GPCPLL_CFG);
 		clk->boot_gpcpll_coeff = nvkm_rd32(device, GP100_GPCPLL_COEFF);
@@ -2574,7 +2615,18 @@ gp100_clk_init(struct nvkm_clk *base)
 		clk->boot_nafll_sel = nvkm_rd32(device, GP100_TRIM_GPC_NAFLL_SEL);
 		clk->boot_alt_src = nvkm_rd32(device, GP100_TRIM_GPC_ALT_SRC);
 		clk->boot_alt_div = nvkm_rd32(device, GP100_TRIM_GPC_ALT_DIV);
-		clk->boot_gpc_khz = gp100_clk_read(base, nv_clk_src_gpc);
+		khz = gp100_clk_read(base, nv_clk_src_gpc);
+		if (khz < 0)
+			return khz;
+		clk->boot_gpc_khz = khz;
+		if (!gp100_clk_boot_valid(clk)) {
+			/* Leave boot_saved clear so the next init can sample again. */
+			base->allow_reclock = false;
+			if (gp100_clk_device_lost(base))
+				return -ENODEV;
+			nvkm_warn(subdev, "incomplete GPC boot state, keeping boot clocks\n");
+			return 0;
+		}
 		clk->cur_src = GP100_SRC_NAFLL;
 
 		clk->xbar.name = "XBAR";
@@ -2590,8 +2642,10 @@ gp100_clk_init(struct nvkm_clk *base)
 		clk->xbar.boot_sel_vco = nvkm_rd32(device, GP100_TRIM_SYS_SEL_VCO);
 		clk->xbar.boot_alt_src = nvkm_rd32(device, GP100_TRIM_XBAR_ALT_SRC);
 		clk->xbar.boot_alt_div = nvkm_rd32(device, GP100_TRIM_XBAR_ALT_DIV);
-		xbar_khz = gp100_clk_read(base, nv_clk_src_rop);
-		clk->xbar.boot_khz = xbar_khz > 0 ? (u32)xbar_khz : 0;
+		khz = gp100_clk_read(base, nv_clk_src_rop);
+		if (khz < 0)
+			return khz;
+		clk->xbar.boot_khz = khz;
 		clk->xbar.cur_khz = clk->xbar.boot_khz;
 
 		clk->sys.name = "SYS";
@@ -2606,8 +2660,10 @@ gp100_clk_init(struct nvkm_clk *base)
 		clk->sys.boot_mux = nvkm_rd32(device, GP100_SYS_NAFLL_MUX);
 		clk->sys.boot_alt_src = nvkm_rd32(device, GP100_TRIM_SYS_ALT_SRC);
 		clk->sys.boot_alt_div = nvkm_rd32(device, GP100_TRIM_SYS_ALT_DIV);
-		sys_khz = gp100_clk_read(base, nv_clk_src_hubk07);
-		clk->sys.boot_khz = sys_khz > 0 ? (u32)sys_khz : 0;
+		khz = gp100_clk_read(base, nv_clk_src_hubk07);
+		if (khz < 0)
+			return khz;
+		clk->sys.boot_khz = khz;
 		clk->sys.cur_khz = clk->sys.boot_khz;
 
 		clk->boot_saved = true;
@@ -2640,7 +2696,7 @@ gp100_clk_init(struct nvkm_clk *base)
 		gp100_bios_parse_slaves(bios, &xbar_ratio, &xbar_max,
 					&sys_ratio, &sys_max);
 
-		if (xbar_ratio && xbar_max && clk->xbar.boot_khz &&
+		if (xbar_ratio && xbar_max && gp100_slave_boot_valid(&clk->xbar) &&
 		    (clk->xbar.boot_mux & GP100_SLAVE_NAFLL_MUX_NAFLL) &&
 		    (clk->xbar.boot_sel_vco & GP100_TRIM_SYS_SEL_VCO_XBAR) &&
 		    !nvbios_pll_parse(bios, GP100_XBARPLL_CFG, &clk->xbar.pll)) {
@@ -2649,7 +2705,7 @@ gp100_clk_init(struct nvkm_clk *base)
 			clk->xbar.enabled = true;
 		}
 
-		if (sys_ratio && sys_max && clk->sys.boot_khz &&
+		if (sys_ratio && sys_max && gp100_slave_boot_valid(&clk->sys) &&
 		    (clk->sys.boot_mux & GP100_SLAVE_NAFLL_MUX_NAFLL) &&
 		    (clk->sys.boot_alt_src & GP100_TRIM_SYS_ALT_SRC_MAIN) &&
 		    (clk->sys.boot_alt_src & GP100_TRIM_SYS_ALT_SRC_PLL) &&
@@ -2794,7 +2850,12 @@ gp100_clk_init(struct nvkm_clk *base)
 		WRITE_ONCE(clk->guard_active, true);
 		schedule_delayed_work(&clk->guard_work,
 				      msecs_to_jiffies(GP100_GUARD_POLL_MS));
-		gp100_devfreq_init(base, &clk->devfreq);
+		if (gp100_devfreq_init(base, &clk->devfreq) == -ENODEV) {
+			WRITE_ONCE(clk->guard_active, false);
+			cancel_delayed_work_sync(&clk->guard_work);
+			base->allow_reclock = false;
+			return -ENODEV;
+		}
 		if (gp100_clk_is_pinned(base))
 			nvkm_clk_pwrsrc(device);
 	} else if (READ_ONCE(clk->force_boot_mclk_pending)) {

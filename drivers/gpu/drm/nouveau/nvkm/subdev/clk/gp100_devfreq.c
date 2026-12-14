@@ -455,6 +455,28 @@ gp100_devfreq_add_opp_khz(struct gp100_devfreq *df, struct device *dev,
 		df->opp_hz[df->nr_opps++] = core_hz;
 }
 
+static int
+gp100_devfreq_initial_khz(struct nvkm_clk *base, u32 max_khz)
+{
+	u32 actual_khz = 0;
+	int khz, ret;
+
+	/*
+	 * Only a measured rate above the ceiling calls for a step down.
+	 * A zero TRIM sample means the rate is unknown.
+	 */
+	khz = nvkm_clk_read(base, nv_clk_src_gpc);
+	if (khz <= 0 || (u32)khz <= max_khz)
+		return khz;
+
+	ret = gp100_clk_set_gpc_khz(base, max_khz, &actual_khz);
+	if (ret == -ENODEV && gp100_clk_device_lost(base))
+		return -ENODEV;
+	if (!ret && actual_khz)
+		return actual_khz;
+	return khz;
+}
+
 int
 gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 {
@@ -562,20 +584,19 @@ gp100_devfreq_init(struct nvkm_clk *base, struct gp100_devfreq **pdevfreq)
 	gp100_pmu_init_idle_counters(device);
 	gp100_devfreq_reset(df);
 
-	cur_khz = nvkm_clk_read(base, nv_clk_src_gpc);
-	if (cur_khz <= 0 || (u32)cur_khz > max_khz) {
-		u32 actual_khz = 0;
-
-		if (!gp100_clk_set_gpc_khz(base, max_khz, &actual_khz) &&
-		    actual_khz)
-			cur_khz = actual_khz;
+	cur_khz = gp100_devfreq_initial_khz(base, max_khz);
+	if (cur_khz < 0) {
+		dev_pm_opp_remove_all_dynamic(device->dev);
+		kfree(df);
+		return cur_khz;
 	}
+
 	df->profile.timer = DEVFREQ_TIMER_DELAYED;
 	df->profile.polling_ms = 100;
-	df->profile.initial_freq =
-		gp100_devfreq_account_opp(df, (cur_khz > 0)
-					      ? (unsigned long)cur_khz * 500UL
-					      : max_hz);
+	/* Leave accounting uninitialized until the first valid target. */
+	if (cur_khz)
+		df->profile.initial_freq =
+			gp100_devfreq_account_opp(df, (unsigned long)cur_khz * 500UL);
 	df->profile.target = gp100_devfreq_target;
 	df->profile.get_cur_freq = gp100_devfreq_get_cur_freq;
 	df->profile.get_dev_status = gp100_devfreq_get_dev_status;
