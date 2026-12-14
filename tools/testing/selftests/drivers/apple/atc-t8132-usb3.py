@@ -120,7 +120,7 @@ struct apple_atcphy {
     const struct atcphy_hw *hw;
     struct device *dev;
     bool t8132_ss, t8132_common_owned, t8132_suspended, t8132_failed, host_active, dwc3_running;
-    bool ss_tunables, mode_dirty, pipe_pending, swap_lanes, usb_off_pending, usb_off_drained, usb2_device;
+    bool ss_tunables, mode_dirty, pipe_dirty, pipe_pending, swap_lanes, usb_off_pending, usb_off_drained, usb2_device;
     unsigned dp_usb_context_valid, dp_usb_context_dirty;
     bool cio_tunables, cio_powered, t8132_dp_alt, fixed_usb2, fixed_ss, hibernated, pd_was_off, pd_state_forgotten, idle_rpm;
     bool t8103_dummy_pending, t8103_usb3_workaround, fixed_usb3, cio_only;
