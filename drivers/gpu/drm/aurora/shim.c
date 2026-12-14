@@ -9,6 +9,7 @@
 #include <linux/arch_topology.h>
 #include <linux/atomic.h>
 #include <linux/completion.h>
+#include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cpumask.h>
 #include <linux/delay.h>
@@ -995,6 +996,12 @@ static int aurora_pick_max_cap_online_cpu(int cur)
 	return best;
 }
 
+/*
+ * Queue work on an online highest-capacity CPU when called from a lower-capacity
+ * core. Steering to a remote @target CPU is intentionally best-effort: get_cpu()
+ * stabilizes the local capacity check, and schedule_work_on() falls back cleanly
+ * inside the workqueue core if @target goes offline concurrently.
+ */
 bool aurora_shim_work_queue(void *work_ctx)
 {
 	struct aurora_work_ctx *item = work_ctx;
@@ -1934,6 +1941,7 @@ void aurora_shim_progress_free(void *progress)
 struct aurora_backlog_probe {
 	struct completion done;
 	int cpus;
+	int online;
 	int policy;
 	int prio;
 };
@@ -1941,8 +1949,18 @@ struct aurora_backlog_probe {
 static void aurora_backlog_probe_fn(void *ctx)
 {
 	struct aurora_backlog_probe *p = ctx;
+	cpumask_var_t max_cpus;
 
-	p->cpus = current->nr_cpus_allowed;
+	cpus_read_lock();
+	p->cpus = cpumask_weight_and(current->cpus_ptr, cpu_online_mask);
+	p->online = num_online_cpus();
+	if (zalloc_cpumask_var(&max_cpus, GFP_KERNEL)) {
+		if (aurora_max_capacity_cpus(max_cpus) &&
+		    cpumask_intersects(max_cpus, cpu_online_mask))
+			p->online = cpumask_weight_and(max_cpus, cpu_online_mask);
+		free_cpumask_var(max_cpus);
+	}
+	cpus_read_unlock();
 	p->policy = current->policy;
 	p->prio = current->rt_priority;
 	complete(&p->done);
@@ -1950,24 +1968,22 @@ static void aurora_backlog_probe_fn(void *ctx)
 
 /*
  * KUnit: run one item on a fresh backlog and report the worker that ran it:
- * the CPUs it may run on, its scheduling policy and real-time priority, and
- * the CPUs online. 0, or -ENOMEM / -ETIMEDOUT (1 s).
+ * the online CPUs it may run on, its scheduling policy and real-time priority,
+ * and the matching online CPU count taken under the same hotplug read lock.
+ * Returns 0, or -ENOMEM / -ETIMEDOUT (1 s).
  */
 int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online)
 {
-	struct aurora_backlog_probe p = { .cpus = 0, .policy = -1, .prio = -1 };
-	cpumask_var_t max_cpus;
+	struct aurora_backlog_probe p = {
+		.cpus = 0,
+		.online = 0,
+		.policy = -1,
+		.prio = -1,
+	};
 	void *b;
 	int ret = 0;
 
 	init_completion(&p.done);
-	*online = num_online_cpus();
-	if (zalloc_cpumask_var(&max_cpus, GFP_KERNEL)) {
-		if (aurora_max_capacity_cpus(max_cpus) &&
-		    cpumask_intersects(max_cpus, cpu_online_mask))
-			*online = cpumask_weight_and(max_cpus, cpu_online_mask);
-		free_cpumask_var(max_cpus);
-	}
 	b = aurora_shim_backlog_alloc(aurora_backlog_probe_fn, &p);
 	if (!b)
 		return -ENOMEM;
@@ -1977,6 +1993,7 @@ int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online)
 	aurora_shim_backlog_stop(b);
 	aurora_shim_backlog_free(b);
 	*cpus = p.cpus;
+	*online = p.online;
 	*policy = p.policy;
 	*prio = p.prio;
 	return ret;
