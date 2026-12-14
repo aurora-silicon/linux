@@ -114,8 +114,6 @@ impl kernel::InPlaceModule for DriverModule {
         // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { binding::init() };
         // SAFETY: Module init runs once, before either adapter is registered below.
-        unsafe { boot_memory::init() };
-        // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { queue_share::init() };
         // SAFETY: Module init runs once, before either adapter is registered below.
         unsafe { mmu::residency_init() };

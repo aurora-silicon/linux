@@ -166,6 +166,8 @@ struct Pending {
     footprint: Option<Arc<super::hazard::Footprint>>,
     /// A compute command's claim, taken before its SUBMIT provisions its backing.
     claim: Option<super::context::ComputeClaim>,
+    /// True if this render belongs to an independent multi-render burst in this submit ioctl.
+    independent_burst: bool,
 }
 
 /// Up to [`MAX_COMMANDS_PER_SUBMISSION`] commands. Keeping each entry behind
@@ -583,6 +585,7 @@ impl<B: Backend> Queue<B> {
             completion,
             entry.footprint.take(),
             batch_renders,
+            entry.independent_burst,
             checked_inputs,
             command_inputs,
             producers,
@@ -699,6 +702,7 @@ impl<B: Backend> Queue<B> {
                     destinations: Some(destinations),
                     footprint,
                     claim: None,
+                    independent_burst: false,
                 },
                 GFP_KERNEL_ACCOUNT,
             )?;
@@ -806,6 +810,20 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             )
             .unwrap_or(u16::MAX);
             let has_render = batch_renders != 0;
+            if batch_renders >= 2 {
+                let burst_mask = admission::independent_render_burst_mask(pending.len(), |idx| {
+                    let entry = &pending[idx];
+                    admission::BurstCmd {
+                        render: matches!(entry.command, Some(Validated::Render { .. })),
+                        order: entry.order,
+                        footprint: entry.footprint.as_deref(),
+                    }
+                });
+                for (idx, entry) in pending.iter_mut().enumerate() {
+                    entry.independent_burst =
+                        idx < u64::BITS as usize && (burst_mask & (1u64 << idx)) != 0;
+                }
+            }
             let compute_only = !has_render && !pending.is_empty();
             if super::timeout::select_submission(
                 pending
