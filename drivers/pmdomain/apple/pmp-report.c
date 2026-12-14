@@ -2941,27 +2941,38 @@ void apple_pmp_agx_activity_resume(void)
 EXPORT_SYMBOL_GPL(apple_pmp_agx_activity_resume);
 
 /*
- * System sleep: withdraw the request before the devices suspend and decide again after resume. Whether bit 9 held through s2idle costs power is not
- * measured (a held display request cost about 0.25 W on J514S), and the PMP may drop the word across sleep, which would leave voted true with nothing
- * on the wire. Clearing and re-voting covers both.
+ * System sleep and hibernation: withdraw the request before devices suspend or
+ * quiesce for a restore, and decide again after resume or an aborted restore.
+ * Whether bit 9 held through s2idle costs power is not measured (a held display
+ * request cost about 0.25 W on J514S), and the PMP may drop the word across
+ * sleep, which would leave voted true with nothing on the wire. Clearing and
+ * re-voting covers both.
  */
-static int apple_pmp_agx_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+static int apple_pmp_agx_pm_notify_ctrl(struct apple_pmp_agx_ctrl *ctrl,
+					unsigned long action)
 {
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
-	case PM_HIBERNATION_PREPARE: {
-		guard(mutex)(&apple_pmp_agx.lifecycle_mutex);
-		apple_pmp_agx_release_locked(&apple_pmp_agx, AGX_VOTE_STOP_PM);
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE: {
+		guard(mutex)(&ctrl->lifecycle_mutex);
+		apple_pmp_agx_release_locked(ctrl, AGX_VOTE_STOP_PM);
 		break;
 	}
 	case PM_POST_SUSPEND:
-	case PM_POST_HIBERNATION: {
-		guard(mutex)(&apple_pmp_agx.lifecycle_mutex);
-		apple_pmp_agx_resume_locked(&apple_pmp_agx, AGX_VOTE_STOP_PM);
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE: {
+		guard(mutex)(&ctrl->lifecycle_mutex);
+		apple_pmp_agx_resume_locked(ctrl, AGX_VOTE_STOP_PM);
 		break;
 	}
 	}
 	return NOTIFY_DONE;
+}
+
+static int apple_pmp_agx_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	return apple_pmp_agx_pm_notify_ctrl(&apple_pmp_agx, action);
 }
 
 static struct notifier_block apple_pmp_agx_pm_nb = {
