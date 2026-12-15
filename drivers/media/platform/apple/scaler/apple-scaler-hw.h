@@ -218,6 +218,8 @@ void asc_submit_regs(struct apple_scaler *asc, int n);
 void asc_free(struct v4l2_device *v4l2_dev);
 void asc_cleanup(void *data);
 void asc_unbind(struct apple_scaler *asc);
+int asc_force_suspend(struct device *dev);
+int asc_suspend(struct device *dev);
 struct apple_scaler *asc_kunit_alloc_dev(struct device *dev,
 					 struct v4l2_m2m_dev *m2m_dev,
 					 bool fw_fronted, void __iomem *regs,

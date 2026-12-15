@@ -346,6 +346,7 @@ static void cp_dark(struct cp_panel *panel, bool running_on)
 		revoked = panel->sm.active;
 		panel->sm.active = 0;
 		panel->sm.uncovered = 0;
+		panel->sm.continued = 0;
 		if (!cp_sm_want(&panel->sm))
 			panel->sm.state = CP_SM_OFF;
 	}
@@ -1031,6 +1032,33 @@ static const struct kernel_param_ops cp_style_ops = {
 module_param_cb(style, &cp_style_ops, &cp_style, 0644);
 MODULE_PARM_DESC(style, "auto (per display), outline or dot; switchable at any time");
 
+static int cp_parse_position(const char *val, int *dxp, int *dyp)
+{
+	const char *comma;
+	char xbuf[16];
+	size_t xlen;
+	int dx, dy;
+
+	if (!val)
+		return -EINVAL;
+	comma = strchr(val, ',');
+	if (!comma)
+		return -EINVAL;
+	xlen = comma - val;
+	if (!xlen || xlen >= sizeof(xbuf) || val[xlen - 1] == '\n')
+		return -EINVAL;
+	memcpy(xbuf, val, xlen);
+	xbuf[xlen] = '\0';
+	if (kstrtoint(xbuf, 10, &dx) || kstrtoint(comma + 1, 10, &dy))
+		return -EINVAL;
+	if (dx < -CP_POSITION_MAX_PT || dx > CP_POSITION_MAX_PT ||
+	    dy < -CP_POSITION_MAX_PT || dy > CP_POSITION_MAX_PT)
+		return -EINVAL;
+	*dxp = dx;
+	*dyp = dy;
+	return 0;
+}
+
 /*
  * The desktop's hint for where the dot goes: "<dx>,<dy>" in points from the
  * display's default place. Root sets it once (a distro per desktop) at boot
@@ -1042,8 +1070,7 @@ static int cp_position_set(const char *val, const struct kernel_param *kp)
 	struct cp_panel *panel;
 	int dx, dy, ret, err;
 
-	if (sscanf(val, "%d,%d", &dx, &dy) != 2 ||
-	    abs(dx) > CP_POSITION_MAX_PT || abs(dy) > CP_POSITION_MAX_PT)
+	if (cp_parse_position(val, &dx, &dy))
 		return -EINVAL;
 	if (system_state == SYSTEM_BOOTING) {
 		cp_dx_pt = dx;

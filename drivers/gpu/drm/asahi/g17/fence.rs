@@ -817,8 +817,11 @@ impl Submission {
     }
     fn owner_done(&self) {
         // Every hardware owner retains its Completion/Member through exact
-        // retirement or stop. Exported fence FDs must not retain failed pins.
-        if self.owners.fetch_sub(1, Ordering::AcqRel) == 1 {
+        // retirement or stop. Release once every hardware owner has released
+        // and every member has completed (e.g. deferred ordered publications).
+        if self.owners.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.remaining.load(Ordering::SeqCst) == 0
+        {
             self.release_state();
         }
     }
@@ -826,9 +829,9 @@ impl Submission {
         if let Err(error) = result {
             self.note_error(error);
         }
-        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self.remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
             let error = self.error.load(Ordering::Acquire);
-            if error == 0 {
+            if error == 0 || self.owners.load(Ordering::SeqCst) == 0 {
                 self.release_state();
             }
             super::trace::output(fence, error);
@@ -879,14 +882,16 @@ impl ChunkWork {
         if result.is_err() {
             self.error.store(true, Ordering::Release);
         }
-        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
-            && !self.error.load(Ordering::Acquire)
+        if self.remaining.fetch_sub(1, Ordering::SeqCst) == 1
+            && (!self.error.load(Ordering::Acquire) || self.owners.load(Ordering::SeqCst) == 0)
         {
             self.release();
         }
     }
     fn owner_done(&self) {
-        if self.owners.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self.owners.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.remaining.load(Ordering::SeqCst) == 0
+        {
             self.release();
         }
     }
@@ -941,6 +946,7 @@ impl Aggregate {
             aggregate: self.clone(),
             work,
             complete: AtomicBool::new(false),
+            owner_released: AtomicBool::new(false),
             retired: AtomicBool::new(false),
         }
     }
@@ -968,6 +974,7 @@ pub(crate) struct Member {
     aggregate: Aggregate,
     work: Option<Arc<ChunkWork>>,
     complete: AtomicBool,
+    owner_released: AtomicBool,
     retired: AtomicBool,
 }
 impl Member {
@@ -1025,6 +1032,18 @@ impl Member {
             self.aggregate
                 .source()
                 .member_done(&self.aggregate.0, result);
+        }
+    }
+    /// Releases this member's hardware ownership of the submission's work-state
+    /// lease once the command is no longer firmware-owned (unpublished failure,
+    /// clean retirement, or drained retirement), without waiting for non-hardware
+    /// holders such as `Queue::frontiers` to drop `Completion`.
+    pub(crate) fn release_owner(&self) {
+        if !self.owner_released.swap(true, Ordering::AcqRel) {
+            if let Some(work) = &self.work {
+                work.owner_done();
+            }
+            self.aggregate.source().owner_done();
         }
     }
 }
@@ -2006,10 +2025,7 @@ mod tests {
 impl Drop for Member {
     fn drop(&mut self) {
         self.complete(Err(ECANCELED));
-        if let Some(work) = &self.work {
-            work.owner_done();
-        }
-        self.aggregate.source().owner_done();
+        self.release_owner();
     }
 }
 
