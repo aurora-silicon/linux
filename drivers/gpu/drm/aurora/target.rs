@@ -1111,8 +1111,9 @@ pub(crate) mod tvb {
             }
         }
 
-        /// Stock G17 firmware_target keeps one ring slot empty. Apply the same headroom
-        /// as Aurora's speculative growth, including the ledger's unlimited case.
+        /// Stock G17 `firmware_target` keeps one ring slot empty. When `limit != 0`, applies
+        /// the speculative 7/8ths headroom cap; firmware-requested growth uses
+        /// [`Self::firmware_step`] (`limit == 0`) so active renders are not gated on headroom.
         pub(crate) fn step(self, blocks: usize, used: u64, limit: u64) -> usize {
             let count = (self.slots - 1).saturating_sub(blocks).min(STEP);
             let bytes = (count * self.bytes) as u64;
@@ -1121,6 +1122,12 @@ pub(crate) mod tvb {
             } else {
                 count
             }
+        }
+
+        /// Firmware-requested growth step: up to `STEP` blocks while keeping one ring slot
+        /// empty, without the speculative 7/8ths device headroom refusal.
+        pub(crate) fn firmware_step(self, blocks: usize) -> usize {
+            self.step(blocks, 0, 0)
         }
 
         fn fits(self, pb: &FwObj) -> bool {
@@ -1243,20 +1250,36 @@ pub(crate) mod tvb {
         ext: Option<GrownObj>,
     }
 
+    /// Outcome of rechecking the PB block count against the snapshot taken before
+    /// off-lock allocation.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum CommitAction {
+        /// Concurrent host growth already expanded this PB while our allocation was
+        /// off-lock: reply `grew = 1` and let `Prepared::drop` discard our redundant
+        /// mapping after locks release.
+        AlreadyGrew,
+        /// Snapshot still matches: install our prepared extension.
+        Install,
+        /// Count shrank (unbind/reset race): refuse (`grew = 0`).
+        Stale,
+    }
+
+    fn commit_action(current: usize, snap: usize) -> CommitAction {
+        match current.cmp(&snap) {
+            core::cmp::Ordering::Greater => CommitAction::AlreadyGrew,
+            core::cmp::Ordering::Equal => CommitAction::Install,
+            core::cmp::Ordering::Less => CommitAction::Stale,
+        }
+    }
+
     impl Owner {
         pub(crate) fn prepare(
             &self,
             ddev: &AuroraDrmDevice<kernel::drm::Registered>,
             current: impl FnOnce() -> bool,
         ) -> Result<Prepared<'_>> {
-            let (fw, used, limit, g17p_compact) = ddev.registration_data_with(|reg| {
-                (
-                    reg.fw.clone(),
-                    reg.ledger.device_used(),
-                    reg.ledger.device_limit(),
-                    reg.spec.is_g17p_silicon(),
-                )
-            });
+            let (fw, g17p_compact) =
+                ddev.registration_data_with(|reg| (reg.fw.clone(), reg.spec.is_g17p_silicon()));
             let layout = Layout::new_for(self.pb_layout, g17p_compact);
             let (blocks, n, before) = {
                 let mut growth = self.growth.lock();
@@ -1264,7 +1287,7 @@ pub(crate) mod tvb {
                     return Err(EAGAIN);
                 }
                 let blocks = layout.primary + growth.grown;
-                let n = layout.step(blocks, used, limit);
+                let n = layout.firmware_step(blocks);
                 if n == 0 {
                     return Err(ENOSPC);
                 }
@@ -1273,24 +1296,22 @@ pub(crate) mod tvb {
             };
             // All page allocation, ledger charging and UAT work is outside driver locks
             // and the kick gate. The VM and its VA reservation stay pinned across recycle.
+            // Keep `Prepared` even if allocation fails so `commit()` can still report
+            // `grew = 1` if concurrent host growth expanded this PB in the meantime.
             let allocate = if layout.m5 {
                 GrownObj::new_m5_blocks
             } else {
                 GrownObj::new_blocks
             };
-            let ext = allocate(ddev, &fw, &self.vm, n, layout.bytes, layout.stride)?;
-            let prepared = Prepared {
+            let ext = allocate(ddev, &fw, &self.vm, n, layout.bytes, layout.stride).ok();
+            Ok(Prepared {
                 owner: self,
                 layout,
                 blocks,
                 n,
                 before,
-                ext: Some(ext),
-            };
-            if ddev.registration_data_with(|reg| reg.ledger.pressed()) {
-                return Err(ENOMEM);
-            }
-            Ok(prepared)
+                ext,
+            })
         }
     }
 
@@ -1298,8 +1319,10 @@ pub(crate) mod tvb {
         /// Called only for the still registered binding, with the growth lock, kick gate
         /// and a reserved DevCtl record. Nothing after the ownership transfer can fail.
         pub(crate) fn commit(&mut self, growth: &mut Growth) -> bool {
-            if self.layout.primary + growth.grown != self.blocks {
-                return false;
+            match commit_action(self.layout.primary + growth.grown, self.blocks) {
+                CommitAction::AlreadyGrew => return true,
+                CommitAction::Stale => return false,
+                CommitAction::Install => {}
             }
             let Some(ext) = self.ext.as_ref() else {
                 return false;
@@ -1324,6 +1347,26 @@ pub(crate) mod tvb {
             if let Some(ext) = self.ext.take() {
                 ext.discard(&self.owner.vm);
             }
+        }
+    }
+
+    #[kernel::macros::kunit_tests(aurora_tvb_grow_race)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn test_tvb_firmware_step_and_commit_race() {
+            for m5 in [true, false] {
+                let pb = cmd::PbLayout::new(m5, 24 << 30);
+                let layout = Layout::new(pb);
+                assert_eq!(layout.firmware_step(48), STEP);
+                assert_eq!(layout.firmware_step(pb.slots - 4), 3);
+                assert_eq!(layout.firmware_step(pb.slots - 1), 0);
+                assert_eq!(layout.firmware_step(pb.slots), 0);
+            }
+            assert_eq!(commit_action(58, 48), CommitAction::AlreadyGrew);
+            assert_eq!(commit_action(48, 48), CommitAction::Install);
+            assert_eq!(commit_action(40, 48), CommitAction::Stale);
         }
     }
 }

@@ -2550,6 +2550,12 @@ pub(crate) const fn tvb_auto_step(
     }
 }
 
+/// Defer host auto-growth only on allocation/admission/capacity failures or a
+/// partial chunk fill, not on transient `EAGAIN` races (e.g. concurrent FW grow).
+fn should_defer_tvb(installed: &Result, added: usize, want: usize) -> bool {
+    matches!(installed, Err(e) if *e != EAGAIN) || added < want
+}
+
 /// Only whole extensions count. Speculative growth may stop short on
 /// memory or VA pressure. A failed first chunk still reports the error.
 pub(crate) fn tvb_chunks(
@@ -15978,9 +15984,11 @@ impl Queue {
             if !self.fw.is_healthy()
                 || self.fw.reset_generation() != generation
                 || sr.tvb_blocks + guard.grown != blocks
-                || (!idle && !admitted(0))
             {
                 return Err(EAGAIN);
+            }
+            if !idle && !admitted(0) {
+                return Err(ENOMEM);
             }
             if let Some(inventory) = before {
                 if !idle || sr.m5_inventory() != inventory {
@@ -15999,7 +16007,7 @@ impl Queue {
             made.commit(&mut guard, added.len());
             Ok(())
         });
-        if installed.is_err() || added.len() < want {
+        if should_defer_tvb(&installed, added.len(), want) {
             sr.tvb_deferred = Some(Instant::<Monotonic>::now());
         }
         if strict && idle {
@@ -16875,6 +16883,15 @@ mod render_overlap_tests {
         // The same slot belongs to the sibling on a two-pair queue.
         assert_eq!(lookup(2, [0, 32], Some(0), 32), None);
         assert_eq!(lookup(2, [0, 32], Some(1), 32), Some((1, kick, 33)));
+    }
+
+    #[test]
+    fn test_tvb_defer_ignores_eagain_race() {
+        assert!(!should_defer_tvb(&Ok(()), 20, 20));
+        assert!(!should_defer_tvb(&Err(EAGAIN), 20, 20));
+        assert!(should_defer_tvb(&Ok(()), 10, 20));
+        assert!(should_defer_tvb(&Err(ENOMEM), 20, 20));
+        assert!(should_defer_tvb(&Err(ENOSPC), 20, 20));
     }
 }
 
