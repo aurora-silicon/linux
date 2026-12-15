@@ -29,6 +29,7 @@ type Result<T = ()> = std::result::Result<T, i32>;
 const ENODEV: i32 = -19;
 // The device argument is dropped; the message and its arguments are still built.
 macro_rules! dev_info { ($dev:expr, $($t:tt)*) => { { let _ = format!($($t)*); } }; }
+macro_rules! dev_warn { ($dev:expr, $($t:tt)*) => { { let _ = format!($($t)*); } }; }
 macro_rules! dev_err { ($dev:expr, $($t:tt)*) => { { let _ = format!($($t)*); } }; }
 struct AsahiDrmDevice {
     version: Option<[u32; 3]>,
@@ -143,9 +144,32 @@ fn main() {
     let dev = device(None, 2);
     let (variant, config) = Gpu::firmware_variant(&dev, &Firmware::Identified(&BUILDS), CORES).unwrap();
     assert_eq!((variant.0, config.map(|c| c.id)), (2, Some(7)), "the identified build's configuration");
+    // Unknown digest falls back by reported version after trying every pinned image,
+    // and still refuses missing or mismatched major series.
     let dev = device(Some([26,6,2]), 9);
-    assert!(Gpu::firmware_variant(&dev, &Firmware::Identified(&BUILDS), CORES).is_err());
+    let (variant, config) = Gpu::firmware_variant(&dev, &Firmware::Identified(&BUILDS), CORES).unwrap();
+    assert_eq!((variant.0, config.map(|c| c.id)), (1, None));
     assert_eq!(*dev.checked.borrow(), [1,2]);
+    let dev = device(Some([27,2,1]), 9);
+    let (variant, config) = Gpu::firmware_variant(&dev, &Firmware::Identified(&BUILDS), CORES).unwrap();
+    assert_eq!((variant.0, config.map(|c| c.id)), (2, Some(7)));
+    assert_eq!(*dev.checked.borrow(), [1,2]);
+    for version in [None, Some([25,0,0]), Some([99,0,0])] {
+        let dev = device(version, 9);
+        assert!(Gpu::firmware_variant(&dev, &Firmware::Identified(&BUILDS), CORES).is_err());
+        assert_eq!(*dev.checked.borrow(), [1,2]);
+    }
+    // Same-major series picks exact major.minor first, else highest build <= reported.
+    static THIRD: fw::Variant = fw::Variant(3);
+    static M5_SERIES: [fw::variant::Build; 3] = [
+        fw::variant::Build { os_version: [27,3,0], name: "27.3", images: &IMAGE_2, variant: &THIRD, config: None },
+        fw::variant::Build { os_version: [27,2,0], name: "27.2", images: &IMAGE_2, variant: &SECOND, config: None },
+        fw::variant::Build { os_version: [27,0,0], name: "27.0", images: &IMAGE_1, variant: &FIRST, config: None },
+    ];
+    for (ver, expected) in [([27,0,1], 1), ([27,1,0], 1), ([27,2,1], 2), ([27,3,1], 3), ([27,4,0], 3)] {
+        let dev = device(Some(ver), 9);
+        assert_eq!(Gpu::firmware_variant(&dev, &Firmware::Identified(&M5_SERIES), CORES).unwrap().0.0, expected);
+    }
     let dev = device(None, 9);
     let (variant, config) = Gpu::firmware_variant(&dev, &Firmware::Fixed(&SECOND), CORES).unwrap();
     assert_eq!(variant.0, 2);
@@ -159,6 +183,11 @@ fn main() {
             assert_eq!((variant.0, config.map(|c| c.id)), (2, Some(expected)),
                        "the configuration of the probed core layout, else the first one");
         }
+        // Version fallback also prefers the build admitting the probed core layout.
+        let dev = device(Some([26,6,3]), 9);
+        let (variant, config) =
+            Gpu::firmware_variant(&dev, &Firmware::Identified(&SHARED), cores).unwrap();
+        assert_eq!((variant.0, config.map(|c| c.id)), (2, Some(expected)));
     }
     let dev = device(None, 1);
     let (variant, config) =
@@ -174,22 +203,27 @@ fn main() {
         assert_eq!((variant.0, config.map(|c| c.id)), (1, None));
         assert!(dev.checked.borrow().is_empty(), "nothing to measure without a fw-text region");
     }
-    for chosen in [None, Some([27,2,0])] {
+    for chosen in [None, Some([99,0,0])] {
         let dev = old_loader(None, 9, chosen);
         assert!(Gpu::firmware_variant(&dev, &either, CORES).is_err(), "another release is measured");
         assert_eq!(*dev.checked.borrow(), [1,2]);
     }
+    // /chosen also drives fallback once measured.
+    let dev = old_loader(None, 9, Some([27,2,0]));
+    assert_eq!(Gpu::firmware_variant(&dev, &either, CORES).unwrap().0.0, 2);
+    assert_eq!(*dev.checked.borrow(), [1,2]);
     let dev = old_loader(None, 2, Some([27,0,0]));
     assert_eq!(Gpu::firmware_variant(&dev, &either, CORES).unwrap().0.0, 2);
     let dev = device(Some([26,6,2]), 9);
-    assert!(Gpu::firmware_variant(&dev, &either, CORES).is_err(), "a described region is always measured");
+    assert_eq!(Gpu::firmware_variant(&dev, &either, CORES).unwrap().0.0, 1);
+    assert_eq!(*dev.checked.borrow(), [1,2], "a described region is always measured first");
     let dev = old_loader(Some([26,6,2]), 9, None);
-    assert!(Gpu::firmware_variant(&dev, &Firmware::Identified(&BUILDS), CORES).is_err(),
-            "builds without an unmeasured entry always measure");
+    assert_eq!(Gpu::firmware_variant(&dev, &Firmware::Identified(&BUILDS), CORES).unwrap().0.0, 1);
+    assert_eq!(*dev.checked.borrow(), [1,2], "builds without an unmeasured entry always measure first");
     CHOSEN.with(|c| c.set(None));
-    println!("PASS G17 selection: exact image required, OS hint optional, build configuration \
-              follows the image and the probed core layout, fixed Neo unchanged, T8140 26.6.2 \
-              unmeasured only without a fw-text region");
+    println!("PASS G17 selection: exact image preferred, version fallback by major.minor/major and \
+              core layout, unknown major refused, fixed Neo unchanged, T8140 26.6.2 unmeasured \
+              only without a fw-text region");
 }
 '''
 

@@ -315,8 +315,28 @@ impl fmt::Display for Identity {
     }
 }
 
+/// Selects a fallback build when no pinned digest matches: prefers exact TEXT and DATA sizes,
+/// then matching DATA size, then the latest entry in `builds`. Returns `None` for empty tables
+/// or zero-sized firmware regions.
+#[cfg_attr(not(CONFIG_DRM_ASAHI_G16), allow(dead_code))]
+fn fallback(
+    builds: &'static [FirmwareBuild],
+    text_size: u64,
+    data_size: u64,
+) -> Option<&'static FirmwareBuild> {
+    if builds.is_empty() || text_size == 0 || data_size == 0 {
+        return None;
+    }
+    builds
+        .iter()
+        .rfind(|build| build.text_size == text_size && build.data_size == data_size)
+        .or_else(|| builds.iter().rfind(|build| build.data_size == data_size))
+        .or_else(|| builds.last())
+}
+
 /// Identifies the firmware build loaded at `text` (DATA `data_size` bytes) among `builds`,
-/// before any firmware-visible write.
+/// before any firmware-visible write. Prefers an exact SHA-256 match and falls back with a
+/// warning to a size-compatible or latest build when no pinned digest matches.
 #[cfg_attr(not(CONFIG_DRM_ASAHI_G16), allow(dead_code))]
 #[inline(never)]
 pub(crate) fn identify(
@@ -341,6 +361,15 @@ pub(crate) fn identify(
     );
     if let Some(build) = found {
         dev_info!(dev, "GPU firmware build: {}\n", build.name);
+        return Ok(build);
+    }
+    if let Some(build) = fallback(builds, measured.text.len() as u64, data_size) {
+        dev_warn!(
+            dev,
+            "GPU firmware build not in hash table ({}); falling back to {}\n",
+            identity,
+            build.name
+        );
         return Ok(build);
     }
     dev_err!(dev, "unsupported GPU firmware build: {}\n", identity);
@@ -1136,5 +1165,34 @@ mod tests {
             crate::hw::t8142::CONFIG.m5.unwrap().graph.profile,
             RootProfile::J873G18G26A428
         );
+    }
+
+    const fn fake_build(name: &'static str, text_size: u64, data_size: u64) -> FirmwareBuild {
+        FirmwareBuild {
+            name,
+            text_size,
+            data_size,
+            entropy: &[],
+            boot_filled: &[],
+            text_sha256: [0; 32],
+        }
+    }
+
+    #[test]
+    fn fallback_selects_by_size_then_latest_and_refuses_empty() {
+        static BUILDS: [FirmwareBuild; 2] = [
+            fake_build("older", 0x60000, 0x13c000),
+            fake_build("newer", 0x64000, 0xd8000),
+        ];
+        assert!(fallback(&[], 0x60000, 0x13c000).is_none());
+        assert!(fallback(&BUILDS, 0, 0x13c000).is_none());
+        assert!(fallback(&BUILDS, 0x60000, 0).is_none());
+        // Exact TEXT + DATA size selects the matching entry.
+        assert_eq!(fallback(&BUILDS, 0x60000, 0x13c000).unwrap().name, "older");
+        assert_eq!(fallback(&BUILDS, 0x64000, 0xd8000).unwrap().name, "newer");
+        // Matching DATA size wins when TEXT size shifts in a point release.
+        assert_eq!(fallback(&BUILDS, 0x68000, 0x13c000).unwrap().name, "older");
+        // Otherwise falls back to the latest entry in the table.
+        assert_eq!(fallback(&BUILDS, 0x68000, 0xe0000).unwrap().name, "newer");
     }
 }

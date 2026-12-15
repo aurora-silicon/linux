@@ -135,6 +135,31 @@ pub(crate) fn firmware(
         }
         Verdict::Refused => {}
     }
+    let fallback = builds
+        .iter()
+        .rfind(|b| {
+            b.machine.is_none_or(glue::machine)
+                && b.text_size == m.text_size
+                && b.data_size == data_size
+        })
+        .or_else(|| {
+            builds
+                .iter()
+                .rfind(|b| b.machine.is_none_or(glue::machine) && b.data_size == data_size)
+        });
+    if let Some(build) = fallback {
+        dev_warn!(
+            dev,
+            "GPU firmware build not in hash table: TEXT {:#x} DATA {:#x} GKTS {:#x} sha256 {}; proceeding with {} layout ({})\n",
+            size,
+            data_size,
+            at,
+            Hex(&m.sha256),
+            build.name,
+            lookup::REPORT_HINT
+        );
+        return Ok(None);
+    }
     dev_err!(
         dev,
         "unsupported GPU firmware build: TEXT {:#x} DATA {:#x} GKTS {:#x} sha256 {}; {}\n",
