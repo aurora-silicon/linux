@@ -60,6 +60,7 @@
 
 &aop_audio {
 	apple,chassis-name = "J616";
+	apple,lpai-indicator = <&dcp>;
 };
 
 &sound {
@@ -74,9 +75,6 @@
 
 &mtp_mt {
 	firmware-name = "apple/tpmtfw-j616s.bin";
-	/* Fingers reach a tool area of 2475 here: palms by class only, above it. */
-	apple,palm-classes;
-	apple,palm-class-tool-major = <2475>;
 };
 
 /*
@@ -222,3 +220,5 @@
 	apple,sleep-host-stop;
 	apple,display-power = <&dcp_power>;
 };
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

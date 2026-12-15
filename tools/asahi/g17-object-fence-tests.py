@@ -66,7 +66,7 @@ MUTATIONS = {
     'unmap-uncached': ('object', '(None, Some(pool)) => pool.defer_object(object, self.exposure.take()),',
                        '(None, Some(_)) => drop(object),'),
     # An uncached object nobody exposed is deferred anyway (linux#2959 review: unbounded list).
-    'defer-unexposed': ('object', 'let unexposed = exposure.as_deref().is_some_and(|exposure| !exposure.exposed());',
+    'defer-unexposed': ('object', 'let unexposed = never_exposed(exposure.as_deref());',
                         'let unexposed = false;'),
     # Handing out the work-list head does not count as exposure.
     'unexposed-head': ('context', '        self.exposure.expose();\n        if let Some(mark) = &self.work_mark {',
@@ -126,10 +126,12 @@ MUTATIONS = {
     # A compute queue recycled after kill/quarantine returns its cached descriptor ring to the pool.
     'reuse-recycled-descriptor-ring': (
         'policy-runtime',
-        '            if queue.recycle_killed()? || queue.recycle_quarantined_idle()? {\n'
+        '            if queue.recycle_killed(generation, recovery_closed)?\n'
+        '                || queue.recycle_quarantined_idle()?\n'
+        '            {\n'
         '                queue.retain_ring_until_stop(&self.pool);\n'
         '            }',
-        '            queue.recycle_killed()?;\n'
+        '            queue.recycle_killed(generation, recovery_closed)?;\n'
         '            queue.recycle_quarantined_idle()?;',
     ),
     # Work nodes lose their firmware-cached prefix (the linux#3170 light-submission cost).
@@ -1505,10 +1507,10 @@ def cache_policy(context, compute, memory, runtime, render, prepare, mcc):
          r'if let Some\(ring\) = self\.graph\.ring\.as_mut\(\) \{\s*'
          r'if ring\.object\.cached_prefix\(\) != 0 \{\s*'
          r'ring\.object\.retain_until_stop\(pool\);', 'compute retain_ring_until_stop helper')
-    need(runtime, r'if queue\.recycle_killed\(\)\? \|\| queue\.recycle_quarantined_idle\(\)\? \{\s*'
+    need(runtime, r'if queue\.recycle_killed\(generation, recovery_closed\)\?\s*\|\|\s*queue\.recycle_quarantined_idle\(\)\?\s*\{\s*'
          r'queue\.retain_ring_until_stop\(&self\.pool\);', 'recycled compute queues retain descriptor ring until stop')
     # The compute graph, whose queue record is rebound in place, is an ordinary uncached allocation.
-    need(compute, r'let mut graph = alloc\.kernel\(GRAPH_SIZE \+ mmu::UAT_PGSZ, page, prot, cpu\)\?;',
+    need(compute, r'let graph = alloc\.kernel\(GRAPH_SIZE \+ mmu::UAT_PGSZ, page, prot, cpu\)\?;',
          'compute graph uncached')
     if 'Family::QueueState' in compute:
         failures.append('compute graph not pooled')

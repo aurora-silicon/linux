@@ -558,6 +558,19 @@ impl Allocator<'_> {
         self.object(self.uat.kernel_vm(), Placement::In(range, align), size, prot, cpu)
     }
 
+    /// Refuses a lower placement no hole in `range` can take (with its guard page) before its
+    /// backing is populated. Backing dropped in an ioctl keeps its shmem pages until the task
+    /// returns to userspace (`fput` task work), so a SUBMIT retrying a full window for its
+    /// render pool held a fresh pool's pages per attempt until it gave up.
+    fn lower_hole(&self, size: usize, align: u64, range: Range<u64>) -> Result {
+        let reserved = (size as u64).checked_add(mmu::UAT_PGSZ as u64).ok_or(EOVERFLOW)?;
+        if self.uat.kernel_lower_vm().has_hole(reserved, align, range) {
+            Ok(())
+        } else {
+            Err(crate::g17::capacity::refused(crate::g17::capacity::Site::LowerVa))
+        }
+    }
+
     /// Allocates a canonical low mapping, which can be aliased at the same
     /// address into an execution context without overlapping client objects.
     /// Small long-lived lower objects pack from the top of the dynamic range
@@ -569,6 +582,7 @@ impl Allocator<'_> {
         prot: mmu::Prot,
         cpu: CpuMap,
     ) -> Result<KernelObject> {
+        self.lower_hole(size, align, self.uat.kernel_lower_dynamic_range())?;
         self.object(
             self.uat.kernel_lower_vm(),
             Placement::InHigh(self.uat.kernel_lower_dynamic_range(), align),
@@ -590,8 +604,9 @@ impl Allocator<'_> {
         prot: mmu::Prot,
         cpu: CpuMap,
     ) -> Result<KernelObject> {
-        let mut object = self.backing(size, cpu)?;
         let full = self.uat.kernel_lower_dynamic_range();
+        self.lower_hole(size, align, full.clone())?;
+        let mut object = self.backing(size, cpu)?;
         let preferred = lower_compute_pool_range(full.clone());
         let mapping = if preferred.end > preferred.start {
             match object.map_highest(
@@ -638,6 +653,7 @@ impl Allocator<'_> {
         align: u64,
         prot: mmu::Prot,
     ) -> Result<KernelObject> {
+        self.lower_hole(size, align, self.uat.kernel_lower_dynamic_range())?;
         KernelObject::with_object(gem::new_kernel_object_wc_user_charged(self.dev, size)?, size)?
             .placed(
                 self.uat.kernel_lower_vm(),
@@ -662,8 +678,9 @@ impl Allocator<'_> {
         if size == 0 || size % mmu::UAT_PGSZ != 0 {
             return Err(EINVAL);
         }
-        let mut object = self.backing(size, cpu)?;
         let mut range = self.uat.kernel_lower_dynamic_range();
+        self.lower_hole(size, align, range.clone())?;
+        let mut object = self.backing(size, cpu)?;
         loop {
             let mapping = object
                 .alias_in_lowest(
@@ -861,6 +878,28 @@ mod lower_placement_tests {
     }
 }
 
+#[kernel::macros::kunit_tests(asahi_g17_exposure)]
+mod exposure_tests {
+    use super::*;
+
+    #[test]
+    fn untracked_and_exposed_objects_wait_for_the_fence() {
+        assert!(!never_exposed(None));
+        let exposure = Exposure::new();
+        exposure.expose();
+        assert!(!never_exposed(Some(&exposure)));
+        assert!(!never_exposed(Some(&Exposure::assumed())));
+    }
+
+    #[test]
+    fn an_unexposed_or_withdrawn_object_is_unmapped_at_once() {
+        assert!(never_exposed(Some(&Exposure::new())));
+        let exposure = Exposure::assumed();
+        exposure.withdraw();
+        assert!(never_exposed(Some(&exposure)));
+    }
+}
+
 /// Families whose upper mappings remain cached and installed until firmware
 /// stops, even after the logical owner releases the object.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -961,9 +1000,29 @@ impl Exposure {
         self.0.store(true, Ordering::Release);
     }
 
+    /// For objects whose addresses reach the firmware on paths that do not call
+    /// [`Self::expose`]: dropped uncached, they wait for the control fence as without an
+    /// exposure, unless their owner [withdraws](Self::withdraw) it first.
+    pub(crate) fn assumed() -> Self {
+        Self(AtomicBool::new(true))
+    }
+
+    /// Only for an owner whose objects failed to install before any of their addresses was
+    /// handed to the firmware: nothing the firmware reads names them, so they are unmapped at
+    /// once when dropped instead of waiting for a control record that may not come.
+    pub(crate) fn withdraw(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+
     fn exposed(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
+}
+
+/// Whether a returned uncached object may be unmapped at once instead of waiting for the
+/// control fence: its owner tracks its exposure, and nothing the firmware reads names it.
+fn never_exposed(exposure: Option<&Exposure>) -> bool {
+    exposure.is_some_and(|exposure| !exposure.exposed())
 }
 
 struct Retained {
@@ -1399,7 +1458,7 @@ impl Pool {
     /// exposed it (`exposure`, see [`Exposure`]) is named by nothing the firmware reads and is
     /// unmapped at once, so that the list grows only with objects the firmware saw.
     fn defer_object(&self, object: KernelObject, exposure: Option<kernel::sync::Arc<Exposure>>) {
-        let unexposed = exposure.as_deref().is_some_and(|exposure| !exposure.exposed());
+        let unexposed = never_exposed(exposure.as_deref());
         let mut inner = self.inner.lock();
         inner.deferred_reserved = inner.deferred_reserved.saturating_sub(1);
         if inner.stopped || unexposed {

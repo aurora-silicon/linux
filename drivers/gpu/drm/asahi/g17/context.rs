@@ -8,7 +8,7 @@
 
 mod identity;
 use super::{
-    freelist::{RenderId, RenderIds, RenderPool},
+    freelist::{RenderClaim, RenderId, RenderIds, RenderPool},
     fw::{context as fw, queue::Policy},
     object::{Allocator, CpuMap, Exposure, Family, KernelObject, Pool, PooledObject, ReturnMark},
     status::VmStatus,
@@ -311,6 +311,24 @@ impl Kill {
     }
 }
 
+/// One compute command of an owner, from before its SUBMIT provisions the owner's compute backing
+/// until the command is dropped. While any is held, what the owner was given back for its
+/// publications is kept for them ([`Context::compute_claimed`]).
+pub(crate) struct ComputeClaim(Arc<Context>);
+
+impl ComputeClaim {
+    pub(crate) fn new(context: &Arc<Context>) -> Self {
+        context.compute_claims.fetch_add(1, Ordering::AcqRel);
+        Self(context.clone())
+    }
+}
+
+impl Drop for ComputeClaim {
+    fn drop(&mut self) {
+        self.0.compute_claims.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct ActiveRender {
     generation: u64,
     sequence: u64,
@@ -334,7 +352,6 @@ pub(crate) struct Context {
     hold: Arc<mmu::ContextHold>,
     status: Arc<VmStatus>,
     scheduler: Arc<SchedulerStorage>,
-    scheduler_generation: u32,
     published: AtomicBool,
     /// The kill of this context, through a compute queue or on its render pairs' behalf. Shared
     /// with the [`FirmwarePages`] a queue keeps after its owner exited.
@@ -346,7 +363,7 @@ pub(crate) struct Context {
     /// scheduler page's killed state), `u64::MAX` before ([`Self::restarted_since_kill`]).
     kill_seen: AtomicU64,
     /// The host's recovery generation at this context's first close, `u64::MAX` while open
-    /// ([`Self::note_closed`], [`Self::restarted_since_close`]).
+    /// ([`Self::note_closed`], [`Self::is_closed`]).
     closed_generation: AtomicU64,
     /// The kernel closed this context's queue on its client's behalf
     /// (`Firmware::close_failed_owners`) and the client has not closed it yet.
@@ -354,6 +371,9 @@ pub(crate) struct Context {
     /// Advisory count of bound compute channels: publication still checks the physical binding
     /// under the device mutex. Zero skips an inline attempt known to need admission.
     compute_bindings: AtomicU32,
+    /// This owner's compute commands from before their SUBMIT provisioned them until they are
+    /// dropped ([`ComputeClaim`]): while there are any, the owner's spare compute backing stays.
+    compute_claims: AtomicU32,
     /// Shared monotonic compute completion ordinal / submit sequence across an M5 multi-channel
     /// context's physical compute queues.
     compute_ordinal: AtomicU32,
@@ -383,6 +403,9 @@ pub(crate) struct Context {
     /// one that had no cache slot is unmapped as soon as it is dropped ([`Exposure`]).
     exposure: Arc<Exposure>,
     render: Arc<Mutex<Option<Arc<RenderPool>>>>,
+    /// Render commands between SUBMIT and drop ([`RenderClaim`]); shared with this context's
+    /// render pool so claims taken even before the first pool is built protect it from vacate.
+    render_claims: Arc<AtomicU32>,
     /// The render pool identity taken with the context
     /// ([`super::fw::Variant::render_id_at_create`]), until its render pool takes it over or
     /// the closed context is reclaimed.
@@ -443,7 +466,6 @@ impl Context {
             Ok(())
         })?;
         fence(Ordering::SeqCst);
-        let scheduler_generation = super::ids::OBJECTS.object()?;
         let scheduler = Arc::new(scheduler, GFP_KERNEL)?;
         // Both firmware and host write work nodes (reused every 63 submissions
         // and zeroed on pool reuse). Map the node page firmware-cached on G17P,
@@ -497,6 +519,7 @@ impl Context {
             GFP_KERNEL,
         )?;
         let render = Arc::pin_init(new_mutex!(None, "G17 context private memory"), GFP_KERNEL)?;
+        let render_claims = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
         let render_id =
             Arc::pin_init(new_mutex!(render_id, "G17 context render pool identity"), GFP_KERNEL)?;
         let order =
@@ -527,7 +550,6 @@ impl Context {
             hold,
             status,
             scheduler,
-            scheduler_generation,
             published: AtomicBool::new(false),
             kill,
             stampless_drained: AtomicBool::new(false),
@@ -535,6 +557,7 @@ impl Context {
             closed_generation: AtomicU64::new(u64::MAX),
             closed_for_open_client: AtomicBool::new(false),
             compute_bindings: AtomicU32::new(0),
+            compute_claims: AtomicU32::new(0),
             compute_ordinal: AtomicU32::new(0),
             render_seen: AtomicBool::new(false),
             render_active: AtomicU32::new(0),
@@ -554,6 +577,7 @@ impl Context {
             work_mark,
             exposure,
             render,
+            render_claims,
             render_id,
             render_blocks: AtomicUsize::new(super::fw::freelist::RENDER_BLOCKS),
             compute_timestamps: super::completion::ComputeTimestampCache::new()?,
@@ -580,6 +604,10 @@ impl Context {
         if !self.render_seen.load(Ordering::Relaxed) {
             self.render_seen.store(true, Ordering::Release);
         }
+    }
+    /// Whether a compute command of this owner holds a [`ComputeClaim`].
+    pub(crate) fn compute_claimed(&self) -> bool {
+        self.compute_claims.load(Ordering::Acquire) != 0
     }
     /// Active (published and unretired) render count for this context.
     pub(crate) fn render_active(&self) -> u32 {
@@ -843,9 +871,6 @@ impl Context {
     pub(crate) fn shares_execution(&self, other: &Context) -> bool {
         self.share.is_some() && core::ptr::eq(&*self.execution, &*other.execution)
     }
-    pub(crate) fn scheduler_generation(&self) -> u32 {
-        self.scheduler_generation
-    }
     /// The pages an installed queue record of this context still names: the
     /// scheduler page and the work storage holding the job-list head. A retained
     /// physical queue keeps these after dropping the context itself.
@@ -1003,10 +1028,6 @@ impl Context {
         self.closed_for_open_client.load(Ordering::Acquire)
     }
 
-    /// The host accepted a GPU restart (`generation`) after this context's first close.
-    pub(crate) fn restarted_since_close(&self, generation: u64) -> bool {
-        restarted_after(self.closed_generation.load(Ordering::Acquire), generation)
-    }
 
     /// The firmware finished the kill of this context (`killed`, its scheduler page) and the
     /// host accepted a GPU restart (`generation`) after it first saw that. See [`restarted_since`].
@@ -1059,10 +1080,14 @@ impl Context {
         let mut render = self.render.lock();
         if let Some(pool) = &*render {
             if pool.fits(plan.as_ref().map(|p| p.geometry)) {
-                // A pool vacated under memory pressure is re-armed before reuse.
-                // M5 backing is installed by the pair that pins the pool.
-                if !alloc.uat.is_m5() {
-                    pool.ensure_backing(alloc, render_global, self.vm())?;
+                // A pool vacated under pressure was re-armed by this command's SUBMIT, and its
+                // [`RenderClaim`] has kept it armed since: publication only takes it. M5 backing
+                // is installed by the pair that pins the pool.
+                if !alloc.uat.is_m5() && pool.vacant() {
+                    kernel::pr_warn_once!(
+                        "G17: render pool vacant at publication: not re-armed at SUBMIT\n"
+                    );
+                    return Err(EIO);
                 }
                 return Ok(pool.clone());
             }
@@ -1076,6 +1101,7 @@ impl Context {
                     super::freelist::RenderId::logical(ids)?,
                     self.vm(),
                     plan.geometry,
+                    self.render_claims.clone(),
                 )?,
                 None => RenderPool::new(
                     alloc,
@@ -1084,6 +1110,7 @@ impl Context {
                     self.vm(),
                     self.render_blocks(),
                     Some(&self.render_id),
+                    self.render_claims.clone(),
                 )?,
             },
             GFP_KERNEL,
@@ -1092,6 +1119,22 @@ impl Context {
         drop(render);
         drop(previous);
         Ok(pool)
+    }
+    /// Takes a [`RenderClaim`] for a render SUBMIT and returns the context's existing render
+    /// pool, if any. Incrementing the claim before inspecting the pool and synchronizing with
+    /// the pool's backing lock closes both the first-pool and concurrent-vacate races.
+    pub(crate) fn claim_render_pool(&self) -> (RenderClaim, Option<Arc<RenderPool>>) {
+        let claim = RenderClaim::new(self.render_claims.clone());
+        let pool = self.render.lock().clone();
+        if let Some(pool) = &pool {
+            pool.sync_backing();
+        }
+        (claim, pool)
+    }
+    /// Takes an additional [`RenderClaim`] for a render command whose SUBMIT already
+    /// synchronized and provisioned the pool.
+    pub(crate) fn render_claim(&self) -> RenderClaim {
+        RenderClaim::new(self.render_claims.clone())
     }
     /// Drops the pool once its free-list release is consumed and the closed
     /// scheduler is detached. Installed compute bindings may retain the

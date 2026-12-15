@@ -5,6 +5,8 @@
 #include <linux/errno.h>
 #include <linux/kconfig.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
 #include <linux/string.h>
 #include <linux/types.h>
 
@@ -13,9 +15,6 @@ struct device;
 /* Initial native display admission, before starting retained GPU firmware. */
 int apple_drm_link_device(struct device *consumer,
 			  const struct device_node *display_node);
-int apple_drm_t6030_link_device(struct device *consumer);
-int apple_drm_t6031_link_device(struct device *consumer);
-int apple_drm_t8132_link_device(struct device *consumer);
 
 /* T6041 DCP image shipped with macOS 27.2 (26B123). */
 #define APPLE_T6041_DCP_26B123_UUID "964EDE5B-8F78-38C2-A727-519CC9F0AF27"
@@ -101,38 +100,6 @@ static inline bool apple_t6041_dcp_v27_2(const struct device_node *np)
 static inline bool apple_t6041_dcpext_v27_2(const struct device_node *np)
 {
 	return apple_t6041_dcp_any_v27_2(np, "apple,t6041-dcpext");
-}
-
-/*
- * Capture drivers own these kinds from admission through their last sample.
- * Admission succeeds only after the internal panel confirms the matching mix.
- */
-enum apple_dcp_capture_kind {
-	APPLE_DCP_CAPTURE_CAMERA,
-	APPLE_DCP_CAPTURE_HQ_MIC,
-	APPLE_DCP_CAPTURE_LP_MIC,
-};
-
-#if IS_REACHABLE(CONFIG_DRM_APPLE)
-int apple_dcp_capture_indicator_set(struct device *dcp, enum apple_dcp_capture_kind kind,
-				   bool on);
-bool apple_dcp_camera_indicator_unsupported(const struct device_node *np);
-#else
-static inline int apple_dcp_capture_indicator_set(struct device *dcp,
-						  enum apple_dcp_capture_kind kind, bool on)
-{
-	return on ? -ENODEV : 0;
-}
-
-static inline bool apple_dcp_camera_indicator_unsupported(const struct device_node *np)
-{
-	return false;
-}
-#endif
-
-static inline int apple_dcp_camera_indicator_set(struct device *dcp, bool on)
-{
-	return apple_dcp_capture_indicator_set(dcp, APPLE_DCP_CAPTURE_CAMERA, on);
 }
 
 /* T8122 internal DCP image shipped with macOS 27.2 (26B123). */

@@ -27,6 +27,7 @@
 	chassis-type = "laptop";
 
 	aliases {
+		dcp = &dcp;
 		serial0 = &dockchannel;
 		/* kboot fills the N1's factory addresses from /chosen through these */
 		wifi0 = &n1_alpha;
@@ -208,32 +209,32 @@
 &smc_hwmon {
 	status = "okay";
 
-	fan-F0Ac {
+	fan-f0ac {
 		apple,fan-mode = "F0md";
 		apple,fan-manual-control;
 	};
 
-	fan-F1Ac {
+	fan-f1ac {
 		apple,fan-mode = "F1md";
 		apple,fan-manual-control;
 	};
 
-	power-PSTR {
+	power-pstr {
 		apple,key-id = "PSTR";
 		label = "Total System Power";
 	};
 
-	power-PHPC {
+	power-phpc {
 		apple,key-id = "PHPC";
 		label = "Heatpipe Power";
 	};
 
-	power-PDTR {
+	power-pdtr {
 		apple,key-id = "PDTR";
 		label = "AC Input Power";
 	};
 
-	voltage-SBAV {
+	voltage-sbav {
 		apple,key-id = "SBAV";
 		label = "Battery Voltage";
 	};
@@ -282,6 +283,7 @@
 		multi-touch {
 			apple,power-method = <2>;
 			firmware-name = "apple/tpmtfw-j716c.bin";
+			apple,touch-states;
 		};
 
 		keyboard {
@@ -318,6 +320,12 @@
 #include "t6050-touchid.dtsi"
 
 #include "t6050-isp.dtsi"
+
+/* This camera has a hardware in-use light. */
+&isp0 {
+	apple,camera-privacy-led;
+};
+
 #include "t6050-j716c-gpu-panel.dtsi"
 
 #include "t6050-j716c-display.dtsi"
@@ -616,3 +624,5 @@
 &aop_spmi0 {
 	status = "okay";
 };
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"

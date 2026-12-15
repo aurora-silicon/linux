@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * Apple MacBook Air (15-inch, M5), J815.
+ * Apple MacBook Air (15-inch, M5, 2026), J815.
  *
  * J815 is the 15-inch sibling of J813 on the same T8142 die. It uses the
  * J813 board fragments and overrides what the J815 ADT shows to be
@@ -22,7 +22,7 @@
 
 / {
 	compatible = "apple,j815", "apple,t8142", "apple,arm-platform";
-	model = "Apple MacBook Air (15-inch, M5)";
+	model = "Apple MacBook Air (15-inch, M5, 2026)";
 	chassis-type = "laptop";
 
 	aliases {
@@ -135,11 +135,7 @@
 		firmware-name = "apple/tpmtfw-j815.bin";
 		/* Touch states and path IDs decoded on this pad against macOS. */
 		apple,touch-states;
-		/*
-		 * Hand classes past 12 mm on two reports, any contact past 22 mm
-		 * at once (no finger on macOS passed 21 mm).
-		 */
-		apple,palm-tool-area = <1200 2200>;
+		apple,tool-resolution = <100>;
 	};
 };
 
@@ -156,7 +152,7 @@
 };
 
 &aop_audio {
-	/* The microphone card's name: AppleJ815HPAI. */
+	/* The microphone card's id: AppleJ815Mic. */
 	apple,chassis-name = "J815";
 	/* ADT iop-audio-controller/audio-speaker: 6 slots, 12 sense words. */
 	apple,speaker-amps = <6>;
@@ -442,3 +438,5 @@
  * display ADMACs, as on the J813, whose ADT these blocks match.
  */
 #include "t8142-j813-dpaudio.dtsi"
+
+#include "macbook-air-15-camera-cutout.dtsi"
