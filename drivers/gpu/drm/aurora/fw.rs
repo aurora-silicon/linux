@@ -3956,11 +3956,13 @@ pub(crate) struct Firmware {
     m5_hist_count: AtomicU64,
     #[pin]
     clpc_ctx: SpinLockIrq<Option<Arc<shim::ClpcGuard>>>,
-    /// Lifetime pin for `clpc_raw` so lockless `poke_clpc()` never races teardown.
+    /// Serializes `set_clpc_ctx()` detach/rebind/quiesce transitions.
     #[pin]
-    clpc_owner: SpinLockIrq<Option<Arc<shim::ClpcGuard>>>,
+    clpc_set_lock: Mutex<()>,
     /// Lockless `*mut shim::ClpcCtx` mirror of `clpc_ctx` for hot-path `poke_clpc()`.
     clpc_raw: AtomicU64,
+    /// In-flight lockless `poke_clpc()` readers pinning `clpc_raw` against quiesce/drop.
+    clpc_poking: AtomicU32,
     /// Last GPU activity edge reported to `apple_pmp_floor_gpu_activity`.
     pmp_floor_busy: AtomicBool,
     /// Host-refill CPU frequency floor detector and actuator (`run_feed_work`).
@@ -4339,8 +4341,9 @@ impl Firmware {
                 m5_hist_period: AtomicU64::new(0),
                 m5_hist_count: AtomicU64::new(0),
                 clpc_ctx <- new_spinlock_irq!(None),
-                clpc_owner <- new_spinlock_irq!(None),
+                clpc_set_lock <- new_mutex!(()),
                 clpc_raw: AtomicU64::new(0),
+                clpc_poking: AtomicU32::new(0),
                 pmp_floor_busy: AtomicBool::new(false),
                 feed: FeedDetector::new_gated(crate::fence::COMMAND_TIMESTAMP_HZ),
                 feed_qos: AtomicU64::new(0),
@@ -6090,27 +6093,33 @@ impl Firmware {
             if self.sksm_parked.load(Ordering::Acquire) {
                 return;
             }
-            let mut stamp_retired = self.drain_one_event_ring_locked(false);
+            let mut retired_mask = self.drain_one_event_ring_locked(false);
             if self.sec_event_state_ptr.load(Ordering::Acquire) != 0 {
-                stamp_retired |= self.drain_one_event_ring_locked(true);
+                retired_mask |= self.drain_one_event_ring_locked(true);
             }
-            /* Only fall back to scanning SKSM slots in memory when neither event ring delivered
-             * and retired a stamp event (e.g. a no-bit wake or stale/lagging event bit), avoiding
-             * redundant WC stamp reads on every normal completion IRQ. */
-            if !self.spec.is_classic() && !stamp_retired {
-                self.retire_ready_sksm_slots_locked();
+            /* Scan remaining active SKSM slots for ready hardware stamps while skipping slots
+             * already retired by this IRQ's event rings, avoiding redundant WC stamp reads on
+             * the common single-slot completion path without starving mixed-IRQ completions. */
+            if !self.spec.is_classic() {
+                self.retire_ready_sksm_slots_locked(retired_mask);
             }
         }
         self.finish_event_pass_hardirq();
     }
 
-    /// Opportunistically retire any SKSM slot whose hardware stamp already advanced past its
-    /// retired stamp in memory when the triggering event batch retired no stamp event.
-    /// Caller holds `self.event_lock`.
-    fn retire_ready_sksm_slots_locked(&self) {
+    /// Opportunistically retire any SKSM slot not in `skip_mask` whose hardware stamp already
+    /// advanced past its retired stamp in memory. Caller holds `self.event_lock`.
+    fn retire_ready_sksm_slots_locked(&self, skip_mask: u128) {
+        const_assert!(MAX_QIDS <= u128::BITS);
         let has_ready = {
             let slots = self.slots.lock();
-            slots.iter().flatten().any(|ent| {
+            slots.iter().enumerate().any(|(idx, opt)| {
+                if (skip_mask >> idx) & 1 != 0 {
+                    return false;
+                }
+                let Some(ent) = opt.as_ref() else {
+                    return false;
+                };
                 if ent.slot.in_flight() == 0 {
                     return false;
                 }
@@ -6130,7 +6139,13 @@ impl Firmware {
         let slots = self.slots.lock();
         let mut retired = 0u32;
         let mut lagging = false;
-        for ent in slots.iter().flatten() {
+        for (idx, opt) in slots.iter().enumerate() {
+            if (skip_mask >> idx) & 1 != 0 {
+                continue;
+            }
+            let Some(ent) = opt.as_ref() else {
+                continue;
+            };
             if ent.slot.in_flight() == 0 {
                 continue;
             }
@@ -6177,9 +6192,10 @@ impl Firmware {
         self.finish_event_pass_hardirq();
     }
 
-    /// Drain one event ring under `self.event_lock`. Returns true if at least one stamp event
-    /// retired a completion on this pass.
-    fn drain_one_event_ring_locked(&self, is_secondary: bool) -> bool {
+    /// Drain one event ring under `self.event_lock`. Returns a bitmask of slot indices that
+    /// retired at least one completion on this pass.
+    fn drain_one_event_ring_locked(&self, is_secondary: bool) -> u128 {
+        const_assert!(MAX_QIDS <= u128::BITS);
         let (st, ring) = if is_secondary {
             (
                 self.sec_event_state_ptr.load(Ordering::Acquire) as usize as *mut FwRingState,
@@ -6192,11 +6208,11 @@ impl Firmware {
             )
         };
         if st.is_null() || ring.is_null() {
-            return false;
+            return 0;
         }
 
         let classic = self.spec.is_classic();
-        let mut stamp_retired = false;
+        let mut retired_mask = 0u128;
         /* The rings are write-combined on every tier: records are read after the producer, with
          * a load barrier between, as stock reads them (`Events::indices`, g16/event.rs:177-187). */
         // SAFETY: `st` and `ring` are valid device-lifetime 256-slot event rings.
@@ -6242,8 +6258,8 @@ impl Firmware {
                                 let ev = (w as u32) * 32 + b;
                                 let (retired, lag) = self.retire_qid_hardirq(ev, gpu_ts);
                                 lagging |= lag;
-                                if retired != 0 {
-                                    stamp_retired = true;
+                                if retired != 0 && ev < MAX_QIDS {
+                                    retired_mask |= 1u128 << ev;
                                 }
                             }
                         }
@@ -6386,7 +6402,7 @@ impl Firmware {
                 shim::hrtimer_arm(self.stamp_rescan());
             }
         }
-        stamp_retired
+        retired_mask
     }
 
     fn finish_event_pass_hardirq(&self) {
@@ -8329,18 +8345,14 @@ impl Firmware {
 
     /// Attach optional CLPC GPU demand context (shared via `Arc` with `AuroraPlatformData`).
     pub(crate) fn set_clpc_ctx(&self, ctx: Option<Arc<shim::ClpcGuard>>) {
-        if let Some(ref cur) = ctx {
-            let mut owner = self.clpc_owner.lock();
-            if owner.is_none() {
-                *owner = Some(cur.clone());
-            }
-            if owner.as_ref().is_some_and(|o| o.raw() == cur.raw()) {
-                self.clpc_raw
-                    .store(cur.raw() as usize as u64, Ordering::Release);
-            }
-        } else {
-            self.clpc_raw.store(0, Ordering::Release);
+        let _set_guard = self.clpc_set_lock.lock();
+        /* Unpublish the lockless pointer and drain in-flight `poke_clpc()` readers before
+         * quiescing or releasing the previous guard. */
+        self.clpc_raw.store(0, Ordering::SeqCst);
+        while self.clpc_poking.load(Ordering::SeqCst) != 0 {
+            core::hint::spin_loop();
         }
+        let next_raw = ctx.as_ref().map_or(0u64, |cur| cur.raw() as usize as u64);
         let prev = {
             let mut slot = self.clpc_ctx.lock();
             core::mem::replace(&mut *slot, ctx)
@@ -8351,6 +8363,9 @@ impl Firmware {
             shim::clpc_quiesce(prev.raw());
         }
         self.restore_clpc_effort();
+        if next_raw != 0 {
+            self.clpc_raw.store(next_raw, Ordering::Release);
+        }
     }
 
     fn restore_clpc_effort(&self) {
@@ -8391,12 +8406,16 @@ impl Firmware {
     }
 
     /// Hot-path CLPC GPU demand poke (lifts DCS memory & fabric floor).
-    /// Lockless: `clpc_raw` is pinned for the lifetime of `self` by `clpc_owner`.
+    /// Lockless: `clpc_poking` pins `clpc_raw` against `set_clpc_ctx()` teardown and quiesce.
     #[inline]
     pub(crate) fn poke_clpc(&self) {
-        let raw = self.clpc_raw.load(Ordering::Acquire) as usize as *mut shim::ClpcCtx;
-        if !raw.is_null() {
-            shim::clpc_poke(raw);
+        if self.clpc_raw.load(Ordering::Relaxed) != 0 {
+            self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+            let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
+            if !raw.is_null() {
+                shim::clpc_poke(raw);
+            }
+            self.clpc_poking.fetch_sub(1, Ordering::Release);
         }
         self.set_pmp_floor_busy(true);
         self.note_m5_thermal_activity();
