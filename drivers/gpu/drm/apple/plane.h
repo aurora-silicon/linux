@@ -25,6 +25,16 @@ struct drm_framebuffer;
 struct drm_format_info;
 struct drm_mode_fb_cmd2;
 
+struct apple_plane_layout {
+	struct dcp_image_layout image;
+	u32 width;
+	u32 height;
+	u32 offset;
+	u32 stride;
+	u32 size;
+	u32 tile_size;
+};
+
 struct apple_plane_state {
 	struct drm_plane_state base;
 	struct dcp_surface surf;
@@ -34,6 +44,16 @@ struct apple_plane_state {
 	bool has_scaled_dst;
 	u64 iova;
 	struct dcp_fb_reference *retirement;
+
+	/*
+	 * The layout atomic_check() validated for layout_fb, kept for
+	 * atomic_update() of the same state. Not carried to a duplicate.
+	 */
+	struct apple_plane_layout layouts[DCP_SURF_MAX_PLANES];
+	const struct drm_framebuffer *layout_fb;
+	u32 buf_size;
+	bool layout_element_geometry;
+	bool layout_valid;
 };
 
 #define to_apple_plane_state(x) container_of(x, struct apple_plane_state, base)
