@@ -563,6 +563,7 @@ tb_standby_domain_add(struct device *parent,
 		put_device(&sd->dev);
 		return ERR_PTR(ret);
 	}
+	device_enable_async_suspend(&sd->dev);
 
 	ret = device_add(&sh->dev);
 	if (ret) {
@@ -570,6 +571,7 @@ tb_standby_domain_add(struct device *parent,
 		device_unregister(&sd->dev);
 		return ERR_PTR(ret);
 	}
+	device_enable_async_suspend(&sh->dev);
 
 	sd->host = sh;
 	return sd;
@@ -723,6 +725,7 @@ int tb_domain_add(struct tb *tb, bool reset)
 	ret = device_add(&tb->dev);
 	if (ret)
 		goto err_ctl_stop;
+	device_enable_async_suspend(&tb->dev);
 
 	/* Start the domain */
 	if (tb->cm_ops->start) {

@@ -621,7 +621,7 @@ impl platform::Driver for AsahiPlatformDriver {
         // SAFETY: Takes no arguments, process context. Lets the T6001 AGX vote run again after an earlier unbind released it; a no-op everywhere else.
         unsafe { bindings::apple_pmp_agx_activity_resume() };
 
-        dev_info!(pdev.as_ref(), "Probing...\n");
+        dev_dbg!(pdev.as_ref(), "Probing...\n");
 
         let info = info.ok_or(ENODEV)?;
         sleep_pd_init(pdev.as_ref())?;

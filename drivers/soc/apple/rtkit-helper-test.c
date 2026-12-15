@@ -1037,6 +1037,41 @@ static void rtkh_pm_adopted_restore_fail_clears_rtk(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->free_calls, 1);
 }
 
+static void rtkh_inherited_input(struct kunit *test)
+{
+	struct rtkh_test *ctx = test->priv;
+	struct property prop = {
+		.name = "linux-enablement-mac,rtkit-inherited",
+	};
+	__be32 val;
+
+	rtkh_node(ctx, "apple,t6050-mtp");
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_inherited_input(&ctx->np), 0);
+
+	/* Empty boolean form means preserved. */
+	prop.next = ctx->np.properties;
+	ctx->np.properties = &prop;
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_inherited_input(&ctx->np), 1);
+
+	/* Explicit u32 values 0 and 1. */
+	val = cpu_to_be32(0);
+	prop.value = &val;
+	prop.length = sizeof(val);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_inherited_input(&ctx->np), 0);
+
+	val = cpu_to_be32(1);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_inherited_input(&ctx->np), 1);
+
+	/* Out-of-range value and wrong property length fail closed. */
+	val = cpu_to_be32(2);
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_inherited_input(&ctx->np), -EINVAL);
+
+	prop.length = sizeof(val) - 1;
+	KUNIT_EXPECT_EQ(test, apple_rtkit_helper_inherited_input(&ctx->np), -EINVAL);
+
+	ctx->np.properties = prop.next;
+}
+
 static void rtkh_preserves_input(struct kunit *test)
 {
 	struct rtkh_test *ctx = test->priv;
@@ -1151,6 +1186,7 @@ static struct kunit_case apple_rtkit_helper_test_cases[] = {
 	KUNIT_CASE(rtkh_pm_adopted_refuses),
 	KUNIT_CASE(rtkh_pm_adopted_restore_releases_old_first),
 	KUNIT_CASE(rtkh_pm_adopted_restore_fail_clears_rtk),
+	KUNIT_CASE(rtkh_inherited_input),
 	KUNIT_CASE(rtkh_preserves_input),
 	KUNIT_CASE(rtkh_pm_register),
 	KUNIT_CASE(rtkh_teardown_unregisters_pm_before_quiesce),

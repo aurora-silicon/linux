@@ -2297,6 +2297,7 @@ static int apple_fast_die_init(struct cpufreq_policy *policy,
 	struct apple_fast_die *fd;
 	unsigned int cpu, i, n = 0;
 	bool have_power = true;
+	u8 effort;
 	int parsed, ret;
 
 	parsed = of_parse_phandle_with_fixed_args(cluster, "apple,fast-die-effort",
@@ -2373,8 +2374,15 @@ static int apple_fast_die_init(struct cpufreq_policy *policy,
 		fd->lane = args.args[0];
 	}
 
-	/* Hold the fallback limit until a sample finds the PMP running. */
-	fd->limit = fd->fallback;
+	/* Sample once at init so CPUs are not throttled when PMP is already running. */
+	if (fd->report &&
+	    !apple_pmp_report_fast_die_effort(fd->report, fd->lane, &effort)) {
+		fd->limit = apple_fast_die_limit(fd, effort);
+	} else {
+		/* Hold the fallback limit until a sample finds the PMP running. */
+		fd->limit = fd->fallback;
+		fd->waiting = true;
+	}
 	ret = freq_qos_add_request(&policy->constraints, &fd->req, FREQ_QOS_MAX,
 				   fd->limit);
 	if (ret < 0)
