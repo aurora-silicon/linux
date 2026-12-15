@@ -105,8 +105,6 @@ pub(crate) const CHIP_F_T6040_CAL: u32 = 1 << 27;
 pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
 /// Renders participate in cross-queue firmware waits (`T6041` and M5).
 pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u32 = 1 << 29;
-/// Give each logical render queue two hardware render pairs (`T6041` 4-cluster).
-pub(crate) const CHIP_F_TWO_RENDER_PAIRS: u32 = 1 << 30;
 
 /// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
 /// page whether it is powered, under the handoff lock (stock g16/hw.rs:1155-1159).
@@ -898,13 +896,7 @@ impl ChipSpec {
     /// Render pairs one command queue may run its renders on: its M5 board's
     /// (`render_pairs_for_clusters`), one elsewhere.
     pub(crate) fn render_pairs(&self) -> usize {
-        if let Some(board) = self.m5 {
-            render_pairs_for_clusters(board.clusters)
-        } else if self.has_flag(CHIP_F_TWO_RENDER_PAIRS) {
-            2
-        } else {
-            1
-        }
+        self.m5.map_or(1, |board| render_pairs_for_clusters(board.clusters))
     }
 }
 
@@ -1475,8 +1467,7 @@ pub(crate) static CHIPS: [ChipSpec; 8] = [
             | CHIP_F_SKSM_V26B123
             | CHIP_F_UAT_MERGED_ROOTS
             | CHIP_F_T6040_CAL
-            | CHIP_F_RENDER_CROSS_WAITS
-            | CHIP_F_TWO_RENDER_PAIRS,
+            | CHIP_F_RENDER_CROSS_WAITS,
         100,
         None,
         &KLPT_PREALLOC_MERGED,

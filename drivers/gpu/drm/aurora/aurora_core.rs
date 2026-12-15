@@ -1561,7 +1561,7 @@ mod tests {
         for c in &crate::chip::CHIPS {
             eqs!(c.max_tile_buffer_bytes =>
                 if c.m5.is_some() { 65536 }
-                else if c.is_sksm_v26b123() && c.render_pairs() == 1 { 32768 }
+                else if c.chip_id == 0x6040 { 32768 }
                 else { 49152 });
         }
     }
@@ -5469,6 +5469,17 @@ mod tests {
                 checks!(!lay.bulk_lower_ranges().contains(&pb), lay.lower_ranges().contains(&pb));
             }
         }
+        /* 4-cluster non-M5 SKSM (T6041) 0x80000 operand state stays disjoint from CompObj::Pool. */
+        for qid in 32..64u32 {
+            let lay = queue::SksmComputeLayout::new_for_clusters(false, true, 4, qid);
+            let mut k = KVec::new();
+            for m in CM.iter().filter(|m| !m.bulk) {
+                ok!(k.push(lay.range(m.obj), GFP_KERNEL));
+            }
+            assert_disjoint_aligned(&lay.client_ranges());
+            eqs!(lay.bulk_lower_ranges() => lay.lower_ranges());
+            check(&lay.lower_ranges(), &lay.bulk_lower_ranges(), &k);
+        }
         let (ms, t0) = (Delta::from_millis, Instant::<Monotonic>::now());
         let (kept, bulks) = (AtomicU32::new(0), AtomicU32::new(0));
         let (mut pool, mut addrs) =
@@ -8717,7 +8728,7 @@ mod tests {
             spec.gpu_gen => 16,
             spec.gpu_variant => 'C' as u32,
             spec.hal_gen => 200,
-            spec.render_pairs() => 2,
+            spec.render_pairs() => 1,
             spec.max_tile_buffer_bytes => 49152
         );
         checks!(
@@ -8763,9 +8774,15 @@ mod tests {
         aon_tbl[6] = 0;
         checks!(!v::v26b123_check_aon_keys(&aon_tbl));
 
-        /* 4-cluster compute operand layout (0x80000) and V25F84 operand register offsets. */
+        /* 4-cluster compute operand layout (0x80000) stays disjoint from Pool and next slot. */
         let clay = queue::SksmComputeLayout::new_for_clusters(false, true, 4, 32);
-        eqs!(clay.range(queue::CompObj::Operand).1 => 0x80000);
+        let clay_next = queue::SksmComputeLayout::new_for_clusters(false, true, 4, 33);
+        let (op_va, op_sz) = clay.range(queue::CompObj::Operand);
+        let (pool_va, pool_sz) = clay.range(queue::CompObj::Pool);
+        let (next_va, _) = clay_next.range(queue::CompObj::KickRing);
+        eqs!(op_sz => 0x80000);
+        checks!(op_va + op_sz <= pool_va, pool_va + pool_sz <= next_va);
+        assert_disjoint_aligned(&clay.client_ranges());
         let mut cdesc = kbuf!(0x1000);
         let op = 0x70_041a_0000u64;
         cmd::encode_sksm_compute_v25f84(&mut cdesc, &cmd::SksmComputeArgs {

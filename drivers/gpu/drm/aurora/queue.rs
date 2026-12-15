@@ -1425,7 +1425,8 @@ impl SksmComputeLayout {
             )
         } else {
             let b = 0x70_0400_0000 + slot * 0x0200_0000;
-            (b, b + 0x0010_0000, b + 0x0020_0000)
+            let pool_off = if is_v26b123 && clusters >= 4 { 0x0030_0000 } else { 0x0020_0000 };
+            (b, b + 0x0010_0000, b + pool_off)
         };
         Self { is_m5, is_v26b123, clusters, ctrl_base, user_base, pool_base }
     }
