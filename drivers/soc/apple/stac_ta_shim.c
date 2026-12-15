@@ -60,6 +60,8 @@ static struct {
 	size_t cap;
 	size_t len;
 	bool detached;
+	bool sleeping;
+	bool aborted;
 } sep_ta_rx = {
 	.lock = __SPIN_LOCK_UNLOCKED(sep_ta_rx.lock),
 	.done = COMPLETION_INITIALIZER(sep_ta_rx.done),
@@ -334,6 +336,22 @@ static void sep_ta_detach(void *ctx, struct apple_ta_device *ta)
 		attached_fn(ctx);
 }
 
+/* A command waiter can hold both the transport and lifecycle mutexes. */
+void sep_stac_ta_sleep(bool entering)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&sep_ta_rx.lock, flags);
+	WRITE_ONCE(sep_ta_rx.sleeping, entering);
+	if (entering && sep_ta_rx.want) {
+		/* A fast suspend abort must not revive the cancelled request. */
+		sep_ta_rx.want = 0;
+		sep_ta_rx.aborted = true;
+		complete(&sep_ta_rx.done);
+	}
+	spin_unlock_irqrestore(&sep_ta_rx.lock, flags);
+}
+
 ssize_t sep_stac_ta_command(const u8 *cmd, size_t len, u8 reply_id, u8 *reply,
 			    size_t cap, unsigned int timeout_ms)
 {
@@ -341,6 +359,8 @@ ssize_t sep_stac_ta_command(const u8 *cmd, size_t len, u8 reply_id, u8 *reply,
 	ssize_t ret;
 
 	lockdep_assert_held(&sep_ta.lock);
+	if (READ_ONCE(sep_ta_rx.sleeping))
+		return -EHOSTDOWN;
 	if (!sep_ta.ta || READ_ONCE(sep_ta_rx.detached))
 		return -ENODEV;
 	if (reply_id) {
@@ -351,6 +371,11 @@ ssize_t sep_stac_ta_command(const u8 *cmd, size_t len, u8 reply_id, u8 *reply,
 			spin_unlock_irqrestore(&sep_ta_rx.lock, flags);
 			return -ENODEV;
 		}
+		if (sep_ta_rx.sleeping) {
+			spin_unlock_irqrestore(&sep_ta_rx.lock, flags);
+			return -EHOSTDOWN;
+		}
+		sep_ta_rx.aborted = false;
 		reinit_completion(&sep_ta_rx.done);
 		sep_ta_rx.buf = reply;
 		sep_ta_rx.cap = cap;
@@ -371,7 +396,9 @@ ssize_t sep_stac_ta_command(const u8 *cmd, size_t len, u8 reply_id, u8 *reply,
 		sep_ta_rx.want = 0;
 		sep_ta_rx.buf = NULL;
 		if (ret >= 0) {
-			if (sep_ta_rx.len)
+			if (sep_ta_rx.aborted)
+				ret = -EHOSTDOWN;
+			else if (sep_ta_rx.len)
 				ret = (ssize_t)sep_ta_rx.len;
 			else if (sep_ta_rx.detached)
 				ret = -ENODEV;
@@ -390,6 +417,8 @@ ssize_t sep_stac_ta_read(u8 id, u8 *buf, size_t len)
 	int ret;
 
 	lockdep_assert_held(&sep_ta.lock);
+	if (READ_ONCE(sep_ta_rx.sleeping))
+		return -EHOSTDOWN;
 	if (!sep_ta.ta || READ_ONCE(sep_ta_rx.detached))
 		return -ENODEV;
 	if (!buf || len < 1)
@@ -788,6 +817,7 @@ bool sep_stac_ta_autopair(void)
 	return false;
 }
 
+void sep_stac_ta_sleep(bool entering) {}
 void sep_stac_ta_identify(void) {}
 void sep_stac_ta_grace_start(unsigned int delay_ms) {}
 void sep_stac_ta_grace_cancel(void) {}

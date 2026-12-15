@@ -38,6 +38,7 @@ extern "C" {
         shutdown: unsafe extern "C" fn(),
     ) -> c_int;
     fn sep_pm_unregister();
+    fn sep_stac_ta_sleep(entering: bool);
     fn sep_pm_keep_domains(dev: *mut c_void) -> c_int;
     fn sep_pm_clear_dev_disable(dev: *mut c_void) -> c_int;
     fn sep_pm_dart_restore(dev: *mut c_void);
@@ -236,6 +237,9 @@ unsafe extern "C" fn pm_event(entering: bool) {
     // `unregister` only after `sep_pm_unregister` has waited out any running
     // notifier call, so it is live for this borrow.
     let sep = unsafe { <Arc<SepData> as ForeignOwnable>::borrow(ptr) };
+    // Abort a keyboard reply wait before taking the lifecycle event lock.
+    // SAFETY: The shim serializes this with command setup and completion.
+    unsafe { sep_stac_ta_sleep(entering) };
     sleep_event(&*sep, entering);
     if entering {
         sep.stac_ta_event(crate::stac_lifecycle::Event::ServiceOffline);
