@@ -22,8 +22,7 @@
 #define T8103_WAKE_WORDS	5
 
 /* "clk-mux": the SoC clock muxes, parked in this order */
-#define T8103_MUX_PARK_KEEP	0xf0ffffff
-#define T8103_MUX_PARK_SET	0x80000000
+#define T8103_MUX_PARK_VAL	0x80100000U
 #define T8103_MUX_BUSY		BIT(30)
 #define T8103_MUX_TIMEOUT_US	192000
 /* The SoC clock muxes: 40 words from here in the clock block */
@@ -36,17 +35,26 @@
 #define T8103_CLUSTER_BUSY	BIT(4)
 #define T8103_SEP_PG		0x4c200
 #define T8103_SEP_PG_WAIT	BIT(2)
-/* SEP's own power state word, and how long it gets to gate after its sleep's answer */
+/* SEP's own power state word, and how long commit polls self-gating before fallback */
 #define T8103_SEP_PS		0xc00
-#define T8103_SEP_GATE_US	500000
+#define T8103_SEP_GATE_US	50000
 
 /* "ps-aon": the S2R timer, the commit */
 #define T8103_S2R_TIMER		0x44000
 
 /* "spmi" (nub, gen 1): vector enable words from +0x20, the PMU RTC alarm is vector 2 */
 #define T8103_SPMI_VEC_ENABLE	0x20
+#define T8103_SPMI0_VEC1_ENABLE	0x24
 #define T8103_SPMI_VEC_RTC	BIT(2)
+#define T8103_SPMI0_VEC1_BAT	BIT(30)
 #define T8103_SPMI_VEC_ACK	0x60
+#define T8103_SPMI0_VEC1_ACK	0x64
+#define T8103_SPMI1		0x23d0e1300ULL
+#define T8103_SPMI1_VEC0_ENABLE	0x20
+#define T8103_SPMI1_VEC0_ACK	0x60
+#define T8103_SPMI1_VEC0_SIM	BIT(2)
+#define T8103_SPMI_WAKE_EN	0x38
+#define T8103_SPMI_WAKE_ACK	0x78
 /*
  * The reply notification is vector 192 here, as on t6000: its enable and ack words are the
  * seventh, not gen 1's ninth.
@@ -54,6 +62,9 @@
 #define T8103_SPMI_NOTIFY_ENABLE	(0x20 + 4 * (192 / 32))
 #define T8103_SPMI_NOTIFY_ACK		(0x60 + 4 * (192 / 32))
 #define T8103_SPMI_EXT_WRITEL	0x30
+
+/* Second watchdog register block cleared alongside wdt at commit */
+#define T8103_WDT_EXTRA		0x23d2b8000ULL
 
 /* The PMU's boot-stage byte: 0x50 while the AP sleeps */
 #define T8103_PMU_USID		0xf
@@ -362,7 +373,7 @@ static const u32 t8103_commit_off[] = {
 	0x3e8,		/* 11: apcie_gp */
 	0x348,		/* 12: apcie (parent of apcie_gp) */
 	0x1a0,		/* 13: pcie_ref (parent of apcie) */
-	0x130,		/* 14: gpio (kept on through 0x85 for SEP, lowered after) */
+	0x130,		/* 14: gpio (retained at commit; offset checked by KUnit) */
 };
 
 #define T8103_COMMIT_OFF_APCIE_START	11
@@ -386,8 +397,13 @@ static const struct {
 	{ 0x68c008000ULL, 0x348 },	/* reg[41]: apcie */
 };
 
+#define T8103_BRIDGE_SIO	0x234008000ULL
+#define T8103_BRIDGE_ANS	0x279008000ULL
 #define T8103_BRIDGE_8014	0x014
 #define T8103_BRIDGE_82BC	0x2bc
+#define T8103_ACC_QUIESCE_660	0x660
+#define T8103_CLUSTER_STATE0	0x38004
+#define T8103_CLUSTER_STATE1	0x38008
 
 /* pmgr_mini (ps_aon) domains left on by USB/debug/msg that must go off */
 static const u32 t8103_aon_commit_off[] = {
@@ -437,8 +453,6 @@ static const u32 t8103_cg_commit_off[] = {
  * at 0x200000000 + 0x40000 * p; each plane reports its ways at +0x1c04 bits 14:10 and 9:5.
  */
 #define T8103_MCC_BCAST		0x200100000ULL
-#define T8103_MCC_BCAST_LP	0x04
-#define T8103_MCC_BCAST_LP_BITS	0x30000000U
 #define T8103_MCC_BCAST_A	0x0c
 #define T8103_MCC_BCAST_B	0x14
 #define T8103_MCC_AMCNP_ERR	0x55000
@@ -449,22 +463,23 @@ static const u32 t8103_cg_commit_off[] = {
 #define T8103_MCC_WAYS_STATUS	0x1c04
 #define T8103_MCC_WAYS_A	GENMASK(14, 10)
 #define T8103_MCC_WAYS_B	GENMASK(9, 5)
-#define T8103_MCC_ERR_EN0	0x9000
-#define T8103_MCC_ERR_EN1	0x9008
+#define T8103_MCC_SLEEP_CFG	0x14004
+#define T8103_MCC_ERR_EN0	0x21000
+#define T8103_MCC_ERR_EN1	0x21008
+#define T8103_MCC_GATE0		0x24000
+#define T8103_MCC_GATE1		0x24008
 #define T8103_MCC_TIMEOUT_US	100000
 
-/*
- * DCS channels, 8 x 0x40000 from 0x200200000: dynamic clock and power gating (+0xc), error
- * reporting (+0x7a0), write queue flush (+0xa30)
- */
+/* DCS channels, 8 x 0x40000 from 0x200200000 */
 #define T8103_DCS_BASE		0x200200000ULL
 #define T8103_DCS_NCHAN		8
 #define T8103_DCS_STRIDE	0x40000
 #define T8103_DCS_CTL		0x00c
 #define T8103_DCS_CTL_LP	0x1100
+#define T8103_DCS_GATE		0x584
 #define T8103_DCS_ERR_EN	0x7a0
-#define T8103_DCS_WQ_FLUSH	0xa30
-#define T8103_DCS_FLUSH_US	330
+#define T8103_DCS_LP_DBC	0xdbc
+#define T8103_DCS_LP_DC4	0xdc4
 
 /*
  * NCO channels 0..4 clock the externally-clocked MCA PMGR domains (ps_mca0..5). The SoC sleep
@@ -514,18 +529,23 @@ static const u32 t8103_aon_boot_auto[] = {
 	0xb0,  /* nub_sram */
 };
 
+static const u32 t8103_mcc_pmu_ctl[] = { 0x27000, 0x67000, 0xa7000 };
+
 static struct t8103_sleep {
 	void __iomem *mcc_bcast, *mcc_planes, *dcs, *aic_cpu, *nco;
+	void __iomem *wdt_extra, *spmi1, *bridge_sio, *bridge_ans;
 	void __iomem *bridges[ARRAY_SIZE(t8103_bridges)];
 	u8 nco_forced;
 	/* The SoC clock muxes from T8103_MUX_SOC at the commit, and those the wake put back */
 	u32 mux_snap[40];
 	u64 mux_fixed;
 	u32 slc_ways, aic_ipi_mask[T8103_AIC_CPUS];
-	u32 mcc_lp_saved, amcnp_err_saved;
+	u32 amcnp_err_saved, mcc_14004_saved, dcs_584_saved;
+	u64 mcc_24000_saved, mcc_24008_saved;
+	u64 mcc_pmu_saved[ARRAY_SIZE(t8103_mcc_pmu_ctl)];
 	u32 amcc_err0_saved[T8103_MCC_NPLANES], amcc_err1_saved[T8103_MCC_NPLANES];
-	u32 dcs_ctl_saved[T8103_DCS_NCHAN], dcs_wq_saved[T8103_DCS_NCHAN];
-	u32 dcs_err_saved[T8103_DCS_NCHAN];
+	u32 dcs_ctl_saved[T8103_DCS_NCHAN], dcs_err_saved[T8103_DCS_NCHAN];
+	u32 dcs_dc4_saved[T8103_DCS_NCHAN], dcs_dbc_saved[T8103_DCS_NCHAN];
 	bool dcs_quiesced;
 	u8 slc_result, aic_result;
 	void __iomem *pmp_asc, *pmp_mbox, *sio_asc, *sio_mbox;
@@ -552,8 +572,9 @@ static struct t8103_sleep {
 	/* The quiesce's blocks, what it found there, and whether it ran */
 	void __iomem *acc[2];
 	void __iomem *ed[2][4];
-	u64 acc_dvfs[2], acc_energy[2], acc_thrtl[2][ARRAY_SIZE(t8103_acc_thrtl)];
+	u64 acc_660[2], acc_dvfs[2], acc_energy[2], acc_thrtl[2][ARRAY_SIZE(t8103_acc_thrtl)];
 	u32 tvm[ARRAY_SIZE(t8103_tvm)];
+	u32 cluster_state_saved[2];
 	bool quiesced;
 	unsigned int quiesce_timeouts;
 	/* The sources apple,wake-enable leaves on, by mask word */
@@ -574,7 +595,7 @@ static struct t8103_sleep {
 	u32 cpm[ARRAY_SIZE(t8103_cpm)];
 	u32 cluster[ARRAY_SIZE(t8103_cluster)];
 	u32 sep_pg;
-	u32 spmi_vec;
+	u32 spmi_vec, spmi0_vec1, spmi1_vec0;
 
 	/* This attempt: the commit's results, read back at the wake and reported once */
 	bool attempt, committed, sep_pg_cleared;
@@ -969,6 +990,10 @@ static int t8103_sleep_map_regs(struct apple_sleep *s)
 		t->bridges[i] = t8103_ioremap(s, t8103_bridges[i].pa, 0x1000);
 	t->agx_fabric = t8103_ioremap(s, T8103_AGX_FABRIC, 0x1000);
 	t->ans_fabric = t8103_ioremap(s, T8103_ANS_FABRIC, 0x2000);
+	t->wdt_extra = t8103_ioremap(s, T8103_WDT_EXTRA, 0x100);
+	t->spmi1 = t8103_ioremap(s, T8103_SPMI1, 0x100);
+	t->bridge_sio = t8103_ioremap(s, T8103_BRIDGE_SIO, 0x1000);
+	t->bridge_ans = t8103_ioremap(s, T8103_BRIDGE_ANS, 0x1000);
 	/* The commit word is the S2R timer, the clusters' words are in "ps". */
 	s->commit = s->ps_aon + T8103_S2R_TIMER;
 	s->cluster = s->ps;
@@ -995,7 +1020,7 @@ static int t8103_sleep_map_regs(struct apple_sleep *s)
 
 	/*
 	 * The AP pins' controller stays powered through the noirq phase: SEP answers its sleep
-	 * request at 0x85 only with the GPIO domain on, and the commit lowers it.
+	 * request at 0x85 only with the GPIO domain on, and the commit retains it.
 	 */
 	np = of_parse_phandle(s->dev->of_node, "apple,pinctrl", 0);
 	if (np) {
@@ -1102,6 +1127,11 @@ static int t8103_sleep_check(struct apple_sleep *s)
 		}
 	}
 
+	if (!t->bridge_sio || !t->bridge_ans || !t->spmi1 || !t->wdt_extra) {
+		dev_err(s->dev, "refused: commit controller registers not mapped\n");
+		return -ENODEV;
+	}
+
 	for (i = 0; i < T8103_WAKE_WORDS; i++)
 		wanted += hweight32(t->wanted[i] & t8103_wake_valid[i]);
 	if (!wanted) {
@@ -1162,10 +1192,9 @@ static void t8103_restore_apcie_gpio(struct apple_sleep *s, struct t8103_sleep *
 	unsigned int i;
 
 	/*
-	 * Restore the apcie and gpio domains parents-first with their pre-sleep
-	 * state words (preserving BIT(13) and PS_AUTO_ENABLE on auto-gated
-	 * domains such as apcie_gp and pcie_ref), skipping any domain that was
-	 * already off (PS_TARGET == 0).
+	 * apcie and gpio are currently retained at commit; kept for KUnit and wake
+	 * safety if any of those entries are lowered, parents-first, skipping any
+	 * domain that was already off (PS_TARGET == 0).
 	 */
 	for (i = ARRAY_SIZE(t8103_commit_off); i > T8103_COMMIT_OFF_APCIE_START; i--) {
 		unsigned int idx = i - 1;
@@ -1215,6 +1244,8 @@ static void t8103_sleep_prepare_regs(struct apple_sleep *s)
 		t->cluster[i] = readl(s->ps + t8103_cluster[i]);
 	t->sep_pg = readl(s->ps + T8103_SEP_PG);
 	t->spmi_vec = readl(s->spmi + T8103_SPMI_VEC_ENABLE);
+	t->spmi0_vec1 = readl(s->spmi + T8103_SPMI0_VEC1_ENABLE);
+	t->spmi1_vec0 = readl(t->spmi1 + T8103_SPMI1_VEC0_ENABLE);
 	t->saved = true;
 	if (s->entry_committed)
 		t8103_pre_smc_down(s);
@@ -1298,18 +1329,88 @@ static void t8103_pmp_stop(struct apple_sleep *s)
 		t->dcpext_result = t8103_asc_stop(t->dcpext_asc, t->dcpext_mbox);
 }
 
+static void t8103_bridge_handshake(void __iomem *bridge)
+{
+	writel(1, bridge + T8103_BRIDGE_8014);
+	writel(1, bridge + T8103_BRIDGE_82BC);
+	writel(2, bridge + T8103_BRIDGE_82BC);
+	writel(4, bridge + T8103_BRIDGE_82BC);
+}
+
 /*
- * The memory controller's platform error reporting off, its and the DCS channels' dynamic
- * clock and power gating on, and the DCS write queues flushed, each as it was put back at the
- * wake.
+ * Step-by-step DCS/MCC quiesce and restore split around SLC flush/re-enable so
+ * L2/cache lines drain before gate registers drop and plane error enables come
+ * back before SLC ways re-open.
  */
-static void t8103_dcs_quiesce(struct apple_sleep *s)
+static void t8103_dcs_pre_slc(struct apple_sleep *s)
 {
 	struct t8103_sleep *t = &t8103_sleep;
-	unsigned int ch, p;
+	unsigned int ch;
 
-	t->amcnp_err_saved = readl(t->mcc_bcast + T8103_MCC_AMCNP_ERR);
-	writel(0, t->mcc_bcast + T8103_MCC_AMCNP_ERR);
+	for (ch = 0; ch < T8103_DCS_NCHAN; ch++) {
+		void __iomem *base = t->dcs + ch * T8103_DCS_STRIDE;
+
+		t->dcs_dc4_saved[ch] = readl(base + T8103_DCS_LP_DC4);
+		t->dcs_dbc_saved[ch] = readl(base + T8103_DCS_LP_DBC);
+		t->dcs_ctl_saved[ch] = readl(base + T8103_DCS_CTL);
+		writel(0x0813057fU, base + T8103_DCS_LP_DC4);
+		writel(0x01800180U, base + T8103_DCS_LP_DBC);
+		writel(t->dcs_ctl_saved[ch] | T8103_DCS_CTL_LP, base + T8103_DCS_CTL);
+	}
+
+	t->mcc_14004_saved = readl(t->mcc_planes + T8103_MCC_SLEEP_CFG);
+	writel(1, t->mcc_bcast + T8103_MCC_BCAST_A);
+	writel(1, t->mcc_bcast + T8103_MCC_BCAST_B);
+	writel(2, t->mcc_planes + T8103_MCC_SLEEP_CFG);
+	writel(0, t->mcc_bcast + T8103_MCC_BCAST_A);
+	writel(0, t->mcc_bcast + T8103_MCC_BCAST_B);
+}
+
+static void t8103_dcs_post_slc(struct apple_sleep *s)
+{
+	struct t8103_sleep *t = &t8103_sleep;
+	void __iomem *global = t->mcc_bcast + T8103_MCC_AMCNP_ERR;
+	unsigned int bit, p, ch;
+	u64 v0, v8;
+	u32 v584;
+
+	t->mcc_24000_saved = readq(t->mcc_planes + T8103_MCC_GATE0);
+	t->mcc_24008_saved = readq(t->mcc_planes + T8103_MCC_GATE1);
+	t->dcs_584_saved = readl(t->dcs + T8103_DCS_GATE);
+
+	v0 = t->mcc_24000_saved;
+	v8 = t->mcc_24008_saved;
+	for (bit = 0; bit < 17; bit++) {
+		v0 &= ~BIT_ULL(bit);
+		writeq(v0, t->mcc_planes + T8103_MCC_GATE0);
+		v8 &= ~BIT_ULL(bit);
+		writeq(v8, t->mcc_planes + T8103_MCC_GATE1);
+	}
+	if (v0)
+		writeq(0, t->mcc_planes + T8103_MCC_GATE0);
+	if (v8)
+		writeq(0, t->mcc_planes + T8103_MCC_GATE1);
+
+	v584 = t->dcs_584_saved;
+	for (bit = 0; bit < 9; bit++) {
+		v584 &= ~BIT(bit);
+		writel(v584, t->dcs + T8103_DCS_GATE);
+	}
+	if (v584)
+		writel(0, t->dcs + T8103_DCS_GATE);
+
+	/* Stop the MCC perf-counter banks across sleep and restore them on wake. */
+	for (bit = 0; bit < ARRAY_SIZE(t8103_mcc_pmu_ctl); bit++) {
+		void __iomem *reg = t->mcc_planes + t8103_mcc_pmu_ctl[bit];
+
+		t->mcc_pmu_saved[bit] = readq(reg);
+		writeq(0, reg);
+	}
+
+	t->amcnp_err_saved = readl(global);
+	writel(0, global);
+	readl(global);
+
 	for (p = 0; p < T8103_MCC_NPLANES; p++) {
 		void __iomem *base = t->mcc_planes + p * T8103_MCC_STRIDE;
 
@@ -1318,46 +1419,28 @@ static void t8103_dcs_quiesce(struct apple_sleep *s)
 		writel(0, base + T8103_MCC_ERR_EN1);
 		writel(0, base + T8103_MCC_ERR_EN0);
 	}
+	readl(global);
+
 	for (ch = 0; ch < T8103_DCS_NCHAN; ch++) {
 		void __iomem *reg = t->dcs + ch * T8103_DCS_STRIDE + T8103_DCS_ERR_EN;
 
 		t->dcs_err_saved[ch] = readl(reg);
 		writel(0, reg);
 	}
-	t->mcc_lp_saved = readl(t->mcc_bcast + T8103_MCC_BCAST_LP);
-	writel(t->mcc_lp_saved | T8103_MCC_BCAST_LP_BITS, t->mcc_bcast + T8103_MCC_BCAST_LP);
-	for (ch = 0; ch < T8103_DCS_NCHAN; ch++) {
-		void __iomem *reg = t->dcs + ch * T8103_DCS_STRIDE + T8103_DCS_CTL;
-
-		t->dcs_ctl_saved[ch] = readl(reg);
-		writel(t->dcs_ctl_saved[ch] | T8103_DCS_CTL_LP, reg);
-	}
-	for (ch = 0; ch < T8103_DCS_NCHAN; ch++) {
-		void __iomem *reg = t->dcs + ch * T8103_DCS_STRIDE + T8103_DCS_WQ_FLUSH;
-
-		t->dcs_wq_saved[ch] = readl(reg);
-		writel(t->dcs_wq_saved[ch] & 0xffff0000U, reg);
-	}
-	/* The flush's time: the queues have no status to poll */
-	udelay(T8103_DCS_FLUSH_US);
 	t->dcs_quiesced = true;
 }
 
-static void t8103_dcs_restore(struct apple_sleep *s)
+static void t8103_dcs_wake_pre_slc(struct apple_sleep *s)
 {
 	struct t8103_sleep *t = &t8103_sleep;
 	unsigned int ch, p;
 
 	if (!t->dcs_quiesced)
 		return;
-	t->dcs_quiesced = false;
-	for (ch = 0; ch < T8103_DCS_NCHAN; ch++)
-		writel(t->dcs_wq_saved[ch], t->dcs + ch * T8103_DCS_STRIDE + T8103_DCS_WQ_FLUSH);
-	for (ch = 0; ch < T8103_DCS_NCHAN; ch++)
-		writel(t->dcs_ctl_saved[ch], t->dcs + ch * T8103_DCS_STRIDE + T8103_DCS_CTL);
-	writel(t->mcc_lp_saved, t->mcc_bcast + T8103_MCC_BCAST_LP);
+
 	for (ch = 0; ch < T8103_DCS_NCHAN; ch++)
 		writel(t->dcs_err_saved[ch], t->dcs + ch * T8103_DCS_STRIDE + T8103_DCS_ERR_EN);
+
 	for (p = 0; p < T8103_MCC_NPLANES; p++) {
 		void __iomem *base = t->mcc_planes + p * T8103_MCC_STRIDE;
 
@@ -1365,6 +1448,36 @@ static void t8103_dcs_restore(struct apple_sleep *s)
 		writel(t->amcc_err0_saved[p], base + T8103_MCC_ERR_EN0);
 	}
 	writel(t->amcnp_err_saved, t->mcc_bcast + T8103_MCC_AMCNP_ERR);
+
+	writel(t->dcs_584_saved, t->dcs + T8103_DCS_GATE);
+	writeq(t->mcc_24000_saved, t->mcc_planes + T8103_MCC_GATE0);
+	writeq(t->mcc_24008_saved, t->mcc_planes + T8103_MCC_GATE1);
+	for (p = 0; p < ARRAY_SIZE(t8103_mcc_pmu_ctl); p++)
+		writeq(t->mcc_pmu_saved[p], t->mcc_planes + t8103_mcc_pmu_ctl[p]);
+}
+
+static void t8103_dcs_wake_post_slc(struct apple_sleep *s)
+{
+	struct t8103_sleep *t = &t8103_sleep;
+	unsigned int ch;
+
+	if (!t->dcs_quiesced)
+		return;
+	t->dcs_quiesced = false;
+
+	writel(1, t->mcc_bcast + T8103_MCC_BCAST_A);
+	writel(1, t->mcc_bcast + T8103_MCC_BCAST_B);
+	writel(t->mcc_14004_saved, t->mcc_planes + T8103_MCC_SLEEP_CFG);
+	writel(0, t->mcc_bcast + T8103_MCC_BCAST_A);
+	writel(0, t->mcc_bcast + T8103_MCC_BCAST_B);
+
+	for (ch = 0; ch < T8103_DCS_NCHAN; ch++) {
+		void __iomem *base = t->dcs + ch * T8103_DCS_STRIDE;
+
+		writel(t->dcs_ctl_saved[ch], base + T8103_DCS_CTL);
+		writel(t->dcs_dc4_saved[ch], base + T8103_DCS_LP_DC4);
+		writel(t->dcs_dbc_saved[ch], base + T8103_DCS_LP_DBC);
+	}
 }
 
 /* The ways set to @ways on every plane at once, then each plane waited for: 0 on success */
@@ -1402,6 +1515,19 @@ static void t8103_slc_off(struct apple_sleep *s)
 	if (!t->slc_ways)
 		return;
 	t->slc_result = BIT(7) | t8103_slc_set(s, 0);
+}
+
+static void t8103_slc_off_clean(struct apple_sleep *s)
+{
+	bool pcore = t8103_is_pcore();
+	u64 hid4_orig = t8103_read_hid4(pcore);
+
+	/* Ensure L2 set/way cleans run across SLC shutdown. */
+	t8103_write_hid4(pcore, hid4_orig & ~T8103_HID4_DC_MASK);
+	t8103_dcache_clean_all_levels();
+	t8103_slc_off(s);
+	t8103_dcache_clean_all_levels();
+	t8103_write_hid4(pcore, hid4_orig);
 }
 
 static void t8103_slc_on(struct apple_sleep *s)
@@ -1457,6 +1583,22 @@ static void t8103_quiesce(struct apple_sleep *s)
 	t->quiesced = false;
 	t->quiesce_timeouts = 0;
 	for (c = 0; c < 2; c++) {
+		t->acc_660[c] = readq(t->acc[c] + T8103_ACC_QUIESCE_660);
+		writeq(0, t->acc[c] + T8103_ACC_QUIESCE_660);
+	}
+	/*
+	 * Keep SIO/ANS fabric bridge domains powered (parent before SIO) until
+	 * their commit bridge handshakes complete; keep_tbl re-arms AUTO_ENABLE.
+	 */
+	if (sleep_ps_raise_start(s, 0x1c0) || sleep_ps_raise_start(s, 0x1c8))
+		t->quiesce_timeouts++;
+	else
+		t8103_bridge_handshake(t->bridge_sio);
+	if (sleep_ps_raise_start(s, 0x3f0))
+		t->quiesce_timeouts++;
+	else
+		t8103_bridge_handshake(t->bridge_ans);
+	for (c = 0; c < 2; c++) {
 		t->acc_energy[c] = readq(t->acc[c] + T8103_ACC_ENERGY);
 		writeq(t->acc_energy[c] & ~T8103_ACC_ENERGY_EN, t->acc[c] + T8103_ACC_ENERGY);
 	}
@@ -1481,7 +1623,7 @@ static void t8103_quiesce(struct apple_sleep *s)
 	for (c = 0; c < 2; c++) {
 		void __iomem *reg = t->acc[c] + T8103_ACC_DVFS;
 
-		writeq(readq(reg) | T8103_ACC_DVFS_APSC_OFF, reg);
+		writeq(readq(reg) | T8103_ACC_DVFS_APSC_OFF | T8103_ACC_DVFS_RELOCK, reg);
 		if (readq_poll_timeout_atomic(reg, q, !(q & T8103_ACC_DVFS_PENDING), 1,
 					      T8103_QUIESCE_US))
 			t->quiesce_timeouts++;
@@ -1526,30 +1668,24 @@ static void t8103_unquiesce(struct apple_sleep *s)
 		if (!t->cluster_wake_ret[c])
 			writeq(readq(reg) | (t->acc_energy[c] & T8103_ACC_ENERGY_EN), reg);
 	}
+	for (c = 0; c < 2; c++) {
+		if (!t->cluster_wake_ret[c])
+			writeq(t->acc_660[c], t->acc[c] + T8103_ACC_QUIESCE_660);
+	}
 }
 
 /*
- * At 0x87, after SEP's sleep and before the SMC's last keys, as t6000 has it: SEP's domain
- * forced off (FORCE_NOACCESS, no minimum) and waited for, the PMP, SIO and both display
- * coprocessors stopped, then the always-on PMGR's USB and debug domains and the main PMGR's
- * stopped blocks lowered (gpio last, at the commit), with the fabric bridges' handshake
- * first. The always-on domains that should come back by themselves get AUTO_ENABLE.
+ * At 0x87, after SEP's sleep (leaving SEP under AUTO_ENABLE to self-gate) and before the SMC's
+ * last keys, as t6000 has it: stop the PMP, SIO and both display coprocessors, lower the
+ * always-on PMGR USB/debug domains and the main PMGR stopped blocks (retaining the PCIe/GPIO tree),
+ * with the fabric bridges' handshake first. The always-on domains that should come back by
+ * themselves get AUTO_ENABLE.
  */
 static void t8103_pre_smc_down(struct apple_sleep *s)
 {
 	struct t8103_sleep *t = &t8103_sleep;
 	unsigned int i;
-	u32 v;
 
-	t->sep_ps_gated = -ENODATA;
-	if (apple_sleep_enclave.stop) {
-		v = readl(s->ps + T8103_SEP_PS);
-		writel((v & ~0x0f000700U) | BIT(10), s->ps + T8103_SEP_PS);
-		t->sep_ps_gated = readl_poll_timeout_atomic(s->ps + T8103_SEP_PS, v,
-							    !FIELD_GET(PS_ACTUAL, v), 10,
-							    T8103_SEP_GATE_US);
-		t->sep_ps = v;
-	}
 	t->commit_off = 0;
 	t->commit_lowered = 0;
 	t->agx_saved_valid = false;
@@ -1571,12 +1707,8 @@ static void t8103_pre_smc_down(struct apple_sleep *s)
 				t->agx_saved[i] = readl(t->agx_fabric + t8103_agx_regs[i]);
 			t->agx_saved_valid = true;
 		}
-		if (t->bridges[0]) {
-			writel(1, t->bridges[0] + T8103_BRIDGE_8014);
-			writel(1, t->bridges[0] + T8103_BRIDGE_82BC);
-			writel(2, t->bridges[0] + T8103_BRIDGE_82BC);
-			writel(4, t->bridges[0] + T8103_BRIDGE_82BC);
-		}
+		if (t->bridges[0])
+			t8103_bridge_handshake(t->bridges[0]);
 		t->commit_saved[T8103_COMMIT_OFF_GFX] =
 			readl(s->ps + t8103_commit_off[T8103_COMMIT_OFF_GFX]);
 		t->commit_lowered |= BIT(T8103_COMMIT_OFF_GFX);
@@ -1590,6 +1722,9 @@ static void t8103_pre_smc_down(struct apple_sleep *s)
 	for (i = 1; i < ARRAY_SIZE(t8103_commit_off) - 1; i++) {
 		unsigned int b;
 
+		/* Keep PCIe tree domains powered across sleep. */
+		if (i >= T8103_COMMIT_OFF_APCIE_START)
+			continue;
 		t->commit_saved[i] = readl(s->ps + t8103_commit_off[i]);
 		if (!sleep_ps_on(s, t8103_commit_off[i])) {
 			t->commit_off |= BIT(i);
@@ -1598,10 +1733,7 @@ static void t8103_pre_smc_down(struct apple_sleep *s)
 		for (b = 0; b < ARRAY_SIZE(t8103_bridges); b++) {
 			if (t8103_bridges[b].ps_off != t8103_commit_off[i] || !t->bridges[b])
 				continue;
-			writel(1, t->bridges[b] + T8103_BRIDGE_8014);
-			writel(1, t->bridges[b] + T8103_BRIDGE_82BC);
-			writel(2, t->bridges[b] + T8103_BRIDGE_82BC);
-			writel(4, t->bridges[b] + T8103_BRIDGE_82BC);
+			t8103_bridge_handshake(t->bridges[b]);
 		}
 		t->commit_lowered |= BIT(i);
 		sleep_ps_lower(s, t8103_commit_off[i]);
@@ -1669,19 +1801,10 @@ static void t8103_sleep_commit_regs(struct apple_sleep *s)
 							&t->dcs_perf_down_val);
 		t->dcs_perf_down = true;
 	}
-	/* gpio, the last of t8103_commit_off, once SEP and the SMC are done with it */
-	i = ARRAY_SIZE(t8103_commit_off) - 1;
-	t->commit_saved[i] = readl(s->ps + t8103_commit_off[i]);
-	if (!sleep_ps_on(s, t8103_commit_off[i])) {
-		t->commit_off |= BIT(i);
-	} else {
-		t->commit_lowered |= BIT(i);
-		sleep_ps_lower(s, t8103_commit_off[i]);
-		if (!sleep_ps_wait_off(s, t8103_commit_off[i]))
-			t->commit_off |= BIT(i);
-	}
-	t8103_dcs_quiesce(s);
-	t8103_slc_off(s);
+	/* Retain GPIO; run ordered DCS/SLC quiesce before SLP_DDR and wake mask. */
+	t8103_dcs_pre_slc(s);
+	t8103_slc_off_clean(s);
+	t8103_dcs_post_slc(s);
 
 	/*
 	 * E1: keep DRAM up through the sleep (SLP_DDR), unless a live
@@ -1716,7 +1839,7 @@ static void t8103_sleep_commit_regs(struct apple_sleep *s)
 	for (i = 0; i < ARRAY_SIZE(t8103_mux_park); i++) {
 		void __iomem *reg = s->clk_mux + t8103_mux_park[i];
 
-		writel((readl(reg) & T8103_MUX_PARK_KEEP) | T8103_MUX_PARK_SET, reg);
+		writel(T8103_MUX_PARK_VAL, reg);
 		if (readl_poll_timeout_atomic(reg, v, !(v & T8103_MUX_BUSY), 1,
 					      T8103_MUX_TIMEOUT_US))
 			t->mux_timeouts++;
@@ -1745,10 +1868,46 @@ static void t8103_sleep_commit_regs(struct apple_sleep *s)
 	/* E6, E7: E cluster to 0 first, then P cluster to 0 */
 	writel(readl(s->ps + T8103_CLUSTER_E) & ~PS_TARGET, s->ps + T8103_CLUSTER_E);
 	writel(readl(s->ps + T8103_CLUSTER_P) & ~PS_TARGET, s->ps + T8103_CLUSTER_P);
-	/* E8: AUTO_ENABLE off on the always-on words */
-	for (i = 0; i < ARRAY_SIZE(t8103_auto_off); i++)
-		writel(readl(s->ps + t8103_auto_off[i]) & ~PS_AUTO_ENABLE,
-		       s->ps + t8103_auto_off[i]);
+	/* Keep PCIe, SIO, and ANS2 domains in hardware-controlled state at commit. */
+	{
+		static const struct {
+			u32 off;
+			bool set_auto;
+		} keep_tbl[] = {
+			{ 0x1a0, true  }, /* pcie_ref */
+			{ 0x348, false }, /* apcie */
+			{ 0x3e8, true  }, /* apcie_gp */
+			{ 0x1c0, true  }, /* sio_busif */
+			{ 0x1c8, true  }, /* sio */
+			{ 0x1d0, false }, /* sio_cpu */
+			{ 0x3f0, true  }, /* ans2 */
+		};
+
+		for (i = 0; i < ARRAY_SIZE(keep_tbl); i++) {
+			void __iomem *reg = s->ps + keep_tbl[i].off;
+			u32 kv = readl(reg);
+
+			if (FIELD_GET(PS_TARGET, kv) != 0xf) {
+				writel((kv & ~(PS_TARGET | PS_FLAGS | PS_AUTO_ENABLE)) | 0xf, reg);
+				if (readl_poll_timeout_atomic(reg, kv,
+							      FIELD_GET(PS_ACTUAL, kv) == 0xf,
+							      1, 10000))
+					t->quiesce_timeouts++;
+			}
+			if (keep_tbl[i].set_auto && !(kv & PS_AUTO_ENABLE)) {
+				writel((kv & ~PS_FLAGS) | PS_AUTO_ENABLE, reg);
+				readl(reg);
+			}
+		}
+	}
+	if (readl_poll_timeout_atomic(s->ps + T8103_CLUSTER_P, v, v == 0x10, 1, 10000))
+		t->quiesce_timeouts++;
+	t->cluster_state_saved[0] = readl(s->ps + T8103_CLUSTER_STATE0);
+	t->cluster_state_saved[1] = readl(s->ps + T8103_CLUSTER_STATE1);
+	writel(1, s->ps + T8103_CLUSTER_STATE0);
+	writel(1, s->ps + T8103_CLUSTER_STATE1);
+	/* E8: clear AUTO_ENABLE only on sio_cpu so bridge domains stay HW-managed */
+	writel(readl(s->ps + 0x1d0) & ~PS_AUTO_ENABLE, s->ps + 0x1d0);
 	/*
 	 * E9: the S2R engine doesn't wait for SEP's power gate unless SEP was asked to sleep and
 	 * gated, as the reference waits for before its last SMC step: an engine left waiting for
@@ -1765,22 +1924,44 @@ static void t8103_sleep_commit_regs(struct apple_sleep *s)
 		writel(readl(s->ps + T8103_SEP_PG) & ~T8103_SEP_PG_WAIT, s->ps + T8103_SEP_PG);
 		t->sep_pg_cleared = true;
 	}
+	/* Ensure cluster/PMGR/SEP updates complete before arming WDT and wake. */
 	dsb(sy);
 	/* E11: the watchdog from here to the wake */
 	apple_sleep_set_wd2(s, T8103_WDT_COMMIT_SECS);
+	writel(0, t->wdt_extra + 0x08);
+	writel(0, t->wdt_extra + 0x0c);
+	writel(0, s->wdt + 0x0c);
 	/*
-	 * E12: the PMU RTC alarm's SPMI vector acknowledged, then on, so an alarm its RTC driver
-	 * set reaches the wake logic as source 54.
+	 * E12: acknowledge and enable the PMU RTC/BAT and SPMI1 SIM wake vectors,
+	 * then tell the PMU the AP is entering sleep and ack SPMI wake notification.
 	 */
 	writel(T8103_SPMI_VEC_RTC, s->spmi + T8103_SPMI_VEC_ACK);
 	writel(readl(s->spmi + T8103_SPMI_VEC_ENABLE) | T8103_SPMI_VEC_RTC,
 	       s->spmi + T8103_SPMI_VEC_ENABLE);
+	writel(T8103_SPMI0_VEC1_BAT, s->spmi + T8103_SPMI0_VEC1_ACK);
+	writel(readl(s->spmi + T8103_SPMI0_VEC1_ENABLE) | T8103_SPMI0_VEC1_BAT,
+	       s->spmi + T8103_SPMI0_VEC1_ENABLE);
+	writel(T8103_SPMI1_VEC0_SIM, t->spmi1 + T8103_SPMI1_VEC0_ACK);
+	writel(readl(t->spmi1 + T8103_SPMI1_VEC0_ENABLE) | T8103_SPMI1_VEC0_SIM,
+	       t->spmi1 + T8103_SPMI1_VEC0_ENABLE);
+	writel(1, s->spmi + T8103_SPMI_WAKE_EN);
+	writel(1, s->spmi + T8103_SPMI_WAKE_ACK);
+	writel(1, t->spmi1 + T8103_SPMI_WAKE_EN);
+	writel(1, t->spmi1 + T8103_SPMI_WAKE_ACK);
 	/* E13: the PMU told the AP sleeps */
 	t8103_pmu_write(s, T8103_PMU_BOOT_STAGE, T8103_PMU_STAGE_SLEEP);
+	writel(1, s->spmi + T8103_SPMI_WAKE_ACK);
+	writel(1, t->spmi1 + T8103_SPMI_WAKE_ACK);
+	for (i = 0; i < T8103_WAKE_WORDS; i++) {
+		v = readl(s->wake + T8103_WAKE_STATUS + 4 * i);
+		if (v)
+			writel(v, s->wake + T8103_WAKE_STATUS + 4 * i);
+	}
 	/* E14: every interrupt line masked, then one already raised taken */
 	t8103_aic_mask_all();
 	aic_sleep_ack();
 	t8103_aic_ipi_quiesce(s);
+	/* Order AIC mask/IPI quiesce before arming the S2R timer. */
 	dsb(sy);
 }
 
@@ -1799,9 +1980,12 @@ static void t8103_sleep_wake(struct apple_sleep *s)
 	int pmp_ret = 0;
 	u32 v;
 
+	writel(t->cluster_state_saved[0], s->ps + T8103_CLUSTER_STATE0);
+	writel(t->cluster_state_saved[1], s->ps + T8103_CLUSTER_STATE1);
 	t8103_aic_ipi_restore(s);
+	t8103_dcs_wake_pre_slc(s);
 	t8103_slc_on(s);
-	t8103_dcs_restore(s);
+	t8103_dcs_wake_post_slc(s);
 	if (t->dcs_perf_down && t->dcs_perf) {
 		/* The wake left it at T8103_DCS_WAKE, or the sleep never happened. */
 		t->dcs_perf_wake_val = readl(t->dcs_perf);
@@ -1822,11 +2006,24 @@ static void t8103_sleep_wake(struct apple_sleep *s)
 	s->cluster_e_ret = t->cluster_wake_ret[0];
 	s->cluster_p_ret = t->cluster_wake_ret[1];
 
-	/* W4: AUTO_ENABLE back where it was */
-	for (i = 0; i < ARRAY_SIZE(t8103_auto_off); i++)
-		if (t->auto_word[i] & PS_AUTO_ENABLE)
-			writel(readl(s->ps + t8103_auto_off[i]) | PS_AUTO_ENABLE,
-			       s->ps + t8103_auto_off[i]);
+	/* W4: restore saved AUTO_ENABLE policy, parent before SIO, preserving flags */
+	{
+		static const unsigned int order[] = { 1, 0, 2 };
+
+		for (i = 0; i < ARRAY_SIZE(order); i++) {
+			unsigned int idx = order[i];
+			u32 off = t8103_auto_off[idx];
+			u32 word = readl(s->ps + off);
+			u32 saved = t->auto_word[idx] & PS_AUTO_ENABLE;
+
+			if ((word & PS_AUTO_ENABLE) == saved)
+				continue;
+			word &= ~(PS_AUTO_ENABLE | PS_FLAGS | PS_BUSY);
+			writel(word | saved, s->ps + off);
+			if (!saved && (word & PS_TARGET))
+				sleep_ps_wait_on(s, off, word);
+		}
+	}
 	/* W5: CPM gating as it was */
 	for (i = 0; i < ARRAY_SIZE(t8103_cpm); i++)
 		writel(t->cpm[i], s->ps + t8103_cpm[i]);
@@ -1876,6 +2073,10 @@ static void t8103_sleep_wake(struct apple_sleep *s)
 		writel((v & ~0x0f000700U) | (0xfU << 24) | BIT(9), s->ps + T8103_SEP_PS);
 	}
 	writel(t->spmi_vec, s->spmi + T8103_SPMI_VEC_ENABLE);
+	writel(t->spmi0_vec1, s->spmi + T8103_SPMI0_VEC1_ENABLE);
+	writel(T8103_SPMI0_VEC1_BAT, s->spmi + T8103_SPMI0_VEC1_ACK);
+	writel(t->spmi1_vec0, t->spmi1 + T8103_SPMI1_VEC0_ENABLE);
+	writel(T8103_SPMI1_VEC0_SIM, t->spmi1 + T8103_SPMI1_VEC0_ACK);
 
 	/* The clock-gated domains the commit lowered */
 	for (i = 0; i < ARRAY_SIZE(t8103_cg_commit_off); i++) {
