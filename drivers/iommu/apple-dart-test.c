@@ -2681,13 +2681,13 @@ static void apple_dart_test_fw_mirror_prot(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_WRITE);
 
 	/*
-	 * Once locked_phys and display_tcr_cached are populated, reconciliation
+	 * Once locked_phys and the display-dark TCR cache are populated, reconciliation
 	 * uses cached RAM state without touching MMIO even while suspended and gated.
 	 */
 	dart->regs = NULL;
 	dart->host_off = true;
 	dart->locked_phys[23][0] = virt_to_phys(root);
-	dart->display_tcr_cached = true;
+	dart->display_dark = true;
 	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
 	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_CACHE);
 
@@ -2771,7 +2771,6 @@ static void apple_dart_test_fw_resv_regions_pm_guard(struct kunit *test)
 	 * MMIO even when the DART is runtime-suspended and all gating flags are set.
 	 */
 	__set_bit(0, dart->display_tcr_four);
-	dart->display_tcr_cached = true;
 	dart->commands_gated = true;
 	dart->pmp_wake_gated = true;
 	dart->host_off = true;
@@ -2791,7 +2790,6 @@ static void apple_dart_test_fw_resv_regions_pm_guard(struct kunit *test)
 	dart->regs = (__force void __iomem *)regs;
 	writel(dart->hw->tcr_4level, dart->regs + DART_TCR(dart, 0));
 
-	dart->display_tcr_cached = false;
 	__clear_bit(0, dart->display_tcr_four);
 	dart->commands_gated = false;
 	dart->pmp_wake_gated = false;
