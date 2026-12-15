@@ -24,9 +24,9 @@ mutations={
  'producer-fence':('bcm4377_resume_recovery_stop','cancel_work_sync(&bcm4377->resume_work);','',21),
  'active-fence':('bcm4377_resume_recovery_stop','flush_work(&bcm4377->hdev->cmd_sync_work);','',40),
  'chip':('bcm4377_resume_recovery_supported','bcm4377->hw->recover_resume_timeout','true',15),
- 'rom-reset':('bcm4377_prepare_sleep_boot','ret = pci_reset_function_locked(pdev);','ret = 0;',47),
+ 'rom-reset':('bcm4377_prepare_sleep_boot','ret = pci_try_reset_function(pdev);','ret = 0;',47),
  'rom-recheck':('bcm4377_prepare_sleep_boot','if (!ret && !ready)\n\t\tret = -EIO;','',50),
- 'rom-rebind':('bcm4377_resume_power_lost','bcm4377_queue_rebind(bcm4377, "post-sleep boot ROM unavailable", true);','',48),
+ 'rom-rebind':('bcm4377_recover_power_lost','bcm4377_queue_rebind(bcm4377, "post-sleep boot ROM unavailable", true);','',48),
  'flush-frozen-firmware':('__bcm4377_suspend','if (cancel_work_sync(&bcm4377->power_lost_work)) {','flush_work(&bcm4377->power_lost_work);\n\tif (0) {',52),
  'fail-sleep-on-recovery-error':('__bcm4377_suspend','dev_warn(dev, "recovery from the last sleep failed: %d\\n", ret);','return ret;',53),
  'unlocked-recovery-reset':('bcm4377_recover_power_lost','bcm4377->reset_with_pci_lock = pci_locked;','bcm4377->reset_with_pci_lock = false;',52),
@@ -58,6 +58,8 @@ assert 'BAR2_CONTEXT_ADDR_HI' in hw_macros,hw_macros
 driver_macros=''.join(re.search(r'^#define '+name+r'\b.*$',s,re.M).group()+'\n' for name in ('BCM4377_BAR2_BOOTSTAGE','BCM4377_BAR2_RTI_STATUS','BCM4377_MAX_ACL_SIZE'))
 # bcm4377_suspend() undoes a failed wake arming through bcm4377_resume(), declared ahead of it.
 resume_decl=re.search(r'^static int bcm4377_resume\(struct device \*dev\);$',s,re.M).group()+'\n'
+m_prep=re.search(r'^static int bcm4377_prepare_sleep_boot\(struct bcm4377_data \*bcm4377, bool pci_locked\);$',s,re.M)
+if m_prep:resume_decl+=m_prep.group()+'\n'
 # Drivers that read MMIO liveness before bcm4377_mmio_ready()'s definition declare it ahead.
 m=re.search(r'^static bool bcm4377_mmio_ready\(struct pci_dev \*pdev\);$',s,re.M)
 mmio_decl=m.group()+'\n' if m else ''

@@ -3757,6 +3757,9 @@ static int apple_platform_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	/* Consumer of every DCP via device links; never blocks unrelated devices. */
+	device_enable_async_suspend(mdev);
+
 	/*
 	 * The display restores its own state across system sleep, so the PM
 	 * core need not switch to the text console first (which flashes the
@@ -4066,6 +4069,7 @@ static struct platform_driver apple_platform_driver = {
 	.driver	= {
 		.name = "apple-drm",
 		.of_match_table	= of_match,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 #ifdef CONFIG_PM_SLEEP
 		.pm = &apple_platform_pm_ops,
 #endif

@@ -5947,7 +5947,7 @@ void DCP_FW_NAME(iomfb_shutdown)(struct apple_dcp *dcp)
 	 * call, so asking it to stop scanout only waits out the timeout. Its
 	 * buffers stay retained, as after an unconfirmed stop.
 	 */
-	if (READ_ONCE(dcp->crashed)) {
+	if (READ_ONCE(dcp->crashed) || READ_ONCE(dcp->s2r_fw_down)) {
 		dev_info(dcp->dev, "shutdown scanout stop skipped: firmware is down\n");
 	} else {
 		cookie = kzalloc_obj(*cookie);
