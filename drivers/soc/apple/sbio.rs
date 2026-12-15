@@ -76,23 +76,36 @@ impl KeyboardCapture {
         }
     }
 
-    fn try_arm(&mut self, sep: &SepData) -> bool {
+    fn try_arm(&mut self, sep: &SepData, onboard: bool) -> bool {
         if self.attempted {
             return self.uid.is_some();
         }
         // Keep an absent keyboard off the onboard path. Drop this guard
         // before taking the transport mutex, then recheck in the same lock
-        // order as identify and session callbacks. Hold both through send.
+        // order as identify and session callbacks. With a local sensor,
+        // let the normal IRQ wakes retry a busy transport.
         if sep.stac_ready_uid.lock().is_none() {
             return false;
         }
-        let transport = crate::shim::TaBioLock::lock();
+        let transport = if onboard {
+            let Some(guard) = crate::shim::TaBioLock::try_lock() else {
+                return false;
+            };
+            guard
+        } else {
+            crate::shim::TaBioLock::lock()
+        };
         let ready = sep.stac_ready_uid.lock();
         let Some(uid) = *ready else {
             return false;
         };
         self.attempted = true;
-        if let Err(e) = transport.arm(self.mode) {
+        let result = if onboard {
+            transport.queue(self.mode)
+        } else {
+            transport.arm(self.mode)
+        };
+        if let Err(e) = result {
             dev_warn_ratelimited!(sep.dev, "capture: could not arm Magic Keyboard ({:?})\n", e);
             return false;
         }
@@ -3793,7 +3806,7 @@ impl SepData {
 
         let onboard_armed = onboard_online && sensor::start_capture().is_ok();
         let mut keyboard = KeyboardCapture::new(crate::shim::TA_BIO_CMD_MATCH);
-        if !onboard_armed && !keyboard.try_arm(self) {
+        if !onboard_armed && !keyboard.try_arm(self, false) {
             dev_err_ratelimited!(self.dev, "verify: no biometric sensor could be armed\n");
             return bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR);
         }
@@ -5216,7 +5229,7 @@ impl SepData {
     fn enrol_one_image(&self, counter: u32, onboard_online: bool) -> ImageOutcome {
         let onboard_armed = onboard_online && sensor::start_capture().is_ok();
         let mut keyboard = KeyboardCapture::new(crate::shim::TA_BIO_CMD_ENROL);
-        if !onboard_armed && !keyboard.try_arm(self) {
+        if !onboard_armed && !keyboard.try_arm(self, false) {
             dev_err_ratelimited!(self.dev, "enrol: no biometric sensor could be armed\n");
             return ImageOutcome::Failed(ENROL_STATUS_SENSOR);
         }
@@ -5479,9 +5492,11 @@ impl SepData {
                 return CaptureWait::Abandon;
             }
 
-            // Recheck on normal IRQ wakes. No extra timer or work item.
+            // Recheck on normal IRQ wakes if the transport was busy.
             if !ta_active {
-                ta_active = keyboard.as_deref_mut().is_some_and(|k| k.try_arm(self));
+                ta_active = keyboard
+                    .as_deref_mut()
+                    .is_some_and(|k| k.try_arm(self, onboard_active));
             }
             if ta_active {
                 if crate::shim::ta_bio_has_image() {

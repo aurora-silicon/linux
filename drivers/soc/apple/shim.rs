@@ -321,6 +321,8 @@ impl Drop for BioChardev {
 
 extern "C" {
     fn sep_stac_ta_is_detached() -> bool;
+    fn sep_ta_bio_trylock() -> bool;
+    fn sep_ta_bio_queue_locked(mode: u8) -> c_int;
     fn sep_ta_bio_lock();
     fn sep_ta_bio_unlock();
     fn sep_ta_bio_arm_locked(mode: u8) -> c_int;
@@ -356,6 +358,25 @@ impl TaBioLock {
         // SAFETY: The non-Send guard releases the mutex on the acquiring thread.
         unsafe { sep_ta_bio_lock() };
         Self(core::marker::PhantomData)
+    }
+
+    pub(crate) fn try_lock() -> Option<Self> {
+        // SAFETY: Only the acquiring thread constructs and drops this guard.
+        if unsafe { sep_ta_bio_trylock() } {
+            Some(Self(core::marker::PhantomData))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn queue(&self, mode: u8) -> Result<()> {
+        // SAFETY: The guard pins the transport while the shim queues the arm.
+        let rc = unsafe { sep_ta_bio_queue_locked(mode) };
+        if rc < 0 {
+            Err(Error::from_errno(rc))
+        } else {
+            Ok(())
+        }
     }
 
     pub(crate) fn arm(&self, mode: u8) -> Result<()> {

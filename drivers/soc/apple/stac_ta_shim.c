@@ -44,6 +44,7 @@ static struct {
 	sep_stac_ta_session_fn session;
 	sep_stac_ta_authorize_fn authorize;
 	struct work_struct identify_work;
+	struct work_struct bio_work;
 	struct delayed_work grace_work;
 	bool registered;
 } sep_ta = {
@@ -97,6 +98,9 @@ static enum ta_touch ta_touch_event(enum ta_touch state, u8 id, size_t len)
 static struct {
 	spinlock_t lock;
 	wait_queue_head_t wq;
+	/* A single capture owner queues at most one arm or idle command. */
+	u8 pending_cmd;
+	bool deferred;
 	bool armed;
 	bool img_ready;
 	enum ta_touch touch;
@@ -443,9 +447,75 @@ static void sep_ta_bio_clear_locked(void)
 	}
 }
 
+static void sep_ta_bio_send_pending_locked(void)
+{
+	u8 cmd[2] = {};
+	unsigned long flags;
+
+	lockdep_assert_held(&sep_ta.lock);
+	spin_lock_irqsave(&sep_ta_bio.lock, flags);
+	cmd[0] = sep_ta_bio.pending_cmd;
+	sep_ta_bio.pending_cmd = 0;
+	if (!cmd[0] || sep_ta_bio.detached || !sep_ta.ta ||
+	    !READ_ONCE(sep_ta.registered) || READ_ONCE(sep_ta_rx.detached) ||
+	    READ_ONCE(sep_ta_rx.sleeping)) {
+		spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
+		return;
+	}
+	sep_ta_bio.armed = cmd[0] != TA_BIO_CMD_IDLE;
+	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
+
+	if (apple_ta_send(sep_ta.ta, HID_FEATURE_REPORT, cmd, sizeof(cmd)) < 0 &&
+	    cmd[0] != TA_BIO_CMD_IDLE)
+		sep_ta_bio_notify_detach();
+}
+
+static void sep_ta_bio_work(struct work_struct *work)
+{
+	mutex_lock(&sep_ta.lock);
+	sep_ta_bio_send_pending_locked();
+	mutex_unlock(&sep_ta.lock);
+}
+
 void sep_ta_bio_lock(void)
 {
 	mutex_lock(&sep_ta.lock);
+	/* A keyboard-only capture must follow any preceding deferred idle. */
+	sep_ta_bio_send_pending_locked();
+}
+
+bool sep_ta_bio_trylock(void)
+{
+	unsigned long flags;
+	bool busy;
+
+	if (!mutex_trylock(&sep_ta.lock))
+		return false;
+	spin_lock_irqsave(&sep_ta_bio.lock, flags);
+	busy = sep_ta_bio.pending_cmd != 0;
+	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
+	if (busy)
+		mutex_unlock(&sep_ta.lock);
+	return !busy;
+}
+
+int sep_ta_bio_queue_locked(u8 mode)
+{
+	unsigned long flags;
+
+	lockdep_assert_held(&sep_ta.lock);
+	if (!READ_ONCE(sep_ta.registered) || !sep_ta.ta ||
+	    READ_ONCE(sep_ta_rx.detached) || READ_ONCE(sep_ta_rx.sleeping))
+		return -ENODEV;
+
+	spin_lock_irqsave(&sep_ta_bio.lock, flags);
+	sep_ta_bio_clear_locked();
+	sep_ta_bio.detached = false;
+	sep_ta_bio.deferred = true;
+	sep_ta_bio.pending_cmd = mode;
+	queue_work(system_freezable_wq, &sep_ta.bio_work);
+	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
+	return 0;
 }
 
 void sep_ta_bio_unlock(void)
@@ -466,6 +536,7 @@ int sep_ta_bio_arm_locked(u8 mode)
 	spin_lock_irqsave(&sep_ta_bio.lock, flags);
 	sep_ta_bio_clear_locked();
 	sep_ta_bio.detached = false;
+	sep_ta_bio.deferred = false;
 	sep_ta_bio.armed = true;
 	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
 
@@ -487,6 +558,18 @@ void sep_ta_bio_idle(void)
 
 	spin_lock_irqsave(&sep_ta_bio.lock, flags);
 	sep_ta_bio_clear_locked();
+	if (sep_ta_bio.deferred || sep_ta_bio.detached) {
+		/* Cancel an unsent arm. Otherwise idle after the in-flight send. */
+		if (sep_ta_bio.pending_cmd || sep_ta_bio.detached ||
+		    !READ_ONCE(sep_ta.registered)) {
+			sep_ta_bio.pending_cmd = 0;
+		} else {
+			sep_ta_bio.pending_cmd = TA_BIO_CMD_IDLE;
+			queue_work(system_freezable_wq, &sep_ta.bio_work);
+		}
+		spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
+		return;
+	}
 	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
 
 	mutex_lock(&sep_ta.lock);
@@ -501,6 +584,7 @@ void sep_ta_bio_notify_detach(void)
 
 	spin_lock_irqsave(&sep_ta_bio.lock, flags);
 	sep_ta_bio_clear_locked();
+	sep_ta_bio.pending_cmd = 0;
 	sep_ta_bio.detached = true;
 	wake_up_all(&sep_ta_bio.wq);
 	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
@@ -673,6 +757,7 @@ int sep_stac_ta_register(void *ctx, sep_stac_ta_event_fn attached,
 		return -EBUSY;
 	}
 
+	INIT_WORK(&sep_ta.bio_work, sep_ta_bio_work);
 	INIT_WORK(&sep_ta.identify_work, sep_ta_identify_work);
 	INIT_DELAYED_WORK(&sep_ta.grace_work, sep_ta_grace_work);
 	reinit_completion(&sep_ta_rx.done);
@@ -729,6 +814,7 @@ void sep_stac_ta_unregister(void)
 	spin_unlock_irqrestore(&sep_ta.state_lock, flags);
 
 	apple_ta_unregister_client(&sep_ta_ops);
+	cancel_work_sync(&sep_ta.bio_work);
 	cancel_work_sync(&sep_ta.identify_work);
 	cancel_delayed_work_sync(&sep_ta.grace_work);
 
@@ -751,6 +837,7 @@ void sep_stac_ta_unregister(void)
 	sep_ta_bio.img_len = 0;
 	sep_ta_bio.img_ready = false;
 	sep_ta_bio.armed = false;
+	sep_ta_bio.pending_cmd = 0;
 	sep_ta_bio.detached = true;
 	wake_up_all(&sep_ta_bio.wq);
 	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
@@ -837,6 +924,8 @@ void sep_stac_ta_identify(void) {}
 void sep_stac_ta_grace_start(unsigned int delay_ms) {}
 void sep_stac_ta_grace_cancel(void) {}
 bool sep_stac_ta_is_detached(void) { return true; }
+bool sep_ta_bio_trylock(void) { return false; }
+int sep_ta_bio_queue_locked(u8 mode) { return -ENODEV; }
 void sep_ta_bio_lock(void) {}
 void sep_ta_bio_unlock(void) {}
 int sep_ta_bio_arm_locked(u8 mode) { return -ENODEV; }
