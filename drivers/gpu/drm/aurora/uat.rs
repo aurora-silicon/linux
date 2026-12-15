@@ -66,14 +66,6 @@ pub(crate) const PTE_GPU_SHARED_RW: u64 = PTE_VALID
     | PTE_NG
     | PTE_UXN
     | PTE_GPU_ACCESS;
-pub(crate) const PTE_GPU_CACHED_RW: u64 = PTE_VALID
-    | PTE_PAGE
-    | PTE_AP_GPU
-    | PTE_ATTR_CACHED
-    | PTE_AF
-    | PTE_NG
-    | PTE_UXN
-    | PTE_GPU_ACCESS;
 pub(crate) const PTE_GPU_SHARED_RO: u64 =
     PTE_VALID | PTE_PAGE | PTE_AP_GPU | PTE_ATTR_UNCACHED | PTE_AF | PTE_NG | PTE_GPU_ACCESS;
 

@@ -7862,7 +7862,7 @@ mod tests {
             cl.segment_index => 4,
             cl.pb_pages => 0x3c,
             cl.m1 - cl.m4 => 0x1c00,
-            vm::CLASSIC_CT_PTE => uat::PTE_GPU_CACHED_RW
+            vm::CLASSIC_CT_PTE => uat::PTE_GPU_SHARED_RW
         );
         assert!(cl.ct_bytes <= vm::CLASSIC_CT_BYTES as u64);
         assert!(cl.meta_bytes <= cmd::CLASSIC_CT_META_2C_BYTES as u64);

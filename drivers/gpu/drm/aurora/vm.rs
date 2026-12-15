@@ -31,7 +31,7 @@ use crate::gem::{self, AuroraBo};
 use crate::shim::{self, PinnedPages};
 use crate::target::{target_arena_end, target_arena_start, VaArena};
 use crate::uat::{
-    encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO, PTE_GPU_CACHED_RW,
+    encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO,
     PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW, PTE_NG,
 };
 
@@ -73,7 +73,7 @@ const PB_HEAP_GVA: u64 = 0x70_c000_0000;
 /// (`0x70_8000_0000..0x70_8100_0000`, between SCS compute pools and SCS compute records).
 const CLASSIC_CT_GVA: u64 = 0x70_8000_0000;
 pub(crate) const CLASSIC_CT_BYTES: usize = 0x0100_0000;
-pub(crate) const CLASSIC_CT_PTE: u64 = PTE_GPU_CACHED_RW;
+pub(crate) const CLASSIC_CT_PTE: u64 = PTE_GPU_SHARED_RW;
 const CLASSIC_CT_RANGE: (u64, u64) = (CLASSIC_CT_GVA, CLASSIC_CT_BYTES as u64);
 const R_POOL_GVA: u64 = 0x70_1000_0000;
 const R_STATE_GVA: u64 = 0x70_1200_0000;
@@ -2339,7 +2339,7 @@ impl Vm {
         let page_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
         Self::seed_uma_pool(&freelist, &page_list, pool_gva, seeds)?;
         let aux_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, true)?;
-        let desc = fw.alloc_fw_obj_wb_fw_cached_nosync(PAGE_SIZE)?;
+        let desc = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
         let counter = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
         fw.sync_and_tlbi_fw();
         aux_fw.clean_all();
