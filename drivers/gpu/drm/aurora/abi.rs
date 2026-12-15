@@ -15,6 +15,8 @@ pub(crate) const ROOT_VER_CLASSIC_G15_27_2: u64 = 0x0c8a_836f_0394_04b8;
 pub(crate) const ROOT_VER_CLASSIC_G15C_27_2: u64 = 0x0c8a_836f_0496_04b8;
 pub(crate) const ROOT_VER_HAL200_26_6: u64 = 0x0c8a_a322_0396_04c0;
 pub(crate) const ROOT_VER_SKSM_26B123: u64 = 0x0c8b_6339_8398_04c0;
+pub(crate) const ROOT_VER_COMMON26_27_0: u64 = 0x0c8b_4339_83a0_04c0;
+pub(crate) const ROOT_VER_COMMON26_27_2: u64 = 0x0c8b_6339_83a0_04c0;
 pub(crate) const ROOT_VER_HAL300_27_0: u64 = 0x0c8e_0339_8728_04c0;
 pub(crate) const ROOT_VER_HAL300_27_2: u64 = 0x0c8e_4339_8728_04c0;
 
@@ -250,6 +252,10 @@ pub(crate) const fn root_version_word(spec: &ChipSpec, prof: &AbiProfile) -> u64
             ROOT_VER_SKSM_26B123
         }
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 => ROOT_VER_HAL200_26_6,
+        _ if spec.is_j813_forms() => match prof.abi_id {
+            FwAbiId::V27_0 => ROOT_VER_COMMON26_27_0,
+            _ => ROOT_VER_COMMON26_27_2,
+        },
         _ => match prof.abi_id {
             FwAbiId::V27_0 => ROOT_VER_HAL300_27_0,
             _ => ROOT_VER_HAL300_27_2,

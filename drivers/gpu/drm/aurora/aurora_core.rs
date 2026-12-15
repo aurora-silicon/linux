@@ -151,7 +151,7 @@ mod tests {
             num_clusters: 2, matrix_ops: false,
             resource_control: resources::DEFAULT_RESOURCE_CONTROL,
             resource_policy: resources::DEFAULT_RESOURCE_POLICY,
-            g17d: false, ray: rt::ComputeRay::default(),
+            g17d: false, j813: false, ray: rt::ComputeRay::default(),
         }
     }
 
@@ -176,7 +176,7 @@ mod tests {
             stamp_val: 0x100, sgx_2104: 0, sgx_210c: 0, num_clusters: 1,
             fragment_busy: false, fs_aux_control: 3, ta_notify: true, work_state_word: 0x40,
             ta_ids: 0x5_0000_0007, fs_ids: 0x5_0000_0006,
-            stages: resources::RENDER_DEFAULT_STAGES, g17d: false,
+            stages: resources::RENDER_DEFAULT_STAGES, g17d: false, j813: false,
             mesh_class: resources::MESH_CLASS_NONE, mesh_storage: 0,
             ray: [rt::StageRay::default(); 2],
         }
@@ -468,8 +468,8 @@ mod tests {
 
     #[test]
     fn test_chip_table_coverage() {
-        eqs!(chip::CHIPS.len() => 9, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
-        checks!([0x6030, 0x6031, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050].iter()
+        eqs!(chip::CHIPS.len() => 11, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
+        checks!([0x6030, 0x6031, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050, 0x8142].iter()
             .all(|&id| chip::lookup_by_id(id).is_some()), chip::lookup_by_id(0x8103).is_none());
         let compute = |s: &chip::ChipSpec| (s.compute_channels(), s.firmware_cross_waits(),
             s.compute_visible_completion(), s.firmware_render_cross_waits());
@@ -7335,7 +7335,7 @@ mod tests {
         for s in crate::chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
             assert_eq!(ring::rt_tier(s), rt::Tier::M5); checks!(!ring::render_ray(s)); m5 += 1;
         }
-        assert_eq!(m5, 3);
+        assert_eq!(m5, 5);
     }
 
     #[test]
@@ -9224,5 +9224,202 @@ mod tests {
             matches!(ts_barrier(true, &[None]), TsBarrier::Clear),
         );
         slot.abort_all(ECANCELED);
+    }
+
+    #[test]
+    fn test_t8142_g17g_j813_j704() {
+        let (j813, j704) = (chip::select_t8142(false), chip::select_t8142(true));
+        let by_id = ok!(chip::lookup_by_id(0x8142));
+        checks!(
+            core::ptr::eq(by_id, j813),
+            j813.is_m5_family(), j704.is_m5_family(),
+            j813.is_j813_forms(), j704.is_j813_forms(),
+            !j813.has_sksm_gtp_slices(), !j704.has_sksm_gtp_slices(),
+            !j813.firmware_cross_waits(), !j813.firmware_render_cross_waits(),
+            !ok!(chip::lookup_by_id(0x6050)).is_j813_forms(),
+            !ok!(chip::lookup_by_id(0x8140)).is_j813_forms(),
+            core::ptr::eq(ok!(j813.m5), &chip::M5_J813),
+            core::ptr::eq(ok!(j704.m5), &chip::M5_J704),
+        );
+        eqs!(
+            (j813.chip_id, j813.gpu_variant, j813.max_power_budget, j813.aon_ptd_records.len())
+                => (0x8142, 'G' as u32, 24_240, 1),
+            (j704.chip_id, j704.gpu_variant, j704.max_power_budget, j704.aon_ptd_records.len())
+                => (0x8142, 'G' as u32, 38_110, 4),
+            (j813.render_pairs(), j813.compute_channels()) => (1, 1),
+            chip::m5_operand(1) => chip::M5Operand { bank: 0xf000, tail: 0x1f000, size: 0x20000 },
+            abi::root_version_word(j813, &abi::PROFILE_HAL300_27_0) => abi::ROOT_VER_COMMON26_27_0,
+            abi::root_version_word(j704, &abi::PROFILE_HAL300_27_2) => abi::ROOT_VER_COMMON26_27_2,
+            abi::root_version_word(ok!(chip::lookup_by_id(0x6050)), &abi::PROFILE_HAL300_27_0)
+                => abi::ROOT_VER_HAL300_27_0,
+            abi::root_version_word(ok!(chip::lookup_by_id(0x8140)), &abi::PROFILE_HAL300_27_0)
+                => abi::ROOT_VER_HAL300_27_0,
+        );
+
+        /* Pool geometry (2 MiB blocks, 0x8_0000 dir entries, 0x40 freelist stride) & 1x10 policy. */
+        for b in [&chip::M5_J813, &chip::M5_J704] {
+            eqs!(b.block_bytes() => 0x20_0000, b.dir_entries() => 0x8_0000);
+            let geo = ok!(resources::PoolGeometry::g17s(b, 8));
+            let lay = queue::SksmPoolLayout::m5_with_blocks(b, false, 0x70_0410_0000, 8);
+            eqs!(lay.total => ok!(geo.backing_bytes()), lay.blocks => 8, lay.blk_bytes => 0x20_0000);
+            checks!(resources::M5Policy::new(b, &[0x3ff], 10).is_ok());
+        }
+        let mut fl = [0u8; 0x100];
+        cmd::encode_sksm_freelist_j813(
+            &mut fl, 1, 0x10_0200_0000, 0x10_0210_0000, 0x10_0220_0000, 8, 0x8_0000, 0x20_0000,
+            false,
+        );
+        check_words!(rd32, &fl; 0x00 => 1, 0x44 => 0x1000, 0x48 => 0x1000, 0x4c => 0x1000, 0x54 => 0);
+
+        /* Loader OPP validation: 13 rows on J813 (12 active), 14 rows on J704 (13 active). */
+        let hz13 = [0u64, 338_000_000, 474_000_000, 618_000_000, 744_000_000, 898_000_000,
+            1_000_000_000, 1_104_000_000, 1_236_000_000, 1_368_000_000, 1_470_000_000,
+            1_578_000_000, 1_620_000_000];
+        let mut uv13 = [[0u32; chip::M5_PERF_TABLES]; 13];
+        for (i, row) in uv13.iter_mut().enumerate().skip(1) { row[0] = 600_000 + (i as u32) * 30_000; }
+        let cells13 = [1u32; 13];
+        checks!(
+            m5_board_rows(&chip::M5_J813, 0, &hz13, &uv13, &uv13, &cells13, None).is_some(),
+            m5_board_rows(&chip::M5_J704, 0, &hz13, &uv13, &uv13, &cells13, None).is_none(),
+        );
+
+        /* Common26 initdata bundle (27.0 & 27.2) on both J813 and J704. */
+        let (bva, pva, ra_va, ks_va) = (
+            0xffff_fc20_0020_0000u64, 0xffff_fc20_0030_0000u64,
+            0xffff_fc20_0010_0000u64, 0xffff_fc20_0050_0000u64,
+        );
+        use core::ptr::null_mut as nul;
+        let opp = chip::OppTable::load(nul(), false, 720);
+        let mk = |v: &mut KVVec<u8>, gpu_va: u64| initdata::FwBuf {
+            cpu: v.as_mut_ptr(), pages_ptr: core::ptr::null(), nr_pages: 0, gpu_va, size: v.len(),
+        };
+        let empty = initdata::FwBuf::empty;
+        let va = |gpu_va| initdata::FwBuf { gpu_va, ..empty() };
+        let run_bundle = |spec: &'static chip::ChipSpec, prof: &'static abi::AbiProfile| {
+            let topo = chip::Topology::discover(spec, nul(), 0, false);
+            let (mut root, mut reg_a, mut bundle, mut priv_c, mut policy) = (
+                wire_buf(0xc000), wire_buf(0x4000), wire_buf(0x34000),
+                wire_buf(0x180000), wire_buf(0x4000),
+            );
+            let mut data = initdata::InitData {
+                profile: prof, root: mk(&mut root, 0xffff_fc20_0000_0000),
+                region_a: mk(&mut reg_a, ra_va), fwctl: va(0xffff_fc20_0011_8000),
+                log_buf: empty(), bundle: mk(&mut bundle, bva), priv_cluster: mk(&mut priv_c, pva),
+                hwdata_b: empty(), policy: mk(&mut policy, 0xffff_fc20_0012_0000),
+                qos: va(0xffff_fc20_0051_0000), zero_page: va(0xffff_fc20_0052_0000),
+                pb_desc: empty(), page_pool_desc: empty(), comp_ring0: va(0xffff_fc20_0060_0000),
+                comp_ring1: empty(), lower_uma: va(ks_va), lower_param: empty(),
+                pri_ctrl_state: nul(), sec_ctrl_state: nul(), pri_devctl_ring: nul(),
+                sec_devctl_ring: nul(), event_state: nul(), event_ring: nul(),
+                sec_event_state: nul(), sec_event_ring: nul(), work_states: [nul(); 12],
+                work_rings: [nul(); 12], ready_ctrl_word: nul(), pri_devctl_prod: 0,
+            };
+            initdata::populate_sksm_bundle(spec, &topo, None, &opp, &mut data);
+            (root, bundle, priv_c, reg_a)
+        };
+        let (r0, b0, p0, a0) = run_bundle(j813, &abi::PROFILE_HAL300_27_0);
+        check_words!(rd64, &r0;
+            0x00 => abi::ROOT_VER_COMMON26_27_0,
+            0x18 => bva + 0x16080, 0xa8 => pva + 0x00f180,
+            0x8018 => bva + 0x1a540, 0x80a8 => pva + 0x0c3440, 0x80c0 => pva + 0x177700,
+        );
+        check_words!(rd32, &b0;
+            0x2684 => 10, 0x26a8 => 0x18_0000, 0x2714 => 0x96, 0x2728 => 1, 0x2730 => 256,
+            0x5380 + 0x64e0 => j813.aon_ptd_records[0][0],
+        );
+        check_words!(rd64, &b0;
+            0x2734 => 0x72_0184_8000,
+            0x27d4 => ks_va,
+            0x5380 + 0x3d30 => pva + 0x1777c0,
+            0x5380 + 0x64d8 => ra_va + 0x2000,
+        );
+        check_words!(rd32, &p0; 0x00ea80 + 0x6c4 => 1);
+        check_words!(rd32, &a0; 0x2000 + 0x038 => 1, 0x2000 + 0x9b0 => 0x200, 0x2000 + 0xe0c => 250);
+
+        let (r2, b2, p2, a2) = run_bundle(j704, &abi::PROFILE_HAL300_27_2);
+        check_words!(rd64, &r2; 0x00 => abi::ROOT_VER_COMMON26_27_2);
+        check_words!(rd32, &b2;
+            0x5380 + 0x2f28 => 5000, 0x5380 + 0x2710 => 0x4545_0400,
+            0x5380 + 0x64f8 => j704.aon_ptd_records[0][0],
+        );
+        check_words!(rd64, &b2;
+            0x5380 + 0x3d30 => 0, 0x5380 + 0x3d48 => pva + 0x1777c0,
+            0x5380 + 0x64d8 => 0, 0x5380 + 0x64f0 => ra_va + 0x2000,
+        );
+        check_words!(rd32, &p2; 0x00ea80 + 0x5b8 => 5000, 0x00ea80 + 0x6cc => 1);
+        check_words!(rd32, &a2; 0x2000 + 0x9dc => 60, 0x2000 + 0x9e0 => 200);
+
+        /* J813 compute descriptor + kick entry. */
+        let mut cd = kbuf!(0x1000);
+        let cargs = cmd::SksmComputeArgs {
+            num_clusters: 1, kick_count: 3, j813: true,
+            resource_control: 0x0104_054b, ..compute_args()
+        };
+        cmd::encode_sksm_compute_m5(&mut cd, &cargs);
+        let reg_val = |d: &[u8], reg: u32| {
+            (0..rd32(d, 0x748) as usize).map(|i| 0x40 + i * 12)
+                .find(|&o| rd32(d, o) == reg).map(|o| rd64(d, o + 4))
+        };
+        let (pre, op) = (cargs.preempt_gva, cargs.operand_gva);
+        for (r, v) in [
+            (0x1a4d0, pre + 0x1480), (0x1a458, 0x14c0_8a60), (0x1a540, 0x0000_0001_0000_0001),
+            (0x0a5c9, op + 0xf000), (0x140a8, op + 0x1f000), (0x0d4a1, 0x0104_054b),
+        ] { eqs!(reg_val(&cd, r) => Some(v)); }
+        check_words!(rd64, &cd;
+            0x004 => 4, 0xfb2 => cargs.free_list_control_va,
+            0xfcb => cargs.usage_fw_va, 0xfd3 => 0x0400_0000_0000_0002,
+        );
+        check_words!(rd32, &cd; 0xf70 => 3, 0xf20 => 1);
+        eqs!(cd[0xfbd] => 0x55, cd[0xfbe] => 0x01, cd[0xfc5] => 0x85);
+        let mut ke = [0u8; 0x200];
+        cmd::encode_sksm_kick_entry_for(
+            &mut ke, 32, 2, 9, 8, true, &[], 0xffff_fc20_0010_0000, 0x70_0404_0000,
+            0xffff_fc20_0020_0000, 32, 6, true, false, true, false, false,
+        );
+        check_words!(rd64, &ke; 0x130 => 1u64 << 32, 0x180 => 1);
+
+        /* J813 render descriptor (TA 0x1748/0x1740, no GTP/0x160a8, common26 +6 tail) & template. */
+        let rpkt = uapi::drm_aurora_pkt_render {
+            width_px: 1280, height_px: 720, layers: 1, samples: 1,
+            utile_width_px: 32, utile_height_px: 32, sample_size_bytes: 16,
+            vdm_ctrl_stream_base: 0x10_1000_0000, isp_scissor_base: 0x10_1000_1000,
+            ..Default::default()
+        };
+        let (mut ta, mut fs) = (kbuf!(template::TA_BYTES), kbuf!(template::FRAGMENT_BYTES));
+        let rargs = cmd::SksmRenderArgs {
+            num_clusters: 1, j813: true, fs_aux_control: 3, ..render_args(&rpkt)
+        };
+        cmd::encode_sksm_render_m5(&mut ta, &mut fs, &rargs);
+        let ta_regs = descriptor_regs(&ta, 0x60, rd32(&ta, 0x768) as usize);
+        let fs_regs = descriptor_regs(&fs, 0xa0, rd32(&fs, 0x7a8) as usize);
+        checks!(
+            ta_regs.first() == Some(&(0x1748, 1)),
+            ta_regs.iter().any(|&(r, v)| r == 0x1740 && v == 1),
+            ta_regs.iter().all(|&(r, _)| r != 0x1c041 && r != 0x1c890),
+            fs_regs.iter().all(|&(r, _)| r != 0x160a8),
+            fs_regs.iter().all(|&(r, v)| r != 0x0a741 || v == 0),
+            ta[0x92e..0x934] == [0; 6],
+            fs[0x21c8..0x21ce] == [0; 6],
+        );
+        check_words!(rd64, &ta; 0x934 => rargs.fl_ctrl_va, 0x945 => rargs.ta_usage_fw_va);
+        check_words!(rd64, &fs; 0x21ce => rargs.fl_ctrl_va, 0x21df => rargs.fs_usage_fw_va);
+        let mut tpl = ok!(template::TemplateSlot::new());
+        let (mut ta_t, mut fs_t) = (kbuf!(template::TA_BYTES), kbuf!(template::FRAGMENT_BYTES));
+        let _ = template::encode(
+            ok!(ta_t.as_mut_slice().try_into()), ok!(fs_t.as_mut_slice().try_into()), 0, &rargs,
+            &mut tpl,
+        );
+        let rargs2 = cmd::SksmRenderArgs {
+            ordinal: 1, ta_kick_ts: 0x101, fs_kick_ts: 0x101, stamp_val: 0x101, ..rargs
+        };
+        let (mut ta_f2, mut fs_f2) = (kbuf!(template::TA_BYTES), kbuf!(template::FRAGMENT_BYTES));
+        cmd::encode_sksm_render_m5(&mut ta_f2, &mut fs_f2, &rargs2);
+        let (mut ta_t2, mut fs_t2) = (kbuf!(template::TA_BYTES), kbuf!(template::FRAGMENT_BYTES));
+        let (_, path) = template::encode(
+            ok!(ta_t2.as_mut_slice().try_into()), ok!(fs_t2.as_mut_slice().try_into()), 1, &rargs2,
+            &mut tpl,
+        );
+        eqs!(path => template::Path::Verified);
+        checks!(ta_t2[..] == ta_f2[..], fs_t2[..] == fs_f2[..]);
     }
 }

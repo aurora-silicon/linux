@@ -48,6 +48,7 @@ struct Key {
     num_clusters: u32,
     stages: [crate::resources::StagePlan; 2],
     g17d: bool,
+    j813: bool,
     mesh_class: u8,
     mesh_storage: u64,
     ray: [crate::rt::StageRay; 2],
@@ -71,7 +72,7 @@ impl Key {
             ta_stamp_va, ta_aux_stamp_va, fs_stamp_va, fs_aux_stamp_va, ordinal: _,
             ta_kick_ts: _, fs_kick_ts: _, pass_seq: _, stamp_val: _, sgx_2104, sgx_210c,
             num_clusters, fragment_busy: _, fs_aux_control: _, ta_notify: _, work_state_word: _,
-            ta_ids: _, fs_ids: _, stages, g17d, mesh_class, mesh_storage, ray,
+            ta_ids: _, fs_ids: _, stages, g17d, j813, mesh_class, mesh_storage, ray,
         } = *a;
         let uapi::drm_aurora_pkt_render {
             ta_prior_render: _, ta_prior_compute: _, frag_prior_render: _, frag_prior_compute: _,
@@ -88,7 +89,8 @@ impl Key {
             usc_exec_base, context_id, context_generation, pb_slot, cluster_affinity, fl_slot,
             fl_ctrl_va, pb_va, scene_end_va, tpc_va, tpc_size, gtp_va, ta_qid, render_channel,
             fs_qid, stamps: [ta_stamp_va, ta_aux_stamp_va, fs_stamp_va, fs_aux_stamp_va],
-            sgx: [sgx_2104, sgx_210c], num_clusters, stages, g17d, mesh_class, mesh_storage, ray,
+            sgx: [sgx_2104, sgx_210c], num_clusters, stages, g17d, j813, mesh_class, mesh_storage,
+            ray,
             surfaces: [depth_base, depth_comp_base, stencil_base, stencil_comp_base],
             controls: [zls_ctrl, ppp_ctrl, ppp_multisamplectl],
             rsrc_specs: [bg.rsrc_spec, eot.rsrc_spec, partial_bg.rsrc_spec, partial_eot.rsrc_spec],
@@ -339,10 +341,11 @@ fn patch_pair(
         put32(ta, 0x8d6, a.ordinal as u32);
     }
     put64(ta, 0x8fe, a.timestamp_va);
+    let tail_shift = if a.j813 { 6 } else { 0 };
     if is_m5 {
         put64(ta, 0x906, a.timestamp_va + 8);
-        put64(ta, 0x937, v.tail_descriptor);
-        put64(ta, 0x93f, a.ta_usage_fw_va);
+        put64(ta, 0x937 + tail_shift, v.tail_descriptor);
+        put64(ta, 0x93f + tail_shift, a.ta_usage_fw_va);
     } else {
         let (b0, b1) = if a.ordinal == 0 { (0xd0, 0x91) } else { (0, 0) };
         ta[0x93e] = b0;
@@ -377,7 +380,7 @@ fn patch_pair(
     put64_all(fs, &fs_off.ids, a.fs_ids);
     put64(fs, at(fs_off.pm_scratch), a.pm_scratch);
     if is_m5 {
-        put64(fs, at(fs_off.aux_control), a.fs_aux_control);
+        put64(fs, at(fs_off.aux_control), if a.j813 { 0 } else { a.fs_aux_control });
     }
     put64_all(fs, &fs_off.key, v.key);
     put64(fs, at(fs_off.frag_status), a.fs_status_va | 1);
@@ -416,7 +419,7 @@ fn patch_pair(
     if is_m5 {
         put64(fs, 0x2198, a.timestamp_va + 16);
         put64(fs, 0x21a0, a.timestamp_va + 24);
-        put64(fs, 0x21d9, a.fs_usage_fw_va);
+        put64(fs, 0x21d9 + tail_shift, a.fs_usage_fw_va);
     } else {
         put32(fs, 0x2170, a.ordinal as u32);
         put64(fs, 0x2198, a.timestamp_va);
