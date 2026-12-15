@@ -40,7 +40,12 @@ void aurora_shim_stage_a_sysfs_unregister(struct device *dev);
 int aurora_shim_g17_pmp_restore(struct device *dev);
 void *aurora_shim_sleep_commit_prepare(struct device *dev, const struct aurora_sleep_peer *peers,
 				       void __iomem *bridge, void __iomem *gating);
+void *aurora_shim_sleep_stop_now(struct device *dev, const struct aurora_sleep_peer *peers);
 bool aurora_shim_sleep_commit_finish(void *ptr, u32 *saved, bool *ok_out);
+int aurora_shim_rtkit_prepare_restart(struct apple_rtkit *rtk, void __iomem *cpu);
+int aurora_shim_sleep_pmp_restore_opt(struct device *dev);
+u64 aurora_shim_readq(const void __iomem *ptr);
+void aurora_shim_writeq(u64 val, void __iomem *ptr);
 int aurora_shim_stage_a_sysfs_register(struct device *dev, void *ctx,
 				       aurora_stage_a_show_fn show,
 				       aurora_stage_a_store_fn store);

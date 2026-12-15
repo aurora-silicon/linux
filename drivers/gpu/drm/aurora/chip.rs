@@ -130,6 +130,39 @@ pub(crate) enum ClassicWireAbi {
     G16,
 }
 
+/// SGX SRAM slice saved before stopping firmware and partially restored on wake.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SleepSram {
+    pub(crate) offset: usize,
+    pub(crate) save_len: usize,
+    pub(crate) restore_len: usize,
+}
+
+impl SleepSram {
+    /// True when the offset and lengths are 8-byte aligned and fit inside `sgx_size`.
+    pub(crate) const fn is_valid(&self, sgx_size: u64) -> bool {
+        if self.save_len == 0 || self.restore_len == 0 || self.restore_len > self.save_len {
+            return false;
+        }
+        if ((self.offset | self.save_len | self.restore_len) & 7) != 0 {
+            return false;
+        }
+        match (self.offset as u64).checked_add(self.save_len as u64) {
+            Some(end) => end <= sgx_size,
+            None => false,
+        }
+    }
+}
+
+/// Phase in which deep-sleep firmware stop runs.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SleepStop {
+    /// Stop firmware atomically at sleep commit (G16G / G17P).
+    Commit,
+    /// Stop firmware during `.prepare()` before display sleep (G15S / T6030).
+    Prepare,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HostBlockMode {
     None,
@@ -194,6 +227,8 @@ pub(crate) struct ChipSpec {
     pub(crate) rt_tier: crate::rt::Tier,
     pub(crate) classic_abi: ClassicWireAbi,
     pub(crate) host_block: HostBlockMode,
+    pub(crate) sleep_stop: SleepStop,
+    pub(crate) sleep_sram: Option<SleepSram>,
     pub(crate) flags: u32,
     /// CPU cluster `FREQ_QOS_MIN` floor percent during refill-bound streams (100 on Classic,
     /// T6040 and M5; 50 on G17P).
@@ -799,6 +834,12 @@ pub(crate) fn select_m5_board(spec: &ChipSpec) {
 }
 
 impl ChipSpec {
+    pub(crate) const fn with_sleep_prepare(mut self, sram: SleepSram) -> Self {
+        self.sleep_stop = SleepStop::Prepare;
+        self.sleep_sram = Some(sram);
+        self
+    }
+
     /// Number of ASIDs (one per VM) available to clients.
     #[inline]
     pub(crate) const fn user_asid_count(&self) -> usize {
@@ -1266,6 +1307,8 @@ const fn classic_42(
         rt_tier: crate::rt::Tier::Classic,
         classic_abi,
         host_block,
+        sleep_stop: SleepStop::Commit,
+        sleep_sram: None,
         flags: CHIP_F_RAY_TRAVERSAL
             | CHIP_F_CLEAN_TABLES
             | CHIP_F_TA_TICKS
@@ -1339,6 +1382,8 @@ const fn sksm_spec(
         rt_tier,
         classic_abi: ClassicWireAbi::None,
         host_block: HostBlockMode::None,
+        sleep_stop: SleepStop::Commit,
+        sleep_sram: None,
         flags: CHIP_F_PPL_MAGIC_V3 | CHIP_F_SOFT_FAULTS_DEFAULT | flags,
         feed_floor_pct,
         gpu_bound_rx_util_min,
@@ -1395,7 +1440,12 @@ pub(crate) static CHIPS: [ChipSpec; 8] = [
         1,
         0x02_9000_0000,
         &MMIO_PROFILE_G15X,
-    ),
+    )
+    .with_sleep_prepare(SleepSram {
+        offset: 0xd6_0000,
+        save_len: 0x2_0000,
+        restore_len: 0x1_4000,
+    }),
     classic_42(
         "Apple G16G (M4)",
         0x8132,

@@ -8068,8 +8068,11 @@ mod tests {
         let mut classic = *ok!(chip::lookup_by_id(0x8132));
         let mut dual = *ok!(chip::lookup_by_id(0x8140));
         classic.chip_id = 0; dual.chip_id = 0;
-        checks!(sleep::supported(&classic), sleep::supported(&dual),
-                !sleep::supported(ok!(chip::lookup_by_id(0x6030))));
+        let t6030 = ok!(chip::lookup_by_id(0x6030));
+        checks!(sleep::supported(&classic), sleep::supported(&dual), sleep::supported(t6030));
+        let mut t6030_no_sram = *t6030;
+        t6030_no_sram.sleep_sram = None;
+        checks!(!sleep::supported(&t6030_no_sram));
         classic.flags |= CHIP_F_DUAL_ASC; checks!(!sleep::supported(&classic));
         classic.flags &= !(CHIP_F_DUAL_ASC | CHIP_F_AXI2AF); checks!(!sleep::supported(&classic));
         for flag in [CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE] {
@@ -8301,9 +8304,29 @@ mod tests {
     fn test_stage_c_classic_live_client_s2r() {
         use sleep::{CompleteAction as CA, PrepareAction as PA, StageAController as Ctl};
         use sleep::{StageAQuiescence as Q, StageAState as St};
+        let t6030 = ok!(chip::lookup_by_id(0x6030));
         checks!(sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8132))),
                 sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8140))),
-                !sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6030))));
+                sleep::live_clients_supported(t6030),
+                sleep::mmio_supported(t6030, (regs::ASC_CPU_STATUS + 4) as u64, 0x100_0000),
+                !sleep::mmio_supported(t6030, (regs::ASC_CPU_STATUS + 4) as u64, 0xd7_fff8));
+        /* Prepare-stop S2R: SRAM save/partial-restore, genpd not held, abort triggers restart. */
+        let sram = ok!(t6030.sleep_sram);
+        let mut mem = [0u64; 4];
+        let small = chip::SleepSram { offset: 0x10, save_len: 32, restore_len: 16 };
+        let snap = ok!(sleep::SramSnapshot::save(0x40, small, |off| (off as u64) + 1));
+        ok!(snap.restore(0x40, small, |off, val| mem[(off - 0x10) / 8] = val));
+        eqs!(mem => [0x11, 0x19, 0, 0]);
+        checks!(sram.is_valid(0x100_0000), !sram.is_valid(0xd7_fff8));
+        let mut pctl = Ctl::new();
+        let live_q = Q { open_files: 2, live_vms: 1, healthy: true, ..Default::default() };
+        eqs!(pctl.begin_prepare_live(true, live_q, 9, true)
+                 => Ok(PA::ArmCommitStop { generation: 1 }));
+        checks!(!pctl.holds_genpd_noirq_for(true, true), pctl.holds_genpd_noirq_for(false, true));
+        assert_eq!(pctl.on_complete_for(true, true, false, 9, false, true),
+                   CA::WarmRestart { generation: 1 });
+        pctl.finish_restart(true);
+        eqs!(pctl.state() => St::Running, pctl.restart_count() => 1);
         for s in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
             checks!(!sleep::live_clients_supported(s));
         }
