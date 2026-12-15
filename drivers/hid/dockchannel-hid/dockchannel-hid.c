@@ -2662,6 +2662,7 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 
 	dev_dbg(dchid->dev, "Initialized, awaiting packets\n");
 	platform_set_drvdata(pdev, dchid);
+	device_enable_async_suspend(dev);
 	dockchannel_await(dchid->dc, dchid_handle_packet, dchid, sizeof(struct dchid_hdr));
 
 	return 0;
