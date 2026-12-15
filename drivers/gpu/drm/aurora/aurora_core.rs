@@ -9364,6 +9364,34 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_tracking_pair_reap_semantics() {
+        let mut trk = [0u8; 0x100];
+        let mut cur = [0u8; 0x10];
+        /* seq == 0 must not be treated as acknowledged even when +0x94 is 0. */
+        assert!(!v27_2_rt::Tier3Runtime::try_reap_tracking_pair(
+            trk.as_mut_ptr(),
+            cur.as_mut_ptr(),
+        ));
+        eqs!(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) => 0);
+
+        /* Once firmware writes +0x0c != 0, cursor advances even while +0x94 stays linked. */
+        trk[0x0c..0x10].copy_from_slice(&3u32.to_le_bytes());
+        trk[0x94..0x98].copy_from_slice(&1u32.to_le_bytes());
+        assert!(v27_2_rt::Tier3Runtime::try_reap_tracking_pair(
+            trk.as_mut_ptr(),
+            cur.as_mut_ptr(),
+        ));
+        eqs!(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) => 3);
+
+        /* Re-running once cursor == seq stays acknowledged without altering cursor. */
+        assert!(v27_2_rt::Tier3Runtime::try_reap_tracking_pair(
+            trk.as_mut_ptr(),
+            cur.as_mut_ptr(),
+        ));
+        eqs!(u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) => 3);
+    }
+
+    #[test]
     fn test_t6041_m4max_v26b123_and_4cluster_features() {
         let spec = ok!(chip::lookup_by_id(0x6041));
         eqs!(

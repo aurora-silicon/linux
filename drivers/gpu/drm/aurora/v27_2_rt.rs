@@ -880,21 +880,25 @@ impl Tier3Runtime {
         any
     }
 
-    /// Re-checks a retired `(tracking, cursor)` pair, advancing the cursor if firmware wrote
-    /// a newer record count at `+0x0c`, and returns true once firmware has unlinked it (`+0x94 == 0`).
-    fn try_reap_tracking_pair(tracking_cpu: *mut u8, cursor_cpu: *mut u8) -> bool {
+    /// Advances a retired `(tracking, cursor)` pair once firmware records `+0x0c != 0`.
+    ///
+    /// Never treats `seq == 0` as acknowledged: firmware writes `+0x0c` in post-processing after
+    /// advancing the stamp, so returning true while `+0x0c == 0` would leave the cursor behind
+    /// and keep the slot linked in firmware's tracking list. Firmware clears `tracking[0x94]`
+    /// asynchronously on a subsequent pass once `cursor == seq`, so callers check `+0x94 == 0`
+    /// on the spare buffer before zeroing and reusing it.
+    pub(crate) fn try_reap_tracking_pair(tracking_cpu: *mut u8, cursor_cpu: *mut u8) -> bool {
         shim::dsb_ld();
         let seq = rd32_vol(tracking_cpu, 0x0c);
+        if seq == 0 {
+            return false;
+        }
         let cur = rd32_vol(cursor_cpu, 0x00);
-        if seq != 0 && cur != seq {
+        if cur != seq {
             wr32_vol(cursor_cpu, 0x00, seq);
             shim::dsb_sy();
-            shim::dsb_ld();
         }
-        let reg = rd32_vol(tracking_cpu, 0x94);
-        let seq2 = rd32_vol(tracking_cpu, 0x0c);
-        let cur2 = rd32_vol(cursor_cpu, 0x00);
-        reg == 0 && (seq2 == 0 || cur2 == seq2)
+        true
     }
 
     /// Reaps every retired compute/render flight whose stamp has been retired by `StampSlot`
@@ -965,13 +969,15 @@ impl Tier3Runtime {
                     }
                 }
             }
-            let acked = Self::try_reap_tracking_pair(
+            let ta_acked = Self::try_reap_tracking_pair(
                 s.render.ta[bidx].tracking.cpu,
                 s.render.ta[bidx].cursor.cpu,
-            ) && Self::try_reap_tracking_pair(
+            );
+            let fs_acked = Self::try_reap_tracking_pair(
                 s.render.fs[bidx].tracking.cpu,
                 s.render.fs[bidx].cursor.cpu,
             );
+            let acked = ta_acked && fs_acked;
             s.render.slot_state[bidx] = if acked {
                 RenderSlotState::Free
             } else {
@@ -1701,14 +1707,29 @@ impl Tier3Runtime {
             }
             s.mapped_comp_vms.push(vm_uid, GFP_KERNEL)?;
         }
-        let Some(off) = s.comp_pool.state.allocate() else {
-            if let Some(f) = self.comp_slot.oldest_pending() {
-                return Ok(Tier3Submit::Wait(f));
+        let off = loop {
+            let Some(cand) = s.comp_pool.state.allocate() else {
+                if let Some(f) = self.comp_slot.oldest_pending() {
+                    return Ok(Tier3Submit::Wait(f));
+                }
+                if s.compute_queue.announced {
+                    let _ = self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2);
+                }
+                return Ok(Tier3Submit::Retry);
+            };
+            if let Some(pub_off) = s.comp_pool.state.published_offsets(cand.slot) {
+                // SAFETY: `pub_off.tracking` and `pub_off.cursor` lie within pool allocations.
+                let trk_cpu = unsafe { s.comp_pool.tracking.cpu.add(pub_off.tracking) };
+                // SAFETY: as above.
+                let cur_cpu = unsafe { s.comp_pool.cursors.cpu.add(pub_off.cursor) };
+                shim::dsb_ld();
+                if rd32_vol(trk_cpu, 0x94) != 0 {
+                    let _ = Self::try_reap_tracking_pair(trk_cpu, cur_cpu);
+                    s.comp_pool.state.retire(cand.slot, true);
+                    continue;
+                }
             }
-            if s.compute_queue.announced {
-                let _ = self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2);
-            }
-            return Ok(Tier3Submit::Retry);
+            break cand;
         };
         if s.last_comp_vm_uid != vm_uid {
             if s.last_comp_vm_uid != 0 {
