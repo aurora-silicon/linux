@@ -254,7 +254,7 @@ struct Active {
     /// stay held until stamps cover the group. Also set for a group that retired behind
     /// such groups so it leaves the pair after them.
     stamps_owed: bool,
-    stamps_owed_work: Option<Arc<crate::g17::context::WorkStateLease>>,
+    stamps_owed_work: Option<crate::g17::fence::WorkStateRef>,
     /// Whether `Context::note_render_kick()` recorded this active publication in the
     /// per-context single-pair render frontier cache.
     render_cache_recorded: bool,
