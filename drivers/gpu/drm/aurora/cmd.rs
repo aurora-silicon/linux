@@ -1147,6 +1147,13 @@ pub(crate) struct ClassicGeometry {
     pub(crate) tpc_bytes: u64,
     pub(crate) layer_metadata: u64,
     pub(crate) native_tiles: u64,
+    pub(crate) tx: u32,
+    pub(crate) ty: u32,
+    pub(crate) bx: u32,
+    pub(crate) by: u32,
+    pub(crate) sx: u32,
+    pub(crate) sy: u32,
+    pub(crate) e: u64,
 }
 
 #[inline]
@@ -1226,8 +1233,139 @@ impl ClassicGeometry {
             tpc_bytes,
             layer_metadata,
             native_tiles,
+            tx,
+            ty,
+            bx,
+            by,
+            sx,
+            sy,
+            e,
         }
     }
+}
+
+pub(crate) const CLASSIC_CT_META_2C_BYTES: usize = 0x4000;
+pub(crate) const CLASSIC_CT_META_4C_BYTES: usize = 0x10000;
+
+/// Per-pass clustered tiling metadata capacity for a multi-cluster Classic G15 GPU, or 0 if
+/// single-cluster/unsupported.
+#[inline]
+pub(crate) const fn classic_cluster_meta_capacity(num_clusters: u32) -> usize {
+    match num_clusters {
+        2 => CLASSIC_CT_META_2C_BYTES,
+        4 | 8 => CLASSIC_CT_META_4C_BYTES,
+        _ => 0,
+    }
+}
+
+/// Clustered TA tilemap and per-pass metadata layout for multi-cluster Classic G15 GPUs
+/// (`G15S` 2C / `G15C` 4C), matching the hardware-verified register layout in `g16`.
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub(crate) struct ClassicClusterLayout {
+    pub(crate) ct: u64,
+    pub(crate) m1: u64,
+    pub(crate) m2: u64,
+    pub(crate) m3: u64,
+    pub(crate) m4: u64,
+    pub(crate) ct_bytes: u64,
+    pub(crate) meta_bytes: u64,
+    pub(crate) segment_control: u64,
+    pub(crate) segment_index: u64,
+    pub(crate) pb_pages: u64,
+}
+
+impl ClassicClusterLayout {
+    pub(crate) const fn cluster_control(num_clusters: u32) -> Option<(u64, u64, u64)> {
+        let difference = match num_clusters {
+            2 => 4u64,
+            4 => 5u64,
+            8 => 6u64,
+            _ => return None,
+        };
+        Some((
+            0x40 | (difference << 8) | (difference << 19),
+            4,
+            // Free parameter-buffer pages (0x1c9a8): 28 + 16 * clusters (0x3c on 2C, 0x5c on 4C).
+            0x1c + 0x10 * num_clusters as u64,
+        ))
+    }
+
+    pub(crate) fn new_for(
+        geo: &ClassicGeometry,
+        ct_base: u64,
+        meta_base: u64,
+        num_clusters: u32,
+        pb_heap_bytes: u64,
+    ) -> Option<Self> {
+        const CLUSTER_M4_MIN: u64 = 0x8 * 128;
+        const CLUSTER_4C_M2_SIZE: u64 = 0x1180;
+        const CLUSTER_4C_M3_SIZE: u64 = 0x2800;
+        const CLUSTER_4C_M4_MIN: u64 = 0x10 * 128;
+        const CLUSTER_4C_M1_MIN: u64 = 0x4000;
+        const CLUSTER_4C_M1_BLOCK: u64 = 0x44;
+
+        let (segment_control, segment_index, pb_pages) = Self::cluster_control(num_clusters)?;
+        let ct_raw = geo.e.checked_mul(64 * 5)?;
+        let ct_bytes = ct_raw.checked_add(31)? & !31;
+        let q = pb_heap_bytes.div_ceil(0x8000).div_ceil(0x1800);
+        let m4_derived = (q + 1) * 8 * 64;
+        let (m2_size, m3_size, m4_size, m1_size) = if num_clusters > 2 {
+            let utiles_x = u64::from(geo.sx / geo.bx.max(1)).max(1);
+            let utiles_y = u64::from(geo.sy / geo.by.max(1)).max(1);
+            let utiles = utiles_x.checked_mul(utiles_y)?;
+            let meta1_blocks = align_up(u64::from(geo.tx), 2)
+                .checked_mul(align_up(u64::from(geo.ty), 4))?
+                .checked_mul(utiles)?
+                .div_ceil(0x1980);
+            let m1_raw = meta1_blocks.checked_mul(CLUSTER_4C_M1_BLOCK)?;
+            let m1_aligned = (m1_raw.checked_add(127)? & !127).max(CLUSTER_4C_M1_MIN);
+            (
+                CLUSTER_4C_M2_SIZE,
+                CLUSTER_4C_M3_SIZE,
+                m4_derived.max(CLUSTER_M4_MIN).max(CLUSTER_4C_M4_MIN),
+                m1_aligned,
+            )
+        } else {
+            (0xc00, 0xa00, m4_derived.max(CLUSTER_M4_MIN), 0x80)
+        };
+        let m2_off = 0u64;
+        let m3_off = align_up(m2_off.checked_add(m2_size)?, 32);
+        let m4_off = align_up(m3_off.checked_add(m3_size)?, 128);
+        let m1_off = align_up(m4_off.checked_add(m4_size)?, 128);
+        let meta_bytes = m1_off.checked_add(m1_size)?;
+        Some(Self {
+            ct: ct_base,
+            m2: meta_base.checked_add(m2_off)?,
+            m3: meta_base.checked_add(m3_off)?,
+            m4: meta_base.checked_add(m4_off)?,
+            m1: meta_base.checked_add(m1_off)?,
+            ct_bytes,
+            meta_bytes,
+            segment_control,
+            segment_index,
+            pb_pages,
+        })
+    }
+}
+
+/// Clustered TA eligibility for multi-cluster Classic G15 GPUs: 1 layer, 1 sample, 32x32 utiles
+/// (`utile_config == 0xa000`), excluding `NO_VERTEX_CLUSTERING` and `FEW_PRIMITIVES` (which sets
+/// `ISP_CONTROL` bit 0 and is hardware-incompatible with clustered tilemaps).
+#[inline]
+pub(crate) fn classic_cluster_eligible(
+    pkt: &uapi::drm_aurora_pkt_render,
+    geo: &ClassicGeometry,
+    is_g15s: bool,
+    num_clusters: u32,
+) -> bool {
+    const EXCLUDE_FLAGS: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING
+        | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES;
+    is_g15s
+        && num_clusters > 1
+        && ClassicClusterLayout::cluster_control(num_clusters).is_some()
+        && pkt.layers == 1
+        && geo.utile_config == 0xa000
+        && (pkt.render_flags & EXCLUDE_FLAGS) == 0
 }
 
 pub(crate) fn encode_classic_scene(
@@ -1394,11 +1532,24 @@ fn classic_stage_regs(
     n as u16
 }
 
+const _: () = {
+    assert!(CLASSIC_TA_SEL_G15S[3] == 0x1c041);
+    assert!(CLASSIC_TA_SEL_G15S[4] == 0x1c9d0);
+    assert!(CLASSIC_TA_SEL_G15S[21] == 0x1c948);
+    assert!(CLASSIC_TA_SEL_G15S[22] == 0x1c888);
+    assert!(CLASSIC_TA_SEL_G15S[23] == 0x1c890);
+    assert!(CLASSIC_TA_SEL_G15S[24] == 0x1c918);
+    assert!(CLASSIC_TA_SEL_G15S[29] == 0x16c41);
+    assert!(CLASSIC_TA_SEL_G15S[30] == 0x1ca40);
+    assert!(CLASSIC_TA_SEL_G15S[31] == 0x1c9a8);
+    assert!(CLASSIC_TA_SEL_G15S[32] == 0x1c920);
+};
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_classic_ta_v26(
     w: &mut [u8], q: &mut [u8], is_g15s: bool, r: &ClassicRenderRefs, p: &ClassicPassRefs,
-    pkt: &uapi::drm_aurora_pkt_render, geo: &ClassicGeometry, ctx: u32, target: u32,
-    rt: &crate::rt::StageRay,
+    pkt: &uapi::drm_aurora_pkt_render, geo: &ClassicGeometry, cl: Option<&ClassicClusterLayout>,
+    ctx: u32, target: u32, rt: &crate::rt::StageRay,
 ) {
     const TA_TILER_CFG: u64 = 0x0003 | (0x006b << 16) | (0x0012 << 32) | (0x003a << 48);
     const G16G_PTC: u64 = 0x20 | (0x40 << 16) | (0x60 << 32);
@@ -1454,6 +1605,18 @@ pub(crate) fn encode_classic_ta_v26(
             u64::from(r.parameter_id), compact_va(p.scene_list_gva), compact_va(p.scene_list_gva),
             scratch_word,
         ];
+        if let Some(cl) = cl {
+            val[3] = compact_va(cl.ct);
+            val[4] = compact_va(cl.ct);
+            val[21] = compact_va(cl.m2);
+            val[22] = compact_va(cl.m3);
+            val[23] = cl.segment_control;
+            val[24] = cl.segment_index;
+            val[29] = compact_va(cl.m4);
+            val[30] = compact_va(cl.m4);
+            val[31] = cl.pb_pages;
+            val[32] = compact_va(cl.m1);
+        }
         classic_stage_rt(&CLASSIC_TA_SEL_G15S, &mut val, &CLASSIC_TA_RT_REGS, rt, 0);
         classic_stage_regs(w, 0x40, &CLASSIC_TA_SEL_G15S, &val, scs, 0)
     };

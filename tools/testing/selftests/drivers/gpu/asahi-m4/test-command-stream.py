@@ -139,7 +139,7 @@ pub mod bindings { pub const EOPNOTSUPP:i32=95; }
 pub mod prelude { pub type Result<T=()> = core::result::Result<T,i32>; pub const EINVAL:i32=-22; pub const E2BIG:i32=-7; pub const EOVERFLOW:i32=-75; }
 pub(crate) mod timestamp {
     pub(crate) struct Destinations;
-    impl Destinations { pub(crate) const fn empty() -> Self { Self } }
+    impl Destinations { pub(crate) const fn empty() -> Self { Self } pub(crate) fn is_empty(&self) -> bool { true } }
 }
 pub(crate) struct KBox<T>(Box<T>);
 impl<T> KBox<T> { fn new(v: T, _: u32) -> Result<Self> { Ok(Self(Box::new(v))) } }

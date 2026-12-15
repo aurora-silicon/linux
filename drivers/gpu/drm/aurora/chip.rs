@@ -101,7 +101,7 @@ pub(crate) const CHIP_F_SOFT_FAULTS_DEFAULT: u32 = 1 << 25;
 pub(crate) const CHIP_F_ADT_OPPS: u32 = 1 << 26;
 /// Load T6040 v2 bootloader calibration table.
 pub(crate) const CHIP_F_T6040_CAL: u32 = 1 << 27;
-/// Classic G16G supports depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
+/// Classic G15S/G16G supports depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
 pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
 
 /// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
@@ -1614,7 +1614,7 @@ pub(crate) static CHIPS: [ChipSpec; 8] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         49152,
-        CHIP_F_NO_VERTEX_CLUSTERING,
+        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
         1,
         0x02_9000_0000,
         &MMIO_PROFILE_G15X,
