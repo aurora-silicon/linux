@@ -814,6 +814,7 @@ static int apple_spi_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return dev_err_probe(&pdev->dev, ret, "devm_spi_register_controller failed\n");
 
+	device_enable_async_suspend(&pdev->dev);
 	return 0;
 }
 
@@ -895,7 +896,6 @@ static struct platform_driver apple_spi_driver = {
 		.name = "apple-spi",
 		.of_match_table = apple_spi_of_match,
 		.pm = pm_ptr(&apple_spi_pm_ops),
-		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 module_platform_driver(apple_spi_driver);

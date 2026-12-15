@@ -1767,6 +1767,7 @@ static int apple_mbox_probe(struct platform_device *pdev)
 		return ret;
 
 	platform_set_drvdata(pdev, mbox);
+	device_enable_async_suspend(dev);
 	return 0;
 }
 

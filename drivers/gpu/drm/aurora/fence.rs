@@ -23,31 +23,68 @@ pub(crate) fn now_ns() -> u64 {
     <Monotonic as ClockSource>::ktime_get() as u64
 }
 
-pub(crate) struct TimestampWrite {
+/// Persistent `drm_gem_shmem_vmap` over a user timestamp BO, shared via `Arc` between a VM's
+/// small LRU cache and in-flight [`TimestampWrite`] records so steady-state timestamped submits
+/// avoid per-submit `kzalloc`, `dma_resv_lock`, `vmap`, and `vunmap`.
+pub(crate) struct TsVmap {
     bo: ARef<AuroraBo>,
     cookie: *mut shim::GemVmapCookie,
     cpu: *mut u8,
-    offset: usize,
     is_wb: bool,
+}
+
+// SAFETY: `TsVmap` owns an `ARef<AuroraBo>` and an immutable `drm_gem_shmem_vmap` torn down only
+// in `Drop` (which runs before `bo` is dropped).
+unsafe impl Send for TsVmap {}
+// SAFETY: `TsVmap` fields are immutable after construction; hard-IRQ timestamp writes are
+// single-cell volatile stores to validated offsets.
+unsafe impl Sync for TsVmap {}
+
+impl TsVmap {
+    pub(crate) fn new(bo: ARef<AuroraBo>) -> Result<Arc<Self>> {
+        let is_wb = (bo.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_WRITEBACK) != 0;
+        let (cpu, cookie) = shim::gem_vmap(bo.as_raw()).ok_or(ENOMEM)?;
+        Arc::new(
+            Self {
+                bo,
+                cookie,
+                cpu,
+                is_wb,
+            },
+            GFP_KERNEL,
+        )
+        .map_err(|_| ENOMEM)
+    }
+
+    #[inline]
+    pub(crate) fn bo_raw(&self) -> *mut bindings::drm_gem_object {
+        self.bo.as_raw()
+    }
+}
+
+impl Drop for TsVmap {
+    fn drop(&mut self) {
+        if !self.cookie.is_null() {
+            shim::gem_vunmap(self.bo.as_raw(), self.cookie);
+            self.cookie = core::ptr::null_mut();
+        }
+    }
+}
+
+pub(crate) struct TimestampWrite {
+    vmap: Arc<TsVmap>,
+    offset: usize,
     which: usize,
 }
 
-// SAFETY: `TimestampWrite` holds an `ARef<AuroraBo>` and an active `drm_gem_shmem_vmap`
-unsafe impl Send for TimestampWrite {}
-
 impl TimestampWrite {
-    pub(crate) fn new(bo: ARef<AuroraBo>, offset: usize, which: usize) -> Result<Self> {
-        if offset.checked_add(8).is_none_or(|e| e > bo.size()) || which > 3 {
+    pub(crate) fn from_vmap(vmap: Arc<TsVmap>, offset: usize, which: usize) -> Result<Self> {
+        if offset.checked_add(8).is_none_or(|e| e > vmap.bo.size()) || which > 3 {
             return Err(EINVAL);
         }
-        let is_wb = (bo.flags & uapi::drm_aurora_gem_flags_DRM_AURORA_GEM_WRITEBACK) != 0;
-        let (cpu, cookie) = shim::gem_vmap(bo.as_raw()).ok_or(ENOMEM)?;
         Ok(Self {
-            bo,
-            cookie,
-            cpu,
+            vmap,
             offset,
-            is_wb,
             which,
         })
     }
@@ -55,9 +92,10 @@ impl TimestampWrite {
     #[inline]
     pub(crate) fn write_hardirq(&self, ts: u64) {
         let val = ts.max(1).to_le();
-        // SAFETY: `offset + 8 <= bo.size()` was verified in `new()` and `cpu` is vmapped.
+        // SAFETY: `offset + 8 <= vmap.bo.size()` was verified in `from_vmap()` and `vmap.cpu`
+        // remains vmapped for the lifetime of `self.vmap`.
         unsafe {
-            let p = self.cpu.add(self.offset);
+            let p = self.vmap.cpu.add(self.offset);
             if ((p as usize) & 7) == 0 {
                 core::ptr::write_volatile(p.cast::<u64>(), val);
             } else {
@@ -65,18 +103,9 @@ impl TimestampWrite {
                     core::ptr::write_volatile(p.add(i), *b);
                 }
             }
-            if self.is_wb {
+            if self.vmap.is_wb {
                 shim::clean_range(p, 8);
             }
-        }
-    }
-}
-
-impl Drop for TimestampWrite {
-    fn drop(&mut self) {
-        if !self.cookie.is_null() {
-            shim::gem_vunmap(self.bo.as_raw(), self.cookie);
-            self.cookie = core::ptr::null_mut();
         }
     }
 }

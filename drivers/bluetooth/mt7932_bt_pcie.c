@@ -2259,6 +2259,7 @@ static struct pci_driver bt7932_driver = {
 	.shutdown = bt7932_shutdown,
 	.driver = {
 		.pm = pm_sleep_ptr(&bt7932_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 module_pci_driver(bt7932_driver);
