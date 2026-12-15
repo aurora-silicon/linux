@@ -102,7 +102,7 @@ pub(crate) struct RenderLimits {
     /// `isp_zls_pixels` carry only the bits stock passes, a compute stream spans at most
     /// 2 GiB, and a render with vertex scratch is refused with EOPNOTSUPP.
     pub(crate) classic: bool,
-    /// Classic G16G depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
+    /// Classic G15S/G16G depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
     pub(crate) zls_depth_only: bool,
     /// The render flags the tier takes.
     pub(crate) render_flags: u32,

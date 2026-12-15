@@ -3510,6 +3510,7 @@ int tb_switch_add(struct tb_switch *sw)
 		dev_err(&sw->dev, "failed to add device: %d\n", ret);
 		return ret;
 	}
+	device_enable_async_suspend(&sw->dev);
 
 	if (tb_route(sw)) {
 		dev_info(&sw->dev, "new device found, vendor=%#x device=%#x\n",

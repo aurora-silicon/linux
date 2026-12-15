@@ -3307,6 +3307,39 @@ static void apple_dart_test_ave_text_prot(struct kunit *test)
 	iommu_put_resv_regions(dev, &regions);
 }
 
+static void apple_dart_test_streams_translated(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_tunnel(test);
+	u32 tcr_4l = DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_FOUR_LEVEL;
+	unsigned int sid;
+
+	dart->tunneled = false;
+	dart->hw = &apple_dart_hw_t8110;
+	dart->num_streams = 16;
+	dart->four_level = true;
+	dart->version = 0x0204;
+
+	/* Zeroed registers (or non-readback bypass) must not match translated. */
+	KUNIT_EXPECT_FALSE(test, apple_dart_streams_translated(dart));
+
+	/* All streams in 4-level translation with valid TTBR must match. */
+	for (sid = 0; sid < dart->num_streams; sid++) {
+		writel(tcr_4l, dart->regs + DART_TCR(dart, sid));
+		writel(DART_T8110_TTBR_VALID | 0x10000004U,
+		       dart->regs + DART_TTBR(dart, sid, 0));
+	}
+	KUNIT_EXPECT_TRUE(test, apple_dart_streams_translated(dart));
+
+	/* Missing FOUR_LEVEL bit on a four-level DART must not match. */
+	writel(DART_T8110_TCR_TRANSLATE_ENABLE, dart->regs + DART_TCR(dart, 1));
+	KUNIT_EXPECT_FALSE(test, apple_dart_streams_translated(dart));
+	writel(tcr_4l, dart->regs + DART_TCR(dart, 1));
+
+	/* Invalid TTBR on any stream must not match. */
+	writel(0, dart->regs + DART_TTBR(dart, 0, 0));
+	KUNIT_EXPECT_FALSE(test, apple_dart_streams_translated(dart));
+}
+
 static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_ave_text_prot),
 	KUNIT_CASE(apple_dart_test_cache_coherency),
@@ -3365,6 +3398,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_t8020_display_streams_dark_order),
 	KUNIT_CASE(apple_dart_test_t6000_display_streams_restore),
 	KUNIT_CASE(apple_dart_test_t6000_locked_display_streams),
+	KUNIT_CASE(apple_dart_test_streams_translated),
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
 	KUNIT_CASE(apple_dart_test_host_power_cycle),
 	KUNIT_CASE(apple_dart_test_host_power_lost),

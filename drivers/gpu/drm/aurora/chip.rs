@@ -101,7 +101,7 @@ pub(crate) const CHIP_F_SOFT_FAULTS_DEFAULT: u32 = 1 << 25;
 pub(crate) const CHIP_F_ADT_OPPS: u32 = 1 << 26;
 /// Load T6040 v2 bootloader calibration table.
 pub(crate) const CHIP_F_T6040_CAL: u32 = 1 << 27;
-/// Classic G16G supports depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
+/// Classic G15S/G16G supports depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
 pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
 /// The Classic firmware maintains a powered byte at `CLASSIC_HANDOFF_POWERED` on the PPL handoff
 /// page under the handoff lock (e.g. T8132 G16G 26B123).
@@ -1435,7 +1435,7 @@ pub(crate) static CHIPS: [ChipSpec; 8] = [
         HostBlockMode::Standard13,
         32768,
         128,
-        CHIP_F_IDLE_POWER_OFF | CHIP_F_NO_VERTEX_CLUSTERING,
+        CHIP_F_IDLE_POWER_OFF | CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
         CLASSIC_VM_COMPUTE_PIPES as u8,
         0x02_9000_0000,
         &MMIO_PROFILE_G15G,
@@ -1452,7 +1452,10 @@ pub(crate) static CHIPS: [ChipSpec; 8] = [
         HostBlockMode::MultiCluster3,
         49152,
         1024,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_CLASSIC_RING_HEADER | CHIP_F_FEW_PRIMITIVES,
+        CHIP_F_NO_VERTEX_CLUSTERING
+            | CHIP_F_CLASSIC_RING_HEADER
+            | CHIP_F_FEW_PRIMITIVES
+            | CHIP_F_ZLS_DEPTH_ONLY,
         1,
         0x02_9000_0000,
         &MMIO_PROFILE_G15X,
