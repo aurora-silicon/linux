@@ -92,10 +92,9 @@ pub(crate) struct Config {
     pub(crate) deep_sleep: bool,
     /// Where a deep sleep stops the firmware.
     pub(crate) sleep_stop: SleepStop,
-    /// The stop at the commit touches neither the ASC's page nor the GFX word after the idle
-    /// (G15S, where the stop is left to the commit).
+    /// Whether a commit-time stop must avoid the ASC page and GFX word after idle.
     pub(crate) sleep_quiet_stop: bool,
-    /// The SRAM a stop in `.prepare` saves before the idle and the restart writes back.
+    /// The SRAM saved in `.prepare` and written back on restart.
     pub(crate) sleep_sram: Option<SleepSram>,
     /// Whether render work accepts scratch for ray queries.
     pub(crate) supports_render_scs: bool,
@@ -122,7 +121,7 @@ pub(crate) struct Config {
     pub(crate) telemetry_protocol: crate::g17::telemetry::Protocol,
 }
 
-/// SRAM in the "sgx" window that a stop in `.prepare` saves with the firmware running and the
+/// SRAM in the "sgx" window that `.prepare` saves with the firmware running and the
 /// restart writes back with GFX on, before the run bit. Offsets in bytes from the window.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SleepSram {
@@ -159,6 +158,23 @@ impl Config {
     pub(crate) const fn core_slots(&self) -> u32 {
         self.num_clusters * self.num_cores_per_cluster
     }
+
+    /// Whether this multi-cluster GPU and TA register profile support clustered vertex tiling.
+    pub(crate) const fn supports_vertex_clustering(&self, abi: FwAbi) -> bool {
+        self.num_clusters > 1
+            && matches!(abi, FwAbi::V26B123G15S | FwAbi::V26B123G15C)
+            && cluster_meta_capacity(self.num_clusters) > 0
+    }
+}
+
+/// Per-pass clustering metadata buffer capacity (bytes) for a multi-cluster GPU, or zero when
+/// single-cluster or unsupported.
+pub(crate) const fn cluster_meta_capacity(num_clusters: u32) -> usize {
+    match num_clusters {
+        2 => client::CT_META_2C_SIZE as usize,
+        4 | 8 => client::CT_META_4C_SIZE as usize,
+        _ => 0,
+    }
 }
 
 const _: () = {
@@ -169,6 +185,13 @@ const _: () = {
         assert!(pipes >= 1 && pipes <= sizes::MAX_VM_COMPUTE_PIPES);
         i += 1;
     }
+    assert!(t6030::CONFIG.supports_vertex_clustering(FwAbi::V26B123G15S));
+    assert!(t6031::CONFIG.supports_vertex_clustering(FwAbi::V26B123G15C));
+    assert!(!t8132::CONFIG.supports_vertex_clustering(FwAbi::V25G83));
+    assert!(!t8132::CONFIG.supports_vertex_clustering(FwAbi::V26B123));
+    assert!(!t8122::CONFIG.supports_vertex_clustering(FwAbi::V26B123G15S));
+    assert!(!t6030::CONFIG.supports_vertex_clustering(FwAbi::V26B123));
+    assert!(!t6031::CONFIG.supports_vertex_clustering(FwAbi::V26B123));
 };
 
 /// The J713/J773g T8132 configuration. Hardware admission also checks the exact TEXT image.
@@ -669,8 +692,9 @@ pub(crate) mod t6031 {
         host_block_zero_order: super::t6030::CONFIG.host_block_zero_order,
         host_block_ready: false,
         deep_sleep: true,
-        sleep_stop: super::SleepStop::Prepare,
-        sleep_quiet_stop: true,
+        // An idled G15C needs a real wake. Keep it running until sleep is committed.
+        sleep_stop: super::SleepStop::Commit,
+        sleep_quiet_stop: false,
         sleep_sram: Some(super::SleepSram {
             start: 0xd60000,
             save: 0x20000,
@@ -1441,15 +1465,15 @@ pub(crate) mod client {
     }
 
     /// Standard SCS windows hold a UMA pool immediately followed by its freelist
-    /// (`rt::window_bytes`). The SCS compute units' two windows follow [`DYNAMIC`] up to the CT
-    /// window, the SCS render allocators' two follow the PB heap window
-    /// ([`SCS_RENDER_POOLS`]).
+    /// (`rt::window_bytes`). The SCS compute units' two windows follow [`DYNAMIC`] up to the
+    /// extension compute pool window (`compute_base(2)`), and the SCS render allocators' two
+    /// follow the PB heap window ([`SCS_RENDER_POOLS`]) up to [`CT`].
     pub(crate) const SCS_POOLS: u64 = 0x7060000000;
     /// One window holds a render pool for both stages of Mesa's ray-query layout
     /// (`0x0130000060010070`, 989 pages per core) on the most cores of a configuration that
     /// takes render scratch: the T6030's 20 core slots need 95 rows (190 MiB) and the 4-MiB
-    /// freelist. Two windows fit before the CT window, and two between the PB heap window and
-    /// the context-0 work range of lower aliases (0x70f1000000, `Objects::alloc_private_in`).
+    /// freelist. Two windows fit before `compute_base(2)`, and two between the PB heap window
+    /// and [`CT`] (below the context-0 work range of lower aliases at `0x70f1000000`).
     pub(crate) const SCS_POOL_WINDOW: u64 = 0x10000000;
     pub(crate) const SCS_RENDER_POOLS: u64 = PB_HEAP + PB_HEAP_SIZE;
     pub(crate) const fn scs_compute_pool(k: u64) -> u64 {
@@ -1495,6 +1519,12 @@ pub(crate) mod client {
     pub(crate) const AUX: u64 = 0x7020160000;
     pub(crate) const AUX_STRIDE: u64 = WORK_STRIDE;
     pub(crate) const SCENE_LIST: u64 = 0x7020180000;
+    /// Per-pass clustered tiling metadata (M2, M3, M4, M1) placed between `SCENE_LIST`
+    /// (`+0x180000..+0x190000`) and `TPC` (`+0x400000`), shared by base and extension pass slots.
+    pub(crate) const CT_META: u64 = 0x70201a0000;
+    pub(crate) const CT_META_2C_SIZE: u64 = 0x4000;
+    pub(crate) const CT_META_4C_SIZE: u64 = 0x10000;
+    pub(crate) const CT_META_MAX_SIZE: u64 = CT_META_4C_SIZE;
     pub(crate) const TPC: u64 = 0x7020400000;
     pub(crate) const TPC_SIZE: u64 = 0x1000000;
     pub(crate) const TILEMAP: u64 = 0x7021400000;
@@ -1525,9 +1555,11 @@ pub(crate) mod client {
             pass_base(i) + EXT_TILEMAP_OFF
         }
     }
-    pub(crate) const CT: u64 = 0x7080000000;
-    pub(crate) const CT_STRIDE: u64 = 0x1000000;
-    pub(crate) const CT_SIZE: u64 = 0x400000;
+    /// Per-VM 64-segment clustered tilemap buffer (`0x1c041`/`0x1c9d0`), placed in the 16 MiB
+    /// window between the render SCS pools (`..0x70f0000000`) and the context-0 lower work
+    /// aperture (`0x70f1000000..`). Holds geometries up to 4K 16x16 utiles.
+    pub(crate) const CT: u64 = 0x70f0000000;
+    pub(crate) const CT_SIZE: u64 = 0x1000000;
 }
 
 /// Sizes and counts of the engine's objects.
@@ -1647,6 +1679,12 @@ pub(crate) mod sizes {
     const _: () = assert!(super::client::pass_base(RENDER_SLOTS as u64) <= 0x7040000000);
     pub(crate) const CT_BUFS: usize = 0;
     pub(crate) const CLUSTER_PB_PAGES: u32 = 0x3c;
+    /// Free parameter-buffer pages (`0x1c9a8`) of a clustered TA pass: `28 + 16 * clusters`
+    /// (`0x3c` for 2 clusters, `0x5c` for 4 clusters).
+    pub(crate) const fn clustered_pb_pages(num_clusters: u32) -> u64 {
+        0x1c + 0x10 * num_clusters as u64
+    }
+    const _: () = assert!(clustered_pb_pages(2) == CLUSTER_PB_PAGES as u64);
     pub(crate) const MAX_ATTACHMENTS: usize = 16;
     pub(crate) const MAX_CLIENT: usize = 512;
     pub(crate) const PB_PAGES: u32 = 8192;
@@ -1743,16 +1781,20 @@ pub(crate) mod sizes {
                 + 0x4000
                 <= super::client::render_base(BASE_PB_SLOTS as u64)
     );
-    // One window per SCS compute unit, between the dynamic range and the CT window, and one per
-    // standard render allocator after the PB heap window in the aperture (the ray-tracing host
-    // test checks they end below the context-0 work range of lower aliases).
+    // One window per SCS compute unit, between the dynamic range and extension compute pools,
+    // one per standard render allocator after the PB heap window up to `CT`, and `CT` below the
+    // context-0 work range of lower aliases (`0x70f1000000`).
     const _: () = assert!(
         super::client::DYNAMIC.end <= super::client::scs_compute_pool(0)
-            && super::client::scs_compute_pool(SCS_COMPUTE_UNITS as u64) <= super::client::CT
+            && super::client::scs_compute_pool(SCS_COMPUTE_UNITS as u64)
+                <= super::client::compute_base(2)
             && super::client::pb_heap(1) <= super::client::scs_render_pool(0)
-            && super::client::scs_render_pool(BASE_PB_SLOTS as u64)
-                <= super::client::CLIENT_APERTURE.end
+            && super::client::scs_render_pool(BASE_PB_SLOTS as u64) <= super::client::CT
+            && super::client::CT + super::client::CT_SIZE <= 0x70f1000000
+            && super::client::CT + super::client::CT_SIZE <= super::client::CLIENT_APERTURE.end
             && super::client::pass_base(RENDER_SLOTS as u64) <= super::client::DYNAMIC.start
+            && super::client::SCENE_LIST + 0x10000 <= super::client::CT_META
+            && super::client::CT_META + super::client::CT_META_MAX_SIZE <= super::client::TPC
     );
     const _: () = {
         use super::client as c;
@@ -1762,7 +1804,8 @@ pub(crate) mod sizes {
         assert!(c::dynamic(true).start >= c::DYNAMIC.start);
         assert!(c::dynamic(true).end - c::dynamic(true).start >= 80 << 20);
         assert!(c::pb_heap(1) <= c::render_scs_pool(0, true));
-        assert!(c::render_scs_pool(0, true) + c::WIDE_RENDER_WINDOW <= 0x70f1000000);
+        assert!(c::render_scs_pool(0, true) + c::WIDE_RENDER_WINDOW <= c::CT);
+        assert!(c::CT + c::CT_SIZE <= 0x70f1000000);
     };
     /// Maximum jobs folded into one barrier-free compute horizon prefix.
     pub(crate) const HORIZON_JOBS: u32 = COMPUTE_UNITS as u32;

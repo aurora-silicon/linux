@@ -254,6 +254,7 @@ static int apple_sart_probe(struct platform_device *pdev)
 	dev_dbg(dev, "%lu bootloader entries protected\n", hweight_long(sart->protected_entries));
 
 	platform_set_drvdata(pdev, sart);
+	device_enable_async_suspend(dev);
 	return 0;
 }
 

@@ -1294,6 +1294,7 @@ static int apple_isp_probe(struct platform_device *pdev)
 		register_pm_notifier(&isp->pm_post_nb);
 	}
 
+	device_enable_async_suspend(dev);
 	pm_runtime_put_sync(dev);
 
 	return 0;
@@ -1682,10 +1683,11 @@ static const struct apple_isp_hw apple_isp_hw_t6041 = {
 /*
  * T8132 runs T6040's coprocessor and firmware interface, booted the same
  * way. Its two AMCCs (ADT mcc amcc_aperture_count) give two broadcast-clear
- * windows, passed one per AMCC without padding slots. No PMP_CTRL_SET is
- * sent: T8132's PMP scratch offsets are not established. Its firmware
- * starts again from its data segment as loaded once the coprocessor was
- * quiesced before the power-down, so the ISP is powered only while the
+ * windows, passed one per AMCC without padding slots. PMP_CTRL_SET uses the
+ * PMGR clock scratch at 0x3803d0ce0 and PMP bandwidth scratch at 0x382824000,
+ * both covered by the boot loader's ISP DART address filter windows. Its
+ * firmware starts again from its data segment as loaded once the coprocessor
+ * was quiesced before the power-down, so the ISP is powered only while the
  * camera is in use. The boot loader gives its address filter windows.
  */
 static const struct apple_isp_hw apple_isp_hw_t8132 = {
@@ -1698,6 +1700,14 @@ static const struct apple_isp_hw apple_isp_hw_t8132 = {
 	.dsid_clr_base1 = 0x2221d4000,
 	.dsid_clr_range0 = 0x2fc,
 
+	.clock_scratch = 0x3803d0ce0,
+	.clock_base = 0x0,
+	.clock_bit = 0x0,
+	.clock_size = 0x8,
+	.bandwidth_scratch = 0x382824000,
+	.bandwidth_base = 0x0,
+	.bandwidth_bit = 0x0,
+	.bandwidth_size = 0x8,
 	.mbox_irq_enable = ISP_MBOX_IRQ_ENABLE_T6031,
 
 	/* ADT dart-ane dapf-instance-0 record 0 (0x48d668000..0x48d668003). */
