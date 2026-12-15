@@ -16904,7 +16904,7 @@ mod tests {
     }
 
     #[test]
-    fn test_m5_wait_util_min_exceeds_m_core_capacity() {
+    fn test_feed_floor_pct_by_family() {
         let mut saw_m5 = false;
         let mut saw_classic = false;
         let mut saw_g17p = false;
@@ -16912,19 +16912,12 @@ mod tests {
             if spec.is_m5_family() {
                 saw_m5 = true;
                 assert_eq!(fw::feed_floor_pct(spec), 100);
-                assert_eq!(fw::syncobj_wait_util_min(spec), 896);
-                assert!(fw::syncobj_wait_util_min(spec) > 794);
-                assert!(fw::syncobj_wait_util_min(spec) < 1024);
             } else if spec.is_classic() {
                 saw_classic = true;
                 assert_eq!(fw::feed_floor_pct(spec), 100);
-                assert_eq!(fw::syncobj_wait_util_min(spec), 768);
-                assert!(fw::syncobj_wait_util_min(spec) > 550);
-                assert!(fw::syncobj_wait_util_min(spec) < 1024);
             } else {
                 saw_g17p = true;
                 assert_eq!(fw::feed_floor_pct(spec), 50);
-                assert_eq!(fw::syncobj_wait_util_min(spec), 512);
             }
         }
         assert!(saw_m5 && saw_classic && saw_g17p);

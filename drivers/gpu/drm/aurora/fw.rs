@@ -4281,22 +4281,6 @@ pub(crate) const fn feed_floor_pct(spec: &ChipSpec) -> u32 {
         50
     }
 }
-
-/// Temporary uclamp minimum capacity for blocking syncobj waits (`drm/asahi` `a8614abecefd`,
-/// `447ee0ae7fab`):
-/// M5 uses 896 (above M-core capacity 794 and below P-core capacity 1024); Classic G15/G16
-/// uses 768 (above M3 Max E-core capacity 550 and M4 E-core capacity, below P-core capacity
-/// 1024); G17P uses 512.
-pub(crate) const fn syncobj_wait_util_min(spec: &ChipSpec) -> u32 {
-    if spec.is_m5_family() {
-        896
-    } else if spec.is_classic() {
-        768
-    } else {
-        512
-    }
-}
-
 impl Firmware {
     /// Borrow `rtk_pri` safely against concurrent `Firmware::shutdown()`.
     fn acquire_rtk_pri(&self) -> Option<RtkGuard<'_>> {
