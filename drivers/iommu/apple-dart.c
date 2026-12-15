@@ -423,7 +423,9 @@ struct apple_dart {
 	 */
 	bool display_unpowered;
 	bool restore_pending;
+	bool sleep_clears_lock;
 	DECLARE_BITMAP(display_tcr_four, DART_MAX_STREAMS);
+	bool display_tcr_cached;
 	/* T8020: its enabled streams and translations, saved at the display's power-down */
 	u32 display_enable;
 	bool display_saved;
@@ -442,6 +444,7 @@ struct apple_dart {
 	unsigned int dapf_saved_count;
 
 	int irq;
+	bool host_irq_disabled;
 	struct clk_bulk_data *clks;
 	int num_clks;
 
@@ -1608,6 +1611,10 @@ static phys_addr_t apple_dart_fw_tree_phys(const struct apple_dart *dart,
 	return phys;
 }
 
+static int
+apple_dart_gen3_hw_tlb_command_range(struct apple_dart_stream_map *stream_map,
+				     bool range, u64 start, u64 end);
+
 static int apple_dart_fw_invalidate(struct apple_dart_stream_map *stream_map,
 				    u64 lo, u64 hi);
 
@@ -2118,7 +2125,10 @@ static int apple_dart_fw_invalidate(struct apple_dart_stream_map *stream_map,
 			end = find_next_bit(fw_slots, last + 1, i) - 1;
 			start = max(start_dva, base + ((u64)i << slot_shift));
 			stop = min(end_dva, base + ((u64)(end + 1) << slot_shift) - 1);
-			ret = apple_dart_t8110_hw_tlb_command_range(&stream, op, true,
+			ret = dart->hw->gen3 ?
+			      apple_dart_gen3_hw_tlb_command_range(&stream, true,
+								   start, stop) :
+			      apple_dart_t8110_hw_tlb_command_range(&stream, op, true,
 								    start, stop);
 			if (ret)
 				break;
@@ -2132,26 +2142,56 @@ next:
 }
 
 #define DART_GEN3_TLBI_ROUTE		0x4604
-#define DART_GEN3_TLBI_VALID		BIT_ULL(60)
+#define DART_GEN3_TLBI_OP		GENMASK_ULL(63, 60)
+#define DART_GEN3_TLBI_OP_ALL		0x0ULL
+#define DART_GEN3_TLBI_OP_SID		0x1ULL
+#define DART_GEN3_TLBI_OP_RANGE		0x3ULL
 #define DART_GEN3_TLBI_ROUTE_FIELD	GENMASK_ULL(59, 56)
 #define DART_GEN3_TLBI_SID		GENMASK_ULL(55, 48)
+#define DART_GEN3_TLBI_ADDR		GENMASK_ULL(41, 14)
+
+/*
+ * Multiple Gen3 DARTs can share the same TLBI aperture slot (distinguished by
+ * tlbi_route at 0x4604). Serialize aperture writes and the following TLBI
+ * broadcast so concurrent flushes across DARTs cannot race between stp and
+ * tlbi vale1os.
+ */
+static DEFINE_SPINLOCK(apple_dart_gen3_tlbi_lock);
 
 /*
  * Gen3 DARTs (T8152) are owned by the SPTM, and their TLB command register at
- * 0x80 answers translation queries instead of flushing. A stream is
- * invalidated the way iBoot does it: write a 128-bit payload (valid, route,
- * SID) to the shared TLBI aperture, then broadcast a TLBI, which the DART
- * snoops and applies to that stream.
+ * 0x80 answers translation queries instead of flushing. Invalidations write a
+ * 128-bit (lo, hi) payload to the shared TLBI aperture, then broadcast a TLBI
+ * which the DART snoops and applies:
+ *  - OP_SID (0x1): whole-stream invalidate (hi = 0)
+ *  - OP_RANGE (0x3): inclusive 16 KiB-aligned [start, end] DVA range for one SID
  */
 static int
-apple_dart_gen3_hw_invalidate_tlb(struct apple_dart_stream_map *stream_map)
+apple_dart_gen3_hw_tlb_command_range(struct apple_dart_stream_map *stream_map,
+				     bool range, u64 start, u64 end)
 {
 	struct apple_dart *dart = stream_map->dart;
 	unsigned long flags;
 	u64 hcr = 0;
 	int sid;
 
-	spin_lock_irqsave(&dart->lock, flags);
+	if (range) {
+		u64 first = start & DART_GEN3_TLBI_ADDR;
+		u64 last = end & DART_GEN3_TLBI_ADDR;
+
+		/*
+		 * Gen3 OP_RANGE encodes 42-bit DVAs; fall back to whole-stream
+		 * OP_SID rather than failing retirement on a wider 4-level span.
+		 */
+		if (start >= BIT_ULL(42) || end >= BIT_ULL(42) || first > last) {
+			range = false;
+		} else {
+			start = first;
+			end = last;
+		}
+	}
+
+	spin_lock_irqsave(&apple_dart_gen3_tlbi_lock, flags);
 	/*
 	 * The DART snoops an EL1&0 TLBI, as iBoot and aura (EL2 without VHE)
 	 * issue it. A VHE kernel's TLBI VALE1OS targets EL2&0 while
@@ -2164,24 +2204,45 @@ apple_dart_gen3_hw_invalidate_tlb(struct apple_dart_stream_map *stream_map)
 		isb();
 	}
 	for_each_set_bit(sid, stream_map->sidmap, dart->num_streams) {
-		u64 lo = DART_GEN3_TLBI_VALID |
-			 FIELD_PREP(DART_GEN3_TLBI_ROUTE_FIELD, dart->tlbi_route) |
-			 FIELD_PREP(DART_GEN3_TLBI_SID, sid);
+		u64 lo, hi;
+
+		if (range) {
+			lo = FIELD_PREP(DART_GEN3_TLBI_OP, DART_GEN3_TLBI_OP_RANGE) |
+			     FIELD_PREP(DART_GEN3_TLBI_ROUTE_FIELD, dart->tlbi_route) |
+			     FIELD_PREP(DART_GEN3_TLBI_SID, sid) |
+			     start;
+			hi = end;
+		} else {
+			lo = FIELD_PREP(DART_GEN3_TLBI_OP, DART_GEN3_TLBI_OP_SID) |
+			     FIELD_PREP(DART_GEN3_TLBI_ROUTE_FIELD, dart->tlbi_route) |
+			     FIELD_PREP(DART_GEN3_TLBI_SID, sid);
+			hi = 0;
+		}
 
 		dma_wmb();
-		asm volatile("stp %0, xzr, [%1]\n"
+		asm volatile("stp %0, %1, [%2]\n"
 			     "dsb ish\n"
 			     ".inst 0xd50881bf\n" /* tlbi vale1os, xzr */
 			     "dsb osh\n"
-			     : : "r"(lo), "r"(dart->tlbi) : "memory");
+			     : : "r"(lo), "r"(hi), "r"(dart->tlbi) : "memory");
 	}
 	if (is_kernel_in_hyp_mode()) {
 		write_sysreg(hcr, hcr_el2);
 		isb();
 	}
-	spin_unlock_irqrestore(&dart->lock, flags);
+	spin_unlock_irqrestore(&apple_dart_gen3_tlbi_lock, flags);
 
 	return 0;
+}
+
+static int
+apple_dart_gen3_hw_invalidate_tlb(struct apple_dart_stream_map *stream_map)
+{
+	/* Keep out of firmware-held slots; see apple_dart_fw_invalidate(). */
+	if ((stream_map->dart->fw_mirror || stream_map->dart->fw_handoff) &&
+	    stream_map->dart->version >= 0x0202)
+		return apple_dart_fw_invalidate(stream_map, 0, U64_MAX);
+	return apple_dart_gen3_hw_tlb_command_range(stream_map, false, 0, 0);
 }
 
 static int
@@ -3281,12 +3342,11 @@ static int apple_dart_domain_flush_tlb_range(struct apple_dart_domain *domain,
 		/* The range registers take the DVA the device issues. */
 		start = first + domain->dma_offset;
 		end = last + domain->dma_offset;
-		/* Gen3 has no range command; invalidate the complete stream. */
-		if (stream.dart->hw->gen3)
-			ret = stream.dart->hw->invalidate_tlb(&stream);
-		else if (range && (stream.dart->fw_mirror || stream.dart->fw_handoff) &&
-			 stream.dart->version >= 0x0202)
+		if (range && (stream.dart->fw_mirror || stream.dart->fw_handoff) &&
+		    stream.dart->version >= 0x0202)
 			ret = apple_dart_fw_invalidate(&stream, start, end);
+		else if (stream.dart->hw->gen3)
+			ret = stream.dart->hw->invalidate_tlb(&stream);
 		else if (range && stream.dart->locked && stream.dart->version >= 0x0202)
 			ret = apple_dart_t8110_hw_tlb_command_range(&stream, op, true,
 								    start, end);
@@ -6152,6 +6212,11 @@ static void apple_dart_free_irq(struct apple_dart *dart)
 {
 	if (dart->irq < 0)
 		return;
+	if (dart->host_irq_disabled) {
+		WRITE_ONCE(dart->commands_gated, true);
+		dart->host_irq_disabled = false;
+		enable_irq(dart->irq);
+	}
 	if (!dart->preserve_display) {
 		free_irq(dart->irq, dart);
 		return;
@@ -6181,19 +6246,32 @@ static bool apple_dart_has_live_rtkit_client(struct device_node *np)
 	struct of_phandle_args args;
 	struct device_node *client;
 	const char *handoff;
-	bool match;
+	int i;
 
 	for_each_node_with_property(client, "apple,rtkit-handoff") {
+		bool match = true;
+
 		if (!of_device_is_available(client) ||
 		    of_property_read_string(client, "apple,rtkit-handoff", &handoff) ||
 		    strcmp(handoff, "mtp-live-v1"))
 			continue;
-		if (of_parse_phandle_with_args(client, "iommus", "#iommu-cells",
-					       0, &args))
-			continue;
-		match = args.np == np;
-		of_node_put(args.np);
-		if (match) {
+		for (i = 0; ; i++) {
+			int ret = of_parse_phandle_with_args(client, "iommus",
+							     "#iommu-cells", i,
+							     &args);
+			if (ret == -ENOENT)
+				break;
+			if (ret) {
+				match = false;
+				break;
+			}
+			if (args.np != np)
+				match = false;
+			of_node_put(args.np);
+			if (!match)
+				break;
+		}
+		if (i > 0 && match) {
 			of_node_put(client);
 			return true;
 		}
@@ -6704,6 +6782,22 @@ apple_dart_t8132_ext_instance(const struct device_node *owner)
 	return NULL;
 }
 
+static bool apple_dart_serves_t8152_dcp(const struct device_node *dart_np)
+{
+	struct device_node *np, *child;
+	bool serves = false;
+
+	for_each_compatible_node(np, NULL, "apple,t8152-dcp") {
+		if (serves || !of_device_is_available(np))
+			continue;
+		serves = apple_dart_np_is_iommu_of(np, dart_np);
+		for_each_available_child_of_node(np, child)
+			if (!serves && apple_dart_np_is_iommu_of(child, dart_np))
+				serves = true;
+	}
+	return serves;
+}
+
 /*
  * Whether a locked DART keeps its firmware's roots and mirrors Linux mappings
  * into them (fw_mirror): it is locked, its boot loader handed over no reserved
@@ -6736,6 +6830,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 					     "usb4-pcie-tunnel-");
 	bool j713_display = false, j713_dcpext = false, j713_dispext = false;
 	bool j713_radio, t8132_dcp = false, t8132_dcpext = false;
+	bool t8152_dcp = false;
 	bool dcp_fw_dart = false;
 	const struct dcp_adt_instance *dcp_instance = NULL;
 	bool cold_avd = of_device_is_compatible(dev->of_node, "apple,t8152-avd-dart");
@@ -6829,6 +6924,15 @@ static int apple_dart_probe(struct platform_device *pdev)
 		}
 		of_node_put(dcp_owner);
 	}
+	/*
+	 * A T8152 internal DCP enabled by the loader runs the firmware-27
+	 * backend on locked Gen3 roots (fw_mirror below). Scope this to DARTs
+	 * serving an available apple,t8152-dcp node so J873g's
+	 * apple,t8152-dcp-iboot Gen3 display DARTs remain unchanged.
+	 */
+	t8152_dcp = res && !tunneled &&
+		of_device_is_compatible(dev->of_node, "apple,t8152-dart-gen3") &&
+		apple_dart_serves_t8152_dcp(dev->of_node);
 	/* The radio DART's fault interrupt is not described by the loader. */
 	j713_radio = res && !tunneled && apple_t8132_managed_radio() &&
 		of_device_is_compatible(dev->of_node, "apple,t8132-dart") &&
@@ -7018,11 +7122,19 @@ static int apple_dart_probe(struct platform_device *pdev)
 			return PTR_ERR(dart->gapf);
 		dart->gapf_protect = BIT(bit);
 	}
-	dart->restore_on_power_up = cold_ane_gen3 ||
+	dart->restore_on_power_up = cold_ane_gen3 || cold_avd || cold_ave ||
+				    cold_jpeg || cold_apr || cold_isoc ||
+				    of_device_is_compatible(dev->of_node,
+							    "apple,t8152-acio-dart") ||
+				    of_device_is_compatible(dev->of_node,
+							    "apple,t8152-pciec-dart") ||
 				    of_property_read_bool(dev->of_node,
 							  "apple,restore-on-power-up");
 	dart->keep_live =
 		of_property_read_bool(dev->of_node, "apple,keep-live-across-sleep");
+	dart->sleep_clears_lock = dart->hw->sleep_clears_lock ||
+				  (of_device_is_compatible(dev->of_node, "apple,t8152-dart") &&
+				   of_property_present(dev->of_node, "apple,retain-translation"));
 	ret = apple_dart_dapf_parse(pdev, dart);
 	if (ret)
 		return ret;
@@ -7432,30 +7544,41 @@ params_done:
 	dart->fw_handoff = apple_dart_fw_handoff_enabled(dart);
 	/* Only a locked DART takes the range invalidates apple_dart_t8110_tlb_wait() waits out. */
 	dart->display_scanout = dart->locked && apple_dart_display_scanout(dev->of_node);
+	/* Locked DART TCR_4LEVEL bits are immutable after boot; cache them while powered. */
+	if (dart->locked && !dart->cold_gen3 && dart->hw->tcr_4level) {
+		unsigned int sid;
+
+		for (sid = 0; sid < dart->num_streams; sid++)
+			__assign_bit(sid, dart->display_tcr_four,
+				     apple_dart_readl(dart, DART_TCR(dart, sid)) &
+				     dart->hw->tcr_4level);
+		dart->display_tcr_cached = true;
+	}
 	/*
 	 * Preserve our retained-root path when no reserved-table handoff exists.
 	 * T6050's boot loader leaves every display DART locked on four-level
 	 * roots of its own (dart-dcpextN SID 23, dart-dispextN SIDs 0 and 16).
 	 */
 	dart->fw_mirror = apple_dart_selects_fw_mirror(dart, dev->of_node,
-						       t8132_dcp || t8132_dcpext);
+						       t8132_dcp || t8132_dcpext || t8152_dcp);
 	/*
 	 * The firmware-27 backend runs on the locked roots alone: a DART that
 	 * is not locked, or whose boot loader also handed over reserved tables,
 	 * is not the handoff it was written for. Refuse either, saying which.
 	 */
-	if (t8132_dcp || t8132_dcpext) {
-		const char *what = t8132_dcp ? "internal" : "external";
+	if (t8132_dcp || t8132_dcpext || t8152_dcp) {
+		const char *soc = t8152_dcp ? "T8152" : "T8132";
+		const char *what = t8132_dcpext ? "external" : "internal";
 
 		if (dart->fw_mirror)
-			dev_info(dev, "T8132 %s display DART: locked roots kept (mirror)\n", what);
+			dev_info(dev, "%s %s display DART: locked roots kept (mirror)\n", soc, what);
 		else if (!dart->locked)
-			dev_err(dev, "T8132 %s display DART: NOT locked: refusing\n", what);
+			dev_err(dev, "%s %s display DART: NOT locked: refusing\n", soc, what);
 		else
-			dev_err(dev, "T8132 %s display DART: locked with a reserved-table handoff: refusing\n",
-				what);
+			dev_err(dev, "%s %s display DART: locked with a reserved-table handoff: refusing\n",
+				soc, what);
 	}
-	if ((t8132_dcp || t8132_dcpext) && !dart->fw_mirror) {
+	if ((t8132_dcp || t8132_dcpext || t8152_dcp) && !dart->fw_mirror) {
 		ret = -EINVAL;
 		goto err_clk_disable;
 	}
@@ -7503,16 +7626,17 @@ params_done:
 		dart->retained_mtp = true;
 		dev_info(dev, "Retaining the live T8132 MTP bypass\n");
 	}
-	if (!dart->retained_mtp &&
-	    of_device_is_compatible(dev->of_node, "apple,t8142-dart") &&
+	if (!dart->retained_mtp && !dart->live_mtp &&
+	    dart->hw->type == DART_T8110 && !dart->hw->gen3 &&
+	    dart->version >= 0x0204 &&
 	    apple_dart_has_live_rtkit_client(dev->of_node)) {
 		/*
-		 * The T8142 TCR bypass bits do not read back, so the loader's
-		 * bypass cannot be confirmed from the registers; trust the
-		 * handoff, and refuse only a DART that cannot bypass at all.
+		 * DART v2.4 (T8142, T6050) TCR bypass bits do not read back,
+		 * so the loader's bypass cannot be confirmed from the
+		 * registers; trust the handoff, and refuse only a DART that
+		 * cannot bypass at all.
 		 */
-		if (dart->hw->type != DART_T8110 || dart->locked || tunneled ||
-		    !dart->supports_bypass) {
+		if (dart->locked || tunneled || !dart->supports_bypass) {
 			dev_err(dev, "Refusing a live coprocessor handoff on a DART that cannot bypass\n");
 			ret = -EINVAL;
 			goto err_clk_disable;
@@ -8329,7 +8453,7 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 		 * Unless a sleep takes the lock with the registers. Saved at every suspend:
 		 * a DART that is runtime suspended when the system sleeps isn't asked again.
 		 */
-		if (!dart->hw->sleep_clears_lock)
+		if (!dart->sleep_clears_lock)
 			return 0;
 		dart->save_lock = apple_dart_readl(dart, dart->hw->lock);
 		for (idx = 0; idx < BITS_TO_U32(dart->num_streams); idx++)
@@ -8850,6 +8974,10 @@ static __maybe_unused int apple_dart_resume_noirq(struct device *dev)
 	    (pm_resume_via_firmware() || apple_sleep_s2idle_apcie_lowered())) {
 		scoped_guard(spinlock_irqsave, &dart->lock)
 			WRITE_ONCE(dart->commands_gated, true);
+		if (dart->irq >= 0 && !dart->host_irq_disabled) {
+			disable_irq_nosync(dart->irq);
+			dart->host_irq_disabled = true;
+		}
 		return pm_runtime_force_resume(dev);
 	}
 
@@ -8945,10 +9073,17 @@ int apple_dart_host_resume(struct device *dev)
 	scoped_guard(spinlock_irqsave, &dart->lock)
 		WRITE_ONCE(dart->commands_gated, false);
 	ret = apple_dart_resume(dev);
-	if (ret)
+	if (ret) {
+		scoped_guard(spinlock_irqsave, &dart->lock)
+			WRITE_ONCE(dart->commands_gated, true);
 		dev_err(dev, "restore after its host came back failed: %d\n", ret);
-	else
+	} else {
+		if (dart->host_irq_disabled) {
+			dart->host_irq_disabled = false;
+			enable_irq(dart->irq);
+		}
 		dev_info(dev, "restored after its host came back\n");
+	}
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_dart_host_resume);
@@ -9878,10 +10013,12 @@ static int apple_dart_display_dark_enter(struct apple_dart *dart)
 	bool entered = false;
 
 	if (!READ_ONCE(dart->display_dark)) {
-		for (sid = 0; sid < dart->num_streams; sid++)
-			__assign_bit(sid, dart->display_tcr_four,
-				     readl(dart->regs + DART_TCR(dart, sid)) &
-				     dart->hw->tcr_4level);
+		if (!dart->display_tcr_cached) {
+			for (sid = 0; sid < dart->num_streams; sid++)
+				__assign_bit(sid, dart->display_tcr_four,
+					     readl(dart->regs + DART_TCR(dart, sid)) &
+					     dart->hw->tcr_4level);
+		}
 		spin_lock_irqsave(&dart->managed_lock, flags);
 		if (!dart->display_dark) {
 			WRITE_ONCE(dart->display_dark, true);
@@ -9976,23 +10113,48 @@ static int apple_dart_t8020_display_streams(struct apple_dart *dart, u32 streams
 		if (dart->display_saved && !apple_dart_state_retained(dart)) {
 			/* Not rewritable: it stays off and dark, and its streams stay off. */
 			if (apple_dart_is_locked(dart)) {
-				dev_err(dart->dev, "translations lost at the power-down, and locked\n");
-				return -EIO;
+				if (!streams ||
+				    !apple_dart_state_retained_except(dart, ~(u64)streams)) {
+					unsigned int fs = streams ? __ffs(streams) : 0;
+
+					if (fs >= dart->num_streams)
+						fs = 0;
+					dev_err(dart->dev,
+						"translations lost at the power-down, and locked (cfg=%#x en=%#x sid%u tcr=%#x/%#x ttbr0=%#x/%#x)\n",
+						apple_dart_readl(dart, dart->hw->lock),
+						readl(enable), fs,
+						apple_dart_readl(dart, DART_TCR(dart, fs)),
+						dart->save_tcr[fs],
+						apple_dart_readl(dart, DART_TTBR(dart, fs, 0)),
+						dart->save_ttbr[fs][0]);
+					return -EIO;
+				}
+				dev_info(dart->dev,
+					 "locked display DART retained active streams %#x across power-down (cfg=%#x)\n",
+					 streams, apple_dart_readl(dart, dart->hw->lock));
+			} else {
+				/*
+				 * Reset with its domain: set up as at a resume,
+				 * with its translations.
+				 */
+				ret = apple_dart_hw_reset(dart);
+				if (ret && ret != -EBUSY)
+					dev_warn(dart->dev, "reset at power-on: %d\n", ret);
+				/*
+				 * Keep target streams disabled until dark drain
+				 * and TLB flush succeed.
+				 */
+				writel(readl(enable) & ~streams, enable);
+				for (sid = 0; sid < dart->num_streams; sid++) {
+					for (idx = 0; idx < dart->hw->ttbr_count; idx++)
+						writel(dart->save_ttbr[sid][idx],
+						       dart->regs + DART_TTBR(dart, sid, idx));
+					writel(dart->save_tcr[sid],
+					       dart->regs + DART_TCR(dart, sid));
+				}
+				ret = 0;
+				dev_dbg(dart->dev, "translations put back at power-on\n");
 			}
-			/* Reset with its domain: set up as at a resume, with its translations */
-			ret = apple_dart_hw_reset(dart);
-			if (ret && ret != -EBUSY)
-				dev_warn(dart->dev, "reset at power-on: %d\n", ret);
-			/* Keep target streams disabled until dark drain and TLB flush succeed. */
-			writel(readl(enable) & ~streams, enable);
-			for (sid = 0; sid < dart->num_streams; sid++) {
-				for (idx = 0; idx < dart->hw->ttbr_count; idx++)
-					writel(dart->save_ttbr[sid][idx],
-					       dart->regs + DART_TTBR(dart, sid, idx));
-				writel(dart->save_tcr[sid], dart->regs + DART_TCR(dart, sid));
-			}
-			ret = 0;
-			dev_dbg(dart->dev, "translations put back at power-on\n");
 		}
 		error = readl(dart->regs + DART_T8020_ERROR);
 		if (error & DART_T8020_ERROR_FLAG)
@@ -10206,10 +10368,14 @@ int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool fl
 	u32 status;
 	int ret;
 
-	if (dart->hw->type == DART_T8020)
+	if (dart->hw->type == DART_T8020 || dart->hw->type == DART_T6000)
 		return apple_dart_t8020_display_streams(dart, streams, on, flush);
 	if (of_device_is_compatible(dev->of_node, "apple,t8112-dart"))
 		return apple_dart_t8112_display_streams(dart, streams, on, flush);
+	/* Gen3 display DARTs are SPTM-locked; mark dark without touching T8110 regs. */
+	if (dart->hw->gen3)
+		return on ? apple_dart_display_dark_exit(dart) :
+			    apple_dart_display_dark_enter(dart);
 
 	if (on) {
 		apple_dart_gapf_protect(dart);

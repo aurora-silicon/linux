@@ -203,6 +203,7 @@ pub mod g16 {
             pub static FAIL_FW_ALLOC: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         }
         impl Factory{
+            pub fn compute_layout(&self)->&'static super::fw::work::compute::Layout{&super::fw::work::compute::V26B123}
             pub fn objects(&self,_:&super::vm::MockVm)->Objects{Objects::new()}
             pub fn objects_into(&self,vm:&super::vm::MockVm,dst:&mut core::mem::MaybeUninit<Objects>){dst.write(self.objects(vm));}
             pub fn fw_objects(&self)->Objects{Objects::new()}
@@ -1438,7 +1439,7 @@ pub mod g16 {
             assert_eq!(ext.refs().unwrap().parameter_id,hw_slot);
         }
         for k in 0..g16::hw::sizes::COMPUTE_UNITS as u64 {
-            g16::slots::ComputeSlot::new_shared_in(&mut o,k,&crate::g16::object::test_unit_cmds(k)).unwrap();
+            g16::slots::ComputeSlot::new_shared_in(&mut o,&g16::object::Factory,k,&crate::g16::object::test_unit_cmds(k)).unwrap();
         }
         let pl=g16::slots::Placement::Base;
         for w in 0..g16::hw::sizes::COMPUTE_UMA_WINDOWS as u64 {
@@ -5825,6 +5826,7 @@ pub mod g16 {
                 .push(
                     ComputeSlot::new_shared_in(
                         &mut oa,
+                        &g16::object::Factory,
                         k as u64,
                         &g16::object::test_unit_cmds(k as u64),
                     )
@@ -5847,6 +5849,7 @@ pub mod g16 {
                 .push(
                     ComputeSlot::new_shared_in(
                         &mut ob,
+                        &g16::object::Factory,
                         k as u64,
                         &g16::object::test_unit_cmds(k as u64),
                     )
@@ -6573,7 +6576,7 @@ pub mod g16 {
             let mut units = KVec::new();
             for k in 0..COMPUTE_UNITS {
                 let cmds = g16::object::test_unit_cmds(k as u64);
-                units.push(g16::slots::ComputeSlot::new_shared_in(&mut o, k as u64, &cmds).unwrap(), 0).unwrap();
+                units.push(g16::slots::ComputeSlot::new_shared_in(&mut o, &g16::object::Factory, k as u64, &cmds).unwrap(), 0).unwrap();
             }
             let prep_a = ComputeArena { compute: units, render: None, hw_slots: None, shared_uma: Some(a.clone()) };
             let scs01 = scs_arena(&mut o, [0, 1]);
@@ -6651,7 +6654,7 @@ pub mod g16 {
                 let mut o = Objects::new();
                 let mut units = KVec::new();
                 for k in 0..COMPUTE_UNITS {
-                    units.push(g16::slots::ComputeSlot::new_shared_in(&mut o, k as u64, &g16::object::test_unit_cmds(k as u64)).unwrap(), 0).unwrap();
+                    units.push(g16::slots::ComputeSlot::new_shared_in(&mut o, &g16::object::Factory, k as u64, &g16::object::test_unit_cmds(k as u64)).unwrap(), 0).unwrap();
                 }
                 let prep = ComputeArena { compute: units, render: None, hw_slots: None, shared_uma: Some(u.clone()) };
                 let mut c = Claims::new();
@@ -7296,7 +7299,7 @@ source = source.replace('__MAX_VMS_PER_FILE__', max_vms_per_file)
 # the allocation recorder. Only the alias allocator chooses addresses dynamically.
 config = module(hw, 't6031')
 assert 'supports_render_scs: false,' in config
-assert 'max_mesh_workgroups: 0,' in config and 'deep_sleep: false,' in config
+assert 'max_mesh_workgroups: 0,' in config and 'deep_sleep: true,' in config
 ias = int(search(r'uat_ias: (\d+),', config)[1])
 alias = search(r'^\s+(0x[0-9a-f]+\.\.0x[0-9a-f]+),$', alloc_private_in_fn, M)[1]
 checks = item(object_source, 'pub(crate) fn self_check(')
@@ -7422,7 +7425,7 @@ mod render_scs {
         }
         let mut ordinary = Objects::new();
         for k in 0..z::COMPUTE_UNITS as u64 {
-            ComputeSlot::new_shared_in(&mut ordinary, k, &test_unit_cmds(k)).unwrap();
+            ComputeSlot::new_shared_in(&mut ordinary, &factory, k, &test_unit_cmds(k)).unwrap();
         }
         assert_eq!(objects(&ordinary).len(), 3 * z::COMPUTE_UNITS);
         map.extend(objects(&ordinary));
