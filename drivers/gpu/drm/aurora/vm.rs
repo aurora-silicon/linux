@@ -2833,6 +2833,11 @@ impl Vm {
         guard.as_ref().and_then(|st| st.stamp_slot.latest_pending())
     }
 
+    pub(crate) fn classic_render_ts_writer(&self) -> Option<Fence> {
+        let guard = self.classic_render_pipe.lock();
+        guard.as_ref().and_then(|st| st.stamp_slot.host_timestamps_writer())
+    }
+
     pub(crate) fn scrub_classic_render_pair(rp: &ClassicRenderPool) -> Result {
         Self::scrub_classic_render_slots(rp, true)?;
         rp.owner_vm_uid.store(0, Ordering::Release);

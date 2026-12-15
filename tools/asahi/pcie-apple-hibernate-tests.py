@@ -271,13 +271,16 @@ static bool pci_is_root_bus(struct pci_bus *bus)
 	return bus && bus->is_root;
 }
 
-static void set_rc_running(bool running)
+static void set_rc_regs(u32 ctl, u32 stat)
 {
-	u32 ctl = running ? CORE_RC_CTL_RUN : 0;
-	u32 stat = running ? CORE_RC_STAT_READY : 0;
-
 	memcpy(g_rc_regs + CORE_RC_CTL, &ctl, sizeof(ctl));
 	memcpy(g_rc_regs + CORE_RC_STAT, &stat, sizeof(stat));
+}
+
+static void set_rc_running(bool running)
+{
+	set_rc_regs(running ? CORE_RC_CTL_RUN : 0,
+		    running ? CORE_RC_STAT_READY : 0);
 }
 
 static u32 readl(const void *addr)
@@ -635,6 +638,52 @@ int main(void)
 	assert(port.disconnect_calls == 1);
 	assert(port.irq_disabled == false);
 
+	/* 8. T8103/T600x/T8112 S2R: RC ready via CORE_RC_STAT_READY with CORE_RC_CTL == 0 */
+	reset_globals();
+	hw = (struct hw_info){ .s2r_noirq = false };
+	init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+	set_rc_regs(0, CORE_RC_STAT_READY);
+	apple_pcie_hib_save(&pcie);
+	assert(pcie.hib_saved == true);
+	assert(port.hib_link_up == true);
+	assert(port.saved_intmask == 0x55aaU);
+	assert(port.saved_rid2sid[0] == 0x101U);
+
+	port.reg_linksts = 0;
+	g_fw_resume = true;
+	apple_pcie_hib_restore_noirq(&pcie, "S2R", !pcie.hw->s2r_noirq);
+	assert(port.hib_cold == true);
+	assert(port.hib_config_blocked == true);
+	assert(g_walk_calls == 1);
+
+	assert(apple_pcie_resume(&dev) == 0);
+	assert(pcie.hib_saved == false);
+	assert(port.port_up_calls == 1);
+	assert(port.hib_cold == false);
+	assert(port.hib_config_blocked == false);
+	assert(port.disconnect_calls == 0);
+	assert(port.irq_disabled == false);
+	assert(g_msleep_100_calls == 1);
+	assert(g_restore_order_idx == 2);
+	assert(g_restore_order[0] == g_root_dev.id);
+	assert(g_restore_order[1] == g_ep_dev.id);
+
+	/* 9. Power-gated (U32_MAX) and stopped (0/0) RC checks */
+	set_rc_regs(0, 0);
+	assert(apple_pcie_rc_running(&pcie) == false);
+	set_rc_regs(U32_MAX, U32_MAX);
+	assert(apple_pcie_rc_running(&pcie) == false);
+	set_rc_regs(U32_MAX, CORE_RC_STAT_READY);
+	assert(apple_pcie_rc_running(&pcie) == false);
+	set_rc_regs(CORE_RC_CTL_RUN, U32_MAX);
+	assert(apple_pcie_rc_running(&pcie) == false);
+	set_rc_regs(CORE_RC_CTL_RUN, 0);
+	assert(apple_pcie_rc_running(&pcie) == true);
+	set_rc_regs(0, CORE_RC_STAT_READY);
+	assert(apple_pcie_rc_running(&pcie) == true);
+	set_rc_regs(CORE_RC_CTL_RUN, CORE_RC_STAT_READY);
+	assert(apple_pcie_rc_running(&pcie) == true);
+
 	printf("pcie-apple-hibernate-tests: all assertions passed\n");
 	return 0;
 }
@@ -664,6 +713,10 @@ def apply_mutation(src: str, mutation: str | None) -> str:
         old = "\t\t\tif (!require_fw_resume)\n\t\t\t\tapple_pcie_tunnel_restore_irq_hw(port);"
         assert old in src
         return src.replace(old, "", 1)
+    if mutation == "rc-ctl-only":
+        old = "\treturn (ctl & CORE_RC_CTL_RUN) || (stat & CORE_RC_STAT_READY);"
+        assert old in src
+        return src.replace(old, "\treturn ctl & CORE_RC_CTL_RUN;", 1)
     raise ValueError(f"unknown mutation: {mutation}")
 
 
