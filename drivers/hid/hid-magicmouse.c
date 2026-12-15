@@ -2484,12 +2484,14 @@ static bool magicmouse_haptic_click(struct magicmouse_sc *msc,
 
 	switch (ev) {
 	case MAGICMOUSE_CLICK_PRESS:
+		magicmouse_haptic_motion_reanchor(&msc->haptic_motion);
 		hid_dbg(msc->hdev, "click at max=%u second=%u fingers=%u (threshold %u)\n",
 			sample->max_pressure, sample->second_pressure,
 			sample->active_fingers, eff_press_thr);
 		queue_work(msc->haptics->wq, &msc->haptic_press_work);
 		break;
 	case MAGICMOUSE_CLICK_RELEASE:
+		magicmouse_haptic_motion_reanchor(&msc->haptic_motion);
 		if (was_deep)
 			magicmouse_force_key(msc, false);
 		hid_dbg(msc->hdev, "release at max=%u second=%u\n",
