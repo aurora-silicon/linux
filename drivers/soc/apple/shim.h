@@ -420,7 +420,9 @@ ssize_t sep_stac_ta_command(const u8 *cmd, size_t len, u8 reply_id, u8 *reply,
 			    size_t cap, unsigned int timeout_ms);
 ssize_t sep_stac_ta_read(u8 id, u8 *buf, size_t len);
 
-int sep_ta_bio_arm(u8 mode);
+void sep_ta_bio_lock(void);
+void sep_ta_bio_unlock(void);
+int sep_ta_bio_arm_locked(u8 mode);
 void sep_ta_bio_idle(void);
 void sep_ta_bio_notify_detach(void);
 bool sep_ta_bio_is_detached(void);

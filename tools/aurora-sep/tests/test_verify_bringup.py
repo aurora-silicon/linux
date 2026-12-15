@@ -90,7 +90,21 @@ thread_local! { static MOCK: RefCell<Mock> = RefCell::new(Mock::default()); }
 mod stac_ops { pub const ACCESSORY_ID_LEN: usize = 16; }
 thread_local! { static KEYBOARD: Driver = Driver::new(false); }
 mod shim {
-    pub fn ta_bio_arm(mode: u8) -> Result<(), ()> {
+    thread_local! { pub static DETACH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    pub struct Transport;
+
+    pub fn ta_bio_lock() -> Transport {
+        super::KEYBOARD.with(|d| {
+            // Identification can update readiness before we get the transport.
+            let mut uid = d.stac_ready_uid.lock();
+            if DETACH.replace(false) {
+                *uid = None;
+            }
+        });
+        Transport
+    }
+
+    pub fn ta_bio_arm(_: &Transport, mode: u8) -> Result<(), ()> {
         // Detach must not be able to clear readiness until the send returns.
         super::KEYBOARD.with(|d| assert!(d.stac_ready_uid.0.try_borrow_mut().is_err()));
         match mode {
@@ -277,7 +291,9 @@ fn main() {
         *d.stac_ready_uid.lock() = Some([1; 16]);
         assert_eq!(d.arm_keyboard(1), Some([1; 16]));
         assert_eq!(d.arm_keyboard(2), None);
-        *d.stac_ready_uid.lock() = None;
+        shim::DETACH.set(true);
+        assert_eq!(d.arm_keyboard(0), None);
+        assert!(!shim::DETACH.get());
         assert_eq!(d.arm_keyboard(0), None);
     });
     // On a desktop, wait for both keybag provisioning and a ready

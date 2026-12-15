@@ -3596,13 +3596,15 @@ impl SepData {
         }
     }
 
-    // Detach clears readiness before the shim promotes a standby transport.
-    // Keep the UID locked through the send so a promotion cannot slip between
-    // choosing a keyboard and arming it. Never hold the lock waiting for input.
+    // Match identification and sysfs lock order. Skip the transport wait
+    // for an absent keyboard, then recheck in case detach won the race.
     fn arm_keyboard(&self, mode: u8) -> Option<[u8; stac_ops::ACCESSORY_ID_LEN]> {
+        self.stac_ready_uid.lock().as_ref()?;
+        let transport = crate::shim::ta_bio_lock();
+        // Keep both guards through the send, never through the frame wait.
         let ready = self.stac_ready_uid.lock();
         let uid = (*ready)?;
-        if let Err(e) = crate::shim::ta_bio_arm(mode) {
+        if let Err(e) = crate::shim::ta_bio_arm(&transport, mode) {
             dev_warn_ratelimited!(self.dev, "could not arm Magic Keyboard sensor ({:?})\n", e);
             return None;
         }

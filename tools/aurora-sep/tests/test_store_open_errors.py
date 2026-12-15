@@ -444,6 +444,11 @@ unsigned fixture_closes(void) { return closes; }
         rust = r'''
 #![allow(dead_code)]
 extern crate self as kernel;
+pub mod types {
+    pub type NotThreadSafe = core::marker::PhantomData<*mut ()>;
+    #[allow(non_upper_case_globals)]
+    pub const NotThreadSafe: NotThreadSafe = core::marker::PhantomData;
+}
 pub mod error {
     #[derive(Debug, PartialEq)]
     pub struct Error(pub i32);

@@ -321,7 +321,9 @@ impl Drop for BioChardev {
 
 extern "C" {
     fn sep_stac_ta_is_detached() -> bool;
-    fn sep_ta_bio_arm(mode: u8) -> c_int;
+    fn sep_ta_bio_lock();
+    fn sep_ta_bio_unlock();
+    fn sep_ta_bio_arm_locked(mode: u8) -> c_int;
     fn sep_ta_bio_idle();
     fn sep_ta_bio_notify_detach();
     fn sep_ta_bio_is_detached() -> bool;
@@ -340,9 +342,25 @@ pub(crate) const TA_BIO_IMAGE_LEN: usize = 10817;
 pub(crate) const TA_BIO_CMD_MATCH: u8 = 0x7a;
 pub(crate) const TA_BIO_CMD_ENROL: u8 = 0x7c;
 
-pub(crate) fn ta_bio_arm(mode: u8) -> Result<()> {
-    // SAFETY: C shim handles locking and checks attachment.
-    let rc = unsafe { sep_ta_bio_arm(mode) };
+/// Holds the transport mutex on the calling thread.
+pub(crate) struct TaBioGuard(kernel::types::NotThreadSafe);
+
+pub(crate) fn ta_bio_lock() -> TaBioGuard {
+    // SAFETY: The static mutex is released by the guard on this thread.
+    unsafe { sep_ta_bio_lock() };
+    TaBioGuard(kernel::types::NotThreadSafe)
+}
+
+impl Drop for TaBioGuard {
+    fn drop(&mut self) {
+        // SAFETY: Only ta_bio_lock constructs a guard and it cannot migrate.
+        unsafe { sep_ta_bio_unlock() };
+    }
+}
+
+pub(crate) fn ta_bio_arm(_guard: &TaBioGuard, mode: u8) -> Result<()> {
+    // SAFETY: The guard holds the transport mutex throughout the call.
+    let rc = unsafe { sep_ta_bio_arm_locked(mode) };
     if rc < 0 {
         Err(Error::from_errno(rc))
     } else {
