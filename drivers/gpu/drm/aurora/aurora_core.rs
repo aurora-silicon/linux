@@ -2228,7 +2228,7 @@ mod tests {
             }
         }
         let ranges = &vm::CLASSIC_RENDER_CLIENT_RANGES;
-        eqs!(vm::CLASSIC_RENDER_POOL_BYTES => 124_688 * 1024,
+        eqs!(vm::CLASSIC_RENDER_POOL_BYTES => 150_928 * 1024,
             ranges.len() => 6 + vm::CLASSIC_RENDER_SLOTS);
         for s in 0..vm::CLASSIC_RENDER_SLOTS {
             let (base, size) = *ok!(ranges.get(6 + s));
@@ -5082,6 +5082,46 @@ mod tests {
         );
     }
     #[test]
+    fn test_classic_render_slot_va_layout() {
+        let ranges = &vm::CLASSIC_RENDER_CLIENT_RANGES;
+        checks!(vm::CLASSIC_RENDER_SLOTS >= 16, vm::CLASSIC_RENDER_SLOTS.is_power_of_two());
+        checks!(vm::CLASSIC_RENDER_SLOTS * 4 < 0x80);
+        eqs!(ranges.len() => 6 + vm::CLASSIC_RENDER_SLOTS);
+        for s in 0..vm::CLASSIC_RENDER_SLOTS {
+            let (base, size) = *ok!(ranges.get(6 + s));
+            checks!(
+                base >= 0x70_2000_0000,
+                size >= 0x28_0000 + vm::CLASSIC_TILEMAP_BYTES as u64,
+                base + size <= 0x70_6000_0000
+            );
+            if s + 1 < vm::CLASSIC_RENDER_SLOTS {
+                checks!(base + size <= ok!(ranges.get(7 + s)).0);
+            }
+        }
+        let work_end = fw::CL_R_WORK_BASE_GVA
+            + (fw::CLASSIC_RENDER_MAX_PAIRS as u64) * (fw::CL_R_WORK_TOTAL_BYTES as u64);
+        checks!(work_end <= 0x70_0400_0000);
+    }
+    #[test]
+    fn test_classic_stamp_rescan_predicate() {
+        use core::sync::atomic::AtomicU32;
+        checks!(
+            !fw::classic_needs_stamp_rescan(0),
+            !fw::classic_needs_stamp_rescan(1),
+            fw::classic_needs_stamp_rescan(2),
+            fw::classic_needs_stamp_rescan(4),
+            fw::classic_needs_stamp_rescan(vm::CLASSIC_RENDER_SLOTS)
+        );
+        let step = AtomicU32::new(0);
+        // Pipelined submits keep rescanning with stepped backoff until in_flight drops to <= 1.
+        eqs!(
+            fw::next_stamp_rescan_ns(&step, fw::classic_needs_stamp_rescan(4), false) => 20_000,
+            fw::next_stamp_rescan_ns(&step, fw::classic_needs_stamp_rescan(3), true) => 8_000,
+            fw::next_stamp_rescan_ns(&step, fw::classic_needs_stamp_rescan(1), true) => 0,
+            fw::next_stamp_rescan_ns(&step, fw::classic_needs_stamp_rescan(0), false) => 0
+        );
+    }
+    #[test]
     fn test_fw_wait_timeline_leaves() {
         use kernel::dma_fence::{FenceChain, RawDmaFence};
         use shim::fence_leaves as leaves;
@@ -6650,6 +6690,12 @@ mod tests {
             self.refused.set(Some((key, error)));
             self.refused_len.set(self.refused_len.get() + 1);
         }
+        fn ring_classic(&self, ch: u32) -> Result {
+            self.ring(queue::DoorbellKey { compute: ch == 2, dm: ch, prio: 0 })
+        }
+        fn refused_classic(&self, ch: u32, error: Error) {
+            self.refused(queue::DoorbellKey { compute: ch == 2, dm: ch, prio: 0 }, error);
+        }
     }
     struct FakeQueueLock<'a>(&'a FakeMailbox);
     impl<'a> FakeQueueLock<'a> {
@@ -7001,6 +7047,93 @@ mod tests {
         }
         eqs!(mb.locks.get() => 3, mb.holds.get() => 0);
         for i in 0..3 { eqs!(mb.holds_at_lock(i) => 0); }
+    }
+    #[test]
+    fn test_classic_slot_busy_and_doorbell_batch() {
+        use queue::{may_defer_classic_doorbell as defer, DoorbellKey};
+        use vm::{
+            classic_slot_settle_step as settle, ClassicSlotSettle as S,
+            CLASSIC_SLOT_SETTLE_LIMIT_NS as LIMIT, CLASSIC_SLOT_SPIN_ITERS as SPINS,
+        };
+        // Bounded non-sleeping settle step: brief spin, then non-blocking Keep, then hard timeout.
+        eqs!(
+            settle(0, 0, LIMIT) => S::Spin,
+            settle(SPINS - 1, 0, LIMIT) => S::Spin,
+            settle(SPINS, 0, LIMIT) => S::Keep,
+            settle(SPINS, LIMIT - 1, LIMIT) => S::Keep,
+            settle(SPINS, LIMIT, LIMIT) => S::TimedOut
+        );
+
+        let cc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
+        let rc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
+        let mut rc_ts = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
+        rc_ts.has_timestamps = true;
+        // Idle or first-ever submit always rings immediately; busy same-engine chains coalesce.
+        checks!(
+            !defer(false, false, false, Some(&rc), true),
+            !defer(true, false, true, Some(&rc), true),
+            defer(true, false, false, Some(&rc), false),
+            !defer(true, false, false, Some(&rc_ts), true),
+            !defer(true, false, false, Some(&cc), true),
+            defer(true, false, false, None, true),
+            !defer(true, false, false, None, false)
+        );
+
+        let fs = DoorbellKey { compute: false, dm: 1, prio: 0 };
+        let ta = DoorbellKey { compute: false, dm: 0, prio: 0 };
+        let comp = DoorbellKey { compute: true, dm: 2, prio: 0 };
+
+        // 14-pass render.pass_chain from idle: pass 0 rings FS->TA immediately; passes 1..13
+        // coalesce into one FS->TA flush after unlock_then_ring (4 doorbells instead of 28).
+        let mb = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
+            for pass in 0..14usize {
+                let next = (pass + 1 < 14).then_some(&rc);
+                let d = defer(pass > 0, false, false, next, true);
+                db.publish_classic(1, d);
+                db.publish_classic(0, d);
+            }
+            checks!(db.is_pending());
+            eqs!(mb.rh() => (2, 1), mb.rang(0) => Some((fs, 0)), mb.rang(1) => Some((ta, 0)));
+            queue::unlock_then_ring(g, &mut db);
+            checks!(!db.is_pending(), !mb.rang_locked(2), !mb.rang_locked(3));
+            eqs!(
+                mb.rh() => (4, 0),
+                mb.rang(2) => Some((fs, 1)),
+                mb.rang(3) => Some((ta, 1))
+            );
+        }
+
+        // Pre-block flush on slot-busy + cross-engine flush ordering (FS -> TA -> Compute).
+        let mb2 = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb2), FakeQueueLock::lock(&mb2));
+            db.publish_classic(1, true);
+            db.publish_classic(0, true);
+            checks!(db.is_pending());
+            eqs!(mb2.rh() => (0, 1));
+            // Pre-block flush before yielding on ClassicSlot.
+            db.flush();
+            checks!(!db.is_pending());
+            eqs!(
+                mb2.rh() => (2, 0),
+                mb2.rang(0) => Some((fs, 1)),
+                mb2.rang(1) => Some((ta, 1))
+            );
+            // Cross-engine switch flushes pending render FS->TA before compute ch 2.
+            db.publish_classic(1, true);
+            db.publish_classic(0, true);
+            db.publish_classic(2, false);
+            checks!(!db.is_pending());
+            eqs!(
+                mb2.rh() => (5, 0),
+                mb2.rang(2) => Some((fs, 1)),
+                mb2.rang(3) => Some((ta, 1)),
+                mb2.rang(4) => Some((comp, 0))
+            );
+            queue::unlock_then_ring(g, &mut db);
+        }
     }
 
     fn fw_va(o: u64) -> u64 { 0xffff_fc20_0000_0000 | o }
@@ -8571,5 +8704,39 @@ mod tests {
                     => OpenPoolVacate::Skip
             );
         }
+    }
+
+    #[test]
+    fn test_classic_query_access_ts_barrier() {
+        use kernel::dma_fence::RawDmaFence;
+        use queue::{compute_needs_ts_barrier, ts_barrier, TsBarrier};
+        let no_qa = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS;
+        checks!(
+            compute_needs_ts_barrier(true, 0),
+            !compute_needs_ts_barrier(true, no_qa),
+            !compute_needs_ts_barrier(false, 0),
+        );
+        /* Exercise Classic attach_timestamps() -> host_timestamps_writer() -> ts_barrier(). */
+        let slot = stamp_slot!(51);
+        let (f_ts, s_ts) = ok!(slot.push(false));
+        let ts = ok!(fence::TsDropNode::new(KVec::new()));
+        checks!(slot.attach_timestamps(s_ts, Some(ts)).is_none());
+        let (f_plain, _) = ok!(slot.push(false));
+        let writer = slot.host_timestamps_writer();
+        checks!(
+            writer.as_ref().is_some_and(|w| w.raw() == f_ts.raw()),
+            matches!(
+                ts_barrier(true, core::slice::from_ref(&writer)),
+                TsBarrier::Wait(x) if x.raw() == f_ts.raw()
+            ),
+            matches!(ts_barrier(false, core::slice::from_ref(&writer)), TsBarrier::Pass),
+        );
+        eqs!(slot.retire_hardirq(s_ts, 0) => 1);
+        checks!(
+            slot.host_timestamps_writer().is_none(),
+            slot.latest_pending().as_ref().is_some_and(|f| f.raw() == f_plain.raw()),
+            matches!(ts_barrier(true, &[None]), TsBarrier::Clear),
+        );
+        slot.abort_all(ECANCELED);
     }
 }
