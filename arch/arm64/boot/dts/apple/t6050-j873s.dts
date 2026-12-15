@@ -172,6 +172,15 @@
 #define T6050_ATC1_USB4_ROUTER
 #include "t6050-peripherals.dtsi"
 #include "t6050-media.dtsi"
+#include "t6050-sep.dtsi"
+
+/*
+ * Mac mini (M5 Pro, J873s) has no Touch ID sensor; enable SEP without
+ * biometrics for /aliases/sep, hwrng, and trusted keys.
+ */
+&sep {
+	apple,no-biometric-sensor;
+};
 
 /* The headphone jack's CS42L84 on i2c2 (its pinctrl_ap reserves no ranges) */
 #include "t6050-jack.dtsi"
