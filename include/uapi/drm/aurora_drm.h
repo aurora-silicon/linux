@@ -138,6 +138,12 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS: HAL200: DRM_AURORA_PKT_COMPUTE packets
  * accept one DRM_AURORA_SUB_ATTACHMENTS sub-block (up to 16 write ranges)
  * forwarded into the hardware MCache write table.
+ *
+ * DRM_AURORA_FEAT_ZLS_DEPTH_ONLY: Classic G16G render packets accept ZLS_CTRL
+ * bit 0 for single-sample depth loads and/or stores with no colour or stencil
+ * attachment and zero tilebuffer bytes per sample. This mode can suppress
+ * colour output; userspace must exclude logical colour attachments and shader
+ * memory writes. On Classic leave bit 0 clear unless advertised.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -156,6 +162,7 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH		= 1ULL << 14,
 	DRM_AURORA_FEAT_EXACT_RENDER_PRIOR		= 1ULL << 15,
 	DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS		= 1ULL << 16,
+	DRM_AURORA_FEAT_ZLS_DEPTH_ONLY			= 1ULL << 17,
 };
 
 enum drm_aurora_sched_tier {
