@@ -218,6 +218,10 @@ macro_rules! asahi_of_device_table {
                     ProbeConfig::G17M5
                 ),
                 (
+                    of::DeviceId::new(c"apple,agx-t6050"),
+                    ProbeConfig::G17M5
+                ),
+                (
                     of::DeviceId::new(c"apple,agx-g17s"),
                     ProbeConfig::G17M5
                 ),
@@ -995,7 +999,8 @@ impl AsahiPlatformDriver {
         let probe = g17::power_for_probe(pdev.as_ref())?;
         let res = regs::G17Resources::new(pdev)?;
         let id = res.get_g17_id()?;
-        // Every T6050 board binds gpu,t6050. Let the ID registers choose its configuration.
+        // Every T6050 board binds gpu,t6050, apple,agx-t6050, or apple,agx-g17s. Let the ID registers
+        // choose the configuration.
         let cfg = cfg.or_else(|| hw::t6050::config(&id)).ok_or_else(|| {
             dev_err!(pdev.as_ref(), "No M5 configuration for GPU variant {:#x} with {} dies\n",
                 id.variant, id.num_dies);
