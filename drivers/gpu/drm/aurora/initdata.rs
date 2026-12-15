@@ -14,7 +14,8 @@ use crate::chip::{
     PAGE_SIZE,
 };
 use crate::uat::{
-    Uat, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
+    Uat, PTE_FW_CACHED_RW, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW,
+    PTE_GPU_SHARED_RW,
 };
 
 macro_rules! wr {
@@ -33,6 +34,37 @@ pub(crate) const CLASSIC_LOWER_UMA_VA: u64 = 0x70_0000_0000;
 pub(crate) const CLASSIC_LOWER_PARAM_VA: u64 = 0x70_0000_8000;
 pub(crate) const CLASSIC_LOG_BUF_SIZE: usize = 0x10000;
 pub(crate) const CLASSIC_PRIV_CLUSTER_SIZE: usize = 0x100000;
+pub(crate) const CLASSIC_ACTIVITY_OFF: usize = 0x2c000;
+pub(crate) const CLASSIC_SUBMIT_RING_OFF: usize = 0x34000;
+pub(crate) const CLASSIC_SUBMIT_RING_BYTES: usize = 12 * 0x2000;
+
+/// Per-page UAT attributes for the Classic 27.2 `priv_cluster` buffer.
+///
+/// The three engine activity blocks (`+0x2c000..+0x30000`) are initialized once before boot and
+/// mapped ASC-cached (`PTE_FW_CACHED_RW`), matching `g16/initdata.rs`. On G16 (`!is_g15_abi`,
+/// state-block TX layout where producers live in the uncached state blocks at `+0x400`), the
+/// page-aligned 12 submit rings (`+0x34000..+0x4c000`) are also mapped ASC-cached while the fault
+/// activity page (`+0x30000`) and all host-polled control/event/log/stats/fwdata pages stay
+/// uncached (`PTE_FW_SHARED_RW`).
+pub(crate) const fn classic_priv_cluster_pte(is_g15_abi: bool, page: usize) -> u64 {
+    let off = page * PAGE_SIZE;
+    if off == CLASSIC_ACTIVITY_OFF
+        || (!is_g15_abi
+            && off >= CLASSIC_SUBMIT_RING_OFF
+            && off < CLASSIC_SUBMIT_RING_OFF + CLASSIC_SUBMIT_RING_BYTES)
+    {
+        PTE_FW_CACHED_RW
+    } else {
+        PTE_FW_SHARED_RW
+    }
+}
+
+const _: () = {
+    assert!(CLASSIC_ACTIVITY_OFF % PAGE_SIZE == 0);
+    assert!(CLASSIC_SUBMIT_RING_OFF % PAGE_SIZE == 0);
+    assert!(CLASSIC_SUBMIT_RING_BYTES % PAGE_SIZE == 0);
+    assert!(CLASSIC_SUBMIT_RING_OFF + CLASSIC_SUBMIT_RING_BYTES <= 0x4c000);
+};
 
 pub(crate) const LOW_PB_DESCRIPTORS: u64 = 0x70_0183_8000;
 pub(crate) const LOW_PAGE_POOL_DESCRIPTORS: u64 = 0x70_0184_0000;
@@ -1432,7 +1464,7 @@ pub(crate) fn populate_classic_bundle(
 
     for i in 0..12usize {
         let st_va = pva + 0x400 + (i as u64) * 0x40;
-        let rg_va = pva + 0x31000 + (i as u64) * 0x2000;
+        let rg_va = pva + (CLASSIC_SUBMIT_RING_OFF + i * 0x2000) as u64;
         let o = rt + 0x20 + i * 0x20;
         wr!(bundle;
             q o => st_va, q o + 8 => st_va + comp_off,

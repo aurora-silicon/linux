@@ -104,39 +104,82 @@ macro_rules! fw_work_cb {
     };
 }
 
-pub(crate) const CL_PIPE_SCRATCH_BYTES: usize = 0x5000;
+pub(crate) const CL_PIPE_SCRATCH_BYTES: usize = 0x8000;
+/* Page 0 (0x0000..0x4000, uncached): host-polled/updated stamp, threshold, and qstate. */
 pub(crate) const CL_USER_STAMP_OFF: usize = 0x0000;
-pub(crate) const CL_FW_STAMP_OFF: usize = 0x0040;
 pub(crate) const CL_THRESHOLD_OFF: usize = 0x0080;
 pub(crate) const CL_QSTATE_OFF: usize = 0x0100;
-pub(crate) const CL_JOB_LIST_OFF: usize = 0x0180;
-pub(crate) const CL_RING_OFF: usize = 0x0200;
-pub(crate) const CL_NOTIFIER_OFF: usize = 0x1000;
-pub(crate) const CL_QINFO_OFF: usize = 0x2000;
+/* Page 1 (0x4000..0x8000, ASC-cached): firmware-owned notifier, fw_stamp, job_list, qinfo. */
+pub(crate) const CL_NOTIFIER_OFF: usize = 0x4000;
+pub(crate) const CL_FW_STAMP_OFF: usize = 0x5000;
+pub(crate) const CL_JOB_LIST_OFF: usize = 0x5080;
+pub(crate) const CL_QINFO_OFF: usize = 0x5800;
+/* Separate coherent ASC-cached ring page (`ClassicCompPipe::cring`). */
+pub(crate) const CL_RING_OFF: usize = 0x0000;
 pub(crate) const CL_WORK_SLOTS: usize = 32;
 pub(crate) const CL_WORK_SLOT_STRIDE: usize = 0x4000;
 pub(crate) const CL_WORK_TOTAL_BYTES: usize = CL_WORK_SLOTS * CL_WORK_SLOT_STRIDE;
 
-pub(crate) const CL_R_GRAPH_BYTES: usize = 0x9000;
+pub(crate) const CL_R_GRAPH_BYTES: usize = 0x10000;
+/* Page 0 (0x0000..0x4000, uncached): stamps, threshold, qstates, TA notifier. */
 pub(crate) const CL_R_TA_USER_STAMP_OFF: usize = 0x0000;
 pub(crate) const CL_R_FS_USER_STAMP_OFF: usize = 0x0040;
 pub(crate) const CL_R_TA_FW_STAMP_OFF: usize = 0x0080;
-pub(crate) const CL_R_FS_FW_STAMP_OFF: usize = 0x00c0;
 pub(crate) const CL_R_THRESHOLD_OFF: usize = 0x0100;
 pub(crate) const CL_R_TA_QSTATE_OFF: usize = 0x0140;
 pub(crate) const CL_R_FS_QSTATE_OFF: usize = 0x01c0;
-pub(crate) const CL_R_TA_JOB_LIST_OFF: usize = 0x0240;
-pub(crate) const CL_R_FS_JOB_LIST_OFF: usize = 0x0280;
-pub(crate) const CL_R_TA_RING_OFF: usize = 0x1000;
-pub(crate) const CL_R_FS_RING_OFF: usize = 0x1800;
 pub(crate) const CL_R_TA_NOTIFIER_OFF: usize = 0x2000;
-pub(crate) const CL_R_FS_NOTIFIER_OFF: usize = 0x3000;
-pub(crate) const CL_R_TA_QINFO_OFF: usize = 0x4000;
-pub(crate) const CL_R_FS_QINFO_OFF: usize = 0x6800;
+/* Pages 1..3 (0x4000..0x10000, ASC-cached): FS notifier, FS fw_stamp, job_lists, TA/FS qinfo. */
+pub(crate) const CL_R_FS_NOTIFIER_OFF: usize = 0x4000;
+pub(crate) const CL_R_FS_FW_STAMP_OFF: usize = 0x5000;
+pub(crate) const CL_R_TA_JOB_LIST_OFF: usize = 0x5080;
+pub(crate) const CL_R_FS_JOB_LIST_OFF: usize = 0x50c0;
+pub(crate) const CL_R_TA_QINFO_OFF: usize = 0x8000;
+pub(crate) const CL_R_FS_QINFO_OFF: usize = 0xc000;
+/* Separate coherent ASC-cached ring page (`ClassicRenderPipe::rring`). */
+pub(crate) const CL_R_TA_RING_OFF: usize = 0x0000;
+pub(crate) const CL_R_FS_RING_OFF: usize = 0x0800;
 pub(crate) const CL_R_WORK_BASE_GVA: u64 = 0x70_0200_0000;
 pub(crate) const CL_R_WORK_SLOT_STRIDE: usize = 0x8000;
 pub(crate) const CL_R_WORK_TOTAL_BYTES: usize =
     crate::vm::CLASSIC_RENDER_SLOTS * CL_R_WORK_SLOT_STRIDE;
+
+pub(crate) const fn classic_cgraph_pte(page: usize) -> u64 {
+    if page == 0 { PTE_GPU_FW_SHARED_RW } else { PTE_FW_CACHED_RW }
+}
+
+pub(crate) const fn classic_rgraph_pte(page: usize) -> u64 {
+    if page == 0 { PTE_GPU_FW_SHARED_RW } else { PTE_FW_CACHED_RW }
+}
+
+const _: () = {
+    assert!(CL_USER_STAMP_OFF < PAGE_SIZE);
+    assert!(CL_THRESHOLD_OFF < PAGE_SIZE);
+    assert!(CL_QSTATE_OFF + 0x80 <= PAGE_SIZE);
+    assert!(CL_NOTIFIER_OFF >= PAGE_SIZE && CL_NOTIFIER_OFF + 0x1000 <= CL_FW_STAMP_OFF);
+    assert!(CL_FW_STAMP_OFF + 0x40 <= CL_JOB_LIST_OFF);
+    assert!(CL_JOB_LIST_OFF + 0x40 <= CL_QINFO_OFF);
+    assert!(CL_QINFO_OFF + 0x24c0 <= CL_PIPE_SCRATCH_BYTES);
+    assert!(CL_RING_OFF + 256 * 8 <= PAGE_SIZE);
+
+    assert!(CL_R_TA_USER_STAMP_OFF < PAGE_SIZE);
+    assert!(CL_R_FS_USER_STAMP_OFF < PAGE_SIZE);
+    assert!(CL_R_TA_FW_STAMP_OFF < PAGE_SIZE);
+    assert!(CL_R_THRESHOLD_OFF + 0x18 <= PAGE_SIZE);
+    assert!(CL_R_TA_QSTATE_OFF + 0x80 <= PAGE_SIZE);
+    assert!(CL_R_FS_QSTATE_OFF + 0x80 <= PAGE_SIZE);
+    assert!(CL_R_TA_NOTIFIER_OFF + 0x1000 <= PAGE_SIZE);
+    assert!(
+        CL_R_FS_NOTIFIER_OFF >= PAGE_SIZE && CL_R_FS_NOTIFIER_OFF + 0x1000 <= CL_R_FS_FW_STAMP_OFF
+    );
+    assert!(CL_R_FS_FW_STAMP_OFF + 0x40 <= CL_R_TA_JOB_LIST_OFF);
+    assert!(CL_R_TA_JOB_LIST_OFF + 0x40 <= CL_R_FS_JOB_LIST_OFF);
+    assert!(CL_R_FS_JOB_LIST_OFF + 0x40 <= CL_R_TA_QINFO_OFF);
+    assert!(CL_R_TA_QINFO_OFF + 0x24c0 <= CL_R_FS_QINFO_OFF);
+    assert!(CL_R_FS_QINFO_OFF + 0x24c0 <= CL_R_GRAPH_BYTES);
+    assert!(CL_R_TA_RING_OFF + 256 * 8 <= CL_R_FS_RING_OFF);
+    assert!(CL_R_FS_RING_OFF + 256 * 8 <= PAGE_SIZE);
+};
 
 pub(crate) const CLASSIC_DRAIN_POLL_US: i64 = 250;
 
@@ -144,6 +187,7 @@ pub(crate) struct ClassicCompPipe {
     pub(crate) qid: u32,
     pub(crate) event_id: u32,
     pub(crate) fw_scratch: FwObj,
+    pub(crate) cring: FwObj,
     pub(crate) work_obj: FwObj,
     pub(crate) work_gva: u64,
     pub(crate) head: u32,
@@ -159,6 +203,7 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) ta_event_id: u32,
     pub(crate) fs_event_id: u32,
     pub(crate) rgraph: FwObj,
+    pub(crate) rring: FwObj,
     pub(crate) rwork: FwObj,
     pub(crate) rwork_gva: u64,
     pub(crate) ta_head: u32,
@@ -1927,6 +1972,14 @@ impl FwPool {
         })
     }
 
+    pub(crate) fn alloc_raw_wc_pages(
+        self: &Arc<Self>, req_size: usize, sync: bool, attr_for: impl FnMut(usize) -> u64,
+    ) -> Result<FwObj> {
+        self.alloc_raw_inner(req_size, true, None, sync, |u, r, p| {
+            u.map_kernel_fw_pages_with(r, p, attr_for)
+        })
+    }
+
     pub(crate) fn alloc_raw_wc_with(
         self: &Arc<Self>, req_size: usize, family: CachedFamily, sync: bool,
         attr_for: impl FnMut(usize) -> u64,
@@ -3236,7 +3289,7 @@ pub(crate) struct Firmware {
     #[pin]
     wedge_target: Mutex<Option<ARef<crate::driver::AuroraDrmDevice>>>,
     #[pin]
-    classic_boot_graph: Mutex<Option<FwObj>>,
+    classic_boot_graph: Mutex<Option<(FwObj, FwObj)>>,
     #[pin]
     classic_base_bound: Mutex<ScsBinding>,
     #[pin]
@@ -3673,7 +3726,11 @@ impl Firmware {
         let fwctl = wc(0x4000, PTE_FW_SHARED_RW)?;
         let log_buf = wc(initdata::CLASSIC_LOG_BUF_SIZE, PTE_FW_SHARED_RW)?;
         let bundle = wc(0x8000, PTE_FW_CACHED_RW)?;
-        let priv_cluster = wc(initdata::CLASSIC_PRIV_CLUSTER_SIZE, PTE_FW_SHARED_RW)?;
+        let is_g15_abi = self.spec.is_classic_g15();
+        let priv_cluster = self.pool.alloc_raw_wc_pages(
+            initdata::CLASSIC_PRIV_CLUSTER_SIZE, true,
+            |pg| initdata::classic_priv_cluster_pte(is_g15_abi, pg),
+        )?;
         let hwdata_b = wc(0x8000, PTE_FW_SHARED_RW)?;
         let policy = wc(0x4000, PTE_FW_SHARED_RW)?;
         let lower_uma = wc(0x8000, PTE_GPU_FW_SHARED_RW)?;
@@ -4202,20 +4259,23 @@ impl Firmware {
     }
 
     fn register_classic_context(&self, is_g15s: bool) -> Result {
+        let sched_ctx = self.pool.alloc_raw(PAGE_SIZE, PTE_FW_CACHED_RW, true)?;
         let reg = self.pool.alloc_raw_wc(0x10000, PTE_FW_SHARED_RW, true)?;
         let base_va = reg.gpu_va;
-        let sched_ctx_va = base_va;
+        let sched_ctx_va = sched_ctx.gpu_va;
         let qstate_va = base_va + 0x0100;
         let job_list_va = base_va + 0x0200;
         let zero_va = base_va + 0x0300;
         let barrier_va = base_va + 0x0400;
         let ring_va = base_va + 0x0800;
         let qinfo_va = base_va + 0x2000;
-        // SAFETY: `reg.cpu` is a 64 KiB coherent DMA allocation.
+        // SAFETY: `sched_ctx.cpu` is 16 KiB and `reg.cpu` is a 64 KiB DMA allocation.
         unsafe {
+            let sbuf = core::slice::from_raw_parts_mut(sched_ctx.cpu, PAGE_SIZE);
+            sbuf.fill(0);
+            crate::cmd::encode_classic_sched_ctx(&mut sbuf[0x0000..0x0038]);
             let buf = core::slice::from_raw_parts_mut(reg.cpu, 0x10000);
             buf.fill(0);
-            crate::cmd::encode_classic_sched_ctx(&mut buf[0x0000..0x0038]);
             put_u32(buf, 0x0100 + 0x50, 256); /* qstate.CAP */
             put_u64(buf, 0x0200 + 0x08, job_list_va); /* job_list.SELF */
             put_u32(buf, 0x0400, 4); /* BARRIER op */
@@ -4228,6 +4288,7 @@ impl Firmware {
                 qinfo_va, sched_ctx_va,
             );
         }
+        sched_ctx.clean_all();
         reg.clean_all();
         // SAFETY: `reg.cpu` is valid; publish qstate.WRITE = 1 after ring[0].
         unsafe {
@@ -4239,15 +4300,16 @@ impl Firmware {
         let mut ctx_word = 0u32;
         self.poll_boot(2000, 1000, || {
             self.drain_events_hardirq();
+            sched_ctx.sync_for_cpu(0, 64);
             shim::flush_inval_range(reg.cpu, 0x200);
-            // SAFETY: `reg.cpu` covers sched_ctx (+0x0000) and qstate (+0x0100).
-            let (ctx, qread) = unsafe { (rd_u32(reg.cpu), rd_u32(reg.cpu.add(0x0130))) };
+            // SAFETY: `sched_ctx.cpu` covers word 0 and `reg.cpu` covers qstate (+0x0100).
+            let (ctx, qread) = unsafe { (rd_u32(sched_ctx.cpu), rd_u32(reg.cpu.add(0x0130))) };
             ctx_word = ctx;
             (ctx & 0xff) != 0xff && ((ctx >> 8) & 0xff) != 0xff
                 && ((ctx >> 16) & 0xff) == 4 && qread == 1
         })?;
         self.classic_sched_ctx_va.store(sched_ctx_va, Ordering::Release);
-        *self.classic_boot_graph.lock() = Some(reg);
+        *self.classic_boot_graph.lock() = Some((reg, sched_ctx));
         if let Some(dev) = self.dev() {
             dev_info!(
                 dev, "Classic 27.2 scheduler context registered (sched_ctx={:#x}, state={:#x})\n",
@@ -5918,7 +5980,7 @@ impl Firmware {
         let mut tx = self.classic_tx.lock();
         let ch = room.take(&mut tx.reserved);
         let st_off = 0x400 + ch * 0x40;
-        let rg_off = 0x31000 + ch * 0x2000;
+        let rg_off = initdata::CLASSIC_SUBMIT_RING_OFF + ch * 0x2000;
         let prod = tx.prod[ch] & 0xff;
         let rec_off = rg_off + ring_hdr + (prod as usize) * 0x18;
         // SAFETY: offsets are inside `priv_cluster` (`CLASSIC_PRIV_CLUSTER_SIZE` bytes).
@@ -6681,6 +6743,19 @@ impl Firmware {
         &self, size: usize, lower_gva: u64,
     ) -> Result<FwObj> {
         let mut obj = self.pool.alloc_raw_wc(size, PTE_GPU_FW_SHARED_RW, false)?;
+        self.uat.map_lower_fw_pages(lower_gva, &obj.pages, PTE_GPU_FW_SHARED_RW)?;
+        obj.lower_va = lower_gva;
+        Ok(obj)
+    }
+
+    pub(crate) fn alloc_fw_obj_coherent_fw_cached_nosync(&self, size: usize) -> Result<FwObj> {
+        self.pool.alloc_nosync(size, PTE_FW_CACHED_RW)
+    }
+
+    pub(crate) fn alloc_fw_obj_with_lower_fw_cached_nosync(
+        &self, size: usize, lower_gva: u64,
+    ) -> Result<FwObj> {
+        let mut obj = self.pool.alloc_nosync(size, PTE_FW_CACHED_RW)?;
         self.uat.map_lower_fw_pages(lower_gva, &obj.pages, PTE_GPU_FW_SHARED_RW)?;
         obj.lower_va = lower_gva;
         Ok(obj)
@@ -7745,17 +7820,21 @@ impl Firmware {
         let is_g15_abi = self.spec.is_classic_g15();
         let event_id = 15 + qid;
         let work_gva = 0x70_0010_0000 + u64::from(qid) * (CL_WORK_TOTAL_BYTES as u64);
-        let fw_scratch = self.alloc_fw_obj_wc_nosync(CL_PIPE_SCRATCH_BYTES, true)?;
-        let work_obj = self.alloc_fw_obj_with_lower_nosync(CL_WORK_TOTAL_BYTES, work_gva)?;
+        let fw_scratch = self.pool.alloc_raw_wc_pages(
+            CL_PIPE_SCRATCH_BYTES, false, classic_cgraph_pte,
+        )?;
+        let cring = self.alloc_fw_obj_coherent_fw_cached_nosync(PAGE_SIZE)?;
+        let work_obj =
+            self.alloc_fw_obj_with_lower_fw_cached_nosync(CL_WORK_TOTAL_BYTES, work_gva)?;
         self.sync_and_tlbi_fw();
         let base = fw_scratch.gpu_va;
         let threshold_va = base + CL_THRESHOLD_OFF as u64;
         let qstate_va = base + CL_QSTATE_OFF as u64;
         let job_list_va = base + CL_JOB_LIST_OFF as u64;
-        let ring_va = base + CL_RING_OFF as u64;
+        let ring_va = cring.gpu_va + CL_RING_OFF as u64;
         let qinfo_va = base + CL_QINFO_OFF as u64;
         let sched_ctx_va = self.classic_sched_ctx_va();
-        // SAFETY: `fw_scratch.cpu` covers `CL_PIPE_SCRATCH_BYTES` (`0x5000`) bytes.
+        // SAFETY: `fw_scratch.cpu` covers `CL_PIPE_SCRATCH_BYTES` (`0x8000`) bytes.
         unsafe {
             let s = core::slice::from_raw_parts_mut(fw_scratch.cpu, CL_PIPE_SCRATCH_BYTES);
             put_u64(s, CL_THRESHOLD_OFF, 1);
@@ -7774,10 +7853,11 @@ impl Firmware {
             );
         }
         fw_scratch.clean_range(0, CL_PIPE_SCRATCH_BYTES);
+        cring.clean_all();
         Ok(KBox::new(
             ClassicCompPipe {
-                qid, event_id, fw_scratch, work_obj, work_gva, head: 0, submitted: 0, stamp_base: 0,
-                last_target: 0, last_rgen: 0, registered: false,
+                qid, event_id, fw_scratch, cring, work_obj, work_gva, head: 0, submitted: 0,
+                stamp_base: 0, last_target: 0, last_rgen: 0, registered: false,
             },
             GFP_KERNEL,
         )?)
@@ -7818,10 +7898,14 @@ impl Firmware {
             let (ta_event_id, fs_event_id) = if pair_id < 8 {
                 (0x70 + 2 * pair_id, 0x71 + 2 * pair_id)
             } else { (0x58 + 2 * (pair_id - 8), 0x59 + 2 * (pair_id - 8)) };
-            let rgraph = self.alloc_fw_obj_wc_nosync(CL_R_GRAPH_BYTES, true)?;
+            let rgraph = self.pool.alloc_raw_wc_pages(
+                CL_R_GRAPH_BYTES, false, classic_rgraph_pte,
+            )?;
+            let rring = self.alloc_fw_obj_coherent_fw_cached_nosync(PAGE_SIZE)?;
             let rwork_gva =
                 CL_R_WORK_BASE_GVA + u64::from(pair_id) * (CL_R_WORK_TOTAL_BYTES as u64);
-            let rwork = self.alloc_fw_obj_with_lower_nosync(CL_R_WORK_TOTAL_BYTES, rwork_gva)?;
+            let rwork =
+                self.alloc_fw_obj_with_lower_fw_cached_nosync(CL_R_WORK_TOTAL_BYTES, rwork_gva)?;
             self.sync_and_tlbi_fw();
             let rbase = rgraph.gpu_va;
             let r_thresh_va = rbase + CL_R_THRESHOLD_OFF as u64;
@@ -7829,12 +7913,12 @@ impl Firmware {
             let fs_qs_va = rbase + CL_R_FS_QSTATE_OFF as u64;
             let ta_jl_va = rbase + CL_R_TA_JOB_LIST_OFF as u64;
             let fs_jl_va = rbase + CL_R_FS_JOB_LIST_OFF as u64;
-            let ta_rg_va = rbase + CL_R_TA_RING_OFF as u64;
-            let fs_rg_va = rbase + CL_R_FS_RING_OFF as u64;
+            let ta_rg_va = rring.gpu_va + CL_R_TA_RING_OFF as u64;
+            let fs_rg_va = rring.gpu_va + CL_R_FS_RING_OFF as u64;
             let ta_qi_va = rbase + CL_R_TA_QINFO_OFF as u64;
             let fs_qi_va = rbase + CL_R_FS_QINFO_OFF as u64;
             let sched_ctx_va = self.classic_sched_ctx_va();
-            // SAFETY: `rgraph.cpu` covers `CL_R_GRAPH_BYTES` (`0x9000`) bytes.
+            // SAFETY: `rgraph.cpu` covers `CL_R_GRAPH_BYTES` (`0x10000`) bytes.
             unsafe {
                 let rs = core::slice::from_raw_parts_mut(rgraph.cpu, CL_R_GRAPH_BYTES);
                 put_u64(rs, CL_R_THRESHOLD_OFF, 2);
@@ -7861,9 +7945,10 @@ impl Firmware {
                 );
             }
             rgraph.clean_all();
+            rring.clean_all();
             Ok(KBox::new(
                 ClassicRenderPipe {
-                    pair_id, ta_event_id, fs_event_id, rgraph, rwork, rwork_gva, ta_head: 0,
+                    pair_id, ta_event_id, fs_event_id, rgraph, rring, rwork, rwork_gva, ta_head: 0,
                     fs_head: 0, submitted: 0, stamp_base: 0, last_target: 0, last_rgen: 0,
                     slot_target: [0; crate::vm::CLASSIC_RENDER_SLOTS],
                     slot_ta_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],

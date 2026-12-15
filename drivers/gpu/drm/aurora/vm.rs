@@ -2955,13 +2955,13 @@ impl Vm {
         let uma_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
 
         let uma_aux_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, true)?;
-        let uma_desc_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+        let uma_desc_fw = fw.alloc_fw_obj_coherent_fw_cached_nosync(PAGE_SIZE)?;
         let uma_submitted_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
         let pb_pages_fw = fw.alloc_fw_obj_wc_nosync(0x8000, true)?;
-        let pb_blocks_fw = fw.alloc_fw_obj_wc_nosync(0x8000, false)?;
+        let pb_blocks_fw = fw.alloc_fw_obj_coherent_fw_cached_nosync(0x8000)?;
         let pb_ring_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
         let pb_counter_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
-        let pb_mgr_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+        let pb_mgr_fw = fw.alloc_fw_obj_coherent_fw_cached_nosync(PAGE_SIZE)?;
 
         let mut slots: KVec<ClassicRenderPassSlot> =
             KVec::with_capacity(CLASSIC_RENDER_SLOTS, GFP_KERNEL)?;

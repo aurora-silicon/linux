@@ -8035,6 +8035,32 @@ mod tests {
             assert!(ea <= initdata::CLASSIC_PRIV_CLUSTER_SIZE);
             for &(sb, lb) in &regions[i + 1..] { assert!(ea <= sb || sb + lb <= sa); }
         }
+        assert_eq!(bo(0x38), initdata::CLASSIC_SUBMIT_RING_OFF);
+        for pg in 0..(initdata::CLASSIC_PRIV_CLUSTER_SIZE / chip::PAGE_SIZE) {
+            let off = pg * chip::PAGE_SIZE;
+            let submit_end =
+                initdata::CLASSIC_SUBMIT_RING_OFF + initdata::CLASSIC_SUBMIT_RING_BYTES;
+            let g16_want = if off == initdata::CLASSIC_ACTIVITY_OFF
+                || (off >= initdata::CLASSIC_SUBMIT_RING_OFF && off < submit_end)
+            {
+                uat::PTE_FW_CACHED_RW
+            } else {
+                uat::PTE_FW_SHARED_RW
+            };
+            let g15_want = if off == initdata::CLASSIC_ACTIVITY_OFF {
+                uat::PTE_FW_CACHED_RW
+            } else {
+                uat::PTE_FW_SHARED_RW
+            };
+            assert_eq!(initdata::classic_priv_cluster_pte(false, pg), g16_want);
+            assert_eq!(initdata::classic_priv_cluster_pte(true, pg), g15_want);
+        }
+        assert_eq!(fw::classic_cgraph_pte(0), uat::PTE_GPU_FW_SHARED_RW);
+        assert_eq!(fw::classic_cgraph_pte(1), uat::PTE_FW_CACHED_RW);
+        assert_eq!(fw::classic_rgraph_pte(0), uat::PTE_GPU_FW_SHARED_RW);
+        for pg in 1..(fw::CL_R_GRAPH_BYTES / chip::PAGE_SIZE) {
+            assert_eq!(fw::classic_rgraph_pte(pg), uat::PTE_FW_CACHED_RW);
+        }
     }
 
     #[test]

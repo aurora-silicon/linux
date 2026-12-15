@@ -6068,19 +6068,20 @@ impl Queue {
         cwork.clean_range_nodsb(cw_off, 0xc00);
         cwork.clean_range_nodsb(cs_off, 0x300);
         let mut c_head = pipe.head;
+        let cring = &pipe.cring;
         if let Some((fs_user_stamp_va, fs_target, fs_ev, fs_had_initbm)) = prior_render_bar {
             let initbm = is_g15_abi || fs_had_initbm || self.fw.classic_initbm_in_flight();
-            // SAFETY: `cb_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `CL_RING_OFF` is a 256-entry ring.
+            // SAFETY: `cb_off + 0x40 <= CL_WORK_TOTAL_BYTES` and `cring` holds the 256-entry ring.
             unsafe {
                 push_classic_barrier(
-                    cwork, cb_off, scratch.cpu, CL_RING_OFF, &mut c_head,
+                    cwork, cb_off, cring.cpu, CL_RING_OFF, &mut c_head,
                     fs_user_stamp_va, fs_target, fs_ev, target_stamp, initbm,
                 );
             }
         }
-        // SAFETY: ring, threshold, and qstate offsets lie inside `fw_scratch`.
+        // SAFETY: `cring` holds the ring; threshold and qstate offsets lie inside `fw_scratch`.
         unsafe {
-            push_classic_ring(scratch.cpu, CL_RING_OFF, &mut c_head, work_fw_va);
+            push_classic_ring(cring.cpu, CL_RING_OFF, &mut c_head, work_fw_va);
             pipe.head = c_head;
             core::ptr::write_volatile(
                 scratch.cpu.add(CL_THRESHOLD_OFF).cast::<u32>(), (stamp_val as u32).to_le(),
@@ -6531,6 +6532,7 @@ impl Queue {
         let pipe: &mut crate::fw::ClassicRenderPipe = &mut st.pipe;
         if reset_changed { pipe.slot_target = [0; CLASSIC_RENDER_SLOTS]; }
         let rg = &pipe.rgraph;
+        let rring = &pipe.rring;
         let rw = &pipe.rwork;
         let mark = RenderMark {
             seq: cmd.rseq, pair: 0, kick: stamp_val, stamp: u64::from(pipe.pair_id),
@@ -6624,7 +6626,7 @@ impl Queue {
                 // SAFETY: `ta_bar_off + 0x80 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
                 unsafe {
                     push_classic_barrier(
-                        rw, ta_bar_off + 0x40, rg.cpu, CL_R_TA_RING_OFF, &mut ta_head,
+                        rw, ta_bar_off + 0x40, rring.cpu, CL_R_TA_RING_OFF, &mut ta_head,
                         va, target, ev, target_stamp, true,
                     );
                 }
@@ -6632,9 +6634,9 @@ impl Queue {
             }
         }
         if acq.init_buffer {
-            // SAFETY: `CL_R_TA_RING_OFF` is a 256-entry ring inside `rg`.
+            // SAFETY: `CL_R_TA_RING_OFF` is a 256-entry ring inside `rring`.
             unsafe {
-                push_classic_ring(rg.cpu, CL_R_TA_RING_OFF, &mut ta_head, acq.scene_fw + 0x300);
+                push_classic_ring(rring.cpu, CL_R_TA_RING_OFF, &mut ta_head, acq.scene_fw + 0x300);
             }
         }
         if !acq.init_buffer && render_in_flight
@@ -6642,7 +6644,7 @@ impl Queue {
             // SAFETY: `ta_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
             unsafe {
                 push_classic_barrier(
-                    rw, ta_bar_off, rg.cpu, CL_R_TA_RING_OFF, &mut ta_head,
+                    rw, ta_bar_off, rring.cpu, CL_R_TA_RING_OFF, &mut ta_head,
                     rrefs.fw_stamp[1], prev_fs_target, pipe.fs_event_id, target_stamp, initbm_live,
                 );
             }
@@ -6652,16 +6654,16 @@ impl Queue {
                 // SAFETY: `ta_bar_off + 0x80 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
                 unsafe {
                     push_classic_barrier(
-                        rw, ta_bar_off + 0x40, rg.cpu, CL_R_TA_RING_OFF, &mut ta_head,
+                        rw, ta_bar_off + 0x40, rring.cpu, CL_R_TA_RING_OFF, &mut ta_head,
                         va, target, ev, target_stamp, acq.init_buffer || initbm_live,
                     );
                 }
                 ta_waited_compute = true;
             }
         }
-        // SAFETY: `CL_R_TA_RING_OFF`, `CL_R_THRESHOLD_OFF`, & `CL_R_TA_QSTATE_OFF` lie inside `rg`.
+        // SAFETY: `CL_R_TA_RING_OFF` lies in `rring`; threshold and qstate lie in `rg`.
         unsafe {
-            push_classic_ring(rg.cpu, CL_R_TA_RING_OFF, &mut ta_head, prefs.ta_work);
+            push_classic_ring(rring.cpu, CL_R_TA_RING_OFF, &mut ta_head, prefs.ta_work);
             pipe.ta_head = ta_head;
             core::ptr::write_volatile(
                 rg.cpu.add(CL_R_THRESHOLD_OFF).cast::<u32>(), (stamp_val as u32).to_le(),
@@ -6681,16 +6683,16 @@ impl Queue {
                 // SAFETY: `fs_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`; FS ring has 256 entries.
                 unsafe {
                     push_classic_barrier(
-                        rw, fs_bar_off, rg.cpu, CL_R_FS_RING_OFF, &mut fs_head,
+                        rw, fs_bar_off, rring.cpu, CL_R_FS_RING_OFF, &mut fs_head,
                         va, target, ev, target_stamp, acq.init_buffer || initbm_live,
                     );
                 }
             }
         }
-        // SAFETY: `CL_R_FS_RING_OFF` & `CL_R_FS_QSTATE_OFF` lie inside `rg`.
+        // SAFETY: `CL_R_FS_RING_OFF` lies in `rring`; `CL_R_FS_QSTATE_OFF` lies in `rg`.
         unsafe {
-            push_classic_ring(rg.cpu, CL_R_FS_RING_OFF, &mut fs_head, acq.scene_fw + 0x340);
-            push_classic_ring(rg.cpu, CL_R_FS_RING_OFF, &mut fs_head, prefs.fs_work);
+            push_classic_ring(rring.cpu, CL_R_FS_RING_OFF, &mut fs_head, acq.scene_fw + 0x340);
+            push_classic_ring(rring.cpu, CL_R_FS_RING_OFF, &mut fs_head, prefs.fs_work);
             pipe.fs_head = fs_head;
             shim::dsb_sy();
             core::ptr::write_volatile(
