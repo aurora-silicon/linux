@@ -4,7 +4,7 @@
 //! direct lockless doorbell submission, and hard-IRQ event retirement.
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use kernel::bindings;
 use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
 use kernel::error::to_result;
@@ -3318,6 +3318,7 @@ pub(crate) struct Firmware {
     stage_a_saved_ps: AtomicU32,
     sleep_paused: AtomicBool,
     sleep_epoch: AtomicU64,
+    hib_state: AtomicU8,
 }
 
 pub(crate) struct ClientOpenGuard(Arc<Firmware>);
@@ -3612,6 +3613,7 @@ impl Firmware {
                 stage_a <- new_mutex!(crate::sleep::StageAController::new()),
                 stage_a_commit: AtomicU64::new(0), stage_a_saved_ps: AtomicU32::new(0),
                 sleep_paused: AtomicBool::new(false), sleep_epoch: AtomicU64::new(0),
+                hib_state: AtomicU8::new(crate::sleep::HibState::Running as u8),
             }),
             GFP_KERNEL,
         )?;
@@ -9281,6 +9283,82 @@ impl Firmware {
         }
     }
 
+    fn stage_a_pause_workers(&self) {
+        shim::delayed_work_cancel(load_ptr(&self.progress_watchdog));
+        shim::delayed_work_cancel(self.classic_power_work());
+        shim::delayed_work_cancel(self.classic_scrub_work());
+        shim::delayed_work_cancel(self.classic_waiter_work());
+        if self.spec.is_classic() {
+            shim::hrtimer_cancel(self.stamp_rescan());
+            self.stamp_rescan_step.store(0, Ordering::Relaxed);
+            shim::work_disable(load_ptr(&self.feed_work));
+            let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
+        }
+        self.force_clear_pmp_gpu_busy();
+        let ctx = self.clpc_ctx.lock().clone();
+        if let Some(ctx) = ctx { shim::clpc_quiesce(ctx.raw()); }
+        if !self.spec.is_classic() { self.stage_a_pause_sksm(); }
+    }
+
+    pub(crate) fn hib_freeze(&self) -> Result {
+        let cur = crate::sleep::HibState::from_u8(self.hib_state.load(Ordering::Acquire));
+        let healthy = self.is_healthy() && !self.stopped();
+        match crate::sleep::hib_freeze_action(cur, healthy) {
+            crate::sleep::HibFreezeAction::Noop => Ok(()),
+            crate::sleep::HibFreezeAction::Quiesce => {
+                self.stage_c_drain()?;
+                self.stage_a_pause_workers();
+                self.hib_state.store(crate::sleep::HibState::Frozen as u8, Ordering::Release);
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn hib_holds_genpd_noirq(&self) -> bool {
+        let cur = crate::sleep::HibState::from_u8(self.hib_state.load(Ordering::Acquire));
+        crate::sleep::hib_holds_genpd_noirq(cur, self.is_healthy())
+    }
+
+    pub(crate) fn hib_thaw(&self) {
+        let cur = crate::sleep::HibState::from_u8(self.hib_state.load(Ordering::Acquire));
+        if matches!(
+            crate::sleep::hib_thaw_action(cur, self.is_healthy()),
+            crate::sleep::HibRestoreAction::ThawInPlace
+        ) {
+            self.hib_state.store(crate::sleep::HibState::Running as u8, Ordering::Release);
+            self.stage_a_resume_workers();
+            self.unpause_sleep();
+        }
+    }
+
+    pub(crate) fn hib_restore_noirq(&self, restored_cold: i32) {
+        let cur = crate::sleep::HibState::from_u8(self.hib_state.load(Ordering::Acquire));
+        if matches!(
+            crate::sleep::hib_restore_action(cur, restored_cold, self.is_healthy()),
+            crate::sleep::HibRestoreAction::ContainCold
+        ) {
+            self.hib_state.store(crate::sleep::HibState::Contained as u8, Ordering::Release);
+            self.sleep_paused.store(true, Ordering::Release);
+            self.crashed.store(1, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn hib_restore(&self, restored_cold: i32) {
+        let cur = crate::sleep::HibState::from_u8(self.hib_state.load(Ordering::Acquire));
+        match crate::sleep::hib_restore_action(cur, restored_cold, self.is_healthy()) {
+            crate::sleep::HibRestoreAction::ContainCold => {
+                self.hib_state.store(crate::sleep::HibState::Contained as u8, Ordering::Release);
+                self.crashed.store(1, Ordering::Release);
+                self.fail_stop_with(
+                    ENODEV,
+                    "hibernation cold restore: GPU firmware lost; contained until reboot",
+                );
+            }
+            crate::sleep::HibRestoreAction::ThawInPlace => self.hib_thaw(),
+            crate::sleep::HibRestoreAction::Noop => {}
+        }
+    }
+
     pub(crate) fn stage_a_prepare(&self) -> Result {
         let via_fw = shim::pm_suspend_via_firmware();
         let allow_auto_live = via_fw && crate::sleep::live_clients_supported(self.spec)
@@ -9315,20 +9393,7 @@ impl Firmware {
                 res
             }
             crate::sleep::PrepareAction::ArmCommitStop { .. } => {
-                shim::delayed_work_cancel(load_ptr(&self.progress_watchdog));
-                shim::delayed_work_cancel(self.classic_power_work());
-                shim::delayed_work_cancel(self.classic_scrub_work());
-                shim::delayed_work_cancel(self.classic_waiter_work());
-                if self.spec.is_classic() {
-                    shim::hrtimer_cancel(self.stamp_rescan());
-                    self.stamp_rescan_step.store(0, Ordering::Relaxed);
-                    shim::work_disable(load_ptr(&self.feed_work));
-                    let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
-                }
-                self.force_clear_pmp_gpu_busy();
-                let ctx = self.clpc_ctx.lock().clone();
-                if let Some(ctx) = ctx { shim::clpc_quiesce(ctx.raw()); }
-                if !self.spec.is_classic() { self.stage_a_pause_sksm(); }
+                self.stage_a_pause_workers();
                 match self.stage_a_register_stop(paused_live) {
                     Ok(commit) => {
                         store_ptr(&self.stage_a_commit, commit);
@@ -9370,8 +9435,11 @@ impl Firmware {
         match action {
             crate::sleep::CompleteAction::Noop | crate::sleep::CompleteAction::DeferDarkWake => {}
             crate::sleep::CompleteAction::AbortedBeforeStop => {
-                self.stage_a_resume_workers();
-                self.unpause_sleep();
+                let hib = crate::sleep::HibState::from_u8(self.hib_state.load(Ordering::Acquire));
+                if matches!(hib, crate::sleep::HibState::Running) && self.is_healthy() {
+                    self.stage_a_resume_workers();
+                    self.unpause_sleep();
+                }
             }
             crate::sleep::CompleteAction::PinFailed { reason } => {
                 if let Some(dev) = self.dev() {
