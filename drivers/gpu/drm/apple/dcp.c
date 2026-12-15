@@ -13637,6 +13637,7 @@ static void dcp_s2r_ext_quiesce_endpoints(struct apple_dcp *dcp)
 	for (i = 0; i < ARRAY_SIZE(eps); i++)
 		if (!IS_ERR_OR_NULL(eps[i]) && eps[i]->wq)
 			flush_workqueue(eps[i]->wq);
+	dcp_hdcp_flush_endpoints(dcp);
 	apple_rtkit_flush_rx(dcp->rtk);
 	if (iomfb_wait_channels_idle(dcp, 100))
 		dev_warn(dcp->dev, "firmware calls still in flight before A500\n");

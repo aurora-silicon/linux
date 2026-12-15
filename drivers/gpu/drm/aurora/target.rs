@@ -1071,14 +1071,13 @@ pub(crate) mod tvb {
         (index < SKSM_RENDER_GRAPH_SLOTS).then_some(index)
     }
 
-    const STEP: usize = 10;
-
     /// The two wire layouts differ in table size, control offset and block geometry.
     #[derive(Clone, Copy)]
     pub(crate) struct Layout {
         m5: bool,
         g17p_compact: bool,
         slots: usize,
+        grow_step: usize,
         control: usize,
         table: usize,
         primary: usize,
@@ -1103,6 +1102,7 @@ pub(crate) mod tvb {
                 m5: pb.m5,
                 g17p_compact,
                 slots: pb.slots,
+                grow_step: pb.grow_step,
                 control,
                 table,
                 primary,
@@ -1115,7 +1115,7 @@ pub(crate) mod tvb {
         /// the speculative 7/8ths headroom cap; firmware-requested growth uses
         /// [`Self::firmware_step`] (`limit == 0`) so active renders are not gated on headroom.
         pub(crate) fn step(self, blocks: usize, used: u64, limit: u64) -> usize {
-            let count = (self.slots - 1).saturating_sub(blocks).min(STEP);
+            let count = (self.slots - 1).saturating_sub(blocks).min(self.grow_step);
             let bytes = (count * self.bytes) as u64;
             if limit != 0 && used.saturating_add(bytes) > limit - limit / 8 {
                 0
@@ -1124,7 +1124,7 @@ pub(crate) mod tvb {
             }
         }
 
-        /// Firmware-requested growth step: up to `STEP` blocks while keeping one ring slot
+        /// Firmware-requested growth step: up to `grow_step` blocks while keeping one ring slot
         /// empty, without the speculative 7/8ths device headroom refusal.
         pub(crate) fn firmware_step(self, blocks: usize) -> usize {
             self.step(blocks, 0, 0)
@@ -1164,7 +1164,7 @@ pub(crate) mod tvb {
                 || after[2] >= slots
                 || after[..2] != before[..2]
                 || n == 0
-                || n > STEP
+                || n > self.grow_step
             {
                 return None;
             }
@@ -1359,7 +1359,7 @@ pub(crate) mod tvb {
             for m5 in [true, false] {
                 let pb = cmd::PbLayout::new(m5, 24 << 30);
                 let layout = Layout::new(pb);
-                assert_eq!(layout.firmware_step(48), STEP);
+                assert_eq!(layout.firmware_step(48), cmd::G17P_PB_GROW_STEP);
                 assert_eq!(layout.firmware_step(pb.slots - 4), 3);
                 assert_eq!(layout.firmware_step(pb.slots - 1), 0);
                 assert_eq!(layout.firmware_step(pb.slots), 0);

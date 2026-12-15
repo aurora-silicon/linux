@@ -10791,14 +10791,23 @@ static bool apple_pcie_s2r_reinit(struct apple_pcie *pcie)
 	       !pcie->hw->root_bus_only;
 }
 
+/*
+ * T8103/T600x/T8112 start the root complex via CORE_RC_PHYIF_CTL and leave
+ * CORE_RC_CTL zero while CORE_RC_STAT_READY stays asserted; newer complexes
+ * set CORE_RC_CTL_RUN and assert CORE_RC_STAT_READY. A stopped complex clears
+ * both and a power-gated one reads U32_MAX.
+ */
 static bool apple_pcie_rc_running(struct apple_pcie *pcie)
 {
-	u32 ctl;
+	u32 ctl, stat;
 
 	if (!pcie->base)
 		return true;
 	ctl = readl(pcie->base + CORE_RC_CTL);
-	return ctl != U32_MAX && (ctl & CORE_RC_CTL_RUN);
+	stat = readl(pcie->base + CORE_RC_STAT);
+	if (ctl == U32_MAX || stat == U32_MAX)
+		return false;
+	return (ctl & CORE_RC_CTL_RUN) || (stat & CORE_RC_STAT_READY);
 }
 
 static void apple_pcie_hib_disconnect_port(struct apple_pcie *pcie,
