@@ -3062,6 +3062,8 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	device_enable_async_suspend(hwmon->dev);
+
 	dev_dbg(hwmon->dev, "Registered SMC hwmon device. Sensors:\n");
 	dev_dbg(hwmon->dev,
 		"Current: %d, Fans: %d, Power: %d, Temperature: %d, Voltage: %d",

@@ -489,6 +489,12 @@ static int apple_pmgr_ps_power_on(struct generic_pm_domain *genpd)
 		return 0;
 	if (ps->inherited_on)
 		return apple_pmgr_ps_check_inherited(ps);
+	/*
+	 * A domain whose driver lowered it (or its upstream parent) for sleep
+	 * is raised by that driver in its own order, not by genpd noirq resume.
+	 */
+	if (ps->system_sleep && apple_sleep_domain_is_down(ps->dev->of_node))
+		return 0;
 
 	ret = apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_ACTIVE,
 				!ps->no_auto_enable && !ps->no_auto_pm);

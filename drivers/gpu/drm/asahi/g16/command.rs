@@ -214,6 +214,11 @@ impl ComputeCommand {
     pub(crate) fn is_rt(&self) -> bool {
         self.as_build || self.ray.intersection.enabled() || self.scs.needed != 0
     }
+
+    /// Whether this compute command publishes CPU timestamp results on retirement.
+    pub(crate) fn has_timestamps(&self) -> bool {
+        !self.timestamp_outputs.is_empty()
+    }
 }
 
 /// A validated command.
