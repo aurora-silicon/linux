@@ -2712,6 +2712,7 @@ static void apple_dart_test_fw_mirror_prot(struct kunit *test)
 	__set_bit(23, master.stream_maps[0].sidmap);
 	pm_runtime_set_active(dart->dev);
 	pm_runtime_enable(dart->dev);
+	pm_runtime_get_noresume(dart->dev);
 
 	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
 	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_CACHE);
@@ -2791,6 +2792,7 @@ static void apple_dart_test_fw_mirror_prot(struct kunit *test)
 	dart->m5_sleep_owner = NULL;
 	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_WRITE);
 
+	pm_runtime_put_noidle(dart->dev);
 	pm_runtime_disable(dart->dev);
 	pm_runtime_set_suspended(dart->dev);
 	pm_runtime_enable(dart->dev);
@@ -2925,6 +2927,7 @@ static void apple_dart_test_fw_resv_regions_pm_guard(struct kunit *test)
 	pm_runtime_disable(dart->dev);
 	pm_runtime_set_active(dart->dev);
 	pm_runtime_enable(dart->dev);
+	pm_runtime_get_noresume(dart->dev);
 
 	dart->commands_gated = true;
 	apple_dart_get_fw_resv_regions(client, &head);
@@ -2950,6 +2953,7 @@ static void apple_dart_test_fw_resv_regions_pm_guard(struct kunit *test)
 	apple_dart_get_fw_resv_regions(client, &head);
 	KUNIT_EXPECT_EQ(test, apple_dart_test_count_and_free_resv(&head), 1UL);
 
+	pm_runtime_put_noidle(dart->dev);
 	pm_runtime_disable(dart->dev);
 }
 
