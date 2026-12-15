@@ -31,6 +31,7 @@ pub(crate) struct ParkedPair {
     descriptor_flags: [u32; 2],
     variant: &'static crate::g17::fw::Variant,
     board: Option<&'static crate::g17::fw::m5::initdata::Board>,
+    firmware_render_sources: bool,
     installed: [bool; 2],
     recovery_generation: u64,
     registered: Option<u8>,
@@ -144,6 +145,7 @@ impl Pair {
             descriptor_flags: self.descriptor_flags,
             variant: self.variant,
             board: self.board,
+            firmware_render_sources: self.firmware_render_sources,
             installed: self.installed,
             recovery_generation: self.recovery_generation,
             registered: self.registered,
@@ -386,6 +388,7 @@ impl ParkedPair {
             descriptor_flags: self.descriptor_flags,
             variant: self.variant,
             board: self.board,
+            firmware_render_sources: self.firmware_render_sources,
             installed: self.installed,
             configs: [None; 2],
             cursors: [0; 2],
@@ -427,6 +430,14 @@ impl ParkedPair {
 }
 
 impl Prepared {
+    /// The install failed before [`Self::finish_install`] handed anything to the firmware:
+    /// the new graph is unmapped at once when dropped (`Memory::withdraw_exposure`).
+    pub(crate) fn withdraw_exposure(&self) {
+        if let Some(memory) = self.memory.as_ref() {
+            memory.withdraw_exposure();
+        }
+    }
+
     /// Called after the registry revalidates its preparation epoch and parked pair identity.
     pub(crate) fn finish_install(
         &mut self,

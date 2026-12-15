@@ -97,18 +97,26 @@ allOf:
         maxItems: 6
 
       power-domain-names:
-        minItems: 5
-        items:
-          - const: dma
-          - const: pipe4
-          - const: pipe5
-          - const: me0
-          - const: me1
-          - const: perf
-            description: |
-              A performance floor the encoder needs to run at full speed, held
-              while the encoder is powered (for example the SoC rail floor of a
-              PMC).
+        oneOf:
+          - minItems: 5
+            items:
+              - const: dma
+              - const: pipe4
+              - const: pipe5
+              - const: me0
+              - const: me1
+              - const: perf
+                description: |
+                  A performance floor the encoder needs to run at full speed,
+                  held while the encoder is powered (for example the SoC rail
+                  floor of a PMC).
+          - items:
+              - const: core
+              - const: perf
+                description: |
+                  A performance floor the encoder needs to run at full speed,
+                  held while the encoder is powered (for example a PMP report
+                  performance domain).
 
       iommus:
         minItems: 2
@@ -179,8 +187,24 @@ allOf:
           properties:
             power-domains:
               minItems: 5
+            power-domain-names:
+              minItems: 5
           required:
             - power-domain-names
+      - if:
+          properties:
+            compatible:
+              contains:
+                const: apple,t8152-ave
+        then:
+          properties:
+            power-domains:
+              minItems: 1
+              maxItems: 2
+            power-domain-names:
+              items:
+                - const: core
+                - const: perf
       - if:
           properties:
             compatible:

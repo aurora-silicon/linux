@@ -467,4 +467,18 @@ dcp_resolve_modeset_color(struct dcp_display_mode *mode,
 	return 0;
 }
 
+/*
+ * Whether a T6050 external engine without firmware clocks (@unclocked) keeps
+ * off the color elements the firmware lists as DSC required
+ * (dcp_color_request.no_dsc).  On a Type-C output such a mode stays black
+ * (J716s, 2560x1600@240 over USB-C).  The fixed HDMI port, while it is not
+ * lent to a Type-C display, runs them: the K114s drives a Samsung S90F at
+ * 3840x2160@120 with DSC, and the firmware gives that timing no other element.
+ */
+static inline bool dcp_unclocked_refuses_dsc(bool unclocked, bool fixed_hdmi,
+					     bool typec_route)
+{
+	return unclocked && (typec_route || !fixed_hdmi);
+}
+
 #endif /* __APPLE_DCP_COLOR_H__ */
