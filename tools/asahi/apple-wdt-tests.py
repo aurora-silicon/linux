@@ -142,6 +142,7 @@ def apply_mutation(body, t6050_helpers, mutation):
                 '\t\t\tapple_wdt_stop(&wdt->wdd);\n'
                 '\t\treturn ret;\n'
                 '\t}\n\n'
+                '\tdevice_enable_async_suspend(dev);\n'
                 '\treturn 0;')
         if reg_block not in body or tail not in body:
             raise SystemExit(f'mutation {mutation}: target pattern not found')
@@ -271,6 +272,11 @@ static inline long PTR_ERR(const void *ptr)
 struct device {
 	void *drvdata;
 };
+
+static inline void device_enable_async_suspend(struct device *dev)
+{
+	(void)dev;
+}
 
 struct platform_device {
 	struct device dev;
