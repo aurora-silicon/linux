@@ -67,16 +67,23 @@ static const struct ave_fw_build ave_t6000_builds[] = {
 };
 
 /*
- * The M1 Pro/Max (T6000/T6001) with the macOS 27.2 (26B123) stub, as on the
- * MacBook Pro (J316c): iBoot preloads shared TEXT 0x13c000 and per-engine
- * DATA 0x134000, filling the 64-bit link cell at TEXT 0x423c with the DATA
- * alias (low 32 bits 0x13c000); with that cell zeroed the TEXT CRC is
- * 0x24812842. Starts like the M1 (T8103) 27.2 build with device/type 11.
+ * The M1 Pro (T6000, J316s) and M1 Max (T6001, J316c) with the macOS 27.2
+ * (26B123) stub: iBoot preloads each chip's own build (T6000 TEXT 0x11c000
+ * and DATA 0x128000, CRC 0x3a8e1457; T6001 shared TEXT 0x13c000 and
+ * per-engine DATA 0x134000, CRC 0x24812842), filling the 64-bit link cell
+ * at TEXT 0x423c with the DATA alias. Both start like the M1 (T8103) 27.2
+ * build with device/type 11 and speak the 26B123 command layout.
  */
+static const struct ave_fw_build ave_t6000_26b123_builds[] = {
+	{ "26B123", 0x11c000, 0x128000, AVE_FW_TEXT_CRC_T6000_26B123, 0x4224 },
+	/* The M1 Max's build */
+	{ "26B123", 0x13c000, 0x134000, AVE_FW_TEXT_CRC_T6001_26B123, 0x4224 },
+};
+
 static const struct ave_variant ave_t6000_26b123 = {
 	.regs = &ave_coproc_6070,
-	.fw_text_size = 0x13c000,
-	.fw_data_size = 0x134000,
+	.builds = ave_t6000_26b123_builds,
+	.build_count = ARRAY_SIZE(ave_t6000_26b123_builds),
 	.boot_device_id = 11,
 	.boot_arg_value = AVE_COPROC_BOOT_ARG_VALUE,
 	.timebase_multiplier = 1000000,
@@ -85,7 +92,6 @@ static const struct ave_variant ave_t6000_26b123 = {
 	.vcbar_text_phys = true,
 	.device_type = 11,
 	.lfs_ref_scale = 2,
-	.text_crc = AVE_FW_TEXT_CRC_T6000_26B123,
 	.text_link_cell = 0x423c,
 	.mbox_idle = 0x38,
 	.restore_data_first = true,
@@ -157,6 +163,54 @@ const struct ave_variant ave_t8112 = {
 	.extra0_size = 0x4000,
 	.boot_qualified = true,
 	.next_build = &ave_t8112_26b123,
+};
+
+/*
+ * The M2 Pro's H14S 22G74 build uses the H14C 6070.11.1 command
+ * layout. The embedded build UUID distinguishes their TEXT images.
+ */
+static const struct ave_variant ave_t6020 = {
+	.regs = &ave_coproc_6070,
+	.fw_text_size = 0xf0000,
+	.fw_data_size = 0x134000,
+	.boot_device_id = 20,
+	.device_type = 17,
+	.lfs_ref_scale = 1,
+	.text_crc = AVE_FW_TEXT_CRC_T6020_6070,
+	.boot_arg_value = 0x10000,
+	.timebase_multiplier = 1,
+	.text_link_cell = 0x423c,
+	.mbox_idle = 0x38,
+	.restore_data_first = true,
+
+	.map_power_control = true,
+	.boot_qualified = true,
+	.config_shared = true,
+};
+
+/*
+ * The M2 Max (T6021) and M2 Ultra (T6022) run distinct builds of
+ * 6070.11.1. Both use boot device ID 20 and device type 17 and require
+ * a 64 KiB DMA buffer for the Config command. The H14C TEXT CRC
+ * identifies the M2 Max build.
+ */
+static const struct ave_variant ave_t6021 = {
+	.regs = &ave_coproc_6070,
+	.fw_text_size = 0xf0000,
+	.fw_data_size = 0x134000,
+	.boot_device_id = 20,
+	.device_type = 17,
+	.lfs_ref_scale = 1,
+	.text_crc = AVE_FW_TEXT_CRC_T6021_6070,
+	.boot_arg_value = 0x10000,
+	.timebase_multiplier = 1,
+	.text_link_cell = 0x423c,
+	.mbox_idle = 0x38,
+	.restore_data_first = true,
+
+	.map_power_control = true,
+	.boot_qualified = true,
+	.config_shared = true,
 };
 
 /*
@@ -1009,6 +1063,7 @@ static int ave_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_pm;
 	ave_debugfs_init(ave);
+	device_enable_async_suspend(dev);
 	return 0;
 
 err_pm:
@@ -1080,6 +1135,8 @@ static int ave_suspend(struct device *dev)
 
 	/* Let a running job finish; the m2m core holds back new ones. */
 	v4l2_m2m_suspend(ave->m2m_dev);
+	if (ave->mctf_m2m)
+		v4l2_m2m_suspend(ave->mctf_m2m);
 
 	/*
 	 * The firmware does not survive the power going down. Drain and close
@@ -1104,6 +1161,8 @@ static int ave_suspend(struct device *dev)
 		 * PM does not resume a device whose suspend callback failed.
 		 */
 		dev_err(dev, "firmware cannot be stopped for sleep: %d\n", ret);
+		if (ave->mctf_m2m)
+			v4l2_m2m_resume(ave->mctf_m2m);
 		v4l2_m2m_resume(ave->m2m_dev);
 	}
 	return ret;
@@ -1115,6 +1174,8 @@ static int ave_resume(struct device *dev)
 
 	/* The next boot checks the coprocessor state itself. */
 	ave_runtime_resume(dev);
+	if (ave->mctf_m2m)
+		v4l2_m2m_resume(ave->mctf_m2m);
 	v4l2_m2m_resume(ave->m2m_dev);
 	return 0;
 }
@@ -1126,6 +1187,8 @@ static const struct dev_pm_ops ave_pm_ops = {
 
 static const struct of_device_id ave_of_match[] = {
 	{ .compatible = "apple,t6000-ave", .data = &ave_t6000 },
+	{ .compatible = "apple,t6020-ave", .data = &ave_t6020 },
+	{ .compatible = "apple,t6021-ave", .data = &ave_t6021 },
 	{ .compatible = "apple,t6022-ave", .data = &ave_t6022 },
 	{ .compatible = "apple,t6030-ave", .data = &ave_t6030 },
 	{ .compatible = "apple,t6031-ave", .data = &ave_m3 },
@@ -1159,3 +1222,232 @@ module_platform_driver(ave_driver);
 MODULE_DESCRIPTION("Apple AVE video encoder");
 MODULE_LICENSE("GPL");
 MODULE_IMPORT_NS("DMA_BUF");
+
+#if IS_ENABLED(CONFIG_VIDEO_APPLE_AVE_CMD_KUNIT_TEST)
+#include <kunit/device.h>
+#include <kunit/test.h>
+#include <media/v4l2-mem2mem.h>
+
+struct ave_suspend_test_ctx {
+	struct device *dev;
+	struct ave_dev ave;
+	struct v4l2_m2m_ctx *mctf_ctx;
+	struct v4l2_m2m_ctx *enc_ctx;
+	bool mctf_ready;
+	bool enc_ready;
+	unsigned int mctf_runs;
+	unsigned int enc_runs;
+};
+
+static int ave_suspend_test_queue_setup(struct vb2_queue *q,
+					unsigned int *nbuffers,
+					unsigned int *nplanes,
+					unsigned int sizes[],
+					struct device *alloc_devs[])
+{
+	return 0;
+}
+
+static void ave_suspend_test_buf_queue(struct vb2_buffer *vb)
+{
+}
+
+static const struct vb2_ops ave_suspend_test_qops = {
+	.queue_setup = ave_suspend_test_queue_setup,
+	.buf_queue = ave_suspend_test_buf_queue,
+};
+
+static int ave_suspend_test_queue_init(void *priv, struct vb2_queue *src,
+				       struct vb2_queue *dst)
+{
+	struct ave_suspend_test_ctx *t = priv;
+	struct vb2_queue *q[] = { src, dst };
+	int ret;
+
+	src->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	dst->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	for (unsigned int i = 0; i < ARRAY_SIZE(q); i++) {
+		q[i]->io_modes = VB2_DMABUF;
+		q[i]->drv_priv = t;
+		q[i]->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+		q[i]->ops = &ave_suspend_test_qops;
+		q[i]->mem_ops = &ave_vb2_memops;
+		q[i]->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+		q[i]->lock = &t->ave.vdev_lock;
+		q[i]->dev = t->dev;
+		ret = vb2_queue_init(q[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int ave_suspend_test_mctf_ready(void *priv)
+{
+	struct ave_suspend_test_ctx *t = priv;
+
+	return t->mctf_ready;
+}
+
+static int ave_suspend_test_enc_ready(void *priv)
+{
+	struct ave_suspend_test_ctx *t = priv;
+
+	return t->enc_ready;
+}
+
+static void ave_suspend_test_mctf_run(void *priv)
+{
+	struct ave_suspend_test_ctx *t = priv;
+
+	t->mctf_ready = false;
+	t->mctf_runs++;
+	v4l2_m2m_job_finish(t->ave.mctf_m2m, t->mctf_ctx);
+}
+
+static void ave_suspend_test_enc_run(void *priv)
+{
+	struct ave_suspend_test_ctx *t = priv;
+
+	t->enc_ready = false;
+	t->enc_runs++;
+	v4l2_m2m_job_finish(t->ave.m2m_dev, t->enc_ctx);
+}
+
+static const struct v4l2_m2m_ops ave_suspend_test_mctf_ops = {
+	.device_run = ave_suspend_test_mctf_run,
+	.job_ready = ave_suspend_test_mctf_ready,
+};
+
+static const struct v4l2_m2m_ops ave_suspend_test_enc_ops = {
+	.device_run = ave_suspend_test_enc_run,
+	.job_ready = ave_suspend_test_enc_ready,
+};
+
+static void ave_suspend_test_cleanup(void *data)
+{
+	struct ave_suspend_test_ctx *t = data;
+
+	if (!IS_ERR_OR_NULL(t->mctf_ctx)) {
+		t->mctf_ctx->out_q_ctx.q.streaming = 0;
+		t->mctf_ctx->cap_q_ctx.q.streaming = 0;
+		guard(mutex)(&t->ave.vdev_lock);
+		v4l2_m2m_ctx_release(t->mctf_ctx);
+	}
+	if (!IS_ERR_OR_NULL(t->enc_ctx)) {
+		t->enc_ctx->out_q_ctx.q.streaming = 0;
+		t->enc_ctx->cap_q_ctx.q.streaming = 0;
+		guard(mutex)(&t->ave.vdev_lock);
+		v4l2_m2m_ctx_release(t->enc_ctx);
+	}
+	if (!IS_ERR_OR_NULL(t->ave.mctf_m2m))
+		v4l2_m2m_release(t->ave.mctf_m2m);
+	if (!IS_ERR_OR_NULL(t->ave.m2m_dev))
+		v4l2_m2m_release(t->ave.m2m_dev);
+}
+
+static struct ave_suspend_test_ctx *ave_suspend_test_setup(struct kunit *test,
+							   bool with_mctf)
+{
+	struct ave_suspend_test_ctx *t;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+
+	t->dev = kunit_device_register(test, "ave-suspend-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t->dev);
+	dev_set_drvdata(t->dev, &t->ave);
+	t->ave.dev = t->dev;
+	mutex_init(&t->ave.hw_lock);
+	mutex_init(&t->ave.vdev_lock);
+	t->ave.fw_state = AVE_FW_OFF;
+
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, ave_suspend_test_cleanup, t),
+			0);
+
+	t->ave.m2m_dev = v4l2_m2m_init(&ave_suspend_test_enc_ops);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(t->ave.m2m_dev));
+	t->enc_ctx = v4l2_m2m_ctx_init(t->ave.m2m_dev, t,
+				       ave_suspend_test_queue_init);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(t->enc_ctx));
+	v4l2_m2m_set_src_buffered(t->enc_ctx, true);
+	v4l2_m2m_set_dst_buffered(t->enc_ctx, true);
+	t->enc_ctx->out_q_ctx.q.streaming = 1;
+	t->enc_ctx->cap_q_ctx.q.streaming = 1;
+
+	if (with_mctf) {
+		t->ave.mctf_m2m = v4l2_m2m_init(&ave_suspend_test_mctf_ops);
+		KUNIT_ASSERT_FALSE(test, IS_ERR(t->ave.mctf_m2m));
+		t->mctf_ctx = v4l2_m2m_ctx_init(t->ave.mctf_m2m, t,
+						ave_suspend_test_queue_init);
+		KUNIT_ASSERT_FALSE(test, IS_ERR(t->mctf_ctx));
+		v4l2_m2m_set_src_buffered(t->mctf_ctx, true);
+		v4l2_m2m_set_dst_buffered(t->mctf_ctx, true);
+		t->mctf_ctx->out_q_ctx.q.streaming = 1;
+		t->mctf_ctx->cap_q_ctx.q.streaming = 1;
+	}
+
+	return t;
+}
+
+static void ave_suspend_pauses_and_resumes_mctf_test(struct kunit *test)
+{
+	struct ave_suspend_test_ctx *t = ave_suspend_test_setup(test, true);
+
+	KUNIT_ASSERT_EQ(test, ave_suspend(t->dev), 0);
+
+	t->enc_ready = true;
+	t->mctf_ready = true;
+	v4l2_m2m_try_schedule(t->enc_ctx);
+	v4l2_m2m_try_schedule(t->mctf_ctx);
+	KUNIT_EXPECT_EQ(test, t->enc_runs, 0U);
+	KUNIT_EXPECT_EQ(test, t->mctf_runs, 0U);
+
+	KUNIT_ASSERT_EQ(test, ave_resume(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, t->enc_runs, 1U);
+	KUNIT_EXPECT_EQ(test, t->mctf_runs, 1U);
+}
+
+static void ave_suspend_failure_resumes_mctf_test(struct kunit *test)
+{
+	struct ave_suspend_test_ctx *t = ave_suspend_test_setup(test, true);
+
+	t->ave.fw_state = AVE_FW_RECOVERING;
+	KUNIT_ASSERT_EQ(test, ave_suspend(t->dev), -EBUSY);
+
+	t->enc_ready = true;
+	t->mctf_ready = true;
+	v4l2_m2m_try_schedule(t->enc_ctx);
+	v4l2_m2m_try_schedule(t->mctf_ctx);
+	KUNIT_EXPECT_EQ(test, t->enc_runs, 1U);
+	KUNIT_EXPECT_EQ(test, t->mctf_runs, 1U);
+}
+
+static void ave_suspend_without_mctf_test(struct kunit *test)
+{
+	struct ave_suspend_test_ctx *t = ave_suspend_test_setup(test, false);
+
+	KUNIT_ASSERT_EQ(test, ave_suspend(t->dev), 0);
+	t->enc_ready = true;
+	v4l2_m2m_try_schedule(t->enc_ctx);
+	KUNIT_EXPECT_EQ(test, t->enc_runs, 0U);
+
+	KUNIT_ASSERT_EQ(test, ave_resume(t->dev), 0);
+	KUNIT_EXPECT_EQ(test, t->enc_runs, 1U);
+}
+
+static struct kunit_case ave_suspend_test_cases[] = {
+	KUNIT_CASE(ave_suspend_pauses_and_resumes_mctf_test),
+	KUNIT_CASE(ave_suspend_failure_resumes_mctf_test),
+	KUNIT_CASE(ave_suspend_without_mctf_test),
+	{}
+};
+
+static struct kunit_suite ave_suspend_test_suite = {
+	.name = "apple-ave-suspend",
+	.test_cases = ave_suspend_test_cases,
+};
+
+kunit_test_suite(ave_suspend_test_suite);
+#endif
