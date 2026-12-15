@@ -4490,7 +4490,40 @@ impl Firmware {
         let heap_bytes = if cmd.cmd.layers > 1 { 0x1000 } else { 0x200 };
         geometry.layer_metadata = pass.heap_gva + if cmd.cmd.layers > 1 { 0x200 } else { 0 };
         geometry.validate_capacity(p.tpc.size as u64, p.tilemap.size as u64)?;
-        resources.set_pass_dirty(k, geometry.tpc_bytes, geometry.tilemap_bytes, heap_bytes)?;
+        // Pair 0 has a single serialized TA ring, so consecutive clustered TAs on the same VM
+        // never overlap on the shared per-VM 64-segment tilemap buffer (`CT`), while each pass
+        // owns its own zeroed clustering metadata (`CT_META`).
+        let cl = if pair == 0
+            && encode::cluster_eligible(&cmd.cmd, &geometry, self.cfg.num_clusters, self.init.abi.ta().profile, super::params::vertex_clustering_mode())
+        {
+            match (resources.render_ct(), p.ct_meta.as_deref()) {
+                (Some(ct), Some(ct_meta)) => ct.gva.zip(ct_meta.gva).and_then(|(ct_gva, meta_gva)| {
+                    encode::ClusterLayout::new_for(
+                        &geometry,
+                        ct_gva,
+                        meta_gva,
+                        self.cfg.num_clusters,
+                    )
+                    .filter(|cl| {
+                        cl.ct_bytes <= ct.size as u64 && cl.meta_bytes <= ct_meta.size as u64
+                    })
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let ct_meta_dirty = cl.as_ref().map_or(0, |c| c.meta_bytes);
+        resources.set_pass_dirty(
+            k,
+            geometry.tpc_bytes,
+            geometry.tilemap_bytes,
+            heap_bytes,
+            ct_meta_dirty,
+        )?;
+        if cl.is_some() {
+            self.engine.stats.clustered = self.engine.stats.clustered.saturating_add(1);
+        }
         let scratch = self.engine.scratch.as_deref_mut().ok_or(ENOMEM)?;
         let [vertex_rt, fragment_rt] = cmd.ray_query.map(|stage| stage_rt(&stage));
         encode::encode_ta_rt(
@@ -4502,7 +4535,7 @@ impl Firmware {
             job.vm.slot,
             target,
             &geometry,
-            None,
+            cl.as_ref(),
             &vertex_rt,
             image(&mut scratch.ta)?,
             image(&mut scratch.tas)?,
