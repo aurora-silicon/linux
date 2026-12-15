@@ -1616,7 +1616,7 @@ static int cen_awdl_start_locked(struct centauri_awdl *awdl)
 		}
 	}
 
-	awdl->active = true;
+	WRITE_ONCE(awdl->active, true);
 	cen_awdl_push_chanseq_locked(awdl);
 	cen_awdl_push_fe0a_locked(awdl);
 	cen_awdl_push_extra_tlvs_locked(awdl);
@@ -1639,7 +1639,7 @@ static void cen_awdl_stop_locked(struct centauri_awdl *awdl)
 	lockdep_assert_held(centauri_wifi_lock_ptr(awdl->wifi));
 	if (!awdl->active)
 		return;
-	awdl->active = false;
+	WRITE_ONCE(awdl->active, false);
 	WRITE_ONCE(awdl->following, false);
 	spin_lock_irqsave(&awdl->peer_lock, flags);
 	awdl->pending_peer_count = 0;
@@ -2713,7 +2713,9 @@ static ssize_t cen_awdl_peers_write(struct file *file, const char __user *ubuf,
 
 	mutex_lock(centauri_wifi_lock_ptr(awdl->wifi));
 	if (add) {
-		bool known = cen_awdl_peer_added_lately(awdl->recent_peers,
+		/* Remember only an address the add below does not refuse. */
+		bool known = awdl->active && is_valid_ether_addr(mac) &&
+			     cen_awdl_peer_added_lately(awdl->recent_peers,
 							mac, jiffies);
 
 		ret = cen_awdl_add_peer_locked(awdl, mac, known, true);
@@ -3005,8 +3007,21 @@ int centauri_awdl_register(struct centauri_wifi *wifi,
 		return 0;
 	}
 
+	/*
+	 * Userspace can bring the interface up as soon as it is registered, and
+	 * the ring poll and the MSI kick find the AWDL state through *out.
+	 */
+	mutex_lock(centauri_wifi_lock_ptr(wifi));
+	WRITE_ONCE(*out, awdl);
+	mutex_unlock(centauri_wifi_lock_ptr(wifi));
+
 	ret = register_netdev(netdev);
 	if (ret) {
+		mutex_lock(centauri_wifi_lock_ptr(wifi));
+		WRITE_ONCE(*out, NULL);
+		mutex_unlock(centauri_wifi_lock_ptr(wifi));
+		/* The kick reads *out in hard IRQ context. */
+		synchronize_rcu();
 		free_netdev(netdev);
 		kfree(awdl);
 		return ret;
@@ -3034,7 +3049,6 @@ int centauri_awdl_register(struct centauri_wifi *wifi,
 	dev_info(centauri_wifi_dev(wifi),
 		 "AWDL interface %s registered (%pM)\n",
 		 netdev->name, netdev->dev_addr);
-	*out = awdl;
 	return 0;
 }
 
