@@ -13,7 +13,7 @@ struct dcp_peer_fixture {
 	struct drm_atomic_commit commit;
 	struct __drm_crtcs_state crtcs[2];
 	struct apple_dcp *primary, *peer;
-	struct dcp_display_hints_v27 request, reply;
+	struct dcp_display_hints request, reply;
 	struct dcp_peer_video_wait *late;
 	bool merge, reject_insert, reject_mode, strand_primary, stop_timeout;
 	unsigned int inserted, stopped, selected, powered, dsc_calls;

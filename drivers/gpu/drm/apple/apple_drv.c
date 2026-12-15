@@ -1810,6 +1810,7 @@ static ssize_t panel_geometry_show(struct device *kdev, struct device_attribute 
 	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
 	const struct dcp_panel_geometry *g;
 	const struct dcp_panel_cutout *c;
+	struct dcp_panel_safe_bands bands;
 	int width_mm, height_mm, adj_mm;
 	u32 ppi, safe_w, safe_h, scanout_y;
 
@@ -1828,6 +1829,7 @@ static ssize_t panel_geometry_show(struct device *kdev, struct device_attribute 
 	safe_w = g->panel_width - g->safe_left - g->safe_right;
 	safe_h = g->panel_height - g->safe_top - g->safe_bottom;
 	scanout_y = dcp->notch_height ?: READ_ONCE(dcp->notch_scanout_y);
+	dcp_panel_compute_safe_bands(g, c, dcp->notch_rows, scanout_y, &bands);
 	return sysfs_emit(buf,
 			  "panel_width %u\n"
 			  "panel_height %u\n"
@@ -1836,8 +1838,13 @@ static ssize_t panel_geometry_show(struct device *kdev, struct device_attribute 
 			  "adj_height_mm %d\n"
 			  "ppi %u\n"
 			  "corner_radius %u %u %u %u\n"
+			  "corner_exponent %u\n"
 			  "notch_rows %u\n"
 			  "safe_area %u %u %u %u\n"
+			  "safe_area_top_insets %u %u\n"
+			  "safe_area_bottom_insets %u %u\n"
+			  "safe_area_top_left %u %u %u %u\n"
+			  "safe_area_top_right %u %u %u %u\n"
 			  "cutout %u %u %u %u %u %u %u %u\n"
 			  "camera_above_active_area %u\n"
 			  "scanout_offset_y %u\n",
@@ -1847,8 +1854,15 @@ static ssize_t panel_geometry_show(struct device *kdev, struct device_attribute 
 			  g->corners.valid ? g->corners.top_right : 0,
 			  g->corners.valid ? g->corners.bottom_right : 0,
 			  g->corners.valid ? g->corners.bottom_left : 0,
+			  dcp_panel_effective_corner_exponent(g),
 			  dcp->notch_rows,
 			  g->safe_left, g->safe_top, safe_w, safe_h,
+			  bands.top_left_inset, bands.top_right_inset,
+			  bands.bottom_left_inset, bands.bottom_right_inset,
+			  bands.top_left.x, bands.top_left.y,
+			  bands.top_left.width, bands.top_left.height,
+			  bands.top_right.x, bands.top_right.y,
+			  bands.top_right.width, bands.top_right.height,
 			  c->width ? c->x : 0, c->width ? c->y : 0,
 			  c->width, c->width ? c->height : 0,
 			  c->width ? c->top_radius : 0,
@@ -2700,13 +2714,7 @@ static int apple_probe_per_dcp(struct device *dev,
 
 	supports_xrgb2101010 = dcp_data->fw_compat != DCP_FIRMWARE_H17P ||
 		dcp_data->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G;
-	/*
-	 * Interchange scanout is qualified on H17P profiles that opt in via
-	 * apple_dcp_hw_data (internal T8140 / J700); other H17P firmware
-	 * profiles stay on linear framebuffers until qualified.
-	 */
-	supports_interchange = dcp_data->fw_compat != DCP_FIRMWARE_H17P ||
-		dcp_data->hw.supports_interchange;
+	supports_interchange = dcp_supports_interchange(dcp_data);
 	/* The H17P swap surface has no is_premultiplied flag. */
 	supports_premultiplied = dcp_data->fw_compat != DCP_FIRMWARE_H17P;
 	if (bitmap_empty(iomfb_surfaces, DCP_MAX_PLANES))
@@ -3749,6 +3757,9 @@ static int apple_platform_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	/* Consumer of every DCP via device links; never blocks unrelated devices. */
+	device_enable_async_suspend(mdev);
+
 	/*
 	 * The display restores its own state across system sleep, so the PM
 	 * core need not switch to the text console first (which flashes the
@@ -4058,6 +4069,7 @@ static struct platform_driver apple_platform_driver = {
 	.driver	= {
 		.name = "apple-drm",
 		.of_match_table	= of_match,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 #ifdef CONFIG_PM_SLEEP
 		.pm = &apple_platform_pm_ops,
 #endif

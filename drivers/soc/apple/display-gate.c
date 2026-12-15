@@ -1622,15 +1622,32 @@ static int __init gate_ext_resolve(struct gate_ext *ext)
 		return -EINVAL;
 
 	/* Do not enable a CPU whose power ownership is not fully described. */
-	ext->cpu = gate_ps_parent(ext->dcp);
-	if (!gate_ps_dispext(ext->cpu, "cpu", &ext->index))
-		return -EINVAL;
-	ext->fe = gate_ps_parent(ext->cpu);
-	if (!gate_ps_dispext(ext->fe, "fe", &ext->index))
-		return -EINVAL;
-	ext->sys = gate_ps_parent(ext->fe);
-	if (!gate_ps_dispext(ext->sys, "sys", &ext->index))
-		return -EINVAL;
+	if (gate_soc->ps_chain[0] == PMP_PS_DISP_FE) {
+		/*
+		 * T6031/T6034: dispextN_fe is the child of dispextN_cpu, as
+		 * disp_fe is of disp_cpu, so the processor holds the front end
+		 * and with it all three states. Its DART and mailbox hold the CPU.
+		 */
+		ext->fe = gate_ps_parent(ext->dcp);
+		if (!gate_ps_dispext(ext->fe, "fe", &ext->index))
+			return -EINVAL;
+		ext->cpu = gate_ps_parent(ext->fe);
+		if (!gate_ps_dispext(ext->cpu, "cpu", &ext->index))
+			return -EINVAL;
+		ext->sys = gate_ps_parent(ext->cpu);
+		if (!gate_ps_dispext(ext->sys, "sys", &ext->index))
+			return -EINVAL;
+	} else {
+		ext->cpu = gate_ps_parent(ext->dcp);
+		if (!gate_ps_dispext(ext->cpu, "cpu", &ext->index))
+			return -EINVAL;
+		ext->fe = gate_ps_parent(ext->cpu);
+		if (!gate_ps_dispext(ext->fe, "fe", &ext->index))
+			return -EINVAL;
+		ext->sys = gate_ps_parent(ext->fe);
+		if (!gate_ps_dispext(ext->sys, "sys", &ext->index))
+			return -EINVAL;
+	}
 	for (i = 0; i < 2; i++) {
 		domain = gate_ps_parent(i ? ext->mbox : ext->dart);
 		of_node_put(domain);
@@ -3631,11 +3648,11 @@ static void staged_wait_for_drivers(void)
 	const char *path = NULL;
 	unsigned int tries;
 
-	for (tries = 0; tries < STAGED_DRIVER_WAIT_MS / 100; tries++) {
+	for (tries = 0; tries < STAGED_DRIVER_WAIT_MS / 10; tries++) {
 		path = staged_unbound_infra();
 		if (!path)
 			return;
-		msleep(100);
+		msleep(10);
 	}
 	staged_warn("%s has no driver after " __stringify(STAGED_DRIVER_WAIT_MS) " ms, enabling the processors anyway\n",
 		path);

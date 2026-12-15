@@ -1097,7 +1097,7 @@ impl ComputeArena {
         let cmds = factory.compute_cmds(hw_slot)?;
         let mut objects = factory.objects(vm);
         let unit = if shared_uma {
-            ComputeSlot::new_shared_in(&mut objects, local as u64, &cmds)?
+            ComputeSlot::new_shared_in(&mut objects, factory, local as u64, &cmds)?
         } else {
             ComputeSlot::new_in(
                 &mut objects,
@@ -1359,13 +1359,15 @@ fn pick_compute_uma_slot(
 }
 
 /// Selects `SCS_COMPUTE_UNITS` distinct hardware compute ledger indices for a VM's SCS compute
-/// set, skipping permanently quarantined units in `quarantined_mask`. Scans from `0` up so
-/// pipe-0-exclusive units (`0..PIPE1_COMPUTE_START`) are preferred before falling back to
-/// `PIPE1_COMPUTE_START..max_units`.
+/// set, skipping held or permanently quarantined compute units and compute UMA slots. Scans from
+/// `0` up so pipe-0-exclusive units (`0..PIPE1_COMPUTE_START`) are preferred before falling back
+/// to `PIPE1_COMPUTE_START..limit`.
 fn pick_scs_compute_slots(
-    quarantined_mask: u64,
+    quarantined_compute_mask: u64,
+    quarantined_compute_uma_mask: u32,
     max_units: usize,
 ) -> [usize; super::hw::sizes::SCS_COMPUTE_UNITS] {
+    let blocked = quarantined_compute_mask | u64::from(quarantined_compute_uma_mask);
     let limit = max_units
         .min(super::hw::sizes::COMPUTE_UNITS)
         .min(super::hw::sizes::COMPUTE_UMA_SLOTS)
@@ -1373,7 +1375,7 @@ fn pick_scs_compute_slots(
     let mut out = [0usize; super::hw::sizes::SCS_COMPUTE_UNITS];
     let mut found = 0usize;
     for k in 0..limit {
-        if (quarantined_mask & (1u64 << k)) == 0 {
+        if (blocked & (1u64 << k)) == 0 {
             out[found] = k;
             found += 1;
             if found == out.len() {
@@ -2877,6 +2879,7 @@ impl Cache {
                     None => {
                         let hw_slots = pick_scs_compute_slots(
                             hints.quarantined_compute_mask,
+                            hints.quarantined_compute_uma_mask,
                             super::params::compute_units(),
                         );
                         ready.compute_scs = Some(ComputeUnitSet::new_scs(
