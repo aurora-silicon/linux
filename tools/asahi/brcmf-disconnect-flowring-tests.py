@@ -203,6 +203,7 @@ static inline struct brcmf_cfg80211_info *wiphy_to_cfg(struct wiphy *w) { return
 static inline void *netdev_priv(struct net_device *d) { return d->priv; }
 static inline bool check_vif_up(struct brcmf_cfg80211_vif *v) { (void)v; return vif_up; }
 static inline bool netif_carrier_ok(const struct net_device *d) { return d->carrier; }
+static inline void brcmf_bus_update_link_active(struct brcmf_pub *drvr) { (void)drvr; }
 static inline void netif_carrier_on(struct net_device *d) { d->carrier = true; }
 static inline void netif_carrier_off(struct net_device *d) { d->carrier = false; }
 static inline void netif_stop_queue(struct net_device *d) { d->stopped = true; }

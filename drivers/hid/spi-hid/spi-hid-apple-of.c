@@ -24,14 +24,20 @@ struct spihid_apple_of {
 static int spihid_apple_of_power_on(struct spihid_apple_ops *ops)
 {
 	struct spihid_apple_of *sh_of = container_of(ops, struct spihid_apple_of, ops);
+	int err;
 
-	/* reset the controller on boot */
-	gpiod_direction_output(sh_of->enable_gpio, 1);
+	/* Reset the controller before turning it on. */
+	err = gpiod_direction_output(sh_of->enable_gpio, 1);
+	if (err)
+		return err;
 	msleep(5);
-	gpiod_direction_output(sh_of->enable_gpio, 0);
+	err = gpiod_direction_output(sh_of->enable_gpio, 0);
+	if (err)
+		return err;
 	msleep(5);
-	/* turn SPI device on */
-	gpiod_direction_output(sh_of->enable_gpio, 1);
+	err = gpiod_direction_output(sh_of->enable_gpio, 1);
+	if (err)
+		return err;
 	msleep(50);
 
 	return 0;
@@ -138,6 +144,7 @@ static struct spi_driver spihid_apple_of_driver = {
 		.name	= "spi-hid-apple-of",
 		.pm	= &spihid_apple_core_pm,
 		.of_match_table = of_match_ptr(spihid_apple_of_match),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 
 	.id_table	= spihid_apple_of_id,

@@ -14,10 +14,10 @@ DRIVER = ROOT / 'drivers/media/platform/apple/isp'
 
 
 def function(source, name):
-    match = re.search(r'^[\w *]+\b' + name + r'\(', source, re.M)
+    match = re.search(r'^[\w *]+\b' + name + r'\([^;{]*\)\s*\{', source, re.M)
     if match is None:
         raise RuntimeError('missing function: ' + name)
-    start = source.index('{', match.end())
+    start = match.end() - 1
     depth, end = 1, start + 1
     while depth:
         depth += (source[end] == '{') - (source[end] == '}')
@@ -81,9 +81,11 @@ def main():
             if name in bodies:
                 bodies[name] = bodies[name].replace(guard, '')
     elif args.control == 'stop':
+        guard = '!isp_cmd_ch_stop(isp, 0)'
+        if guard not in bodies['apple_isp_stop_capture']:
+            raise RuntimeError('stop negative control no longer matches its guard')
         bodies['apple_isp_stop_capture'] = bodies['apple_isp_stop_capture'].replace(
-            'if (!isp_cmd_ch_stop(isp, 0)) /* TODO channel mask */',
-            'isp_cmd_ch_stop(isp, 0);')
+            guard, '((void)isp_cmd_ch_stop(isp, 0), true)', 1)
     elif args.control == 'reset':
         body = bodies['isp_firmware_boot']
         body = body.replace('WRITE_ONCE(isp->ipc_error, 0);', '')
@@ -144,6 +146,9 @@ def main():
         if args.control == 'drain':
             bodies['ipc_chan_handle'] = bodies['ipc_chan_handle'].replace(
                 'for (u32 i = 0; i < chan->num; i++)', 'while (1)')
+    if 'apple_isp_indicator_end(isp);' in bodies.get('apple_isp_stop_capture', ''):
+        end_indicator = function((DRIVER / 'isp-cam.c').read_text(), 'apple_isp_indicator_end')
+        bodies = {'apple_isp_indicator_end': end_indicator, **bodies}
     code = (ROOT / ('tools/asahi/isp/' + args.suite + '.c')).read_text()
     if args.suite in ['returns', 'queue']:
         prefix = (ROOT / 'tools/asahi/isp/buffers.c').read_text()
