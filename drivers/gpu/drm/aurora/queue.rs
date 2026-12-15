@@ -4,7 +4,7 @@
 //! pre-commit refusal, shared-memory ring ingestion, syncobj wait/signal
 //! management, and direct Classic 27.2 / SKSM hardware dispatch.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kernel::alloc::kvec::{InsertError, PushError};
 use kernel::bindings;
 use kernel::device::{Bound, Device};
@@ -993,6 +993,45 @@ pub(crate) fn g17p_pool_fits(blocks: usize) -> Result {
 pub(crate) const POOL_DRAIN_LIMIT_NS: u64 = 500_000_000;
 #[cfg(CONFIG_KUNIT)]
 pub(crate) const POOL_VA_LIMIT_NS: u64 = 30_000_000_000;
+/// Idle window after which an open G17P compute queue's grown lower-VA pool is vacated.
+pub(crate) const COMPUTE_OPEN_IDLE_NS: u64 = 30_000_000_000;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OpenPoolVacate {
+    Skip,
+    VacateNow,
+    Wait(u64),
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct OpenComputePoolVacateState {
+    pub(crate) has_grown_pool: bool,
+    pub(crate) open: bool,
+    pub(crate) claimed: bool,
+    pub(crate) has_backlog: bool,
+    pub(crate) drained: bool,
+    pub(crate) pool_settled: bool,
+    pub(crate) killed: bool,
+    pub(crate) channel_ack_pending: bool,
+    pub(crate) traversal_running: bool,
+    pub(crate) restart_pending: bool,
+}
+
+pub(crate) const fn g17p_open_compute_pool_vacate_due(
+    s: OpenComputePoolVacateState, now_ns: u64, last_pub_ns: u64, require_idle: bool,
+) -> OpenPoolVacate {
+    if !s.has_grown_pool || !s.open || s.claimed || s.has_backlog || !s.drained || !s.pool_settled
+        || s.killed || s.channel_ack_pending || s.traversal_running || s.restart_pending {
+        return OpenPoolVacate::Skip;
+    }
+    if !require_idle { return OpenPoolVacate::VacateNow; }
+    let elapsed = now_ns.saturating_sub(last_pub_ns);
+    if elapsed >= COMPUTE_OPEN_IDLE_NS {
+        OpenPoolVacate::VacateNow
+    } else {
+        OpenPoolVacate::Wait(COMPUTE_OPEN_IDLE_NS - elapsed)
+    }
+}
 
 enum Awaited<T> {
     Ready(T),
@@ -1115,7 +1154,6 @@ struct KickOutputs {
     heap: KVec<OutSync>,
     anchor: Option<OutputAnchor>,
     published: bool,
-    burst: bool,
 }
 
 struct PendingKick {
@@ -1138,14 +1176,16 @@ fn retry_kick(e: Error) -> bool { matches!(e, EAGAIN | EINTR | ERESTARTSYS) }
 
 struct StampRollback<'a> {
     fw: &'a Firmware,
+    ev: u32,
     slot: &'a StampSlot,
     stamp: u64,
     armed: bool,
 }
 
 impl<'a> StampRollback<'a> {
-    fn new(fw: &'a Firmware, slot: &'a StampSlot, stamp: u64) -> Self {
-        Self { fw, slot, stamp, armed: true }
+    fn new(fw: &'a Firmware, ev: u32, slot: &'a StampSlot, stamp: u64) -> Self {
+        fw.note_slot_active(ev);
+        Self { fw, ev, slot, stamp, armed: true }
     }
     fn commit(mut self) {
         self.armed = false;
@@ -1157,6 +1197,7 @@ impl Drop for StampRollback<'_> {
     fn drop(&mut self) {
         if self.armed {
             self.slot.rollback(self.stamp, ECANCELED);
+            self.fw.clear_slot_if_idle(self.ev, self.slot);
             self.fw.maybe_clear_pmp_gpu_busy();
         }
     }
@@ -1819,6 +1860,7 @@ pub(crate) struct SksmComputeGraph {
     pool_gva: u64,
     pool_bytes: usize,
     grown_pool: Option<GrownPool>,
+    grown_pool_last_pub_ns: u64,
     fl_slot: u32,
     fl_gen: u64,
     pool_used: bool,
@@ -2714,6 +2756,7 @@ impl SksmComputeGraph {
             ctx: ContextBinding::new(ctx.clone()), preempt, preempt_gva, usage, usage_gva, operand,
             operand_gva, context_high, fl_ctrl, fl_state, bulk: Some(bulk),
             bulk_scrub: BulkScrub::default(), pool_gva, pool_bytes: pool.total, grown_pool: None,
+            grown_pool_last_pub_ns: 0,
             fl_slot, fl_gen: 1, pool_used: false, item_prod: 0, desc_slots,
             rec_item_end: [None; SKSM_COMP_REC_SLOTS], desc_item_end: [None; SKSM_COMP_DESC_SLOTS],
             last_target_stamp: None, submitted: 0, wn_since: None, room_since: None,
@@ -2815,7 +2858,20 @@ impl SksmComputeGraph {
             pool.reinstall_g17p(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
             self.fw.sync_and_tlbi_fw();
         }
+        self.grown_pool_last_pub_ns = fence::now_ns();
         Ok(self.grown_pool.replace(GrownPool { obj, blocks }))
+    }
+    fn vacate_grown_pool(&mut self) -> Option<GrownPool> {
+        if self.grown_pool.is_none() || self.is_m5 { return None; }
+        if !self.is_drained() || !self.pool_settled() { return None; }
+        if self.pool_used {
+            if !self.ctx.release_freelist(self.fl_gen, self.fl_slot) { return None; }
+            self.fl_gen = next_freelist_gen(self.fl_gen);
+            self.needs_reconfig = true;
+            self.pool_used = false;
+        }
+        self.restore_default_pool();
+        self.grown_pool.take()
     }
     fn restore_default_pool(&mut self) {
         if self.grown_pool.is_none() { return; }
@@ -4043,6 +4099,113 @@ struct RenderSibling {
     claim: Option<QuotaClaim>,
 }
 
+struct G17pCompPoolClaim<'a>(&'a AtomicU32);
+
+impl Drop for G17pCompPoolClaim<'_> {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+}
+
+pub(crate) fn vacate_idle_open_g17p_compute_pools(
+    fw: &Firmware, exclude: Option<*const Queue>, require_idle: bool,
+) -> (usize, Option<Delta>) {
+    if !fw.is_g17p() || !fw.is_healthy() || fw.is_classic_recovering() {
+        return (0, None);
+    }
+    type Vacated = (GrownPool, Arc<Vm>);
+    let mut vacated: [Option<Vacated>; crate::fw::SKSM_COMP_GRAPH_SLOTS] =
+        [const { None }; crate::fw::SKSM_COMP_GRAPH_SLOTS];
+    let mut vacated_len = 0usize;
+    let mut next_wait_ns: Option<u64> = None;
+    let now = fence::now_ns();
+    {
+        let mut owners = fw.g17p_comp_pool_owners().lock();
+        let mut i = 0usize;
+        while i < owners.len() {
+            if exclude.is_some_and(|ex| core::ptr::eq(owners[i].0, ex)) {
+                i += 1;
+                continue;
+            }
+            // SAFETY: a queue in `g17p_comp_pool_owners` stays alive until it removes itself
+            // under this same lock in `Queue::drop` (`unclaim_g17p_comp_pool`).
+            let q = unsafe { &*owners[i].0 };
+            let Some(mut g) = q.inner.try_lock() else {
+                if require_idle {
+                    let retry_ns = 1_000_000_000u64;
+                    next_wait_ns = Some(next_wait_ns.map_or(retry_ns, |w| w.min(retry_ns)));
+                }
+                i += 1;
+                continue;
+            };
+            let open = g.closed == Closed::Open && !g.destroyed;
+            let has_backlog = g.kept_any();
+            let Some(sc) = g.sksm_compute.as_mut() else {
+                drop(g);
+                owners.swap_remove(i);
+                continue;
+            };
+            if sc.grown_pool.is_none() {
+                drop(g);
+                owners.swap_remove(i);
+                continue;
+            }
+            let state = OpenComputePoolVacateState {
+                has_grown_pool: true,
+                open,
+                claimed: q.g17p_comp_pool_claimed.load(Ordering::Acquire) != 0,
+                has_backlog,
+                drained: sc.is_drained(),
+                pool_settled: sc.pool_settled(),
+                killed: sc.ctx.killed(),
+                channel_ack_pending: fw.channel_ack_pending(&[sc.qid], true),
+                traversal_running: !sc.is_m5 && q.stamp_slot.traversal_running(),
+                restart_pending: q.stamp_slot.kept_since().is_some(),
+            };
+            match g17p_open_compute_pool_vacate_due(
+                state, now, sc.grown_pool_last_pub_ns, require_idle,
+            ) {
+                OpenPoolVacate::VacateNow => {
+                    if let Some(old) = sc.vacate_grown_pool() {
+                        let vm = q.vm.clone();
+                        drop(g);
+                        owners.swap_remove(i);
+                        if let Some(slot) = vacated.get_mut(vacated_len) {
+                            *slot = Some((old, vm));
+                            vacated_len += 1;
+                        } else {
+                            vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]);
+                            drop(old);
+                        }
+                    } else {
+                        drop(g);
+                        i += 1;
+                    }
+                }
+                OpenPoolVacate::Wait(rem_ns) => {
+                    next_wait_ns = Some(next_wait_ns.map_or(rem_ns, |w| w.min(rem_ns)));
+                    drop(g);
+                    i += 1;
+                }
+                OpenPoolVacate::Skip => {
+                    if require_idle {
+                        next_wait_ns = Some(
+                            next_wait_ns
+                                .map_or(COMPUTE_OPEN_IDLE_NS, |w| w.min(COMPUTE_OPEN_IDLE_NS)),
+                        );
+                    }
+                    drop(g);
+                    i += 1;
+                }
+            }
+        }
+    }
+    for (old, vm) in vacated.into_iter().take(vacated_len).flatten() {
+        vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]);
+        drop(old);
+    }
+    if vacated_len > 0 { fw.progress_notify(); }
+    (vacated_len, next_wait_ns.map(|ns| Delta::from_nanos(ns as i64)))
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct SiblingOwner(*const Queue);
 
@@ -4098,7 +4261,6 @@ struct QueueInner {
     qid_claim: Option<QuotaClaim>,
     sksm_render_claim: Option<QuotaClaim>,
     last_was_compute: bool,
-    wait_burst: WaitBurst,
     last_comp_kick: [Option<(u32, u64)>; COMPUTE_CHANNELS_MAX],
     last_fs_kick: [Option<(u32, u64)>; RENDER_PAIRS_MAX],
     render_live: Option<KVVec<Option<LiveRender>>>,
@@ -4128,23 +4290,6 @@ struct QueueInner {
 
 // SAFETY: pointers refer to pinned GEM shmem vmaps owned by `Queue` for its lifetime.
 unsafe impl Send for QueueInner {}
-#[derive(Default)]
-struct WaitBurst {
-    last_ns: u64,
-    gaps: u8,
-}
-
-impl WaitBurst {
-    fn note(&mut self, now: u64) -> bool {
-        const MAX_GAP_NS: u64 = 4_000_000;
-        const BURST_GAPS: u8 = 8;
-        self.gaps = if self.last_ns != 0 && now.wrapping_sub(self.last_ns) <= MAX_GAP_NS {
-            self.gaps.saturating_add(1)
-        } else { 0 };
-        self.last_ns = now;
-        self.gaps >= BURST_GAPS
-    }
-}
 
 impl QueueInner {
     fn kept_any(&self) -> bool { self.backlog.iter().any(|b| !b.is_empty()) }
@@ -4258,6 +4403,7 @@ pub(crate) struct Queue {
     #[pin]
     pending_kick: Mutex<Option<PendingKick>>,
     out_fence: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
+    g17p_comp_pool_claimed: AtomicU32,
     #[pin]
     inner: Mutex<QueueInner>,
 }
@@ -5198,6 +5344,7 @@ impl Queue {
                 failed,
                 pending_kick <- new_mutex!(None),
                 out_fence: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+                g17p_comp_pool_claimed: AtomicU32::new(0),
                 inner <- new_mutex!(QueueInner {
                     cons_bytes: 0, classic_comp: None, sksm_compute: None, sksm_siblings,
                     comp_order: [0; COMPUTE_CHANNELS_MAX],
@@ -5207,7 +5354,7 @@ impl Queue {
                     render_seq: 0, ring_renders: 0, renders_published: 0, render_log,
                     ring_computes: 0, computes_published: 0, comp_log, qid_claim: Some(qid_claim),
                     sksm_render_claim: None, last_was_compute: true,
-                    wait_burst: WaitBurst::default(), last_comp_kick: [None; COMPUTE_CHANNELS_MAX],
+                    last_comp_kick: [None; COMPUTE_CHANNELS_MAX],
                     last_fs_kick: [None; RENDER_PAIRS_MAX], render_live, render_live_seq: 0,
                     pending_render_ts: false, pending_comp_ts: false,
                     foreign_ts_writers: ForeignTsWriters::new(), kept_seq: 0,
@@ -5661,6 +5808,7 @@ impl Queue {
             });
             if let Err(e) = pushed { return self.kick_failed(e, resumed, outputs, out); }
         }
+        let _pool_claim = self.claim_g17p_comp_pool();
         let mut prepared_ts = match self.mem
             .charging(|| self.prepare_kick_unlocked(ddev, prod_bytes)) {
             Ok(ts) => ts,
@@ -5672,7 +5820,7 @@ impl Queue {
         )?;
         if let Some((util_min, duration_ms)) = self.fw.syncobj_wait_hint() {
             file.set_syncobj_wait_hint(util_min, duration_ms);
-        } else if outputs.burst { file.set_syncobj_wait_hint(self.fw.wait_util_min(), 8); }
+        }
         Ok(())
     }
     fn prepare_outputs(
@@ -5740,7 +5888,7 @@ impl Queue {
         Ok(KickOutputs {
             stack: stack_out, len: stack_out_len, heap: heap_out,
             anchor: anchor_idx.map(|index| OutputAnchor { index, scope, tl_node }),
-            published: false, burst: false,
+            published: false,
         })
     }
     #[inline(always)]
@@ -5761,7 +5909,7 @@ impl Queue {
             FwTimes::ClassicCompute(unsafe { pipe.work_obj.cpu.add(cw_off + CL_COMPUTE_TICKS_OFF) })
         });
         let (fence, stamp_val) = self.stamp_slot.push_full(stamp_prep, None, fw_times)?;
-        let rollback = StampRollback::new(&self.fw, &self.stamp_slot, stamp_val);
+        let rollback = StampRollback::new(&self.fw, self.event_id, &self.stamp_slot, stamp_val);
         let (pool, unit, manager) = if scs.needed != 0 {
             let (refs, _seeds, k, page) = self.vm.commit_classic_scs()?;
             (refs, Some(k), page)
@@ -5891,7 +6039,7 @@ impl Queue {
             }
         }
         let (fence, stamp_val) = comp_slot.push_full(stamp_prep, None, fw_times)?;
-        let rollback = StampRollback::new(&self.fw, comp_slot, stamp_val);
+        let rollback = StampRollback::new(&self.fw, comp_qid, comp_slot, stamp_val);
         let mut comp_prior_render = [None; RENDER_PAIRS_MAX];
         let mut through = [Through::Nothing; RENDER_PAIRS_MAX];
         if let Some(target) = ring::render_target(cmd) {
@@ -6139,6 +6287,7 @@ impl Queue {
         );
         if !is_m5 {
             sc.started |= ring;
+            if sc.grown_pool.is_some() { sc.grown_pool_last_pub_ns = fence::now_ns(); }
             self.fw.published_or_lost(
                 self.fw.ring_sksm_mailbox_doorbell(2, prio), "compute doorbell refused",
             );
@@ -6224,7 +6373,7 @@ impl Queue {
         let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
         let fw_times = st.pipe.pool.as_deref().map_or(FwTimes::None, |rp| rp.pass_ticks(rslot));
         let (fence, stamp_val) = st.stamp_slot.push_full(stamp_prep, None, fw_times)?;
-        let rollback = StampRollback::new(&self.fw, &st.stamp_slot, stamp_val);
+        let rollback = StampRollback::new(&self.fw, st.pipe.fs_event_id, &st.stamp_slot, stamp_val);
         let want_scs = render_scs.needed != 0;
         let mode_changed = st.pipe.scs_mode != want_scs;
         let mut scs_guard = self.vm.lock_classic_scs_render();
@@ -6486,12 +6635,12 @@ impl Queue {
         render_layout: Option<SksmTargetLayout>, mesh_storage: u64, prep_rgen: u64, drained: bool,
         long: bool, has_replay: bool,
     ) -> Result<Fence> {
-        let fw_times = g.render_graph(rend_pair).map_or(FwTimes::None, |sr| {
+        let (fs_qid, fw_times) = g.render_graph(rend_pair).map_or((u32::MAX, FwTimes::None), |sr| {
             let rslot = (sr.submitted as usize) % SKSM_RENDER_REC_SLOTS;
             let at = rslot * SKSM_RENDER_REC_STRIDE + SKSM_REC_TS_OFF;
             // SAFETY: `at + 0x20 <= records.size`.
             let p = unsafe { sr.records.cpu.add(at) }.cast::<u64>();
-            if sr.is_m5 { FwTimes::M5Render(p) } else { FwTimes::G17pRender(p) }
+            (sr.fs_qid, if sr.is_m5 { FwTimes::M5Render(p) } else { FwTimes::G17pRender(p) })
         });
         let rend_in_flight = rend_slot.in_flight();
         let rend_busy = rend_in_flight > 0;
@@ -6500,7 +6649,7 @@ impl Queue {
             }).count().min(u16::MAX as usize) as u16;
         let render_backlog = g.backlog[LANE_RENDER].len();
         let (fence, stamp_val) = rend_slot.push_full(stamp_prep, None, fw_times)?;
-        let rollback = StampRollback::new(&self.fw, rend_slot, stamp_val);
+        let rollback = StampRollback::new(&self.fw, fs_qid, rend_slot, stamp_val);
         let mut prior_comp_kicks = [None; COMPUTE_CHANNELS_MAX];
         if self.stamp_slot.in_flight() > 0 { prior_comp_kicks[0] = g.last_comp_kick[0]; }
         for (ch, sib) in g.sksm_siblings.iter().enumerate() {
@@ -7244,6 +7393,7 @@ impl Queue {
         let mut compute_wn: [SharedWn<'_>; COMPUTE_CHANNELS_MAX] =
             core::array::from_fn(|_| SharedWn::new(self.spec.is_m5_family()));
         let mut blocked: Option<(usize, u32, Option<Fence>, KeepReason)> = None;
+        let mut classic_engine_parked = false;
         let mut kick_index = 0usize;
         let mut plan = KeepPlan::new(core::array::from_fn(|l| {
             !classic && g.backlog.get(l).is_some_and(|b| !b.is_empty())
@@ -7308,6 +7458,7 @@ impl Queue {
                     db.flush();
                     self.plan_blocked(&mut plan, &mut g, &cmds, b, &mut kick_index)?;
                 }
+                classic_engine_parked = false;
                 if head.is_none() {
                     let lane = self.lane(cmd);
                     let o = LANES - 1 - lane;
@@ -7844,6 +7995,7 @@ impl Queue {
                         match claim {
                             ClassicClaim::Held(guard) => Some(guard),
                             ClassicClaim::Blocked(f) => {
+                                classic_engine_parked = true;
                                 blocked = Some((ci, tmp_cons, f, KeepReason::ClassicSlot));
                                 continue 'cmds;
                             }
@@ -7966,6 +8118,9 @@ impl Queue {
                     let other = g.backlog.get(h.lane ^ 1).is_some_and(|b| !b.is_empty());
                     let advanced_replay = replay_from.is_some() && h.lane == LANE_COMPUTE
                         && last_fence.is_some() && !g.backlog[LANE_RENDER].is_empty();
+                    if self.spec.is_classic() && !classic_engine_parked {
+                        self.fw.classic_forget_waiter(self.id);
+                    }
                     requeued = Some(blocked_next(
                         blocker.as_ref(), reason, other || advanced_replay,
                     ));
@@ -8021,23 +8176,32 @@ impl Queue {
                     h.nowait_retries += 1;
                     Self::requeue(&mut g, h);
                     finish(g, &mut db);
+                    if self.spec.is_classic() {
+                        self.fw.classic_forget_waiter(self.id);
+                    }
                     return Ok(Next::Later);
                 }
                 g.part_ended(&h);
                 finish(g, &mut db);
+                if self.spec.is_classic() && res.is_err() {
+                    self.fw.classic_forget_waiter(self.id);
+                }
                 self.finish_deferred(h, res.err());
                 return Ok(Next::Done);
             }
         }
-        let burst = cfg!(CONFIG_UCLAMP_TASK) && ring_prod.is_some() && !resumed && kept.is_none()
-            && res.is_ok() && kick_index == 1
-            && outputs.len != 0 && g.wait_burst.note(shim::timer_ns());
         unlock_then_ring(g, &mut db);
         if unclaim_sibling { self.unclaim_render_sibling_if_unclaimed(); }
         if let Some(kept) = kept {
+            if self.spec.is_classic() && kept.is_err() {
+                self.fw.classic_forget_waiter(self.id);
+            }
             return self.kept_outputs(kept, resumed || last_fence.is_some(), outputs, out);
         }
         if let Err(e) = res {
+            if self.spec.is_classic() {
+                self.fw.classic_forget_waiter(self.id);
+            }
             let e = if e == ETIMEDOUT { EAGAIN } else { e };
             return self.kick_failed(e, resumed || last_fence.is_some(), outputs, out)
                 .map(|()| Next::Done);
@@ -8077,7 +8241,6 @@ impl Queue {
             }
         };
         outputs.attach(final_fence, Some(&self.progress_timeline))?;
-        outputs.burst = burst && n == 1;
         Ok(Next::Done)
     }
     #[allow(clippy::too_many_arguments)]
@@ -8324,6 +8487,7 @@ impl Queue {
         };
         if let Some(next) = self.close_for_open_client() { return next; }
         if let Some(next) = self.settle_restart() { return next; }
+        let _pool_claim = self.claim_g17p_comp_pool();
         loop {
             let mut outputs = KickOutputs::default();
             let mut out = OutFenceLease::empty(self);
@@ -8495,7 +8659,11 @@ impl Queue {
             let (d, comp, rend, foreign) = {
                 let mut g = self.inner.lock();
                 let next = g.backlog[0].pop_front().or_else(|| g.backlog[1].pop_front());
-                let Some(d) = next else { return; };
+                let Some(d) = next else {
+                    drop(g);
+                    if self.spec.is_classic() { self.fw.classic_forget_waiter(self.id); }
+                    return;
+                };
                 (
                     d, self.compute_pending_of(&g), self.render_pending_of(&g),
                     g.foreign_ts_writers.snapshot_pending(),
@@ -9161,7 +9329,20 @@ impl Queue {
         } else {
             if blocks > crate::rt::G17P_MAX_BLOCKS { return Err(EINVAL); }
             let bytes = SksmPoolLayout::g17p_with_blocks(render, 0, blocks).total as u64;
-            let obj = GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes)?;
+            let obj = match GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes) {
+                Ok(obj) => obj,
+                Err(e) if e == ENOSPC => {
+                    let freed = vacate_idle_open_g17p_compute_pools(
+                        &self.fw, Some(core::ptr::from_ref(self)), false,
+                    ).0;
+                    if freed > 0 {
+                        GrownObj::new_g17p_pool(ddev, &self.fw, &self.vm, bytes)?
+                    } else {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            };
             let pool = SksmPoolLayout::g17p_with_blocks(render, obj.gva, blocks);
             if let Err(e) = pool.seed_tables(obj.mem()) {
                 self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
@@ -9224,11 +9405,31 @@ impl Queue {
                 Err(e) => break Err(e),
             }
         };
+        let installed = pending_obj.is_none();
         if let Some(unused) = pending_obj {
             self.vm.unmap_internal_ranges(&[(unused.gva, unused.bytes)]);
         }
         if let Some(old) = res? { self.vm.unmap_internal_ranges(&[(old.obj.gva, old.obj.bytes)]); }
+        if !render && m5_geom.is_none() && installed {
+            self.register_g17p_comp_pool();
+            self.fw.arm_sksm_idle_shrink(Delta::from_nanos(COMPUTE_OPEN_IDLE_NS as i64));
+        }
         Ok(())
+    }
+    fn claim_g17p_comp_pool(&self) -> G17pCompPoolClaim<'_> {
+        self.g17p_comp_pool_claimed.fetch_add(1, Ordering::AcqRel);
+        G17pCompPoolClaim(&self.g17p_comp_pool_claimed)
+    }
+    fn register_g17p_comp_pool(&self) {
+        let mut owners = self.fw.g17p_comp_pool_owners().lock();
+        let me = core::ptr::from_ref(self);
+        if !owners.iter().any(|o| core::ptr::eq(o.0, me)) {
+            let _ = owners.push_within_capacity(SiblingOwner(me));
+        }
+    }
+    fn unclaim_g17p_comp_pool(&self) {
+        let me = core::ptr::from_ref(self);
+        self.fw.g17p_comp_pool_owners().lock().retain(|o| !core::ptr::eq(o.0, me));
     }
     #[allow(clippy::too_many_arguments)]
     fn prepare_render_pair_unlocked(
@@ -9819,6 +10020,7 @@ impl Queue {
             g.take_held()
         };
         self.cancel_backlog(EIO);
+        self.unclaim_g17p_comp_pool();
         let released = self.release_held(held);
         let quarantined = released.quarantined_vm;
         if quarantined { self.vm.note_quarantine(); }
@@ -9836,6 +10038,7 @@ impl PinnedDrop for Queue {
         if let Some(saved) = self.pending_kick.lock().take() { self.abandon_kick(saved); }
         self.close_backlog();
         self.unclaim_render_sibling();
+        self.unclaim_g17p_comp_pool();
         let of = self.out_fence.swap(core::ptr::null_mut(), Ordering::AcqRel);
         // SAFETY: `out_fence` holds only `OutFence::into_raw` pointers, owned by the slot.
         drop(unsafe { shim::OutFence::from_raw(of) });
