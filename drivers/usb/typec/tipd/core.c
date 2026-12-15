@@ -3401,6 +3401,14 @@ VISIBLE_IF_KUNIT int cd321x_session_pm(struct notifier_block *nb, unsigned long 
 		if (cd->session_pm_armed)
 			cd321x_session_restore(cd);
 		cd->session_pm_armed = false;
+		if (!pm_dark_wake()) {
+			guard(mutex)(&cd->tps.lock);
+			if (cd->rearm_pending) {
+				cd->rearm_tries = 0;
+				cd->rearm_resets = 0;
+				cd321x_rearm_debug_link(cd);
+			}
+		}
 		break;
 	}
 	return NOTIFY_OK;
@@ -5096,11 +5104,8 @@ int tipd_init(struct tps6598x *tps)
 
 	fwnode_handle_put(fwnode);
 
-	if (tps->wakeup && tps->irq) {
+	if (tps->wakeup && tps->irq)
 		devm_device_init_wakeup(tps->dev);
-		if (!tps->sleep_event)
-			enable_irq_wake(tps->irq);
-	}
 
 	tipd_port_list_add(tps);
 	cd321x_replug_kept_attach(tps);
@@ -5319,9 +5324,12 @@ EXPORT_SYMBOL_GPL(tipd_shutdown);
 int tipd_suspend(struct tps6598x *tps)
 {
 	if (tps->wakeup) {
-		if (!tps->sleep_event) {
+		if (tps->irq && !tps->sleep_event && device_may_wakeup(tps->dev)) {
 			disable_irq(tps->irq);
-			enable_irq_wake(tps->irq);
+			if (!enable_irq_wake(tps->irq))
+				tps->irq_wake_armed = true;
+			else
+				enable_irq(tps->irq);
 		}
 	} else if (tps->reset) {
 		gpiod_set_value_cansleep(tps->reset, 1);
@@ -5348,12 +5356,13 @@ int tipd_resume(struct tps6598x *tps)
 			return ret;
 	}
 
-	if (tps->wakeup) {
-		if (!tps->sleep_event) {
+	if (tps->wakeup && tps->irq && !tps->sleep_event) {
+		if (tps->irq_wake_armed) {
 			disable_irq_wake(tps->irq);
+			tps->irq_wake_armed = false;
 			enable_irq(tps->irq);
 		}
-	} else if (tps->reset) {
+	} else if (!tps->wakeup && tps->reset) {
 		gpiod_set_value_cansleep(tps->reset, 0);
 		msleep(TPS_SETUP_MS);
 	}

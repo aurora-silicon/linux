@@ -1889,8 +1889,45 @@ static void t6031_sleep_check_stops(void)
 	panic("T6031 sleep: %s's stop failed (%d), not committing", dev_name(c->dev), c->stop_ret);
 }
 
+/*
+ * The ANE can drop its last SYS reference in PM_SUSPEND_PREPARE. On
+ * J516c both levels reached zero with BUSY still set (0x0f000b00), then
+ * the next power-up stalled at 0x0f000b4f. ANE_SYS uses manual power.
+ * Wait for a completed switch without trying to reset the shared domain.
+ */
+static bool t6031_ane_settled(u32 v)
+{
+	u32 levels = v & (PS_ACTUAL | PS_TARGET);
+
+	if (v & (PS_BUSY | PS_UNLATCH | PS_RESET | PS_DEV_DISABLE | PS_AUTO_ENABLE))
+		return false;
+	return !levels || levels == (PS_ACTUAL | PS_TARGET);
+}
+
+static int t6031_ane_check(struct apple_sleep *s, bool final)
+{
+	void __iomem *sys = sleep_region_reg(s, T6031_PS_ANE_SYS);
+	u32 v;
+	int ret;
+
+	/* Both the real and dry entry paths can safely sample this word. */
+	if (final)
+		ret = readl_poll_timeout_atomic(sys, v, t6031_ane_settled(v), 1,
+						PS_OFF_TIMEOUT_US);
+	else
+		ret = readl_poll_timeout(sys, v, t6031_ane_settled(v), 10, PS_OFF_TIMEOUT_US);
+	if (ret && s->dev)
+		dev_err(s->dev, "T6031: ANE_SYS unsettled before %s (%#x)\n",
+			final ? "commit" : "device suspend", v);
+	return ret;
+}
+
 static int t6031_sleep_begin(struct apple_sleep *s)
 {
+	int ret = t6031_ane_check(s, false);
+
+	if (ret)
+		return ret;
 	s->region->attempt_active = true;
 	if (s->gp_pcie_undescribed) {
 		dev_err(s->dev, "T6031 sleep: refusing deep sleep without GP PCIe tunables\n");
@@ -1941,10 +1978,16 @@ static void t6031_sleep_before_enclave(struct apple_sleep *s)
 
 static int t6031_sleep_final_check(struct apple_sleep *s)
 {
+	int ret;
+
 	if (!t6031.pcie_host_owned)
 		return -EBUSY;
 	if (!s->smc.held || !s->smc.saved_ops || !s->smc.saved_ops->check)
 		return -EBUSY;
+	/* genpd may have switched SYS during device suspend. */
+	ret = t6031_ane_check(s, true);
+	if (ret)
+		return ret;
 	return s->smc.saved_ops->check(s->smc.data);
 }
 

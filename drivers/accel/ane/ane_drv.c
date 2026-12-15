@@ -6,6 +6,7 @@
 #include <linux/device.h>
 #include <linux/iommu.h>
 #include <linux/ktime.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of_device.h>
 #include <linux/overflow.h>
@@ -484,6 +485,29 @@ static void ane_preserve_bo(struct ane_device *ane, struct ane_bo *bo)
 	bo->pages = NULL;
 }
 
+VISIBLE_IF_KUNIT void ane_release_preserved_pages(struct page **pages,
+						  u32 npages)
+{
+	if (!pages)
+		return;
+
+	for (unsigned long i = 0; i < npages; i++) {
+		struct folio *folio;
+
+		if (!pages[i])
+			continue;
+		folio = page_folio(pages[i]);
+		/*
+		 * drm_gem_get_pages() takes one reference per shmem folio and
+		 * populates consecutive slots with its subpages.
+		 */
+		i += folio_nr_pages(folio) - folio_page_idx(folio, pages[i]) - 1;
+		folio_put(folio);
+	}
+	kvfree(pages);
+}
+EXPORT_SYMBOL_IF_KUNIT(ane_release_preserved_pages);
+
 void ane_reclaim_preserved(struct ane_device *ane)
 {
 	struct ane_preserved *p, *tmp;
@@ -513,9 +537,7 @@ void ane_reclaim_preserved(struct ane_device *ane)
 		mutex_unlock(&ane->iommu_lock);
 
 		kfree(p->mm);
-		for (u32 i = 0; i < p->npages; i++)
-			put_page(p->pages[i]);
-		kfree(p->pages);
+		ane_release_preserved_pages(p->pages, p->npages);
 		list_del(&p->list);
 		kfree(p);
 		count++;
