@@ -1381,6 +1381,7 @@ static int apple_qspi_probe(struct platform_device *pdev)
 	dev_dbg(dev, "QSPIMC version %#x, %lu Hz clock, txq=%u rxq=%u\n",
 		version, apple_qspi_clk_rate(qspi), qspi->tx_depth,
 		qspi->rx_depth);
+	device_enable_async_suspend(dev);
 	if (ctlr->auto_runtime_pm)
 		pm_runtime_put_autosuspend(dev);
 	return 0;
