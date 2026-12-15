@@ -47,7 +47,7 @@ module_param(auto_init, bool, 0444);
 MODULE_PARM_DESC(auto_init, "Arm GL2 and register /dev/tpm0 automatically during probe");
 
 static bool lock_sprr = true;
-module_param(lock_sprr, bool, 0444);
+module_param(lock_sprr, bool, 0644);
 MODULE_PARM_DESC(lock_sprr, "Lock SPRR_CONFIG and SPRR_KPERM_EL1 from GL2 on setup");
 
 static bool probe_selftest = true;
@@ -142,7 +142,13 @@ static int gl2_ftpm_map_pte(pte_t *ptep, unsigned long addr, void *data)
 	else
 		prot = PAGE_APPLE_GL2_RW;
 
-	set_pte_at(&init_mm, addr, ptep, pfn_pte(pfn, prot));
+	/*
+	 * Use set_pte() directly: the GL2 fTPM carveout is no-map (not in the
+	 * kernel linear map) and slots 0/1/8 clear PTE_UXN. Calling set_pte_at()
+	 * would trigger __sync_icache_dcache() on pte_user_exec() and fault
+	 * touching the unmapped linear-map address of a no-map page.
+	 */
+	set_pte(ptep, pfn_pte(pfn, prot));
 	return 0;
 }
 
@@ -311,6 +317,9 @@ static ssize_t ro_pcrs_show(struct device *dev, struct device_attribute *attr,
 	const struct gl2_ftpm_ro_view *ro = priv->ro;
 	int len = 0;
 
+	if (!ro)
+		return -ENODEV;
+
 	for (u32 i = 0; i < GL2_FTPM_PCR_COUNT && len < PAGE_SIZE - 80; i++)
 		len += sysfs_emit_at(buf, len, "pcr%02u: %*phN\n",
 				     i, GL2_FTPM_SHA256_SIZE, ro->pcrs[i]);
@@ -336,8 +345,12 @@ static ssize_t quote_show(struct device *dev, struct device_attribute *attr,
 {
 	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
 	struct gl2_ftpm_quote q;
-	u32 mask = priv->ro->boot_measured_mask ? priv->ro->boot_measured_mask : 0x313U;
+	u32 mask;
 	s64 rc;
+
+	if (!priv->active || !priv->ro)
+		return -ENODEV;
+	mask = priv->ro->boot_measured_mask ? priv->ro->boot_measured_mask : 0x313U;
 
 	mutex_lock(&priv->lock);
 	memcpy(priv->mbox->cmd_buf, priv->quote_nonce, GL2_FTPM_SHA256_SIZE);
@@ -530,12 +543,81 @@ static int gl2_ftpm_activate(struct gl2_ftpm_priv *priv)
 	return 0;
 }
 
+static int gl2_ftpm_map_region(struct gl2_ftpm_priv *priv)
+{
+	struct device *dev = priv->dev;
+	struct gl2_map_ctx mctx;
+	u32 ro_magic = 0, ro_ver = 0;
+	int rc;
+
+	if (priv->area)
+		return 0;
+
+	priv->area = get_vm_area(GL2_FTPM_TOTAL_SIZE, VM_ALLOC);
+	if (!priv->area)
+		return -ENOMEM;
+
+	priv->va_base = (unsigned long)priv->area->addr;
+	mctx.va_base = priv->va_base;
+	mctx.phys_base = priv->phys_base;
+
+	rc = apply_to_page_range(&init_mm, priv->va_base, GL2_FTPM_TOTAL_SIZE,
+				 gl2_ftpm_map_pte, &mctx);
+	if (rc)
+		goto err_vm;
+
+	flush_cache_vmap(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
+	flush_tlb_kernel_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
+	asm volatile("ic ialluis; dsb ish; isb" ::: "memory");
+
+	priv->ro = (const struct gl2_ftpm_ro_view *)(priv->va_base + GL2_FTPM_RO_OFF);
+	priv->mbox = (struct gl2_ftpm_mailbox *)(priv->va_base + GL2_FTPM_MBOX_OFF);
+
+	if (copy_from_kernel_nofault(&ro_magic, &priv->ro->magic, sizeof(ro_magic)) ||
+	    copy_from_kernel_nofault(&ro_ver, &priv->ro->version, sizeof(ro_ver))) {
+		dev_err(dev, "fault reading RO_VIEW at va=%p phys=%pa (sprr_cfg=%#llx kperm=%#llx)\n",
+			priv->ro, &priv->phys_base,
+			read_sysreg_s(SYS_APPLE_SPRR_CONFIG),
+			read_sysreg_s(SYS_APPLE_SPRR_KERNEL));
+		rc = -EFAULT;
+		goto err_vm;
+	}
+	if (ro_magic != GL2_FTPM_RO_MAGIC || ro_ver != GL2_FTPM_ABI_VERSION) {
+		dev_err(dev, "bad RO_VIEW header (magic=%#x ver=%u)\n",
+			ro_magic, ro_ver);
+		rc = -ENODEV;
+		goto err_vm;
+	}
+
+	dev_info(dev, "GL2 fTPM mapped at va=%#lx phys=%pa (events=%u mask=%#x)\n",
+		 priv->va_base, &priv->phys_base,
+		 priv->ro->event_count, priv->ro->boot_measured_mask);
+	return 0;
+
+err_vm:
+	priv->ro = NULL;
+	priv->mbox = NULL;
+	vunmap_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
+	free_vm_area(priv->area);
+	priv->area = NULL;
+	priv->va_base = 0;
+	return rc;
+}
+
 static ssize_t activate_store(struct device *dev, struct device_attribute *attr,
 			      const char *buf, size_t count)
 {
 	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
 	int rc;
 
+	if (!strncmp(buf, "map", 3)) {
+		rc = gl2_ftpm_map_region(priv);
+		return rc ? rc : (ssize_t)count;
+	}
+
+	rc = gl2_ftpm_map_region(priv);
+	if (rc)
+		return rc;
 	rc = gl2_ftpm_activate(priv);
 	return rc ? rc : (ssize_t)count;
 }
@@ -565,7 +647,6 @@ static int gl2_ftpm_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct gl2_ftpm_priv *priv;
-	struct gl2_map_ctx mctx;
 	struct resource res;
 	int rc;
 
@@ -590,50 +671,26 @@ static int gl2_ftpm_probe(struct platform_device *pdev)
 	mutex_init(&priv->lock);
 	dev_set_drvdata(dev, priv);
 
-	priv->area = get_vm_area(GL2_FTPM_TOTAL_SIZE, VM_ALLOC);
-	if (!priv->area)
-		return -ENOMEM;
-
-	priv->va_base = (unsigned long)priv->area->addr;
-	mctx.va_base = priv->va_base;
-	mctx.phys_base = priv->phys_base;
-
-	rc = apply_to_page_range(&init_mm, priv->va_base, GL2_FTPM_TOTAL_SIZE,
-				 gl2_ftpm_map_pte, &mctx);
-	if (rc)
-		goto err_vm;
-
-	flush_cache_vmap(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
-	flush_tlb_kernel_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
-	asm volatile("ic ialluis; dsb ish; isb" ::: "memory");
-
-	priv->ro = (const struct gl2_ftpm_ro_view *)(priv->va_base + GL2_FTPM_RO_OFF);
-	priv->mbox = (struct gl2_ftpm_mailbox *)(priv->va_base + GL2_FTPM_MBOX_OFF);
-
-	if (priv->ro->magic != GL2_FTPM_RO_MAGIC ||
-	    priv->ro->version != GL2_FTPM_ABI_VERSION) {
-		dev_err(dev, "bad RO_VIEW header (magic=%#x ver=%u)\n",
-			priv->ro->magic, priv->ro->version);
-		rc = -ENODEV;
-		goto err_vm;
-	}
-
-	dev_info(dev, "GL2 fTPM mapped at va=%#lx phys=%pa (events=%u mask=%#x)\n",
-		 priv->va_base, &priv->phys_base,
-		 priv->ro->event_count, priv->ro->boot_measured_mask);
+	dev_info(dev, "GL2 fTPM found at phys=%pa (auto_init=%d lock_sprr=%d)\n",
+		 &priv->phys_base, auto_init, lock_sprr);
 
 	if (auto_init) {
-		rc = gl2_ftpm_activate(priv);
+		rc = gl2_ftpm_map_region(priv);
 		if (rc)
-			goto err_vm;
+			return rc;
+		rc = gl2_ftpm_activate(priv);
+		if (rc) {
+			priv->ro = NULL;
+			priv->mbox = NULL;
+			vunmap_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
+			free_vm_area(priv->area);
+			priv->area = NULL;
+			priv->va_base = 0;
+			return rc;
+		}
 	}
 
 	return 0;
-
-err_vm:
-	vunmap_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
-	free_vm_area(priv->area);
-	return rc;
 }
 
 static void gl2_ftpm_remove(struct platform_device *pdev)
@@ -647,8 +704,11 @@ static void gl2_ftpm_remove(struct platform_device *pdev)
 		gl2_ftpm_global = NULL;
 		priv->active = false;
 	}
-	vunmap_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
-	free_vm_area(priv->area);
+	if (priv->area) {
+		vunmap_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
+		free_vm_area(priv->area);
+		priv->area = NULL;
+	}
 }
 
 static const struct of_device_id gl2_ftpm_of_match[] = {
