@@ -11826,6 +11826,11 @@ impl Firmware {
             )
         };
         if commit.is_null() {
+            if self.spec.is_tier3() {
+                if let Some(rt) = self.tier3.lock().clone() {
+                    rt.sleep_complete(false, &self.crashed);
+                }
+            }
             self.sleeping.store(false, Ordering::Release);
             return Err(EBUSY);
         }

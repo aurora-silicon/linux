@@ -211,6 +211,13 @@ impl Tier3DmQueue {
         self.push_commands(&[cmd_va])
     }
 
+    fn can_push(&self, count: u32) -> bool {
+        if count == 0 {
+            return true;
+        }
+        v27_2_abi::queue_head(QUEUE_CAPACITY, self.head, self.retired_cursor(), count).is_ok()
+    }
+
     fn push_commands(&mut self, cmd_vas: &[u64]) -> Result<u32> {
         let count = u32::try_from(cmd_vas.len()).map_err(|_| EINVAL)?;
         if count == 0 {
@@ -489,7 +496,8 @@ impl Tier3RenderState {
             .map_or(0, |(_, cnt)| *cnt);
         if start_idx == 0 {
             vm.map_internal_pages(TIER3_RENDER_SCENE_SCRATCH_VA, &self.pb.scene_scratch.pages)?;
-            vm.map_internal_pages(TIER3_RENDER_TPC_VA, &self.pb.tpc_buf.pages)?;
+            /* `tpc_buf` is FW-writable while staying per-ASID in user TTB0 (`asahi/buffer.rs:1031`). */
+            vm.map_internal_fw_user_pages(TIER3_RENDER_TPC_VA, &self.pb.tpc_buf.pages)?;
             vm.map_internal_pages(TIER3_RENDER_TILEMAP_VA, &self.pb.tilemap_buf.pages)?;
             vm.map_internal_pages(TIER3_RENDER_AUX_FB_VA, &self.pb.aux_fb.pages)?;
         }
@@ -514,17 +522,28 @@ impl Tier3RenderState {
             return false;
         }
         let prev = self.allocated_blocks;
+        let mut mapped_end = prev;
+        let rollback = |tvb_blocks: &mut KVec<FwObj>, vm: &Option<Arc<Vm>>, end: u32| {
+            if let Some(ref vm) = vm {
+                if end > prev {
+                    let span = ((end - prev) as u64) * (PB_BLOCK_SIZE as u64);
+                    vm.unmap_internal_ranges(&[(Self::tvb_block_va(prev), span)]);
+                }
+            }
+            tvb_blocks.truncate(prev as usize);
+        };
         for blk_idx in prev..target {
             let Ok(blk) = pool.alloc_raw_wc(PB_BLOCK_SIZE, PTE_GPU_FW_SHARED_RW, true) else {
-                self.tvb_blocks.truncate(prev as usize);
+                rollback(&mut self.tvb_blocks, &self.active_render_vm, mapped_end);
                 return false;
             };
             let lower_va = Self::tvb_block_va(blk_idx);
             if let Some(ref vm) = self.active_render_vm {
                 if vm.map_internal_pages(lower_va, &blk.pages).is_err() {
-                    self.tvb_blocks.truncate(prev as usize);
+                    rollback(&mut self.tvb_blocks, &self.active_render_vm, mapped_end);
                     return false;
                 }
+                mapped_end = blk_idx + 1;
             }
             if v27_2_buffer::encode_block_descriptor(
                 slice_mut(&self.pb.block_list),
@@ -533,11 +552,11 @@ impl Tier3RenderState {
             )
             .is_err()
             {
-                self.tvb_blocks.truncate(prev as usize);
+                rollback(&mut self.tvb_blocks, &self.active_render_vm, mapped_end);
                 return false;
             }
             if self.tvb_blocks.push(blk, GFP_KERNEL).is_err() {
-                self.tvb_blocks.truncate(prev as usize);
+                rollback(&mut self.tvb_blocks, &self.active_render_vm, mapped_end);
                 return false;
             }
         }
@@ -757,9 +776,16 @@ impl Tier3Runtime {
     /// been unlinked (`tracking[0x94] == 0`), matching `drm/asahi/g14_v27_2.rs:acknowledge/free_slots`.
     fn reap_unacked_comp_slots(s: &mut Tier3SubmitInner) {
         let mut pending = s.comp_pool.state.unacked_mask();
+        let cur_user_stamp = s.compute_queue.read_user_stamp();
         while pending != 0 {
             let slot = pending.trailing_zeros() as usize;
             pending &= pending - 1;
+            let pending_stamp = s.comp_slot_stamp[slot];
+            if pending_stamp != 0
+                && cur_user_stamp.wrapping_sub(pending_stamp) >= 0x8000_0000
+            {
+                continue;
+            }
             let Some(off) = s.comp_pool.state.published_offsets(slot) else {
                 continue;
             };
@@ -768,6 +794,7 @@ impl Tier3Runtime {
             // SAFETY: as above.
             let cur_cpu = unsafe { s.comp_pool.cursors.cpu.add(off.cursor) };
             if Self::try_reap_tracking_pair(trk_cpu, cur_cpu) {
+                s.comp_slot_stamp[slot] = 0;
                 s.comp_pool.state.ack(slot);
             }
         }
@@ -804,6 +831,21 @@ impl Tier3Runtime {
                 false,
             )
         })
+    }
+
+    fn devctl_ring_has_space(&self) -> bool {
+        let _g = self.devctl_lock.lock();
+        let st = &self.channels[2 * V27_2_CHAN_DEVCTL];
+        shim::dsb_ld();
+        let prod = rd32_vol(st.cpu, 0x20);
+        let cons0 = rd32_vol(st.cpu, 0x00);
+        let cons1 = rd32_vol(st.cpu, 0x10);
+        if prod >= V27_2_RING_RECORDS || cons0 >= V27_2_RING_RECORDS || cons1 >= V27_2_RING_RECORDS
+        {
+            return false;
+        }
+        let next = (prod + 1) % V27_2_RING_RECORDS;
+        next != cons0 && next != cons1
     }
 
     fn send_devctl_record(&self, words: &[u32; 16]) -> Result<u32> {
@@ -1509,6 +1551,10 @@ impl Tier3Runtime {
             shim::dsb_sy();
 
             let first = !s.compute_queue.announced;
+            if !self.tx_ring_has_space(V27_2_CHAN_COMPUTE_PRIO2) {
+                s.comp_pool.state.cancel(slot);
+                return Err(EBUSY);
+            }
             let head = match s.compute_queue.push_command(cmd_va) {
                 Ok(h) => h,
                 Err(e) => {
@@ -1524,14 +1570,17 @@ impl Tier3Runtime {
                 s.compute_queue.event_slot as u8,
                 first,
             ) {
-                s.comp_pool.state.cancel(slot);
+                s.comp_pool.state.publish(slot);
+                s.comp_slot_stamp[slot] = stamp_val;
+                s.comp_pool.state.retire(slot, true);
                 return Err(e);
             }
             s.comp_pool.state.publish(slot);
             s.comp_slot_stamp[slot] = stamp_val;
             s.compute_queue.announced = true;
             if let Err(e) = self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2) {
-                s.comp_slot_stamp[slot] = 0;
+                /* Keep `comp_slot_stamp[slot] = stamp_val` so `reap_unacked_comp_slots` will not
+                 * overwrite the command buffer before firmware reaches `stamp_val` or recovers. */
                 s.comp_pool.state.retire(slot, true);
                 return Err(e);
             }
@@ -1587,7 +1636,9 @@ impl Tier3Runtime {
         let acked = res.is_ok() && self.retire_tracking_pair(trk_cpu, cur_cpu, crashed);
         let mut s = self.submit.lock();
         if s.comp_slot_stamp[slot] == stamp_val {
-            s.comp_slot_stamp[slot] = 0;
+            if res.is_ok() {
+                s.comp_slot_stamp[slot] = 0;
+            }
             s.comp_pool.state.retire(slot, !acked);
         }
         res
@@ -1969,6 +2020,17 @@ impl Tier3Runtime {
             .map_err(|_| EINVAL)?;
             shim::dsb_sy();
 
+            /* Verify BOTH FS and TA queues and TX submission rings have capacity before pushing
+             * either one so `fs_queue` is never left with an orphaned `OWN_BARRIER`. */
+            let ta_need = if pb_op.is_some() { 2 } else { 1 };
+            if !self.tx_ring_has_space(FS_SUBMISSION_RING)
+                || !self.tx_ring_has_space(TA_SUBMISSION_RING)
+                || !s.fs_queue.can_push(2)
+                || !s.ta_queue.can_push(ta_need)
+            {
+                return Err(EBUSY);
+            }
+
             /* Publish parameter counter before ringing doorbells (asahi/g14_v27_2.rs:1686). */
             s.render.counter_seq = s.render.counter_seq.wrapping_add(1);
             wr32_vol(s.render.pb.counter.cpu, 0, s.render.counter_seq);
@@ -2031,6 +2093,7 @@ impl Tier3Runtime {
                         r.height_px,
                     );
                 }
+                s.render.pb_initialized = false;
                 s.render.active_render_vm = None;
                 s.render.pb_slots.release(tok);
                 return Err(e);
@@ -2119,6 +2182,9 @@ impl Tier3Runtime {
                 match ev {
                     DecodedEvent::Notification(_) => {}
                     DecodedEvent::Grow(req) => {
+                        if !self.devctl_ring_has_space() {
+                            break;
+                        }
                         let granted = {
                             let mut s = self.submit.lock();
                             s.render.grow_blocks(&self.pool, 16, true)
@@ -2299,6 +2365,9 @@ impl Tier3Runtime {
 
     pub(crate) fn shutdown(&self, crashed: &AtomicI32) {
         self.healthy.store(false, Ordering::Release);
+        /* Drain any in-flight Tier 3 compute/render submit before powering off RTKit. */
+        let _c = self.compute_lock.lock();
+        let _r = self.render_lock.lock();
         if self.auto_pm_enabled.swap(false, Ordering::AcqRel) {
             let _ = shim::set_auto_pm(self.raw_dev, false);
         }
