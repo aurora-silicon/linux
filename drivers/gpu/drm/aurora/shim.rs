@@ -151,7 +151,7 @@ extern "C" {
         fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
     ) -> *mut DelayedWorkCtx;
     fn aurora_shim_hrtimer_alloc(
-        fn_cb: unsafe extern "C" fn(*mut c_void) -> bool, ctx: *mut c_void, period_ns: u64,
+        fn_cb: unsafe extern "C" fn(*mut c_void) -> u64, ctx: *mut c_void, period_ns: u64,
     ) -> *mut HrTimerCtx;
     fn aurora_shim_gem_vmap(
         obj: *mut bindings::drm_gem_object, cookie_out: *mut *mut GemVmapCookie,
@@ -794,7 +794,7 @@ pub(crate) fn delayed_work_alloc(
 
 #[inline]
 pub(crate) fn hrtimer_alloc(
-    fn_cb: unsafe extern "C" fn(*mut c_void) -> bool,
+    fn_cb: unsafe extern "C" fn(*mut c_void) -> u64,
     ctx: *mut c_void,
     period_ns: u64,
 ) -> *mut HrTimerCtx {
