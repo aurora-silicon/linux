@@ -3307,7 +3307,8 @@ impl SepData {
         // for a later touch, and never shared with /dev/sep-bio.
         let mut key_context = key_mode.then(|| crate::key::OwnedContext::new(self, evaluation));
 
-        let mut outcome = self.verify_one_image(onboard_online);
+        let mut onboard_idled = false;
+        let mut outcome = self.verify_one_image(onboard_online, &mut onboard_idled);
         // A retry straight from the capture (no finger in time, partial
         // contact, a damaged frame) compared nothing and needs no new
         // bring-up; the touch is simply taken again in the same prompt.
@@ -3325,7 +3326,7 @@ impl SepData {
             if matches!(outcome, bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR)) || sensor_reset {
                 self.forget_finger_lift();
                 let _ = sensor::idle();
-            } else {
+            } else if !onboard_idled {
                 self.pause_after_touch(c"verify");
             }
         }
@@ -3611,7 +3612,11 @@ impl SepData {
     // Every exit that fails a live verify logs why: userspace sees only a bare
     // "unspecified error", which cannot tell a sensor fault from a refused
     // match step.
-    fn verify_one_image(&self, onboard_online: bool) -> bio::VerifyOutcome {
+    fn verify_one_image(
+        &self,
+        onboard_online: bool,
+        onboard_idled: &mut bool,
+    ) -> bio::VerifyOutcome {
         let Some(user) = crate::sbio::UserId::new(self.bio_user()) else {
             dev_err_ratelimited!(self.dev, "verify: invalid probe user id\n");
             return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
@@ -3664,7 +3669,10 @@ impl SepData {
             CaptureWait::Ready(n) => CaptureSource::Local(n),
             CaptureWait::AccessoryReady => {
                 if onboard_armed {
-                    let _ = sensor::idle();
+                    *onboard_idled = sensor::idle().is_ok();
+                    if *onboard_idled {
+                        self.forget_finger_lift();
+                    }
                 }
                 match ta_uid {
                     Some(uid) => CaptureSource::Accessory(uid),
