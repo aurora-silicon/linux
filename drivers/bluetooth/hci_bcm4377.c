@@ -3455,7 +3455,7 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	 * power/wakeup turns it off for the controller. Skip managed-radio
 	 * hosts where apple_radio_begin() treats BT wakeup as a deep-sleep veto.
 	 */
-	if (!apple_radio_sleep_owned(&pdev->dev))
+	if (!apple_radio_sleep_managed(&pdev->dev))
 		device_set_wakeup_enable(&pdev->dev, true);
 	return devm_add_action_or_reset(&pdev->dev, bcm4377_hci_unregister_dev,
 					hdev);
