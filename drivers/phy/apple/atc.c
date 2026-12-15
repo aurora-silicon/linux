@@ -8847,6 +8847,22 @@ static int atcphy_map_resources(struct platform_device *pdev, struct apple_atcph
 			return dev_err_probe(atcphy->dev, PTR_ERR(addr),
 					     "Unable to map pipehandler regs\n");
 		atcphy->regs.pipehandler = addr;
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "usb2phy");
+		if (res) {
+			addr = devm_ioremap_resource(&pdev->dev, res);
+			if (IS_ERR(addr))
+				return dev_err_probe(atcphy->dev, PTR_ERR(addr),
+						     "Unable to map usb2phy regs\n");
+			atcphy->regs.usb2phy = addr;
+		}
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "usb2evt");
+		if (res) {
+			addr = devm_ioremap_resource(&pdev->dev, res);
+			if (IS_ERR(addr))
+				return dev_err_probe(atcphy->dev, PTR_ERR(addr),
+						     "Unable to map usb2evt regs\n");
+			atcphy->regs.usb2evt = addr;
+		}
 		return 0;
 	}
 
@@ -10735,6 +10751,37 @@ static int atcphy_suspend(struct device *dev)
 	return 0;
 }
 
+static bool atcphy_t8152_resume_fw(struct apple_atcphy *atcphy)
+{
+	if (atcphy->hw->gen != ATCPHY_GENERATION_T8152 ||
+	    !pm_resume_via_firmware() || !atcphy->regs.pipehandler)
+		return false;
+
+	if (atcphy->mode != APPLE_ATCPHY_MODE_OFF) {
+		atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+		atcphy->mode_dirty = true;
+	}
+	if (!(readl(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN) &
+	      PIPEHANDLER_AON_GEN_DWC3_RESET_N)) {
+		atcphy_setup_pipehandler(atcphy);
+		if (atcphy->regs.usb2phy && atcphy->regs.usb2evt)
+			atcphy_t8152_usb2_reset(atcphy);
+		clear32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN,
+			PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
+		set32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN,
+		      PIPEHANDLER_AON_GEN_DWC3_RESET_N);
+		if (atcphy->fixed_usb3) {
+			int ret = atcphy_configure(atcphy, APPLE_ATCPHY_MODE_USB3);
+
+			if (!ret && atcphy->host_active)
+				ret = atcphy_usb3_route(atcphy, true);
+			if (ret)
+				dev_warn(atcphy->dev, "fixed-USB3 resume failed: %d\n", ret);
+		}
+	}
+	return true;
+}
+
 /*
  * Nothing to save on the way down: whatever the PHY runs stays up when its
  * domain stays on. If the domain was switched off, restore the state here
@@ -10747,6 +10794,8 @@ static int atcphy_resume(struct device *dev)
 	guard(mutex)(&atcphy->lock);
 	if (atcphy->cio_sleep.prepared)
 		return atcphy->cio_sleep.changed && !atcphy->cio_sleep.restored ? -EIO : 0;
+	if (atcphy_t8152_resume_fw(atcphy))
+		return 0;
 	atcphy->t8132_suspended = false;
 	atcphy->pd_hold_sleep = false;
 	/*
