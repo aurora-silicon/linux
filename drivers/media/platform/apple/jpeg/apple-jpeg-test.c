@@ -1060,8 +1060,10 @@ static void apple_jpeg_decode_reject_test(struct kunit *test)
 						      AJ_SUBSAMPLING_420));
 	KUNIT_EXPECT_FALSE(test, apple_jpeg_can_decode(&apple_jpeg_t6050, AJ_SUBSAMPLING_420,
 						       AJ_SUBSAMPLING_GREY));
+	KUNIT_EXPECT_TRUE(test, apple_jpeg_can_decode(&apple_jpeg_t8152, AJ_SUBSAMPLING_420,
+						      AJ_SUBSAMPLING_420));
 	KUNIT_EXPECT_FALSE(test, apple_jpeg_can_decode(&apple_jpeg_t8152, AJ_SUBSAMPLING_420,
-						       AJ_SUBSAMPLING_420));
+						       AJ_SUBSAMPLING_GREY));
 	KUNIT_EXPECT_FALSE(test, apple_jpeg_can_decode(NULL, AJ_SUBSAMPLING_420,
 						       AJ_SUBSAMPLING_420));
 
@@ -1071,8 +1073,15 @@ static void apple_jpeg_decode_reject_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_jpeg_build_decode(&apple_jpeg_t8140, NULL, w,
 						      APPLE_JPEG_MAX_WRITES), -EINVAL);
 	KUNIT_EXPECT_EQ(test, apple_jpeg_build_decode(&apple_jpeg_t8140, &job, NULL, 1), -EINVAL);
-	KUNIT_EXPECT_EQ(test, apple_jpeg_build_decode(&apple_jpeg_t8152, &job, w,
-						      APPLE_JPEG_MAX_WRITES), -EOPNOTSUPP);
+	{
+		struct apple_jpeg_variant no_dec = apple_jpeg_t8152;
+
+		no_dec.decode = false;
+		KUNIT_EXPECT_FALSE(test, apple_jpeg_can_decode(&no_dec, AJ_SUBSAMPLING_420,
+							       AJ_SUBSAMPLING_420));
+		KUNIT_EXPECT_EQ(test, apple_jpeg_build_decode(&no_dec, &job, w,
+							      APPLE_JPEG_MAX_WRITES), -EOPNOTSUPP);
+	}
 	job.input |= 4;
 	KUNIT_EXPECT_EQ(test, apple_jpeg_build_decode(&apple_jpeg_t8140, &job, w,
 						      APPLE_JPEG_MAX_WRITES), -EINVAL);
