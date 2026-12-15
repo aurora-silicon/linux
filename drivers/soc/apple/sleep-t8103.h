@@ -1850,6 +1850,10 @@ static const struct apple_sleep_soc t8103_sleep_soc = {
 	.strict_gate_inventory = true,
 	.gate_coprocs = t8103_gate_coprocs,
 	.ngate_coprocs = ARRAY_SIZE(t8103_gate_coprocs),
+	.ps = {
+		.gpio = 0x130,
+		.apcie_gp = 0x3e8,
+	},
 	.boot_mpidr = 0x0,
 	.cpu_count = 8,
 	/* MPIDR affinity 2 is the cluster: E 0.0.n, P 1.1.n; start bits 4 * cluster + core */
