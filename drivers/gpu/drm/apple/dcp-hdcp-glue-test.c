@@ -244,7 +244,7 @@ static void glue_fini_unpublishes(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, READ_ONCE(g->dcp.hdcp));
 	KUNIT_EXPECT_TRUE(test, g->h.cancel);
 	/* Work queued after unbind never runs. */
-	KUNIT_EXPECT_FALSE(test, queue_work(system_wq, &g->h.teardown_work));
+	KUNIT_EXPECT_FALSE(test, queue_work(system_dfl_wq, &g->h.teardown_work));
 	KUNIT_EXPECT_NULL(test, dcp_hdcp_match_service(&g->ep, "dcpdp-device-epic", false));
 }
 
