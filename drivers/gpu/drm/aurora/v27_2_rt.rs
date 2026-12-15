@@ -408,6 +408,7 @@ struct Tier3RenderState {
     meta: [KBox<Tier3MetaBufs>; RENDER_PASS_SLOTS],
     next_buf: usize,
     pb_initialized: bool,
+    needs_scrub: bool,
     allocated_blocks: u32,
     published_blocks: u32,
     counter_seq: u32,
@@ -485,6 +486,7 @@ impl Tier3RenderState {
                 meta,
                 next_buf: 0,
                 pb_initialized: false,
+                needs_scrub: false,
                 allocated_blocks: INITIAL_TVB_BLOCKS,
                 published_blocks: INITIAL_TVB_BLOCKS,
                 counter_seq: 0,
@@ -1797,11 +1799,6 @@ impl Tier3Runtime {
             slice_mut(&s.render.fs[bidx].tracking)[8..0x100].fill(0);
             slice_mut(&s.render.meta[bidx].scene).fill(0);
             slice_mut(&s.render.meta[bidx].control_word).fill(0);
-            slice_mut(&s.render.pb.aux_fb).fill(0);
-            slice_mut(&s.render.pb.scene_scratch)[..0x40000 + scratch_layout.preempt_total_bytes]
-                .fill(0);
-            slice_mut(&s.render.pb.tpc_buf)[..scratch_layout.tpc_bytes].fill(0);
-            slice_mut(&s.render.pb.tilemap_buf)[..scratch_layout.tvb_tilemap_bytes].fill(0);
 
             let prev_tok = s.render.pb_token;
             let Some((tok, rebind_slot)) = s.render.pb_slots.acquire(prev_tok) else {
@@ -1809,7 +1806,15 @@ impl Tier3Runtime {
                 return Err(EBUSY);
             };
             let submit_res: Result<()> = (|| {
-            let vm_changed = s.render.last_vm_uid != vm.uid();
+            let prev_vm_uid = s.render.last_vm_uid;
+            let vm_changed = prev_vm_uid != vm.uid();
+            if (prev_vm_uid != 0 && vm_changed) || s.render.needs_scrub {
+                slice_mut(&s.render.pb.aux_fb).fill(0);
+                slice_mut(&s.render.pb.scene_scratch).fill(0);
+                slice_mut(&s.render.pb.tpc_buf).fill(0);
+                slice_mut(&s.render.pb.tilemap_buf).fill(0);
+                s.render.needs_scrub = false;
+            }
             s.render.last_vm_uid = vm.uid();
             s.render.pb_token = Some(tok);
             let pb_op = v27_2_buffer::plan_buffer_op(
@@ -2180,6 +2185,7 @@ impl Tier3Runtime {
             let mut s = self.submit.lock();
             if fw_times.is_err() {
                 s.render.pb_initialized = false;
+                s.render.needs_scrub = true;
             }
             s.render.active_render_vm = None;
             s.render.pb_slots.release(tok);
@@ -2310,6 +2316,7 @@ impl Tier3Runtime {
             }
             wr32_vol(self.control.cpu, self.layout.recovery_phase, 0);
             shim::dsb_sy();
+            self.submit.lock().render.needs_scrub = true;
             self.recovery_gen.fetch_add(1, Ordering::AcqRel);
         }
     }
