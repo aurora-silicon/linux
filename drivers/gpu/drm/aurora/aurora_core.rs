@@ -15784,13 +15784,14 @@ mod tests {
             }
         }
 
-        /* Only Tier 3 G14X (scene_control_words non-empty) shares kernel TTB1 in user ASIDs;
-         * G13 and G14G keep user TTB1 isolated on empty_ttb1_dma. */
-        for id in [0x8103u32, 0x6000, 0x6001, 0x8112] {
-            assert!(!ok!(chip::lookup_by_id(id)).tier3_shares_kernel_ttb1());
-        }
-        for id in [0x6020u32, 0x6021] {
+        /* All Tier 3 (G13/G14) firmware 27.2 chips share kernel TTB1 in user ASIDs so
+         * gPM_SP(0) can read/write KernelGpu parameter-buffer page_list/block_list, while
+         * Classic G15/G16 keep user TTB1 isolated on empty_ttb1_dma. */
+        for id in [0x8103u32, 0x6000, 0x6001, 0x8112, 0x6020, 0x6021] {
             assert!(ok!(chip::lookup_by_id(id)).tier3_shares_kernel_ttb1());
+        }
+        for id in [0x8122u32, 0x6030, 0x8132] {
+            assert!(!ok!(chip::lookup_by_id(id)).tier3_shares_kernel_ttb1());
         }
     }
 }

@@ -319,10 +319,9 @@ impl Tier3PassBufs {
     }
 }
 
-/// Per-buffer render metadata (`scene`, `pb_info`, `control_word`).
+/// Per-buffer render metadata (`scene`, `control_word`).
 struct Tier3MetaBufs {
     scene: FwObj,
-    pb_info: FwObj,
     control_word: FwObj,
 }
 
@@ -332,7 +331,6 @@ impl Tier3MetaBufs {
         Ok(KBox::new(
             Self {
                 scene: pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
-                pb_info: pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
                 control_word: pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
             },
             GFP_KERNEL,
@@ -340,8 +338,10 @@ impl Tier3MetaBufs {
     }
 }
 
-/// Heap-boxed parameter-buffer backing allocations.
+/// Heap-boxed parameter-buffer backing allocations (including persistent `pb_info`,
+/// matching `drm/asahi/g14_v27_2_render.rs` `Binding::info`).
 struct Tier3PbBufs {
+    pb_info: FwObj,
     page_list: FwObj,
     block_list: FwObj,
     block_ctl: FwObj,
@@ -359,6 +359,7 @@ impl Tier3PbBufs {
     fn new(pool: &Arc<FwPool>) -> Result<KBox<Self>> {
         let pb = KBox::new(
             Self {
+                pb_info: pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
                 page_list: pool.alloc_raw_wc(PB_PAGE_LIST_BYTES, PTE_GPU_FW_SHARED_RW, true)?,
                 block_list: pool.alloc_raw_wc(PB_BLOCK_LIST_BYTES, PTE_GPU_FW_SHARED_RW, true)?,
                 block_ctl: pool.alloc_raw_wc(PB_BLOCK_CTL_BYTES, PTE_GPU_FW_SHARED_RW, true)?,
@@ -377,15 +378,18 @@ impl Tier3PbBufs {
     }
 }
 
-/// Device-scoped Tier 3 parameter buffer & 2-slot double-buffered render scratch.
+/// Number of rotating render pass scratch slots (4 ensures prior slots are unlinked before reuse).
+const RENDER_PASS_SLOTS: usize = 4;
+
+/// Device-scoped Tier 3 parameter buffer & 4-slot rotating render scratch.
 struct Tier3RenderState {
     pb_slots: KBox<PbSlotAllocator>,
     pb_token: Option<SlotToken>,
     pb: KBox<Tier3PbBufs>,
     tvb_blocks: KVec<FwObj>,
-    ta: [KBox<Tier3PassBufs>; 2],
-    fs: [KBox<Tier3PassBufs>; 2],
-    meta: [KBox<Tier3MetaBufs>; 2],
+    ta: [KBox<Tier3PassBufs>; RENDER_PASS_SLOTS],
+    fs: [KBox<Tier3PassBufs>; RENDER_PASS_SLOTS],
+    meta: [KBox<Tier3MetaBufs>; RENDER_PASS_SLOTS],
     next_buf: usize,
     pb_initialized: bool,
     allocated_blocks: u32,
@@ -412,12 +416,21 @@ impl Tier3RenderState {
         let ta = [
             Tier3PassBufs::new(pool, cmd_pte)?,
             Tier3PassBufs::new(pool, cmd_pte)?,
+            Tier3PassBufs::new(pool, cmd_pte)?,
+            Tier3PassBufs::new(pool, cmd_pte)?,
         ];
         let fs = [
             Tier3PassBufs::new(pool, cmd_pte)?,
             Tier3PassBufs::new(pool, cmd_pte)?,
+            Tier3PassBufs::new(pool, cmd_pte)?,
+            Tier3PassBufs::new(pool, cmd_pte)?,
         ];
-        let meta = [Tier3MetaBufs::new(pool)?, Tier3MetaBufs::new(pool)?];
+        let meta = [
+            Tier3MetaBufs::new(pool)?,
+            Tier3MetaBufs::new(pool)?,
+            Tier3MetaBufs::new(pool)?,
+            Tier3MetaBufs::new(pool)?,
+        ];
 
         let mut tvb_blocks = KVec::with_capacity(INITIAL_TVB_BLOCKS as usize, GFP_KERNEL)?;
         for blk_idx in 0..INITIAL_TVB_BLOCKS {
@@ -716,15 +729,48 @@ impl Tier3Runtime {
         }
         wr32_vol(cursor_cpu, 0x00, seq);
         shim::dsb_sy();
-        let ack_start = Instant::<Monotonic>::now();
-        while ack_start.elapsed() < Delta::from_millis(50) {
-            shim::dsb_ld();
-            if rd32_vol(tracking_cpu, 0x94) == 0 {
-                return true;
-            }
-            fsleep(Delta::from_micros(200));
-        }
+        shim::dsb_ld();
+        /* Firmware unlinks tracking[0x94] lazily on the next doorbell/scan; do not stall
+         * 50 ms here while idle. Unlinked slots are reaped before reuse via
+         * `reap_unacked_comp_slots` / `try_reap_tracking_pair`. */
         rd32_vol(tracking_cpu, 0x94) == 0
+    }
+
+    /// Re-checks a retired `(tracking, cursor)` pair, advancing the cursor if firmware wrote
+    /// a newer record count at `+0x0c`, and returns true once firmware has unlinked it (`+0x94 == 0`).
+    fn try_reap_tracking_pair(tracking_cpu: *mut u8, cursor_cpu: *mut u8) -> bool {
+        shim::dsb_ld();
+        let seq = rd32_vol(tracking_cpu, 0x0c);
+        let cur = rd32_vol(cursor_cpu, 0x00);
+        if seq != 0 && cur != seq {
+            wr32_vol(cursor_cpu, 0x00, seq);
+            shim::dsb_sy();
+            shim::dsb_ld();
+        }
+        let reg = rd32_vol(tracking_cpu, 0x94);
+        let seq2 = rd32_vol(tracking_cpu, 0x0c);
+        let cur2 = rd32_vol(cursor_cpu, 0x00);
+        reg == 0 && (seq2 == 0 || cur2 == seq2)
+    }
+
+    /// Reaps every unacked compute command-pool slot whose firmware tracking list entry has
+    /// been unlinked (`tracking[0x94] == 0`), matching `drm/asahi/g14_v27_2.rs:acknowledge/free_slots`.
+    fn reap_unacked_comp_slots(s: &mut Tier3SubmitInner) {
+        let mut pending = s.comp_pool.state.unacked_mask();
+        while pending != 0 {
+            let slot = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            let Some(off) = s.comp_pool.state.published_offsets(slot) else {
+                continue;
+            };
+            // SAFETY: `off.tracking` and `off.cursor` lie within `tracking` / `cursors` allocations.
+            let trk_cpu = unsafe { s.comp_pool.tracking.cpu.add(off.tracking) };
+            // SAFETY: as above.
+            let cur_cpu = unsafe { s.comp_pool.cursors.cpu.add(off.cursor) };
+            if Self::try_reap_tracking_pair(trk_cpu, cur_cpu) {
+                s.comp_pool.state.ack(slot);
+            }
+        }
     }
 
     fn fender_word(&self) -> Option<u32> {
@@ -1359,9 +1405,50 @@ impl Tier3Runtime {
                 s.last_comp_vm_uid = vm_uid;
             }
             if !self.tx_ring_has_space(V27_2_CHAN_COMPUTE_PRIO2) {
+                if !self.raw_dev.is_null() {
+                    // SAFETY: `raw_dev` is live.
+                    let dev: &kernel::device::Device =
+                        unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                    dev_err!(dev, "Tier 3 compute EBUSY: TX ring full (asid={})\n", vm_asid);
+                }
                 return Err(EBUSY);
             }
-            let off = s.comp_pool.state.allocate().ok_or(EBUSY)?;
+            Self::reap_unacked_comp_slots(&mut s);
+            let off = match s.comp_pool.state.allocate() {
+                Some(o) => o,
+                None => {
+                    let _ = self.send_doorbell(V27_2_COMPUTE_KICK_PRIO2);
+                    let wait_start = Instant::<Monotonic>::now();
+                    let mut got = None;
+                    while wait_start.elapsed() < Delta::from_millis(50) {
+                        fsleep(Delta::from_micros(200));
+                        Self::reap_unacked_comp_slots(&mut s);
+                        if let Some(o) = s.comp_pool.state.allocate() {
+                            got = Some(o);
+                            break;
+                        }
+                    }
+                    match got {
+                        Some(o) => o,
+                        None => {
+                            if !self.raw_dev.is_null() {
+                                // SAFETY: `raw_dev` is live.
+                                let dev: &kernel::device::Device =
+                                    unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                                dev_err!(
+                                    dev,
+                                    "Tier 3 compute EBUSY: comp_pool exhausted (asid={} free={} busy={:#x} unacked={:#x})\n",
+                                    vm_asid,
+                                    s.comp_pool.state.free_count(),
+                                    s.comp_pool.state.busy_mask(),
+                                    s.comp_pool.state.unacked_mask(),
+                                );
+                            }
+                            return Err(EBUSY);
+                        }
+                    }
+                }
+            };
             let slot = off.slot;
             let stamp_val = s.compute_queue.next_stamp();
             let seq = s.sequence;
@@ -1554,11 +1641,37 @@ impl Tier3Runtime {
         let (fs_stamp, tok, ta_trk_cpu, ta_cur_cpu, fs_trk_cpu, fs_cur_cpu) = {
             let mut s = self.submit.lock();
             let bidx = s.render.next_buf;
-            shim::dsb_ld();
-            if rd32_vol(s.render.ta[bidx].tracking.cpu, 0x94) != 0
-                || rd32_vol(s.render.fs[bidx].tracking.cpu, 0x94) != 0
-            {
-                return Err(EBUSY);
+            if !Self::try_reap_tracking_pair(
+                s.render.ta[bidx].tracking.cpu,
+                s.render.ta[bidx].cursor.cpu,
+            ) || !Self::try_reap_tracking_pair(
+                s.render.fs[bidx].tracking.cpu,
+                s.render.fs[bidx].cursor.cpu,
+            ) {
+                if s.ta_queue.announced {
+                    let _ = self.send_doorbell(TA_DOORBELL);
+                }
+                if s.fs_queue.announced {
+                    let _ = self.send_doorbell(FS_DOORBELL);
+                }
+                let wait_start = Instant::<Monotonic>::now();
+                let mut free = false;
+                while wait_start.elapsed() < Delta::from_millis(50) {
+                    fsleep(Delta::from_micros(200));
+                    if Self::try_reap_tracking_pair(
+                        s.render.ta[bidx].tracking.cpu,
+                        s.render.ta[bidx].cursor.cpu,
+                    ) && Self::try_reap_tracking_pair(
+                        s.render.fs[bidx].tracking.cpu,
+                        s.render.fs[bidx].cursor.cpu,
+                    ) {
+                        free = true;
+                        break;
+                    }
+                }
+                if !free {
+                    return Err(EBUSY);
+                }
             }
             if scratch_layout.user_buffer_bytes > 0x4000
                 || 0x4000 + scratch_layout.tvb_heapmeta_bytes > 0x40000
@@ -1568,7 +1681,7 @@ impl Tier3Runtime {
             {
                 return Err(ENOMEM);
             }
-            s.render.next_buf ^= 1;
+            s.render.next_buf = (bidx + 1) % RENDER_PASS_SLOTS;
 
             s.render.active_render_vm = Some(vm.clone());
             if let Err(e) = s.render.ensure_tvb_mapped(vm) {
@@ -1598,7 +1711,7 @@ impl Tier3Runtime {
             let fs_trk_cpu = s.render.fs[bidx].tracking.cpu;
             let fs_cur_cpu = s.render.fs[bidx].cursor.cpu;
             let scene27_va = s.render.meta[bidx].scene.gpu_va;
-            let info_va = s.render.meta[bidx].pb_info.gpu_va;
+            let info_va = s.render.pb.pb_info.gpu_va;
             let control_word_va = if !self.layout.render.scene_control_words.is_empty() {
                 Some(s.render.meta[bidx].control_word.gpu_va)
             } else {
@@ -1614,8 +1727,8 @@ impl Tier3Runtime {
             slice_mut(&s.render.fs[bidx].cursor).fill(0);
             slice_mut(&s.render.fs[bidx].tracking)[8..0x100].fill(0);
             slice_mut(&s.render.meta[bidx].scene).fill(0);
-            slice_mut(&s.render.meta[bidx].pb_info).fill(0);
             slice_mut(&s.render.meta[bidx].control_word).fill(0);
+            slice_mut(&s.render.pb.aux_fb).fill(0);
             slice_mut(&s.render.pb.scene_scratch)[..0x40000 + scratch_layout.preempt_total_bytes]
                 .fill(0);
             slice_mut(&s.render.pb.tpc_buf)[..scratch_layout.tpc_bytes].fill(0);
@@ -1635,19 +1748,22 @@ impl Tier3Runtime {
                 s.render.published_blocks,
                 s.render.allocated_blocks,
             );
-            let pb_params = v27_2_buffer::build_pb_info_params(
-                tok.slot,
-                s.render.pb.page_list.gpu_va,
-                s.render.pb.block_list.gpu_va,
-                s.render.pb.block_ctl.gpu_va,
-                s.render.pb.counter.gpu_va,
-            );
-            v27_2_render::encode_pb_info(
-                slice_mut(&s.render.meta[bidx].pb_info),
-                &self.layout.render,
-                &pb_params,
-            )
-            .map_err(|_| EINVAL)?;
+            if matches!(pb_op, Some(v27_2_render::BufferOp::Rebuild)) {
+                slice_mut(&s.render.pb.pb_info).fill(0);
+                let pb_params = v27_2_buffer::build_pb_info_params(
+                    tok.slot,
+                    s.render.pb.page_list.gpu_va,
+                    s.render.pb.block_list.gpu_va,
+                    s.render.pb.block_ctl.gpu_va,
+                    s.render.pb.counter.gpu_va,
+                );
+                v27_2_render::encode_pb_info(
+                    slice_mut(&s.render.pb.pb_info),
+                    &self.layout.render,
+                    &pb_params,
+                )
+                .map_err(|_| EINVAL)?;
+            }
 
             let scratch_base = TIER3_RENDER_SCENE_SCRATCH_VA;
             let heapmeta_va = scratch_base + 0x4000;
@@ -1853,6 +1969,11 @@ impl Tier3Runtime {
             .map_err(|_| EINVAL)?;
             shim::dsb_sy();
 
+            /* Publish parameter counter before ringing doorbells (asahi/g14_v27_2.rs:1686). */
+            s.render.counter_seq = s.render.counter_seq.wrapping_add(1);
+            wr32_vol(s.render.pb.counter.cpu, 0, s.render.counter_seq);
+            shim::dsb_sy();
+
             /* Publish and ring FS (with TA->3D barrier) BEFORE TA (asahi/g14_v27_2.rs:1688). */
             let fs_first = !s.fs_queue.announced;
             let fs_head = s.fs_queue.push_commands(&[
@@ -1889,9 +2010,6 @@ impl Tier3Runtime {
             )?;
             s.ta_queue.announced = true;
             self.send_doorbell(TA_DOORBELL)?;
-            s.render.counter_seq = s.render.counter_seq.wrapping_add(1);
-            wr32_vol(s.render.pb.counter.cpu, 0, s.render.counter_seq);
-            shim::dsb_sy();
             if pb_op.is_some() {
                 s.render.pb_initialized = true;
                 s.render.published_blocks = s.render.allocated_blocks;
@@ -2075,10 +2193,15 @@ impl Tier3Runtime {
             wr32_vol(self.control.cpu, self.layout.recovery_phase, 2);
             shim::dsb_sy();
             let start = Instant::<Monotonic>::now();
+            let mut kicked = false;
             loop {
                 shim::dsb_ld();
                 if rd32_vol(self.control.cpu, self.layout.recovery_phase) == 3 {
                     break;
+                }
+                if !kicked && start.elapsed() >= Delta::from_millis(250) {
+                    let _ = self.send_doorbell(V27_2_DEVCTL_KICK);
+                    kicked = true;
                 }
                 if start.elapsed() >= Delta::from_millis(500) {
                     if !self.raw_dev.is_null() {
