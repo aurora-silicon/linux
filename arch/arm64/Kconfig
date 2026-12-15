@@ -2552,6 +2552,17 @@ config RANDOMIZE_MODULE_REGION_FULL
 	  the region is exhausted. In this particular case of region
 	  exhaustion, modules might be able to fall back to a larger 2GB area.
 
+config ARM64_APPLE_SPRR
+	bool "Experimental Apple VHE permission remapping"
+	depends on ARCH_APPLE && ARM64_16K_PAGES && STRICT_KERNEL_RWX
+	depends on !USERFAULTFD
+	help
+	  Program Apple SPRR on host CPUs advertising GXF, without stage 1
+	  permission indirection. Emulate writable executable user mappings
+	  by write-protecting individual pages on instruction faults.
+	  Code writing to its own instruction page is unsupported. Use only
+	  for development boots with an independent recovery path.
+
 config ARM64_CTXR_EXECMEM
 	bool "Confine kernel executable code to a fixed physical window (CTXR)"
 	depends on EXECMEM && MMU

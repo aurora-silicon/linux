@@ -11,6 +11,7 @@
 #include <linux/linkage.h>
 #include <linux/pgtable.h>
 #include <linux/cfi_types.h>
+#include <asm/apple_sprr.h>
 #include <asm/assembler.h>
 #include <asm/asm-offsets.h>
 #include <asm/asm_pointer_auth.h>
@@ -488,6 +489,7 @@ SYM_FUNC_END(wait_linear_map_split_to_ptes)
  */
 	.pushsection ".idmap.text", "a"
 SYM_FUNC_START(__cpu_setup)
+	apple_sprr_init
 	tlbi	vmalle1				// Invalidate local TLB
 	dsb	nsh
 

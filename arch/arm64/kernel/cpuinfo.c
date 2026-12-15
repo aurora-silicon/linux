@@ -6,6 +6,7 @@
  */
 #include <asm/arch_timer.h>
 #include <asm/cache.h>
+#include <asm/apple_sprr.h>
 #include <asm/cpu.h>
 #include <asm/cputype.h>
 #include <asm/cpufeature.h>
@@ -601,6 +602,7 @@ void cpuinfo_store_cpu(void)
 {
 	struct cpuinfo_arm64 *info = this_cpu_ptr(&cpu_data);
 	__cpuinfo_store_cpu(info);
+	apple_sprr_check_cpu(false);
 	update_cpu_features(smp_processor_id(), info, &boot_cpu_data);
 }
 
@@ -609,6 +611,7 @@ void __init cpuinfo_store_boot_cpu(void)
 	struct cpuinfo_arm64 *info = &per_cpu(cpu_data, 0);
 	__cpuinfo_store_cpu(info);
 
+	apple_sprr_check_cpu(true);
 	boot_cpu_data = *info;
 	init_cpu_features(&boot_cpu_data);
 }

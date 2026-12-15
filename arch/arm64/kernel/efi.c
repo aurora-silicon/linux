@@ -14,6 +14,7 @@
 #include <linux/screen_info.h>
 #include <linux/vmalloc.h>
 
+#include <asm/apple_sprr.h>
 #include <asm/ctxr_execmem.h>
 #include <asm/efi.h>
 #include <asm/stacktrace.h>
@@ -243,6 +244,49 @@ bool efi_runtime_fixup_exception(struct pt_regs *regs, const char *msg)
 /* EFI requires 8 KiB of stack space for runtime services */
 static_assert(THREAD_SIZE >= SZ_8K);
 
+static int __init sprr_check_efi_pte(pte_t *ptep, unsigned long addr, void *data)
+{
+	pteval_t val = pte_val(__ptep_get(ptep));
+
+	/* SPRR makes a privileged RWX mapping executable but read-only. */
+	return (val & (PTE_PXN | PTE_RDONLY)) ? 0 : -EACCES;
+}
+
+static bool __init sprr_efi_runtime_ok(void)
+{
+	efi_memory_desc_t *md;
+
+	if (!apple_sprr_active)
+		return true;
+
+	/*
+	 * Check the final mappings after applying the memory attributes
+	 * table. Firmware may mix mutable data and code on the same page.
+	 * The EL0 JIT fault path cannot resolve writes from firmware.
+	 */
+	for_each_efi_memory_desc(md) {
+		unsigned long start, end;
+		int err;
+
+		if (!(md->attribute & EFI_MEMORY_RUNTIME) ||
+		    (md->type != EFI_RUNTIME_SERVICES_CODE &&
+		     md->type != EFI_RUNTIME_SERVICES_DATA))
+			continue;
+
+		start = md->virt_addr & PAGE_MASK;
+		end = PAGE_ALIGN(md->virt_addr + (md->num_pages << EFI_PAGE_SHIFT));
+		err = apply_to_existing_page_range(&efi_mm, start, end - start,
+						   sprr_check_efi_pte, NULL);
+		if (err) {
+			pr_warn("SPRR: EFI runtime services disabled, cannot verify W^X (%d)\n",
+				err);
+			return false;
+		}
+	}
+
+	return true;
+}
+
 static int __init arm64_efi_rt_init(void)
 {
 	void *p;
@@ -250,7 +294,7 @@ static int __init arm64_efi_rt_init(void)
 	if (!efi_enabled(EFI_RUNTIME_SERVICES))
 		return 0;
 
-	if (!ctxr_exec_efi_runtime_ok()) {
+	if (!ctxr_exec_efi_runtime_ok() || !sprr_efi_runtime_ok()) {
 		clear_bit(EFI_RUNTIME_SERVICES, &efi.flags);
 		return 0;
 	}

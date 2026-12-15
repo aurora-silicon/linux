@@ -15,6 +15,7 @@
 #include <linux/kfence.h>
 #include <linux/signal.h>
 #include <linux/mm.h>
+#include <linux/mmu_notifier.h>
 #include <linux/hardirq.h>
 #include <linux/init.h>
 #include <linux/irqflags.h>
@@ -32,6 +33,7 @@
 #include <linux/hugetlb.h>
 
 #include <asm/acpi.h>
+#include <asm/apple_sprr.h>
 #include <asm/bug.h>
 #include <asm/cmpxchg.h>
 #include <asm/ctxr_execmem.h>
@@ -657,6 +659,59 @@ static bool el0_fetch_refused_by_window(struct mm_struct *mm, unsigned long addr
 	return true;
 }
 
+/*
+ * The VMA still authorizes both accesses. Revoke write on fetch and let
+ * the next store take the normal write fault (including COW and
+ * page_mkwrite). Never make a mapping writable here.
+ *
+ * Called under mmap_read_lock after the normal VMA and pkey checks.
+ */
+static vm_fault_t apple_sprr_fetch(struct vm_area_struct *vma, unsigned long addr)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	unsigned long start = addr & mm_page_mask(mm);
+	struct mmu_notifier_range range;
+	struct folio_walk fw;
+	bool changed = false;
+	vm_fault_t ret = 0;
+
+	if (is_vm_hugetlb_page(vma) || (vma->vm_flags & (VM_PFNMAP | VM_MIXEDMAP | VM_IO)))
+		return VM_FAULT_SIGSEGV;
+
+	mmu_notifier_range_init(&range, MMU_NOTIFY_PROTECTION_PAGE, 0, mm,
+				start, start + mm_page_size(mm));
+	mmu_notifier_invalidate_range_start(&range);
+
+	if (!folio_walk_start(&fw, vma, addr, 0))
+		goto out;
+
+	if (fw.level == FW_LEVEL_PMD) {
+		pmd_t *pmdp = fw.pmdp;
+
+		/* Code and the storage it writes may share this block. */
+		folio_walk_end(&fw, vma);
+		split_huge_pmd(vma, pmdp, addr);
+		goto out;
+	}
+	if (fw.level != FW_LEVEL_PTE) {
+		ret = VM_FAULT_SIGSEGV;
+	} else if (pte_valid(fw.pte) && pte_user(fw.pte) &&
+		   pte_user_exec(fw.pte) && pte_write(fw.pte)) {
+		unsigned long kaddr = (unsigned long)page_address(fw.page);
+
+		ptep_set_wrprotect(mm, start, fw.ptep);
+		flush_tlb_page(vma, start);
+		sync_icache_aliases(kaddr, kaddr + PAGE_SIZE);
+		changed = true;
+	}
+	folio_walk_end(&fw, vma);
+out:
+	mmu_notifier_invalidate_range_end(&range);
+	if (changed)
+		pr_info_once("SPRR: handled first writable page instruction fault\n");
+	return ret;
+}
+
 static int __kprobes do_page_fault(unsigned long far, unsigned long esr,
 				   struct pt_regs *regs)
 {
@@ -742,6 +797,12 @@ static int __kprobes do_page_fault(unsigned long far, unsigned long esr,
 	if (!(mm_flags & FAULT_FLAG_USER))
 		goto lock_mmap;
 
+	if (apple_sprr_active && esr_fsc_is_permission_fault(esr) &&
+	    ((mm_flags & FAULT_FLAG_INSTRUCTION) ||
+	     ((mm_flags & FAULT_FLAG_WRITE) &&
+	      !((instruction_pointer(regs) ^ addr) & mm_page_mask(mm)))))
+		goto lock_mmap;
+
 	vma = lock_vma_under_rcu(mm, addr);
 	if (!vma)
 		goto lock_mmap;
@@ -811,6 +872,23 @@ retry:
 		fault = 0;
 		si_code = SEGV_PKUERR;
 		goto bad_area;
+	}
+
+	if (apple_sprr_active && esr_fsc_is_permission_fault(esr) &&
+	    (vma->vm_flags & (VM_WRITE | VM_EXEC)) == (VM_WRITE | VM_EXEC)) {
+		if (mm_flags & FAULT_FLAG_INSTRUCTION) {
+			fault = apple_sprr_fetch(vma, addr);
+			mmap_read_unlock(mm);
+			goto done;
+		}
+		/* Retrying a store to the instruction page can never progress. */
+		if ((mm_flags & FAULT_FLAG_USER) && (mm_flags & FAULT_FLAG_WRITE) &&
+		    !((instruction_pointer(regs) ^ addr) & mm_page_mask(mm))) {
+			mmap_read_unlock(mm);
+			fault = 0;
+			si_code = SEGV_ACCERR;
+			goto bad_area;
+		}
 	}
 
 	fault = handle_mm_fault(vma, addr, mm_flags, regs);

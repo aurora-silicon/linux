@@ -15,8 +15,18 @@
  */
 #define PTE_WRITE		(PTE_DBM)		 /* same as DBM (51) */
 #define PTE_SWP_EXCLUSIVE	(_AT(pteval_t, 1) << 2)	 /* only for swp ptes */
+#ifdef CONFIG_ARM64_APPLE_SPRR
+/*
+ * SPRR interprets bits 55 and 56 in valid descriptors. Either bit set
+ * faults even on kernel text and stacks. Use the two remaining software
+ * bits, excluding userfaultfd write protection which also uses bit 58.
+ */
+#define PTE_DIRTY		(_AT(pteval_t, 1) << 57)
+#define PTE_SPECIAL		(_AT(pteval_t, 1) << 58)
+#else
 #define PTE_DIRTY		(_AT(pteval_t, 1) << 55)
 #define PTE_SPECIAL		(_AT(pteval_t, 1) << 56)
+#endif
 
 /*
  * PTE_PRESENT_INVALID=1 & PTE_VALID=0 indicates that the pte's fields should be
