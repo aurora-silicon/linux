@@ -4207,6 +4207,13 @@ impl Firmware {
         rt.ring_doorbells(mask)
     }
 
+    pub(crate) fn drain_tier3_vm(&self, vm_uid: u64) -> bool {
+        let Some(rt) = self.tier3.lock().clone() else {
+            return true;
+        };
+        rt.drain_vm(vm_uid)
+    }
+
     fn boot_classic(&self, topo: &Topology, opp: &OppTable, asc: &IoRegion) -> Result {
         let is_g15s = self.spec.is_multicluster_host_block();
         let capture = self.stage_a_mmio_supported()

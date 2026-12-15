@@ -9471,6 +9471,28 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_vm_switch_and_drain_cursor_gate() {
+        /* Same VM pipelines freely even with active flights or undrained DM cursor. */
+        checks!(
+            !v27_2_rt::tier3_vm_switch_blocked(7, 7, 2, false),
+            !v27_2_rt::tier3_vm_switch_blocked(7, 7, 0, false)
+        );
+        /* Cross-VM switch must wait when active == 0 if retired_cursor != head. */
+        checks!(
+            v27_2_rt::tier3_vm_switch_blocked(7, 8, 1, true),
+            v27_2_rt::tier3_vm_switch_blocked(7, 8, 0, false),
+            !v27_2_rt::tier3_vm_switch_blocked(7, 8, 0, true)
+        );
+        /* ASID teardown drain stays busy for the last VM until retired_cursor == head. */
+        checks!(
+            v27_2_rt::tier3_vm_busy(true, 9, 7, true),
+            v27_2_rt::tier3_vm_busy(false, 7, 7, false),
+            !v27_2_rt::tier3_vm_busy(false, 7, 7, true),
+            !v27_2_rt::tier3_vm_busy(false, 9, 7, false)
+        );
+    }
+
+    #[test]
     fn test_t6041_m4max_v26b123_and_4cluster_features() {
         let spec = ok!(chip::lookup_by_id(0x6041));
         eqs!(

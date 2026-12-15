@@ -457,6 +457,28 @@ enum RenderSlotState {
     Unacked,
 }
 
+/// Returns true when switching Tier 3 compute/render to `vm_uid` must wait for the previous VM
+/// to drain both in-flight slots and firmware DM post-render retirement (`retired_cursor == head`).
+pub(crate) const fn tier3_vm_switch_blocked(
+    last_vm_uid: u64,
+    vm_uid: u64,
+    active: usize,
+    dm_drained: bool,
+) -> bool {
+    last_vm_uid != vm_uid && (active > 0 || !dm_drained)
+}
+
+/// Returns true while `vm_uid` still owns an in-flight Tier 3 slot or was the last VM on a DM
+/// queue whose firmware `retired_cursor` has not yet reached `head`.
+pub(crate) const fn tier3_vm_busy(
+    has_slot_vm: bool,
+    last_vm_uid: u64,
+    vm_uid: u64,
+    dm_drained: bool,
+) -> bool {
+    has_slot_vm || (last_vm_uid == vm_uid && !dm_drained)
+}
+
 /// Returns the spare double-buffer index (`0` or `1`) opposite the currently published side.
 pub(crate) const fn render_spare_side(pub_side: usize) -> usize {
     1 - (pub_side & 1)
@@ -919,6 +941,45 @@ impl Tier3Runtime {
             shim::dsb_sy();
         }
         true
+    }
+
+    /// Waits (uninterruptibly, bounded) until every compute and render flight belonging to
+    /// `vm_uid` has completed firmware retirement (`retired_cursor == head` when `vm_uid` was
+    /// the last VM on that queue) and been reaped, so `Vm::note_queue_detached` never clears
+    /// `TTBAT[asid]` while firmware or `gPM` is still finishing post-render teardown.
+    pub(crate) fn drain_vm(&self, vm_uid: u64) -> bool {
+        let start = Instant::<Monotonic>::now();
+        loop {
+            self.retire_slots_if_ready();
+            let done = {
+                let mut s = self.submit.lock();
+                self.reap_retired_locked(&mut s);
+                let comp_slot_busy = s
+                    .comp_slot_vm
+                    .iter()
+                    .any(|v| v.as_ref().is_some_and(|vm| vm.uid() == vm_uid));
+                let comp_drained = s.compute_queue.retired_cursor() == s.compute_queue.head;
+                let comp_busy =
+                    tier3_vm_busy(comp_slot_busy, s.last_comp_vm_uid, vm_uid, comp_drained);
+                let rend_slot_busy = s.render.slot_state.iter().any(|st| {
+                    matches!(st, RenderSlotState::InFlight { _vm, .. } if _vm.uid() == vm_uid)
+                });
+                let rend_drained = s.ta_queue.retired_cursor() == s.ta_queue.head
+                    && s.fs_queue.retired_cursor() == s.fs_queue.head;
+                let rend_busy =
+                    tier3_vm_busy(rend_slot_busy, s.render.last_vm_uid, vm_uid, rend_drained);
+                !comp_busy && !rend_busy
+            };
+            if done {
+                return true;
+            }
+            if !self.healthy.load(Ordering::Acquire)
+                || start.elapsed() >= Delta::from_millis(2000)
+            {
+                return false;
+            }
+            fsleep(Delta::from_micros(200));
+        }
     }
 
     /// Reaps every retired compute/render flight whose stamp has been retired by `StampSlot`
@@ -1705,7 +1766,12 @@ impl Tier3Runtime {
         let mut s = self.submit.lock();
         self.reap_retired_locked(&mut s);
 
-        if s.comp_in_flight > 0 && s.last_comp_vm_uid != vm_uid {
+        if tier3_vm_switch_blocked(
+            s.last_comp_vm_uid,
+            vm_uid,
+            s.comp_in_flight,
+            s.compute_queue.retired_cursor() == s.compute_queue.head,
+        ) {
             return Ok(self
                 .comp_slot
                 .latest_pending()
@@ -1951,7 +2017,13 @@ impl Tier3Runtime {
             return Err(ENOMEM);
         }
 
-        if s.render.active_scenes > 0 && s.render.last_vm_uid != vm_uid {
+        if tier3_vm_switch_blocked(
+            s.render.last_vm_uid,
+            vm_uid,
+            s.render.active_scenes,
+            s.ta_queue.retired_cursor() == s.ta_queue.head
+                && s.fs_queue.retired_cursor() == s.fs_queue.head,
+        ) {
             return Ok(self
                 .render_slot
                 .latest_pending()

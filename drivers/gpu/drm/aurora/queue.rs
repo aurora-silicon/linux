@@ -10404,6 +10404,9 @@ impl Queue {
                     quarantined = true;
                 }
             }
+            if !self.fw.drain_tier3_vm(self.vm.uid()) {
+                quarantined = true;
+            }
             return Released {
                 keep_qid: false,
                 quarantined_vm: quarantined,
