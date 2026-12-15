@@ -4,6 +4,7 @@
 /* The HDCP services' matching and the session's answers. Included from dcp-hdcp.c. */
 
 #include <kunit/test.h>
+#include <linux/completion.h>
 
 struct glue_fixture {
 	struct apple_dcp dcp;
@@ -474,8 +475,148 @@ static void glue_dpdev_endpoint(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, relay);
 }
 
+/* The HDCP interface endpoint by firmware audio layout. */
+static void glue_if_endpoint(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	/* Desktop-audio layouts put nothing HDCP on 0x2b: pick 0x2d or nothing. */
+	KUNIT_EXPECT_EQ(test, dcp_hdcp_if_endpoint(true, true), DPTX_HDCP_ENDPOINT);
+	KUNIT_EXPECT_EQ(test, dcp_hdcp_if_endpoint(false, true), 0);
+	/* Classic layouts keep audio on 0x29 and HDCP on 0x2b, never 0x2d. */
+	KUNIT_EXPECT_EQ(test, dcp_hdcp_if_endpoint(false, false), AV_AUDIO_ENDPOINT_DESKTOP);
+	KUNIT_EXPECT_EQ(test, dcp_hdcp_if_endpoint(true, false), AV_AUDIO_ENDPOINT_DESKTOP);
+
+	/* Classic firmware 27 layout (DPTX on 0x2a, e.g. T8112/T8122/T8132). */
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.num_dptx_ports = 2;
+	dcp->hw.dptx_endpoint = DPTX_ENDPOINT;
+	KUNIT_EXPECT_FALSE(test, dcp_hdcp_uses_desktop_audio_ep(dcp));
+
+	/* Firmware 27 external layout (DPTX on 0x2c, e.g. T6040/T6050/T8140). */
+	dcp->hw.dptx_endpoint = DPTX_ENDPOINT_V2;
+	KUNIT_EXPECT_TRUE(test, dcp_hdcp_uses_desktop_audio_ep(dcp));
+
+	/* Desktop 26.x layout. */
+	dcp->hw.dptx_endpoint = 0;
+	dcp->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	KUNIT_EXPECT_TRUE(test, dcp_hdcp_uses_desktop_audio_ep(dcp));
+
+	/* H17P external layout. */
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17P_EXTERNAL;
+	KUNIT_EXPECT_TRUE(test, dcp_hdcp_uses_desktop_audio_ep(dcp));
+}
+
+struct glue_fini_blocker {
+	struct workqueue_struct *wq;
+	struct work_struct work;
+	struct completion entered;
+	struct completion release;
+};
+
+static void glue_fini_blocker_work(struct work_struct *work)
+{
+	struct glue_fini_blocker *b = container_of(work, struct glue_fini_blocker, work);
+
+	complete(&b->entered);
+	wait_for_completion(&b->release);
+}
+
+static void glue_fini_blocker_cleanup(void *data)
+{
+	struct glue_fini_blocker *b = data;
+
+	complete_all(&b->release);
+	if (b->wq) {
+		flush_workqueue(b->wq);
+		destroy_workqueue(b->wq);
+	}
+}
+
+/*
+ * Unbind cancels pending event_work and must release every AFK service pin
+ * still in the session event queue, and reject events queued during teardown.
+ */
+static void glue_fini_drains_queued_events(struct kunit *test)
+{
+	struct glue_fixture *g = glue_new(test, true);
+	struct glue_fini_blocker *b = kunit_kzalloc(test, sizeof(*b), GFP_KERNEL);
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, b);
+	mutex_init(&g->h.lock);
+	spin_lock_init(&g->h.svc_lock);
+	init_waitqueue_head(&g->h.ev_wq);
+	spin_lock_init(&g->service.lock);
+	g->service.enabled = true;
+	INIT_WORK(&g->h.event_work, dcp_hdcp_event_work);
+	INIT_WORK(&g->h.teardown_work, dcp_hdcp_teardown_work);
+	INIT_DELAYED_WORK(&g->h.reauth_work, dcp_hdcp_reauth_work);
+	INIT_WORK(&g->h.prop_work, dcp_hdcp_prop_work);
+	INIT_WORK(&g->h.relay_work, dcp_hdcp_relay_work);
+	INIT_WORK(&g->h.caps_work, dcp_hdcp_caps_work);
+
+	g->h.wq = alloc_ordered_workqueue("hdcp-fini-test", 0);
+	KUNIT_ASSERT_NOT_NULL(test, g->h.wq);
+	b->wq = g->h.wq;
+	init_completion(&b->entered);
+	init_completion(&b->release);
+	INIT_WORK(&b->work, glue_fini_blocker_work);
+	ret = kunit_add_action_or_reset(test, glue_fini_blocker_cleanup, b);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	/* Keep event_work pending on the ordered queue until fini cancels it. */
+	queue_work(g->h.wq, &b->work);
+	KUNIT_ASSERT_NE(test,
+			wait_for_completion_timeout(&b->entered, 5 * HZ), 0UL);
+
+	dcp_hdcp_queue(&g->h, &g->service, DCP_HDCP_AUTH_OPEN);
+	dcp_hdcp_queue(&g->h, &g->service, DCP_HDCP_AUTH_START);
+	KUNIT_ASSERT_EQ(test, g->service.users, 2U);
+	KUNIT_ASSERT_EQ(test, g->h.q_head - g->h.q_tail, 2U);
+
+	dcp_hdcp_fini(&g->dcp);
+	KUNIT_EXPECT_EQ(test, g->h.q_head, g->h.q_tail);
+	KUNIT_EXPECT_EQ(test, g->service.users, 0U);
+
+	/* Late queue attempts after teardown started must not leak pins. */
+	dcp_hdcp_queue(&g->h, &g->service, DCP_HDCP_AUTH_CLOSE);
+	KUNIT_EXPECT_EQ(test, g->h.q_head, g->h.q_tail);
+	KUNIT_EXPECT_EQ(test, g->service.users, 0U);
+}
+
+/*
+ * A stale DCP_HDCP_AUTH_CONFIG processed after the DP device relay tore down
+ * hits the early state/generation exit with relay == NULL and must not fault.
+ */
+static void glue_run_without_relay_skips_stale_session(struct kunit *test)
+{
+	struct glue_fixture *g = glue_new(test, true);
+
+	mutex_init(&g->h.lock);
+	spin_lock_init(&g->h.svc_lock);
+	g->h.relay = NULL;
+	g->h.link.state = DCP_HDCP_OFF;
+	g->h.link.generation = 1;
+	g->h.session_gen = 1;
+
+	dcp_hdcp_run(&g->h);
+	KUNIT_EXPECT_EQ(test, g->h.link.state, DCP_HDCP_OFF);
+
+	g->h.link.state = DCP_HDCP_AUTH;
+	g->h.link.generation = 2;
+	g->h.session_gen = 1;
+
+	dcp_hdcp_run(&g->h);
+	KUNIT_EXPECT_EQ(test, g->h.link.state, DCP_HDCP_AUTH);
+}
+
 static struct kunit_case dcp_hdcp_glue_cases[] = {
 	KUNIT_CASE(glue_dpdev_endpoint),
+	KUNIT_CASE(glue_if_endpoint),
 	KUNIT_CASE(glue_match_by_name),
 	KUNIT_CASE(glue_session_without_hdcp_declines),
 	KUNIT_CASE(glue_declined_open_forgets_slot),
@@ -483,6 +624,8 @@ static struct kunit_case dcp_hdcp_glue_cases[] = {
 	KUNIT_CASE(glue_stale_teardown_skipped),
 	KUNIT_CASE(glue_held_session_reused),
 	KUNIT_CASE(glue_fini_unpublishes),
+	KUNIT_CASE(glue_fini_drains_queued_events),
+	KUNIT_CASE(glue_run_without_relay_skips_stale_session),
 	KUNIT_CASE(glue_session_supersede_retires_slot),
 	KUNIT_CASE(glue_compact_session_pair_kept),
 	KUNIT_CASE(glue_iboot_want_and_connector),
