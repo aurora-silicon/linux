@@ -348,6 +348,14 @@ static void msleep(unsigned int n)
 {
 	jiffies += n ? n : 1;
 }
+
+static void usleep_range(unsigned long min, unsigned long max)
+{
+	unsigned long ms = min / 1000;
+
+	(void)max;
+	jiffies += ms ? ms : 1;
+}
 static void init_completion(struct completion *c)
 {
 	c->done = false;

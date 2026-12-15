@@ -58,7 +58,7 @@ struct device { int unused; };
 struct apple_dcp {
  struct { int iomfb_method_profile; } hw;
  void *coproc_reg;
- bool crashed, ext26_blocked, external_suspended, sleep_fw_runs;
+ bool crashed, external, ext26_blocked, external_suspended, sleep_fw_runs;
  int external_error;
 };
 static unsigned run=1, parks, unparks, wake_paths, disabled, enabled;
@@ -72,6 +72,8 @@ static int dcp_external_disconnect(struct apple_dcp *d,bool wait) { return disco
 static void device_set_wakeup_path(struct device *d) { wake_paths++; }
 /* The DP PHY hold has its own test (dcp-sleep-phy-hold-tests.py). */
 static void dcp_sleep_hold_phys(struct apple_dcp *d) { (void)d; }
+static void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
+static void iomfb_v14_7_backlight_resume(struct apple_dcp *d) { (void)d; }
 static void reset_counts(void) { parks=unparks=wake_paths=disabled=enabled=0; }
 '''
 code = pre + function(header, 'dcp_is_ext26') + '\n' + function(source, 'dcp_is_external_h17p') + '\n' + function(source, 'dcp_is_retained_external')

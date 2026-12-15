@@ -135,6 +135,7 @@ HARNESS = r'''
 #define dev_info(...) ((void)0)
 #define dev_warn(...) ((void)0)
 #define IS_ENABLED(x) 1
+#define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define GFP_KERNEL 0
 #define DCPAUD_SILENCE_BYTES 16384
@@ -242,6 +243,11 @@ static void dcpaud_release_dma(struct dcp_audio *d) { dma_releases++; d->chan = 
 static int dcp_audio_dma_get(struct device *d) { dma_pins++; return 0; }
 static void dcp_audio_dma_put(struct device *d) { dma_pins--; }
 static int dcpaud_read_remote_info(struct dcp_audio *d) { return info_errors[reads++ ? 1 : 0]; }
+static int dcpaud_read_remote_info_dev(struct dcp_audio *d, struct device *dev)
+{
+	(void)dev;
+	return dcpaud_read_remote_info(d);
+}
 static int dcp_audiosrv_unprepare(struct device *d) { return 0; }
 static bool dcpaud_native_link(struct dcp_audio *d) { return false; }
 static u64 dcp_audiosrv_instance(struct device *d) { return 4; }
@@ -410,7 +416,7 @@ static int run(bool connected, int ierr, int e0, int e1, bool repl, bool succ,
 	struct snd_pcm_substream s = { .pcm = &pcm, .runtime = rt };
 	int ret;
 
-	*d = (struct dcp_audio){ .dev = &dev, .substream = &s,
+	*d = (struct dcp_audio){ .dev = &dev, .dcp_dev = &dev, .substream = &s,
 				 .connected = connected, .connection_cookie = 7 };
 	*rt = (struct snd_pcm_runtime){ 0 };
 	pcm.private_data = d;
@@ -500,7 +506,7 @@ int main(void)
 		void *dma_prtd = (void *)0x1;
 
 		guarded_substream_dmab = &s.dma_buffer;
-		d = (struct dcp_audio){ .dev = &dev, .substream = &s,
+		d = (struct dcp_audio){ .dev = &dev, .dcp_dev = &dev, .substream = &s,
 					.connected = false, .connection_cookie = 7 };
 		rt = (struct snd_pcm_runtime){ 0 };
 		cur = &d;

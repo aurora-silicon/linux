@@ -97,6 +97,7 @@ static void pm_runtime_put(struct device *d) {
 }
 static void pm_runtime_enable(struct device *d) { d->rpm = true; }
 static void pm_runtime_disable(struct device *d) { d->rpm = false; }
+static void device_enable_async_suspend(struct device *d) { (void)d; }
 static bool pm_runtime_status_suspended(struct device *d) { return !d->active; }
 static int pm_runtime_set_active(struct device *d) {
     if (active_error) return active_error;

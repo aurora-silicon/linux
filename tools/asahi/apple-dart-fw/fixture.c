@@ -67,8 +67,10 @@ struct apple_dart {
 	struct apple_dart_fw_tree *locked_fw_tree[2];
 	phys_addr_t locked_phys[2][4];
 	struct io_pgtable_cfg *locked_cfg[2];
-	bool display_dark, display_tlb_stale;
+	bool display_dark, display_tlb_stale, display_tcr_cached;
 	DECLARE_BITMAP(display_tcr_four, 64);
+	DECLARE_BITMAP(locked_tcr_valid, 64);
+	DECLARE_BITMAP(locked_tcr_four, 64);
 	int lock, locked_retire_err[2];
 	/* A J713 sleep's, never set here. */
 	void *sleep_record;
@@ -103,6 +105,12 @@ struct apple_dart_fw_root {u64*entry;u64*accepted;u64**leaf;};
 struct apple_dart_fw_tree {u64*entry;u64**mid;u64**mid_entry;u64***leaf;};
 #define DART_TCR(d,s) (s)
 static unsigned apple_dart_readl(struct apple_dart*d,unsigned reg){return d->tcr;}
+static bool apple_dart_read_tcr_4level_active(struct apple_dart *d,
+					      unsigned int sid, bool *four)
+{
+	*four = !!(apple_dart_readl(d, DART_TCR(d, sid)) & d->hw->tcr_4level);
+	return true;
+}
 static u64 firmware_leaf[2048], ours_leaf[2048], root[2048];
 static int ram_valid=1,reserved=1,map_failure,allocation_failure,change_root,map_calls,unmap_calls;
 static int pfn_valid(unsigned long pfn){return ram_valid&&pfn>=4&&pfn<8;}

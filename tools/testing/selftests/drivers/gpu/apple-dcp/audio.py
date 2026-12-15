@@ -165,6 +165,7 @@ struct audiosrv_data {
     struct apple_epic_service *srv, *closing_srv;
     bool plugged, is_open;
     u64 gen, v27_boot_gen;
+    int gen_wq;
     struct platform_device *audio_dev;
     struct {u32 open, close;} cmds;
     struct work_struct open_check_wq;
@@ -172,6 +173,7 @@ struct audiosrv_data {
     int open_refused;
     struct device *open_check_dev;
 };
+#define wake_up_all(w) ((void)(w))
 struct apple_dcp {
     struct device *dev;
     struct apple_dcp_afkep *avep;
@@ -213,6 +215,10 @@ static int afk_service_call(struct apple_epic_service *s, int group, u32 cmd, co
         hook = 0;
     }
     return call_ret;
+}
+static int av_audiosrv_classic_call(struct apple_epic_service *s, u32 cmd, size_t pad)
+{
+    return afk_service_call(s, 0, cmd, NULL, 0, pad, NULL, 0, pad);
 }
 '''
     return prefix + block(source, 'static bool av_audiosrv_published(') + '\n' + block(
@@ -505,6 +511,10 @@ static int afk_service_call(struct apple_epic_service *s, u16 group, u32 command
     spin_unlock_irqrestore(&service->lock, flags);
     afk_service_put(service);
     return ret;
+}
+static int av_audiosrv_classic_call(struct apple_epic_service *s, u32 command, size_t pad)
+{
+    return afk_service_call(s, 0, command, NULL, 0, pad, NULL, 0, pad);
 }
 /*
  * The same Close, sent by afk_service_call_nowait(): once it is on the wire the
