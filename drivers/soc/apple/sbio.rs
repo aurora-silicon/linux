@@ -56,6 +56,44 @@ impl Drop for TaIdleGuard {
     }
 }
 
+/// A keyboard may become ready after the onboard reader starts waiting.
+/// Only attempt the command once per image. Keep its identity paired
+/// with its idle guard, including through an enrolment's lift wait.
+struct KeyboardCapture {
+    mode: u8,
+    attempted: bool,
+    uid: Option<[u8; stac_ops::ACCESSORY_ID_LEN]>,
+    idle: TaIdleGuard,
+}
+
+impl KeyboardCapture {
+    fn new(mode: u8) -> Self {
+        Self {
+            mode,
+            attempted: false,
+            uid: None,
+            idle: TaIdleGuard(false),
+        }
+    }
+
+    fn try_arm(&mut self, sep: &SepData) -> bool {
+        if self.attempted {
+            return self.uid.is_some();
+        }
+        let Some(uid) = *sep.stac_ready_uid.lock() else {
+            return false;
+        };
+        self.attempted = true;
+        if let Err(e) = crate::shim::ta_bio_arm(self.mode) {
+            dev_warn_ratelimited!(sep.dev, "capture: could not arm Magic Keyboard ({:?})\n", e);
+            return false;
+        }
+        self.idle.0 = true;
+        self.uid = Some(uid);
+        true
+    }
+}
+
 // A timeout must not turn a held finger into a second placement. Recheck
 // cancellation on each wake, including one racing with a release report.
 fn wait_keyboard_lift(
@@ -939,7 +977,7 @@ impl SepData {
         if st.state != sensor::STATE_READING {
             return None;
         }
-        match self.await_capture_within(NOMATCH_FRAME_WAIT_MS, true, false) {
+        match self.await_capture_within(NOMATCH_FRAME_WAIT_MS, true, None) {
             CaptureWait::Ready(n) => Some(n),
             _ => None,
         }
@@ -3621,40 +3659,14 @@ impl SepData {
             self.match_context_generation.load(Relaxed)
         );
 
-        let ta_uid = *self.stac_ready_uid.lock();
-        let ta_armed = if ta_uid.is_some() {
-            match crate::shim::ta_bio_arm(crate::shim::TA_BIO_CMD_MATCH) {
-                Ok(()) => true,
-                Err(e) => {
-                    dev_warn_ratelimited!(self.dev, "verify: could not arm Magic Keyboard sensor ({:?})\n", e);
-                    false
-                }
-            }
-        } else {
-            false
-        };
-        let _ta_guard = TaIdleGuard(ta_armed);
-
-        let onboard_armed = if onboard_online {
-            match sensor::start_capture() {
-                Ok(()) => true,
-                Err(e) => {
-                    if !ta_armed {
-                        dev_err_ratelimited!(self.dev, "verify: could not start the capture ({:?})\n", e);
-                        return bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR);
-                    }
-                    dev_warn_ratelimited!(self.dev, "verify: onboard sensor start failed ({:?}), using keyboard only\n", e);
-                    false
-                }
-            }
-        } else if !ta_armed {
-            dev_err_ratelimited!(self.dev, "verify: no biometric sensor available\n");
+        let onboard_armed = onboard_online && sensor::start_capture().is_ok();
+        let mut keyboard = KeyboardCapture::new(crate::shim::TA_BIO_CMD_MATCH);
+        if !onboard_armed && !keyboard.try_arm(self) {
+            dev_err_ratelimited!(self.dev, "verify: no biometric sensor could be armed\n");
             return bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR);
-        } else {
-            false
-        };
+        }
 
-        let source = match self.await_capture(onboard_armed, ta_armed) {
+        let source = match self.await_capture(onboard_armed, &mut keyboard) {
             CaptureWait::Timeout if onboard_online && !onboard_armed => {
                 return bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR);
             }
@@ -3663,7 +3675,7 @@ impl SepData {
                 if onboard_armed {
                     let _ = sensor::idle();
                 }
-                match ta_uid {
+                match keyboard.uid {
                     Some(uid) => CaptureSource::Accessory(uid),
                     None => return bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR),
                 }
@@ -5058,39 +5070,20 @@ impl SepData {
     // Like verify, every exit that ends an enrolment says why: userspace sees
     // only "driver status 0x1", which cannot tell these apart.
     fn enrol_one_image(&self, counter: u32, onboard_online: bool) -> ImageOutcome {
-        let ta_uid = *self.stac_ready_uid.lock();
-        let ta_armed = if ta_uid.is_some() {
-            crate::shim::ta_bio_arm(crate::shim::TA_BIO_CMD_ENROL).is_ok()
-        } else {
-            false
-        };
-        let ta_guard = TaIdleGuard(ta_armed);
-
-        let onboard_armed = if onboard_online {
-            match sensor::start_capture() {
-                Ok(()) => true,
-                Err(e) => {
-                    if !ta_armed {
-                        dev_err_ratelimited!(self.dev, "enrol: could not start capture {} ({:?})\n", counter, e);
-                        return ImageOutcome::Failed(ENROL_STATUS_SENSOR);
-                    }
-                    false
-                }
-            }
-        } else if !ta_armed {
-            dev_err_ratelimited!(self.dev, "enrol: no biometric sensor available\n");
+        let onboard_armed = onboard_online && sensor::start_capture().is_ok();
+        let mut keyboard = KeyboardCapture::new(crate::shim::TA_BIO_CMD_ENROL);
+        if !onboard_armed && !keyboard.try_arm(self) {
+            dev_err_ratelimited!(self.dev, "enrol: no biometric sensor could be armed\n");
             return ImageOutcome::Failed(ENROL_STATUS_SENSOR);
-        } else {
-            false
-        };
+        }
 
-        let source = match self.await_capture(onboard_armed, ta_armed) {
+        let source = match self.await_capture(onboard_armed, &mut keyboard) {
             CaptureWait::Ready(n) => CaptureSource::Local(n),
             CaptureWait::AccessoryReady => {
                 if onboard_armed {
                     let _ = sensor::idle();
                 }
-                match ta_uid {
+                match keyboard.uid {
                     Some(uid) => CaptureSource::Accessory(uid),
                     None => return ImageOutcome::Failed(ENROL_STATUS_SENSOR),
                 }
@@ -5283,7 +5276,7 @@ impl SepData {
         };
 
         ImageOutcome::Progress {
-            keyboard: source.keyboard_guard(ta_guard),
+            keyboard: source.keyboard_guard(keyboard.idle),
             stage,
             percent,
             complete: parsed.complete(),
@@ -5291,17 +5284,22 @@ impl SepData {
         }
     }
 
-    fn await_capture(&self, onboard_armed: bool, ta_armed: bool) -> CaptureWait {
+    fn await_capture(&self, onboard_armed: bool, keyboard: &mut KeyboardCapture) -> CaptureWait {
         self.await_capture_within(
             u64::from(ENROL_CAPTURE_TIMEOUT_MS),
             onboard_armed,
-            ta_armed,
+            Some(keyboard),
         )
     }
 
-    fn await_capture_within(&self, wait_ms: u64, onboard_armed: bool, ta_armed: bool) -> CaptureWait {
+    fn await_capture_within(
+        &self,
+        wait_ms: u64,
+        onboard_armed: bool,
+        mut keyboard: Option<&mut KeyboardCapture>,
+    ) -> CaptureWait {
         let mut onboard_active = onboard_armed;
-        let mut ta_active = ta_armed;
+        let mut ta_active = false;
         // A keyboard image can still win after an SPI failure. Preserve the
         // failure for verify recovery if no other reader supplies a frame.
         let mut no_frame = CaptureWait::Timeout;
@@ -5329,6 +5327,10 @@ impl SepData {
                 return CaptureWait::Abandon;
             }
 
+            // Recheck on normal IRQ wakes. No extra timer or work item.
+            if !ta_active {
+                ta_active = keyboard.as_deref_mut().is_some_and(|k| k.try_arm(self));
+            }
             if ta_active {
                 if crate::shim::ta_bio_has_image() {
                     return CaptureWait::AccessoryReady;
@@ -5340,6 +5342,7 @@ impl SepData {
                             failure => failure,
                         };
                     }
+                    keyboard = None;
                     ta_active = false;
                 }
             }
