@@ -3112,6 +3112,8 @@ irqreturn_t centauri_t6050_alpha_irq(int irq, void *data)
 	if (!wifi || !smp_load_acquire(&wifi->irq_ready) ||
 	    READ_ONCE(wifi->stopping) || READ_ONCE(wifi->transport_paused))
 		return IRQ_HANDLED;
+	if (READ_ONCE(c->alpha_irq_wake))
+		pm_wakeup_hard_event(&c->pdev->dev);
 	/*
 	 * The data vectors go straight to rx_napi, whose poll takes both the
 	 * TX completions and the RX ring. The link worker runs for every
@@ -5246,6 +5248,7 @@ int centauri_t6050_wifi_register(struct centauri_t6050 *c)
 	wiphy_ext_feature_set(wifi->wiphy, NL80211_EXT_FEATURE_SAE_OFFLOAD);
 #ifdef CONFIG_PM
 	wifi->wiphy->wowlan = &centauri_t6050_wowlan_support;
+	device_wakeup_enable(&c->pdev->dev);
 #endif
 
 	ret = eth_platform_get_mac_address(&wifi->a.pdev->dev, address);

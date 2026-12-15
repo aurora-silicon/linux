@@ -1424,7 +1424,14 @@ static irqreturn_t apple_pcie_port_pme_thread(int irq, void *data)
 	rp = pci_get_slot(bridge->bus, PCI_DEVFN(port->idx, 0));
 	if (!rp)
 		return IRQ_NONE;
-	vector = rp->msi_enabled || rp->msix_enabled ? pci_irq_vector(rp, 0) : rp->irq;
+	if (rp->msi_enabled || rp->msix_enabled) {
+		u16 reg16 = 0;
+
+		pcie_capability_read_word(rp, PCI_EXP_FLAGS, &reg16);
+		vector = pci_irq_vector(rp, FIELD_GET(PCI_EXP_FLAGS_IRQ, reg16));
+	} else {
+		vector = rp->irq;
+	}
 	if (vector > 0)
 		generic_handle_irq_safe(vector);
 	else
