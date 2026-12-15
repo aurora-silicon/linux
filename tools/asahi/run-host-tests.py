@@ -516,6 +516,11 @@ ASAHI_TESTS = {
                                    'no-status-clear', 'reconfig-before-bark', 'register-after-arm',
                                    'hwrunning-after-arm', 'no-wd1-adopt',
                                    'no-t6050-wake-restore'), out()),
+    # 9250adf4c15e8 recycles busnum before USB_BUS_REMOVE and notifies outside usb_bus_idr_lock.
+    'usb-bus-notify-order-tests.py': [(out(), PASS),
+                                      (out() + ['--old-ref', '9250adf4c15e8'], KILL)]
+        + mutations('--mutation', ('notify-remove-unlocked', 'notify-add-unlocked',
+                                   'idr-remove-before-notify'), out()),
     # c80d78247f3d frees the image's swap pages while its signature may still be on the disk.
     'hibernate-signature-tests.py': [(out(), PASS),
                                      (out() + ['--old-ref', 'c80d78247f3de9d7444bf903207d472f26585af4'], KILL)]
@@ -1820,6 +1825,7 @@ SUITES = [
     ('fwabi-gpu-gen-g17p-region-c', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'g17p-region-c'], KILL),
     ('fwabi-gpu-gen-g17p-policy-under', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'g17p-policy-under'], KILL),
     ('fwabi-gpu-gen-flip-g15-word', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'flip-g15-word'], KILL),
+    ('fwabi-gpu-gen-g15c-as-g15s', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'g15c-as-g15s'], KILL),
     ('fwabi-gpu-cluster', FWABI, ['python3', '-I', '-B', 'gpu-cluster-check-tests.py']),
     ('fwabi-gpu-cluster-src-offset', FWABI, ['python3', '-I', '-B', 'gpu-cluster-check-tests.py', '--mutation', 'src-offset'], KILL),
     ('fwabi-gpu-cluster-src-size', FWABI, ['python3', '-I', '-B', 'gpu-cluster-check-tests.py', '--mutation', 'src-size'], KILL),

@@ -1565,6 +1565,7 @@ static const struct of_device_id apple_qspi_of_match[] = {
 	{ .compatible = "apple,t8132-qspi", .data = &apple_qspi_multi_io },
 	{ .compatible = "apple,t6041-qspi", .data = &apple_qspi_single_io },
 	{ .compatible = "apple,t8140-qspi", .data = &apple_qspi_multi_io },
+	{ .compatible = "apple,t6050-qspi", .data = &apple_qspi_multi_io },
 	{}
 };
 MODULE_DEVICE_TABLE(of, apple_qspi_of_match);
@@ -2030,12 +2031,13 @@ static void apple_qspi_test_of_match_table(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, soc->multi_io_reads);
 	}
 
-	for (i = 0; i < 2; i++) {
-		static const char *const multi_io_compats[] = {
-			"apple,t8132-qspi",
-			"apple,t8140-qspi",
-		};
+	static const char *const multi_io_compats[] = {
+		"apple,t8132-qspi",
+		"apple,t8140-qspi",
+		"apple,t6050-qspi",
+	};
 
+	for (i = 0; i < ARRAY_SIZE(multi_io_compats); i++) {
 		id = apple_qspi_test_find_match(multi_io_compats[i]);
 		KUNIT_ASSERT_NOT_NULL_MSG(test, id, "missing compatible %s",
 					  multi_io_compats[i]);

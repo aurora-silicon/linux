@@ -577,6 +577,39 @@
 
 #include "t6050-aop.dtsi"
 
+/*
+ * External displays, on all three ports: the J714s's routes. The J714cAP ADT has the
+ * J714sAP's dcpext0..3, display crossbars, atc0..2 DP IN controllers and PD controller
+ * ports, so the J714s file applies for the Type-C routes (dcpext1..3). dcpext0 drives
+ * the fixed HDMI port instead (below), which replaces its Type-C route. The engines stay
+ * disabled until the boot loader hands them over.
+ */
+#include "t6050-j714s-display.dtsi"
+
+/*
+ * The J714s file leaves the left-back port's DP crossbar and tunnel clock gates off; this
+ * board enables them with the port (t6050-atc0-enable.dtsi), so keep them on.
+ */
+&atc0_dpxbar {
+	status = "okay";
+};
+
+&ps_atc0_common_dp_0 {
+	status = "okay";
+};
+
+&ps_atc0_common_dp_1 {
+	status = "okay";
+};
+
+&ps_atc0_common_dp_2 {
+	status = "okay";
+};
+
+&ps_atc0_common_dp_3 {
+	status = "okay";
+};
+
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
 
 /*
@@ -595,8 +628,10 @@
 	/delete-node/ typec-routes;
 };
 
-/* This endpoint only connected to the removed dcpext0 route. */
+/* These endpoints only connected to the removed dcpext0 routes. */
 /delete-node/ &hpm2_dp;
+/delete-node/ &typec1_dp0;
+/delete-node/ &typec2_dp0;
 
 /* The sleep overlays refer to the port controllers defined above. */
 #include "t6050-j714c-sleep.dtsi"
