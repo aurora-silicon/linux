@@ -32,7 +32,7 @@
  * Off by default: awdl0 is a plain Ethernet device, so a network manager
  * brings it up on its own, and a running AWDL interface beacons and takes
  * part in the election, which announces the Mac to nearby Apple devices.
- * A peer-to-peer client (AirDrop) turns it on with apple_centauri.awdl_enable=1.
+ * A peer-to-peer client turns it on with apple_centauri.awdl_enable=1.
  */
 static bool awdl_enable;
 module_param(awdl_enable, bool, 0444);

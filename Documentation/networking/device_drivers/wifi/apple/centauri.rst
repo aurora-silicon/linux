@@ -99,8 +99,9 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   log, when ``fwlog_start`` set one up, to ``firmware_log_saved``. The
   Alpha execution stage that stopped the firmware is logged with it.
 * **Peer-to-Peer AWDL (``awdl0``):** On T8142/T8152 hosts,
-  ``centauri_awdl.c`` registers a virtual Ethernet interface (``awdl0``,
-  module parameter ``awdl_enable``, default 1) on firmware interface ID 1.
+  ``centauri_awdl.c`` registers a virtual Ethernet interface (``awdl0``)
+  on firmware interface ID 1 when the module parameter ``awdl_enable`` is
+  1 (default 0) and the firmware reports AWDL support.
   All values below are as traced on the host side of a working AWDL link
   or as captured over the air from nearby peers.
 
@@ -117,8 +118,8 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   firmware's 33-byte header followed by the channel sequence in a
   (flags, channel) pair per slot). It then sends the channel sequence
   (``0xff12``, 38 bytes, 16 slots, step count 3), ``0xfe0a``
-  and the frame templates, and opens the multicast TX ring 26
-  (``tid=6``).
+  and the frame templates, and opens the multicast TX ring 31
+  (``tid=6``) on completion ring 78.
 
   The channel sequence follows the station: on a 2.4 GHz channel that
   channel only; on the lower channel of a 5 GHz 40 MHz pair, that
@@ -166,12 +167,14 @@ Both Wi-Fi backends implement ``cfg80211`` station-mode interfaces with:
   again within 5 s. ``awdl_peers`` lists each advertised sequence
   (``seq`` rows) and ``awdl_status`` counts the peers added with their
   own sequence and how many of those differ from ours. Unicast TX (or an ``add``
-  written to ``awdl_peers``) opens the one per-peer TX ring (27, sharing
-  completion ring 76); opening a second unicast ring faulted the
-  firmware about 1.5 s later on the J815. The ring is handed to another
-  peer only after 5 s unused. Stopping ``awdl0`` or recycling the peer
-  ring sends the 4-byte transfer-ring close message (opcode ``0x0003``)
-  before ``CEN_AWDL_CMD_STOP`` or reopening the ring.
+  written to ``awdl_peers``) opens one of four per-peer TX rings (32..35,
+  also on completion ring 78). When all four are taken, the idle ring
+  unused the longest goes to the new peer, and only after 5 s unused;
+  until then that peer is sent to on the multicast ring. Rings 25..29
+  on completion ring 76 stay with the station interface. Stopping
+  ``awdl0`` or recycling a peer ring sends the 4-byte transfer-ring close
+  message (opcode ``0x0003``) before ``CEN_AWDL_CMD_STOP`` or reopening
+  the ring.
 
   When the firmware reports ``fw_llc_encap == 0`` the driver adds the
   16-byte LLC/SNAP + AWDL data header on TX and removes it on RX (also
