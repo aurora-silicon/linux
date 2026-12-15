@@ -9392,6 +9392,36 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_fw_stamp_retires_when_user_stamp_lags() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(v27_2_rt::FS_EVENT_SLOT, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let mut p1 = ok!(slot.prepare(false));
+        let (f1, s1) = ok!(slot.push_full(&mut p1, None, fence::FwTimes::None));
+        let mut p2 = ok!(slot.prepare(false));
+        let (f2, _s2) = ok!(slot.push_full(&mut p2, None, fence::FwTimes::None));
+        let mut p3 = ok!(slot.prepare(false));
+        let (f3, s3) = ok!(slot.push_full(&mut p3, None, fence::FwTimes::None));
+        /* Simulate user_stamp lagging at s1 while fw_stamp already reached s3. */
+        let raw_user = (s1 as u32) << 8;
+        let raw_fw = (s3 as u32) << 8;
+        eqs!(slot.retire_hardirq(v27_2_rt::Tier3Runtime::decode_tier3_stamp(raw_user), 100) => 1);
+        checks!(
+            shim::fence_is_signaled(f1.raw()),
+            !shim::fence_is_signaled(f2.raw()),
+            !shim::fence_is_signaled(f3.raw())
+        );
+        eqs!(slot.retire_hardirq(v27_2_rt::Tier3Runtime::decode_tier3_stamp(raw_fw), 200) => 2);
+        checks!(
+            shim::fence_is_signaled(f2.raw()),
+            shim::fence_is_signaled(f3.raw())
+        );
+        eqs!(slot.in_flight() => 0);
+    }
+
+    #[test]
     fn test_t6041_m4max_v26b123_and_4cluster_features() {
         let spec = ok!(chip::lookup_by_id(0x6041));
         eqs!(

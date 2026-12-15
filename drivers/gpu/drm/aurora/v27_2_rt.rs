@@ -858,7 +858,12 @@ impl Tier3Runtime {
         self.fs_user_stamp_cpu
     }
 
-    /// Retire any completed compute or render stamps whose DMA `user_stamp` has already advanced.
+    /// Decodes a Tier 3 firmware stamp word (`stamp_seq << 8`) into its `StampSlot` sequence.
+    pub(crate) const fn decode_tier3_stamp(raw: u32) -> u64 {
+        (raw >> 8) as u64
+    }
+
+    /// Retire any completed compute or render stamps whose DMA `fw_stamp` has already advanced.
     /// Must run before `reap_retired_locked` so `StampSlot` reads hardware timestamp buffers before
     /// any command/pass slot is reused.
     pub(crate) fn retire_slots_if_ready(&self) -> bool {
@@ -866,13 +871,13 @@ impl Tier3Runtime {
         shim::dsb_ld();
         let mut any = false;
         if self.comp_slot.in_flight() != 0 {
-            let hw = u64::from(rd32_vol(self.comp_user_stamp_cpu as *mut u8, 0) >> 8);
+            let hw = Self::decode_tier3_stamp(rd32_vol(self.comp_user_stamp_cpu as *mut u8, 0));
             if self.comp_slot.retire_hardirq(hw, gpu_ts) != 0 {
                 any = true;
             }
         }
         if self.render_slot.in_flight() != 0 {
-            let hw = u64::from(rd32_vol(self.fs_user_stamp_cpu as *mut u8, 0) >> 8);
+            let hw = Self::decode_tier3_stamp(rd32_vol(self.fs_user_stamp_cpu as *mut u8, 0));
             if self.render_slot.retire_hardirq(hw, gpu_ts) != 0 {
                 any = true;
             }
@@ -1436,8 +1441,10 @@ impl Tier3Runtime {
             RENDER_GROUP,
             FS_EVENT_SLOT,
         )?;
-        let comp_user_stamp_cpu = compute_queue.user_stamp.cpu as usize;
-        let fs_user_stamp_cpu = fs_queue.user_stamp.cpu as usize;
+        /* Read `fw_stamp` (written after WAIT_FOR_IDLE in FINISH_COMPUTE/FINISH_FRAGMENT);
+         * under depth >= 2, `user_stamp` can lag `fw_stamp` by 1-3 stamps indefinitely. */
+        let comp_user_stamp_cpu = compute_queue.fw_stamp.cpu as usize;
+        let fs_user_stamp_cpu = fs_queue.fw_stamp.cpu as usize;
         /* BootJob consumes compute stamp 1 (`0x100`), so user compute stamps start at 2. */
         let comp_slot = Arc::pin_init(
             StampSlot::new_with_base(COMPUTE_EVENT_SLOT, 1, core::ptr::null_mut()),
