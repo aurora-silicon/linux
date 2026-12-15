@@ -260,6 +260,7 @@ struct magicmouse_force_sample {
 	u32 max_pressure;
 	u32 second_pressure;
 	u8 active_fingers;
+	bool palm_pending;
 };
 
 struct magicmouse_force_state {
@@ -268,6 +269,7 @@ struct magicmouse_force_state {
 	bool button_down;
 	bool deep_down;
 	bool collective;
+	bool deferred_release;
 };
 
 enum magicmouse_click_event {
@@ -288,6 +290,7 @@ static inline void magicmouse_force_reset(struct magicmouse_force_state *st)
 	st->button_down = false;
 	st->deep_down = false;
 	st->collective = false;
+	st->deferred_release = false;
 }
 
 static inline void
@@ -334,13 +337,18 @@ magicmouse_haptic_force_step(struct magicmouse_force_state *st,
 			     u16 press_thr, u16 release_thr,
 			     u16 deep_thr, u16 deep_release_thr)
 {
-	u32 max_p, top2;
+	u32 max_p, top2, prev_max, prev_top2;
+	bool deferred;
 	u16 eff_release_thr, eff_deep_release_thr;
 	u32 collective_thr, col_release_thr;
 
 	if (!st || !sample)
 		return MAGICMOUSE_CLICK_NONE;
 
+	deferred = st->deferred_release;
+	st->deferred_release = false;
+	prev_max = st->filt_max;
+	prev_top2 = st->filt_top2;
 	max_p = min_t(u32, sample->max_pressure, U16_MAX);
 	top2 = max_p + min_t(u32, sample->second_pressure, U16_MAX);
 
@@ -348,8 +356,16 @@ magicmouse_haptic_force_step(struct magicmouse_force_state *st,
 		st->filt_max = 0;
 		st->filt_top2 = 0;
 	} else {
-		st->filt_max = magicmouse_force_filter_step(st->filt_max, max_p);
-		st->filt_top2 = magicmouse_force_filter_step(st->filt_top2, top2);
+		/*
+		 * After a gap the old force may belong to a confirmed palm.
+		 * Let it smooth a rise, but never hold a lighter contact down.
+		 */
+		if (deferred) {
+			prev_max = min(prev_max, max_p);
+			prev_top2 = min(prev_top2, top2);
+		}
+		st->filt_max = magicmouse_force_filter_step(prev_max, max_p);
+		st->filt_top2 = magicmouse_force_filter_step(prev_top2, top2);
 	}
 
 	if (!press_thr) {
@@ -375,13 +391,19 @@ magicmouse_haptic_force_step(struct magicmouse_force_state *st,
 	if (!st->button_down) {
 		if (!sample->active_fingers)
 			return MAGICMOUSE_CLICK_NONE;
-		if (st->filt_max >= press_thr) {
+		/*
+		 * Motion can raise the threshold while force builds up. When
+		 * it drops again, the filter can still carry force from a glide
+		 * or a finger that just lifted. Require the current frame to
+		 * reach the threshold too. Residual force alone cannot start a click.
+		 */
+		if (st->filt_max >= press_thr && max_p >= press_thr) {
 			st->button_down = true;
 			st->collective = false;
 			return MAGICMOUSE_CLICK_PRESS;
 		}
 		if (sample->active_fingers >= 2 &&
-		    st->filt_top2 >= collective_thr) {
+		    st->filt_top2 >= collective_thr && top2 >= collective_thr) {
 			st->button_down = true;
 			st->collective = true;
 			return MAGICMOUSE_CLICK_PRESS;
@@ -391,6 +413,17 @@ magicmouse_haptic_force_step(struct magicmouse_force_state *st,
 
 	if (st->filt_max <= eff_release_thr &&
 	    (!st->collective || st->filt_top2 <= col_release_thr)) {
+		/*
+		 * Skip the uncertain sample entirely. Restarting the filter
+		 * from zero can release a steady drag on the next report.
+		 * Bound the delay even when different paths keep arriving.
+		 */
+		if (sample->palm_pending && !deferred) {
+			st->filt_max = prev_max;
+			st->filt_top2 = prev_top2;
+			st->deferred_release = true;
+			return MAGICMOUSE_CLICK_NONE;
+		}
 		st->button_down = false;
 		st->deep_down = false;
 		st->collective = false;
