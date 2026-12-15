@@ -887,6 +887,7 @@ void *aurora_shim_rt_worker_alloc(void)
 	if (IS_ERR(worker))
 		return NULL;
 	sched_set_fifo_low(worker->task);
+	wake_up_process(worker->task);
 	return worker;
 }
 
@@ -1850,6 +1851,13 @@ void *aurora_shim_backlog_alloc_pooled(void *pool_ptr, void (*fn)(void *),
 	sched_set_fifo_low(b->worker->task);
 	if (util_min > 0)
 		aurora_backlog_apply_uclamp(b->worker->task, util_min);
+	/*
+	 * kthread_create_worker() leaves the task unstarted in
+	 * TASK_UNINTERRUPTIBLE until its first wakeup; wake it now so an
+	 * idle or pooled worker enters kthread_worker_fn() and parks in
+	 * TASK_INTERRUPTIBLE instead of tripping hung_task.
+	 */
+	wake_up_process(b->worker->task);
 	return b;
 }
 
