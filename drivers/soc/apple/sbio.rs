@@ -1629,7 +1629,7 @@ impl SepData {
             let states = crate::sbio::ComponentStates::new(&reply);
             let state = states.state_for(id);
             let outcome = self.restore_catacomb(state, id, kind, what);
-            dev_dbg!(
+            dev_info_ratelimited!(
                 self.dev,
                 "sbio: restore {} state {:?} outcome {:?}\n",
                 what,
@@ -1653,7 +1653,7 @@ impl SepData {
         // The enclave's lockout record goes back after the first password
         // (see `lockout_import_pending`); here only whether one is stored.
         let lockout_outcome = self.defer_lockout_import();
-        dev_dbg!(self.dev, "sbio: restore lockout outcome {:?}\n", lockout_outcome);
+        dev_info_ratelimited!(self.dev, "sbio: restore lockout outcome {:?}\n", lockout_outcome);
         let lockout = match lockout_outcome {
             RestoreOutcome::Restored | RestoreOutcome::AlreadyActive => true,
             RestoreOutcome::EmptyTolerated => true,
@@ -1831,7 +1831,7 @@ impl SepData {
         let states = crate::sbio::ComponentStates::new(&reply);
 
         let state = states.state_for(id);
-        dev_dbg!(self.dev, "sbio: {} LOAD_CATACOMB answered {} with post-load state {:?}\n", what, answer.describe(), state);
+        dev_info_ratelimited!(self.dev, "sbio: {} LOAD_CATACOMB answered {} with post-load state {:?}\n", what, answer.describe(), state);
         match state {
             Some(state) if state & crate::sbio::COMPONENT_STATE_ACTIVE != 0 => {
                 RestoreOutcome::Restored
@@ -4508,7 +4508,7 @@ impl SepData {
 
         if listed && !self.device_view_synced.xchg(true, Relaxed) {
             let count = self.log_identity_count(c"after device-view synchronisation");
-            dev_dbg!(self.dev, "sbio: device-view identity count {:?}, restore-ready before proof {}\n", count, self.templates_restored.load(Relaxed));
+            dev_info_ratelimited!(self.dev, "sbio: device-view identity count {:?}, restore-ready before proof {}\n", count, self.templates_restored.load(Relaxed));
             match count {
                 Some(0) if self.stored_set_refused.load(Relaxed) => {
                     self.templates_restored.store(false, Relaxed);
@@ -4541,7 +4541,7 @@ impl SepData {
                     diag::restore(diag::Restore::Unproven);
                 }
             }
-            dev_dbg!(self.dev, "sbio: restore-ready after device-view proof {}\n", self.templates_restored.load(Relaxed));
+            dev_info_ratelimited!(self.dev, "sbio: restore-ready after device-view proof {}\n", self.templates_restored.load(Relaxed));
             if self.templates_restored.load(Relaxed) {
                 self.reconcile_identities();
                 self.log_protected_unlock();
