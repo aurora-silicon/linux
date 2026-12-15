@@ -110,7 +110,9 @@ pub(crate) const ATTEST_SALT_MAX: usize = 64;
 pub(crate) const ATTEST_DATA_MAX: usize = 512;
 pub(crate) const ATTEST_MAX: usize = 4096;
 pub(crate) const SYSKEY_PUB_MAX: usize = 128;
-pub(crate) const SYSKEY_CERT_MAX: usize = 4096;
+/// Covers full SKS outbound `oskc2` blobs (~11.5-13.1 KiB with embedded img4m)
+/// while keeping `size_of::<SyskeyCert>()` (16352 B) within 14-bit `_IOC_SIZE`.
+pub(crate) const SYSKEY_CERT_MAX: usize = 16256;
 
 /// System key types (`skt` wire values).
 pub(crate) const SYSKEY_SIK: u32 = crate::refkey::SYSKEY_SIK;
@@ -1495,7 +1497,7 @@ mod tests {
         assert_eq!(IOC_SYSKEY_PUB & 0xff, 0x2c);
         assert_eq!(IOC_SYSKEY_PUB >> 16 & 0x3fff, 152);
         assert_eq!(IOC_SYSKEY_CERT & 0xff, 0x2d);
-        assert_eq!(IOC_SYSKEY_CERT >> 16 & 0x3fff, 4192);
+        assert_eq!(IOC_SYSKEY_CERT >> 16 & 0x3fff, 16352);
     }
 
     #[test]

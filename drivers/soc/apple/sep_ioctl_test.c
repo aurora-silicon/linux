@@ -35,7 +35,7 @@ int sep_kunit_rearm_read(unsigned long arg);
 #define SK_UNSEAL _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x27, 2384)
 #define SK_ATTEST _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x2b, 6752)
 #define SK_SYSKEY_PUB _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x2c, 152)
-#define SK_SYSKEY_CERT _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x2d, 4192)
+#define SK_SYSKEY_CERT _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x2d, 16352)
 
 #define SK_HANDLE_MAX 2048
 #define SK_SECRET_MAX 64
