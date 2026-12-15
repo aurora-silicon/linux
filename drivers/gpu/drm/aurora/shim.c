@@ -4217,7 +4217,8 @@ int aurora_shim_g16_tvm_enable(struct device *dev)
 	of_node_put(gfx);
 	if (!tvm)
 		return 0;
-	if (!of_device_is_compatible(tvm, "apple,t8132-gfx-tvm")) {
+	if (!of_device_is_compatible(tvm, "apple,t8132-gfx-tvm") &&
+	    !of_device_is_compatible(tvm, "apple,t8122-gfx-tvm")) {
 		of_node_put(tvm);
 		return 0;
 	}
@@ -4345,7 +4346,8 @@ static bool aurora_sleep_g16_resources(struct device_node *gpu, struct device_no
 	if (!tvm)
 		return !of_property_present(ps, "power-domains");
 	return of_device_is_available(tvm) &&
-	       of_device_is_compatible(tvm, "apple,t8132-gfx-tvm") &&
+	       (of_device_is_compatible(tvm, "apple,t8132-gfx-tvm") ||
+		of_device_is_compatible(tvm, "apple,t8122-gfx-tvm")) &&
 	       !of_address_to_resource(tvm, 0, &res) && resource_size(&res) >= sizeof(u32);
 }
 
