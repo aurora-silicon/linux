@@ -2664,6 +2664,7 @@ static void apple_dart_test_fw_mirror_prot(struct kunit *test)
 		kunit_skip(test, "needs kernel pages of at least 16 KiB");
 	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dart);
+	spin_lock_init(&dart->lock);
 	dart->dev = kunit_device_register(test, "apple-dart-fw-mirror-prot-test");
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
 	regs = vzalloc(APPLE_DART_TEST_REGS_SIZE);
@@ -2754,6 +2755,201 @@ static void apple_dart_test_fw_mirror_prot(struct kunit *test)
 	/* The same DART back on fw_mirror takes the leaves' protection again. */
 	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
 	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_CACHE);
+
+	/*
+	 * Gated or runtime-suspended DARTs must never touch MMIO when neither
+	 * the locked root physical address nor TCR_4LEVEL is cached.
+	 */
+	text.prot = IOMMU_READ | IOMMU_WRITE;
+	dart->commands_gated = true;
+	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
+	dart->commands_gated = false;
+	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_WRITE);
+
+	dart->pmp_wake_gated = true;
+	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
+	dart->pmp_wake_gated = false;
+	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_WRITE);
+
+	dart->host_off = true;
+	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
+	dart->host_off = false;
+	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_WRITE);
+
+	dart->display_dark = true;
+	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
+	dart->display_dark = false;
+	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_WRITE);
+
+	dart->display_unpowered = true;
+	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
+	dart->display_unpowered = false;
+	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_WRITE);
+
+	dart->m5_sleep_owner = dart->dev;
+	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
+	dart->m5_sleep_owner = NULL;
+	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_WRITE);
+
+	pm_runtime_disable(dart->dev);
+	pm_runtime_set_suspended(dart->dev);
+	pm_runtime_enable(dart->dev);
+	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
+	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_WRITE);
+
+	/*
+	 * Once locked_phys and display_tcr_cached are populated, reconciliation
+	 * uses cached RAM state without touching MMIO even while suspended and gated.
+	 */
+	dart->regs = NULL;
+	dart->host_off = true;
+	dart->locked_phys[23][0] = virt_to_phys(root);
+	dart->display_tcr_cached = true;
+	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
+	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_CACHE);
+
+	/* A cached four-level stream returns early without MMIO. */
+	text.prot = IOMMU_READ | IOMMU_WRITE;
+	__set_bit(23, dart->display_tcr_four);
+	__apple_dart_fw_mirror_prot(&master, dart->dev, &head);
+	KUNIT_EXPECT_EQ(test, text.prot, IOMMU_READ | IOMMU_WRITE);
+
+	pm_runtime_disable(dart->dev);
+}
+
+static size_t apple_dart_test_count_and_free_resv(struct list_head *head)
+{
+	struct iommu_resv_region *r, *tmp;
+	size_t count = 0;
+
+	list_for_each_entry_safe(r, tmp, head, list) {
+		list_del(&r->list);
+		kfree(r);
+		count++;
+	}
+	return count;
+}
+
+static void apple_dart_test_fw_resv_regions_pm_guard(struct kunit *test)
+{
+	struct apple_dart_master_cfg master = {};
+	struct dev_iommu iommu = { .priv = &master };
+	struct apple_dart *dart;
+	struct device *client;
+	LIST_HEAD(head);
+	u64 *live, *owned;
+	void *regs;
+
+	if (PAGE_SIZE < SZ_16K)
+		kunit_skip(test, "needs kernel pages of at least 16 KiB");
+
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	spin_lock_init(&dart->lock);
+	dart->dev = kunit_device_register(test, "apple-dart-fw-resv-pm-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	client = kunit_kzalloc(test, sizeof(*client), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, client);
+	client->iommu = &iommu;
+
+	dart->hw = &apple_dart_hw_t8110;
+	dart->pgsize = SZ_16K;
+	dart->num_streams = 32;
+	dart->ias = 42;
+	dart->oas = 42;
+	dart->locked = true;
+	dart->fw_mirror = true;
+	dart->fw_tree = true;
+	dart->locked_window[0] = 0x10000000000ULL;
+
+	master.stream_maps[0].dart = dart;
+	__set_bit(0, master.stream_maps[0].sidmap);
+
+	/*
+	 * Stream with locked_ttbr == NULL and NULL regs (unattached / idle DART):
+	 * must never touch MMIO and must return cleanly with zero regions.
+	 */
+	pm_runtime_set_suspended(dart->dev);
+	pm_runtime_enable(dart->dev);
+	apple_dart_get_fw_resv_regions(client, &head);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_count_and_free_resv(&head), 0UL);
+
+	live = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	owned = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, live);
+	KUNIT_ASSERT_NOT_NULL(test, owned);
+	/* Foreign firmware slot at root index 1 (second 64 GiB slot). */
+	live[1] = BIT_ULL(0) | (0x80000000ULL >> 4);
+	dart->locked_ttbr[0][0] = live;
+	dart->locked_owned[0][0] = owned;
+
+	/*
+	 * Cached TCR_4LEVEL returns the exact firmware-reserved slot with zero
+	 * MMIO even when the DART is runtime-suspended and all gating flags are set.
+	 */
+	__set_bit(0, dart->display_tcr_four);
+	dart->display_tcr_cached = true;
+	dart->commands_gated = true;
+	dart->pmp_wake_gated = true;
+	dart->host_off = true;
+	dart->display_dark = true;
+	dart->display_unpowered = true;
+	dart->m5_sleep_owner = dart->dev;
+	apple_dart_get_fw_resv_regions(client, &head);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_count_and_free_resv(&head), 1UL);
+
+	/*
+	 * Uncached TCR_4LEVEL path: must never read MMIO while runtime-suspended
+	 * or while any MMIO gating flag is set.
+	 */
+	regs = vzalloc(APPLE_DART_TEST_REGS_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_dart_test_vfree, regs), 0);
+	dart->regs = (__force void __iomem *)regs;
+	writel(dart->hw->tcr_4level, dart->regs + DART_TCR(dart, 0));
+
+	dart->display_tcr_cached = false;
+	__clear_bit(0, dart->display_tcr_four);
+	dart->commands_gated = false;
+	dart->pmp_wake_gated = false;
+	dart->host_off = false;
+	dart->display_dark = false;
+	dart->display_unpowered = false;
+	dart->m5_sleep_owner = NULL;
+
+	/* Still runtime-suspended -> zero MMIO, zero regions. */
+	apple_dart_get_fw_resv_regions(client, &head);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_count_and_free_resv(&head), 0UL);
+
+	/* Runtime-active but gated -> zero MMIO, zero regions. */
+	pm_runtime_disable(dart->dev);
+	pm_runtime_set_active(dart->dev);
+	pm_runtime_enable(dart->dev);
+
+	dart->commands_gated = true;
+	apple_dart_get_fw_resv_regions(client, &head);
+	dart->commands_gated = false;
+	KUNIT_EXPECT_EQ(test, apple_dart_test_count_and_free_resv(&head), 0UL);
+
+	dart->pmp_wake_gated = true;
+	apple_dart_get_fw_resv_regions(client, &head);
+	dart->pmp_wake_gated = false;
+	KUNIT_EXPECT_EQ(test, apple_dart_test_count_and_free_resv(&head), 0UL);
+
+	dart->display_dark = true;
+	apple_dart_get_fw_resv_regions(client, &head);
+	dart->display_dark = false;
+	KUNIT_EXPECT_EQ(test, apple_dart_test_count_and_free_resv(&head), 0UL);
+
+	dart->host_off = true;
+	apple_dart_get_fw_resv_regions(client, &head);
+	dart->host_off = false;
+	KUNIT_EXPECT_EQ(test, apple_dart_test_count_and_free_resv(&head), 0UL);
+
+	/* Runtime-active and ungated -> reads DART_TCR safely outside lock-with-PM. */
+	apple_dart_get_fw_resv_regions(client, &head);
+	KUNIT_EXPECT_EQ(test, apple_dart_test_count_and_free_resv(&head), 1UL);
+
 	pm_runtime_disable(dart->dev);
 }
 
@@ -3593,6 +3789,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_t8132_fw_mirror_selection),
 	KUNIT_CASE(apple_dart_test_t8132_dcp_handoff),
 	KUNIT_CASE(apple_dart_test_fw_mirror_prot),
+	KUNIT_CASE(apple_dart_test_fw_resv_regions_pm_guard),
 	KUNIT_CASE(apple_dart_test_four_level_live_import),
 	KUNIT_CASE(apple_dart_test_four_level_no_tree),
 	KUNIT_CASE(apple_dart_test_display_keep),
