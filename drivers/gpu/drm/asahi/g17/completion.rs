@@ -7,8 +7,8 @@
 //! witness or processor stop. An error fence never substitutes for that ownership boundary.
 
 use super::{
-    context::{Context, WorkStateLease},
-    fence::{self, CompletionFence, Member},
+    context::Context,
+    fence::{self, CompletionFence, Member, WorkStateRef},
     object::{CpuMap, KernelObject},
     recovery::Class,
     status::VmStatus,
@@ -820,7 +820,7 @@ impl Completion {
         Ok(())
     }
 
-    pub(crate) fn work_state(&self) -> Result<Arc<WorkStateLease>> {
+    pub(crate) fn work_state(&self) -> Result<WorkStateRef> {
         self.output.output().member.work_state()
     }
     pub(crate) fn has_timestamps(&self) -> bool {
