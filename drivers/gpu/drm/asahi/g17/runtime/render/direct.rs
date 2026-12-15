@@ -243,6 +243,11 @@ impl crate::g17::queue::render::Host for DirectHost<'_> {
         }
         self.m5_outer = None;
         self.render = None;
+        // A host-only advance writes no outer-ring doorbell of its own; flush
+        // any prior deferred outer-ring render doorbell now that locks are dropped.
+        if let Some(doorbells) = self.doorbells.as_deref_mut() {
+            return self.backend.flush_inline_doorbell_inner(doorbells);
+        }
         Ok(())
     }
     fn note_submission(&mut self) -> Result {
@@ -790,9 +795,13 @@ impl Backend {
                 ) {
                     doorbell_err = Some(error);
                 }
-            } else if recovery_started {
+            } else if recovery_started || returned.is_err() || result.is_err() || !can_defer {
                 drop(defer_lease.take());
-                self.flush_inline_doorbell_now(doorbells);
+                if let Err(error) = self.flush_inline_doorbell_inner(doorbells) {
+                    if doorbell_err.is_none() && !recovery_started {
+                        doorbell_err = Some(error);
+                    }
+                }
             }
         }
         drop(defer_lease);
