@@ -449,6 +449,8 @@ thread_local! {
     static LOCKED: Cell<bool> = Cell::new(false);
     static DETACH: Cell<bool> = Cell::new(false);
     static SENDS: Cell<usize> = Cell::new(0);
+    static QUEUED: Cell<usize> = Cell::new(0);
+    static BUSY: Cell<bool> = Cell::new(false);
 }
 
 mod shim {
@@ -463,6 +465,17 @@ mod shim {
             if DETACH.replace(false) { *ready = None; }
         });
         assert!(!LOCKED.replace(true));
+    }
+    unsafe fn sep_ta_bio_trylock() -> bool {
+        if BUSY.get() { return false; }
+        unsafe { sep_ta_bio_lock() };
+        true
+    }
+    unsafe fn sep_ta_bio_queue_locked(mode: u8) -> i32 {
+        assert!(LOCKED.get());
+        SEP.with(|d| assert!(d.stac_ready_uid.0.try_borrow_mut().is_err()));
+        QUEUED.set(QUEUED.get() + 1);
+        if mode == 1 { 0 } else { -1 }
     }
     unsafe fn sep_ta_bio_unlock() {
         SEP.with(|d| assert!(d.stac_ready_uid.0.try_borrow_mut().is_ok()));
@@ -483,24 +496,49 @@ mod shim {
 fn main() {
     SEP.with(|d| {
         let mut capture = KeyboardCapture::new(1);
-        assert!(!capture.try_arm(d));
+        assert!(!capture.try_arm(d, false));
         *d.stac_ready_uid.lock() = Some([1; 16]);
         DETACH.set(true);
-        assert!(!capture.try_arm(d));
+        assert!(!capture.try_arm(d, false));
         assert!(!LOCKED.get());
         assert_eq!(SENDS.get(), 0);
 
         *d.stac_ready_uid.lock() = Some([2; 16]);
-        assert!(capture.try_arm(d));
-        assert!(capture.try_arm(d));
+        assert!(capture.try_arm(d, false));
+        assert!(capture.try_arm(d, false));
         assert_eq!(capture.uid, Some([2; 16]));
         assert_eq!(SENDS.get(), 1);
         assert!(!LOCKED.get());
         drop(capture);
 
         let mut failed = KeyboardCapture::new(2);
-        assert!(!failed.try_arm(d));
-        assert!(!failed.try_arm(d));
+        assert!(!failed.try_arm(d, false));
+        assert!(!failed.try_arm(d, false));
+        assert_eq!(SENDS.get(), 2);
+        assert!(!LOCKED.get());
+        assert_eq!(QUEUED.get(), 0);
+
+        // A busy transport must leave an onboard prompt free to try again.
+        let mut dual = KeyboardCapture::new(1);
+        BUSY.set(true);
+        assert!(!dual.try_arm(d, true));
+        assert!(!LOCKED.get());
+        BUSY.set(false);
+        DETACH.set(true);
+        assert!(!dual.try_arm(d, true));
+        assert!(!LOCKED.get());
+        assert_eq!(QUEUED.get(), 0);
+        *d.stac_ready_uid.lock() = Some([3; 16]);
+        assert!(dual.try_arm(d, true));
+        assert!(dual.try_arm(d, true));
+        assert_eq!(dual.uid, Some([3; 16]));
+        assert_eq!(QUEUED.get(), 1);
+        drop(dual);
+
+        let mut rejected = KeyboardCapture::new(2);
+        assert!(!rejected.try_arm(d, true));
+        assert!(!rejected.try_arm(d, true));
+        assert_eq!(QUEUED.get(), 2);
         assert_eq!(SENDS.get(), 2);
         assert!(!LOCKED.get());
     });
