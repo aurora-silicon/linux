@@ -637,7 +637,9 @@ ASAHI_TESTS = {
                                    'stop-after-teardown'), out()),
     'brcmf-recovery-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('stall-limit', 'trap-flag', 'console', 'line-start', 'once',
-                                   'rate-limit', 'stall-reset', 'ring-full', 'trap-bound'), out()),
+                                   'rate-limit', 'reset-wanted', 'wanted-over-limit',
+                                   'wedge-marks-dead', 'wedge-shared-budget', 'wedge-died-log',
+                                   'stall-reset', 'ring-full', 'trap-bound'), out()),
     'brcmf-roam-tests.py': [(out(), PASS)],
     'brcmf-shared-tcm-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('shared', 'htod-mb', 'dtoh-mb', 'ring-info', 'ring-mem', 'ring-idx',
@@ -764,7 +766,7 @@ ASAHI_TESTS = {
     'dcp-s2r-primary-ext-tests.py': [([], PASS)]
         + mutations('--mutation', ('keep-internal', 'drop-ext-route', 'ignore-ext-output',
                                      'ignore-hdmia', 'ignore-secure-port',
-                                     'early-pm-register'), []),
+                                     'early-pm-register', 'drop-sleep-tested', 'skip-layout-gate'), []),
     # fw27 external idle-off waits for the DP audio ADMAC and DART to suspend.
     'dcp-ext-idle-audio-dma-tests.py': [([], PASS)] + mutations(
         '--mutation', ['skip-dart', 'skip-admac', 'skip-bound', 'leak-ep'], []),
@@ -967,7 +969,12 @@ ASAHI_TESTS = {
     'g17-compute-growth-deadline-tests.py': [([], PASS)],
     'g17-render-template-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip_ta_vdm_patch',
-                                   'skip_frag_eot_patch', 'skip_key_width_check'), []),
+                                   'skip_frag_eot_patch', 'skip_key_width_check',
+                                   'unmask-gtp4-7', 'skip-gtp4-patch',
+                                   'skip-gtp6-mask127', 'single-slot-cache'), []),
+    'g17-target-gtp6-size-tests.py': [([], PASS)]
+        + mutations('--mutation', ('divisor-24', 'below-macos-floor',
+                                   'under-clear-used', 'page-round-used'), []),
     'g17-m5-render-template-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip_ta_vdm_patch',
                                    'skip_frag_eot_patch', 'skip_common26_shift',
@@ -985,6 +992,11 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('no-executed-route', 'no-executed-input', 'kill-twice', 'executed-on-m5',
                                    'unsafe-wait', 'guilty-waits-delay', 'no-guilty-input', 'owed-blocks-kill', 'quarantined-idle',
                                    'open-owed-skipped', 'post-latch-swallowed', 'close-pairs-only', 'reserve-fails-pass'), []),
+    'g17-compute-inplace-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-scs-tail-clear', 'skip-mcache-tail-clear',
+                                   'skip-unk-f9c-clear', 'skip-g17p-tail-zero',
+                                   'revert-to-initialize', 'skip-mcache-slot-reset',
+                                   'skip-mcache-slot-update', 'zero-unk-fd4'), []),
     'g17-mcache-table-tests.py': [([], PASS)]
         + mutations('--mutation', ('render-table', 'fragment-writer', 'compute-dropped', 'compute-on-m5',
                                    'class', 'line-end', 'inline-bound', 'kick-bit'), []),
@@ -1162,6 +1174,16 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('evict-warm-on-occupancy-wait', 'skip-forced-on-occupancy-wait',
                                    'rebind-wait-reclaims-backing', 'skip-undersized-same-vm-released',
                                    'strand-stolen-undersized-same-vm', 'undersized-before-foreign'), []),
+    'g17-failed-workstate-release-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-release-owner', 'release-before-remaining-zero',
+                                   'skip-error-zero-owner-check', 'skip-fail-unpublished-release'), []),
+    'g17-idle-open-compute-vacate-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-claimed-guard', 'skip-kill-guard',
+                                   'skip-channel-error-guard', 'skip-config-guard',
+                                   'ignore-vacancy-pending', 'ignore-idle-timeout',
+                                   'skip-pressure-vacate', 'skip-idle-open-vacate',
+                                   'propagate-ebusy-pressure', 'propagate-ebusy-idle',
+                                   'skip-recheck-pressure', 'skip-recheck-idle'), []),
     'g17-compute-multi-channel-feature-tests.py': [([], PASS)]
         + mutations('--mutation', ('always-multi', 'never-multi', 'not-reported', 'per-board-gate',
                                    'colliding-bit', 'unsynced-binding', 'forms-gate',
@@ -1190,6 +1212,23 @@ ASAHI_TESTS = {
                                    'ring-new-before-flush-mismatch',
                                    'drop-lease-before-matching-ring',
                                    'defer-first-command'), []),
+    'g17-bounded-early-render-tests.py': [([], PASS)]
+        + mutations('--mutation', ('drop-rt-gate', 'drop-budget-cap', 'drop-fallback-stop',
+                                   'cap-compute', 'defer-last-inline-head'), []),
+    'g17-rt-drain-batch-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-flush-before-arm-cb',
+                                   'skip-flush-before-slow-path',
+                                   'skip-flush-on-error',
+                                   'ring-every-queued',
+                                   'defer-first-queued',
+                                   'skip-backlog-before-unlock',
+                                   'skip-reap-at-credits',
+                                   'skip-try-render-queued-doorbell',
+                                   'skip-try-compute-queued-doorbell',
+                                   'skip-submit-batch-flush',
+                                   'skip-render-direct-nondefer-flush',
+                                   'skip-host-only-doorbell-flush',
+                                   'ignore-batch-flush-error'), []),
     'g17-m5-rt-scheduler-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-wdog-slot-guard', 'drop-deadline-check', 'drop-in-task-guard'), []),
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]

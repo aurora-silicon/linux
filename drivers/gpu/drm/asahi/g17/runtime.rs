@@ -340,6 +340,10 @@ pub(super) struct Registry {
     /// Vacated compute descriptor rings the firmware may still store through
     /// (`compute::ParkedRing`), at most `compute::MAX_PARKED`.
     parked: KVec<compute::ParkedRing>,
+    /// Per compute slot: since when an open owner's populated compute queue has
+    /// been idle (0: not idle), and its `last_published` ordinal then
+    /// ([`Registry::vacate_idle_open_compute_pools`]).
+    compute_pool_idle: [(u64, u64); QIDS],
 }
 
 impl Registry {
@@ -405,6 +409,7 @@ impl Registry {
             },
             teardown: super::teardown::Pending::new()?,
             parked: KVec::with_capacity(compute::MAX_PARKED, GFP_KERNEL)?,
+            compute_pool_idle: [(0, 0); QIDS],
         })
     }
 
@@ -1385,6 +1390,142 @@ impl Registry {
             next = Some(next.map_or(Self::POOL_RETRY_NS, |next| next.min(Self::POOL_RETRY_NS)));
         }
         Ok((published, next))
+    }
+
+    /// Under shared lower-VA pressure, if no compute pool release is already
+    /// in flight, detach the oldest idle open (`shareable`) compute queue whose
+    /// owner has no compute command queued and publish its `FreeListRelease` so
+    /// its USC backing (161 MiB on a 40-core T6041) returns to the lower window.
+    pub(super) fn vacate_shareable_compute_pool(
+        &mut self,
+        init: &super::initdata::InitData,
+        exclude_owner: Option<u64>,
+    ) -> Result<usize> {
+        if self
+            .compute
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.queue.as_deref())
+            .any(|queue| queue.vacancy_pending())
+        {
+            return Ok(0);
+        }
+        let mut best: Option<(u64, u8)> = None;
+        for entry in self.compute.iter().flatten() {
+            let (is_primary, owner, last_pub, qid) = {
+                let Some(queue) = entry.queue.as_deref() else {
+                    continue;
+                };
+                if !queue.shareable_vacate_candidate()
+                    || queue.owner() == exclude_owner
+                    || queue
+                        .context()
+                        .is_some_and(|bound| self.teardown.releasing(bound))
+                {
+                    continue;
+                }
+                (queue.is_primary(), queue.owner(), queue.last_published(), queue.qid())
+            };
+            if is_primary && owner.is_some_and(|bound| self.owner_has_sibling(bound)) {
+                continue;
+            }
+            let item = (last_pub, qid);
+            if best.is_none_or(|current| item.0 < current.0) {
+                best = Some(item);
+            }
+        }
+        let Some((_, qid)) = best else {
+            return Ok(0);
+        };
+        let mut queue = self.compute_queue_mut(qid).ok_or(EIO)?;
+        if !queue.shareable_vacate_candidate() || queue.owner() == exclude_owner {
+            return Ok(0);
+        }
+        if !queue.share_idle()? {
+            return Ok(0);
+        }
+        match queue.vacate(init) {
+            Ok(()) => Ok(1),
+            Err(error) if error == EAGAIN || error == EBUSY => Ok(0),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Gives back the USC backing of open clients' compute queues that have
+    /// published nothing for [`COMPUTE_OPEN_IDLE_NS`], mirroring
+    /// [`Self::vacate_idle_render_pools`]. Runs only on housekeeping passes and
+    /// asks for no wake of its own.
+    pub(super) fn vacate_idle_open_compute_pools(
+        &mut self,
+        init: &super::initdata::InitData,
+        now: u64,
+        budget: usize,
+    ) -> Result<usize> {
+        let mut published = 0usize;
+        for slot in 0..self.compute.len() {
+            let candidate = {
+                match self.compute[slot]
+                    .as_ref()
+                    .and_then(|entry| entry.queue.as_deref())
+                {
+                    Some(queue)
+                        if queue.shareable_vacate_candidate()
+                            && !queue
+                                .context()
+                                .is_some_and(|bound| self.teardown.releasing(bound)) =>
+                    {
+                        Some((queue.is_primary(), queue.owner(), queue.last_published()))
+                    }
+                    _ => None,
+                }
+            };
+            let eligible = candidate.and_then(|(is_primary, owner, last_pub)| {
+                if is_primary && owner.is_some_and(|bound| self.owner_has_sibling(bound)) {
+                    None
+                } else {
+                    Some(last_pub)
+                }
+            });
+            let Some(last_pub) = eligible else {
+                self.compute_pool_idle[slot] = (0, 0);
+                continue;
+            };
+            let (since, seen) = self.compute_pool_idle[slot];
+            if since == 0 || seen != last_pub {
+                self.compute_pool_idle[slot] = (now.max(1), last_pub);
+                continue;
+            }
+            if published >= budget || now.saturating_sub(since) < COMPUTE_OPEN_IDLE_NS {
+                continue;
+            }
+            let Some(mut queue) = self.compute[slot]
+                .as_mut()
+                .and_then(|entry| entry.queue.as_deref_mut())
+            else {
+                self.compute_pool_idle[slot] = (0, 0);
+                continue;
+            };
+            if !queue.shareable_vacate_candidate() || !queue.share_idle()? {
+                self.compute_pool_idle[slot] = (0, 0);
+                continue;
+            }
+            match queue.vacate(init) {
+                Ok(()) => {
+                    self.compute_pool_idle[slot] = (0, 0);
+                    published += 1;
+                }
+                Err(error) if error == EAGAIN => {
+                    self.compute_pool_idle[slot] = (0, 0);
+                    break;
+                }
+                Err(error) if error == EBUSY => {
+                    self.compute_pool_idle[slot] = (0, 0);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(published)
     }
 
     /// Frees the backing of every pool whose release the firmware consumed.
@@ -4493,14 +4634,14 @@ impl Backend {
         Some((frontier, native, holds, cross_qid_mask))
     }
 
-    /// Resolves same-VM, same-execution single-member firmware sources lock-free for an M5 render
-    /// consumer's tiling kick. Multi-member, unpublished, cross-epoch, non-M5, or cross-execution
+    /// Resolves same-VM, same-execution firmware sources lock-free for an M5 or T6041 render
+    /// consumer's tiling kick. Unpublished, cross-epoch, disallowed, or cross-execution
     /// sources return `None` so the device-mutex path (`publish_render`) handles them.
     pub(super) fn resolve_direct_render_sources(
         &self,
         port: &super::port::Port,
         generation: u64,
-        m5: bool,
+        allow_render_inputs: bool,
         sources: &super::sync_input::Sources,
     ) -> Option<(
         [super::fw::kick::KickDependency; super::queue::render::RENDER_INPUT_SOURCES_MAX],
@@ -4510,7 +4651,7 @@ impl Backend {
         u64,
         u64,
     )> {
-        if !m5 {
+        if !allow_render_inputs {
             return None;
         }
         let consumer_share = self.context.execution_share_id();
@@ -5446,7 +5587,12 @@ impl Backend {
         true
     }
 
-    pub(super) fn try_compute_queued(&self, packet: &Arc<super::job::Packet>) -> Option<Result> {
+    pub(super) fn try_compute_queued(
+        &self,
+        packet: &Arc<super::job::Packet>,
+        doorbells: &mut InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> Option<Result> {
         if !self.traversal_inline(packet)
             || packet.has_failed_input()
             || packet.completion.check_source_inputs().is_err()
@@ -5469,17 +5615,34 @@ impl Backend {
             return Some(Err(ECANCELED));
         }
         let mut deferred = self.publication_batch();
+        deferred.set_doorbell(doorbells, defer_doorbell);
         let result = match self.compute_direct_packet(packet, &mut deferred) {
             Some(result) => result,
-            None => match deferred.ensure() {
-                Ok(batch) => self.compute_inline(packet, batch),
-                Err(error) => Err(error),
-            },
+            None => {
+                let flush = deferred
+                    .doorbells_mut()
+                    .map_or(Ok(()), |d| self.flush_inline_doorbell_inner(d));
+                if let Err(error) = flush {
+                    Err(error)
+                } else {
+                    match deferred.ensure() {
+                        Ok(batch) => self.compute_inline(packet, batch),
+                        Err(error) => Err(error),
+                    }
+                }
+            }
         };
         if matches!(result, Err(error) if error == render::FALLBACK) && !packet.is_published() {
             deferred.finish_batch();
+            drop(deferred);
+            self.flush_inline_doorbell_now(doorbells);
             packet.abandon_publication();
             return None;
+        }
+        if result.is_err() {
+            if let Some(doorbells) = deferred.doorbells_mut() {
+                self.flush_inline_doorbell_now(doorbells);
+            }
         }
         self.hold_claim(None);
         self.release_outer(crate::g17::job::Engine::Compute);
@@ -6058,6 +6221,10 @@ const COMPUTE_WARM_CAP: usize = 4;
 /// client's USC pools with the client and has an idle shrink; ten seconds
 /// matches its idle parameter-buffer shrink.
 const COMPUTE_WARM_EXPIRY_NS: u64 = 10_000_000_000;
+/// An open client's compute queue that published nothing for this long gives
+/// its USC backing back (161 MiB on a 40-core T6041) until its next compute
+/// SUBMIT provisions again. Matches `RENDER_POOL_IDLE_NS`.
+const COMPUTE_OPEN_IDLE_NS: u64 = 30_000_000_000;
 
 impl super::Firmware {
     /// Event-worker service step: witness consumed pool releases, then release the
@@ -6142,12 +6309,17 @@ impl super::Firmware {
         } else {
             COMPUTE_WARM_CAP
         };
-        let (published, next) = self.queues.vacate_idle_pools(
+        let (mut published, next) = self.queues.vacate_idle_pools(
             &self.init,
             cap,
             now,
             COMPUTE_WARM_EXPIRY_NS,
         )?;
+        if recovery_closed && published < 4 {
+            published += self
+                .queues
+                .vacate_idle_open_compute_pools(&self.init, now, 4 - published)?;
+        }
         if published != 0 {
             fence(Ordering::SeqCst);
             self.primary.notify(crate::g17::MSG_CONTROL_NOTIFY)?;
@@ -6325,7 +6497,7 @@ impl Backend {
                 firmware.queues.reclaim_idle_render_pools(&firmware.init, &mut deferred)?;
             }
             if !firmware.render_control_backpressured() {
-                let (published, _) = if reclaim_backing {
+                let (mut published, _) = if reclaim_backing {
                     firmware.queues.vacate_idle_pools(&firmware.init, 0, now_ns(), 0)?
                 } else {
                     firmware.queues.vacate_idle_pools(
@@ -6335,6 +6507,11 @@ impl Backend {
                         u64::MAX,
                     )?
                 };
+                if pools && published == 0 {
+                    published += firmware
+                        .queues
+                        .vacate_shareable_compute_pool(&firmware.init, Some(self.owner))?;
+                }
                 if published != 0 {
                     fence(Ordering::SeqCst);
                     firmware.primary.notify(super::MSG_CONTROL_NOTIFY)?;

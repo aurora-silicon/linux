@@ -410,8 +410,9 @@ fn sleep_pd_init(dev: &kernel::device::Device<Core<'_>>) -> Result {
 }
 
 /// Holds the GPU's attached power domain across `suspend_noirq` when the active backend keeps
-/// its firmware alive past `suspend_noirq` (all backends in s2idle, and backends that defer
-/// stopping firmware until commit in firmware-driven sleep).
+/// its firmware alive past `suspend_noirq` (all backends in s2idle, backends that defer
+/// stopping firmware until commit in firmware-driven sleep, and a dry run of a backend that
+/// parks its firmware, where `sleep_suspend()` leaves the firmware running).
 unsafe extern "C" fn sleep_suspend_noirq_driver(
     dev: *mut bindings::device,
 ) -> core::ffi::c_int {
@@ -424,8 +425,9 @@ unsafe extern "C" fn sleep_suspend_noirq_driver(
             }
         }
     }
-    let hold_firmware = legacy_sleep(data).is_none()
-        && data.legacy.as_ref().is_some_and(|gpu| gpu.sleep_holds_pd());
+    let hold_firmware = (legacy_sleep(data).is_some() && sleep_dry_run())
+        || (legacy_sleep(data).is_none()
+            && data.legacy.as_ref().is_some_and(|gpu| gpu.sleep_holds_pd()));
     #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
     let hold_firmware = hold_firmware
         || data.g14_v27_2

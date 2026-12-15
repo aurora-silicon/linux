@@ -656,6 +656,66 @@ static void bcm4377_hci_open_rings_d2h_fail_unwind_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, bcm4377->hci_acl_ack_ring.enabled);
 }
 
+/*
+ * Hibernation restore must block the MSI handler before resume_device_irqs()
+ * unmasks interrupts, because the frozen image's rings do not match the
+ * controller and private BAR windows may be unprogrammed until rebind.
+ */
+static void bcm4377_restore_noirq_blocks_irq_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+
+	if (!IS_ENABLED(CONFIG_PM_SLEEP))
+		kunit_skip(test, "CONFIG_PM_SLEEP is disabled");
+
+	bcm4377_test_attach_pci(test, bcm4377);
+	/* NULL BAR2 ensures any unblocked bcm4377_irq() MMIO read faults. */
+	bcm4377->bar2 = NULL;
+
+	KUNIT_ASSERT_NOT_NULL(test, bcm4377_ops.restore_noirq);
+	KUNIT_EXPECT_EQ(test, bcm4377_ops.restore_noirq(&ctx->pdev->dev), 0);
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_EQ(test, bcm4377_irq(0, bcm4377), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, atomic_read(&bcm4377->irq_count), 0);
+}
+
+/*
+ * bcm4377_restore() must keep IRQs blocked and clear stale sleep-tracking
+ * state so neither a pending MSI nor a high-window radio (where rebind is
+ * skipped) touches stale rings or BAR2.
+ */
+static void bcm4377_restore_blocks_irq_and_clears_state_test(struct kunit *test)
+{
+	struct bcm4377_test_ctx *ctx = test->priv;
+	struct bcm4377_data *bcm4377 = ctx->bcm4377;
+
+	bcm4377_test_attach_pci(test, bcm4377);
+	bcm4377->bar2 = NULL;
+	bcm4377->quiesced = true;
+	bcm4377->hci_quiesced = true;
+	WRITE_ONCE(bcm4377->unquiesce_pending, true);
+	bcm4377->windows_reset = true;
+	bcm4377->rom_ready = true;
+	bcm4377->dark_held = true;
+	bcm4377->resume_powered = true;
+	WRITE_ONCE(bcm4377->setup_retry_blocked, true);
+
+	KUNIT_EXPECT_EQ(test, bcm4377_restore(&ctx->pdev->dev), 0);
+	KUNIT_EXPECT_TRUE(test, bcm4377->needs_reset);
+	KUNIT_EXPECT_FALSE(test, bcm4377->dark_held);
+	KUNIT_EXPECT_FALSE(test, bcm4377->quiesced);
+	KUNIT_EXPECT_FALSE(test, bcm4377->hci_quiesced);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->unquiesce_pending));
+	KUNIT_EXPECT_FALSE(test, bcm4377->resume_powered);
+	KUNIT_EXPECT_FALSE(test, bcm4377->windows_reset);
+	KUNIT_EXPECT_FALSE(test, bcm4377->rom_ready);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(bcm4377->setup_retry_blocked));
+	KUNIT_ASSERT_TRUE(test, READ_ONCE(bcm4377->irq_blocked));
+	KUNIT_EXPECT_EQ(test, bcm4377_irq(0, bcm4377), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, atomic_read(&bcm4377->irq_count), 0);
+}
+
 static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_enqueue_uses_host_head_test),
 	KUNIT_CASE(bcm4377_footer_event_len_test),
@@ -671,6 +731,8 @@ static struct kunit_case bcm4377_test_cases[] = {
 	KUNIT_CASE(bcm4377_handle_event_disabled_ring_test),
 	KUNIT_CASE(bcm4377_create_transfer_ring_enqueue_error_test),
 	KUNIT_CASE(bcm4377_hci_open_rings_d2h_fail_unwind_test),
+	KUNIT_CASE(bcm4377_restore_noirq_blocks_irq_test),
+	KUNIT_CASE(bcm4377_restore_blocks_irq_and_clears_state_test),
 	{}
 };
 
