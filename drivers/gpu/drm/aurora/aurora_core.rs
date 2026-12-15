@@ -16904,14 +16904,6 @@ mod tests {
     }
 
     #[test]
-    fn test_m5_wait_util_min_exceeds_m_core_capacity() {
-        assert_eq!(fw::syncobj_wait_util_min(true), 896);
-        assert!(fw::syncobj_wait_util_min(true) > 794);
-        assert!(fw::syncobj_wait_util_min(true) < 1024);
-        assert_eq!(fw::syncobj_wait_util_min(false), 512);
-    }
-
-    #[test]
     fn test_feed_detector_sustained_per_context_and_split_linger() {
         const HZ: u64 = 24_000_000;
         const US: u64 = HZ / 1_000_000;

@@ -4245,17 +4245,6 @@ impl Drop for RtkGuard<'_> {
     }
 }
 
-/// Temporary uclamp minimum capacity for blocking syncobj waits (`drm/asahi` `a8614abecefd`):
-/// M5 uses 896 (above M-core capacity 794 and below P-core capacity 1024) so EAS wakes unpinned
-/// GPU fence waiters on P-cores rather than M-cores; G17P and Classic use 512.
-pub(crate) const fn syncobj_wait_util_min(is_m5: bool) -> u32 {
-    if is_m5 {
-        896
-    } else {
-        512
-    }
-}
-
 impl Firmware {
     /// Borrow `rtk_pri` safely against concurrent `Firmware::shutdown()`.
     fn acquire_rtk_pri(&self) -> Option<RtkGuard<'_>> {
