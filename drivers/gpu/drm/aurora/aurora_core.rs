@@ -9293,15 +9293,17 @@ mod tests {
         /* Compute preempt and all pipelined render slot client buffers must sit in lower
          * 39-bit TTB0 L1[7] above VM_END_39BIT, non-overlapping, and with hardware flag
          * bits 50 & 63 clear. */
-        let mut ranges: [(u64, u64); 1 + 4 * v27_2_rt::RENDER_PASS_SLOTS] =
-            [(0, 0); 1 + 4 * v27_2_rt::RENDER_PASS_SLOTS];
+        let mut ranges: [(u64, u64); 1 + 6 * v27_2_rt::RENDER_PASS_SLOTS] =
+            [(0, 0); 1 + 6 * v27_2_rt::RENDER_PASS_SLOTS];
         ranges[0] = (v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE, 0x10_0000);
         for s in 0..v27_2_rt::RENDER_PASS_SLOTS {
             let off = (s as u64) * v27_2_rt::TIER3_RENDER_SLOT_STRIDE;
-            ranges[1 + 4 * s] = (v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA + off, 0x20_0000);
-            ranges[1 + 4 * s + 1] = (v27_2_rt::TIER3_RENDER_TPC_VA + off, 0x10_0000);
-            ranges[1 + 4 * s + 2] = (v27_2_rt::TIER3_RENDER_TILEMAP_VA + off, 0x40_0000);
-            ranges[1 + 4 * s + 3] = (v27_2_rt::TIER3_RENDER_AUX_FB_VA + off, 0x8000);
+            ranges[1 + 6 * s] = (v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA + off, 0x20_0000);
+            ranges[1 + 6 * s + 1] = (v27_2_rt::TIER3_RENDER_TPC_VA + off, 0x10_0000);
+            ranges[1 + 6 * s + 2] = (v27_2_rt::TIER3_RENDER_TILEMAP_VA + off, 0x40_0000);
+            ranges[1 + 6 * s + 3] = (v27_2_rt::TIER3_RENDER_AUX_FB_VA + off, 0x8000);
+            ranges[1 + 6 * s + 4] = (v27_2_rt::TIER3_RENDER_CLUSTER_TILEMAPS_VA + off, 0x40_0000);
+            ranges[1 + 6 * s + 5] = (v27_2_rt::TIER3_RENDER_CLUSTER_META_VA + off, 0x4_0000);
         }
         for &(base, size) in &ranges {
             assert!(base >= v27_2_rt::TIER3_TVB_LOWER_BASE + 0x400_0000);
@@ -9435,6 +9437,21 @@ mod tests {
         let ns_done = fw::next_stamp_rescan_ns(&step, fw::tier3_needs_stamp_rescan(0), true);
         checks!(ns1 > 0, ns2 >= ns1, ns_ret > 0, ns_ret <= ns1);
         eqs!(ns_done => 0);
+    }
+
+    #[test]
+    fn test_tier3_render_double_buffer_spare_side() {
+        let mut pub_side = [0usize; v27_2_rt::RENDER_PASS_SLOTS];
+        for s in 0..v27_2_rt::RENDER_PASS_SLOTS {
+            let spare0 = v27_2_rt::render_spare_side(pub_side[s]);
+            eqs!(spare0 => 1);
+            assert_ne!(spare0, pub_side[s]);
+            /* Simulated publish flips pub_side; next encode targets side 0. */
+            pub_side[s] = spare0;
+            let spare1 = v27_2_rt::render_spare_side(pub_side[s]);
+            eqs!(spare1 => 0);
+            assert_ne!(spare1, pub_side[s]);
+        }
     }
 
     #[test]

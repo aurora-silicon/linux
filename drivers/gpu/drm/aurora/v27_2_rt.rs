@@ -353,9 +353,11 @@ impl Tier3PassBufs {
 
 /// Per-buffer render metadata & client scratch (`scene`, `control_word`, `aux_fb`,
 /// `scene_scratch`, `tpc_buf`, `tilemap_buf`), one set per pipelined pass slot.
+/// `scene` and `control_word` are double-buffered alongside `ta`/`fs` so reusing a slot
+/// never overwrites firmware-readable retired metadata before the next pass unlinks it.
 struct Tier3MetaBufs {
-    scene: FwObj,
-    control_word: FwObj,
+    scene: [FwObj; 2],
+    control_word: [FwObj; 2],
     aux_fb: FwObj,
     scene_scratch: FwObj,
     tpc_buf: FwObj,
@@ -381,8 +383,14 @@ impl Tier3MetaBufs {
         };
         Ok(KBox::new(
             Self {
-                scene: pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
-                control_word: pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
+                scene: [
+                    pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
+                    pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
+                ],
+                control_word: [
+                    pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
+                    pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
+                ],
                 aux_fb: pool.alloc_raw_wc(PB_AUX_FB_BYTES, PTE_GPU_FW_SHARED_RW, true)?,
                 scene_scratch: pool.alloc_raw_wc(0x20_0000, PTE_GPU_FW_SHARED_RW, true)?,
                 tpc_buf: pool.alloc_raw_wc(0x10_0000, PTE_GPU_FW_SHARED_RW, true)?,
@@ -449,14 +457,20 @@ enum RenderSlotState {
     Unacked,
 }
 
+/// Returns the spare double-buffer index (`0` or `1`) opposite the currently published side.
+pub(crate) const fn render_spare_side(pub_side: usize) -> usize {
+    1 - (pub_side & 1)
+}
+
 /// Device-scoped Tier 3 parameter buffer & 4-slot rotating render scratch.
 struct Tier3RenderState {
     pb_slots: KBox<PbSlotAllocator>,
     pb_token: Option<SlotToken>,
     pb: KBox<Tier3PbBufs>,
     tvb_blocks: KVec<FwObj>,
-    ta: [KBox<Tier3PassBufs>; RENDER_PASS_SLOTS],
-    fs: [KBox<Tier3PassBufs>; RENDER_PASS_SLOTS],
+    ta: [[KBox<Tier3PassBufs>; 2]; RENDER_PASS_SLOTS],
+    fs: [[KBox<Tier3PassBufs>; 2]; RENDER_PASS_SLOTS],
+    pub_side: [usize; RENDER_PASS_SLOTS],
     meta: [KBox<Tier3MetaBufs>; RENDER_PASS_SLOTS],
     slot_state: [RenderSlotState; RENDER_PASS_SLOTS],
     active_scenes: usize,
@@ -489,16 +503,16 @@ impl Tier3RenderState {
         };
         let pb = Tier3PbBufs::new(pool)?;
         let ta = [
-            Tier3PassBufs::new(pool, cmd_pte)?,
-            Tier3PassBufs::new(pool, cmd_pte)?,
-            Tier3PassBufs::new(pool, cmd_pte)?,
-            Tier3PassBufs::new(pool, cmd_pte)?,
+            [Tier3PassBufs::new(pool, cmd_pte)?, Tier3PassBufs::new(pool, cmd_pte)?],
+            [Tier3PassBufs::new(pool, cmd_pte)?, Tier3PassBufs::new(pool, cmd_pte)?],
+            [Tier3PassBufs::new(pool, cmd_pte)?, Tier3PassBufs::new(pool, cmd_pte)?],
+            [Tier3PassBufs::new(pool, cmd_pte)?, Tier3PassBufs::new(pool, cmd_pte)?],
         ];
         let fs = [
-            Tier3PassBufs::new(pool, cmd_pte)?,
-            Tier3PassBufs::new(pool, cmd_pte)?,
-            Tier3PassBufs::new(pool, cmd_pte)?,
-            Tier3PassBufs::new(pool, cmd_pte)?,
+            [Tier3PassBufs::new(pool, cmd_pte)?, Tier3PassBufs::new(pool, cmd_pte)?],
+            [Tier3PassBufs::new(pool, cmd_pte)?, Tier3PassBufs::new(pool, cmd_pte)?],
+            [Tier3PassBufs::new(pool, cmd_pte)?, Tier3PassBufs::new(pool, cmd_pte)?],
+            [Tier3PassBufs::new(pool, cmd_pte)?, Tier3PassBufs::new(pool, cmd_pte)?],
         ];
         let meta = [
             Tier3MetaBufs::new(pool, multi_cluster)?,
@@ -541,6 +555,7 @@ impl Tier3RenderState {
                 tvb_blocks,
                 ta,
                 fs,
+                pub_side: [0; RENDER_PASS_SLOTS],
                 meta,
                 slot_state: [const { RenderSlotState::Free }; RENDER_PASS_SLOTS],
                 active_scenes: 0,
@@ -974,13 +989,14 @@ impl Tier3Runtime {
                     }
                 }
             }
+            let side = s.render.pub_side[bidx];
             let ta_acked = Self::try_reap_tracking_pair(
-                s.render.ta[bidx].tracking.cpu,
-                s.render.ta[bidx].cursor.cpu,
+                s.render.ta[bidx][side].tracking.cpu,
+                s.render.ta[bidx][side].cursor.cpu,
             );
             let fs_acked = Self::try_reap_tracking_pair(
-                s.render.fs[bidx].tracking.cpu,
-                s.render.fs[bidx].cursor.cpu,
+                s.render.fs[bidx][side].tracking.cpu,
+                s.render.fs[bidx][side].cursor.cpu,
             );
             let acked = ta_acked && fs_acked;
             s.render.slot_state[bidx] = if acked {
@@ -1943,9 +1959,30 @@ impl Tier3Runtime {
         }
 
         let start = s.render.next_buf;
-        let bidx = (0..RENDER_PASS_SLOTS)
-            .map(|i| (start + i) % RENDER_PASS_SLOTS)
-            .find(|&idx| matches!(s.render.slot_state[idx], RenderSlotState::Free));
+        let mut bidx = None;
+        for i in 0..RENDER_PASS_SLOTS {
+            let idx = (start + i) % RENDER_PASS_SLOTS;
+            if !matches!(s.render.slot_state[idx], RenderSlotState::Free) {
+                continue;
+            }
+            let spare = render_spare_side(s.render.pub_side[idx]);
+            shim::dsb_ld();
+            let ta_reg = rd32_vol(s.render.ta[idx][spare].tracking.cpu, 0x94);
+            let fs_reg = rd32_vol(s.render.fs[idx][spare].tracking.cpu, 0x94);
+            if ta_reg != 0 || fs_reg != 0 {
+                let _ = Self::try_reap_tracking_pair(
+                    s.render.ta[idx][spare].tracking.cpu,
+                    s.render.ta[idx][spare].cursor.cpu,
+                );
+                let _ = Self::try_reap_tracking_pair(
+                    s.render.fs[idx][spare].tracking.cpu,
+                    s.render.fs[idx][spare].cursor.cpu,
+                );
+                continue;
+            }
+            bidx = Some(idx);
+            break;
+        }
         let Some(bidx) = bidx else {
             if let Some(f) = self.render_slot.oldest_pending() {
                 return Ok(Tier3Submit::Wait(f));
@@ -2002,10 +2039,11 @@ impl Tier3Runtime {
             (tok, false, false)
         };
 
-        slice_mut(&s.render.ta[bidx].timestamps)[..16].fill(0);
-        slice_mut(&s.render.fs[bidx].timestamps)[..16].fill(0);
-        let ta_ts_cpu = s.render.ta[bidx].timestamps.cpu;
-        let fs_ts_cpu = s.render.fs[bidx].timestamps.cpu;
+        let spare = render_spare_side(s.render.pub_side[bidx]);
+        slice_mut(&s.render.ta[bidx][spare].timestamps)[..16].fill(0);
+        slice_mut(&s.render.fs[bidx][spare].timestamps)[..16].fill(0);
+        let ta_ts_cpu = s.render.ta[bidx][spare].timestamps.cpu;
+        let fs_ts_cpu = s.render.fs[bidx][spare].timestamps.cpu;
         let (fence, fs_stamp_val) = match self.render_slot.push_full(
             &mut prep,
             ts_node.take(),
@@ -2058,32 +2096,32 @@ impl Tier3Runtime {
 
             let ta_stamp = s.ta_queue.next_stamp();
             let fs_stamp = (fs_stamp_val as u32) << 8;
-            let ta_cmd_va = s.render.ta[bidx].cmd.gpu_va;
-            let ta_stream_va = s.render.ta[bidx].stream.gpu_va;
-            let ta_trk_va = s.render.ta[bidx].tracking.gpu_va;
-            let ta_ts_va = s.render.ta[bidx].timestamps.gpu_va;
-            let fs_cmd_va = s.render.fs[bidx].cmd.gpu_va;
-            let fs_stream_va = s.render.fs[bidx].stream.gpu_va;
-            let fs_trk_va = s.render.fs[bidx].tracking.gpu_va;
-            let fs_ts_va = s.render.fs[bidx].timestamps.gpu_va;
-            let scene27_va = s.render.meta[bidx].scene.gpu_va;
+            let ta_cmd_va = s.render.ta[bidx][spare].cmd.gpu_va;
+            let ta_stream_va = s.render.ta[bidx][spare].stream.gpu_va;
+            let ta_trk_va = s.render.ta[bidx][spare].tracking.gpu_va;
+            let ta_ts_va = s.render.ta[bidx][spare].timestamps.gpu_va;
+            let fs_cmd_va = s.render.fs[bidx][spare].cmd.gpu_va;
+            let fs_stream_va = s.render.fs[bidx][spare].stream.gpu_va;
+            let fs_trk_va = s.render.fs[bidx][spare].tracking.gpu_va;
+            let fs_ts_va = s.render.fs[bidx][spare].timestamps.gpu_va;
+            let scene27_va = s.render.meta[bidx].scene[spare].gpu_va;
             let info_va = s.render.pb.pb_info.gpu_va;
             let control_word_va = if !self.layout.render.scene_control_words.is_empty() {
-                Some(s.render.meta[bidx].control_word.gpu_va)
+                Some(s.render.meta[bidx].control_word[spare].gpu_va)
             } else {
                 None
             };
 
-            slice_mut(&s.render.ta[bidx].cmd).fill(0);
-            slice_mut(&s.render.ta[bidx].stream).fill(0);
-            slice_mut(&s.render.ta[bidx].cursor).fill(0);
-            slice_mut(&s.render.ta[bidx].tracking)[8..0x100].fill(0);
-            slice_mut(&s.render.fs[bidx].cmd).fill(0);
-            slice_mut(&s.render.fs[bidx].stream).fill(0);
-            slice_mut(&s.render.fs[bidx].cursor).fill(0);
-            slice_mut(&s.render.fs[bidx].tracking)[8..0x100].fill(0);
-            slice_mut(&s.render.meta[bidx].scene).fill(0);
-            slice_mut(&s.render.meta[bidx].control_word).fill(0);
+            slice_mut(&s.render.ta[bidx][spare].cmd).fill(0);
+            slice_mut(&s.render.ta[bidx][spare].stream).fill(0);
+            slice_mut(&s.render.ta[bidx][spare].cursor).fill(0);
+            slice_mut(&s.render.ta[bidx][spare].tracking)[8..0x100].fill(0);
+            slice_mut(&s.render.fs[bidx][spare].cmd).fill(0);
+            slice_mut(&s.render.fs[bidx][spare].stream).fill(0);
+            slice_mut(&s.render.fs[bidx][spare].cursor).fill(0);
+            slice_mut(&s.render.fs[bidx][spare].tracking)[8..0x100].fill(0);
+            slice_mut(&s.render.meta[bidx].scene[spare]).fill(0);
+            slice_mut(&s.render.meta[bidx].control_word[spare]).fill(0);
 
             let scratch_base = Tier3RenderState::slot_va(TIER3_RENDER_SCENE_SCRATCH_VA, bidx);
             let heapmeta_va = scratch_base + RENDER_SCENE_HEAPMETA_OFF as u64;
@@ -2109,7 +2147,7 @@ impl Tier3Runtime {
                 cluster_meta_va,
             );
             v27_2_render::encode_scene27(
-                slice_mut(&s.render.meta[bidx].scene),
+                slice_mut(&s.render.meta[bidx].scene[spare]),
                 &self.layout.render,
                 scene_refs.user_buffer,
                 scene_refs.statistics,
@@ -2252,7 +2290,7 @@ impl Tier3Runtime {
 
             if let Some(op) = pb_op {
                 v27_2_render::encode_buffer_op(
-                    &mut slice_mut(&s.render.ta[bidx].cmd)[v27_2_render::INITBUF_AT..],
+                    &mut slice_mut(&s.render.ta[bidx][spare].cmd)[v27_2_render::INITBUF_AT..],
                     &ta_common,
                     tok.slot,
                     info_va,
@@ -2263,8 +2301,8 @@ impl Tier3Runtime {
 
             let empty_att = Attachments::default();
             v27_2_render::encode_vertex(
-                slice_mut(&s.render.ta[bidx].cmd),
-                slice_mut(&s.render.ta[bidx].stream),
+                slice_mut(&s.render.ta[bidx][spare].cmd),
+                slice_mut(&s.render.ta[bidx][spare].stream),
                 &ta_common,
                 &ta_qinfo,
                 self.tiler_state_va,
@@ -2277,15 +2315,15 @@ impl Tier3Runtime {
             )
             .map_err(|_| EINVAL)?;
             v27_2_render::encode_own_barrier(
-                &mut slice_mut(&s.render.fs[bidx].cmd)[v27_2_render::OWN_BARRIER_AT..],
+                &mut slice_mut(&s.render.fs[bidx][spare].cmd)[v27_2_render::OWN_BARRIER_AT..],
                 &ta_qinfo,
                 ta_stamp,
                 fs_stamp,
             )
             .map_err(|_| EINVAL)?;
             v27_2_render::encode_fragment(
-                slice_mut(&s.render.fs[bidx].cmd),
-                slice_mut(&s.render.fs[bidx].stream),
+                slice_mut(&s.render.fs[bidx][spare].cmd),
+                slice_mut(&s.render.fs[bidx][spare].stream),
                 &fs_common,
                 &fs_qinfo,
                 self.frag_state_va,
@@ -2353,6 +2391,7 @@ impl Tier3Runtime {
             return Err(e);
         }
 
+        s.render.pub_side[bidx] = spare;
         s.render.slot_state[bidx] = RenderSlotState::InFlight {
             fs_stamp: fs_stamp_val,
             _vm: vm.clone(),
