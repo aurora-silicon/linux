@@ -2605,7 +2605,10 @@ static int asc_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	return asc_register_video(asc);
+	ret = asc_register_video(asc);
+	if (!ret)
+		device_enable_async_suspend(dev);
+	return ret;
 }
 
 static void asc_remove(struct platform_device *pdev)
