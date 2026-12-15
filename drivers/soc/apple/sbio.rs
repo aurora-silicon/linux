@@ -106,7 +106,7 @@ impl KeyboardCapture {
 // cancellation on each wake, including one racing with a release report.
 fn wait_keyboard_lift(
     live: impl Fn() -> bool,
-    detached: impl Fn() -> bool,
+    failed: impl Fn() -> bool,
     now: impl Fn() -> u64,
     mut wait: impl FnMut(u32) -> bool,
 ) -> core::result::Result<(), Option<u32>> {
@@ -116,7 +116,7 @@ fn wait_keyboard_lift(
         if !live() {
             return Err(None);
         }
-        if detached() {
+        if failed() {
             return Err(Some(ENROL_STATUS_SENSOR));
         }
         if lifted {
@@ -4224,7 +4224,7 @@ impl SepData {
                                     self.capture_epoch.load(Relaxed),
                                 )
                         },
-                        shim::ta_bio_is_detached,
+                        shim::ta_bio_lift_failed,
                         shim::boottime_ns,
                         shim::ta_bio_wait_lift_ms,
                     ) {

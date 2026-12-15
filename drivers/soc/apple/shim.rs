@@ -329,6 +329,7 @@ extern "C" {
     fn sep_ta_bio_is_detached() -> bool;
     fn sep_ta_bio_has_image() -> bool;
     fn sep_ta_bio_take_image(out: *mut u8, max: usize) -> isize;
+    fn sep_ta_bio_lift_failed() -> bool;
     fn sep_ta_bio_wait_lift_ms(ms: c_uint) -> bool;
     fn sep_ta_bio_wait_ms(ms: c_uint) -> bool;
 }
@@ -388,6 +389,11 @@ pub(crate) fn ta_bio_notify_detach() {
 pub(crate) fn ta_bio_is_detached() -> bool {
     // SAFETY: C shim handles atomic read.
     unsafe { sep_ta_bio_is_detached() }
+}
+
+pub(crate) fn ta_bio_lift_failed() -> bool {
+    // SAFETY: The shim samples the touch and detach state under its lock.
+    unsafe { sep_ta_bio_lift_failed() }
 }
 
 pub(crate) fn ta_bio_has_image() -> bool {

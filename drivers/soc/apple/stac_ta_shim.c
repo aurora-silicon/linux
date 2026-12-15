@@ -520,6 +520,18 @@ ssize_t sep_ta_bio_take_image(u8 *out, size_t max)
 	return ret;
 }
 
+/* Once the image has been taken, a missing down edge cannot be recovered. */
+bool sep_ta_bio_lift_failed(void)
+{
+	unsigned long flags;
+	bool failed;
+
+	spin_lock_irqsave(&sep_ta_bio.lock, flags);
+	failed = sep_ta_bio.detached || sep_ta_bio.touch == TA_INVALID;
+	spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
+	return failed;
+}
+
 static bool sep_ta_lift_done(void)
 {
 	unsigned long flags;
@@ -788,6 +800,7 @@ void sep_ta_bio_notify_detach(void) {}
 bool sep_ta_bio_is_detached(void) { return true; }
 bool sep_ta_bio_has_image(void) { return false; }
 ssize_t sep_ta_bio_take_image(u8 *out, size_t max) { return -ENODEV; }
+bool sep_ta_bio_lift_failed(void) { return true; }
 bool sep_ta_bio_wait_lift_ms(unsigned int ms) { return false; }
 bool sep_ta_bio_wait_ms(unsigned int ms) { return false; }
 
