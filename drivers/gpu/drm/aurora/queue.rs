@@ -1935,6 +1935,7 @@ struct KickOutputs {
     heap: KVec<OutSync>,
     anchor: Option<OutputAnchor>,
     published: bool,
+    burst: bool,
 }
 
 struct PendingKick {
@@ -2350,7 +2351,7 @@ pub(crate) const SKSM_RENDER_MAPS: [GraphMap<RendObj>; 12] = [
 ];
 
 /// The render graphs' compact-window slices: 32 of them from here, 64 MiB each on M5, whose
-/// window of 64 renders needs 0x2cf8000 bytes (its TVB ends there), and 32 MiB on G17P.
+/// window of 64 renders needs 0x3578000 bytes (its TVB ends there), and 32 MiB on G17P.
 /// Grown target objects take VA
 /// from the arena that starts where the last slice ends (`target.rs`).
 pub(crate) const SKSM_RENDER_COMPACT_BASE: u64 = 0x10_0200_0000;
@@ -2371,8 +2372,8 @@ const _: () = assert!(crate::fw::SKSM_RENDER_GRAPH_SLOTS == 32);
 /* The M5 TVB, from 28 MiB into its slice (`SksmRenderLayout::range`), ends inside the slice, and
  * its block addresses fit the 48-entry lists `create` and `scrub_retained` build. */
 const _: () = assert!(
-    0x01c0_0000 + (cmd::M5_TVB_BLOCKS as u64 - 1) * 0x88000 + 0x80000 == 0x02cf_8000
-        && 0x02cf_8000 <= sksm_render_compact_slice(true)
+    0x01c0_0000 + (cmd::M5_TVB_BLOCKS as u64 - 1) * 0x88000 + 0x80000 == 0x0357_8000
+        && 0x0357_8000 <= sksm_render_compact_slice(true)
         && cmd::M5_TVB_BLOCKS <= 48
 );
 
@@ -9676,7 +9677,7 @@ impl Queue {
         };
         self.kick_core(
             ddev,
-            Some((prod_bytes, file)),
+            Some(prod_bytes),
             no_query_access,
             &mut fw_waits,
             waits,
@@ -9685,8 +9686,16 @@ impl Queue {
             outputs,
             out,
             resumed,
-        )
-        .map(|_| ())
+        )?;
+
+        // A successful KICK can leave work in the backlog. Refresh the feed hint
+        // for its submitter too, before it can block waiting for the output.
+        if let Some((util_min, duration_ms)) = self.fw.syncobj_wait_hint() {
+            file.set_syncobj_wait_hint(util_min, duration_ms);
+        } else if outputs.burst {
+            file.set_syncobj_wait_hint(self.fw.wait_util_min(), 8);
+        }
+        Ok(())
     }
 
     fn prepare_outputs(
@@ -9784,6 +9793,7 @@ impl Queue {
                 tl_node,
             }),
             published: false,
+            burst: false,
         })
     }
 
@@ -9798,7 +9808,7 @@ impl Queue {
     fn kick_core(
         &self,
         _ddev: &AuroraDrmDevice<kernel::drm::Registered>,
-        submission: Option<(u32, &kernel::drm::File<AuroraFile>)>,
+        ring_prod: Option<u32>,
         kick_no_query_access: bool,
         fw_waits: &mut FwWaits,
         waits: KVec<Fence>,
@@ -9808,7 +9818,6 @@ impl Queue {
         out: &mut OutFenceLease<'_>,
         resumed: bool,
     ) -> Result<Next> {
-        let ring_prod = submission.map(|(prod, _)| prod);
         /* Bound on the waits below on this queue's own work (installs, WorkNodes, admission). */
         let wait_ms = self.wait_timeout_ms();
 
@@ -13484,7 +13493,7 @@ impl Queue {
             }
         }
         let burst = cfg!(CONFIG_UCLAMP_TASK)
-            && submission.is_some()
+            && ring_prod.is_some()
             && !resumed
             && kept.is_none()
             && res.is_ok()
@@ -13568,15 +13577,7 @@ impl Queue {
             }
         };
         outputs.attach(final_fence, Some(&self.progress_timeline))?;
-        // Provide the feed's 20 ms P-core capacity hint during active refill-bound or
-        // GPU-bound streams (stock g17/feed.rs), falling back to the 8 ms burst hint.
-        if let Some((_, file)) = submission {
-            if let Some((util_min, duration_ms)) = self.fw.syncobj_wait_hint() {
-                file.set_syncobj_wait_hint(util_min, duration_ms);
-            } else if burst && n == 1 {
-                file.set_syncobj_wait_hint(self.fw.wait_util_min(), 8);
-            }
-        }
+        outputs.burst = burst && n == 1;
         Ok(Next::Done)
     }
 
@@ -14505,6 +14506,7 @@ impl Queue {
     }
 
     /// `compute_pending_of` and `render_pending_of` the queue, which must not be locked.
+    #[allow(clippy::type_complexity)]
     fn pending(
         &self,
     ) -> (

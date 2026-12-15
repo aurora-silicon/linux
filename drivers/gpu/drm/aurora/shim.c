@@ -26,6 +26,7 @@
 #include <linux/kthread.h>
 #include <linux/llist.h>
 #include <linux/memcontrol.h>
+#include <linux/mfd/macsmc.h>
 #include <linux/mfd/syscon.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -54,6 +55,7 @@
 #include <linux/soc/apple/pmgr-pwrstate.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/sleep.h>
+#include <linux/thermal.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <drm/drm_gem.h>
@@ -116,12 +118,16 @@ int aurora_shim_mem_write(void *handle, size_t off, const void *src,
 			  size_t len);
 long aurora_shim_mem_live(void);
 void aurora_shim_fw_free(void *handle);
+void *aurora_shim_rt_worker_alloc(void);
+void aurora_shim_rt_worker_destroy(void *rt_worker);
 void *aurora_shim_work_alloc(void (*fn)(void *), void *ctx);
+void *aurora_shim_work_alloc_rt(void *rt_worker, void (*fn)(void *), void *ctx);
 bool aurora_shim_work_queue(void *work_ctx);
 void aurora_shim_work_disable(void *work_ctx);
 void aurora_shim_work_destroy(void *work_ctx);
 void *aurora_shim_delayed_work_alloc(void (*fn)(void *), void *ctx);
 bool aurora_shim_delayed_work_arm(void *dwork_ctx, unsigned int delay_ms);
+bool aurora_shim_delayed_work_mod(void *dwork_ctx, unsigned int delay_ms);
 void aurora_shim_delayed_work_cancel(void *dwork_ctx);
 void aurora_shim_delayed_work_destroy(void *dwork_ctx);
 void *aurora_shim_hrtimer_alloc(bool (*fn)(void *), void *ctx, u64 period_ns);
@@ -209,6 +215,12 @@ int aurora_shim_clpc_get(struct device *dev, struct aurora_clpc_ctx **out);
 bool aurora_shim_clpc_has_gpu(const struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_set_effort(struct aurora_clpc_ctx *ctx, void *effort_ptr);
 void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx);
+void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw);
+u32 aurora_shim_clpc_power_cap(struct aurora_clpc_ctx *ctx);
+int aurora_shim_zone_temp(const char *name, int *temp);
+int aurora_shim_zone_passive(const char *name, int *temp);
+int aurora_shim_fans_request(struct device *dev, unsigned int permille,
+			     unsigned int min_step_rpm);
 void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx);
 void *aurora_shim_feed_qos_alloc(unsigned int floor_pct);
 bool aurora_shim_feed_qos_apply(void *ctx, bool enabled);
@@ -919,7 +931,13 @@ void aurora_shim_fw_free(void *handle)
 }
 
 struct aurora_work_ctx {
-	struct work_struct work;
+	union {
+		struct work_struct work;
+		struct kthread_work kwork;
+	};
+	struct kthread_worker *rt_worker;
+	spinlock_t rt_lock; /* serializes rt_disabled with kthread_queue_work */
+	bool rt_disabled;
 	void (*fn)(void *);
 	void *ctx;
 };
@@ -930,6 +948,31 @@ static void aurora_work_trampoline(struct work_struct *w)
 
 	if (item->fn)
 		item->fn(item->ctx);
+}
+
+static void aurora_rt_work_trampoline(struct kthread_work *w)
+{
+	struct aurora_work_ctx *item = container_of(w, struct aurora_work_ctx, kwork);
+
+	if (item->fn)
+		item->fn(item->ctx);
+}
+
+void *aurora_shim_rt_worker_alloc(void)
+{
+	struct kthread_worker *worker;
+
+	worker = kthread_create_worker(0, "aurora_rt_ev");
+	if (IS_ERR(worker))
+		return NULL;
+	sched_set_fifo_low(worker->task);
+	return worker;
+}
+
+void aurora_shim_rt_worker_destroy(void *rt_worker)
+{
+	if (rt_worker)
+		kthread_destroy_worker(rt_worker);
 }
 
 void *aurora_shim_work_alloc(void (*fn)(void *), void *ctx)
@@ -947,12 +990,39 @@ void *aurora_shim_work_alloc(void (*fn)(void *), void *ctx)
 	return item;
 }
 
+void *aurora_shim_work_alloc_rt(void *rt_worker, void (*fn)(void *), void *ctx)
+{
+	struct aurora_work_ctx *item;
+
+	if (!rt_worker || !fn)
+		return NULL;
+	item = kzalloc_obj(*item);
+	if (!item)
+		return NULL;
+	spin_lock_init(&item->rt_lock);
+	kthread_init_work(&item->kwork, aurora_rt_work_trampoline);
+	item->rt_worker = rt_worker;
+	item->fn = fn;
+	item->ctx = ctx;
+	return item;
+}
+
 bool aurora_shim_work_queue(void *work_ctx)
 {
 	struct aurora_work_ctx *item = work_ctx;
 
 	if (!item)
 		return false;
+	if (item->rt_worker) {
+		unsigned long flags;
+		bool queued = false;
+
+		spin_lock_irqsave(&item->rt_lock, flags);
+		if (!item->rt_disabled)
+			queued = kthread_queue_work(item->rt_worker, &item->kwork);
+		spin_unlock_irqrestore(&item->rt_lock, flags);
+		return queued;
+	}
 	return schedule_work(&item->work);
 }
 
@@ -960,24 +1030,48 @@ void aurora_shim_work_disable(void *work_ctx)
 {
 	struct aurora_work_ctx *item = work_ctx;
 
-	if (item)
-		disable_work_sync(&item->work);
+	if (!item)
+		return;
+	if (item->rt_worker) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&item->rt_lock, flags);
+		item->rt_disabled = true;
+		spin_unlock_irqrestore(&item->rt_lock, flags);
+		kthread_cancel_work_sync(&item->kwork);
+		return;
+	}
+	disable_work_sync(&item->work);
 }
 
 void aurora_shim_work_flush(void *work_ctx)
 {
 	struct aurora_work_ctx *item = work_ctx;
 
-	if (item)
-		flush_work(&item->work);
+	if (!item)
+		return;
+	if (item->rt_worker) {
+		kthread_flush_work(&item->kwork);
+		return;
+	}
+	flush_work(&item->work);
 }
 
 void aurora_shim_work_enable(void *work_ctx)
 {
 	struct aurora_work_ctx *item = work_ctx;
 
-	if (item)
-		enable_work(&item->work);
+	if (!item)
+		return;
+	if (item->rt_worker) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&item->rt_lock, flags);
+		item->rt_disabled = false;
+		spin_unlock_irqrestore(&item->rt_lock, flags);
+		return;
+	}
+	enable_work(&item->work);
 }
 
 void aurora_shim_work_destroy(void *work_ctx)
@@ -986,6 +1080,11 @@ void aurora_shim_work_destroy(void *work_ctx)
 
 	if (!item)
 		return;
+	if (item->rt_worker) {
+		aurora_shim_work_disable(item);
+		kfree(item);
+		return;
+	}
 	cancel_work_sync(&item->work);
 	kfree(item);
 }
@@ -1031,6 +1130,20 @@ bool aurora_shim_delayed_work_arm(void *dwork_ctx, unsigned int delay_ms)
 		return false;
 	return queue_delayed_work(system_dfl_wq, &item->dwork,
 				  msecs_to_jiffies(delay_ms));
+}
+
+/*
+ * Run the work on system_dfl_wq after delay_ms, replacing any pending timer.
+ * Safe in atomic/IRQ context.
+ */
+bool aurora_shim_delayed_work_mod(void *dwork_ctx, unsigned int delay_ms)
+{
+	struct aurora_dwork_ctx *item = dwork_ctx;
+
+	if (!item)
+		return false;
+	return mod_delayed_work(system_dfl_wq, &item->dwork,
+				msecs_to_jiffies(delay_ms));
 }
 
 /* Cancel a pending run and wait for a running one; a later arm queues it again. */
@@ -3423,6 +3536,129 @@ void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx)
 
 	queue_work(system_dfl_wq, &ctx->wake_work);
 	mod_delayed_work(system_dfl_wq, &ctx->idle_work, msecs_to_jiffies(AURORA_CLPC_IDLE_MS));
+}
+
+void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw)
+{
+	if (!ctx || !ctx->gpu || atomic_read(&ctx->dying))
+		return;
+	apple_clpc_gpu_set_power_mw(ctx->gpu, power_mw);
+}
+
+u32 aurora_shim_clpc_power_cap(struct aurora_clpc_ctx *ctx)
+{
+	if (!ctx || !ctx->gpu || atomic_read(&ctx->dying))
+		return 0;
+	return apple_clpc_gpu_power_cap(ctx->gpu);
+}
+
+static struct device *aurora_macsmc_hwmon_lock(void)
+{
+	struct device *dev;
+
+	dev = bus_find_device(&platform_bus_type, NULL, "macsmc-hwmon",
+			      device_match_name);
+	if (!dev)
+		return NULL;
+	device_lock(dev);
+	if (!dev->driver) {
+		device_unlock(dev);
+		put_device(dev);
+		return NULL;
+	}
+	return dev;
+}
+
+static void aurora_macsmc_hwmon_unlock(struct device *dev)
+{
+	device_unlock(dev);
+	put_device(dev);
+}
+
+int aurora_shim_zone_temp(const char *name, int *temp)
+{
+#if IS_ENABLED(CONFIG_THERMAL)
+	struct device *hwmon;
+	struct thermal_zone_device *zone;
+	int ret;
+
+	if (!name || !temp)
+		return -EINVAL;
+	hwmon = aurora_macsmc_hwmon_lock();
+	if (!hwmon)
+		return -ENODEV;
+	zone = thermal_zone_get_zone_by_name(name);
+	if (IS_ERR_OR_NULL(zone))
+		ret = zone ? PTR_ERR(zone) : -ENODEV;
+	else
+		ret = thermal_zone_get_temp(zone, temp);
+	aurora_macsmc_hwmon_unlock(hwmon);
+	return ret;
+#else
+	return -ENODEV;
+#endif
+}
+
+#if IS_ENABLED(CONFIG_THERMAL)
+static int aurora_zone_passive_trip(struct thermal_trip *trip, void *data)
+{
+	int *temp = data;
+
+	if (trip->type == THERMAL_TRIP_PASSIVE &&
+	    (*temp == THERMAL_TEMP_INVALID || trip->temperature < *temp))
+		*temp = trip->temperature;
+	return 0;
+}
+#endif
+
+int aurora_shim_zone_passive(const char *name, int *temp)
+{
+#if IS_ENABLED(CONFIG_THERMAL)
+	struct device *hwmon;
+	struct thermal_zone_device *zone;
+	int passive = THERMAL_TEMP_INVALID;
+	int ret;
+
+	if (!name || !temp)
+		return -EINVAL;
+	hwmon = aurora_macsmc_hwmon_lock();
+	if (!hwmon)
+		return -ENODEV;
+	zone = thermal_zone_get_zone_by_name(name);
+	if (IS_ERR_OR_NULL(zone)) {
+		ret = zone ? PTR_ERR(zone) : -ENODEV;
+	} else {
+		thermal_zone_for_each_trip(zone, aurora_zone_passive_trip,
+					   &passive);
+		if (passive == THERMAL_TEMP_INVALID) {
+			ret = -ENODATA;
+		} else {
+			*temp = passive;
+			ret = 0;
+		}
+	}
+	aurora_macsmc_hwmon_unlock(hwmon);
+	return ret;
+#else
+	return -ENODEV;
+#endif
+}
+
+int aurora_shim_fans_request(struct device *dev, unsigned int permille,
+			     unsigned int min_step_rpm)
+{
+	struct device *hwmon = dev;
+	int ret;
+
+	if (!hwmon) {
+		hwmon = aurora_macsmc_hwmon_lock();
+		if (!hwmon)
+			return permille ? -ENODEV : 0;
+	}
+	ret = macsmc_hwmon_fans_request(hwmon, permille, min_step_rpm);
+	if (!dev)
+		aurora_macsmc_hwmon_unlock(hwmon);
+	return ret;
 }
 
 /*

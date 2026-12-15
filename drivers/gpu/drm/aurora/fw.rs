@@ -2466,6 +2466,272 @@ extern "C" fn m5_gating_idle_work_cb(ctx: *mut c_void) {
     fw.run_m5_gating_idle();
 }
 
+extern "C" fn m5_thermal_work_cb(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is `&Firmware`, and `Firmware`'s drop cancels and frees this work first.
+    let fw = unsafe { &*(ctx.cast::<Firmware>()) };
+    fw.run_m5_thermal_tick();
+}
+
+/// M5 shared power-policy & RegionC offsets (`asahi/g17/thermal.rs:62-68`).
+const M5_BUNDLE_POLICY_OFF: usize = 0x5380;
+const M5_REGION_C_POWER_BUDGET: usize = 0x88;
+const M5_POLICY_LIMITER_MASK: usize = 0x44;
+const M5_POLICY_LIMITER_LIMIT: usize = 0x48;
+const M5_POLICY_GPU_POWER: usize = 0xad4;
+const M5_LIMITER_EMERGENCY: u32 = 0x4;
+const M5_LIMITER_FLOOR: u32 = 100;
+const M5_THERMAL_PERIOD_MS: u32 = 1000;
+const M5_THERMAL_IDLE_NS: u64 = 2_000_000_000;
+const M5_FAN_STEP_RPM: u32 = 100;
+
+/// Read M5 SoC hotspot temperature in mC (`smc-TCMb`, fallback `macsmc_soc_die` or max J714 GPU
+/// die sensor + 6 C, matching `asahi/g17/thermal.rs:49-56,254-261`).
+fn m5_hotspot_temp_mc() -> Option<i32> {
+    const DIE_ZONES: [&CStr; 8] = [
+        c"smc-Tg08",
+        c"smc-Tg12",
+        c"smc-Tg0O",
+        c"smc-Tg0X",
+        c"smc-Tg29",
+        c"smc-Tg2P",
+        c"smc-Tg1U",
+        c"smc-Tg43",
+    ];
+    shim::zone_temp(c"smc-TCMb")
+        .or_else(|| shim::zone_temp(c"macsmc_soc_die"))
+        .or_else(|| {
+            DIE_ZONES
+                .iter()
+                .filter_map(|z| shim::zone_temp(z))
+                .max()
+                .map(|t| t + 6_000)
+        })
+}
+
+/// Compact M5 PI thermal power-budget controller and SMC fan ramp (`asahi/g17/thermal.rs`).
+struct M5ThermalState {
+    max_mw: u32,
+    budget_mw: u32,
+    unpublished: bool,
+    active: bool,
+    ceiling_mw: i64,
+    integral_mw: i64,
+    converged_mw: i64,
+    prev_temp_mc: Option<i32>,
+    last_step_ns: u64,
+    target_offset_mc: i32,
+    target_offset_ns: u64,
+    was_clamped: bool,
+    fans_active: bool,
+}
+
+impl M5ThermalState {
+    const FLOOR_MW: i64 = 10_000;
+    const CEILING_MIN_MW: i64 = 40_000;
+    const STEP_MW: i64 = 250;
+    const KP: i64 = 1500;
+    const KI: i64 = 50;
+    const KF: i64 = 2000;
+    const ENGAGE_BELOW_MC: i32 = 4_000;
+    const RELEASE_HYST_MC: i32 = 3_000;
+    const CLAMP_STEP_MC: i32 = 1_000;
+    const CLAMP_MAX_MC: i32 = 6_000;
+    const CLAMP_RECOVER_NS: u64 = 600_000_000_000;
+    const FAN_START_BELOW_MC: i32 = 8_000;
+    const FAN_MAX_ABOVE_MC: i32 = 2_000;
+    const FAN_RELEASE_HYST_MC: i32 = 3_000;
+
+    const fn new() -> Self {
+        Self {
+            max_mw: 0,
+            budget_mw: 0,
+            unpublished: false,
+            active: false,
+            ceiling_mw: 0,
+            integral_mw: 0,
+            converged_mw: 0,
+            prev_temp_mc: None,
+            last_step_ns: 0,
+            target_offset_mc: 0,
+            target_offset_ns: 0,
+            was_clamped: false,
+            fans_active: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        target_mc: Option<i32>,
+        live_budget_mw: u32,
+        fallback_max_mw: u32,
+        power_mw: u32,
+        clamped: bool,
+        cap_mw: u32,
+        temp_mc: Option<i32>,
+        idle: bool,
+        now_ns: u64,
+    ) -> (Option<u32>, Option<u32>) {
+        let Some(base_target_mc) = (!idle).then_some(target_mc).flatten() else {
+            self.last_step_ns = now_ns;
+            self.was_clamped = false;
+            self.active = false;
+            self.prev_temp_mc = None;
+            let pub_budget = if self.max_mw != 0 {
+                if live_budget_mw != self.budget_mw {
+                    self.unpublished = true;
+                }
+                (self.budget_mw != self.max_mw || self.unpublished).then(|| {
+                    self.budget_mw = self.max_mw;
+                    self.unpublished = false;
+                    self.max_mw
+                })
+            } else {
+                None
+            };
+            let fan_req = self.fans_active.then_some(0);
+            return (pub_budget, fan_req);
+        };
+
+        if self.max_mw == 0 {
+            let init_max = if i64::from(live_budget_mw) >= Self::FLOOR_MW {
+                live_budget_mw
+            } else if i64::from(fallback_max_mw) >= Self::FLOOR_MW {
+                fallback_max_mw
+            } else {
+                0
+            };
+            if init_max != 0 {
+                self.max_mw = init_max;
+                self.budget_mw = init_max;
+            }
+        } else if live_budget_mw != self.budget_mw {
+            self.unpublished = true;
+        }
+
+        let dt_ms = if self.last_step_ns == 0 {
+            1000
+        } else {
+            (now_ns.saturating_sub(self.last_step_ns) / 1_000_000).clamp(100, 5000) as i64
+        };
+        self.last_step_ns = now_ns;
+
+        let target_floor_mc = base_target_mc.saturating_sub(Self::CLAMP_MAX_MC);
+        let fan_start_mc = base_target_mc.saturating_sub(Self::FAN_START_BELOW_MC);
+        let fan_max_mc = base_target_mc.saturating_add(Self::FAN_MAX_ABOVE_MC);
+        let fan_release_mc = fan_start_mc.saturating_sub(Self::FAN_RELEASE_HYST_MC);
+
+        let fan_req = match temp_mc {
+            Some(temp) if temp >= fan_start_mc => {
+                let span = (fan_max_mc - fan_start_mc).max(1);
+                let permille = ((temp - fan_start_mc) * 1000 / span).clamp(1, 1000) as u32;
+                Some(permille)
+            }
+            Some(temp) if self.fans_active && temp < fan_release_mc => Some(0),
+            None if self.fans_active => Some(0),
+            _ => None,
+        };
+
+        let max_off = (base_target_mc - target_floor_mc).max(0);
+        if clamped && !self.was_clamped && self.active {
+            self.target_offset_mc = (self.target_offset_mc + Self::CLAMP_STEP_MC).min(max_off);
+            self.target_offset_ns = now_ns;
+        } else if !clamped
+            && self.target_offset_mc > 0
+            && now_ns.saturating_sub(self.target_offset_ns) >= Self::CLAMP_RECOVER_NS
+        {
+            self.target_offset_mc = (self.target_offset_mc - Self::CLAMP_STEP_MC).max(0);
+            self.target_offset_ns = now_ns;
+        } else {
+            self.target_offset_mc = self.target_offset_mc.min(max_off);
+        }
+        self.was_clamped = clamped;
+
+        if self.max_mw == 0 {
+            self.active = false;
+            self.prev_temp_mc = None;
+            return (None, fan_req);
+        }
+
+        let maximum = i64::from(self.max_mw);
+        let desired = match temp_mc {
+            None => {
+                self.active = false;
+                self.prev_temp_mc = None;
+                maximum
+            }
+            Some(temp) => {
+                let prev = self.prev_temp_mc.replace(temp).unwrap_or(temp);
+                let target = (base_target_mc - self.target_offset_mc).max(target_floor_mc);
+                let error_mc = i64::from(target - temp);
+                let rise_mc_per_s = i64::from((temp - prev).max(0)) * 1000 / dt_ms;
+                let prop = Self::KP * error_mc / 1000;
+                let ff = Self::KF * rise_mc_per_s / 1000;
+                if !self.active && temp >= target - Self::ENGAGE_BELOW_MC {
+                    self.active = true;
+                    self.ceiling_mw = i64::from(power_mw)
+                        .max(Self::CEILING_MIN_MW)
+                        .clamp(Self::FLOOR_MW, maximum);
+                    self.integral_mw = if self.converged_mw != 0 {
+                        self.converged_mw.min(self.ceiling_mw)
+                    } else {
+                        self.ceiling_mw * 3 / 5
+                    };
+                }
+                if self.active && clamped {
+                    i64::from(self.budget_mw)
+                } else if self.active {
+                    let floor = Self::FLOOR_MW.min(self.ceiling_mw);
+                    let cand = self.integral_mw + Self::KI * error_mc * dt_ms / 1_000_000;
+                    let out = prop + cand - ff;
+                    let out = if out > self.ceiling_mw {
+                        self.integral_mw = self.ceiling_mw - prop + ff;
+                        self.ceiling_mw
+                    } else if out < floor {
+                        self.integral_mw = floor - prop + ff;
+                        floor
+                    } else {
+                        self.integral_mw = cand;
+                        self.converged_mw = cand;
+                        out
+                    };
+                    if out >= self.ceiling_mw
+                        && temp < target - Self::ENGAGE_BELOW_MC - Self::RELEASE_HYST_MC
+                    {
+                        self.active = false;
+                        maximum
+                    } else {
+                        out
+                    }
+                } else {
+                    maximum
+                }
+            }
+        };
+
+        let cap = if cap_mw != 0 {
+            i64::from(cap_mw).max(Self::STEP_MW)
+        } else {
+            maximum
+        };
+        let capped = desired.min(cap);
+        let target_mw = if capped >= maximum {
+            maximum as u32
+        } else {
+            (capped - capped % Self::STEP_MW) as u32
+        };
+        let pub_budget = (target_mw != self.budget_mw || self.unpublished).then(|| {
+            self.budget_mw = target_mw;
+            self.unpublished = false;
+            target_mw
+        });
+        (pub_budget, fan_req)
+    }
+}
+
 extern "C" fn sksm_idle_shrink_work_cb(ctx: *mut c_void) {
     if ctx.is_null() {
         return;
@@ -2498,9 +2764,11 @@ extern "C" fn feed_work_cb(ctx: *mut c_void) {
 /// streams temporarily lift CPU frequency floors and GPU-bound streams keep submitters on P-cores.
 pub(crate) struct FeedDetector {
     max_refill_ticks: u64,
+    min_run_ticks: u64,
     turnaround_busy_sum_ticks: u64,
     last_end: AtomicU64,
     context_end: [AtomicU64; 16],
+    context_run_start: [AtomicU64; 16],
     overlap_until: AtomicU64,
     idle: AtomicU64,
     busy: AtomicU64,
@@ -2514,22 +2782,26 @@ pub(crate) struct FeedDetector {
 
 impl FeedDetector {
     const MAX_REFILL_PER_SEC: u64 = 500;
+    const FEED_MIN_RUN_PER_SEC: u64 = 125;
     const EWMA_WINDOW: u64 = 8;
     const STREAK_ON: u32 = 8;
     const STREAK_MAX: u32 = 64;
-    const LINGER_NS: u64 = 20_000_000;
+    const FEED_LINGER_NS: u64 = 8_000_000;
+    const BOUND_LINGER_NS: u64 = 20_000_000;
     const TURNAROUND_MAX_PASS_PER_SEC: u64 = 250;
     const TURNAROUND_ENTER_DIV: u64 = 16;
     const TURNAROUND_HOLD_DIV: u64 = Self::TURNAROUND_ENTER_DIV * 3;
     const OVERLAP_CONCURRENT_DIV: u64 = 4;
 
-    pub(crate) const fn new(counter_hz: u64) -> Self {
+    const fn new_inner(counter_hz: u64, min_run_ticks: u64) -> Self {
         Self {
             max_refill_ticks: counter_hz / Self::MAX_REFILL_PER_SEC,
+            min_run_ticks,
             turnaround_busy_sum_ticks: (counter_hz / Self::TURNAROUND_MAX_PASS_PER_SEC)
                 * Self::EWMA_WINDOW,
             last_end: AtomicU64::new(0),
             context_end: [const { AtomicU64::new(0) }; 16],
+            context_run_start: [const { AtomicU64::new(0) }; 16],
             overlap_until: AtomicU64::new(0),
             idle: AtomicU64::new(0),
             busy: AtomicU64::new(0),
@@ -2540,6 +2812,17 @@ impl FeedDetector {
             pending: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(CONFIG_KUNIT)]
+    pub(crate) const fn new(counter_hz: u64) -> Self {
+        Self::new_inner(counter_hz, 0)
+    }
+
+    /// Detector with stock's 8 ms sustained-run gate (`FEED_MIN_RUN_PER_SEC`), preventing
+    /// short paced bursts from pinning CPU frequency floors (`asahi/g17/feed.rs:51-53`).
+    pub(crate) const fn new_gated(counter_hz: u64) -> Self {
+        Self::new_inner(counter_hz, counter_hz / Self::FEED_MIN_RUN_PER_SEC)
     }
 
     fn decay_add(sum: &AtomicU64, add: u64) -> u64 {
@@ -2555,8 +2838,23 @@ impl FeedDetector {
         if start == 0 || end <= start || self.max_refill_ticks == 0 {
             return;
         }
+        let slot = (context as usize) & 15;
         let global_prev = self.last_end.fetch_max(end, Ordering::AcqRel);
-        let ctx_prev = self.context_end[(context as usize) & 15].fetch_max(end, Ordering::AcqRel);
+        let ctx_prev = self.context_end[slot].fetch_max(end, Ordering::AcqRel);
+        let ctx_paced =
+            ctx_prev == 0 || start >= ctx_prev.saturating_add(self.max_refill_ticks);
+        let run_start = if ctx_paced {
+            self.context_run_start[slot].store(start, Ordering::Release);
+            start
+        } else {
+            let prev_start = self.context_run_start[slot].load(Ordering::Acquire);
+            if prev_start == 0 || start < prev_start {
+                self.context_run_start[slot].store(start, Ordering::Release);
+                start
+            } else {
+                prev_start
+            }
+        };
         let paced = global_prev == 0
             || (start >= global_prev && start - global_prev >= self.max_refill_ticks);
         let pass = end - start;
@@ -2567,7 +2865,7 @@ impl FeedDetector {
         };
         if overlap.saturating_mul(Self::OVERLAP_CONCURRENT_DIV) >= pass {
             self.overlap_until
-                .store(now_ns + Self::LINGER_NS, Ordering::Release);
+                .fetch_max(now_ns.saturating_add(Self::FEED_LINGER_NS), Ordering::AcqRel);
         }
         let prev = if start < global_prev && now_ns < self.overlap_until.load(Ordering::Acquire) {
             ctx_prev
@@ -2622,14 +2920,16 @@ impl FeedDetector {
         let turnaround_exposed = busy_sum <= self.turnaround_busy_sum_ticks
             && idle_sum.saturating_mul(turnaround_div) >= busy_sum;
         if refill_bound || turnaround_exposed {
-            self.until
-                .store(now_ns + Self::LINGER_NS, Ordering::Release);
-            if !self.active.swap(true, Ordering::AcqRel) {
-                self.pending.store(true, Ordering::Release);
+            if end.saturating_sub(run_start) >= self.min_run_ticks {
+                self.until
+                    .fetch_max(now_ns.saturating_add(Self::FEED_LINGER_NS), Ordering::AcqRel);
+                if !self.active.swap(true, Ordering::AcqRel) {
+                    self.pending.store(true, Ordering::Release);
+                }
             }
         } else {
             self.bound_until
-                .store(now_ns + Self::LINGER_NS, Ordering::Release);
+                .fetch_max(now_ns.saturating_add(Self::BOUND_LINGER_NS), Ordering::AcqRel);
         }
     }
 
@@ -3618,6 +3918,8 @@ pub(crate) struct Firmware {
     /// A drain of the statistics rings is under way: the primary's and secondary's event passes
     /// may run at once, and one drain at a time reads the records.
     stats_draining: AtomicBool,
+    /// Monotonic timestamp (ns) of the last hard-IRQ trace/stats/MMIO report drain.
+    last_report_drain_ns: AtomicU64,
     /// The frequency of each performance state the statistics records name, MHz; `None` where
     /// they are not read.
     state_mhz: Option<&'static [u32]>,
@@ -3631,8 +3933,15 @@ pub(crate) struct Firmware {
     sksm_qos: Arc<SksmQos>,
     sksm_pp_cpu: AtomicU64,
     sksm_pb_cpu: AtomicU64,
+    sksm_bundle_cpu: AtomicU64,
     sksm_policy_cpu: AtomicU64,
     m5_status_cfg_cpu: AtomicU64,
+    /// Lockless seqlock cache of M5 submission-history `(gen, period, count)` so kicks avoid
+    /// 4 WC reads (`seq == 0` empty, even `seq > 0` valid, odd `seq` writer updating).
+    m5_hist_seq: AtomicU32,
+    m5_hist_gen: AtomicU32,
+    m5_hist_period: AtomicU64,
+    m5_hist_count: AtomicU64,
     #[pin]
     clpc_ctx: SpinLockIrq<Option<Arc<shim::ClpcGuard>>>,
     /// Host-refill CPU frequency floor detector and actuator (`run_feed_work`).
@@ -3695,6 +4004,8 @@ pub(crate) struct Firmware {
     classic_last_fault_gen: AtomicU64,
     /// Source of `SlotEntry::reg_gen`, taken under `slots`.
     slot_reg_gen: AtomicU64,
+    /// Dedicated `sched_set_fifo_low` RT worker for `sksm_event_work` and `event_pass_work`.
+    sksm_rt_worker: AtomicU64,
     sksm_event_work: AtomicU64,
     sksm_parked: AtomicBool,
     /// SKSM: an event pass run on request (`request_event_pass`), as stock's `queue_events`.
@@ -3713,6 +4024,13 @@ pub(crate) struct Firmware {
     /// the timer count of the last retirement it measures the idle time from.
     m5_idle_work: AtomicU64,
     m5_last_busy: AtomicU64,
+    /// M5: 1 Hz thermal power-budget governor, SMC fan ramp, and CLPC power reporting.
+    m5_thermal_work: AtomicU64,
+    m5_thermal_armed: AtomicBool,
+    m5_thermal_active: AtomicBool,
+    m5_thermal_last_activity_ns: AtomicU64,
+    #[pin]
+    m5_thermal: Mutex<M5ThermalState>,
     /// G17P: a registration's power release did not retire, so the next render gives the power
     /// back again (stock `registration_power_release_pending`).
     render_release_pending: AtomicBool,
@@ -3977,6 +4295,7 @@ impl Firmware {
                 stats_state_ptr: AtomicU64::new(0),
                 sec_stats_state_ptr: AtomicU64::new(0),
                 stats_draining: AtomicBool::new(false),
+                last_report_drain_ns: AtomicU64::new(0),
                 /* Stock reads the state on firmwares that report it, V26A428 (`g17/stats.rs:122-
                  * 129`), from the M5 board's state table (`g17/mod.rs:2738-2742`). */
                 state_mhz: if spec.is_m5_family() {
@@ -3993,10 +4312,15 @@ impl Firmware {
                 sksm_qos,
                 sksm_pp_cpu: AtomicU64::new(0),
                 sksm_pb_cpu: AtomicU64::new(0),
+                sksm_bundle_cpu: AtomicU64::new(0),
                 sksm_policy_cpu: AtomicU64::new(0),
                 m5_status_cfg_cpu: AtomicU64::new(0),
+                m5_hist_seq: AtomicU32::new(0),
+                m5_hist_gen: AtomicU32::new(0),
+                m5_hist_period: AtomicU64::new(0),
+                m5_hist_count: AtomicU64::new(0),
                 clpc_ctx <- new_spinlock_irq!(None),
-                feed: FeedDetector::new(crate::fence::COMMAND_TIMESTAMP_HZ),
+                feed: FeedDetector::new_gated(crate::fence::COMMAND_TIMESTAMP_HZ),
                 feed_qos: AtomicU64::new(0),
                 feed_work: AtomicU64::new(0),
                 feed_applied: AtomicBool::new(false),
@@ -4041,6 +4365,7 @@ impl Firmware {
                 classic_last_blamed_gen: AtomicU64::new(0),
                 classic_last_fault_gen: AtomicU64::new(0),
                 slot_reg_gen: AtomicU64::new(1),
+                sksm_rt_worker: AtomicU64::new(0),
                 sksm_event_work: AtomicU64::new(0),
                 sksm_parked: AtomicBool::new(false),
                 event_pass_work: AtomicU64::new(0),
@@ -4050,6 +4375,11 @@ impl Firmware {
                 stamp_rescan: AtomicU64::new(0),
                 m5_idle_work: AtomicU64::new(0),
                 m5_last_busy: AtomicU64::new(0),
+                m5_thermal_work: AtomicU64::new(0),
+                m5_thermal_armed: AtomicBool::new(false),
+                m5_thermal_active: AtomicBool::new(false),
+                m5_thermal_last_activity_ns: AtomicU64::new(0),
+                m5_thermal <- new_mutex!(M5ThermalState::new()),
                 render_release_pending: AtomicBool::new(false),
                 sksm_pb_token: AtomicU64::new(1),
                 sksm_pblock_cpu: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
@@ -4226,7 +4556,14 @@ impl Firmware {
                 .store(zw as usize as u64, Ordering::Release);
             fw.boot_classic(topo, opp, &fw._asc)?;
         } else {
-            let w = shim::work_alloc(
+            let rtw = shim::rt_worker_alloc();
+            if rtw.is_null() {
+                return Err(ENOMEM);
+            }
+            fw.sksm_rt_worker
+                .store(rtw as usize as u64, Ordering::Release);
+            let w = shim::work_alloc_rt(
+                rtw,
                 sksm_event_work_cb,
                 Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
             );
@@ -4235,7 +4572,8 @@ impl Firmware {
             }
             fw.sksm_event_work
                 .store(w as usize as u64, Ordering::Release);
-            let pw = shim::work_alloc(
+            let pw = shim::work_alloc_rt(
+                rtw,
                 event_pass_work_cb,
                 Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
             );
@@ -4289,6 +4627,15 @@ impl Firmware {
                     return Err(ENOMEM);
                 }
                 fw.m5_idle_work.store(iw as usize as u64, Ordering::Release);
+                let tw = shim::delayed_work_alloc(
+                    m5_thermal_work_cb,
+                    Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
+                );
+                if tw.is_null() {
+                    return Err(ENOMEM);
+                }
+                fw.m5_thermal_work
+                    .store(tw as usize as u64, Ordering::Release);
             }
             fw.boot_sksm(topo, opp, &fw._asc)?;
         }
@@ -4821,6 +5168,8 @@ impl Firmware {
             .store(page_pool_desc.cpu as usize as u64, Ordering::Release);
         self.sksm_pb_cpu
             .store(pb_desc.cpu as usize as u64, Ordering::Release);
+        self.sksm_bundle_cpu
+            .store(bundle.cpu as usize as u64, Ordering::Release);
         self.sksm_policy_cpu
             .store(policy_buf.cpu as usize as u64, Ordering::Release);
         if is_m5 {
@@ -4828,6 +5177,7 @@ impl Firmware {
             let sc_ptr = unsafe { priv_cluster.cpu.add(0x00ea80) };
             self.m5_status_cfg_cpu
                 .store(sc_ptr as usize as u64, Ordering::Release);
+            self.m5_hist_seq.store(0, Ordering::Release);
         }
         {
             let mut tx = self.sksm_tx.lock();
@@ -5451,6 +5801,7 @@ impl Firmware {
         }
         self.pstate.powered.store(true, Ordering::Relaxed);
         self.pstate.end_epoch(false);
+        self.last_report_drain_ns.store(0, Ordering::Relaxed);
     }
 
     fn boot_sksm(&self, topo: &Topology, opp: &OppTable, asc: &IoRegion) -> Result {
@@ -5999,10 +6350,15 @@ impl Firmware {
     }
 
     fn finish_event_pass_hardirq(&self) {
-        /* Drain every firmware role's trace ring and stats ring once per event pass, as stock
-         * does (g17/runtime/events.rs:385-400, g17/channel.rs:301-373): leaving the trace rings
-         * undrained can fill them and trigger repeated secondary ASC notifications. */
-        if !self.stats_draining.swap(true, Ordering::Acquire) {
+        /* Throttle trace/stats/MMIO (`sgx + 0xe01000`) drains to 20 ms (matching stock
+         * `REPORT_DRAIN_NS`, g17/runtime/events.rs:20-21) while still keeping the rings drained. */
+        const REPORT_DRAIN_NS: u64 = 20_000_000;
+        let now_ns = crate::fence::now_ns();
+        let last_drain = self.last_report_drain_ns.load(Ordering::Relaxed);
+        if (last_drain == 0 || now_ns.saturating_sub(last_drain) >= REPORT_DRAIN_NS)
+            && !self.stats_draining.swap(true, Ordering::Acquire)
+        {
+            self.last_report_drain_ns.store(now_ns, Ordering::Relaxed);
             for ptr in [&self.trace_state_ptr, &self.sec_trace_state_ptr] {
                 let st = ptr.load(Ordering::Acquire) as usize as *mut FwRingState;
                 if !st.is_null() {
@@ -6954,6 +7310,7 @@ impl Firmware {
             return;
         }
         let slots = self.slots.lock();
+        core::sync::atomic::fence(Ordering::Acquire);
         for i in 0..COMP_UNFINISHED {
             let Some(at) = scan.unfinished[i] else {
                 continue;
@@ -6998,6 +7355,7 @@ impl Firmware {
             return;
         }
         scan.resynced_at = now;
+        core::sync::atomic::fence(Ordering::Acquire);
         let mut newest: Option<(usize, u64)> = None;
         for at in 0..COMP_RECORDS {
             let (control, start, end) = Self::compute_record(ring, at);
@@ -7018,11 +7376,12 @@ impl Firmware {
     }
 
     /// Compute completion record `at` of `ring`: its control word and `[start, end]` ticks.
+    /// `comp_ring0` is cache-coherent DMA (`asahi/g17/initdata.rs:1308`), ordered by the
+    /// `Acquire` fence at the start of `fold_compute_records`.
     fn compute_record(ring: *mut u8, at: usize) -> (u64, u64, u64) {
         // SAFETY: `at < COMP_RECORDS`; the ring is a device-lifetime object of `COMP_RECORDS`
         // records.
         let rec = unsafe { ring.add(at * COMP_RECORD_BYTES) };
-        shim::flush_inval_range(rec, COMP_RECORD_BYTES);
         // SAFETY: `word < 8` of the record above.
         let read = |word: usize| unsafe {
             u64::from_le(core::ptr::read_volatile(rec.cast::<u64>().add(word)))
@@ -7082,6 +7441,18 @@ impl Firmware {
             self.m5_last_busy
                 .store(shim::timer_counter(), Ordering::Relaxed);
             shim::delayed_work_arm(self.m5_idle_work(), M5_GATING_IDLE_MS);
+        }
+        self.note_m5_thermal_activity();
+    }
+
+    #[inline]
+    fn note_m5_thermal_activity(&self) {
+        if !self.spec.is_m5_family() || !self.is_healthy() {
+            return;
+        }
+        self.m5_thermal_active.store(true, Ordering::Relaxed);
+        if !self.m5_thermal_armed.swap(true, Ordering::AcqRel) {
+            shim::delayed_work_arm(self.m5_thermal_work(), M5_THERMAL_PERIOD_MS);
         }
     }
 
@@ -7261,6 +7632,162 @@ impl Firmware {
 
     fn m5_idle_work(&self) -> *mut shim::DelayedWorkCtx {
         self.m5_idle_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx
+    }
+
+    fn m5_thermal_work(&self) -> *mut shim::DelayedWorkCtx {
+        self.m5_thermal_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx
+    }
+
+    fn publish_m5_power_budget(&self, budget_mw: u32) {
+        let pol = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
+        if pol.is_null() {
+            return;
+        }
+        // SAFETY: `sksm_policy_cpu` is a live 0x4000-byte RegionC mapping (`0x88 + 4 <= 0x4000`).
+        unsafe {
+            let p = pol.add(M5_REGION_C_POWER_BUDGET);
+            core::ptr::write_volatile(p.cast::<u32>(), budget_mw.to_le());
+            shim::clean_range(p, 4);
+        }
+    }
+
+    fn release_m5_thermal_outputs(&self) {
+        let mut st = self.m5_thermal.lock();
+        st.active = false;
+        st.prev_temp_mc = None;
+        if st.max_mw != 0 && (st.budget_mw != st.max_mw || st.unpublished) {
+            self.publish_m5_power_budget(st.max_mw);
+            st.budget_mw = st.max_mw;
+            st.unpublished = false;
+        }
+        if st.fans_active && shim::fans_request(core::ptr::null_mut(), 0, 0) >= 0 {
+            st.fans_active = false;
+        }
+        drop(st);
+        let clpc = self.clpc_ctx.lock().clone();
+        if let Some(clpc) = clpc {
+            shim::clpc_set_power_mw(clpc.raw(), 0);
+        }
+    }
+
+    fn run_m5_thermal_tick(&self) {
+        if !self.spec.is_m5_family() {
+            return;
+        }
+        if !self.is_healthy() {
+            self.m5_thermal_armed.store(false, Ordering::Release);
+            self.release_m5_thermal_outputs();
+            return;
+        }
+        let pol = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
+        let bundle = self.sksm_bundle_cpu.load(Ordering::Acquire) as usize as *mut u8;
+        if pol.is_null() || bundle.is_null() {
+            self.m5_thermal_armed.store(false, Ordering::Release);
+            return;
+        }
+        let now_ns = crate::fence::now_ns();
+        if self.m5_thermal_active.swap(false, Ordering::AcqRel) {
+            self.m5_thermal_last_activity_ns
+                .store(now_ns, Ordering::Relaxed);
+        }
+        let last = self.m5_thermal_last_activity_ns.load(Ordering::Relaxed);
+        let idle = last == 0 || now_ns.saturating_sub(last) >= M5_THERMAL_IDLE_NS;
+        // SAFETY: `pol` is 0x4000 bytes (`0x88 + 4`) and coherent WB `bundle` is 0x34000 bytes
+        // (`0x5380 + 0xad4 + 4 <= 0x34000`).
+        let (live_budget, power_mw, clamped) = unsafe {
+            let live_budget = u32::from_le(core::ptr::read_volatile(
+                pol.add(M5_REGION_C_POWER_BUDGET).cast::<u32>(),
+            ));
+            let base = bundle.add(M5_BUNDLE_POLICY_OFF);
+            let power_mw = u32::from_le(core::ptr::read_volatile(
+                base.add(M5_POLICY_GPU_POWER).cast::<u32>(),
+            ));
+            let mask = u32::from_le(core::ptr::read_volatile(
+                base.add(M5_POLICY_LIMITER_MASK).cast::<u32>(),
+            ));
+            let limit = u32::from_le(core::ptr::read_volatile(
+                base.add(M5_POLICY_LIMITER_LIMIT).cast::<u32>(),
+            ));
+            let clamped = (mask & M5_LIMITER_EMERGENCY) != 0 && limit <= M5_LIMITER_FLOOR;
+            (live_budget, power_mw, clamped)
+        };
+        let target_mc = if idle {
+            None
+        } else {
+            shim::zone_passive(c"macsmc_soc_die")
+        };
+        let clpc = self.clpc_ctx.lock().clone();
+        let cap_mw = if let Some(ref clpc) = clpc {
+            shim::clpc_set_power_mw(clpc.raw(), if idle { 0 } else { power_mw });
+            if target_mc.is_some() {
+                shim::clpc_power_cap(clpc.raw())
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let temp_mc = target_mc.and_then(|_| m5_hotspot_temp_mc());
+        let mut st = self.m5_thermal.lock();
+        let (pub_budget, fan_req) = st.step(
+            target_mc,
+            live_budget,
+            self.spec.max_power_budget,
+            power_mw,
+            clamped,
+            cap_mw,
+            temp_mc,
+            idle,
+            now_ns,
+        );
+        if let Some(budget_mw) = pub_budget {
+            self.publish_m5_power_budget(budget_mw);
+        }
+        if let Some(permille) = fan_req {
+            let step = if permille != 0 && st.fans_active {
+                M5_FAN_STEP_RPM
+            } else {
+                0
+            };
+            let ret = shim::fans_request(core::ptr::null_mut(), permille, step);
+            if ret >= 0 {
+                st.fans_active = permille != 0;
+            } else if permille != 0 {
+                // Multi-fan requests can fail partway after taking earlier fans manual;
+                // immediately hand all fans back to SMC auto control.
+                let rb = shim::fans_request(core::ptr::null_mut(), 0, 0);
+                st.fans_active = rb < 0;
+            }
+        }
+        let rearm = !idle || st.fans_active || (st.max_mw != 0 && st.budget_mw != st.max_mw);
+        drop(st);
+        if !self.is_healthy() {
+            self.m5_thermal_armed.store(false, Ordering::Release);
+            self.release_m5_thermal_outputs();
+            return;
+        }
+        if rearm {
+            shim::delayed_work_arm(self.m5_thermal_work(), M5_THERMAL_PERIOD_MS);
+        } else {
+            self.m5_thermal_armed.store(false, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if self.m5_thermal_active.load(Ordering::Acquire)
+                && self.is_healthy()
+                && !self.m5_thermal_armed.swap(true, Ordering::AcqRel)
+            {
+                shim::delayed_work_arm(self.m5_thermal_work(), M5_THERMAL_PERIOD_MS);
+            }
+        }
+    }
+
+    fn stop_m5_thermal(&self) {
+        if !self.spec.is_m5_family() {
+            return;
+        }
+        shim::delayed_work_cancel(self.m5_thermal_work());
+        self.m5_thermal_active.store(false, Ordering::Release);
+        self.m5_thermal_armed.store(false, Ordering::Release);
+        self.release_m5_thermal_outputs();
     }
 
     /// Let the M5 cores power-gate again once nothing has run for `M5_GATING_IDLE_MS`: stock
@@ -7748,6 +8275,7 @@ impl Firmware {
             core::mem::replace(&mut *slot, ctx)
         };
         if let Some(prev) = prev {
+            shim::clpc_set_power_mw(prev.raw(), 0);
             shim::clpc_set_effort(prev.raw(), core::ptr::null_mut());
         }
         self.restore_clpc_effort();
@@ -7785,6 +8313,7 @@ impl Firmware {
         if let Some(clpc) = guard {
             shim::clpc_poke(clpc.raw());
         }
+        self.note_m5_thermal_activity();
     }
 
     /// Locklessly account `submissions` (1 compute, 2 render) into M5 firmware's
@@ -7805,26 +8334,67 @@ impl Firmware {
                     core::hint::spin_loop();
                     continue;
                 }
-                let w0 = u64::from(u32::from_le(core::ptr::read_volatile(
-                    base.add(off_hist).cast::<u32>(),
-                )));
-                let w1 = u64::from(u32::from_le(core::ptr::read_volatile(
-                    base.add(off_hist + 4).cast::<u32>(),
-                )));
-                let w2 = u64::from(u32::from_le(core::ptr::read_volatile(
-                    base.add(off_hist + 8).cast::<u32>(),
-                )));
-                let w3 = u64::from(u32::from_le(core::ptr::read_volatile(
-                    base.add(off_hist + 12).cast::<u32>(),
-                )));
-                core::sync::atomic::fence(Ordering::Acquire);
-                let g1 = u32::from_le(core::ptr::read_volatile(base.add(off_gen).cast::<u32>()));
-                if g0 != g1 {
-                    core::hint::spin_loop();
-                    continue;
-                }
-                let period = w0 | (w1 << 32);
-                let count = w2 | (w3 << 32);
+                let cached = {
+                    let s0 = self.m5_hist_seq.load(Ordering::Acquire);
+                    if s0 != 0 && (s0 & 1) == 0 {
+                        let gen = self.m5_hist_gen.load(Ordering::Relaxed);
+                        let period = self.m5_hist_period.load(Ordering::Relaxed);
+                        let count = self.m5_hist_count.load(Ordering::Relaxed);
+                        core::sync::atomic::fence(Ordering::Acquire);
+                        let s1 = self.m5_hist_seq.load(Ordering::Relaxed);
+                        (s0 == s1 && gen == g0).then_some((period, count))
+                    } else {
+                        None
+                    }
+                };
+                let (period, count) = match cached {
+                    Some(geom) => geom,
+                    None => {
+                        let w0 = u64::from(u32::from_le(core::ptr::read_volatile(
+                            base.add(off_hist).cast::<u32>(),
+                        )));
+                        let w1 = u64::from(u32::from_le(core::ptr::read_volatile(
+                            base.add(off_hist + 4).cast::<u32>(),
+                        )));
+                        let w2 = u64::from(u32::from_le(core::ptr::read_volatile(
+                            base.add(off_hist + 8).cast::<u32>(),
+                        )));
+                        let w3 = u64::from(u32::from_le(core::ptr::read_volatile(
+                            base.add(off_hist + 12).cast::<u32>(),
+                        )));
+                        core::sync::atomic::fence(Ordering::Acquire);
+                        let g1 = u32::from_le(core::ptr::read_volatile(
+                            base.add(off_gen).cast::<u32>(),
+                        ));
+                        if g0 != g1 {
+                            core::hint::spin_loop();
+                            continue;
+                        }
+                        let period = w0 | (w1 << 32);
+                        let count = w2 | (w3 << 32);
+                        let seq = self.m5_hist_seq.load(Ordering::Relaxed);
+                        if (seq & 1) == 0
+                            && self
+                                .m5_hist_seq
+                                .compare_exchange(
+                                    seq,
+                                    seq.wrapping_add(1),
+                                    Ordering::Acquire,
+                                    Ordering::Relaxed,
+                                )
+                                .is_ok()
+                        {
+                            core::sync::atomic::fence(Ordering::Release);
+                            self.m5_hist_gen.store(g0, Ordering::Relaxed);
+                            self.m5_hist_period.store(period, Ordering::Relaxed);
+                            self.m5_hist_count.store(count, Ordering::Relaxed);
+                            let next = seq.wrapping_add(2);
+                            self.m5_hist_seq
+                                .store(if next == 0 { 2 } else { next }, Ordering::Release);
+                        }
+                        (period, count)
+                    }
+                };
                 let Some(idx) =
                     m5_history_slot(shim::timer_counter(), shim::timer_freq(), period, count)
                 else {
@@ -11943,6 +12513,8 @@ impl Firmware {
         }
         if self.spec.is_classic() {
             self.floor_classic_power(err);
+        } else if self.spec.is_m5_family() {
+            shim::delayed_work_mod(self.m5_thermal_work(), 0);
         }
         self.fail_all_slots(err, true);
         if let Some(dev) = dev {
@@ -12327,6 +12899,7 @@ impl Firmware {
         shim::delayed_work_cancel(self.channel_ack_work());
         shim::delayed_work_cancel(self.sksm_scrub_work());
         shim::delayed_work_cancel(self.sksm_shrink_work());
+        self.stop_m5_thermal();
         let ctx = self.clpc_ctx.lock().clone();
         if let Some(ctx) = ctx {
             shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut());
@@ -12831,6 +13404,7 @@ impl Firmware {
         /* Not healthy any more: a rescan that runs from here on returns at once. */
         shim::hrtimer_cancel(self.stamp_rescan());
         shim::delayed_work_cancel(self.m5_idle_work());
+        self.stop_m5_thermal();
         shim::delayed_work_cancel(self.classic_power_work());
         shim::delayed_work_cancel(self.classic_scrub_work());
         self.abort_all_slots(ENODEV);
@@ -13069,8 +13643,11 @@ impl Firmware {
         shim::work_destroy(classic_reclaim);
         shim::work_destroy(event_work);
         shim::work_destroy(pass_work);
+        let rtw = self.sksm_rt_worker.swap(0, Ordering::AcqRel) as usize as *mut shim::RtWorkerCtx;
+        shim::rt_worker_destroy(rtw);
         shim::work_destroy(feed_work);
         shim::work_destroy(ww);
+        self.sksm_bundle_cpu.store(0, Ordering::Release);
     }
 }
 
@@ -13091,6 +13668,8 @@ impl PinnedDrop for Firmware {
         shim::hrtimer_destroy(rt as usize as *mut shim::HrTimerCtx);
         let iw = self.m5_idle_work.swap(0, Ordering::AcqRel);
         shim::delayed_work_destroy(iw as usize as *mut shim::DelayedWorkCtx);
+        let tw = self.m5_thermal_work.swap(0, Ordering::AcqRel);
+        shim::delayed_work_destroy(tw as usize as *mut shim::DelayedWorkCtx);
         let pw = self.classic_power_work.swap(0, Ordering::AcqRel);
         shim::delayed_work_destroy(pw as usize as *mut shim::DelayedWorkCtx);
         let zw = self.classic_scrub_work.swap(0, Ordering::AcqRel);
