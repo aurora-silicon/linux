@@ -37,6 +37,8 @@ typedef uint32_t u32;
 #define lockdep_assert_held(x) ((void)(x))
 #define guard(kind) int _guard_unused __attribute__((unused)) = (int)(uintptr_t)
 #define dev_err(...) ((void)0)
+#define dev_info(...) ((void)0)
+static inline u32 readl(const void *addr) { (void)addr; return 0; }
 
 enum phy_mode {
 	PHY_MODE_INVALID = 0,
@@ -83,6 +85,7 @@ struct t6050_dp {
 	bool usb2_active;
 	bool usb2_device;
 	bool aon_kept;
+	bool pipe_gated;
 };
 
 static int g_stop_calls;
@@ -151,6 +154,16 @@ static void combo_usb2_signature(struct t6050_dp *dp)
 	g_sig_calls++;
 }
 
+static int g_usb_d0_calls;
+
+static int t6050_usb_d0(struct t6050_dp *dp, bool wake)
+{
+	(void)dp;
+	(void)wake;
+	g_usb_d0_calls++;
+	return 0;
+}
+
 static void apple_t6050_usb_mask(int *io, unsigned int bank, u32 off, u32 mask, u32 val)
 {
 	(void)io;
@@ -178,6 +191,7 @@ static void reset_env(struct t6050_dp *dp, struct phy *phy)
 	g_tunable_calls = 0;
 	g_sig_calls = 0;
 	g_pipe_mask_calls = 0;
+	g_usb_d0_calls = 0;
 }
 
 /* 1. Same-plug host -> gadget switch after host power-off quiesced COMBO_USB. */
@@ -210,7 +224,8 @@ static void test_same_plug_host_to_gadget_after_quiesce(void)
 	assert(g_stop_calls == 1);
 	assert(g_start_calls == 1);
 	assert(dp.controller_active == true);
-	assert(g_pipe_mask_calls == 3);
+	assert(g_pipe_mask_calls == 1);
+	assert(g_usb_d0_calls == 1);
 	printf("PASS: same_plug_host_to_gadget_after_quiesce\n");
 }
 
