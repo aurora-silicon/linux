@@ -2639,17 +2639,7 @@ static struct platform_driver apple_smc_driver = {
 	.probe = apple_smc_probe,
 	.remove = apple_smc_remove,
 };
-static int __init apple_smc_driver_init(void)
-{
-	return platform_driver_register(&apple_smc_driver);
-}
-fs_initcall_sync(apple_smc_driver_init);
-
-static void __exit apple_smc_driver_exit(void)
-{
-	platform_driver_unregister(&apple_smc_driver);
-}
-module_exit(apple_smc_driver_exit);
+module_platform_driver(apple_smc_driver);
 
 MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
 MODULE_AUTHOR("Sven Peter <sven@kernel.org>");
