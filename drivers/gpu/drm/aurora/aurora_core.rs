@@ -21,6 +21,7 @@ mod resources;
 mod ring;
 mod rt;
 mod shim;
+mod sleep;
 #[allow(dead_code)]
 mod t6040_v26b123;
 mod target;
@@ -49,10 +50,12 @@ kernel::module_platform_driver! {
 #[kernel::macros::kunit_tests(aurora_gpu)]
 mod tests {
     use super::*;
+    use fw::CachedFamily;
     use kernel::init::InPlaceInit;
     use kernel::prelude::*;
     use kernel::uapi;
     use t6040_v26b123 as v;
+    use target::tvb;
 
     /// The value of `$e`, an `Option` or a `Result`. Without one the case fails through KUnit's
     /// assertion, which ends it, instead of panicking the kernel; outside a KUnit task the
@@ -85,6 +88,43 @@ mod tests {
         fn value(self) -> Option<T> {
             self.ok()
         }
+    }
+
+    #[test]
+    fn test_sksm_event_consumer() {
+        #[repr(align(8))]
+        struct Slot(abi::FwEventRecord);
+
+        let words = core::array::from_fn(|i| 0x1234_0000 + i as u32);
+        let mut slot = Slot(abi::FwEventRecord {
+            tag: abi::EVENT_TAG_FAULT.to_le(),
+            words: words.map(u32::to_le),
+        });
+        let mut cons = 255u32;
+        let mut consumer = cons.to_le();
+        // SAFETY: this test owns the aligned, initialized slot and cursor.
+        let event =
+            ok!(unsafe { fw::take_event(&slot.0, &mut consumer, &mut cons, false, |_| true) });
+        assert_eq!(u32::from_le(consumer), 0);
+        assert_eq!(cons, 0);
+        /* Firmware can overwrite the slot before dispatch, including the final word. */
+        slot.0.tag = abi::EVENT_TAG_STAMP.to_le();
+        slot.0.words = [0; 17];
+        assert_eq!(event, (abi::EVENT_TAG_FAULT, words));
+        // SAFETY: the new record is complete and the test still owns both objects.
+        let stamp =
+            ok!(unsafe { fw::take_event(&slot.0, &mut consumer, &mut cons, false, |_| true) });
+        assert_eq!(stamp, (abi::EVENT_TAG_STAMP, [0; 17]));
+        assert_eq!(u32::from_le(consumer), 1);
+        assert_eq!(cons, 1);
+
+        /* Classic advances locally and leaves publication to the end of the batch. */
+        // SAFETY: same initialized test slot and cursor.
+        let classic =
+            ok!(unsafe { fw::take_event(&slot.0, &mut consumer, &mut cons, true, |_| true) });
+        assert_eq!(classic, stamp);
+        assert_eq!(cons, 2);
+        assert_eq!(u32::from_le(consumer), 1);
     }
 
     #[test]
@@ -139,16 +179,100 @@ mod tests {
     }
 
     #[test]
+    fn test_render_qrec_ptes() {
+        let g17p = ok!(chip::lookup_by_id(0x8140));
+        assert_eq!(chip::PAGE_SIZE, 0x4000);
+        assert_eq!(fw::SKSM_RENDER_QUEUE_SIZE, 7 * chip::PAGE_SIZE);
+        let base = 0x1_0000_0000;
+        let pages: [u64; 7] = core::array::from_fn(|i| 0x4000_0000 + i as u64 * 0x4000);
+        let m5 = chip::CHIPS.iter().filter(|s| s.is_m5_family());
+        for spec in Iterator::chain(core::iter::once(g17p), m5) {
+            let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+            ok!(pt.map_fw_pages_with(base, &pages, |i| fw::render_queue_pte(spec, i)));
+            for (i, phys) in pages.into_iter().enumerate() {
+                let expected = if spec.chip_id == 0x8140 && i < 2 {
+                    uat::PTE_FW_CACHED_RW
+                } else {
+                    uat::PTE_FW_SHARED_RW
+                };
+                assert_eq!(
+                    pt.lookup(base + i as u64 * 0x4000),
+                    uat::encode_fw_pte(phys, expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_cached_qrec_release_fence() {
+        let mut pool = fw::FwPoolInner::default();
+        let family = CachedFamily::Qrec;
+        let fence = fw::devctl_fence(255);
+        for poisoned in [true, false] {
+            assert!(pool.reserve_cached(family, fw::SKSM_RENDER_QUEUE_SIZE));
+            pool.retain(fw::RetainedFwObj::kunit_entry(family, fence, poisoned));
+        }
+        assert!(pool.take_ctx(u64::MAX).is_none());
+        // Even a later release cannot substitute for observing the return fence.
+        assert!(pool.take_qrec(fence - 1, fence + 1).is_none());
+        // A release before or at the fence, or a later post still in flight, is insufficient.
+        assert!(pool.take_qrec(fence + 1, fence - 1).is_none());
+        assert!(pool.take_qrec(fence + 1, fence).is_none());
+        let (prod, posted) = ok!(fw::devctl_try_advance(0, 0, fence));
+        let consumed = fw::devctl_witnessed(prod, prod, posted);
+        assert_eq!(ok!(pool.take_qrec(consumed, posted)).kunit_fence(), fence);
+        assert!(pool.take_qrec(u64::MAX, u64::MAX).is_none());
+        assert_eq!(pool.stats.qrec_retained, 1);
+    }
+
+    #[test]
+    fn test_cached_qrec_churn() {
+        let mut pool = fw::FwPoolInner::default();
+        let family = CachedFamily::Qrec;
+        let size = fw::SKSM_RENDER_QUEUE_SIZE;
+        assert!(pool.reserve_cached(family, size));
+        pool.stats.allocated(family, true);
+        for cycle in 0..128 {
+            let fence = fw::devctl_fence(cycle * 2);
+            pool.retain(fw::RetainedFwObj::kunit_entry(family, fence, false));
+            assert!(pool.take_qrec(fence, fence).is_none());
+            let entry = ok!(pool.take_qrec(fence + 1, fence + 1));
+            assert_eq!(entry.kunit_fence(), fence);
+            assert_eq!(pool.cached.total_objs, 1);
+            assert_eq!(pool.stats.qrec_retained, 0);
+        }
+        assert_eq!(pool.stats.qrec_fresh, 1);
+        assert_eq!(pool.stats.qrec_reused, 128);
+        assert_eq!(pool.stats.qrec_uncached, 0);
+
+        // With no flush even a full pool can retain every outstanding object.
+        for _ in 1..fw::FW_CACHED_QREC_MAX {
+            assert!(pool.reserve_cached(family, size));
+        }
+        for _ in 0..fw::FW_CACHED_QREC_MAX {
+            pool.retain(fw::RetainedFwObj::kunit_entry(family, 300, false));
+        }
+        assert!(!pool.reserve_cached(family, size));
+        assert!(pool.take_qrec(400, 300).is_none());
+        assert_eq!(pool.stats.qrec_retained, fw::FW_CACHED_QREC_MAX);
+        assert_eq!(pool.cached.desc_bytes, 0);
+        assert_eq!(pool.cached.ctx_count, 0);
+        pool.cached.mark_released();
+        assert!(!pool.reserve_cached(family, size));
+        assert!(pool.take_qrec(400, 400).is_none());
+    }
+
+    #[test]
     fn test_cached_ctx_churn() {
         let mut pool = fw::FwPoolInner::default();
         for _ in 0..128 {
             let entry = match pool.take_ctx(0) {
                 Some(entry) => entry,
                 None => {
-                    let cached = pool.reserve_cached(true, 0xc000);
-                    pool.stats.allocated(true, cached);
+                    let cached = pool.reserve_cached(CachedFamily::Context, 0xc000);
+                    pool.stats.allocated(CachedFamily::Context, cached);
                     assert!(cached);
-                    fw::RetainedFwObj::kunit_entry(true, 0, false)
+                    fw::RetainedFwObj::kunit_entry(CachedFamily::Context, 0, false)
                 }
             };
             assert_eq!(pool.stats.ctx_retained, 0);
@@ -166,8 +290,12 @@ mod tests {
     fn test_cached_ctx_fence_order() {
         let mut pool = fw::FwPoolInner::default();
         for fence in [12, 10, 9] {
-            assert!(pool.reserve_cached(true, 0xc000));
-            pool.retain(fw::RetainedFwObj::kunit_entry(true, fence, false));
+            assert!(pool.reserve_cached(CachedFamily::Context, 0xc000));
+            pool.retain(fw::RetainedFwObj::kunit_entry(
+                CachedFamily::Context,
+                fence,
+                false,
+            ));
         }
         assert!(pool.take_ctx(8).is_none());
         assert_eq!(pool.stats.ctx_fence_pending, 1);
@@ -183,8 +311,8 @@ mod tests {
     #[test]
     fn test_cached_ctx_poison() {
         let mut pool = fw::FwPoolInner::default();
-        assert!(pool.reserve_cached(true, 0xc000));
-        let killed = fw::RetainedFwObj::kunit_entry(true, 0, true);
+        assert!(pool.reserve_cached(CachedFamily::Context, 0xc000));
+        let killed = fw::RetainedFwObj::kunit_entry(CachedFamily::Context, 0, true);
         assert_eq!(killed.kunit_fence(), u64::MAX);
         pool.retain(killed);
         assert!(pool.take_ctx(u64::MAX).is_none());
@@ -197,13 +325,17 @@ mod tests {
     fn test_cached_ctx_excludes_descriptors() {
         let mut pool = fw::FwPoolInner::default();
         // A descriptor of exactly the context size still cannot be reused.
-        let cached = pool.reserve_cached(false, 0xc000);
+        let cached = pool.reserve_cached(CachedFamily::Descriptor, 0xc000);
         assert!(cached);
-        pool.stats.allocated(false, cached);
-        pool.retain(fw::RetainedFwObj::kunit_entry(false, 0, false));
-        let cached = pool.reserve_cached(false, fw::FW_CACHED_DESC_MAX_BYTES);
+        pool.stats.allocated(CachedFamily::Descriptor, cached);
+        pool.retain(fw::RetainedFwObj::kunit_entry(
+            CachedFamily::Descriptor,
+            0,
+            false,
+        ));
+        let cached = pool.reserve_cached(CachedFamily::Descriptor, fw::FW_CACHED_DESC_MAX_BYTES);
         assert!(!cached);
-        pool.stats.allocated(false, cached);
+        pool.stats.allocated(CachedFamily::Descriptor, cached);
         assert!(pool.take_ctx(u64::MAX).is_none());
         assert_eq!(pool.stats.desc_fresh, 1);
         assert_eq!(pool.stats.desc_uncached, 1);
@@ -668,6 +800,42 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_submission_history() {
+        use fw::m5_history_slot as slot;
+
+        let hz = 1_000_000_000;
+        assert_eq!(qos::firmware_time(hz, hz), 24_000_000);
+        assert_eq!(slot(1_041_666, hz, 100_000, 4), Some(0));
+        assert_eq!(slot(1_041_667, hz, 100_000, 4), Some(1));
+        assert_eq!(slot(4_166_667, hz, 100_000, 4), Some(0));
+        assert_eq!(slot(25_000, 24_000_000, 100_000, 4), Some(1));
+        assert_eq!(slot(25_000, 0, 100_000, 4), None);
+        assert_eq!(slot(hz, hz, 0, 4), None);
+        assert_eq!(slot(1_041_667, hz, 100_000, 1), None);
+    }
+
+    #[test]
+    fn test_sksm_ring_ptes() {
+        let single = ok!(chip::lookup_by_id(0x6040));
+        assert_eq!(
+            fw::sksm_ring_ptes(single),
+            (uat::PTE_FW_SHARED_RW, uat::PTE_GPU_FW_SHARED_RW)
+        );
+        assert_eq!(fw::render_queue_pte(single, 0), uat::PTE_FW_SHARED_RW);
+        let g17p = ok!(chip::lookup_by_id(0x8140));
+        assert_eq!(
+            fw::sksm_ring_ptes(g17p),
+            (uat::PTE_FW_CACHED_RW, uat::PTE_FW_CACHED_RW)
+        );
+        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
+            assert_eq!(
+                fw::sksm_ring_ptes(spec),
+                (uat::PTE_FW_CACHED_RW, uat::PTE_GPU_FW_SHARED_RW)
+            );
+        }
+    }
+
+    #[test]
     fn test_uat_pte_encoding_and_slc() {
         let rw = uat::encode_user_pte(
             0x4000_0000,
@@ -784,6 +952,27 @@ mod tests {
             ]),
             5
         );
+    }
+
+    #[test]
+    fn test_vm_bind_break_before_make() {
+        let mut pt = ok!(uat::PgTable::new(core::ptr::null_mut()));
+        let mut breaks = vm::BindBreaks::default();
+        let prot = uapi::drm_aurora_vm_bind_prot_DRM_AURORA_VM_PROT_READ;
+        let pg = 0x4000;
+        let va = 0x200_0000 - pg;
+        ok!(pt.prepare(va, 3 * pg));
+        assert_eq!(breaks.clear(&mut pt, va, 3 * pg, false), None);
+        pt.write_user(va, 3 * pg, prot, |_| 0x4000_0000);
+        assert_eq!(breaks.clear(&mut pt, va, 2 * pg, false), Some((va, 2 * pg)));
+        assert_eq!(pt.lookup(va), 0);
+        assert_eq!(pt.lookup(va + pg), 0);
+        assert_ne!(pt.lookup(va + 2 * pg), 0);
+        pt.write_user(va, 2 * pg, prot, |_| 0x5000_0000);
+        assert_eq!(pt.lookup(va) & uat::PTE_ADDR_MASK, 0x5000_0000);
+        assert_eq!(breaks.clear(&mut pt, va, pg, true), None);
+        assert_eq!(breaks.clear(&mut pt, va, pg, false), Some((va, pg)));
+        assert_eq!(breaks.clear(&mut pt, va, pg, false), None);
     }
 
     #[test]
@@ -1610,6 +1799,7 @@ mod tests {
             ts_start_va: 0xffff_fc20_0090_0000,
             ts_end_va: 0xffff_fc20_0090_0008,
             qid: 32,
+            channel_index: 0,
             context_id: 6,
             context_generation: 1,
             kick_ts: 1,
@@ -1656,6 +1846,7 @@ mod tests {
             fs_usage_fw_va: 0xffff_fc20_0033_8000,
             timestamp_va: 0xffff_fc20_0034_0000,
             ta_qid: 0,
+            render_channel: 0,
             fs_qid: 1,
             ta_desc_low_va: 0x71_0008_0000,
             fs_desc_low_va: 0x71_0008_4000,
@@ -1672,6 +1863,7 @@ mod tests {
             sgx_210c: 0,
             num_clusters: 1,
             fragment_busy: false,
+            fs_aux_control: 3,
             ta_notify: true,
             work_state_word: 0x40,
             ta_ids: 0x5_0000_0007,
@@ -1711,9 +1903,15 @@ mod tests {
         for (kc, exp_ord, exp_pred, exp_curr) in
             [(0u32, 1u32, 1u32, 1u32), (1, 2, 1, 2), (2, 3, 2, 3)]
         {
+            // Primary, first sibling, then primary again.
+            let channel_index = kc % 2;
+            let local = u64::from(kc / 2);
+            let shared = u64::from(kc);
+            assert_eq!(queue::compute_kick_count(false, shared, local), kc / 2);
             let args = cmd::SksmComputeArgs {
+                channel_index,
                 kick_ts: u64::from(kc) + 1,
-                kick_count: kc,
+                kick_count: queue::compute_kick_count(true, shared, local),
                 parent_pipelined: kc == 0,
                 stamp_val: (kc + 1) * 0x100,
                 ..compute_args()
@@ -1723,6 +1921,7 @@ mod tests {
             assert_eq!(rd32(&d, 0xf20), exp_pred);
             assert_eq!(rd64(&d, 0xf68), u64::from(exp_curr));
             assert_eq!(rd32(&d, 0xf70), exp_ord);
+            assert_eq!(rd32(&d, 0xf58), channel_index);
         }
         let margs = cmd::SksmComputeArgs {
             matrix_ops: true,
@@ -2051,10 +2250,13 @@ mod tests {
             /* The TA command names its pair's cluster at +0x1c, after the PB slot (stock
              * `ta_word_a`). */
             let paired = cmd::SksmRenderArgs {
+                render_channel: 1,
                 cluster_affinity: 1,
                 ..rargs
             };
             cmd::encode_sksm_render_m5(&mut ta, &mut fs, &paired);
+            assert_eq!(rd64(&ta, 0x8be), 1);
+            assert_eq!(rd64(&fs, 0x2158), 1);
             assert_eq!(rd64(&ta, 0x18), 2 | (1 << 32));
             /* A task-stage render binds the mesh rendering buffer right after 0x10799: one more
              * register (stock `tiling_with_scratch_into`). */
@@ -2165,6 +2367,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_m5_publication_and_compute_stamps() {
+        use fence::m5_compute_stamp as done;
+
+        for raw in [0x100, 0x201, 0x2ff, 0x301, 0x8000_0200] {
+            assert!(!target::stamp_passed(raw, 0x200, true));
+            assert_eq!(done(raw, 1), 1);
+        }
+        assert!(target::stamp_passed(0x201, 0x200, false));
+        assert!(target::stamp_passed(0, 0xffff_ff00, true));
+        assert_eq!(done(0x200, 1), 2);
+        assert_eq!(done(0x300, 1), 3);
+        assert_eq!(done(1, 0xff_ffff), 0xff_ffff);
+        assert_eq!(done(0, 0xff_ffff), 0);
+        assert_eq!(done(0x100, 0x100_0000), 1);
+        /* Idle/post-quarantine graphs have None target and drain regardless of stale stamps. */
+        assert!(queue::target_stamp_drained(0x8000_0000, None, true));
+        assert!(queue::target_stamp_drained(0x201, None, true));
+        /* Wrapped target 0 still requires an aligned, covering hardware stamp on M5. */
+        assert!(!queue::target_stamp_drained(0x8000_0000, Some(0), true));
+        assert!(!queue::target_stamp_drained(0x201, Some(0), true));
+        assert!(queue::target_stamp_drained(0, Some(0), true));
+    }
+
+    #[test]
+    fn test_m5_render_stamp() {
+        use fence::m5_render_stamp as done;
+
+        assert_eq!(done(0x200, 0x201, 1), 1);
+        assert_eq!(done(0x2ff, 0x200, 1), 1);
+        assert_eq!(done(0x100, 0x200, 1), 1);
+        assert_eq!(done(0x200, 0x300, 1), 2);
+        assert_eq!(done(0x300, 0x200, 1), 2);
+        assert_eq!(done(0, 0xffff_ff00, 0xff_fffe), 0xff_ffff);
+        assert_eq!(done(0, 0x100, 0xff_ffff), 0);
+        assert_eq!(done(0x100, 0x100, 0x100_0000), 1);
+        assert_eq!(done(0x8000_0200, 0x200, 1), 1);
+    }
+
     /// M5 render commands go through templates as stock's (g17/fw/m5/render_template.rs): a
     /// pass's first render is encoded in full, its next one admits the template once a patched
     /// copy matched a full encode, and a slot holding it then gets exactly stock's per-render
@@ -2239,6 +2480,7 @@ mod tests {
                 stamp_val: 0x100 + n as u32,
                 num_clusters: 2,
                 fragment_busy: n % 2 == 1,
+                fs_aux_control: if n % 2 == 1 { 0 } else { 3 },
                 work_state_word: 0x40 + n as u32,
                 ta_ids: 0x5_0000_0007 + (n << 32),
                 fs_ids: 0x5_0000_0006 + (n << 32),
@@ -2361,8 +2603,8 @@ mod tests {
                 fs0 + 0xa0,
                 &[
                     0x15381, 0x153b9, 0x15371, 0x16098, 0x15301, 0x15309, 0x15311, 0x16429,
-                    0x16060, 0x16461, 0x16090, 0x160e0, 0x01499, 0x0a341, 0x1ca28, 0x10211,
-                    0x10420, 0x14080,
+                    0x16060, 0x16461, 0x16090, 0x160e0, 0x01499, 0x0a341, 0x1ca28, 0x0a741,
+                    0x10211, 0x10420, 0x14080,
                 ],
             ),
             (fs0 + 0x7c0, &[0x15381, 0x153b9]),
@@ -4305,7 +4547,7 @@ mod tests {
                 check(&lay.client_ranges(), &lay.lower_ranges());
             }
             for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
-                let lay = queue::SksmRenderLayout::new(is_m5, pair);
+                let lay = queue::SksmRenderLayout::new(cmd::PbLayout::new(is_m5, 24 << 30), pair);
                 check(&lay.client_ranges(), &lay.lower_ranges());
                 let (n, blk, stride) = lay.tvb_geometry();
                 assert!(n >= 1 && blk as u64 <= stride);
@@ -4356,9 +4598,8 @@ mod tests {
          * after a run (four compute and three render graphs, all clients gone). An M5 render
          * graph no longer holds a pool (64 MiB of blocks, an 8 MiB directory and a 16 KiB block
          * list, 73,744 KiB): its owners' pools are built to their plans and go with them. Its
-         * TVB is stock's 16 MiB floor (`cmd::M5_TVB_BLOCKS`), 8 MiB more than the 8 MiB TVB of
-         * that measurement (18,784 KiB). */
-        for (is_m5, compute_kib, render_kib) in [(true, 40_976, 26_976), (false, 23_616, 55_456)] {
+         * TVB backing grows with the block count. The other objects use 10,592 KiB. */
+        for (is_m5, compute_kib, render_kib) in [(true, 40_976, 35_168), (false, 23_616, 55_456)] {
             for qid in 32..64u32 {
                 assert_eq!(
                     queue::SksmComputeLayout::new(is_m5, qid).pinned_bytes(),
@@ -4367,7 +4608,8 @@ mod tests {
             }
             for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
                 assert_eq!(
-                    queue::SksmRenderLayout::new(is_m5, pair).pinned_bytes(),
+                    queue::SksmRenderLayout::new(cmd::PbLayout::new(is_m5, 24 << 30), pair)
+                        .pinned_bytes(),
                     render_kib * 1024
                 );
             }
@@ -4470,6 +4712,195 @@ mod tests {
     }
 
     #[test]
+    fn test_tvb_firmware_step_and_budget() {
+        for (m5, slots, bytes) in [
+            (true, cmd::PbLayout::new(true, 24 << 30).slots, 0x80000u64),
+            (false, cmd::G17P_PB_BLOCK_SLOTS, 0x20000),
+        ] {
+            let layout = tvb::Layout::new(cmd::PbLayout::new(m5, 24 << 30));
+            let limit = 128 << 20;
+            let room = limit - limit / 8;
+            assert_eq!(layout.step(48, room - 10 * bytes, limit), 10);
+            assert_eq!(layout.step(48, room - 10 * bytes + 1, limit), 0);
+            assert_eq!(layout.step(48, u64::MAX, limit), 0);
+            assert_eq!(layout.step(48, 0, 0), 10);
+            assert_eq!(layout.step(slots - 4, room - 3 * bytes, limit), 3);
+            assert_eq!(layout.step(slots - 1, 0, limit), 0);
+            assert_eq!(layout.step(slots, 0, limit), 0);
+        }
+    }
+
+    #[test]
+    fn test_tvb_firmware_append() {
+        for (m5, size, slots, table, control, stride) in [
+            (
+                true,
+                cmd::PbLayout::new(true, 24 << 30).bytes(),
+                cmd::PbLayout::new(true, 24 << 30).slots,
+                0x4000,
+                0x300,
+                17u32,
+            ),
+            (false, 0x48000, 0xd1a, 0x40000, 0x20000, 5),
+        ] {
+            let layout = tvb::Layout::new(cmd::PbLayout::new(m5, 24 << 30));
+            let gva = target::target_arena_start(m5);
+            let first = ((gva - 0x10_0000_0000) / 0x8000) as u32;
+            let mut words: KVVec<u32> = ok!(KVVec::with_capacity(size / 4, GFP_KERNEL));
+            ok!(words.resize(size / 4, 0xfeed_beef, GFP_KERNEL));
+            let total = slots - 3;
+            let before = [total, total, total - 8];
+            let after = [total, total, total - 2];
+            for (i, word) in after.iter().enumerate() {
+                *ok!(words.get_mut(control / 4 + i)) = *word as u32;
+            }
+            let pb = fw::FwObj::kunit_view(words.as_mut_ptr().cast(), size, true);
+            let mut extensions = ok!(KVec::with_capacity(1, GFP_KERNEL));
+            let mut pending = Some(gva);
+            let append = ok!(layout.plan(before, after, gva, 10));
+            assert!(append.commit(&pb, &mut pending, &mut extensions));
+            assert!(pending.is_none());
+            assert_eq!(extensions.first(), Some(&gva));
+            assert_eq!(words[control / 4], 7);
+            assert_eq!(words[control / 4 + 1], 7);
+            assert_eq!(words[control / 4 + 2], after[2] as u32);
+            for i in 0..10 {
+                let slot = (total + i) % slots;
+                assert_eq!(words[table / 4 + slot * 2], first + i as u32 * stride);
+                assert_eq!(words[table / 4 + slot * 2 + 1], 0);
+            }
+            // No writes to the adjacent blocks, firmware's page list or PB state.
+            for at in [
+                table + 7 * 8,
+                table + (total - 1) * 8,
+                0x8000,
+                0x34,
+                0x3c,
+                0x40,
+                0x54,
+            ] {
+                assert_eq!(words[at / 4], 0xfeed_beef);
+            }
+        }
+    }
+
+    #[test]
+    fn test_tvb_firmware_request_identity() {
+        let mut req = fw::TvbGrowReq {
+            token: 52,
+            vm_slot: 7,
+            buffer_slot: 3,
+            counter: 0x1234,
+            subpipe: 2,
+            halt_count: 0x1_0000_0003,
+        };
+        assert!(req.current(true, req.halt_count));
+        assert!(!req.current(false, req.halt_count));
+        assert!(!req.current(true, req.halt_count + 1));
+        assert_eq!(tvb::pair(3), Some(1));
+        for slot in [0, 1, 2 + fw::SKSM_RENDER_GRAPH_SLOTS as u32, u32::MAX] {
+            assert!(tvb::pair(slot).is_none());
+        }
+        assert!(req.matches(52, 7));
+        assert!(!req.matches(52, 8));
+        assert!(!req.matches(53, 7));
+        req.vm_slot = -1;
+        assert!(req.matches(52, 8));
+        assert!(!req.matches(53, 8));
+        for grew in [true, false] {
+            let mut reply = [0u8; 64];
+            req.reply(&mut reply, grew);
+            let expected = [
+                abi::DEVCTL_TVB_GROW_REPLY,
+                u32::from(grew),
+                3,
+                u32::MAX,
+                0x1234,
+                2,
+                3,
+                1,
+            ];
+            for (i, word) in expected.into_iter().enumerate() {
+                assert_eq!(&reply[4 * i..4 * i + 4], &word.to_le_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn test_tvb_firmware_unknown_and_backpressure() {
+        let mut queue = ok!(KBox::new(fw::TvbGrowQueue::new(), GFP_KERNEL));
+        let mut req = fw::TvbGrowReq {
+            buffer_slot: 2,
+            vm_slot: -1,
+            ..Default::default()
+        };
+        assert!(queue.owner(req).is_none());
+        req.buffer_slot = u32::MAX;
+        assert!(queue.owner(req).is_none());
+        for counter in 0..31 {
+            req.counter = counter;
+            assert!(queue.enqueue(req));
+            assert!(queue.enqueue(req));
+        }
+        req.counter = 31;
+        #[repr(align(8))]
+        struct Slot(abi::FwEventRecord);
+        let mut record = Slot(abi::FwEventRecord {
+            tag: abi::EVENT_TAG_TVB_GROW.to_le(),
+            words: [0; 17],
+        });
+        record.0.words[2] = req.counter.to_le();
+        let mut cons = 255;
+        let mut consumer = 255u32.to_le();
+        for full in [true, false] {
+            // SAFETY: the aligned slot and cursor are private to this test.
+            let event = unsafe {
+                fw::take_event(&record.0, &mut consumer, &mut cons, false, |r| {
+                    queue.enqueue(r)
+                })
+            };
+            assert_eq!(event.is_none(), full);
+            assert_eq!(cons, if full { 255 } else { 0 });
+            assert_eq!(u32::from_le(consumer), cons);
+            if full {
+                assert!(queue.finish());
+            }
+        }
+        assert!(!queue.finish());
+    }
+
+    #[test]
+    fn test_tvb_firmware_race_rollback() {
+        for m5 in [true, false] {
+            let layout = tvb::Layout::new(cmd::PbLayout::new(m5, 24 << 30));
+            let gva = target::target_arena_start(m5);
+            let before = [48, 48, 40];
+            // Consumption is allowed up to committed. Neither a second publisher
+            // nor a rewind of the read cursor can inherit this reservation.
+            assert!(layout.plan(before, [48, 48, 48], gva, 10).is_some());
+            for after in [[49, 49, 40], [48, 47, 40], [48, 48, 39], [48, 48, 49]] {
+                assert!(layout.plan(before, after, gva, 10).is_none());
+            }
+            assert!(layout.plan([1, 1, 2], [1, 1, 2], gva, 1).is_none());
+            assert!(layout
+                .plan(before, before, target::target_arena_end(m5), 1)
+                .is_none());
+            // Losing the reserved backing slot leaves the mapping with the rollback
+            // guard and no published entry, even with an otherwise valid append.
+            let mut words: KVVec<u32> = ok!(KVVec::with_capacity(0x48000 / 4, GFP_KERNEL));
+            ok!(words.resize(0x48000 / 4, 0, GFP_KERNEL));
+            let pb = fw::FwObj::kunit_view(words.as_mut_ptr().cast(), 0x48000, true);
+            let mut extensions = KVec::new();
+            let mut pending = Some(gva);
+            let append = ok!(layout.plan(before, before, gva, 10));
+            assert!(!append.commit(&pb, &mut pending, &mut extensions));
+            assert_eq!(pending, Some(gva));
+            assert!(extensions.is_empty());
+            assert!(words.iter().all(|&v| v == 0));
+        }
+    }
+
+    #[test]
     fn test_pb_growth_matches_stock() {
         use crate::abi::put_u32;
         use cmd::{
@@ -4489,7 +4920,7 @@ mod tests {
             ok!(out.resize(BYTES, 0, GFP_KERNEL));
             cmd::encode_sksm_pb_graph(
                 &mut out,
-                false,
+                cmd::PbLayout::new(false, 24 << 30),
                 0xffff_fe00_0010_0000,
                 0x10_0200_0000,
                 0x10_0202_0000,
@@ -4619,19 +5050,44 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_tvb_chunks() {
+        let mut chunks = [0; 3];
+        let mut i = 0;
+        ok!(queue::tvb_chunks(145, true, |n| {
+            chunks[i] = n;
+            i += 1;
+            Ok(())
+        }));
+        assert_eq!(chunks, [64, 64, 17]);
+        for err in [ENOMEM, ENOSPC, EIO] {
+            let mut made = 0;
+            let result = queue::tvb_chunks(145, true, |n| {
+                if made != 0 {
+                    return Err(err);
+                }
+                made += n;
+                Ok(())
+            });
+            assert_eq!(made, 64);
+            assert_eq!(result, if err == EIO { Err(err) } else { Ok(()) });
+            assert_eq!(queue::tvb_chunks(64, true, |_| Err(err)), Err(err));
+        }
+    }
+
+    #[test]
     fn test_m5_tvb_initial_size_and_pb_header() {
         let rd = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
         let slice = queue::sksm_render_compact_slice(true);
-        /* Every M5 render graph starts with stock's 16 MiB heap floor: 32 blocks of 512 KiB at a
+        /* Every M5 render graph starts with 48 blocks of 512 KiB at a
          * 544 KiB stride (32 KiB guards), inside its own slice; G17P is unchanged. */
         for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
-            let lay = queue::SksmRenderLayout::new(true, pair);
-            assert_eq!(lay.tvb_geometry(), (32, 0x80000, 0x88000));
-            assert_eq!(lay.tvb_bytes(), 16 << 20);
+            let lay = queue::SksmRenderLayout::new(cmd::PbLayout::new(true, 24 << 30), pair);
+            assert_eq!(lay.tvb_geometry(), (48, 0x80000, 0x88000));
+            assert_eq!(lay.tvb_bytes(), 24 << 20);
             let (va, len) = lay.range(queue::RendObj::Tvb);
             let base = queue::SKSM_RENDER_COMPACT_BASE + u64::from(pair) * slice;
             assert_eq!(va, base + 0x01c0_0000);
-            assert_eq!(len, 31 * 0x88000 + 0x80000);
+            assert_eq!(len, 47 * 0x88000 + 0x80000);
             assert!(va + len <= base + slice);
             /* Nothing else of the graph's slice lies in its TVB. */
             for &(o, n) in lay.client_ranges().iter() {
@@ -4640,27 +5096,32 @@ mod tests {
                 }
             }
             assert_eq!(
-                queue::SksmRenderLayout::new(false, pair).tvb_geometry(),
+                queue::SksmRenderLayout::new(cmd::PbLayout::new(false, 24 << 30), pair)
+                    .tvb_geometry(),
                 (48, 0x20000, 0x28000)
             );
         }
-        assert_eq!(cmd::M5_PB_CAPACITY, 231);
-        assert_eq!(cmd::M5_PB_NORMAL_BLOCKS, 77);
+        let layout = cmd::PbLayout::new(true, 24 << 30);
+        assert_eq!((layout.slots, layout.slots / 3), (2475, 825));
+        assert_eq!((layout.pages_off, layout.page_bytes), (0xc000, 0x28000));
+        assert_eq!(cmd::PbLayout::new(true, 16 << 30).slots, 1650);
+        assert_eq!(cmd::PbLayout::new(true, u64::MAX).slots, 2673);
+        assert_eq!(cmd::PbLayout::new(true, 0).slots, 165);
 
-        /* The PB graph of a fresh 32-block heap, whatever the memory held before. */
+        /* The PB graph of a fresh 48-block heap, whatever the memory held before. */
         let n = cmd::M5_TVB_BLOCKS;
         let mut blocks = [0u64; 48];
         for (i, b) in blocks.iter_mut().take(n).enumerate() {
             *b = 0x10_03c0_0000 + (i as u64) * 0x88000;
         }
-        let mut pb: KVVec<u8> = ok!(KVVec::with_capacity(0xc000, GFP_KERNEL));
-        ok!(pb.resize(0xc000, 0xee, GFP_KERNEL));
+        let mut pb: KVVec<u8> = ok!(KVVec::with_capacity(layout.bytes(), GFP_KERNEL));
+        ok!(pb.resize(layout.bytes(), 0xee, GFP_KERNEL));
         cmd::encode_sksm_pb_graph(
             &mut pb,
-            true,
+            layout,
             0xffff_fe00_0010_0000,
             0x10_0200_0000,
-            0x10_0202_0000,
+            0x10_0203_0000,
             0xffff_fe00_0020_0000,
             &*ok!(blocks.get(..n)),
             0x10_0204_0000,
@@ -4668,14 +5129,14 @@ mod tests {
             3,
         );
         let pages = (n * 16) as u32;
-        assert_eq!(rd(&pb, 0x30), 0x4000); /* page list bytes */
+        assert_eq!(rd(&pb, 0x30), 0x28000); /* page list bytes */
         assert_eq!(rd(&pb, 0x34), pages);
-        assert_eq!(rd(&pb, 0x38), 231); /* capacity */
+        assert_eq!(rd(&pb, 0x38), 2475); /* capacity */
         assert_eq!(rd(&pb, 0x3c), n as u32);
         assert_eq!(rd(&pb, 0x54), pages - 1);
         assert_eq!(rd(&pb, 0x58), 0x80000);
-        assert_eq!(rd(&pb, 0x7c), 231 * 16); /* maximum */
-        assert_eq!(rd(&pb, 0x80), 77 * 16); /* normal maximum */
+        assert_eq!(rd(&pb, 0x7c), 2475 * 16); /* maximum */
+        assert_eq!(rd(&pb, 0x80), 825 * 16); /* normal maximum */
         /* The heap is below the normal maximum, and the page list holds the maximum. */
         assert!(rd(&pb, 0x34) < rd(&pb, 0x80) && rd(&pb, 0x80) < rd(&pb, 0x7c));
         assert!(rd(&pb, 0x7c) as usize * 4 <= rd(&pb, 0x30) as usize);
@@ -4686,9 +5147,9 @@ mod tests {
         assert_eq!(rd(&pb, 0x360), 1);
         /* Block table and page list name exactly the heap's blocks; every other slot of the
          * capacity is zero. */
-        for slot in 0..231usize {
+        for slot in 0..layout.slots {
             let first = if slot < n {
-                ((blocks[slot] - 0x10_0000_0000) / 0x8000) as u32
+                ((*ok!(blocks.get(slot)) - 0x10_0000_0000) / 0x8000) as u32
             } else {
                 0
             };
@@ -4696,57 +5157,77 @@ mod tests {
             assert_eq!(rd(&pb, 0x4000 + slot * 8 + 4), 0);
             for p in 0..16usize {
                 let want = if slot < n { first + p as u32 } else { 0 };
-                assert_eq!(rd(&pb, 0x8000 + (slot * 16 + p) * 4), want);
+                assert_eq!(rd(&pb, layout.pages_off + (slot * 16 + p) * 4), want);
             }
         }
         /* The bytes past the capacity, to the graph's end, are zero too. */
-        assert!(pb[0x8000 + 231 * 16 * 4..].iter().all(|&b| b == 0));
-        assert!(pb[0x4000 + 231 * 8..0x8000].iter().all(|&b| b == 0));
+        assert!(pb[layout.pages_off + 2475 * 16 * 4..]
+            .iter()
+            .all(|&b| b == 0));
+        assert!(pb[0x4000 + 2475 * 8..layout.pages_off]
+            .iter()
+            .all(|&b| b == 0));
     }
 
     #[test]
     fn test_m5_idle_growth() {
         const BASE: usize = cmd::M5_TVB_BLOCKS;
         const N: u32 = BASE as u32;
-        const SLOTS: u32 = cmd::M5_PB_CAPACITY as u32;
-        assert!(cmd::m5_idle_inventory([N, N, 0, 0]));
-        assert!(cmd::m5_idle_inventory([1, 1, SLOTS + 1 - N, 0]));
+        const LAYOUT: cmd::PbLayout = cmd::PbLayout::new(true, 24 << 30);
+        const SLOTS: u32 = LAYOUT.slots as u32;
+        assert_eq!(LAYOUT.m5_idle_target(384, BASE), None);
+        assert_eq!(LAYOUT.m5_idle_target(385, BASE), Some(73));
+        assert_eq!(LAYOUT.m5_idle_target(512, BASE), Some(96));
+        assert_eq!(LAYOUT.m5_idle_target(768, 96), None);
+        assert_eq!(LAYOUT.m5_idle_target(769, 96), Some(145));
+        assert_eq!(LAYOUT.m5_idle_target(u32::MAX, 145), Some(825));
+        assert_eq!(LAYOUT.m5_idle_target(u32::MAX, 825), None);
+        assert!(LAYOUT.m5_idle_inventory([N, N, 0, 0], BASE));
+        assert!(LAYOUT.m5_idle_inventory([N, N, 1, 0], BASE));
+        assert!(LAYOUT.m5_idle_inventory([1, 1, SLOTS + 1 - 96, 0], 96));
+        assert!(LAYOUT.m5_idle_inventory([1, 1, SLOTS + 1 - N, 0], BASE));
         for invalid in [
             [N, N - 1, 0, 0],
             [N, N, 0, 1],
-            [N, N, 1, 0],
+            [N, N, SLOTS - 1, 0],
             [N, N, SLOTS, 0],
             [SLOTS, SLOTS, SLOTS - N, 0],
         ] {
-            assert!(!cmd::m5_idle_inventory(invalid));
+            assert!(!LAYOUT.m5_idle_inventory(invalid, BASE));
         }
-        let mut pb: KVVec<u8> = ok!(KVVec::with_capacity(0xc000, GFP_KERNEL));
-        ok!(pb.resize(0xc000, 0, GFP_KERNEL));
-        let (h, list) = pb.split_at_mut(0x8000);
+        let mut pb: KVVec<u8> = ok!(KVVec::with_capacity(LAYOUT.bytes(), GFP_KERNEL));
+        ok!(pb.resize(LAYOUT.bytes(), 0, GFP_KERNEL));
+        let (h, list) = pb.split_at_mut(LAYOUT.pages_off);
         let rd = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
-        // Reuse the same lists on pool return to catch stale extension addresses.
-        for (extra, read, n, total) in
-            [(Some(0x10_8200_0000), 200, 77usize, 46), (None, 0, BASE, N)]
-        {
-            let (cursor, pages) =
-                cmd::m5_idle_heap(h, 0x10_03c0_0000, extra, 0x88000, read, |i, page| {
-                    abi::put_u32(list, i * 4, page)
-                });
+        // Wrap, append two separately mapped extensions and return to the pool.
+        for (blocks, gva, read, n, total) in [
+            (0, 0x10_03c0_0000, 2452, BASE, 25),
+            (BASE, 0x10_8200_0000, 2452, 96, 73),
+            (96, 0x10_a000_0000, 2452, 825, 802),
+            (0, 0x10_03c0_0000, 0, BASE, N),
+        ] {
+            let addresses = (0..n - blocks).map(|i| gva + i as u64 * 0x88000);
+            let (cursor, pages) = LAYOUT.m5_idle_heap(h, blocks, addresses, read, |i, page| {
+                abi::put_u32(list, i * 4, page)
+            });
+            abi::put_u32(h, 0x300, cursor);
             assert_eq!((cursor, pages), (total, n as u32 * 16));
             assert_eq!(
                 [rd(h, 0x34), rd(h, 0x3c), rd(h, 0x40), rd(h, 0x54)],
                 [pages, total, read as u32, pages - 1]
             );
-            for i in 0..231 {
+            for i in 0..LAYOUT.slots {
                 let first = if i < BASE {
                     0x780 + i * 17
-                } else if i < n {
+                } else if i >= n {
+                    0
+                } else if i < 96 {
                     0x10400 + (i - BASE) * 17
                 } else {
-                    0
+                    0x14000 + (i - 96) * 17
                 };
-                assert_eq!(rd(h, 0x4000 + (read + i) % 231 * 8), first as u32);
-                if i < cmd::M5_PB_NORMAL_BLOCKS {
+                assert_eq!(rd(h, 0x4000 + (read + i) % LAYOUT.slots * 8), first as u32);
+                if i < LAYOUT.slots / 3 {
                     for p in 0..16 {
                         let expected = if i < n { (first + p) as u32 } else { 0 };
                         assert_eq!(rd(list, (i * 16 + p) * 4), expected);
@@ -4754,12 +5235,21 @@ mod tests {
                 }
             }
         }
+        // The first primary block has been consumed. The page count still
+        // describes all backing, but the list starts at the second block.
+        let (total, pages) =
+            LAYOUT.m5_idle_heap(h, BASE, [0x10_8200_0000].into_iter(), 1, |i, p| {
+                abi::put_u32(list, i * 4, p)
+            });
+        assert_eq!((total, pages), (N + 1, (N + 1) * 16));
+        assert_eq!(rd(list, 0), 0x780 + 17);
+        assert_eq!(rd(list, (BASE - 1) * 16 * 4), 0x10400);
     }
 
     #[test]
     fn test_pb_page_list_reseed() {
         for is_m5 in [false, true] {
-            let total: usize = if is_m5 { 0xc000 } else { 0x48000 };
+            let total = cmd::PbLayout::new(is_m5, 24 << 30).bytes();
             let nblocks = if is_m5 { cmd::M5_TVB_BLOCKS } else { 48 };
             let stride: u64 = if is_m5 { 0x88000 } else { 0x28000 };
             let mut blocks = [0u64; 48];
@@ -4770,7 +5260,7 @@ mod tests {
             ok!(fresh.resize(total, 0, GFP_KERNEL));
             cmd::encode_sksm_pb_graph(
                 &mut fresh,
-                is_m5,
+                cmd::PbLayout::new(is_m5, 24 << 30),
                 0xffff_fe00_0010_0000,
                 0x10_0200_0000,
                 0x10_0202_0000,
@@ -4783,16 +5273,17 @@ mod tests {
             let mut graph: KVVec<u8> = ok!(KVVec::with_capacity(total, GFP_KERNEL));
             ok!(graph.extend_from_slice(&fresh, GFP_KERNEL));
             /* The page list alone (the part the client can write) re-encodes exactly. */
-            let (off, len, _) = cmd::sksm_pb_page_list_geometry(is_m5);
+            let layout = cmd::PbLayout::new(is_m5, 24 << 30);
+            let (off, len) = (layout.pages_off, layout.page_bytes);
             (*ok!(graph.get_mut(off..off + len))).fill(0xee);
-            cmd::encode_sksm_pb_page_list(&mut graph, is_m5, &*ok!(blocks.get(..nblocks)));
+            cmd::encode_sksm_pb_page_list(&mut graph, layout, &*ok!(blocks.get(..nblocks)));
             assert!(graph[..] == fresh[..]);
             /* An owner change re-encodes the whole graph: whatever firmware or the previous
              * owner left anywhere in it, the result is the fresh graph. */
             graph.fill(0xee);
             cmd::encode_sksm_pb_graph(
                 &mut graph,
-                is_m5,
+                cmd::PbLayout::new(is_m5, 24 << 30),
                 0xffff_fe00_0010_0000,
                 0x10_0200_0000,
                 0x10_0202_0000,
@@ -4827,7 +5318,7 @@ mod tests {
             }
             assert!(fresh.0 == used.0 && fresh.1 == used.1);
             assert_eq!(rd32(&fresh.0, 0x60), if is_render { 3 } else { 2 });
-            assert_eq!(rd64(&fresh.1, 0), 0);
+            assert_eq!(fresh.1, [0u8; 0x40]);
             let mut fresh_m5 = [0u8; 0x100];
             let mut used_m5 = [0xeeu8; 0x100];
             for c in [&mut fresh_m5, &mut used_m5] {
@@ -4944,10 +5435,10 @@ mod tests {
             }
         }
         /* An M5 render graph has no pool of its own: its owners' renders get theirs. */
-        let lay = queue::SksmRenderLayout::new(true, 2);
+        let lay = queue::SksmRenderLayout::new(cmd::PbLayout::new(true, 24 << 30), 2);
         assert_eq!(lay.range(queue::RendObj::Pool), (0, 0));
         assert_ne!(
-            queue::SksmRenderLayout::new(false, 2)
+            queue::SksmRenderLayout::new(cmd::PbLayout::new(false, 24 << 30), 2)
                 .range(queue::RendObj::Pool)
                 .1,
             0
@@ -6226,6 +6717,29 @@ mod tests {
     /// wait in the quarantine for that kill's acknowledgement, which a recovery does not stand
     /// in for (`quarantine_settled`). A drained one whose compute did not fail goes back as before.
     #[test]
+    fn test_next_freelist_gen_wraps_nonzero() {
+        use queue::next_freelist_gen;
+        assert_eq!(next_freelist_gen(0), 1);
+        assert_eq!(next_freelist_gen(1), 2);
+        assert_eq!(next_freelist_gen(41), 42);
+        assert_eq!(next_freelist_gen(u64::MAX), 1);
+    }
+
+    #[test]
+    fn test_g17p_compute_pool_settled_before_release() {
+        use queue::compute_quarantine_pool_settled;
+        /* M5 and unused pools never hold quarantine after kill ack. */
+        assert!(compute_quarantine_pool_settled(true, true, || false, false, false));
+        assert!(compute_quarantine_pool_settled(false, false, || false, false, false));
+        /* G17P used pool: clean drain with settled counters recycles without a restart. */
+        assert!(compute_quarantine_pool_settled(false, true, || true, false, false));
+        /* G17P used pool: unsettled counters stay quarantined until restart or stop. */
+        assert!(!compute_quarantine_pool_settled(false, true, || false, false, false));
+        assert!(compute_quarantine_pool_settled(false, true, || false, true, false));
+        assert!(compute_quarantine_pool_settled(false, true, || false, false, true));
+    }
+
+    #[test]
     fn test_failed_context_killed_once_before_pooling() {
         use queue::{graph_release, quarantine_settled, GraphRelease};
         let quarantine = |kill| GraphRelease::Quarantine { kill };
@@ -7008,6 +7522,27 @@ mod tests {
 
     /// A compute kick's channel, as stock picks it (`compute_direct`, g17/runtime.rs:4040-4090).
     #[test]
+    fn test_m5_sibling_visibility() {
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(32, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let mut channel = queue::ComputeVisibility::default();
+        let (_, first) = ok!(slot.push(true));
+        channel.publish(first, false);
+        let (_, second) = ok!(slot.push(true));
+        channel.publish(second, false);
+        let (_, third) = ok!(slot.push(true));
+        channel.publish(third, true);
+        slot.retire_hardirq(first, 0);
+        assert!(channel.pending(&slot).is_some());
+        slot.retire_hardirq(second, 0);
+        assert!(channel.pending(&slot).is_none());
+        assert_eq!(slot.in_flight(), 1);
+        slot.retire_hardirq(third, 0);
+    }
+
+    #[test]
     fn test_compute_channel() {
         use queue::compute_channel as pick;
         /* A kick that does not fan out, or finds the primary idle, stays on it. */
@@ -7080,6 +7615,124 @@ mod tests {
         wc.clean_range(0, 64);
     }
 
+    /// M5 compute kicks' QueueConfigs go to an object firmware reads through a cached leaf, one
+    /// that differs from the uncached records' only in its cache attribute (as stock's
+    /// `set_fw_cached_prefix` checks), while the notifications, the install's configuration and
+    /// every tick firmware writes stay uncached. G17P keeps its configurations in `records`.
+    #[test]
+    fn test_m5_comp_cfg_records_fw_cached() {
+        use queue::{sksm_comp_cfg_at as at, CompCfgAt};
+        const ATTR_SHIFT: u32 = 2;
+        const ATTR_MASK: u64 = 7;
+        const CACHED: u64 = 0;
+        const UNCACHED: u64 = 2;
+        let attr = |pte: u64| (pte >> ATTR_SHIFT) & ATTR_MASK;
+        let cfg = fw::FW_OBJ_WC_FW_CACHED_PTE;
+        let records = fw::fw_obj_wc_pte(false);
+        let ticks = fw::fw_obj_wc_pte(true);
+        assert_eq!(cfg, uat::PTE_FW_CACHED_RW);
+        assert_eq!(records, uat::PTE_FW_SHARED_RW);
+        assert_eq!(ticks, uat::PTE_GPU_FW_SHARED_RW);
+        assert_eq!(attr(cfg), CACHED);
+        assert_eq!(attr(records), UNCACHED);
+        assert_eq!(attr(ticks), UNCACHED);
+        /* Same access, AF, UXN, GPU access and global bit: only the cache attribute changes. */
+        assert_eq!(cfg ^ records, (CACHED ^ UNCACHED) << ATTR_SHIFT);
+        /* M5: every slot's configuration is in the cached object, 4 KiB apart. */
+        for slot in 0..64 {
+            assert_eq!(at(true, slot), CompCfgAt::Cached(slot * 0x1000));
+            /* G17P unchanged: the start of its 8 KiB slot in the uncached records. */
+            assert_eq!(at(false, slot), CompCfgAt::Records(slot * 0x2000));
+        }
+        /* All compute graph slots fit within the Descriptor retention budget. */
+        let mut pool = fw::FwPoolInner::default();
+        for _ in 0..fw::SKSM_COMP_GRAPH_SLOTS {
+            assert!(pool.reserve_cached(CachedFamily::Descriptor, queue::SKSM_COMP_CFG_BYTES));
+        }
+        assert_eq!(
+            pool.cached.desc_bytes,
+            fw::SKSM_COMP_GRAPH_SLOTS * queue::SKSM_COMP_CFG_BYTES
+        );
+        assert!(pool.cached.desc_bytes <= fw::FW_CACHED_DESC_MAX_BYTES);
+    }
+
+    /// The M5 configuration object holds every record slot's QueueConfig whole, aligned and
+    /// apart from its neighbours', in whole pages; in the uncached records a G17P configuration
+    /// stays apart from the predecessor, the announcement and the ticks of its slot.
+    #[test]
+    fn test_m5_comp_cfg_records_layout() {
+        use queue::{
+            sksm_comp_cfg_at as at, CompCfgAt, SKSM_COMP_ANN_OFF, SKSM_COMP_CFG_BYTES,
+            SKSM_COMP_CFG_STRIDE, SKSM_COMP_PRED_OFF, SKSM_QUEUE_CONFIG_BYTES,
+        };
+        assert_eq!(SKSM_QUEUE_CONFIG_BYTES, 0xc0);
+        assert_eq!(SKSM_COMP_CFG_STRIDE, 0x1000);
+        assert_eq!(SKSM_COMP_CFG_BYTES, 64 * 0x1000);
+        assert_eq!(SKSM_COMP_CFG_BYTES % chip::PAGE_SIZE, 0);
+        assert_eq!(SKSM_COMP_PRED_OFF, 0x400);
+        assert_eq!(SKSM_COMP_ANN_OFF, 0x800);
+        let mut end = 0usize;
+        for slot in 0..64 {
+            let off = ok!(match at(true, slot) {
+                CompCfgAt::Cached(off) => Some(off),
+                CompCfgAt::Records(_) => None,
+            });
+            /* Aligned for the encoder's 64-bit fields and to a cache line of its own. */
+            assert_eq!(off % 0x100, 0);
+            assert!(off >= end);
+            end = off + SKSM_QUEUE_CONFIG_BYTES;
+            assert!(end <= (slot + 1) * SKSM_COMP_CFG_STRIDE);
+            assert!(end <= SKSM_COMP_CFG_BYTES);
+            let rec = ok!(match at(false, slot) {
+                CompCfgAt::Records(rec) => Some(rec),
+                CompCfgAt::Cached(_) => None,
+            });
+            /* G17P: configuration, predecessor, announcement and ticks of the slot are apart. */
+            let regions = [
+                (rec, SKSM_QUEUE_CONFIG_BYTES),
+                (rec + SKSM_COMP_PRED_OFF, 0x40),
+                (rec + SKSM_COMP_ANN_OFF, 0x40),
+                (rec + 0x1000, 0x10),
+            ];
+            for (i, &(a, alen)) in regions.iter().enumerate() {
+                assert!(a + alen <= (slot + 1) * 0x2000);
+                for &(b, blen) in &regions[i + 1..] {
+                    assert!(a + alen <= b || b + blen <= a);
+                }
+            }
+        }
+        /* Past the last slot: nothing. */
+        let last = ok!(match at(true, 63) {
+            CompCfgAt::Cached(last) => Some(last),
+            CompCfgAt::Records(_) => None,
+        });
+        assert_eq!(last + SKSM_COMP_CFG_STRIDE, SKSM_COMP_CFG_BYTES);
+    }
+
+    /// A graph's retained charge counts its configuration object on M5, exactly, and nothing
+    /// more on G17P, whose 128 KiB high context is its only extra object, as before.
+    #[test]
+    fn test_retained_bytes_counts_cfg_records() {
+        use queue::{retained_bytes, SKSM_COMP_CFG_BYTES};
+        let objs = [0x20000usize, 0x100000, 0xc000, 0x4000, 0x80000];
+        let base: u64 = objs.iter().map(|&s| s as u64).sum();
+        /* M5: no high context, the configuration object. */
+        assert_eq!(
+            retained_bytes(
+                objs.iter().copied(),
+                [None, Some(SKSM_COMP_CFG_BYTES)].into_iter()
+            ),
+            base + 0x40000
+        );
+        /* G17P: the high context, no configuration object. */
+        assert_eq!(
+            retained_bytes(objs.iter().copied(), [Some(0x20000), None].into_iter()),
+            base + 0x20000
+        );
+        /* Render: no extra object. */
+        assert_eq!(retained_bytes(objs.iter().copied(), core::iter::empty()), base);
+    }
+
     /// A queue's deferred publication runs on a kthread worker of its own at the lowest real-time
     /// priority, bound to no CPU, as stock's submission worker (`asahi_g17_rt_sub_create`,
     /// g17/rt_events.c:310-333: `kthread_create_worker(0, ...)`, `sched_set_fifo_low`), not on a
@@ -7129,6 +7782,71 @@ mod tests {
         let single: [core::ffi::c_ulong; 1] = [1024];
         assert_eq!(shim::max_cap_selftest(&single), (false, 1));
         assert_eq!(shim::max_cap_selftest(&[]), (false, 0));
+    }
+
+    /// Capacity-derived `uclamp_min` steering for blocking syncobj waiters and backlog workers:
+    /// preserves 512 on symmetric CPUs and systems whose non-top cores already sit below 512,
+    /// while exceeding higher non-top capacities (such as M5 Max's 794-capacity M-cores) with
+    /// thermal headroom below top capacity (1024).
+    #[test]
+    fn test_top_cpu_util_min() {
+        use fw::{backlog_cpu_util_min, top_cpu_util_min, WAIT_UTIL_MIN_BASE, WAIT_UTIL_MIN_CAP};
+        /* Symmetric or degenerate capacity tables fall back to 512, with no backlog override. */
+        assert_eq!(top_cpu_util_min(0, 1024), WAIT_UTIL_MIN_BASE);
+        assert_eq!(top_cpu_util_min(0, 0), WAIT_UTIL_MIN_BASE);
+        assert_eq!(top_cpu_util_min(1024, 1024), WAIT_UTIL_MIN_BASE);
+        assert_eq!(backlog_cpu_util_min(0, 1024), 0);
+        assert_eq!(backlog_cpu_util_min(1024, 1024), 0);
+
+        /* Non-top capacities below 512 (e.g. E-cores at 456 or 510 vs 1024) keep 512. */
+        assert_eq!(top_cpu_util_min(456, 1024), 512);
+        assert_eq!(top_cpu_util_min(510, 1024), 512);
+        assert_eq!(backlog_cpu_util_min(456, 1024), 512);
+
+        /* M5 Max (M-cores 794 vs P/Super-cores 1024): strictly above 794, capped at 896 < 1024. */
+        let m5 = top_cpu_util_min(794, 1024);
+        assert_eq!(m5, WAIT_UTIL_MIN_CAP);
+        assert!(m5 > 794 && m5 < 1024);
+        assert_eq!(backlog_cpu_util_min(794, 1024), WAIT_UTIL_MIN_CAP);
+
+        /* Intermediate and high non-top capacities always stay strictly above non-top and <= top. */
+        assert_eq!(top_cpu_util_min(512, 1024), 768);
+        assert_eq!(top_cpu_util_min(600, 1024), 812);
+        assert_eq!(top_cpu_util_min(920, 1024), 921);
+        assert_eq!(top_cpu_util_min(1023, 1024), 1024);
+        assert_eq!(top_cpu_util_min(300, 500), 301);
+
+        /* Live host/KUnit capacity lookup produces valid bounds and a legal uclamp value. */
+        let (non_top, top) = shim::cpu_capacity_bounds();
+        assert!(top <= 1024);
+        assert!(non_top <= top);
+        let live = top_cpu_util_min(non_top, top);
+        assert!((WAIT_UTIL_MIN_BASE..=1024).contains(&live));
+        if non_top > 0 && non_top < top {
+            assert!(live > non_top);
+        }
+    }
+
+    /// When a backlog dependency fence signals before `arm()` attaches its callback, the worker
+    /// retries publication once immediately in the same turn and falls back to `kick()` once that
+    /// one-shot budget is spent; timed retries (`Retry`/`Later`) always yield via `kick()`.
+    #[test]
+    fn test_backlog_signal_during_arm_retry() {
+        use queue::{backlog_arm_action, BacklogArmAction};
+        /* Armed wait: sleep until the callback fires. */
+        assert_eq!(backlog_arm_action(true, true, false, 1), BacklogArmAction::Done);
+        assert_eq!(backlog_arm_action(true, true, false, 0), BacklogArmAction::Done);
+        /* Signalled during arm with budget: immediate in-worker retry. */
+        assert_eq!(
+            backlog_arm_action(true, false, false, 1),
+            BacklogArmAction::RetryNow
+        );
+        /* Signalled during arm after budget spent: yield via normal kick fallback. */
+        assert_eq!(backlog_arm_action(true, false, false, 0), BacklogArmAction::Kick);
+        /* Non-wait timed retry (`Next::Retry` / `Next::Later`): always kick. */
+        assert_eq!(backlog_arm_action(false, false, true, 1), BacklogArmAction::Kick);
+        /* Idle / Done: finish turn cleanly. */
+        assert_eq!(backlog_arm_action(false, false, false, 1), BacklogArmAction::Done);
     }
 
     /// GPU memory is admitted with stock's limits for user VMs without idle reclaim (memacct.rs
@@ -8135,6 +8853,36 @@ mod tests {
         }
     }
 
+    /// G17P: automatic high-water tiler heap growth (`g17p_tvb_auto_target` and `tvb_auto_step`),
+    /// matching stock `automatic_target_for`: grow to 3x demand once 2x demand no longer fits,
+    /// capped at `G17P_PB_NORMAL_BLOCKS`, and respect deferral/headroom even on an idle pair.
+    #[test]
+    fn test_g17p_tvb_auto_growth() {
+        use queue::{g17p_tvb_auto_target as target, tvb_auto_step as step, TvbStep};
+        /* 48 initial blocks = 192 pages: <= 96 pages (half) holds, 97 pages grows to 73 blocks. */
+        assert_eq!(target(0, 48), None);
+        assert_eq!(target(96, 48), None);
+        assert_eq!(target(97, 48), Some(73));
+        /* Full 48-block overflow (192 pages) triples to 144 blocks; next overflow (576) to 432. */
+        assert_eq!(target(192, 48), Some(144));
+        assert_eq!(target(576, 144), Some(432));
+        /* Clamped to normal maximum (1118 blocks) and holds once reached. */
+        assert_eq!(target(2000, 432), Some(cmd::G17P_PB_NORMAL_BLOCKS));
+        assert_eq!(target(4000, cmd::G17P_PB_NORMAL_BLOCKS), None);
+        /* Optional growth defers/holds on headroom or retry window even when idle. */
+        assert_eq!(
+            step(48, 144, true, false, true),
+            TvbStep::Grow { idle: true }
+        );
+        assert_eq!(
+            step(48, 144, false, false, true),
+            TvbStep::Grow { idle: false }
+        );
+        assert_eq!(step(48, 144, true, true, true), TvbStep::Hold);
+        assert_eq!(step(48, 144, true, false, false), TvbStep::Defer);
+        assert_eq!(step(144, 144, true, false, true), TvbStep::Hold);
+    }
+
     /// A18 Pro: a command another client's job keeps out of mesh admission is never waited for in
     /// the KICK. It is kept behind that job's fence for the backlog worker, as stock admits at
     /// publication (g17/queue/admission.rs:1473-1538), with its place in line (its ticket). A job
@@ -8666,6 +9414,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_m5_compute_fanout() {
+        use queue::pick_compute_channel as pick;
+
+        let mut cmd = ring::DecodedCmd::zeroed();
+        let two = [(2, 1), (1, 2)];
+        assert_eq!(cmd.compute.compute_flags, 0);
+        assert_eq!(pick(&cmd, false, true, &two[..1], true, true), None);
+        // After binding the first sibling, the worker cannot request another
+        // claim. The next KICK can immediately request the third channel.
+        assert_eq!(pick(&cmd, false, true, &two, false, true), Some(1));
+        assert_eq!(pick(&cmd, false, true, &two, true, true), None);
+        let three = [(2, 1), (1, 2), (0, 0)];
+        assert_eq!(pick(&cmd, false, true, &three, false, false), Some(2));
+        assert_eq!(pick(&cmd, false, true, &two, true, false), Some(1));
+        assert_eq!(pick(&cmd, true, true, &two, true, true), Some(0));
+        assert_eq!(pick(&cmd, false, false, &two, true, true), Some(0));
+        cmd.compute.prior_compute = 1;
+        assert_eq!(pick(&cmd, false, true, &two, true, true), Some(0));
+    }
+
     /// A sibling compute channel is bound on the backlog worker, never in a KICK, as stock adds
     /// one on its publication worker (`try_add_compute_sibling` in `compute_packet`,
     /// g17/runtime.rs:4995): the KICK takes its QID claim and keeps the command; the worker binds
@@ -8904,6 +9673,78 @@ mod tests {
     /// own renders (`an_own_overlap_prefers_its_pair`,
     /// `overlaps_on_two_own_pairs_prefer_the_newer_and_never_wait`, g17/hazard.rs:225-250), and
     /// a render joining a full pair goes to the other (`pick_for`, g17/queue/admission.rs).
+    /// Live-render overlap and recovery clear must use `render_depth(true, pairs)`
+    /// rather than dividing by `RENDER_PAIRS_MAX`: on 1-pair M5 Pro (64-slot window),
+    /// stamps 32..63 belong to pair 0, not an absent pair 1.
+    #[test]
+    fn test_render_live_pair_indexing() {
+        use queue::{clear_live_render_pair, find_live_render_overlap, Footprint, LiveRender};
+
+        let fp = |start: u64| {
+            let mut cmd = ring::DecodedCmd::zeroed();
+            cmd.attachments.ranges[0] = (start, start + 0x1000);
+            cmd.attachments.count = 1;
+            Footprint::of(&cmd)
+        };
+        let a = ok!(fp(0x10_0000));
+
+        /* 1-pair M5 Pro: 64-entry window for pair 0; pair 1 retired is u64::MAX. */
+        // The full live windows exceed the kernel stack. Use the queue storage type.
+        let mut live1: KVVec<Option<LiveRender>> = KVVec::new();
+        ok!(live1.resize(64, None, GFP_KERNEL));
+        live1[45] = Some(LiveRender {
+            stamp: 45,
+            seq: 10,
+            ord: 45,
+            fs_kick: (7, 0x4500),
+            footprint: a,
+        });
+        assert_eq!(
+            find_live_render_overlap(&live1, 1, [0, u64::MAX], &a, Some(0), 0),
+            Some((0, (7, 0x4500), 45))
+        );
+        assert_eq!(
+            find_live_render_overlap(&live1, 1, [0, u64::MAX], &a, None, 0),
+            Some((0, (7, 0x4500), 45))
+        );
+        /* Clearing absent pair 1 is a no-op; clearing pair 0 clears slots 32..63 too. */
+        clear_live_render_pair(&mut live1, 1, 1);
+        assert!(live1[45].is_some());
+        clear_live_render_pair(&mut live1, 0, 1);
+        assert!(live1[45].is_none());
+
+        /* 2-pair M5 Max: two 32-entry windows (pair 0 = 0..32, pair 1 = 32..64). */
+        let mut live2: KVVec<Option<LiveRender>> = KVVec::new();
+        ok!(live2.resize(64, None, GFP_KERNEL));
+        live2[5] = Some(LiveRender {
+            stamp: 5,
+            seq: 1,
+            ord: 5,
+            fs_kick: (3, 0x500),
+            footprint: a,
+        });
+        live2[32 + 9] = Some(LiveRender {
+            stamp: 9,
+            seq: 2,
+            ord: 12,
+            fs_kick: (4, 0x900),
+            footprint: a,
+        });
+        assert_eq!(
+            find_live_render_overlap(&live2, 2, [0, 0], &a, Some(0), 0),
+            Some((0, (3, 0x500), 5))
+        );
+        assert_eq!(
+            find_live_render_overlap(&live2, 2, [0, 0], &a, Some(1), 0),
+            Some((1, (4, 0x900), 12))
+        );
+        clear_live_render_pair(&mut live2, 0, 2);
+        assert!(live2[5].is_none());
+        assert!(live2[32 + 9].is_some());
+        clear_live_render_pair(&mut live2, 1, 2);
+        assert!(live2[32 + 9].is_none());
+    }
+
     #[test]
     fn test_render_join() {
         use queue::{render_join, render_pair, Footprint};
@@ -9100,7 +9941,7 @@ mod tests {
             let t = 1_000_000;
             /* The event comes before its stamp write: nothing retires, the rescan is armed. */
             let s1 = push();
-            slot.note_event(t);
+            slot.request_rescan(t);
             assert_eq!(slot.retire_hardirq(s1 - 1, 1), 0);
             assert!(slot.needs_rescan(s1 - 1, t));
             assert!(slot.needs_rescan(s1 - 1, t + 50_000));
@@ -9110,12 +9951,12 @@ mod tests {
             assert!(!slot.needs_rescan(s1, t + 100_000));
             /* The event pass retired the front command: no rescan. */
             let s2 = push();
-            slot.note_event(t + 200_000);
+            slot.request_rescan(t + 200_000);
             assert_eq!(slot.retire_hardirq(s2, 1), 1);
             assert!(!slot.needs_rescan(s2, t + 200_000));
             /* A stamp that never lands is read again for the grace only. */
             let s3 = push();
-            slot.note_event(t + 300_000);
+            slot.request_rescan(t + 300_000);
             assert!(slot.needs_rescan(s2, t + 750_000));
             assert!(!slot.needs_rescan(s2, t + 800_000));
             assert_eq!(slot.retire_hardirq(s3, 1), 1);
@@ -9855,7 +10696,7 @@ mod tests {
                 check(&lay.lower_ranges(), &lay.bulk_lower_ranges(), &kept);
             }
             for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
-                let lay = queue::SksmRenderLayout::new(is_m5, pair);
+                let lay = queue::SksmRenderLayout::new(cmd::PbLayout::new(is_m5, 24 << 30), pair);
                 let kept: KVec<(u64, u64)> = queue::SKSM_RENDER_MAPS
                     .iter()
                     .filter(|m| !m.bulk)
@@ -10471,7 +11312,7 @@ mod tests {
         let w = slot.host_timestamps_writer();
         assert!(same(&w, &fb));
         assert!(same(&slot.latest_pending(), &fc));
-        assert!(waits_for(true, &[w.clone()], &fb));
+        assert!(waits_for(true, core::slice::from_ref(&w), &fb));
         assert!(matches!(ts_barrier(false, &[w]), TsBarrier::Pass));
         assert_eq!(slot.retire_hardirq(a, 0), 1);
         assert!(same(&slot.host_timestamps_writer(), &fb));
@@ -10829,6 +11670,17 @@ mod tests {
     }
 
     #[test]
+    fn test_m5_record_clear_range() {
+        let layout = target::SksmTargetLayout::new(&render_target(32, 32, 1, 32, false), 2);
+        let clear = |m5, slot, stride, bytes| layout.clear_range(m5, slot, stride, bytes);
+        assert_eq!(clear(true, 1, 0x8000, 0xc000), Some(0x8000..0xc000));
+        assert_eq!(clear(false, 1, 0x8000, 0xc000), Some(0x8000..0x9200));
+        assert_eq!(clear(true, 1, 0x8000, 0xbfff), None);
+        assert_eq!(clear(true, 0, 0x2000, 0x8000), None);
+        assert_eq!(clear(true, usize::MAX, 0x4000, usize::MAX), None);
+    }
+
+    #[test]
     fn test_sksm_target_growth() {
         use target::{
             plan_growth, stamp_passed, target_arena_end, target_arena_start, Growth,
@@ -10987,6 +11839,7 @@ mod tests {
         }
 
         /* Firmware stamps compare modulo 2^32. */
+        let stamp_passed = |raw, target| stamp_passed(raw, target, false);
         assert!(stamp_passed(0x100, 0x100));
         assert!(stamp_passed(0x200, 0x100));
         assert!(!stamp_passed(0x100, 0x200));
@@ -12117,6 +12970,114 @@ mod tests {
         assert_eq!(queue::cross_pair_prior(&c, true), None);
     }
 
+    /// M5 same-pair ordering: selective `(class 1, 0x0a741=0)` for fragment-dependent renders,
+    /// `(class 3, 0x0a741=3)` preserved for independent renders, and exact `ta_prior_render > 1`
+    /// resolution through `RenderLog::through`.
+    #[test]
+    fn test_m5_same_pair_order() {
+        use queue::{m5_same_pair_order, M5SamePairOrder, RenderMark, Through};
+        let older = RenderMark {
+            seq: 8,
+            kick: 100,
+            stamp: 8,
+            pair: 0,
+            initbm: false,
+        };
+        /* First render on a pair: no same-pair wait, default class 3 + 0x0a741=3. */
+        assert_eq!(
+            m5_same_pair_order(0, 0, false, 0, 1, false, Through::Nothing, Through::Newest),
+            M5SamePairOrder {
+                ta_wait_ts: None,
+                skip_same_pair_hazard_ta: false,
+                fs_parent_class: 3,
+                fs_aux_control: 3,
+            }
+        );
+        /* Independent render: TA free, 3D keeps class 3 + 0x0a741=3 pipelining. */
+        assert_eq!(
+            m5_same_pair_order(10, 105, true, 0, 0, false, Through::Nothing, Through::Nothing),
+            M5SamePairOrder {
+                ta_wait_ts: None,
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 3,
+                fs_aux_control: 3,
+            }
+        );
+        /* Fragment-only barrier (ta=0, frag=1): TA free, 3D class 1 + 0x0a741=0. */
+        assert_eq!(
+            m5_same_pair_order(10, 105, true, 0, 1, false, Through::Nothing, Through::Newest),
+            M5SamePairOrder {
+                ta_wait_ts: None,
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 1,
+                fs_aux_control: 0,
+            }
+        );
+        /* Exact older TA render (ta=3 -> kick 100 < prev_ts 105, frag=1):
+         * TA waits on older kick 100 (overlaps prev_ts 105), 3D uses class 1 + 0x0a741=0. */
+        assert_eq!(
+            m5_same_pair_order(10, 105, true, 3, 1, false, Through::At(older), Through::Newest),
+            M5SamePairOrder {
+                ta_wait_ts: Some(100),
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 1,
+                fs_aux_control: 0,
+            }
+        );
+        /* Evicted TA render (Through::Newest): conservatively waits on prev_ts. */
+        assert_eq!(
+            m5_same_pair_order(10, 105, true, 80, 1, false, Through::Newest, Through::Newest),
+            M5SamePairOrder {
+                ta_wait_ts: Some(105),
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 1,
+                fs_aux_control: 0,
+            }
+        );
+        /* Unbarriered same-pair attachment hazard: TA free, 3D class 1 + 0x0a741=0. */
+        assert_eq!(
+            m5_same_pair_order(10, 105, true, 0, 0, true, Through::Nothing, Through::Nothing),
+            M5SamePairOrder {
+                ta_wait_ts: None,
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 1,
+                fs_aux_control: 0,
+            }
+        );
+        /* Exact disjoint frag suffix (ta=3, frag=3 -> kick 100 < prev_ts 105):
+         * when prev is retired, 3D keeps class 3; when prev is in flight, conservatively class 1. */
+        assert_eq!(
+            m5_same_pair_order(10, 105, false, 3, 3, false, Through::At(older), Through::At(older)),
+            M5SamePairOrder {
+                ta_wait_ts: Some(100),
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 3,
+                fs_aux_control: 3,
+            }
+        );
+        assert_eq!(
+            m5_same_pair_order(10, 105, true, 3, 3, false, Through::At(older), Through::At(older)),
+            M5SamePairOrder {
+                ta_wait_ts: Some(100),
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 1,
+                fs_aux_control: 0,
+            }
+        );
+        /* Exact log lookup glue: counts at or past queue start keep full wait (`Newest`);
+         * valid in-range counts resolve the newest render on the same pair up to `rseq - prior`. */
+        let mut log = queue::RenderLog::new().unwrap();
+        log.note(older);
+        assert_eq!(
+            queue::same_pair_log_through(&log, 11, 3, 0),
+            Through::At(older)
+        );
+        assert_eq!(queue::same_pair_log_through(&log, 11, 3, 1), Through::Nothing);
+        assert_eq!(queue::same_pair_log_through(&log, 11, 11, 0), Through::Newest);
+        assert_eq!(queue::same_pair_log_through(&log, 11, 20, 0), Through::Newest);
+        assert_eq!(queue::same_pair_log_through(&log, 11, 1, 0), Through::Newest);
+    }
+
     #[test]
     fn test_m5_27_2_g17d_policy_words() {
         /* The G17D core type takes its own 27.2 policy words, every other M5 board the common
@@ -12197,7 +13158,7 @@ mod tests {
         type Hold = FakeHold<'a>;
 
         fn hold(&self) -> Option<FakeHold<'a>> {
-            let m: &'a FakeMailbox = *self;
+            let m: &'a FakeMailbox = self;
             if !m.hold_ok.get() {
                 return None;
             }
@@ -12599,6 +13560,41 @@ mod tests {
         assert_eq!(state.flush(|_| Err(EIO)), Ok(()));
     }
 
+    #[test]
+    fn test_backlog_partial_publish() {
+        use queue::{requeue_next, Next};
+
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(6, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (gate, _) = ok!(slot.push(true));
+        assert!(matches!(requeue_next(Some(&gate), true), Next::Done));
+        assert!(matches!(requeue_next(Some(&gate), false), Next::Wait(_)));
+        assert!(matches!(requeue_next(None, true), Next::Retry));
+        assert!(matches!(requeue_next(None, false), Next::Retry));
+
+        for published in [false, true] {
+            let mb = FakeMailbox::new();
+            let mut db = queue::DoorbellBatch::new(&mb);
+            let g = FakeQueueLock::lock(&mb);
+            if published {
+                db.publish(doorbell(false, 1), true);
+            }
+            let mut armed = false;
+            queue::finish_backlog_pass(g, &mut db, published, || {
+                assert!(!mb.locked.get());
+                assert_eq!(mb.rang_len.get(), 1);
+                assert_eq!(mb.holds.get(), 0);
+                armed = true;
+            });
+            assert_eq!(armed, published);
+            assert!(!db.is_pending());
+            assert!(!mb.locked.get());
+        }
+        slot.abort_all(ECANCELED);
+    }
+
     /// A kick's last command, onto an idle target, holds its doorbell for the queue's lock: it
     /// rings once, after the unlock, its kick gate held at the unlock and while it rang, and
     /// given back after.
@@ -12948,6 +13944,12 @@ mod tests {
         assert_eq!(value(0x101d1), Some(0x403dd));
         assert_eq!(value(0x0d479), Some(8));
         assert_eq!(value(0x1a0e9), Some(0x70));
+        let mut aux_args = args;
+        aux_args.ray.auxiliary = 0x1234_5678;
+        cmd::encode_sksm_compute_g17p(&mut d, &aux_args);
+        let aux_rq = descriptor_regs(&d, 0x40, usize::from(rd16(&d, 0x748)));
+        let aux_val = |r: u32| aux_rq.iter().find(|&&(x, _)| x == r).map(|&(_, v)| v);
+        assert_eq!(aux_val(0x0d479), Some(0x1234_5678));
         assert_eq!(value(0x1a141), Some(0));
         assert_eq!(value(0x107a1), Some(0x160_0000));
         /* Everything else in order, as without scratch. */
@@ -14619,32 +15621,32 @@ mod tests {
         {
             let mut b = fw::FwCachedBudget::default();
             for _ in 0..fw::FW_CACHED_CTX_MAX {
-                assert!(b.can_reserve(true, 0xc000));
-                b.commit_reserve(true, 0xc000);
+                assert!(b.can_reserve(CachedFamily::Context, 0xc000));
+                b.commit_reserve(CachedFamily::Context, 0xc000);
             }
-            assert!(!b.can_reserve(true, 0xc000));
+            assert!(!b.can_reserve(CachedFamily::Context, 0xc000));
             /* Descriptor budget stays independent up to FW_CACHED_DESC_MAX_BYTES / MAX_OBJS. */
             let chunk = 512 * 1024;
             let mut desc_n = 0usize;
-            while b.can_reserve(false, chunk) {
-                b.commit_reserve(false, chunk);
+            while b.can_reserve(CachedFamily::Descriptor, chunk) {
+                b.commit_reserve(CachedFamily::Descriptor, chunk);
                 desc_n += 1;
             }
             assert!(desc_n > 0);
             assert!(b.desc_bytes <= fw::FW_CACHED_DESC_MAX_BYTES);
             assert!(b.total_objs <= fw::FW_CACHED_MAX_OBJS);
-            assert!(!b.can_reserve(false, chunk));
+            assert!(!b.can_reserve(CachedFamily::Descriptor, chunk));
             /* Rollback on pre-mapping failure returns the slot. */
-            b.rollback_reserve(false, chunk);
-            assert!(b.can_reserve(false, chunk));
+            b.rollback_reserve(CachedFamily::Descriptor, chunk);
+            assert!(b.can_reserve(CachedFamily::Descriptor, chunk));
             /* Late drop after release_cached() observes released=true and rejects new reserves. */
             b.mark_released();
             assert!(b.is_released());
-            assert!(!b.can_reserve(true, 0xc000));
-            assert!(!b.can_reserve(false, chunk));
+            assert!(!b.can_reserve(CachedFamily::Context, 0xc000));
+            assert!(!b.can_reserve(CachedFamily::Descriptor, chunk));
             b.reset();
             assert!(!b.is_released());
-            assert!(b.can_reserve(true, 0xc000));
+            assert!(b.can_reserve(CachedFamily::Context, 0xc000));
         }
 
         /* G17P compute MCache range encoding & KickEntry binding (stock g17/fw/kick.rs). */
@@ -14881,6 +15883,578 @@ mod tests {
         assert!(!vm::should_evict_abandoned_vm(true, true, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, false, true, 0));
         assert!(!vm::should_evict_abandoned_vm(true, true, false, 0));
+    }
+
+    #[test]
+    fn test_stage_a_eligibility() {
+        use sleep::{FabricSnapshot, StageAController, StageAQuiescence};
+
+        let quiet = StageAQuiescence { healthy: true, ..Default::default() };
+        let classic = ok!(chip::lookup_by_id(0x8132));
+        let neo = ok!(chip::lookup_by_id(0x8140));
+        let mut ctl = StageAController::new();
+        assert_eq!(ctl.arm(ctl.can_restart(classic), quiet, 0), Err(EOPNOTSUPP));
+        assert!(ctl.arm(ctl.can_restart(neo), quiet, 0).is_ok());
+        ok!(ctl.cancel());
+        ctl.fabric = FabricSnapshot::capture(classic, 0x0100_1000, |_| 1);
+        assert!(ctl.arm(ctl.can_restart(classic), quiet, 0).is_ok());
+        ok!(ctl.cancel());
+        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
+            assert_eq!(ctl.arm(ctl.can_restart(spec), quiet, 0), Err(EOPNOTSUPP));
+        }
+    }
+
+    #[test]
+    fn test_stage_b_capabilities() {
+        use chip::{CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE};
+
+        let mut classic = *ok!(chip::lookup_by_id(0x8132));
+        let mut dual = *ok!(chip::lookup_by_id(0x8140));
+        // Neither path relies on the identity of the part carrying the capabilities.
+        classic.chip_id = 0;
+        dual.chip_id = 0;
+        assert!(sleep::supported(&classic));
+        assert!(sleep::supported(&dual));
+        assert!(!sleep::supported(ok!(chip::lookup_by_id(0x6030))));
+
+        classic.flags |= CHIP_F_DUAL_ASC;
+        assert!(!sleep::supported(&classic));
+        classic.flags &= !(CHIP_F_DUAL_ASC | CHIP_F_AXI2AF);
+        assert!(!sleep::supported(&classic));
+        for flag in [CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE] {
+            let mut missing = dual;
+            missing.flags &= !flag;
+            assert!(!sleep::supported(&missing));
+        }
+        // Even a dual-ASC part with a bridge cannot use HAL200 recovery offsets on HAL300.
+        dual.hal_gen = 300;
+        assert!(!sleep::supported(&dual));
+        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
+            let mut bridged = *spec;
+            bridged.flags |= CHIP_F_FABRIC_BRIDGE | CHIP_F_DUAL_ASC;
+            assert!(!sleep::supported(&bridged));
+        }
+    }
+
+    #[test]
+    fn test_stage_b_mmio_bounds() {
+        let classic = ok!(chip::lookup_by_id(0x8132));
+        let dual = ok!(chip::lookup_by_id(0x8140));
+        let asc = (regs::ASC_CPU_STATUS + 4) as u64;
+        let bridge = (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64;
+        let fabric = 0x0100_1000;
+        assert!(sleep::mmio_supported(classic, asc, fabric));
+        assert!(!sleep::mmio_supported(classic, asc - 1, fabric));
+        assert!(!sleep::mmio_supported(classic, asc, fabric - 1));
+        assert!(sleep::mmio_supported(dual, 0, bridge));
+        assert!(!sleep::mmio_supported(dual, 0, bridge - 1));
+        assert!(!sleep::mmio_supported(dual, asc, 0));
+    }
+
+    #[test]
+    fn test_stage_a_dual_asc_order_and_failures() {
+        use sleep::Asc::{Gfx, Gfx1};
+        use sleep::WakeStep::*;
+        use sleep::{CompleteAction, StageAController, StageAQuiescence, StageAState};
+
+        let quiet = StageAQuiescence { healthy: true, ..Default::default() };
+        let mut ctl = StageAController::new();
+        let neo = ok!(chip::lookup_by_id(0x8140));
+        let generation = ok!(ctl.arm(ctl.can_restart(neo), quiet, 9));
+        ok!(ctl.begin_prepare(true, quiet, 9));
+        assert_eq!(sleep::STOP_ORDER, [Gfx, Gfx1]);
+
+        let mut abort = ctl;
+        abort.abort_prepare_before_commit();
+        assert!(matches!(abort.state(), StageAState::Armed { .. }));
+        ok!(abort.begin_prepare(true, quiet, 9));
+        assert_eq!(abort.on_complete(false, false, false, 9, false),
+                   CompleteAction::AbortedBeforeStop);
+        assert!(abort.allows_open());
+        for (ran, ok) in [(false, false), (true, false)] {
+            let mut failed = ctl;
+            assert!(matches!(failed.on_complete(ran, ok, true, 10, false),
+                             CompleteAction::PinFailed { .. }));
+            assert!(!failed.allows_open());
+        }
+
+        assert_eq!(ctl.on_complete(true, true, true, 10, false),
+                   CompleteAction::WarmRestart { generation });
+        let expected = [
+            Raise, Bridge, Auto, Pmp, Gating, Rings, Restart(Gfx1), Restart(Gfx),
+            PowerOnDone(Gfx), PowerOnDone(Gfx1),
+        ];
+        for fail in 0..=expected.len() {
+            let mut attempt = ctl;
+            let mut seen = [None; 10];
+            let mut count = 0;
+            let result = sleep::wake_g17p(|step| {
+                if let Some(slot) = seen.get_mut(count) {
+                    *slot = Some(step);
+                }
+                count += 1;
+                if count == fail + 1 { Err(EIO) } else { Ok(()) }
+            });
+            let n = (fail + 1).min(expected.len());
+            assert_eq!(count, n);
+            assert_eq!(&seen[..n], &expected.map(Some)[..n]);
+            attempt.finish_restart(result.is_ok());
+            if fail == expected.len() {
+                assert_eq!(attempt.state(), StageAState::Running);
+                assert_eq!(attempt.epoch(), 1);
+            } else {
+                assert!(matches!(attempt.state(), StageAState::FailedPinned { .. }));
+                assert_eq!(attempt.epoch(), 0);
+                assert!(!attempt.allows_open());
+            }
+        }
+    }
+
+    #[test]
+    fn test_stage_a_cached_pool_restart() {
+        use CachedFamily::{Context, Descriptor, Qrec};
+
+        let mut pool = fw::FwPoolInner::default();
+        let sizes = [0xc000, 0xc000, fw::SKSM_RENDER_QUEUE_SIZE];
+        let mut previous = [0; 3];
+        for cycle in 0..4 {
+            for (i, family) in [Context, Descriptor, Qrec].into_iter().enumerate() {
+                let size = sizes[i];
+                assert!(pool.reserve_cached(family, size));
+                pool.stats.allocated(family, true);
+                let va = ok!(pool.alloc_va(size));
+                if cycle != 0 {
+                    assert_eq!(va, previous[i]);
+                }
+                previous[i] = va;
+                pool.retain(fw::RetainedFwObj::kunit_entry(family, 17, true));
+            }
+            assert_eq!(pool.cached.total_objs, 3);
+            assert_eq!(pool.stats.qrec_retained, 1);
+            let retained = pool.release_cached();
+            assert_eq!(retained.len(), 3);
+            assert!(pool.cached.is_released());
+            assert!(!pool.reserve_cached(Qrec, sizes[2]));
+            assert_eq!(pool.cached.total_objs, 0);
+            assert_eq!(pool.cached.qrec_count, 0);
+            assert_eq!(pool.cached.ctx_count, 0);
+            assert_eq!(pool.cached.desc_bytes, 0);
+            assert_eq!(pool.stats.qrec_fresh, 0);
+            assert_eq!(pool.stats.qrec_retained, 0);
+            assert_eq!(pool.stats.ctx_retained, 0);
+            assert_eq!(pool.stats.desc_retained, 0);
+            for (va, size) in previous.into_iter().zip(sizes) {
+                pool.return_va(va, size);
+            }
+            pool.cached.reset();
+            assert!(pool.take_qrec(u64::MAX, u64::MAX).is_none());
+            assert!(pool.take_ctx(u64::MAX).is_none());
+        }
+    }
+
+    #[test]
+    fn test_stage_a_fabric_restore() {
+        use core::cell::Cell;
+        use sleep::FabricSnapshot;
+
+        const BASE: usize = 0x0100_0000;
+        const SIZE: u64 = 0x0100_1000;
+        let spec = ok!(chip::lookup_by_id(0x8132));
+        let boot = |off: usize| 0x8000_0000 | off as u32;
+        let mut captured = 0;
+        let snapshot = FabricSnapshot::capture(spec, SIZE, |off| {
+            captured += 1;
+            boot(off)
+        });
+        assert_eq!(captured, 29);
+
+        // Mix retained and reset words. Track the final read relative to the last write.
+        let lost = [BASE + 0x24c, BASE + 0x104, BASE + 0x600, BASE + 0xc00, BASE];
+        let mut writes = [(0, 0); 5];
+        let mut count = 0;
+        let mut reads = 0;
+        let last_read = Cell::new(None);
+        snapshot.restore(
+            spec,
+            SIZE,
+            |off| {
+                reads += 1;
+                last_read.set(Some(off));
+                if lost.contains(&off) { 0 } else { boot(off) }
+            },
+            |off, val| {
+                last_read.set(None);
+                if let Some(slot) = writes.get_mut(count) {
+                    *slot = (off, val);
+                }
+                count += 1;
+            },
+        );
+        assert_eq!(count, lost.len());
+        assert_eq!(writes, lost.map(|off| (off, boot(off))));
+        assert_eq!(reads, 30);
+        assert_eq!(last_read.get(), Some(BASE));
+
+        // A later wake loses auto-gating alone. Still flush through unchanged global control.
+        let mut reads = 0;
+        let mut writes = 0;
+        let mut restored = None;
+        snapshot.restore(
+            spec,
+            SIZE,
+            |off| {
+                reads += 1;
+                last_read.set(Some(off));
+                if off == BASE + 0x600 { 0 } else { boot(off) }
+            },
+            |off, val| {
+                writes += 1;
+                restored = Some((off, val));
+            },
+        );
+        assert_eq!(writes, 1);
+        assert_eq!(restored, Some((BASE + 0x600, boot(BASE + 0x600))));
+        assert_eq!(reads, 30);
+        assert_eq!(last_read.get(), Some(BASE));
+
+        // No reset means no writes and no extra read-back.
+        let mut reads = 0;
+        let mut writes = 0;
+        snapshot.restore(
+            spec,
+            SIZE,
+            |off| {
+                reads += 1;
+                boot(off)
+            },
+            |_, _| writes += 1,
+        );
+        assert_eq!(reads, 29);
+        assert_eq!(writes, 0);
+    }
+
+    #[test]
+    fn test_stage_a_fabric_restore_guards() {
+        use sleep::FabricSnapshot;
+
+        let classic = ok!(chip::lookup_by_id(0x8132));
+        let g15s = ok!(chip::lookup_by_id(0x6030));
+        let g17p = ok!(chip::lookup_by_id(0x8140));
+        let size = 0x0100_1000;
+        let valid = FabricSnapshot::capture(classic, size, |_| 1);
+        let mut reads = 0;
+        let mut writes = 0;
+        let mut read = |_| {
+            reads += 1;
+            0
+        };
+        let mut write = |_, _| writes += 1;
+        FabricSnapshot::EMPTY.restore(classic, size, &mut read, &mut write);
+        for (spec, len) in [(classic, size - 1), (g15s, 0x0100_0000), (g17p, size)] {
+            let invalid = FabricSnapshot::capture(spec, len, &mut read);
+            invalid.restore(classic, size, &mut read, &mut write);
+            valid.restore(spec, len, &mut read, &mut write);
+        }
+        assert_eq!(reads, 0);
+        assert_eq!(writes, 0);
+    }
+
+    #[test]
+    fn test_stage_a_s2r_state_machine_and_aborts() {
+        use sleep::{CompleteAction, PrepareAction, StageAController, StageAQuiescence, StageAState};
+
+        let quiet = StageAQuiescence {
+            healthy: true,
+            ..StageAQuiescence::default()
+        };
+
+        /* 1. Unsupported chip refuses arming. */
+        let mut ctl = StageAController::new();
+        assert!(ctl.allows_open());
+        assert_eq!(ctl.arm(false, quiet, 0), Err(EOPNOTSUPP));
+        assert_eq!(ctl.state(), StageAState::Running);
+
+        /* 2. Every non-quiescent condition refuses arming and keeps admission open. */
+        for busy in [
+            StageAQuiescence { open_files: 1, ..quiet },
+            StageAQuiescence { live_vms: 1, ..quiet },
+            StageAQuiescence { active_kicks: 1, ..quiet },
+            StageAQuiescence { quarantined_classic_comp: 1, ..quiet },
+            StageAQuiescence { quarantined_classic_render: 1, ..quiet },
+            StageAQuiescence { quarantined_sksm_comp: 1, ..quiet },
+            StageAQuiescence { quarantined_sksm_render: 1, ..quiet },
+            StageAQuiescence { held_kills: 1, ..quiet },
+            StageAQuiescence { address_space_leaked: true, ..quiet },
+            StageAQuiescence { recovery_active: true, ..quiet },
+            StageAQuiescence { healthy: false, ..quiet },
+            StageAQuiescence { stopped: true, ..quiet },
+        ] {
+            assert_eq!(ctl.arm(true, busy, 0), Err(EBUSY));
+            assert_eq!(ctl.state(), StageAState::Running);
+            assert!(ctl.allows_open());
+        }
+
+        /* 3. Unarmed firmware sleep is refused; unarmed s2idle skips while holding genpd. */
+        assert_eq!(ctl.begin_prepare(true, quiet, 0), Err(EBUSY));
+        assert_eq!(
+            ctl.begin_prepare(false, quiet, 0),
+            Ok(PrepareAction::SkipNonFirmware)
+        );
+        assert!(ctl.holds_genpd_noirq(false));
+
+        /* 4. Arm closes admission; cancel cleanly reopens admission. */
+        let gen1 = ok!(ctl.arm(true, quiet, 5));
+        assert!(!ctl.allows_open());
+        assert!(matches!(
+            ctl.state(),
+            StageAState::Armed { generation, pre_resume_count: 5 } if generation == gen1
+        ));
+        assert_eq!(ctl.begin_prepare(false, quiet, 5), Err(EBUSY)); /* s2idle refused when armed */
+        assert_eq!(ctl.cancel(), Ok(()));
+        assert_eq!(ctl.state(), StageAState::Running);
+        assert!(ctl.allows_open());
+
+        /* 5. Aborted suspend BEFORE commit stop restores Running cleanly. */
+        let gen2 = ok!(ctl.arm(true, quiet, 5));
+        assert_eq!(
+            ctl.begin_prepare(true, quiet, 5),
+            Ok(PrepareAction::ArmCommitStop { generation: gen2 })
+        );
+        assert!(ctl.holds_genpd_noirq(true));
+        assert_eq!(ctl.cancel(), Err(EBUSY)); /* cannot cancel once Quiesced */
+        assert_eq!(
+            ctl.on_complete(false, false, false, 5, false),
+            CompleteAction::AbortedBeforeStop
+        );
+        assert_eq!(ctl.state(), StageAState::Running);
+        assert_eq!(ctl.restart_count(), 0);
+        assert!(ctl.allows_open());
+
+        /* 6. Failed commit-prepare rollback returns cleanly to Armed so operator can cancel. */
+        let _ = ok!(ctl.arm(true, quiet, 5));
+        assert!(ctl.begin_prepare(true, quiet, 5).is_ok());
+        ctl.abort_prepare_before_commit();
+        assert!(matches!(ctl.state(), StageAState::Armed { .. }));
+        assert_eq!(ctl.cancel(), Ok(()));
+
+        /* 7. Genuine physical S2R (commit ok + pm_resume_via_firmware + resume counter advance)
+         *    warms firmware and advances restart_count & epoch. */
+        let gen3 = ok!(ctl.arm(true, quiet, 5));
+        assert_eq!(
+            ctl.begin_prepare(true, quiet, 5),
+            Ok(PrepareAction::ArmCommitStop { generation: gen3 })
+        );
+        assert_eq!(
+            ctl.on_complete(true, true, true, 6, false),
+            CompleteAction::WarmRestart { generation: gen3 }
+        );
+        assert!(!ctl.allows_open());
+        ctl.finish_restart(true);
+        assert_eq!(ctl.state(), StageAState::Running);
+        assert_eq!(ctl.restart_count(), 1);
+        assert_eq!(ctl.epoch(), 1);
+        assert!(ctl.allows_open());
+
+        /* 8. Dark wake stays parked until real non-dark wake advances resume counter. */
+        let gen4 = ok!(ctl.arm(true, quiet, 6));
+        assert!(ctl.begin_prepare(true, quiet, 6).is_ok());
+        assert_eq!(
+            ctl.on_complete(true, true, true, 7, true),
+            CompleteAction::DeferDarkWake
+        );
+        assert!(matches!(ctl.state(), StageAState::Stopped { .. }));
+        assert_eq!(ctl.begin_prepare(true, quiet, 7), Ok(PrepareAction::KeepParked));
+        let mut failed = ctl;
+        failed.park_failed();
+        assert!(matches!(failed.state(), StageAState::FailedPinned { .. }));
+        assert_eq!(failed.cancel(), Err(EBUSY));
+        let mut aborted = ctl;
+        assert_eq!(
+            aborted.on_complete(false, false, true, 7, false),
+            CompleteAction::PinFailed { reason: "no_physical_wake" }
+        );
+        assert_eq!(
+            ctl.on_complete(false, false, true, 8, false),
+            CompleteAction::WarmRestart { generation: gen4 }
+        );
+        ctl.finish_restart(true);
+        assert_eq!(ctl.restart_count(), 2);
+
+        /* 9. A stopped ASC without a resume counter advance stays pinned. */
+        let mut ctl_ab = StageAController::new();
+        let _ = ok!(ctl_ab.arm(true, quiet, 10));
+        assert!(ctl_ab.begin_prepare(true, quiet, 10).is_ok());
+        assert_eq!(
+            ctl_ab.on_complete(true, true, true, 10, false),
+            CompleteAction::PinFailed { reason: "no_physical_wake" }
+        );
+        assert!(!ctl_ab.allows_open());
+        assert_eq!(ctl_ab.cancel(), Err(EBUSY));
+        assert_eq!(ctl_ab.arm(true, quiet, 11), Err(EBUSY));
+
+        /* 10. A failed stop must stay pinned even if the first wake was dark. */
+        for dark_wake in [false, true] {
+            let mut ctl_ce = StageAController::new();
+            let _ = ok!(ctl_ce.arm(true, quiet, 10));
+            assert!(ctl_ce.begin_prepare(true, quiet, 10).is_ok());
+            assert_eq!(
+                ctl_ce.on_complete(true, false, true, 11, dark_wake),
+                CompleteAction::PinFailed { reason: "commit_stop_failed" }
+            );
+            assert!(!ctl_ce.allows_open());
+            assert_eq!(ctl_ce.begin_prepare(true, quiet, 11), Err(EBUSY));
+        }
+
+        /* 11. Warm restart handshake failure -> FailedPinned! */
+        let mut ctl_wf = StageAController::new();
+        let _ = ok!(ctl_wf.arm(true, quiet, 10));
+        assert!(ctl_wf.begin_prepare(true, quiet, 10).is_ok());
+        assert!(matches!(
+            ctl_wf.on_complete(true, true, true, 11, false),
+            CompleteAction::WarmRestart { .. }
+        ));
+        ctl_wf.finish_restart(false);
+        assert!(matches!(
+            ctl_wf.state(),
+            StageAState::FailedPinned { reason: "warm_restart_failed" }
+        ));
+        assert!(!ctl_wf.allows_open());
+    }
+
+    #[test]
+    fn test_stage_c_classic_live_client_s2r() {
+        use sleep::{
+            CompleteAction, PrepareAction, StageAController, StageAQuiescence, StageAState,
+        };
+
+        let classic = ok!(chip::lookup_by_id(0x8132));
+        let neo = ok!(chip::lookup_by_id(0x8140));
+        let g15s = ok!(chip::lookup_by_id(0x6030));
+        assert!(sleep::live_clients_supported(classic));
+        assert!(sleep::live_clients_supported(neo));
+        assert!(!sleep::live_clients_supported(g15s));
+        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
+            assert!(!sleep::live_clients_supported(spec));
+        }
+
+        let live = StageAQuiescence {
+            open_files: 6,
+            live_vms: 2,
+            healthy: true,
+            ..Default::default()
+        };
+        assert!(!live.is_quiescent());
+        assert!(live.is_quiescent_live());
+
+        /* 1. Unarmed auto live-client deep sleep succeeds with live clients/VMs. */
+        let mut ctl = StageAController::new();
+        assert_eq!(
+            ctl.begin_prepare_live(true, live, 4, true),
+            Ok(PrepareAction::ArmCommitStop { generation: 1 })
+        );
+        assert!(matches!(
+            ctl.state(),
+            StageAState::Quiesced {
+                generation: 1,
+                pre_resume_count: 4,
+                auto_live: true,
+            }
+        ));
+        assert!(!ctl.allows_open());
+        assert!(ctl.holds_genpd_noirq(true));
+        assert_eq!(
+            ctl.on_complete(true, true, true, 5, false),
+            CompleteAction::WarmRestart { generation: 1 }
+        );
+        ctl.finish_restart(true);
+        assert_eq!(ctl.state(), StageAState::Running);
+        assert!(ctl.allows_open());
+        assert_eq!(ctl.restart_count(), 1);
+        assert_eq!(ctl.epoch(), 1);
+
+        /* 2. Active kicks, quarantine, leak, or recovery still refuse live-client S2R. */
+        for busy in [
+            StageAQuiescence { active_kicks: 1, ..live },
+            StageAQuiescence { quarantined_classic_render: 1, ..live },
+            StageAQuiescence { address_space_leaked: true, ..live },
+            StageAQuiescence { recovery_active: true, ..live },
+        ] {
+            assert!(!busy.is_quiescent_live());
+            assert_eq!(ctl.begin_prepare_live(true, busy, 5, true), Err(EBUSY));
+            assert_eq!(ctl.state(), StageAState::Running);
+            assert_eq!(ctl.last_outcome(), "refused_busy");
+        }
+
+        /* 3. Prepare-time abort rolls auto_live back to Running (not Armed). */
+        assert!(ctl.begin_prepare_live(true, live, 5, true).is_ok());
+        ctl.abort_prepare_before_commit();
+        assert_eq!(ctl.state(), StageAState::Running);
+        assert!(ctl.allows_open());
+
+        /* 4. Pre-commit sleep abort returns cleanly to Running. */
+        assert!(ctl.begin_prepare_live(true, live, 5, true).is_ok());
+        assert_eq!(
+            ctl.on_complete(false, false, false, 5, false),
+            CompleteAction::AbortedBeforeStop
+        );
+        assert_eq!(ctl.state(), StageAState::Running);
+        assert!(ctl.allows_open());
+
+        /* 5. Dark wake preserves auto_live across Stopped -> KeepParked -> WarmRestart. */
+        assert!(ctl.begin_prepare_live(true, live, 5, true).is_ok());
+        assert!(ctl.is_auto_live());
+        assert_eq!(
+            ctl.on_complete(true, true, true, 6, true),
+            CompleteAction::DeferDarkWake
+        );
+        assert!(ctl.is_auto_live());
+        assert_eq!(
+            ctl.begin_prepare_live(true, live, 6, true),
+            Ok(PrepareAction::KeepParked)
+        );
+        assert!(ctl.is_auto_live());
+        assert!(matches!(
+            ctl.on_complete(false, false, true, 7, false),
+            CompleteAction::WarmRestart { .. }
+        ));
+        ctl.finish_restart(true);
+        assert!(!ctl.is_auto_live());
+        assert_eq!(ctl.state(), StageAState::Running);
+
+        /* 6. s2idle stays SkipNonFirmware; non-Stage-C (allow_auto_live=false) stays refused. */
+        assert_eq!(
+            ctl.begin_prepare_live(false, live, 7, true),
+            Ok(PrepareAction::SkipNonFirmware)
+        );
+        assert_eq!(ctl.begin_prepare_live(true, live, 7, false), Err(EBUSY));
+        assert_eq!(ctl.last_outcome(), "refused_unarmed");
+
+        /* 7. Dark-wake KeepParked failure pins auto_live controller closed (caller fail_stops). */
+        assert_eq!(
+            ctl.begin_prepare_live(true, live, 7, true),
+            Ok(PrepareAction::ArmCommitStop { generation: 5 })
+        );
+        assert_eq!(
+            ctl.on_complete(true, true, true, 8, true),
+            CompleteAction::DeferDarkWake
+        );
+        assert_eq!(
+            ctl.begin_prepare_live(true, live, 8, true),
+            Ok(PrepareAction::KeepParked)
+        );
+        ctl.park_failed();
+        assert!(matches!(
+            ctl.state(),
+            StageAState::FailedPinned { reason: "park_failed" }
+        ));
+        assert!(!ctl.allows_open());
+        assert_eq!(ctl.begin_prepare_live(true, live, 8, true), Err(EBUSY));
+
+        /* 8. Kick gate sleep-pause step: cancelled workers / KICK never block while sleeping. */
+        assert_eq!(fw::kick_gate_sleep_step(false, false), fw::KickGateStep::Enter);
+        assert_eq!(fw::kick_gate_sleep_step(false, true), fw::KickGateStep::Enter);
+        assert_eq!(fw::kick_gate_sleep_step(true, false), fw::KickGateStep::Keep);
+        assert_eq!(fw::kick_gate_sleep_step(true, true), fw::KickGateStep::Wait);
     }
 
     /* Expand each wire offset separately so KUnit reports the failing field. */
@@ -15195,7 +16769,7 @@ mod tests {
         assert_eq!(op_sz, 0x44000);
         assert!(op_va + op_sz <= cpool_va);
 
-        let rlay = queue::SksmRenderLayout::new_for(false, true, 0);
+        let rlay = queue::SksmRenderLayout::new_for(cmd::PbLayout::new(false, 24 << 30), true, 0);
         let (trec_va, trec_sz) = rlay.range(queue::RendObj::TargetRec);
         let (tpc_va, tpc_sz) = rlay.range(queue::RendObj::Tpc);
         let (tvb_va, tvb_sz) = rlay.range(queue::RendObj::Tvb);

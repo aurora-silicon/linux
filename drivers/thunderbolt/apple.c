@@ -3313,6 +3313,7 @@ static int apple_nhi_probe(struct platform_device *pdev)
 		mutex_lock(&anhi->tb->lock);
 		goto err_unlock_tb_domain;
 	}
+	device_enable_async_suspend(&pdev->dev);
 	WRITE_ONCE(acio->nhi_pdev, pdev);
 	acio->nhi_boot_status = 0;
 	complete(&acio->nhi_boot_completion);
