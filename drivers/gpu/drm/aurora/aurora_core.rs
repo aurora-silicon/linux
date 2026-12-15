@@ -4596,9 +4596,8 @@ mod tests {
          * after a run (four compute and three render graphs, all clients gone). An M5 render
          * graph no longer holds a pool (64 MiB of blocks, an 8 MiB directory and a 16 KiB block
          * list, 73,744 KiB): its owners' pools are built to their plans and go with them. Its
-         * TVB is stock's 16 MiB floor (`cmd::M5_TVB_BLOCKS`), 8 MiB more than the 8 MiB TVB of
-         * that measurement (18,784 KiB). */
-        for (is_m5, compute_kib, render_kib) in [(true, 40_976, 26_976), (false, 23_616, 55_456)] {
+         * TVB backing grows with the block count. The other objects use 10,592 KiB. */
+        for (is_m5, compute_kib, render_kib) in [(true, 40_976, 35_168), (false, 23_616, 55_456)] {
             for qid in 32..64u32 {
                 assert_eq!(
                     queue::SksmComputeLayout::new(is_m5, qid).pinned_bytes(),
@@ -5077,16 +5076,16 @@ mod tests {
     fn test_m5_tvb_initial_size_and_pb_header() {
         let rd = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
         let slice = queue::sksm_render_compact_slice(true);
-        /* Every M5 render graph starts with stock's 16 MiB heap floor: 32 blocks of 512 KiB at a
+        /* Every M5 render graph starts with 48 blocks of 512 KiB at a
          * 544 KiB stride (32 KiB guards), inside its own slice; G17P is unchanged. */
         for pair in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
             let lay = queue::SksmRenderLayout::new(cmd::PbLayout::new(true, 24 << 30), pair);
-            assert_eq!(lay.tvb_geometry(), (32, 0x80000, 0x88000));
-            assert_eq!(lay.tvb_bytes(), 16 << 20);
+            assert_eq!(lay.tvb_geometry(), (48, 0x80000, 0x88000));
+            assert_eq!(lay.tvb_bytes(), 24 << 20);
             let (va, len) = lay.range(queue::RendObj::Tvb);
             let base = queue::SKSM_RENDER_COMPACT_BASE + u64::from(pair) * slice;
             assert_eq!(va, base + 0x01c0_0000);
-            assert_eq!(len, 31 * 0x88000 + 0x80000);
+            assert_eq!(len, 47 * 0x88000 + 0x80000);
             assert!(va + len <= base + slice);
             /* Nothing else of the graph's slice lies in its TVB. */
             for &(o, n) in lay.client_ranges().iter() {
@@ -5105,9 +5104,9 @@ mod tests {
         assert_eq!((layout.pages_off, layout.page_bytes), (0xc000, 0x28000));
         assert_eq!(cmd::PbLayout::new(true, 16 << 30).slots, 1650);
         assert_eq!(cmd::PbLayout::new(true, u64::MAX).slots, 2673);
-        assert_eq!(cmd::PbLayout::new(true, 0).slots, 99);
+        assert_eq!(cmd::PbLayout::new(true, 0).slots, 165);
 
-        /* The PB graph of a fresh 32-block heap, whatever the memory held before. */
+        /* The PB graph of a fresh 48-block heap, whatever the memory held before. */
         let n = cmd::M5_TVB_BLOCKS;
         let mut blocks = [0u64; 48];
         for (i, b) in blocks.iter_mut().take(n).enumerate() {
@@ -5174,8 +5173,8 @@ mod tests {
         const N: u32 = BASE as u32;
         const LAYOUT: cmd::PbLayout = cmd::PbLayout::new(true, 24 << 30);
         const SLOTS: u32 = LAYOUT.slots as u32;
-        assert_eq!(LAYOUT.m5_idle_target(256, BASE), None);
-        assert_eq!(LAYOUT.m5_idle_target(257, BASE), Some(49));
+        assert_eq!(LAYOUT.m5_idle_target(384, BASE), None);
+        assert_eq!(LAYOUT.m5_idle_target(385, BASE), Some(73));
         assert_eq!(LAYOUT.m5_idle_target(512, BASE), Some(96));
         assert_eq!(LAYOUT.m5_idle_target(768, 96), None);
         assert_eq!(LAYOUT.m5_idle_target(769, 96), Some(145));
@@ -5200,7 +5199,7 @@ mod tests {
         let rd = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
         // Wrap, append two separately mapped extensions and return to the pool.
         for (blocks, gva, read, n, total) in [
-            (0, 0x10_03c0_0000, 2452, BASE, 9),
+            (0, 0x10_03c0_0000, 2452, BASE, 25),
             (BASE, 0x10_8200_0000, 2452, 96, 73),
             (96, 0x10_a000_0000, 2452, 825, 802),
             (0, 0x10_03c0_0000, 0, BASE, N),
@@ -5240,9 +5239,9 @@ mod tests {
             LAYOUT.m5_idle_heap(h, BASE, [0x10_8200_0000].into_iter(), 1, |i, p| {
                 abi::put_u32(list, i * 4, p)
             });
-        assert_eq!((total, pages), (33, 33 * 16));
+        assert_eq!((total, pages), (N + 1, (N + 1) * 16));
         assert_eq!(rd(list, 0), 0x780 + 17);
-        assert_eq!(rd(list, 31 * 16 * 4), 0x10400);
+        assert_eq!(rd(list, (BASE - 1) * 16 * 4), 0x10400);
     }
 
     #[test]

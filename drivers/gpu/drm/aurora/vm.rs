@@ -1997,24 +1997,20 @@ impl Vm {
             };
         }
 
-        /* Every op lies in [batch_lo, batch_hi) (`validate_va` rejected overflowing ranges). */
-        let (batch_lo, batch_hi) = ops.iter().fold((u64::MAX, 0u64), |(lo, hi), (op, _)| {
-            (lo.min(op.va), hi.max(op.va + op.size))
+        /* Sum op pages (`validate_va` rejected zero, unaligned, and overflowing ranges). */
+        let total_pages = ops.iter().fold(0u64, |n, (op, _)| {
+            n.saturating_add(op.size / PAGE_SIZE as u64)
         });
-        let span = batch_hi - batch_lo;
         /* `aurora_vm_bind` stages 2-8: the batch's op count and bytes / page size. */
         let stage = |phase: u8, value: u64, res: Option<&Result>| {
             if trace {
-                let pages = ops.iter().fold(0u64, |n, (op, _)| {
-                    n.saturating_add(op.size / PAGE_SIZE as u64)
-                });
                 let err = res
                     .and_then(|r| r.as_ref().err())
                     .map_or(0, |e| e.to_errno());
-                shim::trace_vm_bind(phase, ops.len() as u32, pages, value, err);
+                shim::trace_vm_bind(phase, ops.len() as u32, total_pages, value, err);
             }
         };
-        stage(2, span, None);
+        stage(2, total_pages.saturating_mul(PAGE_SIZE as u64), None);
 
         let mut dropped: KVVec<ARef<AuroraBo>> = KVVec::new();
         let (res, mut freed_l3) = {
@@ -2024,14 +2020,24 @@ impl Vm {
             let res = self.apply_batch(&mut g, ops, pages, &mut dropped, &stage);
             g.pt.trace_clean = false;
             g.mappings.trim();
-            g.pt.reclaim_empty(batch_lo, span);
+            for (op, _) in ops {
+                g.pt.reclaim_empty(op.va, op.size);
+            }
             stage(6, 0, None);
-            /* The whole span, on every path, under the lock that orders it with the binding:
-             * unbound, the tables are walked under no ASID, and binding one invalidates it
-             * whole. Emptied tables are reused or freed only after this. */
+            /* Invalidate every op's range, on every path, under the lock that orders it with
+             * the binding: unbound, the tables are walked under no ASID, and binding one
+             * invalidates it whole. Fall back to a single full-ASID invalidation only when the
+             * sum of op sizes exceeds 2048 pages (32 MiB), not merely because two small ops
+             * sit far apart. Emptied tables are reused or freed only after this. */
             let asid = g.binding.asid();
             if asid != 0 {
-                self.uat.tlbi_range(asid, batch_lo, span);
+                if total_pages > 2048 {
+                    self.uat.tlbi_asid(asid);
+                } else {
+                    for (op, _) in ops {
+                        self.uat.tlbi_range(asid, op.va, op.size);
+                    }
+                }
             }
             stage(7, u64::from(asid), None);
             let freed = g.pt.take_freed_pt();

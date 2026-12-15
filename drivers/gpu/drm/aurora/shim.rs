@@ -33,6 +33,11 @@ pub(crate) struct FwMemHandle {
 }
 
 #[repr(C)]
+pub(crate) struct RtWorkerCtx {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
 pub(crate) struct WorkCtx {
     _opaque: [u8; 0],
 }
@@ -152,7 +157,14 @@ extern "C" {
     #[cfg(CONFIG_KUNIT = "y")]
     fn aurora_shim_mem_live() -> core::ffi::c_long;
     fn aurora_shim_fw_free(handle: *mut FwMemHandle);
+    fn aurora_shim_rt_worker_alloc() -> *mut RtWorkerCtx;
+    fn aurora_shim_rt_worker_destroy(rt_worker: *mut RtWorkerCtx);
     fn aurora_shim_work_alloc(
+        fn_cb: unsafe extern "C" fn(*mut c_void),
+        ctx: *mut c_void,
+    ) -> *mut WorkCtx;
+    fn aurora_shim_work_alloc_rt(
+        rt_worker: *mut RtWorkerCtx,
         fn_cb: unsafe extern "C" fn(*mut c_void),
         ctx: *mut c_void,
     ) -> *mut WorkCtx;
@@ -331,6 +343,14 @@ extern "C" {
     fn aurora_shim_clpc_has_gpu(ctx: *const ClpcCtx) -> bool;
     fn aurora_shim_clpc_set_effort(ctx: *mut ClpcCtx, effort_ptr: *mut c_void);
     fn aurora_shim_clpc_poke(ctx: *mut ClpcCtx);
+    fn aurora_shim_clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32);
+    fn aurora_shim_clpc_power_cap(ctx: *mut ClpcCtx) -> u32;
+    fn aurora_shim_zone_temp(name: *const c_char, temp: *mut c_int) -> c_int;
+    fn aurora_shim_fans_request(
+        dev: *mut bindings::device,
+        permille: c_uint,
+        min_step_rpm: c_uint,
+    ) -> c_int;
     fn aurora_shim_clpc_put(ctx: *mut ClpcCtx);
     fn aurora_shim_feed_qos_alloc(floor_pct: c_uint) -> *mut FeedQosCtx;
     fn aurora_shim_feed_qos_apply(ctx: *mut FeedQosCtx, enabled: bool) -> bool;
@@ -866,12 +886,36 @@ pub(crate) fn fw_free(handle: *mut FwMemHandle) {
 }
 
 #[inline]
+pub(crate) fn rt_worker_alloc() -> *mut RtWorkerCtx {
+    // SAFETY: spawns a dedicated `sched_set_fifo_low` kthread worker (`aurora_rt_ev`).
+    unsafe { aurora_shim_rt_worker_alloc() }
+}
+
+#[inline]
+pub(crate) fn rt_worker_destroy(rt_worker: *mut RtWorkerCtx) {
+    if !rt_worker.is_null() {
+        // SAFETY: `rt_worker` was returned by `rt_worker_alloc` and all its works are destroyed.
+        unsafe { aurora_shim_rt_worker_destroy(rt_worker) };
+    }
+}
+
+#[inline]
 pub(crate) fn work_alloc(
     fn_cb: unsafe extern "C" fn(*mut c_void),
     ctx: *mut c_void,
 ) -> *mut WorkCtx {
     // SAFETY: caller ensures `ctx` remains valid until `work_destroy` completes.
     unsafe { aurora_shim_work_alloc(fn_cb, ctx) }
+}
+
+#[inline]
+pub(crate) fn work_alloc_rt(
+    rt_worker: *mut RtWorkerCtx,
+    fn_cb: unsafe extern "C" fn(*mut c_void),
+    ctx: *mut c_void,
+) -> *mut WorkCtx {
+    // SAFETY: `rt_worker` and `ctx` remain valid until `work_destroy` completes.
+    unsafe { aurora_shim_work_alloc_rt(rt_worker, fn_cb, ctx) }
 }
 
 #[inline]
@@ -1892,6 +1936,39 @@ pub(crate) fn clpc_poke(ctx: *mut ClpcCtx) {
         // SAFETY: `ctx` outlives all active kicks (dropped after DRM registration unbinds).
         unsafe { aurora_shim_clpc_poke(ctx) };
     }
+}
+
+#[inline]
+pub(crate) fn clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32) {
+    if !ctx.is_null() {
+        // SAFETY: `ctx` is held alive by the caller's `ClpcGuard`.
+        unsafe { aurora_shim_clpc_set_power_mw(ctx, power_mw) };
+    }
+}
+
+#[inline]
+pub(crate) fn clpc_power_cap(ctx: *mut ClpcCtx) -> u32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` is held alive by the caller's `ClpcGuard`.
+    unsafe { aurora_shim_clpc_power_cap(ctx) }
+}
+
+pub(crate) fn zone_temp(name: &CStr) -> Option<i32> {
+    let mut temp: c_int = 0;
+    // SAFETY: `name` is NUL-terminated and `temp` is a valid destination.
+    let ret = unsafe { aurora_shim_zone_temp(name.as_char_ptr(), &mut temp) };
+    (ret == 0 && (0..=125_000).contains(&temp)).then_some(temp)
+}
+
+pub(crate) fn fans_request(
+    dev: *mut bindings::device,
+    permille: u32,
+    min_step_rpm: u32,
+) -> i32 {
+    // SAFETY: `dev` is NULL (shim locks `macsmc-hwmon` internally) or a locked bound hwmon device.
+    unsafe { aurora_shim_fans_request(dev, permille, min_step_rpm) }
 }
 
 pub(crate) fn feed_qos_alloc(floor_pct: u32) -> *mut FeedQosCtx {

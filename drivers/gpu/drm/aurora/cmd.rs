@@ -2554,8 +2554,8 @@ pub(crate) fn sksm_scene_registers(
     (scratch, pm_metric)
 }
 
-/// The compact slice contains the 16 MiB floor. Extensions use the VM window.
-pub(crate) const M5_TVB_BLOCKS: usize = 32;
+/// The compact slice contains the 24 MiB floor. Extensions use the VM window.
+pub(crate) const M5_TVB_BLOCKS: usize = 48;
 pub(crate) const M5_PB_BLOCK_PAGES: usize = 16;
 const M5_GROUP: usize = 33;
 /// A 64-byte scene scratch entry holds a header and seven page groups.
@@ -2584,11 +2584,12 @@ impl PbLayout {
         // Stock parameter_capacity reserves five percent of RAM in groups
         // of 33 half-MiB blocks. Reserve list space, not physical blocks.
         let groups = (ram / 20).div_ceil(M5_GROUP as u64 * 0x80000);
+        let min_groups = (3 * M5_TVB_BLOCKS).div_ceil(M5_GROUP);
         let slots = if groups > (M5_MAX_SLOTS / M5_GROUP) as u64 {
             M5_MAX_SLOTS
-        } else if groups < 3 {
+        } else if groups < min_groups as u64 {
             // The initial backing must fit even under the normal limit.
-            3 * M5_GROUP
+            min_groups * M5_GROUP
         } else {
             groups as usize * M5_GROUP
         };
