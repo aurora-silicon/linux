@@ -3805,6 +3805,7 @@ static void brcmf_pcie_wowl_deep_report(struct brcmf_pciedev_info *devinfo, u32 
 	if (!devinfo->wowl_deep)
 		return;
 	devinfo->wowl_deep = false;
+	apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, false);
 	shared = brcmf_pcie_read_ram32(devinfo, devinfo->ci->ramsize - 4);
 	dev_info(&devinfo->pdev->dev,
 		 "WoWLAN firmware sleep: %s (intmask %#x, shared %#x, was %#x)\n",
