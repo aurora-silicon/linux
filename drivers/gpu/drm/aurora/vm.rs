@@ -67,8 +67,13 @@ pub(crate) const CLASSIC_RENDER_SLOTS: usize = 8;
 pub(crate) const CLASSIC_TPC_BYTES: usize = 0x0020_0000;
 pub(crate) const CLASSIC_TILEMAP_BYTES: usize = 0x0010_0000;
 const PB_HEAP_BLOCKS: u32 = 512;
-const PB_HEAP_BYTES: usize = (PB_HEAP_BLOCKS as usize) * 0x20000;
+pub(crate) const PB_HEAP_BYTES: usize = (PB_HEAP_BLOCKS as usize) * 0x20000;
 const PB_HEAP_GVA: u64 = 0x70_c000_0000;
+/// Shared per-pool 64-segment clustered tilemap buffer for multi-cluster Classic G15 GPUs
+/// (`0x70_8000_0000..0x70_8100_0000`, between SCS compute pools and SCS compute records).
+const CLASSIC_CT_GVA: u64 = 0x70_8000_0000;
+pub(crate) const CLASSIC_CT_BYTES: usize = 0x0100_0000;
+const CLASSIC_CT_RANGE: (u64, u64) = (CLASSIC_CT_GVA, CLASSIC_CT_BYTES as u64);
 const R_POOL_GVA: u64 = 0x70_1000_0000;
 const R_STATE_GVA: u64 = 0x70_1200_0000;
 const R_LIST_GVA: u64 = 0x70_1202_0000;
@@ -156,6 +161,10 @@ pub(crate) struct ClassicRenderAcquire {
     pub(crate) scratch_fw: u64,
     pub(crate) pre_gva: [u64; 3],
     pub(crate) aux_gva: u64,
+    pub(crate) ct_gva: u64,
+    pub(crate) ct_bytes: u64,
+    pub(crate) ct_meta_gva: u64,
+    pub(crate) ct_meta_bytes: u64,
 }
 
 struct ClassicTpcFwMapping {
@@ -177,6 +186,7 @@ struct ClassicRenderPassSlot {
     heap_meta: PinnedPages,
     aux: PinnedPages,
     scene_list: PinnedPages,
+    ct_meta: Option<PinnedPages>,
     _tpc_fw_map: Option<ClassicTpcFwMapping>,
     tpc: PinnedPages,
     tilemap: PinnedPages,
@@ -190,6 +200,8 @@ struct ClassicRenderPassSlot {
     scene_list_gva: u64,
     pre_gva: [u64; 3],
     aux_gva: u64,
+    ct_meta_gva: u64,
+    ct_meta_bytes: usize,
 }
 
 pub(crate) struct ClassicRenderPool {
@@ -213,6 +225,8 @@ pub(crate) struct ClassicRenderPool {
     scrubbed_rgen: AtomicU64,
     last_vm_id: AtomicU32,
     owner_vm_uid: AtomicU64,
+    ct: Option<PinnedPages>,
+    ct_meta_dirty: [AtomicU64; CLASSIC_RENDER_SLOTS],
     slots: KVec<ClassicRenderPassSlot>,
     _charge: gem::MemReservation,
 }
@@ -298,6 +312,24 @@ impl ClassicRenderPool {
 
     pub(crate) fn owner(&self) -> u64 {
         self.owner_vm_uid.load(Ordering::Acquire)
+    }
+
+    /// Zeroes any bytes dirtied by a previous clustered render on pass slot `rslot` and records
+    /// `next_dirty` bytes for the upcoming clustered render.
+    pub(crate) fn prepare_ct_meta(&self, rslot: usize, next_dirty: u64) -> Result {
+        let sidx = rslot % CLASSIC_RENDER_SLOTS;
+        let prev = self.ct_meta_dirty[sidx].swap(next_dirty, Ordering::AcqRel);
+        if prev > 0 {
+            if let Some(sl) = self.slots.get(sidx) {
+                if let Some(ref ct_meta) = sl.ct_meta {
+                    let len = (prev as usize).min(sl.ct_meta_bytes);
+                    if len > 0 {
+                        ct_meta.zero(0, len)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn pass_ticks(&self, rslot: usize) -> FwTimes {
@@ -2526,6 +2558,12 @@ impl Vm {
                 ] {
                     Self::map_within(&mut g.pt, span, base_va, pages)?;
                 }
+                if let Some(ref ct_meta) = sl.ct_meta {
+                    Self::map_within(&mut g.pt, span, sl.ct_meta_gva, ct_meta.pages())?;
+                }
+            }
+            if let Some(ref ct) = rp.ct {
+                Self::map_within(&mut g.pt, CLASSIC_CT_RANGE, CLASSIC_CT_GVA, ct.pages())?;
             }
             Ok(g.binding.asid())
         })();
@@ -2673,6 +2711,15 @@ impl Vm {
                 Self::zero_internal(&sl.aux, CLASSIC_PASS_SLOT_BOS[4])?;
                 Self::zero_internal(&sl.scene_list, CLASSIC_PASS_SLOT_BOS[5])?;
                 Self::zero_internal(&sl.tilemap, CLASSIC_TILEMAP_BYTES)?;
+                if let Some(ref ct_meta) = sl.ct_meta {
+                    Self::zero_internal(ct_meta, sl.ct_meta_bytes)?;
+                }
+            }
+            if let Some(ref ct) = rp.ct {
+                Self::zero_internal(ct, CLASSIC_CT_BYTES)?;
+            }
+            for dirty in rp.ct_meta_dirty.iter() {
+                dirty.store(0, Ordering::Release);
             }
         }
         for sl in rp.slots.iter() {
@@ -2777,6 +2824,10 @@ impl Vm {
                 scratch_fw: sl.scene_user_fw.gpu_va,
                 pre_gva: sl.pre_gva,
                 aux_gva: sl.aux_gva,
+                ct_gva: if rp.ct.is_some() { CLASSIC_CT_GVA } else { 0 },
+                ct_bytes: if rp.ct.is_some() { CLASSIC_CT_BYTES as u64 } else { 0 },
+                ct_meta_gva: sl.ct_meta_gva,
+                ct_meta_bytes: sl.ct_meta_bytes as u64,
             },
             reset_changed,
         )
@@ -2791,12 +2842,33 @@ impl Vm {
         let is_g15_abi = spec.is_classic_g15();
         let param_id = pair_id;
 
-        let charge = ddev.registration_data_with(|reg| {
-            gem::MemReservation::kernel(&reg.ledger, CLASSIC_RENDER_POOL_BYTES as u64)
+        let (ct_meta_cap, charge) = ddev.registration_data_with(|reg| {
+            let cap = if is_g15_abi {
+                crate::cmd::classic_cluster_meta_capacity(reg.topo.num_clusters_total)
+            } else {
+                0
+            };
+            let extra = if cap > 0 {
+                CLASSIC_CT_BYTES + CLASSIC_RENDER_SLOTS * cap
+            } else {
+                0
+            };
+            (
+                cap,
+                gem::MemReservation::kernel(
+                    &reg.ledger,
+                    (CLASSIC_RENDER_POOL_BYTES + extra) as u64,
+                ),
+            )
         });
 
         let dev = bound_dev.as_raw();
         let pb_heap = PinnedPages::new(dev, PB_HEAP_BYTES)?;
+        let ct = if ct_meta_cap > 0 {
+            Some(PinnedPages::new(dev, CLASSIC_CT_BYTES)?)
+        } else {
+            None
+        };
         let uma_pool = PinnedPages::new(dev, COMPUTE_POOL_BYTES)?;
         let uma_state = PinnedPages::new(dev, COMPUTE_STATE_BYTES)?;
         let uma_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
@@ -2820,6 +2892,7 @@ impl Vm {
             let scene_user_gva = base + 0x20000;
             let aux_gva = base + 0x30000;
             let scene_list_gva = base + 0x50000;
+            let ct_meta_gva = if ct_meta_cap > 0 { base + 0x60000 } else { 0 };
             let tpc_gva = base + 0x080000;
             let tilemap_gva = base + 0x280000;
 
@@ -2829,6 +2902,11 @@ impl Vm {
             let heap_meta = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[3])?;
             let aux = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[4])?;
             let scene_list = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[5])?;
+            let ct_meta = if ct_meta_cap > 0 {
+                Some(PinnedPages::new(dev, ct_meta_cap)?)
+            } else {
+                None
+            };
             let tpc = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[6])?;
             let tilemap = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[7])?;
 
@@ -2858,6 +2936,7 @@ impl Vm {
                     heap_meta,
                     aux,
                     scene_list,
+                    ct_meta,
                     _tpc_fw_map: tpc_fw_map,
                     tpc,
                     tilemap,
@@ -2871,6 +2950,8 @@ impl Vm {
                     scene_list_gva,
                     pre_gva,
                     aux_gva,
+                    ct_meta_gva,
+                    ct_meta_bytes: ct_meta_cap,
                 },
                 GFP_KERNEL,
             )?;
@@ -2900,6 +2981,8 @@ impl Vm {
                 scrubbed_rgen: AtomicU64::new(fw.reset_generation()),
                 last_vm_id: AtomicU32::new(0),
                 owner_vm_uid: AtomicU64::new(0),
+                ct,
+                ct_meta_dirty: [const { AtomicU64::new(0) }; CLASSIC_RENDER_SLOTS],
                 slots,
                 _charge: charge,
             },
@@ -2968,6 +3051,9 @@ impl Vm {
 
     fn unmap_classic_render_ranges(&self) {
         self.unmap_internal_ranges(&CLASSIC_RENDER_CLIENT_RANGES);
+        if self.spec.is_classic_g15() {
+            self.unmap_internal_ranges(&[CLASSIC_CT_RANGE]);
+        }
     }
 
     #[inline]
