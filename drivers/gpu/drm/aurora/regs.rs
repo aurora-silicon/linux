@@ -21,6 +21,17 @@ pub(crate) const SGX_G17_M5_PREP: usize = 0x00e9_0000;
 pub(crate) const SGX_G17_BRIDGE_CTRL_0: usize = 0x0100_0104;
 pub(crate) const SGX_G17_BRIDGE_CTRL_1: usize = 0x0100_0108;
 
+/* KSM mailbox & direct slot registration (T6040 / V25F84 / V26B123) */
+pub(crate) const KSM_MAILBOX_TAG: usize = 0x0000_4090;
+pub(crate) const KSM_MAILBOX_DATA: usize = 0x0000_4098;
+pub(crate) const KSM_MAILBOX_FLAGS: u64 = (1 << 42) | (1 << 53);
+pub(crate) const KSM_SLOT_DESCRIPTOR: u64 = 0x21008;
+pub(crate) const KSM_SLOT_TIMESTAMP: u64 = 0x21020;
+pub(crate) const KSM_SELECT: usize = 0x0001_03a8;
+pub(crate) const KSM_RUNNING: [usize; 2] = [0x0002_1038, 0x0002_1040];
+pub(crate) const KSM_RUN_SET: usize = 0x0002_1068;
+pub(crate) const KSM_RUN_CLEAR: usize = 0x0002_1078;
+
 /* Classic 27.2 (T8132) GFXCAXI2AF & SGX+0xd60000 scratch/host block */
 pub(crate) const SGX_G16_AXI2AF_0: usize = 0x0100_0104;
 pub(crate) const SGX_G16_AXI2AF_1: usize = 0x0100_0108;
