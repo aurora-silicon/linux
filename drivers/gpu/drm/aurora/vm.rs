@@ -491,6 +491,7 @@ pub(crate) struct ClassicScsFw {
 
 const UMA_COUNTER_OFF: usize = 0x100;
 
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn init_classic_base_manager(bytes: &mut [u8], va: u64) {
     encode_classic_compute_uma_manager(
         bytes,

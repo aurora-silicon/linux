@@ -2196,8 +2196,8 @@ impl T6040Calibration {
             }
             _ => return Err(EINVAL),
         };
-        for c in 0..clusters {
-            if topo.core_masks[c] != ((core_mask >> (c * 10)) & 0x3ff) {
+        for (c, &mask) in topo.core_masks.iter().enumerate().take(clusters) {
+            if mask != ((core_mask >> (c * 10)) & 0x3ff) {
                 return Err(EINVAL);
             }
         }
