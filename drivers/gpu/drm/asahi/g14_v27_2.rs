@@ -1825,6 +1825,7 @@ impl Runtime {
         };
         let mut ta_done = done(&state.root, TILER)?;
         let mut fs_done = done(&state.root, FRAGMENT)?;
+        let mut late_retry = false;
         if !(ta_done && fs_done)
             && state.root.render_queue(TILER).1 >= stamps[TILER]
             && state.root.render_queue(FRAGMENT).1 >= stamps[FRAGMENT]
@@ -1837,6 +1838,7 @@ impl Runtime {
                 ta_done = done(&state.root, TILER)?;
                 fs_done = done(&state.root, FRAGMENT)?;
             }
+            late_retry = !(ta_done && fs_done);
         }
         if ta_done && fs_done {
             let flight = state.rendering.remove(0).map_err(|_| EIO)?;
@@ -1879,6 +1881,9 @@ impl Runtime {
             }
             self.log_silent_hang(state, "render");
             return Err(ETIMEDOUT);
+        }
+        if late_retry {
+            self.notify.retry();
         }
         Ok(false)
     }
@@ -2351,23 +2356,24 @@ impl Runtime {
         }
         if let Err(err) = self.retire_render(state) { self.fail_all(state, err); return; }
         if let Err(e) = self.advance(state) { self.fail_all(state, e); return; }
-        // The completion stamp is written before the firmware's post-processing advances the
-        // retired position, and that advance sends no message. If the front command's stamp
-        // is there but its position is not, the advance is imminent: wait for it, bounded,
-        // rather than for a notification that does not come.
-        if let Some((ordinal, stamp)) = state.inflight.first().map(|f| (f.ordinal, f.stamp)) {
+        while !state.inflight.is_empty() {
+            let front = &state.inflight[0];
+            let (ordinal, started, stamp) = (front.ordinal, front.started, front.stamp);
+            let expected = stamp.raw();
+            // The completion stamp is written before the firmware's post-processing advances the
+            // retired position, and that advance sends no message. If the front command's stamp
+            // is there but its position is not, wait briefly, and if it still lags re-arm service
+            // so a coalesced notification cannot strand this or a subsequent overlapped flight.
             if state.retired_total < ordinal && state.root.queue().1 >= stamp {
                 state.late += 1;
                 let start = Instant::<Monotonic>::now();
-                while state.retired_total < ordinal && start.elapsed() < Delta::from_micros(RETIRE_WAIT_US) {
+                while state.retired_total < ordinal
+                    && start.elapsed() < Delta::from_micros(RETIRE_WAIT_US)
+                {
                     fsleep(Delta::from_micros(20));
                     if let Err(e) = self.advance(state) { self.fail_all(state, e); return; }
                 }
             }
-        }
-        while !state.inflight.is_empty() {
-            let front = &state.inflight[0];
-            let (ordinal, started, expected) = (front.ordinal, front.started, front.stamp.raw());
             if state.retired_total >= ordinal {
                 if let Ok(done) = state.inflight.remove(0) {
                     // The next command only starts running now: compute commands run in
