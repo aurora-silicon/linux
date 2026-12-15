@@ -355,6 +355,30 @@ static int apple_rtkit_helper_pm_register(struct apple_rtkit_helper *helper);
 static void apple_rtkit_helper_pm_unregister(void *data);
 static void apple_rtkit_helper_stop_own(struct apple_rtkit_helper *helper);
 
+/*
+ * Parse the loader's preserved-input flag ("linux-enablement-mac,rtkit-inherited"):
+ * absent -> 0, empty or 1 -> 1, explicit 0 -> 0, anything else -> -EINVAL.
+ */
+static int apple_rtkit_helper_inherited_input(struct device_node *np)
+{
+	struct property *prop;
+	u32 inherited;
+	int len, ret;
+
+	prop = of_find_property(np, "linux-enablement-mac,rtkit-inherited", &len);
+	if (!prop)
+		return 0;
+	if (!len)
+		return 1;
+	if (len != sizeof(inherited))
+		return -EINVAL;
+	ret = of_property_read_u32(np, "linux-enablement-mac,rtkit-inherited",
+				   &inherited);
+	if (ret || inherited > 1)
+		return -EINVAL;
+	return inherited;
+}
+
 static int apple_rtkit_helper_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -396,10 +420,17 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 	if (live < 0)
 		return dev_err_probe(dev, live, "Invalid live RTKit handoff\n");
 	if (live) {
+		int inherited;
+
 		count = apple_rtkit_helper_inherit_buffers(helper, buffers);
 		if (count < 0)
 			return dev_err_probe(dev, count, "Invalid inherited RTKit buffers\n");
-		if ((apple_t8132_live_mtp() &&
+		inherited = apple_rtkit_helper_inherited_input(dev->of_node);
+		if (inherited < 0)
+			return dev_err_probe(dev, inherited,
+					     "Invalid inherited helper state\n");
+		if (inherited ||
+		    (apple_t8132_live_mtp() &&
 		     of_device_is_compatible(dev->of_node, "apple,t8132-mtp")) ||
 		    of_device_is_compatible(dev->of_node, "apple,t6041-mtp") ||
 		    of_device_is_compatible(dev->of_node, "apple,t8142-mtp"))
@@ -407,36 +438,20 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 	}
 
 	if (!live && apple_t8132_live_mtp()) {
-		struct property *prop;
-		u32 inherited;
-		int len;
+		int inherited = apple_rtkit_helper_inherited_input(dev->of_node);
 
-		prop = of_find_property(dev->of_node,
-				"linux-enablement-mac,rtkit-inherited", &len);
-		if (prop) {
-			if (!len) {
-				inherited = 1;
-			} else if (len == sizeof(inherited)) {
-				ret = of_property_read_u32(dev->of_node,
-					"linux-enablement-mac,rtkit-inherited",
-					&inherited);
-				if (ret || inherited > 1)
-					return dev_err_probe(dev, -EINVAL,
-						"Invalid inherited helper state\n");
-			} else {
-				return dev_err_probe(dev, -EINVAL,
-						"Invalid inherited helper length\n");
-			}
-			if (inherited) {
-				if (!(readl(helper->asc_base + APPLE_ASC_CPU_CONTROL) &
-				      APPLE_ASC_CPU_CONTROL_RUN))
-					return dev_err_probe(dev, -ENODEV,
-						"Inherited helper is stopped\n");
-				helper->preserved = true;
-				live = 1;
-				dev_warn(dev,
-					 "Legacy MTP handoff: servicing notifications without a buffer inventory\n");
-			}
+		if (inherited < 0)
+			return dev_err_probe(dev, inherited,
+					     "Invalid inherited helper state\n");
+		if (inherited) {
+			if (!(readl(helper->asc_base + APPLE_ASC_CPU_CONTROL) &
+			      APPLE_ASC_CPU_CONTROL_RUN))
+				return dev_err_probe(dev, -ENODEV,
+					"Inherited helper is stopped\n");
+			helper->preserved = true;
+			live = 1;
+			dev_warn(dev,
+				 "Legacy MTP handoff: servicing notifications without a buffer inventory\n");
 		}
 	}
 
@@ -503,6 +518,7 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 		apple_rtkit_helper_stop_own(helper);
 		return ret;
 	}
+	device_enable_async_suspend(dev);
 	return 0;
 }
 
