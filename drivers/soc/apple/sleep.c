@@ -725,9 +725,12 @@ struct apple_sleep_soc {
 	bool display_no_restart;
 	/*
 	 * Legacy (< 14) internal display firmware has no deep-sleep wake restart path on this SoC:
-	 * keep s2idle as the default when DCP reports apple,firmware-compat major < 14.
+	 * keep s2idle as the default when DCP reports apple,firmware-compat major < 14, unless
+	 * display_13_5_wake is set and the DCP runs firmware 13.5.0.
 	 */
 	bool display_legacy_no_wake;
+	/* Internal DCP firmware 13.5.0 has a deep-sleep wake restart path on this SoC. */
+	bool display_13_5_wake;
 	bool strict_gate_inventory;
 	/* Fail closed if a gate_coprocs DT entry is missing or an unbound must_stop runs. */
 	bool gate_fail_closed;
@@ -735,6 +738,11 @@ struct apple_sleep_soc {
 	bool cpu_start_every_cluster;
 	/* APCIE_SYS_GP is the GP PCIe host's own domain, separate from ANS (APCIE_SYS_ST). */
 	bool gp_host_apart;
+	/*
+	 * PS_ANS remains sleep-retained until commit lowers PS_APCIE_PHY_SW;
+	 * nvme-apple warm-sleep halts ANS and gate_coprocs verifies RUN=0.
+	 */
+	bool ans_retained_halted;
 	/*
 	 * A failed commit-time coprocessor stop leaves its run bit alone for the profile to
 	 * halt on.
@@ -918,6 +926,8 @@ struct apple_sleep_soc {
 	 * the commit (apple_sleep.early_wfi): XNU's order (T8142, J813 ten-core trace).
 	 */
 	bool early_cpu_wfi;
+	/* Skip CoreSight external debug (0x210010000) reads/writes (SErrors on T8152). */
+	bool no_ed_debug;
 	/*
 	 * The sleep's safety net is WD1 (count +0x10, bite +0x14, control +0x1c, reset enable
 	 * bit 2), which apple_wdt also drives: the one it had is put back at .end.
@@ -1085,6 +1095,12 @@ struct apple_sleep {
 	 */
 	void __iomem *amcc_cfg[SLEEP_AMCC_MAX];
 	void __iomem *clk_slots;
+	void __iomem *psd;
+	void __iomem *psd_dbg;
+	void __iomem *awake_check;
+	resource_size_t aon_misc_len;
+	resource_size_t cluster_len;
+	resource_size_t psd_len;
 	u64 amcc_saved[SLEEP_AMCC_MAX];
 	u64 amcc_cfg_saved[SLEEP_AMCC_MAX][3];
 	u32 amcc_ctl_saved[SLEEP_AMCC_MAX];
@@ -1182,6 +1198,11 @@ struct apple_sleep {
 #define SLEEP_PCIE_QUIESCE_MAX	4
 	struct apple_sleep_pcie_port_quiesce pcie_quiesce[SLEEP_PCIE_QUIESCE_MAX];
 	unsigned int npcie_quiesce;
+	struct {
+		int pin;
+		bool active_low;
+	} pcie_wake_perst[SLEEP_PCIE_QUIESCE_MAX];
+	unsigned int npcie_wake_perst;
 	unsigned int pcie_quiesce_l2_ok;
 	unsigned int pcie_quiesce_l2_timeout;
 	u32 pcie_quiesce_l2_timeout_mask;
@@ -1289,8 +1310,10 @@ struct apple_sleep {
 };
 
 static struct apple_sleep *apple_sleep;
+static bool apple_sleep_unavailable;
 /* Publication/removal only; never acquired in the saved-context callback. */
 static DEFINE_MUTEX(apple_sleep_smc_lock);
+static bool apple_sleep_t6050_full(const struct apple_sleep *s);
 static int apple_sleep_profile_check(struct apple_sleep *s);
 static void __iomem *sleep_region_reg(struct apple_sleep *s, u32 word);
 static int sleep_ps_offset(struct apple_sleep *s, struct device_node *pd);
@@ -1705,6 +1728,7 @@ static void apple_sleep_pcie_port_quiesce_clear(struct apple_sleep *s)
 		return;
 	spin_lock_irqsave(&apple_sleep_pcie_pwren_lock, flags);
 	s->npcie_quiesce = 0;
+	s->npcie_wake_perst = 0;
 	s->pcie_quiesce_l2_ok = 0;
 	s->pcie_quiesce_l2_timeout = 0;
 	s->pcie_quiesce_l2_timeout_mask = 0;
@@ -1726,7 +1750,8 @@ static void apple_sleep_pcie_port_quiesce_report(struct apple_sleep *s)
 			 s->pcie_quiesce_l2_ok);
 }
 
-int apple_sleep_pcie_port_quiesce_arm(const struct apple_sleep_pcie_port_quiesce *desc)
+int apple_sleep_pcie_port_quiesce_arm(struct device_node *perst_np,
+				      const struct apple_sleep_pcie_port_quiesce *desc)
 {
 	struct apple_sleep *s = READ_ONCE(apple_sleep);
 	unsigned long flags;
@@ -1734,7 +1759,12 @@ int apple_sleep_pcie_port_quiesce_arm(const struct apple_sleep_pcie_port_quiesce
 	int ret = 0;
 
 	if (!s || !desc || !desc->port || !desc->phy || !desc->pme_turn_off ||
-	    !desc->port_refclk || !desc->port_perst)
+	    (!desc->port_refclk && !desc->pipe_rst) || !desc->port_perst)
+		return -EINVAL;
+	if (desc->perst_pin >= 0 &&
+	    (!s->pins || !s->pins_np || !perst_np || perst_np != s->pins_np ||
+	     (u32)desc->perst_pin >= s->npins ||
+	     test_bit(desc->perst_pin, s->pins_skip)))
 		return -EINVAL;
 
 	spin_lock_irqsave(&apple_sleep_pcie_pwren_lock, flags);
@@ -1754,6 +1784,40 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_sleep_pcie_port_quiesce_arm);
+
+int apple_sleep_pcie_wake_perst_arm(struct device_node *perst_np,
+				    int pin, bool active_low)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+	unsigned long flags;
+	unsigned int i;
+	int ret = 0;
+
+	if (!s || !s->pins || !s->pins_np)
+		return -EOPNOTSUPP;
+	if (!perst_np || perst_np != s->pins_np || pin < 0 ||
+	    (u32)pin >= s->npins || test_bit(pin, s->pins_skip))
+		return -EINVAL;
+
+	spin_lock_irqsave(&apple_sleep_pcie_pwren_lock, flags);
+	for (i = 0; i < s->npcie_wake_perst; i++) {
+		if (s->pcie_wake_perst[i].pin == pin) {
+			s->pcie_wake_perst[i].active_low = active_low;
+			goto out;
+		}
+	}
+	if (s->npcie_wake_perst >= SLEEP_PCIE_QUIESCE_MAX) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	s->pcie_wake_perst[s->npcie_wake_perst].pin = pin;
+	s->pcie_wake_perst[s->npcie_wake_perst].active_low = active_low;
+	s->npcie_wake_perst++;
+out:
+	spin_unlock_irqrestore(&apple_sleep_pcie_pwren_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_pcie_wake_perst_arm);
 
 int apple_sleep_pcie_pwren_arm(struct device_node *perst_np,
 			       const struct apple_sleep_pcie_pwren *desc)
@@ -1830,14 +1894,16 @@ static void apple_sleep_pcie_ports_quiesce(struct apple_sleep *s)
 
 	for (i = 0; i < s->npcie_quiesce; i++) {
 		const struct apple_sleep_pcie_port_quiesce *q = &s->pcie_quiesce[i];
+		void __iomem *axi2af = q->axi2af ?: s->apcie_axi;
 
 		if (!(readl(q->port + APCIE_PORT_APPCLK) & APCIE_PORT_APPCLK_EN))
 			continue;
 
 		writel(APCIE_PORT_INT_LINK, q->port + SLEEP_PCIE_PORT_INTMSKSET);
 		writel(APCIE_PORT_INT_LINK, q->port + APCIE_PORT_INTSTAT);
-		writel(readl(q->port + q->port_refclk) | SLEEP_PCIE_PORT_REFCLK_CGDIS,
-		       q->port + q->port_refclk);
+		if (q->port_refclk)
+			writel(readl(q->port + q->port_refclk) | SLEEP_PCIE_PORT_REFCLK_CGDIS,
+			       q->port + q->port_refclk);
 		writel(readl(q->port + APCIE_PORT_APPCLK) | APCIE_PORT_APPCLK_CGDIS,
 		       q->port + APCIE_PORT_APPCLK);
 
@@ -1863,10 +1929,34 @@ static void apple_sleep_pcie_ports_quiesce(struct apple_sleep *s)
 			udelay(SLEEP_PCIE_L2_SETTLE_US);
 		}
 
-		if (q->axi2af)
-			writel(readl(q->axi2af + SLEEP_PCIE_AXI2AF_CTRL) &
+		if (q->perst_pin >= 0 && s->pins &&
+		    (u32)q->perst_pin < s->npins &&
+		    !test_bit(q->perst_pin, s->pins_skip) &&
+		    (!s->soc->ps.gpio || sleep_ps_on(s, s->soc->ps.gpio))) {
+			void __iomem *reg = s->pins + PIN_REG(q->perst_pin);
+			bool high = !q->perst_active_low;
+
+			writel((readl(reg) & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |
+			       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) | (high ? PIN_DATA : 0),
+			       reg);
+		}
+
+		if (!q->port_refclk) {
+			/* T8152: L2 + PERST# + PIPE reset; keep lane clocks up for PMGR2 sleep. */
+			writel(readl(q->port + APCIE_PORT_PERST_GUARD) | BIT(8),
+			       q->port + APCIE_PORT_PERST_GUARD);
+			writel(q->pipe_rst ? BIT(16) : 0, q->port + q->port_perst);
+			writel(readl(q->port + APCIE_PORT_PERST_GUARD) & ~BIT(8),
+			       q->port + APCIE_PORT_PERST_GUARD);
+			val = readl(q->port + APCIE_PORT_INTSTAT);
+			writel(val, q->port + APCIE_PORT_INTSTAT);
+			continue;
+		}
+
+		if (axi2af)
+			writel(readl(axi2af + SLEEP_PCIE_AXI2AF_CTRL) &
 			       ~SLEEP_PCIE_AXI2AF_GUARD,
-			       q->axi2af + SLEEP_PCIE_AXI2AF_CTRL);
+			       axi2af + SLEEP_PCIE_AXI2AF_CTRL);
 		writel(readl(q->port + APCIE_PORT_PERST_GUARD) | BIT(8),
 		       q->port + APCIE_PORT_PERST_GUARD);
 		writel(readl(q->port + q->port_perst) & ~SLEEP_PCIE_PORT_PERST_OFF,
@@ -1887,10 +1977,10 @@ static void apple_sleep_pcie_ports_quiesce(struct apple_sleep *s)
 					  !(val & SLEEP_PCIE_PORT_STATUS_BUSY), 1,
 					  APCIE_PORT_STOP_US);
 
-		if (q->axi2af)
-			writel(readl(q->axi2af + SLEEP_PCIE_AXI2AF_CTRL) |
+		if (axi2af)
+			writel(readl(axi2af + SLEEP_PCIE_AXI2AF_CTRL) |
 			       SLEEP_PCIE_AXI2AF_GUARD,
-			       q->axi2af + SLEEP_PCIE_AXI2AF_CTRL);
+			       axi2af + SLEEP_PCIE_AXI2AF_CTRL);
 		val = readl(q->port + APCIE_PORT_INTSTAT);
 		writel(val, q->port + APCIE_PORT_INTSTAT);
 	}
@@ -1957,6 +2047,20 @@ static bool apple_sleep_pcie_pwren_hold_perst(struct apple_sleep *s,
 	return false;
 }
 
+static bool apple_sleep_pcie_wake_hold_perst(struct apple_sleep *s,
+					     unsigned int pin, bool *high)
+{
+	unsigned int i;
+
+	for (i = 0; i < s->npcie_wake_perst; i++) {
+		if (s->pcie_wake_perst[i].pin == (int)pin) {
+			*high = !s->pcie_wake_perst[i].active_low;
+			return true;
+		}
+	}
+	return false;
+}
+
 /* Before any device suspends, with the pins' domain on. Skipped pins aren't read. */
 static void sleep_pins_save(struct apple_sleep *s)
 {
@@ -1999,7 +2103,8 @@ void apple_sleep_restore_pins(void)
 
 		if (test_bit(pin, s->pins_skip))
 			continue;
-		if (apple_sleep_pcie_pwren_hold_perst(s, pin, &perst_high))
+		if (apple_sleep_pcie_pwren_hold_perst(s, pin, &perst_high) ||
+		    apple_sleep_pcie_wake_hold_perst(s, pin, &perst_high))
 			want = (want & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |
 			       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |
 			       (perst_high ? PIN_DATA : 0);
@@ -3455,7 +3560,8 @@ static u8 t8142_obs_sample(struct apple_sleep *s)
 {
 	const struct apple_sleep_soc *soc = s->soc;
 	u32 e = readl(s->cluster + soc->cluster_cpu[0]);
-	u32 p = readl(s->cluster + soc->cluster_cpu[1]);
+	u32 p = s->cluster_len >= soc->cluster_cpu[1] + 4 ?
+		readl(s->cluster + soc->cluster_cpu[1]) : 0;
 	u8 f = 0;
 	int i;
 
@@ -3564,6 +3670,8 @@ static void sleep_cpu_start_words(struct apple_sleep *s, u32 *w)
 	w[1] = readl(s->cpu_start + CPU_START_SYS);
 	w[2] = readl(s->cpu_start + CPU_START_CLUSTER(0));
 	w[3] = readl(s->cpu_start + CPU_START_CLUSTER(1));
+	w[4] = s->soc->cpu_clusters >= 3 ?
+	       readl(s->cpu_start + CPU_START_CLUSTER(2)) : 0;
 }
 
 static int sleep_cpu_on(u64 mpidr)
@@ -3572,7 +3680,7 @@ static int sleep_cpu_on(u64 mpidr)
 	unsigned int cluster = sleep_cpu_cluster(s, mpidr), core = sleep_cpu_core(mpidr);
 	int cpu = get_logical_index(mpidr & MPIDR_HWID_BITMASK);
 	void __iomem *slot = NULL;
-	u32 before[4], after[4], ps = 0, gate = 0, edprsr = ~0U;
+	u32 before[5], after[5], ps = 0, gate = 0, edprsr = ~0U;
 	u64 flag0 = 0, flag1 = 0;
 	unsigned int us = 0;
 	bool trace;
@@ -3623,9 +3731,10 @@ static int sleep_cpu_on(u64 mpidr)
 		if (cluster < T8142_ED_CLUSTERS && core < T8142_ED_CORES && t8142_ed[cluster][core])
 			edprsr = readl_relaxed(t8142_ed[cluster][core] + T8142_ED_EDPRSR);
 	}
-	pr_info("apple-sleep: cpu%d start %#llx: stop/sys/e/p %x/%x/%x/%x -> %x/%x/%x/%x; aura slot %s flag %llu -> %llu after %u us; ps %#x pwrgate %#x edprsr %#x\n",
-		cpu, mpidr, before[0], before[1], before[2], before[3], after[0], after[1],
-		after[2], after[3], slot ? "mapped" : "UNMAPPED", flag0, flag1, us, ps, gate, edprsr);
+	pr_info("apple-sleep: cpu%d start %#llx: stop/sys/c0/c1/c2 %x/%x/%x/%x/%x -> %x/%x/%x/%x/%x; aura slot %s flag %llu -> %llu after %u us; ps %#x pwrgate %#x edprsr %#x\n",
+		cpu, mpidr, before[0], before[1], before[2], before[3], before[4],
+		after[0], after[1], after[2], after[3], after[4],
+		slot ? "mapped" : "UNMAPPED", flag0, flag1, us, ps, gate, edprsr);
 
 	return 0;
 }
@@ -3695,8 +3804,13 @@ static bool sleep_ps_wait_on(struct apple_sleep *s, u32 offset, u32 val)
 
 static void sleep_ps_lower(struct apple_sleep *s, u32 offset)
 {
-	void __iomem *reg = sleep_power_reg(s, offset);
-	u32 val = readl(reg);
+	void __iomem *reg;
+	u32 val;
+
+	if (!offset)
+		return;
+	reg = sleep_power_reg(s, offset);
+	val = readl(reg);
 
 	if (val & PS_AUTO_ENABLE) {
 		val &= ~(PS_AUTO_ENABLE | PS_FLAGS | PS_BUSY);
@@ -3712,8 +3826,12 @@ static void sleep_ps_lower(struct apple_sleep *s, u32 offset)
  */
 static int sleep_ps_raise_start(struct apple_sleep *s, u32 offset)
 {
-	void __iomem *reg = sleep_power_reg(s, offset);
+	void __iomem *reg;
 	u32 now;
+
+	if (!offset)
+		return 0;
+	reg = sleep_power_reg(s, offset);
 
 	writel((readl(reg) & ~(PS_AUTO_ENABLE | GENMASK(11, 0))) | PS_TARGET, reg);
 
@@ -3723,7 +3841,11 @@ static int sleep_ps_raise_start(struct apple_sleep *s, u32 offset)
 
 static void sleep_ps_raise_finish(struct apple_sleep *s, u32 offset)
 {
-	void __iomem *reg = sleep_power_reg(s, offset);
+	void __iomem *reg;
+
+	if (!offset)
+		return;
+	reg = sleep_power_reg(s, offset);
 
 	writel((readl(reg) & ~(PS_AUTO_ENABLE | GENMASK(11, 0))) | PS_TARGET | PS_AUTO_ENABLE,
 	       reg);
@@ -3791,12 +3913,28 @@ static int sleep_ps_offset(struct apple_sleep *s, struct device_node *pd)
 	return off;
 }
 
+static bool apple_sleep_has_mailbox(void)
+{
+	struct device_node *chosen;
+	bool present;
+
+	chosen = of_find_node_by_path("/chosen");
+	if (!chosen)
+		return false;
+	present = of_property_present(chosen, "aurora,s2r-mailbox");
+	of_node_put(chosen);
+	return present;
+}
+
 int apple_sleep_domain_check(struct device_node *pd)
 {
 	int off;
 
-	if (!apple_sleep)
+	if (!apple_sleep) {
+		if (READ_ONCE(apple_sleep_unavailable) || !apple_sleep_has_mailbox())
+			return -EOPNOTSUPP;
 		return -ENODEV;
+	}
 	off = sleep_ps_offset(apple_sleep, pd);
 	return off < 0 ? off : 0;
 }
@@ -4059,7 +4197,7 @@ int apple_sleep_engine_reset(struct device *dev)
 	void __iomem *asc;
 	int i, n = 0, idx, err, ret = 0;
 
-	if (s && s->soc->regions)
+	if (s && apple_sleep_t6050_full(s))
 		return -EOPNOTSUPP; /* T6050 has no standalone engine reset here. */
 	of_for_each_phandle(&it, err, dev->of_node, "power-domains", NULL, 0) {
 		void __iomem *map = NULL;
@@ -4366,8 +4504,8 @@ static bool apple_sleep_gate_failed(struct apple_sleep *s, bool sep_prepared)
 		/* A CPU whose domain is off isn't running, and its registers aren't there. */
 		if (g->ps && !sleep_ps_on(s, g->ps))
 			continue;
-		/* Its driver quiesced it: as before, that answers for a run bit, now unread. */
-		if (g->asc && apple_sleep_coproc_ready_node(g->np))
+		/* Its driver quiesced it or registered a commit stop. */
+		if (apple_sleep_coproc_ready_node(g->np))
 			continue;
 		/* A firmware 27 display whose driver prepared its gate for the late stop. */
 		if (g->asc && sleep_v27_gate_prepared(g->np))
@@ -4551,7 +4689,7 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 			readl(sleep_power_reg(s, d->ans)),
 			readl(sleep_power_reg(s, d->apcie_sys_gp)));
 		if (!idled) {
-			if (d->ans && sleep_ps_on(s, d->ans)) {
+			if (d->ans && sleep_ps_on(s, d->ans) && !s->soc->ans_retained_halted) {
 				dev_err(s->dev, "refused: ANS is on with no driver to stop it\n");
 				refused = true;
 			}
@@ -4562,7 +4700,7 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 		}
 	} else {
 		/* ANS's link needs these after a real power loss. */
-		if (idled && !s->soc->regions && !s->apcie_phy_tunable) {
+		if (idled && !s->soc->regions && d->ans && !s->apcie_phy_tunable) {
 			dev_err(s->dev, "refused: no tunables to bring ANS's PCIe block back\n");
 			refused = true;
 		}
@@ -4846,7 +4984,7 @@ static int sleep_hpm_cmd(struct apple_sleep *s, u32 op, u32 extra, const u32 *in
 	}
 
 	/* A zero write's reply carries the value written. */
-	return op == SPMI_OP_ZERO_WRITE || (reply & 0xff) == op ? 0 : -EIO;
+	return (op & SPMI_OP_ZERO_WRITE) || (reply & 0xff) == op ? 0 : -EIO;
 }
 
 static int sleep_hpm_select(struct apple_sleep *s, u32 page)
@@ -4854,7 +4992,7 @@ static int sleep_hpm_select(struct apple_sleep *s, u32 page)
 	u32 val = ~0U;
 	int i, ret;
 
-	ret = sleep_hpm_cmd(s, SPMI_OP_ZERO_WRITE, page << 8, NULL, NULL);
+	ret = sleep_hpm_cmd(s, SPMI_OP_ZERO_WRITE | page, page << 8, NULL, NULL);
 	for (i = 0; !ret && i < 2000; i++) {
 		ret = sleep_hpm_cmd(s, SPMI_OP_EXT_READ(1), HPM_REG_SELECT, NULL, &val);
 		if (!ret && (val & 0xff) == page)
@@ -4863,7 +5001,8 @@ static int sleep_hpm_select(struct apple_sleep *s, u32 page)
 		if (!ret && (val & 0xff) != (page | 0x80) && i % 20 == 19) {
 			ret = sleep_hpm_cmd(s, SPMI_OP_WAKEUP, 0, NULL, NULL);
 			if (!ret)
-				ret = sleep_hpm_cmd(s, SPMI_OP_ZERO_WRITE, page << 8, NULL, NULL);
+				ret = sleep_hpm_cmd(s, SPMI_OP_ZERO_WRITE | page,
+						    page << 8, NULL, NULL);
 		}
 		udelay(10);
 	}
@@ -4889,12 +5028,17 @@ static int sleep_hpm_sleep(struct apple_sleep *s)
 		ret = sleep_hpm_select(s, HPM_PAGE_CMD1);
 	if (!ret)
 		ret = sleep_hpm_cmd(s, SPMI_OP_EXT_WRITE(4), HPM_REG_DATA_CMD, &cmd, NULL);
-	/* Selected afresh for each read, as macOS does. */
-	for (i = 0; !ret && val && i < 100; i++) {
-		udelay(1000);
-		ret = sleep_hpm_select(s, HPM_PAGE_CMD1);
-		if (!ret)
-			ret = sleep_hpm_cmd(s, SPMI_OP_EXT_READ(4), HPM_REG_DATA, NULL, &val);
+	/* Selected afresh for each read, bounded to 1.5 s total with IRQs disabled. */
+	{
+		u64 deadline = __arch_counter_get_cntpct() + arch_timer_get_cntfrq() * 3 / 2;
+
+		for (i = 0; !ret && val && i < 200 && __arch_counter_get_cntpct() < deadline; i++) {
+			mdelay(5);
+			ret = sleep_hpm_select(s, HPM_PAGE_CMD1);
+			if (!ret)
+				ret = sleep_hpm_cmd(s, SPMI_OP_EXT_READ(4),
+						    HPM_REG_DATA, NULL, &val);
+		}
 	}
 	if (!ret && val)
 		ret = -ETIMEDOUT;
@@ -5027,7 +5171,7 @@ static bool apple_sleep_usb_down(struct apple_sleep *s)
 		if (!ret)
 			ret = sleep_hpm_select(s, HPM_PAGE_CMD1);
 		if (!ret)
-			ret = sleep_hpm_cmd(s, SPMI_OP_EXT_WRITE(4), HPM_REG_DATA, &cmd, NULL);
+			ret = sleep_hpm_cmd(s, SPMI_OP_EXT_WRITE(4), HPM_REG_DATA_CMD, &cmd, NULL);
 		if (ret)
 			break;
 		WRITE_ONCE(sleep_debug_link_cut, true);
@@ -6297,6 +6441,47 @@ static void sleep_pmu_write(struct apple_sleep *s, u16 reg, u8 val)
 	sleep_pmu_write_one(s, reg, val, false);
 }
 
+static void sleep_pmu_dump_notes(struct apple_sleep *s)
+{
+	u8 note[24] = {};
+	u32 enable, status;
+	bool locked, skip;
+	int i, j, ret = 0;
+
+	if (!s->spmi || !s->soc->spmi_gen4)
+		return;
+	locked = sleep_pmu_lock(s, false, &skip);
+	if (skip)
+		return;
+	enable = readl(s->spmi + s->spmi_notify_enable);
+	writel(enable & ~SPMI_NOTIFY_REPLY, s->spmi + s->spmi_notify_enable);
+	for (i = 0; i < 24; i++) {
+		for (j = 0; j < SPMI_DRAIN_MAX &&
+		     !(readl(s->spmi + s->spmi_status) & s->spmi_rx_empty); j++)
+			readl(s->spmi + s->spmi_reply);
+		writel((((u32)(PMU_NOTE_BASE + i)) << 16) | BIT(15) | 0x38 |
+		       FIELD_PREP(SPMI_CMD_USID, s->soc->pmu_usid),
+		       s->spmi + s->spmi_cmd);
+		if (readl_poll_timeout_atomic(s->spmi + s->spmi_status, status,
+					      !(status & s->spmi_rx_empty), 1, 1000)) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+		readl(s->spmi + s->spmi_reply);
+		if (readl_poll_timeout_atomic(s->spmi + s->spmi_status, status,
+					      !(status & s->spmi_rx_empty), 1, 1000)) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+		note[i] = readl(s->spmi + s->spmi_reply) & 0xff;
+		writel(1, s->spmi + s->spmi_notify_ack);
+	}
+	writel(enable, s->spmi + s->spmi_notify_enable);
+	if (locked)
+		apple_spmi_fifo_unlock(s->pmu_bus);
+	dev_info(s->dev, "probe: previous PMU note (0x8308..0x831f, ret=%d): %24ph\n", ret, note);
+}
+
 /*
  * The PMU alarm also needs its peripheral interrupt routed by nub-spmi0.
  * Arm only the DT-owned sources, after the old RTC event has been cleared and
@@ -6938,6 +7123,7 @@ static void apple_sleep_wait_still_on(struct apple_sleep *s)
  */
 static bool sleep_v27_selected_for(struct apple_sleep *s);
 static void t8142_last_mile(struct apple_sleep *s);
+static void t8152_last_mile(struct apple_sleep *s);
 static void t8142_post_commit_probe(struct apple_sleep *s, unsigned int ms);
 
 static int apple_sleep_commit(unsigned long unused)
@@ -7373,6 +7559,30 @@ asm(
 void t8132_resume_stub(void);
 
 /*
+ * T8152 WDT is at 0x3082b0000 (not T8132/T8142's 0x3882b0000).
+ * Disarm and re-arm WD2 for 60 s (0x55d4a800 @ 24 MHz) with MMU off before cpu_resume.
+ */
+asm(
+"	.pushsection .text, \"ax\"\n"
+"	.balign 4\n"
+"	.type	t8152_resume_stub, %function\n"
+"t8152_resume_stub:\n"
+"	movz	x9, #0x082b, lsl #16\n"
+"	movk	x9, #0x3, lsl #32\n"
+"	str	wzr, [x9, #0x2c]\n"
+"	str	wzr, [x9, #0x20]\n"
+"	movz	w10, #0xa800\n"
+"	movk	w10, #0x55d4, lsl #16\n"
+"	str	w10, [x9, #0x28]\n"
+"	mov	w10, #1\n"
+"	str	w10, [x9, #0x2c]\n"
+"	b	cpu_resume\n"
+"	.size	t8152_resume_stub, . - t8152_resume_stub\n"
+"	.popsection\n"
+);
+void t8152_resume_stub(void);
+
+/*
  * T8132: T8140's steps with its own words, no AVE complex to bring back, and ATC0's words
  * after the others.
  */
@@ -7759,7 +7969,8 @@ static int apple_sleep_enter(suspend_state_t state)
 				 is_kernel_in_hyp_mode() ? read_sysreg_s(SYS_CNTV_CTL_EL02) : 0,
 				 is_kernel_in_hyp_mode() ? read_sysreg_s(T8142_VM_TMR_FIQ_ENA) : 0,
 				 read_sysreg(isr_el1), read_sysreg_s(T8142_CLPC_C5_0), t8142_fiq_sources());
-			t8142_ed_report(s->dev);
+			if (!s->soc->no_ed_debug)
+				t8142_ed_report(s->dev);
 			if (is_kernel_in_hyp_mode()) {
 				u64 o = read_sysreg_s(SLEEP_M5_C1_6), w;
 
@@ -7773,7 +7984,8 @@ static int apple_sleep_enter(suspend_state_t state)
 			}
 		}
 		/* The wake restores' reads, here too, so a read that hangs shows in the ladder. */
-		if (s->soc->ops->last_mile == t8142_last_mile) {
+		if (s->soc->ops->last_mile == t8142_last_mile ||
+		    s->soc->ops->last_mile == t8152_last_mile) {
 			t8142_mem_save(s);
 			t8142_clk_save(s);
 			dev_info(s->dev, "dry run: wake saves: mem %d (amcc0 %#llx cfg0 %#llx ch0 %#x/%#x/%#x) clk %d (slot0 %#x:%#x) early_wfi %d\n",
@@ -8568,7 +8780,7 @@ static bool apple_sleep_smc_woke_alone(struct apple_sleep *s)
 	bool any = false;
 	int i;
 
-	if (s->soc->regions)
+	if (apple_sleep_t6050_full(s))
 		return t6050_smc_woke_alone(s);
 
 	/* SMC.CPUWakeupAP and SMC.OutboxNotEmpty, by their names. */
@@ -8620,11 +8832,25 @@ static void apple_sleep_report(void)
 		dev_info(s->dev, "took the deep path: a power word stayed latched or stuck\n");
 	if (s->deep_ran)
 		dev_info(s->dev, "the deep path ran\n");
-	for (i = 0; i < s->soc->nwake_names; i++) {
-		u32 id = names[i].id;
+	{
+		bool named = false;
 
-		if (s->wake_status[id / 32] & BIT(id % 32))
-			dev_info(s->dev, "wake source: %s\n", names[i].name);
+		for (i = 0; i < s->soc->nwake_names; i++) {
+			u32 id = names[i].id;
+
+			if (s->wake_status[id / 32] & BIT(id % 32)) {
+				dev_info(s->dev, "wake source: %s\n", names[i].name);
+				named = true;
+			}
+		}
+		if (!named && !s->soc->own_wake && !s->soc->regions &&
+		    s->soc->wake_words <= WAKE_WORDS) {
+			dev_info(s->dev,
+				 "wake status raw: %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+				 s->wake_status[0], s->wake_status[1], s->wake_status[2],
+				 s->wake_status[3], s->wake_status[4], s->wake_status[5],
+				 s->wake_status[6], s->wake_status[7], s->wake_status[8]);
+		}
 	}
 	if (!s->soc->regions) {
 		sleep_ps_rewake_report(s);
@@ -9328,6 +9554,33 @@ static int apple_sleep_map_regs(struct apple_sleep *s)
 			s->amcc_cfg[i] = NULL;
 	}
 
+	{
+		struct platform_device *pdev = to_platform_device(s->dev);
+		struct resource *res;
+
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "aon-misc");
+		if (res)
+			s->aon_misc_len = resource_size(res);
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cluster");
+		if (res)
+			s->cluster_len = resource_size(res);
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "psd");
+		if (res)
+			s->psd_len = resource_size(res);
+	}
+
+	s->psd = apple_sleep_map(s->dev, "psd");
+	if (IS_ERR(s->psd)) {
+		s->psd = NULL;
+		s->psd_len = 0;
+	}
+	s->psd_dbg = apple_sleep_map(s->dev, "psd-dbg");
+	if (IS_ERR(s->psd_dbg))
+		s->psd_dbg = NULL;
+	s->awake_check = apple_sleep_map(s->dev, "awake-check");
+	if (IS_ERR(s->awake_check))
+		s->awake_check = NULL;
+
 	/* Lowering an unbound display clears its clock protection first. */
 	if (s->soc->lower_unbound_displays) {
 		s->ps_prot = apple_sleep_map(s->dev, "ps-prot");
@@ -9350,6 +9603,7 @@ static int apple_sleep_map_mailbox(struct apple_sleep *s)
 	ret = of_property_read_u64(chosen, "aurora,s2r-mailbox", &pa);
 	of_node_put(chosen);
 	if (ret) {
+		WRITE_ONCE(apple_sleep_unavailable, true);
 		dev_info(s->dev, "no aurora,s2r-mailbox from the boot object: no deep sleep\n");
 		return -ENODEV;
 	}
@@ -9360,14 +9614,18 @@ static int apple_sleep_map_mailbox(struct apple_sleep *s)
 	s->mbox_pa = pa;
 
 	/* aura wrote it with the MMU off, so nothing of it can be in a cache. */
-	if (s->mbox->magic != AURA_S2R_MAGIC)
+	if (s->mbox->magic != AURA_S2R_MAGIC) {
+		WRITE_ONCE(apple_sleep_unavailable, true);
 		return dev_err_probe(s->dev, -EINVAL, "bad mailbox magic %llx\n",
 				     s->mbox->magic);
+	}
 	/* Probe can run on any CPU. Logical CPU 0 is always the boot CPU. */
-	if (s->mbox->boot_mpidr != cpu_logical_map(0))
+	if (s->mbox->boot_mpidr != cpu_logical_map(0)) {
+		WRITE_ONCE(apple_sleep_unavailable, true);
 		return dev_err_probe(s->dev, -EINVAL,
 				     "mailbox is for CPU %llx, not this boot CPU\n",
 				     s->mbox->boot_mpidr);
+	}
 
 	return 0;
 }
@@ -9503,37 +9761,61 @@ static void apple_sleep_map_apcie(struct apple_sleep *s)
 
 	if (!np)
 		return;
-	s->apcie_axi = apple_sleep_apcie_block(s, np, "axi2af", "apple,tunable-axi2af",
-					       &s->apcie_axi_tunable);
-	s->apcie_cio3pll = apple_sleep_apcie_block(s, np, "cio3pll", "apple,tunable-cio3pll",
-						   &s->apcie_cio3pll_tunable);
-	s->apcie_clkgen = apple_sleep_apcie_block(s, np, "clkgen", "apple,tunable-clkgen",
-						  &s->apcie_clkgen_tunable);
-	s->apcie_phy = apple_sleep_apcie_block(s, np, "phy-block", "apple,tunable-phy",
-					       &s->apcie_phy_tunable);
-	s->apcie_rc = apple_sleep_apcie_block(s, np, "rc", NULL, NULL);
-	s->apcie_phy_ip = apple_sleep_apcie_block(s, np, "phy-ip", "apple,tunable-phy-ip-pll",
-						  &s->apcie_phy_ip_pll);
-	s->apcie_phy_ip_lanes = apple_sleep_apcie_tunable(s, np, "phy-ip",
-							  "apple,tunable-phy-ip-auspma");
+	if (s->soc->apcie_gen4 && !s->soc->ps.ans) {
+		s->apcie_axi = apple_sleep_apcie_block(s, np, "axi2af", NULL, NULL);
+		s->apcie_axi_tunable = apple_sleep_apcie_tunable(s, np, "axi2af",
+								 "apple,tunable-axi2af");
+		s->apcie_phy = apple_sleep_apcie_block(s, np, "phy-block", NULL, NULL);
+		s->apcie_phy_tunable = apple_sleep_apcie_tunable(s, np, "phy-block",
+								 "apple,tunable-phy");
+		s->apcie_rc = apple_sleep_apcie_block(s, np, "rc", NULL, NULL);
+		s->apcie_phy_ip = apple_sleep_apcie_block(s, np, "phy-ip", NULL, NULL);
+	} else {
+		s->apcie_axi = apple_sleep_apcie_block(s, np, "axi2af", "apple,tunable-axi2af",
+						       &s->apcie_axi_tunable);
+		s->apcie_cio3pll = apple_sleep_apcie_block(s, np, "cio3pll",
+							   "apple,tunable-cio3pll",
+							   &s->apcie_cio3pll_tunable);
+		s->apcie_clkgen = apple_sleep_apcie_block(s, np, "clkgen", "apple,tunable-clkgen",
+							  &s->apcie_clkgen_tunable);
+		s->apcie_phy = apple_sleep_apcie_block(s, np, "phy-block", "apple,tunable-phy",
+						       &s->apcie_phy_tunable);
+		s->apcie_rc = apple_sleep_apcie_block(s, np, "rc", NULL, NULL);
+		s->apcie_phy_ip = apple_sleep_apcie_block(s, np, "phy-ip",
+							  "apple,tunable-phy-ip-pll",
+							  &s->apcie_phy_ip_pll);
+		s->apcie_phy_ip_lanes = apple_sleep_apcie_tunable(s, np, "phy-ip",
+								  "apple,tunable-phy-ip-auspma");
+	}
 	/*
 	 * T8142's block has neither table: those steps are skipped. Its clock generator
 	 * (pcieclkgen) is only written at the power-down, with no table.
 	 */
 	if (s->soc->apcie_gen4) {
-		s->apcie_cio3pll = NULL;
+		s->apcie_cio3pll = !s->soc->ps.ans ?
+			apple_sleep_apcie_block(s, np, "cio3pll", NULL, NULL) : NULL;
 		s->apcie_cio3pll_tunable = s->apcie_clkgen_tunable = NULL;
 		s->apcie_clkgen = apple_sleep_apcie_block(s, np, "clkgen", NULL, NULL);
 	}
 	if (!s->apcie_axi || !s->apcie_phy || !s->apcie_rc || !s->apcie_phy_ip ||
 	    !s->apcie_phy_ip_lanes ||
 	    (!s->soc->apcie_gen4 && (!s->apcie_cio3pll || !s->apcie_clkgen))) {
-		dev_info(s->dev,
-			 "no PCIe tunables for ANS: suspend-to-RAM with it stopped will be refused\n");
-		s->apcie_phy_tunable = NULL;
-		s->apcie_phy = NULL;
-		s->apcie_clkgen = NULL;
-		s->apcie_axi = NULL;
+		/*
+		 * T8152 only needs the PHY window and apple,tunable-phy to
+		 * ungate the AUS5 PHY and restore RC lane-cfg after iBoot wake.
+		 */
+		if (s->soc->apcie_gen4 && !s->soc->ps.ans && s->apcie_rc &&
+		    s->apcie_phy) {
+			dev_info(s->dev, "APCIe PHY wake prep ready (rc + phy%s)\n",
+				 s->apcie_phy_tunable ? " + tunables" : ", no tunables");
+		} else {
+			dev_info(s->dev,
+				 "no PCIe tunables for ANS: suspend-to-RAM with it stopped will be refused\n");
+			s->apcie_phy_tunable = NULL;
+			s->apcie_phy = NULL;
+			s->apcie_clkgen = NULL;
+			s->apcie_axi = NULL;
+		}
 	}
 
 	s->apcie_ports_unowned = !of_property_present(np, "apple,managed-sids");
@@ -9757,6 +10039,23 @@ static void apple_sleep_map_debug_port(struct apple_sleep *s)
 }
 
 /*
+ * Matches dcp_check_firmware_version() in drivers/gpu/drm/apple/dcp.c:
+ * 13.5.0 firmware is identified either directly via apple,firmware-compat
+ * <13 5 0>, or via legacy m1n1's <13 3 0> compat paired with
+ * apple,firmware-version <13 5 0>.
+ */
+static bool sleep_dcp_is_13_5(const struct device_node *disp, const u32 fw[3])
+{
+	u32 ver[3];
+
+	if (fw[0] == 13 && fw[1] == 5 && fw[2] == 0)
+		return true;
+	return fw[0] == 13 && fw[1] == 3 && fw[2] == 0 &&
+	       !of_property_read_u32_array(disp, "apple,firmware-version", ver, 3) &&
+	       ver[0] == 13 && ver[1] == 5 && ver[2] == 0;
+}
+
+/*
  * The parts of the machine every deep sleep needs that its device tree leaves out. Each one
  * missing has every deep sleep refused once the devices have suspended, so the suspend fails
  * and s2idle, which needs none of them, never runs: deep sleep can't be the default there.
@@ -9785,19 +10084,20 @@ static unsigned int apple_sleep_undescribed(struct apple_sleep *s)
 	/*
 	 * On SoCs whose legacy 12.x/13.x display firmware has no deep-sleep wake restart path,
 	 * the commit stops the coprocessor cold and the panel stays off until reboot.
+	 * SoCs with display_13_5_wake support 13.5.0 restart (gated on apple,display-power).
 	 */
 	if (disp && of_device_is_available(disp) && s->soc->display_legacy_no_wake &&
 	    !of_property_read_u32_array(disp, "apple,firmware-compat", fw, 3) &&
-	    fw[0] < 14) {
+	    fw[0] < 14 &&
+	    !(s->soc->display_13_5_wake && sleep_dcp_is_13_5(disp, fw))) {
 		dev_warn(s->dev, "deep sleep: %pOF firmware-compat %u.%u.%u has no deep-sleep wake path\n",
 			 disp, fw[0], fw[1], fw[2]);
 		missing++;
 	}
 
 	/*
-	 * On SoCs whose GPU driver supports deep sleep only on the 27.2 firmware handoff,
-	 * older firmware-compat routes to the legacy backend which refuses every deep sleep
-	 * with -EBUSY in prepare.
+	 * On SoCs whose legacy GPU deep-sleep path has not been qualified, firmware-compat < 27
+	 * keeps s2idle as the default until both GPU commit-stop and wake restart are enabled.
 	 */
 	if (s->gpu_np && of_device_is_available(s->gpu_np) &&
 	    !of_property_read_u32_array(s->gpu_np, "apple,firmware-compat", fw, 3) &&
@@ -10445,10 +10745,12 @@ static int apple_sleep_probe(struct platform_device *pdev)
 	if (s->untested && mem_sleep_current == PM_SUSPEND_MEM)
 		mem_sleep_current = PM_SUSPEND_TO_IDLE;
 	if (s->soc->derived) {
+		sleep_pmu_dump_notes(s);
 		if (s->soc->ops->deep_wfi_arm == t8142_deep_wfi_arm && is_kernel_in_hyp_mode())
 			t8142_c1_6_report(dev);
 		if (s->soc->ops->deep_wfi_arm == t8142_deep_wfi_arm) {
-			t8142_ed_map(dev, s->soc->cpu_cluster_affinity);
+			if (!s->soc->no_ed_debug)
+				t8142_ed_map(dev, s->soc->cpu_cluster_affinity);
 			dcache_clean_poc((unsigned long)t8142_el1_wfi_stub,
 					 (unsigned long)t8142_el1_wfi_stub_end);
 			dev_info(dev, "probe: last WFI at %s (stub at PA %pa)\n",
@@ -10463,8 +10765,10 @@ static int apple_sleep_probe(struct platform_device *pdev)
 				 readl(s->pwrgate + s->soc->pwrgate_wake[1]),
 				 readl(s->pwrgate + s->soc->pwrgate_cpm[0]),
 				 readl(s->pwrgate + s->soc->pwrgate_cpm[1]), readl(s->commit),
-				 readl(s->cluster + s->soc->cluster_cpu[0]),
-				 readl(s->cluster + s->soc->cluster_cpu[1]));
+				 s->cluster_len >= s->soc->cluster_cpu[0] + 4 ?
+					readl(s->cluster + s->soc->cluster_cpu[0]) : 0,
+				 s->cluster_len >= s->soc->cluster_cpu[1] + 4 ?
+					readl(s->cluster + s->soc->cluster_cpu[1]) : 0);
 	}
 	if (s->untested)
 		dev_warn(dev, "sleep data derived for this SoC, untested: deep sleep is %s, and %s\n",
@@ -10779,9 +11083,9 @@ static const u32 t8132_ps_aon_macos_on[] = {
 /*
  * Strictly non-wake T8132 power words used across suspend-to-idle:
  *  - s2idle_ps_off: fpwm1, dpa_p, qspi, dptx_phy, dpa4 (no wake sources)
- *  - s2idle_ps_extra: pms_c1ppt, soc_rc, i2c0/2/4, spi0/1/3/5
+ *  - s2idle_ps_extra: pms_c1ppt, soc_rc, spi0/1/3/5
  *    (disabled/unowned-in-DT non-wake words left on by the wake engine after
- *    deep sleep; active DT domains such as i2c1/3, aes, spi2/4 are excluded)
+ *    deep sleep. Active DT domains such as i2c0-4, aes, spi2/4 are excluded.)
  *  - s2idle_aon_off: nub_spi0, nub_ocla
  *  - s2idle_aon_auto: AON AUTO_ENABLE-capable blocks that wake on bus access
  */
@@ -10790,7 +11094,7 @@ static const u32 t8132_s2idle_ps_off[] = {
 };
 
 static const u32 t8132_s2idle_ps_extra[] = {
-	0x168, 0x170, 0x288, 0x298, 0x2a8, 0x2f0, 0x370, 0x388, 0x3b8,
+	0x168, 0x170, 0x2f0, 0x370, 0x388, 0x3b8,
 };
 
 static const u32 t8132_s2idle_aon_off[] = {
@@ -11215,7 +11519,7 @@ static void t8142_commit_digest(struct apple_sleep *s)
 			aon_first = min(i, 254U);
 		aon_noauto += aon_noauto < 255;
 	}
-	v = readl(s->ps + T8142_PS_SEP);
+	v = readl(s->ps + s->soc->ps.sep);
 	sleep_note_at(s, 8, noauto);
 	sleep_note_at(s, 10, untraced);
 	sleep_note_at(s, 11, first[0]);
@@ -11235,7 +11539,10 @@ static void t8142_commit_digest(struct apple_sleep *s)
 
 		for (i = 0; i < all->count; i++) {
 			v = readl(s->ps + all->offset[i]);
-			if (!FIELD_GET(PS_ACTUAL, v) || !t8142_macos_off_at_commit(all->offset[i]))
+			if (!FIELD_GET(PS_ACTUAL, v) ||
+			    !(s->soc->ops->macos_off_at_commit ?
+			      s->soc->ops->macos_off_at_commit(all->offset[i]) :
+			      t8142_macos_off_at_commit(all->offset[i])))
 				continue;
 			if (nodd < ARRAY_SIZE(slot))
 				sleep_note_at(s, slot[nodd], min(i, 254U));
@@ -12191,6 +12498,7 @@ static const struct apple_sleep_soc t8142_sleep_soc = {
 #include "sleep-t8122.h"
 #include "sleep-t8112.h"
 #include "sleep-t6030.h"
+#include "sleep-t6031.h"
 #include "sleep-t6020.h"
 
 /*
@@ -12211,6 +12519,7 @@ static const struct of_device_id apple_sleep_of_match[] = {
 	{ .compatible = "apple,t8112-sleep", .data = &t8112_sleep_soc },
 	{ .compatible = "apple,t8122-sleep", .data = &t8122_sleep_soc },
 	{ .compatible = "apple,t6030-sleep", .data = &t6030_sleep_soc },
+	{ .compatible = "apple,t6031-sleep", .data = &t6031_sleep_soc },
 	{ .compatible = "apple,t6020-sleep", .data = &t6020_sleep_soc },
 	{ }
 };

@@ -10,12 +10,8 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
-#include <linux/workqueue.h>
-#include <linux/of_device.h>
-#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
-#include <linux/scatterlist.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/pmp-report.h>
@@ -30,7 +26,6 @@
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_print.h>
-#include <drm/drm_vblank.h>
 #include <kunit/static_stub.h>
 
 #include "afk.h"
@@ -47,6 +42,7 @@
 #include "iomfb_v14_7_plane.h"
 #include "iomfb_v14_7_link.h"
 #include "iomfb_v14_7_swap.h"
+#include "iomfb-client.h"
 #include "av.h"
 #include "parser.h"
 
@@ -114,10 +110,6 @@ static int dcp_v14_rtkit_start(struct device *dev, struct apple_rtkit *rtk,
 			 ret ? "gave up" : "the session started on a retry", ret);
 	return ret;
 }
-#define DCP_V14_MAX_PROPERTIES	256
-#define DCP_V14_MAX_BUFFERS	64
-#define DCP_V14_MAX_BUFFER	SZ_16M
-#define DCP_V14_MAX_BUFFER_BYTES SZ_64M
 /* IOMFB layer of the primary plane. */
 #define DCP_V14_LAYER		0
 #define DCP_V14_BLACK		0xff000000
@@ -255,21 +247,6 @@ static const struct dcp_v14_board *const dcp_v14_boards[] = {
 	&dcp_v14_board_j514c,
 };
 
-struct dcp_v14_property {
-	u32 service;
-	char key[64];
-	u64 value;
-};
-
-struct dcp_v14_buffer {
-	void *cpu;
-	dma_addr_t iova;
-	phys_addr_t phys;
-	size_t size;
-	bool retired;
-	bool piodma_mapped;
-};
-
 struct apple_dcp_v14 {
 	struct device *dev;
 	/* The internal panel's board; NULL on an external processor. */
@@ -325,6 +302,18 @@ struct apple_dcp_v14 {
 	 * and the kernel sets the mode (A411) and the power state (A472).
 	 */
 	bool external;
+	/*
+	 * External, M3 Max (J516C/J516M 14.7 image): timings list no
+	 * ColorModes, and take theirs from the published ColorElements. The
+	 * mode catalog so depends on both, and is rebuilt when either changes.
+	 */
+	bool shared_colors;
+	/*
+	 * A ColorElements change left the timings without a mode, and the
+	 * display was reported withdrawn then: the TimingElements removal
+	 * that follows on an unplug does not report it again.
+	 */
+	bool colors_withdrew;
 	/* External: start signal and first client open done. */
 	bool opened;
 	/* External: the display is powered (A472) in the mode last set. */
@@ -358,16 +347,10 @@ struct apple_dcp_v14 {
 	u32 notch_rows;
 	u64 clock_rate;
 
-	struct dcp_v14_property properties[DCP_V14_MAX_PROPERTIES];
-	u32 property_count;
 	struct iomfb_properties props;
 	u64 analytics;
 
-	struct dcp_v14_buffer buffers[DCP_V14_MAX_BUFFERS];
-	u32 buffer_count;
-	u64 buffer_bytes;
-	struct platform_device *piodma;
-	struct iommu_domain *piodma_domain;
+	struct iomfb_client_pool pool;
 
 	/* Scanned out until the next swap completes. */
 	struct drm_framebuffer *active_fb;
@@ -606,135 +589,6 @@ static int dcp_v14_simple_call(struct apple_dcp_v14 *v14, u32 tag, bool input, b
 	return ret;
 }
 
-static struct dcp_v14_property *dcp_v14_property(struct apple_dcp_v14 *v14, u32 service,
-						 const u8 *key, bool create)
-{
-	struct dcp_v14_property *p;
-	u32 i;
-
-	if (!memchr(key, 0, 64))
-		return ERR_PTR(-EINVAL);
-	for (i = 0; i < v14->property_count; i++) {
-		p = &v14->properties[i];
-		if (p->service == service && !strcmp(p->key, key))
-			return p;
-	}
-	if (!create)
-		return NULL;
-	if (v14->property_count == DCP_V14_MAX_PROPERTIES)
-		return ERR_PTR(-ENOSPC);
-	p = &v14->properties[v14->property_count++];
-	p->service = service;
-	strscpy(p->key, key, sizeof(p->key));
-	return p;
-}
-
-/* The firmware's allocate-buffer callback wants a physically contiguous buffer. */
-static int dcp_v14_alloc(struct apple_dcp_v14 *v14, u64 request, u32 *id)
-{
-	struct dcp_v14_buffer *buf;
-	struct sg_table table;
-	dma_addr_t iova;
-	size_t size;
-	void *cpu;
-	int ret;
-
-	if (!request || request > DCP_V14_MAX_BUFFER)
-		return -EINVAL;
-	size = ALIGN(request, SZ_16K);
-	if (v14->buffer_count == DCP_V14_MAX_BUFFERS ||
-	    v14->buffer_bytes + size > DCP_V14_MAX_BUFFER_BYTES)
-		return -ENOSPC;
-	/*
-	 * Contiguous memory comes from the CMA area first and from the page
-	 * allocator when that is in use: the CMA miss is not a failure.
-	 */
-	cpu = dma_alloc_attrs(v14->dev, size, &iova, GFP_KERNEL | __GFP_NOWARN,
-			      DMA_ATTR_FORCE_CONTIGUOUS);
-	if (!cpu) {
-		dev_err(v14->dev, "no contiguous memory for a %zu byte DCP buffer\n", size);
-		return -ENOMEM;
-	}
-	ret = dma_get_sgtable_attrs(v14->dev, &table, cpu, iova, size,
-				    DMA_ATTR_FORCE_CONTIGUOUS);
-	if (ret)
-		goto free;
-	if (table.orig_nents != 1 || table.sgl->length < size) {
-		sg_free_table(&table);
-		ret = -ERANGE;
-		goto free;
-	}
-	buf = &v14->buffers[v14->buffer_count];
-	buf->phys = sg_phys(table.sgl);
-	sg_free_table(&table);
-	memset(cpu, 0, size);
-	dma_wmb();
-	buf->cpu = cpu;
-	buf->iova = iova;
-	buf->size = size;
-	v14->buffer_bytes += size;
-	/* The firmware takes id 0 as a failure. */
-	*id = ++v14->buffer_count;
-	dev_info(v14->dev, "DCP buffer %u: %zu bytes at %pad\n", *id, size, &iova);
-	return 0;
-free:
-	dma_free_attrs(v14->dev, size, cpu, iova, DMA_ATTR_FORCE_CONTIGUOUS);
-	return ret;
-}
-
-/* Maps a firmware buffer at the same address for the PIODMA stream. */
-static int dcp_v14_map_piodma(struct apple_dcp_v14 *v14, u32 id)
-{
-	struct dcp_v14_buffer *buf = &v14->buffers[id - 1];
-	struct device_node *node;
-	size_t offset;
-	u32 marker;
-	int ret;
-
-	if (buf->retired)
-		return -EINVAL;
-	if (buf->piodma_mapped)
-		return 0;
-	if (!v14->piodma) {
-		/* The display gate adds an external pipe's piodma with its DART. */
-		node = of_get_child_by_name(v14->dev->of_node, "piodma");
-		if (!node || !of_device_is_available(node) ||
-		    (!v14->external && !v14->board) ||
-		    of_property_read_u32(node, v14->external ? "apple,t6030-dispext-handoff" :
-						 v14->board->handoff, &marker) || marker != 1) {
-			of_node_put(node);
-			return -ENODEV;
-		}
-		v14->piodma = of_platform_device_create(node, NULL, v14->dev);
-		if (!v14->piodma) {
-			of_node_put(node);
-			return -ENOMEM;
-		}
-		ret = dma_set_mask_and_coherent(&v14->piodma->dev, DMA_BIT_MASK(42));
-		if (!ret)
-			ret = of_dma_configure(&v14->piodma->dev, node, true);
-		of_node_put(node);
-		/* Never destroy a device attached to a locked DART stream. */
-		if (ret)
-			return ret;
-		v14->piodma_domain = iommu_get_domain_for_dev(&v14->piodma->dev);
-	}
-	if (IS_ERR_OR_NULL(v14->piodma_domain))
-		return -EIO;
-	ret = iommu_map(v14->piodma_domain, buf->iova, buf->phys, buf->size,
-			IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
-	if (ret)
-		return ret;
-	for (offset = 0; offset < buf->size; offset += SZ_16K)
-		if (iommu_iova_to_phys(v14->piodma_domain, buf->iova + offset) !=
-		    buf->phys + offset)
-			return -EIO;
-	buf->piodma_mapped = true;
-	dev_info(v14->dev, "PIODMA mapped DCP buffer %u: %zu bytes at %pad\n",
-		 id, buf->size, &buf->iova);
-	return 0;
-}
-
 /* Parts of an external display's description, as the firmware publishes it. */
 #define DCP_V14_DESC_TIMING	BIT(0)
 #define DCP_V14_DESC_COLOR	BIT(1)
@@ -744,6 +598,8 @@ static int dcp_v14_map_piodma(struct apple_dcp_v14 *v14, u32 id)
 #define DCP_V14_DESC_TIMEOUT_MS	3000
 /* A withdrawn description that is not back by then gets its link redone. */
 #define DCP_V14_DESC_RELINK_MS	2000
+/* An external display's timings start this soon after it is powered on. */
+#define DCP_V14_NORMAL_MODE_MS	500
 
 /* An external processor's default stride; no framebuffer is allocated for it. */
 #define DCP_V14_EXT_STRIDE	(1920 * 4)
@@ -864,7 +720,10 @@ static bool dcp_v14_external_hold(struct apple_dcp *dcp, bool hdmi_hpd)
  */
 void iomfb_v14_7_external_withdrawn(struct apple_dcp *dcp)
 {
-	bool hdmi_hpd = dcp_hdmi_port_attached(dcp);
+	bool hdmi_hpd;
+
+	KUNIT_STATIC_STUB_REDIRECT(iomfb_v14_7_external_withdrawn, dcp);
+	hdmi_hpd = dcp_hdmi_port_attached(dcp);
 
 	if ((READ_ONCE(dcp->typec_cable_connected) && !READ_ONCE(dcp->typec_crtc_off)) ||
 	    hdmi_hpd)
@@ -889,6 +748,41 @@ bool iomfb_v14_7_external_release(struct apple_dcp *dcp)
 	dev_info(dcp->dev, "display not described again: reporting it disconnected\n");
 	dcp_v14_external_hotplug(dcp, false);
 	return true;
+}
+
+/*
+ * Builds the mode catalog from the published TimingElements and, where the
+ * timings take their colors from there (shared_colors), the ColorElements
+ * published now. -ENODATA without timings. -ESTALE if either was published
+ * by a transfer begun before @generation's attachment: a reconnect keeps
+ * them stored until the firmware replaces or removes them, and a catalog
+ * for this attachment must not take the timings or colors of another.
+ */
+static int dcp_v14_external_catalog(struct apple_dcp_v14 *v14, struct apple_dcp *dcp,
+				    u64 generation)
+{
+	struct iomfb_raw_property *timings =
+		iomfb_property_find(&v14->props, 0, "TimingElements");
+	struct iomfb_raw_property *colors;
+	struct dcp_parse_ctx ctx;
+	int ret;
+
+	if (!timings)
+		return -ENODATA;
+	colors = v14->shared_colors ?
+		iomfb_property_find(&v14->props, 0, "ColorElements") : NULL;
+	if (timings->generation != generation ||
+	    (colors && colors->generation != generation))
+		return -ESTALE;
+	ret = parse(timings->data, timings->size, &ctx);
+	if (ret)
+		return ret;
+	ctx.dcp = dcp;
+	if (colors && colors->size) {
+		ctx.shared_colors = colors->data;
+		ctx.shared_colors_len = colors->size;
+	}
+	return dcp_modes_replace(dcp, &ctx, generation);
 }
 
 /*
@@ -948,22 +842,47 @@ static void dcp_v14_external_published(struct apple_dcp_v14 *v14, const char *ke
 			dcp_connector_update_dict(connector, key, &chunks);
 	}
 
-	if (!strcmp(key, "TimingElements")) {
-		if (removed) {
+	if (!strcmp(key, "TimingElements") && removed) {
+		if (!v14->colors_withdrew)
 			iomfb_v14_7_external_withdrawn(dcp);
+		v14->colors_withdrew = false;
+	} else if (!strcmp(key, "TimingElements") ||
+		   (part == DCP_V14_DESC_COLOR && v14->shared_colors &&
+		    iomfb_property_find(&v14->props, 0, "TimingElements"))) {
+		/*
+		 * With shared colors the catalog depends on the timings and the
+		 * colors both, published in either order: rebuild it on either.
+		 * A removal has no transfer; it applies to the current attachment.
+		 */
+		if (removed)
+			generation = dcp_modes_transfer_begin(dcp);
+		ret = dcp_v14_external_catalog(v14, dcp, generation);
+		if (ret == -ESTALE)
 			return;
-		}
-		ret = parse(raw->data, raw->size, &ctx);
-		if (!ret) {
-			ctx.dcp = dcp;
-			ret = dcp_modes_replace(dcp, &ctx, generation);
+		if (ret && part == DCP_V14_DESC_COLOR) {
+			/*
+			 * The colors the catalog's modes were chosen from changed,
+			 * and the timings no longer give a mode: no mode is left.
+			 */
+			dev_warn(dcp->dev, "display colors leave no usable timing: %d\n", ret);
+			if (dcp_modes_withdraw(dcp, generation))
+				return;
+			v14->described &= ~DCP_V14_DESC_TIMING;
+			wake_up_all(&v14->described_wait);
+			if (!v14->colors_withdrew)
+				iomfb_v14_7_external_withdrawn(dcp);
+			v14->colors_withdrew = true;
+			return;
 		}
 		if (ret) {
 			dev_warn(dcp->dev, "display timings not used: %d\n", ret);
 			return;
 		}
+		v14->colors_withdrew = false;
 		if (READ_ONCE(dcp->nr_modes))
 			v14->described |= DCP_V14_DESC_TIMING;
+		else if (v14->shared_colors)
+			v14->described &= ~DCP_V14_DESC_TIMING;
 		wake_up_all(&v14->described_wait);
 		dev_info(dcp->dev, "display has %u usable modes\n", READ_ONCE(dcp->nr_modes));
 		dcp_v14_external_hotplug(dcp, READ_ONCE(dcp->nr_modes) > 0);
@@ -1051,8 +970,8 @@ static int dcp_v14_write_property(struct apple_dcp_v14 *v14, u32 tag, const u8 *
 	if (v14->external || v14->typec) {
 		struct apple_dcp *dcp = READ_ONCE(v14->dcp);
 
-		if (tag == D(127) && !ret && dcp)
-			v14->chunk_generation = dcp_modes_transfer_begin(dcp);
+		if (tag == D(127) && !ret)
+			v14->chunk_generation = dcp ? dcp_modes_transfer_begin(dcp) : 0;
 		if (ret) {
 			bool had_chunk = READ_ONCE(v14->props.chunk);
 
@@ -1062,13 +981,22 @@ static int dcp_v14_write_property(struct apple_dcp_v14 *v14, u32 tag, const u8 *
 			if (had_chunk)
 				wake_up_all(&v14->described_wait);
 		} else if (tag == D(129)) {
+			struct iomfb_raw_property *stored =
+				iomfb_property_find(&v14->props, 0, prop->key);
+
+			if (stored)
+				stored->generation = v14->chunk_generation;
 			dcp_v14_external_published(v14, prop->key, prop,
 						   v14->chunk_generation, false);
 			wake_up_all(&v14->described_wait);
 		} else if (prop && dcp) {
-			dcp_v14_external_published(v14, prop->key, prop,
-						   dcp_modes_transfer_begin(dcp),
-						   false);
+			u64 generation = dcp_modes_transfer_begin(dcp);
+			struct iomfb_raw_property *stored =
+				iomfb_property_find(&v14->props, 0, prop->key);
+
+			if (stored)
+				stored->generation = generation;
+			dcp_v14_external_published(v14, prop->key, prop, generation, false);
 		}
 	} else if (ret) {
 		return ret;
@@ -1087,8 +1015,7 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 	struct apple_dcp_v14 *v14 = cookie;
 	const u8 *in = input;
 	u8 *out = output;
-	struct dcp_v14_property *p;
-	u32 count, service, key_offset, id;
+	u32 count;
 	int ret;
 
 	if (v14->external) {
@@ -1246,51 +1173,28 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 		put_unaligned_le32(1, out + 56);
 		return 0;
 	}
-	if (tag == D(451) && SHAPE(20, 28)) {
-		u32 alignment = get_unaligned_le32(in + 12);
-		u64 size = get_unaligned_le64(in + 4);
-		struct dcp_v14_buffer *buf;
-
-		dev_dbg(v14->dev, "allocation flags %#x size %llu alignment %u\n",
-			get_unaligned_le32(in), size, alignment);
-		if (get_unaligned_le32(in) != 0x703 || !is_power_of_2(alignment) ||
-		    alignment > SZ_16K || in[16] || in[17] || in[18])
-			return -EINVAL;
-		ret = dcp_v14_alloc(v14, size, &id);
-		if (ret)
-			return ret;
-		buf = &v14->buffers[id - 1];
-		if ((buf->phys | buf->iova) & (alignment - 1))
-			return -EINVAL;
-		put_unaligned_le64(buf->phys, out);
-		put_unaligned_le64(buf->iova, out + 8);
-		put_unaligned_le64(buf->size, out + 16);
-		put_unaligned_le32(id, out + 24);
-		return 0;
-	}
+	if (tag == D(451) && SHAPE(20, 28))
+		return iomfb_client_alloc_buffer(v14->dev, &v14->pool, in, out);
 	/* Map a buffer for PIODMA; the AP virtual address is not used. */
 	if (tag == D(201) && SHAPE(12, 20)) {
-		u64 buffer = get_unaligned_le64(in);
+		const char *handoff = v14->external ? "apple,t6030-dispext-handoff" :
+				      (v14->board ? v14->board->handoff : NULL);
+		dma_addr_t iova;
 
-		if (!buffer || buffer > v14->buffer_count || get_unaligned_le32(in + 8) != 1)
+		if (get_unaligned_le32(in + 8) != 1)
 			return -EINVAL;
-		ret = dcp_v14_map_piodma(v14, buffer);
+		ret = iomfb_client_map_piodma(v14->dev, &v14->pool, handoff,
+					      get_unaligned_le64(in), &iova);
 		if (ret)
 			return ret;
 		put_unaligned_le64(0, out);
-		put_unaligned_le64(v14->buffers[buffer - 1].iova, out + 8);
+		put_unaligned_le64(iova, out + 8);
 		put_unaligned_le32(0, out + 16);
 		return 0;
 	}
 	/* Release: the buffer stays allocated and mapped until reboot. */
-	if (tag == D(454) && SHAPE(4, 4)) {
-		id = get_unaligned_le32(in);
-		if (!id || id > v14->buffer_count || v14->buffers[id - 1].retired)
-			return -EINVAL;
-		v14->buffers[id - 1].retired = true;
-		out[0] = 1;
-		return 0;
-	}
+	if (tag == D(454) && SHAPE(4, 4))
+		return iomfb_client_retire_buffer(&v14->pool, in, out);
 	/* Raw property read. */
 	if (tag == D(400) && SHAPE(76, 0xc04))
 		return iomfb_property_read(&v14->props, in, out);
@@ -1302,40 +1206,16 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 			out[8] = 1;
 			return 0;
 		}
-		p = dcp_v14_property(v14, get_unaligned_le32(in), in + 4, false);
-		if (IS_ERR(p))
-			return PTR_ERR(p);
-		if (p) {
-			put_unaligned_le64(p->value, out);
-			out[8] = 1;
-		} else {
+		ret = iomfb_property_read_scalar(&v14->props, in, out);
+		if (!ret && !out[8])
 			dev_dbg(v14->dev, "no host property %#x %.64s\n",
 				get_unaligned_le32(in), in + 4);
-		}
-		return 0;
+		return ret;
 	}
 	/* Number and boolean properties. */
-	if ((tag == D(563) && SHAPE(76, 4)) || (tag == D(565) && SHAPE(72, 4)) ||
-	    (tag == D(414) && SHAPE(80, 4)) || (tag == D(415) && SHAPE(76, 4)) ||
-	    ((tag == D(102) || tag == D(104)) && SHAPE(68, 0))) {
-		key_offset = (tag == D(414) || tag == D(415)) ? 4 : 0;
-		service = key_offset ? get_unaligned_le32(in) : 0;
-		count = (tag == D(563) || tag == D(414)) ? 8 : 4;
-		if (out_size && (in[key_offset + 64 + count] & 1)) {
-			out[0] = 1;
-			return 0;
-		}
-		p = dcp_v14_property(v14, service, in + key_offset, true);
-		if (IS_ERR(p))
-			return PTR_ERR(p);
-		p->value = count == 8 ? get_unaligned_le64(in + key_offset + 64) :
-					get_unaligned_le32(in + key_offset + 64);
-		if (tag == D(104))
-			p->value = in[64];
-		if (out_size)
-			out[0] = 1;
-		return 0;
-	}
+	ret = iomfb_property_write_scalar(&v14->props, tag, in, in_size, out, out_size);
+	if (ret != -ENOENT)
+		return ret;
 	/*
 	 * Property operations a host-service proxy replays when it starts
 	 * with queued operations. They return nothing.
@@ -1347,13 +1227,9 @@ static int dcp_v14_callback(void *cookie, u32 tag, const void *input, u32 in_siz
 	}
 	/* Property removal, including display descriptions on external/Type-C pipes. */
 	if (tag == D(107) && SHAPE(64, 0)) {
-		p = dcp_v14_property(v14, 0, in, false);
-		if (IS_ERR(p))
-			return PTR_ERR(p);
-		if (p) {
-			*p = v14->properties[--v14->property_count];
-			memset(&v14->properties[v14->property_count], 0, sizeof(*p));
-		}
+		ret = iomfb_property_remove_scalar(&v14->props, in);
+		if (ret)
+			return ret;
 		if (v14->external || v14->typec) {
 			iomfb_property_remove(&v14->props, in);
 			dcp_v14_external_published(v14, in, NULL, 0, true);
@@ -1466,73 +1342,18 @@ static void dcp_v14_recv(void *cookie, u8 endpoint, u64 message)
 	dcp_v14_link_receive(&v14->link, message);
 }
 
-/*
- * Buffers the firmware already owns must lie in a reserved region the boot
- * loader described, and be mapped linearly there. The OS log is a physical
- * address, not a DART address.
- */
 static int dcp_v14_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
 {
 	struct apple_dcp_v14 *v14 = cookie;
-	struct device *dev = v14->dev;
-	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
-	phys_addr_t phys;
-	int i;
 
-	if (!bfr->size || bfr->size > SZ_16M || !domain)
-		return -EINVAL;
-	if (!bfr->iova) {
-		bfr->buffer = dma_alloc_coherent(dev, bfr->size, &bfr->iova, GFP_KERNEL);
-		if (!bfr->buffer)
-			return -ENOMEM;
-		memset(bfr->buffer, 0, bfr->size);
-		dma_wmb();
-		return 0;
-	}
-	phys = iommu_iova_to_phys(domain, bfr->iova);
-	for (i = 0; ; i++) {
-		struct device_node *node = of_parse_phandle(dev->of_node, "memory-region", i);
-		struct resource res;
-		size_t off;
-		bool oslog, valid;
-
-		if (!node)
-			return -ERANGE;
-		oslog = of_property_read_bool(node, "apple,dcp-os-log");
-		valid = !of_address_to_resource(node, 0, &res);
-		of_node_put(node);
-		if (!valid)
-			continue;
-		if (oslog && bfr->iova == res.start)
-			phys = res.start;
-		if (phys < res.start || phys > res.end || bfr->size - 1 > res.end - phys)
-			continue;
-		if (!oslog) {
-			for (off = 0; off < bfr->size; off += SZ_16K)
-				if (iommu_iova_to_phys(domain, bfr->iova + off) != phys + off)
-					return -ERANGE;
-			if (iommu_iova_to_phys(domain, bfr->iova + bfr->size - 1) !=
-			    phys + bfr->size - 1)
-				return -ERANGE;
-		}
-		bfr->buffer = memremap(phys, bfr->size, MEMREMAP_WB);
-		if (!bfr->buffer)
-			return -ENOMEM;
-		bfr->is_mapped = true;
-		dev_dbg(dev, "RTKit buffer at %pad: %pa, %zu bytes\n", &bfr->iova, &phys,
-			bfr->size);
-		return 0;
-	}
+	return iomfb_client_shmem_setup(v14->dev, bfr);
 }
 
 static void dcp_v14_shmem_destroy(void *cookie, struct apple_rtkit_shmem *bfr)
 {
 	struct apple_dcp_v14 *v14 = cookie;
 
-	if (bfr->is_mapped)
-		memunmap(bfr->buffer);
-	else
-		dma_free_coherent(v14->dev, bfr->size, bfr->buffer, bfr->iova);
+	iomfb_client_shmem_destroy(v14->dev, bfr);
 }
 
 static const struct apple_rtkit_ops dcp_v14_rtkit_ops = {
@@ -1959,9 +1780,9 @@ int iomfb_v14_7_external_prepare(struct apple_dcp *dcp)
 		dcp->coproc_reg = NULL;
 		goto refuse;
 	}
-	/* The callbacks here are those of one firmware image. */
-	if (of_property_read_string(dev->of_node, "apple,firmware-uuid", &uuid) ||
-	    strcmp(uuid, DCP_V14_FIRMWARE_UUID)) {
+	/* The callbacks here are those of the admitted 14.7 external images. */
+	if (!dcp_ext_firmware_admitted(dev->of_node)) {
+		of_property_read_string(dev->of_node, "apple,firmware-uuid", &uuid);
 		dev_err(dev, "external display processor firmware %s is not supported\n",
 			uuid ?: "(unknown)");
 		ret = -ENODEV;
@@ -2057,20 +1878,13 @@ static int dcpext_check_power(struct apple_dcp *dcp)
 	struct device *dev = dcp->dev;
 	struct device_node *ps, *entry;
 	struct regmap *map;
-	const char *label;
 	u32 offset, value;
 	int ret;
 
-	ps = of_parse_phandle(dev->of_node, "power-domains", 0);
-	if (!ps)
-		return -ENODEV;
 	/* The CPU domain of this pipe: dispext<N>_cpu. */
-	ret = of_property_read_string(ps, "label", &label);
-	if (ret || !strstarts(label, "dispext") || strlen(label) < 4 ||
-	    strcmp(label + strlen(label) - 4, "_cpu")) {
-		of_node_put(ps);
+	ps = dcp_ext_cpu_domain(dev->of_node);
+	if (!ps)
 		return -EINVAL;
-	}
 	ret = of_property_read_u32(ps, "reg", &offset);
 	map = syscon_node_to_regmap(ps->parent);
 	of_node_put(ps);
@@ -2142,6 +1956,9 @@ static int dcpext_boot(struct apple_dcp *dcp)
 	v14->dev = dev;
 	v14->dcp = dcp;
 	v14->external = dcp->external_native;
+	v14->shared_colors = v14->external &&
+		(of_device_is_compatible(dev->of_node, "apple,t6031-dcpext") ||
+		 of_device_is_compatible(dev->of_node, "apple,t6034-dcpext"));
 	if (v14->external) {
 		struct clk *clk = clk_get_optional(dev, NULL);
 
@@ -2477,7 +2294,7 @@ static int dcp_v14_status_show(struct seq_file *m, void *unused)
 	for (i = 0; i < 9; i++)
 		seq_printf(m, "ctm_readback[%u] %#llx\n", i, v14->ctm_readback[i]);
 	seq_printf(m, "buffers %u bytes %llu\nproperties %u raw %u\nanalytics %llu\n",
-		   v14->buffer_count, v14->buffer_bytes, v14->property_count, v14->props.count,
+		   v14->pool.count, v14->pool.bytes, v14->props.scalar_count, v14->props.count,
 		   v14->analytics);
 	mutex_unlock(&v14->lock);
 	return 0;
@@ -2487,51 +2304,18 @@ DEFINE_SHOW_ATTRIBUTE(dcp_v14_status);
 /* One mode: the native timing of the boot panel, less the hidden notch rows. */
 static int dcp_v14_mode(struct apple_dcp *dcp, struct apple_dcp_v14 *v14)
 {
-	struct dcp_display_mode *modes, *best = NULL, *selected;
-	struct dcp_parse_ctx ctx;
-	unsigned int count, i;
+	struct dcp_display_mode best, *selected;
+	bool stamps = dcp_v14_board_stamps_swaps(v14->board, false);
 	bool split;
-	struct iomfb_raw_property *raw;
 	int ret;
 
-	raw = iomfb_property_find(&v14->props, 0, "PreferredTimingElements");
-	if (!raw)
-		return -ENODATA;
-	ret = parse(raw->data, raw->size, &ctx);
+	ret = iomfb_client_select_timing(dcp, &v14->props, v14->panel_width,
+					 v14->panel_height, v14->board->promotion,
+					 v14->board->promotion && stamps,
+					 v14->board->log_bringup, &best);
 	if (ret)
 		return ret;
-	ctx.dcp = dcp;
-	ctx.zero_vrr_range_fallback = v14->board->promotion &&
-		dcp_v14_board_stamps_swaps(v14->board, false);
-	modes = enumerate_modes(&ctx, &count, dcp->panel.width_mm, dcp->panel.height_mm,
-				dcp->notch_height, true, false);
-	if (IS_ERR(modes))
-		return PTR_ERR(modes);
-	for (i = 0; i < count; i++) {
-		struct drm_display_mode *m = &modes[i].mode;
-		int hz = drm_mode_vrefresh(m);
-
-		if (v14->board->log_bringup)
-			dev_info(dcp->dev, "timing %u/%u: " DRM_MODE_FMT "%s\n", i + 1, count,
-				 DRM_MODE_ARG(m), m->type & DRM_MODE_TYPE_PREFERRED ? " best" : "");
-		else
-			dev_dbg(dcp->dev, "timing %u/%u: " DRM_MODE_FMT "%s\n", i + 1, count,
-				DRM_MODE_ARG(m), m->type & DRM_MODE_TYPE_PREFERRED ? " best" : "");
-		if (m->hdisplay != v14->panel_width ||
-		    m->vdisplay != v14->panel_height - dcp->notch_height ||
-		    (hz != 60 && (hz != 120 || !v14->board->promotion)))
-			continue;
-		if (!best || (m->type & DRM_MODE_TYPE_PREFERRED))
-			best = &modes[i];
-	}
-	if (!best) {
-		dev_err(dcp->dev, "no %ux%u timing at 60%s Hz among %u\n", v14->panel_width,
-			v14->panel_height - dcp->notch_height,
-			v14->board->promotion ? " or 120" : "", count);
-		kfree(modes);
-		return -EINVAL;
-	}
-	best->mode.type |= DRM_MODE_TYPE_PREFERRED;
+	best.mode.type |= DRM_MODE_TYPE_PREFERRED;
 	/*
 	 * On a board whose swaps carry timing words, the panel's 120 Hz
 	 * ProMotion timing is offered twice, as the 26.6 path does: as the
@@ -2539,16 +2323,12 @@ static int dcp_v14_mode(struct apple_dcp *dcp, struct apple_dcp_v14 *v14)
 	 * none, which the firmware then shows at 60 Hz. The firmware keeps
 	 * its boot timing either way.
 	 */
-	split = v14->board->promotion && best->vrr &&
-		drm_mode_vrefresh(&best->mode) == 120 &&
-		dcp_v14_board_stamps_swaps(v14->board, false);
+	split = v14->board->promotion && best.vrr &&
+		drm_mode_vrefresh(&best.mode) == 120 && stamps;
 	selected = kcalloc(split ? 2 : 1, sizeof(*selected), GFP_KERNEL);
-	if (!selected) {
-		kfree(modes);
+	if (!selected)
 		return -ENOMEM;
-	}
-	selected[0] = *best;
-	kfree(modes);
+	selected[0] = best;
 	if (split) {
 		selected[1] = selected[0];
 		selected[1].vrr = false;
@@ -3189,32 +2969,6 @@ static void dcp_v14_blank(struct apple_dcp_v14 *v14, struct apple_dcp *dcp)
 		dcp_release_all_retained_framebuffers(dcp);
 }
 
-/* Releases helper waiters without reporting a completed flip. */
-static void dcp_v14_cancel_event(struct apple_dcp *dcp)
-{
-	struct apple_crtc *crtc = dcp->crtc;
-	struct drm_pending_vblank_event *event;
-	unsigned long flags;
-
-	spin_lock_irqsave(&crtc->base.dev->event_lock, flags);
-	event = crtc->event;
-	crtc->event = NULL;
-	spin_unlock_irqrestore(&crtc->base.dev->event_lock, flags);
-	if (!event)
-		return;
-	if (event->base.fence) {
-		dma_fence_set_error(event->base.fence, -EIO);
-		dma_fence_signal(event->base.fence);
-	}
-	if (event->base.completion) {
-		complete_all(event->base.completion);
-		if (event->base.completion_release)
-			event->base.completion_release(event->base.completion);
-		event->base.completion = NULL;
-	}
-	drm_event_cancel_free(crtc->base.dev, &event->base);
-}
-
 /* Only the layout the firmware was qualified with: one full-mode linear plane. */
 int iomfb_v14_7_atomic_check(struct apple_dcp *dcp, struct drm_crtc *crtc,
 			     struct drm_atomic_commit *state)
@@ -3306,6 +3060,71 @@ static int dcp_v14_set_power(struct apple_dcp_v14 *v14, bool on)
 	if (!on)
 		v14->mode_live = false;
 	return ret;
+}
+
+/* Handles one queued firmware callback, waiting up to @timeout for it. */
+static int dcp_v14_pump(struct apple_dcp_v14 *v14, unsigned long timeout)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_v14_pump, v14, timeout);
+	return dcp_v14_link_pump(&v14->link, timeout, dcp_v14_callback, v14);
+}
+
+/*
+ * Waits after A472(1) until the firmware runs the display's timings. It
+ * starts them in a deferred run mode change and then sets NormalModeActive
+ * (D104) to 1; with a fast/DSC mode on the M3 Max 14.7 image that change ends
+ * only after A472 replied, NormalModeActive still 0. The first swap of a
+ * session sent before then is dropped ("swallowed swap ID 1 as timings are not
+ * enabled for External Display"), its A407 never completes and the session is
+ * lost.
+ *
+ * Firmware that has not reported NormalModeActive is not waited for.
+ * Called with the RPC lock held; the callbacks are handled as by
+ * dcp_v14_idle().
+ */
+static int dcp_v14_external_wait_normal(struct apple_dcp_v14 *v14)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(DCP_V14_NORMAL_MODE_MS);
+	ktime_t start = ktime_get();
+	struct iomfb_scalar_property *p;
+	unsigned int pumped = 0;
+	long left;
+	int ret;
+
+	lockdep_assert_held(&v14->lock);
+	for (;;) {
+		p = iomfb_property_find_scalar(&v14->props, 0, "NormalModeActive");
+		if ((!p && !pumped) || (p && p->value)) {
+			if (pumped)
+				dev_dbg(v14->dev, "display timings running %lld us after power-on\n",
+					ktime_us_delta(ktime_get(), start));
+			return 0;
+		}
+		if (!p) {
+			dev_warn(v14->dev, "display timings withdrawn before running\n");
+			return -ENODEV;
+		}
+		if (v14->failed)
+			return -EIO;
+		left = (long)(deadline - jiffies);
+		if (left <= 0)
+			break;
+		ret = dcp_v14_pump(v14, left);
+		pumped++;
+		if (ret == -ETIMEDOUT)
+			break;
+		if (ret && ret != -EAGAIN) {
+			v14->failed = true;
+			dev_err(v14->dev, "DCP notification failed: %d; recovery requires a reboot\n",
+				ret);
+			dcp_v14_link_fail(&v14->link);
+			dcp_v14_external_stopped(v14);
+			return ret;
+		}
+	}
+	dev_warn(v14->dev, "display timings not running %u ms after power-on\n",
+		 DCP_V14_NORMAL_MODE_MS);
+	return -ETIMEDOUT;
 }
 
 /* The display is fully described, and no description is in transfer. */
@@ -3478,6 +3297,9 @@ static int dcp_v14_external_modeset(struct apple_dcp *dcp, struct drm_crtc_state
 	 */
 	if (!ret)
 		ret = dcp_v14_set_mode(v14, mode->color_mode_id, mode->timing_mode_id);
+	/* No swap before the timings run; see dcp_v14_external_wait_normal(). */
+	if (!ret)
+		ret = dcp_v14_external_wait_normal(v14);
 	if (!ret) {
 		v14->panel_width = mode->mode.hdisplay;
 		v14->panel_height = mode->mode.vdisplay;
@@ -3653,7 +3475,7 @@ void iomfb_v14_7_flush(struct apple_dcp *dcp, struct drm_crtc *crtc,
 		 */
 		dcp_release_all_retained_framebuffers(dcp);
 	} else {
-		dcp_v14_cancel_event(dcp);
+		iomfb_client_cancel_event(dcp);
 	}
 }
 
@@ -3959,6 +3781,8 @@ void iomfb_v14_7_poweroff(struct apple_dcp *dcp)
 #if IS_ENABLED(CONFIG_DRM_APPLE_DISPLAY_KUNIT_TEST)
 #include "iomfb_v14_7_external_audio_test.c"
 #include "iomfb_v14_7_external_modeset_test.c"
+#include "iomfb_v14_7_shared_colors_test.c"
+#include "iomfb_v14_7_normal_mode_test.c"
 #include "iomfb_v14_7_backlight_test.c"
 #include "iomfb_v14_7_backlight_lifetime_test.c"
 #include "iomfb_v14_7_locked_mode_test.c"

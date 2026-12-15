@@ -22,6 +22,7 @@ struct apple_atcphy {
 	void *dev;
 	int lock, dp_link_rate;
 	bool swap_lanes, tunnel_clock_on, tunnel_attempted, tunnel_saved, dp_only, pd_was_off, pd_state_forgotten;
+	bool tunnel_stop_pending;
 	u32 tunnel_saved_regs[12];
 	u8 tunnel_dpin_rate[2];
 	unsigned int tunnel_rate, tunnel_users;
@@ -29,7 +30,7 @@ struct apple_atcphy {
 		bool aux, pll;
 		unsigned int pairs, rate;
 	} dp_t8122;
-	bool fixed_usb2, fixed_usb3, fixed_ss, cio_only, host_active, dwc3_running, mode_dirty, ss_tunables,
+	bool fixed_usb2, fixed_usb3, fixed_ss, cio_only, host_active, dwc3_running, mode_dirty, pipe_dirty, ss_tunables,
 		usb3_tunables, dp_tunables, aux_power_requested, usb2_need_reset;
 	unsigned int dp_owned_pmas, dp_idle_pmas;
 	unsigned int dp_usb_context_valid, dp_usb_context_dirty;

@@ -343,14 +343,15 @@ struct macaudio_snd_data {
 	 */
 	bool spk_route_moved;
 	/*
-	 * Between PM_SUSPEND_PREPARE and PM_POST_SUSPEND: no grant. Set
-	 * without spk_mutex (macaudio_pm_notify()), cleared under it.
+	 * Between PM_*_PREPARE and PM_POST_*: no grant. Set without
+	 * spk_mutex (macaudio_pm_notify()), cleared under it.
 	 */
 	bool pm_quiesced;
 	/*
 	 * System sleeps begun since bind ("Speaker Protection Sleeps"): bumped
-	 * at PM_SUSPEND_PREPARE / PM_HIBERNATION_PREPARE, before any task
-	 * freezes, aborted sleeps included. READ_ONCE/WRITE_ONCE, no lock.
+	 * at PM_SUSPEND_PREPARE / PM_HIBERNATION_PREPARE / PM_RESTORE_PREPARE,
+	 * before any task freezes, aborted sleeps included. READ_ONCE/WRITE_ONCE,
+	 * no lock.
 	 */
 	unsigned int pm_sleeps;
 	/*
@@ -1883,12 +1884,12 @@ static int macaudio_spk_init(struct macaudio_snd_data *ma)
 }
 
 /*
- * System sleep: protection is withdrawn at PM_SUSPEND_PREPARE (and
- * PM_HIBERNATION_PREPARE), first in the notifier chain and before any task
- * freezes, not in a device suspend callback: a sleep that stops short of
- * the devices (pm_test=freezer) withdraws it too. The gate closes and the
- * streams stop before anything can wait; the safe level follows under
- * spk_mutex. The lease timer is never stopped without that floor, so a
+ * System sleep: protection is withdrawn at PM_SUSPEND_PREPARE,
+ * PM_HIBERNATION_PREPARE, and PM_RESTORE_PREPARE, first in the notifier chain
+ * and before any task freezes, not in a device suspend callback: a sleep that
+ * stops short of the devices (pm_test=freezer) withdraws it too. The gate
+ * closes and the streams stop before anything can wait; the safe level follows
+ * under spk_mutex. The lease timer is never stopped without that floor, so a
  * lease still ends at its deadline while the floor waits.
  *
  * The owner was frozen with the rest of userspace, so the state of its
@@ -1911,6 +1912,7 @@ static int macaudio_pm_notify(struct notifier_block *nb, unsigned long action,
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
 	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
 		/*
 		 * Counted first: the owner reads the count after the thaw and
 		 * must see this sleep whatever else the chain does (see
