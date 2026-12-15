@@ -21,6 +21,10 @@ fi
 expected=(kernel.release source.commit "Image-$release.gz" "modules-$release.tar.zst"
 	  "dtbs-$release.tar.zst" "config-$release" "System.map-$release"
 	  "module-signing-cert-$release.der" "${runtime[0]}" "${headers[0]}")
+if grep -qx 'CONFIG_EFI_ZBOOT=y' "config-$release" &&
+   grep -qx 'CONFIG_KERNEL_ZSTD=y' "config-$release"; then
+	expected+=("zboot-$release.efi")
+fi
 printf 'Required release asset: %s\n' "${expected[@]}"
 for file in "${expected[@]}"; do
 	if [[ ! -f $file || ! -s $file ]]; then

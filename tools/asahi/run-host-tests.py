@@ -468,6 +468,8 @@ ASAHI_TESTS = {
     # The old revision reports a DART fault that clears before the second latch read as success.
     'ane-tm-transient-fault-tests.py': [([], PASS),
                                         (['--old-ref', 'b50066848322c6799c1433ee3a358aab2e9faabb'], PASS)],
+    'ane-dart-cycle-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-last', 'ignore-error', 'skip-restore', 'ignore-cycle'), []),
     'ane-fw-cold-peer-detach-tests.py': [([], PASS),
                                          (['--mutation', 'skip-quiesce'], KILL),
                                          (['--mutation', 'skip-sync-irq'], KILL),
@@ -574,6 +576,8 @@ ASAHI_TESTS = {
     'agx-stats-busy-tests.py': [([], PASS), (['--negative-control'], PASS)],
     'atc-cio-sleep-tests.py': [(out('--output'), PASS)],
     'pcie-apple-msi-slice-tests.py': [([], PASS)],
+    'pcie-t6050-l2-timeout-tests.py': [([], PASS)] + mutations(
+        '--mutation', ('revert-500ms', 'skip-l2-wait'), []),
     'atc-usb3-tests.py': [(out(), PASS), (out() + ['--mutations'], PASS)],
     'avd-av1-tail-tests.py': [(out(), PASS)]
         + [(out() + ['--case', c], PASS) for c in ('copy', 'seed', 'aligned')]
@@ -671,6 +675,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('stale-generation', 'skip-rail-check'), out()),
     'macsmc-radio-relay-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('fallback-table',), out()),
+    'macsmc-dark-wake-radio-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('ignore-radio-armed',), out()),
     'cio-native-tests.py': [(out('--output'), PASS)],
     # dea0e6bc0f89 waits under tb->lock for PCI probe and removal (rtnl_mutex vs thunderbolt_net).
     # d6dae114164e stops a deauthorized router's PCIe-C after its tunnel paths are down.
@@ -762,7 +768,7 @@ ASAHI_TESTS = {
     'dcp-s2r-primary-ext-tests.py': [([], PASS)]
         + mutations('--mutation', ('keep-internal', 'drop-ext-route', 'ignore-ext-output',
                                      'ignore-hdmia', 'ignore-secure-port',
-                                     'early-pm-register'), []),
+                                     'early-pm-register', 'drop-sleep-tested', 'skip-layout-gate'), []),
     # fw27 external idle-off waits for the DP audio ADMAC and DART to suspend.
     'dcp-ext-idle-audio-dma-tests.py': [([], PASS)] + mutations(
         '--mutation', ['skip-dart', 'skip-admac', 'skip-bound', 'leak-ep'], []),
@@ -784,6 +790,8 @@ ASAHI_TESTS = {
                                    'reuse-pinned-slot', 'discard-clears-pinned-ops',
                                    'discard-keeps-defer-flag', 'dptxport-no-defer-unit0'), []),
     # DP tunnel prepare runs pre-commit in route activation and unwinds on failure.
+    'dcp-shutdown-idle-tests.py': [([], PASS)] + mutations(
+        '--mutation', ('wake-on-shutdown', 'drop-ext-idle-domains-off', 'drop-s2r-fw-down-iomfb'), []),
     'dcp-tunnel-prepare-tests.py': [([], PASS)]
         + mutations('--mutation', ('ignore-preselect-fail',
                                    'fail-on-preselect-enoent',
@@ -1388,6 +1396,8 @@ ASAHI_TESTS = {
                                    'skip-warm-irq-hw'), []),
     'pcie-apple-storm-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-gated-count', 'no-stop-flag'), []),
+    'pcie-apple-phased-resume-tests.py': [([], PASS)]
+        + mutations('--mutation', ('unmask-before-link-up', 'skip-link-up-ack'), []),
     'pcie-apple-pwren-link-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-boot-trained-gpios',
                                    'wrong-reset-direction',
@@ -1509,6 +1519,7 @@ ASAHI_TESTS = {
     't8132-v27-connect-tests.py': [([], PASS)],
     'dock-display-replug-tests.py': [([], PASS)],
     'tb-cio-sleep-tests.py': [(out('--output'), PASS)],
+    'tb-ctl-match-tests.py': [([], PASS)],
     'tb-dock-pm-tests.py': [(out('--output'), PASS)],
     'tb-dp-relink-hold-tests.py': [([], PASS)],
     'tb-dp-repair-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
