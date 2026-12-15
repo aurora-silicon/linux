@@ -9461,16 +9461,16 @@ int apple_dart_display_restore(struct device *dev)
 EXPORT_SYMBOL_GPL(apple_dart_display_restore);
 
 /*
- * A live USB controller still issues DMA during suspend, so keep both
- * its DART and the supplier domain awake through the noirq phase.
- * Hibernation cannot retain either across power loss. Keep all its
- * callbacks on the normal path to restore the image kernel's mappings.
+ * A live USB controller still issues DMA during suspend-to-idle, so keep
+ * both its DART and the supplier domain awake through the noirq phase.
+ * Firmware-driven deep sleep and hibernation power off the SoC and wipe
+ * the DART registers, so keep both on the normal save/restore path.
  */
 static int apple_dart_pm_suspend(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	if (!dart->keep_live)
+	if (!dart->keep_live || pm_suspend_via_firmware())
 		return apple_dart_system_suspend(dev);
 
 	device_set_awake_path(dev);
@@ -9481,21 +9481,24 @@ static int apple_dart_pm_resume(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	return dart->keep_live ? 0 : apple_dart_system_resume(dev);
+	return (dart->keep_live && !pm_suspend_via_firmware()) ?
+		0 : apple_dart_system_resume(dev);
 }
 
 static int apple_dart_pm_suspend_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	return dart->keep_live ? 0 : apple_dart_sys_suspend_noirq(dev);
+	return (dart->keep_live && !pm_suspend_via_firmware()) ?
+		0 : apple_dart_sys_suspend_noirq(dev);
 }
 
 static int apple_dart_pm_resume_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	return dart->keep_live ? 0 : apple_dart_sys_resume_noirq(dev);
+	return (dart->keep_live && !pm_suspend_via_firmware()) ?
+		0 : apple_dart_sys_resume_noirq(dev);
 }
 
 static const struct dev_pm_ops apple_dart_pm_ops = {
