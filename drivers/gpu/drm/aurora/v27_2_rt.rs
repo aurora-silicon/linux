@@ -12,6 +12,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use kernel::bindings;
+use kernel::dma_fence::Fence;
 use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::sync::{new_mutex, Arc, Mutex};
@@ -20,7 +21,7 @@ use kernel::uapi;
 
 use crate::abi::{put_u16, put_u32, put_u64};
 use crate::chip::{ChipSpec, Topology, PAGE_SIZE};
-use crate::fence::{Fence, FwTimes, StampSlot, TsDropNode};
+use crate::fence::{FwTimes, StampSlot, TsDropNode};
 use crate::fw::{FwObj, FwPool};
 use crate::regs;
 use crate::ring::DecodedCmd;

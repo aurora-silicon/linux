@@ -9320,6 +9320,7 @@ mod tests {
 
         /* Tier 3 async StampSlot retirement: compute starts at base 1 (after BootJob),
          * retires in order via wire stamp >> 8, and aborts remaining fences on recovery. */
+        use kernel::dma_fence::RawDmaFence;
         let comp_slot = ok!(kernel::sync::Arc::pin_init(
             fence::StampSlot::new_with_base(v27_2_rt::COMPUTE_EVENT_SLOT, 1, core::ptr::null_mut()),
             GFP_KERNEL,
