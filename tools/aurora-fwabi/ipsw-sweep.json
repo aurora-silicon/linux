@@ -1576,6 +1576,16 @@
   },
   {
    "builds": [
+    "23H124"
+   ],
+   "file": "drivers/gpu/drm/asahi/g15/hw/t6034.rs",
+   "kind": "gpu-sha256",
+   "name": "T6034 RTKit 2419.140.12 (J514M and J516M)",
+   "value": "4ca24b658f8ebe7c27375fdf38e41e5daf8632515077b537ca19e6d0dc7704b7",
+   "verdict": "LOADED"
+  },
+  {
+   "builds": [
     "25G83"
    ],
    "file": "drivers/gpu/drm/asahi/g16/hw.rs",

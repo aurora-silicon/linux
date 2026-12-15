@@ -29,8 +29,9 @@ static struct device *apple_drm_published[APPLE_DRM_PUBLISHED_MAX];
 static struct device_node display_node = { "apple,t6030-display-subsystem" },
 			  gpu_node = { "apple,agx-t6030" },
 			  other_node = { "apple,display-subsystem" },
-			  t6031_display_node = { "apple,t6031-display-subsystem" };
-static struct device display, duplicate, gpu, t6031_display;
+			  t6031_display_node = { "apple,t6031-display-subsystem" },
+			  t6034_display_node = { "apple,t6034-display-subsystem" };
+static struct device display, duplicate, gpu, t6031_display, t6034_display;
 static int pmp_calls, link_calls, pmp_result;
 static bool link_ok = true;
 static atomic_bool pause_link, link_entered, release_link, withdrew;
@@ -192,6 +193,16 @@ int main(void)
 	assert(apple_drm_display_publish(&t6031_display) == 0 &&
 	       atomic_load(&t6031_display.refs) == 2);
 	assert(asahi_g15_pmp_prepare(&gpu) == -EPROBE_DEFER && pmp_calls == 2);
+	/* T6034 can coexist with T6031 without satisfying T6030 admission. */
+	t6034_display = (struct device){ .of_node = &t6034_display_node, .refs = 1 };
+	assert(apple_drm_display_publish(&t6034_display) == 0 &&
+	       atomic_load(&t6034_display.refs) == 2);
+	assert(asahi_g15_pmp_prepare(&gpu) == -EPROBE_DEFER && pmp_calls == 2);
+	cases++;
+	apple_drm_display_withdraw(&t6034_display);
+	assert(atomic_load(&t6034_display.refs) == 1 &&
+	       atomic_load(&t6031_display.refs) == 2);
+	cases++;
 	apple_drm_display_withdraw(&t6031_display);
 	assert(published_empty() && atomic_load(&t6031_display.refs) == 1);
 	cases++;
