@@ -2026,12 +2026,13 @@ impl Vm {
             stage(6, 0, None);
             /* Invalidate every op's range, on every path, under the lock that orders it with
              * the binding: unbound, the tables are walked under no ASID, and binding one
-             * invalidates it whole. Fall back to a single full-ASID invalidation only when the
-             * sum of op sizes exceeds 2048 pages (32 MiB), not merely because two small ops
-             * sit far apart. Emptied tables are reused or freed only after this. */
+             * invalidates it whole. Fall back to a single full-ASID invalidation when the
+             * batch has more than 16 ops or the sum of op sizes exceeds 2048 pages (32 MiB),
+             * not merely because two small ops sit far apart. Emptied tables are reused or
+             * freed only after this. */
             let asid = g.binding.asid();
             if asid != 0 {
-                if total_pages > 2048 {
+                if ops.len() > 16 || total_pages > 2048 {
                     self.uat.tlbi_asid(asid);
                 } else {
                     for (op, _) in ops {

@@ -9693,12 +9693,7 @@ impl Queue {
         if let Some((util_min, duration_ms)) = self.fw.syncobj_wait_hint() {
             file.set_syncobj_wait_hint(util_min, duration_ms);
         } else if outputs.burst {
-            let util_min = if self.spec.is_m5_family() {
-                self.fw.wait_util_min().max(896)
-            } else {
-                self.fw.wait_util_min()
-            };
-            file.set_syncobj_wait_hint(util_min, 8);
+            file.set_syncobj_wait_hint(self.fw.wait_util_min(), 8);
         }
         Ok(())
     }

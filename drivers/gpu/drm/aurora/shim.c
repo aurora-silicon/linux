@@ -127,6 +127,7 @@ void aurora_shim_work_disable(void *work_ctx);
 void aurora_shim_work_destroy(void *work_ctx);
 void *aurora_shim_delayed_work_alloc(void (*fn)(void *), void *ctx);
 bool aurora_shim_delayed_work_arm(void *dwork_ctx, unsigned int delay_ms);
+bool aurora_shim_delayed_work_mod(void *dwork_ctx, unsigned int delay_ms);
 void aurora_shim_delayed_work_cancel(void *dwork_ctx);
 void aurora_shim_delayed_work_destroy(void *dwork_ctx);
 void *aurora_shim_hrtimer_alloc(bool (*fn)(void *), void *ctx, u64 period_ns);
@@ -217,6 +218,7 @@ void aurora_shim_clpc_poke(struct aurora_clpc_ctx *ctx);
 void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw);
 u32 aurora_shim_clpc_power_cap(struct aurora_clpc_ctx *ctx);
 int aurora_shim_zone_temp(const char *name, int *temp);
+int aurora_shim_zone_passive(const char *name, int *temp);
 int aurora_shim_fans_request(struct device *dev, unsigned int permille,
 			     unsigned int min_step_rpm);
 void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx);
@@ -1128,6 +1130,20 @@ bool aurora_shim_delayed_work_arm(void *dwork_ctx, unsigned int delay_ms)
 		return false;
 	return queue_delayed_work(system_dfl_wq, &item->dwork,
 				  msecs_to_jiffies(delay_ms));
+}
+
+/*
+ * Run the work on system_dfl_wq after delay_ms, replacing any pending timer.
+ * Safe in atomic/IRQ context.
+ */
+bool aurora_shim_delayed_work_mod(void *dwork_ctx, unsigned int delay_ms)
+{
+	struct aurora_dwork_ctx *item = dwork_ctx;
+
+	if (!item)
+		return false;
+	return mod_delayed_work(system_dfl_wq, &item->dwork,
+				msecs_to_jiffies(delay_ms));
 }
 
 /* Cancel a pending run and wait for a running one; a later arm queues it again. */
@@ -3576,6 +3592,51 @@ int aurora_shim_zone_temp(const char *name, int *temp)
 		ret = zone ? PTR_ERR(zone) : -ENODEV;
 	else
 		ret = thermal_zone_get_temp(zone, temp);
+	aurora_macsmc_hwmon_unlock(hwmon);
+	return ret;
+#else
+	return -ENODEV;
+#endif
+}
+
+#if IS_ENABLED(CONFIG_THERMAL)
+static int aurora_zone_passive_trip(struct thermal_trip *trip, void *data)
+{
+	int *temp = data;
+
+	if (trip->type == THERMAL_TRIP_PASSIVE &&
+	    (*temp == THERMAL_TEMP_INVALID || trip->temperature < *temp))
+		*temp = trip->temperature;
+	return 0;
+}
+#endif
+
+int aurora_shim_zone_passive(const char *name, int *temp)
+{
+#if IS_ENABLED(CONFIG_THERMAL)
+	struct device *hwmon;
+	struct thermal_zone_device *zone;
+	int passive = THERMAL_TEMP_INVALID;
+	int ret;
+
+	if (!name || !temp)
+		return -EINVAL;
+	hwmon = aurora_macsmc_hwmon_lock();
+	if (!hwmon)
+		return -ENODEV;
+	zone = thermal_zone_get_zone_by_name(name);
+	if (IS_ERR_OR_NULL(zone)) {
+		ret = zone ? PTR_ERR(zone) : -ENODEV;
+	} else {
+		thermal_zone_for_each_trip(zone, aurora_zone_passive_trip,
+					   &passive);
+		if (passive == THERMAL_TEMP_INVALID) {
+			ret = -ENODATA;
+		} else {
+			*temp = passive;
+			ret = 0;
+		}
+	}
 	aurora_macsmc_hwmon_unlock(hwmon);
 	return ret;
 #else

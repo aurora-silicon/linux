@@ -178,6 +178,7 @@ extern "C" {
         ctx: *mut c_void,
     ) -> *mut DelayedWorkCtx;
     fn aurora_shim_delayed_work_arm(dwork_ctx: *mut DelayedWorkCtx, delay_ms: c_uint) -> bool;
+    fn aurora_shim_delayed_work_mod(dwork_ctx: *mut DelayedWorkCtx, delay_ms: c_uint) -> bool;
     fn aurora_shim_delayed_work_cancel(dwork_ctx: *mut DelayedWorkCtx);
     fn aurora_shim_delayed_work_destroy(dwork_ctx: *mut DelayedWorkCtx);
     fn aurora_shim_hrtimer_alloc(
@@ -346,6 +347,7 @@ extern "C" {
     fn aurora_shim_clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32);
     fn aurora_shim_clpc_power_cap(ctx: *mut ClpcCtx) -> u32;
     fn aurora_shim_zone_temp(name: *const c_char, temp: *mut c_int) -> c_int;
+    fn aurora_shim_zone_passive(name: *const c_char, temp: *mut c_int) -> c_int;
     fn aurora_shim_fans_request(
         dev: *mut bindings::device,
         permille: c_uint,
@@ -976,6 +978,16 @@ pub(crate) fn delayed_work_arm(dwork_ctx: *mut DelayedWorkCtx, delay_ms: u32) ->
     }
     // SAFETY: `dwork_ctx` was returned by `delayed_work_alloc` and not yet destroyed.
     unsafe { aurora_shim_delayed_work_arm(dwork_ctx, delay_ms) }
+}
+
+/// Run `dwork_ctx` after `delay_ms`, replacing any pending timer. Never sleeps.
+#[inline]
+pub(crate) fn delayed_work_mod(dwork_ctx: *mut DelayedWorkCtx, delay_ms: u32) -> bool {
+    if dwork_ctx.is_null() {
+        return false;
+    }
+    // SAFETY: `dwork_ctx` was returned by `delayed_work_alloc` and not yet destroyed.
+    unsafe { aurora_shim_delayed_work_mod(dwork_ctx, delay_ms) }
 }
 
 /// Cancel a pending run and wait for a running one. Sleeps.
@@ -1960,6 +1972,13 @@ pub(crate) fn zone_temp(name: &CStr) -> Option<i32> {
     // SAFETY: `name` is NUL-terminated and `temp` is a valid destination.
     let ret = unsafe { aurora_shim_zone_temp(name.as_char_ptr(), &mut temp) };
     (ret == 0 && (0..=125_000).contains(&temp)).then_some(temp)
+}
+
+pub(crate) fn zone_passive(name: &CStr) -> Option<i32> {
+    let mut temp: c_int = 0;
+    // SAFETY: `name` is NUL-terminated and `temp` is a valid destination.
+    let ret = unsafe { aurora_shim_zone_passive(name.as_char_ptr(), &mut temp) };
+    (ret == 0 && (1..=125_000).contains(&temp)).then_some(temp)
 }
 
 pub(crate) fn fans_request(

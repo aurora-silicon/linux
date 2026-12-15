@@ -2485,11 +2485,6 @@ const M5_LIMITER_EMERGENCY: u32 = 0x4;
 const M5_LIMITER_FLOOR: u32 = 100;
 const M5_THERMAL_PERIOD_MS: u32 = 1000;
 const M5_THERMAL_IDLE_NS: u64 = 2_000_000_000;
-const M5_THERMAL_TARGET_MC: i32 = 92_000;
-const M5_THERMAL_TARGET_FLOOR_MC: i32 = 84_000;
-const M5_FAN_START_MC: i32 = 84_000;
-const M5_FAN_MAX_MC: i32 = 94_000;
-const M5_FAN_RELEASE_MC: i32 = 81_000;
 const M5_FAN_STEP_RPM: u32 = 100;
 
 /// Read M5 SoC hotspot temperature in mC (`smc-TCMb`, fallback `macsmc_soc_die` or max J714 GPU
@@ -2543,7 +2538,11 @@ impl M5ThermalState {
     const ENGAGE_BELOW_MC: i32 = 4_000;
     const RELEASE_HYST_MC: i32 = 3_000;
     const CLAMP_STEP_MC: i32 = 1_000;
+    const CLAMP_MAX_MC: i32 = 6_000;
     const CLAMP_RECOVER_NS: u64 = 600_000_000_000;
+    const FAN_START_BELOW_MC: i32 = 8_000;
+    const FAN_MAX_ABOVE_MC: i32 = 2_000;
+    const FAN_RELEASE_HYST_MC: i32 = 3_000;
 
     const fn new() -> Self {
         Self {
@@ -2566,6 +2565,7 @@ impl M5ThermalState {
     #[allow(clippy::too_many_arguments)]
     fn step(
         &mut self,
+        target_mc: Option<i32>,
         live_budget_mw: u32,
         fallback_max_mw: u32,
         power_mw: u32,
@@ -2575,14 +2575,39 @@ impl M5ThermalState {
         idle: bool,
         now_ns: u64,
     ) -> (Option<u32>, Option<u32>) {
+        let Some(base_target_mc) = (!idle).then_some(target_mc).flatten() else {
+            self.last_step_ns = now_ns;
+            self.was_clamped = false;
+            self.active = false;
+            self.prev_temp_mc = None;
+            let pub_budget = if self.max_mw != 0 {
+                if live_budget_mw != self.budget_mw {
+                    self.unpublished = true;
+                }
+                (self.budget_mw != self.max_mw || self.unpublished).then(|| {
+                    self.budget_mw = self.max_mw;
+                    self.unpublished = false;
+                    self.max_mw
+                })
+            } else {
+                None
+            };
+            let fan_req = self.fans_active.then_some(0);
+            return (pub_budget, fan_req);
+        };
+
         if self.max_mw == 0 {
             let init_max = if i64::from(live_budget_mw) >= Self::FLOOR_MW {
                 live_budget_mw
+            } else if i64::from(fallback_max_mw) >= Self::FLOOR_MW {
+                fallback_max_mw
             } else {
-                fallback_max_mw.max(Self::FLOOR_MW as u32)
+                0
             };
-            self.max_mw = init_max;
-            self.budget_mw = init_max;
+            if init_max != 0 {
+                self.max_mw = init_max;
+                self.budget_mw = init_max;
+            }
         } else if live_budget_mw != self.budget_mw {
             self.unpublished = true;
         }
@@ -2594,42 +2619,53 @@ impl M5ThermalState {
         };
         self.last_step_ns = now_ns;
 
-        let fan_req = match (idle, temp_mc) {
-            (false, Some(temp)) if temp >= M5_FAN_START_MC => {
-                let permille = ((temp - M5_FAN_START_MC) * 1000
-                    / (M5_FAN_MAX_MC - M5_FAN_START_MC))
-                    .clamp(1, 1000) as u32;
+        let target_floor_mc = base_target_mc.saturating_sub(Self::CLAMP_MAX_MC);
+        let fan_start_mc = base_target_mc.saturating_sub(Self::FAN_START_BELOW_MC);
+        let fan_max_mc = base_target_mc.saturating_add(Self::FAN_MAX_ABOVE_MC);
+        let fan_release_mc = fan_start_mc.saturating_sub(Self::FAN_RELEASE_HYST_MC);
+
+        let fan_req = match temp_mc {
+            Some(temp) if temp >= fan_start_mc => {
+                let span = (fan_max_mc - fan_start_mc).max(1);
+                let permille = ((temp - fan_start_mc) * 1000 / span).clamp(1, 1000) as u32;
                 Some(permille)
             }
-            (false, Some(temp)) if self.fans_active && temp < M5_FAN_RELEASE_MC => Some(0),
-            (true, _) | (_, None) if self.fans_active => Some(0),
+            Some(temp) if self.fans_active && temp < fan_release_mc => Some(0),
+            None if self.fans_active => Some(0),
             _ => None,
         };
 
+        let max_off = (base_target_mc - target_floor_mc).max(0);
         if clamped && !self.was_clamped && self.active {
-            let max_off = M5_THERMAL_TARGET_MC - M5_THERMAL_TARGET_FLOOR_MC;
             self.target_offset_mc = (self.target_offset_mc + Self::CLAMP_STEP_MC).min(max_off);
             self.target_offset_ns = now_ns;
         } else if !clamped
             && self.target_offset_mc > 0
             && now_ns.saturating_sub(self.target_offset_ns) >= Self::CLAMP_RECOVER_NS
         {
-            self.target_offset_mc -= Self::CLAMP_STEP_MC;
+            self.target_offset_mc = (self.target_offset_mc - Self::CLAMP_STEP_MC).max(0);
             self.target_offset_ns = now_ns;
+        } else {
+            self.target_offset_mc = self.target_offset_mc.min(max_off);
         }
         self.was_clamped = clamped;
 
+        if self.max_mw == 0 {
+            self.active = false;
+            self.prev_temp_mc = None;
+            return (None, fan_req);
+        }
+
         let maximum = i64::from(self.max_mw);
-        let desired = match (idle, temp_mc) {
-            (true, _) | (_, None) => {
+        let desired = match temp_mc {
+            None => {
                 self.active = false;
                 self.prev_temp_mc = None;
                 maximum
             }
-            (false, Some(temp)) => {
+            Some(temp) => {
                 let prev = self.prev_temp_mc.replace(temp).unwrap_or(temp);
-                let target =
-                    (M5_THERMAL_TARGET_MC - self.target_offset_mc).max(M5_THERMAL_TARGET_FLOOR_MC);
+                let target = (base_target_mc - self.target_offset_mc).max(target_floor_mc);
                 let error_mc = i64::from(target - temp);
                 let rise_mc_per_s = i64::from((temp - prev).max(0)) * 1000 / dt_ms;
                 let prop = Self::KP * error_mc / 1000;
@@ -2676,7 +2712,7 @@ impl M5ThermalState {
             }
         };
 
-        let cap = if !idle && cap_mw != 0 {
+        let cap = if cap_mw != 0 {
             i64::from(cap_mw).max(Self::STEP_MW)
         } else {
             maximum
@@ -3900,9 +3936,12 @@ pub(crate) struct Firmware {
     sksm_bundle_cpu: AtomicU64,
     sksm_policy_cpu: AtomicU64,
     m5_status_cfg_cpu: AtomicU64,
-    /// Cached M5 submission-history `(generation, period, count)` so kicks avoid 4 WC reads.
-    #[pin]
-    m5_history_geom: SpinLockIrq<Option<(u32, u64, u64)>>,
+    /// Lockless seqlock cache of M5 submission-history `(gen, period, count)` so kicks avoid
+    /// 4 WC reads (`seq == 0` empty, even `seq > 0` valid, odd `seq` writer updating).
+    m5_hist_seq: AtomicU32,
+    m5_hist_gen: AtomicU32,
+    m5_hist_period: AtomicU64,
+    m5_hist_count: AtomicU64,
     #[pin]
     clpc_ctx: SpinLockIrq<Option<Arc<shim::ClpcGuard>>>,
     /// Host-refill CPU frequency floor detector and actuator (`run_feed_work`).
@@ -3987,6 +4026,8 @@ pub(crate) struct Firmware {
     m5_last_busy: AtomicU64,
     /// M5: 1 Hz thermal power-budget governor, SMC fan ramp, and CLPC power reporting.
     m5_thermal_work: AtomicU64,
+    m5_thermal_armed: AtomicBool,
+    m5_thermal_active: AtomicBool,
     m5_thermal_last_activity_ns: AtomicU64,
     #[pin]
     m5_thermal: Mutex<M5ThermalState>,
@@ -4217,11 +4258,7 @@ impl Firmware {
         let sksm_qos = Arc::pin_init(SksmQos::new(), GFP_KERNEL)?;
         let classic_initbm_live = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
         let (max_non_top_cap, top_cap) = shim::cpu_capacity_bounds();
-        let wait_util_min = if spec.is_m5_family() {
-            top_cpu_util_min(max_non_top_cap, top_cap).max(WAIT_UTIL_MIN_CAP)
-        } else {
-            top_cpu_util_min(max_non_top_cap, top_cap)
-        };
+        let wait_util_min = top_cpu_util_min(max_non_top_cap, top_cap);
         let backlog_util_min = backlog_cpu_util_min(max_non_top_cap, top_cap);
         let render_sibling_owners_init =
             KVec::with_capacity(SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL)?;
@@ -4278,7 +4315,10 @@ impl Firmware {
                 sksm_bundle_cpu: AtomicU64::new(0),
                 sksm_policy_cpu: AtomicU64::new(0),
                 m5_status_cfg_cpu: AtomicU64::new(0),
-                m5_history_geom <- new_spinlock_irq!(None),
+                m5_hist_seq: AtomicU32::new(0),
+                m5_hist_gen: AtomicU32::new(0),
+                m5_hist_period: AtomicU64::new(0),
+                m5_hist_count: AtomicU64::new(0),
                 clpc_ctx <- new_spinlock_irq!(None),
                 feed: FeedDetector::new_gated(crate::fence::COMMAND_TIMESTAMP_HZ),
                 feed_qos: AtomicU64::new(0),
@@ -4336,6 +4376,8 @@ impl Firmware {
                 m5_idle_work: AtomicU64::new(0),
                 m5_last_busy: AtomicU64::new(0),
                 m5_thermal_work: AtomicU64::new(0),
+                m5_thermal_armed: AtomicBool::new(false),
+                m5_thermal_active: AtomicBool::new(false),
                 m5_thermal_last_activity_ns: AtomicU64::new(0),
                 m5_thermal <- new_mutex!(M5ThermalState::new()),
                 render_release_pending: AtomicBool::new(false),
@@ -5135,7 +5177,7 @@ impl Firmware {
             let sc_ptr = unsafe { priv_cluster.cpu.add(0x00ea80) };
             self.m5_status_cfg_cpu
                 .store(sc_ptr as usize as u64, Ordering::Release);
-            *self.m5_history_geom.lock() = None;
+            self.m5_hist_seq.store(0, Ordering::Release);
         }
         {
             let mut tx = self.sksm_tx.lock();
@@ -7408,9 +7450,10 @@ impl Firmware {
         if !self.spec.is_m5_family() || !self.is_healthy() {
             return;
         }
-        self.m5_thermal_last_activity_ns
-            .store(crate::fence::now_ns(), Ordering::Release);
-        shim::delayed_work_arm(self.m5_thermal_work(), M5_THERMAL_PERIOD_MS);
+        self.m5_thermal_active.store(true, Ordering::Relaxed);
+        if !self.m5_thermal_armed.swap(true, Ordering::AcqRel) {
+            shim::delayed_work_arm(self.m5_thermal_work(), M5_THERMAL_PERIOD_MS);
+        }
     }
 
     /// An isolated render in a refill-bound stream has no following kick
@@ -7608,17 +7651,46 @@ impl Firmware {
         }
     }
 
+    fn release_m5_thermal_outputs(&self) {
+        let mut st = self.m5_thermal.lock();
+        st.active = false;
+        st.prev_temp_mc = None;
+        if st.max_mw != 0 && (st.budget_mw != st.max_mw || st.unpublished) {
+            self.publish_m5_power_budget(st.max_mw);
+            st.budget_mw = st.max_mw;
+            st.unpublished = false;
+        }
+        if st.fans_active && shim::fans_request(core::ptr::null_mut(), 0, 0) >= 0 {
+            st.fans_active = false;
+        }
+        drop(st);
+        let clpc = self.clpc_ctx.lock().clone();
+        if let Some(clpc) = clpc {
+            shim::clpc_set_power_mw(clpc.raw(), 0);
+        }
+    }
+
     fn run_m5_thermal_tick(&self) {
-        if !self.spec.is_m5_family() || !self.is_healthy() {
+        if !self.spec.is_m5_family() {
+            return;
+        }
+        if !self.is_healthy() {
+            self.m5_thermal_armed.store(false, Ordering::Release);
+            self.release_m5_thermal_outputs();
             return;
         }
         let pol = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
         let bundle = self.sksm_bundle_cpu.load(Ordering::Acquire) as usize as *mut u8;
         if pol.is_null() || bundle.is_null() {
+            self.m5_thermal_armed.store(false, Ordering::Release);
             return;
         }
         let now_ns = crate::fence::now_ns();
-        let last = self.m5_thermal_last_activity_ns.load(Ordering::Acquire);
+        if self.m5_thermal_active.swap(false, Ordering::AcqRel) {
+            self.m5_thermal_last_activity_ns
+                .store(now_ns, Ordering::Relaxed);
+        }
+        let last = self.m5_thermal_last_activity_ns.load(Ordering::Relaxed);
         let idle = last == 0 || now_ns.saturating_sub(last) >= M5_THERMAL_IDLE_NS;
         // SAFETY: `pol` is 0x4000 bytes (`0x88 + 4`) and coherent WB `bundle` is 0x34000 bytes
         // (`0x5380 + 0xad4 + 4 <= 0x34000`).
@@ -7639,23 +7711,28 @@ impl Firmware {
             let clamped = (mask & M5_LIMITER_EMERGENCY) != 0 && limit <= M5_LIMITER_FLOOR;
             (live_budget, power_mw, clamped)
         };
+        let target_mc = if idle {
+            None
+        } else {
+            shim::zone_passive(c"macsmc_soc_die")
+        };
         let clpc = self.clpc_ctx.lock().clone();
         let cap_mw = if let Some(ref clpc) = clpc {
             shim::clpc_set_power_mw(clpc.raw(), if idle { 0 } else { power_mw });
-            shim::clpc_power_cap(clpc.raw())
+            if target_mc.is_some() {
+                shim::clpc_power_cap(clpc.raw())
+            } else {
+                0
+            }
         } else {
             0
         };
-        let temp_mc = if idle { None } else { m5_hotspot_temp_mc() };
-        let fallback_max = if self.spec.max_power_budget != 0 {
-            self.spec.max_power_budget
-        } else {
-            0x0001_8244
-        };
+        let temp_mc = target_mc.and_then(|_| m5_hotspot_temp_mc());
         let mut st = self.m5_thermal.lock();
         let (pub_budget, fan_req) = st.step(
+            target_mc,
             live_budget,
-            fallback_max,
+            self.spec.max_power_budget,
             power_mw,
             clamped,
             cap_mw,
@@ -7672,14 +7749,34 @@ impl Firmware {
             } else {
                 0
             };
-            if shim::fans_request(core::ptr::null_mut(), permille, step) >= 0 {
+            let ret = shim::fans_request(core::ptr::null_mut(), permille, step);
+            if ret >= 0 {
                 st.fans_active = permille != 0;
+            } else if permille != 0 {
+                // Multi-fan requests can fail partway after taking earlier fans manual;
+                // immediately hand all fans back to SMC auto control.
+                let rb = shim::fans_request(core::ptr::null_mut(), 0, 0);
+                st.fans_active = rb < 0;
             }
         }
-        let rearm = !idle || st.fans_active || st.budget_mw != st.max_mw;
+        let rearm = !idle || st.fans_active || (st.max_mw != 0 && st.budget_mw != st.max_mw);
         drop(st);
-        if rearm && self.is_healthy() {
+        if !self.is_healthy() {
+            self.m5_thermal_armed.store(false, Ordering::Release);
+            self.release_m5_thermal_outputs();
+            return;
+        }
+        if rearm {
             shim::delayed_work_arm(self.m5_thermal_work(), M5_THERMAL_PERIOD_MS);
+        } else {
+            self.m5_thermal_armed.store(false, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if self.m5_thermal_active.load(Ordering::Acquire)
+                && self.is_healthy()
+                && !self.m5_thermal_armed.swap(true, Ordering::AcqRel)
+            {
+                shim::delayed_work_arm(self.m5_thermal_work(), M5_THERMAL_PERIOD_MS);
+            }
         }
     }
 
@@ -7688,22 +7785,9 @@ impl Firmware {
             return;
         }
         shim::delayed_work_cancel(self.m5_thermal_work());
-        let mut st = self.m5_thermal.lock();
-        st.active = false;
-        st.prev_temp_mc = None;
-        if st.max_mw != 0 && (st.budget_mw != st.max_mw || st.unpublished) {
-            self.publish_m5_power_budget(st.max_mw);
-            st.budget_mw = st.max_mw;
-            st.unpublished = false;
-        }
-        if st.fans_active && shim::fans_request(core::ptr::null_mut(), 0, 0) >= 0 {
-            st.fans_active = false;
-        }
-        drop(st);
-        let clpc = self.clpc_ctx.lock().clone();
-        if let Some(clpc) = clpc {
-            shim::clpc_set_power_mw(clpc.raw(), 0);
-        }
+        self.m5_thermal_active.store(false, Ordering::Release);
+        self.m5_thermal_armed.store(false, Ordering::Release);
+        self.release_m5_thermal_outputs();
     }
 
     /// Let the M5 cores power-gate again once nothing has run for `M5_GATING_IDLE_MS`: stock
@@ -8250,10 +8334,22 @@ impl Firmware {
                     core::hint::spin_loop();
                     continue;
                 }
-                let cached = *self.m5_history_geom.lock();
+                let cached = {
+                    let s0 = self.m5_hist_seq.load(Ordering::Acquire);
+                    if s0 != 0 && (s0 & 1) == 0 {
+                        let gen = self.m5_hist_gen.load(Ordering::Relaxed);
+                        let period = self.m5_hist_period.load(Ordering::Relaxed);
+                        let count = self.m5_hist_count.load(Ordering::Relaxed);
+                        core::sync::atomic::fence(Ordering::Acquire);
+                        let s1 = self.m5_hist_seq.load(Ordering::Relaxed);
+                        (s0 == s1 && gen == g0).then_some((period, count))
+                    } else {
+                        None
+                    }
+                };
                 let (period, count) = match cached {
-                    Some((seen, period, count)) if seen == g0 => (period, count),
-                    _ => {
+                    Some(geom) => geom,
+                    None => {
                         let w0 = u64::from(u32::from_le(core::ptr::read_volatile(
                             base.add(off_hist).cast::<u32>(),
                         )));
@@ -8276,7 +8372,26 @@ impl Firmware {
                         }
                         let period = w0 | (w1 << 32);
                         let count = w2 | (w3 << 32);
-                        *self.m5_history_geom.lock() = Some((g0, period, count));
+                        let seq = self.m5_hist_seq.load(Ordering::Relaxed);
+                        if (seq & 1) == 0
+                            && self
+                                .m5_hist_seq
+                                .compare_exchange(
+                                    seq,
+                                    seq.wrapping_add(1),
+                                    Ordering::Acquire,
+                                    Ordering::Relaxed,
+                                )
+                                .is_ok()
+                        {
+                            core::sync::atomic::fence(Ordering::Release);
+                            self.m5_hist_gen.store(g0, Ordering::Relaxed);
+                            self.m5_hist_period.store(period, Ordering::Relaxed);
+                            self.m5_hist_count.store(count, Ordering::Relaxed);
+                            let next = seq.wrapping_add(2);
+                            self.m5_hist_seq
+                                .store(if next == 0 { 2 } else { next }, Ordering::Release);
+                        }
                         (period, count)
                     }
                 };
@@ -12398,6 +12513,8 @@ impl Firmware {
         }
         if self.spec.is_classic() {
             self.floor_classic_power(err);
+        } else if self.spec.is_m5_family() {
+            shim::delayed_work_mod(self.m5_thermal_work(), 0);
         }
         self.fail_all_slots(err, true);
         if let Some(dev) = dev {
