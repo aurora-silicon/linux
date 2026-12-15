@@ -1712,7 +1712,88 @@ static void apple_sleep_test_t8103_ans_fabric(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fake_ans[0x38 / sizeof(u32)], 0x0000ffffU);
 }
 
+static int apple_sleep_test_smc_checked(void *data)
+{
+	unsigned int *calls = data;
+
+	(*calls)++;
+	return 0;
+}
+
+static void apple_sleep_test_t6031_ane(struct kunit *test)
+{
+	static const struct apple_sleep_smc_saved_ops smc = {
+		.check = apple_sleep_test_smc_checked,
+	};
+	struct apple_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	unsigned int flags, calls = 0;
+	void __iomem *sys;
+	bool owned;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->soc = &t6031_sleep_soc;
+	s->region = kunit_kzalloc(test, sizeof(*s->region), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->region);
+	s->region->base[T6031_PS0] = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->region->base[T6031_PS0]);
+	s->region->base[T6031_PS1] = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->region->base[T6031_PS1]);
+	sys = s->region->base[T6031_PS0] + 0x520;
+
+	for (i = 0; i < 256; i++) {
+		u32 v = 0x0f000300 | i;
+
+		KUNIT_EXPECT_EQ(test, t6031_ane_settled(v), !i || i == 0xff);
+		KUNIT_EXPECT_FALSE(test, t6031_ane_settled(v | PS_BUSY));
+		KUNIT_EXPECT_FALSE(test, t6031_ane_settled(v | PS_AUTO_ENABLE));
+		KUNIT_EXPECT_FALSE(test, t6031_ane_settled(v | PS_UNLATCH));
+		KUNIT_EXPECT_FALSE(test, t6031_ane_settled(v | PS_DEV_DISABLE));
+		KUNIT_EXPECT_FALSE(test, t6031_ane_settled(v | PS_RESET));
+	}
+
+	/* Refuse before starting the attempt, without writing the shared word. */
+	s->gp_pcie_undescribed = true;
+	writel(0x0f000b00, sys);
+	KUNIT_EXPECT_EQ(test, s->soc->ops->begin(s), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, s->region->attempt_active);
+	KUNIT_EXPECT_EQ(test, readl(sys), 0x0f000b00U);
+	/* The same offset in PS1 belongs to the display. */
+	writel(0x0f000b00, s->region->base[T6031_PS1] + 0x520);
+	writel(0x0f0003ff, sys);
+	KUNIT_EXPECT_EQ(test, t6031_ane_check(s, false), 0);
+
+	/* Exercise the registered callback with its other prerequisites met. */
+	KUNIT_ASSERT_NOT_NULL(test, s->soc->ops->final_check);
+	s->smc.held = true;
+	s->smc.saved_ops = &smc;
+	s->smc.data = &calls;
+	flags = lock_system_sleep();
+	owned = t6031.pcie_host_owned;
+	t6031.pcie_host_owned = true;
+
+	/* A good initial sample cannot authorize a later failed transition. */
+	writel(0x0f000b4f, sys);
+	KUNIT_EXPECT_EQ(test, s->soc->ops->final_check(s), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, calls, 0U);
+	KUNIT_EXPECT_EQ(test, readl(sys), 0x0f000b4fU);
+	writel(0x0f000300, sys);
+	KUNIT_EXPECT_EQ(test, s->soc->ops->final_check(s), 0);
+	KUNIT_EXPECT_EQ(test, calls, 1U);
+
+	s->untested = true;
+	s->dry_run = true;
+	writel(0x0f000b00, sys);
+	KUNIT_EXPECT_EQ(test, t6031_ane_check(s, false), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, s->soc->ops->final_check(s), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, calls, 1U);
+	KUNIT_EXPECT_EQ(test, readl(sys), 0x0f000b00U);
+	t6031.pcie_host_owned = owned;
+	unlock_system_sleep(flags);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
+	KUNIT_CASE(apple_sleep_test_t6031_ane),
 	KUNIT_CASE(apple_sleep_test_adt_ps),
 	KUNIT_CASE(apple_sleep_test_adt_profiles),
 	KUNIT_CASE(apple_sleep_test_ave_boot_cycle),
