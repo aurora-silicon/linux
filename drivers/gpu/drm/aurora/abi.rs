@@ -3,14 +3,16 @@
 //! Data-driven firmware ABI profiles, LayoutBand offset relocator, and
 //! compile-time-verified wire structures (zero proc-macro codegen).
 
-use crate::chip::ChipSpec;
+use crate::chip::{ChipSpec, ClassicHandoff};
 use crate::shim;
 use kernel::bindings;
+use kernel::prelude::*;
 use kernel::uapi;
 
 /* Verified InitData root version words */
 pub(crate) const ROOT_VER_CLASSIC_G16G_27_2: u64 = 0x0c8a_836f_0392_04b8;
 pub(crate) const ROOT_VER_CLASSIC_G15_27_2: u64 = 0x0c8a_836f_0394_04b8;
+pub(crate) const ROOT_VER_CLASSIC_G15C_27_2: u64 = 0x0c8a_836f_0496_04b8;
 pub(crate) const ROOT_VER_HAL200_26_6: u64 = 0x0c8a_a322_0396_04c0;
 pub(crate) const ROOT_VER_SKSM_26B123: u64 = 0x0c8b_6339_8398_04c0;
 pub(crate) const ROOT_VER_HAL300_27_0: u64 = 0x0c8e_0339_8728_04c0;
@@ -200,15 +202,50 @@ pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'s
     }
 }
 
+/// Returns whether a Classic boot-loader handoff matches the expected 27.2 (`26B123`) contract.
+pub(crate) const fn validate_classic_handoff(
+    expected: &ClassicHandoff,
+    version: u32,
+    compat: [u32; 3],
+    vas: [u64; 3],
+    flags: [u32; 3],
+) -> bool {
+    version == expected.version
+        && compat[0] == expected.compat[0]
+        && compat[1] == expected.compat[1]
+        && compat[2] == expected.compat[2]
+        && vas[0] == expected.seg_vas[0]
+        && vas[1] == expected.seg_vas[1]
+        && vas[2] == expected.seg_vas[2]
+        && flags[0] == expected.seg_flags[0]
+        && flags[1] == expected.seg_flags[1]
+        && flags[2] == expected.seg_flags[2]
+}
+
+/// Validates that the device tree's firmware compatibility and handoff layout match a supported
+/// ABI before powering domains or booting firmware, where the chip spec defines a handoff contract.
+pub(crate) fn validate_device_handoff(spec: &ChipSpec, dev: *mut bindings::device) -> Result {
+    let Some(expected) = spec.classic.and_then(|c| c.handoff.as_ref()) else {
+        return Ok(());
+    };
+    let mut version = [0u32; 1];
+    let mut compat = [0u32; 3];
+    let mut vas = [0u64; 3];
+    let mut flags = [0u32; 3];
+    if shim::of_read_u32_array_exact(dev, expected.property, &mut version) != 0
+        || shim::of_read_u32_array_exact(dev, c"apple,firmware-compat", &mut compat) != 0
+        || shim::of_read_u64_array_exact(dev, c"apple,firmware-segment-vas", &mut vas) != 0
+        || shim::of_read_u32_array_exact(dev, c"apple,firmware-segment-flags", &mut flags) != 0
+        || !validate_classic_handoff(expected, version[0], compat, vas, flags)
+    {
+        return Err(ENODEV);
+    }
+    Ok(())
+}
+
 pub(crate) const fn root_version_word(spec: &ChipSpec, prof: &AbiProfile) -> u64 {
     match spec.sched_tier {
-        uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_CLASSIC => {
-            if spec.is_classic_g16() {
-                ROOT_VER_CLASSIC_G16G_27_2
-            } else {
-                ROOT_VER_CLASSIC_G15_27_2
-            }
-        }
+        uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_CLASSIC => spec.classic_root_version(),
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 if spec.is_sksm_v26b123() => {
             ROOT_VER_SKSM_26B123
         }
