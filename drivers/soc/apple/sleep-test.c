@@ -582,6 +582,41 @@ static void apple_sleep_test_wdt_handoff(struct kunit *test)
 	apple_sleep_wdt_unregister(&st->dev2);
 }
 
+static void apple_sleep_test_t6030_spmi_parity(struct kunit *test)
+{
+	u32 regs[SPMI_NOTIFY_ACK / sizeof(u32) + 1] = {};
+	void __iomem *spmi = (void __iomem __force *)regs;
+	const u8 untouched[8] = { [0 ... 7] = 0xa5 };
+	const u8 op = T6030_SPMI_EXT_READL, sid = 0xb;
+	unsigned int len, i;
+	u8 bytes[8];
+	u32 reply;
+	int ret;
+
+	/* The RAM-backed reply register repeats the header as each data word. */
+	writel(T6030_SPMI_DONE, spmi + SPMI_NOTIFY_ACK);
+	for (len = 1; len <= sizeof(bytes); len++) {
+		/* A short read needs only the requested frames to pass parity. */
+		reply = GENMASK(15 + len, 16) | (sid << 8) | op | (len - 1);
+		writel(reply, spmi + SPMI_REPLY);
+		memcpy(bytes, untouched, sizeof(bytes));
+		ret = t6030_spmi_xfer(spmi, sid, 0, op, T6030_RTC_COUNTER, NULL, bytes, len);
+		KUNIT_EXPECT_EQ_MSG(test, ret, 0, "len=%u", len);
+		for (i = 0; i < len; i++)
+			KUNIT_EXPECT_EQ(test, bytes[i], (u8)(reply >> (8 * (i % 4))));
+
+		/* Even a bad frame in the second word must leave the first untouched. */
+		for (i = 0; i < len; i++) {
+			writel(reply & ~BIT(16 + i), spmi + SPMI_REPLY);
+			memcpy(bytes, untouched, sizeof(bytes));
+			ret = t6030_spmi_xfer(spmi, sid, 0, op, T6030_RTC_COUNTER,
+					      NULL, bytes, len);
+			KUNIT_EXPECT_EQ_MSG(test, ret, -EIO, "len=%u frame=%u", len, i);
+			KUNIT_EXPECT_MEMEQ(test, bytes, untouched, sizeof(bytes));
+		}
+	}
+}
+
 static bool apple_sleep_test_spmi_wake_armed(struct device *dev, unsigned int hwirq)
 {
 	const unsigned long *armed = dev_get_drvdata(dev);
@@ -1916,6 +1951,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_books),
 	KUNIT_CASE(apple_sleep_test_wake_names),
 	KUNIT_CASE(apple_sleep_test_wdt_handoff),
+	KUNIT_CASE(apple_sleep_test_t6030_spmi_parity),
 	KUNIT_CASE(apple_sleep_test_t6050_spmi_ack),
 	KUNIT_CASE(apple_sleep_test_apcie_slots),
 	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),
