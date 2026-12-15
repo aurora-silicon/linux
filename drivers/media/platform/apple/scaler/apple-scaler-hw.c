@@ -85,6 +85,16 @@ static const struct asc_format asc_formats[] = {
 		.fourcc = V4L2_PIX_FMT_APPLE_L8V0, .layout = 0xc, .code = 0x78,
 		.sampling = 0x46, .swizzle = ASC_SWIZZLE_CBCR, .planes = 2,
 		.bpp = { 1, 2 }, .hsub = 2, .vsub = 2, .yuv = true, .lossless = true,
+	}, {
+		/* Apple Interchange 8-bit 4:2:0 (RDMA input only, MSR23). */
+		.fourcc = V4L2_PIX_FMT_APPLE_AX12, .layout = 0xc, .code = 0x78,
+		.planes = 2, .bpp = { 1, 2 }, .hsub = 2, .vsub = 2,
+		.yuv = true, .msr23_only = true, .interchange = true,
+	}, {
+		/* Apple Interchange 10-bit 4:2:0 dense (RDMA input only, MSR23). */
+		.fourcc = V4L2_PIX_FMT_APPLE_AX03, .layout = 0xc, .code = 0x7c,
+		.planes = 2, .bpp = { 2, 4 }, .hsub = 2, .vsub = 2,
+		.yuv = true, .wide = true, .msr23_only = true, .interchange = true,
 	},
 };
 
@@ -104,6 +114,32 @@ void asc_lossless_geom(u32 width, u32 height, struct asc_lossless_geom *g)
 	g->bytes = g->c_meta + grid * grid * 8;
 }
 EXPORT_SYMBOL_IF_KUNIT(asc_lossless_geom);
+
+void asc_interchange_geom(u32 width, u32 height, bool tenbit,
+			  struct asc_interchange_geom *g)
+{
+	u32 y_tx = DIV_ROUND_UP(width, 32);
+	u32 y_ty = DIV_ROUND_UP(height, 32);
+	u32 c_tx = DIV_ROUND_UP(DIV_ROUND_UP(width, 2), 16);
+	u32 c_ty = DIV_ROUND_UP(DIV_ROUND_UP(height, 2), 16);
+	u32 y_tb = tenbit ? 1280 : 1024;
+	u32 c_tb = tenbit ? 640 : 512;
+	u32 y_data, y_meta_sz, c_data, c_meta_sz;
+
+	if (!g)
+		return;
+	g->y_pitch = y_tx * y_tb;
+	y_data = ALIGN(y_tx * y_ty * y_tb, 128);
+	y_meta_sz = ALIGN(roundup_pow_of_two(y_tx) * roundup_pow_of_two(y_ty) * 32, 128);
+	g->y_meta = y_data;
+	g->c = g->y_meta + y_meta_sz;
+	g->c_pitch = c_tx * c_tb;
+	c_data = ALIGN(c_tx * c_ty * c_tb, 128);
+	c_meta_sz = ALIGN(roundup_pow_of_two(c_tx) * roundup_pow_of_two(c_ty) * 8, 128);
+	g->c_meta = g->c + c_data;
+	g->bytes = g->c_meta + c_meta_sz;
+}
+EXPORT_SYMBOL_IF_KUNIT(asc_interchange_geom);
 
 const struct asc_format *asc_format_by_index(unsigned int index)
 {
