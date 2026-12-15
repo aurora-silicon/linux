@@ -78,7 +78,9 @@ struct apple_isp {
 	bool ipc_failed;
 	const struct hardware *hw;
 	struct { bool started; } fw;
+	bool face_detection;
 	void *dev, *wq, *cmd_virt, *dcp;
+	bool capture_indicator_asserted;
 	u64 cmd_iova;
 	unsigned int current_ch;
 };
@@ -159,6 +161,16 @@ static int isp_cmd_ch_stop(struct apple_isp *isp, int ch)
 	return stop_error;
 }
 
+static int isp_cmd_ch_face_detection_stop(struct apple_isp *isp, int ch)
+{
+	return 0;
+}
+
+static int isp_cmd_ch_face_detection_disable(struct apple_isp *isp, int ch)
+{
+	return 0;
+}
+
 static int isp_cmd_ch_buffer_return(struct apple_isp *isp, int ch)
 {
 	returns++;
@@ -176,7 +188,7 @@ static bool apple_isp_camera_indicator(const struct apple_isp *isp)
 	return isp->dcp;
 }
 
-static int apple_isp_dcp_indicator_set(void *dcp, bool on)
+static int apple_isp_privacy_set(struct apple_isp *isp, bool on)
 {
 	return 0;
 }

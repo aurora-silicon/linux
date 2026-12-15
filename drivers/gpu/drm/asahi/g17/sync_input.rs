@@ -4,6 +4,7 @@
 //! because polling a container's status can signal it and run callbacks.
 
 use core::mem::MaybeUninit;
+use super::queue::budget::Budget;
 use kernel::{bindings, dma_fence::{Fence, RawDmaFence}, prelude::*};
 
 #[repr(C)]
@@ -25,6 +26,16 @@ unsafe extern "C" {
 pub(crate) fn fence_status(fence: &Fence) -> i32 {
     // SAFETY: The owned fence keeps the raw DMA fence alive for this read.
     unsafe { asahi_g17_fence_status(fence.raw()) }
+}
+
+/// Lock-free status read for a raw `dma_fence` pointer owned by a live [`Leaf`].
+///
+/// # Safety
+///
+/// `fence` must be non-null and remain owned/alive for the duration of this call.
+pub(crate) unsafe fn fence_status_raw(fence: *mut bindings::dma_fence) -> i32 {
+    // SAFETY: Per caller contract, `fence` is a live owned `dma_fence`.
+    unsafe { asahi_g17_fence_status(fence) }
 }
 
 impl super::dependency::FenceOrder for Fence {
@@ -157,6 +168,77 @@ pub(crate) fn collect_coalesced(input: &Fence) -> Option<Leaves> {
     collect_with(input, asahi_g17_collect_fences_coalesced)
 }
 
+/// One input fence of a submission that had not signalled without error (`<= 0`) at submit entry,
+/// paired with its pre-collected leaves ([`collect_coalesced`]).
+pub(crate) struct CollectedInput {
+    pub(crate) head: Fence,
+    pub(crate) leaves: Option<Leaves>,
+}
+
+/// Pre-unwrapped input fences of one `ASAHI_SUBMIT` ioctl.
+///
+/// Unwrapping container fences (`dma_fence_chain`, `dma_fence_array`, `sync_scope`) once per
+/// ioctl avoids re-walking the container tree on every command of a multi-command submission
+/// (when building [`Inputs`], resolving per-command firmware sources, or building partial-coverage
+/// [`CommandInputs`]).
+///
+/// Inputs already signalled without error (`status > 0`) at collection time are omitted:
+/// `DMA_FENCE_FLAG_SIGNALED_BIT` is monotonic, so they never order work or carry an error.
+/// Callers still read live status on each retained `head` and `leaf` so transitions to signalled
+/// or failed mid-ioctl are observed immediately.
+pub(crate) struct CollectedInputs {
+    raw_count: usize,
+    items: KVVec<CollectedInput>,
+}
+
+impl CollectedInputs {
+    /// Collects and unwraps all not-yet-cleanly-signalled input fences of one submission.
+    pub(crate) fn collect(inputs: &[crate::file::SyncItem]) -> Result<Self> {
+        Self::from_fences(inputs.len(), inputs.iter().filter_map(|sync| sync.fence.as_ref()))
+    }
+
+    /// Collects and unwraps an iterator of input fences, recording `raw_count` for tracing.
+    pub(crate) fn from_fences<'a>(
+        raw_count: usize,
+        fences: impl IntoIterator<Item = &'a Fence>,
+    ) -> Result<Self> {
+        let mut items = KVVec::new();
+        for fence in fences {
+            // An input that already signalled without error orders nothing and has no status left
+            // to consume. Keeping it would send a render through the scheduler thread instead of
+            // inline publication: most compositor and client renders carry such buffer fences.
+            if super::job::fence_status(fence) > 0 {
+                continue;
+            }
+            let leaves = collect_coalesced(fence);
+            items.push(
+                CollectedInput {
+                    head: fence.clone(),
+                    leaves,
+                },
+                GFP_KERNEL_ACCOUNT,
+            )?;
+        }
+        Ok(Self { raw_count, items })
+    }
+
+    pub(crate) fn raw_count(&self) -> usize {
+        self.raw_count
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub(crate) fn iter(&self) -> core::slice::Iter<'_, CollectedInput> {
+        self.items.iter()
+    }
+}
+
 /// A submission's input fences that had not signalled without error when it was accepted, as base
 /// fences, each kept once ([`dedup`]). Every
 /// command of the submission waits on all of them and consumes their status, so the commands
@@ -167,36 +249,52 @@ pub(crate) struct Inputs {
     /// One fence for all of them, past [`super::job::MERGED_DEPENDENCIES`]: what each command's
     /// scheduler job waits on instead of every input.
     merged: Option<Fence>,
+    /// One unit of the queue's budget per fence the list holds, given back when the list goes.
+    _charge: Option<super::queue::budget::Charge>,
 }
 
 impl Inputs {
-    /// `None` when there is nothing to wait for. Userspace sets the count, so the list is charged
-    /// to the caller and needs no contiguous pages.
-    pub(crate) fn new<'a>(inputs: impl IntoIterator<Item = &'a Fence>)
-        -> Result<Option<kernel::sync::Arc<Self>>>
-    {
+    /// Builds [`Inputs`] from pre-unwrapped [`CollectedInputs`] without re-walking container trees.
+    pub(crate) fn from_collected(
+        collected: &CollectedInputs,
+        budget: Option<&kernel::sync::Arc<Budget>>,
+    ) -> Result<Option<kernel::sync::Arc<Self>>> {
+        Self::from_collected_filtered(collected, |_| true, budget)
+    }
+
+    /// Builds [`Inputs`] from the subset of pre-unwrapped [`CollectedInputs`] selected by `keep`.
+    pub(crate) fn from_collected_filtered(
+        collected: &CollectedInputs,
+        mut keep: impl FnMut(&Fence) -> bool,
+        budget: Option<&kernel::sync::Arc<Budget>>,
+    ) -> Result<Option<kernel::sync::Arc<Self>>> {
         let mut fences = KVVec::new();
-        for fence in inputs {
-            // An input that already signalled without error orders nothing and has no status left
-            // to consume. Keeping it would send a render through the scheduler thread instead of
-            // inline publication: most compositor and client renders carry such buffer fences.
-            if super::job::fence_status(fence) > 0 {
+        for item in collected.iter() {
+            if !keep(&item.head) {
                 continue;
             }
             // Keep a container's base fences (a timeline point's, an array's), so inputs that
-            // share them hold each once. Where collection fails the input itself is kept.
-            match collect_coalesced(fence) {
+            // share them hold each once. Inspect base leaves directly rather than polling a
+            // container head (a `dma_fence_array` without enabled signaling can signal cleanly on
+            // poll without copying a child's error). Where collection failed the input itself is
+            // kept unless it has since signalled cleanly.
+            match &item.leaves {
                 Some(leaves) => {
                     for leaf in leaves.iter() {
-                        // SAFETY: The leaf holds a reference while `leaves` lives, so the fence is
-                        // valid; the new `Fence` takes a reference of its own.
-                        fences.push(unsafe {
-                            bindings::dma_fence_get(leaf.fence);
-                            Fence::from_raw(leaf.fence)
-                        }, GFP_KERNEL_ACCOUNT)?;
+                        // Drop leaves that signalled cleanly since `CollectedInputs::collect()`.
+                        // SAFETY: `leaf` owns a live `dma_fence` reference inside `collected`.
+                        if leaf.status >= 0 && unsafe { fence_status_raw(leaf.fence) } > 0 {
+                            continue;
+                        }
+                        fences.push(leaf.clone_fence(), GFP_KERNEL_ACCOUNT)?;
                     }
                 }
-                None => fences.push(fence.clone(), GFP_KERNEL_ACCOUNT)?,
+                None => {
+                    if super::job::fence_status(&item.head) > 0 {
+                        continue;
+                    }
+                    fences.push(item.head.clone(), GFP_KERNEL_ACCOUNT)?;
+                }
             }
         }
         dedup(&mut fences);
@@ -208,7 +306,20 @@ impl Inputs {
         } else {
             None
         };
-        Ok(Some(kernel::sync::Arc::new(Self { fences, merged }, GFP_KERNEL_ACCOUNT)?))
+        let _charge =
+            budget.map(|budget| budget.charge(fences.len() + usize::from(merged.is_some())));
+        Ok(Some(kernel::sync::Arc::new(Self { fences, merged, _charge }, GFP_KERNEL_ACCOUNT)?))
+    }
+
+    /// `None` when there is nothing to wait for. Userspace sets the count, so the list is charged
+    /// to the caller and needs no contiguous pages.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn new<'a>(
+        inputs: impl IntoIterator<Item = &'a Fence>,
+        budget: Option<&kernel::sync::Arc<Budget>>,
+    ) -> Result<Option<kernel::sync::Arc<Self>>> {
+        let collected = CollectedInputs::from_fences(0, inputs)?;
+        Self::from_collected(&collected, budget)
     }
 
     #[cfg(CONFIG_KUNIT = "y")]
@@ -260,10 +371,12 @@ fn dedup(fences: &mut KVVec<Fence>) {
 /// userspace passed them): the list the commands share, or, when its compute sources take some
 /// of them over in firmware (`covered`), a list of its own with the rest. `None`: nothing to wait
 /// for. When the command has no firmware sources, borrow the shared list without scanning.
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn command_inputs<'a>(
     shared: Option<&kernel::sync::Arc<Inputs>>,
     inputs: impl Iterator<Item = &'a Fence> + Clone,
     covered: Option<impl Fn(&Fence) -> bool>,
+    budget: Option<&kernel::sync::Arc<Budget>>,
 ) -> Result<Option<CommandInputs>> {
     let Some(shared) = shared else {
         return Ok(None);
@@ -275,7 +388,31 @@ pub(crate) fn command_inputs<'a>(
         return Ok(Some(shared.for_command()?));
     }
     // Rare: the sources take over some inputs. Wait on the others only, in a list of its own.
-    Inputs::new(inputs.filter(|fence| !covered(fence)))?.map(|own| own.for_command()).transpose()
+    Inputs::new(inputs.filter(|fence| !covered(fence)), budget)?
+        .map(|own| own.for_command())
+        .transpose()
+}
+
+/// [`command_inputs`] operating on pre-unwrapped [`CollectedInputs`] so partially covered
+/// commands build their own input list without re-walking container fences.
+pub(crate) fn command_inputs_collected(
+    shared: Option<&kernel::sync::Arc<Inputs>>,
+    collected: &CollectedInputs,
+    covered: Option<impl Fn(&Fence) -> bool>,
+    budget: Option<&kernel::sync::Arc<Budget>>,
+) -> Result<Option<CommandInputs>> {
+    let Some(shared) = shared else {
+        return Ok(None);
+    };
+    let Some(covered) = covered else {
+        return shared.for_command().map(Some);
+    };
+    if !collected.iter().any(|item| covered(&item.head)) {
+        return Ok(Some(shared.for_command()?));
+    }
+    Inputs::from_collected_filtered(collected, |fence| !covered(fence), budget)?
+        .map(|own| own.for_command())
+        .transpose()
 }
 
 /// One command's share of its submission's [`Inputs`].
@@ -702,10 +839,14 @@ pub(crate) const fn consumer_prefix_allows_sources(
 
 /// Whether any input of a command is still unsignalled: only then is a refusal to convert its
 /// inputs worth counting.
-pub(super) fn has_pending_input(inputs: &[crate::file::SyncItem]) -> bool {
-    inputs
-        .iter()
-        .any(|input| input.fence.as_ref().is_some_and(|fence| fence_status(fence) == 0))
+pub(super) fn has_pending_input(inputs: &CollectedInputs) -> bool {
+    inputs.iter().any(|item| match &item.leaves {
+        Some(leaves) => leaves.iter().any(|leaf| {
+            // SAFETY: `leaf` owns a live `dma_fence` reference inside `inputs`.
+            leaf.status == 0 && unsafe { fence_status_raw(leaf.fence) } == 0
+        }),
+        None => fence_status(&item.head) == 0,
+    })
 }
 
 /// A revalidated compute completion dependency for a direct work descriptor.
@@ -910,7 +1051,7 @@ mod inputs_tests {
     fn commands_of_one_submission_share_its_inputs() {
         let contexts = contexts();
         let fences = unsignalled(&contexts, 64);
-        let inputs = Inputs::new(fences.iter()).unwrap().unwrap();
+        let inputs = Inputs::new(fences.iter(), None).unwrap().unwrap();
         let first = inputs.for_command().unwrap();
         let second = inputs.for_command().unwrap();
         // Every command still checks every input before publication.
@@ -922,10 +1063,27 @@ mod inputs_tests {
     }
 
     #[test]
+    fn a_submissions_inputs_are_charged_once_until_its_last_command_goes() {
+        let contexts = contexts();
+        let fences = unsignalled(&contexts, 64);
+        let budget = crate::g17::queue::budget::Budget::new().unwrap();
+        let inputs = Inputs::new(fences.iter(), Some(&budget)).unwrap().unwrap();
+        // 64 fences and the merged one, however many commands share them.
+        assert_eq!(budget.used(), 65);
+        let first = inputs.for_command().unwrap();
+        let second = inputs.for_command().unwrap();
+        assert_eq!(budget.used(), 65);
+        drop((inputs, first));
+        assert_eq!(budget.used(), 65);
+        drop(second);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
     fn a_few_inputs_stay_separate_dependencies() {
         let contexts = contexts();
         let fences = unsignalled(&contexts, MERGED_DEPENDENCIES);
-        let inputs = Inputs::new(fences.iter()).unwrap().unwrap();
+        let inputs = Inputs::new(fences.iter(), None).unwrap().unwrap();
         let command = inputs.for_command().unwrap();
         assert_eq!(command.dependencies().len(), MERGED_DEPENDENCIES);
         for (dependency, fence) in command.dependencies().iter().zip(fences.iter()) {
@@ -937,7 +1095,7 @@ mod inputs_tests {
     fn a_repeated_input_is_kept_once() {
         let contexts = contexts();
         let fence = Fence::from_fence(&independent(&contexts).unwrap());
-        let inputs = Inputs::new(core::iter::repeat(&fence).take(100)).unwrap().unwrap();
+        let inputs = Inputs::new(core::iter::repeat(&fence).take(100), None).unwrap().unwrap();
         assert_eq!(inputs.fences().len(), 1);
         assert_eq!(inputs.fences()[0].raw(), fence.raw());
     }
@@ -948,7 +1106,7 @@ mod inputs_tests {
         let earlier = Fence::from_fence(&contexts.new_fence(0, CompletionFence).unwrap());
         let later = Fence::from_fence(&contexts.new_fence(0, CompletionFence).unwrap());
         let other = Fence::from_fence(&independent(&contexts).unwrap());
-        let inputs = Inputs::new([&later, &other, &earlier]).unwrap().unwrap();
+        let inputs = Inputs::new([&later, &other, &earlier], None).unwrap().unwrap();
         assert_eq!(inputs.fences().len(), 2);
         assert!(inputs.fences().iter().any(|fence| fence.raw() == later.raw()));
         assert!(inputs.fences().iter().any(|fence| fence.raw() == other.raw()));
@@ -959,7 +1117,7 @@ mod inputs_tests {
         let contexts = contexts();
         let fences = unsignalled(&contexts, 2);
         let array = merge(&fences).unwrap();
-        let inputs = Inputs::new([&array, &fences[0], &fences[1]]).unwrap().unwrap();
+        let inputs = Inputs::new([&array, &fences[0], &fences[1]], None).unwrap().unwrap();
         assert_eq!(inputs.fences().len(), 2);
         for fence in fences.iter() {
             assert!(inputs.fences().iter().any(|kept| kept.raw() == fence.raw()));
@@ -975,15 +1133,15 @@ mod inputs_tests {
         heads.push(container.clone(), GFP_KERNEL).unwrap();
         let sources = Sources::new(heads, KVec::new(), KVec::new(), KVec::new(), Chain { links: KVec::new(), timestamp_waits: KVec::new(), submissions: KVec::new() }).unwrap();
         // The submission keeps the container's base fences, which the sources do not list.
-        let inputs = Inputs::new(core::iter::once(&container)).unwrap().unwrap();
+        let inputs = Inputs::new(core::iter::once(&container), None).unwrap().unwrap();
         assert!(inputs.fences().iter().all(|fence| !sources.contains_input(fence)));
         // Coverage is decided on the inputs as passed, so the command still waits on none.
         let covered = |fence: &Fence| sources.contains_input(fence);
-        assert!(command_inputs(Some(&inputs), core::iter::once(&container), Some(covered)).unwrap().is_none());
+        assert!(command_inputs(Some(&inputs), core::iter::once(&container), Some(covered), None).unwrap().is_none());
         // With an input the sources leave, the command waits on that one only, in its own list.
         let other = Fence::from_fence(&independent(&contexts).unwrap());
-        let both = Inputs::new([&container, &other]).unwrap().unwrap();
-        let own = command_inputs(Some(&both), [&container, &other].into_iter(), Some(covered))
+        let both = Inputs::new([&container, &other], None).unwrap().unwrap();
+        let own = command_inputs(Some(&both), [&container, &other].into_iter(), Some(covered), None)
             .unwrap()
             .unwrap();
         assert!(!own.shares_with(&both.for_command().unwrap()));
@@ -1000,7 +1158,7 @@ mod inputs_tests {
         failed.set_error(EIO);
         failed.signal();
         let failed = Fence::from_fence(&failed);
-        let inputs = Inputs::new([&later, &failed]).unwrap().unwrap();
+        let inputs = Inputs::new([&later, &failed], None).unwrap().unwrap();
         assert_eq!(inputs.fences().len(), 2);
     }
 
@@ -1010,14 +1168,79 @@ mod inputs_tests {
         let done = independent(&contexts).unwrap();
         done.signal();
         let done = Fence::from_fence(&done);
-        assert!(Inputs::new(core::iter::once(&done)).unwrap().is_none());
+        assert!(Inputs::new(core::iter::once(&done), None).unwrap().is_none());
         let failed = independent(&contexts).unwrap();
         failed.set_error(EIO);
         failed.signal();
         let failed = Fence::from_fence(&failed);
         // A failed input keeps its status for the command to consume.
-        let inputs = Inputs::new([&done, &failed]).unwrap().unwrap();
+        let inputs = Inputs::new([&done, &failed], None).unwrap().unwrap();
         assert_eq!(inputs.fences().len(), 1);
         assert_eq!(inputs.fences()[0].raw(), failed.raw());
+    }
+
+    #[test]
+    fn collected_inputs_reuses_unwrapped_leaves_and_observes_mid_submit_transitions() {
+        let contexts = contexts();
+        let done = independent(&contexts).unwrap();
+        done.signal();
+        let done = Fence::from_fence(&done);
+
+        let a_uf = independent(&contexts).unwrap();
+        let b_uf = independent(&contexts).unwrap();
+        let c_uf = independent(&contexts).unwrap();
+        let a = Fence::from_fence(&a_uf);
+        let b = Fence::from_fence(&b_uf);
+        let c = Fence::from_fence(&c_uf);
+        let container_ab = merge(&[a.clone(), b.clone()]).unwrap();
+
+        // Collect once for a multi-command submit: already-signalled `done` is omitted, while
+        // `container_ab` and `c` are unwrapped once.
+        let collected = CollectedInputs::from_fences(3, [&done, &container_ab, &c]).unwrap();
+        assert_eq!(collected.raw_count(), 3);
+        assert_eq!(collected.len(), 2);
+        assert!(has_pending_input(&collected));
+
+        let shared = Inputs::from_collected(&collected, None).unwrap().unwrap();
+        assert_eq!(shared.fences().len(), 3);
+
+        // Command 1 has no firmware sources -> shares `shared` directly.
+        let cmd1 = command_inputs_collected(
+            Some(&shared),
+            &collected,
+            None::<fn(&Fence) -> bool>,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cmd1.shares_with(&shared.for_command().unwrap()));
+
+        // Command 2 converts `container_ab` only -> waits on `c` only, without re-unwrapping.
+        let mut heads = KVec::new();
+        heads.push(container_ab.clone(), GFP_KERNEL).unwrap();
+        let sources = Sources::new(heads, KVec::new(), KVec::new(), KVec::new(), Chain::new()).unwrap();
+        let covered = |fence: &Fence| sources.contains_input(fence);
+        let cmd2 = command_inputs_collected(Some(&shared), &collected, Some(covered), None)
+            .unwrap()
+            .unwrap();
+        assert!(!cmd2.shares_with(&cmd1));
+        assert_eq!(cmd2.fences().len(), 1);
+        assert_eq!(cmd2.fences()[0].raw(), c.raw());
+
+        // Mid-submit transition: `c` signals cleanly before Command 3.
+        c_uf.signal();
+        let cmd3 = command_inputs_collected(Some(&shared), &collected, Some(covered), None).unwrap();
+        assert!(cmd3.is_none());
+
+        // Mid-submit failure: `b` fails with EIO, `a` signals cleanly. An uncovered command built
+        // from the same `CollectedInputs` drops clean `a` and retains failed `b`.
+        a_uf.signal();
+        b_uf.set_error(EIO);
+        b_uf.signal();
+        let after = Inputs::from_collected(&collected, None).unwrap().unwrap();
+        assert_eq!(after.fences().len(), 1);
+        assert_eq!(after.fences()[0].raw(), b.raw());
+        assert_eq!(fence_status(&after.fences()[0]), EIO.to_errno());
+        assert!(!has_pending_input(&collected));
     }
 }

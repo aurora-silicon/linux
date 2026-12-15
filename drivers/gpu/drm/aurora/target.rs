@@ -74,20 +74,22 @@ const G17P_RECORD_MAX: u64 = 0x80_0000;
 const G17P_TPC_MAX: u64 = 0x200_0000;
 
 #[inline]
-fn sat_add(a: u64, b: u64) -> u64 {
+const fn sat_add(a: u64, b: u64) -> u64 {
     a.saturating_add(b)
 }
 
 #[inline]
-fn sat_mul(a: u64, b: u64) -> u64 {
+const fn sat_mul(a: u64, b: u64) -> u64 {
     a.saturating_mul(b)
 }
 
 /// `v` rounded up to the power of two `align`, `u64::MAX` when that overflows.
 #[inline]
-pub(crate) fn align_up(v: u64, align: u64) -> u64 {
-    v.checked_add(align - 1)
-        .map_or(u64::MAX, |x| x & !(align - 1))
+pub(crate) const fn align_up(v: u64, align: u64) -> u64 {
+    match v.checked_add(align - 1) {
+        Some(x) => x & !(align - 1),
+        None => u64::MAX,
+    }
 }
 
 /// What one render's target needs. Arithmetic saturates at `u64::MAX`, which no object holds,
@@ -112,7 +114,18 @@ pub(crate) struct SksmTargetLayout {
 impl SksmTargetLayout {
     /// The layout of `pkt`'s target on a GPU with `clusters` clusters. The tile is 32x32 pixels;
     /// a utile is 16 or 32 pixels on a side, as the encoder programs it.
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new(pkt: &uapi::drm_aurora_pkt_render, clusters: u32) -> Self {
+        Self::new_for(pkt, clusters, true)
+    }
+
+    /// Like `new`, ignoring `DRM_AURORA_RENDER_FEW_PRIMITIVES` when `allow_few_primitives` is
+    /// false (T6040 `V25G83`).
+    pub(crate) fn new_for(
+        pkt: &uapi::drm_aurora_pkt_render,
+        clusters: u32,
+        allow_few_primitives: bool,
+    ) -> Self {
         let w = u64::from(pkt.width_px.max(1));
         let h = u64::from(pkt.height_px.max(1));
         let uw: u64 = if pkt.utile_width_px == 16 { 16 } else { 32 };
@@ -130,9 +143,8 @@ impl SksmTargetLayout {
         let layer_off = align_up(tilemap, 0x1000);
         let heap_off = sat_add(layer_off, if layers > 1 { 0x100 } else { 0 });
         let record = sat_add(heap_off, 0x200);
-        let few = (pkt.render_flags
-            & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES)
-            != 0;
+        let few_flag = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES;
+        let few = allow_few_primitives && pkt.render_flags & few_flag != 0;
         let groups = if few { 1 } else { clusters };
         Self {
             tilemap,
@@ -150,20 +162,33 @@ impl SksmTargetLayout {
         align_up(self.record, PAGE_SIZE as u64)
     }
 
-    /// Bytes of a record that a render clears before it is used.
+    /// Clear only this render's record, even if a larger stride was retained.
     #[inline]
-    pub(crate) fn record_span(&self) -> u64 {
-        align_up(self.record, 64)
+    pub(crate) fn clear_range(
+        &self,
+        is_m5: bool,
+        slot: usize,
+        stride: usize,
+        bytes: usize,
+    ) -> Option<core::ops::Range<usize>> {
+        let span = if is_m5 {
+            self.record_stride()
+        } else {
+            align_up(self.record, 64)
+        };
+        let start = slot.checked_mul(stride)?;
+        let end = start.checked_add(span as usize)?;
+        (span <= stride as u64 && end <= bytes).then_some(start..end)
     }
 }
 
-/// How a TPC object is laid out: the TPC and, on M5, the tiler's slices after it, placed by the
+/// A TPC object holds the TPC and, on M5 and T6040, the tiler's slices after it, placed by the
 /// capacity of the TPC and of each segment's tile map.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TpcGeometry {
     /// TPC bytes the object holds.
     pub(crate) tpc: u64,
-    /// M5: tile-map bytes each of the `M5_SEGMENTS` segments holds; zero on G17P.
+    /// Tile-map bytes per GTP segment on M5 and T6040, zero on G17P.
     pub(crate) segment: u64,
 }
 
@@ -177,7 +202,7 @@ impl TpcGeometry {
     }
 
     /// Bytes of a TPC object of this geometry, page aligned.
-    pub(crate) fn bytes(&self, is_m5: bool) -> u64 {
+    pub(crate) const fn bytes(&self, is_m5: bool) -> u64 {
         if !is_m5 {
             return align_up(self.tpc, PAGE_SIZE as u64);
         }
@@ -333,21 +358,27 @@ pub(crate) struct Growth {
 
 impl Growth {
     /// Bytes of the objects this growth allocates.
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn bytes(&self, is_m5: bool) -> u64 {
+        self.bytes_with(is_m5, is_m5)
+    }
+
+    pub(crate) fn bytes_with(&self, is_m5: bool, has_gtp: bool) -> u64 {
         let rec = self
             .stride
             .map_or(0, |s| sat_mul(s, sksm_render_slots(is_m5) as u64));
-        sat_add(rec, self.geometry.map_or(0, |g| g.bytes(is_m5)))
+        sat_add(rec, self.geometry.map_or(0, |g| g.bytes(has_gtp)))
     }
 }
 
 /// The objects `layout` needs beyond a graph's default objects, each as small as holds it.
-pub(crate) fn growth_from_default(layout: &SksmTargetLayout, is_m5: bool) -> Growth {
+pub(crate) fn growth_from_default_with(layout: &SksmTargetLayout, has_gtp: bool) -> Growth {
+    let default = TpcGeometry::default_for(has_gtp);
     Growth {
         stride: (layout.record > DEFAULT_RECORD_STRIDE).then_some(layout.record_stride()),
-        geometry: (!TpcGeometry::default_for(is_m5).holds(layout, is_m5)).then_some(TpcGeometry {
+        geometry: (!default.holds(layout, has_gtp)).then_some(TpcGeometry {
             tpc: align_up(layout.tpc, PAGE_SIZE as u64),
-            segment: if is_m5 { layout.segment } else { 0 },
+            segment: if has_gtp { layout.segment } else { 0 },
         }),
     }
 }
@@ -356,6 +387,7 @@ pub(crate) fn growth_from_default(layout: &SksmTargetLayout, is_m5: bool) -> Gro
 /// Each object grows on its own, to hold both what it held and what `layout` needs. `E2BIG` when
 /// no objects can ever hold `layout`: on G17P above stock's limits, on both when the objects it
 /// needs beyond the defaults are larger than the arena (`arena_bytes`).
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn plan_growth(
     stride: u64,
     geometry: &TpcGeometry,
@@ -363,18 +395,28 @@ pub(crate) fn plan_growth(
     is_m5: bool,
     arena_bytes: u64,
 ) -> Result<Growth> {
+    plan_growth_with(stride, geometry, layout, is_m5, is_m5, arena_bytes)
+}
+
+pub(crate) fn plan_growth_with(
+    stride: u64,
+    geometry: &TpcGeometry,
+    layout: &SksmTargetLayout,
+    is_m5: bool,
+    has_gtp: bool,
+    arena_bytes: u64,
+) -> Result<Growth> {
     if !is_m5 && (layout.record_stride() > G17P_RECORD_MAX || layout.tpc > G17P_TPC_MAX) {
         return Err(E2BIG);
     }
-    let alone = growth_from_default(layout, is_m5);
-    if alone.bytes(is_m5) > arena_bytes {
+    if growth_from_default_with(layout, has_gtp).bytes_with(is_m5, has_gtp) > arena_bytes {
         return Err(E2BIG);
     }
     Ok(Growth {
         stride: (layout.record > stride).then_some(layout.record_stride().max(stride)),
-        geometry: (!geometry.holds(layout, is_m5)).then_some(TpcGeometry {
+        geometry: (!geometry.holds(layout, has_gtp)).then_some(TpcGeometry {
             tpc: align_up(layout.tpc, PAGE_SIZE as u64).max(geometry.tpc),
-            segment: if is_m5 {
+            segment: if has_gtp {
                 layout.segment.max(geometry.segment)
             } else {
                 0
@@ -386,8 +428,12 @@ pub(crate) fn plan_growth(
 /// Whether a render whose target stamp is `target` has finished, given the stamp firmware last
 /// wrote (`current`): stamps are compared modulo 2^32, as `is_drained` does.
 #[inline]
-pub(crate) const fn stamp_passed(current: u32, target: u32) -> bool {
-    current.wrapping_sub(target) < 0x8000_0000
+pub(crate) fn stamp_passed(current: u32, target: u32, is_m5: bool) -> bool {
+    if is_m5 {
+        crate::fence::m5_stamp_covers(current, u64::from(target >> 8))
+    } else {
+        current.wrapping_sub(target) < 0x8000_0000
+    }
 }
 
 /// How a grown object lies in its GPU VA: whole, on an `align` boundary, or as blocks of `blk`
@@ -698,6 +744,7 @@ pub(crate) struct TargetRefusal {
 /// objects whenever it is checked in.
 pub(crate) struct SksmTargets {
     is_m5: bool,
+    has_gtp: bool,
     stride: u64,
     geometry: TpcGeometry,
     records: Option<GrownObj>,
@@ -706,12 +753,91 @@ pub(crate) struct SksmTargets {
     retired: KVec<(GrownObj, u32)>,
 }
 
+/// Growth planned under `Queue::inner`, allocated outside it, then installed back under it.
+pub(crate) struct TargetGrowthPlan {
+    is_m5: bool,
+    has_gtp: bool,
+    from: VaFrom,
+    geometry: Option<TpcGeometry>,
+    stride: Option<u64>,
+    need: u64,
+    cur_retired_len: usize,
+}
+
+/// Grown target objects allocated outside `Queue::inner` for lockless swap-in under it.
+pub(crate) struct TargetGrowthAlloc {
+    geometry: Option<TpcGeometry>,
+    stride: Option<u64>,
+    tpc: Option<GrownObj>,
+    records: Option<GrownObj>,
+    retired_buf: KVec<(GrownObj, u32)>,
+}
+
+impl TargetGrowthPlan {
+    /// Allocate and map the planned objects outside `Queue::inner` (`GFP_KERNEL` + `vm.inner`).
+    pub(crate) fn allocate(
+        &self,
+        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+        fw: &Arc<Firmware>,
+        vm: &Vm,
+    ) -> core::result::Result<TargetGrowthAlloc, TargetRefusal> {
+        let refuse = |err: Error| TargetRefusal {
+            err,
+            need: self.need,
+            avail: SksmTargets::arena(self.from, fw, vm).1,
+        };
+        let retired_buf = KVec::with_capacity(self.cur_retired_len + 2, GFP_KERNEL)
+            .map_err(|_| refuse(ENOMEM))?;
+        let alloc = |bytes, cpu| GrownObj::alloc(ddev, fw, vm, self.from, bytes, cpu, WHOLE);
+        let tpc = self
+            .geometry
+            .map(|g| alloc(g.bytes(self.has_gtp), false))
+            .transpose()
+            .map_err(refuse)?;
+        let records = match self.stride {
+            Some(stride) => {
+                let bytes = sat_mul(stride, sksm_render_slots(self.is_m5) as u64);
+                match alloc(bytes, true) {
+                    Ok(obj) => Some(obj),
+                    Err(e) => {
+                        if let Some(t) = tpc {
+                            t.discard(vm);
+                        }
+                        return Err(refuse(e));
+                    }
+                }
+            }
+            None => None,
+        };
+        Ok(TargetGrowthAlloc {
+            geometry: self.geometry,
+            stride: self.stride,
+            tpc,
+            records,
+            retired_buf,
+        })
+    }
+}
+
+impl TargetGrowthAlloc {
+    /// Discard unconsumed objects outside `Queue::inner` when the target no longer needs them.
+    pub(crate) fn discard(self, vm: &Vm) {
+        if let Some(t) = self.tpc {
+            t.discard(vm);
+        }
+        if let Some(r) = self.records {
+            r.discard(vm);
+        }
+    }
+}
+
 impl SksmTargets {
-    pub(crate) const fn new(is_m5: bool) -> Self {
+    pub(crate) const fn new(is_m5: bool, has_gtp: bool) -> Self {
         Self {
             is_m5,
+            has_gtp,
             stride: DEFAULT_RECORD_STRIDE,
-            geometry: TpcGeometry::default_for(is_m5),
+            geometry: TpcGeometry::default_for(has_gtp),
             records: None,
             tpc: None,
             retired: KVec::new(),
@@ -732,9 +858,9 @@ impl SksmTargets {
 
     /// GPU VA and kernel address of the grown records object, if one is in use.
     #[inline]
-    pub(crate) fn records(&self) -> Option<(u64, *mut u8)> {
+    pub(crate) fn records(&self) -> Option<(u64, *mut u8, usize)> {
         let r = self.records.as_ref()?;
-        Some((r.gva, r.cpu()?))
+        Some((r.gva, r.cpu()?, r.bytes as usize))
     }
 
     /// GPU VA of the grown TPC object, if one is in use.
@@ -746,7 +872,7 @@ impl SksmTargets {
     /// Whether the objects in use hold `layout`.
     #[inline]
     pub(crate) fn holds(&self, layout: &SksmTargetLayout) -> bool {
-        layout.record <= self.stride && self.geometry.holds(layout, self.is_m5)
+        layout.record <= self.stride && self.geometry.holds(layout, self.has_gtp)
     }
 
     /// Whether replaced objects are waiting for their renders.
@@ -773,111 +899,119 @@ impl SksmTargets {
         }
     }
 
-    /// Free the replaced objects whose last render has finished on both TA and fragment, given
-    /// the stamps firmware last wrote for each. Process context only.
-    pub(crate) fn sweep(&mut self, vm: &Vm, ta: u32, fs: u32) {
-        let done = |st: u32| stamp_passed(ta, st) && stamp_passed(fs, st);
+    /// Collect retired objects whose renders have completed into `out` without acquiring
+    /// `vm.inner`; the caller discards them outside `Queue::inner`.
+    pub(crate) fn take_retired(&mut self, ta: u32, fs: u32, out: &mut KVec<GrownObj>) {
         let mut i = 0;
         while i < self.retired.len() {
-            if done(self.retired[i].1) {
+            let stamp = self.retired[i].1;
+            let done = stamp_passed(ta, stamp, self.is_m5) && stamp_passed(fs, stamp, self.is_m5);
+            if done {
                 let (obj, _) = self.retired.swap_remove(i);
-                obj.discard(vm);
+                if let Err(PushError(obj)) = out.push_within_capacity(obj) {
+                    let _ = self.retired.push_within_capacity((obj, stamp));
+                    break;
+                }
             } else {
                 i += 1;
             }
         }
     }
 
-    /// Whether the objects in use must grow to hold `layout` (`ensure` grows them), without
-    /// allocating: the refusal `ensure` would make when no objects can ever hold it (E2BIG). A
-    /// KICK refuses that at once and leaves the growth itself to the backlog worker.
-    pub(crate) fn must_grow(
+    /// Plan any target growth required for `layout` without allocating. Returns `Ok(None)` when
+    /// the current objects already hold `layout`.
+    pub(crate) fn plan_growth_unlocked(
         &self,
         fw: &Firmware,
         vm: &Vm,
         layout: &SksmTargetLayout,
-    ) -> core::result::Result<bool, TargetRefusal> {
+    ) -> core::result::Result<Option<TargetGrowthPlan>, TargetRefusal> {
+        if self.holds(layout) {
+            return Ok(None);
+        }
         let is_m5 = self.is_m5;
+        let has_gtp = self.has_gtp;
         let from = self.va_from();
         let (arena, avail) = Self::arena(from, fw, vm);
-        let growth =
-            plan_growth(self.stride, &self.geometry, layout, is_m5, arena).map_err(|err| {
-                TargetRefusal {
-                    err,
-                    need: growth_from_default(layout, is_m5).bytes(is_m5),
-                    avail,
-                }
-            })?;
-        Ok(growth != Growth::default())
-    }
-
-    /// Make the objects in use hold `layout`, growing whichever does not: a new object is
-    /// allocated and mapped in `vm` before it replaces the one in use. A replaced grown object
-    /// is kept until the render with target stamp `busy` has finished, or freed now when no
-    /// render may use it (`busy == None`). Each object that grew stays grown even if the other
-    /// then fails to.
-    pub(crate) fn ensure(
-        &mut self,
-        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
-        fw: &Arc<Firmware>,
-        vm: &Vm,
-        layout: &SksmTargetLayout,
-        busy: Option<u32>,
-    ) -> core::result::Result<(), TargetRefusal> {
-        let is_m5 = self.is_m5;
-        let from = self.va_from();
-        let refuse = |err: Error, need: u64| TargetRefusal {
+        let refuse = |err| TargetRefusal {
             err,
-            need,
-            avail: Self::arena(from, fw, vm).1,
+            need: growth_from_default_with(layout, has_gtp).bytes_with(is_m5, has_gtp),
+            avail,
         };
-        let growth = plan_growth(
-            self.stride,
-            &self.geometry,
-            layout,
-            is_m5,
-            Self::arena(from, fw, vm).0,
-        )
-        .map_err(|e| refuse(e, growth_from_default(layout, is_m5).bytes(is_m5)))?;
+        let growth = plan_growth_with(self.stride, &self.geometry, layout, is_m5, has_gtp, arena)
+            .map_err(refuse)?;
         if growth == Growth::default() {
-            return Ok(());
+            return Ok(None);
         }
-        let need = growth.bytes(is_m5);
-        if busy.is_some() {
-            self.retired
-                .reserve(2, GFP_KERNEL)
-                .map_err(|_| refuse(ENOMEM, need))?;
-        }
-        if let Some(geometry) = growth.geometry {
-            let obj = GrownObj::alloc(ddev, fw, vm, from, geometry.bytes(is_m5), false, WHOLE)
-                .map_err(|e| refuse(e, need))?;
-            if let Some(old) = self.tpc.replace(obj) {
-                self.retire(vm, old, busy);
-            }
-            self.geometry = geometry;
-        }
-        if let Some(stride) = growth.stride {
-            let bytes = sat_mul(stride, sksm_render_slots(is_m5) as u64);
-            let obj = GrownObj::alloc(ddev, fw, vm, from, bytes, true, WHOLE)
-                .map_err(|e| refuse(e, need))?;
-            if let Some(old) = self.records.replace(obj) {
-                self.retire(vm, old, busy);
-            }
-            self.stride = stride;
-        }
-        Ok(())
+        Ok(Some(TargetGrowthPlan {
+            is_m5,
+            has_gtp,
+            from,
+            geometry: growth.geometry,
+            stride: growth.stride,
+            need: growth.bytes_with(is_m5, has_gtp),
+            cur_retired_len: self.retired.len(),
+        }))
     }
 
-    fn retire(&mut self, vm: &Vm, old: GrownObj, busy: Option<u32>) {
+    /// Install objects allocated outside `Queue::inner` with zero allocation. Replaced objects
+    /// that can be freed immediately are returned in `discard_out` so `vm.inner` is never locked
+    /// under `Queue::inner`.
+    pub(crate) fn install_growth(
+        &mut self,
+        mut alloc: TargetGrowthAlloc,
+        busy: Option<u32>,
+        discard_out: &mut KVec<GrownObj>,
+    ) {
+        if busy.is_some() && alloc.retired_buf.capacity() >= self.retired.len() + 2 {
+            let mut new_retired = core::mem::take(&mut alloc.retired_buf);
+            for item in self.retired.drain_all() {
+                if let Err(PushError(item)) = new_retired.push_within_capacity(item) {
+                    core::mem::forget(item.0);
+                }
+            }
+            self.retired = new_retired;
+        }
+        if let (Some(geometry), Some(obj)) = (alloc.geometry, alloc.tpc.take()) {
+            let need_tpc = geometry.bytes(self.is_m5) > self.geometry.bytes(self.is_m5);
+            if need_tpc {
+                if let Some(old) = self.tpc.replace(obj) {
+                    self.retire_noalloc(old, busy, discard_out);
+                }
+                self.geometry = geometry;
+            } else {
+                let _ = discard_out.push_within_capacity(obj);
+            }
+        }
+        if let (Some(stride), Some(obj)) = (alloc.stride, alloc.records.take()) {
+            if stride > self.stride {
+                if let Some(old) = self.records.replace(obj) {
+                    self.retire_noalloc(old, busy, discard_out);
+                }
+                self.stride = stride;
+            } else {
+                let _ = discard_out.push_within_capacity(obj);
+            }
+        }
+    }
+
+    fn retire_noalloc(
+        &mut self,
+        old: GrownObj,
+        busy: Option<u32>,
+        discard_out: &mut KVec<GrownObj>,
+    ) {
         match busy {
             Some(st) => {
                 if let Err(PushError((obj, _))) = self.retired.push_within_capacity((old, st)) {
-                    /* Unreachable: `ensure` reserved room for both objects. Never free memory a
-                     * running render may use. */
                     core::mem::forget(obj);
                 }
             }
-            None => old.discard(vm),
+            None => {
+                if let Err(PushError(obj)) = discard_out.push_within_capacity(old) {
+                    core::mem::forget(obj);
+                }
+            }
         }
     }
 
@@ -892,6 +1026,295 @@ impl SksmTargets {
             obj.discard(vm);
         }
         self.stride = DEFAULT_RECORD_STRIDE;
-        self.geometry = TpcGeometry::default_for(self.is_m5);
+        self.geometry = TpcGeometry::default_for(self.has_gtp);
+    }
+}
+
+pub(crate) mod tvb {
+    //! SKSM tiler heap growth while firmware owns the page list. A render pair publishes
+    //! only the PB and its backing inventory to the event worker. The queue may itself be
+    //! waiting for the tiler, so the worker must never acquire its lock.
+
+    use super::{target_arena_end, target_arena_start, GrownObj};
+    use crate::cmd;
+    use crate::driver::AuroraDrmDevice;
+    use crate::fw::{FwObj, SKSM_RENDER_GRAPH_SLOTS};
+    use crate::queue::SksmRenderLayout;
+    use crate::shim;
+    use crate::vm::Vm;
+    use kernel::alloc::kvec::PushError;
+    use kernel::prelude::*;
+    use kernel::sync::{Arc, Mutex};
+
+    /// The graph owns all committed extensions, including host promotions, until unbind.
+    #[derive(Default)]
+    pub(crate) struct Growth {
+        pub(crate) exts: KVec<GrownObj>,
+        pub(crate) grown: usize,
+    }
+
+    /// Taken under the event queue lock. No pointer into a queue or a movable graph.
+    #[derive(Clone)]
+    pub(crate) struct Owner {
+        pub(crate) token: u64,
+        pub(crate) asid: u32,
+        pub(crate) generation: u8,
+        pub(crate) vm: Arc<Vm>,
+        pub(crate) pb: Arc<FwObj>,
+        pub(crate) pb_layout: cmd::PbLayout,
+        pub(crate) growth: Arc<Mutex<Growth>>,
+    }
+
+    /// The first two PB descriptors are reserved. Pair numbers are independent of pool slots.
+    pub(crate) fn pair(slot: u32) -> Option<usize> {
+        let index = slot.checked_sub(2)? as usize;
+        (index < SKSM_RENDER_GRAPH_SLOTS).then_some(index)
+    }
+
+    const STEP: usize = 10;
+
+    /// The two wire layouts differ in table size, control offset and block geometry.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Layout {
+        m5: bool,
+        slots: usize,
+        control: usize,
+        table: usize,
+        primary: usize,
+        bytes: usize,
+        stride: u64,
+    }
+
+    impl Layout {
+        pub(crate) fn new(pb: cmd::PbLayout) -> Self {
+            let (primary, bytes, stride) = SksmRenderLayout::new(pb, 0).tvb_geometry();
+            let (control, table) = if pb.m5 {
+                (0x300, 0x4000)
+            } else {
+                (cmd::G17P_PB_CONTROL, cmd::G17P_PB_BLOCK_TABLE)
+            };
+            Self {
+                m5: pb.m5,
+                slots: pb.slots,
+                control,
+                table,
+                primary,
+                bytes,
+                stride,
+            }
+        }
+
+        /// Stock G17 firmware_target keeps one ring slot empty. Apply the same headroom
+        /// as Aurora's speculative growth, including the ledger's unlimited case.
+        pub(crate) fn step(self, blocks: usize, used: u64, limit: u64) -> usize {
+            let count = (self.slots - 1).saturating_sub(blocks).min(STEP);
+            let bytes = (count * self.bytes) as u64;
+            if limit != 0 && used.saturating_add(bytes) > limit - limit / 8 {
+                0
+            } else {
+                count
+            }
+        }
+
+        fn fits(self, pb: &FwObj) -> bool {
+            !pb.cpu.is_null()
+                && pb.cpu.cast::<u32>().is_aligned()
+                && pb.size >= self.table + self.slots * 8
+        }
+
+        fn cursors(self, pb: &FwObj) -> [usize; 3] {
+            // SAFETY: Both graphs have aligned control words in the first control cache line.
+            // Only the graph's growth lock holder reads the inventory for a host update.
+            unsafe {
+                let p = pb.cpu.add(self.control);
+                shim::flush_inval_range(p, 64);
+                [0, 4, 8]
+                    .map(|off| u32::from_le(core::ptr::read_volatile(p.add(off).cast())) as usize)
+            }
+        }
+
+        /// Only consumption of the previously committed prefix may race preparation
+        /// (stock G17 Cursors::permits_capacity). Preflight all writes before taking backing.
+        pub(crate) fn plan(
+            self,
+            before: [usize; 3],
+            after: [usize; 3],
+            gva: u64,
+            n: usize,
+        ) -> Option<Append> {
+            let [total, committed, read] = before;
+            let slots = self.slots;
+            if total >= slots
+                || committed != total
+                || read >= slots
+                || after[2] >= slots
+                || after[..2] != before[..2]
+                || n == 0
+                || n > STEP
+            {
+                return None;
+            }
+            let retained = (total + slots - read) % slots;
+            if retained + n >= slots
+                || (after[2] + slots - read) % slots > retained
+                || gva < target_arena_start(self.m5)
+                || gva % 0x8000 != 0
+                || gva.checked_add(n as u64 * self.stride)? > target_arena_end(self.m5)
+            {
+                return None;
+            }
+            Some(Append {
+                layout: self,
+                total,
+                n,
+                first: ((gva - cmd::COMPACT_USER_BASE) / 0x8000) as u32,
+            })
+        }
+    }
+
+    /// A validated append to a live ring. No mutable slice over firmware-owned state,
+    /// the client page list or scenes concurrently filled by queue submission.
+    pub(crate) struct Append {
+        layout: Layout,
+        total: usize,
+        n: usize,
+        first: u32,
+    }
+
+    impl Append {
+        /// Keep the mapping in the caller's rollback guard until all validation succeeds.
+        pub(crate) fn commit<T>(
+            self,
+            pb: &FwObj,
+            pending: &mut Option<T>,
+            extensions: &mut KVec<T>,
+        ) -> bool {
+            let l = self.layout;
+            if !l.fits(pb) {
+                return false;
+            }
+            let Some(ext) = pending.take() else {
+                return false;
+            };
+            if let Err(PushError(ext)) = extensions.push_within_capacity(ext) {
+                *pending = Some(ext);
+                return false;
+            }
+            let write = |offset: usize, value: u32| {
+                // SAFETY: plan checked the slots. Both PB allocations contain their complete
+                // block table and aligned control words. The growth mutex excludes host writers.
+                unsafe { core::ptr::write_volatile(pb.cpu.add(offset).cast(), value.to_le()) };
+            };
+            for i in 0..self.n {
+                let off = l.table + (self.total + i) % l.slots * 8;
+                write(off, self.first + i as u32 * (l.stride / 0x8000) as u32);
+                write(off + 4, 0);
+                pb.clean_range(off, 8);
+            }
+            // Both PB mappings are write-combined: clean_range alone is a no-op there.
+            // Order entries, total, committed, then the DevCtl producer.
+            let next = ((self.total + self.n) % l.slots) as u32;
+            shim::dsb_sy();
+            write(l.control, next);
+            pb.clean_range(l.control, 64);
+            shim::dsb_sy();
+            write(l.control + 4, next);
+            pb.clean_range(l.control, 64);
+            shim::dsb_sy();
+            true
+        }
+    }
+
+    /// A mapped extension belongs to this transaction until the reply has a ring slot.
+    pub(crate) struct Prepared<'a> {
+        owner: &'a Owner,
+        layout: Layout,
+        blocks: usize,
+        before: [usize; 3],
+        n: usize,
+        ext: Option<GrownObj>,
+    }
+
+    impl Owner {
+        pub(crate) fn prepare(
+            &self,
+            ddev: &AuroraDrmDevice<kernel::drm::Registered>,
+            current: impl FnOnce() -> bool,
+        ) -> Result<Prepared<'_>> {
+            let layout = Layout::new(self.pb_layout);
+            let (fw, used, limit) = ddev.registration_data_with(|reg| {
+                (
+                    reg.fw.clone(),
+                    reg.ledger.device_used(),
+                    reg.ledger.device_limit(),
+                )
+            });
+            let (blocks, n, before) = {
+                let mut growth = self.growth.lock();
+                if !current() || !layout.fits(&self.pb) {
+                    return Err(EAGAIN);
+                }
+                let blocks = layout.primary + growth.grown;
+                let n = layout.step(blocks, used, limit);
+                if n == 0 {
+                    return Err(ENOSPC);
+                }
+                growth.exts.reserve(1, GFP_KERNEL)?;
+                (blocks, n, layout.cursors(&self.pb))
+            };
+            // All page allocation, ledger charging and UAT work is outside driver locks
+            // and the kick gate. The VM and its VA reservation stay pinned across recycle.
+            let allocate = if layout.m5 {
+                GrownObj::new_m5_blocks
+            } else {
+                GrownObj::new_blocks
+            };
+            let ext = allocate(ddev, &fw, &self.vm, n, layout.bytes, layout.stride)?;
+            let prepared = Prepared {
+                owner: self,
+                layout,
+                blocks,
+                n,
+                before,
+                ext: Some(ext),
+            };
+            if ddev.registration_data_with(|reg| reg.ledger.pressed()) {
+                return Err(ENOMEM);
+            }
+            Ok(prepared)
+        }
+    }
+
+    impl Prepared<'_> {
+        /// Called only for the still registered binding, with the growth lock, kick gate
+        /// and a reserved DevCtl record. Nothing after the ownership transfer can fail.
+        pub(crate) fn commit(&mut self, growth: &mut Growth) -> bool {
+            if self.layout.primary + growth.grown != self.blocks {
+                return false;
+            }
+            let Some(ext) = self.ext.as_ref() else {
+                return false;
+            };
+            let pb = &self.owner.pb;
+            let Some(plan) =
+                self.layout
+                    .plan(self.before, self.layout.cursors(pb), ext.gva, self.n)
+            else {
+                return false;
+            };
+            if !plan.commit(pb, &mut self.ext, &mut growth.exts) {
+                return false;
+            }
+            growth.grown += self.n;
+            true
+        }
+    }
+
+    impl Drop for Prepared<'_> {
+        fn drop(&mut self) {
+            if let Some(ext) = self.ext.take() {
+                ext.discard(&self.owner.vm);
+            }
+        }
     }
 }

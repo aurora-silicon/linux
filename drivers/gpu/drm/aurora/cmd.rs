@@ -11,7 +11,7 @@ use kernel::error::{
 };
 use kernel::uapi;
 
-const COMPACT_USER_BASE: u64 = 0x10_0000_0000;
+pub(crate) const COMPACT_USER_BASE: u64 = 0x10_0000_0000;
 
 #[inline]
 const fn compact_va(va: u64) -> u64 {
@@ -43,6 +43,13 @@ impl<'a> RegWriter<'a> {
         put_u32(self.buf, off, reg);
         put_u64(self.buf, off + 4, val);
         self.count += 1;
+    }
+
+    #[inline]
+    fn finish_hal200(self, desc_low_va: u64) {
+        let base = self.base;
+        put_u64(self.buf, base + 0x700, desc_low_va + base as u64);
+        put_u32(self.buf, base + 0x708, ((self.count * 12) << 16) | self.count);
     }
 }
 
@@ -261,6 +268,7 @@ pub(crate) struct SksmComputeArgs {
     pub(crate) ts_start_va: u64,
     pub(crate) ts_end_va: u64,
     pub(crate) qid: u32,
+    pub(crate) channel_index: u32,
     pub(crate) context_id: u32,
     /// The context's allocation generation (`Vm::asid_generation`).
     pub(crate) context_generation: u8,
@@ -290,23 +298,53 @@ pub(crate) struct SksmComputeArgs {
 /// its tables and scratch take the six table words and `0x101d1`, `0x0d479`, `0x1a0e9`,
 /// `0x1a141`, `0x107a1` (g17/fw/compute.rs:413-470), the disabled words otherwise.
 pub(crate) fn encode_sksm_compute_g17p(d: &mut [u8], a: &SksmComputeArgs) {
+    encode_sksm_compute_hal200::<false>(d, a);
+}
+
+/// T6040 V25F84 (26B123) uses TWO_BY_TEN operand state and five fewer registers than G17P.
+pub(crate) fn encode_sksm_compute_v25f84(d: &mut [u8], a: &SksmComputeArgs) {
+    encode_sksm_compute_hal200::<true>(d, a);
+}
+
+#[inline]
+fn sampler_max(count: u32) -> u32 {
+    if count == 0 {
+        0
+    } else {
+        count.saturating_add(1)
+    }
+}
+
+#[inline]
+fn compute_checkpoint<const V25F84: bool>(scs: bool) -> u16 {
+    (if V25F84 { 34 } else { 39 }) + u16::from(scs)
+}
+
+#[inline(always)]
+fn encode_sksm_compute_hal200<const V25F84: bool>(d: &mut [u8], a: &SksmComputeArgs) {
     d[..0x1000].fill(0);
     let key = (u64::from(a.context_id) << 8) | u64::from(a.work_state_word & 0x3f);
     let pre = a.preempt_gva;
     let op = a.operand_gva;
     let scratch = a.ray.gen1;
     let ift = a.ray.tables.gen1_words();
-    let scs = u16::from(scratch.enabled());
+    let first = compute_checkpoint::<V25F84>(scratch.enabled());
+    // OperandState::TWO_BY_TEN (T6040) or ONE_BY_SIX (G17P).
+    let (first_end, second, second_end, control, usage) = if V25F84 {
+        (0x1e000, 0x1e405, 0x3c400, 0x3c800, 0x3d800)
+    } else {
+        (0x9000, 0x9405, 0x12400, 0x12800, 0x13000)
+    };
 
     put_u32(d, 0x000, 3);
     put_u32(d, 0x00c, a.context_id);
     put_u64(d, 0x010, a.work_state_va);
-    put_u16(d, 0x018, 39 + scs);
-    put_u16(d, 0x01a, 40 + scs);
-    put_u16(d, 0x01c, 40 + scs);
-    put_u16(d, 0x01e, 41 + scs);
+    put_u16(d, 0x018, first);
+    put_u16(d, 0x01a, first + 1);
+    put_u16(d, 0x01c, first + 1);
+    put_u16(d, 0x01e, first + 2);
 
-    let n_main = {
+    {
         let mut rw = RegWriter::new(d, 0x040);
         if scratch.enabled() {
             rw.push(0x017d9, 1);
@@ -317,10 +355,12 @@ pub(crate) fn encode_sksm_compute_g17p(d: &mut [u8], a: &SksmComputeArgs) {
         rw.push(0x1a4d8, pre + 0x1488);
         rw.push(0x1a4e0, pre + 0x1490);
         rw.push(0x1a4e8, pre + 0x1498);
-        rw.push(0x10071, a.usc_exec_base);
-        rw.push(0x11841, 0);
-        rw.push(0x11849, 0);
-        rw.push(0x11f81, 0);
+        if !V25F84 {
+            rw.push(0x10071, a.usc_exec_base);
+            rw.push(0x11841, 0);
+            rw.push(0x11849, 0);
+            rw.push(0x11f81, 0);
+        }
         rw.push(0x1a440, 0x1_5402_4201);
         rw.push(0x1a458, 0x10c0_8860);
         rw.push(0x101d9, 0x1c);
@@ -331,12 +371,21 @@ pub(crate) fn encode_sksm_compute_g17p(d: &mut [u8], a: &SksmComputeArgs) {
         rw.push(0x1a0b9, ift[4]);
         rw.push(0x1a0c1, ift[5]);
         rw.push(0x101d1, scratch.size_word());
-        rw.push(0x0d479, scratch.tail_word(crate::rt::G17P_TAIL));
+        rw.push(
+            0x0d479,
+            if a.ray.auxiliary == 0 {
+                scratch.tail_word(crate::rt::G17P_TAIL)
+            } else {
+                u64::from(a.ray.auxiliary)
+            },
+        );
         rw.push(0x1a0e9, scratch.stack_word());
-        /* Gen1 publishes no level region: the driver word stays zero. */
-        rw.push(0x1a141, 0);
+        if !V25F84 {
+            /* Gen1 publishes no level region: the driver word stays zero. */
+            rw.push(0x1a141, 0);
+        }
         rw.push(0x107a1, scratch.window_word());
-        rw.push(0x0a599, 0x0060_0040_0020);
+        rw.push(0x0a599, ptc_control(if V25F84 { 0x132 } else { 0x60 }));
         rw.push(0x0d411, 0x0002_0000_0001);
         rw.push(0x1a540, SKSM_COMP_OBJ_IDS);
         rw.push(0x014a9, SKSM_COMP_OBJ_IDS);
@@ -345,30 +394,25 @@ pub(crate) fn encode_sksm_compute_g17p(d: &mut [u8], a: &SksmComputeArgs) {
         rw.push(0x10428, key);
         rw.push(0x14028, u64::from(a.free_list_slot));
         rw.push(0x14070, a.usage_gva | 1);
-        /* ONE_BY_SIX (A18 Pro / Neo) operand-state offsets */
-        rw.push(0x10229, op + 0x12800);
-        rw.push(0x140a8, op + 0x13000);
-        rw.push(0x10099, op + 0x9405);
-        rw.push(0x10091, op + 0x12400);
+        rw.push(0x10229, op + control);
+        rw.push(0x140a8, op + usage);
+        rw.push(0x10099, op + second);
+        rw.push(0x10091, op + second_end);
         rw.push(0x0a5c1, op + 0x0005);
-        rw.push(0x0a5c9, op + 0x9000);
+        rw.push(0x0a5c9, op + first_end);
         rw.push(0x1a440, 0x1_5402_4209);
         rw.push(0x0a599, 0x0060_0040_0020);
-        rw.count
-    };
-    put_u64(d, 0x040 + 0x700, a.desc_low_va + 0x040);
-    put_u32(d, 0x040 + 0x708, ((n_main * 12) << 16) | n_main);
+        rw.finish_hal200(a.desc_low_va);
+    }
 
-    let n_alt = {
+    {
         let mut rw = RegWriter::new(d, 0x760);
         rw.push(0x10099, op + 0x0005);
-        rw.push(0x10091, op + 0x9000);
-        rw.push(0x0a5c1, op + 0x9405);
-        rw.push(0x0a5c9, op + 0x12400);
-        rw.count
-    };
-    put_u64(d, 0x760 + 0x700, a.desc_low_va + 0x760);
-    put_u32(d, 0x760 + 0x708, ((n_alt * 12) << 16) | n_alt);
+        rw.push(0x10091, op + first_end);
+        rw.push(0x0a5c1, op + second);
+        rw.push(0x0a5c9, op + second_end);
+        rw.finish_hal200(a.desc_low_va);
+    }
 
     put_u64(d, 0xed8, pre);
     put_u64(d, 0xee0, a.cdm_end_va);
@@ -377,15 +421,7 @@ pub(crate) fn encode_sksm_compute_g17p(d: &mut [u8], a: &SksmComputeArgs) {
     put_u32(d, 0xf28, u32::MAX);
     put_u64(d, 0xf2c, a.sampler_heap_va);
     put_u32(d, 0xf34, a.sampler_count);
-    put_u32(
-        d,
-        0xf38,
-        if a.sampler_count == 0 {
-            0
-        } else {
-            a.sampler_count.saturating_add(1)
-        },
-    );
+    put_u32(d, 0xf38, sampler_max(a.sampler_count));
     put_u64(d, 0xf40, a.stamp_va);
     put_u64(d, 0xf48, a.aux_stamp_va);
     put_u32(d, 0xf50, a.stamp_val);
@@ -399,8 +435,15 @@ pub(crate) fn encode_sksm_compute_g17p(d: &mut [u8], a: &SksmComputeArgs) {
     put_u64(d, 0xf94, a.ts_end_va);
     put_u16(d, 0xfb0, 0x1a);
     put_u64(d, 0xfb2, a.free_list_control_va);
-    put_u32(d, 0xfba, 0xe0a0_0001);
-    d[0xfc5] = 0x9f;
+    if V25F84 {
+        put_u32(d, 0xfba, 0x6c00_0001);
+        d[0xfbe] = 0x06;
+        d[0xfc5] = 0x5f;
+        d[0xfc6] = 0x04;
+    } else {
+        put_u32(d, 0xfba, 0xe0a0_0001);
+        d[0xfc5] = 0x9f;
+    }
     put_u64(d, 0xfcb, a.usage_fw_va);
     d[0xfd3] = a.context_generation;
 }
@@ -610,6 +653,7 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
     put_u64(d, 0xf48, a.aux_stamp_va);
     put_u32(d, 0xf50, a.stamp_val);
     put_u32(d, 0xf54, a.qid);
+    put_u32(d, 0xf58, a.channel_index);
     put_u64(d, 0xf60, a.kick_ts);
     put_u64(d, 0xf68, u64::from(curr_id));
     put_u32(d, 0xf70, ordinal);
@@ -628,6 +672,82 @@ pub(crate) fn encode_sksm_compute_m5(d: &mut [u8], a: &SksmComputeArgs) {
 /// Encode 0x200-byte SKSM KickEntry for a compute submission.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_sksm_kick_entry(
+    dst: &mut [u8],
+    qid: u32,
+    prio: u8,
+    ts: u64,
+    parent_ts: u64,
+    parent_pipelined: bool,
+    extra_deps: &[(u32, u64, u64)],
+    desc_fw_va: u64,
+    desc_low_va: u64,
+    queue_va: u64,
+    qos_slot: u32,
+    context_id: u32,
+    is_m5: bool,
+    g17d: bool,
+    matrix_ops: bool,
+    scs: bool,
+) {
+    encode_sksm_compute_kick::<false>(
+        dst,
+        qid,
+        prio,
+        ts,
+        parent_ts,
+        parent_pipelined,
+        extra_deps,
+        desc_fw_va,
+        desc_low_va,
+        queue_va,
+        qos_slot,
+        context_id,
+        is_m5,
+        g17d,
+        matrix_ops,
+        scs,
+    );
+}
+
+/// Like `encode_sksm_kick_entry`, with the `V25F84` main register-array checkpoint (`34 + scs`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_sksm_kick_entry_v25f84(
+    dst: &mut [u8],
+    qid: u32,
+    prio: u8,
+    ts: u64,
+    parent_ts: u64,
+    extra_deps: &[(u32, u64, u64)],
+    desc_fw_va: u64,
+    desc_low_va: u64,
+    queue_va: u64,
+    qos_slot: u32,
+    context_id: u32,
+    scs: bool,
+) {
+    encode_sksm_compute_kick::<true>(
+        dst,
+        qid,
+        prio,
+        ts,
+        parent_ts,
+        false,
+        extra_deps,
+        desc_fw_va,
+        desc_low_va,
+        queue_va,
+        qos_slot,
+        context_id,
+        false,
+        false,
+        false,
+        scs,
+    );
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn encode_sksm_compute_kick<const V25F84: bool>(
     dst: &mut [u8],
     qid: u32,
     prio: u8,
@@ -712,7 +832,7 @@ pub(crate) fn encode_sksm_kick_entry(
     let ckpt0: u64 = if is_m5 {
         37 + 2 * u64::from(scs) + 2 * u64::from(matrix_ops)
     } else {
-        39 + u64::from(scs)
+        u64::from(compute_checkpoint::<V25F84>(scs))
     };
     let r0 = ((desc_low_va + 0x040) >> 5) | (ckpt0 << 43);
     let r1 = ((desc_low_va + 0x760) >> 5) | (4u64 << 43);
@@ -724,11 +844,43 @@ pub(crate) fn encode_sksm_kick_entry(
     }
 }
 
+/// Producer cursor offset within an SKSM `PointerBlock`: `+0x50` on `V25G83`/`26B123` (T6040),
+/// `+0x40` on `26A428` (G17P and M5).
+#[inline]
+pub(crate) const fn sksm_pointer_prod_off(is_v26b123: bool) -> usize {
+    if is_v26b123 {
+        0x50
+    } else {
+        0x40
+    }
+}
+
 /// Initialize a 0x80-byte SKSM PointerBlock (26A428 layout: producer @ +0x40, recovery @ +0x50).
 pub(crate) fn encode_sksm_pointer_block(dst: &mut [u8]) {
-    dst[..0x80].fill(0);
+    encode_sksm_pointer_block_v25g83(dst);
     put_u32(dst, 0x50, u32::MAX);
+}
+
+/// Initialize a 0x80-byte SKSM `V25G83`/`26B123` PointerBlock (producer @ +0x50, no recovery slot).
+pub(crate) fn encode_sksm_pointer_block_v25g83(dst: &mut [u8]) {
+    dst[..0x80].fill(0);
     put_u32(dst, 0x60, SKSM_ITEM_RING_ENTRIES);
+}
+
+/// Encode a 0x18-byte SKSM `InitBufferManager` lead command (tag = 5, stock `g17/fw/queue.rs:692`).
+pub(crate) fn encode_sksm_init_buffer_manager(
+    dst: &mut [u8],
+    context_id: u32,
+    pb_slot: u32,
+    pb_va: u64,
+    stamp_val: u32,
+) {
+    dst[..0x18].fill(0);
+    put_u32(dst, 0x00, 5);
+    put_u32(dst, 0x04, context_id);
+    put_u32(dst, 0x08, pb_slot);
+    put_u64(dst, 0x0c, pb_va);
+    put_u32(dst, 0x14, stamp_val);
 }
 
 /// Firmware scheduling profile of a SKSM queue (stock g17/fw/queue.rs:26-78 `Policy`): the
@@ -960,7 +1112,7 @@ pub(crate) fn encode_sksm_queue_context_item(
     put_u64(dst, 0x178, 0x003f_ffff_ffff_ffff);
 }
 
-/// Initialize G17P compute or render FreeListControl (0x68 B) and FreeListState (+0x00 = 1).
+/// Initialize G17P compute or render FreeListControl (0x68 B) and zeroed FreeListState.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_sksm_freelist_g17p(
     ctrl: &mut [u8],
@@ -988,12 +1140,9 @@ pub(crate) fn encode_sksm_freelist_g17p(
     if !is_render {
         put_u32(ctrl, 0x5c, 1);
     }
-    put_u32(ctrl, 0x60, if is_render { 3 } else { 1 });
+    put_u32(ctrl, 0x60, if is_render { 3 } else { 2 });
 
     state[..0x40].fill(0);
-    if !is_render {
-        put_u64(state, 0x00, 1);
-    }
 }
 
 /// Initialize M5 (G17S) compute or render FreeListControl (0x100 B).
@@ -2405,50 +2554,69 @@ pub(crate) fn sksm_scene_registers(
     (scratch, pm_metric)
 }
 
-/// Initialize a G17P (`0x48000` B) or M5 (`0xc000` B) Parameter Buffer graph.
-#[allow(clippy::too_many_arguments)]
-/// `(offset, bytes, 32 KiB pages per TVB block)` of the PB page list inside the PB graph.
-/// This is the only part of the PB graph mapped into the client VM.
-pub(crate) const fn sksm_pb_page_list_geometry(is_m5: bool) -> (usize, usize, usize) {
-    if is_m5 {
-        (0x8000, 0x4000, 16)
-    } else {
-        (0x8000, 0x10000, 4)
+/// The compact slice contains the 24 MiB floor. Extensions use the VM window.
+pub(crate) const M5_TVB_BLOCKS: usize = 48;
+pub(crate) const M5_PB_BLOCK_PAGES: usize = 16;
+const M5_GROUP: usize = 33;
+/// A 64-byte scene scratch entry holds a header and seven page groups.
+/// Keep the list below the metrics alias with a guard page to spare.
+const M5_MAX_SLOTS: usize = 7 * 0x1800 / M5_PB_BLOCK_PAGES / M5_GROUP * M5_GROUP;
+
+/// Immutable geometry shared by the graph, its client alias and both growers.
+#[derive(Clone, Copy)]
+pub(crate) struct PbLayout {
+    pub(crate) m5: bool,
+    pub(crate) slots: usize,
+    pub(crate) pages_off: usize,
+    pub(crate) page_bytes: usize,
+}
+
+impl PbLayout {
+    pub(crate) const fn new(m5: bool, ram: u64) -> Self {
+        if !m5 {
+            return Self {
+                m5,
+                slots: G17P_PB_BLOCK_SLOTS,
+                pages_off: G17P_PB_PAGE_LIST,
+                page_bytes: 0x10000,
+            };
+        }
+        // Stock parameter_capacity reserves five percent of RAM in groups
+        // of 33 half-MiB blocks. Reserve list space, not physical blocks.
+        let groups = (ram / 20).div_ceil(M5_GROUP as u64 * 0x80000);
+        let min_groups = (3 * M5_TVB_BLOCKS).div_ceil(M5_GROUP);
+        let slots = if groups > (M5_MAX_SLOTS / M5_GROUP) as u64 {
+            M5_MAX_SLOTS
+        } else if groups < min_groups as u64 {
+            // The initial backing must fit even under the normal limit.
+            min_groups * M5_GROUP
+        } else {
+            groups as usize * M5_GROUP
+        };
+        Self {
+            m5,
+            slots,
+            pages_off: (0x4000 + slots * 8).next_multiple_of(0x4000),
+            page_bytes: (slots * M5_PB_BLOCK_PAGES * 4).next_multiple_of(0x4000),
+        }
+    }
+
+    pub(crate) const fn bytes(self) -> usize {
+        if self.m5 {
+            self.pages_off + self.page_bytes
+        } else {
+            0x48000
+        }
     }
 }
 
-/// M5 tiler heap blocks a render graph holds: stock's floor for every render's heap
-/// (`Layout::new`, `g17/buffer/target.rs:133`, `TVB_INITIAL_PAGES.len()`), 32 blocks of 512 KiB
-/// (`BlockGeometry::M5_BLOCK_BYTES`, `g17/buffer/geometry.rs`), 16 MiB.
-pub(crate) const M5_TVB_BLOCKS: usize = 32;
-/// M5 PB graph: block capacity (the inventory ring's slots, `+0x38`; `+0x7c` is this many blocks
-/// of pages). Stock sizes it from memory in groups of 33 blocks (`parameter_capacity`,
-/// `g17/fw/m5/pool.rs:110-119`) and lays out its block table and page list from it
-/// (`Layout::m5`, `g17/buffer/layout.rs:53-68`). That layout is this graph's fixed one (block
-/// table at `0x4000`, a `0x4000`-byte page list at `0x8000`, `0xc000` bytes in all) for any
-/// capacity up to 256 blocks; 231 is the largest multiple of 33 in it. Stock's capacity is larger
-/// on every M5 Mac (1650 blocks at 16 GiB). A drained graph can grow up to the normal maximum
-/// without changing the ring capacity.
-pub(crate) const M5_PB_CAPACITY: usize = 231;
-/// M5 PB graph: the firmware's normal maximum in blocks (`+0x80` is this many blocks of pages),
-/// a third of the capacity as stock sets it (`Layout::m5`).
-pub(crate) const M5_PB_NORMAL_BLOCKS: usize = M5_PB_CAPACITY / 3;
-/// 32 KiB pages of one M5 tiler heap block.
-pub(crate) const M5_PB_BLOCK_PAGES: usize = 16;
 const _: () = {
-    let (pages_off, page_bytes, pages_per_blk) = sksm_pb_page_list_geometry(true);
-    assert!(pages_per_blk == M5_PB_BLOCK_PAGES && M5_PB_BLOCK_PAGES * 0x8000 == 0x80000);
-    /* Stock's capacity unit, and its layout for this capacity is the fixed one. */
-    assert!(M5_PB_CAPACITY % 33 == 0);
-    assert!((M5_PB_CAPACITY * 8 + 0x4000).next_multiple_of(0x4000) == pages_off);
-    assert!((M5_PB_CAPACITY * M5_PB_BLOCK_PAGES * 4).next_multiple_of(0x4000) == page_bytes);
-    assert!(pages_off + page_bytes == 0xc000);
-    /* Stock's per-scene scratch stride for this capacity (`parameter_scratch_stride`) is the
-     * graph's 64 bytes. */
-    assert!(((M5_PB_CAPACITY * M5_PB_BLOCK_PAGES).div_ceil(0x1800) * 8 + 8 + 63) & !63 == 64);
-    /* Leave an empty inventory slot even after growing to the normal maximum. */
-    assert!(M5_TVB_BLOCKS < M5_PB_NORMAL_BLOCKS && M5_PB_NORMAL_BLOCKS < M5_PB_CAPACITY - 1);
-    assert!(M5_PB_CAPACITY * M5_PB_BLOCK_PAGES <= 0x003f_ffff);
+    let max = PbLayout::new(true, u64::MAX);
+    assert!(M5_PB_BLOCK_PAGES * 0x8000 == 0x80000);
+    assert!(max.page_bytes + 0x4000 <= 0x30000);
+    assert!(max.slots * M5_PB_BLOCK_PAGES <= 0x003f_ffff);
+    assert!(max.slots * 0x88000 <= 0x7e00_0000);
+    assert!(PbLayout::new(true, 0).slots / 3 >= M5_TVB_BLOCKS);
 };
 
 /// G17P PB graph: block-table slots (stock `TVB_BLOCK_SLOTS`, `hw/t8140.rs`) and the firmware's
@@ -2460,65 +2628,92 @@ pub(crate) const G17P_PB_NORMAL_BLOCKS: usize = 0x45e;
 pub(crate) const G17P_PB_PAGE_LIST: usize = 0x8000;
 pub(crate) const G17P_PB_CONTROL: usize = 0x20000;
 pub(crate) const G17P_PB_BLOCK_TABLE: usize = 0x40000;
+/// G17P PB graph: firmware high-water page count (`Control.max_pages`).
+pub(crate) const G17P_PB_MAX_PAGES_OFF: usize = G17P_PB_CONTROL + 0x40;
 /// 32 KiB pages of one G17P tiler heap block.
-const G17P_PB_BLOCK_PAGES: usize = 4;
+pub(crate) const G17P_PB_BLOCK_PAGES: usize = 4;
 
 #[inline]
 fn get_u32(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
-/// A drained M5 graph with every primary block accounted for. Never
-/// append to a partially consumed inventory or one being reset.
-pub(crate) fn m5_idle_inventory([total, committed, read, reset]: [u32; 4]) -> bool {
-    let slots = M5_PB_CAPACITY as u32;
-    reset == 0
-        && total == committed
-        && total < slots
-        && read < slots
-        && (total + slots - read) % slots == M5_TVB_BLOCKS as u32
-}
+impl PbLayout {
+    /// Match G17 automatic_target_for: grow past half full, reserving three
+    /// times the high-water mark rounded up to whole blocks.
+    pub(crate) fn m5_idle_target(self, peak: u32, blocks: usize) -> Option<usize> {
+        let pages = peak as usize;
+        (blocks < self.slots / 3 && pages.saturating_mul(2) > blocks * M5_PB_BLOCK_PAGES).then(
+            || {
+                pages
+                    .saturating_mul(3)
+                    .div_ceil(M5_PB_BLOCK_PAGES)
+                    .min(self.slots / 3)
+            },
+        )
+    }
 
-/// Rebuild only the idle heap fields. All addresses come from pinned
-/// backing. Emit the page list separately as the client can access it.
-/// The caller publishes total then committed after cleaning both lists.
-pub(crate) fn m5_idle_heap(
-    header: &mut [u8],
-    primary: u64,
-    extra: Option<u64>,
-    stride: u64,
-    read: usize,
-    mut page: impl FnMut(usize, u32),
-) -> (u32, u32) {
-    let n = if extra.is_some() {
-        M5_PB_NORMAL_BLOCKS
-    } else {
-        M5_TVB_BLOCKS
-    };
-    let pages = (n * M5_PB_BLOCK_PAGES) as u32;
-    let total = ((read + n) % M5_PB_CAPACITY) as u32;
-    header[0x4000..0x4000 + M5_PB_CAPACITY * 8].fill(0);
-    for i in 0..n {
-        let va = if i < M5_TVB_BLOCKS {
-            primary + i as u64 * stride
+    /// The inventory may contain fewer blocks than the heap owns. Firmware
+    /// consumed that prefix, so only the remaining entries can be reloaded.
+    pub(crate) fn m5_idle_inventory(
+        self,
+        [total, committed, read, reset]: [u32; 4],
+        blocks: usize,
+    ) -> bool {
+        let slots = self.slots as u32;
+        reset == 0
+            && total == committed
+            && total < slots
+            && read < slots
+            && (total + slots - read) % slots <= blocks as u32
+    }
+
+    /// Append to the private block table and reload the available inventory
+    /// in ring order, as G17 prepare_growth does. A pool return starts from
+    /// zero blocks and reinstalls the primary backing. The client page list
+    /// is only ever written, separately from the private header.
+    pub(crate) fn m5_idle_heap(
+        self,
+        header: &mut [u8],
+        blocks: usize,
+        addresses: impl ExactSizeIterator<Item = u64>,
+        read: usize,
+        mut page: impl FnMut(usize, u32),
+    ) -> (u32, u32) {
+        let slot = |i: usize| 0x4000 + i % self.slots * 8;
+        let start = if blocks == 0 {
+            header[0x4000..0x4000 + self.slots * 8].fill(0);
+            read
         } else {
-            extra.unwrap_or_default() + (i - M5_TVB_BLOCKS) as u64 * stride
+            get_u32(header, 0x300) as usize
         };
-        let first = (compact_va(va) / 0x8000) as u32;
-        put_u32(header, 0x4000 + (read + i) % M5_PB_CAPACITY * 8, first);
-        for p in 0..M5_PB_BLOCK_PAGES {
-            page(i * M5_PB_BLOCK_PAGES + p, first + p as u32);
+        let added = addresses.len();
+        for (i, gva) in addresses.enumerate() {
+            let first = (compact_va(gva) / 0x8000) as u32;
+            put_u32(header, slot(start + i), first);
+            put_u32(header, slot(start + i) + 4, 0);
         }
+        let total = ((start + added) % self.slots) as u32;
+        let available = (total as usize + self.slots - read) % self.slots;
+        for i in 0..available {
+            let first = get_u32(header, slot(read + i));
+            for p in 0..M5_PB_BLOCK_PAGES {
+                page(i * M5_PB_BLOCK_PAGES + p, first + p as u32);
+            }
+        }
+        let pages = ((blocks + added) * M5_PB_BLOCK_PAGES) as u32;
+        if blocks == 0 {
+            // Pool return must leave no references to released extensions.
+            for i in pages as usize..self.slots * M5_PB_BLOCK_PAGES {
+                page(i, 0);
+            }
+        }
+        put_u32(header, 0x34, pages);
+        put_u32(header, 0x3c, total);
+        put_u32(header, 0x40, read as u32);
+        put_u32(header, 0x54, pages - 1);
+        (total, pages)
     }
-    // Pool return must leave no page numbers referring to the released extension.
-    for i in pages as usize..M5_PB_NORMAL_BLOCKS * M5_PB_BLOCK_PAGES {
-        page(i, 0);
-    }
-    put_u32(header, 0x34, pages);
-    put_u32(header, 0x3c, total);
-    put_u32(header, 0x40, read as u32);
-    put_u32(header, 0x54, pages - 1);
-    (total, pages)
 }
 
 /// What `encode_sksm_pb_growth` wrote: the inventory cursor the caller publishes in the PB
@@ -2617,8 +2812,18 @@ pub(crate) fn encode_sksm_pb_growth(
 
 /// (Re)write the PB page list of PB graph `out`: zero it, then list every 32 KiB page of the
 /// TVB blocks at `block_gvas`, as a fresh graph has it.
-pub(crate) fn encode_sksm_pb_page_list(out: &mut [u8], is_m5: bool, block_gvas: &[u64]) {
-    let (pages_off, page_bytes, pages_per_blk) = sksm_pb_page_list_geometry(is_m5);
+pub(crate) fn encode_sksm_pb_page_list(out: &mut [u8], layout: PbLayout, block_gvas: &[u64]) {
+    let PbLayout {
+        pages_off,
+        page_bytes,
+        m5,
+        ..
+    } = layout;
+    let pages_per_blk = if m5 {
+        M5_PB_BLOCK_PAGES
+    } else {
+        G17P_PB_BLOCK_PAGES
+    };
     out[pages_off..pages_off + page_bytes].fill(0);
     for (idx, &bva) in block_gvas.iter().enumerate() {
         let first_pg = (compact_va(bva) / 0x8000) as u32;
@@ -2635,7 +2840,7 @@ pub(crate) fn encode_sksm_pb_page_list(out: &mut [u8], is_m5: bool, block_gvas: 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn encode_sksm_pb_graph(
     out: &mut [u8],
-    is_m5: bool,
+    layout: PbLayout,
     fw_va: u64,
     page_list_client: u64,
     metrics_client: u64,
@@ -2675,19 +2880,19 @@ pub(crate) fn encode_sksm_pb_graph(
         usize,
         usize,
         usize,
-    ) = if is_m5 {
+    ) = if layout.m5 {
         (
-            0x8000,
-            0x4000,
+            layout.pages_off,
+            layout.page_bytes,
             0x300,
             0x200,
             0x400,
             0x4000,
-            0xc000,
+            layout.bytes(),
             0x80000,
             M5_PB_BLOCK_PAGES,
-            M5_PB_CAPACITY,
-            M5_PB_NORMAL_BLOCKS,
+            layout.slots,
+            layout.slots / 3,
             SKSM_PB_SCENES,
             64,
             64,
@@ -2721,7 +2926,7 @@ pub(crate) fn encode_sksm_pb_graph(
     for (idx, &bva) in block_gvas.iter().enumerate() {
         put_u32(out, blocks_off + idx * 8, (compact_va(bva) / 0x8000) as u32);
     }
-    encode_sksm_pb_page_list(out, is_m5, block_gvas);
+    encode_sksm_pb_page_list(out, layout, block_gvas);
 
     let stats_va = fw_va + (control_off + 0x40) as u64;
     for idx in 0..SKSM_PB_SCENES {
@@ -2781,6 +2986,48 @@ pub(crate) fn encode_sksm_render_kick_entry(
     ancestor: Option<u64>,
     scs: bool,
 ) {
+    let default_parent_class = if is_frag { 3 } else { 1 };
+    encode_sksm_render_kick_entry_with_parent_class(
+        dst,
+        is_m5,
+        is_frag,
+        qid,
+        prio,
+        ts,
+        parent_ts,
+        default_parent_class,
+        extra_deps,
+        desc_fw_va,
+        desc_low_va,
+        queue_va,
+        qos_slot,
+        reg_ckpts,
+        g17d,
+        ancestor,
+        scs,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_sksm_render_kick_entry_with_parent_class(
+    dst: &mut [u8],
+    is_m5: bool,
+    is_frag: bool,
+    qid: u32,
+    prio: u8,
+    ts: u64,
+    parent_ts: u64,
+    parent_class: u64,
+    extra_deps: &[(u32, u64, u64)],
+    desc_fw_va: u64,
+    desc_low_va: u64,
+    queue_va: u64,
+    qos_slot: u32,
+    reg_ckpts: [Option<(u64, u8)>; 4],
+    g17d: bool,
+    ancestor: Option<u64>,
+    scs: bool,
+) {
     dst[..0x200].fill(0);
     /* Bit 61: the stage's register program has an SCS bracket (stock `KickEntry::SCS_ENABLED`,
      * g17/fw/kick.rs:475, 501-503; g17/queue/render.rs:1490-1493). */
@@ -2810,8 +3057,7 @@ pub(crate) fn encode_sksm_render_kick_entry(
         parent_ts | (u64::from(qid) << 40),
     );
     if is_m5 {
-        let ptype: u64 = if is_frag { 3 } else { 1 };
-        dep_types |= ptype << (dep_count * 2);
+        dep_types |= (parent_class & 3) << (dep_count * 2);
     }
     dep_count += 1;
     /* With the G17D forms a fragment kick with history also names its parent's predecessor, in
@@ -2887,6 +3133,7 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) fs_usage_fw_va: u64,
     pub(crate) timestamp_va: u64,
     pub(crate) ta_qid: u32,
+    pub(crate) render_channel: u32,
     pub(crate) fs_qid: u32,
     pub(crate) ta_desc_low_va: u64,
     pub(crate) fs_desc_low_va: u64,
@@ -2903,6 +3150,9 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) sgx_210c: u32,
     pub(crate) num_clusters: u32,
     pub(crate) fragment_busy: bool,
+    /// M5 fragment pipeline control written to register `0x0a741` (`0` paired with
+    /// full-completion class-1 self-parent, `3` paired with pipelined class-3 self-parent).
+    pub(crate) fs_aux_control: u64,
     /// G17P: whether TA raises a tiling completion notification (`ta + 0x8c2`, stock
     /// `RenderArgs::ta_notify`, g17/fw/render.rs:1199,1328).
     pub(crate) ta_notify: bool,
@@ -2937,7 +3187,7 @@ pub(crate) const fn m5_tiling_usage_hint(mesh_class: u8) -> u64 {
     }
 }
 
-/// A stage's thread-context control word (`0x0a5a1` tiling, `0x0a5a9` fragment): its cap above
+/// Thread-context control (compute 0x0a599, TA 0x0a5a1, fragment 0x0a5a9) packs the cap above
 /// `0x400020` (stock `render_registers.rs:158-161` `ptc_control`).
 const fn ptc_control(maximum: u32) -> u64 {
     let maximum = if maximum == 0 { 0x60 } else { maximum };
@@ -3108,18 +3358,40 @@ pub(crate) const fn ta_notify_for_depth(
         && (ordinal % TA_NOTIFY_STRIDE == 0 || in_flight.saturating_add(1) >= depth)
 }
 
-/// Wire-exact G17P HAL200 (26A428) TA (0x9c0 B) + Fragment (0x2240 B) render descriptor encoder.
-/// Returns `([ta_ckpts; 4], [fs_ckpts; 4])` for `encode_sksm_render_kick_entry`.
 /// Up to four `(gpu va, flag)` entries an encoder reports for a kick entry.
 pub(crate) type KickSlots = [Option<(u64, u8)>; 4];
 
+/// G17P HAL200 (26A428) tiling and fragment descriptors.
 pub(crate) fn encode_sksm_render_g17p(
     ta: &mut [u8],
     fs: &mut [u8],
     a: &SksmRenderArgs<'_>,
 ) -> (KickSlots, KickSlots) {
+    encode_sksm_render_hal200::<false>(ta, fs, a)
+}
+
+/// T6040 V25G83 (26B123) uses the two-cluster tiling program.
+pub(crate) fn encode_sksm_render_v25g83(
+    ta: &mut [u8],
+    fs: &mut [u8],
+    a: &SksmRenderArgs<'_>,
+) -> (KickSlots, KickSlots) {
+    encode_sksm_render_hal200::<true>(ta, fs, a)
+}
+
+/// Encode TA (0x9c0 bytes) and fragment (0x2240 bytes) and return their kick checkpoints.
+#[inline(always)]
+fn encode_sksm_render_hal200<const V25G83: bool>(
+    ta: &mut [u8],
+    fs: &mut [u8],
+    a: &SksmRenderArgs<'_>,
+) -> (KickSlots, KickSlots) {
     let p = a.pkt;
-    let d = SksmRenderPassDerived::compute(p, a.usc_exec_base);
+    let mut d = SksmRenderPassDerived::compute(p, a.usc_exec_base);
+    if V25G83 {
+        // T6040 always disables few_primitives (g17/command.rs:921).
+        d.aux_fb_flags &= !1;
+    }
     ta[..0x9c0].fill(0);
     fs[..0x2240].fill(0);
 
@@ -3129,20 +3401,19 @@ pub(crate) fn encode_sksm_render_g17p(
     let heapmeta = compact_va(a.heapmeta_va) | (1u64 << 63);
     let tpc = compact_va(a.tpc_va);
     let deflake = compact_va(a.deflake_va) & 0xffff_ffff;
-    let deflake_20 = compact_va(a.deflake_va + 0x20) & 0xffff_ffff;
-    let deflake_2a0 = compact_va(a.deflake_va + 0x2a0) & 0xffff_ffff;
+    let (aux_off, stream_off) = if V25G83 { (0xa0, 0x820) } else { (0x20, 0x2a0) };
+    let deflake_aux = compact_va(a.deflake_va + aux_off) & 0xffff_ffff;
+    let deflake_stream = compact_va(a.deflake_va + stream_off) & 0xffff_ffff;
     let vdm = compact_va(p.vdm_ctrl_stream_base);
-    /* A stage with ray-query scratch writes the SCS enable 0x017d9 = 1 second in its array, and
-     * every checkpoint after it moves by one (stock `TA_SCS_ENABLE_INDEX`,
-     * `FRAGMENT_SCS_ENABLE_INDEX`, g17/fw/render.rs:90-100, 1299-1308, 1661-1673); its tables and
-     * scratch take the table and scratch words (g17/fw/render.rs:606-668, 863-942). */
+    // Each stage with ray-query scratch inserts 0x017d9 and advances its checkpoints by one.
     let [ta_rt, fs_rt] = a.ray;
     let ta_scs = u16::from(ta_rt.scratch.enabled());
     let fs_scs = u16::from(fs_rt.scratch.enabled());
     let ta_ift = ta_rt.tables.gen1_words();
     let fs_ift = fs_rt.tables.gen1_words();
 
-    /* ---- TA Descriptor (0x9c0 B, 73 registers at +0x60, 74 with SCS) ---- */
+    // TA has 73 or 83 registers before SCS, with two after the first checkpoint.
+    let ta_first = (if V25G83 { 81 } else { 71 }) + ta_scs;
     put_u32(ta, 0x000, 0);
     put_u64(ta, 0x004, a.ordinal.wrapping_mul(2).wrapping_add(1));
     put_u32(ta, 0x00c, a.context_id);
@@ -3151,24 +3422,31 @@ pub(crate) fn encode_sksm_render_g17p(
     put_u64(ta, 0x020, a.pb_va);
     put_u64(ta, 0x028, a.scene_va);
     put_u64(ta, 0x030, a.scene_end_va);
-    put_u16(ta, 0x038, 71 + ta_scs);
-    put_u16(ta, 0x03a, 73 + ta_scs);
-    put_u16(ta, 0x03c, 73 + ta_scs);
+    put_u16(ta, 0x038, ta_first);
+    put_u16(ta, 0x03a, ta_first + 2);
+    put_u16(ta, 0x03c, ta_first + 2);
     put_u32(
         ta,
         0x048,
         (a.ordinal as u32).wrapping_add((a.ordinal / 2) as u32),
     );
 
-    let n_ta = {
+    {
         let mut rw = RegWriter::new(ta, 0x060);
-        rw.push(0x01748, 1);
+        if !V25G83 {
+            rw.push(0x01748, 1);
+        }
         if ta_scs != 0 {
             rw.push(0x017d9, 1);
         }
         rw.push(0x10141, 0x200);
         rw.push(0x1c039, tilemap);
         rw.push(0x1c9c8, tilemap);
+        if V25G83 {
+            let gtp1 = compact_va(a.gtp_va[1]);
+            rw.push(0x1c041, gtp1);
+            rw.push(0x1c9d0, gtp1);
+        }
         rw.push(0x1c0a1, tpc);
         rw.push(0x1c031, heapmeta);
         rw.push(0x1c9c0, heapmeta);
@@ -3176,16 +3454,36 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x1c061, 1);
         rw.push(0x10149, d.utile_config);
         rw.push(0x10139, p.ppp_multisamplectl);
-        rw.push(0x10111, deflake_2a0);
-        rw.push(0x1c9b0, deflake_2a0);
-        rw.push(0x10119, deflake_20);
-        rw.push(0x1c9b8, deflake_20);
+        rw.push(0x10111, deflake_stream);
+        rw.push(0x1c9b0, deflake_stream);
+        rw.push(0x10119, deflake_aux);
+        rw.push(0x1c9b8, deflake_aux);
         rw.push(0x1c958, 1);
         rw.push(0x1c950, deflake | (1u64 << 50));
         rw.push(0x1c930, 0);
         rw.push(0x1c880, vdm);
+        if V25G83 {
+            rw.push(0x1c948, compact_va(a.gtp_va[4]));
+            rw.push(0x1c888, compact_va(a.gtp_va[5]));
+            rw.push(0x1c890, 0x20_0440);
+            rw.push(0x1c918, 4);
+        }
         rw.push(0x1c079, layermeta);
         rw.push(0x1c9d8, layermeta);
+        if V25G83 {
+            let gtp2 = if p.layers > 1 {
+                compact_va(a.gtp_va[2])
+            } else {
+                0
+            };
+            let gtp6 = compact_va(a.gtp_va[6]) & !127;
+            rw.push(0x1c089, gtp2);
+            rw.push(0x1c9e0, gtp2);
+            rw.push(0x16c41, gtp6);
+            rw.push(0x1ca40, gtp6);
+            rw.push(0x1c9a8, 0x3c);
+            rw.push(0x1c920, compact_va(a.gtp_va[7]));
+        }
         rw.push(0x10151, 0);
         rw.push(0x1c199, 0);
         rw.push(0x1c1a1, 0);
@@ -3195,7 +3493,7 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x1c8f8, 0x8860);
         rw.push(0x1c0b1, d.region_size);
         rw.push(0x1c850, d.region_size);
-        rw.push(0x10131, p.ppp_multisamplectl);
+        rw.push(0x10131, if V25G83 { 0x88 } else { p.ppp_multisamplectl });
         rw.push(0x10121, p.ppp_ctrl);
         rw.push(0x10129, d.pixels);
         rw.push(0x101b9, d.screen);
@@ -3235,37 +3533,29 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x14320, key);
         rw.push(0x14308, u64::from(a.fl_slot));
         rw.push(0x14318, a.ta_status_va | 1);
-        rw.push(0x01740, 1);
-        rw.push(0x1c880, deflake_2a0);
+        if !V25G83 {
+            rw.push(0x01740, 1);
+        }
+        rw.push(0x1c880, deflake_stream);
         rw.push(0x1c898, 1);
-        rw.count
-    };
-    put_u64(ta, 0x060 + 0x700, a.ta_desc_low_va + 0x060);
-    put_u32(ta, 0x060 + 0x708, ((n_ta * 12) << 16) | n_ta);
+        rw.finish_hal200(a.ta_desc_low_va);
+    }
 
     put_u64(ta, 0x780, a.tpc_va);
     put_u64(ta, 0x788, a.tpc_size);
     put_u32(ta, 0x79c, a.fs_qid);
     put_u32(ta, 0x7a0, a.stamp_val);
-    put_u32(ta, 0x7a4, u32::from(a.fragment_busy));
+    put_u32(ta, 0x7a4, u32::from(!V25G83 && a.fragment_busy));
     put_u64(ta, 0x7a8, a.fs_kick_ts & 0x00ff_ffff_ffff);
     ta[0x7b0] = a.pass_seq;
     ta[0x7b1] = a.pass_seq;
-    put_u32(ta, 0x7d6, deflake_2a0 as u32);
+    put_u32(ta, 0x7d6, deflake_stream as u32);
     put_u32(ta, 0x86e, (a.ta_ids >> 32) as u32);
     put_u32(ta, 0x876, u32::MAX);
     put_u64(ta, 0x87a, p.sampler_heap);
     put_u32(ta, 0x882, p.sampler_count);
-    put_u32(
-        ta,
-        0x886,
-        if p.sampler_count == 0 {
-            0
-        } else {
-            p.sampler_count.saturating_add(1)
-        },
-    );
-    put_u32(ta, 0x892, 1);
+    put_u32(ta, 0x886, sampler_max(p.sampler_count));
+    put_u32(ta, 0x892, u32::from(!V25G83));
     put_u64(ta, 0x8a6, a.ta_stamp_va);
     put_u64(ta, 0x8ae, a.ta_aux_stamp_va);
     put_u32(ta, 0x8b6, a.stamp_val);
@@ -3279,7 +3569,8 @@ pub(crate) fn encode_sksm_render_g17p(
     put_u64(ta, 0x8ce, a.ta_ids & 0xffff_ffff);
     put_u32(ta, 0x8d6, a.ordinal as u32);
     put_u64(ta, 0x8fe, a.timestamp_va);
-    ta[0x932] = 0x44;
+    // Only V25G83 shifts the TA and fragment free-list slot indices with SCS.
+    ta[0x932] = if V25G83 { 79 + ta_scs as u8 } else { 0x44 };
     put_u64(ta, 0x934, a.fl_ctrl_va);
     ta[0x93c] = 1;
     if a.ordinal == 0 {
@@ -3290,7 +3581,8 @@ pub(crate) fn encode_sksm_render_g17p(
     ta[0x94d] = a.context_generation;
 
     /* ---- Fragment Descriptor (0x2240 B, 4 arrays at +0xa0/+0x7c0/+0xee0/+0x1600) ---- */
-    let mut tile_state = 0x3717fu64
+    let fs_first = (if V25G83 { 87 } else { 86 }) + fs_scs;
+    let mut tile_state = (if V25G83 { 0x36011 } else { 0x3717f })
         | (1u64 << 37)
         | ((d.utile_config & 0xf000) << 28)
         | ((d.tiles_x - 1) << 44)
@@ -3313,13 +3605,13 @@ pub(crate) fn encode_sksm_render_g17p(
     put_u32(fs, 0x068, p.isp_merge_upper_x);
     put_u32(fs, 0x06c, p.isp_merge_upper_y);
     put_u64(fs, 0x078, d.tiles_x * d.tiles_y);
-    put_u16(fs, 0x080, 86 + fs_scs);
-    put_u16(fs, 0x082, 87 + fs_scs);
-    put_u16(fs, 0x084, 87 + fs_scs);
-    put_u16(fs, 0x088, 89 + fs_scs);
+    put_u16(fs, 0x080, fs_first);
+    put_u16(fs, 0x082, fs_first + 1);
+    put_u16(fs, 0x084, fs_first + 1);
+    put_u16(fs, 0x088, fs_first + if V25G83 { 4 } else { 3 });
     fs[0x090] = a.pass_seq;
 
-    let n_f0 = {
+    {
         let mut rw = RegWriter::new(fs, 0x0a0);
         rw.push(0x01739, 1);
         if fs_scs != 0 {
@@ -3392,6 +3684,9 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x101e9, 0x1c);
         rw.push(0x160a8, 0);
         rw.push(0x16068, tile_state);
+        if V25G83 {
+            rw.push(0x160b8, 0);
+        }
         rw.push(0x1a0a9, fs_ift[0]);
         rw.push(0x1a0b1, fs_ift[1]);
         rw.push(0x1a079, fs_ift[2]);
@@ -3415,13 +3710,14 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x01731, 1);
         rw.push(0x16020, 1);
         rw.push(0x16020, 0);
+        if V25G83 {
+            rw.push(0x160a8, 0x20);
+        }
         rw.push(0x16068, 0x4_0000);
-        rw.count
-    };
-    put_u64(fs, 0x0a0 + 0x700, a.fs_desc_low_va + 0x0a0);
-    put_u32(fs, 0x0a0 + 0x708, ((n_f0 * 12) << 16) | n_f0);
+        rw.finish_hal200(a.fs_desc_low_va);
+    }
 
-    let n_f1 = {
+    {
         let mut rw = RegWriter::new(fs, 0x7c0);
         rw.push(0x15379, p.partial_eot.rsrc_spec);
         rw.push(0x15381, d.peot_va);
@@ -3439,12 +3735,10 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x15229, 0);
         rw.push(0x15319, d.partial_zls_ctrl);
         rw.push(0x15349, 0x0404_0404);
-        rw.count
-    };
-    put_u64(fs, 0x7c0 + 0x700, a.fs_desc_low_va + 0x7c0);
-    put_u32(fs, 0x7c0 + 0x708, ((n_f1 * 12) << 16) | n_f1);
+        rw.finish_hal200(a.fs_desc_low_va);
+    }
 
-    let n_f2 = {
+    {
         let mut rw = RegWriter::new(fs, 0xee0);
         rw.push(0x15379, p.partial_eot.rsrc_spec);
         rw.push(0x15381, d.peot_va);
@@ -3469,12 +3763,10 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x153d1, p.stencil_comp_base);
         rw.push(0x15319, d.partial_zls_reload);
         rw.push(0x15349, 0x0404_0404);
-        rw.count
-    };
-    put_u64(fs, 0xee0 + 0x700, a.fs_desc_low_va + 0xee0);
-    put_u32(fs, 0xee0 + 0x708, ((n_f2 * 12) << 16) | n_f2);
+        rw.finish_hal200(a.fs_desc_low_va);
+    }
 
-    let n_f3 = {
+    {
         let mut rw = RegWriter::new(fs, 0x1600);
         rw.push(0x15369, p.partial_bg.rsrc_spec);
         rw.push(0x15371, d.pbg_va);
@@ -3486,10 +3778,8 @@ pub(crate) fn encode_sksm_render_g17p(
         rw.push(0x153d1, p.stencil_comp_base);
         rw.push(0x15319, d.partial_zls_reload);
         rw.push(0x15349, 0x0404_0404);
-        rw.count
-    };
-    put_u64(fs, 0x1600 + 0x700, a.fs_desc_low_va + 0x1600);
-    put_u32(fs, 0x1600 + 0x708, ((n_f3 * 12) << 16) | n_f3);
+        rw.finish_hal200(a.fs_desc_low_va);
+    }
 
     put_u64(fs, 0x1d20, p.isp_dbias_base);
     put_u64(fs, 0x1d30, p.isp_scissor_base);
@@ -3522,7 +3812,7 @@ pub(crate) fn encode_sksm_render_g17p(
     put_u64(fs, 0x2148, a.fs_aux_stamp_va);
     put_u32(fs, 0x2150, a.stamp_val);
     put_u32(fs, 0x2154, a.fs_qid);
-    put_u32(fs, 0x215c, 1);
+    put_u32(fs, 0x215c, u32::from(!V25G83 || a.ordinal == 0));
     put_u64(
         fs,
         0x2160,
@@ -3532,7 +3822,7 @@ pub(crate) fn encode_sksm_render_g17p(
     put_u32(fs, 0x2170, a.ordinal as u32);
     put_u64(fs, 0x2198, a.timestamp_va);
     put_u64(fs, 0x21a0, a.timestamp_va + 8);
-    fs[0x21cc] = 0x53;
+    fs[0x21cc] = if V25G83 { 84 + fs_scs as u8 } else { 0x53 };
     put_u64(fs, 0x21ce, a.fl_ctrl_va);
     fs[0x21d6] = 1;
     put_u64(fs, 0x21d7, a.fs_status_va);
@@ -3543,9 +3833,9 @@ pub(crate) fn encode_sksm_render_g17p(
     fs[0x222d] = 1;
 
     (
-        [Some((0x060, 71 + ta_scs as u8)), None, None, None],
+        [Some((0x060, ta_first as u8)), None, None, None],
         [
-            Some((0x0a0, 86 + fs_scs as u8)),
+            Some((0x0a0, fs_first as u8)),
             Some((0x7c0, 16)),
             Some((0xee0, 23)),
             Some((0x1600, 10)),
@@ -3600,11 +3890,7 @@ impl G17pRenderDynamic {
             key: (u64::from(a.context_id) << 8) | u64::from(a.work_state_word & 0x3f),
             ta_completion: completion(a.ta_kick_ts),
             fs_completion: completion(a.fs_kick_ts),
-            sampler_max: if p.sampler_count == 0 {
-                0
-            } else {
-                p.sampler_count.saturating_add(1)
-            },
+            sampler_max: sampler_max(p.sampler_count),
             bg_va: d.bg_va,
             eot_va: d.eot_va,
             pbg_va: d.pbg_va,
@@ -3938,7 +4224,7 @@ pub(crate) fn encode_sksm_render_m5(
     put_u64(ta, 0x8ae, a.ta_aux_stamp_va);
     put_u32(ta, 0x8b6, a.stamp_val);
     put_u32(ta, 0x8ba, a.ta_qid);
-    put_u32(ta, 0x8be, 0);
+    put_u32(ta, 0x8be, a.render_channel);
     put_u64(ta, 0x8c6, v.ta_completion);
     put_u64(ta, 0x8ce, a.ta_ids & 0xffff_ffff);
     put_u64(ta, 0x8fe, a.timestamp_va);
@@ -4039,7 +4325,7 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x0a341, a.fs_ids);
         rw.push(0x1c838, u64::from(a.pb_slot));
         rw.push(0x1ca28, a.pm_scratch);
-        rw.push(0x0a741, 3);
+        rw.push(0x0a741, a.fs_aux_control);
         rw.push(0x10211, key);
         rw.push(0x10420, key);
         rw.push(0x14048, u64::from(a.fl_slot));
@@ -4228,7 +4514,7 @@ pub(crate) fn encode_sksm_render_m5(
     put_u64(fs, 0x2148, a.fs_aux_stamp_va);
     put_u32(fs, 0x2150, a.stamp_val);
     put_u32(fs, 0x2154, a.fs_qid);
-    put_u32(fs, 0x2158, 0);
+    put_u32(fs, 0x2158, a.render_channel);
     put_u64(fs, 0x2160, v.fs_completion);
     put_u64(fs, 0x2168, a.fs_ids & 0xffff_ffff);
     put_u64(fs, 0x2198, a.timestamp_va + 16);

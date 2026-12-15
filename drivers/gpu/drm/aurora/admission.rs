@@ -163,7 +163,7 @@ impl Job {
                 fence <- new_spinlock!(None),
                 dropped: AtomicBool::new(false),
             }),
-            GFP_KERNEL,
+            GFP_NOWAIT,
         )?))
     }
 
