@@ -673,11 +673,13 @@ static void brcmf_pcie_dar_log(struct brcmf_pciedev_info *devinfo,
 {
 	if (!devinfo->cto)
 		return;
-	brcmf_info("%s: DAR clk_ctl_st %#x powerctl %#x errlog %#x erraddr %#x\n", when,
-		   brcmf_pcie_read_pcie32(devinfo, BRCMF_PCIE_64_DAR_CLK_CTL_ST),
-		   brcmf_pcie_read_pcie32(devinfo, BRCMF_PCIE_64_DAR_POWERCTL),
-		   brcmf_pcie_read_pcie32(devinfo, BRCMF_PCIE_64_DAR_ERRLOG),
-		   brcmf_pcie_read_pcie32(devinfo, BRCMF_PCIE_64_DAR_ERRADDR));
+	dev_info(&devinfo->pdev->dev,
+		 "%s: DAR clk_ctl_st %#x powerctl %#x errlog %#x erraddr %#x\n",
+		 when,
+		 brcmf_pcie_read_pcie32(devinfo, BRCMF_PCIE_64_DAR_CLK_CTL_ST),
+		 brcmf_pcie_read_pcie32(devinfo, BRCMF_PCIE_64_DAR_POWERCTL),
+		 brcmf_pcie_read_pcie32(devinfo, BRCMF_PCIE_64_DAR_ERRLOG),
+		 brcmf_pcie_read_pcie32(devinfo, BRCMF_PCIE_64_DAR_ERRADDR));
 }
 
 static bool brcmf_pcie_cto_seen(struct brcmf_pciedev_info *devinfo)
