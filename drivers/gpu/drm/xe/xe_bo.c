@@ -4163,9 +4163,11 @@ int xe_bo_dumb_create(struct drm_file *file_priv,
 		      struct drm_mode_create_dumb *args)
 {
 	struct xe_device *xe = to_xe_device(dev);
+	struct pci_dev *pdev = to_pci_dev(xe->drm.dev);
 	struct xe_bo *bo;
 	uint32_t handle;
 	int err;
+	u32 flags;
 	u32 page_size = max_t(u32, PAGE_SIZE,
 		xe->info.vram_flags & XE_VRAM_FLAGS_NEED64K ? SZ_64K : SZ_4K);
 
@@ -4173,11 +4175,19 @@ int xe_bo_dumb_create(struct drm_file *file_priv,
 	if (err)
 		return err;
 
+	flags = XE_BO_FLAG_VRAM_IF_DGFX(xe_device_get_root_tile(xe)) |
+		XE_BO_FLAG_FORCE_WC | XE_BO_FLAG_NEEDS_CPU_ACCESS;
+	/*
+	 * Behind a non-posted LMEM BAR, allow unpinned dumb buffers to
+	 * migrate to system memory on CPU fault so userspace memset(0)
+	 * (dc zva on arm64) does not fault on Device-nGnRnE VRAM.
+	 */
+	if (IS_DGFX(xe) &&
+	    (pci_resource_flags(pdev, LMEM_BAR) & IORESOURCE_MEM_NONPOSTED))
+		flags |= XE_BO_FLAG_SYSTEM;
+
 	bo = xe_bo_create_user(xe, NULL, args->size,
-			       DRM_XE_GEM_CPU_CACHING_WC,
-			       XE_BO_FLAG_VRAM_IF_DGFX(xe_device_get_root_tile(xe)) |
-			       XE_BO_FLAG_FORCE_WC |
-			       XE_BO_FLAG_NEEDS_CPU_ACCESS, NULL);
+			       DRM_XE_GEM_CPU_CACHING_WC, flags, NULL);
 	if (IS_ERR(bo))
 		return PTR_ERR(bo);
 

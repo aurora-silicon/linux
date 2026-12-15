@@ -310,7 +310,7 @@ static const struct xe_device_desc dg1_desc = {
 	.has_heci_gscfi = 1,
 	.max_gt_per_tile = 1,
 	MULTI_LRC_MASK,
-	.require_force_probe = true,
+	.require_force_probe = IS_ENABLED(CONFIG_DRM_I915),
 	.va_bits = 48,
 	.vm_max_level = 3,
 };
@@ -341,7 +341,7 @@ static const struct xe_device_desc ats_m_desc = {
 	.dma_mask_size = 46,
 	.max_gt_per_tile = 1,
 	MULTI_LRC_MASK,
-	.require_force_probe = true,
+	.require_force_probe = IS_ENABLED(CONFIG_DRM_I915),
 
 	DG2_FEATURES,
 	.has_display = false,
@@ -354,7 +354,7 @@ static const struct xe_device_desc dg2_desc = {
 	.dma_mask_size = 46,
 	.max_gt_per_tile = 1,
 	MULTI_LRC_MASK,
-	.require_force_probe = true,
+	.require_force_probe = IS_ENABLED(CONFIG_DRM_I915),
 
 	DG2_FEATURES,
 	.has_display = true,

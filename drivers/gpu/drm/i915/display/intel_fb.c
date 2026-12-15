@@ -1640,7 +1640,7 @@ static void intel_fb_view_init(struct intel_display *display,
 
 	if (i915_gtt_view_is_remapped(&view->gtt) &&
 	    intel_fb_needs_pot_stride_remap(fb))
-		view->gtt.remapped.plane_alignment = SZ_2M / PAGE_SIZE;
+		view->gtt.remapped.plane_alignment = SZ_2M / SZ_4K;
 }
 
 bool intel_fb_supports_90_270_rotation(const struct intel_framebuffer *fb)
