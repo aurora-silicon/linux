@@ -580,6 +580,7 @@ struct apple_dart {
 	/* Resources reachable by a retained domain outlive device removal. */
 	bool retained;
 	bool retained_mtp;
+	bool retained_mtp_translated;
 	/* Cold ANE owns SID0 only; all other streams remain inherited. */
 	bool cold_ane;
 	u16 managed_sids;
@@ -5331,6 +5332,7 @@ static bool apple_dart_supports_cache_coherency(struct apple_dart *dart)
 	       !dart->managed_sids &&
 	       !dart->retained &&
 	       !dart->retained_mtp &&
+	       !dart->retained_mtp_translated &&
 	       !dart->live_mtp &&
 	       !dart->cold_ane &&
 	       !dart->isp_host &&
@@ -5421,8 +5423,9 @@ static int apple_dart_def_domain_type(struct device *dev)
 {
 	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
 
-	/* Retained radio and borrowed display streams require strict DMA. */
+	/* Retained radio, translated MTP, and borrowed display streams require strict DMA. */
 	if (cfg->stream_maps[0].dart->managed_sids ||
+	    cfg->stream_maps[0].dart->retained_mtp_translated ||
 	    apple_dart_has_borrowed(cfg->stream_maps[0].dart))
 		return IOMMU_DOMAIN_DMA;
 	if (cfg->stream_maps[0].dart->retained_mtp ||
@@ -6122,6 +6125,24 @@ static bool apple_dart_streams_bypassed(struct apple_dart *dart)
 		     (DART_T8110_TCR_BYPASS_DART | DART_T8110_TCR_TRANSLATE_ENABLE)) !=
 		    DART_T8110_TCR_BYPASS_DART ||
 		    (apple_dart_readl(dart, DART_TTBR(dart, sid, 0)) & dart->hw->ttbr_valid))
+			return false;
+	}
+	return true;
+}
+
+static bool apple_dart_streams_translated(struct apple_dart *dart)
+{
+	u32 want_tcr;
+	unsigned int sid;
+
+	if (dart->hw->type != DART_T8110 || dart->hw->gen3 || !dart->num_streams)
+		return false;
+	want_tcr = dart->hw->tcr_enabled |
+		   (dart->four_level ? dart->hw->tcr_4level : 0);
+	for (sid = 0; sid < dart->num_streams; sid++) {
+		if (apple_dart_readl(dart, DART_TCR(dart, sid)) != want_tcr ||
+		    !(apple_dart_readl(dart, DART_TTBR(dart, sid, 0)) &
+		      dart->hw->ttbr_valid))
 			return false;
 	}
 	return true;
@@ -7627,6 +7648,21 @@ params_done:
 		dev_info(dev, "Retaining the live T8132 MTP bypass\n");
 	}
 	if (!dart->retained_mtp && !dart->live_mtp &&
+	    !dart->locked && !tunneled &&
+	    dart->hw->type == DART_T8110 && !dart->hw->gen3 &&
+	    apple_dart_has_live_rtkit_client(dev->of_node) &&
+	    apple_dart_streams_translated(dart)) {
+		/*
+		 * The boot loader left a live coprocessor translating through
+		 * reserved page tables (for example on DART v2.4 blocks that
+		 * reject TCR bypass writes). Preserve those tables through
+		 * probe so the IOMMU core can map the client's direct regions
+		 * into Linux's paging domain and atomically replace TTBR.
+		 */
+		dart->retained_mtp_translated = true;
+		dev_info(dev, "Retaining live translated coprocessor tables until DMA attach\n");
+	}
+	if (!dart->retained_mtp && !dart->retained_mtp_translated && !dart->live_mtp &&
 	    dart->hw->type == DART_T8110 && !dart->hw->gen3 &&
 	    dart->version >= 0x0204 &&
 	    apple_dart_has_live_rtkit_client(dev->of_node)) {
@@ -7711,7 +7747,9 @@ params_done:
 		}
 		/* ENABLE is write-one-to-set; no foreign stream changes state. */
 		apple_dart_writel(dart, dart->managed_sids, dart->hw->enable_streams);
-	} else if (!dart->locked && !dart->retained_mtp && !dart->live_mtp && !dart->preserve_display) {
+	} else if (!dart->locked && !dart->retained_mtp &&
+		   !dart->retained_mtp_translated && !dart->live_mtp &&
+		   !dart->preserve_display) {
 		ret = apple_dart_hw_reset(dart);
 		if (ret)
 			goto err_clk_disable;
@@ -7794,7 +7832,8 @@ params_done:
 	 * Not for a cold ANE DART: ANE_SYS goes off while the ANE has no client,
 	 * as on macOS, instead of staying on until the next system sleep.
 	 */
-	if (!dart->retained_mtp && !dart->managed_sids && !apple_dart_has_borrowed(dart))
+	if (!dart->retained_mtp && !dart->retained_mtp_translated &&
+	    !dart->managed_sids && !apple_dart_has_borrowed(dart))
 		pm_runtime_put(dev);
 
 	dev_dbg(
@@ -7995,7 +8034,8 @@ static void apple_dart_remove(struct platform_device *pdev)
 	 * A command issued then never completes. The next probe resets the
 	 * block after that clock is running again.
 	 */
-	if (!dart->locked && !dart->retained_mtp && !dart->live_mtp &&
+	if (!dart->locked && !dart->retained_mtp &&
+	    !dart->retained_mtp_translated && !dart->live_mtp &&
 	    !READ_ONCE(dart->commands_gated) && !READ_ONCE(dart->pmp_wake_gated)) {
 		if (pm_runtime_resume_and_get(&pdev->dev) >= 0) {
 			apple_dart_hw_reset(dart);

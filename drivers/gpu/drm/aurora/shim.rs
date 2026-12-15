@@ -186,6 +186,13 @@ extern "C" {
         timeline: *mut c_void, node: *mut c_void, syncobj: *mut bindings::drm_syncobj,
         fence: *mut bindings::dma_fence, point: u64,
     );
+    fn aurora_shim_backlog_pool_alloc() -> *mut c_void;
+    fn aurora_shim_backlog_pool_destroy(pool: *mut c_void);
+    fn aurora_shim_backlog_alloc_pooled(
+        pool: *mut c_void, fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void,
+        util_min: u32,
+    ) -> *mut c_void;
+    #[cfg(CONFIG_KUNIT = "y")]
     fn aurora_shim_backlog_alloc(
         fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void, util_min: u32,
     ) -> *mut c_void;
@@ -1059,7 +1066,34 @@ pub(crate) fn fence_error(fence: *mut bindings::dma_fence) -> i32 {
     unsafe { (*fence).error }
 }
 
-pub(crate) struct Backlog(core::ptr::NonNull<c_void>);
+pub(crate) struct BacklogPool(core::ptr::NonNull<c_void>);
+
+// SAFETY: `aurora_backlog_pool` serializes all pool operations with its internal mutex.
+unsafe impl Send for BacklogPool {}
+// SAFETY: `aurora_backlog_pool` serializes all pool operations with its internal mutex.
+unsafe impl Sync for BacklogPool {}
+
+impl BacklogPool {
+    pub(crate) fn new() -> Result<Self> {
+        // SAFETY: allocates a pool object freed in `Drop`.
+        core::ptr::NonNull::new(unsafe { aurora_shim_backlog_pool_alloc() })
+            .map(Self)
+            .ok_or(ENOMEM)
+    }
+}
+
+impl Drop for BacklogPool {
+    fn drop(&mut self) {
+        // SAFETY: every `Backlog` that borrowed this pool holds an `Arc<BacklogPool>` and has
+        // already stopped and released its worker before this runs.
+        unsafe { aurora_shim_backlog_pool_destroy(self.0.as_ptr()) }
+    }
+}
+
+pub(crate) struct Backlog {
+    raw: core::ptr::NonNull<c_void>,
+    _pool: Option<kernel::sync::Arc<BacklogPool>>,
+}
 
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn backlog_selftest() -> Result<(i32, i32, i32, i32)> {
@@ -1079,6 +1113,7 @@ impl Backlog {
         Self::new_with_util_min(fn_cb, ctx, 0)
     }
 
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new_with_util_min(
         fn_cb: unsafe extern "C" fn(*mut c_void),
         ctx: *mut c_void,
@@ -1086,23 +1121,41 @@ impl Backlog {
     ) -> Option<Self> {
         // SAFETY: the caller keeps `ctx` valid until `stop` returns.
         core::ptr::NonNull::new(unsafe { aurora_shim_backlog_alloc(fn_cb, ctx, util_min) })
-            .map(Self)
+            .map(|raw| Self { raw, _pool: None })
+    }
+
+    pub(crate) fn new_pooled(
+        pool: &kernel::sync::Arc<BacklogPool>,
+        fn_cb: unsafe extern "C" fn(*mut c_void),
+        ctx: *mut c_void,
+        util_min: u32,
+    ) -> Option<Self> {
+        // SAFETY: `pool` stays alive via `_pool: Some(pool.clone())` until after
+        // `aurora_shim_backlog_stop` returns in `Drop`, and the caller keeps `ctx` valid until
+        // `Drop`.
+        core::ptr::NonNull::new(unsafe {
+            aurora_shim_backlog_alloc_pooled(pool.0.as_ptr(), fn_cb, ctx, util_min)
+        })
+        .map(|raw| Self {
+            raw,
+            _pool: Some(pool.clone()),
+        })
     }
 
     pub(crate) fn kick(&self) {
         // SAFETY: a live backlog object.
-        unsafe { aurora_shim_backlog_kick(self.0.as_ptr()) }
+        unsafe { aurora_shim_backlog_kick(self.raw.as_ptr()) }
     }
 
     pub(crate) fn as_raw(&self) -> *mut c_void {
-        self.0.as_ptr()
+        self.raw.as_ptr()
     }
 
     pub(crate) fn arm(&self, slot: u32, fence: &kernel::dma_fence::Fence) -> bool {
         // SAFETY: a live backlog object; `fence` holds a reference.
         unsafe {
             aurora_shim_backlog_arm(
-                self.0.as_ptr(),
+                self.raw.as_ptr(),
                 slot,
                 kernel::dma_fence::RawDmaFence::raw(fence),
             )
@@ -1198,10 +1251,11 @@ impl Drop for MemCgroup {
 
 impl Drop for Backlog {
     fn drop(&mut self) {
-        // SAFETY: a live backlog object, stopped first so nothing runs or calls back after.
+        // SAFETY: a live backlog object, stopped first so nothing runs or calls back after;
+        // `_pool` drops after this body finishes, keeping the pool alive across `stop`.
         unsafe {
-            aurora_shim_backlog_stop(self.0.as_ptr());
-            aurora_shim_backlog_free(self.0.as_ptr());
+            aurora_shim_backlog_stop(self.raw.as_ptr());
+            aurora_shim_backlog_free(self.raw.as_ptr());
         }
     }
 }
