@@ -4136,7 +4136,7 @@ impl Firmware {
         vm: &Arc<crate::vm::Vm>,
         usc_exec_base: u64,
         decoded: &crate::ring::DecodedCmd,
-    ) -> Result {
+    ) -> Result<crate::fence::FwTimes> {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
         rt.submit_compute_sync(vm, usc_exec_base, decoded, &self.crashed)
     }
@@ -4146,7 +4146,7 @@ impl Firmware {
         vm: &Arc<crate::vm::Vm>,
         usc_exec_base: u64,
         decoded: &crate::ring::DecodedCmd,
-    ) -> Result {
+    ) -> Result<crate::fence::FwTimes> {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
         rt.submit_render_sync(vm, usc_exec_base, decoded, &self.crashed)
     }

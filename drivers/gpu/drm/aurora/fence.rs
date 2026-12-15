@@ -119,6 +119,15 @@ impl TsDropNode {
     pub(crate) fn new(writes: KVec<TimestampWrite>) -> Result<KBox<Self>> {
         Ok(KBox::new(Self { writes, next: None }, GFP_KERNEL)?)
     }
+
+    /// Writes the user timestamps of a command that retired at `retired_ns` with the firmware
+    /// stamps `fw_times` ([`FwTimes::user_ns`]).
+    pub(crate) fn publish(&self, fw_times: FwTimes, retired_ns: u64) {
+        let ns = fw_times.user_ns(fw_times.words().as_ref(), retired_ns);
+        for tw in self.writes.iter() {
+            tw.write_hardirq(ns[tw.which]);
+        }
+    }
 }
 
 pub(crate) struct TsDropList {
@@ -161,6 +170,10 @@ pub(crate) enum FwTimes {
     M5Render(*const u64),
     ClassicCompute(*const u8),
     ClassicRender(*const u8),
+    /// Tier 3 stamps, read by the host once the command completed: compute start/end, or
+    /// vertex start/end and fragment start/end.
+    Tier3Compute([u64; 2]),
+    Tier3Render([u64; 4]),
 }
 
 impl FwTimes {
@@ -168,14 +181,15 @@ impl FwTimes {
         let stage_ok = |s: u64, e: u64| s != 0 && e >= s;
         match self {
             Self::None => [false, false],
-            Self::M5Compute(_) | Self::G17pCompute(_) | Self::ClassicCompute(_) => {
-                [stage_ok(t[0], t[1]), false]
-            }
+            Self::M5Compute(_)
+            | Self::G17pCompute(_)
+            | Self::ClassicCompute(_)
+            | Self::Tier3Compute(_) => [stage_ok(t[0], t[1]), false],
             Self::G17pRender(_) => {
                 let ok = stage_ok(t[0], t[1]) && stage_ok(t[2], t[3]);
                 [ok, ok]
             }
-            Self::M5Render(_) | Self::ClassicRender(_) => {
+            Self::M5Render(_) | Self::ClassicRender(_) | Self::Tier3Render(_) => {
                 [stage_ok(t[0], t[1]), stage_ok(t[2], t[3])]
             }
         }
@@ -183,9 +197,13 @@ impl FwTimes {
 
     fn valid(self, t: &[u64; 4]) -> bool {
         match (self, self.stages(t)) {
-            (Self::M5Compute(_) | Self::G17pCompute(_) | Self::ClassicCompute(_), [first, _]) => {
-                first
-            }
+            (
+                Self::M5Compute(_)
+                | Self::G17pCompute(_)
+                | Self::ClassicCompute(_)
+                | Self::Tier3Compute(_),
+                [first, _],
+            ) => first,
             (_, [first, fragment]) => first && fragment,
         }
     }
@@ -216,7 +234,9 @@ impl FwTimes {
         let stage_ok = |s: u64, e: u64| s != 0 && e >= s;
         match self {
             Self::None | Self::M5Compute(_) => false,
-            Self::G17pCompute(_) | Self::ClassicCompute(_) => stage_ok(t[0], t[1]),
+            Self::G17pCompute(_) | Self::ClassicCompute(_) | Self::Tier3Compute(_) => {
+                stage_ok(t[0], t[1])
+            }
             _ => stage_ok(t[2], t[3]),
         }
     }
@@ -224,9 +244,10 @@ impl FwTimes {
     fn words(self) -> Option<[u64; 4]> {
         let (p, offs, cached): (*const u8, &[usize], bool) = match self {
             Self::None => return None,
-            Self::M5Compute([start, end]) | Self::G17pCompute([start, end]) => {
-                return Some([start, end, 0, 0]);
-            }
+            Self::M5Compute([start, end])
+            | Self::G17pCompute([start, end])
+            | Self::Tier3Compute([start, end]) => return Some([start, end, 0, 0]),
+            Self::Tier3Render(t) => return Some(t),
             Self::G17pRender(p) => (p.cast(), &[0, 8], false),
             Self::M5Render(p) => (p.cast(), &[0, 8, 0x10, 0x18], false),
             Self::ClassicCompute(p) => (p, &[0, 8], true),

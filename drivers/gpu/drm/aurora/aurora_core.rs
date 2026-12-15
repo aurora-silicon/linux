@@ -5682,7 +5682,11 @@ mod tests {
         let (ts, fs, fe) = (24_000_000 - 4_800, 24_000_000, 24_002_400);
         let (te, ret, mid) = (fs - 1_200, ns(fe) + 5_000, ns(ts) + 1_000);
         let fb = [ns(fs), ns(fs), ns(fs), ns(fe)];
-        for r in [FwTimes::M5Render(null), FwTimes::ClassicRender(null.cast())] {
+        for r in [
+            FwTimes::M5Render(null),
+            FwTimes::ClassicRender(null.cast()),
+            FwTimes::Tier3Render([0; 4]),
+        ] {
             let g = chk(r, &[ts, 0, fs, fe], ret, [ns(ts), ns(fs), ns(fs), ns(fe)]);
             eqs!(g[3] - g[2] => 100_000, g[3] - g[0] => 300_000);
             chk(r, &[ts, 0, fs, fe], mid, [ns(ts), mid, ns(fs), ns(fe)]);
@@ -5707,7 +5711,7 @@ mod tests {
         ] { eqs!(g17p.user_ns(Some(&raw), ret) => want); }
         for comp in [
             FwTimes::M5Compute([0, 0]), FwTimes::G17pCompute([0, 0]),
-            FwTimes::ClassicCompute(null.cast()),
+            FwTimes::ClassicCompute(null.cast()), FwTimes::Tier3Compute([0, 0]),
         ] {
             for (raw, want) in [
                 ([fs, fe, 0, 0], [ns(fs), ns(fe)]),

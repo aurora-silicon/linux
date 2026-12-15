@@ -20,6 +20,7 @@ use kernel::uapi;
 
 use crate::abi::{put_u16, put_u32, put_u64};
 use crate::chip::{ChipSpec, Topology, PAGE_SIZE};
+use crate::fence::FwTimes;
 use crate::fw::{FwObj, FwPool};
 use crate::regs;
 use crate::ring::DecodedCmd;
@@ -107,6 +108,14 @@ fn wr32_vol(base: *mut u8, off: usize, val: u32) {
 fn wr64_vol(base: *mut u8, off: usize, val: u64) {
     // SAFETY: caller ensures `off + 8` lies within the live WC FwObj allocation.
     unsafe { core::ptr::write_volatile(base.add(off).cast::<u64>(), val.to_le()) };
+}
+
+/// The start/end stamps the firmware wrote through a command's `timestamps` pointers at `base`.
+fn stamp_pair(base: *mut u8) -> [u64; 2] {
+    shim::dsb_ld();
+    core::array::from_fn(|i| {
+        u64::from(rd32_vol(base, 8 * i)) | (u64::from(rd32_vol(base, 8 * i + 4)) << 32)
+    })
 }
 
 fn slice_mut(obj: &FwObj) -> &mut [u8] {
@@ -1400,7 +1409,7 @@ impl Tier3Runtime {
         usc_exec_base: u64,
         decoded: &DecodedCmd,
         crashed: &AtomicI32,
-    ) -> Result {
+    ) -> Result<FwTimes> {
         if !self.healthy.load(Ordering::Acquire) {
             if !self.raw_dev.is_null() {
                 // SAFETY: `raw_dev` is live for the lifetime of `Tier3Runtime`.
@@ -1415,9 +1424,7 @@ impl Tier3Runtime {
         let vm_asid = vm.asid();
         let vm_uid = vm.uid();
         let c = &decoded.compute;
-        /* User timestamps live in TTB0; keep zero until TTB1 timestamp mapping is wired. */
-        let user_ts = [0u64; 2];
-        let (slot, stamp_val, trk_cpu, cur_cpu, head_at_sub) = {
+        let (slot, stamp_val, trk_cpu, cur_cpu, ts_cpu, head_at_sub) = {
             let mut s = self.submit.lock();
             if !s.mapped_comp_vms.iter().any(|&u| u == vm_uid) {
                 if let Err(e) =
@@ -1499,6 +1506,8 @@ impl Tier3Runtime {
             let trk_cpu = unsafe { s.comp_pool.tracking.cpu.add(off.tracking) };
             // SAFETY: as above.
             let cur_cpu = unsafe { s.comp_pool.cursors.cpu.add(off.cursor) };
+            // SAFETY: `off.stamps` lies within the `stamps` allocation.
+            let ts_cpu = unsafe { s.comp_pool.stamps.cpu.add(off.stamps) };
 
             let cmd_va = s.comp_pool.commands.gpu_va + off.command as u64;
             let stream_va = s.comp_pool.streams.gpu_va + off.stream as u64;
@@ -1511,6 +1520,7 @@ impl Tier3Runtime {
                 .fill(0);
             slice_mut(&s.comp_pool.cursors)[off.cursor..off.cursor + v27_2_abi::CURSOR_STRIDE]
                 .fill(0);
+            slice_mut(&s.comp_pool.stamps)[off.stamps..off.stamps + 16].fill(0);
             slice_mut(&s.comp_pool.tracking)
                 [off.tracking + 8..off.tracking + v27_2_abi::TRACKING_STRIDE]
                 .fill(0);
@@ -1533,7 +1543,9 @@ impl Tier3Runtime {
                 usc_base: usc_exec_base,
                 preempt: TIER3_COMP_PREEMPT_LOWER_BASE,
                 preempt1: s.comp_pool.preempt1,
-                user_timestamps: user_ts,
+                /* The firmware writes no user memory: the host publishes the user timestamps
+                 * from the stamps at `timestamps` once the command completed. */
+                user_timestamps: [0; 2],
                 helper_binary: 0,
                 helper_data: 0,
                 helper_config: 0,
@@ -1584,7 +1596,7 @@ impl Tier3Runtime {
                 s.comp_pool.state.retire(slot, true);
                 return Err(e);
             }
-            (slot, stamp_val, trk_cpu, cur_cpu, head)
+            (slot, stamp_val, trk_cpu, cur_cpu, ts_cpu, head)
         };
 
         let res = self.wait_cond(5000, crashed, || {
@@ -1633,15 +1645,16 @@ impl Tier3Runtime {
                 );
             }
         }
-        let acked = res.is_ok() && self.retire_tracking_pair(trk_cpu, cur_cpu, crashed);
+        let fw_times = res.map(|()| FwTimes::Tier3Compute(stamp_pair(ts_cpu)));
+        let acked = fw_times.is_ok() && self.retire_tracking_pair(trk_cpu, cur_cpu, crashed);
         let mut s = self.submit.lock();
         if s.comp_slot_stamp[slot] == stamp_val {
-            if res.is_ok() {
+            if fw_times.is_ok() {
                 s.comp_slot_stamp[slot] = 0;
             }
             s.comp_pool.state.retire(slot, !acked);
         }
-        res
+        fw_times
     }
 
     /// Submit one decoded UAPI render command (TA + 3D pair) on Tier 3 firmware 27.2.
@@ -1651,7 +1664,7 @@ impl Tier3Runtime {
         usc_exec_base: u64,
         decoded: &DecodedCmd,
         crashed: &AtomicI32,
-    ) -> Result {
+    ) -> Result<FwTimes> {
         if !self.healthy.load(Ordering::Acquire) {
             return Err(ENODEV);
         }
@@ -1685,11 +1698,12 @@ impl Tier3Runtime {
             SceneScratchLayout::compute(&t_out, 1, [0x540, 0x280, preempt3], None)
                 .map_err(|_| EINVAL)?;
 
-        /* User timestamps live in TTB0; keep zero until TTB1 timestamp mapping is wired. */
+        /* The firmware writes no user memory: the host publishes the user timestamps from the
+         * stamps at each pass's `timestamps` once the render completed. */
         let vtx_ts = [0u64; 2];
         let frag_ts = [0u64; 2];
 
-        let (fs_stamp, tok, ta_trk_cpu, ta_cur_cpu, fs_trk_cpu, fs_cur_cpu) = {
+        let (fs_stamp, tok, ta_trk_cpu, ta_cur_cpu, fs_trk_cpu, fs_cur_cpu, ta_ts, fs_ts) = {
             let mut s = self.submit.lock();
             let bidx = s.render.next_buf;
             if !Self::try_reap_tracking_pair(
@@ -1761,6 +1775,10 @@ impl Tier3Runtime {
             let ta_cur_cpu = s.render.ta[bidx].cursor.cpu;
             let fs_trk_cpu = s.render.fs[bidx].tracking.cpu;
             let fs_cur_cpu = s.render.fs[bidx].cursor.cpu;
+            let ta_ts_cpu = s.render.ta[bidx].timestamps.cpu;
+            let fs_ts_cpu = s.render.fs[bidx].timestamps.cpu;
+            slice_mut(&s.render.ta[bidx].timestamps)[..16].fill(0);
+            slice_mut(&s.render.fs[bidx].timestamps)[..16].fill(0);
             let scene27_va = s.render.meta[bidx].scene.gpu_va;
             let info_va = s.render.pb.pb_info.gpu_va;
             let control_word_va = if !self.layout.render.scene_control_words.is_empty() {
@@ -2098,7 +2116,7 @@ impl Tier3Runtime {
                 s.render.pb_slots.release(tok);
                 return Err(e);
             }
-            (fs_stamp, tok, ta_trk_cpu, ta_cur_cpu, fs_trk_cpu, fs_cur_cpu)
+            (fs_stamp, tok, ta_trk_cpu, ta_cur_cpu, fs_trk_cpu, fs_cur_cpu, ta_ts_cpu, fs_ts_cpu)
         };
 
         let res = self.wait_cond(5000, crashed, || {
@@ -2150,19 +2168,23 @@ impl Tier3Runtime {
                 );
             }
         }
-        if res.is_ok() {
+        let fw_times = res.map(|()| {
+            let ([ta0, ta1], [fs0, fs1]) = (stamp_pair(ta_ts), stamp_pair(fs_ts));
+            FwTimes::Tier3Render([ta0, ta1, fs0, fs1])
+        });
+        if fw_times.is_ok() {
             let _ = self.retire_tracking_pair(ta_trk_cpu, ta_cur_cpu, crashed);
             let _ = self.retire_tracking_pair(fs_trk_cpu, fs_cur_cpu, crashed);
         }
         {
             let mut s = self.submit.lock();
-            if res.is_err() {
+            if fw_times.is_err() {
                 s.render.pb_initialized = false;
             }
             s.render.active_render_vm = None;
             s.render.pb_slots.release(tok);
         }
-        res
+        fw_times
     }
 
     /// Service incoming RX event records (Stamp, TVB Grow, Fault, Timeout) and

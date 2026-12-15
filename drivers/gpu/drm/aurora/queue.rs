@@ -5922,14 +5922,10 @@ impl Queue {
             if let Err(e) = pushed { return self.kick_failed(e, resumed, outputs, out); }
         }
         let _pool_claim = self.claim_g17p_comp_pool();
-        /* Tier 3 submits synchronously and stamps no timestamps of its own. */
-        let mut prepared_ts = if self.spec.is_tier3() {
-            KVec::new()
-        } else {
-            match self.mem.charging(|| self.prepare_kick_unlocked(ddev, prod_bytes)) {
-                Ok(ts) => ts,
-                Err(e) => return self.kick_failed(e, resumed, outputs, out),
-            }
+        let prepared = self.mem.charging(|| self.prepare_kick_unlocked(ddev, prod_bytes));
+        let mut prepared_ts = match prepared {
+            Ok(ts) => ts,
+            Err(e) => return self.kick_failed(e, resumed, outputs, out),
         };
         self.kick_core(
             ddev, Some(prod_bytes), no_query_access, &mut fw_waits, waits, inputs, &mut prepared_ts,
@@ -7339,10 +7335,11 @@ impl Queue {
     /// Tier 3 (G13/G14 firmware 27.2): decode the ring and submit each command synchronously
     /// through the Tier 3 runtime (`Tier3Runtime::submit_*_sync`). It keeps no backlog, so a
     /// pass without a submission is idle, and the KICK's outputs get an already-signalled fence
-    /// once every command has completed.
+    /// once every command has completed and its user timestamps are written.
     fn kick_tier3(
         &self, ring_prod: Option<u32>, waits: KVec<Fence>, inputs: KVec<Fence>,
-        outputs: &mut KickOutputs, out: &mut OutFenceLease<'_>,
+        prepared_ts: &[(u32, KBox<TsDropNode>)], outputs: &mut KickOutputs,
+        out: &mut OutFenceLease<'_>,
     ) -> Result<Next> {
         let Some(prod_bytes) = ring_prod else {
             return Ok(TIER3_EMPTY_BACKLOG_NEXT);
@@ -7440,14 +7437,21 @@ impl Queue {
             let r = match u32::from(cmd.pkt_type) {
                 x if x == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE => {
                     any_submitted = true;
-                    self.fw.submit_tier3_compute(&self.vm, usc_base, cmd)
+                    self.fw.submit_tier3_compute(&self.vm, usc_base, cmd).map(Some)
                 }
                 x if x == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER => {
                     any_submitted = true;
-                    self.fw.submit_tier3_render(&self.vm, usc_base, cmd)
+                    self.fw.submit_tier3_render(&self.vm, usc_base, cmd).map(Some)
                 }
-                _ => Ok(()),
+                _ => Ok(None),
             };
+            /* The command completed: publish its user timestamps before the kick returns. */
+            if let (Ok(Some(fw_times)), Some((_, ts))) =
+                (r, prepared_ts.iter().find(|(end, _)| *end == cmd.end_cons))
+            {
+                let now = shim::counter_to_ns(shim::timer_counter(), shim::timer_freq());
+                ts.publish(fw_times, now);
+            }
             if let Err(e) = r {
                 failed_pkt = cmd.pkt_type;
                 exec_res = Err(e);
@@ -7483,7 +7487,7 @@ impl Queue {
         out: &mut OutFenceLease<'_>, resumed: bool,
     ) -> Result<Next> {
         if self.spec.is_tier3() {
-            return self.kick_tier3(ring_prod, waits, inputs, outputs, out);
+            return self.kick_tier3(ring_prod, waits, inputs, prepared_ts, outputs, out);
         }
         let wait_ms = self.wait_timeout_ms();
         let mut db = KickDoorbells::new(&*self.fw);
@@ -9166,6 +9170,20 @@ impl Queue {
         let is_m5 = self.spec.is_m5_family();
         let compute_pkt = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
         let mut cons = cons_start;
+        let mut prepared_ts: KVec<(u32, KBox<TsDropNode>)> = KVec::new();
+        if self.spec.is_tier3() {
+            /* Tier 3 plans nothing ahead: resolve the timestamps of the commands as
+             * `kick_tier3` decodes them. */
+            while let Some((cmd, is_nop)) = ring::read_next(
+                ring_view, ring_mask, &mut cons, prod_bytes, &mut pkt_buf, &render_limits, None,
+            )? {
+                if is_nop { continue; }
+                if let Some(writes) = self.resolve_timestamps(&cmd, cmd.pkt_type == compute_pkt)? {
+                    prepared_ts.push((cmd.end_cons, writes), GFP_KERNEL)?;
+                }
+            }
+            return Ok(prepared_ts);
+        }
         let mut cmd_count = 0usize;
         let mut computes = false;
         let mut channels = self.spec.compute_channels();
@@ -9180,7 +9198,6 @@ impl Queue {
         let mut need_g17p_mesh = false;
         let mut need_m5_mesh = false;
         let mut large_m5_render = false;
-        let mut prepared_ts: KVec<(u32, KBox<TsDropNode>)> = KVec::new();
         while let Some((cmd, is_nop)) = ring::read_next(
             ring_view, ring_mask, &mut cons, prod_bytes, &mut pkt_buf, &render_limits,
             compute_resources.as_ref(),
