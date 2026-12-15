@@ -19020,6 +19020,7 @@ static struct platform_driver apple_platform_driver = {
 		.name = "apple-dcp",
 		.dev_groups = dcp_peer_probe_groups,
 		.of_match_table	= of_match,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.pm = pm_sleep_ptr(&dcp_platform_pm_ops),
 	},
 };

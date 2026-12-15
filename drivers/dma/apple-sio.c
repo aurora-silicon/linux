@@ -3762,6 +3762,7 @@ static struct platform_driver apple_sio_driver = {
 	.driver = {
 		.name = "apple-sio",
 		.of_match_table = sio_of_match,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.pm             = pm_ptr(&sio_pm_ops),
 	},
 	.probe = sio_probe,
