@@ -424,7 +424,7 @@ impl ComputeSlot {
             barrier: cmds.barrier.clone(),
             context_store: alloc(
                 o,
-                0x40000,
+                fw_factory.compute_layout().context_store_size,
                 sh,
                 Client::nc(state + client::COMPUTE_CONTEXT_OFF),
                 0,
@@ -454,7 +454,12 @@ impl ComputeSlot {
     /// Unit `k` sharing its VM's [`super::resources::SharedComputeUma`] descriptor and pool.
     /// Keeps no reference to any specific UMA slot so the VM can migrate on quarantine without
     /// rebuilding per-unit arenas.
-    pub(crate) fn new_shared_in(o: &mut Objects, k: u64, cmds: &UnitCmds) -> Result<Self> {
+    pub(crate) fn new_shared_in(
+        o: &mut Objects,
+        fw_factory: &Factory,
+        k: u64,
+        cmds: &UnitCmds,
+    ) -> Result<Self> {
         let sh = Class::Shared;
         Ok(Self {
             its: alloc(o, 16, sh, None, 0, false)?,
@@ -471,7 +476,7 @@ impl ComputeSlot {
             barrier: cmds.barrier.clone(),
             context_store: alloc(
                 o,
-                0x40000,
+                fw_factory.compute_layout().context_store_size,
                 sh,
                 Client::nc(client::compute_context(k)),
                 0,
@@ -499,7 +504,7 @@ impl ComputeSlot {
         }
         self.seq.fill(0, 0, 0x300)?;
         self.aux.fill(0, 0, 0x4000)?;
-        self.context_store.fill(0, 0, 0x40000)?;
+        self.context_store.fill(0, 0, self.context_store.size)?;
         self.preempt.fill(0, 0, 0x4000)
     }
 }
