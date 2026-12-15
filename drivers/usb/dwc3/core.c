@@ -2651,6 +2651,7 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
 		    (!device_may_wakeup(dwc->dev) || dwc->needs_full_reinit ||
 		     (dwc->xhci_run_in_s2idle && pm_suspend_via_firmware()))) {
 			dwc3_core_exit(dwc);
+			dwc->host_core_exited = true;
 			break;
 		}
 
@@ -2713,10 +2714,12 @@ static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg)
 		break;
 	case DWC3_GCTL_PRTCAP_HOST:
 		if (!PMSG_IS_AUTO(msg) &&
-		    (!device_may_wakeup(dwc->dev) || dwc->needs_full_reinit)) {
+		    (dwc->host_core_exited || !device_may_wakeup(dwc->dev) ||
+		     dwc->needs_full_reinit)) {
 			ret = dwc3_core_init_for_resume(dwc);
 			if (ret)
 				return ret;
+			dwc->host_core_exited = false;
 			dwc3_set_prtcap(dwc, DWC3_GCTL_PRTCAP_HOST, true);
 			break;
 		}
