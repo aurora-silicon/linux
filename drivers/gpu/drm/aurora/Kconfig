@@ -28,3 +28,13 @@ config DRM_AURORA
 	  fence retirement.
 
 	  If compiled as a module, it will be called drm_aurora.
+
+config DRM_AURORA_KUNIT_TEST
+	bool "KUnit tests for Aurora GPU sleep" if !KUNIT_ALL_TESTS
+	depends on DRM_AURORA && KUNIT=y && APPLE_SOC_SLEEP
+	default KUNIT_ALL_TESTS
+	help
+	  Check GPU domain and mailbox counts without accessing hardware.
+	  Verify that failures in either firmware instance, the PMP request
+	  or the power-domain transition preserve the first negative errno.
+	  The tests run as part of the Aurora driver. If unsure, say N.
