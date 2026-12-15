@@ -1657,6 +1657,7 @@ void dcp_panel_read_dimensions(struct apple_dcp *dcp, struct device_node *panel_
 	of_property_read_u32(panel_np, "width-mm", &dcp->panel.width_mm);
 	/* Read the full height first: adj-height-mm is optional. */
 	of_property_read_u32(panel_np, "height-mm", &dcp->panel.height_mm);
+	dcp->panel.full_height_mm = dcp->panel.height_mm;
 	/* The notch-free geometry's height (dcp-notch.h); optional. */
 	dcp->panel.adj_height_mm = 0;
 	of_property_read_u32(panel_np, "adj-height-mm", &dcp->panel.adj_height_mm);
@@ -1676,7 +1677,7 @@ static void dcp_panel_read_adt(struct apple_dcp *dcp)
 		/* The J616s panel kept the product code it was first published with. */
 		.identity = { .manufacturer = "APP", .product = desktop ? 0x0616 : 0 },
 		.width_mm = dcp->panel.width_mm,
-		.height_mm = dcp->panel.height_mm,
+		.height_mm = dcp->panel.full_height_mm ?: dcp->panel.height_mm,
 	};
 	struct device_node *np;
 	const char *label;
@@ -1705,6 +1706,7 @@ static void dcp_panel_read_adt(struct apple_dcp *dcp)
 	 * the notch hidden the modes are trimmed, so keep OF's adj-height-mm.
 	 */
 	dcp->panel.width_mm = panel.width_mm;
+	dcp->panel.full_height_mm = panel.height_mm;
 	if (!dcp->notch_height)
 		dcp->panel.height_mm = panel.height_mm;
 	if (dcp->panel_identity)
@@ -9118,6 +9120,19 @@ static u8 dcp_dart_dma_bits(struct device_node *np)
 	return clamp_t(u8, fls64(end), 32, 48);
 }
 
+/*
+ * J516c, 27.2: DISP_FE is the leaf, while the two retention words still
+ * belong to DISP_CPU.
+ */
+static const struct dcp_s2r_layout dcp_s2r_t6031 = {
+	.disp_cpu = 0x2a0,
+	.disp_fe = 0x298,
+	.disp_sys = 0x200,
+	.ret_ff = 0xa1c,
+	.ret_mem = 0xa40,
+	.fe_first = true,
+};
+
 static void dcp_apply_dt_profile(struct apple_dcp *dcp)
 {
 	struct device_node *np = dcp->dev->of_node;
@@ -9429,14 +9444,18 @@ static u32 dcp_coproc_assert_run(struct apple_dcp *dcp)
  */
 static void dcp_read_notch(struct apple_dcp *dcp)
 {
-	of_property_read_u32(dcp->dev->of_node, "apple,notch-height", &dcp->notch_rows);
+	struct device_node *np = dcp->dev->of_node;
+	struct dcp_panel_geometry geo = {};
+	int n;
+
+	of_property_read_u32(np, "apple,notch-height", &dcp->notch_rows);
 	dcp->notch_rows = min_t(u32, dcp->notch_rows, MAX_NOTCH_HEIGHT);
 	dcp->camera_above_active_area = !dcp->notch_rows &&
-		of_property_read_bool(dcp->dev->of_node, "apple,panel-camera-above-active-area");
-	if (of_property_count_u32_elems(dcp->dev->of_node, "apple,panel-cutout") == 8) {
+		of_property_read_bool(np, "apple,panel-camera-above-active-area");
+	if (of_property_count_u32_elems(np, "apple,panel-cutout") == 8) {
 		u32 cells[8];
 
-		if (!of_property_read_u32_array(dcp->dev->of_node, "apple,panel-cutout",
+		if (!of_property_read_u32_array(np, "apple,panel-cutout",
 						cells, ARRAY_SIZE(cells))) {
 			struct dcp_panel_cutout cutout = {
 				.panel_width = cells[0], .panel_height = cells[1],
@@ -9450,6 +9469,111 @@ static void dcp_read_notch(struct apple_dcp *dcp)
 			else
 				dev_warn(dcp->dev, "invalid panel cutout geometry\n");
 		}
+	}
+	if (of_property_present(np, "apple,panel-size")) {
+		u32 size[2];
+
+		if (of_property_count_u32_elems(np, "apple,panel-size") == 2 &&
+		    !of_property_read_u32_array(np, "apple,panel-size",
+						size, ARRAY_SIZE(size)) &&
+		    size[0] && size[1]) {
+			if (dcp->cutout.width &&
+			    (size[0] != dcp->cutout.panel_width ||
+			     size[1] != dcp->cutout.panel_height)) {
+				dev_warn(dcp->dev,
+					 "apple,panel-size mismatches apple,panel-cutout\n");
+			} else {
+				geo.panel_width = size[0];
+				geo.panel_height = size[1];
+			}
+		} else {
+			dev_warn(dcp->dev, "invalid panel size\n");
+		}
+	}
+	if (!geo.panel_width && dcp->cutout.width) {
+		geo.panel_width = dcp->cutout.panel_width;
+		geo.panel_height = dcp->cutout.panel_height;
+	}
+	if (of_property_present(np, "apple,panel-corner-radius")) {
+		u32 cells[4];
+
+		n = of_property_count_u32_elems(np, "apple,panel-corner-radius");
+		if ((n == 2 || n == 4) &&
+		    !of_property_read_u32_array(np, "apple,panel-corner-radius",
+						cells, n)) {
+			struct dcp_panel_corner_radius corners = {
+				.top_left = cells[0],
+				.top_right = n == 4 ? cells[1] : cells[0],
+				.bottom_right = n == 4 ? cells[2] : cells[1],
+				.bottom_left = n == 4 ? cells[3] : cells[1],
+				.valid = true,
+			};
+
+			if (dcp_panel_corner_radius_valid(&corners, geo.panel_width,
+							  geo.panel_height))
+				geo.corners = corners;
+			else
+				dev_warn(dcp->dev, "invalid panel corner radius\n");
+		} else {
+			dev_warn(dcp->dev, "invalid panel corner radius\n");
+		}
+	}
+	geo.corner_exponent = DCP_PANEL_CORNER_EXPONENT_CIRCULAR;
+	if (of_property_present(np, "apple,panel-corner-exponent")) {
+		u32 exp;
+
+		if (of_property_count_u32_elems(np, "apple,panel-corner-exponent") == 1 &&
+		    !of_property_read_u32(np, "apple,panel-corner-exponent", &exp) &&
+		    dcp_panel_corner_exponent_valid(exp))
+			geo.corner_exponent = exp;
+		else
+			dev_warn(dcp->dev, "invalid panel corner exponent\n");
+	}
+	if (of_property_present(np, "apple,panel-cutout-join-radius")) {
+		u32 cells[2];
+
+		n = of_property_count_u32_elems(np, "apple,panel-cutout-join-radius");
+		if ((n == 1 || n == 2) &&
+		    !of_property_read_u32_array(np, "apple,panel-cutout-join-radius",
+						cells, n)) {
+			u32 jl = cells[0];
+			u32 jr = n == 2 ? cells[1] : cells[0];
+
+			if (dcp_panel_cutout_join_valid(jl, jr, &dcp->cutout,
+							&geo.corners)) {
+				geo.cutout_join_left = jl;
+				geo.cutout_join_right = jr;
+			} else {
+				dev_warn(dcp->dev, "invalid panel cutout join radius\n");
+			}
+		} else {
+			dev_warn(dcp->dev, "invalid panel cutout join radius\n");
+		}
+	}
+	dcp_panel_default_safe_insets(&geo, dcp->notch_rows);
+	if (of_property_present(np, "apple,panel-safe-insets")) {
+		u32 cells[4];
+
+		if (of_property_count_u32_elems(np, "apple,panel-safe-insets") == 4 &&
+		    !of_property_read_u32_array(np, "apple,panel-safe-insets",
+						cells, ARRAY_SIZE(cells)) &&
+		    dcp_panel_safe_insets_valid(cells[0], cells[1], cells[2], cells[3],
+						geo.panel_width, geo.panel_height,
+						dcp->notch_rows, &geo.corners)) {
+			geo.safe_top = cells[0];
+			geo.safe_bottom = cells[1];
+			geo.safe_left = cells[2];
+			geo.safe_right = cells[3];
+		} else {
+			dev_warn(dcp->dev, "invalid panel safe insets\n");
+		}
+	}
+	geo.valid = true;
+	if (dcp_panel_geometry_valid(&geo, &dcp->cutout, dcp->notch_rows)) {
+		dcp->panel_geom = geo;
+	} else {
+		/* Preserve standalone corner radii even without panel size. */
+		dcp->panel_geom.corners = geo.corners;
 	}
 	dcp->notch_policy = boot_show_notch() ? DCP_NOTCH_SHOWN : DCP_NOTCH_HIDDEN;
 	if (!dcp_notch_dynamic(dcp) && dcp->notch_policy == DCP_NOTCH_HIDDEN)
@@ -9494,10 +9618,20 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 			return ret;
 		dcp_read_notch(dcp);
 		if (dcp->panel_identity) {
+			panel_np = of_get_compatible_child(dev->of_node,
+							   "apple,panel-mini-led");
+			if (!panel_np)
+				panel_np = of_get_compatible_child(dev->of_node,
+								   "apple,panel");
+			if (panel_np) {
+				dcp_panel_read_dimensions(dcp, panel_np);
+				of_node_put(panel_np);
+			}
 			of_property_read_u32(dev->of_node, "apple,panel-width-mm",
 					     &dcp->panel.width_mm);
-			of_property_read_u32(dev->of_node, "apple,panel-height-mm",
-					     &dcp->panel.height_mm);
+			if (!of_property_read_u32(dev->of_node, "apple,panel-height-mm",
+						  &dcp->panel.height_mm))
+				dcp->panel.full_height_mm = dcp->panel.height_mm;
 			dcp_panel_read_adt(dcp);
 		}
 		ret = iomfb_m4_start(dcp, main);
@@ -11084,12 +11218,20 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 			return ret;
 	}
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    of_device_is_compatible(dev->of_node, "apple,t6031-dcpext")) {
+	    of_device_is_compatible(dev->of_node, "apple,t6031-dcpext") &&
+	    !dcp->external) {
 		if (!dcp->hw.firmware_dma_bits)
 			dcp->hw.firmware_dma_bits = 41;
 		dcp->hw.num_dptx_ports = 2;
 		dcp->hw.fw_14_7_endpoints = false;
 		dcp->hw.adopt_live_session = false;
+		if (of_property_present(dev->of_node, "apple,ext-idle-power")) {
+			ret = dcp_ext272_init_native(dcp);
+			if (ret == -EOPNOTSUPP)
+				dev_info(dev, "ext272: deep sleep unavailable, continuing without external S2R\n");
+			else if (ret)
+				return ret;
+		}
 	}
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t6041-dcpext")) {
@@ -11944,9 +12086,10 @@ static void dcp_platform_remove(struct platform_device *pdev)
 /* A refused takeover left the DCP running untouched, see apple_drv.c. */
 #ifdef CONFIG_HIBERNATION
 /*
- * From PM_HIBERNATION_PREPARE to PM_POST_HIBERNATION, whatever
- * /sys/power/disk says (shutdown, platform, reboot, suspend): see
- * dcp_hib_global_notify().  Set in the image as well.
+ * From PM_HIBERNATION_PREPARE/PM_RESTORE_PREPARE to
+ * PM_POST_HIBERNATION/PM_POST_RESTORE, whatever /sys/power/disk says
+ * (shutdown, platform, reboot, suspend): see dcp_hib_global_notify().
+ * Set in the image as well.
  */
 static bool dcp_hib_in_progress;
 
@@ -17989,6 +18132,7 @@ static int dcp_hib_pm_notify(struct notifier_block *nb, unsigned long action,
 
 	switch (action) {
 	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
 	case PM_SUSPEND_PREPARE:
 		flush_work(&dcp->hib_restore_work);
 		break;
@@ -18493,6 +18637,9 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6031 = {
 	.iboot_handoff = "apple,t6031-handoff",
 	.num_dptx_ports = 1,
 	.afk_name_fallback = true,
+	/* Firmware 27.2 sleep: only with the DT sleep arguments and display power words */
+	.v27_early_stop = true,
+	.s2r_layout = &dcp_s2r_t6031,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6030_dcpext = {
@@ -20647,6 +20794,7 @@ static int dcp_hib_global_notify(struct notifier_block *nb, unsigned long action
 {
 	switch (action) {
 	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
 		WRITE_ONCE(dcp_hib_in_progress, true);
 		break;
 	case PM_POST_HIBERNATION:

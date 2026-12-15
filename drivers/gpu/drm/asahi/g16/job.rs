@@ -24,8 +24,8 @@
 //!
 //! The engine owns an `Arc<Job>` from [`super::Firmware::enqueue`] on. It completes the job
 //! exactly once with [`Job::complete`] (later calls are ignored), through [`Completions`]
-//! collected under the device lock and [`complete_all`] after it is dropped. A job whose storage
-//! the firmware may still reference stays in `Engine::retained` (failed jobs until reboot): its
+//! collected under the device lock and [`complete_all`] after it is dropped. On fail-stop,
+//! `Engine::retained` keeps jobs the firmware may still execute. Each job's
 //! [`mmu::VmJobGuard`] keeps the VM's mappings and its VM state keeps the VM's TTBAT slot until
 //! the last `Arc<Job>` drops.
 
@@ -46,6 +46,7 @@ use super::{
     fence::{FenceOrigin, FwWaits, InputFences, JobFence},
     hw,
     queue::QueueState,
+    recovery::logic::Retirement,
     vm::VmState,
     Shared,
 };
@@ -111,10 +112,10 @@ pub(crate) struct Job {
     pub(crate) origin: Arc<FenceOrigin>,
     /// Same-GPU, same-VM cross-queue waits resolved into firmware ring barriers.
     pub(crate) fw_waits: FwWaits,
-    /// Bitmask of commands (`0..MAX_COMMANDS`) with full owner-retirement proof; an aborted
-    /// receipt never sets its bit. Tracks per-command bits so concurrent compute/render
-    /// commands within one job may retire in either hardware completion order.
-    full_retired: AtomicU64,
+    /// Commands with a full receipt or a passed abort, in any hardware completion order.
+    passed: AtomicU64,
+    /// A passed abort ends execution but cannot certify full storage retirement.
+    had_abort: AtomicBool,
     /// No future publication and every previously published owner fully retired. This proof
     /// is separate from an error result: an affected full receipt may still fail the job.
     terminal_retired: AtomicBool,
@@ -171,7 +172,8 @@ impl Job {
                 inputs,
                 origin,
                 fw_waits,
-                full_retired: AtomicU64::new(0),
+                passed: AtomicU64::new(0),
+                had_abort: AtomicBool::new(false),
                 terminal_retired: AtomicBool::new(false),
                 // Scheduler free can race the final off-lock completion reference.
                 // Prepare destruction work before acceptance; dropping a completed job
@@ -588,9 +590,12 @@ impl Job {
         Ok(())
     }
 
-    /// Records a unique full owner receipt independently of success/error attribution.
-    /// Only the receipt owner may call this after successful resource-ledger retirement.
-    pub(crate) fn note_full_retirement(&self, first: u32, count: u32) -> Result {
+    /// Record each command once, after retiring or quarantining its private storage.
+    /// The device lock serializes receipt accounting with the terminal check.
+    pub(crate) fn note_retirement(&self, first: u32, count: u32, receipt: Retirement) -> Result {
+        if !receipt.complete() {
+            return Err(EINVAL);
+        }
         let end = first.checked_add(count).ok_or(EOVERFLOW)?;
         if count == 0 || end > self.progress.sent() || end > 64 {
             return Err(EINVAL);
@@ -600,27 +605,30 @@ impl Job {
         } else {
             ((1u64 << count) - 1) << first
         };
-        let mut current = self.full_retired.load(Ordering::Acquire);
+        let mut current = self.passed.load(Ordering::Acquire);
         loop {
             if current & bits != 0 {
                 return Err(EIO);
             }
-            match self.full_retired.compare_exchange_weak(
+            match self.passed.compare_exchange_weak(
                 current,
                 current | bits,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Ok(()),
+                Ok(_) => break,
                 Err(observed) => current = observed,
             }
         }
+        if receipt == Retirement::Aborted {
+            self.had_abort.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
-    /// Certifies a terminal job before publishing its error. The caller first removes it
-    /// from publication and proves there are no other reachable flights. Counting only
-    /// full receipts prevents an earlier aborted owner from being accidentally blessed.
-    /// A never-published job has the same proof with all three counters equal to zero.
+    /// Verify coverage after removing the job from publication and its last flight.
+    /// A full receipt can follow an abort on another pipe. That is a complete set of
+    /// receipts, but only an all-full set can skip mapping quarantine on error.
     pub(crate) fn mark_terminal_retired(&self) -> Result {
         let sent = self.progress.sent();
         let expected = if sent >= 64 {
@@ -630,11 +638,13 @@ impl Job {
         };
         if self.progress.is_pending()
             || self.progress.next() != sent
-            || self.full_retired.load(Ordering::Acquire) != expected
+            || self.passed.load(Ordering::Acquire) != expected
         {
             return Err(EIO);
         }
-        self.terminal_retired.store(true, Ordering::Release);
+        if !self.had_abort.load(Ordering::Acquire) {
+            self.terminal_retired.store(true, Ordering::Release);
+        }
         Ok(())
     }
 

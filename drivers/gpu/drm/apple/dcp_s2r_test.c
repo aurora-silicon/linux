@@ -1083,6 +1083,77 @@ static void dcp_s2r_pipe_off_since_start(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_DOMAINS_ON);
 }
 
+#ifdef CONFIG_HIBERNATION
+struct dcp_hib_restore_test_work {
+	struct apple_dcp dcp;
+	atomic_t ran;
+};
+
+static void dcp_hib_restore_test_work_fn(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp,
+					     hib_restore_work);
+	struct dcp_hib_restore_test_work *tw =
+		container_of(dcp, struct dcp_hib_restore_test_work, dcp);
+
+	msleep(50);
+	atomic_inc(&tw->ran);
+}
+
+/*
+ * PM_RESTORE_PREPARE must mark dcp_hib_in_progress (paired with the existing
+ * PM_POST_RESTORE clear) and flush any in-flight hib_restore_work before
+ * hibernation_restore() quiesces devices.
+ */
+static void dcp_hib_restore_prepare_pm_notify(struct kunit *test)
+{
+	struct dcp_hib_restore_test_work *tw;
+	struct apple_dcp *dcp;
+	bool prev_hib = READ_ONCE(dcp_hib_in_progress);
+
+	tw = kunit_kzalloc(test, sizeof(*tw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tw);
+	dcp = &tw->dcp;
+	INIT_WORK(&dcp->hib_restore_work, dcp_hib_restore_test_work_fn);
+	dcp->hib_nb.notifier_call = dcp_hib_pm_notify;
+
+	WRITE_ONCE(dcp_hib_in_progress, false);
+	KUNIT_EXPECT_EQ(test,
+			dcp_hib_global_notify(&dcp_hib_global_nb,
+					      PM_RESTORE_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_TRUE(test, dcp_hibernating());
+
+	/* Queue restore work and confirm PM_RESTORE_PREPARE flushes it. */
+	KUNIT_ASSERT_TRUE(test, queue_work(system_long_wq, &dcp->hib_restore_work));
+	KUNIT_EXPECT_EQ(test,
+			dcp_hib_pm_notify(&dcp->hib_nb, PM_RESTORE_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tw->ran), 1);
+	flush_work(&dcp->hib_restore_work);
+
+	/*
+	 * Aborted restore: PM_POST_RESTORE clears dcp_hib_in_progress and
+	 * replays the external link when hib_link_released was set at prepare.
+	 */
+	KUNIT_EXPECT_EQ(test,
+			dcp_hib_global_notify(&dcp_hib_global_nb,
+					      PM_POST_RESTORE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_FALSE(test, dcp_hibernating());
+
+	WRITE_ONCE(dcp->hib_phase, DCP_HIB_NONE);
+	dcp->hib_link_released = true;
+	KUNIT_EXPECT_EQ(test,
+			dcp_hib_pm_notify(&dcp->hib_nb, PM_POST_RESTORE, NULL),
+			NOTIFY_DONE);
+	flush_work(&dcp->hib_restore_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tw->ran), 2);
+
+	WRITE_ONCE(dcp_hib_in_progress, prev_hib);
+}
+#endif
+
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
 	KUNIT_CASE(dcp_s2r_t6000_layout),
@@ -1106,6 +1177,9 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_quiesce_late_power_off_call_pending),
 	KUNIT_CASE(dcp_s2r_quiesce_power_off_on_time),
 	KUNIT_CASE(dcp_s2r_remove_unregisters_pm_notifiers),
+#ifdef CONFIG_HIBERNATION
+	KUNIT_CASE(dcp_hib_restore_prepare_pm_notify),
+#endif
 	{}
 };
 

@@ -114,15 +114,11 @@ impl Footprint {
         self.vm == other.vm
     }
 
-    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+    /// Whether `self` and `other` may touch any common attachment or
+    /// shared-object span, ignoring the `whole` tile-store relaxation.
+    pub(crate) fn shares_span(&self, other: &Self) -> bool {
         let both_shared = self.shared && other.shared;
         if self.vm != other.vm && !both_shared {
-            return false;
-        }
-        // Tile-granular stores of two whole-attachment renders write only
-        // pixels both renders own; unordered, they race as the application
-        // asked.
-        if self.whole && other.whole {
             return false;
         }
         // Disjoint VAs can alias the same object even within one VM.
@@ -137,6 +133,16 @@ impl Footprint {
                 .iter()
                 .any(|b| a.key == b.key && a.start < b.end && b.start < a.end)
         })
+    }
+
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        // Tile-granular stores of two whole-attachment renders write only
+        // pixels both renders own; unordered, they race as the application
+        // asked.
+        if self.whole && other.whole {
+            return false;
+        }
+        self.shares_span(other)
     }
 }
 

@@ -129,6 +129,7 @@ def run_rust_fixture(admission: str, completion: str, deps: str, resources: str)
             'fn take_idle(',
             'fn acquire(',
             'fn acquire_for(',
+            'fn acquire_for_burst(',
             'fn unavailable_released(',
             'fn reclaimable_siblings_in(',
             'fn reclaimable_siblings(',
@@ -148,6 +149,7 @@ def run_rust_fixture(admission: str, completion: str, deps: str, resources: str)
             'fn wide(',
             'fn mark_wide(',
             'fn pick_for(',
+            'fn pick_for_burst(',
             'fn usable(',
             'fn join_for(',
             'fn record(',
@@ -227,6 +229,7 @@ pub(crate) struct Request<'a> {
     pub footprint: &'a (),
     pub sequence: u64,
     pub prefix: Option<u64>,
+    pub spread: bool,
 }
 struct InFlight {
     owner: u64, sequence: u64, slot: Option<u8>, ticket: u64,
