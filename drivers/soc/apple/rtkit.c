@@ -299,7 +299,7 @@ static void apple_rtkit_management_rx_hello(struct apple_rtkit *rtk, u64 msg)
 		goto abort_boot;
 	}
 
-	dev_info(rtk->dev, "RTKit: Initializing (protocol version %d)\n",
+	dev_dbg(rtk->dev, "RTKit: Initializing (protocol version %d)\n",
 		 want_ver);
 	rtk->version = want_ver;
 
@@ -458,7 +458,7 @@ static void apple_rtkit_management_rx_epmap(struct apple_rtkit *rtk, u64 msg)
 		return;
 	}
 	if (!test_bit(APPLE_RTKIT_EP_CRASHLOG, rtk->endpoints))
-		dev_info(rtk->dev, "RTKit: crashlog endpoint not in the endpoint map\n");
+		dev_dbg(rtk->dev, "RTKit: crashlog endpoint not in the endpoint map\n");
 
 	for_each_set_bit(ep, rtk->endpoints, APPLE_RTKIT_APP_ENDPOINT_START) {
 		switch (ep) {
