@@ -6139,6 +6139,7 @@ impl Queue {
             context_id: self.vm.asid(), stamp_val: target_stamp, event_slot: self.event_id,
             uma_slot: pool.uma_slot, compute_index: comp_idx,
             binding_generation: self.vm.binding_generation(), is_g15s: is_g15_abi,
+            classic: self.spec.classic,
             ray: cmd.compute_ray,
         };
         // SAFETY: `cw_off + 0x3040 <= CL_WORK_TOTAL_BYTES`.
@@ -6702,8 +6703,9 @@ impl Queue {
                 ta_w, ta_s, is_g15_abi, &rrefs, &prefs, &cmd.render, &geo, cl.as_ref(), self.vm.asid(),
                 target_stamp, &cmd.render_ray[0],
             );
-            cmd::encode_classic_fs_v26(
-                fs_w, fs_s, is_g15_abi, &rrefs, &prefs, &cmd.render, &geo, self.vm.asid(),
+            cmd::encode_classic_fs_v26_for(
+                fs_w, fs_s, is_g15_abi, self.spec.classic_fs_uma_ptc(),
+                &rrefs, &prefs, &cmd.render, &geo, self.vm.asid(),
                 target_stamp, &cmd.render_ray[1],
             );
             cmd::encode_classic_fs_attachments(

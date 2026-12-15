@@ -10,8 +10,8 @@ use crate::abi::{
     FwEventRecord, FwRegmapEntry, FwRingState, FwRoot, FwUatLevel, SksmWorkSlot,
 };
 use crate::chip::{
-    ChipSpec, OppTable, Topology, CHIP_F_DUAL_ASC, CHIP_F_IDLE_POWER_OFF, PAGE_MASK, PAGE_SHIFT,
-    PAGE_SIZE,
+    ChipSpec, ClassicLayout, OppTable, Topology, CHIP_F_DUAL_ASC, CHIP_F_IDLE_POWER_OFF, PAGE_MASK,
+    PAGE_SHIFT, PAGE_SIZE,
 };
 use crate::uat::{
     Uat, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
@@ -1790,32 +1790,124 @@ const fn c27_main_off(off: usize) -> usize {
 }
 
 #[inline]
-const fn c27_glob_off(off: usize, is_g15: bool) -> usize {
+const fn c27_glob_off(off: usize, is_g15: bool, tail_shift: usize) -> usize {
     if off < 0x38 {
         off
     } else if is_g15 && off >= 0xe28 {
-        off + 5
+        off + 5 + tail_shift
     } else {
         off + 4
     }
 }
 
 #[inline]
-const fn c27_pwr_off(off: usize) -> usize {
+const fn c27_pwr_off_for(off: usize, cl: &ClassicLayout) -> usize {
     if off < 0x9c {
         off
-    } else if off < 0x28b0 {
+    } else if off < 0x2270 {
         off + 0x10
+    } else if off < 0x2310 {
+        off + 0x10 + cl.power_sensor_mask_shift
+    } else if off < 0x2868 {
+        off + 0x10
+    } else if off < 0x28b0 {
+        off + 0x10 + cl.power_ctrl_shift
     } else if off < 0x2d08 {
-        off + 0x28
+        off + 0x28 + cl.power_ctrl_shift
     } else if off < 0x3b50 {
         off + 0x20
     } else if off < 0x62c4 {
-        off + 0x48
+        off + 0x48 + cl.power_temp_shift
     } else if off < 0x63cc {
         off + 0x28
     } else {
         off + 0x6a8
+    }
+}
+
+/// Integer-only IEEE-754 single-precision encoding of `num / den` (round-to-nearest-even).
+pub(crate) const fn f32_bits(num: u32, den: u32) -> u32 {
+    if num == 0 {
+        return 0;
+    }
+    let (mut n, mut d) = (num as u64, den as u64);
+    let mut exponent: i32 = 0;
+    while n >= 2 * d {
+        d *= 2;
+        exponent += 1;
+    }
+    while n < d {
+        n *= 2;
+        exponent -= 1;
+    }
+    let scaled = n << 23;
+    let (mut mantissa, rest) = (scaled / d, scaled % d);
+    if 2 * rest > d || (2 * rest == d && mantissa & 1 == 1) {
+        mantissa += 1;
+    }
+    if mantissa == 1 << 24 {
+        mantissa >>= 1;
+        exponent += 1;
+    }
+    (((exponent + 127) as u32) << 23) | (mantissa as u32 & 0x7f_ffff)
+}
+
+const _: () = assert!(
+    f32_bits(28, 29) == 0x3f77_2c23
+        && f32_bits(1, 29) == 0x3d0d_3dcb
+        && f32_bits(8333, 1) == 0x4602_3400
+);
+
+/// Validates that `opp` and `spec.mmio` supply every machine-specific ADT table a Classic
+/// layout requires before booting firmware (multi-cluster voltage tables, CS/AFR auxiliary
+/// tables, power-sampling parameters, and memory-controller count matching any banked MMIO window).
+pub(crate) fn validate_classic_fabric(spec: &ChipSpec, opp: &OppTable, num_cores_total: u32) -> bool {
+    let cl = spec.classic_layout();
+    if cl.voltage_lanes > 1
+        && (opp.tables != cl.voltage_lanes as usize || !(2..=11).contains(&opp.count))
+    {
+        return false;
+    }
+    if cl.aux_tables.is_some()
+        && (!(2..=16).contains(&opp.cs_count) || !(2..=16).contains(&opp.afr_count))
+    {
+        return false;
+    }
+    if cl.power_up_topology.is_some() {
+        if num_cores_total == 0 || !(1..=64).contains(&opp.memory_controllers) {
+            return false;
+        }
+        for w in spec.mmio.windows {
+            if w.count() > 1 && w.count() != opp.memory_controllers as usize {
+                return false;
+            }
+        }
+    }
+    if cl.require_power_sampling && opp.classic_power_sampling().is_none() {
+        return false;
+    }
+    true
+}
+
+fn encode_classic_aux_table(
+    main: &mut [u8],
+    at: usize,
+    count: usize,
+    freq_mhz: &[u32; 16],
+    volt_mv: &[u32; 16],
+    sram_floor_mv: u32,
+) {
+    if !(2..=16).contains(&count) {
+        return;
+    }
+    let top = (count - 1) as u32;
+    put_u32(main, at, top);
+    put_u32(main, at + 4, top);
+    for i in 0..count {
+        put_u32(main, at + 0x08 + i * 4, freq_mhz[i]);
+        let lane = i * 8;
+        put_u32(main, at + 0x48 + lane, volt_mv[i]);
+        put_u32(main, at + 0xc8 + lane, volt_mv[i].max(sram_floor_mv));
     }
 }
 
@@ -1834,6 +1926,7 @@ pub(crate) fn populate_classic_bundle(
         0x2c88, 0x279e,
     ];
 
+    let cl = spec.classic_layout();
     let is_g15_abi = spec.is_classic_g15();
     let is_mc_hb = spec.is_multicluster_host_block();
     let is_g15 = spec.gpu_gen == 15;
@@ -1945,7 +2038,7 @@ pub(crate) fn populate_classic_bundle(
         d c27_main_off(0x0ed0) => 24000, d c27_main_off(0x0ed4) => 1, d c27_main_off(0x0ed8) => 8,
         d c27_main_off(0x0ee0) => 1,
         q c27_main_off(0x0f24) => if is_mc_hb { 4 } else { 0x0000_0006_0700_2004 },
-        d c27_main_off(0x0fc0) => if is_mc_hb { 20 } else { opp.count as u32 },
+        d c27_main_off(0x0fc0) => cl.main_core_slots.unwrap_or(opp.count as u32),
         d c27_main_off(0x0fc4) => ceiling as u32,
     );
 
@@ -1957,11 +2050,35 @@ pub(crate) fn populate_classic_bundle(
             opp.freq_mhz[i]
         };
         put_u32(bundle, c27_main_off(0x1808 + i * 4), aux_f);
-        for core in 0..16 {
-            wr!(bundle;
-                d c27_main_off(0x1008 + (i * 16 + core) * 4) => opp.volt_mv[i],
-                d c27_main_off(0x1408 + (i * 16 + core) * 4) => opp.sram_mv[i],
-            );
+        for lane in 0..16 {
+            let (v, s) = opp.classic_lane(lane, i);
+            put_u32(bundle, c27_main_off(0x1008 + (i * 16 + lane) * 4), v);
+            put_u32(bundle, c27_main_off(0x1408 + (i * 16 + lane) * 4), s);
+        }
+    }
+    if let Some([cs_off, afr_off]) = cl.aux_tables {
+        encode_classic_aux_table(
+            bundle,
+            c27_main_off(cs_off),
+            opp.cs_count,
+            &opp.cs_freq_mhz,
+            &opp.cs_volt_mv,
+            opp.cs_sram_floor_mv,
+        );
+        encode_classic_aux_table(
+            bundle,
+            c27_main_off(afr_off),
+            opp.afr_count,
+            &opp.afr_freq_mhz,
+            &opp.afr_volt_mv,
+            opp.afr_sram_floor_mv,
+        );
+    }
+    if let Some(topo_off) = cl.power_up_topology {
+        if (1..=64).contains(&opp.memory_controllers) {
+            let at = c27_main_off(topo_off);
+            put_u32(bundle, at, num_cores_total);
+            put_u64(bundle, at + 4, u64::MAX >> (64 - opp.memory_controllers));
         }
     }
     wr!(bundle;
@@ -1978,32 +2095,58 @@ pub(crate) fn populate_classic_bundle(
     }
 
     for &(off, val) in GLOB_FIXED {
-        put_u32(glob, c27_glob_off(off, is_g15), val);
+        put_u32(glob, c27_glob_off(off, is_g15, cl.globals_tail_shift), val);
     }
     if spec.has_flag(CHIP_F_IDLE_POWER_OFF) {
-        wr!(glob; d c27_glob_off(0x09b8, is_g15) => 40, d c27_glob_off(0x09bc, is_g15) => 2);
+        put_u32(glob, c27_glob_off(0x09b8, is_g15, cl.globals_tail_shift), 40);
+        put_u32(glob, c27_glob_off(0x09bc, is_g15, cl.globals_tail_shift), 2);
     }
     wr!(glob; d 0x8c => 100, d 0x90 => 100, d 0x9c => 100);
     if is_mc_hb {
-        put_u32(glob, 0xe31, 1);
+        put_u32(glob, 0xe31 + cl.globals_tail_shift, 1);
     }
 
-    wr!(pwr;
-        q c27_pwr_off(0x3b50) => pva + 0x140, d c27_pwr_off(0x04) => 200_000,
-        d c27_pwr_off(0x08) => 200_000, d c27_pwr_off(0x10) => 4,
-        d c27_pwr_off(0x14) => 0x3f80_0000, d c27_pwr_off(0x2c) => ceiling as u32,
-        d c27_pwr_off(0x30) => ceiling as u32,
-    );
-    for &off in PWR_CEILING_OFFS {
-        put_u32(pwr, c27_pwr_off(off), 100 * (ceiling as u32));
+    /* 5. POWER_PERFORMANCE */
+    let (sample_clks, sample_us, filter_samples) =
+        opp.classic_power_sampling().unwrap_or((200_000, 8333, 29));
+    put_u64(pwr, c27_pwr_off_for(0x3b50, cl), pva + 0x140);
+    put_u32(pwr, c27_pwr_off_for(0x04, cl), sample_clks);
+    put_u32(pwr, c27_pwr_off_for(0x08, cl), sample_clks);
+    put_u32(pwr, c27_pwr_off_for(0x10, cl), 4);
+    put_u32(pwr, c27_pwr_off_for(0x14, cl), 0x3f80_0000);
+    put_u32(pwr, c27_pwr_off_for(0x2c, cl), ceiling as u32);
+    put_u32(pwr, c27_pwr_off_for(0x30, cl), ceiling as u32);
+    let ceil_offs = if cl.power_skip_tail_ceiling {
+        &PWR_CEILING_OFFS[..PWR_CEILING_OFFS.len() - 1]
+    } else {
+        PWR_CEILING_OFFS
+    };
+    for &off in ceil_offs {
+        put_u32(pwr, c27_pwr_off_for(off, cl), 100 * (ceiling as u32));
     }
-    wr!(pwr;
-        d 0x09c => 1, d 0x0a0 => 1, d 0x0a4 => 1, d 0x0a8 => 1, d 0x2b48 => 8333,
-        d 0x2c10 => 8333, d 0x2bbc => 0x4602_3400, d 0x29e4 => 29 * 4, d 0x29f0 => 0x3f77_2c23,
-        d 0x29f8 => 0x3d0d_3dcb, d 0x0a80 => 4, d 0x0a8c => 0, d 0x0a94 => 0x3f80_0000,
-        d 0x0a9c => 0x3c03_126f, d 0x0aa8 => 0x4780_0000, d 0x0aac => 0x3f80_0000, d 0x0ad8 => 8,
-        d 0x0ae0 => 192_000,
+    put_u32(pwr, 0x09c, 1);
+    put_u32(pwr, 0x0a0, 1);
+    put_u32(pwr, 0x0a4, 1);
+    put_u32(pwr, 0x0a8, 1);
+    let ps = cl.power_ctrl_shift;
+    put_u32(pwr, 0x2b48 + ps, sample_us);
+    put_u32(pwr, 0x2c10 + ps, sample_us);
+    put_u32(pwr, 0x2bbc + ps, f32_bits(sample_us, 1));
+    put_u32(pwr, 0x29e4 + ps, filter_samples * 4);
+    put_u32(
+        pwr,
+        0x29f0 + ps,
+        f32_bits(filter_samples - 1, filter_samples),
     );
+    put_u32(pwr, 0x29f8 + ps, f32_bits(1, filter_samples));
+    put_u32(pwr, 0x0a80, 4);
+    put_u32(pwr, 0x0a8c, 0);
+    put_u32(pwr, 0x0a94, 0x3f80_0000);
+    put_u32(pwr, 0x0a9c, 0x3c03_126f);
+    put_u32(pwr, 0x0aa8, 0x4780_0000);
+    put_u32(pwr, 0x0aac, 0x3f80_0000);
+    put_u32(pwr, 0x0ad8, 8);
+    put_u32(pwr, 0x0ae0, 192_000);
 
     wr!(priv_buf; d 0x1000 => abi::DEVCTL_CLASSIC_NOP, d 0x0020 => 1);
     out.pri_devctl_prod = 1;

@@ -2723,7 +2723,7 @@ static int apple_dart_managed_narrow_sid16(struct apple_dart *dart)
 			apple_dart_readl(dart, dart->hw->enable_streams));
 		return -EIO;
 	}
-	dev_info(dart->dev, "SID16 bypass narrowed to page %#llx\n", dart->sid16_page);
+	dev_dbg(dart->dev, "SID16 bypass narrowed to page %#llx\n", dart->sid16_page);
 	return 0;
 
 err_free:
@@ -5867,7 +5867,7 @@ static void __apple_dart_fw_mirror_prot(struct apple_dart_master_cfg *cfg,
 		if (leaf)
 			memunmap(leaf);
 		if (prot >= 0 && (region->prot & mask) != (prot & mask)) {
-			dev_info(dev, "firmware segment %pad+%#zx: protection %#x as its live leaves (asked %#x)\n",
+			dev_dbg(dev, "firmware segment %pad+%#zx: protection %#x as its live leaves (asked %#x)\n",
 				 &region->dva, region->length, prot & mask, region->prot & mask);
 			region->prot = (region->prot & ~mask) | (prot & mask);
 		}
@@ -7005,7 +7005,7 @@ static int apple_dart_parse_own_setup(struct apple_dart *dart, struct resource *
 
 	if (dart->tunables || count > 0 || dart->full_errors ||
 	    of_property_read_bool(np, "apple,ctc-flush"))
-		dev_info(dev,
+		dev_dbg(dev,
 			 "params %08x %08x %08x %08x, version %04x, %u streams, AS %u -> %u, protect %08x/%08x, diag lock %08x; %zu tunables%s, %d bypass streams, CTC flush %s\n",
 			 params[0], params[1], params[2], params[3], dart->version,
 			 dart->num_streams, dart->ias, dart->oas,
@@ -7978,7 +7978,7 @@ params_done:
 		const char *what = t8132_dcpext ? "external" : "internal";
 
 		if (dart->fw_mirror)
-			dev_info(dev, "%s %s display DART: locked roots kept (mirror)\n", soc, what);
+			dev_dbg(dev, "%s %s display DART: locked roots kept (mirror)\n", soc, what);
 		else if (!dart->locked)
 			dev_err(dev, "%s %s display DART: NOT locked: refusing\n", soc, what);
 		else
@@ -8019,7 +8019,7 @@ params_done:
 		}
 		if (live) {
 			dart->retained_mtp = true;
-			dev_info(dev, "Retaining the live MTP bypass\n");
+			dev_dbg(dev, "Retaining the live MTP bypass\n");
 		}
 		of_node_put(iommu);
 		of_node_put(mtp);
@@ -8031,7 +8031,7 @@ params_done:
 	    !dart->locked && !tunneled && dart->supports_bypass &&
 	    apple_dart_streams_bypassed(dart)) {
 		dart->retained_mtp = true;
-		dev_info(dev, "Retaining the live T8132 MTP bypass\n");
+		dev_dbg(dev, "Retaining the live T8132 MTP bypass\n");
 	}
 	if (!dart->retained_mtp && !dart->live_mtp &&
 	    !dart->locked && !tunneled &&
@@ -8046,7 +8046,7 @@ params_done:
 		 * into Linux's paging domain and atomically replace TTBR.
 		 */
 		dart->retained_mtp_translated = true;
-		dev_info(dev, "Retaining live translated coprocessor tables until DMA attach\n");
+		dev_dbg(dev, "Retaining live translated coprocessor tables until DMA attach\n");
 	}
 	if (!dart->retained_mtp && !dart->retained_mtp_translated && !dart->live_mtp &&
 	    dart->hw->type == DART_T8110 && !dart->hw->gen3 &&
@@ -8064,12 +8064,12 @@ params_done:
 			goto err_clk_disable;
 		}
 		dart->retained_mtp = true;
-		dev_info(dev, "Retaining the live coprocessor bypass\n");
+		dev_dbg(dev, "Retaining the live coprocessor bypass\n");
 	}
 	if (dart->retained_mtp && apple_dart_mtp_can_narrow(dart)) {
 		dart->retained_mtp = false;
 		dart->retained_mtp_narrow = true;
-		dev_info(dev, "Narrowing live MTP bypass to strict DMA over reserved buffers\n");
+		dev_dbg(dev, "Narrowing live MTP bypass to strict DMA over reserved buffers\n");
 	}
 	if (dart->preserve_display) {
 		if (dart->hw->type != DART_T8110 || !bitmap_empty(dart->remapped, DART_MAX_STREAMS)) {
