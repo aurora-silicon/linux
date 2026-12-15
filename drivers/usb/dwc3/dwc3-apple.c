@@ -3138,7 +3138,6 @@ static struct platform_driver dwc3_apple_driver = {
 		.name	= "dwc3-apple",
 		.of_match_table	= dwc3_apple_of_match,
 		.pm	= pm_sleep_ptr(&dwc3_apple_pm_ops),
-		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 

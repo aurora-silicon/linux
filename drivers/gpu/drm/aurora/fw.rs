@@ -2638,6 +2638,7 @@ pub(crate) struct Firmware {
     rx_util_applied: AtomicI32,
     wait_util_min: u32,
     backlog_util_min: u32,
+    backlog_pool: Arc<shim::BacklogPool>,
     sgx_2104: AtomicU32,
     sgx_210c: AtomicU32,
     sksm_compute_active: AtomicBool,
@@ -2914,6 +2915,7 @@ impl Firmware {
         let (max_non_top_cap, top_cap) = shim::cpu_capacity_bounds();
         let wait_util_min = top_cpu_util_min(max_non_top_cap, top_cap);
         let backlog_util_min = backlog_cpu_util_min(max_non_top_cap, top_cap);
+        let backlog_pool = Arc::new(shim::BacklogPool::new()?, GFP_KERNEL)?;
         let render_sibling_owners_init = KVec::with_capacity(SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL)?;
         let fw = Arc::pin_init(
             pin_init!(Self {
@@ -2947,7 +2949,8 @@ impl Firmware {
                 feed: FeedDetector::new_gated(crate::fence::COMMAND_TIMESTAMP_HZ),
                 feed_qos: AtomicU64::new(0), feed_work: AtomicU64::new(0),
                 feed_applied: AtomicBool::new(false), rx_util_applied: AtomicI32::new(-1),
-                wait_util_min, backlog_util_min, sgx_2104: AtomicU32::new(sgx_2104_val),
+                wait_util_min, backlog_util_min,
+                backlog_pool, sgx_2104: AtomicU32::new(sgx_2104_val),
                 sgx_210c: AtomicU32::new(sgx_210c_val), sksm_compute_active: AtomicBool::new(false),
                 m5_gating_held: AtomicBool::new(false), shmem_ready: AtomicI32::new(0),
                 crashed: AtomicI32::new(0), init_acked: AtomicBool::new(false),
@@ -4224,6 +4227,9 @@ impl Firmware {
     pub(crate) fn wait_util_min(&self) -> u32 { self.wait_util_min }
 
     pub(crate) fn backlog_util_min(&self) -> u32 { self.backlog_util_min }
+    pub(crate) fn backlog_pool(&self) -> &Arc<shim::BacklogPool> {
+        &self.backlog_pool
+    }
 
     pub(crate) fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
         let now = crate::fence::now_ns();

@@ -6921,6 +6921,72 @@ mod tests {
     }
 
     #[test]
+    fn test_classic_g15s_vertex_clustering() {
+        let mut pkt = ring::DecodedCmd::zeroed().render;
+        pkt.width_px = 1920;
+        pkt.height_px = 1080;
+        pkt.layers = 1;
+        pkt.samples = 1;
+        pkt.utile_width_px = 32;
+        pkt.utile_height_px = 32;
+        let geo = cmd::ClassicGeometry::new(&pkt, 0x70_2001_0000, 2, 15);
+        assert!(cmd::classic_cluster_eligible(&pkt, &geo, true, 2));
+        assert!(cmd::classic_cluster_eligible(&pkt, &geo, true, 4));
+        assert!(!cmd::classic_cluster_eligible(&pkt, &geo, true, 1));
+        assert!(!cmd::classic_cluster_eligible(&pkt, &geo, false, 2));
+
+        let mut pkt_few = pkt;
+        pkt_few.render_flags = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES;
+        assert!(!cmd::classic_cluster_eligible(&pkt_few, &geo, true, 2));
+
+        let mut pkt_nocl = pkt;
+        pkt_nocl.render_flags =
+            uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
+        assert!(!cmd::classic_cluster_eligible(&pkt_nocl, &geo, true, 2));
+
+        let cl = ok!(cmd::ClassicClusterLayout::new_for(
+            &geo,
+            0x70_8000_0000,
+            0x70_2006_0000,
+            2,
+            vm::PB_HEAP_BYTES as u64,
+        )
+        .ok_or(EINVAL));
+        eqs!(cl.segment_control => 0x0020_0440, cl.segment_index => 4, cl.pb_pages => 0x3c);
+        assert!(cl.ct_bytes <= vm::CLASSIC_CT_BYTES as u64);
+        assert!(cl.meta_bytes <= cmd::CLASSIC_CT_META_2C_BYTES as u64);
+
+        let cl4 = ok!(cmd::ClassicClusterLayout::new_for(
+            &geo,
+            0x70_8000_0000,
+            0x70_2006_0000,
+            4,
+            vm::PB_HEAP_BYTES as u64,
+        )
+        .ok_or(EINVAL));
+        eqs!(cl4.segment_control => 0x0028_0540, cl4.segment_index => 4, cl4.pb_pages => 0x5c);
+        assert!(cl4.meta_bytes <= cmd::CLASSIC_CT_META_4C_BYTES as u64);
+
+        let (mut w, mut q) = (kbuf!(0xca0), kbuf!(0x380));
+        let (r, p) = (cmd::ClassicRenderRefs::default(), cmd::ClassicPassRefs::default());
+        let none = rt::StageRay::default();
+        cmd::encode_classic_ta_v26(&mut w, &mut q, true, &r, &p, &pkt, &geo, Some(&cl), 5, 0x100, &none);
+        let v = desc_regs_at(&w, 0x40, 0x748);
+        eqs!(
+            rt_reg(&v, 0x1c041) => Some(cl.ct - cmd::COMPACT_USER_BASE),
+            rt_reg(&v, 0x1c9d0) => Some(cl.ct - cmd::COMPACT_USER_BASE),
+            rt_reg(&v, 0x1c948) => Some(cl.m2 - cmd::COMPACT_USER_BASE),
+            rt_reg(&v, 0x1c888) => Some(cl.m3 - cmd::COMPACT_USER_BASE),
+            rt_reg(&v, 0x1c890) => Some(0x0020_0440),
+            rt_reg(&v, 0x1c918) => Some(4),
+            rt_reg(&v, 0x16c41) => Some(cl.m4 - cmd::COMPACT_USER_BASE),
+            rt_reg(&v, 0x1ca40) => Some(cl.m4 - cmd::COMPACT_USER_BASE),
+            rt_reg(&v, 0x1c9a8) => Some(0x3c),
+            rt_reg(&v, 0x1c920) => Some(cl.m1 - cmd::COMPACT_USER_BASE)
+        );
+    }
+
+    #[test]
     fn test_classic_render_ray_words() {
         let (mut w, mut q) = (kbuf!(0xca0), kbuf!(0x380));
         let (r, p, geo) = (cmd::ClassicRenderRefs::default(), cmd::ClassicPassRefs::default(),
@@ -6930,11 +6996,11 @@ mod tests {
         let (none, tbl) = (rt::StageRay::default(), ray.tables.gen1_words());
         for g15s in [false, true] {
             let base_n = if g15s { 74 } else { 66 };
-            cmd::encode_classic_ta_v26(&mut w, &mut q, g15s, &r, &p, &pkt, &geo, 5, 0x100, &none);
+            cmd::encode_classic_ta_v26(&mut w, &mut q, g15s, &r, &p, &pkt, &geo, None, 5, 0x100, &none);
             let v = desc_regs_at(&w, 0x40, 0x748);
             eqs!(v.len() => base_n, rt_reg(&v, 0x017d9) => None, rd32(&q, 0x60) => 0);
             check_rt_regs(&v, &[(0x1a099, 0), (0x0d471, 0), (0x1a0f1, 8), (0x10799, 0xff_0000)]);
-            cmd::encode_classic_ta_v26(&mut w, &mut q, g15s, &r, &p, &pkt, &geo, 5, 0x100, &ray);
+            cmd::encode_classic_ta_v26(&mut w, &mut q, g15s, &r, &p, &pkt, &geo, None, 5, 0x100, &ray);
             let v = desc_regs_at(&w, 0x40, 0x748);
             check_rt_tbl(&v, [0x1a099, 0x1a0a1, 0x1a069, 0x1a071, 0x1a0c9, 0x1a0d1], tbl);
             check_rt_regs(&v, &[
@@ -8225,7 +8291,7 @@ mod tests {
             put_pod(&mut buf, off, r);
             ring::decode_packet(buf.get(..hsz + rsz).ok_or(EFAULT)?, lim, None).map(|_| ())
         };
-        /* Only Classic G16G advertises and admits depth-only ZLS control bit 0. */
+        /* Classic G15S and G16G advertise and admit depth-only ZLS control bit 0. */
         let zls_bit = u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
         let prior_bits =
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
@@ -8236,7 +8302,7 @@ mod tests {
                 | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT);
         eqs!(zls_bit => 1u64 << 21, zls_bit & prior_bits => 0);
         for spec in &chip::CHIPS {
-            let want = spec.is_classic() && spec.gpu_gen == 16 && spec.gpu_variant == 'G' as u32;
+            let want = spec.is_classic();
             eqs!(
                 spec.supports_zls_depth_only() => want,
                 ring::RenderLimits::of(spec).zls_depth_only => want,
@@ -8250,13 +8316,20 @@ mod tests {
             isp_scissor_base: 0x10_1000_1000, depth_base: 0x10_2000_0000, stencil_base: 0,
             zls_ctrl: 1 | (1 << 19), ..Default::default()
         };
-        /* Depth store, depth load, and depth load+store all admitted on G16G. */
-        for ctrl in [1 | (1 << 19), 1 | (1 << 15), 1 | (1 << 15) | (1 << 19)] {
-            let p = uapi::drm_aurora_pkt_render { zls_ctrl: ctrl, ..depth_only };
-            checks!(decode(&p, &g16g).is_ok());
+        /* Depth store, depth load, and depth load+store all admitted on G15S and G16G. */
+        for lim in [&g15s, &g16g] {
+            for ctrl in [1 | (1 << 19), 1 | (1 << 15), 1 | (1 << 15) | (1 << 19)] {
+                let p = uapi::drm_aurora_pkt_render { zls_ctrl: ctrl, ..depth_only };
+                checks!(decode(&p, lim).is_ok());
+            }
         }
-        /* G15S refuses bit 0 even with identical depth-only packet properties. */
-        eqs!(decode(&depth_only, &g15s).err() => Some(EINVAL));
+        /* G15S also refuses every depth-only precondition violation with EINVAL. */
+        eqs!(
+            decode(
+                &uapi::drm_aurora_pkt_render { sample_size_bytes: 4, ..depth_only },
+                &g15s
+            ).err() => Some(EINVAL)
+        );
         /* Every depth-only precondition violation is refused with EINVAL on G16G. */
         let bad: [&dyn Fn(&mut uapi::drm_aurora_pkt_render); 6] = [
             &|r| r.samples = 2, &|r| r.sample_size_bytes = 4, &|r| r.depth_base = 0,
