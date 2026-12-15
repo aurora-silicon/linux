@@ -81,6 +81,9 @@ pub(crate) struct Variant {
     /// narrower render and compute prefixes, the fragment kick on the whole ones. The M5
     /// command set accepts them in its own validation.
     pub(crate) render_stage_prefixes: bool,
+    /// Renders may carry DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS (host-side whole-attachment hazard
+    /// planning) on non-M5 variants; M5 accepts it through `m5_commands`.
+    pub(crate) whole_attachment_renders: bool,
     /// The firmware runs ray-traversal work (ray queries and intersection programs).
     pub(crate) ray_traversal: bool,
     /// Ray-traversal commands run for one client at a time, with other clients' compute
@@ -137,6 +140,9 @@ pub(crate) struct Variant {
     /// What the firmware reports in its statistics ring beyond utilisation
     /// ([`crate::g17::telemetry::Protocol`]).
     pub(crate) telemetry_protocol: crate::g17::telemetry::Protocol,
+    /// Allow non-M5 four-cluster builds to allocate two physical render pairs per logical render
+    /// queue ([`crate::g17::pairs::select_clusters`]).
+    pub(crate) multi_pair_render: bool,
 }
 
 /// A firmware build a SoC supports, identified by its loaded TEXT.
@@ -161,6 +167,16 @@ pub(crate) enum Firmware {
     /// One of these exact loaded images. The loader's `apple,firmware-version` is only
     /// a candidate-ordering hint because multiple OS releases can share an iBoot string.
     Identified(&'static [Build]),
+    /// [`Self::Identified`] on a SoC whose boot loaders did not always describe the loaded
+    /// TEXT. A loader that gives no `fw-text` region and reports `unmeasured`'s macOS version
+    /// gets that build without a measurement, which is how the SoC ran before its firmware was
+    /// identified. Any other boot without the region is refused.
+    IdentifiedOrUnmeasured {
+        /// The exact images, as for [`Self::Identified`].
+        builds: &'static [Build],
+        /// The build an older loader's boot runs, only at its own macOS version.
+        unmeasured: &'static Build,
+    },
 }
 
 /// The A18 Pro firmware (26A428).
@@ -177,6 +193,7 @@ pub(crate) const V26A428: Variant = Variant {
     mcache: true,
     few_primitives: true,
     render_stage_prefixes: true,
+    whole_attachment_renders: false,
     ray_traversal: true,
     traversal_exclusion: true,
     render_ray_query: true,
@@ -197,6 +214,7 @@ pub(crate) const V26A428: Variant = Variant {
     render_id_at_create: true,
     objects_after_release: true,
     telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_16MS,
+    multi_pair_render: false,
 };
 
 /// The M4 Pro firmware (25G83, `mBoot-18000.161.10`).
@@ -221,6 +239,7 @@ pub(crate) const V25G83: Variant = Variant {
     // Tiling and fragment kicks wait on their own prefixes, as on the A18 Pro. Measured on the
     // M4 Max 25G83 build (ec3ced95) and on the M4 Pro (J616s).
     render_stage_prefixes: true,
+    whole_attachment_renders: false,
     ray_traversal: true,
     // Not measured on this firmware.
     traversal_exclusion: false,
@@ -248,6 +267,7 @@ pub(crate) const V25G83: Variant = Variant {
     // Pstate reports (tags 0x19/0x1b) and 8 ms timestamped utilisation records (tag 0x13),
     // measured on T6040 (J616s) and T6041.
     telemetry_protocol: crate::g17::telemetry::Protocol::PSTATE_8MS,
+    multi_pair_render: false,
 };
 
 /// The 26A428 firmware of the M5 GPUs, which runs the M5 protocol (the M5 graph, queues and
@@ -269,6 +289,13 @@ pub(crate) const V26A428_M5: Variant = Variant {
 /// The 27.2 M5 firmware (26B123): the 26A428 M5 protocol with the 26B123 InitData layouts.
 pub(crate) const V26B123_M5: Variant = Variant {
     m5_layouts: Some(M5Layouts::V26B123),
+    ..V26A428_M5
+};
+
+/// The A18 Pro's 27.2 firmware (26B123): the protocol the J813 runs on the common 26B123
+/// graph, with the A18 Pro's 48 KiB tile buffer (4x MSAA at 24 B/sample, 32x16 utiles).
+pub(crate) const V26B123_G17P: Variant = Variant {
+    max_tile_buffer: crate::g17::command::TILE_BUFFER_48K,
     ..V26A428_M5
 };
 

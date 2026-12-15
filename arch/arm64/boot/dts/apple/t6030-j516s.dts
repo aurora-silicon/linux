@@ -11,6 +11,7 @@
 
 #include "t6030.dtsi"
 #include "t603x-j514-j516.dtsi"
+#include "spi1-nvram.dtsi"
 #include "t6030-j514s-j516s-audio.dtsi"
 #include "t603x-j514s-j516s-usb4.dtsi"
 #include "t603x-j514s-j516s-hdmi.dtsi"
@@ -266,3 +267,5 @@
 		apple,sleep-report = /bits/ 8 <0x21 0x00>;
 	};
 };
+
+#include "macbook-pro-16-lcd-camera-cutout.dtsi"
