@@ -424,7 +424,7 @@ impl ComputeSlot {
             barrier: cmds.barrier.clone(),
             context_store: alloc(
                 o,
-                0x40000,
+                fw_factory.compute_layout().context_store_size,
                 sh,
                 Client::nc(state + client::COMPUTE_CONTEXT_OFF),
                 0,
@@ -454,7 +454,12 @@ impl ComputeSlot {
     /// Unit `k` sharing its VM's [`super::resources::SharedComputeUma`] descriptor and pool.
     /// Keeps no reference to any specific UMA slot so the VM can migrate on quarantine without
     /// rebuilding per-unit arenas.
-    pub(crate) fn new_shared_in(o: &mut Objects, k: u64, cmds: &UnitCmds) -> Result<Self> {
+    pub(crate) fn new_shared_in(
+        o: &mut Objects,
+        fw_factory: &Factory,
+        k: u64,
+        cmds: &UnitCmds,
+    ) -> Result<Self> {
         let sh = Class::Shared;
         Ok(Self {
             its: alloc(o, 16, sh, None, 0, false)?,
@@ -471,7 +476,7 @@ impl ComputeSlot {
             barrier: cmds.barrier.clone(),
             context_store: alloc(
                 o,
-                0x40000,
+                fw_factory.compute_layout().context_store_size,
                 sh,
                 Client::nc(client::compute_context(k)),
                 0,
@@ -499,7 +504,7 @@ impl ComputeSlot {
         }
         self.seq.fill(0, 0, 0x300)?;
         self.aux.fill(0, 0, 0x4000)?;
-        self.context_store.fill(0, 0, 0x40000)?;
+        self.context_store.fill(0, 0, self.context_store.size)?;
         self.preempt.fill(0, 0, 0x4000)
     }
 }
@@ -1987,8 +1992,8 @@ impl Slots {
         self.pick_pass_in_for(resources, geo, picked, None)
     }
     /// Selects a render pass slot in `resources` with capacity for `geo`, preferring slots
-    /// already owned by `vm_id` (clean before dirty) and unowned slots before retargeting
-    /// another VM's warm pass slot.
+    /// already owned by `vm_id` (already-scrubbed first, then smallest remaining synchronous WC
+    /// scrub span) and unowned slots before retargeting another VM's warm pass slot.
     pub(crate) fn pick_pass_in_for(
         &self,
         resources: &super::resources::Prepared,
@@ -2000,14 +2005,24 @@ impl Slots {
             return None;
         }
         let n = resources.render_passes().ok()?.min(sizes::RENDER_SLOTS);
-        let mut same_clean_partial = None;
-        let mut same_dirty = None;
+        let mut same_fallback: Option<(usize, u64, bool)> = None;
         let mut unowned_clean = None;
         let mut unowned_dirty = None;
         let mut other_full_clean = None;
-        let mut other_clean_partial = None;
-        let mut other_dirty = None;
+        let mut other_fallback: Option<(usize, u64, bool)> = None;
         let mut saw_scrubbing = false;
+        let better_fallback =
+            |best: &mut Option<(usize, u64, bool)>, k: usize, bytes: u64, clean: bool| {
+                let replace = match *best {
+                    None => true,
+                    Some((_, best_bytes, best_clean)) => {
+                        bytes < best_bytes || (bytes == best_bytes && clean && !best_clean)
+                    }
+                };
+                if replace {
+                    *best = Some((k, bytes, clean));
+                }
+            };
         for i in 0..n {
             let k = (self.pass_cursor as usize + i) % n;
             let Ok(p) = resources.render_pass(k) else {
@@ -2023,12 +2038,13 @@ impl Slots {
                     continue;
                 }
                 let clean = self.scrub.is_clean(k);
-                let full_clean = clean
-                    && resources.render_pass_dirty(k).is_ok_and(|d| {
-                        let need = d.tilemap.load(Ordering::Acquire).min(geo.tilemap_bytes);
-                        need <= d.tilemap_clean.load(Ordering::Acquire)
-                            && d.heap.load(Ordering::Acquire) == 0
-                    });
+                let sync_bytes = resources.render_pass_dirty(k).map_or(u64::MAX, |d| {
+                    let need = d.tilemap.load(Ordering::Acquire).min(geo.tilemap_bytes);
+                    let already = d.tilemap_clean.load(Ordering::Acquire);
+                    let heap = d.heap.load(Ordering::Acquire);
+                    need.saturating_sub(already).saturating_add(heap)
+                });
+                let full_clean = clean && sync_bytes == 0;
                 if let Some(id) = vm_id {
                     let same_vm = !self.render.scrub_full[k]
                         && self.render.owner[k].as_ref().is_some_and(|o| o.id == id);
@@ -2036,11 +2052,7 @@ impl Slots {
                         if full_clean {
                             return Some(k);
                         }
-                        if clean {
-                            same_clean_partial.get_or_insert(k);
-                        } else {
-                            same_dirty.get_or_insert(k);
-                        }
+                        better_fallback(&mut same_fallback, k, sync_bytes, clean);
                     } else if self.render.owner[k].is_none() {
                         if full_clean {
                             unowned_clean.get_or_insert(k);
@@ -2049,27 +2061,22 @@ impl Slots {
                         }
                     } else if full_clean {
                         other_full_clean.get_or_insert(k);
-                    } else if clean {
-                        other_clean_partial.get_or_insert(k);
                     } else {
-                        other_dirty.get_or_insert(k);
+                        better_fallback(&mut other_fallback, k, sync_bytes, clean);
                     }
                 } else if full_clean {
                     return Some(k);
-                } else if clean {
-                    other_clean_partial.get_or_insert(k);
                 } else {
-                    other_dirty.get_or_insert(k);
+                    better_fallback(&mut other_fallback, k, sync_bytes, clean);
                 }
             }
         }
-        if let Some(k) = same_clean_partial
-            .or(same_dirty)
+        if let Some(k) = same_fallback
+            .map(|(k, _, _)| k)
             .or(unowned_clean)
             .or(unowned_dirty)
             .or(other_full_clean)
-            .or(other_clean_partial)
-            .or(other_dirty)
+            .or(other_fallback.map(|(k, _, _)| k))
         {
             return Some(k);
         }

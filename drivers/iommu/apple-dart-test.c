@@ -1512,6 +1512,123 @@ static void apple_dart_test_strict_engines(struct kunit *test)
 				       "%s", lazy[i]);
 }
 
+static void apple_dart_test_prores_rpm_link(struct kunit *test)
+{
+	static const char prores_compat[] = "apple,t6041-prores\0apple,prores";
+	static const char t8140_compat[] = "apple,t8140-prores";
+	static const char other_compat[] = "apple,t6041-sep";
+	struct property prores_prop = {
+		.name = "compatible",
+		.length = sizeof(prores_compat),
+		.value = (void *)prores_compat,
+	};
+	struct property t8140_prop = {
+		.name = "compatible",
+		.length = sizeof(t8140_compat),
+		.value = (void *)t8140_compat,
+	};
+	struct property other_prop = {
+		.name = "compatible",
+		.length = sizeof(other_compat),
+		.value = (void *)other_compat,
+	};
+	struct device_node prores_node = { .properties = &prores_prop };
+	struct device_node t8140_node = { .properties = &t8140_prop };
+	struct device_node other_node = { .properties = &other_prop };
+	struct of_phandle_args args = { .args_count = 1 };
+	struct iommu_fwspec prores_fwspec = {};
+	struct iommu_fwspec other_fwspec = {};
+	struct apple_dart *prores_dart, *other_dart;
+	struct device *prores_dev, *other_dev;
+	struct iommu_device *iommu;
+	int ret;
+
+	prores_dart = apple_dart_test_t8110(test, "apple-dart-prores-rpm");
+	prores_dart->ias = 36;
+	prores_dart->pgsize = SZ_16K;
+	prores_dart->dma_max = DMA_BIT_MASK(36);
+	other_dart = apple_dart_test_t8110(test, "apple-dart-other-rpm");
+	other_dart->ias = 36;
+	other_dart->pgsize = SZ_16K;
+	other_dart->dma_max = DMA_BIT_MASK(36);
+
+	prores_dev = kunit_device_register(test, "apple-dart-prores-consumer");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, prores_dev);
+	other_dev = kunit_device_register(test, "apple-dart-other-consumer");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, other_dev);
+
+	prores_dev->iommu = kunit_kzalloc(test, sizeof(*prores_dev->iommu), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, prores_dev->iommu);
+	prores_dev->iommu->fwspec = &prores_fwspec;
+	other_dev->iommu = kunit_kzalloc(test, sizeof(*other_dev->iommu), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, other_dev->iommu);
+	other_dev->iommu->fwspec = &other_fwspec;
+
+	/* No OF node keeps DL_FLAG_RPM_ACTIVE. */
+	KUNIT_EXPECT_EQ(test, apple_dart_consumer_link_flags(other_dev, other_dart),
+			(u32)(DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_SUPPLIER |
+			      DL_FLAG_RPM_ACTIVE));
+
+	prores_dev->of_node = &t8140_node;
+	KUNIT_EXPECT_EQ(test, apple_dart_consumer_link_flags(prores_dev, prores_dart),
+			(u32)(DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_SUPPLIER));
+
+	prores_dev->of_node = &prores_node;
+	other_dev->of_node = &other_node;
+
+	KUNIT_EXPECT_EQ(test, apple_dart_consumer_link_flags(prores_dev, prores_dart),
+			(u32)(DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_SUPPLIER));
+	KUNIT_EXPECT_EQ(test, apple_dart_consumer_link_flags(other_dev, other_dart),
+			(u32)(DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_SUPPLIER |
+			      DL_FLAG_RPM_ACTIVE));
+	other_dart->isp_host = true;
+	KUNIT_EXPECT_EQ(test, apple_dart_consumer_link_flags(other_dev, other_dart),
+			(u32)DL_FLAG_PM_RUNTIME);
+	other_dart->isp_host = false;
+
+	scoped_guard(mutex, &iommu_probe_device_lock) {
+		ret = apple_dart_configure_stream(prores_dev, prores_dart, &args);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		if (!ret) {
+			iommu = apple_dart_probe_device(prores_dev);
+			KUNIT_EXPECT_PTR_EQ(test, iommu, &prores_dart->iommu);
+		}
+		ret = apple_dart_configure_stream(other_dev, other_dart, &args);
+		KUNIT_EXPECT_EQ(test, ret, 0);
+		if (!ret) {
+			iommu = apple_dart_probe_device(other_dev);
+			KUNIT_EXPECT_PTR_EQ(test, iommu, &other_dart->iommu);
+		}
+	}
+
+	/*
+	 * ProRes omits DL_FLAG_RPM_ACTIVE so IOMMU probe does not pin its DART
+	 * active, while non-RPM consumers keep DL_FLAG_RPM_ACTIVE.
+	 */
+	KUNIT_EXPECT_EQ(test, atomic_read(&prores_dart->dev->power.usage_count), 0);
+	KUNIT_EXPECT_EQ(test, atomic_read(&other_dart->dev->power.usage_count), 1);
+
+	/* Driver core supplier get/put around a failed probe returns usage to 0. */
+	pm_runtime_get_suppliers(prores_dev);
+	KUNIT_EXPECT_EQ(test, atomic_read(&prores_dart->dev->power.usage_count), 1);
+	pm_runtime_put_suppliers(prores_dev);
+	KUNIT_EXPECT_EQ(test, atomic_read(&prores_dart->dev->power.usage_count), 0);
+
+	if (dev_iommu_priv_get(prores_dev))
+		apple_dart_release_device(prores_dev);
+	if (dev_iommu_priv_get(other_dev))
+		apple_dart_release_device(other_dev);
+	prores_dev->iommu = NULL;
+	other_dev->iommu = NULL;
+	prores_dev->of_node = NULL;
+	other_dev->of_node = NULL;
+	kunit_device_unregister(test, prores_dev);
+	kunit_device_unregister(test, other_dev);
+	KUNIT_EXPECT_EQ(test, atomic_read(&other_dart->dev->power.usage_count), 0);
+	pm_runtime_disable(prores_dart->dev);
+	pm_runtime_disable(other_dart->dev);
+}
+
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
 #define APPLE_DART_TEST_PS_SLICE 42
 
@@ -2787,6 +2904,132 @@ static void apple_dart_test_t8020_display_streams_dark_order(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, READ_ONCE(dart->display_tlb_stale));
 }
 
+/*
+ * T6000 display DARTs share the T8020 register layout (42-bit OAS) and must
+ * route through apple_dart_t8020_display_streams() so stream 0 (scanout) and
+ * stream 4 (PIODMA) TTBR/TCR/enable state are saved before power-down and
+ * restored on wake instead of writing T8110 offsets.
+ */
+static void apple_dart_test_t6000_display_streams_restore(struct kunit *test)
+{
+	const u32 streams = BIT(0) | BIT(4);
+	const u32 saved_tcr = DART_T8020_TCR_TRANSLATE_ENABLE;
+	const u32 saved_ttbr0 = DART_T8020_TTBR_VALID | 0x4200;
+	const u32 saved_ttbr4 = DART_T8020_TTBR_VALID | 0x4300;
+	struct apple_dart_test_t8020_ctx *ctx;
+	struct apple_dart_hw hw = apple_dart_hw_t6000;
+	struct apple_dart *dart;
+	void *regs;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->dev = kunit_device_register(test, "apple-dart-t6000-disp-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	regs = vzalloc(APPLE_DART_TEST_REGS_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_dart_test_vfree, regs), 0);
+
+	hw.invalidate_tlb = apple_dart_test_t8020_record_inv;
+	dart->regs = (__force void __iomem *)regs;
+	dart->hw = &hw;
+	dart->num_streams = 16;
+	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
+	dev_set_drvdata(dart->dev, dart);
+	test->priv = ctx;
+
+	writel(saved_tcr, dart->regs + DART_TCR(dart, 0));
+	writel(saved_ttbr0, dart->regs + DART_TTBR(dart, 0, 0));
+	writel(saved_tcr, dart->regs + DART_TCR(dart, 4));
+	writel(saved_ttbr4, dart->regs + DART_TTBR(dart, 4, 0));
+	writel(streams, dart->regs + dart->hw->enable_streams);
+
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, streams, false, true), 0);
+	KUNIT_EXPECT_TRUE(test, dart->display_saved);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dart->host_off));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dart->display_dark));
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + dart->hw->enable_streams), 0U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), saved_tcr);
+	KUNIT_EXPECT_EQ(test, ctx->count, 1U);
+
+	/* Power loss clears registers; wake must restore both stream 0 and stream 4. */
+	memset_io(dart->regs, 0, APPLE_DART_TEST_REGS_SIZE);
+	ctx->count = 0;
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, streams, true, false), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->display_dark));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->host_off));
+	KUNIT_EXPECT_FALSE(test, dart->display_saved);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)), saved_tcr);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 0, 0)), saved_ttbr0);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 4)), saved_tcr);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 4, 0)), saved_ttbr4);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + dart->hw->enable_streams) & streams, streams);
+	KUNIT_ASSERT_EQ(test, ctx->count, 2U);
+	KUNIT_EXPECT_TRUE(test, ctx->inv[1].dark);
+	KUNIT_EXPECT_EQ(test, ctx->inv[1].tcr0, saved_tcr);
+	KUNIT_EXPECT_EQ(test, ctx->inv[1].ttbr0, saved_ttbr0);
+}
+
+/*
+ * A locked T6000 DCP DART whose wake boot object keeps the requested active
+ * stream (stream 0) intact while an unused stream differs must resume cleanly,
+ * whereas a locked DART whose requested active stream lost its translations
+ * must still fail with -EIO and keep the stream off.
+ */
+static void apple_dart_test_t6000_locked_display_streams(struct kunit *test)
+{
+	const u32 streams = BIT(0);
+	const u32 saved_tcr = DART_T8020_TCR_TRANSLATE_ENABLE;
+	const u32 saved_ttbr0 = DART_T8020_TTBR_VALID | 0x5100;
+	struct apple_dart_test_t8020_ctx *ctx;
+	struct apple_dart_hw hw = apple_dart_hw_t6000;
+	struct apple_dart *dart;
+	void *regs;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->dev = kunit_device_register(test, "apple-dart-t6000-locked-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dart->dev);
+	regs = vzalloc(APPLE_DART_TEST_REGS_SIZE);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, apple_dart_test_vfree, regs), 0);
+
+	hw.invalidate_tlb = apple_dart_test_t8020_record_inv;
+	dart->regs = (__force void __iomem *)regs;
+	dart->hw = &hw;
+	dart->num_streams = 16;
+	dart->locked = true;
+	spin_lock_init(&dart->lock);
+	spin_lock_init(&dart->managed_lock);
+	dev_set_drvdata(dart->dev, dart);
+	test->priv = ctx;
+
+	writel(DART_T8020_CONFIG_LOCK, dart->regs + DART_T8020_CONFIG);
+	writel(saved_tcr, dart->regs + DART_TCR(dart, 0));
+	writel(saved_ttbr0, dart->regs + DART_TTBR(dart, 0, 0));
+	writel(saved_tcr, dart->regs + DART_TCR(dart, 1));
+	writel(streams, dart->regs + dart->hw->enable_streams);
+
+	/* Unused stream 1 changes across power-down while stream 0 stays intact. */
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, streams, false, true), 0);
+	writel(0, dart->regs + DART_TCR(dart, 1));
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, streams, true, false), 0);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->host_off));
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(dart->display_dark));
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + dart->hw->enable_streams) & streams, streams);
+
+	/* Active stream 0 itself losing its TTBR while locked must still fail with -EIO. */
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, streams, false, true), 0);
+	writel(0, dart->regs + DART_TTBR(dart, 0, 0));
+	KUNIT_ASSERT_EQ(test, apple_dart_display_streams(dart->dev, streams, true, false), -EIO);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dart->host_off));
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + dart->hw->enable_streams) & streams, 0U);
+}
+
 /* A locked four-level stream with one firmware page, as a T6050 boot loader hands it over. */
 struct apple_dart_test_four {
 	struct apple_dart_master_cfg master;
@@ -3224,6 +3467,39 @@ static void apple_dart_test_hib_defer_probe(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_dart_hib_defer_probe(true, true));
 }
 
+static void apple_dart_test_streams_translated(struct kunit *test)
+{
+	struct apple_dart *dart = apple_dart_test_tunnel(test);
+	u32 tcr_4l = DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_FOUR_LEVEL;
+	unsigned int sid;
+
+	dart->tunneled = false;
+	dart->hw = &apple_dart_hw_t8110;
+	dart->num_streams = 16;
+	dart->four_level = true;
+	dart->version = 0x0204;
+
+	/* Zeroed registers (or non-readback bypass) must not match translated. */
+	KUNIT_EXPECT_FALSE(test, apple_dart_streams_translated(dart));
+
+	/* All streams in 4-level translation with valid TTBR must match. */
+	for (sid = 0; sid < dart->num_streams; sid++) {
+		writel(tcr_4l, dart->regs + DART_TCR(dart, sid));
+		writel(DART_T8110_TTBR_VALID | 0x10000004U,
+		       dart->regs + DART_TTBR(dart, sid, 0));
+	}
+	KUNIT_EXPECT_TRUE(test, apple_dart_streams_translated(dart));
+
+	/* Missing FOUR_LEVEL bit on a four-level DART must not match. */
+	writel(DART_T8110_TCR_TRANSLATE_ENABLE, dart->regs + DART_TCR(dart, 1));
+	KUNIT_EXPECT_FALSE(test, apple_dart_streams_translated(dart));
+	writel(tcr_4l, dart->regs + DART_TCR(dart, 1));
+
+	/* Invalid TTBR on any stream must not match. */
+	writel(0, dart->regs + DART_TTBR(dart, 0, 0));
+	KUNIT_EXPECT_FALSE(test, apple_dart_streams_translated(dart));
+}
+
 static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_ave_text_prot),
 	KUNIT_CASE(apple_dart_test_cache_coherency),
@@ -3231,6 +3507,7 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_dapf_t8020_same),
 	KUNIT_CASE(apple_dart_test_dapf_t8020_replay),
 	KUNIT_CASE(apple_dart_test_strict_engines),
+	KUNIT_CASE(apple_dart_test_prores_rpm_link),
 	KUNIT_CASE(apple_dart_test_topology),
 	KUNIT_CASE(apple_dart_test_iommu_specifiers),
 	KUNIT_CASE(apple_dart_test_stream_bounds),
@@ -3282,6 +3559,9 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_resume_retained_bypass_t8103),
 	KUNIT_CASE(apple_dart_test_resume_retained_bypass_t8110),
 	KUNIT_CASE(apple_dart_test_t8020_display_streams_dark_order),
+	KUNIT_CASE(apple_dart_test_t6000_display_streams_restore),
+	KUNIT_CASE(apple_dart_test_t6000_locked_display_streams),
+	KUNIT_CASE(apple_dart_test_streams_translated),
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
 	KUNIT_CASE(apple_dart_test_host_power_cycle),
 	KUNIT_CASE(apple_dart_test_host_power_lost),

@@ -765,6 +765,59 @@ static void sio_system_resume_idle_rearm_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
 }
 
+static int sio_test_coproc_reg_ret;
+
+static int sio_test_coproc_reg_stub(struct device *dev, struct sio_data *sio)
+{
+	return sio_test_coproc_reg_ret;
+}
+
+static void sio_commit_stop_eopnotsupp_test(struct kunit *test)
+{
+	struct device *dev = kunit_device_register(test, "apple-sio-commit-stop-test");
+	struct sio_data *sio;
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	sio = kunit_kzalloc(test, sizeof(*sio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sio);
+
+	sio->dev = dev;
+	sio->hw = &sio_hw_t6050;
+	mutex_init(&sio->config_lock);
+	spin_lock_init(&sio->tags.lock);
+	dev_set_drvdata(dev, sio);
+
+	/* 1. Unstubbed under CONFIG_APPLE_SOC_SLEEP=n: -EOPNOTSUPP is non-fatal. */
+	if (!IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)) {
+		KUNIT_EXPECT_EQ(test, sio_register_commit_stop(dev, sio), 0);
+		KUNIT_EXPECT_FALSE(test, sio->commit_stop_registered);
+	}
+
+	/* 2. Stubbed -EOPNOTSUPP succeeds without setting commit_stop_registered. */
+	kunit_activate_static_stub(test, sio_coproc_register_commit_stop,
+				   sio_test_coproc_reg_stub);
+	sio->commit_stop_registered = false;
+	sio_test_coproc_reg_ret = -EOPNOTSUPP;
+	KUNIT_EXPECT_EQ(test, sio_register_commit_stop(dev, sio), 0);
+	KUNIT_EXPECT_FALSE(test, sio->commit_stop_registered);
+
+	/* Firmware sleep refuses cleanly when commit stop was not registered. */
+	KUNIT_EXPECT_EQ(test, sio_suspend_firmware(sio), -EOPNOTSUPP);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->asleep));
+
+	/* 3. Other registration errors stay fatal. */
+	sio_test_coproc_reg_ret = -ENOSPC;
+	KUNIT_EXPECT_EQ(test, sio_register_commit_stop(dev, sio), -ENOSPC);
+	KUNIT_EXPECT_FALSE(test, sio->commit_stop_registered);
+
+	/* 4. Successful registration marks commit_stop_registered and allows suspend. */
+	sio_test_coproc_reg_ret = 0;
+	KUNIT_EXPECT_EQ(test, sio_register_commit_stop(dev, sio), 0);
+	KUNIT_EXPECT_TRUE(test, sio->commit_stop_registered);
+	KUNIT_EXPECT_EQ(test, sio_suspend_firmware(sio), 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->asleep));
+}
+
 static struct kunit_case sio_boot_test_cases[] = {
 	KUNIT_CASE(sio_boot_order_test),
 	KUNIT_CASE(sio_boot_optional_tables_test),
@@ -778,6 +831,7 @@ static struct kunit_case sio_boot_test_cases[] = {
 	KUNIT_CASE(sio_hib_off_pm_noop_test),
 	KUNIT_CASE(sio_restore_off_until_next_boot_test),
 	KUNIT_CASE(sio_system_resume_idle_rearm_test),
+	KUNIT_CASE(sio_commit_stop_eopnotsupp_test),
 	{}
 };
 

@@ -1068,6 +1068,101 @@ static void dcp_s2r_remove_unregisters_pm_notifiers(struct kunit *test)
 #endif
 }
 
+/* T6000 firmware-27 layout selection and indexed external layouts. */
+static void dcp_s2r_t6000_layout(struct kunit *test)
+{
+	struct device_node node = { .name = "dcp", .full_name = "dcp" };
+	struct device dev = { .init_name = "dcp-t6000-s2r-test", .of_node = &node };
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	const struct dcp_s2r_layout *l;
+	static const struct {
+		u32 index;
+		u32 cpu;
+		u32 fe;
+	} ext_cases[] = {
+		{ 1, 0x280, 0x258 },
+		{ 2, 0x2a8, 0x260 },
+		{ 3, 0x1e8, 0x1d0 },
+		{ 4, 0x228, 0x210 },
+	};
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->dev = &dev;
+
+	/* Internal T6000 DCP: 27.2 uses dcp_s2r_t6000; 13.5 stays on sleep_13_5. */
+	dcp->hw = apple_dcp_hw_t6000;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->v27_methods = iomfb_v27_methods("27.2.0");
+	l = dcp_s2r_layout(dcp);
+	KUNIT_ASSERT_PTR_EQ(test, l, &dcp_s2r_t6000);
+	KUNIT_EXPECT_EQ(test, l->disp_cpu, 0x350U);
+	KUNIT_EXPECT_EQ(test, l->disp_fe, 0x328U);
+	KUNIT_EXPECT_EQ(test, l->disp_sys, 0U);
+	KUNIT_EXPECT_EQ(test, l->dcp_streams, (u32)BIT(0));
+	KUNIT_EXPECT_EQ(test, l->disp_streams, (u32)(BIT(0) | BIT(4)));
+	KUNIT_EXPECT_TRUE(test, dcp_s2r_capable(dcp));
+
+	dcp->fw_compat = DCP_FIRMWARE_V_13_5;
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_capable(dcp));
+	KUNIT_EXPECT_NULL(test, dcp_s2r_13_5_layout(dcp));
+
+	/* External T6000 DCPs index dcp_s2r_t6000_ext[0..3], not T8142's table. */
+	dcp->hw = apple_dcp_hw_t6000_dcpext;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	for (i = 0; i < ARRAY_SIZE(ext_cases); i++) {
+		dcp->index = ext_cases[i].index;
+		l = dcp_s2r_layout(dcp);
+		KUNIT_ASSERT_PTR_EQ(test, l, &dcp_s2r_t6000_ext[i]);
+		KUNIT_EXPECT_EQ(test, l->disp_cpu, ext_cases[i].cpu);
+		KUNIT_EXPECT_EQ(test, l->disp_fe, ext_cases[i].fe);
+		KUNIT_EXPECT_EQ(test, l->disp_sys, 0U);
+		KUNIT_EXPECT_EQ(test, l->dcp_streams, (u32)BIT(0));
+		KUNIT_EXPECT_EQ(test, l->disp_streams, (u32)(BIT(0) | BIT(4)));
+	}
+
+	/* T8142 external indexed layouts keep resolving dcp_s2r_t8142_ext[0..1]. */
+	dcp->hw = apple_dcp_hw_t8142_dcpext;
+	dcp->index = 1;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_s2r_layout(dcp), &dcp_s2r_t8142_ext[0]);
+	dcp->index = 2;
+	KUNIT_EXPECT_PTR_EQ(test, dcp_s2r_layout(dcp), &dcp_s2r_t8142_ext[1]);
+}
+
+/*
+ * An internal DCP whose firmware took the pipe down at start-up (broken or
+ * absent panel) must skip set_power_state(0)/D572 during quiesce and skip
+ * set_power_state(1)/D572 after warm restart on resume.
+ */
+static void dcp_s2r_pipe_off_since_start(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_quiesce_test_setup(test);
+	struct apple_dcp *dcp = ctx->dcp;
+	static const struct dcp_s2r_test_ops wake_ops = {
+		.d572_timeout_ms = 20,
+	};
+	u32 status = 0;
+
+	dcp->s2r_refused_off = false;
+	dcp->hw = apple_dcp_hw_t6000;
+	dcp->active = false;
+	dcp_s2r_dart_power(dcp, 0);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->pipe_off));
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(dcp->pipe_off_since_start));
+
+	ctx->idle_ret = 0;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_quiesce(dcp, &status), 0);
+	KUNIT_EXPECT_EQ(test, ctx->power_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->a500_calls, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->idle_calls, 1U);
+
+	dcp->s2r_test_ops = &wake_ops;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_display_on(dcp), 0);
+	KUNIT_EXPECT_EQ(test, ctx->power_calls, 0U);
+	KUNIT_EXPECT_EQ(test, ctx->nops, 1U);
+	KUNIT_EXPECT_EQ(test, ctx->ops[0], DCP_S2R_TEST_DOMAINS_ON);
+}
+
 #ifdef CONFIG_HIBERNATION
 struct dcp_hib_restore_test_work {
 	struct apple_dcp dcp;
@@ -1406,6 +1501,8 @@ static void dcp_hib_release_memdescs_unmaps_piodma(struct kunit *test)
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_t6020_gated_by_sleep_tested),
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
+	KUNIT_CASE(dcp_s2r_t6000_layout),
+	KUNIT_CASE(dcp_s2r_pipe_off_since_start),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_layout),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_order),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_resume_dart_fail),

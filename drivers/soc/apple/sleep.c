@@ -2323,6 +2323,30 @@ int apple_sleep_coproc_register_first(struct device *dev, int (*last_stop)(void 
 }
 EXPORT_SYMBOL_GPL(apple_sleep_coproc_register_first);
 
+static struct aura_s2r_mailbox *apple_sleep_resume_mailbox(void)
+{
+	struct apple_sleep *s = READ_ONCE(apple_sleep);
+
+	if (!s || !s->mbox || s->mbox_lost)
+		return NULL;
+
+	return s->mbox;
+}
+
+bool apple_sleep_resume_count_available(void)
+{
+	return !!apple_sleep_resume_mailbox();
+}
+EXPORT_SYMBOL_GPL(apple_sleep_resume_count_available);
+
+u64 apple_sleep_resume_count(void)
+{
+	struct aura_s2r_mailbox *mbox = apple_sleep_resume_mailbox();
+
+	return mbox ? READ_ONCE(mbox->resumes) : 0;
+}
+EXPORT_SYMBOL_GPL(apple_sleep_resume_count);
+
 int apple_sleep_coproc_set_last_check(struct device *dev, int (*last_check)(void *data))
 {
 	struct apple_sleep_coproc *c;
@@ -2840,6 +2864,7 @@ static struct device *apple_sleep_wdt_dev;
 static void (*apple_sleep_wdt_restore)(void *data);
 static void *apple_sleep_wdt_data;
 static bool apple_sleep_wd2_owned;
+static ktime_t apple_sleep_wd2_deadline;
 
 static bool apple_sleep_wdt_same_block(const struct resource *sleep_wdt,
 				       const struct resource *wdt)
@@ -2956,8 +2981,26 @@ static void apple_sleep_wdt_end(void __iomem *wdt)
 	if (apple_sleep_wdt_restore)
 		apple_sleep_wdt_restore(apple_sleep_wdt_data);
 	apple_sleep_wd2_owned = false;
+	apple_sleep_wd2_deadline = 0;
 	spin_unlock_irqrestore(&apple_sleep_wdt_lock, flags);
 }
+
+s64 apple_sleep_ans_m5_wd2_remaining_ms(void)
+{
+	unsigned long flags;
+	ktime_t deadline;
+	bool owned;
+
+	spin_lock_irqsave(&apple_sleep_wdt_lock, flags);
+	owned = apple_sleep_wd2_owned;
+	deadline = apple_sleep_wd2_deadline;
+	spin_unlock_irqrestore(&apple_sleep_wdt_lock, flags);
+
+	if (!owned)
+		return -1;
+	return max_t(s64, 0, ktime_ms_delta(deadline, ktime_get()));
+}
+EXPORT_SYMBOL_GPL(apple_sleep_ans_m5_wd2_remaining_ms);
 
 void apple_sleep_display_quiesced(struct device *dev, bool quiesced)
 {
@@ -5327,6 +5370,24 @@ void apple_sleep_reset_wake_state(void)
 	WRITE_ONCE(sleep_smc_woke_alone, false);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_reset_wake_state);
+
+/* Set by radio drivers when Wi-Fi WoWLAN or Bluetooth wake is armed for firmware sleep. */
+static atomic_t sleep_radio_wake_armed = ATOMIC_INIT(0);
+
+void apple_sleep_radio_wake_set(unsigned int mask, bool armed)
+{
+	if (armed)
+		atomic_or(mask, &sleep_radio_wake_armed);
+	else
+		atomic_andnot(mask, &sleep_radio_wake_armed);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_radio_wake_set);
+
+bool apple_sleep_radio_wake_armed(void)
+{
+	return !!atomic_read(&sleep_radio_wake_armed);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_radio_wake_armed);
 
 /* Set by the SMC's driver at probe: its wake record has the radios' source (wifibt). */
 static bool sleep_radio_wake_relay;
@@ -8360,6 +8421,8 @@ static int apple_sleep_begin(suspend_state_t state)
 
 		spin_lock_irqsave(&apple_sleep_wdt_lock, flags);
 		apple_sleep_wd2_owned = true;
+		apple_sleep_wd2_deadline = ktime_add_ms(ktime_get(),
+							(u64)WDT_SUSPEND_SECS * MSEC_PER_SEC);
 		apple_sleep_set_wd2(apple_sleep, WDT_SUSPEND_SECS);
 		spin_unlock_irqrestore(&apple_sleep_wdt_lock, flags);
 	}
@@ -8395,6 +8458,7 @@ static void apple_sleep_end(void)
 			apple_sleep->wd1_saved = false;
 		}
 		apple_sleep_wd2_owned = false;
+		apple_sleep_wd2_deadline = 0;
 		spin_unlock_irqrestore(&apple_sleep_wdt_lock, flags);
 	} else if (pm_suspend_via_firmware() && !apple_sleep->soc->no_wd2) {
 		apple_sleep_wdt_end(apple_sleep->wdt);
@@ -10464,11 +10528,12 @@ EXPORT_SYMBOL_GPL(apple_sleep_m5_display_power);
  */
 static const struct {
 	u8 boost, bwr;
+	u32 adma;
 } t6050_disp_ext_pmc[] = {
-	{ 2, 3 },	/* DISPEXT0 */
-	{ 4, 4 },	/* DISPEXT1 */
-	{ 6, 5 },	/* DISPEXT2 */
-	{ 8, 6 },	/* DISPEXT3 */
+	{ 2, 3, SLEEP_REGION_WORD(T6050_PS0, 0x270) },	/* DISPEXT0 */
+	{ 4, 4, SLEEP_REGION_WORD(T6050_PS0, 0x2d8) },	/* DISPEXT1 */
+	{ 6, 5, SLEEP_REGION_WORD(T6050_PS0, 0x2a8) },	/* DISPEXT2 */
+	{ 8, 6, SLEEP_REGION_WORD(T6050_PS0, 0x2c0) },	/* DISPEXT3 */
 };
 
 #define T6050_DISP_PMC_DISP4_BASE	0x286700000ULL
@@ -10547,7 +10612,8 @@ int apple_sleep_m5_dispext_power(struct device *dev, bool on)
 {
 	struct apple_sleep *s = apple_sleep;
 	void __iomem *cpu, *fe, *sys, *pmc;
-	unsigned int d;
+	unsigned long *adma_down;
+	unsigned int d, adma_bit;
 	u32 boost, bwr;
 	int ret = 0;
 
@@ -10565,6 +10631,7 @@ int apple_sleep_m5_dispext_power(struct device *dev, bool on)
 		return -ENOMEM;
 	boost = BIT(t6050_disp_ext_pmc[d - 1].boost);
 	bwr = BIT(t6050_disp_ext_pmc[d - 1].bwr);
+	adma_down = sleep_domain_bitmap(s, t6050_disp_ext_pmc[d - 1].adma, &adma_bit);
 	cpu = sleep_region_reg(s, s->soc->ps.disp[d][0]);
 	fe = sleep_region_reg(s, s->soc->ps.disp[d][1]);
 	sys = sleep_region_reg(s, s->soc->ps.disp[d][2]);
@@ -10581,11 +10648,15 @@ int apple_sleep_m5_dispext_power(struct device *dev, bool on)
 		writel(0x1f04000f, cpu);
 		writel(readl(pmc + T6050_DISP_PMC_BOOST) | boost, pmc + T6050_DISP_PMC_BOOST);
 		writel(readl(pmc + T6050_DISP_PMC_BWR) | bwr, pmc + T6050_DISP_PMC_BWR);
+		if (!ret && adma_down)
+			clear_bit(adma_bit, adma_down);
 		dev_dbg(s->dev, "external display %u power on: %d, CPU %#x FE %#x SYS %#x, PMC boost %#x bandwidth %#x\n",
 			d - 1, ret, readl(cpu), readl(fe), readl(sys),
 			readl(pmc + T6050_DISP_PMC_BOOST), readl(pmc + T6050_DISP_PMC_BWR));
 		return ret;
 	}
+	if (adma_down)
+		set_bit(adma_bit, adma_down);
 	writel(readl(pmc + T6050_DISP_PMC_BOOST) & ~boost, pmc + T6050_DISP_PMC_BOOST);
 	writel(readl(pmc + T6050_DISP_PMC_BWR) & ~bwr, pmc + T6050_DISP_PMC_BWR);
 	writel(0x0f0400ff, cpu);

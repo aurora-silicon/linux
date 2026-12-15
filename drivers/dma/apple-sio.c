@@ -261,6 +261,7 @@ struct sio_data {
 	/* Protocol 10 firmware given the earlier boot tables: no DMA, which would crash it */
 	bool tables_mismatch;
 	bool commit_registered;
+	bool commit_stop_registered;
 	bool commit_used;
 	bool rx_held;
 	u32 protocol;
@@ -2954,6 +2955,27 @@ static bool sio_can_runtime_suspend(const struct sio_data *sio)
 	       !sio->hw->commit_no_cpu_down;
 }
 
+static int sio_coproc_register_commit_stop(struct device *dev, struct sio_data *sio)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sio_coproc_register_commit_stop, dev, sio);
+	return apple_sleep_coproc_register(dev, sio->base, false, sio_commit_stop, sio);
+}
+
+static int sio_register_commit_stop(struct device *dev, struct sio_data *sio)
+{
+	int err;
+
+	err = sio_coproc_register_commit_stop(dev, sio);
+	if (err == -EOPNOTSUPP)
+		return 0;
+	if (err)
+		return err;
+
+	sio->commit_stop_registered = true;
+	apple_sleep_coproc_set_early(dev);
+	return 0;
+}
+
 static int sio_probe(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
@@ -3121,12 +3143,11 @@ static int sio_probe(struct platform_device *pdev)
 		goto err_rpm_put;
 
 	if (hw->commit_stop) {
-		err = apple_sleep_coproc_register(&pdev->dev, sio->base, false, sio_commit_stop, sio);
+		err = sio_register_commit_stop(&pdev->dev, sio);
 		if (err) {
 			dev_err_probe(&pdev->dev, err, "registering the sleep's stop\n");
 			goto err_rpm_put;
 		}
-		apple_sleep_coproc_set_early(&pdev->dev);
 	}
 
 	err = dma_async_device_register(&sio->dma);
@@ -3167,7 +3188,7 @@ rpm_put:
 	return 0;
 
 err_unregister_coproc:
-	if (hw->commit_stop)
+	if (sio->commit_stop_registered)
 		apple_sleep_coproc_unregister(&pdev->dev);
 err_rpm_put:
 	pm_runtime_put_noidle(&pdev->dev);
@@ -3197,7 +3218,7 @@ static void sio_remove(struct platform_device *pdev)
 		sio_put_tx_pm(siochan, put_pm);
 		tasklet_kill(&siochan->vc.task);
 	}
-	if (sio->commit_registered || sio->hw->commit_stop)
+	if (sio->commit_registered || sio->commit_stop_registered)
 		apple_sleep_coproc_unregister(&pdev->dev);
 	if (!sio->firmware_only) {
 		of_dma_controller_free(pdev->dev.of_node);
@@ -3318,7 +3339,7 @@ static __maybe_unused int sio_suspend(struct device *dev)
 		return ret;
 	}
 	WRITE_ONCE(sio->rpm_stopped, true);
-	if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+	if (sio->commit_registered || sio->commit_stop_registered)
 		apple_sleep_coproc_set_quiesced(dev);
 
 	return 0;
@@ -3356,7 +3377,7 @@ static __maybe_unused int sio_resume(struct device *dev)
 	sio_release_stale(sio);
 	WRITE_ONCE(sio->rpm_stopped, false);
 	WRITE_ONCE(sio->rtk_unavailable, false);
-	if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+	if (sio->commit_registered || sio->commit_stop_registered)
 		apple_sleep_coproc_set_ready(dev, false);
 
 	return 0;
@@ -3455,6 +3476,10 @@ static int sio_suspend_firmware(struct sio_data *sio)
 		return 0;
 	}
 	if (sio->hw->commit_stop) {
+		if (!sio->commit_stop_registered) {
+			dev_err(dev, "no stop at the sleep's commit: refusing the sleep\n");
+			return -EOPNOTSUPP;
+		}
 		apple_sleep_coproc_set_ready(dev, true);
 		WRITE_ONCE(sio->asleep, true);
 		return 0;
@@ -3494,7 +3519,7 @@ static __maybe_unused int sio_suspend_late(struct device *dev)
 		return 0;
 	}
 	if (sio->asleep || sio->rpm_stopped || READ_ONCE(sio->hib_off)) {
-		if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+		if (sio->commit_registered || sio->commit_stop_registered)
 			apple_sleep_coproc_set_quiesced(dev);
 		return 0;
 	}
@@ -3531,7 +3556,7 @@ static __maybe_unused int sio_resume_early(struct device *dev)
 			return 0;
 		}
 	}
-	if (sio->commit_registered || (sio->hw && sio->hw->commit_stop))
+	if (sio->commit_registered || sio->commit_stop_registered)
 		apple_sleep_coproc_set_ready(dev, false);
 	/*
 	 * A refused sleep: an idled firmware doesn't wake with its power kept, and SIO_CPU shares
@@ -3800,6 +3825,7 @@ static void sio_config_sleep_handoff_test(struct kunit *test)
 
 	/* The commit-stop path hands off without accessing a real mailbox. */
 	sio->hw = &sio_hw_t6050;
+	sio->commit_stop_registered = true;
 
 	KUNIT_ASSERT_EQ(test, sio_test_configure(client), -ETIME);
 	KUNIT_EXPECT_EQ(test, sio_suspend_firmware(sio), -EBUSY);
