@@ -117,6 +117,9 @@ pub(crate) const CHIP_F_CLASSIC_RING_HEADER: u64 = 1 << 31;
 /// `DRM_AURORA_RENDER_FEW_PRIMITIVES` is accepted as an advisory hint on every tier per
 /// `include/uapi/drm/aurora_drm.h:483` and masked off at ISP encoding when this bit is absent.
 pub(crate) const CHIP_F_FEW_PRIMITIVES: u64 = 1 << 32;
+/// Single-ASC Classic firmware supports commit-time deep-sleep stop and warm RTKit restart
+/// (Stage A/C S2R: G15G T8122 and G16G T8132).
+pub(crate) const CHIP_F_SLEEP_COMMIT: u64 = 1 << 33;
 
 /// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
 /// page whether it is powered, under the handoff lock (stock g16/hw.rs:1155-1159).
@@ -1455,7 +1458,10 @@ pub(crate) static CHIPS: [ChipSpec; 9] = [
         HostBlockMode::Standard13,
         32768,
         128,
-        CHIP_F_IDLE_POWER_OFF | CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
+        CHIP_F_IDLE_POWER_OFF
+            | CHIP_F_NO_VERTEX_CLUSTERING
+            | CHIP_F_ZLS_DEPTH_ONLY
+            | CHIP_F_SLEEP_COMMIT,
         CLASSIC_VM_COMPUTE_PIPES as u8,
         0x02_9000_0000,
         &MMIO_PROFILE_G15G,
@@ -1500,7 +1506,8 @@ pub(crate) static CHIPS: [ChipSpec; 9] = [
             | CHIP_F_INC_PER_BINDING
             | CHIP_F_SOFT_FAULTS_DEFAULT
             | CHIP_F_ZLS_DEPTH_ONLY
-            | CHIP_F_FEW_PRIMITIVES,
+            | CHIP_F_FEW_PRIMITIVES
+            | CHIP_F_SLEEP_COMMIT,
         CLASSIC_VM_COMPUTE_PIPES as u8,
         0x03_0000_0000,
         &MMIO_PROFILE_G16G,

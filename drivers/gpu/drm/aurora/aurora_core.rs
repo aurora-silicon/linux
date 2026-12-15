@@ -8056,9 +8056,13 @@ mod tests {
     fn test_stage_a_eligibility() {
         use sleep::{FabricSnapshot, StageAController, StageAQuiescence};
         let quiet = StageAQuiescence { healthy: true, ..Default::default() };
-        let (classic, neo) = (ok!(chip::lookup_by_id(0x8132)), ok!(chip::lookup_by_id(0x8140)));
+        let (classic, g15g, neo) = (
+            ok!(chip::lookup_by_id(0x8132)), ok!(chip::lookup_by_id(0x8122)),
+            ok!(chip::lookup_by_id(0x8140)),
+        );
         let mut ctl = StageAController::new();
         assert_eq!(ctl.arm(ctl.can_restart(classic), quiet, 0), Err(EOPNOTSUPP));
+        checks!(ctl.arm(ctl.can_restart(g15g), quiet, 0).is_ok()); ok!(ctl.cancel());
         checks!(ctl.arm(ctl.can_restart(neo), quiet, 0).is_ok()); ok!(ctl.cancel());
         ctl.fabric = FabricSnapshot::capture(classic, 0x0100_1000, |_| 1);
         checks!(ctl.arm(ctl.can_restart(classic), quiet, 0).is_ok()); ok!(ctl.cancel());
@@ -8069,12 +8073,14 @@ mod tests {
 
     #[test]
     fn test_stage_b_capabilities() {
-        use chip::{CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE};
+        use chip::{CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE, CHIP_F_SLEEP_COMMIT};
         let mut classic = *ok!(chip::lookup_by_id(0x8132));
+        let mut g15g = *ok!(chip::lookup_by_id(0x8122));
         let mut dual = *ok!(chip::lookup_by_id(0x8140));
-        classic.chip_id = 0; dual.chip_id = 0;
-        checks!(sleep::supported(&classic), sleep::supported(&dual),
+        classic.chip_id = 0; g15g.chip_id = 0; dual.chip_id = 0;
+        checks!(sleep::supported(&classic), sleep::supported(&g15g), sleep::supported(&dual),
                 !sleep::supported(ok!(chip::lookup_by_id(0x6030))));
+        g15g.flags &= !CHIP_F_SLEEP_COMMIT; checks!(!sleep::supported(&g15g));
         classic.flags |= CHIP_F_DUAL_ASC; checks!(!sleep::supported(&classic));
         classic.flags &= !(CHIP_F_DUAL_ASC | CHIP_F_AXI2AF); checks!(!sleep::supported(&classic));
         for flag in [CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE] {
@@ -8089,12 +8095,19 @@ mod tests {
 
     #[test]
     fn test_stage_b_mmio_bounds() {
-        let (classic, dual) = (ok!(chip::lookup_by_id(0x8132)), ok!(chip::lookup_by_id(0x8140)));
+        let (classic, g15g, dual) = (
+            ok!(chip::lookup_by_id(0x8132)), ok!(chip::lookup_by_id(0x8122)),
+            ok!(chip::lookup_by_id(0x8140)),
+        );
         let (asc, fab) = ((regs::ASC_CPU_STATUS + 4) as u64, 0x0100_1000);
         let br = (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64;
         checks!(sleep::mmio_supported(classic, asc, fab),
                 !sleep::mmio_supported(classic, asc - 1, fab),
-                !sleep::mmio_supported(classic, asc, fab - 1), sleep::mmio_supported(dual, 0, br),
+                !sleep::mmio_supported(classic, asc, fab - 1),
+                sleep::mmio_supported(g15g, asc, 0),
+                !sleep::mmio_supported(g15g, asc - 1, 0),
+                !sleep::FabricSnapshot::supported(g15g, fab),
+                sleep::mmio_supported(dual, 0, br),
                 !sleep::mmio_supported(dual, 0, br - 1), !sleep::mmio_supported(dual, asc, 0));
     }
 
@@ -8307,6 +8320,7 @@ mod tests {
         use sleep::{CompleteAction as CA, PrepareAction as PA, StageAController as Ctl};
         use sleep::{StageAQuiescence as Q, StageAState as St};
         checks!(sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8132))),
+                sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8122))),
                 sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8140))),
                 !sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6030))));
         for s in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {

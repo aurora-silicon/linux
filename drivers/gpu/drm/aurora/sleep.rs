@@ -9,27 +9,28 @@
 
 use kernel::prelude::*;
 
-use crate::chip::{ChipSpec, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE};
+use crate::chip::{
+    ChipSpec, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE, CHIP_F_SLEEP_COMMIT,
+};
 use crate::regs;
 
+/// Commit-time deep-sleep stop and warm RTKit restart eligibility.
 /// HAL300 needs a different power sequence and firmware recovery layout.
 pub(crate) fn supported(spec: &ChipSpec) -> bool {
-    if spec.hal_gen != 200 {
-        return false;
-    }
     if spec.is_classic() {
-        spec.is_classic_g16()
-            && spec.has_flag(CHIP_F_AXI2AF)
+        spec.has_flag(CHIP_F_SLEEP_COMMIT)
             && !spec.has_flag(CHIP_F_DUAL_ASC | CHIP_F_FABRIC_BRIDGE)
+            && (!spec.is_classic_g16() || (spec.hal_gen == 200 && spec.has_flag(CHIP_F_AXI2AF)))
     } else {
-        spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
+        spec.hal_gen == 200
+            && spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
             && spec.has_flag(CHIP_F_DUAL_ASC)
             && spec.has_flag(CHIP_F_FABRIC_BRIDGE)
     }
 }
 
 /// Whether automatic live-client deep sleep (Stage C) is supported on `spec`.
-/// Both Classic HAL200 (G16G) and SKSM HAL200 (G17P) preserve UAT page tables and per-VM
+/// Classic (G15G/G16G) and SKSM HAL200 (G17P) preserve UAT page tables and per-VM
 /// queues in DRAM across warm RTKit restart, requiring only submission quiescence and
 /// post-wake pool / render-pair registration invalidation.
 pub(crate) fn live_clients_supported(spec: &ChipSpec) -> bool {
@@ -39,7 +40,8 @@ pub(crate) fn live_clients_supported(spec: &ChipSpec) -> bool {
 /// Missing mappings have size zero. Dual ASC CPU control lives in the mailbox providers.
 pub(crate) fn mmio_supported(spec: &ChipSpec, asc: u64, sgx: u64) -> bool {
     if spec.is_classic() {
-        asc >= (regs::ASC_CPU_STATUS + 4) as u64 && FabricSnapshot::supported(spec, sgx)
+        asc >= (regs::ASC_CPU_STATUS + 4) as u64
+            && (!spec.has_flag(CHIP_F_AXI2AF) || FabricSnapshot::supported(spec, sgx))
     } else {
         let last = regs::SGX_G17_BRIDGE_CTRL_1.max(regs::SGX_G17_GATING_CTRL);
         sgx >= (last + 4) as u64
@@ -114,7 +116,9 @@ impl FabricSnapshot {
     }
 
     pub(crate) fn supported(spec: &ChipSpec, size: u64) -> bool {
-        spec.is_classic() && size >= (FABRIC_BASE + FABRIC_SIZE) as u64
+        spec.is_classic()
+            && spec.has_flag(CHIP_F_AXI2AF)
+            && size >= (FABRIC_BASE + FABRIC_SIZE) as u64
     }
 
     pub(crate) fn capture(spec: &ChipSpec, size: u64, mut read: impl FnMut(usize) -> u32) -> Self {
@@ -339,7 +343,7 @@ impl StageAController {
     }
 
     pub(crate) fn can_restart(&self, spec: &ChipSpec) -> bool {
-        supported(spec) && (!spec.is_classic() || self.fabric.is_valid())
+        supported(spec) && (!spec.has_flag(CHIP_F_AXI2AF) || self.fabric.is_valid())
     }
 
     /// Arm a one-shot controlled restart across the next genuine deep sleep.
