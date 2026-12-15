@@ -17477,6 +17477,11 @@ static void dcp_hib_quiesce(struct apple_dcp *dcp)
 	/* Endpoint objects stay allocated: their services may be referenced. */
 	afk_quiesce(dcp->systemep);
 	dcp->systemep = NULL;
+	if (!dcp_hib_is_ext(dcp) && !IS_ERR_OR_NULL(dcp->avep)) {
+		afk_quiesce(dcp->avep);
+		av_service_disconnect(dcp);
+		dcp->avep = NULL;
+	}
 	if (d) {
 		for (i = 0; i < ARRAY_SIZE(d->graph); i++) {
 			struct apple_dcp_afkep *ep = READ_ONCE(d->graph[i]);
@@ -18496,7 +18501,7 @@ static int dcp_platform_restore_early(struct device *dev)
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 
 	/* The power-off failed, or an in-place test_resume kept firmware live: .restore thaws. */
-	if (!dcp || dcp->hib_poweroff_entered || pm_hibernate_restored_cold() <= 0)
+	if (!dcp || dcp->hib_poweroff_entered || !pm_hibernate_restored_cold())
 		return 0;
 	if (dcp_takeover_was_aborted(dcp) || READ_ONCE(dcp->ext_dead) ||
 	    !dcp_hib_is_ext(dcp) || !dcp_hib_can_restart(dcp) ||
@@ -18533,7 +18538,7 @@ static int dcp_platform_restore(struct device *dev)
 	}
 
 	/* In-place test_resume without a cold boot: the firmware never restarted. */
-	if (pm_hibernate_restored_cold() <= 0 &&
+	if (!pm_hibernate_restored_cold() &&
 	    (!dcp_hib_can_restart(dcp) || dcp_hib_is_13_5(dcp)))
 		return dcp_platform_thaw(dev);
 

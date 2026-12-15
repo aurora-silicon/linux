@@ -1214,15 +1214,34 @@ static void dcp_hib_t8103_13_5_can_restart_and_freeze(struct kunit *test)
 
 		/*
 		 * Quiescing a 13.5 DCP (desktop == NULL) must clear the live
-		 * session state, pipe_off flags, and channel depths cleanly.
+		 * session state, pipe_off flags, channel depths, and (for a
+		 * non-external DCP such as J274 HDMI) any live AV endpoint
+		 * before dcp_hib_start_13_5() calls avep_init() again.
 		 */
-		WRITE_ONCE(dcp->active, true);
-		WRITE_ONCE(dcp->mode_state.valid, true);
-		WRITE_ONCE(dcp->pipe_off, true);
-		WRITE_ONCE(dcp->pipe_off_since_start, true);
-		dcp->ch_cmd.depth = 1;
-		dcp->ch_cb.depth = 1;
-		dcp_hib_quiesce(dcp);
+		{
+			struct apple_dcp_afkep *avep = NULL;
+
+			if (i == 0) {
+				avep = kunit_kzalloc(test, sizeof(*avep), GFP_KERNEL);
+				KUNIT_ASSERT_NOT_NULL(test, avep);
+				spin_lock_init(&avep->lock);
+				mutex_init(&avep->tx_lock);
+				INIT_LIST_HEAD(&avep->compact_cmds);
+				init_waitqueue_head(&avep->compact_orphan_wq);
+				dcp->avep = avep;
+			}
+			WRITE_ONCE(dcp->active, true);
+			WRITE_ONCE(dcp->mode_state.valid, true);
+			WRITE_ONCE(dcp->pipe_off, true);
+			WRITE_ONCE(dcp->pipe_off_since_start, true);
+			dcp->ch_cmd.depth = 1;
+			dcp->ch_cb.depth = 1;
+			dcp_hib_quiesce(dcp);
+			if (avep) {
+				KUNIT_EXPECT_TRUE(test, avep->stopping);
+				KUNIT_EXPECT_NULL(test, dcp->avep);
+			}
+		}
 		KUNIT_EXPECT_EQ(test, READ_ONCE(dcp->hib_phase), DCP_HIB_QUIESCED);
 		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->active));
 		KUNIT_EXPECT_FALSE(test, READ_ONCE(dcp->mode_state.valid));

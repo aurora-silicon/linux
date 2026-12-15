@@ -734,7 +734,7 @@ static int apple_sart_restore_noirq(struct device *dev)
 	struct apple_sart *sart = dev_get_drvdata(dev);
 	unsigned long irqflags;
 
-	if (pm_hibernate_restored_cold() <= 0)
+	if (!pm_hibernate_restored_cold())
 		return apple_sart_resume_noirq(dev);
 
 	spin_lock_irqsave(&sart->lock, irqflags);

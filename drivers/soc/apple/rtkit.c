@@ -3192,10 +3192,8 @@ int apple_rtkit_reinit_cold_retaining_buffers(struct apple_rtkit *rtk)
 	ret = apple_mbox_start(rtk->mbox);
 	if (!ret)
 		ret = apple_mbox_restore(rtk->mbox);
-	if (ret) {
-		apple_rtkit_detach_rx(rtk);
-		flush_workqueue(rtk->wq);
-	}
+	if (ret)
+		apple_rtkit_quiesce_rx(rtk);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_reinit_cold_retaining_buffers);

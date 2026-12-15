@@ -9689,7 +9689,7 @@ static int apple_sleep_restore(struct device *dev)
 		return 0;
 
 	/* Same-boot test_resume or failed power-off: this boot's mailbox is still live. */
-	if (pm_hibernate_restored_cold() <= 0)
+	if (!pm_hibernate_restored_cold())
 		return 0;
 
 	ret = aura_hibernate_boot_chosen_u64("aurora,s2r-mailbox", &pa);
