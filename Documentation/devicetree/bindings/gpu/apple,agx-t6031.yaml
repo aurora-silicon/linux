@@ -49,6 +49,12 @@ properties:
   post-init-providers:
     maxItems: 1
 
+  apple,clpc:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: |
+      Host performance controller receiving GPU submission and idle demand
+      and providing the low-power GPU cap.
+
   apple,pmp-report-entry:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: |
