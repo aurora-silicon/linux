@@ -18,6 +18,7 @@
  * userspace does not ask for protection, DCP's sessions are declined.
  */
 
+#include <kunit/static_stub.h>
 #include <linux/apple-sep-hdcp.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -512,6 +513,8 @@ static void dcp_hdcp_dev_end(struct dcp_hdcp *h)
 	struct apple_epic_service *relay;
 
 	if (!xchg(&h->dev_begun, false))
+		return;
+	if (READ_ONCE(h->dcp->s2r_fw_down) || READ_ONCE(h->dcp->crashed))
 		return;
 	relay = dcp_hdcp_pin(h, &h->relay);
 	if (!relay)
@@ -1150,12 +1153,6 @@ dcp_hdcp_match_service(struct apple_dcp_afkep *ep, const char *service_name,
 	return NULL;
 }
 
-/*
- * The endpoints that carry the HDCP interface services, by firmware: the
- * first one advertised and not driven by anything else is started here.
- */
-static const u8 dcp_hdcp_if_endpoints[] = { AV_AUDIO_ENDPOINT_DESKTOP, DPTX_HDCP_ENDPOINT };
-
 static struct apple_dcp_afkep *dcp_hdcp_start_one(struct apple_dcp *dcp, u8 endpoint,
 						  const struct apple_epic_service_ops *ops,
 						  struct apple_dcp_afkep **slot, const char *what)
@@ -1197,11 +1194,38 @@ static u8 dcp_hdcp_dpdev_endpoint(bool has_dpdev, bool v27_external)
 	return !has_dpdev && v27_external ? AV_ENDPOINT : DPDEV_ENDPOINT;
 }
 
+/*
+ * Whether this external processor's layout places DP/HDMI audio on
+ * AV_AUDIO_ENDPOINT_DESKTOP (0x2b) instead of AV_ENDPOINT (0x29), matching
+ * avep_init(). On those layouts nothing HDCP lives on 0x2b.
+ */
+static bool dcp_hdcp_uses_desktop_audio_ep(const struct apple_dcp *dcp)
+{
+	return dcp_is_v27_external(dcp) ||
+	       dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
+	       dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL;
+}
+
+/*
+ * The endpoint that carries the HDCP interface services. Layouts whose audio
+ * uses AV_AUDIO_ENDPOINT_DESKTOP (0x2b) advertise dcpdptx-hdcp-interface on
+ * DPTX_HDCP_ENDPOINT (0x2d) instead; starting 0x2b when audio left it unrouted
+ * (for example a processor without a DT audio controller such as T6050 dcpext3,
+ * or hdmi_audio=0) grabs the wrong endpoint and leaves 0x2d unstarted until
+ * external-idle opens it paused. Classic layouts keep audio on 0x29 and HDCP
+ * on 0x2b.
+ */
+static u8 dcp_hdcp_if_endpoint(bool has_hdcp_ep, bool desktop_audio)
+{
+	if (desktop_audio)
+		return has_hdcp_ep ? DPTX_HDCP_ENDPOINT : 0;
+	return AV_AUDIO_ENDPOINT_DESKTOP;
+}
+
 void dcp_hdcp_start_endpoints(struct apple_dcp *dcp)
 {
 	struct dcp_hdcp *h = READ_ONCE(dcp->hdcp);
-	u8 dpdev;
-	int i;
+	u8 dpdev, if_ep;
 
 	if (!h || IS_ERR_OR_NULL(dcp->rtk))
 		return;
@@ -1211,8 +1235,10 @@ void dcp_hdcp_start_endpoints(struct apple_dcp *dcp)
 		dcp_hdcp_start_one(dcp, dpdev, dpdev == AV_ENDPOINT ?
 				   dcp_hdcp_dpdev_v27_ops : dcp_hdcp_dpdev_ops,
 				   &h->dpdev_ep, "DP device");
-	for (i = 0; i < ARRAY_SIZE(dcp_hdcp_if_endpoints) && !h->if_ep; i++)
-		dcp_hdcp_start_one(dcp, dcp_hdcp_if_endpoints[i], dcp_hdcp_service_ops,
+	if_ep = dcp_hdcp_if_endpoint(apple_rtkit_has_endpoint(dcp->rtk, DPTX_HDCP_ENDPOINT),
+				     dcp_hdcp_uses_desktop_audio_ep(dcp));
+	if (!h->if_ep && if_ep)
+		dcp_hdcp_start_one(dcp, if_ep, dcp_hdcp_service_ops,
 				   &h->if_ep, "HDCP interface");
 }
 
@@ -1228,6 +1254,21 @@ struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp, u32 endpoint)
 		return ep;
 	ep = READ_ONCE(h->if_ep);
 	return ep && ep->endpoint == endpoint ? ep : NULL;
+}
+
+void dcp_hdcp_flush_endpoints(struct apple_dcp *dcp)
+{
+	struct dcp_hdcp *h = READ_ONCE(dcp->hdcp);
+	struct apple_dcp_afkep *eps[2];
+	unsigned int i;
+
+	if (!h)
+		return;
+	eps[0] = READ_ONCE(h->dpdev_ep);
+	eps[1] = READ_ONCE(h->if_ep);
+	for (i = 0; i < ARRAY_SIZE(eps); i++)
+		if (!IS_ERR_OR_NULL(eps[i]) && eps[i]->wq)
+			flush_workqueue(eps[i]->wq);
 }
 
 void dcp_hdcp_link_changed(struct apple_dcp *dcp)
@@ -1296,6 +1337,42 @@ struct dcp_hdcp *dcp_hdcp_init(struct apple_dcp *dcp)
 }
 
 /*
+ * Whether unbind or detach must only quiesce host state without sending
+ * RBEP_SHUTDOWN to firmware: live-retained sessions (retain_dma, iBoot DCP)
+ * stay running for the next stage, and stopped or crashed firmware cannot
+ * answer a shutdown request.
+ */
+static bool dcp_hdcp_quiesce_only(const struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->retain_dma) || READ_ONCE(dcp->s2r_fw_down) ||
+	       READ_ONCE(dcp->crashed) || dcp_is_iboot(dcp);
+}
+
+static void dcp_hdcp_ep_teardown(struct apple_dcp_afkep *ep, bool quiesce_only)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdcp_ep_teardown, ep, quiesce_only);
+	if (quiesce_only)
+		afk_quiesce(ep);
+	else
+		afk_shutdown(ep);
+}
+
+/*
+ * Keep the endpoint routed in dcp_hdcp_route() until afk_shutdown() receives
+ * the firmware's RBEP_SHUTDOWN_ACK: clearing the slot first drops the reply
+ * as an unhandled endpoint and forces a timeout on every clean unbind.
+ */
+static void dcp_hdcp_stop_ep(struct apple_dcp_afkep **slot, bool quiesce_only)
+{
+	struct apple_dcp_afkep *ep = READ_ONCE(*slot);
+
+	if (!ep)
+		return;
+	dcp_hdcp_ep_teardown(ep, quiesce_only);
+	WRITE_ONCE(*slot, NULL);
+}
+
+/*
  * Component unbind: the state is device-managed and goes with the bind, so
  * nothing may reach it afterwards. Stop all work, end what is open, shut the
  * endpoints this file started, and unpublish it.
@@ -1303,8 +1380,8 @@ struct dcp_hdcp *dcp_hdcp_init(struct apple_dcp *dcp)
 void dcp_hdcp_fini(struct apple_dcp *dcp)
 {
 	struct dcp_hdcp *h = READ_ONCE(dcp->hdcp);
-	struct apple_dcp_afkep *ep;
 	unsigned long flags;
+	bool quiesce_only;
 
 	if (!h)
 		return;
@@ -1332,12 +1409,9 @@ void dcp_hdcp_fini(struct apple_dcp *dcp)
 	disable_work_sync(&h->caps_work);
 	dcp_hdcp_abort(&h->tx);
 	dcp_hdcp_dev_end(h);
-	ep = xchg(&h->if_ep, NULL);
-	if (ep)
-		afk_shutdown(ep);
-	ep = xchg(&h->dpdev_ep, NULL);
-	if (ep)
-		afk_shutdown(ep);
+	quiesce_only = dcp_hdcp_quiesce_only(dcp);
+	dcp_hdcp_stop_ep(&h->if_ep, quiesce_only);
+	dcp_hdcp_stop_ep(&h->dpdev_ep, quiesce_only);
 	WRITE_ONCE(dcp->hdcp, NULL);
 }
 
