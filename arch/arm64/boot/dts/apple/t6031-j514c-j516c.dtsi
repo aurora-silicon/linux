@@ -12,11 +12,6 @@
 	};
 };
 
-&mtp_mt {
-	/* Palm classes flicker onto fingers for single reports. */
-	apple,palm-debounce;
-};
-
 &port00 {
 	/* CLKREQ# routed on AP GPIO 0 (periph1); enables L1SS and Clock PM. */
 	supports-clkreq;
