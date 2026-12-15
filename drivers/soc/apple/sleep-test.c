@@ -1825,6 +1825,10 @@ static void apple_sleep_test_t8103_commit_restore(struct kunit *test)
 
 	t8103_restore_apcie_gpio(s, t);
 	KUNIT_EXPECT_EQ(test, fake_ps[0x3e8 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, t8103_sleep_soc.ps.apcie_gp,
+			t8103_commit_off[11]);
+	KUNIT_EXPECT_EQ(test, t8103_sleep_soc.ps.gpio,
+			t8103_commit_off[ARRAY_SIZE(t8103_commit_off) - 1]);
 }
 
 struct t8103_ans_ps_test_ctx {
