@@ -482,6 +482,64 @@ static void test_force_filter_and_tap_rejection(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, st.button_down);
 }
 
+static void check_palm_flicker(struct kunit *test, u32 first, u32 second, bool deep)
+{
+	struct magicmouse_force_state st = {
+		.button_down = true,
+		.deep_down = deep,
+		.collective = second > 0,
+		.filt_max = first,
+		.filt_top2 = first + second,
+	};
+	struct magicmouse_force_sample s = { .palm_pending = true };
+
+	/* The first finger is excluded for one report. */
+	if (second)
+		magicmouse_force_sample_add(&s, second);
+	KUNIT_ASSERT_EQ(test, magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+			MAGICMOUSE_CLICK_NONE);
+	KUNIT_EXPECT_TRUE(test, st.deferred_release);
+	KUNIT_EXPECT_EQ(test, st.filt_max, first);
+	KUNIT_EXPECT_EQ(test, st.filt_top2, first + second);
+
+	s.palm_pending = false;
+	magicmouse_force_sample_add(&s, first);
+	KUNIT_EXPECT_EQ(test, magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+			MAGICMOUSE_CLICK_NONE);
+	KUNIT_EXPECT_TRUE(test, st.button_down);
+	KUNIT_EXPECT_EQ(test, st.deep_down, deep);
+	KUNIT_EXPECT_FALSE(test, st.deferred_release);
+}
+
+static void test_force_palm_flicker(struct kunit *test)
+{
+	/* Restarting from zero would turn a steady 95 into a release at 71. */
+	check_palm_flicker(test, 95, 0, false);
+	check_palm_flicker(test, 400, 0, true);
+	/* Only the combined force exceeds the collective release threshold. */
+	check_palm_flicker(test, 60, 55, false);
+}
+
+static void test_force_palm_confirmation(struct kunit *test)
+{
+	struct magicmouse_force_state st = {
+		.button_down = true, .filt_max = 200, .filt_top2 = 200,
+	};
+	struct magicmouse_force_sample s = { .palm_pending = true };
+
+	KUNIT_ASSERT_EQ(test, magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+			MAGICMOUSE_CLICK_NONE);
+	KUNIT_ASSERT_TRUE(test, st.deferred_release);
+
+	/* The palm is confirmed. Only a light neighbouring finger contributes. */
+	s.palm_pending = false;
+	magicmouse_force_sample_add(&s, 50);
+	KUNIT_EXPECT_EQ(test, magicmouse_haptic_force_step(&st, &s, 120, 75, 500, 350),
+			MAGICMOUSE_CLICK_RELEASE);
+	KUNIT_EXPECT_FALSE(test, st.button_down);
+	KUNIT_EXPECT_FALSE(test, st.deferred_release);
+}
+
 static void test_force_multifinger_click_rules(struct kunit *test)
 {
 	struct magicmouse_force_state st = {};
@@ -1110,6 +1168,8 @@ static struct kunit_case magicmouse_haptic_test_cases[] = {
 	KUNIT_CASE(test_tone_shaping),
 	KUNIT_CASE(test_threshold_scaling_and_hysteresis),
 	KUNIT_CASE(test_force_filter_and_tap_rejection),
+	KUNIT_CASE(test_force_palm_flicker),
+	KUNIT_CASE(test_force_palm_confirmation),
 	KUNIT_CASE(test_force_multifinger_click_rules),
 	KUNIT_CASE(test_force_glide_then_double_click),
 	KUNIT_CASE(test_force_add_finger_after_glide),
