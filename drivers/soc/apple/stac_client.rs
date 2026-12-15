@@ -516,15 +516,8 @@ fn stac_ta_handshake<C: TaChannel>(ch: &mut C) -> core::result::Result<Attach, H
 /// rest its body), fragmenting it over the `0xfe` transport when the body is
 /// too large for a direct feature SET. A short body goes direct, as before.
 ///
-/// The frames of one logical report are streamed back to back as feature
-/// SETs: the keyboard reassembles them and answers only after the last frame,
-/// with the single logical reply that covers the whole object. This keyboard
-/// sends nothing between frames — the macOS relay's between-frame feature
-/// request (see [`wire::parse_fragment_notification`]) is a lower-transport
-/// path this USB keyboard does not use, and waiting for it here deadlocked the
-/// host against a keyboard already waiting for the next frame. If `reply_id`
-/// is not 0 the reply is awaited after the last frame and returned; otherwise
-/// the report is fire-and-forget and an empty vector is returned.
+/// hid-apple-ta sends all frames before waiting for a reply. Waiting
+/// between frames would stall a keyboard expecting the next frame.
 fn ta_set_logical(
     report: &[u8],
     reply_id: u8,
@@ -687,9 +680,8 @@ impl SepData {
             .map_err(|_| PairStop::NoChain)?;
         let host = self.stac_body(Op::HostAttestationObject, &[], stac_ops::HOST_OBJECT_REPLY_LEN)?;
         let len = stac_ops::parse_host_object_len(&host).map_err(|_| PairStop::HostObject)?;
-        let digest = crate::image::sha256(&host[stac_ops::WORD..stac_ops::WORD + len])
-            .map_err(|_| PairStop::HostObject)?;
-        wire::check_chain(fw.data(), &digest).map_err(|_| PairStop::WrongChain)?;
+        let object = &host[stac_ops::WORD..stac_ops::WORD + len];
+        wire::check_chain(fw.data(), object).map_err(|_| PairStop::WrongChain)?;
 
         // The attach handshake ran once on identify (see
         // [`stac_ta_identify_run`]); reuse its identity, point and live command
@@ -891,7 +883,7 @@ impl SepData {
         let b = stac_ops::parse_session_begin(&begin)
             .map_err(|_| SessionStop::Enclave(Op::SessionBegin.opcode()))?;
 
-        // Session step 5: host ephemeral + attestation (330B) to the keyboard,
+        // Session step 5: host ephemeral + attestation (1610B) to the keyboard,
         // answered with the keyboard's session material (0x46); then 0x07 finishes.
         let mat_seq = guard.attach.next_sequence();
         let c = wire::session_material_command(

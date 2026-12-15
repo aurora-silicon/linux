@@ -13,17 +13,8 @@
 //! most 512 bytes, the rest zero. Fragments are not answered one by one; the
 //! next command's reply covers them.
 //!
-//! Those are the *logical* reports. On USB the transport under them carries
-//! only short feature reports, so a logical report whose body is over
-//! [`XFE_DIRECT_MAX`] bytes does not go in one feature SET: it is sliced into
-//! fixed 44-byte feature reports on report ID `0xfe` (see [`xfe_frame`]). The
-//! 532-byte `0x6a` fragments above are themselves carried this way, so a large
-//! object travels two layers: logical `0x6a` records, then `0xfe` frames.
-//! The frames of one logical report are streamed back to back; the logical
-//! reply arrives once, after the last frame. On other transports the macOS
-//! relay reads a feature report the keyboard names between frames (see
-//! [`parse_fragment_notification`]); this USB keyboard sends nothing between
-//! frames, so that parser is kept for the documented path and the tests only.
+//! hid-apple-ta frames each logical report according to the negotiated
+//! transport size. It sends all frames before waiting for the logical reply.
 //!
 //! This module only encodes and checks bytes. It logs nothing: identities,
 //! points, attestations and certificates are opaque here.
@@ -166,17 +157,16 @@ pub(crate) fn command(id: u8, step: u32, payload: &[u8]) -> Result<KVec<u8>> {
 }
 
 /// The session key computation command (0x62):
-/// `[0x62][u32 step][65B host_ephemeral][u32 att_len][256B zero-padded host_attestation]` (330 bytes).
+/// `[0x62][u32 step][65B host_ephemeral][u32 att_len][1536B padded attestation]`.
 pub(crate) fn session_material_command(
     step: u32,
     host_ephemeral: &[u8],
     host_attestation: &[u8],
 ) -> Result<KVec<u8>> {
-    const HOST_ATT_SLOT: usize = 256;
-    if host_ephemeral.len() != PUBLIC_POINT_LEN || host_attestation.len() > HOST_ATT_SLOT {
+    if host_ephemeral.len() != PUBLIC_POINT_LEN || host_attestation.len() > SESSION_MATERIAL_SLOT {
         return Err(EINVAL);
     }
-    let total = 1 + WORD + PUBLIC_POINT_LEN + WORD + HOST_ATT_SLOT;
+    let total = 1 + WORD + PUBLIC_POINT_LEN + WORD + SESSION_MATERIAL_SLOT;
     let mut out = KVec::with_capacity(total, GFP_KERNEL)?;
     out.push(cmd::SESSION_MATERIAL, GFP_KERNEL)?;
     out.extend_from_slice(&step.to_le_bytes(), GFP_KERNEL)?;
@@ -228,114 +218,6 @@ pub(crate) fn fragment(
     out[1 + FRAGMENT_HEADER_LEN..1 + FRAGMENT_HEADER_LEN + chunk]
         .copy_from_slice(&object[offset..offset + chunk]);
     Ok(out)
-}
-
-/// The `0xfe` USB transport under the logical reports. A logical report's
-/// body (the bytes after its ID) that does not fit a direct feature SET is
-/// sliced into these fixed 44-byte feature reports:
-///
-///   `[0xfe][logical id][u16 segment word][40-byte chunk]`
-///
-/// Every frame is the full length. The final frame carries fewer valid bytes
-/// than a chunk, but it is not zero-padded: the encoder works out of one
-/// reused fixed-length buffer, overwrites only the final frame's valid prefix,
-/// and leaves the bytes after it as the preceding frame's tail (see
-/// [`xfe_frame`]). The carried logical ID is repeated in every frame and is
-/// neither part of a chunk nor counted in the body length.
-pub(crate) const XFE_REPORT: u8 = 0xfe;
-/// The feature report length, the ID byte included.
-pub(crate) const XFE_FRAME_LEN: usize = 44;
-/// The ID, the logical ID and the two-byte segment word before the chunk.
-pub(crate) const XFE_HEADER_LEN: usize = 4;
-/// The body bytes one frame carries.
-pub(crate) const XFE_CHUNK: usize = XFE_FRAME_LEN - XFE_HEADER_LEN;
-/// The largest logical body a single direct feature SET carries on this USB
-/// path; a larger body is fragmented over `0xfe`.
-pub(crate) const XFE_DIRECT_MAX: usize = 43;
-/// The keyboard's between-frame notification, delivered logical-ID first:
-/// `[0xfe][target feature id][0xff][u16 target length]`.
-pub(crate) const XFE_NOTIFY_LEN: usize = 5;
-
-/// The segment word tags the frame in its top two bits; the low 14 bits carry
-/// a count, an index or a valid-byte length.
-const XFE_FIRST: u16 = 0x4000; // low 14 bits: total frame count N (>= 2).
-const XFE_LAST: u16 = 0x8000; // low 14 bits: valid bytes in the last chunk.
-const XFE_COUNT_MAX: usize = 0x3fff; // the 14-bit field's bound.
-/// The marker between the feature ID and the length in a notification.
-const XFE_NOTIFY_MARKER: u8 = 0xff;
-
-static_assert!(XFE_CHUNK == 40);
-
-/// How many `0xfe` frames a logical body of `len` bytes takes. Meaningful only
-/// for a body that is fragmented (`len > XFE_DIRECT_MAX`), where it is >= 2.
-pub(crate) fn xfe_frame_count(len: usize) -> usize {
-    len.div_ceil(XFE_CHUNK)
-}
-
-/// Frame `index` of `body` on the `0xfe` transport, carrying `logical_id`, as
-/// one 44-byte feature report, the ID first. Every frame is the full length.
-/// The final frame holds its `chunk` valid bytes then, in place of zero
-/// padding, the preceding frame's trailing bytes (what a reused fixed-length
-/// buffer retains); the keyboard commits the logical object on this frame and
-/// takes it only in that form. Refuses a body that fits a direct SET, a frame
-/// count past the 14-bit field, or an index past the end.
-pub(crate) fn xfe_frame(
-    logical_id: u8,
-    body: &[u8],
-    index: usize,
-) -> Result<[u8; XFE_FRAME_LEN]> {
-    let n = xfe_frame_count(body.len());
-    if body.len() <= XFE_DIRECT_MAX || !(2..=XFE_COUNT_MAX).contains(&n) || index >= n {
-        return Err(EINVAL);
-    }
-    let offset = index * XFE_CHUNK;
-    let chunk = core::cmp::min(XFE_CHUNK, body.len() - offset);
-    let word: u16 = if index == 0 {
-        XFE_FIRST | n as u16
-    } else if index == n - 1 {
-        XFE_LAST | chunk as u16
-    } else {
-        index as u16
-    };
-    let mut out = [0u8; XFE_FRAME_LEN];
-    out[0] = XFE_REPORT;
-    out[1] = logical_id;
-    out[2..XFE_HEADER_LEN].copy_from_slice(&word.to_le_bytes());
-    out[XFE_HEADER_LEN..XFE_HEADER_LEN + chunk].copy_from_slice(&body[offset..offset + chunk]);
-    if index == n - 1 && chunk < XFE_CHUNK {
-        // The final frame's valid prefix is `chunk` bytes; the rest of the
-        // fixed-length frame is not zero but the preceding frame's tail,
-        // because the transport encoder reuses one 44-byte buffer across a
-        // report's fragments and rewrites only the prefix on the final frame.
-        // The keyboard commits the logical object on this frame and rejects a
-        // final frame that is zero-filled or trimmed, so reproduce the carried
-        // tail explicitly. The preceding frame is always a full chunk, its
-        // body starting one chunk earlier.
-        let prev = offset - XFE_CHUNK;
-        out[XFE_HEADER_LEN + chunk..].copy_from_slice(&body[prev + chunk..prev + XFE_CHUNK]);
-    }
-    Ok(out)
-}
-
-/// The keyboard's between-frame notification (delivered logical-ID first by the
-/// shim): which feature report the host must read, and how many bytes, before
-/// the next `0xfe` frame. Returns the feature ID and the length. This USB
-/// keyboard never sends one (the pairing flow streams frames), so this decodes
-/// the documented macOS lower-transport path and is exercised by the tests.
-#[allow(dead_code)]
-pub(crate) fn parse_fragment_notification(
-    reply: &[u8],
-) -> core::result::Result<(u8, usize), WireError> {
-    if reply.len() != XFE_NOTIFY_LEN {
-        return Err(WireError::Length);
-    }
-    if reply[0] != XFE_REPORT {
-        return Err(WireError::Id);
-    }
-    if reply[2] != XFE_NOTIFY_MARKER {
-        return Err(WireError::Field);
-    }
-    Ok((reply[1], u16::from_le_bytes([reply[3], reply[4]]) as usize))
 }
 
 /// Checks a reply's ID, step and status, and returns its payload.
@@ -481,25 +363,15 @@ fn der_sequence_len(b: &[u8]) -> Option<usize> {
     (total <= b.len()).then_some(total)
 }
 
-fn hex_lower(d: &[u8; 32]) -> [u8; 64] {
-    const H: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [0u8; 64];
-    for (i, b) in d.iter().enumerate() {
-        out[2 * i] = H[(b >> 4) as usize];
-        out[2 * i + 1] = H[(b & 15) as usize];
-    }
-    out
-}
-
 /// Checks the host certificate chain before it goes to a keyboard: exactly
-/// two DER certificates, nothing after them, and a leaf whose subject names
-/// `host_object_digest` (the SHA-256 of the enclave's host object, which the
-/// leaf certifies) in lowercase hex. A chain for another Mac, or for a host
-/// object this enclave no longer has, is refused here rather than by the
-/// keyboard. Signatures are the keyboard's to check.
+/// two DER certificates, nothing after them, and a leaf that carries
+/// `host_object` (the enclave's host object, a public key the leaf
+/// certifies) byte for byte. A chain for another Mac, or for a host object
+/// this enclave no longer has, is refused here rather than by the keyboard.
+/// Signatures are the keyboard's to check.
 pub(crate) fn check_chain(
     chain: &[u8],
-    host_object_digest: &[u8; 32],
+    host_object: &[u8],
 ) -> core::result::Result<(), WireError> {
     if chain.is_empty() || chain.len() > CHAIN_MAX {
         return Err(WireError::Chain);
@@ -509,8 +381,13 @@ pub(crate) fn check_chain(
     if leaf + ca != chain.len() {
         return Err(WireError::Chain);
     }
-    let name = hex_lower(host_object_digest);
-    if chain[..leaf].windows(name.len()).any(|w| w == name) {
+    if host_object.is_empty() {
+        return Err(WireError::Chain);
+    }
+    if chain[..leaf]
+        .windows(host_object.len())
+        .any(|w| w == host_object)
+    {
         Ok(())
     } else {
         Err(WireError::Chain)
@@ -588,193 +465,6 @@ mod tests {
         assert!(fragment(4, kind::CHAIN, &[], 0).is_err());
         let big = obj(FRAGMENTED_MAX + 1);
         assert!(fragment(4, kind::CHAIN, &big, 0).is_err());
-    }
-
-    // A fail-closed reassembler: the keyboard's side of the 0xfe transport,
-    // here only so the encoder's output can be checked end to end and its
-    // rejection cases pinned. Every rule is from the envelope spec.
-    fn xfe_reassemble(
-        logical_id: u8,
-        frames: &[[u8; XFE_FRAME_LEN]],
-    ) -> core::result::Result<KVec<u8>, WireError> {
-        if frames.len() < 2 || frames.len() > XFE_COUNT_MAX {
-            return Err(WireError::Length);
-        }
-        let n = frames.len();
-        let mut out = KVec::new();
-        for (k, f) in frames.iter().enumerate() {
-            if f[0] != XFE_REPORT || f[1] != logical_id {
-                return Err(WireError::Id);
-            }
-            let word = u16::from_le_bytes([f[2], f[3]]);
-            let tag = word & 0xc000;
-            let low = (word & 0x3fff) as usize;
-            let chunk = if k == 0 {
-                // FIRST: the count must be the real frame count.
-                if tag != XFE_FIRST || low != n {
-                    return Err(WireError::Field);
-                }
-                XFE_CHUNK
-            } else if k == n - 1 {
-                // LAST: 1..=40 valid bytes, nothing after it.
-                if tag != XFE_LAST || low == 0 || low > XFE_CHUNK {
-                    return Err(WireError::Field);
-                }
-                low
-            } else {
-                // CONT: its own index, no gap or overlap.
-                if tag != 0 || low != k {
-                    return Err(WireError::Field);
-                }
-                XFE_CHUNK
-            };
-            out.extend_from_slice(&f[XFE_HEADER_LEN..XFE_HEADER_LEN + chunk], GFP_KERNEL)
-                .unwrap();
-        }
-        Ok(out)
-    }
-
-    fn xfe_frames(logical_id: u8, body: &[u8]) -> KVec<[u8; XFE_FRAME_LEN]> {
-        let mut v = KVec::new();
-        for i in 0..xfe_frame_count(body.len()) {
-            v.push(xfe_frame(logical_id, body, i).unwrap(), GFP_KERNEL).unwrap();
-        }
-        v
-    }
-
-    // The four fragmented pairing reports of the recording, with the exact
-    // frame counts and segment words the capture shows, each reassembling to
-    // the body it was sliced from.
-    #[test]
-    fn the_0xfe_transport_slices_and_tags() {
-        // report, body length, frame count, every segment word.
-        let cases: &[(u8, usize, usize, &[u16])] = &[
-            (cmd::PAIRING_CHECK, 137, 4, &[0x4004, 0x0001, 0x0002, 0x8011]),
-            (
-                cmd::FRAGMENT,
-                532,
-                14,
-                &[
-                    0x400e, 0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0006, 0x0007, 0x0008,
-                    0x0009, 0x000a, 0x000b, 0x000c, 0x800c,
-                ],
-            ),
-            (cmd::HOST_OBJECT, 137, 4, &[0x4004, 0x0001, 0x0002, 0x8011]),
-            (cmd::PAIRING_FINISH, 202, 6, &[0x4006, 0x0001, 0x0002, 0x0003, 0x0004, 0x8002]),
-        ];
-        for &(id, len, n, words) in cases {
-            let body = obj(len);
-            assert_eq!(xfe_frame_count(len), n);
-            let frames = xfe_frames(id, &body);
-            assert_eq!(frames.len(), n);
-            for (k, f) in frames.iter().enumerate() {
-                assert_eq!(f.len(), XFE_FRAME_LEN);
-                assert_eq!(f[0], XFE_REPORT);
-                assert_eq!(f[1], id);
-                assert_eq!(u16::from_le_bytes([f[2], f[3]]), words[k]);
-                // The last frame keeps the full length; past its valid prefix
-                // it carries the preceding frame's tail, not zero.
-                if k == n - 1 {
-                    let valid = len - XFE_CHUNK * (n - 1);
-                    assert_eq!(
-                        &f[XFE_HEADER_LEN + valid..],
-                        &frames[k - 1][XFE_HEADER_LEN + valid..]
-                    );
-                }
-            }
-            assert!(xfe_reassemble(id, &frames).unwrap().as_slice() == body.as_slice());
-        }
-    }
-
-    // The step-2 host-object report (137 bytes) is four 0xfe frames. The final
-    // frame keeps the fixed 44-byte length: its 17 valid bytes are the body's
-    // tail, and the 23 bytes after them are the preceding frame's tail (what a
-    // reused fixed-length buffer retains), not zero and not trimmed off. This
-    // pins the exact segment words and the final frame's carry-forward layout.
-    #[test]
-    fn the_last_0xfe_frame_carries_the_preceding_tail() {
-        let body = obj(137);
-        assert_eq!(xfe_frame_count(137), 4);
-        let frames = xfe_frames(cmd::PAIRING_CHECK, &body);
-        // The exact segment words of a four-frame report.
-        let words = [0x4004u16, 0x0001, 0x0002, 0x8011];
-        for (k, f) in frames.iter().enumerate() {
-            assert_eq!(f[0], XFE_REPORT);
-            assert_eq!(f[1], cmd::PAIRING_CHECK);
-            assert_eq!(u16::from_le_bytes([f[2], f[3]]), words[k]);
-        }
-        // The three leading frames carry their 40-byte body slices in full.
-        for k in 0..3 {
-            let off = k * XFE_CHUNK;
-            assert_eq!(&frames[k][XFE_HEADER_LEN..], &body[off..off + XFE_CHUNK]);
-        }
-        // The final frame: 17 valid body bytes, then the 23-byte tail of the
-        // third frame (body[97..120]) — not zero, not dropped.
-        let last = &frames[3];
-        assert_eq!(&last[XFE_HEADER_LEN..XFE_HEADER_LEN + 17], &body[120..137]);
-        assert_eq!(&last[XFE_HEADER_LEN + 17..], &frames[2][XFE_HEADER_LEN + 17..]);
-        assert_eq!(&last[XFE_HEADER_LEN + 17..], &body[97..120]);
-        assert!(last[XFE_HEADER_LEN + 17..].iter().any(|&b| b != 0));
-        // Every frame stays the full fixed length.
-        assert!(frames.iter().all(|f| f.len() == XFE_FRAME_LEN));
-        // The keyboard reads only the valid prefix, so the object round-trips.
-        assert!(xfe_reassemble(cmd::PAIRING_CHECK, &frames).unwrap().as_slice() == body.as_slice());
-    }
-
-    #[test]
-    fn the_0xfe_transport_refuses_small_bodies_and_bad_indices() {
-        // A body that fits a direct SET is never fragmented.
-        assert!(xfe_frame(cmd::PAIRING_CHECK, &obj(XFE_DIRECT_MAX), 0).is_err());
-        // The boundary: 44 bytes is the first fragmented length (two frames).
-        assert_eq!(xfe_frame_count(XFE_DIRECT_MAX + 1), 2);
-        assert!(xfe_frame(cmd::PAIRING_CHECK, &obj(XFE_DIRECT_MAX + 1), 0).is_ok());
-        // An index past the last frame.
-        let body = obj(137);
-        assert!(xfe_frame(cmd::PAIRING_CHECK, &body, 4).is_err());
-    }
-
-    #[test]
-    fn the_0xfe_reassembler_fails_closed() {
-        let body = obj(137);
-        let good = xfe_frames(cmd::PAIRING_CHECK, &body);
-        assert!(xfe_reassemble(cmd::PAIRING_CHECK, &good).is_ok());
-        // A frame for another logical report.
-        assert_eq!(xfe_reassemble(cmd::HOST_OBJECT, &good), Err(WireError::Id));
-        // A dropped continuation frame leaves a gap (frame 2 now reads index 3).
-        let mut gap = KVec::new();
-        gap.push(good[0], GFP_KERNEL).unwrap();
-        gap.push(good[1], GFP_KERNEL).unwrap();
-        gap.push(good[3], GFP_KERNEL).unwrap();
-        // FIRST still says four frames, but only three are present.
-        assert_eq!(xfe_reassemble(cmd::PAIRING_CHECK, &gap), Err(WireError::Field));
-        // The first frame not tagged FIRST.
-        let mut nofirst = xfe_frames(cmd::PAIRING_CHECK, &body);
-        nofirst[0][2] = 0x01;
-        nofirst[0][3] = 0x00;
-        assert_eq!(xfe_reassemble(cmd::PAIRING_CHECK, &nofirst), Err(WireError::Field));
-        // The last frame claiming more valid bytes than a chunk holds.
-        let mut biglast = xfe_frames(cmd::PAIRING_CHECK, &body);
-        let last = biglast.len() - 1;
-        biglast[last][2] = 0x29; // 0x8029 = 41 valid bytes
-        biglast[last][3] = 0x80;
-        assert_eq!(xfe_reassemble(cmd::PAIRING_CHECK, &biglast), Err(WireError::Field));
-        // A single frame is never a fragmented object.
-        assert_eq!(xfe_reassemble(cmd::PAIRING_CHECK, &good[..1]), Err(WireError::Length));
-    }
-
-    #[test]
-    fn the_fragment_notification_parses() {
-        // [0xfe][feature id][0xff][u16 length], logical-ID first.
-        let n = [XFE_REPORT, 0x43, 0xff, 0x11, 0x0e];
-        assert_eq!(parse_fragment_notification(&n), Ok((0x43, 0x0e11)));
-        // The wrong transport ID, a missing marker, or the wrong length.
-        let mut bad = n;
-        bad[0] = 0x20;
-        assert_eq!(parse_fragment_notification(&bad), Err(WireError::Id));
-        let mut bad = n;
-        bad[2] = 0x00;
-        assert_eq!(parse_fragment_notification(&bad), Err(WireError::Field));
-        assert_eq!(parse_fragment_notification(&n[..4]), Err(WireError::Length));
     }
 
     fn reply_of(id: u8, step: u32, status: u32, payload: &[u8]) -> KVec<u8> {
@@ -858,7 +548,7 @@ mod tests {
     }
 
     // The session ephemeral command (session step 3): report 0x66, body the
-    // single word 4; and the session material command (step 5): report 0x62.
+    // single word 4.
     #[test]
     fn the_session_commands_carry_their_bodies() {
         let eph = command(cmd::SESSION_EPHEMERAL, 3, &4u32.to_le_bytes()).unwrap();
@@ -866,11 +556,46 @@ mod tests {
         assert_eq!(eph[0], 0x66);
         assert_eq!(word_at(&eph, 1), 3);
         assert_eq!(word_at(&eph, 5), 4);
-        let mat = command(cmd::SESSION_MATERIAL, 5, &[0x7b; 159]).unwrap();
-        assert_eq!(mat.len(), 1 + WORD + 159);
+    }
+
+    #[test]
+    fn session_material_pads_the_attestation_slot() {
+        let point = [0x42; PUBLIC_POINT_LEN];
+        let mat = session_material_command(5, &point, &[0x7b; 159]).unwrap();
+        assert_eq!(mat.len(), 1610);
         assert_eq!(mat[0], 0x62);
         assert_eq!(word_at(&mat, 1), 5);
-        assert!(mat[5..].iter().all(|&b| b == 0x7b));
+        assert_eq!(&mat[5..70], &point);
+        assert_eq!(word_at(&mat, 70), 159);
+        assert!(mat[74..233].iter().all(|&b| b == 0x7b));
+        assert!(mat[233..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn session_material_accepts_a_full_slot() {
+        let data = obj(SESSION_MATERIAL_SLOT);
+        let mat = session_material_command(8, &[0; PUBLIC_POINT_LEN], &data).unwrap();
+        assert_eq!(word_at(&mat, 70) as usize, data.len());
+        assert_eq!(&mat[74..], &data[..]);
+    }
+
+    #[test]
+    fn session_material_rejects_an_oversized_attestation() {
+        let data = obj(SESSION_MATERIAL_SLOT + 1);
+        assert!(session_material_command(8, &[0; PUBLIC_POINT_LEN], &data).is_err());
+    }
+
+    #[test]
+    fn session_material_rejects_the_wrong_point_size() {
+        for len in [PUBLIC_POINT_LEN - 1, PUBLIC_POINT_LEN + 1] {
+            assert!(session_material_command(8, &obj(len), &[1]).is_err());
+        }
+    }
+
+    #[test]
+    fn session_material_preserves_the_sequence() {
+        let mat = session_material_command(0x1234, &[0; PUBLIC_POINT_LEN], &[1]).unwrap();
+        assert_eq!(&mat[..5], &[0x62, 0x34, 0x12, 0, 0]);
     }
 
     // The session ephemeral reply (session step 3) is a point reply like the
@@ -938,30 +663,37 @@ mod tests {
     }
 
     #[test]
-    fn the_chain_must_name_this_host_object() {
-        let digest = [0x39u8; 32];
+    fn the_chain_must_carry_this_host_object() {
+        let mut host = [0x39u8; 97];
+        host[0] = 0x04;
         let mut leaf_body = KVec::new();
         leaf_body.resize(300, 0x11, GFP_KERNEL).unwrap();
-        leaf_body.extend_from_slice(&hex_lower(&digest), GFP_KERNEL).unwrap();
+        leaf_body.extend_from_slice(&host, GFP_KERNEL).unwrap();
         leaf_body.resize(1072, 0x22, GFP_KERNEL).unwrap();
         let mut chain = cert(&leaf_body);
         let ca = cert(&[0x33; 583]);
         chain.extend_from_slice(&ca, GFP_KERNEL).unwrap();
         assert_eq!(chain.len(), 1663);
-        assert_eq!(check_chain(&chain, &digest), Ok(()));
-        // Another Mac's host object.
-        assert_eq!(check_chain(&chain, &[0x40; 32]), Err(WireError::Chain));
-        // Trailing bytes, a missing intermediate, a name only in the intermediate.
+        assert_eq!(check_chain(&chain, &host), Ok(()));
+        // Another Mac's host object, and none at all.
+        let mut other = host;
+        other[50] ^= 1;
+        assert_eq!(check_chain(&chain, &other), Err(WireError::Chain));
+        assert_eq!(check_chain(&chain, &[]), Err(WireError::Chain));
+        // Trailing bytes, a missing intermediate, the object only in the intermediate.
         let mut t = KVec::new();
         t.extend_from_slice(&chain, GFP_KERNEL).unwrap();
         t.push(0, GFP_KERNEL).unwrap();
-        assert_eq!(check_chain(&t, &digest), Err(WireError::Chain));
+        assert_eq!(check_chain(&t, &host), Err(WireError::Chain));
         let leaf_len = 4 + leaf_body.len();
-        assert_eq!(check_chain(&chain[..leaf_len], &digest), Err(WireError::Chain));
+        assert_eq!(
+            check_chain(&chain[..leaf_len], &host),
+            Err(WireError::Chain)
+        );
         let mut swapped = KVec::new();
         swapped.extend_from_slice(&ca, GFP_KERNEL).unwrap();
         swapped.extend_from_slice(&chain[..leaf_len], GFP_KERNEL).unwrap();
-        assert_eq!(check_chain(&swapped, &digest), Err(WireError::Chain));
-        assert_eq!(check_chain(&[], &digest), Err(WireError::Chain));
+        assert_eq!(check_chain(&swapped, &host), Err(WireError::Chain));
+        assert_eq!(check_chain(&[], &host), Err(WireError::Chain));
     }
 }
