@@ -674,6 +674,11 @@ pub(crate) trait Gpu: Send + Sync {
     fn tracked_submission(&self) -> bool {
         false
     }
+    /// Whether VM_BIND accepts DRM_ASAHI_BIND_SPARSE_TILE. A GPU that returns true must also
+    /// report DRM_ASAHI_FEATURE_SPARSE_TILES.
+    fn sparse_tiles(&self) -> bool {
+        false
+    }
     /// Whether SOFT_FAULTS may be advertised when `fault_control` selects soft faults.
     fn soft_faults(&self) -> bool {
         true
@@ -867,6 +872,9 @@ impl rtkit::Operations for GpuManager::ver {
     type Data = Arc<GpuManager::ver>;
     type Buffer = RtkitObject;
 
+    // IOVA_KERN_RTKIT_RANGE is in the upper half of the UAT address space.
+    const SIGNED_IOVA: bool = true;
+
     fn recv_message(data: <Self::Data as ForeignOwnable>::Borrowed<'_>, ep: u8, msg: u64) {
         let dev = &data.dev;
         //dev_info!(dev.as_ref(), "RtKit message: {:#x}:{:#x}\n", ep, msg);
@@ -1010,10 +1018,14 @@ impl GpuManager::ver {
         profile: GraphProfile,
     ) -> Result<Arc<GpuManager::ver>> {
         let dyncfg = Self::make_dyncfg(dev, res, cfg, &uat)?;
-        let (private_end, timestamp_range) = match profile {
-            GraphProfile::Native => (IOVA_KERN_PRIV_RANGE.end, IOVA_KERN_TIMESTAMP_RANGE),
+        let (private_end, timestamp_range, shared_wc) = match profile {
+            GraphProfile::Native => (IOVA_KERN_PRIV_RANGE.end, IOVA_KERN_TIMESTAMP_RANGE, false),
             #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-            GraphProfile::G14V27_2 => (IOVA_G14_V27_2_TIMESTAMP_RANGE.start, IOVA_G14_V27_2_TIMESTAMP_RANGE),
+            GraphProfile::G14V27_2 => (
+                IOVA_G14_V27_2_TIMESTAMP_RANGE.start,
+                IOVA_G14_V27_2_TIMESTAMP_RANGE,
+                true,
+            ),
         };
 
         let mut alloc = KernelAllocators {
@@ -1038,7 +1050,8 @@ impl GpuManager::ver {
                 true,
                 fmt!("Kernel Shared"),
                 false,
-            )?,
+            )?
+            .with_wc(shared_wc),
             shared_ro: alloc::DefaultAllocator::new(
                 dev,
                 uat.kernel_vm(),
@@ -1060,7 +1073,8 @@ impl GpuManager::ver {
                 true,
                 fmt!("Kernel GPU Shared"),
                 false,
-            )?,
+            )?
+            .with_wc(shared_wc),
             gpu_ro: alloc::DefaultAllocator::new(
                 dev,
                 uat.kernel_vm(),

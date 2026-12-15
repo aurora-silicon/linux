@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
  * The T8132's third and fourth ATCs (ADT atc-phy2/3, usb-drd2/3,
- * dart-usb2/3, atc2/3-dpxbar) and the second port controller SPMI bus
+ * dart-usb2/3, atc2/3-dpxbar, atc3-dpin0/1) and the second port controller SPMI bus
  * (nub-spmi-a1), from the J604 and J773g ADTs. Boards enable what they
  * wire.
  *
@@ -127,6 +127,20 @@
 		#mux-control-cells = <1>;
 		power-domains = <&ps_atc3_usb>;
 		status = "disabled";
+	};
+
+	atc3_dpin0: displayport@419e50000 {
+		compatible = "apple,t8132-dpin", "apple,dpin";
+		reg = <0x4 0x19e50000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1497 IRQ_TYPE_LEVEL_HIGH>;
+	};
+
+	atc3_dpin1: displayport@419e58000 {
+		compatible = "apple,t8132-dpin", "apple,dpin";
+		reg = <0x4 0x19e58000 0x0 0x4000>;
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 1498 IRQ_TYPE_LEVEL_HIGH>;
 	};
 
 	dwc3_3_dart_0: iommu@41af00000 {

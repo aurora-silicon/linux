@@ -3,6 +3,8 @@
 //! Aurora DRM driver registration, platform probe/unbind, and Device Tree
 //! match table (G15S, G16G, G17P, and the T6050's G17S and G17C).
 
+use core::ffi::c_void;
+use core::fmt::Write as _;
 use core::sync::atomic::AtomicU32;
 use kernel::bindings;
 use kernel::device::{Core, DeviceContext};
@@ -101,12 +103,10 @@ pub(crate) struct AuroraPlatformDriver;
 
 pub(crate) struct AuroraPlatformData<'bound> {
     _drm_dev: ARef<AuroraDrmDevice>,
-    _reg: drm::Registration<'bound, AuroraDrmDriver>,
+    reg: Option<drm::Registration<'bound, AuroraDrmDriver>>,
     fw: Arc<Firmware>,
     _uat: Arc<Uat>,
-    _sgx: IoRegion,
-    _asc: IoRegion,
-    _clpc: ClpcGuard,
+    _clpc: Arc<ClpcGuard>,
     _pm: PmGuard,
 }
 
@@ -117,7 +117,9 @@ unsafe impl Sync for AuroraPlatformData<'_> {}
 
 impl Drop for AuroraPlatformData<'_> {
     fn drop(&mut self) {
-        self.fw.set_clpc_ctx(core::ptr::null_mut());
+        /* Unregister the DRM device first so no new ioctls can enter before firmware shutdown. */
+        drop(self.reg.take());
+        self.fw.set_clpc_ctx(None);
         self.fw.shutdown();
     }
 }
@@ -128,6 +130,7 @@ kernel::of_device_table!(
     [
         (of::DeviceId::new(c"apple,agx-t6030"), 0x6030u32),
         (of::DeviceId::new(c"apple,agx-t8132"), 0x8132u32),
+        (of::DeviceId::new(c"apple,agx-t6040"), 0x6040u32),
         (of::DeviceId::new(c"apple,agx-t8140"), 0x8140u32),
         /* Every T6050 GPU node lists one of these (an M5 Max's starts with
          * "apple,agx-g17c"); the ID registers select the board (stock driver.rs:218-224). */
@@ -135,6 +138,141 @@ kernel::of_device_table!(
         (of::DeviceId::new(c"apple,agx-g17s"), 0x6050u32),
     ]
 );
+
+struct SleepOps(bindings::dev_pm_ops);
+
+// SAFETY: `dev_pm_ops` contains only stateless function pointers used by the PM core.
+unsafe impl Sync for SleepOps {}
+
+/// Borrow `&Firmware` from a bound platform device during a PM core callback.
+///
+/// # Safety
+///
+/// `dev` must be bound to `AuroraPlatformDriver` for the duration of the callback.
+unsafe fn bound_fw<'a>(dev: *mut bindings::device) -> Option<&'a Arc<Firmware>> {
+    // SAFETY: `platform::Adapter::probe_callback` stored `Pin<KBox<AuroraPlatformData>>`
+    // in `dev_set_drvdata`, valid while the device remains bound.
+    let ptr = unsafe { bindings::dev_get_drvdata(dev) }.cast::<AuroraPlatformData<'a>>();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr` points to live `AuroraPlatformData` while bound.
+    Some(unsafe { &(*ptr).fw })
+}
+
+/// # Safety
+///
+/// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
+unsafe extern "C" fn sleep_prepare(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: called by PM core on a bound `AuroraPlatformDriver` device.
+    match unsafe { bound_fw(dev) } {
+        Some(fw) => kernel::error::from_result(|| fw.stage_a_prepare().map(|()| 0)),
+        None => EBUSY.to_errno(),
+    }
+}
+
+/// # Safety
+///
+/// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
+unsafe extern "C" fn sleep_complete(dev: *mut bindings::device) {
+    // SAFETY: called by PM core on a bound `AuroraPlatformDriver` device.
+    if let Some(fw) = unsafe { bound_fw(dev) } {
+        fw.stage_a_complete();
+    }
+}
+
+/// # Safety
+///
+/// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
+unsafe extern "C" fn sleep_suspend_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: called by PM core on a bound `AuroraPlatformDriver` device.
+    let hold_fw = unsafe { bound_fw(dev) }.is_some_and(|fw| fw.stage_a_holds_genpd_noirq());
+    crate::shim::sleep_pd_suspend_noirq_hold(dev, hold_fw)
+}
+
+/// # Safety
+///
+/// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
+unsafe extern "C" fn sleep_resume_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    crate::shim::sleep_pd_resume_noirq_release(dev)
+}
+
+static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
+    prepare: Some(sleep_prepare),
+    complete: Some(sleep_complete),
+    suspend_noirq: Some(sleep_suspend_noirq),
+    resume_noirq: Some(sleep_resume_noirq),
+    // SAFETY: zero-initializing absent optional callbacks.
+    ..unsafe { core::mem::zeroed() }
+});
+
+struct BufWriter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl core::fmt::Write for BufWriter<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = self.buf.len().saturating_sub(self.pos);
+        let n = bytes.len().min(avail);
+        self.buf[self.pos..self.pos + n].copy_from_slice(&bytes[..n]);
+        self.pos += n;
+        Ok(())
+    }
+}
+
+/// # Safety
+///
+/// `ctx` must point to a live `Firmware` throughout the callback.
+/// `buf` must be writable for `cap` bytes with exclusive access.
+unsafe extern "C" fn stage_a_sysfs_show(ctx: *mut c_void, buf: *mut u8, cap: usize) -> isize {
+    if ctx.is_null() || buf.is_null() || cap == 0 {
+        return EINVAL.to_errno() as isize;
+    }
+    // SAFETY: `ctx` is `Arc::as_ptr(&fw)` and the devm sysfs attr is removed before `fw` drops.
+    let fw = unsafe { &*ctx.cast::<Firmware>() };
+    let (state, restarts, epoch, resumes, q, last) = fw.stage_a_status();
+    // SAFETY: sysfs passes a valid `PAGE_SIZE` writable buffer (`cap`).
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, cap) };
+    let mut w = BufWriter { buf: slice, pos: 0 };
+    let _ = writeln!(
+        w,
+        "state={} restarts={} epoch={} resumes={} open_files={} live_vms={} quarantined={} leaked_as={} last={}",
+        state,
+        restarts,
+        epoch,
+        resumes,
+        q.open_files,
+        q.live_vms,
+        q.quarantined_total(),
+        u8::from(q.address_space_leaked),
+        last,
+    );
+    w.pos as isize
+}
+
+/// # Safety
+///
+/// `ctx` must point to a live `Firmware` throughout the callback.
+/// `buf` must be readable for `len` bytes and remain immutable.
+unsafe extern "C" fn stage_a_sysfs_store(ctx: *mut c_void, buf: *const u8, len: usize) -> i32 {
+    if ctx.is_null() || buf.is_null() {
+        return EINVAL.to_errno();
+    }
+    // SAFETY: `ctx` is `Arc::as_ptr(&fw)` and the devm sysfs attr is removed before `fw` drops.
+    let fw = unsafe { &*ctx.cast::<Firmware>() };
+    // SAFETY: sysfs passes a valid `len`-byte buffer.
+    let raw = unsafe { core::slice::from_raw_parts(buf, len) };
+    let Ok(text) = core::str::from_utf8(raw) else {
+        return EINVAL.to_errno();
+    };
+    match text.trim() {
+        "arm" => kernel::error::from_result(|| fw.stage_a_arm().map(|_| 0)),
+        "cancel" | "disarm" => kernel::error::from_result(|| fw.stage_a_cancel().map(|()| 0)),
+        _ => EINVAL.to_errno(),
+    }
+}
 
 impl platform::Driver for AuroraPlatformDriver {
     type IdInfo = u32;
@@ -145,6 +283,10 @@ impl platform::Driver for AuroraPlatformDriver {
     /// No manual unbind: once probed, the GPU firmware runs until reboot (see `retain_module`).
     fn suppress_bind_attrs() -> bool {
         true
+    }
+
+    fn pm_ops() -> Option<&'static bindings::dev_pm_ops> {
+        Some(&SLEEP_OPS.0)
     }
 
     fn probe<'bound>(
@@ -161,7 +303,8 @@ impl platform::Driver for AuroraPlatformDriver {
                 unsafe { kernel::container_of!(raw_dev, bindings::platform_device, dev) };
 
             /* Acquire optional CLPC GPU demand handle before powering GPU (honors -EPROBE_DEFER) */
-            let clpc = ClpcGuard::get(raw_dev)?;
+            let clpc = Arc::new(ClpcGuard::get(raw_dev)?, GFP_KERNEL)?;
+            crate::shim::sleep_pd_init(raw_dev)?;
 
             /* Stage 1: Power domains & runtime PM */
             let family = if chip_id == 0x6050 {
@@ -300,6 +443,24 @@ impl platform::Driver for AuroraPlatformDriver {
                     ),
                     None => {}
                 }
+            } else if spec.is_sksm_v26b123() {
+                opp.load_t6040_calibration(raw_dev, &topo).inspect_err(|e| {
+                    dev_err!(
+                        dev,
+                        "Aurora GPU: T6040 v2 loader calibration missing or invalid ({:?})\n",
+                        e
+                    );
+                })?;
+                if let Some(cal) = opp.t6040_cal {
+                    dev_info!(
+                        dev,
+                        "Aurora GPU: T6040 v2 loader calibration loaded (max_power={} mW, core_mask={:#x}, cs={}, afr={})\n",
+                        cal.max_power_mw,
+                        cal.core_mask,
+                        cal.cs_count,
+                        cal.afr_count,
+                    );
+                }
             }
 
             /* Stage 3: UAT initialization */
@@ -338,8 +499,8 @@ impl platform::Driver for AuroraPlatformDriver {
                 &opp,
                 uat.clone(),
                 ledger.clone(),
-                &asc,
-                &sgx,
+                asc,
+                sgx,
             )?;
             /* Stopped GPU firmware does not start again on this boot (Classic re-probes time
              * out on the GFX power domain, G17P fails RTKit endpoint discovery), and it calls
@@ -348,10 +509,10 @@ impl platform::Driver for AuroraPlatformDriver {
                 fw.shutdown();
                 return Err(e);
             }
-            fw.set_clpc_ctx(clpc.raw());
+            fw.set_clpc_ctx(Some(clpc.clone()));
             pm.post_fw_ready();
             if !fw.is_healthy() {
-                fw.set_clpc_ctx(core::ptr::null_mut());
+                fw.set_clpc_ctx(None);
                 fw.shutdown();
                 return Err(EIO);
             }
@@ -382,13 +543,23 @@ impl platform::Driver for AuroraPlatformDriver {
             })() {
                 Ok(pair) => pair,
                 Err(e) => {
-                    fw.set_clpc_ctx(core::ptr::null_mut());
+                    fw.set_clpc_ctx(None);
                     fw.shutdown();
                     return Err(e);
                 }
             };
 
             fw.set_wedge_target(drm_aref.clone());
+            if fw.stage_a_available() {
+                if let Err(e) = crate::shim::stage_a_sysfs_register(
+                    raw_dev,
+                    Arc::as_ptr(&fw).cast::<c_void>().cast_mut(),
+                    stage_a_sysfs_show,
+                    stage_a_sysfs_store,
+                ) {
+                    dev_warn!(dev, "Stage A controls unavailable: {:?}\n", e);
+                }
+            }
             let fw_ver = fw.fw_version();
             let mut dt_ver = [0u32; 3];
             let have_dt_ver =
@@ -420,11 +591,9 @@ impl platform::Driver for AuroraPlatformDriver {
 
             Ok(AuroraPlatformData {
                 _drm_dev: drm_aref,
-                _reg: reg,
+                reg: Some(reg),
                 fw,
                 _uat: uat,
-                _sgx: sgx,
-                _asc: asc,
                 _clpc: clpc,
                 _pm: pm,
             })

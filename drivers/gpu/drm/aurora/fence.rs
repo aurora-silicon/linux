@@ -91,6 +91,52 @@ impl Drop for TimestampWrite {
     }
 }
 
+/// Intrusive singly-linked list node owning a command's host timestamp writes so it can be
+/// linked onto `TsDropList` under a leaf spinlock with zero allocation and zero capacity limit.
+pub(crate) struct TsDropNode {
+    pub(crate) writes: KVec<TimestampWrite>,
+    next: Option<KBox<TsDropNode>>,
+}
+
+impl TsDropNode {
+    pub(crate) fn new(writes: KVec<TimestampWrite>) -> Result<KBox<Self>> {
+        Ok(KBox::new(Self { writes, next: None }, GFP_KERNEL)?)
+    }
+}
+
+/// Unbounded O(1) LIFO list of `KBox<TsDropNode>`s: pushing never allocates or fails, and
+/// draining swaps the head pointer and drops nodes iteratively in sleepable task context.
+pub(crate) struct TsDropList {
+    head: Option<KBox<TsDropNode>>,
+}
+
+impl TsDropList {
+    pub(crate) const fn new() -> Self {
+        Self { head: None }
+    }
+
+    pub(crate) fn push(&mut self, mut node: KBox<TsDropNode>) {
+        node.next = self.head.take();
+        self.head = Some(node);
+    }
+
+    pub(crate) fn take_all(&mut self) -> Self {
+        Self {
+            head: self.head.take(),
+        }
+    }
+}
+
+impl Drop for TsDropList {
+    fn drop(&mut self) {
+        let mut cur = self.head.take();
+        while let Some(mut node) = cur {
+            cur = node.next.take();
+            drop(node);
+        }
+    }
+}
+
 /// Where a command's start and end ticks come from: a record the queue owns, keeps mapped
 /// while the command can retire, and zeroes before each use (stock
 /// g17/queue/render/memory.rs:799-829), or, for SKSM compute, the firmware's completion record.
@@ -358,6 +404,7 @@ static AURORA_FENCE_OPS: AtomicPtr<bindings::dma_fence_ops> = AtomicPtr::new(cor
 
 const SOURCE_VALID: u64 = 1 << 63;
 const SOURCE_RENDER: u64 = 1 << 62;
+const SOURCE_HOST_TS: u64 = 1 << 61;
 
 /// A committed kick another queue of the same VM may wait for in firmware, through a KickEntry
 /// dependency on `(qid, ts)`, instead of on its fence on the host (stock
@@ -373,6 +420,9 @@ pub(crate) struct FwSource {
     /// `Firmware::reset_generation` when the kick was committed: a recovery since may have
     /// killed it.
     pub(crate) gen: u64,
+    /// The producer slot had pending host-written retirement timestamps when this kick was
+    /// exported: safe for firmware adoption only when the consumer does not access queries.
+    pub(crate) has_host_ts: bool,
 }
 
 impl FwSource {
@@ -407,7 +457,11 @@ pub(crate) fn export_source(fence: &Fence, src: FwSource) {
         d.source[1].store(u64::from(src.vm), Ordering::Relaxed);
         d.source[2].store(src.gen, Ordering::Relaxed);
         let render = if src.render { SOURCE_RENDER } else { 0 };
-        d.source[0].store(src.dep_word() | render | SOURCE_VALID, Ordering::Release);
+        let host_ts = if src.has_host_ts { SOURCE_HOST_TS } else { 0 };
+        d.source[0].store(
+            src.dep_word() | render | host_ts | SOURCE_VALID,
+            Ordering::Release,
+        );
     }
 }
 
@@ -429,6 +483,7 @@ pub(crate) unsafe fn fw_source(raw: *mut bindings::dma_fence) -> Option<FwSource
         render: word & SOURCE_RENDER != 0,
         vm: d.source[1].load(Ordering::Relaxed) as u32,
         gen: d.source[2].load(Ordering::Relaxed),
+        has_host_ts: word & SOURCE_HOST_TS != 0,
     })
 }
 
@@ -461,7 +516,7 @@ struct StampEntry {
     fence: Option<Fence>,
     /// Firmware reported this command failed and stores no stamp for it (`fail_entry`).
     failed: Option<Error>,
-    timestamps: Option<KVec<TimestampWrite>>,
+    timestamps: Option<KBox<TsDropNode>>,
     is_compute: bool,
     fw_times: FwTimes,
     /// The firmware kick timestamp of an SKSM command (`set_kick`), which a compute command's
@@ -763,7 +818,7 @@ pub(crate) struct SetMember {
 pub(crate) struct Parked {
     pub(crate) stamp: u64,
     pub(crate) fence: Fence,
-    pub(crate) timestamps: Option<KVec<TimestampWrite>>,
+    pub(crate) timestamps: Option<KBox<TsDropNode>>,
     /// Its republications so far.
     pub(crate) replays: u8,
     /// The watchdog's account of it, if it was the oldest pending command (`set_head_watch`).
@@ -775,13 +830,10 @@ fn g17p_ticks(p: *const u64) -> [u64; 2] {
     g17p_pass(p)
 }
 
-/// A stamp slot entry's fence allocated before the kick gate (`StampSlot::prepare`), and what
-/// `push_full` replaced that may sleep when released. Declared before the kick gate's guard so
-/// that it is dropped after the gate.
+/// A stamp slot entry's fence allocated before the kick gate (`StampSlot::prepare`).
 pub(crate) struct StampPrep {
     fence: Option<Fence>,
     is_compute: bool,
-    stale: Option<KVec<TimestampWrite>>,
     /// A command published again after a restart dropped it (`prepare_replay`): its
     /// republications, this one included; 0 for a new command.
     replays: u8,
@@ -792,21 +844,13 @@ pub(crate) struct StampPrep {
     pub(crate) barriers: u8,
 }
 
-impl StampPrep {
-    /// Releasing displaced timestamp buffers can sleep.
-    pub(crate) fn has_stale_timestamps(&self) -> bool {
-        self.stale.is_some()
-    }
-}
-
 struct StampSlotInner {
     next_stamp: u64,
     retired_stamp: u64,
     head: usize,
     tail: usize,
     ring: [StampEntry; STAMP_RING_SIZE],
-    retired_ts: [Option<KVec<TimestampWrite>>; STAMP_RING_SIZE],
-    retired_ts_len: usize,
+    retired_ts: TsDropList,
     vm_status_ptr: *mut uapi::drm_aurora_vm_status_page,
     /// The owning file's busy time, charged from firmware ticks (`set_usage`).
     usage: Option<Arc<EngineTime>>,
@@ -946,6 +990,47 @@ const LATE_KICKS: usize = 16;
 /// How long an event's noted completion keeps the stamps read again (`needs_rescan`): stock's
 /// `RENDER_EVENT_MASK_GRACE_NS`, ten 50 us rescans (g17/runtime/render/observe.rs:10-13).
 const EVENT_NOTED_GRACE_NS: u64 = 500_000;
+
+/// The low byte belongs to the wire format. Never round a partial stamp down.
+const fn stamp_covers(raw: u32, published: u64) -> bool {
+    let delta = raw.wrapping_sub((published as u32) << 8);
+    delta & 0xff == 0 && delta < 0x8000_0000
+}
+
+/// Observe the complete wire word before using any data the kick produced.
+#[inline]
+pub(crate) fn m5_stamp_covers(raw: u32, published: u64) -> bool {
+    if !stamp_covers(raw, published) {
+        return false;
+    }
+    core::sync::atomic::fence(Ordering::Acquire);
+    true
+}
+
+/// Keep the last retired prefix when the CDM stamp is stale or partial.
+#[inline]
+pub(crate) fn m5_compute_stamp(raw: u32, retired: u64) -> u64 {
+    if m5_stamp_covers(raw, retired.wrapping_add(1)) {
+        u64::from(raw >> 8)
+    } else {
+        retired & 0x00ff_ffff
+    }
+}
+
+/// Newest contiguous prefix covered by both M5 stages, in 24-bit stamp units.
+/// An event can precede either store. Keep the previous frontier until both
+/// words are valid and cover at least the first outstanding command.
+pub(crate) fn m5_render_stamp(ta: u32, fs: u32, retired: u64) -> u64 {
+    let next = retired.wrapping_add(1);
+    if !stamp_covers(ta, next) || !stamp_covers(fs, next) {
+        return retired & 0x00ff_ffff;
+    }
+    let common = if stamp_newer(ta, fs) { fs } else { ta };
+    // Order the pass timestamps and fence publication after both stamp loads.
+    core::sync::atomic::fence(Ordering::Acquire);
+    u64::from(common >> 8)
+}
+
 /// Raw completion stamp `a` is newer than `b` (stock `retirement::stamp_newer`,
 /// g17/queue/compute/retirement.rs:56-59).
 pub(crate) const fn stamp_newer(a: u32, b: u32) -> bool {
@@ -986,9 +1071,6 @@ pub(crate) struct StampSlot {
     retired_at_ns: AtomicU64,
     /// SKSM: the watchdog allowance of the queue this slot belongs to, ms (`set_allowance`).
     allowance_ms: AtomicU32,
-    /// M5: the cookie of the ContextKill the watchdog posted for this slot's timed-out compute
-    /// context, which the queue's teardown takes over instead of posting another; 0 for none.
-    watchdog_kill: AtomicU64,
     /// SKSM compute: the stamp of the newest command the firmware reported failed
     /// (`note_compute_fault`), with bit 32 set; 0 for none.
     compute_fault: AtomicU64,
@@ -1010,8 +1092,7 @@ pub(crate) struct StampSlot {
     /// EWMA of recent retired compute execution duration in microseconds (50% step,
     /// stock `QueueState::compute_ewma_us`, linux#5575 / linux#5589).
     compute_ewma_us: AtomicU32,
-    /// When an event last named the slot's queue (`note_event`), zero once nothing is pending:
-    /// stock's noted completion (`event_masks`, `event_noted_ns`, g17/runtime/render.rs:1816-1846).
+    /// Start of the bounded stamp watch, cleared when the slot drains.
     noted_ns: AtomicU64,
 }
 
@@ -1095,8 +1176,7 @@ impl StampSlot {
                 head: 0,
                 tail: 0,
                 ring: [const { StampEntry::empty() }; STAMP_RING_SIZE],
-                retired_ts: [const { None }; STAMP_RING_SIZE],
-                retired_ts_len: 0,
+                retired_ts: TsDropList::new(),
                 vm_status_ptr,
                 usage: None,
                 failed_unsettled: 0,
@@ -1119,7 +1199,6 @@ impl StampSlot {
             newest_retired: AtomicU64::new(0),
             retired_at_ns: AtomicU64::new(0),
             allowance_ms: AtomicU32::new(0),
-            watchdog_kill: AtomicU64::new(0),
             compute_fault: AtomicU64::new(0),
             collateral: AtomicU64::new(0),
             running_restart: AtomicU64::new(0),
@@ -1141,25 +1220,21 @@ impl StampSlot {
         self.retired_at_ns.load(Ordering::Relaxed)
     }
 
-    /// An event named the slot's queue at `now`: firmware reported a completion, whose stamp
-    /// may land after the event pass reads it.
-    pub(crate) fn note_event(&self, now: u64) {
+    /// Watch for a stamp that can arrive on either side of its notification.
+    /// Only the hardware stamp can advance retirement.
+    pub(crate) fn request_rescan(&self, now: u64) {
         self.noted_ns.store(now.max(1), Ordering::Relaxed);
     }
 
-    /// Whether the stamps must be read again at `now` after a retirement at `hw_stamp`, as stock
-    /// reads them every 50 us while one is (`render_needs_rescan`, g17/runtime/render.rs:1852-1880;
-    /// `retirement_polling`, g17/queue/compute.rs:1249-1255): the oldest pending command
-    /// finished and no retirement saw it (`front_finished`), or an event noted a completion while
-    /// commands are pending. A noted completion lapses `EVENT_NOTED_GRACE_NS` after its event,
-    /// as stock clears it (`should_clear_render_event_masks`, g17/runtime/render/observe.rs:10-29),
-    /// so a missed stamp is read for ten rescans and never polled for without end.
+    /// Recheck a finished command or a pending slot within the same ten
+    /// rescan ticks of its notification or latency-sensitive publication.
     pub(crate) fn needs_rescan(&self, hw_stamp: u64, now: u64) -> bool {
         let noted = self.noted_ns.load(Ordering::Relaxed);
+        // A watched slot needs no speculative read of the firmware timestamps.
+        if noted != 0 && now.saturating_sub(noted) < EVENT_NOTED_GRACE_NS {
+            return self.in_flight() != 0;
+        }
         self.front_finished(hw_stamp)
-            || (noted != 0
-                && now.saturating_sub(noted) < EVENT_NOTED_GRACE_NS
-                && self.in_flight() != 0)
     }
 
     /// A fence of this slot's context that has already ended with `err`.
@@ -1248,6 +1323,7 @@ impl StampSlot {
 
     /// What `push_full` needs that allocates, taken before the kick gate (stock allocates
     /// before its commit, g17/mod.rs:955-975): the entry's fence.
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn prepare(&self, is_compute: bool) -> Result<StampPrep> {
         self.prepare_with_flags(is_compute, GFP_KERNEL)
     }
@@ -1266,7 +1342,6 @@ impl StampSlot {
         Ok(StampPrep {
             fence: Some(Fence::from_fence(&fobj)),
             is_compute,
-            stale: None,
             replays: 0,
             watch: None,
             barriers: 0,
@@ -1286,7 +1361,6 @@ impl StampSlot {
         StampPrep {
             fence: Some(fence.clone()),
             is_compute,
-            stale: None,
             replays,
             watch,
             barriers: 0,
@@ -1300,7 +1374,7 @@ impl StampSlot {
     pub(crate) fn push_full(
         &self,
         prep: &mut StampPrep,
-        timestamps: Option<KVec<TimestampWrite>>,
+        timestamps: Option<KBox<TsDropNode>>,
         fw_times: FwTimes,
     ) -> Result<(Fence, u64)> {
         let fence = prep.fence.take().ok_or(EINVAL)?;
@@ -1346,9 +1420,11 @@ impl StampSlot {
             },
         );
         g.head = g.head.wrapping_add(1);
+        if let Some(ts) = old.timestamps.take() {
+            g.retired_ts.push(ts);
+        }
         drop(g);
         shim::trace_publish(u8::from(is_compute), self.qid, stamp, &fence, prep.barriers);
-        prep.stale = old.timestamps.take();
         Ok((fence, stamp))
     }
 
@@ -1357,7 +1433,7 @@ impl StampSlot {
     /// entry's fence is signaled with `err`. Does nothing, and returns false, unless `stamp` is
     /// still the newest pending entry (for example after `abort_all()` took it).
     pub(crate) fn rollback(&self, stamp: u64, err: Error) -> bool {
-        let (fence, timestamps, replayed) = {
+        let (fence, replayed) = {
             let mut g = self.inner.lock();
             if g.head == g.tail || g.next_stamp != stamp {
                 return false;
@@ -1367,7 +1443,9 @@ impl StampSlot {
                 return false;
             }
             let fence = g.ring[idx].fence.take();
-            let timestamps = g.ring[idx].timestamps.take();
+            if let Some(ts) = g.ring[idx].timestamps.take() {
+                g.retired_ts.push(ts);
+            }
             g.leaves(idx);
             let replayed = g.ring[idx].replays != 0;
             g.head = g.head.wrapping_sub(1);
@@ -1375,10 +1453,8 @@ impl StampSlot {
             if g.head == g.tail {
                 self.progress_ns.store(0, Ordering::Relaxed);
             }
-            (fence, timestamps, replayed)
+            (fence, replayed)
         };
-        /* Task context: the timestamp vmaps may be released here. */
-        drop(timestamps);
         /* A command published again keeps its fence in its queue's replay (`prepare_replay`),
          * which ends it. */
         if let Some(f) = fence.filter(|_| !replayed) {
@@ -1388,22 +1464,16 @@ impl StampSlot {
         true
     }
 
+    /// Link a timestamp write node onto `retired_ts` for sleepable task-context release in
+    /// `drain_retired_timestamps()` (O(1), unbounded, never allocates, never fails).
+    pub(crate) fn defer_timestamps(&self, ts: KBox<TsDropNode>) {
+        self.inner.lock().retired_ts.push(ts);
+    }
+
     /// Release retired timestamp BO vmaps strictly in sleepable task context.
     pub(crate) fn drain_retired_timestamps(&self) {
-        let mut to_drop: [Option<KVec<TimestampWrite>>; STAMP_RING_SIZE] =
-            [const { None }; STAMP_RING_SIZE];
-        let count = {
-            let mut g = self.inner.lock();
-            let n = g.retired_ts_len;
-            for i in 0..n {
-                to_drop[i] = g.retired_ts[i].take();
-            }
-            g.retired_ts_len = 0;
-            n
-        };
-        for item in to_drop[..count].iter_mut() {
-            let _ = item.take();
-        }
+        let drops = self.inner.lock().retired_ts.take_all();
+        drop(drops);
     }
 
     /// The fence of the command with `stamp` while it is pending.
@@ -1583,8 +1653,8 @@ impl StampSlot {
     pub(crate) fn attach_timestamps(
         &self,
         stamp: u64,
-        timestamps: Option<KVec<TimestampWrite>>,
-    ) -> Option<KVec<TimestampWrite>> {
+        timestamps: Option<KBox<TsDropNode>>,
+    ) -> Option<KBox<TsDropNode>> {
         let timestamps = timestamps?;
         let mut g = self.inner.lock();
         let idx = g.head.wrapping_sub(1) & STAMP_RING_MASK;
@@ -2075,17 +2145,6 @@ impl StampSlot {
         self.allowance_ms.load(Ordering::Relaxed)
     }
 
-    /// M5: the watchdog posted ContextKill `cookie` for this slot's timed-out compute context.
-    pub(crate) fn set_watchdog_kill(&self, cookie: u64) {
-        self.watchdog_kill.store(cookie, Ordering::Release);
-    }
-
-    /// The cookie of the ContextKill the watchdog posted for this slot (`set_watchdog_kill`),
-    /// or 0.
-    pub(crate) fn watchdog_kill(&self) -> u64 {
-        self.watchdog_kill.load(Ordering::Acquire)
-    }
-
     /// The firmware failed the command of this compute slot whose raw completion stamp is
     /// `stamp` (`Event::ComputeFault`, or a `ChannelError` of the compute engine). The newest
     /// such stamp is kept, as stock keeps its queue's (`Queue::note_fault`,
@@ -2428,23 +2487,16 @@ impl StampSlot {
                     inner.late_kicks[at] = inner.ring[idx].kick & 0xff_ffff_ffff;
                     inner.late_next = inner.late_next.wrapping_add(1);
                 }
-                if let Some(ts_list) = g.ring[idx].timestamps.take() {
+                if let Some(ts_node) = g.ring[idx].timestamps.take() {
                     if failed.is_none() {
                         /* In ns, as GET_TIME (stock `ticks_to_ns`, g17/completion.rs:95-100). */
                         let ts_val = shim::counter_to_ns(gpu_ts, shim::timer_freq());
                         let ns = fw_times.user_ns(words.as_ref(), ts_val);
-                        for tw in ts_list.iter() {
+                        for tw in ts_node.writes.iter() {
                             tw.write_hardirq(ns[tw.which]);
                         }
                     }
-                    if g.retired_ts_len < STAMP_RING_SIZE {
-                        let ridx = g.retired_ts_len;
-                        g.retired_ts[ridx] = Some(ts_list);
-                        g.retired_ts_len = ridx + 1;
-                    } else {
-                        /* Keep attached to avoid vunmap in hard-IRQ; will drain in task context. */
-                        g.ring[idx].timestamps = Some(ts_list);
-                    }
+                    g.retired_ts.push(ts_node);
                 }
                 let fence = g.ring[idx].fence.take();
                 if let (Some(f), Some(err)) = (fence.as_ref(), failed) {
@@ -2547,14 +2599,8 @@ impl StampSlot {
             let mut g = self.inner.lock();
             while g.tail != g.head {
                 let idx = g.tail & STAMP_RING_MASK;
-                if let Some(ts_list) = g.ring[idx].timestamps.take() {
-                    if g.retired_ts_len < STAMP_RING_SIZE {
-                        let ridx = g.retired_ts_len;
-                        g.retired_ts[ridx] = Some(ts_list);
-                        g.retired_ts_len = ridx + 1;
-                    } else {
-                        g.ring[idx].timestamps = Some(ts_list);
-                    }
+                if let Some(ts_node) = g.ring[idx].timestamps.take() {
+                    g.retired_ts.push(ts_node);
                 }
                 /* A traversal the watchdog fails still runs until firmware retires it; one
                  * firmware reported failed no longer runs. */
