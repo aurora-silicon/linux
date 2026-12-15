@@ -800,6 +800,7 @@ void tb_test_cm_set_state(struct tb *tb, bool active, bool stopping);
 void tb_test_cm_dp_callbacks(struct tb_tunnel *tunnel);
 void tb_test_cm_stop(struct tb *tb);
 void tb_test_cm_dp_bandwidth_request(struct tb *tb, u64 route, u8 port);
+void tb_test_cm_dp_plug(struct tb *tb, struct tb_port *port);
 #endif
 
 extern const struct device_type tb_domain_type;
