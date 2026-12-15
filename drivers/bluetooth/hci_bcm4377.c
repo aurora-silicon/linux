@@ -1064,6 +1064,9 @@ static irqreturn_t bcm4377_irq(int irq, void *data)
 	if (READ_ONCE(bcm4377->irq_blocked))
 		return IRQ_HANDLED;
 
+	if (READ_ONCE(bcm4377->wake_armed))
+		pm_wakeup_dev_event(&bcm4377->pdev->dev, 0, true);
+
 	atomic_inc(&bcm4377->irq_count);
 	bootstage = ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset + BCM4377_BAR2_BOOTSTAGE);
 	rti_status = ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset + BCM4377_BAR2_RTI_STATUS);
@@ -3442,6 +3445,14 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = hci_register_dev(hdev);
 	if (ret < 0)
 		return ret;
+	/*
+	 * Let paired Bluetooth devices wake s2idle by default (matching
+	 * mt7932_bt_pcie): BlueZ still gates per device (WakeAllowed) and
+	 * power/wakeup turns it off for the controller. Skip managed-radio
+	 * hosts where apple_radio_begin() treats BT wakeup as a deep-sleep veto.
+	 */
+	if (!apple_radio_sleep_owned(&pdev->dev))
+		device_set_wakeup_enable(&pdev->dev, true);
 	return devm_add_action_or_reset(&pdev->dev, bcm4377_hci_unregister_dev,
 					hdev);
 }
@@ -3553,7 +3564,7 @@ static int __bcm4377_suspend(struct device *dev, bool wake)
 			dev_err(dev, "Failed to arm Bluetooth wake IRQ: %d\n", ret);
 			goto undo_wake;
 		}
-		bcm4377->wake_armed = true;
+		WRITE_ONCE(bcm4377->wake_armed, true);
 
 		/*
 		 * Remote wakeup: leave the firmware running and the function
@@ -3632,7 +3643,7 @@ static int bcm4377_restore(struct device *dev)
 
 	if (bcm4377->wake_armed) {
 		disable_irq_wake(bcm4377->pdev->irq);
-		bcm4377->wake_armed = false;
+		WRITE_ONCE(bcm4377->wake_armed, false);
 	}
 	bcm4377->dark_held = false;
 	bcm4377->quiesced = false;
@@ -3787,7 +3798,7 @@ static int bcm4377_resume(struct device *dev)
 
 	if (bcm4377->wake_armed) {
 		disable_irq_wake(pdev->irq);
-		bcm4377->wake_armed = false;
+		WRITE_ONCE(bcm4377->wake_armed, false);
 	}
 
 	/*
