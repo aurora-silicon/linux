@@ -272,7 +272,7 @@ static void apple_tunable_apply(void *regs, struct apple_tunable *t)
              "atcphy_cfg", "atcphy_usb2_power_off", "atcphy_power_off", "atcphy_usb2_power_on",
              "atcphy_t8132_cold", "atcphy_t8132_common_start", "atcphy_t8132_phy_stop",
              "atcphy_t8132_full_stop",
-             "atcphy_configure_t8132", "atcphy_usb2_set_mode", "atcphy_t8132_bist_pulse",
+             "atcphy_configure_t8132", "atcphy_restore_for_usb_mode", "atcphy_usb2_set_mode", "atcphy_t8132_bist_pulse",
              "atcphy_t8132_bist_ack", "atcphy_configure_pipehandler_usb3_host_t8132",
              "atcphy_cio_can_hold", "atcphy_suspend", "atcphy_resume",
              "atcphy_pd_hold_release", "atcphy_pd_hold_reclaim"]
@@ -1069,7 +1069,7 @@ int main(void)
         for name in ["atcphy_generation", "atcphy_mode", "atcphy_pipehandler_state", "atcphy_t8132_bank"]:
             mode4_program += enum(source,name)
         mode4_names = [name for name in names if name not in
-                       {"atcphy_usb2_set_mode", "atcphy_usb2_sig_host", "atcphy_resume", "atcphy_t8132_bist_pulse",
+                       {"atcphy_restore_for_usb_mode", "atcphy_usb2_set_mode", "atcphy_usb2_sig_host", "atcphy_resume", "atcphy_t8132_bist_pulse",
                         "atcphy_t8132_bist_ack", "atcphy_configure_pipehandler_usb3_host_t8132"}]
         mode4_program += declarations + "\n".join(function(source,name) for name in mode4_names)
         mode4_program += function(source,"atcphy_usb3_exit") + mode4_tests

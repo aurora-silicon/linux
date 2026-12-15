@@ -5677,6 +5677,16 @@ static void res_is_main_display(struct apple_dcp *dcp, void *out, void *cookie)
 		connector->connected = dcp->nr_modes > 0;
 		dcp_queue_hotplug(connector);
 	}
+	/*
+	 * An internal main display that finished start-up with no modes (no HPD:
+	 * disconnected or broken panel) has no active pipe even if firmware took
+	 * the pipe down without emitting D572(0). iomfb_poweron() clears both
+	 * flags if the display is ever powered on later.
+	 */
+	if (result && !dcp->external && !dcp->nr_modes) {
+		WRITE_ONCE(dcp->pipe_off, true);
+		WRITE_ONCE(dcp->pipe_off_since_start, true);
+	}
 
 	dcp->active = true;
 	/*
