@@ -135,7 +135,7 @@ exercise('gate', gate_source, {
 pmp = (ROOT / 'drivers/pmdomain/apple/pmp-report.c').read_text()
 pmp_type = item(pmp, 'struct apple_pmp_report_offsets {') + ';'
 pmp_tables = pmp[
-    pmp.index('static const struct apple_pmp_report_offsets apple_pmp_offsets_t600x = {'):
+    pmp.index('#define PMP_PTD_OFFSETS('):
     pmp.index('static struct platform_driver apple_pmp_report_driver = {')
 ]
 pmp_main = r'''
@@ -169,6 +169,11 @@ int main(void)
 pmp_source = '\n'.join([
     prefix,
     '#define IS_ENABLED(x) 0',
+    '#define PMP_FLOOR_READ_STRIDE 16',
+    '#define PMP_FLOOR_UPDATE_STRIDE 8',
+    '#define PMP_FLOOR_UPDATE_BASE 0x10000ULL',
+    '#define PMP_FLOOR_READ(i) ((unsigned long long)(i) * PMP_FLOOR_READ_STRIDE)',
+    '#define PMP_FLOOR_UPDATE(i) (PMP_FLOOR_UPDATE_BASE + (unsigned long long)(i) * PMP_FLOOR_UPDATE_STRIDE)',
     pmp_type,
     'struct of_device_id {const char *compatible; const struct apple_pmp_report_offsets *data;};',
     pmp_tables,
@@ -239,7 +244,16 @@ static bool dcp_h17p_external_supported(struct device_node *n)
     (void)n;
     return false;
 }
+static bool dcp_h17p_external_v27(struct device_node *n)
+{
+    (void)n;
+    return false;
+}
 static bool dcp_t6041_ext_enabled(void) { return true; }
+static void device_enable_async_suspend(struct device *d)
+{
+    (void)d;
+}
 static void pm_vt_switch_required(struct device *d, bool required)
 {
     (void)d;
