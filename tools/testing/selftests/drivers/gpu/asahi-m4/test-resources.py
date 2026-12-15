@@ -3604,6 +3604,51 @@ pub mod g16 {
         assert_eq!(render.passes[0].heap.fills.lock().unwrap().last(),Some(&(0,0x4000)));
         assert!(render.passes[0].tilemap.snapshot()[..0x10000].iter().all(|&x|x==0));
     }
+    #[test]fn pick_pass_in_for_minimizes_sync_scrub_bytes_when_no_full_clean_slot(){
+        let mut o=Objects::new();let mut s=Slots::new().unwrap();
+        let mut passes=KVec::new();
+        for k in 0..4u64 {
+            passes.push(g16::slots::PassSlot::new(&mut o, k, 1, &crate::g16::object::test_cmds(k)).unwrap(),0).unwrap();
+        }
+        let render=sync::Arc::new(render_arena(passes),0).unwrap();
+        let prep=g16::resources::Prepared{compute:KVec::new(),render:Some(render.clone()),hw_slots:None,shared_uma:None};
+        let a=vm(1);
+        let pub_retire=|s:&mut Slots,k:usize,vm:&sync::Arc<g16::vm::VmState>|{
+            let mut c=Claims::new();c.pass[0]=k as u32;c.pass_mask=1u64<<k;
+            s.hold_vm(&c,vm).unwrap();s.hold_arenas(&c,&prep);s.publish(&mut c).unwrap();s.retire(&mut c).unwrap();
+        };
+        // Slot 0: dirty 0x10000 (cursor starts at 0 after slot 3 retires).
+        s.claim_pass_in(&prep,0,Some(a.id),0x10000).unwrap();
+        prep.set_pass_dirty(0,0x1000,0x10000,0x200).unwrap();
+        render.passes[0].tilemap.fill(0,0x55,0x10000).unwrap();
+        pub_retire(&mut s,0,&a);
+        // Slot 1: dirty 0x10000, then small sync pass 0x2000 -> after off-lock scrub, partial clean
+        // (clean=0x2000, heap=0), so for 0x8000 pass sync delta = 0x6000.
+        s.claim_pass_in(&prep,1,Some(a.id),0x10000).unwrap();
+        prep.set_pass_dirty(1,0x1000,0x10000,0x200).unwrap();
+        pub_retire(&mut s,1,&a);
+        // Slot 2: dirty 0x2000 + heap 0x200 -> for 0x8000 pass sync cost = 0x2200 (< slot 1's 0x6000
+        // and < slot 0's 0x8200).
+        s.claim_pass_in(&prep,2,Some(a.id),0x2000).unwrap();
+        prep.set_pass_dirty(2,0x1000,0x2000,0x200).unwrap();
+        render.passes[2].tilemap.fill(0,0xaa,0x2000).unwrap();
+        pub_retire(&mut s,2,&a);
+        // Re-run small pass on slot 1 so tilemap_last=0x2000 while high-water=0x10000, then displace with slot 3.
+        s.claim_pass_in(&prep,1,Some(a.id),0x2000).unwrap();
+        prep.set_pass_dirty(1,0x1000,0x2000,0x200).unwrap();
+        pub_retire(&mut s,1,&a);
+        s.claim_pass_in(&prep,3,Some(a.id),0x2000).unwrap();
+        prep.set_pass_dirty(3,0x1000,0x2000,0x200).unwrap();
+        pub_retire(&mut s,3,&a);
+        // Only slots 0, 1, 2 are displaced; stage scrub only for slot 1 by marking 0 & 2 dirty without scrubbing.
+        let geo_big = g16::encode::Geometry{tpc_bytes:0x1000,tilemap_bytes:0x8000};
+        // Before any off-lock scrub: slot 0 needs 0x8200, slot 1 needs 0x8200, slot 2 needs 0x2200 -> picks slot 2!
+        assert_eq!(s.pick_pass_in_for(&prep,&geo_big,0,Some(a.id)),Some(2));
+        // Claiming slot 2 still scrubs all 0x2000 dirty bytes synchronously.
+        s.claim_pass_in(&prep,2,Some(a.id),0x8000).unwrap();
+        assert!(render.passes[2].tilemap.snapshot()[..0x2000].iter().all(|&b|b==0));
+        assert_eq!(render.tilemap_dirty[2].load(std::sync::atomic::Ordering::Acquire),0);
+    }
     #[test]fn queue_graph_objects_cache_only_firmware_owned_records(){
         use g16::object::Class;
         use g16::graph::{ComputeGraph, FwAbi, RenderGraph, cmd_fw, cmd_shared, graph_fw, qinfo_cached};
