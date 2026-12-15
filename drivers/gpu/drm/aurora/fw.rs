@@ -133,11 +133,11 @@ pub(crate) const CL_R_TA_NOTIFIER_OFF: usize = 0x2000;
 pub(crate) const CL_R_FS_NOTIFIER_OFF: usize = 0x3000;
 pub(crate) const CL_R_TA_QINFO_OFF: usize = 0x4000;
 pub(crate) const CL_R_FS_QINFO_OFF: usize = 0x6800;
+pub(crate) const CL_R_WORK_BASE_GVA: u64 = 0x70_0200_0000;
 pub(crate) const CL_R_WORK_SLOT_STRIDE: usize = 0x8000;
 pub(crate) const CL_R_WORK_TOTAL_BYTES: usize =
     crate::vm::CLASSIC_RENDER_SLOTS * CL_R_WORK_SLOT_STRIDE;
 
-pub(crate) const CLASSIC_DRAIN_POLLS: u32 = 2000;
 pub(crate) const CLASSIC_DRAIN_POLL_US: i64 = 250;
 
 pub(crate) struct ClassicCompPipe {
@@ -178,6 +178,13 @@ pub(crate) struct ClassicRenderPipe {
 }
 
 pub(crate) const CLASSIC_RENDER_MAX_PAIRS: usize = 20;
+const _: () = {
+    assert!(
+        CL_R_WORK_BASE_GVA
+            + (CLASSIC_RENDER_MAX_PAIRS as u64) * (CL_R_WORK_TOTAL_BYTES as u64)
+            <= 0x70_0400_0000
+    );
+};
 pub(crate) const CLASSIC_COMP_MAX_PIPES: usize = 32;
 pub(crate) const SKSM_COMP_QID_BASE: u32 = 32;
 pub(crate) const SKSM_COMP_GRAPH_SLOTS: usize = 32;
@@ -2104,6 +2111,11 @@ impl Iterator for ActiveSlotIter {
 
 /// Stepped `8 -> 20 -> 50 us` stamp rescan backoff. Returns `0` to stop the timer.
 #[inline]
+pub(crate) const fn classic_needs_stamp_rescan(in_flight: usize) -> bool {
+    in_flight > 1
+}
+
+#[inline]
 pub(crate) fn next_stamp_rescan_ns(step: &AtomicU32, lagging: bool, retired: bool) -> u64 {
     if !lagging {
         step.store(0, Ordering::Relaxed);
@@ -3617,6 +3629,8 @@ impl Firmware {
         add_dwork(&fw.progress_watchdog, progress_watchdog_cb)?;
         add_work(&fw.feed_work, feed_work_cb)?;
         store_ptr(&fw.feed_qos, shim::feed_qos_alloc(u32::from(spec.feed_floor_pct)));
+        let rescan = shim::hrtimer_alloc(stamp_rescan_cb, ctx, STAMP_RESCAN_NS).cast();
+        put_ptr(&fw.stamp_rescan, rescan)?;
         if spec.is_classic() {
             add_work(&fw.classic_reclaim_work, classic_reclaim_work_cb)?;
             add_dwork(&fw.classic_power_work, classic_power_work_cb)?;
@@ -3631,8 +3645,6 @@ impl Firmware {
             add_dwork(&fw.sksm_shrink_work, sksm_idle_shrink_work_cb)?;
             add_dwork(&fw.sksm_scrub_work, sksm_scrub_work_cb)?;
             add_dwork(&fw.channel_ack_work, channel_ack_work_cb)?;
-            let rescan = shim::hrtimer_alloc(stamp_rescan_cb, ctx, STAMP_RESCAN_NS).cast();
-            put_ptr(&fw.stamp_rescan, rescan)?;
             if spec.is_m5_family() {
                 add_dwork(&fw.m5_idle_work, m5_gating_idle_work_cb)?;
                 add_dwork(&fw.m5_thermal_work, m5_thermal_work_cb)?;
@@ -4503,6 +4515,13 @@ impl Firmware {
     fn arm_stamp_rescan(&self) {
         self.stamp_rescan_step.store(0, Ordering::Relaxed);
         shim::hrtimer_arm(self.stamp_rescan());
+    }
+
+    #[inline]
+    pub(crate) fn maybe_arm_classic_stamp_rescan(&self, in_flight: usize) {
+        if classic_needs_stamp_rescan(in_flight) && self.is_healthy() {
+            self.arm_stamp_rescan();
+        }
     }
 
     fn retire_ready_sksm_slots_locked(&self, skip_mask: u128) {
@@ -5463,7 +5482,9 @@ impl Firmware {
             if ent.slot.in_flight() == 0 {
                 self.clear_slot_if_idle(ev, &ent.slot);
             }
-            if self.spec.is_classic() { return (retired, false); }
+            if self.spec.is_classic() {
+                return (retired, classic_needs_stamp_rescan(ent.slot.in_flight()));
+            }
             let now = Self::completion_stamp(ent);
             (retired, ent.slot.needs_rescan(now, now_ns))
         });
@@ -5515,6 +5536,7 @@ impl Firmware {
         self.fold_compute_records(&[0; 4]);
         let gpu_ts = shim::timer_counter();
         let now_ns = crate::fence::now_ns();
+        let classic = self.spec.is_classic();
         let slots = self.slots.lock();
         let mut lagging = false;
         let mut retired = 0u32;
@@ -5524,7 +5546,18 @@ impl Firmware {
                 continue;
             };
             let hw_stamp = Self::completion_stamp(ent);
-            if !ent.slot.needs_rescan(hw_stamp, now_ns) {
+            if classic {
+                let in_flight = ent.slot.in_flight();
+                if in_flight == 0 {
+                    self.clear_slot_if_idle(idx as u32, &ent.slot);
+                    continue;
+                }
+                let delta = (hw_stamp as u32).wrapping_sub(ent.slot.retired_lockless() as u32)
+                    & 0x00ff_ffff;
+                if !classic_needs_stamp_rescan(in_flight) && (delta == 0 || delta >= 0x0080_0000) {
+                    continue;
+                }
+            } else if !ent.slot.needs_rescan(hw_stamp, now_ns) {
                 if ent.slot.in_flight() == 0 {
                     self.clear_slot_if_idle(idx as u32, &ent.slot);
                 }
@@ -5534,15 +5567,26 @@ impl Firmware {
             retired += ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
                     self.feed.note(asid, start, end, now_ns);
                 });
-            if ent.slot.in_flight() == 0 {
+            let rem = ent.slot.in_flight();
+            if rem == 0 {
                 self.clear_slot_if_idle(idx as u32, &ent.slot);
             }
-            let now = Self::completion_stamp(ent);
-            lagging |= ent.slot.needs_rescan(now, now_ns);
+            if classic {
+                lagging |= classic_needs_stamp_rescan(rem);
+            } else {
+                let now = Self::completion_stamp(ent);
+                lagging |= ent.slot.needs_rescan(now, now_ns);
+            }
         }
         let drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
         drop(slots);
-        if drained { self.maybe_clear_pmp_gpu_busy(); }
+        if classic && retired != 0 {
+            self.classic_wake_next_waiter();
+        }
+        if drained {
+            if classic { self.classic_power_drained(); }
+            self.maybe_clear_pmp_gpu_busy();
+        }
         if retired != 0 {
             self.note_m5_busy();
             self.progress.notify();
@@ -5855,12 +5899,12 @@ impl Firmware {
         }
     }
 
-    pub(crate) fn submit_classic_work(
+    pub(crate) fn enqueue_classic_work(
         &self, room: &mut RingRoom<'_>, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
-    ) -> Result {
+    ) -> Result<u32> {
         let is_g15_abi = self.spec.is_classic_g15();
         let ring_hdr: usize = if is_g15_abi { 8 } else { 0 };
-        let Some(rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
+        let Some(_rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
         let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
         if priv_cpu.is_null() { return Err(ENODEV); }
         self.classic_power_service(true);
@@ -5894,8 +5938,20 @@ impl Firmware {
             shim::dsb_sy();
         }
         drop(tx);
-        let db_msg = CLASSIC_DOORBELL_PREFIX | (ch as u64);
-        self.send_traced_doorbell(rtk.ptr, db_msg, ch as u32, 0)
+        Ok(ch as u32)
+    }
+
+    pub(crate) fn ring_classic_doorbell(&self, ch: u32) -> Result {
+        let Some(rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
+        let db_msg = CLASSIC_DOORBELL_PREFIX | u64::from(ch);
+        self.send_traced_doorbell(rtk.ptr, db_msg, ch, 0)
+    }
+
+    pub(crate) fn submit_classic_work(
+        &self, room: &mut RingRoom<'_>, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
+    ) -> Result {
+        let ch = self.enqueue_classic_work(room, qinfo_va, head, event_slot, new_queue)?;
+        self.ring_classic_doorbell(ch)
     }
 
     fn send_traced_doorbell(
@@ -7756,7 +7812,8 @@ impl Firmware {
                 (0x70 + 2 * pair_id, 0x71 + 2 * pair_id)
             } else { (0x58 + 2 * (pair_id - 8), 0x59 + 2 * (pair_id - 8)) };
             let rgraph = self.alloc_fw_obj_wc_nosync(CL_R_GRAPH_BYTES, true)?;
-            let rwork_gva = 0x70_0200_0000 + u64::from(pair_id) * (CL_R_WORK_TOTAL_BYTES as u64);
+            let rwork_gva =
+                CL_R_WORK_BASE_GVA + u64::from(pair_id) * (CL_R_WORK_TOTAL_BYTES as u64);
             let rwork = self.alloc_fw_obj_with_lower_nosync(CL_R_WORK_TOTAL_BYTES, rwork_gva)?;
             self.sync_and_tlbi_fw();
             let rbase = rgraph.gpu_va;
@@ -9252,6 +9309,8 @@ impl Firmware {
                 shim::delayed_work_cancel(self.classic_scrub_work());
                 shim::delayed_work_cancel(self.classic_waiter_work());
                 if self.spec.is_classic() {
+                    shim::hrtimer_cancel(self.stamp_rescan());
+                    self.stamp_rescan_step.store(0, Ordering::Relaxed);
                     shim::work_disable(load_ptr(&self.feed_work));
                     let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
                 }
