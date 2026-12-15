@@ -861,18 +861,24 @@ static struct device_node *sleep_region_pmgr_node(struct device_node *pd)
 
 	if (of_property_read_u32(pd, "#power-domain-cells", &cells) || cells)
 		return ERR_PTR(-EINVAL);
-	if (of_device_is_compatible(pd, "apple,t6050-pmgr-pwrstate"))
+	if (of_device_is_compatible(pd, "apple,t6050-pmgr-pwrstate") ||
+	    of_device_is_compatible(pd, "apple,t6031-pmgr-pwrstate"))
 		return of_node_get(pd);
-	if (!of_device_is_compatible(pd, "apple,t6050-pmp-v2-report-entry"))
+	if (!of_device_is_compatible(pd, "apple,t6050-pmp-v2-report-entry") &&
+	    !of_device_is_compatible(pd, "apple,t6031-pmp-v2-report-entry"))
 		return ERR_PTR(-EINVAL);
 	parent = of_get_parent(pd);
-	if (!parent || !of_device_is_compatible(parent, "apple,t6050-pmp-v2-report") ||
+	if (!parent ||
+	    (!of_device_is_compatible(parent, "apple,t6050-pmp-v2-report") &&
+	     !of_device_is_compatible(parent, "apple,t6031-pmp-v2-report")) ||
 	    of_count_phandle_with_args(pd, "power-domains", "#power-domain-cells") != 1)
 		return ERR_PTR(-EINVAL);
 	ret = of_parse_phandle_with_args(pd, "power-domains", "#power-domain-cells", 0, &args);
 	if (ret)
 		return ERR_PTR(ret);
-	if (args.args_count || !of_device_is_compatible(args.np, "apple,t6050-pmgr-pwrstate") ||
+	if (args.args_count ||
+	    (!of_device_is_compatible(args.np, "apple,t6050-pmgr-pwrstate") &&
+	     !of_device_is_compatible(args.np, "apple,t6031-pmgr-pwrstate")) ||
 	    of_property_read_u32(args.np, "#power-domain-cells", &cells) || cells) {
 		of_node_put(args.np);
 		return ERR_PTR(-EINVAL);

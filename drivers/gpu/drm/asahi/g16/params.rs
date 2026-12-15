@@ -90,6 +90,11 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
         | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)
         | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
         | u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS)
+        | if gpu.cfg.supports_zls_depth_only() {
+            uapi::DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY as u64
+        } else {
+            0
+        }
         | if gpu.cfg.supports_few_primitives {
             u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FEW_PRIMITIVES)
         } else {

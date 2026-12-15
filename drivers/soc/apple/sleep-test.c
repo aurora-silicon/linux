@@ -15,10 +15,12 @@ static const char *const apple_sleep_test_profiles[] = {
 	"apple,t6050-sleep",
 	"apple,t6050-j716c-sleep",
 	"apple,t6000-sleep",
+	"apple,t6001-sleep",
 	"apple,t8103-sleep",
 	"apple,t8112-sleep",
 	"apple,t8122-sleep",
 	"apple,t6030-sleep",
+	"apple,t6031-sleep",
 	"apple,t6020-sleep",
 };
 
@@ -89,12 +91,13 @@ static void apple_sleep_test_known_profiles(struct kunit *test)
 		KUNIT_EXPECT_STREQ(test, id->compatible, apple_sleep_test_profiles[n]);
 		if (!strcmp(id->compatible, "apple,t8142-sleep") ||
 		    !strcmp(id->compatible, "apple,t8152-sleep") ||
-		    !strcmp(id->compatible, "apple,t8122-sleep")) {
+		    !strcmp(id->compatible, "apple,t8122-sleep") ||
+		    !strcmp(id->compatible, "apple,t6031-sleep")) {
 			const struct apple_sleep_soc *soc = id->data;
 
 			KUNIT_ASSERT_NOT_NULL(test, soc);
 			KUNIT_EXPECT_TRUE(test, soc->derived);
-			/* T8142 has run full sleeps and wakes; T8122 and T8152 have not. */
+			/* Board qualification can override the default at probe. */
 			KUNIT_EXPECT_EQ(test, (int)soc->untested,
 					strcmp(id->compatible, "apple,t8142-sleep") != 0);
 		} else if (!strcmp(id->compatible, "apple,t8112-sleep") ||
@@ -191,6 +194,9 @@ static void apple_sleep_test_ops(struct kunit *test)
 			continue;
 		}
 		KUNIT_EXPECT_EQ(test, apple_sleep_profile_validate(soc), 0);
+		if (soc->regions)
+			KUNIT_EXPECT_EQ_MSG(test, sleep_region_validate(soc->regions), 0,
+					    "%s", id->compatible);
 		KUNIT_ASSERT_NOT_NULL_MSG(test, ops, "%s has no operations", id->compatible);
 		KUNIT_EXPECT_NOT_NULL(test, ops->deep_wfi_arm);
 		/* Its own irreversible steps and preparation, or the shared ones around these two */
@@ -233,7 +239,7 @@ static void apple_sleep_test_wake_names(struct kunit *test)
 		int i, j;
 
 		/* A profile without a "wake" block (T6040 arms its own) has no last word */
-		if (soc->regions || !soc->wake_words)
+		if (!soc->wake_words)
 			continue;
 		KUNIT_EXPECT_NE(test, soc->wake_last_word, 0);
 		for (i = 0; i < soc->nwake_names; i++) {
@@ -329,6 +335,29 @@ static void apple_sleep_test_j716c_inventory(struct kunit *test)
 		KUNIT_EXPECT_TRUE(test, apple_sleep_test_has(max, word));
 		KUNIT_EXPECT_FALSE(test, apple_sleep_test_has(common, word));
 	}
+}
+
+/* T6001 runs T6000's profile, untested, with its own CPU count and SEP required. */
+static void apple_sleep_test_t6001_inventory(struct kunit *test)
+{
+	const struct apple_sleep_soc *max = &t6001_sleep_soc;
+	struct apple_sleep_soc *copy = kunit_kzalloc(test, sizeof(*copy), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, copy);
+	KUNIT_EXPECT_EQ(test, apple_sleep_profile_validate(max), 0);
+	KUNIT_EXPECT_PTR_EQ(test, max->unavailable_reason, NULL);
+	KUNIT_EXPECT_TRUE(test, max->ops == &t6000_sleep_ops);
+	KUNIT_EXPECT_TRUE(test, max->untested);
+	KUNIT_EXPECT_FALSE(test, t6000_sleep_soc.untested);
+	KUNIT_EXPECT_EQ(test, max->cpu_count, 10U);
+	KUNIT_EXPECT_FALSE(test, max->display_no_restart);
+	KUNIT_EXPECT_TRUE(test, max->require_enclave);
+	KUNIT_EXPECT_FALSE(test, t6000_sleep_soc.require_enclave);
+	memcpy(copy, max, sizeof(*copy));
+	copy->untested = t6000_sleep_soc.untested;
+	copy->cpu_count = t6000_sleep_soc.cpu_count;
+	copy->require_enclave = t6000_sleep_soc.require_enclave;
+	KUNIT_EXPECT_MEMEQ(test, copy, &t6000_sleep_soc, sizeof(*copy));
 }
 
 /* An inventory must never authorize unqualified hardware entry callbacks. */
@@ -1389,6 +1418,51 @@ static void apple_sleep_test_disabled_gate(struct kunit *test)
 }
 
 /*
+ * t6031-base.dtsi lists four E cores followed by two sets of six P cores.
+ * Both P clusters use Aff2 = 1. Their CPU-start bits must remain distinct.
+ */
+static void apple_sleep_test_t6031_topology(struct kunit *test)
+{
+	static const struct {
+		u64 first;
+		unsigned int count;
+	} clusters[] = {
+		{ 0x00000, 4 },
+		{ 0x10100, 6 },
+		{ 0x10200, 6 },
+	};
+	const struct apple_sleep_soc *soc = &t6031_sleep_soc;
+	struct apple_sleep *s;
+	unsigned int c, core, next = 0;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->soc = soc;
+	KUNIT_ASSERT_NOT_NULL(test, soc->cpu_valid);
+	KUNIT_ASSERT_NOT_NULL(test, soc->cpu_start_first_bit);
+	KUNIT_ASSERT_EQ(test, soc->cpu_clusters, ARRAY_SIZE(clusters));
+	for (c = 0; c < ARRAY_SIZE(clusters); c++) {
+		u64 first = clusters[c].first;
+
+		KUNIT_ASSERT_EQ(test, soc->cpu_start_first_bit[c], next);
+		KUNIT_EXPECT_LE(test, clusters[c].count, soc->cpu_cores_per_cluster);
+		for (core = 0; core < clusters[c].count; core++) {
+			u64 mpidr = first + core;
+
+			KUNIT_EXPECT_TRUE(test, soc->cpu_valid(mpidr));
+			KUNIT_ASSERT_EQ(test, sleep_cpu_cluster(s, mpidr), c);
+			KUNIT_EXPECT_EQ(test, sleep_cpu_start_bit(s, mpidr), BIT(next));
+			next++;
+		}
+		KUNIT_EXPECT_FALSE(test, soc->cpu_valid(first + core));
+		/* An E core cannot use the P affinity, or vice versa. */
+		KUNIT_EXPECT_FALSE(test, soc->cpu_valid(first ^ BIT_ULL(16)));
+	}
+	KUNIT_EXPECT_FALSE(test, soc->cpu_valid(0x10300));
+	KUNIT_EXPECT_FALSE(test, soc->cpu_valid(BIT_ULL(32) | 0x10200));
+}
+
+/*
  * T8152 has 12 cores across two hardware complexes (EACC 0..5, PACC0 6..11)
  * whose P (Aff2=1) and M (Aff2=4) cores share Aff1=1 and Aff0=0..5.
  */
@@ -1629,10 +1703,205 @@ static void apple_sleep_test_ave_boot_cycle(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_sleep_ave_boot_cycle(s), 0);
 }
 
+static void apple_sleep_test_t8103_commit_restore(struct kunit *test)
+{
+	struct apple_sleep *s;
+	struct t8103_sleep *t;
+	u32 *fake_ps, *fake_aon;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	fake_ps = kunit_kcalloc(test, 0x400 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_ps);
+	fake_aon = kunit_kcalloc(test, 0x100 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_aon);
+
+	s->ps = (void __iomem *)fake_ps;
+	s->ps_aon = (void __iomem *)fake_aon;
+
+	/*
+	 * 1. Always-on commit lower/restore: already-off (atc0/1_usb) and
+	 *    auto-gated (debug_usb/debug_auth) domains stay untouched, active
+	 *    domains return to target 0xf, and clock-gated msg returns to 4.
+	 */
+	fake_aon[0x98 / sizeof(u32)] = 0x00000300;
+	fake_aon[0xa0 / sizeof(u32)] = 0x00000300;
+	fake_aon[0x88 / sizeof(u32)] = 0x000002ff;
+	fake_aon[0x90 / sizeof(u32)] = 0x000002ff;
+	fake_aon[0xb8 / sizeof(u32)] = 0x1000030f;
+	fake_aon[0xc0 / sizeof(u32)] = 0x1000030f;
+	fake_aon[0x58 / sizeof(u32)] = 0x00000300;
+	fake_aon[0x78 / sizeof(u32)] = 0x00000244;
+
+	t8103_lower_aon(s, t);
+	KUNIT_EXPECT_EQ(test, t->aon_lowered, (u8)(BIT(2) | BIT(3) | BIT(7)));
+	KUNIT_EXPECT_EQ(test, fake_aon[0x98 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0xa0 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0xb8 / sizeof(u32)], 0x1000030fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0xc0 / sizeof(u32)], 0x1000030fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x58 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x88 / sizeof(u32)] & PS_TARGET, 0U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x90 / sizeof(u32)] & PS_TARGET, 0U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x78 / sizeof(u32)] & PS_TARGET, 0U);
+
+	/* Simulate hardware settling PS_ACTUAL to 0 before wake restore. */
+	fake_aon[0x88 / sizeof(u32)] = 0x00000300;
+	fake_aon[0x90 / sizeof(u32)] = 0x00000300;
+	fake_aon[0x78 / sizeof(u32)] = 0x00000300;
+
+	t8103_restore_aon(s, t);
+	KUNIT_EXPECT_EQ(test, t->aon_lowered, (u8)0);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x98 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0xa0 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0xb8 / sizeof(u32)], 0x1000030fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0xc0 / sizeof(u32)], 0x1000030fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x58 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x88 / sizeof(u32)], 0x0000000fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x90 / sizeof(u32)], 0x0000000fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x78 / sizeof(u32)], 0x00000004U);
+
+	/*
+	 * 2. apcie/gpio restore: preserve BIT(13) and PS_AUTO_ENABLE on
+	 *    auto-gated apcie_gp and pcie_ref, restore active domains even
+	 *    when only commit_lowered is set, and skip already-off domains.
+	 */
+	t->commit_saved[11] = 0x1000230f;	/* apcie_gp: auto-gated off, BIT(13) */
+	t->commit_saved[12] = 0x000002ff;	/* apcie: active */
+	t->commit_saved[13] = 0x1400024f;	/* pcie_ref: auto-gated at state 4 */
+	t->commit_saved[14] = 0x000002ff;	/* gpio: active, lowered only */
+	t->commit_off = BIT(11) | BIT(12) | BIT(13);
+	t->commit_lowered = BIT(12) | BIT(13) | BIT(14);
+
+	t8103_restore_apcie_gpio(s, t);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x3e8 / sizeof(u32)],
+			(u32)(PS_AUTO_ENABLE | BIT(13) | 0xf));
+	KUNIT_EXPECT_EQ(test, fake_ps[0x348 / sizeof(u32)], 0x0000000fU);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x1a0 / sizeof(u32)],
+			(u32)(PS_AUTO_ENABLE | 0xf));
+	KUNIT_EXPECT_EQ(test, fake_ps[0x130 / sizeof(u32)], 0x0000000fU);
+
+	/* Off domain (PS_TARGET == 0) must not be forced on. */
+	fake_ps[0x3e8 / sizeof(u32)] = 0x00000300;
+	t->commit_saved[11] = 0x00000300;
+	t->commit_off = BIT(11);
+	t->commit_lowered = 0;
+
+	t8103_restore_apcie_gpio(s, t);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x3e8 / sizeof(u32)], 0x00000300U);
+}
+
+struct t8103_ans_ps_test_ctx {
+	unsigned int calls;
+	u32 saved[2];
+	int ret;
+};
+
+static int t8103_test_ans_ps_restore(void __iomem *reg, u32 saved)
+{
+	struct t8103_ans_ps_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	if (ctx->calls < ARRAY_SIZE(ctx->saved))
+		ctx->saved[ctx->calls] = saved;
+	ctx->calls++;
+	if (ctx->ret)
+		return ctx->ret;
+	writel(saved, reg);
+	return 0;
+}
+
+static void apple_sleep_test_t8103_ans_fabric(struct kunit *test)
+{
+	static const u32 pre_sleep[ARRAY_SIZE(t8103_ans_regs)] = {
+		0x00000010, 0x00050020, 0x000a0040, 0x40010001, 0x01ffffff,
+		0x00200010, 0x00200040, 0x0080000a, 0x00000101,
+	};
+	static const u32 reset_defaults[ARRAY_SIZE(t8103_ans_regs)] = {
+		0x00000010, 0x0000ffff, 0x0000ffff, 0x00000004, 0x00000000,
+		0x01ff01ff, 0x01ff01ff, 0x01ff01ff, 0x00000001,
+	};
+	struct t8103_ans_ps_test_ctx ctx = {};
+	struct apple_sleep *s;
+	struct t8103_sleep *t;
+	u32 *fake_ps, *fake_ans;
+	unsigned int i;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	fake_ps = kunit_kcalloc(test, 0x400 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_ps);
+	fake_ans = kunit_kcalloc(test, 0x2000 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_ans);
+	s->ps = (void __iomem *)fake_ps;
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, t8103_ans_ps_restore,
+				   t8103_test_ans_ps_restore);
+
+	/* 1. Unmapped ans_fabric is a safe no-op. */
+	t8103_save_ans_fabric(s, t);
+	KUNIT_EXPECT_FALSE(test, t->ans_saved_valid);
+	t8103_restore_ans_fabric(s, t);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 0U);
+
+	/* 2. Powered-off ps_ans2 (no AUTO_ENABLE, PS_ACTUAL == 0) skips save. */
+	t->ans_fabric = (void __iomem *)fake_ans;
+	fake_ps[T8103_PS_ANS2 / sizeof(u32)] = 0x00000300;
+	t8103_save_ans_fabric(s, t);
+	KUNIT_EXPECT_FALSE(test, t->ans_saved_valid);
+
+	/* 3. Auto-gated ps_ans2 saves tunables, raises active on wake, restores, re-arms auto. */
+	fake_ps[T8103_PS_ANS2 / sizeof(u32)] = 0x1000230f;
+	for (i = 0; i < ARRAY_SIZE(t8103_ans_regs); i++)
+		fake_ans[t8103_ans_regs[i] / sizeof(u32)] = pre_sleep[i];
+
+	t8103_save_ans_fabric(s, t);
+	KUNIT_EXPECT_TRUE(test, t->ans_saved_valid);
+	KUNIT_EXPECT_EQ(test, t->ans_ps_saved, 0x1000230fU);
+
+	fake_ps[T8103_PS_ANS2 / sizeof(u32)] = 0x00000300;
+	for (i = 0; i < ARRAY_SIZE(t8103_ans_regs); i++)
+		fake_ans[t8103_ans_regs[i] / sizeof(u32)] = reset_defaults[i];
+
+	t8103_restore_ans_fabric(s, t);
+	KUNIT_EXPECT_FALSE(test, t->ans_saved_valid);
+	KUNIT_EXPECT_EQ(test, t->ans_wake_err, 0);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.saved[0], 0x1000230fU & ~PS_AUTO_ENABLE);
+	KUNIT_EXPECT_EQ(test, ctx.saved[1], 0x1000230fU);
+	KUNIT_EXPECT_EQ(test, fake_ps[T8103_PS_ANS2 / sizeof(u32)], 0x1000230fU);
+	for (i = 0; i < ARRAY_SIZE(t8103_ans_regs); i++)
+		KUNIT_EXPECT_EQ(test, fake_ans[t8103_ans_regs[i] / sizeof(u32)], pre_sleep[i]);
+
+	/* 4. Failed ps_ans2 raise fails closed without writing ans_fabric. */
+	ctx.calls = 0;
+	ctx.ret = -ETIMEDOUT;
+	t8103_save_ans_fabric(s, t);
+	for (i = 0; i < ARRAY_SIZE(t8103_ans_regs); i++)
+		fake_ans[t8103_ans_regs[i] / sizeof(u32)] = reset_defaults[i];
+
+	t8103_restore_ans_fabric(s, t);
+	KUNIT_EXPECT_EQ(test, t->ans_wake_err, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 1U);
+	KUNIT_EXPECT_EQ(test, fake_ans[0x38 / sizeof(u32)], 0x0000ffffU);
+
+	/* 5. Restore without a fresh save does not touch ps_ans2 or ans_fabric. */
+	ctx.calls = 0;
+	ctx.ret = 0;
+	t8103_restore_ans_fabric(s, t);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 0U);
+	KUNIT_EXPECT_EQ(test, fake_ans[0x38 / sizeof(u32)], 0x0000ffffU);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_adt_ps),
 	KUNIT_CASE(apple_sleep_test_adt_profiles),
 	KUNIT_CASE(apple_sleep_test_ave_boot_cycle),
+	KUNIT_CASE(apple_sleep_test_t8103_commit_restore),
+	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
 	KUNIT_CASE(apple_sleep_test_j716c_inventory),
@@ -1640,6 +1909,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_j716c_full),
 	KUNIT_CASE(apple_sleep_test_j714s_unchanged),
 	KUNIT_CASE(apple_sleep_test_region_rejects_bad_inventory),
+	KUNIT_CASE(apple_sleep_test_t6001_inventory),
 	KUNIT_CASE(apple_sleep_test_known_profiles),
 	KUNIT_CASE(apple_sleep_test_ops),
 	KUNIT_CASE(apple_sleep_test_words),
@@ -1659,6 +1929,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_external_dark_wake),
 	KUNIT_CASE(apple_sleep_test_lid_closed_mtp_dock_dark_wake),
 	KUNIT_CASE(apple_sleep_test_disabled_gate),
+	KUNIT_CASE(apple_sleep_test_t6031_topology),
 	KUNIT_CASE(apple_sleep_test_t8152_topology),
 	{}
 };

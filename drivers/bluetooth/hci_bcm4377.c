@@ -3624,6 +3624,8 @@ static int bcm4377_restore(struct device *dev)
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
 	int ret;
 
+	WRITE_ONCE(bcm4377->irq_blocked, true);
+
 	ret = apple_radio_sleep_endpoint_resume(dev);
 	if (ret)
 		return ret;
@@ -3634,7 +3636,11 @@ static int bcm4377_restore(struct device *dev)
 	}
 	bcm4377->dark_held = false;
 	bcm4377->quiesced = false;
+	bcm4377->hci_quiesced = false;
+	WRITE_ONCE(bcm4377->unquiesce_pending, false);
 	bcm4377->resume_powered = false;
+	bcm4377->windows_reset = false;
+	bcm4377->rom_ready = false;
 	/* The firmware's rings are not the image's: reset at the close. */
 	bcm4377->needs_reset = true;
 	WRITE_ONCE(bcm4377->setup_retry_blocked, false);
@@ -3967,6 +3973,19 @@ static int bcm4377_resume_noirq(struct device *dev)
 	return 0;
 }
 
+static int bcm4377_restore_noirq(struct device *dev)
+{
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
+
+	/*
+	 * Keep pending MSIs out once resume_device_irqs() unmasks the vector:
+	 * the frozen image's rings do not match the controller and private BAR
+	 * windows may be unprogrammed until post-hibernation rebind.
+	 */
+	WRITE_ONCE(bcm4377->irq_blocked, true);
+	return 0;
+}
+
 static void bcm4377_complete(struct device *dev)
 {
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
@@ -3985,7 +4004,8 @@ static const struct dev_pm_ops bcm4377_ops = {
 	.poweroff = pm_sleep_ptr(bcm4377_freeze),
 	.restore = pm_sleep_ptr(bcm4377_restore),
 	.complete = pm_sleep_ptr(bcm4377_complete),
-	.resume_noirq = bcm4377_resume_noirq,
+	.resume_noirq = pm_sleep_ptr(bcm4377_resume_noirq),
+	.restore_noirq = pm_sleep_ptr(bcm4377_restore_noirq),
 };
 
 static const struct dmi_system_id bcm4377_dmi_board_table[] = {
