@@ -1268,6 +1268,8 @@ static void avd_stop_streaming(struct vb2_queue *q)
 		/* Drop a job table left over from a frame that never finished. */
 		kvfree(ctx->job.segments);
 		ctx->job.segments = NULL;
+		ctx->job.max = 0;
+		ctx->job.cap = 0;
 	} else {
 		/* vb2 forgets every CAPTURE timestamp after this returns. */
 		avd_ref_withdraw_all(ctx);

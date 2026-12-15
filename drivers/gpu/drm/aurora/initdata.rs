@@ -17,33 +17,31 @@ use crate::uat::{
     Uat, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
 };
 
+macro_rules! wr {
+    ($b:expr; $($k:ident $o:expr => $v:expr),* $(,)?) => {{
+        $(wr!(@o $b, $k, $o, $v);)*
+    }};
+    (@o $b:expr, w, $o:expr, $v:expr) => { put_u16($b, $o, $v); };
+    (@o $b:expr, d, $o:expr, $v:expr) => { put_u32($b, $o, $v); };
+    (@o $b:expr, q, $o:expr, $v:expr) => { put_u64($b, $o, $v); };
+}
+
 pub(crate) const FW_MMIO_APERTURE_42BIT: u64 = 0xffff_fc21_8000_0000;
 pub(crate) const FW_SCRATCH_VA_42BIT: u64 = 0xffff_fc21_8100_0000;
 pub(crate) const CLASSIC_HOST_END: u64 = 0xffff_fc2f_fc00_0000;
 pub(crate) const CLASSIC_LOWER_UMA_VA: u64 = 0x70_0000_0000;
 pub(crate) const CLASSIC_LOWER_PARAM_VA: u64 = 0x70_0000_8000;
 pub(crate) const CLASSIC_LOG_BUF_SIZE: usize = 0x10000;
-/// Size of Classic 27.2 `priv_cluster` covering all firmware-private rings, `FIRMWARE_DATA`,
-/// `LOG_ENTRIES` (`0x28800`), `LOG_DATA` (`0x79800` at `+0x78000..+0xf1800`), and `KTRACE_DATA`
-/// (`0x9000` at `+0xf4000..+0xfd000`).
 pub(crate) const CLASSIC_PRIV_CLUSTER_SIZE: usize = 0x100000;
 
-/* G17P (T8140) and T6040 (26B123) context-0 low aliases */
 pub(crate) const LOW_PB_DESCRIPTORS: u64 = 0x70_0183_8000;
 pub(crate) const LOW_PAGE_POOL_DESCRIPTORS: u64 = 0x70_0184_0000;
 pub(crate) const LOW_COMPLETION_RINGS: [u64; 2] = [0x70_03f0_0000, 0x70_03f2_8000];
 pub(crate) const LOW_RENDER_PAGE_LIST: u64 = 0x70_0000_0000;
 pub(crate) const LOW_COMPUTE_POOL_PAGE_LIST: u64 = 0x70_0200_0000;
 
-/* =========================================================================
- * Data-Driven MMIO Register-Map Builder (uses ChipSpec.mmio + live sgx_phys)
- * ========================================================================= */
-
 pub(crate) fn populate_mmio_regmap(
-    spec: &ChipSpec,
-    sgx_phys: u64,
-    uat: Option<&Uat>,
-    hw: &mut [u8],
+    spec: &ChipSpec, sgx_phys: u64, uat: Option<&Uat>, hw: &mut [u8],
 ) {
     let entry_sz = core::mem::size_of::<FwRegmapEntry>();
     if hw.len() < 0x640 + 53 * entry_sz {
@@ -55,11 +53,7 @@ pub(crate) fn populate_mmio_regmap(
     let max_slots = profile.max_slots as usize;
     let force_rw_pte = profile.force_rw_pte;
     let empty_rw_mask = profile.empty_rw_mask;
-    let sgx_base_pa = if sgx_phys != 0 {
-        sgx_phys
-    } else {
-        spec.default_sgx_phys
-    };
+    let sgx_base_pa = if sgx_phys != 0 { sgx_phys } else { spec.default_sgx_phys };
 
     let mut cursor_va = FW_MMIO_APERTURE_42BIT;
 
@@ -82,11 +76,7 @@ pub(crate) fn populate_mmio_regmap(
 
         if let Some(u) = uat {
             let mut map_va = cursor_va;
-            let pte_attr = if force_rw_pte || w.rw {
-                PTE_FW_MMIO_RW
-            } else {
-                PTE_FW_MMIO_RO
-            };
+            let pte_attr = if force_rw_pte || w.rw { PTE_FW_MMIO_RW } else { PTE_FW_MMIO_RO };
             for inst in 0..w.count() {
                 let inst_pa = pa(inst) & PAGE_MASK;
                 let map_sz =
@@ -97,13 +87,11 @@ pub(crate) fn populate_mmio_regmap(
         }
 
         let off = 0x640 + slot * entry_sz;
-        put_u64(hw, off, base_pa);
-        put_u64(hw, off + 0x08, va_start);
-        put_u32(hw, off + 0x10, total_sz);
-        put_u32(hw, off + 0x14, w.elem_size);
-        put_u64(hw, off + 0x18, u64::from(w.tag));
-        put_u32(hw, off + 0x20, if w.rw { 2 } else { 0 });
-        put_u32(hw, off + 0x24, 0);
+        wr!(hw;
+            q off => base_pa, q off + 0x08 => va_start, d off + 0x10 => total_sz,
+            d off + 0x14 => w.elem_size, q off + 0x18 => u64::from(w.tag),
+            d off + 0x20 => if w.rw { 2 } else { 0 }, d off + 0x24 => 0,
+        );
 
         let aligned_end = ((subpage + u64::from(total_sz) + (PAGE_SIZE as u64) - 1) & PAGE_MASK)
             + (PAGE_SIZE as u64);
@@ -116,10 +104,6 @@ pub(crate) fn populate_mmio_regmap(
         }
     }
 }
-
-/* =========================================================================
- * Root Builder
- * ========================================================================= */
 
 fn fill_uat_level(shift: u8, entries: u16, pa_mask: u64) -> FwUatLevel {
     FwUatLevel {
@@ -134,16 +118,8 @@ fn fill_uat_level(shift: u8, entries: u16, pa_mask: u64) -> FwUatLevel {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fill_fw_root(
-    dst: &mut [u8],
-    spec: &ChipSpec,
-    prof: &AbiProfile,
-    region_a_va: u64,
-    main_cfg_va: u64,
-    region_c_va: u64,
-    status_a_va: u64,
-    status_b_va: u64,
-    extra0_va: u64,
-    extra1_va: u64,
+    dst: &mut [u8], spec: &ChipSpec, prof: &AbiProfile, region_a_va: u64, main_cfg_va: u64,
+    region_c_va: u64, status_a_va: u64, status_b_va: u64, extra0_va: u64, extra1_va: u64,
     role: u32,
 ) {
     let l1_entries: u16 = crate::uat::L1_ENTRIES as u16;
@@ -178,98 +154,82 @@ pub(crate) fn fill_fw_root(
     dst[..sz].copy_from_slice(bytes);
 }
 
-/* =========================================================================
- * Complete G17P (T8140 / A18 Pro) Word Tables (Eliminates agfMTRAlarmHandler!)
- * ========================================================================= */
-
 #[rustfmt::skip]
 static G17P_POWER_HEAD: &[(usize, u32, usize)] = &[
-    (0x4, 0x5dc00, 2), (0x10, 4, 1), (0x14, 0x3f80_0000, 1), (0x2c, 1, 2),
-    (0x40, 0x64, 1), (0x44, 1, 1), (0x48, 0x3e8, 1), (0x50, 0x64, 1),
-    (0x60, 4, 1), (0x64, 0x3f80_0000, 1), (0x6c, 1, 2), (0x80, 0x64, 1),
-    (0x84, 1, 1), (0x88, 0x3e8, 1), (0x90, 0x64, 1), (0xc0, 0x3f82_8f5c, 11),
-    (0x9b8, 0x271, 1), (0x9c4, 0x3f7f_2e9f, 1), (0x9cc, 0x3b51_6154, 1),
+    (0x4, 0x5dc00, 2), (0x10, 4, 1), (0x14, 0x3f80_0000, 1), (0x2c, 1, 2), (0x40, 0x64, 1),
+    (0x44, 1, 1), (0x48, 0x3e8, 1), (0x50, 0x64, 1), (0x60, 4, 1), (0x64, 0x3f80_0000, 1),
+    (0x6c, 1, 2), (0x80, 0x64, 1), (0x84, 1, 1), (0x88, 0x3e8, 1), (0x90, 0x64, 1),
+    (0xc0, 0x3f82_8f5c, 11), (0x9b8, 0x271, 1), (0x9c4, 0x3f7f_2e9f, 1), (0x9cc, 0x3b51_6154, 1),
     (0x9d4, 0x3ca5_9586, 1), (0x9e0, 0x4615_3800, 1), (0x9e4, 0x40a9_0fdb, 1),
-    (0x9ec, 0xbdd6_7344, 1), (0x9f0, 0x28, 1), (0x9f4, 0x3e8, 2),
-    (0xa04, 0x254e, 1), (0xa38, 0x3e8, 1), (0xa70, 4, 1), (0xa84, 0x3f80_0000, 1),
-    (0xa8c, 0x40cc_cccd, 1), (0xa98, 0x4780_0000, 1), (0xa9c, 0x3f00_0000, 1),
-    (0xaa8, 0x28, 1), (0xaac, 0x3e8, 1), (0xabc, 0x254e, 1), (0xac8, 0x10, 1),
-    (0xad0, 0x5dc00, 1), (0xb28, 0x5c, 1), (0xb30, 0x64, 1), (0xb34, 0x22, 1),
-    (0xb38, 6, 1), (0xb40, 6, 1), (0xb44, 1, 1), (0xb4c, 0x3f4c_cccd, 1),
+    (0x9ec, 0xbdd6_7344, 1), (0x9f0, 0x28, 1), (0x9f4, 0x3e8, 2), (0xa04, 0x254e, 1),
+    (0xa38, 0x3e8, 1), (0xa70, 4, 1), (0xa84, 0x3f80_0000, 1), (0xa8c, 0x40cc_cccd, 1),
+    (0xa98, 0x4780_0000, 1), (0xa9c, 0x3f00_0000, 1), (0xaa8, 0x28, 1), (0xaac, 0x3e8, 1),
+    (0xabc, 0x254e, 1), (0xac8, 0x10, 1), (0xad0, 0x5dc00, 1), (0xb28, 0x5c, 1), (0xb30, 0x64, 1),
+    (0xb34, 0x22, 1), (0xb38, 6, 1), (0xb40, 6, 1), (0xb44, 1, 1), (0xb4c, 0x3f4c_cccd, 1),
     (0xb50, 0x3f7d_f3b6, 1), (0xb54, 0x3e4c_cccd, 1), (0xb58, 0x3c03_126f, 1),
     (0xb5c, 0x3f69_d4d8, 2), (0xb68, 0x42be_0000, 1), (0xb6c, 0x4064_f5c3, 2),
-    (0xb74, 0x4117_9436, 1), (0xb78, 0x64, 1), (0xb7c, 0x3e8, 1),
-    (0xb80, 0x64, 1), (0xb8c, 0x5c, 1), (0xbc0, 0x64, 1), (0xbe0, 0x401, 1),
-    (0xbe4, 0x6400, 1), (0xbec, 0x1f4000, 1), (0xbf0, 0xc800, 1),
-    (0xbf4, 0xfa000, 1), (0xbf8, 0xc800, 1), (0xbfc, 0x7d000, 1),
-    (0xc00, 0xc800, 1), (0xc04, 0x3e800, 1), (0xc08, 0xc800, 1),
-    (0xc0c, 0x100, 1), (0xc64, 1, 1), (0xc90, 1, 1),
-    (0x1c94, 0xff00_0000, 1), (0x1c98, 0xff7f_ff7f, 74),
+    (0xb74, 0x4117_9436, 1), (0xb78, 0x64, 1), (0xb7c, 0x3e8, 1), (0xb80, 0x64, 1),
+    (0xb8c, 0x5c, 1), (0xbc0, 0x64, 1), (0xbe0, 0x401, 1), (0xbe4, 0x6400, 1),
+    (0xbec, 0x1f4000, 1), (0xbf0, 0xc800, 1), (0xbf4, 0xfa000, 1), (0xbf8, 0xc800, 1),
+    (0xbfc, 0x7d000, 1), (0xc00, 0xc800, 1), (0xc04, 0x3e800, 1), (0xc08, 0xc800, 1),
+    (0xc0c, 0x100, 1), (0xc64, 1, 1), (0xc90, 1, 1), (0x1c94, 0xff00_0000, 1),
+    (0x1c98, 0xff7f_ff7f, 74),
 ];
 
 #[rustfmt::skip]
 static G17P_POWER_TAIL: &[(usize, u32, usize)] = &[
     (0x0, 0xff7f_ff7f, 181), (0x2d4, 0x007f_ff7f, 1), (0x4d8, 0x4780_0000, 1),
-    (0x4dc, 0x4220_0000, 1), (0x4e0, 0x447a_0000, 1), (0x4e4, 0x5be, 1),
-    (0x4f8, 0x28, 1), (0x500, 0x42c8_0000, 1), (0x504, 0x3e8, 1),
-    (0x50c, 0x3f4c_cccd, 1), (0x510, 0x3e4c_cccd, 1), (0x550, 0x82a, 1),
-    (0x558, 8000, 1), (0x560, 4, 1), (0x574, 0x3f80_0000, 1),
-    (0x57c, 0x4116_0419, 1), (0x588, 0x4780_0000, 1), (0x58c, 0x41a2_b852, 1),
-    (0x598, 0x28, 1), (0x59c, 0x3e8, 2), (0x5ac, 11000, 1), (0x5e0, 0x3e8, 1),
-    (0x7fc, 0x4200_0006, 1), (0xa10, 0xb852_0000, 1), (0xa14, 0x3f7e, 1),
-    (0xa18, 0xd70a_0000, 1), (0xa1c, 0x3ba3, 1), (0xa24, 0x43c8, 1),
-    (0xa30, 0x4780, 1), (0xa34, 0x42c8, 1), (0xa3c, 0x0384_bac8, 1),
+    (0x4dc, 0x4220_0000, 1), (0x4e0, 0x447a_0000, 1), (0x4e4, 0x5be, 1), (0x4f8, 0x28, 1),
+    (0x500, 0x42c8_0000, 1), (0x504, 0x3e8, 1), (0x50c, 0x3f4c_cccd, 1), (0x510, 0x3e4c_cccd, 1),
+    (0x550, 0x82a, 1), (0x558, 8000, 1), (0x560, 4, 1), (0x574, 0x3f80_0000, 1),
+    (0x57c, 0x4116_0419, 1), (0x588, 0x4780_0000, 1), (0x58c, 0x41a2_b852, 1), (0x598, 0x28, 1),
+    (0x59c, 0x3e8, 2), (0x5ac, 11000, 1), (0x5e0, 0x3e8, 1), (0x7fc, 0x4200_0006, 1),
+    (0xa10, 0xb852_0000, 1), (0xa14, 0x3f7e, 1), (0xa18, 0xd70a_0000, 1), (0xa1c, 0x3ba3, 1),
+    (0xa24, 0x43c8, 1), (0xa30, 0x4780, 1), (0xa34, 0x42c8, 1), (0xa3c, 0x0384_bac8, 1),
     (0xa40, 0x03e8_0000, 2), (0xa4c, 0x8000_0000, 1), (0xa50, 0x26ac_453b, 1),
-    (0xa84, 0x03e8_0000, 1), (0xaa0, 0x00c8_0000, 1), (0xb58, 0x3e8, 1),
-    (0xb6c, 1, 1), (0xba0, 0x101, 1), (0xba4, 0x400, 1), (0xbbc, 0x23f00, 1),
-    (0xbc0, 0x100, 2), (0xbdc, 0x24000, 1), (0xbe0, 0x100, 2),
-    (0xbfc, 0x24100, 1), (0xc48, 1, 1), (0xc50, 0x254e, 3),
-    (0xc68, 0x3f80_0000, 1), (0xc6c, 4, 1), (0xc70, 0x10, 1), (0xc74, 0x5dc00, 1),
-    (0xd44, 0x3c, 1), (0xd50, 0x3f6e_eeef, 1), (0xd58, 0x3d88_8889, 1),
-    (0xd60, 0x3f00_0000, 1), (0xd6c, 0x4780_0000, 1), (0xd70, 0x4088_0000, 1),
-    (0xd7c, 0x28, 1), (0xd80, 0x3e8, 2), (0xd8c, 0x4615_3800, 1),
-    (0xd90, 0x254e, 1), (0xd9c, 0xf0, 1), (0xda4, 0x57e400, 1), (0xdc4, 0x3e8, 1),
-    (0xe04, 1, 1), (0xed4, 0x32, 1), (0xed8, 1, 1), (0xee0, 0x3f63_8e39, 1),
-    (0xee4, 0x3f2a_aaab, 1), (0xee8, 0x3de3_8e39, 1), (0xeec, 0x3eaa_aaab, 1),
-    (0xef0, 0xbf4c_cccd, 2), (0xefc, 0x4780_0000, 1), (0xf00, 0xc0a0_0000, 2),
-    (0xf0c, 0x64, 1), (0xf10, 0x3e8, 1), (0xf14, 0x64, 1), (0xf1c, 0x467a_0000, 1),
-    (0xf20, 0x578, 1), (0xf2c, 0x90, 1), (0xf30, 0x30, 1), (0xf34, 0x34bc00, 1),
-    (0xf3c, 0x119400, 1), (0xf48, 0x4780_0000, 1), (0xf70, 0x3e80, 1),
-    (0xf74, 2, 1), (0xf78, 0x9c4, 1), (0xf7c, 0x20d, 1), (0xf80, 2, 1),
-    (0xf84, 4, 1), (0xf88, 0x32, 1), (0xfb8, 0x4780_0000, 1),
-    (0xfc8, 0x28, 1), (0xfcc, 0x3e8, 1),
+    (0xa84, 0x03e8_0000, 1), (0xaa0, 0x00c8_0000, 1), (0xb58, 0x3e8, 1), (0xb6c, 1, 1),
+    (0xba0, 0x101, 1), (0xba4, 0x400, 1), (0xbbc, 0x23f00, 1), (0xbc0, 0x100, 2),
+    (0xbdc, 0x24000, 1), (0xbe0, 0x100, 2), (0xbfc, 0x24100, 1), (0xc48, 1, 1),
+    (0xc50, 0x254e, 3), (0xc68, 0x3f80_0000, 1), (0xc6c, 4, 1), (0xc70, 0x10, 1),
+    (0xc74, 0x5dc00, 1), (0xd44, 0x3c, 1), (0xd50, 0x3f6e_eeef, 1), (0xd58, 0x3d88_8889, 1),
+    (0xd60, 0x3f00_0000, 1), (0xd6c, 0x4780_0000, 1), (0xd70, 0x4088_0000, 1), (0xd7c, 0x28, 1),
+    (0xd80, 0x3e8, 2), (0xd8c, 0x4615_3800, 1), (0xd90, 0x254e, 1), (0xd9c, 0xf0, 1),
+    (0xda4, 0x57e400, 1), (0xdc4, 0x3e8, 1), (0xe04, 1, 1), (0xed4, 0x32, 1), (0xed8, 1, 1),
+    (0xee0, 0x3f63_8e39, 1), (0xee4, 0x3f2a_aaab, 1), (0xee8, 0x3de3_8e39, 1),
+    (0xeec, 0x3eaa_aaab, 1), (0xef0, 0xbf4c_cccd, 2), (0xefc, 0x4780_0000, 1),
+    (0xf00, 0xc0a0_0000, 2), (0xf0c, 0x64, 1), (0xf10, 0x3e8, 1), (0xf14, 0x64, 1),
+    (0xf1c, 0x467a_0000, 1), (0xf20, 0x578, 1), (0xf2c, 0x90, 1), (0xf30, 0x30, 1),
+    (0xf34, 0x34bc00, 1), (0xf3c, 0x119400, 1), (0xf48, 0x4780_0000, 1), (0xf70, 0x3e80, 1),
+    (0xf74, 2, 1), (0xf78, 0x9c4, 1), (0xf7c, 0x20d, 1), (0xf80, 2, 1), (0xf84, 4, 1),
+    (0xf88, 0x32, 1), (0xfb8, 0x4780_0000, 1), (0xfc8, 0x28, 1), (0xfcc, 0x3e8, 1),
 ];
 
 #[rustfmt::skip]
 static G17P_POWER_STATE: &[(usize, u32, usize)] = &[
-    (0x10, 0xf, 1), (0x14, 0x3f00_0000, 1), (0x18, 0x4088_0000, 1),
-    (0x1c, 0x28, 1), (0x20, 1, 1), (0xc8, 11000, 1), (0xcc, 8000, 1),
-    (0xd8, 0x41a2_b852, 1), (0xdc, 0x4116_0419, 1), (0xf0, 0x26ac, 1),
-    (0xf4, 0xc8, 1), (0x108, 0x42c8_0000, 1), (0x10c, 0x43c8_0000, 1),
+    (0x10, 0xf, 1), (0x14, 0x3f00_0000, 1), (0x18, 0x4088_0000, 1), (0x1c, 0x28, 1), (0x20, 1, 1),
+    (0xc8, 11000, 1), (0xcc, 8000, 1), (0xd8, 0x41a2_b852, 1), (0xdc, 0x4116_0419, 1),
+    (0xf0, 0x26ac, 1), (0xf4, 0xc8, 1), (0x108, 0x42c8_0000, 1), (0x10c, 0x43c8_0000, 1),
     (0x110, 0xc8, 1), (0x128, 1, 1), (0x12c, 0x2616, 1), (0x130, 0x3f00_0000, 1),
-    (0x134, 0x40cc_cccd, 1), (0x14c, 1, 1), (0x1c0, 1, 2), (0x1c8, 4, 1),
-    (0x1cc, 1, 4), (0x4e4, 1, 1), (0x4e8, 0x1f4, 1), (0x4ec, 6, 1),
-    (0x4f0, 0x30d4, 6), (0x51c, 0x30d4, 5), (0x530, 1, 1), (0x58c, 6, 1),
-    (0x590, 0xdac, 1), (0x594, 0x3e8, 1), (0x598, 0xbb8, 1), (0x59c, 0x64, 1),
-    (0x5cc, 1, 1), (0x5d0, 4, 1), (0x5dc, 0x1f40, 1), (0x5e0, 0xc8, 1),
-    (0x5e4, 0xfa0, 1), (0x5e8, 0xc8, 1), (0x5ec, 0x7d0, 1), (0x5f0, 0xc8, 1),
-    (0x5f4, 0x3e8, 1), (0x5f8, 0xc8, 1), (0x604, 0x4170_0000, 1),
-    (0x608, 0x40a0_0000, 1), (0x60c, 0x20, 1), (0x610, 0x3e8, 1),
-    (0x620, 0x384, 1),
+    (0x134, 0x40cc_cccd, 1), (0x14c, 1, 1), (0x1c0, 1, 2), (0x1c8, 4, 1), (0x1cc, 1, 4),
+    (0x4e4, 1, 1), (0x4e8, 0x1f4, 1), (0x4ec, 6, 1), (0x4f0, 0x30d4, 6), (0x51c, 0x30d4, 5),
+    (0x530, 1, 1), (0x58c, 6, 1), (0x590, 0xdac, 1), (0x594, 0x3e8, 1), (0x598, 0xbb8, 1),
+    (0x59c, 0x64, 1), (0x5cc, 1, 1), (0x5d0, 4, 1), (0x5dc, 0x1f40, 1), (0x5e0, 0xc8, 1),
+    (0x5e4, 0xfa0, 1), (0x5e8, 0xc8, 1), (0x5ec, 0x7d0, 1), (0x5f0, 0xc8, 1), (0x5f4, 0x3e8, 1),
+    (0x5f8, 0xc8, 1), (0x604, 0x4170_0000, 1), (0x608, 0x40a0_0000, 1), (0x60c, 0x20, 1),
+    (0x610, 0x3e8, 1), (0x620, 0x384, 1),
 ];
 
 #[rustfmt::skip]
 static G17P_HW_AUX: &[(usize, u32, usize)] = &[
     (0xac, 6, 1), (0xb8, 1, 1), (0x174, 0xac00_0000, 1), (0x178, 0xe800_000d, 1),
     (0x17c, 0xb800_0003, 1), (0x180, 0xe800_000b, 1), (0x184, 0xe800_0003, 1),
-    (0x188, 0x6400_0003, 1), (0x18c, 0x2000_0000, 1), (0x1b4, 4, 1),
-    (0x1c0, 0x3f78_0000, 1), (0x1c8, 0x3d00_0000, 1), (0x1d0, 0x40a0_0000, 1),
-    (0x1dc, 0x4780_0000, 1), (0x1e0, 0x4170_0000, 1), (0x1ec, 0x384, 1),
-    (0x1f0, 0x3e8, 2), (0x200, 0x3e8, 1), (0x234, 0x3e8, 1), (0x274, 0x64, 1),
-    (0x290, 0x82a, 1), (0x298, 0x7d, 1), (0x29c, 1, 1), (0xee0, 0x18ae, 1),
-    (0xee8, 1, 1), (0x2eec, 0x41c8_cccd, 2), (0x35e4, 1, 1), (0x35e8, 0x1f4, 1),
-    (0x35ec, 6, 1), (0x35f0, 0x30d4, 6), (0x3608, 0xfa0, 1), (0x361c, 0x30d4, 5),
-    (0x3630, 1, 1), (0x37a8, 1, 1), (0x37b4, 0x424c_cccd, 1),
+    (0x188, 0x6400_0003, 1), (0x18c, 0x2000_0000, 1), (0x1b4, 4, 1), (0x1c0, 0x3f78_0000, 1),
+    (0x1c8, 0x3d00_0000, 1), (0x1d0, 0x40a0_0000, 1), (0x1dc, 0x4780_0000, 1),
+    (0x1e0, 0x4170_0000, 1), (0x1ec, 0x384, 1), (0x1f0, 0x3e8, 2), (0x200, 0x3e8, 1),
+    (0x234, 0x3e8, 1), (0x274, 0x64, 1), (0x290, 0x82a, 1), (0x298, 0x7d, 1), (0x29c, 1, 1),
+    (0xee0, 0x18ae, 1), (0xee8, 1, 1), (0x2eec, 0x41c8_cccd, 2), (0x35e4, 1, 1),
+    (0x35e8, 0x1f4, 1), (0x35ec, 6, 1), (0x35f0, 0x30d4, 6), (0x3608, 0xfa0, 1),
+    (0x361c, 0x30d4, 5), (0x3630, 1, 1), (0x37a8, 1, 1), (0x37b4, 0x424c_cccd, 1),
     (0x37f4, 0x4406_8000, 1), (0x3834, 0x41c9_999a, 1), (0x38e0, 0x186a, 1),
 ];
 
@@ -277,10 +237,6 @@ static G17P_HW_AUX: &[(usize, u32, usize)] = &[
 static G17P_SEC_CFG: &[(usize, u32, usize)] = &[
     (0x14, 1, 1), (0x2c, 1, 2), (0x40, 1, 1), (0x4c, 1, 1), (0x50, 0x186a, 1),
 ];
-
-/* =========================================================================
- * Built InitData Container + Direct Fast-Path Pointers
- * ========================================================================= */
 
 #[derive(Copy, Clone, Default)]
 pub(crate) struct FwBuf {
@@ -302,17 +258,12 @@ impl FwBuf {
         }
     }
 
-    /// The buffer's bytes.
-    ///
-    /// # Safety
-    ///
-    /// No other slice of this buffer may be live while the returned one is: `FwBuf` is a
-    /// plain copy of an allocation's address, so the borrow checker cannot enforce it.
     #[inline]
     #[allow(clippy::mut_from_ref)]
+    /// # Safety
+    /// Caller must ensure exclusive mutable access to `self.cpu[..self.size]`.
     pub(crate) unsafe fn as_mut_slice(&self) -> &mut [u8] {
         // SAFETY: `cpu` is a valid coherent allocation of `size` bytes owned by `InitData`;
-        // the caller guarantees exclusivity.
         unsafe { core::slice::from_raw_parts_mut(self.cpu, self.size) }
     }
 
@@ -321,7 +272,7 @@ impl FwBuf {
         if self.pages_ptr.is_null() || self.nr_pages == 0 {
             &[]
         } else {
-            // SAFETY: `pages_ptr` points into the backing `FwObj::pages` for the lifetime of `InitData`.
+            // SAFETY: `pages_ptr` points into backing `FwObj::pages` for `InitData` lifetime.
             unsafe { core::slice::from_raw_parts(self.pages_ptr, self.nr_pages) }
         }
     }
@@ -359,7 +310,6 @@ pub(crate) struct InitData {
     pub(crate) lower_uma: FwBuf,
     pub(crate) lower_param: FwBuf,
 
-    /* Fast-path direct pointers into bundle / priv_cluster */
     pub(crate) pri_ctrl_state: *mut FwRingState,
     pub(crate) sec_ctrl_state: *mut FwRingState,
     pub(crate) pri_devctl_ring: *mut FwDevctlRec,
@@ -380,12 +330,7 @@ unsafe impl Send for InitData {}
 unsafe impl Sync for InitData {}
 
 fn populate_g17p_hwdata(
-    spec: &ChipSpec,
-    opp: &OppTable,
-    hw: &mut [u8],
-    rc: &mut [u8],
-    comp0_va: u64,
-    comp1_va: u64,
+    spec: &ChipSpec, opp: &OppTable, hw: &mut [u8], rc: &mut [u8], comp0_va: u64, comp1_va: u64,
     qos_va: u64,
 ) {
     const UNK_E0: [u16; 24] = [
@@ -404,15 +349,13 @@ fn populate_g17p_hwdata(
     ];
     #[rustfmt::skip]
     const FIXED: &[(usize, u32)] = &[
-        (0x0e94, 1), (0x0e98, 1), (0x0ea0, 1), (0x0ea4, 1), (0x0eb8, 1),
-        (0x0ec0, 1), (0x0ec8, 1), (0x0ed0, 0x5dc0), (0x0ed4, 1), (0x0ed8, 0x10),
-        (0x0ee0, 1), (0x0ee4, 1), (0x0ee8, 1), (0x0f04, 0x1f), (0x0f24, 4),
-        (0x0f34, 1), (0x0f38, 1), (0x0f4c, 0x31), (0x0f6c, 1), (0x0f88, 6),
-        (0x0f8c, 1), (0x0fac, 1), (0x0fb8, 0x1e), (0x0fbc, 4), (0x0fc0, 6),
-        (0x2544, 4), (0x2548, 6), (0x254c, 3), (0x2550, 7), (0x2554, 7),
-        (0x2568, 5), (0x2570, 1), (0x2594, 1), (0x2598, 1), (0x259c, 1),
-        (0x25a4, 1), (0x25a8, 1), (0x25ac, 1), (0x25f4, 1), (0x2600, 1),
-        (0x2608, 1), (0x2610, 0x100), (0x26b4, 1), (0x26b8, 1), (0x26e8, 1),
+        (0x0e94, 1), (0x0e98, 1), (0x0ea0, 1), (0x0ea4, 1), (0x0eb8, 1), (0x0ec0, 1), (0x0ec8, 1),
+        (0x0ed0, 0x5dc0), (0x0ed4, 1), (0x0ed8, 0x10), (0x0ee0, 1), (0x0ee4, 1), (0x0ee8, 1),
+        (0x0f04, 0x1f), (0x0f24, 4), (0x0f34, 1), (0x0f38, 1), (0x0f4c, 0x31), (0x0f6c, 1),
+        (0x0f88, 6), (0x0f8c, 1), (0x0fac, 1), (0x0fb8, 0x1e), (0x0fbc, 4), (0x0fc0, 6),
+        (0x2544, 4), (0x2548, 6), (0x254c, 3), (0x2550, 7), (0x2554, 7), (0x2568, 5), (0x2570, 1),
+        (0x2594, 1), (0x2598, 1), (0x259c, 1), (0x25a4, 1), (0x25a8, 1), (0x25ac, 1), (0x25f4, 1),
+        (0x2600, 1), (0x2608, 1), (0x2610, 0x100), (0x26b4, 1), (0x26b8, 1), (0x26e8, 1),
         (0x3d98, u32::MAX), (0x3db0, u32::MAX),
     ];
     const STATES_A: [usize; 11] = [0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 15];
@@ -420,12 +363,10 @@ fn populate_g17p_hwdata(
     const REL_A: [u32; 11] = [0, 15, 22, 29, 42, 56, 74, 86, 90, 92, 100];
     const REL_B: [u32; 11] = [0, 0, 13, 24, 40, 52, 63, 73, 83, 88, 100];
 
-    put_u64(hw, 0x00, 0x6f_0000_0000);
-    put_u64(hw, 0x08, 0xffc0_0000);
-    put_u64(hw, 0x10, 0x10_0000_0000);
-    put_u64(hw, 0x18, 0x10_0000_0000);
-    put_u64(hw, 0x20, 0x2ff_ffff_8000);
-    put_u64(hw, 0x28, 0xffff_fc21_8140_0000);
+    wr!(hw;
+        q 0x00 => 0x6f_0000_0000, q 0x08 => 0xffc0_0000, q 0x10 => 0x10_0000_0000,
+        q 0x18 => 0x10_0000_0000, q 0x20 => 0x2ff_ffff_8000, q 0x28 => 0xffff_fc21_8140_0000,
+    );
 
     for (i, &v) in UNK_E0.iter().enumerate() {
         put_u16(hw, 0xe0 + i * 2, v);
@@ -449,113 +390,69 @@ fn populate_g17p_hwdata(
         put_u32(hw, 0x25b4 + i * 4, u32::MAX);
     }
 
-    /* PerfGroup A (+0xfc4) & PerfGroup B (+0x1cd8) using exact 16-OPP t8140 mapping */
-    put_u32(hw, 0xfc4, 10);
-    put_u32(hw, 0x1cd8, 10);
+    wr!(hw; d 0xfc4 => 10, d 0x1cd8 => 10);
     let max_idx = opp.count.saturating_sub(1);
     for i in 0..11 {
-        let ia = if opp.count >= 16 {
-            STATES_A[i]
-        } else {
-            i.min(max_idx)
-        };
-        let ib = if opp.count >= 16 {
-            STATES_B[i]
-        } else {
-            i.min(max_idx)
-        };
+        let ia = if opp.count >= 16 { STATES_A[i] } else { i.min(max_idx) };
+        let ib = if opp.count >= 16 { STATES_B[i] } else { i.min(max_idx) };
 
-        put_u32(hw, 0xfc4 + 4 + i * 4, opp.freq_mhz[ia]);
-        put_u32(hw, 0x1cd8 + 4 + i * 4, opp.freq_mhz[ib]);
-        put_u32(hw, 0x1808 + i * 4, opp.freq_mhz[ib]);
-        put_u32(hw, 0x1848 + i * 4, 0x3f82_8f5c);
-        put_u32(hw, 0x18c8 + i * 4, REL_A[i]);
-        put_u32(hw, 0x1908 + i * 4, REL_B[i]);
-        put_u32(hw, 0x19c8 + i * 4, ia as u32);
-        put_u32(hw, 0x1a08 + i * 4, ib as u32);
+        wr!(hw;
+            d 0xfc4 + 4 + i * 4 => opp.freq_mhz[ia], d 0x1cd8 + 4 + i * 4 => opp.freq_mhz[ib],
+            d 0x1808 + i * 4 => opp.freq_mhz[ib], d 0x1848 + i * 4 => 0x3f82_8f5c,
+            d 0x18c8 + i * 4 => REL_A[i], d 0x1908 + i * 4 => REL_B[i],
+            d 0x19c8 + i * 4 => ia as u32, d 0x1a08 + i * 4 => ib as u32,
+        );
 
         let smv_a = opp.sram_mv[ia].max(765);
         let smv_b = opp.sram_mv[ib].max(765);
         for lane in 0..16 {
-            put_u32(hw, 0xfc4 + 0x44 + (i * 16 + lane) * 4, opp.volt_mv[ia]);
-            put_u32(hw, 0xfc4 + 0x444 + (i * 16 + lane) * 4, smv_a);
+            wr!(hw;
+                d 0xfc4 + 0x44 + (i * 16 + lane) * 4 => opp.volt_mv[ia],
+                d 0xfc4 + 0x444 + (i * 16 + lane) * 4 => smv_a,
+            );
         }
-        put_u32(hw, 0x1cd8 + 0x44 + (i * 16) * 4, opp.volt_mv[ib]);
-        put_u32(hw, 0x1cd8 + 0x444 + (i * 16) * 4, smv_b);
+        wr!(hw;
+            d 0x1cd8 + 0x44 + (i * 16) * 4 => opp.volt_mv[ib],
+            d 0x1cd8 + 0x444 + (i * 16) * 4 => smv_b,
+        );
     }
 
-    /* Completion ring descriptors 0 (+0x2614) & 2 (+0x2654) + QoS VA (+0x26ac) */
     for (slot, (low_va, high_va)) in [
         (0usize, (LOW_COMPLETION_RINGS[0], comp0_va)),
         (2usize, (LOW_COMPLETION_RINGS[1], comp1_va)),
     ] {
         let base = 0x2614 + slot * 0x20;
-        put_u64(hw, base, low_va);
-        put_u64(hw, base + 0x08, high_va);
-        put_u32(hw, base + 0x10, 0x800);
-        put_u32(hw, base + 0x14, 0x40);
-        put_u32(hw, base + 0x18, slot as u32);
-        put_u32(hw, base + 0x1c, 0);
+        wr!(hw;
+            q base => low_va, q base + 0x08 => high_va, d base + 0x10 => 0x800,
+            d base + 0x14 => 0x40, d base + 0x18 => slot as u32, d base + 0x1c => 0,
+        );
     }
     put_u64(hw, 0x26ac, qos_va);
 
-    /* Full PowerConfigHead (+0x5240) + PowerConfigTail (+0x7000) + copy (+0xd240) */
     fill_words(&mut hw[0x5240..0x7000], G17P_POWER_HEAD);
     fill_words(&mut hw[0x7000..0x8000], G17P_POWER_TAIL);
     hw.copy_within(0x5240..0x7000, 0xd240);
 
-    /* Full HwDataAux (+0x8000..+0xbc80) */
     fill_words(&mut hw[0x8000..0xbc80], G17P_HW_AUX);
 
-    /* Full RegionC (26A428 policy) */
     if rc.len() >= 0x1000 {
-        put_u32(rc, 0x0024, 0xbb8);
-        put_u32(rc, 0x0030, 1); /* idle_power_off */
-        put_u32(rc, 0x0034, 1);
-        put_u32(rc, 0x003c, 0x78);
-        put_u16(rc, 0x0054, 0xffff);
-        put_u16(rc, 0x0056, 0x28);
-        put_u16(rc, 0x0058, 0xffff);
-        put_u32(rc, 0x005e, 1);
-        put_u32(rc, 0x0062, 1);
-        put_u32(rc, 0x0066, 3);
+        wr!(rc;
+            d 0x0024 => 0xbb8, d 0x0030 => 1, d 0x0034 => 1, d 0x003c => 0x78, w 0x0054 => 0xffff,
+            w 0x0056 => 0x28, w 0x0058 => 0xffff, d 0x005e => 1, d 0x0062 => 1, d 0x0066 => 3,
+        );
         rc[0x006a] = 1;
-        put_u32(rc, 0x0078, 1);
-        put_u32(rc, 0x007c, 1);
-        put_u32(rc, 0x0080, 1);
-        put_u32(rc, 0x0084, 9550); /* max_power_mw */
-        put_u32(rc, 0x0088, 0x3e8);
-        put_u32(rc, 0x008c, 0x3e8);
-        put_u32(rc, 0x0098, 0x3e8);
-        put_u32(rc, 0x009c, 0x3000_001d);
-        put_u32(rc, 0x00a0, 0x3100_0002);
-        put_u32(rc, 0x07c4, 0x7d0);
-        put_u32(rc, 0x07c8, 0x3f80_0000);
-        put_u32(rc, 0x07cc, 0x3f4c_cccd);
-        put_u32(rc, 0x07d0, 0x3e4c_cccd);
-        put_u32(rc, 0x07d4, 0x3f66_6666);
-        put_u32(rc, 0x07d8, 0x3dcc_cccd);
-        put_u32(rc, 0x07dc, 0x3e80_0000);
-        put_u32(rc, 0x07e0, 0x3f19_999a);
-        put_u32(rc, 0x07e4, 0x3f66_6666);
-        put_u32(rc, 0x07e8, 6);
-        put_u32(rc, 0x07ec, 1);
-        put_u32(rc, 0x07f0, 1);
-        put_u32(rc, 0x07f4, 0x64);
-        put_u32(rc, 0x07f8, 0x64);
-        put_u32(rc, 0x0998, 0x28);
-        put_u32(rc, 0x099c, 0x0a);
-        put_u32(rc, 0x09a0, 0xfa);
-        put_u32(rc, 0x09a4, 1);
-        put_u32(rc, 0x09b8, 2);
-        put_u32(rc, 0x09bc, 40); /* idle_power_off_delay */
-        put_u32(rc, 0x09c0, 5);
-        put_u32(rc, 0x09c8, 0x28);
-        put_u32(rc, 0x09cc, 50); /* compute_watchdog */
-        put_u32(rc, 0x09d0, 1);
-        put_u32(rc, 0x0e1d, 1);
-        put_u32(rc, 0x0e39, 3);
-        put_u32(rc, 0x0e3d, 1);
+        wr!(rc;
+            d 0x0078 => 1, d 0x007c => 1, d 0x0080 => 1, d 0x0084 => 9550, d 0x0088 => 0x3e8,
+            d 0x008c => 0x3e8, d 0x0098 => 0x3e8, d 0x009c => 0x3000_001d,
+            d 0x00a0 => 0x3100_0002, d 0x07c4 => 0x7d0, d 0x07c8 => 0x3f80_0000,
+            d 0x07cc => 0x3f4c_cccd, d 0x07d0 => 0x3e4c_cccd, d 0x07d4 => 0x3f66_6666,
+            d 0x07d8 => 0x3dcc_cccd, d 0x07dc => 0x3e80_0000, d 0x07e0 => 0x3f19_999a,
+            d 0x07e4 => 0x3f66_6666, d 0x07e8 => 6, d 0x07ec => 1, d 0x07f0 => 1,
+            d 0x07f4 => 0x64, d 0x07f8 => 0x64, d 0x0998 => 0x28, d 0x099c => 0x0a,
+            d 0x09a0 => 0xfa, d 0x09a4 => 1, d 0x09b8 => 2, d 0x09bc => 40, d 0x09c0 => 5,
+            d 0x09c8 => 0x28, d 0x09cc => 50, d 0x09d0 => 1, d 0x0e1d => 1, d 0x0e39 => 3,
+            d 0x0e3d => 1,
+        );
     }
 }
 
@@ -593,33 +490,25 @@ const fn m5_hw_reloc(off: usize) -> usize {
 
 #[rustfmt::skip]
 static M5_STATUS_CONFIG_WORDS: &[(usize, u32)] = &[
-    (0x010, 0x0000_001f), (0x014, 0x3e0a_3d71), (0x018, 0x401a_e148),
-    (0x01c, 0x0000_0028), (0x020, 0x0000_0001), (0x0c8, 0x0000_2af8),
-    (0x0cc, 0x0000_1f40), (0x0d8, 0x4198_0000), (0x0dc, 0x3d0f_5c28),
-    (0x0f0, 0x0000_26ac), (0x0f4, 0x0000_00c8), (0x108, 0x42c8_0000),
-    (0x10c, 0x43c8_0000), (0x110, 0x0000_00c8), (0x128, 0x0000_0001),
-    (0x12c, 0x0000_5eb0), (0x130, 0x3e80_0000), (0x134, 0x3f99_999a),
-    (0x158, 0x0000_000e), (0x1c0, 0x0000_0001), (0x1c4, 0x0000_0001),
-    (0x1c8, 0x0000_0002), (0x1cc, 0x0000_0001), (0x1d0, 0x0000_0001),
-    (0x1d4, 0x0000_0001), (0x1d8, 0x0000_0001), (0x5a4, 0x0000_0001),
-    (0x5a8, 0x0000_000a), (0x5ac, 0x0000_0dac), (0x5b0, 0x0000_03e8),
-    (0x5b4, 0x0000_0bb8), (0x5b8, 0x0000_02bc), (0x5e4, 0x0000_0001),
-    (0x5e8, 0x0000_0004), (0x5f4, 0x0000_1f40), (0x5f8, 0x0000_00c8),
-    (0x5fc, 0x0000_0fa0), (0x600, 0x0000_012c), (0x604, 0x0000_07d0),
-    (0x608, 0x0000_012c), (0x60c, 0x0000_03e8), (0x610, 0x0000_012c),
-    (0x618, 0x0000_0001), (0x61c, 0x4170_0000), (0x620, 0x40a0_0000),
-    (0x624, 0x0000_0020), (0x628, 0x0000_04b0), (0x638, 0x0000_044c),
+    (0x010, 0x0000_001f), (0x014, 0x3e0a_3d71), (0x018, 0x401a_e148), (0x01c, 0x0000_0028),
+    (0x020, 0x0000_0001), (0x0c8, 0x0000_2af8), (0x0cc, 0x0000_1f40), (0x0d8, 0x4198_0000),
+    (0x0dc, 0x3d0f_5c28), (0x0f0, 0x0000_26ac), (0x0f4, 0x0000_00c8), (0x108, 0x42c8_0000),
+    (0x10c, 0x43c8_0000), (0x110, 0x0000_00c8), (0x128, 0x0000_0001), (0x12c, 0x0000_5eb0),
+    (0x130, 0x3e80_0000), (0x134, 0x3f99_999a), (0x158, 0x0000_000e), (0x1c0, 0x0000_0001),
+    (0x1c4, 0x0000_0001), (0x1c8, 0x0000_0002), (0x1cc, 0x0000_0001), (0x1d0, 0x0000_0001),
+    (0x1d4, 0x0000_0001), (0x1d8, 0x0000_0001), (0x5a4, 0x0000_0001), (0x5a8, 0x0000_000a),
+    (0x5ac, 0x0000_0dac), (0x5b0, 0x0000_03e8), (0x5b4, 0x0000_0bb8), (0x5b8, 0x0000_02bc),
+    (0x5e4, 0x0000_0001), (0x5e8, 0x0000_0004), (0x5f4, 0x0000_1f40), (0x5f8, 0x0000_00c8),
+    (0x5fc, 0x0000_0fa0), (0x600, 0x0000_012c), (0x604, 0x0000_07d0), (0x608, 0x0000_012c),
+    (0x60c, 0x0000_03e8), (0x610, 0x0000_012c), (0x618, 0x0000_0001), (0x61c, 0x4170_0000),
+    (0x620, 0x40a0_0000), (0x624, 0x0000_0020), (0x628, 0x0000_04b0), (0x638, 0x0000_044c),
 ];
 
-/// Whether an M5 HAL300 firmware profile uses the 27.2+ (26B123) InitData layout
-/// (larger power policy 0x126b0 -> 0x12728 and status config 0x780 -> 0x790).
 #[inline]
 pub(crate) const fn m5_uses_27_2_layout(abi: FwAbiId) -> bool {
     matches!(abi, FwAbiId::V27_2 | FwAbiId::V27_3)
 }
 
-/// Shared-bundle offset shift for objects packed after the power policy on M5
-/// (0x126b0 -> 0x12728, +0x80 at 0x40 alignment).
 #[inline]
 pub(crate) const fn m5_shared_post_policy_delta(abi: FwAbiId) -> usize {
     if m5_uses_27_2_layout(abi) {
@@ -629,8 +518,6 @@ pub(crate) const fn m5_shared_post_policy_delta(abi: FwAbiId) -> usize {
     }
 }
 
-/// Private-cluster offset shift for objects packed after status_config on M5
-/// (0x780 -> 0x790, +0x40 at 0x40 alignment).
 #[inline]
 pub(crate) const fn m5_priv_post_status_cfg_delta(abi: FwAbiId) -> usize {
     if m5_uses_27_2_layout(abi) {
@@ -640,14 +527,11 @@ pub(crate) const fn m5_priv_post_status_cfg_delta(abi: FwAbiId) -> usize {
     }
 }
 
-/// Primary StatusA offset inside `priv_cluster` for M5 HAL300.
 #[inline]
 pub(crate) const fn m5_pri_status_a_off(abi: FwAbiId) -> usize {
     0x00f200 + m5_priv_post_status_cfg_delta(abi)
 }
 
-/// Submission-history ring offsets inside M5 `status_config`
-/// `(period_and_count, generation, slots)`.
 #[inline]
 pub(crate) const fn m5_submission_history_offs(abi: FwAbiId) -> (usize, usize, usize) {
     if m5_uses_27_2_layout(abi) {
@@ -657,9 +541,6 @@ pub(crate) const fn m5_submission_history_offs(abi: FwAbiId) -> (usize, usize, u
     }
 }
 
-/// In-place ascending-delta band relocation (matches stock `g17/fw/m5/initdata.rs`).
-/// Moves bands highest-first so sources never overlap unmoved targets, then zeroes
-/// all gaps not covered by any relocated band.
 fn relocate_in_place(buf: &mut [u8], bands: &[(usize, usize, usize)]) {
     for &(start, end, delta) in bands.iter().rev() {
         buf.copy_within(start..end, start + delta);
@@ -673,7 +554,6 @@ fn relocate_in_place(buf: &mut [u8], bands: &[(usize, usize, usize)]) {
     buf[prev_end..].fill(0);
 }
 
-/* M5 27.2 (26B123) power-policy bands (0x126b0 -> 0x12728; stock `M5_26B123_POLICY_BANDS`). */
 const M5_27_2_POLICY_SIZE: usize = 0x12728;
 const M5_27_2_POLICY_BANDS: &[(usize, usize, usize)] = &[
     (0x0000, 0x4910, 0x00),
@@ -684,9 +564,6 @@ const M5_27_2_POLICY_BANDS: &[(usize, usize, usize)] = &[
     (0x12668, 0x126b0, 0x78),
 ];
 const M5_27_2_POLICY_WORDS: &[(usize, u32)] = &[(0x492c, 5000), (0x4a14, 1600)];
-/* The G17D's (M5 Ultra) own 27.2 words: 2500 at 0x4920 and 800 at 0x4928 (26A428 0x4910 and
- * 0x4918), 1100 at 0x492c, 0 at 0x49e4 (26A428 0x49cc) and 1600 at 0x4a14 (stock
- * `M5_26B123_POLICY_CONTROLLER_WORDS_G17D`, g17/fw/m5/initdata.rs:3404-3414). */
 const M5_27_2_POLICY_WORDS_G17D: &[(usize, u32)] = &[
     (0x4920, 2500),
     (0x4928, 800),
@@ -695,9 +572,6 @@ const M5_27_2_POLICY_WORDS_G17D: &[(usize, u32)] = &[
     (0x4a14, 1600),
 ];
 
-/// The 27.2 policy words a board takes: the G17D core type's own (HW data core type 0x1a), else
-/// the common ones (stock `M5PolicyMap::controller_words_for`, `controller_words_by_core`,
-/// g17/fw/m5/initdata.rs:3447-3470).
 pub(crate) fn m5_27_2_policy_words(board: &crate::chip::M5Board) -> &'static [(usize, u32)] {
     const M5_CORE_TYPE_G17D: u32 = 0x1a;
     if board.core_revision.0 == M5_CORE_TYPE_G17D {
@@ -707,7 +581,6 @@ pub(crate) fn m5_27_2_policy_words(board: &crate::chip::M5Board) -> &'static [(u
     }
 }
 
-/* M5 27.2 (26B123) status-config bands (0x780 -> 0x790; stock `M5_26B123_STATUS_CONFIG_BANDS`). */
 const M5_27_2_STATUS_CONFIG_SIZE: usize = 0x790;
 const M5_27_2_STATUS_CONFIG_BANDS: &[(usize, usize, usize)] = &[
     (0x000, 0x5dc, 0x00),
@@ -719,15 +592,12 @@ const M5_27_2_STATUS_CONFIG_BANDS: &[(usize, usize, usize)] = &[
 const M5_27_2_STATUS_CONFIG_WORDS: &[(usize, u32)] =
     &[(0x5dc, 0), (0x60c, 5000), (0x640, 0), (0x670, 0)];
 
-/* M5 27.3 (26C5035r) HW-data band insert at 0x2720 (forced-idle timeout, 5000 ms). */
 const M5_HW_DATA_SIZE: usize = 0x2850;
 const M5_27_3_HW_DATA_BANDS: &[(usize, usize, usize)] =
     &[(0x0000, 0x2720, 0x00), (0x2720, 0x284c, 0x04)];
 const M5_27_3_HW_FORCED_IDLE_TIMEOUT_OFF: usize = 0x2720;
 const M5_27_3_HW_FORCED_IDLE_TIMEOUT_MS: u32 = 5000;
 
-/// Compile-time check that `bands` is contiguous from 0, has non-decreasing deltas,
-/// and expands cleanly to `final_size`.
 const fn bands_valid(bands: &[(usize, usize, usize)], final_size: usize) -> bool {
     if bands.is_empty() {
         return false;
@@ -749,27 +619,15 @@ const fn bands_valid(bands: &[(usize, usize, usize)], final_size: usize) -> bool
 
 const _: () = {
     assert!(bands_valid(M5_27_2_POLICY_BANDS, M5_27_2_POLICY_SIZE));
-    assert!(bands_valid(
-        M5_27_2_STATUS_CONFIG_BANDS,
-        M5_27_2_STATUS_CONFIG_SIZE
-    ));
+    assert!(bands_valid(M5_27_2_STATUS_CONFIG_BANDS, M5_27_2_STATUS_CONFIG_SIZE));
     assert!(bands_valid(M5_27_3_HW_DATA_BANDS, M5_HW_DATA_SIZE));
 };
 
 #[allow(clippy::too_many_arguments)]
 fn populate_m5_hwdata(
-    spec: &ChipSpec,
-    abi_id: FwAbiId,
-    topo: &Topology,
-    opp: &OppTable,
-    hw: &mut [u8],
-    rc: &mut [u8],
-    comp0_va: u64,
-    comp1_va: u64,
-    qos_va: u64,
-    kick_shared_va: u64,
-    policy_state_va: u64,
-    aon_ptd_va: u64,
+    spec: &ChipSpec, abi_id: FwAbiId, topo: &Topology, opp: &OppTable, hw: &mut [u8],
+    rc: &mut [u8], comp0_va: u64, comp1_va: u64, qos_va: u64, kick_shared_va: u64,
+    policy_state_va: u64, aon_ptd_va: u64,
 ) {
     #[rustfmt::skip]
     const M5_PLAT: &[(usize, u32)] = &[
@@ -791,15 +649,14 @@ fn populate_m5_hwdata(
         (0x0ee4, 0x0000_0001), (0x0ee8, 0x0000_0001), (0x0f04, 0x0000_001f),
         (0x0f24, 0x0780_0004), (0x0f28, 0x0000_000c), (0x0f34, 0x0000_0001),
         (0x0f38, 0x0000_0001), (0x0f4c, 0x0000_0031), (0x0f6c, 0x0000_0001),
-        (0x0f8c, 0x0000_000f), (0x0fbc, 0x0000_0005),
-        (0x0fc0, 0x0000_000a), (0x2544, 0x0000_0004), (0x2548, 0x0000_0006),
-        (0x254c, 0x0000_0003), (0x2550, 0x0000_0007), (0x2554, 0x0000_0007),
-        (0x2570, 0x0000_0001), (0x258c, 0x0018_0000), (0x2594, 0x0000_0001),
-        (0x2598, 0x0000_0001), (0x259c, 0x0000_0001), (0x25a4, 0x0000_0001),
-        (0x25a8, 0x0000_0001), (0x25ac, 0x0000_0001), (0x25f4, 0x0000_0001),
-        (0x2600, 0x0000_0001), (0x2608, 0x0000_0001), (0x2610, 0x0000_0100),
-        (0x26b4, 0x0000_0001), (0x26b8, 0x0000_0001), (0x26e0, 0x0000_03e8),
-        (0x26e8, 0x0000_0001),
+        (0x0f8c, 0x0000_000f), (0x0fbc, 0x0000_0005), (0x0fc0, 0x0000_000a),
+        (0x2544, 0x0000_0004), (0x2548, 0x0000_0006), (0x254c, 0x0000_0003),
+        (0x2550, 0x0000_0007), (0x2554, 0x0000_0007), (0x2570, 0x0000_0001),
+        (0x258c, 0x0018_0000), (0x2594, 0x0000_0001), (0x2598, 0x0000_0001),
+        (0x259c, 0x0000_0001), (0x25a4, 0x0000_0001), (0x25a8, 0x0000_0001),
+        (0x25ac, 0x0000_0001), (0x25f4, 0x0000_0001), (0x2600, 0x0000_0001),
+        (0x2608, 0x0000_0001), (0x2610, 0x0000_0100), (0x26b4, 0x0000_0001),
+        (0x26b8, 0x0000_0001), (0x26e0, 0x0000_03e8), (0x26e8, 0x0000_0001),
     ];
 
     for &(off, val) in M5_PLAT {
@@ -810,55 +667,38 @@ fn populate_m5_hwdata(
     }
 
     let board = spec.m5.unwrap_or(&crate::chip::M5_J714);
-    /* A board with its own table (`M5Board::perf_states`) takes its rows from it, with this
-     * part's loader voltages where they checked out (`OppTable::load_m5_rows`). */
     let rows = opp.m5_rows.map(|r| r.states);
-    /* A board with its own CS/AFR table (`M5Board::aux_perf_states`) writes it, loader
-     * voltages included; the others write the DT's CS/AFR states where it has them. */
     let aux_rows = opp.m5_rows.and_then(|r| r.aux);
     let has_aux = aux_rows.is_some() || opp.aux_count >= 2;
     let n_states: u32 = match rows {
         Some(r) => (r.len() - 1) as u32,
         None => (opp.count.saturating_sub(1)).clamp(1, 13) as u32,
     };
-    /* Core slots: the board's, whichever cores are fused off (stock `set_m5_core_counts`). */
     let total_cores: u32 = board.gpu_cores;
     let enabled_cores: u32 = topo.num_cores_total.max(1);
-    put_u32(hw, 0x0fb0, spec.chip_id);
-    put_u32(hw, 0x0fb4, 1);
-    put_u32(hw, 0x0fb8, 1);
-    put_u32(hw, 0x10a4, total_cores); /* M5_HW_CORE_SLOTS */
-    put_u32(hw, 0x10d4, board.core_revision.0);
-    put_u32(hw, 0x10d8, board.core_revision.1);
-    put_u32(hw, 0x10dc, total_cores);
-    put_u32(hw, 0x10e0, n_states);
+    wr!(hw;
+        d 0x0fb0 => spec.chip_id, d 0x0fb4 => 1, d 0x0fb8 => 1, d 0x10a4 => total_cores,
+        d 0x10d4 => board.core_revision.0, d 0x10d8 => board.core_revision.1,
+        d 0x10dc => total_cores, d 0x10e0 => n_states,
+    );
     if let Some(mask) = board.mcc_mask {
-        put_u64(hw, 0x10a8, mask); /* active memory cache controllers */
+        put_u64(hw, 0x10a8, mask);
     }
     if let Some((word, cores)) = board.topology_words {
-        put_u32(hw, 0x100c, word);
-        put_u32(hw, 0x1048, cores);
+        wr!(hw; d 0x100c => word, d 0x1048 => cores);
     }
-    put_u32(hw, 0x2660, 0);
-    put_u32(hw, 0x268c, enabled_cores); /* M5_HW_ENABLED_CORES */
-    /* min parameter buffer (already post-insert offset) */
-    put_u32(hw, 0x26b0, board.min_parameter_buffer);
-    put_u32(hw, 0x271c, 2000); /* pause timeout us (0x2714 + 8) */
-    put_u32(hw, 0x2728, 0);
-    put_u32(hw, 0x272c, 1); /* already post-insert offset */
-    put_u32(hw, 0x283a + 8, 1);
-    put_u32(hw, 0x283e + 8, 1);
+    wr!(hw;
+        d 0x2660 => 0, d 0x268c => enabled_cores, d 0x26b0 => board.min_parameter_buffer,
+        d 0x271c => 2000, d 0x2728 => 0, d 0x272c => 1, d 0x283a + 8 => 1, d 0x283e + 8 => 1,
+    );
 
     let max_idx = opp.count.saturating_sub(1);
     let used = (n_states as usize) + 1;
-    /* The relative-frequency curve of the board's states, based at its performance floor
-     * (stock `encode_m5_hw_data`, initdata.rs:4133-4141): states past the HW data's count
-     * read 0. */
     for (index, &curve) in board.rel_freq.iter().enumerate() {
         let rel = if index < used { curve } else { 0 };
-        put_u32(hw, 0x1a24 + index * 4, rel); /* COMMON26_HW_PERF_RELATIVE_B */
+        put_u32(hw, 0x1a24 + index * 4, rel);
         if has_aux {
-            put_u32(hw, 0x1aa4 + index * 4, rel); /* M5_HW_AUX_RELATIVE_FREQUENCY */
+            put_u32(hw, 0x1aa4 + index * 4, rel);
         }
     }
     for st in 0..used {
@@ -867,16 +707,15 @@ fn populate_m5_hwdata(
             Some(r) => r[st].0,
             None => opp.freq_mhz[idx],
         };
-        put_u32(hw, 0x10e4 + st * 4, freq);
-        put_u32(hw, 0x1964 + st * 4, 0x3f82_8f5c); /* COMMON26_HW_PERF_SCALE */
+        wr!(hw; d 0x10e4 + st * 4 => freq, d 0x1964 + st * 4 => 0x3f82_8f5c);
         if let Some(r) = rows {
-            /* HW lane n carries voltage table n, lanes past the board's tables table 0 (stock
-             * `encode_m5_hw_data`). */
             let (_, core, sram) = r[st];
             for lane in 0..16 {
                 let t = if lane < board.perf_tables { lane } else { 0 };
-                put_u32(hw, 0x1124 + (st * 16 + lane) * 4, core[t]);
-                put_u32(hw, 0x1524 + (st * 16 + lane) * 4, sram[t]);
+                wr!(hw;
+                    d 0x1124 + (st * 16 + lane) * 4 => core[t],
+                    d 0x1524 + (st * 16 + lane) * 4 => sram[t],
+                );
             }
             continue;
         }
@@ -886,56 +725,22 @@ fn populate_m5_hwdata(
         let s1 = opp.sram1_mv[idx].max(v1).max(720);
         for lane in 0..16 {
             let use_l1 = opp.lanes >= 2 && lane == 1;
-            put_u32(
-                hw,
-                0x1124 + (st * 16 + lane) * 4,
-                if use_l1 { v1 } else { v0 },
-            );
-            put_u32(
-                hw,
-                0x1524 + (st * 16 + lane) * 4,
-                if use_l1 { s1 } else { s0 },
+            wr!(hw;
+                d 0x1124 + (st * 16 + lane) * 4 => if use_l1 { v1 } else { v0 },
+                d 0x1524 + (st * 16 + lane) * 4 => if use_l1 { s1 } else { s0 },
             );
         }
     }
     const RELATIVE_POWER_MAIN: [u32; 16] = [
-        0x0000_0000,
-        0x4106_f651,
-        0x413e_a3b9,
-        0x4180_c1c6,
-        0x41b4_33fc,
-        0x41cc_af2d,
-        0x41f7_a8ee,
-        0x4210_4b59,
-        0x4228_d2f7,
-        0x4249_56c5,
-        0x426d_29a9,
-        0x428d_a278,
-        0x42b4_e595,
-        0x42c8_0000,
-        0x0000_0000,
-        0x0000_0000,
+        0x0000_0000, 0x4106_f651, 0x413e_a3b9, 0x4180_c1c6, 0x41b4_33fc, 0x41cc_af2d, 0x41f7_a8ee,
+        0x4210_4b59, 0x4228_d2f7, 0x4249_56c5, 0x426d_29a9, 0x428d_a278, 0x42b4_e595, 0x42c8_0000,
+        0x0000_0000, 0x0000_0000,
     ];
     const RELATIVE_POWER_AUX: [u32; 16] = [
-        0x0000_0000,
-        0x4105_a0ed,
-        0x414a_36f5,
-        0x418b_74a8,
-        0x41c1_510d,
-        0x41df_97fb,
-        0x420b_e387,
-        0x4223_193c,
-        0x423c_c4e6,
-        0x4260_4354,
-        0x427e_f922,
-        0x4295_7243,
-        0x42b6_ec22,
-        0x42c8_0000,
-        0x0000_0000,
-        0x0000_0000,
+        0x0000_0000, 0x4105_a0ed, 0x414a_36f5, 0x418b_74a8, 0x41c1_510d, 0x41df_97fb, 0x420b_e387,
+        0x4223_193c, 0x423c_c4e6, 0x4260_4354, 0x427e_f922, 0x4295_7243, 0x42b6_ec22, 0x42c8_0000,
+        0x0000_0000, 0x0000_0000,
     ];
-    /* The board's controller defaults write their relative power curves, J714's or the
-     * board's own (stock initdata.rs:4448-4461, 4743-4752). */
     for i in 0..16usize {
         let (main, aux) = match board.rel_power {
             Some(curves) => (
@@ -944,50 +749,44 @@ fn populate_m5_hwdata(
             ),
             None => (RELATIVE_POWER_MAIN[i], RELATIVE_POWER_AUX[i]),
         };
-        put_u32(hw, 0x19e4 + i * 4, main);
-        put_u32(hw, 0x1a64 + i * 4, aux);
+        wr!(hw; d 0x19e4 + i * 4 => main, d 0x1a64 + i * 4 => aux);
     }
     for index in 0..16usize {
-        put_u32(hw, 0x1ae4 + index * 4, index as u32); /* COMMON26_HW_PERF_INDEX_MAP */
+        put_u32(hw, 0x1ae4 + index * 4, index as u32);
     }
-    /* M5 CS/AFR auxiliary performance states (@ 0x1cac, size 0x148) */
     if let Some(aux) = aux_rows {
-        /* Stock `encode_m5_aux_perf_states` (initdata.rs:1808-1824): the whole table, its last
-         * state's index and count, then each state's MHz and its two lanes' core and SRAM mV (a
-         * one-lane board's second left 0). */
         let aux_base = 0x1cacusize;
         hw[aux_base..aux_base + 0x148].fill(0);
-        put_u32(hw, aux_base, 13);
-        put_u32(hw, aux_base + 0x04, 14);
+        wr!(hw; d aux_base => 13, d aux_base + 0x04 => 14);
         for (st, &(mhz, core, sram)) in aux.iter().enumerate() {
             put_u32(hw, aux_base + 0x08 + st * 4, mhz);
             for lane in 0..2 {
-                put_u32(hw, aux_base + 0x48 + st * 8 + lane * 4, core[lane]);
-                put_u32(hw, aux_base + 0xc8 + st * 8 + lane * 4, sram[lane]);
+                wr!(hw;
+                    d aux_base + 0x48 + st * 8 + lane * 4 => core[lane],
+                    d aux_base + 0xc8 + st * 8 + lane * 4 => sram[lane],
+                );
             }
         }
     } else if opp.aux_count >= 2 {
         let aux_base = 0x1cacusize;
         let aux_n = opp.aux_count.min(14);
-        put_u32(hw, aux_base, (aux_n - 1) as u32);
-        put_u32(hw, aux_base + 0x04, aux_n as u32);
+        wr!(hw; d aux_base => (aux_n - 1) as u32, d aux_base + 0x04 => aux_n as u32);
         let floor = opp.aux_sram_floor_mv;
         for st in 0..aux_n {
             put_u32(hw, aux_base + 0x08 + st * 4, opp.aux_freq_mhz[st]);
             let c0 = opp.aux_volt0_mv[st];
             let s0 = c0.max(floor);
-            put_u32(hw, aux_base + 0x48 + st * 8, c0);
-            put_u32(hw, aux_base + 0xc8 + st * 8, s0);
+            wr!(hw; d aux_base + 0x48 + st * 8 => c0, d aux_base + 0xc8 + st * 8 => s0);
             if opp.aux_lanes >= 2 {
                 let c1 = opp.aux_volt1_mv[st];
                 let s1 = c1.max(floor);
-                put_u32(hw, aux_base + 0x48 + st * 8 + 4, c1);
-                put_u32(hw, aux_base + 0xc8 + st * 8 + 4, s1);
+                wr!(hw;
+                    d aux_base + 0x48 + st * 8 + 4 => c1, d aux_base + 0xc8 + st * 8 + 4 => s1,
+                );
             }
         }
     }
 
-    /* Completion rings (all 4 slots on M5 @ 0x70_0184_8000 + slot*0x28000) & QoS/kick_shared pointers */
     const M5_LOW_COMP_BASE: u64 = 0x70_0184_8000;
     const M5_COMP_STRIDE: u64 = 0x2_8000;
     let _ = comp1_va;
@@ -995,39 +794,24 @@ fn populate_m5_hwdata(
         let base = (0x2734 + 8) + slot * 0x20;
         let low_va = M5_LOW_COMP_BASE + (slot as u64) * M5_COMP_STRIDE;
         let high_va = comp0_va + (slot as u64) * M5_COMP_STRIDE;
-        put_u64(hw, base, low_va);
-        put_u64(hw, base + 0x08, high_va);
-        put_u32(hw, base + 0x10, 0x800);
-        put_u32(hw, base + 0x14, 0x40);
-        put_u32(hw, base + 0x18, slot as u32);
-    }
-    put_u64(hw, 0x27cc + 8, qos_va);
-    put_u64(hw, 0x27dc, kick_shared_va);
-    if abi_id == FwAbiId::V27_3 && hw.len() >= M5_HW_DATA_SIZE {
-        relocate_in_place(&mut hw[..M5_HW_DATA_SIZE], M5_27_3_HW_DATA_BANDS);
-        put_u32(
-            hw,
-            M5_27_3_HW_FORCED_IDLE_TIMEOUT_OFF,
-            M5_27_3_HW_FORCED_IDLE_TIMEOUT_MS,
+        wr!(hw;
+            q base => low_va, q base + 0x08 => high_va, d base + 0x10 => 0x800,
+            d base + 0x14 => 0x40, d base + 0x18 => slot as u32,
         );
     }
+    wr!(hw; q 0x27cc + 8 => qos_va, q 0x27dc => kick_shared_va);
+    if abi_id == FwAbiId::V27_3 && hw.len() >= M5_HW_DATA_SIZE {
+        relocate_in_place(&mut hw[..M5_HW_DATA_SIZE], M5_27_3_HW_DATA_BANDS);
+        put_u32(hw, M5_27_3_HW_FORCED_IDLE_TIMEOUT_OFF, M5_27_3_HW_FORCED_IDLE_TIMEOUT_MS);
+    }
 
-    /* Stock's two words in the shared cluster's 0x1048-byte block, at +0x3380 on 25G76 and
-     * +0x34c0 on every M5 layout: 25G76's +0x3d98 and +0x3db0, all ones
-     * (`encode_m5_bundle_policy_for_layout`, g17/fw/m5/initdata.rs:4380-4387, with
-     * `M5_25G76_POLICY_WORDS`, :524-525). */
     for off in [0x3d98usize, 0x3db0] {
         put_u32(hw, off - 0x3380 + 0x34c0, u32::MAX);
     }
 
-    /* Policy core block (@ bundle + 0x5380; size 0x126b0 on 27.0, 0x12728 on 27.2+) */
     let pol = 0x5380usize;
     let pol_27_2 = m5_uses_27_2_layout(abi_id);
-    let pol_size = if pol_27_2 {
-        M5_27_2_POLICY_SIZE
-    } else {
-        0x126b0
-    };
+    let pol_size = if pol_27_2 { M5_27_2_POLICY_SIZE } else { 0x126b0 };
     if hw.len() >= pol + pol_size {
         let p = &mut hw[pol..pol + pol_size];
         let max_pct = n_states * 100;
@@ -1036,28 +820,13 @@ fn populate_m5_hwdata(
         } else {
             0x0001_8244
         };
-        put_u32(p, 0x04, 200_000);
-        put_u32(p, 0x08, 200_000);
-        put_u32(p, 0x10, 4);
-        put_u32(p, 0x14, 0x3f80_0000);
-        put_u32(p, 0x2c, 1);
-        put_u32(p, 0x30, 1);
-        put_u32(p, 0x40, 100);
-        put_u32(p, 0x44, 1);
-        put_u32(p, 0x48, max_pct);
-        put_u32(p, 0x50, 100);
-        put_u32(p, 0x60, 4);
-        put_u32(p, 0x64, 0x3f80_0000);
-        put_u32(p, 0x6c, 1);
-        put_u32(p, 0x70, 1);
-        put_u32(p, 0x80, 100);
-        put_u32(p, 0x84, 1);
-        put_u32(p, 0x88, max_pct);
-        put_u32(p, 0x90, 100);
-        put_u32(p, 0x9c, 1);
-        put_u32(p, 0xa0, 1);
-        put_u32(p, 0xa4, 1);
-        put_u32(p, 0xa8, 1);
+        wr!(p;
+            d 0x04 => 200_000, d 0x08 => 200_000, d 0x10 => 4, d 0x14 => 0x3f80_0000, d 0x2c => 1,
+            d 0x30 => 1, d 0x40 => 100, d 0x44 => 1, d 0x48 => max_pct, d 0x50 => 100,
+            d 0x60 => 4, d 0x64 => 0x3f80_0000, d 0x6c => 1, d 0x70 => 1, d 0x80 => 100,
+            d 0x84 => 1, d 0x88 => max_pct, d 0x90 => 100, d 0x9c => 1, d 0xa0 => 1, d 0xa4 => 1,
+            d 0xa8 => 1,
+        );
         for i in 0..14usize {
             put_u32(p, 0xd4 + i * 4, 0x3f82_8f5c);
         }
@@ -1138,32 +907,9 @@ fn populate_m5_hwdata(
             put_u32(p, off, val);
         }
         for &off in &[
-            0x0a08usize,
-            0x0a0c,
-            0x0a4c,
-            0x0ac0,
-            0x0b90,
-            0x22d8,
-            0x2390,
-            0x2394,
-            0x23d4,
-            0x2d68,
-            0x2d6c,
-            0x2dac,
-            0x4124,
-            0x45d4,
-            0x45d8,
-            0x4618,
-            0x4764,
-            0x4820,
-            0x49b8,
-            0x49bc,
-            0x4a98,
-            0x4a9c,
-            0x4b04,
-            0x4b08,
-            0x4b14,
-            0x4b48,
+            0x0a08usize, 0x0a0c, 0x0a4c, 0x0ac0, 0x0b90, 0x22d8, 0x2390, 0x2394, 0x23d4, 0x2d68,
+            0x2d6c, 0x2dac, 0x4124, 0x45d4, 0x45d8, 0x4618, 0x4764, 0x4820, 0x49b8, 0x49bc,
+            0x4a98, 0x4a9c, 0x4b04, 0x4b08, 0x4b14, 0x4b48,
         ] {
             put_u32(p, off, max_pct);
         }
@@ -1176,8 +922,7 @@ fn populate_m5_hwdata(
         for &(off, val) in board.controller_words {
             put_u32(p, off, val);
         }
-        put_u64(p, 0x8254, policy_state_va);
-        put_u64(p, 0x11a1c, aon_ptd_va);
+        wr!(p; q 0x8254 => policy_state_va, q 0x11a1c => aon_ptd_va);
         if pol_27_2 {
             relocate_in_place(p, M5_27_2_POLICY_BANDS);
             for &(off, val) in m5_27_2_policy_words(board) {
@@ -1186,7 +931,6 @@ fn populate_m5_hwdata(
         }
     }
 
-    /* RegionC M5 26A428 policy */
     let max_pwr: u32 = if spec.max_power_budget != 0 {
         spec.max_power_budget
     } else {
@@ -1195,45 +939,26 @@ fn populate_m5_hwdata(
     encode_m5_region_c(rc, n_states, max_pwr, board.idle_standby_us);
 }
 
-/// Encode the full M5 HAL300 RegionC policy/watchdog/power block (`0x1ca0` bytes), with the
-/// board's idle standby timer (us).
 pub(crate) fn encode_m5_region_c(rc: &mut [u8], n_states: u32, max_pwr: u32, idle_standby_us: u32) {
     if rc.len() < 0x1ca0 {
         return;
     }
     rc.fill(0);
 
-    /* Base RegionC runs (matching common26 source layout before +4 and M5 shifts) */
-    put_u32(rc, 0x0024, 0xbb8);
-    put_u32(rc, 0x0030, 1);
-    put_u32(rc, 0x0034, 1);
-    put_u32(rc, 0x003c, 0x78);
+    wr!(rc; d 0x0024 => 0xbb8, d 0x0030 => 1, d 0x0034 => 1, d 0x003c => 0x78);
     const RC_RUN_0054: [u8; 24] = [
         0xff, 0xff, 0x28, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
         0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00,
     ];
     rc[0x0054..0x006c].copy_from_slice(&RC_RUN_0054);
-    put_u32(rc, 0x0078, 1);
-    put_u32(rc, 0x0084, 0x254e);
-    put_u32(rc, 0x0088, 0x03e8);
-    put_u32(rc, 0x008c, 0x03e8);
-    put_u32(rc, 0x0098, 0x03e8);
+    wr!(rc;
+        d 0x0078 => 1, d 0x0084 => 0x254e, d 0x0088 => 0x03e8, d 0x008c => 0x03e8,
+        d 0x0098 => 0x03e8,
+    );
 
     const RC_RUN_07C4: [u32; 14] = [
-        0x0000_07d0,
-        0x3f80_0000,
-        0x3f4c_cccd,
-        0x3e4c_cccd,
-        0x3f66_6666,
-        0x3dcc_cccd,
-        0x3e80_0000,
-        0x3f19_999a,
-        0x3f66_6666,
-        0x0000_0006,
-        0x0000_0001,
-        0x0000_0001,
-        0x0000_0064,
-        0x0000_0064,
+        0x0000_07d0, 0x3f80_0000, 0x3f4c_cccd, 0x3e4c_cccd, 0x3f66_6666, 0x3dcc_cccd, 0x3e80_0000,
+        0x3f19_999a, 0x3f66_6666, 0x0000_0006, 0x0000_0001, 0x0000_0001, 0x0000_0064, 0x0000_0064,
     ];
     for (i, &w) in RC_RUN_07C4.iter().enumerate() {
         put_u32(rc, 0x07c4 + i * 4, w);
@@ -1246,11 +971,8 @@ pub(crate) fn encode_m5_region_c(rc: &mut [u8], n_states: u32, max_pwr: u32, idl
     for (i, &w) in RC_RUN_09B8.iter().enumerate() {
         put_u32(rc, 0x09b8 + i * 4, w);
     }
-    put_u32(rc, 0x0e1c, 0x0000_0100);
-    put_u32(rc, 0x0e38, 0x0000_0300);
-    put_u32(rc, 0x0e3c, 0x0000_0100);
+    wr!(rc; d 0x0e1c => 0x0000_0100, d 0x0e38 => 0x0000_0300, d 0x0e3c => 0x0000_0100);
 
-    /* M5 base profile overrides prior to common26 +4 shift */
     for &(off, val) in &[
         (0x0084usize, 0x0000_5eb0u32),
         (0x0088, 0x0000_04b0),
@@ -1267,29 +989,20 @@ pub(crate) fn encode_m5_region_c(rc: &mut [u8], n_states: u32, max_pwr: u32, idl
         put_u32(rc, off, val);
     }
 
-    /* Common 26A428 RegionC shift (+4 at 0x38..0xe78) and ADT words */
     rc.copy_within(0x0038..0x0e78, 0x003c);
     rc[0x0038..0x003c].fill(0);
-    put_u32(rc, 0x07c8, 1500);
-    put_u32(rc, 0x07e4, 0x3f4c_cccd);
-    put_u32(rc, 0x009c, 1300);
+    wr!(rc; d 0x07c8 => 1500, d 0x07e4 => 0x3f4c_cccd, d 0x009c => 1300);
 
-    /* M5 HAL300 RegionC layout relocation and board tunables */
     rc.copy_within(0x0e10..0x0e78, 0x1c34);
     rc[0x09e4..0x1c34].fill(0);
     rc.copy_within(0x07f4..0x09e4, 0x07f8);
-    put_u32(rc, 0x07f4, 1);
-    put_u32(rc, 0x09e0, 50);
+    wr!(rc; d 0x07f4 => 1, d 0x09e0 => 50);
 
-    put_u32(rc, 0x0034, 1);
-    put_u32(rc, 0x0038, 1);
-    put_u32(rc, 0x0088, max_pwr);
-    put_u32(rc, 0x008c, n_states * 100);
-    put_u32(rc, 0x0090, n_states * 100);
-    put_u32(rc, 0x009c, (n_states + 1) * 100);
-    put_u32(rc, 0x07c8, idle_standby_us); /* the board's idle standby, us (J714: 3500) */
-    put_u32(rc, 0x07e4, 0x3f19_999a);
-    put_u32(rc, 0x1c30, 250);
+    wr!(rc;
+        d 0x0034 => 1, d 0x0038 => 1, d 0x0088 => max_pwr, d 0x008c => n_states * 100,
+        d 0x0090 => n_states * 100, d 0x009c => (n_states + 1) * 100, d 0x07c8 => idle_standby_us,
+        d 0x07e4 => 0x3f19_999a, d 0x1c30 => 250,
+    );
     const FW_UTIL: [u8; 32] = [
         1, 0, 0, 0, 0, 2, 2, 1, 1, 40, 10, 1, 1, 1, 2, 40, 10, 1, 1, 1, 2, 40, 10, 1, 1, 1, 1, 40,
         10, 1, 1, 0,
@@ -1298,52 +1011,24 @@ pub(crate) fn encode_m5_region_c(rc: &mut [u8], n_states: u32, max_pwr: u32, idl
 }
 
 pub(crate) fn populate_sksm_bundle(
-    spec: &ChipSpec,
-    topo: &Topology,
-    uat: Option<&Uat>,
-    opp: &OppTable,
-    out: &mut InitData,
+    spec: &ChipSpec, topo: &Topology, uat: Option<&Uat>, opp: &OppTable, out: &mut InitData,
 ) {
     let is_m5 = spec.is_m5_family();
     let abi_id = out.profile.abi_id;
     let m5_27_2 = is_m5 && m5_uses_27_2_layout(abi_id);
-    let sh_delta = if is_m5 {
-        m5_shared_post_policy_delta(abi_id)
-    } else {
-        0
-    };
-    let pr_delta = if is_m5 {
-        m5_priv_post_status_cfg_delta(abi_id)
-    } else {
-        0
-    };
+    let sh_delta = if is_m5 { m5_shared_post_policy_delta(abi_id) } else { 0 };
+    let pr_delta = if is_m5 { m5_priv_post_status_cfg_delta(abi_id) } else { 0 };
     let bva = out.bundle.gpu_va;
     let pva = out.priv_cluster.gpu_va;
     let pri_mc_off: usize = if is_m5 { 0x2a380 + sh_delta } else { 0x1e5c0 };
     let sec_mc_off: usize = if is_m5 { 0x2e840 + sh_delta } else { 0x22a80 };
     let rep_off: usize = if is_m5 { 0x182c0 + sh_delta } else { 0x0c500 };
     let policy_off: usize = if is_m5 { 0x05380 } else { 0x05240 };
-    let pri_status_a_off: usize = if is_m5 {
-        m5_pri_status_a_off(abi_id)
-    } else {
-        0x00ee40
-    };
+    let pri_status_a_off: usize = if is_m5 { m5_pri_status_a_off(abi_id) } else { 0x00ee40 };
     let sec_status_a_off: usize = if is_m5 { 0x0c34c0 + pr_delta } else { 0x0c3100 };
-    let sec_ctrl_off: usize = if is_m5 {
-        0x177780 + pr_delta
-    } else {
-        0x1770c0 + 0x300
-    };
-    let sec_cfg_off: usize = if is_m5 {
-        0x1777c0 + pr_delta
-    } else {
-        0x1770c0 + 0x340
-    };
-    let sec_aux_status_off: usize = if is_m5 {
-        0x177880 + pr_delta
-    } else {
-        0x1770c0 + 0x3c0
-    };
+    let sec_ctrl_off: usize = if is_m5 { 0x177780 + pr_delta } else { 0x1770c0 + 0x300 };
+    let sec_cfg_off: usize = if is_m5 { 0x1777c0 + pr_delta } else { 0x1770c0 + 0x340 };
+    let sec_aux_status_off: usize = if is_m5 { 0x177880 + pr_delta } else { 0x1770c0 + 0x3c0 };
     let pwr_state_off: usize = if is_m5 { 0x00ea80 } else { 0x00e780 };
 
     const M5_WORK_OFFS: [usize; 12] = [
@@ -1360,30 +1045,25 @@ pub(crate) fn populate_sksm_bundle(
     const M5_VIEWS: [u64; 5] = [0x2880, 0x34c0, 0x4540, 0x17a40, 0x17ac0];
     const HAL200_VIEWS: [u64; 5] = [0x2740, 0x3380, 0x4400, 0xbc80, 0xbd00];
 
-    /* Initialize PbDescriptorTable & PagePoolDescriptorTable + low aliases */
     if !out.pb_desc.cpu.is_null() && !out.page_pool_desc.cpu.is_null() {
         // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
         let pb = unsafe { out.pb_desc.as_mut_slice() };
-        put_u32(pb, 0x00, 0x1_9000);
-        put_u32(pb, 0x04, 0x20);
-        put_u32(pb, 0x10, 0x7_7000);
-        put_u32(pb, 0x14, 0x80);
-        put_u32(pb, 0x18, 0x17);
-        put_u32(pb, 0x1c, 0x17);
+        wr!(pb;
+            d 0x00 => 0x1_9000, d 0x04 => 0x20, d 0x10 => 0x7_7000, d 0x14 => 0x80,
+            d 0x18 => 0x17, d 0x1c => 0x17,
+        );
 
         // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
         let pp = unsafe { out.page_pool_desc.as_mut_slice() };
-        put_u64(pp, 0x00, (0x4_0000u64 << 41) | (LOW_RENDER_PAGE_LIST >> 7));
-        put_u64(pp, 0x08, 0x3d40_0000_3400);
-        put_u64(pp, 0x10, 0x1d00);
-        let c_pages: u64 = 21 * 0x100;
-        put_u64(
-            pp,
-            0x20,
-            (0x4_0000u64 << 41) | (LOW_COMPUTE_POOL_PAGE_LIST >> 7),
+        wr!(pp;
+            q 0x00 => (0x4_0000u64 << 41) | (LOW_RENDER_PAGE_LIST >> 7),
+            q 0x08 => 0x3d40_0000_3400, q 0x10 => 0x1d00,
         );
-        put_u64(pp, 0x28, c_pages << 33);
-        put_u64(pp, 0x30, c_pages);
+        let c_pages: u64 = 21 * 0x100;
+        wr!(pp;
+            q 0x20 => (0x4_0000u64 << 41) | (LOW_COMPUTE_POOL_PAGE_LIST >> 7),
+            q 0x28 => c_pages << 33, q 0x30 => c_pages,
+        );
 
         if let Some(u) = uat {
             let _ =
@@ -1406,12 +1086,10 @@ pub(crate) fn populate_sksm_bundle(
         }
     }
 
-    // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
-    let bundle = unsafe { out.bundle.as_mut_slice() };
-    // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
-    let priv_buf = unsafe { out.priv_cluster.as_mut_slice() };
-    // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
-    let rc = unsafe { out.policy.as_mut_slice() };
+    // SAFETY: each `InitData` buffer is distinct and these are their only live slices.
+    let (bundle, priv_buf, rc) = unsafe {
+        (out.bundle.as_mut_slice(), out.priv_cluster.as_mut_slice(), out.policy.as_mut_slice())
+    };
 
     if !is_m5 {
         populate_g17p_hwdata(
@@ -1424,7 +1102,6 @@ pub(crate) fn populate_sksm_bundle(
             out.qos.gpu_va,
         );
     } else {
-        /* Populate architecture-defined AON PTD records at region_a + 0x2000 */
         // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
         let ra = unsafe { out.region_a.as_mut_slice() };
         if ra.len() >= 0x2000 + spec.aon_ptd_records.len() * 12 {
@@ -1444,30 +1121,23 @@ pub(crate) fn populate_sksm_bundle(
             out.comp_ring0.gpu_va,
             out.comp_ring1.gpu_va,
             out.qos.gpu_va,
-            out.lower_uma.gpu_va,            /* 16 KiB-aligned M5 kick_shared */
-            pva + sec_aux_status_off as u64, /* M5 policy_state */
-            out.region_a.gpu_va + 0x2000,    /* M5 AON PTD */
+            out.lower_uma.gpu_va,
+            pva + sec_aux_status_off as u64,
+            out.region_a.gpu_va + 0x2000,
         );
     }
 
-    let work_offs = if is_m5 {
-        &M5_WORK_OFFS
-    } else {
-        &HAL200_WORK_OFFS
-    };
+    let work_offs = if is_m5 { &M5_WORK_OFFS } else { &HAL200_WORK_OFFS };
     let views = if is_m5 { &M5_VIEWS } else { &HAL200_VIEWS };
 
-    /* Primary MainConfig */
-    put_u64(bundle, pri_mc_off, bva);
-    put_u64(bundle, pri_mc_off + 0x008, bva + rep_off as u64);
-    put_u64(bundle, pri_mc_off + 0x010, bva + rep_off as u64);
+    wr!(bundle;
+        q pri_mc_off => bva, q pri_mc_off + 0x008 => bva + rep_off as u64,
+        q pri_mc_off + 0x010 => bva + rep_off as u64,
+    );
 
     let put_ch = |buf: &mut [u8], base: usize, ch: usize, p: [u64; 4]| {
         let o = base + 0x20 + ch * core::mem::size_of::<FwChanEntry>();
-        put_u64(buf, o, p[0]);
-        put_u64(buf, o + 8, p[1]);
-        put_u64(buf, o + 16, p[2]);
-        put_u64(buf, o + 24, p[3]);
+        wr!(buf; q o => p[0], q o + 8 => p[1], q o + 16 => p[2], q o + 24 => p[3]);
     };
 
     for ch in 0..12 {
@@ -1497,112 +1167,72 @@ pub(crate) fn populate_sksm_bundle(
         ],
     );
     let psa = pva + pri_status_a_off as u64;
-    put_ch(
-        bundle,
-        pri_mc_off,
-        13,
-        [psa + 0x40, psa + 0x2c0, psa + 0x80, psa + 0x4ac0],
-    );
-    put_ch(
-        bundle,
-        pri_mc_off,
-        14,
-        [psa + 0x240, psa + 0xa6ac0, psa + 0x280, psa + 0xafac0],
-    );
+    put_ch(bundle, pri_mc_off, 13, [psa + 0x40, psa + 0x2c0, psa + 0x80, psa + 0x4ac0]);
+    put_ch(bundle, pri_mc_off, 14, [psa + 0x240, psa + 0xa6ac0, psa + 0x280, psa + 0xafac0]);
     put_ch(bundle, pri_mc_off, 15, [psa + 0x2d2c0, 0, 0, 0]);
 
     for (i, &v) in views.iter().enumerate() {
         let off = if i >= 3 { v + sh_delta as u64 } else { v };
         put_u64(bundle, pri_mc_off + 0x254 + i * 8, bva + off);
     }
-    put_u64(
-        bundle,
-        pri_mc_off + 0x2d0,
-        if out.zero_page.gpu_va != 0 {
+    wr!(bundle;
+        q pri_mc_off + 0x2d0 => if out.zero_page.gpu_va != 0 {
             out.zero_page.gpu_va
         } else {
             out.region_a.gpu_va
         },
+        q pri_mc_off + 0x2d8 => LOW_PB_DESCRIPTORS, q pri_mc_off + 0x2e0 => out.pb_desc.gpu_va,
+        q pri_mc_off + 0x2e8 => LOW_PAGE_POOL_DESCRIPTORS,
+        q pri_mc_off + 0x2f0 => out.page_pool_desc.gpu_va, d pri_mc_off + 0x32c => 1,
+        d pri_mc_off + 0x344 => 0xabcd_abcd, d pri_mc_off + 0x3e0 => 0xff,
     );
-    put_u64(bundle, pri_mc_off + 0x2d8, LOW_PB_DESCRIPTORS);
-    put_u64(bundle, pri_mc_off + 0x2e0, out.pb_desc.gpu_va);
-    put_u64(bundle, pri_mc_off + 0x2e8, LOW_PAGE_POOL_DESCRIPTORS);
-    put_u64(bundle, pri_mc_off + 0x2f0, out.page_pool_desc.gpu_va);
-    put_u32(bundle, pri_mc_off + 0x32c, 1);
-    put_u32(bundle, pri_mc_off + 0x344, 0xabcd_abcd);
-    put_u32(bundle, pri_mc_off + 0x3e0, 0xff);
 
-    /* Secondary MainConfig */
-    put_u64(bundle, sec_mc_off, bva);
-    put_u64(bundle, sec_mc_off + 0x008, bva + rep_off as u64);
-    put_u64(bundle, sec_mc_off + 0x010, bva + rep_off as u64);
+    wr!(bundle;
+        q sec_mc_off => bva, q sec_mc_off + 0x008 => bva + rep_off as u64,
+        q sec_mc_off + 0x010 => bva + rep_off as u64,
+    );
     let sc = pva + sec_ctrl_off as u64;
-    put_ch(
-        bundle,
-        sec_mc_off,
-        12,
-        [sc, sc + 0x10, sc + 0x20, bva + (sec_mc_off + 0x4c0) as u64],
-    );
+    put_ch(bundle, sec_mc_off, 12, [sc, sc + 0x10, sc + 0x20, bva + (sec_mc_off + 0x4c0) as u64]);
     let ssa = pva + sec_status_a_off as u64;
-    put_ch(
-        bundle,
-        sec_mc_off,
-        13,
-        [ssa + 0x40, ssa + 0x2c0, ssa + 0x80, ssa + 0x4ac0],
-    );
-    put_ch(
-        bundle,
-        sec_mc_off,
-        14,
-        [ssa + 0x240, ssa + 0xa6ac0, ssa + 0x280, ssa + 0xafac0],
-    );
+    put_ch(bundle, sec_mc_off, 13, [ssa + 0x40, ssa + 0x2c0, ssa + 0x80, ssa + 0x4ac0]);
+    put_ch(bundle, sec_mc_off, 14, [ssa + 0x240, ssa + 0xa6ac0, ssa + 0x280, ssa + 0xafac0]);
     put_ch(bundle, sec_mc_off, 15, [ssa + 0x2d2c0, 0, 0, 0]);
-    put_u64(bundle, sec_mc_off + 0x2d8, LOW_PB_DESCRIPTORS);
-    put_u64(bundle, sec_mc_off + 0x2e8, LOW_PAGE_POOL_DESCRIPTORS);
-    put_u32(bundle, sec_mc_off + 0x300, if is_m5 { 0x0c } else { 0x04 });
-    put_u64(
-        bundle,
-        sec_mc_off + if is_m5 { 0x481 } else { 0x471 },
-        bva + policy_off as u64,
+    wr!(bundle;
+        q sec_mc_off + 0x2d8 => LOW_PB_DESCRIPTORS,
+        q sec_mc_off + 0x2e8 => LOW_PAGE_POOL_DESCRIPTORS,
+        d sec_mc_off + 0x300 => if is_m5 { 0x0c } else { 0x04 },
+        q sec_mc_off + if is_m5 { 0x481 } else { 0x471 } => bva + policy_off as u64,
     );
 
-    /* Opening DevCtl records & producer = 1 */
-    put_u32(
-        bundle,
-        pri_mc_off + 0x4c0,
-        if is_m5 {
+    wr!(bundle;
+        d pri_mc_off + 0x4c0 => if is_m5 {
             abi::DEVCTL_M5_OPEN_PRI
         } else {
             abi::DEVCTL_HAL200_OPEN_PRI
         },
+        d sec_mc_off + 0x4c0 => abi::DEVCTL_SKSM_OPEN_SEC,
     );
-    put_u32(bundle, sec_mc_off + 0x4c0, abi::DEVCTL_SKSM_OPEN_SEC);
-    put_u32(priv_buf, 0x300 + 0x20, 1);
-    put_u32(priv_buf, sec_ctrl_off + 0x20, 1);
+    wr!(priv_buf; d 0x300 + 0x20 => 1, d sec_ctrl_off + 0x20 => 1);
     out.pri_devctl_prod = 1;
 
-    /* StatusA ready flags & PrimaryStatusB + PowerState/StatusConfig + SecondaryConfig */
-    put_u32(priv_buf, pri_status_a_off + 0x04, 1);
-    put_u32(priv_buf, sec_status_a_off + 0x04, 1);
-    put_u32(priv_buf, 0x340 + 0x04, 1);
+    wr!(priv_buf;
+        d pri_status_a_off + 0x04 => 1, d sec_status_a_off + 0x04 => 1, d 0x340 + 0x04 => 1,
+    );
     if is_m5 {
         let status_b_va = pva + 0x340;
-        let cfg_rel = pwr_state_off - 0x340; /* 0xe740 */
+        let cfg_rel = pwr_state_off - 0x340;
         let link_off = if m5_27_2 { 0x784 } else { 0x774 };
-        put_u64(priv_buf, 0x340 + 0x4ac0, out.fwctl.gpu_va);
-        put_u64(priv_buf, 0x340 + 0x4ac8, out.fwctl.gpu_va + 0x40);
-        put_u32(priv_buf, 0x340 + 0xe714, 1);
-        put_u32(priv_buf, 0x340 + 0xe71c, 0);
-        put_u64(
-            priv_buf,
-            0x340 + 0xe720,
-            status_b_va + (cfg_rel + link_off) as u64,
+        wr!(priv_buf;
+            q 0x340 + 0x4ac0 => out.fwctl.gpu_va, q 0x340 + 0x4ac8 => out.fwctl.gpu_va + 0x40,
+            d 0x340 + 0xe714 => 1, d 0x340 + 0xe71c => 0,
+            q 0x340 + 0xe720 => status_b_va + (cfg_rel + link_off) as u64,
         );
         for &(off, val) in M5_STATUS_CONFIG_WORDS {
             put_u32(priv_buf, pwr_state_off + off, val);
         }
-        put_u32(priv_buf, pwr_state_off + 0x774, 1);
-        put_u64(priv_buf, pwr_state_off + 0x778, status_b_va + 0xe71c);
+        wr!(priv_buf;
+            d pwr_state_off + 0x774 => 1, q pwr_state_off + 0x778 => status_b_va + 0xe71c,
+        );
         if m5_27_2 && priv_buf.len() >= pwr_state_off + M5_27_2_STATUS_CONFIG_SIZE {
             let sc = &mut priv_buf[pwr_state_off..pwr_state_off + M5_27_2_STATUS_CONFIG_SIZE];
             relocate_in_place(sc, M5_27_2_STATUS_CONFIG_BANDS);
@@ -1615,13 +1245,11 @@ pub(crate) fn populate_sksm_bundle(
             put_u32(priv_buf, sec_cfg_off + 0x10, 2);
         }
     } else {
-        put_u64(priv_buf, 0x340 + 0x48e0, out.fwctl.gpu_va);
-        put_u64(priv_buf, 0x340 + 0x48e8, out.fwctl.gpu_va + 0x40);
-        put_u32(priv_buf, 0x340 + 0xe434, 1);
-        fill_words(
-            &mut priv_buf[pwr_state_off..pwr_state_off + 0x6c0],
-            G17P_POWER_STATE,
+        wr!(priv_buf;
+            q 0x340 + 0x48e0 => out.fwctl.gpu_va, q 0x340 + 0x48e8 => out.fwctl.gpu_va + 0x40,
+            d 0x340 + 0xe434 => 1,
         );
+        fill_words(&mut priv_buf[pwr_state_off..pwr_state_off + 0x6c0], G17P_POWER_STATE);
         if sec_cfg_off + 0x80 <= priv_buf.len() {
             fill_words(&mut priv_buf[sec_cfg_off..sec_cfg_off + 0x80], G17P_SEC_CFG);
         }
@@ -1673,10 +1301,6 @@ pub(crate) fn populate_sksm_bundle(
         );
     }
 }
-
-/* =========================================================================
- * Classic 27.2 (26B123: M4 T8132 & M3 Pro T6030) 31-Object InitData Builder
- * ========================================================================= */
 
 #[inline]
 const fn c27_main_off(off: usize) -> usize {
@@ -1818,18 +1442,13 @@ fn encode_classic_aux_table(
 }
 
 pub(crate) fn populate_classic_bundle(
-    spec: &ChipSpec,
-    sgx_phys: u64,
-    uat: Option<&Uat>,
-    opp: &OppTable,
-    num_cores_total: u32,
+    spec: &ChipSpec, sgx_phys: u64, uat: Option<&Uat>, opp: &OppTable, num_cores_total: u32,
     out: &mut InitData,
 ) {
     #[rustfmt::skip]
     const GLOB_FIXED: &[(usize, u32)] = &[
-        (0x0024, 3000), (0x0078, 1), (0x0998, 40), (0x099c, 10),
-        (0x09a0, 250), (0x09b8, 2), (0x09bc, 40), (0x09c0, 5),
-        (0x09c8, 750), (0x09cc, 800), (0x0e28, 3),
+        (0x0024, 3000), (0x0078, 1), (0x0998, 40), (0x099c, 10), (0x09a0, 250), (0x09b8, 2),
+        (0x09bc, 40), (0x09c0, 5), (0x09c8, 750), (0x09cc, 800), (0x0e28, 3),
     ];
     const PWR_CEILING_OFFS: &[usize] = &[
         0x09f0, 0x09f4, 0x0a38, 0x0aa8, 0x0aac, 0x0af0, 0x0b78, 0x0b7c, 0x0b80, 0x0bc0, 0x22b0,
@@ -1847,18 +1466,9 @@ pub(crate) fn populate_classic_bundle(
     let ring_hdr: u64 = if is_g15_abi { 0x08 } else { 0x00 };
     let ceiling = (opp.count.saturating_sub(1)).clamp(1, 10);
 
-    /* Lower UMA & Param aliases + SGX+0xd60000 hardware scratch SRAM (using live DT sgx.phys) */
-    let sgx_base_pa = if sgx_phys != 0 {
-        sgx_phys
-    } else {
-        spec.default_sgx_phys
-    };
+    let sgx_base_pa = if sgx_phys != 0 { sgx_phys } else { spec.default_sgx_phys };
     let scratch_va = FW_SCRATCH_VA_42BIT;
-    let scratch_ptr = if is_mc_hb {
-        scratch_va + 0x12068
-    } else {
-        scratch_va
-    };
+    let scratch_ptr = if is_mc_hb { scratch_va + 0x12068 } else { scratch_va };
 
     if let Some(u) = uat {
         if !out.lower_uma.cpu.is_null() && !out.lower_param.cpu.is_null() {
@@ -1896,94 +1506,71 @@ pub(crate) fn populate_classic_bundle(
         }
     }
 
-    // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
-    let bundle = unsafe { out.bundle.as_mut_slice() };
-    // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
-    let priv_buf = unsafe { out.priv_cluster.as_mut_slice() };
-    // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
-    let glob = unsafe { out.policy.as_mut_slice() };
-    // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
-    let pwr = unsafe { out.hwdata_b.as_mut_slice() };
+    // SAFETY: each `InitData` buffer is distinct and these are their only live slices.
+    let (bundle, priv_buf, glob, pwr) = unsafe {
+        (
+            out.bundle.as_mut_slice(),
+            out.priv_cluster.as_mut_slice(),
+            out.policy.as_mut_slice(),
+            out.hwdata_b.as_mut_slice(),
+        )
+    };
 
-    /* 1. RUNTIME (@ bundle + 0x3000) */
     let rt = 0x3000usize;
     put_u64(bundle, rt, bva);
     if is_mc_hb {
         put_u64(bundle, rt + 0x008, bva + 0x2800);
     }
-    put_u64(bundle, rt + 0x010, bva + 0x2800);
-    put_u64(bundle, rt + 0x018, scratch_ptr);
+    wr!(bundle; q rt + 0x010 => bva + 0x2800, q rt + 0x018 => scratch_ptr);
 
     for i in 0..12usize {
         let st_va = pva + 0x400 + (i as u64) * 0x40;
         let rg_va = pva + 0x31000 + (i as u64) * 0x2000;
         let o = rt + 0x20 + i * 0x20;
-        put_u64(bundle, o, st_va);
-        put_u64(bundle, o + 8, st_va + comp_off);
-        put_u64(
-            bundle,
-            o + 16,
-            if ring_hdr != 0 { rg_va } else { st_va + 0x20 },
+        wr!(bundle;
+            q o => st_va, q o + 8 => st_va + comp_off,
+            q o + 16 => if ring_hdr != 0 { rg_va } else { st_va + 0x20 },
+            q o + 24 => rg_va + ring_hdr,
         );
-        put_u64(bundle, o + 24, rg_va + ring_hdr);
     }
-    put_u64(bundle, rt + 0x1a0, pva);
-    put_u64(bundle, rt + 0x1a8, pva + comp_off);
-    put_u64(bundle, rt + 0x1b0, pva + 0x20);
-    put_u64(bundle, rt + 0x1b8, pva + 0x1000);
-
-    put_u64(bundle, rt + 0x1c0, pva + 0x00040);
-    put_u64(bundle, rt + 0x1c8, pva + 0x05000);
-    put_u64(bundle, rt + 0x1d0, pva + 0x00180);
-    put_u64(bundle, rt + 0x1d8, pva + 0x4c000);
-    put_u64(bundle, rt + 0x1e0, pva + 0x000c0);
-    put_u64(bundle, rt + 0x1e8, pva + 0x0a000);
-    put_u64(bundle, rt + 0x1f0, pva + 0x00100);
-    put_u64(bundle, rt + 0x1f8, pva + 0xf4000);
-    put_u64(bundle, rt + 0x200, pva + 0x78000);
-
-    put_u32(bundle, rt + 0x250, 1);
-    put_u64(bundle, rt + 0x254, pva + 0x2c000);
-    put_u64(bundle, rt + 0x25c, pva + 0x2d000);
-    put_u64(bundle, rt + 0x264, pva + 0x2f000);
-    put_u64(bundle, rt + 0x26c, pva + 0x30000);
-    put_u64(bundle, rt + 0x2c8, pva + 0x28000);
-    put_u64(bundle, rt + 0x2d0, CLASSIC_LOWER_PARAM_VA);
-    put_u64(bundle, rt + 0x2d8, out.lower_param.gpu_va);
-    put_u64(bundle, rt + 0x2e0, CLASSIC_LOWER_UMA_VA);
-    put_u64(bundle, rt + 0x2e8, out.lower_uma.gpu_va);
-    put_u32(bundle, rt + 0x2f8, 4);
-    put_u64(bundle, rt + 0x479, out.hwdata_b.gpu_va);
-
-    put_u32(priv_buf, 0x2d000 + 0xc18, u32::MAX);
-    put_u32(priv_buf, 0x2d000 + 0xc30, u32::MAX);
-
-    /* 2. FIRMWARE_DATA (@ priv + 0x18000) */
-    put_u64(priv_buf, 0x18000 + 0x5168, out.fwctl.gpu_va);
-    put_u64(priv_buf, 0x18000 + 0x5170, out.fwctl.gpu_va + 0x40);
-    put_u32(priv_buf, 0x18000 + 0x51b4, 1);
-
-    /* 3. MAIN (@ bundle + 0x0) */
-    put_u64(bundle, 0x28, CLASSIC_HOST_END);
-    put_u64(bundle, 0xfa8, CLASSIC_LOG_BUF_SIZE as u64);
-    put_u32(bundle, c27_main_off(0x0ea0), 1);
-    put_u32(bundle, c27_main_off(0x0ea4), 1);
-    put_u32(bundle, c27_main_off(0x0eb8), 1);
-    put_u32(bundle, c27_main_off(0x0ed0), 24000);
-    put_u32(bundle, c27_main_off(0x0ed4), 1);
-    put_u32(bundle, c27_main_off(0x0ed8), 8);
-    put_u32(bundle, c27_main_off(0x0ee0), 1);
-    put_u64(
-        bundle,
-        c27_main_off(0x0f24),
-        if is_mc_hb { 4 } else { 0x0000_0006_0700_2004 },
+    wr!(bundle;
+        q rt + 0x1a0 => pva, q rt + 0x1a8 => pva + comp_off, q rt + 0x1b0 => pva + 0x20,
+        q rt + 0x1b8 => pva + 0x1000,
     );
-    put_u32(
-        bundle,
-        c27_main_off(0x0fc0),
-        cl.main_core_slots.unwrap_or(opp.count as u32),
+
+    wr!(bundle;
+        q rt + 0x1c0 => pva + 0x00040, q rt + 0x1c8 => pva + 0x05000,
+        q rt + 0x1d0 => pva + 0x00180, q rt + 0x1d8 => pva + 0x4c000,
+        q rt + 0x1e0 => pva + 0x000c0, q rt + 0x1e8 => pva + 0x0a000,
+        q rt + 0x1f0 => pva + 0x00100, q rt + 0x1f8 => pva + 0xf4000,
+        q rt + 0x200 => pva + 0x78000,
     );
-    put_u32(bundle, c27_main_off(0x0fc4), ceiling as u32);
+
+    wr!(bundle;
+        d rt + 0x250 => 1, q rt + 0x254 => pva + 0x2c000, q rt + 0x25c => pva + 0x2d000,
+        q rt + 0x264 => pva + 0x2f000, q rt + 0x26c => pva + 0x30000,
+        q rt + 0x2c8 => pva + 0x28000, q rt + 0x2d0 => CLASSIC_LOWER_PARAM_VA,
+        q rt + 0x2d8 => out.lower_param.gpu_va, q rt + 0x2e0 => CLASSIC_LOWER_UMA_VA,
+        q rt + 0x2e8 => out.lower_uma.gpu_va, d rt + 0x2f8 => 4,
+        q rt + 0x479 => out.hwdata_b.gpu_va,
+    );
+
+    wr!(priv_buf; d 0x2d000 + 0xc18 => u32::MAX, d 0x2d000 + 0xc30 => u32::MAX);
+
+    wr!(priv_buf;
+        q 0x18000 + 0x5168 => out.fwctl.gpu_va, q 0x18000 + 0x5170 => out.fwctl.gpu_va + 0x40,
+        d 0x18000 + 0x51b4 => 1,
+    );
+
+    wr!(bundle;
+        q 0x28 => CLASSIC_HOST_END, q 0xfa8 => CLASSIC_LOG_BUF_SIZE as u64,
+        d c27_main_off(0x0ea0) => 1, d c27_main_off(0x0ea4) => 1, d c27_main_off(0x0eb8) => 1,
+        d c27_main_off(0x0ed0) => 24000, d c27_main_off(0x0ed4) => 1, d c27_main_off(0x0ed8) => 8,
+        d c27_main_off(0x0ee0) => 1,
+        q c27_main_off(0x0f24) => if is_mc_hb { 4 } else { 0x0000_0006_0700_2004 },
+        d c27_main_off(0x0fc0) => cl.main_core_slots.unwrap_or(opp.count as u32),
+        d c27_main_off(0x0fc4) => ceiling as u32,
+    );
 
     for i in 0..=ceiling {
         put_u32(bundle, c27_main_off(0x0fc8 + i * 4), opp.freq_mhz[i]);
@@ -2024,41 +1611,27 @@ pub(crate) fn populate_classic_bundle(
             put_u64(bundle, at + 4, u64::MAX >> (64 - opp.memory_controllers));
         }
     }
-    put_u32(bundle, c27_main_off(0x2544), if is_mc_hb { 5 } else { 4 });
-    put_u32(bundle, c27_main_off(0x2548), 6);
-    put_u32(bundle, c27_main_off(0x254c), 3);
-    put_u32(bundle, c27_main_off(0x2550), 7);
-    put_u32(bundle, c27_main_off(0x2554), 7);
-    put_u32(bundle, c27_main_off(0x2568), if is_mc_hb { 0 } else { 8 });
-    put_u32(
-        bundle,
-        c27_main_off(0x2570),
-        if is_mc_hb { num_cores_total } else { 1 },
+    wr!(bundle;
+        d c27_main_off(0x2544) => if is_mc_hb { 5 } else { 4 }, d c27_main_off(0x2548) => 6,
+        d c27_main_off(0x254c) => 3, d c27_main_off(0x2550) => 7, d c27_main_off(0x2554) => 7,
+        d c27_main_off(0x2568) => if is_mc_hb { 0 } else { 8 },
+        d c27_main_off(0x2570) => if is_mc_hb { num_cores_total } else { 1 },
+        d c27_main_off(0x259c) => 1,
     );
-    put_u32(bundle, c27_main_off(0x259c), 1);
     if is_mc_hb {
-        put_u32(bundle, 0x275c, 1);
-        put_u32(bundle, 0x2786, 1);
-        put_u32(bundle, 0x278a, 1);
+        wr!(bundle; d 0x275c => 1, d 0x2786 => 1, d 0x278a => 1);
     } else {
         put_u32(bundle, 0x277e, 1);
     }
 
-    /* 4. GLOBALS (startup pstate selectors at safe S1 = 100) */
     for &(off, val) in GLOB_FIXED {
         put_u32(glob, c27_glob_off(off, is_g15, cl.globals_tail_shift), val);
     }
-    /* Where the firmware powers the GPU off while idle, its core timer runs first, for 40 ms,
-     * and the Fender timer then for 2 ms, so a short gap between submissions resumes at once
-     * and the whole domain still idles after the same total (stock g16/fw/initdata.rs:565-577
-     * `set_runtime_idle_delays`, applied by g16/initdata.rs:312-314). */
     if spec.has_flag(CHIP_F_IDLE_POWER_OFF) {
         put_u32(glob, c27_glob_off(0x09b8, is_g15, cl.globals_tail_shift), 40);
         put_u32(glob, c27_glob_off(0x09bc, is_g15, cl.globals_tail_shift), 2);
     }
-    put_u32(glob, 0x8c, 100);
-    put_u32(glob, 0x90, 100);
-    put_u32(glob, 0x9c, 100);
+    wr!(glob; d 0x8c => 100, d 0x90 => 100, d 0x9c => 100);
     if is_mc_hb {
         put_u32(glob, 0xe31 + cl.globals_tail_shift, 1);
     }
@@ -2105,9 +1678,7 @@ pub(crate) fn populate_classic_bundle(
     put_u32(pwr, 0x0ad8, 8);
     put_u32(pwr, 0x0ae0, 192_000);
 
-    /* 6. Opening Classic NOP (0x19) */
-    put_u32(priv_buf, 0x1000, abi::DEVCTL_CLASSIC_NOP);
-    put_u32(priv_buf, 0x0020, 1);
+    wr!(priv_buf; d 0x1000 => abi::DEVCTL_CLASSIC_NOP, d 0x0020 => 1);
     out.pri_devctl_prod = 1;
 
     // SAFETY: offsets are inside `priv_cluster`.
@@ -2119,7 +1690,6 @@ pub(crate) fn populate_classic_bundle(
         out.ready_ctrl_word = out.priv_cluster.cpu.add(0x0080 + 0x14).cast();
     }
 
-    /* 7. ROOT */
     fill_fw_root(
         // SAFETY: each `InitData` buffer is its own allocation and this is its only live slice.
         unsafe { out.root.as_mut_slice() },

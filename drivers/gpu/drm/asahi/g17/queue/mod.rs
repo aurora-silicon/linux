@@ -11,7 +11,7 @@ use super::{
     completion::{Completion, Destinations, PreparedPublication, Publication},
     context::{Context, WorkStateLease},
     dependency::{FailureLog, FailureRecord},
-    fence::{ChunkWork, Outputs},
+    fence::{ChunkWork, InlineFences, Outputs},
     job::{self, Backend, Engine, Fences, Order, Packet, Scheduler},
     sync_input::{CollectedInputs, Inputs},
     validation::Proof,
@@ -329,35 +329,23 @@ impl<B: Backend> Queue<B> {
         Ok(())
     }
 
-    fn flush_rt_batch(&mut self, engine: Engine) -> Result {
+    fn flush_rt_batch(&mut self, engine: Engine) {
         let scheduler = match engine {
             Engine::Render => self.render.as_mut(),
             Engine::Compute => self.compute.as_mut(),
         };
         if let Some(sched) = scheduler {
-            sched.flush_rt_batch()?;
+            sched.flush_rt_batch();
         }
-        Ok(())
     }
 
-    fn end_rt_batches(&mut self) -> Result {
-        let mut first_err = None;
+    fn end_rt_batches(&mut self) {
         if let Some(sched) = self.render.as_mut() {
-            if let Err(err) = sched.end_rt_batch() {
-                first_err = Some(err);
-            }
+            sched.end_rt_batch();
         }
         if let Some(sched) = self.compute.as_mut() {
-            if let Err(err) = sched.end_rt_batch() {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
+            sched.end_rt_batch();
         }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        Ok(())
     }
 
     fn prune_frontier(&mut self, index: usize) {
@@ -606,9 +594,9 @@ impl<B: Backend> Queue<B> {
             .map_or(0, |sources| sources.publication_waits().len())
             + chained_waits.len();
         // These grow with the producers this command waits for, which userspace decides: the
-        // other engine's unfinished commands alone can number thousands. So they need no
-        // contiguous pages and are charged to the caller.
-        let mut dependencies = KVVec::with_capacity(
+        // other engine's unfinished commands alone can number thousands. Small fence lists stay
+        // inline without heap allocation and spill to `KVVec` charged to the caller.
+        let mut dependencies = InlineFences::with_capacity(
             // The firmware-ordered producers add one scheduled fence between them.
             input_dependencies.len()
                 + source_waits
@@ -618,10 +606,9 @@ impl<B: Backend> Queue<B> {
             GFP_KERNEL_ACCOUNT,
         )?;
         // Host-waited producers are checked on the host instead of in firmware.
-        let mut checked_inputs = KVVec::with_capacity(
+        let mut checked_inputs = InlineFences::with_capacity(
             ordering_host_waits.len() + failure_count + source_waits,
             GFP_KERNEL_ACCOUNT,
-
         )?;
         for fence in failures.into_iter().flatten() {
             checked_inputs.push(fence.clone(), GFP_KERNEL_ACCOUNT)?;
@@ -1022,17 +1009,13 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                         Some(Validated::Compute { query_access: true, .. })
                     );
                     if current.is_none() {
-                        let lease = Arc::new(
-                            WorkStateLease::deferred(self.context.clone())?,
-                            GFP_KERNEL,
-                        )?;
+                        let lease = WorkStateLease::deferred(self.context.clone())?;
                         let chunk = ChunkWork::new(lease)?;
                         chunks.push(chunk.clone(), GFP_KERNEL)?;
                         current = Some(chunk);
                         chunk_len = 0;
                     } else if work_state_split_before(chunk_len, batch_limit, prev_has_outputs, query_access) {
                         if let Some(lease) = WorkStateLease::deferred_split(self.context.clone()) {
-                            let lease = Arc::new(lease, GFP_KERNEL)?;
                             let chunk = ChunkWork::new(lease)?;
                             chunks.push(chunk.clone(), GFP_KERNEL)?;
                             current = Some(chunk);
@@ -1114,7 +1097,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 let engine = pending[i].command.as_ref().map(Engine::of);
                 if let Some(prev) = prev_engine {
                     if Some(prev) != engine {
-                        self.flush_rt_batch(prev)?;
+                        self.flush_rt_batch(prev);
                     }
                 }
                 prev_engine = engine;
@@ -1153,12 +1136,12 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                     started[engine.index()] = has_later_same_engine;
                 }
             }
-            self.end_rt_batches()?;
+            self.end_rt_batches();
             doorbells.flush()?;
             aggregate.mark_source_enqueued();
             Ok(())
         })();
-        let _ = self.end_rt_batches();
+        self.end_rt_batches();
         // Queued commands need their outputs to carry the submission's fence. A refusal, or a
         // restart (a compute command's provisioning waits interruptibly), before the first one was
         // queued leaves them untouched.

@@ -309,7 +309,7 @@ impl platform::Driver for AuroraPlatformDriver {
             crate::shim::sleep_pd_init(raw_dev)?;
 
             /* Stage 1: Power domains & runtime PM */
-            let family = if chip_id == 0x6050 {
+            let family = if spec.has_flag(chip::CHIP_F_ID_SELECT) {
                 "Apple T6050, board from the ID registers"
             } else {
                 spec.name
@@ -321,8 +321,8 @@ impl platform::Driver for AuroraPlatformDriver {
             );
             let pm = PmGuard::attach(
                 raw_dev,
-                spec.is_classic(),
-                spec.has_flag(crate::chip::CHIP_F_PMP_GPU_PREP),
+                spec.has_flag(chip::CHIP_F_CLASSIC_PM),
+                spec.has_flag(chip::CHIP_F_PMP_GPU_PREP),
             )?;
 
             let mask = DmaMask::new::<42>();
@@ -340,9 +340,10 @@ impl platform::Driver for AuroraPlatformDriver {
                 .unwrap_or(IoRegion::NONE);
 
             let sf_param = crate::module_parameters::soft_faults.value();
-            let soft_faults = sf_param == 1 || (sf_param == 2 && spec.gpu_gen >= 16);
+            let soft_faults =
+                sf_param == 1 || (sf_param == 2 && spec.has_flag(chip::CHIP_F_SOFT_FAULTS_DEFAULT));
             let topo = Topology::discover(spec, sgx.base, sgx.size, soft_faults);
-            if chip_id == 0x6050 {
+            if spec.has_flag(chip::CHIP_F_ID_SELECT) {
                 /* Every T6050 board binds the same node; the ID registers name the board (stock
                  * hw/t6050.rs:439). Nothing has reached the firmware yet. */
                 spec = chip::select_t6050(topo.id_version_raw, topo.id_counts_raw).ok_or_else(
@@ -422,7 +423,7 @@ impl platform::Driver for AuroraPlatformDriver {
             } else {
                 720
             };
-            let mut opp = OppTable::load(raw_dev, spec.is_classic(), sram_floor_mv);
+            let mut opp = OppTable::load_for_spec(raw_dev, spec, sram_floor_mv);
             if let Some(board) = spec.m5 {
                 opp.load_m5_rows(raw_dev, board);
                 match opp.m5_rows.map(|r| r.loader) {
@@ -445,7 +446,7 @@ impl platform::Driver for AuroraPlatformDriver {
                     ),
                     None => {}
                 }
-            } else if spec.is_sksm_v26b123() {
+            } else if spec.has_flag(chip::CHIP_F_T6040_CAL) {
                 opp.load_t6040_calibration(raw_dev, &topo).inspect_err(|e| {
                     dev_err!(
                         dev,
