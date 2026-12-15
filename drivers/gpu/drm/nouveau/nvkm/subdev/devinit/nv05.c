@@ -47,7 +47,7 @@ nv05_devinit_meminit(struct nvkm_devinit *init)
 	struct nvkm_subdev *subdev = &init->subdev;
 	struct nvkm_device *device = subdev->device;
 	struct nvkm_bios *bios = device->bios;
-	struct io_mapping *fb;
+	struct nvkm_fbmem *fb;
 	u32 patt = 0xdeadbeef;
 	u16 data;
 	u8 strap, ramcfg[2];

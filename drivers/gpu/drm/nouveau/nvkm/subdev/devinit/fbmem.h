@@ -44,39 +44,88 @@
 #define NV10_PFB_REFCTRL					0x00100210
 #	define NV10_PFB_REFCTRL_VALID_1				(1 << 31)
 
-static inline struct io_mapping *
+struct nvkm_fbmem {
+	struct io_mapping *iomap;
+	void __iomem *iomem_np;
+};
+
+static inline struct nvkm_fbmem *
 fbmem_init(struct nvkm_device *dev)
 {
-	return io_mapping_create_wc(dev->func->resource_addr(dev, NVKM_BAR1_FB),
-				    dev->func->resource_size(dev, NVKM_BAR1_FB));
+	struct nvkm_fbmem *fb;
+	resource_size_t base = dev->func->resource_addr(dev, NVKM_BAR1_FB);
+	resource_size_t size = dev->func->resource_size(dev, NVKM_BAR1_FB);
+
+	fb = kzalloc_obj(*fb);
+	if (!fb)
+		return NULL;
+
+	if (nvkm_device_bar_nonposted(dev, NVKM_BAR1_FB)) {
+		fb->iomem_np = ioremap_np(base, size);
+		if (!fb->iomem_np) {
+			kfree(fb);
+			return NULL;
+		}
+		return fb;
+	}
+
+	fb->iomap = io_mapping_create_wc(base, size);
+	if (!fb->iomap) {
+		kfree(fb);
+		return NULL;
+	}
+	return fb;
 }
 
 static inline void
-fbmem_fini(struct io_mapping *fb)
+fbmem_fini(struct nvkm_fbmem *fb)
 {
-	io_mapping_free(fb);
+	if (!fb)
+		return;
+	if (fb->iomem_np)
+		iounmap(fb->iomem_np);
+	else
+		io_mapping_free(fb->iomap);
+	kfree(fb);
 }
 
 static inline u32
-fbmem_peek(struct io_mapping *fb, u32 off)
+fbmem_peek(struct nvkm_fbmem *fb, u32 off)
 {
-	u8 __iomem *p = io_mapping_map_atomic_wc(fb, off & PAGE_MASK);
-	u32 val = ioread32(p + (off & ~PAGE_MASK));
-	io_mapping_unmap_atomic(p);
-	return val;
+	if (fb->iomem_np)
+		return ioread32(fb->iomem_np + off);
+
+	{
+		u8 __iomem *p = io_mapping_map_atomic_wc(fb->iomap, off & PAGE_MASK);
+		u32 val = ioread32(p + (off & ~PAGE_MASK));
+
+		io_mapping_unmap_atomic(p);
+		return val;
+	}
 }
 
 static inline void
-fbmem_poke(struct io_mapping *fb, u32 off, u32 val)
+fbmem_poke(struct nvkm_fbmem *fb, u32 off, u32 val)
 {
-	u8 __iomem *p = io_mapping_map_atomic_wc(fb, off & PAGE_MASK);
-	iowrite32(val, p + (off & ~PAGE_MASK));
-	wmb();
-	io_mapping_unmap_atomic(p);
+	if (fb->iomem_np) {
+		iowrite32(val, fb->iomem_np + off);
+		/* Ensure BAR1 write reaches VRAM before any readback. */
+		wmb();
+		return;
+	}
+
+	{
+		u8 __iomem *p = io_mapping_map_atomic_wc(fb->iomap, off & PAGE_MASK);
+
+		iowrite32(val, p + (off & ~PAGE_MASK));
+		/* Ensure BAR1 write reaches VRAM before any readback. */
+		wmb();
+		io_mapping_unmap_atomic(p);
+	}
 }
 
 static inline bool
-fbmem_readback(struct io_mapping *fb, u32 off, u32 val)
+fbmem_readback(struct nvkm_fbmem *fb, u32 off, u32 val)
 {
 	fbmem_poke(fb, off, val);
 	return val == fbmem_peek(fb, off);

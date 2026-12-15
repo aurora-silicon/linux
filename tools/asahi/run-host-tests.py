@@ -1540,6 +1540,8 @@ ASAHI_TESTS = {
                                    'encrypted-extent', 'compressed', 'hole', 'gap', 'no-size-limit',
                                    'no-binding', 'first-calibration', 'no-pairing', 'trust-bytes',
                                    'trust-name', 'no-reseal', 'standalone-fscl'), out()),
+    'nouveau-fbmem-dmem-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('drop-fbmem-nonposted', 'dmem-pfn-page-shift'), out()),
     'bar-safe-tests.py': [(out('--output'), PASS)],
 }
 
