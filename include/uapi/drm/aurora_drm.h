@@ -139,6 +139,27 @@ enum drm_aurora_cap_flags {
  * accept one DRM_AURORA_SUB_ATTACHMENTS sub-block (up to 16 write ranges)
  * forwarded into the hardware MCache write table.
  *
+ * DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS: DRM_IOCTL_AURORA_KICK accepts
+ * DRM_AURORA_KICK_NO_QUERY_ACCESS in flags when no command of the submission
+ * reads or writes query buffers, allowing cross-queue firmware waits even
+ * when the producer queue has pending host-written timestamps.
+ *
+ * DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR: struct drm_aurora_pkt_render's
+ * ta_prior_compute and frag_prior_compute accept a 32-bit count back over
+ * earlier compute commands of this queue (1 for the immediately preceding
+ * compute, 2 for the penultimate compute, 0 for none). A count past the
+ * start of the queue waits for none. Without this bit, only 0 and 1 are taken.
+ *
+ * DRM_AURORA_FEAT_COMPUTE_PLACEMENT: a compute packet may specify one
+ * DRM_AURORA_COMPUTE_COST_* flag. This opts into multi-channel execution
+ * and exact compute prefixes for that packet. As with COMPUTE_MULTI_CHANNEL,
+ * userspace must make all dependencies explicit, including timestamps.
+ * Always paired with EXACT_COMPUTE_PRIOR and COMPUTE_VISIBLE_COMPLETION.
+ *
+ * DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE: drm_aurora_queue_progress.completed_timeline
+ * holds the highest completed cumulative timeline point on this queue, stored
+ * with release semantics after retirement timestamps and VM status updates.
+ *
  * DRM_AURORA_FEAT_ZLS_DEPTH_ONLY: Classic G16G render packets accept ZLS_CTRL
  * bit 0 for single-sample depth loads and/or stores with no colour or stencil
  * attachment and zero tilebuffer bytes per sample. This mode can suppress
@@ -162,7 +183,11 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_TI_SPILL_LAUNCH		= 1ULL << 14,
 	DRM_AURORA_FEAT_EXACT_RENDER_PRIOR		= 1ULL << 15,
 	DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS		= 1ULL << 16,
-	DRM_AURORA_FEAT_ZLS_DEPTH_ONLY			= 1ULL << 17,
+	DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS		= 1ULL << 17,
+	DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR		= 1ULL << 18,
+	DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE		= 1ULL << 19,
+	DRM_AURORA_FEAT_COMPUTE_PLACEMENT		= 1ULL << 20,
+	DRM_AURORA_FEAT_ZLS_DEPTH_ONLY			= 1ULL << 21,
 };
 
 enum drm_aurora_sched_tier {
@@ -379,6 +404,16 @@ enum drm_aurora_queue_priority {
 struct drm_aurora_queue_progress {
 	__u32 ring_cons;		/* Kernel consumer byte offset in submit ring */
 	__u32 pad;
+	/*
+	 * With DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE: highest completed
+	 * DRM_AURORA_SYNC_TIMELINE_CUMULATIVE out-sync point on this queue
+	 * (0 before any completes), stored with release semantics after
+	 * retirement timestamps and VM status updates. Tracks cumulative
+	 * out-sync completions monotonically (out-of-order point arrivals are
+	 * ignored) and advances even on failed or cancelled KICKs; userspace
+	 * must not infer submission success from it.
+	 */
+	__u64 completed_timeline;
 };
 
 struct drm_aurora_queue_create {
@@ -432,13 +467,19 @@ struct drm_aurora_queue_destroy {
  *   resyncs its producer offset to progress->ring_cons and reports the
  *   submission as failed.
  */
+enum drm_aurora_kick_flags {
+	/* No command of this KICK reads or writes query buffers
+	 * (DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS). */
+	DRM_AURORA_KICK_NO_QUERY_ACCESS		= 1ULL << 0,
+};
+
 struct drm_aurora_kick {
 	__u32 queue_id;
 	__u32 prod_bytes;		/* Target monotonic ring producer offset */
 	__u32 in_sync_count;
 	__u32 out_sync_count;
 	__u64 syncs_ptr;		/* Pointer to drm_aurora_sync[in + out] (may be 0) */
-	__u64 flags;			/* MBZ */
+	__u64 flags;			/* enum drm_aurora_kick_flags */
 };
 
 /* =========================================================================
@@ -519,7 +560,10 @@ struct drm_aurora_pkt_render {
 	 * starts; 0: do not. With DRM_AURORA_FEAT_EXACT_RENDER_PRIOR,
 	 * ta_prior_render and frag_prior_render also accept a 32-bit count
 	 * back from this packet (2 names the penultimate render). A count
-	 * past the start of the queue keeps the full wait. Other values
+	 * past the start of the queue keeps the full wait. With
+	 * DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR, ta_prior_compute and
+	 * frag_prior_compute accept a 32-bit count back over earlier compute
+	 * commands (a count past the start waits for none). Other values
 	 * are refused with EINVAL.
 	 */
 	__u64 ta_prior_render;
@@ -587,6 +631,14 @@ enum drm_aurora_compute_flags {
 	/* Reads and writes no query: the command may share its work state with the
 	 * commands before it (DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS). */
 	DRM_AURORA_COMPUTE_NO_QUERY_ACCESS	= 1U << 3,
+	/* Mutually exclusive scheduling hints with COMPUTE_PLACEMENT.
+	 * AUTO leaves the estimate to the scheduler. LIGHT suggests a short
+	 * dispatch, HEAVY one worth overlapping. No hint guarantees placement
+	 * or changes the completion or visibility requirements.
+	 */
+	DRM_AURORA_COMPUTE_COST_AUTO		= 1U << 4,
+	DRM_AURORA_COMPUTE_COST_LIGHT		= 1U << 5,
+	DRM_AURORA_COMPUTE_COST_HEAVY		= 1U << 6,
 };
 
 /**
@@ -608,7 +660,12 @@ enum drm_aurora_compute_flags {
  */
 struct drm_aurora_pkt_compute {
 	__u64 prior_render;		/* Renders back to the one waited for (0: none) */
-	__u64 prior_compute;		/* 1: wait for the queue's previous compute (0 or 1) */
+	/* 0 waits for none, 1 for all earlier compute packets. With a
+	 * COST flag, n up to 2^32 - 1 waits through the n-th earlier compute
+	 * packet, counting committed packets as for prior_render above.
+	 * Counting past the beginning waits for none.
+	 */
+	__u64 prior_compute;
 	__u64 cdm_ctrl_stream_base;
 	__u64 cdm_ctrl_stream_end;
 	__u32 compute_flags;		/* enum drm_aurora_compute_flags */

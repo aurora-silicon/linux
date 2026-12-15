@@ -41,6 +41,13 @@ properties:
               - apple,t6050-dcpext
               - apple,t8142-dcpext
           - const: apple,dcpext
+      - description:
+          T6034 (M3 Max) external display coprocessor, compatible with the
+          T6030 external handoff and 14.7 native external display path.
+        items:
+          - const: apple,t6034-dcpext
+          - const: apple,t6030-dcpext
+          - const: apple,dcpext
       - items:
           - const: apple,t8140-dcpext
           - const: apple,dcp
@@ -189,12 +196,15 @@ properties:
   apple,ext-idle-power:
     $ref: /schemas/types.yaml#/definitions/phandle-array
     items:
-      - items:
+      - minItems: 2
+        maxItems: 3
+        items:
           - description: External display power gate provider.
-          - description: Byte offset of this coprocessor's retention register.
+          - description: Byte offset of this coprocessor's FF retention register.
+          - description: Optional byte offset of the memory retention register (T6031).
     description:
-      Register window and retention word for an idle-only external
-      display coprocessor session on T6030.
+      Register window and retention word(s) for an idle-only external
+      display coprocessor session on T6030 and T6031.
 
   apple,bw-scratch:
     $ref: /schemas/types.yaml#/definitions/phandle-array
@@ -971,7 +981,8 @@ allOf:
         properties:
           compatible:
             contains:
-              enum: ['apple,t6050-dcp', 'apple,t6050-dcpext', 'apple,t8122-dcp']
+              enum: ['apple,t6031-dcp', 'apple,t6031-dcpext',
+                     'apple,t6050-dcp', 'apple,t6050-dcpext', 'apple,t8122-dcp']
     then:
       properties:
         apple,sleep-power-args: false
@@ -981,11 +992,19 @@ allOf:
         properties:
           compatible:
             contains:
-              enum: ['apple,t6050-dcp', 'apple,t8122-dcp']
+              enum: ['apple,t6031-dcp', 'apple,t6050-dcp', 'apple,t8122-dcp']
     then:
       properties:
         apple,sleep-display-power-args: false
         apple,sleep-display-stage-args: false
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              enum: ['apple,t6050-dcp', 'apple,t8122-dcp']
+    then:
+      properties:
         apple,panel-hdcp-open-arg: false
         apple,panel-video-open-delay-us: false
   - if:

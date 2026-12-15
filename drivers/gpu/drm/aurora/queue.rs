@@ -63,7 +63,7 @@ const KICK_BATCH: usize = 32;
 /// Other queues' kicks a KICK waits for in firmware at most (`FwWaits`), one per firmware QID;
 /// an in-fence beyond them is waited for on the host. Stock bounds a submission's firmware
 /// waits to 8 too (g16 `fw_waits`, g17 `sync_input` inline leaves).
-const FW_WAITS: usize = 8;
+pub(crate) const FW_WAITS: usize = 8;
 
 /// The completion class of an M5 KickEntry dependency, which holds the kick until the kick it
 /// names has completed: the class stock gives a compute kick's explicit waits, and a render's
@@ -140,6 +140,9 @@ pub(crate) struct FwWaits {
     /// Whether it holds any wait: a KICK without one, the common case, leaves every method
     /// below at its first test.
     adopted: bool,
+    /// Whether any adopted wait was exported while its producer slot had pending host-written
+    /// timestamps (`FwSource::has_host_ts`).
+    has_host_ts: bool,
 }
 
 impl FwWaits {
@@ -150,13 +153,32 @@ impl FwWaits {
             taken: [0; 2],
             generation: 0,
             adopted: false,
+            has_host_ts: false,
         }
+    }
+
+    pub(crate) fn has_host_ts(&self) -> bool {
+        self.has_host_ts
+    }
+
+    /// First still-unsignalled `has_host_ts` producer fence held by this set.
+    pub(crate) fn first_host_ts_fence(&self) -> Option<Fence> {
+        for (src, fence) in self.srcs.iter().zip(self.fences.iter()) {
+            if let (Some(s), Some(f)) = (*src, fence.as_ref()) {
+                if s.has_host_ts && !shim::fence_is_signaled(f.raw()) {
+                    return Some(f.clone());
+                }
+            }
+        }
+        None
     }
 
     /// Wait for `f` in firmware when every fence under it that has not signalled is a kick
     /// another queue of VM `vm` exported (`fence::export_source`) and they fit; otherwise
-    /// change nothing and return false, for a host wait.
-    pub(crate) fn adopt(&mut self, f: &Fence, vm: u32) -> bool {
+    /// change nothing and return false, for a host wait. Sources exported with pending
+    /// host-written timestamps (`FwSource::has_host_ts`) are adopted only when
+    /// `no_query_access` holds for the consumer.
+    pub(crate) fn adopt(&mut self, f: &Fence, vm: u32, no_query_access: bool) -> bool {
         let mut leaves: [Option<Fence>; FW_WAITS] = [const { None }; FW_WAITS];
         let Some(n) = shim::fence_leaves(f, &mut leaves) else {
             return false;
@@ -165,7 +187,7 @@ impl FwWaits {
         for (src, leaf) in srcs.iter_mut().zip(leaves[..n].iter().flatten()) {
             // SAFETY: `leaf` holds a reference.
             match unsafe { fence::fw_source(leaf.raw()) } {
-                Some(s) if s.vm == vm => *src = Some(s),
+                Some(s) if s.vm == vm && (!s.has_host_ts || no_query_access) => *src = Some(s),
                 _ => return false,
             }
         }
@@ -183,6 +205,7 @@ impl FwWaits {
                 self.adopted = true;
             }
         }
+        self.has_host_ts = self.srcs.iter().flatten().any(|s| s.has_host_ts);
         true
     }
 
@@ -200,9 +223,29 @@ impl FwWaits {
             self.taken = [0; 2];
         }
         if self.taken[usize::from(!compute)] & (1 << channel) != 0 {
+            if self.has_host_ts {
+                let mut any_host_ts = false;
+                for (src, f) in self.srcs.iter_mut().zip(self.fences.iter_mut()) {
+                    let (Some(s), Some(fence)) = (*src, f.as_ref()) else {
+                        continue;
+                    };
+                    if shim::fence_is_signaled(fence.raw()) {
+                        if shim::fence_error(fence.raw()) < 0 {
+                            any_host_ts |= s.has_host_ts;
+                        } else {
+                            *src = None;
+                            *f = None;
+                        }
+                    } else {
+                        any_host_ts |= s.has_host_ts;
+                    }
+                }
+                self.has_host_ts = any_host_ts;
+            }
             return true;
         }
         let mut settled = true;
+        let mut any_host_ts = false;
         for (src, f) in self.srcs.iter_mut().zip(self.fences.iter_mut()) {
             let (Some(s), Some(fence)) = (*src, f.as_ref()) else {
                 continue;
@@ -211,6 +254,7 @@ impl FwWaits {
             /* A producer that failed between adopt() and settled() must never be dropped:
              * fall back to host waits so the consumer fails with ECANCELED. */
             if signalled && shim::fence_error(fence.raw()) < 0 {
+                any_host_ts |= s.has_host_ts;
                 settled = false;
                 continue;
             }
@@ -219,10 +263,16 @@ impl FwWaits {
                     *src = None;
                     *f = None;
                 }
-                FwSettle::Firmware => {}
-                FwSettle::Host => settled = false,
+                FwSettle::Firmware => {
+                    any_host_ts |= s.has_host_ts;
+                }
+                FwSettle::Host => {
+                    any_host_ts |= s.has_host_ts;
+                    settled = false;
+                }
             }
         }
+        self.has_host_ts = any_host_ts;
         settled
     }
 
@@ -360,8 +410,155 @@ impl FwWaits {
         self.srcs = [None; FW_WAITS];
         self.taken = [0; 2];
         self.adopted = false;
+        self.has_host_ts = false;
         Ok(())
     }
+}
+
+/// Maximum distinct foreign host-timestamp writer contexts retained inline per queue so
+/// `COMPUTE_CHANNELS_MAX (3) + RENDER_PAIRS_MAX (2) + FOREIGN_TS_MAX (3) == 8 == AURORA_OUT_CHILDREN`
+/// and `ForeignTsWriters` never allocates under `Queue::inner`.
+pub(crate) const FOREIGN_TS_MAX: usize = 3;
+
+/// Foreign producer fences adopted in firmware with `FwSource::has_host_ts` on this queue.
+///
+/// Retaining them lets a later query-accessing compute on this queue wait on the host before
+/// reading query memory written by the foreign producer's `write_hardirq()`, and including
+/// still-unsignalled foreign writers in this queue's visible output fences (`OutFence`) guarantees
+/// that neither a third queue nor a CPU waiter can observe this queue's completion before every
+/// adopted foreign producer's host timestamps have been written (even if this queue's slot retires
+/// ahead of the producer's slot in the IRQ slot walk).
+pub(crate) struct ForeignTsWriters {
+    fences: [Option<Fence>; FOREIGN_TS_MAX],
+}
+
+impl ForeignTsWriters {
+    pub(crate) const fn new() -> Self {
+        Self {
+            fences: [const { None }; FOREIGN_TS_MAX],
+        }
+    }
+
+    fn prune(&mut self) {
+        for slot in self.fences.iter_mut() {
+            if slot
+                .as_ref()
+                .is_some_and(|f| shim::fence_is_signaled(f.raw()))
+            {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Whether every still-unsignalled `has_host_ts` leaf fence in `fw_waits` fits into the
+    /// fixed inline capacity (pruning signalled writers first). Never allocates.
+    pub(crate) fn can_record(&mut self, fw_waits: &FwWaits) -> bool {
+        self.prune();
+        if !fw_waits.has_host_ts() {
+            return true;
+        }
+        let mut ctxs = [0u64; FOREIGN_TS_MAX];
+        let mut n = 0usize;
+        for f in self.fences.iter().flatten() {
+            let (ctx, _) = shim::fence_context_seqno(f.raw());
+            ctxs[n] = ctx;
+            n += 1;
+        }
+        for (src, fence) in fw_waits.srcs.iter().zip(fw_waits.fences.iter()) {
+            let (Some(s), Some(f)) = (*src, fence.as_ref()) else {
+                continue;
+            };
+            if !s.has_host_ts || shim::fence_is_signaled(f.raw()) {
+                continue;
+            }
+            let (ctx, _) = shim::fence_context_seqno(f.raw());
+            if ctxs[..n].contains(&ctx) {
+                continue;
+            }
+            if n >= FOREIGN_TS_MAX {
+                return false;
+            }
+            ctxs[n] = ctx;
+            n += 1;
+        }
+        true
+    }
+
+    fn insert(&mut self, f: &Fence) {
+        if shim::fence_is_signaled(f.raw()) {
+            return;
+        }
+        let (ctx, seqno) = shim::fence_context_seqno(f.raw());
+        let mut empty: Option<usize> = None;
+        for (idx, slot) in self.fences.iter_mut().enumerate() {
+            match slot {
+                Some(existing) => {
+                    let (ectx, eseq) = shim::fence_context_seqno(existing.raw());
+                    if ectx == ctx {
+                        if (seqno.wrapping_sub(eseq) as i64) > 0 {
+                            *existing = f.clone();
+                        }
+                        return;
+                    }
+                }
+                None if empty.is_none() => empty = Some(idx),
+                None => {}
+            }
+        }
+        if let Some(idx) = empty {
+            self.fences[idx] = Some(f.clone());
+        }
+    }
+
+    /// Record every still-unsignalled `has_host_ts` leaf fence held by `fw_waits` into the
+    /// inline array (capacity checked beforehand via [`Self::can_record`]).
+    pub(crate) fn record(&mut self, fw_waits: &FwWaits) {
+        if !fw_waits.has_host_ts() {
+            return;
+        }
+        self.prune();
+        for (src, fence) in fw_waits.srcs.iter().zip(fw_waits.fences.iter()) {
+            if let (Some(s), Some(f)) = (*src, fence.as_ref()) {
+                if s.has_host_ts {
+                    self.insert(f);
+                }
+            }
+        }
+    }
+
+    /// First still-pending foreign timestamp writer fence (pruning signalled ones lazily).
+    pub(crate) fn first_pending(&mut self) -> Option<Fence> {
+        self.prune();
+        self.fences.iter().flatten().next().cloned()
+    }
+
+    /// Snapshot every still-pending foreign timestamp writer fence (pruning signalled ones first)
+    /// so queue output fences cannot signal before adopted foreign host timestamps are written.
+    pub(crate) fn snapshot_pending(&mut self) -> [Option<Fence>; FOREIGN_TS_MAX] {
+        self.prune();
+        core::array::from_fn(|i| self.fences[i].clone())
+    }
+
+    /// Whether any foreign timestamp writer fence is still pending (pruning signalled ones lazily).
+    #[cfg(CONFIG_KUNIT)]
+    pub(crate) fn has_pending(&mut self) -> bool {
+        self.prune();
+        self.fences.iter().any(Option::is_some)
+    }
+}
+
+/// Whether a deferred kick's remaining commands allow adopting `has_host_ts` cross-queue firmware
+/// waits on the backlog worker: requires the originating KICK to have carried
+/// `DRM_AURORA_KICK_NO_QUERY_ACCESS` and every remaining compute command to carry
+/// `DRM_AURORA_COMPUTE_NO_QUERY_ACCESS`.
+pub(crate) fn deferred_no_query_access(kick_no_query_access: bool, cmds: &[DecodedCmd]) -> bool {
+    kick_no_query_access
+        && cmds.iter().all(|c| {
+            u32::from(c.pkt_type) != uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE
+                || (c.compute.compute_flags
+                    & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS)
+                    != 0
+        })
 }
 
 /// Whether every leaf of `f` that firmware cannot take yet is a kick another queue of VM `vm` keeps
@@ -370,7 +567,12 @@ impl FwWaits {
 /// ready fences, holding nothing, then waits for them in firmware ("the existing scheduler
 /// fence(s) become ready after actual publication, not GPU completion", `ready_fences`,
 /// `publication_waits`, g17/runtime/backend.rs:395-410). False, `out` as it was, for a host wait.
-pub(crate) fn publication_waits(f: &Fence, vm: u32, out: &mut KVec<Fence>) -> Result<bool> {
+pub(crate) fn publication_waits(
+    f: &Fence,
+    vm: u32,
+    no_query_access: bool,
+    out: &mut KVec<Fence>,
+) -> Result<bool> {
     let mut leaves: [Option<Fence>; FW_WAITS] = [const { None }; FW_WAITS];
     let Some(n) = shim::fence_leaves(f, &mut leaves) else {
         return Ok(false);
@@ -378,7 +580,9 @@ pub(crate) fn publication_waits(f: &Fence, vm: u32, out: &mut KVec<Fence>) -> Re
     let mut published: [Option<Fence>; FW_WAITS] = [const { None }; FW_WAITS];
     for (p, leaf) in published.iter_mut().zip(leaves[..n].iter().flatten()) {
         // SAFETY: `leaf` holds a reference.
-        if unsafe { fence::fw_source(leaf.raw()) }.is_some_and(|s| s.vm == vm) {
+        if unsafe { fence::fw_source(leaf.raw()) }
+            .is_some_and(|s| s.vm == vm && (!s.has_host_ts || no_query_access))
+        {
             continue;
         }
         match shim::out_published(leaf, vm) {
@@ -406,11 +610,13 @@ pub(crate) fn publication_waits(f: &Fence, vm: u32, out: &mut KVec<Fence>) -> Re
 /// cannot take, or whose kick a recovery since (`rgen`) may have killed, or a kick with no
 /// command left to carry it, becomes a host wait among `waits`.
 #[cfg(CONFIG_KUNIT)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn settle_inputs(
     inputs: &mut KVec<Fence>,
     waits: &mut KVec<Fence>,
     failed: &mut bool,
     carries: bool,
+    no_query_access: bool,
     fw_waits: &mut FwWaits,
     vm: u32,
     rgen: u64,
@@ -421,6 +627,7 @@ pub(crate) fn settle_inputs(
         failed,
         if carries { FW_WAITS } else { 0 },
         None,
+        no_query_access,
         fw_waits,
         vm,
         rgen,
@@ -439,6 +646,7 @@ pub(crate) fn settle_inputs_max(
     failed: &mut bool,
     max_waits: usize,
     own_qid: Option<u32>,
+    no_query_access: bool,
     fw_waits: &mut FwWaits,
     vm: u32,
     rgen: u64,
@@ -454,14 +662,14 @@ pub(crate) fn settle_inputs_max(
     if max_waits > 0 {
         let before = waits.len();
         for f in inputs.iter() {
-            publication_waits(f, vm, waits)?;
+            publication_waits(f, vm, no_query_access, waits)?;
         }
         if waits.len() > before {
             return Ok(());
         }
         let mut taken = true;
         for f in inputs.iter() {
-            taken &= fw_waits.adopt(f, vm);
+            taken &= fw_waits.adopt(f, vm, no_query_access);
         }
         if taken
             && fw_waits.settled(true, 0, rgen)
@@ -559,11 +767,23 @@ const COMPUTE_CHANNELS_MAX: usize = 3;
 /// Render pairs one queue holds at most (stock `RENDER_PAIRS_MAX`, hw/t8140.rs:445).
 const RENDER_PAIRS_MAX: usize = 2;
 /// The fences a kick's out-syncs cover: the newest command of each compute channel and of each
-/// render pair (`AURORA_OUT_CHILDREN` in shim.c).
-const OUT_LEAVES: usize = COMPUTE_CHANNELS_MAX + RENDER_PAIRS_MAX;
+/// render pair, plus any still-pending adopted foreign host-timestamp writers
+/// (`AURORA_OUT_CHILDREN` in shim.c).
+const OUT_LEAVES: usize = COMPUTE_CHANNELS_MAX + RENDER_PAIRS_MAX + FOREIGN_TS_MAX;
+const _: () = assert!(OUT_LEAVES == 8);
 /// Compute kicks of a queue in flight on its channels before a new kick may run beside them on
 /// another channel (stock `SIBLING_MIN_IN_FLIGHT`, g17/pairs.rs:115-125).
 const SIBLING_MIN_IN_FLIGHT: usize = 2;
+
+/// A cost estimate can replace the history test, never a dependency,
+/// visibility, queue depth or capacity check.
+pub(crate) fn compute_spread(cost: u32, sustained: bool) -> bool {
+    match cost {
+        ring::COST_LIGHT => false,
+        ring::COST_HEAVY => true,
+        _ => sustained,
+    }
+}
 
 /// The compute channel of a queue a kick runs on, as stock picks it (`compute_direct`,
 /// g17/runtime.rs:4040-4090), from each channel's commands in flight and the order it last took
@@ -670,6 +890,69 @@ fn render_covered(cmd: &ring::DecodedCmd) -> bool {
     cmd.render.ta_prior_render != 0 || cmd.render.frag_prior_render != 0
 }
 
+/// The newest earlier render sequence `cmd` depends on (0 for none).
+fn render_prefix_target(cmd: &DecodedCmd) -> u64 {
+    let r = &cmd.render;
+    let back = match (r.ta_prior_render, r.frag_prior_render) {
+        (0, 0) => return 0,
+        (a, 0) | (0, a) => a,
+        (a, b) => a.min(b),
+    };
+    cmd.rseq.saturating_sub(back)
+}
+
+/// Whether two renders `cmds[i]` and `cmds[j]` (`i < j`) in one admitted batch have no
+/// inter-member dependency (direct or compute-mediated) and disjoint attachments.
+fn renders_independent(cmds: &[DecodedCmd], i: usize, j: usize) -> bool {
+    let (a, b) = (&cmds[i], &cmds[j]);
+    if render_prefix_target(b) >= a.rseq {
+        return false;
+    }
+    let fa = Footprint::of(a);
+    let fb = Footprint::of(b);
+    if render_covered(b) {
+        match (fa.as_ref(), fb.as_ref()) {
+            (Some(fa), Some(fb)) if !fa.overlaps(fb) => {}
+            _ => return false,
+        }
+    } else if let (Some(fa), Some(fb)) = (fa.as_ref(), fb.as_ref()) {
+        if fa.overlaps(fb) {
+            return false;
+        }
+    }
+    let (ta_c, frag_c) = ring::render_compute_targets(b);
+    if let Some(comp_t) = ta_c.max(frag_c) {
+        let compute_dep = cmds[i + 1..j].iter().any(|c| {
+            c.cseq <= comp_t && ring::render_target(c).is_some_and(|t| t >= a.rseq)
+        });
+        if compute_dep {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether render `cmds[ci]` belongs to an independent multi-render burst in `cmds` (sharing a
+/// common prior render or carrying no inter-member dependency, with disjoint attachments),
+/// eligible to spread across an already-bound sibling render pair even when `sustained()` is
+/// false.
+pub(crate) fn independent_render_burst(cmds: &[DecodedCmd], ci: usize) -> bool {
+    let render_ty = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+    if cmds.get(ci).is_none_or(|c| c.pkt_type != render_ty) {
+        return false;
+    }
+    for (other, c) in cmds.iter().enumerate() {
+        if other == ci || c.pkt_type != render_ty {
+            continue;
+        }
+        let (i, j) = if other < ci { (other, ci) } else { (ci, other) };
+        if renders_independent(cmds, i, j) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Renders a busy pair of a queue running sustained heavy renders holds before its next render goes
 /// to the queue's idle pair (stock `SIBLING_BACKLOG`, g17/pairs.rs:180-183).
 const RENDER_SIBLING_BACKLOG: usize = 1;
@@ -678,6 +961,9 @@ const RENDER_SIBLING_BACKLOG: usize = 1;
 /// g17/queue/admission.rs:357-470). `pairs` holds, for each pair of the queue (its own first), its
 /// renders in flight, the order it last took a render in (0: never) and whether it runs sustained
 /// heavy renders; a second pair claimed but not bound yet is idle with order 0.
+/// - With `spread` (an independent render burst on an already-bound sibling pair, and no
+///   overlapping `join`), pick the least loaded pair (oldest order on ties) so independent
+///   bursts run in parallel across both pairs even when `sustained()` was cleared by short renders.
 /// - With two pairs, a busy pair below `depth` takes the render: the most loaded, or, once a pair
 ///   runs sustained heavy renders, the least loaded while it holds at most
 ///   `RENDER_SIBLING_BACKLOG`.
@@ -691,6 +977,7 @@ pub(crate) fn render_pair(
     pairs: &[(usize, u64, bool)],
     depth: usize,
     join: Option<usize>,
+    spread: bool,
 ) -> usize {
     if let Some(p) = join.filter(|&p| p < pairs.len()) {
         if pairs[p].0 < depth {
@@ -702,6 +989,13 @@ pub(crate) fn render_pair(
             .filter(|&(i, q)| i != p && q.0 < depth)
             .min_by_key(|&(i, q)| (q.0, u64::MAX - q.1, i))
             .map_or(p, |(i, _)| i);
+    }
+    if spread && pairs.len() > 1 {
+        return pairs
+            .iter()
+            .enumerate()
+            .min_by_key(|&(i, p)| (p.0, p.1, i))
+            .map_or(0, |(i, _)| i);
     }
     let busy = || {
         pairs
@@ -1475,6 +1769,8 @@ struct OutputAnchor {
     index: usize,
     /// Previous anchor point and a non-chain fence shared by the other outputs.
     scope: Option<(Fence, shim::OutFence)>,
+    /// Preallocated completion tracker node for `drm_aurora_queue_progress.completed_timeline`.
+    tl_node: Option<shim::TimelineNode>,
 }
 
 #[derive(Default)]
@@ -5916,14 +6212,45 @@ impl Drop for SksmRenderGraph {
     }
 }
 
+/// Peak PB page threshold (75% of the initial `cmd::M5_TVB_BLOCKS` heap) that latches sticky
+/// promotion to 77 blocks for both render pairs on the queue.
+pub(crate) const M5_TVB_PROMOTE_THRESHOLD_PAGES: u32 =
+    ((cmd::M5_TVB_BLOCKS * cmd::M5_PB_BLOCK_PAGES) * 3 / 4) as u32;
+/// First large render pixel count (>= 1920x1080) that proactively latches M5 TVB promotion
+/// so both render pairs promote cleanly at their next drained window before partial renders hit.
+pub(crate) const M5_TVB_LARGE_RENDER_PIXELS: u64 = 1920 * 1080;
+
+/// Whether a render or its pair's peak PB page counter should latch the queue's sticky
+/// `want_tvb_promote` flag on M5.
+pub(crate) const fn m5_tvb_should_latch(peak_pages: u32, width_px: u32, height_px: u32) -> bool {
+    peak_pages >= M5_TVB_PROMOTE_THRESHOLD_PAGES
+        || (width_px as u64) * (height_px as u64) >= M5_TVB_LARGE_RENDER_PIXELS
+}
+
+/// Whether an M5 render pair should promote its TVB from `cmd::M5_TVB_BLOCKS` to 77 blocks right
+/// now: short-circuits cheap CPU guards (including `submitted != 0` so a fresh graph whose
+/// initial `[32, 32, 0, 1]` reset bit has not yet cleared never enters the retry backoff) before
+/// evaluating `deferred` or touching firmware cache lines via `drained`.
+pub(crate) fn m5_tvb_should_promote(
+    want: bool,
+    promoted: bool,
+    submitted: u64,
+    in_flight: usize,
+    deferred: impl FnOnce() -> bool,
+    drained: impl FnOnce() -> bool,
+) -> bool {
+    want && !promoted && submitted != 0 && in_flight == 0 && !deferred() && drained()
+}
+
 impl KickOutputs {
-    fn attach(&mut self, fence: Fence) -> Result {
+    fn attach(&mut self, fence: Fence, timeline: Option<&shim::ProgressTimeline>) -> Result {
         attach_out_syncs(
             &mut self.stack,
             self.len,
             core::mem::take(&mut self.heap),
             self.anchor.take(),
             fence,
+            timeline,
         )
     }
 }
@@ -5936,9 +6263,13 @@ fn attach_out_syncs(
     mut heap_out: KVec<OutSync>,
     anchor: Option<OutputAnchor>,
     final_fence: Fence,
+    timeline: Option<&shim::ProgressTimeline>,
 ) -> Result {
     let anchor_idx = anchor.as_ref().map(|a| a.index);
-    let scope = anchor.and_then(|a| a.scope);
+    let (scope, tl_node) = match anchor {
+        Some(a) => (a.scope, a.tl_node),
+        None => (None, None),
+    };
     if let Some(aidx) = anchor_idx {
         let slot_ref = if aidx < stack_out_len {
             stack_out[aidx].as_mut().ok_or(EINVAL)?
@@ -5948,6 +6279,9 @@ fn attach_out_syncs(
         let (ref obj, _, point, ref mut chain_opt) = *slot_ref;
         if let Some(chain) = chain_opt.take() {
             obj.add_point(chain, &final_fence, point);
+        }
+        if let (Some(tl), Some(node)) = (timeline, tl_node) {
+            tl.arm_syncobj(node, obj, &final_fence, point);
         }
     }
 
@@ -6068,6 +6402,14 @@ struct QueueInner {
     /// Where the queue's newest published renders landed, by number, for the compute commands
     /// that wait for one of them (`ring::render_target`).
     render_log: RenderLog,
+    /// The compute commands taken from the ring, published or kept: the number of the newest
+    /// (`DecodedCmd::cseq`).
+    ring_computes: u64,
+    /// The number of the newest compute published; every compute before it is published too.
+    computes_published: u64,
+    /// Where the queue's newest published compute commands landed, by number, for renders that
+    /// wait on exact compute prefixes (`DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR`).
+    comp_log: ComputeLog,
     /// The compute QID counts against the owning file's share of queues.
     qid_claim: Option<QuotaClaim>,
     /// The render graph counts against the owning file's share of SKSM render graphs.
@@ -6086,6 +6428,8 @@ struct QueueInner {
     render_live_seq: u64,
     pending_render_ts: bool,
     pending_comp_ts: bool,
+    /// Foreign `has_host_ts` producer fences adopted in firmware on this queue (`ForeignTsWriters`).
+    foreign_ts_writers: ForeignTsWriters,
     /// The KICKs `keep` kept: the last one's place in the backlog (`shim::out_keep`).
     kept_seq: u64,
     last_sksm_reset_gen: u64,
@@ -6118,6 +6462,10 @@ struct QueueInner {
     lane_done: [u64; LANES],
     /// Publishes them (`backlog_work`); set once the queue exists, taken when it goes.
     worker: Option<shim::Backlog>,
+    /// Sticky queue-wide latch for M5 TVB promotion (`cmd::M5_TVB_BLOCKS` -> 77 blocks) once peak
+    /// PB pages reaches 75% of the initial heap or a large render is seen, so both render pairs
+    /// promote at their next drained window without waiting for a `% 8 == 0` coincidence.
+    want_tvb_promote: bool,
     ring_vmap_ptr: *mut u8,
     progress_vmap_ptr: *mut uapi::drm_aurora_queue_progress,
 }
@@ -6167,11 +6515,13 @@ impl QueueInner {
         }
     }
 
-    /// `cmd`, taken from the ring, is committed, published or kept: a render's number is taken
-    /// (`ring::number`).
+    /// `cmd`, taken from the ring, is committed, published or kept: its render or compute
+    /// sequence number is taken (`ring::number`).
     fn took(&mut self, cmd: &DecodedCmd) {
         if cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16 {
             self.ring_renders = cmd.rseq;
+        } else if cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16 {
+            self.ring_computes = cmd.cseq;
         }
     }
 
@@ -6179,6 +6529,12 @@ impl QueueInner {
     fn published_render(&mut self, cmd: &DecodedCmd, mark: RenderMark) {
         self.render_log.note(mark);
         self.renders_published = self.renders_published.max(cmd.rseq);
+    }
+
+    /// Compute `cmd` is published, landing at `mark` (`ComputeLog`).
+    fn published_compute(&mut self, cmd: &DecodedCmd, mark: ComputeMark) {
+        self.comp_log.note(mark);
+        self.computes_published = self.computes_published.max(cmd.cseq);
     }
 
     /// The ring consumed through `to`.
@@ -6315,6 +6671,9 @@ pub(crate) struct Queue {
     quota: Arc<FileQuota>,
     _ring_vmap: kernel::drm::gem::shmem::VMapOwned<gem::AuroraGemData, 0>,
     _progress_vmap: kernel::drm::gem::shmem::VMapOwned<gem::AuroraGemData, PAGE_SIZE>,
+    /// Cumulative `completed_timeline` publisher into `_progress_vmap`; detached in `PinnedDrop`
+    /// before `_progress_vmap` is unmapped.
+    progress_timeline: shim::ProgressTimeline,
     pub(crate) stamp_slot: Arc<StampSlot>,
     pub(crate) render_stamp_slot: Arc<StampSlot>,
     /// Ended with EIO: the failure a failed kick's out-syncs carry (`failed_fence`), allocated
@@ -6357,7 +6716,7 @@ pub(crate) enum KeepReason {
     Room = 9,
     /// Another VM's Classic work holding the slot.
     ClassicSlot = 10,
-    /// A replayed command whose producer has not ended.
+    /// A replay waiting for its producer, or a render waiting for compute republication.
     Replay = 11,
 }
 
@@ -6530,6 +6889,9 @@ struct Deferred {
     /// An input ended with an error: its commands are cancelled (ECANCELED), as stock cancels a
     /// job whose input failed (g16/queue.rs:33-35).
     failed: bool,
+    /// Whether the originating KICK carried `DRM_AURORA_KICK_NO_QUERY_ACCESS`, so the backlog
+    /// worker's `settle_inputs` matches the ioctl path consistently.
+    no_query_access: bool,
     cmds: KVec<DecodedCmd>,
     /// Its first command not published yet.
     next: usize,
@@ -6747,12 +7109,15 @@ impl RenderLog {
     /// What a compute command waiting for render `target` and every render before it waits for on
     /// render pair `pair`: the greatest kick there of the renders numbered up to `target` (a
     /// replay's comes after the renders before it), nothing when none ran there, or the pair's
-    /// newest once the log has let renders go.
+    /// newest once the log has let renders go. Stale slots whose `seq + RENDER_LOG <= newest`
+    /// (left behind by a skipped/cancelled sequence hole) are ignored so eviction falls back to
+    /// `Through::Newest`.
     pub(crate) fn through(&self, target: u64, pair: usize) -> Through {
+        let floor = self.newest.saturating_sub(RENDER_LOG as u64);
         let at = self
             .marks
             .iter()
-            .filter(|m| m.seq != 0 && m.seq <= target && usize::from(m.pair) == pair)
+            .filter(|m| m.seq > floor && m.seq <= target && usize::from(m.pair) == pair)
             .max_by_key(|m| m.kick);
         match at {
             Some(m) => Through::At(*m),
@@ -6771,6 +7136,197 @@ pub(crate) fn fs_kick_through(last: Option<(u32, u64)>, through: Through) -> Opt
         Through::At(m) => last.map(|(qid, ts)| (qid, ts.min(m.kick))),
         Through::Newest => last,
     }
+}
+
+/// Why a render must stay on the host for its compute prefix.
+pub(crate) fn render_compute_hold(
+    cmd: &DecodedCmd,
+    published: u64,
+    replay_from: Option<u64>,
+) -> Option<KeepReason> {
+    let (ta, frag) = ring::render_compute_targets(cmd);
+    let target = ta.max(frag)?;
+    if target > published {
+        // Keep the normal lane dependency even if a replay is ahead of it.
+        Some(KeepReason::Barrier)
+    } else if replay_from.is_some_and(|first| target >= first) {
+        Some(KeepReason::Replay)
+    } else {
+        None
+    }
+}
+
+/// The newest published compute commands of a queue a `ComputeLog` holds.
+pub(crate) const COMPUTE_LOG: usize = 128;
+
+/// Where a published compute command landed (`ComputeLog`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ComputeMark {
+    /// Its number in the queue's ring order (`DecodedCmd::cseq`), from 1.
+    pub(crate) seq: u64,
+    /// SKSM: its compute kick timestamp.
+    pub(crate) kick: u64,
+    /// SKSM: its stamp in its channel's slot, which names its fence.
+    pub(crate) stamp: u64,
+    /// The compute channel it ran on.
+    pub(crate) ch: u8,
+}
+
+impl ComputeMark {
+    const EMPTY: Self = Self {
+        seq: 0,
+        kick: 0,
+        stamp: 0,
+        ch: 0,
+    };
+}
+
+/// What a render stage waiting for a compute command and every compute before it waits for on one
+/// compute channel (`ComputeLog::through`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompThrough {
+    /// No such compute ran on the channel.
+    Nothing,
+    /// The newest landing of those computes on the channel.
+    At(ComputeMark),
+    /// Some may be older than the log holds: the channel's newest compute stands in.
+    Newest,
+}
+
+/// The newest `COMPUTE_LOG` published compute commands of a queue by number, each where it landed,
+/// so that a render's TA and fragment stages wait in firmware only through the exact compute
+/// prefixes named by `ta_prior_compute` and `frag_prior_compute`. Allocated once with the queue.
+pub(crate) struct ComputeLog {
+    /// By number modulo `COMPUTE_LOG`; number 0 is an empty entry.
+    marks: KVec<ComputeMark>,
+    /// The newest number noted.
+    newest: u64,
+}
+
+impl ComputeLog {
+    pub(crate) fn new() -> Result<Self> {
+        let mut marks = KVec::with_capacity(COMPUTE_LOG, GFP_KERNEL)?;
+        for _ in 0..COMPUTE_LOG {
+            marks
+                .push_within_capacity(ComputeMark::EMPTY)
+                .map_err(|_| ENOMEM)?;
+        }
+        Ok(Self { marks, newest: 0 })
+    }
+
+    /// The compute numbered `m.seq` landed at `m`; a replay lands again. An entry never goes back
+    /// to an older number.
+    pub(crate) fn note(&mut self, m: ComputeMark) {
+        if m.seq == 0 {
+            return;
+        }
+        let i = (m.seq % COMPUTE_LOG as u64) as usize;
+        if let Some(e) = self.marks.get_mut(i).filter(|e| e.seq <= m.seq) {
+            *e = m;
+        }
+        self.newest = self.newest.max(m.seq);
+    }
+
+    /// A compute packet already owns its sequence number. Unlike a render
+    /// it counts back from the preceding sequence. A full join needs no scan.
+    pub(crate) fn compute_prior(&self, seq: u64, back: u64, ch: usize) -> CompThrough {
+        if back == 1 {
+            return CompThrough::Newest;
+        }
+        match ring::compute_target(back, seq.saturating_sub(1)) {
+            Some(target) => self.through(target, ch),
+            None => CompThrough::Nothing,
+        }
+    }
+
+    /// What a render waiting through compute `target` waits for on compute channel `ch`: the
+    /// greatest kick there of computes numbered up to `target`, nothing when none ran there, or
+    /// the channel's newest once older computes have been evicted. Stale slots whose
+    /// `seq + COMPUTE_LOG <= newest` (left behind by a skipped/cancelled sequence hole) are
+    /// ignored so eviction falls back to `CompThrough::Newest`.
+    pub(crate) fn through(&self, target: u64, ch: usize) -> CompThrough {
+        let floor = self.newest.saturating_sub(COMPUTE_LOG as u64);
+        let at = self
+            .marks
+            .iter()
+            .filter(|m| m.seq > floor && m.seq <= target && usize::from(m.ch) == ch)
+            .max_by_key(|m| m.kick);
+        match at {
+            Some(m) => CompThrough::At(*m),
+            None if self.newest > COMPUTE_LOG as u64 => CompThrough::Newest,
+            None => CompThrough::Nothing,
+        }
+    }
+}
+
+/// The compute kick a render stage waits for on a compute channel whose newest is `last`, for
+/// `through` (`ComputeLog::through`): never a later kick than `last`, which a GPU recovery leaves
+/// as the newest kick still running.
+pub(crate) fn comp_kick_through(
+    last: Option<(u32, u64)>,
+    through: CompThrough,
+) -> Option<(u32, u64)> {
+    match through {
+        CompThrough::Nothing => None,
+        CompThrough::At(m) => last.map(|(qid, ts)| (qid, ts.min(m.kick))),
+        CompThrough::Newest => last,
+    }
+}
+
+/// Resolve a render's exact per-stage compute dependencies into `ta_out` and `fs_out`.
+///
+/// When `promote_frag_to_ta` is true (unconditionally on M5), `frag_target` is always promoted
+/// onto `ta_out` (`ta_target.max(frag_target)`) so a partial render triggered during tiling
+/// cannot start a fragment pass before its fragment-stage compute dependency completes (R1/R8),
+/// while still narrowing each channel's wait to the exact compute prefix instead of the newest
+/// compute kick on that channel. On G17P (`promote_frag_to_ta == false`), `ta_out` takes
+/// `comp_log.through(ta_target, ch)` and (when `frag_target > ta_target`) `fs_out` takes only
+/// the channels where `comp_log.through(frag_target, ch)` advances past what `ta_out` already
+/// waits for.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_render_compute_deps(
+    comp_log: &ComputeLog,
+    prior_comp_kicks: &[Option<(u32, u64)>; COMPUTE_CHANNELS_MAX],
+    ta_target: Option<u64>,
+    frag_target: Option<u64>,
+    promote_frag_to_ta: bool,
+    dep_class: u64,
+    ta_out: &mut [(u32, u64, u64)],
+    fs_out: &mut [(u32, u64, u64)],
+) -> (usize, usize) {
+    let eff_ta = if promote_frag_to_ta {
+        ta_target.max(frag_target)
+    } else {
+        ta_target
+    };
+    let mut ta_n = 0usize;
+    let mut fs_n = 0usize;
+    for (ch, &last) in prior_comp_kicks.iter().enumerate() {
+        let Some((qid, latest_ts)) = last else {
+            continue;
+        };
+        let ta_kick =
+            eff_ta.and_then(|t| comp_kick_through(Some((qid, latest_ts)), comp_log.through(t, ch)));
+        if let Some((cqid, cts)) = ta_kick {
+            if let Some(slot) = ta_out.get_mut(ta_n) {
+                *slot = (cqid, cts, dep_class);
+                ta_n += 1;
+            }
+        }
+        if !promote_frag_to_ta && frag_target > ta_target {
+            if let Some((cqid, cts)) = frag_target
+                .and_then(|t| comp_kick_through(Some((qid, latest_ts)), comp_log.through(t, ch)))
+            {
+                if ta_kick.is_none_or(|(_, tk)| cts > tk) {
+                    if let Some(slot) = fs_out.get_mut(fs_n) {
+                        *slot = (cqid, cts, dep_class);
+                        fs_n += 1;
+                    }
+                }
+            }
+        }
+    }
+    (ta_n, fs_n)
 }
 
 /// The newest kick `last` (a QID and its kick timestamp) of a compute channel or render pair that a
@@ -7000,7 +7556,7 @@ const REPLAY_STALL_NS: u64 = 10_000_000_000;
 
 /// What a pass over the backlog left (`Queue::kick_core`).
 enum Next {
-    /// The kick, or the backlog's oldest kick, published.
+    /// The kick finished or made progress. Select a lane again before sleeping.
     Done,
     /// The backlog is empty.
     Idle,
@@ -7015,6 +7571,18 @@ enum Next {
     /// or a queue to close for its open client waits for the firmware's recovery to end
     /// (`Queue::close_for_open_client`): look again `ABANDON_GRACE_NS` later.
     Later,
+}
+
+/// What the worker should do after putting a blocked part back with its gate.
+fn blocked_next(blocker: Option<&Fence>, reason: KeepReason, advanced_replay: bool) -> Next {
+    match blocker {
+        // Republishing a prefix can release a render. The compute part keeps its gate,
+        // so selecting lanes again without further progress still waits on that fence.
+        Some(_) if advanced_replay => Next::Done,
+        Some(f) => Next::Wait(f.clone()),
+        None if reason == KeepReason::Replay => Next::Done,
+        None => Next::Retry,
+    }
 }
 
 /// Which close took a queue's firmware state (`QueueInner::take_held`). Only the first does, as
@@ -7485,7 +8053,13 @@ impl Queue {
         } else {
             None
         };
+        // SAFETY: `prog_ptr` is pinned by `progress_vmap` for the lifetime of `Queue`, and
+        // `progress_timeline.detach()` runs in `PinnedDrop::drop` before `progress_vmap` drops.
+        let progress_timeline =
+            unsafe { shim::ProgressTimeline::new(&raw mut (*prog_ptr).completed_timeline) }
+                .ok_or(ENOMEM)?;
         let render_log = RenderLog::new()?;
+        let comp_log = ComputeLog::new()?;
         let qid = fw.alloc_qid()?;
         let (event_id, mut classic_comp, user_stamp_cpu, stamp_base) = if spec.is_classic() {
             let pipe = match fw.checkout_classic_comp_pipe(qid) {
@@ -7581,6 +8155,7 @@ impl Queue {
                 quota,
                 _ring_vmap: ring_vmap,
                 _progress_vmap: progress_vmap,
+                progress_timeline,
                 stamp_slot,
                 render_stamp_slot,
                 failed,
@@ -7602,6 +8177,9 @@ impl Queue {
                     ring_renders: 0,
                     renders_published: 0,
                     render_log,
+                    ring_computes: 0,
+                    computes_published: 0,
+                    comp_log,
                     qid_claim: Some(qid_claim),
                     sksm_render_claim: None,
                     last_was_compute: true,
@@ -7612,6 +8190,7 @@ impl Queue {
                     render_live_seq: 0,
                     pending_render_ts: false,
                     pending_comp_ts: false,
+                    foreign_ts_writers: ForeignTsWriters::new(),
                     kept_seq: 0,
                     last_sksm_reset_gen: 0,
                     classic_room_since: None,
@@ -7627,6 +8206,7 @@ impl Queue {
                     lane_seq: [1; LANES],
                     lane_done: [0; LANES],
                     worker: None,
+                    want_tvb_promote: false,
                     ring_vmap_ptr: ring_ptr,
                     progress_vmap_ptr: prog_ptr,
                 }),
@@ -8232,6 +8812,7 @@ impl Queue {
                 ddev,
                 file,
                 args.prod_bytes,
+                args.flags,
                 inputs,
                 signals,
                 &mut outputs,
@@ -8269,6 +8850,7 @@ impl Queue {
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         file: &kernel::drm::File<AuroraFile>,
         prod_bytes: u32,
+        kick_flags: u64,
         in_syncs: &[uapi::drm_aurora_sync],
         out_syncs: &[uapi::drm_aurora_sync],
         outputs: &mut KickOutputs,
@@ -8372,6 +8954,9 @@ impl Queue {
         let mut waits: KVec<Fence> = KVec::new();
         let mut inputs: KVec<Fence> = KVec::new();
         let firmware_cross_waits = self.spec.firmware_cross_waits();
+        let no_query_access =
+            (kick_flags & u64::from(uapi::drm_aurora_kick_flags_DRM_AURORA_KICK_NO_QUERY_ACCESS))
+                != 0;
         /* No in-fence (`heap_wait` fills only behind a full `stack_wait`): nothing to sort. */
         let in_fences = if stack_wait_len == 0 {
             &[][..]
@@ -8383,11 +8968,14 @@ impl Queue {
             if signaled && shim::fence_error(f.raw()) == 0 {
                 continue;
             }
-            if !signaled && firmware_cross_waits && fw_waits.adopt(f, self.vm.id) {
+            if !signaled
+                && firmware_cross_waits
+                && fw_waits.adopt(f, self.vm.id, no_query_access)
+            {
                 continue;
             }
             let sorted = if !signaled && firmware_cross_waits {
-                publication_waits(f, self.vm.id, &mut waits)
+                publication_waits(f, self.vm.id, no_query_access, &mut waits)
             } else {
                 Ok(false)
             };
@@ -8414,6 +9002,7 @@ impl Queue {
         self.kick_core(
             ddev,
             Some((prod_bytes, file)),
+            no_query_access,
             &mut fw_waits,
             waits,
             inputs,
@@ -8504,11 +9093,21 @@ impl Queue {
             }
         }
 
+        let tl_node = if anchor_idx.is_some() {
+            Some(shim::TimelineNode::new().ok_or(ENOMEM)?)
+        } else {
+            None
+        };
+
         Ok(KickOutputs {
             stack: stack_out,
             len: stack_out_len,
             heap: heap_out,
-            anchor: anchor_idx.map(|index| OutputAnchor { index, scope }),
+            anchor: anchor_idx.map(|index| OutputAnchor {
+                index,
+                scope,
+                tl_node,
+            }),
             published: false,
         })
     }
@@ -8525,6 +9124,7 @@ impl Queue {
         &self,
         _ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         submission: Option<(u32, &kernel::drm::File<AuroraFile>)>,
+        kick_no_query_access: bool,
         fw_waits: &mut FwWaits,
         waits: KVec<Fence>,
         inputs: KVec<Fence>,
@@ -8546,6 +9146,24 @@ impl Queue {
         /* Phase 2: per-queue lock. Every pending packet is taken, `KICK_BATCH` decoded and
          * checked at a time before any of them commits. */
         let mut g = self.inner.lock();
+        /* G17P parks dropped computes at the front in publication order. Their old stamps
+         * are gone but their numbers still count as published. The first remaining one bounds
+         * the affected prefixes, including after a partial replay. The lock covers this batch. */
+        let replay_from = if self.spec.is_m5_family() || self.spec.is_classic() {
+            None
+        } else {
+            g.backlog[LANE_COMPUTE]
+                .first()
+                .filter(|d| !d.replay.is_empty())
+                .and_then(|d| d.cmds.get(d.next))
+                .map(|cmd| cmd.cseq)
+        };
+        let published = g.computes_published;
+        let waits_for_replay = |cmd: &DecodedCmd| {
+            replay_from.is_some()
+                && render_compute_hold(cmd, published, replay_from)
+                    == Some(KeepReason::Replay)
+        };
         /* The backlog's oldest kick, published here once nothing it waits for is pending. */
         let mut head: Option<Deferred> = None;
         let prod_bytes = match ring_prod {
@@ -8570,6 +9188,14 @@ impl Queue {
                     let Some(first) = backlog.first_mut() else {
                         continue;
                     };
+                    /* A replay reuses lane_done, so the ordinary after check cannot order it.
+                     * Let the compute lane run even for renders kept before the restart. */
+                    if replay_from.is_some()
+                        && lane == LANE_RENDER
+                        && first.cmds.get(first.next).is_some_and(waits_for_replay)
+                    {
+                        continue;
+                    }
                     if let Some((o, seq)) = first.after {
                         let ended = done.get(o).is_some_and(|d| *d >= seq);
                         if !ended && !empty.get(o).copied().unwrap_or(true) {
@@ -8600,12 +9226,15 @@ impl Queue {
                         0
                     };
                     let own_qid = if is_first_compute { g17p_own_qid } else { None };
+                    let no_query_access =
+                        deferred_no_query_access(first.no_query_access, &first.cmds[first.next..]);
                     if settle_inputs_max(
                         &mut first.inputs,
                         &mut first.waits,
                         &mut first.failed,
                         max_waits,
                         own_qid,
+                        no_query_access,
                         fw_waits,
                         self.vm.id,
                         self.fw.reset_generation(),
@@ -8622,8 +9251,9 @@ impl Queue {
                         g.part_ended(&failed_part);
                         let comp = self.compute_pending_of(&g);
                         let rend = self.render_pending_of(&g);
+                        let foreign = g.foreign_ts_writers.snapshot_pending();
                         drop(g);
-                        self.resolve_deferred(failed_part, comp, rend, Some(ENOMEM));
+                        self.resolve_deferred(failed_part, comp, rend, foreign, Some(ENOMEM));
                         return Ok(Next::Done);
                     }
                     if let Some(f) = first.pending_wait() {
@@ -8662,8 +9292,9 @@ impl Queue {
                     g.part_ended(&first);
                     let comp = self.compute_pending_of(&g);
                     let rend = self.render_pending_of(&g);
+                    let foreign = g.foreign_ts_writers.snapshot_pending();
                     drop(g);
-                    self.resolve_deferred(first, comp, rend, Some(ECANCELED));
+                    self.resolve_deferred(first, comp, rend, foreign, Some(ECANCELED));
                     return Ok(Next::Done);
                 }
                 /* A replay of a queue its owner closed is cancelled, and one not published
@@ -8684,8 +9315,9 @@ impl Queue {
                         g.part_ended(&first);
                         let comp = self.compute_pending_of(&g);
                         let rend = self.render_pending_of(&g);
+                        let foreign = g.foreign_ts_writers.snapshot_pending();
                         drop(g);
-                        self.resolve_deferred(first, comp, rend, Some(e));
+                        self.resolve_deferred(first, comp, rend, foreign, Some(e));
                         return Ok(Next::Done);
                     }
                 }
@@ -8739,6 +9371,7 @@ impl Queue {
         {
             let cons = g.cons_bytes;
             let saved_renders = g.ring_renders;
+            let saved_computes = g.ring_computes;
             let mut pkt_buf = core::mem::take(&mut g.pkt_buf);
             let why = if !waits.is_empty() {
                 KeepReason::Waits
@@ -8762,10 +9395,20 @@ impl Queue {
                     &mut pkt_buf,
                 )
                 .and_then(|()| {
-                    self.keep_parts(&mut g, plan, waits, inputs, prepared_ts, fw_waits, out)
+                    self.keep_parts(
+                        &mut g,
+                        plan,
+                        waits,
+                        inputs,
+                        prepared_ts,
+                        fw_waits,
+                        kick_no_query_access,
+                        out,
+                    )
                 });
             if kept.is_err() {
                 g.ring_renders = saved_renders;
+                g.ring_computes = saved_computes;
                 g.advance_cons(cons);
             }
             g.pkt_buf = pkt_buf;
@@ -8804,6 +9447,7 @@ impl Queue {
         let mut kick_render_scs = crate::rt::classic::Seeds::default();
         let kick_start_cons = g.cons_bytes;
         let kick_start_renders = g.ring_renders;
+        let kick_start_computes = g.ring_computes;
         let res: Result = (|| loop {
             cmds.clear();
             let mut tmp_cons = g.cons_bytes;
@@ -8815,8 +9459,10 @@ impl Queue {
                 }
                 drained = h.next + cmds.len() == h.cmds.len();
             }
-            /* Numbered from the renders taken so far: those of the batch that commit take them. */
+            /* Numbered from the renders and computes taken so far: those of the batch that
+             * commit take them. */
             let mut renders = g.ring_renders;
+            let mut computes = g.ring_computes;
             while let Some((mut cmd, is_nop)) = ring::read_next(
                 ring_view,
                 ring_mask,
@@ -8828,7 +9474,7 @@ impl Queue {
             )? {
                 self.plan_fits(&cmd)?;
                 if !is_nop {
-                    ring::number(&mut cmd, &mut renders);
+                    ring::number(&mut cmd, &mut renders, &mut computes);
                     cmds.push_within_capacity(cmd).map_err(|_| ENOMEM)?;
                     if cmds.len() == KICK_BATCH {
                         drained = false;
@@ -8896,19 +9542,20 @@ impl Queue {
                 if head.is_none() {
                     let lane = self.lane(cmd);
                     let o = LANES - 1 - lane;
-                    let crosses =
-                        self.crosses(&g, cmd) && plan.held.get(o).copied().unwrap_or(false);
-                    if plan.held.get(lane).copied().unwrap_or(false) || crosses {
-                        let after = if crosses {
+                    let hold = if plan.held.get(o).copied().unwrap_or(false) {
+                        self.cross_hold(&g, cmd, lane, replay_from)
+                    } else {
+                        None
+                    };
+                    if plan.held.get(lane).copied().unwrap_or(false) || hold.is_some() {
+                        // A replay is checked at dispatch. Ordering it after the lane's tail
+                        // could stall this render on a later, unrelated compute.
+                        let after = if hold == Some(KeepReason::Barrier) {
                             plan.after_other(lane, g.newest_seq(o))
                         } else {
                             None
                         };
-                        let why = if after.is_some() {
-                            KeepReason::Barrier
-                        } else {
-                            KeepReason::BehindEngine
-                        };
+                        let why = hold.unwrap_or(KeepReason::BehindEngine);
                         db.flush();
                         plan.keep(lane, cmd, None, (why, kick_index), after)?;
                         g.took(cmd);
@@ -8916,6 +9563,10 @@ impl Queue {
                         kick_index += 1;
                         continue 'cmds;
                     }
+                } else if waits_for_replay(cmd) {
+                    // The dependency starts partway through a kept batch. Keep only the suffix.
+                    blocked = Some((ci, tmp_cons, None, KeepReason::Replay));
+                    continue 'cmds;
                 }
                 /* A replay's command is published again under the fence it had, its
                  * republications counted and the watchdog's account of it kept
@@ -9061,9 +9712,12 @@ impl Queue {
                                 .zip(footprint.as_ref())
                                 .and_then(|(after, f)| self.render_overlap(&g, f, None, after))
                                 .map(|(pair, _, _)| pair);
+                            let spread =
+                                g.render_sibling.is_some() && independent_render_burst(&cmds, ci);
                             if let Some(pair) = self.pick_render_pair(
                                 &mut g,
                                 join,
+                                spread,
                                 ring_prod.is_some(),
                                 &mut unclaim_sibling,
                             ) {
@@ -9091,14 +9745,18 @@ impl Queue {
                     /* M5: the compute channel the kick runs on (`compute_channel`). Any sibling
                      * graph was pre-built outside `Queue::inner` in `prepare_kick_unlocked()`. */
                     let mut comp_ch = 0usize;
-                    if is_compute && !self.spec.is_classic() && self.spec.compute_channels() > 1 {
+                    let cost = cmd.compute.compute_flags & ring::COST_MASK;
+                    if is_compute
+                        && (cost != 0 || self.spec.compute_channels() > 1)
+                        && !g.sksm_siblings.is_empty()
+                    {
                         let visible = cmd.compute.compute_flags
                             & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
                             != 0;
                         let fans_out = cmd.compute.prior_compute == 0
                             && (!self.spec.compute_visible_completion() || visible)
                             && !fw_waits.primary_pending(prep_rgen)
-                            && self.stamp_slot.sustained();
+                            && compute_spread(cost, self.stamp_slot.sustained());
                         let bound = 1 + g.sksm_siblings.len();
                         let mut chans = [(0usize, 0u64); COMPUTE_CHANNELS_MAX];
                         chans[0] = (self.stamp_slot.in_flight(), g.comp_order[0]);
@@ -9244,11 +9902,16 @@ impl Queue {
                                 }
                             }
                         }
+                        if let Some(ff) = g.foreign_ts_writers.first_pending() {
+                            blocked = Some((ci, tmp_cons, Some(ff), KeepReason::TsBarrier));
+                            continue 'cmds;
+                        }
                     }
 
                     /* An in-fence firmware was to wait for whose kick a recovery may have killed,
                      * or whose producer failed before publication, or a G17P command that cannot
-                     * represent every firmware producer fence: fall back to host waits via the
+                     * represent every firmware producer fence, or a host-timestamp-tagged source
+                     * meeting a query-accessing compute command: fall back to host waits via the
                      * backlog worker. */
                     let channel = if is_compute { comp_ch } else { rend_pair };
                     let can_fw_wait = if is_compute {
@@ -9270,10 +9933,24 @@ impl Queue {
                                 fw_waits.live_foreign_count(g17p_own_qid),
                                 local_render_prod,
                             );
+                        let host_ts_blocked = is_compute && query_access && fw_waits.has_host_ts();
                         if (!can_fw_wait && fw_waits.has_pending())
-                            || (can_fw_wait && (!settled || !representable))
+                            || (can_fw_wait && (!settled || !representable || host_ts_blocked))
                         {
                             blocked = Some((ci, tmp_cons, None, KeepReason::FwSettle));
+                            continue 'cmds;
+                        }
+                        if can_fw_wait
+                            && fw_waits.has_host_ts()
+                            && !g.foreign_ts_writers.can_record(fw_waits)
+                        {
+                            /* Wait on one pending foreign timestamp writer until an inline
+                             * slot opens so no writer dependency is ever dropped. */
+                            let gate = g
+                                .foreign_ts_writers
+                                .first_pending()
+                                .or_else(|| fw_waits.first_host_ts_fence());
+                            blocked = Some((ci, tmp_cons, gate, KeepReason::TsBarrier));
                             continue 'cmds;
                         }
                     }
@@ -9948,6 +10625,7 @@ impl Queue {
                                 Some(k) => self.fw.classic_scs_bind(k, &manager, &fence),
                                 None => self.fw.classic_base_bind(&manager, &fence),
                             };
+                            g.computes_published = g.computes_published.max(cmd.cseq);
                             g.last_was_compute = true;
                             fence
                         } else {
@@ -9963,17 +10641,26 @@ impl Queue {
                             /* Stock's `parent_retired` (`g17/queue/compute.rs:3355-3360`): no
                              * compute command of the channel is left in flight. */
                             let parent_retired = comp_slot.in_flight() == 0;
-                            /* A kick with a barrier on the queue's earlier compute, which runs on
-                             * the primary, waits for the newest kick of every other channel still
-                             * in flight (stock `compute_direct`, g17/runtime.rs:4090-4126), in the
-                             * completion class (`explicit_dependency`,
-                             * g17/fw/m5/compute.rs:40-46). */
+                            /* A dependent compute stays on the primary, which orders its
+                             * own kicks. Join the last producer through the requested prefix
+                             * on each other channel. Only visible kicks can run there. */
                             let mut chan_deps = [(0u32, 0u64, 0u64); COMPUTE_CHANNELS_MAX];
                             let mut chan_deps_len = 0;
-                            if cmd.compute.prior_compute != 0 {
-                                for (ch, sib) in g.sksm_siblings.iter().enumerate() {
-                                    if let (Some((q, ts)), true) =
-                                        (g.last_comp_kick[ch + 1], sib.slot.in_flight() > 0)
+                            let back = cmd.compute.prior_compute;
+                            if back != 0 {
+                                for (i, sib) in g.sksm_siblings.iter().enumerate() {
+                                    if sib.slot.in_flight() == 0 {
+                                        continue;
+                                    }
+                                    let ch = i + 1;
+                                    let through = g.comp_log.compute_prior(cmd.cseq, back, ch);
+                                    if let CompThrough::At(m) = through {
+                                        if m.stamp <= sib.slot.retired_lockless() {
+                                            continue;
+                                        }
+                                    }
+                                    if let Some((q, ts)) =
+                                        comp_kick_through(g.last_comp_kick[ch], through)
                                     {
                                         chan_deps[chan_deps_len] = (q, ts, DEP_COMPLETION);
                                         chan_deps_len += 1;
@@ -10217,12 +10904,13 @@ impl Queue {
                                 .copy_from_slice(&chan_deps[..chan_deps_len]);
                             comp_deps_len += chan_deps_len;
                             let own_qid = (!is_m5).then_some(comp_qid);
-                            comp_deps_len += fw_waits.take_for_qid(
+                            let fw_taken = fw_waits.take_for_qid(
                                 true,
                                 comp_ch,
                                 own_qid,
                                 &mut comp_deps[comp_deps_len..],
                             );
+                            comp_deps_len += fw_taken;
                             let ke_off = kick_entry_off(kick_ts);
                             // SAFETY: `ke_off + 0x200 <= 0x20000`.
                             unsafe {
@@ -10441,6 +11129,15 @@ impl Queue {
                                 );
                             }
                             g.last_comp_kick[comp_ch] = Some((comp_qid, kick_ts));
+                            g.published_compute(
+                                cmd,
+                                ComputeMark {
+                                    seq: cmd.cseq,
+                                    kick: kick_ts,
+                                    stamp: stamp_val,
+                                    ch: comp_ch as u8,
+                                },
+                            );
                             if !is_m5 {
                                 /* Retain the actual foreign/render producer AND any omitted
                                  * same-QID compute producer so retirement and G17P restart replay
@@ -10464,19 +11161,22 @@ impl Queue {
                             }
                             g.comp_seq += 1;
                             g.comp_order[comp_ch] = g.comp_seq;
+                            if self.spec.firmware_cross_waits() && fw_waits.has_host_ts() {
+                                g.foreign_ts_writers.record(fw_waits);
+                            }
                             /* Another queue of the VM may wait for this command in firmware on
-                             * G17P HAL200 (any compute without pending host timestamps) and on M5
-                             * once its stream ends with the memory-scoped flush (stock
-                             * `source_eligibility`, g17/sync_input.rs:634-658). A render of its
-                             * own queue waits for it in firmware either way. */
+                             * G17P HAL200 and on M5 once its stream ends with the memory-scoped
+                             * flush (stock `source_eligibility`, g17/sync_input.rs:634-658). Tag
+                             * whether host-written timestamps are pending on this slot; adopted
+                             * foreign timestamp writers are carried directly in this queue's
+                             * visible output fences (`OutFence`) so downstream queues and CPU
+                             * waiters always wait on the actual writer until `write_hardirq()`
+                             * completes. A render of its own queue waits in firmware either way. */
                             let visible = cmd.compute.compute_flags
                             & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
                                 != 0;
                             let visible_ok = !self.spec.compute_visible_completion() || visible;
-                            if self.spec.firmware_cross_waits()
-                                && visible_ok
-                                && !comp_slot.host_timestamps_pending()
-                            {
+                            if self.spec.firmware_cross_waits() && visible_ok {
                                 fence::export_source(
                                     &fence,
                                     FwSource {
@@ -10485,6 +11185,7 @@ impl Queue {
                                         render: false,
                                         vm: self.vm.id,
                                         gen: prep_rgen,
+                                        has_host_ts: comp_slot.host_timestamps_pending(),
                                     },
                                 );
                             }
@@ -10724,9 +11425,10 @@ impl Queue {
                         /* Push TA ring entries:
                          * [Compute->TA hold barrier before InitBM if active], [InitBM],
                          * [optional FS->TA barrier], [optional Compute->TA barrier], ta_work */
+                        let (ta_comp_t, frag_comp_t) = ring::render_compute_targets(cmd);
                         let mut ta_head = pipe.ta_head;
                         let mut ta_waited_compute = false;
-                        if acq.init_buffer && (cmd.render.ta_prior_compute != 0 || is_g15_abi) {
+                        if acq.init_buffer && (ta_comp_t.is_some() || is_g15_abi) {
                             if let Some((comp_user_stamp_va, comp_target, comp_ev)) = comp_bar {
                                 let ta_comp_bar_off = ta_bar_off + 0x40;
                                 // SAFETY: `ta_comp_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
@@ -10798,7 +11500,7 @@ impl Queue {
                                 );
                             }
                         }
-                        if !ta_waited_compute && cmd.render.ta_prior_compute != 0 {
+                        if !ta_waited_compute && ta_comp_t.is_some() {
                             if let Some((comp_user_stamp_va, comp_target, comp_ev)) = comp_bar {
                                 let ta_comp_bar_off = ta_bar_off + 0x40;
                                 // SAFETY: `ta_comp_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
@@ -10859,7 +11561,7 @@ impl Queue {
                         /* Push FS ring entries: [optional Compute->FS barrier FIRST], own-TA barrier
                          * (scene + 0x340), fs_work (matches g16::engine::submit_render). */
                         let mut fs_head = pipe.fs_head;
-                        if cmd.render.frag_prior_compute != 0 && !ta_waited_compute {
+                        if frag_comp_t.is_some() && !ta_waited_compute {
                             if let Some((comp_user_stamp_va, comp_target, comp_ev)) = comp_bar {
                                 // SAFETY: `fs_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`.
                                 unsafe {
@@ -11000,14 +11702,17 @@ impl Queue {
                                 prior_comp_kicks[ch + 1] = g.last_comp_kick[ch + 1];
                             }
                         }
-                        /* G17P: the compute command it waits for in firmware, its channel's
-                         * newest. */
-                        let producer = (!self.spec.is_m5_family()
-                            && (cmd.render.ta_prior_compute != 0
-                                || cmd.render.frag_prior_compute != 0))
-                            .then_some(prior_comp_kicks.first().copied().flatten())
+                        /* G17P: the compute command it waits for in firmware on channel 0. */
+                        let (ta_comp_target, frag_comp_target) = ring::render_compute_targets(cmd);
+                        let producer = (!self.spec.is_m5_family())
+                            .then(|| ta_comp_target.max(frag_comp_target))
                             .flatten()
-                            .and_then(|_| self.stamp_slot.latest_pending());
+                            .filter(|_| prior_comp_kicks[0].is_some())
+                            .and_then(|t| match g.comp_log.through(t, 0) {
+                                CompThrough::Nothing => None,
+                                CompThrough::At(m) => self.stamp_slot.pending_fence(m.stamp),
+                                CompThrough::Newest => self.stamp_slot.latest_pending(),
+                            });
                         /* The newest FS kick of the queue's other render pair, while it has
                          * renders in flight. */
                         let other_pair = 1 - rend_pair;
@@ -11048,6 +11753,24 @@ impl Queue {
                                 }
                             }
                         }
+                        let is_m5_pre = self.spec.is_m5_family();
+                        let comp_dep_class = m5_dependency_class(is_m5_pre);
+                        /* On M5, a partial render runs a fragment pass during tiling before
+                         * `fs_deps` is consulted, so always promote `frag_comp_target` onto the
+                         * tiling kick (`ta_target.max(frag_target)`) while still narrowing to the
+                         * exact compute prefix (R1/R8). G17P keeps split TA/FS compute waits. */
+                        let mut ta_comp_deps = [(0u32, 0u64, 0u64); COMPUTE_CHANNELS_MAX];
+                        let mut fs_comp_deps = [(0u32, 0u64, 0u64); COMPUTE_CHANNELS_MAX];
+                        let (ta_comp_n, fs_comp_n) = resolve_render_compute_deps(
+                            &g.comp_log,
+                            &prior_comp_kicks,
+                            ta_comp_target,
+                            frag_comp_target,
+                            is_m5_pre,
+                            comp_dep_class,
+                            &mut ta_comp_deps,
+                            &mut fs_comp_deps,
+                        );
                         let sr: &mut SksmRenderGraph = g.render_graph(rend_pair)?;
                         let wn_turn = match (wn.take(), wn_share.take()) {
                             (Some(claim), _) => WnTurn::Own(claim),
@@ -11466,33 +12189,21 @@ impl Queue {
                             ta_deps[ta_deps_len] = (hqid, hts, 2u64);
                             ta_deps_len += 1;
                         }
-                        let comp_dep_class = m5_dependency_class(is_m5);
-                        let mut ta_waited_comp = false;
-                        /* On 2-pair M5 queues with the other pair busy, promote a fragment-only
-                         * compute wait onto TA so ordered partial rendering cannot race a compute
-                         * dependency on the sibling pair (stock g17/queue/render.rs:985,1071). */
-                        let ordered_indirect = is_m5 && other_busy;
-                        if cmd.render.ta_prior_compute != 0
-                            || (ordered_indirect && cmd.render.frag_prior_compute != 0)
-                        {
-                            for &(cqid, cts) in prior_comp_kicks.iter().flatten() {
-                                ta_deps[ta_deps_len] = (cqid, cts, comp_dep_class);
-                                ta_deps_len += 1;
-                                ta_waited_comp = true;
-                            }
+                        for dep in ta_comp_deps.iter().take(ta_comp_n) {
+                            ta_deps[ta_deps_len] = *dep;
+                            ta_deps_len += 1;
                         }
-                        /* Other queues' kicks this KICK waits for in firmware (`FwWaits`); FS
-                         * follows TA. */
-                        ta_deps_len += fw_waits.take(false, rend_pair, &mut ta_deps[ta_deps_len..]);
                         let mut fs_deps = [(0u32, 0u64, 0u64); 1 + COMPUTE_CHANNELS_MAX];
                         fs_deps[0] = (sr.ta_qid, kick_ts, 1u64);
-                        let mut fs_deps_len = 1usize;
-                        if cmd.render.frag_prior_compute != 0 && !ta_waited_comp {
-                            for &(cqid, cts) in prior_comp_kicks.iter().flatten() {
-                                fs_deps[fs_deps_len] = (cqid, cts, comp_dep_class);
-                                fs_deps_len += 1;
-                            }
+                        for (i, dep) in fs_comp_deps.iter().take(fs_comp_n).enumerate() {
+                            fs_deps[1 + i] = *dep;
                         }
+                        let fs_deps_len = 1 + fs_comp_n;
+                        /* Other queues' kicks this KICK waits for in firmware (`FwWaits`); FS
+                         * follows TA. */
+                        let fw_taken =
+                            fw_waits.take(false, rend_pair, &mut ta_deps[ta_deps_len..]);
+                        ta_deps_len += fw_taken;
 
                         // M5 writes TA first. HAL200 publishes the FS announcement between kicks.
                         let encode_ta = |sr: &SksmRenderGraph| {
@@ -11795,13 +12506,15 @@ impl Queue {
                                     footprint,
                                 });
                         }
+                        if self.spec.firmware_render_cross_waits() && fw_waits.has_host_ts() {
+                            g.foreign_ts_writers.record(fw_waits);
+                        }
                         /* On M5 another queue of the VM may wait for this pass's fragment kick in
                          * firmware, its queues sharing the VM's context (stock
-                         * `firmware_render_sources`), unless host-written timestamps of this
-                         * queue are pending. */
-                        if self.spec.firmware_render_cross_waits()
-                            && !rend_slot.host_timestamps_pending()
-                        {
+                         * `firmware_render_sources`). Tag whether host-written timestamps are
+                         * pending on this slot; adopted foreign timestamp writers are carried
+                         * directly in this queue's visible output fences (`OutFence`). */
+                        if self.spec.firmware_render_cross_waits() {
                             fence::export_source(
                                 &fence,
                                 FwSource {
@@ -11810,6 +12523,7 @@ impl Queue {
                                     render: true,
                                     vm: self.vm.id,
                                     gen: prep_rgen,
+                                    has_host_ts: rend_slot.host_timestamps_pending(),
                                 },
                             );
                         }
@@ -11942,13 +12656,14 @@ impl Queue {
             if let Some((_, _, blocker, reason)) = blocked.take() {
                 if let Some(mut h) = head.take() {
                     /* `h.next` is that command. Without its blocker's fence it is tried again. */
-                    if blocker.is_some() {
+                    if blocker.is_some() || reason == KeepReason::Replay {
                         self.trace_keep(h.cmds.get(h.next), (reason, h.next), blocker.as_ref());
                     }
-                    requeued = Some(match blocker.as_ref() {
-                        Some(f) => Next::Wait(f.clone()),
-                        None => Next::Retry,
-                    });
+                    let advanced_replay = replay_from.is_some()
+                        && h.lane == LANE_COMPUTE
+                        && last_fence.is_some()
+                        && !g.backlog[LANE_RENDER].is_empty();
+                    requeued = Some(blocked_next(blocker.as_ref(), reason, advanced_replay));
                     h.gate = blocker;
                     Self::requeue(&mut g, h);
                 }
@@ -11962,6 +12677,7 @@ impl Queue {
                     KVec::new(),
                     prepared_ts,
                     fw_waits,
+                    kick_no_query_access,
                     out,
                 ));
             } else if head.is_none() && res.is_ok() && fw_waits.untaken() {
@@ -11978,6 +12694,7 @@ impl Queue {
                             KVec::new(),
                             prepared_ts,
                             fw_waits,
+                            kick_no_query_access,
                             out,
                         )
                     },
@@ -11989,6 +12706,7 @@ impl Queue {
             && (res.is_err() || kept.as_ref().is_some_and(Result::is_err))
         {
             g.ring_renders = kick_start_renders;
+            g.ring_computes = kick_start_computes;
             g.advance_cons(kick_start_cons);
         }
         cmds.clear();
@@ -12084,7 +12802,7 @@ impl Queue {
          * signal in submission order: each one's latest pending command, which covers its
          * earlier ones. With more than one, a kick's output fence, which the completion pass
          * signals directly (stock's one `ExportFence` per submission). */
-        let (mut pending, mut rend) = self.pending();
+        let (mut pending, mut rend, foreign) = self.pending();
         match last_fence {
             Some(lf) if last_was_compute => {
                 if pending.iter().all(Option::is_none) {
@@ -12099,10 +12817,10 @@ impl Queue {
             None => {}
         }
         let mut all: [Option<Fence>; OUT_LEAVES] = [const { None }; OUT_LEAVES];
-        for (a, p) in all
-            .iter_mut()
-            .zip(core::iter::Iterator::chain(pending.into_iter(), rend))
-        {
+        for (a, p) in all.iter_mut().zip(core::iter::Iterator::chain(
+            core::iter::Iterator::chain(pending.into_iter(), rend),
+            foreign,
+        )) {
             *a = p;
         }
         let mut leaves = [core::ptr::null_mut(); OUT_LEAVES];
@@ -12129,7 +12847,7 @@ impl Queue {
                 of.arm(&leaves[..n], None)
             }
         };
-        outputs.attach(final_fence)?;
+        outputs.attach(final_fence, Some(&self.progress_timeline))?;
         // Provide the feed's 20 ms P-core capacity hint during active refill-bound or
         // GPU-bound streams (stock g17/feed.rs), falling back to the 8 ms burst hint.
         if let Some((_, file)) = submission {
@@ -12184,19 +12902,27 @@ impl Queue {
         }
     }
 
-    /// Whether `cmd` has a barrier on the queue's work of the other engine that may not be
+    /// Why `cmd` must wait for the queue's work on the other engine that may not be
     /// published yet (a compute's `prior_render` naming a render not published, a render stage's
     /// prior compute), which orders it across lanes on SKSM. A compute whose render is published
     /// waits for it in firmware only, as stock waits through the named prefix alone (g17/job.rs:
     /// 56-107, `ordering_firmware_sched_wait`, g17/queue/mod.rs:511-514).
-    fn crosses(&self, g: &QueueInner, cmd: &DecodedCmd) -> bool {
+    fn cross_hold(
+        &self,
+        g: &QueueInner,
+        cmd: &DecodedCmd,
+        lane: usize,
+        replay_from: Option<u64>,
+    ) -> Option<KeepReason> {
         if self.spec.is_classic() {
-            return false;
+            return None;
         }
-        if self.lane(cmd) == LANE_COMPUTE {
-            return ring::render_target(cmd).is_some_and(|t| t > g.renders_published);
+        if lane == LANE_COMPUTE {
+            return ring::render_target(cmd)
+                .filter(|&t| t > g.renders_published)
+                .map(|_| KeepReason::Barrier);
         }
-        ring::barrier_bits(cmd) & 2 != 0
+        render_compute_hold(cmd, g.computes_published, replay_from)
     }
 
     /// Plan the ring's commands in `span` (from, to) as kept (`KeepPlan`), each lane in its
@@ -12218,6 +12944,7 @@ impl Queue {
         let (mut cons, prod) = span;
         let (reason, index) = why;
         let mut renders = g.ring_renders;
+        let mut computes = g.ring_computes;
         while let Some((mut cmd, is_nop)) = ring::read_next(
             ring_view,
             ring_mask,
@@ -12231,10 +12958,13 @@ impl Queue {
             if is_nop {
                 continue;
             }
-            ring::number(&mut cmd, &mut renders);
+            ring::number(&mut cmd, &mut renders, &mut computes);
             let lane = self.lane(&cmd);
             let o = LANES - 1 - lane;
-            let after = if self.crosses(g, &cmd) && plan.held.get(o).copied().unwrap_or(false) {
+            // Already kept. The worker checks for replays when it takes this part.
+            let after = if plan.held.get(o).copied().unwrap_or(false)
+                && self.cross_hold(g, &cmd, lane, None).is_some()
+            {
                 plan.after_other(lane, g.newest_seq(o))
             } else {
                 None
@@ -12249,6 +12979,7 @@ impl Queue {
         }
         plan.ensure_part((reason, *index))?;
         g.ring_renders = renders;
+        g.ring_computes = computes;
         g.advance_cons(prod);
         Ok(())
     }
@@ -12286,6 +13017,7 @@ impl Queue {
         mut inputs: KVec<Fence>,
         prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>,
         fw_waits: &mut FwWaits,
+        no_query_access: bool,
         out: &mut OutFenceLease<'_>,
     ) -> Result<Fence> {
         if out.fence.is_none() {
@@ -12407,6 +13139,7 @@ impl Queue {
                 inputs: i,
                 gate: p.gate,
                 failed: false,
+                no_query_access,
                 cmds: p.cmds,
                 next: 0,
                 out: Some(fence.clone()),
@@ -12451,7 +13184,7 @@ impl Queue {
                 if published {
                     self.fw.arm_progress_watchdog();
                 }
-                outputs.attach(fence)?;
+                outputs.attach(fence, Some(&self.progress_timeline))?;
                 Ok(Next::Done)
             }
             Err(e) => self
@@ -12472,8 +13205,8 @@ impl Queue {
     /// End kept kick `d`: its outputs resolve once the queue's work published before has
     /// ended, with `error` if there is one.
     fn finish_deferred(&self, d: Deferred, error: Option<Error>) {
-        let (comp, rend) = self.pending();
-        self.resolve_deferred(d, comp, rend, error);
+        let (comp, rend, foreign) = self.pending();
+        self.resolve_deferred(d, comp, rend, foreign, error);
     }
 
     fn resolve_deferred(
@@ -12481,6 +13214,7 @@ impl Queue {
         mut d: Deferred,
         comp: [Option<Fence>; COMPUTE_CHANNELS_MAX],
         rend: [Option<Fence>; RENDER_PAIRS_MAX],
+        foreign: [Option<Fence>; FOREIGN_TS_MAX],
         error: Option<Error>,
     ) {
         /* Link timestamp write nodes onto `stamp_slot.retired_ts` (O(1), unbounded, zero alloc)
@@ -12517,12 +13251,13 @@ impl Queue {
             let e = p.error.load(Ordering::Acquire);
             error = (e != 0).then(|| Error::from_errno(e));
         }
-        /* Every compute channel's and render pair's newest command, as a KICK's. */
+        /* Every compute channel's and render pair's newest command plus still-pending adopted
+         * foreign host-timestamp writers, as a KICK's. */
         let mut leaves = [core::ptr::null_mut(); OUT_LEAVES];
-        for (leaf, f) in leaves
-            .iter_mut()
-            .zip(core::iter::Iterator::chain(comp.iter(), rend.iter()))
-        {
+        for (leaf, f) in leaves.iter_mut().zip(core::iter::Iterator::chain(
+            core::iter::Iterator::chain(comp.iter(), rend.iter()),
+            foreign.iter(),
+        )) {
             *leaf = f.as_ref().map_or(core::ptr::null_mut(), |f| f.raw());
         }
         if error.is_some() {
@@ -12565,6 +13300,7 @@ impl Queue {
             match self.kick_core(
                 &reg,
                 None,
+                false,
                 &mut FwWaits::new(),
                 KVec::new(),
                 KVec::new(),
@@ -12775,6 +13511,7 @@ impl Queue {
             inputs: KVec::new(),
             gate: None,
             failed: false,
+            no_query_access: false,
             cmds,
             next: 0,
             out: None,
@@ -12794,8 +13531,9 @@ impl Queue {
         if let Err(d) = pushed {
             let comp = self.compute_pending_of(&g);
             let rend = self.render_pending_of(&g);
+            let foreign = g.foreign_ts_writers.snapshot_pending();
             drop(g);
-            self.resolve_deferred(d, comp, rend, Some(ENODATA));
+            self.resolve_deferred(d, comp, rend, foreign, Some(ENODATA));
             self.fw.note_restart_replay(
                 self.qid,
                 self.vm.asid(),
@@ -12824,15 +13562,20 @@ impl Queue {
     /// resolving/dropping each `Deferred` so `TimestampWrite::drop` never runs under `self.inner`.
     fn cancel_backlog(&self, error: Error) {
         loop {
-            let (d, comp, rend) = {
+            let (d, comp, rend, foreign) = {
                 let mut g = self.inner.lock();
                 let next = g.backlog[0].pop_front().or_else(|| g.backlog[1].pop_front());
                 let Some(d) = next else {
                     return;
                 };
-                (d, self.compute_pending_of(&g), self.render_pending_of(&g))
+                (
+                    d,
+                    self.compute_pending_of(&g),
+                    self.render_pending_of(&g),
+                    g.foreign_ts_writers.snapshot_pending(),
+                )
             };
-            self.resolve_deferred(d, comp, rend, Some(error));
+            self.resolve_deferred(d, comp, rend, foreign, Some(error));
         }
     }
 
@@ -12897,7 +13640,7 @@ impl Queue {
             return Err(e);
         }
         let failed = self.failed_fence(published, out);
-        outputs.attach(failed)?;
+        outputs.attach(failed, Some(&self.progress_timeline))?;
         Err(if refusal { EIO } else { e })
     }
 
@@ -12908,15 +13651,15 @@ impl Queue {
         if !published {
             return self.failed.clone();
         }
-        let (comp, rend) = self.pending();
+        let (comp, rend, foreign) = self.pending();
         let Some(of) = out.fence.take() else {
             return self.failed.clone();
         };
         let mut leaves = [core::ptr::null_mut(); OUT_LEAVES];
-        for (leaf, f) in leaves
-            .iter_mut()
-            .zip(core::iter::Iterator::chain(comp.iter(), rend.iter()))
-        {
+        for (leaf, f) in leaves.iter_mut().zip(core::iter::Iterator::chain(
+            core::iter::Iterator::chain(comp.iter(), rend.iter()),
+            foreign.iter(),
+        )) {
             *leaf = f.as_ref().map_or(core::ptr::null_mut(), |f| f.raw());
         }
         of.arm(&leaves, Some(EIO))
@@ -13058,9 +13801,14 @@ impl Queue {
     ) -> (
         [Option<Fence>; COMPUTE_CHANNELS_MAX],
         [Option<Fence>; RENDER_PAIRS_MAX],
+        [Option<Fence>; FOREIGN_TS_MAX],
     ) {
-        let g = self.inner.lock();
-        (self.compute_pending_of(&g), self.render_pending_of(&g))
+        let mut g = self.inner.lock();
+        (
+            self.compute_pending_of(&g),
+            self.render_pending_of(&g),
+            g.foreign_ts_writers.snapshot_pending(),
+        )
     }
 
     /// M5 Max: the render pair a render runs on (`render_pair`). The queue claims its second
@@ -13075,6 +13823,7 @@ impl Queue {
         &self,
         g: &mut QueueInner,
         join: Option<usize>,
+        spread: bool,
         from_kick: bool,
         unclaim_sibling: &mut bool,
     ) -> Option<usize> {
@@ -13091,7 +13840,9 @@ impl Queue {
             g.render_sibling_claimed = self.try_claim_render_sibling();
         }
         let held = if g.render_sibling_claimed { 2 } else { 1 };
-        let mut pair = render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX), join);
+        let spread = spread && g.render_sibling.is_some();
+        let mut pair =
+            render_pair(&pairs[..held], render_depth(true, RENDER_PAIRS_MAX), join, spread);
         if pair == 1 && g.render_sibling.is_none() {
             /* The second render pair is claimed and built outside `self.inner` in
              * `prepare_kick_unlocked()`. If unbound here, run on pair 0 and drop any stale
@@ -13221,6 +13972,7 @@ impl Queue {
         let mut cons = cons_start;
         let mut cmd_count = 0usize;
         let mut computes = false;
+        let mut channels = self.spec.compute_channels();
         let mut computes_non_scs = false;
         let mut renders = false;
         let mut scs = crate::rt::classic::Seeds::default();
@@ -13231,6 +13983,7 @@ impl Queue {
         let mut render_targets: KVec<(SksmTargetLayout, uapi::drm_aurora_pkt_render)> = KVec::new();
         let mut need_g17p_mesh = false;
         let mut need_m5_mesh = false;
+        let mut large_m5_render = false;
         let mut prepared_ts: KVec<(u32, KBox<TsDropNode>)> = KVec::new();
         while let Some((cmd, is_nop)) = ring::read_next(
             ring_view,
@@ -13254,6 +14007,18 @@ impl Queue {
             }
             if is_compute {
                 computes = true;
+                // Allocate extra channels only for work eligible to spread.
+                // AUTO waits for evidence before spending queue quota.
+                let cost = cmd.compute.compute_flags & ring::COST_MASK;
+                if cost != 0
+                    && cmd.compute.prior_compute == 0
+                    && cmd.compute.compute_flags
+                        & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
+                        != 0
+                    && compute_spread(cost, self.stamp_slot.sustained())
+                {
+                    channels = COMPUTE_CHANNELS_MAX;
+                }
                 if classic {
                     let s = crate::rt::classic::Seeds::compute(
                         self.num_cores,
@@ -13294,6 +14059,11 @@ impl Queue {
                         render_targets.push((layout, cmd.render), GFP_KERNEL)?;
                     }
                     if is_m5 {
+                        if !large_m5_render
+                            && m5_tvb_should_latch(0, cmd.render.width_px, cmd.render.height_px)
+                        {
+                            large_m5_render = true;
+                        }
                         let need = self.m5_render_need(&cmd)?;
                         if max_m5_rend.is_none_or(|g| need.blocks > g.blocks) {
                             max_m5_rend = Some(need);
@@ -13522,13 +14292,13 @@ impl Queue {
         /* Best-effort optional sibling graphs (M5 compute channels / M5 Max second render pair).
          * Pre-size each new sibling outside `self.inner` BEFORE installing it into `g` so
          * `publish_backlog()` never routes a queued command onto an undersized sibling. */
-        if computes && self.spec.compute_channels() > 1 {
+        if computes && channels > 1 {
             let want_sib = {
                 let g = self.inner.lock();
                 g.closed == Closed::Open
                     && !self.vm.is_faulted()
                     && g.sksm_compute.is_some()
-                    && 1 + g.sksm_siblings.len() < self.spec.compute_channels()
+                    && 1 + g.sksm_siblings.len() < channels
                     && (self.stamp_slot.in_flight() > 0 || !g.backlog[LANE_COMPUTE].is_empty())
             };
             if want_sib {
@@ -13547,7 +14317,7 @@ impl Queue {
                             let mut g = self.inner.lock();
                             if g.closed == Closed::Open
                                 && !self.vm.is_faulted()
-                                && 1 + g.sksm_siblings.len() < self.spec.compute_channels()
+                                && 1 + g.sksm_siblings.len() < channels
                             {
                                 g.sksm_siblings.push_within_capacity(sib).err().map(|e| e.0)
                             } else {
@@ -13617,10 +14387,12 @@ impl Queue {
         }
         /* SKSM render targets, mesh buffers, TVB growth, M5 idle heap, and render plan pools. */
         if renders {
-            let n_pairs = if self.inner.lock().render_sibling.is_some() {
-                2
-            } else {
-                1
+            let n_pairs = {
+                let mut g = self.inner.lock();
+                if large_m5_render {
+                    g.want_tvb_promote = true;
+                }
+                if g.render_sibling.is_some() { 2 } else { 1 }
             };
             let g17p_rend_blocks = self.g17p_render_need()?;
             for pair in 0..n_pairs {
@@ -14130,7 +14902,29 @@ impl Queue {
         if is_m5 {
             const N: usize = cmd::M5_PB_NORMAL_BLOCKS - cmd::M5_TVB_BLOCKS;
             let promo = {
-                let g = self.inner.lock();
+                let mut g = self.inner.lock();
+                if !g.want_tvb_promote {
+                    let peak_latch = {
+                        let sr = match pair {
+                            0 => g.sksm_render.as_deref(),
+                            _ => g.render_sibling.as_ref().map(|sib| &*sib.graph),
+                        };
+                        sr.is_some_and(|sr| {
+                            sr.m5_tvb.is_none()
+                                && sr.submitted != 0
+                                && sr.submitted % 8 == 0
+                                && m5_tvb_should_latch(
+                                    sr.m5_pb_word(SksmRenderGraph::M5_PB_PEAK_PAGES),
+                                    0,
+                                    0,
+                                )
+                        })
+                    };
+                    if peak_latch {
+                        g.want_tvb_promote = true;
+                    }
+                }
+                let want_tvb = g.want_tvb_promote;
                 let (sr, in_flight) = match pair {
                     0 => (g.sksm_render.as_deref(), self.render_stamp_slot.in_flight()),
                     _ => match g.render_sibling.as_ref() {
@@ -14139,17 +14933,18 @@ impl Queue {
                     },
                 };
                 sr.and_then(|sr| {
-                    if sr.m5_tvb.is_none()
-                        && sr.submitted != 0
-                        && sr.submitted % 8 == 0
-                        && sr.m5_pb_word(SksmRenderGraph::M5_PB_PEAK_PAGES)
-                            >= (cmd::M5_TVB_BLOCKS * cmd::M5_PB_BLOCK_PAGES) as u32
-                        && in_flight == 0
-                        && sr.is_drained()
-                        && !sr
-                            .tvb_deferred
-                            .is_some_and(|t| Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY)
-                    {
+                    if m5_tvb_should_promote(
+                        want_tvb,
+                        sr.m5_tvb.is_some(),
+                        sr.submitted,
+                        in_flight,
+                        || {
+                            sr.tvb_deferred.is_some_and(|t| {
+                                Instant::<Monotonic>::now() - t < TVB_GROWTH_RETRY
+                            })
+                        },
+                        || sr.is_drained(),
+                    ) {
                         let before = sr.m5_inventory();
                         cmd::m5_idle_inventory(before).then_some((
                             self.fw.reset_generation(),
@@ -15010,6 +15805,7 @@ impl PinnedDrop for Queue {
         let released = held.map(|held| self.release_held(held));
         /* A slot still registered (its pipe or graph quarantined) keeps its pending fences;
          * only the progress page, freed with this queue, is detached from it. */
+        self.progress_timeline.detach();
         self.stamp_slot.drain_retired_timestamps();
         self.render_stamp_slot.drain_retired_timestamps();
         if self.spec.is_classic() {
@@ -15099,7 +15895,7 @@ mod kick_output_tests {
             .take()
             .ok_or(EINVAL)?
             .arm(&[published.raw()], Some(EIO));
-        saved.outputs.attach(failed.clone())?;
+        saved.outputs.attach(failed.clone(), None)?;
         let point = timeline
             .fence_get()
             .ok_or(EINVAL)?
@@ -15111,6 +15907,18 @@ mod kick_output_tests {
         slot.retire_hardirq(stamp, 1);
         Ok(shim::fence_is_signaled(point.raw())
             && shim::fence_error(failed.raw()) == EIO.to_errno())
+    }
+
+    #[test]
+    fn test_g17p_partial_replay_reselects_before_sleep() {
+        let gate = shim::fence_stub();
+        // c3 republished, c4 blocked. Revisit the render lane before sleeping on c4's gate.
+        assert!(matches!(blocked_next(Some(&gate), KeepReason::Replay, true), Next::Done));
+        // Without progress the gate wins, so a second pass cannot spin.
+        assert!(matches!(blocked_next(Some(&gate), KeepReason::Replay, false), Next::Wait(_)));
+        // A render that reached the dependent suffix yields directly to compute.
+        assert!(matches!(blocked_next(None, KeepReason::Replay, false), Next::Done));
+        assert!(matches!(blocked_next(None, KeepReason::Room, false), Next::Retry));
     }
 
     #[test]

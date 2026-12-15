@@ -2728,9 +2728,9 @@ mod tests {
         assert_eq!(decode(&older, &single).err(), Some(EINVAL));
         let prior = uapi::drm_aurora_pkt_render {
             ta_prior_render: 1,
-            ta_prior_compute: 1,
+            ta_prior_compute: 2,
             frag_prior_render: 1,
-            frag_prior_compute: 1,
+            frag_prior_compute: 3,
             ..good
         };
         assert!(decode(&prior, &m5).is_ok());
@@ -2748,7 +2748,7 @@ mod tests {
                 ..good
             },
             uapi::drm_aurora_pkt_render {
-                frag_prior_compute: 2,
+                frag_prior_compute: 1 << 32,
                 ..good
             },
         ] {
@@ -2847,6 +2847,7 @@ mod tests {
         let sksm = ring::RenderLimits::KUNIT;
         let classic = ring::RenderLimits {
             classic: true,
+            compute_flags: sksm.compute_flags & !ring::COST_MASK,
             ..sksm
         };
         let base = 0x10_0000_4000u64;
@@ -2864,9 +2865,8 @@ mod tests {
         }
         let huge = base + (1 << 31) + 4;
         assert!(decode(base, huge, &sksm).is_ok());
-        /* prior_compute is a boolean and prior_render a count of renders back, below 2^32
-         * (stock g17/command.rs:443-449 refuses a barrier it cannot honour). */
-        let decode_prior = |prior_render: u64, prior_compute: u64| {
+        /* Only a placement packet accepts a compute count back above one. */
+        let decode_cost = |prior_render: u64, prior_compute: u64, compute_flags, limits| {
             let mut buf = [0u8; 128];
             let hdr = uapi::drm_aurora_pkt_hdr {
                 type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16,
@@ -2876,14 +2876,25 @@ mod tests {
             let c = uapi::drm_aurora_pkt_compute {
                 prior_render,
                 prior_compute,
+                compute_flags,
                 cdm_ctrl_stream_base: base,
                 cdm_ctrl_stream_end: base + 4,
                 ..Default::default()
             };
             let off = put_pod(&mut buf, 0, &hdr);
             put_pod(&mut buf, off, &c);
-            ring::decode_packet(buf.get(..hsz + csz).ok_or(EFAULT)?, &sksm, None).map(|_| ())
+            ring::decode_packet(buf.get(..hsz + csz).ok_or(EFAULT)?, limits, None).map(|_| ())
         };
+        let decode_prior = |r, c| decode_cost(r, c, 0, &sksm);
+        for flag in [ring::COST_AUTO, ring::COST_LIGHT, ring::COST_HEAVY] {
+            assert!(decode_cost(0, u64::from(u32::MAX), flag, &sksm).is_ok());
+            assert_eq!(decode_cost(0, 1 << 32, flag, &sksm).err(), Some(EINVAL));
+            assert_eq!(decode_cost(0, 1, flag, &classic).err(), Some(EINVAL));
+        }
+        assert_eq!(
+            decode_cost(0, 1, ring::COST_LIGHT | ring::COST_HEAVY, &sksm).err(),
+            Some(EINVAL)
+        );
         assert!(decode_prior(1, 1).is_ok());
         assert!(decode_prior(2, 0).is_ok());
         assert!(decode_prior(u64::from(u32::MAX), 0).is_ok());
@@ -2923,10 +2934,11 @@ mod tests {
             (compute, 0),
         ];
         let mut renders = 0;
+        let mut computes = 0;
         let mut targets = [None; 10];
         for ((t, prior), target) in order.iter().zip(targets.iter_mut()) {
             let mut c = packet(*t, *prior);
-            ring::number(&mut c, &mut renders);
+            ring::number(&mut c, &mut renders, &mut computes);
             *target = ring::render_target(&c);
         }
         assert_eq!(renders, 5);
@@ -3018,6 +3030,405 @@ mod tests {
         assert_eq!(long.through(3, 0), Through::Newest);
         assert_eq!(long.through(4, 0), Through::At(mark(4, 0, 1004)));
         assert_eq!(long.through(n, 1), Through::Newest);
+    }
+
+    #[test]
+    fn test_g17p_render_waits_for_compute_replay() {
+        use crate::queue::{render_compute_hold, CompThrough, ComputeLog, ComputeMark, KeepReason};
+        let mut r = ring::DecodedCmd::zeroed();
+        r.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        r.cseq = 5;
+        let mut log = ok!(ComputeLog::new());
+        let mark = |seq, kick| ComputeMark { seq, kick, stamp: kick, ch: 0 };
+        log.note(mark(2, 9));
+        log.note(mark(3, 10));
+        log.note(mark(4, 11));
+
+        // c3 and c4 were published, then parked. c5 is in the ordinary backlog.
+        let hold = |r: &ring::DecodedCmd, first| render_compute_hold(r, 4, first);
+        assert_eq!(hold(&r, Some(3)), None);
+        r.render.ta_prior_compute = 4; // c2
+        assert_eq!(hold(&r, Some(3)), None);
+        r.render.frag_prior_compute = 3; // c3
+        assert_eq!(hold(&r, None), None);
+        assert_eq!(hold(&r, Some(3)), Some(KeepReason::Replay));
+        r.render.ta_prior_compute = 1; // c5 still needs its ordinary lane dependency.
+        assert_eq!(hold(&r, Some(3)), Some(KeepReason::Barrier));
+
+        // Republishing c3 suffices for c3, even while c4 is still parked.
+        log.note(mark(3, 12));
+        r.render.ta_prior_compute = 3;
+        assert_eq!(hold(&r, Some(4)), None);
+        assert_eq!(log.through(2, 0), CompThrough::At(mark(2, 9)));
+        assert_eq!(log.through(3, 0), CompThrough::At(mark(3, 12)));
+        r.render.ta_prior_compute = 2; // c4
+        assert_eq!(hold(&r, Some(4)), Some(KeepReason::Replay));
+        assert_eq!(hold(&r, None), None);
+    }
+
+    /// Exact per-stage compute prefixes (`ComputeLog` + `resolve_render_compute_deps`):
+    /// on G17P (`promote_frag_to_ta == false`), TA waits through `ta_target` and FS waits through
+    /// newer `frag_target`; on M5 (`promote_frag_to_ta == true`), `frag_target` is unconditionally
+    /// promoted onto TA (`ta_target.max(frag_target)`) for R1/R8 partial-render safety while
+    /// keeping exact-prefix narrowing; stale slots left behind by sequence holes are ignored.
+    #[test]
+    fn test_render_exact_compute_prior_and_log() {
+        use crate::queue::{
+            comp_kick_through, resolve_render_compute_deps, CompThrough, ComputeLog, ComputeMark,
+            RenderLog, RenderMark, Through, COMPUTE_LOG, RENDER_LOG,
+        };
+        let render_ty = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        let compute_ty = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+
+        /* Sequence numbering across computes c1..c4 and renders with split TA/FS prefixes. */
+        let mut renders = 0u64;
+        let mut computes = 0u64;
+        for _ in 0..4 {
+            let mut c = ring::DecodedCmd::zeroed();
+            c.pkt_type = compute_ty;
+            ring::number(&mut c, &mut renders, &mut computes);
+        }
+        assert_eq!(computes, 4);
+        let mut r = ring::DecodedCmd::zeroed();
+        r.pkt_type = render_ty;
+        r.render.ta_prior_compute = 3; // c2 (4 + 1 - 3)
+        r.render.frag_prior_compute = 1; // c4 (4 + 1 - 1)
+        ring::number(&mut r, &mut renders, &mut computes);
+        assert_eq!(ring::render_compute_targets(&r), (Some(2), Some(4)));
+
+        /* Out-of-range count-back waits for none. */
+        r.render.ta_prior_compute = 5;
+        r.render.frag_prior_compute = 0;
+        assert_eq!(ring::render_compute_targets(&r), (None, None));
+
+        /* Multi-channel ComputeLog: c1 on ch0 (kick 10), c2 on ch1 (kick 20),
+         * c3 on ch0 (kick 11), c4 on ch2 (kick 30). */
+        let mut log = ok!(ComputeLog::new());
+        let mk = |seq: u64, ch: u8, kick: u64| ComputeMark {
+            seq,
+            kick,
+            stamp: seq,
+            ch,
+        };
+        log.note(mk(1, 0, 10));
+        log.note(mk(2, 1, 20));
+        log.note(mk(3, 0, 11));
+        log.note(mk(4, 2, 30));
+
+        let prior_kicks = [Some((50u32, 11u64)), Some((51u32, 20u64)), Some((52u32, 30u64))];
+        assert_eq!(comp_kick_through(prior_kicks[0], log.through(2, 0)), Some((50, 10)));
+        assert_eq!(comp_kick_through(prior_kicks[1], log.through(2, 1)), Some((51, 20)));
+        assert_eq!(comp_kick_through(prior_kicks[2], log.through(2, 2)), None);
+
+        /* G17P split prefix (`promote_frag_to_ta == false`): ta_target = c2 -> (ch0:10, ch1:20)
+         * on TA; frag_target = c4 -> ch0 advances to 11 and ch2 adds 30 on FS, while ch1 stays
+         * covered by TA (kick 20) and is not duplicated on FS. */
+        let mut ta_deps = [(0u32, 0u64, 0u64); 8];
+        let mut fs_deps = [(0u32, 0u64, 0u64); 4];
+        let (ta_n, fs_n) = resolve_render_compute_deps(
+            &log,
+            &prior_kicks,
+            Some(2),
+            Some(4),
+            false,
+            1,
+            &mut ta_deps,
+            &mut fs_deps,
+        );
+        assert_eq!(ta_n, 2);
+        assert_eq!(ta_deps[..ta_n], [(50, 10, 1), (51, 20, 1)]);
+        assert_eq!(fs_n, 2);
+        assert_eq!(fs_deps[..fs_n], [(50, 11, 1), (52, 30, 1)]);
+
+        /* M5 unconditional promotion (`promote_frag_to_ta == true`, R1/R8): frag_target is
+         * always promoted onto TA regardless of other_busy, while preserving exact-prefix
+         * narrowing (ta=None, frag=c2 waits only through c2 on TA, skipping c3/c4, with 0 FS). */
+        let (ta_n_m5_narrow, fs_n_m5_narrow) = resolve_render_compute_deps(
+            &log,
+            &prior_kicks,
+            None,
+            Some(2),
+            true,
+            1,
+            &mut ta_deps,
+            &mut fs_deps,
+        );
+        assert_eq!(ta_n_m5_narrow, 2);
+        assert_eq!(ta_deps[..ta_n_m5_narrow], [(50, 10, 1), (51, 20, 1)]);
+        assert_eq!(fs_n_m5_narrow, 0);
+
+        let (ta_n2, fs_n2) = resolve_render_compute_deps(
+            &log,
+            &prior_kicks,
+            Some(2),
+            Some(4),
+            true,
+            1,
+            &mut ta_deps,
+            &mut fs_deps,
+        );
+        assert_eq!(ta_n2, 3);
+        assert_eq!(ta_deps[..ta_n2], [(50, 11, 1), (51, 20, 1), (52, 30, 1)]);
+        assert_eq!(fs_n2, 0);
+
+        /* Overflow past 128 entries falls back conservatively to Newest. */
+        let mut long = ok!(ComputeLog::new());
+        let n = COMPUTE_LOG as u64 + 3;
+        for seq in 1..=n {
+            long.note(mk(seq, 0, 500 + seq));
+        }
+        assert_eq!(long.through(3, 0), CompThrough::Newest);
+        assert_eq!(long.through(4, 0), CompThrough::At(mk(4, 0, 504)));
+        assert_eq!(long.through(n, 1), CompThrough::Newest);
+
+        /* Stale-slot hole guard (`ComputeLog` and `RenderLog`): skipping seq 129 leaves seq 1
+         * sitting in slot 1 while seq 130 evicts seq 2 (on ch 0 / pair 0). Looking up through
+         * target 5 on ch 0 / pair 0 must ignore the 128-stale seq 1 slot and return Newest. */
+        let mut comp_hole = ok!(ComputeLog::new());
+        comp_hole.note(mk(1, 0, 10));
+        comp_hole.note(mk(2, 0, 11));
+        for seq in 3..=(COMPUTE_LOG as u64) {
+            comp_hole.note(mk(seq, 1, 100 + seq));
+        }
+        /* Skip COMPUTE_LOG + 1 (129); note COMPUTE_LOG + 2 (130), overwriting slot 2. */
+        comp_hole.note(mk(COMPUTE_LOG as u64 + 2, 1, 900));
+        assert_eq!(comp_hole.through(5, 0), CompThrough::Newest);
+        assert_eq!(comp_hole.through(1, 0), CompThrough::Newest);
+        assert_eq!(
+            comp_hole.through(5, 1),
+            CompThrough::At(mk(5, 1, 105))
+        );
+
+        let mut rend_hole = ok!(RenderLog::new());
+        let rmk = |seq: u64, pair: u8, kick: u64| RenderMark {
+            seq,
+            kick,
+            stamp: seq,
+            pair,
+            initbm: false,
+        };
+        rend_hole.note(rmk(1, 0, 10));
+        rend_hole.note(rmk(2, 0, 11));
+        for seq in 3..=(RENDER_LOG as u64) {
+            rend_hole.note(rmk(seq, 1, 100 + seq));
+        }
+        rend_hole.note(rmk(RENDER_LOG as u64 + 2, 1, 900));
+        assert_eq!(rend_hole.through(5, 0), Through::Newest);
+        assert_eq!(rend_hole.through(1, 0), Through::Newest);
+        assert_eq!(rend_hole.through(5, 1), Through::At(rmk(5, 1, 105)));
+    }
+
+    /// Proactive M5 TVB promotion latches sticky `want_tvb_promote` at >= 75% of
+    /// `cmd::M5_TVB_BLOCKS` or on the first large render, and promotes each render pair at its
+    /// next drained window without waiting for a `% 8 == 0` coincidence.
+    #[test]
+    fn test_m5_tvb_proactive_promotion() {
+        use crate::queue::{
+            m5_tvb_should_latch, m5_tvb_should_promote, M5_TVB_PROMOTE_THRESHOLD_PAGES,
+        };
+        assert_eq!(
+            M5_TVB_PROMOTE_THRESHOLD_PAGES,
+            (cmd::M5_TVB_BLOCKS * cmd::M5_PB_BLOCK_PAGES * 3 / 4) as u32
+        );
+        /* Small render below 75% peak pages does not latch. */
+        assert!(!m5_tvb_should_latch(
+            M5_TVB_PROMOTE_THRESHOLD_PAGES - 1,
+            1280,
+            720
+        ));
+        /* Peak pages >= 75% latches even on a small render. */
+        assert!(m5_tvb_should_latch(M5_TVB_PROMOTE_THRESHOLD_PAGES, 64, 64));
+        /* Large render (>= 1920x1080) latches proactively even at peak_pages == 0. */
+        assert!(m5_tvb_should_latch(0, 1920, 1080));
+        assert!(m5_tvb_should_latch(0, 2560, 1440));
+        /* Once latched and after the first render clears initial reset (`submitted > 0`), any
+         * drained, non-deferred, unpromoted pair promotes immediately; cheap guards short-circuit
+         * before evaluating `deferred` or touching firmware cache lines via `drained`. */
+        let mut drained_calls = 0u32;
+        assert!(m5_tvb_should_promote(
+            true,
+            false,
+            1,
+            0,
+            || false,
+            || {
+                drained_calls += 1;
+                true
+            }
+        ));
+        assert_eq!(drained_calls, 1);
+
+        let mut never_def = 0u32;
+        let mut never_drn = 0u32;
+        assert!(!m5_tvb_should_promote(
+            false,
+            false,
+            1,
+            0,
+            || {
+                never_def += 1;
+                false
+            },
+            || {
+                never_drn += 1;
+                true
+            },
+        ));
+        assert!(!m5_tvb_should_promote(
+            true,
+            true,
+            1,
+            0,
+            || {
+                never_def += 1;
+                false
+            },
+            || {
+                never_drn += 1;
+                true
+            },
+        ));
+        assert!(!m5_tvb_should_promote(
+            true,
+            false,
+            0,
+            0,
+            || {
+                never_def += 1;
+                false
+            },
+            || {
+                never_drn += 1;
+                true
+            },
+        ));
+        assert!(!m5_tvb_should_promote(
+            true,
+            false,
+            1,
+            1,
+            || {
+                never_def += 1;
+                false
+            },
+            || {
+                never_drn += 1;
+                true
+            },
+        ));
+        assert!(!m5_tvb_should_promote(
+            true,
+            false,
+            1,
+            0,
+            || true,
+            || {
+                never_drn += 1;
+                true
+            },
+        ));
+        assert_eq!(never_def, 0);
+        assert_eq!(never_drn, 0);
+        assert!(!m5_tvb_should_promote(true, false, 1, 0, || false, || false));
+    }
+
+    /// `ProgressTimeline` publishes `drm_aurora_queue_progress.completed_timeline` in strict
+    /// cumulative order even when fences retire out of order, and stops writing after `detach`.
+    #[test]
+    fn test_progress_timeline_ordering() {
+        let mut page = uapi::drm_aurora_queue_progress {
+            ring_cons: 0,
+            pad: 0,
+            completed_timeline: 0,
+        };
+        let slot_a = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(21, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let slot_b = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(22, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (f5, s5) = ok!(slot_a.push(false));
+        let (f6, s6) = ok!(slot_b.push(true));
+        let (f7, s7) = ok!(slot_b.push(true));
+        let (f8, s8) = ok!(slot_a.push(false));
+
+        // SAFETY: `page` outlives `tl` and `tl.detach()` runs before `page` drops.
+        let tl = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page.completed_timeline) });
+        tl.arm(ok!(shim::TimelineNode::new()), &f5, 5);
+        tl.arm(ok!(shim::TimelineNode::new()), &f6, 6);
+        tl.arm(ok!(shim::TimelineNode::new()), &f7, 7);
+        tl.arm(ok!(shim::TimelineNode::new()), &f8, 8);
+        assert_eq!(page.completed_timeline, 0);
+
+        /* f6 and f7 complete out of order before f5: completed_timeline must stay 0! */
+        assert_eq!(slot_b.retire_hardirq(s7, 1), 2);
+        let _ = s6;
+        assert_eq!(page.completed_timeline, 0);
+
+        /* f5 completes: completed_timeline jumps across 5, 6, 7 to 7! */
+        assert_eq!(slot_a.retire_hardirq(s5, 1), 1);
+        assert_eq!(page.completed_timeline, 7);
+
+        /* After detach, retiring f8 must not touch `page.completed_timeline` or UAF. */
+        tl.detach();
+        assert_eq!(slot_a.retire_hardirq(s8, 1), 1);
+        assert_eq!(page.completed_timeline, 7);
+    }
+
+    /// A cumulative point chained behind an untracked ordinary timeline point (e.g. a deferred
+    /// non-cumulative KICK A at T:1 followed by an empty sole-cumulative KICK B at T:2 using
+    /// the signalled stub) must wait for T:1 before publishing T:2 on `completed_timeline`,
+    /// while subsequent cumulative points (T:3) stay on the direct single-callback fast path.
+    #[test]
+    fn test_progress_timeline_waits_for_untracked_predecessor() {
+        use kernel::dma_fence::RawDmaFence;
+        let mut page = uapi::drm_aurora_queue_progress {
+            ring_cons: 0,
+            pad: 0,
+            completed_timeline: 0,
+        };
+        let syncobj = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(23, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (f1, s1) = ok!(slot.push(false));
+        let (f3, s3) = ok!(slot.push(false));
+
+        /* KICK A: ordinary (non-cumulative) timeline output T:1 backed by unsignalled f1. */
+        syncobj.add_point(ok!(kernel::dma_fence::FenceChain::new()), &f1, 1);
+        let chain1 = ok!(syncobj.fence_get());
+        assert!(!shim::fence_is_signaled(chain1.raw()));
+
+        /* KICK B: empty kick with signalled stub and sole cumulative output T:2. */
+        // SAFETY: `page` outlives `tl` and `tl.detach()` runs before `page` drops.
+        let tl = ok!(unsafe { shim::ProgressTimeline::new(&raw mut page.completed_timeline) });
+        let stub = shim::fence_stub();
+        syncobj.add_point(ok!(kernel::dma_fence::FenceChain::new()), &stub, 2);
+        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &syncobj, &stub, 2);
+        let chain2 = ok!(syncobj.fence_get());
+        /* T:1 has not signalled: neither the syncobj chain nor completed_timeline may report 2. */
+        assert!(!shim::fence_is_signaled(chain2.raw()));
+        assert_eq!(page.completed_timeline, 0);
+
+        /* KICK C: normal cumulative output T:3 chained directly behind T:2 (fast path). */
+        syncobj.add_point(ok!(kernel::dma_fence::FenceChain::new()), &f3, 3);
+        tl.arm_syncobj(ok!(shim::TimelineNode::new()), &syncobj, &f3, 3);
+        assert_eq!(page.completed_timeline, 0);
+
+        /* Retire T:1 (f1): chain1 signals via irq_work and completed_timeline advances to 2,
+         * while T:3 stays pending until f3 retires. */
+        assert_eq!(slot.retire_hardirq(s1, 1), 1);
+        ok!(shim::fence_wait(chain1.raw(), 1000));
+        ok!(shim::fence_wait(chain2.raw(), 1000));
+        assert_eq!(page.completed_timeline, 2);
+
+        /* Retire T:3 (f3): completed_timeline advances synchronously to 3. */
+        assert_eq!(slot.retire_hardirq(s3, 1), 1);
+        assert_eq!(page.completed_timeline, 3);
+        tl.detach();
     }
 
     /// Classic renders of different VMs run side by side unless either has mesh shading, and
@@ -3486,7 +3897,11 @@ mod tests {
             (0x6030, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x8132, COMMON, AS_BUILD | NO_QUERY),
             (0x8140, COMMON, AS_BUILD | NO_QUERY),
-            (0x6050, COMMON | WRITES | WHOLE, MATRIX | VISIBLE | NO_QUERY),
+            (
+                0x6050,
+                COMMON | WRITES | WHOLE,
+                MATRIX | VISIBLE | NO_QUERY | ring::COST_MASK,
+            ),
         ];
         for (id, takes, comp_takes) in tiers {
             let spec = ok!(chip::lookup_by_id(id));
@@ -6255,6 +6670,7 @@ mod tests {
             render: true,
             vm: 3,
             gen: 2,
+            has_host_ts: false,
         };
         fence::export_source(&f, src);
         // SAFETY: `f` holds a reference.
@@ -6263,7 +6679,7 @@ mod tests {
         /* A different channel or pair lacks the first one's parent dependency. Only
          * another kick on the same channel or pair may elide the input wait. */
         let mut waits = queue::FwWaits::new();
-        assert!(waits.adopt(&f, src.vm));
+        assert!(waits.adopt(&f, src.vm, false));
         assert!(waits.untaken());
         for (compute, channel) in [(true, 0), (false, 1), (true, 2), (false, 0), (true, 1)] {
             let mut deps = [(0, 0, 0); 8];
@@ -6296,6 +6712,298 @@ mod tests {
         assert_eq!(leaves[0].as_ref().map(|l| l.raw()), Some(f.raw()));
         assert_eq!(slot.retire_hardirq(s2, 1), 2);
         assert_eq!(shim::fence_leaves(&f, &mut leaves[1..]), Some(0));
+    }
+
+    /// A source exported while its producer slot has pending host-written timestamps
+    /// (`FwSource::has_host_ts`) is adopted in firmware by a non-query-accessing consumer
+    /// (renders or `NO_QUERY_ACCESS` computes), and falls back to a host wait for a
+    /// query-accessing compute consumer.
+    #[test]
+    fn test_fw_wait_host_ts_decoupling() {
+        use kernel::dma_fence::RawDmaFence;
+        use queue::{publication_waits, settle_inputs, FwWaits};
+        const VM: u32 = 9;
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(11, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (f, _) = ok!(slot.push(true));
+        let src = fence::FwSource {
+            qid: 11,
+            ts: 0x200,
+            render: false,
+            vm: VM,
+            gen: 4,
+            has_host_ts: true,
+        };
+        fence::export_source(&f, src);
+        // SAFETY: `f` holds a reference.
+        assert_eq!(unsafe { fence::fw_source(f.raw()) }, Some(src));
+
+        /* Query-accessing consumer: refuses firmware adoption and keeps the host wait. */
+        let mut qa_waits = FwWaits::new();
+        assert!(!qa_waits.adopt(&f, VM, false));
+        assert!(!qa_waits.untaken());
+        assert!(!qa_waits.has_host_ts());
+
+        /* Non-query-accessing / render consumer: adopts the firmware wait. */
+        let mut nqa_waits = FwWaits::new();
+        assert!(nqa_waits.adopt(&f, VM, true));
+        assert!(nqa_waits.untaken());
+        assert!(nqa_waits.has_host_ts());
+        let mut deps = [(0, 0, 0); 8];
+        assert!(nqa_waits.settled(false, 0, src.gen));
+        assert_eq!(nqa_waits.take(false, 0, &mut deps), 1);
+        assert_eq!(deps[0], (src.qid, src.ts, 1));
+
+        /* Deferred settle_inputs: same split between non-query and query-accessing consumers. */
+        let mut inputs = KVec::new();
+        ok!(inputs.push(f.clone(), GFP_KERNEL));
+        let mut host = KVec::new();
+        let mut failed = false;
+        let mut fw_nqa = FwWaits::new();
+        ok!(settle_inputs(
+            &mut inputs,
+            &mut host,
+            &mut failed,
+            true,
+            true,
+            &mut fw_nqa,
+            VM,
+            src.gen,
+        ));
+        assert!(host.is_empty() && !failed && fw_nqa.untaken() && fw_nqa.has_host_ts());
+
+        let mut fw_qa = FwWaits::new();
+        ok!(settle_inputs(
+            &mut inputs,
+            &mut host,
+            &mut failed,
+            true,
+            false,
+            &mut fw_qa,
+            VM,
+            src.gen,
+        ));
+        assert_eq!((host.len(), inputs.len()), (1, 0));
+        assert!(!fw_qa.untaken() && !fw_qa.has_host_ts());
+
+        /* publication_waits does not stall on a kept sibling when a published leaf has_host_ts
+         * and the consumer accesses queries. */
+        let mut pubs = KVec::new();
+        assert!(!ok!(publication_waits(&f, VM, false, &mut pubs)));
+        assert!(pubs.is_empty());
+
+        slot.abort_all(ECANCELED);
+    }
+
+    /// Transitive `has_host_ts` tracking on a consumer queue (`ForeignTsWriters`), out-of-order
+    /// slot retirement preservation via `OutFence` leaves, recomputation of `FwWaits::has_host_ts()`
+    /// in `settled()`, inline capacity bounds, and `Deferred` `no_query_access` gating.
+    #[test]
+    fn test_fw_wait_transitive_host_ts_and_settle() {
+        use kernel::dma_fence::RawDmaFence;
+        use queue::{deferred_no_query_access, ForeignTsWriters, FwWaits, FOREIGN_TS_MAX};
+        const VM: u32 = 12;
+
+        /* Producer queue P exports a fence with pending host-written timestamps. */
+        let slot_p = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(31, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (f_p, s_p) = ok!(slot_p.push(true));
+        let src_p = fence::FwSource {
+            qid: 31,
+            ts: 0x300,
+            render: false,
+            vm: VM,
+            gen: 7,
+            has_host_ts: true,
+        };
+        fence::export_source(&f_p, src_p);
+
+        /* Consumer queue Q adopts P's fence with NO_QUERY_ACCESS and retains it in
+         * `ForeignTsWriters` without heap allocation. */
+        let mut q_waits = FwWaits::new();
+        assert!(q_waits.adopt(&f_p, VM, true));
+        assert!(q_waits.has_host_ts());
+        assert!(q_waits.settled(false, 0, src_p.gen));
+        let mut q_foreign = ForeignTsWriters::new();
+        assert!(q_foreign.can_record(&q_waits));
+        let mut deps = [(0, 0, 0); 8];
+        assert_eq!(q_waits.take(false, 0, &mut deps), 1);
+        q_foreign.record(&q_waits);
+
+        /* Subsequent query-reading submit on Q sees the pending foreign timestamp writer. */
+        let pending = q_foreign.first_pending();
+        assert!(pending.is_some());
+        assert_eq!(pending.as_ref().map(|f| f.raw()), Some(f_p.raw()));
+        assert!(q_foreign.has_pending());
+
+        /* Queue Q exports its own slot fence with `has_host_ts = slot_q.host_timestamps_pending()`
+         * (`false`) and arms its visible output fence over `[f_q1, snapshot_pending()]`. */
+        let slot_q = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(32, 0, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let (f_q1, s_q1) = ok!(slot_q.push(false));
+        assert!(!slot_q.host_timestamps_pending());
+        fence::export_source(
+            &f_q1,
+            fence::FwSource {
+                qid: 32,
+                ts: 0x400,
+                render: true,
+                vm: VM,
+                gen: 7,
+                has_host_ts: slot_q.host_timestamps_pending(),
+            },
+        );
+        let snap = q_foreign.snapshot_pending();
+        let foreign_f = ok!(snap[0].as_ref());
+        assert_eq!(foreign_f.raw(), f_p.raw());
+        let out_q1 = ok!(shim::OutFence::new()).arm(&[f_q1.raw(), foreign_f.raw()], None);
+
+        /* Out-of-order retirement: retire Q's slot BEFORE P's host write completes.
+         * Q's visible output fence must stay unsignalled until P retires, so a query-reading
+         * 3rd queue R still keeps a host wait instead of skipping Q's fence, while a
+         * non-query queue Q2 still adopts P in firmware without a host stall. */
+        assert_eq!(slot_q.retire_hardirq(s_q1, 1), 1);
+        assert!(shim::fence_is_signaled(f_q1.raw()));
+        assert!(!shim::fence_is_signaled(out_q1.raw()));
+        let mut r_waits = FwWaits::new();
+        assert!(!r_waits.adopt(&out_q1, VM, false));
+        let mut q2_waits = FwWaits::new();
+        assert!(q2_waits.adopt(&out_q1, VM, true));
+        assert!(q2_waits.has_host_ts());
+
+        /* Another FwWaits still holding f_p untaken (to verify settled() recomputes has_host_ts). */
+        let mut untaken_waits = FwWaits::new();
+        assert!(untaken_waits.adopt(&f_p, VM, true));
+        assert!(untaken_waits.has_host_ts());
+
+        /* Push Q's second command before P retires, wrapped with P in out_q2. */
+        let (f_q2, s_q2) = ok!(slot_q.push(false));
+        fence::export_source(
+            &f_q2,
+            fence::FwSource {
+                qid: 32,
+                ts: 0x401,
+                render: true,
+                vm: VM,
+                gen: 7,
+                has_host_ts: slot_q.host_timestamps_pending(),
+            },
+        );
+        let out_q2 = ok!(shim::OutFence::new()).arm(&[f_q2.raw(), f_p.raw()], None);
+
+        /* Once P's fence signals (after P's host timestamps are written), out_q1 signals,
+         * Q's foreign writer clears, out_q2 drops its signalled P leaf so even query-reading R
+         * adopts f_q2 in firmware, and `FwWaits::settled()` clears `has_host_ts`. */
+        assert_eq!(slot_p.retire_hardirq(s_p, 1), 1);
+        assert!(shim::fence_is_signaled(out_q1.raw()));
+        assert!(!shim::fence_is_signaled(out_q2.raw()));
+        assert!(q_foreign.first_pending().is_none());
+        assert!(!q_foreign.has_pending());
+        assert!(untaken_waits.settled(true, 0, src_p.gen));
+        assert!(!untaken_waits.has_host_ts());
+        assert!(q_waits.settled(false, 0, src_p.gen));
+        assert!(!q_waits.has_host_ts());
+        assert!(r_waits.adopt(&out_q2, VM, false));
+        assert!(!r_waits.has_host_ts());
+
+        /* Inline capacity guard: FOREIGN_TS_MAX distinct foreign contexts fit, a 4th unsignalled
+         * context is rejected by `can_record()` instead of being dropped, and updating an
+         * existing context still fits. */
+        let mut cap_foreign = ForeignTsWriters::new();
+        let mut cap_slots: KVec<kernel::sync::Arc<fence::StampSlot>> = KVec::new();
+        let mut cap_stamps: KVec<u64> = KVec::new();
+        for i in 0..=FOREIGN_TS_MAX {
+            let slot = ok!(kernel::sync::Arc::pin_init(
+                fence::StampSlot::new_with_base(40 + i as u32, 0, core::ptr::null_mut()),
+                GFP_KERNEL,
+            ));
+            let (f, s) = ok!(slot.push(true));
+            fence::export_source(
+                &f,
+                fence::FwSource {
+                    qid: 40 + i as u32,
+                    ts: 0x500 + i as u64,
+                    render: false,
+                    vm: VM,
+                    gen: 7,
+                    has_host_ts: true,
+                },
+            );
+            let mut w = FwWaits::new();
+            assert!(w.adopt(&f, VM, true));
+            if i < FOREIGN_TS_MAX {
+                assert!(cap_foreign.can_record(&w));
+                cap_foreign.record(&w);
+            } else {
+                assert!(!cap_foreign.can_record(&w));
+                assert!(w.first_host_ts_fence().is_some());
+                /* Retiring one existing context reopens a slot for the 4th writer. */
+                assert_eq!(ok!(cap_slots.first()).retire_hardirq(*ok!(cap_stamps.first()), 1), 1);
+                assert!(cap_foreign.can_record(&w));
+                cap_foreign.record(&w);
+            }
+            ok!(cap_slots.push(slot, GFP_KERNEL));
+            ok!(cap_stamps.push(s, GFP_KERNEL));
+        }
+        for (slot, s) in cap_slots.iter().zip(cap_stamps.iter()).skip(1) {
+            assert_eq!(slot.retire_hardirq(*s, 1), 1);
+        }
+
+        /* Deferred worker `no_query_access` requires both KICK flag and per-compute flags. */
+        let mut render_cmd = ring::DecodedCmd::zeroed();
+        render_cmd.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        let mut comp_nqa = ring::DecodedCmd::zeroed();
+        comp_nqa.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        comp_nqa.compute.compute_flags =
+            uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS;
+        let mut comp_qa = ring::DecodedCmd::zeroed();
+        comp_qa.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        assert!(!deferred_no_query_access(false, &[render_cmd.clone()]));
+        assert!(deferred_no_query_access(true, &[render_cmd.clone(), comp_nqa.clone()]));
+        assert!(!deferred_no_query_access(true, &[render_cmd, comp_nqa, comp_qa]));
+
+        assert_eq!(slot_q.retire_hardirq(s_q2, 1), 1);
+    }
+
+    #[test]
+    fn test_compute_placement() {
+        use queue::{compute_spread, CompThrough, ComputeLog, ComputeMark};
+        use ring::{COST_AUTO, COST_HEAVY, COST_LIGHT};
+
+        assert!(compute_spread(COST_HEAVY, false));
+        assert!(!compute_spread(COST_LIGHT, true));
+        for cost in [0, COST_AUTO] {
+            assert!(!compute_spread(cost, false));
+            assert!(compute_spread(cost, true));
+        }
+
+        let mut log = ok!(ComputeLog::new());
+        let mark = |seq, ch| ComputeMark {
+            seq,
+            ch,
+            kick: 10 + seq,
+            stamp: seq,
+        };
+        for (seq, ch) in [(1, 1), (2, 0), (3, 1), (4, 2)] {
+            log.note(mark(seq, ch));
+        }
+        // C5 names C2, so C1 is required but neither C3 nor C4 is.
+        let at = |back, ch| log.compute_prior(5, back, ch);
+        assert_eq!(at(3, 1), CompThrough::At(mark(1, 1)));
+        assert_eq!(at(3, 2), CompThrough::Nothing);
+        assert_eq!(at(2, 1), CompThrough::At(mark(3, 1)));
+        assert_eq!(at(1, 2), CompThrough::Newest);
+        assert_eq!(at(5, 1), CompThrough::Nothing);
+        assert_eq!(at(0, 1), CompThrough::Nothing);
+
+        log.note(mark(130, 0));
+        assert_eq!(log.compute_prior(131, 130, 1), CompThrough::Newest);
     }
 
     /// A compute kick's channel, as stock picks it (`compute_direct`, g17/runtime.rs:4040-4090).
@@ -6948,6 +7656,7 @@ mod tests {
             render: false,
             vm: VM,
             gen: 0,
+            has_host_ts: false,
         };
         fence::export_source(&child, src);
         /* The producer's KICK is kept: its outputs get an output fence not resolved yet. */
@@ -6956,9 +7665,9 @@ mod tests {
         assert!(shim::out_published(&kept, VM + 1).is_none());
         /* No kick to wait for in firmware yet: the consumer waits for its publication. */
         let mut fw = FwWaits::new();
-        assert!(!fw.adopt(&kept, VM));
+        assert!(!fw.adopt(&kept, VM, false));
         let mut waits = KVec::new();
-        assert!(ok!(publication_waits(&kept, VM, &mut waits)));
+        assert!(ok!(publication_waits(&kept, VM, false, &mut waits)));
         let published = ok!(waits.as_slice().first()).clone();
         assert!(!shim::fence_is_signaled(published.raw()));
         /* On the worker before the producer is published: it waits for that, and adopts
@@ -6972,6 +7681,7 @@ mod tests {
             &mut before,
             &mut failed,
             true,
+            false,
             &mut fw,
             VM,
             0
@@ -6989,6 +7699,7 @@ mod tests {
             &mut after,
             &mut failed,
             true,
+            false,
             &mut fw,
             VM,
             0
@@ -7004,6 +7715,7 @@ mod tests {
             &mut host,
             &mut failed,
             false,
+            false,
             &mut fw2,
             VM,
             0
@@ -7013,7 +7725,7 @@ mod tests {
         let dropped = ok!(shim::OutFence::new()).defer();
         shim::out_keep(&dropped, VM, 0x1000, 2);
         let mut waits = KVec::new();
-        assert!(ok!(publication_waits(&dropped, VM, &mut waits)));
+        assert!(ok!(publication_waits(&dropped, VM, false, &mut waits)));
         shim::out_resolve(&dropped, &[], Some(ECANCELED));
         let mut gate = None;
         assert!(next_wait(&mut gate, &mut waits, &mut failed).is_none());
@@ -8045,32 +8757,117 @@ mod tests {
         use queue::render_pair;
         let depth = queue::render_depth(true, 2);
         /* A queue's first render takes its own pair, its second pair claimed. */
-        assert_eq!(render_pair(&[(0, 0, false), (0, 0, false)], depth, None), 0);
+        assert_eq!(render_pair(&[(0, 0, false), (0, 0, false)], depth, None, false), 0);
         /* Short renders stay on the busy pair up to its depth, then take the idle one. */
-        assert_eq!(render_pair(&[(1, 5, false), (0, 0, false)], depth, None), 0);
+        assert_eq!(render_pair(&[(1, 5, false), (0, 0, false)], depth, None, false), 0);
         assert_eq!(
-            render_pair(&[(depth - 1, 5, false), (0, 0, false)], depth, None),
+            render_pair(&[(depth - 1, 5, false), (0, 0, false)], depth, None, false),
             0
         );
         assert_eq!(
-            render_pair(&[(depth, 5, false), (0, 0, false)], depth, None),
+            render_pair(&[(depth, 5, false), (0, 0, false)], depth, None, false),
             1
         );
-        assert_eq!(render_pair(&[(3, 5, false), (7, 6, false)], depth, None), 1);
+        assert_eq!(render_pair(&[(3, 5, false), (7, 6, false)], depth, None, false), 1);
         /* Sustained heavy renders: a busy pair holds one more, then the idle pair takes the
          * next, or the least loaded busy one. */
-        assert_eq!(render_pair(&[(1, 5, true), (0, 0, false)], depth, None), 0);
-        assert_eq!(render_pair(&[(2, 5, true), (0, 0, false)], depth, None), 1);
-        assert_eq!(render_pair(&[(2, 5, true), (1, 6, false)], depth, None), 1);
-        assert_eq!(render_pair(&[(3, 5, true), (2, 6, false)], depth, None), 1);
+        assert_eq!(render_pair(&[(1, 5, true), (0, 0, false)], depth, None, false), 0);
+        assert_eq!(render_pair(&[(2, 5, true), (0, 0, false)], depth, None, false), 1);
+        assert_eq!(render_pair(&[(2, 5, true), (1, 6, false)], depth, None, false), 1);
+        assert_eq!(render_pair(&[(3, 5, true), (2, 6, false)], depth, None, false), 1);
         /* Idle pairs: the one that took a render last. Full pairs: the least loaded. */
-        assert_eq!(render_pair(&[(0, 5, false), (0, 6, false)], depth, None), 1);
+        assert_eq!(render_pair(&[(0, 5, false), (0, 6, false)], depth, None, false), 1);
         assert_eq!(
-            render_pair(&[(depth, 6, false), (depth, 5, false)], depth, None),
+            render_pair(&[(depth, 6, false), (depth, 5, false)], depth, None, false),
             0
         );
         /* A queue holding one pair keeps it. */
-        assert_eq!(render_pair(&[(depth, 5, true)], depth, None), 0);
+        assert_eq!(render_pair(&[(depth, 5, true)], depth, None, false), 0);
+    }
+
+    /// Six independent small renders sharing a common prior render with disjoint attachments
+    /// spread evenly across pair 0 and pair 1 even when `heavy_run == 0` (`sustained == false`),
+    /// while dependent renders stay on pair 0 and keep full class-2 TA waits.
+    #[test]
+    fn test_render_pair_independent_burst() {
+        use queue::{cross_pair_prior, independent_render_burst, render_pair};
+        let depth = queue::render_depth(true, 2);
+        let mk_render = |rseq: u64, prior: u64, att_base: u64| {
+            let mut c = ring::DecodedCmd::zeroed();
+            c.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+            c.rseq = rseq;
+            c.render.ta_prior_render = prior;
+            c.render.frag_prior_render = prior;
+            c.attachments.ranges[0] = (att_base, att_base + 0x1000);
+            c.attachments.count = 1;
+            c
+        };
+
+        /* 6 independent renders sharing prior render 10 (distances 1..=6), disjoint attachments. */
+        let mut burst: KVec<ring::DecodedCmd> = KVec::new();
+        for i in 0..6u64 {
+            ok!(burst.push(mk_render(11 + i, 1 + i, 0x10_0000 + i * 0x10000), GFP_KERNEL));
+        }
+        let mut pairs = [(0usize, 0u64, false), (0usize, 0u64, false)];
+        let mut seq = 0u64;
+        let mut picked = [0usize; 6];
+        for ci in 0..6usize {
+            assert!(independent_render_burst(&burst, ci));
+            let p = render_pair(&pairs, depth, None, true);
+            picked[ci] = p;
+            seq += 1;
+            pairs[p].0 += 1;
+            pairs[p].1 = seq;
+            if ci > 0 {
+                assert_eq!(cross_pair_prior(&burst[ci], true), Some(10));
+            }
+            /* Every member still carries its render barrier (full same-pair class-2 TA wait). */
+            assert_ne!(burst[ci].render.ta_prior_render, 0);
+        }
+        assert_eq!(picked, [0, 1, 0, 1, 0, 1]);
+        assert_eq!((pairs[0].0, pairs[1].0), (3, 3));
+
+        /* 6 dependent renders (each depends on the immediately preceding render, back == 1):
+         * not an independent burst, so with heavy_run == 0 all stay on pair 0 with full waits. */
+        let mut chain: KVec<ring::DecodedCmd> = KVec::new();
+        for i in 0..6u64 {
+            ok!(chain.push(mk_render(11 + i, 1, 0x10_0000 + i * 0x10000), GFP_KERNEL));
+        }
+        let mut dep_pairs = [(0usize, 0u64, false), (0usize, 0u64, false)];
+        let mut dep_seq = 0u64;
+        for ci in 0..6usize {
+            assert!(!independent_render_burst(&chain, ci));
+            let p = render_pair(&dep_pairs, depth, None, false);
+            assert_eq!(p, 0);
+            dep_seq += 1;
+            dep_pairs[p].0 += 1;
+            dep_pairs[p].1 = dep_seq;
+        }
+        assert_eq!((dep_pairs[0].0, dep_pairs[1].0), (6, 0));
+
+        /* Overlapping attachments prevent burst spreading; join pins to the overlapping pair. */
+        let mut overlap: KVec<ring::DecodedCmd> = KVec::new();
+        ok!(overlap.push(mk_render(11, 1, 0x10_0000), GFP_KERNEL));
+        ok!(overlap.push(mk_render(12, 2, 0x10_0800), GFP_KERNEL));
+        assert!(!independent_render_burst(&overlap, 0));
+        assert!(!independent_render_burst(&overlap, 1));
+        assert_eq!(render_pair(&[(1, 1, false), (0, 0, false)], depth, Some(0), true), 0);
+
+        /* Compute-mediated dependency R0 -> C -> R1 is not independent. */
+        let mut mediated: KVec<ring::DecodedCmd> = KVec::new();
+        ok!(mediated.push(mk_render(11, 1, 0x10_0000), GFP_KERNEL));
+        let mut comp = ring::DecodedCmd::zeroed();
+        comp.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16;
+        comp.rseq = 11;
+        comp.cseq = 1;
+        comp.compute.prior_render = 1;
+        ok!(mediated.push(comp, GFP_KERNEL));
+        let mut r1 = mk_render(12, 2, 0x20_0000);
+        r1.cseq = 1;
+        r1.render.ta_prior_compute = 1;
+        ok!(mediated.push(r1, GFP_KERNEL));
+        assert!(!independent_render_burst(&mediated, 0));
+        assert!(!independent_render_burst(&mediated, 2));
     }
 
     /// Renders of a queue's two pairs are ordered by their footprints as stock plans an owner's
@@ -8116,15 +8913,15 @@ mod tests {
         /* The joined pair takes the render below its depth, else the least loaded other. */
         let depth = queue::render_depth(true, 2);
         assert_eq!(
-            render_pair(&[(3, 5, false), (1, 6, false)], depth, Some(0)),
+            render_pair(&[(3, 5, false), (1, 6, false)], depth, Some(0), false),
             0
         );
         assert_eq!(
-            render_pair(&[(depth, 5, false), (1, 6, false)], depth, Some(0)),
+            render_pair(&[(depth, 5, false), (1, 6, false)], depth, Some(0), false),
             1
         );
         assert_eq!(
-            render_pair(&[(depth, 5, false), (depth, 6, false)], depth, Some(0)),
+            render_pair(&[(depth, 5, false), (depth, 6, false)], depth, Some(0), false),
             0
         );
     }
@@ -8369,10 +9166,10 @@ mod tests {
         assert_eq!(shim::fence_leaves(&point, &mut leaves), Some(1));
         assert_eq!(raw(&leaves[0]), Some(ok!(kept.get(11)).raw()));
         let mut fw = FwWaits::new();
-        assert!(!fw.adopt(&point, VM));
+        assert!(!fw.adopt(&point, VM, false));
         assert!(!fw.untaken());
         let mut waits = KVec::new();
-        assert!(ok!(publication_waits(&point, VM, &mut waits)));
+        assert!(ok!(publication_waits(&point, VM, false, &mut waits)));
         assert_eq!(waits.len(), 1);
         let last = ok!(waits.first()).clone();
         /* Out of order: the last is published first, its command exported. The rest come back
@@ -8383,6 +9180,7 @@ mod tests {
             render: false,
             vm: VM,
             gen: 0,
+            has_host_ts: false,
         };
         let mut children: KVec<(Fence, u64)> = KVec::new();
         let (c, s) = ok!(slot.push(true));
@@ -8397,9 +9195,9 @@ mod tests {
             Some(ok!(kept.get(10)).raw()),
         ];
         assert!(want.contains(&raw(&leaves[0])) && want.contains(&raw(&leaves[1])));
-        assert!(!fw.adopt(&point, VM));
+        assert!(!fw.adopt(&point, VM, false));
         let mut waits = KVec::new();
-        assert!(ok!(publication_waits(&point, VM, &mut waits)));
+        assert!(ok!(publication_waits(&point, VM, false, &mut waits)));
         assert_eq!(waits.len(), 1);
         /* In order now: each published, its command on the same channel. A collection still
          * holds every KICK kept, and its kick in firmware once they all are. */
@@ -8414,6 +9212,7 @@ mod tests {
                 &mut before,
                 &mut failed,
                 true,
+                false,
                 &mut fw2,
                 VM,
                 0
@@ -8437,6 +9236,7 @@ mod tests {
             &mut after,
             &mut failed,
             true,
+            false,
             &mut fw,
             VM,
             0
@@ -8467,10 +9267,10 @@ mod tests {
         assert!(want.contains(&raw(&leaves[0])) && want.contains(&raw(&leaves[1])));
         assert_ne!(raw(&leaves[0]), raw(&leaves[1]));
         let mut pubs = KVec::new();
-        assert!(ok!(publication_waits(&point, VM, &mut pubs)));
+        assert!(ok!(publication_waits(&point, VM, false, &mut pubs)));
         assert_eq!(pubs.len(), 2);
         /* Another VM's backlog: one leaf, but no publication to wait for here; nothing taken. */
-        assert!(!ok!(publication_waits(&point, VM + 1, &mut pubs)));
+        assert!(!ok!(publication_waits(&point, VM + 1, false, &mut pubs)));
         assert_eq!(pubs.len(), 2);
         /* Output fences no backlog keeps stay apart: nine overflow a collection. */
         let timeline = ok!(kernel::drm::syncobj::SyncObj::new_kunit());
@@ -8486,7 +9286,7 @@ mod tests {
         assert_eq!(shim::fence_leaves(&point, &mut leaves), None);
         assert!(leaves.iter().all(Option::is_none));
         let mut waits = KVec::new();
-        assert!(!ok!(publication_waits(&point, VM, &mut waits)));
+        assert!(!ok!(publication_waits(&point, VM, false, &mut waits)));
         assert!(waits.is_empty());
         /* A KICK cancelled before its publication fails who waits for it. */
         for o in Iterator::chain(two.iter(), loose.iter()) {
@@ -8654,6 +9454,7 @@ mod tests {
             render: false,
             vm: 1,
             gen: 0,
+            has_host_ts: false,
         };
         let mut have = [None; 3];
         assert_eq!(queue::fw_wait_merge(&mut have, s(4, 10)), Some((0, true)));
@@ -13528,6 +14329,7 @@ mod tests {
                 render: false,
                 vm: 7,
                 gen: 0,
+                has_host_ts: false,
             },
         );
         fence::export_source(
@@ -13538,6 +14340,7 @@ mod tests {
                 render: false,
                 vm: 7,
                 gen: 0,
+                has_host_ts: false,
             },
         );
         /* 1) Single-hop G17P fast path is representable; two foreign or mixed local+foreign
@@ -13547,9 +14350,9 @@ mod tests {
         assert!(!queue::g17p_fw_wait_representable(2, false));
         assert!(!queue::g17p_fw_wait_representable(1, true));
         let mut fw_multi = queue::FwWaits::new();
-        assert!(fw_multi.adopt(&f1, 7));
+        assert!(fw_multi.adopt(&f1, 7, false));
         assert_eq!(fw_multi.live_count(), 1);
-        assert!(fw_multi.adopt(&f2, 7));
+        assert!(fw_multi.adopt(&f2, 7, false));
         assert_eq!(fw_multi.live_count(), 2);
         assert!(!queue::g17p_fw_wait_representable(
             fw_multi.live_count(),
@@ -13570,6 +14373,7 @@ mod tests {
             &mut agg_failed,
             1,
             None,
+            false,
             &mut fw_capped,
             7,
             0,
@@ -13581,7 +14385,7 @@ mod tests {
         /* 3) OutFence armed with explicit error + live child must NOT adopt the live child. */
         let agg_armed_err = ok!(shim::OutFence::new()).arm(&[f1.raw()], Some(EIO));
         let mut fw_armed_err = queue::FwWaits::new();
-        assert!(!fw_armed_err.adopt(&agg_armed_err, 7));
+        assert!(!fw_armed_err.adopt(&agg_armed_err, 7, false));
         assert!(!fw_armed_err.has_pending());
         /* 4) Nested OutputAnchor::scope: OutFence wrapping previous dma_fence_chain + current
          *    stamp unwraps cleanly to one latest leaf, and propagates an earlier chain error. */
@@ -13604,6 +14408,7 @@ mod tests {
                         render: false,
                         vm: 7,
                         gen: 0,
+                        has_host_ts: false,
                     },
                 );
                 let prev = anchor.fence_get();
@@ -13624,7 +14429,7 @@ mod tests {
                 latest_f.as_ref().map(|f| f.raw())
             );
             let mut fw_scope = queue::FwWaits::new();
-            assert!(fw_scope.adopt(&pt6, 7));
+            assert!(fw_scope.adopt(&pt6, 7, false));
             assert_eq!(fw_scope.live_foreign_count(None), 1);
             /* Errored earlier point inside previous chain forces host fallback (-ECANCELED). */
             let s_err = ok!(kernel::sync::Arc::pin_init(
@@ -13638,7 +14443,7 @@ mod tests {
             let scope_err = ok!(shim::OutFence::new()).arm(&[prev_err.raw(), f1.raw()], None);
             s_err.abort_all(ENODATA);
             let mut fw_scope_err = queue::FwWaits::new();
-            assert!(!fw_scope_err.adopt(&scope_err, 7));
+            assert!(!fw_scope_err.adopt(&scope_err, 7, false));
             assert!(!fw_scope_err.has_pending());
             sa.abort_all(EIO);
         }
@@ -13663,6 +14468,7 @@ mod tests {
                     render: false,
                     vm: 7,
                     gen: 3,
+                    has_host_ts: false,
                 },
             );
             let (f_f1, _) = ok!(s1.push(true));
@@ -13674,6 +14480,7 @@ mod tests {
                     render: false,
                     vm: 7,
                     gen: 3,
+                    has_host_ts: false,
                 },
             );
             let (f_f2, _) = ok!(s2.push(true));
@@ -13685,11 +14492,12 @@ mod tests {
                     render: false,
                     vm: 7,
                     gen: 3,
+                    has_host_ts: false,
                 },
             );
             let mut fw_own1 = queue::FwWaits::new();
-            assert!(fw_own1.adopt(&f_own, 7));
-            assert!(fw_own1.adopt(&f_f1, 7));
+            assert!(fw_own1.adopt(&f_own, 7, false));
+            assert!(fw_own1.adopt(&f_f1, 7, false));
             assert!(fw_own1.settled(true, 0, 3));
             assert_eq!(fw_own1.live_foreign_count(Some(20)), 1);
             assert!(queue::g17p_fw_wait_representable(
@@ -13721,6 +14529,7 @@ mod tests {
                 &mut fail_o2,
                 1,
                 Some(20),
+                false,
                 &mut fw_o2,
                 7,
                 3,
@@ -13738,10 +14547,11 @@ mod tests {
                     render: false,
                     vm: 7,
                     gen: 2,
+                    has_host_ts: false,
                 },
             );
             let mut fw_old = queue::FwWaits::new();
-            assert!(fw_old.adopt(&f_old, 7));
+            assert!(fw_old.adopt(&f_old, 7, false));
             assert!(!fw_old.settled(true, 0, 3));
             /* 2-slot StampSlot producer error propagation + same-QID post-adopt error. */
             let s_cons = ok!(kernel::sync::Arc::pin_init(
@@ -13752,7 +14562,7 @@ mod tests {
             s_cons.set_producer(st_cons, &f_f1);
             s_cons.set_producer(st_cons, &f_own);
             let mut fw_own_err = queue::FwWaits::new();
-            assert!(fw_own_err.adopt(&f_own, 7));
+            assert!(fw_own_err.adopt(&f_own, 7, false));
             s_own.abort_all(ENODATA);
             assert!(!fw_own_err.settled(true, 0, 3));
             assert_eq!(s_cons.retire_hardirq(st_cons, 1), 1);
@@ -13763,13 +14573,13 @@ mod tests {
          *    OutFence whose child failed before adopt() while a sibling stays live must
          *    refuse adoption so host cancellation preserves the error. */
         let mut fw_err = queue::FwWaits::new();
-        assert!(fw_err.adopt(&f1, 7));
-        assert!(fw_err.adopt(&f2, 7));
+        assert!(fw_err.adopt(&f1, 7, false));
+        assert!(fw_err.adopt(&f2, 7, false));
         s2.abort_all(ENODATA);
         assert!(!fw_err.settled(true, 0, 0));
         assert!(fw_err.has_pending());
         let mut fw_agg_err = queue::FwWaits::new();
-        assert!(!fw_agg_err.adopt(&agg_live, 7));
+        assert!(!fw_agg_err.adopt(&agg_live, 7, false));
         assert!(!fw_agg_err.has_pending());
         s1.abort_all(EIO);
 
@@ -14529,6 +15339,16 @@ mod tests {
         };
 
         /* Only Classic G16G advertises and admits depth-only ZLS control bit 0. */
+        let zls_bit = u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
+        let prior_bits =
+            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
+                | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR)
+                | u64::from(
+                    uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE,
+                )
+                | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT);
+        assert_eq!(zls_bit, 1u64 << 21);
+        assert_eq!(zls_bit & prior_bits, 0);
         for spec in &chip::CHIPS {
             let want = spec.is_classic() && spec.gpu_gen == 16 && spec.gpu_variant == 'G' as u32;
             assert_eq!(spec.supports_zls_depth_only(), want);
