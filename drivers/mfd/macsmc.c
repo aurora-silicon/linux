@@ -883,9 +883,13 @@ static int apple_smc_probe(struct platform_device *pdev)
 	 */
 	if (apple_smc_saved_late_notice(dev->of_node))
 		smc->saved_enabled = true;
-	/* As is T6000's, on a board whose device tree enables its sleep controller. */
+	/*
+	 * As is T6000's, on a board whose device tree enables its sleep controller.
+	 * T6001 shares the T6000 SMC and its sleep operations.
+	 */
 	if (of_device_is_compatible(dev->of_node, "apple,t6000-smc") &&
-	    apple_smc_sleep_controller_available("apple,t6000-sleep"))
+	    (apple_smc_sleep_controller_available("apple,t6000-sleep") ||
+	     apple_smc_sleep_controller_available("apple,t6001-sleep")))
 		smc->saved_enabled = true;
 	smc->sram_base = devm_platform_get_and_ioremap_resource(pdev, 1, &smc->sram);
 	if (IS_ERR(smc->sram_base))
