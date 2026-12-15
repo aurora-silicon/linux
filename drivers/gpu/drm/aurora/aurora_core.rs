@@ -7571,8 +7571,10 @@ mod tests {
         assert_eq!(ctl.on_complete(true, true, true, 6, true), CA::DeferDarkWake);
         checks!(ctl.is_auto_live());
         assert_eq!(ctl.begin_prepare_live(true, live, 6, true), Ok(PA::KeepParked));
-        let wr = ctl.on_complete(false, false, true, 7, false);
-        checks!(ctl.is_auto_live(), matches!(wr, CA::WarmRestart { .. }));
+        checks!(
+            ctl.is_auto_live(),
+            matches!(ctl.on_complete(false, false, true, 7, false), CA::WarmRestart { .. })
+        );
         ctl.finish_restart(true);
         checks!(!ctl.is_auto_live());
         eqs!(ctl.state() => St::Running,
