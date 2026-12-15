@@ -3439,7 +3439,7 @@ impl Vm {
             return Err(EINVAL);
         }
         let reserved_size = size.checked_add(guard_size).ok_or(EOVERFLOW)?;
-        let _residency = self.enter_residency()?;
+        let _residency = self.enter_residency_metadata()?;
         // End the bound-device lease before entering firmware/GPUVM waits.
         let (_bind_lease, vm_bo) = {
             let binding = self.device_binding.enter()?;
@@ -3549,7 +3549,7 @@ impl Vm {
             return Err(EINVAL);
         }
         let reserved_size = size.checked_add(guard_size).ok_or(EOVERFLOW)?;
-        let _residency = self.enter_residency()?;
+        let _residency = self.enter_residency_metadata()?;
         // End the bound-device lease before entering firmware/GPUVM waits.
         let (_bind_lease, vm_bo) = {
             let binding = self.device_binding.enter()?;
@@ -3631,7 +3631,7 @@ impl Vm {
         &self,
         maps: &[(u64, usize, &gem::Object, Prot)],
     ) -> Result<KVec<KernelMapping>> {
-        let _residency = self.enter_residency()?;
+        let _residency = self.enter_residency_metadata()?;
         let mut leases = KVec::with_capacity(maps.len(), GFP_KERNEL)?;
         let mut bos = KVec::with_capacity(maps.len(), GFP_KERNEL)?;
         {

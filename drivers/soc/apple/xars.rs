@@ -517,15 +517,7 @@ impl SepData {
         deadline_ms: u64,
         f: impl FnOnce(&mut Option<xart_store::Store>) -> R,
     ) -> Option<R> {
-        loop {
-            if let Some(mut guard) = self.store.try_lock() {
-                return Some(f(&mut *guard));
-            }
-            if boottime_ms() >= deadline_ms {
-                return None;
-            }
-            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(STORE_POLL_MS));
-        }
+        crate::lock_until(&self.store, deadline_ms, STORE_POLL_MS).map(|mut guard| f(&mut *guard))
     }
 
     /// Whether the enclave offers `xars` with the 2-page layout the driver knows.
@@ -733,6 +725,22 @@ mod tests {
     const TRACE_TX_FLUSH: u64 = 0x0000_0000_010c_0610;
     // Reply word recorded on J473 under macOS 27.2 (tag 0x06, status 0, len 0).
     const TRACE_RX_OK: u64 = 0x0000_0000_0000_0610;
+
+    #[test]
+    fn a_held_lock_is_given_up_at_the_deadline() {
+        // The delayed-lock case of register_ool_by(): a holder that outlasts
+        // the caller's deadline makes it give up at the deadline, not block.
+        pin_init::stack_pin_init!(let m = kernel::new_mutex!(0u32));
+        let held = m.lock();
+        let start = crate::boottime_ms();
+        assert!(crate::lock_until(&*m, start + 20, 1).is_none());
+        let waited = crate::boottime_ms() - start;
+        assert!(waited >= 20);
+        assert!(waited < 1000);
+        drop(held);
+        // Once free it is taken, even with the deadline already behind us.
+        assert!(crate::lock_until(&*m, start, 1).is_some());
+    }
 
     #[test]
     fn discovery_words_match_expected_name_and_layout() {

@@ -932,25 +932,27 @@ static int apple_wdt_thaw(struct device *dev)
 static int apple_wdt_restore(struct device *dev)
 {
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
+	bool had_backstop = wdt->hib_backstop;
 
 	if (apple_wdt_sleep_owned(dev))
 		return 0;
 
 	/*
-	 * WD2 backstop (no SMC deadline): keep it ticking through the rest of the
-	 * device restore and the PM_POST_HIBERNATION notifiers. The hibernation
-	 * core disarms it on exit, so a hang in a later .restore still resets.
+	 * WD2 backstop (no SMC deadline) with no userspace watchdog to take it
+	 * over: keep it ticking through the rest of the device restore and the
+	 * PM_POST_HIBERNATION notifiers. The hibernation core disarms it on
+	 * exit, so a hang in a later .restore still resets.
 	 */
 	if (!apple_wdt_use_smc_deadline(wdt) && wdt->hib_backstop &&
-	    apple_wdt_hw_armed(wdt)) {
+	    !watchdog_active(&wdt->wdd) && apple_wdt_hw_armed(wdt)) {
 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 		dev_info(dev, "hibernation restore: WD2 backstop kept armed until hibernation exit\n");
 		return 0;
 	}
 
-	if (apple_wdt_use_smc_deadline(wdt) && wdt->hib_backstop) {
-		writel_relaxed(0, wdt->deadline);
-		(void)readl(wdt->deadline);
+	if (apple_wdt_use_smc_deadline(wdt) &&
+	    (had_backstop || apple_wdt_hw_armed(wdt))) {
+		apple_wdt_deadline_disarm(wdt);
 		wdt->hib_backstop = false;
 		if (watchdog_active(&wdt->wdd)) {
 			apple_wdt_set_timeout(&wdt->wdd, wdt->wdd.timeout);
@@ -967,16 +969,18 @@ static int apple_wdt_restore(struct device *dev)
 	 * The restore-kernel backstop keeps ticking across the image jump.
 	 * Adopt it so a successful restore is not reset once the timeout elapses.
 	 */
+	wdt->hib_backstop = false;
 	if (apple_wdt_hw_armed(wdt)) {
 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 		if (!watchdog_active(&wdt->wdd)) {
 			apple_wdt_stop(&wdt->wdd);
-			wdt->hib_backstop = false;
 			clear_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 			dev_info(dev, "adopted hibernation-restore backstop and stopped it\n");
 			return 0;
 		}
 		dev_info(dev, "adopted hibernation-restore backstop; refreshing timeout\n");
+	} else if (had_backstop && !watchdog_active(&wdt->wdd)) {
+		clear_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 	}
 
 	return apple_wdt_resume(dev);

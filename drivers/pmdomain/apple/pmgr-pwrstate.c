@@ -124,6 +124,9 @@ struct apple_pmgr_ps {
 	} retention[APPLE_PMGR_PS_MAX_RETENTION];
 	/* Two bridge link words of the block behind this state, usable while it is on. */
 	void __iomem *bridge;
+	/* First live word seen by the driver managing this domain across unbind. */
+	u32 handoff;
+	bool handoff_failed;
 	/* Read-only boot census: probe's own read of the state word, and its result */
 	u32 census_reg;
 	int census_ret;
@@ -152,6 +155,55 @@ static struct apple_pmgr_ps *apple_pmgr_ps_bound(struct platform_device *pdev)
 	device_unlock(&pdev->dev);
 	return ps;
 }
+
+static struct apple_pmgr_ps *apple_pmgr_ps_from_node(struct device_node *np)
+{
+	struct platform_device *pdev = of_find_device_by_node(np);
+	struct apple_pmgr_ps *ps;
+
+	if (!pdev)
+		return NULL;
+	ps = apple_pmgr_ps_bound(pdev);
+	put_device(&pdev->dev);
+	return ps;
+}
+
+/**
+ * apple_pmgr_ps_handoff() - retain a consumer's initial power policy across unbind
+ * @np: power state managed by the consumer
+ * @live: live state word, or zero to look up an earlier handoff only
+ * @saved: first live word observed by the consumer
+ *
+ * The probe census precedes genpd setup and automatic power management.
+ * Save the word the consumer actually inherits, in the built-in provider.
+ *
+ * Return: 0 on success, -ENODATA if no live word has been supplied yet,
+ * -EIO after a failed transition, or -EPROBE_DEFER if the provider is not bound.
+ */
+int apple_pmgr_ps_handoff(struct device_node *np, u32 live, u32 *saved)
+{
+	struct apple_pmgr_ps *ps = apple_pmgr_ps_from_node(np);
+
+	if (!ps)
+		return -EPROBE_DEFER;
+	if (READ_ONCE(ps->handoff_failed))
+		return -EIO;
+	if (live)
+		cmpxchg(&ps->handoff, 0, live);
+	*saved = READ_ONCE(ps->handoff);
+	return *saved ? 0 : -ENODATA;
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_ps_handoff);
+
+/* A partial transition is not a fresh handoff, even if the domain reads on. */
+void apple_pmgr_ps_invalidate_handoff(struct device_node *np)
+{
+	struct apple_pmgr_ps *ps = apple_pmgr_ps_from_node(np);
+
+	if (ps)
+		WRITE_ONCE(ps->handoff_failed, true);
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_ps_invalidate_handoff);
 
 static int apple_pmgr_ps_wait_parent(struct apple_pmgr_ps *ps, u32 *cur)
 {

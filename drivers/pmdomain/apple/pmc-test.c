@@ -1700,6 +1700,39 @@ static void apple_pmc_test_interface_rcu_unpublish(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_pmc_interface_consumer_set(&detached, false), -EPROBE_DEFER);
 }
 
+static void apple_pmc_test_cluster_timeout_rollback(struct kunit *test)
+{
+	struct apple_pmc *pmc = apple_pmc_test_alloc(test);
+	struct apple_pmc_domain dom = {
+		.genpd.name = "pmc-cluster-test",
+		.cluster = true,
+		.bit = 3,
+	};
+	u32 *regs;
+
+	regs = kunit_kcalloc(test, 2, sizeof(*regs), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	pmc->clusters = (__force void __iomem *)regs;
+
+	/* Turning bit 3 on times out -> control restores bit 3 off, preserving bit 1. */
+	regs[0] = BIT(1);
+	regs[1] = BIT(1);
+	KUNIT_EXPECT_EQ(test, apple_pmc_cluster_set(pmc, &dom, true), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, regs[0], BIT(1));
+
+	/* Turning bit 3 off times out -> control restores bit 3 on, preserving bit 5. */
+	regs[0] = BIT(3) | BIT(5);
+	regs[1] = BIT(3) | BIT(5);
+	KUNIT_EXPECT_EQ(test, apple_pmc_cluster_set(pmc, &dom, false), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, regs[0], BIT(3) | BIT(5));
+
+	/* Rollback status also stuck -> control still restored, returns -ETIMEDOUT. */
+	regs[0] = BIT(1);
+	regs[1] = BIT(1) | BIT(3);
+	KUNIT_EXPECT_EQ(test, apple_pmc_cluster_set(pmc, &dom, false), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, regs[0], BIT(1));
+}
+
 static struct kunit_case apple_pmc_test_cases[] = {
 	KUNIT_CASE(apple_pmc_test_dcs_floor),
 	KUNIT_CASE(apple_pmc_test_partial_enable),
@@ -1738,6 +1771,7 @@ static struct kunit_case apple_pmc_test_cases[] = {
 	KUNIT_CASE(apple_pmc_test_dvmr_headless),
 	KUNIT_CASE(apple_pmc_test_retained_domain_quiesced),
 	KUNIT_CASE(apple_pmc_test_interface_rcu_unpublish),
+	KUNIT_CASE(apple_pmc_test_cluster_timeout_rollback),
 	{}
 };
 
