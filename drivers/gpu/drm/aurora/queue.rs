@@ -952,6 +952,95 @@ pub(crate) fn cross_pair_prior(cmd: &DecodedCmd, exact: bool) -> Option<u64> {
     (exact && back > 1 && back < cmd.rseq).then(|| cmd.rseq - back)
 }
 
+/// Same-pair M5 render ordering decision for a render on `rend_pair`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct M5SamePairOrder {
+    /// Optional class-2 wait on `sr.fs_qid` for TA(B): `None` when TA(B) has no
+    /// same-pair render dependency, or `Some(ts)` (`prev_ts` or an older kick from `RenderLog`).
+    pub(crate) ta_wait_ts: Option<u64>,
+    /// Whether `hazards[rend_pair]` is ordered via the 3D self-parent instead of `ta_deps`.
+    pub(crate) skip_same_pair_hazard_ta: bool,
+    /// 3D self-parent dependency class (`1` = full completion, `3` = pipelined).
+    pub(crate) fs_parent_class: u64,
+    /// 3D control register `0x0a741` value (`0` paired with class `1`, `3` paired with class `3`).
+    pub(crate) fs_aux_control: u64,
+}
+
+/// Look up an exact same-pair prior render (`prior > 1`) in `RenderLog`.
+/// A count at or past the start of the queue (`prior >= rseq`) returns `Through::Newest`
+/// so the caller keeps the full wait on `prev_ts`.
+pub(crate) fn same_pair_log_through(
+    log: &RenderLog,
+    rseq: u64,
+    prior: u64,
+    pair: usize,
+) -> Through {
+    if prior > 1 && prior < rseq {
+        log.through(rseq - prior, pair)
+    } else {
+        Through::Newest
+    }
+}
+
+/// Resolve M5 same-pair TA wait and 3D self-parent class/`0x0a741` pairing.
+///
+/// Honors `ta_prior_render` on `rend_pair` (`0` = no same-pair TA wait, `1` = `prev_ts`,
+/// `> 1` = older kick from `RenderLog::through`), allowing TA(B) to overlap 3D(A) on the
+/// same pair whenever TA(B) does not depend on `prev_ts`. Whenever 3D(B) depends on `prev_ts`
+/// or an unretired render on `rend_pair` (via `frag_prior_render` or an overlapping attachment
+/// footprint), pairs 3D self-parent class `1` with `0x0a741 = 0` so 3D(B) starts strictly after
+/// 3D(A) completes; independent renders keep pipelined class `3` + `0x0a741 = 3`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn m5_same_pair_order(
+    ordinal: u64,
+    prev_ts: u64,
+    prev_in_flight: bool,
+    ta_prior_render: u64,
+    frag_prior_render: u64,
+    same_pair_hazard: bool,
+    ta_log_through: Through,
+    frag_log_through: Through,
+) -> M5SamePairOrder {
+    if ordinal == 0 || prev_ts == 0 {
+        return M5SamePairOrder {
+            ta_wait_ts: None,
+            skip_same_pair_hazard_ta: false,
+            fs_parent_class: 3,
+            fs_aux_control: 3,
+        };
+    }
+
+    let ta_wait_ts = match ta_prior_render {
+        0 => None,
+        1 => Some(prev_ts),
+        _ => match ta_log_through {
+            Through::Nothing => None,
+            Through::At(m) => Some(prev_ts.min(m.kick)),
+            Through::Newest => Some(prev_ts),
+        },
+    };
+
+    let frag_dep = same_pair_hazard
+        || ta_wait_ts == Some(prev_ts)
+        || match frag_prior_render {
+            0 => false,
+            1 => true,
+            _ => match frag_log_through {
+                Through::Nothing => false,
+                Through::Newest => true,
+                Through::At(m) => m.kick >= prev_ts || prev_in_flight,
+            },
+        };
+
+    let (fs_parent_class, fs_aux_control) = if frag_dep { (1, 0) } else { (3, 3) };
+    M5SamePairOrder {
+        ta_wait_ts,
+        skip_same_pair_hazard_ta: true,
+        fs_parent_class,
+        fs_aux_control,
+    }
+}
+
 fn uncovered(ord: u64, after: u64) -> bool {
     ord == 0 || ord > after
 }
@@ -12436,8 +12525,9 @@ impl Queue {
                         } else {
                             None
                         };
-                        /* Only the other pair may skip work. Its newest overlapping
-                         * fragment past the requested prefix still gates tiling. */
+                        /* Track attachment overlap past the requested prefix: the other pair gates
+                         * tiling on any overlapping fragment, and on M5 same-pair overlaps past an
+                         * exact prefix feed `m5_same_pair_order` so 3D waits strictly via class 1. */
                         let footprint = Footprint::of(cmd).filter(|_| g.render_live.is_some());
                         let mut hazards = [None; RENDER_PAIRS_MAX];
                         if let (Some(f), Some(live)) = (footprint.as_ref(), g.render_live.as_ref())
@@ -12457,8 +12547,13 @@ impl Queue {
                                         .render_overlap(&g, f, Some(other_pair), 0)
                                         .map(|(_, kick, _)| kick);
                                 }
-                            } else if other_busy {
-                                if let Some(target) = cross_pair_prior(cmd, true) {
+                            } else if let Some(target) = cross_pair_prior(cmd, true) {
+                                if self.spec.is_m5_family() {
+                                    hazards[rend_pair] = self
+                                        .render_overlap(&g, f, Some(rend_pair), target)
+                                        .map(|(_, kick, _)| kick);
+                                }
+                                if other_busy {
                                     let overlap = self
                                         .render_overlap(&g, f, Some(other_pair), target)
                                         .map(|(_, kick, _)| kick);
@@ -12469,6 +12564,24 @@ impl Queue {
                             }
                         }
                         let is_m5_pre = self.spec.is_m5_family();
+                        let (ta_log_through, frag_log_through) = if is_m5_pre {
+                            (
+                                same_pair_log_through(
+                                    &g.render_log,
+                                    cmd.rseq,
+                                    cmd.render.ta_prior_render,
+                                    rend_pair,
+                                ),
+                                same_pair_log_through(
+                                    &g.render_log,
+                                    cmd.rseq,
+                                    cmd.render.frag_prior_render,
+                                    rend_pair,
+                                ),
+                            )
+                        } else {
+                            (Through::Newest, Through::Newest)
+                        };
                         let comp_dep_class = m5_dependency_class(is_m5_pre);
                         /* On M5, a partial render runs a fragment pass during tiling before
                          * `fs_deps` is consulted, so always promote `frag_comp_target` onto the
@@ -12729,6 +12842,26 @@ impl Queue {
                             !crate::target::stamp_passed(u32::from_le(raw), prev_target, is_m5)
                         };
                         let fragment_busy = ordinal > 0 && busy(&sr.fs_support);
+                        let m5_order = if is_m5 {
+                            m5_same_pair_order(
+                                ordinal,
+                                prev_ts,
+                                fragment_busy,
+                                cmd.render.ta_prior_render,
+                                cmd.render.frag_prior_render,
+                                hazards[rend_pair].is_some(),
+                                ta_log_through,
+                                frag_log_through,
+                            )
+                        } else {
+                            M5SamePairOrder {
+                                ta_wait_ts: (ordinal > 0 && cmd.render.ta_prior_render != 0)
+                                    .then_some(prev_ts),
+                                skip_same_pair_hazard_ta: false,
+                                fs_parent_class: 3,
+                                fs_aux_control: 3,
+                            }
+                        };
                         let m5_pair_busy = is_m5 && fragment_busy && busy(&sr.ta_support);
                         let (tilemap_va, layermeta_va, heapmeta_va) = {
                             let base_va = rec_gva + clear.start as u64;
@@ -12796,6 +12929,7 @@ impl Queue {
                             sgx_210c,
                             num_clusters,
                             fragment_busy,
+                            fs_aux_control: m5_order.fs_aux_control,
                             ta_notify: if is_m5 {
                                 true
                             } else {
@@ -12887,11 +13021,12 @@ impl Queue {
                         }
 
                         let ke_off = kick_entry_off(kick_ts);
-                        /* Same-pair fragment dependency hazard (M5 / AGX): on M5, whenever render B
-                         * depends on A's fragment output or has a tile-store hazard, promote
-                         * the wait onto TA (class 2) so TA(B) never overlaps 3D(A) on the same pair.
-                         * On G17P HAL200, honor split TA vs FS barriers; independent passes always
-                         * keep full TA-over-3D overlap.
+                        /* Same-pair render ordering: on M5, honor exact `ta_prior_render` on TA so
+                         * fragment-only dependencies and same-pair attachment hazards can overlap
+                         * TA(B) with 3D(A), while strictly ordering 3D(B) after 3D(A) via 3D
+                         * self-parent class 1 paired with `0x0a741 = 0`. Independent renders keep
+                         * class 3 + `0x0a741 = 3` pipelining. On G17P HAL200, honor split TA vs FS
+                         * barriers as before.
                          * Cross-engine Compute -> TA/FS barriers also ride directly in KickEntry so
                          * GPU-side VkEvent polling compute dispatches never stall the host ioctl. */
                         let mut ta_deps = [(0u32, 0u64, 0u64);
@@ -12902,10 +13037,11 @@ impl Queue {
                         } else {
                             cmd.render.ta_prior_render != 0
                         };
-                        /* Exact render prefixes only narrow the other pair's wait.
-                         * Keep this pair's class-2 TA wait on its newest fragment. */
-                        if ordinal > 0 && prior_render {
-                            ta_deps[ta_deps_len] = (sr.fs_qid, prev_ts, 2u64);
+                        /* Same-pair TA wait: on M5, honor exact `ta_prior_render` (`0` = none,
+                         * `> 1` = older kick from `RenderLog`, `1` = `prev_ts`) and order
+                         * fragment-only dependencies via the 3D self-parent class-1 + `0x0a741=0`. */
+                        if let Some(wait_ts) = m5_order.ta_wait_ts {
+                            ta_deps[ta_deps_len] = (sr.fs_qid, wait_ts, 2u64);
                             ta_deps_len += 1;
                         }
                         /* The other pair waits through the requested prefix and any later overlap. */
@@ -12914,10 +13050,15 @@ impl Queue {
                             ta_deps_len += 1;
                         }
                         /* Without an explicit barrier, wait for the newest overlapping fragment
-                         * on each pair, including our own. Independent renders still overlap. */
-                        for (hqid, hts) in hazards.into_iter().flatten() {
-                            ta_deps[ta_deps_len] = (hqid, hts, 2u64);
-                            ta_deps_len += 1;
+                         * on the other pair; on M5, same-pair attachment hazards ride on the
+                         * class-1 3D self-parent so TA can still overlap. */
+                        for (pair_i, hazard) in hazards.into_iter().enumerate() {
+                            if let Some((hqid, hts)) = hazard {
+                                if !(m5_order.skip_same_pair_hazard_ta && pair_i == rend_pair) {
+                                    ta_deps[ta_deps_len] = (hqid, hts, 2u64);
+                                    ta_deps_len += 1;
+                                }
+                            }
                         }
                         for dep in ta_comp_deps.iter().take(ta_comp_n) {
                             ta_deps[ta_deps_len] = *dep;
@@ -12971,7 +13112,7 @@ impl Queue {
                                     0x200,
                                 )
                             };
-                            cmd::encode_sksm_render_kick_entry(
+                            cmd::encode_sksm_render_kick_entry_with_parent_class(
                                 fs,
                                 is_m5,
                                 true,
@@ -12979,6 +13120,7 @@ impl Queue {
                                 prio,
                                 kick_ts,
                                 prev_ts,
+                                m5_order.fs_parent_class,
                                 &fs_deps[..fs_deps_len],
                                 fs_desc_fw_va,
                                 fs_desc_low_va,
@@ -16531,6 +16673,45 @@ impl PinnedDrop for Queue {
         if let Some(released) = released {
             self.finish_held(released);
         }
+    }
+}
+
+#[kernel::macros::kunit_tests(aurora_render_overlap)]
+mod render_overlap_tests {
+    use super::*;
+
+    #[test]
+    fn test_upper_half_render_hazard() {
+        let mut live = KVVec::new();
+        assert!(live.resize(64, None, GFP_KERNEL).is_ok());
+        let mut ranges = ring::Attachments {
+            ranges: [(0, 0); ring::MAX_ATTACHMENTS],
+            count: 1,
+        };
+        ranges.ranges[0] = (0x1000, 0x2000);
+        let footprint = Footprint { ranges, whole: false };
+        let kick = (7, 105);
+        live[33] = Some(LiveRender {
+            stamp: 33,
+            seq: 33,
+            ord: 33,
+            fs_kick: kick,
+            footprint,
+        });
+
+        // An older exact prefix leaves stamp 33 uncovered on a single pair.
+        let lookup = |pairs, retired, pair, after| {
+            find_live_render_overlap(&live, pairs, retired, &footprint, pair, after)
+        };
+        let pending = [32, u64::MAX];
+        assert_eq!(lookup(1, pending, Some(0), 32), Some((0, kick, 33)));
+        assert_eq!(lookup(1, pending, None, 32), Some((0, kick, 33)));
+        assert_eq!(lookup(1, pending, Some(0), 33), None);
+        assert_eq!(lookup(1, [33, u64::MAX], Some(0), 32), None);
+
+        // The same slot belongs to the sibling on a two-pair queue.
+        assert_eq!(lookup(2, [0, 32], Some(0), 32), None);
+        assert_eq!(lookup(2, [0, 32], Some(1), 32), Some((1, kick, 33)));
     }
 }
 

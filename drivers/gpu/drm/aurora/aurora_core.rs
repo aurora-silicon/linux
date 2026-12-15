@@ -1863,6 +1863,7 @@ mod tests {
             sgx_210c: 0,
             num_clusters: 1,
             fragment_busy: false,
+            fs_aux_control: 3,
             ta_notify: true,
             work_state_word: 0x40,
             ta_ids: 0x5_0000_0007,
@@ -2479,6 +2480,7 @@ mod tests {
                 stamp_val: 0x100 + n as u32,
                 num_clusters: 2,
                 fragment_busy: n % 2 == 1,
+                fs_aux_control: if n % 2 == 1 { 0 } else { 3 },
                 work_state_word: 0x40 + n as u32,
                 ta_ids: 0x5_0000_0007 + (n << 32),
                 fs_ids: 0x5_0000_0006 + (n << 32),
@@ -2601,8 +2603,8 @@ mod tests {
                 fs0 + 0xa0,
                 &[
                     0x15381, 0x153b9, 0x15371, 0x16098, 0x15301, 0x15309, 0x15311, 0x16429,
-                    0x16060, 0x16461, 0x16090, 0x160e0, 0x01499, 0x0a341, 0x1ca28, 0x10211,
-                    0x10420, 0x14080,
+                    0x16060, 0x16461, 0x16090, 0x160e0, 0x01499, 0x0a341, 0x1ca28, 0x0a741,
+                    0x10211, 0x10420, 0x14080,
                 ],
             ),
             (fs0 + 0x7c0, &[0x15381, 0x153b9]),
@@ -12936,6 +12938,114 @@ mod tests {
         c.render.frag_prior_render = 0;
         c.render.ta_prior_render = 7;
         assert_eq!(queue::cross_pair_prior(&c, true), None);
+    }
+
+    /// M5 same-pair ordering: selective `(class 1, 0x0a741=0)` for fragment-dependent renders,
+    /// `(class 3, 0x0a741=3)` preserved for independent renders, and exact `ta_prior_render > 1`
+    /// resolution through `RenderLog::through`.
+    #[test]
+    fn test_m5_same_pair_order() {
+        use queue::{m5_same_pair_order, M5SamePairOrder, RenderMark, Through};
+        let older = RenderMark {
+            seq: 8,
+            kick: 100,
+            stamp: 8,
+            pair: 0,
+            initbm: false,
+        };
+        /* First render on a pair: no same-pair wait, default class 3 + 0x0a741=3. */
+        assert_eq!(
+            m5_same_pair_order(0, 0, false, 0, 1, false, Through::Nothing, Through::Newest),
+            M5SamePairOrder {
+                ta_wait_ts: None,
+                skip_same_pair_hazard_ta: false,
+                fs_parent_class: 3,
+                fs_aux_control: 3,
+            }
+        );
+        /* Independent render: TA free, 3D keeps class 3 + 0x0a741=3 pipelining. */
+        assert_eq!(
+            m5_same_pair_order(10, 105, true, 0, 0, false, Through::Nothing, Through::Nothing),
+            M5SamePairOrder {
+                ta_wait_ts: None,
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 3,
+                fs_aux_control: 3,
+            }
+        );
+        /* Fragment-only barrier (ta=0, frag=1): TA free, 3D class 1 + 0x0a741=0. */
+        assert_eq!(
+            m5_same_pair_order(10, 105, true, 0, 1, false, Through::Nothing, Through::Newest),
+            M5SamePairOrder {
+                ta_wait_ts: None,
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 1,
+                fs_aux_control: 0,
+            }
+        );
+        /* Exact older TA render (ta=3 -> kick 100 < prev_ts 105, frag=1):
+         * TA waits on older kick 100 (overlaps prev_ts 105), 3D uses class 1 + 0x0a741=0. */
+        assert_eq!(
+            m5_same_pair_order(10, 105, true, 3, 1, false, Through::At(older), Through::Newest),
+            M5SamePairOrder {
+                ta_wait_ts: Some(100),
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 1,
+                fs_aux_control: 0,
+            }
+        );
+        /* Evicted TA render (Through::Newest): conservatively waits on prev_ts. */
+        assert_eq!(
+            m5_same_pair_order(10, 105, true, 80, 1, false, Through::Newest, Through::Newest),
+            M5SamePairOrder {
+                ta_wait_ts: Some(105),
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 1,
+                fs_aux_control: 0,
+            }
+        );
+        /* Unbarriered same-pair attachment hazard: TA free, 3D class 1 + 0x0a741=0. */
+        assert_eq!(
+            m5_same_pair_order(10, 105, true, 0, 0, true, Through::Nothing, Through::Nothing),
+            M5SamePairOrder {
+                ta_wait_ts: None,
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 1,
+                fs_aux_control: 0,
+            }
+        );
+        /* Exact disjoint frag suffix (ta=3, frag=3 -> kick 100 < prev_ts 105):
+         * when prev is retired, 3D keeps class 3; when prev is in flight, conservatively class 1. */
+        assert_eq!(
+            m5_same_pair_order(10, 105, false, 3, 3, false, Through::At(older), Through::At(older)),
+            M5SamePairOrder {
+                ta_wait_ts: Some(100),
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 3,
+                fs_aux_control: 3,
+            }
+        );
+        assert_eq!(
+            m5_same_pair_order(10, 105, true, 3, 3, false, Through::At(older), Through::At(older)),
+            M5SamePairOrder {
+                ta_wait_ts: Some(100),
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 1,
+                fs_aux_control: 0,
+            }
+        );
+        /* Exact log lookup glue: counts at or past queue start keep full wait (`Newest`);
+         * valid in-range counts resolve the newest render on the same pair up to `rseq - prior`. */
+        let mut log = queue::RenderLog::new().unwrap();
+        log.note(older);
+        assert_eq!(
+            queue::same_pair_log_through(&log, 11, 3, 0),
+            Through::At(older)
+        );
+        assert_eq!(queue::same_pair_log_through(&log, 11, 3, 1), Through::Nothing);
+        assert_eq!(queue::same_pair_log_through(&log, 11, 11, 0), Through::Newest);
+        assert_eq!(queue::same_pair_log_through(&log, 11, 20, 0), Through::Newest);
+        assert_eq!(queue::same_pair_log_through(&log, 11, 1, 0), Through::Newest);
     }
 
     #[test]

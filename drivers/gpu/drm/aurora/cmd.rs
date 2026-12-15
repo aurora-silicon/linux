@@ -2986,6 +2986,48 @@ pub(crate) fn encode_sksm_render_kick_entry(
     ancestor: Option<u64>,
     scs: bool,
 ) {
+    let default_parent_class = if is_frag { 3 } else { 1 };
+    encode_sksm_render_kick_entry_with_parent_class(
+        dst,
+        is_m5,
+        is_frag,
+        qid,
+        prio,
+        ts,
+        parent_ts,
+        default_parent_class,
+        extra_deps,
+        desc_fw_va,
+        desc_low_va,
+        queue_va,
+        qos_slot,
+        reg_ckpts,
+        g17d,
+        ancestor,
+        scs,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_sksm_render_kick_entry_with_parent_class(
+    dst: &mut [u8],
+    is_m5: bool,
+    is_frag: bool,
+    qid: u32,
+    prio: u8,
+    ts: u64,
+    parent_ts: u64,
+    parent_class: u64,
+    extra_deps: &[(u32, u64, u64)],
+    desc_fw_va: u64,
+    desc_low_va: u64,
+    queue_va: u64,
+    qos_slot: u32,
+    reg_ckpts: [Option<(u64, u8)>; 4],
+    g17d: bool,
+    ancestor: Option<u64>,
+    scs: bool,
+) {
     dst[..0x200].fill(0);
     /* Bit 61: the stage's register program has an SCS bracket (stock `KickEntry::SCS_ENABLED`,
      * g17/fw/kick.rs:475, 501-503; g17/queue/render.rs:1490-1493). */
@@ -3015,8 +3057,7 @@ pub(crate) fn encode_sksm_render_kick_entry(
         parent_ts | (u64::from(qid) << 40),
     );
     if is_m5 {
-        let ptype: u64 = if is_frag { 3 } else { 1 };
-        dep_types |= ptype << (dep_count * 2);
+        dep_types |= (parent_class & 3) << (dep_count * 2);
     }
     dep_count += 1;
     /* With the G17D forms a fragment kick with history also names its parent's predecessor, in
@@ -3109,6 +3150,9 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) sgx_210c: u32,
     pub(crate) num_clusters: u32,
     pub(crate) fragment_busy: bool,
+    /// M5 fragment pipeline control written to register `0x0a741` (`0` paired with
+    /// full-completion class-1 self-parent, `3` paired with pipelined class-3 self-parent).
+    pub(crate) fs_aux_control: u64,
     /// G17P: whether TA raises a tiling completion notification (`ta + 0x8c2`, stock
     /// `RenderArgs::ta_notify`, g17/fw/render.rs:1199,1328).
     pub(crate) ta_notify: bool,
@@ -4281,7 +4325,7 @@ pub(crate) fn encode_sksm_render_m5(
         rw.push(0x0a341, a.fs_ids);
         rw.push(0x1c838, u64::from(a.pb_slot));
         rw.push(0x1ca28, a.pm_scratch);
-        rw.push(0x0a741, 3);
+        rw.push(0x0a741, a.fs_aux_control);
         rw.push(0x10211, key);
         rw.push(0x10420, key);
         rw.push(0x14048, u64::from(a.fl_slot));
