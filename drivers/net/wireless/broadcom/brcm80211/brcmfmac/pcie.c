@@ -4245,6 +4245,7 @@ static const struct dev_pm_ops brcmf_pciedrvr_pm = {
 	.resume = brcmf_pcie_pm_leave_D3,
 	.freeze = brcmf_pcie_pm_enter_D3,
 	.thaw = brcmf_pcie_pm_leave_D3,
+	.poweroff = brcmf_pcie_pm_enter_D3,
 	.restore = brcmf_pcie_pm_restore,
 };
 
@@ -4340,3 +4341,59 @@ void brcmf_pcie_exit(void)
 #endif
 	pci_unregister_driver(&brcmf_pciedrvr);
 }
+
+#if IS_BUILTIN(CONFIG_KUNIT) && IS_BUILTIN(CONFIG_BRCMFMAC_KUNIT_TEST) && \
+	defined(CONFIG_PM) && !defined(MODULE)
+#include <kunit/test.h>
+
+static void brcmf_pcie_pm_poweroff_wired(struct kunit *test)
+{
+	struct brcmf_pciedev_info *devinfo;
+	struct brcmf_pciedev pciedev = {};
+	struct brcmf_bus bus = {};
+	struct device dev = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, brcmf_pciedrvr_pm.poweroff);
+	KUNIT_EXPECT_PTR_EQ(test, brcmf_pciedrvr_pm.poweroff,
+			    brcmf_pciedrvr_pm.freeze);
+
+	/* Unbound device returns 0 without touching hardware. */
+	KUNIT_EXPECT_EQ(test, brcmf_pciedrvr_pm.poweroff(&dev), 0);
+
+	devinfo = kunit_kzalloc(test, sizeof(*devinfo), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, devinfo);
+
+	mutex_init(&bus.bus_reset_lock);
+	pciedev.bus = &bus;
+	pciedev.devinfo = devinfo;
+	bus.bus_priv.pcie = &pciedev;
+	dev_set_drvdata(&dev, &bus);
+
+	/* Dark-held radio stays down without re-entering D3. */
+	bus.dark_held = true;
+	KUNIT_EXPECT_EQ(test, brcmf_pciedrvr_pm.poweroff(&dev), 0);
+
+	/*
+	 * With async firmware setup still incomplete, poweroff must enter
+	 * brcmf_pcie_pm_enter_D3() and refuse sleep with -EBUSY while
+	 * leaving reset work unblocked.
+	 */
+	bus.dark_held = false;
+	devinfo->setup_complete = false;
+	KUNIT_EXPECT_EQ(test, brcmf_pciedrvr_pm.poweroff(&dev), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, devinfo->sleep_reset_blocked);
+	KUNIT_EXPECT_FALSE(test, bus.removing);
+}
+
+static struct kunit_case brcmf_pcie_pm_cases[] = {
+	KUNIT_CASE(brcmf_pcie_pm_poweroff_wired),
+	{}
+};
+
+static struct kunit_suite brcmf_pcie_pm_suite = {
+	.name = "brcmfmac-pcie-pm",
+	.test_cases = brcmf_pcie_pm_cases,
+};
+
+kunit_test_suite(brcmf_pcie_pm_suite);
+#endif
