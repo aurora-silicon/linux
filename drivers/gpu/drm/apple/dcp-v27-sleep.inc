@@ -2836,8 +2836,8 @@ static int dcp_v27_dpms_on_locked(struct apple_dcp *dcp, bool present) { return 
 #define V27_EARLY_HOLD_MS	12
 #define V27_EARLY_POWER_US	50000
 
-/* The display's power states, the CPU's first: the DCP's power domain and its parents. */
-enum { V27_EARLY_PS_CPU, V27_EARLY_PS_FE, V27_EARLY_PS_SYS, V27_EARLY_PS_N };
+/* The DCP's power domain and its two parents, leaf first. */
+enum { V27_EARLY_PS_SYS = 2, V27_EARLY_PS_N };
 
 struct dcp_v27_early {
 	/* The firmware's DART and the display's, held while the domains are off */
@@ -2855,6 +2855,8 @@ struct dcp_v27_early {
 	bool closed, workers_off, soft_off;
 	/* RUN off by this sleep, and the domains lowered by it: the resume undoes both. */
 	bool stopped, powered_off;
+	/* Include a domain whose request timed out. Its parent can still be live. */
+	unsigned int domains_touched;
 	/* The sleep's steps, each with its result and time, for one line. */
 	char steps[384];
 	unsigned int steps_len;
@@ -3155,6 +3157,82 @@ static const struct apple_epic_service_ops dcp_v27_early_panel_named_ops[] = {
 	{},
 };
 
+/*
+ * J516c, 27.2. A display power cycle announces the five singleton panel
+ * services on fresh channels; match EPIC name so only an opened successor
+ * of the same service retires its old slot.
+ */
+static const struct apple_epic_service_ops dcp_t6031_panel_named_ops[] = {
+	{
+		.name = "dcpav-controller-epic",
+		.reusable = true,
+		.init = dcp_v27_early_controller_init,
+		.report = dcp_v27_early_any_report,
+	},
+	{
+		.name = "dcpdp-controller-epic",
+		.reusable = true,
+		.init = dcp_v27_early_panel_init,
+		.report = dcp_v27_early_any_report,
+	},
+	{
+		.name = "dcpav-power-epic",
+		.reusable = true,
+		.init = dcp_v27_early_panel_init,
+		.report = dcp_v27_early_any_report,
+	},
+	{
+		.name = "dcpav-sac-epic",
+		.reusable = true,
+		.init = dcp_v27_early_sac_init,
+		.call_v2 = dcp_v27_early_sac_call_v2,
+		.report = dcp_v27_early_any_report,
+	},
+	{
+		.name = "dcpav-device-epic",
+		.reusable = true,
+		.singleton = true,
+		.init = dcp_v27_early_panel_init,
+		.report = dcp_v27_early_any_report,
+	},
+	{
+		.name = "dcpdp-device-epic",
+		.reusable = true,
+		.singleton = true,
+		.init = dcp_v27_early_device_init,
+		.report = dcp_v27_early_any_report,
+	},
+	{
+		.name = "dcpav-service-epic",
+		.reusable = true,
+		.singleton = true,
+		.init = dcp_v27_early_panel_init,
+		.report = dcp_v27_early_any_report,
+	},
+	{
+		.name = "dcpdp-service-epic",
+		.reusable = true,
+		.singleton = true,
+		.init = dcp_v27_early_panel_init,
+		.report = dcp_v27_early_any_report,
+	},
+	{
+		.name = "dcpav-video-interface-epic",
+		.reusable = true,
+		.singleton = true,
+		.open_later = true,
+		.init = dcp_v27_early_video_init,
+		.report = dcp_v27_early_any_report,
+	},
+	{
+		.name = "dcpdptx-hdcp-interface",
+		.reusable = true,
+		.init = dcp_v27_early_hdcp_init,
+		.report = dcp_v27_early_any_report,
+	},
+	{},
+};
+
 static void dcp_v27_early_video_destroy_wq(void *data)
 {
 	destroy_workqueue(data);
@@ -3182,6 +3260,8 @@ static int dcp_v27_early_services_start(struct apple_dcp *dcp)
 		if (!apple_rtkit_has_endpoint(dcp->rtk, id) ||
 		    apple_rtkit_endpoint_started(dcp->rtk, id))
 			continue;
+		if (panel && dcp->hw.s2r_layout == &dcp_s2r_t6031)
+			ops = dcp_t6031_panel_named_ops;
 		ep = afk_init(dcp, id, ops);
 		if (IS_ERR(ep)) {
 			dev_warn(dcp->dev, "V27: service endpoint %#x not set up: %ld\n", id,
@@ -3529,10 +3609,18 @@ static int dcp_v27_early_calls_off(struct apple_dcp *dcp, struct dcp_v27_early *
  * lowers and raises them as their driver (apple_sleep_domain_set()), so that neither the PMGR's
  * driver nor the sleep's own wake raises them before this driver's resume does.
  */
-static int dcp_v27_early_chain(struct apple_dcp *dcp, struct device_node *np[V27_EARLY_PS_N])
+static u32 dcp_v27_early_word(struct apple_dcp *dcp, unsigned int i)
 {
 	const struct dcp_s2r_layout *l = dcp_s2r_layout(dcp);
-	const u32 words[V27_EARLY_PS_N] = { l->disp_cpu, l->disp_fe, l->disp_sys };
+	unsigned int cpu = l->fe_first ? 1 : 0;
+
+	if (i == V27_EARLY_PS_SYS)
+		return l->disp_sys;
+	return i == cpu ? l->disp_cpu : l->disp_fe;
+}
+
+static int dcp_v27_early_chain(struct apple_dcp *dcp, struct device_node *np[V27_EARLY_PS_N])
+{
 	struct device_node *from = dcp->dev->of_node;
 	unsigned int i;
 	int ret = 0;
@@ -3541,8 +3629,8 @@ static int dcp_v27_early_chain(struct apple_dcp *dcp, struct device_node *np[V27
 	for (i = 0; i < V27_EARLY_PS_N; i++) {
 		np[i] = from ? of_parse_phandle(from, "power-domains", 0) : NULL;
 		from = np[i];
-		if (!np[i] || of_property_read_u32(np[i], "reg", &off) || off != words[i] ||
-		    apple_sleep_domain_check(np[i]))
+		if (!np[i] || of_property_read_u32(np[i], "reg", &off) ||
+		    off != dcp_v27_early_word(dcp, i) || apple_sleep_domain_check(np[i]))
 			ret = -ENODEV;
 	}
 	return ret;
@@ -3566,14 +3654,6 @@ static void dcp_v27_early_unmap(void __iomem *ps, void __iomem *pwrgate, void __
 		iounmap(pmc);
 }
 
-static u32 dcp_v27_early_word(struct apple_dcp *dcp, unsigned int i)
-{
-	const struct dcp_s2r_layout *l = dcp_s2r_layout(dcp);
-
-	return i == V27_EARLY_PS_CPU ? l->disp_cpu : i == V27_EARLY_PS_FE ? l->disp_fe :
-	       l->disp_sys;
-}
-
 /* The domains' floors back, as the PMGR's driver set them: on every exit of the power-on */
 static void dcp_v27_early_floors(struct apple_dcp *dcp, struct dcp_v27_early *e,
 				 void __iomem *ps)
@@ -3583,7 +3663,7 @@ static void dcp_v27_early_floors(struct apple_dcp *dcp, struct dcp_v27_early *e,
 
 	if (!e->min_saved)
 		return;
-	for (i = 0; i < V27_EARLY_PS_N; i++) {
+	for (i = 0; i < e->domains_touched; i++) {
 		word = dcp_v27_early_word(dcp, i);
 		writel((readl(ps + word) & ~(DCP_PS_MIN | DCP_PS_FLAGS)) | e->min[i], ps + word);
 	}
@@ -3591,12 +3671,9 @@ static void dcp_v27_early_floors(struct apple_dcp *dcp, struct dcp_v27_early *e,
 }
 
 /*
- * The display domains off, as macOS's power-off on J516s (the t5 trace), T8140's order: the
- * CPU word's auto-enable off, its retention words for the power gate, then the CPU, the front
- * end and the system lowered, each read off before the next. macOS's words have no floor:
- * the one the PMGR's driver set (apple,min-state) is kept aside, cleared with each word's
- * auto-enable, until the power-on puts it back. The least time off counts from the last word
- * read off.
+ * Lower the leaf first, each word read off before its parent. Gate CPU
+ * retention just before the CPU, even when the front end is the leaf.
+ * Save the driver's floors until wake and time the hold from the last word.
  */
 static int dcp_v27_early_domains_off(struct apple_dcp *dcp, struct dcp_v27_early *e)
 {
@@ -3611,8 +3688,6 @@ static int dcp_v27_early_domains_off(struct apple_dcp *dcp, struct dcp_v27_early
 	if (!ret)
 		ret = dcp_s2r_map_power(dcp, &ps, &pwrgate, &pmc);
 	if (!ret) {
-		/* Lowered at least in part from here: the power-on undoes it. */
-		e->powered_off = true;
 		dcp->s2r_domains_up = false;
 		if (!e->min_saved) {
 			for (i = 0; i < V27_EARLY_PS_N; i++)
@@ -3621,17 +3696,19 @@ static int dcp_v27_early_domains_off(struct apple_dcp *dcp, struct dcp_v27_early
 		}
 		for (i = 0; !ret && i < V27_EARLY_PS_N; i++) {
 			word = dcp_v27_early_word(dcp, i);
+			e->domains_touched = i + 1;
 			/* Auto-enable off and no floor in one write, as macOS's word reads then */
 			val = readl(ps + word);
 			if (val & (DCP_PS_AUTO_ENABLE | DCP_PS_MIN))
 				writel(val & ~(DCP_PS_AUTO_ENABLE | DCP_PS_FLAGS | DCP_PS_MIN),
 				       ps + word);
-			if (i == V27_EARLY_PS_CPU) {
+			if (word == l->disp_cpu) {
 				writel(DCP_RET_FF_GATED, pwrgate + l->ret_ff);
 				writel(DCP_RET_MEM_GATED, pwrgate + l->ret_mem);
 			}
 			ret = apple_sleep_domain_set(np[i], false);
 		}
+		e->powered_off = !ret;
 		e->off_at = ktime_get_boottime();
 		if (ret)
 			dev_err(dcp->dev, "V27 sleep: %pOFn not off: %d\n", np[i - 1], ret);
@@ -3642,10 +3719,8 @@ static int dcp_v27_early_domains_off(struct apple_dcp *dcp, struct dcp_v27_early
 }
 
 /*
- * macOS's power-on on J516s: the system word, then the front end, as the sleep raises a word
- * (on with auto-enable off, auto-enable once it reads on); then the CPU, its retention words
- * as they were before the power gate once it reads on, then its auto-enable. The floors go
- * back on every exit.
+ * Raise parents before children. Restore CPU retention after the CPU reads
+ * on and before its auto-enable. Put the floors back on every exit.
  */
 static int dcp_v27_early_domains_on(struct apple_dcp *dcp, struct dcp_v27_early *e)
 {
@@ -3662,19 +3737,21 @@ static int dcp_v27_early_domains_on(struct apple_dcp *dcp, struct dcp_v27_early 
 	ret = dcp_v27_early_chain(dcp, np);
 	if (!ret)
 		ret = dcp_s2r_map_power(dcp, &ps, &pwrgate, &pmc);
-	for (i = V27_EARLY_PS_N; !ret && i-- > V27_EARLY_PS_CPU + 1;)
+	/* On a refused FE shutdown, leave the untouched CPU and its gates alone. */
+	e->powered_off = false;
+	for (i = e->domains_touched; !ret && i-- > 0;) {
+		if (dcp_v27_early_word(dcp, i) == l->disp_cpu) {
+			val = readl(ps + l->disp_cpu) & ~(DCP_PS_AUTO_ENABLE | DCP_PS_STATE);
+			writel(val | DCP_PS_ACTIVE, ps + l->disp_cpu);
+			ret = readl_poll_timeout(ps + l->disp_cpu, now,
+						 FIELD_GET(DCP_PS_ACTUAL, now) == DCP_PS_ACTIVE,
+						 10, V27_EARLY_POWER_US);
+			if (ret)
+				break;
+			writel(DCP_RET_FF_ON, pwrgate + l->ret_ff);
+			writel(DCP_RET_MEM_ON, pwrgate + l->ret_mem);
+		}
 		ret = apple_sleep_domain_set(np[i], true);
-	if (!ret) {
-		val = readl(ps + l->disp_cpu) & ~(DCP_PS_AUTO_ENABLE | DCP_PS_STATE);
-		writel(val | DCP_PS_ACTIVE, ps + l->disp_cpu);
-		ret = readl_poll_timeout(ps + l->disp_cpu, now,
-					 FIELD_GET(DCP_PS_ACTUAL, now) == DCP_PS_ACTIVE, 10,
-					 V27_EARLY_POWER_US);
-	}
-	if (!ret) {
-		writel(DCP_RET_FF_ON, pwrgate + l->ret_ff);
-		writel(DCP_RET_MEM_ON, pwrgate + l->ret_mem);
-		ret = apple_sleep_domain_set(np[V27_EARLY_PS_CPU], true);
 	}
 	if (ps)
 		dcp_v27_early_floors(dcp, e, ps);
@@ -3683,7 +3760,7 @@ static int dcp_v27_early_domains_on(struct apple_dcp *dcp, struct dcp_v27_early 
 	dcp_v27_early_unmap(ps, pwrgate, pmc);
 	dcp_v27_early_chain_put(np);
 	if (!ret) {
-		e->powered_off = false;
+		e->domains_touched = 0;
 		dcp->s2r_domains_up = true;
 	}
 	return ret;
@@ -3698,8 +3775,8 @@ static int dcp_v27_early_power_down(struct apple_dcp *dcp, struct dcp_v27_early 
 {
 	int ret = 0;
 
-	if (e->powered_off)
-		return 0;
+	if (e->domains_touched)
+		return e->powered_off ? 0 : -EBUSY;
 	if (!dcp->s2r_dcp_dart || !dcp->s2r_disp_dart)
 		dcp_s2r_find_darts(dcp);
 	if (!e->firmware && !e->firmware_lost)
@@ -3908,14 +3985,14 @@ static int dcp_v27_early_restart(struct apple_dcp *dcp, struct dcp_v27_early *e)
 			goto lost;
 	}
 	/* An idled firmware comes back only from a power cycle: the stop's, or one now. */
-	if (e->stopped && !e->powered_off) {
+	if (e->stopped && !e->domains_touched) {
 		step = "power cycle";
 		ret = readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN ? -EBUSY :
 		      dcp_v27_early_power_down(dcp, e);
 		if (ret)
 			goto lost;
 	}
-	if (e->powered_off) {
+	if (e->domains_touched) {
 		step = "power-on";
 		ret = dcp_v27_early_domains_on(dcp, e);
 		if (ret)
@@ -3960,7 +4037,7 @@ static int dcp_v27_early_restart(struct apple_dcp *dcp, struct dcp_v27_early *e)
 		 e->steps);
 	return 0;
 stop:
-	if (e->powered_off)
+	if (e->domains_touched)
 		goto lost;
 	WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_REPLIES);
 	dcp_v27_early_services_flush(dcp);
@@ -3970,7 +4047,7 @@ stop:
 lost:
 	WRITE_ONCE(dcp->sleep_v27_closed, DCP_V27_TX_REPLIES);
 	dev_err(dcp->dev, "V27 wake: firmware not back at %s: %d (control %#x; DART lost %d/%d); the display stays off:%s\n",
-		step, ret, e->powered_off ? 0 : readl(control), e->firmware_lost,
+		step, ret, e->domains_touched ? 0 : readl(control), e->firmware_lost,
 		e->display_lost, e->steps);
 	WRITE_ONCE(dcp->crashed, true);
 	return ret;
@@ -3994,6 +4071,9 @@ static int dcp_v27_early_suspend(struct apple_dcp *dcp)
 	 */
 	if (e && e->stopped) {
 		if (!e->powered_off) {
+			/* No control access or new suspend after a failed rollback. */
+			if (e->domains_touched)
+				return -EBUSY;
 			if (readl(control) & APPLE_DCP_COPROC_CPU_CONTROL_RUN)
 				return -EBUSY;
 			ret = dcp_v27_early_power_down(dcp, e);
@@ -4138,7 +4218,7 @@ static int dcp_v27_early_resume(struct apple_dcp *dcp)
 {
 	struct dcp_v27_early *e = dcp->v27_early;
 
-	if (e->stopped || e->powered_off || e->firmware || e->display)
+	if (e->stopped || e->domains_touched || e->firmware || e->display)
 		return dcp_v27_early_restart(dcp, e);
 	dcp_v27_early_reopen(dcp, e);
 	return 0;

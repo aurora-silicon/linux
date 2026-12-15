@@ -22,6 +22,7 @@
  * Authors: Ben Skeggs <bskeggs@redhat.com>
  */
 #include "priv.h"
+#include "gp102_fan_priv.h"
 #include "gp102_nafll_priv.h"
 
 #include <linux/math64.h>
@@ -35,6 +36,7 @@
 #include <subdev/bios/extdev.h>
 #include <subdev/bios/vfe.h>
 #include <subdev/devinit.h>
+#include <subdev/fb.h>
 #include <subdev/gsp.h>
 #include <subdev/iccsense.h>
 #include <subdev/ltc.h>
@@ -52,6 +54,7 @@
 
 struct gp102_pmu {
 	struct nvkm_pmu base;
+	struct gp102_fan fan;
 	struct gp102_nafll nafll;
 	struct nvkm_memory *inst;
 	struct nvkm_vmm *vmm;
@@ -426,6 +429,7 @@ gp102_pmu_device_lost(struct nvkm_device *device)
 	return true;
 }
 
+/* Only before RTOS initialization. A running RTOS must be detached. */
 static void
 gp102_pmu_restore_preos(struct gp102_pmu *gp102)
 {
@@ -461,6 +465,7 @@ gp102_pmu_restore_preos(struct gp102_pmu *gp102)
 		nvkm_devinit_preos(device->devinit);
 }
 
+static void gp102_pmu_shutdown(struct gp102_pmu *gp102, int init_error);
 static void gp102_pmu_fini(struct nvkm_pmu *pmu);
 
 static int
@@ -768,6 +773,7 @@ gp102_pmu_init(struct nvkm_pmu *pmu)
 	gp102_pmu_parse_init_msg(gp102);
 	nvkm_falcon_wr32(falcon, 0x4cc, msgq_head ? msgq_head : 1);
 	nvkm_falcon_wr32(falcon, 0x004, 0x00000040);
+	gp102->fan.loaded = false;
 	gp102->rtos_ready = true;
 	pmu->initmsg_received = true;
 
@@ -784,9 +790,15 @@ gp102_pmu_init(struct nvkm_pmu *pmu)
 
 	ret = gp102_pmu_acr_init_wpr(pmu);
 	if (ret) {
-		nvkm_warn(subdev, "PMU ACR WPR init failed (%d); restoring PRE_OS\n",
-			  ret);
-		gp102_pmu_restore_preos(gp102);
+		nvkm_warn(subdev, "PMU ACR WPR init failed (%d)\n", ret);
+		gp102_pmu_shutdown(gp102, ret);
+		return ret;
+	}
+
+	ret = gp102_fan_start(&gp102->fan, pmu, gp102->ss_mem, gp102->app_version);
+	if (ret) {
+		nvkm_error(subdev, "fan startup failed (%d)\n", ret);
+		gp102_pmu_shutdown(gp102, ret);
 		return ret;
 	}
 
@@ -813,7 +825,7 @@ gp102_pmu_init(struct nvkm_pmu *pmu)
 	return 0;
 }
 
-static void
+static bool
 gp102_pmu_detach_rtos(struct gp102_pmu *gp102)
 {
 	struct nvkm_pmu *pmu = &gp102->base;
@@ -835,45 +847,47 @@ gp102_pmu_detach_rtos(struct gp102_pmu *gp102)
 	if (ret || drpc.hdr.flcn_status || !drpc.hdr.exec_time_pmu_ns) {
 		nvkm_error(subdev, "PMU DETACH incomplete: ret=%d status=%u ns=%u\n",
 			   ret, drpc.hdr.flcn_status, drpc.hdr.exec_time_pmu_ns);
-		return;
+		return false;
 	}
 	if (gp102_pmu_device_lost(subdev->device))
-		return;
+		return false;
 	plm = nvkm_falcon_rd32(falcon, 0x3c4);
 	if (plm == ~0U)
-		return;
+		return false;
 	nvkm_debug(subdev,
 		   "PMU DETACH HPQ ret=%d st=0x%02x ns=%u plm=0x%08x\n",
 		   ret, drpc.hdr.flcn_status, drpc.hdr.exec_time_pmu_ns, plm);
 
-	if (plm & BIT(4)) {
-		nvkm_falcon_wr32(falcon, 0x0a4, 0x00000001);
-		nvkm_falcon_wr32(falcon, 0x058, 0x00000001);
-		nvkm_falcon_wr32(falcon, 0x004, 0x00000008);
-		nvkm_falcon_wr32(falcon, 0x050, 0x00000000);
-		nvkm_falcon_wr32(falcon, 0x014, 0xffffffff);
-		nvkm_falcon_mask(falcon, 0x048, 0x00000100, 0x00000100);
-		nvkm_falcon_wr32(falcon, 0x0a4, 0x00000002);
-		if (falcon->func->reset_eng)
-			falcon->func->reset_eng(falcon);
-		nvkm_info(subdev,
-			  "PMU DETACH reset_eng done: sctl=0x%08x cpuctl=0x%08x plm=0x%08x\n",
-			  nvkm_falcon_rd32(falcon, 0x240),
-			  nvkm_falcon_rd32(falcon, 0x100),
-			  nvkm_falcon_rd32(falcon, 0x3c4));
-	}
+	if (!(plm & BIT(4)) || !falcon->func->reset_eng)
+		return false;
+
+	nvkm_falcon_wr32(falcon, 0x0a4, 0x00000001);
+	nvkm_falcon_wr32(falcon, 0x058, 0x00000001);
+	nvkm_falcon_wr32(falcon, 0x004, 0x00000008);
+	nvkm_falcon_wr32(falcon, 0x050, 0x00000000);
+	nvkm_falcon_wr32(falcon, 0x014, 0xffffffff);
+	nvkm_falcon_mask(falcon, 0x048, 0x00000100, 0x00000100);
+	nvkm_falcon_wr32(falcon, 0x0a4, 0x00000002);
+	if (falcon->func->reset_eng(falcon))
+		return false;
+	nvkm_info(subdev,
+		  "PMU DETACH reset_eng done: sctl=0x%08x cpuctl=0x%08x plm=0x%08x\n",
+		  nvkm_falcon_rd32(falcon, 0x240),
+		  nvkm_falcon_rd32(falcon, 0x100),
+		  nvkm_falcon_rd32(falcon, 0x3c4));
+	return true;
 }
 
 static void
-gp102_pmu_fini(struct nvkm_pmu *pmu)
+gp102_pmu_shutdown(struct gp102_pmu *gp102, int init_error)
 {
-	struct gp102_pmu *gp102 = gp102_pmu_of(pmu);
+	struct nvkm_pmu *pmu = &gp102->base;
 	struct nvkm_subdev *subdev = &pmu->subdev;
-	struct nvkm_falcon *falcon = &pmu->falcon;
+	bool detached = false;
 
-	if (gp102->rtos_ready && gp102->falcon_held &&
+	if (gp102->rtos_ready && gp102->falcon_held && init_error != -ENODEV &&
 	    !nvkm_device_is_gone(subdev->device))
-		gp102_pmu_detach_rtos(gp102);
+		detached = gp102_pmu_detach_rtos(gp102);
 
 	gp102_nafll_fini(&gp102->nafll);
 	gp102->rtos_ready = false;
@@ -881,12 +895,26 @@ gp102_pmu_fini(struct nvkm_pmu *pmu)
 	pmu->initmsg_received = false;
 	flush_work(&pmu->recv.work);
 
+	/*
+	 * DETACH already masked interrupts and reset the engine on success.
+	 * On failure only drop the software reference. Never retry the
+	 * pre-RTOS reset after a failed fan startup.
+	 */
 	if (gp102->falcon_held) {
-		if (!gp102_pmu_device_lost(subdev->device))
-			nvkm_falcon_wr32(falcon, 0x014, 0xffffffff);
-		nvkm_falcon_put(falcon, subdev);
+		nvkm_falcon_put(&pmu->falcon, subdev);
 		gp102->falcon_held = false;
 	}
+	if (init_error && detached && !gp102_pmu_device_lost(subdev->device))
+		nvkm_devinit_preos(subdev->device->devinit);
+}
+
+static void
+gp102_pmu_fini(struct nvkm_pmu *pmu)
+{
+	struct gp102_pmu *gp102 = gp102_pmu_of(pmu);
+
+	gp102_fan_stop(&gp102->fan);
+	gp102_pmu_shutdown(gp102, 0);
 }
 
 static bool
@@ -910,6 +938,7 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 	struct gp102_pmu *gp102 = gp102_pmu_of(pmu);
 	struct nvkm_subdev *subdev = &pmu->subdev;
 	struct nvkm_device *device = subdev->device;
+	struct nvkm_ram *ram = device->fb ? device->fb->ram : NULL;
 	struct nvkm_falcon *falcon = &pmu->falcon;
 	const u32 hdr_bytes = sizeof(struct nv_pmu_fbq_cmd_hdr) +
 			      sizeof(struct nv_pmu_rpc_cmd);
@@ -921,6 +950,9 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 	u32 mhead, mtail, melem_off;
 	u32 mraw[10];
 	u8 phy_id, seq;
+	bool detach = !q_idx && unit_id == NV_PMU_UNIT_INIT_DGPU;
+	bool notified = false, replied = false;
+	unsigned int budget = NV_PMU_FBQ_MSG_NUM_ELEMENTS * 2;
 	int ret = 0;
 
 	if (!gp102->rtos_ready || !gp102->ss_mem || !gp102->dmem_heap_size)
@@ -935,6 +967,7 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 		return -EINVAL;
 
 	mutex_lock(&gp102->rpc_mutex);
+	nvkm_ram_fb_pause_lock(ram);
 
 	if (!gp102->rtos_ready || gp102_pmu_device_lost(device)) {
 		ret = -ENODEV;
@@ -973,13 +1006,14 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 	cmd.rpc_dmem_ptr = (u32)fhdr.heap_offset + hdr_bytes;
 
 	/*
-	 * GP10x 580 LS PMU CLK, VOLT, and PERF tasks expect the inline FBQ
+	 * GP10x 580 LS PMU FAN, CLK, VOLT, and PERF tasks expect the inline FBQ
 	 * layout where the unpadded length includes scratch and rpc_dmem_ptr
 	 * is relative to the FBQ slot.
 	 */
-	if (gp102->app_version == NV_PMU_APP_VERSION_GP10X_580 &&
-	    (unit_id == NV_PMU_UNIT_CLK || unit_id == NV_PMU_UNIT_VOLT ||
-	     unit_id == NV_PMU_UNIT_PERF)) {
+	if (unit_id == NV_PMU_UNIT_FAN ||
+	    (gp102->app_version == NV_PMU_APP_VERSION_GP10X_580 &&
+	     (unit_id == NV_PMU_UNIT_CLK || unit_id == NV_PMU_UNIT_VOLT ||
+	      unit_id == NV_PMU_UNIT_PERF))) {
 		fhdr.heap_size = hdr_bytes + rpc_size;
 		fhdr.heap_offset = 0;
 		cmd.hdr.ctrl_flags = BIT(0);
@@ -1012,6 +1046,14 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 		elapsed = nvkm_msec(device, 1000,
 			mhead = nvkm_falcon_rd32(falcon, 0x4c8);
 			mtail = nvkm_falcon_rd32(falcon, 0x4cc);
+			/* Two all-ones reads look like an empty queue. Do not
+			 * touch the BAR again, even to dump a timed-out command.
+			 */
+			if (mhead >= NV_PMU_FBQ_MSG_NUM_ELEMENTS ||
+			    mtail >= NV_PMU_FBQ_MSG_NUM_ELEMENTS) {
+				ret = mhead == ~0U || mtail == ~0U ? -ENODEV : -EIO;
+				goto out;
+			}
 			if (mhead != mtail ||
 			    (nvkm_falcon_rd32(falcon, 0x100) & 0x00000010))
 				break;
@@ -1062,11 +1104,6 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 			goto out;
 		}
 
-		if (mtail >= NV_PMU_FBQ_MSG_NUM_ELEMENTS) {
-			ret = -EIO;
-			goto out;
-		}
-
 		melem_off = gp102->ss_msgq_off +
 			    mtail * NV_PMU_FBQ_MSG_ELEMENT_SIZE;
 		nvkm_kmap(gp102->ss_mem);
@@ -1083,13 +1120,36 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 		nvkm_falcon_wr32(falcon, 0x4cc, mtail);
 		nvkm_falcon_wr32(falcon, 0x004, 0x00000040);
 
+		/* DETACH has a terminal notification separate from its RPC
+		 * reply. It can arrive first, with sequence zero.
+		 */
+		if (!--budget) {
+			ret = -ETIMEDOUT;
+			goto out;
+		}
 		/* Skip async events while waiting for our synchronous reply. */
 		if (rmsg.hdr.ctrl_flags & BIT(2))
 			continue;
 
-		rseq = (rmsg.hdr.unit_id == NV_PMU_UNIT_INIT_DGPU &&
-			(mraw[1] & 0x00ffffffU) == 0x00040f00U) ?
-		       (u8)(mraw[5] & 0xffU) : rmsg.hdr.seq_id;
+		/* 580 CMDMGMT messages have a zero outer sequence. At wrap
+		 * it must not count as a reply, nor may a short message
+		 * supply a stale sequence from the previous slot contents.
+		 */
+		if (rmsg.hdr.unit_id == NV_PMU_UNIT_INIT_DGPU) {
+			if (rmsg.hdr.ctrl_flags || rmsg.hdr.seq_id)
+				continue;
+			if (detach && rmsg.hdr.size == 0x14 && mraw[1] == 0x010f00) {
+				notified = true;
+				if (replied)
+					break;
+				continue;
+			}
+			if (rmsg.hdr.size != 0x18 || mraw[1] != 0x040f00)
+				continue;
+			rseq = mraw[5] & 0xff;
+		} else {
+			rseq = rmsg.hdr.seq_id;
+		}
 		if (rseq != seq) {
 			nvkm_debug(subdev,
 				   "PMU RPC skipping seq=%u (want %u) unit=0x%02x\n",
@@ -1105,7 +1165,14 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 			goto out;
 		}
 
+		if (rmsg.hdr.unit_id != unit_id && rmsg.hdr.unit_id != NV_PMU_UNIT_INIT_DGPU)
+			continue;
+
 		/* Copy PMU's updated RPC struct back from the CMDQ slot. */
+		if (nvkm_rd32(device, 0x000000) == ~0U) {
+			ret = -ENODEV;
+			goto out;
+		}
 		nvkm_kmap(gp102->ss_mem);
 		nvkm_robj(gp102->ss_mem, elem_off + hdr_bytes, rpc, rpc_size);
 		nvkm_robj(gp102->ss_mem, elem_off, mraw, sizeof(mraw));
@@ -1114,10 +1181,15 @@ gp102_pmu_rpc_q(struct nvkm_pmu *pmu, u8 q_idx, u8 unit_id, void *rpc,
 			   "PMU RPC reply unit=0x%02x seq=%u: %08x %08x %08x %08x | %08x %08x %08x %08x | %08x %08x\n",
 			   unit_id, seq, mraw[0], mraw[1], mraw[2], mraw[3],
 			   mraw[4], mraw[5], mraw[6], mraw[7], mraw[8], mraw[9]);
-		break;
+		replied = true;
+		if (!detach || notified)
+			break;
 	}
 
 out:
+	if (detach)
+		gp102->rtos_ready = false;
+	nvkm_ram_fb_pause_unlock(ram);
 	mutex_unlock(&gp102->rpc_mutex);
 	return ret;
 }
@@ -1300,7 +1372,9 @@ gp102_pmu_dtor(struct nvkm_pmu *pmu)
 {
 	struct gp102_pmu *gp102 = gp102_pmu_of(pmu);
 
+	gp102_fan_stop(&gp102->fan);
 	nvkm_vmm_put(gp102->vmm, &gp102->ss_vma);
+	mutex_destroy(&gp102->fan.lock);
 	nvkm_memory_unref(&gp102->ss_mem);
 	if (gp102->vmm && gp102->inst)
 		nvkm_vmm_part(gp102->vmm, gp102->inst);
@@ -1489,6 +1563,7 @@ gp102_pmu_new(struct nvkm_device *device, enum nvkm_subdev_type type, int inst,
 		return -ENOMEM;
 
 	mutex_init(&gp102->rpc_mutex);
+	mutex_init(&gp102->fan.lock);
 	*ppmu = &gp102->base;
 	return nvkm_pmu_ctor(gp102_pmu_fwif, device, type, inst, &gp102->base);
 }

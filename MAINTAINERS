@@ -2799,6 +2799,7 @@ F:	Documentation/devicetree/bindings/soc/apple/apple,aon-ptd.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,cluster-pwrgate.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,t6000-pmgr-misc.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,sep.yaml
+F:	Documentation/devicetree/bindings/soc/apple/apple,t6031-sleep.yaml
 F:	Documentation/devicetree/bindings/spi/apple,spi.yaml
 F:	Documentation/devicetree/bindings/spmi/apple,spmi.yaml
 F:	Documentation/devicetree/bindings/thunderbolt/apple,t8103-usb4-acio.yaml
