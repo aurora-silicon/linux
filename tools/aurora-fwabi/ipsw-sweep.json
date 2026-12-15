@@ -1663,6 +1663,28 @@
    ],
    "file": "drivers/gpu/drm/asahi/g16/hw.rs",
    "kind": "gpu-sha256",
+   "name": "Apple GFX 26B123 G15D (build a000, iBoot-filled ranges zeroed)",
+   "value": "9fe583b83ae651b1cd551b8c898d8baece7d6f57bb15b8e03285aae14a8a1ae1",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/gpu/drm/asahi/g16/hw.rs",
+   "kind": "gpu-sha256",
+   "name": "Apple GFX 26B123 G15D (build b000, iBoot-filled ranges zeroed)",
+   "value": "4b7f0c084dda5cc324398c261357540ccc1cb2950ffb976a3cc0a3ef06f1e2d3",
+   "verdict": "MATCH"
+  },
+  {
+   "builds": [
+    "26B123",
+    "26B131"
+   ],
+   "file": "drivers/gpu/drm/asahi/g16/hw.rs",
+   "kind": "gpu-sha256",
    "name": "Apple GFX 26B123 G15G (C0, iBoot-filled ranges zeroed)",
    "value": "6533adc87451828a96e2e22e056bcf1241bfe60acb9b689c93ce85066f20b998",
    "verdict": "MATCH"
