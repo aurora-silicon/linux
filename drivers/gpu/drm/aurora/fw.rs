@@ -7879,8 +7879,9 @@ impl Firmware {
         let work_gva = 0x70_0010_0000 + u64::from(qid) * (CL_WORK_TOTAL_BYTES as u64);
         let fw_scratch = self.alloc_fw_obj_wc_nosync(CL_PIPE_SCRATCH_BYTES, true)?;
         let fw_cached = self.alloc_fw_obj_wb_fw_cached_nosync(CL_PIPE_CACHED_BYTES)?;
-        let work_obj =
-            self.alloc_fw_obj_with_lower_wb_fw_cached_nosync(CL_WORK_TOTAL_BYTES, work_gva)?;
+        /* Keep compute work_obj upper alias uncached so host reads of CL_COMPUTE_TICKS_OFF
+         * (0x7ec) always observe firmware-written ticks without ASC cache staleness (#5487). */
+        let work_obj = self.alloc_fw_obj_with_lower_nosync(CL_WORK_TOTAL_BYTES, work_gva)?;
         self.sync_and_tlbi_fw();
         let base = fw_scratch.gpu_va;
         let cbase = fw_cached.gpu_va;

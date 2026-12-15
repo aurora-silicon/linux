@@ -2616,13 +2616,8 @@ impl Vm {
                     Self::map_within(&mut g.pt, span, base_va, pages)?;
                 }
                 if let Some(ref ct_meta) = sl.ct_meta {
-                    Self::map_within_attr(
-                        &mut g.pt,
-                        span,
-                        sl.ct_meta_gva,
-                        ct_meta.pages(),
-                        CLASSIC_CT_PTE,
-                    )?;
+                    /* Keep ct_meta GPU-uncached: prepare_ct_meta() zeroes it from CPU via WC. */
+                    Self::map_within(&mut g.pt, span, sl.ct_meta_gva, ct_meta.pages())?;
                 }
             }
             if let Some(ref ct) = rp.ct {
@@ -2984,13 +2979,14 @@ impl Vm {
         let uma_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
 
         let uma_aux_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, true)?;
-        let uma_desc_fw = fw.alloc_fw_obj_wb_fw_cached_nosync(PAGE_SIZE)?;
+        /* Keep uma_desc_fw and pb_mgr_fw uncached: VM handover reseeds them from CPU. */
+        let uma_desc_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
         let uma_submitted_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
         let pb_pages_fw = fw.alloc_fw_obj_wc_nosync(0x8000, true)?;
         let pb_blocks_fw = fw.alloc_fw_obj_wb_fw_cached_nosync(0x8000)?;
         let pb_ring_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
         let pb_counter_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
-        let pb_mgr_fw = fw.alloc_fw_obj_wb_fw_cached_nosync(PAGE_SIZE)?;
+        let pb_mgr_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
 
         let mut slots: KVec<ClassicRenderPassSlot> =
             KVec::with_capacity(CLASSIC_RENDER_SLOTS, GFP_KERNEL)?;
