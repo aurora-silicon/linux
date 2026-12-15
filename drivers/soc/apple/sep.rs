@@ -3953,6 +3953,7 @@ impl SepData {
         // Refresh attach-only endpoint diagnostics if discovery arrived after
         // bring-up settled (with `self.endpoints` released).
         match late_ep {
+            Some(hdcp::EP_HDCP) => self.hdcp_attach(),
             Some(sse::EP_SSE) => self.sse_attach(),
             Some(hibe::EP_HIBE) => self.hibe_attach(),
             Some(skdl::EP_SKDL) => self.skdl_attach(),
@@ -4171,6 +4172,7 @@ unsafe extern "C" fn hwrng_read_trampoline(
 
 impl ready::Bringup for SepData {
     fn attach_idle_endpoints(&self) {
+        self.hdcp_attach();
         self.sse_attach();
         self.hibe_attach();
         self.skdl_attach();
