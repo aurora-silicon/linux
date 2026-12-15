@@ -1863,6 +1863,7 @@ mod tests {
             sgx_210c: 0,
             num_clusters: 1,
             fragment_busy: false,
+            fs_aux_control: 3,
             ta_notify: true,
             work_state_word: 0x40,
             ta_ids: 0x5_0000_0007,
@@ -2479,6 +2480,7 @@ mod tests {
                 stamp_val: 0x100 + n as u32,
                 num_clusters: 2,
                 fragment_busy: n % 2 == 1,
+                fs_aux_control: if n % 2 == 1 { 0 } else { 3 },
                 work_state_word: 0x40 + n as u32,
                 ta_ids: 0x5_0000_0007 + (n << 32),
                 fs_ids: 0x5_0000_0006 + (n << 32),
@@ -2601,8 +2603,8 @@ mod tests {
                 fs0 + 0xa0,
                 &[
                     0x15381, 0x153b9, 0x15371, 0x16098, 0x15301, 0x15309, 0x15311, 0x16429,
-                    0x16060, 0x16461, 0x16090, 0x160e0, 0x01499, 0x0a341, 0x1ca28, 0x10211,
-                    0x10420, 0x14080,
+                    0x16060, 0x16461, 0x16090, 0x160e0, 0x01499, 0x0a341, 0x1ca28, 0x0a741,
+                    0x10211, 0x10420, 0x14080,
                 ],
             ),
             (fs0 + 0x7c0, &[0x15381, 0x153b9]),
@@ -12938,6 +12940,114 @@ mod tests {
         assert_eq!(queue::cross_pair_prior(&c, true), None);
     }
 
+    /// M5 same-pair ordering: selective `(class 1, 0x0a741=0)` for fragment-dependent renders,
+    /// `(class 3, 0x0a741=3)` preserved for independent renders, and exact `ta_prior_render > 1`
+    /// resolution through `RenderLog::through`.
+    #[test]
+    fn test_m5_same_pair_order() {
+        use queue::{m5_same_pair_order, M5SamePairOrder, RenderMark, Through};
+        let older = RenderMark {
+            seq: 8,
+            kick: 100,
+            stamp: 8,
+            pair: 0,
+            initbm: false,
+        };
+        /* First render on a pair: no same-pair wait, default class 3 + 0x0a741=3. */
+        assert_eq!(
+            m5_same_pair_order(0, 0, false, 0, 1, false, Through::Nothing, Through::Newest),
+            M5SamePairOrder {
+                ta_wait_ts: None,
+                skip_same_pair_hazard_ta: false,
+                fs_parent_class: 3,
+                fs_aux_control: 3,
+            }
+        );
+        /* Independent render: TA free, 3D keeps class 3 + 0x0a741=3 pipelining. */
+        assert_eq!(
+            m5_same_pair_order(10, 105, true, 0, 0, false, Through::Nothing, Through::Nothing),
+            M5SamePairOrder {
+                ta_wait_ts: None,
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 3,
+                fs_aux_control: 3,
+            }
+        );
+        /* Fragment-only barrier (ta=0, frag=1): TA free, 3D class 1 + 0x0a741=0. */
+        assert_eq!(
+            m5_same_pair_order(10, 105, true, 0, 1, false, Through::Nothing, Through::Newest),
+            M5SamePairOrder {
+                ta_wait_ts: None,
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 1,
+                fs_aux_control: 0,
+            }
+        );
+        /* Exact older TA render (ta=3 -> kick 100 < prev_ts 105, frag=1):
+         * TA waits on older kick 100 (overlaps prev_ts 105), 3D uses class 1 + 0x0a741=0. */
+        assert_eq!(
+            m5_same_pair_order(10, 105, true, 3, 1, false, Through::At(older), Through::Newest),
+            M5SamePairOrder {
+                ta_wait_ts: Some(100),
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 1,
+                fs_aux_control: 0,
+            }
+        );
+        /* Evicted TA render (Through::Newest): conservatively waits on prev_ts. */
+        assert_eq!(
+            m5_same_pair_order(10, 105, true, 80, 1, false, Through::Newest, Through::Newest),
+            M5SamePairOrder {
+                ta_wait_ts: Some(105),
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 1,
+                fs_aux_control: 0,
+            }
+        );
+        /* Unbarriered same-pair attachment hazard: TA free, 3D class 1 + 0x0a741=0. */
+        assert_eq!(
+            m5_same_pair_order(10, 105, true, 0, 0, true, Through::Nothing, Through::Nothing),
+            M5SamePairOrder {
+                ta_wait_ts: None,
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 1,
+                fs_aux_control: 0,
+            }
+        );
+        /* Exact disjoint frag suffix (ta=3, frag=3 -> kick 100 < prev_ts 105):
+         * when prev is retired, 3D keeps class 3; when prev is in flight, conservatively class 1. */
+        assert_eq!(
+            m5_same_pair_order(10, 105, false, 3, 3, false, Through::At(older), Through::At(older)),
+            M5SamePairOrder {
+                ta_wait_ts: Some(100),
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 3,
+                fs_aux_control: 3,
+            }
+        );
+        assert_eq!(
+            m5_same_pair_order(10, 105, true, 3, 3, false, Through::At(older), Through::At(older)),
+            M5SamePairOrder {
+                ta_wait_ts: Some(100),
+                skip_same_pair_hazard_ta: true,
+                fs_parent_class: 1,
+                fs_aux_control: 0,
+            }
+        );
+        /* Exact log lookup glue: counts at or past queue start keep full wait (`Newest`);
+         * valid in-range counts resolve the newest render on the same pair up to `rseq - prior`. */
+        let mut log = queue::RenderLog::new().unwrap();
+        log.note(older);
+        assert_eq!(
+            queue::same_pair_log_through(&log, 11, 3, 0),
+            Through::At(older)
+        );
+        assert_eq!(queue::same_pair_log_through(&log, 11, 3, 1), Through::Nothing);
+        assert_eq!(queue::same_pair_log_through(&log, 11, 11, 0), Through::Newest);
+        assert_eq!(queue::same_pair_log_through(&log, 11, 20, 0), Through::Newest);
+        assert_eq!(queue::same_pair_log_through(&log, 11, 1, 0), Through::Newest);
+    }
+
     #[test]
     fn test_m5_27_2_g17d_policy_words() {
         /* The G17D core type takes its own 27.2 policy words, every other M5 board the common
@@ -16784,5 +16894,94 @@ mod tests {
         assert_eq!(quota.held(file::QuotaKind::VmObject), 1);
         drop(claim);
         assert_eq!(quota.held(file::QuotaKind::VmObject), 0);
+    }
+
+    #[test]
+    fn test_g16g_zls_depth_only_admission() {
+        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let rsz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
+        let decode = |r: &uapi::drm_aurora_pkt_render, lim: &ring::RenderLimits| {
+            let mut buf = [0u8; 512];
+            let hdr = uapi::drm_aurora_pkt_hdr {
+                type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16,
+                flags: 0,
+                size_bytes: (hsz + rsz) as u32,
+            };
+            let off = put_pod(&mut buf, 0, &hdr);
+            put_pod(&mut buf, off, r);
+            ring::decode_packet(buf.get(..hsz + rsz).ok_or(EFAULT)?, lim, None).map(|_| ())
+        };
+
+        /* Only Classic G16G advertises and admits depth-only ZLS control bit 0. */
+        let zls_bit = u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
+        let prior_bits =
+            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
+                | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR)
+                | u64::from(
+                    uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE,
+                )
+                | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT);
+        assert_eq!(zls_bit, 1u64 << 21);
+        assert_eq!(zls_bit & prior_bits, 0);
+        for spec in &chip::CHIPS {
+            let want = spec.is_classic() && spec.gpu_gen == 16 && spec.gpu_variant == 'G' as u32;
+            assert_eq!(spec.supports_zls_depth_only(), want);
+            assert_eq!(ring::RenderLimits::of(spec).zls_depth_only, want);
+        }
+
+        let g16g = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8132)));
+        let g15s = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x6030)));
+
+        let depth_only = uapi::drm_aurora_pkt_render {
+            width_px: 64,
+            height_px: 64,
+            layers: 1,
+            samples: 1,
+            sample_size_bytes: 0,
+            utile_width_px: 32,
+            utile_height_px: 32,
+            vdm_ctrl_stream_base: 0x10_1000_0000,
+            isp_scissor_base: 0x10_1000_1000,
+            depth_base: 0x10_2000_0000,
+            stencil_base: 0,
+            zls_ctrl: 1 | (1 << 19),
+            ..Default::default()
+        };
+        /* Depth store, depth load, and depth load+store all admitted on G16G. */
+        assert!(decode(&depth_only, &g16g).is_ok());
+        assert!(decode(
+            &uapi::drm_aurora_pkt_render {
+                zls_ctrl: 1 | (1 << 15),
+                ..depth_only
+            },
+            &g16g
+        )
+        .is_ok());
+        assert!(decode(
+            &uapi::drm_aurora_pkt_render {
+                zls_ctrl: 1 | (1 << 15) | (1 << 19),
+                ..depth_only
+            },
+            &g16g
+        )
+        .is_ok());
+
+        /* G15S refuses bit 0 even with identical depth-only packet properties. */
+        assert_eq!(decode(&depth_only, &g15s).err(), Some(EINVAL));
+
+        /* Every depth-only precondition violation is refused with EINVAL on G16G. */
+        let bad: [&dyn Fn(&mut uapi::drm_aurora_pkt_render); 6] = [
+            &|r| r.samples = 2,
+            &|r| r.sample_size_bytes = 4,
+            &|r| r.depth_base = 0,
+            &|r| r.stencil_base = 0x10_3000_0000,
+            &|r| r.zls_ctrl = 1,
+            &|r| r.zls_ctrl = 1 | (1 << 19) | (1 << 20),
+        ];
+        for edit in bad {
+            let mut pkt = depth_only;
+            edit(&mut pkt);
+            assert_eq!(decode(&pkt, &g16g).err(), Some(EINVAL));
+        }
     }
 }

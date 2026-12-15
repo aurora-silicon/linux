@@ -1971,6 +1971,48 @@ pub(crate) fn encode_sksm_render_kick_entry(
     qos_slot: u32, reg_ckpts: [Option<(u64, u8)>; 4], g17d: bool, ancestor: Option<u64>,
     scs: bool,
 ) {
+    let default_parent_class = if is_frag { 3 } else { 1 };
+    encode_sksm_render_kick_entry_with_parent_class(
+        dst,
+        is_m5,
+        is_frag,
+        qid,
+        prio,
+        ts,
+        parent_ts,
+        default_parent_class,
+        extra_deps,
+        desc_fw_va,
+        desc_low_va,
+        queue_va,
+        qos_slot,
+        reg_ckpts,
+        g17d,
+        ancestor,
+        scs,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_sksm_render_kick_entry_with_parent_class(
+    dst: &mut [u8],
+    is_m5: bool,
+    is_frag: bool,
+    qid: u32,
+    prio: u8,
+    ts: u64,
+    parent_ts: u64,
+    parent_class: u64,
+    extra_deps: &[(u32, u64, u64)],
+    desc_fw_va: u64,
+    desc_low_va: u64,
+    queue_va: u64,
+    qos_slot: u32,
+    reg_ckpts: [Option<(u64, u8)>; 4],
+    g17d: bool,
+    ancestor: Option<u64>,
+    scs: bool,
+) {
     dst[..0x200].fill(0);
     let header =
         (ts << 2) | (u64::from(qid) << 42) | ((u64::from(prio)) << 59) | (u64::from(scs) << 61);
@@ -1987,8 +2029,7 @@ pub(crate) fn encode_sksm_render_kick_entry(
     }
     put_u64(dst, 0x028 + (dep_count as usize) * 8, parent_ts | (u64::from(qid) << 40));
     if is_m5 {
-        let ptype: u64 = if is_frag { 3 } else { 1 };
-        dep_types |= ptype << (dep_count * 2);
+        dep_types |= (parent_class & 3) << (dep_count * 2);
     }
     dep_count += 1;
     if let (true, Some(ts)) = (is_m5 && is_frag && g17d, ancestor) {
@@ -2067,6 +2108,9 @@ pub(crate) struct SksmRenderArgs<'a> {
     pub(crate) sgx_210c: u32,
     pub(crate) num_clusters: u32,
     pub(crate) fragment_busy: bool,
+    /// M5 fragment pipeline control written to register `0x0a741` (`0` paired with
+    /// full-completion class-1 self-parent, `3` paired with pipelined class-3 self-parent).
+    pub(crate) fs_aux_control: u64,
     pub(crate) ta_notify: bool,
     pub(crate) work_state_word: u32,
     pub(crate) ta_ids: u64,
@@ -2795,7 +2839,7 @@ pub(crate) fn encode_sksm_render_m5(
             0x160a8 => 0, 0x16068 => m5_tile_state, 0x1a0a9 => 0, 0x1a0b1 => 0, 0x1a079 => 0,
             0x1a081 => 0, 0x1a0d9 => 0, 0x1a0e1 => 0, 0x101c1 => 0, 0x0d469 => 0, 0x1a0f9 => 8,
             0x1a151 => 0, 0x160e0 => a.fs_ids, 0x01499 => a.fs_ids, 0x0a341 => a.fs_ids,
-            0x1c838 => u64::from(a.pb_slot), 0x1ca28 => a.pm_scratch, 0x0a741 => 3,
+            0x1c838 => u64::from(a.pb_slot), 0x1ca28 => a.pm_scratch, 0x0a741 => a.fs_aux_control,
             0x10211 => key, 0x10420 => key, 0x14048 => u64::from(a.fl_slot),
             0x14080 => a.fs_status_va | 1, 0x01731 => 1, 0x0a741 => 0, 0x16020 => 1,
             0x160a8 => 0x20, 0x16068 => 0x4_0000,

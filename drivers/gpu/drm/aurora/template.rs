@@ -70,8 +70,8 @@ impl Key {
             timestamp_va: _, ta_qid, render_channel, fs_qid, ta_desc_low_va: _, fs_desc_low_va: _,
             ta_stamp_va, ta_aux_stamp_va, fs_stamp_va, fs_aux_stamp_va, ordinal: _,
             ta_kick_ts: _, fs_kick_ts: _, pass_seq: _, stamp_val: _, sgx_2104, sgx_210c,
-            num_clusters, fragment_busy: _, ta_notify: _, work_state_word: _, ta_ids: _,
-            fs_ids: _, stages, g17d, mesh_class, mesh_storage, ray,
+            num_clusters, fragment_busy: _, fs_aux_control: _, ta_notify: _, work_state_word: _,
+            ta_ids: _, fs_ids: _, stages, g17d, mesh_class, mesh_storage, ray,
         } = *a;
         let uapi::drm_aurora_pkt_render {
             ta_prior_render: _, ta_prior_compute: _, frag_prior_render: _, frag_prior_compute: _,
@@ -166,6 +166,7 @@ struct FragOffsets {
     aux_fb: [u16; 2],
     ids: [u16; 3],
     pm_scratch: u16,
+    aux_control: u16,
     key: [u16; 2],
     frag_status: u16,
     partial: PartialOffsets,
@@ -234,22 +235,23 @@ impl FragOffsets {
         let s = find(fs, store, is_m5, [0x15381])?;
         let r = find(fs, resume, is_m5, [0x15381, 0x15371, 0x15309])?;
         let l = find(fs, load, is_m5, [0x15371, 0x15309])?;
-        let (store_pipeline_2, scissor, dbias, sp2, rp2, lp2) = if is_m5 {
+        let (store_pipeline_2, aux_control, scissor, dbias, sp2, rp2, lp2) = if is_m5 {
+            let [sp, aux] = find(fs, main, true, [0x153b9, 0x0a741])?;
             (
-                find(fs, main, true, [0x153b9])?[0], 0, 0,
+                sp, aux, 0, 0,
                 find(fs, store, true, [0x153b9])?[0],
                 find(fs, resume, true, [0x153b9])?[0],
                 find(fs, load, true, [0x153b9])?[0],
             )
         } else {
             let [sc, db] = find(fs, main, false, [0x15109, 0x15101])?;
-            (0, sc, db, 0, 0, 0)
+            (0, 0, sc, db, 0, 0, 0)
         };
         Some(Self {
             eot_va: m[0], store_pipeline_2, bg_va: m[1], heapmeta: m[2], scissor, dbias,
             depth_clear: m[3], stencil_clear: m[4], occlusion: m[5], tilemap: m[6],
             layermeta: m[7], aux_fb: [m[8], m[9]], ids: [m[10], m[11], m[12]],
-            pm_scratch: m[13], key: [m[14], m[15]], frag_status: m[16],
+            pm_scratch: m[13], aux_control, key: [m[14], m[15]], frag_status: m[16],
             partial: PartialOffsets {
                 store_eot_va: s[0], store_pipeline_2: sp2, resume_eot_va: r[0],
                 resume_pipeline_2: rp2, resume_bg_va: r[1], resume_stencil: r[2],
@@ -374,6 +376,9 @@ fn patch_pair(
     put64_all(fs, &fs_off.aux_fb, a.aux_fb_va);
     put64_all(fs, &fs_off.ids, a.fs_ids);
     put64(fs, at(fs_off.pm_scratch), a.pm_scratch);
+    if is_m5 {
+        put64(fs, at(fs_off.aux_control), a.fs_aux_control);
+    }
     put64_all(fs, &fs_off.key, v.key);
     put64(fs, at(fs_off.frag_status), a.fs_status_va | 1);
     let po = &fs_off.partial;
