@@ -1349,6 +1349,7 @@ int spihid_apple_core_probe(struct spi_device *spi, struct spihid_apple_ops *ops
 			spihid->wait, iface->hid_desc_len, SPIHID_DEF_WAIT);
 	}
 
+	device_enable_async_suspend(dev);
 	return 0;
 err_stop:
 	spihid_apple_core_stop(spihid);

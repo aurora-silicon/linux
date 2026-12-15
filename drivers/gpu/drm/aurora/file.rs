@@ -235,6 +235,8 @@ pub(crate) struct AuroraFile {
     engines: &'static [(&'static CStr, usize)],
     /// The device's firmware, for the state frequency fdinfo prints.
     fw: Arc<Firmware>,
+    /// Open-file count guard for Stage A zero-client quiescence.
+    _client_guard: crate::fw::ClientOpenGuard,
 }
 
 impl drm::file::DriverFile for AuroraFile {
@@ -249,6 +251,7 @@ impl drm::file::DriverFile for AuroraFile {
         ];
         let (quota, spec, fw) =
             device.registration_data_with(|reg| (reg.quota.clone(), reg.spec, reg.fw.clone()));
+        let client_guard = fw.try_open_client()?;
         let engines = if spec.is_classic() || spec.is_m5_family() {
             TILING
         } else {
@@ -265,6 +268,7 @@ impl drm::file::DriverFile for AuroraFile {
                 mem,
                 engines,
                 fw,
+                _client_guard: client_guard,
             }),
             GFP_KERNEL,
         )
