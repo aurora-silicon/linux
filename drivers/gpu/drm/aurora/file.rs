@@ -400,6 +400,14 @@ impl AuroraFile {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_RENDER_PRIOR);
         }
+        args.feat_compat |=
+            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
+                | u64::from(
+                    uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR,
+                )
+                | u64::from(
+                    uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE,
+                );
         Ok(0)
     }
 
@@ -899,7 +907,9 @@ impl AuroraFile {
         args: &uapi::drm_aurora_kick,
         run: impl FnOnce(&[uapi::drm_aurora_sync], &[uapi::drm_aurora_sync]) -> Result,
     ) -> Result {
-        if args.flags != 0 {
+        const VALID_KICK_FLAGS: u64 =
+            uapi::drm_aurora_kick_flags_DRM_AURORA_KICK_NO_QUERY_ACCESS as u64;
+        if args.flags & !VALID_KICK_FLAGS != 0 {
             return Err(EINVAL);
         }
         let total = (args.in_sync_count as usize)
