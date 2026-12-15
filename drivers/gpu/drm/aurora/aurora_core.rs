@@ -3596,6 +3596,30 @@ mod tests {
         wb.clean_all(); wb.clean_range_nodsb(0, 64); wc.clean_all(); wc.clean_range(0, 64);
     }
 
+    #[test] fn test_classic_fw_asc_cached_pte_policy() {
+        let attr = |pte: u64| (pte >> 2) & 7;
+        let act = fw::CLASSIC_ACTIVITY_PAGE;
+        eqs!(
+            act => 0x2c000 / kernel::page::PAGE_SIZE,
+            fw::classic_priv_cluster_pte(act) => uat::PTE_FW_CACHED_RW,
+            fw::classic_priv_cluster_pte(0) => uat::PTE_FW_SHARED_RW,
+            fw::classic_priv_cluster_pte(act - 1) => uat::PTE_FW_SHARED_RW,
+            fw::classic_priv_cluster_pte(act + 1) => uat::PTE_FW_SHARED_RW,
+            fw::classic_boot_reg_pte(0) => uat::PTE_FW_CACHED_RW,
+            fw::classic_boot_reg_pte(1) => uat::PTE_FW_SHARED_RW,
+            fw::classic_boot_reg_pte(3) => uat::PTE_FW_SHARED_RW,
+            attr(uat::PTE_FW_CACHED_RW) => 0,
+            attr(uat::PTE_FW_SHARED_RW) => 2,
+            shim::classic_vertex_clustering() => 1
+        );
+        checks!(
+            fw::CL_QSTATE_OFF + 0x80 <= fw::CL_PIPE_SCRATCH_BYTES,
+            fw::CL_QINFO_OFF + 0x24c0 <= fw::CL_PIPE_CACHED_BYTES,
+            fw::CL_R_TA_NOTIFIER_OFF + 0x1000 <= fw::CL_R_GRAPH_BYTES,
+            fw::CL_R_FS_QINFO_OFF + 0x24c0 <= fw::CL_R_CACHED_BYTES
+        );
+    }
+
     #[test] fn test_m5_comp_cfg_records_fw_cached() {
         use queue::{sksm_comp_cfg_at as at, CompCfgAt};
         let attr = |pte: u64| (pte >> 2) & 7;
