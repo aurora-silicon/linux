@@ -9120,6 +9120,19 @@ static u8 dcp_dart_dma_bits(struct device_node *np)
 	return clamp_t(u8, fls64(end), 32, 48);
 }
 
+/*
+ * J516c, 27.2: DISP_FE is the leaf, while the two retention words still
+ * belong to DISP_CPU.
+ */
+static const struct dcp_s2r_layout dcp_s2r_t6031 = {
+	.disp_cpu = 0x2a0,
+	.disp_fe = 0x298,
+	.disp_sys = 0x200,
+	.ret_ff = 0xa1c,
+	.ret_mem = 0xa40,
+	.fe_first = true,
+};
+
 static void dcp_apply_dt_profile(struct apple_dcp *dcp)
 {
 	struct device_node *np = dcp->dev->of_node;
@@ -11205,12 +11218,20 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 			return ret;
 	}
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
-	    of_device_is_compatible(dev->of_node, "apple,t6031-dcpext")) {
+	    of_device_is_compatible(dev->of_node, "apple,t6031-dcpext") &&
+	    !dcp->external) {
 		if (!dcp->hw.firmware_dma_bits)
 			dcp->hw.firmware_dma_bits = 41;
 		dcp->hw.num_dptx_ports = 2;
 		dcp->hw.fw_14_7_endpoints = false;
 		dcp->hw.adopt_live_session = false;
+		if (of_property_present(dev->of_node, "apple,ext-idle-power")) {
+			ret = dcp_ext272_init_native(dcp);
+			if (ret == -EOPNOTSUPP)
+				dev_info(dev, "ext272: deep sleep unavailable, continuing without external S2R\n");
+			else if (ret)
+				return ret;
+		}
 	}
 	if (fw_compat == DCP_FIRMWARE_V_27_0 &&
 	    of_device_is_compatible(dev->of_node, "apple,t6041-dcpext")) {
@@ -12065,9 +12086,10 @@ static void dcp_platform_remove(struct platform_device *pdev)
 /* A refused takeover left the DCP running untouched, see apple_drv.c. */
 #ifdef CONFIG_HIBERNATION
 /*
- * From PM_HIBERNATION_PREPARE to PM_POST_HIBERNATION, whatever
- * /sys/power/disk says (shutdown, platform, reboot, suspend): see
- * dcp_hib_global_notify().  Set in the image as well.
+ * From PM_HIBERNATION_PREPARE/PM_RESTORE_PREPARE to
+ * PM_POST_HIBERNATION/PM_POST_RESTORE, whatever /sys/power/disk says
+ * (shutdown, platform, reboot, suspend): see dcp_hib_global_notify().
+ * Set in the image as well.
  */
 static bool dcp_hib_in_progress;
 
@@ -18064,6 +18086,7 @@ static int dcp_hib_pm_notify(struct notifier_block *nb, unsigned long action,
 
 	switch (action) {
 	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
 	case PM_SUSPEND_PREPARE:
 		flush_work(&dcp->hib_restore_work);
 		break;
@@ -18560,6 +18583,9 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6031 = {
 	.iboot_handoff = "apple,t6031-handoff",
 	.num_dptx_ports = 1,
 	.afk_name_fallback = true,
+	/* Firmware 27.2 sleep: only with the DT sleep arguments and display power words */
+	.v27_early_stop = true,
+	.s2r_layout = &dcp_s2r_t6031,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6030_dcpext = {
@@ -20705,6 +20731,7 @@ static int dcp_hib_global_notify(struct notifier_block *nb, unsigned long action
 {
 	switch (action) {
 	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
 		WRITE_ONCE(dcp_hib_in_progress, true);
 		break;
 	case PM_POST_HIBERNATION:

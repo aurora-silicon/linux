@@ -151,6 +151,11 @@ impl Config {
         self.gpu_generation >= 15 && self.max_mesh_workgroups > 0
     }
 
+    /// G16G supports the depth-only ZLS mode. G15 shares this backend.
+    pub(crate) const fn supports_zls_depth_only(&self) -> bool {
+        self.gpu_generation == 16 && matches!(self.gpu_variant, crate::hw::GpuVariant::G)
+    }
+
     pub(crate) const fn core_slots(&self) -> u32 {
         self.num_clusters * self.num_cores_per_cluster
     }
@@ -663,11 +668,14 @@ pub(crate) mod t6031 {
         // as on T6030, whose start clears these words.
         host_block_zero_order: super::t6030::CONFIG.host_block_zero_order,
         host_block_ready: false,
-        // The sleep sequence of this GPU is not measured.
-        deep_sleep: false,
-        sleep_stop: super::SleepStop::Commit,
-        sleep_quiet_stop: false,
-        sleep_sram: None,
+        deep_sleep: true,
+        sleep_stop: super::SleepStop::Prepare,
+        sleep_quiet_stop: true,
+        sleep_sram: Some(super::SleepSram {
+            start: 0xd60000,
+            save: 0x20000,
+            restore: 0x14000,
+        }),
         supports_render_scs: false,
         cross_engine_hold: true,
         render_beside_long_compute: true,

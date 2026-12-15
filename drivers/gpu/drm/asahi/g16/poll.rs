@@ -1049,6 +1049,15 @@ impl Firmware {
             let outcome = self.retire_outcome_at(index, receipt);
             self.retire_oldest(index, receipt, outcome, done);
             retired_any = true;
+            if self.engine.flights.is_empty() {
+                break;
+            }
+            // Re-check recovery before retiring further flights so a recovery
+            // entered mid-loop runs Phase 1 before another receipt is consumed.
+            if self.recovery.receipt_fault || self.recovery_pending()? {
+                self.check_hangs(done)?;
+                break;
+            }
             ret = self.retired_flight_classes(&mut check_compute, &mut check_render);
         }
         self.recovery.receipt_fault = ret.is_err();

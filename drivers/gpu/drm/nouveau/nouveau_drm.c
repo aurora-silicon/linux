@@ -44,6 +44,8 @@
 #include <core/option.h>
 #include <core/pci.h>
 #include <core/tegra.h>
+#include <subdev/clk.h>
+#include <subdev/pmu.h>
 
 #include <nvif/driver.h>
 #include <nvif/fifo.h>
@@ -606,11 +608,21 @@ nouveau_drm_clients_abi16_fini(struct nouveau_drm *drm)
 	mutex_unlock(&drm->clients_lock);
 }
 
-/* The root NVIF device starts polling before display and PCI setup. */
+/*
+ * The root NVIF device starts the GP104 pollers before the DRM client,
+ * display or even PCI enablement is guaranteed. Drain both users of the
+ * PMU super-surface before unwinding those resources. The PMU keeps its
+ * periodic cooling policy until DETACH.
+ */
 static void
 nouveau_drm_quiesce_pollers(struct nouveau_drm *drm)
 {
-	gp100_clk_quiesce(drm->nvkm->clk);
+	struct nvkm_device *device = drm->nvkm;
+	struct nvkm_pmu_fan *fan = device->pmu ? device->pmu->fan : NULL;
+
+	gp100_clk_quiesce(device->clk);
+	if (fan)
+		fan->stop(fan);
 }
 
 static void
@@ -634,6 +646,11 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
 	nouveau_debugfs_fini(drm);
 
 	nouveau_drm_quiesce_pollers(drm);
+	if (drm->nvkm->pmu && drm->nvkm->pmu->fan &&
+	    !nvkm_device_is_gone(drm->nvkm) &&
+	    nvkm_rd32(drm->nvkm, 0x000000) != ~0U &&
+	    nvxx_fb(drm) && nvxx_fb(drm)->ram)
+		gp100_ram_idle_touch(nvxx_fb(drm)->ram);
 
 	if (dev->mode_config.num_crtc)
 		nouveau_display_fini(dev, false, false);

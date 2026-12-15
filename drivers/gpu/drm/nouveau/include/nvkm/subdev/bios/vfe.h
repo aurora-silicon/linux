@@ -24,6 +24,9 @@ struct nvbios_vfe_fuse {
 	s32 offset;
 };
 
+/* Maximum width of the final inverse search interval, in microvolts. */
+#define NVBIOS_VFE_SEARCH_UV 6250U
+
 int nvbios_vfe_gpc_max_khz(struct nvkm_bios *bios, u32 uv, s32 temp_c,
 			   u32 *gpc2_khz);
 int nvbios_vfe_gpc_min_uv(struct nvkm_bios *bios, u32 gpc2_khz, s32 temp_c,
