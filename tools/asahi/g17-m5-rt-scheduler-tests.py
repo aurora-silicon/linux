@@ -67,9 +67,7 @@ def build_harness(mutation=None):
 
     # Adapt kernel types to std Rust while executing the real reap_completed body verbatim.
     reap_adapted = (
-        reap_fn.replace("KVVec<ActiveJob<B>>", "Vec<ActiveJob>")
-        .replace(", GFP_KERNEL_ACCOUNT", "")
-        .replace("let _ = reaped.push(done);", "reaped.push(done);")
+        reap_fn.replace("ReapedJobs<B>", "Vec<ActiveJob>")
         .replace("super::now_ns()", "now_ns()")
     )
 
@@ -80,6 +78,18 @@ def build_harness(mutation=None):
 use std::cell::Cell;
 
 const TIMEOUT_MS: u32 = 2000;
+const GFP_NOWAIT: u32 = 0;
+
+trait PushOrReturn<T> {{
+    fn push_or_return(&mut self, value: T, _flags: u32) -> Result<(), T>;
+}}
+
+impl<T> PushOrReturn<T> for Vec<T> {{
+    fn push_or_return(&mut self, value: T, _flags: u32) -> Result<(), T> {{
+        self.push(value);
+        Ok(())
+    }}
+}}
 
 thread_local! {{
     static CLOCK_NS: Cell<u64> = const {{ Cell::new(10_000_000_000) }};

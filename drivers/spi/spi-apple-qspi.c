@@ -1566,7 +1566,6 @@ static struct platform_driver apple_qspi_driver = {
 		.dev_groups = apple_qspi_groups,
 		.of_match_table = apple_qspi_of_match,
 		.pm = pm_ptr(&apple_qspi_pm_ops),
-		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 module_platform_driver(apple_qspi_driver);
