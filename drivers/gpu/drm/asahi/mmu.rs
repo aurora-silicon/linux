@@ -1969,33 +1969,6 @@ impl TimestampVmap {
     }
 }
 
-/// Prepared CPU timestamp access with its own vmap; destruction happens after completion
-/// signalling.
-#[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
-pub(crate) struct TimestampMapping {
-    mapping: TimestampVmap,
-    offset: usize,
-}
-
-#[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
-impl TimestampMapping {
-    /// Prepare one bounded CPU timestamp destination on retained GEM backing.
-    pub(crate) fn new(gem: &gem::Object, offset: usize) -> Result<Self> {
-        use kernel::drm::gem::BaseObject;
-        if offset.checked_add(size_of::<u64>()).ok_or(EOVERFLOW)? > gem.size() {
-            return Err(ERANGE);
-        }
-        Ok(Self {
-            mapping: TimestampVmap::new(gem)?,
-            offset,
-        })
-    }
-
-    pub(crate) fn write(&self, value: u64) {
-        self.mapping.write(self.offset, value);
-    }
-}
-
 /// An object mapping into a [`Vm`], which reserves the address range from use by other mappings.
 pub(crate) struct KernelMapping(ManuallyDrop<mm::Node<(), KernelMappingInner>>);
 
@@ -2039,16 +2012,6 @@ impl KernelMapping {
         }
         let address = self.iova().checked_add(offset as u64).ok_or(EOVERFLOW)?;
         self.0.owner.lock_inner().page_table.translate_iova(address)
-    }
-
-    /// Writes a userspace timestamp through the retained GEM mapping. Aligned results
-    /// use a complete atomic store; byte stores support unaligned destinations without
-    /// creating mutable aliases. An unaligned complete timestamp is not atomic.
-    /// Retain CPU access before this destination's completion fence is published.
-    #[cfg(any(CONFIG_DRM_ASAHI_G16, CONFIG_DRM_ASAHI_G18))]
-    pub(crate) fn timestamp_mapping(&self, offset: usize) -> Result<TimestampMapping> {
-        let gem = self.0._gem.as_ref().ok_or(EINVAL)?;
-        TimestampMapping::new(gem, self.timestamp_offset(offset)?)
     }
 
     /// The GEM object offset of the timestamp at `offset` in this mapping, whose complete
@@ -3436,7 +3399,7 @@ impl Vm {
             return Err(EINVAL);
         }
         let reserved_size = size.checked_add(guard_size).ok_or(EOVERFLOW)?;
-        let _residency = self.enter_residency()?;
+        let _residency = self.enter_residency_metadata()?;
         // End the bound-device lease before entering firmware/GPUVM waits.
         let (_bind_lease, vm_bo) = {
             let binding = self.device_binding.enter()?;
@@ -3546,7 +3509,7 @@ impl Vm {
             return Err(EINVAL);
         }
         let reserved_size = size.checked_add(guard_size).ok_or(EOVERFLOW)?;
-        let _residency = self.enter_residency()?;
+        let _residency = self.enter_residency_metadata()?;
         // End the bound-device lease before entering firmware/GPUVM waits.
         let (_bind_lease, vm_bo) = {
             let binding = self.device_binding.enter()?;
@@ -3628,7 +3591,7 @@ impl Vm {
         &self,
         maps: &[(u64, usize, &gem::Object, Prot)],
     ) -> Result<KVec<KernelMapping>> {
-        let _residency = self.enter_residency()?;
+        let _residency = self.enter_residency_metadata()?;
         let mut leases = KVec::with_capacity(maps.len(), GFP_KERNEL)?;
         let mut bos = KVec::with_capacity(maps.len(), GFP_KERNEL)?;
         {

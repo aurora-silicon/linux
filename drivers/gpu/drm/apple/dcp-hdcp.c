@@ -96,6 +96,7 @@ struct dcp_hdcp {
 	bool dev_begun;
 	bool closed;
 	bool cancel;
+	bool stopping;
 	/* DCP was told @session is encrypted, and offers no other until it closes it. */
 	bool authed;
 	/* From a deep sleep's prepare to its complete: no session is taken. */
@@ -585,7 +586,8 @@ static void dcp_hdcp_run(struct dcp_hdcp *h)
 	/* Only a session the policy took, on its generation. */
 	if (h->link.state != DCP_HDCP_AUTH || h->link.generation != gen) {
 		mutex_unlock(&h->lock);
-		afk_service_put(relay);
+		if (relay)
+			afk_service_put(relay);
 		return;
 	}
 	mutex_unlock(&h->lock);
@@ -736,18 +738,20 @@ static void dcp_hdcp_queue(struct dcp_hdcp *h, struct apple_epic_service *servic
 {
 	struct apple_epic_service *pinned = afk_service_get(service);
 	unsigned long flags;
-	bool full;
+	bool full, stopping;
 
 	if (!pinned)
 		return;
 	spin_lock_irqsave(&h->svc_lock, flags);
-	full = h->q_head - h->q_tail >= DCP_HDCP_QUEUE;
-	if (!full)
+	stopping = h->stopping;
+	full = !stopping && h->q_head - h->q_tail >= DCP_HDCP_QUEUE;
+	if (!stopping && !full)
 		h->queue[h->q_head++ % DCP_HDCP_QUEUE] =
 			(struct dcp_hdcp_event){ op, pinned };
 	spin_unlock_irqrestore(&h->svc_lock, flags);
-	if (full) {
-		dev_warn_ratelimited(h->dcp->dev, "HDCP: session event %#x dropped\n", op);
+	if (stopping || full) {
+		if (full)
+			dev_warn_ratelimited(h->dcp->dev, "HDCP: session event %#x dropped\n", op);
 		afk_service_put(pinned);
 		return;
 	}
@@ -1146,12 +1150,6 @@ dcp_hdcp_match_service(struct apple_dcp_afkep *ep, const char *service_name,
 	return NULL;
 }
 
-/*
- * The endpoints that carry the HDCP interface services, by firmware: the
- * first one advertised and not driven by anything else is started here.
- */
-static const u8 dcp_hdcp_if_endpoints[] = { AV_AUDIO_ENDPOINT_DESKTOP, DPTX_HDCP_ENDPOINT };
-
 static struct apple_dcp_afkep *dcp_hdcp_start_one(struct apple_dcp *dcp, u8 endpoint,
 						  const struct apple_epic_service_ops *ops,
 						  struct apple_dcp_afkep **slot, const char *what)
@@ -1193,11 +1191,38 @@ static u8 dcp_hdcp_dpdev_endpoint(bool has_dpdev, bool v27_external)
 	return !has_dpdev && v27_external ? AV_ENDPOINT : DPDEV_ENDPOINT;
 }
 
+/*
+ * Whether this external processor's layout places DP/HDMI audio on
+ * AV_AUDIO_ENDPOINT_DESKTOP (0x2b) instead of AV_ENDPOINT (0x29), matching
+ * avep_init(). On those layouts nothing HDCP lives on 0x2b.
+ */
+static bool dcp_hdcp_uses_desktop_audio_ep(const struct apple_dcp *dcp)
+{
+	return dcp_is_v27_external(dcp) ||
+	       dcp->fw_compat == DCP_FIRMWARE_V_26_6_DESKTOP ||
+	       dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17P_EXTERNAL;
+}
+
+/*
+ * The endpoint that carries the HDCP interface services. Layouts whose audio
+ * uses AV_AUDIO_ENDPOINT_DESKTOP (0x2b) advertise dcpdptx-hdcp-interface on
+ * DPTX_HDCP_ENDPOINT (0x2d) instead; starting 0x2b when audio left it unrouted
+ * (for example a processor without a DT audio controller such as T6050 dcpext3,
+ * or hdmi_audio=0) grabs the wrong endpoint and leaves 0x2d unstarted until
+ * external-idle opens it paused. Classic layouts keep audio on 0x29 and HDCP
+ * on 0x2b.
+ */
+static u8 dcp_hdcp_if_endpoint(bool has_hdcp_ep, bool desktop_audio)
+{
+	if (desktop_audio)
+		return has_hdcp_ep ? DPTX_HDCP_ENDPOINT : 0;
+	return AV_AUDIO_ENDPOINT_DESKTOP;
+}
+
 void dcp_hdcp_start_endpoints(struct apple_dcp *dcp)
 {
 	struct dcp_hdcp *h = READ_ONCE(dcp->hdcp);
-	u8 dpdev;
-	int i;
+	u8 dpdev, if_ep;
 
 	if (!h || IS_ERR_OR_NULL(dcp->rtk))
 		return;
@@ -1207,8 +1232,10 @@ void dcp_hdcp_start_endpoints(struct apple_dcp *dcp)
 		dcp_hdcp_start_one(dcp, dpdev, dpdev == AV_ENDPOINT ?
 				   dcp_hdcp_dpdev_v27_ops : dcp_hdcp_dpdev_ops,
 				   &h->dpdev_ep, "DP device");
-	for (i = 0; i < ARRAY_SIZE(dcp_hdcp_if_endpoints) && !h->if_ep; i++)
-		dcp_hdcp_start_one(dcp, dcp_hdcp_if_endpoints[i], dcp_hdcp_service_ops,
+	if_ep = dcp_hdcp_if_endpoint(apple_rtkit_has_endpoint(dcp->rtk, DPTX_HDCP_ENDPOINT),
+				     dcp_hdcp_uses_desktop_audio_ep(dcp));
+	if (!h->if_ep && if_ep)
+		dcp_hdcp_start_one(dcp, if_ep, dcp_hdcp_service_ops,
 				   &h->if_ep, "HDCP interface");
 }
 
@@ -1306,9 +1333,21 @@ void dcp_hdcp_fini(struct apple_dcp *dcp)
 		return;
 	spin_lock_irqsave(&h->svc_lock, flags);
 	h->cancel = true;
+	h->stopping = true;
 	spin_unlock_irqrestore(&h->svc_lock, flags);
 	wake_up_all(&h->ev_wq);
 	disable_work_sync(&h->event_work);
+	for (;;) {
+		struct apple_epic_service *ev_srv = NULL;
+
+		spin_lock_irqsave(&h->svc_lock, flags);
+		if (h->q_head != h->q_tail)
+			ev_srv = h->queue[h->q_tail++ % DCP_HDCP_QUEUE].service;
+		spin_unlock_irqrestore(&h->svc_lock, flags);
+		if (!ev_srv)
+			break;
+		afk_service_put(ev_srv);
+	}
 	disable_work_sync(&h->teardown_work);
 	disable_delayed_work_sync(&h->reauth_work);
 	disable_work_sync(&h->prop_work);
