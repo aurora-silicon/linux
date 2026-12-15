@@ -52,19 +52,12 @@ static void j613_display_timeout(struct work_struct *work)
 	}
 }
 
-/* Both 13-inch (J613) and 15-inch (J615) M3 MacBook Airs share the 25G83 profile. */
-static bool j613_display_is_board(void)
-{
-	return of_machine_is_compatible("apple,j613") ||
-	       of_machine_is_compatible("apple,j615");
-}
-
 static DECLARE_DELAYED_WORK(j613_display_timeout_work, j613_display_timeout);
 
 /* Held through the changeset: a late module must not reopen fallback routes. */
 bool apple_j613_display_begin(void)
 {
-	if (!j613_display_is_board())
+	if (!of_machine_is_compatible("apple,j613"))
 		return true;
 
 	mutex_lock(&j613_display_lock);
@@ -78,7 +71,7 @@ EXPORT_SYMBOL_GPL(apple_j613_display_begin);
 
 void apple_j613_display_end(int ret)
 {
-	if (!j613_display_is_board())
+	if (!of_machine_is_compatible("apple,j613"))
 		return;
 
 	j613_display_state = ret ? J613_DISPLAY_FALLBACK : J613_DISPLAY_HANDOFF;
@@ -88,7 +81,7 @@ EXPORT_SYMBOL_GPL(apple_j613_display_end);
 
 void apple_j613_display_fail(void)
 {
-	if (!j613_display_is_board())
+	if (!of_machine_is_compatible("apple,j613"))
 		return;
 
 	mutex_lock(&j613_display_lock);
@@ -103,7 +96,7 @@ bool apple_j613_display_pending(struct device *dev)
 	bool pending;
 	unsigned int i;
 
-	if (!j613_display_is_board())
+	if (!of_machine_is_compatible("apple,j613"))
 		return false;
 	dcp = of_find_node_by_path("dcp");
 	pending = dcp && of_property_present(dcp, "apple,j613-25g83-profile");
@@ -144,7 +137,7 @@ bool apple_j613_display_skip(const struct fwnode_handle *node, bool missing)
 	struct fwnode_handle *parent;
 	bool fallback, skip = false;
 
-	if (!j613_display_is_board())
+	if (!of_machine_is_compatible("apple,j613"))
 		return false;
 	mutex_lock(&j613_display_lock);
 	fallback = j613_display_state == J613_DISPLAY_FALLBACK ||

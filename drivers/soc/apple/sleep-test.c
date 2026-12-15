@@ -582,6 +582,41 @@ static void apple_sleep_test_wdt_handoff(struct kunit *test)
 	apple_sleep_wdt_unregister(&st->dev2);
 }
 
+static void apple_sleep_test_t6030_spmi_parity(struct kunit *test)
+{
+	u32 regs[SPMI_NOTIFY_ACK / sizeof(u32) + 1] = {};
+	void __iomem *spmi = (void __iomem __force *)regs;
+	const u8 untouched[8] = { [0 ... 7] = 0xa5 };
+	const u8 op = T6030_SPMI_EXT_READL, sid = 0xb;
+	unsigned int len, i;
+	u8 bytes[8];
+	u32 reply;
+	int ret;
+
+	/* The RAM-backed reply register repeats the header as each data word. */
+	writel(T6030_SPMI_DONE, spmi + SPMI_NOTIFY_ACK);
+	for (len = 1; len <= sizeof(bytes); len++) {
+		/* A short read needs only the requested frames to pass parity. */
+		reply = GENMASK(15 + len, 16) | (sid << 8) | op | (len - 1);
+		writel(reply, spmi + SPMI_REPLY);
+		memcpy(bytes, untouched, sizeof(bytes));
+		ret = t6030_spmi_xfer(spmi, sid, 0, op, T6030_RTC_COUNTER, NULL, bytes, len);
+		KUNIT_EXPECT_EQ_MSG(test, ret, 0, "len=%u", len);
+		for (i = 0; i < len; i++)
+			KUNIT_EXPECT_EQ(test, bytes[i], (u8)(reply >> (8 * (i % 4))));
+
+		/* Even a bad frame in the second word must leave the first untouched. */
+		for (i = 0; i < len; i++) {
+			writel(reply & ~BIT(16 + i), spmi + SPMI_REPLY);
+			memcpy(bytes, untouched, sizeof(bytes));
+			ret = t6030_spmi_xfer(spmi, sid, 0, op, T6030_RTC_COUNTER,
+					      NULL, bytes, len);
+			KUNIT_EXPECT_EQ_MSG(test, ret, -EIO, "len=%u frame=%u", len, i);
+			KUNIT_EXPECT_MEMEQ(test, bytes, untouched, sizeof(bytes));
+		}
+	}
+}
+
 static bool apple_sleep_test_spmi_wake_armed(struct device *dev, unsigned int hwirq)
 {
 	const unsigned long *armed = dev_get_drvdata(dev);
@@ -1790,6 +1825,10 @@ static void apple_sleep_test_t8103_commit_restore(struct kunit *test)
 
 	t8103_restore_apcie_gpio(s, t);
 	KUNIT_EXPECT_EQ(test, fake_ps[0x3e8 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, t8103_sleep_soc.ps.apcie_gp,
+			t8103_commit_off[11]);
+	KUNIT_EXPECT_EQ(test, t8103_sleep_soc.ps.gpio,
+			t8103_commit_off[ARRAY_SIZE(t8103_commit_off) - 1]);
 }
 
 struct t8103_ans_ps_test_ctx {
@@ -1896,12 +1935,110 @@ static void apple_sleep_test_t8103_ans_fabric(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fake_ans[0x38 / sizeof(u32)], 0x0000ffffU);
 }
 
+static int apple_sleep_test_smc_checked(void *data)
+{
+	unsigned int *calls = data;
+
+	(*calls)++;
+	return 0;
+}
+
+static void apple_sleep_test_t6031_ane(struct kunit *test)
+{
+	static const struct apple_sleep_smc_saved_ops smc = {
+		.check = apple_sleep_test_smc_checked,
+	};
+	struct apple_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	unsigned int flags, calls = 0;
+	void __iomem *sys;
+	bool owned;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->soc = &t6031_sleep_soc;
+	s->region = kunit_kzalloc(test, sizeof(*s->region), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->region);
+	s->region->base[T6031_PS0] = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->region->base[T6031_PS0]);
+	s->region->base[T6031_PS1] = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s->region->base[T6031_PS1]);
+	sys = s->region->base[T6031_PS0] + 0x520;
+
+	for (i = 0; i < 256; i++) {
+		u32 v = 0x0f000300 | i;
+
+		KUNIT_EXPECT_EQ(test, t6031_ane_settled(v), !i || i == 0xff);
+		KUNIT_EXPECT_FALSE(test, t6031_ane_settled(v | PS_BUSY));
+		KUNIT_EXPECT_FALSE(test, t6031_ane_settled(v | PS_AUTO_ENABLE));
+		KUNIT_EXPECT_FALSE(test, t6031_ane_settled(v | PS_UNLATCH));
+		KUNIT_EXPECT_FALSE(test, t6031_ane_settled(v | PS_DEV_DISABLE));
+		KUNIT_EXPECT_FALSE(test, t6031_ane_settled(v | PS_RESET));
+	}
+
+	/* Refuse before starting the attempt, without writing the shared word. */
+	s->gp_pcie_undescribed = true;
+	writel(0x0f000b00, sys);
+	KUNIT_EXPECT_EQ(test, s->soc->ops->begin(s), -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, s->region->attempt_active);
+	KUNIT_EXPECT_EQ(test, readl(sys), 0x0f000b00U);
+	/* The same offset in PS1 belongs to the display. */
+	writel(0x0f000b00, s->region->base[T6031_PS1] + 0x520);
+	writel(0x0f0003ff, sys);
+	KUNIT_EXPECT_EQ(test, t6031_ane_check(s, false), 0);
+
+	/* Exercise the registered callback with its other prerequisites met. */
+	KUNIT_ASSERT_NOT_NULL(test, s->soc->ops->final_check);
+	s->smc.held = true;
+	s->smc.saved_ops = &smc;
+	s->smc.data = &calls;
+	flags = lock_system_sleep();
+	owned = t6031.pcie_host_owned;
+	t6031.pcie_host_owned = true;
+
+	/* A good initial sample cannot authorize a later failed transition. */
+	writel(0x0f000b4f, sys);
+	KUNIT_EXPECT_EQ(test, s->soc->ops->final_check(s), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, calls, 0U);
+	KUNIT_EXPECT_EQ(test, readl(sys), 0x0f000b4fU);
+	writel(0x0f000300, sys);
+	KUNIT_EXPECT_EQ(test, s->soc->ops->final_check(s), 0);
+	KUNIT_EXPECT_EQ(test, calls, 1U);
+
+	s->untested = true;
+	s->dry_run = true;
+	writel(0x0f000b00, sys);
+	KUNIT_EXPECT_EQ(test, t6031_ane_check(s, false), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, s->soc->ops->final_check(s), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, calls, 1U);
+	KUNIT_EXPECT_EQ(test, readl(sys), 0x0f000b00U);
+	t6031.pcie_host_owned = owned;
+	unlock_system_sleep(flags);
+}
+
+static void apple_sleep_test_t8103_slp_ddr_policy(struct kunit *test)
+{
+	/* Unbound PMP keeps DRAM powered unless crashed or deep_once. */
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(false, 0, false, false));
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(false, 7, false, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(false, 0, true, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(false, 0, false, true));
+
+	/* Bound PMP drops SLP_DDR only when its commit stop succeeded. */
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(true, 0, false, false));
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(true, 3, false, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, 7, false, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, 0, true, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, 0, false, true));
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
+	KUNIT_CASE(apple_sleep_test_t6031_ane),
 	KUNIT_CASE(apple_sleep_test_adt_ps),
 	KUNIT_CASE(apple_sleep_test_adt_profiles),
 	KUNIT_CASE(apple_sleep_test_ave_boot_cycle),
 	KUNIT_CASE(apple_sleep_test_t8103_commit_restore),
 	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),
+	KUNIT_CASE(apple_sleep_test_t8103_slp_ddr_policy),
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
 	KUNIT_CASE(apple_sleep_test_j716c_inventory),
@@ -1916,6 +2053,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_books),
 	KUNIT_CASE(apple_sleep_test_wake_names),
 	KUNIT_CASE(apple_sleep_test_wdt_handoff),
+	KUNIT_CASE(apple_sleep_test_t6030_spmi_parity),
 	KUNIT_CASE(apple_sleep_test_t6050_spmi_ack),
 	KUNIT_CASE(apple_sleep_test_apcie_slots),
 	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),

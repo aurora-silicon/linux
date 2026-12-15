@@ -152,7 +152,7 @@ def build_harness(mutation=None):
         'if !inline {',
         'doorbells.flush_now();',
         'self.backend.count_backlog(&packet);',
-        'q.entries.push(Some(entry), GFP_KERNEL);',
+        'q.entries.push_within_capacity(Some(entry))',
         'asahi_g17_rt_sub_queue(sub)',
     )
 

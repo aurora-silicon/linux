@@ -705,7 +705,8 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	}
 
 	if (!device_link_add(dev, &provider->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
-		ret = -ENOMEM;
+		/* A child can be visible on the bus before device_pm_add(). */
+		ret = device_is_bound(&provider->dev) ? -ENOMEM : -EPROBE_DEFER;
 		goto out_unlock;
 	}
 
@@ -4044,6 +4045,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, clpc);
 	list_add_tail(&clpc->list, &apple_clpc_providers);
 	mutex_unlock(&apple_clpc_clients_lock);
+	device_enable_async_suspend(dev);
 	mutex_lock(&clpc->sample_lock);
 	apple_clpc_queue(clpc, true);
 	mutex_unlock(&clpc->sample_lock);

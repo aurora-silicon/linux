@@ -18,15 +18,29 @@
 / {
 	compatible = "apple,j516m", "apple,t6034", "apple,arm-platform";
 	model = "Apple MacBook Pro (16-inch, M3 Max, 14 CPU cores, Nov 2023)";
+
+	aliases {
+		sep = &sep;
+	};
 };
 
 &mtp_mt {
 	firmware-name = "apple/tpmtfw-j516m.bin";
 };
 
+/* apple_sep enables the SEP and its DART when it loads. */
+&sep_mbox {
+	status = "okay";
+};
+
+&spi2 {
+	status = "okay";
+};
+
 &mesa {
 	/* Per-device factory data from this Mac's own iBoot system container. */
 	firmware-name = "apple/mesacal-j516m.bin";
+	status = "okay";
 };
 
 &port00 {

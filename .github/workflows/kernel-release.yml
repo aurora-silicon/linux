@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # Kernel release channels (see RELEASES.md):
-#   aurora-edge     prerelease, rebuilt on every push to main
+#   aurora-edge     built on every main push, published only for a tested commit
+#                   containing the #6400 revert floor (74ef1cca) with both
+#                   AURORA_EDGE_J473_BOOT_SHA and AURORA_EDGE_J413_GPU_SHA
+#                   matching the planned commit SHA (missing/mismatched skips publish)
 #   aurora-nightly  prerelease, daily from main when main moved since the last nightly
 #   v*              immutable stable release, built from a tag on main
 #
@@ -41,6 +44,7 @@ on:
       - '.github/workflows/kernel-release.yml'
       - '.github/scripts/kernel-release-build.sh'
       - '.github/scripts/kernel-release-stage-arch.sh'
+      - '.github/scripts/kernel-release-zboot.py'
       - '.github/scripts/kernel-smoke-*'
       - 'arch/arm64/configs/aurora_defconfig'
   schedule:
@@ -452,7 +456,11 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' &&
       needs.smoke.result == 'success' && needs.plan.outputs.channel != 'none' &&
-      needs.plan.outputs.build == 'true' }}
+      needs.plan.outputs.build == 'true' &&
+      (needs.plan.outputs.channel != 'edge' ||
+       (needs.plan.outputs.sha != '' &&
+        needs.plan.outputs.sha == vars.AURORA_EDGE_J473_BOOT_SHA &&
+        needs.plan.outputs.sha == vars.AURORA_EDGE_J413_GPU_SHA)) }}
     runs-on: ubuntu-24.04-arm
     # The release environment only deploys from main and v* tags and holds
     # RELEASE_DEPLOY_KEY, so no other branch's run can read the key.
@@ -495,6 +503,8 @@ jobs:
 
           Assets: \`Image-$krel.gz\`, \`modules-$krel.tar.zst\` (/lib/modules tree), \`dtbs-$krel.tar.zst\`, \`config-$krel\`, \`System.map-$krel\`, Arch runtime and headers packages, and \`SHA256SUMS\`.
 
+          With EFI zboot and Zstandard, \`zboot-$krel.efi\` is the unsigned kernel input for UKI builders.
+
           Build: $RUN_URL
           EOF
           cat notes.md
@@ -507,6 +517,18 @@ jobs:
         run: |
           set -euo pipefail
           tag="aurora-$CHANNEL"
+          # Refuse any rolling edge/nightly publication that does not contain
+          # the #6400 revert (74ef1ccab97a4d984d6e19297a44cb625c20045a), so a
+          # pre-revert commit carrying #6324 can never be published even if
+          # channel ancestry alone permits moving the tag forward.
+          floor="74ef1ccab97a4d984d6e19297a44cb625c20045a"
+          floor_status=$(gh api "repos/$GH_REPO/compare/$floor...$SHA" -q .status)
+          case "$floor_status" in
+          ahead|identical) ;;
+          *)
+            echo "::error::$SHA does not contain required floor $floor (#6400 revert): $floor_status"
+            exit 1 ;;
+          esac
           # Channel tags are always addressed as refs/tags/<name>, never by the
           # bare name, which may also be a branch. They only move forward: the
           # new commit must contain the tagged one (a rewritten main stops here).
