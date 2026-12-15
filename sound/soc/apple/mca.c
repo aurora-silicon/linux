@@ -1678,6 +1678,7 @@ static int apple_mca_probe(struct platform_device *pdev)
 		goto err_release;
 	}
 
+	device_enable_async_suspend(&pdev->dev);
 	pm_runtime_mark_last_busy(&pdev->dev);
 	pm_runtime_put_autosuspend(&pdev->dev);
 
