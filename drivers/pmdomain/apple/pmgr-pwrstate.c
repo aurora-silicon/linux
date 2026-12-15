@@ -2297,11 +2297,7 @@ static struct platform_driver apple_pmgr_ps_driver = {
 MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
 MODULE_DESCRIPTION("PMGR power state driver for Apple SoCs");
 
-static int __init apple_pmgr_ps_driver_init(void)
-{
-	return platform_driver_register(&apple_pmgr_ps_driver);
-}
-subsys_initcall_sync(apple_pmgr_ps_driver_init);
+builtin_platform_driver(apple_pmgr_ps_driver);
 
 #if IS_ENABLED(CONFIG_APPLE_PMGR_PWRSTATE_KUNIT_TEST)
 #include "pmgr-pwrstate-test.c"
