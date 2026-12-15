@@ -101,12 +101,10 @@ pub(crate) struct AuroraPlatformDriver;
 
 pub(crate) struct AuroraPlatformData<'bound> {
     _drm_dev: ARef<AuroraDrmDevice>,
-    _reg: drm::Registration<'bound, AuroraDrmDriver>,
+    reg: Option<drm::Registration<'bound, AuroraDrmDriver>>,
     fw: Arc<Firmware>,
     _uat: Arc<Uat>,
-    _sgx: IoRegion,
-    _asc: IoRegion,
-    _clpc: ClpcGuard,
+    _clpc: Arc<ClpcGuard>,
     _pm: PmGuard,
 }
 
@@ -117,7 +115,9 @@ unsafe impl Sync for AuroraPlatformData<'_> {}
 
 impl Drop for AuroraPlatformData<'_> {
     fn drop(&mut self) {
-        self.fw.set_clpc_ctx(core::ptr::null_mut());
+        /* Unregister the DRM device first so no new ioctls can enter before firmware shutdown. */
+        drop(self.reg.take());
+        self.fw.set_clpc_ctx(None);
         self.fw.shutdown();
     }
 }
@@ -128,6 +128,7 @@ kernel::of_device_table!(
     [
         (of::DeviceId::new(c"apple,agx-t6030"), 0x6030u32),
         (of::DeviceId::new(c"apple,agx-t8132"), 0x8132u32),
+        (of::DeviceId::new(c"apple,agx-t6040"), 0x6040u32),
         (of::DeviceId::new(c"apple,agx-t8140"), 0x8140u32),
         /* Every T6050 GPU node lists one of these (an M5 Max's starts with
          * "apple,agx-g17c"); the ID registers select the board (stock driver.rs:218-224). */
@@ -161,7 +162,7 @@ impl platform::Driver for AuroraPlatformDriver {
                 unsafe { kernel::container_of!(raw_dev, bindings::platform_device, dev) };
 
             /* Acquire optional CLPC GPU demand handle before powering GPU (honors -EPROBE_DEFER) */
-            let clpc = ClpcGuard::get(raw_dev)?;
+            let clpc = Arc::new(ClpcGuard::get(raw_dev)?, GFP_KERNEL)?;
 
             /* Stage 1: Power domains & runtime PM */
             let family = if chip_id == 0x6050 {
@@ -305,6 +306,24 @@ impl platform::Driver for AuroraPlatformDriver {
                     ),
                     None => {}
                 }
+            } else if spec.is_sksm_v26b123() {
+                opp.load_t6040_calibration(raw_dev, &topo).inspect_err(|e| {
+                    dev_err!(
+                        dev,
+                        "Aurora GPU: T6040 v2 loader calibration missing or invalid ({:?})\n",
+                        e
+                    );
+                })?;
+                if let Some(cal) = opp.t6040_cal {
+                    dev_info!(
+                        dev,
+                        "Aurora GPU: T6040 v2 loader calibration loaded (max_power={} mW, core_mask={:#x}, cs={}, afr={})\n",
+                        cal.max_power_mw,
+                        cal.core_mask,
+                        cal.cs_count,
+                        cal.afr_count,
+                    );
+                }
             }
             if spec.is_m5_family() && !opp.m5_has_valid_opps() {
                 dev_err!(
@@ -353,8 +372,8 @@ impl platform::Driver for AuroraPlatformDriver {
                 &opp,
                 uat.clone(),
                 ledger.clone(),
-                &asc,
-                &sgx,
+                asc,
+                sgx,
             )?;
             /* Stopped GPU firmware does not start again on this boot (Classic re-probes time
              * out on the GFX power domain, G17P fails RTKit endpoint discovery), and it calls
@@ -363,10 +382,10 @@ impl platform::Driver for AuroraPlatformDriver {
                 fw.shutdown();
                 return Err(e);
             }
-            fw.set_clpc_ctx(clpc.raw());
+            fw.set_clpc_ctx(Some(clpc.clone()));
             pm.post_fw_ready();
             if !fw.is_healthy() {
-                fw.set_clpc_ctx(core::ptr::null_mut());
+                fw.set_clpc_ctx(None);
                 fw.shutdown();
                 return Err(EIO);
             }
@@ -397,7 +416,7 @@ impl platform::Driver for AuroraPlatformDriver {
             })() {
                 Ok(pair) => pair,
                 Err(e) => {
-                    fw.set_clpc_ctx(core::ptr::null_mut());
+                    fw.set_clpc_ctx(None);
                     fw.shutdown();
                     return Err(e);
                 }
@@ -435,11 +454,9 @@ impl platform::Driver for AuroraPlatformDriver {
 
             Ok(AuroraPlatformData {
                 _drm_dev: drm_aref,
-                _reg: reg,
+                reg: Some(reg),
                 fw,
                 _uat: uat,
-                _sgx: sgx,
-                _asc: asc,
                 _clpc: clpc,
                 _pm: pm,
             })

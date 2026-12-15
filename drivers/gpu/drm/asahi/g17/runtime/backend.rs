@@ -137,8 +137,8 @@ impl Backend {
         let Some(firmware) = (*state).as_deref_mut() else {
             return Ok(());
         };
-        // A pair of this context that holds guilty work counts for a kill only after a restart
-        // since this close (`Pair::guilty_for_kill`). Only the first close counts: the kernel
+        // A pair of this context that holds guilty work counts for a kill from this close on
+        // (`Pair::guilty_for_kill`). Only the first close counts: the kernel
         // may have closed this queue on its client's behalf already (`Firmware::close_failed_owners`),
         // and its teardown entry may be released and reclaimed since. Closing it again would
         // release its scheduler twice.
@@ -160,7 +160,10 @@ impl Backend {
             firmware.queues.sync_render_holds();
             firmware.queues.admission.release_owner(self.owner);
         }
+        // Its spare compute backing is freed; what its queues hold is no longer kept for it.
+        let reserve = firmware.queues.close_reserve(self.owner);
         drop(state);
+        drop(reserve);
         // Both schedulers are gone, so the firmware cannot see a context it has not seen yet.
         // Its identities return with the queue's admission, not after the jobs that the
         // closing entities cancelled: those wait for their inputs before they are freed.
@@ -171,6 +174,18 @@ impl Backend {
         self.shared.channels.notify();
         self.shared.queue_events();
         Ok(())
+    }
+}
+
+impl job::InlineDoorbellBackend for Backend {
+    type InlineDoorbell = super::InlineDoorbell;
+
+    fn begin_inline_doorbells(&self) -> Self::InlineDoorbell {
+        super::InlineDoorbell::new()
+    }
+
+    fn flush_inline_doorbell(&self, doorbells: &mut Self::InlineDoorbell) -> Result {
+        self.flush_inline_doorbell_finish(doorbells)
     }
 }
 
@@ -185,20 +200,23 @@ impl job::Backend for Backend {
         self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
     }
     fn firmware_render_sources(&self) -> bool {
-        // M5 queues of one VM share a single UAT execution context via exec_share
+        // M5 and T6041 queues of one VM share a single UAT execution context via exec_share
         // (execution_share_id() != 0), keeping fragment writes cache-coherent with compute
         // consumers in the same execution share across firmware kick barriers. Consumers still
         // verify matching non-zero execution_share_id (same_execution) before converting or
         // emitting any render firmware wait.
-        self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
+        (self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
+            || self.shared.firmware_render_barriers)
             && self.context.execution_share_id() != 0
     }
     fn firmware_render_consumers(&self) -> bool {
-        // M5 render tiling kicks accept explicit cross-QID firmware barriers directly in
+        // M5 and T6041 render tiling kicks accept explicit cross-QID firmware barriers directly in
         // KickEntry without completion-wait records. Gate on M5 boards supporting
-        // firmware_cross_waits() and an active per-VM shared UAT execution context
-        // (execution_share_id() != 0) so producer and consumer share one cache-tag domain.
-        self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
+        // firmware_cross_waits() or SoCs with firmware_render_barriers enabled, plus an active
+        // per-VM shared UAT execution context (execution_share_id() != 0) so producer and consumer
+        // share one cache-tag domain.
+        (self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
+            || self.shared.firmware_render_barriers)
             && self.context.execution_share_id() != 0
     }
     fn fence_queue(&self) -> Arc<kernel::workqueue::OwnedQueue> {
@@ -210,12 +228,15 @@ impl job::Backend for Backend {
     fn render_depth(&self) -> u32 {
         u32::from(self.render_depth)
     }
-    fn input_sources(&self, inputs: &[crate::file::SyncItem])
+    fn input_sources(&self, inputs: &crate::g17::sync_input::CollectedInputs)
         -> Option<Arc<crate::g17::sync_input::Sources>>
     {
         use crate::g17::{fence, sync_input};
         use sync_input::{refuse, Refusal};
-        let count = inputs.iter().filter(|s| s.fence.is_some()).count();
+        let count = inputs.len();
+        if count == 0 {
+            return None;
+        }
         let mut heads = KVec::with_capacity(count, GFP_KERNEL).ok()?;
         let mut sources: KVec<sync_input::Source> = KVec::with_capacity(count, GFP_KERNEL).ok()?;
         let mut source_keys: KVec<Option<(u64, u64)>> = KVec::with_capacity(count, GFP_KERNEL).ok()?;
@@ -232,11 +253,12 @@ impl job::Backend for Backend {
             }
             Some(port.generation())
         });
-        for input in inputs.iter().filter_map(|input| input.fence.as_ref()) {
-            let status = job::fence_status(input);
-            if status > 0 { continue; }
-            if status < 0 { return refuse(Refusal::Failed); }
-            let Some(leaves) = sync_input::collect_coalesced(input) else {
+        for item in inputs.iter() {
+            let input = &item.head;
+            let Some(leaves) = item.leaves.as_deref() else {
+                let status = job::fence_status(input);
+                if status > 0 { continue; }
+                if status < 0 { return refuse(Refusal::Failed); }
                 sync_input::note_refusal(Refusal::Collect);
                 kept_host = true;
                 continue;
@@ -244,8 +266,14 @@ impl job::Backend for Backend {
             let mut input_converted = false;
             let mut input_retained: KVec<Fence> = KVec::new();
             for leaf in &*leaves {
-                if leaf.status > 0 { continue; }
-                if leaf.status < 0 { return refuse(Refusal::Failed); }
+                let leaf_status = if leaf.status < 0 {
+                    leaf.status
+                } else {
+                    // SAFETY: `leaf` owns a live `dma_fence` reference inside `inputs`.
+                    unsafe { sync_input::fence_status_raw(leaf.fence) }
+                };
+                if leaf_status > 0 { continue; }
+                if leaf_status < 0 { return refuse(Refusal::Failed); }
                 // SAFETY: Collection owns each leaf until this lookup finishes.
                 let Some(submission) = (unsafe { fence::exported_source_raw(leaf.fence) }) else {
                     // SAFETY: As above.
@@ -418,7 +446,7 @@ impl job::Backend for Backend {
         sync_input::Sources::new(heads, sources, coalesced_errors, publication_waits, chain).ok()
     }
 
-    fn render_input_sources(&self, inputs: &[crate::file::SyncItem])
+    fn render_input_sources(&self, inputs: &crate::g17::sync_input::CollectedInputs)
         -> Option<Arc<crate::g17::sync_input::Sources>>
     {
         use crate::g17::{fence, queue::render::RENDER_INPUT_SOURCES_MAX, sync_input};
@@ -427,7 +455,10 @@ impl job::Backend for Backend {
         if !self.firmware_render_consumers() || consumer_share == 0 {
             return refuse(Refusal::ConsumerRender);
         }
-        let count = inputs.iter().filter(|s| s.fence.is_some()).count();
+        let count = inputs.len();
+        if count == 0 {
+            return None;
+        }
         let mut heads = KVec::with_capacity(count, GFP_KERNEL).ok()?;
         let mut sources: KVec<sync_input::Source> = KVec::with_capacity(count, GFP_KERNEL).ok()?;
         let mut source_keys: KVec<Option<(u64, u64)>> = KVec::with_capacity(count, GFP_KERNEL).ok()?;
@@ -445,11 +476,12 @@ impl job::Backend for Backend {
             }
             Some(port.generation())
         });
-        for input in inputs.iter().filter_map(|input| input.fence.as_ref()) {
-            let status = job::fence_status(input);
-            if status > 0 { continue; }
-            if status < 0 { return refuse(Refusal::Failed); }
-            let Some(leaves) = sync_input::collect_coalesced(input) else {
+        for item in inputs.iter() {
+            let input = &item.head;
+            let Some(leaves) = item.leaves.as_deref() else {
+                let status = job::fence_status(input);
+                if status > 0 { continue; }
+                if status < 0 { return refuse(Refusal::Failed); }
                 sync_input::note_refusal(Refusal::Collect);
                 kept_host = true;
                 continue;
@@ -457,8 +489,14 @@ impl job::Backend for Backend {
             let mut input_converted = false;
             let mut input_retained: KVec<Fence> = KVec::new();
             for leaf in &*leaves {
-                if leaf.status > 0 { continue; }
-                if leaf.status < 0 { return refuse(Refusal::Failed); }
+                let leaf_status = if leaf.status < 0 {
+                    leaf.status
+                } else {
+                    // SAFETY: `leaf` owns a live `dma_fence` reference inside `inputs`.
+                    unsafe { sync_input::fence_status_raw(leaf.fence) }
+                };
+                if leaf_status > 0 { continue; }
+                if leaf_status < 0 { return refuse(Refusal::Failed); }
                 // SAFETY: Collection owns each leaf until this lookup finishes.
                 let Some(submission) = (unsafe { fence::exported_source_raw(leaf.fence) }) else {
                     // SAFETY: As above.
@@ -654,10 +692,26 @@ impl job::Backend for Backend {
         use crate::g17::command::Validated;
         let Some(policy) = self.shared.render_policy else { return Ok(()) };
         let priority = self.context.policy().priority();
+        // Refuse unrepresentable scratch before reserving pools or queueing work.
+        let gen1 = self.shared.m5_board.is_some_and(|board| board.g17p_regs());
         match command {
-            Validated::Render { resources, plan, .. } => {
-                let programs = resources.as_deref().ok_or(EINVAL)?;
-                *plan = Some(policy.plan(programs, priority)?);
+            Validated::Render { pass, resources, plan, .. } => {
+                if gen1 {
+                    if let Some(stages) = resources.as_deref().and_then(|p| p.stage_scs_ref()) {
+                        for stage in stages {
+                            stage.scratch.gen1(stage.auxiliary_allocation)?;
+                            stage.intersection.register_words(true)?;
+                        }
+                    }
+                }
+                *plan = Some(
+                    if self.shared.m5_board.is_some_and(|board| board.default_render_resources()) {
+                        policy.plan_with_pass_floor(resources.as_deref(), pass, priority)?
+                    } else {
+                        let programs = resources.as_deref().ok_or(EINVAL)?;
+                        policy.plan(programs, priority)?
+                    },
+                );
                 // The M5 target layout refuses the passes the M5 path cannot run. Derive it
                 // here, so that SUBMIT returns the refusal before anything is queued, and keep
                 // the window its pairs reserve for choosing their count (`render_pairs`).
@@ -669,7 +723,15 @@ impl job::Backend for Backend {
                     *pair_window = window;
                 }
             }
-            Validated::Compute { resources, plan, m5_scratch, cdm_auxiliary_allocation, .. } => {
+            Validated::Compute {
+                resources, plan, m5_scratch, cdm_auxiliary_allocation, intersections, ..
+            } => {
+                if gen1 {
+                    m5_scratch.gen1(*cdm_auxiliary_allocation)?;
+                    if let Some(tables) = intersections {
+                        tables.m5.register_words(true)?;
+                    }
+                }
                 if let Some(programs) = resources {
                     *plan = Some(policy.plan_compute_scs(programs, priority, m5_scratch.layout(),
                         *cdm_auxiliary_allocation)?);
@@ -695,7 +757,16 @@ impl job::Backend for Backend {
         // A reverse timeline chain must be submitted before the host signal.
         // Validate here, but do not consume physical capacity behind unsignalled
         // DRM dependencies. compute_packet admits it when the job can run.
-        self.compute_capacity(command).map(|_| ())
+        // What its publication would allocate is allocated now, so a refusal is this SUBMIT's.
+        self.compute_capacity(command).and_then(|required| self.provision_compute(required))
+    }
+
+    fn provision_render(&self) -> Result<Option<crate::g17::freelist::RenderClaim>> {
+        self.provision_render_pool()
+    }
+
+    fn claim_render(&self) -> Option<crate::g17::freelist::RenderClaim> {
+        (!self.context.is_m5()).then(|| self.context.render_claim())
     }
 
     fn fail_vm(&self, error: Error) {
@@ -941,22 +1012,32 @@ impl job::Backend for Backend {
         result.unwrap_or(Decision::Own)
     }
 
-    fn try_early(&self, packet: &Arc<Packet>) -> bool {
+    fn try_early(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut Self::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> bool {
         match packet.engine() {
-            Engine::Render => self.try_render_early(packet),
-            Engine::Compute => self.try_compute_early(packet),
+            Engine::Render => self.try_render_early(packet, doorbells, defer_doorbell),
+            Engine::Compute => self.try_compute_early(packet, doorbells, defer_doorbell),
         }
     }
 
-    fn try_publish_queued(&self, packet: &Arc<Packet>) -> Option<Result> {
+    fn try_publish_queued(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut Self::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> Option<Result> {
         match packet.engine() {
-            Engine::Render => self.try_render_queued(packet),
-            Engine::Compute => self.try_compute_queued(packet),
+            Engine::Render => self.try_render_queued(packet, doorbells, defer_doorbell),
+            Engine::Compute => self.try_compute_queued(packet, doorbells, defer_doorbell),
         }
     }
 
     fn use_rt_scheduler(&self) -> bool {
-        self.context.is_m5()
+        true
     }
 
     fn count_backlog(&self, packet: &Packet) {

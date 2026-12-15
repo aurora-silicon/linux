@@ -15,3 +15,5 @@
 &mtp_mt {
 	apple,power-method = <2>;
 };
+
+#include "macbook-air-13-camera-cutout.dtsi"
