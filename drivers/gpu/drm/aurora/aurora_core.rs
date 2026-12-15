@@ -16895,4 +16895,93 @@ mod tests {
         drop(claim);
         assert_eq!(quota.held(file::QuotaKind::VmObject), 0);
     }
+
+    #[test]
+    fn test_g16g_zls_depth_only_admission() {
+        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let rsz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
+        let decode = |r: &uapi::drm_aurora_pkt_render, lim: &ring::RenderLimits| {
+            let mut buf = [0u8; 512];
+            let hdr = uapi::drm_aurora_pkt_hdr {
+                type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16,
+                flags: 0,
+                size_bytes: (hsz + rsz) as u32,
+            };
+            let off = put_pod(&mut buf, 0, &hdr);
+            put_pod(&mut buf, off, r);
+            ring::decode_packet(buf.get(..hsz + rsz).ok_or(EFAULT)?, lim, None).map(|_| ())
+        };
+
+        /* Only Classic G16G advertises and admits depth-only ZLS control bit 0. */
+        let zls_bit = u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
+        let prior_bits =
+            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
+                | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR)
+                | u64::from(
+                    uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE,
+                )
+                | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT);
+        assert_eq!(zls_bit, 1u64 << 21);
+        assert_eq!(zls_bit & prior_bits, 0);
+        for spec in &chip::CHIPS {
+            let want = spec.is_classic() && spec.gpu_gen == 16 && spec.gpu_variant == 'G' as u32;
+            assert_eq!(spec.supports_zls_depth_only(), want);
+            assert_eq!(ring::RenderLimits::of(spec).zls_depth_only, want);
+        }
+
+        let g16g = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8132)));
+        let g15s = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x6030)));
+
+        let depth_only = uapi::drm_aurora_pkt_render {
+            width_px: 64,
+            height_px: 64,
+            layers: 1,
+            samples: 1,
+            sample_size_bytes: 0,
+            utile_width_px: 32,
+            utile_height_px: 32,
+            vdm_ctrl_stream_base: 0x10_1000_0000,
+            isp_scissor_base: 0x10_1000_1000,
+            depth_base: 0x10_2000_0000,
+            stencil_base: 0,
+            zls_ctrl: 1 | (1 << 19),
+            ..Default::default()
+        };
+        /* Depth store, depth load, and depth load+store all admitted on G16G. */
+        assert!(decode(&depth_only, &g16g).is_ok());
+        assert!(decode(
+            &uapi::drm_aurora_pkt_render {
+                zls_ctrl: 1 | (1 << 15),
+                ..depth_only
+            },
+            &g16g
+        )
+        .is_ok());
+        assert!(decode(
+            &uapi::drm_aurora_pkt_render {
+                zls_ctrl: 1 | (1 << 15) | (1 << 19),
+                ..depth_only
+            },
+            &g16g
+        )
+        .is_ok());
+
+        /* G15S refuses bit 0 even with identical depth-only packet properties. */
+        assert_eq!(decode(&depth_only, &g15s).err(), Some(EINVAL));
+
+        /* Every depth-only precondition violation is refused with EINVAL on G16G. */
+        let bad: [&dyn Fn(&mut uapi::drm_aurora_pkt_render); 6] = [
+            &|r| r.samples = 2,
+            &|r| r.sample_size_bytes = 4,
+            &|r| r.depth_base = 0,
+            &|r| r.stencil_base = 0x10_3000_0000,
+            &|r| r.zls_ctrl = 1,
+            &|r| r.zls_ctrl = 1 | (1 << 19) | (1 << 20),
+        ];
+        for edit in bad {
+            let mut pkt = depth_only;
+            edit(&mut pkt);
+            assert_eq!(decode(&pkt, &g16g).err(), Some(EINVAL));
+        }
+    }
 }
