@@ -46,6 +46,11 @@ const M5_COMPUTE_FLAGS: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_
     | uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
     | NO_QUERY_ACCESS;
 
+pub(crate) const COST_AUTO: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_COST_AUTO;
+pub(crate) const COST_LIGHT: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_COST_LIGHT;
+pub(crate) const COST_HEAVY: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_COST_HEAVY;
+pub(crate) const COST_MASK: u32 = COST_AUTO | COST_LIGHT | COST_HEAVY;
+
 const HDR_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
 const SUB_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
 const RENDER_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
@@ -128,7 +133,12 @@ impl RenderLimits {
             };
             (RENDER_FLAGS | clustering, AS_BUILD | NO_QUERY_ACCESS)
         } else if spec.is_m5_family() {
-            (RENDER_FLAGS | M5_RENDER_FLAGS, M5_COMPUTE_FLAGS)
+            let hints = if spec.compute_visible_completion() {
+                COST_MASK
+            } else {
+                0
+            };
+            (RENDER_FLAGS | M5_RENDER_FLAGS, M5_COMPUTE_FLAGS | hints)
         } else {
             (RENDER_FLAGS, AS_BUILD | NO_QUERY_ACCESS)
         };
@@ -139,7 +149,9 @@ impl RenderLimits {
             render_flags,
             compute_flags,
             attachments: spec.is_m5_family() || spec.is_classic(),
-            compute_attachments: !spec.is_classic() && !spec.is_m5_family(),
+            compute_attachments: !spec.is_classic()
+                && !spec.is_m5_family()
+                && !spec.is_sksm_v26b123(),
             render_prior: spec.render_pairs() > 1,
             ray: rt_tier(spec),
             render_ray: render_ray(spec),
@@ -209,7 +221,7 @@ impl RenderLimits {
         samples8: true,
         classic: false,
         render_flags: RENDER_FLAGS | M5_RENDER_FLAGS,
-        compute_flags: M5_COMPUTE_FLAGS,
+        compute_flags: M5_COMPUTE_FLAGS | COST_MASK,
         attachments: true,
         compute_attachments: false,
         render_prior: true,
@@ -285,10 +297,16 @@ pub(crate) struct DecodedCmd {
     /// A render packet's vertex and fragment ray state; none without the sub-block.
     pub(crate) render_ray: [rt::StageRay; 2],
     /// The queue's renders in ring order up to this command, counted at its KICK
-    /// (`QueueInner::render_seq`): a render's own number from 1, and for a compute the number of
+    /// (`QueueInner::ring_renders`): a render's own number from 1, and for a compute the number of
     /// the renders before it, against which its `prior_render` names the one it waits for
     /// (`render_target`).
     pub(crate) rseq: u64,
+    /// The queue's compute commands in ring order up to this command, counted at its KICK
+    /// (`QueueInner::ring_computes`): a compute's own number from 1, and for a render the number
+    /// of the compute commands before it, against which `ta_prior_compute` and
+    /// `frag_prior_compute` name the compute prefix each stage waits for
+    /// (`render_compute_targets`).
+    pub(crate) cseq: u64,
 }
 
 impl DecodedCmd {
@@ -521,8 +539,7 @@ pub(crate) fn decode_packet(
                 || r.layers > MAX_FB_LAYERS
                 || (r.render_flags & !limits.render_flags) != 0
                 || r.sampler_count > MAX_SAMPLER_COUNT
-                || r.ta_prior_compute > 1
-                || r.frag_prior_compute > 1
+                || r.ta_prior_compute.max(r.frag_prior_compute) > u64::from(u32::MAX)
                 || r.ta_prior_render.max(r.frag_prior_render)
                     > if limits.render_prior {
                         u64::from(u32::MAX)
@@ -543,12 +560,12 @@ pub(crate) fn decode_packet(
         }
         uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE => {
             let c: uapi::drm_aurora_pkt_compute = read_pod(pkt, off).ok_or(EINVAL)?;
-            /* prior_compute is a boolean and prior_render counts renders back (`render_target`):
-             * like stock, which refuses a barrier it cannot honour (g17/command.rs:443-449),
-             * any other value is refused. */
+            let cost = c.compute_flags & COST_MASK;
             if (c.compute_flags & !limits.compute_flags) != 0
                 || c.prior_render > u64::from(u32::MAX)
-                || c.prior_compute > 1
+                || cost.count_ones() > 1
+                || c.prior_compute > u64::from(u32::MAX)
+                || (cost == 0 && c.prior_compute > 1)
                 || c.pad != 0
                 || c.pad1 != 0
                 || c.sampler_count > MAX_SAMPLER_COUNT
@@ -708,13 +725,39 @@ pub(crate) fn render_target(cmd: &DecodedCmd) -> Option<u64> {
     (back != 0 && back <= cmd.rseq).then(|| cmd.rseq + 1 - back)
 }
 
-/// Number `cmd` in the queue's ring order (`DecodedCmd::rseq`), `renders` being the renders
-/// before it: a render takes the next number.
-pub(crate) fn number(cmd: &mut DecodedCmd, renders: &mut u64) {
+/// The compute command numbered by count-back distance `back` from a render at compute sequence
+/// `cseq` (`DecodedCmd::cseq`): 1 names the compute just before it, `n` names the n-th compute
+/// before it, 0 or a count past the queue's first compute waits for none.
+pub(crate) const fn compute_target(back: u64, cseq: u64) -> Option<u64> {
+    if back != 0 && back <= cseq {
+        Some(cseq + 1 - back)
+    } else {
+        None
+    }
+}
+
+/// The compute commands a render's TA and fragment stages wait through (`ta_prior_compute`,
+/// `frag_prior_compute`). `(None, None)` for a compute command.
+pub(crate) fn render_compute_targets(cmd: &DecodedCmd) -> (Option<u64>, Option<u64>) {
+    if cmd.pkt_type != uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16 {
+        return (None, None);
+    }
+    (
+        compute_target(cmd.render.ta_prior_compute, cmd.cseq),
+        compute_target(cmd.render.frag_prior_compute, cmd.cseq),
+    )
+}
+
+/// Number `cmd` in the queue's ring order (`DecodedCmd::rseq`, `DecodedCmd::cseq`), `renders`
+/// and `computes` being the renders and computes before it.
+pub(crate) fn number(cmd: &mut DecodedCmd, renders: &mut u64, computes: &mut u64) {
     if cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16 {
         *renders += 1;
+    } else if cmd.pkt_type == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16 {
+        *computes += 1;
     }
     cmd.rseq = *renders;
+    cmd.cseq = *computes;
 }
 
 /// Read the next packet from the shared ring with a single TOCTOU-safe copy.

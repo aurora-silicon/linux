@@ -281,13 +281,13 @@ fn encode_compute(
 /// ([`g14_v27_2_abi::Layout::commands_read_by_gpu`]), firmware-private otherwise.
 fn command_buffers(alloc: &mut KernelAllocators, layout: &g14_v27_2_abi::Layout, bytes: usize)
     -> Result<fw::types::GpuArray<u8>> {
-    // Pool command buffers are rewritten by the host on slot reuse, so they must stay
-    // ASC-uncached (`alloc.shared` / `alloc.gpu`) rather than ASC-cached `alloc.private` /
-    // `alloc.gpu_ro`.
+    // Keep command buffers in ASC-cached `alloc.private` / `alloc.gpu_ro`, matching the
+    // 26B123 / G16 `Class::FwCoherent` contract (host cleans spare buffers to PoC before
+    // publication and double-buffering isolates them from firmware post-unlink reads).
     if layout.commands_read_by_gpu() {
-        alloc.gpu.array_empty::<u8>(bytes)
+        alloc.gpu_ro.array_empty::<u8>(bytes)
     } else {
-        alloc.shared.array_empty::<u8>(bytes)
+        alloc.private.array_empty::<u8>(bytes)
     }
 }
 
@@ -307,8 +307,9 @@ impl DmQueue {
            layout: &g14_v27_2_abi::Layout) -> Result<Self> {
         let mut queue = alloc.private.array_empty::<u8>(0x2cc0)?;
         let mut positions = alloc.shared.array_empty::<u8>(0x2860)?;
-        // Host rewrites pointer ring slots on wrap; keep ASC-uncached and CPU-WC.
-        let pointers = alloc.shared.array_empty::<u8>(0x2860)?;
+        // Work pointer ring is firmware-read-only and ASC-cached (matching G16
+        // `Class::FwCoherent`); host cleans each slot to PoC before advancing WC `positions`.
+        let pointers = alloc.private.array_empty::<u8>(0x2860)?;
         let mut scheduler = alloc.private.array_empty::<u8>(0x40)?;
         let mut queue_stamps = alloc.shared.array_empty::<u8>(0x18)?;
         let queue_stamps_va = queue_stamps.gpu_va().get();
@@ -392,8 +393,9 @@ impl BootJob {
            cfg: &'static hw::HwConfig, layout: &'static g14_v27_2_abi::Layout) -> Result<Self> {
         let mut queue = alloc.private.array_empty::<u8>(0x2cc0)?;
         let mut positions = alloc.shared.array_empty::<u8>(0x2860)?;
-        // Host rewrites pointer ring slots on wrap; keep ASC-uncached and CPU-WC.
-        let pointers = alloc.shared.array_empty::<u8>(0x2860)?;
+        // Work pointer ring is firmware-read-only and ASC-cached (matching G16
+        // `Class::FwCoherent`); host cleans each slot to PoC before advancing WC `positions`.
+        let pointers = alloc.private.array_empty::<u8>(0x2860)?;
         let mut scheduler = alloc.private.array_empty::<u8>(0x40)?;
         let mut queue_stamps = alloc.shared.array_empty::<u8>(0x18)?;
         let command = command_buffers(alloc, layout, layout.compute.command_buffer_bytes())?;
@@ -514,11 +516,12 @@ impl CommandPool {
     pub(crate) fn new(alloc: &mut KernelAllocators, cfg: &'static hw::HwConfig,
                       layout: &'static g14_v27_2_abi::Layout) -> Result<Self> {
         let commands = command_buffers(alloc, layout, 2 * POOL_SLOTS * COMMAND_STRIDE)?;
-        // Double-buffer streams, tracking (Notifier), cursors (Threshold), and stamps alongside
-        // commands in ASC-uncached, CPU-WC `alloc.shared`: host rewrites them on slot reuse,
-        // and firmware may still read retired slot records after clearing `in_list` (+0x94).
-        let streams = alloc.shared.array_empty::<u8>(2 * POOL_SLOTS * STREAM_STRIDE)?;
-        let mut tracking = alloc.shared.array_empty::<u8>(2 * POOL_SLOTS * 0x100)?;
+        // Double-buffer commands, streams, tracking (Notifier), cursors (Threshold), and stamps
+        // so firmware post-unlink reads never race slot reuse. Keep streams and tracking in
+        // ASC-cached `alloc.private` (matching BootJob and G16 26B123 `Class::FwCached`), while
+        // keeping shared cursors (128-byte stride) and stamps in CPU-WC `alloc.shared`.
+        let streams = alloc.private.array_empty::<u8>(2 * POOL_SLOTS * STREAM_STRIDE)?;
+        let mut tracking = alloc.private.array_empty::<u8>(2 * POOL_SLOTS * 0x100)?;
         // One 128-byte Firestorm cache line per retirement cursor.
         let cursors = alloc.shared.array_empty::<u8>(2 * POOL_SLOTS * CURSOR_STRIDE)?;
         let stamps = alloc.shared.array_empty::<u8>(2 * POOL_SLOTS * 0x80)?;
@@ -1552,14 +1555,19 @@ impl RootV27_2 {
         // consecutive, 64-byte-aligned shared suballocations.
         let extra = alloc.shared.array_empty::<u8>(0x80 + 8)?;
 
-        // The thirteen TX descriptors and four RX rings. Keep all ring entries in ASC-uncached,
-        // CPU-WC `alloc.shared`: host rewrites TX ring slots on wrap, so ASC-cached `alloc.private`
-        // can serve stale entries from a prior wrap.
+        // The thirteen TX descriptors and four RX rings. Channel state blocks (`index % 2 == 0`)
+        // and RX rings (`index >= 26`) stay in ASC-uncached CPU-WC `alloc.shared`; TX record rings
+        // (`index < 26 && index % 2 == 1`) stay in ASC-cached `alloc.private` (matching G16 26B123
+        // `Class::FwCached` and 13.5), cleaned to PoC before advancing the WC producer index.
         let mut channels = KVec::new();
         let mut addresses = [0; 34];
         for (index, address) in addresses.iter_mut().enumerate() {
             let size = directory26::allocation(index).map_err(|_| EINVAL)?.size;
-            let owner = alloc.shared.array_empty::<u8>(size)?;
+            let owner = if index < 26 && index % 2 == 1 {
+                alloc.private.array_empty::<u8>(size)?
+            } else {
+                alloc.shared.array_empty::<u8>(size)?
+            };
             *address = owner.gpu_va().get();
             channels.push(owner, GFP_KERNEL)?;
         }
