@@ -7200,6 +7200,7 @@ impl Queue {
         let mut compute_wn: [SharedWn<'_>; COMPUTE_CHANNELS_MAX] =
             core::array::from_fn(|_| SharedWn::new(self.spec.is_m5_family()));
         let mut blocked: Option<(usize, u32, Option<Fence>, KeepReason)> = None;
+        let mut classic_engine_parked = false;
         let mut kick_index = 0usize;
         let mut plan = KeepPlan::new(core::array::from_fn(|l| {
             !classic && g.backlog.get(l).is_some_and(|b| !b.is_empty())
@@ -7264,6 +7265,7 @@ impl Queue {
                     db.flush();
                     self.plan_blocked(&mut plan, &mut g, &cmds, b, &mut kick_index)?;
                 }
+                classic_engine_parked = false;
                 if head.is_none() {
                     let lane = self.lane(cmd);
                     let o = LANES - 1 - lane;
@@ -7800,6 +7802,7 @@ impl Queue {
                         match claim {
                             ClassicClaim::Held(guard) => Some(guard),
                             ClassicClaim::Blocked(f) => {
+                                classic_engine_parked = true;
                                 blocked = Some((ci, tmp_cons, f, KeepReason::ClassicSlot));
                                 continue 'cmds;
                             }
@@ -7922,6 +7925,9 @@ impl Queue {
                     let other = g.backlog.get(h.lane ^ 1).is_some_and(|b| !b.is_empty());
                     let advanced_replay = replay_from.is_some() && h.lane == LANE_COMPUTE
                         && last_fence.is_some() && !g.backlog[LANE_RENDER].is_empty();
+                    if self.spec.is_classic() && !classic_engine_parked {
+                        self.fw.classic_forget_waiter(self.id);
+                    }
                     requeued = Some(blocked_next(
                         blocker.as_ref(), reason, other || advanced_replay,
                     ));
@@ -7977,10 +7983,16 @@ impl Queue {
                     h.nowait_retries += 1;
                     Self::requeue(&mut g, h);
                     finish(g, &mut db);
+                    if self.spec.is_classic() {
+                        self.fw.classic_forget_waiter(self.id);
+                    }
                     return Ok(Next::Later);
                 }
                 g.part_ended(&h);
                 finish(g, &mut db);
+                if self.spec.is_classic() && res.is_err() {
+                    self.fw.classic_forget_waiter(self.id);
+                }
                 self.finish_deferred(h, res.err());
                 return Ok(Next::Done);
             }
@@ -7988,9 +8000,15 @@ impl Queue {
         unlock_then_ring(g, &mut db);
         if unclaim_sibling { self.unclaim_render_sibling_if_unclaimed(); }
         if let Some(kept) = kept {
+            if self.spec.is_classic() && kept.is_err() {
+                self.fw.classic_forget_waiter(self.id);
+            }
             return self.kept_outputs(kept, resumed || last_fence.is_some(), outputs, out);
         }
         if let Err(e) = res {
+            if self.spec.is_classic() {
+                self.fw.classic_forget_waiter(self.id);
+            }
             let e = if e == ETIMEDOUT { EAGAIN } else { e };
             return self.kick_failed(e, resumed || last_fence.is_some(), outputs, out)
                 .map(|()| Next::Done);
@@ -8447,7 +8465,11 @@ impl Queue {
             let (d, comp, rend, foreign) = {
                 let mut g = self.inner.lock();
                 let next = g.backlog[0].pop_front().or_else(|| g.backlog[1].pop_front());
-                let Some(d) = next else { return; };
+                let Some(d) = next else {
+                    drop(g);
+                    if self.spec.is_classic() { self.fw.classic_forget_waiter(self.id); }
+                    return;
+                };
                 (
                     d, self.compute_pending_of(&g), self.render_pending_of(&g),
                     g.foreign_ts_writers.snapshot_pending(),

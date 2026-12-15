@@ -6,7 +6,7 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use kernel::bindings;
-use kernel::dma_fence::{Fence, RawDmaFence};
+use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
 use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
@@ -629,6 +629,38 @@ struct SksmRenderGraphPool {
     graphs: IdlePool<KBox<crate::queue::SksmRenderGraph>, SKSM_RENDER_GRAPH_SLOTS>,
 }
 
+struct ClassicGateData;
+
+#[vtable]
+impl FenceOps for ClassicGateData {
+    fn get_driver_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
+        c"aurora-agx"
+    }
+
+    fn get_timeline_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
+        c"aurora-classic-turn"
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClassicWaitKind {
+    Compute { rt: bool },
+    Render { mesh: bool, initbm: bool },
+}
+
+impl ClassicWaitKind {
+    #[inline]
+    const fn concurrent_render(self) -> bool {
+        matches!(self, Self::Render { mesh: false, initbm: false })
+    }
+}
+
+struct ClassicDrain {
+    queue: u32,
+    waits: Option<Fence>,
+    since: u64,
+}
+
 pub(crate) struct ClassicEngineTrack {
     active_comps: KVec<(u32, Fence)>,
     active_rt: KVec<(u32, Fence)>,
@@ -640,7 +672,9 @@ pub(crate) struct ClassicEngineTrack {
     pub_mesh: KVec<u32>,
     waiting: KVec<ClassicWaiter>,
     initbm: Option<Fence>,
-    drain_for: Option<ClassicWaiter>,
+    drain_for: Option<ClassicDrain>,
+    next_waiter_seq: u64,
+    gate_ctx: FenceContexts,
 }
 
 #[derive(Copy, Clone)]
@@ -653,7 +687,9 @@ struct ClassicWaiter {
     queue: u32,
     vm_id: u32,
     prio: u8,
-    waits: Option<Fence>,
+    seq: u64,
+    kind: ClassicWaitKind,
+    gate: Option<Fence>,
     since: u64,
 }
 
@@ -669,6 +705,17 @@ pub(crate) const fn classic_waiter_live(waits: Option<bool>, since: u64, now: u6
 pub(crate) fn classic_outranked(
     vm_id: u32, prio: u8, waiters: impl IntoIterator<Item = (u32, u8)>,
 ) -> bool { waiters.into_iter().any(|(v, p)| v != vm_id && p < prio) }
+
+fn sweep_signaled(list: &mut KVec<(u32, Fence)>) {
+    let mut i = 0usize;
+    while i < list.len() {
+        if shim::fence_is_signaled(list[i].1.raw()) {
+            let _ = list.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
 
 fn other_vms_fences(list: &mut KVec<(u32, Fence)>, vm_id: u32, to_wait: &mut Option<Fence>) {
     let mut i = 0usize;
@@ -700,33 +747,71 @@ fn note_newest(list: &mut KVec<(u32, Fence)>, vm_id: u32, fence: &Fence) {
 }
 
 impl ClassicEngineTrack {
-    pub(crate) fn new() -> Self {
-        Self {
-            active_comps: KVec::new(), active_rt: KVec::new(), pub_rt: KVec::new(),
-            active_renders: KVec::new(), active_mesh: KVec::new(), pub_comps: KVec::new(),
-            pub_renders: KVec::new(), pub_mesh: KVec::new(), waiting: KVec::new(), initbm: None,
+    pub(crate) fn new() -> Result<Self> {
+        Ok(Self {
+            active_comps: KVec::new(),
+            active_rt: KVec::new(),
+            pub_rt: KVec::new(),
+            active_renders: KVec::new(),
+            active_mesh: KVec::new(),
+            pub_comps: KVec::new(),
+            pub_renders: KVec::new(),
+            pub_mesh: KVec::new(),
+            waiting: KVec::with_capacity(16, GFP_KERNEL)?,
+            initbm: None,
             drain_for: None,
+            next_waiter_seq: 1,
+            gate_ctx: FenceContexts::new(
+                1,
+                c"aurora-classic-turn",
+                kernel::static_lock_class!(),
+            )?,
+        })
+    }
+
+    fn alloc_gate(gate_ctx: &FenceContexts) -> Option<Fence> {
+        gate_ctx
+            .new_fence_with_flags(0, ClassicGateData, GFP_NOWAIT)
+            .ok()
+            .map(|f| Fence::from_fence(&f))
+    }
+
+    fn sweep_active(&mut self) {
+        sweep_signaled(&mut self.active_comps);
+        sweep_signaled(&mut self.active_rt);
+        sweep_signaled(&mut self.active_renders);
+        sweep_signaled(&mut self.active_mesh);
+        if self.initbm.as_ref().is_some_and(|f| shim::fence_is_signaled(f.raw())) {
+            self.initbm = None;
+        }
+    }
+
+    fn prune_drain(&mut self, now: u64) {
+        let Some(d) = self.drain_for.as_mut() else { return; };
+        if d.waits.as_ref().is_some_and(|f| shim::fence_is_signaled(f.raw())) {
+            d.waits = None;
+            d.since = now;
+        }
+        let sleeping = self.waiting.iter().any(|w| w.queue == d.queue && w.gate.is_some());
+        if !sleeping && !classic_waiter_live(d.waits.as_ref().map(|_| false), d.since, now) {
+            self.drain_for = None;
         }
     }
 
     pub(crate) fn drain_holder(&mut self, queue: u32, now: u64) -> bool {
-        let Some(w) = self.drain_for.as_mut() else { return false; };
-        if w.waits.as_ref().is_some_and(|f| shim::fence_is_signaled(f.raw())) {
-            w.waits = None;
-            w.since = now;
-        }
-        if !classic_waiter_live(w.waits.as_ref().map(|_| false), w.since, now) {
-            self.drain_for = None;
-            return false;
-        }
-        w.queue != queue
+        self.prune_drain(now);
+        self.drain_for.as_ref().is_some_and(|d| d.queue != queue)
     }
 
-    pub(crate) fn hold_drain(
-        &mut self, turn: ClassicTurn, vm_id: u32, waits: Option<Fence>, now: u64,
-    ) {
-        self.drain_for = Some(ClassicWaiter {
-            queue: turn.queue, vm_id, prio: turn.prio, waits, since: now,
+    fn is_drain_owner(&self, queue: u32) -> bool {
+        self.drain_for.as_ref().is_some_and(|d| d.queue == queue)
+    }
+
+    pub(crate) fn hold_drain(&mut self, turn: ClassicTurn, waits: Option<Fence>, now: u64) {
+        self.drain_for = Some(ClassicDrain {
+            queue: turn.queue,
+            waits,
+            since: now,
         });
     }
 
@@ -759,33 +844,317 @@ impl ClassicEngineTrack {
     fn prune_waiters(&mut self, now: u64) {
         let mut i = 0usize;
         while i < self.waiting.len() {
-            let w = &mut self.waiting[i];
-            if w.waits.as_ref().is_some_and(|f| shim::fence_is_signaled(f.raw())) {
-                w.waits = None;
-                w.since = now;
-            }
-            let signalled = w.waits.as_ref().map(|_| false);
-            if classic_waiter_live(signalled, w.since, now) {
+            let w = &self.waiting[i];
+            // Never drop a waiter still sleeping on its directed gate fence.
+            if w.gate.is_some() || classic_waiter_live(None, w.since, now) {
                 i += 1;
-            } else { let _ = self.waiting.swap_remove(i); }
+            } else {
+                let _ = self.waiting.swap_remove(i);
+            }
         }
     }
 
-    fn note_waiter(&mut self, turn: ClassicTurn, vm_id: u32, waits: Option<Fence>, now: u64) {
+    /// Register or refresh `turn.queue` and return its directed wake gate fence
+    /// (falling back to `fallback` only on atomic OOM).
+    pub(crate) fn register_waiter(
+        &mut self,
+        turn: ClassicTurn,
+        vm_id: u32,
+        kind: ClassicWaitKind,
+        fallback: Option<Fence>,
+        now: u64,
+    ) -> Option<Fence> {
         if let Some(w) = self.waiting.iter_mut().find(|w| w.queue == turn.queue) {
+            w.vm_id = vm_id;
             w.prio = turn.prio;
-            w.waits = waits;
+            w.kind = kind;
             w.since = now;
-            return;
+            if w.gate
+                .as_ref()
+                .is_some_and(|f| !shim::fence_is_signaled(f.raw()))
+            {
+                return w.gate.clone();
+            }
+            let gate = Self::alloc_gate(&self.gate_ctx);
+            w.gate = gate.clone();
+            return gate.or(fallback);
         }
-        let _ = self.waiting.push(
-            ClassicWaiter { queue: turn.queue, vm_id, prio: turn.prio, waits, since: now },
-            GFP_NOWAIT,
-        );
+        let Some(gate) = Self::alloc_gate(&self.gate_ctx) else {
+            return fallback;
+        };
+        let seq = self.next_waiter_seq;
+        self.next_waiter_seq = self.next_waiter_seq.wrapping_add(1).max(1);
+        if self
+            .waiting
+            .push(
+                ClassicWaiter {
+                    queue: turn.queue,
+                    vm_id,
+                    prio: turn.prio,
+                    seq,
+                    kind,
+                    gate: Some(gate.clone()),
+                    since: now,
+                },
+                GFP_NOWAIT,
+            )
+            .is_ok()
+        {
+            Some(gate)
+        } else {
+            gate.signal();
+            fallback
+        }
     }
 
-    pub(crate) fn forget_waiter(&mut self, queue: u32) {
-        self.waiting.retain(|w| w.queue != queue);
+    fn remove_waiter(&mut self, queue: u32) -> Option<Fence> {
+        let mut own = None;
+        let mut i = 0usize;
+        while i < self.waiting.len() {
+            if self.waiting[i].queue == queue {
+                own = self.waiting.swap_remove(i).gate;
+            } else {
+                i += 1;
+            }
+        }
+        own
+    }
+
+    fn waiter_blocked(&self, w: &ClassicWaiter, now: u64) -> bool {
+        if self.initbm.is_some() {
+            return true;
+        }
+        if self.drain_for.as_ref().is_some_and(|d| d.queue != w.queue) {
+            return true;
+        }
+        if !self.is_drain_owner(w.queue) && self.outranked(w.vm_id, w.prio) {
+            return true;
+        }
+        let woken_conflict = self.waiting.iter().any(|o| {
+            o.queue != w.queue
+                && o.gate.is_none()
+                && now.saturating_sub(o.since) < CLASSIC_WAITER_GRACE_NS
+                && !(o.kind.concurrent_render() && w.kind.concurrent_render())
+        });
+        if woken_conflict {
+            return true;
+        }
+        let other_fences = |list: &KVec<(u32, Fence)>| list.iter().any(|(id, _)| *id != w.vm_id);
+        let other_pub = |list: &KVec<u32>| list.iter().any(|&id| id != w.vm_id);
+        match w.kind {
+            ClassicWaitKind::Compute { rt } => {
+                if other_fences(&self.active_comps)
+                    || other_fences(&self.active_renders)
+                    || other_pub(&self.pub_comps)
+                    || other_pub(&self.pub_renders)
+                {
+                    return true;
+                }
+                if rt {
+                    self.active_comps.iter().any(|(id, _)| *id == w.vm_id)
+                } else {
+                    self.active_rt.iter().any(|(id, _)| *id == w.vm_id)
+                        || self.pub_rt.contains(&w.vm_id)
+                }
+            }
+            ClassicWaitKind::Render { mesh, initbm } => {
+                if initbm
+                    && (!self.active_comps.is_empty()
+                        || !self.active_renders.is_empty()
+                        || !self.pub_comps.is_empty()
+                        || !self.pub_renders.is_empty())
+                {
+                    return true;
+                }
+                if other_fences(&self.active_comps) || other_pub(&self.pub_comps) {
+                    return true;
+                }
+                if mesh {
+                    other_fences(&self.active_renders) || other_pub(&self.pub_renders)
+                } else {
+                    other_fences(&self.active_mesh) || other_pub(&self.pub_mesh)
+                }
+            }
+        }
+    }
+
+    /// Returns true while at least one waiter is parked on its directed gate.
+    pub(crate) fn has_pending_waiters(&self) -> bool {
+        self.waiting.iter().any(|w| w.gate.is_some())
+    }
+
+    /// Returns the remaining nanoseconds until the earliest grace reservation
+    /// expires while at least one waiter is sleeping on its directed gate, or
+    /// `Some(0)` if a sleeping waiter is already unblocked (for example after a
+    /// bounded wake batch). Returns `None` when no waiter is sleeping on a gate
+    /// or every sleeping waiter is blocked solely by active hardware/publish work.
+    pub(crate) fn next_grace_delay_ns(&self, now: u64) -> Option<u64> {
+        if !self.has_pending_waiters() {
+            return None;
+        }
+        let mut min_rem: Option<u64> = None;
+        let mut note = |since: u64| {
+            let rem = since
+                .saturating_add(CLASSIC_WAITER_GRACE_NS)
+                .saturating_sub(now);
+            min_rem = Some(min_rem.map_or(rem, |cur| cur.min(rem)));
+        };
+        for w in self.waiting.iter() {
+            if w.gate.is_none() {
+                note(w.since);
+            }
+        }
+        if let Some(d) = self.drain_for.as_ref() {
+            let sleeping = self
+                .waiting
+                .iter()
+                .any(|w| w.queue == d.queue && w.gate.is_some());
+            if !sleeping && d.waits.as_ref().is_none_or(|f| shim::fence_is_signaled(f.raw())) {
+                note(d.since);
+            }
+        }
+        if min_rem.is_some() {
+            return min_rem;
+        }
+        if self
+            .waiting
+            .iter()
+            .any(|w| w.gate.is_some() && !self.waiter_blocked(w, now))
+        {
+            return Some(0);
+        }
+        None
+    }
+
+    fn take_one_wake_locked(&mut self, now: u64) -> Option<Fence> {
+        let mut best: Option<(usize, u8, u64)> = None;
+        for (idx, w) in self.waiting.iter().enumerate() {
+            if w.gate.is_none() || self.waiter_blocked(w, now) {
+                continue;
+            }
+            if best.is_none_or(|(_, bp, bs)| (w.prio, w.seq) < (bp, bs)) {
+                best = Some((idx, w.prio, w.seq));
+            }
+        }
+        let (idx, _, _) = best?;
+        let w = &mut self.waiting[idx];
+        w.since = now;
+        w.gate.take()
+    }
+
+    /// Select and pop directed gate fences for all mutually compatible
+    /// highest-priority, earliest-queued eligible waiters (up to `out.len()`),
+    /// returning `(count, next_grace_delay_ns)`. Caller signals `out[..count]`
+    /// and arms the grace-expiry timer after releasing the lock.
+    pub(crate) fn take_next_wakes(
+        &mut self,
+        now: u64,
+        out: &mut [Option<Fence>],
+    ) -> (usize, Option<u64>) {
+        self.sweep_active();
+        self.prune_drain(now);
+        self.prune_waiters(now);
+        let mut n = 0usize;
+        while n < out.len() {
+            let Some(gate) = self.take_one_wake_locked(now) else {
+                break;
+            };
+            out[n] = Some(gate);
+            n += 1;
+        }
+        (n, self.next_grace_delay_ns(now))
+    }
+
+    /// Select and pop the directed gate fence of the single highest-priority,
+    /// earliest-queued eligible waiter. Caller signals the returned fence
+    /// after releasing the lock.
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn take_next_wake(&mut self, now: u64) -> Option<Fence> {
+        self.sweep_active();
+        self.prune_drain(now);
+        self.prune_waiters(now);
+        self.take_one_wake_locked(now)
+    }
+
+    /// Broadcast drain for error/reset/recovery/S2R/shutdown: clears `drain_for`
+    /// and drains up to `out.len()` waiter gates without allocating.
+    pub(crate) fn drain_all_gates(&mut self, out: &mut [Option<Fence>]) -> usize {
+        self.drain_for = None;
+        let mut n = 0usize;
+        while n < out.len() {
+            let Some(w) = self.waiting.pop() else { break; };
+            if let Some(gate) = w.gate {
+                out[n] = Some(gate);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    pub(crate) fn forget_waiter_batch(
+        &mut self,
+        queue: u32,
+        now: u64,
+        out: &mut [Option<Fence>],
+    ) -> (Option<Fence>, usize, Option<u64>) {
+        self.release_drain(queue);
+        let own = self.remove_waiter(queue);
+        let (n, delay) = self.take_next_wakes(now, out);
+        (own, n, delay)
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn forget_waiter(&mut self, queue: u32, now: u64) -> (Option<Fence>, Option<Fence>) {
+        self.release_drain(queue);
+        let own = self.remove_waiter(queue);
+        let next = self.take_next_wake(now);
+        (own, next)
+    }
+
+    /// Check same-VM compute blockers (`rt_compute_blocker`, `pub_rt`,
+    /// `vm_pipe_blocker`) that do not park on a `ClassicEngineTrack` gate.
+    pub(crate) fn compute_local_blocker(
+        &mut self,
+        vm_id: u32,
+        pipe: u64,
+        rt: bool,
+        limit: usize,
+    ) -> Option<Option<Fence>> {
+        sweep_signaled(&mut self.active_comps);
+        self.active_rt.retain(|(_, f)| !shim::fence_is_signaled(f.raw()));
+        if let Some(f) = rt_compute_blocker(&self.active_comps, &self.active_rt, vm_id, rt) {
+            return Some(Some(f));
+        }
+        if !rt && self.pub_rt.contains(&vm_id) {
+            return Some(None);
+        }
+        vm_pipe_blocker(&self.active_comps, &self.pub_comps, vm_id, pipe, limit)
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn note_compute_for_test(&mut self, vm_id: u32, fence: Fence, rt: bool) -> Result {
+        if rt {
+            self.active_rt.push((vm_id, fence.clone()), GFP_KERNEL)?;
+        }
+        self.active_comps.push((vm_id, fence), GFP_KERNEL)?;
+        Ok(())
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn note_render_for_test(
+        &mut self, vm_id: u32, fence: Fence, mesh: bool, initbm: bool,
+    ) -> Result {
+        self.active_renders.reserve(1, GFP_KERNEL)?;
+        if mesh {
+            self.active_mesh.reserve(1, GFP_KERNEL)?;
+        }
+        self.note_render(vm_id, &fence, mesh, initbm);
+        Ok(())
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn waiter_count_for_test(&self) -> usize {
+        self.waiting.len()
     }
 
     fn outranked(&self, vm_id: u32, prio: u8) -> bool {
@@ -908,6 +1277,13 @@ pub(crate) fn mesh_behind(fence: Option<Fence>, from_kick: bool) -> Option<MeshA
     }
 }
 
+const CLASSIC_WAKE_BATCH: usize = 16;
+
+enum ClassicBegin {
+    Held,
+    Blocked(Option<Fence>),
+}
+
 pub(crate) enum ClassicClaim<'a> {
     Held(ClassicSubmitGuard<'a>),
     Blocked(Option<Fence>),
@@ -923,11 +1299,18 @@ pub(crate) struct ClassicSubmitGuard<'a> {
 
 impl Drop for ClassicSubmitGuard<'_> {
     fn drop(&mut self) {
-        let mut tr = self.fw.classic_engine_track.lock();
-        if self.is_compute {
-            remove_vm(&mut tr.pub_comps, self.vm_id);
-            if self.rt { remove_vm(&mut tr.pub_rt, self.vm_id); }
-        } else { tr.release_render(self.vm_id, self.mesh); }
+        let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
+            [const { None }; CLASSIC_WAKE_BATCH];
+        let (wake_n, grace_delay) = {
+            let mut tr = self.fw.classic_engine_track.lock();
+            if self.is_compute {
+                remove_vm(&mut tr.pub_comps, self.vm_id);
+                if self.rt { remove_vm(&mut tr.pub_rt, self.vm_id); }
+            } else { tr.release_render(self.vm_id, self.mesh); }
+            tr.take_next_wakes(shim::timer_ns(), &mut wakes)
+        };
+        for f in wakes[..wake_n].iter().flatten() { f.signal(); }
+        self.fw.arm_classic_waiter_grace(grace_delay);
     }
 }
 
@@ -1766,6 +2149,7 @@ fw_work_cb! {
     };
     channel_ack_work_cb => |fw| { fw.post_channel_error_acks(); fw.reclaim_quarantined_sksm(); };
     classic_scrub_work_cb => |fw| fw.run_classic_scrub();
+    classic_waiter_work_cb => |fw| fw.classic_wake_next_waiter();
     classic_power_work_cb => |fw| fw.classic_power_service(false);
     m5_gating_idle_work_cb => |fw| fw.run_m5_gating_idle();
     m5_thermal_work_cb => |fw| fw.run_m5_thermal_tick();
@@ -2799,6 +3183,7 @@ pub(crate) struct Firmware {
     classic_power: SpinLockIrq<ClassicPower>,
     classic_power_work: AtomicU64,
     classic_scrub_work: AtomicU64,
+    classic_waiter_work: AtomicU64,
     classic_power_steady: AtomicU64,
     classic_globals_cpu: AtomicU64,
     power_epoch: Instant<Monotonic>,
@@ -2852,7 +3237,7 @@ pub(crate) struct Firmware {
     quarantined_classic_render: Mutex<[Option<ClassicRenderQuarantine>; CLASSIC_RENDER_MAX_PAIRS]>,
     classic_quarantine_waiting: QuarantineWaiting,
     #[pin]
-    classic_engine_track: Mutex<ClassicEngineTrack>,
+    classic_engine_track: SpinLockIrq<ClassicEngineTrack>,
     #[pin]
     classic_scs_bound: Mutex<[ScsBinding; crate::vm::CLASSIC_SCS_UNITS]>,
     progress: shim::Progress,
@@ -2974,6 +3359,7 @@ impl Firmware {
     fn unpause_sleep(&self) {
         self.sleep_paused.store(false, Ordering::Release);
         self.progress.notify();
+        self.classic_wake_all_waiters();
     }
 
     fn pri_ctrl_state(&self) -> *mut FwRingState {
@@ -3033,6 +3419,7 @@ impl Firmware {
         let directory = kernel::debugfs::Dir::new(c"drm-aurora");
         let view = CachedPoolView(pool.clone());
         let progress = shim::Progress::new()?;
+        let classic_engine_track = ClassicEngineTrack::new()?;
         let mbox_pri = if !spec.is_classic() {
             shim::mbox_get(raw_dev, 0)
         } else { core::ptr::null_mut() };
@@ -3105,6 +3492,7 @@ impl Firmware {
                     gov: Governor::new(power::FLOOR), effective: 1, ready: false,
                 }),
                 classic_power_work: AtomicU64::new(0), classic_scrub_work: AtomicU64::new(0),
+                classic_waiter_work: AtomicU64::new(0),
                 classic_power_steady: AtomicU64::new(0), classic_globals_cpu: AtomicU64::new(0),
                 power_epoch: Instant::now(), classic_recovery_active: AtomicBool::new(false),
                 kick_in_flight: AtomicU32::new(0), classic_last_fault_info: AtomicU64::new(0),
@@ -3136,7 +3524,7 @@ impl Firmware {
                 quarantined_classic_render <-
                     new_mutex!([const { None }; CLASSIC_RENDER_MAX_PAIRS]),
                 classic_quarantine_waiting: QuarantineWaiting::new(),
-                classic_engine_track <- new_mutex!(ClassicEngineTrack::new()),
+                classic_engine_track <- new_spinlock_irq!(classic_engine_track),
                 classic_scs_bound <-
                     new_mutex!([const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS]),
                 progress,
@@ -3229,6 +3617,7 @@ impl Firmware {
             add_work(&fw.classic_reclaim_work, classic_reclaim_work_cb)?;
             add_dwork(&fw.classic_power_work, classic_power_work_cb)?;
             add_dwork(&fw.classic_scrub_work, classic_scrub_work_cb)?;
+            add_dwork(&fw.classic_waiter_work, classic_waiter_work_cb)?;
             fw.boot_classic(topo, opp, &fw._asc)?;
         } else {
             let rtw = shim::rt_worker_alloc();
@@ -5075,6 +5464,9 @@ impl Firmware {
         let drained = (self.spec.is_classic() || retired != 0)
             && !self.any_active_in_flight_locked(&slots);
         drop(slots);
+        if self.spec.is_classic() && retired != 0 {
+            self.classic_wake_next_waiter();
+        }
         if drained {
             if self.spec.is_classic() { self.classic_power_drained(); }
             self.maybe_clear_pmp_gpu_busy();
@@ -5225,6 +5617,10 @@ impl Firmware {
 
     fn classic_scrub_work(&self) -> *mut shim::DelayedWorkCtx {
         load_ptr::<shim::DelayedWorkCtx>(&self.classic_scrub_work)
+    }
+
+    fn classic_waiter_work(&self) -> *mut shim::DelayedWorkCtx {
+        load_ptr::<shim::DelayedWorkCtx>(&self.classic_waiter_work)
     }
 
     fn classic_power_work(&self) -> *mut shim::DelayedWorkCtx {
@@ -5388,6 +5784,9 @@ impl Firmware {
         ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
         ent.slot.abort_all(ECANCELED);
         ent.slot.drain_retired_timestamps();
+        if self.spec.is_classic() {
+            self.classic_wake_next_waiter();
+        }
         self.maybe_clear_pmp_gpu_busy();
     }
 
@@ -6475,101 +6874,203 @@ impl Firmware {
         }
     }
 
+    fn arm_classic_waiter_grace(&self, delay_ns: Option<u64>) {
+        let Some(ns) = delay_ns else { return; };
+        if !self.spec.is_classic()
+            || !self.is_healthy()
+            || self.shutdown_done.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let w = self.classic_waiter_work();
+        if w.is_null() { return; }
+        if ns == 0 {
+            shim::delayed_work_mod(w, 0);
+        } else {
+            let ms = ns.div_ceil(1_000_000).saturating_add(1).min(u64::from(u32::MAX)) as u32;
+            shim::delayed_work_arm(w, ms);
+        }
+    }
+
+    fn classic_wake_next_waiter(&self) {
+        if !self.spec.is_classic() { return; }
+        let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
+            [const { None }; CLASSIC_WAKE_BATCH];
+        let (wake_n, grace_delay) = self
+            .classic_engine_track
+            .lock()
+            .take_next_wakes(shim::timer_ns(), &mut wakes);
+        for f in wakes[..wake_n].iter().flatten() { f.signal(); }
+        self.arm_classic_waiter_grace(grace_delay);
+    }
+
+    fn classic_wake_all_waiters(&self) {
+        if !self.spec.is_classic() { return; }
+        loop {
+            let mut batch: [Option<Fence>; CLASSIC_WAKE_BATCH] =
+                [const { None }; CLASSIC_WAKE_BATCH];
+            let n = self.classic_engine_track.lock().drain_all_gates(&mut batch);
+            for f in batch[..n].iter().flatten() {
+                f.signal();
+            }
+            if n < batch.len() { break; }
+        }
+    }
+
     pub(crate) fn classic_begin_compute(
         &self, vm_id: u32, pipe: u64, turn: ClassicTurn, rt: bool,
     ) -> Result<ClassicClaim<'_>> {
         if !self.is_healthy() { return Err(EIO); }
+        let kind = ClassicWaitKind::Compute { rt };
         let now = shim::timer_ns();
-        let mut tr = self.classic_engine_track.lock();
-        tr.prune_waiters(now);
-        if let Some(f) = tr.initbm_blocker() {
-            tr.note_waiter(turn, vm_id, Some(f.clone()), now);
-            return Ok(ClassicClaim::Blocked(Some(f)));
+        let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
+            [const { None }; CLASSIC_WAKE_BATCH];
+        let mut wake_n = 0usize;
+        let mut own_gate: Option<Fence> = None;
+        let mut grace_delay: Option<u64> = None;
+        let outcome = {
+            let mut tr = self.classic_engine_track.lock();
+            tr.prune_waiters(now);
+            let parked = if let Some(f) = tr.initbm_blocker() {
+                Some(tr.register_waiter(turn, vm_id, kind, Some(f), now))
+            } else if tr.drain_holder(turn.queue, now) {
+                Some(tr.register_waiter(turn, vm_id, kind, None, now))
+            } else {
+                let mut to_wait: Option<Fence> = None;
+                other_vms_fences(&mut tr.active_comps, vm_id, &mut to_wait);
+                other_vms_fences(&mut tr.active_renders, vm_id, &mut to_wait);
+                if let Some(f) = to_wait {
+                    Some(tr.register_waiter(turn, vm_id, kind, Some(f), now))
+                } else if tr.pub_comps.iter().any(|&id| id != vm_id)
+                    || tr.pub_renders.iter().any(|&id| id != vm_id)
+                {
+                    Some(tr.register_waiter(turn, vm_id, kind, None, now))
+                } else {
+                    None
+                }
+            };
+            if let Some(gate) = parked {
+                grace_delay = tr.next_grace_delay_ns(now);
+                Ok(ClassicBegin::Blocked(gate))
+            } else {
+                let limit = if rt { 1 } else { usize::from(self.spec.vm_compute_pipes) };
+                if let Some(blocker) = tr.compute_local_blocker(vm_id, pipe, rt, limit) {
+                    let (own, n, delay) = tr.forget_waiter_batch(turn.queue, now, &mut wakes);
+                    own_gate = own;
+                    wake_n = n;
+                    grace_delay = delay;
+                    Ok(ClassicBegin::Blocked(blocker))
+                } else if tr.outranked(vm_id, turn.prio) {
+                    let gate = tr.register_waiter(turn, vm_id, kind, None, now);
+                    grace_delay = tr.next_grace_delay_ns(now);
+                    Ok(ClassicBegin::Blocked(gate))
+                } else {
+                    own_gate = tr.remove_waiter(turn.queue);
+                    let pending = tr.pub_comps.len() + 1;
+                    let reserve = (|| -> Result {
+                        tr.active_comps.reserve(pending, GFP_NOWAIT)?;
+                        if rt {
+                            let pending = tr.pub_rt.len() + 1;
+                            tr.active_rt.reserve(pending, GFP_NOWAIT)?;
+                            tr.pub_rt.reserve(1, GFP_NOWAIT)?;
+                        }
+                        tr.pub_comps.push(vm_id, GFP_NOWAIT)?;
+                        if rt { let _ = tr.pub_rt.push_within_capacity(vm_id); }
+                        Ok(())
+                    })();
+                    if reserve.is_err() {
+                        tr.release_drain(turn.queue);
+                        let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+                        wake_n = n;
+                        grace_delay = delay;
+                    }
+                    reserve.map(|()| ClassicBegin::Held)
+                }
+            }
+        };
+        if let Some(f) = own_gate { f.signal(); }
+        for f in wakes[..wake_n].iter().flatten() { f.signal(); }
+        self.arm_classic_waiter_grace(grace_delay);
+        match outcome? {
+            ClassicBegin::Blocked(f) => Ok(ClassicClaim::Blocked(f)),
+            ClassicBegin::Held => Ok(ClassicClaim::Held(ClassicSubmitGuard {
+                fw: self, vm_id, is_compute: true, mesh: false, rt,
+            })),
         }
-        if tr.drain_holder(turn.queue, now) {
-            tr.note_waiter(turn, vm_id, None, now);
-            return Ok(ClassicClaim::Blocked(None));
-        }
-        let mut to_wait: Option<Fence> = None;
-        other_vms_fences(&mut tr.active_comps, vm_id, &mut to_wait);
-        other_vms_fences(&mut tr.active_renders, vm_id, &mut to_wait);
-        if let Some(f) = to_wait {
-            tr.note_waiter(turn, vm_id, Some(f.clone()), now);
-            return Ok(ClassicClaim::Blocked(Some(f)));
-        }
-        if tr.pub_comps.iter().any(|&id| id != vm_id)
-            || tr.pub_renders.iter().any(|&id| id != vm_id) {
-            tr.note_waiter(turn, vm_id, None, now);
-            return Ok(ClassicClaim::Blocked(None));
-        }
-        tr.active_rt.retain(|(_, f)| !shim::fence_is_signaled(f.raw()));
-        if let Some(f) = rt_compute_blocker(&tr.active_comps, &tr.active_rt, vm_id, rt) {
-            return Ok(ClassicClaim::Blocked(Some(f)));
-        }
-        if !rt && tr.pub_rt.contains(&vm_id) { return Ok(ClassicClaim::Blocked(None)); }
-        let limit = if rt { 1 } else { usize::from(self.spec.vm_compute_pipes) };
-        if let Some(f) = vm_pipe_blocker(&tr.active_comps, &tr.pub_comps, vm_id, pipe, limit) {
-            return Ok(ClassicClaim::Blocked(f));
-        }
-        if tr.outranked(vm_id, turn.prio) {
-            tr.note_waiter(turn, vm_id, None, now);
-            return Ok(ClassicClaim::Blocked(None));
-        }
-        tr.forget_waiter(turn.queue);
-        let pending = tr.pub_comps.len() + 1;
-        tr.active_comps.reserve(pending, GFP_NOWAIT)?;
-        if rt {
-            let pending = tr.pub_rt.len() + 1;
-            tr.active_rt.reserve(pending, GFP_NOWAIT)?;
-            tr.pub_rt.reserve(1, GFP_NOWAIT)?;
-        }
-        tr.pub_comps.push(vm_id, GFP_NOWAIT)?;
-        if rt { let _ = tr.pub_rt.push_within_capacity(vm_id); }
-        Ok(ClassicClaim::Held(ClassicSubmitGuard {
-            fw: self, vm_id, is_compute: true, mesh: false, rt,
-        }))
     }
 
     pub(crate) fn classic_forget_waiter(&self, queue: u32) {
-        self.classic_engine_track.lock().forget_waiter(queue);
+        let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
+            [const { None }; CLASSIC_WAKE_BATCH];
+        let (own, wake_n, grace_delay) = self
+            .classic_engine_track
+            .lock()
+            .forget_waiter_batch(queue, shim::timer_ns(), &mut wakes);
+        if let Some(f) = own { f.signal(); }
+        for f in wakes[..wake_n].iter().flatten() { f.signal(); }
+        self.arm_classic_waiter_grace(grace_delay);
     }
 
     pub(crate) fn classic_begin_render(
         &self, vm_id: u32, mesh: bool, initbm: bool, turn: ClassicTurn,
     ) -> Result<ClassicClaim<'_>> {
         if !self.is_healthy() { return Err(EIO); }
+        let kind = ClassicWaitKind::Render { mesh, initbm };
         let now = shim::timer_ns();
-        let mut tr = self.classic_engine_track.lock();
-        tr.prune_waiters(now);
-        if let Some(f) = tr.initbm_blocker() {
-            tr.note_waiter(turn, vm_id, Some(f.clone()), now);
-            return Ok(ClassicClaim::Blocked(Some(f)));
+        let mut wakes: [Option<Fence>; CLASSIC_WAKE_BATCH] =
+            [const { None }; CLASSIC_WAKE_BATCH];
+        let mut wake_n = 0usize;
+        let mut own_gate: Option<Fence> = None;
+        let mut grace_delay: Option<u64> = None;
+        let outcome = {
+            let mut tr = self.classic_engine_track.lock();
+            tr.prune_waiters(now);
+            let parked = if let Some(f) = tr.initbm_blocker() {
+                Some(tr.register_waiter(turn, vm_id, kind, Some(f), now))
+            } else if tr.drain_holder(turn.queue, now) {
+                Some(tr.register_waiter(turn, vm_id, kind, None, now))
+            } else {
+                let mut to_wait: Option<Fence> = None;
+                if initbm && tr.engine_busy(&mut to_wait) {
+                    tr.hold_drain(turn, to_wait.clone(), now);
+                    Some(tr.register_waiter(turn, vm_id, kind, to_wait, now))
+                } else {
+                    let peer = tr.render_blockers(vm_id, mesh, &mut to_wait);
+                    if let Some(f) = to_wait {
+                        Some(tr.register_waiter(turn, vm_id, kind, Some(f), now))
+                    } else if peer
+                        || (!tr.is_drain_owner(turn.queue) && tr.outranked(vm_id, turn.prio))
+                    {
+                        Some(tr.register_waiter(turn, vm_id, kind, None, now))
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(gate) = parked {
+                grace_delay = tr.next_grace_delay_ns(now);
+                Ok(ClassicBegin::Blocked(gate))
+            } else {
+                own_gate = tr.remove_waiter(turn.queue);
+                let claimed = tr.claim_render(vm_id, mesh);
+                tr.release_drain(turn.queue);
+                if claimed.is_err() {
+                    let (n, delay) = tr.take_next_wakes(now, &mut wakes);
+                    wake_n = n;
+                    grace_delay = delay;
+                }
+                claimed.map(|()| ClassicBegin::Held)
+            }
+        };
+        if let Some(f) = own_gate { f.signal(); }
+        for f in wakes[..wake_n].iter().flatten() { f.signal(); }
+        self.arm_classic_waiter_grace(grace_delay);
+        match outcome? {
+            ClassicBegin::Blocked(f) => Ok(ClassicClaim::Blocked(f)),
+            ClassicBegin::Held => Ok(ClassicClaim::Held(ClassicSubmitGuard {
+                fw: self, vm_id, is_compute: false, mesh, rt: false,
+            })),
         }
-        if tr.drain_holder(turn.queue, now) {
-            tr.note_waiter(turn, vm_id, None, now);
-            return Ok(ClassicClaim::Blocked(None));
-        }
-        let mut to_wait: Option<Fence> = None;
-        if initbm && tr.engine_busy(&mut to_wait) {
-            tr.hold_drain(turn, vm_id, to_wait.clone(), now);
-            tr.note_waiter(turn, vm_id, to_wait.clone(), now);
-            return Ok(ClassicClaim::Blocked(to_wait));
-        }
-        let peer = tr.render_blockers(vm_id, mesh, &mut to_wait);
-        if let Some(f) = to_wait {
-            tr.note_waiter(turn, vm_id, Some(f.clone()), now);
-            return Ok(ClassicClaim::Blocked(Some(f)));
-        }
-        if peer || tr.outranked(vm_id, turn.prio) {
-            tr.note_waiter(turn, vm_id, None, now);
-            return Ok(ClassicClaim::Blocked(None));
-        }
-        tr.forget_waiter(turn.queue);
-        tr.claim_render(vm_id, mesh)?;
-        tr.release_drain(turn.queue);
-        Ok(ClassicClaim::Held(ClassicSubmitGuard {
-            fw: self, vm_id, is_compute: false, mesh, rt: false,
-        }))
     }
 
     pub(crate) fn classic_note_compute(&self, vm_id: u32, fence: Fence, rt: bool) {
@@ -6935,7 +7436,10 @@ impl Firmware {
             }
         }
         self.classic_recovery_active.store(false, Ordering::Release);
-        if self.spec.is_classic() { self.reclaim_quarantined_classic(); }
+        if self.spec.is_classic() {
+            self.reclaim_quarantined_classic();
+            self.classic_wake_all_waiters();
+        }
     }
 
     fn retire_all_slots_locked(slots: &[Option<SlotEntry>]) {
@@ -8081,6 +8585,9 @@ impl Firmware {
             );
             return;
         }
+        if self.spec.is_classic() {
+            self.classic_wake_next_waiter();
+        }
         if let Some(deadline) = next {
             let ms = deadline.saturating_sub(now).div_ceil(1_000_000).max(1);
             shim::delayed_work_arm(w, u32::try_from(ms).unwrap_or(u32::MAX));
@@ -8349,6 +8856,7 @@ impl Firmware {
             }
         }
         self.force_clear_pmp_gpu_busy();
+        self.classic_wake_all_waiters();
     }
 
     fn halt_asc_cpu(&self) {
@@ -8543,6 +9051,7 @@ impl Firmware {
             shim::work_enable(load_ptr(&self.feed_work));
             self.classic_power_service(false);
             shim::delayed_work_arm(self.classic_scrub_work(), 1);
+            self.classic_wake_all_waiters();
             return;
         }
         self.restore_clpc_effort();
@@ -8720,6 +9229,7 @@ impl Firmware {
                 shim::delayed_work_cancel(load_ptr(&self.progress_watchdog));
                 shim::delayed_work_cancel(self.classic_power_work());
                 shim::delayed_work_cancel(self.classic_scrub_work());
+                shim::delayed_work_cancel(self.classic_waiter_work());
                 if self.spec.is_classic() {
                     shim::work_disable(load_ptr(&self.feed_work));
                     let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
@@ -8886,6 +9396,7 @@ impl Firmware {
         self.stop_m5_thermal();
         shim::delayed_work_cancel(self.classic_power_work());
         shim::delayed_work_cancel(self.classic_scrub_work());
+        shim::delayed_work_cancel(self.classic_waiter_work());
         self.abort_all_slots(ENODEV);
         self.release_m5_gating_hold();
         self.force_clear_pmp_gpu_busy();
@@ -9019,6 +9530,7 @@ impl Firmware {
                 list.clear();
             }
         }
+        self.classic_wake_all_waiters();
         let _ = core::mem::replace(&mut *self.classic_base_bound.lock(), ScsBinding::NONE);
         let _ = core::mem::replace(
             &mut *self.classic_scs_bound.lock(),
@@ -9039,7 +9551,7 @@ impl PinnedDrop for Firmware {
         for dw in [
             &self.sksm_shrink_work, &self.sksm_scrub_work, &self.channel_ack_work,
             &self.progress_watchdog, &self.m5_idle_work, &self.m5_thermal_work,
-            &self.classic_power_work, &self.classic_scrub_work,
+            &self.classic_power_work, &self.classic_scrub_work, &self.classic_waiter_work,
         ] { shim::delayed_work_destroy(swap_ptr(dw)); }
         shim::hrtimer_destroy(swap_ptr(&self.stamp_rescan));
         self.force_clear_pmp_gpu_busy();
