@@ -1461,42 +1461,42 @@ impl GpuManager::ver {
     ) -> Result<KBox<hw::DynConfig>> {
         let gpu_id = res.get_gpu_id()?;
 
-        dev_info!(dev.as_ref(), "GPU Information:\n");
-        dev_info!(
+        dev_dbg!(dev.as_ref(), "GPU Information:\n");
+        dev_dbg!(
             dev.as_ref(),
             "  Type: {:?}{:?}\n",
             gpu_id.gpu_gen,
             gpu_id.gpu_variant
         );
-        dev_info!(dev.as_ref(), "  Clusters: {}\n", gpu_id.num_clusters);
-        dev_info!(
+        dev_dbg!(dev.as_ref(), "  Clusters: {}\n", gpu_id.num_clusters);
+        dev_dbg!(
             dev.as_ref(),
             "  Cores: {} ({})\n",
             gpu_id.num_cores,
             gpu_id.num_cores * gpu_id.num_clusters
         );
-        dev_info!(
+        dev_dbg!(
             dev.as_ref(),
             "  Frags: {} ({})\n",
             gpu_id.num_frags,
             gpu_id.num_frags * gpu_id.num_clusters
         );
-        dev_info!(
+        dev_dbg!(
             dev.as_ref(),
             "  GPs: {} ({})\n",
             gpu_id.num_gps,
             gpu_id.num_gps * gpu_id.num_clusters
         );
-        dev_info!(dev.as_ref(), "  Core masks: {:#x?}\n", gpu_id.core_masks);
-        dev_info!(
+        dev_dbg!(dev.as_ref(), "  Core masks: {:#x?}\n", gpu_id.core_masks);
+        dev_dbg!(
             dev.as_ref(),
             "  Active cores: {}\n",
             gpu_id.total_active_cores
         );
 
-        dev_info!(dev.as_ref(), "Getting configuration from device tree...\n");
+        dev_dbg!(dev.as_ref(), "Getting configuration from device tree...\n");
         let pwr_cfg = hw::PwrConfig::load(dev.as_ref().as_ref(), cfg)?;
-        dev_info!(dev.as_ref(), "Dynamic configuration fetched\n");
+        dev_dbg!(dev.as_ref(), "Dynamic configuration fetched\n");
 
         if gpu_id.gpu_gen != cfg.gpu_gen || gpu_id.gpu_variant != cfg.gpu_variant {
             dev_err!(

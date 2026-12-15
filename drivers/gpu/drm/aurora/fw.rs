@@ -7265,14 +7265,14 @@ impl Firmware {
 
     pub(crate) fn log_m5_compute_pool_grown(&self, qid: u32, asid: u32, blocks: usize, va: u64) {
         if let Some(dev) = self.dev() {
-            dev_info!(dev, "M5 compute pool qid={} asid={} grown to {} blocks at {:#x}\n",
+            dev_dbg!(dev, "M5 compute pool qid={} asid={} grown to {} blocks at {:#x}\n",
                 qid, asid, blocks, va);
         }
     }
 
     pub(crate) fn log_m5_render_pool_grown(&self, fs_qid: u32, asid: u32, blocks: usize, va: u64) {
         if let Some(dev) = self.dev() {
-            dev_info!(dev, "M5 render pool fs_qid={} asid={} grown to {} blocks at {:#x}\n",
+            dev_dbg!(dev, "M5 render pool fs_qid={} asid={} grown to {} blocks at {:#x}\n",
                 fs_qid, asid, blocks, va);
         }
     }
