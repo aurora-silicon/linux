@@ -9254,7 +9254,7 @@ mod tests {
             abi::root_version_word(ok!(chip::lookup_by_id(0x6050)), &abi::PROFILE_HAL300_27_0)
                 => abi::ROOT_VER_HAL300_27_0,
             abi::root_version_word(ok!(chip::lookup_by_id(0x8140)), &abi::PROFILE_HAL300_27_0)
-                => abi::ROOT_VER_HAL300_27_0,
+                => abi::ROOT_VER_HAL200_26_6,
         );
 
         /* Pool geometry (2 MiB blocks, 0x8_0000 dir entries, 0x40 freelist stride) & 1x10 policy. */
@@ -9270,18 +9270,36 @@ mod tests {
             &mut fl, 1, 0x10_0200_0000, 0x10_0210_0000, 0x10_0220_0000, 8, 0x8_0000, 0x20_0000,
             false,
         );
-        check_words!(rd32, &fl; 0x00 => 1, 0x44 => 0x1000, 0x48 => 0x1000, 0x4c => 0x1000, 0x54 => 0);
+        check_words!(rd32, &fl;
+            0x00 => 3, 0x08 => 1, 0x10 => 1, 0x1c => 0x8_0000, 0x24 => 0x1000, 0x2c => 0x1000,
+            0x48 => 64, 0x54 => 0, 0x5c => 1, 0x60 => 1,
+        );
+        check_words!(rd64, &fl;
+            0x14 => 0x10_0200_0000, 0x30 => 0x10_0210_0000, 0x4c => 0x10_0220_0000,
+        );
+        cmd::encode_sksm_freelist_j813(
+            &mut fl, 2, 0x10_0200_0000, 0x10_0210_0000, 0x10_0220_0000, 8, 0x8_0000, 0x20_0000,
+            true,
+        );
+        check_words!(rd32, &fl; 0x00 => 1, 0x08 => 2, 0x5c => 0, 0x60 => 2);
 
         /* Loader OPP validation: 13 rows on J813 (12 active), 14 rows on J704 (13 active). */
-        let hz13 = [0u64, 338_000_000, 474_000_000, 618_000_000, 744_000_000, 898_000_000,
-            1_000_000_000, 1_104_000_000, 1_236_000_000, 1_368_000_000, 1_470_000_000,
-            1_578_000_000, 1_620_000_000];
-        let mut uv13 = [[0u32; chip::M5_PERF_TABLES]; 13];
-        for (i, row) in uv13.iter_mut().enumerate().skip(1) { row[0] = 600_000 + (i as u32) * 30_000; }
+        let j813_tbl = ok!(chip::M5_J813.perf_states);
+        let (mut hz13, mut core13, mut sram13) = (
+            [0u64; 13], [[0u32; chip::M5_PERF_TABLES]; 13], [[0u32; chip::M5_PERF_TABLES]; 13],
+        );
+        for i in 0..13 {
+            hz13[i] = u64::from(j813_tbl[i].0) * 1_000_000;
+            core13[i][0] = j813_tbl[i].1[0] * 1000;
+            sram13[i][0] = j813_tbl[i].2[0] * 1000;
+        }
+        core13[5][0] += 5_000;
         let cells13 = [1u32; 13];
-        checks!(
-            m5_board_rows(&chip::M5_J813, 0, &hz13, &uv13, &uv13, &cells13, None).is_some(),
-            m5_board_rows(&chip::M5_J704, 0, &hz13, &uv13, &uv13, &cells13, None).is_none(),
+        eqs!(
+            ok!(m5_board_rows(&chip::M5_J813, 0, &hz13, &core13, &sram13, &cells13, None)).loader
+                => Ok(1),
+            ok!(m5_board_rows(&chip::M5_J704, 0, &hz13, &core13, &sram13, &cells13, None)).loader
+                => Err(chip::LoaderOppError::Shape),
         );
 
         /* Common26 initdata bundle (27.0 & 27.2) on both J813 and J704. */
@@ -9316,16 +9334,17 @@ mod tests {
                 work_rings: [nul(); 12], ready_ctrl_word: nul(), pri_devctl_prod: 0,
             };
             initdata::populate_sksm_bundle(spec, &topo, None, &opp, &mut data);
-            (root, bundle, priv_c, reg_a)
+            (root, bundle, priv_c, policy, reg_a)
         };
-        let (r0, b0, p0, a0) = run_bundle(j813, &abi::PROFILE_HAL300_27_0);
+        let (r0, b0, p0, c0, a0) = run_bundle(j813, &abi::PROFILE_HAL300_27_0);
         check_words!(rd64, &r0;
             0x00 => abi::ROOT_VER_COMMON26_27_0,
-            0x18 => bva + 0x16080, 0xa8 => pva + 0x00f180,
-            0x8018 => bva + 0x1a540, 0x80a8 => pva + 0x0c3440, 0x80c0 => pva + 0x177700,
+            0x18 => bva + 0x1f4c0, 0xa8 => pva + 0x00f180,
+            0x8018 => bva + 0x23980, 0x80a8 => pva + 0x0c3440,
+            0x80b8 => pva + 0x00ea80, 0x80c0 => pva + 0x177740,
         );
         check_words!(rd32, &b0;
-            0x2684 => 10, 0x26a8 => 0x18_0000, 0x2714 => 0x96, 0x2728 => 1, 0x2730 => 256,
+            0x2684 => 1, 0x26a8 => 0x18_0000, 0x2714 => 0x96, 0x2728 => 1, 0x2730 => 256,
             0x5380 + 0x64e0 => j813.aon_ptd_records[0][0],
         );
         check_words!(rd64, &b0;
@@ -9335,12 +9354,13 @@ mod tests {
             0x5380 + 0x64d8 => ra_va + 0x2000,
         );
         check_words!(rd32, &p0; 0x00ea80 + 0x6c4 => 1);
-        check_words!(rd32, &a0; 0x2000 + 0x038 => 1, 0x2000 + 0x9b0 => 0x200, 0x2000 + 0xe0c => 250);
+        check_words!(rd32, &c0; 0x038 => 1, 0x9b0 => 0x200, 0x9dc => 50, 0xe0c => 250);
+        check_words!(rd32, &a0; 0x2000 => j813.aon_ptd_records[0][0]);
 
-        let (r2, b2, p2, a2) = run_bundle(j704, &abi::PROFILE_HAL300_27_2);
+        let (r2, b2, p2, c2, a2) = run_bundle(j704, &abi::PROFILE_HAL300_27_2);
         check_words!(rd64, &r2; 0x00 => abi::ROOT_VER_COMMON26_27_2);
         check_words!(rd32, &b2;
-            0x5380 + 0x2f28 => 5000, 0x5380 + 0x2710 => 0x4545_0400,
+            0x5380 + 0x2f28 => 5000, 0x5380 + 0x22b0 => 0x44a2_8000, 0x5380 + 0x22b4 => 1620,
             0x5380 + 0x64f8 => j704.aon_ptd_records[0][0],
         );
         check_words!(rd64, &b2;
@@ -9348,7 +9368,11 @@ mod tests {
             0x5380 + 0x64d8 => 0, 0x5380 + 0x64f0 => ra_va + 0x2000,
         );
         check_words!(rd32, &p2; 0x00ea80 + 0x5b8 => 5000, 0x00ea80 + 0x6cc => 1);
-        check_words!(rd32, &a2; 0x2000 + 0x9dc => 60, 0x2000 + 0x9e0 => 200);
+        check_words!(rd32, &c2;
+            0x088 => 38_110, 0x08c => 1300, 0x090 => 1300, 0x09c => 1300,
+            0x9dc => 50, 0xe0c => 250,
+        );
+        check_words!(rd32, &a2; 0x2000 => j704.aon_ptd_records[0][0]);
 
         /* J813 compute descriptor + kick entry. */
         let mut cd = kbuf!(0x1000);
@@ -9377,7 +9401,7 @@ mod tests {
             &mut ke, 32, 2, 9, 8, true, &[], 0xffff_fc20_0010_0000, 0x70_0404_0000,
             0xffff_fc20_0020_0000, 32, 6, true, false, true, false, false,
         );
-        check_words!(rd64, &ke; 0x130 => 1u64 << 32, 0x180 => 1);
+        check_words!(rd64, &ke; 0x130 => 1u64 << 6, 0x180 => 1);
 
         /* J813 render descriptor (TA 0x1748/0x1740, no GTP/0x160a8, common26 +6 tail) & template. */
         let rpkt = uapi::drm_aurora_pkt_render {
