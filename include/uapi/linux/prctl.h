@@ -518,6 +518,30 @@ struct prctl_mm_map {
 # define PR_AURORA_AMX_IN_USE		1
 
 /*
+ * Aurora experimental ABI: per-thread Apple SPRR JIT write protection.
+ * With EXEC or WRITE, RWX pages stay in SPRR slot 5 and the calling thread
+ * switches slot 5 between RW and RX either via PR_AURORA_SET_JIT_PROTECT or
+ * directly in EL0 via SPRR_UPERM_EL0 (S3_6_c15_c1_5), without page-table
+ * edits or faults. Executing in WRITE mode or storing in EXEC mode raises
+ * SIGSEGV (SEGV_ACCERR).
+ *
+ * Per thread, inherited across fork/clone, reset to OFF on execve.
+ * PR_AURORA_GET_JIT_SPRR_VALS writes struct prctl_aurora_jit_sprr_vals
+ * ({ write_perm, exec_perm }) to arg2 for direct EL0 register toggles.
+ */
+#define PR_AURORA_GET_JIT_PROTECT	0x4155500c
+#define PR_AURORA_SET_JIT_PROTECT	0x4155500d
+# define PR_AURORA_JIT_PROTECT_OFF	0
+# define PR_AURORA_JIT_PROTECT_EXEC	1
+# define PR_AURORA_JIT_PROTECT_WRITE	2
+#define PR_AURORA_GET_JIT_SPRR_VALS	0x4155500e
+
+struct prctl_aurora_jit_sprr_vals {
+	__u64 write_perm;
+	__u64 exec_perm;
+};
+
+/*
  * Aurora-reserved downstream prctl (0x7F1DBB0, arm64): opt the calling native
  * 64-bit process into having the kernel maintain the current logical CPU index
  * in TPIDRRO_EL0 and report availability.

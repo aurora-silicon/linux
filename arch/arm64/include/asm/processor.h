@@ -37,6 +37,7 @@
 #include <vdso/processor.h>
 
 #include <asm/alternative.h>
+#include <asm/apple_sprr.h>
 #include <asm/cpufeature.h>
 #include <asm/hw_breakpoint.h>
 #include <asm/kasan.h>
@@ -213,6 +214,10 @@ struct thread_struct {
 #ifdef CONFIG_ARM64_APPLE_AMX
 	struct apple_amx_state	*amx;		/* NULL until first AMX use */
 #endif
+#ifdef CONFIG_ARM64_APPLE_SPRR
+	u64			apple_sprr_user;
+	bool			apple_sprr_jit;
+#endif
 };
 
 static inline unsigned int thread_get_vl(struct thread_struct *thread,
@@ -309,9 +314,16 @@ static inline void arch_thread_struct_whitelist(unsigned long *offset,
 /* Sync TPIDR_EL0 back to thread_struct for current */
 void tls_preserve_current_state(void);
 
+#ifdef CONFIG_ARM64_APPLE_SPRR
+#define INIT_THREAD {				\
+	.fpsimd_cpu = NR_CPUS,			\
+	.apple_sprr_user = APPLE_SPRR_USER,	\
+}
+#else
 #define INIT_THREAD {				\
 	.fpsimd_cpu = NR_CPUS,			\
 }
+#endif
 
 static inline void start_thread_common(struct pt_regs *regs, unsigned long pc,
 				       unsigned long pstate)
@@ -462,6 +474,15 @@ int apple_fp_preserve_set(unsigned long val);
 #ifdef CONFIG_ARM64_APPLE_AMX
 int apple_amx_get(void);
 #define AURORA_GET_AMX()		apple_amx_get()
+#endif
+
+#ifdef CONFIG_ARM64_APPLE_SPRR
+#define AURORA_GET_JIT_PROTECT()	apple_sprr_jit_get()
+#define AURORA_SET_JIT_PROTECT(arg)	apple_sprr_jit_set(arg)
+#define AURORA_GET_JIT_SPRR_VALS(arg)	apple_sprr_jit_get_vals(arg)
+#define task_apple_sprr_jit(t)		((t)->thread.apple_sprr_jit)
+#else
+#define task_apple_sprr_jit(t)		false
 #endif
 
 #ifdef CONFIG_ARM64_TPIDRRO_CPU

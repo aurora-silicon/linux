@@ -18,9 +18,10 @@ Permission model
 ----------------
 
 The VHE host programs separate user and privileged permission tables
-before turning on translation. The host uses the same tables on each CPU.
-They remain fixed across context switches. The four-bit index consists
-of descriptor bits 7, 6, 54 and 53, in that order.
+before turning on translation. The host uses the same privileged table on
+each CPU; by default the user table also stays fixed across context
+switches. The four-bit index consists of descriptor bits 7, 6, 54 and 53,
+in that order.
 
 On M1, a translation probe on a scratch page found that setting either
 descriptor bit 55 or 56 caused level-three permission faults under SPRR.
@@ -38,6 +39,32 @@ leaf now selects slot 13 (RX). A subsequent store goes through the usual
 Linux write fault, including copy-on-write. Each process page changes
 independently. JITs remain responsible for synchronizing code publication
 between threads and performing their usual cache maintenance.
+
+Per-thread fast-path JIT toggling
+---------------------------------
+
+On CPUs with FEAT_TIDCP1, the kernel also exposes an opt-in per-thread
+fast path that toggles slot 5 between RW and RX in ``SPRR_UPERM_EL0``
+without page-table edits or faults:
+
+* ``SPRR_UMASK0_EL1`` is programmed to unlock only bit 1 of the normal EL0
+  field in slot 5 (``0x800``). Hardware keeps all other 63 bits locked.
+* Ordinary threads keep ``SCTLR_EL1.TIDCP`` set so direct EL0 accesses to
+  ``SPRR_UPERM_EL0`` trap with ``SIGILL``, and continue using the
+  fault-driven path above.
+* A thread opts in with ``prctl(PR_AURORA_SET_JIT_PROTECT,
+  PR_AURORA_JIT_PROTECT_EXEC | PR_AURORA_JIT_PROTECT_WRITE)`` and may query
+  its state with ``PR_AURORA_GET_JIT_PROTECT`` or read the two exact
+  register values via ``PR_AURORA_GET_JIT_SPRR_VALS`` for direct EL0
+  ``msr s3_6_c15_c1_5`` + ``isb`` toggles. Passing
+  ``PR_AURORA_JIT_PROTECT_OFF`` or calling ``execve`` restores RW and
+  re-enables the trap. CPUs without FEAT_TIDCP1 return ``-EOPNOTSUPP``.
+* The toggle affects every writable RWX mapping in the process, not a
+  dedicated JIT region; kernel writes (such as ``read()``) into an RWX page
+  while the thread is in EXEC mode fail with ``-EFAULT``. Signal handlers
+  inherit the thread's current mode. Clearing ``SCTLR_EL1.TIDCP`` for an
+  opted-in thread also allows EL0 access to other EL0-accessible
+  implementation-defined registers on that thread.
 
 Firmware
 --------

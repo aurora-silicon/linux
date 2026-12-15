@@ -138,6 +138,15 @@
 #ifndef AURORA_GET_AMX
 # define AURORA_GET_AMX()		(-EINVAL)
 #endif
+#ifndef AURORA_GET_JIT_PROTECT
+# define AURORA_GET_JIT_PROTECT()	(-EINVAL)
+#endif
+#ifndef AURORA_SET_JIT_PROTECT
+# define AURORA_SET_JIT_PROTECT(a)	(-EINVAL)
+#endif
+#ifndef AURORA_GET_JIT_SPRR_VALS
+# define AURORA_GET_JIT_SPRR_VALS(a)	(-EINVAL)
+#endif
 #ifndef GET_TPIDRRO_CPU
 # define GET_TPIDRRO_CPU()		(-EINVAL)
 #endif
@@ -2669,6 +2678,21 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
 		if (arg2 || arg3 || arg4 || arg5)
 			return -EINVAL;
 		error = AURORA_GET_AMX();
+		break;
+	case PR_AURORA_GET_JIT_PROTECT:
+		if (arg2 || arg3 || arg4 || arg5)
+			return -EINVAL;
+		error = AURORA_GET_JIT_PROTECT();
+		break;
+	case PR_AURORA_SET_JIT_PROTECT:
+		if (arg3 || arg4 || arg5)
+			return -EINVAL;
+		error = AURORA_SET_JIT_PROTECT(arg2);
+		break;
+	case PR_AURORA_GET_JIT_SPRR_VALS:
+		if (arg3 || arg4 || arg5)
+			return -EINVAL;
+		error = AURORA_GET_JIT_SPRR_VALS(arg2);
 		break;
 	case PR_GET_TPIDRRO_CPU:
 		if (arg2 || arg3 || arg4 || arg5)

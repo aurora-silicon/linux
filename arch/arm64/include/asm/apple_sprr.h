@@ -9,6 +9,7 @@
 #define SYS_APPLE_SPRR_CONFIG	sys_reg(3, 6, 15, 1, 0)
 #define SYS_APPLE_SPRR_USER	sys_reg(3, 6, 15, 1, 5)
 #define SYS_APPLE_SPRR_KERNEL	sys_reg(3, 6, 15, 1, 6)
+#define SYS_APPLE_SPRR_UMASK0	sys_reg(3, 6, 15, 3, 0)
 #define APPLE_AIDR_GXF_SHIFT	16
 #define APPLE_SPRR_EN		1
 
@@ -28,10 +29,25 @@
  * written JIT pages (5) from write-protected executable pages (13).
  * Neither view of user memory is executable by the kernel.
  */
+#define APPLE_SPRR_JIT_SLOT	5
+#define APPLE_SPRR_JIT_MASK	SPRR_SLOT(APPLE_SPRR_JIT_SLOT, 0xf)
+/*
+ * Unlock only bit 1 of the normal EL0 permission field in slot 5 so EL0 can
+ * toggle slot 5 between RW (0b11) and RX (0b01) via SPRR_UPERM_EL0 while all
+ * other 63 bits (including GL0 ceiling bits and all other slots) stay locked.
+ */
+#define APPLE_SPRR_JIT_UMASK	(_AC(2, UL) << (2 * APPLE_SPRR_JIT_SLOT))
+
 #define APPLE_SPRR_USER (					\
 	SPRR_SLOT(5, SPRR_RW) | SPRR_SLOT(7, SPRR_RW) |		\
 	SPRR_SLOT(9, SPRR_X) | SPRR_SLOT(13, SPRR_RX) |		\
 	SPRR_SLOT(15, SPRR_R))
+
+#define APPLE_SPRR_USER_RW	APPLE_SPRR_USER
+/* Keep GL0 ceiling at RW (0b11) so EL0 1-bit flips toggle 0xf <-> 0xd. */
+#define APPLE_SPRR_USER_RX (					\
+	(APPLE_SPRR_USER & ~SPRR_SLOT(APPLE_SPRR_JIT_SLOT, 0x3)) | \
+	SPRR_SLOT(APPLE_SPRR_JIT_SLOT, 0x1))
 
 #define APPLE_SPRR_KERNEL (					\
 	SPRR_SLOT(2, SPRR_RX) | SPRR_SLOT(3, SPRR_RW) |		\
@@ -68,16 +84,59 @@
 	mov_q	x0, APPLE_SPRR_KERNEL
 	msr_s	SYS_APPLE_SPRR_KERNEL, x0
 	isb
+	/*
+	 * Only expose slot 5 to EL0 when FEAT_TIDCP1 is present so the kernel
+	 * can trap EL0 SPRR_UPERM_EL0 accesses for non-JIT threads.
+	 */
+	mrs	x0, id_aa64mmfr1_el1
+	ubfx	x0, x0, #ID_AA64MMFR1_EL1_TIDCP1_SHIFT, #4
+	cbz	x0, .Lsprr_done\@
+	mov	x0, #APPLE_SPRR_JIT_UMASK
+	msr_s	SYS_APPLE_SPRR_UMASK0, x0
+	isb
 .Lsprr_done\@:
 #endif
 	.endm
 #else
+struct task_struct;
+
 #ifdef CONFIG_ARM64_APPLE_SPRR
 extern bool apple_sprr_active;
+extern bool apple_sprr_fast_jit;
 void apple_sprr_check_cpu(bool boot);
+void apple_sprr_thread_switch(struct task_struct *next);
+void apple_sprr_flush_thread(void);
+void apple_sprr_copy_thread(struct task_struct *p, bool kthread);
+int apple_sprr_jit_get(void);
+int apple_sprr_jit_set(unsigned long val);
+int apple_sprr_jit_get_vals(unsigned long arg);
+
+static inline bool apple_sprr_user_jit_writable(u64 uperm)
+{
+	return ((uperm >> (4 * APPLE_SPRR_JIT_SLOT)) & 0x3) == 0x3;
+}
+
+static inline bool apple_sprr_current_jit_writable(void)
+{
+	if (!apple_sprr_fast_jit)
+		return true;
+	return apple_sprr_user_jit_writable(read_sysreg_s(SYS_APPLE_SPRR_USER));
+}
+
+static inline u64 apple_sprr_sanitize_user(u64 uperm)
+{
+	return apple_sprr_user_jit_writable(uperm) ?
+		APPLE_SPRR_USER_RW : APPLE_SPRR_USER_RX;
+}
 #else
 #define apple_sprr_active false
+#define apple_sprr_fast_jit false
 static inline void apple_sprr_check_cpu(bool boot) { }
+static inline void apple_sprr_thread_switch(struct task_struct *next) { }
+static inline void apple_sprr_flush_thread(void) { }
+static inline void apple_sprr_copy_thread(struct task_struct *p, bool kthread) { }
+static inline bool apple_sprr_user_jit_writable(u64 uperm) { return true; }
+static inline bool apple_sprr_current_jit_writable(void) { return true; }
 #endif
 #endif
 #endif

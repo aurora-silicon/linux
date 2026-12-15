@@ -344,6 +344,7 @@ void flush_thread(void)
 	flush_tagged_addr_state();
 	flush_poe();
 	flush_gcs();
+	apple_sprr_flush_thread();
 }
 
 void arch_release_task_struct(struct task_struct *tsk)
@@ -455,6 +456,8 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 		if (system_supports_poe())
 			p->thread.por_el0 = read_sysreg_s(SYS_POR_EL0);
 
+		apple_sprr_copy_thread(p, false);
+
 #ifdef CONFIG_ARM64_ACTLR_STATE
 		if (system_has_actlr_state())
 			p->thread.actlr = read_sysreg(actlr_el1);
@@ -533,6 +536,8 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 
 		if (system_supports_poe())
 			p->thread.por_el0 = POR_EL0_INIT;
+
+		apple_sprr_copy_thread(p, true);
 	}
 	p->thread.cpu_context.pc = (unsigned long)ret_from_fork;
 	p->thread.cpu_context.sp = (unsigned long)childregs;
@@ -1017,6 +1022,7 @@ struct task_struct *__switch_to(struct task_struct *prev,
 	apple_afp_thread_switch(next);
 	actlr_thread_switch(next);
 	apple_amx_thread_switch(next);
+	apple_sprr_thread_switch(next);
 
 	/*
 	 * Complete any pending TLB or cache maintenance on this CPU in case the

@@ -800,7 +800,8 @@ static int __kprobes do_page_fault(unsigned long far, unsigned long esr,
 	if (apple_sprr_active && esr_fsc_is_permission_fault(esr) &&
 	    ((mm_flags & FAULT_FLAG_INSTRUCTION) ||
 	     ((mm_flags & FAULT_FLAG_WRITE) &&
-	      !((instruction_pointer(regs) ^ addr) & mm_page_mask(mm)))))
+	      ((task_apple_sprr_jit(current) && !apple_sprr_current_jit_writable()) ||
+	       !((instruction_pointer(regs) ^ addr) & mm_page_mask(mm))))))
 		goto lock_mmap;
 
 	vma = lock_vma_under_rcu(mm, addr);
@@ -876,18 +877,41 @@ retry:
 
 	if (apple_sprr_active && esr_fsc_is_permission_fault(esr) &&
 	    (vma->vm_flags & (VM_WRITE | VM_EXEC)) == (VM_WRITE | VM_EXEC)) {
-		if (mm_flags & FAULT_FLAG_INSTRUCTION) {
-			fault = apple_sprr_fetch(vma, addr);
-			mmap_read_unlock(mm);
-			goto done;
-		}
-		/* Retrying a store to the instruction page can never progress. */
-		if ((mm_flags & FAULT_FLAG_USER) && (mm_flags & FAULT_FLAG_WRITE) &&
-		    !((instruction_pointer(regs) ^ addr) & mm_page_mask(mm))) {
-			mmap_read_unlock(mm);
-			fault = 0;
-			si_code = SEGV_ACCERR;
-			goto bad_area;
+		if (task_apple_sprr_jit(current)) {
+			if ((mm_flags & FAULT_FLAG_WRITE) &&
+			    !apple_sprr_current_jit_writable()) {
+				/*
+				 * Thread's SPRR_UPERM_EL0 slot 5 is RX: reject
+				 * both user stores (SIGSEGV) and kernel uaccess
+				 * STTR stores (-EFAULT via no_context) instead
+				 * of looping in handle_mm_fault().
+				 */
+				mmap_read_unlock(mm);
+				fault = 0;
+				si_code = SEGV_ACCERR;
+				goto bad_area;
+			}
+			if (mm_flags & FAULT_FLAG_INSTRUCTION) {
+				/* Fast-path JIT thread executed while in write mode (or stale). */
+				mmap_read_unlock(mm);
+				fault = 0;
+				si_code = SEGV_ACCERR;
+				goto bad_area;
+			}
+		} else {
+			if (mm_flags & FAULT_FLAG_INSTRUCTION) {
+				fault = apple_sprr_fetch(vma, addr);
+				mmap_read_unlock(mm);
+				goto done;
+			}
+			/* Retrying a store to the instruction page can never progress. */
+			if ((mm_flags & FAULT_FLAG_USER) && (mm_flags & FAULT_FLAG_WRITE) &&
+			    !((instruction_pointer(regs) ^ addr) & mm_page_mask(mm))) {
+				mmap_read_unlock(mm);
+				fault = 0;
+				si_code = SEGV_ACCERR;
+				goto bad_area;
+			}
 		}
 	}
 
