@@ -3312,9 +3312,13 @@ static int apple_clpc_send_mode(struct apple_clpc *clpc, bool low, bool high)
 
 static int apple_clpc_profile_probe(void *drvdata, unsigned long *choices)
 {
+	const struct apple_clpc *clpc = drvdata;
+
+	/* Low Power also adjusts PMC policy without a CPU ceiling. */
 	set_bit(PLATFORM_PROFILE_LOW_POWER, choices);
 	set_bit(PLATFORM_PROFILE_BALANCED, choices);
-	set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
+	if (clpc->high_power)
+		set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
 	return 0;
 }
 
