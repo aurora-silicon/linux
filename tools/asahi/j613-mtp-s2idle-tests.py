@@ -85,12 +85,13 @@ int main(void){
  // Exercise the actual PM ops, including the hibernation wiring.
  const struct dev_pm_ops *pm=&apple_dart_pm_ops;
  a.keep_live=true;forced_suspend=forced_resume=0;d.awake=false;
- assert(!pm->suspend(&d)&&d.awake&&!pm->resume(&d)&&!forced_suspend&&!forced_resume);
+ assert(!pm->suspend(&d)&&d.awake&&!pm->suspend_noirq(&d)&&!pm->resume_noirq(&d)&&!pm->resume(&d)&&!forced_suspend&&!noirq_resume&&!forced_resume);
+ // Firmware deep sleep powers off the SoC, so keep_live USB DARTs must save and restore in noirq.
  via_fw=true;d.awake=false;
- assert(!pm->suspend(&d)&&d.awake&&!pm->suspend_noirq(&d));
- assert(!pm->resume_noirq(&d)&&!pm->resume(&d)&&!forced_suspend&&!noirq_resume&&!forced_resume);
+ assert(!pm->suspend(&d)&&!d.awake&&pm->suspend_noirq(&d)==7&&forced_suspend==1);
+ assert(pm->resume_noirq(&d)==9&&noirq_resume==1&&!pm->resume(&d)&&!forced_resume);
  a.keep_live=false;
- assert(pm->suspend_noirq(&d)==7&&forced_suspend==1&&pm->resume_noirq(&d)==9&&noirq_resume==1);
+ assert(pm->suspend_noirq(&d)==7&&forced_suspend==2&&pm->resume_noirq(&d)==9&&noirq_resume==2);
  via_fw=false;
  assert(pm->suspend(&d)==7&&pm->resume(&d)==8);
  // S4 must restore even a marked DART from the image kernel, not retain the boot roots.

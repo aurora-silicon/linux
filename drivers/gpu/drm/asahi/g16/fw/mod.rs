@@ -77,3 +77,10 @@ impl FwAbi {
         }
     }
 }
+
+const _: () = {
+    assert!(matches!(FwAbi::V26B123G15S.ta().profile, work::ta::RegProfile::G15S));
+    assert!(matches!(FwAbi::V26B123G15C.ta().profile, work::ta::RegProfile::G15S));
+    assert!(!matches!(FwAbi::V25G83.ta().profile, work::ta::RegProfile::G15S));
+    assert!(!matches!(FwAbi::V26B123.ta().profile, work::ta::RegProfile::G15S));
+};
