@@ -1002,7 +1002,7 @@ impl AsahiPlatformDriver {
         let probe = g17::power_for_probe(pdev.as_ref())?;
         let res = regs::G17Resources::new(pdev)?;
         let id = res.get_g17_id()?;
-        // T6050 boards bind gpu,t6050, apple,agx-t6050, or apple,agx-g17s. Let the ID registers
+        // Every T6050 board binds gpu,t6050, apple,agx-t6050, or apple,agx-g17s. Let the ID registers
         // choose the configuration.
         let cfg = cfg.or_else(|| hw::t6050::config(&id)).ok_or_else(|| {
             dev_err!(pdev.as_ref(), "No M5 configuration for GPU variant {:#x} with {} dies\n",
