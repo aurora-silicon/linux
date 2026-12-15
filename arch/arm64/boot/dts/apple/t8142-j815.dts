@@ -117,13 +117,19 @@
 	status = "okay";
 };
 
-#include "t8142-j813-display.dtsi"
+#include "t8142-display.dtsi"
+
+/ {
+	aliases {
+		disp0-piodma = &disp0_piodma;
+	};
+};
 #include "t8142-j813-gpu.dtsi"
 #include "t8142-j813-peripherals.dtsi"
 #include "t8142-j813-j815.dtsi"
 #include "t8142-j813-usb.dtsi"
 #include "t8142-j813-usb4.dtsi"
-#include "t8142-j813-avd.dtsi"
+#include "t8142-avd.dtsi"
 #include "t8142-j813-isp.dtsi"
 #include "t8142-j813-n1.dtsi"
 #include "t8142-j813-audio.dtsi"
@@ -135,11 +141,7 @@
 		firmware-name = "apple/tpmtfw-j815.bin";
 		/* Touch states and path IDs decoded on this pad against macOS. */
 		apple,touch-states;
-		/*
-		 * Hand classes past 12 mm on two reports, any contact past 22 mm
-		 * at once (no finger on macOS passed 21 mm).
-		 */
-		apple,palm-tool-area = <1200 2200>;
+		apple,tool-resolution = <100>;
 	};
 };
 

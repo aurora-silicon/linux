@@ -114,12 +114,18 @@
 	status = "okay";
 };
 
-#include "t8142-j813-display.dtsi"
+#include "t8142-display.dtsi"
+
+/ {
+	aliases {
+		disp0-piodma = &disp0_piodma;
+	};
+};
 #include "t8142-j813-gpu.dtsi"
 #include "t8142-j813-peripherals.dtsi"
 #include "t8142-j813-j815.dtsi"
 #include "t8142-j813-usb.dtsi"
-#include "t8142-j813-avd.dtsi"
+#include "t8142-avd.dtsi"
 #include "t8142-j813-isp.dtsi"
 #include "t8142-j813-n1.dtsi"
 #include "t8142-j813-audio.dtsi"
@@ -189,8 +195,6 @@
 &mtp_hid {
 	multi-touch {
 		firmware-name = "apple/tpmtfw-j813.bin";
-		/* Palm classes flicker onto fingers for single reports. */
-		apple,palm-debounce;
 		/* The same touch states and path IDs as the J815's pad. */
 		apple,touch-states;
 	};
