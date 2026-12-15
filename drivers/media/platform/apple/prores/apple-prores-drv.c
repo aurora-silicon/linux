@@ -2298,7 +2298,7 @@ static irqreturn_t apr_irq(int irq, void *data)
 		cancel_delayed_work(&apr->watchdog);
 	spin_unlock(&apr->hw_lock);
 	if (hung)
-		mod_delayed_work(system_wq, &apr->watchdog, 0);
+		mod_delayed_work(system_percpu_wq, &apr->watchdog, 0);
 	apr_retire(apr, done, n);
 	if (held)
 		v4l2_m2m_job_finish(apr->m2m_dev, held->fh.m2m_ctx);
@@ -3777,7 +3777,7 @@ VISIBLE_IF_KUNIT void apr_unbind(struct apr_dev *apr)
 	mutex_lock(&apr->vdev_lock);
 	mutex_unlock(&apr->vdev_lock);
 	v4l2_m2m_suspend(apr->m2m_dev);
-	mod_delayed_work(system_wq, &apr->watchdog, 0);
+	mod_delayed_work(system_percpu_wq, &apr->watchdog, 0);
 	wait_event(apr->idle_wq, !atomic_read(&apr->outstanding));
 	/* A hung ring with no job left still gets its reset. */
 	flush_delayed_work(&apr->watchdog);
@@ -4125,7 +4125,7 @@ void apr_kunit_set_watchdog_state(struct apr_dev *apr, bool ring_ready,
 	apr->job_first = 0;
 	spin_unlock_irqrestore(&apr->hw_lock, flags);
 	if (arm_watchdog)
-		mod_delayed_work(system_wq, &apr->watchdog,
+		mod_delayed_work(system_percpu_wq, &apr->watchdog,
 				 msecs_to_jiffies(60000));
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_kunit_set_watchdog_state);
