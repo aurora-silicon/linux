@@ -1791,7 +1791,7 @@ mod tests {
     fn test_classic_mesh_renders_exclude_other_vms() {
         let slot = stamp_slot!(3);
         let ((plain, _), (mesh, last)) = (ok!(slot.push(false)), ok!(slot.push(false)));
-        let (mut tr, mut wait) = (fw::ClassicEngineTrack::new(), None);
+        let (mut tr, mut wait) = (ok!(fw::ClassicEngineTrack::new()), None);
         ok!(tr.claim_render(1, false));
         tr.note_render(1, &plain, false, false); tr.release_render(1, false);
         checks!(!tr.render_blockers(2, false, &mut wait), wait.is_none(),
@@ -1813,18 +1813,18 @@ mod tests {
             classic_initbm(2, false, 1, 2), !classic_initbm(2, false, 1, 1));
         let slot = stamp_slot!(3);
         let ((other, os), (prime, ps)) = (ok!(slot.push(false)), ok!(slot.push(false)));
-        let (mut tr, mut wait) = (fw::ClassicEngineTrack::new(), None);
+        let (mut tr, mut wait) = (ok!(fw::ClassicEngineTrack::new()), None);
         checks!(!tr.engine_busy(&mut wait), wait.is_none());
         ok!(tr.claim_render(2, false)); checks!(tr.engine_busy(&mut wait), wait.is_none());
         tr.note_render(2, &other, false, false); tr.release_render(2, false);
         checks!(tr.engine_busy(&mut wait), wait.is_some());
         let turn = fw::ClassicTurn { queue: 5, prio: 2 };
-        tr.hold_drain(turn, 1, wait.take(), 100);
+        tr.hold_drain(turn, wait.take(), 100);
         checks!(tr.drain_holder(6, 100), !tr.drain_holder(5, 100));
         eqs!(slot.retire_hardirq(os, 1) => 1);
         checks!(tr.drain_holder(6, 200), !tr.drain_holder(6, 200 + fw::CLASSIC_WAITER_GRACE_NS),
             !tr.engine_busy(&mut wait));
-        tr.hold_drain(turn, 1, None, 300); tr.release_drain(5); checks!(!tr.drain_holder(6, 300));
+        tr.hold_drain(turn, None, 300); tr.release_drain(5); checks!(!tr.drain_holder(6, 300));
         ok!(tr.claim_render(1, false));
         tr.note_render(1, &prime, false, true); tr.release_render(1, false);
         checks!(tr.initbm_blocker().is_some()); eqs!(slot.retire_hardirq(ps, 2) => 1);
@@ -3660,6 +3660,481 @@ mod tests {
             live(Some(true), 100, 100), !live(Some(true), 100, 100 + G));
     }
 
+    #[test]
+    fn test_classic_directed_wakeup_no_herd() {
+        use fw::{ClassicEngineTrack, ClassicTurn, ClassicWaitKind, CLASSIC_WAITER_GRACE_NS};
+        use kernel::dma_fence::{Fence, RawDmaFence};
+
+        let mut tr = ok!(ClassicEngineTrack::new());
+        let slot1 = stamp_slot!(1);
+        let (f1, _) = ok!(slot1.push(true));
+        ok!(tr.note_compute_for_test(1, f1.clone(), false));
+
+        // 8 queues (VMs 2..=9) wait behind VM 1's active compute fence.
+        let mut gates: [Option<Fence>; 8] = [const { None }; 8];
+        let mut now = 1_000_000u64;
+        for (i, slot) in gates.iter_mut().enumerate() {
+            let q = (i + 2) as u32;
+            let g = ok!(tr.register_waiter(
+                ClassicTurn { queue: q, prio: 1 },
+                q,
+                ClassicWaitKind::Compute { rt: false },
+                Some(f1.clone()),
+                now,
+            ));
+            checks!(!shim::fence_is_signaled(g.raw()), g.raw() != f1.raw());
+            *slot = Some(g);
+            now += 1_000;
+        }
+        eqs!(tr.waiter_count_for_test() => 8);
+        // Active fence still unsignaled -> 0 wakeups.
+        checks!(tr.take_next_wake(now).is_none());
+
+        // Retire f1: strictly ONE waiter (earliest FIFO, queue 2) wakes!
+        eqs!(slot1.retire_hardirq(1, 1) => 1);
+        let w2 = ok!(tr.take_next_wake(now));
+        eqs!(w2.raw() => ok!(gates[0].as_ref()).raw());
+        w2.signal();
+        checks!(shim::fence_is_signaled(ok!(gates[0].as_ref()).raw()));
+        for g in gates[1..].iter().flatten() {
+            checks!(!shim::fence_is_signaled(g.raw()));
+        }
+        // Second wake while queue 2 is inside its woken grace window wakes NOBODY.
+        checks!(tr.take_next_wake(now + 10_000).is_none());
+
+        // If queue 2 cancels/forgets without submitting, baton passes immediately to queue 3!
+        let (own, next) = tr.forget_waiter(2, now + 20_000);
+        checks!(own.is_none());
+        let w3 = ok!(next);
+        eqs!(w3.raw() => ok!(gates[1].as_ref()).raw());
+        w3.signal();
+        for g in gates[2..].iter().flatten() {
+            checks!(!shim::fence_is_signaled(g.raw()));
+        }
+
+        // A high-priority waiter (prio 0, queue 20) jumps ahead of prio-1 waiters (4..=9)
+        // once queue 3 expires past CLASSIC_WAITER_GRACE_NS.
+        let g_hi = ok!(tr.register_waiter(
+            ClassicTurn { queue: 20, prio: 0 },
+            20,
+            ClassicWaitKind::Compute { rt: false },
+            None,
+            now + 30_000,
+        ));
+        let later = now + 20_000 + CLASSIC_WAITER_GRACE_NS;
+        let w_hi = ok!(tr.take_next_wake(later));
+        eqs!(w_hi.raw() => g_hi.raw());
+        w_hi.signal();
+
+        // Non-mesh render concurrency: VM 30 active non-mesh render lets VM 31 non-mesh
+        // render wake while compute waiters stay asleep.
+        let mut drained: [Option<Fence>; 16] = [const { None }; 16];
+        let _ = tr.drain_all_gates(&mut drained);
+        let slot_r = stamp_slot!(2);
+        let (fr, _) = ok!(slot_r.push(false));
+        ok!(tr.note_render_for_test(30, fr.clone(), false, false));
+        let g_comp = ok!(tr.register_waiter(
+            ClassicTurn { queue: 32, prio: 1 },
+            32,
+            ClassicWaitKind::Compute { rt: false },
+            None,
+            later + 2_000,
+        ));
+        let g_rend = ok!(tr.register_waiter(
+            ClassicTurn { queue: 31, prio: 1 },
+            31,
+            ClassicWaitKind::Render { mesh: false, initbm: false },
+            None,
+            later + 3_000,
+        ));
+        let w_r = ok!(tr.take_next_wake(later + 4_000));
+        eqs!(w_r.raw() => g_rend.raw());
+        w_r.signal();
+        checks!(
+            !shim::fence_is_signaled(g_comp.raw()),
+            shim::fence_is_signaled(g_rend.raw())
+        );
+        eqs!(slot_r.retire_hardirq(1, 1) => 1);
+    }
+
+    #[test]
+    fn test_classic_waiter_broadcast_fallback() {
+        use fw::{ClassicEngineTrack, ClassicTurn, ClassicWaitKind};
+        use kernel::dma_fence::{Fence, RawDmaFence};
+
+        let mut tr = ok!(ClassicEngineTrack::new());
+        let slot1 = stamp_slot!(3);
+        let (f1, _) = ok!(slot1.push(true));
+        ok!(tr.note_compute_for_test(1, f1.clone(), false));
+
+        // 8 waiters + an initbm drain holder, all blocked behind unsignaled f1.
+        let mut gates: [Option<Fence>; 8] = [const { None }; 8];
+        tr.hold_drain(ClassicTurn { queue: 10, prio: 1 }, Some(f1.clone()), 1_000);
+        for (i, slot) in gates.iter_mut().enumerate() {
+            let q = (i + 10) as u32;
+            let g = ok!(tr.register_waiter(
+                ClassicTurn { queue: q, prio: 1 },
+                q,
+                ClassicWaitKind::Compute { rt: false },
+                None,
+                1_000 + i as u64,
+            ));
+            checks!(!shim::fence_is_signaled(g.raw()));
+            *slot = Some(g);
+        }
+        eqs!(tr.waiter_count_for_test() => 8);
+
+        // Simulate reset / error / S2R / shutdown broadcast while f1 is still unsignaled.
+        let mut total = 0usize;
+        loop {
+            let mut batch: [Option<Fence>; 4] = [const { None }; 4];
+            let n = tr.drain_all_gates(&mut batch);
+            for f in batch[..n].iter().flatten() {
+                f.signal();
+            }
+            total += n;
+            if n < batch.len() { break; }
+        }
+        eqs!(total => 8, tr.waiter_count_for_test() => 0);
+        checks!(!tr.drain_holder(99, 2_000));
+        for g in gates.iter().flatten() {
+            checks!(shim::fence_is_signaled(g.raw()));
+        }
+        eqs!(slot1.retire_hardirq(1, 1) => 1);
+    }
+
+    #[test]
+    fn test_classic_grace_expiry_when_idle() {
+        use fw::{ClassicEngineTrack, ClassicTurn, ClassicWaitKind, CLASSIC_WAITER_GRACE_NS};
+        use kernel::dma_fence::{Fence, RawDmaFence};
+
+        let mut tr = ok!(ClassicEngineTrack::new());
+        let slot1 = stamp_slot!(4);
+        let (f1, _) = ok!(slot1.push(true));
+        ok!(tr.note_compute_for_test(1, f1.clone(), false));
+
+        let now = 10_000_000u64;
+        let g2 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 2, prio: 1 },
+            2,
+            ClassicWaitKind::Compute { rt: false },
+            Some(f1.clone()),
+            now,
+        ));
+        let g3 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 3, prio: 1 },
+            3,
+            ClassicWaitKind::Compute { rt: false },
+            Some(f1.clone()),
+            now + 1_000,
+        ));
+        // While fence f1 is in flight, sleeping waiters exist but no grace timer is needed.
+        checks!(tr.has_pending_waiters(), tr.next_grace_delay_ns(now + 2_000).is_none());
+
+        // Hardware drains to in_flight == 0: Q2 wakes, Q3 sleeps behind Q2's grace window.
+        eqs!(slot1.retire_hardirq(1, 1) => 1);
+        let mut wakes: [Option<Fence>; 8] = [const { None }; 8];
+        let t1 = now + 5_000;
+        let (n, delay) = tr.take_next_wakes(t1, &mut wakes);
+        eqs!(n => 1, delay => Some(CLASSIC_WAITER_GRACE_NS));
+        let w2 = ok!(wakes[0].take());
+        eqs!(w2.raw() => g2.raw());
+        w2.signal();
+        checks!(
+            shim::fence_is_signaled(g2.raw()),
+            !shim::fence_is_signaled(g3.raw()),
+            tr.has_pending_waiters()
+        );
+
+        // Mid-grace: Q2 still live, Q3 stays asleep and timer predicate reports remaining grace.
+        let half = t1 + CLASSIC_WAITER_GRACE_NS / 2;
+        let (n, delay) = tr.take_next_wakes(half, &mut wakes);
+        eqs!(n => 0, delay => Some(CLASSIC_WAITER_GRACE_NS - CLASSIC_WAITER_GRACE_NS / 2));
+        checks!(!shim::fence_is_signaled(g3.raw()), tr.has_pending_waiters());
+
+        // Once now >= Q2.since + CLASSIC_WAITER_GRACE_NS while in_flight == 0, Q3 wakes and
+        // no sleeping waiters remain so the timer stops cleanly.
+        let exp = t1 + CLASSIC_WAITER_GRACE_NS;
+        let (n, delay) = tr.take_next_wakes(exp, &mut wakes);
+        eqs!(n => 1, delay => None);
+        let w3 = ok!(wakes[0].take());
+        eqs!(w3.raw() => g3.raw());
+        w3.signal();
+        checks!(
+            shim::fence_is_signaled(g3.raw()),
+            !tr.has_pending_waiters(),
+            tr.next_grace_delay_ns(exp).is_none()
+        );
+        let (own, n, delay) = tr.forget_waiter_batch(3, exp + 1_000, &mut wakes);
+        checks!(own.is_none());
+        eqs!(n => 0, delay => None, tr.waiter_count_for_test() => 0);
+
+        // Same idle grace-expiry path for a woken initbm drain_for holder.
+        let slot2 = stamp_slot!(5);
+        let (f2, _) = ok!(slot2.push(false));
+        ok!(tr.note_render_for_test(1, f2.clone(), false, false));
+        let t2 = exp + 10_000;
+        let initbm_turn = ClassicTurn { queue: 10, prio: 1 };
+        tr.hold_drain(initbm_turn, Some(f2.clone()), t2);
+        let g_initbm = ok!(tr.register_waiter(
+            initbm_turn,
+            10,
+            ClassicWaitKind::Render { mesh: false, initbm: true },
+            Some(f2.clone()),
+            t2,
+        ));
+        let g4 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 11, prio: 1 },
+            11,
+            ClassicWaitKind::Compute { rt: false },
+            None,
+            t2 + 500,
+        ));
+        eqs!(slot2.retire_hardirq(1, 1) => 1);
+        let t3 = t2 + 1_000;
+        let (n, delay) = tr.take_next_wakes(t3, &mut wakes);
+        eqs!(n => 1, delay => Some(CLASSIC_WAITER_GRACE_NS));
+        let wi = ok!(wakes[0].take());
+        eqs!(wi.raw() => g_initbm.raw());
+        wi.signal();
+        checks!(!shim::fence_is_signaled(g4.raw()), tr.has_pending_waiters());
+
+        let (n, delay) = tr.take_next_wakes(t3 + CLASSIC_WAITER_GRACE_NS, &mut wakes);
+        eqs!(n => 1, delay => None);
+        let w4 = ok!(wakes[0].take());
+        eqs!(w4.raw() => g4.raw());
+        w4.signal();
+        checks!(
+            shim::fence_is_signaled(g4.raw()),
+            !tr.has_pending_waiters(),
+            !tr.drain_holder(99, t3 + CLASSIC_WAITER_GRACE_NS)
+        );
+    }
+
+    #[test]
+    fn test_classic_reblock_baton_pass() {
+        use fw::{ClassicEngineTrack, ClassicTurn, ClassicWaitKind, CLASSIC_WAITER_GRACE_NS};
+        use kernel::dma_fence::{Fence, RawDmaFence};
+
+        let mut tr = ok!(ClassicEngineTrack::new());
+        let mut wakes: [Option<Fence>; 8] = [const { None }; 8];
+
+        // 1. ClassicSlot re-block: woken Q2 forgets and wakes Q3 immediately without grace wait.
+        let slot1 = stamp_slot!(6);
+        let (f1, _) = ok!(slot1.push(true));
+        ok!(tr.note_compute_for_test(1, f1.clone(), false));
+        let now = 20_000_000u64;
+        let g2 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 2, prio: 1 },
+            2,
+            ClassicWaitKind::Render { mesh: false, initbm: false },
+            Some(f1.clone()),
+            now,
+        ));
+        let g3 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 3, prio: 1 },
+            3,
+            ClassicWaitKind::Compute { rt: false },
+            Some(f1.clone()),
+            now + 1_000,
+        ));
+        eqs!(slot1.retire_hardirq(1, 1) => 1);
+        let (n, delay) = tr.take_next_wakes(now + 2_000, &mut wakes);
+        eqs!(n => 1, delay => Some(CLASSIC_WAITER_GRACE_NS));
+        let w2 = ok!(wakes[0].take());
+        eqs!(w2.raw() => g2.raw());
+        w2.signal();
+        checks!(!shim::fence_is_signaled(g3.raw()));
+
+        let (own, n, delay) = tr.forget_waiter_batch(2, now + 3_000, &mut wakes);
+        checks!(own.is_none());
+        eqs!(n => 1, delay => None);
+        let w3 = ok!(wakes[0].take());
+        eqs!(w3.raw() => g3.raw());
+        w3.signal();
+        checks!(shim::fence_is_signaled(g3.raw()), !tr.has_pending_waiters());
+        let _ = tr.forget_waiter_batch(3, now + 4_000, &mut wakes);
+
+        // 2. vm_pipe_blocker re-block: woken Q20 (VM 2, pipe_b) hits same-VM pipe limit and
+        //    immediately passes the baton to sleeping Q21 (VM 2, pipe_a).
+        let slot_a = stamp_slot!(7);
+        let (f_other, _) = ok!(slot_a.push(true));
+        ok!(tr.note_compute_for_test(1, f_other.clone(), false));
+        let g20 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 20, prio: 1 },
+            2,
+            ClassicWaitKind::Compute { rt: false },
+            Some(f_other.clone()),
+            now + 10_000,
+        ));
+        let g21 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 21, prio: 1 },
+            2,
+            ClassicWaitKind::Compute { rt: false },
+            Some(f_other.clone()),
+            now + 11_000,
+        ));
+        eqs!(slot_a.retire_hardirq(1, 1) => 1);
+        let (n, _) = tr.take_next_wakes(now + 12_000, &mut wakes);
+        eqs!(n => 1);
+        let w20 = ok!(wakes[0].take());
+        eqs!(w20.raw() => g20.raw());
+        w20.signal();
+        checks!(!shim::fence_is_signaled(g21.raw()));
+
+        let slot_pipe = stamp_slot!(8);
+        let (f_pipe_a, _) = ok!(slot_pipe.push(true));
+        let pipe_a = shim::fence_context_seqno(f_pipe_a.raw()).0;
+        let pipe_b = pipe_a.wrapping_add(1);
+        ok!(tr.note_compute_for_test(2, f_pipe_a.clone(), false));
+        let local = ok!(tr.compute_local_blocker(2, pipe_b, false, 1));
+        eqs!(ok!(local).raw() => f_pipe_a.raw());
+        let (own, n, delay) = tr.forget_waiter_batch(20, now + 13_000, &mut wakes);
+        checks!(own.is_none());
+        eqs!(n => 1, delay => None);
+        let w21 = ok!(wakes[0].take());
+        eqs!(w21.raw() => g21.raw());
+        w21.signal();
+        checks!(shim::fence_is_signaled(g21.raw()), !tr.has_pending_waiters());
+        eqs!(slot_pipe.retire_hardirq(1, 1) => 1);
+        let _ = tr.forget_waiter_batch(21, now + 14_000, &mut wakes);
+
+        // 3. rt_compute_blocker re-block: woken Q40 (VM 4, RT) hits same-VM non-RT compute
+        //    and immediately passes the baton to sleeping Q41 (VM 4, non-RT).
+        let slot_b = stamp_slot!(9);
+        let (f_other2, _) = ok!(slot_b.push(true));
+        ok!(tr.note_compute_for_test(1, f_other2.clone(), false));
+        let g40 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 40, prio: 1 },
+            4,
+            ClassicWaitKind::Compute { rt: true },
+            Some(f_other2.clone()),
+            now + 20_000,
+        ));
+        let g41 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 41, prio: 1 },
+            4,
+            ClassicWaitKind::Compute { rt: false },
+            Some(f_other2.clone()),
+            now + 21_000,
+        ));
+        eqs!(slot_b.retire_hardirq(1, 1) => 1);
+        let (n, _) = tr.take_next_wakes(now + 22_000, &mut wakes);
+        eqs!(n => 1);
+        let w40 = ok!(wakes[0].take());
+        eqs!(w40.raw() => g40.raw());
+        w40.signal();
+        checks!(!shim::fence_is_signaled(g41.raw()));
+
+        let slot_rt = stamp_slot!(10);
+        let (f_non_rt, _) = ok!(slot_rt.push(true));
+        ok!(tr.note_compute_for_test(4, f_non_rt.clone(), false));
+        let local_rt = ok!(tr.compute_local_blocker(4, pipe_b, true, 1));
+        eqs!(ok!(local_rt).raw() => f_non_rt.raw());
+        let (own, n, delay) = tr.forget_waiter_batch(40, now + 23_000, &mut wakes);
+        checks!(own.is_none());
+        eqs!(n => 1, delay => None);
+        let w41 = ok!(wakes[0].take());
+        eqs!(w41.raw() => g41.raw());
+        w41.signal();
+        checks!(shim::fence_is_signaled(g41.raw()), !tr.has_pending_waiters());
+        eqs!(slot_rt.retire_hardirq(1, 1) => 1);
+    }
+
+    #[test]
+    fn test_classic_concurrent_non_mesh_render_batch_wake() {
+        use fw::{ClassicEngineTrack, ClassicTurn, ClassicWaitKind, CLASSIC_WAITER_GRACE_NS};
+        use kernel::dma_fence::{Fence, RawDmaFence};
+
+        let mut tr = ok!(ClassicEngineTrack::new());
+        let slot1 = stamp_slot!(11);
+        let (f1, _) = ok!(slot1.push(true));
+        ok!(tr.note_compute_for_test(1, f1.clone(), false));
+
+        let now = 30_000_000u64;
+        let g2 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 2, prio: 1 },
+            2,
+            ClassicWaitKind::Render { mesh: false, initbm: false },
+            Some(f1.clone()),
+            now,
+        ));
+        let g3 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 3, prio: 1 },
+            3,
+            ClassicWaitKind::Compute { rt: false },
+            Some(f1.clone()),
+            now + 1_000,
+        ));
+        let g4 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 4, prio: 1 },
+            4,
+            ClassicWaitKind::Render { mesh: false, initbm: false },
+            Some(f1.clone()),
+            now + 2_000,
+        ));
+        let g5 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 5, prio: 1 },
+            5,
+            ClassicWaitKind::Render { mesh: true, initbm: false },
+            Some(f1.clone()),
+            now + 3_000,
+        ));
+        let g6 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 6, prio: 1 },
+            6,
+            ClassicWaitKind::Render { mesh: false, initbm: false },
+            Some(f1.clone()),
+            now + 4_000,
+        ));
+
+        // Retiring f1 wakes all 3 compatible non-mesh renders in one shot while keeping
+        // conflicting compute (Q3) and mesh render (Q5) asleep.
+        eqs!(slot1.retire_hardirq(1, 1) => 1);
+        let mut wakes: [Option<Fence>; 8] = [const { None }; 8];
+        let t1 = now + 10_000;
+        let (n, delay) = tr.take_next_wakes(t1, &mut wakes);
+        eqs!(n => 3, delay => Some(CLASSIC_WAITER_GRACE_NS));
+        eqs!(
+            ok!(wakes[0].as_ref()).raw() => g2.raw(),
+            ok!(wakes[1].as_ref()).raw() => g4.raw(),
+            ok!(wakes[2].as_ref()).raw() => g6.raw()
+        );
+        for f in wakes[..n].iter_mut().filter_map(Option::take) {
+            f.signal();
+        }
+        checks!(
+            shim::fence_is_signaled(g2.raw()),
+            shim::fence_is_signaled(g4.raw()),
+            shim::fence_is_signaled(g6.raw()),
+            !shim::fence_is_signaled(g3.raw()),
+            !shim::fence_is_signaled(g5.raw()),
+            tr.has_pending_waiters()
+        );
+
+        // Once the render grace expires, strictly ONE exclusive waiter (Q3) wakes; Q5 sleeps.
+        let t2 = t1 + CLASSIC_WAITER_GRACE_NS;
+        let (n, delay) = tr.take_next_wakes(t2, &mut wakes);
+        eqs!(n => 1, delay => Some(CLASSIC_WAITER_GRACE_NS));
+        let w3 = ok!(wakes[0].take());
+        eqs!(w3.raw() => g3.raw());
+        w3.signal();
+        checks!(
+            shim::fence_is_signaled(g3.raw()),
+            !shim::fence_is_signaled(g5.raw()),
+            tr.has_pending_waiters()
+        );
+
+        // Passing baton from Q3 wakes Q5 and clears all pending waiters.
+        let (own, n, delay) = tr.forget_waiter_batch(3, t2 + 1_000, &mut wakes);
+        checks!(own.is_none());
+        eqs!(n => 1, delay => None);
+        let w5 = ok!(wakes[0].take());
+        eqs!(w5.raw() => g5.raw());
+        w5.signal();
+        checks!(shim::fence_is_signaled(g5.raw()), !tr.has_pending_waiters());
+    }
+
     #[test] fn test_m5_install_never_waits_in_kick() {
         use queue::{consume_wait as wait, ConsumeWait as W};
         const B: u64 = 1_000_000;
@@ -4524,6 +4999,87 @@ mod tests {
             checks!(slot.needs_rescan(s2, t + 750_000), !slot.needs_rescan(s2, t + 800_000));
             eqs!(slot.retire_hardirq(s3, 1) => 1);
         }
+    }
+    #[test]
+    fn test_active_slot_mask() {
+        let mask = fw::ActiveSlotMask::new();
+        checks!(mask.is_empty(), mask.snapshot().is_empty());
+        eqs!(mask.snapshot().iter().count() => 0);
+
+        for slot in [0u32, 63, 64, 127] {
+            mask.set(slot);
+        }
+        // Out-of-range indices must be ignored safely.
+        mask.set(chip::MAX_QIDS);
+        mask.set(u32::MAX);
+        checks!(!mask.is_empty());
+
+        let mut got = [0usize; 4];
+        let mut n = 0usize;
+        for idx in mask.snapshot().iter() {
+            got[n] = idx;
+            n += 1;
+        }
+        eqs!(n => 4, got => [0, 63, 64, 127]);
+
+        // Skip-mask across both 64-bit words.
+        let skip = (1u128 << 0) | (1u128 << 64);
+        let mut rem = [0usize; 4];
+        let mut rn = 0usize;
+        for idx in mask.snapshot_without_u128(skip).iter() {
+            rem[rn] = idx;
+            rn += 1;
+        }
+        eqs!(rn => 2, rem[..2] => [63, 127]);
+
+        // Clear/wrap/re-set across word boundary and verify empty state.
+        for slot in [0u32, 63, 64, 127] {
+            mask.clear(slot);
+        }
+        checks!(mask.is_empty(), mask.snapshot().is_empty());
+        mask.set(127);
+        mask.set(0);
+        mask.clear(127);
+        let mut wrapped = [0usize; 2];
+        let mut wn = 0usize;
+        for idx in mask.snapshot().iter() {
+            wrapped[wn] = idx;
+            wn += 1;
+        }
+        eqs!(wn => 1, wrapped[0] => 0);
+        mask.clear(0);
+        checks!(mask.is_empty());
+    }
+    #[test]
+    fn test_stamp_rescan_backoff() {
+        use core::sync::atomic::AtomicU32;
+
+        eqs!(
+            fw::STAMP_RESCAN_NS => 8_000,
+            fw::STAMP_RESCAN_STEPS_NS => [8_000, 20_000, 50_000],
+            fw::syncobj_wait_hint_ms(false, false) => fw::SYNCOBJ_WAIT_HINT_SHORT_MS,
+            fw::syncobj_wait_hint_ms(true, false) => fw::SYNCOBJ_WAIT_HINT_LONG_MS,
+            fw::syncobj_wait_hint_ms(false, true) => fw::SYNCOBJ_WAIT_HINT_LONG_MS,
+            fw::syncobj_wait_hint_ms(true, true) => fw::SYNCOBJ_WAIT_HINT_LONG_MS
+        );
+
+        let step = AtomicU32::new(0);
+        // No progress escalates 8 -> 20 -> 50 -> 50 us.
+        eqs!(
+            fw::next_stamp_rescan_ns(&step, true, false) => 20_000,
+            fw::next_stamp_rescan_ns(&step, true, false) => 50_000,
+            fw::next_stamp_rescan_ns(&step, true, false) => 50_000
+        );
+        // Progress resets immediately back to the 8 us step.
+        eqs!(
+            fw::next_stamp_rescan_ns(&step, true, true) => 8_000,
+            fw::next_stamp_rescan_ns(&step, true, false) => 20_000
+        );
+        // Clearing lag stops the timer and resets step to 0.
+        eqs!(
+            fw::next_stamp_rescan_ns(&step, false, false) => 0,
+            fw::next_stamp_rescan_ns(&step, true, false) => 20_000
+        );
     }
     #[test]
     fn test_fw_wait_timeline_leaves() {
