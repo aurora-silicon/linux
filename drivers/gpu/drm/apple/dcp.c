@@ -13691,6 +13691,25 @@ static bool dcp_ext_idle_failed_dark(struct apple_dcp *dcp)
 	return dcp_ext_idle_failed_dark_locked(dcp);
 }
 
+static bool dcp_v27_ext_idle_dark_locked(struct apple_dcp *dcp)
+{
+	lockdep_assert_held(&dcp->ext_idle_lock);
+	return dcp->hw.external_processor &&
+	       dcp->ext_idle_state == DCP_EXT_IDLE_OFF &&
+	       dcp->ext_idle_v27 &&
+	       dcp->ext_idle_domains_off &&
+	       dcp->ext_idle_power == DCP_EXT_POWER_OFF &&
+	       READ_ONCE(dcp->s2r_fw_down);
+}
+
+static bool dcp_v27_ext_idle_dark(struct apple_dcp *dcp)
+{
+	if (!dcp || !dcp->ext_idle_initialized)
+		return false;
+	guard(mutex)(&dcp->ext_idle_lock);
+	return dcp_v27_ext_idle_dark_locked(dcp);
+}
+
 /*
  * A DPTX call that timed out is still the firmware's: a connect to a dock
  * whose sink never comes up gives up on validate_connection or
@@ -15132,11 +15151,12 @@ static void dcp_ext_idle_close(struct apple_dcp *dcp, bool wake)
 }
 
 /*
- * Disarm and drain idle work before system suspend, and bring an idle-gated
- * pipe back up so DART PM never accesses registers while the display domains
- * are powered off.
+ * Disarm and drain idle work before system suspend. When @keep_v27_dark is set
+ * (V27 firmware deep sleep), an external DCP already powered off by V27 idle
+ * gating keeps its firmware stopped, domains off, and DARTs power-dark across
+ * the sleep instead of waking only to be stopped again.
  */
-static int dcp_ext_idle_suspend(struct apple_dcp *dcp)
+static int __dcp_ext_idle_suspend(struct apple_dcp *dcp, bool keep_v27_dark)
 {
 	if (!dcp || !dcp->ext_idle_initialized)
 		return 0;
@@ -15145,8 +15165,11 @@ static int dcp_ext_idle_suspend(struct apple_dcp *dcp)
 	cancel_delayed_work_sync(&dcp->ext_idle_wq);
 
 	guard(mutex)(&dcp->ext_idle_lock);
-	if (dcp->ext_idle_state == DCP_EXT_IDLE_OFF)
+	if (dcp->ext_idle_state == DCP_EXT_IDLE_OFF) {
+		if (keep_v27_dark && dcp_v27_ext_idle_dark_locked(dcp))
+			return 0;
 		return dcp_ext_idle_wake_locked(dcp);
+	}
 	/* Host stop needs every T6041 external pipe accessible. */
 	if (dcp->t6041_ext_idle && dcp->ext_idle_state == DCP_EXT_IDLE_FAILED)
 		return dcp->ext_idle_err ?: -EIO;
@@ -15155,6 +15178,11 @@ static int dcp_ext_idle_suspend(struct apple_dcp *dcp)
 	if (dcp->ext_idle_domains_off || dcp->ext_idle_power != DCP_EXT_POWER_ON)
 		return dcp->ext_idle_err ?: -EIO;
 	return 0;
+}
+
+static int dcp_ext_idle_suspend(struct apple_dcp *dcp)
+{
+	return __dcp_ext_idle_suspend(dcp, false);
 }
 
 void dcp_ext_idle_kick(struct apple_dcp *dcp)
