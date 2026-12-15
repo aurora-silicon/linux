@@ -7824,8 +7824,8 @@ impl Firmware {
             CL_PIPE_SCRATCH_BYTES, false, classic_cgraph_pte,
         )?;
         let cring = self.alloc_fw_obj_coherent_fw_cached_nosync(PAGE_SIZE)?;
-        let work_obj =
-            self.alloc_fw_obj_with_lower_fw_cached_nosync(CL_WORK_TOTAL_BYTES, work_gva)?;
+        /* Keep compute work_obj uncached: host reads firmware ticks at +0x7ec (#5487). */
+        let work_obj = self.alloc_fw_obj_with_lower_nosync(CL_WORK_TOTAL_BYTES, work_gva)?;
         self.sync_and_tlbi_fw();
         let base = fw_scratch.gpu_va;
         let threshold_va = base + CL_THRESHOLD_OFF as u64;
