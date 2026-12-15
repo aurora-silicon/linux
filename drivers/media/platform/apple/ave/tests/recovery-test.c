@@ -191,6 +191,16 @@ static void sleep_guarantees(void)
 	assert(!ave_suspend(&dev));
 	assert(ave.fw_state == AVE_FW_HALTED && resumes == 3);
 	assert(!ave_resume(&dev) && resumes == 4);
+
+	/* Registered MCTF m2m device suspends, rolls back, and resumes too. */
+	ave.mctf_m2m = (void *)1;
+	ave.fw_state = AVE_FW_RECOVERING;
+	assert(ave_suspend(&dev) == -EBUSY);
+	assert(suspends == 6 && resumes == 6);
+	ave.fw_state = AVE_FW_RUNNING;
+	assert(!ave_suspend(&dev));
+	assert(suspends == 8 && resumes == 6);
+	assert(!ave_resume(&dev) && resumes == 8);
 }
 
 static void recovery_failures(void)
@@ -279,6 +289,50 @@ static void restore_data(void)
 	assert(!ave_fw_restore_data(&ave) && !ave.data_dirty);
 	assert(!memcmp(live, pristine, sizeof(live)));
 	assert(!ave_fw_restore_data(&ave));
+}
+
+static void restart_after_scratch_halt(void)
+{
+	static const struct ave_fw_transport transport = { .scratch_halt = true };
+	static const struct ave_fw_abi abi = { .transport = &transport };
+	static const struct ave_fw_layout layout = { .abi = &abi };
+	struct ave_session *sess;
+
+	init();
+	ave.layout = &layout;
+	writel(AVE_COPROC_BOOT_ARG_VALUE, ave.coproc + regs.boot_arg);
+	mutex_lock(&ave.hw_lock);
+	assert(!ave_fw_prepare_restart(&ave)); /* First boot. */
+	mutex_unlock(&ave.hw_lock);
+
+	sess = calloc(1, sizeof(*sess));
+	assert(sess);
+	sess->handed = true;
+	sess->hdr.cpu = (void *)1;
+	ctx[0].sess = sess;
+	ave_sess_destroy(&ctx[0]);
+	ave.fw_ever_ran = true;
+	ave.fw_state = AVE_FW_HALTED;
+	writel(AVE_BOOT_MAGIC, ave.mbox + AVE_MBOX_SCRATCH(0));
+	writel(0, ave.coproc + regs.ctrl);
+	assert(!ave_runtime_resume(&dev));
+
+	/* Consumer resumed but shared power never went away. */
+	mutex_lock(&ave.hw_lock);
+	assert(ave_fw_prepare_restart(&ave) == -EAGAIN);
+	assert(!freed && ave.failed_sessions == sess);
+	assert(readl(ave.mbox + AVE_MBOX_SCRATCH(0)) == AVE_BOOT_MAGIC);
+	mutex_unlock(&ave.hw_lock);
+
+	assert(!ave_runtime_suspend(&dev));
+	writel(0, ave.coproc + regs.boot_arg);
+	power_seen = true;
+	assert(!ave_runtime_resume(&dev));
+	mutex_lock(&ave.hw_lock);
+	assert(!ave_fw_prepare_restart(&ave));
+	assert(freed == 1 && !ave.failed_sessions);
+	assert(!readl(ave.mbox + AVE_MBOX_SCRATCH(0)));
+	mutex_unlock(&ave.hw_lock);
 }
 
 static void strict_6070_recovery(void)
@@ -860,6 +914,7 @@ int main(void)
 	failed_submission();
 	failed_start();
 	strict_6070_recovery();
+	restart_after_scratch_halt();
 	buffer_failure();
 	sleep_guarantees();
 	recovery_failures();

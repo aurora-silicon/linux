@@ -96,6 +96,7 @@ struct dcp_hdcp {
 	bool dev_begun;
 	bool closed;
 	bool cancel;
+	bool stopping;
 	/* DCP was told @session is encrypted, and offers no other until it closes it. */
 	bool authed;
 	/* From a deep sleep's prepare to its complete: no session is taken. */
@@ -585,7 +586,8 @@ static void dcp_hdcp_run(struct dcp_hdcp *h)
 	/* Only a session the policy took, on its generation. */
 	if (h->link.state != DCP_HDCP_AUTH || h->link.generation != gen) {
 		mutex_unlock(&h->lock);
-		afk_service_put(relay);
+		if (relay)
+			afk_service_put(relay);
 		return;
 	}
 	mutex_unlock(&h->lock);
@@ -736,18 +738,20 @@ static void dcp_hdcp_queue(struct dcp_hdcp *h, struct apple_epic_service *servic
 {
 	struct apple_epic_service *pinned = afk_service_get(service);
 	unsigned long flags;
-	bool full;
+	bool full, stopping;
 
 	if (!pinned)
 		return;
 	spin_lock_irqsave(&h->svc_lock, flags);
-	full = h->q_head - h->q_tail >= DCP_HDCP_QUEUE;
-	if (!full)
+	stopping = h->stopping;
+	full = !stopping && h->q_head - h->q_tail >= DCP_HDCP_QUEUE;
+	if (!stopping && !full)
 		h->queue[h->q_head++ % DCP_HDCP_QUEUE] =
 			(struct dcp_hdcp_event){ op, pinned };
 	spin_unlock_irqrestore(&h->svc_lock, flags);
-	if (full) {
-		dev_warn_ratelimited(h->dcp->dev, "HDCP: session event %#x dropped\n", op);
+	if (stopping || full) {
+		if (full)
+			dev_warn_ratelimited(h->dcp->dev, "HDCP: session event %#x dropped\n", op);
 		afk_service_put(pinned);
 		return;
 	}
@@ -1306,9 +1310,21 @@ void dcp_hdcp_fini(struct apple_dcp *dcp)
 		return;
 	spin_lock_irqsave(&h->svc_lock, flags);
 	h->cancel = true;
+	h->stopping = true;
 	spin_unlock_irqrestore(&h->svc_lock, flags);
 	wake_up_all(&h->ev_wq);
 	disable_work_sync(&h->event_work);
+	for (;;) {
+		struct apple_epic_service *ev_srv = NULL;
+
+		spin_lock_irqsave(&h->svc_lock, flags);
+		if (h->q_head != h->q_tail)
+			ev_srv = h->queue[h->q_tail++ % DCP_HDCP_QUEUE].service;
+		spin_unlock_irqrestore(&h->svc_lock, flags);
+		if (!ev_srv)
+			break;
+		afk_service_put(ev_srv);
+	}
 	disable_work_sync(&h->teardown_work);
 	disable_delayed_work_sync(&h->reauth_work);
 	disable_work_sync(&h->prop_work);
