@@ -18,11 +18,6 @@
 	model = "Apple MacBook Air (13-inch, M3, 2024)";
 };
 
-/* CPU memory floor, class 0x25 at 4 and 0x21 at 2: CPU copy 21 -> 92 GB/s. */
-&pmp_report {
-	apple,cpu-memory-floor = <0x21 2 0x25 4>;
-};
-
 &dcp {
 	panel: panel {
 		compatible = "apple,panel-j613", "apple,panel";
@@ -149,19 +144,6 @@
 	apple,rtkit-keep-running;
 };
 
-/* SWDF/SWUF can stay busy without end on these controllers. */
-&hpm0 {
-	apple,no-data-role-swap;
-};
-
-&hpm1 {
-	apple,no-data-role-swap;
-};
-
-&hpm5 {
-	apple,no-data-role-swap;
-};
-
 /* Through full sleeps and wakes: deep sleep by default. */
 &sleep {
 	apple,sleep-tested;
@@ -178,6 +160,11 @@
  * The route stays disabled here, like dcpext's: the display gate enables it
  * together with dcpext. The front connector has one endpoint per pipeline
  * that can drive it, as on the M1 Pro/Max laptops.
+ *
+ * The phys below make the panel's DCP a consumer of atcphy1 on every
+ * firmware, also where the route stays disabled: the panel probes after the
+ * ATC PHY, and a kernel without PHY_APPLE_ATC makes it wait for the
+ * deferred-probe timeout.
  */
 &dcp {
 	phys = <&atcphy1 PHY_TYPE_DP>;
@@ -225,3 +212,5 @@
 		};
 	};
 };
+
+#include "macbook-air-13-camera-cutout.dtsi"

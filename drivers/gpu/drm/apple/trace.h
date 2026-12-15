@@ -247,6 +247,27 @@ TRACE_EVENT(iomfb_push,
 		      __get_str(devname), __get_str(name), __entry->context,
 		      __entry->offset, __entry->depth));
 
+TRACE_EVENT(dcp_capture_indicator,
+	TP_PROTO(struct apple_dcp *dcp, unsigned int generation, unsigned int mask,
+		 bool presented),
+	TP_ARGS(dcp, generation, mask, presented),
+	TP_STRUCT__entry(
+		__string(devname, dev_name(dcp->dev))
+		__field(unsigned int, generation)
+		__field(unsigned int, mask)
+		__field(bool, presented)
+	),
+	TP_fast_assign(
+		__assign_str(devname);
+		__entry->generation = generation;
+		__entry->mask = mask;
+		__entry->presented = presented;
+	),
+	TP_printk("%s: %s generation=%u mask=%#x", __get_str(devname),
+		  __entry->presented ? "present" : "request", __entry->generation,
+		  __entry->mask)
+);
+
 TRACE_EVENT(iomfb_swap_submit,
 	    TP_PROTO(struct apple_dcp *dcp, u32 swap_id),
 	    TP_ARGS(dcp, swap_id),
