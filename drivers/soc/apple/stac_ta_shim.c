@@ -139,8 +139,8 @@ static void sep_ta_report(void *ctx, struct apple_ta_device *ta, u8 id,
 		}
 		spin_unlock_irqrestore(&sep_ta_bio.lock, flags);
 		if (bad_len)
-			pr_warn("apple-sep: ta bio image unexpected len %zu (expected %u)\n",
-				len, TA_BIO_IMAGE_BODY_LEN);
+			pr_warn_ratelimited("apple-sep: ta bio image unexpected len %zu (expected %u)\n",
+					    len, TA_BIO_IMAGE_BODY_LEN);
 		return;
 	}
 	if (id == TA_BIO_REPORT_FINGER) {
@@ -180,8 +180,8 @@ static void sep_ta_report(void *ctx, struct apple_ta_device *ta, u8 id,
 		}
 		spin_unlock_irqrestore(&sep_ta_rx.lock, flags);
 		if (overflow_got)
-			pr_warn("apple-sep: stac: reply 0x%02x overflow (%zu > %zu)\n",
-				id, overflow_got, overflow_cap);
+			pr_warn_ratelimited("apple-sep: stac: reply 0x%02x overflow (%zu > %zu)\n",
+					    id, overflow_got, overflow_cap);
 	}
 }
 

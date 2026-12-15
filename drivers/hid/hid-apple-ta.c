@@ -1086,10 +1086,9 @@ void apple_ta_bt_start(struct apple_ta_device *ta)
 	if (!ta)
 		return;
 
-	/* UHID devices bypass the kernel HIDP SET_PROTOCOL handshake. */
+	/* Userspace handles protocol selection for UHID devices. */
 	if (ta->hdev->dev.parent && !strcmp(dev_name(ta->hdev->dev.parent), "uhid"))
-		hid_warn(ta->hdev,
-			 "Touch ID over UHID may need BlueZ UserspaceHID=false for kernel HIDP\n");
+		hid_dbg(ta->hdev, "Touch ID over UHID\n");
 
 	tat_init(ta);
 	apple_ta_register_dev(ta);
