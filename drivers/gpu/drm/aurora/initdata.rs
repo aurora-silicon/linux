@@ -1865,17 +1865,6 @@ pub(crate) fn populate_sksm_bundle(
                         PTE_GPU_SHARED_RW,
                     );
                 }
-            } else {
-                let _ = u.map_lower_fw_pages(
-                    LOW_COMPLETION_RINGS[0],
-                    out.comp_ring0.pages(),
-                    PTE_GPU_SHARED_RW,
-                );
-                let _ = u.map_lower_fw_pages(
-                    LOW_COMPLETION_RINGS[1],
-                    out.comp_ring1.pages(),
-                    PTE_GPU_SHARED_RW,
-                );
             }
         }
     }

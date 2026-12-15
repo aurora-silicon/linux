@@ -3,7 +3,7 @@
 //! 16 KiB 3-level ARM64/Apple UAT page tables, PPL V2/V3 handoff,
 //! PublishedRoots L1[2] adoption, dual-ASC mirroring, and coalesced TLBI.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kernel::alloc::kvec::PushError;
 use kernel::bindings;
 use kernel::prelude::*;
@@ -901,6 +901,9 @@ impl PgTable {
                 entry.l3_mapped[l2] = 0;
                 continue;
             }
+            if entry.l3_mapped[l2] == 0 {
+                continue;
+            }
             let mut cleared = 0u16;
             for j in 0..run {
                 // SAFETY: `l3 + j < PT_ENTRIES` and `tbl` is a valid L3 page.
@@ -1181,6 +1184,10 @@ pub(crate) struct Uat {
     /// One bit per ASID: a command naming its root's current incarnation went to firmware
     /// (`mark_binding_published`; stock `binding_published`).
     binding_published: AtomicU64,
+    /// Number of live `Vm` instances attached to this UAT (for Stage A quiescence checks).
+    live_vms: AtomicU32,
+    /// Sticky latch set if any `Vm::drop` had to retain an address space after failed detach.
+    address_space_leaked: AtomicBool,
 }
 
 // SAFETY: Interior pointers are synchronized by `asids`, `kernel_pt`, `kernel_lower_pt`, or PPL lock.
@@ -1189,6 +1196,31 @@ unsafe impl Send for Uat {}
 unsafe impl Sync for Uat {}
 
 impl Uat {
+    #[inline]
+    pub(crate) fn note_vm_created(&self) {
+        self.live_vms.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(crate) fn note_vm_dropped(&self) {
+        self.live_vms.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(crate) fn live_vms(&self) -> u32 {
+        self.live_vms.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn note_address_space_leaked(&self) {
+        self.address_space_leaked.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn address_space_leaked(&self) -> bool {
+        self.address_space_leaked.load(Ordering::Acquire)
+    }
+
     pub(crate) fn new(
         dev: *mut bindings::device,
         spec: &'static ChipSpec,
@@ -1472,6 +1504,8 @@ impl Uat {
                 kernel_lower_pt <- new_mutex!(klpt),
                 tlbi_count: AtomicU64::new(0),
                 binding_published: AtomicU64::new(0),
+                live_vms: AtomicU32::new(0),
+                address_space_leaked: AtomicBool::new(false),
             }),
             GFP_KERNEL,
         )?;
