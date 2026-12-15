@@ -210,3 +210,11 @@
 &aop_spmi0 {
 	status = "okay";
 };
+
+/*
+ * M5 Pro (G17S) GPU and loader-filled OPP/voltage tables (matching K114s/K116s).
+ * GPU, mailbox, and reserved-memory nodes stay disabled until aura validates
+ * the ADT and GPU firmware digest at boot.
+ */
+#include "t6050-k114-k116-gpu.dtsi"
+#include "t6050-g17s-gpu-opp.dtsi"
