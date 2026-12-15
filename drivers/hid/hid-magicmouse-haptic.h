@@ -537,6 +537,40 @@ magicmouse_haptic_motion_reset(struct magicmouse_haptic_motion *state)
 	memset(state, 0, sizeof(*state));
 }
 
+/*
+ * Re-anchor active contact origins to their latest positions and drop motion
+ * boosts so a click or release immediately gets a fresh baseline threshold
+ * and micro-slip travel budget for the next click (such as a double-click
+ * after a glide or drag).
+ */
+static inline void
+magicmouse_haptic_motion_reanchor(struct magicmouse_haptic_motion *state)
+{
+	unsigned int i;
+
+	if (!state)
+		return;
+
+	for (i = 0; i < MAGICMOUSE_HAPTIC_MAX_SLOTS; i++) {
+		if (state->active_mask & BIT(i)) {
+			state->origin_x[i] = state->prev_x[i];
+			state->origin_y[i] = state->prev_y[i];
+		}
+	}
+
+	state->single_boost_permille = 0;
+	state->single_peak_boost = 0;
+	state->single_decay_start_ns = 0;
+	state->gesture_boost_permille = 0;
+	state->gesture_hold_until_ns = 0;
+	state->press_boost_permille = 0;
+	if (state->prev_count >= 3)
+		state->press_boost_permille = min_t(u32,
+						    (state->prev_count - 2) *
+						    MAGICMOUSE_STATIONARY_EXTRA_FINGER_BOOST,
+						    MAGICMOUSE_STATIONARY_MAX_BOOST);
+}
+
 static inline u32 magicmouse_haptic_delta_10um(s32 a, s32 b, unsigned int res)
 {
 	u64 diff;
@@ -565,10 +599,11 @@ magicmouse_haptic_update_motion(struct magicmouse_haptic_motion *state,
 				unsigned int res_y, u64 now_ns)
 {
 	bool valid_dt, entering_multi, leaving_multi, reanchor;
+	bool had_single_boost;
 	u64 dt_ns = 0, prev_frame_ns = state->last_frame_ns;
 	u16 new_mask = 0;
 	unsigned int i, moving_gesture = 0, valid_count = 0;
-	u32 max_speed = 0, max_stationary_pressure = 0;
+	u32 max_speed = 0, max_raw_speed = 0, max_stationary_pressure = 0;
 	u32 count_boost = 0, target_single = 0;
 
 	if (!count) {
@@ -606,6 +641,7 @@ magicmouse_haptic_update_motion(struct magicmouse_haptic_motion *state,
 		state->gesture_boost_permille = 0;
 		state->gesture_hold_until_ns = 0;
 	}
+	had_single_boost = state->single_boost_permille > 0;
 
 	valid_dt = state->last_frame_ns && now_ns > state->last_frame_ns &&
 		   (now_ns - state->last_frame_ns) <= MAGICMOUSE_FRAME_DT_MAX_NS;
@@ -655,6 +691,9 @@ magicmouse_haptic_update_motion(struct magicmouse_haptic_motion *state,
 
 		state->prev_x[c->slot] = c->x;
 		state->prev_y[c->slot] = c->y;
+
+		if (speed_mm_s > max_raw_speed)
+			max_raw_speed = speed_mm_s;
 
 		if (travel_10um >= MAGICMOUSE_MOTION_TRAVEL_MIN_10UM &&
 		    speed_mm_s > max_speed)
@@ -735,6 +774,24 @@ magicmouse_haptic_update_motion(struct magicmouse_haptic_motion *state,
 	} else if (valid_count < 2 || now_ns >= state->gesture_hold_until_ns) {
 		state->gesture_boost_permille = 0;
 		state->gesture_hold_until_ns = 0;
+	}
+
+	/*
+	 * Once a single finger stops moving and any glide boost has decayed,
+	 * re-anchor its origin so a subsequent press or double-click retains
+	 * the 2.0 mm micro-slip buffer instead of keeping the old glide start.
+	 */
+	if (valid_count == 1 && !state->single_boost_permille &&
+	    !state->gesture_boost_permille &&
+	    (had_single_boost || max_raw_speed == 0)) {
+		for (i = 0; i < count; i++) {
+			u8 slot = contacts[i].slot;
+
+			if (slot >= MAGICMOUSE_HAPTIC_MAX_SLOTS)
+				continue;
+			state->origin_x[slot] = contacts[i].x;
+			state->origin_y[slot] = contacts[i].y;
+		}
 	}
 
 	state->press_boost_permille = max3(count_boost,

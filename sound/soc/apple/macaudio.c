@@ -5597,7 +5597,10 @@ static int macaudio_snd_platform_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	return snd_soc_register_card(card);
+	ret = snd_soc_register_card(card);
+	if (!ret)
+		device_enable_async_suspend(dev);
+	return ret;
 }
 
 static void macaudio_snd_platform_remove(struct platform_device *pdev)
@@ -5620,6 +5623,7 @@ static struct platform_driver macaudio_snd_driver = {
 		.name = DRIVER_NAME,
 		.of_match_table = macaudio_snd_device_id,
 		.pm = &snd_soc_pm_ops,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 module_platform_driver(macaudio_snd_driver);

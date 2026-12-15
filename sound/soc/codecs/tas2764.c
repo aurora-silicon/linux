@@ -1967,6 +1967,7 @@ static struct i2c_driver tas2764_i2c_driver = {
 		.name   = "tas2764",
 		.of_match_table = of_match_ptr(tas2764_of_match),
 		.pm     = pm_sleep_ptr(&tas2764_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe      = tas2764_i2c_probe,
 	.id_table   = tas2764_i2c_id,
