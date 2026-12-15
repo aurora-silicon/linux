@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Chip specifications for the GPUs the driver probes (M3 Pro, M4, A18 Pro, M5 Pro, M5 Max,
+//! Chip specifications for the GPUs the driver probes (M3, M3 Pro, M4, A18 Pro, M5 Pro, M5 Max,
 //! M5 Ultra), live SGX MMIO topology discovery, DT OPP loading, and lockless GPU clock.
 
 use crate::regs;
@@ -837,6 +837,15 @@ impl ChipSpec {
         matches!(self.host_block, HostBlockMode::MultiCluster3)
     }
 
+    /// Whether Classic TX channels use the 8-byte inline ring-header layout
+    /// (`TxLayout::RingHeader`: completion at +0x08, 8-byte producer header before submit ring
+    /// records, `RTKIT_DB_DEVCTL_27_2` init doorbell, `RTKIT_DB_G15S_RECV` receive doorbell).
+    /// Single-cluster Classic GPUs (`T8122` G15G and `T8132` G16G) use `TxLayout::StateBlock`.
+    #[inline]
+    pub(crate) const fn has_classic_ring_header_tx(&self) -> bool {
+        self.is_multicluster_host_block()
+    }
+
     /// Whether the GPU speaks the HAL300 firmware interface (`hal_gen >= 300`, the M5 parts):
     /// its firmware structure offsets, kick and event encodings, InitData and UAT words and GPU
     /// VA layout, which differ from HAL200's (G17P) as one set. Chip identity never decides;
@@ -928,6 +937,37 @@ const fn w(
         insts: &[],
     }
 }
+
+/* T8122 (G15G, M3) 26B123 register windows (`G15G_LOADERS` at `slots_26b123()`). */
+static MMIO_G15G_WINS: [MmioWin; 16] = [
+    w(0, 1, true, false, 0x2_d101_4000, 0x04000, 0, 0),
+    w(3, 2, true, false, 0x2_201c_4000, 0x18000, 0x2000000, 0),
+    w(9, 1, true, false, 0x2_d03d_0000, 0x01000, 0, 0),
+    w(10, 1, false, false, 0x2_d03c_0000, 0x02000, 0, 0),
+    w(12, 1, true, false, 0x3_1145_c000, 0x04000, 0, 0),
+    w(14, 1, false, false, 0x2_d028_0000, 0x08000, 0, 0),
+    w(17, 1, true, true, 0x0000_0000, 0x20000, 0, 0),
+    w(31, 1, true, true, 0x00d0_4000, 0x08000, 0, 0x00d0_4000),
+    w(32, 1, true, true, 0x00d0_d000, 0x01000, 0, 0x00d0_d000),
+    w(33, 1, true, true, 0x00d5_0000, 0x08000, 0, 0x00d5_0000),
+    w(34, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
+    w(36, 1, true, true, 0x00d4_0000, 0x04000, 0, 0x00d4_0000),
+    w(37, 1, true, true, 0x00d6_0000, 0x08000, 0, 0x00d6_0000),
+    w(40, 1, true, true, 0x00e0_0000, 0x04000, 0, 0x00e0_0000),
+    w(44, 1, true, true, 0x00e0_8000, 0x08000, 0, 0),
+    w(45, 1, true, true, 0x00e1_c000, 0x04000, 0, 0x00e1_c000),
+];
+static MMIO_PROFILE_G15G: MmioProfile = MmioProfile {
+    windows: &MMIO_G15G_WINS,
+    max_slots: 60,
+    force_rw_pte: false,
+    empty_rw_mask: (1u64 << 2)
+        | (7u64 << 5)
+        | (1u64 << 35)
+        | (3u64 << 38)
+        | (3u64 << 42)
+        | (7u64 << 46),
+};
 
 static MMIO_G15X_WINS: [MmioWin; 23] = [
     w(0, 1, true, false, 0x3_5101_4000, 0x04000, 0, 0),
@@ -1381,7 +1421,22 @@ const CHIP_F_M5_COMMON: u32 = CHIP_F_DUAL_ASC
     | CHIP_F_RENDER_ATTACHMENTS
     | CHIP_F_NONZERO_ASID_GEN;
 
-pub(crate) static CHIPS: [ChipSpec; 8] = [
+pub(crate) static CHIPS: [ChipSpec; 9] = [
+    classic_42(
+        "Apple G15G (M3)",
+        0x8122,
+        15,
+        'G',
+        100,
+        ClassicWireAbi::G15,
+        HostBlockMode::Standard13,
+        /* Stock TILE_BUFFER_32K (g16/hw.rs:860). */
+        32768,
+        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_SOFT_FAULTS_DEFAULT,
+        CLASSIC_VM_COMPUTE_PIPES as u8,
+        0x02_9000_0000,
+        &MMIO_PROFILE_G15G,
+    ),
     classic_42(
         "Apple G15S (M3 Pro)",
         0x6030,
@@ -1613,15 +1668,17 @@ const _: () = {
         }
         i += 1;
     }
-    /* Classic (G15S/G16G), T6040/T6041 (G16S/G16C) and M5 use 100% feed floor; G17P uses 50%. */
-    assert!(CHIPS[0].feed_floor_pct == 100 && CHIPS[0].gpu_bound_rx_util_min.is_none());
-    assert!(CHIPS[1].feed_floor_pct == 100 && CHIPS[1].gpu_bound_rx_util_min.is_none());
-    assert!(CHIPS[2].feed_floor_pct == 100 && CHIPS[2].gpu_bound_rx_util_min.is_none());
-    assert!(CHIPS[3].feed_floor_pct == 100 && CHIPS[3].gpu_bound_rx_util_min.is_none());
-    assert!(CHIPS[4].feed_floor_pct == 50 && matches!(CHIPS[4].gpu_bound_rx_util_min, Some(256)));
-    assert!(CHIPS[5].feed_floor_pct == 100 && CHIPS[5].gpu_bound_rx_util_min.is_none());
-    assert!(CHIPS[6].feed_floor_pct == 100 && CHIPS[6].gpu_bound_rx_util_min.is_none());
-    assert!(CHIPS[7].feed_floor_pct == 100 && CHIPS[7].gpu_bound_rx_util_min.is_none());
+    /* Classic (G15G/G15S/G16G), T6040/T6041 (G16S/G16C) and M5 use 100% feed floor; G17P uses 50%. */
+    let mut j = 0;
+    while j < CHIPS.len() {
+        let c = &CHIPS[j];
+        if c.chip_id == 0x8140 {
+            assert!(c.feed_floor_pct == 50 && matches!(c.gpu_bound_rx_util_min, Some(256)));
+        } else {
+            assert!(c.feed_floor_pct == 100 && c.gpu_bound_rx_util_min.is_none());
+        }
+        j += 1;
+    }
 };
 
 /// The first spec with `chip_id`: for 0x6050 the M5 Pro's, which [`select_t6050`] refines.

@@ -1366,11 +1366,12 @@ pub(crate) fn populate_classic_bundle(
 
     let is_g15_abi = spec.is_classic_g15();
     let is_mc_hb = spec.is_multicluster_host_block();
+    let is_ring_hdr = spec.has_classic_ring_header_tx();
     let is_g15 = spec.gpu_gen == 15;
     let bva = out.bundle.gpu_va;
     let pva = out.priv_cluster.gpu_va;
-    let comp_off: u64 = if is_g15_abi { 0x08 } else { 0x10 };
-    let ring_hdr: u64 = if is_g15_abi { 0x08 } else { 0x00 };
+    let comp_off: u64 = if is_ring_hdr { 0x08 } else { 0x10 };
+    let ring_hdr: u64 = if is_ring_hdr { 0x08 } else { 0x00 };
     let ceiling = (opp.count.saturating_sub(1)).clamp(1, 10);
 
     let sgx_base_pa = if sgx_phys != 0 { sgx_phys } else { spec.default_sgx_phys };
@@ -1534,6 +1535,15 @@ pub(crate) fn populate_classic_bundle(
         d 0x0a9c => 0x3c03_126f, d 0x0aa8 => 0x4780_0000, d 0x0aac => 0x3f80_0000, d 0x0ad8 => 8,
         d 0x0ae0 => 192_000,
     );
+    if is_g15_abi && !is_mc_hb {
+        /* G15G 26B123 adds two power-policy words plus the shared3 state bound (opp.count)
+         * required before firmware accepts device-control records (g16/fw/initdata.rs). */
+        wr!(pwr;
+            d 0x2f34 => 1,
+            d 0x6ac8 => 1,
+            d 0x62b4 => opp.count as u32,
+        );
+    }
 
     wr!(priv_buf; d 0x1000 => abi::DEVCTL_CLASSIC_NOP, d 0x0020 => 1);
     out.pri_devctl_prod = 1;
