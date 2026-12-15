@@ -2440,6 +2440,11 @@ pub(crate) enum TsBarrier {
     Wait(Fence),
 }
 
+pub(crate) const fn compute_needs_ts_barrier(is_compute: bool, compute_flags: u32) -> bool {
+    is_compute
+        && (compute_flags & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS) == 0
+}
+
 pub(crate) fn ts_barrier(prior: bool, writers: &[Option<Fence>]) -> TsBarrier {
     match first_unsignalled(writers) {
         None => TsBarrier::Clear,
@@ -6087,6 +6092,7 @@ impl Queue {
             None => self.fw.classic_base_bind(&manager, &fence),
         };
         g.computes_published = g.computes_published.max(cmd.cseq);
+        if cmd.has_timestamps { g.pending_comp_ts = true; }
         g.last_was_compute = true;
         Ok(fence)
     }
@@ -6706,6 +6712,7 @@ impl Queue {
             self.vm.id, fence.clone(), cmd.render.render_flags
             & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT != 0, acq.init_buffer,
         );
+        if cmd.has_timestamps { g.pending_render_ts = true; }
         g.last_was_compute = false;
         Ok(fence)
     }
@@ -7768,9 +7775,8 @@ impl Queue {
                             }
                         }
                     }
-                    let query_access = cmd.compute.compute_flags
-                        & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS == 0;
-                    if !self.spec.is_classic() && is_compute && query_access {
+                    let query_access = compute_needs_ts_barrier(true, cmd.compute.compute_flags);
+                    if compute_needs_ts_barrier(is_compute, cmd.compute.compute_flags) {
                         if g.pending_render_ts {
                             match ts_barrier(
                                 cmd.compute.prior_render != 0, &self.render_ts_writers_of(&g),
@@ -8834,8 +8840,14 @@ impl Queue {
     }
     fn render_ts_writers_of(&self, g: &QueueInner) -> [Option<Fence>; RENDER_PAIRS_MAX] {
         [
-            self.render_stamp_slot.host_timestamps_writer(), g.render_sibling .as_ref()
-            .and_then(|sib| sib.slot.host_timestamps_writer()),
+            if self.spec.is_classic() {
+                self.vm.classic_render_ts_writer()
+            } else {
+                self.render_stamp_slot.host_timestamps_writer()
+            },
+            g.render_sibling
+                .as_ref()
+                .and_then(|sib| sib.slot.host_timestamps_writer()),
         ]
     }
     fn render_pending_of(&self, g: &QueueInner) -> [Option<Fence>; RENDER_PAIRS_MAX] {
