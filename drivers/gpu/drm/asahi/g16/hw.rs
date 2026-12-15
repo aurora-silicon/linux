@@ -830,6 +830,12 @@ pub(crate) mod t6032 {
         adt_compatible: b"gpu,t6032",
         perf_tables: 8,
         display_compatible: b"apple,t6032-display-subsystem\0",
+        // G15C saves one SRAM window and withdraws one PMP vote. The
+        // dual-die stop and restore sequence is still unverified.
+        deep_sleep: false,
+        sleep_stop: super::SleepStop::Commit,
+        sleep_quiet_stop: false,
+        sleep_sram: None,
         layouts: &[&LAYOUT],
         firmware: &[
             FirmwareBuild {

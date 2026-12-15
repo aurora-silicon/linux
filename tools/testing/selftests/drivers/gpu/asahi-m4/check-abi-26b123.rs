@@ -864,6 +864,8 @@ fn t6032() {
     assert_eq!(cfg.perf_tables, 8);
     assert_eq!(cfg.adt_compatible, b"gpu,t6032");
     assert!(!cfg.supports_render_scs && !cfg.deep_sleep && !cfg.supports_mesh_output());
+    assert_eq!(cfg.sleep_stop, backend_hw::SleepStop::Commit);
+    assert!(!cfg.sleep_quiet_stop && cfg.sleep_sram.is_none());
     assert!(cfg.needs_handoff_marker);
     assert_eq!(cfg.firmware_compat, &[[27, 2, 0]]);
     assert!(cfg.hw_ids.iter().any(|h| h.matches(0x07041010, 0x0022040a)));
