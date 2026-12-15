@@ -3707,7 +3707,7 @@ impl Firmware {
     }
 
     fn populate_sksm_v26b123(
-        &self, topo: &Topology, cal_chip: &crate::chip::T6040Calibration, extra: &V26Buffers,
+        &self, _topo: &Topology, cal_chip: &crate::chip::T6040Calibration, extra: &V26Buffers,
         data: &mut InitData,
     ) -> Result {
         let V26Buffers {
@@ -3751,16 +3751,18 @@ impl Firmware {
             states_a: cal_chip.states_a, states_b: cal_chip.states_b,
             relative_a: cal_chip.relative_a, relative_b: cal_chip.relative_b,
             sram_min_mv: cal_chip.sram_min_mv, leakage: cal_chip.leakage,
-            max_power_mw: cal_chip.max_power_mw, active_mcc_mask: None, aon_table: None,
-            clusters: topo.num_clusters_total as usize, core_mask: u64::from(cal_chip.core_mask),
-            base_pstate: 1,
+            max_power_mw: cal_chip.max_power_mw, active_mcc_mask: cal_chip.active_mcc_mask,
+            aon_table: cal_chip.aon_table, clusters: cal_chip.clusters,
+            core_mask: cal_chip.core_mask, base_pstate: 1,
         };
+        let profile = v26::v26b123_profile(cal.clusters)?;
         let mut opps = [v26::V26b123Opp::default(); v26::V26B123_RAW_OPPS];
         for (i, slot) in opps.iter_mut().enumerate() {
             slot.freq_hz = u64::from(cal_chip.opp_freq_mhz[i]) * 1_000_000;
-            slot.volt_uv[0] = cal_chip.opp_volt_mv[i][0] * 1000;
-            slot.volt_uv[1] = cal_chip.opp_volt_mv[i][1] * 1000;
-            slot.cells = 2;
+            for lane in 0..cal.clusters {
+                slot.volt_uv[lane] = cal_chip.opp_volt_mv[i][lane] * 1000;
+            }
+            slot.cells = cal.clusters;
         }
         let mut cs_opps = [v26::V26b123Opp::default(); v26::V26B123_AUX_PERF_STATES];
         let mut afr_opps = [v26::V26b123Opp::default(); v26::V26B123_AUX_PERF_STATES];
@@ -3776,7 +3778,7 @@ impl Firmware {
         fill_aux(cs, &cal_chip.cs_freq_mhz, &cal_chip.cs_volt_mv);
         fill_aux(afr, &cal_chip.afr_freq_mhz, &cal_chip.afr_volt_mv);
         let sgx_phys = if self.sgx_phys != 0 { self.sgx_phys } else { self.spec.default_sgx_phys };
-        let mut windows = v26::T6040_REGISTER_WINDOWS;
+        let mut windows = *profile.windows;
         cal.apply_mcc(&mut windows, sgx_phys)?;
         let gptbat_va = windows.iter()
             .find(|w| w.phys == v26::GPTBAT_PHYS && w.size >= v26::GPTBAT_SIZE).ok_or(EINVAL)?.va;
@@ -3798,30 +3800,35 @@ impl Firmware {
                 completion_low: initdata::LOW_COMPLETION_RINGS,
                 completion_high: [data.comp_ring0.gpu_va, data.comp_ring1.gpu_va],
                 qos_va: data.qos.gpu_va, auxiliary_va: aux.gpu_va, relative_words: None,
-                legacy_hw_overlay: &[], overrides: &v26::T6040_HWDATA_OVERRIDES,
+                legacy_hw_overlay: &[], overrides: profile.hwdata_overrides,
             },
         )?;
         let config_va = data.priv_cluster.gpu_va + v26::CONFIG_OFF as u64;
         // SAFETY: plain kernel entropy helper.
         let startup_word = unsafe { bindings::get_random_u32() };
+        let loader_aon = cal_chip.aon_table.as_ref().map(v26::v26b123_aon_sensors_from_table);
+        let aon_sensors: &[v26::V26b123AonSensor] = match &loader_aon {
+            Some(rows) => rows.as_slice(),
+            None => profile.aon_sensors,
+        };
         // SAFETY: each `FwObj` below is an exclusive DMA allocation.
         unsafe {
             v26::populate_v26b123_aon_table(
-                core::slice::from_raw_parts_mut(aon.cpu, aon.size), &v26::T6040_AON_SENSORS,
+                core::slice::from_raw_parts_mut(aon.cpu, aon.size), aon_sensors,
             )?;
             v26::populate_v26b123_power_config(
                 core::slice::from_raw_parts_mut(power_cfg.cpu, power_cfg.size),
                 &v26::V26b123PowerConfigArgs {
                     config_va, aon_va: aon.gpu_va, startup_word, max_power_mw: cal.max_power_mw,
-                    leakage: &cal.leakage, legacy_power_overlay: &[],
+                    leakage: &cal.leakage, legacy_power_overlay: profile.power_overlay,
                 },
             )?;
             v26::populate_v26b123_power_state(
                 core::slice::from_raw_parts_mut(power_state.cpu, power_state.size),
-                cal.max_power_mw, &v26::T6040_POWER_STATE_OVERRIDES,
+                cal.max_power_mw, profile.power_state_overrides,
             )?;
             v26::populate_v26b123_region_c(
-                data.policy.as_mut_slice(), &v26::T6040_REGION_C, cal.max_power_mw,
+                data.policy.as_mut_slice(), profile.region_c, cal.max_power_mw,
             )?;
             let priv_buf = data.priv_cluster.as_mut_slice();
             put_u32(priv_buf, v26::STATUS_A_OFF + 0x04, 1);
