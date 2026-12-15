@@ -378,8 +378,10 @@ struct avd_job {
 	enum avd_codec codec;
 	/* index of the segment being written */
 	size_t num;
-	/* segments allocated */
+	/* active segments limit for the current job; 0 when idle */
 	size_t max;
+	/* allocated capacity of segments */
+	size_t cap;
 	/* an instruction did not fit; the job must not be submitted */
 	bool overflow;
 	struct avd_segment *segments;
