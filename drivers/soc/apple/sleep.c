@@ -739,6 +739,11 @@ struct apple_sleep_soc {
 	/* APCIE_SYS_GP is the GP PCIe host's own domain, separate from ANS (APCIE_SYS_ST). */
 	bool gp_host_apart;
 	/*
+	 * PS_ANS remains sleep-retained until commit lowers PS_APCIE_PHY_SW;
+	 * nvme-apple warm-sleep halts ANS and gate_coprocs verifies RUN=0.
+	 */
+	bool ans_retained_halted;
+	/*
 	 * A failed commit-time coprocessor stop leaves its run bit alone for the profile to
 	 * halt on.
 	 */
@@ -1292,8 +1297,10 @@ struct apple_sleep {
 };
 
 static struct apple_sleep *apple_sleep;
+static bool apple_sleep_unavailable;
 /* Publication/removal only; never acquired in the saved-context callback. */
 static DEFINE_MUTEX(apple_sleep_smc_lock);
+static bool apple_sleep_t6050_full(const struct apple_sleep *s);
 static int apple_sleep_profile_check(struct apple_sleep *s);
 static void __iomem *sleep_region_reg(struct apple_sleep *s, u32 word);
 static int sleep_ps_offset(struct apple_sleep *s, struct device_node *pd);
@@ -3567,6 +3574,8 @@ static void sleep_cpu_start_words(struct apple_sleep *s, u32 *w)
 	w[1] = readl(s->cpu_start + CPU_START_SYS);
 	w[2] = readl(s->cpu_start + CPU_START_CLUSTER(0));
 	w[3] = readl(s->cpu_start + CPU_START_CLUSTER(1));
+	w[4] = s->soc->cpu_clusters >= 3 ?
+	       readl(s->cpu_start + CPU_START_CLUSTER(2)) : 0;
 }
 
 static int sleep_cpu_on(u64 mpidr)
@@ -3575,7 +3584,7 @@ static int sleep_cpu_on(u64 mpidr)
 	unsigned int cluster = sleep_cpu_cluster(s, mpidr), core = sleep_cpu_core(mpidr);
 	int cpu = get_logical_index(mpidr & MPIDR_HWID_BITMASK);
 	void __iomem *slot = NULL;
-	u32 before[4], after[4], ps = 0, gate = 0, edprsr = ~0U;
+	u32 before[5], after[5], ps = 0, gate = 0, edprsr = ~0U;
 	u64 flag0 = 0, flag1 = 0;
 	unsigned int us = 0;
 	bool trace;
@@ -3626,9 +3635,10 @@ static int sleep_cpu_on(u64 mpidr)
 		if (cluster < T8142_ED_CLUSTERS && core < T8142_ED_CORES && t8142_ed[cluster][core])
 			edprsr = readl_relaxed(t8142_ed[cluster][core] + T8142_ED_EDPRSR);
 	}
-	pr_info("apple-sleep: cpu%d start %#llx: stop/sys/e/p %x/%x/%x/%x -> %x/%x/%x/%x; aura slot %s flag %llu -> %llu after %u us; ps %#x pwrgate %#x edprsr %#x\n",
-		cpu, mpidr, before[0], before[1], before[2], before[3], after[0], after[1],
-		after[2], after[3], slot ? "mapped" : "UNMAPPED", flag0, flag1, us, ps, gate, edprsr);
+	pr_info("apple-sleep: cpu%d start %#llx: stop/sys/c0/c1/c2 %x/%x/%x/%x/%x -> %x/%x/%x/%x/%x; aura slot %s flag %llu -> %llu after %u us; ps %#x pwrgate %#x edprsr %#x\n",
+		cpu, mpidr, before[0], before[1], before[2], before[3], before[4],
+		after[0], after[1], after[2], after[3], after[4],
+		slot ? "mapped" : "UNMAPPED", flag0, flag1, us, ps, gate, edprsr);
 
 	return 0;
 }
@@ -3794,12 +3804,28 @@ static int sleep_ps_offset(struct apple_sleep *s, struct device_node *pd)
 	return off;
 }
 
+static bool apple_sleep_has_mailbox(void)
+{
+	struct device_node *chosen;
+	bool present;
+
+	chosen = of_find_node_by_path("/chosen");
+	if (!chosen)
+		return false;
+	present = of_property_present(chosen, "aurora,s2r-mailbox");
+	of_node_put(chosen);
+	return present;
+}
+
 int apple_sleep_domain_check(struct device_node *pd)
 {
 	int off;
 
-	if (!apple_sleep)
+	if (!apple_sleep) {
+		if (READ_ONCE(apple_sleep_unavailable) || !apple_sleep_has_mailbox())
+			return -EOPNOTSUPP;
 		return -ENODEV;
+	}
 	off = sleep_ps_offset(apple_sleep, pd);
 	return off < 0 ? off : 0;
 }
@@ -4062,7 +4088,7 @@ int apple_sleep_engine_reset(struct device *dev)
 	void __iomem *asc;
 	int i, n = 0, idx, err, ret = 0;
 
-	if (s && s->soc->regions)
+	if (s && apple_sleep_t6050_full(s))
 		return -EOPNOTSUPP; /* T6050 has no standalone engine reset here. */
 	of_for_each_phandle(&it, err, dev->of_node, "power-domains", NULL, 0) {
 		void __iomem *map = NULL;
@@ -4554,7 +4580,7 @@ static int apple_sleep_refuse(struct apple_sleep *s)
 			readl(sleep_power_reg(s, d->ans)),
 			readl(sleep_power_reg(s, d->apcie_sys_gp)));
 		if (!idled) {
-			if (d->ans && sleep_ps_on(s, d->ans)) {
+			if (d->ans && sleep_ps_on(s, d->ans) && !s->soc->ans_retained_halted) {
 				dev_err(s->dev, "refused: ANS is on with no driver to stop it\n");
 				refused = true;
 			}
@@ -4849,7 +4875,7 @@ static int sleep_hpm_cmd(struct apple_sleep *s, u32 op, u32 extra, const u32 *in
 	}
 
 	/* A zero write's reply carries the value written. */
-	return op == SPMI_OP_ZERO_WRITE || (reply & 0xff) == op ? 0 : -EIO;
+	return (op & SPMI_OP_ZERO_WRITE) || (reply & 0xff) == op ? 0 : -EIO;
 }
 
 static int sleep_hpm_select(struct apple_sleep *s, u32 page)
@@ -4857,7 +4883,7 @@ static int sleep_hpm_select(struct apple_sleep *s, u32 page)
 	u32 val = ~0U;
 	int i, ret;
 
-	ret = sleep_hpm_cmd(s, SPMI_OP_ZERO_WRITE, page << 8, NULL, NULL);
+	ret = sleep_hpm_cmd(s, SPMI_OP_ZERO_WRITE | page, page << 8, NULL, NULL);
 	for (i = 0; !ret && i < 2000; i++) {
 		ret = sleep_hpm_cmd(s, SPMI_OP_EXT_READ(1), HPM_REG_SELECT, NULL, &val);
 		if (!ret && (val & 0xff) == page)
@@ -4866,7 +4892,8 @@ static int sleep_hpm_select(struct apple_sleep *s, u32 page)
 		if (!ret && (val & 0xff) != (page | 0x80) && i % 20 == 19) {
 			ret = sleep_hpm_cmd(s, SPMI_OP_WAKEUP, 0, NULL, NULL);
 			if (!ret)
-				ret = sleep_hpm_cmd(s, SPMI_OP_ZERO_WRITE, page << 8, NULL, NULL);
+				ret = sleep_hpm_cmd(s, SPMI_OP_ZERO_WRITE | page,
+						    page << 8, NULL, NULL);
 		}
 		udelay(10);
 	}
@@ -4892,12 +4919,17 @@ static int sleep_hpm_sleep(struct apple_sleep *s)
 		ret = sleep_hpm_select(s, HPM_PAGE_CMD1);
 	if (!ret)
 		ret = sleep_hpm_cmd(s, SPMI_OP_EXT_WRITE(4), HPM_REG_DATA_CMD, &cmd, NULL);
-	/* Selected afresh for each read, as macOS does. */
-	for (i = 0; !ret && val && i < 100; i++) {
-		udelay(1000);
-		ret = sleep_hpm_select(s, HPM_PAGE_CMD1);
-		if (!ret)
-			ret = sleep_hpm_cmd(s, SPMI_OP_EXT_READ(4), HPM_REG_DATA, NULL, &val);
+	/* Selected afresh for each read, bounded to 1.5 s total with IRQs disabled. */
+	{
+		u64 deadline = __arch_counter_get_cntpct() + arch_timer_get_cntfrq() * 3 / 2;
+
+		for (i = 0; !ret && val && i < 200 && __arch_counter_get_cntpct() < deadline; i++) {
+			mdelay(5);
+			ret = sleep_hpm_select(s, HPM_PAGE_CMD1);
+			if (!ret)
+				ret = sleep_hpm_cmd(s, SPMI_OP_EXT_READ(4),
+						    HPM_REG_DATA, NULL, &val);
+		}
 	}
 	if (!ret && val)
 		ret = -ETIMEDOUT;
@@ -5030,7 +5062,7 @@ static bool apple_sleep_usb_down(struct apple_sleep *s)
 		if (!ret)
 			ret = sleep_hpm_select(s, HPM_PAGE_CMD1);
 		if (!ret)
-			ret = sleep_hpm_cmd(s, SPMI_OP_EXT_WRITE(4), HPM_REG_DATA, &cmd, NULL);
+			ret = sleep_hpm_cmd(s, SPMI_OP_EXT_WRITE(4), HPM_REG_DATA_CMD, &cmd, NULL);
 		if (ret)
 			break;
 		WRITE_ONCE(sleep_debug_link_cut, true);
@@ -8571,7 +8603,7 @@ static bool apple_sleep_smc_woke_alone(struct apple_sleep *s)
 	bool any = false;
 	int i;
 
-	if (s->soc->regions)
+	if (apple_sleep_t6050_full(s))
 		return t6050_smc_woke_alone(s);
 
 	/* SMC.CPUWakeupAP and SMC.OutboxNotEmpty, by their names. */
@@ -9353,6 +9385,7 @@ static int apple_sleep_map_mailbox(struct apple_sleep *s)
 	ret = of_property_read_u64(chosen, "aurora,s2r-mailbox", &pa);
 	of_node_put(chosen);
 	if (ret) {
+		WRITE_ONCE(apple_sleep_unavailable, true);
 		dev_info(s->dev, "no aurora,s2r-mailbox from the boot object: no deep sleep\n");
 		return -ENODEV;
 	}
@@ -9363,14 +9396,18 @@ static int apple_sleep_map_mailbox(struct apple_sleep *s)
 	s->mbox_pa = pa;
 
 	/* aura wrote it with the MMU off, so nothing of it can be in a cache. */
-	if (s->mbox->magic != AURA_S2R_MAGIC)
+	if (s->mbox->magic != AURA_S2R_MAGIC) {
+		WRITE_ONCE(apple_sleep_unavailable, true);
 		return dev_err_probe(s->dev, -EINVAL, "bad mailbox magic %llx\n",
 				     s->mbox->magic);
+	}
 	/* Probe can run on any CPU. Logical CPU 0 is always the boot CPU. */
-	if (s->mbox->boot_mpidr != cpu_logical_map(0))
+	if (s->mbox->boot_mpidr != cpu_logical_map(0)) {
+		WRITE_ONCE(apple_sleep_unavailable, true);
 		return dev_err_probe(s->dev, -EINVAL,
 				     "mailbox is for CPU %llx, not this boot CPU\n",
 				     s->mbox->boot_mpidr);
+	}
 
 	return 0;
 }
@@ -12212,6 +12249,7 @@ static const struct apple_sleep_soc t8142_sleep_soc = {
 #include "sleep-t8122.h"
 #include "sleep-t8112.h"
 #include "sleep-t6030.h"
+#include "sleep-t6031.h"
 #include "sleep-t6020.h"
 
 /*
@@ -12232,6 +12270,7 @@ static const struct of_device_id apple_sleep_of_match[] = {
 	{ .compatible = "apple,t8112-sleep", .data = &t8112_sleep_soc },
 	{ .compatible = "apple,t8122-sleep", .data = &t8122_sleep_soc },
 	{ .compatible = "apple,t6030-sleep", .data = &t6030_sleep_soc },
+	{ .compatible = "apple,t6031-sleep", .data = &t6031_sleep_soc },
 	{ .compatible = "apple,t6020-sleep", .data = &t6020_sleep_soc },
 	{ }
 };

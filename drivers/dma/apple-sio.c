@@ -774,6 +774,21 @@ static const struct sio_hw_data sio_hw_t6041 = {
 	.send_dt_params = sio_t6041_send_dt_params,
 };
 
+static const struct sio_hw_data sio_hw_t6031 = {
+	.stop_at_commit = true,
+	.commit_no_cpu_down = true,
+	.commit_early = true,
+	.oslog_echo = true,
+	.protocol = 10,
+	.fifo_threshold = 0x600,
+	.cfg_word4 = 0x800,
+	.cfg_six_words = true,
+	.clear_period_desc = true,
+	.arrays = &sio_t6041_arrays,
+	.check_boot_tables = sio_t6041_check_boot_tables,
+	.send_dt_params = sio_t6041_send_dt_params,
+};
+
 /*
  * T8140 (MacBook Neo) firmware takes the T6041 boot tables (its ADT
  * describes them alike); its DisplayPort audio channels refill at 0x800
@@ -824,7 +839,7 @@ static const struct of_device_id sio_of_match[] = {
 	 * six, at the same sizes, in the 1 TiB window), and the firmware times out
 	 * on 0x23 when they come in the generic order without the 0x2a scalar.
 	 */
-	{ .compatible = "apple,t6031-sio", .data = &sio_hw_t6041 },
+	{ .compatible = "apple,t6031-sio", .data = &sio_hw_t6031 },
 	{ .compatible = "apple,t8140-sio", .data = &sio_hw_t8140 },
 	/*
 	 * T8142 (M5): the J813/J815 ADT describes the SIO tables as T8140's
