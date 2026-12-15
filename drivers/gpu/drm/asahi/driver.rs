@@ -160,7 +160,7 @@ pub(crate) enum ProbeConfig {
     /// M5 Pro, Max and Ultra: the ID registers select the configuration.
     G17M5,
     M3(crate::m3::Chip),
-    /// The M5 (T8142) backend, refused unless it is built.
+    /// Apple M5 (T8142): G17 on 27.0/27.2 firmware, or the 25G76 M5 backend when built.
     M5,
 }
 
@@ -722,10 +722,7 @@ impl platform::Driver for AsahiPlatformDriver {
                 return AsahiPlatformDriver::probe_t8122(pdev);
             }
             ProbeConfig::M3(chip) => return Err(crate::m3::refuse_probe(pdev, *chip)),
-            #[cfg(CONFIG_DRM_ASAHI_M5)]
             ProbeConfig::M5 => return AsahiPlatformDriver::probe_m5(pdev),
-            #[cfg(not(CONFIG_DRM_ASAHI_M5))]
-            ProbeConfig::M5 => return Err(ENODEV),
         };
 
         let fwnode = pdev.as_ref().fwnode().ok_or(EIO)?;
@@ -1075,13 +1072,12 @@ impl AsahiPlatformDriver {
     }
 }
 
-#[cfg(CONFIG_DRM_ASAHI_M5)]
 impl AsahiPlatformDriver {
     fn probe_m5<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
     ) -> Result<AsahiPlatformDriverData<'bound>> {
-        // Without aura's 25G76 profile (the macOS 27.0 stub's 26A428 firmware), take the M5
-        // graph's G17 path (J813 bring-up).
+        // Without aura's 25G76 profile (the macOS 27.0/27.2 stubs' 26A428/26B123 firmware),
+        // take the M5 graph's G17 path (J813/J704).
         let has_25g76 = of::chosen().is_some_and(|chosen| {
             matches!(
                 chosen.get_opt_property::<KVec<u8>>(c"aurora,m5-gpu-firmware-profile"),
@@ -1091,38 +1087,45 @@ impl AsahiPlatformDriver {
         if !has_25g76 {
             return Self::probe_g17(pdev, Some(hw::t8142::config()));
         }
-        // SAFETY: The M5 UAT has 42 output bits.
-        unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(42)?)? };
-        let resources = regs::Resources::new(pdev)?;
-        let res = regs::G17Resources::new(pdev)?;
-        let drm = drm::UnregisteredDevice::<AsahiDrmDriver>::new(pdev, Ok(()))?;
-        // SAFETY: Every adapter calls close_binding in unbind before devres;
-        // probe errors drop this local owner while the bound callback is live.
-        let binding = unsafe { crate::binding::Owner::new(pdev.as_ref(), &drm)? };
-        let gpu = crate::m5::probe(pdev, &drm, res)?;
-        let data = try_pin_init!(AsahiDrmRegistrationData {
-            gpu: gpu as Arc<dyn gpu::Gpu>,
-            resources,
-        });
-        // SAFETY: The registration is stored and unregistered by platform data destruction.
-        // The M5 firmware session retains its firmware-visible state until reboot.
-        let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0)? };
-        Ok(AsahiPlatformDriverData {
-            binding,
-            _device: reg.device().into(),
-            _reg: reg,
-            g17: None,
-            legacy: None,
-            asc: None,
-            m3: None,
-            #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
-            g14_v27_2: None,
-            #[cfg(CONFIG_DRM_ASAHI_G16)]
-            g16: None,
-            raw_dev: core::ptr::null_mut(),
-            raw_stats: core::ptr::null_mut(),
-            stats: None,
-        })
+        #[cfg(CONFIG_DRM_ASAHI_M5)]
+        {
+            // SAFETY: The M5 UAT has 42 output bits.
+            unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(42)?)? };
+            let resources = regs::Resources::new(pdev)?;
+            let res = regs::G17Resources::new(pdev)?;
+            let drm = drm::UnregisteredDevice::<AsahiDrmDriver>::new(pdev, Ok(()))?;
+            // SAFETY: Every adapter calls close_binding in unbind before devres;
+            // probe errors drop this local owner while the bound callback is live.
+            let binding = unsafe { crate::binding::Owner::new(pdev.as_ref(), &drm)? };
+            let gpu = crate::m5::probe(pdev, &drm, res)?;
+            let data = try_pin_init!(AsahiDrmRegistrationData {
+                gpu: gpu as Arc<dyn gpu::Gpu>,
+                resources,
+            });
+            // SAFETY: The registration is stored and unregistered by platform data destruction.
+            // The M5 firmware session retains its firmware-visible state until reboot.
+            let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0)? };
+            Ok(AsahiPlatformDriverData {
+                binding,
+                _device: reg.device().into(),
+                _reg: reg,
+                g17: None,
+                legacy: None,
+                asc: None,
+                m3: None,
+                #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
+                g14_v27_2: None,
+                #[cfg(CONFIG_DRM_ASAHI_G16)]
+                g16: None,
+                raw_dev: core::ptr::null_mut(),
+                raw_stats: core::ptr::null_mut(),
+                stats: None,
+            })
+        }
+        #[cfg(not(CONFIG_DRM_ASAHI_M5))]
+        {
+            Err(ENODEV)
+        }
     }
 }
 
