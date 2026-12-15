@@ -9,6 +9,7 @@
 / {
 	aliases {
 		dcpext0 = &dcpext0;
+		sep = &sep;
 	};
 };
 
@@ -235,4 +236,17 @@
  */
 &avd {
 	dma-coherent;
+};
+
+/* apple_sep enables the SEP and its DART when it loads. */
+&sep_mbox {
+	status = "okay";
+};
+
+&spi2 {
+	status = "okay";
+};
+
+&mesa {
+	status = "okay";
 };
