@@ -2,7 +2,12 @@
 
 //! Immutable submissions and the DRM scheduler boundary for independent engines.
 
-use super::{command::Validated, completion::Completion, context::Context};
+use super::{
+    command::Validated,
+    completion::Completion,
+    context::Context,
+    fence::{InlineFences, InlineVec},
+};
 use crate::driver::AsahiDrmDevice;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 use kernel::{
@@ -138,7 +143,7 @@ pub(crate) struct Packet {
     /// True if this render belongs to an independent multi-render burst in its
     /// submit ioctl and may spread across a two-pair owner's sibling render pair.
     pub(crate) independent_burst: bool,
-    inputs: KVVec<Fence>,
+    inputs: InlineFences,
     /// The submission's own input fences ([`super::sync_input::Inputs`]), unless compute sources
     /// take them over in firmware.
     shared_inputs: Option<super::sync_input::CommandInputs>,
@@ -180,7 +185,7 @@ impl Packet {
         footprint: Option<Arc<super::hazard::Footprint>>,
         batch_renders: u16,
         independent_burst: bool,
-        inputs: KVVec<Fence>,
+        inputs: InlineFences,
         shared_inputs: Option<super::sync_input::CommandInputs>,
         producers: Option<Producers>,
         claim: Option<super::context::ComputeClaim>,
@@ -800,9 +805,14 @@ unsafe extern "C" {
     fn asahi_g17_rt_sub_destroy(sub: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
 }
 
+/// Inline capacity for reaped active jobs dropped outside `RtInner::queue.lock()`.
+const REAP_INLINE: usize = 4;
+
+type ReapedJobs<B> = InlineVec<ActiveJob<B>, REAP_INLINE>;
+
 struct RtEntry {
     packet: Arc<Packet>,
-    dependencies: KVVec<Fence>,
+    dependencies: InlineFences,
     dep_index: usize,
     scheduled: UserFence<super::fence::CompletionFence>,
     allowance_ms: u32,
@@ -826,14 +836,21 @@ struct RtQueue<B: Backend> {
 }
 
 impl<B: Backend> RtQueue<B> {
-    fn reap_completed(&mut self, reaped: &mut KVVec<ActiveJob<B>>) -> bool {
+    fn reap_completed(&mut self, reaped: &mut ReapedJobs<B>) -> bool {
         let old_head = self.active_head;
         for slot in self.active.iter_mut().skip(self.active_head) {
             if let Some(job) = slot.as_ref() {
                 if completion_fence_status(&job.fence) != 0 {
                     if let Some(done) = slot.take() {
-                        self.active_live = self.active_live.saturating_sub(1);
-                        let _ = reaped.push(done, GFP_KERNEL_ACCOUNT);
+                        match reaped.push_or_return(done, GFP_NOWAIT) {
+                            Ok(()) => {
+                                self.active_live = self.active_live.saturating_sub(1);
+                            }
+                            Err(done) => {
+                                *slot = Some(done);
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -879,7 +896,7 @@ impl<B: Backend> RtQueue<B> {
 
     fn peek_next(
         &mut self,
-        reaped: &mut KVVec<ActiveJob<B>>,
+        reaped: &mut ReapedJobs<B>,
         do_reap: bool,
     ) -> (DrainNext, usize, bool) {
         let mut head_changed = if do_reap {
@@ -1000,7 +1017,7 @@ impl<B: Backend> RtInner<B> {
         if sub.is_null() {
             return;
         }
-        let mut reaped = KVVec::new();
+        let mut reaped = ReapedJobs::new();
         let now = super::now_ns();
         let timeout_ns = u64::from(TIMEOUT_MS) * 1_000_000;
         let (slot_idx, mut head) = {
@@ -1120,31 +1137,27 @@ impl<B: Backend> RtInner<B> {
     fn pop_published_locked(
         &self,
         q: &mut RtQueue<B>,
-        hw_fence: Option<Fence>,
-    ) -> (Option<RtEntry>, bool) {
+        mut hw_fence: Option<Fence>,
+    ) -> (Option<RtEntry>, Option<Fence>, bool) {
         let head = q.head;
         let popped = q.entries.get_mut(head).and_then(Option::take);
         let mut arm = false;
         if let Some(ref e) = popped {
-            if let Some(fence) = hw_fence {
-                let was_empty = q.active_live == 0;
-                let timeout = self.make_timeout(&e.packet, e.allowance_ms);
-                let deadline_ns = if was_empty {
-                    super::now_ns().saturating_add(u64::from(TIMEOUT_MS) * 1_000_000)
-                } else {
-                    0
-                };
-                if q.active
-                    .push(
-                        Some(ActiveJob {
-                            fence,
-                            timeout,
-                            deadline_ns,
-                        }),
-                        GFP_KERNEL_ACCOUNT,
-                    )
-                    .is_ok()
-                {
+            if hw_fence.is_some() && q.active.reserve(1, GFP_KERNEL_ACCOUNT).is_ok() {
+                if let Some(fence) = hw_fence.take() {
+                    let was_empty = q.active_live == 0;
+                    let timeout = self.make_timeout(&e.packet, e.allowance_ms);
+                    let deadline_ns = if was_empty {
+                        super::now_ns().saturating_add(u64::from(TIMEOUT_MS) * 1_000_000)
+                    } else {
+                        0
+                    };
+                    let pushed = q.active.push_within_capacity(Some(ActiveJob {
+                        fence,
+                        timeout,
+                        deadline_ns,
+                    }));
+                    debug_assert!(pushed.is_ok());
                     q.active_live += 1;
                     arm = was_empty;
                 }
@@ -1155,7 +1168,7 @@ impl<B: Backend> RtInner<B> {
                 q.head = 0;
             }
         }
-        (popped, arm)
+        (popped, hw_fence, arm)
     }
 
     fn drain(&self, nonblocking: bool) -> bool {
@@ -1172,7 +1185,7 @@ impl<B: Backend> RtInner<B> {
         // returning, parking on a fence callback, falling back to blocking
         // publish, or unwinding on error.
         let mut doorbells = InlineDoorbellGuard::new(&*self.backend);
-        let mut reaped: KVVec<ActiveJob<B>> = KVVec::new();
+        let mut reaped: ReapedJobs<B> = ReapedJobs::new();
         let mut drain_started = false;
 
         let (mut next, active_live, head_changed) = {
@@ -1247,15 +1260,16 @@ impl<B: Backend> RtInner<B> {
                             doorbells.flush_now();
                             drain_started = false;
                         }
-                        let (entry, arm_wdog, next_item, live, changed) = {
+                        let (entry, untracked_fence, arm_wdog, next_item, live, changed) = {
                             let mut q = self.queue.lock();
-                            let (popped, arm) = self.pop_published_locked(
+                            let (popped, dropped_fence, arm) = self.pop_published_locked(
                                 &mut q,
                                 res.is_ok().then(|| packet.completion.scheduler_fence()),
                             );
                             let (n, live, changed) = q.peek_next(&mut reaped, false);
-                            (popped, arm, n, live, changed)
+                            (popped, dropped_fence, arm, n, live, changed)
                         };
+                        drop(untracked_fence);
                         if !reaped.is_empty() {
                             reaped.clear();
                         }
@@ -1305,13 +1319,14 @@ impl<B: Backend> RtInner<B> {
                         4,
                         res.as_ref().err().map_or(0, |error| error.to_errno()),
                     );
-                    let (entry, arm_wdog, next_item, live, changed) = {
+                    let (entry, untracked_fence, arm_wdog, next_item, live, changed) = {
                         let mut q = self.queue.lock();
-                        let (popped, arm) =
+                        let (popped, dropped_fence, arm) =
                             self.pop_published_locked(&mut q, res.as_ref().ok().cloned());
                         let (n, live, changed) = q.peek_next(&mut reaped, false);
-                        (popped, arm, n, live, changed)
+                        (popped, dropped_fence, arm, n, live, changed)
                     };
+                    drop(untracked_fence);
                     if !reaped.is_empty() {
                         reaped.clear();
                     }
@@ -1332,6 +1347,41 @@ impl<B: Backend> RtInner<B> {
             }
         }
     }
+    #[inline(never)]
+    fn record_inline_active(&self, packet: &Arc<Packet>, allowance_ms: u32) {
+        let mut reaped = ReapedJobs::new();
+        let arm_wdog = {
+            let mut q = self.queue.lock();
+            q.reap_completed(&mut reaped);
+            if q.active.reserve(1, GFP_KERNEL_ACCOUNT).is_ok() {
+                let was_empty = q.active_live == 0;
+                let timeout = self.make_timeout(packet, allowance_ms);
+                let deadline_ns = if was_empty {
+                    super::now_ns().saturating_add(u64::from(TIMEOUT_MS) * 1_000_000)
+                } else {
+                    0
+                };
+                let pushed = q.active.push_within_capacity(Some(ActiveJob {
+                    fence: packet.completion.scheduler_fence(),
+                    timeout,
+                    deadline_ns,
+                }));
+                debug_assert!(pushed.is_ok());
+                q.active_live += 1;
+                was_empty
+            } else {
+                false
+            }
+        };
+        drop(reaped);
+        if arm_wdog {
+            let sub = self.sub.load(Ordering::Acquire);
+            if !sub.is_null() {
+                // SAFETY: `sub` is valid for the lifetime of `RtInner`.
+                unsafe { asahi_g17_rt_sub_arm_wdog(sub, TIMEOUT_MS, true) };
+            }
+        }
+    }
 }
 
 struct RtScheduler<B: Backend> {
@@ -1340,7 +1390,22 @@ struct RtScheduler<B: Backend> {
     signaled: Fence,
 }
 
+/// Allocates the next `scheduled` fence on an `RtScheduler`'s single FIFO
+/// timeline (`fences` context 0) with strictly increasing `seqno`, avoiding
+/// global atomic `dma_fence_context_alloc(1)` per queued command.
+fn alloc_rt_scheduled_fence(
+    fences: &FenceContexts,
+) -> Result<UserFence<super::fence::CompletionFence>> {
+    Ok(fences.new_fence(0, super::fence::CompletionFence)?.into())
+}
+
 impl<B: Backend> RtScheduler<B> {
+    /// Every entry is pushed to `rt.inner.queue.entries` in creation order and
+    /// signaled strictly in FIFO order by serialized `RtInner::drain()` or
+    /// `RtScheduler::drop()`. `rt.signaled` uses its own independent context.
+    fn next_scheduled_fence(&self) -> Result<UserFence<super::fence::CompletionFence>> {
+        alloc_rt_scheduled_fence(&self.fences)
+    }
     fn new(backend: Arc<B>, engine: Engine, credits: u32) -> Result<Self> {
         let credits = credits.max(1) as usize;
         let fences =
@@ -1437,12 +1502,15 @@ pub(crate) struct Scheduler<B: Backend> {
     // Cancel entity jobs before dropping the scheduler's owning reference.
     entity: Option<sched::Entity<Job<B>>>,
     _scheduler: Option<sched::Scheduler<Job<B>>>,
-    rt: Option<RtScheduler<B>>,
     /// Staged `RtScheduler` entries accumulated while `rt_batch_active` is set
     /// during a multi-command `Queue::submit()`, flushed under one queue lock
-    /// and one `asahi_g17_rt_sub_queue(sub)` wake.
+    /// and one `asahi_g17_rt_sub_queue(sub)` wake. Declared before `rt` so any
+    /// staged entries drop before `RtScheduler::drop()`.
     rt_batch: KVVec<RtEntry>,
     rt_batch_active: bool,
+    rt_batch_budget: usize,
+    rt_queue_reserved: usize,
+    rt: Option<RtScheduler<B>>,
     backend: Arc<B>,
     allowance_ms: u32,
 }
@@ -1558,9 +1626,11 @@ impl<B: Backend> Scheduler<B> {
             return Ok(Self {
                 entity: None,
                 _scheduler: None,
-                rt: Some(rt),
                 rt_batch: KVVec::new(),
                 rt_batch_active: false,
+                rt_batch_budget: 0,
+                rt_queue_reserved: 0,
+                rt: Some(rt),
                 backend,
                 allowance_ms,
             });
@@ -1573,9 +1643,11 @@ impl<B: Backend> Scheduler<B> {
         Ok(Self {
             entity: Some(entity),
             _scheduler: Some(scheduler),
-            rt: None,
             rt_batch: KVVec::new(),
             rt_batch_active: false,
+            rt_batch_budget: 0,
+            rt_queue_reserved: 0,
+            rt: None,
             backend,
             allowance_ms,
         })
@@ -1593,6 +1665,8 @@ impl<B: Backend> Scheduler<B> {
             return Ok(());
         }
         self.rt_batch.reserve(count, GFP_KERNEL)?;
+        self.rt_batch_budget = count;
+        self.rt_queue_reserved = 0;
         self.rt_batch_active = true;
         Ok(())
     }
@@ -1600,50 +1674,50 @@ impl<B: Backend> Scheduler<B> {
     /// Pushes all staged `rt_batch` entries into `rt.inner.queue` in FIFO order
     /// under a single mutex acquisition, increments `backlog` for every entry
     /// before unlocking, and issues a single `asahi_g17_rt_sub_queue(sub)` wake.
-    pub(crate) fn flush_rt_batch(&mut self) -> Result {
+    /// Infallible because `Scheduler::enqueue()` pre-reserves `q.entries` before
+    /// allocating each staged entry's scheduled fence.
+    pub(crate) fn flush_rt_batch(&mut self) {
         if self.rt_batch.is_empty() {
-            return Ok(());
+            return;
         }
         let Some(rt) = &self.rt else {
             self.rt_batch.clear();
-            return Ok(());
+            self.rt_queue_reserved = 0;
+            return;
         };
         let count = self.rt_batch.len();
         {
             let mut q = rt.inner.queue.lock();
-            if let Err(err) = q.entries.reserve(count, GFP_KERNEL) {
-                drop(q);
-                let err: Error = err.into();
-                for entry in self.rt_batch.drain_all() {
-                    entry.packet.completion.fail_unpublished(err);
-                    entry.scheduled.set_error(err);
-                    entry.scheduled.signal();
-                }
-                return Err(err);
+            if q.head >= q.entries.len() {
+                q.entries.clear();
+                q.head = 0;
             }
             for entry in self.rt_batch.drain_all() {
                 self.backend.count_backlog(&entry.packet);
-                let _ = q.entries.push(Some(entry), GFP_KERNEL);
+                let pushed = q.entries.push_within_capacity(Some(entry));
+                debug_assert!(pushed.is_ok());
             }
         }
+        self.rt_queue_reserved = self.rt_queue_reserved.saturating_sub(count);
         let sub = rt.inner.sub.load(Ordering::Acquire);
         if !sub.is_null() {
             // SAFETY: `sub` is valid for the lifetime of `rt`.
             unsafe { asahi_g17_rt_sub_queue(sub) };
         }
-        Ok(())
     }
 
     /// Ends an active submit batch and flushes any staged entries.
-    pub(crate) fn end_rt_batch(&mut self) -> Result {
+    pub(crate) fn end_rt_batch(&mut self) {
         self.rt_batch_active = false;
-        self.flush_rt_batch()
+        self.flush_rt_batch();
+        self.rt_batch_budget = 0;
+        self.rt_queue_reserved = 0;
     }
 
     pub(crate) fn enqueue(
         &mut self,
         packet: Arc<Packet>,
-        dependencies: KVVec<Fence>,
+        dependencies: InlineFences,
         early: bool,
         publication: Option<super::completion::PreparedPublication>,
         doorbells: &mut InlineDoorbellGuard<'_, B>,
@@ -1687,46 +1761,33 @@ impl<B: Backend> Scheduler<B> {
             super::trace::schedule(&packet, if inline { 1 } else { 2 }, queued_reason);
             let scheduled = if inline {
                 if packet.is_published() {
-                    let mut reaped = KVVec::new();
-                    let arm_wdog = {
-                        let mut q = rt.inner.queue.lock();
-                        q.reap_completed(&mut reaped);
-                        let was_empty = q.active_live == 0;
-                        let timeout = rt.inner.make_timeout(&packet, self.allowance_ms);
-                        let deadline_ns = if was_empty {
-                            super::now_ns().saturating_add(u64::from(TIMEOUT_MS) * 1_000_000)
-                        } else {
-                            0
-                        };
-                        if q.active
-                            .push(
-                                Some(ActiveJob {
-                                    fence: packet.completion.scheduler_fence(),
-                                    timeout,
-                                    deadline_ns,
-                                }),
-                                GFP_KERNEL_ACCOUNT,
-                            )
-                            .is_ok()
-                        {
-                            q.active_live += 1;
-                            was_empty
-                        } else {
-                            false
-                        }
-                    };
-                    drop(reaped);
-                    if arm_wdog {
-                        let sub = rt.inner.sub.load(Ordering::Acquire);
-                        if !sub.is_null() {
-                            // SAFETY: `sub` is valid for the lifetime of `rt`.
-                            unsafe { asahi_g17_rt_sub_arm_wdog(sub, TIMEOUT_MS, true) };
-                        }
-                    }
+                    rt.inner.record_inline_active(&packet, self.allowance_ms);
                 }
                 rt.signaled.clone()
-            } else {
-                let scheduled_uf = match super::fence::independent(&rt.fences) {
+            } else if self.rt_batch_active {
+                if let Err(err) = self.rt_batch.reserve(1, GFP_KERNEL) {
+                    let err: Error = err.into();
+                    packet.completion.fail_unpublished(err);
+                    return Err(err);
+                }
+                if self.rt_queue_reserved <= self.rt_batch.len() {
+                    let need = self.rt_batch_budget.max(self.rt_batch.len() + 1);
+                    let reserve_res = {
+                        let mut q = rt.inner.queue.lock();
+                        if q.head >= q.entries.len() {
+                            q.entries.clear();
+                            q.head = 0;
+                        }
+                        q.entries.reserve(need, GFP_KERNEL)
+                    };
+                    if let Err(err) = reserve_res {
+                        let err: Error = err.into();
+                        packet.completion.fail_unpublished(err);
+                        return Err(err);
+                    }
+                    self.rt_queue_reserved = need;
+                }
+                let scheduled_uf = match rt.next_scheduled_fence() {
                     Ok(f) => f,
                     Err(err) => {
                         packet.completion.fail_unpublished(err);
@@ -1746,40 +1807,62 @@ impl<B: Backend> Scheduler<B> {
                     scheduled: scheduled_uf,
                     allowance_ms: self.allowance_ms,
                 };
-                if self.rt_batch_active {
-                    if let Err(err) = self.rt_batch.reserve(1, GFP_KERNEL) {
+                if packet.completion.needs_source_ready() {
+                    packet
+                        .completion
+                        .set_source_ready(packet.engine() == Engine::Compute, ready_f);
+                }
+                let pushed = self.rt_batch.push_within_capacity(entry);
+                debug_assert!(pushed.is_ok());
+                scheduled_f
+            } else {
+                let scheduled_f = {
+                    let mut q = rt.inner.queue.lock();
+                    if q.head >= q.entries.len() {
+                        q.entries.clear();
+                        q.head = 0;
+                    }
+                    if let Err(err) = q.entries.reserve(1, GFP_KERNEL) {
+                        drop(q);
                         let err: Error = err.into();
                         packet.completion.fail_unpublished(err);
                         return Err(err);
                     }
+                    let scheduled_uf = match rt.next_scheduled_fence() {
+                        Ok(f) => f,
+                        Err(err) => {
+                            drop(q);
+                            packet.completion.fail_unpublished(err);
+                            return Err(err);
+                        }
+                    };
+                    let scheduled_f = Fence::from_fence(&scheduled_uf);
+                    let ready_f = if host_timestamps {
+                        completed.clone()
+                    } else {
+                        scheduled_f.clone()
+                    };
+                    let entry = RtEntry {
+                        packet: packet.clone(),
+                        dependencies,
+                        dep_index: 0,
+                        scheduled: scheduled_uf,
+                        allowance_ms: self.allowance_ms,
+                    };
                     if packet.completion.needs_source_ready() {
                         packet
                             .completion
                             .set_source_ready(packet.engine() == Engine::Compute, ready_f);
                     }
-                    let _ = self.rt_batch.push(entry, GFP_KERNEL);
-                } else {
-                    {
-                        let mut q = rt.inner.queue.lock();
-                        if let Err(err) = q.entries.reserve(1, GFP_KERNEL) {
-                            drop(q);
-                            let err: Error = err.into();
-                            packet.completion.fail_unpublished(err);
-                            return Err(err);
-                        }
-                        if packet.completion.needs_source_ready() {
-                            packet
-                                .completion
-                                .set_source_ready(packet.engine() == Engine::Compute, ready_f);
-                        }
-                        self.backend.count_backlog(&packet);
-                        let _ = q.entries.push(Some(entry), GFP_KERNEL);
-                    }
-                    let sub = rt.inner.sub.load(Ordering::Acquire);
-                    if !sub.is_null() {
-                        // SAFETY: `sub` is valid for the lifetime of `rt`.
-                        unsafe { asahi_g17_rt_sub_queue(sub) };
-                    }
+                    self.backend.count_backlog(&packet);
+                    let pushed = q.entries.push_within_capacity(Some(entry));
+                    debug_assert!(pushed.is_ok());
+                    scheduled_f
+                };
+                let sub = rt.inner.sub.load(Ordering::Acquire);
+                if !sub.is_null() {
+                    // SAFETY: `sub` is valid for the lifetime of `rt`.
+                    unsafe { asahi_g17_rt_sub_queue(sub) };
                 }
                 scheduled_f
             };
@@ -1869,7 +1952,12 @@ impl<B: Backend> Scheduler<B> {
 
 #[kernel::macros::kunit_tests(asahi_g17_job_expiry)]
 mod tests {
-    use super::PublishedExpiry;
+    use super::{alloc_rt_scheduled_fence, fence_status, PublishedExpiry};
+    use kernel::{
+        c_str,
+        dma_fence::{Fence, FenceContexts, RawDmaFence},
+        prelude::*,
+    };
 
     #[test]
     fn only_an_expiry_after_a_published_one_is_again() {
@@ -1883,5 +1971,57 @@ mod tests {
         assert!(expiry.expire(true));
         // Published at the read stays published: a later unpublished read cannot reset it.
         assert!(expiry.expire(false));
+    }
+
+    #[test]
+    fn rt_scheduled_fences_share_monotonic_fifo_context_distinct_from_signaled() -> Result {
+        let fences = FenceContexts::new(
+            1,
+            c_str!("aurora_g17_rt_sched_test"),
+            kernel::static_lock_class!(),
+        )?;
+        let signaled_uf = super::super::fence::independent(&fences)?;
+        signaled_uf.signal();
+        let signaled = Fence::from_fence(&signaled_uf);
+        // SAFETY: `signaled` owns a live dma_fence; `context` is immutable after init.
+        let signaled_ctx = unsafe { (*signaled.raw()).context };
+
+        let s1 = alloc_rt_scheduled_fence(&fences)?;
+        let s2 = alloc_rt_scheduled_fence(&fences)?;
+        let s3 = alloc_rt_scheduled_fence(&fences)?;
+        let s4 = alloc_rt_scheduled_fence(&fences)?;
+
+        let all = [&s1, &s2, &s3, &s4];
+        // SAFETY: Each `UserFence` owns a live dma_fence; `context`/`seqno` are immutable.
+        let ctx0 = unsafe { (*all[0].raw()).context };
+        assert_ne!(ctx0, signaled_ctx);
+        let mut prev_seq = 0u64;
+        for uf in all {
+            // SAFETY: As above.
+            let (ctx, seq) = unsafe { ((*uf.raw()).context, (*uf.raw()).seqno) };
+            assert_eq!(ctx, ctx0);
+            assert!(seq > prev_seq);
+            prev_seq = seq;
+        }
+
+        // Normal FIFO signaling (s1, s2) followed by error/drop teardown (s3, s4).
+        let f1 = Fence::from_fence(&s1);
+        let f2 = Fence::from_fence(&s2);
+        let f3 = Fence::from_fence(&s3);
+        let f4 = Fence::from_fence(&s4);
+        assert_eq!(fence_status(&f1), 0);
+        s1.signal();
+        assert!(fence_status(&f1) > 0);
+        assert_eq!(fence_status(&f2), 0);
+        s2.signal();
+        assert!(fence_status(&f2) > 0);
+
+        s3.set_error(ECANCELED);
+        s3.signal();
+        s4.set_error(ECANCELED);
+        s4.signal();
+        assert_eq!(fence_status(&f3), ECANCELED.to_errno());
+        assert_eq!(fence_status(&f4), ECANCELED.to_errno());
+        Ok(())
     }
 }

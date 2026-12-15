@@ -942,7 +942,8 @@ ASAHI_TESTS = {
     'g17-capacity-backoff-tests.py': [([], PASS)],
     'g17-capacity-fault-tests.py': [([], PASS)],
     'g17-chunk-work-guard-tests.py': [([], PASS)]
-        + mutations('--mutation', ('no-guard', 'no-finish-enqueue'), []),
+        + mutations('--mutation', ('no-guard', 'no-finish-enqueue',
+                                   'drop-while-borrowed', 'leak-last-borrow'), []),
     'g17-compute-constructor-tests.py': [([], PASS)],
     'g17-compute-reserve-tests.py': [([], PASS)] + mutations(
         '--mutation', ['allocating-bind', 'allocating-graph', 'publication-allocates',
@@ -1232,7 +1233,16 @@ ASAHI_TESTS = {
                                    'skip-submit-batch-flush',
                                    'skip-render-direct-nondefer-flush',
                                    'skip-host-only-doorbell-flush',
-                                   'ignore-batch-flush-error'), []),
+                                   'skip-prereserve-before-fence'), []),
+    'g17-submit-alloc-lock-slim-tests.py': [([], PASS)]
+        + mutations('--mutation', ('file-double-mutex-lock',
+                                   'file-zero-size-locks',
+                                   'rt-scheduled-uses-independent',
+                                   'inline-always-spills',
+                                   'inline-skip-clear-drop',
+                                   'inline-iter-leaks-tail',
+                                   'queue-uses-kvvec-deps',
+                                   'reap-drops-on-oom'), []),
     'g17-m5-rt-scheduler-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-wdog-slot-guard', 'drop-deadline-check', 'drop-in-task-guard'), []),
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]
