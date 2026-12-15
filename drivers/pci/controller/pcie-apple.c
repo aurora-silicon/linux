@@ -1915,6 +1915,17 @@ static void apple_pcie_tunnel_wait_ready(struct apple_pcie *pcie)
 		msleep(jiffies_to_msecs(left));
 }
 
+/*
+ * After a tunneled link comes back during system resume, downstream pci_devs
+ * are already enumerated; wait the PCIe post-training configuration-request
+ * window (PCIe r6.0, sec 6.6.1) rather than the 1 s initial bus-scan delay.
+ */
+static void apple_pcie_tunnel_wait_resume_ready(struct apple_pcie *pcie)
+{
+	(void)pcie;
+	msleep(PCIE_RESET_CONFIG_WAIT_MS);
+}
+
 static int apple_pcie_tunnel_start(struct apple_pcie_port *port)
 {
 	struct apple_pcie *pcie = port->pcie;
@@ -6307,11 +6318,10 @@ static void apple_pcie_t8132_port_routes(struct apple_pcie_port *port)
 	apple_pcie_port_writel(port, port->saved_msicfg, PORT_MSICFG);
 }
 
-static int apple_pcie_t8132_port_restore(struct apple_pcie_port *port)
+static int apple_pcie_t8132_port_restore_begin(struct apple_pcie_port *port)
 {
 	struct pci_host_bridge *bridge = pci_host_bridge_from_priv(port->pcie);
 	struct pci_dev *rp;
-	u32 val;
 	int ret;
 
 	/* These restore the pins' function and direction as well. */
@@ -6333,25 +6343,6 @@ static int apple_pcie_t8132_port_restore(struct apple_pcie_port *port)
 		pci_restore_state(rp);
 		pci_dev_put(rp);
 	}
-
-	/* The reference clock before the endpoints leave reset. */
-	msleep(PCIE_T_PVPERL_MS);
-	ret = gpiod_set_value(port->sleep_perst, 0);
-	if (ret)
-		return ret;
-	/* As for the managed radio: the endpoint is out of reset before its link trains. */
-	msleep(PCIE_RESET_CONFIG_WAIT_MS);
-	apple_pcie_port_writel(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
-	ret = readl_poll_timeout(port->base + PORT_LINKSTS, val, val & PORT_LINKSTS_UP,
-				 1000, T8132_LINK_UP_US);
-	if (ret)
-		return ret;
-	/* Before configuration requests (PCIe r5.0, 6.6.1) */
-	msleep(PCIE_RESET_CONFIG_WAIT_MS);
-
-	apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
-	apple_pcie_port_writel(port, port->saved_intmask, PORT_INTMSK);
-	apple_pcie_port_enable_irq(port);
 	return 0;
 }
 
@@ -6382,11 +6373,18 @@ static void apple_pcie_t8132_port_failed(struct apple_pcie_port *port, int err, 
 		port->idx, touch_mmio ? "sleep" : "s2idle APCIe raise failure", err);
 }
 
+/*
+ * Restore every live T8132 port in lockstep phases so the Tpvperl, post-PERST#
+ * and post-training PCIe delays run once across all ports instead of serially
+ * per port. Each port sees the exact same register and reset sequence.
+ */
 static int apple_pcie_t8132_resume_noirq(struct apple_pcie *pcie)
 {
 	struct apple_pcie_port *port;
 	bool s2idle_lowered = !pm_resume_via_firmware() &&
 			      apple_sleep_s2idle_apcie_lowered();
+	unsigned long active = 0;
+	u32 val;
 	int ret;
 
 	pcie->t8132_sleep_down = false;
@@ -6398,19 +6396,68 @@ static int apple_pcie_t8132_resume_noirq(struct apple_pcie *pcie)
 		return 0;
 	}
 
+	if (!pm_resume_via_firmware() && !s2idle_lowered) {
+		list_for_each_entry(port, &pcie->ports, entry) {
+			if (!READ_ONCE(port->link_failed))
+				apple_pcie_port_enable_irq(port);
+		}
+		return 0;
+	}
+
 	list_for_each_entry(port, &pcie->ports, entry) {
 		if (READ_ONCE(port->link_failed))
 			continue;
-		/* A refused sleep (or s2idle that kept APCIe up) took nothing. */
-		if (!pm_resume_via_firmware() && !s2idle_lowered) {
-			apple_pcie_port_enable_irq(port);
-			continue;
-		}
-		ret = apple_pcie_t8132_port_restore(port);
+		ret = apple_pcie_t8132_port_restore_begin(port);
 		if (ret) {
 			apple_pcie_t8132_port_failed(port, ret, true);
 			continue;
 		}
+		active |= BIT(port->idx);
+	}
+	if (!active)
+		return 0;
+
+	/* The reference clock before the endpoints leave reset. */
+	msleep(PCIE_T_PVPERL_MS);
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (!(active & BIT(port->idx)))
+			continue;
+		ret = gpiod_set_value(port->sleep_perst, 0);
+		if (ret) {
+			active &= ~BIT(port->idx);
+			apple_pcie_t8132_port_failed(port, ret, true);
+		}
+	}
+	if (!active)
+		return 0;
+
+	/* As for the managed radio: the endpoints are out of reset before their links train. */
+	msleep(PCIE_RESET_CONFIG_WAIT_MS);
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (active & BIT(port->idx))
+			apple_pcie_port_writel(port, PORT_LTSSMCTL_START, PORT_LTSSMCTL);
+	}
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (!(active & BIT(port->idx)))
+			continue;
+		ret = readl_poll_timeout(port->base + PORT_LINKSTS, val,
+					 val & PORT_LINKSTS_UP, 1000, T8132_LINK_UP_US);
+		if (ret) {
+			active &= ~BIT(port->idx);
+			apple_pcie_t8132_port_failed(port, ret, true);
+		}
+	}
+	if (!active)
+		return 0;
+
+	/* Before configuration requests (PCIe r5.0, 6.6.1) */
+	msleep(PCIE_RESET_CONFIG_WAIT_MS);
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (!(active & BIT(port->idx)))
+			continue;
+		apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
+		apple_pcie_port_writel(port, port->saved_intmask, PORT_INTMSK);
+		apple_pcie_port_enable_irq(port);
 		/* Only a port that's up is apple-sleep's to stop in the next sleep. */
 		apple_sleep_apcie_port_up(port->idx);
 		dev_info(pcie->dev, "port %d: link restored after %s\n",
