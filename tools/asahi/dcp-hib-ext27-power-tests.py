@@ -49,6 +49,7 @@ typedef uint32_t u32;
 #define GENMASK(h, l) (((~0u) << (l)) & (~0u >> (31 - (h))))
 #define FIELD_GET(m, v) (((v) & (m)) / ((m) & ~((m) << 1)))
 #define dev_info(dev, ...) ((void)0)
+#define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define scoped_guard(kind, lock) for (bool once = true; once; once = false)
 #define guard(kind) (void)
@@ -57,12 +58,13 @@ struct dcp_s2r_layout { unsigned int disp_cpu; };
 enum power { DCP_EXT_POWER_ON, DCP_EXT_POWER_OFF, DCP_EXT_POWER_UNCERTAIN };
 struct apple_dcp {
     void *dev;
+    struct { bool external_processor; } hw;
     enum power ext_idle_power;
     enum { DCP_EXT_IDLE_ON, DCP_EXT_IDLE_OFF, DCP_EXT_IDLE_FAILED, DCP_EXT_IDLE_CLOSED } ext_idle_state;
     enum { DCP_HIB_NONE, DCP_HIB_RESTARTING } hib_phase;
     int ext_idle_lock, hpd_mutex, ext_idle_wq, ext_idle_err;
     bool ext_idle_initialized, ext_idle_domains_off, ext_idle_paused, ext_idle_armed;
-    bool t6041_ext_idle;
+    bool t6041_ext_idle, ext_idle_v27;
     bool s2r_domains_up, s2r_pmc_off, s2r_pmc_restore, s2r_fw_down;
 };
 static void dcp_pmc_forget(struct apple_dcp *dcp) {}
@@ -157,7 +159,9 @@ def main():
         reset = 'dcp->ext_idle_power = DCP_EXT_POWER_ON;'
         assert reopen.count(reset) == 1
         reopen = reopen.replace(reset, '')
-    suspend = function(src, 'dcp_ext_idle_failed_dark_locked') + '\n' + function(src, 'dcp_ext_idle_suspend')
+    suspend = '\n'.join(function(src, name) for name in (
+        'dcp_ext_idle_failed_dark_locked', 'dcp_v27_ext_idle_dark_locked',
+        '__dcp_ext_idle_suspend', 'dcp_ext_idle_suspend'))
     if args.mutation == 'always-on':
         body = body.replace('\tif (ret)\n\t\treturn ret;\n\tif (', '\tif (ret)\n\t\treturn ret;\n\tif (1 || (', 1).replace('DCP_PS_ACTIVE)))\n\t\treturn 0;', 'DCP_PS_ACTIVE))))\n\t\treturn 0;', 1)
     # The power-word field names the function uses, as dcp.c defines them.
