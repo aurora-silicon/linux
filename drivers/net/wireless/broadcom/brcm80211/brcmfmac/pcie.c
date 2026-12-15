@@ -4316,6 +4316,7 @@ static struct pci_driver brcmf_pciedrvr = {
 	.driver.pm = &brcmf_pciedrvr_pm,
 #endif
 	.driver.coredump = brcmf_dev_coredump,
+	.driver.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 };
 
 

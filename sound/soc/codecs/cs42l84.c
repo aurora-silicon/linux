@@ -2659,6 +2659,7 @@ static struct i2c_driver cs42l84_i2c_driver = {
 		.name = "cs42l84",
 		.of_match_table = cs42l84_of_match,
 		.pm = pm_sleep_ptr(&cs42l84_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.id_table = cs42l84_id,
 	.probe = cs42l84_i2c_probe,

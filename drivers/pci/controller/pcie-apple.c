@@ -11814,6 +11814,7 @@ static struct platform_driver apple_pcie_driver = {
 		.of_match_table		= apple_pcie_of_match,
 		.suppress_bind_attrs	= true,
 		.pm			= &apple_pcie_pm_ops,
+		.probe_type		= PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 module_platform_driver(apple_pcie_driver);
