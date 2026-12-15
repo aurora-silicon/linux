@@ -381,7 +381,7 @@ jobs:
       ${{ github.repository == 'aurora-silicon/linux' &&
           (github.event_name != 'pull_request' ||
            github.event.pull_request.head.repo.full_name == github.repository) &&
-          'namespace-profile-default' || 'ubuntu-24.04' }}
+          'namespace-profile-linux-amd64-build' || 'ubuntu-24.04' }}
     permissions:
       actions: read
       contents: read
