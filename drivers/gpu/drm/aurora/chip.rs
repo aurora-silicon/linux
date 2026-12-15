@@ -71,6 +71,38 @@ pub(crate) const CHIP_F_PAGE_TLBI: u32 = 1 << 10;
 pub(crate) const CHIP_F_NATIVE_GPU_PERMS: u32 = 1 << 11;
 /// Single-ASC SKSM 26B123 merged-root protocol with V25F84 compute and V25G83 render.
 pub(crate) const CHIP_F_SKSM_V26B123: u32 = 1 << 12;
+/// Multiple boards share `chip_id` and are refined from SGX ID registers (`select_t6050`).
+pub(crate) const CHIP_F_ID_SELECT: u32 = 1 << 13;
+/// Firmware reports separate tiling-stage GPU time ticks (`fdinfo` `tiling` engine).
+pub(crate) const CHIP_F_TA_TICKS: u32 = 1 << 14;
+/// Renders accept compressed multisample depth/stencil (`DRM_AURORA_FEAT_MSAA_ZLS_COMPRESSION`).
+pub(crate) const CHIP_F_MSAA_ZLS_COMP: u32 = 1 << 15;
+/// Renders accept 8x MSAA (`samples == 8`).
+pub(crate) const CHIP_F_SAMPLES8: u32 = 1 << 16;
+/// Renders accept attachment lists (`DRM_AURORA_FEAT_RENDER_ATTACHMENTS`).
+pub(crate) const CHIP_F_RENDER_ATTACHMENTS: u32 = 1 << 17;
+/// Compute packets accept MCache attachment lists (`DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS`).
+pub(crate) const CHIP_F_COMPUTE_MCACHE: u32 = 1 << 18;
+/// Classic pre-G16 vertex-clustering disable render flag (`NO_VERTEX_CLUSTERING`).
+pub(crate) const CHIP_F_NO_VERTEX_CLUSTERING: u32 = 1 << 19;
+/// Merged kernel/lower UAT roots: preserve bootloader L1 entries past index 3.
+pub(crate) const CHIP_F_UAT_MERGED_ROOTS: u32 = 1 << 20;
+/// PPL handoff v3 magic default (AGX gen 15+).
+pub(crate) const CHIP_F_PPL_MAGIC_V3: u32 = 1 << 21;
+/// ASID reuse generation is carried in context tokens and wraps 255 -> 1 (never 0).
+pub(crate) const CHIP_F_NONZERO_ASID_GEN: u32 = 1 << 22;
+/// Classic G16 per-binding UAT root incarnation bump on VM rebind.
+pub(crate) const CHIP_F_INC_PER_BINDING: u32 = 1 << 23;
+/// Classic power-domain / PMP runtime PM attachment policy.
+pub(crate) const CHIP_F_CLASSIC_PM: u32 = 1 << 24;
+/// Enable GPU soft faults by default (`soft_faults=2`).
+pub(crate) const CHIP_F_SOFT_FAULTS_DEFAULT: u32 = 1 << 25;
+/// Prefer preserved bootloader ADT `/arm-io/sgx` OPP table.
+pub(crate) const CHIP_F_ADT_OPPS: u32 = 1 << 26;
+/// Load T6040 v2 bootloader calibration table.
+pub(crate) const CHIP_F_T6040_CAL: u32 = 1 << 27;
+/// Classic G16G supports depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
+pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
 
 /// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
 /// page whether it is powered, under the handoff lock (stock g16/hw.rs:1155-1159).
@@ -80,6 +112,13 @@ pub(crate) const CLASSIC_HANDOFF_POWERED: usize = 0x648;
 pub(crate) enum UatMode {
     PplHandoff,
     PublishedRoots,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CmdAbi {
+    Classic,
+    SksmHal200,
+    SksmHal300,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -149,9 +188,21 @@ pub(crate) struct ChipSpec {
     pub(crate) hal_gen: u32,
     pub(crate) sched_tier: u32,
     pub(crate) uat_mode: UatMode,
+    pub(crate) cmd_abi: CmdAbi,
+    pub(crate) rt_tier: crate::rt::Tier,
     pub(crate) classic_abi: ClassicWireAbi,
     pub(crate) host_block: HostBlockMode,
     pub(crate) flags: u32,
+    /// CPU cluster `FREQ_QOS_MIN` floor percent during refill-bound streams (100 on Classic,
+    /// T6040 and M5; 50 on G17P).
+    pub(crate) feed_floor_pct: u8,
+    /// Optional RTKit RX `uclamp_min` cap applied while GPU-bound (`Some(256)` on G17P only).
+    pub(crate) gpu_bound_rx_util_min: Option<i32>,
+    /// Kernel-lower L2 page-table indices preallocated before firmware boot.
+    pub(crate) klpt_prealloc_l2: &'static [usize],
+    /// Initial `UatHandoff.cur_slot` and `UatHandoff.unk2` for `PublishedRoots` handoff init.
+    pub(crate) handoff_init_slot: u32,
+    pub(crate) handoff_init_unk2: u8,
     pub(crate) first_user_asid: u32,
     pub(crate) last_user_asid: u32,
     pub(crate) max_tile_buffer_bytes: u32,
@@ -776,7 +827,7 @@ impl ChipSpec {
     /// `supports_zls_depth_only`). Classic G15 shares the backend without this mode.
     #[inline]
     pub(crate) const fn supports_zls_depth_only(&self) -> bool {
-        self.is_classic() && self.gpu_gen == 16 && self.gpu_variant == 'G' as u32
+        self.has_flag(CHIP_F_ZLS_DEPTH_ONLY)
     }
 
     #[inline]
@@ -1191,9 +1242,23 @@ const fn classic_42(
         hal_gen,
         sched_tier: TIER_CLASSIC,
         uat_mode: UatMode::PplHandoff,
+        cmd_abi: CmdAbi::Classic,
+        rt_tier: crate::rt::Tier::Classic,
         classic_abi,
         host_block,
-        flags: CHIP_F_RAY_TRAVERSAL | CHIP_F_CLEAN_TABLES | extra_flags,
+        flags: CHIP_F_RAY_TRAVERSAL
+            | CHIP_F_CLEAN_TABLES
+            | CHIP_F_TA_TICKS
+            | CHIP_F_RENDER_ATTACHMENTS
+            | CHIP_F_PPL_MAGIC_V3
+            | CHIP_F_CLASSIC_PM
+            | CHIP_F_ADT_OPPS
+            | extra_flags,
+        feed_floor_pct: 100,
+        gpu_bound_rx_util_min: None,
+        klpt_prealloc_l2: &[],
+        handoff_init_slot: 0,
+        handoff_init_unk2: 0,
         first_user_asid: 1,
         last_user_asid: 63,
         max_tile_buffer_bytes: max_tile,
@@ -1222,7 +1287,16 @@ const fn sksm_spec(
     variant: char,
     hal_gen: u32,
     sched_tier: u32,
+    cmd_abi: CmdAbi,
+    rt_tier: crate::rt::Tier,
     flags: u32,
+    feed_floor_pct: u8,
+    gpu_bound_rx_util_min: Option<i32>,
+    klpt_prealloc_l2: &'static [usize],
+    handoff_init_slot: u32,
+    handoff_init_unk2: u8,
+    max_tile_buffer_bytes: u32,
+    max_mesh_workgroups: u32,
     first_asid: u32,
     last_asid: u32,
     sparse_ro: u64,
@@ -1241,28 +1315,20 @@ const fn sksm_spec(
         hal_gen,
         sched_tier,
         uat_mode: UatMode::PublishedRoots,
+        cmd_abi,
+        rt_tier,
         classic_abi: ClassicWireAbi::None,
         host_block: HostBlockMode::None,
-        flags,
+        flags: CHIP_F_PPL_MAGIC_V3 | CHIP_F_SOFT_FAULTS_DEFAULT | flags,
+        feed_floor_pct,
+        gpu_bound_rx_util_min,
+        klpt_prealloc_l2,
+        handoff_init_slot,
+        handoff_init_unk2,
         first_user_asid: first_asid,
         last_user_asid: last_asid,
-        /* 64 KiB tiles on M5, 32 KiB on T6040 (G16S), 48 KiB on A18 Pro
-         * (stock g17/fw/variant.rs:194,239). */
-        max_tile_buffer_bytes: if m5.is_some() {
-            65536
-        } else if (flags & CHIP_F_SKSM_V26B123) != 0 {
-            32768
-        } else {
-            49152
-        },
-        /* M5: stock reports 0; T6040: measured 256 (stock hw/t6040.rs:87); A18 Pro: 1024. */
-        max_mesh_workgroups: if hal_gen >= 300 {
-            0
-        } else if (flags & CHIP_F_SKSM_V26B123) != 0 {
-            256
-        } else {
-            1024
-        },
+        max_tile_buffer_bytes,
+        max_mesh_workgroups,
         vm_compute_pipes: 0,
         max_power_budget,
         vm_start: VM_START_DEFAULT,
@@ -1279,6 +1345,22 @@ const fn sksm_spec(
     }
 }
 
+const KLPT_PREALLOC_MERGED: [usize; 2] = [1, 7];
+const KLPT_PREALLOC_M5: [usize; 3] = [1, 7, 8];
+
+const CHIP_F_M5_COMMON: u32 = CHIP_F_DUAL_ASC
+    | CHIP_F_RAY_TRAVERSAL
+    | CHIP_F_CLEAN_TABLES
+    | CHIP_F_M5_FW_PREP
+    | CHIP_F_SKSM_AWAIT_ACK
+    | CHIP_F_M5_COMPUTE_RESOURCES
+    | CHIP_F_ID_SELECT
+    | CHIP_F_TA_TICKS
+    | CHIP_F_MSAA_ZLS_COMP
+    | CHIP_F_SAMPLES8
+    | CHIP_F_RENDER_ATTACHMENTS
+    | CHIP_F_NONZERO_ASID_GEN;
+
 pub(crate) static CHIPS: [ChipSpec; 7] = [
     classic_42(
         "Apple G15S (M3 Pro)",
@@ -1289,7 +1371,7 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         49152,
-        0,
+        CHIP_F_NO_VERTEX_CLUSTERING,
         1,
         0x02_9000_0000,
         &MMIO_PROFILE_G15X,
@@ -1304,7 +1386,12 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
         HostBlockMode::Standard13,
         /* Stock TILE_BUFFER_48K: macOS 26B123 programs 48 KiB tiles (g16/hw.rs:294). */
         49152,
-        CHIP_F_AXI2AF | CHIP_F_PMP_GPU_PREP | CHIP_F_IDLE_POWER_OFF,
+        CHIP_F_AXI2AF
+            | CHIP_F_PMP_GPU_PREP
+            | CHIP_F_IDLE_POWER_OFF
+            | CHIP_F_INC_PER_BINDING
+            | CHIP_F_SOFT_FAULTS_DEFAULT
+            | CHIP_F_ZLS_DEPTH_ONLY,
         CLASSIC_VM_COMPUTE_PIPES as u8,
         0x03_0000_0000,
         &MMIO_PROFILE_G16G,
@@ -1317,11 +1404,22 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
         'S',
         200,
         TIER_HAL200,
+        CmdAbi::SksmHal200,
+        crate::rt::Tier::G17p,
         CHIP_F_RAY_TRAVERSAL
             | CHIP_F_CLEAN_TABLES
             | CHIP_F_PAGE_TLBI
             | CHIP_F_NATIVE_GPU_PERMS
-            | CHIP_F_SKSM_V26B123,
+            | CHIP_F_SKSM_V26B123
+            | CHIP_F_UAT_MERGED_ROOTS
+            | CHIP_F_T6040_CAL,
+        100,
+        None,
+        &KLPT_PREALLOC_MERGED,
+        u32::MAX,
+        0,
+        32768,
+        256,
         5,
         62,
         0,
@@ -1339,7 +1437,20 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
         'P',
         200,
         TIER_HAL200,
-        CHIP_F_DUAL_ASC | CHIP_F_RAY_TRAVERSAL | CHIP_F_FABRIC_BRIDGE | CHIP_F_SKSM_AWAIT_ACK,
+        CmdAbi::SksmHal200,
+        crate::rt::Tier::G17p,
+        CHIP_F_DUAL_ASC
+            | CHIP_F_RAY_TRAVERSAL
+            | CHIP_F_FABRIC_BRIDGE
+            | CHIP_F_SKSM_AWAIT_ACK
+            | CHIP_F_COMPUTE_MCACHE,
+        50,
+        Some(256),
+        &[],
+        0,
+        0,
+        49152,
+        1024,
         5,
         62,
         0,
@@ -1357,12 +1468,16 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
         'S',
         300,
         TIER_HAL300,
-        CHIP_F_DUAL_ASC
-            | CHIP_F_RAY_TRAVERSAL
-            | CHIP_F_CLEAN_TABLES
-            | CHIP_F_M5_FW_PREP
-            | CHIP_F_SKSM_AWAIT_ACK
-            | CHIP_F_M5_COMPUTE_RESOURCES,
+        CmdAbi::SksmHal300,
+        crate::rt::Tier::M5,
+        CHIP_F_M5_COMMON,
+        100,
+        None,
+        &KLPT_PREALLOC_M5,
+        0xffff,
+        1,
+        65536,
+        0,
         5,
         62,
         SPARSE_RO_OFFSET_G17,
@@ -1382,12 +1497,16 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
         'C',
         300,
         TIER_HAL300,
-        CHIP_F_DUAL_ASC
-            | CHIP_F_RAY_TRAVERSAL
-            | CHIP_F_CLEAN_TABLES
-            | CHIP_F_M5_FW_PREP
-            | CHIP_F_SKSM_AWAIT_ACK
-            | CHIP_F_M5_COMPUTE_RESOURCES,
+        CmdAbi::SksmHal300,
+        crate::rt::Tier::M5,
+        CHIP_F_M5_COMMON | CHIP_F_PAGE_TLBI,
+        100,
+        None,
+        &KLPT_PREALLOC_M5,
+        0xffff,
+        1,
+        65536,
+        0,
         5,
         62,
         SPARSE_RO_OFFSET_G17,
@@ -1407,12 +1526,16 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
         'D',
         300,
         TIER_HAL300,
-        CHIP_F_DUAL_ASC
-            | CHIP_F_RAY_TRAVERSAL
-            | CHIP_F_CLEAN_TABLES
-            | CHIP_F_M5_FW_PREP
-            | CHIP_F_SKSM_AWAIT_ACK
-            | CHIP_F_M5_COMPUTE_RESOURCES,
+        CmdAbi::SksmHal300,
+        crate::rt::Tier::M5,
+        CHIP_F_M5_COMMON | CHIP_F_PAGE_TLBI,
+        100,
+        None,
+        &KLPT_PREALLOC_M5,
+        0xffff,
+        1,
+        65536,
+        0,
         5,
         62,
         SPARSE_RO_OFFSET_G17,
@@ -1425,6 +1548,25 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
         Some(&M5_J775D),
     ),
 ];
+
+const _: () = {
+    let mut i = 0;
+    while i < CHIPS.len() {
+        let c = &CHIPS[i];
+        if let Some(b) = c.m5 {
+            assert!(c.has_flag(CHIP_F_PAGE_TLBI) == b.page_tlbi);
+        }
+        i += 1;
+    }
+    /* Classic (G15S/G16G), T6040 (G16S) and M5 use 100% feed floor; G17P uses 50%. */
+    assert!(CHIPS[0].feed_floor_pct == 100 && CHIPS[0].gpu_bound_rx_util_min.is_none());
+    assert!(CHIPS[1].feed_floor_pct == 100 && CHIPS[1].gpu_bound_rx_util_min.is_none());
+    assert!(CHIPS[2].feed_floor_pct == 100 && CHIPS[2].gpu_bound_rx_util_min.is_none());
+    assert!(CHIPS[3].feed_floor_pct == 50 && matches!(CHIPS[3].gpu_bound_rx_util_min, Some(256)));
+    assert!(CHIPS[4].feed_floor_pct == 100 && CHIPS[4].gpu_bound_rx_util_min.is_none());
+    assert!(CHIPS[5].feed_floor_pct == 100 && CHIPS[5].gpu_bound_rx_util_min.is_none());
+    assert!(CHIPS[6].feed_floor_pct == 100 && CHIPS[6].gpu_bound_rx_util_min.is_none());
+};
 
 /// The first spec with `chip_id`: for 0x6050 the M5 Pro's, which [`select_t6050`] refines.
 pub(crate) fn lookup_by_id(chip_id: u32) -> Option<&'static ChipSpec> {
@@ -1441,7 +1583,7 @@ pub(crate) fn select_t6050(id_version: u32, id_counts: u32) -> Option<&'static C
         return None;
     }
     CHIPS.iter().find(|c| {
-        c.chip_id == 0x6050
+        c.has_flag(CHIP_F_ID_SELECT)
             && c.m5
                 .is_some_and(|b| b.id_variant == variant && b.num_dies == dies)
     })
@@ -2109,6 +2251,14 @@ impl OppTable {
     ) -> Result<(), kernel::error::Error> {
         self.t6040_cal = Some(T6040Calibration::load(dev, topo)?);
         Ok(())
+    }
+
+    pub(crate) fn load_for_spec(
+        dev: *mut bindings::device,
+        spec: &ChipSpec,
+        sram_floor_mv: u32,
+    ) -> Self {
+        Self::load(dev, spec.has_flag(CHIP_F_ADT_OPPS), sram_floor_mv)
     }
 
     pub(crate) fn load(dev: *mut bindings::device, is_classic: bool, sram_floor_mv: u32) -> Self {
