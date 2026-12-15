@@ -39,6 +39,11 @@ static int ta_mock_request(struct hid_device *hdev, u8 id, u8 *buf,
 		KUNIT_EXPECT_EQ(test, get_unaligned_le16(p + 2), segments[mock->writes]);
 		for (i = 0; i < (mock->writes == 3 ? 20 : 39); i++)
 			KUNIT_EXPECT_EQ(test, p[4 + i], mock->writes * 39 + i);
+		/* The short fourth frame retains the third frame's suffix. */
+		if (mock->writes == 3) {
+			for (i = 20; i < 39; i++)
+				KUNIT_EXPECT_EQ(test, p[4 + i], 2 * 39 + i);
+		}
 		mock->writes++;
 		return len;
 	}
