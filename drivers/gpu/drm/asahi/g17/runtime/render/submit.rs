@@ -7,7 +7,7 @@ use crate::g17::{
     job::Packet,
     queue::admission::{RenderLease, Request},
 };
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{fence, Ordering};
 use kernel::{
     prelude::*,
     sync::Arc,
@@ -44,7 +44,10 @@ impl Backend {
         // SUBMIT derived the layout and kept its window bytes on the command.
         crate::g17::pairs::for_window(self.pairs,
             packet.command.pair_window().map(|bytes| bytes as u64),
-            crate::g17::buffer::compact::WINDOW_BYTES)
+            self.shared.m5_board.map_or(
+                crate::g17::buffer::compact::WINDOW_BYTES,
+                |board| board.compact_window_bytes(),
+            ))
     }
 
     pub(in crate::g17) fn render_packet(
@@ -405,9 +408,12 @@ impl Backend {
         Ok(())
     }
 
-    /// Gives idle render backing back under capacity pressure. Returns whether
-    /// anything was returned, in which case the caller retries at once.
-    fn reclaim_render_capacity(&self) -> Result<bool> {
+    /// Gives idle render and compute backing back under capacity pressure.
+    /// Returns whether backing was actually freed and unmapped, in which case
+    /// the caller may retry immediately; publishing a firmware release without
+    /// freeing anything returns `false` and wakes the event worker so the
+    /// caller waits for consumption instead of spinning.
+    pub(super) fn reclaim_render_capacity(&self) -> Result<bool> {
         let mut deferred = DeferredBatch::reclaim()?;
         // Idle pools go back only while the shared window is short.
         let pools = self.lower_window_short(self.render_lower_span());
@@ -435,25 +441,34 @@ impl Backend {
                     super::super::now_ns(),
                     0,
                 )?;
+                if pools && published == 0 && deferred.render.is_empty() {
+                    published += firmware
+                        .queues
+                        .vacate_shareable_compute_pool(&firmware.init, None)?;
+                }
                 if published != 0 {
+                    fence(Ordering::SeqCst);
                     firmware.primary.notify(crate::g17::MSG_CONTROL_NOTIFY)?;
                 }
             }
-            Ok(published != 0
-                || !deferred.render.is_empty()
-                || !deferred.vacated.is_empty()
-                || !deferred.bindings.is_empty())
+            Ok(published != 0)
         })();
+        // Backing that goes back to its owner, or client views alone, free nothing for others.
         let freed = !deferred.render.is_empty()
-            || !deferred.vacated.is_empty()
+            || deferred.vacated.iter().any(|vacated| vacated.frees_backing())
             || !deferred.bindings.is_empty();
         deferred.finish();
         if freed {
             self.shared.channels.notify();
+            self.shared.renders.notify();
+        }
+        if matches!(result, Ok(true)) {
+            self.shared.queue_events();
         }
         match result {
-            Err(error) if error == EAGAIN => Ok(false),
-            result => result,
+            Err(error) if error == EAGAIN => Ok(freed),
+            Err(error) => Err(error),
+            Ok(_) => Ok(freed),
         }
     }
 
@@ -537,6 +552,9 @@ impl Backend {
             if let Some(result) = self.render_direct(packet, slot, deferred) {
                 return result;
             }
+        }
+        if let Some(doorbells) = deferred.doorbells_mut() {
+            self.flush_inline_doorbell_inner(doorbells)?;
         }
         let deferred = deferred.ensure()?;
         let mut busy = WaitClock::default();
@@ -696,7 +714,12 @@ impl Backend {
         }
     }
 
-    pub(in crate::g17) fn try_render_early(&self, packet: &Arc<Packet>) -> bool {
+    pub(in crate::g17) fn try_render_early(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut super::super::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> bool {
         if self.backlog.load(Ordering::Acquire) != 0 || packet.has_host_dependencies() {
             return false;
         }
@@ -729,24 +752,40 @@ impl Backend {
             return true;
         }
         let mut deferred = self.publication_batch();
+        deferred.set_doorbell(doorbells, defer_doorbell);
         let result = self.render_with_lease(packet, Some(admission), &mut deferred);
+        let direct_handled = deferred.direct_handled();
         if matches!(result, Err(error) if error == FALLBACK) && !packet.is_published() {
             // Contention before anything became visible: the ioctl does not
             // sleep. Return the lease and the claim; the scheduler publishes
             // the command, and later ones wait behind it in the backlog.
             let lease = packet.completion.detach_render_lease();
             deferred.finish_batch();
+            drop(deferred);
+            self.flush_inline_doorbell_now(doorbells);
             drop(lease);
             packet.abandon_publication();
             return false;
         }
         self.release_outer(crate::g17::job::Engine::Render);
         let result = self.finish_publication_inline(packet, result, &mut deferred);
+        drop(deferred);
+        let result = if !direct_handled {
+            let flush = self.flush_inline_doorbell_inner(doorbells);
+            result.and(flush)
+        } else {
+            result
+        };
         packet.set_early_result(result);
         true
     }
 
-    pub(in crate::g17) fn try_render_queued(&self, packet: &Arc<Packet>) -> Option<Result> {
+    pub(in crate::g17) fn try_render_queued(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut super::super::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> Option<Result> {
         if !self.traversal_inline(packet)
             || packet.has_failed_input()
             || packet.completion.check_source_inputs().is_err()
@@ -782,10 +821,14 @@ impl Backend {
             return Some(Err(ECANCELED));
         }
         let mut deferred = self.publication_batch();
+        deferred.set_doorbell(doorbells, defer_doorbell);
         let result = self.render_with_lease(packet, Some(admission), &mut deferred);
+        let direct_handled = deferred.direct_handled();
         if matches!(result, Err(error) if error == FALLBACK) && !packet.is_published() {
             let lease = packet.completion.detach_render_lease();
             deferred.finish_batch();
+            drop(deferred);
+            self.flush_inline_doorbell_now(doorbells);
             drop(lease);
             packet.abandon_publication();
             return None;
@@ -793,6 +836,13 @@ impl Backend {
         self.release_outer(crate::g17::job::Engine::Render);
         self.release_backlog(packet);
         let result = self.finish_publication_inline(packet, result, &mut deferred);
+        drop(deferred);
+        let result = if !direct_handled {
+            let flush = self.flush_inline_doorbell_inner(doorbells);
+            result.and(flush)
+        } else {
+            result
+        };
         Some(result)
     }
 }
@@ -947,7 +997,9 @@ impl crate::g17::Firmware {
         sources: &Arc<crate::g17::sync_input::Sources>,
         dependencies: &mut crate::g17::queue::render::RenderDependencies,
     ) -> Result<(KVec<crate::g17::sync_input::Hold>, u128, u64, u64, u64)> {
-        if !self.init.is_m5() {
+        if (!self.init.is_m5() && !self.primary.state.shared.firmware_render_barriers)
+            || packet.context.execution_share_id() == 0
+        {
             return Err(EINVAL);
         }
         sources.check()?;

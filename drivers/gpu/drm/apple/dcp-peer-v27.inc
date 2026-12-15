@@ -10,7 +10,6 @@
 static bool dcp_peer_limit_applies(struct apple_dcp *dcp)
 {
 	return dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-	       of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext") &&
 	       of_property_read_bool(dcp->dev->of_node, "apple,merged-mode-limit");
 }
 
@@ -121,9 +120,9 @@ bool dcp_peer_tiling_state_v27(struct apple_dcp *dcp, bool write,
 	if (!dcp->peer_tiling.vftg || !peer->peer_tiling.vftg)
 		return false;
 	if (write)
-		return dcp_peer_tiling_set_v27(&dcp->peer_tiling,
+		return dcp_peer_tiling_set(&dcp->peer_tiling,
 					      &peer->peer_tiling, event, param, *value);
-	return dcp_peer_tiling_get_v27(&dcp->peer_tiling, &peer->peer_tiling,
+	return dcp_peer_tiling_get(&dcp->peer_tiling, &peer->peer_tiling,
 				     event, param, value);
 }
 
@@ -163,6 +162,8 @@ static struct apple_dcp *dcp_peer_release_locked(struct apple_dcp *dcp)
 		memset(&released->peer_tiling, 0, sizeof(released->peer_tiling));
 		released->peer_owner = NULL;
 		dcp->peer_reserved = NULL;
+		dcp_fabric_pmp_idle(dcp);
+		dcp_fabric_pmp_idle(released);
 	}
 	return released;
 }
@@ -170,7 +171,7 @@ static struct apple_dcp *dcp_peer_release_locked(struct apple_dcp *dcp)
 int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 		      const void *data, size_t size, void *reply, size_t reply_size)
 {
-	struct dcp_display_hints_v27 *r = reply;
+	struct dcp_display_hints *r = reply;
 	struct apple_dcp *peer = NULL, *released = NULL;
 	struct drm_crtc *crtc;
 	bool need_wake = false;
@@ -183,8 +184,7 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 	 * status has a field of its own, leaving the request hints unchanged.
 	 */
 	r->status = 0;
-	if (!of_device_is_compatible(dcp->dev->of_node, "apple,t6050-dcpext") ||
-	    port->unit || !dcp->crtc)
+	if (!dcp->hw.v27_dual_pipe_peer || port->unit || !dcp->crtc)
 		return 0;
 
 	extra = dcp_peer_extra_pipes(r->hints, &port->caps);
@@ -243,7 +243,7 @@ int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 			    p->dptxport[0].caps.total_rate < port->caps.total_rate ||
 			    p->dptxport[0].caps.active_rate < port->caps.active_rate ||
 			    p->dptxport[0].connected || p->dptxport[1].connected ||
-			    !of_device_is_compatible(p->dev->of_node, "apple,t6050-dcpext"))
+			    !p->hw.v27_dual_pipe_peer)
 				continue;
 			if (!peer || p->index < peer->index)
 				peer = p;

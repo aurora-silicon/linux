@@ -11,6 +11,7 @@ struct nvkm_iccsense_sensor {
 	enum nvbios_extdev_type type;
 	struct i2c_adapter *i2c;
 	u8 addr;
+	u8 rail_mask;
 	u16 config;
 };
 
@@ -19,7 +20,7 @@ struct nvkm_iccsense_rail {
 	int (*read)(struct nvkm_iccsense *, struct nvkm_iccsense_rail *);
 	struct nvkm_iccsense_sensor *sensor;
 	u8 idx;
-	u8 mohm;
+	u32 uohm;
 };
 
 void nvkm_iccsense_ctor(struct nvkm_device *, enum nvkm_subdev_type, int, struct nvkm_iccsense *);

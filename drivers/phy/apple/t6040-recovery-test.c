@@ -496,8 +496,73 @@ static void t6040_usb2_device_needs_tunables_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, t6040_usb2_validate(phy, PHY_MODE_USB_HOST, 0, NULL), 0);
 }
 
+/*
+ * A start after a stop powers USB2 before the controller's reset release on
+ * every port, not only on one in CIO: the core's soft reset needs it either way
+ * (linux#5237: USB-C at USB3 dead after its partner dropped).
+ */
+static void t6040_usb2_first_any_port_test(struct kunit *test)
+{
+	struct t6040_usb2_phy *tphy = kunit_kzalloc(test, sizeof(*tphy), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, tphy);
+	tphy->mode = PHY_MODE_USB_HOST;
+	/* The first start after boot: USB2 runs as the boot loader left it. */
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_needs_first(tphy, false));
+
+	/* After a stop of a port without CIO, in either role. */
+	tphy->usb2_first = true;
+	KUNIT_EXPECT_FALSE(test, tphy->cio_up);
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_first(tphy, false));
+	tphy->mode = PHY_MODE_USB_DEVICE;
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_first(tphy, false));
+
+	/* In CIO, as before. */
+	tphy->cio_up = true;
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_first(tphy, false));
+
+	/* Already powered, or no USB2 mode: nothing to do. */
+	tphy->powered = true;
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_needs_first(tphy, false));
+	tphy->powered = false;
+	tphy->mode = PHY_MODE_USB_OTG;
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_needs_first(tphy, false));
+
+	/* After a loss of SoC power, on any port. */
+	tphy->mode = PHY_MODE_USB_HOST;
+	tphy->cio_up = false;
+	tphy->usb2_first = false;
+	tphy->usb2_cold = true;
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_first(tphy, false));
+
+	/* USB2 found off at the start, with no stop seen by this driver. */
+	tphy->usb2_cold = false;
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_needs_first(tphy, false));
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_needs_first(tphy, true));
+	tphy->powered = true;
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_needs_first(tphy, true));
+}
+
+/* Whether USB2 runs, from its control register: as left at boot, or by a power-off. */
+static void t6040_usb2_ctl_off_test(struct kunit *test)
+{
+	/* Running: only the APB reset released, as at the end of the host sequence. */
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_ctl_off(T6040_USB2_CTL_APB_RESET_N));
+	/* t6040_usb2_off_locked(): port reset, SIDDQ, PHY reset. */
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_ctl_off(T6040_USB2_CTL_APB_RESET_N |
+						    T6040_USB2_CTL_PORT_RESET |
+						    T6040_USB2_CTL_SIDDQ |
+						    T6040_USB2_CTL_RESET));
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_ctl_off(T6040_USB2_CTL_SIDDQ));
+	KUNIT_EXPECT_TRUE(test, t6040_usb2_ctl_off(T6040_USB2_CTL_RESET));
+	/* An unclocked bank says nothing. */
+	KUNIT_EXPECT_FALSE(test, t6040_usb2_ctl_off(U32_MAX));
+}
+
 static struct kunit_case t6040_usb2_mode_test_cases[] = {
 	KUNIT_CASE(t6040_usb2_device_needs_tunables_test),
+	KUNIT_CASE(t6040_usb2_first_any_port_test),
+	KUNIT_CASE(t6040_usb2_ctl_off_test),
 	{}
 };
 
@@ -506,5 +571,52 @@ static struct kunit_suite t6040_usb2_mode_test_suite = {
 	.test_cases = t6040_usb2_mode_test_cases,
 };
 
+#define T6040_USB3_ALL_REGIONS	(BIT(T6040_USB3_NR_REGIONS) - 1)
+
+/* T6040/T6041: all seven windows; any one that is missing leaves USB2. */
+static void t6040_usb3_regions_full_test(struct kunit *test)
+{
+	int i;
+
+	KUNIT_EXPECT_EQ(test, t6040_usb3_missing_region(T6040_USB3_ALL_REGIONS,
+							T6040_USB3_ALL_REGIONS), -1);
+	/* Described but not mapped: always fatal, tunable-only or not. */
+	for (i = 0; i < T6040_USB3_NR_REGIONS; i++) {
+		unsigned long mapped = T6040_USB3_ALL_REGIONS & ~BIT(i);
+
+		KUNIT_EXPECT_EQ(test, t6040_usb3_missing_region(T6040_USB3_ALL_REGIONS, mapped), i);
+	}
+}
+
+/* T6032: no axi2af-lioa and no common-cfg window in reg-names, so no tunable for them. */
+static void t6040_usb3_regions_t6032_test(struct kunit *test)
+{
+	unsigned long t6032 = T6040_USB3_ALL_REGIONS &
+			      ~(BIT(T6040_USB3_AXI2AF_LIOA) | BIT(T6040_USB3_COMMON_CFG));
+
+	KUNIT_EXPECT_EQ(test, t6040_usb3_missing_region(t6032, t6032), -1);
+	/* core, cfg and cpu cannot be left out. */
+	KUNIT_EXPECT_EQ(test, t6040_usb3_missing_region(t6032 & ~BIT(T6040_USB3_CORE),
+							t6032 & ~BIT(T6040_USB3_CORE)),
+			T6040_USB3_CORE);
+	KUNIT_EXPECT_EQ(test, t6040_usb3_missing_region(t6032 & ~BIT(T6040_USB3_CFG),
+							t6032 & ~BIT(T6040_USB3_CFG)),
+			T6040_USB3_CFG);
+	KUNIT_EXPECT_EQ(test, t6040_usb3_missing_region(t6032 & ~BIT(T6040_USB3_CPU),
+							t6032 & ~BIT(T6040_USB3_CPU)),
+			T6040_USB3_CPU);
+}
+
+static struct kunit_case t6040_usb3_region_test_cases[] = {
+	KUNIT_CASE(t6040_usb3_regions_full_test),
+	KUNIT_CASE(t6040_usb3_regions_t6032_test),
+	{}
+};
+
+static struct kunit_suite t6040_usb3_region_test_suite = {
+	.name = "phy-apple-t6040-usb3-regions",
+	.test_cases = t6040_usb3_region_test_cases,
+};
+
 kunit_test_suites(&t6040_recovery_test_suite, &t6040_sleep_test_suite,
-		  &t6040_usb2_mode_test_suite);
+		  &t6040_usb2_mode_test_suite, &t6040_usb3_region_test_suite);
