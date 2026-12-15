@@ -521,6 +521,7 @@ static int t8103_pmp_suspend_late(struct device *dev)
 		return 0;
 
 	apple_rtkit_hold_rx(p->rtk);
+	apple_rtkit_flush_rx(p->rtk);
 	p->rx_held = true;
 	apple_sleep_coproc_set_ready(dev, true);
 
