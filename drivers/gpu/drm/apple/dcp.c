@@ -606,12 +606,27 @@ static void dcp_s2r_check_dt(struct apple_dcp *dcp)
 		dev_info(dcp->dev, "firmware stop enabled (apple,sleep-tested)\n");
 }
 
+static bool dcp_hibernating(void);
+
+static bool dcp_shutdown_domains_off(struct apple_dcp *dcp)
+{
+	return system_state > SYSTEM_RUNNING &&
+	       (dcp->dpms_powered_off || dcp->ext_idle_domains_off) &&
+	       READ_ONCE(dcp->s2r_fw_down);
+}
+
+static bool dcp_unbind_wakes_ext_idle(struct apple_dcp *dcp)
+{
+	return system_state == SYSTEM_RUNNING ||
+	       (dcp->t6041_ext_idle && !dcp_hibernating());
+}
+
 static void dcp_release_rtkit(void *data)
 {
 	struct apple_dcp *dcp = data;
 
 	dcp_ext272_unbind_native(dcp);
-	if (dcp->retain_dma) {
+	if (dcp->retain_dma || dcp_shutdown_domains_off(dcp)) {
 		WRITE_ONCE(dcp->quiescing, true);
 		apple_rtkit_free_retaining_buffers(dcp->rtk);
 	} else {
@@ -10129,8 +10144,8 @@ static int dcp_v27_dpms_on_locked(struct apple_dcp *dcp, bool present);
  */
 static void dcp_unbind_stopped_fw(struct apple_dcp *dcp)
 {
-	struct apple_dcp_afkep *eps[] = { dcp->avep, dcp->dptx_controller_ep, dcp->ibootep,
-					  dcp->systemep, dcp->dcpavservep };
+	struct apple_dcp_afkep *eps[] = { dcp->avep, dcp->dptxep, dcp->dptx_controller_ep,
+					  dcp->ibootep, dcp->systemep, dcp->dcpavservep };
 
 	dev_info(dcp->dev, "unbind: firmware stopped, endpoints not asked to shut down\n");
 	for (int i = 0; i < ARRAY_SIZE(eps); i++)
@@ -10157,7 +10172,13 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 	/* The touch screen goes back to the whole panel (panel-notch.h). */
 	if (dcp->notch_rows)
 		apple_panel_notch_publish(0, 0);
-	dcp_ext_idle_close(dcp, true);
+	/*
+	 * During system shutdown, component_del() on the first DCP unbinds every
+	 * other DCP before its own platform shutdown runs. Match
+	 * dcp_platform_shutdown(): keep already idle-off external DCPs powered
+	 * down instead of booting their firmware only to tear it back down.
+	 */
+	dcp_ext_idle_close(dcp, dcp_unbind_wakes_ext_idle(dcp));
 	dcp_hdcp_fini(dcp);
 	if (IS_ENABLED(CONFIG_APPLE_SOC_SLEEP))
 		apple_sleep_v27_unregister(dev);
@@ -10379,8 +10400,7 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 	 * from that DART, whose registers no longer answer, and the restart hangs there.
 	 * The system is going down; leave the device as it is.
 	 */
-	if (system_state > SYSTEM_RUNNING && dcp->dpms_powered_off &&
-	    READ_ONCE(dcp->s2r_fw_down))
+	if (dcp_shutdown_domains_off(dcp))
 		dev_info(dcp->dev, "unbind: display powered off, piodma DART left for the restart\n");
 	else
 		dcp_release_piodma_iommu_dev(dcp);
