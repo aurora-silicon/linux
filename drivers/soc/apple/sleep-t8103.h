@@ -87,6 +87,130 @@
 #define T8103_ACC_DISABLE_PIO_ON_WFI	BIT_ULL(32)
 #define T8103_ACC_DEEP_SLEEP		BIT_ULL(34)
 
+/* Apple Silicon HID4/EHID4 data cache maintenance disable bits (icestorm/firestorm) */
+#define T8103_SYS_HID4			sys_reg(3, 0, 15, 4, 0)
+#define T8103_SYS_EHID4			sys_reg(3, 0, 15, 4, 1)
+#define T8103_HID4_DISABLE_DC_MVA	BIT_ULL(11)
+#define T8103_HID4_DISABLE_DC_SW_L2	BIT_ULL(44)
+#define T8103_HID4_DC_MASK		(T8103_HID4_DISABLE_DC_MVA | T8103_HID4_DISABLE_DC_SW_L2)
+#define T8103_MPIDR_P_CORE		BIT_ULL(16)
+
+static __always_inline bool t8103_is_pcore(void)
+{
+	return !!(read_sysreg(mpidr_el1) & T8103_MPIDR_P_CORE);
+}
+
+static __always_inline u64 t8103_read_hid4(bool pcore)
+{
+	return pcore ? read_sysreg_s(T8103_SYS_HID4)
+		     : read_sysreg_s(T8103_SYS_EHID4);
+}
+
+static __always_inline void t8103_write_hid4(bool pcore, u64 val)
+{
+	if (pcore)
+		write_sysreg_s(val, T8103_SYS_HID4);
+	else
+		write_sysreg_s(val, T8103_SYS_EHID4);
+	isb();
+}
+
+static __always_inline void t8103_clean_range_slc(unsigned long start, unsigned long end)
+{
+	unsigned long line = 4UL << ((read_sysreg(ctr_el0) >> 16) & 0xf);
+	unsigned int dpb = read_sysreg(id_aa64isar1_el1) & 0xf;
+	unsigned long addr = start & ~(line - 1);
+
+	if (dpb >= 2) {
+		for (; addr < end; addr += line)
+			asm volatile("sys #3, c7, c13, #1, %0" : : "r"(addr) : "memory");
+	} else if (dpb >= 1) {
+		for (; addr < end; addr += line)
+			asm volatile("sys #3, c7, c12, #1, %0" : : "r"(addr) : "memory");
+	} else {
+		for (; addr < end; addr += line)
+			asm volatile("dc civac, %0" : : "r"(addr) : "memory");
+	}
+	/* Order cache clean past PoC/PoP before re-enabling HID4 overrides. */
+	dsb(sy);
+}
+
+/*
+ * Register-only dc csw across all implemented data/unified cache levels
+ * (L1 + L2 on T8103). Must run with HID4/EHID4 DISABLE_DC_SW_L2 cleared so
+ * set/way L2 maintenance instructions are not ignored as NOPs.
+ */
+static __always_inline void t8103_dcache_clean_all_levels(void)
+{
+	u64 r_clidr, r_ccidx, r_lvl, r_ctype, r_ccsidr, r_lshift;
+	u64 r_way, r_mset, r_wshift, r_set, r_tmp;
+
+	asm volatile("dsb sy\n\t"
+		"mrs %[clidr], clidr_el1\n\t"
+		"mrs %[ccidx], id_aa64mmfr2_el1\n\t"
+		"ubfx %[ccidx], %[ccidx], #20, #4\n\t"
+		"mov %[lvl], #0\n\t"
+		"1:\n\t"
+		"cmp %[lvl], #7\n\t"
+		"b.hs 5f\n\t"
+		"add %[tmp], %[lvl], %[lvl], lsl #1\n\t"
+		"lsr %[ctype], %[clidr], %[tmp]\n\t"
+		"and %[ctype], %[ctype], #7\n\t"
+		"cbz %[ctype], 5f\n\t"
+		"cmp %[ctype], #2\n\t"
+		"b.lo 4f\n\t"
+		"cmp %[ctype], #4\n\t"
+		"b.hi 4f\n\t"
+		"lsl %[tmp], %[lvl], #1\n\t"
+		"msr csselr_el1, %[tmp]\n\t"
+		"isb\n\t"
+		"mrs %[ccsidr], ccsidr_el1\n\t"
+		"and %[lshift], %[ccsidr], #7\n\t"
+		"add %[lshift], %[lshift], #4\n\t"
+		"cbnz %[ccidx], 20f\n\t"
+		"ubfx %[way], %[ccsidr], #3, #10\n\t"
+		"ubfx %[mset], %[ccsidr], #13, #15\n\t"
+		"b 21f\n\t"
+		"20:\n\t"
+		"ubfx %[way], %[ccsidr], #3, #21\n\t"
+		"ubfx %[mset], %[ccsidr], #32, #24\n\t"
+		"21:\n\t"
+		"clz %w[wshift], %w[way]\n\t"
+		"2:\n\t"
+		"mov %[set], %[mset]\n\t"
+		"lsl %[ctype], %[way], %[wshift]\n\t"
+		"orr %[ctype], %[ctype], %[lvl], lsl #1\n\t"
+		"3:\n\t"
+		"lsl %[tmp], %[set], %[lshift]\n\t"
+		"orr %[tmp], %[ctype], %[tmp]\n\t"
+		"dc csw, %[tmp]\n\t"
+		"subs %[set], %[set], #1\n\t"
+		"b.ge 3b\n\t"
+		"subs %[way], %[way], #1\n\t"
+		"b.ge 2b\n\t"
+		"dsb sy\n\t"
+		"4:\n\t"
+		"add %[lvl], %[lvl], #1\n\t"
+		"b 1b\n\t"
+		"5:\n\t"
+		"msr csselr_el1, xzr\n\t"
+		"dsb sy\n\t"
+		"isb\n\t"
+		: [clidr] "=&r"(r_clidr),
+		  [ccidx] "=&r"(r_ccidx),
+		  [lvl] "=&r"(r_lvl),
+		  [ctype] "=&r"(r_ctype),
+		  [ccsidr] "=&r"(r_ccsidr),
+		  [lshift] "=&r"(r_lshift),
+		  [way] "=&r"(r_way),
+		  [mset] "=&r"(r_mset),
+		  [wshift] "=&r"(r_wshift),
+		  [set] "=&r"(r_set),
+		  [tmp] "=&r"(r_tmp)
+		:
+		: "cc", "memory");
+}
+
 /* The valid sources in each wake mask word */
 static const u32 t8103_wake_valid[T8103_WAKE_WORDS] = {
 	0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0x03ffffff,
@@ -549,10 +673,10 @@ static void t8103_sleep_cpu_restore(u64 mpidr)
 }
 
 /*
- * void t8103_cpu_off(u64 cyc_ovrd, u64 acc_ovrd): a core's last instructions. The data cache
- * off, L1 written back and invalidated by set and way, then L2 written back by set and way (a
- * cluster's L2 is not written back when it powers down), the timers off, the power-down
- * controls written, then WFI until the power goes. Never returns.
+ * void t8103_cpu_off(u64 cyc_ovrd, u64 acc_ovrd): a core's last instructions.
+ * Turn the data cache off, walk all CLIDR_EL1 cache levels (with CCIDX geometry
+ * decoding: dc cisw on L1, dc csw on shared L2+), turn off timers, write the
+ * power-down controls, and execute WFI until power drops. Never returns.
  */
 asm(
 "	.pushsection .text, \"ax\"\n"
@@ -563,68 +687,81 @@ asm(
 "	bic	x3, x3, #(1 << 2)\n"
 "	msr	sctlr_el1, x3\n"
 "	isb\n"
-"	msr	csselr_el1, xzr\n"
-"	isb\n"
-"	mrs	x3, ccsidr_el1\n"
-"	and	x4, x3, #7\n"
-"	add	x4, x4, #4\n"
-"	ubfx	x5, x3, #3, #10\n"
-"	ubfx	x6, x3, #13, #15\n"
-"	clz	w7, w5\n"
-"1:	mov	x8, x6\n"
-"2:	lsl	x9, x5, x7\n"
-"	lsl	x10, x8, x4\n"
-"	orr	x9, x9, x10\n"
-"	dc	cisw, x9\n"
-"	subs	x8, x8, #1\n"
-"	b.ge	2b\n"
-"	subs	x5, x5, #1\n"
-"	b.ge	1b\n"
 "	dsb	sy\n"
+"	mrs	x3, clidr_el1\n"
+"	mrs	x4, id_aa64mmfr2_el1\n"
+"	ubfx	x4, x4, #20, #4\n"
+"	mov	x5, #0\n"
+"1:	cmp	x5, #7\n"
+"	b.hs	5f\n"
+"	add	x6, x5, x5, lsl #1\n"
+"	lsr	x7, x3, x6\n"
+"	and	x7, x7, #7\n"
+"	cbz	x7, 5f\n"
+"	cmp	x7, #2\n"
+"	b.lo	4f\n"
+"	cmp	x7, #4\n"
+"	b.hi	4f\n"
+"	lsl	x6, x5, #1\n"
+"	msr	csselr_el1, x6\n"
 "	isb\n"
-/* L2 too: written back (clean only, others in the cluster may still run), set by way */
-"	mov	x3, #2\n"
-"	msr	csselr_el1, x3\n"
-"	isb\n"
-"	mrs	x3, ccsidr_el1\n"
-"	and	x4, x3, #7\n"
-"	add	x4, x4, #4\n"
-"	ubfx	x5, x3, #3, #10\n"
-"	ubfx	x6, x3, #13, #15\n"
-"	clz	w7, w5\n"
-"	mov	x11, #2\n"
-"11:	mov	x8, x6\n"
-"12:	lsl	x9, x5, x7\n"
-"	lsl	x10, x8, x4\n"
-"	orr	x9, x9, x10\n"
-"	orr	x9, x9, x11\n"
-"	dc	csw, x9\n"
-"	subs	x8, x8, #1\n"
-"	b.ge	12b\n"
-"	subs	x5, x5, #1\n"
-"	b.ge	11b\n"
+"	mrs	x8, ccsidr_el1\n"
+"	and	x9, x8, #7\n"
+"	add	x9, x9, #4\n"
+"	cbnz	x4, 20f\n"
+"	ubfx	x10, x8, #3, #10\n"
+"	ubfx	x11, x8, #13, #15\n"
+"	b	21f\n"
+"20:	ubfx	x10, x8, #3, #21\n"
+"	ubfx	x11, x8, #32, #24\n"
+"21:	clz	w12, w10\n"
+"2:	mov	x13, x11\n"
+"	lsl	x14, x10, x12\n"
+"	orr	x14, x14, x5, lsl #1\n"
+"3:	lsl	x15, x13, x9\n"
+"	orr	x15, x14, x15\n"
+"	cbnz	x5, 30f\n"
+"	dc	cisw, x15\n"
+"	b	31f\n"
+"30:	dc	csw, x15\n"
+"31:	subs	x13, x13, #1\n"
+"	b.ge	3b\n"
+"	subs	x10, x10, #1\n"
+"	b.ge	2b\n"
+"	dsb	sy\n"
+"4:	add	x5, x5, #1\n"
+"	b	1b\n"
+"5:	msr	csselr_el1, xzr\n"
 "	dsb	sy\n"
 "	isb\n"
 "	msr	cntp_ctl_el0, xzr\n"
 "	msr	cntv_ctl_el0, xzr\n"
 "	mrs	x3, CurrentEL\n"
 "	cmp	x3, #(2 << 2)\n"
-"	b.ne	3f\n"
+"	b.ne	6f\n"
 "	msr	s3_5_c14_c2_1, xzr\n"	/* CNTP_CTL_EL02 */
 "	msr	s3_5_c14_c3_1, xzr\n"	/* CNTV_CTL_EL02 */
-"3:	msr	s3_5_c15_c6_0, x1\n"	/* ACC_OVRD */
+"6:	msr	s3_5_c15_c6_0, x1\n"	/* ACC_OVRD */
 "	msr	s3_5_c15_c5_0, x0\n"	/* CYC_OVRD */
 "	isb\n"
 "	mov	x9, #1\n"
-"4:	msr	s3_5_c15_c1_1, x9\n"	/* IPI_SR: a fast IPI ends WFI */
+"7:	msr	s3_5_c15_c1_1, x9\n"	/* IPI_SR: a fast IPI ends WFI */
 "	dsb	sy\n"
 "	isb\n"
 "	wfi\n"
-"	b	4b\n"
+"	b	7b\n"
 "	.size	t8103_cpu_off, . - t8103_cpu_off\n"
 "	.popsection\n"
 );
 void t8103_cpu_off(u64 cyc_ovrd, u64 acc_ovrd);
+
+/*
+ * The cores' PAC control registers (APCTL_EL1, APCTL_EL2) come back from the core reset of a
+ * wake at their reset values, not the ones the kernel's return addresses were signed with.
+ * Saved here right before the commit; t8103_resume_stub puts them back, MMU off, before
+ * cpu_resume. [2] says they're valid.
+ */
+static __used u64 t8103_pac_saved[3] __aligned(64);
 
 /* E10, on every core before its last WFI: power down without retention, woken by a reset. */
 static void t8103_deep_wfi_arm(void)
@@ -632,6 +769,8 @@ static void t8103_deep_wfi_arm(void)
 	u64 mpidr = read_cpuid_mpidr() & MPIDR_HWID_BITMASK;
 	unsigned int cluster = MPIDR_AFFINITY_LEVEL(mpidr, 2);
 	unsigned int core = MPIDR_AFFINITY_LEVEL(mpidr, 0);
+	bool pcore = t8103_is_pcore();
+	u64 hid4 = t8103_read_hid4(pcore);
 	u64 cyc = read_sysreg_s(T8103_CYC_OVRD), acc = read_sysreg_s(T8103_ACC_OVRD);
 
 	/*
@@ -641,6 +780,7 @@ static void t8103_deep_wfi_arm(void)
 	if (cluster < 2 && core < 4 && t8103_sleep.ed[cluster][core]) {
 		writel_relaxed(0xc5acce55U, t8103_sleep.ed[cluster][core] + 0xfb0);
 		writel_relaxed(0, t8103_sleep.ed[cluster][core] + 0x310);
+		/* Ensure debug unlock/power-down clear hits the block before WFI. */
 		dsb(sy);
 	}
 
@@ -654,6 +794,30 @@ static void t8103_deep_wfi_arm(void)
 	acc |= FIELD_PREP(T8103_ACC_PWR_DN_SRM, 3) | FIELD_PREP(T8103_ACC_DIS_L2_FLUSH, 2) |
 	       FIELD_PREP(T8103_ACC_TRAIN_DOWN_LINK, 3) | FIELD_PREP(T8103_ACC_POWER_DOWN_CPM, 3) |
 	       T8103_ACC_DISABLE_PIO_ON_WFI | T8103_ACC_DEEP_SLEEP;
+	/*
+	 * Ensure DISABLE_DC_MVA | DISABLE_DC_SW_L2 are clear so set/way L2
+	 * clean in t8103_cpu_off() is not suppressed, and clean boot core
+	 * resume state past SLC/PoP before powering down the core.
+	 */
+	t8103_write_hid4(pcore, hid4 & ~T8103_HID4_DC_MASK);
+	if (cluster == 0 && core == 0) {
+		struct apple_sleep *s = apple_sleep;
+
+		if (s && s->mbox)
+			t8103_clean_range_slc((unsigned long)s->mbox,
+					      (unsigned long)(s->mbox + 1));
+		t8103_clean_range_slc((unsigned long)t8103_pac_saved,
+				      (unsigned long)(t8103_pac_saved +
+						      ARRAY_SIZE(t8103_pac_saved)));
+		if (s)
+			t8103_clean_range_slc((unsigned long)s, (unsigned long)(s + 1));
+		t8103_clean_range_slc((unsigned long)&t8103_sleep,
+				      (unsigned long)(&t8103_sleep + 1));
+		t8103_clean_range_slc((unsigned long)current,
+				      (unsigned long)current + sizeof(*current));
+		t8103_clean_range_slc((unsigned long)task_stack_page(current),
+				      (unsigned long)task_stack_page(current) + THREAD_SIZE);
+	}
 	t8103_cpu_off(cyc, acc);
 	unreachable();
 }
@@ -683,24 +847,33 @@ asm(
 );
 void t8103_resume_stub(void);
 
-/*
- * The cores' PAC control registers (APCTL_EL1, APCTL_EL2) come back from the core reset of a
- * wake at their reset values, not the ones the kernel's return addresses were signed with.
- * Saved here right before the commit; t8103_resume_stub puts them back, MMU off, before
- * cpu_resume. [2] says they're valid.
- */
-static __used u64 t8103_pac_saved[3] __aligned(64);
-
-/* Right before the timer: the PAC controls, and this stack to the point of coherency */
+/* Right before the timer: PAC controls and resume state cleaned past caches to PoP/PoC */
 static void t8103_pre_commit(struct apple_sleep *s)
 {
+	struct t8103_sleep *t = &t8103_sleep;
+	bool pcore = t8103_is_pcore();
+	u64 hid4_orig = t8103_read_hid4(pcore);
+
 	t8103_pac_saved[0] = read_sysreg_s(sys_reg(3, 4, 15, 0, 4));
 	t8103_pac_saved[1] = read_sysreg_s(sys_reg(3, 6, 15, 12, 2));
 	t8103_pac_saved[2] = 1;
-	dcache_clean_poc((unsigned long)t8103_pac_saved,
-			 (unsigned long)t8103_pac_saved + sizeof(t8103_pac_saved));
-	dcache_clean_poc((unsigned long)task_stack_page(current),
-			 (unsigned long)task_stack_page(current) + THREAD_SIZE);
+	t8103_write_hid4(pcore, hid4_orig & ~T8103_HID4_DC_MASK);
+	t8103_clean_range_slc((unsigned long)t8103_pac_saved,
+			      (unsigned long)(t8103_pac_saved + ARRAY_SIZE(t8103_pac_saved)));
+	if (s->mbox)
+		t8103_clean_range_slc((unsigned long)s->mbox,
+				      (unsigned long)(s->mbox + 1));
+	t8103_clean_range_slc((unsigned long)s, (unsigned long)(s + 1));
+	t8103_clean_range_slc((unsigned long)t, (unsigned long)(t + 1));
+	if (sleep_save_stash)
+		t8103_clean_range_slc((unsigned long)sleep_save_stash,
+				      (unsigned long)sleep_save_stash +
+				      mpidr_hash_size() * sizeof(*sleep_save_stash));
+	t8103_clean_range_slc((unsigned long)current,
+			      (unsigned long)current + sizeof(*current));
+	t8103_clean_range_slc((unsigned long)task_stack_page(current),
+			      (unsigned long)task_stack_page(current) + THREAD_SIZE);
+	t8103_write_hid4(pcore, hid4_orig);
 }
 
 /* E14 once, before the timer: the shared commit's call after it then changes nothing. */
