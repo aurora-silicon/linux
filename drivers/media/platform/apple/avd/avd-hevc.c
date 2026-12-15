@@ -1040,19 +1040,8 @@ static enum avd_image_fmt
 avd_hevc_sps_image_fmt(const struct v4l2_ctrl_hevc_sps *sps)
 {
 	/* avd_hevc_validate_sps() refuses 4:4:4 and depths other than 8/10. */
-	if (sps->bit_depth_luma_minus8 == 0) {
-		if (sps->chroma_format_idc == 2)
-			return AVD_IMG_FMT_422_8BIT;
-		else
-			return AVD_IMG_FMT_420_8BIT;
-	} else if (sps->bit_depth_luma_minus8 == 2) {
-		if (sps->chroma_format_idc == 2)
-			return AVD_IMG_FMT_422_10BIT;
-		else
-			return AVD_IMG_FMT_420_10BIT;
-	}
-
-	return AVD_IMG_FMT_ANY;
+	return avd_sps_image_fmt(sps->bit_depth_luma_minus8,
+				 sps->chroma_format_idc);
 }
 
 static enum avd_image_fmt avd_hevc_get_image_fmt(struct avd_ctx *ctx,
