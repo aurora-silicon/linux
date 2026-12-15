@@ -469,8 +469,7 @@ struct apple_dcp_hw_data {
 	/*
 	 * One info line per connection of an external display with its link, sink and mode,
 	 * see dcp_link_report(). With it come a search of every firmware log line and the
-	 * EDID's CRC at get_modes; without it none of the three is done. Cleared at probe on
-	 * every board but the one it has run on (dcp.c, dcp_j714s_ext()).
+	 * EDID's CRC at get_modes; without it none of the three is done.
 	 */
 	bool link_report;
 	/*

@@ -4446,8 +4446,8 @@ static int dcp_tb_release_locked(struct apple_dcp_typec_port *port,
 		}
 		return ret;
 	}
-	/* J714s: the stream's pipeline, held for its tunnel's return */
-	if (of_machine_is_compatible("apple,j714s")) {
+	/* T6050: the stream's pipeline, held for its tunnel's return */
+	if (of_machine_is_compatible("apple,t6050")) {
 		port->tb_last[dcp_fabric_dpin_slot(dpin)] = *slot;
 		port->tb_last_until[dcp_fabric_dpin_slot(dpin)] = jiffies + msecs_to_jiffies(DCP_TB_STICKY_MS);
 	}
