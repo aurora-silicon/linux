@@ -1456,12 +1456,13 @@ static void apple_smc_sleep_wait(u64 acknowledged, u32 minimum_us);
  * - USB-C_plug alone (MBSW bit 42): the SMC wakes the AP for it about 31 s into many sleeps with a
  *   display, a dock and a charger on the ports (36 of 45 sleeps on 11-18, none of them a cable
  *   plugged or pulled), and nothing changes on any port.
- * - wifibt alone (MBSW bit 13): the N1 radio asking for the AP. No Wi-Fi or Bluetooth wake can be
- *   armed on the T6050 (its drivers offer no WoWLAN and take the Bluetooth controller down for the
- *   sleep, and the radio is reset before each sleep), so such a wake is never one a user asked for;
- *   it comes within about a second of the entry in some sleeps, most of them the first after a
- *   boot. macOS takes the same SMC wake as a DarkWake. Each re-entry resets the radio again, so at
- *   most SMC_RADIO_DARK_WAKES_MAX of them in a row.
+ * - wifibt alone (MBSW bit 13): the radio asking for the AP when neither Wi-Fi WoWLAN
+ *   nor Bluetooth wake was armed for this sleep. Without an armed radio wake such a wake
+ *   is never one a user asked for; it comes within about a second of the entry in some
+ *   sleeps, most of them the first after a boot. macOS takes the same SMC wake as a
+ *   DarkWake. When a radio driver has armed WoWLAN or Bluetooth wake
+ *   (apple_sleep_radio_wake_armed()), wifibt is promoted to a full wake instead. Each
+ *   re-entry resets an unarmed radio again, so at most SMC_RADIO_DARK_WAKES_MAX in a row.
  *
  * Only a named bit alone: any other bit (the lid, the power button, the keyboard and trackpad, a
  * charger or a plug change of another kind, one this table doesn't name), more than one, or none
@@ -1493,6 +1494,9 @@ static void apple_smc_dark_wake(struct apple_smc *smc)
 	/* One reason alone, and one the board names */
 	if (!smc->wake_record || !is_power_of_2(smc->wake_record) ||
 	    !(smc->wake_record & smc->dark_wake_mask))
+		return;
+	/* Never swallow a wifibt wake when Wi-Fi WoWLAN or Bluetooth wake is armed. */
+	if (is_radio && apple_sleep_radio_wake_armed())
 		return;
 	for (r = smc->wake_reasons; r->name; r++)
 		if (smc->wake_record == BIT_ULL(r->bit))
@@ -2311,6 +2315,7 @@ static void apple_smc_pm_post_suspend(struct apple_smc *smc)
 	if (pm_dark_wake())
 		return;
 
+	apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_ALL, false);
 	smc->dark_wakes = 0;
 	smc->radio_dark_wakes = 0;
 

@@ -5168,6 +5168,24 @@ void apple_sleep_reset_wake_state(void)
 }
 EXPORT_SYMBOL_GPL(apple_sleep_reset_wake_state);
 
+/* Set by radio drivers when Wi-Fi WoWLAN or Bluetooth wake is armed for firmware sleep. */
+static atomic_t sleep_radio_wake_armed = ATOMIC_INIT(0);
+
+void apple_sleep_radio_wake_set(unsigned int mask, bool armed)
+{
+	if (armed)
+		atomic_or(mask, &sleep_radio_wake_armed);
+	else
+		atomic_andnot(mask, &sleep_radio_wake_armed);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_radio_wake_set);
+
+bool apple_sleep_radio_wake_armed(void)
+{
+	return !!atomic_read(&sleep_radio_wake_armed);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_radio_wake_armed);
+
 /* Set by the SMC's driver at probe: its wake record has the radios' source (wifibt). */
 static bool sleep_radio_wake_relay;
 

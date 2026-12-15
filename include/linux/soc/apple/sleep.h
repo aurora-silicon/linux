@@ -373,6 +373,17 @@ void apple_sleep_set_radio_wake_relay(bool relayed);
  */
 bool apple_sleep_radio_wake_relayed(void);
 
+#define APPLE_SLEEP_RADIO_WAKE_WIFI	BIT(0)
+#define APPLE_SLEEP_RADIO_WAKE_BT	BIT(1)
+#define APPLE_SLEEP_RADIO_WAKE_ALL	(APPLE_SLEEP_RADIO_WAKE_WIFI | APPLE_SLEEP_RADIO_WAKE_BT)
+
+/*
+ * From radio drivers that armed a firmware-sleep wake (WoWLAN or Bluetooth wake):
+ * prevents SMC from classifying a wifibt wake as a dark wake while a radio wake is armed.
+ */
+void apple_sleep_radio_wake_set(unsigned int mask, bool armed);
+bool apple_sleep_radio_wake_armed(void);
+
 /*
  * From the SMC's driver, in its noirq resume: the SMC woke the AP for the port alone. If
  * this sleep cut the debug link and nothing else woke the SoC, it's a dark wake.
@@ -724,6 +735,21 @@ static inline void apple_sleep_set_radio_wake_relay(bool relayed)
 }
 
 static inline bool apple_sleep_radio_wake_relayed(void)
+{
+	return false;
+}
+
+#ifndef APPLE_SLEEP_RADIO_WAKE_WIFI
+#define APPLE_SLEEP_RADIO_WAKE_WIFI	BIT(0)
+#define APPLE_SLEEP_RADIO_WAKE_BT	BIT(1)
+#define APPLE_SLEEP_RADIO_WAKE_ALL	(APPLE_SLEEP_RADIO_WAKE_WIFI | APPLE_SLEEP_RADIO_WAKE_BT)
+#endif
+
+static inline void apple_sleep_radio_wake_set(unsigned int mask, bool armed)
+{
+}
+
+static inline bool apple_sleep_radio_wake_armed(void)
 {
 	return false;
 }

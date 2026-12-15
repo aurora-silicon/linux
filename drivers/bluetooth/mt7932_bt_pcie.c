@@ -2032,6 +2032,7 @@ static int bt7932_suspend(struct device *dev)
 		bt->wake_quiesced = true;
 		bt->wake_expected = true;
 		mutex_unlock(&bt->lock);
+		apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_BT, true);
 		dev_dbg(dev, "sleep with Bluetooth wake armed\n");
 		return 0;
 	}
@@ -2094,6 +2095,8 @@ static int bt7932_resume(struct device *dev)
 	int ret;
 
 	bt->wake_quiesced = false;
+	if (wake_quiesced)
+		apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_BT, false);
 	/* A deep sleep retrains the link. With the chip gone, nothing here may touch it. */
 	if (!pci_device_is_present(bt->pdev)) {
 		bt7932_track_wake(bt, false);

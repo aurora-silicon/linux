@@ -15904,8 +15904,12 @@ void dcp_dark_finish(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 
-	if (dcp && dcp->ext272)
+	if (!dcp)
+		return;
+	if (dcp->ext272)
 		dcp_ext272_dark_finish(dcp);
+	else
+		dcp_s2r_dark_finish(dcp);
 }
 
 /*
