@@ -97,6 +97,8 @@ typedef int32_t s32;
 #define PORT_STATUS_READY (1U << 0)
 #define PORT_LINKSTS 0x24
 #define PORT_LINKSTS_UP (1U << 0)
+#define PORT_LINKSTS_BUSY (1U << 2)
+#define dev_dbg(dev, fmt, ...) ((void)0)
 
 #define ERR_PTR(e) ((void *)(intptr_t)(e))
 #define PTR_ERR(p) ((long)(intptr_t)(p))
@@ -206,6 +208,7 @@ struct apple_pcie_port {
 	int idx;
 	bool hib_link_up;
 	bool hib_cold;
+	bool managed;
 };
 
 static struct fwnode_handle fake_fwnode;
@@ -701,7 +704,7 @@ def apply_mutation(src: str, sleep_src: str, smc_src: str, mutation: str) -> tup
         assert old in src
         return src.replace(old, "\treturn __SMC_KEY('g', 'P', '0', '0') | (hex_asc_hi(offset) << 8) | hex_asc_lo(offset);", 1), sleep_src, smc_src
     if mutation == "restore-perst-high-while-unpowered":
-        old = "\t\tif (apple_sleep_pcie_pwren_hold_perst(s, pin, &perst_high))\n\t\t\twant = (want & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |\n\t\t\t       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |\n\t\t\t       (perst_high ? PIN_DATA : 0);\n"
+        old = "\t\tif (apple_sleep_pcie_pwren_hold_perst(s, pin, &perst_high) ||\n\t\t    apple_sleep_pcie_wake_hold_perst(s, pin, &perst_high))\n\t\t\twant = (want & ~(PIN_MODE | PIN_MODE_HI | PIN_DATA)) |\n\t\t\t       FIELD_PREP(PIN_MODE, PIN_MODE_OUT) |\n\t\t\t       (perst_high ? PIN_DATA : 0);\n"
         assert old in sleep_src
         return src, sleep_src.replace(old, "", 1), smc_src
     if mutation == "pre-commit-port-quiesce":

@@ -63,6 +63,13 @@ static void afk_ring_ptrs_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, afk_ring_ptrs_valid(0, 0x20, 0x1000, 0x40));
 	KUNIT_EXPECT_FALSE(test, afk_ring_ptrs_valid(0x10, 0, 0x1000, 0x40));
 	KUNIT_EXPECT_FALSE(test, afk_ring_ptrs_valid(0x40, 0x80, 0x1000, 0x80));
+	/* Non-power-of-two strides accepted by afk_ring_stride() must work. */
+	KUNIT_EXPECT_TRUE(test, afk_ring_ptrs_valid(0, 0xc0, 0xc00, 0xc0));
+	KUNIT_EXPECT_TRUE(test, afk_ring_ptrs_valid(0xc0, 0xb40, 0xc00, 0xc0));
+	KUNIT_EXPECT_FALSE(test, afk_ring_ptrs_valid(0x40, 0, 0xc00, 0xc0));
+	KUNIT_EXPECT_FALSE(test, afk_ring_ptrs_valid(0, 0x80, 0xc00, 0xc0));
+	KUNIT_EXPECT_FALSE(test, afk_ring_ptrs_valid(0xc00, 0, 0xc00, 0xc0));
+	KUNIT_EXPECT_FALSE(test, afk_ring_ptrs_valid(0, 0xc00, 0xc00, 0xc0));
 	/* An uninitialised ring has no valid pointers. */
 	KUNIT_EXPECT_FALSE(test, afk_ring_ptrs_valid(0, 0, 0x1000, 0));
 	KUNIT_EXPECT_FALSE(test, afk_ring_ptrs_valid(0, 0, 0, 0x40));
