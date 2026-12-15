@@ -4589,6 +4589,36 @@ static void apple_dart_free_master(struct apple_dart_master_cfg *cfg)
 	kfree(cfg);
 }
 
+static bool apple_dart_consumer_manages_rpm(struct device *dev)
+{
+	return dev->of_node &&
+	       (of_device_is_compatible(dev->of_node, "apple,prores") ||
+		of_device_is_compatible(dev->of_node, "apple,t8140-prores"));
+}
+
+static u32 apple_dart_consumer_link_flags(struct device *dev,
+					  const struct apple_dart *dart)
+{
+	u32 flags = DL_FLAG_PM_RUNTIME;
+
+	if (dart->isp_host)
+		return flags;
+
+	flags |= DL_FLAG_AUTOREMOVE_SUPPLIER;
+
+	/*
+	 * ProRes engines (apple-prores) always manage runtime PM themselves
+	 * and may intentionally refuse probe with -ENODEV (e.g. standalone
+	 * apr1 when its optional init firmware is absent). Omit
+	 * DL_FLAG_RPM_ACTIVE so an unbound ProRes consumer cannot permanently
+	 * hold its DART, ps_prores, and parent SoC fabric powered on.
+	 */
+	if (!apple_dart_consumer_manages_rpm(dev))
+		flags |= DL_FLAG_RPM_ACTIVE;
+
+	return flags;
+}
+
 static struct iommu_device *apple_dart_probe_device(struct device *dev)
 {
 	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
@@ -4627,10 +4657,8 @@ static struct iommu_device *apple_dart_probe_device(struct device *dev)
 	 * domain is missing.
 	 */
 	for_each_stream_map(i, cfg, stream_map) {
-		u32 flags = DL_FLAG_PM_RUNTIME;
+		u32 flags = apple_dart_consumer_link_flags(dev, stream_map->dart);
 
-		if (!stream_map->dart->isp_host)
-			flags |= DL_FLAG_AUTOREMOVE_SUPPLIER | DL_FLAG_RPM_ACTIVE;
 		if (!device_link_add(dev, stream_map->dart->dev, flags) &&
 		    stream_map->dart->isp_host) {
 			ret = -ENODEV;
@@ -9067,6 +9095,11 @@ static __maybe_unused int apple_dart_resume_noirq(struct device *dev)
 	 * starting its firmware, and this would land on top.
 	 */
 	if (pm_runtime_status_suspended(dev) && !dart->sleep_restore.count) {
+		struct device_node *pd __free(device_node) =
+			of_parse_phandle(dev->of_node, "power-domains", 0);
+
+		if (pd && apple_sleep_domain_is_down(pd))
+			return 0;
 		dev_dbg(dev, "restoring after sleep\n");
 		ret = apple_dart_resume(dev);
 		if (ret)
@@ -9501,16 +9534,16 @@ int apple_dart_display_restore(struct device *dev)
 EXPORT_SYMBOL_GPL(apple_dart_display_restore);
 
 /*
- * A live USB controller still issues DMA during suspend, so keep both
- * its DART and the supplier domain awake through the noirq phase.
- * Hibernation cannot retain either across power loss. Keep all its
- * callbacks on the normal path to restore the image kernel's mappings.
+ * A live USB controller still issues DMA during suspend-to-idle, so keep
+ * both its DART and the supplier domain awake through the noirq phase.
+ * Firmware-driven deep sleep and hibernation power off the SoC and wipe
+ * the DART registers, so keep both on the normal save/restore path.
  */
 static int apple_dart_pm_suspend(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	if (!dart->keep_live)
+	if (!dart->keep_live || pm_suspend_via_firmware())
 		return apple_dart_system_suspend(dev);
 
 	device_set_awake_path(dev);
@@ -9521,21 +9554,24 @@ static int apple_dart_pm_resume(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	return dart->keep_live ? 0 : apple_dart_system_resume(dev);
+	return (dart->keep_live && !pm_suspend_via_firmware()) ?
+		0 : apple_dart_system_resume(dev);
 }
 
 static int apple_dart_pm_suspend_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	return dart->keep_live ? 0 : apple_dart_sys_suspend_noirq(dev);
+	return (dart->keep_live && !pm_suspend_via_firmware()) ?
+		0 : apple_dart_sys_suspend_noirq(dev);
 }
 
 static int apple_dart_pm_resume_noirq(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 
-	return dart->keep_live ? 0 : apple_dart_sys_resume_noirq(dev);
+	return (dart->keep_live && !pm_suspend_via_firmware()) ?
+		0 : apple_dart_sys_resume_noirq(dev);
 }
 
 static const struct dev_pm_ops apple_dart_pm_ops = {
