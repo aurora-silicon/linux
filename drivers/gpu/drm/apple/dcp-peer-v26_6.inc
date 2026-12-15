@@ -170,6 +170,8 @@ static void dcp_peer_drop_locked(struct apple_dcp *owner, struct apple_dcp *peer
 	peer->peer_owner = NULL;
 	owner->peer_reserved = NULL;
 	owner->peer_active = false;
+	dcp_fabric_pmp_idle(owner);
+	dcp_fabric_pmp_idle(peer);
 	dev_info(owner->dev, "peer %s no longer reserved: it drives a display of its own\n",
 		 dev_name(peer->dev));
 }
@@ -188,6 +190,8 @@ void dcp_peer_release_26_6(struct apple_dcp *dcp)
 		peer->peer_owner = NULL;
 		dcp->peer_reserved = NULL;
 		dcp->peer_active = false;
+		dcp_fabric_pmp_idle(dcp);
+		dcp_fabric_pmp_idle(peer);
 	}
 }
 
@@ -202,18 +206,24 @@ static void dcp_peer_forget(struct apple_dcp *dcp)
 	guard(mutex)(&dcp_peer_lock);
 	dcp->peer_unbinding = true;
 	if (dcp->peer_reserved) {
-		dcp->peer_reserved->peer_owner = NULL;
-		memset(&dcp->peer_reserved->peer_tiling, 0,
-		       sizeof(dcp->peer_reserved->peer_tiling));
+		struct apple_dcp *peer = dcp->peer_reserved;
+
+		peer->peer_owner = NULL;
+		memset(&peer->peer_tiling, 0,
+		       sizeof(peer->peer_tiling));
 		dcp->peer_reserved = NULL;
 		memset(&dcp->peer_tiling, 0, sizeof(dcp->peer_tiling));
+		dcp_fabric_pmp_idle(peer);
 	}
 	if (dcp->peer_owner) {
-		memset(&dcp->peer_owner->peer_tiling, 0,
-		       sizeof(dcp->peer_owner->peer_tiling));
+		struct apple_dcp *owner = dcp->peer_owner;
+
+		memset(&owner->peer_tiling, 0,
+		       sizeof(owner->peer_tiling));
 		memset(&dcp->peer_tiling, 0, sizeof(dcp->peer_tiling));
-		dcp->peer_owner->peer_reserved = NULL;
+		owner->peer_reserved = NULL;
 		dcp->peer_owner = NULL;
+		dcp_fabric_pmp_idle(owner);
 	}
 }
 
@@ -291,8 +301,7 @@ int dcp_peer_hints_26_6(struct apple_dcp *dcp, struct dptx_port *port,
 		return -EINVAL;
 	memcpy(reply, data, sizeof(*r));
 	r->status = 0;
-	if (!of_device_is_compatible(dcp->dev->of_node, "apple,t6041-dcpext") ||
-	    port->unit || !dcp->crtc)
+	if (!dcp->hw.external_processor || port->unit || !dcp->crtc)
 		return 0;
 
 	width = get_unaligned_le32(r->hints + 0x38);
@@ -325,7 +334,8 @@ int dcp_peer_hints_26_6(struct apple_dcp *dcp, struct dptx_port *port,
 			u32 why;
 
 			if (!p || p == dcp ||
-			    !of_device_is_compatible(p->dev->of_node, "apple,t6041-dcpext"))
+			    p->fw_compat != DCP_FIRMWARE_V_26_6_DESKTOP ||
+			    !p->hw.external_processor)
 				continue;
 			why = dcp_peer_reject_26_6(dcp, p);
 			dev_dbg(dcp->dev, "peer candidate %s endpoint %u: reject %#x\n",
@@ -517,55 +527,6 @@ static int dcp_peer_copy_dsc(struct apple_dcp *primary, struct apple_dcp *peer)
 		get_unaligned_le16(bpp), 8, hints);
 	return 0;
 }
-
-/* ---- split timing for the half-width derived mode ---- */
-
-static void dcp_peer_split_timing(u8 *timing)
-{
-	static const u8 half_fields[] = { 4, 8, 12, 16, 20, 28, 68 };
-
-	for (unsigned int i = 0; i < sizeof(half_fields); i++) {
-		u8 *field = timing + half_fields[i];
-
-		put_unaligned_le32(get_unaligned_le32(field) >> 1, field);
-	}
-	put_unaligned_le32((s32)get_unaligned_le32(timing + 24) / 2,
-			   timing + 24);
-}
-
-/* ---- A364/A365: get video data and insert merge modes ---- */
-
-struct dcp_peer_video_data {
-	u8 timing[0x50];
-	u8 color[0x20];
-} __packed;
-
-struct dcp_peer_get_video_req {
-	struct dcp_peer_video_data video;
-	__le32 timing_id, color_id;
-	u8 requires_merge, timing_null, color_null, requires_merge_null;
-} __packed;
-
-struct dcp_peer_get_video_resp {
-	struct dcp_peer_video_data video;
-	u8 requires_merge, success, padding[2];
-} __packed;
-
-struct dcp_peer_insert_video_req {
-	struct dcp_peer_video_data video;
-	__le32 timing_id, color_id;
-	u8 timing_null, color_null, padding[2];
-} __packed;
-
-struct dcp_peer_insert_video_resp {
-	struct dcp_peer_video_data video;
-	u8 success, padding[3];
-} __packed;
-
-static_assert(sizeof(struct dcp_peer_get_video_req) == 0x7c);
-static_assert(sizeof(struct dcp_peer_get_video_resp) == 0x74);
-static_assert(sizeof(struct dcp_peer_insert_video_req) == 0x7c);
-static_assert(sizeof(struct dcp_peer_insert_video_resp) == 0x74);
 
 /* ---- paired modeset ---- */
 

@@ -114,16 +114,32 @@
 	status = "okay";
 };
 
-#include "t8142-j813-display.dtsi"
+#include "t8142-display.dtsi"
+
+/ {
+	aliases {
+		disp0-piodma = &disp0_piodma;
+	};
+};
 #include "t8142-j813-gpu.dtsi"
 #include "t8142-j813-peripherals.dtsi"
 #include "t8142-j813-j815.dtsi"
 #include "t8142-j813-usb.dtsi"
-#include "t8142-j813-avd.dtsi"
+#include "t8142-avd.dtsi"
 #include "t8142-j813-isp.dtsi"
 #include "t8142-j813-n1.dtsi"
 #include "t8142-j813-audio.dtsi"
 #include "t8142-hwmon.dtsi"
+#include "t8142-j813-hwmon-rails.dtsi"
+
+/*
+ * J813 ADT (/arm-io/pmp/iop-pmp-nub): fast-die-ctrl-ts-avg-temp = 0x640000
+ * (100 C passive) and temp-sensor / lts-config target = 0x6e (110 C hot).
+ */
+&smc_hwmon {
+	apple,soc-die-passive-millicelsius = <100000>;
+	apple,soc-die-hot-millicelsius = <110000>;
+};
 
 /*
  * N1 functions behind apcie port 0 (0000:00:00.0 -> 01:00.{0,1,2}), so the
@@ -179,8 +195,6 @@
 &mtp_hid {
 	multi-touch {
 		firmware-name = "apple/tpmtfw-j813.bin";
-		/* Palm classes flicker onto fingers for single reports. */
-		apple,palm-debounce;
 		/* The same touch states and path IDs as the J815's pad. */
 		apple,touch-states;
 	};
@@ -1259,4 +1273,42 @@
 	};
 };
 
+/*
+ * External display PMP reports (ADT iop-pmp-nub soc-device records 16 / 0x10 =
+ * DISPEXT0 and 17 / 0x11 = DISPEXT1, matching J704): requesting and waiting
+ * for PMP acknowledgment lets apple-dcp lift its 2 x firmware-0 provider clock
+ * cap so PMP scales the display clock for high-bandwidth external modes.
+ */
+&pmp_report {
+	pmp_report_dispext0: report@10 {
+		compatible = "apple,t8142-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x10>;
+		label = "pmp-dispext0";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_dispext0_cpu>;
+		apple,always-on;
+	};
+
+	pmp_report_dispext1: report@11 {
+		compatible = "apple,t8142-pmp-v2-report-entry",
+			     "apple,t8140-pmp-v2-report-entry";
+		reg = <0x11>;
+		label = "pmp-dispext1";
+		#power-domain-cells = <0>;
+		power-domains = <&ps_dispext1_cpu>;
+		apple,always-on;
+	};
+};
+
+&dcpext0 {
+	apple,pmp-report = <&pmp_report_dispext0>;
+};
+
+&dcpext1 {
+	apple,pmp-report = <&pmp_report_dispext1>;
+};
+
 #include "t8142-j813-usb4.dtsi"
+
+#include "macbook-air-13-camera-cutout.dtsi"

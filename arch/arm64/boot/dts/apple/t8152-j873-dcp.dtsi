@@ -273,11 +273,12 @@
 		dcp_iboot: display@286e00000 {
 			compatible = "apple,t8152-dcp-iboot";
 			reg = <0x2 0x86e00000 0x0 0x74000>,
+			      <0x3 0x03a12600 0x0 0xc0>,
 			      <0x3 0x00020044 0x0 0x1c>,
 			      <0x3 0x1a760000 0x0 0x4000>,
 			      <0x3 0x00700460 0x0 0x4>;
 			/* aux: ADT dptx0-aux, aux-ps: PMGR GLOBAL_AUX_CTRL0 */
-			reg-names = "coproc", "dp-clock", "aux", "aux-ps";
+			reg-names = "coproc", "coproc-psd", "dp-clock", "aux", "aux-ps";
 			#address-cells = <2>;
 			#size-cells = <2>;
 			ranges;
@@ -290,6 +291,7 @@
 			 */
 			dma-coherent;
 			apple,dp-source = <0>;
+			apple,hdcp-channels = <5 6>;
 
 			/*
 			 * The display pipe's own stream: a separate device, so
@@ -681,7 +683,9 @@
 			power-domains = <&ps_dispext0_cpu>;
 			dma-coherent;
 			apple,dp-source = <1>;
+			apple,hdcp-channels = <7 8>;
 			apple,usb-c-ports = <&dcp_iboot>;
+			apple,connector-type = "HDMI-A";
 			apple,hdmi;
 			/* ADT dp2hdmi-gpio0 function-hdmi_hpd */
 			hpd-gpios = <&pinctrl_aop 41 GPIO_ACTIVE_HIGH>;
@@ -745,7 +749,9 @@
 			power-domains = <&ps_dispext1_cpu>;
 			dma-coherent;
 			apple,dp-source = <2>;
+			apple,hdcp-channels = <9 10>;
 			apple,usb-c-ports = <&dcp_iboot>;
+			apple,connector-type = "USB-C";
 
 			scanout {
 				iommus = <&dispext1_dart 0>;

@@ -179,6 +179,16 @@ static const u32 t8103_acc_thrtl[] = { T8103_ACC_AMX_THRTL, T8103_ACC_LLC_THRTL,
 static const u32 t8103_agx_regs[] = { 0x30, 0x34, 0x400, 0x600, 0x738, 0x798, 0x800 };
 
 /*
+ * ANS2 AFC-AIU fabric tunables programmed by the boot loader; lost across deep
+ * sleep, leaving ps_ans2 unable to auto-power-gate until restored.
+ */
+#define T8103_PS_ANS2		0x3f0
+#define T8103_ANS_FABRIC	0x279000000ULL
+static const u32 t8103_ans_regs[] = {
+	0x0, 0x38, 0x3c, 0x1400, 0x1600, 0x1738, 0x1798, 0x17f8, 0x1900,
+};
+
+/*
  * CLK_PERF_DCS (T8103_DCS_PERF) holds the memory clock's performance state: target in bits 3:0,
  * busy in bit 31. Moving it by more than one state in a single write leaves memory unusable on
  * this SoC, while single steps don't. The SoC's own sleep entry moves it to T8103_DCS_SLEEP in
@@ -399,6 +409,11 @@ static struct t8103_sleep {
 	void __iomem *agx_fabric;
 	u32 agx_saved[ARRAY_SIZE(t8103_agx_regs)];
 	bool agx_saved_valid;
+	void __iomem *ans_fabric;
+	u32 ans_ps_saved;
+	u32 ans_saved[ARRAY_SIZE(t8103_ans_regs)];
+	bool ans_saved_valid;
+	int ans_wake_err;
 	int gfx_wake_err;
 	/* Each coprocessor's t8103_asc_stop() result */
 	u8 pmp_result, sio_result, dcp_result, dcpext_result;
@@ -407,7 +422,8 @@ static struct t8103_sleep {
 	/* The t8103_commit_off words this commit lowered, as it found them */
 	u16 commit_lowered;
 	u32 commit_saved[ARRAY_SIZE(t8103_commit_off)];
-	u8 aon_commit_off;
+	u8 aon_lowered;
+	u32 aon_saved[ARRAY_SIZE(t8103_aon_commit_off)];
 	u32 cg_saved[ARRAY_SIZE(t8103_cg_commit_off)];
 	/* The quiesce's blocks, what it found there, and whether it ran */
 	void __iomem *acc[2];
@@ -779,6 +795,7 @@ static int t8103_sleep_map_regs(struct apple_sleep *s)
 	for (i = 0; i < ARRAY_SIZE(t8103_bridges); i++)
 		t->bridges[i] = t8103_ioremap(s, t8103_bridges[i].pa, 0x1000);
 	t->agx_fabric = t8103_ioremap(s, T8103_AGX_FABRIC, 0x1000);
+	t->ans_fabric = t8103_ioremap(s, T8103_ANS_FABRIC, 0x2000);
 	/* The commit word is the S2R timer, the clusters' words are in "ps". */
 	s->commit = s->ps_aon + T8103_S2R_TIMER;
 	s->cluster = s->ps;
@@ -796,10 +813,8 @@ static int t8103_sleep_map_regs(struct apple_sleep *s)
 
 	np = of_find_compatible_node(NULL, NULL, "apple,agx-t8103");
 	if (np) {
-		if (devm_add_action_or_reset(s->dev, apple_sleep_put_node, np))
-			return -ENOMEM;
-		s->gpu_np = np;
 		t->gpu = of_find_device_by_node(np);
+		of_node_put(np);
 	}
 	if (t->gpu &&
 	    devm_add_action_or_reset(s->dev, apple_sleep_put_device, &t->gpu->dev))
@@ -825,6 +840,58 @@ static int t8103_sleep_map_regs(struct apple_sleep *s)
 	return 0;
 }
 
+static int t8103_ans_ps_restore(void __iomem *reg, u32 saved)
+{
+	KUNIT_STATIC_STUB_REDIRECT(t8103_ans_ps_restore, reg, saved);
+	return sleep_ps_restore(reg, saved);
+}
+
+static void t8103_save_ans_fabric(struct apple_sleep *s, struct t8103_sleep *t)
+{
+	unsigned int i;
+	u32 ps;
+
+	t->ans_saved_valid = false;
+	t->ans_wake_err = 0;
+	if (!t->ans_fabric)
+		return;
+	ps = readl(s->ps + T8103_PS_ANS2);
+	if (!FIELD_GET(PS_ACTUAL, ps) &&
+	    !((ps & PS_AUTO_ENABLE) && FIELD_GET(PS_TARGET, ps)))
+		return;
+	t->ans_ps_saved = ps;
+	for (i = 0; i < ARRAY_SIZE(t8103_ans_regs); i++)
+		t->ans_saved[i] = readl(t->ans_fabric + t8103_ans_regs[i]);
+	t->ans_saved_valid = true;
+}
+
+static void t8103_restore_ans_fabric(struct apple_sleep *s, struct t8103_sleep *t)
+{
+	void __iomem *ps_reg = s->ps + T8103_PS_ANS2;
+	unsigned int i;
+	int ret;
+
+	if (!t->ans_saved_valid || !t->ans_fabric)
+		return;
+	t->ans_saved_valid = false;
+
+	/*
+	 * ps_ans2 is still powered off in syscore wake (before
+	 * apple_pmgr_ps_resume_noirq() resyncs it). Raise ps_ans2 active
+	 * before writing the AFC-AIU fabric registers, then restore its
+	 * saved word to re-arm PS_AUTO_ENABLE.
+	 */
+	ret = t8103_ans_ps_restore(ps_reg, t->ans_ps_saved & ~PS_AUTO_ENABLE);
+	if (ret) {
+		t->ans_wake_err = ret;
+		return;
+	}
+	for (i = 0; i < ARRAY_SIZE(t8103_ans_regs); i++)
+		writel(t->ans_saved[i], t->ans_fabric + t8103_ans_regs[i]);
+	if (t->ans_ps_saved & PS_AUTO_ENABLE)
+		t8103_ans_ps_restore(ps_reg, t->ans_ps_saved);
+}
+
 static int t8103_sleep_begin(struct apple_sleep *s)
 {
 	struct t8103_sleep *t = &t8103_sleep;
@@ -837,7 +904,9 @@ static int t8103_sleep_begin(struct apple_sleep *s)
 	t->mux_timeouts = 0;
 	t->mux_wake_timeouts = 0;
 	t->gfx_wake_err = 0;
+	t->ans_wake_err = 0;
 	t->nco_forced = 0;
+	t8103_save_ans_fabric(s, t);
 	memset(t->cluster_wake_ret, 0, sizeof(t->cluster_wake_ret));
 	return 0;
 }
@@ -897,6 +966,62 @@ static int t8103_sleep_display_off(struct apple_sleep *s)
 	return 0;
 }
 
+static void t8103_lower_aon(struct apple_sleep *s, struct t8103_sleep *t)
+{
+	unsigned int i;
+
+	t->aon_lowered = 0;
+	for (i = 0; i < ARRAY_SIZE(t8103_aon_commit_off); i++) {
+		void __iomem *reg = s->ps_aon + t8103_aon_commit_off[i];
+		u32 av = readl(reg);
+
+		t->aon_saved[i] = av;
+		if (!FIELD_GET(PS_ACTUAL, av))
+			continue;
+		t->aon_lowered |= BIT(i);
+		writel((av & ~(PS_TARGET | PS_AUTO_ENABLE)) | BIT(8) | BIT(9), reg);
+		readl_poll_timeout_atomic(reg, av, !FIELD_GET(PS_ACTUAL, av), 1, 10000);
+	}
+}
+
+static void t8103_restore_apcie_gpio(struct apple_sleep *s, struct t8103_sleep *t)
+{
+	unsigned int i;
+
+	/*
+	 * Restore the apcie and gpio domains parents-first with their pre-sleep
+	 * state words (preserving BIT(13) and PS_AUTO_ENABLE on auto-gated
+	 * domains such as apcie_gp and pcie_ref), skipping any domain that was
+	 * already off (PS_TARGET == 0).
+	 */
+	for (i = ARRAY_SIZE(t8103_commit_off); i > T8103_COMMIT_OFF_APCIE_START; i--) {
+		unsigned int idx = i - 1;
+
+		if (((t->commit_off | t->commit_lowered) & BIT(idx)) &&
+		    FIELD_GET(PS_TARGET, t->commit_saved[idx]))
+			sleep_ps_restore(s->ps + t8103_commit_off[idx], t->commit_saved[idx]);
+	}
+}
+
+static void t8103_restore_aon(struct apple_sleep *s, struct t8103_sleep *t)
+{
+	unsigned int i;
+
+	/*
+	 * Restore only the always-on domains this commit lowered, with their
+	 * pre-sleep state words: already-off domains (idle atc0/1_usb) and
+	 * auto-gated domains (debug_usb/debug_auth) stay untouched, and
+	 * clock-gated domains (msg, target 4) return to their pre-sleep target.
+	 */
+	for (i = ARRAY_SIZE(t8103_aon_commit_off); i > 0; i--) {
+		unsigned int idx = i - 1;
+
+		if (t->aon_lowered & BIT(idx))
+			sleep_ps_restore(s->ps_aon + t8103_aon_commit_off[idx], t->aon_saved[idx]);
+	}
+	t->aon_lowered = 0;
+}
+
 static void t8103_pre_smc_down(struct apple_sleep *s);
 
 /* Reversible: every word the commit and the wake write, saved. Nothing is written. */
@@ -925,6 +1050,7 @@ static void t8103_sleep_prepare_regs(struct apple_sleep *s)
 /* prepare_regs writes nothing, so neither does this. */
 static void t8103_sleep_undo_regs(struct apple_sleep *s)
 {
+	t8103_sleep.ans_saved_valid = false;
 	t8103_sleep.saved = false;
 }
 
@@ -1287,22 +1413,11 @@ static void t8103_pre_smc_down(struct apple_sleep *s)
 		t->commit_off |= BIT(T8103_COMMIT_OFF_GFX);
 	}
 	t8103_pmp_stop(s);
-	t->aon_commit_off = 0;
-	for (i = 0; i < ARRAY_SIZE(t8103_aon_commit_off); i++) {
-		void __iomem *reg = s->ps_aon + t8103_aon_commit_off[i];
-		u32 av = readl(reg);
-
-		if (!FIELD_GET(PS_ACTUAL, av)) {
-			t->aon_commit_off |= BIT(i);
-			continue;
-		}
-		writel((av & ~(PS_TARGET | PS_AUTO_ENABLE)) | BIT(8) | BIT(9), reg);
-		if (!readl_poll_timeout_atomic(reg, av, !FIELD_GET(PS_ACTUAL, av), 1, 10000))
-			t->aon_commit_off |= BIT(i);
-	}
+	t8103_lower_aon(s, t);
 	for (i = 1; i < ARRAY_SIZE(t8103_commit_off) - 1; i++) {
 		unsigned int b;
 
+		t->commit_saved[i] = readl(s->ps + t8103_commit_off[i]);
 		if (!sleep_ps_on(s, t8103_commit_off[i])) {
 			t->commit_off |= BIT(i);
 			continue;
@@ -1315,7 +1430,6 @@ static void t8103_pre_smc_down(struct apple_sleep *s)
 			writel(2, t->bridges[b] + T8103_BRIDGE_82BC);
 			writel(4, t->bridges[b] + T8103_BRIDGE_82BC);
 		}
-		t->commit_saved[i] = readl(s->ps + t8103_commit_off[i]);
 		t->commit_lowered |= BIT(i);
 		sleep_ps_lower(s, t8103_commit_off[i]);
 		if (!sleep_ps_wait_off(s, t8103_commit_off[i]))
@@ -1384,9 +1498,11 @@ static void t8103_sleep_commit_regs(struct apple_sleep *s)
 	}
 	/* gpio, the last of t8103_commit_off, once SEP and the SMC are done with it */
 	i = ARRAY_SIZE(t8103_commit_off) - 1;
+	t->commit_saved[i] = readl(s->ps + t8103_commit_off[i]);
 	if (!sleep_ps_on(s, t8103_commit_off[i])) {
 		t->commit_off |= BIT(i);
 	} else {
+		t->commit_lowered |= BIT(i);
 		sleep_ps_lower(s, t8103_commit_off[i]);
 		if (!sleep_ps_wait_off(s, t8103_commit_off[i]))
 			t->commit_off |= BIT(i);
@@ -1593,16 +1709,7 @@ static void t8103_sleep_wake(struct apple_sleep *s)
 		if (t->cg_commit_off & BIT(i))
 			sleep_ps_restore(s->ps + t8103_cg_commit_off[i], t->cg_saved[i]);
 	}
-	/*
-	 * The apcie and gpio domains the commit found off or couldn't lower, parents first; the
-	 * PMGR driver brings back the ones it lowered.
-	 */
-	for (i = ARRAY_SIZE(t8103_commit_off); i > T8103_COMMIT_OFF_APCIE_START; i--) {
-		unsigned int idx = i - 1;
-
-		if (t->commit_off & BIT(idx))
-			sleep_ps_restore(s->ps + t8103_commit_off[idx], 0xf);
-	}
+	t8103_restore_apcie_gpio(s, t);
 	if (t->commit_lowered & BIT(T8103_COMMIT_OFF_PMP))
 		pmp_ret = sleep_ps_restore(s->ps + t8103_commit_off[T8103_COMMIT_OFF_PMP],
 					   t->commit_saved[T8103_COMMIT_OFF_PMP]);
@@ -1627,12 +1734,8 @@ static void t8103_sleep_wake(struct apple_sleep *s)
 		}
 	}
 	t->commit_lowered = 0;
-	for (i = ARRAY_SIZE(t8103_aon_commit_off); i > 0; i--) {
-		unsigned int idx = i - 1;
-
-		if (t->aon_commit_off & BIT(idx))
-			sleep_ps_restore(s->ps_aon + t8103_aon_commit_off[idx], 0xf);
-	}
+	t8103_restore_ans_fabric(s, t);
+	t8103_restore_aon(s, t);
 	/*
 	 * The sleep reset every AP pin with the gpio domain, and the pin controller's driver
 	 * puts back only the ones it configured: all of them back now, before any device
@@ -1662,6 +1765,7 @@ static void t8103_sleep_finish(struct apple_sleep *s)
 	if (!t->attempt)
 		return;
 	t->attempt = false;
+	t->ans_saved_valid = false;
 	if (!t->committed)
 		return;
 	dev_info(s->dev, "T8103: commit: wake status at entry %08x %08x %08x %08x %08x, mux timeouts %u, SEP wait %s\n",
@@ -1684,6 +1788,9 @@ static void t8103_sleep_finish(struct apple_sleep *s)
 	if (t->gfx_wake_err)
 		dev_err(s->dev, "T8103: GFX power restore failed after wake: %d\n",
 			t->gfx_wake_err);
+	if (t->ans_wake_err)
+		dev_err(s->dev, "T8103: ANS2 power restore failed after wake: %d\n",
+			t->ans_wake_err);
 	dev_info(s->dev, "T8103: wake status %08x %08x %08x %08x %08x, clusters %d %d, mux timeouts %u\n",
 		 s->wake_status[0], s->wake_status[1], s->wake_status[2], s->wake_status[3],
 		 s->wake_status[4], t->cluster_wake_ret[0], t->cluster_wake_ret[1],
@@ -1754,7 +1861,9 @@ static const struct apple_sleep_soc t8103_sleep_soc = {
 	.cluster_cpu = { T8103_CLUSTER_E, T8103_CLUSTER_P },
 	.ncluster_cpu = 2,
 	.ndisp = 1,
+	.display_power_dt = true,
 	.display_legacy_no_wake = true,
+	.display_13_5_wake = true,
 	.stray = t8103_stray,
 	.nstray = ARRAY_SIZE(t8103_stray),
 	.pmu_usid = T8103_PMU_USID,
