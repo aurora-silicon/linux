@@ -6648,9 +6648,14 @@ mod tests {
         holds_at_lock: core::cell::Cell<[u32; 8]>,
         locks: core::cell::Cell<usize>,
         holds_at_unlock: core::cell::Cell<Option<u32>>,
+        tx_recs: core::cell::Cell<[Option<(u32, u64, u16, u8, bool)>; 8]>,
+        tx_len: core::cell::Cell<usize>,
     }
     impl FakeMailbox {
         fn new() -> Self { let s = Self::default(); s.hold_ok.set(true); s }
+        fn tx_rec(&self, i: usize) -> Option<(u32, u64, u16, u8, bool)> {
+            self.tx_recs.get().get(i).copied().flatten()
+        }
         fn rh(&self) -> (usize, u32) { (self.rang_len.get(), self.holds.get()) }
         fn ref_st(&self) -> (usize, Option<(queue::DoorbellKey, Error)>, u32) {
             (self.refused_len.get(), self.refused.get(), self.holds.get())
@@ -6669,6 +6674,7 @@ mod tests {
     impl Drop for FakeHold<'_> { fn drop(&mut self) { self.0.set(self.0.get() - 1); } }
     impl<'a> queue::DoorbellPort for &'a FakeMailbox {
         type Hold = FakeHold<'a>;
+        type Room = u32;
         fn hold(&self) -> Option<FakeHold<'a>> {
             let m: &'a FakeMailbox = self;
             if !m.hold_ok.get() { return None; }
@@ -6689,6 +6695,20 @@ mod tests {
         fn refused(&self, key: queue::DoorbellKey, error: Error) {
             self.refused.set(Some((key, error)));
             self.refused_len.set(self.refused_len.get() + 1);
+        }
+        fn enqueue_classic(
+            &self, room: &mut u32, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
+        ) -> Result<u32> {
+            if self.fail.get() { return Err(EIO); }
+            let ch = *room;
+            let n = self.tx_len.get();
+            let mut recs = self.tx_recs.get();
+            if let Some(slot) = recs.get_mut(n) {
+                *slot = Some((ch, qinfo_va, head, event_slot, new_queue));
+            }
+            self.tx_recs.set(recs);
+            self.tx_len.set(n + 1);
+            Ok(ch)
         }
         fn ring_classic(&self, ch: u32) -> Result {
             self.ring(queue::DoorbellKey { compute: ch == 2, dm: ch, prio: 0 })
@@ -7134,6 +7154,99 @@ mod tests {
             );
             queue::unlock_then_ring(g, &mut db);
         }
+    }
+
+    #[test]
+    fn test_classic_render_tx_coalesce_and_comp_bar() {
+        use queue::{
+            can_coalesce_classic_render, may_defer_classic_doorbell as defer,
+            resolve_classic_comp_bar, ClassicRenderSubmit, ComputeLog, ComputeMark,
+            CLASSIC_RENDER_COALESCE_MAX_RING_ENTRIES as CAP,
+        };
+        let rc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
+        let mk = |fs_h: u16, ta_h: u16, new_q: bool, ta_e: u32, fs_e: u32| ClassicRenderSubmit {
+            fs_qinfo_va: 0x1000, ta_qinfo_va: 0x2000, fs_head: fs_h, ta_head: ta_h,
+            fs_event_id: 0x71, ta_event_id: 0x70, new_queue: new_q,
+            ta_entries: ta_e, fs_entries: fs_e,
+        };
+
+        // Cold 14-pass chain: pass 0 emits immediately (new_queue=true); passes 1..13 fold
+        // into one FS + one TA TX SubmitRecord (4 TX records total instead of 28).
+        let mb_cold = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb_cold), FakeQueueLock::lock(&mb_cold));
+            let (mut ta_h, mut fs_h) = (0u16, 0u16);
+            for pass in 0..14usize {
+                ta_h = (ta_h + 2) & 0xff;
+                fs_h = (fs_h + 2) & 0xff;
+                let next = (pass + 1 < 14).then_some(&rc);
+                let d = defer(pass > 0, false, pass == 0, next, true);
+                db.publish_classic_render(mk(fs_h, ta_h, pass == 0, 2, 2), 1, 0, d, false);
+            }
+            eqs!(mb_cold.tx_len.get() => 2, mb_cold.rh() => (2, 1));
+            queue::unlock_then_ring(g, &mut db);
+            eqs!(
+                mb_cold.tx_len.get() => 4,
+                mb_cold.rh() => (4, 0),
+                mb_cold.tx_rec(0) => Some((1, 0x1000, 2, 0x71, true)),
+                mb_cold.tx_rec(1) => Some((0, 0x2000, 2, 0x70, true)),
+                mb_cold.tx_rec(2) => Some((1, 0x1000, 28, 0x71, false)),
+                mb_cold.tx_rec(3) => Some((0, 0x2000, 28, 0x70, false))
+            );
+        }
+
+        // Warm 14-pass chain crossing 256-entry ring wraparound: 2 TX records total.
+        let mb_warm = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb_warm), FakeQueueLock::lock(&mb_warm));
+            let (mut ta_h, mut fs_h) = (250u16, 252u16);
+            for pass in 0..14usize {
+                ta_h = (ta_h + 3) & 0xff;
+                fs_h = (fs_h + 2) & 0xff;
+                let next = (pass + 1 < 14).then_some(&rc);
+                let d = defer(true, false, false, next, true);
+                db.publish_classic_render(mk(fs_h, ta_h, false, 3, 2), 1, 0, d, false);
+            }
+            eqs!(mb_warm.tx_len.get() => 0, mb_warm.rh() => (0, 1));
+            queue::unlock_then_ring(g, &mut db);
+            eqs!(
+                mb_warm.tx_len.get() => 2,
+                mb_warm.rh() => (2, 0),
+                mb_warm.tx_rec(0) => Some((1, 0x1000, (252 + 28) & 0xff, 0x71, false)),
+                mb_warm.tx_rec(1) => Some((0, 0x2000, (250 + 42) & 0xff, 0x70, false))
+            );
+        }
+
+        // Ring-entry cap (<= 240) and InitBM boundaries force a clean split.
+        let base = mk(10, 10, false, CAP - 2, 10);
+        checks!(
+            can_coalesce_classic_render(&base, &mk(12, 12, false, 2, 2), false),
+            !can_coalesce_classic_render(&base, &mk(12, 13, false, 3, 2), false),
+            !can_coalesce_classic_render(&base, &mk(12, 12, false, 2, 2), true),
+            !can_coalesce_classic_render(&base, &mk(12, 12, true, 2, 2), false)
+        );
+
+        // comp_log exact comp_bar resolution, retired skip, and aged-out fallback.
+        let mut log = ok!(ComputeLog::new());
+        let pipe = Some((0x5000u64, 0x0500u32, 15u32));
+        for seq in 1..=5u64 {
+            log.note(ComputeMark { seq, kick: seq, stamp: seq * 0x100, ch: 0 });
+        }
+        eqs!(
+            resolve_classic_comp_bar(&log, 3, true, pipe, 1) => Some((0x5000, 0x0300, 15, 3)),
+            resolve_classic_comp_bar(&log, 2, true, pipe, 2) => None,
+            resolve_classic_comp_bar(&log, 3, false, pipe, 0) => None
+        );
+        // Age out seq 1..5 past COMPUTE_LOG (128): older target falls back to pipe.last_target.
+        for seq in 6..=140u64 {
+            log.note(ComputeMark { seq, kick: seq, stamp: seq * 0x100, ch: 0 });
+        }
+        eqs!(
+            resolve_classic_comp_bar(&log, 2, true, Some((0x5000, 0x8c00, 15)), 100)
+                => Some((0x5000, 0x8c00, 15, u64::MAX)),
+            resolve_classic_comp_bar(&log, 135, true, Some((0x5000, 0x8c00, 15)), 100)
+                => Some((0x5000, 135 * 0x100, 15, 135))
+        );
     }
 
     fn fw_va(o: u64) -> u64 { 0xffff_fc20_0000_0000 | o }
