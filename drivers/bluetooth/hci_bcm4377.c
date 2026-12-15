@@ -550,6 +550,7 @@ struct bcm4377_hw {
 	unsigned long broken_mws_transport_config : 1;
 	unsigned long broken_le_coded : 1;
 	unsigned long broken_le_ext_adv_report_phy : 1;
+	unsigned long recover_resume_timeout : 1;
 	unsigned long broken_codecs_v2_layout : 1;
 
 	int (*send_calibration)(struct bcm4377_data *bcm4377);
@@ -816,7 +817,7 @@ static void bcm4377_handle_event(struct bcm4377_data *bcm4377,
 		dev_warn(&bcm4377->pdev->dev,
 			 "event for disabled transfer ring %d\n",
 			 ring->ring_id);
-		goto out;
+		goto unlock;
 	}
 
 	if (ring->d2h_buffers_only &&
@@ -858,6 +859,7 @@ out:
 
 	bcm4377_ring_doorbell(bcm4377, ring->doorbell, head);
 
+unlock:
 	spin_unlock_irqrestore(&ring->lock, flags);
 }
 
@@ -1282,6 +1284,8 @@ static int bcm4377_create_transfer_ring(struct bcm4377_data *bcm4377,
 
 	ret = bcm4377_enqueue(bcm4377, &bcm4377->control_h2d_ring, &msg,
 			      sizeof(msg), true);
+	if (ret)
+		return ret;
 
 	spin_lock_irqsave(&ring->lock, spinlock_flags);
 
@@ -1315,13 +1319,14 @@ static int bcm4377_create_transfer_ring(struct bcm4377_data *bcm4377,
 	ring->enabled = true;
 	spin_unlock_irqrestore(&ring->lock, spinlock_flags);
 
-	return ret;
+	return 0;
 }
 
 static int bcm4377_destroy_transfer_ring(struct bcm4377_data *bcm4377,
 					 struct bcm4377_transfer_ring *ring)
 {
 	struct bcm4377_destroy_transfer_ring_msg msg;
+	unsigned long flags;
 	int ret;
 
 	memset(&msg, 0, sizeof(msg));
@@ -1334,7 +1339,9 @@ static int bcm4377_destroy_transfer_ring(struct bcm4377_data *bcm4377,
 		dev_warn(&bcm4377->pdev->dev,
 			 "failed to destroy transfer ring %d\n", ring->ring_id);
 
+	spin_lock_irqsave(&ring->lock, flags);
 	ring->enabled = false;
+	spin_unlock_irqrestore(&ring->lock, flags);
 	return ret;
 }
 
@@ -1696,9 +1703,9 @@ destroy_sco_d2h:
 destroy_sco_h2d:
 	bcm4377_destroy_transfer_ring(bcm4377, &bcm4377->sco_h2d_ring);
 destroy_hci_d2h:
-	bcm4377_destroy_transfer_ring(bcm4377, &bcm4377->hci_h2d_ring);
-destroy_hci_h2d:
 	bcm4377_destroy_transfer_ring(bcm4377, &bcm4377->hci_d2h_ring);
+destroy_hci_h2d:
+	bcm4377_destroy_transfer_ring(bcm4377, &bcm4377->hci_h2d_ring);
 destroy_sco_event:
 	bcm4377_destroy_completion_ring(bcm4377, &bcm4377->sco_event_ring);
 destroy_sco_ack:
@@ -1748,20 +1755,33 @@ static void bcm4377_setup_retry_work(struct work_struct *work)
 	queue_work(hdev->req_workqueue, &hdev->power_on);
 }
 
+/*
+ * The in-place recovery after a resume is selected by the controller, not by
+ * the board: the stall is a behaviour of the chip and its firmware. Chips
+ * without the flag keep the rebind recovery of bcm4377_hci_reset(). BCM4387
+ * (M1 Pro/Max, M2) has shown no command timeout after s2idle (J316s, J413:
+ * over 1700 cycles), so it is not flagged.
+ */
 static bool bcm4377_resume_recovery_supported(struct bcm4377_data *bcm4377)
 {
-	return bcm4377->hw->id == 0x4378 &&
-	       of_machine_is_compatible("apple,j493");
+	return bcm4377->hw->recover_resume_timeout;
 }
 
-static bool bcm4377_resume_recovery_allowed(struct hci_dev *hdev)
+static void bcm4377_queue_rebind(struct bcm4377_data *bcm4377,
+				 const char *why, bool failure);
+
+static bool bcm4377_resume_recovery_safe(struct hci_dev *hdev)
 {
-	return hdev_is_powered(hdev) &&
-	       !hci_dev_test_flag(hdev, HCI_SETUP) &&
+	return !hci_dev_test_flag(hdev, HCI_SETUP) &&
 	       !hci_dev_test_flag(hdev, HCI_UNREGISTER) &&
 	       !hci_dev_test_flag(hdev, HCI_USER_CHANNEL) &&
 	       !hci_dev_test_flag(hdev, HCI_RFKILLED) &&
 	       !hci_dev_test_flag(hdev, HCI_POWERING_DOWN);
+}
+
+static bool bcm4377_resume_recovery_allowed(struct hci_dev *hdev)
+{
+	return hdev_is_powered(hdev) && bcm4377_resume_recovery_safe(hdev);
 }
 
 static void bcm4377_resume_recovery_invalidate(struct bcm4377_data *bcm4377)
@@ -1769,12 +1789,13 @@ static void bcm4377_resume_recovery_invalidate(struct bcm4377_data *bcm4377)
 	unsigned long flags;
 
 	spin_lock_irqsave(&bcm4377->resume_lock, flags);
-	bcm4377->resume_epoch++;
 	bcm4377->resume_armed = false;
 	bcm4377->resume_pending = 0;
-	/* A normal power cycle starts a new runtime-recovery context. */
-	if (!bcm4377->resume_recovering)
+	/* The close within hci_reset_dev_sync() belongs to the active epoch. */
+	if (!bcm4377->resume_recovering) {
+		bcm4377->resume_epoch++;
 		bcm4377->resume_guarded = false;
+	}
 	spin_unlock_irqrestore(&bcm4377->resume_lock, flags);
 }
 
@@ -1803,6 +1824,10 @@ static int bcm4377_resume_recovery_sync(struct hci_dev *hdev, void *data)
 	ret = hci_reset_dev_sync(hdev);
 	spin_lock_irqsave(&bcm4377->resume_lock, flags);
 	bcm4377->resume_recovering = false;
+	/* A failed reopen leaves HCI down, so check only the shutdown flags. */
+	if (ret && epoch == bcm4377->resume_epoch && !bcm4377->resume_blocked &&
+	    bcm4377_resume_recovery_safe(hdev))
+		bcm4377_queue_rebind(bcm4377, "in-place resume recovery failed", true);
 	spin_unlock_irqrestore(&bcm4377->resume_lock, flags);
 	return ret;
 }
@@ -3004,6 +3029,25 @@ static void bcm4377_hci_free_dev(void *data)
 	hci_free_dev(data);
 }
 
+/*
+ * Remote wakeup keeps the controller running in D0 and wakes the host with an
+ * in-band PCIe MSI. That works only while the PCIe link stays up in
+ * suspend-to-idle; firmware-driven sleep (S2R) and hibernation power down the
+ * link, so quiesce the controller cleanly instead of failing enable_irq_wake()
+ * with -EOPNOTSUPP and aborting system sleep.
+ */
+static bool bcm4377_may_wakeup(struct device *dev)
+{
+	return device_may_wakeup(dev) && !pm_suspend_via_firmware() &&
+	       pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
+}
+
+/*
+ * The HCI core asks from its PM_SUSPEND_PREPARE notifier, before
+ * pm_suspend_target_state is set, so this can't tell s2idle from deep sleep.
+ * Programming the event filter before a deep sleep is harmless: only
+ * __bcm4377_suspend() arms the wake IRQ, and it checks the target state.
+ */
 static bool bcm4377_hci_wakeup(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
@@ -3339,11 +3383,10 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	if (irq <= 0)
 		return -ENODEV;
 
-	ret = devm_request_irq(&pdev->dev, irq, bcm4377_irq, 0, "bcm4377",
-			       bcm4377);
-	if (ret)
-		return ret;
-
+	/*
+	 * Allocate and bind hdev before arming the IRQ so devres LIFO teardown
+	 * frees the IRQ before hci_free_dev() runs.
+	 */
 	hdev = hci_alloc_dev();
 	if (!hdev)
 		return -ENOMEM;
@@ -3381,6 +3424,11 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	pci_set_drvdata(pdev, bcm4377);
 	hci_set_drvdata(hdev, bcm4377);
 	SET_HCIDEV_DEV(hdev, &pdev->dev);
+
+	ret = devm_request_irq(&pdev->dev, irq, bcm4377_irq, 0, "bcm4377",
+			       bcm4377);
+	if (ret)
+		return ret;
 
 	ret = bcm4377_boot(bcm4377);
 	if (ret)
@@ -3455,7 +3503,7 @@ static int __bcm4377_suspend(struct device *dev, bool wake)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
-	int ret;
+	int ret, resume_ret;
 
 	/* Still suspended from before a dark wake; keep the controller unbooted. */
 	if (bcm4377->dark_held)
@@ -3499,19 +3547,11 @@ static int __bcm4377_suspend(struct device *dev, bool wake)
 		return ret;
 	}
 
-	if (wake && device_may_wakeup(dev)) {
+	if (wake && bcm4377_may_wakeup(dev)) {
 		ret = enable_irq_wake(pdev->irq);
 		if (ret) {
-			int resume_ret;
-
 			dev_err(dev, "Failed to arm Bluetooth wake IRQ: %d\n", ret);
-			/* The PM core will not resume a device that failed suspend. */
-			bcm4377->resume_powered = false;
-			resume_ret = bcm4377_resume(dev);
-			if (resume_ret)
-				dev_err(dev, "Failed to undo Bluetooth suspend: %d\n",
-					resume_ret);
-			return ret;
+			goto undo_wake;
 		}
 		bcm4377->wake_armed = true;
 
@@ -3521,7 +3561,13 @@ static int __bcm4377_suspend(struct device *dev, bool wake)
 		 * raises an interrupt. Saving the state here stops the PCI
 		 * core from putting the function into D3hot.
 		 */
-		pci_save_state(pdev);
+		ret = pci_save_state(pdev);
+		if (ret) {
+			/* The PCI core marks even a partial save as valid. */
+			pdev->state_saved = false;
+			dev_err(dev, "Failed to save Bluetooth PCI state: %d\n", ret);
+			goto undo_wake;
+		}
 		return 0;
 	}
 
@@ -3539,6 +3585,14 @@ static int __bcm4377_suspend(struct device *dev, bool wake)
 	ret = apple_radio_sleep_endpoint_suspended(dev);
 	if (ret)
 		bcm4377_resume(dev);
+	return ret;
+
+undo_wake:
+	/* The PM core will not resume a device that failed suspend. */
+	bcm4377->resume_powered = false;
+	resume_ret = bcm4377_resume(dev);
+	if (resume_ret)
+		dev_err(dev, "Failed to undo Bluetooth suspend: %d\n", resume_ret);
 	return ret;
 }
 
@@ -3570,6 +3624,8 @@ static int bcm4377_restore(struct device *dev)
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
 	int ret;
 
+	WRITE_ONCE(bcm4377->irq_blocked, true);
+
 	ret = apple_radio_sleep_endpoint_resume(dev);
 	if (ret)
 		return ret;
@@ -3580,7 +3636,11 @@ static int bcm4377_restore(struct device *dev)
 	}
 	bcm4377->dark_held = false;
 	bcm4377->quiesced = false;
+	bcm4377->hci_quiesced = false;
+	WRITE_ONCE(bcm4377->unquiesce_pending, false);
 	bcm4377->resume_powered = false;
+	bcm4377->windows_reset = false;
+	bcm4377->rom_ready = false;
 	/* The firmware's rings are not the image's: reset at the close. */
 	bcm4377->needs_reset = true;
 	WRITE_ONCE(bcm4377->setup_retry_blocked, false);
@@ -3913,6 +3973,19 @@ static int bcm4377_resume_noirq(struct device *dev)
 	return 0;
 }
 
+static int bcm4377_restore_noirq(struct device *dev)
+{
+	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
+
+	/*
+	 * Keep pending MSIs out once resume_device_irqs() unmasks the vector:
+	 * the frozen image's rings do not match the controller and private BAR
+	 * windows may be unprogrammed until post-hibernation rebind.
+	 */
+	WRITE_ONCE(bcm4377->irq_blocked, true);
+	return 0;
+}
+
 static void bcm4377_complete(struct device *dev)
 {
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(to_pci_dev(dev));
@@ -3931,7 +4004,8 @@ static const struct dev_pm_ops bcm4377_ops = {
 	.poweroff = pm_sleep_ptr(bcm4377_freeze),
 	.restore = pm_sleep_ptr(bcm4377_restore),
 	.complete = pm_sleep_ptr(bcm4377_complete),
-	.resume_noirq = bcm4377_resume_noirq,
+	.resume_noirq = pm_sleep_ptr(bcm4377_resume_noirq),
+	.restore_noirq = pm_sleep_ptr(bcm4377_restore_noirq),
 };
 
 static const struct dmi_system_id bcm4377_dmi_board_table[] = {
@@ -3982,6 +4056,12 @@ static const struct bcm4377_hw bcm4377_hw_variants[] = {
 		.broken_mws_transport_config = true,
 		.broken_le_coded = true,
 		.broken_le_ext_adv_report_phy = true,
+		/*
+		 * After a powered resume the first command can time out; one
+		 * in-place transport reset brings it back (seen on J493). The
+		 * M1 MacBook Air/Pro, Mac mini and iMac use the same chip.
+		 */
+		.recover_resume_timeout = true,
 		.send_calibration = bcm4378_send_calibration,
 		.send_ptb = bcm4378_send_ptb,
 	},

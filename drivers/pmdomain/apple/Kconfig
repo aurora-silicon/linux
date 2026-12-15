@@ -24,7 +24,9 @@ config APPLE_PMGR_PWRSTATE_KUNIT_TEST
 	  is undone, and that other domains still do. The tests run the
 	  driver's power callbacks against an emulated power state register
 	  and need no Apple hardware. Also check the T6000 GFX missing-parent
-	  wait, its timeout, and the separate actual-state acknowledgment.
+	  wait, its timeout, and the separate actual-state acknowledgment,
+	  and that the read-only boot CLKGATE census classifies without
+	  touching a register.
 
 config APPLE_PMGR_PSD
 	bool "Apple T8152 PMGR service power domains"

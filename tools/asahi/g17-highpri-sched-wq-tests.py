@@ -9,7 +9,7 @@ Compiles production `new_ordered_highpri_reclaim()` / `ordered_flags()` from
 2. `g17/job.rs::Scheduler::new_submit_queue()` allocates
    `new_unbound_reclaim(c_str!("aurora_g17_submit"), true)` unconditionally
    (high-priority, reclaim-safe, non-ordered unbound) and calls `queue.restrict()`
-   only when `backend.creator_cluster_scheduling()` is true.
+   only when `backend.creator_cluster_scheduling()` is true (to the most capable CPUs).
 """
 import argparse
 import os
@@ -63,7 +63,7 @@ def build_harness(mutation=None):
     job_uses_hp = (
         'let queue = workqueue::OwnedQueue::new_unbound_reclaim(c_str!("aurora_g17_submit"), true)?;' in sched_fn
         and 'if backend.creator_cluster_scheduling() {' in sched_fn
-        and 'queue.restrict(cluster)?;' in sched_fn
+        and 'queue.restrict(&cpus)?;' in sched_fn
         and 'Ok(Arc::new(queue, GFP_KERNEL)?)' in sched_fn
         and 'Some(submit_wq)' in sched_new_fn
     )

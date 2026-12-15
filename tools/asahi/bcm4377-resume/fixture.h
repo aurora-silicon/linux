@@ -58,11 +58,14 @@ struct bcm4377_data;
 struct firmware { const unsigned char *data; int size; };
 struct hci_dev { struct bcm4377_data *data; unsigned int flags; unsigned short acl_mtu,le_mtu; void *req_workqueue,*workqueue; struct work_struct power_on,cmd_sync_work,cmd_work; struct delayed_work cmd_timer,ncmd_timer,power_off; int req_lock,cmd_cnt,suspend_state,wake_reason,wake_addr_type; bdaddr_t wake_addr; int *req_skb; void (*reset)(struct hci_dev*); bdaddr_t setup_addr,public_addr,bdaddr; };
 struct ring { bool enabled; };
+struct pci_dev;
+struct device { struct pci_dev *pci; };
 struct pci_dev {
-	int irq, dev;
+	bool state_saved;
+	int irq;
+	struct device dev;
 	void *data;
 };
-struct device { struct pci_dev *pci; };
 struct bcm4377_hw { unsigned int id; int (*send_calibration)(struct bcm4377_data*); int (*send_ptb)(struct bcm4377_data*,const struct firmware*); };
 struct bcm4377_data {
  struct hci_dev *hdev; struct pci_dev *pdev; struct bcm4377_hw *hw;
@@ -107,6 +110,7 @@ static int bcm4377_destroy_transfer_ring(struct bcm4377_data *b,struct ring *r) 
 static int bcm4377_destroy_completion_ring(struct bcm4377_data *b,struct ring *r) { r->enabled=false;return close_error; }
 static int bcm4377_hci_set_bdaddr(struct hci_dev *h,const bdaddr_t *a) { addr_count++;if(addr_error)return addr_error;h->bdaddr=*a;return 0; }
 static int locked_resets;
+static bool rfkill_on_reset_failure;
 static int bcm4377_pci_reset(struct bcm4377_data *b)
 {
 	reset_count++;
@@ -116,8 +120,11 @@ static int bcm4377_pci_reset(struct bcm4377_data *b)
 		pthread_barrier_wait(&active_started);
 		pthread_barrier_wait(&active_release);
 	}
-	if (reset_error)
+	if (reset_error) {
+		if (rfkill_on_reset_failure)
+			b->hdev->flags |= HCI_RFKILLED;
 		return reset_error;
+	}
 	b->needs_reset = false;
 	return 0;
 }
@@ -134,7 +141,7 @@ static int queue_work(void *wq,struct work_struct *w) { w->queued=1;queued_count
 typedef uint64_t u64;
 #define spin_lock_irqsave(l,f) do { (f)=0;pthread_mutex_lock(l); } while(0)
 #define spin_unlock_irqrestore(l,f) do { (void)(f);pthread_mutex_unlock(l); } while(0)
-static bool req_locked,board_j493=true,allocation_error;
+static bool req_locked, allocation_error;
 static int submit_error,suspend_error,resume_error,recovery_error,quiesces,unregistered,timer_fences;
 static bool old_timeout_at_fence,producer_pause;
 static pthread_barrier_t producer_captured,producer_release;
@@ -143,7 +150,14 @@ static void hci_cmd_timeout(struct work_struct *work);
 static struct bcm4377_data *active;
 static bool hdev_is_powered(struct hci_dev *h) {return (h->flags&HCI_UP) && !(h->flags&HCI_AUTO_OFF);}
 /* Controls choose between a retained (s2idle-like) and a firmware-mediated resume. */
-static bool firmware_resume, dark_wake;
+enum {
+	PM_SUSPEND_ON = 0,
+	PM_SUSPEND_TO_IDLE = 1,
+	PM_SUSPEND_MEM = 3,
+};
+static int pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+static bool firmware_suspend, firmware_resume, dark_wake;
+static bool pm_suspend_via_firmware(void) { return firmware_suspend; }
 static bool pm_resume_via_firmware(void) { return firmware_resume; }
 static bool pm_dark_wake(void) { return dark_wake; }
 
@@ -152,7 +166,6 @@ static void bcm4377_queue_rebind(struct bcm4377_data *b, const char *why, bool f
 	assert(b == active && why && failure);
 	rebind_count++;
 }
-static bool of_machine_is_compatible(const char *s) {assert(!strcmp(s,"apple,j493"));return board_j493;}
 static void *kmalloc(size_t n,int flags) {return allocation_error?NULL:malloc(n);}
 static void kfree(void *p) {free(p);}
 #define bt_dev_warn(...) ((void)0)
@@ -222,9 +235,21 @@ static int apple_radio_sleep_endpoint_prepare(struct device *d,
 static int apple_radio_sleep_endpoint_suspended(struct device *d) { return 0; }
 static int apple_radio_sleep_endpoint_resume(struct device *d) { return 0; }
 static void apple_radio_sleep_endpoint_resumed(struct device *d, int result) {}
-static void pci_save_state(struct pci_dev *p) {}
-static int enable_irq_wake(int irq) { return 0; }
-static void disable_irq_wake(int irq) {}
+static int wake_irq_error, pci_save_error;
+static unsigned int wake_irq_disarms;
+static unsigned int wake_irq_calls, pci_save_calls;
+static int pci_save_state(struct pci_dev *p)
+{
+	pci_save_calls++;
+	/* PCI marks the state saved before saving extended capabilities. */
+	p->state_saved = true;
+	return pci_save_error;
+}
+static int enable_irq_wake(int irq) { wake_irq_calls++; return wake_irq_error; }
+static void disable_irq_wake(int irq)
+{
+	wake_irq_disarms++;
+}
 /* Boot ROM state behind BAR2, and the PCI services around the post-sleep FLR. */
 static u32 rom_stage, rom_rti;
 static u16 pci_command = PCI_COMMAND_MEMORY;

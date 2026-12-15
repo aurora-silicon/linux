@@ -5,7 +5,9 @@
 #include <linux/math.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/capture_privacy.h>
 #include <linux/string.h>
+#include <linux/sysfs.h>
 #include <linux/unaligned.h>
 
 #include <media/media-device.h>
@@ -33,6 +35,18 @@ static void isp_vb2_set_min_buffers(struct apple_isp *isp);
 
 /* Capture rates offered to userspace, in frames per second */
 static const unsigned int isp_frame_rates[] = { 30, 25, 24, 20, 15 };
+
+static unsigned int isp_num_rates(unsigned int extra)
+{
+	return ARRAY_SIZE(isp_frame_rates) + !!extra;
+}
+
+static unsigned int isp_rate_at(unsigned int extra, unsigned int index)
+{
+	if (index < ARRAY_SIZE(isp_frame_rates))
+		return isp_frame_rates[index];
+	return extra;
+}
 
 struct isp_buflist_buffer {
 	u64 iovas[ISP_MAX_PLANES];
@@ -242,7 +256,8 @@ int ipc_bt_handle(struct apple_isp *isp, struct isp_channel *chan)
 			buf->vb.vb2_buf.timestamp = ktime_get_ns();
 			buf->vb.sequence = isp->sequence++;
 			buf->vb.field = V4L2_FIELD_NONE;
-			if (req->arg2 == ISP_IPC_BUFEXC_FLAG_RENDER)
+			if (req->arg2 == ISP_IPC_BUFEXC_FLAG_RENDER &&
+			    !READ_ONCE(isp->privacy_revoked))
 				state = VB2_BUF_STATE_DONE;
 			if (isp_is_p010(isp)) {
 				buf->return_state = state;
@@ -565,10 +580,19 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 	unsigned long flags;
 	int err;
 
+	/*
+	 * Admitted before the firmware gets any buffer: a refusal returns
+	 * them to the queue untouched, with nothing to complete.
+	 */
+	err = apple_isp_capture_admit(isp);
+	if (err)
+		return err;
+
 	err = apple_isp_start_camera(isp);
 	if (err) {
 		dev_err(isp->dev, "failed to start camera: %d\n", err);
 		isp_ane_stream_failed(isp);
+		apple_isp_capture_unadmit(isp);
 		return err;
 	}
 
@@ -625,6 +649,7 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 
 stop_camera:
 	apple_isp_stop_camera(isp);
+	apple_isp_capture_unadmit(isp);
 	return err;
 }
 
@@ -971,12 +996,12 @@ static int isp_vidioc_enum_frameintervals(struct file *file, void *fh,
 					  struct v4l2_frmivalenum *interval)
 {
 	struct apple_isp *isp = video_drvdata(file);
+	unsigned int extra;
 	int i;
 
-	if (interval->index >= ARRAY_SIZE(isp_frame_rates))
-		return -EINVAL;
-
 	if (isp_is_desk_file(file)) {
+		if (interval->index >= ARRAY_SIZE(isp_frame_rates))
+			return -EINVAL;
 		if (interval->pixel_format != V4L2_PIX_FMT_NV12 ||
 		    interval->width != isp->desk_preset.output_dim.x ||
 		    interval->height != isp->desk_preset.output_dim.y)
@@ -1001,23 +1026,30 @@ static int isp_vidioc_enum_frameintervals(struct file *file, void *fh,
 	if (i == isp->num_presets)
 		return -EINVAL;
 
+	extra = interval->pixel_format == V4L2_PIX_FMT_P010 ? 0 :
+		apple_isp_fast_rate(isp, isp->presets[i].output_dim);
+	if (interval->index >= isp_num_rates(extra))
+		return -EINVAL;
+
 	interval->type = V4L2_FRMIVAL_TYPE_DISCRETE;
 	interval->discrete.numerator = 1;
-	interval->discrete.denominator = isp_frame_rates[interval->index];
+	interval->discrete.denominator = isp_rate_at(extra, interval->index);
 	return 0;
 }
 
 /* Returns the supported rate whose frame interval is closest to @tpf. */
-static unsigned int isp_closest_frame_rate(const struct v4l2_fract *tpf)
+static unsigned int isp_closest_frame_rate(const struct v4l2_fract *tpf,
+					   unsigned int extra)
 {
-	unsigned int best = isp_frame_rates[0];
+	unsigned int n = isp_num_rates(extra);
+	unsigned int best = isp_rate_at(extra, 0);
 
 	/*
 	 * |n/d - 1/r| = |n * r - d| / (d * r), so the closest rate has the
 	 * smallest |n * r - d| / r; compare those by cross-multiplying.
 	 */
-	for (int i = 1; i < ARRAY_SIZE(isp_frame_rates); i++) {
-		unsigned int rate = isp_frame_rates[i];
+	for (unsigned int i = 1; i < n; i++) {
+		unsigned int rate = isp_rate_at(extra, i);
 		u64 err = abs_diff((u64)tpf->numerator * rate,
 				   (u64)tpf->denominator);
 		u64 best_err = abs_diff((u64)tpf->numerator * best,
@@ -1091,6 +1123,12 @@ static int isp_vidioc_set_format(struct file *file, void *fh,
 		return err;
 
 	isp_get_sp_pix_format(isp, f, fmt);
+
+	/* A rate above 30 holds only for the sizes that offer it. */
+	if (isp->frame_rate > ISP_FRAME_RATE_DEFAULT &&
+	    (fmt->pixelformat == V4L2_PIX_FMT_P010 ||
+	     isp->frame_rate != apple_isp_fast_rate(isp, preset->output_dim)))
+		isp->frame_rate = ISP_FRAME_RATE_DEFAULT;
 
 	isp->vbq.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	isp_vb2_set_min_buffers(isp);
@@ -1191,10 +1229,19 @@ static int isp_vidioc_set_param(struct file *file, void *fh,
 		return -EBUSY;
 
 	/* A zero interval selects the nominal rate. */
-	if (!tpf->numerator || !tpf->denominator)
+	if (!tpf->numerator || !tpf->denominator) {
 		*rate = ISP_FRAME_RATE_DEFAULT;
-	else
-		*rate = isp_closest_frame_rate(tpf);
+	} else {
+		unsigned int extra = 0;
+
+		if (!isp_is_desk_file(file)) {
+			struct isp_format *fmt = isp_get_current_format(isp);
+
+			if (fmt->pixelformat != V4L2_PIX_FMT_P010)
+				extra = apple_isp_fast_rate(isp, fmt->preset->output_dim);
+		}
+		*rate = isp_closest_frame_rate(tpf, extra);
+	}
 
 	a->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
 	a->parm.capture.readbuffers = 0;
@@ -1270,21 +1317,9 @@ static const struct v4l2_ioctl_ops isp_v4l2_ioctl_ops = {
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
 };
 
-static int isp_v4l2_open(struct file *file)
-{
-	struct apple_isp *isp = video_drvdata(file);
-	int ret;
-
-	ret = v4l2_fh_open(file);
-	if (!ret && apple_isp_indicator_unsupported(isp))
-		dev_warn(isp->dev, "privacy indicator unavailable on this display path\n");
-
-	return ret;
-}
-
 static const struct v4l2_file_operations isp_v4l2_fops = {
 	.owner = THIS_MODULE,
-	.open = isp_v4l2_open,
+	.open = v4l2_fh_open,
 	.release = vb2_fop_release,
 	.read = vb2_fop_read,
 	.poll = vb2_fop_poll,
@@ -1348,7 +1383,7 @@ static int isp_vb2_init_queue(struct apple_isp *isp, struct vb2_queue *vbq)
 {
 	vbq->drv_priv = isp;
 	vbq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	vbq->io_modes = VB2_MMAP;
+	vbq->io_modes = VB2_MMAP | VB2_DMABUF;
 	vbq->dev = isp->dev;
 	vbq->ops = &isp_vb2_ops;
 	vbq->mem_ops = &vb2_dma_sg_memops;
@@ -1427,6 +1462,46 @@ static void isp_init_exposure_ctrls(struct apple_isp *isp)
 	if (isp->exposure)
 		isp->exposure->flags |= V4L2_CTRL_FLAG_READ_ONLY |
 					V4L2_CTRL_FLAG_VOLATILE;
+}
+
+/*
+ * Present on a camera next to a panel: "kernel" while capture_privacy.mode
+ * gates it (no frame without the indicator confirmed on that panel), "none"
+ * in mode 0, where no display driver can show it (nomodeset), and on a camera
+ * with its own in-use light unless capture_privacy.camera=on. See
+ * Documentation/ABI/testing/sysfs-capture-privacy-indicator.
+ */
+static ssize_t capture_privacy_indicator_show(struct device *dev,
+					      struct device_attribute *attr, char *buf)
+{
+	struct apple_isp *isp = video_get_drvdata(to_video_device(dev));
+
+	return sysfs_emit(buf, "%s\n",
+			  capture_privacy_claims(of_fwnode_handle(isp->dcp_np),
+						 CAPTURE_PRIVACY_CAMERA) &&
+			  capture_privacy_camera_gated(isp->camera_light) ?
+			  "kernel" : "none");
+}
+static DEVICE_ATTR_RO(capture_privacy_indicator);
+
+static struct attribute *apple_isp_owner_attrs[] = {
+	&dev_attr_capture_privacy_indicator.attr,
+	NULL
+};
+
+static const struct attribute_group apple_isp_owner_group = {
+	.attrs = apple_isp_owner_attrs,
+};
+
+static const struct attribute_group *apple_isp_owner_groups[] = {
+	&apple_isp_owner_group,
+	NULL
+};
+
+static bool apple_isp_indicator_owned(struct apple_isp *isp)
+{
+	/* In strict mode no frame is delivered without the indicator. */
+	return isp->capture_indicator_required && isp->dcp_np;
 }
 
 int apple_isp_setup_video(struct apple_isp *isp)
@@ -1560,6 +1635,8 @@ int apple_isp_setup_video(struct apple_isp *isp)
 	vdev->lock = &isp->video_lock;
 	strscpy(vdev->name, APPLE_ISP_DEVICE_NAME, sizeof(vdev->name));
 	video_set_drvdata(vdev, isp);
+	if (apple_isp_indicator_owned(isp))
+		vdev->dev.groups = apple_isp_owner_groups;
 
 	err = video_register_device(vdev, VFL_TYPE_VIDEO, 0);
 	if (err) {
@@ -1586,6 +1663,8 @@ int apple_isp_setup_video(struct apple_isp *isp)
 		strscpy(desk_vdev->name, APPLE_ISP_DESK_CARD_NAME,
 			sizeof(desk_vdev->name));
 		video_set_drvdata(desk_vdev, isp);
+		if (apple_isp_indicator_owned(isp))
+			desk_vdev->dev.groups = apple_isp_owner_groups;
 
 		err = video_register_device(desk_vdev, VFL_TYPE_VIDEO, -1);
 		if (err) {

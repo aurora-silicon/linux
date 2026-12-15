@@ -75,7 +75,7 @@ MUTATIONS = {
     # (b) short kicks fan out.
     'tiny-fans-out': [('pairs', 'if end.saturating_sub(start) >= SIBLING_EXECUTION_TICKS {', 'if end >= start {')],
     'no-sustain-run': [('pairs', 'run >= SIBLING_SUSTAINED_KICKS', 'run >= 1')],
-    'short-keeps-run': [('pairs', '    } else {\n        run.saturating_sub(1)\n    }\n}', '    } else {\n        run\n    }\n}')],
+    'short-keeps-run': [('pairs', '    } else if end.saturating_sub(start) >= SIBLING_EXECUTION_TICKS {\n        run.saturating_add(1).min(SIBLING_SUSTAINED_KICKS * 2)\n    } else {\n        run.saturating_sub(1)\n    }\n}', '    } else if end.saturating_sub(start) >= SIBLING_EXECUTION_TICKS {\n        run.saturating_add(1).min(SIBLING_SUSTAINED_KICKS * 2)\n    } else {\n        run\n    }\n}')],
     'direct-ignores-gate': [('runtime', '        let target_idx = if cached_count == 1\n            || !fans_out\n            || packet.order.wait_through[1].is_some()\n        {',
                              '        let target_idx = if cached_count == 1 {')],
     'direct-can-add-ungated': [('runtime', '        let can_add_sibling = fans_out\n            && cached_count',
@@ -323,6 +323,8 @@ impl compute::Queue {
     fn released_at(&self) -> u64 { 0 }
     fn vacancy_pending(&self) -> bool { false }
     fn pool_serves(&self, vm: u32) -> bool { self.pool_vm == vm }
+    // The backing of a closed owner, or of the asking one.
+    fn backing_free_for(&self, _: u64) -> bool { true }
     fn pool_fits(&self, required: ComputeCapacity) -> bool { self.pool_cap >= required.0 }
     fn has_ring(&self) -> bool { true }
     fn context(&self) -> Option<&Arc<Context>> { None }
