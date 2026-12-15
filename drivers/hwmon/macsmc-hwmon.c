@@ -3150,6 +3150,7 @@ static struct platform_driver macsmc_hwmon_driver = {
 	.driver = {
 		.name = "macsmc-hwmon",
 		.of_match_table = macsmc_hwmon_of_table,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.pm = pm_sleep_ptr(&macsmc_hwmon_pm_ops),
 	},
 };

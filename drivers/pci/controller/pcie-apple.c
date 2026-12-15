@@ -11914,6 +11914,7 @@ static struct platform_driver apple_pcie_driver = {
 		.name			= "pcie-apple",
 		.of_match_table		= apple_pcie_of_match,
 		.suppress_bind_attrs	= true,
+		.probe_type		= PROBE_PREFER_ASYNCHRONOUS,
 		.pm			= &apple_pcie_pm_ops,
 	},
 };
