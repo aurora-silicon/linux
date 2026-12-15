@@ -193,6 +193,7 @@ pub(crate) fn compute_tiling_params(
             utiles_per_mtile_y: tiles_per_mtile_y * utiles_per_tile_y,
             tpc_size,
             meta1_blocks,
+            meta1_layer_stride,
         },
         tilemap_size,
         meta1_layer_stride,

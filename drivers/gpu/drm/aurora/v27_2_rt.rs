@@ -77,8 +77,14 @@ pub(crate) const TIER3_RENDER_SCENE_SCRATCH_VA: u64 = 0x71_0100_0000;
 pub(crate) const TIER3_RENDER_TPC_VA: u64 = 0x71_0120_0000;
 pub(crate) const TIER3_RENDER_TILEMAP_VA: u64 = 0x71_0130_0000;
 pub(crate) const TIER3_RENDER_AUX_FB_VA: u64 = 0x71_0170_0000;
+pub(crate) const TIER3_RENDER_CLUSTER_TILEMAPS_VA: u64 = 0x71_0180_0000;
+pub(crate) const TIER3_RENDER_CLUSTER_META_VA: u64 = 0x71_01c0_0000;
 /// Lower TTB0 stride separating each pipelined render pass slot's client buffers (16 MiB).
 pub(crate) const TIER3_RENDER_SLOT_STRIDE: u64 = 0x0100_0000;
+const RENDER_SCENE_HEAPMETA_OFF: usize = 0x1_4000;
+const RENDER_SCENE_PREEMPT_OFF: usize = 0x5_0000;
+const RENDER_CLUSTER_TILEMAPS_BYTES: usize = 0x40_0000;
+const RENDER_CLUSTER_META_BYTES: usize = 0x4_0000;
 /// SGX MMU fault registers (matching `drivers/gpu/drm/asahi/regs.rs`).
 const SGX_FAULT_INFO_G13_G14G: usize = 0x17030;
 const SGX_FAULT_INFO_G14X: usize = 0xd8c0;
@@ -354,11 +360,25 @@ struct Tier3MetaBufs {
     scene_scratch: FwObj,
     tpc_buf: FwObj,
     tilemap_buf: FwObj,
+    cluster_tilemaps: Option<FwObj>,
+    cluster_meta: Option<FwObj>,
 }
 
 impl Tier3MetaBufs {
     #[inline(never)]
-    fn new(pool: &Arc<FwPool>) -> Result<KBox<Self>> {
+    fn new(pool: &Arc<FwPool>, multi_cluster: bool) -> Result<KBox<Self>> {
+        let (cluster_tilemaps, cluster_meta) = if multi_cluster {
+            (
+                Some(pool.alloc_raw_wc(
+                    RENDER_CLUSTER_TILEMAPS_BYTES,
+                    PTE_GPU_FW_SHARED_RW,
+                    true,
+                )?),
+                Some(pool.alloc_raw_wc(RENDER_CLUSTER_META_BYTES, PTE_GPU_FW_SHARED_RW, true)?),
+            )
+        } else {
+            (None, None)
+        };
         Ok(KBox::new(
             Self {
                 scene: pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true)?,
@@ -367,6 +387,8 @@ impl Tier3MetaBufs {
                 scene_scratch: pool.alloc_raw_wc(0x20_0000, PTE_GPU_FW_SHARED_RW, true)?,
                 tpc_buf: pool.alloc_raw_wc(0x10_0000, PTE_GPU_FW_SHARED_RW, true)?,
                 tilemap_buf: pool.alloc_raw_wc(0x40_0000, PTE_GPU_FW_SHARED_RW, true)?,
+                cluster_tilemaps,
+                cluster_meta,
             },
             GFP_KERNEL,
         )?)
@@ -377,6 +399,12 @@ impl Tier3MetaBufs {
         slice_mut(&self.scene_scratch).fill(0);
         slice_mut(&self.tpc_buf).fill(0);
         slice_mut(&self.tilemap_buf).fill(0);
+        if let Some(ref cl_tm) = self.cluster_tilemaps {
+            slice_mut(cl_tm).fill(0);
+        }
+        if let Some(ref cl_meta) = self.cluster_meta {
+            slice_mut(cl_meta).fill(0);
+        }
     }
 }
 
@@ -453,7 +481,7 @@ impl Tier3RenderState {
     }
 
     #[inline(never)]
-    fn new(pool: &Arc<FwPool>, layout: &Layout) -> Result<KBox<Self>> {
+    fn new(pool: &Arc<FwPool>, layout: &Layout, multi_cluster: bool) -> Result<KBox<Self>> {
         let cmd_pte = if layout.commands_read_by_gpu() {
             PTE_GPU_FW_SHARED_RW
         } else {
@@ -473,10 +501,10 @@ impl Tier3RenderState {
             Tier3PassBufs::new(pool, cmd_pte)?,
         ];
         let meta = [
-            Tier3MetaBufs::new(pool)?,
-            Tier3MetaBufs::new(pool)?,
-            Tier3MetaBufs::new(pool)?,
-            Tier3MetaBufs::new(pool)?,
+            Tier3MetaBufs::new(pool, multi_cluster)?,
+            Tier3MetaBufs::new(pool, multi_cluster)?,
+            Tier3MetaBufs::new(pool, multi_cluster)?,
+            Tier3MetaBufs::new(pool, multi_cluster)?,
         ];
 
         let mut tvb_blocks = KVec::with_capacity(INITIAL_TVB_BLOCKS as usize, GFP_KERNEL)?;
@@ -556,6 +584,18 @@ impl Tier3RenderState {
                     Self::slot_va(TIER3_RENDER_AUX_FB_VA, slot),
                     &m.aux_fb.pages,
                 )?;
+                if let Some(ref cl_tm) = m.cluster_tilemaps {
+                    vm.map_internal_pages(
+                        Self::slot_va(TIER3_RENDER_CLUSTER_TILEMAPS_VA, slot),
+                        &cl_tm.pages,
+                    )?;
+                }
+                if let Some(ref cl_meta) = m.cluster_meta {
+                    vm.map_internal_pages(
+                        Self::slot_va(TIER3_RENDER_CLUSTER_META_VA, slot),
+                        &cl_meta.pages,
+                    )?;
+                }
             }
         }
         for blk_idx in start_idx..self.allocated_blocks {
@@ -711,6 +751,26 @@ fn tiling_control_for_chip(chip_id: u32) -> u32 {
         0x6000 | 0x6001 => 0xa540,
         0x6020 | 0x6021 => 0x18_0340,
         _ => 0xa041,
+    }
+}
+
+fn clustering_config_for_chip(chip_id: u32) -> Option<v27_2_buffer::ClusteringConfig> {
+    match chip_id {
+        0x6000 | 0x6001 => Some(v27_2_buffer::ClusteringConfig {
+            max_splits: 16,
+            meta1_blocksize: 0x44,
+            meta2_size: 0xc0 * 8,
+            meta3_size: 0x280 * 8,
+            meta4_size: 0x30 * 16,
+        }),
+        0x6020 | 0x6021 => Some(v27_2_buffer::ClusteringConfig {
+            max_splits: 64,
+            meta1_blocksize: 0x44,
+            meta2_size: 0xc0 * 16,
+            meta3_size: 0x280 * 16,
+            meta4_size: 0x10 * 128,
+        }),
+        _ => None,
     }
 }
 
@@ -1388,7 +1448,12 @@ impl Tier3Runtime {
                 ta_queue,
                 fs_queue,
                 comp_pool: Tier3CompPool::new(&pool, layout, preempt1)?,
-                render: Tier3RenderState::new(&pool, layout)?,
+                render: Tier3RenderState::new(
+                    &pool,
+                    layout,
+                    topo.num_clusters_total > 1
+                        && clustering_config_for_chip(spec.chip_id).is_some(),
+                )?,
                 comp_slot_stamp: [0; v27_2_abi::POOL_SLOTS],
                 comp_slot_vm: [const { None }; v27_2_abi::POOL_SLOTS],
                 comp_in_flight: 0,
@@ -1774,11 +1839,11 @@ impl Tier3Runtime {
         let r = &decoded.render;
         let mapped_flags = map_uapi_render_flags(r.render_flags);
         let family = gpu_family_for_chip(self.soc);
-        /* Single-cluster render encoding stays consistent with TILECTL_DISABLE_CLUSTERING. */
-        let eff_clusters = v27_2_tiling::effective_clusters(
+        let cluster_cfg = clustering_config_for_chip(self.spec.chip_id);
+        let mut eff_clusters = v27_2_tiling::effective_clusters(
             self.topo.num_clusters_total,
             mapped_flags,
-            true,
+            cluster_cfg.is_none(),
         );
         let t_in = TilingInput {
             flags: mapped_flags,
@@ -1790,13 +1855,30 @@ impl Tier3Runtime {
             ppp_ctrl: r.ppp_ctrl as u32,
             vertex_helper_cfg: 0,
         };
-        let t_out =
-            v27_2_tiling::compute_tiling_params(&t_in, eff_clusters, family).map_err(|_| EINVAL)?;
-
         let preempt3 = if self.layout.wide_core_mask { 0x40 } else { 0x20 };
-        let scratch_layout =
-            SceneScratchLayout::compute(&t_out, 1, [0x540, 0x280, preempt3], None)
+        let mut t_out =
+            v27_2_tiling::compute_tiling_params(&t_in, eff_clusters, family).map_err(|_| EINVAL)?;
+        let mut scratch_layout = SceneScratchLayout::compute(
+            &t_out,
+            eff_clusters as usize,
+            [0x540, 0x280, preempt3],
+            if eff_clusters > 1 {
+                cluster_cfg.as_ref()
+            } else {
+                None
+            },
+        )
+        .map_err(|_| EINVAL)?;
+        if eff_clusters > 1
+            && (scratch_layout.cluster_tilemaps_bytes > RENDER_CLUSTER_TILEMAPS_BYTES
+                || scratch_layout.cluster_meta_bytes > RENDER_CLUSTER_META_BYTES
+                || scratch_layout.tpc_bytes > 0x10_0000)
+        {
+            eff_clusters = 1;
+            t_out = v27_2_tiling::compute_tiling_params(&t_in, 1, family).map_err(|_| EINVAL)?;
+            scratch_layout = SceneScratchLayout::compute(&t_out, 1, [0x540, 0x280, preempt3], None)
                 .map_err(|_| EINVAL)?;
+        }
 
         let mut prep = self.render_slot.prepare_with_flags(false, GFP_KERNEL)?;
         self.retire_slots_if_ready();
@@ -1805,11 +1887,22 @@ impl Tier3Runtime {
         let mut s = self.submit.lock();
         self.reap_retired_locked(&mut s);
 
-        if scratch_layout.user_buffer_bytes > 0x4000
-            || 0x4000 + scratch_layout.tvb_heapmeta_bytes > 0x40000
-            || 0x40000 + scratch_layout.preempt_total_bytes > s.render.meta[0].scene_scratch.size
+        if scratch_layout.user_buffer_bytes > RENDER_SCENE_HEAPMETA_OFF
+            || RENDER_SCENE_HEAPMETA_OFF + scratch_layout.tvb_heapmeta_bytes
+                > RENDER_SCENE_PREEMPT_OFF
+            || RENDER_SCENE_PREEMPT_OFF + scratch_layout.preempt_total_bytes
+                > s.render.meta[0].scene_scratch.size
             || scratch_layout.tpc_bytes > s.render.meta[0].tpc_buf.size
             || scratch_layout.tvb_tilemap_bytes > s.render.meta[0].tilemap_buf.size
+            || (eff_clusters > 1
+                && (s.render.meta[0]
+                    .cluster_tilemaps
+                    .as_ref()
+                    .map_or(true, |b| scratch_layout.cluster_tilemaps_bytes > b.size)
+                    || s.render.meta[0]
+                        .cluster_meta
+                        .as_ref()
+                        .map_or(true, |b| scratch_layout.cluster_meta_bytes > b.size)))
         {
             return Err(ENOMEM);
         }
@@ -1965,8 +2058,16 @@ impl Tier3Runtime {
             slice_mut(&s.render.meta[bidx].control_word).fill(0);
 
             let scratch_base = Tier3RenderState::slot_va(TIER3_RENDER_SCENE_SCRATCH_VA, bidx);
-            let heapmeta_va = scratch_base + 0x4000;
-            let preempt_va = scratch_base + 0x40000;
+            let heapmeta_va = scratch_base + RENDER_SCENE_HEAPMETA_OFF as u64;
+            let preempt_va = scratch_base + RENDER_SCENE_PREEMPT_OFF as u64;
+            let (cluster_tilemaps_va, cluster_meta_va) = if eff_clusters > 1 {
+                (
+                    Tier3RenderState::slot_va(TIER3_RENDER_CLUSTER_TILEMAPS_VA, bidx),
+                    Tier3RenderState::slot_va(TIER3_RENDER_CLUSTER_META_VA, bidx),
+                )
+            } else {
+                (0, 0)
+            };
             let scene_refs = scratch_layout.build_scene_refs(
                 tok.slot,
                 scratch_base,
@@ -1976,8 +2077,8 @@ impl Tier3Runtime {
                 Tier3RenderState::slot_va(TIER3_RENDER_TPC_VA, bidx),
                 heapmeta_va,
                 preempt_va,
-                0,
-                0,
+                cluster_tilemaps_va,
+                cluster_meta_va,
             );
             v27_2_render::encode_scene27(
                 slice_mut(&s.render.meta[bidx].scene),
