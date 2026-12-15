@@ -807,19 +807,8 @@ static int avd_h264_validate_slice(struct avd_ctx *ctx,
 static enum avd_image_fmt
 avd_h264_sps_image_fmt(const struct v4l2_ctrl_h264_sps *sps)
 {
-	if (sps->bit_depth_luma_minus8 == 0) {
-		if (sps->chroma_format_idc == 2)
-			return AVD_IMG_FMT_422_8BIT;
-		else
-			return AVD_IMG_FMT_420_8BIT;
-	} else if (sps->bit_depth_luma_minus8 == 2) {
-		if (sps->chroma_format_idc == 2)
-			return AVD_IMG_FMT_422_10BIT;
-		else
-			return AVD_IMG_FMT_420_10BIT;
-	}
-
-	return AVD_IMG_FMT_ANY;
+	return avd_sps_image_fmt(sps->bit_depth_luma_minus8,
+				 sps->chroma_format_idc);
 }
 
 /*

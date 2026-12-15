@@ -93,7 +93,7 @@ struct ave_dev {
 	struct ave_buf ipc, boot_cfg, config_shared, heap, log;
 	u8 fw_log_level;
 	u32 unacked, scalar_next;
-	void *wq, *m2m_dev, *coproc, *mbox;
+	void *wq, *m2m_dev, *mctf_m2m, *coproc, *mbox;
 	const struct ave_variant *variant;
 	const struct ave_fw_layout *layout;
 	u32 data_crc;
