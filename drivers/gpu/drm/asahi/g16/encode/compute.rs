@@ -369,7 +369,7 @@ pub(crate) fn encode_compute_rt(
         || !fw(r.its, 16)
         || (r.record_fw != 0 && !fw(r.record_fw, 0x118))
         || !gpu(r.work_gva, 0x4000, 0x4000)
-        || !gpu(r.preempt_gva, compute::PREEMPT_SIZE as u64, 8)
+        || !gpu(r.preempt_gva, layout.preempt_size as u64, 8)
         || !gpu(r.auxiliary_gva, compute::AUX_SIZE as u64, 0x4000)
         || !gpu(
             r.context_store_gva,

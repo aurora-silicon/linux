@@ -413,7 +413,7 @@ impl ComputeSlot {
             its: alloc(o, 16, sh, None, 0, false)?,
             preempt: alloc(
                 o,
-                0x4000,
+                fw_factory.compute_layout().preempt_size,
                 sh,
                 Client::nc(state + client::COMPUTE_PREEMPT_OFF),
                 0,
@@ -465,7 +465,7 @@ impl ComputeSlot {
             its: alloc(o, 16, sh, None, 0, false)?,
             preempt: alloc(
                 o,
-                0x4000,
+                fw_factory.compute_layout().preempt_size,
                 sh,
                 Client::nc(client::compute_preempt(k)),
                 0,
@@ -505,7 +505,7 @@ impl ComputeSlot {
         self.seq.fill(0, 0, 0x300)?;
         self.aux.fill(0, 0, 0x4000)?;
         self.context_store.fill(0, 0, self.context_store.size)?;
-        self.preempt.fill(0, 0, 0x4000)
+        self.preempt.fill(0, 0, self.preempt.size)
     }
 }
 

@@ -1899,6 +1899,7 @@ SUITES = [
     ('fwabi-ave-command-open-past-end', FWABI, ['python3', '-I', '-B', 'ave-command-check-tests.py', '--mutation', 'open-past-end'], KILL),
     ('fwabi-gpu-image', FWABI, ['python3', '-I', '-B', 'gpu-image-check-tests.py']),
     ('fwabi-gpu-image-fact-text', FWABI, ['python3', '-I', '-B', 'gpu-image-check-tests.py', '--mutation', 'fact-text'], KILL),
+    ('fwabi-gpu-image-g15d-data', FWABI, ['python3', '-I', '-B', 'gpu-image-check-tests.py', '--mutation', 'g15d-data'], KILL),
     ('fwabi-gpu-image-nub-text', FWABI, ['python3', '-I', '-B', 'gpu-image-check-tests.py', '--mutation', 'nub-text'], KILL),
     ('fwabi-gpu-image-nub-member', FWABI, ['python3', '-I', '-B', 'gpu-image-check-tests.py', '--mutation', 'nub-member'], KILL),
     ('fwabi-gpu-image-nub-build', FWABI, ['python3', '-I', '-B', 'gpu-image-check-tests.py', '--mutation', 'nub-build'], KILL),

@@ -7,9 +7,11 @@
 
 pub(crate) const MAX_STATES: usize = 32;
 /// Most voltage tables (GPU clusters) of a tree.
-pub(crate) const MAX_TABLES: usize = 4;
+pub(crate) const MAX_TABLES: usize = 8;
 /// Most states of a CS or AFR table.
 pub(crate) const MAX_AUX_STATES: usize = 16;
+/// Inter-die physical address stride on dual-die SoCs (T6032).
+const DIE_STRIDE: u64 = 0x20_0000_0000;
 
 /// The voltages of one cluster's table.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,14 +20,18 @@ pub(crate) struct ClusterVoltages {
     pub(crate) sram_mv: [u32; MAX_STATES],
 }
 
-/// The operating points of the CS or AFR clock domain.
+/// The operating points of the CS or AFR clock domain (1 or 2 dies).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AuxStates {
+    pub(crate) dies: usize,
     pub(crate) count: usize,
     pub(crate) frequency_mhz: [u32; MAX_AUX_STATES],
     pub(crate) mv: [u32; MAX_AUX_STATES],
-    /// The lowest voltage of the domain's SRAM, which the table ends with.
+    /// The lowest voltage of the domain's SRAM on die 0, which the table ends with.
     pub(crate) sram_floor_mv: u32,
+    /// Die-1 voltages and SRAM floor when `dies == 2`.
+    pub(crate) mv_die1: [u32; MAX_AUX_STATES],
+    pub(crate) sram_floor_die1_mv: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,13 +322,14 @@ pub(crate) fn parse(data: &[u8], sgx_compatible: &[u8], tables: usize) -> Result
     Ok(source)
 }
 
-/// Decodes a CS or AFR table: `{u64 dies, u64 count}`, `count` times `{u64 uV, u64 Hz}`, and the
-/// domain's SRAM floor in uV. Only one die is supported.
+/// Decodes a CS or AFR table: `{u64 dies, u64 count}`, `dies * count` times `{u64 uV, u64 Hz}`,
+/// and `dies` SRAM floors in uV. Supports one or two dies.
 fn decode_aux(data: &[u8]) -> Result<AuxStates, Error> {
+    let dies = usize::try_from(u64_at(data, 0)?).map_err(|_| Error::Shape)?;
     let count = usize::try_from(u64_at(data, 8)?).map_err(|_| Error::Shape)?;
-    if u64_at(data, 0)? != 1
+    if !(1..=2).contains(&dies)
         || !(2..=MAX_AUX_STATES).contains(&count)
-        || data.len() != 16 + count * 16 + 8
+        || data.len() != 16 + dies * count * 16 + dies * 8
     {
         return Err(Error::Shape);
     }
@@ -330,9 +337,16 @@ fn decode_aux(data: &[u8]) -> Result<AuxStates, Error> {
         uv @ 100_000..=1_300_000 => Ok(uv),
         _ => Err(Error::Range),
     };
+    let floors = 16 + dies * count * 16;
     let mut states = AuxStates {
+        dies,
         count,
-        sram_floor_mv: (mv(16 + count * 16)? / 1000) as u32,
+        sram_floor_mv: (mv(floors)? / 1000) as u32,
+        sram_floor_die1_mv: if dies == 2 {
+            (mv(floors + 8)? / 1000) as u32
+        } else {
+            0
+        },
         ..AuxStates::default()
     };
     for i in 0..count {
@@ -342,6 +356,16 @@ fn decode_aux(data: &[u8]) -> Result<AuxStates, Error> {
         }
         states.frequency_mhz[i] = (hz / 1_000_000) as u32;
         states.mv[i] = mv(16 + i * 16)?.div_ceil(1000) as u32;
+        if dies == 2 {
+            let at1 = 16 + (count + i) * 16;
+            let hz1 = u64_at(data, at1 + 8)?;
+            if !(1_000_000..=3_000_000_000).contains(&hz1)
+                || (hz1 / 1_000_000) as u32 != states.frequency_mhz[i]
+            {
+                return Err(Error::Shape);
+            }
+            states.mv_die1[i] = mv(at1)?.div_ceil(1000) as u32;
+        }
     }
     Ok(states)
 }
@@ -374,6 +398,10 @@ pub(crate) fn parse_fabric(data: &[u8]) -> Result<Fabric, Error> {
         return Err(Error::Shape);
     }
     let mut memory_controllers = 0;
+    let mut die0_base = None;
+    let mut die0_count = 0u32;
+    let mut die1_count = 0u32;
+    let mut in_die1 = false;
     let mut next = None;
     for at in (0..mcc.len()).step_by(16) {
         let (base, size) = (u64_at(mcc, at)?, u64_at(mcc, at + 8)?);
@@ -383,11 +411,26 @@ pub(crate) fn parse_fabric(data: &[u8]) -> Result<Fabric, Error> {
             }
             continue;
         }
-        if next.is_some_and(|next| next != base) {
+        if memory_controllers == 0 {
+            die0_base = Some(base);
+            die0_count = 1;
+        } else if next == Some(base) {
+            if in_die1 {
+                die1_count += 1;
+            } else {
+                die0_count += 1;
+            }
+        } else if !in_die1 && die0_base.and_then(|b| b.checked_add(DIE_STRIDE)) == Some(base) {
+            in_die1 = true;
+            die1_count = 1;
+        } else {
             return Err(Error::Shape);
         }
         next = base.checked_add(size);
         memory_controllers += 1;
+    }
+    if in_die1 && die1_count != die0_count {
+        return Err(Error::Shape);
     }
     if !(1..=u64::BITS).contains(&memory_controllers) {
         return Err(Error::Shape);

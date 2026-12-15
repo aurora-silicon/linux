@@ -66,7 +66,7 @@ def chip_rows(hardware: str) -> str:
     rows = []
     for chip in ('t6031', 't6030', 't8122', 't8132'):
         cfg = extract_fn(hardware, f'pub(crate) mod {chip} {{')
-        fields = ('chip_id', 'gpu_generation', 'num_clusters', 'num_cores_per_cluster',
+        fields = ('chip_id', 'gpu_generation', 'num_dies', 'num_clusters', 'num_cores_per_cluster',
                   'supports_render_scs', 'supports_few_primitives', 'max_mesh_workgroups')
         values = [re.search(rf'\b{field}: (\w+),', cfg)[1] for field in fields]
         tile_kib = re.search(r'max_tile_buffer: super::sizes::TILE_BUFFER_(\d+)K,', cfg)[1]
@@ -146,6 +146,7 @@ struct Cfg {
     gpu_variant: u8,
     gpu_revision: u32,
     chip_id: u32,
+    num_dies: u32,
     num_clusters: u32,
     num_cores_per_cluster: u32,
     gpu_hal_generation: u32,
@@ -165,7 +166,7 @@ impl Abi {
 }
 
 struct Id {
-    core_masks: [u32; 4],
+    core_masks: [u32; 8],
 }
 
 struct Gpu {
@@ -187,6 +188,7 @@ fn mock_gpu(gen: u32, chip_id: u32, supports_render_scs: bool) -> Gpu {
             gpu_variant: b'G',
             gpu_revision: 0x20,
             chip_id,
+            num_dies: 1,
             num_clusters: 1,
             num_cores_per_cluster: 10,
             gpu_hal_generation: 2,
@@ -196,7 +198,7 @@ fn mock_gpu(gen: u32, chip_id: u32, supports_render_scs: bool) -> Gpu {
             max_mesh_workgroups: 0,
         },
         abi: Abi(false),
-        id: Id { core_masks: [0; 4] },
+        id: Id { core_masks: [0; 8] },
         max_frequency_khz: 1_470_000,
     }
 }
@@ -214,11 +216,12 @@ fn g16_and_g15_advertise_sparse_tiles() {
     assert_eq!(core::mem::size_of::<Params>(), 624);
     assert_eq!(core::mem::offset_of!(Params, features), 0);
     assert_eq!(core::mem::offset_of!(Params, max_mesh_workgroups), 616);
-    for (chip, generation, clusters, cores, scs, few, bound, tile_kib, variant) in [__CHIP_ROWS__] {
+    for (chip, generation, dies, clusters, cores, scs, few, bound, tile_kib, variant) in [__CHIP_ROWS__] {
         let mut gpu = mock_gpu(generation, chip, scs);
         gpu.cfg.gpu_variant = variant;
         gpu.cfg.max_tile_buffer = tile_kib * 1024;
         gpu.abi = Abi(generation == 15);
+        gpu.cfg.num_dies = dies;
         gpu.cfg.num_clusters = clusters;
         gpu.cfg.num_cores_per_cluster = cores;
         gpu.cfg.supports_few_primitives = few;

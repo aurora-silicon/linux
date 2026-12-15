@@ -387,12 +387,13 @@ fn g15s_power_config_uses_the_encoded_ceiling_and_machine_adt_limiter() {
     // Cluster k+1 of the fixture is 5 * (k + 1) mV above the first.
     let (first,p)=(data::select(&one).unwrap(),data::select(&s).unwrap());
     assert_eq!((p.tables,p.voltage,p.frequency),(4,first.voltage,first.frequency));
-    for (k,cluster) in p.clusters.iter().enumerate() {
+    for (k,cluster) in p.clusters[..p.tables - 1].iter().enumerate() {
         for i in 0..p.count {
             assert_eq!(cluster.voltage[i],first.voltage[i]+5*(k as u32+1));
             assert_eq!(cluster.sram[i],first.sram[i]+5*(k as u32+1));
         }
     }
+    assert!(p.clusters[p.tables - 1..].iter().all(|c| *c == wire::Voltages::default()));
     assert!(p.valid());
     // A cluster whose pair does not share its voltage, and one with other frequencies.
     let mut bad=s.clone(); bad.clusters[1].core_mv[4]+=1;

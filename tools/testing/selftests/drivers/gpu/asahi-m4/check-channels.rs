@@ -13,7 +13,7 @@ mod graph;
 mod fwid {
 @FWID_BUILD@
 }
-mod hw {pub enum GpuVariant {G, S, C}}
+mod hw {pub enum GpuVariant {G, S, C, D}}
 mod adt {
     #[path = "@KERNEL@/drivers/gpu/drm/asahi/g16/adt/perf.rs"]
     pub mod perf;

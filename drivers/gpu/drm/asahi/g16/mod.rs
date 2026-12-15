@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 
-//! Classic GPU support for T8132 G16G (25G83 and 26B123), T6030 G15S, T6031/T6034 G15C
-//! and T8122 G15G (26B123).
+//! Classic GPU support for T8132 G16G (25G83 and 26B123), T6030 G15S, T6031/T6034 G15C,
+//! T6032 G15D and T8122 G15G (26B123).
 //!
 //! Classic firmware uses one ring per engine (TA, FS, compute) and expresses ordering through
 //! in-ring barrier records that wait on another queue's stamp, unlike the G17 kick-ring/QID
@@ -16,9 +16,9 @@
 //! # Plugging into the shared driver
 //!
 //! - [`Driver`] matches `apple,agx-t8132`, `apple,agx-t6030`, `apple,agx-t6031`,
-//!   `apple,agx-t6034` and `apple,agx-t8122`. The M3 GPUs select this backend through the loader's
-//!   handoff (marker, layout and, on G15C and T8122, `apple,firmware-compat` 27.2; see
-//!   [`adt::claims`]). Probe links a handed-over
+//!   `apple,agx-t6032`, `apple,agx-t6034` and `apple,agx-t8122`. The M3 GPUs select this
+//!   backend through the loader's handoff (marker, layout and, on G15C and T8122,
+//!   `apple,firmware-compat` 27.2; see [`adt::claims`]). Probe links a handed-over
 //!   native display and, on T8132, the PMP supplier before booting firmware. It calls
 //!   [`crate::driver::AsahiPlatformDriver::probe_g16`].
 //! - [`Gpu`] implements [`crate::gpu::Gpu`]: GET_PARAMS identity, VM creation (`new_vm`),
@@ -105,7 +105,7 @@ pub(crate) const DRIVER_NAME: &CStr = c_str!("aurora-g16");
 pub(crate) use hw::Config;
 
 /// OF match table of the G16 platform driver.
-const OF_TABLE: kernel::device_id::IdArray<of::DeviceId, &'static Config, 5> =
+const OF_TABLE: kernel::device_id::IdArray<of::DeviceId, &'static Config, 6> =
     kernel::device_id::IdArray::new([
         (
             of::DeviceId::new(c_str!("apple,agx-t8132")),
@@ -118,6 +118,10 @@ const OF_TABLE: kernel::device_id::IdArray<of::DeviceId, &'static Config, 5> =
         (
             of::DeviceId::new(c_str!("apple,agx-t6031")),
             &&hw::t6031::CONFIG,
+        ),
+        (
+            of::DeviceId::new(c_str!("apple,agx-t6032")),
+            &&hw::t6032::CONFIG,
         ),
         (
             of::DeviceId::new(c_str!("apple,agx-t6034")),
@@ -138,6 +142,7 @@ kernel::of_device_table!(
         of::DeviceId::new(c_str!("apple,agx-t8132")),
         of::DeviceId::new(c_str!("apple,agx-t6030")),
         of::DeviceId::new(c_str!("apple,agx-t6031")),
+        of::DeviceId::new(c_str!("apple,agx-t6032")),
         of::DeviceId::new(c_str!("apple,agx-t6034")),
         of::DeviceId::new(c_str!("apple,agx-t8122")),
     ]

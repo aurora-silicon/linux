@@ -169,6 +169,8 @@ pub(crate) struct Layout {
     /// Voltage lanes the firmware reads in each performance row of MAIN (one per cluster), and
     /// so voltage tables the machine's ADT must have.
     pub(crate) voltage_lanes: usize,
+    /// Dies represented in each CS/AFR auxiliary table (`1` or `2`).
+    pub(crate) aux_dies: usize,
     /// MAIN offsets of the CS and AFR clock-domain tables ([`AuxTable`]), where the GPU has
     /// those domains.
     pub(crate) aux_tables: Option<[usize; 2]>,
@@ -349,6 +351,7 @@ pub(crate) const V25G83: Layout = Layout {
     empty_loader_modes: 0,
     main_core_slots: None,
     voltage_lanes: 1,
+    aux_dies: 1,
     aux_tables: None,
     power_up_topology: None,
     main: &[run(0, 0x640, 0), run(0xe88, 0x2658, 0)],
@@ -402,6 +405,7 @@ pub(crate) const V26B123: Layout = Layout {
     empty_loader_modes: 0,
     main_core_slots: None,
     voltage_lanes: 1,
+    aux_dies: 1,
     aux_tables: None,
     power_up_topology: None,
     main: &[
@@ -562,6 +566,49 @@ pub(crate) const G15C_26B123_SIX_MCC: Layout = Layout {
 const G15C_SIX_MCC_LOADERS: [Loader; LOADER_COUNT] = {
     let mut out = G15C_LOADERS;
     out[3].length = 6 * out[3].requested;
+    out
+};
+
+/// G15D (T6032 / M3 Ultra, two dies, 8 clusters, 80 physical core slots) 26B123:
+/// shares G15C's root version word and object offsets, with dual-die register blocks
+/// on slots 1, 3, 13, and 18 (+0x20_0000_0000 die stride), 8 cluster voltage lanes,
+/// and 2-die CS/AFR auxiliary clock tables.
+pub(crate) const G15D_26B123: Layout = Layout {
+    name: "26B123 G15D",
+    loaders: &G15D_LOADERS,
+    main_core_slots: Some(80),
+    voltage_lanes: 8,
+    aux_dies: 2,
+    ..G15C_26B123
+};
+
+const G15D_DIE_STRIDE: u64 = 0x20_0000_0000;
+
+const G15D_LOADERS: [Loader; LOADER_COUNT] = {
+    let mut out = G15C_LOADERS;
+    // Die-0 and die-1 analog temperature sensor controllers (0x2_9044_4000, 0x22_9044_4000).
+    out[1] = Loader {
+        length: 2 * out[1].requested,
+        die_stride: G15D_DIE_STRIDE,
+        banks_per_die: 1,
+        ..out[1]
+    };
+    // 16 memory-cache banks: 8 on die 0 and 8 on die 1 (+0x20_0000_0000 die stride).
+    out[3] = Loader {
+        length: 16 * out[3].requested,
+        die_stride: G15D_DIE_STRIDE,
+        banks_per_die: 8,
+        ..out[3]
+    };
+    // Die-1 ANE doorbell (ANE1Doorbell: 0x3_c945_c000 + 0x20_0000_0000).
+    out[13] = mmio(0x23_c945_c000, 0x4000, 0, 2);
+    // Die-0 and die-1 AFR clock generators (0x4_08eb_4000, 0x24_08eb_4000).
+    out[18] = Loader {
+        length: 2 * out[18].requested,
+        die_stride: G15D_DIE_STRIDE,
+        banks_per_die: 1,
+        ..out[18]
+    };
     out
 };
 
@@ -1056,7 +1103,7 @@ const fn retention_fits(layout: &Layout) -> bool {
     }
 }
 const _: () = assert!(layout_fits(&V25G83) && layout_fits(&V26B123) && layout_fits(&G15S_26B123));
-const _: () = assert!(layout_fits(&G15C_26B123_SIX_MCC));
+const _: () = assert!(layout_fits(&G15C_26B123_SIX_MCC) && layout_fits(&G15D_26B123));
 const _: () = assert!(layout_fits(&G15G_26B123) && layout_fits(&G15C_26B123));
 const _: () = assert!(match G15G_26B123.state_bound {
     Some(at) =>
@@ -1073,6 +1120,10 @@ pub(crate) struct Loader {
     pub(crate) tag: u64,
     pub(crate) mode: u8,
     pub(crate) attrs: u64,
+    /// Inter-die PA stride for dual-die banked windows (0 for single-die windows).
+    pub(crate) die_stride: u64,
+    /// Banks on each die when `die_stride != 0`.
+    pub(crate) banks_per_die: u32,
 }
 const EMPTY: Loader = Loader {
     pa: 0,
@@ -1081,20 +1132,15 @@ const EMPTY: Loader = Loader {
     tag: 0,
     mode: 0,
     attrs: 0,
+    die_stride: 0,
+    banks_per_die: 0,
 };
 const MMIO_RW: u64 = 0x00c0000000000447;
 const MMIO_RO: u64 = 0x0080000000000447;
 const MMIO_PROTECTED: u64 = 0x00200000000004c7;
 const fn loaders() -> [Loader; LOADER_COUNT] {
     let mut out = [EMPTY; LOADER_COUNT];
-    out[0] = Loader {
-        pa: 0x381014000,
-        length: 0x4000,
-        requested: 0x4000,
-        tag: 0,
-        mode: 2,
-        attrs: MMIO_RW,
-    };
+    out[0] = mmio(0x381014000, 0x4000, 0, 2);
     out[3] = Loader {
         pa: 0x2201c4000,
         length: 0x30000,
@@ -1102,143 +1148,28 @@ const fn loaders() -> [Loader; LOADER_COUNT] {
         tag: 0,
         mode: 2,
         attrs: MMIO_RW,
+        ..EMPTY
     };
-    out[9] = Loader {
-        pa: 0x3803d0000,
-        length: 0x1000,
-        requested: 0x1000,
-        tag: 0,
-        mode: 2,
-        attrs: MMIO_RW,
-    };
-    out[10] = Loader {
-        pa: 0x3803c0000,
-        length: 0x2000,
-        requested: 0x2000,
-        tag: 0,
-        mode: 0,
-        attrs: MMIO_RO,
-    };
-    out[12] = Loader {
-        pa: 0x50165c000,
-        length: 0x4000,
-        requested: 0x4000,
-        tag: 0,
-        mode: 2,
-        attrs: MMIO_RW,
-    };
-    out[14] = Loader {
-        pa: 0x380280000,
-        length: 0x8000,
-        requested: 0x8000,
-        tag: 0,
-        mode: 0,
-        attrs: MMIO_RO,
-    };
-    out[15] = Loader {
-        pa: 0x38c840000,
-        length: 0x24000,
-        requested: 0x24000,
-        tag: 0,
-        mode: 0,
-        attrs: MMIO_RO,
-    };
-    out[17] = Loader {
-        pa: 0x300000000,
-        length: 0x20000,
-        requested: 0x20000,
-        tag: 0,
-        mode: 2,
-        attrs: MMIO_RW,
-    };
-    out[22] = Loader {
-        pa: 0x301000000,
-        length: 0x8000,
-        requested: 0x8000,
-        tag: 0,
-        mode: 2,
-        attrs: MMIO_RW,
-    };
-    out[26] = Loader {
-        pa: 0x300d04000,
-        length: 0x8000,
-        requested: 0x8000,
-        tag: 0xd04000,
-        mode: 2,
-        attrs: MMIO_RW,
-    };
-    out[27] = Loader {
-        pa: 0x300d0d000,
-        length: 0x1000,
-        requested: 0x1000,
-        tag: 0xd0d000,
-        mode: 2,
-        attrs: MMIO_RW,
-    };
-    out[28] = Loader {
-        pa: 0x300d58000,
-        length: 0x8000,
-        requested: 0x8000,
-        tag: 0xd58000,
-        mode: 2,
-        attrs: MMIO_RW,
-    };
-    out[29] = Loader {
-        pa: 0x300d10000,
-        length: 0x4000,
-        requested: 0x4000,
-        tag: 0xd10000,
-        mode: 2,
-        attrs: MMIO_RW,
-    };
-    out[31] = Loader {
-        pa: 0x300d40000,
-        length: 0x4000,
-        requested: 0x4000,
-        tag: 0xd40000,
-        mode: 2,
-        attrs: MMIO_RW,
-    };
-    out[32] = Loader {
-        pa: 0x300d60000,
-        length: 0x8000,
-        requested: 0x8000,
-        tag: 0xd60000,
-        mode: 2,
-        attrs: MMIO_RW,
-    };
+    out[9] = mmio(0x3803d0000, 0x1000, 0, 2);
+    out[10] = mmio(0x3803c0000, 0x2000, 0, 0);
+    out[12] = mmio(0x50165c000, 0x4000, 0, 2);
+    out[14] = mmio(0x380280000, 0x8000, 0, 0);
+    out[15] = mmio(0x38c840000, 0x24000, 0, 0);
+    out[17] = mmio(0x300000000, 0x20000, 0, 2);
+    out[22] = mmio(0x301000000, 0x8000, 0, 2);
+    out[26] = mmio(0x300d04000, 0x8000, 0xd04000, 2);
+    out[27] = mmio(0x300d0d000, 0x1000, 0xd0d000, 2);
+    out[28] = mmio(0x300d58000, 0x8000, 0xd58000, 2);
+    out[29] = mmio(0x300d10000, 0x4000, 0xd10000, 2);
+    out[31] = mmio(0x300d40000, 0x4000, 0xd40000, 2);
+    out[32] = mmio(0x300d60000, 0x8000, 0xd60000, 2);
     out[36] = Loader {
-        pa: 0x300e00000,
-        length: 0x4000,
-        requested: 0x4000,
-        tag: 0xe00000,
-        mode: 0,
         attrs: MMIO_PROTECTED,
+        ..mmio(0x300e00000, 0x4000, 0xe00000, 0)
     };
-    out[39] = Loader {
-        pa: 0x300e08000,
-        length: 0x8000,
-        requested: 0x8000,
-        tag: 0,
-        mode: 2,
-        attrs: MMIO_RW,
-    };
-    out[40] = Loader {
-        pa: 0x300e1c000,
-        length: 0x4000,
-        requested: 0x4000,
-        tag: 0xe1c000,
-        mode: 2,
-        attrs: MMIO_RW,
-    };
-    out[41] = Loader {
-        pa: 0x300e1f800,
-        length: 0x4000,
-        requested: 0x4000,
-        tag: 0,
-        mode: 2,
-        attrs: MMIO_RW,
-    };
+    out[39] = mmio(0x300e08000, 0x8000, 0, 2);
+    out[40] = mmio(0x300e1c000, 0x4000, 0xe1c000, 2);
+    out[41] = mmio(0x300e1f800, 0x4000, 0, 2);
     out
 }
 pub(crate) const LOADERS: [Loader; LOADER_COUNT] = loaders();
@@ -1281,6 +1212,8 @@ const fn mmio(pa: u64, length: u32, tag: u64, mode: u8) -> Loader {
         tag,
         mode,
         attrs: if mode == 2 { MMIO_RW } else { MMIO_RO },
+        die_stride: 0,
+        banks_per_die: 0,
     }
 }
 
@@ -1303,11 +1236,14 @@ impl Loader {
         let offset = self.pa & (PAGE - 1);
         let bytes = u64::from(self.requested);
         let size = (offset + bytes + PAGE - 1) & !(PAGE - 1);
-        Ok((
-            (self.pa & PA_MASK) + bank as u64 * 0x2000000,
-            size as u32,
-            bank as u32 * self.requested,
-        ))
+        let pa = if self.die_stride != 0 && self.banks_per_die != 0 {
+            let die = (bank as u32) / self.banks_per_die;
+            let local = (bank as u32) % self.banks_per_die;
+            (self.pa & PA_MASK) + u64::from(die) * self.die_stride + u64::from(local) * 0x2000000
+        } else {
+            (self.pa & PA_MASK) + bank as u64 * 0x2000000
+        };
+        Ok((pa, size as u32, bank as u32 * self.requested))
     }
 }
 
@@ -1364,7 +1300,7 @@ impl Loader {
 pub(crate) const PERF_STATES: usize = 11;
 
 /// Most voltage tables (GPU clusters) a machine's ADT has.
-pub(crate) const VOLTAGE_TABLES: usize = 4;
+pub(crate) const VOLTAGE_TABLES: usize = 8;
 
 /// The voltages of one cluster, by firmware row.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1403,18 +1339,38 @@ pub(crate) mod aux {
 }
 
 /// The operating points of one auxiliary clock domain, MHz and mV; the first `count` are used.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AuxTable {
+    /// Number of dies carried (`1` or `2`).
+    pub(crate) dies: usize,
     pub(crate) count: usize,
     pub(crate) frequency: [u32; aux::ROWS],
     pub(crate) voltage: [u32; aux::ROWS],
-    /// The lowest voltage of the domain's SRAM.
+    /// The lowest voltage of the domain's SRAM on die 0.
     pub(crate) sram_floor: u32,
+    /// Die-1 voltages and SRAM floor when `dies == 2`.
+    pub(crate) voltage_die1: [u32; aux::ROWS],
+    pub(crate) sram_floor_die1: u32,
+}
+
+impl Default for AuxTable {
+    fn default() -> Self {
+        Self {
+            dies: 1,
+            count: 0,
+            frequency: [0; aux::ROWS],
+            voltage: [0; aux::ROWS],
+            sram_floor: 0,
+            voltage_die1: [0; aux::ROWS],
+            sram_floor_die1: 0,
+        }
+    }
 }
 
 impl AuxTable {
     pub(crate) fn valid(&self) -> bool {
-        (2..=aux::ROWS).contains(&self.count)
+        let base_ok = (1..=aux::LANES).contains(&self.dies)
+            && (2..=aux::ROWS).contains(&self.count)
             && (100..=1300).contains(&self.sram_floor)
             && (0..self.count).all(|i| {
                 (1..=3000).contains(&self.frequency[i])
@@ -1422,10 +1378,22 @@ impl AuxTable {
                     && (i == 0
                         || (self.frequency[i] >= self.frequency[i - 1]
                             && self.voltage[i] >= self.voltage[i - 1]))
-            })
+            });
+        if !base_ok {
+            return false;
+        }
+        if self.dies == 2 {
+            (100..=1300).contains(&self.sram_floor_die1)
+                && (0..self.count).all(|i| {
+                    (100..=1300).contains(&self.voltage_die1[i])
+                        && (i == 0 || self.voltage_die1[i] >= self.voltage_die1[i - 1])
+                })
+        } else {
+            self.sram_floor_die1 == 0 && self.voltage_die1 == [0; aux::ROWS]
+        }
     }
 
-    /// Writes MAIN's record at `at`. The domains have one voltage each, in the first lane.
+    /// Writes MAIN's record at `at`: lane 0 always, and lane 1 when `dies == 2`.
     fn encode(&self, main: &mut [u8], at: usize) -> Result<(), ()> {
         let top = self.count as u32 - 1;
         put32(main, at, top)?;
@@ -1439,6 +1407,14 @@ impl AuxTable {
                 at + aux::SRAM + lane,
                 self.voltage[i].max(self.sram_floor),
             )?;
+            if self.dies == 2 {
+                put32(main, at + aux::VOLTAGE + lane + 4, self.voltage_die1[i])?;
+                put32(
+                    main,
+                    at + aux::SRAM + lane + 4,
+                    self.voltage_die1[i].max(self.sram_floor_die1),
+                )?;
+            }
         }
         Ok(())
     }
@@ -1734,7 +1710,13 @@ pub(crate) fn encode_for(
     }
     let aux_values = match (layout.aux_tables, input.aux) {
         (None, _) => None,
-        (Some(at), Some(tables)) if tables.iter().all(AuxTable::valid) => Some((at, tables)),
+        (Some(at), Some(tables))
+            if tables
+                .iter()
+                .all(|t| t.valid() && t.dies == layout.aux_dies) =>
+        {
+            Some((at, tables))
+        }
         (Some(_), _) => return Err(()),
     };
     if layout.power_up_topology.is_some()

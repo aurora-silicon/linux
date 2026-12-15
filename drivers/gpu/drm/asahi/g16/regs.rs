@@ -147,13 +147,13 @@ impl Drop for Mapping {
 pub(crate) struct Identity {
     pub(crate) version: u32,
     pub(crate) counts: u32,
-    /// Raw enabled-core mask and its per-cluster split (10 bits each).
-    pub(crate) cores: u64,
+    /// Raw enabled-core mask (up to 80 bits across 3 words) and per-cluster split (10 bits each).
+    pub(crate) cores: u128,
     pub(crate) core_masks: [u32; MAX_CLUSTERS],
 }
 
 /// Most clusters of a supported GPU.
-const MAX_CLUSTERS: usize = 4;
+const MAX_CLUSTERS: usize = 8;
 
 /// Maximum number of fault banks across the supported SGX status windows.
 const MAX_FAULT_BANKS: usize = 8;
@@ -181,7 +181,7 @@ impl EngineState {
 }
 
 /// The enabled-core mask of each cluster in `cores`, [`super::hw::CLUSTER_BITS`] bits each.
-const fn cluster_masks(cores: u64) -> [u32; MAX_CLUSTERS] {
+const fn cluster_masks(cores: u128) -> [u32; MAX_CLUSTERS] {
     let bits = super::hw::CLUSTER_BITS;
     let mut masks = [0; MAX_CLUSTERS];
     let mut i = 0;
@@ -191,11 +191,18 @@ const fn cluster_masks(cores: u64) -> [u32; MAX_CLUSTERS] {
     }
     masks
 }
-// T6030, 9 and 10 cores; T6031, 40 cores.
-const _: () = assert!(matches!(cluster_masks(0xffdff), [0x1ff, 0x3ff, 0, 0]));
+// T6030 (9+10), T6031 (40), and T6032 (80) cores.
+const _: () = assert!(matches!(
+    cluster_masks(0xffdff),
+    [0x1ff, 0x3ff, 0, 0, 0, 0, 0, 0]
+));
 const _: () = assert!(matches!(
     cluster_masks(0xff_ffff_ffff),
-    [0x3ff, 0x3ff, 0x3ff, 0x3ff]
+    [0x3ff, 0x3ff, 0x3ff, 0x3ff, 0, 0, 0, 0]
+));
+const _: () = assert!(matches!(
+    cluster_masks((1u128 << 80) - 1),
+    [0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff]
 ));
 
 /// Fault-register snapshot taken while firmware is halted for recovery.
@@ -289,9 +296,12 @@ impl Regs {
     pub(crate) fn identity(&self, cfg: &super::Config) -> Result<Identity> {
         let version = self.res.sgx_read32_at(SGX_ID)?;
         let counts = self.res.sgx_read32_at(SGX_ID + 0x10)?;
-        let mut cores = u64::from(self.res.sgx_read32_at(SGX_CORE + 0x1500)?);
+        let mut cores = u128::from(self.res.sgx_read32_at(SGX_CORE + 0x1500)?);
         if cfg.core_slots() > u32::BITS {
-            cores |= u64::from(self.res.sgx_read32_at(SGX_CORE + 0x1504)?) << u32::BITS;
+            cores |= u128::from(self.res.sgx_read32_at(SGX_CORE + 0x1504)?) << u32::BITS;
+        }
+        if cfg.core_slots() > u64::BITS {
+            cores |= u128::from(self.res.sgx_read32_at(SGX_CORE + 0x1508)?) << u64::BITS;
         }
         Ok(Identity {
             version,

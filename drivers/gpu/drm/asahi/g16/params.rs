@@ -132,7 +132,7 @@ pub(crate) fn fill(gpu: &Gpu, params: &mut uapi::drm_asahi_params_global) -> Res
     params.gpu_variant = gpu.cfg.gpu_variant as u32;
     params.gpu_revision = gpu.cfg.gpu_revision;
     params.chip_id = gpu.cfg.chip_id;
-    params.num_dies = 1;
+    params.num_dies = gpu.cfg.num_dies;
     params.num_clusters_total = gpu.cfg.num_clusters;
     params.num_cores_per_cluster = gpu.cfg.num_cores_per_cluster;
     params.max_frequency_khz = gpu.max_frequency_khz;

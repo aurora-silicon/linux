@@ -932,6 +932,56 @@ mod tests {
         assert!(measured(other, build.data_size, at, build.text_sha256).is_none());
     }
 
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    #[test]
+    fn t6032_26b123_zeroes_what_iboot_fills() {
+        use crate::g16::hw::{t6030, t6032};
+        let builds = t6032::CONFIG.firmware;
+        assert_eq!(builds.len(), 2);
+        let g15s = &t6030::CONFIG.firmware[0];
+        for (build, expected) in builds
+            .iter()
+            .zip([&t6032::BOOT_FILLED_B000[..], &t6032::BOOT_FILLED_A000[..]])
+        {
+            let filled = build.boot_filled;
+            assert_eq!(filled, expected);
+            let [gkts, ecap] = build.entropy[0];
+            assert_eq!(filled[..2], [(0x224, 4), (0x23c, 8)]);
+            let mut next = gkts;
+            for &(off, len) in &filled[2..filled.len() - 4] {
+                assert_eq!(off, next + 8);
+                next = off + len;
+            }
+            assert_eq!(next, gkts + 0x231);
+            assert!(filled.contains(&(gkts + 8, 8)));
+            assert!(filled.contains(&(ecap + 8, 8)));
+            for (i, table) in [next, next + 0x2d8].into_iter().enumerate() {
+                let at = filled.len() - 4 + 2 * i;
+                assert_eq!(filled[at..at + 2], [(table + 3, 1), (table + 4, 0x2d4)]);
+            }
+            assert_eq!(filled.len(), g15s.boot_filled.len());
+            let moved = gkts - g15s.entropy[0][0];
+            for (&(off, len), &(g15s_off, g15s_len)) in
+                filled[2..].iter().zip(&g15s.boot_filled[2..])
+            {
+                assert_eq!((off, len), (g15s_off + moved, g15s_len));
+            }
+            assert_eq!((build.text_size, build.data_size), (0x64000, 0x130000));
+            let at = |text_size, data_size, digest| {
+                lookup(builds, text_size, data_size, |b| {
+                    (b.entropy == [[gkts, ecap]]).then_some(digest)
+                })
+            };
+            assert!(core::ptr::eq(
+                at(build.text_size, build.data_size, build.text_sha256).unwrap(),
+                build
+            ));
+            assert!(at(build.text_size, build.data_size, g15s.text_sha256).is_none());
+            assert!(at(build.text_size, 0x134000, build.text_sha256).is_none());
+            assert!(at(0x60000, build.data_size, build.text_sha256).is_none());
+        }
+    }
+
     #[test]
     fn t6050_admits_only_its_pinned_image() {
         for cfg in [

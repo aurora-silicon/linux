@@ -7,7 +7,7 @@ extern crate self as kernel;
 pub mod prelude { pub type Result<T=()> = core::result::Result<T,i32>; pub const E2BIG:i32=7; }
 mod uapi {include!("public-uapi.rs");}
 mod hw {
-    pub enum GpuVariant {G, S, C}
+    pub enum GpuVariant {G, S, C, D}
     pub mod engine {pub const COMPUTE_SEED:u32=0x100;}
     pub mod client {pub const PB_HEAP_SIZE:u64=0x10000000;}
     pub(crate) use super::backend_hw::FwAbi;
@@ -706,7 +706,7 @@ fn t6031() {
     let l = layout.initdata;
     let mut input = input();
     input.performance.tables = 4;
-    for (k, cluster) in input.performance.clusters.iter_mut().enumerate() {
+    for (k, cluster) in input.performance.clusters[..3].iter_mut().enumerate() {
         for i in 0..11 {
             cluster.voltage[i] = input.performance.voltage[i] + 10 * (k as u32 + 1);
             cluster.sram[i] = input.performance.sram[i] - 10 * (k as u32 + 1);
@@ -857,6 +857,144 @@ fn t6031() {
     assert_eq!(FwAbi::V26B123G15C.live_root_table(), FwAbi::V26B123G15S.live_root_table());
 }
 
+fn t6032() {
+    use backend_hw::{t6031, t6032, FwAbi, HOST, UPPER};
+    let cfg = &t6032::CONFIG;
+    assert_eq!((cfg.chip_id, cfg.num_dies, cfg.num_clusters, cfg.core_slots()), (0x6032, 2, 8, 80));
+    assert_eq!(cfg.perf_tables, 8);
+    assert_eq!(cfg.adt_compatible, b"gpu,t6032");
+    assert!(!cfg.supports_render_scs && !cfg.deep_sleep && !cfg.supports_mesh_output());
+    assert_eq!(cfg.sleep_stop, backend_hw::SleepStop::Commit);
+    assert!(!cfg.sleep_quiet_stop && cfg.sleep_sram.is_none());
+    assert!(cfg.needs_handoff_marker);
+    assert_eq!(cfg.firmware_compat, &[[27, 2, 0]]);
+    assert!(cfg.hw_ids.iter().any(|h| h.matches(0x07041010, 0x0022040a)));
+    assert!(cfg.hw_ids.iter().any(|h| h.matches(0x07042000, 0x0002040a)));
+    assert!(!cfg.hw_ids.iter().any(|h| h.matches(0x07041100, 0x0021040a)));
+
+    let [layout] = cfg.layouts else {
+        panic!("one T6032 layout");
+    };
+    assert!(layout.matches(2, &[UPPER, UPPER + 0x64000, UPPER + 0x18c000], &[1, 0x10, 0]));
+    assert!(!layout.matches(2, &[UPPER, UPPER + 0x60000, UPPER + 0x18c000], &[1, 0x10, 0]));
+    assert_eq!(
+        (layout.text_size, layout.data_size, layout.abi),
+        (0x64000, 0x130000, FwAbi::V26B123G15D)
+    );
+    assert_eq!(layout.unknown().count(), 0);
+    assert_eq!(layout.initdata.voltage_lanes, 8);
+    assert_eq!(layout.initdata.aux_dies, 2);
+
+    // Dual-die register spans on slots 1, 3, 13, and 18 (+0x20_0000_0000 die stride).
+    let l = layout.initdata;
+    assert_eq!(l.loaders[1].banks(), 2);
+    assert_eq!(l.loaders[1].span(0).unwrap(), (0x2_9044_4000, 0x4000, 0));
+    assert_eq!(l.loaders[1].span(1).unwrap(), (0x22_9044_4000, 0x4000, 0x4000));
+    assert!(l.loaders[1].span(2).is_err());
+
+    assert_eq!(l.loaders[3].banks(), 16);
+    assert_eq!(l.loaders[3].span(0).unwrap(), (0x2_201c_4000, 0x18000, 0));
+    assert_eq!(l.loaders[3].span(7).unwrap(), (0x2_2e1c_4000, 0x18000, 7 * 0x18000));
+    assert_eq!(l.loaders[3].span(8).unwrap(), (0x22_201c_4000, 0x18000, 8 * 0x18000));
+    assert_eq!(l.loaders[3].span(15).unwrap(), (0x22_2e1c_4000, 0x18000, 15 * 0x18000));
+    assert!(l.loaders[3].span(16).is_err());
+
+    assert_eq!(l.slot(13), Some(13));
+    assert_eq!(l.loaders[13].banks(), 1);
+    assert_eq!(l.loaders[13].span(0).unwrap(), (0x23_c945_c000, 0x4000, 0));
+
+    assert_eq!(l.loaders[18].banks(), 2);
+    assert_eq!(l.loaders[18].span(0).unwrap(), (0x4_08eb_4000, 0x4000, 0));
+    assert_eq!(l.loaders[18].span(1).unwrap(), (0x24_08eb_4000, 0x4000, 0x4000));
+    assert!(l.loaders[18].span(2).is_err());
+
+    // Encode full 8-lane + 2-die CS/AFR + 16-MCC InitData bundle.
+    let mut input = input();
+    input.performance.tables = 8;
+    for (k, cluster) in input.performance.clusters.iter_mut().enumerate() {
+        for i in 0..11 {
+            cluster.voltage[i] = input.performance.voltage[i] + 5 * (k as u32 + 1);
+            cluster.sram[i] = input.performance.sram[i] - 5 * (k as u32 + 1);
+        }
+    }
+    input.enabled_cores = 80;
+    input.memory_controllers = 16;
+    let mut aux = wire::AuxTable {
+        dies: 2,
+        count: 7,
+        sram_floor: 815,
+        sram_floor_die1: 830,
+        ..Default::default()
+    };
+    for i in 0..7 {
+        aux.frequency[i] = 24 + 200 * i as u32;
+        aux.voltage[i] = 650 + 50 * i as u32;
+        aux.voltage_die1[i] = 665 + 50 * i as u32;
+    }
+    input.aux = Some([aux, wire::AuxTable { count: 6, ..aux }]);
+    input.loader_va = core::array::from_fn(|i| match l.slot(i) {
+        Some(_) if l.loaders[i].length != 0 => {
+            HOST + 0x5000000 + i as u64 * 0x200000 + (l.loaders[i].pa & 0x3fff)
+        }
+        _ => 0,
+    });
+    let encode = |input: &wire::Input| {
+        let mut buffers = l.object_size.map(|size| vec![0xa5u8; size]);
+        wire::encode_for(l, &mut buffers.each_mut().map(|b| b.as_mut_slice()), input, 10)
+            .map(|()| buffers)
+    };
+    let b = encode(&input).unwrap();
+    assert_eq!(r64(&b[id::ROOT], 0), 0x0c8a836f049604b8);
+    let main = &b[id::MAIN];
+    // 80 physical core slots at MAIN + 0xfc0 + 0x11c, power-up topology 80 / 0xffff at 0x10a4.
+    assert_eq!(r32(main, 0xfc0 + 0x11c), 80);
+    assert_eq!(r32(main, 0xf88 + 0x11c), 80);
+    assert_eq!(r64(main, 0xf88 + 0x11c + 4), 0xffff);
+    // All 8 voltage lanes distinct, lane 8 falls back to lane 0.
+    for lane in 0..16 {
+        let step = if lane < 8 { 5 * lane as u32 } else { 0 };
+        assert_eq!(
+            r32(main, 0x1008 + 0x11c + (3 * 16 + lane) * 4),
+            input.performance.voltage[3] + step
+        );
+        assert_eq!(
+            r32(main, 0x1408 + 0x11c + (3 * 16 + lane) * 4),
+            input.performance.sram[3] - step
+        );
+    }
+    // Dual-die CS table at 0x1a48 + 0x11c = 0x1b64: both die 0 and die 1 written.
+    let cs = 0x1a48 + 0x11c;
+    assert_eq!((r32(main, cs + 0x48), r32(main, cs + 0x4c)), (650, 665));
+    assert_eq!((r32(main, cs + 0xc8), r32(main, cs + 0xcc)), (815, 830));
+    assert_eq!((r32(main, cs + 0x48 + 6 * 8), r32(main, cs + 0x4c + 6 * 8)), (950, 965));
+    assert_eq!((r32(main, cs + 0xc8 + 6 * 8), r32(main, cs + 0xcc + 6 * 8)), (950, 965));
+
+    // Reject single-die aux table on dual-die layout.
+    input.aux = Some([
+        wire::AuxTable {
+            dies: 1,
+            voltage_die1: [0; 16],
+            sram_floor_die1: 0,
+            ..aux
+        },
+        aux,
+    ]);
+    assert!(encode(&input).is_err());
+
+    // Eight-cluster compute scaling.
+    let (d, c) = (FwAbi::V26B123G15D.compute(), FwAbi::V26B123G15C.compute());
+    assert_eq!((d.preempt_tail, d.preempt_size, d.context_store_size), (0x4580, 0x8000, 0x100000));
+    assert_eq!(d.context_store_offsets, [0, 0x78400, 0xf0800, 0xf4800]);
+    assert_eq!(FwAbi::V26B123G15D.fs(), FwAbi::V26B123G15C.fs());
+    assert_eq!(FwAbi::V26B123G15D.ta(), FwAbi::V26B123G15C.ta());
+    assert!(FwAbi::V26B123G15D.compute_ti_spill_launch());
+    assert_eq!(
+        FwAbi::V26B123G15D.live_root_table(),
+        t6031::CONFIG.layouts[0].abi.live_root_table()
+    );
+    assert_eq!((d.uma_ptc, d.dupm), (c.uma_ptc, c.dupm));
+}
+
 fn main() {
     let out = std::path::PathBuf::from(std::env::args().nth(1).unwrap());
     catalog();
@@ -904,6 +1042,7 @@ fn main() {
     assert!(backend_hw::t8132::CONFIG.supports_render_scs);
     assert!(backend_hw::t6030::CONFIG.supports_render_scs);
     t6031();
+    t6032();
     ring_test::check(wire::G15S_26B123.tx, 2, 5);
     g15s_26b123();
     println!("26B123 layout catalog, InitData ({} / {} bytes), TA/FS/compute work and queue info encode; 25G83 entry points equal the 25G83 layouts", v25.len(), v26.len());

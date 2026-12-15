@@ -49,6 +49,7 @@ FACT_MUTATIONS = {
     'nub-uuid': lambda f: nub(f, 'g15c')['members']['a000'].update(
         uuid=nub(f, 'g15c')['members']['b000']['uuid']),
     'fact-text': lambda f: entry(f, 'g16g', 0, '26B123', 'b000')['segments'][0].__setitem__(1, '0x60000'),
+    'g15d-data': lambda f: entry(f, 'g15d', 0, '26B123', 'b000')['segments'][-1].__setitem__(1, '0x4000'),
     'fact-secondary': lambda f: entry(f, 'g17x', 1, '26B123', 'a010')['segments'][2].__setitem__(0, '0x10c000'),
     'fact-segment-va': lambda f: entry(f, 'g15g', 0, '26B123', 'c000')['segments'][2].__setitem__(0, '0x11c000'),
 }
@@ -90,7 +91,7 @@ def main():
     assert not unbound, f'blocks with a hand text_size and no binding: {unbound}'
     # Every family the driver pins is covered, including the two-role images.
     covered = {img for *_, parts in chk.BINDINGS for img, _, _ in parts}
-    assert {'g15c', 'g15g', 'g15s', 'g16c', 'g16g', 'g16s', 'g17g', 'g17x'} <= covered, covered
+    assert {'g15c', 'g15d', 'g15g', 'g15s', 'g16c', 'g16g', 'g16s', 'g17g', 'g17x'} <= covered, covered
     assert any(len(parts) == 2 for *_, parts in chk.BINDINGS)
     print(f'PASS: {len(chk.BINDINGS)} driver blocks ({n} fields) equal the GPU image facts; '
           'no hand-written image size is unbound')
