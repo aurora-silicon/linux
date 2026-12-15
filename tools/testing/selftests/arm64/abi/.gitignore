@@ -1,4 +1,5 @@
 hwcap
+jit
 ptrace
 seccomp_ptrace_x0_bypass
 seccomp_ret_trace_x0_bypass
