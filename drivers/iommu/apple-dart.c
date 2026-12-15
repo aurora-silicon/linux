@@ -10029,23 +10029,48 @@ static int apple_dart_t8020_display_streams(struct apple_dart *dart, u32 streams
 		if (dart->display_saved && !apple_dart_state_retained(dart)) {
 			/* Not rewritable: it stays off and dark, and its streams stay off. */
 			if (apple_dart_is_locked(dart)) {
-				dev_err(dart->dev, "translations lost at the power-down, and locked\n");
-				return -EIO;
+				if (!streams ||
+				    !apple_dart_state_retained_except(dart, ~(u64)streams)) {
+					unsigned int fs = streams ? __ffs(streams) : 0;
+
+					if (fs >= dart->num_streams)
+						fs = 0;
+					dev_err(dart->dev,
+						"translations lost at the power-down, and locked (cfg=%#x en=%#x sid%u tcr=%#x/%#x ttbr0=%#x/%#x)\n",
+						apple_dart_readl(dart, dart->hw->lock),
+						readl(enable), fs,
+						apple_dart_readl(dart, DART_TCR(dart, fs)),
+						dart->save_tcr[fs],
+						apple_dart_readl(dart, DART_TTBR(dart, fs, 0)),
+						dart->save_ttbr[fs][0]);
+					return -EIO;
+				}
+				dev_info(dart->dev,
+					 "locked display DART retained active streams %#x across power-down (cfg=%#x)\n",
+					 streams, apple_dart_readl(dart, dart->hw->lock));
+			} else {
+				/*
+				 * Reset with its domain: set up as at a resume,
+				 * with its translations.
+				 */
+				ret = apple_dart_hw_reset(dart);
+				if (ret && ret != -EBUSY)
+					dev_warn(dart->dev, "reset at power-on: %d\n", ret);
+				/*
+				 * Keep target streams disabled until dark drain
+				 * and TLB flush succeed.
+				 */
+				writel(readl(enable) & ~streams, enable);
+				for (sid = 0; sid < dart->num_streams; sid++) {
+					for (idx = 0; idx < dart->hw->ttbr_count; idx++)
+						writel(dart->save_ttbr[sid][idx],
+						       dart->regs + DART_TTBR(dart, sid, idx));
+					writel(dart->save_tcr[sid],
+					       dart->regs + DART_TCR(dart, sid));
+				}
+				ret = 0;
+				dev_dbg(dart->dev, "translations put back at power-on\n");
 			}
-			/* Reset with its domain: set up as at a resume, with its translations */
-			ret = apple_dart_hw_reset(dart);
-			if (ret && ret != -EBUSY)
-				dev_warn(dart->dev, "reset at power-on: %d\n", ret);
-			/* Keep target streams disabled until dark drain and TLB flush succeed. */
-			writel(readl(enable) & ~streams, enable);
-			for (sid = 0; sid < dart->num_streams; sid++) {
-				for (idx = 0; idx < dart->hw->ttbr_count; idx++)
-					writel(dart->save_ttbr[sid][idx],
-					       dart->regs + DART_TTBR(dart, sid, idx));
-				writel(dart->save_tcr[sid], dart->regs + DART_TCR(dart, sid));
-			}
-			ret = 0;
-			dev_dbg(dart->dev, "translations put back at power-on\n");
 		}
 		error = readl(dart->regs + DART_T8020_ERROR);
 		if (error & DART_T8020_ERROR_FLAG)
@@ -10259,7 +10284,7 @@ int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool fl
 	u32 status;
 	int ret;
 
-	if (dart->hw->type == DART_T8020)
+	if (dart->hw->type == DART_T8020 || dart->hw->type == DART_T6000)
 		return apple_dart_t8020_display_streams(dart, streams, on, flush);
 	if (of_device_is_compatible(dev->of_node, "apple,t8112-dart"))
 		return apple_dart_t8112_display_streams(dart, streams, on, flush);
