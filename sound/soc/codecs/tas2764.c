@@ -1905,10 +1905,13 @@ static int tas2764_i2c_probe(struct i2c_client *client)
 
 	tas2764_init_controls(controls);
 
-	return devm_snd_soc_register_component(tas2764->dev,
-					       &controls->driver,
-					       tas2764_dai_driver,
-					       ARRAY_SIZE(tas2764_dai_driver));
+	result = devm_snd_soc_register_component(tas2764->dev,
+						 &controls->driver,
+						 tas2764_dai_driver,
+						 ARRAY_SIZE(tas2764_dai_driver));
+	if (!result)
+		device_enable_async_suspend(&client->dev);
+	return result;
 }
 
 static const struct i2c_device_id tas2764_i2c_id[] = {

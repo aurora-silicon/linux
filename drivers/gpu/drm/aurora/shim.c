@@ -214,7 +214,6 @@ int aurora_shim_zone_temp(const char *name, int *temp);
 int aurora_shim_zone_passive(const char *name, int *temp);
 int aurora_shim_fans_request(struct device *dev, unsigned int permille,
 			     unsigned int min_step_rpm);
-void aurora_shim_pmp_floor_gpu_activity(bool busy);
 void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx);
 void *aurora_shim_feed_qos_alloc(unsigned int floor_pct);
 bool aurora_shim_feed_qos_apply(void *ctx, bool enabled);
@@ -3232,13 +3231,6 @@ int aurora_shim_fans_request(struct device *dev, unsigned int permille,
 bool aurora_shim_module_try_get(void)
 {
 	return try_module_get(THIS_MODULE);
-}
-
-void aurora_shim_pmp_floor_gpu_activity(bool busy)
-{
-#if IS_REACHABLE(CONFIG_APPLE_PMP_REPORT)
-	apple_pmp_floor_gpu_activity(busy);
-#endif
 }
 
 void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx)

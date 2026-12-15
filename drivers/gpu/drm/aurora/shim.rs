@@ -1607,16 +1607,6 @@ pub(crate) fn trace_complete(
     unsafe { aurora_trace_complete(qid, stamp, hw_stamp, gpu_start, gpu_end, raw) };
 }
 
-extern "C" {
-    fn aurora_shim_pmp_floor_gpu_activity(busy: bool);
-}
-
-#[inline]
-pub(crate) fn pmp_floor_gpu_activity(busy: bool) {
-    // SAFETY: stateless edge notification into Apple PMP memory floor driver (no-op if disabled).
-    unsafe { aurora_shim_pmp_floor_gpu_activity(busy) };
-}
-
 pub(crate) type StageAShowFn = unsafe extern "C" fn(*mut c_void, *mut u8, usize) -> isize;
 pub(crate) type StageAStoreFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32;
 
