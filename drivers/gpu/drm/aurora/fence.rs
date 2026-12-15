@@ -987,6 +987,47 @@ const LATE_KICKS: usize = 16;
 /// How long an event's noted completion keeps the stamps read again (`needs_rescan`): stock's
 /// `RENDER_EVENT_MASK_GRACE_NS`, ten 50 us rescans (g17/runtime/render/observe.rs:10-13).
 const EVENT_NOTED_GRACE_NS: u64 = 500_000;
+
+/// The low byte belongs to the wire format. Never round a partial stamp down.
+const fn stamp_covers(raw: u32, published: u64) -> bool {
+    let delta = raw.wrapping_sub((published as u32) << 8);
+    delta & 0xff == 0 && delta < 0x8000_0000
+}
+
+/// Observe the complete wire word before using any data the kick produced.
+#[inline]
+pub(crate) fn m5_stamp_covers(raw: u32, published: u64) -> bool {
+    if !stamp_covers(raw, published) {
+        return false;
+    }
+    core::sync::atomic::fence(Ordering::Acquire);
+    true
+}
+
+/// Keep the last retired prefix when the CDM stamp is stale or partial.
+#[inline]
+pub(crate) fn m5_compute_stamp(raw: u32, retired: u64) -> u64 {
+    if m5_stamp_covers(raw, retired.wrapping_add(1)) {
+        u64::from(raw >> 8)
+    } else {
+        retired & 0x00ff_ffff
+    }
+}
+
+/// Newest contiguous prefix covered by both M5 stages, in 24-bit stamp units.
+/// An event can precede either store. Keep the previous frontier until both
+/// words are valid and cover at least the first outstanding command.
+pub(crate) fn m5_render_stamp(ta: u32, fs: u32, retired: u64) -> u64 {
+    let next = retired.wrapping_add(1);
+    if !stamp_covers(ta, next) || !stamp_covers(fs, next) {
+        return retired & 0x00ff_ffff;
+    }
+    let common = if stamp_newer(ta, fs) { fs } else { ta };
+    // Order the pass timestamps and fence publication after both stamp loads.
+    core::sync::atomic::fence(Ordering::Acquire);
+    u64::from(common >> 8)
+}
+
 /// Raw completion stamp `a` is newer than `b` (stock `retirement::stamp_newer`,
 /// g17/queue/compute/retirement.rs:56-59).
 pub(crate) const fn stamp_newer(a: u32, b: u32) -> bool {
@@ -1045,8 +1086,7 @@ pub(crate) struct StampSlot {
     /// compute, `render_heavy_run` for renders), read without the lock as stock reads its
     /// channels' and pairs' (`sustained`).
     heavy_run: AtomicU8,
-    /// When an event last named the slot's queue (`note_event`), zero once nothing is pending:
-    /// stock's noted completion (`event_masks`, `event_noted_ns`, g17/runtime/render.rs:1816-1846).
+    /// Start of the bounded stamp watch, cleared when the slot drains.
     noted_ns: AtomicU64,
 }
 
@@ -1146,25 +1186,21 @@ impl StampSlot {
         })
     }
 
-    /// An event named the slot's queue at `now`: firmware reported a completion, whose stamp
-    /// may land after the event pass reads it.
-    pub(crate) fn note_event(&self, now: u64) {
+    /// Watch for a stamp that can arrive on either side of its notification.
+    /// Only the hardware stamp can advance retirement.
+    pub(crate) fn request_rescan(&self, now: u64) {
         self.noted_ns.store(now.max(1), Ordering::Relaxed);
     }
 
-    /// Whether the stamps must be read again at `now` after a retirement at `hw_stamp`, as stock
-    /// reads them every 50 us while one is (`render_needs_rescan`, g17/runtime/render.rs:1852-1880;
-    /// `retirement_polling`, g17/queue/compute.rs:1249-1255): the oldest pending command
-    /// finished and no retirement saw it (`front_finished`), or an event noted a completion while
-    /// commands are pending. A noted completion lapses `EVENT_NOTED_GRACE_NS` after its event,
-    /// as stock clears it (`should_clear_render_event_masks`, g17/runtime/render/observe.rs:10-29),
-    /// so a missed stamp is read for ten rescans and never polled for without end.
+    /// Recheck a finished command or a pending slot within the same ten
+    /// rescan ticks of its notification or latency-sensitive publication.
     pub(crate) fn needs_rescan(&self, hw_stamp: u64, now: u64) -> bool {
         let noted = self.noted_ns.load(Ordering::Relaxed);
+        // A watched slot needs no speculative read of the firmware timestamps.
+        if noted != 0 && now.saturating_sub(noted) < EVENT_NOTED_GRACE_NS {
+            return self.in_flight() != 0;
+        }
         self.front_finished(hw_stamp)
-            || (noted != 0
-                && now.saturating_sub(noted) < EVENT_NOTED_GRACE_NS
-                && self.in_flight() != 0)
     }
 
     /// A fence of this slot's context that has already ended with `err`.
@@ -1253,6 +1289,7 @@ impl StampSlot {
 
     /// What `push_full` needs that allocates, taken before the kick gate (stock allocates
     /// before its commit, g17/mod.rs:955-975): the entry's fence.
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn prepare(&self, is_compute: bool) -> Result<StampPrep> {
         self.prepare_with_flags(is_compute, GFP_KERNEL)
     }
