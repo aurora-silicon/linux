@@ -2880,6 +2880,7 @@ F:	drivers/thermal/apple-pmp*
 F:	drivers/thunderbolt/.kunitconfig.apple-dpin
 F:	drivers/thunderbolt/apple-dpin*
 F:	drivers/thunderbolt/apple.c
+F:	tools/asahi/tb-ctl-match-tests.py
 F:	drivers/usb/dwc3/dwc3-apple-state-test.c
 F:	drivers/usb/dwc3/dwc3-apple-state.h
 F:	drivers/usb/dwc3/dwc3-apple.c
