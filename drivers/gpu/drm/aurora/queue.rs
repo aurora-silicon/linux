@@ -5215,8 +5215,7 @@ impl Queue {
         q.fw.register_slot(
             event_id, q.stamp_slot.clone(), user_stamp_cpu, q.vm.asid(), u32::MAX, Some(watch),
         );
-        let worker = shim::Backlog::new_with_util_min(
-            backlog_work, Arc::as_ptr(&q).cast_mut().cast(), q.fw.backlog_util_min(),
+        let worker = shim::Backlog::new_pooled(q.fw.backlog_pool(), backlog_work, Arc::as_ptr(&q).cast_mut().cast(), q.fw.backlog_util_min(),
         ).ok_or(ENOMEM)?;
         if !q.spec.is_classic() && !q.spec.is_m5_family() {
             q.stamp_slot.set_replay_worker(worker.as_raw());
