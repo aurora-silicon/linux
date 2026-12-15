@@ -2769,6 +2769,7 @@
 		interrupts = <AIC_IRQ 0 1093 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_dispext0_adma>;
+		apple,restore-on-power-up;
 		status = "disabled";
 	};
 
@@ -2876,6 +2877,7 @@
 		interrupts = <AIC_IRQ 0 1165 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_dispext1_adma>;
+		apple,restore-on-power-up;
 		status = "disabled";
 	};
 
@@ -2978,6 +2980,7 @@
 		interrupts = <AIC_IRQ 0 1237 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_dispext2_adma>;
+		apple,restore-on-power-up;
 		status = "disabled";
 	};
 
@@ -3080,6 +3083,7 @@
 		interrupts = <AIC_IRQ 0 1309 IRQ_TYPE_LEVEL_HIGH>;
 		#iommu-cells = <1>;
 		power-domains = <&ps_dispext3_adma>;
+		apple,restore-on-power-up;
 		status = "disabled";
 	};
 
