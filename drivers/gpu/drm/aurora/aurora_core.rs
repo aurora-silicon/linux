@@ -9454,5 +9454,37 @@ mod tests {
             !fw::sksm_j813_defer_eps(ok!(chip::lookup_by_id(0x6050))),
             !fw::sksm_j813_defer_eps(ok!(chip::lookup_by_id(0x8140))),
         );
+
+        /* T8142/J813 renders share the M5 work ring, ring pipe 0, and omit steady config reloads. */
+        checks!(
+            queue::sksm_render_uses_shared_work_ring(true),
+            !queue::sksm_render_uses_shared_work_ring(false),
+            queue::sksm_render_cfg_identity_update(true, false),
+            queue::sksm_render_cfg_identity_update(false, true),
+            !queue::sksm_render_cfg_identity_update(false, false),
+        );
+        eqs!(
+            queue::sksm_render_doorbell_dm(true, true) => 0,
+            queue::sksm_render_doorbell_dm(true, false) => 2,
+            queue::sksm_render_doorbell_dm(false, false) => 0,
+        );
+        let mut cfg_first = [0u8; 0xc0];
+        cmd::encode_sksm_queue_config(
+            &mut cfg_first, 0x70_0400_0000, 0xffff_fc20_0001_0000, 32, true, 0, 1, 0, 2,
+            0xffff_fc20_0002_0000, 1, 0, 0xffff_fc20_0003_0000, 0, true, 1234, 0, u64::MAX,
+            u32::MAX, u32::MAX, Some(0x01_0000_0000_0042), true,
+        );
+        let mut cfg_steady = [0u8; 0xc0];
+        cmd::encode_sksm_queue_config(
+            &mut cfg_steady, 0x70_0400_0000, 0xffff_fc20_0001_0000, 32, false, 0, 1, 0, 2,
+            0xffff_fc20_0002_0000, 1, 0, 0xffff_fc20_0003_0000, 0, false, 1234, 0, u64::MAX,
+            u32::MAX, u32::MAX, None, false,
+        );
+        check_words!(rd16, &cfg_first; 0x1a => 1, 0x62 => 1);
+        check_words!(rd32, &cfg_first; 0x26 => 1, 0x52 => 1);
+        check_words!(rd64, &cfg_first; 0x2a => 0x01_0000_0000_0042);
+        check_words!(rd16, &cfg_steady; 0x1a => 0, 0x62 => 0);
+        check_words!(rd32, &cfg_steady; 0x26 => 0, 0x52 => 0);
+        check_words!(rd64, &cfg_steady; 0x2a => 0);
     }
 }

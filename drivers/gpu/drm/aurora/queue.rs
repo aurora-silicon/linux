@@ -866,6 +866,28 @@ impl<H> DeferredDoorbell<H> {
     }
 }
 
+/// Whether SKSM render pairs submit onto the shared M5 work ring (`prio * 3 + 2`, `dm = 2`).
+/// All M5 chips (including T8142/J813/J704) use the shared ring; G17P uses dedicated FS/TA rings.
+#[inline]
+pub(crate) const fn sksm_render_uses_shared_work_ring(is_m5: bool) -> bool {
+    is_m5
+}
+
+/// Mailbox doorbell pipe (`dm` low bits of `0x83 | (prio << 2) | pipe`) for SKSM renders.
+/// M5 Pro/Max/Ultra (`!j813`) ring pipe 2; G17P and T8142/J813/J704 (`j813`) ring pipe 0.
+#[inline]
+pub(crate) const fn sksm_render_doorbell_dm(is_m5: bool, j813: bool) -> u32 {
+    if is_m5 && !j813 { 2 } else { 0 }
+}
+
+/// Whether an inline render `QueueConfig` carries `qos_update`, `context_update`, and a
+/// completion seed. On steady J813 renders the config record is still emitted, but without
+/// reloading identity or completion-seed state.
+#[inline]
+pub(crate) const fn sksm_render_cfg_identity_update(is_first: bool, needs_reconfig: bool) -> bool {
+    is_first || needs_reconfig
+}
+
 pub(crate) fn may_defer_doorbell(
     m5: bool, target_busy: bool, next: Option<&DecodedCmd>, ends_run: bool,
 ) -> bool { m5 && match next { Some(cmd) => target_busy && !cmd.has_timestamps, None => ends_run } }
@@ -2779,7 +2801,8 @@ impl SksmComputeGraph {
         cmd::put_sksm_queue_record_policy(rec, self.is_m5, policy);
         self.graph.clean_range(0, 0xc0);
         self.policy = *policy;
-        if self.is_m5 { self.m5_installed = false; } else { self.needs_reconfig = true; }
+        if self.is_m5 { self.m5_installed = false; }
+        self.needs_reconfig = true;
     }
     fn set_owner(&mut self, owner_pid: u32) {
         if self.owner_pid == owner_pid { return; }
@@ -5320,7 +5343,8 @@ impl Queue {
     }
     #[inline(always)]
     fn encode_render_configs(
-        &self, sr: &SksmRenderGraph, cfg: &mut [u8], install: bool, seeds: [u64; 2],
+        &self, sr: &SksmRenderGraph, cfg: &mut [u8], install: bool, identity_update: bool,
+        seeds: Option<[u64; 2]>,
     ) {
         let fragment = if sr.is_m5 && !self.spec.is_j813_forms() { sr.pb_slot } else { sr.fs_qid };
         let encode = |dst: &mut [u8], dm, kick, ring, qid, seed| {
@@ -5328,13 +5352,20 @@ impl Queue {
             cmd::encode_sksm_queue_config(
                 dst, kick, ring, qid, install, self.policy.prio, dm, self.policy.policy,
                 self.vm.asid(), sr.fl_ctrl.gpu_va, sr.fl_gen, sr.fl_slot, sr.ctx.scheduler_va(),
-                sr.ctx.qos_id(), true, sr.owner_pid, if ta { sr.pb_graph.gpu_va } else { 0 },
+                sr.ctx.qos_id(), identity_update, sr.owner_pid,
+                if ta { sr.pb_graph.gpu_va } else { 0 },
                 if ta { sr.pb_token } else { u64::MAX }, if ta { sr.pb_slot } else { u32::MAX },
-                if ta { fragment } else { u32::MAX }, Some(seed), true,
+                if ta { fragment } else { u32::MAX }, seed, identity_update,
             );
         };
-        encode(&mut cfg[..0xc0], 0, sr.ta_kick_gva, sr.ta_kick_ring.gpu_va, sr.ta_qid, seeds[0]);
-        encode(&mut cfg[0x100..], 1, sr.fs_kick_gva, sr.fs_kick_ring.gpu_va, sr.fs_qid, seeds[1]);
+        encode(
+            &mut cfg[..0xc0], 0, sr.ta_kick_gva, sr.ta_kick_ring.gpu_va, sr.ta_qid,
+            seeds.map(|s| s[0]),
+        );
+        encode(
+            &mut cfg[0x100..], 1, sr.fs_kick_gva, sr.fs_kick_ring.gpu_va, sr.fs_qid,
+            seeds.map(|s| s[1]),
+        );
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -5802,7 +5833,7 @@ impl Queue {
             let ta_seed = if crate::chip::m5_board().g17d_forms { seed_ts } else { init_seed };
             // SAFETY: the two configuration records occupy the first 0x1c0 bytes.
             let cfg = unsafe { core::slice::from_raw_parts_mut(sr.records.cpu, 0x1c0) };
-            self.encode_render_configs(sr, cfg, !reconfig, [ta_seed, init_seed]);
+            self.encode_render_configs(sr, cfg, !reconfig, true, Some([ta_seed, init_seed]));
             sr.append_ta_item(ta_cfg_va);
             sr.append_fs_item(fs_cfg_va);
             sr.publish_item_prods(RenderProducers::Both);
@@ -6903,7 +6934,11 @@ impl Queue {
         let pb_va = sr.pb_graph.gpu_va;
         let bulk = sr.bulk.as_ref().ok_or(ENODEV)?;
         let layout = render_layout.ok_or(EINVAL)?;
-        let ta_room = if m5_host { None } else { Some(room2.as_mut().ok_or(ENODEV)?) };
+        let ta_room = if sksm_render_uses_shared_work_ring(is_m5) {
+            None
+        } else {
+            Some(room2.as_mut().ok_or(ENODEV)?)
+        };
         let state_obj = &bulk.state_obj;
         let ordinal = sr.submitted;
         let is_first = ordinal == 0;
@@ -6921,7 +6956,8 @@ impl Queue {
         );
         let (wn_word, wn_idx) = (wn_held.word, wn_held.idx);
         render_wn[rend_pair].open = Some(wn_held);
-        let emit_cfg = j813 || (!is_m5 && (is_first || sr.needs_reconfig));
+        let cfg_update = sksm_render_cfg_identity_update(is_first, sr.needs_reconfig);
+        let emit_cfg = j813 || (!is_m5 && cfg_update);
         sr.needs_reconfig = false;
         let (prev_ts, kick_ts) = self.fw.qid_next_ts(sr.ta_qid);
         let _ = self.fw.qid_next_ts(sr.fs_qid);
@@ -7148,7 +7184,9 @@ impl Queue {
             }
             if emit_cfg {
                 let cfg = core::slice::from_raw_parts_mut(rbase, 0x1c0);
-                self.encode_render_configs(sr, cfg, is_first, [prev_seed; 2]);
+                self.encode_render_configs(
+                    sr, cfg, is_first, cfg_update, cfg_update.then_some([prev_seed; 2]),
+                );
             }
             let ta = core::slice::from_raw_parts_mut(rbase.add(0x200), 0x40);
             let fs = core::slice::from_raw_parts_mut(rbase.add(0x300), 0x40);
@@ -7256,17 +7294,12 @@ impl Queue {
                 qos_share,
             );
         };
-        if m5_host {
+        if is_m5 {
             encode_ta(sr);
             encode_fs(sr);
         } else {
-            if j813 {
-                if emit_cfg { sr.append_fs_item(fs_cfg_va); }
-                sr.append_fs_item(fs_desc_fw_va);
-            } else {
-                sr.append_fs_item(fs_desc_fw_va);
-                if emit_cfg { sr.append_fs_item(fs_cfg_va); }
-            }
+            sr.append_fs_item(fs_desc_fw_va);
+            if emit_cfg { sr.append_fs_item(fs_cfg_va); }
             sr.publish_item_prods(RenderProducers::Fragment);
             encode_fs(sr);
             shim::dsb_sy();
@@ -7275,7 +7308,7 @@ impl Queue {
             encode_ta(sr);
             shim::dsb_sy();
             publish_qos(sr);
-            if !j813 && sr.registered != Some(prio) {
+            if sr.registered != Some(prio) {
                 if is_v26b123 {
                     self.register_mailbox(
                         sr.fs_qid, sr.fs_kick_gva, 1, prio, "FS KSM mailbox register refused",
@@ -7304,15 +7337,10 @@ impl Queue {
             let pnv = u32::from_le(core::ptr::read_volatile(pb_cnt)).wrapping_add(1);
             core::ptr::write_volatile(pb_cnt, pnv.to_le());
         }
-        if !m5_host {
+        if !is_m5 {
             if emit_init_bm { sr.append_ta_item(init_bm_va); sr.pb_initialized = true; }
-            if j813 {
-                if emit_cfg { sr.append_ta_item(ta_cfg_va); }
-                sr.append_ta_item(ta_desc_fw_va);
-            } else {
-                sr.append_ta_item(ta_desc_fw_va);
-                if emit_cfg { sr.append_ta_item(ta_cfg_va); }
-            }
+            sr.append_ta_item(ta_desc_fw_va);
+            if emit_cfg { sr.append_ta_item(ta_cfg_va); }
             sr.append_ta_item(ta_ann_va);
             sr.publish_item_prods(RenderProducers::Tiling);
             sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
@@ -7327,13 +7355,40 @@ impl Queue {
                 sr.started |= ring;
             }
             self.fw.published_or_lost(
-                self.fw.ring_sksm_mailbox_doorbell(0, prio), "render doorbell refused",
+                self.fw.ring_sksm_mailbox_doorbell(sksm_render_doorbell_dm(false, false), prio),
+                "render doorbell refused",
             );
-            if j813 {
-                LAST_J813_FRAGMENT.store(
-                    (u64::from(sr.fs_qid) << 40) | (kick_ts & ((1u64 << 40) - 1)),
-                    Ordering::Release,
-                );
+        } else if j813 {
+            shim::dsb_sy();
+            publish_qos(sr);
+            if emit_cfg {
+                sr.append_fs_item(fs_cfg_va);
+                sr.append_ta_item(ta_cfg_va);
+            }
+            sr.append_fs_item(fs_desc_fw_va);
+            sr.append_fs_item(fs_ann_va);
+            sr.append_ta_item(ta_desc_fw_va);
+            sr.append_ta_item(ta_ann_va);
+            sr.publish_item_prods(RenderProducers::Both);
+            sr.ta_rec_item_end[rec_slot] = Some(sr.ta_item_prod);
+            sr.fs_rec_item_end[rec_slot] = Some(sr.fs_item_prod);
+            let ring = 1u8 << prio;
+            self.fw.submit_sksm_work_pair_m5(
+                sk_room, sr.fs_qva, sr.fs_qid, sr.fs_item_prod as u16, sr.ta_qva, sr.ta_qid,
+                sr.ta_item_prod as u16, sr.started & ring == 0,
+            );
+            sr.started |= ring;
+            db.publish(
+                DoorbellKey { compute: false, dm: sksm_render_doorbell_dm(true, true), prio },
+                may_defer_doorbell(true, rend_busy, cmds.get(ci + 1), false),
+            );
+            LAST_J813_FRAGMENT.store(
+                (u64::from(sr.fs_qid) << 40) | (kick_ts & ((1u64 << 40) - 1)),
+                Ordering::Release,
+            );
+            if !rend_busy && !other_busy && batch_renders == 1 && render_backlog == 0
+                && outputs.len != 0 {
+                self.fw.probe_render_stamp(rend_slot);
             }
         } else {
             shim::dsb_sy();
@@ -7372,7 +7427,7 @@ impl Queue {
                 );
                 self.fw.note_m5_submission_history(2);
                 db.publish(
-                    DoorbellKey { compute: false, dm: 2, prio },
+                    DoorbellKey { compute: false, dm: sksm_render_doorbell_dm(true, false), prio },
                     may_defer_doorbell(is_m5, rend_busy && m5_pair_busy, cmds.get(ci + 1), drained),
                 );
                 if !rend_busy && !other_busy && batch_renders == 1 && render_backlog == 0
@@ -8064,6 +8119,7 @@ impl Queue {
                                 sr.needs_reconfig = true;
                                 sr.pb_initialized = false;
                                 sr.registered = None;
+                                sr.started = 0;
                                 sr.aux_fb_dirty = [true; SKSM_RENDER_SLOTS_MAX];
                             }
                             if sr.is_m5 {
@@ -8102,9 +8158,9 @@ impl Queue {
                                 continue 'cmds;
                             }
                             let ring = usize::from(self.policy.prio) * 3;
-                            let m5_host = sr.is_m5 && !self.spec.is_j813_forms();
+                            let shared_ring = sksm_render_uses_shared_work_ring(sr.is_m5);
                             let (r, since) = self.await_fw(|| {
-                                    if m5_host {
+                                    if shared_ring {
                                         return Ok(self.fw
                                             .try_reserve_room(SubmitRing::Sksm(ring + 2), 2)?
                                             .map(|r| (r, None)));
