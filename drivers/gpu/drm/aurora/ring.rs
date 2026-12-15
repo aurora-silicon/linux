@@ -43,6 +43,11 @@ const M5_COMPUTE_FLAGS: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_
     | uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
     | NO_QUERY_ACCESS;
 
+pub(crate) const COST_AUTO: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_COST_AUTO;
+pub(crate) const COST_LIGHT: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_COST_LIGHT;
+pub(crate) const COST_HEAVY: u32 = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_COST_HEAVY;
+pub(crate) const COST_MASK: u32 = COST_AUTO | COST_LIGHT | COST_HEAVY;
+
 const HDR_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
 const SUB_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_sub_hdr>();
 const RENDER_SIZE: usize = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
@@ -125,7 +130,12 @@ impl RenderLimits {
             };
             (RENDER_FLAGS | clustering, AS_BUILD | NO_QUERY_ACCESS)
         } else if spec.is_m5_family() {
-            (RENDER_FLAGS | M5_RENDER_FLAGS, M5_COMPUTE_FLAGS)
+            let hints = if spec.compute_visible_completion() {
+                COST_MASK
+            } else {
+                0
+            };
+            (RENDER_FLAGS | M5_RENDER_FLAGS, M5_COMPUTE_FLAGS | hints)
         } else {
             (RENDER_FLAGS, AS_BUILD | NO_QUERY_ACCESS)
         };
@@ -208,7 +218,7 @@ impl RenderLimits {
         samples8: true,
         classic: false,
         render_flags: RENDER_FLAGS | M5_RENDER_FLAGS,
-        compute_flags: M5_COMPUTE_FLAGS,
+        compute_flags: M5_COMPUTE_FLAGS | COST_MASK,
         attachments: true,
         compute_attachments: false,
         render_prior: true,
@@ -547,12 +557,12 @@ pub(crate) fn decode_packet(
         }
         uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE => {
             let c: uapi::drm_aurora_pkt_compute = read_pod(pkt, off).ok_or(EINVAL)?;
-            /* prior_compute is a boolean and prior_render counts renders back (`render_target`):
-             * like stock, which refuses a barrier it cannot honour (g17/command.rs:443-449),
-             * any other value is refused. */
+            let cost = c.compute_flags & COST_MASK;
             if (c.compute_flags & !limits.compute_flags) != 0
                 || c.prior_render > u64::from(u32::MAX)
-                || c.prior_compute > 1
+                || cost.count_ones() > 1
+                || c.prior_compute > u64::from(u32::MAX)
+                || (cost == 0 && c.prior_compute > 1)
                 || c.pad != 0
                 || c.pad1 != 0
                 || c.sampler_count > MAX_SAMPLER_COUNT
