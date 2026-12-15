@@ -527,8 +527,8 @@ static void ps_note(struct centauri_wifi *wifi,
 {
 	unsigned int gen = READ_ONCE(wifi->ps_gen);
 
-	/* Nothing to hold off while cfg80211 has power save off. */
-	if (!READ_ONCE(wifi->ps_user))
+	/* Nothing to hold off while cfg80211 has power save off or at teardown. */
+	if (!READ_ONCE(wifi->ps_user) || READ_ONCE(wifi->stopping))
 		return;
 	if (window->gen != gen ||
 	    time_after(jiffies, window->start + PS_WINDOW)) {
@@ -3785,10 +3785,13 @@ static void ps_worker(struct work_struct *work)
 
 	now = jiffies;
 	mutex_lock(&wifi->lock);
+	burst = atomic_xchg(&wifi->ps_burst_requested, 0);
+	/* First: the netdev goes away once stopping is set. */
+	if (READ_ONCE(wifi->stopping))
+		goto out;
 	frames = wifi->netdev->stats.rx_packets +
 		 wifi->netdev->stats.tx_packets;
-	burst = atomic_xchg(&wifi->ps_burst_requested, 0);
-	if (READ_ONCE(wifi->stopping) || !wifi->configured ||
+	if (!wifi->configured ||
 	    READ_ONCE(wifi->transport_paused) || wifi->host_sleep_sent ||
 	    READ_ONCE(wifi->pm_failed))
 		goto out;
@@ -3803,7 +3806,9 @@ static void ps_worker(struct work_struct *work)
 		rearm = true;
 	} else {
 		elapsed = now - wifi->ps_sampled_at;
-		if ((frames - wifi->ps_frames) * HZ >= PS_IDLE_FRAMES * elapsed)
+		/* A run within the same tick has no rate to judge yet. */
+		if (elapsed &&
+		    (frames - wifi->ps_frames) * HZ >= PS_IDLE_FRAMES * elapsed)
 			wifi->ps_busy_at = now;
 		rearm = wifi->ps_user && wifi->connected &&
 			wifi->ps_hold_gen == wifi->ps_gen &&
@@ -3832,7 +3837,7 @@ out:
 
 static void ps_restart(struct centauri_wifi *wifi)
 {
-	if (READ_ONCE(wifi->ps_suppressed))
+	if (READ_ONCE(wifi->ps_suppressed) && !READ_ONCE(wifi->stopping))
 		schedule_delayed_work(&wifi->ps_work, 0);
 }
 
@@ -4640,9 +4645,12 @@ static netdev_tx_t net_transmit(struct sk_buff *skb, struct net_device *netdev)
 	}
 	sk_pacing_shift_update(skb->sk, DATA_TX_PACING_SHIFT);
 	skb_queue_tail(&wifi->data_tx_queue, skb);
-	spin_lock(&wifi->ps_tx_lock);
-	ps_note(wifi, &wifi->ps_tx, 1);
-	spin_unlock(&wifi->ps_tx_lock);
+	/* Keep the lock off the transmit path while power save is off. */
+	if (READ_ONCE(wifi->ps_user)) {
+		spin_lock(&wifi->ps_tx_lock);
+		ps_note(wifi, &wifi->ps_tx, 1);
+		spin_unlock(&wifi->ps_tx_lock);
+	}
 	if (skb_queue_len(&wifi->data_tx_queue) >= DATA_TX_QUEUE_LIMIT)
 		netif_stop_queue(netdev);
 	mod_delayed_work(system_percpu_wq, &wifi->link_work, 0);
@@ -6285,6 +6293,7 @@ void centauri_wifi_unregister(struct centauri *c)
 	cancel_work_sync(&wifi->scan_work);
 	cancel_work_sync(&wifi->connect_work);
 	cancel_delayed_work_sync(&wifi->link_work);
+	cancel_delayed_work_sync(&wifi->ps_work);
 	if (wifi->wiphy)
 		wiphy_free(wifi->wiphy);
 	if (wifi->netdev)

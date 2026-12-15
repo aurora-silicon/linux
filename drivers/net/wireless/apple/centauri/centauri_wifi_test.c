@@ -909,6 +909,36 @@ static void centauri_ps_window_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
 }
 
+/* Teardown: nothing arms ps_work, and a late run leaves the netdev alone. */
+static void centauri_ps_stopping_test(struct kunit *test)
+{
+	struct centauri_wifi *wifi = kunit_kzalloc(test, sizeof(*wifi), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, wifi);
+	mutex_init(&wifi->lock);
+	spin_lock_init(&wifi->ps_tx_lock);
+	INIT_DELAYED_WORK(&wifi->ps_work, ps_worker);
+	wifi->configured = true;
+	wifi->connected = true;
+	wifi->ps_user = true;
+	WRITE_ONCE(wifi->stopping, true);
+
+	ps_note(wifi, &wifi->ps_tx, PS_BUSY_FRAMES);
+	KUNIT_EXPECT_EQ(test, wifi->ps_tx.frames, 0U);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wifi->ps_work));
+
+	wifi->ps_suppressed = true;
+	ps_restart(wifi);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wifi->ps_work));
+
+	/* wifi->netdev is NULL here, as good as freed. */
+	atomic_set(&wifi->ps_burst_requested, 1);
+	ps_worker(&wifi->ps_work.work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&wifi->ps_burst_requested), 0);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&wifi->ps_work));
+}
+
 static atomic_t centauri_test_kick_runs;
 
 static void centauri_test_link_worker(struct work_struct *work)
@@ -986,6 +1016,7 @@ static struct kunit_case centauri_wifi_cases[] = {
 	KUNIT_CASE(centauri_mic_failure_key_test),
 	KUNIT_CASE(centauri_eht_caps_test),
 	KUNIT_CASE(centauri_ps_window_test),
+	KUNIT_CASE(centauri_ps_stopping_test),
 	KUNIT_CASE(centauri_wifi_unregister_quiesces_kick_test),
 	{}
 };
