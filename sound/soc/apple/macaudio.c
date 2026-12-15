@@ -5623,6 +5623,7 @@ static struct platform_driver macaudio_snd_driver = {
 		.name = DRIVER_NAME,
 		.of_match_table = macaudio_snd_device_id,
 		.pm = &snd_soc_pm_ops,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 module_platform_driver(macaudio_snd_driver);
