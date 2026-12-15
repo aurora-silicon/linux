@@ -2120,10 +2120,10 @@ impl Shared {
             reclaimed = true;
         }
         if reclaimed {
-            // Context release returns its execution root off-lock. The next
-            // device pass can now detach idle compute aliases and their QoS
-            // leases, without depending on a new client's submission/event.
-            self.queues.notify_one();
+            // Context release returns its execution root off-lock. A single batch
+            // drain may release several contexts, so broadcast to every queued
+            // creator before triggering a scheduler pass.
+            self.queues.notify();
             self.queue_events();
         }
     }
