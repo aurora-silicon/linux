@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/cache.h>
 #include <linux/errno.h>
+#include <linux/export.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/prctl.h>
@@ -16,6 +17,7 @@
 #include <asm/virt.h>
 
 bool apple_sprr_active __ro_after_init;
+EXPORT_SYMBOL_GPL(apple_sprr_active);
 bool apple_sprr_fast_jit __ro_after_init;
 
 static bool apple_sprr_fast_jit_available(void)
@@ -47,7 +49,7 @@ void apple_sprr_check_cpu(bool boot)
 		bool has_tidcp1 = !!(read_cpuid(ID_AA64MMFR1_EL1) &
 				     ID_AA64MMFR1_EL1_TIDCP1_MASK);
 
-		if (config != APPLE_SPRR_EN ||
+		if ((config & APPLE_SPRR_EN) != APPLE_SPRR_EN ||
 		    read_sysreg_s(SYS_APPLE_SPRR_USER) != APPLE_SPRR_USER ||
 		    read_sysreg_s(SYS_APPLE_SPRR_KERNEL) != APPLE_SPRR_KERNEL ||
 		    (has_tidcp1 &&

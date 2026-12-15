@@ -1,0 +1,115 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef __LINUX_APPLE_GL2_FTPM_H
+#define __LINUX_APPLE_GL2_FTPM_H
+
+#include <linux/types.h>
+
+/*
+ * Shared ABI with Aura's resident GL2 fTPM monitor (src/gl2_ftpm_abi.h).
+ *
+ * Contiguous 336 KiB (21 x 16 KiB) physical carveout mapped into one
+ * contiguous kernel VA window with per-region hardware SPRR slots:
+ *
+ *   [0x00000, 0x10000)  CODE     64 KiB  SPRR slot 0  (G:RX, N:--)
+ *   [0x10000, 0x20000)  STATE    64 KiB  SPRR slot 1  (G:RW, N:--)
+ *   [0x20000, 0x30000)  RO_VIEW  64 KiB  SPRR slot 8  (G:RW, N:RO)
+ *   [0x30000, 0x34000)  MAILBOX  16 KiB  SPRR slot 3  (G:RW, N:RW)
+ *   [0x34000, 0x54000)  STACKS  128 KiB  SPRR slot 1  (G:RW, N:--)
+ */
+
+#define GL2_FTPM_PAGE_SIZE	0x4000U
+
+#define GL2_FTPM_CODE_OFF	0x00000U
+#define GL2_FTPM_CODE_SIZE	0x10000U
+#define GL2_FTPM_STATE_OFF	0x10000U
+#define GL2_FTPM_STATE_SIZE	0x10000U
+#define GL2_FTPM_RO_OFF		0x20000U
+#define GL2_FTPM_RO_SIZE	0x10000U
+#define GL2_FTPM_MBOX_OFF	0x30000U
+#define GL2_FTPM_MBOX_SIZE	0x04000U
+#define GL2_FTPM_STACKS_OFF	0x34000U
+#define GL2_FTPM_STACKS_SIZE	0x20000U
+#define GL2_FTPM_TOTAL_SIZE	0x54000U
+
+#define GL2_FTPM_MAX_CPUS	32U
+#define GL2_FTPM_CPU_STACK_SIZE	0x1000U
+
+#define GL2_FTPM_SETUP_OFF	0x0000U
+#define GL2_FTPM_ENTRY_OFF	0x0100U
+#define GL2_FTPM_ABORT_OFF	0x0200U
+#define GL2_FTPM_VECTORS_OFF	0x0800U
+
+#define GL2_FTPM_STATE_MAGIC	0x474c3253U /* "GL2S" */
+#define GL2_FTPM_RO_MAGIC	0x474c3252U /* "GL2R" */
+#define GL2_FTPM_PING_MAGIC	0x474c3254U /* "GL2T" */
+#define GL2_FTPM_BLOB_MAGIC	0x474c3242U /* "GL2B" */
+#define GL2_FTPM_QUOTE_MAGIC	0x474c3251U /* "GL2Q" */
+#define GL2_FTPM_ABI_VERSION	1U
+
+#define GL2_FTPM_PCR_COUNT	24U
+#define GL2_FTPM_SHA256_SIZE	32U
+#define GL2_FTPM_MAX_EVENTS	64U
+#define GL2_FTPM_EVENT_DESC_LEN	80U
+#define GL2_FTPM_MAX_TPM_BUF	4096U
+#define GL2_FTPM_MAX_SEAL_LEN	1024U
+
+#define GL2_FTPM_OP_PING	0ULL
+#define GL2_FTPM_OP_SUBMIT_TPM2	1ULL
+#define GL2_FTPM_OP_INFO	2ULL
+#define GL2_FTPM_OP_QUOTE	3ULL
+#define GL2_FTPM_OP_SEAL	4ULL
+#define GL2_FTPM_OP_UNSEAL	5ULL
+
+struct gl2_ftpm_event {
+	u32 pcr_index;
+	u32 event_type;
+	u64 seq;
+	u8 digest[GL2_FTPM_SHA256_SIZE];
+	char desc[GL2_FTPM_EVENT_DESC_LEN];
+};
+
+struct gl2_ftpm_ro_view {
+	u32 magic;
+	u32 version;
+	u32 pcr_count;
+	u32 pcr_gen;
+	u32 event_count;
+	u32 boot_measured_mask;
+	u64 cmd_count;
+	u64 boot_epoch;
+	u8 ak_id[GL2_FTPM_SHA256_SIZE];
+	u8 pcrs[GL2_FTPM_PCR_COUNT][GL2_FTPM_SHA256_SIZE];
+	struct gl2_ftpm_event log[GL2_FTPM_MAX_EVENTS];
+};
+
+struct gl2_ftpm_mailbox {
+	u32 req_seq;
+	s32 last_rc;
+	u32 cmd_len;
+	u32 resp_len;
+	u8 cmd_buf[GL2_FTPM_MAX_TPM_BUF];
+	u8 resp_buf[GL2_FTPM_MAX_TPM_BUF];
+};
+
+struct gl2_ftpm_quote {
+	u32 magic;
+	u32 version;
+	u32 pcr_mask;
+	u32 pcr_gen;
+	u64 boot_epoch;
+	u8 ak_id[GL2_FTPM_SHA256_SIZE];
+	u8 nonce[GL2_FTPM_SHA256_SIZE];
+	u8 pcr_digest[GL2_FTPM_SHA256_SIZE];
+	u8 mac[GL2_FTPM_SHA256_SIZE];
+};
+
+struct gl2_ftpm_sealed_hdr {
+	u32 magic;
+	u32 version;
+	u32 pcr_mask;
+	u32 data_len;
+	u8 salt[16];
+	u8 mac[GL2_FTPM_SHA256_SIZE];
+};
+
+#endif /* __LINUX_APPLE_GL2_FTPM_H */

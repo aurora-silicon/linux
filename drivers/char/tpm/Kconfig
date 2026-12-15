@@ -243,6 +243,17 @@ config TCG_FTPM_TEE
 	help
 	  This driver proxies for firmware TPM running in TEE.
 
+config TCG_APPLE_GL2_FTPM
+	bool "Apple Silicon GL2 resident fTPM interface"
+	depends on ARM64_APPLE_SPRR && OF
+	default y
+	help
+	  Driver for Aura's resident Guarded Level 2 (GL2) firmware TPM on
+	  Apple Silicon running Linux natively at VHE EL2 without a
+	  hypervisor. Maps the reserved GL2 carveout with SPRR G:RX/N:--,
+	  G:RW/N:--, and G:RW/N:RO slots and exposes a TPM 2.0 /dev/tpm0
+	  interface via genter.
+
 config TCG_SVSM
 	tristate "SNP SVSM vTPM interface"
 	depends on AMD_MEM_ENCRYPT
