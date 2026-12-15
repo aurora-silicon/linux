@@ -5445,7 +5445,8 @@ static bool apple_dart_cached_tcr_4level(const struct apple_dart *dart,
 		*four = false;
 		return true;
 	}
-	if (READ_ONCE(dart->display_tcr_cached)) {
+	/* 07adaadd: display_tcr_four is cached on display-dark entry. */
+	if (READ_ONCE(dart->display_dark)) {
 		*four = test_bit(sid, dart->display_tcr_four);
 		return true;
 	}
