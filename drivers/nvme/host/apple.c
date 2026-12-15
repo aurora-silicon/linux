@@ -4597,9 +4597,8 @@ static const struct apple_nvme_hw apple_nvme_t8152_hw = {
 	.secure_reg_layout = true,
 	.shutdown_notify = true,
 	.max_queue_depth = 64,
-	/* Derived from T8142; opt-in via nvme_apple.sleep_untested=1 until verified live. */
+	/* Derived from T8142; verified across committed deep-sleep cycles on J873g. */
 	.sleep_traced = true,
-	.sleep_untested = true,
 	.sleep_epmap_last_mask = BIT(0),
 	.sleep_flush_max_nsid = 1,
 	.sleep_shn = NVME_CC_SHN_MASK,
@@ -4607,6 +4606,7 @@ static const struct apple_nvme_hw apple_nvme_t8152_hw = {
 
 static const struct of_device_id apple_nvme_of_match[] = {
 	{ .compatible = "apple,t6030-nvme-ans3", .data = &apple_nvme_t8122_hw },
+	{ .compatible = "apple,t6031-nvme-ans2", .data = &apple_nvme_t8122_hw },
 	{ .compatible = "apple,t6041-nvme-ans2", .data = &apple_nvme_t6040_hw },
 	{ .compatible = "apple,t6050-nvme-ans2", .data = &apple_nvme_t6050_hw },
 	{ .compatible = "apple,t8015-nvme-ans2", .data = &apple_nvme_t8015_hw },

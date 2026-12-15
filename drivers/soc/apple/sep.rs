@@ -1038,7 +1038,7 @@ struct SepData {
     #[pin]
     pnon_dev: Mutex<Option<shim::BioChardev>>,
     pnon_open: Atomic<bool>,
-    pnon_txn: Atomic<bool>,
+    pnon_txn: Atomic<u32>,
     /// A policy create or re-sign got result 0 in the open transaction.
     pnon_signed: Atomic<bool>,
     #[pin]
@@ -1548,7 +1548,7 @@ impl SepData {
                 pnon_serial <- new_mutex!(()),
                 pnon_dev <- new_mutex!(None),
                 pnon_open: Atomic::new(false),
-                pnon_txn: Atomic::new(false),
+                pnon_txn: Atomic::new(pnon_dev::TxnState::Idle as u32),
                 pnon_signed: Atomic::new(false),
                 pnon_owner <- new_mutex!(None),
                 hibe_rx <- new_mutex!(hibe::Exchange::new()),
