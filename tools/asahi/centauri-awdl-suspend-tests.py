@@ -82,7 +82,7 @@ static struct centauri_awdl awdl;
 static struct centauri_wifi wifi;
 static struct centauri control = { .wifi = &wifi, .pdev = &pdev };
 static unsigned int awdl_suspends, awdl_resumes, host_power_calls, resumes;
-static unsigned int scan_cancels, recoveries;
+static unsigned int scan_cancels, recoveries, radio_wakes;
 static int host_power_ret, resume_ret;
 static bool deep = true, busy_while_awdl_stops, scan_sticks;
 /* Alpha's stage registers at BAR + 8 and + 0xc: 2 is the running stage. */
@@ -97,6 +97,13 @@ static void netif_tx_disable(struct net_device *n) { (void)n; }
 static void cancel_work_sync(int *w) { (void)w; assert(!wifi.lock); }
 static void cancel_delayed_work_sync(int *w) { (void)w; assert(!wifi.lock); }
 static void dev_err(struct device *d, const char *fmt, ...) { (void)d; (void)fmt; }
+
+#define APPLE_SLEEP_RADIO_WAKE_WIFI 1
+static void apple_sleep_radio_wake_set(unsigned int mask, bool armed)
+{
+	assert(mask == APPLE_SLEEP_RADIO_WAKE_WIFI && armed && !wifi.lock);
+	radio_wakes++;
+}
 
 static void cancel_scan(struct centauri_wifi *w)
 {
@@ -162,7 +169,7 @@ static void reset(void)
 	wifi = (struct centauri_wifi){ .netdev = &netdev, .awdl = &awdl, .configured = true,
 				       .a.bar = (unsigned char *)bar_words };
 	awdl_suspends = awdl_resumes = host_power_calls = resumes = 0;
-	scan_cancels = recoveries = 0;
+	scan_cancels = recoveries = radio_wakes = 0;
 	host_power_ret = resume_ret = 0;
 	deep = true;
 	busy_while_awdl_stops = scan_sticks = false;
@@ -220,7 +227,8 @@ int main(void)
 	assert(centauri_wifi_suspend(&control) == 0);
 	assert(awdl_suspends == 1 && awdl_resumes == 0 && host_power_calls == 1);
 	assert(wifi.transport_paused && wifi.host_sleep_sent && wifi.transport_sleep_sent);
-	assert(!wifi.lock);
+	/* Without WoWLAN, Wi-Fi is not registered as a wake source. */
+	assert(radio_wakes == 0 && !wifi.lock);
 
 	/* Busy by the time AWDL has stopped: refused, and AWDL comes back. */
 	reset();
@@ -282,7 +290,7 @@ def main():
     source = (root / "drivers/net/wireless/apple/centauri/centauri_wifi.c").read_text()
     production = "\n\n".join(block(source, name) for name in
                               ("alpha_suspend_busy", "centauri_wifi_suspend_alpha",
-                               "centauri_wifi_suspend"))
+                               "centauri_wifi_wowlan_sleeping", "centauri_wifi_suspend"))
     if args.mutation:
         old, new, _ = MUTATIONS[args.mutation]
         if old not in production:
