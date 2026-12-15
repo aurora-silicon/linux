@@ -20,6 +20,18 @@ struct apple_mcc_test {
 	int restored_cold;
 };
 
+static void apple_mcc_test_set_enabled(struct apple_mcc *mcc, bool enabled)
+{
+	mcc->enabled = enabled;
+}
+
+static int apple_mcc_test_init(struct kunit *test)
+{
+	kunit_activate_static_stub(test, apple_mcc_set_enabled,
+				   apple_mcc_test_set_enabled);
+	return 0;
+}
+
 static int apple_mcc_test_disable_t8132(struct apple_mcc *mcc)
 {
 	struct kunit *test = kunit_get_current_test();
@@ -214,6 +226,7 @@ static void apple_mcc_test_t8132_dcs_pg(struct kunit *test)
 {
 	struct apple_mcc_test *ctx;
 	struct apple_mcc *mcc;
+	bool slc_before = apple_mcc_slc_enabled();
 	unsigned int ch;
 
 	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
@@ -287,6 +300,7 @@ static void apple_mcc_test_t8132_s2idle_slc(struct kunit *test)
 	struct apple_mcc_test *ctx;
 	struct apple_mcc *mcc;
 	suspend_state_t saved_target = pm_suspend_target_state;
+	bool slc_before = apple_mcc_slc_enabled();
 	unsigned int ch;
 
 	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
@@ -336,6 +350,7 @@ static void apple_mcc_test_t8132_s2idle_slc(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
 	KUNIT_EXPECT_EQ(test, ctx->t8132_enable_calls, 1U);
 	KUNIT_EXPECT_TRUE(test, mcc->enabled);
+	KUNIT_EXPECT_EQ(test, apple_mcc_slc_enabled(), slc_before);
 	KUNIT_EXPECT_FALSE(test, mcc->sleep_disabled);
 	KUNIT_EXPECT_FALSE(test, mcc->s2idle_disabled);
 	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07071100U);
@@ -368,6 +383,7 @@ static void apple_mcc_test_t8132_s2idle_slc(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_mcc_resume_noirq(mcc->dev), 0);
 	KUNIT_EXPECT_EQ(test, ctx->t8132_enable_calls, 1U);
 	KUNIT_EXPECT_TRUE(test, mcc->enabled);
+	KUNIT_EXPECT_EQ(test, apple_mcc_slc_enabled(), slc_before);
 
 	pm_suspend_target_state = saved_target;
 #endif
@@ -472,6 +488,7 @@ static void apple_mcc_test_t8132_hibernation_restore(struct kunit *test)
 #ifdef CONFIG_HIBERNATION
 	struct apple_mcc_test *ctx;
 	struct apple_mcc *mcc;
+	bool slc_before = apple_mcc_slc_enabled();
 	unsigned int ch;
 
 	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
@@ -515,6 +532,7 @@ static void apple_mcc_test_t8132_hibernation_restore(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_mcc_restore_noirq(mcc->dev), 0);
 	KUNIT_EXPECT_EQ(test, ctx->t8132_enable_calls, 1U);
 	KUNIT_EXPECT_TRUE(test, mcc->enabled);
+	KUNIT_EXPECT_EQ(test, apple_mcc_slc_enabled(), slc_before);
 	KUNIT_EXPECT_TRUE(test, mcc->dcs_pg_active);
 	for (ch = 0; ch < 4; ch++)
 		KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[ch], 0x07071100U);
@@ -543,6 +561,7 @@ static void apple_mcc_test_t8132_hibernation_restore(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_mcc_restore_noirq(mcc->dev), 0);
 	KUNIT_EXPECT_FALSE(test, mcc->dcs_pg_active);
 	KUNIT_EXPECT_EQ(test, ctx->dcs_ctl_val[0], 0x07070100U);
+	KUNIT_EXPECT_EQ(test, apple_mcc_slc_enabled(), slc_before);
 #endif
 }
 
@@ -561,6 +580,7 @@ static struct kunit_case apple_mcc_test_cases[] = {
 
 static struct kunit_suite apple_mcc_test_suite = {
 	.name = "apple-mcc",
+	.init = apple_mcc_test_init,
 	.test_cases = apple_mcc_test_cases,
 };
 

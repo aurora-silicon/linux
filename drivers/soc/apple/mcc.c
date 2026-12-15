@@ -494,6 +494,9 @@ static int apple_mcc_enable(struct apple_mcc *mcc)
 
 static void apple_mcc_set_enabled(struct apple_mcc *mcc, bool enabled)
 {
+#if IS_ENABLED(CONFIG_APPLE_MCC_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(apple_mcc_set_enabled, mcc, enabled);
+#endif
 	mcc->enabled = enabled;
 	if (mcc->slc_counted == enabled)
 		return;

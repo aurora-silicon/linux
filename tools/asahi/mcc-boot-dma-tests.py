@@ -362,6 +362,7 @@ if '--resume-after-detach' in sys.argv:
     PMCODE = PMCODE.replace(CLEAR, '}')
 MPRE = r"""
 #define __iomem
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define MCC_MAX_PLANES 64
 #define MCC_MAX_DCS_CH 8
 #define MCC_CACHE_WAYS 0x2800
