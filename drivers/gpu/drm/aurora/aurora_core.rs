@@ -7912,7 +7912,7 @@ mod tests {
             put_pod(&mut buf, off, r);
             ring::decode_packet(buf.get(..hsz + rsz).ok_or(EFAULT)?, lim, None).map(|_| ())
         };
-        /* Only Classic G16G advertises and admits depth-only ZLS control bit 0. */
+        /* Classic G15S and G16G advertise and admit depth-only ZLS control bit 0. */
         let zls_bit = u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
         let prior_bits =
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
@@ -7923,7 +7923,7 @@ mod tests {
                 | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT);
         eqs!(zls_bit => 1u64 << 21, zls_bit & prior_bits => 0);
         for spec in &chip::CHIPS {
-            let want = spec.is_classic() && spec.gpu_gen == 16 && spec.gpu_variant == 'G' as u32;
+            let want = spec.is_classic();
             eqs!(
                 spec.supports_zls_depth_only() => want,
                 ring::RenderLimits::of(spec).zls_depth_only => want,
@@ -7937,13 +7937,20 @@ mod tests {
             isp_scissor_base: 0x10_1000_1000, depth_base: 0x10_2000_0000, stencil_base: 0,
             zls_ctrl: 1 | (1 << 19), ..Default::default()
         };
-        /* Depth store, depth load, and depth load+store all admitted on G16G. */
-        for ctrl in [1 | (1 << 19), 1 | (1 << 15), 1 | (1 << 15) | (1 << 19)] {
-            let p = uapi::drm_aurora_pkt_render { zls_ctrl: ctrl, ..depth_only };
-            checks!(decode(&p, &g16g).is_ok());
+        /* Depth store, depth load, and depth load+store all admitted on G15S and G16G. */
+        for lim in [&g15s, &g16g] {
+            for ctrl in [1 | (1 << 19), 1 | (1 << 15), 1 | (1 << 15) | (1 << 19)] {
+                let p = uapi::drm_aurora_pkt_render { zls_ctrl: ctrl, ..depth_only };
+                checks!(decode(&p, lim).is_ok());
+            }
         }
-        /* G15S refuses bit 0 even with identical depth-only packet properties. */
-        eqs!(decode(&depth_only, &g15s).err() => Some(EINVAL));
+        /* G15S also refuses every depth-only precondition violation with EINVAL. */
+        eqs!(
+            decode(
+                &uapi::drm_aurora_pkt_render { sample_size_bytes: 4, ..depth_only },
+                &g15s
+            ).err() => Some(EINVAL)
+        );
         /* Every depth-only precondition violation is refused with EINVAL on G16G. */
         let bad: [&dyn Fn(&mut uapi::drm_aurora_pkt_render); 6] = [
             &|r| r.samples = 2, &|r| r.sample_size_bytes = 4, &|r| r.depth_base = 0,
