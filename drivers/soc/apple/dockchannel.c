@@ -722,6 +722,7 @@ static int dockchannel_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	device_enable_async_suspend(dev);
 	return 0;
 }
 

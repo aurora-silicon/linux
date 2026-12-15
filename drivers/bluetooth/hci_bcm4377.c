@@ -1543,6 +1543,26 @@ static int bcm4377_boot(struct bcm4377_data *bcm4377);
 static int bcm4377_setup_rti(struct bcm4377_data *bcm4377);
 static bool bcm4377_mmio_ready(struct pci_dev *pdev);
 
+static int bcm4377_reset_function(struct bcm4377_data *bcm4377, bool pci_locked)
+{
+	unsigned int tries;
+	int ret = -EAGAIN;
+
+	if (pci_locked)
+		return pci_reset_function_locked(bcm4377->pdev);
+
+	/* req_lock may be held; suspend and unbind take it under device_lock. */
+	for (tries = 0; tries < 50; tries++) {
+		if (READ_ONCE(bcm4377->removing))
+			return -ENODEV;
+		ret = pci_try_reset_function(bcm4377->pdev);
+		if (ret != -EAGAIN)
+			break;
+		usleep_range(1000, 2000);
+	}
+	return ret;
+}
+
 static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 {
 	int ret;
@@ -1589,10 +1609,7 @@ static int bcm4377_pci_reset(struct bcm4377_data *bcm4377)
 			goto out_irq;
 		}
 		WRITE_ONCE(bcm4377->own_reset, true);
-		if (bcm4377->reset_with_pci_lock)
-			ret = pci_reset_function_locked(bcm4377->pdev);
-		else
-			ret = pci_reset_function(bcm4377->pdev);
+		ret = bcm4377_reset_function(bcm4377, bcm4377->reset_with_pci_lock);
 		WRITE_ONCE(bcm4377->own_reset, false);
 		if (ret) {
 			dev_err(&bcm4377->pdev->dev,
@@ -3487,6 +3504,10 @@ static int bcm4377_recover_power_lost(struct bcm4377_data *bcm4377, bool pci_loc
 
 	WRITE_ONCE(bcm4377->power_lost_booting, true);
 	hci_req_sync_lock(hdev);
+	/* An intervening open may already have reset and booted the controller. */
+	if (!bcm4377->needs_reset)
+		goto unlock;
+
 	if (!bcm4377->rom_ready && !bcm4377->dma_window_base) {
 		ret = bcm4377_prepare_sleep_boot(bcm4377, pci_locked);
 		if (ret) {
@@ -3505,6 +3526,7 @@ static int bcm4377_recover_power_lost(struct bcm4377_data *bcm4377, bool pci_loc
 	if (test_bit(HCI_UP, &hdev->flags))
 		ret = hci_reset_dev_sync(hdev);
 	bcm4377->reset_with_pci_lock = false;
+unlock:
 	hci_req_sync_unlock(hdev);
 	WRITE_ONCE(bcm4377->power_lost_booting, false);
 	if (ret) {
@@ -3741,22 +3763,7 @@ static int bcm4377_prepare_sleep_boot(struct bcm4377_data *bcm4377, bool pci_loc
 	if (bcm4377->hw->disable_aspm)
 		bcm4377_disable_aspm(bcm4377);
 	WRITE_ONCE(bcm4377->own_reset, true);
-	if (pci_locked) {
-		ret = pci_reset_function_locked(pdev);
-	} else {
-		unsigned int tries;
-
-		for (tries = 0; tries < 50; tries++) {
-			if (READ_ONCE(bcm4377->removing)) {
-				ret = -ENODEV;
-				break;
-			}
-			ret = pci_try_reset_function(pdev);
-			if (ret != -EAGAIN)
-				break;
-			usleep_range(1000, 2000);
-		}
-	}
+	ret = bcm4377_reset_function(bcm4377, pci_locked);
 	WRITE_ONCE(bcm4377->own_reset, false);
 	if (ret)
 		goto out;
@@ -4166,7 +4173,6 @@ static struct pci_driver bcm4377_pci_driver = {
 	.probe = bcm4377_probe,
 	.err_handler = &bcm4377_err_handler,
 	.driver.pm = &bcm4377_ops,
-	.driver.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 };
 
 /*
