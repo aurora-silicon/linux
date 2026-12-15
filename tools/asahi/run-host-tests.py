@@ -1391,6 +1391,8 @@ ASAHI_TESTS = {
                                    'skip-warm-irq-hw'), []),
     'pcie-apple-storm-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-gated-count', 'no-stop-flag'), []),
+    'pcie-apple-phased-resume-tests.py': [([], PASS)]
+        + mutations('--mutation', ('unmask-before-link-up', 'skip-link-up-ack'), []),
     'pcie-apple-pwren-link-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-boot-trained-gpios',
                                    'wrong-reset-direction',
