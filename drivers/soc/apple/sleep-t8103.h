@@ -559,7 +559,8 @@ static struct t8103_sleep {
 	bool ans_saved_valid;
 	int ans_wake_err;
 	int gfx_wake_err;
-	/* Each coprocessor's t8103_asc_stop() result */
+	/* Each coprocessor's stop result */
+	bool pmp_bound;
 	u8 pmp_result, sio_result, dcp_result, dcpext_result;
 	/* The t8103_commit_off and t8103_cg_commit_off words found or taken off */
 	u16 commit_off, cg_commit_off;
@@ -580,6 +581,7 @@ static struct t8103_sleep {
 	/* The sources apple,wake-enable leaves on, by mask word */
 	u32 wanted[T8103_WAKE_WORDS];
 	struct platform_device *gpu;
+	struct platform_device *pmp;
 
 	/* As prepare_regs found them, for the wake */
 	bool saved;
@@ -1018,6 +1020,15 @@ static int t8103_sleep_map_regs(struct apple_sleep *s)
 	    devm_add_action_or_reset(s->dev, apple_sleep_put_device, &t->gpu->dev))
 		return -ENOMEM;
 
+	np = of_find_compatible_node(NULL, NULL, "apple,t8103-pmp");
+	if (np) {
+		t->pmp = of_find_device_by_node(np);
+		of_node_put(np);
+	}
+	if (t->pmp &&
+	    devm_add_action_or_reset(s->dev, apple_sleep_put_device, &t->pmp->dev))
+		return -ENOMEM;
+
 	/*
 	 * The AP pins' controller stays powered through the noirq phase: SEP answers its sleep
 	 * request at 0x85 only with the GPIO domain on, and the commit retains it.
@@ -1099,6 +1110,8 @@ static int t8103_sleep_begin(struct apple_sleep *s)
 	t->saved = false;
 	t->aic_masked = false;
 	t->sep_pg_cleared = false;
+	t->pmp_bound = false;
+	t->pmp_result = 0;
 	t->mux_timeouts = 0;
 	t->mux_wake_timeouts = 0;
 	t->gfx_wake_err = 0;
@@ -1309,11 +1322,35 @@ static u8 t8103_asc_stop(void __iomem *asc, void __iomem *m)
 	return result | BIT(2);
 }
 
+static bool t8103_should_keep_ddr(bool pmp_bound, u8 pmp_result,
+				  bool slp_ddr_crashed, bool slp_ddr_deep_once)
+{
+	if (slp_ddr_crashed || slp_ddr_deep_once)
+		return false;
+	if (pmp_bound && pmp_result == 7)
+		return false;
+	return true;
+}
+
 static void t8103_pmp_stop(struct apple_sleep *s)
 {
 	struct t8103_sleep *t = &t8103_sleep;
+	struct apple_sleep_coproc *pmp = t->pmp ? apple_sleep_coproc_find(&t->pmp->dev) : NULL;
 
-	t->pmp_result = t8103_asc_stop(t->pmp_asc, t->pmp_mbox);
+	if (pmp || (t->pmp && device_is_bound(&t->pmp->dev))) {
+		t->pmp_bound = true;
+		if (pmp && pmp->ready) {
+			apple_sleep_coproc_stop(s, pmp);
+			t->pmp_result = (!pmp->stop_ret && pmp->stopped &&
+					 !(readl(t->pmp_asc + T8103_ASC_CPU_CONTROL) &
+					   T8103_ASC_CPU_RUN)) ? 7 : 0;
+		} else {
+			t->pmp_result = 0;
+		}
+	} else {
+		t->pmp_bound = false;
+		t->pmp_result = t8103_asc_stop(t->pmp_asc, t->pmp_mbox);
+	}
 	t->sio_result = 0;
 	if (FIELD_GET(PS_ACTUAL, readl(s->ps + 0x1d0)))
 		t->sio_result = t8103_asc_stop(t->sio_asc, t->sio_mbox);
@@ -1722,8 +1759,9 @@ static void t8103_pre_smc_down(struct apple_sleep *s)
 	for (i = 1; i < ARRAY_SIZE(t8103_commit_off) - 1; i++) {
 		unsigned int b;
 
-		/* Keep PCIe tree domains powered across sleep. */
-		if (i >= T8103_COMMIT_OFF_APCIE_START)
+		/* Keep bound PMP/PMS SRAM and PCIe tree domains powered across sleep. */
+		if ((i == T8103_COMMIT_OFF_PMP && t->pmp_bound) ||
+		    i >= T8103_COMMIT_OFF_APCIE_START)
 			continue;
 		t->commit_saved[i] = readl(s->ps + t8103_commit_off[i]);
 		if (!sleep_ps_on(s, t8103_commit_off[i])) {
@@ -1807,16 +1845,15 @@ static void t8103_sleep_commit_regs(struct apple_sleep *s)
 	t8103_dcs_post_slc(s);
 
 	/*
-	 * E1: keep DRAM up through the sleep (SLP_DDR), unless a live
-	 * coprocessor crashed or this sleep goes deep. The T8103 wake path
-	 * assumes DRAM stayed live, so boards without a bound AOP (such as
-	 * J274 Mac mini) still need SLP_DDR set or the commit resets
-	 * immediately. Then every valid source masked but the wanted ones and
-	 * those the platform always leaves on.
+	 * E1: drop SLP_DDR to allow DRAM self-refresh once the bound T8103 PMP
+	 * driver stops cleanly (or on crash/deep_once); keep SLP_DDR raised on
+	 * unbound boards (e.g. without bootloader PMP handoff).
 	 */
 	t->wake_slp_ddr = readl(s->wake + T8103_WAKE_SLP_DDR);
 	t->wake_slp_ddr_changed = false;
-	if (!sleep_slp_ddr_crashed && !sleep_slp_ddr_deep_once) {
+	if (t8103_should_keep_ddr(t->pmp_bound, t->pmp_result,
+				  sleep_slp_ddr_crashed,
+				  sleep_slp_ddr_deep_once)) {
 		writel(t->wake_slp_ddr | T8103_WAKE_SLP_DDR_ON, s->wake + T8103_WAKE_SLP_DDR);
 		t->wake_slp_ddr_changed = true;
 	} else if (t->wake_slp_ddr & T8103_WAKE_SLP_DDR_ON) {
@@ -1868,24 +1905,32 @@ static void t8103_sleep_commit_regs(struct apple_sleep *s)
 	/* E6, E7: E cluster to 0 first, then P cluster to 0 */
 	writel(readl(s->ps + T8103_CLUSTER_E) & ~PS_TARGET, s->ps + T8103_CLUSTER_E);
 	writel(readl(s->ps + T8103_CLUSTER_P) & ~PS_TARGET, s->ps + T8103_CLUSTER_P);
-	/* Keep PCIe, SIO, and ANS2 domains in hardware-controlled state at commit. */
+	/* Keep bound PMP/PMS SRAM and PCIe, SIO, and ANS2 domains in hardware-controlled state. */
 	{
 		static const struct {
 			u32 off;
 			bool set_auto;
+			bool pmp_only;
 		} keep_tbl[] = {
-			{ 0x1a0, true  }, /* pcie_ref */
-			{ 0x348, false }, /* apcie */
-			{ 0x3e8, true  }, /* apcie_gp */
-			{ 0x1c0, true  }, /* sio_busif */
-			{ 0x1c8, true  }, /* sio */
-			{ 0x1d0, false }, /* sio_cpu */
-			{ 0x3f0, true  }, /* ans2 */
+			{ 0x3d8, true,  true  }, /* pmp */
+			{ 0x3e0, true,  true  }, /* pms_sram */
+			{ 0x1a0, true,  false }, /* pcie_ref */
+			{ 0x348, false, false }, /* apcie */
+			{ 0x3e8, true,  false }, /* apcie_gp */
+			{ 0x1c0, true,  false }, /* sio_busif */
+			{ 0x1c8, true,  false }, /* sio */
+			{ 0x1d0, false, false }, /* sio_cpu */
+			{ 0x3f0, true,  false }, /* ans2 */
 		};
 
 		for (i = 0; i < ARRAY_SIZE(keep_tbl); i++) {
-			void __iomem *reg = s->ps + keep_tbl[i].off;
-			u32 kv = readl(reg);
+			void __iomem *reg;
+			u32 kv;
+
+			if (keep_tbl[i].pmp_only && !t->pmp_bound)
+				continue;
+			reg = s->ps + keep_tbl[i].off;
+			kv = readl(reg);
 
 			if (FIELD_GET(PS_TARGET, kv) != 0xf) {
 				writel((kv & ~(PS_TARGET | PS_FLAGS | PS_AUTO_ENABLE)) | 0xf, reg);

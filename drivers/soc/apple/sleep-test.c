@@ -2015,6 +2015,22 @@ static void apple_sleep_test_t6031_ane(struct kunit *test)
 	unlock_system_sleep(flags);
 }
 
+static void apple_sleep_test_t8103_slp_ddr_policy(struct kunit *test)
+{
+	/* Unbound PMP keeps DRAM powered unless crashed or deep_once. */
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(false, 0, false, false));
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(false, 7, false, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(false, 0, true, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(false, 0, false, true));
+
+	/* Bound PMP drops SLP_DDR only when its commit stop succeeded. */
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(true, 0, false, false));
+	KUNIT_EXPECT_TRUE(test, t8103_should_keep_ddr(true, 3, false, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, 7, false, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, 0, true, false));
+	KUNIT_EXPECT_FALSE(test, t8103_should_keep_ddr(true, 0, false, true));
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6031_ane),
 	KUNIT_CASE(apple_sleep_test_adt_ps),
@@ -2022,6 +2038,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_ave_boot_cycle),
 	KUNIT_CASE(apple_sleep_test_t8103_commit_restore),
 	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),
+	KUNIT_CASE(apple_sleep_test_t8103_slp_ddr_policy),
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
 	KUNIT_CASE(apple_sleep_test_j716c_inventory),
