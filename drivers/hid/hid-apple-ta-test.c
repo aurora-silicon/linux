@@ -116,7 +116,26 @@ static void ta_bluetooth(struct kunit *test)
 	ta_negotiated_io(test, true);
 }
 
+static void ta_special_driver(struct kunit *test)
+{
+	const struct hid_device_id *id;
+	struct hid_device *hdev;
+
+	hdev = hid_allocate_device();
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hdev);
+	for (id = apple_ta_devices_id; id->bus; id++) {
+		hdev->bus = id->bus;
+		hdev->vendor = id->vendor;
+		hdev->product = id->product;
+		KUNIT_EXPECT_EQ_MSG(test,
+				    !!(hid_lookup_quirk(hdev) & HID_QUIRK_HAVE_SPECIAL_DRIVER),
+				    IS_ENABLED(CONFIG_HID_APPLE), "USB keyboard %04x", id->product);
+	}
+	hid_destroy_device(hdev);
+}
+
 static struct kunit_case ta_cases[] = {
+	KUNIT_CASE(ta_special_driver),
 	KUNIT_CASE(ta_usb),
 	KUNIT_CASE(ta_bluetooth),
 	{}
