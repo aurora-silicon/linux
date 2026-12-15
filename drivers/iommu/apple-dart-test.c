@@ -3539,6 +3539,32 @@ static void apple_dart_test_mtp_narrow_transition(struct kunit *test)
 				dart->hw->tcr_disabled);
 		KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, sid, 0)), 0U);
 	}
+
+	/*
+	 * Verify deep-sleep S2R restore: save narrowed registers, clobber hardware
+	 * back to boot-loader bypass, and confirm apple_dart_resume() restores
+	 * translation, remaps, and disabled unused streams cleanly.
+	 */
+	dev_set_drvdata(dart->dev, dart);
+	KUNIT_ASSERT_EQ(test, apple_dart_suspend(dart->dev), 0);
+	for (sid = 0; sid < dart->num_streams; sid++) {
+		writel(DART_T8110_TCR_BYPASS_DART, dart->regs + DART_TCR(dart, sid));
+		writel(0, dart->regs + DART_TTBR(dart, sid, 0));
+	}
+	KUNIT_ASSERT_EQ(test, apple_dart_resume(dart->dev), 0);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, 0, 0)),
+			DART_T8110_TTBR_VALID | 0x1234U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, 0)),
+			DART_T8110_TCR_TRANSLATE_ENABLE | DART_T8110_TCR_FOUR_LEVEL);
+	for (sid = 1; sid <= 3; sid++) {
+		KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, sid)),
+				DART_T8110_TCR_REMAP_ENABLE | FIELD_PREP(DART_T8110_TCR_REMAP, 0));
+	}
+	for (sid = 4; sid < dart->num_streams; sid++) {
+		KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TCR(dart, sid)),
+				dart->hw->tcr_disabled);
+		KUNIT_EXPECT_EQ(test, readl(dart->regs + DART_TTBR(dart, sid, 0)), 0U);
+	}
 }
 
 static struct kunit_case apple_dart_test_cases[] = {
