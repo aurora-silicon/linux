@@ -925,6 +925,8 @@ pub(crate) struct Vm {
     user_released: AtomicBool,
     #[pin]
     sksm_wn: SpinLock<WnTable>,
+    #[pin]
+    ts_vmaps: Mutex<KVec<Arc<crate::fence::TsVmap>>>,
     classic_render_mapped_pair: AtomicU32,
     #[pin]
     target_window: Mutex<VaArena>,
@@ -1051,6 +1053,7 @@ impl Vm {
                 asid_fence: AtomicU64::new(0),
                 user_released: AtomicBool::new(false),
                 sksm_wn <- new_spinlock!(WnTable::new()),
+                ts_vmaps <- new_mutex!(KVec::new()),
                 classic_render_mapped_pair: AtomicU32::new(u32::MAX),
                 target_window <- new_mutex!(VaArena::new(
                     target_arena_start(true),
@@ -1617,6 +1620,7 @@ impl Vm {
             (res, g.pt.keep_spare(freed))
         };
         self.free_reclaimed_l3(&mut freed_l3);
+        self.evict_ts_vmaps(&dropped);
         drop(dropped);
         stage(8, 0, Some(&res));
         res
@@ -3010,6 +3014,67 @@ impl Vm {
             }
         }
         Ok(())
+    }
+
+    fn evict_ts_vmaps(&self, dropped: &[ARef<AuroraBo>]) {
+        if dropped.is_empty() {
+            return;
+        }
+        let mut evicted: [Option<Arc<crate::fence::TsVmap>>; 8] = [const { None }; 8];
+        let mut n = 0usize;
+        {
+            let mut cache = self.ts_vmaps.lock();
+            let mut i = 0usize;
+            while i < cache.len() {
+                let raw = cache[i].bo_raw();
+                if dropped.iter().any(|bo| bo.as_raw() == raw) {
+                    let v = cache.swap_remove(i);
+                    if n < evicted.len() {
+                        evicted[n] = Some(v);
+                        n += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        drop(evicted);
+    }
+
+    /// Resolves a writable non-userptr timestamp VA to a cached persistent [`crate::fence::TsVmap`]
+    /// and BO byte offset, avoiding per-submit `gem_vmap`/`gem_vunmap` churn.
+    pub(crate) fn lookup_ts_vmap_at_va(
+        &self,
+        va: u64,
+    ) -> Result<Option<(Arc<crate::fence::TsVmap>, usize)>> {
+        const MAX_TS_VMAPS: usize = 8;
+        let Some((bo, off)) = self.lookup_bo_at_va(va) else {
+            return Ok(None);
+        };
+        let raw = bo.as_raw();
+        {
+            let cache = self.ts_vmaps.lock();
+            if let Some(hit) = cache.iter().find(|e| e.bo_raw() == raw) {
+                return Ok(Some((hit.clone(), off)));
+            }
+        }
+        let fresh = crate::fence::TsVmap::new(bo)?;
+        let mut evicted: Option<Arc<crate::fence::TsVmap>> = None;
+        let chosen = {
+            let mut cache = self.ts_vmaps.lock();
+            if let Some(hit) = cache.iter().find(|e| e.bo_raw() == raw) {
+                evicted = Some(fresh);
+                hit.clone()
+            } else {
+                if cache.len() >= MAX_TS_VMAPS {
+                    evicted = cache.remove(0).ok();
+                }
+                let _ = cache.push(fresh.clone(), GFP_KERNEL);
+                fresh
+            }
+        };
+        drop(evicted);
+        Ok(Some((chosen, off)))
     }
 
     pub(crate) fn lookup_bo_at_va(&self, va: u64) -> Option<(ARef<AuroraBo>, usize)> {

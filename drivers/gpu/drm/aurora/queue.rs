@@ -5235,8 +5235,8 @@ impl Queue {
         let mut out: KVec<TimestampWrite> = KVec::new();
         for (which, &va) in vas.iter().enumerate() {
             if va == 0 { continue; }
-            let (bo, off) = self.vm.lookup_bo_at_va(va).ok_or(EINVAL)?;
-            out.push(TimestampWrite::new(bo, off, which)?, GFP_KERNEL)?;
+            let (vmap, off) = self.vm.lookup_ts_vmap_at_va(va)?.ok_or(EINVAL)?;
+            out.push(TimestampWrite::from_vmap(vmap, off, which)?, GFP_KERNEL)?;
         }
         if out.is_empty() { Ok(None) } else { Ok(Some(TsDropNode::new(out)?)) }
     }
