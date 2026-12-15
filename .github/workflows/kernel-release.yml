@@ -5,9 +5,11 @@
 #   aurora-nightly  prerelease, daily from main when main moved since the last nightly
 #   v*              immutable stable release, built from a tag on main
 #
-# A running edge or nightly build always finishes and publishes; a newer one
-# waits, and only the newest waiting build is kept. Publishing never runs twice
-# at once for a channel and never moves a channel tag backwards.
+# For main-branch pushes (aurora-edge), superseded queued plan jobs cancel
+# immediately, while an active build always finishes and publishes with at
+# most one newest waiting build queued behind it (preventing merge-train
+# build starvation). Nightly builds behave the same way. Publishing never
+# runs twice at once for a channel and never moves a channel tag backwards.
 #
 # workflow_dispatch builds without publishing (publish: none) or publishes
 # one rolling channel by hand (publish: edge | nightly). Pull requests that
@@ -69,7 +71,16 @@ env:
 
 jobs:
   plan:
-    runs-on: ubuntu-slim
+    runs-on: >-
+      ${{ vars.AURORA_SELF_HOSTED == 'on' &&
+          github.repository == 'aurora-silicon/linux' &&
+          github.ref == 'refs/heads/main' &&
+          !endsWith(github.actor, '[bot]') &&
+          (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+          fromJSON('["self-hosted","aurora-buildbox-api","x64"]') || 'ubuntu-slim' }}
+    concurrency:
+      group: kernel-release-plan-${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     outputs:
       channel: ${{ steps.plan.outputs.channel }}
       sha: ${{ steps.plan.outputs.sha }}
@@ -103,10 +114,11 @@ jobs:
           *) echo "::error::unexpected trigger $EVENT $REF"; exit 1 ;;
           esac
           if [ "$channel" = nightly ]; then
-            sha=$(gh api "repos/$REPO/git/ref/heads/main" -q .object.sha)
-            # On a missing tag (the first nightly) gh api exits non-zero and
-            # prints the 404 body on stdout, so keep only a commit id.
-            last=$(gh api "repos/$REPO/git/ref/tags/aurora-nightly" -q .object.sha 2>/dev/null | grep -xE '[0-9a-f]{40}' || true)
+            api() { curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/$1"; }
+            sha=$(api "repos/$REPO/git/ref/heads/main" | jq -r '.object.sha // empty')
+            [ -n "$sha" ] || { echo "::error::cannot read refs/heads/main SHA"; exit 1; }
+            # On a missing tag (the first nightly) curl exits non-zero; keep only a commit id.
+            last=$(api "repos/$REPO/git/ref/tags/aurora-nightly" 2>/dev/null | jq -r '.object.sha // empty' | grep -xE '[0-9a-f]{40}' || true)
             if [ "$EVENT" = schedule ] && [ "$last" = "$sha" ]; then
               echo "main is still at the last nightly ($sha); nothing to build"
               build=false
@@ -147,8 +159,9 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
     runs-on: >-
       ${{ github.repository == 'aurora-silicon/linux' &&
-          (github.event_name != 'pull_request' ||
-           github.event.pull_request.head.repo.full_name == github.repository) &&
+          github.event_name != 'pull_request' &&
+          (needs.plan.outputs.channel == 'edge' || needs.plan.outputs.channel == 'nightly' ||
+           needs.plan.outputs.channel == 'stable') &&
           'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 345
     concurrency:
@@ -176,13 +189,11 @@ jobs:
           sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             bc bison flex libelf-dev libssl-dev libdw-dev zlib1g-dev cmake \
-            cpio kmod rsync zstd xz-utils python3 \
-            fakeroot libarchive-tools
-
-      - name: Install makepkg (for make pacman-pkg)
-        continue-on-error: true
-        # makepkg looks pacman up at start and exits without it.
-        run: sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 makepkg pacman-package-manager
+            ccache cpio kmod rsync zstd xz-utils python3 \
+            fakeroot libarchive-tools bsdextrautils makepkg pacman-package-manager
+          command -v hexdump
+          command -v makepkg
+          command -v pacman
 
       - name: Install Rust
         run: |
@@ -228,8 +239,21 @@ jobs:
           LIBCLANG_PATH="$tc/llvm/lib" cargo install --locked --root "$tc/bindgen" \
             bindgen-cli --version "$BINDGEN_VERSION"
 
+      # Restore only compiler objects. Each build still creates its own output
+      # tree and module signing key. Only successful main pushes seed later runs.
+      - name: Restore kernel compiler objects
+        id: objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/kernel-ccache
+          key: kernel-v1-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-${{ needs.plan.outputs.sha }}
+          restore-keys: kernel-v1-${{ runner.arch }}-${{ env.LLVM_SHA256 }}-
+
       - name: Build
         env:
+          KBUILD_CC: ccache clang
+          CCACHE_DIR: ${{ runner.temp }}/kernel-ccache
+          CCACHE_MAXSIZE: 2G
           LOCALVERSION: ${{ needs.plan.outputs.localversion }}
           PKGBASE: ${{ needs.plan.outputs.pkgbase }}
         run: |
@@ -238,7 +262,9 @@ jobs:
           export PATH="$tc/llvm/bin:$tc/pahole/bin:$tc/bindgen/bin:$PATH"
           export LD_LIBRARY_PATH="$tc/pahole/lib:$tc/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export LIBCLANG_PATH="$tc/llvm/lib"
+          ccache --zero-stats
           .github/scripts/kernel-release-build.sh "$RUNNER_TEMP/out" "$RUNNER_TEMP/dist" "$LOCALVERSION" "$PKGBASE"
+          ccache --show-stats
           df -h /
 
       - id: upload
@@ -248,6 +274,13 @@ jobs:
           path: ${{ runner.temp }}/dist/
           retention-days: 7
           compression-level: 0
+
+      - name: Save kernel compiler objects from main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.objects.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ runner.temp }}/kernel-ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
 
   smoke-shard:
     needs: [plan, build]
@@ -368,6 +401,11 @@ jobs:
           artifact-ids: ${{ needs.build.outputs.artifact || 'missing' }}
           path: dist
 
+      - name: Verify the downloaded release contents
+        env:
+          PKGBASE: ${{ needs.plan.outputs.pkgbase }}
+        run: bash .github/scripts/kernel-smoke-packages.sh dist "$PKGBASE"
+
       - name: Check shard logs against the built kernel
         shell: bash
         env:
@@ -448,7 +486,7 @@ jobs:
 
           Modules are signed with a key generated for this build only and discarded after it (certificate: \`module-signing-cert-$krel.der\`). These are not the lab-signed fleet kits.
 
-          Assets: \`Image-$krel.gz\`, \`modules-$krel.tar.zst\` (/lib/modules tree), \`dtbs-$krel.tar.zst\`, \`config-$krel\`, \`System.map-$krel\`, Arch packages (\`make pacman-pkg\`, when they built) and \`SHA256SUMS\`.
+          Assets: \`Image-$krel.gz\`, \`modules-$krel.tar.zst\` (/lib/modules tree), \`dtbs-$krel.tar.zst\`, \`config-$krel\`, \`System.map-$krel\`, Arch runtime and headers packages, and \`SHA256SUMS\`.
 
           Build: $RUN_URL
           EOF

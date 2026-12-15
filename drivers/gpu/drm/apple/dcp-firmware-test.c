@@ -762,7 +762,6 @@ static void dcp_ext_idle_audio_dma_pin(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, dcp);
 	dcp->dev = &dev;
 	dcp->hw = apple_dcp_hw_t8142_dcpext;
-	dcp->hw.s2r_untested = false;
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
 	dcp->v27_methods = iomfb_v27_methods("27.2.0");
 	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
@@ -1061,7 +1060,6 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 
 	/* s2r_ext suspend/resume keeps the failed DCP dark with domains off. */
 	dcp->hw = apple_dcp_hw_t8142_dcpext;
-	dcp->hw.s2r_untested = false;
 	dcp->rtk = (void *)1;
 	dcp->crashed = true;
 	dcp->s2r_fw_down = true;
@@ -1288,7 +1286,6 @@ static void dcp_test_legacy_wake_init(struct kunit *test,
 	ctx->disp_dart.init_name = "dcp-legacy-disp-dart";
 	ctx->dcp.dev = &ctx->dev;
 	ctx->dcp.hw = apple_dcp_hw_t8142_dcpext;
-	ctx->dcp.hw.s2r_untested = false;
 	ctx->dcp.rtk = (void *)1;
 	ctx->dcp.coproc_reg = coproc_reg;
 	ctx->dcp.s2r_dcp_dart = &ctx->dcp_dart;
@@ -1776,6 +1773,7 @@ static void dcp_h17p_external_refusal_disables_routes(struct kunit *test)
 		},
 	};
 	struct device_node *dcp_np, *route_np;
+	struct property *status;
 	unsigned int refs;
 
 	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, dcp_h17p_ext_route_test), 0);
@@ -1788,6 +1786,8 @@ static void dcp_h17p_external_refusal_disables_routes(struct kunit *test)
 	of_node_put_kunit(test, route_np);
 
 	KUNIT_ASSERT_TRUE(test, of_device_is_available(route_np));
+	status = of_find_property(route_np, "status", NULL);
+	KUNIT_ASSERT_NOT_NULL(test, status);
 	refs = kref_read(&route_np->kobj.kref);
 
 	pdev.dev.of_node = dcp_np;
@@ -1795,6 +1795,11 @@ static void dcp_h17p_external_refusal_disables_routes(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_platform_probe_pipe(&pdev), -ENODEV);
 	KUNIT_EXPECT_FALSE(test, of_device_is_available(route_np));
 	KUNIT_EXPECT_EQ(test, kref_read(&route_np->kobj.kref), refs);
+
+	/* The overlay owns the original status object and removes it by identity. */
+	if (of_find_property(route_np, "status", NULL) != status)
+		KUNIT_EXPECT_EQ(test, of_update_property(route_np, status), 0);
+	KUNIT_EXPECT_TRUE(test, of_device_is_available(route_np));
 }
 
 /*
@@ -1914,6 +1919,13 @@ static void dcp_firmware_27_t8140_external_profile(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, fx->dcp.hw.adopt_live_session);
 	KUNIT_EXPECT_TRUE(test, fx->dcp.hw.fw27_no_clock_ids);
 	KUNIT_EXPECT_TRUE(test, fx->dcp.hw.ext_failsafe);
+	KUNIT_EXPECT_EQ(test, fx->dcp.hw.dptx_endpoint, DPTX_ENDPOINT_V2);
+	KUNIT_EXPECT_EQ(test, fx->dcp.hw.dpavserv_endpoint, DPAVSERV_ENDPOINT_V2);
+	KUNIT_EXPECT_TRUE(test, fx->dcp.hw.dptx_controller);
+	KUNIT_EXPECT_TRUE(test, dcp_hw_is_h17p_external(&fx->dcp.hw));
+	KUNIT_EXPECT_TRUE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t8140_external));
+	KUNIT_EXPECT_FALSE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t8140));
+	KUNIT_EXPECT_FALSE(test, dcp_hw_is_h17p_external(&apple_dcp_hw_t6050_dcpext));
 	KUNIT_EXPECT_TRUE(test, dcp_s2r_ext_capable(&fx->dcp));
 	KUNIT_EXPECT_PTR_EQ(test, dcp_s2r_layout(&fx->dcp), &dcp_s2r_t8140_ext);
 
@@ -1932,6 +1944,58 @@ static void dcp_firmware_27_t8140_external_profile(struct kunit *test)
 			0x302828000ULL);
 }
 
+/*
+ * T6034 external display processors carry apple,t6034-dcpext ahead of
+ * apple,t6030-dcpext: they match the 14.7 native external path and admit
+ * the M3 Max 14.7 image UUID without admitting it on plain T6030 nodes.
+ */
+static void dcp_firmware_t6034_ext_admission(struct kunit *test)
+{
+	static const char t6030_ext[] = "apple,t6030-dcpext\0apple,dcpext";
+	static const char t6034_ext[] = "apple,t6034-dcpext\0apple,t6030-dcpext\0apple,dcpext";
+	static const char t6030_uuid[] = "DDF38191-93B3-324A-BC8F-643006F5AC82";
+	static const char m3_max_uuid[] = "F493F03E-CC40-3D89-9A08-5F259BA2B246";
+	static const char bad_uuid[] = "00000000-0000-0000-0000-000000000000";
+	__be32 compat_14_7[] = { cpu_to_be32(14), cpu_to_be32(7), 0 };
+	struct property props[] = {
+		{ .name = "apple,firmware-compat", .length = sizeof(compat_14_7),
+		  .value = compat_14_7, .next = &props[1] },
+		{ .name = "apple,firmware-uuid", .length = sizeof(m3_max_uuid),
+		  .value = (void *)m3_max_uuid, .next = &props[2] },
+		{ .name = "compatible", .length = sizeof(t6034_ext),
+		  .value = (void *)t6034_ext },
+	};
+	struct device_node node = { .properties = props };
+	struct device dev = {
+		.init_name = "dcp-t6034-ext-test",
+		.of_node = &node,
+		.driver = &apple_platform_driver.driver,
+	};
+
+	KUNIT_EXPECT_PTR_EQ(test, of_device_get_match_data(&dev), &apple_dcp_hw_t6030_dcpext);
+	KUNIT_EXPECT_EQ(test, dcp_check_firmware_version(&dev), DCP_FIRMWARE_V_14_7);
+	KUNIT_EXPECT_TRUE(test, dcp_ext_firmware_admitted(&node));
+
+	props[1].length = sizeof(t6030_uuid);
+	props[1].value = (void *)t6030_uuid;
+	KUNIT_EXPECT_TRUE(test, dcp_ext_firmware_admitted(&node));
+
+	props[1].length = sizeof(bad_uuid);
+	props[1].value = (void *)bad_uuid;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_firmware_admitted(&node));
+
+	/* Plain T6030 external nodes still admit only the T6030 image. */
+	props[2].length = sizeof(t6030_ext);
+	props[2].value = (void *)t6030_ext;
+	props[1].length = sizeof(m3_max_uuid);
+	props[1].value = (void *)m3_max_uuid;
+	KUNIT_EXPECT_FALSE(test, dcp_ext_firmware_admitted(&node));
+
+	props[1].length = sizeof(t6030_uuid);
+	props[1].value = (void *)t6030_uuid;
+	KUNIT_EXPECT_TRUE(test, dcp_ext_firmware_admitted(&node));
+}
+
 static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_13_5_compat),
 	KUNIT_CASE(dcp_firmware_xrgb_alpha_flags),
@@ -1945,6 +2009,7 @@ static struct kunit_case dcp_firmware_cases[] = {
 	KUNIT_CASE(dcp_firmware_t8132_per_node_handoff),
 #endif
 	KUNIT_CASE(dcp_firmware_27_t6030_boot_rate),
+	KUNIT_CASE(dcp_firmware_t6034_ext_admission),
 	KUNIT_CASE(dcp_typec_routes_available_children),
 	KUNIT_CASE(dcp_h17p_external_refusal_disables_routes),
 	KUNIT_CASE(dcp_ext_idle_s2r_disp_dart_gate),

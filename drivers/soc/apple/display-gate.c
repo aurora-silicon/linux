@@ -1622,15 +1622,32 @@ static int __init gate_ext_resolve(struct gate_ext *ext)
 		return -EINVAL;
 
 	/* Do not enable a CPU whose power ownership is not fully described. */
-	ext->cpu = gate_ps_parent(ext->dcp);
-	if (!gate_ps_dispext(ext->cpu, "cpu", &ext->index))
-		return -EINVAL;
-	ext->fe = gate_ps_parent(ext->cpu);
-	if (!gate_ps_dispext(ext->fe, "fe", &ext->index))
-		return -EINVAL;
-	ext->sys = gate_ps_parent(ext->fe);
-	if (!gate_ps_dispext(ext->sys, "sys", &ext->index))
-		return -EINVAL;
+	if (gate_soc->ps_chain[0] == PMP_PS_DISP_FE) {
+		/*
+		 * T6031/T6034: dispextN_fe is the child of dispextN_cpu, as
+		 * disp_fe is of disp_cpu, so the processor holds the front end
+		 * and with it all three states. Its DART and mailbox hold the CPU.
+		 */
+		ext->fe = gate_ps_parent(ext->dcp);
+		if (!gate_ps_dispext(ext->fe, "fe", &ext->index))
+			return -EINVAL;
+		ext->cpu = gate_ps_parent(ext->fe);
+		if (!gate_ps_dispext(ext->cpu, "cpu", &ext->index))
+			return -EINVAL;
+		ext->sys = gate_ps_parent(ext->cpu);
+		if (!gate_ps_dispext(ext->sys, "sys", &ext->index))
+			return -EINVAL;
+	} else {
+		ext->cpu = gate_ps_parent(ext->dcp);
+		if (!gate_ps_dispext(ext->cpu, "cpu", &ext->index))
+			return -EINVAL;
+		ext->fe = gate_ps_parent(ext->cpu);
+		if (!gate_ps_dispext(ext->fe, "fe", &ext->index))
+			return -EINVAL;
+		ext->sys = gate_ps_parent(ext->fe);
+		if (!gate_ps_dispext(ext->sys, "sys", &ext->index))
+			return -EINVAL;
+	}
 	for (i = 0; i < 2; i++) {
 		domain = gate_ps_parent(i ? ext->mbox : ext->dart);
 		of_node_put(domain);
@@ -2471,15 +2488,17 @@ static void __init gate_t8122_dcpext_one(struct device_node *np, struct device_n
 	if (!ret)
 		ret = of_changeset_update_prop_string(cs, mbox, "status", "okay");
 	/*
-	 * Enable each display crossbar. T8122 crossbars hold ps_atcN_usb (and
-	 * its parent ps_atcN_common) via runtime PM while an output is
-	 * selected; older crossbars without runtime PM keep ps_atcN_common on.
+	 * Enable each display crossbar. T8122 and T6031 crossbars hold
+	 * ps_atcN_usb (and its parent ps_atcN_common) via runtime PM while an
+	 * output is selected; older crossbars without runtime PM keep
+	 * ps_atcN_common on.
 	 */
 	for (i = 0; i < nxbar && !ret; i++) {
 		if (!gate_node_in(xbar, i, xbar[i]))
 			ret = of_changeset_update_prop_string(cs, xbar[i], "status", "okay");
 		if (!ret && !gate_node_in(common, i, common[i]) &&
 		    !of_device_is_compatible(xbar[i], "apple,t8122-display-crossbar") &&
+		    !of_device_is_compatible(xbar[i], "apple,t6031-display-crossbar") &&
 		    !of_property_read_bool(common[i], "apple,always-on"))
 			ret = of_changeset_add_prop_bool(cs, common[i], "apple,always-on");
 	}

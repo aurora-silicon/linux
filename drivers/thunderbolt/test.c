@@ -4824,7 +4824,7 @@ static void tb_test_dp_shared_rate_narrow_hbr3(struct kunit *test)
 	cm->regs[0][6][DP_REMOTE_CAP] = TB_TEST_CM_HBR3_X2;
 	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 8100U);
 
-	/* Active 4-lane HBR3 tunnel at 4 active lanes falls back to HBR2 re-link */
+	/* Active 4-lane HBR3 tunnel at 4 active lanes holds re-pair until DPRX settles */
 	tb_test_cm_dp_tunnel_put(a);
 	cm->regs[0][5][ADP_DP_CS_0] = 0;
 	cm->regs[1][13][ADP_DP_CS_0] = 0;
@@ -5634,6 +5634,135 @@ static void tb_test_path_discover_shorter(struct kunit *test)
 	tb_port_release_out_hopid(unlinked, 8);
 }
 
+static void tb_test_drom_parse_host_info(struct kunit *test)
+{
+	/* Synthetic v1 host DROM: 22-byte header + vendor "Apple Inc." + device "Host" */
+	u8 v1[] = {
+		0x00, /* uid_crc8 filled below */
+		0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, /* uid */
+		0x00, 0x00, 0x00, 0x00, /* data_crc32 */
+		0x01, /* rev 1 */
+		0x00, 0x00, /* data_len filled below */
+		0x01, 0x00, /* vendor 0x0001 */
+		0x0f, 0x00, /* device 0x000f */
+		0x01, 0x00, /* model_rev, eeprom_rev */
+		TB_TEST_DROM_GENERIC(13, 1), 'A', 'p', 'p', 'l', 'e', ' ', 'I', 'n', 'c', '.', 0,
+		TB_TEST_DROM_GENERIC(7, 2), 'H', 'o', 's', 't', 0,
+	};
+	/* Synthetic v0 host DROM with zero UID and trailing DT padding (as on T6050 DT) */
+	u8 v0[] = {
+		0xdb,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00,
+		0x00,
+		0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		TB_TEST_DROM_GENERIC(14, 1),
+		'A', 'p', 'p', 'l', 'e', ',', ' ', 'I', 'n', 'c', '.', 0,
+		TB_TEST_DROM_GENERIC(6, 2), 'i', 'O', 'S', 0,
+		0x00, 0x00, 0x00, /* trailing zero padding as in Apple DT */
+	};
+	struct tb_standby_host_info info = {};
+	char vendor[32] = "";
+	char device[32] = "";
+	u64 uid = 0;
+
+	v1[0] = tb_test_crc8(v1 + 1, 8);
+	v1[14] = sizeof(v1) - 13;
+	KUNIT_ASSERT_EQ(test, tb_drom_parse_host_info(v1, sizeof(v1), &uid, &info,
+						      vendor, sizeof(vendor),
+						      device, sizeof(device)), 0);
+	KUNIT_EXPECT_EQ(test, uid, 0x8877665544332211ULL);
+	KUNIT_EXPECT_EQ(test, info.vendor, (u16)0x0001);
+	KUNIT_EXPECT_EQ(test, info.device, (u16)0x000f);
+	KUNIT_EXPECT_STREQ(test, info.vendor_name, "Apple Inc.");
+	KUNIT_EXPECT_STREQ(test, info.device_name, "Host");
+
+	memset(&info, 0, sizeof(info));
+	uid = 0xdeadbeefULL;
+	v0[14] = sizeof(v0) - 3 - 13;
+	KUNIT_ASSERT_EQ(test, tb_drom_parse_host_info(v0, sizeof(v0), &uid, &info,
+						      vendor, sizeof(vendor),
+						      device, sizeof(device)), 0);
+	KUNIT_EXPECT_EQ(test, uid, 0ULL);
+	KUNIT_EXPECT_EQ(test, info.vendor, (u16)0);
+	KUNIT_EXPECT_EQ(test, info.device, (u16)0);
+	KUNIT_EXPECT_STREQ(test, info.vendor_name, "Apple, Inc.");
+	KUNIT_EXPECT_STREQ(test, info.device_name, "iOS");
+
+	/* Malformed or truncated DROM returns -EINVAL without OOB reads */
+	KUNIT_EXPECT_EQ(test, tb_drom_parse_host_info(v1, 8, &uid, &info,
+						      vendor, sizeof(vendor),
+						      device, sizeof(device)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_drom_parse_host_info(v1, sizeof(v1) - 1, &uid, &info,
+						      vendor, sizeof(vendor),
+						      device, sizeof(device)), -EINVAL);
+}
+
+static void tb_test_standby_domain_lifecycle(struct kunit *test)
+{
+	struct tb_standby_host_info info = {
+		.vendor = 0x0001,
+		.device = 0x000f,
+		.vendor_name = "Apple Inc.",
+		.device_name = "Host",
+		.generation = 4,
+		.usb4_major = 2,
+		.usb4_minor = 0,
+		.security_level = TB_SECURITY_USER,
+		.iommu_dma_protection = true,
+		.deauthorization = true,
+	};
+	struct tb_standby_domain *sd;
+	struct device *parent, *dom_dev, *host_dev;
+	char dom_name[16], host_name[16];
+	int idx;
+
+	uuid_gen(&info.uuid);
+	parent = kunit_device_register(test, "tb-test-standby-parent");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, parent);
+
+	sd = tb_standby_domain_add(parent, &info);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sd);
+
+	dom_dev = device_find_any_child(parent);
+	KUNIT_ASSERT_NOT_NULL(test, dom_dev);
+	KUNIT_EXPECT_STREQ(test, dom_dev->type->name, "thunderbolt_domain");
+	KUNIT_EXPECT_FALSE(test, tb_is_switch(dom_dev));
+	KUNIT_ASSERT_EQ(test, strncmp(dev_name(dom_dev), "domain", 6), 0);
+	KUNIT_ASSERT_EQ(test, kstrtoint(dev_name(dom_dev) + 6, 10, &idx), 0);
+	scnprintf(dom_name, sizeof(dom_name), "domain%d", idx);
+	scnprintf(host_name, sizeof(host_name), "%d-0", idx);
+
+	host_dev = device_find_any_child(dom_dev);
+	KUNIT_ASSERT_NOT_NULL(test, host_dev);
+	KUNIT_EXPECT_STREQ(test, dev_name(host_dev), host_name);
+	KUNIT_EXPECT_STREQ(test, host_dev->type->name, "thunderbolt_device");
+	KUNIT_EXPECT_FALSE(test, tb_is_switch(host_dev));
+
+	put_device(host_dev);
+	put_device(dom_dev);
+
+	tb_standby_domain_remove(sd);
+	KUNIT_EXPECT_NULL(test, bus_find_device_by_name(&tb_bus_type, NULL, dom_name));
+	KUNIT_EXPECT_NULL(test, bus_find_device_by_name(&tb_bus_type, NULL, host_name));
+
+	/*
+	 * Re-adding registers a fresh standby domain under the same parent. Its
+	 * index need not be the one just freed: with CONFIG_DEBUG_KOBJECT_RELEASE
+	 * the old domain's release (and its index) can still be pending here.
+	 */
+	sd = tb_standby_domain_add(parent, &info);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sd);
+	dom_dev = device_find_any_child(parent);
+	KUNIT_ASSERT_NOT_NULL(test, dom_dev);
+	KUNIT_EXPECT_STREQ(test, dom_dev->type->name, "thunderbolt_domain");
+	KUNIT_EXPECT_EQ(test, strncmp(dev_name(dom_dev), "domain", 6), 0);
+	put_device(dom_dev);
+	tb_standby_domain_remove(sd);
+	kunit_device_unregister(test, parent);
+}
+
 static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_apple_right_dpin_wiring),
 	KUNIT_CASE(tb_test_dp_reduce_bandwidth_shared),
@@ -5720,6 +5849,8 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_drom_entry_lengths),
 	KUNIT_CASE(tb_test_drom_product_descriptor),
 	KUNIT_CASE(tb_test_drom_header_size),
+	KUNIT_CASE(tb_test_drom_parse_host_info),
+	KUNIT_CASE(tb_test_standby_domain_lifecycle),
 	KUNIT_CASE(tb_test_dp_bandwidth_request_port),
 	KUNIT_CASE(tb_test_xdp_properties_progress),
 	KUNIT_CASE(tb_test_path_discover_out_port),

@@ -55,7 +55,6 @@
 #include <linux/panic_notifier.h>
 
 #define APPLE_ANS_BOOT_TIMEOUT	  USEC_PER_SEC
-#define APPLE_ANS_SLEEP_SHN_TIMEOUT USEC_PER_SEC
 /* RTKit handshake timeout for ANS, see apple_nvme_alloc() */
 #define APPLE_NVME_HANDSHAKE_TIMEOUT_MS 10000
 
@@ -256,6 +255,7 @@ struct apple_nvme_hw {
 	const struct apple_nvme_m5_policy *m5_sleep;
 	bool has_lsq_nvmmu;
 	bool has_queue_count;
+	blk_features_t ns_features;
 	bool has_separate_nvmmu;
 	/*
 	 * T6040: the linear submission queue doorbells are in the NVMMU block
@@ -2204,6 +2204,56 @@ static int apple_nvme_disable_locked(struct apple_nvme *anv, bool shutdown)
 		apple_nvme_quarantine(anv, ret);
 		return ret;
 	}
+	/*
+	 * If a refused M5 sleep issued CC.SHN through the separate NVMMU window,
+	 * verify the disable cleared that aperture too (or clear it explicitly if
+	 * the windows do not alias) before reprogramming queues. Bound any poll
+	 * to the rebuild owner's remaining deadline and honor owner fence abort.
+	 */
+	if (anv->m5.shn_issued) {
+		if (READ_ONCE(anv->m5.rebuild_aborted) || apple_nvme_m5_retained(anv))
+			return -EIO;
+		if (anv->mmio_nvmmu != anv->mmio_nvme) {
+			u32 cc = readl(anv->mmio_nvmmu + NVME_REG_CC);
+			u32 csts = readl(anv->mmio_nvmmu + NVME_REG_CSTS);
+
+			if ((cc & (NVME_CC_ENABLE | NVME_CC_SHN_MASK)) ||
+			    (csts & (NVME_CSTS_RDY | NVME_CSTS_SHST_MASK))) {
+				u64 timeout_us = APPLE_ANS_BOOT_TIMEOUT;
+
+				if (READ_ONCE(anv->m5.rebuild_active)) {
+					s64 left_us = ktime_us_delta(
+						READ_ONCE(anv->m5.rebuild_deadline),
+						ktime_get());
+					if (left_us <= 0)
+						return -ETIMEDOUT;
+					timeout_us = (u64)left_us;
+				}
+				writel(cc & ~(NVME_CC_ENABLE | NVME_CC_SHN_MASK),
+				       anv->mmio_nvmmu + NVME_REG_CC);
+				ret = readl_poll_timeout(anv->mmio_nvmmu + NVME_REG_CSTS, csts,
+					!(csts & (NVME_CSTS_RDY | NVME_CSTS_SHST_MASK)) ||
+					READ_ONCE(anv->m5.rebuild_aborted) ||
+					apple_nvme_m5_retained(anv),
+					USEC_PER_MSEC, timeout_us);
+				if (READ_ONCE(anv->m5.rebuild_aborted) ||
+				    apple_nvme_m5_retained(anv))
+					return -EIO;
+				cc = readl(anv->mmio_nvmmu + NVME_REG_CC);
+				if (ret || (cc & (NVME_CC_ENABLE | NVME_CC_SHN_MASK))) {
+					dev_err(anv->dev,
+						"NVMMU shutdown did not clear on reset: %d, CC %#x CSTS %#x\n",
+						ret, cc, csts);
+					apple_nvme_quarantine(anv, ret ?: -EIO);
+					return ret ?: -EIO;
+				}
+			}
+		}
+		anv->m5.shn_issued = false;
+		anv->m5.shn_done = false;
+	}
+	if (READ_ONCE(anv->m5.rebuild_aborted) || apple_nvme_m5_retained(anv))
+		return -EIO;
 
 	apple_nvme_reap_and_cancel(anv, true);
 	spin_lock_irqsave(&anv->lock, flags);
@@ -2790,16 +2840,30 @@ booted:
 
 rtkit_ready:
 	if (anv->hw->needs_ioq_registers &&
-	    (READ_ONCE(anv->removing) || READ_ONCE(anv->abort_reset))) {
+	    (READ_ONCE(anv->removing) || READ_ONCE(anv->abort_reset) ||
+	     READ_ONCE(anv->m5.rebuild_aborted) || apple_nvme_m5_retained(anv))) {
 		ret = -ECANCELED;
+		goto out;
+	}
+	if (anv->m5.shn_issued) {
+		dev_err(anv->dev, "refusing queue setup with unresolved M5 shutdown\n");
+		apple_nvme_quarantine(anv, -EIO);
+		ret = -EIO;
 		goto out;
 	}
 	anv->owns_rtkit = true;
 
 	ret = readl_poll_timeout(anv->mmio_nvme + APPLE_ANS_BOOT_STATUS,
 				 boot_status,
-				 boot_status == APPLE_ANS_BOOT_STATUS_OK,
+				 boot_status == APPLE_ANS_BOOT_STATUS_OK ||
+				 READ_ONCE(anv->m5.rebuild_aborted) ||
+				 apple_nvme_m5_retained(anv),
 				 USEC_PER_MSEC, APPLE_ANS_BOOT_TIMEOUT);
+	if (anv->hw->needs_ioq_registers &&
+	    (READ_ONCE(anv->m5.rebuild_aborted) || apple_nvme_m5_retained(anv))) {
+		ret = -ECANCELED;
+		goto out;
+	}
 	if (ret) {
 		dev_err(anv->dev, "ANS did not initialize");
 		goto out;
@@ -3675,6 +3739,7 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 	 * the same, so the block layer follows each FUA write with a flush.
 	 * The T6050 sleep checks for this quirk in ctrl.quirks.
 	 */
+	anv->ctrl.ns_features = anv->hw->ns_features;
 	ret = nvme_init_ctrl(&anv->ctrl, anv->dev, &nvme_ctrl_ops,
 			     NVME_QUIRK_SKIP_CID_GEN | NVME_QUIRK_IDENTIFY_CNS |
 			     NVME_QUIRK_ADMIN_PAGE_ALIGN | NVME_QUIRK_BROKEN_FUA |
@@ -4360,6 +4425,17 @@ static int apple_nvme_suspend(struct device *dev)
 	return ret;
 }
 
+/* Only T6050's firmware sleep, prepared at .suspend, does anything here. */
+static int apple_nvme_suspend_late(struct device *dev)
+{
+	struct apple_nvme *anv = dev_get_drvdata(dev);
+
+	if (anv->hw->m5_sleep && anv->m5.registered &&
+	    READ_ONCE(anv->m5.phase) == APPLE_M5_ANS_PREPARED)
+		return apple_nvme_m5_suspend_late(anv);
+	return 0;
+}
+
 /*
  * Hibernation restore on post-M4 through a boot. The machine cold-booted since .freeze:
  * the boot firmware restarted ANS, the boot stages kept it running, and the
@@ -4470,7 +4546,9 @@ static int apple_nvme_restore(struct device *dev)
 /*
  * freeze and poweroff disable the controller and keep the session, like
  * suspend; thaw (image not written) is a resume. Only restore differs. The
- * early resume restarts ANS only after a firmware-driven suspend idled it.
+ * late suspend sends T6050's firmware sleep notification only when .suspend
+ * prepared it, and the early resume restarts ANS only after a firmware-driven
+ * suspend idled it.
  */
 static const struct dev_pm_ops apple_nvme_pm_ops = {
 	.suspend = pm_sleep_ptr(apple_nvme_suspend),
@@ -4479,7 +4557,7 @@ static const struct dev_pm_ops apple_nvme_pm_ops = {
 	.thaw = pm_sleep_ptr(apple_nvme_resume),
 	.poweroff = pm_sleep_ptr(apple_nvme_suspend),
 	.restore = pm_sleep_ptr(apple_nvme_restore),
-	LATE_SYSTEM_SLEEP_PM_OPS(NULL, apple_nvme_resume_early)
+	LATE_SYSTEM_SLEEP_PM_OPS(apple_nvme_suspend_late, apple_nvme_resume_early)
 };
 
 static const struct apple_nvme_hw apple_nvme_t8015_hw = {
@@ -4489,6 +4567,7 @@ static const struct apple_nvme_hw apple_nvme_t8015_hw = {
 };
 
 static const struct apple_nvme_hw apple_nvme_t8103_hw = {
+	.ns_features = BLK_FEAT_INLINE_CRYPT_WRITES,
 	.has_lsq_nvmmu = true,
 	.has_queue_count = true,
 	.max_queue_depth = 64,
@@ -4594,9 +4673,8 @@ static const struct apple_nvme_hw apple_nvme_t8152_hw = {
 	.secure_reg_layout = true,
 	.shutdown_notify = true,
 	.max_queue_depth = 64,
-	/* Derived from T8142; opt-in via nvme_apple.sleep_untested=1 until verified live. */
+	/* Derived from T8142; verified across committed deep-sleep cycles on J873g. */
 	.sleep_traced = true,
-	.sleep_untested = true,
 	.sleep_epmap_last_mask = BIT(0),
 	.sleep_flush_max_nsid = 1,
 	.sleep_shn = NVME_CC_SHN_MASK,
@@ -4604,6 +4682,7 @@ static const struct apple_nvme_hw apple_nvme_t8152_hw = {
 
 static const struct of_device_id apple_nvme_of_match[] = {
 	{ .compatible = "apple,t6030-nvme-ans3", .data = &apple_nvme_t8122_hw },
+	{ .compatible = "apple,t6031-nvme-ans2", .data = &apple_nvme_t8122_hw },
 	{ .compatible = "apple,t6041-nvme-ans2", .data = &apple_nvme_t6040_hw },
 	{ .compatible = "apple,t6050-nvme-ans2", .data = &apple_nvme_t6050_hw },
 	{ .compatible = "apple,t8015-nvme-ans2", .data = &apple_nvme_t8015_hw },

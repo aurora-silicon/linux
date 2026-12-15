@@ -478,6 +478,7 @@ pub(crate) struct SimpleAllocator {
     vm: mmu::Vm,
     min_align: usize,
     cpu_maps: bool,
+    map_wc: bool,
 }
 
 impl SimpleAllocator {
@@ -505,7 +506,15 @@ impl SimpleAllocator {
             prot,
             min_align,
             cpu_maps,
+            map_wc: false,
         })
+    }
+
+    /// Map backing objects write-combined on the CPU (`MT_NORMAL_NC`).
+    #[allow(dead_code)]
+    pub(crate) fn with_wc(mut self, map_wc: bool) -> Self {
+        self.map_wc = map_wc;
+        self
     }
 }
 
@@ -535,7 +544,18 @@ impl Allocator for SimpleAllocator {
             offset
         );
 
-        let mut obj = crate::gem::new_kernel_object(&self.dev, size_aligned)?;
+        let mut obj = if self.map_wc {
+            crate::gem::new_kernel_object_wc(&self.dev, size_aligned)?
+        } else {
+            crate::gem::new_kernel_object(&self.dev, size_aligned)?
+        };
+        let mapping = obj.map_into_range(
+            &self.vm,
+            self.range.clone(),
+            self.min_align.max(mmu::UAT_PGSZ) as u64,
+            self.prot,
+            true,
+        )?;
         let p = obj.vmap()?.addr.cast::<u8>();
         if debug_enabled(DebugFlags::FillAllocations) {
             let obj_size = obj.size();
@@ -545,13 +565,6 @@ impl Allocator for SimpleAllocator {
                 }
             }
         }
-        let mapping = obj.map_into_range(
-            &self.vm,
-            self.range.clone(),
-            self.min_align.max(mmu::UAT_PGSZ) as u64,
-            self.prot,
-            true,
-        )?;
 
         let iova = mapping.iova();
 
@@ -773,6 +786,7 @@ pub(crate) struct HeapAllocator {
     min_align: usize,
     block_size: usize,
     cpu_maps: bool,
+    map_wc: bool,
     guard_nodes: KVec<mm::Node<HeapAllocatorInner, HeapAllocationInner>>,
     mm: mm::Allocator<HeapAllocatorInner, HeapAllocationInner>,
     name: CString,
@@ -828,6 +842,7 @@ impl HeapAllocator {
             min_align,
             block_size: block_size.max(min_align),
             cpu_maps,
+            map_wc: false,
             guard_nodes: KVec::new(),
             mm,
             name,
@@ -841,6 +856,15 @@ impl HeapAllocator {
                 None
             },
         })
+    }
+
+    /// Map kernel-VM backing blocks write-combined on the CPU (`MT_NORMAL_NC`) so
+    /// host writes never allocate WB cache lines or RFO-clobber adjacent firmware
+    /// words sharing a 64B/128B cache line.
+    #[allow(dead_code)]
+    pub(crate) fn with_wc(mut self, map_wc: bool) -> Self {
+        self.map_wc = map_wc;
+        self
     }
 
     /// Add a new backing block of the given size to this heap.
@@ -873,25 +897,26 @@ impl HeapAllocator {
 
         // A client VM's heap grows with what the client submits (scene buffers are sized
         // from its render targets), so its blocks count against that client's limit, like
-        // the client's own objects, and not as kernel memory.
+        // the client's own objects, and not as kernel memory. Map them write-combined (as
+        // G16/G17/G18 per-VM GPU heaps already do) so CPU zeroing on allocation and hole
+        // reuse never leaves dirty WB cache lines racing non-coherent GPU/firmware traffic.
         let (mut obj, charge) = match self.vm.memory_client() {
             Some(client) => {
                 let commit = crate::memacct::LEDGER.admit(client, size_aligned as u64)?;
-                let obj = crate::gem::new_kernel_object_user_charged(&self.dev, size_aligned)?;
+                let obj = crate::gem::new_kernel_object_wc_user_charged(&self.dev, size_aligned)?;
                 let charge = crate::memacct::Charge::user(commit, None);
                 charge.set_held(true);
                 (obj, Some(charge))
             }
-            None => (crate::gem::new_kernel_object(&self.dev, size_aligned)?, None),
+            None => (
+                if self.map_wc {
+                    crate::gem::new_kernel_object_wc(&self.dev, size_aligned)?
+                } else {
+                    crate::gem::new_kernel_object(&self.dev, size_aligned)?
+                },
+                None,
+            ),
         };
-        if self.cpu_maps && debug_enabled(DebugFlags::FillAllocations) {
-            let obj_size = obj.size();
-            if let Ok(vmap) = obj.vmap() {
-                for off in 0..obj_size {
-                    vmap.try_write8(0xde, off)?;
-                }
-            }
-        }
 
         let gpu_ptr = self.top;
         let mapping = obj
@@ -910,7 +935,15 @@ impl HeapAllocator {
             // Create virtual mapping here ahead of time so that the vmap() in
             // alloc_inner() does not take the the object's dma_resv lock while
             // the mm lock is locked. mmu::Vm requires the opposite lock order.
-            obj.vmap()?;
+            // Mapping after map_at() ensures dma_map_sgtable cleans fresh shmem
+            // pages before any write-combined CPU access.
+            let obj_size = obj.size();
+            let vmap = obj.vmap()?;
+            if debug_enabled(DebugFlags::FillAllocations) {
+                for off in 0..obj_size {
+                    vmap.try_write8(0xde, off)?;
+                }
+            }
         }
 
         self.mm
