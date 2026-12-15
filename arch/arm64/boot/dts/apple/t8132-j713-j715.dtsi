@@ -571,13 +571,23 @@
  * SWDF/SWUF can stay busy without end in CMD1 on the SN201202x Type-C PD
  * controllers (reproduced against a dual-role PD partner), wedging
  * subsequent SWSr/LOCK/SSPS commands with -EBUSY until controller reset.
+ *
+ * Tell all three port controllers (both USB-C ports and MagSafe 3) the
+ * system's power state around sleep (SSPS S3 at prepare, S0 at complete),
+ * matching the other Apple SoC families and t8132-j773g.
  */
 &hpm0 {
 	apple,no-data-role-swap;
+	apple,sleep-ssps;
 };
 
 &hpm1 {
 	apple,no-data-role-swap;
+	apple,sleep-ssps;
+};
+
+&hpm5 {
+	apple,sleep-ssps;
 };
 
 /*
