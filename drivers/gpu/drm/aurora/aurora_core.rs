@@ -9421,5 +9421,38 @@ mod tests {
         );
         eqs!(path => template::Path::Verified);
         checks!(ta_t2[..] == ta_f2[..], fs_t2[..] == fs_f2[..]);
+
+        /* /chosen/asahi,os-fw-version fallback parsing + HAL300 profile mapping. */
+        eqs!(
+            abi::parse_os_fw_version(b"27.2") => Some([27, 2, 0]),
+            abi::parse_os_fw_version(b"27.2\0trailing") => Some([27, 2, 0]),
+            abi::parse_os_fw_version(b"27.0") => Some([27, 0, 0]),
+            abi::parse_os_fw_version(b"27.3.1") => Some([27, 3, 1]),
+            abi::parse_os_fw_version(b"26.6.2\0") => Some([26, 6, 2]),
+            abi::parse_os_fw_version(b"") => None,
+            abi::parse_os_fw_version(b"\0") => None,
+            abi::parse_os_fw_version(b"27") => None,
+            abi::parse_os_fw_version(b"27.") => None,
+            abi::parse_os_fw_version(b".2") => None,
+            abi::parse_os_fw_version(b"27..2") => None,
+            abi::parse_os_fw_version(b"27.2.0.1") => None,
+            abi::parse_os_fw_version(b"27.2a") => None,
+            abi::parse_os_fw_version(b"12345.0") => None,
+        );
+        eqs!(
+            abi::hal300_profile_for_version([27, 0, 0]).abi_id => abi::FwAbiId::V27_0,
+            abi::hal300_profile_for_version([27, 1, 0]).abi_id => abi::FwAbiId::V27_0,
+            abi::hal300_profile_for_version([27, 2, 0]).abi_id => abi::FwAbiId::V27_2,
+            abi::hal300_profile_for_version([27, 3, 0]).abi_id => abi::FwAbiId::V27_3,
+            abi::hal300_profile_for_version([28, 0, 0]).abi_id => abi::FwAbiId::V27_3,
+        );
+
+        /* T8142 defers EP_FIRMWARE/EP_DOORBELL start until after EP_CRASHLOG buffer publication. */
+        checks!(
+            fw::sksm_j813_defer_eps(j813),
+            fw::sksm_j813_defer_eps(j704),
+            !fw::sksm_j813_defer_eps(ok!(chip::lookup_by_id(0x6050))),
+            !fw::sksm_j813_defer_eps(ok!(chip::lookup_by_id(0x8140))),
+        );
     }
 }

@@ -240,6 +240,11 @@ extern "C" {
         count: usize,
     ) -> c_int;
     fn aurora_shim_of_machine_is_compatible(compat: *const c_char) -> bool;
+    fn aurora_shim_of_read_chosen_string(
+        prop: *const c_char,
+        out: *mut u8,
+        max_len: usize,
+    ) -> c_int;
     fn aurora_shim_of_read_opps(
         dev: *mut bindings::device, freq_mhz: *mut u32, volt_mv: *mut u32, sram_mv: *mut u32,
         volt1_mv: *mut u32, sram1_mv: *mut u32, lanes_out: *mut u32, max_count: usize,
@@ -1364,6 +1369,12 @@ pub(crate) fn of_read_u64_array_exact(
 pub(crate) fn of_machine_is_compatible(compat: &CStr) -> bool {
     // SAFETY: `compat` is a valid NUL-terminated C string.
     unsafe { aurora_shim_of_machine_is_compatible(compat.as_char_ptr()) }
+}
+
+#[inline]
+pub(crate) fn of_read_chosen_string(prop: &CStr, out: &mut [u8]) -> i32 {
+    // SAFETY: `prop` is a valid NUL-terminated C string and `out` is valid for `out.len()` bytes.
+    unsafe { aurora_shim_of_read_chosen_string(prop.as_char_ptr(), out.as_mut_ptr(), out.len()) }
 }
 
 #[inline]

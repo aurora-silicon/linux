@@ -2135,6 +2135,13 @@ pub(crate) fn next_stamp_rescan_ns(step: &AtomicU32, lagging: bool, retired: boo
     STAMP_RESCAN_STEPS_NS[idx]
 }
 
+/// Whether an SKSM chip defers `EP_FIRMWARE`/`EP_DOORBELL` start until after `EP_CRASHLOG`
+/// log buffer publication (required on T8142/J813/J704).
+#[inline]
+pub(crate) const fn sksm_j813_defer_eps(spec: &ChipSpec) -> bool {
+    spec.is_j813_forms()
+}
+
 /// Wait-hint validity horizon in milliseconds: always short-horizon (`8 ms`) on
 /// submit, extended to `20 ms` while sustained feeder or GPU-bound work is active.
 #[inline]
@@ -4388,8 +4395,17 @@ impl Firmware {
         self.last_report_drain_ns.store(0, Ordering::Relaxed);
     }
 
+    fn start_sksm_eps(rtk: *mut bindings::apple_rtkit) -> Result {
+        // SAFETY: `rtk` is live.
+        unsafe {
+            to_result(bindings::apple_rtkit_start_ep(rtk, regs::EP_FIRMWARE))?;
+            to_result(bindings::apple_rtkit_start_ep(rtk, regs::EP_DOORBELL))
+        }
+    }
+
     fn start_sksm_asc(
         rtk: *mut bindings::apple_rtkit, mbox: *mut AppleMbox, asc: Option<&IoRegion>,
+        start_eps: bool,
     ) -> Result {
         // SAFETY: `rtk` is live.
         unsafe { bindings::apple_rtkit_set_recv_enabled(rtk, true) };
@@ -4400,30 +4416,30 @@ impl Firmware {
             asc.write32(regs::ASC_CPU_CONTROL, v | regs::ASC_CPU_RUN);
         }
         // SAFETY: `rtk` is live.
-        unsafe {
-            to_result(bindings::apple_rtkit_wake(rtk))?;
-            to_result(bindings::apple_rtkit_start_ep(rtk, regs::EP_FIRMWARE))?;
-            to_result(bindings::apple_rtkit_start_ep(rtk, regs::EP_DOORBELL))
+        unsafe { to_result(bindings::apple_rtkit_wake(rtk))? };
+        if start_eps {
+            Self::start_sksm_eps(rtk)?;
         }
+        Ok(())
     }
 
     fn boot_sksm(&self, topo: &Topology, opp: &OppTable, asc: &IoRegion) -> Result {
         let dual_asc = self.spec.has_flag(CHIP_F_DUAL_ASC);
         let await_ack = self.spec.has_flag(CHIP_F_SKSM_AWAIT_ACK);
-        let j813 = self.spec.is_j813_forms();
+        let j813 = sksm_j813_defer_eps(self.spec);
         self.sksm_preboot_hw_setup();
         let rtk_pri = self.init_rtkit_instance(0, false, false)?;
         let rtk_sec = dual_asc.then(|| self.init_rtkit_instance(1, true, false)).transpose()?;
         if j813 {
-            if let Some(sec) = rtk_sec { Self::start_sksm_asc(sec, self.mbox_sec, None)?; }
-            Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc))?;
+            if let Some(sec) = rtk_sec { Self::start_sksm_asc(sec, self.mbox_sec, None, false)?; }
+            Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc), false)?;
             if !self.sgx_base.is_null() && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64 {
                 self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x6, 0, false);
                 shim::dsb_sy();
             }
         } else {
-            Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc))?;
-            if let Some(sec) = rtk_sec { Self::start_sksm_asc(sec, self.mbox_sec, None)?; }
+            Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc), true)?;
+            if let Some(sec) = rtk_sec { Self::start_sksm_asc(sec, self.mbox_sec, None, true)?; }
         }
         /* 5. Adopt PublishedRoots L1[2] BEFORE allocating & mapping InitData */
         if self.spec.uat_mode == UatMode::PublishedRoots {
@@ -4472,17 +4488,25 @@ impl Firmware {
                 )
             }?;
             if let Some(sec) = rtk_sec {
+                Self::start_sksm_eps(sec)?;
                 self.send_sksm_initdata(sec, root_va + 0x8000, await_ack)?;
                 // SAFETY: `sec` is live during boot.
                 let _ = unsafe {
                     rtkit_send_raw(sec, regs::EP_DOORBELL, regs::RTKIT_MSG_POWER_ON_DONE)
                 };
             }
+            Self::start_sksm_eps(rtk_pri)?;
             self.send_sksm_initdata(rtk_pri, root_va, await_ack)?;
             // SAFETY: `rtk_pri` is live during boot.
             let _ = unsafe {
                 rtkit_send_raw(rtk_pri, regs::EP_DOORBELL, regs::RTKIT_MSG_POWER_ON_DONE)
             };
+            for rtk in [Some(rtk_pri), rtk_sec].into_iter().flatten() {
+                // SAFETY: both RTKit instances are live during boot.
+                let _ = unsafe {
+                    rtkit_send_raw(rtk, regs::EP_DOORBELL, regs::RTKIT_MSG_POWER_ON_DONE)
+                };
+            }
         } else {
             self.send_sksm_initdata(rtk_pri, root_va, await_ack)?;
             if is_v26b123 {

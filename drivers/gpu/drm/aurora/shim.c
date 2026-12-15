@@ -201,6 +201,8 @@ int aurora_shim_of_read_u32_array_exact(struct device *dev, const char *prop,
 int aurora_shim_of_read_u64_array_exact(struct device *dev, const char *prop,
 					u64 *out, size_t count);
 bool aurora_shim_of_machine_is_compatible(const char *compat);
+int aurora_shim_of_read_chosen_string(const char *prop, char *out,
+				      size_t max_len);
 struct aurora_clpc_ctx;
 int aurora_shim_of_read_opps(struct device *dev, u32 *freq_mhz, u32 *volt_mv,
 			     u32 *sram_mv, u32 *volt1_mv, u32 *sram1_mv,
@@ -528,7 +530,11 @@ int aurora_shim_of_mem_region(struct device *dev, const char *name,
 
 void *aurora_shim_memremap(u64 phys, size_t size, bool is_wb)
 {
-	return memremap(phys, size, is_wb ? MEMREMAP_WB : MEMREMAP_WC);
+	unsigned long flags = is_wb ? MEMREMAP_WB : MEMREMAP_WC;
+
+	if (!is_wb && pfn_valid(phys >> PAGE_SHIFT))
+		flags = MEMREMAP_WB;
+	return memremap(phys, size, flags);
 }
 
 void aurora_shim_mem_unmap(void *cpu, bool is_wb)
@@ -2602,6 +2608,26 @@ int aurora_shim_of_read_u64_array_exact(struct device *dev, const char *prop,
 bool aurora_shim_of_machine_is_compatible(const char *compat)
 {
 	return compat && of_machine_is_compatible(compat);
+}
+
+int aurora_shim_of_read_chosen_string(const char *prop, char *out,
+				      size_t max_len)
+{
+	const char *val = NULL;
+	int ret;
+
+	if (!prop || !out || !max_len)
+		return -EINVAL;
+	if (!of_chosen)
+		return -ENOENT;
+	ret = of_property_read_string(of_chosen, prop, &val);
+	if (ret)
+		return ret;
+	if (!val || !*val)
+		return -ENOENT;
+	if (strscpy(out, val, max_len) < 0)
+		return -E2BIG;
+	return 0;
 }
 
 int aurora_shim_of_read_opps(struct device *dev, u32 *freq_mhz, u32 *volt_mv,
