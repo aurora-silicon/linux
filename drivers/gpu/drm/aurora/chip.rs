@@ -821,6 +821,13 @@ impl ChipSpec {
         matches!(self.classic_abi, ClassicWireAbi::G16)
     }
 
+    /// Classic G16G supports depth-only ZLS control bit 0 (`drm/asahi` `g16/hw.rs`
+    /// `supports_zls_depth_only`). Classic G15 shares the backend without this mode.
+    #[inline]
+    pub(crate) const fn supports_zls_depth_only(&self) -> bool {
+        self.is_classic() && self.gpu_gen == 16 && self.gpu_variant == 'G' as u32
+    }
+
     #[inline]
     pub(crate) const fn is_multicluster_host_block(&self) -> bool {
         matches!(self.host_block, HostBlockMode::MultiCluster3)
