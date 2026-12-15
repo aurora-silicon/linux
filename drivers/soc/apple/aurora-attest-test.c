@@ -305,6 +305,19 @@ static void aurora_attest_test_fail_closed_and_always_close(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, bounce);
 	KUNIT_ASSERT_NOT_NULL(test, raw);
 
+	/* All-zero challenge N must be rejected before issuing BEGIN. */
+	{
+		static const u8 zero_nonce[AURORA_ATTEST_NONCE_LEN];
+		u32 zero_len = 0;
+
+		init_mock_adev(test, &adev, &m, bounce);
+		KUNIT_ASSERT_EQ(test, aurora_attest_query_info(&adev), 0);
+		KUNIT_EXPECT_EQ(test, aurora_attest_collect_raw(&adev, zero_nonce, raw, &zero_len),
+				-EINVAL);
+		KUNIT_EXPECT_EQ(test, m.close_count, 0U);
+		KUNIT_EXPECT_EQ(test, m.active_tx, 0ULL);
+	}
+
 	for (i = 0; i < ARRAY_SIZE(cases); i++) {
 		unsigned int want_close = cases[i].expect_close;
 		u32 raw_len = 0;

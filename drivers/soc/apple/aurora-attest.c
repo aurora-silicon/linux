@@ -228,6 +228,10 @@ static int aurora_attest_collect_raw(struct aurora_attest_dev *adev,
 	u32 offset = 0;
 	int ret;
 
+	/* Reject an all-zero challenge N before trapping to EL2. */
+	if (!memchr_inv(nonce, 0, AURORA_ATTEST_NONCE_LEN))
+		return -EINVAL;
+
 	/* Prepare clean BEGIN snapshot on the 16 KiB coherent bounce page. */
 	memset(adev->bounce, 0, AURORA_ATTEST_PAGE_SIZE);
 	hdr->magic = cpu_to_le32(AURORA_ATTEST_MAGIC);
