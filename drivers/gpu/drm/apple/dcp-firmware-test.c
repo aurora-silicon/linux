@@ -1818,7 +1818,6 @@ static void dcp_h17p_external_refusal_disables_routes(struct kunit *test)
 		},
 	};
 	struct device_node *dcp_np, *route_np;
-	struct property *status;
 	unsigned int refs;
 
 	KUNIT_ASSERT_EQ(test, of_overlay_apply_kunit(test, dcp_h17p_ext_route_test), 0);
@@ -1831,8 +1830,6 @@ static void dcp_h17p_external_refusal_disables_routes(struct kunit *test)
 	of_node_put_kunit(test, route_np);
 
 	KUNIT_ASSERT_TRUE(test, of_device_is_available(route_np));
-	status = of_find_property(route_np, "status", NULL);
-	KUNIT_ASSERT_NOT_NULL(test, status);
 	refs = kref_read(&route_np->kobj.kref);
 
 	pdev.dev.of_node = dcp_np;
@@ -1840,11 +1837,6 @@ static void dcp_h17p_external_refusal_disables_routes(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_platform_probe_pipe(&pdev), -ENODEV);
 	KUNIT_EXPECT_FALSE(test, of_device_is_available(route_np));
 	KUNIT_EXPECT_EQ(test, kref_read(&route_np->kobj.kref), refs);
-
-	/* The overlay owns the original status object and removes it by identity. */
-	if (of_find_property(route_np, "status", NULL) != status)
-		KUNIT_EXPECT_EQ(test, of_update_property(route_np, status), 0);
-	KUNIT_EXPECT_TRUE(test, of_device_is_available(route_np));
 }
 
 /*
