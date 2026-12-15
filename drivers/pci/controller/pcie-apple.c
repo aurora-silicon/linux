@@ -3102,6 +3102,15 @@ static int apple_pcie_t6050_cold_train(struct apple_pcie_port *port)
 }
 
 /*
+ * PCIe Base Spec 5.3.3.2.1 bounds PME_TO_Ack at 10 ms, and apple-sleep uses
+ * 5 ms (APCIE_PORT_STOP_US) for PME_Turn_Off and L2 entry. Keep a 25 ms bound
+ * here so endpoints that enter L2 have ample margin while endpoints that never
+ * reach L2 (such as N1 on T6050) do not stall every reboot, shutdown, or sleep
+ * for 500 ms.
+ */
+#define PORT_T6050_L2_TIMEOUT_US	25000
+
+/*
  * PME_Turn_Off, then wait for L2: the clock gate disabled, the message sent, and the
  * link reported in L2. Both waits are made even when the first fails (the N1 may
  * clear the send bit and never reach L2, as under macOS); the first error is returned.
@@ -3115,9 +3124,9 @@ static int apple_pcie_t6050_port_l2(struct apple_pcie_port *port)
 	apple_pcie_port_writel(port, PORT_PME_TURN_OFF_SEND | PORT_PME_TURN_OFF_BIT4,
 			       PORT_PME_TURN_OFF);
 	ret = apple_pcie_t6050_wait(port, port->base, PORT_PME_TURN_OFF, PORT_PME_TURN_OFF_SEND,
-				    0, 500000);
+				    0, PORT_T6050_L2_TIMEOUT_US);
 	ret2 = apple_pcie_t6050_wait(port, port->base, PORT_LINKSTS, PORT_LINKSTS_L2,
-				     PORT_LINKSTS_L2, 500000);
+				     PORT_LINKSTS_L2, PORT_T6050_L2_TIMEOUT_US);
 	return ret ?: ret2;
 }
 
