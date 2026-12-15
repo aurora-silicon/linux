@@ -545,6 +545,7 @@ struct sio_data {
 	bool rtk_shutdown_failed;
 	bool firmware_only;
 	bool commit_registered;
+	bool commit_stop_registered;
 	bool tables_mismatch;
 	const struct sio_dma_arrays *arrays;
 	u32 fifo_threshold;

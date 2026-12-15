@@ -1063,6 +1063,7 @@ static int ave_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_pm;
 	ave_debugfs_init(ave);
+	device_enable_async_suspend(dev);
 	return 0;
 
 err_pm:
