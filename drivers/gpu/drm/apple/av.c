@@ -1416,7 +1416,9 @@ void av_service_connect(struct apple_dcp *dcp)
 	 * is opened by its own connect.
 	 */
 	{
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 		bool wake_gen = false;
+#endif
 
 		scoped_guard(mutex, &asrv->plug_lock) {
 			if (av_audiosrv_published(asrv, service)) {
@@ -1425,7 +1427,9 @@ void av_service_connect(struct apple_dcp *dcp)
 				WRITE_ONCE(asrv->is_open, true);
 				if (asrv->audio_dev)
 					dcpaud_connect(asrv->audio_dev, asrv->plugged);
+#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
 				wake_gen = true;
+#endif
 			}
 		}
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
