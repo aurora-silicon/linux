@@ -34,6 +34,8 @@ int sep_kunit_rearm_read(unsigned long arg);
 #define SK_SEAL _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x26, 2384)
 #define SK_UNSEAL _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x27, 2384)
 #define SK_ATTEST _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x2b, 6752)
+#define SK_SYSKEY_PUB _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x2c, 152)
+#define SK_SYSKEY_CERT _IOC(_IOC_READ | _IOC_WRITE, SK_MAGIC, 0x2d, 4192)
 
 #define SK_HANDLE_MAX 2048
 #define SK_SECRET_MAX 64
@@ -58,6 +60,9 @@ int sep_kunit_rearm_read(unsigned long arg);
 #define ATTEST_DATA_LEN 20
 #define ATTEST_RESERVED 28
 #define ATTEST_HANDLE 32
+#define SYSKEY_SKT 4
+#define SYSKEY_SKG 8
+#define SYSKEY_CERT_SALT_LEN 12
 
 /* /dev/sep-bio session ioctls (bio.rs). */
 #define SB_GET_INFO _IOC(_IOC_READ, SK_MAGIC, 0x01, 32)
@@ -152,13 +157,22 @@ static void *sep_request(struct kunit *test, unsigned int cmd, u8 hflags)
 		put_unaligned_le32(32, r + ATTEST_SALT_LEN);
 		put_unaligned_le32(0, r + ATTEST_DATA_LEN);
 		break;
+	case SK_SYSKEY_PUB:
+		put_unaligned_le32(9, r + SYSKEY_SKT); /* DAK */
+		put_unaligned_le32(2, r + SYSKEY_SKG); /* committed */
+		break;
+	case SK_SYSKEY_CERT:
+		put_unaligned_le32(2, r + SYSKEY_SKT); /* UIK */
+		put_unaligned_le32(2, r + SYSKEY_SKG); /* committed */
+		put_unaligned_le32(32, r + SYSKEY_CERT_SALT_LEN);
+		break;
 	}
 	return r;
 }
 
 static const unsigned int sep_key_cmds[] = {
 	SK_INFO, SK_CREATE, SK_SIGN, SK_PUBLIC, SK_SELFTEST, SK_CANCEL,
-	SK_SEAL, SK_UNSEAL, SK_ATTEST,
+	SK_SEAL, SK_UNSEAL, SK_ATTEST, SK_SYSKEY_PUB, SK_SYSKEY_CERT,
 };
 
 static bool sep_key_reads(unsigned int cmd)
