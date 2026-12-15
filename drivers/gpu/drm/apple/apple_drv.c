@@ -3137,16 +3137,13 @@ err:
 }
 
 /*
- * The J713 and T8152 (J804) loaders describe the boot framebuffer only as a
- * simple-framebuffer node; their display subsystem has no "framebuffer" memory
- * region.  Take the aperture from the single available simple-framebuffer.
+ * When the display subsystem has no "framebuffer" memory region, the boot
+ * loader described the boot framebuffer only as a simple-framebuffer node;
+ * take the aperture from that single available simple-framebuffer.
  */
 static bool apple_boot_fb_only(struct device *dev)
 {
-	return (of_device_is_compatible(dev->of_node, "apple,t8132-display-subsystem") ||
-		of_device_is_compatible(dev->of_node, "apple,t8132-display-diagnostics") ||
-		of_device_is_compatible(dev->of_node, "apple,t8152-display-subsystem")) &&
-	       of_property_match_string(dev->of_node, "memory-region-names",
+	return of_property_match_string(dev->of_node, "memory-region-names",
 					"framebuffer") < 0;
 }
 
