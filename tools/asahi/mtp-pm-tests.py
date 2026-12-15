@@ -126,6 +126,9 @@ static u16 magicmouse_haptic_threshold(unsigned configured, bool explicit, enum 
 static void magicmouse_haptic_motion_reset(struct magicmouse_haptic_motion *state) {
     memset(state, 0, sizeof(*state));
 }
+static void magicmouse_haptic_motion_reanchor(struct magicmouse_haptic_motion *state) {
+    state->press_boost_permille = 0;
+}
 static u32 magicmouse_haptic_effective_press_threshold(u16 press_thr, const struct magicmouse_haptic_motion *state) {
     if (!press_thr || !state || !state->press_boost_permille)
         return press_thr;
