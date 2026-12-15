@@ -1786,7 +1786,7 @@ static void apple_pmp_start_work(struct work_struct *work)
 	deadline = jiffies + msecs_to_jiffies(timing->bind);
 	while (!st->ops->bound(st) && time_before(jiffies, deadline) &&
 	       !apple_pmp_start_stopping(st))
-		msleep(50);
+		usleep_range(5000, 10000);
 	if (apple_pmp_start_stopping(st))
 		return;
 	if (!st->ops->bound(st)) {
@@ -1812,7 +1812,7 @@ static void apple_pmp_start_work(struct work_struct *work)
 		}
 		if (status == PMP_REPORT_READY || apple_pmp_start_stopping(st))
 			break;
-		msleep(50);
+		usleep_range(5000, 10000);
 	} while (time_before(jiffies, deadline));
 	if (status == PMP_REPORT_READY && apple_pmp_report_fw_valid(rep)) {
 		deadline = jiffies + msecs_to_jiffies(timing->ack);
@@ -1829,7 +1829,7 @@ static void apple_pmp_start_work(struct work_struct *work)
 			if ((ack & st->startup_ack) == st->startup_ack ||
 			    apple_pmp_start_stopping(st))
 				break;
-			msleep(20);
+			usleep_range(5000, 10000);
 		} while (time_before(jiffies, deadline));
 	}
 	if (apple_pmp_start_stopping(st))
