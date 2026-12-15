@@ -3051,9 +3051,9 @@ impl SksmPoolLayout {
     /// free-list state, as stock `write_pages` does when a compute pool's backing changes.
     fn reinstall_m5(&self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj) {
         let mut completed = [0u8; 8];
+        fl_ctrl.sync_for_cpu(0x40, 64);
         // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `0x74 + 8` is inside its first 0x100.
         unsafe {
-            shim::flush_inval_range(fl_ctrl.cpu.add(0x40), 64);
             core::ptr::copy_nonoverlapping(fl_ctrl.cpu.add(0x74), completed.as_mut_ptr(), 8);
         }
         self.reinstall_m5_completed(fw, fl_slot, fl_ctrl, fl_state, completed);
@@ -3085,9 +3085,9 @@ impl SksmPoolLayout {
     /// (`ComputePool::initialize_control`, g17/freelist.rs:1190-1220, 1279-1285).
     fn reinstall_g17p(&self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj) {
         let mut completed = [0u8; 8];
+        fl_ctrl.sync_for_cpu(0x40, 64);
         // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `0x54 + 8` is inside its first 0x80.
         unsafe {
-            shim::flush_inval_range(fl_ctrl.cpu.add(0x40), 64);
             core::ptr::copy_nonoverlapping(fl_ctrl.cpu.add(0x54), completed.as_mut_ptr(), 8);
         }
         self.reinstall_g17p_completed(fw, fl_slot, fl_ctrl, fl_state, completed);
@@ -4428,10 +4428,10 @@ impl SksmComputeGraph {
             pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
         } else {
             let mut submitted = [0u8; 8];
+            self.fl_state.sync_for_cpu(0, 64);
             // SAFETY: `fl_state` is a 16 KiB coherent DMA page; the host submitted counter is
             // its first u64, little endian.
             unsafe {
-                shim::flush_inval_range(self.fl_state.cpu, 64);
                 core::ptr::copy_nonoverlapping(self.fl_state.cpu, submitted.as_mut_ptr(), 8);
             }
             pool.reinstall_g17p_completed(
@@ -5017,9 +5017,9 @@ impl SksmComputeGraph {
         let completed_off = if self.is_m5 { 0x74 } else { 0x54 };
         let read_completed = || -> [u8; 8] {
             let mut bytes = [0u8; 8];
+            self.fl_ctrl.sync_for_cpu(0x40, 64);
             // SAFETY: `fl_ctrl` is a 16 KiB coherent DMA page; `completed_off + 8 <= 0x80`.
             unsafe {
-                shim::flush_inval_range(self.fl_ctrl.cpu.add(0x40), 64);
                 let ptr = self.fl_ctrl.cpu.add(completed_off);
                 for (i, b) in bytes.iter_mut().enumerate() {
                     *b = core::ptr::read_volatile(ptr.add(i));
@@ -5027,9 +5027,9 @@ impl SksmComputeGraph {
             }
             bytes
         };
+        self.fl_state.sync_for_cpu(0, 64);
         // SAFETY: `fl_state` is a 16 KiB coherent DMA page; offset 0 holds the u64 submitted count.
         let submitted = unsafe {
-            shim::flush_inval_range(self.fl_state.cpu, 64);
             u64::from_le(core::ptr::read_volatile(self.fl_state.cpu.cast::<u64>()))
         };
         core::sync::atomic::fence(Ordering::Acquire);
@@ -5047,9 +5047,9 @@ impl SksmComputeGraph {
 
     /// Firmware consumed every item published on the queue (its done and read cursors).
     fn items_consumed(&self) -> bool {
+        self.graph.sync_for_cpu(SKSM_GRAPH_CURSORS_OFF, 0x80);
         // SAFETY: `SKSM_GRAPH_CURSORS_OFF + 0x80 <= 0xc000`.
         unsafe {
-            shim::flush_inval_range(self.graph.cpu.add(SKSM_GRAPH_CURSORS_OFF), 0x80);
             let done = u32::from_le(core::ptr::read_volatile(
                 self.graph.cpu.add(SKSM_GRAPH_CURSORS_OFF).cast::<u32>(),
             ));
@@ -5065,9 +5065,9 @@ impl SksmComputeGraph {
 
     /// The raw completion stamp firmware stored last for the queue.
     fn stored_stamp(&self) -> u32 {
+        self.support.sync_for_cpu(SKSM_SUPPORT_STAMP_OFF, 64);
         // SAFETY: `SKSM_SUPPORT_STAMP_OFF + 4 <= PAGE_SIZE`.
         unsafe {
-            shim::flush_inval_range(self.support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
             u32::from_le(core::ptr::read_volatile(
                 self.support.cpu.add(SKSM_SUPPORT_STAMP_OFF).cast::<u32>(),
             ))
@@ -5593,9 +5593,9 @@ impl SksmRenderGraph {
                 pool.reinstall_m5(&self.fw, self.fl_slot, &self.fl_ctrl, &self.fl_state);
             } else {
                 let mut submitted = [0u8; 8];
+                self.fl_state.sync_for_cpu(0, 64);
                 // SAFETY: `fl_state` is a 16 KiB coherent DMA page; the host counter is at +0.
                 unsafe {
-                    shim::flush_inval_range(self.fl_state.cpu, 64);
                     core::ptr::copy_nonoverlapping(self.fl_state.cpu, submitted.as_mut_ptr(), 8);
                 }
                 pool.reinstall_m5_completed(
@@ -5683,11 +5683,11 @@ impl SksmRenderGraph {
 
     /// The target stamps firmware last wrote for this graph's TA and fragment queues.
     fn support_stamps(&self) -> (u32, u32) {
+        self.ta_support.sync_for_cpu(SKSM_SUPPORT_STAMP_OFF, 64);
+        self.fs_support.sync_for_cpu(SKSM_SUPPORT_STAMP_OFF, 64);
         // SAFETY: `ta_support` & `fs_support` are PAGE_SIZE coherent DMA pages and
         // `SKSM_SUPPORT_STAMP_OFF + 64 <= PAGE_SIZE`.
         unsafe {
-            shim::flush_inval_range(self.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
-            shim::flush_inval_range(self.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
             (
                 u32::from_le(core::ptr::read_volatile(
                     self.ta_support
@@ -5795,9 +5795,9 @@ impl SksmRenderGraph {
         {
             return None;
         }
+        self.pb_graph.sync_for_cpu(cmd::G17P_PB_MAX_PAGES_OFF, 64);
         // SAFETY: `pb_graph` covers `G17P_PB_CONTROL + 0x80`; firmware writes `max_pages` at +0x40.
         let used_pages = unsafe {
-            shim::flush_inval_range(self.pb_graph.cpu.add(cmd::G17P_PB_MAX_PAGES_OFF), 64);
             u32::from_le(core::ptr::read_volatile(
                 self.pb_graph
                     .cpu
@@ -5847,16 +5847,12 @@ impl SksmRenderGraph {
     /// exclude other publishers. The caller retains the backing through unbind.
     fn install_tvb_growth(&self, blocks: usize, added: &[u64], idle: bool) -> Result {
         let size = self.pb_graph.size;
+        self.pb_graph.sync_for_cpu(cmd::G17P_PB_CONTROL, 64);
+        self.pb_graph
+            .sync_for_cpu(cmd::G17P_PB_BLOCK_TABLE, cmd::G17P_PB_BLOCK_SLOTS * 8);
         // SAFETY: `pb_graph` is the G17P PB graph `create` encoded, `size` bytes; this queue holds
         // the pair. The block table and control are read as firmware last wrote them.
-        let pb = unsafe {
-            shim::flush_inval_range(self.pb_graph.cpu.add(cmd::G17P_PB_CONTROL), 64);
-            shim::flush_inval_range(
-                self.pb_graph.cpu.add(cmd::G17P_PB_BLOCK_TABLE),
-                cmd::G17P_PB_BLOCK_SLOTS * 8,
-            );
-            core::slice::from_raw_parts_mut(self.pb_graph.cpu, size)
-        };
+        let pb = unsafe { core::slice::from_raw_parts_mut(self.pb_graph.cpu, size) };
         let grown = cmd::encode_sksm_pb_growth(pb, blocks, added, idle)?;
         self.pb_graph
             .clean_range(cmd::G17P_PB_BLOCK_TABLE, cmd::G17P_PB_BLOCK_SLOTS * 8);
@@ -6749,9 +6745,9 @@ impl SksmRenderGraph {
     /// Firmware consumed every item published on both queues of the pair (their done and read
     /// cursors).
     fn items_consumed(&self) -> bool {
+        self.queues.sync_for_cpu(0x9000, 0x100);
         // SAFETY: `0x9000..0x9100` lies inside `queues`.
         unsafe {
-            shim::flush_inval_range(self.queues.cpu.add(0x9000), 0x100);
             let d_ta = u32::from_le(core::ptr::read_volatile(
                 self.queues.cpu.add(0x9000).cast::<u32>(),
             ));
@@ -6781,9 +6777,9 @@ impl SksmRenderGraph {
         let Some(target) = self.last_target_stamp else {
             return true;
         };
+        self.ta_support.sync_for_cpu(SKSM_SUPPORT_STAMP_OFF, 64);
         // SAFETY: `SKSM_SUPPORT_STAMP_OFF + 4 <= PAGE_SIZE`.
         unsafe {
-            shim::flush_inval_range(self.ta_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
             let ta_cur = u32::from_le(core::ptr::read_volatile(
                 self.ta_support
                     .cpu
@@ -6793,7 +6789,7 @@ impl SksmRenderGraph {
             if !target_stamp_drained(ta_cur, Some(target), self.is_m5) {
                 return false;
             }
-            shim::flush_inval_range(self.fs_support.cpu.add(SKSM_SUPPORT_STAMP_OFF), 64);
+            self.fs_support.sync_for_cpu(SKSM_SUPPORT_STAMP_OFF, 64);
             let fs_cur = u32::from_le(core::ptr::read_volatile(
                 self.fs_support
                     .cpu
