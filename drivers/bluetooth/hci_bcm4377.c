@@ -4173,7 +4173,6 @@ static struct pci_driver bcm4377_pci_driver = {
 	.probe = bcm4377_probe,
 	.err_handler = &bcm4377_err_handler,
 	.driver.pm = &bcm4377_ops,
-	.driver.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 };
 
 /*
