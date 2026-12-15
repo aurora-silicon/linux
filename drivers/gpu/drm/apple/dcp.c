@@ -5715,7 +5715,7 @@ static int dcp_dptx_drop_oob(struct platform_device *pdev, u32 port, bool unplug
 	    (ret < 0 || dcp_peer_link_busy_v27(dcp))) {
 		if (ret >= 0)
 			ret = -EBUSY;
-		return ret;
+		goto out;
 	}
 
 	/*

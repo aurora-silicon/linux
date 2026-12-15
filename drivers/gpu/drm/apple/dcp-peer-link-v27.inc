@@ -176,6 +176,24 @@ static void dcp_peer_wait_ready(struct apple_dcp *dcp)
 	}
 }
 
+/* A stale IRQ recovery can retire a link before it owns a display. */
+static int dcp_peer_finish_release_locked(struct apple_dcp *dcp)
+{
+	struct dptx_port *port = &dcp->dptxport[0];
+	bool retiring;
+
+	lockdep_assert_held(&dcp->peer_link_lock);
+	scoped_guard(mutex, &dcp_peer_lock)
+		retiring = dcp->peer_link == DCP_PEER_RETIRING;
+
+	if (retiring || port->release_owed ||
+	    (READ_ONCE(port->connected) &&
+	     dcp->peer_attachment != READ_ONCE(dcp->typec_generation)))
+		return dcp_peer_disconnect_locked(dcp);
+
+	return 0;
+}
+
 /* The gate protects publication, not the time spent waiting for link training. */
 static int dcp_peer_connect_v27(struct apple_dcp *dcp,
 				const struct dcp_fabric_session *session,
@@ -194,13 +212,9 @@ static int dcp_peer_connect_v27(struct apple_dcp *dcp,
 		return -EAGAIN;
 	if (!dcp_connect_admitted(dcp, session, cable, recovery))
 		return -ESTALE;
-	if (port->release_owed ||
-	    (READ_ONCE(port->connected) &&
-	     dcp->peer_attachment != READ_ONCE(dcp->typec_generation))) {
-		ret = dcp_peer_disconnect_locked(dcp);
-		if (ret)
-			return ret;
-	}
+	ret = dcp_peer_finish_release_locked(dcp);
+	if (ret)
+		return ret;
 	scoped_guard(mutex, &dcp_peer_lock) {
 		if (dcp->peer_link == DCP_PEER_ATTACHED && READ_ONCE(port->connected))
 			return 0;

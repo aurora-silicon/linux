@@ -45,6 +45,7 @@ static int dcp_peer_fixture_init(struct kunit *test)
 		if (IS_ERR(dcp->dev))
 			return PTR_ERR(dcp->dev);
 		spin_lock_init(&dcp->mode_state.lock);
+		mutex_init(&dcp->peer_link_lock);
 		iomfb_queue_init(dcp);
 		dcp->v27_methods = iomfb_v27_methods("27.2.0");
 		dcp->pmp_display_acked = true;
@@ -481,6 +482,19 @@ static void dcp_peer_preparation_failure_test(struct kunit *test)
 	KUNIT_EXPECT_NULL(test, dcp->peer_reserved);
 }
 
+static void dcp_peer_stale_recovery_test(struct kunit *test)
+{
+	struct dcp_peer_fixture *f = test->priv;
+	struct apple_dcp *dcp = f->primary;
+
+	/* IRQ recovery lost admission after retiring an already detached link. */
+	dcp->dptxport[0].connected = false;
+	dcp_peer_retire_link(dcp);
+	guard(mutex)(&dcp->peer_link_lock);
+	KUNIT_ASSERT_EQ(test, dcp_peer_finish_release_locked(dcp), 0);
+	KUNIT_EXPECT_EQ(test, dcp->peer_link, DCP_PEER_DOWN);
+}
+
 static void dcp_peer_link_test(struct kunit *test)
 {
 	struct dcp_peer_fixture *f = test->priv;
@@ -591,6 +605,7 @@ static struct kunit_case dcp_peer_v27_cases[] = {
 	KUNIT_CASE(dcp_peer_dispatch_test),
 	KUNIT_CASE(dcp_peer_preparation_failure_test),
 	KUNIT_CASE(dcp_peer_link_test),
+	KUNIT_CASE(dcp_peer_stale_recovery_test),
 	KUNIT_CASE(dcp_peer_withdraw_test),
 	KUNIT_CASE(dcp_peer_auto_test),
 	KUNIT_CASE(dcp_peer_split_test),

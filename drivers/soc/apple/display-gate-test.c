@@ -662,11 +662,10 @@ static void __init gt_t6031_ext_prepare(struct kunit *test)
 
 static void __init gate_t6031_ext_fe_before_cpu(struct kunit *test)
 {
-	struct gate_test *t = test->priv;
 	struct gate_ext ext = {};
 
 	gt_t6031_ext_prepare(test);
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 
 	ext.dcp = of_node_get(gt_node(test, "/soc/dcpext@38ac00000"));
 	KUNIT_EXPECT_EQ(test, gate_ext_resolve(&ext), 0);
@@ -684,13 +683,12 @@ static void __init gate_t6031_ext_fe_before_cpu(struct kunit *test)
 
 static void __init gate_t6031_ext_cpu_first_rejected(struct kunit *test)
 {
-	struct gate_test *t = test->priv;
 	struct gate_ext ext = {};
 
 	gt_t6031_ext_prepare(test);
 	gt_set_u32(test, "/soc/dcpext@38ac00000", "power-domains",
 		   gt_node(test, "/soc/power-management@292280000/power-controller@318")->phandle);
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 
 	ext.dcp = of_node_get(gt_node(test, "/soc/dcpext@38ac00000"));
 	KUNIT_EXPECT_EQ(test, gate_ext_resolve(&ext), -EINVAL);
@@ -699,13 +697,12 @@ static void __init gate_t6031_ext_cpu_first_rejected(struct kunit *test)
 
 static void __init gate_t6031_ext_dart_on_fe_rejected(struct kunit *test)
 {
-	struct gate_test *t = test->priv;
 	struct gate_ext ext = {};
 
 	gt_t6031_ext_prepare(test);
 	gt_set_u32(test, "/soc/iommu@38930c000", "power-domains",
 		   gt_node(test, "/soc/power-management@292280000/power-controller@310")->phandle);
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 
 	ext.dcp = of_node_get(gt_node(test, "/soc/dcpext@38ac00000"));
 	KUNIT_EXPECT_EQ(test, gate_ext_resolve(&ext), -EINVAL);
@@ -731,7 +728,7 @@ static void __init gate_t6031_ext_cpu_before_fe(struct kunit *test)
 		   gt_node(test, "/soc/power-management@292280000/power-controller@310")->phandle);
 	gt_set_u32(test, "/soc/power-management@292280000/power-controller@310", "power-domains",
 		   gt_node(test, "/soc/power-management@292280000/power-controller@300")->phandle);
-	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+	gt_apply_edits(test);
 
 	ext.dcp = of_node_get(gt_node(test, "/soc/dcpext@38ac00000"));
 	gate_soc = &cpu_first;
