@@ -1769,15 +1769,15 @@ static void dcp_panel_read_adt(struct apple_dcp *dcp)
 		u32 peak = panel.lmax_product >> 16;
 
 		if (peak > dcp->brightness.maximum && peak <= 10000) {
-			dev_info(dcp->dev, "panel peak luminance %u nits (ADT)\n", peak);
+			dev_dbg(dcp->dev, "panel peak luminance %u nits (ADT)\n", peak);
 			WRITE_ONCE(dcp->panel.peak_nits, peak);
 		}
 	}
-	dev_info(dcp->dev, "panel ADT: %s, panel node %s, dimensions %ux%u mm\n",
+	dev_dbg(dcp->dev, "panel ADT: %s, panel node %s, dimensions %ux%u mm\n",
 		 ret ? "unavailable" : "parsed", panel.found ? "present" : "absent",
 		 dcp->panel.width_mm, dcp->panel.height_mm);
 	if (dcp->panel.edr_ceiling)
-		dev_info(dcp->dev, "panel EDR headroom up to %u.%03u\n",
+		dev_dbg(dcp->dev, "panel EDR headroom up to %u.%03u\n",
 			 dcp->panel.edr_ceiling / 1000, dcp->panel.edr_ceiling % 1000);
 }
 
@@ -2646,7 +2646,7 @@ int dcp_rtk_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
 			return -ENOMEM;
 
 		bfr->is_mapped = true;
-		dev_info(dcp->dev,
+		dev_dbg(dcp->dev,
 			 "shmem_setup: iova: %lx -> pa: %lx -> iomem: %lx\n",
 			 (uintptr_t)bfr->iova, (uintptr_t)phy_addr,
 			 (uintptr_t)bfr->buffer);
@@ -2656,7 +2656,7 @@ int dcp_rtk_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
 		if (!bfr->buffer)
 			return -ENOMEM;
 
-		dev_info(dcp->dev, "shmem_setup: iova: %lx, buffer: %lx\n",
+		dev_dbg(dcp->dev, "shmem_setup: iova: %lx, buffer: %lx\n",
 			 (uintptr_t)bfr->iova, (uintptr_t)bfr->buffer);
 	}
 
@@ -6483,7 +6483,7 @@ static void dcp_v27_dptx_layout(struct apple_dcp *dcp)
 		return;
 	dcp->hw.dptx_endpoint = DPTX_ENDPOINT;
 	dcp->hw.dptx_controller = true;
-	dev_info(dcp->dev, "firmware 27: DPTX controller on %#x, ports on %#x (advertised)\n",
+	dev_dbg(dcp->dev, "firmware 27: DPTX controller on %#x, ports on %#x (advertised)\n",
 		 DPTX_CONTROLLER_ENDPOINT, DPTX_ENDPOINT);
 }
 
@@ -9371,7 +9371,7 @@ static int dcp_firmware_metadata_v27(struct apple_dcp *dcp)
 					 "framebuffer");
 	if (index == -ENODATA || index == -EINVAL) {
 		dcp->dfb_region_size = 0;
-		dev_info(dev, "no boot framebuffer\n");
+		dev_dbg(dev, "no boot framebuffer\n");
 		return dcp_firmware_clocks_v27(dcp);
 	}
 	if (index < 0)
@@ -9813,7 +9813,7 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 				     "External DCP is not in the inherited idle state\n");
 
 	if (dcp->index || dcp->dptx_phy || dcp->dptx_die)
-		dev_info(dev, "DCP index:%u dptx target phy: %u dptx die: %u\n",
+		dev_dbg(dev, "DCP index:%u dptx target phy: %u dptx die: %u\n",
 			 dcp->index, dcp->dptx_phy, dcp->dptx_die);
 
 	dcp_read_notch(dcp);

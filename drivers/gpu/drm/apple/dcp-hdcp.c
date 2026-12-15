@@ -1180,7 +1180,7 @@ static struct apple_dcp_afkep *dcp_hdcp_start_one(struct apple_dcp *dcp, u8 endp
 		dev_warn(dcp->dev, "HDCP: %s endpoint %#x not started: %d\n", what,
 			 endpoint, ret);
 	else
-		dev_info(dcp->dev, "HDCP: started the %s endpoint %#x\n", what, endpoint);
+		dev_dbg(dcp->dev, "HDCP: started the %s endpoint %#x\n", what, endpoint);
 	return ep;
 }
 
@@ -1333,7 +1333,7 @@ struct dcp_hdcp *dcp_hdcp_init(struct apple_dcp *dcp)
 	h->tx.ctx = h;
 	h->tx.channel = channel;
 	WRITE_ONCE(dcp->hdcp, h);
-	dev_info(dcp->dev, "HDCP: transmitter on SEP channel %u\n", channel);
+	dev_dbg(dcp->dev, "HDCP: transmitter on SEP channel %u\n", channel);
 	return h;
 }
 
