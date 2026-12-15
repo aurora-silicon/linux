@@ -15,21 +15,27 @@
 struct device;
 struct resource;
 
-/*
- * A device tree that describes the T6050 firmware-driven sleep: an available
- * "apple,t6050-sleep" node. What a driver does for that sleep follows the
- * description, not a list of boards or SoCs. With @prop: the description also
- * has that property.
- */
-static inline bool apple_t6050_sleep_property(const char *prop)
+/* An available sleep controller matching @compat, optionally with @prop. */
+static inline bool apple_sleep_property(const char *compat, const char *prop)
 {
 	struct device_node *np;
 	bool ret;
 
-	np = of_find_compatible_node(NULL, NULL, "apple,t6050-sleep");
+	np = of_find_compatible_node(NULL, NULL, compat);
 	ret = np && of_device_is_available(np) && (!prop || of_property_read_bool(np, prop));
 	of_node_put(np);
 	return ret;
+}
+
+/* Match the per-board gate in the sleep driver for untested SoCs. */
+static inline bool apple_sleep_tested(const char *compat)
+{
+	return apple_sleep_property(compat, "apple,sleep-tested");
+}
+
+static inline bool apple_t6050_sleep_property(const char *prop)
+{
+	return apple_sleep_property("apple,t6050-sleep", prop);
 }
 
 static inline bool apple_t6050_sleep_described(void)
