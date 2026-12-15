@@ -380,8 +380,8 @@ static int apple_dpxbar_t6030_dpin_set(struct mux_control *mux, int state)
 }
 
 /*
- * A crossbar in an ATC power domain that switches off at runtime (T8122,
- * T8132, T6030, T6041): the domain is held on while an output is selected, and only
+ * A crossbar in an ATC power domain that switches off at runtime (T6020,
+ * T8122, T8132, T6030, T6041): the domain is held on while an output is selected, and only
  * then are its registers touched. The mux core serialises the calls for one
  * output.
  */
@@ -1036,7 +1036,7 @@ static const struct mux_control_ops apple_dpxbar_t602x_ops = {
  *
  * A runtime-PM crossbar with the T6030 flow (T6041, T8132) routes the output
  * when it is selected and reports -EOPNOTSUPP here. One with the T602X flow
- * (T8122) is powered for the write: the ATC PHY keeps the domain on while it
+ * (T6020, T8122) is powered for the write: the ATC PHY keeps the domain on while it
  * is in a USB4/Thunderbolt mode, and selecting the output at link-up writes
  * the source again.
  */
@@ -2047,10 +2047,17 @@ static const struct apple_dpxbar_hw apple_dpxbar_hw_t6000 = {
 	.restore_after_fw_sleep = true,
 };
 
+/*
+ * T6020/T6021/T6022 (M2 Pro/Max/Ultra): the crossbar sits in its ATC's USB
+ * power domain, which can switch off at runtime where the board does not keep
+ * ps_atcN_common on. Hold it only while an output is selected; probe touches
+ * no register.
+ */
 static const struct apple_dpxbar_hw apple_dpxbar_hw_t6020 = {
 	.n_mux = MUX_MAX,
 	.n_ufp = 9,
 	.ops = &apple_dpxbar_t602x_ops,
+	.runtime_pm = true,
 };
 
 /*
