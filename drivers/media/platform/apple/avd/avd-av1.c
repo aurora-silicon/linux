@@ -1781,11 +1781,9 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 
 /* run() has selected a free bank; retain its mappings when capacity suffices. */
 static int avd_av1_alloc_work_buf(struct avd_ctx *ctx, struct avd_buf *buf,
-				size_t size)
+				  size_t size)
 {
-	struct avd_av1_ctx *codec = ctx->priv;
-
-	if (codec->stream->nbanks > 1 && size && buf->cpu && buf->size >= size) {
+	if (size && buf->cpu && buf->size >= size) {
 		/* Preserve fresh-allocation contents, including hardware scratch. */
 		memset(buf->cpu, 0, size);
 		return 0;

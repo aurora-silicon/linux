@@ -405,10 +405,16 @@ pub(crate) struct Factory {
     compute_cmds: Arc<super::resources::ComputeCmds>,
     render_uma_pool: Arc<super::resources::RenderUmaPool>,
     pb_record_pool: Arc<super::resources::PbRecordPool>,
+    compute_layout: &'static super::fw::work::compute::Layout,
     pub(crate) wide_render_scs: bool,
 }
 
 impl Factory {
+    /// The compute work layout of the running firmware's ABI.
+    pub(crate) fn compute_layout(&self) -> &'static super::fw::work::compute::Layout {
+        self.compute_layout
+    }
+
     pub(crate) fn objects(&self, vm: &mmu::Vm) -> Objects {
         Objects {
             dev: self.dev.clone(),
@@ -618,6 +624,7 @@ impl Objects {
         compute_cmds: Arc<super::resources::ComputeCmds>,
         render_uma_pool: Arc<super::resources::RenderUmaPool>,
         pb_record_pool: Arc<super::resources::PbRecordPool>,
+        compute_layout: &'static super::fw::work::compute::Layout,
         wide_render_scs: bool,
     ) -> Factory {
         self.sealed = true;
@@ -631,6 +638,7 @@ impl Objects {
             compute_cmds,
             render_uma_pool,
             pb_record_pool,
+            compute_layout,
             wide_render_scs,
         }
     }
