@@ -1821,6 +1821,21 @@ int dcp_fabric_pmp_assert(struct apple_dcp *dcp, const char *why)
 	return ret;
 }
 
+int dcp_fabric_pmp_withdraw(struct apple_dcp *dcp, const char *why)
+{
+	int ret = 0;
+
+	if (!READ_ONCE(dcp->pmp_req_entry))
+		return 0;
+
+	cancel_delayed_work_sync(&dcp->pmp_req_wq);
+	scoped_guard(mutex, &dcp->pmp_req_lock) {
+		if (dcp->pmp_req_state != DCP_PMP_WITHDRAWN)
+			ret = dcp_pmp_write_locked(dcp, false, why);
+	}
+	return ret;
+}
+
 int dcp_fabric_pmp_crtc_on(struct apple_dcp *dcp)
 {
 	int ret = 0;

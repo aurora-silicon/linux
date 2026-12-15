@@ -705,7 +705,8 @@ int apple_clpc_gpu_get(struct device *dev, struct apple_clpc_gpu **out)
 	}
 
 	if (!device_link_add(dev, &provider->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
-		ret = -ENOMEM;
+		/* A child can be visible on the bus before device_pm_add(). */
+		ret = device_is_bound(&provider->dev) ? -ENOMEM : -EPROBE_DEFER;
 		goto out_unlock;
 	}
 

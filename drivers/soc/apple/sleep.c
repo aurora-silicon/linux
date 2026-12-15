@@ -2840,6 +2840,7 @@ static struct device *apple_sleep_wdt_dev;
 static void (*apple_sleep_wdt_restore)(void *data);
 static void *apple_sleep_wdt_data;
 static bool apple_sleep_wd2_owned;
+static ktime_t apple_sleep_wd2_deadline;
 
 static bool apple_sleep_wdt_same_block(const struct resource *sleep_wdt,
 				       const struct resource *wdt)
@@ -2956,8 +2957,26 @@ static void apple_sleep_wdt_end(void __iomem *wdt)
 	if (apple_sleep_wdt_restore)
 		apple_sleep_wdt_restore(apple_sleep_wdt_data);
 	apple_sleep_wd2_owned = false;
+	apple_sleep_wd2_deadline = 0;
 	spin_unlock_irqrestore(&apple_sleep_wdt_lock, flags);
 }
+
+s64 apple_sleep_ans_m5_wd2_remaining_ms(void)
+{
+	unsigned long flags;
+	ktime_t deadline;
+	bool owned;
+
+	spin_lock_irqsave(&apple_sleep_wdt_lock, flags);
+	owned = apple_sleep_wd2_owned;
+	deadline = apple_sleep_wd2_deadline;
+	spin_unlock_irqrestore(&apple_sleep_wdt_lock, flags);
+
+	if (!owned)
+		return -1;
+	return max_t(s64, 0, ktime_ms_delta(deadline, ktime_get()));
+}
+EXPORT_SYMBOL_GPL(apple_sleep_ans_m5_wd2_remaining_ms);
 
 void apple_sleep_display_quiesced(struct device *dev, bool quiesced)
 {
@@ -5327,6 +5346,24 @@ void apple_sleep_reset_wake_state(void)
 	WRITE_ONCE(sleep_smc_woke_alone, false);
 }
 EXPORT_SYMBOL_GPL(apple_sleep_reset_wake_state);
+
+/* Set by radio drivers when Wi-Fi WoWLAN or Bluetooth wake is armed for firmware sleep. */
+static atomic_t sleep_radio_wake_armed = ATOMIC_INIT(0);
+
+void apple_sleep_radio_wake_set(unsigned int mask, bool armed)
+{
+	if (armed)
+		atomic_or(mask, &sleep_radio_wake_armed);
+	else
+		atomic_andnot(mask, &sleep_radio_wake_armed);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_radio_wake_set);
+
+bool apple_sleep_radio_wake_armed(void)
+{
+	return !!atomic_read(&sleep_radio_wake_armed);
+}
+EXPORT_SYMBOL_GPL(apple_sleep_radio_wake_armed);
 
 /* Set by the SMC's driver at probe: its wake record has the radios' source (wifibt). */
 static bool sleep_radio_wake_relay;
@@ -8360,6 +8397,8 @@ static int apple_sleep_begin(suspend_state_t state)
 
 		spin_lock_irqsave(&apple_sleep_wdt_lock, flags);
 		apple_sleep_wd2_owned = true;
+		apple_sleep_wd2_deadline = ktime_add_ms(ktime_get(),
+							(u64)WDT_SUSPEND_SECS * MSEC_PER_SEC);
 		apple_sleep_set_wd2(apple_sleep, WDT_SUSPEND_SECS);
 		spin_unlock_irqrestore(&apple_sleep_wdt_lock, flags);
 	}
@@ -8395,6 +8434,7 @@ static void apple_sleep_end(void)
 			apple_sleep->wd1_saved = false;
 		}
 		apple_sleep_wd2_owned = false;
+		apple_sleep_wd2_deadline = 0;
 		spin_unlock_irqrestore(&apple_sleep_wdt_lock, flags);
 	} else if (pm_suspend_via_firmware() && !apple_sleep->soc->no_wd2) {
 		apple_sleep_wdt_end(apple_sleep->wdt);
