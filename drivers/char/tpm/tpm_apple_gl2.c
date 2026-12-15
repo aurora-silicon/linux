@@ -94,12 +94,19 @@ static noinline s64 gl2_genter(u64 x0, u64 x1, u64 x2, u64 x3)
 	register u64 r2 asm("x2") = x2;
 	register u64 r3 asm("x3") = x3;
 
+	/*
+	 * The monitor clears x1-x18 on its way out. x18 is not ours to name as
+	 * clobbered when it holds the shadow call stack pointer, so keep it
+	 * here whatever it is used for.
+	 */
 	asm volatile(
+		"str x18, [sp, #-16]!\n"
 		".inst 0x00201420\n" /* genter */
+		"ldr x18, [sp], #16\n"
 		: "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3)
 		:
 		: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
-		  "x12", "x13", "x14", "x15", "x16", "x17", "x18",
+		  "x12", "x13", "x14", "x15", "x16", "x17",
 		  "memory", "cc");
 	return (s64)r0;
 }
