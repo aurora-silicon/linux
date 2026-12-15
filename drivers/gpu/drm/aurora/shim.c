@@ -532,7 +532,9 @@ void *aurora_shim_memremap(u64 phys, size_t size, bool is_wb)
 {
 	unsigned long flags = is_wb ? MEMREMAP_WB : MEMREMAP_WC;
 
-	if (!is_wb && pfn_valid(phys >> PAGE_SHIFT))
+	if (!is_wb &&
+	    region_intersects(phys, size, IORESOURCE_SYSTEM_RAM,
+			      IORES_DESC_NONE) == REGION_INTERSECTS)
 		flags = MEMREMAP_WB;
 	return memremap(phys, size, flags);
 }
