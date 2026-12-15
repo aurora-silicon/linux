@@ -131,9 +131,12 @@ enum drm_aurora_cap_flags {
  * on earlier dispatches must be explicit, including for end timestamps.
  *
  * DRM_AURORA_FEAT_EXACT_RENDER_PRIOR: a render stage can count back to an
- * earlier render on this queue, as a compute packet does. Tiling still
- * waits for the previous fragment on its own pair. Only the other pair
- * may skip newer work, and overlapping attachment writes remain ordered.
+ * earlier render on this queue, as a compute packet does. On HAL200, tiling
+ * still waits for the previous fragment on its own pair. On HAL300, tiling
+ * honors its own render count on the same render pair while fragment
+ * dependencies and overlapping attachment writes remain ordered on the
+ * fragment stage. On the other pair, overlapping attachment writes remain
+ * ordered.
  *
  * DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS: HAL200: DRM_AURORA_PKT_COMPUTE packets
  * accept one DRM_AURORA_SUB_ATTACHMENTS sub-block (up to 16 write ranges)
@@ -159,6 +162,12 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE: drm_aurora_queue_progress.completed_timeline
  * holds the highest completed cumulative timeline point on this queue, stored
  * with release semantics after retirement timestamps and VM status updates.
+ *
+ * DRM_AURORA_FEAT_ZLS_DEPTH_ONLY: Classic G16G render packets accept ZLS_CTRL
+ * bit 0 for single-sample depth loads and/or stores with no colour or stencil
+ * attachment and zero tilebuffer bytes per sample. This mode can suppress
+ * colour output; userspace must exclude logical colour attachments and shader
+ * memory writes. On Classic leave bit 0 clear unless advertised.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -181,6 +190,7 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR		= 1ULL << 18,
 	DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE		= 1ULL << 19,
 	DRM_AURORA_FEAT_COMPUTE_PLACEMENT		= 1ULL << 20,
+	DRM_AURORA_FEAT_ZLS_DEPTH_ONLY			= 1ULL << 21,
 };
 
 enum drm_aurora_sched_tier {

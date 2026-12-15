@@ -1518,6 +1518,7 @@ ASAHI_TESTS = {
     't8132-v27-connect-tests.py': [([], PASS)],
     'dock-display-replug-tests.py': [([], PASS)],
     'tb-cio-sleep-tests.py': [(out('--output'), PASS)],
+    'tb-ctl-match-tests.py': [([], PASS)],
     'tb-dock-pm-tests.py': [(out('--output'), PASS)],
     'tb-dp-relink-hold-tests.py': [([], PASS)],
     'tb-dp-repair-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
