@@ -69,7 +69,7 @@ impl SepData {
         f(&stored)
     }
 
-    fn sks_req_refkey(&self, keybag: i32, der_set: &[u8]) -> Result<SksRequest> {
+    pub(crate) fn sks_req_refkey(&self, keybag: i32, der_set: &[u8]) -> Result<SksRequest> {
         let (keybag, envelope) = refkey_target(self.profile.key_store, keybag)?;
         let mut body = image::Body::new();
         body.put_u32(0)?;
@@ -88,7 +88,7 @@ impl SepData {
         })
     }
 
-    fn sks_prepare_identity_refkey(
+    pub(crate) fn sks_prepare_identity_refkey(
         &self,
         handle: crate::sks::KeyBagHandle,
         secret: &[u8],
