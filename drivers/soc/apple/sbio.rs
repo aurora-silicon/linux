@@ -80,11 +80,19 @@ impl KeyboardCapture {
         if self.attempted {
             return self.uid.is_some();
         }
-        let Some(uid) = *sep.stac_ready_uid.lock() else {
+        // Keep an absent keyboard off the onboard path. Drop this guard
+        // before taking the transport mutex, then recheck in the same lock
+        // order as identify and session callbacks. Hold both through send.
+        if sep.stac_ready_uid.lock().is_none() {
+            return false;
+        }
+        let transport = crate::shim::TaBioLock::lock();
+        let ready = sep.stac_ready_uid.lock();
+        let Some(uid) = *ready else {
             return false;
         };
         self.attempted = true;
-        if let Err(e) = crate::shim::ta_bio_arm(self.mode) {
+        if let Err(e) = transport.arm(self.mode) {
             dev_warn_ratelimited!(sep.dev, "capture: could not arm Magic Keyboard ({:?})\n", e);
             return false;
         }

@@ -283,7 +283,7 @@ static void sep_ta_detach(void *ctx, struct apple_ta_device *ta)
 	if (sep_ta.ta == ta) {
 		WRITE_ONCE(sep_ta.ta, NULL);
 		/*
-		 * Re-notify under sep_ta.lock so a racing sep_ta_bio_arm() that
+		 * Re-notify under sep_ta.lock so a racing sep_ta_bio_arm_locked() that
 		 * ran between our pre-lock wake and lock acquisition cannot leave
 		 * sep_ta_bio.detached cleared or armed set.
 		 */
@@ -414,17 +414,25 @@ static void sep_ta_bio_clear_locked(void)
 	}
 }
 
-int sep_ta_bio_arm(u8 mode)
+void sep_ta_bio_lock(void)
+{
+	mutex_lock(&sep_ta.lock);
+}
+
+void sep_ta_bio_unlock(void)
+{
+	mutex_unlock(&sep_ta.lock);
+}
+
+int sep_ta_bio_arm_locked(u8 mode)
 {
 	u8 cmd[2] = { mode, 0x00 };
 	unsigned long flags;
 	int ret;
 
-	mutex_lock(&sep_ta.lock);
-	if (!sep_ta.ta || READ_ONCE(sep_ta_rx.detached)) {
-		mutex_unlock(&sep_ta.lock);
+	lockdep_assert_held(&sep_ta.lock);
+	if (!sep_ta.ta || READ_ONCE(sep_ta_rx.detached))
 		return -ENODEV;
-	}
 
 	spin_lock_irqsave(&sep_ta_bio.lock, flags);
 	sep_ta_bio_clear_locked();
@@ -440,7 +448,6 @@ int sep_ta_bio_arm(u8 mode)
 	} else {
 		ret = 0;
 	}
-	mutex_unlock(&sep_ta.lock);
 	return ret;
 }
 
@@ -773,7 +780,9 @@ void sep_stac_ta_identify(void) {}
 void sep_stac_ta_grace_start(unsigned int delay_ms) {}
 void sep_stac_ta_grace_cancel(void) {}
 bool sep_stac_ta_is_detached(void) { return true; }
-int sep_ta_bio_arm(u8 mode) { return -ENODEV; }
+void sep_ta_bio_lock(void) {}
+void sep_ta_bio_unlock(void) {}
+int sep_ta_bio_arm_locked(u8 mode) { return -ENODEV; }
 void sep_ta_bio_idle(void) {}
 void sep_ta_bio_notify_detach(void) {}
 bool sep_ta_bio_is_detached(void) { return true; }

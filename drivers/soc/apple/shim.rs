@@ -321,7 +321,9 @@ impl Drop for BioChardev {
 
 extern "C" {
     fn sep_stac_ta_is_detached() -> bool;
-    fn sep_ta_bio_arm(mode: u8) -> c_int;
+    fn sep_ta_bio_lock();
+    fn sep_ta_bio_unlock();
+    fn sep_ta_bio_arm_locked(mode: u8) -> c_int;
     fn sep_ta_bio_idle();
     fn sep_ta_bio_notify_detach();
     fn sep_ta_bio_is_detached() -> bool;
@@ -340,13 +342,36 @@ pub(crate) const TA_BIO_IMAGE_LEN: usize = 10817;
 pub(crate) const TA_BIO_CMD_MATCH: u8 = 0x7a;
 pub(crate) const TA_BIO_CMD_ENROL: u8 = 0x7c;
 
-pub(crate) fn ta_bio_arm(mode: u8) -> Result<()> {
-    // SAFETY: C shim handles locking and checks attachment.
-    let rc = unsafe { sep_ta_bio_arm(mode) };
-    if rc < 0 {
-        Err(Error::from_errno(rc))
-    } else {
-        Ok(())
+/// Pin the active transport while selecting the keyboard and sending the
+/// capture command. The mutex must be released by the same thread.
+///
+/// # Invariants
+///
+/// The current thread owns the transport mutex for the lifetime of this guard.
+pub(crate) struct TaBioLock(core::marker::PhantomData<*mut ()>);
+
+impl TaBioLock {
+    pub(crate) fn lock() -> Self {
+        // SAFETY: The non-Send guard releases the mutex on the acquiring thread.
+        unsafe { sep_ta_bio_lock() };
+        Self(core::marker::PhantomData)
+    }
+
+    pub(crate) fn arm(&self, mode: u8) -> Result<()> {
+        // SAFETY: The guard holds the mutex and the shim checks attachment.
+        let rc = unsafe { sep_ta_bio_arm_locked(mode) };
+        if rc < 0 {
+            Err(Error::from_errno(rc))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for TaBioLock {
+    fn drop(&mut self) {
+        // SAFETY: This thread acquired the mutex in lock().
+        unsafe { sep_ta_bio_unlock() };
     }
 }
 

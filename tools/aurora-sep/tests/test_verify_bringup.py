@@ -430,6 +430,90 @@ fn main() {
 '''
 
 class VerifyBringupTest(unittest.TestCase):
+    def test_keyboard_arm_order(self):
+        source = (APPLE / 'sbio.rs').read_text()
+        shim = (APPLE / 'shim.rs').read_text()
+        program = r'''
+#![allow(unused_variables)]
+use std::cell::{Cell, RefCell, RefMut};
+
+macro_rules! dev_warn_ratelimited { ($($args:tt)*) => {} }
+mod stac_ops { pub const ACCESSORY_ID_LEN: usize = 16; }
+struct Lock<T>(RefCell<T>);
+impl<T> Lock<T> {
+    fn lock(&self) -> RefMut<'_, T> { self.0.borrow_mut() }
+}
+struct SepData { stac_ready_uid: Lock<Option<[u8; 16]>> }
+thread_local! {
+    static SEP: SepData = SepData { stac_ready_uid: Lock(RefCell::new(None)) };
+    static LOCKED: Cell<bool> = Cell::new(false);
+    static DETACH: Cell<bool> = Cell::new(false);
+    static SENDS: Cell<usize> = Cell::new(0);
+}
+
+mod shim {
+    use super::*;
+    type Result<T> = std::result::Result<T, Error>;
+    pub struct Error;
+    impl Error { fn from_errno(_: i32) -> Self { Error } }
+    unsafe fn sep_ta_bio_lock() {
+        SEP.with(|d| {
+            // The readiness check must have released its guard.
+            let mut ready = d.stac_ready_uid.lock();
+            if DETACH.replace(false) { *ready = None; }
+        });
+        assert!(!LOCKED.replace(true));
+    }
+    unsafe fn sep_ta_bio_unlock() {
+        SEP.with(|d| assert!(d.stac_ready_uid.0.try_borrow_mut().is_ok()));
+        assert!(LOCKED.replace(false));
+    }
+    unsafe fn sep_ta_bio_arm_locked(mode: u8) -> i32 {
+        assert!(LOCKED.get());
+        SEP.with(|d| assert!(d.stac_ready_uid.0.try_borrow_mut().is_err()));
+        SENDS.set(SENDS.get() + 1);
+        if mode == 1 { 0 } else { -1 }
+    }
+    pub fn ta_bio_idle() { assert!(!LOCKED.get()); }
+''' + shim[
+            shim.index('pub(crate) struct TaBioLock('):shim.index('pub(crate) fn ta_bio_idle()')
+        ] + '\n}\n' + source[
+            source.index('struct TaIdleGuard(bool);'):source.index('// A timeout must')
+        ] + r'''
+fn main() {
+    SEP.with(|d| {
+        let mut capture = KeyboardCapture::new(1);
+        assert!(!capture.try_arm(d));
+        *d.stac_ready_uid.lock() = Some([1; 16]);
+        DETACH.set(true);
+        assert!(!capture.try_arm(d));
+        assert!(!LOCKED.get());
+        assert_eq!(SENDS.get(), 0);
+
+        *d.stac_ready_uid.lock() = Some([2; 16]);
+        assert!(capture.try_arm(d));
+        assert!(capture.try_arm(d));
+        assert_eq!(capture.uid, Some([2; 16]));
+        assert_eq!(SENDS.get(), 1);
+        assert!(!LOCKED.get());
+        drop(capture);
+
+        let mut failed = KeyboardCapture::new(2);
+        assert!(!failed.try_arm(d));
+        assert!(!failed.try_arm(d));
+        assert_eq!(SENDS.get(), 2);
+        assert!(!LOCKED.get());
+    });
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'arm.rs').write_text(program)
+            subprocess.run(['rustc', '--edition=2021', str(root / 'arm.rs'),
+                            '-o', str(root / 'arm')], check=True)
+            subprocess.run([str(root / 'arm')], check=True)
+
+
     def test_interactive_registration_and_attach(self):
         source = (APPLE / 'sbio.rs').read_text()
         methods = [method(source, name) for name in (
