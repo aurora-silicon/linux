@@ -7779,6 +7779,17 @@ params_done:
 		goto err_sysfs_remove;
 
 	/*
+	 * Allow DART suspend/resume callbacks to run asynchronously across
+	 * independent IOMMU instances. Each instance owns its own MMIO window
+	 * and spinlock, and device links enforce supplier/consumer ordering
+	 * against PMGR power domains and DMA clients (e.g. PCIe/USB4 NHI).
+	 * Without this, synchronous noirq resume of a DART stalls behind
+	 * unrelated async devices in dpm_noirq_list and serializes multi-port
+	 * Thunderbolt NHI and PCIe resume.
+	 */
+	device_enable_async_suspend(dev);
+
+	/*
 	 * Retain supplier references; generic suspend/resume is not applicable.
 	 * Not for a cold ANE DART: ANE_SYS goes off while the ANE has no client,
 	 * as on macOS, instead of staying on until the next system sleep.

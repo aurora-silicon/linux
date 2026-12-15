@@ -1174,6 +1174,7 @@ static int avd_probe(struct platform_device *pdev)
 		guard(mutex)(&avd->vdev_lock);
 		avd->ready = true;
 	}
+	device_enable_async_suspend(avd->dev);
 	return 0;
 
 err_disable_runtime_pm:
