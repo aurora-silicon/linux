@@ -99,6 +99,8 @@ pub(crate) struct RenderLimits {
     /// `isp_zls_pixels` carry only the bits stock passes, a compute stream spans at most
     /// 2 GiB, and a render with vertex scratch is refused with EOPNOTSUPP.
     pub(crate) classic: bool,
+    /// Classic G16G depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
+    pub(crate) zls_depth_only: bool,
     /// The render flags the tier takes.
     pub(crate) render_flags: u32,
     /// The compute flags the tier takes.
@@ -143,6 +145,7 @@ impl RenderLimits {
             max_tile_buffer: spec.max_tile_buffer_bytes,
             samples8: spec.is_m5_family(),
             classic: spec.is_classic(),
+            zls_depth_only: spec.supports_zls_depth_only(),
             render_flags,
             compute_flags,
             attachments: spec.is_m5_family() || spec.is_classic(),
@@ -178,10 +181,19 @@ impl RenderLimits {
             return Err(EINVAL);
         }
         if self.classic {
+            const DEPTH_ONLY: u64 = 1;
+            const DEPTH_TRANSFER: u64 = (1 << 15) | (1 << 19);
             let z = r.zls_ctrl;
             let bit = |n: u32| (z >> n) & 1;
             if r.ppp_ctrl & !0x203 != 0
-                || z & !0x0000_0000_060c_c1fe != 0
+                || z & !(0x0000_0000_060c_c1fe | DEPTH_ONLY) != 0
+                || (z & DEPTH_ONLY != 0
+                    && (!self.zls_depth_only
+                        || r.samples != 1
+                        || r.sample_size_bytes != 0
+                        || r.depth_base == 0
+                        || r.stencil_base != 0
+                        || z & DEPTH_TRANSFER == 0))
                 || r.isp_zls_pixels & 0xc000_0000 != 0
                 || !matches!((z >> 25) & 3, 0 | 2)
                 || bit(1) != bit(5)
@@ -217,6 +229,7 @@ impl RenderLimits {
         max_tile_buffer: 65536,
         samples8: true,
         classic: false,
+        zls_depth_only: false,
         render_flags: RENDER_FLAGS | M5_RENDER_FLAGS,
         compute_flags: M5_COMPUTE_FLAGS | COST_MASK,
         attachments: true,
