@@ -9691,6 +9691,7 @@ static int atcphy_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	atcphy_rpm_sync(atcphy);
+	device_enable_async_suspend(dev);
 	return 0;
 }
 
@@ -10998,6 +10999,7 @@ static struct platform_driver atcphy_driver = {
 		.name = "phy-apple-atc",
 		.of_match_table = atcphy_match,
 		.pm = pm_sleep_ptr(&atcphy_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = atcphy_probe,
 	.shutdown = atcphy_shutdown,

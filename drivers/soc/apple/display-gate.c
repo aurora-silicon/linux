@@ -3540,11 +3540,11 @@ static void staged_wait_for_drivers(void)
 	const char *path = NULL;
 	unsigned int tries;
 
-	for (tries = 0; tries < STAGED_DRIVER_WAIT_MS / 100; tries++) {
+	for (tries = 0; tries < STAGED_DRIVER_WAIT_MS / 10; tries++) {
 		path = staged_unbound_infra();
 		if (!path)
 			return;
-		msleep(100);
+		msleep(10);
 	}
 	staged_warn("%s has no driver after " __stringify(STAGED_DRIVER_WAIT_MS) " ms, enabling the processors anyway\n",
 		path);

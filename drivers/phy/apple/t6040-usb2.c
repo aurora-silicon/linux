@@ -3792,7 +3792,11 @@ static int t6040_usb2_probe(struct platform_device *pdev)
 		return ret;
 
 	provider = devm_of_phy_provider_register(dev, t6040_usb2_xlate);
-	return PTR_ERR_OR_ZERO(provider);
+	if (IS_ERR(provider))
+		return PTR_ERR(provider);
+
+	device_enable_async_suspend(dev);
+	return 0;
 }
 
 /* ---- a sleep with the host kept (linux/phy/apple-atc.h) ----

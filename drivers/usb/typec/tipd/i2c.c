@@ -45,8 +45,11 @@ static int tps6598x_probe_i2c(struct i2c_client *client)
 
 	ret = tipd_init(tps);
 
-	if (ret == 0)
+	if (ret == 0) {
 		i2c_set_clientdata(client, tps);
+		if (!device_property_read_bool(&client->dev, "apple,usb-remote-wake"))
+			device_enable_async_suspend(&client->dev);
+	}
 
 	return ret;
 }
@@ -124,6 +127,7 @@ static struct i2c_driver tps6598x_i2c_driver = {
 		.name = "tps6598x",
 		.pm = &tps6598x_pm_ops,
 		.of_match_table = tps6598x_of_match,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = tps6598x_probe_i2c,
 	.remove = tps6598x_remove_i2c,

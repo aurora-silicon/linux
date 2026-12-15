@@ -604,7 +604,7 @@ static void avd_hevc_preamble_error_completes_request_test(struct kunit *test)
 
 	/*
 	 * Case 2: FIFO fits and slice/entry-point controls exist, but picture
-	 * controls are absent (avd_hevc_ctrl_dup() fails with -ENOMEM).
+	 * controls are absent (the preamble refuses them with -ENOMEM).
 	 */
 	req->state = MEDIA_REQUEST_STATE_QUEUED;
 	req->num_incomplete_objects = 0;
