@@ -1403,7 +1403,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-pm-ops',
                                    'no-defer-on-s2r-noirq',
                                    'require-fw-resume',
-                                   'skip-warm-irq-hw'), []),
+                                   'skip-warm-irq-hw',
+                                   'rc-ctl-only'), []),
     'pcie-apple-storm-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-gated-count', 'no-stop-flag'), []),
     'pcie-apple-phased-resume-tests.py': [([], PASS)]

@@ -4045,6 +4045,7 @@ static int apple_clpc_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, clpc);
 	list_add_tail(&clpc->list, &apple_clpc_providers);
 	mutex_unlock(&apple_clpc_clients_lock);
+	device_enable_async_suspend(dev);
 	mutex_lock(&clpc->sample_lock);
 	apple_clpc_queue(clpc, true);
 	mutex_unlock(&clpc->sample_lock);
