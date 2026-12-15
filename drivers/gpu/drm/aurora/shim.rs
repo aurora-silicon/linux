@@ -178,7 +178,7 @@ extern "C" {
     fn aurora_shim_timeline_detach(timeline: *mut c_void);
     fn aurora_shim_timeline_node_alloc() -> *mut c_void;
     fn aurora_shim_timeline_node_free(node: *mut c_void);
-    #[cfg(CONFIG_KUNIT)]
+    #[cfg(CONFIG_KUNIT = "y")]
     fn aurora_shim_timeline_arm(
         timeline: *mut c_void, node: *mut c_void, fence: *mut bindings::dma_fence, point: u64,
     );
@@ -968,7 +968,7 @@ impl ProgressTimeline {
         (!p.is_null()).then(|| Self(core::sync::atomic::AtomicPtr::new(p)))
     }
 
-    #[cfg(CONFIG_KUNIT)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn arm(&self, node: TimelineNode, fence: &kernel::dma_fence::Fence, point: u64) {
         let tl = self.0.load(core::sync::atomic::Ordering::Acquire);
         if tl.is_null() {

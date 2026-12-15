@@ -1413,10 +1413,7 @@ pub(crate) fn validate_classic_fabric(spec: &ChipSpec, opp: &OppTable, num_cores
             }
         }
     }
-    if cl.require_power_sampling && opp.classic_power_sampling().is_none() {
-        return false;
-    }
-    true
+    !(cl.require_power_sampling && opp.classic_power_sampling().is_none())
 }
 
 fn encode_classic_aux_table(

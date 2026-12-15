@@ -2412,7 +2412,7 @@ impl FeedDetector {
         }
     }
 
-    #[cfg(CONFIG_KUNIT)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) const fn new(counter_hz: u64) -> Self { Self::new_inner(counter_hz, 0) }
 
     pub(crate) const fn new_gated(counter_hz: u64) -> Self {

@@ -113,6 +113,7 @@ SUITES = [
       'include/linux/soc/apple/pci-apple-piodma.h', 'net/wireless/', 'include/net/cfg80211.h'],
      ['--kernel_args=panic_on_warn=1']),
     ('asahi', 'drivers/gpu/drm/asahi/.kunitconfig', True, ['drivers/gpu/drm/asahi/', 'include/uapi/drm/asahi_drm.h', 'rust/'], []),
+    ('aurora', 'drivers/gpu/drm/aurora/.kunitconfig', True, ['drivers/gpu/drm/aurora/', 'include/uapi/drm/aurora_drm.h', 'rust/'], []),
     ('sep', 'drivers/soc/apple/sep.kunitconfig', True,
      ['drivers/soc/apple/*.rs', 'drivers/soc/apple/*_shim*', 'drivers/soc/apple/sep*', 'include/linux/apple-sep*',
       'include/uapi/linux/apple-sep.h', 'rust/'], ['apple_sep*']),
@@ -121,7 +122,7 @@ SUITES = [
      ['sound/soc/apple/aop_capture_gate.rs', 'sound/soc/apple/*capture-indicator*', 'include/linux/soc/apple/display.h',
       'rust/'], ['snd_soc_apple_aop_capture_gate']),
 ]
-SMOKE = ['dcp-topology', 'asahi']
+SMOKE = ['dcp-topology', 'aurora']
 # Code every KUnit kernel builds: the smoke set covers it.
 SHARED = ['include/', 'rust/', 'arch/arm64/', 'tools/testing/kunit/', 'scripts/', 'kernel/', 'mm/', 'lib/',
           'init/', 'drivers/base/', 'drivers/of/', '*/Kconfig*', 'Kconfig*', '*/Makefile', 'Makefile']

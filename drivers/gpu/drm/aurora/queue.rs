@@ -326,7 +326,7 @@ impl ForeignTsWriters {
         self.prune();
         core::array::from_fn(|i| self.fences[i].clone())
     }
-    #[cfg(CONFIG_KUNIT)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn has_pending(&mut self) -> bool {
         self.prune();
         self.fences.iter().any(Option::is_some)
@@ -491,11 +491,11 @@ pub(crate) fn compute_channel(
     chans.iter().enumerate().min_by_key(|&(i, c)| (c.0, c.1, i)).map(|(i, _)| i)
 }
 
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) const fn sksm_graph_from_worker(
     classic: bool, has_graph: bool, from_kick: bool,
 ) -> bool { !classic && !has_graph && from_kick }
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) const fn sksm_render_claim_at_kick(
     classic: bool, has_graph: bool, has_claim: bool,
 ) -> bool { !classic && !has_graph && !has_claim }
@@ -727,7 +727,7 @@ pub(crate) fn find_live_render_overlap(
         .max_by_key(|(_, e)| e.seq).map(|(p, e)| (p, e.fs_kick, e.ord))
 }
 
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) const fn sibling_claim_at_kick(
     computes: bool, channels: usize, bound: usize, has_claim: bool,
 ) -> bool { computes && bound < channels && !has_claim }
@@ -735,7 +735,7 @@ pub(crate) const fn classic_render_claim_at_kick(has_pair: bool, has_claim: bool
     !has_pair && !has_claim
 }
 
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_KUNIT = "y")]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SiblingBind {
     ClaimAndKeep,
@@ -743,7 +743,7 @@ pub(crate) enum SiblingBind {
     NoSibling,
 }
 
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) const fn sibling_bind(from_kick: bool, has_claim: bool) -> SiblingBind {
     if from_kick {
         SiblingBind::ClaimAndKeep
@@ -1048,7 +1048,7 @@ pub(crate) fn pool_wait<F>(from_kick: bool, retire: Option<F>) -> PoolWait<F> {
     }
 }
 
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn pool_va_room(grown: Result) -> Result<Option<()>> {
     match grown {
         Ok(()) => Ok(Some(())),
@@ -1064,9 +1064,9 @@ pub(crate) fn g17p_pool_fits(blocks: usize) -> Result {
     Ok(())
 }
 
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) const POOL_DRAIN_LIMIT_NS: u64 = 500_000_000;
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) const POOL_VA_LIMIT_NS: u64 = 30_000_000_000;
 /// Idle window after which an open G17P compute queue's grown lower-VA pool is vacated.
 pub(crate) const COMPUTE_OPEN_IDLE_NS: u64 = 30_000_000_000;
@@ -1119,7 +1119,7 @@ enum Install {
     Pending(Option<Fence>),
 }
 
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_KUNIT = "y")]
 pub(crate) const fn render_sibling_claim_at_kick(
     renders: bool, pairs: usize, claimed: bool, bound: bool, has_claim: bool,
 ) -> bool { renders && pairs > 1 && claimed && !bound && !has_claim }
@@ -1413,6 +1413,7 @@ pub(crate) struct SksmComputeLayout {
 impl SksmComputeLayout {
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new(is_m5: bool, qid: u32) -> Self { Self::new_for(is_m5, false, qid) }
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new_for(is_m5: bool, is_v26b123: bool, qid: u32) -> Self {
         Self::new_for_clusters(is_m5, is_v26b123, 2, qid)
     }
@@ -4979,7 +4980,7 @@ impl<T> Fifo<T> {
         self.head += 1;
         v
     }
-    #[cfg(CONFIG_KUNIT)]
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn take_all(&mut self) -> impl Iterator<Item = T> {
         self.head = 0;
         core::mem::take(&mut self.slots).into_iter().flatten()
