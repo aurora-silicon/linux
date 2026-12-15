@@ -19,6 +19,7 @@ static const char *const apple_sleep_test_profiles[] = {
 	"apple,t8112-sleep",
 	"apple,t8122-sleep",
 	"apple,t6030-sleep",
+	"apple,t6031-sleep",
 	"apple,t6020-sleep",
 };
 
@@ -89,12 +90,13 @@ static void apple_sleep_test_known_profiles(struct kunit *test)
 		KUNIT_EXPECT_STREQ(test, id->compatible, apple_sleep_test_profiles[n]);
 		if (!strcmp(id->compatible, "apple,t8142-sleep") ||
 		    !strcmp(id->compatible, "apple,t8152-sleep") ||
-		    !strcmp(id->compatible, "apple,t8122-sleep")) {
+		    !strcmp(id->compatible, "apple,t8122-sleep") ||
+		    !strcmp(id->compatible, "apple,t6031-sleep")) {
 			const struct apple_sleep_soc *soc = id->data;
 
 			KUNIT_ASSERT_NOT_NULL(test, soc);
 			KUNIT_EXPECT_TRUE(test, soc->derived);
-			/* T8142 has run full sleeps and wakes; T8122 and T8152 have not. */
+			/* Board qualification can override the default at probe. */
 			KUNIT_EXPECT_EQ(test, (int)soc->untested,
 					strcmp(id->compatible, "apple,t8142-sleep") != 0);
 		} else if (!strcmp(id->compatible, "apple,t8112-sleep") ||
@@ -191,6 +193,9 @@ static void apple_sleep_test_ops(struct kunit *test)
 			continue;
 		}
 		KUNIT_EXPECT_EQ(test, apple_sleep_profile_validate(soc), 0);
+		if (soc->regions)
+			KUNIT_EXPECT_EQ_MSG(test, sleep_region_validate(soc->regions), 0,
+					    "%s", id->compatible);
 		KUNIT_ASSERT_NOT_NULL_MSG(test, ops, "%s has no operations", id->compatible);
 		KUNIT_EXPECT_NOT_NULL(test, ops->deep_wfi_arm);
 		/* Its own irreversible steps and preparation, or the shared ones around these two */
@@ -233,7 +238,7 @@ static void apple_sleep_test_wake_names(struct kunit *test)
 		int i, j;
 
 		/* A profile without a "wake" block (T6040 arms its own) has no last word */
-		if (soc->regions || !soc->wake_words)
+		if (!soc->wake_words)
 			continue;
 		KUNIT_EXPECT_NE(test, soc->wake_last_word, 0);
 		for (i = 0; i < soc->nwake_names; i++) {
@@ -1279,6 +1284,51 @@ static void apple_sleep_test_disabled_gate(struct kunit *test)
 }
 
 /*
+ * t6031-base.dtsi lists four E cores followed by two sets of six P cores.
+ * Both P clusters use Aff2 = 1. Their CPU-start bits must remain distinct.
+ */
+static void apple_sleep_test_t6031_topology(struct kunit *test)
+{
+	static const struct {
+		u64 first;
+		unsigned int count;
+	} clusters[] = {
+		{ 0x00000, 4 },
+		{ 0x10100, 6 },
+		{ 0x10200, 6 },
+	};
+	const struct apple_sleep_soc *soc = &t6031_sleep_soc;
+	struct apple_sleep *s;
+	unsigned int c, core, next = 0;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->soc = soc;
+	KUNIT_ASSERT_NOT_NULL(test, soc->cpu_valid);
+	KUNIT_ASSERT_NOT_NULL(test, soc->cpu_start_first_bit);
+	KUNIT_ASSERT_EQ(test, soc->cpu_clusters, ARRAY_SIZE(clusters));
+	for (c = 0; c < ARRAY_SIZE(clusters); c++) {
+		u64 first = clusters[c].first;
+
+		KUNIT_ASSERT_EQ(test, soc->cpu_start_first_bit[c], next);
+		KUNIT_EXPECT_LE(test, clusters[c].count, soc->cpu_cores_per_cluster);
+		for (core = 0; core < clusters[c].count; core++) {
+			u64 mpidr = first + core;
+
+			KUNIT_EXPECT_TRUE(test, soc->cpu_valid(mpidr));
+			KUNIT_ASSERT_EQ(test, sleep_cpu_cluster(s, mpidr), c);
+			KUNIT_EXPECT_EQ(test, sleep_cpu_start_bit(s, mpidr), BIT(next));
+			next++;
+		}
+		KUNIT_EXPECT_FALSE(test, soc->cpu_valid(first + core));
+		/* An E core cannot use the P affinity, or vice versa. */
+		KUNIT_EXPECT_FALSE(test, soc->cpu_valid(first ^ BIT_ULL(16)));
+	}
+	KUNIT_EXPECT_FALSE(test, soc->cpu_valid(0x10300));
+	KUNIT_EXPECT_FALSE(test, soc->cpu_valid(BIT_ULL(32) | 0x10200));
+}
+
+/*
  * T8152 has 12 cores across two hardware complexes (EACC 0..5, PACC0 6..11)
  * whose P (Aff2=1) and M (Aff2=4) cores share Aff1=1 and Aff0=0..5.
  */
@@ -1743,6 +1793,7 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t8132_amcc1_stop),
 	KUNIT_CASE(apple_sleep_test_external_dark_wake),
 	KUNIT_CASE(apple_sleep_test_disabled_gate),
+	KUNIT_CASE(apple_sleep_test_t6031_topology),
 	KUNIT_CASE(apple_sleep_test_t8152_topology),
 	{}
 };
