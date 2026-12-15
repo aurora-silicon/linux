@@ -199,6 +199,36 @@ pub(crate) const T6040_REGISTER_WINDOWS: [V26b123Window; 25] = [
     V26b123Window::single(43, 0x2_88e6_0000, 0x47_4000, 0x58, 0xe6_0000, 2, true),
 ];
 
+/// Four-cluster T6041 (M4 Max) 26B123 register map (8 MCC default; `apply_mcc` resizes slot 3
+/// and shifts following VAs to 6 MCC for 32-core parts via `apple,active-mcc-bit-vector`).
+pub(crate) const T6041_REGISTER_WINDOWS: [V26b123Window; 25] = [
+    V26b123Window::single(0, 0x5_0241_4000, 0x20_0000, 0x4000, 0, 2, false),
+    V26b123Window::single(3, 0x2_201c_4000, 0x20_8000, 0x1_8000, 0, 2, false).multi(8, 0x200_0000),
+    V26b123Window::single(4, 0x5_0244_c000, 0x2c_c000, 0x4000, 0, 0, false),
+    V26b123Window::single(9, 0x5_003d_0000, 0x2d_4000, 0x4000, 0, 2, false),
+    V26b123Window::single(10, 0x5_003c_0000, 0x2d_c000, 0x4000, 0, 0, false),
+    V26b123Window::single(11, 0x5_003d_8000, 0x2e_4000, 0x4000, 0, 2, false),
+    V26b123Window::single(12, 0x4_8565_c000, 0x2e_c000, 0x4000, 0, 2, false),
+    V26b123Window::single(14, 0x5_0040_0000, 0x2f_4000, 0x1_0000, 0, 0, false),
+    V26b123Window::single(15, 0x5_0cdc_0000, 0x30_8000, 0x4000, 0, 0, false),
+    V26b123Window::single(17, 0x2_8800_0000, 0x31_0000, 0x2_1400, 0, 2, true),
+    V26b123Window::single(20, 0x2_8b00_0000, 0x33_8000, 0x4_0000, 0, 2, true).multi(4, 0x20_0000),
+    V26b123Window::single(22, 0x2_8900_0000, 0x43_c000, 0x8000, 0, 2, true),
+    V26b123Window::single(26, 0x2_88d0_4000, 0x44_8000, 0x8000, 0xd0_4000, 2, true),
+    V26b123Window::single(28, 0x2_88d5_8000, 0x45_4000, 0x8000, 0xd5_8000, 2, true),
+    V26b123Window::single(29, 0x2_88d1_0000, 0x46_0000, 0x4000, 0xd1_0000, 2, true),
+    V26b123Window::single(31, 0x2_88d4_0000, 0x46_8000, 0x4000, 0xd4_0000, 2, true),
+    V26b123Window::single(32, 0x2_88d6_0000, 0x47_0000, 0x2_0000, 0xd6_0000, 2, true),
+    V26b123Window::single(33, 0x2_88d4_4000, 0x49_4000, 0x4000, 0xd4_4000, 2, true),
+    V26b123Window::single(34, 0x2_88d4_c000, 0x49_c000, 0x200, 0xd4_c000, 2, true),
+    V26b123Window::single(35, 0x2_88e0_0000, 0x4a_4000, 0x4000, 0xe0_0000, 2, true),
+    V26b123Window::single(37, 0x2_88e4_0000, 0x4a_c000, 0x4000, 0xe4_0000, 2, true),
+    V26b123Window::single(39, 0x2_88e0_8000, 0x4b_4000, 0x8000, 0, 2, true),
+    V26b123Window::single(40, 0x2_88e1_c000, 0x4c_0000, 0x4000, 0xe1_c000, 2, true),
+    V26b123Window::single(41, 0x2_88e1_f800, 0x4c_b800, 0x4000, 0, 2, true),
+    V26b123Window::single(43, 0x2_88e6_0000, 0x4d_4000, 0x58, 0xe6_0000, 2, true),
+];
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct V26b123AonSensor {
     pub(crate) key: [u8; 4],
@@ -212,6 +242,78 @@ pub(crate) const T6040_AON_SENSORS: [V26b123AonSensor; 3] = [
     V26b123AonSensor { key: *b"g1TR", selector: 0x00b5_0001, config: 0x1401 },
     V26b123AonSensor { key: *b"r0TR", selector: 0x00c1_0001, config: 0x1401 },
 ];
+
+pub(crate) const T6041_AON_KEYS: [u32; 5] = [
+    u32::from_be_bytes(*b"g0TR"),
+    u32::from_be_bytes(*b"g1TR"),
+    u32::from_be_bytes(*b"g2TR"),
+    u32::from_be_bytes(*b"g3TR"),
+    u32::from_be_bytes(*b"r0TR"),
+];
+
+#[rustfmt::skip]
+pub(crate) const T6041_AON_SENSORS: [V26b123AonSensor; 5] = [
+    V26b123AonSensor { key: *b"g0TR", selector: 0x00c2_0001, config: 0x1401 },
+    V26b123AonSensor { key: *b"g1TR", selector: 0x0097_0001, config: 0x1401 },
+    V26b123AonSensor { key: *b"g2TR", selector: 0x0092_0001, config: 0x1401 },
+    V26b123AonSensor { key: *b"g3TR", selector: 0x00c7_0001, config: 0x1401 },
+    V26b123AonSensor { key: *b"r0TR", selector: 0x012c_0001, config: 0x1401 },
+];
+
+pub(crate) fn v26b123_check_aon_keys(table: &[u32; 15]) -> bool {
+    T6041_AON_KEYS.iter().enumerate().all(|(i, &key)| table[i * 3] == key)
+}
+
+pub(crate) fn v26b123_aon_sensors_from_table(table: &[u32; 15]) -> [V26b123AonSensor; 5] {
+    core::array::from_fn(|i| V26b123AonSensor {
+        key: table[i * 3].to_be_bytes(),
+        selector: table[i * 3 + 1],
+        config: table[i * 3 + 2],
+    })
+}
+
+/// Four-cluster T6041 power configuration words that differ from the two-cluster 25G83 base.
+pub(crate) const T6041_POWER_CONFIG_WORDS: &[(usize, u32, usize)] = &[
+    (0x3b5c, 0x2a22_2aa2, 1),
+    (0x6328, u32::from_be_bytes(*b"g2TR"), 1),
+    (0x632c, u32::from_be_bytes(*b"g3TR"), 1),
+    (0x6360, 0x5, 1),
+];
+
+pub(crate) struct V26b123SocProfile {
+    pub(crate) windows: &'static [V26b123Window; 25],
+    pub(crate) aon_sensors: &'static [V26b123AonSensor],
+    pub(crate) power_overlay: &'static [(usize, u32, usize)],
+    pub(crate) hwdata_overrides: &'static [(usize, u32)],
+    pub(crate) power_state_overrides: &'static [(usize, u32)],
+    pub(crate) region_c: &'static V26b123RegionCConfig,
+}
+
+pub(crate) const T6040_PROFILE: V26b123SocProfile = V26b123SocProfile {
+    windows: &T6040_REGISTER_WINDOWS,
+    aon_sensors: &T6040_AON_SENSORS,
+    power_overlay: &[],
+    hwdata_overrides: &T6040_HWDATA_OVERRIDES,
+    power_state_overrides: &T6040_POWER_STATE_OVERRIDES,
+    region_c: &T6040_REGION_C,
+};
+
+pub(crate) const T6041_PROFILE: V26b123SocProfile = V26b123SocProfile {
+    windows: &T6041_REGISTER_WINDOWS,
+    aon_sensors: &T6041_AON_SENSORS,
+    power_overlay: T6041_POWER_CONFIG_WORDS,
+    hwdata_overrides: &[],
+    power_state_overrides: &[],
+    region_c: &T6040_REGION_C,
+};
+
+pub(crate) fn v26b123_profile(clusters: usize) -> Result<&'static V26b123SocProfile> {
+    match clusters {
+        2 => Ok(&T6040_PROFILE),
+        4 => Ok(&T6041_PROFILE),
+        _ => Err(EINVAL),
+    }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct V26b123RegionCConfig {

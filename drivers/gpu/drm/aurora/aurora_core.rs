@@ -484,10 +484,10 @@ mod tests {
 
     #[test]
     fn test_chip_table_coverage() {
-        /* 6 Tier 3 G13/G14 + 2 Classic G15S/G16G + T6040 + G17P + 3 T6050 boards. */
-        eqs!(chip::CHIPS.len() => 13, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
-        checks!([0x8103, 0x6000, 0x6001, 0x8112, 0x6020, 0x6021, 0x6030, 0x8132, 0x6040, 0x8140,
-                 0x6050].iter().all(|&id| chip::lookup_by_id(id).is_some()),
+        /* 6 Tier 3 G13/G14 + 2 Classic G15S/G16G + T6040/T6041 + G17P + 3 T6050 boards. */
+        eqs!(chip::CHIPS.len() => 14, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
+        checks!([0x8103, 0x6000, 0x6001, 0x8112, 0x6020, 0x6021, 0x6030, 0x8132, 0x6040, 0x6041,
+                 0x8140, 0x6050].iter().all(|&id| chip::lookup_by_id(id).is_some()),
                 chip::lookup_by_id(0x8122).is_none(), chip::lookup_by_id(0xdead).is_none());
         let compute = |s: &chip::ChipSpec| (s.compute_channels(), s.firmware_cross_waits(),
             s.compute_visible_completion(), s.firmware_render_cross_waits());
@@ -501,7 +501,8 @@ mod tests {
             checks!(core::ptr::eq(ok!(s.m5), board), var != 'D' || ok!(s.m5).g17d_forms);
         }
         for spec in chip::CHIPS.iter().filter(|s| s.m5.is_none()) {
-            eqs!(compute(spec) => (1, !spec.is_classic_or_tier3(), false, false));
+            let cross = spec.has_flag(chip::CHIP_F_RENDER_CROSS_WAITS);
+            eqs!(compute(spec) => (1, !spec.is_classic_or_tier3(), false, cross));
         }
         checks!([(0x0b06_1100, 0x0001_040a), (0x0b04_1100, 0x0002_040a), (0x0a04_1100, 0x0001_040a)]
             .iter().all(|&(id, cnt)| chip::select_t6050(id, cnt).is_none()),
@@ -1577,7 +1578,8 @@ mod tests {
         for c in &crate::chip::CHIPS {
             eqs!(c.max_tile_buffer_bytes =>
                 if c.m5.is_some() { 65536 }
-                else if c.is_sksm_v26b123() || c.is_tier3() { 32768 } else { 49152 });
+                else if c.chip_id == 0x6040 || c.is_tier3() { 32768 }
+                else { 49152 });
         }
     }
 
@@ -2260,7 +2262,7 @@ mod tests {
             }
         }
         let ranges = &vm::CLASSIC_RENDER_CLIENT_RANGES;
-        eqs!(vm::CLASSIC_RENDER_POOL_BYTES => 124_688 * 1024,
+        eqs!(vm::CLASSIC_RENDER_POOL_BYTES => 150_928 * 1024,
             ranges.len() => 6 + vm::CLASSIC_RENDER_SLOTS);
         for s in 0..vm::CLASSIC_RENDER_SLOTS {
             let (base, size) = *ok!(ranges.get(6 + s));
@@ -5114,6 +5116,46 @@ mod tests {
         );
     }
     #[test]
+    fn test_classic_render_slot_va_layout() {
+        let ranges = &vm::CLASSIC_RENDER_CLIENT_RANGES;
+        checks!(vm::CLASSIC_RENDER_SLOTS >= 16, vm::CLASSIC_RENDER_SLOTS.is_power_of_two());
+        checks!(vm::CLASSIC_RENDER_SLOTS * 4 < 0x80);
+        eqs!(ranges.len() => 6 + vm::CLASSIC_RENDER_SLOTS);
+        for s in 0..vm::CLASSIC_RENDER_SLOTS {
+            let (base, size) = *ok!(ranges.get(6 + s));
+            checks!(
+                base >= 0x70_2000_0000,
+                size >= 0x28_0000 + vm::CLASSIC_TILEMAP_BYTES as u64,
+                base + size <= 0x70_6000_0000
+            );
+            if s + 1 < vm::CLASSIC_RENDER_SLOTS {
+                checks!(base + size <= ok!(ranges.get(7 + s)).0);
+            }
+        }
+        let work_end = fw::CL_R_WORK_BASE_GVA
+            + (fw::CLASSIC_RENDER_MAX_PAIRS as u64) * (fw::CL_R_WORK_TOTAL_BYTES as u64);
+        checks!(work_end <= 0x70_0400_0000);
+    }
+    #[test]
+    fn test_classic_stamp_rescan_predicate() {
+        use core::sync::atomic::AtomicU32;
+        checks!(
+            !fw::classic_needs_stamp_rescan(0),
+            !fw::classic_needs_stamp_rescan(1),
+            fw::classic_needs_stamp_rescan(2),
+            fw::classic_needs_stamp_rescan(4),
+            fw::classic_needs_stamp_rescan(vm::CLASSIC_RENDER_SLOTS)
+        );
+        let step = AtomicU32::new(0);
+        // Pipelined submits keep rescanning with stepped backoff until in_flight drops to <= 1.
+        eqs!(
+            fw::next_stamp_rescan_ns(&step, fw::classic_needs_stamp_rescan(4), false) => 20_000,
+            fw::next_stamp_rescan_ns(&step, fw::classic_needs_stamp_rescan(3), true) => 8_000,
+            fw::next_stamp_rescan_ns(&step, fw::classic_needs_stamp_rescan(1), true) => 0,
+            fw::next_stamp_rescan_ns(&step, fw::classic_needs_stamp_rescan(0), false) => 0
+        );
+    }
+    #[test]
     fn test_fw_wait_timeline_leaves() {
         use kernel::dma_fence::{FenceChain, RawDmaFence};
         use shim::fence_leaves as leaves;
@@ -5456,6 +5498,17 @@ mod tests {
                 let pb = lay.range(RendObj::PbPageList);
                 checks!(!lay.bulk_lower_ranges().contains(&pb), lay.lower_ranges().contains(&pb));
             }
+        }
+        /* 4-cluster non-M5 SKSM (T6041) 0x80000 operand state stays disjoint from CompObj::Pool. */
+        for qid in 32..64u32 {
+            let lay = queue::SksmComputeLayout::new_for_clusters(false, true, 4, qid);
+            let mut k = KVec::new();
+            for m in CM.iter().filter(|m| !m.bulk) {
+                ok!(k.push(lay.range(m.obj), GFP_KERNEL));
+            }
+            assert_disjoint_aligned(&lay.client_ranges());
+            eqs!(lay.bulk_lower_ranges() => lay.lower_ranges());
+            check(&lay.lower_ranges(), &lay.bulk_lower_ranges(), &k);
         }
         let (ms, t0) = (Delta::from_millis, Instant::<Monotonic>::now());
         let (kept, bulks) = (AtomicU32::new(0), AtomicU32::new(0));
@@ -6682,6 +6735,12 @@ mod tests {
             self.refused.set(Some((key, error)));
             self.refused_len.set(self.refused_len.get() + 1);
         }
+        fn ring_classic(&self, ch: u32) -> Result {
+            self.ring(queue::DoorbellKey { compute: ch == 2, dm: ch, prio: 0 })
+        }
+        fn refused_classic(&self, ch: u32, error: Error) {
+            self.refused(queue::DoorbellKey { compute: ch == 2, dm: ch, prio: 0 }, error);
+        }
     }
     struct FakeQueueLock<'a>(&'a FakeMailbox);
     impl<'a> FakeQueueLock<'a> {
@@ -7033,6 +7092,93 @@ mod tests {
         }
         eqs!(mb.locks.get() => 3, mb.holds.get() => 0);
         for i in 0..3 { eqs!(mb.holds_at_lock(i) => 0); }
+    }
+    #[test]
+    fn test_classic_slot_busy_and_doorbell_batch() {
+        use queue::{may_defer_classic_doorbell as defer, DoorbellKey};
+        use vm::{
+            classic_slot_settle_step as settle, ClassicSlotSettle as S,
+            CLASSIC_SLOT_SETTLE_LIMIT_NS as LIMIT, CLASSIC_SLOT_SPIN_ITERS as SPINS,
+        };
+        // Bounded non-sleeping settle step: brief spin, then non-blocking Keep, then hard timeout.
+        eqs!(
+            settle(0, 0, LIMIT) => S::Spin,
+            settle(SPINS - 1, 0, LIMIT) => S::Spin,
+            settle(SPINS, 0, LIMIT) => S::Keep,
+            settle(SPINS, LIMIT - 1, LIMIT) => S::Keep,
+            settle(SPINS, LIMIT, LIMIT) => S::TimedOut
+        );
+
+        let cc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
+        let rc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
+        let mut rc_ts = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
+        rc_ts.has_timestamps = true;
+        // Idle or first-ever submit always rings immediately; busy same-engine chains coalesce.
+        checks!(
+            !defer(false, false, false, Some(&rc), true),
+            !defer(true, false, true, Some(&rc), true),
+            defer(true, false, false, Some(&rc), false),
+            !defer(true, false, false, Some(&rc_ts), true),
+            !defer(true, false, false, Some(&cc), true),
+            defer(true, false, false, None, true),
+            !defer(true, false, false, None, false)
+        );
+
+        let fs = DoorbellKey { compute: false, dm: 1, prio: 0 };
+        let ta = DoorbellKey { compute: false, dm: 0, prio: 0 };
+        let comp = DoorbellKey { compute: true, dm: 2, prio: 0 };
+
+        // 14-pass render.pass_chain from idle: pass 0 rings FS->TA immediately; passes 1..13
+        // coalesce into one FS->TA flush after unlock_then_ring (4 doorbells instead of 28).
+        let mb = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
+            for pass in 0..14usize {
+                let next = (pass + 1 < 14).then_some(&rc);
+                let d = defer(pass > 0, false, false, next, true);
+                db.publish_classic(1, d);
+                db.publish_classic(0, d);
+            }
+            checks!(db.is_pending());
+            eqs!(mb.rh() => (2, 1), mb.rang(0) => Some((fs, 0)), mb.rang(1) => Some((ta, 0)));
+            queue::unlock_then_ring(g, &mut db);
+            checks!(!db.is_pending(), !mb.rang_locked(2), !mb.rang_locked(3));
+            eqs!(
+                mb.rh() => (4, 0),
+                mb.rang(2) => Some((fs, 1)),
+                mb.rang(3) => Some((ta, 1))
+            );
+        }
+
+        // Pre-block flush on slot-busy + cross-engine flush ordering (FS -> TA -> Compute).
+        let mb2 = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb2), FakeQueueLock::lock(&mb2));
+            db.publish_classic(1, true);
+            db.publish_classic(0, true);
+            checks!(db.is_pending());
+            eqs!(mb2.rh() => (0, 1));
+            // Pre-block flush before yielding on ClassicSlot.
+            db.flush();
+            checks!(!db.is_pending());
+            eqs!(
+                mb2.rh() => (2, 0),
+                mb2.rang(0) => Some((fs, 1)),
+                mb2.rang(1) => Some((ta, 1))
+            );
+            // Cross-engine switch flushes pending render FS->TA before compute ch 2.
+            db.publish_classic(1, true);
+            db.publish_classic(0, true);
+            db.publish_classic(2, false);
+            checks!(!db.is_pending());
+            eqs!(
+                mb2.rh() => (5, 0),
+                mb2.rang(2) => Some((fs, 1)),
+                mb2.rang(3) => Some((ta, 1)),
+                mb2.rang(4) => Some((comp, 0))
+            );
+            queue::unlock_then_ring(g, &mut db);
+        }
     }
 
     fn fw_va(o: u64) -> u64 { 0xffff_fc20_0000_0000 | o }
@@ -9170,8 +9316,139 @@ mod tests {
         for id in [0x8103u32, 0x6000, 0x6001, 0x8112, 0x6020, 0x6021] {
             assert!(ok!(chip::lookup_by_id(id)).tier3_shares_kernel_ttb1());
         }
-        for id in [0x6030u32, 0x8132, 0x6040, 0x8140, 0x6050] {
+        for id in [0x6030u32, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050] {
             assert!(!ok!(chip::lookup_by_id(id)).tier3_shares_kernel_ttb1());
         }
+    }
+
+    #[test]
+    fn test_t6041_m4max_v26b123_and_4cluster_features() {
+        let spec = ok!(chip::lookup_by_id(0x6041));
+        eqs!(
+            spec.gpu_gen => 16,
+            spec.gpu_variant => 'C' as u32,
+            spec.hal_gen => 200,
+            spec.render_pairs() => 1,
+            spec.max_tile_buffer_bytes => 49152
+        );
+        checks!(
+            spec.is_sksm_v26b123(),
+            spec.has_flag(chip::CHIP_F_T6040_CAL),
+            spec.firmware_render_cross_waits(),
+            spec.firmware_cross_waits()
+        );
+        /* 4-cluster v26b123 profile, MCC 8->6 shift, and AON table key validation. */
+        let prof = ok!(v::v26b123_profile(4));
+        eqs!(prof.aon_sensors.len() => 5, prof.power_overlay.len() => 4);
+        let mut wins = *prof.windows;
+        eqs!(wins[1].instances => 8, wins[2].va => v::V26B123_MMIO_APERTURE + 0x2c_c000);
+        let mut cal = v::V26b123Calibration {
+            states_a: [0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 15],
+            states_b: [0, 1, 2, 3, 4, 6, 7, 9, 11, 13, 15],
+            relative_a: [0, 10, 18, 25, 31, 40, 50, 62, 70, 78, 100],
+            relative_b: [0, 0, 22, 36, 47, 57, 68, 78, 84, 91, 100],
+            sram_min_mv: 810,
+            leakage: [0; 56],
+            max_power_mw: 129_702,
+            active_mcc_mask: Some(0x3f),
+            aon_table: None,
+            clusters: 4,
+            core_mask: 0xf6_fdbf_6fdb,
+            base_pstate: 1,
+        };
+        ok!(cal.apply_mcc(&mut wins, v::T6040_DEFAULT_SGX_PHYS));
+        eqs!(wins[1].instances => 6, wins[2].va => v::V26B123_MMIO_APERTURE + 0x29_c000);
+        ok!(cal.check_cores(&[0x3db, 0x3db, 0x3db, 0x3db]));
+        cal.core_mask = 0;
+        checks!(cal.check_cores(&[0x3db, 0x3db, 0x3db, 0x3db]).is_err());
+
+        let mut aon_tbl = [0u32; 15];
+        for (i, &k) in v::T6041_AON_KEYS.iter().enumerate() {
+            aon_tbl[i * 3] = k;
+            aon_tbl[i * 3 + 1] = 0x00c2_0001 + i as u32;
+            aon_tbl[i * 3 + 2] = 0x1401;
+        }
+        checks!(v::v26b123_check_aon_keys(&aon_tbl));
+        let rows = v::v26b123_aon_sensors_from_table(&aon_tbl);
+        eqs!(rows[0].key => *b"g0TR", rows[4].key => *b"r0TR");
+        aon_tbl[6] = 0;
+        checks!(!v::v26b123_check_aon_keys(&aon_tbl));
+
+        /* 4-cluster compute operand layout (0x80000) stays disjoint from Pool and next slot. */
+        let clay = queue::SksmComputeLayout::new_for_clusters(false, true, 4, 32);
+        let clay_next = queue::SksmComputeLayout::new_for_clusters(false, true, 4, 33);
+        let (op_va, op_sz) = clay.range(queue::CompObj::Operand);
+        let (pool_va, pool_sz) = clay.range(queue::CompObj::Pool);
+        let (next_va, _) = clay_next.range(queue::CompObj::KickRing);
+        eqs!(op_sz => 0x80000);
+        checks!(op_va + op_sz <= pool_va, pool_va + pool_sz <= next_va);
+        assert_disjoint_aligned(&clay.client_ranges());
+        let mut cdesc = kbuf!(0x1000);
+        let op = 0x70_041a_0000u64;
+        cmd::encode_sksm_compute_v25f84(&mut cdesc, &cmd::SksmComputeArgs {
+            operand_gva: op, num_clusters: 4, ..compute_args()
+        });
+        let find_reg = |buf: &[u8], reg: u32| -> Option<u64> {
+            let n = usize::from(rd16(buf, 0x01e));
+            for i in 0..n {
+                let off = 0x040 + i * 12;
+                if rd32(buf, off) == reg {
+                    return Some(rd64(buf, off + 4));
+                }
+            }
+            None
+        };
+        eqs!(find_reg(&cdesc, 0x0a5c9) => Some(op + 0x3c000),
+             find_reg(&cdesc, 0x140a8) => Some(op + 0x7a800));
+
+        /* 4-cluster V25G83 deflake offsets, clustered vs ta_mode_1 TA words, and 32-block TVB step. */
+        eqs!(
+            cmd::v25g83_deflake_offsets(4) => (0x140, 0xfc0),
+            cmd::v25g83_deflake_offsets(2) => (0xa0, 0x820),
+            cmd::v25g83_ta_segment_words(4, false) => (0x28_0540, 4, 0x5c),
+            cmd::v25g83_ta_segment_words(4, true) => (1, 0, 0x3c),
+            cmd::v25g83_ta_segment_words(2, false) => (0x20_0440, 4, 0x3c)
+        );
+        let pb4 = cmd::PbLayout::new_for(false, 64 << 30, true);
+        let tvb4 = target::tvb::Layout::new(pb4);
+        eqs!(
+            pb4.normal_blocks => cmd::G17P_PB_BLOCK_SLOTS,
+            pb4.grow_step => cmd::G17P_PB_GROW_FOUR_CLUSTERS,
+            tvb4.firmware_step(48) => 32
+        );
+    }
+
+    #[test]
+    fn test_classic_query_access_ts_barrier() {
+        use kernel::dma_fence::RawDmaFence;
+        use queue::{compute_needs_ts_barrier, ts_barrier, TsBarrier};
+        let no_qa = uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS;
+        checks!(
+            compute_needs_ts_barrier(true, 0),
+            !compute_needs_ts_barrier(true, no_qa),
+            !compute_needs_ts_barrier(false, 0),
+        );
+        /* Exercise Classic attach_timestamps() -> host_timestamps_writer() -> ts_barrier(). */
+        let slot = stamp_slot!(51);
+        let (f_ts, s_ts) = ok!(slot.push(false));
+        let ts = ok!(fence::TsDropNode::new(KVec::new()));
+        checks!(slot.attach_timestamps(s_ts, Some(ts)).is_none());
+        let (f_plain, _) = ok!(slot.push(false));
+        let writer = slot.host_timestamps_writer();
+        checks!(
+            writer.as_ref().is_some_and(|w| w.raw() == f_ts.raw()),
+            matches!(
+                ts_barrier(true, core::slice::from_ref(&writer)),
+                TsBarrier::Wait(x) if x.raw() == f_ts.raw()
+            ),
+            matches!(ts_barrier(false, core::slice::from_ref(&writer)), TsBarrier::Pass),
+        );
+        eqs!(slot.retire_hardirq(s_ts, 0) => 1);
+        checks!(
+            slot.host_timestamps_writer().is_none(),
+            slot.latest_pending().as_ref().is_some_and(|f| f.raw() == f_plain.raw()),
+            matches!(ts_barrier(true, &[None]), TsBarrier::Clear),
+        );
+        slot.abort_all(ECANCELED);
     }
 }

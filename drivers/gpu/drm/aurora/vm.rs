@@ -24,7 +24,7 @@ use crate::driver::AuroraDrmDevice;
 use crate::fence::{EngineTime, FwTimes, StampSlot};
 use crate::file::{FileQuota, QuotaClaim, QuotaKind};
 use crate::fw::{
-    ClassicRenderPipe, Firmware, FwObj, CLASSIC_DRAIN_POLLS, CLASSIC_DRAIN_POLL_US,
+    ClassicRenderPipe, Firmware, FwObj,
     CL_R_FS_QSTATE_OFF, CL_R_FS_USER_STAMP_OFF, CL_R_TA_QSTATE_OFF, CL_R_TA_USER_STAMP_OFF,
 };
 use crate::gem::{self, AuroraBo};
@@ -63,7 +63,7 @@ const C_PREEMPT_GVA: u64 = 0x70_0603_0000;
 const C_AUX_GVA: u64 = 0x70_0604_0000;
 const C_CTX_STORE_GVA: u64 = 0x70_0608_0000;
 
-pub(crate) const CLASSIC_RENDER_SLOTS: usize = 8;
+pub(crate) const CLASSIC_RENDER_SLOTS: usize = 16;
 pub(crate) const CLASSIC_TPC_BYTES: usize = 0x0020_0000;
 pub(crate) const CLASSIC_TILEMAP_BYTES: usize = 0x0010_0000;
 const PB_HEAP_BLOCKS: u32 = 512;
@@ -129,6 +129,16 @@ pub(crate) const CLASSIC_RENDER_CLIENT_RANGES: [(u64, u64); 6 + CLASSIC_RENDER_S
         s += 1;
     }
     r
+};
+
+const _: () = {
+    assert!(CLASSIC_RENDER_SLOTS >= 16);
+    assert!(CLASSIC_RENDER_SLOTS.is_power_of_two());
+    assert!(R_PASS_SPAN_BYTES <= R_PASS_STRIDE_GVA);
+    assert!(
+        R_PASS_BASE_GVA + (CLASSIC_RENDER_SLOTS as u64) * R_PASS_STRIDE_GVA <= 0x70_6000_0000
+    );
+    assert!(CLASSIC_RENDER_SLOTS * 4 < 0x80);
 };
 
 const CLASSIC_COMPUTE_CLIENT_RANGES: [(u64, u64); 6] = [
@@ -777,6 +787,31 @@ pub(crate) const fn classic_initbm(
     submitted: u64, reset_changed: bool, last_vm: u32, vm: u32,
 ) -> bool {
     submitted == 0 || reset_changed || last_vm != vm
+}
+
+pub(crate) const CLASSIC_SLOT_SPIN_ITERS: u32 = 8;
+pub(crate) const CLASSIC_SLOT_SPIN_US: i64 = 2;
+pub(crate) const CLASSIC_SLOT_SETTLE_LIMIT_NS: u64 = 500_000_000;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClassicSlotSettle {
+    Spin,
+    Keep,
+    TimedOut,
+}
+
+pub(crate) const fn classic_slot_settle_step(
+    spins: u32,
+    waited_ns: u64,
+    limit_ns: u64,
+) -> ClassicSlotSettle {
+    if spins < CLASSIC_SLOT_SPIN_ITERS {
+        ClassicSlotSettle::Spin
+    } else if waited_ns >= limit_ns {
+        ClassicSlotSettle::TimedOut
+    } else {
+        ClassicSlotSettle::Keep
+    }
 }
 
 pub(crate) fn classic_slot_gate(oldest: Option<Fence>, from_kick: bool) -> Option<Option<Fence>> {
@@ -2615,21 +2650,31 @@ impl Vm {
         &self,
         fw: &Arc<Firmware>,
         inline: bool,
+        slot_since: &mut Option<u64>,
+        mut on_busy: impl FnMut(),
     ) -> Result<ClassicRenderLock<'_>> {
-        let mut polls = 0u32;
+        let mut spins = 0u32;
+        let mut flushed = false;
         loop {
             if !fw.is_healthy() {
+                *slot_since = None;
                 return Err(EIO);
             }
             let guard = self.classic_render_pipe.lock();
             if self.classic_render_preparing.load(Ordering::Acquire) {
                 drop(guard);
+                if !flushed {
+                    on_busy();
+                }
+                *slot_since = None;
                 return Ok(ClassicRenderLock::Kept(None));
             }
             let Some(st) = guard.as_ref() else {
+                *slot_since = None;
                 return Err(ENOMEM);
             };
             if self.classic_render_mapped_pair.load(Ordering::Acquire) != st.pipe.pair_id {
+                *slot_since = None;
                 return Err(ENOMEM);
             }
             let rp = st.pipe.pool.as_deref().ok_or(ENOMEM)?;
@@ -2639,20 +2684,47 @@ impl Vm {
                 && !Self::classic_pass_slot_retired(&st.pipe, rslot);
             if !busy {
                 let prepared_rgen = Self::classic_render_prepare(rp)?;
+                *slot_since = None;
                 return Ok(ClassicRenderLock::Locked(guard, prepared_rgen));
             }
             let oldest = st.stamp_slot.oldest_pending();
             let pair = st.pipe.pair_id;
             drop(guard);
+            if !flushed {
+                on_busy();
+                flushed = true;
+            }
             if let Some(gate) = classic_slot_gate(oldest, inline) {
+                *slot_since = None;
                 return Ok(ClassicRenderLock::Kept(gate));
             }
-            if polls >= CLASSIC_DRAIN_POLLS {
-                fw.log_kick_timeout("classic_pass_slot", pair, self.asid(), 0, 500);
-                return Err(ETIMEDOUT);
+            let now = shim::timer_ns();
+            let start = slot_since.unwrap_or(now);
+            match classic_slot_settle_step(
+                spins,
+                now.saturating_sub(start),
+                CLASSIC_SLOT_SETTLE_LIMIT_NS,
+            ) {
+                ClassicSlotSettle::Spin => {
+                    spins += 1;
+                    kernel::time::delay::udelay(Delta::from_micros(CLASSIC_SLOT_SPIN_US));
+                }
+                ClassicSlotSettle::Keep => {
+                    *slot_since = Some(start);
+                    return Ok(ClassicRenderLock::Kept(None));
+                }
+                ClassicSlotSettle::TimedOut => {
+                    *slot_since = None;
+                    fw.log_kick_timeout(
+                        "classic_pass_slot",
+                        pair,
+                        self.asid(),
+                        0,
+                        (CLASSIC_SLOT_SETTLE_LIMIT_NS / 1_000_000) as u32,
+                    );
+                    return Err(ETIMEDOUT);
+                }
             }
-            polls += 1;
-            kernel::time::delay::fsleep(Delta::from_micros(CLASSIC_DRAIN_POLL_US));
         }
     }
 
@@ -2703,6 +2775,11 @@ impl Vm {
     pub(crate) fn latest_classic_render_fence(&self) -> Option<Fence> {
         let guard = self.classic_render_pipe.lock();
         guard.as_ref().and_then(|st| st.stamp_slot.latest_pending())
+    }
+
+    pub(crate) fn classic_render_ts_writer(&self) -> Option<Fence> {
+        let guard = self.classic_render_pipe.lock();
+        guard.as_ref().and_then(|st| st.stamp_slot.host_timestamps_writer())
     }
 
     pub(crate) fn scrub_classic_render_pair(rp: &ClassicRenderPool) -> Result {

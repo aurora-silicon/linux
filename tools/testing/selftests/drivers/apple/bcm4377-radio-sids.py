@@ -111,7 +111,7 @@ struct apple_dart_hw {
 struct apple_dart {
     const struct apple_dart_hw *hw;
     u16 managed_sids, version;
-    bool locked, managed_failed, managed_lock, retained, retained_mtp, supports_bypass;
+    bool locked, managed_failed, managed_lock, retained, retained_mtp, retained_mtp_translated, retained_mtp_narrow, retained_mtp_narrowed, supports_bypass;
     bool four_level, per_stream, tunneled, fw_mirror, fw_handoff;
     bool pending, preserve_display;
     bool isp_host, cold_ane, live_mtp, display_dark, display_tlb_stale, commands_gated;
@@ -386,6 +386,13 @@ static u32 apple_pcie_port_readl(struct apple_pcie_port *p, unsigned o)
     if (o==PORT_STATUS) return p->status;
     if (o==PORT_LINKSTS) return p->link;
     assert(o<16); return p->entries[o];
+}
+static int apple_dart_narrow_live_mtp_streams(struct apple_dart *dart,
+                                              struct apple_dart_stream_map *m,
+                                              int levels)
+{
+    (void)dart; (void)m; (void)levels;
+    return 0;
 }
 '''
     display = (root / 'drivers/iommu/apple-dart-dcp.h').read_text()
