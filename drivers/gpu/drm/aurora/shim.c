@@ -124,7 +124,7 @@ bool aurora_shim_delayed_work_arm(void *dwork_ctx, unsigned int delay_ms);
 bool aurora_shim_delayed_work_mod(void *dwork_ctx, unsigned int delay_ms);
 void aurora_shim_delayed_work_cancel(void *dwork_ctx);
 void aurora_shim_delayed_work_destroy(void *dwork_ctx);
-void *aurora_shim_hrtimer_alloc(bool (*fn)(void *), void *ctx, u64 period_ns);
+void *aurora_shim_hrtimer_alloc(u64 (*fn)(void *ctx), void *ctx, u64 period_ns);
 void aurora_shim_hrtimer_arm(void *hrtimer_ctx);
 void aurora_shim_hrtimer_cancel(void *hrtimer_ctx);
 void aurora_shim_hrtimer_destroy(void *hrtimer_ctx);
@@ -889,6 +889,7 @@ void *aurora_shim_rt_worker_alloc(void)
 	if (IS_ERR(worker))
 		return NULL;
 	sched_set_fifo_low(worker->task);
+	wake_up_process(worker->task);
 	return worker;
 }
 
@@ -1079,7 +1080,7 @@ void aurora_shim_delayed_work_destroy(void *dwork_ctx)
 
 struct aurora_hrtimer_ctx {
 	struct hrtimer timer;
-	bool (*fn)(void *);
+	u64 (*fn)(void *ctx);
 	void *ctx;
 	u64 period_ns;
 };
@@ -1088,15 +1089,16 @@ static enum hrtimer_restart aurora_hrtimer_trampoline(struct hrtimer *timer)
 {
 	struct aurora_hrtimer_ctx *h =
 		container_of(timer, struct aurora_hrtimer_ctx, timer);
+	u64 next_ns = h->fn(h->ctx);
 
 	/* Started again from its own callback, the timer stays queued after it returns. */
-	if (h->fn(h->ctx))
-		hrtimer_start(timer, ns_to_ktime(h->period_ns),
+	if (next_ns)
+		hrtimer_start(timer, ns_to_ktime(next_ns),
 			      HRTIMER_MODE_REL_HARD);
 	return HRTIMER_NORESTART;
 }
 
-void *aurora_shim_hrtimer_alloc(bool (*fn)(void *), void *ctx, u64 period_ns)
+void *aurora_shim_hrtimer_alloc(u64 (*fn)(void *ctx), void *ctx, u64 period_ns)
 {
 	struct aurora_hrtimer_ctx *h;
 
@@ -1852,6 +1854,13 @@ void *aurora_shim_backlog_alloc_pooled(void *pool_ptr, void (*fn)(void *),
 	sched_set_fifo_low(b->worker->task);
 	if (util_min > 0)
 		aurora_backlog_apply_uclamp(b->worker->task, util_min);
+	/*
+	 * kthread_create_worker() leaves the task unstarted in
+	 * TASK_UNINTERRUPTIBLE until its first wakeup; wake it now so an
+	 * idle or pooled worker enters kthread_worker_fn() and parks in
+	 * TASK_INTERRUPTIBLE instead of tripping hung_task.
+	 */
+	wake_up_process(b->worker->task);
 	return b;
 }
 
