@@ -2025,6 +2025,9 @@ mod tests {
         );
         for (id, takes, ctakes) in [
             (0x6030, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6031, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6032, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
+            (0x6034, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x8132, COMMON, AS_BUILD | NO_QUERY), (0x8140, COMMON, AS_BUILD | NO_QUERY),
             (0x6050, COMMON | WRITES | WHOLE, MATRIX | VISIBLE | NO_QUERY | ring::COST_MASK),
         ] {
@@ -7621,6 +7624,7 @@ mod tests {
         let geo = cmd::ClassicGeometry::new(&pkt, 0x70_2001_0000, 2, 15);
         assert!(cmd::classic_cluster_eligible(&pkt, &geo, true, 2));
         assert!(cmd::classic_cluster_eligible(&pkt, &geo, true, 4));
+        assert!(cmd::classic_cluster_eligible(&pkt, &geo, true, 8));
         assert!(!cmd::classic_cluster_eligible(&pkt, &geo, true, 1));
         assert!(!cmd::classic_cluster_eligible(&pkt, &geo, false, 2));
 
@@ -7632,6 +7636,7 @@ mod tests {
         pkt_nocl.render_flags =
             uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
         assert!(!cmd::classic_cluster_eligible(&pkt_nocl, &geo, true, 2));
+        assert!(!cmd::classic_cluster_eligible(&pkt_nocl, &geo, true, 8));
 
         let cl = ok!(cmd::ClassicClusterLayout::new_for(
             &geo,
