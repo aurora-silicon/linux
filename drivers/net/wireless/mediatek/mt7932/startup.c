@@ -857,6 +857,7 @@ int mt_register_regulatory_gate(struct mt7932 *m)
 	m->wiphy->max_scan_ie_len = 600;
 #ifdef CONFIG_PM
 	m->wiphy->wowlan = &mt_wowlan_support;
+	device_wakeup_enable(&m->pdev->dev);
 #endif
 	m->wiphy->reg_notifier = mt_regulatory_notify;
 	/* World roaming may relax NO_IR after observing an AP beacon without

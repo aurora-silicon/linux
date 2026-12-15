@@ -518,6 +518,7 @@ static int apple_rtkit_helper_probe(struct platform_device *pdev)
 		apple_rtkit_helper_stop_own(helper);
 		return ret;
 	}
+	device_enable_async_suspend(dev);
 	return 0;
 }
 
