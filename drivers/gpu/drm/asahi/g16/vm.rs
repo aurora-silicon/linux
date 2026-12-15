@@ -2,9 +2,9 @@
 
 //! User VMs on G16.
 //!
-//! A user VM is a shared-layer [`mmu::Vm`] created by the adopted UAT, with tracked status
-//! ([`mmu::Vm::with_tracked_status`]: VM_STATUS, mirror, job guards, deferred close; no residency
-//! reclaim). At creation:
+//! A user VM is a shared-layer [`mmu::Vm`] created by the adopted UAT, with tracked status and
+//! idle-VM residency reclaim ([`mmu::Vm::with_status`]: VM_STATUS, mirror, job guards, deferred
+//! close, shrinkers and pressure-triggered idle reclaim). At creation:
 //!
 //! - install the client aliases of the firmware objects marked for every user VM
 //!   ([`object::Objects::clients`]) as driver mappings at their fixed GVAs, and reserve
@@ -27,11 +27,11 @@
 //! holds a `Vm` reference. The registry drops its reference once the shared lifetime reports the
 //! client's handle closed ([`mmu::Vm::is_closed`]), via the shared close hook. After the last
 //! queue, job or retained resource owner releases it, preallocated cleanup releases the slot
-//! outside the completion mutex (failed jobs are retained until reboot, and their VM's slot
-//! with them).
+//! outside the completion mutex. Quarantined firmware storage may retain a binding after
+//! the last job guard has drained the user mappings.
 //!
 //! User page tables are cleaned to the point of coherency by the shared `pgtable.rs` (enabled by
-//! the adopted UAT); user objects are prepared at creation (`gpu::Gpu::prepare_new_objects`).
+//! the adopted UAT); user objects populate lazily on first bind or CPU fault.
 //! User leaves use the shared GPU-shared protections (AttrIndex 2) for NC and WRITEBACK objects
 //! alike.
 
@@ -372,7 +372,6 @@ impl Registry {
         vm: &mmu::Vm,
         aliases: &[ClientAlias],
     ) -> Result<(KVec<mmu::KernelMapping>, KVec<Range<u64>>)> {
-        let mut mappings = KVec::with_capacity(aliases.len() + 1, GFP_KERNEL)?;
         // Every M4 client root owns a fresh zeroed 64 KiB context store. It is not a
         // shared firmware object and cannot alias another client's context. The mapping
         // retains its GEM pin until all queues/jobs and deferred closes have retired.
@@ -380,28 +379,31 @@ impl Registry {
         let registered = context.gem.dev().registration_guard().ok_or(ENODEV)?;
         let parent: &kernel::platform::Device<kernel::device::Bound> = registered.as_ref();
         gem::prepare_new_object(&context.gem, parent.as_ref())?;
-        mappings.push(
-            vm.map_at(
+        // One exec lock for the context and every alias. Each mapping pins its own GEM; on a
+        // failure the partial mappings drop after the exec lock is released, and an adopted
+        // tree that failed retains its node (mmu::Vm::map_at_many).
+        let mut maps = KVec::with_capacity(aliases.len() + 1, GFP_KERNEL)?;
+        maps.push(
+            (
                 0x1000000000,
                 0x10000,
-                &context.gem,
+                &*context.gem,
                 mmu::Prot::from_pte(hw::pte::LEAF_NC),
-                false,
-            )?,
+            ),
             GFP_KERNEL,
         )?;
         for alias in aliases {
-            mappings.push(
-                vm.map_at(
+            maps.push(
+                (
                     alias.gva,
                     alias.size,
-                    &alias.gem,
+                    &*alias.gem,
                     mmu::Prot::from_pte(alias.leaf),
-                    false,
-                )?,
+                ),
                 GFP_KERNEL,
             )?;
         }
+        let mappings = vm.map_at_many(&maps)?;
         let ranges = reserved_ranges();
         let mut reserved = KVec::with_capacity(ranges.len(), GFP_KERNEL)?;
         for range in ranges {
@@ -477,7 +479,7 @@ pub(crate) fn new_vm(
     let mut vm = gpu
         .uat
         .new_vm(id, kernel_range.clone())?
-        .with_tracked_status()?;
+        .with_status()?;
     if let Some(memory) = memory {
         vm = vm.with_memory_client(memory);
     }

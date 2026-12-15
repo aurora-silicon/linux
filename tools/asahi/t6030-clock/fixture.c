@@ -40,7 +40,7 @@ struct apple_atcphy {
 		u8 *core;
 	} regs;
 	bool idle_rpm, mode_dirty, pipe_pending, pd_was_off;
-	bool tunnel_clock_on;
+	bool tunnel_clock_on, tunnel_stop_pending;
 	u8 tunnel_rate, tunnel_users, tunnel_dpin_rate[2];
 	unsigned tunnel_source[2];
 	bool tunnel_ack_stale;
@@ -103,9 +103,18 @@ static struct apple_atcphy *phy_get_drvdata(struct phy *p)
 	return p->data;
 }
 static const char *machine = "apple,t6030";
-static bool of_machine_is_compatible(const char *s)
+static __attribute__((unused)) bool of_machine_is_compatible(const char *s)
 {
 	return !strcmp(s, machine);
+}
+/* Production (dcp-fabric.c): the display crossbar blocks of the "machine" here. */
+static __attribute__((unused)) bool dcp_fabric_t6030_xbar(void)
+{
+	return !strcmp(machine, "apple,t6030");
+}
+static __attribute__((unused)) bool dcp_fabric_t6050_xbar(void)
+{
+	return !strcmp(machine, "apple,t6050");
 }
 static int atcphy_restore_after_pd_off(struct apple_atcphy *p)
 {
@@ -184,6 +193,11 @@ static int phy_configure(struct phy *p, union phy_configure_opts *opts)
  * paths must never be taken.
  */
 static bool dcp_is_t8132_ext(const struct apple_dcp *dcp)
+{
+	return false;
+}
+/* Production: any apple,t8132-dcpext, whatever its firmware. None here either. */
+static bool dcp_t8132_ext_hw(const struct apple_dcp *dcp)
 {
 	return false;
 }
@@ -296,6 +310,34 @@ int main(int argc, char **argv)
 				  .mode = APPLE_ATCPHY_MODE_USB4 };
 	running_phy = &d;
 	struct phy phy = { .ops = &apple_atc_dp_phy_ops, .data = &d };
+	if (!strncmp(name, "retry-stop-", 11)) {
+		unsigned int old = !strcmp(name, "retry-stop-1"), next = 1 - old;
+		unsigned int saved;
+
+		hw.gen = ATCPHY_GENERATION_T8132;
+		assert(!apple_atc_dp_tunnel_rate_source(&phy, 4, old, 0x1e));
+		faults = UINT64_C(1) << polls;
+		assert(apple_atc_dp_tunnel_rate_source(&phy, 4, old, 0) == -ETIMEDOUT);
+		saved = writes;
+		assert(apple_atc_dp_tunnel_rate_source(&phy, 2, next, 0x14) == -EBUSY);
+		assert(writes == saved);
+		if (!strcmp(name, "retry-stop-timeout")) {
+			assert(apple_atc_dp_tunnel_rate_source(&phy, 4, next, 0x12) == -EINVAL);
+			assert(writes == saved);
+			faults = UINT64_C(1) << polls;
+			assert(apple_atc_dp_tunnel_rate_source(&phy, 4, next, 0x14) == -ETIMEDOUT);
+			assert(d.tunnel_users == BIT(old) && d.tunnel_clock_on && !d.tunnel_rate);
+		}
+		faults = 0;
+		assert(!apple_atc_dp_tunnel_rate_source(&phy, 4, next, 0x14));
+		assert(d.tunnel_users == BIT(next) && d.tunnel_dpin_rate[next] == 0x14);
+		assert(!d.tunnel_dpin_rate[old] && !d.tunnel_stop_pending);
+		assert(!apple_atc_dp_tunnel_rate_source(&phy, 4, old, 0));
+		assert(d.tunnel_users == BIT(next) && d.tunnel_clock_on);
+		assert(!apple_atc_dp_tunnel_rate_source(&phy, 4, next, 0));
+		assert(!d.tunnel_users && !d.tunnel_clock_on);
+		return 0;
+	}
 	if (!strcmp(name, "t6050-dpin-clocks")) {
 		/* DP IN n runs the PHY's tunnel clock n + 1; no T8122 register is touched. */
 		const u8 rates[] = { 0x14, 0x1e, 0x81, 0x82 };
@@ -402,6 +444,7 @@ int main(int argc, char **argv)
 		assert(d.tunnel_clock_on && !d.tunnel_rate &&
 		       d.tunnel_users == 1);
 		unsigned saved = writes;
+		assert(clock_call(&phy, 0, 1, 0x14) == -EBUSY && writes == saved);
 		assert(clock_call(&phy, 2, 1, 0x14) == -EBUSY &&
 		       writes == saved);
 		faults = 0;

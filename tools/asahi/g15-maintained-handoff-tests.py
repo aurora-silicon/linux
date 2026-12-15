@@ -137,20 +137,20 @@ fn main() {
         OWNER_CALLS.set(0); let bytes = fixture(kind);
         assert!(parse(&dev, &Adt { data: &bytes }).is_err()); assert_eq!(OWNER_CALLS.get(), 0);
     }
-    assert_eq!(BUILDS.len(), 6, "maintained B0 firmware row must not require an absent profile symbol");
-    for (row, machine) in [(1, &b"apple,j516s"[..]), (2, &b"apple,j514s"[..])] {
-        assert_eq!(BUILDS[row].machine.unwrap().to_bytes(), machine);
+    assert_eq!(BUILDS.len(), 5, "maintained B0 firmware row must not require an absent profile symbol");
+    for row in [1] {
+        assert!(BUILDS[row].machine.is_none(), "the B0 build is the same on every T6030 board");
         assert_eq!((BUILDS[row].text_size, BUILDS[row].data_size, BUILDS[row].marker), (0x5c000, 0x114000, 0x58e88));
         assert_eq!(BUILDS[row].text_sha256, [0xda,0x26,0xec,0xca,0xb1,0xf8,0x59,0x8d,0xa8,0x0c,0x85,0x5e,0xca,0x91,0x65,0x20,0x40,0x6d,0x1d,0x06,0x70,0xf1,0xd4,0x70,0xe7,0x9b,0xb9,0xb0,0x22,0x09,0xdb,0x53]);
     }
     // Issue #247: the cd05 and 4118 images are the same on the J514S and the J516S,
     // so each has one board-independent row.
-    assert!(BUILDS[3].machine.is_none() && BUILDS[4].machine.is_none());
-    assert_eq!((BUILDS[3].text_size, BUILDS[3].data_size, BUILDS[3].marker), (0x5c000, 0x114000, 0x58e88));
-    assert_eq!(BUILDS[3].text_sha256, [0xcd,0x05,0xaf,0x6a,0x82,0x8b,0x52,0xe4,0xc2,0xfe,0xd2,0x00,0x86,0xd3,0xd1,0x8a,0x7d,0xb4,0x2e,0x03,0xa8,0xfd,0x6f,0x83,0x54,0xf9,0xf0,0x6e,0x0a,0x61,0x36,0x3e]);
-    assert!(BUILDS[5].machine.is_none() && !BUILDS[5].boot_filled.is_empty());
-    assert_eq!((BUILDS[5].text_size, BUILDS[5].data_size, BUILDS[5].marker), (0x5c000, 0x114000, 0x58e88));
-    assert_eq!(BUILDS[5].text_sha256, [0x8c,0xaf,0x5d,0x57,0x00,0xd8,0x94,0xf9,0x66,0x24,0x4b,0x85,0x10,0x3f,0x90,0x67,0x57,0xe7,0xbf,0xd2,0x21,0x56,0x72,0xb4,0xd9,0x4d,0xfd,0x61,0x8d,0xc0,0x32,0x69]);
+    assert!(BUILDS[2].machine.is_none() && BUILDS[3].machine.is_none());
+    assert_eq!((BUILDS[2].text_size, BUILDS[2].data_size, BUILDS[2].marker), (0x5c000, 0x114000, 0x58e88));
+    assert_eq!(BUILDS[2].text_sha256, [0xcd,0x05,0xaf,0x6a,0x82,0x8b,0x52,0xe4,0xc2,0xfe,0xd2,0x00,0x86,0xd3,0xd1,0x8a,0x7d,0xb4,0x2e,0x03,0xa8,0xfd,0x6f,0x83,0x54,0xf9,0xf0,0x6e,0x0a,0x61,0x36,0x3e]);
+    assert!(BUILDS[4].machine.is_none() && !BUILDS[4].boot_filled.is_empty());
+    assert_eq!((BUILDS[4].text_size, BUILDS[4].data_size, BUILDS[4].marker), (0x5c000, 0x114000, 0x58e88));
+    assert_eq!(BUILDS[4].text_sha256, [0x8c,0xaf,0x5d,0x57,0x00,0xd8,0x94,0xf9,0x66,0x24,0x4b,0x85,0x10,0x3f,0x90,0x67,0x57,0xe7,0xbf,0xd2,0x21,0x56,0x72,0xb4,0xd9,0x4d,0xfd,0x61,0x8d,0xc0,0x32,0x69]);
     for (i, a) in BUILDS.iter().enumerate() {
         for b in &BUILDS[i + 1..] {
             assert!(a.text_sha256 != b.text_sha256 || a.machine.is_some(),
@@ -172,7 +172,7 @@ fn main() {
         b.machine.map_or(true, |board| board.to_bytes() == machine),
     )), 0);
     for machine in [&b"apple,j514s"[..], b"apple,j516s", b"apple,t6030"] {
-        assert_eq!(identify(&measured, machine), Verdict::Pinned(3),
+        assert_eq!(identify(&measured, machine), Verdict::Pinned(2),
                    "cd05 firmware must pin without a prefix override");
         let mut changed = measured;
         changed.sha256[31] ^= 1;
@@ -190,11 +190,11 @@ fn main() {
                   0xea,0xc4,0xa1,0x81,0x55,0x2e,0x3f,0xf5,
                   0x58,0x2e,0xaf,0x44,0x35,0xf2,0xdd,0x8f,
                   0x62,0x0c,0x1e,0xd0,0xb3,0x1d,0xf1,0xb0];
-    assert_eq!((BUILDS[4].text_size, BUILDS[4].data_size, BUILDS[4].marker), (0x5c000, 0x114000, 0x58e88));
-    assert_eq!(BUILDS[4].text_sha256, digest);
+    assert_eq!((BUILDS[3].text_size, BUILDS[3].data_size, BUILDS[3].marker), (0x5c000, 0x114000, 0x58e88));
+    assert_eq!(BUILDS[3].text_sha256, digest);
     let measured = Measured { text_size: 0x5c000, data_size: 0x114000, marker: 0x58e88, sha256: digest };
     for machine in [&b"apple,j514s"[..], b"apple,j516s", b"apple,t6030"] {
-        assert_eq!(identify(&measured, machine), Verdict::Pinned(4),
+        assert_eq!(identify(&measured, machine), Verdict::Pinned(3),
                    "4118 firmware must pin without a prefix override");
         let mut changed = measured;
         changed.sha256[31] ^= 1;
@@ -238,7 +238,7 @@ def main():
         variants['skip-owner-check']=source.replace('if !glue::reserved_uat(i as u32, r.start, r.end - r.start) {','if false {')
         variants['skip-fourth-owner']=source.replace('region[..4].iter().enumerate()', 'region[..3].iter().enumerate()')
         variants['drop-reserved-ram']=source.replace('Some(dram_base..dram_base + dram_size), true)?;', 'Some(dram_base..dram_base + dram_size), false)?;')
-        variants['require-obsolete-b0-profile']=source.replace('          FirmwareBuild {\n            name: "J516S B0', '          #[cfg(CONFIG_SILICONFOREST_NATIVE_GPU)]\n          FirmwareBuild {\n            name: "J516S B0')
+        variants['require-obsolete-b0-profile']=source.replace('          FirmwareBuild {\n            name: "T6030 B0', '          #[cfg(CONFIG_SILICONFOREST_NATIVE_GPU)]\n          FirmwareBuild {\n            name: "T6030 B0')
         variants['named-mailbox']=source.replace('cookie, core::ptr::null(), 0, &RTKIT_OPS', 'cookie, c"mbox".as_ptr(), 0, &RTKIT_OPS')
     receipt={'scope':__doc__,'sources':{p:hashlib.sha256(t.encode()).hexdigest() for p,t in [('adt.rs',adt),('boot.rs',boot),('hw.rs',hw),('board/record.rs',record)]},'variants':{}}
     for name,text in variants.items():
