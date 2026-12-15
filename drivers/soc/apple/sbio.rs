@@ -882,6 +882,7 @@ impl SepData {
     }
 
     pub(crate) fn sync_device_view(&self) -> bool {
+        let _image = self.sbio_image_lock.lock();
         let synced = matches!(
             self.sbio_call(&crate::sbio::sbio_update_device_list()),
             SbioOutcome::Ok(_)
@@ -893,6 +894,20 @@ impl SepData {
             _ => false,
         };
 
+        if synced && policy_ok {
+            if let Some(uid) = *self.stac_present_uid.lock() {
+                let mut ready = self.stac_ready_uid.lock();
+                if *ready != Some(uid) {
+                    *ready = Some(uid);
+                    drop(ready);
+                    diag::accessory_ready(true);
+                    dev_info_ratelimited!(
+                        self.dev,
+                        "stac: Magic Keyboard Touch ID is ready for biometrics\n"
+                    );
+                }
+            }
+        }
         synced && policy_ok
     }
 
@@ -2468,7 +2483,7 @@ impl SepData {
     /// attach fell short and a late retry should follow.
     fn attach_bringup(&self) -> bool {
         if !sensor::is_bound() {
-            if self.stac_ready_uid.lock().is_some() {
+            if self.stac_present_uid.lock().is_some() {
                 let proved = self.complete_device_view_proof();
                 if proved {
                     self.refresh_match_credential();
@@ -2776,7 +2791,7 @@ impl SepData {
     // UID lock across misc_register().
     fn publish_bio_after_keybag(&self) {
         if dt::no_biometric_sensor() {
-            let uid = self.stac_ready_uid.lock();
+            let uid = self.stac_present_uid.lock();
             if uid.is_none() {
                 diag::touchid_absent();
                 self.bio_waiting_for_accessory.store(true, Release);
@@ -2807,7 +2822,7 @@ impl SepData {
     }
 
     fn bio_sensor_present(&self) -> bool {
-        sensor::is_bound() || self.stac_ready_uid.lock().is_some()
+        sensor::is_bound() || self.stac_present_uid.lock().is_some()
     }
 
     fn activate_touchid(&self) -> Result<()> {
@@ -2980,7 +2995,8 @@ impl SepData {
             return;
         }
         if !sensor::is_bound() {
-            if self.stac_ready_uid.lock().is_some() && self.complete_device_view_proof() {
+            let present = self.stac_present_uid.lock().is_some();
+            if present && self.complete_device_view_proof() {
                 self.refresh_match_credential();
             }
             return;
@@ -3756,13 +3772,17 @@ impl SepData {
                     }
                 };
 
+                let image_op = self.sbio_image_lock.lock();
                 if self
                     .sbio_verify_step(&crate::sbio::sbio_prepare_image_processing())
                     .is_none()
                 {
                     return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
                 }
-                let image = ImageContext { sep: self };
+                let image = ImageContext {
+                    sep: self,
+                    _op: image_op,
+                };
 
                 // MATCHING: byte 0x12 set, 0x13 clear; last-image flag at byte 9 (enrol byte 8)
                 let init = crate::sbio::sbio_image_processing_init(
@@ -3819,13 +3839,17 @@ impl SepData {
                     }
                 }
 
+                let image_op = self.sbio_image_lock.lock();
                 if self
                     .sbio_verify_step(&crate::sbio::sbio_prepare_image_processing())
                     .is_none()
                 {
                     return bio::VerifyOutcome::Failed(ENROL_STATUS_ENCLAVE);
                 }
-                let image = ImageContext { sep: self };
+                let image = ImageContext {
+                    sep: self,
+                    _op: image_op,
+                };
 
                 let meta = &raw.0[crate::sbio::TA_IMG_BYTES..crate::sbio::TA_IMG_BYTES + crate::sbio::TA_META_BYTES];
                 let init = crate::sbio::sbio_image_processing_init_accessory(
@@ -5160,13 +5184,17 @@ impl SepData {
                 // as it has it, while the enclave processes the frame.
                 self.pause_after_touch(c"enrol");
 
+                let image_op = self.sbio_image_lock.lock();
                 if self
                     .sbio_enrol_step(&crate::sbio::sbio_prepare_image_processing())
                     .is_none()
                 {
                     return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
                 }
-                let _image = ImageContext { sep: self };
+                let _image = ImageContext {
+                    sep: self,
+                    _op: image_op,
+                };
 
                 let init = crate::sbio::sbio_image_processing_init(
                     crate::sbio::ImagePurpose::Enrolment,
@@ -5218,13 +5246,17 @@ impl SepData {
                     _ => return ImageOutcome::Failed(ENROL_STATUS_SENSOR),
                 }
 
+                let image_op = self.sbio_image_lock.lock();
                 if self
                     .sbio_enrol_step(&crate::sbio::sbio_prepare_image_processing())
                     .is_none()
                 {
                     return ImageOutcome::Failed(ENROL_STATUS_ENCLAVE);
                 }
-                let _image = ImageContext { sep: self };
+                let _image = ImageContext {
+                    sep: self,
+                    _op: image_op,
+                };
 
                 let meta = &raw.0[crate::sbio::TA_IMG_BYTES..crate::sbio::TA_IMG_BYTES + crate::sbio::TA_META_BYTES];
                 let init = crate::sbio::sbio_image_processing_init_accessory(
@@ -9249,7 +9281,7 @@ pub(crate) fn sbio_image_processing_init_accessory(
     );
     if !meta.is_empty() {
         let flags = meta[0];
-        op.payload[IPI_WAKE_ON_MENU_PIN] = flags & 0x08;
+        op.payload[IPI_WAKE_ON_MENU_PIN] = u8::from(flags & 0x08 != 0);
         op.payload[IPI_BUTTON_STATE] = match flags & 0x03 {
             0 => 1,
             1 => 3,

@@ -1133,7 +1133,10 @@ impl SepData {
             }
             Action::BiometricReady(id, ready) => {
                 if *ready {
-                    *self.stac_ready_uid.lock() = Some(id.0);
+                    {
+                        let _image = self.sbio_image_lock.lock();
+                        *self.stac_present_uid.lock() = Some(id.0);
+                    }
                     if self.sbio_ready.load(Relaxed) {
                         let need_proof = !self.device_view_synced.load(Relaxed)
                             && self.cold_restore_candidate.load(Relaxed);
@@ -1150,11 +1153,13 @@ impl SepData {
                             crate::diag::sensor_attach(crate::registration::after_round(synced, false));
                         }
                     }
-                    crate::diag::accessory_ready(true);
                     self.publish_deferred_bio();
-                    dev_info_ratelimited!(self.dev, "stac: Magic Keyboard Touch ID is ready for biometrics\n");
                 } else {
-                    *self.stac_ready_uid.lock() = None;
+                    {
+                        let _image = self.sbio_image_lock.lock();
+                        *self.stac_present_uid.lock() = None;
+                        *self.stac_ready_uid.lock() = None;
+                    }
                     crate::diag::accessory_ready(false);
                     crate::shim::ta_bio_notify_detach();
                     if crate::dt::no_biometric_sensor() {

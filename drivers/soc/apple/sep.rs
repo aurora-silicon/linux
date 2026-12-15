@@ -483,8 +483,11 @@ struct EnrolMaterial {
     snapshot_identity: Option<keybag::SnapshotIdentity>,
 }
 
+// Keep UPDATE_DEVICE_LIST out of PREPARE through CLEANUP, including
+// early returns. The guard is released after the Drop implementation.
 struct ImageContext<'a> {
     sep: &'a SepData,
+    _op: MutexGuard<'a, ()>,
 }
 
 impl Drop for ImageContext<'_> {
@@ -835,6 +838,8 @@ struct SepData {
     #[pin]
     sbio_wq: CondVar,
 
+    #[pin]
+    sbio_image_lock: Mutex<()>,
     sbio_ready: Atomic<bool>,
 
     templates_restored: Atomic<bool>,
@@ -992,6 +997,10 @@ struct SepData {
     stac_lc: Mutex<stac_lifecycle::Lifecycle>,
     #[pin]
     stac_attach: Mutex<Option<stac_client::Attach>>,
+    // On a desktop, publish the node on attachment so its first open
+    // can initialize SBIO. Only a synchronized reader may arm a capture.
+    #[pin]
+    stac_present_uid: Mutex<Option<[u8; stac_ops::ACCESSORY_ID_LEN]>>,
     #[pin]
     stac_ready_uid: Mutex<Option<[u8; stac_ops::ACCESSORY_ID_LEN]>>,
     stac_named: Atomic<bool>,
@@ -1526,6 +1535,7 @@ impl SepData {
                 stac_event_lock <- new_mutex!(()),
                 stac_lc <- new_mutex!(stac_lifecycle::Lifecycle::new()),
                 stac_attach <- new_mutex!(None),
+                stac_present_uid <- new_mutex!(None),
                 stac_ready_uid <- new_mutex!(None),
                 stac_named: Atomic::new(false),
                 stac_layout: Atomic::new(0),
@@ -1575,6 +1585,7 @@ impl SepData {
                 sbio_exchange_lock <- new_mutex!(()),
                 sbio_rx <- new_mutex!(transfer::Reassembly::new()),
                 sbio_wq <- new_condvar!("SepData::sbio_wq"),
+                sbio_image_lock <- new_mutex!(()),
                 sbio_ready: Atomic::new(false),
                 bio_session <- new_mutex!(bio::Session::new()),
                 bio_index <- new_mutex!(bio_index),

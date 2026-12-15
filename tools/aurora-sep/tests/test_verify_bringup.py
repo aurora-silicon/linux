@@ -167,6 +167,7 @@ struct Driver {
     suspending: AtomicBool, bringup: AtomicU32,
     serial_unfinished: AtomicBool, key_touch_active: AtomicBool, match_scope_gen: AtomicU64, bio_open_gen: AtomicU64,
     bio_waiting_for_accessory: AtomicBool,
+    stac_present_uid: Lock<Option<[u8; 16]>>,
     stac_ready_uid: Lock<Option<[u8; 16]>>,
     match_context: Lock<Option<u8>>, bio_session: Lock<()>, capture_epoch: AtomicU64,
     enrol_frames_accepted: AtomicU32,
@@ -179,12 +180,14 @@ impl Driver {
             shutting_down: false.into(), suspending: false.into(), bringup: BRINGUP_ESTABLISHED.into(),
             serial_unfinished: false.into(), key_touch_active: false.into(), match_scope_gen: 1.into(), bio_open_gen: 1.into(),
             bio_waiting_for_accessory: false.into(),
+            stac_present_uid: Lock(RefCell::new(None)),
             stac_ready_uid: Lock(RefCell::new(None)),
             match_context: Lock(RefCell::new(None)), bio_session: Lock(RefCell::new(())),
             capture_epoch: 1.into(), enrol_frames_accepted: 0.into() }
     }
     fn register_bio(&self) -> Result<(), ()> {
         // A first open may need the UID before registration returns.
+        drop(self.stac_present_uid.lock());
         drop(self.stac_ready_uid.lock());
         MOCK.with(|m| m.borrow_mut().publications += 1);
         Ok(())
@@ -211,7 +214,10 @@ impl Driver {
         MOCK.with(|m| m.borrow_mut().finished += 1);
     }
     fn forget_finger_lift(&self) {}
-    fn complete_device_view_proof(&self) -> bool { true }
+    fn complete_device_view_proof(&self) -> bool {
+        *self.stac_ready_uid.lock() = *self.stac_present_uid.lock();
+        true
+    }
     fn refresh_match_credential(&self) { MOCK.with(|m| m.borrow_mut().credentials += 1); }
     fn sensor_trace(&self, _: &CStr) {}
     fn sensor_step_failed(&self, _: &CStr) {}
@@ -270,7 +276,7 @@ fn main() {
         });
         let d = Driver::new(false);
         let connect = || {
-            *d.stac_ready_uid.lock() = Some([1; 16]);
+            *d.stac_present_uid.lock() = Some([1; 16]);
             d.publish_deferred_bio();
         };
         assert!(!d.bio_sensor_present());
@@ -279,6 +285,10 @@ fn main() {
         if keyboard_first { d.publish_bio_after_keybag(); } else { connect(); }
         assert!(d.bio_sensor_present());
         MOCK.with(|m| assert_eq!(m.borrow().publications, 1));
+        assert!(d.stac_ready_uid.lock().is_none());
+        assert!(d.complete_device_view_proof());
+        assert!(d.stac_ready_uid.lock().is_some());
+        *d.stac_present_uid.lock() = None;
         *d.stac_ready_uid.lock() = None;
         assert!(!d.bio_sensor_present());
         connect();
@@ -344,7 +354,7 @@ fn main() {
         MOCK.with(|m| m.borrow_mut().unbound = true);
         assert_eq!(start(&driver), None);
         MOCK.with(|m| assert_eq!((m.borrow().attempts, m.borrow().finished), (0, 1)));
-        *driver.stac_ready_uid.lock() = Some([1; 16]);
+        *driver.stac_present_uid.lock() = Some([1; 16]);
         reset(&[], None);
         MOCK.with(|m| m.borrow_mut().unbound = true);
         assert!(!driver.attach_bringup());
