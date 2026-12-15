@@ -1842,8 +1842,14 @@ static void dcp_h17p_external_refusal_disables_routes(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, kref_read(&route_np->kobj.kref), refs);
 
 	/* The overlay owns the original status object and removes it by identity. */
-	if (of_find_property(route_np, "status", NULL) != status)
-		KUNIT_EXPECT_EQ(test, of_update_property(route_np, status), 0);
+	if (of_find_property(route_np, "status", NULL) != status) {
+		struct of_changeset cs;
+
+		of_changeset_init(&cs);
+		KUNIT_EXPECT_EQ(test, of_changeset_update_property(&cs, route_np, status), 0);
+		KUNIT_EXPECT_EQ(test, of_changeset_apply(&cs), 0);
+		of_changeset_destroy(&cs);
+	}
 	KUNIT_EXPECT_TRUE(test, of_device_is_available(route_np));
 }
 
