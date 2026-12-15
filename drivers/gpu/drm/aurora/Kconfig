@@ -13,6 +13,7 @@ config DRM_AURORA
 	select DRM_GEM_SHMEM_HELPER
 	select RUST_DRM_GEM_SHMEM_HELPER
 	select APPLE_T6030_GPU_PMP_LINK if APPLE_DISPLAY_GATE
+	select APPLE_T8122_GPU_PMP_LINK if APPLE_PMP_REPORT
 	help
 	  Clean-slate Rust DRM driver for Apple Silicon AGX GPUs. Binds M3 Pro
 	  (G15S / t6030), M4 (G16G / t8132), A18 Pro (G17P / t8140), and the
@@ -28,3 +29,13 @@ config DRM_AURORA
 	  fence retirement.
 
 	  If compiled as a module, it will be called drm_aurora.
+
+config DRM_AURORA_KUNIT_TEST
+	bool "KUnit tests for Aurora GPU sleep" if !KUNIT_ALL_TESTS
+	depends on DRM_AURORA && KUNIT=y && APPLE_SOC_SLEEP
+	default KUNIT_ALL_TESTS
+	help
+	  Check GPU domain and mailbox counts without accessing hardware.
+	  Verify that failures in either firmware instance, the PMP request
+	  or the power-domain transition preserve the first negative errno.
+	  The tests run as part of the Aurora driver. If unsure, say N.

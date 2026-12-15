@@ -2233,6 +2233,7 @@ static int cs42l84_i2c_probe(struct i2c_client *i2c_client)
 	if (ret < 0)
 		goto err_shutdown;
 
+	device_enable_async_suspend(&i2c_client->dev);
 	return 0;
 
 err_shutdown:
@@ -2659,6 +2660,7 @@ static struct i2c_driver cs42l84_i2c_driver = {
 		.name = "cs42l84",
 		.of_match_table = cs42l84_of_match,
 		.pm = pm_sleep_ptr(&cs42l84_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.id_table = cs42l84_id,
 	.probe = cs42l84_i2c_probe,
