@@ -226,7 +226,6 @@ static void apple_mcc_test_t8132_dcs_pg(struct kunit *test)
 {
 	struct apple_mcc_test *ctx;
 	struct apple_mcc *mcc;
-	bool slc_before = apple_mcc_slc_enabled();
 	unsigned int ch;
 
 	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);

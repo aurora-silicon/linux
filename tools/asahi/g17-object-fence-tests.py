@@ -1190,7 +1190,7 @@ pub mod now {
                 drop(next_ws);
 
                 pool.stop_after_firmware();
-                assert!(unmapped(id) && unmapped(killed_id) && unmapped(failed_id),
+                assert!(unmapped(id) && unmapped(killed_id) && unmapped(stampless_id) && unmapped(failed_id),
                         "kept work states are unmapped once firmware stops");
             }
             println!("context: records, commands and retained records mark the work state; killed/failed/linked contexts retain until stop");
