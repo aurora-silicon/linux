@@ -2556,7 +2556,7 @@ pub(crate) fn sksm_scene_registers(
 
 /// The compact slice contains the 16 MiB floor. Extensions use the VM window.
 pub(crate) const M5_TVB_BLOCKS: usize = 32;
-const M5_PB_BLOCK_PAGES: usize = 16;
+pub(crate) const M5_PB_BLOCK_PAGES: usize = 16;
 const M5_GROUP: usize = 33;
 /// A 64-byte scene scratch entry holds a header and seven page groups.
 /// Keep the list below the metrics alias with a guard page to spare.

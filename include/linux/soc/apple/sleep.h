@@ -15,21 +15,27 @@
 struct device;
 struct resource;
 
-/*
- * A device tree that describes the T6050 firmware-driven sleep: an available
- * "apple,t6050-sleep" node. What a driver does for that sleep follows the
- * description, not a list of boards or SoCs. With @prop: the description also
- * has that property.
- */
-static inline bool apple_t6050_sleep_property(const char *prop)
+/* An available sleep controller matching @compat, optionally with @prop. */
+static inline bool apple_sleep_property(const char *compat, const char *prop)
 {
 	struct device_node *np;
 	bool ret;
 
-	np = of_find_compatible_node(NULL, NULL, "apple,t6050-sleep");
+	np = of_find_compatible_node(NULL, NULL, compat);
 	ret = np && of_device_is_available(np) && (!prop || of_property_read_bool(np, prop));
 	of_node_put(np);
 	return ret;
+}
+
+/* Match the per-board gate in the sleep driver for untested SoCs. */
+static inline bool apple_sleep_tested(const char *compat)
+{
+	return apple_sleep_property(compat, "apple,sleep-tested");
+}
+
+static inline bool apple_t6050_sleep_property(const char *prop)
+{
+	return apple_sleep_property("apple,t6050-sleep", prop);
 }
 
 static inline bool apple_t6050_sleep_described(void)
@@ -55,14 +61,23 @@ static inline bool apple_sleep_smc_policy_described(void)
 	return false;
 }
 
-/* A machine whose device tree enables the T6000 firmware-driven sleep. */
+/* A machine whose device tree enables the T6000 or T6001 firmware-driven sleep. */
 static inline bool apple_t6000_sleep_described(void)
 {
-	struct device_node *np = of_find_compatible_node(NULL, NULL, "apple,t6000-sleep");
-	bool ret = np && of_device_is_available(np);
+	static const struct of_device_id ids[] = {
+		{ .compatible = "apple,t6000-sleep" },
+		{ .compatible = "apple,t6001-sleep" },
+		{ }
+	};
+	struct device_node *np;
 
-	of_node_put(np);
-	return ret;
+	for_each_matching_node(np, ids) {
+		if (of_device_is_available(np)) {
+			of_node_put(np);
+			return true;
+		}
+	}
+	return false;
 }
 
 /* The SMC's sleep messages: the pmVC value and the spacings between them, used as floors */
@@ -132,6 +147,9 @@ struct apple_sleep_pcie_port_quiesce {
 	u32 port_refclk;
 	u32 port_perst;
 	u32 phy_lane_ctl;
+	int perst_pin;
+	bool perst_active_low;
+	bool pipe_rst;
 };
 
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
@@ -458,7 +476,10 @@ bool apple_sleep_s2idle_apcie_lowered(void);
 bool apple_sleep_s2idle_ans_failed(void);
 int apple_sleep_pcie_pwren_arm(struct device_node *perst_np,
 			       const struct apple_sleep_pcie_pwren *desc);
-int apple_sleep_pcie_port_quiesce_arm(const struct apple_sleep_pcie_port_quiesce *desc);
+int apple_sleep_pcie_port_quiesce_arm(struct device_node *perst_np,
+				      const struct apple_sleep_pcie_port_quiesce *desc);
+int apple_sleep_pcie_wake_perst_arm(struct device_node *perst_np,
+				    int pin, bool active_low);
 #else
 static inline const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void) { return NULL; }
 static inline bool apple_sleep_smc_defer_notice(void) { return false; }
@@ -849,7 +870,15 @@ static inline int apple_sleep_pcie_pwren_arm(struct device_node *perst_np,
 }
 
 static inline int
-apple_sleep_pcie_port_quiesce_arm(const struct apple_sleep_pcie_port_quiesce *desc)
+apple_sleep_pcie_port_quiesce_arm(struct device_node *perst_np,
+				  const struct apple_sleep_pcie_port_quiesce *desc)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int
+apple_sleep_pcie_wake_perst_arm(struct device_node *perst_np,
+				int pin, bool active_low)
 {
 	return -EOPNOTSUPP;
 }

@@ -574,6 +574,135 @@ static void sio_restore_off_until_next_boot_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->hib_off));
 }
 
+struct sio_resume_rearm_ctx {
+	bool rearm;
+	int resume_ret;
+	unsigned int resume_calls;
+};
+
+static bool sio_test_resume_needs_idle_rearm(const struct sio_data *sio)
+{
+	struct sio_resume_rearm_ctx *ctx = kunit_get_current_test()->priv;
+
+	return ctx->rearm;
+}
+
+static __maybe_unused int sio_test_rearm_rpm_resume(struct device *dev)
+{
+	struct sio_data *sio = dev_get_drvdata(dev);
+	struct sio_resume_rearm_ctx *ctx = kunit_get_current_test()->priv;
+
+	ctx->resume_calls++;
+	if (ctx->resume_ret)
+		return ctx->resume_ret;
+	WRITE_ONCE(sio->rpm_stopped, false);
+	return 0;
+}
+
+static void sio_test_pm_domain_cleanup(void *data)
+{
+	struct device *dev = data;
+
+	pm_runtime_dont_use_autosuspend(dev);
+	pm_runtime_disable(dev);
+	dev->pm_domain = NULL;
+}
+
+/*
+ * After a firmware-driven sleep, a runtime-suspended SIO (rpm_stopped == true)
+ * wakes out of hardware reset rather than WFI. sio_system_resume() must pulse
+ * runtime resume and re-arm autosuspend so SIO returns to WFI, while skipping
+ * non-firmware sleeps, hib_off, and stop_at_commit profiles and never failing
+ * system resume if the idle re-arm fails.
+ */
+static void sio_system_resume_idle_rearm_test(struct kunit *test)
+{
+	struct device *dev;
+	struct sio_data *sio;
+	struct dev_pm_domain *pm_domain;
+	struct sio_resume_rearm_ctx ctx = {};
+
+	if (!IS_ENABLED(CONFIG_PM))
+		kunit_skip(test, "CONFIG_PM is disabled");
+
+	dev = kunit_device_register(test, "apple-sio-rearm-test");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	sio = kunit_kzalloc(test, sizeof(*sio), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, sio);
+	pm_domain = kunit_kzalloc(test, sizeof(*pm_domain), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, pm_domain);
+
+	sio->dev = dev;
+	sio->hw = &sio_hw_generic;
+	dev_set_drvdata(dev, sio);
+	pm_domain->ops.runtime_resume = pm_ptr(sio_test_rearm_rpm_resume);
+	dev->pm_domain = pm_domain;
+
+	pm_runtime_set_autosuspend_delay(dev, 60000);
+	pm_runtime_use_autosuspend(dev);
+	pm_runtime_set_suspended(dev);
+	pm_runtime_enable(dev);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, sio_test_pm_domain_cleanup, dev),
+			0);
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, sio_resume_needs_idle_rearm,
+				   sio_test_resume_needs_idle_rearm);
+
+	/* 1. Firmware sleep with rpm_stopped -> runtime resume + autosuspend re-arm. */
+	ctx.rearm = true;
+	WRITE_ONCE(sio->rpm_stopped, true);
+	KUNIT_ASSERT_EQ(test, pm_runtime_force_suspend(dev), 0);
+	KUNIT_EXPECT_EQ(test, sio_system_resume(dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx.resume_calls, 1U);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(sio->rpm_stopped));
+	KUNIT_EXPECT_TRUE(test, pm_runtime_active(dev));
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
+
+	/* Reset runtime PM to suspended and cancel pending autosuspend timer. */
+	pm_runtime_disable(dev);
+	pm_runtime_set_suspended(dev);
+	pm_runtime_enable(dev);
+
+	/* 2. Non-firmware sleep (s2idle / thaw / refused) -> skip re-arm. */
+	ctx.rearm = false;
+	ctx.resume_calls = 0;
+	WRITE_ONCE(sio->rpm_stopped, true);
+	KUNIT_ASSERT_EQ(test, pm_runtime_force_suspend(dev), 0);
+	KUNIT_EXPECT_EQ(test, sio_system_resume(dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx.resume_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rpm_stopped));
+	KUNIT_EXPECT_TRUE(test, pm_runtime_suspended(dev));
+
+	/* 3. hib_off -> skip re-arm even on firmware sleep. */
+	ctx.rearm = true;
+	ctx.resume_calls = 0;
+	WRITE_ONCE(sio->hib_off, true);
+	KUNIT_ASSERT_EQ(test, pm_runtime_force_suspend(dev), 0);
+	KUNIT_EXPECT_EQ(test, sio_system_resume(dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx.resume_calls, 0U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rpm_stopped));
+	WRITE_ONCE(sio->hib_off, false);
+
+	/* 4. stop_at_commit profile -> sio_system_resume() returns early. */
+	sio->hw = &sio_hw_t6000;
+	KUNIT_EXPECT_EQ(test, sio_system_resume(dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx.resume_calls, 0U);
+	sio->hw = &sio_hw_generic;
+
+	/* 5. Runtime resume failure must not fail system resume or leak usage_count. */
+	ctx.rearm = true;
+	ctx.resume_ret = -ETIMEDOUT;
+	ctx.resume_calls = 0;
+	WRITE_ONCE(sio->rpm_stopped, true);
+	KUNIT_ASSERT_EQ(test, pm_runtime_force_suspend(dev), 0);
+	KUNIT_EXPECT_EQ(test, sio_system_resume(dev), 0);
+	KUNIT_EXPECT_EQ(test, ctx.resume_calls, 1U);
+	KUNIT_EXPECT_TRUE(test, READ_ONCE(sio->rpm_stopped));
+	KUNIT_EXPECT_EQ(test, atomic_read(&dev->power.usage_count), 0);
+}
+
 static struct kunit_case sio_boot_test_cases[] = {
 	KUNIT_CASE(sio_boot_order_test),
 	KUNIT_CASE(sio_boot_optional_tables_test),
@@ -585,6 +714,7 @@ static struct kunit_case sio_boot_test_cases[] = {
 	KUNIT_CASE(sio_rtk_unavailable_rejects_issue_test),
 	KUNIT_CASE(sio_rpm_stopped_sleep_ready_test),
 	KUNIT_CASE(sio_restore_off_until_next_boot_test),
+	KUNIT_CASE(sio_system_resume_idle_rearm_test),
 	{}
 };
 

@@ -774,6 +774,21 @@ static const struct sio_hw_data sio_hw_t6041 = {
 	.send_dt_params = sio_t6041_send_dt_params,
 };
 
+static const struct sio_hw_data sio_hw_t6031 = {
+	.stop_at_commit = true,
+	.commit_no_cpu_down = true,
+	.commit_early = true,
+	.oslog_echo = true,
+	.protocol = 10,
+	.fifo_threshold = 0x600,
+	.cfg_word4 = 0x800,
+	.cfg_six_words = true,
+	.clear_period_desc = true,
+	.arrays = &sio_t6041_arrays,
+	.check_boot_tables = sio_t6041_check_boot_tables,
+	.send_dt_params = sio_t6041_send_dt_params,
+};
+
 /*
  * T8140 (MacBook Neo) firmware takes the T6041 boot tables (its ADT
  * describes them alike); its DisplayPort audio channels refill at 0x800
@@ -824,7 +839,7 @@ static const struct of_device_id sio_of_match[] = {
 	 * six, at the same sizes, in the 1 TiB window), and the firmware times out
 	 * on 0x23 when they come in the generic order without the 0x2a scalar.
 	 */
-	{ .compatible = "apple,t6031-sio", .data = &sio_hw_t6041 },
+	{ .compatible = "apple,t6031-sio", .data = &sio_hw_t6031 },
 	{ .compatible = "apple,t8140-sio", .data = &sio_hw_t8140 },
 	/*
 	 * T8142 (M5): the J813/J815 ADT describes the SIO tables as T8140's
@@ -3345,13 +3360,45 @@ static __maybe_unused int sio_system_suspend(struct device *dev)
 	return sio_can_runtime_suspend(sio) ? pm_runtime_force_suspend(dev) : 0;
 }
 
+static __maybe_unused bool sio_resume_needs_idle_rearm(const struct sio_data *sio)
+{
+	KUNIT_STATIC_STUB_REDIRECT(sio_resume_needs_idle_rearm, sio);
+	return pm_resume_via_firmware();
+}
+
 static __maybe_unused int sio_system_resume(struct device *dev)
 {
 	struct sio_data *sio = dev_get_drvdata(dev);
+	int ret;
 
 	if (sio->hw->stop_at_commit)
 		return 0;
-	return sio_can_runtime_suspend(sio) ? pm_runtime_force_resume(dev) : 0;
+	if (!sio_can_runtime_suspend(sio))
+		return 0;
+
+	ret = pm_runtime_force_resume(dev);
+	if (ret)
+		return ret;
+
+	/*
+	 * A firmware-driven sleep power-cycles the SoC and leaves a
+	 * runtime-suspended SIO out of hardware reset (not in WFI). Where a
+	 * sibling consumer (such as sio_dart) keeps ps_sio_cpu powered, the
+	 * un-idled ASC holds ps_sio and ps_sio_cpu at active state instead of
+	 * clock-gating until SIO boots and idles again.
+	 */
+	if (sio_resume_needs_idle_rearm(sio) && READ_ONCE(sio->rpm_stopped) &&
+	    !READ_ONCE(sio->hib_off)) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret < 0) {
+			dev_warn(dev, "SIO idle re-arm after sleep failed: %d\n", ret);
+		} else {
+			pm_runtime_mark_last_busy(dev);
+			pm_runtime_put_autosuspend(dev);
+		}
+	}
+
+	return 0;
 }
 
 static int sio_suspend_firmware(struct sio_data *sio)

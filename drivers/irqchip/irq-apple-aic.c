@@ -45,6 +45,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <kunit/static_stub.h>
 #include <linux/bits.h>
 #include <linux/bitfield.h>
 #include <linux/cpuhotplug.h>
@@ -419,6 +420,16 @@ static const struct aic_info aic3_t8142_info __initconst = {
 	.fw_suspend = true,
 };
 
+static const struct aic_info aic3_t8152_info __initconst = {
+	.version = 3,
+	.irq_cfg = AIC3_IRQ_CFG,
+	.fast_ipi = true,
+	.local_fast_ipi = true,
+	.vm_timer_fiq_readonly = true,
+	/* AIC3 as on T8142: its configuration is lost with the SoC's power in a deep sleep. */
+	.fw_suspend = true,
+};
+
 static const struct of_device_id aic_info_match[] = {
 	{ .compatible = "apple,t6050-aic3", .data = &aic3_t6050_info },
 	{
@@ -432,6 +443,10 @@ static const struct of_device_id aic_info_match[] = {
 	{
 		.compatible = "apple,t8142-aic3",
 		.data = &aic3_t8142_info,
+	},
+	{
+		.compatible = "apple,t8152-aic3",
+		.data = &aic3_t8152_info,
 	},
 	{
 		.compatible = "apple,t6041-aic3",
@@ -1337,7 +1352,7 @@ static int aic_syscore_suspend(void *data)
 	struct aic_irq_chip *ic = aic_irqc;
 	u32 die, i, off = 0;
 
-	if (!pm_suspend_via_firmware() && !aic_sleep.hibernation)
+	if (!pm_suspend_via_firmware() && !READ_ONCE(aic_sleep.hibernation))
 		return 0;
 
 	aic_sleep.config = aic_ic_read(ic, AIC2_CONFIG);
@@ -1360,7 +1375,11 @@ static int aic_syscore_suspend(void *data)
 /* The boot CPU doesn't pass through hotplug, so aic_init_cpu() doesn't rerun. */
 static void aic_resume_boot_cpu(void)
 {
-	u32 fiq = __this_cpu_read(aic_fiq_unmasked);
+	u32 fiq;
+
+	KUNIT_STATIC_STUB_REDIRECT(aic_resume_boot_cpu);
+
+	fiq = __this_cpu_read(aic_fiq_unmasked);
 
 	aic_init_cpu(smp_processor_id());
 	/*
@@ -1377,6 +1396,29 @@ static void aic_resume_boot_cpu(void)
 	}
 }
 
+static bool aic_resume_via_firmware(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(aic_resume_via_firmware);
+	return pm_resume_via_firmware();
+}
+
+static int aic_hibernate_restored_cold(void)
+{
+	KUNIT_STATIC_STUB_REDIRECT(aic_hibernate_restored_cold);
+	return pm_hibernate_restored_cold();
+}
+
+static bool aic_syscore_power_lost(void)
+{
+	/*
+	 * Treat -ENODATA (missing loading-kernel record) as cold so the
+	 * global controller and boot CPU state are restored safely.
+	 */
+	return aic_resume_via_firmware() ||
+	       (READ_ONCE(aic_sleep.hibernation) &&
+		aic_hibernate_restored_cold() != 0);
+}
+
 static void aic_syscore_resume(void *data)
 {
 	struct aic_irq_chip *ic = aic_irqc;
@@ -1389,9 +1431,11 @@ static void aic_syscore_resume(void *data)
 	/*
 	 * After a firmware-driven suspend or a cold hibernation restore, put back
 	 * the global controller registers and the boot CPU's FIQ mask state.
-	 * Otherwise the suspend was refused and the controller stayed powered.
+	 * Scope the hibernation check to an active hibernation cycle because
+	 * pm_hibernate_restored_cold() stays set for the rest of the boot;
+	 * otherwise a later refused firmware suspend would clobber live state.
 	 */
-	if (pm_resume_via_firmware() || pm_hibernate_restored_cold()) {
+	if (aic_syscore_power_lost()) {
 		aic_ic_write(ic, AIC2_TIMEOUT, aic_sleep.timeout);
 		aic_ic_write(ic, AIC2_CLUSTER_PRIO, aic_sleep.cluster_prio);
 		aic_ic_write(ic, AIC2_CONFIG, aic_sleep.config);
@@ -1456,6 +1500,168 @@ static void __init aic_sleep_init(struct aic_irq_chip *irqc)
 	register_syscore(&aic_syscore);
 	register_pm_notifier(&aic_pm_nb);
 }
+
+#if IS_ENABLED(CONFIG_APPLE_AIC_KUNIT_TEST)
+#include <kunit/test.h>
+
+struct aic_sleep_test_ctx {
+	bool fw_resume;
+	int cold_restore;
+	unsigned int boot_cpu_resumes;
+	struct aic_irq_chip *orig_irqc;
+	typeof(aic_sleep) orig_sleep;
+};
+
+static bool aic_test_resume_via_firmware(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct aic_sleep_test_ctx *ctx = test->priv;
+
+	return ctx->fw_resume;
+}
+
+static int aic_test_hibernate_restored_cold(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct aic_sleep_test_ctx *ctx = test->priv;
+
+	return ctx->cold_restore;
+}
+
+static void aic_test_resume_boot_cpu(void)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct aic_sleep_test_ctx *ctx = test->priv;
+
+	ctx->boot_cpu_resumes++;
+}
+
+static void aic_test_restore_globals(void *data)
+{
+	struct aic_sleep_test_ctx *ctx = data;
+
+	aic_irqc = ctx->orig_irqc;
+	aic_sleep = ctx->orig_sleep;
+}
+
+static void aic_syscore_cold_restore_scope_test(struct kunit *test)
+{
+	struct aic_sleep_test_ctx *ctx;
+	struct aic_irq_chip *ic;
+	void *regs;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	ctx->orig_irqc = aic_irqc;
+	ctx->orig_sleep = aic_sleep;
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, aic_test_restore_globals, ctx),
+			0);
+
+	ic = kunit_kzalloc(test, sizeof(*ic), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ic);
+	regs = kunit_kzalloc(test, 0x100, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	ic->base = (void __iomem *)regs;
+	ic->nr_die = 1;
+	ic->nr_irq = 0;
+
+	aic_irqc = ic;
+	memset(&aic_sleep, 0, sizeof(aic_sleep));
+
+	test->priv = ctx;
+	kunit_activate_static_stub(test, aic_resume_via_firmware,
+				   aic_test_resume_via_firmware);
+	kunit_activate_static_stub(test, aic_hibernate_restored_cold,
+				   aic_test_hibernate_restored_cold);
+	kunit_activate_static_stub(test, aic_resume_boot_cpu,
+				   aic_test_resume_boot_cpu);
+
+	/* 1. Cold hibernation restore restores globals and boot CPU FIQ state. */
+	writel_relaxed(0x11111111, ic->base + AIC2_CONFIG);
+	writel_relaxed(0x22222222, ic->base + AIC2_TIMEOUT);
+	writel_relaxed(0x33333333, ic->base + AIC2_CLUSTER_PRIO);
+	aic_pm_notify(&aic_pm_nb, PM_HIBERNATION_PREPARE, NULL);
+	KUNIT_EXPECT_EQ(test, aic_syscore_suspend(NULL), 0);
+	KUNIT_EXPECT_TRUE(test, aic_sleep.saved);
+
+	memset(regs, 0, 0x100);
+	ctx->fw_resume = false;
+	ctx->cold_restore = 1;
+	aic_syscore_resume(NULL);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_CONFIG), 0x11111111U);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_TIMEOUT), 0x22222222U);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_CLUSTER_PRIO), 0x33333333U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 1U);
+	aic_pm_notify(&aic_pm_nb, PM_POST_HIBERNATION, NULL);
+	KUNIT_EXPECT_FALSE(test, READ_ONCE(aic_sleep.hibernation));
+
+	/*
+	 * 2. Refused firmware suspend after an earlier cold hibernation restore:
+	 * pm_hibernate_restored_cold() stays sticky for the rest of the boot,
+	 * but aic_sleep.hibernation is false and fw_resume is false, so live
+	 * controller registers and boot CPU timers/PMU must not be clobbered.
+	 */
+	aic_sleep.config = 0x11111111;
+	aic_sleep.timeout = 0x22222222;
+	aic_sleep.cluster_prio = 0x33333333;
+	aic_sleep.saved = true;
+	writel_relaxed(0xaaaaaaaa, ic->base + AIC2_CONFIG);
+	writel_relaxed(0xbbbbbbbb, ic->base + AIC2_TIMEOUT);
+	writel_relaxed(0xcccccccc, ic->base + AIC2_CLUSTER_PRIO);
+	ctx->fw_resume = false;
+	ctx->cold_restore = 1;
+	aic_syscore_resume(NULL);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_CONFIG), 0xaaaaaaaaU);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_TIMEOUT), 0xbbbbbbbbU);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_CLUSTER_PRIO), 0xccccccccU);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 1U);
+
+	/* 3. In-place thaw / test_resume does not touch live globals or boot CPU. */
+	aic_pm_notify(&aic_pm_nb, PM_HIBERNATION_PREPARE, NULL);
+	aic_sleep.saved = true;
+	ctx->fw_resume = false;
+	ctx->cold_restore = 0;
+	aic_syscore_resume(NULL);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_CONFIG), 0xaaaaaaaaU);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 1U);
+	aic_pm_notify(&aic_pm_nb, PM_POST_HIBERNATION, NULL);
+
+	/* 4. Missing loading-kernel record (-ENODATA) fails safe as cold during hibernation. */
+	aic_pm_notify(&aic_pm_nb, PM_HIBERNATION_PREPARE, NULL);
+	aic_sleep.saved = true;
+	memset(regs, 0, 0x100);
+	ctx->fw_resume = false;
+	ctx->cold_restore = -ENODATA;
+	aic_syscore_resume(NULL);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_CONFIG), 0x11111111U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 2U);
+	aic_pm_notify(&aic_pm_nb, PM_POST_HIBERNATION, NULL);
+
+	/* 5. Real firmware sleep wake still restores globals and boot CPU state. */
+	aic_sleep.saved = true;
+	memset(regs, 0, 0x100);
+	ctx->fw_resume = true;
+	ctx->cold_restore = 0;
+	aic_syscore_resume(NULL);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_CONFIG), 0x11111111U);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_TIMEOUT), 0x22222222U);
+	KUNIT_EXPECT_EQ(test, readl_relaxed(ic->base + AIC2_CLUSTER_PRIO), 0x33333333U);
+	KUNIT_EXPECT_EQ(test, ctx->boot_cpu_resumes, 3U);
+}
+
+static struct kunit_case apple_aic_sleep_test_cases[] = {
+	KUNIT_CASE(aic_syscore_cold_restore_scope_test),
+	{}
+};
+
+static struct kunit_suite apple_aic_sleep_test_suite = {
+	.name = "apple_aic_sleep",
+	.test_cases = apple_aic_sleep_test_cases,
+};
+
+kunit_test_suite(apple_aic_sleep_test_suite);
+#endif
 #else
 static void __init aic_sleep_init(struct aic_irq_chip *irqc)
 {
