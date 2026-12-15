@@ -895,7 +895,6 @@ static struct platform_driver apple_spi_driver = {
 		.name = "apple-spi",
 		.of_match_table = apple_spi_of_match,
 		.pm = pm_ptr(&apple_spi_pm_ops),
-		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 module_platform_driver(apple_spi_driver);
