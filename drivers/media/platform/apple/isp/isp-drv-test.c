@@ -541,6 +541,62 @@ static void isp_test_t8140_peer_doorbell(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8140.peer_doorbell_value, 0x10U);
 }
 
+/*
+ * T8132's PMP clock and bandwidth scratch registers must match the established
+ * 64-bit MMIO addresses and lie inside the J604/J713 ISP DART DAPF windows
+ * (0x3803c0000..0x3803e4000 and 0x382824000..0x382824004) and their derived
+ * 16 KiB firmware MMIO mappings.
+ */
+static void isp_test_t8132_pmp_scratch(struct kunit *test)
+{
+	const unsigned int num = ARRAY_SIZE(isp_test_dapf_j713);
+	struct isp_mmio_window mmio[ARRAY_SIZE(isp_test_dapf_j713)];
+	unsigned int used = isp_dapf_mmio_windows(isp_test_dapf_j713, num, mmio);
+	bool clk_dapf = false, bw_dapf = false;
+	bool clk_mmio = false, bw_mmio = false;
+
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.clock_scratch, 0x3803d0ce0ULL);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.clock_base, 0ULL);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.clock_bit, 0U);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.clock_size, 8U);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.bandwidth_scratch, 0x382824000ULL);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.bandwidth_base, 0ULL);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.bandwidth_bit, 0U);
+	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8132.bandwidth_size, 8U);
+
+	for (unsigned int i = 0; i < num; i++) {
+		const struct isp_dapf_window *w = &isp_test_dapf_j713[i];
+
+		if (apple_isp_hw_t8132.clock_scratch >= w->start &&
+		    apple_isp_hw_t8132.clock_scratch +
+		    apple_isp_hw_t8132.clock_size - 1 <= w->end)
+			clk_dapf = true;
+		/*
+		 * The ADT DAPF bandwidth window (0x382824000..0x382824004)
+		 * records the inclusive start address of both 32-bit halves
+		 * of the 8-byte register.
+		 */
+		if (apple_isp_hw_t8132.bandwidth_scratch >= w->start &&
+		    apple_isp_hw_t8132.bandwidth_scratch + 4 <= w->end)
+			bw_dapf = true;
+	}
+	KUNIT_EXPECT_TRUE(test, clk_dapf);
+	KUNIT_EXPECT_TRUE(test, bw_dapf);
+
+	for (unsigned int i = 0; i < used; i++) {
+		if (apple_isp_hw_t8132.clock_scratch >= mmio[i].base &&
+		    apple_isp_hw_t8132.clock_scratch +
+		    apple_isp_hw_t8132.clock_size <= mmio[i].base + mmio[i].size)
+			clk_mmio = true;
+		if (apple_isp_hw_t8132.bandwidth_scratch >= mmio[i].base &&
+		    apple_isp_hw_t8132.bandwidth_scratch +
+		    apple_isp_hw_t8132.bandwidth_size <= mmio[i].base + mmio[i].size)
+			bw_mmio = true;
+	}
+	KUNIT_EXPECT_TRUE(test, clk_mmio);
+	KUNIT_EXPECT_TRUE(test, bw_mmio);
+}
+
 static struct kunit_case isp_hw_test_cases[] = {
 	KUNIT_CASE(isp_test_firmware_lifetime),
 	KUNIT_CASE(isp_test_sensor_sysfs),
@@ -550,6 +606,7 @@ static struct kunit_case isp_hw_test_cases[] = {
 	KUNIT_CASE(isp_test_t6030_peer_doorbell),
 	KUNIT_CASE(isp_test_t6031_peer_doorbell),
 	KUNIT_CASE(isp_test_t8140_peer_doorbell),
+	KUNIT_CASE(isp_test_t8132_pmp_scratch),
 	{}
 };
 
