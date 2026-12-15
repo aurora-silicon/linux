@@ -30,6 +30,13 @@ pub(super) const fn may_take(free: usize, held: u32) -> bool {
 pub(super) struct WorkStates {
     next: AtomicU32,
     live: [AtomicU32; 64],
+    /// Slots retired without post-maintenance completion stamps (for example
+    /// stampless render groups released via pair-wide drain or recovery-dropped
+    /// groups). A pinned slot stays out of `allocate` for the rest of this
+    /// context's life so the host never rewrites a cached work node the firmware
+    /// may still hold dirty; `live[index]` returns to `FREE` so `older_live`
+    /// never stalls behind it.
+    pinned: AtomicU64,
     /// Nodes taken by each engine's admissions and not yet released.
     held: [AtomicU32; ENGINES],
     /// Indices claimed by every context sharing this one's execution context
@@ -43,6 +50,7 @@ impl WorkStates {
             // 0x17c8.. 0x17ea on the J813).
             next: AtomicU32::new(0x40),
             live: [const { AtomicU32::new(FREE) }; 64],
+            pinned: AtomicU64::new(0),
             held: [const { AtomicU32::new(0) }; ENGINES],
             claims: None,
         }
@@ -50,6 +58,12 @@ impl WorkStates {
     /// Work states whose indices are unique among `claims`' sharers.
     pub(super) fn shared(claims: Arc<AtomicU64>) -> Self {
         Self { claims: Some(claims), ..Self::new() }
+    }
+    /// Every slot of this context is pinned out of reuse, so no future release
+    /// can ever free one.
+    pub(super) fn exhausted(&self) -> bool {
+        let mask = (1u64 << STATE_COUNT) - 1;
+        (self.pinned.load(Ordering::Acquire) & mask).count_ones() as usize >= STATE_COUNT
     }
     /// Oldest live word of this context relative to `reference` (signed 32-bit
     /// difference). Because allocations never wrap past `oldest + 64`, every
@@ -79,7 +93,9 @@ impl WorkStates {
         }
     }
     /// Starting word, non-wrapping candidate bound, and usable free count
-    /// before wrapping past the oldest live node.
+    /// before wrapping past the oldest live node. Live words and shared claims
+    /// are read before the pin mask: `pin` sets its bit before clearing them,
+    /// so a slot a concurrent `pin` has just freed is seen pinned, never free.
     fn window(&self) -> (u32, u32, usize) {
         let next = self.next.load(Ordering::Acquire);
         let limit = self.non_wrapping_limit(next);
@@ -90,7 +106,7 @@ impl WorkStates {
             .claims
             .as_ref()
             .map_or(0u64, |claims| claims.load(Ordering::Acquire));
-        let mut free = 0usize;
+        let mut available = 0u64;
         for step in 0..limit {
             let word = next.wrapping_add(step);
             let index = (word & 63) as usize;
@@ -98,9 +114,11 @@ impl WorkStates {
                 && self.live[index].load(Ordering::Acquire) == FREE
                 && claims & (1u64 << index) == 0
             {
-                free += 1;
+                available |= 1u64 << index;
             }
         }
+        let pinned = self.pinned.load(Ordering::Acquire);
+        let free = (available & !pinned).count_ones() as usize;
         (next, limit, free)
     }
     /// Usable slots remaining before wrapping past the oldest live node.
@@ -119,14 +137,20 @@ impl WorkStates {
         if !may_take(free, held.load(Ordering::Acquire)) {
             return None;
         }
+        let pinned = self.pinned.load(Ordering::Acquire);
         for step in 0..limit {
             let word = next.wrapping_add(step);
             let index = (word & 63) as usize;
             if index != STATE_COUNT
+                && (pinned & (1u64 << index)) == 0
                 && self.live[index]
                     .compare_exchange(FREE, word, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
             {
+                if (self.pinned.load(Ordering::Acquire) & (1u64 << index)) != 0 {
+                    self.live[index].store(FREE, Ordering::Release);
+                    continue;
+                }
                 if let Some(claims) = &self.claims {
                     if claims.fetch_or(1 << index, Ordering::AcqRel) & (1 << index) != 0 {
                         self.live[index].store(FREE, Ordering::Release);
@@ -155,6 +179,31 @@ impl WorkStates {
             }
         }
         released
+    }
+    /// Retires `word` while keeping its slot index out of reuse for the rest of
+    /// this context's life (cross-context pool reuse is separately prevented by
+    /// `Context::retain_linked_work`).
+    pub(super) fn pin(&self, word: u32, engine: usize) -> bool {
+        let index = (word & 63) as usize;
+        if index == STATE_COUNT || self.live[index].load(Ordering::Acquire) != word {
+            return false;
+        }
+        let mask = 1u64 << index;
+        // Set `pinned` before clearing `live[index]` so a concurrent `allocate`
+        // cannot observe `FREE` without also observing the pin bit.
+        self.pinned.fetch_or(mask, Ordering::AcqRel);
+        let pinned = self.live[index]
+            .compare_exchange(word, FREE, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if pinned {
+            if let Some(claims) = &self.claims {
+                claims.fetch_and(!mask, Ordering::AcqRel);
+            }
+            if let Some(held) = self.held.get(engine) {
+                held.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        pinned
     }
 }
 
@@ -392,11 +441,22 @@ impl WorkStates {
             .min_by_key(|&live| live.wrapping_sub(word) as i32)
     }
 
+    /// Slots in use, pinned ones included. The live words (or the shared claims) are read
+    /// before the pin mask: `pin` sets its bit before it clears the slot's live word and
+    /// claim, so a slot a concurrent `pin` has just freed is seen pinned here, never free.
     pub(super) fn used(&self) -> usize {
         if let Some(claims) = &self.claims {
-            return claims.load(Ordering::Acquire).count_ones() as usize;
+            let claimed = claims.load(Ordering::Acquire);
+            return (claimed | self.pinned.load(Ordering::Acquire)).count_ones() as usize;
         }
-        self.live.iter().filter(|word| word.load(Ordering::Acquire) != FREE).count()
+        let live = self
+            .live
+            .iter()
+            .enumerate()
+            .filter(|&(i, word)| i != STATE_COUNT && word.load(Ordering::Acquire) != FREE)
+            .fold(0u64, |mask, (i, _)| mask | (1u64 << i));
+        let pinned = self.pinned.load(Ordering::Acquire) & !(1u64 << STATE_COUNT);
+        (live | pinned).count_ones() as usize
     }
 }
 impl RenderSlots {
@@ -628,5 +688,38 @@ mod tests {
         assert_eq!(states.held[1].load(Ordering::Acquire), 0);
         // An engine outside the table takes nothing.
         assert!(states.allocate(ENGINES).is_none());
+    }
+
+    #[test]
+    fn pinned_slot_is_never_reused_and_never_stalls_older_live() {
+        let states = WorkStates::new();
+        let first = states.allocate(0).unwrap();
+        let pinned_index = first & 63;
+        let second = states.allocate(0).unwrap();
+        assert_eq!(states.older_live(second), Some(first));
+        assert!(states.pin(first, 0));
+        assert!(!states.pin(first, 0));
+        assert_eq!(states.older_live(second), None);
+        assert_eq!(states.used(), 2);
+        assert_eq!(states.held[0].load(Ordering::Acquire), 1);
+        assert!(states.release(second, 0));
+        assert_eq!(states.used(), 1);
+        assert_eq!(states.held[0].load(Ordering::Acquire), 0);
+        // Cycling well past STATE_COUNT never hands back the pinned slot.
+        for _ in 0..(STATE_COUNT * 3) {
+            let word = states.allocate(0).unwrap();
+            assert_ne!(word & 63, pinned_index);
+            assert!(states.release(word, 0));
+        }
+        assert!(!states.exhausted());
+        // Pinning the remaining slots exhausts the context cleanly.
+        for _ in 1..STATE_COUNT {
+            let word = states.allocate(0).unwrap();
+            assert!(states.pin(word, 0));
+        }
+        assert!(states.exhausted());
+        assert_eq!(states.used(), STATE_COUNT);
+        assert!(states.allocate(0).is_none());
+        assert!(states.allocate(1).is_none());
     }
 }
