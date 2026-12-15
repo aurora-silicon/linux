@@ -1801,7 +1801,7 @@ mod tests {
     fn test_classic_mesh_renders_exclude_other_vms() {
         let slot = stamp_slot!(3);
         let ((plain, _), (mesh, last)) = (ok!(slot.push(false)), ok!(slot.push(false)));
-        let (mut tr, mut wait) = (fw::ClassicEngineTrack::new(), None);
+        let (mut tr, mut wait) = (ok!(fw::ClassicEngineTrack::new()), None);
         ok!(tr.claim_render(1, false));
         tr.note_render(1, &plain, false, false); tr.release_render(1, false);
         checks!(!tr.render_blockers(2, false, &mut wait), wait.is_none(),
@@ -1823,18 +1823,18 @@ mod tests {
             classic_initbm(2, false, 1, 2), !classic_initbm(2, false, 1, 1));
         let slot = stamp_slot!(3);
         let ((other, os), (prime, ps)) = (ok!(slot.push(false)), ok!(slot.push(false)));
-        let (mut tr, mut wait) = (fw::ClassicEngineTrack::new(), None);
+        let (mut tr, mut wait) = (ok!(fw::ClassicEngineTrack::new()), None);
         checks!(!tr.engine_busy(&mut wait), wait.is_none());
         ok!(tr.claim_render(2, false)); checks!(tr.engine_busy(&mut wait), wait.is_none());
         tr.note_render(2, &other, false, false); tr.release_render(2, false);
         checks!(tr.engine_busy(&mut wait), wait.is_some());
         let turn = fw::ClassicTurn { queue: 5, prio: 2 };
-        tr.hold_drain(turn, 1, wait.take(), 100);
+        tr.hold_drain(turn, wait.take(), 100);
         checks!(tr.drain_holder(6, 100), !tr.drain_holder(5, 100));
         eqs!(slot.retire_hardirq(os, 1) => 1);
         checks!(tr.drain_holder(6, 200), !tr.drain_holder(6, 200 + fw::CLASSIC_WAITER_GRACE_NS),
             !tr.engine_busy(&mut wait));
-        tr.hold_drain(turn, 1, None, 300); tr.release_drain(5); checks!(!tr.drain_holder(6, 300));
+        tr.hold_drain(turn, None, 300); tr.release_drain(5); checks!(!tr.drain_holder(6, 300));
         ok!(tr.claim_render(1, false));
         tr.note_render(1, &prime, false, true); tr.release_render(1, false);
         checks!(tr.initbm_blocker().is_some()); eqs!(slot.retire_hardirq(ps, 2) => 1);
@@ -2238,7 +2238,7 @@ mod tests {
             }
         }
         let ranges = &vm::CLASSIC_RENDER_CLIENT_RANGES;
-        eqs!(vm::CLASSIC_RENDER_POOL_BYTES => 124_688 * 1024,
+        eqs!(vm::CLASSIC_RENDER_POOL_BYTES => 150_928 * 1024,
             ranges.len() => 6 + vm::CLASSIC_RENDER_SLOTS);
         for s in 0..vm::CLASSIC_RENDER_SLOTS {
             let (base, size) = *ok!(ranges.get(6 + s));
@@ -3670,6 +3670,481 @@ mod tests {
             live(Some(true), 100, 100), !live(Some(true), 100, 100 + G));
     }
 
+    #[test]
+    fn test_classic_directed_wakeup_no_herd() {
+        use fw::{ClassicEngineTrack, ClassicTurn, ClassicWaitKind, CLASSIC_WAITER_GRACE_NS};
+        use kernel::dma_fence::{Fence, RawDmaFence};
+
+        let mut tr = ok!(ClassicEngineTrack::new());
+        let slot1 = stamp_slot!(1);
+        let (f1, _) = ok!(slot1.push(true));
+        ok!(tr.note_compute_for_test(1, f1.clone(), false));
+
+        // 8 queues (VMs 2..=9) wait behind VM 1's active compute fence.
+        let mut gates: [Option<Fence>; 8] = [const { None }; 8];
+        let mut now = 1_000_000u64;
+        for (i, slot) in gates.iter_mut().enumerate() {
+            let q = (i + 2) as u32;
+            let g = ok!(tr.register_waiter(
+                ClassicTurn { queue: q, prio: 1 },
+                q,
+                ClassicWaitKind::Compute { rt: false },
+                Some(f1.clone()),
+                now,
+            ));
+            checks!(!shim::fence_is_signaled(g.raw()), g.raw() != f1.raw());
+            *slot = Some(g);
+            now += 1_000;
+        }
+        eqs!(tr.waiter_count_for_test() => 8);
+        // Active fence still unsignaled -> 0 wakeups.
+        checks!(tr.take_next_wake(now).is_none());
+
+        // Retire f1: strictly ONE waiter (earliest FIFO, queue 2) wakes!
+        eqs!(slot1.retire_hardirq(1, 1) => 1);
+        let w2 = ok!(tr.take_next_wake(now));
+        eqs!(w2.raw() => ok!(gates[0].as_ref()).raw());
+        w2.signal();
+        checks!(shim::fence_is_signaled(ok!(gates[0].as_ref()).raw()));
+        for g in gates[1..].iter().flatten() {
+            checks!(!shim::fence_is_signaled(g.raw()));
+        }
+        // Second wake while queue 2 is inside its woken grace window wakes NOBODY.
+        checks!(tr.take_next_wake(now + 10_000).is_none());
+
+        // If queue 2 cancels/forgets without submitting, baton passes immediately to queue 3!
+        let (own, next) = tr.forget_waiter(2, now + 20_000);
+        checks!(own.is_none());
+        let w3 = ok!(next);
+        eqs!(w3.raw() => ok!(gates[1].as_ref()).raw());
+        w3.signal();
+        for g in gates[2..].iter().flatten() {
+            checks!(!shim::fence_is_signaled(g.raw()));
+        }
+
+        // A high-priority waiter (prio 0, queue 20) jumps ahead of prio-1 waiters (4..=9)
+        // once queue 3 expires past CLASSIC_WAITER_GRACE_NS.
+        let g_hi = ok!(tr.register_waiter(
+            ClassicTurn { queue: 20, prio: 0 },
+            20,
+            ClassicWaitKind::Compute { rt: false },
+            None,
+            now + 30_000,
+        ));
+        let later = now + 20_000 + CLASSIC_WAITER_GRACE_NS;
+        let w_hi = ok!(tr.take_next_wake(later));
+        eqs!(w_hi.raw() => g_hi.raw());
+        w_hi.signal();
+
+        // Non-mesh render concurrency: VM 30 active non-mesh render lets VM 31 non-mesh
+        // render wake while compute waiters stay asleep.
+        let mut drained: [Option<Fence>; 16] = [const { None }; 16];
+        let _ = tr.drain_all_gates(&mut drained);
+        let slot_r = stamp_slot!(2);
+        let (fr, _) = ok!(slot_r.push(false));
+        ok!(tr.note_render_for_test(30, fr.clone(), false, false));
+        let g_comp = ok!(tr.register_waiter(
+            ClassicTurn { queue: 32, prio: 1 },
+            32,
+            ClassicWaitKind::Compute { rt: false },
+            None,
+            later + 2_000,
+        ));
+        let g_rend = ok!(tr.register_waiter(
+            ClassicTurn { queue: 31, prio: 1 },
+            31,
+            ClassicWaitKind::Render { mesh: false, initbm: false },
+            None,
+            later + 3_000,
+        ));
+        let w_r = ok!(tr.take_next_wake(later + 4_000));
+        eqs!(w_r.raw() => g_rend.raw());
+        w_r.signal();
+        checks!(
+            !shim::fence_is_signaled(g_comp.raw()),
+            shim::fence_is_signaled(g_rend.raw())
+        );
+        eqs!(slot_r.retire_hardirq(1, 1) => 1);
+    }
+
+    #[test]
+    fn test_classic_waiter_broadcast_fallback() {
+        use fw::{ClassicEngineTrack, ClassicTurn, ClassicWaitKind};
+        use kernel::dma_fence::{Fence, RawDmaFence};
+
+        let mut tr = ok!(ClassicEngineTrack::new());
+        let slot1 = stamp_slot!(3);
+        let (f1, _) = ok!(slot1.push(true));
+        ok!(tr.note_compute_for_test(1, f1.clone(), false));
+
+        // 8 waiters + an initbm drain holder, all blocked behind unsignaled f1.
+        let mut gates: [Option<Fence>; 8] = [const { None }; 8];
+        tr.hold_drain(ClassicTurn { queue: 10, prio: 1 }, Some(f1.clone()), 1_000);
+        for (i, slot) in gates.iter_mut().enumerate() {
+            let q = (i + 10) as u32;
+            let g = ok!(tr.register_waiter(
+                ClassicTurn { queue: q, prio: 1 },
+                q,
+                ClassicWaitKind::Compute { rt: false },
+                None,
+                1_000 + i as u64,
+            ));
+            checks!(!shim::fence_is_signaled(g.raw()));
+            *slot = Some(g);
+        }
+        eqs!(tr.waiter_count_for_test() => 8);
+
+        // Simulate reset / error / S2R / shutdown broadcast while f1 is still unsignaled.
+        let mut total = 0usize;
+        loop {
+            let mut batch: [Option<Fence>; 4] = [const { None }; 4];
+            let n = tr.drain_all_gates(&mut batch);
+            for f in batch[..n].iter().flatten() {
+                f.signal();
+            }
+            total += n;
+            if n < batch.len() { break; }
+        }
+        eqs!(total => 8, tr.waiter_count_for_test() => 0);
+        checks!(!tr.drain_holder(99, 2_000));
+        for g in gates.iter().flatten() {
+            checks!(shim::fence_is_signaled(g.raw()));
+        }
+        eqs!(slot1.retire_hardirq(1, 1) => 1);
+    }
+
+    #[test]
+    fn test_classic_grace_expiry_when_idle() {
+        use fw::{ClassicEngineTrack, ClassicTurn, ClassicWaitKind, CLASSIC_WAITER_GRACE_NS};
+        use kernel::dma_fence::{Fence, RawDmaFence};
+
+        let mut tr = ok!(ClassicEngineTrack::new());
+        let slot1 = stamp_slot!(4);
+        let (f1, _) = ok!(slot1.push(true));
+        ok!(tr.note_compute_for_test(1, f1.clone(), false));
+
+        let now = 10_000_000u64;
+        let g2 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 2, prio: 1 },
+            2,
+            ClassicWaitKind::Compute { rt: false },
+            Some(f1.clone()),
+            now,
+        ));
+        let g3 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 3, prio: 1 },
+            3,
+            ClassicWaitKind::Compute { rt: false },
+            Some(f1.clone()),
+            now + 1_000,
+        ));
+        // While fence f1 is in flight, sleeping waiters exist but no grace timer is needed.
+        checks!(tr.has_pending_waiters(), tr.next_grace_delay_ns(now + 2_000).is_none());
+
+        // Hardware drains to in_flight == 0: Q2 wakes, Q3 sleeps behind Q2's grace window.
+        eqs!(slot1.retire_hardirq(1, 1) => 1);
+        let mut wakes: [Option<Fence>; 8] = [const { None }; 8];
+        let t1 = now + 5_000;
+        let (n, delay) = tr.take_next_wakes(t1, &mut wakes);
+        eqs!(n => 1, delay => Some(CLASSIC_WAITER_GRACE_NS));
+        let w2 = ok!(wakes[0].take());
+        eqs!(w2.raw() => g2.raw());
+        w2.signal();
+        checks!(
+            shim::fence_is_signaled(g2.raw()),
+            !shim::fence_is_signaled(g3.raw()),
+            tr.has_pending_waiters()
+        );
+
+        // Mid-grace: Q2 still live, Q3 stays asleep and timer predicate reports remaining grace.
+        let half = t1 + CLASSIC_WAITER_GRACE_NS / 2;
+        let (n, delay) = tr.take_next_wakes(half, &mut wakes);
+        eqs!(n => 0, delay => Some(CLASSIC_WAITER_GRACE_NS - CLASSIC_WAITER_GRACE_NS / 2));
+        checks!(!shim::fence_is_signaled(g3.raw()), tr.has_pending_waiters());
+
+        // Once now >= Q2.since + CLASSIC_WAITER_GRACE_NS while in_flight == 0, Q3 wakes and
+        // no sleeping waiters remain so the timer stops cleanly.
+        let exp = t1 + CLASSIC_WAITER_GRACE_NS;
+        let (n, delay) = tr.take_next_wakes(exp, &mut wakes);
+        eqs!(n => 1, delay => None);
+        let w3 = ok!(wakes[0].take());
+        eqs!(w3.raw() => g3.raw());
+        w3.signal();
+        checks!(
+            shim::fence_is_signaled(g3.raw()),
+            !tr.has_pending_waiters(),
+            tr.next_grace_delay_ns(exp).is_none()
+        );
+        let (own, n, delay) = tr.forget_waiter_batch(3, exp + 1_000, &mut wakes);
+        checks!(own.is_none());
+        eqs!(n => 0, delay => None, tr.waiter_count_for_test() => 0);
+
+        // Same idle grace-expiry path for a woken initbm drain_for holder.
+        let slot2 = stamp_slot!(5);
+        let (f2, _) = ok!(slot2.push(false));
+        ok!(tr.note_render_for_test(1, f2.clone(), false, false));
+        let t2 = exp + 10_000;
+        let initbm_turn = ClassicTurn { queue: 10, prio: 1 };
+        tr.hold_drain(initbm_turn, Some(f2.clone()), t2);
+        let g_initbm = ok!(tr.register_waiter(
+            initbm_turn,
+            10,
+            ClassicWaitKind::Render { mesh: false, initbm: true },
+            Some(f2.clone()),
+            t2,
+        ));
+        let g4 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 11, prio: 1 },
+            11,
+            ClassicWaitKind::Compute { rt: false },
+            None,
+            t2 + 500,
+        ));
+        eqs!(slot2.retire_hardirq(1, 1) => 1);
+        let t3 = t2 + 1_000;
+        let (n, delay) = tr.take_next_wakes(t3, &mut wakes);
+        eqs!(n => 1, delay => Some(CLASSIC_WAITER_GRACE_NS));
+        let wi = ok!(wakes[0].take());
+        eqs!(wi.raw() => g_initbm.raw());
+        wi.signal();
+        checks!(!shim::fence_is_signaled(g4.raw()), tr.has_pending_waiters());
+
+        let (n, delay) = tr.take_next_wakes(t3 + CLASSIC_WAITER_GRACE_NS, &mut wakes);
+        eqs!(n => 1, delay => None);
+        let w4 = ok!(wakes[0].take());
+        eqs!(w4.raw() => g4.raw());
+        w4.signal();
+        checks!(
+            shim::fence_is_signaled(g4.raw()),
+            !tr.has_pending_waiters(),
+            !tr.drain_holder(99, t3 + CLASSIC_WAITER_GRACE_NS)
+        );
+    }
+
+    #[test]
+    fn test_classic_reblock_baton_pass() {
+        use fw::{ClassicEngineTrack, ClassicTurn, ClassicWaitKind, CLASSIC_WAITER_GRACE_NS};
+        use kernel::dma_fence::{Fence, RawDmaFence};
+
+        let mut tr = ok!(ClassicEngineTrack::new());
+        let mut wakes: [Option<Fence>; 8] = [const { None }; 8];
+
+        // 1. ClassicSlot re-block: woken Q2 forgets and wakes Q3 immediately without grace wait.
+        let slot1 = stamp_slot!(6);
+        let (f1, _) = ok!(slot1.push(true));
+        ok!(tr.note_compute_for_test(1, f1.clone(), false));
+        let now = 20_000_000u64;
+        let g2 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 2, prio: 1 },
+            2,
+            ClassicWaitKind::Render { mesh: false, initbm: false },
+            Some(f1.clone()),
+            now,
+        ));
+        let g3 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 3, prio: 1 },
+            3,
+            ClassicWaitKind::Compute { rt: false },
+            Some(f1.clone()),
+            now + 1_000,
+        ));
+        eqs!(slot1.retire_hardirq(1, 1) => 1);
+        let (n, delay) = tr.take_next_wakes(now + 2_000, &mut wakes);
+        eqs!(n => 1, delay => Some(CLASSIC_WAITER_GRACE_NS));
+        let w2 = ok!(wakes[0].take());
+        eqs!(w2.raw() => g2.raw());
+        w2.signal();
+        checks!(!shim::fence_is_signaled(g3.raw()));
+
+        let (own, n, delay) = tr.forget_waiter_batch(2, now + 3_000, &mut wakes);
+        checks!(own.is_none());
+        eqs!(n => 1, delay => None);
+        let w3 = ok!(wakes[0].take());
+        eqs!(w3.raw() => g3.raw());
+        w3.signal();
+        checks!(shim::fence_is_signaled(g3.raw()), !tr.has_pending_waiters());
+        let _ = tr.forget_waiter_batch(3, now + 4_000, &mut wakes);
+
+        // 2. vm_pipe_blocker re-block: woken Q20 (VM 2, pipe_b) hits same-VM pipe limit and
+        //    immediately passes the baton to sleeping Q21 (VM 2, pipe_a).
+        let slot_a = stamp_slot!(7);
+        let (f_other, _) = ok!(slot_a.push(true));
+        ok!(tr.note_compute_for_test(1, f_other.clone(), false));
+        let g20 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 20, prio: 1 },
+            2,
+            ClassicWaitKind::Compute { rt: false },
+            Some(f_other.clone()),
+            now + 10_000,
+        ));
+        let g21 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 21, prio: 1 },
+            2,
+            ClassicWaitKind::Compute { rt: false },
+            Some(f_other.clone()),
+            now + 11_000,
+        ));
+        eqs!(slot_a.retire_hardirq(1, 1) => 1);
+        let (n, _) = tr.take_next_wakes(now + 12_000, &mut wakes);
+        eqs!(n => 1);
+        let w20 = ok!(wakes[0].take());
+        eqs!(w20.raw() => g20.raw());
+        w20.signal();
+        checks!(!shim::fence_is_signaled(g21.raw()));
+
+        let slot_pipe = stamp_slot!(8);
+        let (f_pipe_a, _) = ok!(slot_pipe.push(true));
+        let pipe_a = shim::fence_context_seqno(f_pipe_a.raw()).0;
+        let pipe_b = pipe_a.wrapping_add(1);
+        ok!(tr.note_compute_for_test(2, f_pipe_a.clone(), false));
+        let local = ok!(tr.compute_local_blocker(2, pipe_b, false, 1));
+        eqs!(ok!(local).raw() => f_pipe_a.raw());
+        let (own, n, delay) = tr.forget_waiter_batch(20, now + 13_000, &mut wakes);
+        checks!(own.is_none());
+        eqs!(n => 1, delay => None);
+        let w21 = ok!(wakes[0].take());
+        eqs!(w21.raw() => g21.raw());
+        w21.signal();
+        checks!(shim::fence_is_signaled(g21.raw()), !tr.has_pending_waiters());
+        eqs!(slot_pipe.retire_hardirq(1, 1) => 1);
+        let _ = tr.forget_waiter_batch(21, now + 14_000, &mut wakes);
+
+        // 3. rt_compute_blocker re-block: woken Q40 (VM 4, RT) hits same-VM non-RT compute
+        //    and immediately passes the baton to sleeping Q41 (VM 4, non-RT).
+        let slot_b = stamp_slot!(9);
+        let (f_other2, _) = ok!(slot_b.push(true));
+        ok!(tr.note_compute_for_test(1, f_other2.clone(), false));
+        let g40 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 40, prio: 1 },
+            4,
+            ClassicWaitKind::Compute { rt: true },
+            Some(f_other2.clone()),
+            now + 20_000,
+        ));
+        let g41 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 41, prio: 1 },
+            4,
+            ClassicWaitKind::Compute { rt: false },
+            Some(f_other2.clone()),
+            now + 21_000,
+        ));
+        eqs!(slot_b.retire_hardirq(1, 1) => 1);
+        let (n, _) = tr.take_next_wakes(now + 22_000, &mut wakes);
+        eqs!(n => 1);
+        let w40 = ok!(wakes[0].take());
+        eqs!(w40.raw() => g40.raw());
+        w40.signal();
+        checks!(!shim::fence_is_signaled(g41.raw()));
+
+        let slot_rt = stamp_slot!(10);
+        let (f_non_rt, _) = ok!(slot_rt.push(true));
+        ok!(tr.note_compute_for_test(4, f_non_rt.clone(), false));
+        let local_rt = ok!(tr.compute_local_blocker(4, pipe_b, true, 1));
+        eqs!(ok!(local_rt).raw() => f_non_rt.raw());
+        let (own, n, delay) = tr.forget_waiter_batch(40, now + 23_000, &mut wakes);
+        checks!(own.is_none());
+        eqs!(n => 1, delay => None);
+        let w41 = ok!(wakes[0].take());
+        eqs!(w41.raw() => g41.raw());
+        w41.signal();
+        checks!(shim::fence_is_signaled(g41.raw()), !tr.has_pending_waiters());
+        eqs!(slot_rt.retire_hardirq(1, 1) => 1);
+    }
+
+    #[test]
+    fn test_classic_concurrent_non_mesh_render_batch_wake() {
+        use fw::{ClassicEngineTrack, ClassicTurn, ClassicWaitKind, CLASSIC_WAITER_GRACE_NS};
+        use kernel::dma_fence::{Fence, RawDmaFence};
+
+        let mut tr = ok!(ClassicEngineTrack::new());
+        let slot1 = stamp_slot!(11);
+        let (f1, _) = ok!(slot1.push(true));
+        ok!(tr.note_compute_for_test(1, f1.clone(), false));
+
+        let now = 30_000_000u64;
+        let g2 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 2, prio: 1 },
+            2,
+            ClassicWaitKind::Render { mesh: false, initbm: false },
+            Some(f1.clone()),
+            now,
+        ));
+        let g3 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 3, prio: 1 },
+            3,
+            ClassicWaitKind::Compute { rt: false },
+            Some(f1.clone()),
+            now + 1_000,
+        ));
+        let g4 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 4, prio: 1 },
+            4,
+            ClassicWaitKind::Render { mesh: false, initbm: false },
+            Some(f1.clone()),
+            now + 2_000,
+        ));
+        let g5 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 5, prio: 1 },
+            5,
+            ClassicWaitKind::Render { mesh: true, initbm: false },
+            Some(f1.clone()),
+            now + 3_000,
+        ));
+        let g6 = ok!(tr.register_waiter(
+            ClassicTurn { queue: 6, prio: 1 },
+            6,
+            ClassicWaitKind::Render { mesh: false, initbm: false },
+            Some(f1.clone()),
+            now + 4_000,
+        ));
+
+        // Retiring f1 wakes all 3 compatible non-mesh renders in one shot while keeping
+        // conflicting compute (Q3) and mesh render (Q5) asleep.
+        eqs!(slot1.retire_hardirq(1, 1) => 1);
+        let mut wakes: [Option<Fence>; 8] = [const { None }; 8];
+        let t1 = now + 10_000;
+        let (n, delay) = tr.take_next_wakes(t1, &mut wakes);
+        eqs!(n => 3, delay => Some(CLASSIC_WAITER_GRACE_NS));
+        eqs!(
+            ok!(wakes[0].as_ref()).raw() => g2.raw(),
+            ok!(wakes[1].as_ref()).raw() => g4.raw(),
+            ok!(wakes[2].as_ref()).raw() => g6.raw()
+        );
+        for f in wakes[..n].iter_mut().filter_map(Option::take) {
+            f.signal();
+        }
+        checks!(
+            shim::fence_is_signaled(g2.raw()),
+            shim::fence_is_signaled(g4.raw()),
+            shim::fence_is_signaled(g6.raw()),
+            !shim::fence_is_signaled(g3.raw()),
+            !shim::fence_is_signaled(g5.raw()),
+            tr.has_pending_waiters()
+        );
+
+        // Once the render grace expires, strictly ONE exclusive waiter (Q3) wakes; Q5 sleeps.
+        let t2 = t1 + CLASSIC_WAITER_GRACE_NS;
+        let (n, delay) = tr.take_next_wakes(t2, &mut wakes);
+        eqs!(n => 1, delay => Some(CLASSIC_WAITER_GRACE_NS));
+        let w3 = ok!(wakes[0].take());
+        eqs!(w3.raw() => g3.raw());
+        w3.signal();
+        checks!(
+            shim::fence_is_signaled(g3.raw()),
+            !shim::fence_is_signaled(g5.raw()),
+            tr.has_pending_waiters()
+        );
+
+        // Passing baton from Q3 wakes Q5 and clears all pending waiters.
+        let (own, n, delay) = tr.forget_waiter_batch(3, t2 + 1_000, &mut wakes);
+        checks!(own.is_none());
+        eqs!(n => 1, delay => None);
+        let w5 = ok!(wakes[0].take());
+        eqs!(w5.raw() => g5.raw());
+        w5.signal();
+        checks!(shim::fence_is_signaled(g5.raw()), !tr.has_pending_waiters());
+    }
+
     #[test] fn test_m5_install_never_waits_in_kick() {
         use queue::{consume_wait as wait, ConsumeWait as W};
         const B: u64 = 1_000_000;
@@ -4534,6 +5009,127 @@ mod tests {
             checks!(slot.needs_rescan(s2, t + 750_000), !slot.needs_rescan(s2, t + 800_000));
             eqs!(slot.retire_hardirq(s3, 1) => 1);
         }
+    }
+    #[test]
+    fn test_active_slot_mask() {
+        let mask = fw::ActiveSlotMask::new();
+        checks!(mask.is_empty(), mask.snapshot().is_empty());
+        eqs!(mask.snapshot().iter().count() => 0);
+
+        for slot in [0u32, 63, 64, 127] {
+            mask.set(slot);
+        }
+        // Out-of-range indices must be ignored safely.
+        mask.set(chip::MAX_QIDS);
+        mask.set(u32::MAX);
+        checks!(!mask.is_empty());
+
+        let mut got = [0usize; 4];
+        let mut n = 0usize;
+        for idx in mask.snapshot().iter() {
+            got[n] = idx;
+            n += 1;
+        }
+        eqs!(n => 4, got => [0, 63, 64, 127]);
+
+        // Skip-mask across both 64-bit words.
+        let skip = (1u128 << 0) | (1u128 << 64);
+        let mut rem = [0usize; 4];
+        let mut rn = 0usize;
+        for idx in mask.snapshot_without_u128(skip).iter() {
+            rem[rn] = idx;
+            rn += 1;
+        }
+        eqs!(rn => 2, rem[..2] => [63, 127]);
+
+        // Clear/wrap/re-set across word boundary and verify empty state.
+        for slot in [0u32, 63, 64, 127] {
+            mask.clear(slot);
+        }
+        checks!(mask.is_empty(), mask.snapshot().is_empty());
+        mask.set(127);
+        mask.set(0);
+        mask.clear(127);
+        let mut wrapped = [0usize; 2];
+        let mut wn = 0usize;
+        for idx in mask.snapshot().iter() {
+            wrapped[wn] = idx;
+            wn += 1;
+        }
+        eqs!(wn => 1, wrapped[0] => 0);
+        mask.clear(0);
+        checks!(mask.is_empty());
+    }
+    #[test]
+    fn test_stamp_rescan_backoff() {
+        use core::sync::atomic::AtomicU32;
+
+        eqs!(
+            fw::STAMP_RESCAN_NS => 8_000,
+            fw::STAMP_RESCAN_STEPS_NS => [8_000, 20_000, 50_000],
+            fw::syncobj_wait_hint_ms(false, false) => fw::SYNCOBJ_WAIT_HINT_SHORT_MS,
+            fw::syncobj_wait_hint_ms(true, false) => fw::SYNCOBJ_WAIT_HINT_LONG_MS,
+            fw::syncobj_wait_hint_ms(false, true) => fw::SYNCOBJ_WAIT_HINT_LONG_MS,
+            fw::syncobj_wait_hint_ms(true, true) => fw::SYNCOBJ_WAIT_HINT_LONG_MS
+        );
+
+        let step = AtomicU32::new(0);
+        // No progress escalates 8 -> 20 -> 50 -> 50 us.
+        eqs!(
+            fw::next_stamp_rescan_ns(&step, true, false) => 20_000,
+            fw::next_stamp_rescan_ns(&step, true, false) => 50_000,
+            fw::next_stamp_rescan_ns(&step, true, false) => 50_000
+        );
+        // Progress resets immediately back to the 8 us step.
+        eqs!(
+            fw::next_stamp_rescan_ns(&step, true, true) => 8_000,
+            fw::next_stamp_rescan_ns(&step, true, false) => 20_000
+        );
+        // Clearing lag stops the timer and resets step to 0.
+        eqs!(
+            fw::next_stamp_rescan_ns(&step, false, false) => 0,
+            fw::next_stamp_rescan_ns(&step, true, false) => 20_000
+        );
+    }
+    #[test]
+    fn test_classic_render_slot_va_layout() {
+        let ranges = &vm::CLASSIC_RENDER_CLIENT_RANGES;
+        checks!(vm::CLASSIC_RENDER_SLOTS >= 16, vm::CLASSIC_RENDER_SLOTS.is_power_of_two());
+        checks!(vm::CLASSIC_RENDER_SLOTS * 4 < 0x80);
+        eqs!(ranges.len() => 6 + vm::CLASSIC_RENDER_SLOTS);
+        for s in 0..vm::CLASSIC_RENDER_SLOTS {
+            let (base, size) = *ok!(ranges.get(6 + s));
+            checks!(
+                base >= 0x70_2000_0000,
+                size >= 0x28_0000 + vm::CLASSIC_TILEMAP_BYTES as u64,
+                base + size <= 0x70_6000_0000
+            );
+            if s + 1 < vm::CLASSIC_RENDER_SLOTS {
+                checks!(base + size <= ok!(ranges.get(7 + s)).0);
+            }
+        }
+        let work_end = fw::CL_R_WORK_BASE_GVA
+            + (fw::CLASSIC_RENDER_MAX_PAIRS as u64) * (fw::CL_R_WORK_TOTAL_BYTES as u64);
+        checks!(work_end <= 0x70_0400_0000);
+    }
+    #[test]
+    fn test_classic_stamp_rescan_predicate() {
+        use core::sync::atomic::AtomicU32;
+        checks!(
+            !fw::classic_needs_stamp_rescan(0),
+            !fw::classic_needs_stamp_rescan(1),
+            fw::classic_needs_stamp_rescan(2),
+            fw::classic_needs_stamp_rescan(4),
+            fw::classic_needs_stamp_rescan(vm::CLASSIC_RENDER_SLOTS)
+        );
+        let step = AtomicU32::new(0);
+        // Pipelined submits keep rescanning with stepped backoff until in_flight drops to <= 1.
+        eqs!(
+            fw::next_stamp_rescan_ns(&step, fw::classic_needs_stamp_rescan(4), false) => 20_000,
+            fw::next_stamp_rescan_ns(&step, fw::classic_needs_stamp_rescan(3), true) => 8_000,
+            fw::next_stamp_rescan_ns(&step, fw::classic_needs_stamp_rescan(1), true) => 0,
+            fw::next_stamp_rescan_ns(&step, fw::classic_needs_stamp_rescan(0), false) => 0
+        );
     }
     #[test]
     fn test_fw_wait_timeline_leaves() {
@@ -6104,6 +6700,12 @@ mod tests {
             self.refused.set(Some((key, error)));
             self.refused_len.set(self.refused_len.get() + 1);
         }
+        fn ring_classic(&self, ch: u32) -> Result {
+            self.ring(queue::DoorbellKey { compute: ch == 2, dm: ch, prio: 0 })
+        }
+        fn refused_classic(&self, ch: u32, error: Error) {
+            self.refused(queue::DoorbellKey { compute: ch == 2, dm: ch, prio: 0 }, error);
+        }
     }
     struct FakeQueueLock<'a>(&'a FakeMailbox);
     impl<'a> FakeQueueLock<'a> {
@@ -6455,6 +7057,93 @@ mod tests {
         }
         eqs!(mb.locks.get() => 3, mb.holds.get() => 0);
         for i in 0..3 { eqs!(mb.holds_at_lock(i) => 0); }
+    }
+    #[test]
+    fn test_classic_slot_busy_and_doorbell_batch() {
+        use queue::{may_defer_classic_doorbell as defer, DoorbellKey};
+        use vm::{
+            classic_slot_settle_step as settle, ClassicSlotSettle as S,
+            CLASSIC_SLOT_SETTLE_LIMIT_NS as LIMIT, CLASSIC_SLOT_SPIN_ITERS as SPINS,
+        };
+        // Bounded non-sleeping settle step: brief spin, then non-blocking Keep, then hard timeout.
+        eqs!(
+            settle(0, 0, LIMIT) => S::Spin,
+            settle(SPINS - 1, 0, LIMIT) => S::Spin,
+            settle(SPINS, 0, LIMIT) => S::Keep,
+            settle(SPINS, LIMIT - 1, LIMIT) => S::Keep,
+            settle(SPINS, LIMIT, LIMIT) => S::TimedOut
+        );
+
+        let cc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16);
+        let rc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
+        let mut rc_ts = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
+        rc_ts.has_timestamps = true;
+        // Idle or first-ever submit always rings immediately; busy same-engine chains coalesce.
+        checks!(
+            !defer(false, false, false, Some(&rc), true),
+            !defer(true, false, true, Some(&rc), true),
+            defer(true, false, false, Some(&rc), false),
+            !defer(true, false, false, Some(&rc_ts), true),
+            !defer(true, false, false, Some(&cc), true),
+            defer(true, false, false, None, true),
+            !defer(true, false, false, None, false)
+        );
+
+        let fs = DoorbellKey { compute: false, dm: 1, prio: 0 };
+        let ta = DoorbellKey { compute: false, dm: 0, prio: 0 };
+        let comp = DoorbellKey { compute: true, dm: 2, prio: 0 };
+
+        // 14-pass render.pass_chain from idle: pass 0 rings FS->TA immediately; passes 1..13
+        // coalesce into one FS->TA flush after unlock_then_ring (4 doorbells instead of 28).
+        let mb = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb), FakeQueueLock::lock(&mb));
+            for pass in 0..14usize {
+                let next = (pass + 1 < 14).then_some(&rc);
+                let d = defer(pass > 0, false, false, next, true);
+                db.publish_classic(1, d);
+                db.publish_classic(0, d);
+            }
+            checks!(db.is_pending());
+            eqs!(mb.rh() => (2, 1), mb.rang(0) => Some((fs, 0)), mb.rang(1) => Some((ta, 0)));
+            queue::unlock_then_ring(g, &mut db);
+            checks!(!db.is_pending(), !mb.rang_locked(2), !mb.rang_locked(3));
+            eqs!(
+                mb.rh() => (4, 0),
+                mb.rang(2) => Some((fs, 1)),
+                mb.rang(3) => Some((ta, 1))
+            );
+        }
+
+        // Pre-block flush on slot-busy + cross-engine flush ordering (FS -> TA -> Compute).
+        let mb2 = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb2), FakeQueueLock::lock(&mb2));
+            db.publish_classic(1, true);
+            db.publish_classic(0, true);
+            checks!(db.is_pending());
+            eqs!(mb2.rh() => (0, 1));
+            // Pre-block flush before yielding on ClassicSlot.
+            db.flush();
+            checks!(!db.is_pending());
+            eqs!(
+                mb2.rh() => (2, 0),
+                mb2.rang(0) => Some((fs, 1)),
+                mb2.rang(1) => Some((ta, 1))
+            );
+            // Cross-engine switch flushes pending render FS->TA before compute ch 2.
+            db.publish_classic(1, true);
+            db.publish_classic(0, true);
+            db.publish_classic(2, false);
+            checks!(!db.is_pending());
+            eqs!(
+                mb2.rh() => (5, 0),
+                mb2.rang(2) => Some((fs, 1)),
+                mb2.rang(3) => Some((ta, 1)),
+                mb2.rang(4) => Some((comp, 0))
+            );
+            queue::unlock_then_ring(g, &mut db);
+        }
     }
 
     fn fw_va(o: u64) -> u64 { 0xffff_fc20_0000_0000 | o }
@@ -8029,320 +8718,6 @@ mod tests {
         );
     }
 
-    /* Expand each wire offset separately so KUnit reports the failing field. */
-    macro_rules! check_words {
-        ($read:ident, $buf:expr; $($offset:expr => $value:expr),+ $(,)?) => {
-            $(assert_eq!($read($buf, $offset), $value);)+
-        };
-    }
-
-    fn register_off(slot: usize) -> usize {
-        v::V26B123_REGISTER_MAP_OFF + slot * v::V26B123_REGISTER_MAP_ENTRY_SIZE
-    }
-
-    #[test]
-    fn test_v26b123_register_table_and_remap() {
-        let (mut hw, wins) = (wire_buf(v::V26B123_HWDATA_ALLOC_SIZE), &v::T6040_REGISTER_WINDOWS);
-        let (mut mapped, mut saw41) = (0usize, false);
-        ok!(v::populate_v26b123_register_table(&mut hw, wins, 0, |va, phys, span, _| {
-            mapped += 1;
-            saw41 |= (phys, va, span) == (0x2_88e1_c000, 0xffff_fc21_8046_8000, 0x8000);
-            Ok(())
-        }));
-        assert_eq!(mapped, 31); checks!(saw41);
-        for slot in [2, 5, 6, 7, 8, 25, 26, 27, 32, 35, 43, 47, 52, 53, 54, 55, 58] {
-            let off = register_off(slot);
-            eqs!(rd64(&hw, off) => 0, rd32(&hw, off + 0x20) => 2);
-        }
-        let (gptbat, last) = (register_off(37), register_off(48));
-        check_words!(rd64, &hw; register_off(4) => 0x5_0244_c000, gptbat => v::GPTBAT_PHYS,
-                     gptbat + 8 => 0xffff_fc21_8041_0000, gptbat + 0x18 => 0xd6_0000,
-                     last => 0x2_88e6_0000, last + 0x18 => 0xe6_0000);
-        check_words!(rd32, &hw; register_off(4) + 0x20 => 0, gptbat + 0x10 => 0x2_0000,
-                     gptbat + 0x14 => 0x2_0000, gptbat + 0x20 => 2, last + 0x10 => 0x58);
-        let e = v::populate_v26b123_register_table(&mut hw, &wins[..24], 0, |_, _, _, _| Ok(()));
-        checks!(e.is_err());
-        eqs!(v::v26b123_register_slot(25) => None, v::v26b123_register_slot(43) => Some(48));
-    }
-
-    #[test]
-    fn test_v26b123_hwdata_and_power_config() {
-        let pm = |m: &[u32; 16]| ok!(v::v26b123_parse_perf_map(m));
-        let states_a = pm(&[0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 15, 0, 0, 0, 0, 0]);
-        let states_b = pm(&[0, 1, 2, 3, 4, 6, 7, 9, 11, 13, 15, 0, 0, 0, 0, 0]);
-        let mut leakage = [0u32; 56];
-        for (i, val) in [
-            (0, 0x4120_0000), (1, 0x4130_0000), (32, 0x4080_0000),
-            (33, 0x40a0_0000), (52, 0x4000_0000), (54, 0x3f80_0000),
-        ] { leakage[i] = val; }
-        let cal = v::T6040Calibration {
-            states_a, states_b, relative_a: [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
-            relative_b: [0, 0, 7, 14, 21, 35, 50, 64, 78, 92, 100], sram_min_mv: 810, leakage,
-            max_power_mw: 70_000, active_mcc_mask: None, aon_table: None, clusters: 2,
-            core_mask: 0xfffff, base_pstate: 1,
-        };
-        let mut opps = ok!(KVVec::from_elem(v::V26b123Opp::default(), 16, GFP_KERNEL));
-        for (i, o) in opps.iter_mut().enumerate() {
-            o.cells = 2; o.freq_hz = i as u64 * 100_000_000;
-            if i != 0 {
-                o.volt_uv[0] = 600_000 + i as u32 * 25_000;
-                o.volt_uv[1] = 605_000 + i as u32 * 25_000;
-            }
-        }
-        checks!(cal.check_opps(&opps).is_ok(), cal.check_cores(&[0x3ff, 0x3ff]).is_ok(),
-                cal.check_cores(&[0x3ff, 0x1ff]).is_err());
-        let mut aux_opps = ok!(KVVec::from_elem(v::V26b123Opp::default(), 4, GFP_KERNEL));
-        for (i, o) in aux_opps.iter_mut().enumerate() {
-            o.cells = 1; o.freq_hz = (i as u64 + 1) * 300_000_000;
-            o.volt_uv[0] = 700_000 + i as u32 * 50_000;
-        }
-        let mut hw = wire_buf(v::V26B123_HWDATA_ALLOC_SIZE);
-        let w = &v::T6040_REGISTER_WINDOWS;
-        ok!(v::populate_v26b123_register_table(&mut hw, w, 0, |_, _, _, _| Ok(())));
-        ok!(v::populate_v26b123_hwdata(&mut hw, &v::V26b123HwDataArgs {
-            chip_id: 0x6040, active_cores: 20, opps: &opps, cs_opps: Some(&aux_opps),
-            afr_opps: &aux_opps, cal: &cal, perf_a_replicate_lanes: false,
-            gptbat_va: 0xffff_fc21_8041_0000, gptbat_size: v::GPTBAT_SIZE,
-            completion_low: [0x70_03f0_0000, 0x70_03f2_8000],
-            completion_high: [fw_va(0x48_0000), fw_va(0x70_0000)],
-            qos_va: fw_va(0x80_0000), auxiliary_va: fw_va(0x90_0000),
-            relative_words: None, legacy_hw_overlay: &[], overrides: &v::T6040_HWDATA_OVERRIDES,
-        }));
-        check_words!(rd64, &hw; register_off(37) => v::GPTBAT_PHYS,
-                     0x0fa0 => 0xffff_fc21_8041_0000, 0x2740 => 0x70_03f0_0000,
-                     0x2788 => fw_va(0x70_0000), 0x27d8 => fw_va(0x80_0000),
-                     0x27e0 => fw_va(0x90_0000));
-        check_words!(rd32, &hw; 0x0fa8 => v::GPTBAT_SIZE, 0x0fb0 => 0x6040, 0x1044 => 12,
-                     0x10a4 => 20, 0x10d4 => 19, 0x10dc => 20, 0x19e4 => 0,
-                     0x19e4 + 10 * 4 => 0x42c8_0000, 0x1a24 + 10 * 4 => 0x42c8_0000, 0x268c => 20,
-                     0x271c => 150, 0x2734 => 1, 0x2844 => 0x10000, 0x2848 => 0x10000);
-        let mut pwr = wire_buf(v::V26B123_POWER_CONFIG_ALLOC_SIZE);
-        ok!(v::populate_v26b123_power_config(&mut pwr, &v::V26b123PowerConfigArgs {
-            config_va: fw_va(0x100_0000), aon_va: fw_va(0xc050_0000), startup_word: 0xdead_beef,
-            max_power_mw: 70_000, leakage: &leakage, legacy_power_overlay: &[],
-        }));
-        check_words!(rd32, &pwr; 0x0004 => 200_000, 0x009c => 1, 0x00d0 => 0x3f82_8f5c,
-                     0x09f0 => v::u32_to_f32_bits(70_000),
-                     0x09fc => v::neg_1000_div_u32_f32_bits(70_000), 0x0a14 => 70_000, 0x0ac8 => 0,
-                     0x0acc => 70_000, 0x0ae0 => 0x5dc00, 0x2a2c => v::u32_to_f32_bits(70_000),
-                     0x6348 => u32::from_be_bytes(*b"g0TR"), 0x6a7c => 0xdead_beef, 0x6ac8 => 1,
-                     0x6ad4 => 0x4120_0000, 0x6ad4 + 54 * 4 => 0x3f80_0000);
-        check_words!(rd64, &pwr; 0x3b98 => fw_va(0x100_0080), 0x6340 => fw_va(0xc050_0000));
-    }
-
-    #[test]
-    fn test_v26b123_power_state_region_c_aon_main_root_initbm() {
-        let mut ps = wire_buf(v::V26B123_POWER_STATE_ALLOC_SIZE);
-        ok!(v::populate_v26b123_power_state(&mut ps, 70_000, &v::T6040_POWER_STATE_OVERRIDES));
-        check_words!(rd32, &ps; 0x010 => 31, 0x014 => 0x3d25_bea1, 0x018 => 0x3f4f_2e49,
-                     0x0d8 => 0x4214_0000, 0x0dc => 0x414e_eeee, 0x12c => 70_000,
-                     0x130 => 0x3ecf_2e49, 0x134 => 0x3e3b_d7b3, 0x640 => 900);
-        let mut rc = wire_buf(v::V26B123_REGION_C_SIZE);
-        ok!(v::populate_v26b123_region_c(&mut rc, &v::T6040_REGION_C, 70_000));
-        check_words!(rd32, &rc; 0x0024 => 0xbb8, 0x0030 => 1, 0x0038 => 1, 0x0040 => 0x78,
-                     0x0088 => 70_000, 0x07c8 => 1500, 0x09dc => 50, 0x09e4 => 1,
-                     0x09e8 => 0x0102_0200, 0x0e0c => 250, 0x0e21 => 1, 0x0e3d => 3, 0x0e41 => 1);
-        assert_eq!(*ok!(rc.get(0x006e)), 1);
-        let mut aon = [0u8; v::V26B123_AON_TABLE_SIZE];
-        ok!(v::populate_v26b123_aon_table(&mut aon, &v::T6040_AON_SENSORS));
-        check_words!(rd32, &aon; 0 => u32::from_be_bytes(*b"g0TR"), 4 => 0x006b_0001,
-                     8 => 0x0000_1401, 24 => u32::from_be_bytes(*b"r0TR"),
-                     28 => 0x00c1_0001, 36 => 0);
-        let mut mc = wire_buf(v::MAIN_CONFIG_SIZE);
-        let (bva, pva) = (fw_va(0x50_0000), fw_va(0x100_0000));
-        ok!(v::populate_v26b123_main_config(&mut mc, &v::V26b123MainConfigArgs {
-            hw_data_va: fw_va(0x91_0000), main_config_va: bva + v::MAIN_CONFIG_OFF as u64,
-            state_grid_va: pva, status_a_va: pva + v::STATUS_A_OFF as u64,
-            work_rings_va: bva + v::WORK_RINGS_OFF as u64, view_va: [1, 2, 3, 4, 5],
-            firmware_area_va: [fw_va(0x41_0000); 2], zero_page_va: fw_va(0x54_0000),
-            pb_descriptors_low_va: 0x70_0183_8000, pb_descriptors_va: fw_va(0x60_0000),
-            page_pool_descriptors_low_va: 0x70_0184_0000,
-            page_pool_descriptors_va: fw_va(0x60_4000), power_config_va: fw_va(0x92_0000),
-        }));
-        check_words!(rd64, &mc; 0x000 => fw_va(0x91_0000),
-                     0x1a0 + 0x18 => bva + v::DEVCTL_RING_OFF as u64,
-                     0x471 => 0, 0x481 => fw_va(0x92_0000));
-        check_words!(rd32, &mc; 0x300 => 4, 0x32c => 0, 0x344 => 0, 0x3e0 => 0xff);
-        let mut root = [0u8; v::V26B123_MERGED_ROOT_SIZE];
-        ok!(v::populate_v26b123_merged_root(&mut root, &v::V26b123MergedRootArgs {
-            region_a_va: fw_va(0x10_0000), main_config_va: bva + v::MAIN_CONFIG_OFF as u64,
-            region_c_va: fw_va(0x20_0000), status_a_va: pva + v::STATUS_A_OFF as u64,
-            status_b_va: pva + v::STATUS_B_OFF as u64, power_state_va: fw_va(0x17_0000),
-            config_va: pva + v::CONFIG_OFF as u64, uat_ias: 42, uat_oas: 42,
-        }));
-        check_words!(rd64, &root; 0x00 => v::ROOT_VER_V26B123_HAL200,
-                     0xa8 => pva + v::STATUS_A_OFF as u64, 0xb0 => pva + v::STATUS_B_OFF as u64,
-                     0xb8 => fw_va(0x17_0000), 0xc0 => pva + v::CONFIG_OFF as u64);
-        check_words!(rd32, &root; 0x28 => 0, 0x2c => 1);
-        let mut bm = [0u8; v::SKSM_INIT_BUFFER_MANAGER_SIZE];
-        ok!(v::encode_sksm_init_buffer_manager(&mut bm, 7, 3, fw_va(0x123_4000), 0x400));
-        check_words!(rd32, &bm; 0x00 => 5, 0x04 => 7, 0x08 => 3, 0x14 => 0x400);
-        assert_eq!(rd64(&bm, 0x0c), fw_va(0x123_4000));
-    }
-
-    #[test]
-    fn test_t6040_v26b123_protocol_and_layout() {
-        let spec = ok!(chip::lookup_by_id(0x6040));
-        let prof = abi::select_profile(spec, core::ptr::null_mut());
-        checks!(spec.is_sksm_v26b123(), spec.has_sksm_gtp_slices(), !spec.is_m5_family(),
-                !spec.is_classic(), spec.has_flag(chip::CHIP_F_CLEAN_TABLES),
-                spec.has_flag(chip::CHIP_F_PAGE_TLBI),
-                spec.has_flag(chip::CHIP_F_NATIVE_GPU_PERMS));
-        let rw = uat::to_native_gpu_pte(uat::PTE_GPU_SHARED_RW);
-        let ro = uat::to_native_gpu_pte(uat::PTE_GPU_SHARED_RO);
-        eqs!(spec.max_tile_buffer_bytes => 32768, spec.max_mesh_workgroups => 256,
-             abi::root_version_word(spec, prof) => abi::ROOT_VER_SKSM_26B123,
-             rw & (3u64 << 6) => 0, ro & (3u64 << 6) => 0, ro & (1u64 << 54) => 0,
-             uat::to_native_gpu_pte(uat::PTE_FW_SHARED_RW) => uat::PTE_FW_SHARED_RW,
-             cmd::sksm_pointer_prod_off(true) => 0x50, cmd::sksm_pointer_prod_off(false) => 0x40);
-        checks!(rw & (1u64 << 53) != 0, rw & (1u64 << 54) != 0, ro & (1u64 << 53) != 0,
-                (uat::PTE_GPU_FW_SHARED_RW | uat::PTE_NG) & uat::PTE_NG != 0);
-        let mut pb = [0xffu8; 0x80];
-        cmd::encode_sksm_pointer_block_v25g83(&mut pb);
-        check_words!(rd32, &pb; 0x40 => 0, 0x50 => 0, 0x60 => cmd::SKSM_ITEM_RING_ENTRIES);
-        let clay = queue::SksmComputeLayout::new_for(false, true, 32);
-        let ((op_va, op_sz), (cpool_va, _)) =
-            (clay.range(queue::CompObj::Operand), clay.range(queue::CompObj::Pool));
-        let rlay = queue::SksmRenderLayout::new_for(cmd::PbLayout::new(false, 24 << 30), true, 0);
-        let ((tr_v, tr_s), (tp_v, tp_s), (tv_v, tv_s)) = (
-            rlay.range(queue::RendObj::TargetRec), rlay.range(queue::RendObj::Tpc),
-            rlay.range(queue::RendObj::Tvb),
-        );
-        let rend_end = queue::SKSM_RENDER_COMPACT_BASE + queue::sksm_render_compact_slice(false);
-        eqs!(op_sz => 0x44000, tp_s => 0x00a4_0000);
-        checks!(op_va + op_sz <= cpool_va, tr_v + tr_s <= tp_v,
-                tp_v + tp_s <= tv_v, tv_v + tv_s <= rend_end);
-        let (mut cdesc, mut ke) = (kbuf!(0x1000), [0u8; 0x200]);
-        cmd::encode_sksm_compute_v25f84(&mut cdesc, &cmd::SksmComputeArgs {
-            preempt_gva: 0x70_0418_0000, operand_gva: 0x70_041a_0000, usage_gva: 0x70_0419_0000,
-            usage_fw_va: fw_va(0x2100_0000), cdm_base_va: 0x10_1000_0000,
-            cdm_end_va: 0x10_1000_1000, sampler_heap_va: 0x10_1000_2000, sampler_count: 1,
-            usc_exec_base: 0x10_0000_0000, work_state_va: fw_va(0x2200_4000), work_state_word: 1,
-            free_list_slot: 33, free_list_control_va: fw_va(0x2400_0000),
-            stamp_va: fw_va(0x1000_0300), aux_stamp_va: fw_va(0x1000_0308),
-            status_va: [fw_va(0x2000_0000), fw_va(0x2000_4000)],
-            ts_start_va: fw_va(0x2300_1000), ts_end_va: fw_va(0x2300_1008),
-            context_id: 5, ..compute_args()
-        });
-        check_words!(rd16, &cdesc; 0x018 => 34, 0x01a => 35, 0x01c => 35, 0x01e => 36);
-        check_words!(rd32, &cdesc; 0x748 => ((36 * 12) << 16) | 36,
-                     0x0fba => 0x6c00_0001, 0x0fbe => 6);
-        cmd::encode_sksm_kick_entry_v25f84(
-            &mut ke, 32, 2, 1, 0, &[], fw_va(0x3000_0000), 0x70_0404_0000,
-            fw_va(0x3100_0000), 0, 5, false,
-        );
-        eqs!(cdesc[0x0fc5] => 0x5f, cdesc[0x0fc6] => 4, rd64(&ke, 0x150) >> 43 => 34);
-        let (mut ta_desc, mut fs_desc) = (kbuf!(0x1000), kbuf!(0x3000));
-        let rpkt = uapi::drm_aurora_pkt_render {
-            width_px: 1920, height_px: 1080, layers: 1, samples: 1,
-            utile_width_px: 32, utile_height_px: 32, sample_size_bytes: 16, ..Default::default()
-        };
-        let gtp_va = target::TpcGeometry::default_for(true).gtp_va(0x10_02c0_0000, true);
-        let rargs = cmd::SksmRenderArgs {
-            usc_exec_base: 0x10_0000_0000, context_id: 5, ta_desc_low_va: 0x70_6008_0000,
-            fs_desc_low_va: 0x70_6008_4000, ta_stamp_va: fw_va(0x4000_0300),
-            ta_aux_stamp_va: fw_va(0x4000_0308), fs_stamp_va: fw_va(0x4001_0300),
-            fs_aux_stamp_va: fw_va(0x4001_0308), ta_kick_ts: 1, fs_kick_ts: 1, pass_seq: 1,
-            pb_va: fw_va(0x4100_0000), scene_va: fw_va(0x4103_8000),
-            scene_end_va: fw_va(0x4103_9c00), pm_scratch: 0x10_0204_0000,
-            pm_metric: 0x10_0202_0000, fl_ctrl_va: fw_va(0x4200_0000),
-            kick_record_va: fw_va(0x4300_4000), tilemap_va: 0x10_0280_0000,
-            heapmeta_va: 0x10_0280_0400, layermeta_va: 0x10_0280_0200, tpc_va: 0x10_02c0_0000,
-            tpc_size: 0x20000, gtp_va, ta_usage_fw_va: fw_va(0x4400_4000),
-            fs_status_fw_va: fw_va(0x4400_8000), fs_usage_fw_va: fw_va(0x4400_8000),
-            timestamp_va: fw_va(0x4500_1000), sgx_2104: 0x100, sgx_210c: 0x200, num_clusters: 2,
-            fragment_busy: true, ta_notify: false, work_state_word: 1, ta_ids: 1, fs_ids: 2,
-            ..render_args(&rpkt)
-        };
-        let (ta_rce, fs_rce) = cmd::encode_sksm_render_v25g83(&mut ta_desc, &mut fs_desc, &rargs);
-        eqs!(ta_rce[0] => Some((0x060, 81)), fs_rce[0] => Some((0x0a0, 87)),
-             rd32(&ta_desc, 0x060 + 0x708) => ((83 * 12) << 16) | 83,
-             rd32(&fs_desc, 0x0a0 + 0x708) => ((91 * 12) << 16) | 91,
-             rd32(&ta_desc, 0x0892) => 0, ta_desc[0x0932] => 79, fs_desc[0x21cc] => 84);
-    }
-
-    #[test]
-    fn test_review10_hardening_helpers() {
-        use core::sync::atomic::AtomicU32;
-        let ctr = AtomicU32::new(u32::MAX);
-        eqs!(file::alloc_nonzero_id(&ctr) => u32::MAX, file::alloc_nonzero_id(&ctr) => 1,
-             file::alloc_nonzero_id(&ctr) => 2, fw::rtkit_shmem_aligned_size(0) => None,
-             fw::rtkit_shmem_aligned_size(1) => Some(chip::PAGE_SIZE),
-             fw::rtkit_shmem_aligned_size(chip::PAGE_SIZE) => Some(chip::PAGE_SIZE),
-             fw::rtkit_shmem_aligned_size(usize::MAX) => None,
-             fw::rtkit_shmem_aligned_size((64 << 20) + 1) => None,
-             fw::rtkit_shmem_aligned_size(64 << 20) => Some(64 << 20));
-        let quota = ok!(file::FileQuota::new(ok!(chip::lookup_by_id(0x8132))));
-        checks!(file::QuotaKind::VmObject.kept(), quota.pool(file::QuotaKind::VmObject) > 0);
-        let claim = ok!(quota.claim(file::QuotaKind::VmObject));
-        assert_eq!(quota.held(file::QuotaKind::VmObject), 1);
-        drop(claim);
-        assert_eq!(quota.held(file::QuotaKind::VmObject), 0);
-    }
-
-    #[test]
-    fn test_g16g_zls_depth_only_admission() {
-        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
-        let rsz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
-        let decode = |r: &uapi::drm_aurora_pkt_render, lim: &ring::RenderLimits| {
-            let mut buf = [0u8; 512];
-            let hdr = pkt_hdr(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16, hsz + rsz);
-            let off = put_pod(&mut buf, 0, &hdr);
-            put_pod(&mut buf, off, r);
-            ring::decode_packet(buf.get(..hsz + rsz).ok_or(EFAULT)?, lim, None).map(|_| ())
-        };
-        /* Classic G15S and G16G advertise and admit depth-only ZLS control bit 0. */
-        let zls_bit = u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
-        let prior_bits =
-            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
-                | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR)
-                | u64::from(
-                    uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE,
-                )
-                | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT);
-        eqs!(zls_bit => 1u64 << 21, zls_bit & prior_bits => 0);
-        for spec in &chip::CHIPS {
-            let want = spec.is_classic();
-            eqs!(
-                spec.supports_zls_depth_only() => want,
-                ring::RenderLimits::of(spec).zls_depth_only => want,
-            );
-        }
-        let g16g = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8132)));
-        let g15s = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x6030)));
-        let depth_only = uapi::drm_aurora_pkt_render {
-            width_px: 64, height_px: 64, layers: 1, samples: 1, sample_size_bytes: 0,
-            utile_width_px: 32, utile_height_px: 32, vdm_ctrl_stream_base: 0x10_1000_0000,
-            isp_scissor_base: 0x10_1000_1000, depth_base: 0x10_2000_0000, stencil_base: 0,
-            zls_ctrl: 1 | (1 << 19), ..Default::default()
-        };
-        /* Depth store, depth load, and depth load+store all admitted on G15S and G16G. */
-        for lim in [&g15s, &g16g] {
-            for ctrl in [1 | (1 << 19), 1 | (1 << 15), 1 | (1 << 15) | (1 << 19)] {
-                let p = uapi::drm_aurora_pkt_render { zls_ctrl: ctrl, ..depth_only };
-                checks!(decode(&p, lim).is_ok());
-            }
-        }
-        /* G15S also refuses every depth-only precondition violation with EINVAL. */
-        eqs!(
-            decode(
-                &uapi::drm_aurora_pkt_render { sample_size_bytes: 4, ..depth_only },
-                &g15s
-            ).err() => Some(EINVAL)
-        );
-        /* Every depth-only precondition violation is refused with EINVAL on G16G. */
-        let bad: [&dyn Fn(&mut uapi::drm_aurora_pkt_render); 6] = [
-            &|r| r.samples = 2, &|r| r.sample_size_bytes = 4, &|r| r.depth_base = 0,
-            &|r| r.stencil_base = 0x10_3000_0000, &|r| r.zls_ctrl = 1,
-            &|r| r.zls_ctrl = 1 | (1 << 19) | (1 << 20),
-        ];
-        for edit in bad {
-            let mut pkt = depth_only;
-            edit(&mut pkt);
-            eqs!(decode(&pkt, &g16g).err() => Some(EINVAL));
-        }
-    }
-
     #[test]
     fn test_t6034_g15c_six_mcc_initdata() {
         let spec = ok!(chip::lookup_by_id(0x6034));
@@ -8828,5 +9203,372 @@ mod tests {
         );
         assert_eq!(sr[3], (0x70_b803_0000, 0x8000));
         assert_eq!(sr[4], (0x70_b808_0000, 0x10_0000));
+    }
+
+    /* Expand each wire offset separately so KUnit reports the failing field. */
+    macro_rules! check_words {
+        ($read:ident, $buf:expr; $($offset:expr => $value:expr),+ $(,)?) => {
+            $(assert_eq!($read($buf, $offset), $value);)+
+        };
+    }
+
+    fn register_off(slot: usize) -> usize {
+        v::V26B123_REGISTER_MAP_OFF + slot * v::V26B123_REGISTER_MAP_ENTRY_SIZE
+    }
+
+    #[test]
+    fn test_v26b123_register_table_and_remap() {
+        let (mut hw, wins) = (wire_buf(v::V26B123_HWDATA_ALLOC_SIZE), &v::T6040_REGISTER_WINDOWS);
+        let (mut mapped, mut saw41) = (0usize, false);
+        ok!(v::populate_v26b123_register_table(&mut hw, wins, 0, |va, phys, span, _| {
+            mapped += 1;
+            saw41 |= (phys, va, span) == (0x2_88e1_c000, 0xffff_fc21_8046_8000, 0x8000);
+            Ok(())
+        }));
+        assert_eq!(mapped, 31); checks!(saw41);
+        for slot in [2, 5, 6, 7, 8, 25, 26, 27, 32, 35, 43, 47, 52, 53, 54, 55, 58] {
+            let off = register_off(slot);
+            eqs!(rd64(&hw, off) => 0, rd32(&hw, off + 0x20) => 2);
+        }
+        let (gptbat, last) = (register_off(37), register_off(48));
+        check_words!(rd64, &hw; register_off(4) => 0x5_0244_c000, gptbat => v::GPTBAT_PHYS,
+                     gptbat + 8 => 0xffff_fc21_8041_0000, gptbat + 0x18 => 0xd6_0000,
+                     last => 0x2_88e6_0000, last + 0x18 => 0xe6_0000);
+        check_words!(rd32, &hw; register_off(4) + 0x20 => 0, gptbat + 0x10 => 0x2_0000,
+                     gptbat + 0x14 => 0x2_0000, gptbat + 0x20 => 2, last + 0x10 => 0x58);
+        let e = v::populate_v26b123_register_table(&mut hw, &wins[..24], 0, |_, _, _, _| Ok(()));
+        checks!(e.is_err());
+        eqs!(v::v26b123_register_slot(25) => None, v::v26b123_register_slot(43) => Some(48));
+    }
+
+    #[test]
+    fn test_v26b123_hwdata_and_power_config() {
+        let pm = |m: &[u32; 16]| ok!(v::v26b123_parse_perf_map(m));
+        let states_a = pm(&[0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 15, 0, 0, 0, 0, 0]);
+        let states_b = pm(&[0, 1, 2, 3, 4, 6, 7, 9, 11, 13, 15, 0, 0, 0, 0, 0]);
+        let mut leakage = [0u32; 56];
+        for (i, val) in [
+            (0, 0x4120_0000), (1, 0x4130_0000), (32, 0x4080_0000),
+            (33, 0x40a0_0000), (52, 0x4000_0000), (54, 0x3f80_0000),
+        ] { leakage[i] = val; }
+        let cal = v::T6040Calibration {
+            states_a, states_b, relative_a: [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
+            relative_b: [0, 0, 7, 14, 21, 35, 50, 64, 78, 92, 100], sram_min_mv: 810, leakage,
+            max_power_mw: 70_000, active_mcc_mask: None, aon_table: None, clusters: 2,
+            core_mask: 0xfffff, base_pstate: 1,
+        };
+        let mut opps = ok!(KVVec::from_elem(v::V26b123Opp::default(), 16, GFP_KERNEL));
+        for (i, o) in opps.iter_mut().enumerate() {
+            o.cells = 2; o.freq_hz = i as u64 * 100_000_000;
+            if i != 0 {
+                o.volt_uv[0] = 600_000 + i as u32 * 25_000;
+                o.volt_uv[1] = 605_000 + i as u32 * 25_000;
+            }
+        }
+        checks!(cal.check_opps(&opps).is_ok(), cal.check_cores(&[0x3ff, 0x3ff]).is_ok(),
+                cal.check_cores(&[0x3ff, 0x1ff]).is_err());
+        let mut aux_opps = ok!(KVVec::from_elem(v::V26b123Opp::default(), 4, GFP_KERNEL));
+        for (i, o) in aux_opps.iter_mut().enumerate() {
+            o.cells = 1; o.freq_hz = (i as u64 + 1) * 300_000_000;
+            o.volt_uv[0] = 700_000 + i as u32 * 50_000;
+        }
+        let mut hw = wire_buf(v::V26B123_HWDATA_ALLOC_SIZE);
+        let w = &v::T6040_REGISTER_WINDOWS;
+        ok!(v::populate_v26b123_register_table(&mut hw, w, 0, |_, _, _, _| Ok(())));
+        ok!(v::populate_v26b123_hwdata(&mut hw, &v::V26b123HwDataArgs {
+            chip_id: 0x6040, active_cores: 20, opps: &opps, cs_opps: Some(&aux_opps),
+            afr_opps: &aux_opps, cal: &cal, perf_a_replicate_lanes: false,
+            gptbat_va: 0xffff_fc21_8041_0000, gptbat_size: v::GPTBAT_SIZE,
+            completion_low: [0x70_03f0_0000, 0x70_03f2_8000],
+            completion_high: [fw_va(0x48_0000), fw_va(0x70_0000)],
+            qos_va: fw_va(0x80_0000), auxiliary_va: fw_va(0x90_0000),
+            relative_words: None, legacy_hw_overlay: &[], overrides: &v::T6040_HWDATA_OVERRIDES,
+        }));
+        check_words!(rd64, &hw; register_off(37) => v::GPTBAT_PHYS,
+                     0x0fa0 => 0xffff_fc21_8041_0000, 0x2740 => 0x70_03f0_0000,
+                     0x2788 => fw_va(0x70_0000), 0x27d8 => fw_va(0x80_0000),
+                     0x27e0 => fw_va(0x90_0000));
+        check_words!(rd32, &hw; 0x0fa8 => v::GPTBAT_SIZE, 0x0fb0 => 0x6040, 0x1044 => 12,
+                     0x10a4 => 20, 0x10d4 => 19, 0x10dc => 20, 0x19e4 => 0,
+                     0x19e4 + 10 * 4 => 0x42c8_0000, 0x1a24 + 10 * 4 => 0x42c8_0000, 0x268c => 20,
+                     0x271c => 150, 0x2734 => 1, 0x2844 => 0x10000, 0x2848 => 0x10000);
+        let mut pwr = wire_buf(v::V26B123_POWER_CONFIG_ALLOC_SIZE);
+        ok!(v::populate_v26b123_power_config(&mut pwr, &v::V26b123PowerConfigArgs {
+            config_va: fw_va(0x100_0000), aon_va: fw_va(0xc050_0000), startup_word: 0xdead_beef,
+            max_power_mw: 70_000, leakage: &leakage, legacy_power_overlay: &[],
+        }));
+        check_words!(rd32, &pwr; 0x0004 => 200_000, 0x009c => 1, 0x00d0 => 0x3f82_8f5c,
+                     0x09f0 => v::u32_to_f32_bits(70_000),
+                     0x09fc => v::neg_1000_div_u32_f32_bits(70_000), 0x0a14 => 70_000, 0x0ac8 => 0,
+                     0x0acc => 70_000, 0x0ae0 => 0x5dc00, 0x2a2c => v::u32_to_f32_bits(70_000),
+                     0x6348 => u32::from_be_bytes(*b"g0TR"), 0x6a7c => 0xdead_beef, 0x6ac8 => 1,
+                     0x6ad4 => 0x4120_0000, 0x6ad4 + 54 * 4 => 0x3f80_0000);
+        check_words!(rd64, &pwr; 0x3b98 => fw_va(0x100_0080), 0x6340 => fw_va(0xc050_0000));
+    }
+
+    #[test]
+    fn test_v26b123_power_state_region_c_aon_main_root_initbm() {
+        let mut ps = wire_buf(v::V26B123_POWER_STATE_ALLOC_SIZE);
+        ok!(v::populate_v26b123_power_state(&mut ps, 70_000, &v::T6040_POWER_STATE_OVERRIDES));
+        check_words!(rd32, &ps; 0x010 => 31, 0x014 => 0x3d25_bea1, 0x018 => 0x3f4f_2e49,
+                     0x0d8 => 0x4214_0000, 0x0dc => 0x414e_eeee, 0x12c => 70_000,
+                     0x130 => 0x3ecf_2e49, 0x134 => 0x3e3b_d7b3, 0x640 => 900);
+        let mut rc = wire_buf(v::V26B123_REGION_C_SIZE);
+        ok!(v::populate_v26b123_region_c(&mut rc, &v::T6040_REGION_C, 70_000));
+        check_words!(rd32, &rc; 0x0024 => 0xbb8, 0x0030 => 1, 0x0038 => 1, 0x0040 => 0x78,
+                     0x0088 => 70_000, 0x07c8 => 1500, 0x09dc => 50, 0x09e4 => 1,
+                     0x09e8 => 0x0102_0200, 0x0e0c => 250, 0x0e21 => 1, 0x0e3d => 3, 0x0e41 => 1);
+        assert_eq!(*ok!(rc.get(0x006e)), 1);
+        let mut aon = [0u8; v::V26B123_AON_TABLE_SIZE];
+        ok!(v::populate_v26b123_aon_table(&mut aon, &v::T6040_AON_SENSORS));
+        check_words!(rd32, &aon; 0 => u32::from_be_bytes(*b"g0TR"), 4 => 0x006b_0001,
+                     8 => 0x0000_1401, 24 => u32::from_be_bytes(*b"r0TR"),
+                     28 => 0x00c1_0001, 36 => 0);
+        let mut mc = wire_buf(v::MAIN_CONFIG_SIZE);
+        let (bva, pva) = (fw_va(0x50_0000), fw_va(0x100_0000));
+        ok!(v::populate_v26b123_main_config(&mut mc, &v::V26b123MainConfigArgs {
+            hw_data_va: fw_va(0x91_0000), main_config_va: bva + v::MAIN_CONFIG_OFF as u64,
+            state_grid_va: pva, status_a_va: pva + v::STATUS_A_OFF as u64,
+            work_rings_va: bva + v::WORK_RINGS_OFF as u64, view_va: [1, 2, 3, 4, 5],
+            firmware_area_va: [fw_va(0x41_0000); 2], zero_page_va: fw_va(0x54_0000),
+            pb_descriptors_low_va: 0x70_0183_8000, pb_descriptors_va: fw_va(0x60_0000),
+            page_pool_descriptors_low_va: 0x70_0184_0000,
+            page_pool_descriptors_va: fw_va(0x60_4000), power_config_va: fw_va(0x92_0000),
+        }));
+        check_words!(rd64, &mc; 0x000 => fw_va(0x91_0000),
+                     0x1a0 + 0x18 => bva + v::DEVCTL_RING_OFF as u64,
+                     0x471 => 0, 0x481 => fw_va(0x92_0000));
+        check_words!(rd32, &mc; 0x300 => 4, 0x32c => 0, 0x344 => 0, 0x3e0 => 0xff);
+        let mut root = [0u8; v::V26B123_MERGED_ROOT_SIZE];
+        ok!(v::populate_v26b123_merged_root(&mut root, &v::V26b123MergedRootArgs {
+            region_a_va: fw_va(0x10_0000), main_config_va: bva + v::MAIN_CONFIG_OFF as u64,
+            region_c_va: fw_va(0x20_0000), status_a_va: pva + v::STATUS_A_OFF as u64,
+            status_b_va: pva + v::STATUS_B_OFF as u64, power_state_va: fw_va(0x17_0000),
+            config_va: pva + v::CONFIG_OFF as u64, uat_ias: 42, uat_oas: 42,
+        }));
+        check_words!(rd64, &root; 0x00 => v::ROOT_VER_V26B123_HAL200,
+                     0xa8 => pva + v::STATUS_A_OFF as u64, 0xb0 => pva + v::STATUS_B_OFF as u64,
+                     0xb8 => fw_va(0x17_0000), 0xc0 => pva + v::CONFIG_OFF as u64);
+        check_words!(rd32, &root; 0x28 => 0, 0x2c => 1);
+        let mut bm = [0u8; v::SKSM_INIT_BUFFER_MANAGER_SIZE];
+        ok!(v::encode_sksm_init_buffer_manager(&mut bm, 7, 3, fw_va(0x123_4000), 0x400));
+        check_words!(rd32, &bm; 0x00 => 5, 0x04 => 7, 0x08 => 3, 0x14 => 0x400);
+        assert_eq!(rd64(&bm, 0x0c), fw_va(0x123_4000));
+    }
+
+    #[test]
+    fn test_t6040_v26b123_protocol_and_layout() {
+        let spec = ok!(chip::lookup_by_id(0x6040));
+        let prof = abi::select_profile(spec, core::ptr::null_mut());
+        checks!(spec.is_sksm_v26b123(), spec.has_sksm_gtp_slices(), !spec.is_m5_family(),
+                !spec.is_classic(), spec.has_flag(chip::CHIP_F_CLEAN_TABLES),
+                spec.has_flag(chip::CHIP_F_PAGE_TLBI),
+                spec.has_flag(chip::CHIP_F_NATIVE_GPU_PERMS));
+        let rw = uat::to_native_gpu_pte(uat::PTE_GPU_SHARED_RW);
+        let ro = uat::to_native_gpu_pte(uat::PTE_GPU_SHARED_RO);
+        eqs!(spec.max_tile_buffer_bytes => 32768, spec.max_mesh_workgroups => 256,
+             abi::root_version_word(spec, prof) => abi::ROOT_VER_SKSM_26B123,
+             rw & (3u64 << 6) => 0, ro & (3u64 << 6) => 0, ro & (1u64 << 54) => 0,
+             uat::to_native_gpu_pte(uat::PTE_FW_SHARED_RW) => uat::PTE_FW_SHARED_RW,
+             cmd::sksm_pointer_prod_off(true) => 0x50, cmd::sksm_pointer_prod_off(false) => 0x40);
+        checks!(rw & (1u64 << 53) != 0, rw & (1u64 << 54) != 0, ro & (1u64 << 53) != 0,
+                (uat::PTE_GPU_FW_SHARED_RW | uat::PTE_NG) & uat::PTE_NG != 0);
+        let mut pb = [0xffu8; 0x80];
+        cmd::encode_sksm_pointer_block_v25g83(&mut pb);
+        check_words!(rd32, &pb; 0x40 => 0, 0x50 => 0, 0x60 => cmd::SKSM_ITEM_RING_ENTRIES);
+        let clay = queue::SksmComputeLayout::new_for(false, true, 32);
+        let ((op_va, op_sz), (cpool_va, _)) =
+            (clay.range(queue::CompObj::Operand), clay.range(queue::CompObj::Pool));
+        let rlay = queue::SksmRenderLayout::new_for(cmd::PbLayout::new(false, 24 << 30), true, 0);
+        let ((tr_v, tr_s), (tp_v, tp_s), (tv_v, tv_s)) = (
+            rlay.range(queue::RendObj::TargetRec), rlay.range(queue::RendObj::Tpc),
+            rlay.range(queue::RendObj::Tvb),
+        );
+        let rend_end = queue::SKSM_RENDER_COMPACT_BASE + queue::sksm_render_compact_slice(false);
+        eqs!(op_sz => 0x44000, tp_s => 0x00a4_0000);
+        checks!(op_va + op_sz <= cpool_va, tr_v + tr_s <= tp_v,
+                tp_v + tp_s <= tv_v, tv_v + tv_s <= rend_end);
+        let (mut cdesc, mut ke) = (kbuf!(0x1000), [0u8; 0x200]);
+        cmd::encode_sksm_compute_v25f84(&mut cdesc, &cmd::SksmComputeArgs {
+            preempt_gva: 0x70_0418_0000, operand_gva: 0x70_041a_0000, usage_gva: 0x70_0419_0000,
+            usage_fw_va: fw_va(0x2100_0000), cdm_base_va: 0x10_1000_0000,
+            cdm_end_va: 0x10_1000_1000, sampler_heap_va: 0x10_1000_2000, sampler_count: 1,
+            usc_exec_base: 0x10_0000_0000, work_state_va: fw_va(0x2200_4000), work_state_word: 1,
+            free_list_slot: 33, free_list_control_va: fw_va(0x2400_0000),
+            stamp_va: fw_va(0x1000_0300), aux_stamp_va: fw_va(0x1000_0308),
+            status_va: [fw_va(0x2000_0000), fw_va(0x2000_4000)],
+            ts_start_va: fw_va(0x2300_1000), ts_end_va: fw_va(0x2300_1008),
+            context_id: 5, ..compute_args()
+        });
+        check_words!(rd16, &cdesc; 0x018 => 34, 0x01a => 35, 0x01c => 35, 0x01e => 36);
+        check_words!(rd32, &cdesc; 0x748 => ((36 * 12) << 16) | 36,
+                     0x0fba => 0x6c00_0001, 0x0fbe => 6);
+        cmd::encode_sksm_kick_entry_v25f84(
+            &mut ke, 32, 2, 1, 0, &[], fw_va(0x3000_0000), 0x70_0404_0000,
+            fw_va(0x3100_0000), 0, 5, false,
+        );
+        eqs!(cdesc[0x0fc5] => 0x5f, cdesc[0x0fc6] => 4, rd64(&ke, 0x150) >> 43 => 34);
+        let (mut ta_desc, mut fs_desc) = (kbuf!(0x1000), kbuf!(0x3000));
+        let rpkt = uapi::drm_aurora_pkt_render {
+            width_px: 1920, height_px: 1080, layers: 1, samples: 1,
+            utile_width_px: 32, utile_height_px: 32, sample_size_bytes: 16, ..Default::default()
+        };
+        let gtp_va = target::TpcGeometry::default_for(true).gtp_va(0x10_02c0_0000, true);
+        let rargs = cmd::SksmRenderArgs {
+            usc_exec_base: 0x10_0000_0000, context_id: 5, ta_desc_low_va: 0x70_6008_0000,
+            fs_desc_low_va: 0x70_6008_4000, ta_stamp_va: fw_va(0x4000_0300),
+            ta_aux_stamp_va: fw_va(0x4000_0308), fs_stamp_va: fw_va(0x4001_0300),
+            fs_aux_stamp_va: fw_va(0x4001_0308), ta_kick_ts: 1, fs_kick_ts: 1, pass_seq: 1,
+            pb_va: fw_va(0x4100_0000), scene_va: fw_va(0x4103_8000),
+            scene_end_va: fw_va(0x4103_9c00), pm_scratch: 0x10_0204_0000,
+            pm_metric: 0x10_0202_0000, fl_ctrl_va: fw_va(0x4200_0000),
+            kick_record_va: fw_va(0x4300_4000), tilemap_va: 0x10_0280_0000,
+            heapmeta_va: 0x10_0280_0400, layermeta_va: 0x10_0280_0200, tpc_va: 0x10_02c0_0000,
+            tpc_size: 0x20000, gtp_va, ta_usage_fw_va: fw_va(0x4400_4000),
+            fs_status_fw_va: fw_va(0x4400_8000), fs_usage_fw_va: fw_va(0x4400_8000),
+            timestamp_va: fw_va(0x4500_1000), sgx_2104: 0x100, sgx_210c: 0x200, num_clusters: 2,
+            fragment_busy: true, ta_notify: false, work_state_word: 1, ta_ids: 1, fs_ids: 2,
+            ..render_args(&rpkt)
+        };
+        let (ta_rce, fs_rce) = cmd::encode_sksm_render_v25g83(&mut ta_desc, &mut fs_desc, &rargs);
+        eqs!(ta_rce[0] => Some((0x060, 81)), fs_rce[0] => Some((0x0a0, 87)),
+             rd32(&ta_desc, 0x060 + 0x708) => ((83 * 12) << 16) | 83,
+             rd32(&fs_desc, 0x0a0 + 0x708) => ((91 * 12) << 16) | 91,
+             rd32(&ta_desc, 0x0892) => 0, ta_desc[0x0932] => 79, fs_desc[0x21cc] => 84);
+    }
+
+    #[test]
+    fn test_review10_hardening_helpers() {
+        use core::sync::atomic::AtomicU32;
+        let ctr = AtomicU32::new(u32::MAX);
+        eqs!(file::alloc_nonzero_id(&ctr) => u32::MAX, file::alloc_nonzero_id(&ctr) => 1,
+             file::alloc_nonzero_id(&ctr) => 2, fw::rtkit_shmem_aligned_size(0) => None,
+             fw::rtkit_shmem_aligned_size(1) => Some(chip::PAGE_SIZE),
+             fw::rtkit_shmem_aligned_size(chip::PAGE_SIZE) => Some(chip::PAGE_SIZE),
+             fw::rtkit_shmem_aligned_size(usize::MAX) => None,
+             fw::rtkit_shmem_aligned_size((64 << 20) + 1) => None,
+             fw::rtkit_shmem_aligned_size(64 << 20) => Some(64 << 20));
+        let quota = ok!(file::FileQuota::new(ok!(chip::lookup_by_id(0x8132))));
+        checks!(file::QuotaKind::VmObject.kept(), quota.pool(file::QuotaKind::VmObject) > 0);
+        let claim = ok!(quota.claim(file::QuotaKind::VmObject));
+        assert_eq!(quota.held(file::QuotaKind::VmObject), 1);
+        drop(claim);
+        assert_eq!(quota.held(file::QuotaKind::VmObject), 0);
+    }
+
+    #[test]
+    fn test_g16g_zls_depth_only_admission() {
+        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let rsz = core::mem::size_of::<uapi::drm_aurora_pkt_render>();
+        let decode = |r: &uapi::drm_aurora_pkt_render, lim: &ring::RenderLimits| {
+            let mut buf = [0u8; 512];
+            let hdr = pkt_hdr(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16, hsz + rsz);
+            let off = put_pod(&mut buf, 0, &hdr);
+            put_pod(&mut buf, off, r);
+            ring::decode_packet(buf.get(..hsz + rsz).ok_or(EFAULT)?, lim, None).map(|_| ())
+        };
+        /* Classic G15S and G16G advertise and admit depth-only ZLS control bit 0. */
+        let zls_bit = u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
+        let prior_bits =
+            u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
+                | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR)
+                | u64::from(
+                    uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE,
+                )
+                | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT);
+        eqs!(zls_bit => 1u64 << 21, zls_bit & prior_bits => 0);
+        for spec in &chip::CHIPS {
+            let want = spec.is_classic();
+            eqs!(
+                spec.supports_zls_depth_only() => want,
+                ring::RenderLimits::of(spec).zls_depth_only => want,
+            );
+        }
+        let g16g = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x8132)));
+        let g15s = ring::RenderLimits::of(ok!(chip::lookup_by_id(0x6030)));
+        let depth_only = uapi::drm_aurora_pkt_render {
+            width_px: 64, height_px: 64, layers: 1, samples: 1, sample_size_bytes: 0,
+            utile_width_px: 32, utile_height_px: 32, vdm_ctrl_stream_base: 0x10_1000_0000,
+            isp_scissor_base: 0x10_1000_1000, depth_base: 0x10_2000_0000, stencil_base: 0,
+            zls_ctrl: 1 | (1 << 19), ..Default::default()
+        };
+        /* Depth store, depth load, and depth load+store all admitted on G15S and G16G. */
+        for lim in [&g15s, &g16g] {
+            for ctrl in [1 | (1 << 19), 1 | (1 << 15), 1 | (1 << 15) | (1 << 19)] {
+                let p = uapi::drm_aurora_pkt_render { zls_ctrl: ctrl, ..depth_only };
+                checks!(decode(&p, lim).is_ok());
+            }
+        }
+        /* G15S also refuses every depth-only precondition violation with EINVAL. */
+        eqs!(
+            decode(
+                &uapi::drm_aurora_pkt_render { sample_size_bytes: 4, ..depth_only },
+                &g15s
+            ).err() => Some(EINVAL)
+        );
+        /* Every depth-only precondition violation is refused with EINVAL on G16G. */
+        let bad: [&dyn Fn(&mut uapi::drm_aurora_pkt_render); 6] = [
+            &|r| r.samples = 2, &|r| r.sample_size_bytes = 4, &|r| r.depth_base = 0,
+            &|r| r.stencil_base = 0x10_3000_0000, &|r| r.zls_ctrl = 1,
+            &|r| r.zls_ctrl = 1 | (1 << 19) | (1 << 20),
+        ];
+        for edit in bad {
+            let mut pkt = depth_only;
+            edit(&mut pkt);
+            eqs!(decode(&pkt, &g16g).err() => Some(EINVAL));
+        }
+    }
+
+    #[test]
+    fn test_g17p_open_compute_pool_vacate_policy() {
+        use queue::{
+            g17p_open_compute_pool_vacate_due, OpenComputePoolVacateState, OpenPoolVacate,
+            COMPUTE_OPEN_IDLE_NS,
+        };
+        let idle = OpenComputePoolVacateState {
+            has_grown_pool: true,
+            open: true,
+            claimed: false,
+            has_backlog: false,
+            drained: true,
+            pool_settled: true,
+            killed: false,
+            channel_ack_pending: false,
+            traversal_running: false,
+            restart_pending: false,
+        };
+        let t0 = 1_000_000_000u64;
+        /* Pressure reclaim vacates immediately regardless of idle elapsed time. */
+        eqs!(
+            g17p_open_compute_pool_vacate_due(idle, t0 + 1, t0, false) => OpenPoolVacate::VacateNow,
+            /* Idle timer waits until COMPUTE_OPEN_IDLE_NS (30 s) has elapsed, then vacates. */
+            g17p_open_compute_pool_vacate_due(idle, t0 + 5_000_000_000, t0, true)
+                => OpenPoolVacate::Wait(COMPUTE_OPEN_IDLE_NS - 5_000_000_000),
+            g17p_open_compute_pool_vacate_due(idle, t0 + COMPUTE_OPEN_IDLE_NS, t0, true)
+                => OpenPoolVacate::VacateNow
+        );
+        /* Every safety guard blocks both pressure reclaim and idle expiry. */
+        let guards: [&dyn Fn(&mut OpenComputePoolVacateState); 10] = [
+            &|s| s.has_grown_pool = false,
+            &|s| s.open = false,
+            &|s| s.claimed = true,
+            &|s| s.has_backlog = true,
+            &|s| s.drained = false,
+            &|s| s.pool_settled = false,
+            &|s| s.killed = true,
+            &|s| s.channel_ack_pending = true,
+            &|s| s.traversal_running = true,
+            &|s| s.restart_pending = true,
+        ];
+        for mutate in guards {
+            let mut st = idle;
+            mutate(&mut st);
+            eqs!(
+                g17p_open_compute_pool_vacate_due(st, t0 + COMPUTE_OPEN_IDLE_NS * 2, t0, false)
+                    => OpenPoolVacate::Skip,
+                g17p_open_compute_pool_vacate_due(st, t0 + COMPUTE_OPEN_IDLE_NS * 2, t0, true)
+                    => OpenPoolVacate::Skip
+            );
+        }
     }
 }

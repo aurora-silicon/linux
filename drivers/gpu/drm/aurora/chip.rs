@@ -1722,7 +1722,7 @@ pub(crate) static CHIPS: [ChipSpec; 10] = [
         HostBlockMode::MultiCluster3,
         /* Stock TILE_BUFFER_32K on T6031 26B123 (g16/hw.rs:670). */
         32768,
-        CHIP_F_ZLS_DEPTH_ONLY,
+        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
         CLASSIC_VM_COMPUTE_PIPES as u8,
         0x04_0800_0000,
         &MMIO_PROFILE_G15C,
