@@ -13,6 +13,8 @@ on:
       - 'Documentation/devicetree/bindings/**'
       - 'include/dt-bindings/**'
       - 'scripts/dtc/**'
+      - 'drivers/gpu/drm/asahi/gpu-regslot-facts.json'
+      - 'tools/aurora-fwabi/gpu-regslot-check.py'
       - '.github/workflows/dt-checks.yml'
   push:
     branches: [main]
@@ -21,6 +23,8 @@ on:
       - 'Documentation/devicetree/bindings/**'
       - 'include/dt-bindings/**'
       - 'scripts/dtc/**'
+      - 'drivers/gpu/drm/asahi/gpu-regslot-facts.json'
+      - 'tools/aurora-fwabi/gpu-regslot-check.py'
       - '.github/workflows/dt-checks.yml'
   workflow_dispatch:
 
@@ -28,7 +32,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: dt-checks-${{ github.event_name }}-${{ github.ref }}
+  group: dt-checks-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.ref) }}
   cancel-in-progress: true
 
 env:
@@ -36,7 +40,7 @@ env:
 
 jobs:
   dt-checks:
-    runs-on: ${{ github.repository == 'aurora-silicon/linux' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-linux-amd64-build' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.repository == 'aurora-silicon/linux' && 'do-aurora-x64-16x32' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -44,6 +48,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           filter: tree:0
+
 
       - uses: actions/setup-python@v5
         with:

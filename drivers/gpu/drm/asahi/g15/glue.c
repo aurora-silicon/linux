@@ -147,6 +147,7 @@ bool asahi_g15_reserved_uat(u32 index, u64 start, u64 size)
  */
 int asahi_g15_pmp_prepare(struct device *dev)
 {
+	struct device_node *np;
 	int ret;
 
 	if (!dev->of_node || !of_device_is_compatible(dev->of_node, "apple,agx-t6030"))
@@ -155,7 +156,11 @@ int asahi_g15_pmp_prepare(struct device *dev)
 	/* The direct import waits for the display module to become LIVE; a
 	 * symbol_get during its probe could defer without any post-LIVE retry.
 	 */
-	ret = apple_drm_t6030_link_device(dev);
+	np = of_find_compatible_node(NULL, NULL, "apple,t6030-display-subsystem");
+	if (!np)
+		return -EPROBE_DEFER;
+	ret = apple_drm_link_device(dev, np);
+	of_node_put(np);
 	if (ret)
 		return ret;
 	return apple_pmp_link_device(dev);
@@ -177,24 +182,27 @@ int asahi_g15_display_prepare(struct device *dev)
 
 	if (!dev->of_node)
 		return -ENODEV;
-	if (of_device_is_compatible(dev->of_node, "apple,agx-t6031")) {
+	if (of_device_is_compatible(dev->of_node, "apple,agx-t6031"))
 		compatible = "apple,t6031-display-subsystem";
-		ret = apple_drm_t6031_link_device(dev);
-	} else if (of_device_is_compatible(dev->of_node, "apple,agx-t6034")) {
+	else if (of_device_is_compatible(dev->of_node, "apple,agx-t6034"))
 		compatible = "apple,t6034-display-subsystem";
-		ret = apple_drm_t6034_link_device(dev);
-	} else {
+	else
 		return -ENODEV;
-	}
-	if (ret != -EPROBE_DEFER)
-		return ret;
 	np = of_find_compatible_node(NULL, NULL, compatible);
-	if (!np || !of_device_is_available(np))
+	if (!np) {
 		dev_info_once(dev, "G15: waiting for %s (needs the boot loader's display handoff)\n",
 			      compatible);
-	else
-		dev_info_once(dev, "G15: waiting for %s before starting the GPU firmware\n",
-			      compatible);
+		return -EPROBE_DEFER;
+	}
+	ret = apple_drm_link_device(dev, np);
+	if (ret == -EPROBE_DEFER) {
+		if (!of_device_is_available(np))
+			dev_info_once(dev, "G15: waiting for %s (needs the boot loader's display handoff)\n",
+				      compatible);
+		else
+			dev_info_once(dev, "G15: waiting for %s before starting the GPU firmware\n",
+				      compatible);
+	}
 	of_node_put(np);
 	return ret;
 }
