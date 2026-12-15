@@ -60,6 +60,7 @@ static const u32 ave_known_text_crc[] = {
 	AVE_FW_TEXT_CRC_T8140_26B123, /* encoder firmware macOS 27.2 26B123 / T8140 */
 	AVE_FW_TEXT_CRC_T8152_26B123, /* encoder firmware macOS 27.2 26B123 / T8152 */
 	AVE_FW_TEXT_CRC_T8152_26B7124, /* encoder firmware macOS 27.2 26B7124 / T8152 J804 */
+	AVE_FW_TEXT_CRC_T8103_22G74, /* encoder firmware 6070.11.1 / T8103 */
 	0x460c7a7c, /* encoder firmware 6070.11.1 / T6000 */
 	AVE_FW_TEXT_CRC_T6001_6070, /* encoder firmware 6070.11.1 / T6001 */
 	0x25bfd039, /* encoder firmware 6070.11.1 / T8112 */

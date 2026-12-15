@@ -96,6 +96,12 @@ static void facts(void)
 	dev.layout = ave_layout_for_crc(dev.text_crc);
 	assert(dev.layout == &ave_layout_6070_11_1);
 	assert(ave_fw_check_build(&dev) == 0);
+	/* The M1 (T8103) 22G74 image runs the 6070.11.1 command layout. */
+	dev.text_crc = AVE_FW_TEXT_CRC_T8103_22G74;
+	dev.layout = ave_layout_for_crc(dev.text_crc);
+	assert(dev.layout == &ave_layout_6070_11_1);
+	assert(ave_fw_check_build(&dev) == 0);
+	assert(!ave_layout_for_crc(AVE_FW_TEXT_CRC_T8103_22G74 ^ 1));
 	dev.text_crc = 0x460c7a7c;
 	dev.layout = ave_layout_for_crc(dev.text_crc);
 	assert(ave_fw_check_build(&dev) == 0);
