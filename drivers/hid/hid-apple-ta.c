@@ -513,7 +513,7 @@ static int apple_ta_get_locked(struct apple_ta_device *ta, u8 *buf, size_t len)
 	u8 rid;
 	size_t req_len, seg_size, out_pos;
 	u8 *seg_buf;
-	unsigned int idx, retries;
+	unsigned int idx, retries, frames;
 	int ret;
 
 	if (!len)
@@ -536,6 +536,7 @@ static int apple_ta_get_locked(struct apple_ta_device *ta, u8 *buf, size_t len)
 	retries = 0;
 
 restart:
+	frames = 0;
 	out_pos = 0;
 	idx = 0;
 	for (;;) {
@@ -580,6 +581,11 @@ restart:
 				ret = -EPROTO;
 				break;
 			}
+			frames = val;
+			if (frames < 2) {
+				ret = -EPROTO;
+				break;
+			}
 			if (1 + ta->get_payload > len) {
 				ret = -EOVERFLOW;
 				break;
@@ -588,7 +594,7 @@ restart:
 			out_pos = ta->get_payload;
 			idx = 1;
 		} else if (flags == 0) {
-			if (val != idx || (size_t)ret < seg_size) {
+			if (idx + 1 >= frames || val != idx || (size_t)ret < seg_size) {
 				ret = -EPROTO;
 				break;
 			}
@@ -600,7 +606,7 @@ restart:
 			out_pos += ta->get_payload;
 			idx++;
 		} else if (flags == 2) {
-			if (val > ta->get_payload ||
+			if (idx + 1 != frames || val > ta->get_payload ||
 			    3 + (size_t)val > (size_t)ret) {
 				ret = -EPROTO;
 				break;

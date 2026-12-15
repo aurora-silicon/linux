@@ -8,6 +8,7 @@ struct ta_mock {
 	bool short_write;
 	unsigned int probes;
 	bool bad_caps;
+	bool extra_frame;
 	u8 selected;
 	unsigned int writes;
 	unsigned int reads;
@@ -66,7 +67,7 @@ static int ta_mock_request(struct hid_device *hdev, u8 id, u8 *buf,
 	}
 	if (p[0] != 0x45 || len != 43 + mock->bt || mock->reads >= 2)
 		return -EPROTO;
-	put_unaligned_le16(mock->reads ? 0x8003 : 0x4002, p + 1);
+	put_unaligned_le16(mock->reads ? 0x8003 : 0x4002 + mock->extra_frame, p + 1);
 	for (i = 0; i < 40; i++)
 		p[3 + i] = mock->reads * 40 + i;
 	mock->reads++;
@@ -97,6 +98,10 @@ static void ta_negotiated_io(struct kunit *test, bool bt)
 	KUNIT_EXPECT_EQ(test, mock.reads, 2);
 	for (i = 1; i < sizeof(rx); i++)
 		KUNIT_EXPECT_EQ(test, rx[i], i - 1);
+	/* The last fragment must agree with the advertised frame count. */
+	mock.reads = 0;
+	mock.extra_frame = true;
+	KUNIT_EXPECT_EQ(test, apple_ta_get(&ta, rx, sizeof(rx)), -EPROTO);
 	mock.short_write = true;
 	KUNIT_EXPECT_EQ(test, apple_ta_send(&ta, HID_FEATURE_REPORT, tx, sizeof(tx)), -EIO);
 	if (bt)
