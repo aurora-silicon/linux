@@ -383,7 +383,13 @@ static void isp_test_sensor_sysfs(struct kunit *test)
 	KUNIT_EXPECT_STREQ(test, buf, "imx958-uw\n");
 }
 
+static unsigned int isp_test_suspends;
 static unsigned int isp_test_restarts;
+
+static void isp_test_pm_suspend_stream(struct apple_isp *isp)
+{
+	isp_test_suspends++;
+}
 
 static void isp_test_pm_restart(struct apple_isp *isp)
 {
@@ -435,6 +441,82 @@ static void isp_test_pm_refused_sleep(struct kunit *test)
 	}
 }
 
+/*
+ * Hibernation and restore transitions coordinate with the ANE peer the same
+ * way as suspend: pm_nb (priority 1) suspends an active stream ahead of the
+ * ANE's notifier, pm_post_nb (priority -1) arms and restarts after the ANE
+ * wakes, and a refusal between the two restarts from pm_nb. Also verify that
+ * apple_isp_pm_restart() clears fw_sleep_stopped when idle resident firmware
+ * was halted across sleep/hibernation with an ANE peer attached.
+ */
+static void isp_test_pm_hibernation(struct kunit *test)
+{
+	static const struct apple_isp_hw hw = {};
+	struct apple_isp *isp = kunit_kzalloc(test, sizeof(*isp), GFP_KERNEL);
+	static const struct {
+		const char *name;
+		unsigned long prep;
+		unsigned long post;
+		bool refused_between;
+	} runs[] = {
+		{ "hibernation", PM_HIBERNATION_PREPARE, PM_POST_HIBERNATION, false },
+		{ "hibernation refused between", PM_HIBERNATION_PREPARE,
+		  PM_POST_HIBERNATION, true },
+		{ "restore", PM_RESTORE_PREPARE, PM_POST_RESTORE, false },
+		{ "restore refused between", PM_RESTORE_PREPARE,
+		  PM_POST_RESTORE, true },
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, isp);
+	isp->hw = &hw;
+	isp->ane = kunit_kzalloc(test, sizeof(int), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->ane);
+	mutex_init(&isp->video_lock);
+	INIT_WORK(&isp->resume_work, apple_isp_resume_work);
+	apple_isp_firmware_init(isp);
+
+	kunit_activate_static_stub(test, apple_isp_pm_suspend_stream,
+				   isp_test_pm_suspend_stream);
+	kunit_activate_static_stub(test, apple_isp_pm_restart,
+				   isp_test_pm_restart);
+
+	for (unsigned int r = 0; r < ARRAY_SIZE(runs); r++) {
+		isp_test_suspends = 0;
+		isp_test_restarts = 0;
+
+		apple_isp_pm_notify(&isp->pm_nb, runs[r].prep, NULL);
+		if (!runs[r].refused_between)
+			apple_isp_pm_post_notify(&isp->pm_post_nb,
+						 runs[r].prep, NULL);
+
+		apple_isp_pm_notify(&isp->pm_nb, runs[r].post, NULL);
+		if (!runs[r].refused_between)
+			apple_isp_pm_post_notify(&isp->pm_post_nb,
+						 runs[r].post, NULL);
+
+		KUNIT_EXPECT_EQ_MSG(test, isp_test_suspends, 1, "%s",
+				    runs[r].name);
+		KUNIT_EXPECT_EQ_MSG(test, isp_test_restarts, 1, "%s",
+				    runs[r].name);
+		KUNIT_EXPECT_FALSE_MSG(test, isp->pm_post_armed, "%s",
+				       runs[r].name);
+	}
+
+	/*
+	 * Idle resident firmware stopped for hibernation sets fw_sleep_stopped
+	 * without ISP_STATE_SLEEPING; apple_isp_resume() defers to the post
+	 * notifier when an ANE peer is attached, so apple_isp_pm_restart()
+	 * must schedule resume_work to clear fw_sleep_stopped.
+	 */
+	kunit_deactivate_static_stub(test, apple_isp_pm_restart);
+	isp->fw_sleep_stopped = true;
+	apple_isp_pm_post_notify(&isp->pm_post_nb, PM_HIBERNATION_PREPARE, NULL);
+	apple_isp_pm_post_notify(&isp->pm_post_nb, PM_POST_HIBERNATION, NULL);
+	flush_work(&isp->resume_work);
+	KUNIT_EXPECT_FALSE(test, isp->fw_sleep_stopped);
+	KUNIT_EXPECT_FALSE(test, isp->pm_post_armed);
+}
+
 static void isp_test_t8122_peer_doorbell(struct kunit *test)
 {
 	KUNIT_EXPECT_EQ(test, apple_isp_hw_t8122.peer_doorbell, 0x2a5468000ULL);
@@ -457,6 +539,7 @@ static struct kunit_case isp_hw_test_cases[] = {
 	KUNIT_CASE(isp_test_firmware_lifetime),
 	KUNIT_CASE(isp_test_sensor_sysfs),
 	KUNIT_CASE(isp_test_pm_refused_sleep),
+	KUNIT_CASE(isp_test_pm_hibernation),
 	KUNIT_CASE(isp_test_t8122_peer_doorbell),
 	KUNIT_CASE(isp_test_t6030_peer_doorbell),
 	KUNIT_CASE(isp_test_t8140_peer_doorbell),

@@ -73,11 +73,7 @@
 		firmware-name = "apple/tpmtfw-j713.bin";
 		/* Touch states and path IDs verified against live 0x75 captures. */
 		apple,touch-states;
-		/*
-		 * Hand classes past 12 mm on two reports, any contact past 22 mm
-		 * at once (fingers reach 11.1 mm on Linux, typing palms start at 12.3 mm).
-		 */
-		apple,palm-tool-area = <1200 2200>;
+		apple,tool-resolution = <100>;
 	};
 };
 
@@ -305,6 +301,15 @@
 	apple,low-power-gpu-cap;
 	/* Tell the SMC when the low-power platform profile is on. */
 	apple,low-power-smc-notice;
+};
+
+/*
+ * ADT /arm-io/aon-ptd ptd_data_table entry "IFtb" (ver=1, start=0x56,
+ * slots=4). Reports live battery voltage and system power through the
+ * fourth (peek) aperture.
+ */
+&aon_ptd {
+	apple,battery-record = <0x49467462 1 0x56 4>;
 };
 
 #include "macbook-air-13-camera-cutout.dtsi"

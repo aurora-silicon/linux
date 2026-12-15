@@ -283,6 +283,7 @@
 		multi-touch {
 			apple,power-method = <2>;
 			firmware-name = "apple/tpmtfw-j716c.bin";
+			apple,touch-states;
 		};
 
 		keyboard {
