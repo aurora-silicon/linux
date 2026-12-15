@@ -48,6 +48,9 @@ struct dev_pm_ops {
  pm_fn suspend_noirq,resume_noirq,freeze_noirq,thaw_noirq,poweroff_noirq,restore_noirq;
 };
 static bool apple_dart_hib_defer_reimport(void *node){return false;}
+/* test_resume: the image came back without a boot. */
+static bool in_place;
+static bool pm_hibernate_restored_in_place(void){return in_place;}
 static int pm_runtime_resume_and_get(struct device *d){assert(0);return 0;}
 static void apple_dart_reimport_locked(struct apple_dart *d){assert(0);}
 static void pm_runtime_put(struct device *d){assert(0);}
@@ -103,6 +106,10 @@ int main(void){
  assert(pm->freeze_noirq==apple_dart_sys_suspend_noirq&&pm->thaw_noirq==apple_dart_sys_resume_noirq);
  assert(pm->poweroff_noirq==apple_dart_sys_suspend_noirq&&pm->restore_noirq==apple_dart_sys_resume_noirq);
  a.keep_live=false;
+ // A restore across a boot leaves an unpowered display DART to its consumer; an in-place one thaws it.
+ a.display_unpowered=true;assert(!pm->restore(&d)&&a.restore_pending&&forced_resume==2);
+ in_place=true;assert(pm->restore(&d)==8&&!a.restore_pending&&forced_resume==3);
+ in_place=false;a.display_unpowered=false;
  // A DART inside a system sleep's CIO transaction is its owner's: not forced down or up (linux#5299).
  {int fs=forced_suspend,fr=forced_resume;a.cio_sleep=true;
   assert(!apple_dart_system_suspend(&d)&&!apple_dart_system_resume(&d)&&forced_suspend==fs&&forced_resume==fr);

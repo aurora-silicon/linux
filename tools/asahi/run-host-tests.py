@@ -671,7 +671,7 @@ ASAHI_TESTS = {
     'brcmfmac-scan-timeout-tests.py': [(out('--output'), PASS)],
     'brcmfmac-sleep-lifetime-tests.py': [([], PASS)],
     'macsmc-session-tests.py': [(out(), PASS)]
-        + mutations('--mutation', ('stale-generation', 'skip-rail-check'), out()),
+        + mutations('--mutation', ('stale-generation', 'skip-rail-check', 'keep-lane'), out()),
     'macsmc-radio-relay-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('fallback-table',), out()),
     'macsmc-dark-wake-radio-tests.py': [(out(), PASS)]
