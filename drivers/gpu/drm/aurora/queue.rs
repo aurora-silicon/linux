@@ -6219,6 +6219,32 @@ impl Queue {
         let geo = ClassicGeometry::new(
             &cmd.render, acq.heap_gva, self.num_clusters, self.spec.gpu_gen,
         );
+                        let cl = if cmd::classic_cluster_eligible(
+                            &cmd.render,
+                            &geo,
+                            is_g15_abi,
+                            self.num_clusters,
+                        ) && acq.ct_gva != 0
+                            && acq.ct_meta_gva != 0
+                        {
+                            cmd::ClassicClusterLayout::new_for(
+                                &geo,
+                                acq.ct_gva,
+                                acq.ct_meta_gva,
+                                self.num_clusters,
+                                crate::vm::PB_HEAP_BYTES as u64,
+                            )
+                            .filter(|c| {
+                                c.ct_bytes <= acq.ct_bytes && c.meta_bytes <= acq.ct_meta_bytes
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(ref c) = cl {
+                            if let Some(rp) = st.pipe.pool.as_deref() {
+                                let _ = rp.prepare_ct_meta(rslot, c.meta_bytes);
+                            }
+                        }
         let pipe: &mut crate::fw::ClassicRenderPipe = &mut st.pipe;
         if reset_changed { pipe.slot_target = [0; CLASSIC_RENDER_SLOTS]; }
         let rg = &pipe.rgraph;
@@ -6289,7 +6315,7 @@ impl Queue {
             let fs_w = core::slice::from_raw_parts_mut(rw.cpu.add(fs_work_off), 0xca0);
             let fs_s = core::slice::from_raw_parts_mut(rw.cpu.add(fs_seq_off), 0x380);
             cmd::encode_classic_ta_v26(
-                ta_w, ta_s, is_g15_abi, &rrefs, &prefs, &cmd.render, &geo, self.vm.asid(),
+                ta_w, ta_s, is_g15_abi, &rrefs, &prefs, &cmd.render, &geo, cl.as_ref(), self.vm.asid(),
                 target_stamp, &cmd.render_ray[0],
             );
             cmd::encode_classic_fs_v26(
