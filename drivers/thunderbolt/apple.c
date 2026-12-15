@@ -320,6 +320,9 @@ static const struct apple_cio_hw apple_cio_t8152_hw = {
 	.strict_fw_ready = true,
 	.no_host_clx = true,
 	.no_asym = true,
+	.sleep_removes_domains = true,
+	.restart_on_wake = true,
+	.phy_shared_with_dwc3 = true,
 	.dp = &apple_dpin_disabled,
 };
 
@@ -3310,6 +3313,7 @@ static int apple_nhi_probe(struct platform_device *pdev)
 		mutex_lock(&anhi->tb->lock);
 		goto err_unlock_tb_domain;
 	}
+	device_enable_async_suspend(&pdev->dev);
 	WRITE_ONCE(acio->nhi_pdev, pdev);
 	acio->nhi_boot_status = 0;
 	complete(&acio->nhi_boot_completion);
@@ -6046,6 +6050,10 @@ static const struct of_device_id apple_acio_match[] = {
 	},
 	{
 		.compatible = "apple,t6030-usb4-acio",
+		.data = &apple_cio_t6030_hw,
+	},
+	{
+		.compatible = "apple,t6031-usb4-acio",
 		.data = &apple_cio_t6030_hw,
 	},
 	{

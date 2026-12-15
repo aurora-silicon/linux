@@ -7,8 +7,8 @@
 //! witness or processor stop. An error fence never substitutes for that ownership boundary.
 
 use super::{
-    context::{Context, WorkStateLease},
-    fence::{self, CompletionFence, Member},
+    context::Context,
+    fence::{self, CompletionFence, Member, WorkStateRef},
     object::{CpuMap, KernelObject},
     recovery::Class,
     status::VmStatus,
@@ -820,7 +820,7 @@ impl Completion {
         Ok(())
     }
 
-    pub(crate) fn work_state(&self) -> Result<Arc<WorkStateLease>> {
+    pub(crate) fn work_state(&self) -> Result<WorkStateRef> {
         self.output.output().member.work_state()
     }
     pub(crate) fn has_timestamps(&self) -> bool {
@@ -1116,6 +1116,7 @@ impl Completion {
             lease.rehabilitate_after_firmware_drain();
         }
         drop(lease);
+        self.output.output().member.release_owner();
     }
 
     /// Whether the command still holds its VM pin: firmware may still own or replay it.
@@ -1183,6 +1184,7 @@ impl Completion {
         }
         self.release_healthy();
         self.signal_result(result);
+        self.output.output().member.release_owner();
         // Feed detector and busy-run tracking are internal host heuristics: update them
         // after signalling the fence so their spinlocks stay off the wakeup critical path.
         if let (Some(feed), Ok(ticks)) = (&self.feed, &result) {
@@ -1217,6 +1219,7 @@ impl Completion {
         }
         self.release_healthy();
         self.signal_result(Err(error));
+        self.output.output().member.release_owner();
     }
 
     /// The physical queue must already be quarantined. Keep mappings pinned while
