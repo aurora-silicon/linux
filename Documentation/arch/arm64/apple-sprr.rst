@@ -92,7 +92,10 @@ Limitations and tests
 * This does not prevent separate writable and executable aliases.
   Threads changing the same page can cause repeated faults. Guest
   execution, suspend and other hardware generations require separate
-  validation. The kernel does not lock the SPRR registers.
+  validation. The SPRR code itself does not lock the SPRR registers; the
+  GL2 fTPM driver (CONFIG_TCG_APPLE_GL2_FTPM) has its monitor lock the
+  configuration and the privileged table on every CPU unless it is loaded
+  with ``tpm_apple_gl2.lock_sprr=0``.
 
 Run the arm64 ABI selftest in tools/testing/selftests/arm64/abi/jit on
 the baseline and the experimental kernel. Pass --sprr on the latter to
