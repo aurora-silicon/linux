@@ -407,7 +407,7 @@
 	};
 };
 
-#include "t8142-j813-nvme.dtsi"
+#include "t8142-nvme.dtsi"
 #include "t8142-j813-power.dtsi"
 
 &{/soc} {
