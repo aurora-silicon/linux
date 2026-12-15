@@ -6,11 +6,28 @@
  * conversions in our macOS capture (traces/display/20261108-msr-trace),
  * and they equal the textbook BT.601/BT.709/BT.2020 matrices in Q3.12.
  */
+#include <kunit/device.h>
+#include <kunit/static_stub.h>
 #include <kunit/test.h>
 #include <linux/array_size.h>
+#include <linux/completion.h>
+#include <linux/delay.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
+#include <linux/fcntl.h>
+#include <linux/fdtable.h>
+#include <linux/kthread.h>
 #include <linux/math.h>
+#include <linux/pm_runtime.h>
+#include <linux/scatterlist.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/workqueue.h>
+
+#include <media/v4l2-device.h>
+#include <media/v4l2-mem2mem.h>
+#include <media/videobuf2-v4l2.h>
 
 #include "apple-scaler-hw.h"
 #include "apple-scaler-msr23.h"
@@ -1958,6 +1975,1060 @@ static void asc_test_job_msr10(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, asc_job_build(&job, w, ASC_JOB_MAX_WRITES), -EINVAL);
 }
 
+struct asc_test_obs {
+	struct apple_scaler *asc;
+	struct apple_scaler_ctx *next_ctx;
+	struct apple_scaler_ctx *finished_ctx;
+	struct apple_scaler_ctx *wd_saw_active;
+	unsigned int submits;
+	bool wd_pending_at_submit;
+	struct apple_scaler_ctx *active_at_submit;
+	unsigned int resets;
+	int reset_err;
+	int irq_depth;
+	int irq_depth_at_reset;
+	int irq_depth_at_complete;
+	unsigned int disable_irqs;
+	unsigned int enable_irqs;
+	unsigned int frees;
+	unsigned int finishes;
+	int finish_err;
+	bool finish_powered_off;
+	bool wd_busy_at_complete;
+	unsigned int finishes_before_wd_exit;
+	struct completion wd_entered;
+	struct completion wd_release;
+	work_func_t orig_wd_func;
+};
+
+static struct asc_test_obs *asc_test_blocking_obs;
+
+static void asc_test_blocking_watchdog(struct work_struct *work)
+{
+	struct asc_test_obs *obs = asc_test_blocking_obs;
+
+	complete(&obs->wd_entered);
+	wait_for_completion_timeout(&obs->wd_release, msecs_to_jiffies(2000));
+	obs->wd_saw_active = asc_kunit_get_active(obs->asc);
+	if (!obs->wd_saw_active)
+		obs->orig_wd_func(work);
+}
+
+static int asc_test_wd_releaser(void *data)
+{
+	struct asc_test_obs *obs = data;
+
+	msleep(30);
+	obs->finishes_before_wd_exit = READ_ONCE(obs->finishes);
+	complete(&obs->wd_release);
+	return 0;
+}
+
+static void asc_test_stub_submit_regs(struct apple_scaler *asc, int n)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct asc_test_obs *obs = test ? test->priv : NULL;
+
+	if (!obs)
+		return;
+	obs->submits++;
+	obs->wd_pending_at_submit = delayed_work_pending(asc_kunit_watchdog(asc));
+	obs->active_at_submit = asc_kunit_active_unlocked(asc);
+}
+
+static int asc_test_stub_reset_engine(struct apple_scaler *asc)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct asc_test_obs *obs = test ? test->priv : NULL;
+
+	if (!obs)
+		return 0;
+	obs->resets++;
+	obs->irq_depth_at_reset = obs->irq_depth;
+	return obs->reset_err;
+}
+
+static void asc_test_stub_disable_irq(struct apple_scaler *asc)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct asc_test_obs *obs = test ? test->priv : NULL;
+
+	if (!obs)
+		return;
+	obs->disable_irqs++;
+	obs->irq_depth++;
+}
+
+static void asc_test_stub_enable_irq(struct apple_scaler *asc)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct asc_test_obs *obs = test ? test->priv : NULL;
+
+	if (!obs)
+		return;
+	obs->enable_irqs++;
+	obs->irq_depth--;
+}
+
+static void asc_test_stub_free(struct v4l2_device *v4l2_dev)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct asc_test_obs *obs = test ? test->priv : NULL;
+
+	if (obs)
+		obs->frees++;
+}
+
+static void asc_test_stub_complete(struct apple_scaler *asc,
+				   struct apple_scaler_ctx *ctx, int err,
+				   bool powered_off)
+{
+	struct kunit *test = kunit_get_current_test();
+	struct asc_test_obs *obs = test ? test->priv : NULL;
+
+	if (!obs)
+		return;
+	obs->irq_depth_at_complete = obs->irq_depth;
+	obs->wd_busy_at_complete = work_busy(&asc_kunit_watchdog(asc)->work) != 0;
+	obs->finished_ctx = ctx;
+	obs->finish_err = err;
+	obs->finish_powered_off = powered_off;
+	WRITE_ONCE(obs->finishes, obs->finishes + 1);
+	if (obs->next_ctx)
+		asc_kunit_set_active(asc, obs->next_ctx);
+}
+
+static void asc_test_free_dev_action(void *data)
+{
+	asc_kunit_free_dev(data);
+}
+
+static void asc_test_release_m2m_action(void *data)
+{
+	v4l2_m2m_release(data);
+}
+
+static void asc_test_release_m2m_ctx_action(void *data)
+{
+	v4l2_m2m_ctx_release(data);
+}
+
+static void asc_test_pm_disable_action(void *data)
+{
+	pm_runtime_disable(data);
+}
+
+static void *asc_test_mem_cookie(struct vb2_buffer *vb, void *buf_priv)
+{
+	return buf_priv;
+}
+
+static const struct vb2_mem_ops asc_test_mem_ops = {
+	.cookie = asc_test_mem_cookie,
+};
+
+static int asc_test_queue_setup(struct vb2_queue *q, unsigned int *nbufs,
+				unsigned int *nplanes, unsigned int sizes[],
+				struct device *alloc_devs[])
+{
+	return 0;
+}
+
+static void asc_test_buf_queue(struct vb2_buffer *vb)
+{
+}
+
+static const struct vb2_ops asc_test_vb2_ops = {
+	.queue_setup = asc_test_queue_setup,
+	.buf_queue = asc_test_buf_queue,
+};
+
+struct asc_test_m2m_priv {
+	struct device *dev;
+	struct mutex lock;	/* serialises test vb2 queues */
+	struct v4l2_m2m_dev *m2m_dev;
+	struct v4l2_m2m_ctx *m2m_ctx;
+	unsigned int pending;
+	unsigned int run_count;
+	bool hold_job;
+};
+
+static int asc_test_queue_init(void *priv, struct vb2_queue *src,
+			       struct vb2_queue *dst)
+{
+	struct asc_test_m2m_priv *p = priv;
+	int ret;
+
+	src->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	src->io_modes = VB2_MMAP;
+	src->drv_priv = p;
+	src->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	src->ops = &asc_test_vb2_ops;
+	src->mem_ops = &asc_test_mem_ops;
+	src->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	src->lock = &p->lock;
+	src->dev = p->dev;
+	ret = vb2_queue_init(src);
+	if (ret)
+		return ret;
+
+	dst->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	dst->io_modes = VB2_MMAP;
+	dst->drv_priv = p;
+	dst->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	dst->ops = &asc_test_vb2_ops;
+	dst->mem_ops = &asc_test_mem_ops;
+	dst->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	dst->lock = &p->lock;
+	dst->dev = p->dev;
+	return vb2_queue_init(dst);
+}
+
+static int asc_test_m2m_job_ready(void *priv)
+{
+	struct asc_test_m2m_priv *p = priv;
+
+	return p->pending > 0;
+}
+
+static void asc_test_m2m_run(void *priv)
+{
+	struct asc_test_m2m_priv *p = priv;
+
+	p->pending--;
+	p->run_count++;
+	if (p->hold_job)
+		return;
+	v4l2_m2m_job_finish(p->m2m_dev, p->m2m_ctx);
+}
+
+static const struct v4l2_m2m_ops asc_test_hold_m2m_ops = {
+	.device_run = asc_test_m2m_run,
+	.job_ready = asc_test_m2m_job_ready,
+};
+
+struct asc_test_job_finisher_arg {
+	struct v4l2_m2m_dev *m2m;
+	struct v4l2_m2m_ctx *m2m_ctx;
+	unsigned int delay_ms;
+};
+
+static int asc_test_job_finisher(void *data)
+{
+	struct asc_test_job_finisher_arg *arg = data;
+
+	msleep(arg->delay_ms);
+	v4l2_m2m_job_finish(arg->m2m, arg->m2m_ctx);
+	return 0;
+}
+
+static void asc_test_noop_run(void *priv)
+{
+}
+
+static const struct v4l2_m2m_ops asc_test_noop_m2m_ops = {
+	.device_run = asc_test_noop_run,
+};
+
+/* Watchdog must be armed under hw_lock before START registers are written. */
+static void asc_test_watchdog_armed_before_start(struct kunit *test)
+{
+	struct asc_test_obs obs = {};
+	struct asc_test_m2m_priv *priv;
+	struct v4l2_m2m_buffer *src_buf, *dst_buf;
+	struct v4l2_m2m_dev *m2m;
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_scaler_ctx *ctx;
+	struct apple_scaler *asc;
+	struct device *dev;
+	dma_addr_t src_dma = 0x10000000, dst_dma = 0x10400000;
+	u8 *regs;
+
+	dev = kunit_device_register(test, "asc-wd-arm");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	regs = kunit_kzalloc(test, 0x28000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	m2m = v4l2_m2m_init(&asc_test_noop_m2m_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_action, m2m), 0);
+
+	priv = kunit_kzalloc(test, sizeof(*priv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, priv);
+	priv->dev = dev;
+	mutex_init(&priv->lock);
+	m2m_ctx = v4l2_m2m_ctx_init(m2m, priv, asc_test_queue_init);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m_ctx);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_ctx_action,
+							m2m_ctx), 0);
+
+	src_buf = kunit_kzalloc(test, sizeof(*src_buf), GFP_KERNEL);
+	dst_buf = kunit_kzalloc(test, sizeof(*dst_buf), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, src_buf);
+	KUNIT_ASSERT_NOT_NULL(test, dst_buf);
+	src_buf->vb.vb2_buf.vb2_queue = v4l2_m2m_get_src_vq(m2m_ctx);
+	src_buf->vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	src_buf->vb.vb2_buf.num_planes = 1;
+	src_buf->vb.vb2_buf.planes[0].mem_priv = &src_dma;
+	dst_buf->vb.vb2_buf.vb2_queue = v4l2_m2m_get_dst_vq(m2m_ctx);
+	dst_buf->vb.vb2_buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+	dst_buf->vb.vb2_buf.num_planes = 1;
+	dst_buf->vb.vb2_buf.planes[0].mem_priv = &dst_dma;
+	v4l2_m2m_buf_queue(m2m_ctx, &src_buf->vb);
+	v4l2_m2m_buf_queue(m2m_ctx, &dst_buf->vb);
+
+	asc = asc_kunit_alloc_dev(dev, m2m, false, (void __iomem *)regs, 0x28000);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
+	ctx = asc_kunit_alloc_ctx(asc, m2m_ctx);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	KUNIT_ASSERT_EQ(test, pm_runtime_set_active(dev), 0);
+	pm_runtime_enable(dev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_pm_disable_action, dev), 0);
+
+	test->priv = &obs;
+	kunit_activate_static_stub(test, asc_submit_regs, asc_test_stub_submit_regs);
+	kunit_activate_static_stub(test, asc_complete, asc_test_stub_complete);
+
+	asc_kunit_device_run(ctx);
+	KUNIT_EXPECT_EQ(test, obs.submits, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, obs.active_at_submit, ctx);
+	KUNIT_EXPECT_TRUE(test, obs.wd_pending_at_submit);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(asc_kunit_watchdog(asc)));
+
+	/* A completion IRQ immediately cancels the armed watchdog. */
+	*(u32 *)(regs + ASC_IRQ_STATUS) = ASC_IRQ_DONE;
+	KUNIT_EXPECT_EQ(test, asc_kunit_irq(asc), IRQ_HANDLED);
+	KUNIT_EXPECT_EQ(test, obs.finishes, 1U);
+	KUNIT_EXPECT_EQ(test, obs.finish_err, 0);
+	KUNIT_EXPECT_NULL(test, asc_kunit_get_active(asc));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(asc_kunit_watchdog(asc)));
+	pm_runtime_put_noidle(dev);
+}
+
+/* asc_irq() must wait for an in-flight watchdog before completing Job 1. */
+static void asc_test_irq_syncs_watchdog_before_finish(struct kunit *test)
+{
+	struct asc_test_obs obs = {};
+	struct apple_scaler_ctx *ctx1, *ctx2;
+	struct delayed_work *wd;
+	struct apple_scaler *asc;
+	struct task_struct *rel;
+	struct device *dev;
+	u8 *regs;
+
+	dev = kunit_device_register(test, "asc-irq-sync");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	regs = kunit_kzalloc(test, 0x28000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	asc = asc_kunit_alloc_dev(dev, NULL, false, (void __iomem *)regs, 0x28000);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
+	ctx1 = asc_kunit_alloc_ctx(asc, NULL);
+	ctx2 = asc_kunit_alloc_ctx(asc, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx1);
+	KUNIT_ASSERT_NOT_NULL(test, ctx2);
+
+	KUNIT_ASSERT_EQ(test, pm_runtime_set_active(dev), 0);
+	pm_runtime_enable(dev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_pm_disable_action, dev), 0);
+	pm_runtime_get_noresume(dev);
+
+	init_completion(&obs.wd_entered);
+	init_completion(&obs.wd_release);
+	obs.asc = asc;
+	obs.next_ctx = ctx2;
+	wd = asc_kunit_watchdog(asc);
+	obs.orig_wd_func = wd->work.func;
+	asc_test_blocking_obs = &obs;
+	wd->work.func = asc_test_blocking_watchdog;
+
+	test->priv = &obs;
+	kunit_activate_static_stub(test, asc_complete, asc_test_stub_complete);
+
+	asc_kunit_set_active(asc, ctx1);
+	*(u32 *)(regs + ASC_IRQ_STATUS) = ASC_IRQ_DONE;
+	mod_delayed_work(system_percpu_wq, wd, 0);
+	KUNIT_ASSERT_NE(test, wait_for_completion_timeout(&obs.wd_entered,
+							  msecs_to_jiffies(2000)), 0UL);
+
+	rel = kthread_run(asc_test_wd_releaser, &obs, "asc-wd-rel");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, rel);
+
+	KUNIT_EXPECT_EQ(test, asc_kunit_irq(asc), IRQ_HANDLED);
+	flush_delayed_work(wd);
+	wd->work.func = obs.orig_wd_func;
+	asc_test_blocking_obs = NULL;
+
+	/*
+	 * Job 1 must not complete while Job 1's watchdog is still executing,
+	 * and Job 2 started on completion must remain active untouched.
+	 */
+	KUNIT_EXPECT_EQ(test, obs.finishes_before_wd_exit, 0U);
+	KUNIT_EXPECT_FALSE(test, obs.wd_busy_at_complete);
+	KUNIT_EXPECT_NULL(test, obs.wd_saw_active);
+	KUNIT_EXPECT_EQ(test, obs.finishes, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, obs.finished_ctx, ctx1);
+	KUNIT_EXPECT_PTR_EQ(test, asc_kunit_get_active(asc), ctx2);
+	asc_kunit_set_active(asc, NULL);
+	pm_runtime_put_noidle(dev);
+}
+
+/* asc_watchdog() must re-enable the IRQ line before asc_complete(). */
+static void asc_test_watchdog_enables_irq_before_finish(struct kunit *test)
+{
+	struct asc_test_obs obs = {};
+	struct apple_scaler_ctx *ctx;
+	struct apple_scaler *asc;
+	struct device *dev;
+	u8 *regs;
+
+	dev = kunit_device_register(test, "asc-wd-irq");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	regs = kunit_kzalloc(test, 0x28000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	asc = asc_kunit_alloc_dev(dev, NULL, false, (void __iomem *)regs, 0x28000);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
+	ctx = asc_kunit_alloc_ctx(asc, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	KUNIT_ASSERT_EQ(test, pm_runtime_set_active(dev), 0);
+	pm_runtime_enable(dev);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_pm_disable_action, dev), 0);
+	pm_runtime_get_noresume(dev);
+
+	test->priv = &obs;
+	kunit_activate_static_stub(test, asc_disable_irq, asc_test_stub_disable_irq);
+	kunit_activate_static_stub(test, asc_enable_irq, asc_test_stub_enable_irq);
+	kunit_activate_static_stub(test, asc_reset_engine, asc_test_stub_reset_engine);
+	kunit_activate_static_stub(test, asc_complete, asc_test_stub_complete);
+
+	/* Case 1: engine reset succeeds. */
+	asc_kunit_set_active(asc, ctx);
+	asc_kunit_run_watchdog(asc);
+	KUNIT_EXPECT_EQ(test, obs.disable_irqs, 1U);
+	KUNIT_EXPECT_EQ(test, obs.enable_irqs, 1U);
+	KUNIT_EXPECT_EQ(test, obs.irq_depth, 0);
+	KUNIT_EXPECT_EQ(test, obs.resets, 1U);
+	KUNIT_EXPECT_EQ(test, obs.irq_depth_at_reset, 1);
+	KUNIT_EXPECT_EQ(test, obs.finishes, 1U);
+	KUNIT_EXPECT_EQ(test, obs.finish_err, -ETIMEDOUT);
+	KUNIT_EXPECT_FALSE(test, obs.finish_powered_off);
+	KUNIT_EXPECT_EQ(test, obs.irq_depth_at_complete, 0);
+
+	/* Case 2: reset fails and engine is powered off before completion. */
+	obs = (struct asc_test_obs){ .reset_err = -ETIMEDOUT };
+	asc_kunit_set_active(asc, ctx);
+	asc_kunit_run_watchdog(asc);
+	KUNIT_EXPECT_EQ(test, obs.disable_irqs, 1U);
+	KUNIT_EXPECT_EQ(test, obs.enable_irqs, 1U);
+	KUNIT_EXPECT_EQ(test, obs.irq_depth, 0);
+	KUNIT_EXPECT_EQ(test, obs.resets, 1U);
+	KUNIT_EXPECT_EQ(test, obs.irq_depth_at_reset, 1);
+	KUNIT_EXPECT_EQ(test, obs.finishes, 1U);
+	KUNIT_EXPECT_EQ(test, obs.finish_err, -ETIMEDOUT);
+	KUNIT_EXPECT_TRUE(test, obs.finish_powered_off);
+	KUNIT_EXPECT_EQ(test, obs.irq_depth_at_complete, 0);
+}
+
+static int asc_test_stub_force_suspend_fail(struct device *dev)
+{
+	return -EBUSY;
+}
+
+static int asc_test_stub_force_suspend_ok(struct device *dev)
+{
+	return 0;
+}
+
+/*
+ * If pm_runtime_force_suspend() fails during system sleep, the PM core does
+ * not call asc_resume(). asc_suspend() must still cancel the watchdog and
+ * resume m2m_dev so future jobs are not permanently wedged behind QUEUE_PAUSED.
+ */
+static void asc_test_suspend_error_resumes_m2m(struct kunit *test)
+{
+	struct asc_test_m2m_priv *priv;
+	struct v4l2_m2m_dev *m2m;
+	struct apple_scaler *asc;
+	struct device *dev;
+
+	dev = kunit_device_register(test, "asc-suspend-err");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m = v4l2_m2m_init(&asc_test_hold_m2m_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_action, m2m), 0);
+
+	priv = kunit_kzalloc(test, sizeof(*priv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, priv);
+	priv->dev = dev;
+	priv->m2m_dev = m2m;
+	mutex_init(&priv->lock);
+	priv->m2m_ctx = v4l2_m2m_ctx_init(m2m, priv, asc_test_queue_init);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, priv->m2m_ctx);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_ctx_action,
+							priv->m2m_ctx), 0);
+
+	v4l2_m2m_set_src_buffered(priv->m2m_ctx, true);
+	v4l2_m2m_set_dst_buffered(priv->m2m_ctx, true);
+	v4l2_m2m_get_src_vq(priv->m2m_ctx)->streaming = 1;
+	v4l2_m2m_get_dst_vq(priv->m2m_ctx)->streaming = 1;
+
+	asc = asc_kunit_alloc_dev(dev, m2m, false, NULL, 0);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
+
+	mod_delayed_work(system_percpu_wq, asc_kunit_watchdog(asc), msecs_to_jiffies(60000));
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(asc_kunit_watchdog(asc)));
+
+	kunit_activate_static_stub(test, asc_force_suspend, asc_test_stub_force_suspend_fail);
+	KUNIT_EXPECT_EQ(test, asc_suspend(dev), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(asc_kunit_watchdog(asc)));
+
+	priv->pending = 1;
+	v4l2_m2m_try_schedule(priv->m2m_ctx);
+	KUNIT_EXPECT_EQ(test, priv->run_count, 1U);
+
+	/* Successful suspend keeps m2m_dev paused until resume. */
+	kunit_activate_static_stub(test, asc_force_suspend, asc_test_stub_force_suspend_ok);
+	KUNIT_EXPECT_EQ(test, asc_suspend(dev), 0);
+	priv->pending = 1;
+	v4l2_m2m_try_schedule(priv->m2m_ctx);
+	KUNIT_EXPECT_EQ(test, priv->run_count, 1U);
+	v4l2_m2m_resume(m2m);
+	KUNIT_EXPECT_EQ(test, priv->run_count, 2U);
+}
+
+static void asc_test_msr23_dummy_work(struct work_struct *work)
+{
+	msleep(20);
+}
+
+/*
+ * Unbind must drain any live job, cancel work, disable direct-MMIO IRQ, and
+ * keep asc + m2m_dev alive via v4l2_dev until the last open fd closes.
+ */
+static void asc_test_unbind_drains_job_and_defers_free(struct kunit *test)
+{
+	struct asc_test_obs obs = {};
+	struct asc_test_m2m_priv *priv;
+	struct asc_test_job_finisher_arg fin;
+	struct v4l2_device *v4l2;
+	struct v4l2_m2m_dev *m2m;
+	struct apple_scaler *asc;
+	struct task_struct *t;
+	struct work_struct *mw;
+	struct device *dev;
+
+	/* Direct-MMIO path: active job, armed watchdog, IRQ, and open fd. */
+	dev = kunit_device_register(test, "asc-unbind-mmio");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m = v4l2_m2m_init(&asc_test_hold_m2m_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_action, m2m), 0);
+
+	asc = asc_kunit_alloc_dev(dev, m2m, false, NULL, 0);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
+	v4l2 = asc_kunit_v4l2_dev(asc);
+	KUNIT_ASSERT_EQ(test, v4l2_device_register(dev, v4l2), 0);
+	v4l2->release = asc_free;
+	v4l2_device_get(v4l2);	/* Open /dev/videoN file descriptor. */
+
+	priv = kunit_kzalloc(test, sizeof(*priv), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, priv);
+	priv->dev = dev;
+	priv->m2m_dev = m2m;
+	priv->hold_job = true;
+	mutex_init(&priv->lock);
+	priv->m2m_ctx = v4l2_m2m_ctx_init(m2m, priv, asc_test_queue_init);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, priv->m2m_ctx);
+	v4l2_m2m_set_src_buffered(priv->m2m_ctx, true);
+	v4l2_m2m_set_dst_buffered(priv->m2m_ctx, true);
+	v4l2_m2m_get_src_vq(priv->m2m_ctx)->streaming = 1;
+	v4l2_m2m_get_dst_vq(priv->m2m_ctx)->streaming = 1;
+
+	test->priv = &obs;
+	kunit_activate_static_stub(test, asc_disable_irq, asc_test_stub_disable_irq);
+	kunit_activate_static_stub(test, asc_free, asc_test_stub_free);
+
+	/* Start one job and arm the watchdog. */
+	priv->pending = 1;
+	v4l2_m2m_try_schedule(priv->m2m_ctx);
+	KUNIT_ASSERT_PTR_EQ(test, v4l2_m2m_get_curr_priv(m2m), priv);
+	mod_delayed_work(system_percpu_wq, asc_kunit_watchdog(asc), msecs_to_jiffies(60000));
+	KUNIT_ASSERT_TRUE(test, delayed_work_pending(asc_kunit_watchdog(asc)));
+
+	fin = (struct asc_test_job_finisher_arg){
+		.m2m = m2m,
+		.m2m_ctx = priv->m2m_ctx,
+		.delay_ms = 20,
+	};
+	t = kthread_run(asc_test_job_finisher, &fin, "asc-unbind-fin");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, t);
+
+	asc_unbind(asc);
+	KUNIT_EXPECT_NULL(test, v4l2_m2m_get_curr_priv(m2m));
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(asc_kunit_watchdog(asc)));
+	KUNIT_EXPECT_EQ(test, obs.disable_irqs, 1U);
+
+	/* Queue is paused: further schedules must not start new jobs. */
+	priv->pending = 1;
+	v4l2_m2m_try_schedule(priv->m2m_ctx);
+	KUNIT_EXPECT_EQ(test, priv->run_count, 1U);
+
+	/* Devres teardown drops unbind's ref, not the open fd's ref. */
+	asc_cleanup(asc);
+	KUNIT_EXPECT_EQ(test, obs.frees, 0U);
+
+	/* Post-unbind close (asc_release) can safely lock and release m2m_ctx. */
+	mutex_lock(asc_kunit_lock(asc));
+	v4l2_m2m_ctx_release(priv->m2m_ctx);
+	mutex_unlock(asc_kunit_lock(asc));
+	KUNIT_EXPECT_EQ(test, obs.frees, 0U);
+
+	/* Final video_put -> v4l2_device_put frees asc exactly once. */
+	v4l2_device_put(v4l2);
+	KUNIT_EXPECT_EQ(test, obs.frees, 1U);
+
+	/* Firmware-fronted (MSR23) path: cancels msr->work, no IRQ disable. */
+	obs = (struct asc_test_obs){};
+	dev = kunit_device_register(test, "asc-unbind-fw");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	m2m = v4l2_m2m_init(&asc_test_hold_m2m_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_action, m2m), 0);
+
+	asc = asc_kunit_alloc_dev(dev, m2m, true, NULL, 0);
+	KUNIT_ASSERT_NOT_NULL(test, asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, asc), 0);
+	v4l2 = asc_kunit_v4l2_dev(asc);
+	KUNIT_ASSERT_EQ(test, v4l2_device_register(dev, v4l2), 0);
+	v4l2->release = asc_free;
+	v4l2_device_get(v4l2);
+
+	mw = asc_kunit_attach_msr23(asc);
+	KUNIT_ASSERT_NOT_NULL(test, mw);
+	mw->func = asc_test_msr23_dummy_work;
+	queue_work(system_dfl_wq, mw);
+
+	asc_unbind(asc);
+	KUNIT_EXPECT_EQ(test, obs.disable_irqs, 0U);
+	KUNIT_EXPECT_FALSE(test, work_busy(mw) != 0);
+
+	asc_cleanup(asc);
+	KUNIT_EXPECT_EQ(test, obs.frees, 0U);
+	v4l2_device_put(v4l2);
+	KUNIT_EXPECT_EQ(test, obs.frees, 1U);
+}
+
+/* buf_prepare: OUTPUT data_offset and payload checks, all planes before any update. */
+struct asc_prep_case {
+	const char *name;
+	u32 fourcc;
+	bool fw_fronted;
+	enum vb2_memory memory;
+	u32 packed;	/* bytes in one unpadded 642-pixel luma line */
+};
+
+static const struct asc_prep_case asc_prep_cases[] = {
+	{ "ARGB32 MMAP", V4L2_PIX_FMT_ARGB32, false, VB2_MEMORY_MMAP, 2568 },
+	{ "ARGB32 DMABUF", V4L2_PIX_FMT_ARGB32, false, VB2_MEMORY_DMABUF, 2568 },
+	{ "XRGB32 MMAP", V4L2_PIX_FMT_XRGB32, false, VB2_MEMORY_MMAP, 2568 },
+	{ "XRGB32 DMABUF", V4L2_PIX_FMT_XRGB32, false, VB2_MEMORY_DMABUF, 2568 },
+	{ "NV12 MMAP", V4L2_PIX_FMT_NV12, false, VB2_MEMORY_MMAP, 642 },
+	{ "NV12 DMABUF", V4L2_PIX_FMT_NV12, false, VB2_MEMORY_DMABUF, 642 },
+	{ "NV12 MSR23 MMAP", V4L2_PIX_FMT_NV12, true, VB2_MEMORY_MMAP, 642 },
+	{ "NV12M MMAP", V4L2_PIX_FMT_NV12M, false, VB2_MEMORY_MMAP, 642 },
+	{ "NV12M DMABUF", V4L2_PIX_FMT_NV12M, false, VB2_MEMORY_DMABUF, 642 },
+	{ "NV12M MSR23 DMABUF", V4L2_PIX_FMT_NV12M, true, VB2_MEMORY_DMABUF, 642 },
+	{ "P010 MMAP", V4L2_PIX_FMT_P010, false, VB2_MEMORY_MMAP, 1284 },
+	{ "P010 DMABUF", V4L2_PIX_FMT_P010, false, VB2_MEMORY_DMABUF, 1284 },
+	{ "L8V0 MMAP", V4L2_PIX_FMT_APPLE_L8V0, false, VB2_MEMORY_MMAP, 642 },
+	{ "L8V0 DMABUF", V4L2_PIX_FMT_APPLE_L8V0, false, VB2_MEMORY_DMABUF, 642 },
+};
+
+static void asc_prep_case_desc(const struct asc_prep_case *c, char *desc)
+{
+	strscpy(desc, c->name, KUNIT_PARAM_DESC_SIZE);
+}
+
+KUNIT_ARRAY_PARAM(asc_prep, asc_prep_cases, asc_prep_case_desc);
+
+struct asc_prep {
+	struct v4l2_pix_format_mplane pix;
+	struct vb2_queue q;
+	struct vb2_buffer vb;
+	dma_addr_t dva[VB2_MAX_PLANES];
+	u32 last;	/* the plane a negative case breaks */
+};
+
+/* 642x482: every format rounds its stride up past the packed line. */
+static struct asc_prep *asc_prep_alloc(struct kunit *test, u32 type)
+{
+	const struct asc_prep_case *c = test->param_value;
+	struct asc_prep *t;
+	unsigned int i;
+
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	t->pix.pixelformat = c->fourcc;
+	t->pix.width = 642;
+	t->pix.height = 482;
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(&t->pix, NULL, c->fourcc, c->fw_fronted), 0);
+	KUNIT_ASSERT_EQ(test, t->pix.pixelformat, c->fourcc);
+	KUNIT_ASSERT_EQ(test, t->pix.num_planes, c->fourcc == V4L2_PIX_FMT_NV12M ? 2 : 1);
+	KUNIT_EXPECT_EQ(test, t->pix.plane_fmt[0].bytesperline % (c->fw_fronted ? 16 : 128), 0);
+	KUNIT_EXPECT_GT(test, t->pix.plane_fmt[0].bytesperline, c->packed);
+
+	t->q.type = type;
+	t->q.mem_ops = &asc_test_mem_ops;
+	t->vb.vb2_queue = &t->q;
+	t->vb.type = type;
+	t->vb.memory = c->memory;
+	t->vb.num_planes = t->pix.num_planes;
+	for (i = 0; i < t->pix.num_planes; i++) {
+		t->dva[i] = SZ_16M * (i + 1);
+		t->vb.planes[i].mem_priv = &t->dva[i];
+		t->vb.planes[i].length = t->pix.plane_fmt[i].sizeimage;
+	}
+	t->last = t->pix.num_planes - 1;
+	return t;
+}
+
+static void asc_prep_expect_used(struct kunit *test, const struct asc_prep *t, const u32 *used)
+{
+	unsigned int i;
+
+	for (i = 0; i < t->pix.num_planes; i++)
+		KUNIT_EXPECT_EQ_MSG(test, t->vb.planes[i].bytesused, used[i], "plane %u", i);
+}
+
+static void asc_prep_snapshot(const struct asc_prep *t, u32 *used)
+{
+	unsigned int i;
+
+	for (i = 0; i < t->pix.num_planes; i++)
+		used[i] = t->vb.planes[i].bytesused;
+}
+
+static void asc_test_prepare_output_ok(struct kunit *test)
+{
+	u32 used[VB2_MAX_PLANES];
+	struct asc_prep *t;
+	unsigned int i;
+
+	/* bytesused 0: the whole plane image */
+	t = asc_prep_alloc(test, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+	KUNIT_EXPECT_EQ(test, asc_prepare_planes(&t->pix, &t->vb), 0);
+	for (i = 0; i < t->pix.num_planes; i++)
+		used[i] = t->pix.plane_fmt[i].sizeimage;
+	asc_prep_expect_used(test, t, used);
+
+	/* exact payload, kept */
+	t = asc_prep_alloc(test, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+	for (i = 0; i < t->pix.num_planes; i++)
+		t->vb.planes[i].bytesused = t->pix.plane_fmt[i].sizeimage;
+	KUNIT_EXPECT_EQ(test, asc_prepare_planes(&t->pix, &t->vb), 0);
+	asc_prep_expect_used(test, t, used);
+
+	/* padded payload in a larger plane, kept */
+	t = asc_prep_alloc(test, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+	for (i = 0; i < t->pix.num_planes; i++) {
+		t->vb.planes[i].length = t->pix.plane_fmt[i].sizeimage + SZ_4K;
+		t->vb.planes[i].bytesused = t->vb.planes[i].length;
+	}
+	asc_prep_snapshot(t, used);
+	KUNIT_EXPECT_EQ(test, asc_prepare_planes(&t->pix, &t->vb), 0);
+	asc_prep_expect_used(test, t, used);
+
+	/* one plane given, the other left at 0 */
+	t = asc_prep_alloc(test, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+	t->vb.planes[t->last].bytesused = t->pix.plane_fmt[t->last].sizeimage;
+	KUNIT_EXPECT_EQ(test, asc_prepare_planes(&t->pix, &t->vb), 0);
+	for (i = 0; i < t->pix.num_planes; i++)
+		used[i] = t->pix.plane_fmt[i].sizeimage;
+	asc_prep_expect_used(test, t, used);
+}
+
+enum asc_prep_break {
+	ASC_PREP_DATA_OFFSET,
+	ASC_PREP_DATA_OFFSET_ALL,
+	ASC_PREP_SHORT_PAYLOAD,
+	ASC_PREP_LONG_PAYLOAD,
+	ASC_PREP_SHORT_PLANE,
+	ASC_PREP_UNALIGNED,
+	ASC_PREP_NR_BREAKS,
+};
+
+static void asc_prep_break(struct asc_prep *t, enum asc_prep_break b)
+{
+	struct vb2_plane *p = &t->vb.planes[t->last];
+	u32 size = t->pix.plane_fmt[t->last].sizeimage;
+	unsigned int i;
+
+	switch (b) {
+	case ASC_PREP_DATA_OFFSET:
+		p->length = size + 128;
+		p->bytesused = size + 128;
+		p->data_offset = 128;
+		break;
+	case ASC_PREP_DATA_OFFSET_ALL:
+		for (i = 0; i < t->pix.num_planes; i++) {
+			t->vb.planes[i].length += 128;
+			t->vb.planes[i].bytesused = t->vb.planes[i].length;
+			t->vb.planes[i].data_offset = 128;
+		}
+		break;
+	case ASC_PREP_SHORT_PAYLOAD:
+		p->bytesused = size - 1;
+		break;
+	case ASC_PREP_LONG_PAYLOAD:
+		p->bytesused = size + 1;
+		break;
+	case ASC_PREP_SHORT_PLANE:
+		p->length = size - 1;
+		break;
+	case ASC_PREP_UNALIGNED:
+		t->dva[t->last] += 64;
+		break;
+	default:
+		break;
+	}
+}
+
+static void asc_test_prepare_output_rejects(struct kunit *test)
+{
+	u32 used[VB2_MAX_PLANES];
+	struct asc_prep *t;
+	int b;
+
+	for (b = 0; b < ASC_PREP_NR_BREAKS; b++) {
+		t = asc_prep_alloc(test, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+		asc_prep_break(t, b);
+		asc_prep_snapshot(t, used);
+		KUNIT_EXPECT_EQ_MSG(test, asc_prepare_planes(&t->pix, &t->vb), -EINVAL,
+				    "break %d", b);
+		asc_prep_expect_used(test, t, used);
+	}
+}
+
+static void asc_test_prepare_capture(struct kunit *test)
+{
+	static const u32 zero[VB2_MAX_PLANES];
+	u32 used[VB2_MAX_PLANES];
+	struct asc_prep *t;
+	unsigned int i;
+
+	t = asc_prep_alloc(test, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+	for (i = 0; i < t->pix.num_planes; i++)
+		t->vb.planes[i].bytesused = 1;
+	KUNIT_EXPECT_EQ(test, asc_prepare_planes(&t->pix, &t->vb), 0);
+	asc_prep_expect_used(test, t, zero);
+
+	/* a short or unaligned last plane: no plane's payload is touched */
+	for (i = 0; i < 2; i++) {
+		t = asc_prep_alloc(test, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+		for (int j = 0; j < t->pix.num_planes; j++)
+			t->vb.planes[j].bytesused = 1;
+		asc_prep_break(t, i ? ASC_PREP_UNALIGNED : ASC_PREP_SHORT_PLANE);
+		asc_prep_snapshot(t, used);
+		KUNIT_EXPECT_EQ(test, asc_prepare_planes(&t->pix, &t->vb), -EINVAL);
+		asc_prep_expect_used(test, t, used);
+	}
+}
+
+/*
+ * The same buffers through the production queues: CREATE_BUFS with every
+ * plane 4 KiB past its image, then PREPARE_BUF, so vb2 converts the payloads
+ * before asc_buf_prepare() sees them.
+ */
+static struct sg_table *asc_test_dmabuf_map(struct dma_buf_attachment *at,
+					    enum dma_data_direction dir)
+{
+	struct sg_table *sgt = kzalloc_obj(*sgt);
+
+	if (!sgt || sg_alloc_table(sgt, 1, GFP_KERNEL)) {
+		kfree(sgt);
+		return ERR_PTR(-ENOMEM);
+	}
+	sg_dma_address(sgt->sgl) = *(dma_addr_t *)at->dmabuf->priv;
+	sg_dma_len(sgt->sgl) = at->dmabuf->size;
+	return sgt;
+}
+
+static void asc_test_dmabuf_unmap(struct dma_buf_attachment *at, struct sg_table *sgt,
+				  enum dma_data_direction dir)
+{
+	sg_free_table(sgt);
+	kfree(sgt);
+}
+
+/* The last reference can drop after the test, from the delayed fput work. */
+static void asc_test_dmabuf_release(struct dma_buf *dbuf)
+{
+	kfree(dbuf->priv);
+}
+
+static const struct dma_buf_ops asc_test_dmabuf_ops = {
+	.map_dma_buf = asc_test_dmabuf_map,
+	.unmap_dma_buf = asc_test_dmabuf_unmap,
+	.release = asc_test_dmabuf_release,
+};
+
+static void asc_test_close_fd_action(void *fd)
+{
+	close_fd((uintptr_t)fd);
+}
+
+/* A dma-buf of @size at device address @dva, as a file descriptor. */
+static int asc_test_dmabuf_fd(struct kunit *test, size_t size, dma_addr_t dva)
+{
+	DEFINE_DMA_BUF_EXPORT_INFO(info);
+	struct dma_buf *dbuf;
+	dma_addr_t *priv;
+	int fd;
+
+	priv = kmalloc_obj(*priv);
+	KUNIT_ASSERT_NOT_NULL(test, priv);
+	*priv = dva;
+	info.ops = &asc_test_dmabuf_ops;
+	info.size = size;
+	info.priv = priv;
+	dbuf = dma_buf_export(&info);
+	if (IS_ERR(dbuf))
+		kfree(priv);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dbuf);
+	fd = dma_buf_fd(dbuf, O_CLOEXEC);
+	if (fd < 0)
+		dma_buf_put(dbuf);
+	KUNIT_ASSERT_GE(test, fd, 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_close_fd_action,
+							(void *)(uintptr_t)fd), 0);
+	return fd;
+}
+
+struct asc_vb2 {
+	struct apple_scaler *asc;
+	struct vb2_queue *src;
+	const struct v4l2_pix_format_mplane *pix;
+	u32 len[VB2_MAX_PLANES];
+};
+
+/* Queue one OUTPUT buffer with these payloads and return them as prepared. */
+static int asc_vb2_prepare(struct kunit *test, struct asc_vb2 *t, const u32 *used, u32 *out)
+{
+	const struct asc_prep_case *c = test->param_value;
+	struct v4l2_plane planes[VIDEO_MAX_PLANES] = {};
+	struct v4l2_create_buffers create = {
+		.count = 1,
+		.memory = c->memory,
+		.format.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+		.format.fmt.pix_mp = *t->pix,
+	};
+	struct v4l2_buffer b = {
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+		.memory = c->memory,
+		.length = t->pix->num_planes,
+		.m.planes = planes,
+	};
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < t->pix->num_planes; i++)
+		create.format.fmt.pix_mp.plane_fmt[i].sizeimage = t->len[i];
+	mutex_lock(asc_kunit_lock(t->asc));
+	ret = vb2_create_bufs(t->src, &create);
+	mutex_unlock(asc_kunit_lock(t->asc));
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_ASSERT_EQ(test, create.count, 1);
+
+	b.index = create.index;
+	for (i = 0; i < t->pix->num_planes; i++) {
+		planes[i].bytesused = used[i];
+		if (c->memory == VB2_MEMORY_DMABUF) {
+			planes[i].length = t->len[i];
+			planes[i].m.fd = asc_test_dmabuf_fd(test, t->len[i], SZ_16M * (i + 1));
+		}
+	}
+	mutex_lock(asc_kunit_lock(t->asc));
+	ret = vb2_prepare_buf(t->src, NULL, &b);
+	mutex_unlock(asc_kunit_lock(t->asc));
+	for (i = 0; i < t->pix->num_planes; i++) {
+		out[i] = planes[i].bytesused;
+		KUNIT_EXPECT_EQ(test, planes[i].length, t->len[i]);
+	}
+	return ret;
+}
+
+static void asc_test_prepare_vb2_padded(struct kunit *test)
+{
+	const struct asc_prep_case *c = test->param_value;
+	u32 used[VB2_MAX_PLANES] = {}, want[VB2_MAX_PLANES], got[VB2_MAX_PLANES];
+	struct v4l2_pix_format_mplane *pix;
+	struct v4l2_m2m_ctx *m2m_ctx;
+	struct apple_scaler_ctx *ctx;
+	struct v4l2_m2m_dev *m2m;
+	struct asc_vb2 t = {};
+	struct device *dev;
+	unsigned int i, p, row;
+	char name[24];
+
+	/* one name per parameter: DEBUG_KOBJECT_RELEASE keeps the last one a while */
+	snprintf(name, sizeof(name), "asc-prep-vb2-%td", c - asc_prep_cases);
+	dev = kunit_device_register(test, name);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+	KUNIT_ASSERT_EQ(test, dma_coerce_mask_and_coherent(dev, DMA_BIT_MASK(64)), 0);
+	m2m = v4l2_m2m_init(&asc_test_noop_m2m_ops);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_action, m2m), 0);
+	t.asc = asc_kunit_alloc_dev(dev, m2m, c->fw_fronted, NULL, 0);
+	KUNIT_ASSERT_NOT_NULL(test, t.asc);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_free_dev_action, t.asc), 0);
+	ctx = asc_kunit_alloc_ctx(t.asc, NULL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+
+	pix = asc_kunit_q_fmt(ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+	pix->pixelformat = c->fourcc;
+	pix->width = 642;
+	pix->height = 482;
+	KUNIT_ASSERT_EQ(test, asc_fill_fmt_kunit(pix, NULL, c->fourcc, c->fw_fronted), 0);
+	KUNIT_ASSERT_EQ(test, pix->pixelformat, c->fourcc);
+	t.pix = pix;
+	for (i = 0; i < pix->num_planes; i++)
+		t.len[i] = pix->plane_fmt[i].sizeimage + SZ_4K;
+	if (c->fourcc == V4L2_PIX_FMT_NV12M && !c->fw_fronted) {
+		KUNIT_EXPECT_EQ(test, pix->plane_fmt[0].sizeimage, 370176);
+		KUNIT_EXPECT_EQ(test, t.len[0], 374272);
+	}
+
+	m2m_ctx = v4l2_m2m_ctx_init(m2m, ctx, asc_queue_init);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, m2m_ctx);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, asc_test_release_m2m_ctx_action,
+							m2m_ctx), 0);
+	t.src = v4l2_m2m_get_src_vq(m2m_ctx);
+	KUNIT_EXPECT_TRUE(test, t.src->allow_zero_bytesused);
+	KUNIT_EXPECT_FALSE(test, v4l2_m2m_get_dst_vq(m2m_ctx)->allow_zero_bytesused);
+
+	/* plane p gets 0, sizeimage + 1 or its length; every other plane its image */
+	for (p = 0; p < pix->num_planes; p++) {
+		for (row = 0; row < 3; row++) {
+			u32 size = pix->plane_fmt[p].sizeimage;
+
+			for (i = 0; i < pix->num_planes; i++)
+				used[i] = pix->plane_fmt[i].sizeimage;
+			used[p] = row == 0 ? 0 : row == 1 ? size + 1 : t.len[p];
+			memcpy(want, used, sizeof(want));
+			want[p] = row ? used[p] : size;
+			KUNIT_EXPECT_EQ(test, asc_vb2_prepare(test, &t, used, got), 0);
+			for (i = 0; i < pix->num_planes; i++)
+				KUNIT_EXPECT_EQ_MSG(test, got[i], want[i], "plane %u, row %u on %u",
+						    i, row, p);
+		}
+	}
+}
+
 static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE_PARAM(asc_test_csc, asc_csc_gen_params),
 	KUNIT_CASE(asc_test_csc_rejects),
@@ -1985,6 +3056,15 @@ static struct kunit_case asc_test_cases[] = {
 	KUNIT_CASE(asc_test_fill_al8v_yuv_colorimetry),
 	KUNIT_CASE(asc_test_msr23_lossless),
 	KUNIT_CASE(asc_test_job_msr10),
+	KUNIT_CASE(asc_test_watchdog_armed_before_start),
+	KUNIT_CASE(asc_test_irq_syncs_watchdog_before_finish),
+	KUNIT_CASE(asc_test_watchdog_enables_irq_before_finish),
+	KUNIT_CASE(asc_test_unbind_drains_job_and_defers_free),
+	KUNIT_CASE(asc_test_suspend_error_resumes_m2m),
+	KUNIT_CASE_PARAM(asc_test_prepare_output_ok, asc_prep_gen_params),
+	KUNIT_CASE_PARAM(asc_test_prepare_output_rejects, asc_prep_gen_params),
+	KUNIT_CASE_PARAM(asc_test_prepare_capture, asc_prep_gen_params),
+	KUNIT_CASE_PARAM(asc_test_prepare_vb2_padded, asc_prep_gen_params),
 	{}
 };
 
@@ -1994,6 +3074,7 @@ static struct kunit_suite asc_test_suite = {
 };
 kunit_test_suite(asc_test_suite);
 
+MODULE_IMPORT_NS("DMA_BUF");
 MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
 MODULE_DESCRIPTION("KUnit tests for the Apple scaler/CSC encodings");
 MODULE_LICENSE("GPL");

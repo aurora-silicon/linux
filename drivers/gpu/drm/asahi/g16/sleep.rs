@@ -221,6 +221,7 @@ impl Shared {
             drop(item);
         }
         self.scrub_wq.drain();
+        self.grow_wq.drain();
         self.feed.pause();
         self.feed_wq.drain();
         self.feed.release_floor();
