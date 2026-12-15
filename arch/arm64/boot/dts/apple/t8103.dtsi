@@ -22,6 +22,7 @@
 
 	aliases {
 		gpu = &gpu;
+		pmp = &pmp;
 		rtc0 = &smc_rtc;
 		rtc1 = &pmu_rtc;
 		/* m1n1 copies this machine's Thunderbolt calibration onto the
