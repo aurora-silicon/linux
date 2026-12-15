@@ -3021,6 +3021,40 @@ mod tests {
         assert_eq!(long.through(n, 1), Through::Newest);
     }
 
+    #[test]
+    fn test_g17p_render_waits_for_compute_replay() {
+        use crate::queue::{render_compute_hold, CompThrough, ComputeLog, ComputeMark, KeepReason};
+        let mut r = ring::DecodedCmd::zeroed();
+        r.pkt_type = uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16;
+        r.cseq = 5;
+        let mut log = ok!(ComputeLog::new());
+        let mark = |seq, kick| ComputeMark { seq, kick, stamp: kick, ch: 0 };
+        log.note(mark(2, 9));
+        log.note(mark(3, 10));
+        log.note(mark(4, 11));
+
+        // c3 and c4 were published, then parked. c5 is in the ordinary backlog.
+        let hold = |r: &ring::DecodedCmd, first| render_compute_hold(r, 4, first);
+        assert_eq!(hold(&r, Some(3)), None);
+        r.render.ta_prior_compute = 4; // c2
+        assert_eq!(hold(&r, Some(3)), None);
+        r.render.frag_prior_compute = 3; // c3
+        assert_eq!(hold(&r, None), None);
+        assert_eq!(hold(&r, Some(3)), Some(KeepReason::Replay));
+        r.render.ta_prior_compute = 1; // c5 still needs its ordinary lane dependency.
+        assert_eq!(hold(&r, Some(3)), Some(KeepReason::Barrier));
+
+        // Republishing c3 suffices for c3, even while c4 is still parked.
+        log.note(mark(3, 12));
+        r.render.ta_prior_compute = 3;
+        assert_eq!(hold(&r, Some(4)), None);
+        assert_eq!(log.through(2, 0), CompThrough::At(mark(2, 9)));
+        assert_eq!(log.through(3, 0), CompThrough::At(mark(3, 12)));
+        r.render.ta_prior_compute = 2; // c4
+        assert_eq!(hold(&r, Some(4)), Some(KeepReason::Replay));
+        assert_eq!(hold(&r, None), None);
+    }
+
     /// Exact per-stage compute prefixes (`ComputeLog` + `resolve_render_compute_deps`):
     /// on G17P (`promote_frag_to_ta == false`), TA waits through `ta_target` and FS waits through
     /// newer `frag_target`; on M5 (`promote_frag_to_ta == true`), `frag_target` is unconditionally

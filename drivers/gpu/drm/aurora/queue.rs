@@ -6706,7 +6706,7 @@ pub(crate) enum KeepReason {
     Room = 9,
     /// Another VM's Classic work holding the slot.
     ClassicSlot = 10,
-    /// A replayed command whose producer has not ended.
+    /// A replay waiting for its producer, or a render waiting for compute republication.
     Replay = 11,
 }
 
@@ -7128,6 +7128,24 @@ pub(crate) fn fs_kick_through(last: Option<(u32, u64)>, through: Through) -> Opt
     }
 }
 
+/// Why a render must stay on the host for its compute prefix.
+pub(crate) fn render_compute_hold(
+    cmd: &DecodedCmd,
+    published: u64,
+    replay_from: Option<u64>,
+) -> Option<KeepReason> {
+    let (ta, frag) = ring::render_compute_targets(cmd);
+    let target = ta.max(frag)?;
+    if target > published {
+        // Keep the normal lane dependency even if a replay is ahead of it.
+        Some(KeepReason::Barrier)
+    } else if replay_from.is_some_and(|first| target >= first) {
+        Some(KeepReason::Replay)
+    } else {
+        None
+    }
+}
+
 /// The newest published compute commands of a queue a `ComputeLog` holds.
 pub(crate) const COMPUTE_LOG: usize = 128;
 
@@ -7516,7 +7534,7 @@ const REPLAY_STALL_NS: u64 = 10_000_000_000;
 
 /// What a pass over the backlog left (`Queue::kick_core`).
 enum Next {
-    /// The kick, or the backlog's oldest kick, published.
+    /// The kick finished or made progress. Select a lane again before sleeping.
     Done,
     /// The backlog is empty.
     Idle,
@@ -7531,6 +7549,18 @@ enum Next {
     /// or a queue to close for its open client waits for the firmware's recovery to end
     /// (`Queue::close_for_open_client`): look again `ABANDON_GRACE_NS` later.
     Later,
+}
+
+/// What the worker should do after putting a blocked part back with its gate.
+fn blocked_next(blocker: Option<&Fence>, reason: KeepReason, advanced_replay: bool) -> Next {
+    match blocker {
+        // Republishing a prefix can release a render. The compute part keeps its gate,
+        // so selecting lanes again without further progress still waits on that fence.
+        Some(_) if advanced_replay => Next::Done,
+        Some(f) => Next::Wait(f.clone()),
+        None if reason == KeepReason::Replay => Next::Done,
+        None => Next::Retry,
+    }
 }
 
 /// Which close took a queue's firmware state (`QueueInner::take_held`). Only the first does, as
@@ -9094,6 +9124,24 @@ impl Queue {
         /* Phase 2: per-queue lock. Every pending packet is taken, `KICK_BATCH` decoded and
          * checked at a time before any of them commits. */
         let mut g = self.inner.lock();
+        /* G17P parks dropped computes at the front in publication order. Their old stamps
+         * are gone but their numbers still count as published. The first remaining one bounds
+         * the affected prefixes, including after a partial replay. The lock covers this batch. */
+        let replay_from = if self.spec.is_m5_family() || self.spec.is_classic() {
+            None
+        } else {
+            g.backlog[LANE_COMPUTE]
+                .first()
+                .filter(|d| !d.replay.is_empty())
+                .and_then(|d| d.cmds.get(d.next))
+                .map(|cmd| cmd.cseq)
+        };
+        let published = g.computes_published;
+        let waits_for_replay = |cmd: &DecodedCmd| {
+            replay_from.is_some()
+                && render_compute_hold(cmd, published, replay_from)
+                    == Some(KeepReason::Replay)
+        };
         /* The backlog's oldest kick, published here once nothing it waits for is pending. */
         let mut head: Option<Deferred> = None;
         let prod_bytes = match ring_prod {
@@ -9118,6 +9166,14 @@ impl Queue {
                     let Some(first) = backlog.first_mut() else {
                         continue;
                     };
+                    /* A replay reuses lane_done, so the ordinary after check cannot order it.
+                     * Let the compute lane run even for renders kept before the restart. */
+                    if replay_from.is_some()
+                        && lane == LANE_RENDER
+                        && first.cmds.get(first.next).is_some_and(waits_for_replay)
+                    {
+                        continue;
+                    }
                     if let Some((o, seq)) = first.after {
                         let ended = done.get(o).is_some_and(|d| *d >= seq);
                         if !ended && !empty.get(o).copied().unwrap_or(true) {
@@ -9464,19 +9520,20 @@ impl Queue {
                 if head.is_none() {
                     let lane = self.lane(cmd);
                     let o = LANES - 1 - lane;
-                    let crosses =
-                        self.crosses(&g, cmd) && plan.held.get(o).copied().unwrap_or(false);
-                    if plan.held.get(lane).copied().unwrap_or(false) || crosses {
-                        let after = if crosses {
+                    let hold = if plan.held.get(o).copied().unwrap_or(false) {
+                        self.cross_hold(&g, cmd, lane, replay_from)
+                    } else {
+                        None
+                    };
+                    if plan.held.get(lane).copied().unwrap_or(false) || hold.is_some() {
+                        // A replay is checked at dispatch. Ordering it after the lane's tail
+                        // could stall this render on a later, unrelated compute.
+                        let after = if hold == Some(KeepReason::Barrier) {
                             plan.after_other(lane, g.newest_seq(o))
                         } else {
                             None
                         };
-                        let why = if after.is_some() {
-                            KeepReason::Barrier
-                        } else {
-                            KeepReason::BehindEngine
-                        };
+                        let why = hold.unwrap_or(KeepReason::BehindEngine);
                         db.flush();
                         plan.keep(lane, cmd, None, (why, kick_index), after)?;
                         g.took(cmd);
@@ -9484,6 +9541,10 @@ impl Queue {
                         kick_index += 1;
                         continue 'cmds;
                     }
+                } else if waits_for_replay(cmd) {
+                    // The dependency starts partway through a kept batch. Keep only the suffix.
+                    blocked = Some((ci, tmp_cons, None, KeepReason::Replay));
+                    continue 'cmds;
                 }
                 /* A replay's command is published again under the fence it had, its
                  * republications counted and the watchdog's account of it kept
@@ -12560,13 +12621,14 @@ impl Queue {
             if let Some((_, _, blocker, reason)) = blocked.take() {
                 if let Some(mut h) = head.take() {
                     /* `h.next` is that command. Without its blocker's fence it is tried again. */
-                    if blocker.is_some() {
+                    if blocker.is_some() || reason == KeepReason::Replay {
                         self.trace_keep(h.cmds.get(h.next), (reason, h.next), blocker.as_ref());
                     }
-                    requeued = Some(match blocker.as_ref() {
-                        Some(f) => Next::Wait(f.clone()),
-                        None => Next::Retry,
-                    });
+                    let advanced_replay = replay_from.is_some()
+                        && h.lane == LANE_COMPUTE
+                        && last_fence.is_some()
+                        && !g.backlog[LANE_RENDER].is_empty();
+                    requeued = Some(blocked_next(blocker.as_ref(), reason, advanced_replay));
                     h.gate = blocker;
                     Self::requeue(&mut g, h);
                 }
@@ -12805,20 +12867,27 @@ impl Queue {
         }
     }
 
-    /// Whether `cmd` has a barrier on the queue's work of the other engine that may not be
+    /// Why `cmd` must wait for the queue's work on the other engine that may not be
     /// published yet (a compute's `prior_render` naming a render not published, a render stage's
     /// prior compute), which orders it across lanes on SKSM. A compute whose render is published
     /// waits for it in firmware only, as stock waits through the named prefix alone (g17/job.rs:
     /// 56-107, `ordering_firmware_sched_wait`, g17/queue/mod.rs:511-514).
-    fn crosses(&self, g: &QueueInner, cmd: &DecodedCmd) -> bool {
+    fn cross_hold(
+        &self,
+        g: &QueueInner,
+        cmd: &DecodedCmd,
+        lane: usize,
+        replay_from: Option<u64>,
+    ) -> Option<KeepReason> {
         if self.spec.is_classic() {
-            return false;
+            return None;
         }
-        if self.lane(cmd) == LANE_COMPUTE {
-            return ring::render_target(cmd).is_some_and(|t| t > g.renders_published);
+        if lane == LANE_COMPUTE {
+            return ring::render_target(cmd)
+                .filter(|&t| t > g.renders_published)
+                .map(|_| KeepReason::Barrier);
         }
-        let (ta_c, frag_c) = ring::render_compute_targets(cmd);
-        ta_c.max(frag_c).is_some_and(|t| t > g.computes_published)
+        render_compute_hold(cmd, g.computes_published, replay_from)
     }
 
     /// Plan the ring's commands in `span` (from, to) as kept (`KeepPlan`), each lane in its
@@ -12857,7 +12926,10 @@ impl Queue {
             ring::number(&mut cmd, &mut renders, &mut computes);
             let lane = self.lane(&cmd);
             let o = LANES - 1 - lane;
-            let after = if self.crosses(g, &cmd) && plan.held.get(o).copied().unwrap_or(false) {
+            // Already kept. The worker checks for replays when it takes this part.
+            let after = if plan.held.get(o).copied().unwrap_or(false)
+                && self.cross_hold(g, &cmd, lane, None).is_some()
+            {
                 plan.after_other(lane, g.newest_seq(o))
             } else {
                 None
@@ -15787,6 +15859,18 @@ mod kick_output_tests {
         slot.retire_hardirq(stamp, 1);
         Ok(shim::fence_is_signaled(point.raw())
             && shim::fence_error(failed.raw()) == EIO.to_errno())
+    }
+
+    #[test]
+    fn test_g17p_partial_replay_reselects_before_sleep() {
+        let gate = shim::fence_stub();
+        // c3 republished, c4 blocked. Revisit the render lane before sleeping on c4's gate.
+        assert!(matches!(blocked_next(Some(&gate), KeepReason::Replay, true), Next::Done));
+        // Without progress the gate wins, so a second pass cannot spin.
+        assert!(matches!(blocked_next(Some(&gate), KeepReason::Replay, false), Next::Wait(_)));
+        // A render that reached the dependent suffix yields directly to compute.
+        assert!(matches!(blocked_next(None, KeepReason::Replay, false), Next::Done));
+        assert!(matches!(blocked_next(None, KeepReason::Room, false), Next::Retry));
     }
 
     #[test]
