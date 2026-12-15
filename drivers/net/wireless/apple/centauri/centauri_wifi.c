@@ -13,6 +13,7 @@
 #include <linux/property.h>
 #include <linux/rtnetlink.h>
 #include <linux/seq_file.h>
+#include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
@@ -5690,6 +5691,7 @@ int centauri_wifi_resume(struct centauri *c)
 
 	if (!wifi)
 		return 0;
+	apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, false);
 	mutex_lock(&wifi->lock);
 	ret = alpha_resume_locked(wifi);
 #ifdef CONFIG_PM
@@ -5893,7 +5895,13 @@ int centauri_wifi_suspend(struct centauri *c)
 	 */
 	if (!pm_suspend_via_firmware() && !s2idle_wowlan)
 		return 0;
-	return centauri_wifi_suspend_alpha(c);
+	{
+		int ret = centauri_wifi_suspend_alpha(c);
+
+		if (!ret && pm_suspend_via_firmware() && centauri_wifi_wowlan_sleeping(c))
+			apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, true);
+		return ret;
+	}
 }
 
 void centauri_wifi_unregister(struct centauri *c)

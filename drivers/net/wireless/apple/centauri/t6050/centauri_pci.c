@@ -20,6 +20,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/reboot.h>
 #include <linux/sizes.h>
+#include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
 #include <linux/unaligned.h>
 
@@ -1514,6 +1515,7 @@ static int centauri_t6050_suspend(struct device *dev)
 			centauri_t6050_save_memswap(pdev, c->saved_memswap[0]);
 			centauri_t6050_save_memswap(fn1, c->saved_memswap[1]);
 			apple_pcie_t6050_sleep_keep_alive(pdev->bus->self);
+			apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, true);
 			c->keep_alive_pme = true;
 			c->firmware_kept = true;
 			dev_dbg(dev, "N1 kept alive for firmware sleep\n");
@@ -1630,6 +1632,7 @@ static int centauri_t6050_resume(struct device *dev)
 
 		c->firmware_kept = false;
 		c->control_sleep_sent = false;
+		apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, false);
 		pci_read_config_dword(pdev, PCI_VENDOR_ID, &id0);
 		if (fn1)
 			pci_read_config_dword(fn1, PCI_VENDOR_ID, &id1);
