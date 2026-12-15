@@ -158,6 +158,10 @@ void aurora_shim_timeline_arm(void *timeline, void *node,
 void aurora_shim_timeline_arm_syncobj(void *timeline, void *node,
 				      struct drm_syncobj *syncobj,
 				      struct dma_fence *fence, u64 point);
+void *aurora_shim_backlog_pool_alloc(void);
+void aurora_shim_backlog_pool_destroy(void *pool_ptr);
+void *aurora_shim_backlog_alloc_pooled(void *pool_ptr, void (*fn)(void *),
+				       void *ctx, u32 util_min);
 void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx, u32 util_min);
 void aurora_shim_backlog_kick(void *backlog);
 int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online);
@@ -1694,10 +1698,26 @@ struct aurora_backlog_wait {
 	struct aurora_backlog *b;
 };
 
+#define AURORA_BACKLOG_POOL_MAX 16
+
+struct aurora_backlog_pool_entry {
+	struct kthread_worker *worker;
+	u32 util_min;
+};
+
+struct aurora_backlog_pool {
+	struct mutex lock;
+	struct aurora_backlog_pool_entry entries[AURORA_BACKLOG_POOL_MAX];
+	unsigned int count;
+	bool draining;
+};
+
 struct aurora_backlog {
 	struct kthread_work work;
 	/* The worker; NULL once stopping. */
 	struct kthread_worker *worker;
+	struct aurora_backlog_pool *pool;
+	u32 util_min;
 	spinlock_t lock;
 	bool stopping;
 	/* One per lane of the queue's backlog, each waiting for its oldest kept part. */
@@ -1705,6 +1725,60 @@ struct aurora_backlog {
 	void (*fn)(void *);
 	void *ctx;
 };
+
+static void aurora_backlog_apply_uclamp(struct task_struct *task, u32 util_min)
+{
+#ifdef CONFIG_UCLAMP_TASK
+	u32 floor = min_t(u32, util_min, SCHED_CAPACITY_SCALE);
+
+	if (task->uclamp_req[UCLAMP_MIN].value != floor) {
+		struct sched_attr attr = {
+			.sched_policy = SCHED_FIFO,
+			.sched_priority = 1,
+			.sched_flags = SCHED_FLAG_KEEP_ALL |
+				       SCHED_FLAG_UTIL_CLAMP_MIN,
+			.sched_util_min = floor,
+		};
+
+		sched_setattr_nocheck(task, &attr);
+	}
+#else
+	(void)task;
+	(void)util_min;
+#endif
+}
+
+void *aurora_shim_backlog_pool_alloc(void)
+{
+	struct aurora_backlog_pool *pool = kzalloc(sizeof(*pool), GFP_KERNEL);
+
+	if (!pool)
+		return NULL;
+	mutex_init(&pool->lock);
+	return pool;
+}
+
+void aurora_shim_backlog_pool_destroy(void *pool_ptr)
+{
+	struct aurora_backlog_pool *pool = pool_ptr;
+	struct kthread_worker *to_destroy[AURORA_BACKLOG_POOL_MAX];
+	unsigned int i, n;
+
+	if (!pool)
+		return;
+	mutex_lock(&pool->lock);
+	pool->draining = true;
+	n = pool->count;
+	for (i = 0; i < n; i++)
+		to_destroy[i] = pool->entries[i].worker;
+	pool->count = 0;
+	mutex_unlock(&pool->lock);
+
+	for (i = 0; i < n; i++)
+		kthread_destroy_worker(to_destroy[i]);
+	mutex_destroy(&pool->lock);
+	kfree(pool);
+}
 
 static void aurora_backlog_work(struct kthread_work *work)
 {
@@ -1732,9 +1806,13 @@ static void aurora_backlog_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
 	atomic_set_release(&w->fired, 1);
 }
 
-void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx, u32 util_min)
+void *aurora_shim_backlog_alloc_pooled(void *pool_ptr, void (*fn)(void *),
+				       void *ctx, u32 util_min)
 {
+	struct aurora_backlog_pool *pool = pool_ptr;
 	struct aurora_backlog *b = kzalloc(sizeof(*b), GFP_KERNEL);
+	struct kthread_worker *worker = NULL;
+	u32 cur_util = 0;
 
 	if (!b)
 		return NULL;
@@ -1744,30 +1822,40 @@ void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx, u32 util_min)
 	kthread_init_work(&b->work, aurora_backlog_work);
 	b->fn = fn;
 	b->ctx = ctx;
+	b->pool = pool;
+	b->util_min = util_min;
+
+	if (pool) {
+		mutex_lock(&pool->lock);
+		if (!pool->draining && pool->count > 0) {
+			pool->count--;
+			worker = pool->entries[pool->count].worker;
+			cur_util = pool->entries[pool->count].util_min;
+		}
+		mutex_unlock(&pool->lock);
+	}
+
+	if (worker) {
+		b->worker = worker;
+		if (cur_util != util_min)
+			aurora_backlog_apply_uclamp(worker->task, util_min);
+		return b;
+	}
+
 	b->worker = kthread_create_worker(0, "aurora_backlog");
 	if (IS_ERR(b->worker)) {
 		kfree(b);
 		return NULL;
 	}
 	sched_set_fifo_low(b->worker->task);
-#ifdef CONFIG_UCLAMP_TASK
-	if (util_min > 0) {
-		u32 floor = min_t(u32, util_min, SCHED_CAPACITY_SCALE);
-
-		if (b->worker->task->uclamp_req[UCLAMP_MIN].value < floor) {
-			struct sched_attr attr = {
-				.sched_policy = SCHED_FIFO,
-				.sched_priority = 1,
-				.sched_flags = SCHED_FLAG_KEEP_ALL |
-					       SCHED_FLAG_UTIL_CLAMP_MIN,
-				.sched_util_min = floor,
-			};
-
-			sched_setattr_nocheck(b->worker->task, &attr);
-		}
-	}
-#endif
+	if (util_min > 0)
+		aurora_backlog_apply_uclamp(b->worker->task, util_min);
 	return b;
+}
+
+void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx, u32 util_min)
+{
+	return aurora_shim_backlog_alloc_pooled(NULL, fn, ctx, util_min);
 }
 
 /* Run @backlog's function soon, on its worker. */
@@ -1804,6 +1892,7 @@ bool aurora_shim_backlog_arm(void *backlog, u32 slot, struct dma_fence *fence)
 void aurora_shim_backlog_stop(void *backlog)
 {
 	struct aurora_backlog *b = backlog;
+	struct aurora_backlog_pool *pool = b->pool;
 	struct kthread_worker *worker;
 	unsigned long flags;
 	unsigned int i;
@@ -1823,8 +1912,21 @@ void aurora_shim_backlog_stop(void *backlog)
 		}
 	}
 	if (worker) {
+		bool recycled = false;
+
 		kthread_cancel_work_sync(&b->work);
-		kthread_destroy_worker(worker);
+		if (pool) {
+			mutex_lock(&pool->lock);
+			if (!pool->draining && pool->count < AURORA_BACKLOG_POOL_MAX) {
+				pool->entries[pool->count].worker = worker;
+				pool->entries[pool->count].util_min = b->util_min;
+				pool->count++;
+				recycled = true;
+			}
+			mutex_unlock(&pool->lock);
+		}
+		if (!recycled)
+			kthread_destroy_worker(worker);
 	}
 }
 

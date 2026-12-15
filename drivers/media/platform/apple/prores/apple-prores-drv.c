@@ -4036,6 +4036,8 @@ static int apr_probe(struct platform_device *pdev)
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, APPLE_M2M_VIDEO_NR);
 	if (ret)
 		apr_unbind(apr);
+	else
+		device_enable_async_suspend(&pdev->dev);
 	return ret;
 }
 
