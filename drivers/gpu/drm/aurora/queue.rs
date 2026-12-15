@@ -870,6 +870,17 @@ pub(crate) fn may_defer_doorbell(
     m5: bool, target_busy: bool, next: Option<&DecodedCmd>, ends_run: bool,
 ) -> bool { m5 && match next { Some(cmd) => target_busy && !cmd.has_timestamps, None => ends_run } }
 
+#[inline]
+pub(crate) const fn classic_needs_clustered_ta_barrier(
+    is_clustered: bool, render_in_flight: bool, prev_clustered_ta_target: u32,
+    ta_waited_prior_fs: bool, prev_fs_target: u32,
+) -> bool {
+    is_clustered
+        && render_in_flight
+        && prev_clustered_ta_target != 0
+        && !(ta_waited_prior_fs && prev_fs_target >= prev_clustered_ta_target)
+}
+
 pub(crate) fn may_defer_classic_doorbell(
     engine_busy: bool, is_compute: bool, is_first: bool, next: Option<&DecodedCmd>, ends_run: bool,
 ) -> bool {
@@ -6479,34 +6490,33 @@ impl Queue {
         let geo = ClassicGeometry::new(
             &cmd.render, acq.heap_gva, self.num_clusters, self.spec.gpu_gen,
         );
-                        let cl = if cmd::classic_cluster_eligible(
-                            &cmd.render,
-                            &geo,
-                            is_g15_abi,
-                            self.num_clusters,
-                        ) && acq.ct_gva != 0
-                            && acq.ct_meta_gva != 0
-                        {
-                            cmd::ClassicClusterLayout::new_for(
-                                &geo,
-                                acq.ct_gva,
-                                acq.ct_meta_gva,
-                                self.num_clusters,
-                                crate::vm::PB_HEAP_BYTES as u64,
-                            )
-                            .filter(|c| {
-                                c.ct_bytes <= acq.ct_bytes && c.meta_bytes <= acq.ct_meta_bytes
-                            })
-                        } else {
-                            None
-                        };
-                        if let Some(ref c) = cl {
-                            if let Some(rp) = st.pipe.pool.as_deref() {
-                                let _ = rp.prepare_ct_meta(rslot, c.meta_bytes);
-                            }
-                        }
+        let cl_mode = shim::classic_vertex_clustering();
+        let cl = if cmd::classic_cluster_eligible(
+            &cmd.render, &geo, is_g15_abi, self.num_clusters, cl_mode,
+        ) && acq.ct_gva != 0
+            && acq.ct_meta_gva != 0
+        {
+            cmd::ClassicClusterLayout::new_for(
+                &geo, acq.ct_gva, acq.ct_meta_gva, self.num_clusters,
+                crate::vm::PB_HEAP_BYTES as u64,
+            )
+            .filter(|c| c.ct_bytes <= acq.ct_bytes && c.meta_bytes <= acq.ct_meta_bytes)
+        } else {
+            None
+        };
+        if let Some(ref c) = cl {
+            if let Some(rp) = st.pipe.pool.as_deref() {
+                let _ = rp.prepare_ct_meta(rslot, c.meta_bytes);
+            }
+        }
         let pipe: &mut crate::fw::ClassicRenderPipe = &mut st.pipe;
-        if reset_changed { pipe.slot_target = [0; CLASSIC_RENDER_SLOTS]; }
+        if reset_changed {
+            pipe.slot_target = [0; CLASSIC_RENDER_SLOTS];
+            pipe.last_clustered_ta_target = 0;
+        } else if !render_in_flight {
+            pipe.last_clustered_ta_target = 0;
+        }
+        let prev_clustered_ta_target = pipe.last_clustered_ta_target;
         let rg = &pipe.rgraph;
         let rw = &pipe.rwork;
         let mark = RenderMark {
@@ -6520,6 +6530,9 @@ impl Queue {
         let draw_uuid = self.fw.classic_next_draw_uuid();
         pipe.submitted = pipe.submitted.wrapping_add(1);
         pipe.last_target = target_stamp;
+        if cl.is_some() {
+            pipe.last_clustered_ta_target = target_stamp;
+        }
         pipe.last_rgen = prepared_rgen;
         g.published_render(cmd, mark);
         let rw_off = rslot * CL_R_WORK_SLOT_STRIDE;
@@ -6614,6 +6627,7 @@ impl Queue {
                 push_classic_ring(rg.cpu, CL_R_TA_RING_OFF, &mut ta_head, acq.scene_fw + 0x300);
             }
         }
+        let mut ta_waited_prior_fs = false;
         if !acq.init_buffer && render_in_flight
             && cmd.render.ta_prior_render != 0 && prev_submitted > 0 && prev_fs_target != 0 {
             // SAFETY: `ta_bar_off + 0x40 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
@@ -6621,6 +6635,24 @@ impl Queue {
                 push_classic_barrier(
                     rw, ta_bar_off, rg.cpu, CL_R_TA_RING_OFF, &mut ta_head,
                     rrefs.fw_stamp[1], prev_fs_target, pipe.fs_event_id, target_stamp, initbm_live,
+                );
+            }
+            ta_waited_prior_fs = true;
+        }
+        if !acq.init_buffer
+            && classic_needs_clustered_ta_barrier(
+                cl.is_some(), render_in_flight, prev_clustered_ta_target, ta_waited_prior_fs,
+                prev_fs_target,
+            )
+        {
+            // Serialize clustered TAs on the shared per-pool CT buffer while keeping TA(N+1)
+            // overlapped with FS(N).
+            // SAFETY: `ta_bar_off + 0xc0 <= CL_R_WORK_TOTAL_BYTES`; TA ring has 256 entries.
+            unsafe {
+                push_classic_barrier(
+                    rw, ta_bar_off + 0x80, rg.cpu, CL_R_TA_RING_OFF, &mut ta_head,
+                    rrefs.fw_stamp[0], prev_clustered_ta_target, pipe.ta_event_id, target_stamp,
+                    initbm_live,
                 );
             }
         }

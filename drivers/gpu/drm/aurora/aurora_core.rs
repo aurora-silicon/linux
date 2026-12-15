@@ -7609,19 +7609,32 @@ mod tests {
         pkt.utile_width_px = 32;
         pkt.utile_height_px = 32;
         let geo = cmd::ClassicGeometry::new(&pkt, 0x70_2001_0000, 2, 15);
-        assert!(cmd::classic_cluster_eligible(&pkt, &geo, true, 2));
-        assert!(cmd::classic_cluster_eligible(&pkt, &geo, true, 4));
-        assert!(!cmd::classic_cluster_eligible(&pkt, &geo, true, 1));
-        assert!(!cmd::classic_cluster_eligible(&pkt, &geo, false, 2));
+        assert!(cmd::classic_cluster_eligible(&pkt, &geo, true, 2, 1));
+        assert!(cmd::classic_cluster_eligible(&pkt, &geo, true, 4, 1));
+        assert!(!cmd::classic_cluster_eligible(&pkt, &geo, true, 2, 0));
+        assert!(!cmd::classic_cluster_eligible(&pkt, &geo, true, 1, 1));
+        assert!(!cmd::classic_cluster_eligible(&pkt, &geo, false, 2, 1));
+
+        let mut pkt_16 = pkt;
+        pkt_16.utile_width_px = 16;
+        let geo_16 = cmd::ClassicGeometry::new(&pkt_16, 0x70_2001_0000, 2, 15);
+        assert!(!cmd::classic_cluster_eligible(&pkt_16, &geo_16, true, 2, 1));
+        assert!(cmd::classic_cluster_eligible(&pkt_16, &geo_16, true, 2, 2));
+
+        let mut pkt_msaa = pkt;
+        pkt_msaa.samples = 4;
+        let geo_msaa = cmd::ClassicGeometry::new(&pkt_msaa, 0x70_2001_0000, 2, 15);
+        assert!(!cmd::classic_cluster_eligible(&pkt_msaa, &geo_msaa, true, 2, 2));
+        assert!(cmd::classic_cluster_eligible(&pkt_msaa, &geo_msaa, true, 2, 3));
 
         let mut pkt_few = pkt;
         pkt_few.render_flags = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES;
-        assert!(!cmd::classic_cluster_eligible(&pkt_few, &geo, true, 2));
+        assert!(!cmd::classic_cluster_eligible(&pkt_few, &geo, true, 2, 3));
 
         let mut pkt_nocl = pkt;
         pkt_nocl.render_flags =
             uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
-        assert!(!cmd::classic_cluster_eligible(&pkt_nocl, &geo, true, 2));
+        assert!(!cmd::classic_cluster_eligible(&pkt_nocl, &geo, true, 2, 3));
 
         let cl = ok!(cmd::ClassicClusterLayout::new_for(
             &geo,
@@ -7631,9 +7644,24 @@ mod tests {
             vm::PB_HEAP_BYTES as u64,
         )
         .ok_or(EINVAL));
-        eqs!(cl.segment_control => 0x0020_0440, cl.segment_index => 4, cl.pb_pages => 0x3c);
+        eqs!(
+            cl.segment_control => 0x0020_0440,
+            cl.segment_index => 4,
+            cl.pb_pages => 0x3c,
+            cl.m1 - cl.m4 => 0x1c00,
+            vm::CLASSIC_CT_PTE => uat::PTE_GPU_CACHED_RW
+        );
         assert!(cl.ct_bytes <= vm::CLASSIC_CT_BYTES as u64);
         assert!(cl.meta_bytes <= cmd::CLASSIC_CT_META_2C_BYTES as u64);
+        checks!(
+            queue::classic_needs_clustered_ta_barrier(true, true, 0x100, false, 0),
+            !queue::classic_needs_clustered_ta_barrier(true, false, 0x100, false, 0),
+            !queue::classic_needs_clustered_ta_barrier(false, true, 0x100, false, 0),
+            !queue::classic_needs_clustered_ta_barrier(true, true, 0, false, 0),
+            !queue::classic_needs_clustered_ta_barrier(true, true, 0x100, true, 0x100),
+            !queue::classic_needs_clustered_ta_barrier(true, true, 0x100, true, 0x200),
+            queue::classic_needs_clustered_ta_barrier(true, true, 0x200, true, 0x100)
+        );
 
         let cl4 = ok!(cmd::ClassicClusterLayout::new_for(
             &geo,

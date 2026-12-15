@@ -31,8 +31,8 @@ use crate::gem::{self, AuroraBo};
 use crate::shim::{self, PinnedPages};
 use crate::target::{target_arena_end, target_arena_start, VaArena};
 use crate::uat::{
-    encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO, PTE_GPU_FW_SHARED_RW,
-    PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW, PTE_NG,
+    encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO, PTE_GPU_CACHED_RW,
+    PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW, PTE_NG,
 };
 
 const DEFAULT_KERNEL_HOLE_START: u64 = 0x70_0000_0000;
@@ -73,6 +73,7 @@ const PB_HEAP_GVA: u64 = 0x70_c000_0000;
 /// (`0x70_8000_0000..0x70_8100_0000`, between SCS compute pools and SCS compute records).
 const CLASSIC_CT_GVA: u64 = 0x70_8000_0000;
 pub(crate) const CLASSIC_CT_BYTES: usize = 0x0100_0000;
+pub(crate) const CLASSIC_CT_PTE: u64 = PTE_GPU_CACHED_RW;
 const CLASSIC_CT_RANGE: (u64, u64) = (CLASSIC_CT_GVA, CLASSIC_CT_BYTES as u64);
 const R_POOL_GVA: u64 = 0x70_1000_0000;
 const R_STATE_GVA: u64 = 0x70_1200_0000;
@@ -325,7 +326,7 @@ impl ClassicRenderPool {
     }
 
     /// Zeroes any bytes dirtied by a previous clustered render on pass slot `rslot` and records
-    /// `next_dirty` bytes for the upcoming clustered render.
+    /// `next_dirty` bytes for the upcoming clustered render without sleeping under locks.
     pub(crate) fn prepare_ct_meta(&self, rslot: usize, next_dirty: u64) -> Result {
         let sidx = rslot % CLASSIC_RENDER_SLOTS;
         let prev = self.ct_meta_dirty[sidx].swap(next_dirty, Ordering::AcqRel);
@@ -334,7 +335,14 @@ impl ClassicRenderPool {
                 if let Some(ref ct_meta) = sl.ct_meta {
                     let len = (prev as usize).min(sl.ct_meta_bytes);
                     if len > 0 {
-                        ct_meta.zero(0, len)?;
+                        if let Some(cpu) = ct_meta.cpu() {
+                            // SAFETY: `len <= sl.ct_meta_bytes <= ct_meta.size()` and `cpu` is a
+                            // live WC vmap owned by `sl.ct_meta`; slot `sidx` is retired/exclusive.
+                            unsafe { core::ptr::write_bytes(cpu, 0, len); }
+                            shim::dsb_sy();
+                        } else {
+                            ct_meta.zero(0, len)?;
+                        }
                     }
                 }
             }
@@ -2598,11 +2606,23 @@ impl Vm {
                     Self::map_within(&mut g.pt, span, base_va, pages)?;
                 }
                 if let Some(ref ct_meta) = sl.ct_meta {
-                    Self::map_within(&mut g.pt, span, sl.ct_meta_gva, ct_meta.pages())?;
+                    Self::map_within_attr(
+                        &mut g.pt,
+                        span,
+                        sl.ct_meta_gva,
+                        ct_meta.pages(),
+                        CLASSIC_CT_PTE,
+                    )?;
                 }
             }
             if let Some(ref ct) = rp.ct {
-                Self::map_within(&mut g.pt, CLASSIC_CT_RANGE, CLASSIC_CT_GVA, ct.pages())?;
+                Self::map_within_attr(
+                    &mut g.pt,
+                    CLASSIC_CT_RANGE,
+                    CLASSIC_CT_GVA,
+                    ct.pages(),
+                    CLASSIC_CT_PTE,
+                )?;
             }
             Ok(g.binding.asid())
         })();
@@ -2979,7 +2999,7 @@ impl Vm {
             let aux = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[4])?;
             let scene_list = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[5])?;
             let ct_meta = if ct_meta_cap > 0 {
-                Some(PinnedPages::new(dev, ct_meta_cap)?)
+                Some(PinnedPages::new_mapped(dev, ct_meta_cap)?)
             } else {
                 None
             };
@@ -3116,13 +3136,19 @@ impl Vm {
         self.free_reclaimed_l3(&mut freed_l3);
     }
 
-    fn map_within(pt: &mut PgTable, (r_va, r_size): (u64, u64), va: u64, pages: &[u64]) -> Result {
+    fn map_within_attr(
+        pt: &mut PgTable, (r_va, r_size): (u64, u64), va: u64, pages: &[u64], attr: u64,
+    ) -> Result {
         let span = (pages.len() as u64).checked_mul(PAGE_SIZE as u64).ok_or(EINVAL)?;
         let end = va.checked_add(span).ok_or(EINVAL)?;
         if va < r_va || end > r_va.saturating_add(r_size) {
             return Err(EINVAL);
         }
-        pt.map_fw_pages(va, pages, PTE_GPU_SHARED_RW)
+        pt.map_fw_pages(va, pages, attr)
+    }
+
+    fn map_within(pt: &mut PgTable, range: (u64, u64), va: u64, pages: &[u64]) -> Result {
+        Self::map_within_attr(pt, range, va, pages, PTE_GPU_SHARED_RW)
     }
 
     fn unmap_classic_render_ranges(&self) {

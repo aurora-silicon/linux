@@ -166,6 +166,7 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) submitted: u64,
     pub(crate) stamp_base: u64,
     pub(crate) last_target: u32,
+    pub(crate) last_clustered_ta_target: u32,
     pub(crate) last_rgen: u64,
     pub(crate) slot_target: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
     pub(crate) slot_ta_head: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
@@ -7857,7 +7858,8 @@ impl Firmware {
             Ok(KBox::new(
                 ClassicRenderPipe {
                     pair_id, ta_event_id, fs_event_id, rgraph, rwork, rwork_gva, ta_head: 0,
-                    fs_head: 0, submitted: 0, stamp_base: 0, last_target: 0, last_rgen: 0,
+                    fs_head: 0, submitted: 0, stamp_base: 0, last_target: 0,
+                    last_clustered_ta_target: 0, last_rgen: 0,
                     slot_target: [0; crate::vm::CLASSIC_RENDER_SLOTS],
                     slot_ta_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
                     slot_fs_head: [0; crate::vm::CLASSIC_RENDER_SLOTS], registered: false,

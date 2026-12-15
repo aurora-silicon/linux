@@ -24,6 +24,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
@@ -4493,6 +4494,18 @@ static void aurora_stage_a_sysfs_remove(struct device *dev, void *data)
 void aurora_shim_stage_a_sysfs_unregister(struct device *dev)
 {
 	devres_release(dev, aurora_stage_a_sysfs_remove, NULL, NULL);
+}
+
+unsigned int aurora_shim_classic_vertex_clustering(void);
+
+static unsigned int classic_vertex_clustering = 1;
+module_param(classic_vertex_clustering, uint, 0644);
+MODULE_PARM_DESC(classic_vertex_clustering,
+		 "Classic G15S/G15C multi-cluster vertex tiling (0=off, 1=32x32 1x, 2=all 1x utiles, 3=all single-layer)");
+
+unsigned int aurora_shim_classic_vertex_clustering(void)
+{
+	return READ_ONCE(classic_vertex_clustering);
 }
 
 int aurora_shim_stage_a_sysfs_register(struct device *dev, void *ctx,

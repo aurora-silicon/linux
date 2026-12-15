@@ -1205,7 +1205,8 @@ impl ClassicClusterLayout {
         num_clusters: u32,
         pb_heap_bytes: u64,
     ) -> Option<Self> {
-        const CLUSTER_M4_MIN: u64 = 0x8 * 128;
+        // Minimum M4 (0x16c41/0x1ca40) metadata size matching macOS (covers partial renders).
+        const CLUSTER_M4_MIN: u64 = 0x1c00;
         const CLUSTER_4C_M2_SIZE: u64 = 0x1180;
         const CLUSTER_4C_M3_SIZE: u64 = 0x2800;
         const CLUSTER_4C_M4_MIN: u64 = 0x10 * 128;
@@ -1256,24 +1257,35 @@ impl ClassicClusterLayout {
     }
 }
 
-/// Clustered TA eligibility for multi-cluster Classic G15 GPUs: 1 layer, 1 sample, 32x32 utiles
-/// (`utile_config == 0xa000`), excluding `NO_VERTEX_CLUSTERING` and `FEW_PRIMITIVES` (which sets
-/// `ISP_CONTROL` bit 0 and is hardware-incompatible with clustered tilemaps).
+/// Clustered TA eligibility for multi-cluster Classic G15 GPUs, gated by `mode`:
+/// `0` = disabled, `1` = 1 layer / 1 sample / 32x32 utiles (`utile_config == 0xa000`),
+/// `2` = 1 layer / 1 sample / any utile size, `3` = 1 layer / any utile and sample count.
+/// Always excludes `NO_VERTEX_CLUSTERING` and `FEW_PRIMITIVES` (hardware-incompatible with
+/// clustered tilemaps).
 #[inline]
 pub(crate) fn classic_cluster_eligible(
     pkt: &uapi::drm_aurora_pkt_render,
     geo: &ClassicGeometry,
     is_g15s: bool,
     num_clusters: u32,
+    mode: u32,
 ) -> bool {
     const EXCLUDE_FLAGS: u32 = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING
         | uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES;
-    is_g15s
-        && num_clusters > 1
-        && ClassicClusterLayout::cluster_control(num_clusters).is_some()
-        && pkt.layers == 1
-        && geo.utile_config == 0xa000
-        && (pkt.render_flags & EXCLUDE_FLAGS) == 0
+    if mode == 0
+        || !is_g15s
+        || num_clusters <= 1
+        || ClassicClusterLayout::cluster_control(num_clusters).is_none()
+        || pkt.layers != 1
+        || (pkt.render_flags & EXCLUDE_FLAGS) != 0
+    {
+        return false;
+    }
+    match mode {
+        1 => geo.utile_config == 0xa000,
+        2 => pkt.samples == 1,
+        _ => true,
+    }
 }
 
 pub(crate) fn encode_classic_scene(
