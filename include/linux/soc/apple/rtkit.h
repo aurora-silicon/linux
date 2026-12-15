@@ -83,6 +83,9 @@ struct apple_rtkit_inherited_buffer {
  */
 #define APPLE_RTKIT_RECV_EARLY_RAW		BIT(5)
 
+/* Host buffer replies carry the low bits of a sign-extended device VA. */
+#define APPLE_RTKIT_SIGNED_IOVA			BIT(6)
+
 /*
  * Struct to represent implementation-specific RTKit operations.
  *
@@ -541,6 +544,9 @@ int apple_rtkit_start_ep(struct apple_rtkit *rtk, u8 endpoint);
 /*
  * Interrupts off, one CPU: between begin and end, send @msg on @ep and poll for an answer on it
  * with (word & @mask) == @want; and the AP's IDLE alone, its CPU left running.
+ * Echoes the co-processor is owed while its receive FIFO is full are queued and sent,
+ * oldest first, from the wait, which only succeeds once none is owed; one that is
+ * lost fails it with -ENOSPC or the send's error.
  */
 void apple_rtkit_polled_begin(struct apple_rtkit *rtk);
 void apple_rtkit_polled_end(struct apple_rtkit *rtk);

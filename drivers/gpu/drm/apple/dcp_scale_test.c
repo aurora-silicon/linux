@@ -579,6 +579,84 @@ static void scale_overflow_and_degenerate_inputs(struct kunit *test)
 							 DCP_SCALE_MAX_SYNTH_MODES), 0U);
 }
 
+static void scale_underscan(struct kunit *test)
+{
+	struct dcp_scale_viewport vp = { 0, 0, 3840, 2160 };
+	struct dcp_scale_limits lim = dcp_scale_limits_init(0, 1920, 1080);
+	struct dcp_rect dst, full, src;
+	u32 virt;
+
+	/* The borders asked for, or 1/32 and 16 pixels, up to 1/8 per side. */
+	KUNIT_EXPECT_EQ(test, dcp_scale_underscan_border(3840, 128), 128U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_underscan_border(3840, 0), 136U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_underscan_border(640, 128), 80U);
+
+	/* A full screen picture gets the borders, and its corners map to theirs. */
+	KUNIT_EXPECT_EQ(test, dcp_scale_inset_viewport(&vp, 3840, 2160, 128, 108), 0);
+	KUNIT_EXPECT_EQ(test, vp.x, 128U);
+	KUNIT_EXPECT_EQ(test, vp.y, 108U);
+	KUNIT_EXPECT_EQ(test, vp.w, 3584U);
+	KUNIT_EXPECT_EQ(test, vp.h, 1944U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_map_dst_rect(&vp, 3840, 2160, 1920, 1080,
+						     3840, 2160, &dst), 0);
+	KUNIT_EXPECT_EQ(test, dst.x, 1920U);
+	KUNIT_EXPECT_EQ(test, dst.y, 1080U);
+	KUNIT_EXPECT_EQ(test, dst.x + dst.w, 3712U);
+	KUNIT_EXPECT_EQ(test, dst.y + dst.h, 2052U);
+
+	/* A pillarboxed picture keeps its place inside the smaller area. */
+	vp = (struct dcp_scale_viewport){ 480, 0, 2880, 2160 };
+	KUNIT_EXPECT_EQ(test, dcp_scale_inset_viewport(&vp, 3840, 2160, 120, 0), 0);
+	KUNIT_EXPECT_EQ(test, vp.x, 570U);
+	KUNIT_EXPECT_EQ(test, vp.w, 2700U);
+	KUNIT_EXPECT_EQ(test, vp.h, 2160U);
+
+	/* A picture at the smallest scale already gets no borders. */
+	KUNIT_EXPECT_EQ(test, dcp_scale_limit_border(3840, 1920, 1920, 76), 0U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_limit_border(3840, 3840, 3840, 128), 128U);
+	for (virt = 1920; virt <= 3840; virt++) {
+		u32 b = dcp_scale_limit_border(virt, 1440, 1920, 128);
+
+		vp = (struct dcp_scale_viewport){ 240, 0, 1440, 1080 };
+		KUNIT_ASSERT_EQ(test, dcp_scale_inset_viewport(&vp, 1920, 1080, b, 0), 0);
+		if (virt <= 2880)
+			KUNIT_ASSERT_TRUE(test, vp.w * 2 >= virt);
+	}
+
+	/* The smallest plane keeps its size, on the display. */
+	src = (struct dcp_rect){ .w = 32, .h = 32 };
+	full = (struct dcp_rect){ .x = 1888, .y = 100, .w = 32, .h = 32 };
+	dst = (struct dcp_rect){ .x = 1900, .y = 100, .w = 29, .h = 29 };
+	dcp_scale_keep_min_dst(&dst, &src, &full, 1920, 1080);
+	KUNIT_EXPECT_EQ(test, dst.x, 1888U);
+	KUNIT_EXPECT_EQ(test, dst.y, 100U);
+	KUNIT_EXPECT_EQ(test, dst.w, 32U);
+	KUNIT_EXPECT_EQ(test, dst.h, 32U);
+
+	/* A plane at half its source size already keeps that size too. */
+	src = (struct dcp_rect){ .w = 640, .h = 360 };
+	full = (struct dcp_rect){ .x = 0, .y = 0, .w = 320, .h = 180 };
+	dst = (struct dcp_rect){ .x = 76, .y = 49, .w = 295, .h = 164 };
+	dcp_scale_keep_min_dst(&dst, &src, &full, 1920, 1080);
+	KUNIT_EXPECT_EQ(test, dst.w, 320U);
+	KUNIT_EXPECT_EQ(test, dst.h, 180U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_validate_hw_rect(&src, &dst, 1920, 1080, &lim), 0);
+
+	/* An upscaled plane is free to shrink. */
+	src = (struct dcp_rect){ .w = 320, .h = 180 };
+	dst = (struct dcp_rect){ .x = 76, .y = 49, .w = 295, .h = 164 };
+	dcp_scale_keep_min_dst(&dst, &src, &full, 1920, 1080);
+	KUNIT_EXPECT_EQ(test, dst.w, 295U);
+	KUNIT_EXPECT_EQ(test, dst.h, 164U);
+
+	/* No borders change nothing; borders that leave no picture are refused. */
+	vp = (struct dcp_scale_viewport){ 0, 0, 1920, 1080 };
+	KUNIT_EXPECT_EQ(test, dcp_scale_inset_viewport(&vp, 1920, 1080, 0, 0), 0);
+	KUNIT_EXPECT_EQ(test, vp.w, 1920U);
+	KUNIT_EXPECT_EQ(test, dcp_scale_inset_viewport(&vp, 1920, 1080, 960, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, dcp_scale_inset_viewport(&vp, 1280, 1080, 0, 0), -EINVAL);
+}
+
 static struct kunit_case dcp_scale_cases[] = {
 	KUNIT_CASE(scale_limits_derivation),
 	KUNIT_CASE(scale_viewport_modes_and_snap),
@@ -587,6 +665,7 @@ static struct kunit_case dcp_scale_cases[] = {
 	KUNIT_CASE(scale_build_mode_timings),
 	KUNIT_CASE(scale_synth_universal_displays),
 	KUNIT_CASE(scale_overflow_and_degenerate_inputs),
+	KUNIT_CASE(scale_underscan),
 	{}
 };
 
