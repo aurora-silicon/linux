@@ -1025,6 +1025,11 @@ impl SepData {
     /// by `stac_event_lock` so transitions and side effects cannot reorder.
     pub(crate) fn stac_ta_event(&self, first: Event) {
         let _ev_guard = self.stac_event_lock.lock();
+        // An older online exchange can finish after suspend preparation
+        // marked us offline. Only the post-sleep report may restore service.
+        if first == Event::ServiceOnline && self.suspending.load(Relaxed) {
+            return;
+        }
         let mut next = Some(first);
         while let Some(ev) = next.take() {
             let (actions, state) = {

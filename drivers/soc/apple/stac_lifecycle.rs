@@ -193,9 +193,10 @@ impl Lifecycle {
         let mut out = Actions::default();
         match ev {
             Event::ServiceOnline => {
-                self.not_ready(&mut out);
-                if self.state == State::Grace {
-                    out.push(Action::CancelGrace);
+                // Only an offline transition invalidates the service session.
+                // A repeated online report must not tear down a live reader.
+                if self.online {
+                    return out;
                 }
                 self.online = true;
                 // A new enclave session has no channel to any keyboard.
@@ -484,6 +485,29 @@ mod tests {
         assert_eq!(
             &acts(&mut l, Event::PairingState { paired: true, authorized: true })[..],
             &[Action::BeginSession(KB)]
+        );
+    }
+
+    #[test]
+    fn repeat_online_after_wake_keeps_the_reconnected_keyboard() {
+        let mut l = Lifecycle::new();
+        acts(&mut l, Event::ServiceOnline);
+        up(&mut l, N1);
+        acts(&mut l, Event::ServiceOffline);
+        assert_eq!(&acts(&mut l, Event::ServiceOnline)[..], &[Action::Identify]);
+        acts(&mut l, Event::Identified(KB, N1));
+        acts(&mut l, Event::PairingState { paired: true, authorized: true });
+        acts(&mut l, Event::SessionReady);
+        acts(&mut l, Event::Connected);
+        assert!(l.ready());
+
+        // The notifier can run after thawed work has restored the session.
+        assert!(acts(&mut l, Event::ServiceOnline).is_empty());
+        assert!(l.ready());
+        assert_eq!(l.session_nonce, Some(N1));
+        assert_eq!(
+            &acts(&mut l, Event::ServiceOffline)[..],
+            &[Action::BiometricReady(KB, false)]
         );
     }
 
