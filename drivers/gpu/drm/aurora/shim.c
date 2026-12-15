@@ -4263,6 +4263,21 @@ static int aurora_sleep_commit_error(const struct aurora_sleep_commit *c)
 	return c->idle_ret[0] ?: c->idle_ret[1] ?: c->request_ret ?: c->lower_ret;
 }
 
+static bool aurora_sleep_mmio_valid(u32 val)
+{
+	return val != U32_MAX;
+}
+
+static bool aurora_sleep_ps_lowered(u32 val, bool allow_busy)
+{
+	if (!aurora_sleep_mmio_valid(val))
+		return false;
+	if (FIELD_GET(AURORA_PS_ACTUAL, val) || FIELD_GET(AURORA_PS_TARGET, val) ||
+	    (val & AURORA_PS_AUTO_ENABLE))
+		return false;
+	return allow_busy || !(val & AURORA_PS_BUSY);
+}
+
 #if IS_ENABLED(CONFIG_DRM_AURORA_KUNIT_TEST)
 static void aurora_sleep_commit_error_test(struct kunit *test)
 {
@@ -4291,9 +4306,27 @@ static void aurora_sleep_topology_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, aurora_sleep_topology_supported(false, 1, -ENOENT));
 }
 
+static void aurora_sleep_readback_guard_test(struct kunit *test)
+{
+	KUNIT_EXPECT_FALSE(test, aurora_sleep_mmio_valid(U32_MAX));
+	KUNIT_EXPECT_TRUE(test, aurora_sleep_mmio_valid(0));
+	KUNIT_EXPECT_TRUE(test, aurora_sleep_mmio_valid(AURORA_ASC_CPU_RUN));
+
+	KUNIT_EXPECT_FALSE(test, aurora_sleep_ps_lowered(U32_MAX, true));
+	KUNIT_EXPECT_FALSE(test, aurora_sleep_ps_lowered(U32_MAX, false));
+	KUNIT_EXPECT_FALSE(test, aurora_sleep_ps_lowered(AURORA_PS_AUTO_ENABLE, true));
+	KUNIT_EXPECT_FALSE(test, aurora_sleep_ps_lowered(AURORA_PS_ACTUAL, true));
+	KUNIT_EXPECT_FALSE(test, aurora_sleep_ps_lowered(AURORA_PS_TARGET, true));
+	KUNIT_EXPECT_TRUE(test, aurora_sleep_ps_lowered(AURORA_PS_BUSY, true));
+	KUNIT_EXPECT_FALSE(test, aurora_sleep_ps_lowered(AURORA_PS_BUSY, false));
+	KUNIT_EXPECT_TRUE(test, aurora_sleep_ps_lowered(0x0f002100, true));
+	KUNIT_EXPECT_TRUE(test, aurora_sleep_ps_lowered(0x0f002100, false));
+}
+
 static struct kunit_case aurora_sleep_cases[] = {
 	KUNIT_CASE(aurora_sleep_topology_test),
 	KUNIT_CASE(aurora_sleep_commit_error_test),
+	KUNIT_CASE(aurora_sleep_readback_guard_test),
 	{}
 };
 
@@ -4309,7 +4342,7 @@ static int aurora_sleep_commit_stop(void *data)
 {
 	struct aurora_sleep_commit *c = data;
 	unsigned int i;
-	u32 val;
+	u32 val, ctrl;
 
 	c->ran = true;
 	for (i = 0; i < c->count; i++)
@@ -4318,46 +4351,75 @@ static int aurora_sleep_commit_stop(void *data)
 	for (i = 0; i < c->count; i++) {
 		c->status[i] = readl(c->cpu[i] + AURORA_ASC_CPU_STATUS);
 		apple_rtkit_mailbox_recv_off(c->peer[i].rtk);
-		if (c->peer[i].mbox)
+		if (c->peer[i].mbox) {
 			apple_mbox_ascwrap_v6_stop_cpu_atomic(c->peer[i].mbox);
-		else
-			writel(readl(c->cpu[i]) & ~AURORA_ASC_CPU_RUN, c->cpu[i]);
-		if ((readl(c->cpu[i]) & AURORA_ASC_CPU_RUN) && !c->idle_ret[i])
+		} else {
+			ctrl = readl(c->cpu[i]);
+			if (!aurora_sleep_mmio_valid(c->status[i]) ||
+			    !aurora_sleep_mmio_valid(ctrl)) {
+				if (!c->idle_ret[i])
+					c->idle_ret[i] = -EIO;
+				continue;
+			}
+			writel(ctrl & ~AURORA_ASC_CPU_RUN, c->cpu[i]);
+		}
+		ctrl = readl(c->cpu[i]);
+		if ((!aurora_sleep_mmio_valid(ctrl) || (ctrl & AURORA_ASC_CPU_RUN)) &&
+		    !c->idle_ret[i])
 			c->idle_ret[i] = -EIO;
-		if (!i && c->gating)
-			writel(readl(c->gating) | BIT(2), c->gating);
+		if (!i && c->gating) {
+			val = readl(c->gating);
+			if (!aurora_sleep_mmio_valid(val)) {
+				if (!c->idle_ret[i])
+					c->idle_ret[i] = -EIO;
+			} else {
+				writel(val | BIT(2), c->gating);
+			}
+		}
 	}
 	if (c->request)
 		c->request_ret = apple_pmp_report_entry_withdraw_polled(c->request);
 
 	val = readl(c->ps);
 	c->saved = val;
+	if (!aurora_sleep_mmio_valid(val)) {
+		c->lower_ret = -EIO;
+		return aurora_sleep_commit_error(c);
+	}
 	writel(val & ~(AURORA_PS_AUTO_ENABLE | AURORA_PS_BUSY | AURORA_PS_FLAGS), c->ps);
 	if (c->bridge) {
-		writel(readl(c->bridge) & ~BIT(0), c->bridge);
-		writel(readl(c->bridge + 4) & ~BIT(0), c->bridge + 4);
+		u32 b0 = readl(c->bridge);
+		u32 b1 = readl(c->bridge + 4);
+
+		if (!aurora_sleep_mmio_valid(b0) || !aurora_sleep_mmio_valid(b1)) {
+			c->lower_ret = -EIO;
+			return aurora_sleep_commit_error(c);
+		}
+		writel(b0 & ~BIT(0), c->bridge);
+		writel(b1 & ~BIT(0), c->bridge + 4);
 	}
 	val = readl(c->ps);
+	if (!aurora_sleep_mmio_valid(val)) {
+		c->lower_ret = -EIO;
+		return aurora_sleep_commit_error(c);
+	}
 	writel((val & ~(AURORA_PS_AUTO_ENABLE | AURORA_PS_BUSY |
 			AURORA_PS_FLAGS | AURORA_PS_TARGET)) |
 	       AURORA_PS_FLAGS, c->ps);
 	if (!c->bridge) {
 		c->lower_ret = readl_poll_timeout_atomic(c->ps, c->lowered,
-							 !FIELD_GET(AURORA_PS_ACTUAL, c->lowered) &&
-							 !FIELD_GET(AURORA_PS_TARGET, c->lowered) &&
-							 !(c->lowered & AURORA_PS_AUTO_ENABLE),
+							 aurora_sleep_ps_lowered(c->lowered, true),
 							 10, AURORA_PS_TIMEOUT_US);
 		if (!c->lower_ret && (c->lowered & AURORA_PS_BUSY)) {
 			/* T8132 GFX reaches off (ACTUAL=0) with BUSY latched (0xf002800). */
 			if (readl_poll_timeout_atomic(c->ps, c->lowered,
-						      !(c->lowered & AURORA_PS_BUSY),
+						      aurora_sleep_ps_lowered(c->lowered, false),
 						      10, AURORA_PS_BUSY_SETTLE_US))
 				c->lower_busy_latched = true;
 		}
 	} else {
 		c->lower_ret = readl_poll_timeout_atomic(c->ps, c->lowered,
-							 !FIELD_GET(AURORA_PS_ACTUAL, c->lowered) &&
-							 !(c->lowered & AURORA_PS_BUSY),
+							 aurora_sleep_ps_lowered(c->lowered, false),
 							 10, AURORA_PS_TIMEOUT_US);
 	}
 	return aurora_sleep_commit_error(c);
