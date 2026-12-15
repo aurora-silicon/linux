@@ -35,7 +35,7 @@ use crate::shim::{self, PinnedPages};
 use crate::target::{target_arena_end, target_arena_start, VaArena};
 use crate::uat::{
     encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO, PTE_GPU_FW_SHARED_RW,
-    PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW,
+    PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW, PTE_NG,
 };
 
 const DEFAULT_KERNEL_HOLE_START: u64 = 0x70_0000_0000;
@@ -181,6 +181,21 @@ pub(crate) struct ClassicRenderAcquire {
     pub(crate) aux_gva: u64,
 }
 
+/// RAII guard for a Classic G16G TTB1 firmware alias of a pass slot's TPC pages.
+/// Declared before `tpc: PinnedPages` so TTB1 is unmapped and TLB-invalidated before the
+/// physical pages are returned to the kernel allocator.
+struct ClassicTpcFwMapping {
+    fw: Arc<Firmware>,
+    gpu_va: u64,
+    size: usize,
+}
+
+impl Drop for ClassicTpcFwMapping {
+    fn drop(&mut self) {
+        self.fw.unmap_fw_pages(self.gpu_va, self.size);
+    }
+}
+
 /// One pass slot's objects, in pinned pages (`PinnedPages`) except the scenes.
 struct ClassicRenderPassSlot {
     pre0: PinnedPages,
@@ -189,6 +204,8 @@ struct ClassicRenderPassSlot {
     heap_meta: PinnedPages,
     aux: PinnedPages,
     scene_list: PinnedPages,
+    /* Dropped BEFORE `tpc` so TTB1 never retains dangling PTEs to freed TPC pages. */
+    _tpc_fw_map: Option<ClassicTpcFwMapping>,
     tpc: PinnedPages,
     tilemap: PinnedPages,
     scene_user_fw: FwObj,
@@ -1114,6 +1131,10 @@ pub(crate) struct Vm {
     pub(crate) status_bo: ARef<AuroraBo>,
     pub(crate) status_mmap_offset: u64,
     status_vmap: kernel::drm::gem::shmem::VMapOwned<gem::AuroraGemData, PAGE_SIZE>,
+    /// Ledger reservation covering the pinned status, scratch, and L0 page-table pages.
+    _reservation: gem::MemReservation,
+    /// Per-process / device-wide VM object quota claim.
+    _vm_claim: QuotaClaim,
     owner_file: *mut bindings::drm_file,
     active_queues: AtomicU32,
     /// A firmware quarantine may hold this VM (set once, never cleared).
@@ -1201,6 +1222,9 @@ impl Vm {
         spec: &'static ChipSpec,
         uat: Arc<Uat>,
         quota: Arc<FileQuota>,
+        vm_claim: QuotaClaim,
+        ledger: &Arc<gem::Ledger>,
+        file_mem: &Arc<gem::FileMem>,
         id: u32,
         req_kstart: u64,
         req_kend: u64,
@@ -1229,6 +1253,11 @@ impl Vm {
             (req_kstart, req_kend)
         };
 
+        /* Charge the pinned status BO, scratch page, and L0 page table against the client/device
+         * ledger before allocating them. */
+        let reservation =
+            gem::MemReservation::user_pinned(ledger, (3 * PAGE_SIZE) as u64, file_mem)?;
+
         let status_bo = gem::create_internal_bo(ddev, PAGE_SIZE, true)?;
         let status_mmap_offset = status_bo.create_mmap_offset()?;
         let status_vmap = status_bo.owned_vmap::<PAGE_SIZE>()?;
@@ -1248,7 +1277,10 @@ impl Vm {
         let (scratch_page_cpu, scratch_page_dma) = shim::pt_alloc(raw_dev).ok_or(ENOMEM)?;
         shim::clean_range(scratch_page_cpu, PAGE_SIZE);
         let pt = match PgTable::new_user(raw_dev) {
-            Ok(pt) => pt,
+            Ok(mut pt) => {
+                pt.native_gpu = spec.has_flag(crate::chip::CHIP_F_NATIVE_GPU_PERMS);
+                pt
+            }
             Err(e) => {
                 shim::dma_free(raw_dev, PAGE_SIZE, scratch_page_cpu, scratch_page_dma);
                 return Err(e);
@@ -1274,6 +1306,8 @@ impl Vm {
                 status_bo,
                 status_mmap_offset,
                 status_vmap,
+                _reservation: reservation,
+                _vm_claim: vm_claim,
                 owner_file,
                 active_queues: AtomicU32::new(0),
                 quarantined: AtomicBool::new(false),
@@ -1614,18 +1648,22 @@ impl Vm {
     /// not finished, the pair stays mapped here and out of use, and the firmware quarantine
     /// pins this VM (ASID and page tables) until the job is done or a GPU recovery retires it.
     fn release_classic_render(vm: &Arc<Vm>) {
-        let mut guard = vm.classic_render_pipe.lock();
-        /* A queue that attached meanwhile keeps the pair. */
-        if vm.active_queues.load(Ordering::Acquire) != 0 {
-            return;
-        }
-        /* The pair goes, and with it a claim a KICK took for one never leased. */
-        {
-            let mut c = vm.classic_render_claim.lock();
-            c.leased = false;
-            drop(c.kept.take());
-        }
-        let Some(mut st) = guard.take() else {
+        let _prep = vm.classic_render_prep.lock();
+        let st = {
+            let mut guard = vm.classic_render_pipe.lock();
+            /* A queue that attached meanwhile keeps the pair. */
+            if vm.active_queues.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            /* The pair goes, and with it a claim a KICK took for one never leased. */
+            {
+                let mut c = vm.classic_render_claim.lock();
+                c.leased = false;
+                drop(c.kept.take());
+            }
+            guard.take()
+        };
+        let Some(mut st) = st else {
             return;
         };
         let drained = Self::classic_render_idle(&st);
@@ -1641,12 +1679,10 @@ impl Vm {
             fw, pipe, claim, ..
         } = st;
         if drained {
-            if vm
-                .classic_render_mapped_pair
-                .swap(u32::MAX, Ordering::AcqRel)
-                != u32::MAX
-            {
+            if vm.classic_render_mapped_pair.load(Ordering::Acquire) != u32::MAX {
                 vm.unmap_classic_render_ranges();
+                vm.classic_render_mapped_pair
+                    .store(u32::MAX, Ordering::Release);
             }
             fw.return_classic_render_pipe(pipe);
         } else {
@@ -1684,13 +1720,18 @@ impl Vm {
     /// Called when firmware reclaims this VM's quarantined render pair `pair_id`: unmap it.
     /// A VM leases no other pair while this one is still mapped (`reclaim_before_lease`).
     pub(crate) fn release_quarantined_classic_render(&self, pair_id: u32) {
-        let _guard = self.classic_render_pipe.lock();
-        if self
-            .classic_render_mapped_pair
-            .compare_exchange(pair_id, u32::MAX, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+        /* Serialized by the quarantined pair's unique ownership in `fw`: no other pair can be
+         * leased or mapped while `classic_render_mapped_pair == pair_id` (`reclaim_before_lease`).
+         * Unmap before clearing `classic_render_mapped_pair` without holding `classic_render_pipe`
+         * so `classic_render_pipe` never nests `vm.inner`. */
+        if self.classic_render_mapped_pair.load(Ordering::Acquire) == pair_id {
             self.unmap_classic_render_ranges();
+            let _ = self.classic_render_mapped_pair.compare_exchange(
+                pair_id,
+                u32::MAX,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
     }
 
@@ -2314,8 +2355,8 @@ impl Vm {
         ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
     ) -> Result {
-        let mut st_guard = self.classic_compute_state.lock();
-        if st_guard.is_some() {
+        let _prep = self.classic_render_prep.lock();
+        if self.classic_compute_ready() {
             return Ok(());
         }
         let bound_dev: &Device<Bound> = ddev.as_ref().as_ref();
@@ -2390,7 +2431,7 @@ impl Vm {
                 return Err(e);
             }
         }
-        *st_guard = Some(state);
+        *self.classic_compute_state.lock() = Some(state);
         self.classic_compute_mapped.store(true, Ordering::Release);
         Ok(())
     }
@@ -2455,8 +2496,8 @@ impl Vm {
         seeds: u32,
     ) -> Result {
         use crate::rt::classic;
-        let mut guard = self.classic_scs.lock();
-        if guard.is_some() {
+        let _prep = self.classic_render_prep.lock();
+        if self.classic_scs_seeds() != 0 {
             return Ok(());
         }
         /* Stock `Placement::check` (g16/slots.rs:184-200). */
@@ -2559,7 +2600,7 @@ impl Vm {
                 return Err(e);
             }
         }
-        *guard = Some(set);
+        *self.classic_scs.lock() = Some(set);
         self.classic_scs_seeds.store(seeds, Ordering::Release);
         Ok(())
     }
@@ -2627,10 +2668,9 @@ impl Vm {
         pool_gva: u64,
         seeds: u32,
     ) -> Result {
-        const CHUNK: usize = 0x1000;
+        const CHUNK: usize = 512;
         let rows = (seeds / crate::rt::classic::SEEDS_PER_ROW) as usize;
-        let mut chunk: KVec<u8> = KVec::with_capacity(CHUNK, GFP_KERNEL)?;
-        chunk.resize(CHUNK, 0, GFP_KERNEL)?;
+        let mut chunk = [0u8; CHUNK];
         for (mem, bytes, is_list) in [
             (state, seeds as usize * 8, false),
             (list, rows * crate::rt::classic::ROW_STRIDE as usize, true),
@@ -2683,8 +2723,8 @@ impl Vm {
         seeds: u32,
     ) -> Result {
         use crate::rt::classic;
-        let mut guard = self.classic_scs_render.lock();
-        if guard.is_some() {
+        let _prep = self.classic_render_prep.lock();
+        if self.classic_scs_render_seeds() != 0 {
             return Ok(());
         }
         if seeds <= classic::BASE_SEEDS
@@ -2747,7 +2787,7 @@ impl Vm {
                 return Err(e);
             }
         }
-        *guard = Some(set);
+        *self.classic_scs_render.lock() = Some(set);
         self.classic_scs_render_seeds
             .store(seeds, Ordering::Release);
         Ok(())
@@ -3121,34 +3161,36 @@ impl Vm {
     /// finishing pipe gets: a KICK (`inline`) keeps the render without a fence, and only the
     /// worker polls them (`classic_slot_gate`). `inline` also keeps a render whose pair needs
     /// preparing first, which the worker does (`ensure_classic_render_ready`).
-    pub(crate) fn lock_classic_render(
+    /// Lock an already-prepared Classic render pair without allocating memory, acquiring
+    /// `vm.inner`, or dropping retired timestamps (`drm_gem_shmem_vunmap`). Used on the
+    /// `dma_fence` signaling path and under `Queue::inner`.
+    pub(crate) fn lock_classic_render_noalloc(
         &self,
-        ddev: &AuroraDrmDevice<kernel::drm::Registered>,
         fw: &Arc<Firmware>,
-        usage: &Arc<EngineTime>,
         inline: bool,
     ) -> Result<ClassicRenderLock<'_>> {
-        if !self.ensure_classic_render_ready(ddev, fw, usage, inline)? {
-            return Ok(ClassicRenderLock::Kept(None));
-        }
         let mut polls = 0u32;
         loop {
             if !fw.is_healthy() {
                 return Err(EIO);
             }
             let guard = self.classic_render_pipe.lock();
-            let st = guard.as_ref().ok_or(ENODEV)?;
-            st.stamp_slot.drain_retired_timestamps();
-            let rp = st.pipe.pool.as_deref().ok_or(ENODEV)?;
+            if self.classic_render_preparing.load(Ordering::Acquire) {
+                drop(guard);
+                return Ok(ClassicRenderLock::Kept(None));
+            }
+            let Some(st) = guard.as_ref() else {
+                return Err(ENOMEM);
+            };
+            if self.classic_render_mapped_pair.load(Ordering::Acquire) != st.pipe.pair_id {
+                return Err(ENOMEM);
+            }
+            let rp = st.pipe.pool.as_deref().ok_or(ENOMEM)?;
             let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
             let busy = st.pipe.slot_target[rslot] != 0
                 && rp.last_reset_gen.load(Ordering::Acquire) == fw.reset_generation()
                 && !Self::classic_pass_slot_retired(&st.pipe, rslot);
             if !busy {
-                /* A recovery since `ensure_classic_render_ready`: the worker zeroes, not a KICK. */
-                if inline && rp.recovery_scrub_pending() {
-                    return Ok(ClassicRenderLock::Kept(None));
-                }
                 let prepared_rgen = Self::classic_render_prepare(rp)?;
                 return Ok(ClassicRenderLock::Locked(guard, prepared_rgen));
             }
@@ -3158,14 +3200,31 @@ impl Vm {
             if let Some(gate) = classic_slot_gate(oldest, inline) {
                 return Ok(ClassicRenderLock::Kept(gate));
             }
-            /* The backlog worker: the job's fence ended with its FS stamp; the TA stamp and the
-             * read cursors follow within the drain budget a finishing pipe gets. */
             if polls >= CLASSIC_DRAIN_POLLS {
                 fw.log_kick_timeout("classic_pass_slot", pair, self.asid(), 0, 500);
                 return Err(ETIMEDOUT);
             }
             polls += 1;
             kernel::time::delay::fsleep(Delta::from_micros(CLASSIC_DRAIN_POLL_US));
+        }
+    }
+
+    /// Currently mapped Classic render pair ID, if any (lock-free).
+    pub(crate) fn classic_render_mapped_pair_id(&self) -> Option<u32> {
+        let id = self.classic_render_mapped_pair.load(Ordering::Acquire);
+        (id != u32::MAX).then_some(id)
+    }
+
+    /// Drain retired host timestamps for the VM's Classic render pair outside `Queue::inner` and
+    /// `classic_render_pipe` so `drm_gem_shmem_vunmap()` never runs under either lock.
+    pub(crate) fn drain_classic_render_timestamps(&self) {
+        let slot = self
+            .classic_render_pipe
+            .lock()
+            .as_ref()
+            .map(|st| st.stamp_slot.clone());
+        if let Some(slot) = slot {
+            slot.drain_retired_timestamps();
         }
     }
 
@@ -3454,10 +3513,18 @@ impl Vm {
             let tilemap = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[7])?;
 
             /* G15S reads `tpc_gva` from TTB0; only G16G needs a TTB1 firmware TPC alias. */
-            let tpc_fw = if is_g15_abi {
-                0
+            let (tpc_fw, tpc_fw_map) = if is_g15_abi {
+                (0, None)
             } else {
-                fw.map_fw_pages(tpc.range(0, CLASSIC_TPC_BYTES)?, true)?
+                let va = fw.map_fw_pages(tpc.range(0, CLASSIC_TPC_BYTES)?, true)?;
+                (
+                    va,
+                    Some(ClassicTpcFwMapping {
+                        fw: fw.clone(),
+                        gpu_va: va,
+                        size: CLASSIC_TPC_BYTES,
+                    }),
+                )
             };
             /* Write-combined, as stock g16 maps a pass slot's scenes (g16/slots.rs:557-659). */
             let scene_user_fw = fw.alloc_fw_obj_wc_nosync(0x10000, true)?;
@@ -3473,6 +3540,7 @@ impl Vm {
                     heap_meta,
                     aux,
                     scene_list,
+                    _tpc_fw_map: tpc_fw_map,
                     tpc,
                     tilemap,
                     scene_user_fw,
@@ -3556,9 +3624,9 @@ impl Vm {
         self.map_internal_pages_with_prot(gva, pages, PTE_GPU_SHARED_RO)
     }
 
-    /// Map non-contiguous DMA pages into this VM's private kernel aperture (FW+GPU RW).
+    /// Map non-contiguous DMA pages into this VM's private kernel aperture (FW+GPU RW, non-global).
     pub(crate) fn map_internal_fw_pages(&self, gva: u64, pages: &[u64]) -> Result {
-        self.map_internal_pages_with_prot(gva, pages, PTE_GPU_FW_SHARED_RW)
+        self.map_internal_pages_with_prot(gva, pages, PTE_GPU_FW_SHARED_RW | PTE_NG)
     }
 
     /// Unmap internal driver VA ranges from this VM with one coalesced ASID TLBI

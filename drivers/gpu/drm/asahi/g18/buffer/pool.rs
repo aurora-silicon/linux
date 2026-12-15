@@ -34,11 +34,11 @@ const BLOCK_DATA_STRIDE: u64 = 0x20_0000;
 const STATE_BYTES: usize = g18_uma::G18_POOL_STATE_BYTES;
 /// Hardware UMA slot of this boot's single pool. Native
 /// `AGXUSCPrivMemPool::prepareLocked` takes it from the accelerator's ID
-/// manager (accelerator+0x13b98, 0x100 IDs, init 0xfffffe0008c458f4); the
+/// manager (accelerator+0x13b98, 0x100 IDs, init); the
 /// first grant on a fresh accelerator is 0. The same ID is the tag15 +0x46
 /// firmware pool slot (descriptor+0x7a8) and the low half of register 0x10241.
 pub(crate) const G18_UMA_HARDWARE_SLOT: u32 = 0;
-/// prepareLocked rejects IDs >= 0x100 (0xfffffe0008c8f334): 0x8000 bytes.
+/// prepareLocked rejects IDs >= 0x100: 0x8000 bytes.
 const UMA_TABLE_SLOTS: usize = 0x100;
 
 #[derive(Debug, Copy, Clone)]
@@ -556,7 +556,7 @@ impl G18UmaPoolMemory {
         Ok(G18UmaPoolBinding { state: self.state.iova(), generation: 0, slot: self.hardware_slot })
     }
 
-    /// Native `prepareLocked` 0xfffffe0008c8f308..0x8c8f390 on a pool's first
+    /// Native `prepareLocked` on a pool's first
     /// use: store the hardware slot at state+0x08 (only when it differs), then
     /// `halLoadUMADesc` packs state[..0x7c] with the four SMA words into
     /// table[slot]. Plain host stores; native has no barrier or cache

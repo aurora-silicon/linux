@@ -12,7 +12,7 @@ use kernel::uapi;
 pub(crate) const ROOT_VER_CLASSIC_G16G_27_2: u64 = 0x0c8a_836f_0392_04b8;
 pub(crate) const ROOT_VER_CLASSIC_G15_27_2: u64 = 0x0c8a_836f_0394_04b8;
 pub(crate) const ROOT_VER_HAL200_26_6: u64 = 0x0c8a_a322_0396_04c0;
-pub(crate) const ROOT_VER_G17P_26B123: u64 = 0x0c8b_6339_8398_04c0;
+pub(crate) const ROOT_VER_SKSM_26B123: u64 = 0x0c8b_6339_8398_04c0;
 pub(crate) const ROOT_VER_HAL300_27_0: u64 = 0x0c8e_0339_8728_04c0;
 pub(crate) const ROOT_VER_HAL300_27_2: u64 = 0x0c8e_4339_8728_04c0;
 
@@ -138,6 +138,15 @@ static PROFILE_HAL200_26_6_2: AbiProfile = AbiProfile {
     compute_ti_spill_launch: false,
 };
 
+static PROFILE_HAL200_27_2: AbiProfile = AbiProfile {
+    abi_id: FwAbiId::V27_2,
+    major: 27,
+    minor: 2,
+    patch: 0,
+    initdata_root_size: 0xc000,
+    compute_ti_spill_launch: false,
+};
+
 pub(crate) static PROFILE_HAL300_27_0: AbiProfile = AbiProfile {
     abi_id: FwAbiId::V27_0,
     major: 27,
@@ -173,6 +182,9 @@ pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'s
             &PROFILE_CLASSIC_G15_27_2
         }
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_CLASSIC => &PROFILE_CLASSIC_27_2,
+        uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 if spec.is_sksm_v26b123() => {
+            &PROFILE_HAL200_27_2
+        }
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 => &PROFILE_HAL200_26_6_2,
         _ if spec.is_common26_graph() => &PROFILE_HAL300_27_2,
         _ => {
@@ -198,8 +210,11 @@ pub(crate) const fn root_version_word(spec: &ChipSpec, prof: &AbiProfile) -> u64
                 ROOT_VER_CLASSIC_G15_27_2
             }
         }
+        uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 if spec.is_sksm_v26b123() => {
+            ROOT_VER_SKSM_26B123
+        }
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 => ROOT_VER_HAL200_26_6,
-        _ if spec.is_common26_graph() => ROOT_VER_G17P_26B123,
+        _ if spec.is_common26_graph() => ROOT_VER_SKSM_26B123,
         _ => match prof.abi_id {
             FwAbiId::V27_0 => ROOT_VER_HAL300_27_0,
             _ => ROOT_VER_HAL300_27_2,

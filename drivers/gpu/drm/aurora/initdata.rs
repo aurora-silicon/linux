@@ -28,16 +28,16 @@ pub(crate) const CLASSIC_LOG_BUF_SIZE: usize = 0x10000;
 /// (`0x9000` at `+0xf4000..+0xfd000`).
 pub(crate) const CLASSIC_PRIV_CLUSTER_SIZE: usize = 0x100000;
 
-/* G17P (T8140) context-0 low aliases */
-const LOW_PB_DESCRIPTORS: u64 = 0x70_0183_8000;
-const LOW_PAGE_POOL_DESCRIPTORS: u64 = 0x70_0184_0000;
-const LOW_COMPLETION_RINGS: [u64; 2] = [0x70_03f0_0000, 0x70_03f2_8000];
-const LOW_RENDER_PAGE_LIST: u64 = 0x70_0000_0000;
-const LOW_COMPUTE_POOL_PAGE_LIST: u64 = 0x70_0200_0000;
+/* G17P (T8140) and T6040 (26B123) context-0 low aliases */
+pub(crate) const LOW_PB_DESCRIPTORS: u64 = 0x70_0183_8000;
+pub(crate) const LOW_PAGE_POOL_DESCRIPTORS: u64 = 0x70_0184_0000;
+pub(crate) const LOW_COMPLETION_RINGS: [u64; 2] = [0x70_03f0_0000, 0x70_03f2_8000];
+pub(crate) const LOW_RENDER_PAGE_LIST: u64 = 0x70_0000_0000;
+pub(crate) const LOW_COMPUTE_POOL_PAGE_LIST: u64 = 0x70_0200_0000;
 /* Common 26A428 / 26B123 context-0 low aliases */
 const COMMON26_LOW_PB_DESCRIPTORS: u64 = 0x72_0183_8000;
 const COMMON26_LOW_PAGE_POOL_DESCRIPTORS: u64 = 0x72_0184_0000;
-const COMMON26_LOW_COMP_BASE: u64 = 0x72_0184_8000;
+pub(crate) const COMMON26_LOW_COMP_BASE: u64 = 0x72_0184_8000;
 /// Primary StatusA offset inside `priv_cluster` for Common 26B123 (`0x00f180`).
 pub(crate) const COMMON26B123_PRI_STATUS_A_OFF: usize = 0x00f180;
 
