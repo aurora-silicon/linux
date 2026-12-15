@@ -1671,7 +1671,7 @@ static int bt7932_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	 * for MediaTek SDIO controllers: BlueZ still decides per device
 	 * (WakeAllowed), and power/wakeup turns it off for the controller.
 	 */
-	device_set_wakeup_enable(&pdev->dev, true);
+	device_init_wakeup(&pdev->dev, true);
 	dev_dbg(&pdev->dev, "BT_HCI_REGISTERED; setup/discovery/connection remain separate gates\n");
 	return 0;
 retained_fault:
@@ -1922,11 +1922,16 @@ static void bt7932_disarm_wakeup(struct bt7932 *bt)
  * suspended, so that the core records the wake reason too, and log it.
  * Ends wake tracking.
  */
-static void bt7932_take_wake_reason(struct bt7932 *bt)
+static void bt7932_take_wake_reason(struct bt7932 *bt, bool deep_sleep)
 {
-	/* Without the radios in the SMC's record of the wake, no report is coming. */
-	unsigned long timeout = apple_sleep_radio_woke() ?
-				msecs_to_jiffies(BT7932_WAKE_REASON_MS) : 0;
+	/*
+	 * In firmware sleep, wait only when SMC's wake record names the radios
+	 * (> 0, not -ENODATA). In s2idle, wait only when this controller's IRQ
+	 * actually woke the system so non-BT s2idle resumes do not stall 200 ms.
+	 */
+	bool wait = deep_sleep ? apple_sleep_radio_woke() > 0 :
+		    pm_wakeup_irq() == (unsigned int)bt->irq;
+	unsigned long timeout = wait ? msecs_to_jiffies(BT7932_WAKE_REASON_MS) : 0;
 
 	/* The interrupt thread leaves the rings alone until the restore ends. */
 	bt7932_service(bt);
@@ -2108,7 +2113,7 @@ static int bt7932_resume(struct device *dev)
 
 	if (bt->wake_armed) {
 		bt7932_disarm_wakeup(bt);
-		bt7932_take_wake_reason(bt);
+		bt7932_take_wake_reason(bt, false);
 		if (READ_ONCE(bt->fault))
 			return -EIO;
 		return bt7932_hci_pm(bt) ? hci_resume_dev(bt->hdev) : 0;
@@ -2128,7 +2133,7 @@ static int bt7932_resume(struct device *dev)
 		}
 	}
 	if (wake_quiesced)
-		bt7932_take_wake_reason(bt);
+		bt7932_take_wake_reason(bt, true);
 	dev_dbg(dev, "transport restored after system sleep\n");
 	return bt7932_hci_pm(bt) ? hci_resume_dev(bt->hdev) : 0;
 }

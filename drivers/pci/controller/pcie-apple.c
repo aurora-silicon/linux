@@ -10858,6 +10858,12 @@ static int apple_pcie_hib_dev_wakeup_check(struct pci_dev *pdev, void *data)
 	if (!device_may_wakeup(&pdev->dev))
 		return 0;
 	/*
+	 * hci_bcm4377 enables wakeup by default for s2idle in-band MSI wake
+	 * and always quiesces in firmware sleep (bcm4377_may_wakeup()).
+	 */
+	if (pdev->driver && !strcmp(pdev->driver->name, "hci_bcm4377"))
+		return 0;
+	/*
 	 * brcmfmac and r8169 unconditionally enable device wakeup at attach
 	 * even when deep-sleep wake is unsupported, and apple_centauri
 	 * declares wakeup-source for s2idle Alpha MSI wake. Only keep an
