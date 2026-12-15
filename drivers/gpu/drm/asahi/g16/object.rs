@@ -370,6 +370,7 @@ pub(crate) struct Request {
 
 /// Private allocation coordinates. Only normal non-cacheable objects may be reclaimed.
 struct Private {
+    wide_render_scs: bool,
     vm: Option<mmu::Vm>,
     firmware: core::ops::Range<u64>,
     pending: Option<core::ops::Range<u64>>,
@@ -404,15 +405,23 @@ pub(crate) struct Factory {
     compute_cmds: Arc<super::resources::ComputeCmds>,
     render_uma_pool: Arc<super::resources::RenderUmaPool>,
     pb_record_pool: Arc<super::resources::PbRecordPool>,
+    compute_layout: &'static super::fw::work::compute::Layout,
+    pub(crate) wide_render_scs: bool,
 }
 
 impl Factory {
+    /// The compute work layout of the running firmware's ABI.
+    pub(crate) fn compute_layout(&self) -> &'static super::fw::work::compute::Layout {
+        self.compute_layout
+    }
+
     pub(crate) fn objects(&self, vm: &mmu::Vm) -> Objects {
         Objects {
             dev: self.dev.clone(),
             uat: self.uat.clone(),
             window: self.window.clone(),
             private: Some(Private {
+                wide_render_scs: self.wide_render_scs,
                 vm: Some(vm.clone()),
                 firmware: self.firmware.clone(),
                 pending: None,
@@ -445,6 +454,7 @@ impl Factory {
             uat: self.uat.clone(),
             window: self.window.clone(),
             private: Some(Private {
+                wide_render_scs: self.wide_render_scs,
                 vm: None,
                 firmware: self.firmware.clone(),
                 pending: None,
@@ -473,6 +483,7 @@ impl Factory {
             uat: self.uat.clone(),
             window: self.window.clone(),
             private: Some(Private {
+                wide_render_scs: self.wide_render_scs,
                 vm: None,
                 firmware: self.firmware.clone(),
                 pending: None,
@@ -613,6 +624,8 @@ impl Objects {
         compute_cmds: Arc<super::resources::ComputeCmds>,
         render_uma_pool: Arc<super::resources::RenderUmaPool>,
         pb_record_pool: Arc<super::resources::PbRecordPool>,
+        compute_layout: &'static super::fw::work::compute::Layout,
+        wide_render_scs: bool,
     ) -> Factory {
         self.sealed = true;
         Factory {
@@ -625,6 +638,8 @@ impl Objects {
             compute_cmds,
             render_uma_pool,
             pb_record_pool,
+            compute_layout,
+            wide_render_scs,
         }
     }
 
@@ -638,6 +653,7 @@ impl Objects {
 
     #[allow(dead_code)]
     pub(crate) fn alloc_dynamic_client(&mut self, size: usize) -> Result<Arc<FwObject>> {
+        let wide = self.private.as_ref().ok_or(EINVAL)?.wide_render_scs;
         self.alloc_private_in(
             Request {
                 size,
@@ -648,7 +664,7 @@ impl Objects {
                 lower: None,
                 cpu: true,
             },
-            Some(hw::client::DYNAMIC),
+            Some(hw::client::dynamic(wide)),
         )
     }
 
@@ -670,15 +686,12 @@ impl Objects {
             .checked_add(bytes as u64)
             .and_then(|end| end.checked_add(hw::PAGE))
             .ok_or(EOVERFLOW)?;
-        if gva < hw::client::DYNAMIC.start || end > hw::client::DYNAMIC.end {
+        let private = self.private.as_ref().ok_or(EINVAL)?;
+        let dynamic = hw::client::dynamic(private.wide_render_scs);
+        if gva < dynamic.start || end > dynamic.end {
             return Err(EINVAL);
         }
-        let vm = self
-            .private
-            .as_ref()
-            .and_then(|private| private.vm.as_ref())
-            .ok_or(EINVAL)?
-            .clone();
+        let vm = private.vm.as_ref().ok_or(EINVAL)?.clone();
         self.mappings.reserve(1, GFP_KERNEL)?;
         let mapping = vm.map_at(
             gva,

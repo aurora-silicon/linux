@@ -1040,19 +1040,8 @@ static enum avd_image_fmt
 avd_hevc_sps_image_fmt(const struct v4l2_ctrl_hevc_sps *sps)
 {
 	/* avd_hevc_validate_sps() refuses 4:4:4 and depths other than 8/10. */
-	if (sps->bit_depth_luma_minus8 == 0) {
-		if (sps->chroma_format_idc == 2)
-			return AVD_IMG_FMT_422_8BIT;
-		else
-			return AVD_IMG_FMT_420_8BIT;
-	} else if (sps->bit_depth_luma_minus8 == 2) {
-		if (sps->chroma_format_idc == 2)
-			return AVD_IMG_FMT_422_10BIT;
-		else
-			return AVD_IMG_FMT_420_10BIT;
-	}
-
-	return AVD_IMG_FMT_ANY;
+	return avd_sps_image_fmt(sps->bit_depth_luma_minus8,
+				 sps->chroma_format_idc);
 }
 
 static enum avd_image_fmt avd_hevc_get_image_fmt(struct avd_ctx *ctx,
@@ -1641,11 +1630,6 @@ static int avd_hevc_run_preamble(struct avd_ctx *ctx, struct avd_hevc_run *run)
 	struct v4l2_ctrl *sl, *ep, *decode, *sps, *pps, *scaling;
 	u32 dst_len, mv_color_len;
 
-	if (!v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_HEVC_SLICE_PARAMS) ||
-	    !v4l2_ctrl_find(&ctx->ctrl_hdl,
-			    V4L2_CID_STATELESS_HEVC_ENTRY_POINT_OFFSETS))
-		return -EINVAL;
-
 	/*
 	 * Apply the request's controls before reading them. Until then the
 	 * element counts of the dynamic arrays belong to the previous request
@@ -1659,6 +1643,8 @@ static int avd_hevc_run_preamble(struct avd_ctx *ctx, struct avd_hevc_run *run)
 	sl = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_HEVC_SLICE_PARAMS);
 	ep = v4l2_ctrl_find(&ctx->ctrl_hdl,
 			    V4L2_CID_STATELESS_HEVC_ENTRY_POINT_OFFSETS);
+	if (!sl || !ep)
+		return -EINVAL;
 	decode = v4l2_ctrl_find(&ctx->ctrl_hdl,
 				V4L2_CID_STATELESS_HEVC_DECODE_PARAMS);
 	sps = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_HEVC_SPS);
@@ -1688,11 +1674,8 @@ static int avd_hevc_run_preamble(struct avd_ctx *ctx, struct avd_hevc_run *run)
 		kmemdup(ep->p_cur.p, ep->elems * ep->elem_size, GFP_KERNEL);
 	v4l2_ctrl_unlock(sl);
 	if (!run->sl || !run->entry_point_offsets || !run->decode ||
-	    !run->sps || !run->pps || !run->scaling_matrix) {
-		avd_hevc_free_run(run);
-		avd_run_postamble(ctx, &run->base);
+	    !run->sps || !run->pps || !run->scaling_matrix)
 		return -ENOMEM;
-	}
 
 	dst_len = run->base.bufs.dst->vb2_buf.planes[0].length;
 
@@ -1713,7 +1696,7 @@ static int avd_hevc_run(struct avd_ctx *ctx)
 
 	ret = avd_hevc_run_preamble(ctx, &run);
 	if (ret)
-		return ret;
+		goto complete;
 
 	/* Also validate controls applied from a queued request before submission. */
 	ret = avd_hevc_validate_sps(ctx, run.sps);

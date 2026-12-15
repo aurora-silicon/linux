@@ -796,6 +796,9 @@ static int apple_smc_start(struct apple_smc *smc)
 			smc->boot_stage);
 		return -EIO;
 	}
+
+	/* Restore reuses the device but starts a new session with its own key table. */
+	smc->bind_gen = atomic64_inc_return(&apple_smc_bind_gen);
 	return 0;
 }
 
@@ -870,7 +873,6 @@ static int apple_smc_probe(struct platform_device *pdev)
 
 	apple_smc_init_state(smc);
 	smc->dev = &pdev->dev;
-	smc->bind_gen = atomic64_inc_return(&apple_smc_bind_gen);
 	smc->saved_enabled = (apple_t6050_sleep_described() &&
 		of_device_is_compatible(dev->of_node, "apple,t6050-smc")) ||
 		apple_sleep_smc_policy_described();
@@ -881,9 +883,13 @@ static int apple_smc_probe(struct platform_device *pdev)
 	 */
 	if (apple_smc_saved_late_notice(dev->of_node))
 		smc->saved_enabled = true;
-	/* As is T6000's, on a board whose device tree enables its sleep controller. */
+	/*
+	 * As is T6000's, on a board whose device tree enables its sleep controller.
+	 * T6001 shares the T6000 SMC and its sleep operations.
+	 */
 	if (of_device_is_compatible(dev->of_node, "apple,t6000-smc") &&
-	    apple_smc_sleep_controller_available("apple,t6000-sleep"))
+	    (apple_smc_sleep_controller_available("apple,t6000-sleep") ||
+	     apple_smc_sleep_controller_available("apple,t6001-sleep")))
 		smc->saved_enabled = true;
 	smc->sram_base = devm_platform_get_and_ioremap_resource(pdev, 1, &smc->sram);
 	if (IS_ERR(smc->sram_base))
@@ -1910,6 +1916,8 @@ static int apple_smc_sleep_saved_check(void *data)
 	return apple_smc_saved_drain(smc);
 }
 
+static int apple_smc_sleep_gpios_low(struct apple_smc *smc);
+
 static int apple_smc_sleep_late_notice(void *data, u64 *sent, u64 *ack)
 {
 	struct apple_smc *smc = data;
@@ -1930,7 +1938,19 @@ static int apple_smc_sleep_late_notice(void *data, u64 *sent, u64 *ack)
 		if (ret)
 			goto out;
 	}
-	apple_smc_sleep_wait(answered, p->pmvc_to_slpa_us);
+	if (smc->sleep_low_pin_count) {
+		u64 gpio_at;
+
+		step = "sleep-low-pins";
+		asked = __arch_counter_get_cntpct();
+		ret = apple_smc_sleep_gpios_low(smc);
+		if (ret)
+			goto out;
+		gpio_at = __arch_counter_get_cntpct();
+		apple_smc_sleep_wait(gpio_at, p->pmvc_to_slpa_us);
+	} else {
+		apple_smc_sleep_wait(answered, p->pmvc_to_slpa_us);
+	}
 	step = "MBSE = slpa";
 	asked = __arch_counter_get_cntpct();
 	ret = apple_smc_saved_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(slpa));
@@ -2145,6 +2165,12 @@ static int apple_smc_prepare_policy(struct apple_smc *smc)
 	if (ret)
 		return ret;
 	smc->sleep_pmvc_at = __arch_counter_get_cntpct();
+	if (smc->sleep_wake_type && smc->has_wktp) {
+		smc->wake_silent = true;
+		ret = apple_smc_write_u8(smc, SMC_KEY(WKTP), SMC_WKTP_SLEEP);
+		if (ret)
+			return ret;
+	}
 	return apple_sleep_smc_register_saved(smc->dev, &apple_smc_saved_ops, smc);
 }
 
@@ -2187,7 +2213,13 @@ static int apple_smc_sleep_prepare(struct apple_smc *smc)
 	}
 	smc->sleep_policy = apple_sleep_smc_policy();
 	if (smc->sleep_policy) {
-		int ret = apple_smc_prepare_policy(smc);
+		int ret;
+
+		if (apple_sleep_debug_link_up()) {
+			smc->sleep_warn_late = true;
+			return 0;
+		}
+		ret = apple_smc_prepare_policy(smc);
 
 		if (ret && smc->sleep_warned) {
 			int rollback = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(waka));
@@ -2202,6 +2234,17 @@ static int apple_smc_sleep_prepare(struct apple_smc *smc)
 		if (ret && !smc->saved_recovery)
 			smc->sleep_policy = NULL;
 		return ret;
+	}
+	/*
+	 * T8152 desktop boards with SMC-managed LOM (10GbE): enable LOM
+	 * sleep/wake rail management (MSME = 1) once so SMC deasserts
+	 * LOM_PMU_RESET_EN after deep sleep and pcie-apple can retrain the NIC.
+	 */
+	if (of_device_is_compatible(smc->dev->of_node, "apple,t8152-smc")) {
+		u8 msme = 0;
+
+		if (apple_smc_read_u8(smc, SMC_KEY(MSME), &msme) == 0 && !msme)
+			apple_smc_write_u8(smc, SMC_KEY(MSME), 1);
 	}
 	if (apple_sleep_debug_link_up())
 		smc->sleep_warn_late = true;
@@ -2264,6 +2307,8 @@ static void apple_smc_complete(struct device *dev)
 		return; /* Keep warning, policy and ownership for diagnosis/recovery. */
 	}
 	smc->sleep_warn_late = false;
+	if (smc->sleep_low_pins_lowered)
+		apple_smc_sleep_gpios_high(smc);
 	if (smc->sleep_warned) {
 		if (smc->sleep_policy) {
 			int ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(waka));
@@ -2396,8 +2441,29 @@ static int apple_smc_suspend_noirq(struct device *dev)
 	/* For the time asleep a dark wake logs: boot time counts the sleep, monotonic doesn't. */
 	smc->sleep_entry_boot = ktime_get_boottime();
 	smc->sleep_entry_mono = ktime_get();
-	if (smc->sleep_policy)
-		return 0; /* Deferred to shared final returning check, before last_stop. */
+	if (smc->sleep_policy) {
+		if (!smc->sleep_warn_late)
+			return 0; /* Deferred to shared final returning check, before last_stop. */
+		smc->sleep_warn_late = false;
+		apple_smc_set_polled(smc, true);
+		if (apple_sleep_debug_link_cut())
+			apple_smc_outbox_poll(smc, "debug link cut (policy)", 0, 250);
+		ret = apple_smc_prepare_policy(smc);
+		if (ret && smc->sleep_warned) {
+			int rollback = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(waka));
+
+			if (rollback) {
+				smc->saved_recovery = true;
+				smc->saved_restore_error = rollback;
+			} else {
+				smc->sleep_warned = false;
+			}
+		}
+		apple_smc_set_polled(smc, false);
+		if (ret && !smc->saved_recovery)
+			smc->sleep_policy = NULL;
+		return ret;
+	}
 	if (!smc->sleep_warned && !smc->sleep_warn_late)
 		return 0;
 
@@ -2496,6 +2562,9 @@ static int apple_smc_restore(struct device *dev)
 {
 	struct apple_smc *smc = dev_get_drvdata(dev);
 	int ret;
+
+	/* Even a failed restart must invalidate metadata saved in the image. */
+	smc->bind_gen = 0;
 
 	/*
 	 * The RTKit bookkeeping restored from the image still marks the session running, in which

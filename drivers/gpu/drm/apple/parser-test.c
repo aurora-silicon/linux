@@ -3,6 +3,7 @@
 #include <linux/slab.h>
 #include <linux/platform_device.h>
 #include <drm/drm_kunit_helpers.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_property.h>
 #include <drm/drm_atomic_state_helper.h>
@@ -2412,17 +2413,19 @@ static void parser_panel_j604_m4_edid(struct kunit *test)
 	const u8 *bytes, *cta;
 	struct device *dev = drm_kunit_helper_alloc_device(test);
 	struct drm_device *drm;
-	struct drm_connector *connector = kunit_kzalloc(test, sizeof(*connector), GFP_KERNEL);
+	struct drm_connector *connector;
 	u8 sum = 0;
 	unsigned int i;
 	int ret;
 
 	KUNIT_ASSERT_NOT_NULL(test, adt);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
-	KUNIT_ASSERT_NOT_NULL(test, connector);
 	drm = __drm_kunit_helper_alloc_drm_device(test, dev, sizeof(*drm), 0,
 						  DRIVER_MODESET | DRIVER_ATOMIC);
 	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drm);
+	/* Keep the connector alive through its DRM-managed teardown. */
+	connector = drmm_kzalloc(drm, sizeof(*connector), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, connector);
 	ret = drmm_connector_init(drm, connector, &parser_route_connector_funcs,
 				  DRM_MODE_CONNECTOR_eDP, NULL);
 	KUNIT_ASSERT_EQ(test, ret, 0);
