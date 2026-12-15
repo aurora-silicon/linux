@@ -53,7 +53,8 @@ static const u32 ave_known_text_crc[] = {
 	AVE_FW_TEXT_CRC_T6030_26B123, /* encoder firmware macOS 27.2 26B123 / T6030 */
 	AVE_FW_TEXT_CRC_T8112_26B123, /* encoder firmware macOS 27.2 26B123 / T8112 */
 	AVE_FW_TEXT_CRC_T8103_26B123, /* encoder firmware 9013.55.1, macOS 27.2 / T8103 */
-	AVE_FW_TEXT_CRC_T6000_26B123, /* encoder firmware macOS 27.2 26B123 / T6000/T6001 */
+	AVE_FW_TEXT_CRC_T6000_26B123, /* encoder firmware macOS 27.2 26B123 / T6000 */
+	AVE_FW_TEXT_CRC_T6001_26B123, /* encoder firmware macOS 27.2 26B123 / T6001 */
 	AVE_FW_TEXT_CRC_T8132_26B123, /* encoder firmware macOS 27.2 26B123 / T8132 */
 	AVE_FW_TEXT_CRC_T8142_26B123, /* encoder firmware 9013.55.1, macOS 27.2 26B123 / T8142 */
 	AVE_FW_TEXT_CRC_T8140_26B123, /* encoder firmware macOS 27.2 26B123 / T8140 */
@@ -62,6 +63,7 @@ static const u32 ave_known_text_crc[] = {
 	0x460c7a7c, /* encoder firmware 6070.11.1 / T6000 */
 	AVE_FW_TEXT_CRC_T6001_6070, /* encoder firmware 6070.11.1 / T6001 */
 	0x25bfd039, /* encoder firmware 6070.11.1 / T8112 */
+	AVE_FW_TEXT_CRC_T6020_6070, /* encoder firmware 6070.11.1 / T6020 */
 	AVE_FW_TEXT_CRC_T6021_6070, /* encoder firmware 6070.11.1 / T6021 */
 	AVE_FW_TEXT_CRC_T6022_6070, /* encoder firmware 6070.11.1 / T6022 */
 };

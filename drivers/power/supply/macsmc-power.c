@@ -24,7 +24,9 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/reboot.h>
+#include <linux/seq_buf.h>
 #include <linux/suspend.h>
+#include <linux/sysfs.h>
 #include <linux/workqueue.h>
 
 #include <kunit/static_stub.h>
@@ -227,34 +229,57 @@ static int apple_smc_read_f32_scaled(struct apple_smc *smc, smc_key key,
 	return 0;
 }
 
+static void macsmc_dbg_value(struct seq_buf *log, const char *name, bool valid,
+			     int value, const char *unit)
+{
+	if (seq_buf_used(log))
+		seq_buf_putc(log, ' ');
+	if (valid)
+		seq_buf_printf(log, "%s %d%s", name, value, unit);
+	else
+		seq_buf_printf(log, "%s NA", name);
+}
+
+static void macsmc_dbg_format(struct macsmc_power *power, struct seq_buf *log)
+{
+	static const struct {
+		smc_key key;
+		const char *name;
+	} rails[] = {
+		{ SMC_KEY(PDTR), "In" },
+		{ SMC_KEY(PSTR), "Sys" },
+		{ SMC_KEY(PMVR), "3V8" },
+		{ SMC_KEY(PHPC), "PHPC" },
+		{ SMC_KEY(PSVR), "CLVR" },
+		{ SMC_KEY(PPMC), "MPMU" },
+		{ SMC_KEY(PPSC), "SPMU" },
+	};
+	int ret, mw = 0;
+	u16 minutes = 0;
+	u8 charge = 0;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(rails); i++) {
+		ret = apple_smc_read_f32_scaled(power->smc, rails[i].key, &mw, 1000);
+		macsmc_dbg_value(log, rails[i].name, !ret, mw, "mW");
+	}
+
+	ret = apple_smc_read_s32(power->smc, SMC_KEY(B0AP), &mw);
+	macsmc_dbg_value(log, "Batt", !ret, mw, "mW");
+	ret = apple_smc_read_u8(power->smc, SMC_KEY(BUIC), &charge);
+	macsmc_dbg_value(log, "Charge", !ret, charge, "%");
+	ret = apple_smc_read_u16(power->smc, SMC_KEY(B0TE), &minutes);
+	macsmc_dbg_value(log, "Tempty", !ret && minutes != U16_MAX, minutes, "m");
+	ret = apple_smc_read_u16(power->smc, SMC_KEY(B0TF), &minutes);
+	macsmc_dbg_value(log, "Tfull", !ret && minutes != U16_MAX, minutes, "m");
+}
+
 static void macsmc_do_dbg(struct macsmc_power *power)
 {
-	int p_in = 0, p_sys = 0, p_3v8 = 0, p_mpmu = 0, p_spmu = 0, p_clvr = 0, p_cpu = 0;
-	s32 p_bat = 0;
-	s16 t_full = 0, t_empty = 0;
-	u8 charge = 0;
+	DECLARE_SEQ_BUF(log, 256);
 
-	apple_smc_read_f32_scaled(power->smc, SMC_KEY(PDTR), &p_in, 1000);
-	apple_smc_read_f32_scaled(power->smc, SMC_KEY(PSTR), &p_sys, 1000);
-	apple_smc_read_f32_scaled(power->smc, SMC_KEY(PMVR), &p_3v8, 1000);
-	apple_smc_read_f32_scaled(power->smc, SMC_KEY(PHPC), &p_cpu, 1000);
-	apple_smc_read_f32_scaled(power->smc, SMC_KEY(PSVR), &p_clvr, 1000);
-	apple_smc_read_f32_scaled(power->smc, SMC_KEY(PPMC), &p_mpmu, 1000);
-	apple_smc_read_f32_scaled(power->smc, SMC_KEY(PPSC), &p_spmu, 1000);
-	apple_smc_read_s32(power->smc, SMC_KEY(B0AP), &p_bat);
-	apple_smc_read_s16(power->smc, SMC_KEY(B0TE), &t_empty);
-	apple_smc_read_s16(power->smc, SMC_KEY(B0TF), &t_full);
-	apple_smc_read_u8(power->smc, SMC_KEY(BUIC), &charge);
-
-#define FD3(x) ((x) / 1000), abs((x) % 1000)
-	dev_info(power->dev,
-		 "In %2d.%03dW Sys %2d.%03dW 3V8 %2d.%03dW MPMU %2d.%03dW SPMU %2d.%03dW "
-		 "CLVR %2d.%03dW CPU %2d.%03dW Batt %2d.%03dW %d%% T%s %dm\n",
-		 FD3(p_in), FD3(p_sys), FD3(p_3v8), FD3(p_mpmu), FD3(p_spmu), FD3(p_clvr),
-		 FD3(p_cpu), FD3(p_bat), charge,
-		 t_full >= 0 ? "full" : "empty",
-		 t_full >= 0 ? t_full : t_empty);
-#undef FD3
+	macsmc_dbg_format(power, &log);
+	dev_info(power->dev, "%s\n", seq_buf_str(&log));
 }
 
 /*
@@ -518,6 +543,13 @@ static bool macsmc_chie_key_usable(const struct apple_smc_key_info *info)
 	       (APPLE_SMC_READABLE | APPLE_SMC_WRITABLE);
 }
 
+static bool macsmc_b0nc_key_usable(const struct apple_smc_key_info *info)
+{
+	return info->type_code == __SMC_KEY('u', 'i', '1', '6') &&
+	       info->size == sizeof(u16) &&
+	       (info->flags & APPLE_SMC_READABLE);
+}
+
 /*
  * Stop charging where the SMC has no plain inhibit key: hold the charge at
  * its current level (CHLS limit = the reported charge, CHLS_HOLD set, no
@@ -699,6 +731,17 @@ static int macsmc_battery_get_capacity_level(struct macsmc_power *power)
 		return POWER_SUPPLY_CAPACITY_LEVEL_NORMAL;
 }
 
+static void macsmc_battery_init_cells(struct macsmc_power *power)
+{
+	u8 cells;
+
+	if (apple_smc_read_u8(power->smc, SMC_KEY(BNCB), &cells) || !cells)
+		return;
+
+	power->num_cells = cells;
+	power->nominal_voltage_mv = MACSMC_NOMINAL_CELL_VOLTAGE_MV * cells;
+}
+
 static u16 macsmc_b0rm_to_mah(struct macsmc_power *power, u16 b0rm)
 {
 	return power->b0rm_native ? b0rm : swab16(b0rm);
@@ -748,6 +791,13 @@ static int macsmc_battery_get_property(struct power_supply *psy,
 	s16 vs16;
 	s32 vs32;
 	bool flag;
+
+	if (!power->num_cells &&
+	    (psp == POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN ||
+	     psp == POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN ||
+	     psp == POWER_SUPPLY_PROP_ENERGY_FULL ||
+	     psp == POWER_SUPPLY_PROP_ENERGY_NOW))
+		return -ENODATA;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
@@ -1058,6 +1108,42 @@ static const struct power_supply_desc macsmc_battery_desc_template = {
 	.set_property		= macsmc_battery_set_property,
 	.property_is_writeable	= macsmc_battery_property_is_writeable,
 };
+
+static int macsmc_battery_read_nominal(struct macsmc_power *power, u32 *uah)
+{
+	u16 vu16;
+	int ret;
+
+	ret = apple_smc_read_u16(power->smc, SMC_KEY(B0NC), &vu16);
+	if (ret < 0)
+		return ret;
+
+	*uah = (u32)vu16 * 1000;
+	return 0;
+}
+
+static ssize_t charge_full_nominal_show(struct device *dev,
+					struct device_attribute *attr,
+					char *buf)
+{
+	struct power_supply *psy = to_power_supply(dev);
+	struct macsmc_power *power = power_supply_get_drvdata(psy);
+	u32 uah;
+	int ret;
+
+	ret = macsmc_battery_read_nominal(power, &uah);
+	if (ret < 0)
+		return ret;
+
+	return sysfs_emit(buf, "%u\n", uah);
+}
+static DEVICE_ATTR_RO(charge_full_nominal);
+
+static struct attribute *macsmc_battery_attrs[] = {
+	&dev_attr_charge_full_nominal.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(macsmc_battery);
 
 /*
  * PDTR is the power the system takes from the adapter (DC in) now, in watts.
@@ -1479,13 +1565,24 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		macsmc_read_identity(smc, SMC_KEY(BMDT), power->mfg_date,
 				     sizeof(power->mfg_date));
 
-		apple_smc_read_u8(power->smc, SMC_KEY(BNCB), &power->num_cells);
-		power->nominal_voltage_mv = MACSMC_NOMINAL_CELL_VOLTAGE_MV * power->num_cells;
+		macsmc_battery_init_cells(power);
 
 		/* Enable critical shutdown notifications by reading status once */
 		macsmc_battery_read_bcf0(power, &val32);
 
-		psy_cfg.drv_data = power;
+		psy_cfg = (struct power_supply_config){
+			.drv_data = power,
+		};
+		/*
+		 * Only expose B0NC where gas-gauge capacities are known to be
+		 * native little-endian; older 4-byte-BCF0 firmware has not been
+		 * checked for B0NC byte order.
+		 */
+		if (power->b0rm_native &&
+		    apple_smc_get_key_info(power->smc, SMC_KEY(B0NC), &info) >= 0 &&
+		    macsmc_b0nc_key_usable(&info))
+			psy_cfg.attr_grp = macsmc_battery_groups;
+
 		power->batt = devm_power_supply_register(dev, &power->batt_desc, &psy_cfg);
 		if (IS_ERR(power->batt)) {
 			dev_err_probe(dev, PTR_ERR(power->batt),
@@ -1527,7 +1624,9 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		power->ac_desc.properties = props;
 		power->ac_desc.num_properties = nprops;
 
-		psy_cfg.drv_data = power;
+		psy_cfg = (struct power_supply_config){
+			.drv_data = power,
+		};
 		power->ac = devm_power_supply_register(dev, &power->ac_desc, &psy_cfg);
 		if (IS_ERR(power->ac)) {
 			dev_err_probe(dev, PTR_ERR(power->ac),

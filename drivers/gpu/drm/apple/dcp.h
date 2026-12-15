@@ -192,11 +192,13 @@ int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port);
 void dcp_typec_attach_deferred(struct apple_dcp *dcp);
 void dcp_typec_attach_repeated(struct apple_dcp *dcp);
 bool dcp_t6030_ext_native(const struct device_node *np);
+bool dcp_ext_firmware_admitted(const struct device_node *np);
+struct device_node *dcp_ext_cpu_domain(const struct device_node *np);
 void dcp_external_ready(struct apple_dcp *dcp);
 void dcp_external_retry(struct apple_dcp *dcp, const char *why, int error,
 			unsigned int base_ms);
 void dcp_external_retry_work(struct work_struct *work);
-void dcp_dptx_sink_irq(struct apple_dcp *dcp);
+int dcp_dptx_sink_irq(struct apple_dcp *dcp);
 void dcp_tb_event_work(struct work_struct *work);
 void dcp_queue_typec_reconnect(struct apple_dcp *dcp, unsigned long delay);
 int dcp_dptx_recover_irq(struct apple_dcp *dcp);

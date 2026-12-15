@@ -1891,7 +1891,7 @@ struct atc_rate_op {
 };
 
 #include "atc-t6050-dp-data.h"
-#include "atc-t6040-dp2-data.h"
+#include "atc-dp-lane-groups-data.h"
 
 static const struct { u8 bank; u32 offset; } t6040_dp_core_banks[] = {
 	{2, 0}, {3, 0x400}, {4, 0x800}, {5, 0xa00}, {6, 0x1000},

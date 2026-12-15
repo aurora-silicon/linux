@@ -638,6 +638,54 @@ bool dcp_backlight_lit(struct apple_dcp *dcp)
 }
 
 /*
+ * Try to arm a firmware-requested brightness resend or report an already
+ * pending level, distinguishing an in-flight present from a rate-limited or
+ * inactive backlight:
+ *  - > 0: brightness is dirty and ready to present (caller kicks worker)
+ *  - -EBUSY: a present is in flight while the resend budget is available
+ *  - 0: rate-limited or backlight not ready/controlled/known (no-op)
+ */
+int dcp_backlight_try_resend(struct apple_dcp *dcp)
+{
+	unsigned long flags;
+	int ret = 0;
+
+	spin_lock_irqsave(&dcp->backlight.lock, flags);
+	if (dcp->backlight.state.dirty && !dcp->backlight.state.in_flight) {
+		ret = 1;
+	} else if (!dcp->backlight.resent ||
+		   time_after(jiffies, dcp->backlight.resent_at + HZ)) {
+		if (dcp_bl_resend(&dcp->backlight.state)) {
+			dcp->backlight.resent = true;
+			dcp->backlight.resent_at = jiffies;
+			ret = 1;
+		} else if (dcp->backlight.state.in_flight &&
+			   dcp->backlight.state.ready &&
+			   dcp->backlight.state.controlled &&
+			   dcp->backlight.state.level_known) {
+			ret = -EBUSY;
+		}
+	}
+	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+	return ret;
+}
+
+/*
+ * Reset the firmware re-send rate limit after a genuine panel power-off so the
+ * next cycle's first enable-backlight notification gets one resend opportunity
+ * independent of the previous cycle, while repeated notifications within the
+ * same cycle remain rate limited.
+ */
+void dcp_backlight_reset_resend(struct apple_dcp *dcp)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dcp->backlight.lock, flags);
+	dcp->backlight.resent = false;
+	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+}
+
+/*
  * Called from the receive path, which must not queue a transaction itself;
  * the caller schedules the update worker when this returns true.  Requests
  * are honoured at most once per second, so a firmware that repeats the
@@ -662,13 +710,10 @@ bool dcp_backlight_resend(struct apple_dcp *dcp)
 }
 
 /*
- * For the first present after a firmware 27 power-on. That present comes before DRM's DPMS-on
- * and the backlight core's resume, which clear the DPMS-off, suspend and blank marks only later
- * (backlight_is_blank() counts the core's suspend too), so it would carry level 0. Clear the
- * three marks now: the present carries the panel's level, and the DPMS-on and resume that
- * follow change nothing. The level is marked for this present directly rather than through
- * dcp_backlight_resend(), whose once-a-second budget stays for the firmware's own
- * enable-backlight request after the power-on.
+ * The first firmware 27 present can precede DPMS-on and core resume.
+ * Keep an independent power or framebuffer blank in force. Mark the
+ * level directly so the firmware's later enable-backlight request still
+ * has its once-a-second resend budget.
  * Returns the level the present carries, or a negative error.
  */
 int dcp_backlight_wake_lit(struct apple_dcp *dcp)
@@ -1005,29 +1050,41 @@ static int dcp_set_brightness(struct backlight_device *bd)
 	unsigned long flags;
 
 	if (READ_ONCE(dcp->quiescing))
-		return -ENODEV;
-	/* A crashed processor discards every present, the level with it. */
-	if (READ_ONCE(dcp->crashed))
-		return -EIO;
+		ret = -ENODEV;
+	else if (READ_ONCE(dcp->crashed))
+		ret = -EIO;
 
 	if (dcp_backlight_active(dcp) || dcp_backlight_desktop(dcp)) {
 		struct dcp_backlight_state *state = &dcp->backlight.state;
+		bool suspended = bd->props.state & BL_CORE_SUSPENDED;
+		bool v27 = dcp->fw_compat == DCP_FIRMWARE_V_27_0;
+		bool blank = backlight_is_blank(bd);
+		bool keep = false;
 		bool fade;
 		u32 old;
 
-		bool suspended = bd->props.state & BL_CORE_SUSPENDED;
-
-		/* macOS keeps the panel's level through a firmware 27 sleep. */
-		if (suspended && READ_ONCE(v27_keep_level) &&
-		    dcp->fw_compat == DCP_FIRMWARE_V_27_0 && pm_suspend_via_firmware())
-			suspended = false;
-		/* Preserve the requested level even while the core forces zero. */
+		/* backlight_is_blank() includes suspend, which v27 handles separately. */
+		if (v27) {
+			blank = bd->props.power != BACKLIGHT_POWER_ON ||
+				(bd->props.state & BL_CORE_FBBLANK);
+			keep = suspended && READ_ONCE(v27_keep_level) && pm_suspend_via_firmware();
+		}
 		spin_lock_irqsave(&dcp->backlight.lock, flags);
 		old = state->target;
-		ret = dcp_bl_request(state, bd->props.brightness,
-				     backlight_is_blank(bd), suspended);
-		/* Keep sysfs in sync with the accepted target. */
+		/* A firmware sleep notification alone must not change the level. */
+		if (!ret && keep && old == bd->props.brightness && state->core_blank == blank) {
+			state->wake_resume_pending = true;
+			spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+			return 0;
+		}
 		if (!ret)
+			ret = dcp_bl_request(state, bd->props.brightness, blank,
+					     suspended && !keep);
+		/* The request cleared the resume marker while suspend was masked. */
+		if (!ret && keep)
+			state->wake_resume_pending = true;
+		/* The core stores a write before calling us. Undo refused v27 writes too. */
+		if (!ret || v27)
 			bd->props.brightness = state->target;
 		/* A new level restarts the fade from the level presented last. */
 		fade = !ret && state->fading && state->target != old;
@@ -1041,6 +1098,9 @@ static int dcp_set_brightness(struct backlight_device *bd)
 			dcp_backlight_kick(dcp);
 		return ret;
 	}
+
+	if (ret)
+		return ret;
 
 	ret = drm_modeset_lock_single_interruptible(&dcp->crtc->base.mutex);
 	if (ret)
@@ -1541,9 +1601,60 @@ static void dcp_backlight_v27_wake_preserves_blank_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, state->actual, 138U);
 }
 
+static void dcp_backlight_resend_power_cycle_test(struct kunit *test)
+{
+	struct apple_dcp *dcp;
+	struct dcp_backlight_state *state;
+	struct dcp_backlight_present present;
+
+	dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	spin_lock_init(&dcp->backlight.lock);
+	state = &dcp->backlight.state;
+
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(state, 500, true, 120, false, 0), 0);
+	state->controlled = true;
+
+	/* First resend succeeds and arms dirty. */
+	KUNIT_EXPECT_EQ(test, dcp_backlight_try_resend(dcp), 1);
+	KUNIT_EXPECT_TRUE(test, state->dirty);
+
+	/* Prepare puts the present in flight; complete clears dirty and in_flight. */
+	KUNIT_ASSERT_EQ(test, dcp_backlight_prepare(dcp, true, &present), 0);
+	KUNIT_EXPECT_TRUE(test, state->in_flight);
+	/* Throttled while within the same cycle's resend interval, even in flight. */
+	KUNIT_EXPECT_EQ(test, dcp_backlight_try_resend(dcp), 0);
+	KUNIT_EXPECT_TRUE(test, dcp_backlight_complete(dcp, present.sequence, true));
+
+	/* Second notification in the same cycle inside HZ is rate limited (0, not -EBUSY). */
+	KUNIT_EXPECT_EQ(test, dcp_backlight_try_resend(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, state->dirty);
+
+	/* Genuine power-off resets the resend budget for the next cycle. */
+	dcp_backlight_reset_resend(dcp);
+	KUNIT_EXPECT_EQ(test, dcp_backlight_try_resend(dcp), 1);
+	KUNIT_EXPECT_TRUE(test, state->dirty);
+	KUNIT_ASSERT_EQ(test, dcp_backlight_prepare(dcp, true, &present), 0);
+	KUNIT_EXPECT_TRUE(test, dcp_backlight_complete(dcp, present.sequence, true));
+
+	/* Repeated notification in the new cycle stays rate limited. */
+	KUNIT_EXPECT_EQ(test, dcp_backlight_try_resend(dcp), 0);
+
+	/* After another reset, an in-flight present reports -EBUSY without consuming budget. */
+	dcp_backlight_reset_resend(dcp);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(state, 140, false, false), 0);
+	KUNIT_ASSERT_EQ(test, dcp_backlight_prepare(dcp, true, &present), 0);
+	KUNIT_EXPECT_EQ(test, dcp_backlight_try_resend(dcp), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, dcp->backlight.resent);
+	KUNIT_EXPECT_TRUE(test, dcp_backlight_complete(dcp, present.sequence, true));
+	KUNIT_EXPECT_EQ(test, dcp_backlight_try_resend(dcp), 1);
+	KUNIT_EXPECT_TRUE(test, state->dirty);
+}
+
 static struct kunit_case dcp_backlight_ops_cases[] = {
 	KUNIT_CASE(dcp_backlight_select_ops_test),
 	KUNIT_CASE(dcp_backlight_v27_wake_preserves_blank_test),
+	KUNIT_CASE(dcp_backlight_resend_power_cycle_test),
 	{}
 };
 

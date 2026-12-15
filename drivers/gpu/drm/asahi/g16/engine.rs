@@ -1143,8 +1143,13 @@ impl Firmware {
     /// A render unfinished at the halt on a failed render's queue pair fails as well,
     /// whatever its VM. While it recovers, the firmware completes the notifier records of the
     /// render work it aborts as if that work had finished, and moves the service stamps to its
-    /// targets, so no later receipt proves that the render ran. Only flights matched by
-    /// `fault_asid` are reported to `note_guilty`; collateral renders on `failed_pairs` are not.
+    /// targets, so no later receipt proves that the render ran. The same holds across compute
+    /// pipes when recovery fails compute work: every compute pipe shares the single hardware
+    /// CDM (and distinct VMs never share a live compute pipe), and the firmware can still
+    /// advance the service stamp, queue ring, and unit timestamp pair of an aborted collateral
+    /// compute flight as if it had run. Only flights matched by `fault_asid` are reported to
+    /// `note_guilty`; collateral renders on `failed_pairs` and collateral compute flights are
+    /// not.
     pub(crate) fn recovery_prepare_suspects(
         &mut self,
         stage: [u32; sizes::STAGES],
@@ -1158,20 +1163,24 @@ impl Firmware {
             self.engine.ta_target,
             self.engine.fs_target,
         );
+        let compute_unfinished = |computes: u32, target_val: u32, pipe: usize| {
+            computes != 0 && !reached(stage[2 + pipe], target_val, target[pipe])
+        };
         let render_unfinished = |renders: u32, ta: u32, fs: u32, pair: usize| {
             renders != 0
                 && (!reached(stage[sizes::render_stage(pair, 0)], ta, ta_target[pair])
                     || !reached(stage[sizes::render_stage(pair, 1)], fs, fs_target[pair]))
         };
-        // The queue pairs of the renders this recovery fails.
+        // The queue pairs of the renders and whether any compute flight failed in this recovery.
         let mut failed_pairs = 0u32;
+        let mut failed_compute = false;
         // Every unfinished flight, including compute queued behind the oldest on either pipe.
         for f in self.engine.flights.iter_mut() {
             let pipe = (f.compute_pipe as usize).min(sizes::COMPUTE_PIPES - 1);
             let pair = (f.render_pair as usize).min(sizes::RENDER_PAIRS - 1);
             // `recovery_prepare` failed the flights the snapshot names.
             let mut failed = f.doomed && f.recovery_suspect;
-            let unfinished = (f.computes != 0 && !reached(stage[2 + pipe], f.target, target[pipe]))
+            let unfinished = compute_unfinished(f.computes, f.target, pipe)
                 || render_unfinished(f.renders, f.ta_target, f.fs_target, pair);
             if unfinished {
                 f.recovery_suspect = true;
@@ -1184,12 +1193,19 @@ impl Firmware {
                     note_guilty(f.job.vm.status.clone());
                 }
             }
+            if failed && f.computes != 0 {
+                failed_compute = true;
+            }
             if failed && f.renders != 0 {
                 failed_pairs |= 1 << pair;
             }
         }
         for f in self.engine.flights.iter_mut() {
+            let pipe = (f.compute_pipe as usize).min(sizes::COMPUTE_PIPES - 1);
             let pair = (f.render_pair as usize).min(sizes::RENDER_PAIRS - 1);
+            if failed_compute && compute_unfinished(f.computes, f.target, pipe) {
+                f.doomed = true;
+            }
             if failed_pairs & (1 << pair) != 0
                 && render_unfinished(f.renders, f.ta_target, f.fs_target, pair)
             {
@@ -2691,7 +2707,17 @@ impl Firmware {
                 }
             }
         }
+        let abandoned_pipes = self.slots.abandoned_compute_pipes();
         let pick_idle = |prefer_secondary: bool| -> Option<usize> {
+            // 0. Prefer an idle pipe with abandoned compute units awaiting release so a steady
+            //    client does not strand secondary-pipe releases by sticking to one warm pipe.
+            if abandoned_pipes != 0 {
+                for p in 0..sizes::COMPUTE_PIPES {
+                    if (abandoned_pipes & (1u32 << p)) != 0 && active_same[p] == 0 && pipe_ok(p) {
+                        return Some(p);
+                    }
+                }
+            }
             // 1. Warm VM-affine idle pipe (keeps the same VM on the same `qinfo`).
             for p in 0..sizes::COMPUTE_PIPES {
                 if active_same[p] == 0

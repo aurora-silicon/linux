@@ -1787,6 +1787,93 @@ static ssize_t cutout_geometry_show(struct device *kdev, struct device_attribute
 }
 static DEVICE_ATTR_RO(cutout_geometry);
 
+static ssize_t corner_radius_show(struct device *kdev, struct device_attribute *attr,
+				  char *buf)
+{
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+	const struct dcp_panel_corner_radius *c;
+
+	if (!dcp || !dcp->panel_geom.corners.valid)
+		return -ENODEV;
+	c = &dcp->panel_geom.corners;
+	return sysfs_emit(buf, "%u %u %u %u\n",
+			  c->top_left, c->top_right,
+			  c->bottom_right, c->bottom_left);
+}
+static DEVICE_ATTR_RO(corner_radius);
+
+static ssize_t panel_geometry_show(struct device *kdev, struct device_attribute *attr,
+				   char *buf)
+{
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+	const struct dcp_panel_geometry *g;
+	const struct dcp_panel_cutout *c;
+	struct dcp_panel_safe_bands bands;
+	int width_mm, height_mm, adj_mm;
+	u32 ppi, safe_w, safe_h, scanout_y;
+
+	if (!dcp || !dcp->panel_geom.valid)
+		return -ENODEV;
+	g = &dcp->panel_geom;
+	c = &dcp->cutout;
+	width_mm = dcp->panel.width_mm > 0 ? dcp->panel.width_mm : 0;
+	height_mm = dcp->panel.full_height_mm > 0 ? dcp->panel.full_height_mm :
+		    (dcp->panel.height_mm > 0 ? dcp->panel.height_mm : 0);
+	adj_mm = (dcp->notch_rows && height_mm) ?
+		 dcp_notch_free_mm(height_mm, dcp->panel.adj_height_mm,
+				   g->panel_height, g->panel_height - dcp->notch_rows) :
+		 0;
+	ppi = dcp_panel_ppi(g->panel_width, width_mm);
+	safe_w = g->panel_width - g->safe_left - g->safe_right;
+	safe_h = g->panel_height - g->safe_top - g->safe_bottom;
+	scanout_y = dcp->notch_height ?: READ_ONCE(dcp->notch_scanout_y);
+	dcp_panel_compute_safe_bands(g, c, dcp->notch_rows, scanout_y, &bands);
+	return sysfs_emit(buf,
+			  "panel_width %u\n"
+			  "panel_height %u\n"
+			  "width_mm %d\n"
+			  "height_mm %d\n"
+			  "adj_height_mm %d\n"
+			  "ppi %u\n"
+			  "corner_radius %u %u %u %u\n"
+			  "corner_exponent %u\n"
+			  "notch_rows %u\n"
+			  "safe_area %u %u %u %u\n"
+			  "safe_area_top_insets %u %u\n"
+			  "safe_area_bottom_insets %u %u\n"
+			  "safe_area_top_left %u %u %u %u\n"
+			  "safe_area_top_right %u %u %u %u\n"
+			  "cutout %u %u %u %u %u %u %u %u\n"
+			  "camera_above_active_area %u\n"
+			  "scanout_offset_y %u\n",
+			  g->panel_width, g->panel_height,
+			  width_mm, height_mm, adj_mm, ppi,
+			  g->corners.valid ? g->corners.top_left : 0,
+			  g->corners.valid ? g->corners.top_right : 0,
+			  g->corners.valid ? g->corners.bottom_right : 0,
+			  g->corners.valid ? g->corners.bottom_left : 0,
+			  dcp_panel_effective_corner_exponent(g),
+			  dcp->notch_rows,
+			  g->safe_left, g->safe_top, safe_w, safe_h,
+			  bands.top_left_inset, bands.top_right_inset,
+			  bands.bottom_left_inset, bands.bottom_right_inset,
+			  bands.top_left.x, bands.top_left.y,
+			  bands.top_left.width, bands.top_left.height,
+			  bands.top_right.x, bands.top_right.y,
+			  bands.top_right.width, bands.top_right.height,
+			  c->width ? c->x : 0, c->width ? c->y : 0,
+			  c->width, c->width ? c->height : 0,
+			  c->width ? c->top_radius : 0,
+			  c->width ? c->bottom_radius : 0,
+			  c->width ? g->cutout_join_left : 0,
+			  c->width ? g->cutout_join_right : 0,
+			  dcp->camera_above_active_area ? 1U : 0U,
+			  scanout_y);
+}
+static DEVICE_ATTR_RO(panel_geometry);
+
 static ssize_t camera_above_active_area_show(struct device *kdev,
 					     struct device_attribute *attr, char *buf)
 {
@@ -1857,6 +1944,18 @@ static ssize_t capture_privacy_indicator_show(struct device *kdev,
 }
 static DEVICE_ATTR_RO(capture_privacy_indicator);
 
+static ssize_t capture_indicator_show(struct device *kdev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct drm_connector *connector = dev_get_drvdata(kdev);
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+
+	if (!dcp || !dcp->camera_ind.has_surf)
+		return -ENODEV;
+	return dcp_indicator_sysfs_show(dcp, buf);
+}
+static DEVICE_ATTR_RO(capture_indicator);
+
 static int apple_connector_late_register(struct drm_connector *connector)
 {
 	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
@@ -1872,22 +1971,47 @@ static int apple_connector_late_register(struct drm_connector *connector)
 		if (ret)
 			goto remove_notch;
 	}
+	if (dcp && dcp->panel_geom.corners.valid) {
+		ret = device_create_file(connector->kdev, &dev_attr_corner_radius);
+		if (ret)
+			goto remove_cutout;
+	}
+	if (dcp && dcp->panel_geom.valid) {
+		ret = device_create_file(connector->kdev, &dev_attr_panel_geometry);
+		if (ret)
+			goto remove_corner_radius;
+	}
 	if (dcp && dcp->camera_above_active_area) {
 		ret = device_create_file(connector->kdev, &dev_attr_camera_above_active_area);
 		if (ret)
-			goto remove_cutout;
+			goto remove_panel_geometry;
 	}
 	if (dcp && apple_dcp_owns_capture_indicator(dcp)) {
 		ret = device_create_file(connector->kdev, &dev_attr_capture_privacy_indicator);
 		if (ret)
 			goto remove_camera;
 	}
+	if (dcp && dcp->camera_ind.has_surf) {
+		ret = device_create_file(connector->kdev, &dev_attr_capture_indicator);
+		if (ret)
+			goto remove_privacy;
+		dcp_indicator_connector_register(dcp, connector->kdev);
+	}
 	ret = apple_connector_backlight_late_register(to_apple_connector(connector));
 	if (!ret)
 		return 0;
+	if (dcp && dcp->camera_ind.has_surf) {
+		dcp_indicator_connector_unregister(dcp);
+		device_remove_file(connector->kdev, &dev_attr_capture_indicator);
+	}
+remove_privacy:
 	device_remove_file(connector->kdev, &dev_attr_capture_privacy_indicator);
 remove_camera:
 	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
+remove_panel_geometry:
+	device_remove_file(connector->kdev, &dev_attr_panel_geometry);
+remove_corner_radius:
+	device_remove_file(connector->kdev, &dev_attr_corner_radius);
 remove_cutout:
 	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
 remove_notch:
@@ -1897,10 +2021,17 @@ remove_notch:
 
 static void apple_connector_early_unregister(struct drm_connector *connector)
 {
+	struct apple_dcp *dcp = apple_connector_panel_dcp(connector);
+
 	apple_connector_backlight_early_unregister(to_apple_connector(connector));
+	if (dcp)
+		dcp_indicator_connector_unregister(dcp);
 	/* Nothing if they were never created. */
+	device_remove_file(connector->kdev, &dev_attr_capture_indicator);
 	device_remove_file(connector->kdev, &dev_attr_capture_privacy_indicator);
 	device_remove_file(connector->kdev, &dev_attr_camera_above_active_area);
+	device_remove_file(connector->kdev, &dev_attr_panel_geometry);
+	device_remove_file(connector->kdev, &dev_attr_corner_radius);
 	device_remove_file(connector->kdev, &dev_attr_cutout_geometry);
 	device_remove_file(connector->kdev, &dev_attr_notch);
 }
@@ -2583,13 +2714,7 @@ static int apple_probe_per_dcp(struct device *dev,
 
 	supports_xrgb2101010 = dcp_data->fw_compat != DCP_FIRMWARE_H17P ||
 		dcp_data->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G;
-	/*
-	 * Interchange scanout is qualified on H17P profiles that opt in via
-	 * apple_dcp_hw_data (internal T8140 / J700); other H17P firmware
-	 * profiles stay on linear framebuffers until qualified.
-	 */
-	supports_interchange = dcp_data->fw_compat != DCP_FIRMWARE_H17P ||
-		dcp_data->hw.supports_interchange;
+	supports_interchange = dcp_supports_interchange(dcp_data);
 	/* The H17P swap surface has no is_premultiplied flag. */
 	supports_premultiplied = dcp_data->fw_compat != DCP_FIRMWARE_H17P;
 	if (bitmap_empty(iomfb_surfaces, DCP_MAX_PLANES))

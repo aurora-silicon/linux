@@ -206,11 +206,84 @@ static void property_service_and_removal(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p->bytes, 4096);
 }
 
+static void property_scalars(struct kunit *test)
+{
+	struct property_test *t = test->priv;
+	struct iomfb_properties *p = &t->props;
+	int ret;
+
+	/* Absent scalar returns success with zeroed output. */
+	memset(t->in, 0, 80);
+	memset(t->out, 0, 12);
+	strscpy(t->in + 4, "Missing", IOMFB_PROP_KEY_LEN);
+	KUNIT_ASSERT_EQ(test, iomfb_property_read_scalar(p, t->in, t->out), 0);
+	KUNIT_EXPECT_EQ(test, t->out[8], 0);
+
+	/* D563 (u64, service 0) write and nullable no-op preserving prior value. */
+	memset(t->in, 0, 76);
+	memset(t->out, 0, 4);
+	strscpy(t->in, "Rate", IOMFB_PROP_KEY_LEN);
+	put_unaligned_le64(0x1122334455667788ULL, t->in + 64);
+	ret = iomfb_property_write_scalar(p, D(563), t->in, 76, t->out, 4);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, t->out[0], 1);
+	put_unaligned_le64(0x9999ULL, t->in + 64);
+	t->in[72] = 1;
+	t->out[0] = 0;
+	ret = iomfb_property_write_scalar(p, D(563), t->in, 76, t->out, 4);
+	KUNIT_ASSERT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, t->out[0], 1);
+
+	memset(t->in, 0, 80);
+	memset(t->out, 0, 12);
+	strscpy(t->in + 4, "Rate", IOMFB_PROP_KEY_LEN);
+	KUNIT_ASSERT_EQ(test, iomfb_property_read_scalar(p, t->in, t->out), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(t->out), 0x1122334455667788ULL);
+	KUNIT_EXPECT_EQ(test, t->out[8], 1);
+
+	/* D104 stores only the single low byte; D415 isolates non-zero services. */
+	memset(t->in, 0, 80);
+	strscpy(t->in, "Flag", IOMFB_PROP_KEY_LEN);
+	put_unaligned_le32(0x12345601U, t->in + 64);
+	KUNIT_ASSERT_EQ(test, iomfb_property_write_scalar(p, D(104), t->in, 68, NULL, 0), 0);
+	memset(t->in, 0, 80);
+	memset(t->out, 0, 12);
+	strscpy(t->in + 4, "Flag", IOMFB_PROP_KEY_LEN);
+	KUNIT_ASSERT_EQ(test, iomfb_property_read_scalar(p, t->in, t->out), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(t->out), 1ULL);
+
+	memset(t->in, 0, 80);
+	memset(t->out, 0, 4);
+	put_unaligned_le32(7, t->in);
+	strscpy(t->in + 4, "Rate", IOMFB_PROP_KEY_LEN);
+	put_unaligned_le32(0x42, t->in + 68);
+	KUNIT_ASSERT_EQ(test, iomfb_property_write_scalar(p, D(415), t->in, 76, t->out, 4), 0);
+	KUNIT_EXPECT_EQ(test, t->out[0], 1);
+	KUNIT_EXPECT_EQ(test, p->scalar_count, 3);
+
+	/* D107 removes only service 0, leaving service 7 intact. */
+	memset(t->in, 0, 64);
+	strscpy(t->in, "Rate", IOMFB_PROP_KEY_LEN);
+	KUNIT_ASSERT_EQ(test, iomfb_property_remove_scalar(p, t->in), 0);
+	KUNIT_EXPECT_EQ(test, p->scalar_count, 2);
+
+	memset(t->in, 0, 80);
+	memset(t->out, 0, 12);
+	strscpy(t->in + 4, "Rate", IOMFB_PROP_KEY_LEN);
+	KUNIT_ASSERT_EQ(test, iomfb_property_read_scalar(p, t->in, t->out), 0);
+	KUNIT_EXPECT_EQ(test, t->out[8], 0);
+	put_unaligned_le32(7, t->in);
+	KUNIT_ASSERT_EQ(test, iomfb_property_read_scalar(p, t->in, t->out), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(t->out), 0x42ULL);
+	KUNIT_EXPECT_EQ(test, t->out[8], 1);
+}
+
 static struct kunit_case property_cases[] = {
 	KUNIT_CASE(property_transfer),
 	KUNIT_CASE(property_replacement_and_limits),
 	KUNIT_CASE(property_chunk_errors_and_recovery),
 	KUNIT_CASE(property_service_and_removal),
+	KUNIT_CASE(property_scalars),
 	{}
 };
 

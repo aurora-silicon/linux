@@ -177,6 +177,18 @@ impl Backend {
     }
 }
 
+impl job::InlineDoorbellBackend for Backend {
+    type InlineDoorbell = super::InlineDoorbell;
+
+    fn begin_inline_doorbells(&self) -> Self::InlineDoorbell {
+        super::InlineDoorbell::new()
+    }
+
+    fn flush_inline_doorbell(&self, doorbells: &mut Self::InlineDoorbell) -> Result {
+        self.flush_inline_doorbell_finish(doorbells)
+    }
+}
+
 impl job::Backend for Backend {
     fn creator_cluster_scheduling(&self) -> bool {
         self.shared.pin_scheduler_cluster()
@@ -188,20 +200,23 @@ impl job::Backend for Backend {
         self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
     }
     fn firmware_render_sources(&self) -> bool {
-        // M5 queues of one VM share a single UAT execution context via exec_share
+        // M5 and T6041 queues of one VM share a single UAT execution context via exec_share
         // (execution_share_id() != 0), keeping fragment writes cache-coherent with compute
         // consumers in the same execution share across firmware kick barriers. Consumers still
         // verify matching non-zero execution_share_id (same_execution) before converting or
         // emitting any render firmware wait.
-        self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
+        (self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
+            || self.shared.firmware_render_barriers)
             && self.context.execution_share_id() != 0
     }
     fn firmware_render_consumers(&self) -> bool {
-        // M5 render tiling kicks accept explicit cross-QID firmware barriers directly in
+        // M5 and T6041 render tiling kicks accept explicit cross-QID firmware barriers directly in
         // KickEntry without completion-wait records. Gate on M5 boards supporting
-        // firmware_cross_waits() and an active per-VM shared UAT execution context
-        // (execution_share_id() != 0) so producer and consumer share one cache-tag domain.
-        self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
+        // firmware_cross_waits() or SoCs with firmware_render_barriers enabled, plus an active
+        // per-VM shared UAT execution context (execution_share_id() != 0) so producer and consumer
+        // share one cache-tag domain.
+        (self.shared.m5_board.is_some_and(|board| board.firmware_cross_waits())
+            || self.shared.firmware_render_barriers)
             && self.context.execution_share_id() != 0
     }
     fn fence_queue(&self) -> Arc<kernel::workqueue::OwnedQueue> {
@@ -677,8 +692,18 @@ impl job::Backend for Backend {
         use crate::g17::command::Validated;
         let Some(policy) = self.shared.render_policy else { return Ok(()) };
         let priority = self.context.policy().priority();
+        // Refuse unrepresentable scratch before reserving pools or queueing work.
+        let gen1 = self.shared.m5_board.is_some_and(|board| board.g17p_regs());
         match command {
             Validated::Render { pass, resources, plan, .. } => {
+                if gen1 {
+                    if let Some(stages) = resources.as_deref().and_then(|p| p.stage_scs_ref()) {
+                        for stage in stages {
+                            stage.scratch.gen1(stage.auxiliary_allocation)?;
+                            stage.intersection.register_words(true)?;
+                        }
+                    }
+                }
                 *plan = Some(
                     if self.shared.m5_board.is_some_and(|board| board.default_render_resources()) {
                         policy.plan_with_pass_floor(resources.as_deref(), pass, priority)?
@@ -698,7 +723,15 @@ impl job::Backend for Backend {
                     *pair_window = window;
                 }
             }
-            Validated::Compute { resources, plan, m5_scratch, cdm_auxiliary_allocation, .. } => {
+            Validated::Compute {
+                resources, plan, m5_scratch, cdm_auxiliary_allocation, intersections, ..
+            } => {
+                if gen1 {
+                    m5_scratch.gen1(*cdm_auxiliary_allocation)?;
+                    if let Some(tables) = intersections {
+                        tables.m5.register_words(true)?;
+                    }
+                }
                 if let Some(programs) = resources {
                     *plan = Some(policy.plan_compute_scs(programs, priority, m5_scratch.layout(),
                         *cdm_auxiliary_allocation)?);
@@ -979,22 +1012,32 @@ impl job::Backend for Backend {
         result.unwrap_or(Decision::Own)
     }
 
-    fn try_early(&self, packet: &Arc<Packet>) -> bool {
+    fn try_early(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut Self::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> bool {
         match packet.engine() {
-            Engine::Render => self.try_render_early(packet),
-            Engine::Compute => self.try_compute_early(packet),
+            Engine::Render => self.try_render_early(packet, doorbells, defer_doorbell),
+            Engine::Compute => self.try_compute_early(packet, doorbells, defer_doorbell),
         }
     }
 
-    fn try_publish_queued(&self, packet: &Arc<Packet>) -> Option<Result> {
+    fn try_publish_queued(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut Self::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> Option<Result> {
         match packet.engine() {
-            Engine::Render => self.try_render_queued(packet),
-            Engine::Compute => self.try_compute_queued(packet),
+            Engine::Render => self.try_render_queued(packet, doorbells, defer_doorbell),
+            Engine::Compute => self.try_compute_queued(packet, doorbells, defer_doorbell),
         }
     }
 
     fn use_rt_scheduler(&self) -> bool {
-        self.context.is_m5()
+        true
     }
 
     fn count_backlog(&self, packet: &Packet) {

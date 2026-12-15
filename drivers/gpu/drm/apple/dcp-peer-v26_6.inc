@@ -528,55 +528,6 @@ static int dcp_peer_copy_dsc(struct apple_dcp *primary, struct apple_dcp *peer)
 	return 0;
 }
 
-/* ---- split timing for the half-width derived mode ---- */
-
-static void dcp_peer_split_timing(u8 *timing)
-{
-	static const u8 half_fields[] = { 4, 8, 12, 16, 20, 28, 68 };
-
-	for (unsigned int i = 0; i < sizeof(half_fields); i++) {
-		u8 *field = timing + half_fields[i];
-
-		put_unaligned_le32(get_unaligned_le32(field) >> 1, field);
-	}
-	put_unaligned_le32((s32)get_unaligned_le32(timing + 24) / 2,
-			   timing + 24);
-}
-
-/* ---- A364/A365: get video data and insert merge modes ---- */
-
-struct dcp_peer_video_data {
-	u8 timing[0x50];
-	u8 color[0x20];
-} __packed;
-
-struct dcp_peer_get_video_req {
-	struct dcp_peer_video_data video;
-	__le32 timing_id, color_id;
-	u8 requires_merge, timing_null, color_null, requires_merge_null;
-} __packed;
-
-struct dcp_peer_get_video_resp {
-	struct dcp_peer_video_data video;
-	u8 requires_merge, success, padding[2];
-} __packed;
-
-struct dcp_peer_insert_video_req {
-	struct dcp_peer_video_data video;
-	__le32 timing_id, color_id;
-	u8 timing_null, color_null, padding[2];
-} __packed;
-
-struct dcp_peer_insert_video_resp {
-	struct dcp_peer_video_data video;
-	u8 success, padding[3];
-} __packed;
-
-static_assert(sizeof(struct dcp_peer_get_video_req) == 0x7c);
-static_assert(sizeof(struct dcp_peer_get_video_resp) == 0x74);
-static_assert(sizeof(struct dcp_peer_insert_video_req) == 0x7c);
-static_assert(sizeof(struct dcp_peer_insert_video_resp) == 0x74);
-
 /* ---- paired modeset ---- */
 
 static int dcp_peer_prepare_vftg(struct apple_dcp *dcp, struct apple_dcp *peer,

@@ -624,6 +624,106 @@ static void __init gate_t6031_no_storage_request(struct kunit *test)
 	gt_expect_refused(test);
 }
 
+/*
+ * External display processor power-chain resolution (gate_ext_resolve()):
+ * T6031/T6034 resolve dispextN_fe -> dispextN_cpu -> dispextN_sys from
+ * ps_chain[0] == PMP_PS_DISP_FE while keeping DART/mbox on dispextN_cpu.
+ */
+static void __init gt_t6031_ext_prepare(struct kunit *test)
+{
+	gt_add_u32(test, "/soc/dcpext@38ac00000", "apple,t6030-dcpext-memory-ready", 1);
+	gt_add_u32(test, "/soc/dcpext@38ac00000", "memory-region", 1);
+	gt_add_bool(test, "/soc/pmp_report@2903c0000/report@11", "apple,always-on");
+}
+
+static void __init gate_t6031_ext_fe_before_cpu(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	struct gate_ext ext = {};
+
+	gt_t6031_ext_prepare(test);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+
+	ext.dcp = of_node_get(gt_node(test, "/soc/dcpext@38ac00000"));
+	KUNIT_EXPECT_EQ(test, gate_ext_resolve(&ext), 0);
+	KUNIT_EXPECT_EQ(test, ext.index, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, ext.fe,
+			    gt_node(test, "/soc/power-management@292280000/power-controller@310"));
+	KUNIT_EXPECT_PTR_EQ(test, ext.cpu,
+			    gt_node(test, "/soc/power-management@292280000/power-controller@318"));
+	KUNIT_EXPECT_PTR_EQ(test, ext.sys,
+			    gt_node(test, "/soc/power-management@292280000/power-controller@300"));
+	KUNIT_EXPECT_PTR_EQ(test, ext.entry,
+			    gt_node(test, "/soc/pmp_report@2903c0000/report@11"));
+	gate_ext_put(&ext);
+}
+
+static void __init gate_t6031_ext_cpu_first_rejected(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	struct gate_ext ext = {};
+
+	gt_t6031_ext_prepare(test);
+	gt_set_u32(test, "/soc/dcpext@38ac00000", "power-domains",
+		   gt_node(test, "/soc/power-management@292280000/power-controller@318")->phandle);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+
+	ext.dcp = of_node_get(gt_node(test, "/soc/dcpext@38ac00000"));
+	KUNIT_EXPECT_EQ(test, gate_ext_resolve(&ext), -EINVAL);
+	gate_ext_put(&ext);
+}
+
+static void __init gate_t6031_ext_dart_on_fe_rejected(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	struct gate_ext ext = {};
+
+	gt_t6031_ext_prepare(test);
+	gt_set_u32(test, "/soc/iommu@38930c000", "power-domains",
+		   gt_node(test, "/soc/power-management@292280000/power-controller@310")->phandle);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+
+	ext.dcp = of_node_get(gt_node(test, "/soc/dcpext@38ac00000"));
+	KUNIT_EXPECT_EQ(test, gate_ext_resolve(&ext), -EINVAL);
+	gate_ext_put(&ext);
+}
+
+static void __init gate_t6031_ext_cpu_before_fe(struct kunit *test)
+{
+	struct gate_test *t = test->priv;
+	struct gate_soc cpu_first = gate_t6031;
+	struct gate_ext ext = {};
+	int ret;
+
+	cpu_first.ps_chain[0] = PMP_PS_DISP_CPU;
+	cpu_first.ps_chain[1] = PMP_PS_DISP_FE;
+	cpu_first.ps_chain[2] = PMP_PS_DISP_SYS;
+
+	gt_t6031_ext_prepare(test);
+	/* Rewire into T6030 order: dcpext -> cpu -> fe -> sys. */
+	gt_set_u32(test, "/soc/dcpext@38ac00000", "power-domains",
+		   gt_node(test, "/soc/power-management@292280000/power-controller@318")->phandle);
+	gt_set_u32(test, "/soc/power-management@292280000/power-controller@318", "power-domains",
+		   gt_node(test, "/soc/power-management@292280000/power-controller@310")->phandle);
+	gt_set_u32(test, "/soc/power-management@292280000/power-controller@310", "power-domains",
+		   gt_node(test, "/soc/power-management@292280000/power-controller@300")->phandle);
+	KUNIT_ASSERT_EQ(test, of_changeset_apply(&t->cs), 0);
+
+	ext.dcp = of_node_get(gt_node(test, "/soc/dcpext@38ac00000"));
+	gate_soc = &cpu_first;
+	ret = gate_ext_resolve(&ext);
+	gate_soc = t->s->soc;
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_EQ(test, ext.index, 0U);
+	KUNIT_EXPECT_PTR_EQ(test, ext.cpu,
+			    gt_node(test, "/soc/power-management@292280000/power-controller@318"));
+	KUNIT_EXPECT_PTR_EQ(test, ext.fe,
+			    gt_node(test, "/soc/power-management@292280000/power-controller@310"));
+	KUNIT_EXPECT_PTR_EQ(test, ext.sys,
+			    gt_node(test, "/soc/power-management@292280000/power-controller@300"));
+	gate_ext_put(&ext);
+}
+
 /* Last: the enabled path again, after every refusal was undone. */
 static void __init gate_t6031_enabled_again(struct kunit *test)
 {
@@ -1269,7 +1369,7 @@ static void __init gate_t8122_dcpext_alias_window(struct kunit *test)
 	of_changeset_destroy(&cs);
 }
 
-/* A legacy crossbar without T8122 runtime PM still pins ATC common on. */
+/* A legacy crossbar without runtime PM still pins ATC common on. */
 static void __init gate_t8122_dcpext_xbar_legacy_common(struct kunit *test)
 {
 	gt_t8122_dcpext_firmware(test, gt_v14_7, gt_v14_7);
@@ -1280,6 +1380,31 @@ static void __init gate_t8122_dcpext_xbar_legacy_common(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T8122_XBAR0));
 	KUNIT_EXPECT_TRUE(test, of_property_read_bool(gt_node(test, GT_T8122_ATC0_COMMON),
 						      "apple,always-on"));
+}
+
+/* A T6031 crossbar uses runtime PM and does not pin ATC common on. */
+static void __init gate_t8122_dcpext_xbar_t6031_common(struct kunit *test)
+{
+	static const char * const compat[] = {
+		"apple,t6031-display-crossbar",
+		"apple,t6020-display-crossbar",
+	};
+	struct gate_test *t = test->priv;
+
+	gt_t8122_dcpext_firmware(test, gt_v14_7, gt_v14_7);
+	gt_remove(test, GT_T8122_XBAR0, "compatible");
+	KUNIT_ASSERT_EQ(test,
+			of_changeset_add_prop_string_array(&t->cs,
+							   gt_node(test, GT_T8122_XBAR0),
+							   "compatible", compat,
+							   ARRAY_SIZE(compat)),
+			0);
+	gt_run(test);
+	gt_expect_enabled(test);
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T8122_DCPEXT));
+	KUNIT_EXPECT_TRUE(test, gt_okay(test, GT_T8122_XBAR0));
+	KUNIT_EXPECT_FALSE(test, of_property_read_bool(gt_node(test, GT_T8122_ATC0_COMMON),
+						       "apple,always-on"));
 }
 
 /* The case and suite structs outlive init: only the functions are init code. */
@@ -1303,6 +1428,10 @@ static struct kunit_case gate_t6031_cases[] __refdata = {
 	KUNIT_CASE(gate_t6031_dcp_links_storage),
 	KUNIT_CASE(gate_t6031_disp_not_always_on),
 	KUNIT_CASE(gate_t6031_no_storage_request),
+	KUNIT_CASE(gate_t6031_ext_fe_before_cpu),
+	KUNIT_CASE(gate_t6031_ext_cpu_first_rejected),
+	KUNIT_CASE(gate_t6031_ext_dart_on_fe_rejected),
+	KUNIT_CASE(gate_t6031_ext_cpu_before_fe),
 	KUNIT_CASE(gate_t6031_enabled_again),
 	{}
 };
@@ -1368,6 +1497,7 @@ static struct kunit_case gate_t8122_cases[] __refdata = {
 	KUNIT_CASE(gate_t8122_dcpext_v27_2_no_panel_window),
 	KUNIT_CASE(gate_t8122_dcpext_alias_window),
 	KUNIT_CASE(gate_t8122_dcpext_xbar_legacy_common),
+	KUNIT_CASE(gate_t8122_dcpext_xbar_t6031_common),
 	KUNIT_CASE(gate_t8122_enabled_again),
 	{}
 };

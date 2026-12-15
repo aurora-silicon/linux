@@ -18,9 +18,15 @@
 		status = "disabled";
 	};
 
+	/*
+	 * The coprocessor's CPU DART. Its address filter is the page at
+	 * 0x40d044000 (ADT dart-ave0 reg[3]), which the bootloader programs.
+	 */
 	ave_dart0: iommu@40d040000 {
 		compatible = "apple,t6000-dart";
-		reg = <0x4 0x0d040000 0 0x4000>;
+		reg = <0x4 0x0d040000 0 0x4000>,
+		      <0x4 0x0d044000 0 0x4000>;
+		reg-names = "dart", "dapf";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ 0 1028 IRQ_TYPE_LEVEL_HIGH>;
 		power-domains = <&ps_venc_sys>;
@@ -714,8 +720,15 @@
 		power-domains = <&ps_disp0_cpu0>;
 	};
 
+	dcp_power: display-power@28e580000 {
+		compatible = "apple,t6000-display-power", "apple,t8103-display-power";
+		reg = <0x2 0x8e580000 0x0 0xc000>;
+		reg-names = "ps";
+	};
+
 	dcp: dcp@38bc00000 {
 		compatible = "apple,t6000-dcp", "apple,dcp";
+		apple,display-power = <&dcp_power>;
 		mboxes = <&dcp_mbox>;
 		mbox-names = "mbox";
 		iommus = <&dcp_dart 0 0x0 0x0 0x0 0xfc000000>;

@@ -363,6 +363,8 @@ pub(crate) struct Submission {
 
 /// What the per-command checks need.
 pub(crate) struct Context<'a> {
+    /// Render pool geometry selected at device startup.
+    pub(crate) wide_render_scs: bool,
     /// The submitting VM.
     pub(crate) vm: &'a mmu::Vm,
     /// The queue's USC window base.
@@ -1161,6 +1163,32 @@ fn compact(gva: u64) -> bool {
     (0x1000000000..0x9000000000).contains(&gva)
 }
 
+/// Bit 0 can suppress colour output. Check the depth-only pass properties
+/// visible in the command. Userspace tracks logical colours and shader writes.
+fn check_zls_control(cfg: &hw::Config, cmd: &uapi::drm_asahi_cmd_render) -> Result {
+    const DEPTH_ONLY: u64 = 1;
+    const DEPTH_TRANSFER: u64 = (1 << 15) | (1 << 19);
+
+    if cmd.zls_ctrl & !(0x060c_c1fe | DEPTH_ONLY) != 0
+        || (cmd.zls_ctrl & DEPTH_ONLY != 0
+            && (!cfg.supports_zls_depth_only()
+                || cmd.samples != 1
+                || cmd.sample_size_B != 0
+                || cmd.depth.base == 0
+                || cmd.stencil.base != 0
+                || cmd.zls_ctrl & DEPTH_TRANSFER == 0))
+        || cmd.isp_zls_pixels & 0xc0000000 != 0
+        || !matches!((cmd.zls_ctrl >> 25) & 3, 0 | 2)
+        || ((cmd.zls_ctrl >> 1) & 1) != ((cmd.zls_ctrl >> 5) & 1)
+        || ((cmd.zls_ctrl >> 2) & 1) != ((cmd.zls_ctrl >> 6) & 1)
+        || ((cmd.zls_ctrl >> 3) & 1) != ((cmd.zls_ctrl >> 7) & 1)
+        || ((cmd.zls_ctrl >> 4) & 1) != ((cmd.zls_ctrl >> 8) & 1)
+    {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
 /// Validate Z/S register state (including compressed metadata) and coverage through each layer
 /// base. This is a minimum span check, not a complete plane-extent validation: the UAPI does
 /// not describe the complete ZLS surface layout. The encoded stride is a register word, not a
@@ -1264,16 +1292,10 @@ fn check_render_for(
         || cmd.sampler_heap != 0
         || cmd.sampler_count != 0
         || cmd.ppp_ctrl & !0x203 != 0
-        || cmd.zls_ctrl & !0x00000000060cc1fe != 0
-        || cmd.isp_zls_pixels & 0xc0000000 != 0
-        || !matches!((cmd.zls_ctrl >> 25) & 3, 0 | 2)
-        || ((cmd.zls_ctrl >> 1) & 1) != ((cmd.zls_ctrl >> 5) & 1)
-        || ((cmd.zls_ctrl >> 2) & 1) != ((cmd.zls_ctrl >> 6) & 1)
-        || ((cmd.zls_ctrl >> 3) & 1) != ((cmd.zls_ctrl >> 7) & 1)
-        || ((cmd.zls_ctrl >> 4) & 1) != ((cmd.zls_ctrl >> 8) & 1)
     {
         return Err(EINVAL);
     }
+    check_zls_control(context.cfg, cmd)?;
     // VDM: compact-addressable and readable; scissor: four-byte aligned.
     let vdm = cmd.vdm_ctrl_stream_base;
     let scissor = cmd.isp_scissor_base;
@@ -1349,7 +1371,7 @@ fn check_intersection(
 /// Per-command render ray-query admission. A render's scratch must fit what its queue
 /// reserved (`render_scs_layout`): the render's UMA pool was sized for that (EINVAL beyond it,
 /// as on the M4 Pro). Returns the SCS-capable pool the render runs on, sized for the
-/// reservation ([`super::rt::pool_seeds`]).
+/// reservation ([`crate::rt_scs::pool_seeds`]).
 fn check_render_ray(
     batch: &mut SpanBatch,
     context: &Context<'_>,
@@ -1362,12 +1384,14 @@ fn check_render_ray(
         return Ok(super::rt::ScsSeeds::NONE);
     }
     let pages = stages.map(|stage| stage.scratch.pages());
-    let needed = super::rt::required_seeds(context.active_cores, &pages)?;
-    let reserved = super::rt::required_seeds(context.active_cores, &context.render_scs)?;
+    let geometry = super::rt::render_geometry(context.wide_render_scs);
+    let needed = crate::rt_scs::required_seeds(&geometry, context.active_cores, &pages)?;
+    let reserved =
+        crate::rt_scs::required_seeds(&geometry, context.active_cores, &context.render_scs)?;
     if needed > reserved {
         return Err(EINVAL);
     }
-    let pool = super::rt::pool_seeds(context.active_cores, context.render_scs)?;
+    let pool = crate::rt_scs::pool_seeds(&geometry, context.active_cores, context.render_scs)?;
     Ok(super::rt::ScsSeeds { needed, pool })
 }
 
