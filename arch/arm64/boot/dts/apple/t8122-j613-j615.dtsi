@@ -538,7 +538,7 @@
 
 &sleep {
 	apple,debug-port = <&hpm0>;
-	apple,wake-enable = <155 208>;
+	apple,wake-enable = <155 88 90 208>;
 	status = "okay";
 };
 
