@@ -119,15 +119,6 @@ impl TsDropNode {
     pub(crate) fn new(writes: KVec<TimestampWrite>) -> Result<KBox<Self>> {
         Ok(KBox::new(Self { writes, next: None }, GFP_KERNEL)?)
     }
-
-    /// Writes the user timestamps of a command that retired at `retired_ns` with the firmware
-    /// stamps `fw_times` ([`FwTimes::user_ns`]).
-    pub(crate) fn publish(&self, fw_times: FwTimes, retired_ns: u64) {
-        let ns = fw_times.user_ns(fw_times.words().as_ref(), retired_ns);
-        for tw in self.writes.iter() {
-            tw.write_hardirq(ns[tw.which]);
-        }
-    }
 }
 
 pub(crate) struct TsDropList {
@@ -170,10 +161,10 @@ pub(crate) enum FwTimes {
     M5Render(*const u64),
     ClassicCompute(*const u8),
     ClassicRender(*const u8),
-    /// Tier 3 stamps, read by the host once the command completed: compute start/end, or
-    /// vertex start/end and fragment start/end.
-    Tier3Compute([u64; 2]),
-    Tier3Render([u64; 4]),
+    /// Tier 3 WC timestamp pointers read in hardirq on retirement: compute `[start, end]`, or
+    /// `(ta [start, end], fs [start, end])`.
+    Tier3Compute(*const u8),
+    Tier3Render(*const u8, *const u8),
 }
 
 impl FwTimes {
@@ -189,7 +180,7 @@ impl FwTimes {
                 let ok = stage_ok(t[0], t[1]) && stage_ok(t[2], t[3]);
                 [ok, ok]
             }
-            Self::M5Render(_) | Self::ClassicRender(_) | Self::Tier3Render(_) => {
+            Self::M5Render(_) | Self::ClassicRender(_) | Self::Tier3Render(_, _) => {
                 [stage_ok(t[0], t[1]), stage_ok(t[2], t[3])]
             }
         }
@@ -242,20 +233,40 @@ impl FwTimes {
     }
 
     fn words(self) -> Option<[u64; 4]> {
+        let read_pair = |p: *const u8| -> [u64; 2] {
+            let mut out = [0u64; 2];
+            for (v, o) in out.iter_mut().zip([0usize, 8]) {
+                // SAFETY: `p` covers the 16-byte WC stamp pair while the command can retire.
+                let (lo, hi) = unsafe {
+                    (
+                        core::ptr::read_volatile(p.add(o).cast::<u32>()),
+                        core::ptr::read_volatile(p.add(o + 4).cast::<u32>()),
+                    )
+                };
+                *v = u64::from(u32::from_le(lo)) | (u64::from(u32::from_le(hi)) << 32);
+            }
+            out
+        };
         let (p, offs, cached): (*const u8, &[usize], bool) = match self {
             Self::None => return None,
-            Self::M5Compute([start, end])
-            | Self::G17pCompute([start, end])
-            | Self::Tier3Compute([start, end]) => return Some([start, end, 0, 0]),
-            Self::Tier3Render(t) => return Some(t),
+            Self::M5Compute([start, end]) | Self::G17pCompute([start, end]) => {
+                return Some([start, end, 0, 0]);
+            }
+            Self::Tier3Render(ta, fs) => {
+                shim::dsb_ld();
+                let [t0, t1] = read_pair(ta);
+                let [f0, f1] = read_pair(fs);
+                return Some([t0, t1, f0, f1]);
+            }
             Self::G17pRender(p) => (p.cast(), &[0, 8], false),
             Self::M5Render(p) => (p.cast(), &[0, 8, 0x10, 0x18], false),
             Self::ClassicCompute(p) => (p, &[0, 8], true),
             Self::ClassicRender(p) => (p, &[0, 8, 0x20, 0x28], false),
+            Self::Tier3Compute(p) => (p, &[0, 8], false),
         };
         if cached {
             shim::flush_inval_range(p, offs[offs.len() - 1] + 8);
-        } else if matches!(self, Self::ClassicRender(_)) {
+        } else if matches!(self, Self::ClassicRender(_) | Self::Tier3Compute(_)) {
             shim::dsb_ld();
         } else {
             core::sync::atomic::fence(Ordering::Acquire);

@@ -2171,7 +2171,15 @@ fw_work_cb! {
     sksm_scrub_work_cb => |fw| fw.run_sksm_scrub();
     feed_work_cb => |fw| fw.run_feed_work();
     tier3_event_work_cb => |fw| {
-        if let Some(rt) = fw.tier3.lock().clone() { rt.service_events(); }
+        if let Some(rt) = fw.tier3.lock().clone() {
+            rt.service_events();
+            let gpu_ts = shim::timer_counter();
+            let (rc, _) = fw.retire_qid_hardirq(crate::v27_2_rt::COMPUTE_EVENT_SLOT, gpu_ts);
+            let (rr, _) = fw.retire_qid_hardirq(crate::v27_2_rt::FS_EVENT_SLOT, gpu_ts);
+            if rc != 0 || rr != 0 {
+                fw.progress_notify();
+            }
+        }
     };
 }
 
@@ -4127,6 +4135,22 @@ impl Firmware {
             &self.shmem_ready,
             &self.crashed,
         )?;
+        self.register_slot(
+            crate::v27_2_rt::COMPUTE_EVENT_SLOT,
+            rt.comp_slot(),
+            rt.compute_user_stamp_cpu(),
+            0,
+            u32::MAX,
+            None,
+        );
+        self.register_slot(
+            crate::v27_2_rt::FS_EVENT_SLOT,
+            rt.render_slot(),
+            rt.fs_user_stamp_cpu(),
+            0,
+            u32::MAX,
+            None,
+        );
         *self.tier3.lock() = Some(rt);
         Ok(())
     }
@@ -4136,9 +4160,15 @@ impl Firmware {
         vm: &Arc<crate::vm::Vm>,
         usc_exec_base: u64,
         decoded: &crate::ring::DecodedCmd,
-    ) -> Result<crate::fence::FwTimes> {
+        ts_node: &mut Option<KBox<crate::fence::TsDropNode>>,
+        pending_db: &mut u8,
+    ) -> Result<crate::v27_2_rt::Tier3Submit> {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
-        rt.submit_compute_sync(vm, usc_exec_base, decoded, &self.crashed)
+        let res = rt.submit_compute(vm, usc_exec_base, decoded, ts_node, pending_db)?;
+        if matches!(res, crate::v27_2_rt::Tier3Submit::Submitted(_)) {
+            self.note_slot_active(crate::v27_2_rt::COMPUTE_EVENT_SLOT);
+        }
+        Ok(res)
     }
 
     pub(crate) fn submit_tier3_render(
@@ -4146,9 +4176,23 @@ impl Firmware {
         vm: &Arc<crate::vm::Vm>,
         usc_exec_base: u64,
         decoded: &crate::ring::DecodedCmd,
-    ) -> Result<crate::fence::FwTimes> {
+        ts_node: &mut Option<KBox<crate::fence::TsDropNode>>,
+        pending_db: &mut u8,
+    ) -> Result<crate::v27_2_rt::Tier3Submit> {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
-        rt.submit_render_sync(vm, usc_exec_base, decoded, &self.crashed)
+        let res = rt.submit_render(vm, usc_exec_base, decoded, ts_node, pending_db)?;
+        if matches!(res, crate::v27_2_rt::Tier3Submit::Submitted(_)) {
+            self.note_slot_active(crate::v27_2_rt::FS_EVENT_SLOT);
+        }
+        Ok(res)
+    }
+
+    pub(crate) fn ring_tier3_doorbells(&self, mask: u8) -> Result {
+        if mask == 0 {
+            return Ok(());
+        }
+        let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
+        rt.ring_doorbells(mask)
     }
 
     fn boot_classic(&self, topo: &Topology, opp: &OppTable, asc: &IoRegion) -> Result {
@@ -4529,6 +4573,13 @@ impl Firmware {
             return false;
         }
         if self.spec.is_tier3() {
+            shim::dsb_ld();
+            let gpu_ts = shim::timer_counter();
+            let (rc, _) = self.retire_qid_hardirq(crate::v27_2_rt::COMPUTE_EVENT_SLOT, gpu_ts);
+            let (rr, _) = self.retire_qid_hardirq(crate::v27_2_rt::FS_EVENT_SLOT, gpu_ts);
+            if rc != 0 || rr != 0 {
+                self.progress.notify();
+            }
             let w = self.tier3_event_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
             let _ = shim::work_queue(w);
             return true;
@@ -9564,6 +9615,10 @@ impl Firmware {
         self.set_clpc_ctx(None);
         let is_classic = self.spec.is_classic();
         /* Tier 3 owns its RTKit shutdown handshake and queue teardown. */
+        if self.spec.is_tier3() {
+            self.finish_slot(crate::v27_2_rt::COMPUTE_EVENT_SLOT);
+            self.finish_slot(crate::v27_2_rt::FS_EVENT_SLOT);
+        }
         if let Some(rt) = self.tier3.lock().take() {
             if was_healthy {
                 rt.shutdown(&self.crashed);

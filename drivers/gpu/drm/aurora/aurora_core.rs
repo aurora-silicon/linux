@@ -5685,7 +5685,7 @@ mod tests {
         for r in [
             FwTimes::M5Render(null),
             FwTimes::ClassicRender(null.cast()),
-            FwTimes::Tier3Render([0; 4]),
+            FwTimes::Tier3Render(null.cast(), null.cast()),
         ] {
             let g = chk(r, &[ts, 0, fs, fe], ret, [ns(ts), ns(fs), ns(fs), ns(fe)]);
             eqs!(g[3] - g[2] => 100_000, g[3] - g[0] => 300_000);
@@ -5711,7 +5711,7 @@ mod tests {
         ] { eqs!(g17p.user_ns(Some(&raw), ret) => want); }
         for comp in [
             FwTimes::M5Compute([0, 0]), FwTimes::G17pCompute([0, 0]),
-            FwTimes::ClassicCompute(null.cast()), FwTimes::Tier3Compute([0, 0]),
+            FwTimes::ClassicCompute(null.cast()), FwTimes::Tier3Compute(null.cast()),
         ] {
             for (raw, want) in [
                 ([fs, fe, 0, 0], [ns(fs), ns(fe)]),
@@ -9290,15 +9290,19 @@ mod tests {
 
     #[test]
     fn test_tier3_lower_ttb0_and_isolation() {
-        /* Compute preempt and render client buffers must sit in lower 39-bit TTB0 L1[7]
-         * above VM_END_39BIT, non-overlapping, and with hardware flag bits 50 & 63 clear. */
-        let ranges: [(u64, u64); 5] = [
-            (v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE, 0x10_0000),
-            (v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA, 0x20_0000),
-            (v27_2_rt::TIER3_RENDER_TPC_VA, 0x10_0000),
-            (v27_2_rt::TIER3_RENDER_TILEMAP_VA, 0x40_0000),
-            (v27_2_rt::TIER3_RENDER_AUX_FB_VA, 0x8000),
-        ];
+        /* Compute preempt and all pipelined render slot client buffers must sit in lower
+         * 39-bit TTB0 L1[7] above VM_END_39BIT, non-overlapping, and with hardware flag
+         * bits 50 & 63 clear. */
+        let mut ranges: [(u64, u64); 1 + 4 * v27_2_rt::RENDER_PASS_SLOTS] =
+            [(0, 0); 1 + 4 * v27_2_rt::RENDER_PASS_SLOTS];
+        ranges[0] = (v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE, 0x10_0000);
+        for s in 0..v27_2_rt::RENDER_PASS_SLOTS {
+            let off = (s as u64) * v27_2_rt::TIER3_RENDER_SLOT_STRIDE;
+            ranges[1 + 4 * s] = (v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA + off, 0x20_0000);
+            ranges[1 + 4 * s + 1] = (v27_2_rt::TIER3_RENDER_TPC_VA + off, 0x10_0000);
+            ranges[1 + 4 * s + 2] = (v27_2_rt::TIER3_RENDER_TILEMAP_VA + off, 0x40_0000);
+            ranges[1 + 4 * s + 3] = (v27_2_rt::TIER3_RENDER_AUX_FB_VA + off, 0x8000);
+        }
         for &(base, size) in &ranges {
             assert!(base >= v27_2_rt::TIER3_TVB_LOWER_BASE + 0x400_0000);
             assert!(base + size < 0x80_0000_0000);
@@ -9313,6 +9317,39 @@ mod tests {
                 );
             }
         }
+
+        /* Tier 3 async StampSlot retirement: compute starts at base 1 (after BootJob),
+         * retires in order via wire stamp >> 8, and aborts remaining fences on recovery. */
+        let comp_slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(v27_2_rt::COMPUTE_EVENT_SLOT, 1, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let mut comp_ts = [0u8; 16];
+        comp_ts[0..8].copy_from_slice(&24_000_000u64.to_le_bytes());
+        comp_ts[8..16].copy_from_slice(&24_002_400u64.to_le_bytes());
+        let mut p1 = ok!(comp_slot.prepare(true));
+        let (f1, s1) = ok!(comp_slot.push_full(
+            &mut p1,
+            None,
+            fence::FwTimes::Tier3Compute(comp_ts.as_ptr()),
+        ));
+        let mut p2 = ok!(comp_slot.prepare(true));
+        let (f2, s2) = ok!(comp_slot.push_full(
+            &mut p2,
+            None,
+            fence::FwTimes::Tier3Compute(comp_ts.as_ptr()),
+        ));
+        eqs!(s1 => 2, s2 => 3, comp_slot.in_flight() => 2);
+        assert!(!shim::fence_is_signaled(f1.raw()));
+        assert!(!shim::fence_is_signaled(f2.raw()));
+        eqs!(comp_slot.retire_hardirq(u64::from(((s1 as u32) << 8) >> 8), 24_005_000) => 1);
+        assert!(shim::fence_is_signaled(f1.raw()));
+        eqs!(shim::fence_error(f1.raw()) => 0);
+        assert!(!shim::fence_is_signaled(f2.raw()));
+        comp_slot.abort_all(EIO);
+        assert!(shim::fence_is_signaled(f2.raw()));
+        eqs!(shim::fence_error(f2.raw()) => EIO.to_errno());
+        eqs!(comp_slot.in_flight() => 0);
 
         /* All Tier 3 (G13/G14) firmware 27.2 chips share kernel TTB1 in user ASIDs so
          * gPM_SP(0) can read/write KernelGpu parameter-buffer page_list/block_list, while
