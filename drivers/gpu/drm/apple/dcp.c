@@ -426,8 +426,9 @@ static int dcp_secure_port_init(struct apple_dcp *dcp)
  * once its secure port has gone idle. A device tree without those keeps the firmware
  * running: DPMS is the backlight alone and the display stays up across a sleep. A SoC
  * without a secure mailbox says so (hw.s2r_no_secure_port). Power words from the device
- * tree stop the firmware by default; a SoC whose static words are only derived (T8142) does
- * so with appledrm.s2r_untested (default on).
+ * tree stop the firmware by default; a SoC whose static layout is tied to a per-board
+ * sleep gate (hw.s2r_sleep_tested_compat) enables it only when the board's DT marks that
+ * sleep controller with apple,sleep-tested.
  */
 /*
  * hw.s2r without a layout in its hw data takes its words from the device tree, the ones its
@@ -591,7 +592,7 @@ static void dcp_s2r_check_dt(struct apple_dcp *dcp)
 	/*
 	 * Without a layout from the device tree, an external DCP keeps the fixed DISPEXT0
 	 * sequence it had before (T8140); a firmware-27 one is then not dcp_s2r_ext_capable()
-	 * without the lab parameter and refuses a deep sleep instead.
+	 * and refuses a deep sleep instead.
 	 */
 	if (dcp->hw.s2r_ext && !dcp->hw.s2r_layout) {
 		int ret = dcp_s2r_layout_from_dt(dcp, false) ?: dcp_s2r_layout_streams(dcp);
@@ -601,8 +602,8 @@ static void dcp_s2r_check_dt(struct apple_dcp *dcp)
 			dcp->s2r_dt_layout_ok = false;
 		}
 	}
-	if (dcp->hw.s2r && dcp->hw.s2r_untested)
-		dev_info(dcp->dev, "firmware stop enabled (appledrm.s2r_untested)\n");
+	if (dcp->hw.s2r && dcp->hw.s2r_sleep_tested_compat)
+		dev_info(dcp->dev, "firmware stop enabled (apple,sleep-tested)\n");
 }
 
 static void dcp_release_rtkit(void *data)
@@ -827,16 +828,34 @@ static bool dcp_j714s_ext(struct apple_dcp *dcp)
 	       apple_t6050_sleep_property("apple,display-method-sleep");
 }
 
+static bool dcp_s2r_sleep_tested(const char *compat)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_s2r_sleep_tested, compat);
+	return apple_sleep_tested(compat);
+}
+
 /*
- * The firmware stop on a SoC whose display power words were derived from its device tree
- * instead of measured (T8142), on firmware 27.0. It runs through DPMS off and full deep
- * sleeps and wakes on J813 and J815 (MacBook Air 13" and 15" M5), so it is on by default;
- * appledrm.s2r_untested=0 keeps such a DCP's firmware running.
+ * Apply the board policy once, after selecting the per-processor layout.
+ * Keep the layout itself for the separate 13.5 restart path. H17P has
+ * its own external stop sequence and does not use the firmware-27 gate.
  */
-static bool s2r_untested = true;
-module_param(s2r_untested, bool, 0444);
-MODULE_PARM_DESC(s2r_untested,
-		 "Stop the DCP firmware on DPMS off and system sleep using derived T8142 power words (default 1)");
+static void dcp_s2r_gate_static_layout(struct apple_dcp *dcp)
+{
+	struct apple_dcp_hw_data *hw = &dcp->hw;
+
+	if (!hw->s2r_layout)
+		return;
+	if (dcp->fw_compat != DCP_FIRMWARE_V_27_0) {
+		if (hw->s2r_v27_only)
+			hw->s2r = false;
+		return;
+	}
+	if (hw->s2r_sleep_tested_compat &&
+	    !dcp_s2r_sleep_tested(hw->s2r_sleep_tested_compat)) {
+		hw->s2r = false;
+		hw->s2r_ext = false;
+	}
+}
 
 bool dcp_t6041_ext_enabled(void)
 {
@@ -11345,16 +11364,9 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	    of_device_is_compatible(dev->of_node, "apple,t8132-dcp"))
 		dcp->hw = apple_dcp_hw_t8132_v27;
 	dcp_set_xrgb_alpha(dcp, fw_compat);
-	/*
-	 * A stop needs power words: a static layout, or the device tree's (see
-	 * dcp_s2r_layout_from_dt(), offered by default). A SoC whose static words are only
-	 * derived (hw.s2r_untested, T8142) is offered it only when asked for, and only on
-	 * firmware 27.0, whose calls are the ones that ran with them.
-	 */
-	if (dcp->hw.s2r && ((!dcp->hw.s2r_layout &&
-			     !of_property_present(dev->of_node, "apple,display-power")) ||
-			    (dcp->hw.s2r_untested &&
-			     (!s2r_untested || fw_compat != DCP_FIRMWARE_V_27_0))))
+	/* Without a static layout the stop needs a device tree power layout. */
+	if (dcp->hw.s2r && !dcp->hw.s2r_layout &&
+	    !of_property_present(dev->of_node, "apple,display-power"))
 		dcp->hw.s2r = false;
 	dcp->v27_sleep_transport = dcp_v27_sleep_transport_supported(dcp);
 	/* The display such a processor finds at boot is its first sink. */
@@ -11401,6 +11413,7 @@ static int dcp_platform_probe_pipe(struct platform_device *pdev)
 	of_property_read_u32(dev->of_node, "apple,dcp-index", &dcp->index);
 	if (dcp->hw.t6020_tunnel_flow && dcp->hw.external_processor)
 		dcp_s2r_t6020_ext_init(dcp);
+	dcp_s2r_gate_static_layout(dcp);
 	if (dcp->hw.s2r_indexed_layouts &&
 	    (dcp->index < 1 || dcp->index > dcp->hw.s2r_indexed_layouts))
 		return dev_err_probe(dev, -EINVAL, "invalid external display index\n");
@@ -12704,6 +12717,29 @@ static const struct dcp_s2r_layout dcp_s2r_t8122_ext = {
 	.pmc_dcp = false,
 };
 
+/*
+ * T6000's internal and external display power words from the PMGR nodes
+ * (pmgr_east DISP0_CPU0/FE, pmgr DISPEXT0/1_CPU0/FE, pmgr_south DISPEXT2/3_CPU0/FE),
+ * with no DISP_SYS or retention words and the same DART stream layout as T8103.
+ */
+static const struct dcp_s2r_layout dcp_s2r_t6000 = {
+	.disp_cpu = 0x350,
+	.disp_fe = 0x328,
+	.dcp_streams = BIT(0),
+	.disp_streams = BIT(0) | BIT(4),
+};
+
+static const struct dcp_s2r_layout dcp_s2r_t6000_ext[] = {
+	{ .disp_cpu = 0x280, .disp_fe = 0x258,
+	  .dcp_streams = BIT(0), .disp_streams = BIT(0) | BIT(4) },
+	{ .disp_cpu = 0x2a8, .disp_fe = 0x260,
+	  .dcp_streams = BIT(0), .disp_streams = BIT(0) | BIT(4) },
+	{ .disp_cpu = 0x1e8, .disp_fe = 0x1d0,
+	  .dcp_streams = BIT(0), .disp_streams = BIT(0) | BIT(4) },
+	{ .disp_cpu = 0x228, .disp_fe = 0x210,
+	  .dcp_streams = BIT(0), .disp_streams = BIT(0) | BIT(4) },
+};
+
 /* TEST: J813 external processors, ADT DISPEXT0/1 power words. */
 static const struct dcp_s2r_layout dcp_s2r_t8142_ext[] = {
 	{ .disp_cpu = 0x428, .disp_fe = 0x418, .disp_sys = 0x308,
@@ -12711,11 +12747,6 @@ static const struct dcp_s2r_layout dcp_s2r_t8142_ext[] = {
 	{ .disp_cpu = 0x3b8, .disp_fe = 0x3a8, .disp_sys = 0x2b8,
 	  .dcp_streams = BIT(23) | BIT(24), .disp_streams = BIT(0) | BIT(16) },
 };
-
-static bool dcp_s2r_is_t8142_ext(struct apple_dcp *dcp)
-{
-	return dcp->hw.s2r_indexed_layouts > 0;
-}
 
 static void dcp_s2r_t6020_ext_init(struct apple_dcp *dcp)
 {
@@ -12747,9 +12778,9 @@ static bool dcp_s2r_ext_by_layout(struct apple_dcp *dcp)
 
 static const struct dcp_s2r_layout *dcp_s2r_layout(struct apple_dcp *dcp)
 {
-	if (dcp_s2r_is_t8142_ext(dcp) && dcp->index >= 1 &&
-	    dcp->index <= dcp->hw.s2r_indexed_layouts)
-		return &dcp_s2r_t8142_ext[dcp->index - 1];
+	if (dcp->hw.s2r_layout && dcp->hw.s2r_indexed_layouts &&
+	    dcp->index >= 1 && dcp->index <= dcp->hw.s2r_indexed_layouts)
+		return &dcp->hw.s2r_layout[dcp->index - 1];
 	if (dcp->hw.s2r_layout)
 		return dcp->hw.s2r_layout;
 	return dcp->s2r_dt_layout_ok ? &dcp->s2r_dt_layout : &dcp_s2r_t8140;
@@ -12897,12 +12928,13 @@ void dcp_s2r_dart_power(struct apple_dcp *dcp, u32 on)
 	guard(mutex)(&dcp->s2r_dart_lock);
 
 	/*
-	 * With no display at start (no HPD: the J575c's internal DCP drives no
-	 * panel) the firmware takes its pipe down itself, before the start is
-	 * done, and Linux never powers it on. A sleep then has no power-off to
-	 * ask for: a second set_power_state(0) gets no D572.
+	 * With no display at start (no HPD: a desktop internal DCP with no
+	 * panel, or a laptop whose internal panel is disconnected) the firmware
+	 * takes its pipe down itself, before the start is done, and Linux never
+	 * powers it on. A sleep then has no power-off to ask for: a second
+	 * set_power_state(0) gets no D572.
 	 */
-	if (!dcp_desktop_external(dcp) && !dcp_has_panel(dcp) && !on &&
+	if (!dcp_desktop_external(dcp) && !on &&
 	    !READ_ONCE(dcp->s2r_active) && !dcp->active) {
 		dev_dbg(dcp->dev, "display pipe off since start-up\n");
 		WRITE_ONCE(dcp->pipe_off, true);
@@ -13036,8 +13068,12 @@ static bool dcp_s2r_rtkit_crashed(struct apple_dcp *dcp)
 static int dcp_s2r_quiesce(struct apple_dcp *dcp, u32 *status)
 {
 	ktime_t start = ktime_get();
-	/* Off since a refused idle: no second set_power_state(0), whose D572 may never come. */
-	bool display_off = dcp->s2r_refused_off;
+	bool pipe_off_start = READ_ONCE(dcp->pipe_off_since_start);
+	/*
+	 * Off since start-up or a refused idle: no second set_power_state(0),
+	 * whose D572 may never come.
+	 */
+	bool display_off = dcp->s2r_refused_off || pipe_off_start;
 	bool idle_sent = false;
 	unsigned int d572_ms = dcp_s2r_d572_timeout_ms(dcp);
 	bool late = false;
@@ -13050,7 +13086,20 @@ static int dcp_s2r_quiesce(struct apple_dcp *dcp, u32 *status)
 	WRITE_ONCE(dcp->s2r_active, true);
 
 	if (display_off) {
-		dev_info(dcp->dev, "display still off from a refused idle\n");
+		dev_info(dcp->dev, "display still off %s\n",
+			 pipe_off_start ? "since start-up" : "from a refused idle");
+		if (pipe_off_start && !dcp->hw.s2r_disp_dart_with_dcp &&
+		    dcp->s2r_disp_dart) {
+			ret = dcp_s2r_dart_streams(dcp, dcp->s2r_disp_dart,
+						   dcp_s2r_layout(dcp)->disp_streams,
+						   false, false);
+			if (ret) {
+				dev_err(dcp->dev,
+					"display DART stream off failed (pipe off since start): %d\n",
+					ret);
+				goto err;
+			}
+		}
 		goto display_is_off;
 	}
 
@@ -13239,13 +13288,8 @@ static bool dcp_s2r_ext_capable(struct apple_dcp *dcp)
 	if (!ext_hw || !of_property_present(dcp->dev->of_node, "apple,display-power"))
 		return false;
 	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
-		/*
-		 * Only with a power layout: the device tree's, or a static one (under the
-		 * lab parameter while it is untested). Without one the fixed DISPEXT0
-		 * sequence below is not this DCP's.
-		 */
-		return (dcp->s2r_dt_layout_ok ||
-			(dcp->hw.s2r_layout && (!dcp->hw.s2r_untested || s2r_untested))) &&
+		/* Probe already checked the firmware and board for static layouts. */
+		return (dcp->s2r_dt_layout_ok || dcp->hw.s2r_layout) &&
 		       dcp->v27_methods &&
 		       dcp->v27_methods[dcpep_unnamed_500].tag[0];
 	return dcp->fw_compat == DCP_FIRMWARE_H17P;
@@ -14144,10 +14188,16 @@ static int dcp_s2r_domains_off(struct apple_dcp *dcp)
 	if (dcp->s2r_start_stuck)
 		return -EIO;
 
+	ret = dcp_fabric_pmp_withdraw(dcp, "display power off");
+	if (ret)
+		return ret;
+
 	ret = dcp_s2r_map_power(dcp, &ps, &pwrgate, &pmc);
 	if (!ret)
 		ret = dcp_s2r_domains_off_regs(dcp, ps, pwrgate, pmc);
 	dcp_s2r_unmap_power(dcp, ps, pwrgate, pmc);
+	if (ret)
+		dcp_fabric_pmp_assert(dcp, "display power off rollback");
 
 	return ret;
 }
@@ -14313,6 +14363,8 @@ static int dcp_s2r_domains_on(struct apple_dcp *dcp)
 	}
 out:
 	dcp_s2r_unmap_power(dcp, ps, pwrgate, pmc);
+	if (!ret)
+		dcp_fabric_pmp_assert(dcp, "display power on");
 
 	return ret;
 }
@@ -14739,6 +14791,8 @@ static int dcp_s2r_display_on(struct apple_dcp *dcp)
 		dcp_s2r_unwind_failed_start(dcp);
 		return ret;
 	}
+	if (READ_ONCE(dcp->pipe_off_since_start))
+		return 0;
 
 	WRITE_ONCE(dcp->s2r_dart_err, 0);
 	reinit_completion(&dcp->s2r_dart_done);
@@ -16805,8 +16859,8 @@ static int dcp_platform_suspend(struct device *dev)
 
 	/*
 	 * The same stop as DPMS off; without this system-suspend path an active
-	 * panel leaves the DCP running. Probe already gates a derived power
-	 * layout (T8142) on appledrm.s2r_untested.
+	 * panel leaves the DCP running. Probe already gates static layouts on
+	 * firmware generation and the board's apple,sleep-tested state.
 	 */
 	if (pm_suspend_via_firmware() && dcp_s2r_capable(dcp)) {
 		int ret;
@@ -18477,7 +18531,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6020 = {
 	.num_dptx_ports = 1,
 	.t6020_tunnel_flow = true,
 	.s2r = true,
-	.s2r_untested = true,
+	.s2r_v27_only = true,
+	.s2r_sleep_tested_compat = "apple,t6020-sleep",
 	.s2r_no_secure_port = true,
 	.map_reg_dart = true,
 	.s2r_disp_dart_with_dcp = true,
@@ -18488,7 +18543,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t6020_dcpext = {
 	.external_processor = true,
 	.num_dptx_ports = 2,
 	.t6020_tunnel_flow = true,
-	.s2r_untested = true,
+	.s2r_sleep_tested_compat = "apple,t6020-sleep",
 	.s2r_no_secure_port = true,
 	.map_reg_dart = true,
 	.s2r_disp_dart_with_dcp = true,
@@ -18592,9 +18647,9 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8142 = {
 	.iomfb_method_profile = DCP_IOMFB_METHODS_H17G,
 	.adopt_live_session = true,
 	.firmware_compat = DCP_FIRMWARE_H17P,
-	/* Firmware 27.0's sleep calls (iomfb_v27.c), unless appledrm.s2r_untested=0 */
+	/* Firmware 27.0's sleep calls (iomfb_v27.c); tested on J813/J815. */
 	.s2r = true,
-	.s2r_untested = true,
+	.s2r_v27_only = true,
 	.s2r_no_secure_port = true,
 	.s2r_layout = &dcp_s2r_t8142,
 	.fw27_xrgb_alpha_only = true,
@@ -18625,10 +18680,18 @@ static const struct apple_dcp_hw_data apple_dcp_hw_dcp = {
 	.num_dptx_ports = 0,
 };
 
-/* T6000's DCP: as the generic one, with the firmware 13.5 stop around a suspend-to-RAM */
+/*
+ * T6000's DCP: firmware 13.5 stop around a suspend-to-RAM, and firmware 27.2
+ * stop/restart with its PMGR display power words.
+ */
 static const struct apple_dcp_hw_data apple_dcp_hw_t6000 = {
 	.num_dptx_ports = 0,
 	.sleep_13_5 = true,
+	.s2r = true,
+	.s2r_no_secure_port = true,
+	.s2r_layout = &dcp_s2r_t6000,
+	.map_reg_dart = true,
+	.s2r_disp_dart_with_dcp = true,
 };
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6030 = {
@@ -18699,10 +18762,19 @@ static const struct apple_dcp_hw_data apple_dcp_hw_dcpext = {
 	.num_dptx_ports = 2,
 };
 
-/* T6000's external DCP: as the generic one, with its HDMI converter off through a suspend-to-RAM */
+/*
+ * T6000's external DCP: HDMI converter off through a suspend-to-RAM, and
+ * firmware 27.2 stop/restart across S2R using per-index PMGR power words.
+ */
 static const struct apple_dcp_hw_data apple_dcp_hw_t6000_dcpext = {
 	.num_dptx_ports = 2,
 	.sleep_dp2hdmi_off = true,
+	.s2r_ext = true,
+	.s2r_no_secure_port = true,
+	.s2r_layout = &dcp_s2r_t6000_ext[0],
+	.s2r_indexed_layouts = ARRAY_SIZE(dcp_s2r_t6000_ext),
+	.map_reg_dart = true,
+	.s2r_disp_dart_with_dcp = true,
 };
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
@@ -18793,9 +18865,8 @@ static const struct apple_dcp_hw_data apple_dcp_hw_t8142_dcpext = {
 	.sink_metadata_edid = true,
 	.dptx_endpoint = DPTX_ENDPOINT,
 	.dptx_controller = true,
-	/* TEST: firmware 27.2 link release, gated by appledrm.s2r_untested. */
+	/* Firmware 27.2 link release on J813/J815. */
 	.s2r_ext = true,
-	.s2r_untested = true,
 	.s2r_no_secure_port = true,
 	.s2r_layout = &dcp_s2r_t8142_ext[0],
 	.ext_failsafe = true,

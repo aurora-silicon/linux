@@ -3,8 +3,8 @@
  * Suspend-to-RAM description for the M6 Mac mini (J873g, T8152).
  *
  * Included at the end of t8152-j873g.dts after the nodes it references.
- * Physical deep sleep stays opt-in and dry-run gated in apple_sleep until
- * full commit/wake cycles are qualified on J873g hardware (no apple,sleep-tested).
+ * Deep sleep is enabled by default on J873g via apple,sleep-tested; other
+ * T8152 boards keep s2idle default until qualified on hardware.
  */
 
 &{/soc} {
@@ -86,6 +86,7 @@
 		apple,display-coprocessors = <&dcp_iboot>, <&dcpext_iboot>, <&dcpext1_iboot>;
 		apple,apcie = <&apcie_shared>;
 		apple,pinctrl = <&pinctrl_ap>;
+		apple,sleep-tested;
 	};
 
 	/*

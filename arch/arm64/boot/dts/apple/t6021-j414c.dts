@@ -50,22 +50,6 @@
 	firmware-name = "apple/tpmtfw-j414c.bin";
 };
 
-/*
- * From the J414c platform device tree (/arm-io/spi2/mesa): the power line is
- * gpio0 pin 122 (function-mesa_pwr, active high) and the data-ready line is
- * pin 121, the same lines as J414s.
- */
-&spi2 {
-	status = "okay";
-};
-
-&mesa {
-	status = "okay";
-	enable-gpios = <&pinctrl_ap 122 GPIO_ACTIVE_HIGH>;
-	interrupt-parent = <&pinctrl_ap>;
-	interrupts = <121 IRQ_TYPE_EDGE_RISING>;
-};
-
 &sleep {
 	apple,sleep-tested;
 	status = "okay";
@@ -112,5 +96,15 @@
 };
 
 #include "t6021-peripherals.dtsi"
+
+&smc_hwmon {
+	fan-f0ac {
+		apple,fan-manual-control;
+	};
+
+	fan-f1ac {
+		apple,fan-manual-control;
+	};
+};
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"

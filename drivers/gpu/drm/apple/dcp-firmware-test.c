@@ -762,7 +762,6 @@ static void dcp_ext_idle_audio_dma_pin(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, dcp);
 	dcp->dev = &dev;
 	dcp->hw = apple_dcp_hw_t8142_dcpext;
-	dcp->hw.s2r_untested = false;
 	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
 	dcp->v27_methods = iomfb_v27_methods("27.2.0");
 	KUNIT_ASSERT_NOT_NULL(test, dcp->v27_methods);
@@ -1061,7 +1060,6 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 
 	/* s2r_ext suspend/resume keeps the failed DCP dark with domains off. */
 	dcp->hw = apple_dcp_hw_t8142_dcpext;
-	dcp->hw.s2r_untested = false;
 	dcp->rtk = (void *)1;
 	dcp->crashed = true;
 	dcp->s2r_fw_down = true;
@@ -1288,7 +1286,6 @@ static void dcp_test_legacy_wake_init(struct kunit *test,
 	ctx->disp_dart.init_name = "dcp-legacy-disp-dart";
 	ctx->dcp.dev = &ctx->dev;
 	ctx->dcp.hw = apple_dcp_hw_t8142_dcpext;
-	ctx->dcp.hw.s2r_untested = false;
 	ctx->dcp.rtk = (void *)1;
 	ctx->dcp.coproc_reg = coproc_reg;
 	ctx->dcp.s2r_dcp_dart = &ctx->dcp_dart;

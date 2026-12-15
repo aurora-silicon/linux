@@ -1230,6 +1230,11 @@ struct apple_sleep {
 	} smc;
 	/* This sleep's wake came from the SMC's sources alone. */
 	bool smc_woke_alone;
+	/*
+	 * This sleep's wake came from SMC sources and/or MTP.DOCK.CHANNELS.AP0.IRQ
+	 * alone: used only by apple_sleep_lid_closed_wake().
+	 */
+	bool smc_lid_wake_alone;
 	/* A power word the DRAM-kept wake polls stayed latched: this sleep went deep. */
 	bool deep_once;
 	/* Each latched word the commit cleared, as it found it */
@@ -2835,6 +2840,7 @@ static struct device *apple_sleep_wdt_dev;
 static void (*apple_sleep_wdt_restore)(void *data);
 static void *apple_sleep_wdt_data;
 static bool apple_sleep_wd2_owned;
+static ktime_t apple_sleep_wd2_deadline;
 
 static bool apple_sleep_wdt_same_block(const struct resource *sleep_wdt,
 				       const struct resource *wdt)
@@ -2951,8 +2957,26 @@ static void apple_sleep_wdt_end(void __iomem *wdt)
 	if (apple_sleep_wdt_restore)
 		apple_sleep_wdt_restore(apple_sleep_wdt_data);
 	apple_sleep_wd2_owned = false;
+	apple_sleep_wd2_deadline = 0;
 	spin_unlock_irqrestore(&apple_sleep_wdt_lock, flags);
 }
+
+s64 apple_sleep_ans_m5_wd2_remaining_ms(void)
+{
+	unsigned long flags;
+	ktime_t deadline;
+	bool owned;
+
+	spin_lock_irqsave(&apple_sleep_wdt_lock, flags);
+	owned = apple_sleep_wd2_owned;
+	deadline = apple_sleep_wd2_deadline;
+	spin_unlock_irqrestore(&apple_sleep_wdt_lock, flags);
+
+	if (!owned)
+		return -1;
+	return max_t(s64, 0, ktime_ms_delta(deadline, ktime_get()));
+}
+EXPORT_SYMBOL_GPL(apple_sleep_ans_m5_wd2_remaining_ms);
 
 void apple_sleep_display_quiesced(struct device *dev, bool quiesced)
 {
@@ -5236,6 +5260,11 @@ static bool apple_sleep_is_smc_woke_alone(const struct apple_sleep *s)
 	return s ? s->smc_woke_alone : READ_ONCE(sleep_smc_woke_alone);
 }
 
+static bool apple_sleep_is_lid_wake_alone(const struct apple_sleep *s)
+{
+	return s ? s->smc_lid_wake_alone : READ_ONCE(sleep_smc_woke_alone);
+}
+
 bool apple_sleep_wake_smc_only(void)
 {
 	KUNIT_STATIC_STUB_REDIRECT(apple_sleep_wake_smc_only);
@@ -5252,7 +5281,7 @@ void apple_sleep_lid_closed_wake(unsigned int irq)
 {
 	struct apple_sleep *s = apple_sleep;
 
-	if (!apple_sleep_is_smc_woke_alone(s))
+	if (!apple_sleep_is_lid_wake_alone(s))
 		return;
 	if (s)
 		dev_info(s->dev, "the lid closed during the sleep: dark wake\n");
@@ -8334,6 +8363,7 @@ static int apple_sleep_begin(suspend_state_t state)
 		apple_sleep->apcie_port_stopped = false;
 		apple_sleep->usb_down_ran = false;
 		apple_sleep->smc_woke_alone = false;
+		apple_sleep->smc_lid_wake_alone = false;
 		apple_sleep_pcie_pwren_clear(apple_sleep);
 		apple_sleep_pcie_port_quiesce_clear(apple_sleep);
 		sleep_pins_save(apple_sleep);
@@ -8349,6 +8379,8 @@ static int apple_sleep_begin(suspend_state_t state)
 
 		spin_lock_irqsave(&apple_sleep_wdt_lock, flags);
 		apple_sleep_wd2_owned = true;
+		apple_sleep_wd2_deadline = ktime_add_ms(ktime_get(),
+							(u64)WDT_SUSPEND_SECS * MSEC_PER_SEC);
 		apple_sleep_set_wd2(apple_sleep, WDT_SUSPEND_SECS);
 		spin_unlock_irqrestore(&apple_sleep_wdt_lock, flags);
 	}
@@ -8384,6 +8416,7 @@ static void apple_sleep_end(void)
 			apple_sleep->wd1_saved = false;
 		}
 		apple_sleep_wd2_owned = false;
+		apple_sleep_wd2_deadline = 0;
 		spin_unlock_irqrestore(&apple_sleep_wdt_lock, flags);
 	} else if (pm_suspend_via_firmware() && !apple_sleep->soc->no_wd2) {
 		apple_sleep_wdt_end(apple_sleep->wdt);
@@ -8781,35 +8814,52 @@ static int apple_sleep_prepare(void)
 	return 0;
 }
 
-/* Only the SMC's sources woke the SoC. */
-static bool t6050_smc_woke_alone(struct apple_sleep *s);
+/* Only the SMC's sources (or, for lid-closed dark wake, MTP dock IRQ too) woke the SoC. */
+static bool t6050_smc_woke_alone(struct apple_sleep *s, bool allow_mtp_dock);
 
-static bool apple_sleep_smc_woke_alone(struct apple_sleep *s)
+static bool apple_sleep_wake_matches(struct apple_sleep *s, bool allow_mtp_dock)
 {
 	const struct apple_sleep_wake_name *names = s->soc->wake_names;
-	u32 smc[WAKE_WORDS] = {};
+	u32 allowed[WAKE_WORDS] = {};
 	bool any = false;
 	int i;
 
 	if (apple_sleep_t6050_full(s))
-		return t6050_smc_woke_alone(s);
+		return t6050_smc_woke_alone(s, allow_mtp_dock);
 
-	/* SMC.CPUWakeupAP and SMC.OutboxNotEmpty, by their names. */
+	/*
+	 * SMC.CPUWakeupAP and SMC.OutboxNotEmpty, by their names. On T8132 laptops
+	 * closing the lid while asleep also raises MTP.DOCK.CHANNELS.AP0.IRQ
+	 * alongside the SMC lid wake record.
+	 */
 	for (i = 0; i < s->soc->nwake_names; i++) {
 		u32 id = names[i].id;
+		bool ok = strstarts(names[i].name, "SMC.") ||
+			  (allow_mtp_dock &&
+			   !strcmp(names[i].name, "MTP.DOCK.CHANNELS.AP0.IRQ"));
 
-		if (strstarts(names[i].name, "SMC.") && id / 32 < s->soc->wake_words)
-			smc[id / 32] |= BIT(id % 32);
+		if (ok && id / 32 < s->soc->wake_words)
+			allowed[id / 32] |= BIT(id % 32);
 	}
 	for (i = 0; i < s->soc->wake_words; i++) {
 		u32 woke = s->wake_status[i] & s->wake_armed[i];
 
-		if (woke & ~smc[i])
+		if (woke & ~allowed[i])
 			return false;
 		any |= !!woke;
 	}
 
 	return any;
+}
+
+static bool apple_sleep_smc_woke_alone(struct apple_sleep *s)
+{
+	return apple_sleep_wake_matches(s, false);
+}
+
+static bool apple_sleep_smc_lid_wake_alone(struct apple_sleep *s)
+{
+	return apple_sleep_wake_matches(s, true);
 }
 
 static void apple_sleep_report(void)
@@ -8828,11 +8878,13 @@ static void apple_sleep_report(void)
 		s->soc->ops->pmu_wake(s);
 	sleep_v27_scope_end();
 	s->smc_woke_alone = false;
+	s->smc_lid_wake_alone = false;
 	WRITE_ONCE(sleep_smc_woke_alone, false);
 	if (!s->returned)
 		return;
 	s->returned = false;
 	s->smc_woke_alone = apple_sleep_smc_woke_alone(s);
+	s->smc_lid_wake_alone = apple_sleep_smc_lid_wake_alone(s);
 
 	dev_info(s->dev, "back from sleep, boot object resumes %llu -> %llu\n",
 		 s->resumes_before, s->resumes_after);
