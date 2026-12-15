@@ -246,6 +246,7 @@ config TCG_FTPM_TEE
 config TCG_APPLE_GL2_FTPM
 	bool "Apple Silicon GL2 resident fTPM interface"
 	depends on ARM64_APPLE_SPRR && OF
+	depends on TCG_TPM=y
 	default y
 	help
 	  Driver for Aura's resident Guarded Level 2 (GL2) firmware TPM on
