@@ -1087,7 +1087,6 @@ struct KickOutputs {
     heap: KVec<OutSync>,
     anchor: Option<OutputAnchor>,
     published: bool,
-    burst: bool,
 }
 
 struct PendingKick {
@@ -1110,14 +1109,16 @@ fn retry_kick(e: Error) -> bool { matches!(e, EAGAIN | EINTR | ERESTARTSYS) }
 
 struct StampRollback<'a> {
     fw: &'a Firmware,
+    ev: u32,
     slot: &'a StampSlot,
     stamp: u64,
     armed: bool,
 }
 
 impl<'a> StampRollback<'a> {
-    fn new(fw: &'a Firmware, slot: &'a StampSlot, stamp: u64) -> Self {
-        Self { fw, slot, stamp, armed: true }
+    fn new(fw: &'a Firmware, ev: u32, slot: &'a StampSlot, stamp: u64) -> Self {
+        fw.note_slot_active(ev);
+        Self { fw, ev, slot, stamp, armed: true }
     }
     fn commit(mut self) {
         self.armed = false;
@@ -1129,6 +1130,7 @@ impl Drop for StampRollback<'_> {
     fn drop(&mut self) {
         if self.armed {
             self.slot.rollback(self.stamp, ECANCELED);
+            self.fw.clear_slot_if_idle(self.ev, self.slot);
             self.fw.maybe_clear_pmp_gpu_busy();
         }
     }
@@ -4070,7 +4072,6 @@ struct QueueInner {
     qid_claim: Option<QuotaClaim>,
     sksm_render_claim: Option<QuotaClaim>,
     last_was_compute: bool,
-    wait_burst: WaitBurst,
     last_comp_kick: [Option<(u32, u64)>; COMPUTE_CHANNELS_MAX],
     last_fs_kick: [Option<(u32, u64)>; RENDER_PAIRS_MAX],
     render_live: Option<KVVec<Option<LiveRender>>>,
@@ -4100,23 +4101,6 @@ struct QueueInner {
 
 // SAFETY: pointers refer to pinned GEM shmem vmaps owned by `Queue` for its lifetime.
 unsafe impl Send for QueueInner {}
-#[derive(Default)]
-struct WaitBurst {
-    last_ns: u64,
-    gaps: u8,
-}
-
-impl WaitBurst {
-    fn note(&mut self, now: u64) -> bool {
-        const MAX_GAP_NS: u64 = 4_000_000;
-        const BURST_GAPS: u8 = 8;
-        self.gaps = if self.last_ns != 0 && now.wrapping_sub(self.last_ns) <= MAX_GAP_NS {
-            self.gaps.saturating_add(1)
-        } else { 0 };
-        self.last_ns = now;
-        self.gaps >= BURST_GAPS
-    }
-}
 
 impl QueueInner {
     fn kept_any(&self) -> bool { self.backlog.iter().any(|b| !b.is_empty()) }
@@ -5179,7 +5163,7 @@ impl Queue {
                     render_seq: 0, ring_renders: 0, renders_published: 0, render_log,
                     ring_computes: 0, computes_published: 0, comp_log, qid_claim: Some(qid_claim),
                     sksm_render_claim: None, last_was_compute: true,
-                    wait_burst: WaitBurst::default(), last_comp_kick: [None; COMPUTE_CHANNELS_MAX],
+                    last_comp_kick: [None; COMPUTE_CHANNELS_MAX],
                     last_fs_kick: [None; RENDER_PAIRS_MAX], render_live, render_live_seq: 0,
                     pending_render_ts: false, pending_comp_ts: false,
                     foreign_ts_writers: ForeignTsWriters::new(), kept_seq: 0,
@@ -5644,7 +5628,7 @@ impl Queue {
         )?;
         if let Some((util_min, duration_ms)) = self.fw.syncobj_wait_hint() {
             file.set_syncobj_wait_hint(util_min, duration_ms);
-        } else if outputs.burst { file.set_syncobj_wait_hint(self.fw.wait_util_min(), 8); }
+        }
         Ok(())
     }
     fn prepare_outputs(
@@ -5712,7 +5696,7 @@ impl Queue {
         Ok(KickOutputs {
             stack: stack_out, len: stack_out_len, heap: heap_out,
             anchor: anchor_idx.map(|index| OutputAnchor { index, scope, tl_node }),
-            published: false, burst: false,
+            published: false,
         })
     }
     #[inline(always)]
@@ -5733,7 +5717,7 @@ impl Queue {
             FwTimes::ClassicCompute(unsafe { pipe.work_obj.cpu.add(cw_off + CL_COMPUTE_TICKS_OFF) })
         });
         let (fence, stamp_val) = self.stamp_slot.push_full(stamp_prep, None, fw_times)?;
-        let rollback = StampRollback::new(&self.fw, &self.stamp_slot, stamp_val);
+        let rollback = StampRollback::new(&self.fw, self.event_id, &self.stamp_slot, stamp_val);
         let (pool, unit, manager) = if scs.needed != 0 {
             let (refs, _seeds, k, page) = self.vm.commit_classic_scs()?;
             (refs, Some(k), page)
@@ -5863,7 +5847,7 @@ impl Queue {
             }
         }
         let (fence, stamp_val) = comp_slot.push_full(stamp_prep, None, fw_times)?;
-        let rollback = StampRollback::new(&self.fw, comp_slot, stamp_val);
+        let rollback = StampRollback::new(&self.fw, comp_qid, comp_slot, stamp_val);
         let mut comp_prior_render = [None; RENDER_PAIRS_MAX];
         let mut through = [Through::Nothing; RENDER_PAIRS_MAX];
         if let Some(target) = ring::render_target(cmd) {
@@ -6196,7 +6180,7 @@ impl Queue {
         let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
         let fw_times = st.pipe.pool.as_deref().map_or(FwTimes::None, |rp| rp.pass_ticks(rslot));
         let (fence, stamp_val) = st.stamp_slot.push_full(stamp_prep, None, fw_times)?;
-        let rollback = StampRollback::new(&self.fw, &st.stamp_slot, stamp_val);
+        let rollback = StampRollback::new(&self.fw, st.pipe.fs_event_id, &st.stamp_slot, stamp_val);
         let want_scs = render_scs.needed != 0;
         let mode_changed = st.pipe.scs_mode != want_scs;
         let mut scs_guard = self.vm.lock_classic_scs_render();
@@ -6458,12 +6442,12 @@ impl Queue {
         render_layout: Option<SksmTargetLayout>, mesh_storage: u64, prep_rgen: u64, drained: bool,
         long: bool, has_replay: bool,
     ) -> Result<Fence> {
-        let fw_times = g.render_graph(rend_pair).map_or(FwTimes::None, |sr| {
+        let (fs_qid, fw_times) = g.render_graph(rend_pair).map_or((u32::MAX, FwTimes::None), |sr| {
             let rslot = (sr.submitted as usize) % SKSM_RENDER_REC_SLOTS;
             let at = rslot * SKSM_RENDER_REC_STRIDE + SKSM_REC_TS_OFF;
             // SAFETY: `at + 0x20 <= records.size`.
             let p = unsafe { sr.records.cpu.add(at) }.cast::<u64>();
-            if sr.is_m5 { FwTimes::M5Render(p) } else { FwTimes::G17pRender(p) }
+            (sr.fs_qid, if sr.is_m5 { FwTimes::M5Render(p) } else { FwTimes::G17pRender(p) })
         });
         let rend_in_flight = rend_slot.in_flight();
         let rend_busy = rend_in_flight > 0;
@@ -6472,7 +6456,7 @@ impl Queue {
             }).count().min(u16::MAX as usize) as u16;
         let render_backlog = g.backlog[LANE_RENDER].len();
         let (fence, stamp_val) = rend_slot.push_full(stamp_prep, None, fw_times)?;
-        let rollback = StampRollback::new(&self.fw, rend_slot, stamp_val);
+        let rollback = StampRollback::new(&self.fw, fs_qid, rend_slot, stamp_val);
         let mut prior_comp_kicks = [None; COMPUTE_CHANNELS_MAX];
         if self.stamp_slot.in_flight() > 0 { prior_comp_kicks[0] = g.last_comp_kick[0]; }
         for (ch, sib) in g.sksm_siblings.iter().enumerate() {
@@ -8001,9 +7985,6 @@ impl Queue {
                 return Ok(Next::Done);
             }
         }
-        let burst = cfg!(CONFIG_UCLAMP_TASK) && ring_prod.is_some() && !resumed && kept.is_none()
-            && res.is_ok() && kick_index == 1
-            && outputs.len != 0 && g.wait_burst.note(shim::timer_ns());
         unlock_then_ring(g, &mut db);
         if unclaim_sibling { self.unclaim_render_sibling_if_unclaimed(); }
         if let Some(kept) = kept {
@@ -8049,7 +8030,6 @@ impl Queue {
             }
         };
         outputs.attach(final_fence, Some(&self.progress_timeline))?;
-        outputs.burst = burst && n == 1;
         Ok(Next::Done)
     }
     #[allow(clippy::too_many_arguments)]

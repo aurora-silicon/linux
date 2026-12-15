@@ -1610,7 +1610,146 @@ const CLASSIC_PSTATE_SELECTORS: [usize; 3] = [0x8c, 0x90, 0x9c];
 const CLASSIC_FLOOR_SELECTOR: u32 = 100;
 const G17P_RECOVERY_PHASE_OFF: usize = 0x340 + 0x4900;
 const CLASSIC_RECOVERY_PHASE_OFF: usize = 0x18000 + 0x5190;
-const STAMP_RESCAN_NS: u64 = 50_000;
+pub(crate) const STAMP_RESCAN_NS: u64 = 8_000;
+pub(crate) const STAMP_RESCAN_STEPS_NS: [u64; 3] = [STAMP_RESCAN_NS, 20_000, 50_000];
+pub(crate) const SYNCOBJ_WAIT_HINT_SHORT_MS: u32 = 8;
+pub(crate) const SYNCOBJ_WAIT_HINT_LONG_MS: u32 = 20;
+pub(crate) const ACTIVE_SLOT_WORDS: usize = (MAX_QIDS as usize).div_ceil(64);
+
+/// Lock-free atomic bitmask tracking active/in-flight slots in `Firmware::slots`.
+pub(crate) struct ActiveSlotMask {
+    words: [AtomicU64; ACTIVE_SLOT_WORDS],
+}
+
+/// Snapshot of [`ActiveSlotMask`] for iterating active slot indices without full-table scans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveSlotSnap {
+    words: [u64; ACTIVE_SLOT_WORDS],
+}
+
+/// Ascending iterator over set slot indices in an [`ActiveSlotSnap`].
+pub(crate) struct ActiveSlotIter {
+    words: [u64; ACTIVE_SLOT_WORDS],
+    word_idx: usize,
+}
+
+impl ActiveSlotMask {
+    pub(crate) const fn new() -> Self {
+        Self {
+            words: [const { AtomicU64::new(0) }; ACTIVE_SLOT_WORDS],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set(&self, slot: u32) {
+        let idx = slot as usize;
+        if idx < MAX_QIDS as usize {
+            self.words[idx / 64].fetch_or(1u64 << (idx % 64), Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&self, slot: u32) {
+        let idx = slot as usize;
+        if idx < MAX_QIDS as usize {
+            self.words[idx / 64].fetch_and(!(1u64 << (idx % 64)), Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.words.iter().all(|w| w.load(Ordering::Acquire) == 0)
+    }
+
+    #[inline]
+    pub(crate) fn snapshot(&self) -> ActiveSlotSnap {
+        let mut words = [0u64; ACTIVE_SLOT_WORDS];
+        for (dst, src) in words.iter_mut().zip(self.words.iter()) {
+            *dst = src.load(Ordering::Acquire);
+        }
+        ActiveSlotSnap { words }
+    }
+
+    #[inline]
+    pub(crate) fn snapshot_without_u128(&self, skip_mask: u128) -> ActiveSlotSnap {
+        let mut snap = self.snapshot();
+        if ACTIVE_SLOT_WORDS > 0 {
+            snap.words[0] &= !(skip_mask as u64);
+        }
+        if ACTIVE_SLOT_WORDS > 1 {
+            snap.words[1] &= !((skip_mask >> 64) as u64);
+        }
+        snap
+    }
+}
+
+impl ActiveSlotSnap {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.words.iter().all(|&w| w == 0)
+    }
+
+    #[inline]
+    pub(crate) fn iter(self) -> ActiveSlotIter {
+        ActiveSlotIter {
+            words: self.words,
+            word_idx: 0,
+        }
+    }
+}
+
+impl Iterator for ActiveSlotIter {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        while self.word_idx < ACTIVE_SLOT_WORDS {
+            let w = self.words[self.word_idx];
+            if w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                self.words[self.word_idx] = w & (w - 1);
+                let idx = self.word_idx * 64 + bit;
+                if idx < MAX_QIDS as usize {
+                    return Some(idx);
+                }
+            }
+            self.word_idx += 1;
+        }
+        None
+    }
+}
+
+/// Stepped `8 -> 20 -> 50 us` stamp rescan backoff. Returns `0` to stop the timer.
+#[inline]
+pub(crate) fn next_stamp_rescan_ns(step: &AtomicU32, lagging: bool, retired: bool) -> u64 {
+    if !lagging {
+        step.store(0, Ordering::Relaxed);
+        return 0;
+    }
+    let idx = if retired {
+        step.store(0, Ordering::Relaxed);
+        0
+    } else {
+        let cur = step.load(Ordering::Relaxed);
+        let next = cur
+            .saturating_add(1)
+            .min((STAMP_RESCAN_STEPS_NS.len() - 1) as u32);
+        step.store(next, Ordering::Relaxed);
+        next as usize
+    };
+    STAMP_RESCAN_STEPS_NS[idx]
+}
+
+/// Wait-hint validity horizon in milliseconds: always short-horizon (`8 ms`) on
+/// submit, extended to `20 ms` while sustained feeder or GPU-bound work is active.
+#[inline]
+pub(crate) const fn syncobj_wait_hint_ms(feed_wanted: bool, feed_bound: bool) -> u32 {
+    if feed_wanted || feed_bound {
+        SYNCOBJ_WAIT_HINT_LONG_MS
+    } else {
+        SYNCOBJ_WAIT_HINT_SHORT_MS
+    }
+}
 
 fw_work_cb! {
     report_wedged_work_cb => |fw| fw.report_wedged();
@@ -1635,8 +1774,8 @@ fw_work_cb! {
     feed_work_cb => |fw| fw.run_feed_work();
 }
 
-extern "C" fn stamp_rescan_cb(ctx: *mut c_void) -> bool {
-    if ctx.is_null() { return false; }
+extern "C" fn stamp_rescan_cb(ctx: *mut c_void) -> u64 {
+    if ctx.is_null() { return 0; }
     // SAFETY: `ctx` is `&Firmware`, and `Firmware`'s drop cancels and frees this timer first.
     unsafe { &*(ctx.cast::<Firmware>()) }.rescan_stamps()
 }
@@ -2634,7 +2773,6 @@ pub(crate) struct Firmware {
     feed: FeedDetector,
     feed_qos: AtomicU64,
     feed_work: AtomicU64,
-    feed_applied: AtomicBool,
     rx_util_applied: AtomicI32,
     wait_util_min: u32,
     backlog_util_min: u32,
@@ -2682,6 +2820,7 @@ pub(crate) struct Firmware {
     sksm_scrub_work: AtomicU64,
     channel_ack_work: AtomicU64,
     stamp_rescan: AtomicU64,
+    stamp_rescan_step: AtomicU32,
     m5_idle_work: AtomicU64,
     m5_last_busy: AtomicU64,
     m5_thermal_work: AtomicU64,
@@ -2766,6 +2905,7 @@ pub(crate) struct Firmware {
     event7_logged: AtomicBool,
     #[pin]
     slots: SpinLockIrq<[Option<SlotEntry>; MAX_QIDS as usize]>,
+    active_slots: ActiveSlotMask,
     #[pin]
     event_lock: SpinLockIrq<()>,
     comp_records_cpu: AtomicU64,
@@ -2948,7 +3088,7 @@ impl Firmware {
                 pmp_floor_busy <- new_spinlock_irq!(false),
                 feed: FeedDetector::new_gated(crate::fence::COMMAND_TIMESTAMP_HZ),
                 feed_qos: AtomicU64::new(0), feed_work: AtomicU64::new(0),
-                feed_applied: AtomicBool::new(false), rx_util_applied: AtomicI32::new(-1),
+                rx_util_applied: AtomicI32::new(-1),
                 wait_util_min, backlog_util_min,
                 backlog_pool, sgx_2104: AtomicU32::new(sgx_2104_val),
                 sgx_210c: AtomicU32::new(sgx_210c_val), sksm_compute_active: AtomicBool::new(false),
@@ -2976,6 +3116,7 @@ impl Firmware {
                 sksm_parked: AtomicBool::new(false), event_pass_work: AtomicU64::new(0),
                 sksm_shrink_work: AtomicU64::new(0), sksm_scrub_work: AtomicU64::new(0),
                 channel_ack_work: AtomicU64::new(0), stamp_rescan: AtomicU64::new(0),
+                stamp_rescan_step: AtomicU32::new(0),
                 m5_idle_work: AtomicU64::new(0), m5_last_busy: AtomicU64::new(0),
                 m5_thermal_work: AtomicU64::new(0), m5_thermal_armed: AtomicBool::new(false),
                 m5_thermal_active: AtomicBool::new(false),
@@ -3059,6 +3200,7 @@ impl Firmware {
                 channel_ack_post <- new_mutex!(()),
                 event7_logged: AtomicBool::new(false),
                 slots <- new_spinlock_irq!([const { None }; MAX_QIDS as usize]),
+                active_slots: ActiveSlotMask::new(),
                 event_lock <- new_spinlock_irq!(()),
                 comp_records_cpu: AtomicU64::new(0),
                 comp_scan <- new_spinlock_irq!(CompScan::empty()),
@@ -3936,14 +4078,55 @@ impl Firmware {
         self.finish_event_pass_hardirq();
     }
 
+    #[inline]
+    pub(crate) fn note_slot_active(&self, ev: u32) {
+        self.active_slots.set(ev);
+    }
+
+    #[inline]
+    pub(crate) fn clear_slot_if_idle(&self, ev: u32, slot: &StampSlot) {
+        self.active_slots.clear(ev);
+        if slot.in_flight() != 0 {
+            self.active_slots.set(ev);
+        }
+    }
+
+    #[inline]
+    fn any_active_in_flight_locked(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize]) -> bool {
+        for idx in self.active_slots.snapshot().iter() {
+            let Some(ent) = slots[idx].as_ref() else {
+                self.active_slots.clear(idx as u32);
+                continue;
+            };
+            if ent.slot.in_flight() > 0 {
+                return true;
+            }
+            self.clear_slot_if_idle(idx as u32, &ent.slot);
+        }
+        false
+    }
+
+    #[inline]
+    fn arm_stamp_rescan(&self) {
+        self.stamp_rescan_step.store(0, Ordering::Relaxed);
+        shim::hrtimer_arm(self.stamp_rescan());
+    }
+
     fn retire_ready_sksm_slots_locked(&self, skip_mask: u128) {
         const_assert!(MAX_QIDS <= u128::BITS);
+        let active = self.active_slots.snapshot_without_u128(skip_mask);
+        if active.is_empty() { return; }
         let has_ready = {
             let slots = self.slots.lock();
-            slots.iter().enumerate().any(|(idx, opt)| {
-                if (skip_mask >> idx) & 1 != 0 { return false; }
-                let Some(ent) = opt.as_ref() else { return false; };
-                if ent.slot.in_flight() == 0 { return false; }
+            active.iter().any(|idx| {
+                let Some(ent) = slots[idx].as_ref() else {
+                    self.active_slots.clear(idx as u32);
+                    return false;
+                };
+                if ent.slot.in_flight() == 0 {
+                    self.clear_slot_if_idle(idx as u32, &ent.slot);
+                    return false;
+                }
                 let hw_stamp = Self::completion_stamp(ent);
                 let delta = (hw_stamp as u32).wrapping_sub(ent.slot.retired_lockless() as u32)
                     & 0x00ff_ffff;
@@ -3957,10 +4140,15 @@ impl Firmware {
         let slots = self.slots.lock();
         let mut retired = 0u32;
         let mut lagging = false;
-        for (idx, opt) in slots.iter().enumerate() {
-            if (skip_mask >> idx) & 1 != 0 { continue; }
-            let Some(ent) = opt.as_ref() else { continue; };
-            if ent.slot.in_flight() == 0 { continue; }
+        for idx in self.active_slots.snapshot_without_u128(skip_mask).iter() {
+            let Some(ent) = slots[idx].as_ref() else {
+                self.active_slots.clear(idx as u32);
+                continue;
+            };
+            if ent.slot.in_flight() == 0 {
+                self.clear_slot_if_idle(idx as u32, &ent.slot);
+                continue;
+            }
             let hw_stamp = Self::completion_stamp(ent);
             let delta = (hw_stamp as u32).wrapping_sub(ent.slot.retired_lockless() as u32)
                 & 0x00ff_ffff;
@@ -3969,12 +4157,15 @@ impl Firmware {
             retired += ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
                     self.feed.note(asid, start, end, now_ns);
                 });
+            if ent.slot.in_flight() == 0 {
+                self.clear_slot_if_idle(idx as u32, &ent.slot);
+            }
             let now = Self::completion_stamp(ent);
             lagging |= ent.slot.needs_rescan(now, now_ns);
         }
-        let drained = retired != 0 && !slots.iter().flatten().any(|e| e.slot.in_flight() > 0);
+        let drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
         drop(slots);
-        if lagging && self.is_healthy() { shim::hrtimer_arm(self.stamp_rescan()); }
+        if lagging && self.is_healthy() { self.arm_stamp_rescan(); }
         if drained { self.maybe_clear_pmp_gpu_busy(); }
         if retired != 0 { self.note_m5_busy(); }
     }
@@ -4136,7 +4327,7 @@ impl Firmware {
                 shim::dsb_ld();
                 gpu_ts = shim::timer_counter();
             }
-            if lagging && self.is_healthy() { shim::hrtimer_arm(self.stamp_rescan()); }
+            if lagging && self.is_healthy() { self.arm_stamp_rescan(); }
         }
         retired_mask
     }
@@ -4202,14 +4393,12 @@ impl Firmware {
         loop {
             let now = crate::fence::now_ns();
             if self.feed.wanted(now) {
-                let applied = shim::feed_qos_apply(qos, true);
-                self.feed_applied.store(applied, Ordering::Relaxed);
+                let _ = shim::feed_qos_apply(qos, true);
                 self.sync_g17p_rx_util_min(now);
                 fsleep(Delta::from_millis(POLL_MS));
                 continue;
             }
-            let applied = shim::feed_qos_apply(qos, false);
-            self.feed_applied.store(applied, Ordering::Relaxed);
+            let _ = shim::feed_qos_apply(qos, false);
             self.feed.active.store(false, Ordering::SeqCst);
             let now2 = crate::fence::now_ns();
             if self.feed.wanted(now2) && !self.feed.active.swap(true, Ordering::AcqRel) {
@@ -4220,19 +4409,18 @@ impl Firmware {
         }
     }
 
-    pub(crate) fn wait_util_min(&self) -> u32 { self.wait_util_min }
-
     pub(crate) fn backlog_util_min(&self) -> u32 { self.backlog_util_min }
     pub(crate) fn backlog_pool(&self) -> &Arc<shim::BacklogPool> {
         &self.backlog_pool
     }
 
     pub(crate) fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
+        if !cfg!(CONFIG_UCLAMP_TASK) { return None; }
         let now = crate::fence::now_ns();
-        if (self.feed.wanted(now) && self.feed_applied.load(Ordering::Relaxed))
-            || self.feed.bound(now) {
-            Some((self.wait_util_min, 20))
-        } else { None }
+        Some((
+            self.wait_util_min,
+            syncobj_wait_hint_ms(self.feed.wanted(now), self.feed.bound(now)),
+        ))
     }
 
     fn sweep_quarantine_soon(&self) {
@@ -4877,12 +5065,15 @@ impl Firmware {
             let retired = ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
                     self.feed.note(asid, start, end, now_ns);
                 });
+            if ent.slot.in_flight() == 0 {
+                self.clear_slot_if_idle(ev, &ent.slot);
+            }
             if self.spec.is_classic() { return (retired, false); }
             let now = Self::completion_stamp(ent);
             (retired, ent.slot.needs_rescan(now, now_ns))
         });
         let drained = (self.spec.is_classic() || retired != 0)
-            && !slots.iter().flatten().any(|e| e.slot.in_flight() > 0);
+            && !self.any_active_in_flight_locked(&slots);
         drop(slots);
         if drained {
             if self.spec.is_classic() { self.classic_power_drained(); }
@@ -4913,30 +5104,45 @@ impl Firmware {
         let now = crate::fence::now_ns();
         if self.feed.wanted(now) && !slot.sustained() {
             slot.request_rescan(now);
-            shim::hrtimer_arm(self.stamp_rescan());
+            self.arm_stamp_rescan();
         }
     }
 
-    fn rescan_stamps(&self) -> bool {
-        if !self.is_healthy() { return false; }
+    fn rescan_stamps(&self) -> u64 {
+        if !self.is_healthy() || self.active_slots.is_empty() {
+            self.stamp_rescan_step.store(0, Ordering::Relaxed);
+            return 0;
+        }
         let _guard = self.event_lock.lock();
         self.fold_compute_records(&[0; 4]);
         let gpu_ts = shim::timer_counter();
         let now_ns = crate::fence::now_ns();
         let slots = self.slots.lock();
         let mut lagging = false;
-        let mut retired = 0;
-        for ent in slots.iter().flatten() {
+        let mut retired = 0u32;
+        for idx in self.active_slots.snapshot().iter() {
+            let Some(ent) = slots[idx].as_ref() else {
+                self.active_slots.clear(idx as u32);
+                continue;
+            };
             let hw_stamp = Self::completion_stamp(ent);
-            if !ent.slot.needs_rescan(hw_stamp, now_ns) { continue; }
+            if !ent.slot.needs_rescan(hw_stamp, now_ns) {
+                if ent.slot.in_flight() == 0 {
+                    self.clear_slot_if_idle(idx as u32, &ent.slot);
+                }
+                continue;
+            }
             let asid = ent.asid;
             retired += ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
                     self.feed.note(asid, start, end, now_ns);
                 });
+            if ent.slot.in_flight() == 0 {
+                self.clear_slot_if_idle(idx as u32, &ent.slot);
+            }
             let now = Self::completion_stamp(ent);
             lagging |= ent.slot.needs_rescan(now, now_ns);
         }
-        let drained = retired != 0 && !slots.iter().flatten().any(|e| e.slot.in_flight() > 0);
+        let drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
         drop(slots);
         if drained { self.maybe_clear_pmp_gpu_busy(); }
         if retired != 0 {
@@ -4945,7 +5151,7 @@ impl Firmware {
             self.sweep_quarantine_soon();
             self.maybe_queue_feed_work();
         }
-        lagging
+        next_stamp_rescan_ns(&self.stamp_rescan_step, lagging, retired != 0)
     }
 
     fn stamp_rescan(&self) -> *mut shim::HrTimerCtx {
@@ -5165,12 +5371,18 @@ impl Firmware {
     }
 
     fn any_work_in_flight(&self) -> bool {
-        self.slots.lock().iter().flatten().any(|e| e.slot.in_flight() > 0)
+        let slots = self.slots.lock();
+        self.any_active_in_flight_locked(&slots)
     }
 
     pub(crate) fn finish_slot(&self, ev: u32) {
         if ev >= MAX_QIDS { return; }
-        let Some(ent) = self.slots.lock()[ev as usize].take() else { return; };
+        let ent = {
+            let mut slots = self.slots.lock();
+            self.active_slots.clear(ev);
+            slots[ev as usize].take()
+        };
+        let Some(ent) = ent else { return; };
         // SAFETY: as in `retire_qid_hardirq`; the caller still holds the pipe or graph.
         let hw_stamp = unsafe { Self::read_user_stamp(&ent) };
         ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
@@ -7746,11 +7958,17 @@ impl Firmware {
                 // SAFETY: a watched tiling stamp cell lives as long as the registration.
                 .map_or(0, |w| unsafe { Self::read_stamp_word(w.tiling_stamp_cpu as *mut u8) });
             let mut slots = self.slots.lock();
+            let active = slot.in_flight() > 0;
             let reg_gen = self.slot_reg_gen.fetch_add(1, Ordering::Relaxed);
             slots[ev as usize] = Some(SlotEntry {
                 slot, m5_compute: self.spec.is_m5_family() && aux_qid == u32::MAX, user_stamp_cpu,
                 asid, aux_qid, reg_gen, watch, tiling_seen, head: HeadWatch::default(),
             });
+            if active {
+                self.active_slots.set(ev);
+            } else {
+                self.active_slots.clear(ev);
+            }
         }
     }
 
@@ -8127,6 +8345,7 @@ impl Firmware {
                     }
                 }
                 ent.slot.abort_all(err);
+                self.clear_slot_if_idle(i as u32, &ent.slot);
             }
         }
         self.force_clear_pmp_gpu_busy();
@@ -8307,9 +8526,9 @@ impl Firmware {
             shim::work_disable(load_ptr(work));
         }
         let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
-        self.feed_applied.store(false, Ordering::Relaxed);
         shim::work_flush(load_ptr(&self.classic_recovery_work));
         shim::hrtimer_cancel(self.stamp_rescan());
+        self.stamp_rescan_step.store(0, Ordering::Relaxed);
         for dw in [self.channel_ack_work(), self.sksm_scrub_work(), self.sksm_shrink_work()] {
             shim::delayed_work_cancel(dw);
         }
@@ -8504,7 +8723,6 @@ impl Firmware {
                 if self.spec.is_classic() {
                     shim::work_disable(load_ptr(&self.feed_work));
                     let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
-                    self.feed_applied.store(false, Ordering::Relaxed);
                 }
                 self.force_clear_pmp_gpu_busy();
                 let ctx = self.clpc_ctx.lock().clone();
@@ -8655,7 +8873,6 @@ impl Firmware {
         for w in works { shim::work_disable(w); }
         shim::work_disable(feed_work);
         shim::feed_qos_destroy(feed_qos);
-        self.feed_applied.store(false, Ordering::Relaxed);
         for dw in [
             &self.sksm_shrink_work, &self.sksm_scrub_work,
             &self.channel_ack_work, &self.progress_watchdog,
@@ -8664,6 +8881,7 @@ impl Firmware {
         shim::work_disable(ww);
         drop(self.wedge_target.lock().take());
         shim::hrtimer_cancel(self.stamp_rescan());
+        self.stamp_rescan_step.store(0, Ordering::Relaxed);
         shim::delayed_work_cancel(self.m5_idle_work());
         self.stop_m5_thermal();
         shim::delayed_work_cancel(self.classic_power_work());

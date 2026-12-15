@@ -4526,6 +4526,87 @@ mod tests {
         }
     }
     #[test]
+    fn test_active_slot_mask() {
+        let mask = fw::ActiveSlotMask::new();
+        checks!(mask.is_empty(), mask.snapshot().is_empty());
+        eqs!(mask.snapshot().iter().count() => 0);
+
+        for slot in [0u32, 63, 64, 127] {
+            mask.set(slot);
+        }
+        // Out-of-range indices must be ignored safely.
+        mask.set(chip::MAX_QIDS);
+        mask.set(u32::MAX);
+        checks!(!mask.is_empty());
+
+        let mut got = [0usize; 4];
+        let mut n = 0usize;
+        for idx in mask.snapshot().iter() {
+            got[n] = idx;
+            n += 1;
+        }
+        eqs!(n => 4, got => [0, 63, 64, 127]);
+
+        // Skip-mask across both 64-bit words.
+        let skip = (1u128 << 0) | (1u128 << 64);
+        let mut rem = [0usize; 4];
+        let mut rn = 0usize;
+        for idx in mask.snapshot_without_u128(skip).iter() {
+            rem[rn] = idx;
+            rn += 1;
+        }
+        eqs!(rn => 2, rem[..2] => [63, 127]);
+
+        // Clear/wrap/re-set across word boundary and verify empty state.
+        for slot in [0u32, 63, 64, 127] {
+            mask.clear(slot);
+        }
+        checks!(mask.is_empty(), mask.snapshot().is_empty());
+        mask.set(127);
+        mask.set(0);
+        mask.clear(127);
+        let mut wrapped = [0usize; 2];
+        let mut wn = 0usize;
+        for idx in mask.snapshot().iter() {
+            wrapped[wn] = idx;
+            wn += 1;
+        }
+        eqs!(wn => 1, wrapped[0] => 0);
+        mask.clear(0);
+        checks!(mask.is_empty());
+    }
+    #[test]
+    fn test_stamp_rescan_backoff() {
+        use core::sync::atomic::AtomicU32;
+
+        eqs!(
+            fw::STAMP_RESCAN_NS => 8_000,
+            fw::STAMP_RESCAN_STEPS_NS => [8_000, 20_000, 50_000],
+            fw::syncobj_wait_hint_ms(false, false) => fw::SYNCOBJ_WAIT_HINT_SHORT_MS,
+            fw::syncobj_wait_hint_ms(true, false) => fw::SYNCOBJ_WAIT_HINT_LONG_MS,
+            fw::syncobj_wait_hint_ms(false, true) => fw::SYNCOBJ_WAIT_HINT_LONG_MS,
+            fw::syncobj_wait_hint_ms(true, true) => fw::SYNCOBJ_WAIT_HINT_LONG_MS
+        );
+
+        let step = AtomicU32::new(0);
+        // No progress escalates 8 -> 20 -> 50 -> 50 us.
+        eqs!(
+            fw::next_stamp_rescan_ns(&step, true, false) => 20_000,
+            fw::next_stamp_rescan_ns(&step, true, false) => 50_000,
+            fw::next_stamp_rescan_ns(&step, true, false) => 50_000
+        );
+        // Progress resets immediately back to the 8 us step.
+        eqs!(
+            fw::next_stamp_rescan_ns(&step, true, true) => 8_000,
+            fw::next_stamp_rescan_ns(&step, true, false) => 20_000
+        );
+        // Clearing lag stops the timer and resets step to 0.
+        eqs!(
+            fw::next_stamp_rescan_ns(&step, false, false) => 0,
+            fw::next_stamp_rescan_ns(&step, true, false) => 20_000
+        );
+    }
+    #[test]
     fn test_fw_wait_timeline_leaves() {
         use kernel::dma_fence::{FenceChain, RawDmaFence};
         use shim::fence_leaves as leaves;
