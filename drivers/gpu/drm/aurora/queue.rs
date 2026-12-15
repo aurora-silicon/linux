@@ -2053,14 +2053,16 @@ fn retry_kick(e: Error) -> bool {
 }
 
 struct StampRollback<'a> {
+    fw: &'a Firmware,
     slot: &'a StampSlot,
     stamp: u64,
     armed: bool,
 }
 
 impl<'a> StampRollback<'a> {
-    fn new(slot: &'a StampSlot, stamp: u64) -> Self {
+    fn new(fw: &'a Firmware, slot: &'a StampSlot, stamp: u64) -> Self {
         Self {
+            fw,
             slot,
             stamp,
             armed: true,
@@ -2068,8 +2070,12 @@ impl<'a> StampRollback<'a> {
     }
 
     /// The work is about to be published: from here on the stamp belongs to firmware.
+    /// Report the GPU busy edge once the stamp is irrevocably in flight so any concurrent
+    /// drain re-check sees it, and before the work becomes visible to firmware so its
+    /// retirement cannot overtake this busy edge.
     fn commit(mut self) {
         self.armed = false;
+        self.fw.note_pmp_gpu_busy();
     }
 }
 
@@ -2077,6 +2083,7 @@ impl Drop for StampRollback<'_> {
     fn drop(&mut self) {
         if self.armed {
             self.slot.rollback(self.stamp, ECANCELED);
+            self.fw.maybe_clear_pmp_gpu_busy();
         }
     }
 }
@@ -11236,7 +11243,8 @@ impl Queue {
                             });
                             let (fence, stamp_val) =
                                 self.stamp_slot.push_full(&mut stamp_prep, None, fw_times)?;
-                            let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
+                            let rollback =
+                                StampRollback::new(&self.fw, &self.stamp_slot, stamp_val);
                             /* Bumps the UMA "submitted" counter firmware reads: only once the
                              * fence exists, so a failed push never leaves it one ahead. A KICK
                              * with scratch runs on the VM's SCS-capable units. */
@@ -11459,7 +11467,7 @@ impl Queue {
                             }
                             let (fence, stamp_val) =
                                 comp_slot.push_full(&mut stamp_prep, None, fw_times)?;
-                            let rollback = StampRollback::new(&comp_slot, stamp_val);
+                            let rollback = StampRollback::new(&self.fw, &comp_slot, stamp_val);
                             /* SKSM Compute (G17P HAL200 / M5 HAL300) */
                             /* On each render pair still in flight, the FS kick of the render its
                              * `prior_render` names, or of the newest before it there. */
@@ -12025,7 +12033,7 @@ impl Queue {
                             .map_or(FwTimes::None, |rp| rp.pass_ticks(rslot));
                         let (fence, stamp_val) =
                             st.stamp_slot.push_full(&mut stamp_prep, None, fw_times)?;
-                        let rollback = StampRollback::new(&st.stamp_slot, stamp_val);
+                        let rollback = StampRollback::new(&self.fw, &st.stamp_slot, stamp_val);
                         /* On the VM's SCS-capable allocator with stage scratch in the KICK; a new
                          * InitBM epoch when the pair's last render was of the other kind (it
                          * drained, above). */
@@ -12490,7 +12498,7 @@ impl Queue {
                         let render_backlog = g.backlog[LANE_RENDER].len();
                         let (fence, stamp_val) =
                             rend_slot.push_full(&mut stamp_prep, None, fw_times)?;
-                        let rollback = StampRollback::new(&rend_slot, stamp_val);
+                        let rollback = StampRollback::new(&self.fw, &rend_slot, stamp_val);
                         /* The newest kick of each compute channel still in flight. */
                         let mut prior_comp_kicks = [None; COMPUTE_CHANNELS_MAX];
                         if self.stamp_slot.in_flight() > 0 {
@@ -14323,6 +14331,7 @@ impl Queue {
             g.replay_members = members;
             drop(g);
             slot.abort_all(ENODATA);
+            self.fw.maybe_clear_pmp_gpu_busy();
             let how = if exhausted {
                 "were published again too often and fail"
             } else {

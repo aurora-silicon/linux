@@ -3963,8 +3963,10 @@ pub(crate) struct Firmware {
     clpc_raw: AtomicU64,
     /// In-flight lockless `poke_clpc()` readers pinning `clpc_raw` against quiesce/drop.
     clpc_poking: AtomicU32,
-    /// Last GPU activity edge reported to `apple_pmp_floor_gpu_activity`.
-    pmp_floor_busy: AtomicBool,
+    /// Serializes busy/idle edges reported to `apple_pmp_floor_gpu_activity`.
+    /// Lock order: `event_lock -> pmp_floor_busy -> slots -> StampSlot::inner`.
+    #[pin]
+    pmp_floor_busy: SpinLockIrq<bool>,
     /// Host-refill CPU frequency floor detector and actuator (`run_feed_work`).
     feed: FeedDetector,
     feed_qos: AtomicU64,
@@ -4344,7 +4346,7 @@ impl Firmware {
                 clpc_set_lock <- new_mutex!(()),
                 clpc_raw: AtomicU64::new(0),
                 clpc_poking: AtomicU32::new(0),
-                pmp_floor_busy: AtomicBool::new(false),
+                pmp_floor_busy <- new_spinlock_irq!(false),
                 feed: FeedDetector::new_gated(crate::fence::COMMAND_TIMESTAMP_HZ),
                 feed_qos: AtomicU64::new(0),
                 feed_work: AtomicU64::new(0),
@@ -6165,16 +6167,13 @@ impl Firmware {
             let now = Self::completion_stamp(ent);
             lagging |= ent.slot.needs_rescan(now, now_ns);
         }
-        let drained = retired != 0
-            && self.pmp_floor_busy.load(Ordering::Relaxed)
-            && self.kick_in_flight.load(Ordering::Acquire) == 0
-            && !slots.iter().flatten().any(|e| e.slot.in_flight() > 0);
+        let drained = retired != 0 && !slots.iter().flatten().any(|e| e.slot.in_flight() > 0);
         drop(slots);
         if lagging && self.is_healthy() {
             shim::hrtimer_arm(self.stamp_rescan());
         }
-        if drained && self.kick_in_flight.load(Ordering::Acquire) == 0 {
-            self.set_pmp_floor_busy(false);
+        if drained {
+            self.maybe_clear_pmp_gpu_busy();
         }
         if retired != 0 {
             self.note_m5_busy();
@@ -6750,6 +6749,8 @@ impl Firmware {
                     }
                 }
             }
+            drop(slots);
+            self.maybe_clear_pmp_gpu_busy();
         }
         /* M5: stock decodes and acknowledges channel errors only for the V25G83 init graph
          * (T6041, g17/fw/channels.rs:184-196) and consumes M5's tag 7 unread. Not acknowledging
@@ -7483,20 +7484,14 @@ impl Firmware {
             let now = Self::completion_stamp(ent);
             (retired, ent.slot.needs_rescan(now, now_ns))
         });
-        let need_drain_check = self.spec.is_classic()
-            || (retired != 0
-                && self.pmp_floor_busy.load(Ordering::Relaxed)
-                && self.kick_in_flight.load(Ordering::Acquire) == 0);
-        let drained =
-            need_drain_check && !slots.iter().flatten().any(|e| e.slot.in_flight() > 0);
+        let drained = (self.spec.is_classic() || retired != 0)
+            && !slots.iter().flatten().any(|e| e.slot.in_flight() > 0);
         drop(slots);
         if drained {
             if self.spec.is_classic() {
                 self.classic_power_drained();
             }
-            if self.kick_in_flight.load(Ordering::Acquire) == 0 {
-                self.set_pmp_floor_busy(false);
-            }
+            self.maybe_clear_pmp_gpu_busy();
         }
         self.note_m5_busy();
         (retired, lagging)
@@ -7568,13 +7563,10 @@ impl Firmware {
             let now = Self::completion_stamp(ent);
             lagging |= ent.slot.needs_rescan(now, now_ns);
         }
-        let drained = retired != 0
-            && self.pmp_floor_busy.load(Ordering::Relaxed)
-            && self.kick_in_flight.load(Ordering::Acquire) == 0
-            && !slots.iter().flatten().any(|e| e.slot.in_flight() > 0);
+        let drained = retired != 0 && !slots.iter().flatten().any(|e| e.slot.in_flight() > 0);
         drop(slots);
-        if drained && self.kick_in_flight.load(Ordering::Acquire) == 0 {
-            self.set_pmp_floor_busy(false);
+        if drained {
+            self.maybe_clear_pmp_gpu_busy();
         }
         if retired != 0 {
             self.note_m5_busy();
@@ -7920,6 +7912,7 @@ impl Firmware {
         ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
         ent.slot.abort_all(ECANCELED);
         ent.slot.drain_retired_timestamps();
+        self.maybe_clear_pmp_gpu_busy();
     }
 
     /// Unconsumed records a Classic 27.2 submit channel may hold: the firmware's look-ahead
@@ -8351,6 +8344,7 @@ impl Firmware {
         self.clpc_raw.store(0, Ordering::SeqCst);
         while self.clpc_poking.load(Ordering::SeqCst) != 0 {
             core::hint::spin_loop();
+            shim::cond_resched();
         }
         let next_raw = ctx.as_ref().map_or(0u64, |cur| cur.raw() as usize as u64);
         let prev = {
@@ -8390,17 +8384,48 @@ impl Firmware {
         }
     }
 
-    /// Report GPU busy/idle edges to the PMP CPU memory-floor governor
-    /// (`apple,cpu-memory-floor`). Steady-state calls take a single relaxed load.
-    #[inline]
-    fn set_pmp_floor_busy(&self, busy: bool) {
-        if self.pmp_floor_busy.load(Ordering::Relaxed) != busy
-            && self.pmp_floor_busy.swap(busy, Ordering::AcqRel) != busy
-        {
+    /// Report a GPU busy edge to the PMP CPU memory-floor governor once a command's
+    /// in-flight stamp has been committed. Serialized under `pmp_floor_busy` so an
+    /// idle clear cannot reorder past this busy edge.
+    pub(crate) fn note_pmp_gpu_busy(&self) {
+        let mut busy = self.pmp_floor_busy.lock();
+        if !*busy && self.is_healthy() {
+            *busy = true;
             #[cfg(CONFIG_APPLE_PMP_REPORT)]
-            // SAFETY: callable in any context except NMI; takes no GPU state.
+            // SAFETY: serialized under `pmp_floor_busy`; `apple_pmp_floor_gpu_activity`
+            // uses `spin_lock_irqsave` and is callable in any non-NMI context.
             unsafe {
-                bindings::apple_pmp_floor_gpu_activity(busy);
+                bindings::apple_pmp_floor_gpu_activity(true);
+            }
+        }
+    }
+
+    /// Report a GPU idle edge if all registered slots are drained.
+    /// Lock order: `pmp_floor_busy -> slots -> StampSlot::inner` (caller must not hold `slots`).
+    pub(crate) fn maybe_clear_pmp_gpu_busy(&self) {
+        let mut busy = self.pmp_floor_busy.lock();
+        if *busy && !self.any_work_in_flight() {
+            *busy = false;
+            #[cfg(CONFIG_APPLE_PMP_REPORT)]
+            // SAFETY: serialized under `pmp_floor_busy`; `apple_pmp_floor_gpu_activity`
+            // uses `spin_lock_irqsave` and is callable in any non-NMI context.
+            unsafe {
+                bindings::apple_pmp_floor_gpu_activity(false);
+            }
+        }
+    }
+
+    /// Unconditionally clear any reported GPU busy edge on fail-stop, sleep
+    /// quiesce, shutdown, or drop.
+    fn force_clear_pmp_gpu_busy(&self) {
+        let mut busy = self.pmp_floor_busy.lock();
+        if *busy {
+            *busy = false;
+            #[cfg(CONFIG_APPLE_PMP_REPORT)]
+            // SAFETY: serialized under `pmp_floor_busy`; `apple_pmp_floor_gpu_activity`
+            // uses `spin_lock_irqsave` and is callable in any non-NMI context.
+            unsafe {
+                bindings::apple_pmp_floor_gpu_activity(false);
             }
         }
     }
@@ -8417,7 +8442,6 @@ impl Firmware {
             }
             self.clpc_poking.fetch_sub(1, Ordering::Release);
         }
-        self.set_pmp_floor_busy(true);
         self.note_m5_thermal_activity();
     }
 
@@ -9493,7 +9517,6 @@ impl Firmware {
             if !self.classic_recovery_active.load(Ordering::Acquire)
                 && !self.sleep_paused.load(Ordering::Acquire)
             {
-                self.set_pmp_floor_busy(true);
                 return Ok(Some(KickGateGuard { fw: self }));
             }
             self.kick_in_flight.fetch_sub(1, Ordering::Release);
@@ -10386,6 +10409,7 @@ impl Firmware {
                             restart_counts.1,
                         );
                     }
+                    self.maybe_clear_pmp_gpu_busy();
                     if !is_classic {
                         self.reclaim_quarantined_sksm();
                     }
@@ -12739,7 +12763,7 @@ impl Firmware {
                 ent.slot.abort_all(err);
             }
         }
-        self.set_pmp_floor_busy(false);
+        self.force_clear_pmp_gpu_busy();
     }
 
     fn halt_asc_cpu(&self) {
@@ -13258,7 +13282,7 @@ impl Firmware {
                 }
                 // Only SKSM installs a RegionC effort pointer. Classic keeps the same CLPC
                 // context across abort and restart, with no pending work or PMGR busy vote.
-                self.set_pmp_floor_busy(false);
+                self.force_clear_pmp_gpu_busy();
                 let ctx = self.clpc_ctx.lock().clone();
                 if let Some(ctx) = ctx {
                     shim::clpc_quiesce(ctx.raw());
@@ -13518,7 +13542,7 @@ impl Firmware {
         self.abort_all_slots(ENODEV);
         self.release_m5_gating_hold();
 
-        self.set_pmp_floor_busy(false);
+        self.force_clear_pmp_gpu_busy();
         self.set_clpc_ctx(None);
         let is_classic = self.spec.is_classic();
         let pri = self.rtk_pri.swap(0, Ordering::AcqRel) as *mut bindings::apple_rtkit;
@@ -13783,6 +13807,6 @@ impl PinnedDrop for Firmware {
         shim::delayed_work_destroy(pw as usize as *mut shim::DelayedWorkCtx);
         let zw = self.classic_scrub_work.swap(0, Ordering::AcqRel);
         shim::delayed_work_destroy(zw as usize as *mut shim::DelayedWorkCtx);
-        self.set_pmp_floor_busy(false);
+        self.force_clear_pmp_gpu_busy();
     }
 }

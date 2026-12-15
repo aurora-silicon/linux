@@ -1564,6 +1564,8 @@ const _: () = {
     assert!(CHIPS[2].feed_floor_pct == 100 && CHIPS[2].gpu_bound_rx_util_min.is_none());
     assert!(CHIPS[3].feed_floor_pct == 50 && matches!(CHIPS[3].gpu_bound_rx_util_min, Some(256)));
     assert!(CHIPS[4].feed_floor_pct == 100 && CHIPS[4].gpu_bound_rx_util_min.is_none());
+    assert!(CHIPS[5].feed_floor_pct == 100 && CHIPS[5].gpu_bound_rx_util_min.is_none());
+    assert!(CHIPS[6].feed_floor_pct == 100 && CHIPS[6].gpu_bound_rx_util_min.is_none());
 };
 
 /// The first spec with `chip_id`: for 0x6050 the M5 Pro's, which [`select_t6050`] refines.
