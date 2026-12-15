@@ -626,9 +626,24 @@ static int sep_ta_session_op(void *ctx, struct apple_ta_device *ta)
 	return ret;
 }
 
+/* A USB reset is a new channel on the same transport. Keep standby order. */
+static void sep_ta_reset(void *ctx, struct apple_ta_device *ta)
+{
+	mutex_lock(&sep_ta.lock);
+	if (READ_ONCE(sep_ta.registered) && sep_ta.ta == ta) {
+		sep_ta_bio_notify_detach();
+		if (sep_ta.detached)
+			sep_ta.detached(ctx);
+		if (sep_ta.attached)
+			sep_ta.attached(ctx);
+	}
+	mutex_unlock(&sep_ta.lock);
+}
+
 static const struct apple_ta_client_ops sep_ta_ops = {
 	.attach = sep_ta_attach,
 	.detach = sep_ta_detach,
+	.reset = sep_ta_reset,
 	.report = sep_ta_report,
 	.pair = sep_ta_pair_op,
 	.authorize = sep_ta_authorize_op,

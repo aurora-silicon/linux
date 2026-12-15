@@ -1213,6 +1213,12 @@ static int apple_ta_reset_resume(struct hid_device *hdev)
 	spin_unlock_irqrestore(&ta->rx_lock, flags);
 
 	tat_init(ta);
+
+	/* Only reset-resume invalidates the client's per-attachment state. */
+	mutex_lock(&apple_ta_lock);
+	if (ta->attached && apple_ta_ops && apple_ta_ops->reset)
+		apple_ta_ops->reset(apple_ta_ctx, ta);
+	mutex_unlock(&apple_ta_lock);
 	return 0;
 }
 #endif

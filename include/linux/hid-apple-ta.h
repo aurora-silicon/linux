@@ -40,6 +40,8 @@ struct apple_ta_client_ops {
 	 * reports arrive for @ta and @ta must not be used.
 	 */
 	void (*detach)(void *ctx, struct apple_ta_device *ta);
+	/* USB reset the channel without removing the device. May sleep. */
+	void (*reset)(void *ctx, struct apple_ta_device *ta);
 	/*
 	 * One logical input report: its report ID and the @len bytes after it
 	 * (already reassembled from TATransport 0x20/0x21/0x22 frames).
