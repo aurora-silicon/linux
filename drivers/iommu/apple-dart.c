@@ -9027,6 +9027,11 @@ static __maybe_unused int apple_dart_resume_noirq(struct device *dev)
 	 * starting its firmware, and this would land on top.
 	 */
 	if (pm_runtime_status_suspended(dev) && !dart->sleep_restore.count) {
+		struct device_node *pd __free(device_node) =
+			of_parse_phandle(dev->of_node, "power-domains", 0);
+
+		if (pd && apple_sleep_domain_is_down(pd))
+			return 0;
 		dev_dbg(dev, "restoring after sleep\n");
 		ret = apple_dart_resume(dev);
 		if (ret)
