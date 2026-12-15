@@ -3,13 +3,15 @@
  * Aurora EL2 monitor attestation v1 guest driver (/dev/aurora-attest).
  *
  * Implements the proposed Aurora monitor attestation v1 transport over
- * Arm SMCCC64 vendor hypervisor fast calls (owner 6, HVC #0) with an
- * explicitly discovered, guest-owned 16 KiB coherent bounce page ("AAT1").
+ * Arm SMCCC64 vendor hypervisor fast calls (owner 6, negotiated SMCCC 1.1
+ * conduit: SMC #0 under FEAT_NV2 virtual-EL2 monitors such as TPM_GUEST, or
+ * HVC #0 under EL1-only monitors) with an explicitly discovered, guest-owned
+ * 16 KiB coherent bounce page ("AAT1").
  *
  * The driver never probes unrelated hypervisors: it binds only to an
  * explicit device-tree node ("aurora,monitor-attest-v1") naming the agreed
- * 16 KiB reserved bounce region and verifies SMCCC_CONDUIT_HVC plus INFO
- * negotiation before exposing /dev/aurora-attest.
+ * 16 KiB reserved bounce region and verifies an active SMCCC 1.1 conduit
+ * plus INFO negotiation before exposing /dev/aurora-attest.
  *
  * Every byte returned by the monitor is treated as untrusted and validated
  * against the AAT1 header, transaction ID, echoed 32-byte server challenge,
@@ -113,11 +115,11 @@ struct aurora_attest_dev {
 	void *hvc_ctx;
 };
 
-static void aurora_attest_smccc_hvc(unsigned long a0, unsigned long a1,
-				    unsigned long a2, unsigned long a3,
-				    struct arm_smccc_res *res, void *ctx)
+static void aurora_attest_smccc_call(unsigned long a0, unsigned long a1,
+				     unsigned long a2, unsigned long a3,
+				     struct arm_smccc_res *res, void *ctx)
 {
-	arm_smccc_1_1_hvc(a0, a1, a2, a3, 0, 0, 0, 0, res);
+	arm_smccc_1_1_invoke(a0, a1, a2, a3, 0, 0, 0, 0, res);
 }
 
 static int aurora_attest_status_to_errno(s64 status)
@@ -459,8 +461,8 @@ static int aurora_attest_probe(struct platform_device *pdev)
 	struct resource res;
 	int ret;
 
-	if (arm_smccc_1_1_get_conduit() != SMCCC_CONDUIT_HVC) {
-		dev_info(dev, "SMCCC HVC conduit unavailable; skipping monitor attestation\n");
+	if (arm_smccc_1_1_get_conduit() == SMCCC_CONDUIT_NONE) {
+		dev_info(dev, "SMCCC 1.1 conduit unavailable; skipping monitor attestation\n");
 		return -ENODEV;
 	}
 
@@ -487,7 +489,7 @@ static int aurora_attest_probe(struct platform_device *pdev)
 	adev->bounce_ipa = res.start;
 	adev->poll_delay_us = 1000;
 	adev->timeout_ms = AURORA_ATTEST_TIMEOUT_MS;
-	adev->hvc_fn = aurora_attest_smccc_hvc;
+	adev->hvc_fn = aurora_attest_smccc_call;
 	adev->bounce = devm_memremap(dev, res.start, AURORA_ATTEST_PAGE_SIZE,
 				     MEMREMAP_WB);
 	if (IS_ERR(adev->bounce))
