@@ -1188,6 +1188,51 @@ static void dcp_ext_idle_failed_suspend(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, dcp_ext_idle_suspend(v27_dcp), -ETIMEDOUT);
 		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(v27_dcp), -ETIMEDOUT);
 		KUNIT_EXPECT_FALSE(test, dcp_v27_sleep_active(v27_dcp));
+
+		/*
+		 * Clean V27 idle-off external DCP stays dark across committed and
+		 * refused deep sleeps without waking firmware, and preserves its
+		 * closed-session bitmap for a future runtime hotplug wake.
+		 */
+		v27_dcp->ext_idle_state = DCP_EXT_IDLE_OFF;
+		v27_dcp->ext_idle_v27 = true;
+		v27_dcp->ext_idle_domains_off = true;
+		v27_dcp->ext_idle_power = DCP_EXT_POWER_OFF;
+		v27_dcp->ext_idle_err = 0;
+		v27_dcp->crashed = false;
+		v27_dcp->s2r_fw_down = true;
+		v27_dcp->sleep_v27->closed = GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0);
+
+		KUNIT_EXPECT_TRUE(test, dcp_v27_ext_idle_dark(v27_dcp));
+		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(v27_dcp), 0);
+		KUNIT_EXPECT_TRUE(test, dcp_v27_sleep_active(v27_dcp));
+		KUNIT_EXPECT_TRUE(test, v27_dcp->sleep_v27->ext_idle_dark);
+		KUNIT_EXPECT_FALSE(test, v27_dcp->sleep_v27->ext_failed_dark);
+		KUNIT_EXPECT_EQ(test, v27_dcp->sleep_v27->closed,
+				GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0));
+		KUNIT_EXPECT_EQ(test, dcp_v27_late_arm(v27_dcp->sleep_v27), 0);
+		KUNIT_EXPECT_EQ(test, dcp_v27_late_check(v27_dcp->sleep_v27, true), 0);
+		KUNIT_EXPECT_EQ(test, dcp_v27_late_stop(v27_dcp->sleep_v27), 0);
+		KUNIT_EXPECT_EQ(test, dcp_v27_late_disarm(v27_dcp->sleep_v27, true), 0);
+		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(v27_dcp), 0);
+		KUNIT_EXPECT_FALSE(test, dcp_v27_sleep_active(v27_dcp));
+		KUNIT_EXPECT_FALSE(test, v27_dcp->sleep_v27->ext_idle_dark);
+		KUNIT_EXPECT_EQ(test, (int)v27_dcp->ext_idle_state, (int)DCP_EXT_IDLE_OFF);
+		KUNIT_EXPECT_TRUE(test, v27_dcp->ext_idle_v27);
+		KUNIT_EXPECT_TRUE(test, v27_dcp->ext_idle_domains_off);
+		KUNIT_EXPECT_EQ(test, (int)v27_dcp->ext_idle_power, (int)DCP_EXT_POWER_OFF);
+		KUNIT_EXPECT_TRUE(test, v27_dcp->s2r_fw_down);
+		KUNIT_EXPECT_EQ(test, v27_dcp->sleep_v27->closed,
+				GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0));
+
+		/* Refused sleep before stop also resumes cleanly in idle-off state. */
+		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_suspend(v27_dcp), 0);
+		KUNIT_EXPECT_EQ(test, dcp_v27_late_arm(v27_dcp->sleep_v27), 0);
+		KUNIT_EXPECT_EQ(test, dcp_v27_late_disarm(v27_dcp->sleep_v27, false), 0);
+		KUNIT_EXPECT_EQ(test, dcp_v27_sleep_resume(v27_dcp), 0);
+		KUNIT_EXPECT_EQ(test, (int)v27_dcp->ext_idle_state, (int)DCP_EXT_IDLE_OFF);
+		KUNIT_EXPECT_EQ(test, v27_dcp->sleep_v27->closed,
+				GENMASK(ARRAY_SIZE(v27_sleep_endpoints) - 1, 0));
 	}
 #endif
 }
@@ -1797,8 +1842,14 @@ static void dcp_h17p_external_refusal_disables_routes(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, kref_read(&route_np->kobj.kref), refs);
 
 	/* The overlay owns the original status object and removes it by identity. */
-	if (of_find_property(route_np, "status", NULL) != status)
-		KUNIT_EXPECT_EQ(test, of_update_property(route_np, status), 0);
+	if (of_find_property(route_np, "status", NULL) != status) {
+		struct of_changeset cs;
+
+		of_changeset_init(&cs);
+		KUNIT_EXPECT_EQ(test, of_changeset_update_property(&cs, route_np, status), 0);
+		KUNIT_EXPECT_EQ(test, of_changeset_apply(&cs), 0);
+		of_changeset_destroy(&cs);
+	}
 	KUNIT_EXPECT_TRUE(test, of_device_is_available(route_np));
 }
 
