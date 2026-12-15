@@ -101,7 +101,7 @@ pub(crate) const CHIP_F_SOFT_FAULTS_DEFAULT: u32 = 1 << 25;
 pub(crate) const CHIP_F_ADT_OPPS: u32 = 1 << 26;
 /// Load T6040 v2 bootloader calibration table.
 pub(crate) const CHIP_F_T6040_CAL: u32 = 1 << 27;
-/// Classic G16G supports depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
+/// Classic G15S/G16G supports depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
 pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
 /// Classic: a VM's renders may run concurrently with its own long compute dispatches
 /// (stock `Config::render_beside_long_compute`, linux#5575 / linux#5589). Left unset on parts
@@ -1375,7 +1375,7 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
         ClassicWireAbi::G15,
         HostBlockMode::MultiCluster3,
         49152,
-        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_RENDER_BESIDE_LONG_COMPUTE,
+        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY | CHIP_F_RENDER_BESIDE_LONG_COMPUTE,
         1,
         0x02_9000_0000,
         &MMIO_PROFILE_G15X,
