@@ -252,7 +252,7 @@ impl drm::file::DriverFile for AuroraFile {
         let (quota, spec, fw) =
             device.registration_data_with(|reg| (reg.quota.clone(), reg.spec, reg.fw.clone()));
         let client_guard = fw.try_open_client()?;
-        let engines = if spec.is_classic() || spec.is_m5_family() {
+        let engines = if spec.has_flag(crate::chip::CHIP_F_TA_TICKS) {
             TILING
         } else {
             G17P
@@ -382,6 +382,10 @@ impl AuroraFile {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_ATTACHMENTS);
         }
+        if render_limits.zls_depth_only {
+            args.feat_compat |=
+                u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
+        }
         /* Where kicks wait in firmware for other queues' compute, which then needs the flush. */
         if reg.spec.compute_visible_completion() {
             args.feat_compat |= u64::from(
@@ -393,7 +397,7 @@ impl AuroraFile {
          * render's registers as userspace gives them, and its partial renders keep the
          * compression (`cmd::encode_sksm_render_m5`), the forms stock admits with its
          * M5_DEPTH/STENCIL_MSAA_COMPRESSION bits (asahi m5_render_submission.rs:10-110). */
-        if reg.spec.is_m5_family() {
+        if reg.spec.has_flag(crate::chip::CHIP_F_MSAA_ZLS_COMP) {
             args.feat_compat |=
                 u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_MSAA_ZLS_COMPRESSION);
         }
