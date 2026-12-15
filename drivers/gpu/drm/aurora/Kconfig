@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 config DRM_AURORA
-	tristate "Aurora Silicon AGX GPU driver in Rust (G15S, G16G, G17P, G17S, G17C, G17D)"
+	tristate "Aurora Silicon AGX GPU driver in Rust (G13, G14, G15S, G16G, G17P, G17S, G17C, G17D)"
 	depends on RUST
 	depends on DRM=y
 	depends on DRM_ASAHI=n
@@ -14,8 +14,10 @@ config DRM_AURORA
 	select RUST_DRM_GEM_SHMEM_HELPER
 	select APPLE_T6030_GPU_PMP_LINK if APPLE_DISPLAY_GATE
 	help
-	  Clean-slate Rust DRM driver for Apple Silicon AGX GPUs. Binds M3 Pro
-	  (G15S / t6030), M4 (G16G / t8132), A18 Pro (G17P / t8140), and the
+	  Clean-slate Rust DRM driver for Apple Silicon AGX GPUs. Binds the M1
+	  and M2 families on firmware 27.2 (G13 / t8103, t6000, t6001 and
+	  G14 / t8112, t6020, t6021), M3 Pro (G15S / t6030), M4 (G16G / t8132),
+	  A18 Pro (G17P / t8140), and the
 	  T6050's M5 Pro (G17S), M5 Max (G17C) and M5 Ultra (G17D, two dies),
 	  told apart by the GPU's ID registers.
 

@@ -39,6 +39,8 @@ use crate::uat::{
 };
 
 const FW_ADDR_LOW44_MASK: u64 = 0x0000_0fff_ffff_ffff;
+/// Tier 3 (G13/G14, 39-bit TTB1) RTKit buffer IOVA window, above the 39-bit host VA base.
+const TIER3_RTKIT_IOVA_BASE: u64 = 0xffff_ffae_0000_0000;
 const CLASSIC_DOORBELL_PREFIX: u64 = 0x0083_0000_0000_0000;
 const CLASSIC_DEVCTL_DB: u64 = 0x0084_0000_0000_0011;
 
@@ -2156,6 +2158,9 @@ fw_work_cb! {
     sksm_idle_shrink_work_cb => |fw| fw.run_sksm_idle_shrink();
     sksm_scrub_work_cb => |fw| fw.run_sksm_scrub();
     feed_work_cb => |fw| fw.run_feed_work();
+    tier3_event_work_cb => |fw| {
+        if let Some(rt) = fw.tier3.lock().clone() { rt.service_events(); }
+    };
 }
 
 extern "C" fn stamp_rescan_cb(ctx: *mut c_void) -> u64 {
@@ -3188,6 +3193,10 @@ pub(crate) struct Firmware {
     classic_globals_cpu: AtomicU64,
     power_epoch: Instant<Monotonic>,
     classic_recovery_active: AtomicBool,
+    /// Tier 3 (G13/G14 firmware 27.2) runtime, set once `boot_tier3` succeeds.
+    #[pin]
+    tier3: Mutex<Option<Arc<crate::v27_2_rt::Tier3Runtime>>>,
+    tier3_event_work: AtomicU64,
     progress_watchdog: AtomicU64,
     wedged_work: AtomicU64,
     kick_in_flight: AtomicU32,
@@ -3348,6 +3357,12 @@ fn empty_init_data(
     }
 }
 
+/// Only G17P (fabric-bridge HAL200: not Classic, Tier 3, T6040 or M5) programs
+/// `SGX_G17_GATING_CTRL` on shutdown.
+pub(crate) const fn shutdown_writes_g17_gating(spec: &ChipSpec) -> bool {
+    !spec.is_classic_or_tier3() && !spec.is_m5_family() && spec.has_flag(CHIP_F_FABRIC_BRIDGE)
+}
+
 impl Firmware {
     #[inline(always)]
     fn dev(&self) -> Option<&kernel::device::Device> {
@@ -3422,10 +3437,10 @@ impl Firmware {
         let view = CachedPoolView(pool.clone());
         let progress = shim::Progress::new()?;
         let classic_engine_track = ClassicEngineTrack::new()?;
-        let mbox_pri = if !spec.is_classic() {
+        let mbox_pri = if !spec.is_classic_or_tier3() {
             shim::mbox_get(raw_dev, 0)
         } else { core::ptr::null_mut() };
-        let mbox_sec = if !spec.is_classic() && spec.has_flag(CHIP_F_DUAL_ASC) {
+        let mbox_sec = if !spec.is_classic_or_tier3() && spec.has_flag(CHIP_F_DUAL_ASC) {
             shim::mbox_get(raw_dev, 1)
         } else { core::ptr::null_mut() };
         let sgx_phys = sgx.phys;
@@ -3433,10 +3448,11 @@ impl Firmware {
         let sgx_size = sgx.size;
         let asc_base = asc.base;
         let asc_size = asc.size;
-        let sgx_2104_val = if !sgx.base.is_null() && sgx.size > 0xe01420 {
+        /* G13/G14 (Tier 3) SGX windows do not carry these G15+ registers. */
+        let sgx_2104_val = if !spec.is_tier3() && !sgx.base.is_null() && sgx.size > 0xe01420 {
             sgx.read32(0xe0141c) & 1
         } else { 0 };
-        let sgx_210c_val = if !sgx.base.is_null() && sgx.size > 0xe01484 {
+        let sgx_210c_val = if !spec.is_tier3() && !sgx.base.is_null() && sgx.size > 0xe01484 {
             sgx.read32(0xe01480) & 0xf
         } else { 0 };
         let sksm_qos = Arc::pin_init(SksmQos::new(), GFP_KERNEL)?;
@@ -3455,7 +3471,11 @@ impl Firmware {
                 mbox_pri, mbox_sec, rtk_pri: AtomicU64::new(0), rtk_sec: AtomicU64::new(0),
                 rtk_users: AtomicU32::new(0), cookie_pri: AtomicU64::new(0),
                 cookie_sec: AtomicU64::new(0),
-                rtkit_iova_cursor: AtomicU64::new(spec.fw_host_va_base + 0x4000_0000),
+                rtkit_iova_cursor: AtomicU64::new(if spec.is_tier3() {
+                    TIER3_RTKIT_IOVA_BASE
+                } else {
+                    spec.fw_host_va_base + 0x4000_0000
+                }),
                 event_state_ptr: AtomicU64::new(0), event_ring_ptr: AtomicU64::new(0),
                 sec_event_state_ptr: AtomicU64::new(0), sec_event_ring_ptr: AtomicU64::new(0),
                 trace_state_ptr: AtomicU64::new(0), sec_trace_state_ptr: AtomicU64::new(0),
@@ -3498,6 +3518,7 @@ impl Firmware {
                 classic_waiter_work: AtomicU64::new(0),
                 classic_power_steady: AtomicU64::new(0), classic_globals_cpu: AtomicU64::new(0),
                 power_epoch: Instant::now(), classic_recovery_active: AtomicBool::new(false),
+                tier3 <- new_mutex!(None), tier3_event_work: AtomicU64::new(0),
                 kick_in_flight: AtomicU32::new(0), classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
                 classic_last_blamed_qid: AtomicI32::new(-1),
@@ -3550,7 +3571,7 @@ impl Firmware {
                 )),
                 m5_pool_arena <- new_mutex!(if spec.is_m5_family() {
                     VaArena::new(M5_POOL_ARENA_START, crate::vm::M5_CANONICAL_RESV_END)
-                } else if spec.is_classic() {
+                } else if spec.is_classic_or_tier3() {
                     VaArena::new(0, 0)
                 } else {
                     VaArena::new(G17P_POOL_WINDOW[0].start, G17P_POOL_WINDOW[0].end)
@@ -3560,7 +3581,7 @@ impl Firmware {
                         crate::queue::M5_RENDER_POOL_ARENA.start,
                         crate::queue::M5_RENDER_POOL_ARENA.end,
                     )
-                } else if spec.is_classic() {
+                } else if spec.is_classic_or_tier3() {
                     VaArena::new(0, 0)
                 } else {
                     VaArena::new(G17P_POOL_WINDOW[1].start, G17P_POOL_WINDOW[1].end)
@@ -3617,7 +3638,10 @@ impl Firmware {
         add_dwork(&fw.progress_watchdog, progress_watchdog_cb)?;
         add_work(&fw.feed_work, feed_work_cb)?;
         store_ptr(&fw.feed_qos, shim::feed_qos_alloc(u32::from(spec.feed_floor_pct)));
-        if spec.is_classic() {
+        if spec.is_tier3() {
+            add_work(&fw.tier3_event_work, tier3_event_work_cb)?;
+            fw.boot_tier3(topo, &fw._asc, &fw._sgx)?;
+        } else if spec.is_classic() {
             add_work(&fw.classic_reclaim_work, classic_reclaim_work_cb)?;
             add_dwork(&fw.classic_power_work, classic_power_work_cb)?;
             add_dwork(&fw.classic_scrub_work, classic_scrub_work_cb)?;
@@ -3843,8 +3867,8 @@ impl Firmware {
                 &v26::V26b123MergedRootArgs {
                     region_a_va: data.region_a.gpu_va, main_config_va: main_va,
                     region_c_va: data.policy.gpu_va, status_a_va, status_b_va,
-                    power_state_va: power_state.gpu_va, config_va, uat_ias: 42,
-                    uat_oas: crate::uat::UAT_OAS_BITS,
+                    power_state_va: power_state.gpu_va, config_va,
+                    uat_ias: self.spec.uat_ias_bits, uat_oas: self.spec.uat_oas_bits,
                 },
             )?;
         }
@@ -4065,6 +4089,45 @@ impl Firmware {
             core::ptr::write_volatile(self.sgx_base.add(regs::SGX_SCRATCH_BASE).cast::<u32>(), gen);
         }
         shim::dsb_sy();
+    }
+
+    #[inline(never)]
+    fn boot_tier3(&self, topo: &Topology, asc: &IoRegion, sgx: &IoRegion) -> Result {
+        let rtk = self.init_rtkit_instance(0, false, true)?;
+        let rt = crate::v27_2_rt::Tier3Runtime::boot(
+            self.raw_dev,
+            self.spec,
+            topo,
+            self.uat.clone(),
+            self.pool.clone(),
+            sgx,
+            asc,
+            rtk,
+            &self.shmem_ready,
+            &self.crashed,
+        )?;
+        *self.tier3.lock() = Some(rt);
+        Ok(())
+    }
+
+    pub(crate) fn submit_tier3_compute(
+        &self,
+        vm: &Arc<crate::vm::Vm>,
+        usc_exec_base: u64,
+        decoded: &crate::ring::DecodedCmd,
+    ) -> Result {
+        let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
+        rt.submit_compute_sync(vm, usc_exec_base, decoded, &self.crashed)
+    }
+
+    pub(crate) fn submit_tier3_render(
+        &self,
+        vm: &Arc<crate::vm::Vm>,
+        usc_exec_base: u64,
+        decoded: &crate::ring::DecodedCmd,
+    ) -> Result {
+        let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
+        rt.submit_render_sync(vm, usc_exec_base, decoded, &self.crashed)
     }
 
     fn boot_classic(&self, topo: &Topology, opp: &OppTable, asc: &IoRegion) -> Result {
@@ -4441,7 +4504,14 @@ impl Firmware {
     }
 
     fn handle_msg_irq(&self, is_secondary: bool, ep: u8, msg: u64) -> bool {
-        if ep != regs::EP_FIRMWARE { return false; }
+        if ep != regs::EP_FIRMWARE {
+            return false;
+        }
+        if self.spec.is_tier3() {
+            let w = self.tier3_event_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
+            let _ = shim::work_queue(w);
+            return true;
+        }
         if (msg >> 48) == regs::RTKIT_MSG_INITDATA_ACK {
             self.init_acked.store(true, Ordering::Release);
             return true;
@@ -9399,10 +9469,12 @@ impl Firmware {
         ];
         self.feed.begin_shutdown();
         let feed_work: *mut shim::WorkCtx = swap_ptr(&self.feed_work);
+        let tier3_work: *mut shim::WorkCtx = swap_ptr(&self.tier3_event_work);
         let feed_qos: *mut shim::FeedQosCtx = swap_ptr(&self.feed_qos);
         shim::feed_qos_begin_stop(feed_qos);
         for w in works { shim::work_disable(w); }
         shim::work_disable(feed_work);
+        shim::work_disable(tier3_work);
         shim::feed_qos_destroy(feed_qos);
         for dw in [
             &self.sksm_shrink_work, &self.sksm_scrub_work,
@@ -9423,6 +9495,12 @@ impl Firmware {
         self.force_clear_pmp_gpu_busy();
         self.set_clpc_ctx(None);
         let is_classic = self.spec.is_classic();
+        /* Tier 3 owns its RTKit shutdown handshake and queue teardown. */
+        if let Some(rt) = self.tier3.lock().take() {
+            if was_healthy {
+                rt.shutdown(&self.crashed);
+            }
+        }
         let pri: *mut bindings::apple_rtkit = swap_ptr(&self.rtk_pri);
         let sec: *mut bindings::apple_rtkit = swap_ptr(&self.rtk_sec);
         /* Pair with `acquire_rtk_pri()` and wait for active RTKit / kick callers to finish. */
@@ -9444,7 +9522,7 @@ impl Firmware {
                 );
             }
         }
-        if was_healthy {
+        if was_healthy && !self.spec.is_tier3() {
             if is_classic {
                 for rtk in [pri, sec] {
                     if !rtk.is_null() {
@@ -9480,8 +9558,7 @@ impl Firmware {
             unsafe { bindings::apple_rtkit_set_recv_enabled(pri, false) };
         }
         if !shim::mbox_stop_cpu(self.mbox_pri) { self.halt_asc_cpu(); }
-        if !pri.is_null() && !is_classic
-            && !self.spec.is_m5_family() && self.spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
+        if !pri.is_null() && shutdown_writes_g17_gating(self.spec) {
             self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0, 0x4, true);
         }
         self.halted.store(true, Ordering::Release);
@@ -9560,6 +9637,7 @@ impl Firmware {
         for w in works { shim::work_destroy(w); }
         shim::rt_worker_destroy(swap_ptr(&self.sksm_rt_worker));
         shim::work_destroy(feed_work);
+        shim::work_destroy(tier3_work);
         shim::work_destroy(ww);
         self.sksm_bundle_cpu.store(0, Ordering::Release);
     }

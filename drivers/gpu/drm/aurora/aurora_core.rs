@@ -27,6 +27,22 @@ mod t6040_v26b123;
 mod target;
 mod template;
 mod uat;
+#[allow(dead_code)]
+mod v27_2_abi;
+#[allow(dead_code)]
+mod v27_2_buffer;
+mod v27_2_dt;
+mod v27_2_hw;
+#[allow(dead_code)]
+mod v27_2_pool;
+#[allow(dead_code)]
+mod v27_2_render;
+mod v27_2_root;
+mod v27_2_rt;
+#[allow(dead_code)]
+mod v27_2_sched;
+#[allow(dead_code)]
+mod v27_2_tiling;
 mod vm;
 
 kernel::module_platform_driver! {
@@ -468,9 +484,11 @@ mod tests {
 
     #[test]
     fn test_chip_table_coverage() {
-        eqs!(chip::CHIPS.len() => 7, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
-        checks!([0x6030, 0x8132, 0x6040, 0x8140, 0x6050].iter()
-            .all(|&id| chip::lookup_by_id(id).is_some()), chip::lookup_by_id(0x8103).is_none());
+        /* 6 Tier 3 G13/G14 + 2 Classic G15S/G16G + T6040 + G17P + 3 T6050 boards. */
+        eqs!(chip::CHIPS.len() => 13, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
+        checks!([0x8103, 0x6000, 0x6001, 0x8112, 0x6020, 0x6021, 0x6030, 0x8132, 0x6040, 0x8140,
+                 0x6050].iter().all(|&id| chip::lookup_by_id(id).is_some()),
+                chip::lookup_by_id(0x8122).is_none(), chip::lookup_by_id(0xdead).is_none());
         let compute = |s: &chip::ChipSpec| (s.compute_channels(), s.firmware_cross_waits(),
             s.compute_visible_completion(), s.firmware_render_cross_waits());
         for (id, cnt, var, board, comp) in [
@@ -483,7 +501,7 @@ mod tests {
             checks!(core::ptr::eq(ok!(s.m5), board), var != 'D' || ok!(s.m5).g17d_forms);
         }
         for spec in chip::CHIPS.iter().filter(|s| s.m5.is_none()) {
-            eqs!(compute(spec) => (1, !spec.is_classic(), false, false));
+            eqs!(compute(spec) => (1, !spec.is_classic_or_tier3(), false, false));
         }
         checks!([(0x0b06_1100, 0x0001_040a), (0x0b04_1100, 0x0002_040a), (0x0a04_1100, 0x0001_040a)]
             .iter().all(|&(id, cnt)| chip::select_t6050(id, cnt).is_none()),
@@ -1558,7 +1576,8 @@ mod tests {
         }
         for c in &crate::chip::CHIPS {
             eqs!(c.max_tile_buffer_bytes =>
-                if c.m5.is_some() { 65536 } else if c.is_sksm_v26b123() { 32768 } else { 49152 });
+                if c.m5.is_some() { 65536 }
+                else if c.is_sksm_v26b123() || c.is_tier3() { 32768 } else { 49152 });
         }
     }
 
@@ -2072,7 +2091,20 @@ mod tests {
     fn test_initdata_mmio_regmap_all_chips() {
         let (esz, mut hw) = (core::mem::size_of::<abi::FwRegmapEntry>(), kbuf!(0x2000));
         for spec in &chip::CHIPS {
-            hw.fill(0); initdata::populate_mmio_regmap(spec, spec.default_sgx_phys, None, &mut hw);
+            hw.fill(0);
+            if spec.is_tier3() {
+                /* Tier 3 builds its own 60-slot regmap (`v27_2_hw`), not an `MmioProfile`. */
+                let cfg = ok!(v27_2_hw::lookup_v27_2_hw(spec.chip_id));
+                let _ = ok!(v27_2_hw::populate_v27_2_regmap(
+                    cfg, spec.default_sgx_phys, 0x100_0000, None, &mut hw,
+                ));
+                let s17 = v27_2_hw::V27_2_REGMAP_OFFSET + 17 * esz;
+                checks!(rd64(&hw, s17 + 8) >= v27_2_hw::V27_2_MMIO_VA_BASE,
+                    rd32(&hw, s17 + 0x10) != 0);
+                eqs!(rd64(&hw, s17) => spec.default_sgx_phys);
+                continue;
+            }
+            initdata::populate_mmio_regmap(spec, spec.default_sgx_phys, None, &mut hw);
             let s17 = 0x640 + 17 * esz;
             checks!(rd64(&hw, 0x640) != 0, rd64(&hw, 0x648) >= initdata::FW_MMIO_APERTURE_42BIT,
                 rd32(&hw, s17 + 0x10) != 0);
@@ -8570,6 +8602,576 @@ mod tests {
                 g17p_open_compute_pool_vacate_due(st, t0 + COMPUTE_OPEN_IDLE_NS * 2, t0, true)
                     => OpenPoolVacate::Skip
             );
+        }
+    }
+
+    #[test]
+    fn test_uat_geometry_39bit_and_42bit() {
+        let g16g = ok!(chip::lookup_by_id(0x8132));
+        assert_eq!(g16g.uat_ias_bits, 42);
+        assert_eq!(g16g.uat_oas_bits, 42);
+        assert_eq!(g16g.uat_l1_entries(), 64);
+        assert_eq!(g16g.uat_pa_mask(), 0x0000_03ff_ffff_c000);
+        assert_eq!(g16g.fw_mmio_aperture_va(), initdata::FW_MMIO_APERTURE_42BIT);
+        assert_eq!(g16g.fw_scratch_va(), initdata::FW_SCRATCH_VA_42BIT);
+
+        /* Invalid L1 counts (non-power-of-two, < 4, or > 64) are rejected. */
+        for bad in [0usize, 2, 3, 7, 12, 128] {
+            assert!(uat::PgTable::new_with_l1(core::ptr::null_mut(), bad).is_err());
+        }
+
+        /* 39-bit IAS / 40-bit OAS geometry: 8 L1 entries, 40-bit PA mask, 39-bit TTB1 base. */
+        let mut pt39 = ok!(uat::PgTable::new_with_l1(core::ptr::null_mut(), 8));
+        assert_eq!(pt39.l1_count, 8);
+        assert!(pt39.prealloc_l2(7).is_ok());
+        assert!(pt39.prealloc_l2(8).is_err());
+
+        let va = 7u64 << uat::L1_SHIFT;
+        let phys = 0x80_0000_4000u64;
+        let pte = uat::encode_fw_pte(phys, uat::PTE_FW_SHARED_RW);
+        assert!(pt39
+            .map_fw_range(va, phys, chip::PAGE_SIZE as u64, uat::PTE_FW_SHARED_RW)
+            .is_ok());
+        assert_eq!(pt39.lookup(va), pte);
+        pt39.unmap_range(va, chip::PAGE_SIZE as u64);
+        assert_eq!(pt39.lookup(va), 0);
+
+        /* FwRoot encodes the chip's actual L1 entry count, VA mask, and OAS PA mask. */
+        let spec39 = chip::ChipSpec {
+            uat_ias_bits: 39,
+            uat_oas_bits: 40,
+            ttb1_base: 0xffff_ff80_0000_0000,
+            ..*g16g
+        };
+        assert_eq!(spec39.uat_l1_entries(), 8);
+        assert_eq!(spec39.uat_pa_mask(), 0x0000_00ff_ffff_c000);
+        let prof = abi::select_profile(&spec39, core::ptr::null_mut());
+        let mut root_buf = [0u8; 0x100];
+        initdata::fill_fw_root(
+            &mut root_buf,
+            &spec39,
+            prof,
+            0x1000,
+            0x2000,
+            0x3000,
+            0x4000,
+            0x5000,
+            0x6000,
+            0x7000,
+            0,
+        );
+        /* FwRoot.levels[0] starts at offset 0x34: config([u8;4]), entries(u16), page_size(u16),
+         * unk_08(u64), pa_mask(u64), va_mask(u64). */
+        let l1_entries = u16::from_le_bytes([root_buf[0x38], root_buf[0x39]]);
+        let pa_mask = u64::from_le_bytes(root_buf[0x44..0x4c].try_into().unwrap());
+        let va_mask = u64::from_le_bytes(root_buf[0x4c..0x54].try_into().unwrap());
+        assert_eq!(l1_entries, 8);
+        assert_eq!(pa_mask, 0x0000_00ff_ffff_c000);
+        assert_eq!(va_mask, 7u64 << 36);
+    }
+
+    #[test]
+    fn test_g13_g14_v27_2_hw_tables_and_regmap() {
+        use v27_2_hw::{
+            lookup_v27_2_hw, populate_v27_2_regmap, V27_2_HW_CONFIGS, V27_2_MMIO_VA_BASE,
+            V27_2_REGMAP_OFFSET, V27_2_REGMAP_SLOTS, V27_2_SGX_SRAM_PTR_OFFSET,
+        };
+
+        /* All six G13/G14 SoCs are present with 39-bit IAS and 40/42-bit OAS geometry. */
+        assert_eq!(V27_2_HW_CONFIGS.len(), 6);
+        for (id, gen, var, oas) in [
+            (0x8103u32, 13u32, b'G' as u32, 40u32),
+            (0x6000, 13, b'S' as u32, 42),
+            (0x6001, 13, b'C' as u32, 42),
+            (0x8112, 14, b'G' as u32, 40),
+            (0x6020, 14, b'S' as u32, 42),
+            (0x6021, 14, b'C' as u32, 42),
+        ] {
+            let cfg = ok!(lookup_v27_2_hw(id));
+            assert_eq!((cfg.gpu_gen, cfg.gpu_variant), (gen, var));
+            assert_eq!((cfg.uat_ias_bits, cfg.uat_oas_bits), (39, oas));
+            assert!(!cfg.registers.is_empty());
+            for r in cfg.registers {
+                assert!(r.slot < V27_2_REGMAP_SLOTS);
+                assert!(r.size > 0);
+            }
+        }
+        assert!(lookup_v27_2_hw(0x8132).is_none());
+
+        /* Writable bitmasks: slot 1 is RO everywhere; slot 9 is RW on T8112/T600x/T602x
+         * and RO on T8103; slots 11 & 18 are RW only on T602x. */
+        let t8103 = ok!(lookup_v27_2_hw(0x8103));
+        let t8112 = ok!(lookup_v27_2_hw(0x8112));
+        let t6020 = ok!(lookup_v27_2_hw(0x6020));
+        assert_eq!(t8103.writable & (1u64 << 1), 0);
+        assert_eq!(t8103.writable & (1u64 << 9), 0);
+        assert_ne!(t8112.writable & (1u64 << 9), 0);
+        assert_eq!(t8112.writable & (1u64 << 11), 0);
+        assert_ne!(t6020.writable & (1u64 << 11), 0);
+        assert_ne!(t6020.writable & (1u64 << 18), 0);
+
+        /* Populate T8112 (M2) 60-slot regmap without live UAT and verify wire encoding. */
+        let entry_sz = core::mem::size_of::<abi::FwRegmapEntry>();
+        assert_eq!(entry_sz, 0x28);
+        let mut hw: KVec<u8> = ok!(KVec::with_capacity(0x1000, GFP_KERNEL));
+        ok!(hw.resize(0x1000, 0, GFP_KERNEL));
+        let sgx_pa = 0x2_0400_0000u64;
+        let next_va = ok!(populate_v27_2_regmap(
+            t8112,
+            sgx_pa,
+            0x0200_0000,
+            None,
+            &mut hw
+        ));
+        assert!(next_va > V27_2_MMIO_VA_BASE);
+
+        let read_u64 = |buf: &[u8], off: usize| -> u64 {
+            u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+        };
+        let read_u32 = |buf: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+        };
+
+        /* Slot 0 has install: None on T8112 -> unmapped (va == 0), mode == 2 (writable). */
+        let s0 = V27_2_REGMAP_OFFSET;
+        assert_eq!(read_u64(&hw, s0), 0);
+        assert_eq!(read_u64(&hw, s0 + 0x08), 0);
+        assert_eq!(read_u32(&hw, s0 + 0x20), 2);
+
+        /* Slot 1 (Physical 0x23b2c0000, 0x1000, RO) gets the first sequential MMIO VA. */
+        let s1 = V27_2_REGMAP_OFFSET + entry_sz;
+        assert_eq!(read_u64(&hw, s1), 0x2_3b2c_0000);
+        assert_eq!(read_u64(&hw, s1 + 0x08), V27_2_MMIO_VA_BASE);
+        assert_eq!(read_u32(&hw, s1 + 0x10), 0x1000);
+        assert_eq!(read_u32(&hw, s1 + 0x20), 0);
+
+        /* Slot 9 (fixed offset 0x10_0000, RW) lands at V27_2_MMIO_VA_BASE + 0x10_0000. */
+        let s9 = V27_2_REGMAP_OFFSET + 9 * entry_sz;
+        assert_eq!(read_u64(&hw, s9), 0x2_3b3d_0000);
+        assert_eq!(read_u64(&hw, s9 + 0x08), V27_2_MMIO_VA_BASE + 0x10_0000);
+        assert_eq!(read_u32(&hw, s9 + 0x20), 2);
+
+        /* Slot 31 (Sgx + 0xd04000, relative 0xd04000) resolves against sgx_pa. */
+        let s31 = V27_2_REGMAP_OFFSET + 31 * entry_sz;
+        assert_eq!(read_u64(&hw, s31), sgx_pa + 0xd0_4000);
+        assert_eq!(read_u64(&hw, s31 + 0x18), 0xd0_4000);
+        assert_eq!(read_u32(&hw, s31 + 0x20), 2);
+
+        /* T6020 maps Fender SRAM at sgx_sram_ptr (+0xfa0) and rejects too-small sgx_size. */
+        assert!(populate_v27_2_regmap(t6020, sgx_pa, 0x00d7_0000, None, &mut hw).is_err());
+        let next_t6020 = ok!(populate_v27_2_regmap(
+            t6020,
+            sgx_pa,
+            0x0200_0000,
+            None,
+            &mut hw
+        ));
+        let sram_va = read_u64(&hw, V27_2_SGX_SRAM_PTR_OFFSET);
+        assert!(sram_va >= V27_2_MMIO_VA_BASE);
+        assert_eq!(next_t6020, sram_va + 0x2_0000);
+    }
+
+    #[test]
+    fn test_v27_2_soft_f32_and_channels() {
+        use v27_2_root::{
+            encode_v27_2_submission_entry, init_v27_2_scheduler_context, put_v27_2_queue_header,
+            v27_2_channel_alloc_size, write_v27_2_channels, write_v27_2_flush_ring, SoftF32,
+            V27_2_CHANNEL_COUNT, V27_2_DIRECTORY_BYTES,
+        };
+
+        /* Exact IEEE-754 binary32 results with pure integer arithmetic (zero FPU). */
+        assert_eq!(SoftF32::from_u32(0).to_bits(), 0);
+        assert_eq!(SoftF32::from_u32(1).to_bits(), 0x3f80_0000);
+        assert_eq!(SoftF32::from_u32(100).to_bits(), 0x42c8_0000);
+        assert_eq!(SoftF32::from_u32(1000).to_bits(), 0x447a_0000);
+        assert_eq!(SoftF32::from_u32(65536).to_bits(), 0x4780_0000);
+        assert_eq!(SoftF32::from_i32(-220).to_bits(), 0xc35c_0000);
+        assert_eq!(
+            SoftF32::ONE
+                .sub(SoftF32::ONE.div(SoftF32::from_u32(4)))
+                .to_bits(),
+            0x3f40_0000 /* 0.75 */
+        );
+        assert_eq!(
+            SoftF32::from_u32(50)
+                .mul(SoftF32::HUNDRED)
+                .div(SoftF32::from_u32(200))
+                .to_bits(),
+            0x41c8_0000 /* 25.0 */
+        );
+        assert_eq!(
+            SoftF32::from_u32(10)
+                .div(SoftF32::THOUSAND)
+                .mul(SoftF32::from_u32(100))
+                .to_bits(),
+            0x3f80_0000 /* 1.0 */
+        );
+
+        /* Channel directory sizing and 13 TX + 4 RX encoding. */
+        let mut addrs = [0u64; V27_2_CHANNEL_COUNT];
+        for (i, slot) in addrs.iter_mut().enumerate() {
+            assert!(v27_2_channel_alloc_size(i).is_some());
+            *slot = 0xffff_ff80_1000_0000 + (i as u64) * 0x1_0000;
+        }
+        assert!(v27_2_channel_alloc_size(V27_2_CHANNEL_COUNT).is_none());
+
+        let mut dir = [0u8; V27_2_DIRECTORY_BYTES];
+        assert!(write_v27_2_channels(&mut dir, &addrs).is_ok());
+        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        assert_eq!(rd64(&dir, 0x20), addrs[0]);
+        assert_eq!(rd64(&dir, 0x28), addrs[0] + 0x10);
+        assert_eq!(rd64(&dir, 0x30), addrs[0] + 0x20);
+        assert_eq!(rd64(&dir, 0x38), addrs[1]);
+        assert_eq!(rd64(&dir, 0x1c0), addrs[26]);
+        assert_eq!(rd64(&dir, 0x1f8), addrs[33]);
+
+        /* Submission entry, flush ring, scheduler context, and queue header. */
+        let sub = ok!(encode_v27_2_submission_entry(2, 0xffff_ff80_2000_0000, 1, 7, true));
+        assert_eq!(rd64(&sub, 8), 0xffff_ff80_2000_0000);
+        assert_eq!(rd32(&sub, 16), 2);
+        assert_eq!(sub[20], 1);
+        assert_eq!(sub[22], 7);
+        assert_eq!(sub[23], 1);
+        assert!(encode_v27_2_submission_entry(3, 0x1000, 1, 0, true).is_err());
+
+        let mut ctrl = [0u8; 0x100];
+        assert!(write_v27_2_flush_ring(&mut ctrl, 0x40, 0x4000, 0x4040).is_ok());
+        assert!(write_v27_2_flush_ring(&mut ctrl, 0x40, 0x4010, 0x4040).is_err());
+
+        let mut sctx = [0u8; 0x40];
+        assert!(init_v27_2_scheduler_context(&mut sctx, &v27_2_abi::LAYOUT_G14G).is_ok());
+        assert_eq!(sctx[v27_2_abi::LAYOUT_G14G.scheduler_marker], 0xff);
+        let mut qhdr = [0u8; 0x90];
+        assert!(put_v27_2_queue_header(
+            &mut qhdr,
+            &v27_2_abi::LAYOUT_G14X,
+            [0x1000, 0x2000, 0x3000, 0x4000, 0x5000],
+            2
+        )
+        .is_ok());
+        assert_eq!(rd64(&qhdr, v27_2_abi::LAYOUT_G14X.queue_scheduler), 0x5000);
+        assert_eq!(rd32(&qhdr, 0x30), 2);
+    }
+
+    #[test]
+    fn test_v27_2_root_builders_g13_g14g_g14x() {
+        use v27_2_root::{
+            lookup_v27_2_soc, populate_v27_2_control, populate_v27_2_controller,
+            populate_v27_2_directory, populate_v27_2_globals, populate_v27_2_hwdata,
+            populate_v27_2_power, populate_v27_2_root, SoftF32, V27_2BoardInput,
+            V27_2DirectoryAddrs, V27_2PState, V27_2PowerParams, V27_2RootAddrs,
+            V27_2_CHANNEL_COUNT, V27_2_DIRECTORY_BYTES, V27_2_POWER_BYTES,
+        };
+
+        let states = [
+            V27_2PState {
+                freq_hz: 396_000_000,
+                pwr_mw: 1000,
+                volt_mv: [600, 600, 0, 0],
+                volt_count: 2,
+                sram_mv: [750, 750, 0, 0],
+            },
+            V27_2PState {
+                freq_hz: 660_000_000,
+                pwr_mw: 3000,
+                volt_mv: [680, 680, 0, 0],
+                volt_count: 2,
+                sram_mv: [750, 750, 0, 0],
+            },
+            V27_2PState {
+                freq_hz: 1_398_000_000,
+                pwr_mw: 11000,
+                volt_mv: [980, 980, 0, 0],
+                volt_count: 2,
+                sram_mv: [980, 980, 0, 0],
+            },
+        ];
+        let pwr = V27_2PowerParams {
+            perf_states: &states,
+            perf_base_pstate: 1,
+            perf_max_pstate: 2,
+            min_sram_microvolt: 750_000,
+            max_power_mw: 11000,
+            max_freq_mhz: 1398,
+            power_sample_period: 1,
+            pwr_sample_period_aic_clks: 24_000,
+            pwr_controller_from_dt: true,
+            pwr_filter_time_constant: 20,
+            pwr_integral_gain: SoftF32::from_bits(0x3ca5_9586),
+            pwr_integral_min_clamp: -100,
+            pwr_proportional_gain: SoftF32::from_bits(0x40a9_0fdb),
+            pwr_min_duty_cycle: 40,
+            ppm_filter_time_constant_ms: 10,
+            ppm_ki: SoftF32::from_bits(0x3f00_0000),
+            ppm_kp: SoftF32::from_bits(0x3f80_0000),
+            perf_tgt_utilization: 80,
+            perf_boost_min_util: 90,
+            perf_boost_ce_step: 10,
+            perf_reset_iters: 4,
+            perf_filter_drop_threshold: 50,
+            perf_filter_time_constant: 8,
+            perf_filter_time_constant2: 16,
+            perf_integral_gain: SoftF32::from_bits(0x3f00_0000),
+            perf_integral_gain2: SoftF32::from_bits(0x3e80_0000),
+            perf_integral_min_clamp: -50,
+            perf_proportional_gain: SoftF32::from_bits(0x3f80_0000),
+            perf_proportional_gain2: SoftF32::from_bits(0x3f40_0000),
+            fast_die0_release_temp_cc: 8000,
+            fast_die0_integral_gain: SoftF32::from_bits(0x3f00_0000),
+            fast_die0_proportional_gain: SoftF32::from_bits(0x4000_0000),
+            avg_power_target_filter_tc: 4,
+            avg_power_filter_tc_ms: 10,
+            avg_power_ki_only: SoftF32::from_bits(0x3f00_0000),
+            avg_power_kp: SoftF32::from_bits(0x3f80_0000),
+            avg_power_min_duty_cycle: 40,
+            se_filter_time_constant: 4,
+            se_filter_time_constant_1: 8,
+            se_ki: SoftF32::from_bits(0x3f00_0000),
+            se_ki_1: SoftF32::from_bits(0x3e80_0000),
+            se_kp: SoftF32::from_bits(0x3f80_0000),
+            se_kp_1: SoftF32::from_bits(0x3f40_0000),
+            se_reset_criteria: 2,
+            power_zones: &[],
+            aux_cs: Some(&states),
+            aux_afr: Some(&states),
+        };
+
+        let rd32 = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let rd64 = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+
+        for (chip_id, clusters, cores, wide, id18, expected_oas_mask) in [
+            (0x8103u32, 1u32, 8u32, 0xffu128, 0u32, 0x0000_00ff_ffff_c000u64),
+            (0x6000, 2, 16, 0xffffu128, 0, 0x0000_03ff_ffff_c000),
+            (0x8112, 1, 10, 0x3ffu128, 0, 0x0000_00ff_ffff_c000),
+            (0x6020, 2, 19, 0x7_ffffu128, 0x0112_2412, 0x0000_03ff_ffff_c000),
+        ] {
+            let soc = ok!(lookup_v27_2_soc(chip_id));
+            let hw_cfg = ok!(v27_2_hw::lookup_v27_2_hw(chip_id));
+            let layout = soc.layout;
+            let board = V27_2BoardInput {
+                soc,
+                hw_cfg,
+                sgx_base_pa: 0x2_0400_0000,
+                sgx_size: 0x0200_0000,
+                uat_ttb_base: 0x8_0000_0000,
+                gpu_rev_id: v27_2_root::GPU_REV_B1,
+                num_clusters: clusters,
+                num_frags: 8,
+                total_active_cores: cores,
+                core_mask_wide: wide,
+                id_unk18: id18,
+                copy_bytes: 0x10000,
+                has_sram_table: !soc.is_g13,
+                pwr: &pwr,
+            };
+
+            let mut hw: KVec<u8> = ok!(KVec::with_capacity(layout.hardware_bytes, GFP_KERNEL));
+            ok!(hw.resize(layout.hardware_bytes, 0, GFP_KERNEL));
+            assert!(populate_v27_2_hwdata(&board, None, &mut hw).is_ok());
+            assert_eq!(rd32(&hw, v27_2_root::HW_CHIP_ID_OFF), chip_id);
+            assert_eq!(rd32(&hw, 0x10dc), cores);
+            assert_eq!(rd32(&hw, 0x10e0), 2);
+            /* T6020 B1 normalizes to B0; G14G keeps B1. */
+            if layout.wide_core_mask {
+                assert_eq!(rd32(&hw, 0x10d8), v27_2_root::GPU_REV_B0);
+            } else {
+                assert_eq!(rd32(&hw, 0x10d8), v27_2_root::GPU_REV_B1);
+            }
+            /* #6047 progress monitor word enabled on G14G/G14X. */
+            if !soc.is_g13 {
+                assert_eq!(rd32(&hw, ok!(layout.hardware_at(0x277e))), 1);
+            }
+
+            let mut ctrl_buf: KVec<u8> =
+                ok!(KVec::with_capacity(layout.controller_bytes, GFP_KERNEL));
+            ok!(ctrl_buf.resize(layout.controller_bytes, 0, GFP_KERNEL));
+            assert!(populate_v27_2_controller(&board, 0xffff_ff80_0100_0080, &mut ctrl_buf).is_ok());
+
+            let mut glob: KVec<u8> = ok!(KVec::with_capacity(layout.globals_bytes, GFP_KERNEL));
+            ok!(glob.resize(layout.globals_bytes, 0, GFP_KERNEL));
+            assert!(populate_v27_2_globals(&board, &mut glob).is_ok());
+            /* #6047 compute watchdog words (0x9c8=750, 0x9cc=800). */
+            assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9c8))), 750);
+            assert_eq!(rd32(&glob, ok!(layout.globals_at(0x9cc))), 800);
+
+            let mut power_buf: KVec<u8> =
+                ok!(KVec::with_capacity(V27_2_POWER_BYTES, GFP_KERNEL));
+            ok!(power_buf.resize(V27_2_POWER_BYTES, 0, GFP_KERNEL));
+            assert!(populate_v27_2_power(&board, &ctrl_buf, &mut power_buf).is_ok());
+            assert_eq!(rd32(&power_buf, 0x12c), pwr.max_power_mw);
+
+            let mut fw_ctrl: KVec<u8> = ok!(KVec::with_capacity(layout.control_bytes, GFP_KERNEL));
+            ok!(fw_ctrl.resize(layout.control_bytes, 0, GFP_KERNEL));
+            assert!(populate_v27_2_control(
+                layout,
+                0xffff_ff80_0200_0000,
+                0xffff_ff80_0200_0040,
+                &mut fw_ctrl
+            )
+            .is_ok());
+            assert_eq!(rd32(&fw_ctrl, layout.install_request), 1);
+
+            let mut chans = [0u64; V27_2_CHANNEL_COUNT];
+            for (i, c) in chans.iter_mut().enumerate() {
+                *c = 0xffff_ff80_0300_0000 + (i as u64) * 0x1_0000;
+            }
+            let mut dir = [0u8; V27_2_DIRECTORY_BYTES];
+            let daddrs = V27_2DirectoryAddrs {
+                channels: chans,
+                hardware_va: 0xffff_ff80_0400_0000,
+                record_vas: [
+                    0xffff_ff80_0410_0000,
+                    0xffff_ff80_0420_0000,
+                    0xffff_ff80_0430_0000,
+                    0xffff_ff80_0440_0000,
+                    0xffff_ff80_0450_0000,
+                ],
+                controller_va: 0xffff_ff80_0460_0000,
+                ids_va: 0xffff_ff80_0470_0000,
+                pb_descriptor_va: 0xffff_ff80_0480_0000,
+                buffer_mgr_ctl_low_va: 0x70_0000_0000,
+                buffer_mgr_ctl_high_va: 0xffff_ff80_0490_0000,
+                log_payloads_va: 0xffff_ff80_04a0_0000,
+            };
+            assert!(populate_v27_2_directory(layout, &daddrs, &mut dir).is_ok());
+            assert_eq!(dir[layout.directory_marker], 0xff);
+            assert_eq!(rd64(&dir, layout.controller_pointer), daddrs.controller_va);
+
+            let mut root = [0u8; 0x100];
+            let raddrs = V27_2RootAddrs {
+                boot_page_va: 0xffff_ff80_0500_0000,
+                directory_va: 0xffff_ff80_0510_0000,
+                globals_va: 0xffff_ff80_0520_0000,
+                status_va: 0xffff_ff80_0530_0000,
+                control_va: 0xffff_ff80_0540_0000,
+                power_va: 0xffff_ff80_0550_0000,
+                extra_va: 0xffff_ff80_0560_0000,
+            };
+            assert!(populate_v27_2_root(hw_cfg, layout, &raddrs, &mut root).is_ok());
+            assert_eq!(rd64(&root, 0), layout.firmware_word);
+            assert_eq!(u16::from_le_bytes([root[0x38], root[0x39]]), 8);
+            assert_eq!(rd64(&root, 0x44), expected_oas_mask);
+            assert_eq!(rd64(&root, 0xa8), raddrs.status_va);
+            assert_eq!(rd64(&root, 0xc0), raddrs.extra_va);
+        }
+    }
+
+    #[test]
+    fn test_tier3_chip_specs_and_dt_sram() {
+        for (id, oas) in [
+            (0x8103u32, 40u32),
+            (0x6000, 42),
+            (0x6001, 42),
+            (0x8112, 40),
+            (0x6020, 42),
+            (0x6021, 42),
+        ] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(spec.is_tier3());
+            assert!(!spec.is_classic());
+            assert!(spec.is_classic_or_tier3());
+            assert_eq!((spec.uat_ias_bits, spec.uat_oas_bits), (39, oas));
+            assert_eq!(spec.uat_l1_entries(), 8);
+            assert_eq!(spec.hal_gen, 100);
+            assert_eq!(spec.max_tile_buffer_bytes, 32768);
+            let lim = ring::RenderLimits::of(spec);
+            assert!(lim.classic);
+            assert!(!lim.samples8);
+            assert_eq!(lim.ray, rt::Tier::None);
+            assert!(!lim.render_ray);
+        }
+
+        /* Verify loader adt-perf-states-sram parsing and validation. */
+        let mut states = [
+            v27_2_root::V27_2PState {
+                freq_hz: 396_000_000,
+                pwr_mw: 1000,
+                volt_mv: [600, 0, 0, 0],
+                volt_count: 1,
+                sram_mv: [0; 4],
+            },
+            v27_2_root::V27_2PState {
+                freq_hz: 1_398_000_000,
+                pwr_mw: 11000,
+                volt_mv: [980, 0, 0, 0],
+                volt_count: 1,
+                sram_mv: [0; 4],
+            },
+        ];
+        let mut raw = [0u8; 16];
+        raw[0..4].copy_from_slice(&396_000_000u32.to_le_bytes());
+        raw[4..8].copy_from_slice(&780u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&1_398_000_000u32.to_le_bytes());
+        raw[12..16].copy_from_slice(&990u32.to_le_bytes());
+        assert_eq!(
+            ok!(v27_2_dt::apply_adt_sram_table(&raw, &mut states, 750)),
+            true
+        );
+        assert_eq!(states[0].sram_mv[0], 780);
+        assert_eq!(states[1].sram_mv[0], 990);
+        /* Frequency mismatch rejects table. */
+        raw[0..4].copy_from_slice(&400_000_000u32.to_le_bytes());
+        assert!(v27_2_dt::apply_adt_sram_table(&raw, &mut states, 750).is_err());
+    }
+
+    #[test]
+    fn test_tier3_queue_drop_and_shutdown_guards() {
+        /* Tier 3 has no deferred backlog; publish_backlog() must observe Next::Idle so
+         * Queue::drop terminates. */
+        assert!(queue::tier3_empty_backlog_terminates());
+
+        /* Shutdown must never touch G17-only SGX_G17_GATING_CTRL on Tier 3, Classic, or M5. */
+        for id in [0x8103u32, 0x6000, 0x6001, 0x8112, 0x6020, 0x6021, 0x6030, 0x8132, 0x6040, 0x6050] {
+            let spec = ok!(chip::lookup_by_id(id));
+            assert!(!fw::shutdown_writes_g17_gating(spec));
+        }
+        assert!(fw::shutdown_writes_g17_gating(ok!(chip::lookup_by_id(0x8140))));
+
+        /* Atomic 2-command push (barrier+fragment or initbuf+vertex) rejects when only
+         * 1 slot is free. */
+        assert_eq!(
+            v27_2_abi::queue_head(128, 126, 0, 2),
+            Err(v27_2_abi::QueueError::Full)
+        );
+        assert_eq!(v27_2_abi::queue_head(128, 125, 0, 2), Ok(127));
+        assert_eq!(v27_2_abi::queue_head(128, 127, 2, 2), Ok(1));
+    }
+
+    #[test]
+    fn test_tier3_lower_ttb0_and_isolation() {
+        /* Compute preempt and render client buffers must sit in lower 39-bit TTB0 L1[7]
+         * above VM_END_39BIT, non-overlapping, and with hardware flag bits 50 & 63 clear. */
+        let ranges: [(u64, u64); 5] = [
+            (v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE, 0x10_0000),
+            (v27_2_rt::TIER3_RENDER_SCENE_SCRATCH_VA, 0x20_0000),
+            (v27_2_rt::TIER3_RENDER_TPC_VA, 0x10_0000),
+            (v27_2_rt::TIER3_RENDER_TILEMAP_VA, 0x40_0000),
+            (v27_2_rt::TIER3_RENDER_AUX_FB_VA, 0x8000),
+        ];
+        for &(base, size) in &ranges {
+            assert!(base >= v27_2_rt::TIER3_TVB_LOWER_BASE + 0x400_0000);
+            assert!(base + size < 0x80_0000_0000);
+            assert_eq!(base & (1u64 << 63), 0);
+            assert_eq!(base & (1u64 << 50), 0);
+        }
+        for i in 0..ranges.len() {
+            for j in (i + 1)..ranges.len() {
+                assert!(
+                    ranges[i].0 + ranges[i].1 <= ranges[j].0
+                        || ranges[j].0 + ranges[j].1 <= ranges[i].0
+                );
+            }
+        }
+
+        /* All Tier 3 (G13/G14) firmware 27.2 chips share kernel TTB1 in user ASIDs so
+         * gPM_SP(0) can read/write KernelGpu parameter-buffer page_list/block_list, while
+         * Classic G15/G16 keep user TTB1 isolated on empty_ttb1_dma. */
+        for id in [0x8103u32, 0x6000, 0x6001, 0x8112, 0x6020, 0x6021] {
+            assert!(ok!(chip::lookup_by_id(id)).tier3_shares_kernel_ttb1());
+        }
+        for id in [0x6030u32, 0x8132, 0x6040, 0x8140, 0x6050] {
+            assert!(!ok!(chip::lookup_by_id(id)).tier3_shares_kernel_ttb1());
         }
     }
 }
