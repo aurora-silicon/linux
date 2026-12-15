@@ -779,16 +779,21 @@ impl SepData {
         Ok(id)
     }
 
-    /// Turns the per-connection session on and runs it for the attached
-    /// keyboard. Runs only from the `ta_session` trigger, for a keyboard the
-    /// enclave reports paired whose connection is new to the enclave. Once on,
-    /// the connection-state and detach-finalise steps the lifecycle asks for
-    /// run too, through [`stac_ta_run`](Self::stac_ta_run).
+    /// For an idle attachment, request another identification and return
+    /// once queued. Otherwise start a pending session for a paired keyboard
+    /// and enable its subsequent connection and detach operations.
     fn stac_ta_session(&self) -> Result<()> {
         if self.shutting_down.load(Relaxed) {
             return Err(ENODEV);
         }
         let state = self.stac_lc.lock().state();
+        // A failed handshake or session leaves an attached keyboard idle.
+        // The trigger holds the transport lock. Queue one identification,
+        // reusing this attachment's identity if the handshake succeeded.
+        if state == State::Idle && !self.suspending.load(Relaxed) {
+            self.stac_ta_event(Event::Retry);
+            return Ok(());
+        }
         if state != State::Session {
             dev_info_ratelimited!(
                 self.dev,

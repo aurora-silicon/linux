@@ -65,6 +65,8 @@ pub(crate) enum Event {
     /// An operation for this keyboard failed; the reason is logged by the
     /// caller.
     Failed,
+    /// The operator requested a single retry on the current attachment.
+    Retry,
     /// The keyboard's channel went away.
     Detached,
     /// The detach grace period ended.
@@ -300,8 +302,14 @@ impl Lifecycle {
                     out.push(Action::BiometricReady(id, true));
                 }
             }
+            Event::Retry => {
+                if self.online && self.attached && self.state == State::Idle {
+                    self.state = State::Identifying;
+                    out.push(Action::Identify);
+                }
+            }
             Event::Failed => {
-                // Fail closed: not ready, and the next attach starts over.
+                // Stay unavailable until an explicit retry or a new attachment.
                 self.not_ready(&mut out);
                 self.session_nonce = None;
                 if self.attached && self.online {
@@ -364,6 +372,20 @@ mod tests {
     fn up(l: &mut Lifecycle, nonce: Nonce) {
         assert_eq!(&acts(l, Event::Attached)[..], &[Action::Identify]);
         assert_eq!(&acts(l, Event::Identified(KB, nonce))[..], &[Action::QueryPairing(KB)]);
+    }
+
+    #[test]
+    fn retry_requires_an_idle_attached_keyboard() {
+        let mut l = Lifecycle::new();
+        acts(&mut l, Event::ServiceOnline);
+        assert!(acts(&mut l, Event::Retry).is_empty());
+        acts(&mut l, Event::Attached);
+        assert!(acts(&mut l, Event::Retry).is_empty());
+        assert!(acts(&mut l, Event::Failed).is_empty());
+        assert_eq!(&acts(&mut l, Event::Retry)[..], &[Action::Identify]);
+        assert!(acts(&mut l, Event::Retry).is_empty());
+        acts(&mut l, Event::ServiceOffline);
+        assert!(acts(&mut l, Event::Retry).is_empty());
     }
 
     #[test]
