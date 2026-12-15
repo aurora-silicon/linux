@@ -442,6 +442,7 @@ static int sep_sensor_probe(struct spi_device *spi)
 			spi_set_drvdata(spi, sensor);
 			sep_active_sensor = sensor;
 			sep_diag_set_sensor_bound(true);
+			device_enable_async_suspend(&spi->dev);
 		}
 	}
 	mutex_unlock(&sep_sensor_registry_lock);

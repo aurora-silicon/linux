@@ -1145,8 +1145,8 @@ const _: () = assert!(
 );
 const SKSM_STATE_SLOT_STRIDE: usize = 0x18000;
 const CL_COMPUTE_TICKS_OFF: usize = 0x7ec;
-const fn sksm_state_pages(is_m5: bool, clusters: u32) -> (usize, usize, usize) {
-    let n = if is_m5 && clusters >= 4 { clusters as usize } else { 2 };
+const fn sksm_state_pages(_is_m5: bool, clusters: u32) -> (usize, usize, usize) {
+    let n = if clusters >= 4 { clusters as usize } else { 2 };
     let aux = (0x20 + 0x40 * n + 63) & !63;
     let stream = aux + ((0x2e0 * (n + 1) + 63) & !63);
     let extent = stream + 0x680 * n + 0x800;
@@ -1404,6 +1404,7 @@ pub(crate) const SKSM_COMPUTE_MAPS: [GraphMap<CompObj>; 6] = [
 pub(crate) struct SksmComputeLayout {
     is_m5: bool,
     is_v26b123: bool,
+    clusters: u32,
     ctrl_base: u64,
     user_base: u64,
     pool_base: u64,
@@ -1413,6 +1414,9 @@ impl SksmComputeLayout {
     #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new(is_m5: bool, qid: u32) -> Self { Self::new_for(is_m5, false, qid) }
     pub(crate) fn new_for(is_m5: bool, is_v26b123: bool, qid: u32) -> Self {
+        Self::new_for_clusters(is_m5, is_v26b123, 2, qid)
+    }
+    pub(crate) fn new_for_clusters(is_m5: bool, is_v26b123: bool, clusters: u32, qid: u32) -> Self {
         let slot = u64::from(qid) & 31;
         let (ctrl_base, user_base, pool_base) = if is_m5 {
             (
@@ -1421,9 +1425,10 @@ impl SksmComputeLayout {
             )
         } else {
             let b = 0x70_0400_0000 + slot * 0x0200_0000;
-            (b, b + 0x0010_0000, b + 0x0020_0000)
+            let pool_off = if is_v26b123 && clusters >= 4 { 0x0030_0000 } else { 0x0020_0000 };
+            (b, b + 0x0010_0000, b + pool_off)
         };
-        Self { is_m5, is_v26b123, ctrl_base, user_base, pool_base }
+        Self { is_m5, is_v26b123, clusters, ctrl_base, user_base, pool_base }
     }
     #[inline]
     fn desc_slots(&self) -> usize { SKSM_COMP_DESC_SLOTS }
@@ -1431,6 +1436,8 @@ impl SksmComputeLayout {
     fn operand_bytes(&self) -> u64 {
         if self.is_m5 {
             crate::chip::m5_board().operand.size
+        } else if self.is_v26b123 && self.clusters >= 4 {
+            0x80000
         } else if self.is_v26b123 { 0x44000 } else { 0x14000 }
     }
     #[inline]
@@ -1904,6 +1911,7 @@ pub(crate) struct SksmComputeGraph {
     pub(crate) qid: u32,
     is_m5: bool,
     is_v26b123: bool,
+    clusters: u32,
     registered: Option<u8>,
     mapped_vm_id: u32,
     mapped_asid: u32,
@@ -2440,6 +2448,11 @@ pub(crate) enum TsBarrier {
     Wait(Fence),
 }
 
+pub(crate) const fn compute_needs_ts_barrier(is_compute: bool, compute_flags: u32) -> bool {
+    is_compute
+        && (compute_flags & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS) == 0
+}
+
 pub(crate) fn ts_barrier(prior: bool, writers: &[Option<Fence>]) -> TsBarrier {
     match first_unsignalled(writers) {
         None => TsBarrier::Clear,
@@ -2567,7 +2580,7 @@ unsafe fn seed_sksm_ctx_state_wc(ctx_cpu: *mut u8, ctx_gpu_va: u64) {
 impl SksmComputeGraph {
     #[inline]
     fn layout(&self) -> SksmComputeLayout {
-        SksmComputeLayout::new_for(self.is_m5, self.is_v26b123, self.qid)
+        SksmComputeLayout::new_for_clusters(self.is_m5, self.is_v26b123, self.clusters, self.qid)
     }
     fn client_ranges(&self) -> [(u64, u64); SKSM_COMPUTE_MAPS.len()] {
         self.layout().client_ranges()
@@ -2759,7 +2772,8 @@ impl SksmComputeGraph {
     ) -> Result<KBox<Self>> {
         let is_m5 = spec.is_m5_family();
         let is_v26b123 = spec.is_sksm_v26b123();
-        let lay = SksmComputeLayout::new_for(is_m5, is_v26b123, qid);
+        let clusters = ddev.registration_data_with(|reg| reg.topo.num_clusters_total);
+        let lay = SksmComputeLayout::new_for_clusters(is_m5, is_v26b123, clusters, qid);
         let (kick_gva, kick_bytes) = lay.range(CompObj::KickRing);
         let (desc_gva, desc_bytes) = lay.range(CompObj::Descriptors);
         let (preempt_gva, preempt_bytes) = lay.range(CompObj::Preempt);
@@ -2824,7 +2838,7 @@ impl SksmComputeGraph {
         }
         graph.clean_all();
         let mut g = KBox::<Self>::new_uninit(GFP_KERNEL)?.write(Self {
-            fw, _retained_charge: retained_charge, qid, is_m5, is_v26b123, registered: None,
+            fw, _retained_charge: retained_charge, qid, is_m5, is_v26b123, clusters, registered: None,
             mapped_vm_id: 0, mapped_asid: vm.asid(), stamp_base: 0, last_reset_gen: 0,
             needs_reconfig: false, needs_steady_cfg: false, kick_ring, kick_gva, descriptors,
             desc_gva, graph, support, records, cfg_records, m5_ticks,
@@ -3807,8 +3821,12 @@ impl SksmRenderGraph {
         let pb_slot = 2 + pair_idx;
         let fl_slot = 129 + pair_idx;
         let res = (|| -> Result<KBox<Self>> {
-            let ram = ddev.registration_data_with(|reg| reg.topo.total_system_ram);
-            let pb_layout = cmd::PbLayout::new(is_m5, ram);
+            let (ram, clusters, cores) = ddev.registration_data_with(|reg| (
+                reg.topo.total_system_ram, reg.topo.num_clusters_total, reg.topo.num_cores_total,
+            ));
+            let pb_layout = cmd::PbLayout::new_for(
+                is_m5, ram, is_v26b123 && clusters >= 4 && cores <= 32,
+            );
             let lay = SksmRenderLayout::new_for(pb_layout, has_gtp, pair_idx);
             let (pb_page_list_client, _) = lay.range(RendObj::PbPageList);
             let (metrics_client_gva, metrics_bytes) = lay.range(RendObj::Metrics);
@@ -5539,7 +5557,11 @@ impl Queue {
         if self.spec.is_classic() || (!scratch.enabled() && !self.spec.is_sksm_v26b123()) {
             return Ok(0);
         }
-        crate::rt::g17p_compute_blocks(self.num_cores, scratch.pages())
+        let blocks = crate::rt::g17p_compute_blocks(self.num_cores, scratch.pages())?;
+        if self.spec.is_sksm_v26b123() && self.num_clusters >= 4 && self.num_cores >= 40 {
+            return Ok(blocks.max(160));
+        }
+        Ok(blocks)
     }
     fn m5_render_need(&self, cmd: &DecodedCmd) -> Result<PoolGeometry> {
         let plan = if cmd.has_resources { cmd.render_plan } else {
@@ -6087,6 +6109,7 @@ impl Queue {
             None => self.fw.classic_base_bind(&manager, &fence),
         };
         g.computes_published = g.computes_published.max(cmd.cseq);
+        if cmd.has_timestamps { g.pending_comp_ts = true; }
         g.last_was_compute = true;
         Ok(fence)
     }
@@ -6710,6 +6733,7 @@ impl Queue {
             self.vm.id, fence.clone(), cmd.render.render_flags
             & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT != 0, acq.init_buffer,
         );
+        if cmd.has_timestamps { g.pending_render_ts = true; }
         g.last_was_compute = false;
         Ok(fence)
     }
@@ -7047,7 +7071,8 @@ impl Queue {
                 let ta = core::slice::from_raw_parts_mut(ta, 0x1000);
                 let fs = core::slice::from_raw_parts_mut(fs, 0x3000);
                 if is_v26b123 {
-                    cmd::encode_sksm_render_v25g83(ta, fs, &rargs)
+                    let ta_mode_1 = self.num_clusters >= 4 && self.num_cores > 32;
+                    cmd::encode_sksm_render_v25g83_with(ta, fs, &rargs, ta_mode_1)
                 } else { cmd::encode_sksm_render_g17p(ta, fs, &rargs) }
             }
         };
@@ -7776,9 +7801,8 @@ impl Queue {
                             }
                         }
                     }
-                    let query_access = cmd.compute.compute_flags
-                        & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_NO_QUERY_ACCESS == 0;
-                    if !self.spec.is_classic() && is_compute && query_access {
+                    let query_access = compute_needs_ts_barrier(true, cmd.compute.compute_flags);
+                    if compute_needs_ts_barrier(is_compute, cmd.compute.compute_flags) {
                         if g.pending_render_ts {
                             match ts_barrier(
                                 cmd.compute.prior_render != 0, &self.render_ts_writers_of(&g),
@@ -8842,8 +8866,14 @@ impl Queue {
     }
     fn render_ts_writers_of(&self, g: &QueueInner) -> [Option<Fence>; RENDER_PAIRS_MAX] {
         [
-            self.render_stamp_slot.host_timestamps_writer(), g.render_sibling .as_ref()
-            .and_then(|sib| sib.slot.host_timestamps_writer()),
+            if self.spec.is_classic() {
+                self.vm.classic_render_ts_writer()
+            } else {
+                self.render_stamp_slot.host_timestamps_writer()
+            },
+            g.render_sibling
+                .as_ref()
+                .and_then(|sib| sib.slot.host_timestamps_writer()),
         ]
     }
     fn render_pending_of(&self, g: &QueueInner) -> [Option<Fence>; RENDER_PAIRS_MAX] {

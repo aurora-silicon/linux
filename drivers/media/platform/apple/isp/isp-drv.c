@@ -1294,6 +1294,7 @@ static int apple_isp_probe(struct platform_device *pdev)
 		register_pm_notifier(&isp->pm_post_nb);
 	}
 
+	device_enable_async_suspend(dev);
 	pm_runtime_put_sync(dev);
 
 	return 0;

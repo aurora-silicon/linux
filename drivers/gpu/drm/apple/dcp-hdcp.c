@@ -18,6 +18,7 @@
  * userspace does not ask for protection, DCP's sessions are declined.
  */
 
+#include <kunit/static_stub.h>
 #include <linux/apple-sep-hdcp.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -512,6 +513,8 @@ static void dcp_hdcp_dev_end(struct dcp_hdcp *h)
 	struct apple_epic_service *relay;
 
 	if (!xchg(&h->dev_begun, false))
+		return;
+	if (READ_ONCE(h->dcp->s2r_fw_down) || READ_ONCE(h->dcp->crashed))
 		return;
 	relay = dcp_hdcp_pin(h, &h->relay);
 	if (!relay)
@@ -1253,6 +1256,21 @@ struct apple_dcp_afkep *dcp_hdcp_route(struct apple_dcp *dcp, u32 endpoint)
 	return ep && ep->endpoint == endpoint ? ep : NULL;
 }
 
+void dcp_hdcp_flush_endpoints(struct apple_dcp *dcp)
+{
+	struct dcp_hdcp *h = READ_ONCE(dcp->hdcp);
+	struct apple_dcp_afkep *eps[2];
+	unsigned int i;
+
+	if (!h)
+		return;
+	eps[0] = READ_ONCE(h->dpdev_ep);
+	eps[1] = READ_ONCE(h->if_ep);
+	for (i = 0; i < ARRAY_SIZE(eps); i++)
+		if (!IS_ERR_OR_NULL(eps[i]) && eps[i]->wq)
+			flush_workqueue(eps[i]->wq);
+}
+
 void dcp_hdcp_link_changed(struct apple_dcp *dcp)
 {
 	struct dcp_hdcp *h = READ_ONCE(dcp->hdcp);
@@ -1319,6 +1337,42 @@ struct dcp_hdcp *dcp_hdcp_init(struct apple_dcp *dcp)
 }
 
 /*
+ * Whether unbind or detach must only quiesce host state without sending
+ * RBEP_SHUTDOWN to firmware: live-retained sessions (retain_dma, iBoot DCP)
+ * stay running for the next stage, and stopped or crashed firmware cannot
+ * answer a shutdown request.
+ */
+static bool dcp_hdcp_quiesce_only(const struct apple_dcp *dcp)
+{
+	return READ_ONCE(dcp->retain_dma) || READ_ONCE(dcp->s2r_fw_down) ||
+	       READ_ONCE(dcp->crashed) || dcp_is_iboot(dcp);
+}
+
+static void dcp_hdcp_ep_teardown(struct apple_dcp_afkep *ep, bool quiesce_only)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdcp_ep_teardown, ep, quiesce_only);
+	if (quiesce_only)
+		afk_quiesce(ep);
+	else
+		afk_shutdown(ep);
+}
+
+/*
+ * Keep the endpoint routed in dcp_hdcp_route() until afk_shutdown() receives
+ * the firmware's RBEP_SHUTDOWN_ACK: clearing the slot first drops the reply
+ * as an unhandled endpoint and forces a timeout on every clean unbind.
+ */
+static void dcp_hdcp_stop_ep(struct apple_dcp_afkep **slot, bool quiesce_only)
+{
+	struct apple_dcp_afkep *ep = READ_ONCE(*slot);
+
+	if (!ep)
+		return;
+	dcp_hdcp_ep_teardown(ep, quiesce_only);
+	WRITE_ONCE(*slot, NULL);
+}
+
+/*
  * Component unbind: the state is device-managed and goes with the bind, so
  * nothing may reach it afterwards. Stop all work, end what is open, shut the
  * endpoints this file started, and unpublish it.
@@ -1326,8 +1380,8 @@ struct dcp_hdcp *dcp_hdcp_init(struct apple_dcp *dcp)
 void dcp_hdcp_fini(struct apple_dcp *dcp)
 {
 	struct dcp_hdcp *h = READ_ONCE(dcp->hdcp);
-	struct apple_dcp_afkep *ep;
 	unsigned long flags;
+	bool quiesce_only;
 
 	if (!h)
 		return;
@@ -1355,12 +1409,9 @@ void dcp_hdcp_fini(struct apple_dcp *dcp)
 	disable_work_sync(&h->caps_work);
 	dcp_hdcp_abort(&h->tx);
 	dcp_hdcp_dev_end(h);
-	ep = xchg(&h->if_ep, NULL);
-	if (ep)
-		afk_shutdown(ep);
-	ep = xchg(&h->dpdev_ep, NULL);
-	if (ep)
-		afk_shutdown(ep);
+	quiesce_only = dcp_hdcp_quiesce_only(dcp);
+	dcp_hdcp_stop_ep(&h->if_ep, quiesce_only);
+	dcp_hdcp_stop_ep(&h->dpdev_ep, quiesce_only);
 	WRITE_ONCE(dcp->hdcp, NULL);
 }
 
