@@ -80,6 +80,7 @@ struct Key {
     tpc_size: u64,
     gtp_va: [u64; 8],
     ta_qid: u32,
+    render_channel: u32,
     fs_qid: u32,
     stamps: [u64; 4],
     sgx: [u32; 2],
@@ -129,6 +130,7 @@ impl Key {
             fs_usage_fw_va: _,
             timestamp_va: _,
             ta_qid,
+            render_channel,
             fs_qid,
             ta_desc_low_va: _,
             fs_desc_low_va: _,
@@ -145,6 +147,7 @@ impl Key {
             sgx_210c,
             num_clusters,
             fragment_busy: _,
+            fs_aux_control: _,
             ta_notify: _,
             work_state_word: _,
             ta_ids: _,
@@ -210,6 +213,7 @@ impl Key {
             tpc_size,
             gtp_va,
             ta_qid,
+            render_channel,
             fs_qid,
             stamps: [ta_stamp_va, ta_aux_stamp_va, fs_stamp_va, fs_aux_stamp_va],
             sgx: [sgx_2104, sgx_210c],
@@ -319,6 +323,7 @@ struct FragOffsets {
     aux_fb: [u16; 2],
     ids: [u16; 3],
     pm_scratch: u16,
+    aux_control: u16,
     key: [u16; 2],
     frag_status: u16,
     partial: PartialOffsets,
@@ -413,8 +418,8 @@ impl FragOffsets {
                 true,
                 [
                     0x15381, 0x153b9, 0x15371, 0x16098, 0x15301, 0x15309, 0x15311, 0x16429,
-                    0x16060, 0x16461, 0x16090, 0x160e0, 0x01499, 0x0a341, 0x1ca28, 0x10211,
-                    0x10420, 0x14080,
+                    0x16060, 0x16461, 0x16090, 0x160e0, 0x01499, 0x0a341, 0x1ca28, 0x0a741,
+                    0x10211, 0x10420, 0x14080,
                 ],
             )?;
             return Some(Self {
@@ -432,8 +437,9 @@ impl FragOffsets {
                 aux_fb: [m[9], m[10]],
                 ids: [m[11], m[12], m[13]],
                 pm_scratch: m[14],
-                key: [m[15], m[16]],
-                frag_status: m[17],
+                aux_control: m[15],
+                key: [m[16], m[17]],
+                frag_status: m[18],
                 partial: PartialOffsets {
                     store_eot_va: s[0],
                     store_pipeline_2: s[1],
@@ -475,6 +481,7 @@ impl FragOffsets {
             aux_fb: [m[10], m[11]],
             ids: [m[12], m[13], m[14]],
             pm_scratch: m[15],
+            aux_control: 0,
             key: [m[16], m[17]],
             frag_status: m[18],
             partial: PartialOffsets {
@@ -562,7 +569,7 @@ fn patch(
     put64(ta, 0x7d6, v.deflake_stream);
     put32(ta, 0x86e, (a.ta_ids >> 32) as u32);
     put32(ta, 0x8b6, a.stamp_val);
-    put32(ta, 0x8be, 0);
+    put32(ta, 0x8be, a.render_channel);
     put32(ta, 0x8c2, 0);
     put64(ta, 0x8c6, v.ta_completion);
     put64(ta, 0x8ce, a.ta_ids & 0xffff_ffff);
@@ -600,6 +607,7 @@ fn patch(
         put64(fs, at(o), a.fs_ids);
     }
     put64(fs, at(fs_off.pm_scratch), a.pm_scratch);
+    put64(fs, at(fs_off.aux_control), a.fs_aux_control);
     for o in fs_off.key {
         put64(fs, at(o), v.key);
     }
@@ -624,7 +632,7 @@ fn patch(
     put64(fs, 0x1fa8, v.zs_clear);
     put32(fs, 0x2108, (a.fs_ids >> 32) as u32);
     put32(fs, 0x2150, a.stamp_val);
-    put32(fs, 0x2158, 0);
+    put32(fs, 0x2158, a.render_channel);
     put32(fs, 0x215c, 0);
     put64(fs, 0x2160, v.fs_completion);
     put64(fs, 0x2168, a.fs_ids & 0xffff_ffff);

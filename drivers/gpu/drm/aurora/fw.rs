@@ -31,7 +31,7 @@ use crate::regs;
 use crate::shim::{self, AppleMbox, IoRegion};
 use crate::t6040_v26b123 as v26;
 use crate::target::{
-    target_arena_end, target_arena_start, VaArena, G17P_POOL_WINDOW, M5_POOL_ARENA_START,
+    target_arena_end, target_arena_start, tvb, VaArena, G17P_POOL_WINDOW, M5_POOL_ARENA_START,
 };
 use crate::uat::{
     Uat, PTE_FW_CACHED_RW, PTE_FW_MMIO_RO, PTE_FW_MMIO_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW,
@@ -748,19 +748,98 @@ pub(crate) fn classic_pair_pick(pairs: &[PairLease], uid: u64) -> Option<(usize,
         .map(|i| (i, matches!(pairs[i], PairLease::Owned(_))))
 }
 
-#[derive(Copy, Clone, Default)]
-struct TvbGrowReq {
-    vm_slot: i32,
-    buffer_slot: u32,
-    counter: u32,
-    subpipe: u32,
-    halt_count: u64,
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TvbGrowReq {
+    /// Binding observed at IRQ ingress. Never sent on the wire.
+    pub(crate) token: u64,
+    pub(crate) vm_slot: i32,
+    pub(crate) buffer_slot: u32,
+    pub(crate) counter: u32,
+    pub(crate) subpipe: u32,
+    pub(crate) halt_count: u64,
 }
 
-struct TvbGrowQueue {
+impl TvbGrowReq {
+    pub(crate) fn current(self, healthy: bool, generation: u64) -> bool {
+        healthy && self.halt_count == generation
+    }
+
+    pub(crate) fn matches(self, token: u64, asid: u32) -> bool {
+        self.token != 0
+            && self.token == token
+            && self.subpipe < 64
+            && asid != 0
+            && (self.vm_slot == -1 || self.vm_slot as u32 == asid)
+    }
+
+    pub(crate) fn reply(self, r: &mut [u8], grew: bool) {
+        put_u32(r, 0x00, abi::DEVCTL_TVB_GROW_REPLY);
+        put_u32(r, 0x04, u32::from(grew));
+        put_u32(r, 0x08, self.buffer_slot);
+        put_u32(r, 0x0c, self.vm_slot as u32);
+        put_u32(r, 0x10, self.counter);
+        put_u32(r, 0x14, self.subpipe);
+        put_u64(r, 0x18, self.halt_count);
+    }
+}
+
+pub(crate) struct TvbGrowQueue {
+    owners: [Option<tvb::Owner>; SKSM_RENDER_GRAPH_SLOTS],
     ring: [TvbGrowReq; 32],
     head: usize,
     tail: usize,
+    blocked: bool,
+}
+
+impl TvbGrowQueue {
+    pub(crate) fn new() -> Self {
+        Self {
+            owners: [const { None }; SKSM_RENDER_GRAPH_SLOTS],
+            ring: [TvbGrowReq::default(); 32],
+            blocked: false,
+            head: 0,
+            tail: 0,
+        }
+    }
+
+    pub(crate) fn owner(&self, req: TvbGrowReq) -> Option<&tvb::Owner> {
+        self.owners[tvb::pair(req.buffer_slot)?]
+            .as_ref()
+            .filter(|o| {
+                req.matches(o.token, o.asid)
+                    && o.vm.asid() == o.asid
+                    && o.vm.asid_generation() == o.generation
+            })
+    }
+
+    /// Leave the active record at the tail until its reply is posted. Like stock,
+    /// coalesce duplicate requests from either ASC, including the one being serviced.
+    pub(crate) fn enqueue(&mut self, mut req: TvbGrowReq) -> bool {
+        req.token = tvb::pair(req.buffer_slot)
+            .and_then(|i| self.owners[i].as_ref())
+            .map_or(0, |o| o.token);
+        let mut i = self.tail;
+        while i != self.head {
+            if self.ring[i] == req {
+                return true;
+            }
+            i = (i + 1) % self.ring.len();
+        }
+        let next = (self.head + 1) % self.ring.len();
+        if next == self.tail {
+            self.blocked = true;
+            return false;
+        }
+        self.ring[self.head] = req;
+        self.head = next;
+        true
+    }
+
+    /// Whether the consumer must resume an event ring previously left full.
+    pub(crate) fn finish(&mut self) -> bool {
+        self.tail = (self.tail + 1) % self.ring.len();
+        core::mem::take(&mut self.blocked)
+    }
 }
 
 /// A `ChannelErrorAck` to post (stock g17/fw/channels.rs): the engine, the queue record the
@@ -1411,6 +1490,18 @@ pub(crate) const fn kick_gate_step(recovering: bool, from_kick: bool) -> KickGat
     }
 }
 
+/// What a caller does at the kick gate while Stage C live-client sleep has paused new
+/// admissions (`sleeping`): user submissions and backlog workers wait (`wait_for_sleep = true`),
+/// while KICK fast paths and firmware workers cancelled by `stage_a_prepare()` never block
+/// (`wait_for_sleep = false`) to avoid AB-BA deadlocks with synchronous work cancellation.
+pub(crate) const fn kick_gate_sleep_step(sleeping: bool, wait_for_sleep: bool) -> KickGateStep {
+    match (sleeping, wait_for_sleep) {
+        (false, _) => KickGateStep::Enter,
+        (true, false) => KickGateStep::Keep,
+        (true, true) => KickGateStep::Wait,
+    }
+}
+
 pub(crate) struct KickGateGuard<'a> {
     fw: &'a Firmware,
 }
@@ -1437,10 +1528,9 @@ pub(crate) struct FwObj {
     /// and no clean is needed or made (`clean_span`).
     wc: bool,
     /// At least one TTB1 page is mapped firmware-cached (`PTE_FW_CACHED_RW`): on drop while
-    /// firmware is running, retain the mapping and backing pages in `FwPool` until
-    /// `Firmware::shutdown()` stops the ASC so dirty ASC D-cache writebacks never hit freed pages.
-    fw_cached: bool,
-    fw_cached_is_ctx: bool,
+    /// firmware is running, retain the mapping and backing pages in `FwPool`.
+    /// Reuse follows the family's fence rules. Only ASC shutdown permits freeing.
+    cached: Option<CachedFamily>,
     reuse_fence: u64,
     poisoned: bool,
 }
@@ -1462,19 +1552,22 @@ impl FwObj {
             size: 0,
             pool: None,
             wc: false,
-            fw_cached: false,
-            fw_cached_is_ctx: false,
+            cached: None,
             reuse_fence: 0,
             poisoned: false,
         }
     }
 
-    fn take_retained(&mut self) -> RetainedFwObj {
+    pub(crate) fn cached_qrec(&self) -> bool {
+        self.cached == Some(CachedFamily::Qrec)
+    }
+
+    fn take_retained(&mut self, family: CachedFamily) -> RetainedFwObj {
         RetainedFwObj {
-            handle: core::mem::replace(&mut self.handle, core::ptr::null_mut()),
-            cpu: core::mem::replace(&mut self.cpu, core::ptr::null_mut()),
+            handle: core::mem::take(&mut self.handle),
+            cpu: core::mem::take(&mut self.cpu),
             pages: core::mem::take(&mut self.pages),
-            is_ctx: self.fw_cached_is_ctx,
+            family,
             reuse_fence: self.reuse_fence,
             poisoned: self.poisoned,
             order: 0,
@@ -1483,9 +1576,10 @@ impl FwObj {
         }
     }
 
-    pub(crate) fn set_ctx_return(&mut self, fence: u64, poisoned: bool) {
-        self.reuse_fence = if poisoned { u64::MAX } else { fence };
-        self.poisoned = poisoned;
+    pub(crate) fn set_cached_return(&mut self, fence: u64, poisoned: bool) {
+        // A displaced binding may already be poisoned by its original owner.
+        self.poisoned |= poisoned;
+        self.reuse_fence = if self.poisoned { u64::MAX } else { fence };
     }
 
     pub(crate) fn as_fw_buf(&self) -> FwBuf {
@@ -1552,8 +1646,7 @@ impl FwObj {
             size,
             pool: None,
             wc,
-            fw_cached: false,
-            fw_cached_is_ctx: false,
+            cached: None,
             reuse_fence: 0,
             poisoned: false,
         }
@@ -1566,10 +1659,85 @@ impl FwObj {
     }
 }
 
+/// Base `uclamp_min` floor (half of `SCHED_CAPACITY_SCALE`) for syncobj wait hints on symmetric
+/// systems and systems whose non-top CPUs already sit below 512.
+pub(crate) const WAIT_UTIL_MIN_BASE: u32 = 512;
+/// Upper cap on the midpoint-derived `uclamp_min` floor (7/8 of `SCHED_CAPACITY_SCALE`), leaving
+/// thermal headroom below 1024 on top-capacity CPUs while still sitting strictly above non-top
+/// capacities like M5 Max's 794-capacity M-cores.
+pub(crate) const WAIT_UTIL_MIN_CAP: u32 = 896;
+
+/// Compute the `uclamp_min` floor that steers latency-sensitive GPU waiters and workers onto
+/// top-capacity CPUs on asymmetric systems from the machine's actual CPU capacities
+/// `(max_non_top, top)`, without chip or board gates.
+///
+/// On symmetric systems (`max_non_top == 0`) or when `max_non_top < 512`, returns `512` (capped
+/// below `top`). When `max_non_top >= 512` (e.g. 794 vs 1024 on M5 Max), picks the midpoint
+/// between `max_non_top` and `top`, capped at `896` (or `max_non_top + 1` if `max_non_top >= 896`),
+/// so `util_fits_cpu()` and `rt_task_fits_capacity()` reject non-top CPUs.
+pub(crate) const fn top_cpu_util_min(max_non_top: u32, top: u32) -> u32 {
+    if top == 0 || max_non_top == 0 || max_non_top >= top {
+        return WAIT_UTIL_MIN_BASE;
+    }
+    if max_non_top < WAIT_UTIL_MIN_BASE {
+        return if WAIT_UTIL_MIN_BASE < top {
+            WAIT_UTIL_MIN_BASE
+        } else {
+            max_non_top + 1
+        };
+    }
+    let mid = max_non_top + (top - max_non_top) / 2;
+    let capped = if mid > WAIT_UTIL_MIN_CAP {
+        WAIT_UTIL_MIN_CAP
+    } else {
+        mid
+    };
+    if capped > max_non_top {
+        capped
+    } else {
+        max_non_top + 1
+    }
+}
+
+/// Optional `uclamp_min` floor for `aurora_backlog` kthreads: non-zero only on asymmetric systems,
+/// where it matches [`top_cpu_util_min`] so the scheduler keeps the worker on top-capacity CPUs
+/// even if the RT default clamp sysctl is lowered.
+pub(crate) const fn backlog_cpu_util_min(max_non_top: u32, top: u32) -> u32 {
+    if top == 0 || max_non_top == 0 || max_non_top >= top {
+        0
+    } else {
+        top_cpu_util_min(max_non_top, top)
+    }
+}
+
+/// The firmware leaf of a write-combined object (`Firmware::alloc_fw_obj_wc_nosync`): uncached,
+/// writable by the GPU too when `gpu_accessible`.
+pub(crate) const fn fw_obj_wc_pte(gpu_accessible: bool) -> u64 {
+    if gpu_accessible {
+        PTE_GPU_FW_SHARED_RW
+    } else {
+        PTE_FW_SHARED_RW
+    }
+}
+
+/// The firmware leaf of a write-combined object firmware reads through a cached mapping
+/// (`Firmware::alloc_fw_obj_wc_fw_cached_nosync`): `PTE_FW_SHARED_RW` with only its cache
+/// attribute changed, as stock's `set_fw_cached_prefix` changes it (mmu.rs:2058-2110).
+pub(crate) const FW_OBJ_WC_FW_CACHED_PTE: u64 = PTE_FW_CACHED_RW;
+
 /// Bounded firmware-cached object budgets (preventing unbounded retention on queue churn or
 /// repeated failed graph setups, matching stock `g17/object.rs` bounded cached pools):
-/// at most 64 WorkState contexts (3 MiB), 24 MiB of compute/render descriptors, and 192 total
+/// at most 64 WorkState contexts (3 MiB), 64 render queue objects (7 MiB),
+/// 24 MiB of compute/render descriptors, and 192 total
 /// firmware-cached objects; further allocations fall back transparently to uncached mappings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CachedFamily {
+    Context,
+    Descriptor,
+    Qrec,
+}
+
+pub(crate) const FW_CACHED_QREC_MAX: usize = 64;
 pub(crate) const FW_CACHED_CTX_MAX: usize = 64;
 pub(crate) const FW_CACHED_DESC_MAX_BYTES: usize = 24 * 1024 * 1024;
 pub(crate) const FW_CACHED_MAX_OBJS: usize = 192;
@@ -1578,40 +1746,42 @@ pub(crate) const FW_CACHED_MAX_OBJS: usize = 192;
 #[derive(Default)]
 pub(crate) struct FwCachedBudget {
     pub(crate) ctx_count: usize,
+    pub(crate) qrec_count: usize,
     pub(crate) desc_bytes: usize,
     pub(crate) total_objs: usize,
     pub(crate) released: bool,
 }
 
 impl FwCachedBudget {
-    pub(crate) fn can_reserve(&self, is_ctx: bool, size: usize) -> bool {
+    pub(crate) fn can_reserve(&self, family: CachedFamily, size: usize) -> bool {
         if self.released || self.total_objs >= FW_CACHED_MAX_OBJS {
             return false;
         }
-        if is_ctx {
-            self.ctx_count < FW_CACHED_CTX_MAX
-        } else {
-            self.desc_bytes
+        match family {
+            CachedFamily::Context => self.ctx_count < FW_CACHED_CTX_MAX,
+            CachedFamily::Qrec => self.qrec_count < FW_CACHED_QREC_MAX,
+            CachedFamily::Descriptor => self
+                .desc_bytes
                 .checked_add(size)
-                .is_some_and(|n| n <= FW_CACHED_DESC_MAX_BYTES)
+                .is_some_and(|n| n <= FW_CACHED_DESC_MAX_BYTES),
         }
     }
 
-    pub(crate) fn commit_reserve(&mut self, is_ctx: bool, size: usize) {
+    pub(crate) fn commit_reserve(&mut self, family: CachedFamily, size: usize) {
         self.total_objs += 1;
-        if is_ctx {
-            self.ctx_count += 1;
-        } else {
-            self.desc_bytes += size;
+        match family {
+            CachedFamily::Context => self.ctx_count += 1,
+            CachedFamily::Qrec => self.qrec_count += 1,
+            CachedFamily::Descriptor => self.desc_bytes += size,
         }
     }
 
-    pub(crate) fn rollback_reserve(&mut self, is_ctx: bool, size: usize) {
+    pub(crate) fn rollback_reserve(&mut self, family: CachedFamily, size: usize) {
         self.total_objs = self.total_objs.saturating_sub(1);
-        if is_ctx {
-            self.ctx_count = self.ctx_count.saturating_sub(1);
-        } else {
-            self.desc_bytes = self.desc_bytes.saturating_sub(size);
+        match family {
+            CachedFamily::Context => self.ctx_count = self.ctx_count.saturating_sub(1),
+            CachedFamily::Qrec => self.qrec_count = self.qrec_count.saturating_sub(1),
+            CachedFamily::Descriptor => self.desc_bytes = self.desc_bytes.saturating_sub(size),
         }
     }
 
@@ -1622,6 +1792,7 @@ impl FwCachedBudget {
 
     pub(crate) fn mark_released(&mut self) {
         self.ctx_count = 0;
+        self.qrec_count = 0;
         self.desc_bytes = 0;
         self.total_objs = 0;
         self.released = true;
@@ -1633,6 +1804,17 @@ impl FwCachedBudget {
 }
 
 const SKSM_CTX_SIZE: usize = 0xc000;
+pub(crate) const SKSM_RENDER_QUEUE_SIZE: usize = 0x1c000;
+const QREC_PREFIX: usize = 0x8000;
+const _: () = assert!(MAX_QIDS as usize * 0xc0 <= QREC_PREFIX);
+
+pub(crate) const fn render_queue_pte(spec: &ChipSpec, page: usize) -> u64 {
+    if spec.has_flag(CHIP_F_DUAL_ASC) && !spec.is_m5_family() && page < QREC_PREFIX / PAGE_SIZE {
+        PTE_FW_CACHED_RW
+    } else {
+        PTE_FW_SHARED_RW
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FwCachedStats {
@@ -1645,15 +1827,21 @@ pub(crate) struct FwCachedStats {
     pub(crate) desc_uncached: u64,
     pub(crate) ctx_retained: usize,
     pub(crate) desc_retained: usize,
+    pub(crate) qrec_fresh: u64,
+    pub(crate) qrec_reused: u64,
+    pub(crate) qrec_uncached: u64,
+    pub(crate) qrec_retained: usize,
 }
 
 impl FwCachedStats {
-    pub(crate) fn allocated(&mut self, is_ctx: bool, cached: bool) {
-        match (is_ctx, cached) {
-            (true, true) => self.ctx_fresh += 1,
-            (true, false) => self.ctx_uncached += 1,
-            (false, true) => self.desc_fresh += 1,
-            (false, false) => self.desc_uncached += 1,
+    pub(crate) fn allocated(&mut self, family: CachedFamily, cached: bool) {
+        match (family, cached) {
+            (CachedFamily::Context, true) => self.ctx_fresh += 1,
+            (CachedFamily::Context, false) => self.ctx_uncached += 1,
+            (CachedFamily::Descriptor, true) => self.desc_fresh += 1,
+            (CachedFamily::Descriptor, false) => self.desc_uncached += 1,
+            (CachedFamily::Qrec, true) => self.qrec_fresh += 1,
+            (CachedFamily::Qrec, false) => self.qrec_uncached += 1,
         }
     }
 }
@@ -1661,7 +1849,7 @@ impl FwCachedStats {
 pub(crate) struct RetainedFwObj {
     cpu: *mut u8,
     pages: KVec<u64>,
-    is_ctx: bool,
+    family: CachedFamily,
     reuse_fence: u64,
     poisoned: bool,
     order: u64,
@@ -1673,11 +1861,15 @@ pub(crate) struct RetainedFwObj {
 #[cfg(CONFIG_KUNIT = "y")]
 impl RetainedFwObj {
     /// An entry for exercising selection without a DMA allocation.
-    pub(crate) fn kunit_entry(is_ctx: bool, fence: u64, poisoned: bool) -> Self {
-        let mut obj = FwObj::kunit_view(core::ptr::null_mut(), SKSM_CTX_SIZE, true);
-        obj.fw_cached_is_ctx = is_ctx;
-        obj.set_ctx_return(fence, poisoned);
-        obj.take_retained()
+    pub(crate) fn kunit_entry(family: CachedFamily, fence: u64, poisoned: bool) -> Self {
+        let size = if family == CachedFamily::Qrec {
+            SKSM_RENDER_QUEUE_SIZE
+        } else {
+            SKSM_CTX_SIZE
+        };
+        let mut obj = FwObj::kunit_view(core::ptr::null_mut(), size, true);
+        obj.set_cached_return(fence, poisoned);
+        obj.take_retained(family)
     }
 
     pub(crate) fn kunit_fence(&self) -> u64 {
@@ -1697,8 +1889,8 @@ impl Drop for FwObj {
                 pool.uat
                     .unmap_lower_fw_range(self.lower_va, self.size as u64);
             }
-            if self.fw_cached && !self.handle.is_null() {
-                pool.retain_cached(self.take_retained());
+            if let Some(family) = self.cached.filter(|_| !self.handle.is_null()) {
+                pool.retain_cached(self.take_retained(family));
                 return;
             }
             pool.recycle(self.gpu_va, self.size);
@@ -1715,6 +1907,7 @@ impl Drop for FwObj {
 pub(crate) struct FwPoolInner {
     cursor_va: u64,
     free_list: KVec<(u64, usize)>,
+    va_slots: usize,
     pub(crate) cached: FwCachedBudget,
     cached_retained: KVec<RetainedFwObj>,
     returns: u64,
@@ -1722,8 +1915,35 @@ pub(crate) struct FwPoolInner {
 }
 
 impl FwPoolInner {
-    pub(crate) fn reserve_cached(&mut self, is_ctx: bool, size: usize) -> bool {
-        if !self.cached.can_reserve(is_ctx, size) {
+    /// Reserve the return slot up front. A stopped firmware can give back all its graphs
+    /// and every retained object at once, even under memory pressure.
+    pub(crate) fn alloc_va(&mut self, size: usize) -> Result<u64> {
+        if let Some(i) = self.free_list.iter().position(|&(_, sz)| sz == size) {
+            return Ok(self.free_list.swap_remove(i).0);
+        }
+        let va = self.cursor_va;
+        let next = va.checked_add(size as u64 + PAGE_SIZE as u64).ok_or(ENOSPC)?;
+        let additional = self.va_slots + 1 - self.free_list.len();
+        self.free_list.reserve(additional, GFP_KERNEL)?;
+        self.va_slots += 1;
+        self.cursor_va = next;
+        Ok(va)
+    }
+
+    pub(crate) fn return_va(&mut self, va: u64, size: usize) {
+        // Every live or retained FwObj owns exactly one of va_slots.
+        let _ = self.free_list.push_within_capacity((va, size));
+    }
+
+    pub(crate) fn release_cached(&mut self) -> KVec<RetainedFwObj> {
+        self.cached.mark_released();
+        self.stats = FwCachedStats::default();
+        self.returns = 0;
+        core::mem::take(&mut self.cached_retained)
+    }
+
+    pub(crate) fn reserve_cached(&mut self, family: CachedFamily, size: usize) -> bool {
+        if !self.cached.can_reserve(family, size) {
             return false;
         }
         let need = self.cached.total_objs + 1;
@@ -1733,18 +1953,20 @@ impl FwPoolInner {
                 return false;
             }
         }
-        self.cached.commit_reserve(is_ctx, size);
+        self.cached.commit_reserve(family, size);
         true
     }
 
     pub(crate) fn retain(&mut self, mut obj: RetainedFwObj) {
         self.returns += 1;
         obj.order = self.returns;
-        if obj.is_ctx {
-            self.stats.ctx_retained += 1;
-            self.stats.ctx_poisoned += u64::from(obj.poisoned);
-        } else {
-            self.stats.desc_retained += 1;
+        match obj.family {
+            CachedFamily::Context => {
+                self.stats.ctx_retained += 1;
+                self.stats.ctx_poisoned += u64::from(obj.poisoned);
+            }
+            CachedFamily::Descriptor => self.stats.desc_retained += 1,
+            CachedFamily::Qrec => self.stats.qrec_retained += 1,
         }
         // Each live or retained object owns a reservation, including across reuse.
         let _ = self.cached_retained.push_within_capacity(obj);
@@ -1757,7 +1979,7 @@ impl FwPoolInner {
         let mut pending = false;
         let mut oldest = None;
         for (pos, e) in self.cached_retained.iter().enumerate() {
-            if !e.is_ctx || e.poisoned || e.size != SKSM_CTX_SIZE {
+            if e.family != CachedFamily::Context || e.poisoned || e.size != SKSM_CTX_SIZE {
                 continue;
             }
             if e.reuse_fence > witnessed {
@@ -1775,6 +1997,26 @@ impl FwPoolInner {
         self.stats.ctx_reused += 1;
         Some(entry)
     }
+
+    pub(crate) fn take_qrec(&mut self, witnessed: u64, released: u64) -> Option<RetainedFwObj> {
+        if self.cached.is_released() {
+            return None;
+        }
+        // Firmware writes the records. Passing the fence alone cannot evict its dirty
+        // lines. Only a scheduler release posted strictly after that fence and consumed
+        // by firmware proves a D-cache flush (asahi/g17/object.rs, Retained::ready).
+        let pos = self.cached_retained.iter().position(|e| {
+            e.family == CachedFamily::Qrec
+                && e.size == SKSM_RENDER_QUEUE_SIZE
+                && !e.poisoned
+                && witnessed >= e.reuse_fence
+                && released > e.reuse_fence
+        })?;
+        let entry = self.cached_retained.remove(pos).ok()?;
+        self.stats.qrec_retained -= 1;
+        self.stats.qrec_reused += 1;
+        Some(entry)
+    }
 }
 
 struct CachedPoolView(Arc<FwPool>);
@@ -1790,7 +2032,11 @@ impl kernel::debugfs::Writer for CachedPoolView {
         writeln!(f, "ctx_retained={}", s.ctx_retained)?;
         writeln!(f, "desc_fresh={}", s.desc_fresh)?;
         writeln!(f, "desc_uncached={}", s.desc_uncached)?;
-        writeln!(f, "desc_retained={}", s.desc_retained)
+        writeln!(f, "desc_retained={}", s.desc_retained)?;
+        writeln!(f, "qrec_fresh={}", s.qrec_fresh)?;
+        writeln!(f, "qrec_reused={}", s.qrec_reused)?;
+        writeln!(f, "qrec_uncached={}", s.qrec_uncached)?;
+        writeln!(f, "qrec_retained={}", s.qrec_retained)
     }
 }
 
@@ -1847,19 +2093,15 @@ impl FwPool {
          * BEFORE freeing backing DMA pages or reusing the TTB1 VA in `free_list`. */
         self.uat.sync_and_mirror();
         shim::tlbi_vmalle1os();
-        let mut g = self.inner.lock();
-        if g.free_list.len() < 256 {
-            let _ = g.free_list.push((gpu_va, size), GFP_KERNEL);
-        }
+        self.inner.lock().return_va(gpu_va, size);
     }
 
-    fn take_cached_ctx(self: &Arc<Self>, witnessed: u64) -> Option<FwObj> {
-        let e = self.inner.lock().take_ctx(witnessed)?;
-        // SAFETY: The context is now exclusively ours. Its WC mapping stayed live and
-        // firmware has passed its return fence. Clear all three pages outside the lock.
+    fn reuse(self: &Arc<Self>, e: RetainedFwObj) -> FwObj {
+        // SAFETY: The object is exclusively ours after its family's reuse checks.
+        // Its WC mapping stayed live. Clear every page outside the lock.
         unsafe { core::ptr::write_bytes(e.cpu, 0, e.size) };
         shim::dsb_sy();
-        Some(FwObj {
+        FwObj {
             handle: e.handle,
             cpu: e.cpu,
             pages: e.pages,
@@ -1868,11 +2110,10 @@ impl FwPool {
             size: e.size,
             pool: Some(self.clone()),
             wc: true,
-            fw_cached: true,
-            fw_cached_is_ctx: true,
+            cached: Some(e.family),
             reuse_fence: 0,
             poisoned: false,
-        })
+        }
     }
 
     fn retain_cached(&self, obj: RetainedFwObj) {
@@ -1886,12 +2127,7 @@ impl FwPool {
             }
         };
         if let Some(obj) = late_drop {
-            if obj.size != 0 {
-                let rel_va = obj.gpu_va.wrapping_sub(self.spec.ttb1_base);
-                self.uat.unmap_kernel_fw_range(rel_va, obj.size as u64);
-                self.uat.sync_and_mirror();
-                shim::tlbi_vmalle1os();
-            }
+            self.recycle(obj.gpu_va, obj.size);
             if !obj.handle.is_null() {
                 shim::fw_free(obj.handle);
             }
@@ -1900,13 +2136,7 @@ impl FwPool {
 
     /// Unmap and free all retained firmware-cached objects once firmware has stopped.
     pub(crate) fn release_cached(&self) {
-        let retained = {
-            let mut g = self.inner.lock();
-            g.cached.mark_released();
-            g.stats.ctx_retained = 0;
-            g.stats.desc_retained = 0;
-            core::mem::take(&mut g.cached_retained)
-        };
+        let retained = self.inner.lock().release_cached();
         if retained.is_empty() {
             return;
         }
@@ -1918,11 +2148,23 @@ impl FwPool {
         }
         self.uat.sync_and_mirror();
         shim::tlbi_vmalle1os();
+        {
+            let mut g = self.inner.lock();
+            for obj in &retained {
+                g.return_va(obj.gpu_va, obj.size);
+            }
+        }
         for obj in retained {
             if !obj.handle.is_null() {
                 shim::fw_free(obj.handle);
             }
         }
+    }
+
+    /// True when every firmware-cached object is already in `cached_retained` (zero live).
+    pub(crate) fn all_cached_retained(&self) -> bool {
+        let g = self.inner.lock();
+        g.cached.total_objs == g.cached_retained.len()
     }
 
     /// Re-arm firmware-cached allocation accounting on fresh firmware boot.
@@ -1932,16 +2174,16 @@ impl FwPool {
 
     /// Reserve both the bounded budget and one retention-vector slot BEFORE allocating or
     /// mapping a firmware-cached object, so drop-time retention can never OOM or lose a handle.
-    pub(crate) fn try_reserve_cached(&self, is_ctx: bool, req_size: usize) -> bool {
+    pub(crate) fn try_reserve_cached(&self, family: CachedFamily, req_size: usize) -> bool {
         let size = (req_size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        self.inner.lock().reserve_cached(is_ctx, size)
+        self.inner.lock().reserve_cached(family, size)
     }
 
     /// Roll back a reserved firmware-cached slot if allocation/mapping failed before returning an
     /// `FwObj` to the caller.
-    pub(crate) fn unreserve_cached(&self, is_ctx: bool, req_size: usize) {
+    pub(crate) fn unreserve_cached(&self, family: CachedFamily, req_size: usize) {
         let size = (req_size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        self.inner.lock().cached.rollback_reserve(is_ctx, size);
+        self.inner.lock().cached.rollback_reserve(family, size);
     }
 
     pub(crate) fn alloc_raw(
@@ -1965,7 +2207,7 @@ impl FwPool {
     pub(crate) fn alloc_raw_wc_with(
         self: &Arc<Self>,
         req_size: usize,
-        fw_cached: bool,
+        family: CachedFamily,
         sync: bool,
         attr_for: impl FnMut(usize) -> u64,
     ) -> Result<FwObj> {
@@ -1974,31 +2216,14 @@ impl FwPool {
             return Err(EINVAL);
         }
         let (cpu, pages, handle) = shim::fw_alloc_wc(self.dev, size).ok_or(ENOMEM)?;
-        let gpu_va = {
-            let mut g = self.inner.lock();
-            if !fw_cached {
-                if let Some(pos) = g.free_list.iter().position(|&(_, sz)| sz == size) {
-                    g.free_list.swap_remove(pos).0
-                } else {
-                    let va = g.cursor_va;
-                    g.cursor_va = va + (size as u64) + (PAGE_SIZE as u64);
-                    va
-                }
-            } else {
-                let va = g.cursor_va;
-                g.cursor_va = va + (size as u64) + (PAGE_SIZE as u64);
-                va
-            }
-        };
-
+        let gpu_va = self
+            .inner
+            .lock()
+            .alloc_va(size)
+            .inspect_err(|_| shim::fw_free(handle))?;
         let rel_va = gpu_va.wrapping_sub(self.spec.ttb1_base);
         if let Err(e) = self.uat.map_kernel_fw_pages_with(rel_va, &pages, attr_for) {
-            if !fw_cached {
-                let mut g = self.inner.lock();
-                if g.free_list.len() < 256 {
-                    let _ = g.free_list.push((gpu_va, size), GFP_KERNEL);
-                }
-            }
+            self.inner.lock().return_va(gpu_va, size);
             shim::fw_free(handle);
             return Err(e);
         }
@@ -2014,8 +2239,7 @@ impl FwPool {
             size,
             pool: Some(self.clone()),
             wc: true,
-            fw_cached,
-            fw_cached_is_ctx: false,
+            cached: Some(family),
             reuse_fence: 0,
             poisoned: false,
         })
@@ -2037,25 +2261,14 @@ impl FwPool {
         } else {
             shim::fw_alloc(self.dev, size).ok_or(ENOMEM)?
         };
-        let gpu_va = {
-            let mut g = self.inner.lock();
-            if let Some(pos) = g.free_list.iter().position(|&(_, sz)| sz == size) {
-                g.free_list.swap_remove(pos).0
-            } else {
-                let va = g.cursor_va;
-                g.cursor_va = va + (size as u64) + (PAGE_SIZE as u64); /* 16 KiB guard page */
-                va
-            }
-        };
-
+        let gpu_va = self
+            .inner
+            .lock()
+            .alloc_va(size)
+            .inspect_err(|_| shim::fw_free(handle))?;
         let rel_va = gpu_va.wrapping_sub(self.spec.ttb1_base);
         if let Err(e) = self.uat.map_kernel_fw_pages(rel_va, &pages, pte_attrs) {
-            {
-                let mut g = self.inner.lock();
-                if g.free_list.len() < 256 {
-                    let _ = g.free_list.push((gpu_va, size), GFP_KERNEL);
-                }
-            }
+            self.inner.lock().return_va(gpu_va, size);
             shim::fw_free(handle);
             return Err(e);
         }
@@ -2071,8 +2284,7 @@ impl FwPool {
             size,
             pool: Some(self.clone()),
             wc,
-            fw_cached: false,
-            fw_cached_is_ctx: false,
+            cached: None,
             reuse_fence: 0,
             poisoned: false,
         })
@@ -2152,7 +2364,8 @@ extern "C" fn progress_watchdog_cb(ctx: *mut c_void) {
     fw.check_progress();
 }
 
-/// Classic `priv_cluster` offset of the firmware's recovery phase word (`run_classic_recovery`).
+/// Private cluster offsets of the firmware recovery phase word (`run_classic_recovery`).
+const G17P_RECOVERY_PHASE_OFF: usize = 0x340 + 0x4900;
 const CLASSIC_RECOVERY_PHASE_OFF: usize = 0x18000 + 0x5190;
 
 extern "C" fn classic_recovery_work_cb(ctx: *mut c_void) {
@@ -2253,6 +2466,272 @@ extern "C" fn m5_gating_idle_work_cb(ctx: *mut c_void) {
     fw.run_m5_gating_idle();
 }
 
+extern "C" fn m5_thermal_work_cb(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: `ctx` is `&Firmware`, and `Firmware`'s drop cancels and frees this work first.
+    let fw = unsafe { &*(ctx.cast::<Firmware>()) };
+    fw.run_m5_thermal_tick();
+}
+
+/// M5 shared power-policy & RegionC offsets (`asahi/g17/thermal.rs:62-68`).
+const M5_BUNDLE_POLICY_OFF: usize = 0x5380;
+const M5_REGION_C_POWER_BUDGET: usize = 0x88;
+const M5_POLICY_LIMITER_MASK: usize = 0x44;
+const M5_POLICY_LIMITER_LIMIT: usize = 0x48;
+const M5_POLICY_GPU_POWER: usize = 0xad4;
+const M5_LIMITER_EMERGENCY: u32 = 0x4;
+const M5_LIMITER_FLOOR: u32 = 100;
+const M5_THERMAL_PERIOD_MS: u32 = 1000;
+const M5_THERMAL_IDLE_NS: u64 = 2_000_000_000;
+const M5_FAN_STEP_RPM: u32 = 100;
+
+/// Read M5 SoC hotspot temperature in mC (`smc-TCMb`, fallback `macsmc_soc_die` or max J714 GPU
+/// die sensor + 6 C, matching `asahi/g17/thermal.rs:49-56,254-261`).
+fn m5_hotspot_temp_mc() -> Option<i32> {
+    const DIE_ZONES: [&CStr; 8] = [
+        c"smc-Tg08",
+        c"smc-Tg12",
+        c"smc-Tg0O",
+        c"smc-Tg0X",
+        c"smc-Tg29",
+        c"smc-Tg2P",
+        c"smc-Tg1U",
+        c"smc-Tg43",
+    ];
+    shim::zone_temp(c"smc-TCMb")
+        .or_else(|| shim::zone_temp(c"macsmc_soc_die"))
+        .or_else(|| {
+            DIE_ZONES
+                .iter()
+                .filter_map(|z| shim::zone_temp(z))
+                .max()
+                .map(|t| t + 6_000)
+        })
+}
+
+/// Compact M5 PI thermal power-budget controller and SMC fan ramp (`asahi/g17/thermal.rs`).
+struct M5ThermalState {
+    max_mw: u32,
+    budget_mw: u32,
+    unpublished: bool,
+    active: bool,
+    ceiling_mw: i64,
+    integral_mw: i64,
+    converged_mw: i64,
+    prev_temp_mc: Option<i32>,
+    last_step_ns: u64,
+    target_offset_mc: i32,
+    target_offset_ns: u64,
+    was_clamped: bool,
+    fans_active: bool,
+}
+
+impl M5ThermalState {
+    const FLOOR_MW: i64 = 10_000;
+    const CEILING_MIN_MW: i64 = 40_000;
+    const STEP_MW: i64 = 250;
+    const KP: i64 = 1500;
+    const KI: i64 = 50;
+    const KF: i64 = 2000;
+    const ENGAGE_BELOW_MC: i32 = 4_000;
+    const RELEASE_HYST_MC: i32 = 3_000;
+    const CLAMP_STEP_MC: i32 = 1_000;
+    const CLAMP_MAX_MC: i32 = 6_000;
+    const CLAMP_RECOVER_NS: u64 = 600_000_000_000;
+    const FAN_START_BELOW_MC: i32 = 8_000;
+    const FAN_MAX_ABOVE_MC: i32 = 2_000;
+    const FAN_RELEASE_HYST_MC: i32 = 3_000;
+
+    const fn new() -> Self {
+        Self {
+            max_mw: 0,
+            budget_mw: 0,
+            unpublished: false,
+            active: false,
+            ceiling_mw: 0,
+            integral_mw: 0,
+            converged_mw: 0,
+            prev_temp_mc: None,
+            last_step_ns: 0,
+            target_offset_mc: 0,
+            target_offset_ns: 0,
+            was_clamped: false,
+            fans_active: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        target_mc: Option<i32>,
+        live_budget_mw: u32,
+        fallback_max_mw: u32,
+        power_mw: u32,
+        clamped: bool,
+        cap_mw: u32,
+        temp_mc: Option<i32>,
+        idle: bool,
+        now_ns: u64,
+    ) -> (Option<u32>, Option<u32>) {
+        let Some(base_target_mc) = (!idle).then_some(target_mc).flatten() else {
+            self.last_step_ns = now_ns;
+            self.was_clamped = false;
+            self.active = false;
+            self.prev_temp_mc = None;
+            let pub_budget = if self.max_mw != 0 {
+                if live_budget_mw != self.budget_mw {
+                    self.unpublished = true;
+                }
+                (self.budget_mw != self.max_mw || self.unpublished).then(|| {
+                    self.budget_mw = self.max_mw;
+                    self.unpublished = false;
+                    self.max_mw
+                })
+            } else {
+                None
+            };
+            let fan_req = self.fans_active.then_some(0);
+            return (pub_budget, fan_req);
+        };
+
+        if self.max_mw == 0 {
+            let init_max = if i64::from(live_budget_mw) >= Self::FLOOR_MW {
+                live_budget_mw
+            } else if i64::from(fallback_max_mw) >= Self::FLOOR_MW {
+                fallback_max_mw
+            } else {
+                0
+            };
+            if init_max != 0 {
+                self.max_mw = init_max;
+                self.budget_mw = init_max;
+            }
+        } else if live_budget_mw != self.budget_mw {
+            self.unpublished = true;
+        }
+
+        let dt_ms = if self.last_step_ns == 0 {
+            1000
+        } else {
+            (now_ns.saturating_sub(self.last_step_ns) / 1_000_000).clamp(100, 5000) as i64
+        };
+        self.last_step_ns = now_ns;
+
+        let target_floor_mc = base_target_mc.saturating_sub(Self::CLAMP_MAX_MC);
+        let fan_start_mc = base_target_mc.saturating_sub(Self::FAN_START_BELOW_MC);
+        let fan_max_mc = base_target_mc.saturating_add(Self::FAN_MAX_ABOVE_MC);
+        let fan_release_mc = fan_start_mc.saturating_sub(Self::FAN_RELEASE_HYST_MC);
+
+        let fan_req = match temp_mc {
+            Some(temp) if temp >= fan_start_mc => {
+                let span = (fan_max_mc - fan_start_mc).max(1);
+                let permille = ((temp - fan_start_mc) * 1000 / span).clamp(1, 1000) as u32;
+                Some(permille)
+            }
+            Some(temp) if self.fans_active && temp < fan_release_mc => Some(0),
+            None if self.fans_active => Some(0),
+            _ => None,
+        };
+
+        let max_off = (base_target_mc - target_floor_mc).max(0);
+        if clamped && !self.was_clamped && self.active {
+            self.target_offset_mc = (self.target_offset_mc + Self::CLAMP_STEP_MC).min(max_off);
+            self.target_offset_ns = now_ns;
+        } else if !clamped
+            && self.target_offset_mc > 0
+            && now_ns.saturating_sub(self.target_offset_ns) >= Self::CLAMP_RECOVER_NS
+        {
+            self.target_offset_mc = (self.target_offset_mc - Self::CLAMP_STEP_MC).max(0);
+            self.target_offset_ns = now_ns;
+        } else {
+            self.target_offset_mc = self.target_offset_mc.min(max_off);
+        }
+        self.was_clamped = clamped;
+
+        if self.max_mw == 0 {
+            self.active = false;
+            self.prev_temp_mc = None;
+            return (None, fan_req);
+        }
+
+        let maximum = i64::from(self.max_mw);
+        let desired = match temp_mc {
+            None => {
+                self.active = false;
+                self.prev_temp_mc = None;
+                maximum
+            }
+            Some(temp) => {
+                let prev = self.prev_temp_mc.replace(temp).unwrap_or(temp);
+                let target = (base_target_mc - self.target_offset_mc).max(target_floor_mc);
+                let error_mc = i64::from(target - temp);
+                let rise_mc_per_s = i64::from((temp - prev).max(0)) * 1000 / dt_ms;
+                let prop = Self::KP * error_mc / 1000;
+                let ff = Self::KF * rise_mc_per_s / 1000;
+                if !self.active && temp >= target - Self::ENGAGE_BELOW_MC {
+                    self.active = true;
+                    self.ceiling_mw = i64::from(power_mw)
+                        .max(Self::CEILING_MIN_MW)
+                        .clamp(Self::FLOOR_MW, maximum);
+                    self.integral_mw = if self.converged_mw != 0 {
+                        self.converged_mw.min(self.ceiling_mw)
+                    } else {
+                        self.ceiling_mw * 3 / 5
+                    };
+                }
+                if self.active && clamped {
+                    i64::from(self.budget_mw)
+                } else if self.active {
+                    let floor = Self::FLOOR_MW.min(self.ceiling_mw);
+                    let cand = self.integral_mw + Self::KI * error_mc * dt_ms / 1_000_000;
+                    let out = prop + cand - ff;
+                    let out = if out > self.ceiling_mw {
+                        self.integral_mw = self.ceiling_mw - prop + ff;
+                        self.ceiling_mw
+                    } else if out < floor {
+                        self.integral_mw = floor - prop + ff;
+                        floor
+                    } else {
+                        self.integral_mw = cand;
+                        self.converged_mw = cand;
+                        out
+                    };
+                    if out >= self.ceiling_mw
+                        && temp < target - Self::ENGAGE_BELOW_MC - Self::RELEASE_HYST_MC
+                    {
+                        self.active = false;
+                        maximum
+                    } else {
+                        out
+                    }
+                } else {
+                    maximum
+                }
+            }
+        };
+
+        let cap = if cap_mw != 0 {
+            i64::from(cap_mw).max(Self::STEP_MW)
+        } else {
+            maximum
+        };
+        let capped = desired.min(cap);
+        let target_mw = if capped >= maximum {
+            maximum as u32
+        } else {
+            (capped - capped % Self::STEP_MW) as u32
+        };
+        let pub_budget = (target_mw != self.budget_mw || self.unpublished).then(|| {
+            self.budget_mw = target_mw;
+            self.unpublished = false;
+            target_mw
+        });
+        (pub_budget, fan_req)
+    }
+}
+
 extern "C" fn sksm_idle_shrink_work_cb(ctx: *mut c_void) {
     if ctx.is_null() {
         return;
@@ -2285,9 +2764,11 @@ extern "C" fn feed_work_cb(ctx: *mut c_void) {
 /// streams temporarily lift CPU frequency floors and GPU-bound streams keep submitters on P-cores.
 pub(crate) struct FeedDetector {
     max_refill_ticks: u64,
+    min_run_ticks: u64,
     turnaround_busy_sum_ticks: u64,
     last_end: AtomicU64,
     context_end: [AtomicU64; 16],
+    context_run_start: [AtomicU64; 16],
     overlap_until: AtomicU64,
     idle: AtomicU64,
     busy: AtomicU64,
@@ -2301,22 +2782,26 @@ pub(crate) struct FeedDetector {
 
 impl FeedDetector {
     const MAX_REFILL_PER_SEC: u64 = 500;
+    const FEED_MIN_RUN_PER_SEC: u64 = 125;
     const EWMA_WINDOW: u64 = 8;
     const STREAK_ON: u32 = 8;
     const STREAK_MAX: u32 = 64;
-    const LINGER_NS: u64 = 20_000_000;
+    const FEED_LINGER_NS: u64 = 8_000_000;
+    const BOUND_LINGER_NS: u64 = 20_000_000;
     const TURNAROUND_MAX_PASS_PER_SEC: u64 = 250;
     const TURNAROUND_ENTER_DIV: u64 = 16;
     const TURNAROUND_HOLD_DIV: u64 = Self::TURNAROUND_ENTER_DIV * 3;
     const OVERLAP_CONCURRENT_DIV: u64 = 4;
 
-    pub(crate) const fn new(counter_hz: u64) -> Self {
+    const fn new_inner(counter_hz: u64, min_run_ticks: u64) -> Self {
         Self {
             max_refill_ticks: counter_hz / Self::MAX_REFILL_PER_SEC,
+            min_run_ticks,
             turnaround_busy_sum_ticks: (counter_hz / Self::TURNAROUND_MAX_PASS_PER_SEC)
                 * Self::EWMA_WINDOW,
             last_end: AtomicU64::new(0),
             context_end: [const { AtomicU64::new(0) }; 16],
+            context_run_start: [const { AtomicU64::new(0) }; 16],
             overlap_until: AtomicU64::new(0),
             idle: AtomicU64::new(0),
             busy: AtomicU64::new(0),
@@ -2327,6 +2812,17 @@ impl FeedDetector {
             pending: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(CONFIG_KUNIT)]
+    pub(crate) const fn new(counter_hz: u64) -> Self {
+        Self::new_inner(counter_hz, 0)
+    }
+
+    /// Detector with stock's 8 ms sustained-run gate (`FEED_MIN_RUN_PER_SEC`), preventing
+    /// short paced bursts from pinning CPU frequency floors (`asahi/g17/feed.rs:51-53`).
+    pub(crate) const fn new_gated(counter_hz: u64) -> Self {
+        Self::new_inner(counter_hz, counter_hz / Self::FEED_MIN_RUN_PER_SEC)
     }
 
     fn decay_add(sum: &AtomicU64, add: u64) -> u64 {
@@ -2342,8 +2838,23 @@ impl FeedDetector {
         if start == 0 || end <= start || self.max_refill_ticks == 0 {
             return;
         }
+        let slot = (context as usize) & 15;
         let global_prev = self.last_end.fetch_max(end, Ordering::AcqRel);
-        let ctx_prev = self.context_end[(context as usize) & 15].fetch_max(end, Ordering::AcqRel);
+        let ctx_prev = self.context_end[slot].fetch_max(end, Ordering::AcqRel);
+        let ctx_paced =
+            ctx_prev == 0 || start >= ctx_prev.saturating_add(self.max_refill_ticks);
+        let run_start = if ctx_paced {
+            self.context_run_start[slot].store(start, Ordering::Release);
+            start
+        } else {
+            let prev_start = self.context_run_start[slot].load(Ordering::Acquire);
+            if prev_start == 0 || start < prev_start {
+                self.context_run_start[slot].store(start, Ordering::Release);
+                start
+            } else {
+                prev_start
+            }
+        };
         let paced = global_prev == 0
             || (start >= global_prev && start - global_prev >= self.max_refill_ticks);
         let pass = end - start;
@@ -2354,7 +2865,7 @@ impl FeedDetector {
         };
         if overlap.saturating_mul(Self::OVERLAP_CONCURRENT_DIV) >= pass {
             self.overlap_until
-                .store(now_ns + Self::LINGER_NS, Ordering::Release);
+                .fetch_max(now_ns.saturating_add(Self::FEED_LINGER_NS), Ordering::AcqRel);
         }
         let prev = if start < global_prev && now_ns < self.overlap_until.load(Ordering::Acquire) {
             ctx_prev
@@ -2409,14 +2920,16 @@ impl FeedDetector {
         let turnaround_exposed = busy_sum <= self.turnaround_busy_sum_ticks
             && idle_sum.saturating_mul(turnaround_div) >= busy_sum;
         if refill_bound || turnaround_exposed {
-            self.until
-                .store(now_ns + Self::LINGER_NS, Ordering::Release);
-            if !self.active.swap(true, Ordering::AcqRel) {
-                self.pending.store(true, Ordering::Release);
+            if end.saturating_sub(run_start) >= self.min_run_ticks {
+                self.until
+                    .fetch_max(now_ns.saturating_add(Self::FEED_LINGER_NS), Ordering::AcqRel);
+                if !self.active.swap(true, Ordering::AcqRel) {
+                    self.pending.store(true, Ordering::Release);
+                }
             }
         } else {
             self.bound_until
-                .store(now_ns + Self::LINGER_NS, Ordering::Release);
+                .fetch_max(now_ns.saturating_add(Self::BOUND_LINGER_NS), Ordering::AcqRel);
         }
     }
 
@@ -2672,6 +3185,34 @@ impl CompScan {
     }
 }
 
+/// M5 submission history uses buckets of 25,000 firmware ticks. Skip an
+/// unavailable host clock instead of indexing the ring in unknown units.
+pub(crate) fn m5_history_slot(
+    counter: u64,
+    frequency: u64,
+    period: u64,
+    count: u64,
+) -> Option<usize> {
+    if frequency == 0 || period == 0 || count == 0 || count > 256 {
+        return None;
+    }
+    let ticks = crate::qos::firmware_time(counter, frequency);
+    let idx = (ticks % period) / 25_000;
+    (idx < count).then_some(idx as usize)
+}
+
+/// Dual-ASC bundles are firmware-private and cached. HAL300 and single-ASC
+/// completion rings retain their uncached, GPU-visible upper mapping.
+pub(crate) const fn sksm_ring_ptes(spec: &ChipSpec) -> (u64, u64) {
+    if spec.is_sksm_v26b123() {
+        (PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW)
+    } else if spec.is_m5_family() {
+        (PTE_FW_CACHED_RW, PTE_GPU_FW_SHARED_RW)
+    } else {
+        (PTE_FW_CACHED_RW, PTE_FW_CACHED_RW)
+    }
+}
+
 /// Single-ASC objects outside the bundle. Field order unwinds a failed boot in
 /// reverse allocation order so the firmware VA free list retains its ordering.
 struct V26Buffers {
@@ -2727,6 +3268,74 @@ struct SksmTxState {
     devctl_prod: u32,
     /// DevCtl records posted, the opening one included: `devctl_prod` without the wrap.
     devctl_posted: u64,
+    /// Absolute DevCtl sequence of the latest witnessed G17P scheduler release.
+    control_released: u64,
+}
+
+/// Snapshot a published record and advance the local cursor. Hand the slot back
+/// to SKSM before dispatch (asahi/g17/channel.rs, Events::next). Classic publishes
+/// the whole batch after handling it. A full TVB queue leaves the request
+/// on the ring for the worker to retry, with neither cursor advanced.
+///
+/// # Safety
+/// The caller has observed the producer and issued a load barrier. It owns the
+/// 8-byte aligned slot at `rec` and the aligned WC consumer word until publication.
+#[inline]
+pub(crate) unsafe fn take_event(
+    rec: *const FwEventRecord,
+    consumer: *mut u32,
+    cons: &mut u32,
+    classic: bool,
+    enqueue: impl FnOnce(TvbGrowReq) -> bool,
+) -> Option<(u32, [u32; 17])> {
+    let next = cons.wrapping_add(1) & 0xff;
+    if classic {
+        *cons = next;
+        // SAFETY: the caller owns this slot until the batch completes. Keep Classic's
+        // four payload loads for stamps and restarts, and its full dump otherwise.
+        let tag = u32::from_le(unsafe { core::ptr::read_volatile(&raw const (*rec).tag) });
+        let mut words = [0; 17];
+        let count = match tag {
+            abi::EVENT_TAG_STAMP | abi::EVENT_TAG_RESTART => 4,
+            _ => words.len(),
+        };
+        for (i, word) in words[..count].iter_mut().enumerate() {
+            // SAFETY: `i` is within the published record.
+            *word = u32::from_le(unsafe { core::ptr::read_volatile(&raw const (*rec).words[i]) });
+        }
+        return Some((tag, words));
+    }
+
+    /* As in G17's read_words, fetch pairs of words from the WC mapping. */
+    let mut raw = [0u32; 18];
+    for (i, pair) in raw.chunks_exact_mut(2).enumerate() {
+        // SAFETY: nine aligned loads cover the 0x48-byte record before publication.
+        let value = u64::from_le(unsafe { rec.cast::<u64>().add(i).read_volatile() });
+        pair[0] = value as u32;
+        pair[1] = (value >> 32) as u32;
+    }
+    let [tag, words @ ..] = raw;
+    if tag == abi::EVENT_TAG_TVB_GROW {
+        let [w0, w1, w2, w3, w4, w5, ..] = words;
+        if !enqueue(TvbGrowReq {
+            token: 0,
+            vm_slot: w0 as i32,
+            buffer_slot: w1,
+            counter: w2,
+            subpipe: w3,
+            halt_count: u64::from(w4) | (u64::from(w5) << 32),
+        }) {
+            return None;
+        }
+    }
+    *cons = next;
+    /* Complete the loads before returning the slot. The WC cursor needs a
+     * barrier after the store, with no cache line to clean. */
+    shim::dsb_ld();
+    // SAFETY: the caller is the sole consumer under event_lock.
+    unsafe { core::ptr::write_volatile(consumer, cons.to_le()) };
+    shim::dsb_sy();
+    Some((tag, words))
 }
 
 /// Leave one slot empty so the wrapped cursors always distinguish full from empty.
@@ -2821,6 +3430,7 @@ pub(crate) fn m5_restart_blame(
 
 struct SlotEntry {
     slot: Arc<StampSlot>,
+    m5_compute: bool,
     user_stamp_cpu: usize,
     asid: u32,
     aux_qid: u32,
@@ -3308,6 +3918,8 @@ pub(crate) struct Firmware {
     /// A drain of the statistics rings is under way: the primary's and secondary's event passes
     /// may run at once, and one drain at a time reads the records.
     stats_draining: AtomicBool,
+    /// Monotonic timestamp (ns) of the last hard-IRQ trace/stats/MMIO report drain.
+    last_report_drain_ns: AtomicU64,
     /// The frequency of each performance state the statistics records name, MHz; `None` where
     /// they are not read.
     state_mhz: Option<&'static [u32]>,
@@ -3321,8 +3933,15 @@ pub(crate) struct Firmware {
     sksm_qos: Arc<SksmQos>,
     sksm_pp_cpu: AtomicU64,
     sksm_pb_cpu: AtomicU64,
+    sksm_bundle_cpu: AtomicU64,
     sksm_policy_cpu: AtomicU64,
     m5_status_cfg_cpu: AtomicU64,
+    /// Lockless seqlock cache of M5 submission-history `(gen, period, count)` so kicks avoid
+    /// 4 WC reads (`seq == 0` empty, even `seq > 0` valid, odd `seq` writer updating).
+    m5_hist_seq: AtomicU32,
+    m5_hist_gen: AtomicU32,
+    m5_hist_period: AtomicU64,
+    m5_hist_count: AtomicU64,
     m5_cap_active: AtomicBool,
     #[pin]
     m5_power_cap: SpinLockIrq<power::M5PowerCap>,
@@ -3334,6 +3953,10 @@ pub(crate) struct Firmware {
     feed_work: AtomicU64,
     feed_applied: AtomicBool,
     rx_util_applied: AtomicI32,
+    /// Capacity-derived `uclamp_min` floor for blocking syncobj wait hints (`top_cpu_util_min`).
+    wait_util_min: u32,
+    /// Capacity-derived `uclamp_min` floor for `aurora_backlog` kthreads (`backlog_cpu_util_min`).
+    backlog_util_min: u32,
     sgx_2104: AtomicU32,
     sgx_210c: AtomicU32,
     sksm_compute_active: AtomicBool,
@@ -3384,7 +4007,10 @@ pub(crate) struct Firmware {
     classic_last_fault_gen: AtomicU64,
     /// Source of `SlotEntry::reg_gen`, taken under `slots`.
     slot_reg_gen: AtomicU64,
+    /// Dedicated `sched_set_fifo_low` RT worker for `sksm_event_work` and `event_pass_work`.
+    sksm_rt_worker: AtomicU64,
     sksm_event_work: AtomicU64,
+    sksm_parked: AtomicBool,
     /// SKSM: an event pass run on request (`request_event_pass`), as stock's `queue_events`.
     event_pass_work: AtomicU64,
     /// The idle shrink of the SKSM graph pools (`run_sksm_idle_shrink`).
@@ -3401,6 +4027,13 @@ pub(crate) struct Firmware {
     /// the timer count of the last retirement it measures the idle time from.
     m5_idle_work: AtomicU64,
     m5_last_busy: AtomicU64,
+    /// M5: 1 Hz thermal power-budget governor, SMC fan ramp, and CLPC power reporting.
+    m5_thermal_work: AtomicU64,
+    m5_thermal_armed: AtomicBool,
+    m5_thermal_active: AtomicBool,
+    m5_thermal_last_activity_ns: AtomicU64,
+    #[pin]
+    m5_thermal: Mutex<M5ThermalState>,
     /// G17P: a registration's power release did not retire, so the next render gives the power
     /// back again (stock `registration_power_release_pending`).
     render_release_pending: AtomicBool,
@@ -3411,7 +4044,7 @@ pub(crate) struct Firmware {
 
     #[pin]
     init_store: Mutex<Option<OwnedInitData>>,
-    /// The DRM device the wedged uevent goes to, from registration until `shutdown`.
+    /// Registered DRM device for the wedged uevent and TVB growth, until `shutdown`.
     #[pin]
     wedge_target: Mutex<Option<ARef<crate::driver::AuroraDrmDevice>>>,
     #[pin]
@@ -3525,6 +4158,29 @@ pub(crate) struct Firmware {
     /// Taken before `slots`.
     #[pin]
     comp_scan: SpinLockIrq<CompScan>,
+    /// Open DRM client files (`AuroraFile` instances); checked by Stage A quiescence.
+    open_files: AtomicU32,
+    /// Stage A controlled same-driver warm restart state machine across deep sleep.
+    #[pin]
+    stage_a: Mutex<crate::sleep::StageAController>,
+    /// Commit-time sleep stop handle allocated in `.prepare` and finished in `.complete`.
+    stage_a_commit: AtomicU64,
+    /// GFX PMGR power state word captured at commit-time stop for post-wake restore.
+    stage_a_saved_ps: AtomicU32,
+    /// Set while Stage C live-client deep sleep drains work and holds the device suspended.
+    sleep_paused: AtomicBool,
+    /// Monotonic warm-restart sleep epoch: live SKSM render pairs forget hardware
+    /// registrations when this advances (stock `g17/sleep.rs:630`).
+    sleep_epoch: AtomicU64,
+}
+
+/// RAII open-client counter guard held by [`crate::file::AuroraFile`].
+pub(crate) struct ClientOpenGuard(Arc<Firmware>);
+
+impl Drop for ClientOpenGuard {
+    fn drop(&mut self) {
+        self.0.open_files.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 // SAFETY: All interior pointers are synchronized by atomics, leaf SpinLockIrq, or Mutex.
@@ -3604,6 +4260,9 @@ impl Firmware {
         };
         let sksm_qos = Arc::pin_init(SksmQos::new(), GFP_KERNEL)?;
         let classic_initbm_live = Arc::new(AtomicU32::new(0), GFP_KERNEL)?;
+        let (max_non_top_cap, top_cap) = shim::cpu_capacity_bounds();
+        let wait_util_min = top_cpu_util_min(max_non_top_cap, top_cap);
+        let backlog_util_min = backlog_cpu_util_min(max_non_top_cap, top_cap);
         let render_sibling_owners_init =
             KVec::with_capacity(SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL)?;
         let fw = Arc::pin_init(
@@ -3639,6 +4298,7 @@ impl Firmware {
                 stats_state_ptr: AtomicU64::new(0),
                 sec_stats_state_ptr: AtomicU64::new(0),
                 stats_draining: AtomicBool::new(false),
+                last_report_drain_ns: AtomicU64::new(0),
                 /* Stock reads the state on firmwares that report it, V26A428 (`g17/stats.rs:122-
                  * 129`), from the M5 board's state table (`g17/mod.rs:2738-2742`). */
                 state_mhz: if spec.is_m5_family() {
@@ -3655,16 +4315,23 @@ impl Firmware {
                 sksm_qos,
                 sksm_pp_cpu: AtomicU64::new(0),
                 sksm_pb_cpu: AtomicU64::new(0),
+                sksm_bundle_cpu: AtomicU64::new(0),
                 sksm_policy_cpu: AtomicU64::new(0),
                 m5_status_cfg_cpu: AtomicU64::new(0),
+                m5_hist_seq: AtomicU32::new(0),
+                m5_hist_gen: AtomicU32::new(0),
+                m5_hist_period: AtomicU64::new(0),
+                m5_hist_count: AtomicU64::new(0),
                 m5_cap_active: AtomicBool::new(false),
                 m5_power_cap <- new_spinlock_irq!(power::M5PowerCap::new()),
                 clpc_ctx <- new_spinlock_irq!(None),
-                feed: FeedDetector::new(crate::fence::COMMAND_TIMESTAMP_HZ),
+                feed: FeedDetector::new_gated(crate::fence::COMMAND_TIMESTAMP_HZ),
                 feed_qos: AtomicU64::new(0),
                 feed_work: AtomicU64::new(0),
                 feed_applied: AtomicBool::new(false),
                 rx_util_applied: AtomicI32::new(-1),
+                wait_util_min,
+                backlog_util_min,
                 sgx_2104: AtomicU32::new(sgx_2104_val),
                 sgx_210c: AtomicU32::new(sgx_210c_val),
                 sksm_compute_active: AtomicBool::new(false),
@@ -3703,7 +4370,9 @@ impl Firmware {
                 classic_last_blamed_gen: AtomicU64::new(0),
                 classic_last_fault_gen: AtomicU64::new(0),
                 slot_reg_gen: AtomicU64::new(1),
+                sksm_rt_worker: AtomicU64::new(0),
                 sksm_event_work: AtomicU64::new(0),
+                sksm_parked: AtomicBool::new(false),
                 event_pass_work: AtomicU64::new(0),
                 sksm_shrink_work: AtomicU64::new(0),
                 sksm_scrub_work: AtomicU64::new(0),
@@ -3711,6 +4380,11 @@ impl Firmware {
                 stamp_rescan: AtomicU64::new(0),
                 m5_idle_work: AtomicU64::new(0),
                 m5_last_busy: AtomicU64::new(0),
+                m5_thermal_work: AtomicU64::new(0),
+                m5_thermal_armed: AtomicBool::new(false),
+                m5_thermal_active: AtomicBool::new(false),
+                m5_thermal_last_activity_ns: AtomicU64::new(0),
+                m5_thermal <- new_mutex!(M5ThermalState::new()),
                 render_release_pending: AtomicBool::new(false),
                 sksm_pb_token: AtomicU64::new(1),
                 sksm_pblock_cpu: [const { AtomicU64::new(0) }; MAX_QIDS as usize],
@@ -3765,17 +4439,7 @@ impl Firmware {
                 } else {
                     VaArena::new(G17P_POOL_WINDOW[1].start, G17P_POOL_WINDOW[1].end)
                 }),
-                sksm_tvb_queue <- new_spinlock_irq!(TvbGrowQueue {
-                    ring: [TvbGrowReq {
-                        vm_slot: 0,
-                        buffer_slot: 0,
-                        counter: 0,
-                        subpipe: 0,
-                        halt_count: 0,
-                    }; 32],
-                    head: 0,
-                    tail: 0,
-                }),
+                sksm_tvb_queue <- new_spinlock_irq!(TvbGrowQueue::new()),
                 classic_tx <- new_mutex!(ClassicTxState {
                     prod: [0; 12],
                     reserved: [0; 12],
@@ -3791,6 +4455,7 @@ impl Firmware {
                     work_rings: [core::ptr::null_mut(); 12],
                     devctl_prod: u32::from(!spec.is_sksm_v26b123()),
                     devctl_posted: u64::from(!spec.is_sksm_v26b123()),
+                    control_released: 0,
                 }),
                 qids <- new_spinlock_irq!(QidPool {
                     bitmap: [0; 2],
@@ -3814,6 +4479,12 @@ impl Firmware {
                 event_lock <- new_spinlock_irq!(()),
                 comp_records_cpu: AtomicU64::new(0),
                 comp_scan <- new_spinlock_irq!(CompScan::empty()),
+                open_files: AtomicU32::new(0),
+                stage_a <- new_mutex!(crate::sleep::StageAController::new()),
+                stage_a_commit: AtomicU64::new(0),
+                stage_a_saved_ps: AtomicU32::new(0),
+                sleep_paused: AtomicBool::new(false),
+                sleep_epoch: AtomicU64::new(0),
             }),
             GFP_KERNEL,
         )?;
@@ -3890,7 +4561,14 @@ impl Firmware {
                 .store(zw as usize as u64, Ordering::Release);
             fw.boot_classic(topo, opp, &fw._asc)?;
         } else {
-            let w = shim::work_alloc(
+            let rtw = shim::rt_worker_alloc();
+            if rtw.is_null() {
+                return Err(ENOMEM);
+            }
+            fw.sksm_rt_worker
+                .store(rtw as usize as u64, Ordering::Release);
+            let w = shim::work_alloc_rt(
+                rtw,
                 sksm_event_work_cb,
                 Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
             );
@@ -3899,7 +4577,8 @@ impl Firmware {
             }
             fw.sksm_event_work
                 .store(w as usize as u64, Ordering::Release);
-            let pw = shim::work_alloc(
+            let pw = shim::work_alloc_rt(
+                rtw,
                 event_pass_work_cb,
                 Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
             );
@@ -3953,6 +4632,15 @@ impl Firmware {
                     return Err(ENOMEM);
                 }
                 fw.m5_idle_work.store(iw as usize as u64, Ordering::Release);
+                let tw = shim::delayed_work_alloc(
+                    m5_thermal_work_cb,
+                    Arc::as_ptr(&fw).cast::<Firmware>() as *mut c_void,
+                );
+                if tw.is_null() {
+                    return Err(ENOMEM);
+                }
+                fw.m5_thermal_work
+                    .store(tw as usize as u64, Ordering::Release);
             }
             fw.boot_sksm(topo, opp, &fw._asc)?;
         }
@@ -4338,8 +5026,17 @@ impl Firmware {
         let region_a = page()?;
         let fwctl = page()?;
         let log_buf = self.pool.alloc(0x10000, PTE_FW_SHARED_RW)?;
-        /* Write-combined so each kick's outer work slot needs no clean. */
-        let bundle = wc(bundle_size)?;
+        /* init_store owns these mappings from before the first InitData message until
+         * after shutdown stops both ASCs. They need no pool retention on drop.
+         * M5 uses a WB host mapping like stock's fixed_controller. Clean the
+         * initial image below, then each work and devctl record before publish.
+         * Ring cursors remain WC in priv_cluster. */
+        let (bundle_pte, completion_pte) = sksm_ring_ptes(self.spec);
+        let bundle = if is_m5 {
+            self.pool.alloc(bundle_size, bundle_pte)?
+        } else {
+            self.pool.alloc_raw_wc(bundle_size, bundle_pte, true)?
+        };
         let priv_cluster = wc(priv_size)?;
         let extra = if cal.is_some() {
             Some(V26Buffers {
@@ -4379,10 +5076,22 @@ impl Firmware {
         };
         let pb_desc = desc()?;
         let page_pool_desc = desc()?;
-        let shared = |size| self.pool.alloc(size, PTE_GPU_FW_SHARED_RW);
-        let comp_ring0 = shared(if is_m5 { 0xa0000 } else { 0x24000 })?;
-        let comp_ring1 = shared(if is_m5 { PAGE_SIZE } else { 0x24000 })?;
-        let kick_shared = is_m5.then(|| shared(PAGE_SIZE)).transpose()?;
+        let alloc_ring = |low_va, size| -> Result<FwObj> {
+            let mut ring = self.pool.alloc(size, completion_pte)?;
+            // Single-ASC firmware gets its aliases in populate_sksm_v26b123.
+            if !is_m5 && cal.is_none() {
+                self.uat
+                    .map_lower_fw_pages(low_va, &ring.pages, PTE_GPU_SHARED_RW)?;
+                ring.lower_va = low_va;
+            }
+            Ok(ring)
+        };
+        let [low0, low1] = initdata::LOW_COMPLETION_RINGS;
+        let comp_ring0 = alloc_ring(low0, if is_m5 { 0xa0000 } else { 0x24000 })?;
+        let comp_ring1 = alloc_ring(low1, if is_m5 { PAGE_SIZE } else { 0x24000 })?;
+        let kick_shared = is_m5
+            .then(|| self.pool.alloc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW))
+            .transpose()?;
 
         let mut data = InitData {
             profile: p,
@@ -4431,6 +5140,9 @@ impl Firmware {
             initdata::populate_sksm_bundle(self.spec, topo, Some(&self.uat), opp, &mut data);
         }
 
+        if is_m5 {
+            bundle.clean_all();
+        }
         // Write-combined objects (including every v26-specific buffer) have no cache
         // lines to clean. Policy is cacheable only on the dual-ASC path.
         if let Some(cacheable) = &policy {
@@ -4461,6 +5173,8 @@ impl Firmware {
             .store(page_pool_desc.cpu as usize as u64, Ordering::Release);
         self.sksm_pb_cpu
             .store(pb_desc.cpu as usize as u64, Ordering::Release);
+        self.sksm_bundle_cpu
+            .store(bundle.cpu as usize as u64, Ordering::Release);
         self.sksm_policy_cpu
             .store(policy_buf.cpu as usize as u64, Ordering::Release);
         if is_m5 {
@@ -4468,6 +5182,7 @@ impl Firmware {
             let sc_ptr = unsafe { priv_cluster.cpu.add(0x00ea80) };
             self.m5_status_cfg_cpu
                 .store(sc_ptr as usize as u64, Ordering::Release);
+            self.m5_hist_seq.store(0, Ordering::Release);
         }
         {
             let mut tx = self.sksm_tx.lock();
@@ -4631,7 +5346,19 @@ impl Firmware {
 
     fn boot_classic(&self, topo: &Topology, opp: &OppTable, asc: &IoRegion) -> Result {
         let is_g15s = self.spec.is_multicluster_host_block();
+        // Probe holds the domain. Keep auto-PM off until the idle policy is ready.
+        // A missing power vote disables Stage A without failing ordinary GPU probe.
+        let capture = self.stage_a_mmio_supported()
+            && shim::g16_hold_for_snapshot(self.raw_dev).is_ok();
         self.classic_enable_axi2af();
+        if capture {
+            // Include the live bridge enables along with the boot loader's tunables.
+            self.stage_a.lock().fabric =
+                crate::sleep::FabricSnapshot::capture(self.spec, self.sgx_size, |off| {
+                    // SAFETY: capture checks the complete window in the live SGX mapping.
+                    unsafe { bindings::readl(self.sgx_base.add(off).cast()) }
+                });
+        }
 
         let rtk = self.init_rtkit_instance(0, false, true)?;
         let owned = self.alloc_and_init_classic(topo, opp)?;
@@ -5031,7 +5758,7 @@ impl Firmware {
             return;
         }
         if self.spec.has_flag(CHIP_F_FABRIC_BRIDGE)
-            && self.sgx_size > (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64
+            && self.sgx_size >= (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64
         {
             for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
                 // SAFETY: bounds checked above.
@@ -5060,7 +5787,7 @@ impl Firmware {
             }
         }
         if self.spec.has_flag(CHIP_F_FABRIC_BRIDGE)
-            && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64
+            && self.sgx_size >= (regs::SGX_G17_GATING_CTRL + 4) as u64
         {
             // SAFETY: bounds checked above.
             unsafe {
@@ -5070,6 +5797,16 @@ impl Firmware {
             }
         }
         shim::dsb_sy();
+    }
+
+    fn reset_sksm_statistics(&self) {
+        /* A firmware (re)start ends the statistics epoch (stock `observe_statistics_power`). */
+        for cutoff in &self.pstate.cutoff {
+            cutoff.store(STATS_NO_CUTOFF, Ordering::Relaxed);
+        }
+        self.pstate.powered.store(true, Ordering::Relaxed);
+        self.pstate.end_epoch(false);
+        self.last_report_drain_ns.store(0, Ordering::Relaxed);
     }
 
     fn boot_sksm(&self, topo: &Topology, opp: &OppTable, asc: &IoRegion) -> Result {
@@ -5174,12 +5911,7 @@ impl Firmware {
             &self.sec_trace_state_ptr,
             &self.sec_stats_state_ptr,
         );
-        /* A firmware (re)start ends the statistics epoch (stock `observe_statistics_power`). */
-        for cutoff in &self.pstate.cutoff {
-            cutoff.store(STATS_NO_CUTOFF, Ordering::Relaxed);
-        }
-        self.pstate.powered.store(true, Ordering::Relaxed);
-        self.pstate.end_epoch(false);
+        self.reset_sksm_statistics();
         self.priv_cpu_ptr.store(
             owned.data.priv_cluster.cpu as usize as u64,
             Ordering::Release,
@@ -5335,6 +6067,9 @@ impl Firmware {
     }
 
     fn drain_events_hardirq(&self) {
+        if self.sksm_parked.load(Ordering::Acquire) {
+            return;
+        }
         self.drain_one_event_ring_hardirq(false);
         if self.sec_event_state_ptr.load(Ordering::Acquire) != 0 {
             self.drain_one_event_ring_hardirq(true);
@@ -5358,9 +6093,7 @@ impl Firmware {
                 if ent.slot.in_flight() == 0 {
                     return false;
                 }
-                let stamp = ent.user_stamp_cpu as *mut u8;
-                // SAFETY: registered `user_stamp_cpu` is live while under `slots`.
-                let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
+                let hw_stamp = Self::completion_stamp(ent);
                 let delta = (hw_stamp as u32)
                     .wrapping_sub(ent.slot.retired_lockless() as u32)
                     & 0x00ff_ffff;
@@ -5380,9 +6113,7 @@ impl Firmware {
             if ent.slot.in_flight() == 0 {
                 continue;
             }
-            let stamp = ent.user_stamp_cpu as *mut u8;
-            // SAFETY: as above, under `slots`.
-            let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
+            let hw_stamp = Self::completion_stamp(ent);
             let delta = (hw_stamp as u32)
                 .wrapping_sub(ent.slot.retired_lockless() as u32)
                 & 0x00ff_ffff;
@@ -5395,8 +6126,7 @@ impl Firmware {
                 .retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
                     self.feed.note(asid, start, end, now_ns);
                 });
-            // SAFETY: as above.
-            let now = unsafe { Self::read_user_stamp(stamp) };
+            let now = Self::completion_stamp(ent);
             lagging |= ent.slot.needs_rescan(now, now_ns);
         }
         drop(slots);
@@ -5418,6 +6148,9 @@ impl Firmware {
 
     fn drain_one_event_ring_hardirq(&self, is_secondary: bool) {
         let _guard = self.event_lock.lock();
+        if self.sksm_parked.load(Ordering::Acquire) {
+            return;
+        }
         let (st, ring) = if is_secondary {
             (
                 self.sec_event_state_ptr.load(Ordering::Acquire) as usize as *mut FwRingState,
@@ -5433,6 +6166,7 @@ impl Firmware {
             return;
         }
 
+        let classic = self.spec.is_classic();
         /* The rings are write-combined on every tier: records are read after the producer, with
          * a load barrier between, as stock reads them (`Events::indices`, g16/event.rs:177-187). */
         // SAFETY: `st` and `ring` are valid device-lifetime 256-slot event rings.
@@ -5442,7 +6176,6 @@ impl Firmware {
             shim::dsb_ld();
             let mut gpu_ts = shim::timer_counter();
             let mut processed = 0u32;
-            let mut published = cons;
             let mut lagging = false;
 
             /* Firmware may append a record while this pass runs without notifying again: once
@@ -5451,16 +6184,25 @@ impl Firmware {
              * cursors again before its event worker goes idle (`Events::next`,
              * `Events::pending`, g17/channel.rs:415-490; g17/runtime/events.rs:699-704). */
             loop {
+                let batch_start = cons;
                 while cons != prod && processed < 256 {
                     let idx = (cons & 0xff) as usize;
-                    let rec = ring.add(idx);
-                    let tag = u32::from_le(core::ptr::read_volatile(&raw const (*rec).tag));
+                    // Both status areas and the 0x48-byte stride are 8-byte aligned.
+                    let Some((tag, words)) = take_event(
+                        ring.add(idx),
+                        &raw mut (*st).consumer,
+                        &mut cons,
+                        classic,
+                        |req| self.sksm_tvb_queue.lock().enqueue(req),
+                    ) else {
+                        // The TVB worker requests another pass when it frees space.
+                        processed = 256;
+                        break;
+                    };
                     if tag == abi::EVENT_TAG_STAMP {
                         /* 128-bit event completion bitmask across words[0..4] */
-                        let mut events = [0u32; 4];
-                        for (w, e) in events.iter_mut().enumerate() {
-                            *e = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[w]));
-                        }
+                        let [w0, w1, w2, w3, ..] = words;
+                        let events = [w0, w1, w2, w3];
                         self.fold_compute_records(&events);
                         for (w, &mask) in events.iter().enumerate() {
                             let mut bits = mask;
@@ -5471,38 +6213,13 @@ impl Firmware {
                                 lagging |= self.retire_qid_hardirq(ev, gpu_ts);
                             }
                         }
-                    } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_TVB_GROW {
-                        let w0 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[0]));
-                        let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
-                        let w2 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[2]));
-                        let w3 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[3]));
-                        let w4 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[4]));
-                        let w5 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[5]));
-                        let req = TvbGrowReq {
-                            vm_slot: w0 as i32,
-                            buffer_slot: w1,
-                            counter: w2,
-                            subpipe: w3,
-                            halt_count: u64::from(w4) | (u64::from(w5) << 32),
-                        };
-                        {
-                            let mut q = self.sksm_tvb_queue.lock();
-                            let next_head = (q.head + 1) & 31;
-                            if next_head != q.tail {
-                                let idx = q.head;
-                                q.ring[idx] = req;
-                                q.head = next_head;
-                            }
-                        }
+                    } else if !classic && tag == abi::EVENT_TAG_TVB_GROW {
                         let w = self.sksm_event_work.load(Ordering::Acquire) as usize
                             as *mut shim::WorkCtx;
                         let _ = shim::work_queue(w);
-                    } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_CTX_KILLED {
+                    } else if !classic && tag == abi::EVENT_TAG_CTX_KILLED {
                         /* ContextKill (0x29) acknowledgement from firmware: record cookie(s) for quarantine reclaim. */
-                        let w0 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[0]));
-                        let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
-                        let w2 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[2]));
-                        let w3 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[3]));
+                        let [w0, w1, w2, w3, ..] = words;
                         let c0 = u64::from(w0) | (u64::from(w1) << 32);
                         let c1 = u64::from(w2) | (u64::from(w3) << 32);
                         {
@@ -5520,17 +6237,10 @@ impl Firmware {
                         let w = self.sksm_event_work.load(Ordering::Acquire) as usize
                             as *mut shim::WorkCtx;
                         let _ = shim::work_queue(w);
-                    } else if !self.spec.is_classic() && tag == abi::EVENT_TAG_FAULT {
-                        let mut words = [0u32; 17];
-                        for (i, w) in words.iter_mut().enumerate() {
-                            *w = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[i]));
-                        }
+                    } else if !classic && tag == abi::EVENT_TAG_FAULT {
                         self.sksm_event7_hardirq(&words, gpu_ts);
                     } else if tag == abi::EVENT_TAG_RESTART {
-                        let w0 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[0]));
-                        let w1 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[1]));
-                        let w2 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[2]));
-                        let w3 = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[3]));
+                        let [w0, w1, w2, w3, ..] = words;
                         /* A firmware that powers the GPU off while idle has its registers read
                          * only while the handoff page says it is powered (stock
                          * g16/boot.rs:530-547 `while_powered`, for `fault_scan`). */
@@ -5607,11 +6317,6 @@ impl Firmware {
                          * kinds 1 and 4, logs any other in full and fail-stops
                          * (g16/event.rs:273-292, g16/poll.rs:232-235): no recovery is started for
                          * it. */
-                        let mut words = [0u32; 17];
-                        for (i, w) in words.iter_mut().enumerate() {
-                            *w = u32::from_le(core::ptr::read_volatile(&raw const (*rec).words[i]));
-                        }
-                        let classic = self.spec.is_classic();
                         if !self.raw_dev.is_null() && (classic || self.allow_fw_event_log()) {
                             let dev: &kernel::device::Device =
                                 kernel::device::Device::from_raw(self.raw_dev);
@@ -5627,13 +6332,11 @@ impl Firmware {
                             self.fail_stop("unexpected firmware event");
                         }
                     }
-                    cons = cons.wrapping_add(1) & 0xff;
                     processed += 1;
                 }
-                if cons != published {
+                if classic && cons != batch_start {
                     core::ptr::write_volatile(&raw mut (*st).consumer, cons.to_le());
                     shim::dsb_sy();
-                    published = cons;
                 }
                 if processed >= 256 {
                     break;
@@ -5652,10 +6355,15 @@ impl Firmware {
     }
 
     fn finish_event_pass_hardirq(&self) {
-        /* Drain every firmware role's trace ring and stats ring once per event pass, as stock
-         * does (g17/runtime/events.rs:385-400, g17/channel.rs:301-373): leaving the trace rings
-         * undrained can fill them and trigger repeated secondary ASC notifications. */
-        if !self.stats_draining.swap(true, Ordering::Acquire) {
+        /* Throttle trace/stats/MMIO (`sgx + 0xe01000`) drains to 20 ms (matching stock
+         * `REPORT_DRAIN_NS`, g17/runtime/events.rs:20-21) while still keeping the rings drained. */
+        const REPORT_DRAIN_NS: u64 = 20_000_000;
+        let now_ns = crate::fence::now_ns();
+        let last_drain = self.last_report_drain_ns.load(Ordering::Relaxed);
+        if (last_drain == 0 || now_ns.saturating_sub(last_drain) >= REPORT_DRAIN_NS)
+            && !self.stats_draining.swap(true, Ordering::Acquire)
+        {
+            self.last_report_drain_ns.store(now_ns, Ordering::Relaxed);
             for ptr in [&self.trace_state_ptr, &self.sec_trace_state_ptr] {
                 let st = ptr.load(Ordering::Acquire) as usize as *mut FwRingState;
                 if !st.is_null() {
@@ -5735,6 +6443,16 @@ impl Firmware {
         }
     }
 
+    /// Capacity-derived `uclamp_min` floor for blocking syncobj waits (`top_cpu_util_min`).
+    pub(crate) fn wait_util_min(&self) -> u32 {
+        self.wait_util_min
+    }
+
+    /// Capacity-derived `uclamp_min` floor for `aurora_backlog` kthreads (`backlog_cpu_util_min`).
+    pub(crate) fn backlog_util_min(&self) -> u32 {
+        self.backlog_util_min
+    }
+
     /// Temporary uclamp capacity hint `(util_min, duration_ms)` for blocking syncobj waits on
     /// active refill-bound or GPU-bound streams (stock `Feed::wait_hint`, g17/feed.rs:670-682).
     pub(crate) fn syncobj_wait_hint(&self) -> Option<(u32, u32)> {
@@ -5742,7 +6460,7 @@ impl Firmware {
         if (self.feed.wanted(now) && self.feed_applied.load(Ordering::Relaxed))
             || self.feed.bound(now)
         {
-            Some((512, 20))
+            Some((self.wait_util_min, 20))
         } else {
             None
         }
@@ -5966,7 +6684,7 @@ impl Firmware {
                 /* Work the stamp cell shows finished retires first; the named command fails
                  * only if it is one this queue has pending, and only then is its VM faulted. */
                 // SAFETY: as in `retire_qid_hardirq`.
-                let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+                let hw_stamp = unsafe { Self::read_user_stamp(ent) };
                 ent.slot.retire_hardirq(hw_stamp, gpu_ts);
                 if ent.slot.fail_entry(u64::from(stamp / 0x100), EIO) {
                     ent.slot.note_fault_hardirq(
@@ -6303,6 +7021,28 @@ impl Firmware {
     /// overwritten (stock `Rings::publish_control`). Returns the producer after the record:
     /// firmware has consumed it once its consumer passed that.
     fn sksm_devctl_post(&self, asserts_power: bool, fill: impl FnOnce(&mut [u8])) -> Result<u32> {
+        self.sksm_devctl_post_seq(asserts_power, fill)
+            .map(|(next, _)| next)
+    }
+
+    /// Capture the absolute sequence under the producer lock, before another post can race us.
+    fn sksm_devctl_post_seq(
+        &self,
+        asserts_power: bool,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<(u32, u64)> {
+        self.sksm_devctl_try_post(asserts_power, |r| {
+            fill(r);
+            Ok(())
+        })
+    }
+
+    /// A fallible fill can discard a stale request without advancing the producer.
+    fn sksm_devctl_try_post(
+        &self,
+        asserts_power: bool,
+        fill: impl FnOnce(&mut [u8]) -> Result,
+    ) -> Result<(u32, u64)> {
         if !self.is_healthy() {
             return Err(EIO);
         }
@@ -6331,7 +7071,7 @@ impl Firmware {
                 let slice =
                     core::slice::from_raw_parts_mut(rec, core::mem::size_of::<FwDevctlRec>());
                 slice.fill(0);
-                fill(slice);
+                fill(slice)?;
                 shim::clean_range(rec, core::mem::size_of::<FwDevctlRec>());
                 if asserts_power {
                     self.inc_sksm_power_assert_tally();
@@ -6342,7 +7082,7 @@ impl Firmware {
                 core::ptr::write_volatile(&raw mut (*ctrl_st).producer, next.to_le());
                 shim::clean_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
             }
-            next
+            (next, posted)
         };
         // SAFETY: `rtk.ptr` is kept live by `RtkGuard` until after this call returns.
         to_result(unsafe {
@@ -6381,22 +7121,31 @@ impl Firmware {
     /// it got through the ring, which it consumes in order (stock `control_witnessed`,
     /// g17/channel.rs:25-55).
     pub(crate) fn sksm_control_witnessed(&self) -> u64 {
+        self.control_progress().0
+    }
+
+    /// Consumed DevCtl records and the last confirmed scheduler release, in the
+    /// same absolute sequence space and sampled under the producer lock.
+    fn control_progress(&self) -> (u64, u64) {
         let ctrl_st = {
             let store = self.init_store.lock();
             match store.as_ref() {
                 Some(owned) => owned.data.pri_ctrl_state,
-                None => return 0,
+                None => return (0, 0),
             }
         };
         if ctrl_st.is_null() {
-            return 0;
+            return (0, 0);
         }
         let tx = self.sksm_tx.lock();
         shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
         // SAFETY: `ctrl_st` is a valid device-lifetime `FwRingState`.
         let cons =
             unsafe { u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_st).consumer)) };
-        devctl_witnessed(tx.devctl_prod, cons, tx.devctl_posted)
+        (
+            devctl_witnessed(tx.devctl_prod, cons, tx.devctl_posted),
+            tx.control_released,
+        )
     }
 
     /// A QoS ID for a new SKSM context (`SksmQos::acquire_id`).
@@ -6500,16 +7249,45 @@ impl Firmware {
         }
     }
 
+    /// Normal IRQ and rescan retirement. Fault and stopped-queue settlement
+    /// have their own evidence and continue to use the single stamp.
+    fn completion_stamp(ent: &SlotEntry) -> u64 {
+        let fs = ent.user_stamp_cpu as *mut u8;
+        // Only M5 render registrations watch a tiling cell on SKSM.
+        let ta = ent
+            .watch
+            .as_ref()
+            .filter(|w| w.sksm.is_some())
+            .map_or(0, |w| w.tiling_stamp_cpu);
+        if ta == 0 {
+            // SAFETY: the slots lock pins the registered cell.
+            return unsafe { Self::read_user_stamp(ent) };
+        }
+        // SAFETY: both aligned WC cells live until unregister under the same lock.
+        let (fs, ta) = unsafe {
+            (
+                u32::from_le(core::ptr::read_volatile(fs.cast::<u32>())),
+                u32::from_le(core::ptr::read_volatile(ta as *const u32)),
+            )
+        };
+        crate::fence::m5_render_stamp(ta, fs, ent.slot.retired_lockless())
+    }
+
     /// The completion stamp in a pipe's `user_stamp` cell (24 bits, `stamp * 0x100` on the wire).
     ///
     /// # Safety
-    /// `p` must point to a live `user_stamp` cell of at least 64 bytes.
-    unsafe fn read_user_stamp(p: *mut u8) -> u64 {
+    /// The registration must still pin its stamp cell.
+    unsafe fn read_user_stamp(ent: &SlotEntry) -> u64 {
+        let p = ent.user_stamp_cpu as *mut u8;
         /* Every stamp cell is write-combined (SKSM support pages, Classic queue graphs), read as
          * stock reads a user stamp (g16/graph.rs:131; g17/port.rs:1022-1028). */
         // SAFETY: the caller guarantees `p` is a live `user_stamp` cell.
         let raw = u32::from_le(unsafe { core::ptr::read_volatile(p.cast::<u32>()) });
-        u64::from(raw / 0x100)
+        if ent.m5_compute {
+            crate::fence::m5_compute_stamp(raw, ent.slot.retired_lockless())
+        } else {
+            u64::from(raw / 0x100)
+        }
     }
 
     /// Hand every compute completion record firmware appended since the last walk to the slot
@@ -6537,6 +7315,7 @@ impl Firmware {
             return;
         }
         let slots = self.slots.lock();
+        core::sync::atomic::fence(Ordering::Acquire);
         for i in 0..COMP_UNFINISHED {
             let Some(at) = scan.unfinished[i] else {
                 continue;
@@ -6571,7 +7350,7 @@ impl Firmware {
                     .and_then(Option::as_ref)
                     .is_some_and(|ent| {
                         // SAFETY: as in `retire_qid_hardirq`.
-                        let hw = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+                        let hw = unsafe { Self::read_user_stamp(ent) };
                         ent.slot.awaits_compute_record(hw)
                     })
             })
@@ -6581,6 +7360,7 @@ impl Firmware {
             return;
         }
         scan.resynced_at = now;
+        core::sync::atomic::fence(Ordering::Acquire);
         let mut newest: Option<(usize, u64)> = None;
         for at in 0..COMP_RECORDS {
             let (control, start, end) = Self::compute_record(ring, at);
@@ -6601,11 +7381,12 @@ impl Firmware {
     }
 
     /// Compute completion record `at` of `ring`: its control word and `[start, end]` ticks.
+    /// `comp_ring0` is cache-coherent DMA (`asahi/g17/initdata.rs:1308`), ordered by the
+    /// `Acquire` fence at the start of `fold_compute_records`.
     fn compute_record(ring: *mut u8, at: usize) -> (u64, u64, u64) {
         // SAFETY: `at < COMP_RECORDS`; the ring is a device-lifetime object of `COMP_RECORDS`
         // records.
         let rec = unsafe { ring.add(at * COMP_RECORD_BYTES) };
-        shim::flush_inval_range(rec, COMP_RECORD_BYTES);
         // SAFETY: `word < 8` of the record above.
         let read = |word: usize| unsafe {
             u64::from_le(core::ptr::read_volatile(rec.cast::<u64>().add(word)))
@@ -6634,12 +7415,9 @@ impl Firmware {
         }
         let slots = self.slots.lock();
         let lagging = slots[ev as usize].as_ref().is_some_and(|ent| {
-            let stamp = ent.user_stamp_cpu as *mut u8;
-            // SAFETY: a registered `user_stamp_cpu` is the pipe's or graph's live stamp cell; it
-            // outlives the registration.
-            let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
+            let hw_stamp = Self::completion_stamp(ent);
             let now_ns = crate::fence::now_ns();
-            ent.slot.note_event(now_ns);
+            ent.slot.request_rescan(now_ns);
             let asid = ent.asid;
             ent.slot
                 .retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
@@ -6648,8 +7426,7 @@ impl Firmware {
             if self.spec.is_classic() {
                 return false;
             }
-            // SAFETY: as above.
-            let now = unsafe { Self::read_user_stamp(stamp) };
+            let now = Self::completion_stamp(ent);
             ent.slot.needs_rescan(now, now_ns)
         });
         let drained =
@@ -6669,6 +7446,29 @@ impl Firmware {
             self.m5_last_busy
                 .store(shim::timer_counter(), Ordering::Relaxed);
             shim::delayed_work_arm(self.m5_idle_work(), M5_GATING_IDLE_MS);
+        }
+        self.note_m5_thermal_activity();
+    }
+
+    #[inline]
+    fn note_m5_thermal_activity(&self) {
+        if !self.spec.is_m5_family() || !self.is_healthy() {
+            return;
+        }
+        self.m5_thermal_active.store(true, Ordering::Relaxed);
+        if !self.m5_thermal_armed.swap(true, Ordering::AcqRel) {
+            shim::delayed_work_arm(self.m5_thermal_work(), M5_THERMAL_PERIOD_MS);
+        }
+    }
+
+    /// An isolated render in a refill-bound stream has no following kick
+    /// to prompt another IRQ. Give its fragment stamp the normal bounded
+    /// rescan window from publication, even if the mailbox is still quiet.
+    pub(crate) fn probe_render_stamp(&self, slot: &StampSlot) {
+        let now = crate::fence::now_ns();
+        if self.feed.wanted(now) && !slot.sustained() {
+            slot.request_rescan(now);
+            shim::hrtimer_arm(self.stamp_rescan());
         }
     }
 
@@ -6692,9 +7492,7 @@ impl Firmware {
         let mut lagging = false;
         let mut retired = 0;
         for ent in slots.iter().flatten() {
-            let stamp = ent.user_stamp_cpu as *mut u8;
-            // SAFETY: as in `retire_qid_hardirq`, under `slots`.
-            let hw_stamp = unsafe { Self::read_user_stamp(stamp) };
+            let hw_stamp = Self::completion_stamp(ent);
             if !ent.slot.needs_rescan(hw_stamp, now_ns) {
                 continue;
             }
@@ -6704,13 +7502,13 @@ impl Firmware {
                 .retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
                     self.feed.note(asid, start, end, now_ns);
                 });
-            // SAFETY: as above.
-            let now = unsafe { Self::read_user_stamp(stamp) };
+            let now = Self::completion_stamp(ent);
             lagging |= ent.slot.needs_rescan(now, now_ns);
         }
         drop(slots);
         if retired != 0 {
             self.note_m5_busy();
+            self.progress.notify();
             self.sweep_quarantine_soon();
             self.maybe_queue_feed_work();
         }
@@ -6841,6 +7639,162 @@ impl Firmware {
         self.m5_idle_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx
     }
 
+    fn m5_thermal_work(&self) -> *mut shim::DelayedWorkCtx {
+        self.m5_thermal_work.load(Ordering::Acquire) as usize as *mut shim::DelayedWorkCtx
+    }
+
+    fn publish_m5_power_budget(&self, budget_mw: u32) {
+        let pol = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
+        if pol.is_null() {
+            return;
+        }
+        // SAFETY: `sksm_policy_cpu` is a live 0x4000-byte RegionC mapping (`0x88 + 4 <= 0x4000`).
+        unsafe {
+            let p = pol.add(M5_REGION_C_POWER_BUDGET);
+            core::ptr::write_volatile(p.cast::<u32>(), budget_mw.to_le());
+            shim::clean_range(p, 4);
+        }
+    }
+
+    fn release_m5_thermal_outputs(&self) {
+        let mut st = self.m5_thermal.lock();
+        st.active = false;
+        st.prev_temp_mc = None;
+        if st.max_mw != 0 && (st.budget_mw != st.max_mw || st.unpublished) {
+            self.publish_m5_power_budget(st.max_mw);
+            st.budget_mw = st.max_mw;
+            st.unpublished = false;
+        }
+        if st.fans_active && shim::fans_request(core::ptr::null_mut(), 0, 0) >= 0 {
+            st.fans_active = false;
+        }
+        drop(st);
+        let clpc = self.clpc_ctx.lock().clone();
+        if let Some(clpc) = clpc {
+            shim::clpc_set_power_mw(clpc.raw(), 0);
+        }
+    }
+
+    fn run_m5_thermal_tick(&self) {
+        if !self.spec.is_m5_family() {
+            return;
+        }
+        if !self.is_healthy() {
+            self.m5_thermal_armed.store(false, Ordering::Release);
+            self.release_m5_thermal_outputs();
+            return;
+        }
+        let pol = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
+        let bundle = self.sksm_bundle_cpu.load(Ordering::Acquire) as usize as *mut u8;
+        if pol.is_null() || bundle.is_null() {
+            self.m5_thermal_armed.store(false, Ordering::Release);
+            return;
+        }
+        let now_ns = crate::fence::now_ns();
+        if self.m5_thermal_active.swap(false, Ordering::AcqRel) {
+            self.m5_thermal_last_activity_ns
+                .store(now_ns, Ordering::Relaxed);
+        }
+        let last = self.m5_thermal_last_activity_ns.load(Ordering::Relaxed);
+        let idle = last == 0 || now_ns.saturating_sub(last) >= M5_THERMAL_IDLE_NS;
+        // SAFETY: `pol` is 0x4000 bytes (`0x88 + 4`) and coherent WB `bundle` is 0x34000 bytes
+        // (`0x5380 + 0xad4 + 4 <= 0x34000`).
+        let (live_budget, power_mw, clamped) = unsafe {
+            let live_budget = u32::from_le(core::ptr::read_volatile(
+                pol.add(M5_REGION_C_POWER_BUDGET).cast::<u32>(),
+            ));
+            let base = bundle.add(M5_BUNDLE_POLICY_OFF);
+            let power_mw = u32::from_le(core::ptr::read_volatile(
+                base.add(M5_POLICY_GPU_POWER).cast::<u32>(),
+            ));
+            let mask = u32::from_le(core::ptr::read_volatile(
+                base.add(M5_POLICY_LIMITER_MASK).cast::<u32>(),
+            ));
+            let limit = u32::from_le(core::ptr::read_volatile(
+                base.add(M5_POLICY_LIMITER_LIMIT).cast::<u32>(),
+            ));
+            let clamped = (mask & M5_LIMITER_EMERGENCY) != 0 && limit <= M5_LIMITER_FLOOR;
+            (live_budget, power_mw, clamped)
+        };
+        let target_mc = if idle {
+            None
+        } else {
+            shim::zone_passive(c"macsmc_soc_die")
+        };
+        let clpc = self.clpc_ctx.lock().clone();
+        let cap_mw = if let Some(ref clpc) = clpc {
+            shim::clpc_set_power_mw(clpc.raw(), if idle { 0 } else { power_mw });
+            if target_mc.is_some() {
+                shim::clpc_power_cap(clpc.raw())
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let temp_mc = target_mc.and_then(|_| m5_hotspot_temp_mc());
+        let mut st = self.m5_thermal.lock();
+        let (pub_budget, fan_req) = st.step(
+            target_mc,
+            live_budget,
+            self.spec.max_power_budget,
+            power_mw,
+            clamped,
+            cap_mw,
+            temp_mc,
+            idle,
+            now_ns,
+        );
+        if let Some(budget_mw) = pub_budget {
+            self.publish_m5_power_budget(budget_mw);
+        }
+        if let Some(permille) = fan_req {
+            let step = if permille != 0 && st.fans_active {
+                M5_FAN_STEP_RPM
+            } else {
+                0
+            };
+            let ret = shim::fans_request(core::ptr::null_mut(), permille, step);
+            if ret >= 0 {
+                st.fans_active = permille != 0;
+            } else if permille != 0 {
+                // Multi-fan requests can fail partway after taking earlier fans manual;
+                // immediately hand all fans back to SMC auto control.
+                let rb = shim::fans_request(core::ptr::null_mut(), 0, 0);
+                st.fans_active = rb < 0;
+            }
+        }
+        let rearm = !idle || st.fans_active || (st.max_mw != 0 && st.budget_mw != st.max_mw);
+        drop(st);
+        if !self.is_healthy() {
+            self.m5_thermal_armed.store(false, Ordering::Release);
+            self.release_m5_thermal_outputs();
+            return;
+        }
+        if rearm {
+            shim::delayed_work_arm(self.m5_thermal_work(), M5_THERMAL_PERIOD_MS);
+        } else {
+            self.m5_thermal_armed.store(false, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if self.m5_thermal_active.load(Ordering::Acquire)
+                && self.is_healthy()
+                && !self.m5_thermal_armed.swap(true, Ordering::AcqRel)
+            {
+                shim::delayed_work_arm(self.m5_thermal_work(), M5_THERMAL_PERIOD_MS);
+            }
+        }
+    }
+
+    fn stop_m5_thermal(&self) {
+        if !self.spec.is_m5_family() {
+            return;
+        }
+        shim::delayed_work_cancel(self.m5_thermal_work());
+        self.m5_thermal_active.store(false, Ordering::Release);
+        self.m5_thermal_armed.store(false, Ordering::Release);
+        self.release_m5_thermal_outputs();
+    }
+
     /// Let the M5 cores power-gate again once nothing has run for `M5_GATING_IDLE_MS`: stock
     /// holds `G17_GATING_HOLD` from a work submission until its idle check finds the GPU idle
     /// for `IDLE_HOLD_NS` (g17/mod.rs:1228-1250 `idle_check`, g17/power.rs:9 and :218), then
@@ -6893,7 +7847,7 @@ impl Firmware {
             return;
         };
         // SAFETY: as in `retire_qid_hardirq`; the caller still holds the pipe or graph.
-        let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+        let hw_stamp = unsafe { Self::read_user_stamp(&ent) };
         ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
         ent.slot.abort_all(ECANCELED);
         ent.slot.drain_retired_timestamps();
@@ -7195,12 +8149,15 @@ impl Firmware {
         Ok(())
     }
 
-    /// Write one 0x18-byte `SksmWorkSlot` at producer `prod` of `ring`, in the write-combined
-    /// bundle: `publish_work_prod` orders it before the producer.
+    /// Write one slot. On M5 clean each slot separately, including a pair
+    /// straddling the ring end. The first DSB in `publish_work_prod` completes
+    /// the cleans before firmware can see the new producer.
     ///
     /// # Safety
     /// `ring` is a live 256-slot SKSM work ring and `prod < 256`.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn write_work_slot(
+        &self,
         ring: *mut SksmWorkSlot,
         prod: u32,
         queue_va: u64,
@@ -7218,6 +8175,9 @@ impl Firmware {
             core::ptr::write_volatile(&raw mut (*slot).items_end, items_end.to_le());
             core::ptr::write_volatile(&raw mut (*slot).qid, qid as u8);
             core::ptr::write_volatile(&raw mut (*slot).first, u8::from(first));
+            if self.spec.is_m5_family() {
+                shim::clean_range_nodsb(slot.cast(), core::mem::size_of::<SksmWorkSlot>());
+            }
         }
     }
 
@@ -7249,7 +8209,7 @@ impl Firmware {
         let prod = tx.work_prod[ch] & 0xff;
         // SAFETY: `try_reserve` checked the ring; `prod < 256`.
         unsafe {
-            Self::write_work_slot(
+            self.write_work_slot(
                 tx.work_rings[ch],
                 prod,
                 queue_va,
@@ -7286,8 +8246,8 @@ impl Firmware {
         let p_ta = tx.work_prod[ch_ta] & 0xff;
         // SAFETY: `try_reserve` checked both rings; `p_fs, p_ta < 256`.
         unsafe {
-            Self::write_work_slot(tx.work_rings[ch_fs], p_fs, fs_qva, 1, fs_qid, fs_end, first);
-            Self::write_work_slot(tx.work_rings[ch_ta], p_ta, ta_qva, 0, ta_qid, ta_end, first);
+            self.write_work_slot(tx.work_rings[ch_fs], p_fs, fs_qva, 1, fs_qid, fs_end, first);
+            self.write_work_slot(tx.work_rings[ch_ta], p_ta, ta_qva, 0, ta_qid, ta_end, first);
         }
         if self.spec.is_m5_family() {
             self.service_m5_power_cap(false);
@@ -7317,8 +8277,8 @@ impl Firmware {
         let p1 = (p0 + 1) & 0xff;
         // SAFETY: `try_reserve` checked the ring; `p0, p1 < 256`.
         unsafe {
-            Self::write_work_slot(tx.work_rings[ch], p0, fs_qva, 2, fs_qid, fs_end, first);
-            Self::write_work_slot(tx.work_rings[ch], p1, ta_qva, 2, ta_qid, ta_end, first);
+            self.write_work_slot(tx.work_rings[ch], p0, fs_qva, 2, fs_qid, fs_end, first);
+            self.write_work_slot(tx.work_rings[ch], p1, ta_qva, 2, ta_qid, ta_end, first);
         }
         self.service_m5_power_cap(false);
         Self::publish_work_prod(&mut tx, ch, (p0 + 2) & 0xff);
@@ -7328,11 +8288,17 @@ impl Firmware {
     pub(crate) fn set_clpc_ctx(&self, ctx: Option<Arc<shim::ClpcGuard>>) {
         let prev = {
             let mut slot = self.clpc_ctx.lock();
-            core::mem::replace(&mut *slot, ctx.clone())
+            core::mem::replace(&mut *slot, ctx)
         };
         if let Some(prev) = prev {
+            shim::clpc_set_power_mw(prev.raw(), 0);
             shim::clpc_set_effort(prev.raw(), core::ptr::null_mut());
         }
+        self.restore_clpc_effort();
+    }
+
+    fn restore_clpc_effort(&self) {
+        let ctx = self.clpc_ctx.lock().clone();
         if let Some(cur) = ctx {
             if !self.spec.is_classic() {
                 let pol = self.sksm_policy_cpu.load(Ordering::Acquire) as usize as *mut u8;
@@ -7365,6 +8331,7 @@ impl Firmware {
         if let Some(clpc) = guard {
             shim::clpc_poke(clpc.raw());
         }
+        self.note_m5_thermal_activity();
     }
 
     /// Apply or restore CLPC's low-power GPU cap on M5 (`drm/asahi` `d66564acbf5f`, `#5738`).
@@ -7382,7 +8349,7 @@ impl Firmware {
                 slot.as_ref().cloned()
             };
             match guard {
-                Some(clpc) => shim::clpc_power_cap(clpc.raw().cast_const()),
+                Some(clpc) => shim::clpc_power_cap(clpc.raw()),
                 None => 0,
             }
         };
@@ -7456,34 +8423,72 @@ impl Firmware {
                     core::hint::spin_loop();
                     continue;
                 }
-                let w0 = u64::from(u32::from_le(core::ptr::read_volatile(
-                    base.add(off_hist).cast::<u32>(),
-                )));
-                let w1 = u64::from(u32::from_le(core::ptr::read_volatile(
-                    base.add(off_hist + 4).cast::<u32>(),
-                )));
-                let w2 = u64::from(u32::from_le(core::ptr::read_volatile(
-                    base.add(off_hist + 8).cast::<u32>(),
-                )));
-                let w3 = u64::from(u32::from_le(core::ptr::read_volatile(
-                    base.add(off_hist + 12).cast::<u32>(),
-                )));
-                core::sync::atomic::fence(Ordering::Acquire);
-                let g1 = u32::from_le(core::ptr::read_volatile(base.add(off_gen).cast::<u32>()));
-                if g0 != g1 {
-                    core::hint::spin_loop();
-                    continue;
-                }
-                let period = w0 | (w1 << 32);
-                let count = w2 | (w3 << 32);
-                if period == 0 || count == 0 || count > 256 {
+                let cached = {
+                    let s0 = self.m5_hist_seq.load(Ordering::Acquire);
+                    if s0 != 0 && (s0 & 1) == 0 {
+                        let gen = self.m5_hist_gen.load(Ordering::Relaxed);
+                        let period = self.m5_hist_period.load(Ordering::Relaxed);
+                        let count = self.m5_hist_count.load(Ordering::Relaxed);
+                        core::sync::atomic::fence(Ordering::Acquire);
+                        let s1 = self.m5_hist_seq.load(Ordering::Relaxed);
+                        (s0 == s1 && gen == g0).then_some((period, count))
+                    } else {
+                        None
+                    }
+                };
+                let (period, count) = match cached {
+                    Some(geom) => geom,
+                    None => {
+                        let w0 = u64::from(u32::from_le(core::ptr::read_volatile(
+                            base.add(off_hist).cast::<u32>(),
+                        )));
+                        let w1 = u64::from(u32::from_le(core::ptr::read_volatile(
+                            base.add(off_hist + 4).cast::<u32>(),
+                        )));
+                        let w2 = u64::from(u32::from_le(core::ptr::read_volatile(
+                            base.add(off_hist + 8).cast::<u32>(),
+                        )));
+                        let w3 = u64::from(u32::from_le(core::ptr::read_volatile(
+                            base.add(off_hist + 12).cast::<u32>(),
+                        )));
+                        core::sync::atomic::fence(Ordering::Acquire);
+                        let g1 = u32::from_le(core::ptr::read_volatile(
+                            base.add(off_gen).cast::<u32>(),
+                        ));
+                        if g0 != g1 {
+                            core::hint::spin_loop();
+                            continue;
+                        }
+                        let period = w0 | (w1 << 32);
+                        let count = w2 | (w3 << 32);
+                        let seq = self.m5_hist_seq.load(Ordering::Relaxed);
+                        if (seq & 1) == 0
+                            && self
+                                .m5_hist_seq
+                                .compare_exchange(
+                                    seq,
+                                    seq.wrapping_add(1),
+                                    Ordering::Acquire,
+                                    Ordering::Relaxed,
+                                )
+                                .is_ok()
+                        {
+                            core::sync::atomic::fence(Ordering::Release);
+                            self.m5_hist_gen.store(g0, Ordering::Relaxed);
+                            self.m5_hist_period.store(period, Ordering::Relaxed);
+                            self.m5_hist_count.store(count, Ordering::Relaxed);
+                            let next = seq.wrapping_add(2);
+                            self.m5_hist_seq
+                                .store(if next == 0 { 2 } else { next }, Ordering::Release);
+                        }
+                        (period, count)
+                    }
+                };
+                let Some(idx) =
+                    m5_history_slot(shim::timer_counter(), shim::timer_freq(), period, count)
+                else {
                     return;
-                }
-                let ticks = shim::timer_counter();
-                let idx = ((ticks % period) / 25_000) as usize;
-                if idx >= count as usize {
-                    return;
-                }
+                };
                 let slot_ptr = base.add(off_slots + idx);
                 let nv = core::ptr::read_volatile(slot_ptr).wrapping_add(submissions);
                 core::ptr::write_volatile(slot_ptr, nv);
@@ -7991,12 +8996,32 @@ impl Firmware {
         size: usize,
         gpu_accessible: bool,
     ) -> Result<FwObj> {
-        let pte = if gpu_accessible {
-            PTE_GPU_FW_SHARED_RW
-        } else {
-            PTE_FW_SHARED_RW
-        };
-        self.pool.alloc_raw_wc(size, pte, false)
+        self.pool
+            .alloc_raw_wc(size, fw_obj_wc_pte(gpu_accessible), false)
+    }
+
+    /// A WriteCombined firmware object that firmware reads through a cached mapping
+    /// (`PTE_FW_CACHED_RW`), without the table sync (`alloc_fw_obj_nosync`). Host stores go to
+    /// memory; firmware-cached lines are not coherent with dirty firmware writes, so it is only
+    /// for records the host alone writes and rewrites only once firmware consumed their last use,
+    /// as stock maps its M5 compute configuration records (`CpuMap::WriteCombined` with a
+    /// firmware-cached prefix, g17/queue/compute.rs:363-370, g17/object.rs:1336).
+    ///
+    /// Tagged with [`CachedFamily::Descriptor`] so dropping it while firmware is running retains
+    /// its TTB1 mapping and backing pages in `FwPool` until firmware stops, falling back to an
+    /// uncached mapping if the bounded cached budget is exhausted.
+    pub(crate) fn alloc_fw_obj_wc_fw_cached_nosync(&self, size: usize) -> Result<FwObj> {
+        let family = CachedFamily::Descriptor;
+        if !self.pool.try_reserve_cached(family, size) {
+            self.pool.inner.lock().stats.allocated(family, false);
+            return self.alloc_fw_obj_wc_nosync(size, false);
+        }
+        let obj = self
+            .pool
+            .alloc_raw_wc_with(size, family, false, |_| FW_OBJ_WC_FW_CACHED_PTE)
+            .inspect_err(|_| self.pool.unreserve_cached(family, size))?;
+        self.pool.inner.lock().stats.allocated(family, true);
+        Ok(obj)
     }
 
     /// Allocate a 48 KiB `SksmContext` object (page 0 scheduler, page 1 WorkNodes, page 2
@@ -8008,26 +9033,53 @@ impl Firmware {
         if self.spec.is_m5_family() || self.spec.is_classic() {
             return self.alloc_fw_obj_wc_nosync(SKSM_CTX_SIZE, false);
         }
-        if let Some(page) = self.pool.take_cached_ctx(self.sksm_control_witnessed()) {
-            return Ok(page);
+        let witnessed = self.sksm_control_witnessed();
+        let entry = self.pool.inner.lock().take_ctx(witnessed);
+        if let Some(entry) = entry {
+            return Ok(self.pool.reuse(entry));
         }
-        if !self.pool.try_reserve_cached(true, SKSM_CTX_SIZE) {
-            self.pool.inner.lock().stats.allocated(true, false);
+        let family = CachedFamily::Context;
+        if !self.pool.try_reserve_cached(family, SKSM_CTX_SIZE) {
+            self.pool.inner.lock().stats.allocated(family, false);
             return self.alloc_fw_obj_wc_nosync(SKSM_CTX_SIZE, false);
         }
-        let mut page = self
+        let page = self
             .pool
-            .alloc_raw_wc_with(SKSM_CTX_SIZE, true, false, |pg| {
+            .alloc_raw_wc_with(SKSM_CTX_SIZE, family, false, |pg| {
                 if pg == 1 {
                     PTE_FW_CACHED_RW
                 } else {
                     PTE_FW_SHARED_RW
                 }
             })
-            .inspect_err(|_| self.pool.unreserve_cached(true, SKSM_CTX_SIZE))?;
-        page.fw_cached_is_ctx = true;
-        self.pool.inner.lock().stats.allocated(true, true);
+            .inspect_err(|_| self.pool.unreserve_cached(family, SKSM_CTX_SIZE))?;
+        self.pool.inner.lock().stats.allocated(family, true);
         Ok(page)
+    }
+
+    /// On G17P the host never rewrites the two published QueueRecord pages. Pointer blocks,
+    /// the list head and the item rings share the uncached tail.
+    pub(crate) fn alloc_render_queues_nosync(&self) -> Result<FwObj> {
+        let size = SKSM_RENDER_QUEUE_SIZE;
+        if render_queue_pte(self.spec, 0) == PTE_FW_SHARED_RW {
+            return self.alloc_fw_obj_wc_nosync(size, false);
+        }
+        let (witnessed, released) = self.control_progress();
+        let entry = self.pool.inner.lock().take_qrec(witnessed, released);
+        if let Some(entry) = entry {
+            return Ok(self.pool.reuse(entry));
+        }
+        let family = CachedFamily::Qrec;
+        if !self.pool.try_reserve_cached(family, size) {
+            self.pool.inner.lock().stats.allocated(family, false);
+            return self.alloc_fw_obj_wc_nosync(size, false);
+        }
+        let obj = self
+            .pool
+            .alloc_raw_wc_with(size, family, false, |pg| render_queue_pte(self.spec, pg))
+            .inspect_err(|_| self.pool.unreserve_cached(family, size))?;
+        self.pool.inner.lock().stats.allocated(family, true);
+        Ok(obj)
     }
 
     /// A WriteCombined firmware object mapped in TTB1 (firmware-cached when `fw_cached` is true
@@ -8043,17 +9095,18 @@ impl Firmware {
         if !fw_cached {
             return self.alloc_fw_obj_with_lower_wc_nosync(size, lower_gva);
         }
-        if !self.pool.try_reserve_cached(false, size) {
-            self.pool.inner.lock().stats.allocated(false, false);
+        let family = CachedFamily::Descriptor;
+        if !self.pool.try_reserve_cached(family, size) {
+            self.pool.inner.lock().stats.allocated(family, false);
             return self.alloc_fw_obj_with_lower_wc_nosync(size, lower_gva);
         }
         let mut obj = match self
             .pool
-            .alloc_raw_wc_with(size, true, false, |_| PTE_FW_CACHED_RW)
+            .alloc_raw_wc_with(size, family, false, |_| PTE_FW_CACHED_RW)
         {
             Ok(o) => o,
             Err(e) => {
-                self.pool.unreserve_cached(false, size);
+                self.pool.unreserve_cached(family, size);
                 return Err(e);
             }
         };
@@ -8063,13 +9116,13 @@ impl Firmware {
         {
             /* Not yet published (`sync_and_tlbi_fw` has not run), so firmware never observed
              * this TTB1 mapping: unmap/free immediately and return the reserved budget slot. */
-            obj.fw_cached = false;
+            obj.cached = None;
             drop(obj);
-            self.pool.unreserve_cached(false, size);
+            self.pool.unreserve_cached(family, size);
             return Err(e);
         }
         obj.lower_va = lower_gva;
-        self.pool.inner.lock().stats.allocated(false, true);
+        self.pool.inner.lock().stats.allocated(family, true);
         Ok(obj)
     }
 
@@ -8103,33 +9156,116 @@ impl Firmware {
         Ok(obj)
     }
 
-    /// Drain queued SKSM `EVENT_TAG_TVB_GROW` requests and reply `grew = 0` on
-    /// Primary DevCtl so firmware cleanly performs a partial render instead of
-    /// stalling TA forever waiting for host growth.
-    fn run_sksm_tvb_grow(&self) {
-        loop {
-            if !self.is_healthy() {
-                break;
-            }
-            let req = {
+    /// The render QID lease owns this PB index exclusively until graph drop.
+    pub(crate) fn register_tvb(&self, slot: u32, owner: tvb::Owner) {
+        if let Some(pair) = tvb::pair(slot) {
+            let old = self.sksm_tvb_queue.lock().owners[pair].replace(owner);
+            drop(old);
+        }
+    }
+
+    /// Called under the pair's growth mutex, before PB reset, unmap or QID reuse.
+    pub(crate) fn unregister_tvb(&self, slot: u32, token: u64) {
+        if let Some(pair) = tvb::pair(slot) {
+            let old = {
                 let mut q = self.sksm_tvb_queue.lock();
-                if q.head == q.tail {
-                    break;
-                }
-                let idx = q.tail;
-                q.tail = (q.tail + 1) & 31;
-                q.ring[idx]
+                q.owners[pair].take_if(|o| o.token == token)
             };
-            /* `TvbGrowReply` (0x08) counts toward `POWER_ASSERT_TALLY`. */
-            let _ = self.sksm_devctl_post_waiting(true, |r| {
-                put_u32(r, 0x00, abi::DEVCTL_TVB_GROW_REPLY);
-                put_u32(r, 0x04, 0); /* grew = 0 -> clean partial render */
-                put_u32(r, 0x08, req.buffer_slot);
-                put_u32(r, 0x0c, req.vm_slot as u32);
-                put_u32(r, 0x10, req.counter);
-                put_u32(r, 0x14, req.subpipe);
-                put_u64(r, 0x18, req.halt_count);
+            drop(old);
+        }
+    }
+
+    fn tvb_current(&self, req: TvbGrowReq) -> bool {
+        req.current(self.is_healthy(), self.reset_generation())
+    }
+
+    /// Called with the original owner's growth lock held. This excludes removal,
+    /// including a recycle back to the same VM and ASID while allocation slept.
+    fn tvb_bound(&self, req: TvbGrowReq) -> bool {
+        self.sksm_tvb_queue.lock().owner(req).is_some()
+    }
+
+    /// Service both ASCs on one work item. IRQ takes only the registry spinlock.
+    /// Clone references there, then drop it before DRM registration, allocation,
+    /// mapping, or taking the growth mutex. Never acquire a queue lock here.
+    fn run_sksm_tvb_grow(&self) {
+        while self.is_healthy() {
+            let (req, owner) = {
+                let q = self.sksm_tvb_queue.lock();
+                if q.head == q.tail {
+                    return;
+                }
+                let req = q.ring[q.tail];
+                (req, q.owner(req).cloned())
+            };
+            if self.tvb_current(req) {
+                self.reply_tvb(req, owner.as_ref());
+            }
+            if self.sksm_tvb_queue.lock().finish() {
+                self.request_event_pass();
+            }
+        }
+    }
+
+    fn reply_tvb(&self, req: TvbGrowReq, owner: Option<&tvb::Owner>) {
+        let target = self.wedge_target.lock().clone();
+        let ddev = target.as_ref().and_then(|dev| dev.registration_guard());
+        let mut prepared = owner.zip(ddev.as_deref()).and_then(|(o, dev)| {
+            o.prepare(dev, || self.tvb_current(req) && self.tvb_bound(req))
+            .ok()
+        });
+
+        // Lock order: growth -> nonblocking gate -> DevCtl TX -> registry (leaf).
+        // Reserve the reply before mutating the inventory. Full-ring retries drop
+        // all locks and the gate, then recheck the binding and recovery generation.
+        // A refused allocation still gets the original request back with grew = 0.
+        let mut polls = 0;
+        loop {
+            let mut growth = owner.map(|o| o.growth.lock());
+            let Ok(Some(gate)) = self.kick_gate(true) else {
+                // Recovery can wait for publishers, never wait for it under the heap lock.
+                // Never wait on `sleep_paused` here: `stage_a_pause_sksm()` disables
+                // `sksm_event_work` synchronously while `sleep_paused` is set.
+                drop(growth);
+                if !matches!(self.enter_kick_gate_no_sleep_wait(), Ok(Some(_)))
+                    || !self.tvb_current(req)
+                {
+                    return;
+                }
+                continue;
+            };
+            if !self.tvb_current(req) {
+                return;
+            }
+            let mut posted = false;
+            let result = self.sksm_devctl_try_post(true, |r| {
+                if !self.tvb_current(req) {
+                    return Err(ECANCELED);
+                }
+                let grew = self.tvb_bound(req)
+                    && prepared
+                        .as_mut()
+                        .zip(growth.as_deref_mut())
+                        .is_some_and(|(plan, state)| plan.commit(state));
+                req.reply(r, grew);
+                posted = true;
+                Ok(())
             });
+            drop(growth);
+            drop(gate);
+            match result {
+                Ok(_) => return,
+                Err(_) if !self.tvb_current(req) => return,
+                Err(EBUSY) if !posted && polls < 4000 => {
+                    polls += 1;
+                    fsleep(Delta::from_micros(50));
+                }
+                Err(_) => {
+                    // Never repeat a published producer, even if the doorbell failed.
+                    self.fail_stop("could not post TVB grow reply");
+                    return;
+                }
+            }
         }
     }
 
@@ -8161,7 +9297,7 @@ impl Firmware {
             abi::DEVCTL_G17P_SCHED_RELEASE
         };
 
-        let Ok(next) = self.sksm_devctl_post(!use_m5_rel, |r| {
+        let Ok((next, release_seq)) = self.sksm_devctl_post_seq(!use_m5_rel, |r| {
             put_u32(r, 0x00, opcode);
             r[0x08..0x0c].copy_from_slice(&id);
             put_u64(r, 0x0c, sched_va);
@@ -8173,7 +9309,15 @@ impl Firmware {
             if !self.is_healthy() {
                 return false;
             }
-            if self.sksm_devctl_consumed(next) {
+            if use_m5_rel {
+                if self.sksm_devctl_consumed(next) {
+                    return true;
+                }
+            } else if self.sksm_control_witnessed() >= release_seq {
+                // Only this opcode flushes the ASC D-cache. A concurrent release may
+                // already have completed, so never move the watermark backwards.
+                let mut tx = self.sksm_tx.lock();
+                tx.control_released = tx.control_released.max(release_seq);
                 return true;
             }
             fsleep(Delta::from_micros(50));
@@ -8262,22 +9406,60 @@ impl Firmware {
         }
     }
 
-    /// Acquire the submission exclusion gate, waiting up to 12 s if firmware recovery is active.
-    /// While held, `run_classic_recovery()` will wait for this guard to drop before publishing
-    /// SKSM `recovery_target` pointers or writing recovery `phase = 2`.
+    /// Acquire the submission exclusion gate, waiting up to 12 s if firmware recovery is active
+    /// or until Stage C system sleep finishes. While held, `run_classic_recovery()` and
+    /// `stage_c_drain()` wait for this guard to drop.
     pub(crate) fn enter_kick_gate(&self) -> Result<KickGateGuard<'_>> {
-        self.kick_gate(false)?.ok_or(EIO)
+        self.kick_gate_inner(false, true)?.ok_or(EIO)
+    }
+
+    /// Non-blocking submission exclusion gate for background housekeeping workers cancelled by
+    /// `stage_a_prepare()` (`classic_scrub_work`, `sksm_scrub_work`, `sksm_shrink_work`).
+    /// Returns `None` immediately when either recovery or Stage C sleep is active.
+    pub(crate) fn try_enter_kick_gate(&self) -> Option<KickGateGuard<'_>> {
+        self.kick_gate_inner(true, false).ok().flatten()
+    }
+
+    /// Wait for firmware recovery without blocking on `sleep_paused`, for `sksm_event_work`
+    /// (`reply_tvb`), which `stage_a_pause_sksm()` disables while `sleep_paused` is set.
+    fn enter_kick_gate_no_sleep_wait(&self) -> Result<Option<KickGateGuard<'_>>> {
+        self.kick_gate_inner(false, false)
     }
 
     /// The submission exclusion gate (`enter_kick_gate`) for a command: from a KICK
-    /// (`from_kick`) at once, or `None` while a firmware recovery runs, which the KICK leaves to
-    /// the backlog worker; elsewhere waiting up to 12 s for the recovery to end (`kick_gate_step`).
+    /// (`from_kick`) at once, or `None` while a firmware recovery or sleep pause runs, which the
+    /// KICK leaves to the backlog worker; elsewhere waiting up to 12 s for recovery and across
+    /// Stage C sleep (`kick_gate_step`, `kick_gate_sleep_step`).
     /// Stock's submit never waits for a recovery: it queues the job (`Engine::enqueue`,
     /// g16/engine.rs:1151-1179), and its engine, frozen for the recovery (g16/recovery.rs:578,
     /// 688), publishes it once the recovery has ended (g16/engine.rs:1229-1231).
     pub(crate) fn kick_gate(&self, from_kick: bool) -> Result<Option<KickGateGuard<'_>>> {
+        self.kick_gate_inner(from_kick, !from_kick)
+    }
+
+    fn kick_gate_inner(
+        &self,
+        from_kick: bool,
+        wait_for_sleep: bool,
+    ) -> Result<Option<KickGateGuard<'_>>> {
         let mut waited_ms: u32 = 0;
         loop {
+            let sleeping = self.sleep_paused.load(Ordering::Acquire);
+            match kick_gate_sleep_step(sleeping, wait_for_sleep) {
+                KickGateStep::Keep => return Ok(None),
+                KickGateStep::Wait => {
+                    if !self.healthy.load(Ordering::Acquire) {
+                        return Err(EIO);
+                    }
+                    if shim::cond_resched_or_fatal() {
+                        return Err(EINTR);
+                    }
+                    /* System sleep can last arbitrarily long; wait without the 12 s limit. */
+                    fsleep(Delta::from_millis(5));
+                    continue;
+                }
+                KickGateStep::Enter => {}
+            }
             let recovering = self.classic_recovery_active.load(Ordering::Acquire);
             match kick_gate_step(recovering, from_kick) {
                 KickGateStep::Keep => return Ok(None),
@@ -8298,7 +9480,9 @@ impl Firmware {
                 KickGateStep::Enter => {}
             }
             self.kick_in_flight.fetch_add(1, Ordering::AcqRel);
-            if !self.classic_recovery_active.load(Ordering::Acquire) {
+            if !self.classic_recovery_active.load(Ordering::Acquire)
+                && !self.sleep_paused.load(Ordering::Acquire)
+            {
                 return Ok(Some(KickGateGuard { fw: self }));
             }
             self.kick_in_flight.fetch_sub(1, Ordering::Release);
@@ -8825,7 +10009,7 @@ impl Firmware {
     /// while firmware is parked in recovery `phase == 1`, before acknowledging `phase = 2`.
     fn publish_sksm_recovery_targets(&self) -> u32 {
         if self.spec.is_sksm_v26b123() {
-            /* V26B123 PointerBlocks place `producer` at +0x50 and have no separate recovery target. */
+            /* V26B123 has a producer at +0x50 and no separate recovery target. */
             return 0;
         }
         let mut updated = 0u32;
@@ -8880,7 +10064,7 @@ impl Firmware {
                     "SKSM 26B123",
                 )
             } else {
-                (0x340 + 0x48f0, 0x340 + 0x4900, "G17P HAL200")
+                (0x340 + 0x48f0, G17P_RECOVERY_PHASE_OFF, "G17P HAL200")
             };
             // SAFETY: `priv_cluster` covers `phase_off + 64` and stays valid until `shutdown()`.
             let phase_ptr = unsafe { priv_cpu.add(phase_off).cast::<u32>() };
@@ -9146,8 +10330,7 @@ impl Firmware {
                                 ent.slot.kick_worker();
                             } else {
                                 // SAFETY: as in `retire_qid_hardirq`.
-                                let hw_stamp =
-                                    unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+                                let hw_stamp = unsafe { Self::read_user_stamp(ent) };
                                 ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
                             }
                             continue;
@@ -9169,8 +10352,7 @@ impl Firmware {
                                 && ent.asid == fault_asid
                                 && ent.reg_gen < fault_gen);
                         // SAFETY: as in `retire_qid_hardirq`.
-                        let hw_stamp =
-                            unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+                        let hw_stamp = unsafe { Self::read_user_stamp(ent) };
                         ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
                         if guilty {
                             ent.slot.note_fault_hardirq(
@@ -9241,7 +10423,7 @@ impl Firmware {
         /* What completed before the halt retires first: it is the progress a pair made. */
         for ent in slots.iter().flatten() {
             // SAFETY: as in `retire_qid_hardirq`.
-            let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+            let hw_stamp = unsafe { Self::read_user_stamp(ent) };
             ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
         }
         let is_render = |e: &SlotEntry| {
@@ -9437,7 +10619,7 @@ impl Firmware {
         let restart = self.reset_generation();
         for ent in slots.iter().flatten() {
             // SAFETY: as in `retire_qid_hardirq`.
-            let hw_stamp = unsafe { Self::read_user_stamp(ent.user_stamp_cpu as *mut u8) };
+            let hw_stamp = unsafe { Self::read_user_stamp(ent) };
             ent.slot.retire_hardirq(hw_stamp, shim::timer_counter());
         }
         let is_render = |e: &SlotEntry| {
@@ -9873,7 +11055,7 @@ impl Firmware {
             if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() {
                 return;
             }
-            let Ok(_gate) = self.enter_kick_gate() else {
+            let Some(_gate) = self.try_enter_kick_gate() else {
                 return;
             };
             let now = Instant::now();
@@ -10355,7 +11537,7 @@ impl Firmware {
             if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() {
                 return;
             }
-            let Ok(_gate) = self.enter_kick_gate() else {
+            let Some(_gate) = self.try_enter_kick_gate() else {
                 return;
             };
             /* Compute pools first, then render bulks: render slots are tried as bits 32 and up
@@ -10416,9 +11598,10 @@ impl Firmware {
             if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() {
                 return;
             }
-            /* Each step runs outside a recovery (the kick gate): a recovery restarts the
-             * firmware's installed queues, and the step changes the lower table under one. */
-            let Ok(_gate) = self.enter_kick_gate() else {
+            /* Each step runs outside a recovery or sleep pause (non-blocking kick gate): a
+             * recovery restarts installed queues, and `stage_a_pause_sksm()` cancels this work
+             * while `sleep_paused` is set. */
+            let Some(_gate) = self.try_enter_kick_gate() else {
                 return;
             };
             let mut pool = self.sksm_comp_graphs.lock();
@@ -10432,7 +11615,7 @@ impl Firmware {
             if self.shutdown_done.load(Ordering::Acquire) || !self.is_healthy() {
                 return;
             }
-            let Ok(_gate) = self.enter_kick_gate() else {
+            let Some(_gate) = self.try_enter_kick_gate() else {
                 return;
             };
             let mut pool = self.sksm_render_graphs.lock();
@@ -10879,6 +12062,7 @@ impl Firmware {
             let reg_gen = self.slot_reg_gen.fetch_add(1, Ordering::Relaxed);
             slots[ev as usize] = Some(SlotEntry {
                 slot,
+                m5_compute: self.spec.is_m5_family() && aux_qid == u32::MAX,
                 user_stamp_cpu,
                 asid,
                 aux_qid,
@@ -11392,6 +12576,10 @@ impl Firmware {
         self.reset_gen.load(Ordering::Acquire)
     }
 
+    pub(crate) fn sleep_epoch(&self) -> u64 {
+        self.sleep_epoch.load(Ordering::Acquire)
+    }
+
     /// Stop using firmware that broke its protocol (stock `fail_stop`, g16/poll.rs:232-235): no
     /// new work, every fence ends with EIO and every VM reads lost, while everything firmware
     /// may still use stays allocated until it stops (`stopped`). Any context.
@@ -11409,6 +12597,8 @@ impl Firmware {
         if !self.healthy.swap(false, Ordering::AcqRel) {
             return;
         }
+        self.sleep_paused.store(false, Ordering::Release);
+        self.progress.notify();
         let dev: Option<&kernel::device::Device> = (!self.raw_dev.is_null()).then(|| {
             // SAFETY: `raw_dev` is live for `Firmware` lifetime.
             unsafe { kernel::device::Device::from_raw(self.raw_dev) }
@@ -11418,6 +12608,8 @@ impl Firmware {
         }
         if self.spec.is_classic() {
             self.floor_classic_power(err);
+        } else if self.spec.is_m5_family() {
+            shim::delayed_work_mod(self.m5_thermal_work(), 0);
         }
         self.fail_all_slots(err, true);
         if let Some(dev) = dev {
@@ -11565,11 +12757,707 @@ impl Firmware {
         shim::dsb_sy();
     }
 
+    /// Acquire an open-client admission guard for `AuroraFile::open`. Refuses with `EBUSY`
+    /// whenever a Stage A deep-sleep controlled restart is armed, in flight, or failed-pinned.
+    pub(crate) fn try_open_client(self: &Arc<Self>) -> Result<ClientOpenGuard> {
+        let g = self.stage_a.lock();
+        if !g.allows_open() {
+            return Err(EBUSY);
+        }
+        self.open_files.fetch_add(1, Ordering::AcqRel);
+        drop(g);
+        Ok(ClientOpenGuard(self.clone()))
+    }
+
+    // Classic captures its fabric before RTKit starts. Check live peers only after boot.
+    fn stage_a_mmio_supported(&self) -> bool {
+        let asc = if self.asc_base.is_null() { 0 } else { self.asc_size };
+        let sgx = if self.sgx_base.is_null() { 0 } else { self.sgx_size };
+        cfg!(CONFIG_APPLE_SOC_SLEEP)
+            && crate::sleep::supported(self.spec)
+            && crate::sleep::mmio_supported(self.spec, asc, sgx)
+    }
+
+    fn stage_a_supported(&self) -> bool {
+        self.stage_a_mmio_supported()
+            && shim::stage_a_supported(
+                self.raw_dev,
+                self.spec.is_classic(),
+                crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role)),
+            )
+    }
+
+    pub(crate) fn stage_a_available(&self) -> bool {
+        self.stage_a_supported() && self.stage_a.lock().can_restart(self.spec)
+    }
+
+    /// Snapshot every active-client, VM, kick, quarantine, leak, and recovery counter.
+    pub(crate) fn stage_a_quiescence(&self) -> crate::sleep::StageAQuiescence {
+        let q_classic_comp = self
+            .quarantined_classic_comp
+            .lock()
+            .iter()
+            .filter(|e| e.is_some())
+            .count() as u32;
+        let q_classic_render = self
+            .quarantined_classic_render
+            .lock()
+            .iter()
+            .filter(|e| e.is_some())
+            .count() as u32;
+        let q_sksm_comp = self
+            .quarantined_sksm_comp
+            .lock()
+            .iter()
+            .filter(|e| e.is_some())
+            .count() as u32;
+        let q_sksm_render = self
+            .quarantined_sksm_render
+            .lock()
+            .iter()
+            .filter(|e| e.is_some())
+            .count() as u32;
+        let held_kills = self.held_kills.lock().len() as u32;
+        crate::sleep::StageAQuiescence {
+            open_files: self.open_files.load(Ordering::Acquire),
+            live_vms: self.uat.live_vms(),
+            active_kicks: self.kick_in_flight.load(Ordering::Acquire),
+            quarantined_classic_comp: q_classic_comp,
+            quarantined_classic_render: q_classic_render,
+            quarantined_sksm_comp: q_sksm_comp,
+            quarantined_sksm_render: q_sksm_render,
+            held_kills,
+            address_space_leaked: self.uat.address_space_leaked(),
+            recovery_active: self.is_classic_recovering(),
+            healthy: self.is_healthy(),
+            stopped: self.stopped(),
+        }
+    }
+
+    /// Arm a one-shot Stage A restart across the next genuine deep sleep.
+    pub(crate) fn stage_a_arm(&self) -> Result<u64> {
+        let mut g = self.stage_a.lock();
+        let q = self.stage_a_quiescence();
+        let supported = self.stage_a_supported() && g.can_restart(self.spec);
+        g.arm(supported, q, shim::sleep_resume_count())
+    }
+
+    /// Cancel an armed Stage A restart before `.prepare` begins.
+    pub(crate) fn stage_a_cancel(&self) -> Result {
+        self.stage_a.lock().cancel()
+    }
+
+    /// Snapshot Stage A status for sysfs readout.
+    pub(crate) fn stage_a_status(
+        &self,
+    ) -> (
+        &'static str,
+        u64,
+        u64,
+        u64,
+        crate::sleep::StageAQuiescence,
+        &'static str,
+    ) {
+        let g = self.stage_a.lock();
+        let q = self.stage_a_quiescence();
+        (
+            g.state_name(),
+            g.restart_count(),
+            g.epoch(),
+            shim::sleep_resume_count(),
+            q,
+            g.last_outcome(),
+        )
+    }
+
+    /// Whether the GPU genpd must stay held across `suspend_noirq`.
+    pub(crate) fn stage_a_holds_genpd_noirq(&self) -> bool {
+        let via_fw = shim::pm_suspend_via_firmware();
+        self.stage_a.lock().holds_genpd_noirq(via_fw)
+    }
+
+    fn sleep_peer(&self, role: crate::sleep::Asc) -> shim::SleepPeer {
+        let (rtk, mbox) = match role {
+            crate::sleep::Asc::Gfx => (&self.rtk_pri, self.mbox_pri),
+            crate::sleep::Asc::Gfx1 => (&self.rtk_sec, self.mbox_sec),
+        };
+        shim::SleepPeer {
+            rtk: rtk.load(Ordering::Acquire) as usize as *mut bindings::apple_rtkit,
+            mbox,
+        }
+    }
+
+    fn stage_a_register_stop(&self, allow_live: bool) -> Result<*mut c_void> {
+        if !self.stage_a_mmio_supported() {
+            return Err(ENODEV);
+        }
+        let peers = crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role));
+        let null = core::ptr::null_mut();
+        if self.spec.is_classic() {
+            if self.any_work_in_flight() || self.kick_in_flight.load(Ordering::Acquire) != 0 {
+                return Err(EBUSY);
+            }
+            return shim::sleep_commit_prepare(self.raw_dev, peers, null, null);
+        }
+
+        // Workers are joined and admission is closed. No queued reply may name a
+        // queue record from the old session after its backing has been released.
+        let ack = self.channel_acks.lock();
+        let pending = ack.head != ack.tail || ack.overflow.iter().any(|&v| v != 0);
+        drop(ack);
+        let tvb = self.sksm_tvb_queue.lock();
+        let pending = pending || tvb.head != tvb.tail;
+        drop(tvb);
+        if pending || self.any_work_in_flight() {
+            return Err(EBUSY);
+        }
+        let store = self.init_store.lock();
+        let data = &store.as_ref().ok_or(ENODEV)?.data;
+        // SAFETY: the HAL200 private cluster contains the recovery word and both
+        // device-lifetime event states. Neither event consumer runs while parked.
+        unsafe {
+            let phase = data.priv_cluster.cpu.add(G17P_RECOVERY_PHASE_OFF).cast::<u32>();
+            if core::ptr::read_volatile(phase) != 0 {
+                return Err(EBUSY);
+            }
+            for st in [data.event_state, data.sec_event_state] {
+                if st.is_null()
+                    || core::ptr::read_volatile(&raw const (*st).consumer)
+                        != core::ptr::read_volatile(&raw const (*st).producer)
+                {
+                    return Err(EBUSY);
+                }
+            }
+        }
+        let primary = data.pri_ctrl_state;
+        let secondary = data.sec_ctrl_state;
+        drop(store);
+        let tx = self.sksm_tx.lock();
+        if tx.work_reserved != [0; 12] {
+            return Err(EBUSY);
+        }
+        // As in G17 sleep_quiet, both DevCtl cursors must have caught up. The
+        // control fence alone only witnesses the first one.
+        let work = tx.work_states.iter().copied().zip(tx.work_prod);
+        // GFX1 only receives its opening record.
+        let control = [(primary, tx.devctl_prod), (secondary, 1)];
+        for (st, prod) in Iterator::chain(control.into_iter(), work) {
+            if st.is_null() {
+                return Err(ENODEV);
+            }
+            // SAFETY: init_store owns these WC states throughout the warm session.
+            let (cons, done, published) = unsafe {
+                (
+                    u32::from_le(core::ptr::read_volatile(&raw const (*st).consumer)),
+                    u32::from_le(core::ptr::read_volatile(&raw const (*st).completion)),
+                    u32::from_le(core::ptr::read_volatile(&raw const (*st).producer)),
+                )
+            };
+            if cons != published || done != published || published != prod {
+                return Err(EBUSY);
+            }
+        }
+        drop(tx);
+        let q = self.stage_a_quiescence();
+        if !(if allow_live {
+            q.is_quiescent_live()
+        } else {
+            q.is_quiescent()
+        }) {
+            return Err(EBUSY);
+        }
+        // SAFETY: both bridge words and the lower gating offset are inside the
+        // bound SGX mapping, which stays pinned until after commit_finish.
+        let (bridge, gating) = unsafe {
+            (
+                self.sgx_base.add(regs::SGX_G17_BRIDGE_CTRL_0),
+                self.sgx_base.add(regs::SGX_G17_GATING_CTRL),
+            )
+        };
+        shim::sleep_commit_prepare(self.raw_dev, peers, bridge, gating)
+    }
+
+    fn stage_a_pause_sksm(&self) {
+        self.sksm_parked.store(true, Ordering::Release);
+        // Join an event consumer that passed the gate before we closed it.
+        drop(self.event_lock.lock());
+        for work in [&self.event_pass_work, &self.sksm_event_work, &self.feed_work] {
+            shim::work_disable(work.load(Ordering::Acquire) as usize as *mut _);
+        }
+        let fq = self.feed_qos.load(Ordering::Acquire) as usize as *mut shim::FeedQosCtx;
+        let _ = shim::feed_qos_apply(fq, false);
+        self.feed_applied.store(false, Ordering::Relaxed);
+        // The shared recovery worker can be queued by the last RESTART event.
+        // Flush it before checking the firmware's recovery phase and ring cursors.
+        shim::work_flush(self.classic_recovery_work.load(Ordering::Acquire) as usize as *mut _);
+        shim::hrtimer_cancel(self.stamp_rescan());
+        shim::delayed_work_cancel(self.channel_ack_work());
+        shim::delayed_work_cancel(self.sksm_scrub_work());
+        shim::delayed_work_cancel(self.sksm_shrink_work());
+        self.stop_m5_thermal();
+        let ctx = self.clpc_ctx.lock().clone();
+        if let Some(ctx) = ctx {
+            shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut());
+        }
+    }
+
+    fn stage_a_resume_workers(&self) {
+        if self.spec.is_classic() {
+            shim::work_enable(self.feed_work.load(Ordering::Acquire) as usize as *mut _);
+            self.classic_power_service(false);
+            shim::delayed_work_arm(self.classic_scrub_work(), 1);
+            return;
+        }
+        self.restore_clpc_effort();
+        for work in [&self.feed_work, &self.sksm_event_work, &self.event_pass_work] {
+            shim::work_enable(work.load(Ordering::Acquire) as usize as *mut _);
+        }
+        self.sksm_parked.store(false, Ordering::Release);
+        // Recover notifications masked while parked, including the pre-commit abort path.
+        self.request_event_pass();
+        shim::work_queue(self.sksm_event_work.load(Ordering::Acquire) as usize as *mut _);
+        self.arm_sksm_scrub();
+        self.arm_sksm_idle_shrink(Delta::from_millis(1));
+    }
+
+    /// RTKit retains InitData, DevCtl and both event consumers. Keep their backing and
+    /// cursors pinned, but tear down the work bundle and both completion views while off.
+    /// Rebuild the exact PTEs at the same addresses before either ASC can run again.
+    fn stage_a_sksm_rings(&self, restore: bool) -> Result {
+        let store = self.init_store.lock();
+        let owned = store.as_ref().ok_or(ENODEV)?;
+        let rings = [
+            owned._comp_ring0.as_ref().ok_or(ENODEV)?,
+            owned._comp_ring1.as_ref().ok_or(ENODEV)?,
+        ];
+        if rings.map(|r| r.lower_va) != initdata::LOW_COMPLETION_RINGS {
+            return Err(EIO);
+        }
+        let (bundle, completion) = sksm_ring_ptes(self.spec);
+        let upper = [
+            (&owned._bundle, bundle),
+            (rings[0], completion),
+            (rings[1], completion),
+        ];
+        let unmap = || {
+            self.uat.unmap_lower_fw_ranges(&rings.map(|r| (r.lower_va, r.size as u64)));
+            for (obj, _) in upper {
+                self.uat.unmap_kernel_fw_range(
+                    obj.gpu_va.wrapping_sub(self.spec.ttb1_base),
+                    obj.size as u64,
+                );
+            }
+            self.uat.sync_and_mirror();
+        };
+        if !restore {
+            unmap();
+            return Ok(());
+        }
+        // PublishedRoots is already adopted. Cold adoption would clear live L1 entries.
+        for (obj, attrs) in upper {
+            let va = obj.gpu_va.wrapping_sub(self.spec.ttb1_base);
+            self.uat
+                .map_kernel_fw_pages(va, &obj.pages, attrs)
+                .inspect_err(|_| unmap())?;
+        }
+        for ring in rings {
+            self.uat
+                .map_lower_fw_pages(ring.lower_va, &ring.pages, PTE_GPU_SHARED_RW)
+                .inspect_err(|_| unmap())?;
+        }
+        self.uat.sync_and_mirror();
+        Ok(())
+    }
+
+    /// Only after both RUN bits cleared and ps_gfx reached OFF. Settle the mailbox
+    /// runtime-PM references without a second register access to the unpowered ASCs.
+    fn stage_a_park_sksm(&self, allow_live: bool) -> Result {
+        for mbox in [self.mbox_sec, self.mbox_pri] {
+            // SAFETY: the provider owns this live mailbox and commit stopped its CPU.
+            to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(mbox.cast()) })?;
+        }
+        // Idle graphs still own their current QueueRecords, contexts and descriptors.
+        // Drop them before draining the retention vector, including parked killed pages.
+        self.sksm_comp_graphs.lock().clear();
+        self.sksm_render_graphs.lock().graphs.clear();
+        self.killed_sched_pages.lock().pages.clear();
+        if !allow_live && !self.pool.all_cached_retained() {
+            return Err(EBUSY);
+        }
+        self.stage_a_sksm_rings(false)
+    }
+
+    fn stage_a_warm_restart_sksm(&self, saved: u32) -> Result {
+        use crate::sleep::WakeStep;
+
+        if !self.stage_a_supported() || !self.is_healthy() || self.stopped() {
+            return Err(ENODEV);
+        }
+        // Shutdown drains RTKit users before freeing either peer.
+        let _guard = self.acquire_rtk_pri().ok_or(ENODEV)?;
+        let peers = crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role));
+        if peers.iter().any(|peer| peer.rtk.is_null()) {
+            return Err(ENODEV);
+        }
+        let peer_for = |role| match role {
+            crate::sleep::Asc::Gfx => peers[0],
+            crate::sleep::Asc::Gfx1 => peers[1],
+        };
+        crate::sleep::wake_g17p(|step| {
+            match step {
+                WakeStep::Raise => shim::sleep_power_raise(self.raw_dev, saved)?,
+                WakeStep::Bridge => {
+                    self.sksm_preboot_hw_setup();
+                    for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
+                        // SAFETY: stage_a_register_stop checked both SGX offsets.
+                        if unsafe { bindings::readl(self.sgx_base.add(off).cast()) } & 1 == 0 {
+                            return Err(EIO);
+                        }
+                    }
+                }
+                WakeStep::Auto => shim::sleep_power_auto_on(self.raw_dev, saved)?,
+                WakeStep::Pmp => shim::g17_pmp_restore(self.raw_dev)?,
+                WakeStep::Gating => self.sksm_postboot_hw_setup(),
+                WakeStep::Rings => self.stage_a_sksm_rings(true)?,
+                WakeStep::Restart(role) => {
+                    let peer = peer_for(role);
+                    // SAFETY: both RTKit handles are pinned from probe. Warm HELLO retains
+                    // the endpoints and InitData, so never send a second cold initialization.
+                    to_result(unsafe { bindings::apple_rtkit_warm_restart(peer.rtk) })?;
+                    shim::mbox_start_cpu(peer.mbox)?;
+                    // SAFETY: the corresponding mailbox has asserted RUN.
+                    to_result(unsafe { bindings::apple_rtkit_boot(peer.rtk) })?;
+                }
+                WakeStep::PowerOnDone(role) => {
+                    // SAFETY: both live peers completed HELLO with their doorbell endpoints.
+                    to_result(unsafe {
+                        bindings::apple_rtkit_send_message(
+                            peer_for(role).rtk,
+                            regs::EP_DOORBELL,
+                            regs::RTKIT_MSG_POWER_ON_DONE,
+                            core::ptr::null_mut(),
+                            false,
+                        )
+                    })?;
+                }
+            }
+            if !self.is_healthy() {
+                return Err(EIO);
+            }
+            Ok(())
+        })?;
+        self.pool.reset_cached_released();
+        self.sksm_tx.lock().control_released = 0;
+        self.sksm_compute_active.store(false, Ordering::Release);
+        self.reset_sksm_statistics();
+        self.sleep_epoch.fetch_add(1, Ordering::AcqRel);
+        self.stage_a_resume_workers();
+        Ok(())
+    }
+
+    /// Stage C: pause new kick admissions and wait up to 3 s for active kicks and in-flight
+    /// firmware work to drain before committing a live-client deep sleep.
+    fn stage_c_drain(&self) -> Result {
+        const DRAIN_BUDGET_MS: u32 = 3_000;
+        const DRAIN_TICK_MS: u32 = 5;
+
+        self.sleep_paused.store(true, Ordering::Release);
+        /* Pair with `kick_gate`'s `kick_in_flight.fetch_add(AcqRel)` + `sleep_paused.load`. */
+        core::sync::atomic::fence(Ordering::SeqCst);
+
+        let mut waited_ms: u32 = 0;
+        loop {
+            if !self.is_healthy() || self.stopped() {
+                self.sleep_paused.store(false, Ordering::Release);
+                self.progress.notify();
+                return Err(EIO);
+            }
+            if self.kick_in_flight.load(Ordering::Acquire) == 0 && !self.any_work_in_flight() {
+                return Ok(());
+            }
+            if waited_ms >= DRAIN_BUDGET_MS {
+                self.sleep_paused.store(false, Ordering::Release);
+                self.progress.notify();
+                return Err(EBUSY);
+            }
+            fsleep(Delta::from_millis(i64::from(DRAIN_TICK_MS)));
+            waited_ms += DRAIN_TICK_MS;
+        }
+    }
+
+    /// PM `.prepare`: allow automatic live-client deep sleep on supported HAL200 devices
+    /// after draining active work; preserve strict armed zero-client Stage A/B elsewhere.
+    pub(crate) fn stage_a_prepare(&self) -> Result {
+        let via_fw = shim::pm_suspend_via_firmware();
+        let allow_auto_live = via_fw
+            && crate::sleep::live_clients_supported(self.spec)
+            && self.stage_a_available();
+        let paused_live = if allow_auto_live && self.stage_a.lock().allows_open() {
+            self.stage_c_drain()?;
+            true
+        } else {
+            false
+        };
+        let action = {
+            let mut g = self.stage_a.lock();
+            let q = self.stage_a_quiescence();
+            match g.begin_prepare_live(via_fw, q, shim::sleep_resume_count(), allow_auto_live) {
+                Ok(act) => act,
+                Err(e) => {
+                    drop(g);
+                    if paused_live {
+                        self.sleep_paused.store(false, Ordering::Release);
+                        self.progress.notify();
+                    }
+                    return Err(e);
+                }
+            }
+        };
+        match action {
+            crate::sleep::PrepareAction::SkipNonFirmware => {
+                if paused_live {
+                    self.sleep_paused.store(false, Ordering::Release);
+                    self.progress.notify();
+                }
+                Ok(())
+            }
+            crate::sleep::PrepareAction::KeepParked => {
+                let res = shim::sleep_power_lower(self.raw_dev);
+                if res.is_err() {
+                    self.stage_a.lock().park_failed();
+                    self.fail_stop("Stage A dark-wake re-sleep power lower failed");
+                }
+                res
+            }
+            crate::sleep::PrepareAction::ArmCommitStop { .. } => {
+                /* Pause periodic workers so nothing touches registers or rings during suspend. */
+                shim::delayed_work_cancel(
+                    self.progress_watchdog.load(Ordering::Acquire) as usize
+                        as *mut shim::DelayedWorkCtx,
+                );
+                shim::delayed_work_cancel(self.classic_power_work());
+                shim::delayed_work_cancel(self.classic_scrub_work());
+                if self.spec.is_classic() {
+                    shim::work_disable(self.feed_work.load(Ordering::Acquire) as usize as *mut _);
+                    let fq = self.feed_qos.load(Ordering::Acquire) as usize
+                        as *mut shim::FeedQosCtx;
+                    let _ = shim::feed_qos_apply(fq, false);
+                    self.feed_applied.store(false, Ordering::Relaxed);
+                }
+                // Only SKSM installs a RegionC effort pointer. Classic keeps the same CLPC
+                // context across abort and restart, with no pending work or PMGR busy vote.
+                let ctx = self.clpc_ctx.lock().clone();
+                if let Some(ctx) = ctx {
+                    shim::clpc_quiesce(ctx.raw());
+                }
+
+                if !self.spec.is_classic() {
+                    self.stage_a_pause_sksm();
+                }
+                match self.stage_a_register_stop(paused_live) {
+                    Ok(commit) => {
+                        self.stage_a_commit
+                            .store(commit as usize as u64, Ordering::Release);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        self.stage_a_resume_workers();
+                        self.stage_a.lock().abort_prepare_before_commit();
+                        if paused_live {
+                            self.sleep_paused.store(false, Ordering::Release);
+                            self.progress.notify();
+                        }
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    /// PM `.complete`: finish the commit-time stop handle, verify affirmative physical wake
+    /// evidence (`pm_resume_via_firmware()` + resume counter advance), and warm-restart firmware.
+    pub(crate) fn stage_a_complete(&self) {
+        let commit = self.stage_a_commit.swap(0, Ordering::AcqRel) as usize as *mut c_void;
+        let auto_live = self.stage_a.lock().is_auto_live();
+        let mut saved_ps = self.stage_a_saved_ps.load(Ordering::Acquire);
+        let (commit_ran, commit_ok) = if commit.is_null() {
+            (false, false)
+        } else {
+            let (ran, ok) = shim::sleep_commit_finish(commit, &mut saved_ps);
+            let stopped = ran && ok
+                && (self.spec.is_classic() || self.stage_a_park_sksm(auto_live).is_ok());
+            if stopped {
+                // The atomic stop cannot sleep. Drain retained mappings here only after
+                // RTKit idle, ASC RUN clear and GFX power-off have all been confirmed.
+                if self.pool.all_cached_retained() {
+                    self.pool.release_cached();
+                }
+                self.stage_a_saved_ps.store(saved_ps, Ordering::Release);
+            }
+            (ran, stopped)
+        };
+        let resumed_via_fw = shim::pm_resume_via_firmware();
+        let post_resume_count = shim::sleep_resume_count();
+        let dark_wake = shim::pm_dark_wake();
+
+        let action = self.stage_a.lock().on_complete(
+            commit_ran,
+            commit_ok,
+            resumed_via_fw,
+            post_resume_count,
+            dark_wake,
+        );
+        match action {
+            crate::sleep::CompleteAction::Noop
+            | crate::sleep::CompleteAction::DeferDarkWake => {}
+            crate::sleep::CompleteAction::AbortedBeforeStop => {
+                self.stage_a_resume_workers();
+                self.sleep_paused.store(false, Ordering::Release);
+                self.progress.notify();
+            }
+            crate::sleep::CompleteAction::PinFailed { reason } => {
+                if !self.raw_dev.is_null() {
+                    // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                    let dev: &kernel::device::Device =
+                        unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                    dev_err!(
+                        dev,
+                        "Stage A S2R restart pinned closed ({}): keeping module pinned\n",
+                        reason,
+                    );
+                }
+                self.fail_stop(reason);
+                self.sleep_paused.store(false, Ordering::Release);
+                self.progress.notify();
+            }
+            crate::sleep::CompleteAction::WarmRestart { generation } => {
+                let res = if self.spec.is_classic() {
+                    self.stage_a_warm_restart_classic()
+                } else {
+                    self.stage_a_warm_restart_sksm(saved_ps)
+                };
+                let ok = res.is_ok();
+                self.stage_a.lock().finish_restart(ok);
+                if !ok {
+                    self.fail_stop("Stage A/C S2R warm restart failed");
+                }
+                self.sleep_paused.store(false, Ordering::Release);
+                self.progress.notify();
+                if !self.raw_dev.is_null() {
+                    // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                    let dev: &kernel::device::Device =
+                        unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                    match res {
+                        Ok(()) => dev_info!(
+                            dev,
+                            "Stage A S2R warm restart gen={} complete (resumes={})\n",
+                            generation,
+                            post_resume_count,
+                        ),
+                        Err(e) => dev_err!(
+                            dev,
+                            "Stage A S2R warm restart gen={} failed ({:?}): pinned closed\n",
+                            generation,
+                            e,
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Execute the Classic G16G warm firmware restart sequence after a verified physical S2R wake.
+    fn stage_a_warm_restart_classic(&self) -> Result {
+        if !self.stage_a_supported() || !self.is_healthy() || self.stopped() {
+            return Err(ENODEV);
+        }
+        let guard = self.acquire_rtk_pri().ok_or(ENODEV)?;
+        let rtk = guard.ptr;
+
+        /* Invalidate cached Classic UMA manager bindings so next work rebinds cleanly. */
+        *self.classic_base_bound.lock() = ScsBinding::NONE;
+        *self.classic_scs_bound.lock() = [const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS];
+
+        let saved_ps = self.stage_a_saved_ps.load(Ordering::Acquire);
+        shim::g16_tvm_enable(self.raw_dev)?;
+        shim::sleep_power_raise(self.raw_dev, saved_ps)?;
+        // Only a confirmed physical wake reaches here. GFX is active with auto-PM off.
+        if !self.sgx_base.is_null() {
+            self.stage_a.lock().fabric.restore(
+                self.spec,
+                self.sgx_size,
+                // SAFETY: restore checks the full fabric window in the bound SGX mapping.
+                |off| unsafe { bindings::readl(self.sgx_base.add(off).cast()) },
+                // SAFETY: the same checked word offsets are used for the ordered writes.
+                |off, val| unsafe { bindings::writel(val, self.sgx_base.add(off).cast()) },
+            );
+        }
+        shim::sleep_power_auto_on(self.raw_dev, saved_ps)?;
+
+        if self.asc_base.is_null() || self.asc_size < (regs::ASC_CPU_CONTROL + 4) as u64 {
+            return Err(ENODEV);
+        }
+        // SAFETY: the bound device keeps this checked ASC mapping live.
+        let cpu = unsafe { self.asc_base.add(regs::ASC_CPU_CONTROL) };
+        // RTKit preserves the rings, restores mailbox enables, asserts RUN and waits for HELLO.
+        self.pool.reset_cached_released();
+        shim::rtkit_sleep_return(rtk, cpu)?;
+        if self.crashed.load(Ordering::Acquire) != 0 || !self.is_healthy() {
+            return Err(EIO);
+        }
+        if self.spec.has_flag(CHIP_F_IDLE_POWER_OFF) {
+            let (ctrl_state, devctl_ring) = {
+                let store = self.init_store.lock();
+                store.as_ref().map_or(
+                    (core::ptr::null_mut(), core::ptr::null_mut()),
+                    |o| (o.data.pri_ctrl_state, o.data.pri_devctl_ring),
+                )
+            };
+            if !ctrl_state.is_null() && !devctl_ring.is_null() {
+                if let Err(e) = self.submit_classic_devctl_rec(
+                    rtk,
+                    ctrl_state,
+                    devctl_ring,
+                    abi::DEVCTL_IDLE_POWER_OFF,
+                    1,
+                ) {
+                    if !self.raw_dev.is_null() {
+                        // SAFETY: `raw_dev` is live for `Firmware` lifetime.
+                        let dev: &kernel::device::Device =
+                            unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                        dev_warn!(
+                            dev,
+                            "Stage A: post-sleep idle_power_off re-arm failed: {:?}\n",
+                            e
+                        );
+                    }
+                }
+            }
+        }
+        /* Advance reset_gen so every live VM's ClassicRenderPool scrubs pass slots and emits
+         * fresh InitBM on its first post-wake render (stock g16/pools.rs:invalidate()). */
+        self.reset_gen.fetch_add(1, Ordering::AcqRel);
+        self.stage_a_resume_workers();
+        Ok(())
+    }
+
     pub(crate) fn shutdown(&self) {
         if self.shutdown_done.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Driver data drops before devres. Drain sysfs callbacks while Firmware is live.
+        // The sleep mailbox may have been lost since registration.
+        if !self.raw_dev.is_null() {
+            shim::stage_a_sysfs_unregister(self.raw_dev);
+        }
         let was_healthy = self.healthy.swap(false, Ordering::AcqRel);
+        self.sleep_paused.store(false, Ordering::Release);
+        self.progress.notify();
+        let pending_commit = self.stage_a_commit.swap(0, Ordering::AcqRel) as usize as *mut c_void;
+        if !pending_commit.is_null() {
+            let mut saved = 0u32;
+            let _ = shim::sleep_commit_finish(pending_commit, &mut saved);
+        }
         /* The IRQ stops queueing these now; they are freed once RTKit receive is stopped, so
          * an event handler that already loaded a pointer never queues freed work. */
         let work =
@@ -11611,6 +13499,7 @@ impl Firmware {
         /* Not healthy any more: a rescan that runs from here on returns at once. */
         shim::hrtimer_cancel(self.stamp_rescan());
         shim::delayed_work_cancel(self.m5_idle_work());
+        self.stop_m5_thermal();
         shim::delayed_work_cancel(self.classic_power_work());
         shim::delayed_work_cancel(self.classic_scrub_work());
         self.abort_all_slots(ENODEV);
@@ -11723,7 +13612,7 @@ impl Firmware {
                 && !self.spec.is_m5_family()
                 && self.spec.has_flag(CHIP_F_FABRIC_BRIDGE)
                 && !self.sgx_base.is_null()
-                && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64
+                && self.sgx_size >= (regs::SGX_G17_GATING_CTRL + 4) as u64
             {
                 // SAFETY: bounds checked above.
                 unsafe {
@@ -11743,7 +13632,7 @@ impl Firmware {
         if !is_classic
             && self.spec.has_flag(CHIP_F_FABRIC_BRIDGE)
             && !self.sgx_base.is_null()
-            && self.sgx_size > (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64
+            && self.sgx_size >= (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64
         {
             for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
                 // SAFETY: bounds checked above.
@@ -11852,8 +13741,11 @@ impl Firmware {
         shim::work_destroy(classic_reclaim);
         shim::work_destroy(event_work);
         shim::work_destroy(pass_work);
+        let rtw = self.sksm_rt_worker.swap(0, Ordering::AcqRel) as usize as *mut shim::RtWorkerCtx;
+        shim::rt_worker_destroy(rtw);
         shim::work_destroy(feed_work);
         shim::work_destroy(ww);
+        self.sksm_bundle_cpu.store(0, Ordering::Release);
     }
 }
 
@@ -11874,6 +13766,8 @@ impl PinnedDrop for Firmware {
         shim::hrtimer_destroy(rt as usize as *mut shim::HrTimerCtx);
         let iw = self.m5_idle_work.swap(0, Ordering::AcqRel);
         shim::delayed_work_destroy(iw as usize as *mut shim::DelayedWorkCtx);
+        let tw = self.m5_thermal_work.swap(0, Ordering::AcqRel);
+        shim::delayed_work_destroy(tw as usize as *mut shim::DelayedWorkCtx);
         let pw = self.classic_power_work.swap(0, Ordering::AcqRel);
         shim::delayed_work_destroy(pw as usize as *mut shim::DelayedWorkCtx);
         let zw = self.classic_scrub_work.swap(0, Ordering::AcqRel);

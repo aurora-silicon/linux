@@ -646,12 +646,12 @@
 				    "ptd", "clk-perf", "cluster-dcs", "ps-prot",
 				    "amcc2", "amcc3", "mcc2", "mcc3";
 			/*
-			 * The same sources as T8140's, by name, from the J713 ADT's
-			 * /arm-io/pmgr ap-wake-sources: NUB.SPMI0.SW3, ATC0.USBWakeup,
-			 * SMC.CPUWakeupAP, SMC.OutboxNotEmpty, MTP.DOCK.CHANNELS.AP0.IRQ
-			 * and MTP.OutboxNotEmpty.
+			 * From the J713 ADT's /arm-io/pmgr ap-wake-sources:
+			 * NUB.SPMI0.SW3, ATC0..3.USBWakeup, SMC.CPUWakeupAP,
+			 * SMC.OutboxNotEmpty, MTP.DOCK.CHANNELS.AP0.IRQ and
+			 * MTP.OutboxNotEmpty.
 			 */
-			apple,wake-enable = <145 69 161 183 85 104>;
+			apple,wake-enable = <145 69 71 73 75 161 183 85 104>;
 			apple,display-coprocessors = <&dcp>, <&dcpext0>, <&dcpext1>;
 			apple,apcie = <&pcie0>;
 			/* The ADT has no no-restore-gpio-pins here: every pin goes back. */
