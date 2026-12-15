@@ -3264,6 +3264,8 @@ pub(crate) struct Firmware {
     #[pin]
     render_sibling_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
     #[pin]
+    g17p_comp_pool_owners: Mutex<KVec<crate::queue::SiblingOwner>>,
+    #[pin]
     sksm_target_arena: Mutex<VaArena>,
     #[pin]
     m5_pool_arena: Mutex<VaArena>,
@@ -3444,6 +3446,7 @@ impl Firmware {
         let backlog_util_min = backlog_cpu_util_min(max_non_top_cap, top_cap);
         let backlog_pool = Arc::new(shim::BacklogPool::new()?, GFP_KERNEL)?;
         let render_sibling_owners_init = KVec::with_capacity(SKSM_RENDER_GRAPH_SLOTS, GFP_KERNEL)?;
+        let g17p_comp_pool_owners_init = KVec::with_capacity(SKSM_COMP_GRAPH_SLOTS, GFP_KERNEL)?;
         let fw = Arc::pin_init(
             pin_init!(Self {
                 raw_dev, spec, profile, uat, ledger,
@@ -3541,6 +3544,7 @@ impl Firmware {
                 held_kills <- new_mutex!(KVec::new()),
                 kill_beside_at: AtomicU64::new(0), sksm_queues: AtomicU32::new(0),
                 render_sibling_owners <- new_mutex!(render_sibling_owners_init),
+                g17p_comp_pool_owners <- new_mutex!(g17p_comp_pool_owners_init),
                 sksm_target_arena <- new_mutex!(VaArena::new(
                     target_arena_start(spec.is_m5_family()), target_arena_end(spec.is_m5_family()),
                 )),
@@ -4834,6 +4838,8 @@ impl Firmware {
     pub(crate) fn progress_wait(&self, observed: u64, slice_ns: u64) -> Result<Option<Fence>> {
         self.progress.wait(observed, slice_ns)
     }
+
+    pub(crate) fn progress_notify(&self) { self.progress.notify(); }
 
     fn stats_states(&self) -> impl Iterator<Item = &AtomicU64> {
         [&self.stats_state_ptr, &self.sec_stats_state_ptr].into_iter()
@@ -8019,6 +8025,14 @@ impl Firmware {
         &self.render_sibling_owners
     }
 
+    pub(crate) fn g17p_comp_pool_owners(&self) -> &Mutex<KVec<crate::queue::SiblingOwner>> {
+        &self.g17p_comp_pool_owners
+    }
+
+    pub(crate) fn is_g17p(&self) -> bool {
+        !self.spec.is_classic() && !self.spec.is_m5_family()
+    }
+
     pub(crate) fn render_pair_demand(&self, siblings: usize) -> usize {
         let quarantined = self.quarantined_sksm_render.lock().iter()
             .filter(|g| g.is_some()).count();
@@ -8171,6 +8185,13 @@ impl Firmware {
                     if let Some(w) = w { next = Some(next.map_or(w, |n| n.min(w))); }
                     break;
                 }
+            }
+        }
+        if !self.spec.is_classic() && !self.spec.is_m5_family()
+            && !self.shutdown_done.load(Ordering::Acquire) && self.is_healthy() {
+            let Some(_gate) = self.try_enter_kick_gate() else { return; };
+            if let Some(w) = crate::queue::vacate_idle_open_g17p_compute_pools(self, None, true).1 {
+                next = Some(next.map_or(w, |n| n.min(w)));
             }
         }
         if let Some(delay) = next { self.arm_sksm_idle_shrink(delay); }
