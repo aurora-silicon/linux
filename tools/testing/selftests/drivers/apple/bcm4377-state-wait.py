@@ -29,7 +29,7 @@ struct bcm4377_data {
     struct hci_dev *hdev;
     const struct bcm4377_hw *hw;
     char *bar2;
-    bool needs_reset, own_reset, rom_ready, reset_with_pci_lock;
+    bool needs_reset, own_reset, rom_ready, reset_with_pci_lock, unquiesce_pending;
     unsigned bootstage, rti_status;
     struct work_struct power_lost_work;
     bool power_lost_booting;
@@ -184,9 +184,12 @@ int main(void)
 
 
 def definition(source, name):
-    start = source.index(name)
-    start = source.rfind('\n', 0, start) + 1
-    brace = source.index('{', start)
+    signature = source.index(name)
+    brace = source.index('{', signature)
+    while ';' in source[signature:brace]:
+        signature = source.index(name, signature + len(name))
+        brace = source.index('{', signature)
+    start = source.rfind('\n', 0, signature) + 1
     depth, end = 1, brace + 1
     while depth:
         depth += (source[end] == '{') - (source[end] == '}')

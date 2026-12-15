@@ -48,6 +48,7 @@
 #include <linux/workqueue.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_shmem_helper.h>
+#include <drm/drm_syncobj.h>
 
 #ifdef CONFIG_ARM64
 #include <asm/arch_timer.h>
@@ -66,6 +67,7 @@ struct aurora_pm_ctx {
 	struct device *dev;
 	int count;
 	bool is_classic;
+	bool rpm_enabled;
 	bool rpm_active;
 	struct device *pds[AURORA_MAX_PDS];
 	struct device_link *links[AURORA_MAX_PDS];
@@ -134,6 +136,15 @@ struct dma_fence *aurora_shim_out_arm(void *prealloc,
 void aurora_shim_out_keep(struct dma_fence *fence, u32 vm, u64 backlog,
 			  u64 seq);
 struct dma_fence *aurora_shim_out_published(struct dma_fence *fence, u32 vm);
+void *aurora_shim_timeline_alloc(u64 *completed_ptr);
+void aurora_shim_timeline_detach(void *timeline);
+void *aurora_shim_timeline_node_alloc(void);
+void aurora_shim_timeline_node_free(void *node);
+void aurora_shim_timeline_arm(void *timeline, void *node,
+			      struct dma_fence *fence, u64 point);
+void aurora_shim_timeline_arm_syncobj(void *timeline, void *node,
+				      struct drm_syncobj *syncobj,
+				      struct dma_fence *fence, u64 point);
 void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx);
 void aurora_shim_backlog_kick(void *backlog);
 int aurora_shim_backlog_selftest(int *cpus, int *policy, int *prio, int *online);
@@ -330,6 +341,7 @@ struct aurora_pm_ctx *aurora_shim_pm_attach(struct device *dev,
 			pm_runtime_get_noresume(dev);
 			pm_runtime_set_active(dev);
 			pm_runtime_enable(dev);
+			ctx->rpm_enabled = true;
 			ctx->rpm_active = true;
 		} else {
 			pm_runtime_enable(dev);
@@ -338,7 +350,9 @@ struct aurora_pm_ctx *aurora_shim_pm_attach(struct device *dev,
 				pm_runtime_disable(dev);
 				goto err;
 			}
-			ctx->rpm_active = true;
+			ctx->rpm_enabled = true;
+			/* pm_runtime_resume_and_get() already called put_noidle() on error. */
+			ctx->rpm_active = (ret == 0);
 		}
 	}
 
@@ -407,12 +421,15 @@ void aurora_shim_pm_detach(struct aurora_pm_ctx *ctx)
 		ctx->pmp_report_np = NULL;
 	}
 #endif
-	if (ctx->dev && ctx->rpm_active) {
-		ctx->rpm_active = false;
-		if (ctx->is_classic)
-			pm_runtime_put_noidle(ctx->dev);
-		else
-			pm_runtime_put_sync(ctx->dev);
+	if (ctx->dev && ctx->rpm_enabled) {
+		ctx->rpm_enabled = false;
+		if (ctx->rpm_active) {
+			ctx->rpm_active = false;
+			if (ctx->is_classic)
+				pm_runtime_put_noidle(ctx->dev);
+			else
+				pm_runtime_put_sync(ctx->dev);
+		}
 		pm_runtime_disable(ctx->dev);
 	}
 	for (i = ctx->count - 1; i >= 0; i--) {
@@ -1184,9 +1201,11 @@ bool aurora_shim_fence_is_signaled(struct dma_fence *fence)
 
 /*
  * The fences a submission's outputs cover: the newest command of each of up to
- * three compute channels and two render pairs of its queue.
+ * three compute channels and two render pairs of its queue, plus up to three
+ * adopted foreign host-timestamp writer fences (`FOREIGN_TS_MAX`), matching
+ * `AURORA_FENCE_LEAVES_MAX`.
  */
-#define AURORA_OUT_CHILDREN 5
+#define AURORA_OUT_CHILDREN 8
 
 /*
  * A kick's output fence: it signals once its children have, the latest
@@ -1505,6 +1524,256 @@ struct dma_fence *aurora_shim_out_arm(void *prealloc,
 }
 
 /*
+ * Per-queue cumulative completed_timeline tracker writing to the queue's RO
+ * progress page with release semantics inside fence completion (after
+ * write_hardirq and VM status updates). Entries complete in strict submission
+ * order even when independent engines retire out of order.
+ */
+struct aurora_timeline {
+	spinlock_t lock;
+	struct kref ref;
+	u64 *completed_ptr;
+	u64 completed;
+	/*
+	 * Last dma_fence_chain installed by a tracked cumulative submission on
+	 * this queue. When the next cumulative submission chains directly behind
+	 * this same fence, @pending already orders its predecessor and no extra
+	 * callback or dma_fence_chain irq_work is needed on the fast path.
+	 */
+	struct dma_fence *last_chain;
+	struct list_head pending;
+};
+
+struct aurora_timeline_node {
+	struct list_head link;
+	struct dma_fence_cb cb;
+	struct dma_fence_cb prev_cb;
+	struct dma_fence *prev_fence;
+	struct aurora_timeline *tl;
+	u64 point;
+	atomic_t remaining;
+	bool done;
+};
+
+static void aurora_timeline_release(struct kref *ref)
+{
+	struct aurora_timeline *tl =
+		container_of(ref, struct aurora_timeline, ref);
+
+	dma_fence_put(tl->last_chain);
+	kfree(tl);
+}
+
+void *aurora_shim_timeline_alloc(u64 *completed_ptr)
+{
+	struct aurora_timeline *tl = kzalloc(sizeof(*tl), GFP_KERNEL);
+
+	if (!tl)
+		return NULL;
+	spin_lock_init(&tl->lock);
+	kref_init(&tl->ref);
+	tl->completed_ptr = completed_ptr;
+	INIT_LIST_HEAD(&tl->pending);
+	return tl;
+}
+
+void aurora_shim_timeline_detach(void *p)
+{
+	struct aurora_timeline *tl = p;
+	struct dma_fence *old_chain;
+	unsigned long flags;
+
+	if (!tl)
+		return;
+	spin_lock_irqsave(&tl->lock, flags);
+	tl->completed_ptr = NULL;
+	old_chain = tl->last_chain;
+	tl->last_chain = NULL;
+	spin_unlock_irqrestore(&tl->lock, flags);
+	dma_fence_put(old_chain);
+	kref_put(&tl->ref, aurora_timeline_release);
+}
+
+void *aurora_shim_timeline_node_alloc(void)
+{
+	return kzalloc(sizeof(struct aurora_timeline_node), GFP_KERNEL);
+}
+
+void aurora_shim_timeline_node_free(void *node)
+{
+	kfree(node);
+}
+
+static void aurora_timeline_mark_done(struct aurora_timeline_node *node)
+{
+	struct aurora_timeline *tl = node->tl;
+	struct aurora_timeline_node *cur, *tmp;
+	unsigned long flags;
+	LIST_HEAD(freed);
+
+	spin_lock_irqsave(&tl->lock, flags);
+	node->done = true;
+	list_for_each_entry_safe(cur, tmp, &tl->pending, link) {
+		if (!cur->done)
+			break;
+		if (cur->point > tl->completed)
+			tl->completed = cur->point;
+		list_move_tail(&cur->link, &freed);
+	}
+	if (tl->completed_ptr)
+		smp_store_release(tl->completed_ptr, tl->completed);
+	spin_unlock_irqrestore(&tl->lock, flags);
+
+	list_for_each_entry_safe(cur, tmp, &freed, link) {
+		list_del(&cur->link);
+		dma_fence_put(cur->prev_fence);
+		kfree(cur);
+		kref_put(&tl->ref, aurora_timeline_release);
+	}
+}
+
+static void aurora_timeline_part_done(struct aurora_timeline_node *node)
+{
+	if (atomic_dec_and_test(&node->remaining))
+		aurora_timeline_mark_done(node);
+}
+
+static void aurora_timeline_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
+{
+	struct aurora_timeline_node *node =
+		container_of(cb, struct aurora_timeline_node, cb);
+
+	aurora_timeline_part_done(node);
+}
+
+static void aurora_timeline_prev_cb(struct dma_fence *fence,
+				    struct dma_fence_cb *cb)
+{
+	struct aurora_timeline_node *node =
+		container_of(cb, struct aurora_timeline_node, prev_cb);
+
+	aurora_timeline_part_done(node);
+}
+
+static void aurora_timeline_arm_inner(struct aurora_timeline *tl,
+				      struct aurora_timeline_node *node,
+				      struct dma_fence *fence,
+				      struct dma_fence *prev,
+				      struct dma_fence *chain_ref,
+				      u64 point)
+{
+	struct dma_fence *old_chain = NULL;
+	struct dma_fence *drop_prev = NULL;
+	struct dma_fence *arm_prev = NULL;
+	unsigned long flags;
+
+	if (!tl || !node || !fence || !point) {
+		dma_fence_put(prev);
+		dma_fence_put(chain_ref);
+		kfree(node);
+		return;
+	}
+	node->tl = tl;
+	node->point = point;
+	node->done = false;
+	node->prev_fence = NULL;
+
+	spin_lock_irqsave(&tl->lock, flags);
+	if (point <= tl->completed ||
+	    (!list_empty(&tl->pending) &&
+	     point <= list_last_entry(&tl->pending,
+				      struct aurora_timeline_node,
+				      link)->point)) {
+		spin_unlock_irqrestore(&tl->lock, flags);
+		dma_fence_put(prev);
+		dma_fence_put(chain_ref);
+		kfree(node);
+		return;
+	}
+	if (prev && prev != tl->last_chain) {
+		/*
+		 * Predecessor was not installed by this queue's immediately
+		 * prior tracked cumulative submission (e.g., an ordinary
+		 * TIMELINE_SYNCOBJ point or another queue's point). Wait on it
+		 * too so completed_timeline never runs ahead of
+		 * dma_fence_chain_signaled().
+		 */
+		arm_prev = prev;
+		node->prev_fence = prev;
+		atomic_set(&node->remaining, 2);
+	} else {
+		drop_prev = prev;
+		atomic_set(&node->remaining, 1);
+	}
+	old_chain = tl->last_chain;
+	tl->last_chain = chain_ref;
+	kref_get(&tl->ref);
+	list_add_tail(&node->link, &tl->pending);
+	spin_unlock_irqrestore(&tl->lock, flags);
+
+	dma_fence_put(old_chain);
+	dma_fence_put(drop_prev);
+
+	if (arm_prev &&
+	    dma_fence_add_callback(arm_prev, &node->prev_cb,
+				   aurora_timeline_prev_cb))
+		aurora_timeline_part_done(node);
+
+	if (dma_fence_add_callback(fence, &node->cb, aurora_timeline_cb))
+		aurora_timeline_part_done(node);
+}
+
+void aurora_shim_timeline_arm(void *p, void *prealloc,
+			      struct dma_fence *fence, u64 point)
+{
+	aurora_timeline_arm_inner(p, prealloc, fence, NULL, NULL, point);
+}
+
+void aurora_shim_timeline_arm_syncobj(void *p, void *prealloc,
+				      struct drm_syncobj *syncobj,
+				      struct dma_fence *fence, u64 point)
+{
+	struct dma_fence *chain_ref = NULL;
+	struct dma_fence *prev = NULL;
+	struct dma_fence *head = drm_syncobj_fence_get(syncobj);
+
+	if (head) {
+		struct dma_fence *found = head;
+		struct dma_fence_chain *c = to_dma_fence_chain(found);
+
+		if (c && c->base.seqno == point && c->fence == fence) {
+			chain_ref = found;
+		} else {
+			/*
+			 * Another submit may have chained a newer point on top
+			 * of ours: walk back to our exact chain node. If a
+			 * concurrent walk already pruned our signalled node,
+			 * `found` is the predecessor chain node to wait on.
+			 */
+			if (dma_fence_chain_find_seqno(&found, point) == 0 &&
+			    found) {
+				c = to_dma_fence_chain(found);
+				if (c && c->base.seqno == point &&
+				    c->fence == fence)
+					chain_ref = found;
+				else
+					prev = found;
+			} else {
+				dma_fence_put(found);
+			}
+		}
+		if (chain_ref) {
+			c = to_dma_fence_chain(chain_ref);
+			rcu_read_lock();
+			prev = dma_fence_get_rcu_safe(&c->prev);
+			rcu_read_unlock();
+		}
+	}
+
+	aurora_timeline_arm_inner(p, prealloc, fence, prev, chain_ref, point);
+}
+
+/*
  * A queue's deferred publication (queue.rs `Deferred`): a kthread worker of
  * its own, and one callback on the fence its oldest deferred kick waits for,
  * which queues its work. Stock's submission worker works the same way: a
@@ -1558,8 +1827,13 @@ static void aurora_backlog_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
 {
 	struct aurora_backlog_wait *w = container_of(cb, struct aurora_backlog_wait, cb);
 
-	atomic_set_release(&w->fired, 1);
+	/*
+	 * Queue before publishing fired=1: once fired is visible,
+	 * aurora_shim_backlog_arm() may detach w->fence and teardown may free
+	 * w->b without waiting on this callback.
+	 */
 	aurora_backlog_queue(w->b);
+	atomic_set_release(&w->fired, 1);
 }
 
 void *aurora_shim_backlog_alloc(void (*fn)(void *), void *ctx)
@@ -1785,9 +2059,11 @@ int aurora_shim_progress_wait(void *progress, u64 observed, u64 slice_ns,
 		if (fence)
 			dma_fence_get(fence);
 		spin_unlock_irqrestore(&p->lock, flags);
-		if (fence)
+		if (fence) {
+			kfree(nf);
 			break;
-		nf = kzalloc(sizeof(*nf), GFP_KERNEL);
+		}
+		nf = kzalloc(sizeof(*nf), GFP_NOWAIT);
 		if (!nf)
 			return -ENOMEM;
 	}
@@ -2947,6 +3223,11 @@ static void aurora_clpc_idle_fn(struct work_struct *work)
 		return;
 	}
 	spin_lock_irqsave(&ctx->state_lock, flags);
+	if (atomic_read(&ctx->dying)) {
+		spin_unlock_irqrestore(&ctx->state_lock, flags);
+		mutex_unlock(&ctx->lock);
+		return;
+	}
 	atomic_set(&ctx->active, 0);
 	/*
 	 * A racing poke either sees idle and takes state_lock, or leaves its
@@ -3080,13 +3361,17 @@ bool aurora_shim_module_try_get(void)
 
 void aurora_shim_clpc_put(struct aurora_clpc_ctx *ctx)
 {
+	unsigned long flags;
+
 	if (!ctx)
 		return;
+	spin_lock_irqsave(&ctx->state_lock, flags);
 	atomic_set(&ctx->dying, 1);
 	atomic_set(&ctx->active, 0);
-	/* Cancel idle_work BEFORE wake_work because idle_work can re-queue wake_work. */
-	cancel_delayed_work_sync(&ctx->idle_work);
-	cancel_work_sync(&ctx->wake_work);
+	spin_unlock_irqrestore(&ctx->state_lock, flags);
+	/* Disable idle_work BEFORE wake_work because idle_work can re-queue wake_work. */
+	disable_delayed_work_sync(&ctx->idle_work);
+	disable_work_sync(&ctx->wake_work);
 	aurora_clpc_write_effort(READ_ONCE(ctx->effort_ptr), 0);
 	WRITE_ONCE(ctx->effort_ptr, NULL);
 	if (ctx->gpu) {

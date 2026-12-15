@@ -14,6 +14,7 @@
 #include "parser.h"
 
 bool dcp_h17p_external_supported(struct device_node *np);
+bool dcp_h17p_external_v27(struct device_node *np);
 bool dcp_h17p_external_ready(struct device_node *np);
 
 struct apple_atomic_state {
@@ -68,8 +69,8 @@ struct workqueue_struct *apple_iomfb_wq(void);
 void dcp_poweroff(struct platform_device *pdev);
 bool dcp_sleep_keeps_firmware(struct device *dev);
 int dcp_typec_prepare_route(struct apple_dcp *dcp);
-void dcp_poweron(struct platform_device *pdev);
-void dcp_external_recover(struct platform_device *pdev);
+int dcp_poweron(struct platform_device *pdev);
+int dcp_external_recover(struct platform_device *pdev);
 bool dcp_external_pipe_off(struct platform_device *pdev);
 int dcp_peer_hints_v27(struct apple_dcp *dcp, struct dptx_port *port,
 		      const void *data, size_t size, void *reply, size_t reply_size);
@@ -97,6 +98,7 @@ int dcp_get_connector_type(struct platform_device *pdev);
 bool dcp_fw_compat_is_12_x(struct platform_device *pdev);
 bool dcp_fw_compat_is_14_7(struct platform_device *pdev);
 bool dcp_v14_7_is_internal(struct platform_device *pdev);
+bool dcp_v14_7_is_external(struct platform_device *pdev);
 bool dcp_fw_compat_is_desktop(struct platform_device *pdev);
 bool dcp_caches_scanout(struct platform_device *pdev);
 bool dcp_panel_edr(struct platform_device *pdev);
@@ -172,6 +174,9 @@ bool dcp_resolve_phys_mode(struct apple_dcp *dcp,
 unsigned int dcp_commit_scaling_mode(struct apple_dcp *dcp,
 				     struct drm_crtc *crtc,
 				     struct drm_atomic_commit *commit);
+bool apple_commit_underscan(struct apple_dcp *dcp, struct drm_crtc *crtc,
+			    struct drm_atomic_commit *commit,
+			    u32 *hborder, u32 *vborder);
 bool dcp_crtc_mode_fixup(struct drm_crtc *crtc,
 			 const struct drm_display_mode *mode,
 			 struct drm_display_mode *adjusted_mode);
@@ -184,12 +189,16 @@ int dcp_send_message_ret(struct apple_dcp *dcp, u8 endpoint, u64 message);
 void dcp_send_message(struct apple_dcp *dcp, u8 endpoint, u64 message);
 
 int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port);
+void dcp_typec_attach_deferred(struct apple_dcp *dcp);
+void dcp_typec_attach_repeated(struct apple_dcp *dcp);
 bool dcp_t6030_ext_native(const struct device_node *np);
+bool dcp_ext_firmware_admitted(const struct device_node *np);
+struct device_node *dcp_ext_cpu_domain(const struct device_node *np);
 void dcp_external_ready(struct apple_dcp *dcp);
 void dcp_external_retry(struct apple_dcp *dcp, const char *why, int error,
 			unsigned int base_ms);
 void dcp_external_retry_work(struct work_struct *work);
-void dcp_dptx_sink_irq(struct apple_dcp *dcp);
+int dcp_dptx_sink_irq(struct apple_dcp *dcp);
 void dcp_tb_event_work(struct work_struct *work);
 void dcp_queue_typec_reconnect(struct apple_dcp *dcp, unsigned long delay);
 int dcp_dptx_recover_irq(struct apple_dcp *dcp);
@@ -200,6 +209,7 @@ int dcp_fabric_pm_register(void);
 void dcp_fabric_pm_unregister(void);
 bool dcp_hold_resume_event(struct platform_device *pdev);
 bool dcp_s2r_firmware_stopped(struct platform_device *pdev);
+void dcp_dark_finish(struct platform_device *pdev);
 int dcp_t6041_s2r_all(bool start);
 bool dcp_ext_relinks(struct apple_dcp *dcp);
 void dcp_t6041_hib_restore(void);
@@ -262,6 +272,11 @@ void dcp_peer_release_26_6(struct apple_dcp *dcp);
 void dcp_peer_bound_26_6(struct apple_dcp *dcp);
 
 bool dcp_notch_mode_known(struct apple_dcp *dcp, const struct drm_display_mode *mode);
+
+struct seq_file;
+struct dcp_m4_ioreport_sample;
+void iomfb_ioreport_show(struct seq_file *m,
+			 const struct dcp_m4_ioreport_sample *sample);
 
 #if IS_ENABLED(CONFIG_KUNIT)
 struct drm_device;

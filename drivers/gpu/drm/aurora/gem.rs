@@ -237,18 +237,12 @@ enum Charge {
 pub(crate) struct MemReservation {
     bytes: u64,
     charge: Charge,
-    ledger: *const Ledger,
+    ledger: Option<Arc<Ledger>>,
     /// The file a user object counts for.
     file: Option<Arc<FileMem>>,
     /// Whether a user BO counts as resident in its file's tally.
     resident: AtomicBool,
 }
-
-// SAFETY: `ledger` points to the DRM device's `Ledger` (`AuroraRegData::ledger`), which outlives
-// every object holding a reservation.
-unsafe impl Send for MemReservation {}
-// SAFETY: Atomic updates only.
-unsafe impl Sync for MemReservation {}
 
 impl MemReservation {
     /// No charge: a dma-buf another device exported is charged to its exporter (stock
@@ -257,7 +251,7 @@ impl MemReservation {
         Self {
             bytes: 0,
             charge: Charge::None,
-            ledger: core::ptr::null(),
+            ledger: None,
             file: None,
             resident: AtomicBool::new(false),
         }
@@ -276,14 +270,14 @@ impl MemReservation {
     /// admits an object of a VM without idle reclaim (`Ledger::admit`, `reserve`,
     /// memacct.rs:382-461): within the file's limit on its user objects, then within the device's
     /// on all user objects; else ENOMEM, with nothing taken.
-    pub(crate) fn user(ledger: &Ledger, bytes: u64, file: &Arc<FileMem>) -> Result<Self> {
+    pub(crate) fn user(ledger: &Arc<Ledger>, bytes: u64, file: &Arc<FileMem>) -> Result<Self> {
         Self::user_checked(ledger, bytes, file).map_err(|r| ledger.record_refusal(r))
     }
 
     /// Same as [`Self::user`], returning the exact failed check inputs on refusal after rolling
     /// back any partial client charge.
     pub(crate) fn user_checked(
-        ledger: &Ledger,
+        ledger: &Arc<Ledger>,
         bytes: u64,
         file: &Arc<FileMem>,
     ) -> core::result::Result<Self, Refusal> {
@@ -297,20 +291,31 @@ impl MemReservation {
         Ok(Self {
             bytes,
             charge: Charge::User,
-            ledger: core::ptr::from_ref(ledger),
+            ledger: Some(ledger.clone()),
             file: Some(file.clone()),
             resident: AtomicBool::new(false),
         })
     }
 
+    /// A user object whose pages are pinned immediately (e.g. userptr or VM status/PT pages).
+    pub(crate) fn user_pinned(
+        ledger: &Arc<Ledger>,
+        bytes: u64,
+        file: &Arc<FileMem>,
+    ) -> Result<Self> {
+        let res = Self::user(ledger, bytes, file)?;
+        res.note_resident();
+        Ok(res)
+    }
+
     /// A kernel object: counted, never refused, and not in the user objects' check (stock
     /// `kernel_resident`, memacct.rs:41-50, 436-441).
-    pub(crate) fn kernel(ledger: &Ledger, bytes: u64) -> Self {
+    pub(crate) fn kernel(ledger: &Arc<Ledger>, bytes: u64) -> Self {
         ledger.kernel.fetch_add(bytes, Ordering::AcqRel);
         Self {
             bytes,
             charge: Charge::Kernel,
-            ledger: core::ptr::from_ref(ledger),
+            ledger: Some(ledger.clone()),
             file: None,
             resident: AtomicBool::new(false),
         }
@@ -319,11 +324,9 @@ impl MemReservation {
 
 impl Drop for MemReservation {
     fn drop(&mut self) {
-        if self.ledger.is_null() {
+        let Some(ledger) = self.ledger.as_ref() else {
             return;
-        }
-        // SAFETY: the ledger lives on `AuroraRegData` for the lifetime of the DRM device.
-        let ledger = unsafe { &*self.ledger };
+        };
         match self.charge {
             Charge::None => {}
             Charge::Kernel => sub(&ledger.kernel, self.bytes),
@@ -446,7 +449,7 @@ pub(crate) fn create_user_bo(
     size: usize,
     flags: u32,
     owner_vm_id: u32,
-    ledger: &Ledger,
+    ledger: &Arc<Ledger>,
     file_mem: &Arc<FileMem>,
 ) -> Result<ARef<AuroraBo>> {
     let aligned = align_bo_size(size)?;
@@ -506,7 +509,7 @@ pub(crate) fn create_userptr_bo(
     size: u64,
     flags: u32,
     owner_vm_id: u32,
-    ledger: &Ledger,
+    ledger: &Arc<Ledger>,
     file_mem: &Arc<FileMem>,
 ) -> Result<ARef<AuroraBo>> {
     let mask = (PAGE_SIZE as u64) - 1;

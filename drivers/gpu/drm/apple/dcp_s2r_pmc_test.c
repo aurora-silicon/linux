@@ -196,6 +196,7 @@ static void dcp_s2r_pmc_test_teardown(void *data)
 	iomfb_queue_stop(&ctx->dcp);
 	cancel_work_sync(&ctx->dcp.s2r_prewarm_work);
 	cancel_delayed_work_sync(&ctx->dcp.s2r_prewarm_off_wq);
+	cancel_delayed_work_sync(&ctx->dcp.dpms_ext_wq);
 }
 
 static struct dcp_s2r_pmc_test_ctx *
@@ -228,6 +229,7 @@ dcp_s2r_pmc_test_init(struct kunit *test, unsigned int fail_pmc_until,
 	iomfb_queue_init(&ctx->dcp);
 	INIT_WORK(&ctx->dcp.s2r_prewarm_work, dcp_s2r_pmc_test_noop);
 	INIT_DELAYED_WORK(&ctx->dcp.s2r_prewarm_off_wq, dcp_s2r_pmc_test_noop);
+	INIT_DELAYED_WORK(&ctx->dcp.dpms_ext_wq, dcp_s2r_pmc_test_noop);
 	mutex_init(&ctx->dcp.s2r_prewarm_lock);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, dcp_s2r_pmc_test_teardown, ctx), 0);
 
@@ -967,6 +969,67 @@ static void dcp_s2r_pmc_off_restore_cpu_timeout_blocks_restart(struct kunit *tes
 	dcp_s2r_pmc_verify_off_cpu_timeout(test, false, -EALREADY, false, 1U);
 }
 
+/*
+ * When a late sleep refusal happens after sleep_display_off() already lowered
+ * DISP_CPU/FE/SYS (PS_ACTUAL, PS_TARGET, and auto-gating all clear),
+ * dcp_s2r_refused_domains_off() must mark the domains off and return 0 without
+ * touching the unpowered DART.
+ */
+static void dcp_s2r_pmc_refused_already_off_skips_dart(struct kunit *test)
+{
+	struct dcp_s2r_pmc_test_ctx *ctx = dcp_s2r_pmc_test_init(test, 0, 0, 0, 0);
+	struct apple_dcp *dcp = &ctx->dcp;
+
+	dcp->s2r_domains_up = true;
+	dcp->s2r_dcp_dart = NULL;
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4] = 0;
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_fe / 4] = 0;
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4] = 0;
+
+	KUNIT_EXPECT_EQ(test, dcp_s2r_refused_domains_off(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_EQ(test, ctx->map_power_calls, 1U);
+
+	/* External DCP also records its idle power state as off. */
+	dcp->hw.s2r_ext = true;
+	dcp->s2r_domains_up = true;
+	dcp->ext_idle_domains_off = false;
+	dcp->ext_idle_power = DCP_EXT_POWER_ON;
+
+	KUNIT_EXPECT_EQ(test, dcp_s2r_refused_domains_off(dcp), 0);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_TRUE(test, dcp->ext_idle_domains_off);
+	KUNIT_EXPECT_EQ(test, dcp->ext_idle_power, DCP_EXT_POWER_OFF);
+	KUNIT_EXPECT_EQ(test, ctx->map_power_calls, 2U);
+
+	/* Auto-gated idle CPU (PS_ACTUAL == 0, PS_TARGET == 0xf, BIT(28) set) must not skip. */
+	dcp->s2r_domains_up = true;
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4] = 0x1000000fU;
+
+	KUNIT_EXPECT_EQ(test, dcp_s2r_refused_domains_off(dcp), -ENODEV);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_EQ(test, ctx->map_power_calls, 3U);
+
+	/* Target-on or auto-gating-only CPU words must also continue to teardown. */
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4] = 0x0000000fU;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_refused_domains_off(dcp), -ENODEV);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_EQ(test, ctx->map_power_calls, 4U);
+
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4] = 0x10000000U;
+	KUNIT_EXPECT_EQ(test, dcp_s2r_refused_domains_off(dcp), -ENODEV);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_EQ(test, ctx->map_power_calls, 5U);
+
+	/* If any display domain is still powered, continue to the DART path. */
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_cpu / 4] = 0;
+	ctx->ps_regs[dcp_s2r_pmc_test_layout.disp_sys / 4] = 0xffU;
+
+	KUNIT_EXPECT_EQ(test, dcp_s2r_refused_domains_off(dcp), -ENODEV);
+	KUNIT_EXPECT_TRUE(test, dcp->s2r_domains_up);
+	KUNIT_EXPECT_EQ(test, ctx->map_power_calls, 6U);
+}
+
 static struct kunit_case dcp_s2r_pmc_cases[] = {
 	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_failure),
 	KUNIT_CASE(dcp_s2r_pmc_dpms_retry_after_boot_failure),
@@ -992,6 +1055,7 @@ static struct kunit_case dcp_s2r_pmc_cases[] = {
 	KUNIT_CASE(dcp_s2r_pmc_off_rollback_failure_blocks_fe_cpu_if_restore_fails),
 	KUNIT_CASE(dcp_s2r_pmc_off_rollback_failure_cpu_timeout_blocks_restart),
 	KUNIT_CASE(dcp_s2r_pmc_off_restore_cpu_timeout_blocks_restart),
+	KUNIT_CASE(dcp_s2r_pmc_refused_already_off_skips_dart),
 	{}
 };
 
