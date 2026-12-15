@@ -1772,12 +1772,8 @@ static bool apple_cio_rtkit_syslog(void *cookie, const char *context, const char
 	 * first timeout at info per lane-init/connect cycle and downgrade
 	 * repeats to debug so an unanswered port cannot flood the log ring.
 	 */
-	if (!strcmp(message, "Timeout reading AT register")) {
-		if (!atomic_xchg(&acio->fw_at_read_timeout_logged, 1))
-			dev_info(acio->dev, "RTKit: syslog message: %s: %s\n",
-				 context, message);
-		return true;
-	}
+	if (!strcmp(message, "Timeout reading AT register"))
+		return atomic_xchg(&acio->fw_at_read_timeout_logged, 1) != 0;
 	if (strstr(message, "Entering Phase 1") ||
 	    strstr(message, "Got AT register 12") ||
 	    strstr(message, "Entering Connected"))

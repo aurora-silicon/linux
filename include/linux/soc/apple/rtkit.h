@@ -119,11 +119,10 @@ struct apple_rtkit_inherited_buffer {
  *                 specified dma_free_coherent is used. Called in process
  *                 context.
  * @syslog_is_debug:
- *                 Optional hook called for each decoded, NUL-terminated syslog
- *                 record before RTKit logs it at debug level. Drivers may
- *                 inspect the record or emit their own higher-level messages.
- *                 Called in process context; strings are borrowed until return.
- *                 Records are acknowledged regardless.
+ *                 Optional policy for a decoded, NUL-terminated syslog record.
+ *                 Return true to log at debug instead of info. Called in
+ *                 process context; strings are borrowed until return. Records
+ *                 are acknowledged regardless of the chosen log level.
  * @protocol_version: Optional exact protocol version required by the client.
  *                 Zero retains normal highest-supported-version negotiation.
  */
