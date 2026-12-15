@@ -65,6 +65,8 @@
 #define AJ_T6050_PRE_ENCODE		0x1dc	/* T6050: cleared before MODE_ENCODE */
 #define AJ_T6050_ENC_CTRL		0x334
 #define  AJ_T6050_ENC_CTRL_ENCODE	0x35
+#define AJ_T6050_DEC_WIDTH		0x360	/* T6050: decode output width */
+#define AJ_T6050_DEC_HEIGHT		0x364	/* T6050: decode output height */
 /* Decode geometry and output format, from layout->decode_block_base. */
 #define AJ_DEC_MCUS_W			0x00
 #define AJ_DEC_MCUS_H			0x04
@@ -384,13 +386,26 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 struct apple_jpeg;
 struct apple_jpeg_ctx;
 struct device;
+struct file;
+enum v4l2_buf_type;
 struct v4l2_m2m_dev;
+struct v4l2_m2m_ctx;
+struct v4l2_device;
 
 void aj_write(struct apple_jpeg *jpeg, u32 reg, u32 val);
 u32 aj_read(struct apple_jpeg *jpeg, u32 reg);
 void aj_finish(struct apple_jpeg *jpeg, struct apple_jpeg_ctx *ctx, int err);
+int aj_reset(struct apple_jpeg *jpeg);
+int aj_verify_power_off(struct apple_jpeg *jpeg);
+int aj_streamoff(struct file *file, void *priv, enum v4l2_buf_type type);
+struct apple_jpeg_ctx *aj_kunit_start_job(struct apple_jpeg *jpeg, struct file *file,
+					  struct v4l2_m2m_ctx *m2m_ctx);
 int aj_force_suspend(struct device *dev);
 int aj_suspend(struct device *dev);
+void aj_free(struct v4l2_device *v4l2_dev);
+void aj_cleanup(void *data);
+int aj_unbind(struct apple_jpeg *jpeg);
+struct v4l2_device *aj_kunit_v4l2_dev(struct apple_jpeg *jpeg);
 struct apple_jpeg *aj_kunit_alloc_dev(struct device *dev,
 				      struct v4l2_m2m_dev *m2m_dev);
 void aj_kunit_free_dev(struct apple_jpeg *jpeg);

@@ -2094,6 +2094,7 @@ APPLE T8140 SOC AND J700 (MACBOOK NEO) SUPPORT
 M:	Ryan Murray <ryan@aurorasilicon.org>
 W:	https://aurora-silicon.github.io
 S:	Maintained
+F:	Documentation/ABI/testing/dev-aop-voicetrigger
 F:	Documentation/devicetree/bindings/cpu/apple,t8140-cpuidle.yaml
 F:	Documentation/devicetree/bindings/cpufreq/apple,cluster-cpufreq.yaml
 F:	Documentation/devicetree/bindings/dma/apple,t8140-pcie-bootstrap.yaml
@@ -2151,10 +2152,12 @@ F:	drivers/pci/controller/pcie-apple-t8140-bootstrap*
 F:	drivers/phy/apple/atc-j700-dp.h
 F:	drivers/rtc/rtc-apple-pmu.c
 F:	drivers/soc/apple/aop.rs
+F:	drivers/soc/apple/aop_voicetrigger.rs
 F:	drivers/soc/apple/aura-hibernate.c
 F:	drivers/soc/apple/mcc.c
 F:	drivers/soc/apple/rtkit-hib-handoff.c
 F:	drivers/soc/apple/sleep*.c
+F:	drivers/soc/apple/sleep.kunitconfig
 F:	drivers/tty/serial/apple_dockchannel*
 F:	include/linux/soc/apple/aura-hibernate.h
 F:	include/linux/soc/apple/pci-apple-piodma.h
@@ -2164,6 +2167,7 @@ F:	rust/kernel/soc/apple/aop.rs
 F:	sound/soc/apple/aop_t8140.rs
 F:	tools/asahi/hibernate-signature-tests.py
 F:	tools/asahi/mt7932*
+F:	tools/aurora-fwabi/mt7932-*
 F:	tools/testing/apple/
 F:	tools/testing/kunit/configs/apple_firmware.config
 F:	tools/testing/kunit/configs/apple_t8140_bootstrap.config
@@ -2765,6 +2769,7 @@ F:	Documentation/devicetree/bindings/dma/apple,admac.yaml
 F:	Documentation/devicetree/bindings/dma/apple,pcie-piodma.yaml
 F:	Documentation/devicetree/bindings/dma/apple,pciec-piodma.yaml
 F:	Documentation/devicetree/bindings/gpio/apple,smc-gpio.yaml
+F:	Documentation/devicetree/bindings/gpu/apple,agx-t6031.yaml
 F:	Documentation/devicetree/bindings/gpu/apple,agx.yaml
 F:	Documentation/devicetree/bindings/hwmon/apple,smc-hwmon.yaml
 F:	Documentation/devicetree/bindings/i2c/apple,i2c.yaml
@@ -2795,6 +2800,7 @@ F:	Documentation/devicetree/bindings/soc/apple/apple,aon-ptd.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,cluster-pwrgate.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,t6000-pmgr-misc.yaml
 F:	Documentation/devicetree/bindings/soc/apple/apple,sep.yaml
+F:	Documentation/devicetree/bindings/soc/apple/apple,t6031-sleep.yaml
 F:	Documentation/devicetree/bindings/spi/apple,spi.yaml
 F:	Documentation/devicetree/bindings/spmi/apple,spmi.yaml
 F:	Documentation/devicetree/bindings/thunderbolt/apple,t8103-usb4-acio.yaml
@@ -2818,6 +2824,7 @@ F:	drivers/dma/apple-piodma.c
 F:	drivers/gpio/gpio-macsmc.c
 F:	drivers/hwmon/apple-aon-ptd-hwmon*.c
 F:	drivers/hwmon/macsmc-hwmon*.c
+F:	drivers/hwmon/macsmc-hwmon-test.dtso
 F:	drivers/pmdomain/apple/
 F:	drivers/pmdomain/apple/.kunitconfig.apple-pmp
 F:	drivers/pmdomain/apple/.kunitconfig.pmgr-pwrstate
@@ -2831,6 +2838,7 @@ F:	drivers/iommu/apple-dart-sleep.c
 F:	drivers/iommu/apple-dart-test.c
 F:	drivers/iommu/apple-dart.c
 F:	drivers/iommu/apple-dart.kunitconfig
+F:	drivers/iommu/apple_dart_ave_text_test.dtso
 F:	drivers/iommu/io-pgtable-dart.c
 F:	drivers/irqchip/irq-apple-aic.c
 F:	drivers/mfd/macsmc*.c
@@ -2858,6 +2866,7 @@ F:	tools/asahi/isp-preview-flow-tests.py
 F:	tools/asahi/isp-preview-tests.py
 F:	tools/asahi/isp-privacy-owner-tests.py
 F:	tools/asahi/m3-uapi-*
+F:	tools/asahi/macsmc-session-tests.py
 F:	drivers/soc/apple/clpc.kunitconfig
 F:	tools/asahi/pmp-bootargs-tests.rs
 F:	drivers/spi/spi-apple-test.c
@@ -2883,6 +2892,7 @@ F:	include/linux/mfd/macsmc.h
 F:	include/linux/phy/apple-atc.h
 F:	include/linux/phy/apple-t6040-cio.h
 F:	include/linux/soc/apple/*
+F:	include/trace/events/macsmc_reboot.h
 F:	include/uapi/drm/asahi_drm.h
 F:	include/uapi/linux/apple-sep.h
 F:	net/bluetooth/brcm.c
@@ -2900,6 +2910,7 @@ F:	Documentation/admin-guide/media/apple-ave.rst
 F:	Documentation/devicetree/bindings/media/apple,t8140-ave.yaml
 F:	drivers/media/platform/apple/ave/
 F:	tools/asahi/ave*-tests.py
+K:	\b(?:test|validate)_main10\.py\b
 
 ARM/APPLE PRORES VIDEO ENCODER DRIVER
 M:	Ryan Murray <ryan@aurorasilicon.org>
@@ -6171,6 +6182,14 @@ F:	kernel/capability.c
 F:	security/commoncap.c
 F:	security/commoncap_test.c
 
+CAPTURE PRIVACY INDICATOR CORE
+M:	Ryan Murray <ryan@aurorasilicon.org>
+L:	asahi@lists.linux.dev
+S:	Maintained
+F:	Documentation/ABI/testing/sysfs-module-capture-privacy
+F:	drivers/misc/capture_privacy*
+F:	include/linux/capture_privacy.h
+
 CAPELLA MICROSYSTEMS LIGHT SENSOR DRIVER
 M:	Kevin Tsai <ktsai@capellamicro.com>
 S:	Maintained
@@ -8273,6 +8292,7 @@ F:	drivers/accel/ane/
 F:	include/uapi/drm/ane_accel.h
 F:	tools/accel/ane-bench.py
 F:	tools/testing/selftests/drivers/ane/
+K:	\b(?:ane-run|test_ane_run)\.py\b
 
 DRM ACCEL DRIVERS FOR INTEL VPU
 M:	Karol Wachowski <karol.wachowski@linux.intel.com>
