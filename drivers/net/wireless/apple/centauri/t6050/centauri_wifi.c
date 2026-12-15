@@ -3442,13 +3442,12 @@ bool centauri_t6050_wifi_pm_disconnected(struct centauri_t6050 *c)
 bool centauri_t6050_wifi_wowlan_armed(struct centauri_t6050 *c)
 {
 	struct centauri_t6050_wifi *wifi = c->wifi;
-	bool armed = false;
+	bool armed;
 
 	if (!wifi)
 		return false;
 	mutex_lock(&wifi->lock);
-	if (wifi->pm_prepared)
-		armed = wifi->pm_wowlan_armed;
+	armed = wifi->pm_wowlan_armed;
 	mutex_unlock(&wifi->lock);
 	return armed;
 }
@@ -3893,6 +3892,7 @@ void centauri_t6050_wifi_s2idle_resume(struct centauri_t6050 *c)
 	if (!wifi)
 		return;
 	mutex_lock(&wifi->lock);
+	wifi->pm_wowlan_armed = false;
 	if (!s2idle_resume_can_kick(wifi->configured,
 				    READ_ONCE(wifi->stopping),
 				    READ_ONCE(wifi->command_failed),
@@ -3941,8 +3941,13 @@ static int wifi_suspend(struct wiphy *wiphy, struct cfg80211_wowlan *wowlan)
 
 static int wifi_resume(struct wiphy *wiphy)
 {
-	/* Control owns recovery and fresh registration; old Wi-Fi state may be gone. */
-	(void)wiphy;
+	struct centauri_t6050_wifi *wifi =
+		*(struct centauri_t6050_wifi **)wiphy_priv(wiphy);
+
+	/* Clear s2idle WoWLAN arming on resume (including aborted suspends). */
+	mutex_lock(&wifi->lock);
+	wifi->pm_wowlan_armed = false;
+	mutex_unlock(&wifi->lock);
 	return 0;
 }
 
