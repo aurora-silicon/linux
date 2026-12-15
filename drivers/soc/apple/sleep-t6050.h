@@ -457,6 +457,11 @@ static void sleep_region_replay(struct apple_sleep *s)
 			/* Lowered by the display stop: its restore raises it, after this. */
 			if (test_bit(n, r->manager_down))
 				continue;
+			/* Already off before sleep (e.g. failed runtime idle-off): leave off. */
+			if (!FIELD_GET(PS_TARGET, r->saved[n]) &&
+			    !FIELD_GET(PS_ACTUAL, r->saved[n]) &&
+			    !(r->saved[n] & PS_DEV_DISABLE))
+				continue;
 			value = readl(sleep_region_reg(s, p->power.offset[n]));
 
 			if ((value & (PS_TARGET | PS_ACTUAL)) != (PS_TARGET | PS_ACTUAL) ||
@@ -856,18 +861,24 @@ static struct device_node *sleep_region_pmgr_node(struct device_node *pd)
 
 	if (of_property_read_u32(pd, "#power-domain-cells", &cells) || cells)
 		return ERR_PTR(-EINVAL);
-	if (of_device_is_compatible(pd, "apple,t6050-pmgr-pwrstate"))
+	if (of_device_is_compatible(pd, "apple,t6050-pmgr-pwrstate") ||
+	    of_device_is_compatible(pd, "apple,t6031-pmgr-pwrstate"))
 		return of_node_get(pd);
-	if (!of_device_is_compatible(pd, "apple,t6050-pmp-v2-report-entry"))
+	if (!of_device_is_compatible(pd, "apple,t6050-pmp-v2-report-entry") &&
+	    !of_device_is_compatible(pd, "apple,t6031-pmp-v2-report-entry"))
 		return ERR_PTR(-EINVAL);
 	parent = of_get_parent(pd);
-	if (!parent || !of_device_is_compatible(parent, "apple,t6050-pmp-v2-report") ||
+	if (!parent ||
+	    (!of_device_is_compatible(parent, "apple,t6050-pmp-v2-report") &&
+	     !of_device_is_compatible(parent, "apple,t6031-pmp-v2-report")) ||
 	    of_count_phandle_with_args(pd, "power-domains", "#power-domain-cells") != 1)
 		return ERR_PTR(-EINVAL);
 	ret = of_parse_phandle_with_args(pd, "power-domains", "#power-domain-cells", 0, &args);
 	if (ret)
 		return ERR_PTR(ret);
-	if (args.args_count || !of_device_is_compatible(args.np, "apple,t6050-pmgr-pwrstate") ||
+	if (args.args_count ||
+	    (!of_device_is_compatible(args.np, "apple,t6050-pmgr-pwrstate") &&
+	     !of_device_is_compatible(args.np, "apple,t6031-pmgr-pwrstate")) ||
 	    of_property_read_u32(args.np, "#power-domain-cells", &cells) || cells) {
 		of_node_put(args.np);
 		return ERR_PTR(-EINVAL);
@@ -1977,6 +1988,12 @@ static bool t6050_display_word_ready(unsigned int d, u32 value)
 	return d && (value & PS_AUTO_ENABLE) && FIELD_GET(PS_ACTUAL, value);
 }
 
+static bool t6050_display_word_off(u32 value)
+{
+	return !FIELD_GET(PS_TARGET, value) && !FIELD_GET(PS_ACTUAL, value) &&
+	       !(value & PS_DEV_DISABLE);
+}
+
 static int t6050_sleep_display_prepare(struct apple_sleep *s)
 {
 	struct apple_sleep_region_state *r = s->region;
@@ -1993,8 +2010,10 @@ static int t6050_sleep_display_prepare(struct apple_sleep *s)
 		}
 		for (j = 0; j < 3; j++) {
 			u32 value = readl(sleep_region_reg(s, s->soc->ps.disp[d][j]));
+			bool off_ok = d && t6050_display_word_off(value) &&
+				      (!j || t6050_display_word_off(r->display_saved[d][0]));
 
-			if (!t6050_display_word_ready(d, value)) {
+			if (!t6050_display_word_ready(d, value) && !off_ok) {
 				dev_info(s->dev, "display %u: word %u reads %#x\n", d, j, value);
 				return -EAGAIN;
 			}

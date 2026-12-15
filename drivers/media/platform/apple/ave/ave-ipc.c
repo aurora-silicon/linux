@@ -250,10 +250,12 @@ int ave_ipc_negotiate(struct ave_dev *ave, const u32 hello[4])
 {
 	const struct ave_fw_transport *t = ave->layout->abi->transport;
 	u8 *hs = ave->ipc.cpu + AVE_IPC_HANDSHAKE_OFF;
-	u64 ticks, offset_us;
+	u64 ticks, offset_us, fw_base;
 	u32 reply[4], off;
 	int ret;
 
+	if (ave->ipc.size < AVE_IPC_SHARED_OFF + AVE_IPC_SHARED_BYTES)
+		return -EINVAL;
 	ret = ave_ipc_check_hello(t, hello);
 	if (ret) {
 		dev_err(ave->dev, "unexpected hello {%#x, %#x, %#x, %#x}\n",
@@ -293,10 +295,11 @@ int ave_ipc_negotiate(struct ave_dev *ave, const u32 hello[4])
 		dev_err(ave->dev, "no answer to the IPC window: %d\n", ret);
 		return ret;
 	}
-	ave->ipc_fw_base = (u64)reply[1] << 32 | reply[0];
-	if (!ave->ipc_fw_base || !IS_ALIGNED(ave->ipc_fw_base, SZ_16K) ||
-	    ave->ipc_fw_base > U64_MAX - ave->ipc.size)
+	fw_base = (u64)reply[1] << 32 | reply[0];
+	if (!fw_base || !IS_ALIGNED(fw_base, SZ_16K) ||
+	    fw_base > U64_MAX - ave->ipc.size)
 		return -EPROTO;
+	ave->ipc_fw_base = fw_base;
 
 	memset(ave->ipc.cpu + AVE_IPC_CHANNEL_OFF, 0, ave->channel_bytes);
 	memset(hs, 0, AVE_HS_BYTES);
@@ -478,9 +481,14 @@ int ave_ipc_serve_smalloc(struct ave_dev *ave)
 
 	if (!r->slots)
 		return 0;
-	while (!(ret = ave_ring_recv(ave, r, &addr, &len))) {
-		u64 block = addr;
+	for (unsigned int n = 0; n < r->slots; n++) {
+		u64 block;
 		u32 bytes = 0;
+
+		ret = ave_ring_recv(ave, r, &addr, &len);
+		if (ret)
+			return ret == -EAGAIN ? served : ret;
+		block = addr;
 
 		if (addr) {
 			ret = ave_smalloc_put(ave, addr);
@@ -505,7 +513,7 @@ int ave_ipc_serve_smalloc(struct ave_dev *ave)
 			return ret;
 		served = 1;
 	}
-	return ret == -EAGAIN ? served : ret;
+	return served;
 }
 
 #define AVE_LOG_LINE_MAX 0x200
@@ -694,7 +702,9 @@ int ave_ipc_submit(struct ave_dev *ave, unsigned int buf, size_t len,
 	if (buf >= AVE_BUF_COUNT)
 		return -EINVAL;
 	off = ave_ipc_buf_offset(ave, buf, &max);
-	if (len > max || off > ave->ipc.size || len > ave->ipc.size - off)
+	if (off < 0 || len < abi->header_bytes || len > max ||
+	    !IS_ALIGNED(len, 4) || off > ave->ipc.size ||
+	    len > ave->ipc.size - off)
 		return -EINVAL;
 	cmd = ave->ipc.cpu + off;
 	wire_id = get_unaligned_le16(cmd);
@@ -711,8 +721,7 @@ int ave_ipc_submit(struct ave_dev *ave, unsigned int buf, size_t len,
 				    op, ave->fw_state);
 		return -EIO;
 	}
-	if (!op || len < abi->header_bytes || len > max ||
-	    !IS_ALIGNED(len, 4) || (ave->unacked & BIT(buf)) ||
+	if (!op || (ave->unacked & BIT(buf)) ||
 	    (reply && op >= ARRAY_SIZE(ave->want)))
 		return -EINVAL;
 
@@ -897,7 +906,8 @@ static int ave_ipc_poll_once(struct ave_dev *ave)
 		return -EPROTO;
 	/* Messages must not land in the buffers the host writes commands to. */
 	if (off < ave_ipc_command_end(ave) &&
-	    off + len > ave->layout->abi->transport->command_offset) {
+	    (off >= ave->layout->abi->transport->command_offset ||
+	     off + len > ave->layout->abi->transport->command_offset)) {
 		dev_err(ave->dev,
 			"firmware message at %#x overlaps the command area\n",
 			off);

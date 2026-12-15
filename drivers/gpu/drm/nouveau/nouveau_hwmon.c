@@ -33,6 +33,7 @@
 #include "nouveau_hwmon.h"
 
 #include <nvkm/subdev/iccsense.h>
+#include <nvkm/subdev/pmu.h>
 #include <nvkm/subdev/volt.h>
 
 #if defined(CONFIG_HWMON) || (defined(MODULE) && defined(CONFIG_HWMON_MODULE))
@@ -228,7 +229,7 @@ static const struct hwmon_channel_info * const nouveau_info[] = {
 	HWMON_CHANNEL_INFO(pwm,
 			   HWMON_PWM_INPUT | HWMON_PWM_ENABLE),
 	HWMON_CHANNEL_INFO(power,
-			   HWMON_P_INPUT | HWMON_P_CAP_MAX | HWMON_P_CRIT),
+			   HWMON_P_INPUT | HWMON_P_MAX | HWMON_P_CRIT),
 	NULL
 };
 
@@ -249,12 +250,14 @@ nouveau_power_is_visible(const void *data, u32 attr, int channel)
 	struct nouveau_drm *drm = nouveau_drm((struct drm_device *)data);
 	struct nvkm_iccsense *iccsense = nvxx_iccsense(drm);
 
-	if (!iccsense || !iccsense->data_valid || list_empty(&iccsense->rails))
+	if (!iccsense)
 		return 0;
 
 	switch (attr) {
 	case hwmon_power_input:
-		return 0444;
+		if (iccsense->data_valid && !list_empty(&iccsense->rails))
+			return 0444;
+		return 0;
 	case hwmon_power_max:
 		if (iccsense->power_w_max)
 			return 0444;
@@ -298,9 +301,21 @@ nouveau_pwm_is_visible(const void *data, u32 attr, int channel)
 	struct nouveau_drm *drm = nouveau_drm((struct drm_device *)data);
 	struct nvkm_therm *therm = nvxx_therm(drm);
 
-	if (!therm || !therm->attr_get || !therm->fan_get ||
-	    therm->fan_get(therm) < 0)
+	if (!therm || !therm->attr_get || !therm->fan_get)
 		return 0;
+
+	if (therm->subdev.device->pmu && therm->subdev.device->pmu->fan &&
+	    (attr == hwmon_pwm_input || attr == hwmon_pwm_enable))
+		return 0644;
+
+	if (therm->fan_get(therm) < 0)
+		return 0;
+
+	if (nvkm_therm_fan_hw_controlled(therm)) {
+		if (attr == hwmon_pwm_input)
+			return 0444;
+		return 0;
+	}
 
 	switch (attr) {
 	case hwmon_pwm_enable:
@@ -337,15 +352,16 @@ nouveau_fan_is_visible(const void *data, u32 attr, int channel)
 	struct nouveau_drm *drm = nouveau_drm((struct drm_device *)data);
 	struct nvkm_therm *therm = nvxx_therm(drm);
 
-	if (!therm || !therm->attr_get || nvkm_therm_fan_sense(therm) < 0)
+	if (!therm || !therm->attr_get || attr != hwmon_fan_input)
 		return 0;
 
-	switch (attr) {
-	case hwmon_fan_input:
+	/* A stale sample at registration must not hide the PMU tachometer.
+	 * nouveau_fan_read() checks freshness on each read.
+	 */
+	if (therm->subdev.device->pmu && therm->subdev.device->pmu->fan)
 		return 0444;
-	default:
-		return 0;
-	}
+
+	return nvkm_therm_fan_sense(therm) < 0 ? 0 : 0444;
 }
 
 static int
@@ -422,11 +438,17 @@ nouveau_fan_read(struct device *dev, u32 attr, int channel, long *val)
 		return -EOPNOTSUPP;
 
 	switch (attr) {
-	case hwmon_fan_input:
+	case hwmon_fan_input: {
+		int ret;
+
 		if (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON)
 			return -EINVAL;
-		*val = nvkm_therm_fan_sense(therm);
+		ret = nvkm_therm_fan_sense(therm);
+		if (ret < 0)
+			return ret;
+		*val = ret;
 		break;
+	}
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -471,18 +493,27 @@ nouveau_pwm_read(struct device *dev, u32 attr, int channel, long *val)
 	struct drm_device *drm_dev = dev_get_drvdata(dev);
 	struct nouveau_drm *drm = nouveau_drm(drm_dev);
 	struct nvkm_therm *therm = nvxx_therm(drm);
+	struct nvkm_pmu_fan *fan;
 
 	if (!therm || !therm->attr_get || !therm->fan_get)
 		return -EOPNOTSUPP;
 
+	fan = therm->subdev.device->pmu ? therm->subdev.device->pmu->fan : NULL;
+	if (fan && (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON ||
+		    nvkm_pmu_fan_stale(fan)))
+		return -EIO;
+
 	switch (attr) {
 	case hwmon_pwm_enable:
-		*val = therm->attr_get(therm, NVKM_THERM_ATTR_FAN_MODE);
+		if (fan)
+			*val = READ_ONCE(fan->manual) ? 1 : 2;
+		else
+			*val = therm->attr_get(therm, NVKM_THERM_ATTR_FAN_MODE);
 		break;
 	case hwmon_pwm_input:
 		if (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON)
 			return -EINVAL;
-		*val = therm->fan_get(therm);
+		*val = fan ? READ_ONCE(fan->duty) : therm->fan_get(therm);
 		break;
 	default:
 		return -EOPNOTSUPP;
@@ -497,6 +528,7 @@ nouveau_power_read(struct device *dev, u32 attr, int channel, long *val)
 	struct drm_device *drm_dev = dev_get_drvdata(dev);
 	struct nouveau_drm *drm = nouveau_drm(drm_dev);
 	struct nvkm_iccsense *iccsense = nvxx_iccsense(drm);
+	int power;
 
 	if (!iccsense)
 		return -EOPNOTSUPP;
@@ -505,13 +537,19 @@ nouveau_power_read(struct device *dev, u32 attr, int channel, long *val)
 	case hwmon_power_input:
 		if (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON)
 			return -EINVAL;
-		*val = nvkm_iccsense_read_all(iccsense);
+		/* The PMU rail can disappear on resume after hwmon registration. */
+		if (!iccsense->data_valid || list_empty(&iccsense->rails))
+			return -ENODATA;
+		power = nvkm_iccsense_read_all(iccsense);
+		if (power < 0)
+			return power;
+		*val = power;
 		break;
 	case hwmon_power_max:
-		*val = iccsense->power_w_max;
+		*val = (long)iccsense->power_w_max * 1000L;
 		break;
 	case hwmon_power_crit:
-		*val = iccsense->power_w_crit;
+		*val = (long)iccsense->power_w_crit * 1000L;
 		break;
 	default:
 		return -EOPNOTSUPP;
@@ -563,6 +601,16 @@ nouveau_pwm_write(struct device *dev, u32 attr, int channel, long val)
 
 	if (!therm || !therm->attr_set)
 		return -EOPNOTSUPP;
+
+	if (therm->subdev.device->pmu && therm->subdev.device->pmu->fan) {
+		struct nvkm_pmu *pmu = therm->subdev.device->pmu;
+
+		if (drm_dev->switch_power_state != DRM_SWITCH_POWER_ON)
+			return -EIO;
+		if (attr != hwmon_pwm_input && attr != hwmon_pwm_enable)
+			return -EOPNOTSUPP;
+		return pmu->fan->control(pmu, attr == hwmon_pwm_enable, val);
+	}
 
 	switch (attr) {
 	case hwmon_pwm_input:
@@ -686,7 +734,8 @@ nouveau_hwmon_init(struct drm_device *dev)
 	if (therm && therm->attr_get && therm->attr_set) {
 		if (nvkm_therm_temp_get(therm) >= 0)
 			special_groups[i++] = &temp1_auto_point_sensor_group;
-		if (therm->fan_get && therm->fan_get(therm) >= 0)
+		if (therm->fan_get && therm->fan_get(therm) >= 0 &&
+		    !nvkm_therm_fan_hw_controlled(therm))
 			special_groups[i++] = &pwm_fan_sensor_group;
 	}
 

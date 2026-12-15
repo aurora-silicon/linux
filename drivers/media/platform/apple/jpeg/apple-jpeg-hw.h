@@ -65,6 +65,8 @@
 #define AJ_T6050_PRE_ENCODE		0x1dc	/* T6050: cleared before MODE_ENCODE */
 #define AJ_T6050_ENC_CTRL		0x334
 #define  AJ_T6050_ENC_CTRL_ENCODE	0x35
+#define AJ_T6050_DEC_WIDTH		0x360	/* T6050: decode output width */
+#define AJ_T6050_DEC_HEIGHT		0x364	/* T6050: decode output height */
 /* Decode geometry and output format, from layout->decode_block_base. */
 #define AJ_DEC_MCUS_W			0x00
 #define AJ_DEC_MCUS_H			0x04
@@ -110,11 +112,15 @@
 #define AJ_HWREV_MASK			0xffff0fff
 /* ADT hw-type 0x101008; its stepping nibble is masked off like T8140's. */
 #define AJ_HWREV_T6041			0x100008
+/* ADT hw-type "e0010" on both T6020 engines (J416s), not T8112's 0x0e0008. */
+#define AJ_HWREV_T6020			0x0e0010
 /* ADT hw-type of the T8122/T6030/T6031/T6032 engines (not yet read back). */
 #define AJ_HWREV_T8122			0x0f0008
 #define AJ_HWREV_T8140			0x110000
 /* ADT hw-type 0x111010, its stepping nibble masked off. */
 #define AJ_HWREV_T6050			0x110010
+/* ADT hw-type 0x120008, its stepping nibble masked off. */
+#define AJ_HWREV_T8152			0x120008
 
 struct apple_jpeg_write {
 	u32 offset;
@@ -160,11 +166,13 @@ struct apple_jpeg_variant {
 };
 
 extern const struct apple_jpeg_variant apple_jpeg_t6000;
+extern const struct apple_jpeg_variant apple_jpeg_t6020;
 extern const struct apple_jpeg_variant apple_jpeg_t6041;
 extern const struct apple_jpeg_variant apple_jpeg_t6050;
 extern const struct apple_jpeg_variant apple_jpeg_t8112;
 extern const struct apple_jpeg_variant apple_jpeg_t8122;
 extern const struct apple_jpeg_variant apple_jpeg_t8140;
+extern const struct apple_jpeg_variant apple_jpeg_t8152;
 
 /* Chroma subsampling of the raw input, which the JPEG keeps. */
 enum apple_jpeg_subsampling {
@@ -228,28 +236,44 @@ static inline void apple_jpeg_raw_layout(u32 width, u32 height,
 					 enum apple_jpeg_subsampling s,
 					 struct apple_jpeg_layout *l)
 {
-	u32 rows = ALIGN(height, apple_jpeg_mcu_rows(s));
+	u64 bpl = ALIGN((u64)width, 16);
+	u64 rows = ALIGN((u64)height, apple_jpeg_mcu_rows(s));
+	u64 coff, cstride, cbytes, size;
 
-	l->bytesperline = ALIGN(width, 16);
-	l->chroma_offset = l->bytesperline * height;
+	if (!l)
+		return;
+	l->bytesperline = min_t(u64, bpl, U32_MAX);
+	if (check_mul_overflow(bpl, (u64)height, &coff) || coff > U32_MAX)
+		coff = U32_MAX;
+	l->chroma_offset = coff;
 	switch (s) {
 	case AJ_SUBSAMPLING_420:
-		l->chroma_stride = l->bytesperline;
-		l->sizeimage = l->chroma_offset + l->chroma_stride * (rows / 2);
+		cstride = bpl;
+		if (check_mul_overflow(cstride, rows / 2, &cbytes) ||
+		    check_add_overflow(coff, cbytes, &size))
+			size = U32_MAX;
 		break;
 	case AJ_SUBSAMPLING_422:
-		l->chroma_stride = l->bytesperline;
-		l->sizeimage = l->chroma_offset + l->chroma_stride * rows;
+		cstride = bpl;
+		if (check_mul_overflow(cstride, rows, &cbytes) ||
+		    check_add_overflow(coff, cbytes, &size))
+			size = U32_MAX;
 		break;
 	case AJ_SUBSAMPLING_444:
-		l->chroma_stride = 2 * l->bytesperline;
-		l->sizeimage = l->chroma_offset + l->chroma_stride * rows;
+		if (check_mul_overflow(bpl, 2ULL, &cstride))
+			cstride = U32_MAX;
+		if (check_mul_overflow(cstride, rows, &cbytes) ||
+		    check_add_overflow(coff, cbytes, &size))
+			size = U32_MAX;
 		break;
 	default:
-		l->chroma_stride = 0;
-		l->sizeimage = l->bytesperline * rows;
+		cstride = 0;
+		if (check_mul_overflow(bpl, rows, &size))
+			size = U32_MAX;
 		break;
 	}
+	l->chroma_stride = min_t(u64, cstride, U32_MAX);
+	l->sizeimage = min_t(u64, size, U32_MAX);
 }
 
 /* A kept CAPTURE size above the worst case is honoured up to this. */
@@ -357,5 +381,41 @@ bool apple_jpeg_can_decode(const struct apple_jpeg_variant *variant,
 int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 			    const struct apple_jpeg_dec_job *job,
 			    struct apple_jpeg_write *w, unsigned int max);
+
+#if IS_ENABLED(CONFIG_KUNIT)
+struct apple_jpeg;
+struct apple_jpeg_ctx;
+struct device;
+struct file;
+enum v4l2_buf_type;
+struct v4l2_m2m_dev;
+struct v4l2_m2m_ctx;
+struct v4l2_device;
+
+void aj_write(struct apple_jpeg *jpeg, u32 reg, u32 val);
+u32 aj_read(struct apple_jpeg *jpeg, u32 reg);
+void aj_finish(struct apple_jpeg *jpeg, struct apple_jpeg_ctx *ctx, int err);
+int aj_reset(struct apple_jpeg *jpeg);
+int aj_verify_power_off(struct apple_jpeg *jpeg);
+int aj_streamoff(struct file *file, void *priv, enum v4l2_buf_type type);
+struct apple_jpeg_ctx *aj_kunit_start_job(struct apple_jpeg *jpeg, struct file *file,
+					  struct v4l2_m2m_ctx *m2m_ctx);
+int aj_force_suspend(struct device *dev);
+int aj_suspend(struct device *dev);
+void aj_free(struct v4l2_device *v4l2_dev);
+void aj_cleanup(void *data);
+int aj_unbind(struct apple_jpeg *jpeg);
+struct v4l2_device *aj_kunit_v4l2_dev(struct apple_jpeg *jpeg);
+struct apple_jpeg *aj_kunit_alloc_dev(struct device *dev,
+				      struct v4l2_m2m_dev *m2m_dev);
+void aj_kunit_free_dev(struct apple_jpeg *jpeg);
+void aj_kunit_set_watchdog_state(struct apple_jpeg *jpeg,
+				 struct apple_jpeg_ctx *active,
+				 unsigned long deadline, bool arm_watchdog);
+void aj_kunit_run_watchdog(struct apple_jpeg *jpeg);
+void aj_kunit_get_watchdog_state(struct apple_jpeg *jpeg,
+				 struct apple_jpeg_ctx **active,
+				 bool *watchdog_pending);
+#endif
 
 #endif /* APPLE_JPEG_HW_H */

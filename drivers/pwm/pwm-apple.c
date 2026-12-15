@@ -172,7 +172,9 @@ static int apple_pwm_runtime_resume(struct device *dev)
 
 	writel(fpwm->on_cycles, fpwm->base + APPLE_PWM_ON_CYCLES);
 	writel(fpwm->off_cycles, fpwm->base + APPLE_PWM_OFF_CYCLES);
-	writel(fpwm->ctrl, fpwm->base + APPLE_PWM_CTRL);
+	writel(fpwm->ctrl | ((fpwm->ctrl & APPLE_PWM_CTRL_ENABLE) ?
+			     APPLE_PWM_CTRL_UPDATE : 0),
+	       fpwm->base + APPLE_PWM_CTRL);
 	return 0;
 }
 
@@ -190,6 +192,8 @@ static void apple_pwm_runtime_disable(void *data)
 }
 
 static const struct dev_pm_ops apple_pwm_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+				 pm_runtime_force_resume)
 	RUNTIME_PM_OPS(apple_pwm_runtime_suspend, apple_pwm_runtime_resume, NULL)
 };
 

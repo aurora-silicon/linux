@@ -3289,6 +3289,91 @@ static void tb_test_pci_host_daisy_chain(struct kunit *test)
 	tb_tunnel_put(root_tunnel);
 }
 
+struct tb_test_usb3_host {
+	struct tb_nhi nhi;
+	unsigned int ups;
+	unsigned int downs;
+	int result;
+};
+
+static int tb_test_usb3_host_changed(struct tb_nhi *nhi, bool active)
+{
+	struct tb_test_usb3_host *host = container_of(nhi, struct tb_test_usb3_host, nhi);
+
+	if (active)
+		host->ups++;
+	else
+		host->downs++;
+	return host->result;
+}
+
+static void tb_test_usb3_host_daisy_chain(struct kunit *test)
+{
+	static const struct tb_nhi_ops ops = {
+		.usb3_tunnel_changed = tb_test_usb3_host_changed,
+	};
+	struct tb_tunnel *root_tunnel, *downstream_tunnel;
+	struct tb_switch *root, *dev1, *dev2;
+	struct tb_test_usb3_host *host;
+	struct tb *tb;
+
+	host = kunit_kzalloc(test, sizeof(*host), GFP_KERNEL);
+	tb = kunit_kzalloc(test, sizeof(*tb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, host);
+	KUNIT_ASSERT_NOT_NULL(test, tb);
+	host->nhi.ops = &ops;
+	tb->nhi = &host->nhi;
+	root = alloc_host(test);
+	KUNIT_ASSERT_NOT_NULL(test, root);
+	dev1 = alloc_dev_default(test, root, 0x1, true);
+	KUNIT_ASSERT_NOT_NULL(test, dev1);
+	dev2 = alloc_dev_default(test, dev1, 0x701, true);
+	KUNIT_ASSERT_NOT_NULL(test, dev2);
+	root_tunnel = tb_tunnel_alloc_usb3(tb, &dev1->ports[16], &root->ports[12], 0, 0);
+	KUNIT_ASSERT_NOT_NULL(test, root_tunnel);
+	downstream_tunnel = tb_tunnel_alloc_usb3(tb, &dev2->ports[16], &dev1->ports[17], 0, 0);
+	KUNIT_ASSERT_NOT_NULL(test, downstream_tunnel);
+
+	/* Nothing to take back from a tunnel the host was never told about. */
+	tb_usb3_tunnel_deactivate_host(root_tunnel);
+	KUNIT_EXPECT_EQ(test, host->downs, 0U);
+
+	KUNIT_EXPECT_EQ(test, tb_usb3_tunnel_activate_host(root_tunnel), 0);
+	KUNIT_EXPECT_TRUE(test, root_tunnel->host_usb3_activated);
+	KUNIT_EXPECT_EQ(test, host->ups, 1U);
+
+	/* The tunnel to a second dock does not carry the host's controller. */
+	KUNIT_EXPECT_EQ(test, tb_usb3_tunnel_activate_host(downstream_tunnel), 0);
+	KUNIT_EXPECT_FALSE(test, downstream_tunnel->host_usb3_activated);
+	KUNIT_EXPECT_EQ(test, host->ups, 1U);
+	tb_usb3_tunnel_deactivate_host(downstream_tunnel);
+	KUNIT_EXPECT_EQ(test, host->downs, 0U);
+
+	/* A tunnel kept through a sleep is neither announced nor taken back again. */
+	root_tunnel->sleep_replay = true;
+	KUNIT_EXPECT_EQ(test, tb_usb3_tunnel_activate_host(root_tunnel), 0);
+	tb_usb3_tunnel_deactivate_host(root_tunnel);
+	root_tunnel->sleep_replay = false;
+	KUNIT_EXPECT_EQ(test, host->ups, 1U);
+	KUNIT_EXPECT_EQ(test, host->downs, 0U);
+
+	/* Taken back exactly once. */
+	tb_usb3_tunnel_deactivate_host(root_tunnel);
+	tb_usb3_tunnel_deactivate_host(root_tunnel);
+	KUNIT_EXPECT_EQ(test, host->downs, 1U);
+	KUNIT_EXPECT_FALSE(test, root_tunnel->host_usb3_activated);
+
+	/* A change the host refused is still taken back. */
+	host->result = -EAGAIN;
+	KUNIT_EXPECT_EQ(test, tb_usb3_tunnel_activate_host(root_tunnel), -EAGAIN);
+	KUNIT_EXPECT_TRUE(test, root_tunnel->host_usb3_activated);
+	tb_usb3_tunnel_deactivate_host(root_tunnel);
+	KUNIT_EXPECT_EQ(test, host->downs, 2U);
+
+	tb_tunnel_put(downstream_tunnel);
+	tb_tunnel_put(root_tunnel);
+}
+
 struct tb_test_dp_host {
 	struct tb_nhi nhi;
 	unsigned int disconnects;
@@ -4093,9 +4178,17 @@ struct tb_test_cm {
 	struct tb *tb;
 	struct tb_switch *host, *dev;
 	u32 regs[2][20][16];
+	/* The host's display side (tb_test_cm_nhi_ops) */
+	bool awaits, retirable;
+	unsigned int retires, asked;
+	u64 retired;
 };
 
 #define TB_TEST_CM_CAP		0x10
+#define TB_TEST_CM_HBR2_X4	(DP_COMMON_CAP_RATE_HBR2 << DP_COMMON_CAP_RATE_SHIFT | \
+				 DP_COMMON_CAP_4_LANES << DP_COMMON_CAP_LANES_SHIFT)
+#define TB_TEST_CM_HBR3_X2	(DP_COMMON_CAP_RATE_HBR3 << DP_COMMON_CAP_RATE_SHIFT | \
+				 DP_COMMON_CAP_2_LANES << DP_COMMON_CAP_LANES_SHIFT)
 #define TB_TEST_CM_HBR3_X4	(DP_COMMON_CAP_RATE_HBR3 << DP_COMMON_CAP_RATE_SHIFT | \
 				 DP_COMMON_CAP_4_LANES << DP_COMMON_CAP_LANES_SHIFT)
 
@@ -4249,6 +4342,19 @@ static void tb_test_dp_shared_rate_counted(struct kunit *test)
 }
 
 /*
+ * tb_dp_host_rate_limit() for a pairing pass that is not part of a re-link:
+ * it holds no system sleep admission once it returns.
+ */
+static u32 tb_test_cm_rate_limit(struct kunit *test, struct tb *tb)
+{
+	bool relinking;
+	u32 rate = tb_dp_host_rate_limit(tb, &relinking);
+
+	KUNIT_EXPECT_FALSE(test, relinking);
+	return rate;
+}
+
+/*
  * TB_HOST_DP_SHARED_RATE, through the connection manager: A (host DP IN 5 to
  * device DP OUT 13) is left alone at HBR2 when B (DP IN 6 to DP OUT 14) goes,
  * and C is plugged into DP OUT 14 during the debounce. Pairing drops A's
@@ -4291,7 +4397,7 @@ static void tb_test_dp_shared_rate_arrival(struct kunit *test, bool bw_mode, boo
 
 	/* C comes on DP OUT 14: pairing takes HBR2 for it, A's re-link dropped */
 	list_add_tail(&cm->dev->ports[14].list, resources);
-	KUNIT_EXPECT_EQ(test, tb_dp_host_rate_limit(cm->tb), 5400U);
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 5400U);
 	KUNIT_EXPECT_FALSE(test, a->host_relink);
 	KUNIT_EXPECT_EQ(test, a->host_rate_limit, 5400U);
 	KUNIT_EXPECT_EQ(test, a->max_rate, 5400U);
@@ -4335,6 +4441,406 @@ static void tb_test_dp_shared_rate_debounce(struct kunit *test)
 static void tb_test_dp_shared_rate_debounce_deferred(struct kunit *test)
 {
 	tb_test_dp_shared_rate_arrival(test, false, true);
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE: a re-link that would be made now while the
+ * tunnel's display reads its DPRX through it is held until that is over;
+ * the other decisions stand.
+ */
+static void tb_test_dp_shared_rate_settle(struct kunit *test)
+{
+	KUNIT_EXPECT_EQ(test, tb_dp_relink_settle(TB_DP_RELINK_NOW, true), TB_DP_RELINK_HOLD);
+	KUNIT_EXPECT_EQ(test, tb_dp_relink_settle(TB_DP_RELINK_NOW, false), TB_DP_RELINK_NOW);
+	KUNIT_EXPECT_EQ(test, tb_dp_relink_settle(TB_DP_RELINK_WAIT, true), TB_DP_RELINK_WAIT);
+	KUNIT_EXPECT_EQ(test, tb_dp_relink_settle(TB_DP_RELINK_NONE, true), TB_DP_RELINK_NONE);
+	KUNIT_EXPECT_EQ(test, tb_dp_relink_settle(TB_DP_RELINK_WAIT, false), TB_DP_RELINK_WAIT);
+	KUNIT_EXPECT_EQ(test, tb_dp_relink_settle(TB_DP_RELINK_NONE, false), TB_DP_RELINK_NONE);
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE, through the connection manager: A (host DP IN 5 to
+ * device DP OUT 13) came up alone at HBR3 and its display is reading its
+ * DPRX when a second display shows up on DP OUT 14 (a dock that reports
+ * its displays one at a time). Pairing does not re-link A under its
+ * display's Activate: A stays listed at HBR3 with its DPRX read going, no
+ * host DP IN is paired, and the pairing waits for A's activation. Once A's
+ * DPRX read is canceled the hold no longer applies.
+ */
+static void tb_test_dp_shared_rate_dprx_hold(struct kunit *test)
+{
+	struct tb_test_cm *cm = tb_test_cm_alloc(test);
+	struct list_head *resources = tb_test_cm_dp_resources(cm->tb);
+	struct tb_port *in = &cm->host->ports[5];
+	struct tb_tunnel *a;
+
+	a = tb_test_cm_dp_tunnel(test, cm, in, &cm->dev->ports[13], 8100, 8100);
+	a->host_max_rate = 8100;
+	/* Activated, its DPRX not done: tb_dp_dprx_start() */
+	a->state = TB_TUNNEL_ACTIVATING;
+	a->dprx_started = true;
+	list_add_tail(&cm->host->ports[5].list, resources);
+	list_add_tail(&cm->host->ports[6].list, resources);
+	list_add_tail(&cm->dev->ports[13].list, resources);
+	list_add_tail(&cm->dev->ports[14].list, resources);
+
+	mutex_lock(&cm->tb->lock);
+	KUNIT_EXPECT_TRUE(test, tb_dp_tunnel_dprx_pending(a));
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 0U);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_relink_held(cm->tb));
+	/* Not re-linked: the same tunnel, its rate and DPRX read as they were */
+	KUNIT_EXPECT_PTR_EQ(test, list_first_entry(tb_test_cm_tunnels(cm->tb),
+						   struct tb_tunnel, list), a);
+	KUNIT_EXPECT_EQ(test, a->host_rate, 8100U);
+	KUNIT_EXPECT_EQ(test, a->host_rate_limit, 8100U);
+	KUNIT_EXPECT_TRUE(test, a->dprx_started);
+	KUNIT_EXPECT_FALSE(test, a->dprx_canceled);
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_relink_armed(cm->tb));
+
+	/* Its DPRX read given up (torn down by whoever canceled it): no hold */
+	a->dprx_canceled = true;
+	KUNIT_EXPECT_FALSE(test, tb_dp_tunnel_dprx_pending(a));
+	a->dprx_canceled = false;
+	/* DPRX done: not pending any more either */
+	a->state = TB_TUNNEL_ACTIVE;
+	KUNIT_EXPECT_FALSE(test, tb_dp_tunnel_dprx_pending(a));
+	a->dprx_started = false;
+	mutex_unlock(&cm->tb->lock);
+
+	INIT_LIST_HEAD(resources);
+	tb_test_cm_dp_tunnel_put(a);
+	put_device(&cm->tb->dev);
+}
+
+/* The host's display side, as the Apple glue reports it */
+static bool tb_test_cm_awaits_display(struct tb_nhi *nhi, struct tb_port *in)
+{
+	struct tb_test_cm *cm = container_of(nhi, struct tb_test_cm, nhi);
+
+	return cm->awaits;
+}
+
+static bool tb_test_cm_retirable(struct tb_nhi *nhi, struct tb_port *in, u64 generation)
+{
+	struct tb_test_cm *cm = container_of(nhi, struct tb_test_cm, nhi);
+
+	cm->asked++;
+	return cm->retirable;
+}
+
+static bool tb_test_cm_retire_waiting(struct tb_nhi *nhi, struct tb_port *in, u64 generation)
+{
+	struct tb_test_cm *cm = container_of(nhi, struct tb_test_cm, nhi);
+
+	cm->retires++;
+	if (cm->retirable)
+		cm->retired = generation;
+	return cm->retirable;
+}
+
+static const struct tb_nhi_ops tb_test_cm_nhi_ops = {
+	.dp_tunnel_awaits_display = tb_test_cm_awaits_display,
+	.dp_tunnel_retirable = tb_test_cm_retirable,
+	.dp_tunnel_retire_waiting = tb_test_cm_retire_waiting,
+};
+
+/*
+ * TB_HOST_DP_SHARED_RATE: A (host DP IN 5 to device DP OUT 13) is up alone
+ * at HBR3, announced to the host's display side as handoff 7, its DPRX read
+ * started with the connection manager's callbacks, and a second display
+ * shows up on DP OUT 14. The DPRX work is the real one, on the domain queue,
+ * holding the references tb_dp_dprx_start() takes.
+ */
+static struct tb_tunnel *tb_test_cm_held_pair(struct kunit *test, struct tb_test_cm *cm)
+{
+	struct list_head *resources = tb_test_cm_dp_resources(cm->tb);
+	struct tb_tunnel *a;
+
+	cm->nhi.ops = &tb_test_cm_nhi_ops;
+	cm->tb->wq = alloc_ordered_workqueue("tb-cm-test", 0);
+	KUNIT_ASSERT_NOT_NULL(test, cm->tb->wq);
+	a = tb_test_cm_dp_tunnel(test, cm, &cm->host->ports[5], &cm->dev->ports[13],
+				 8100, 8100);
+	a->host_max_rate = 8100;
+	a->state = TB_TUNNEL_ACTIVATING;
+	a->host_dp_notified = true;
+	a->host_dp_generation = 7;
+	tb_test_cm_dp_callbacks(a);
+	list_add_tail(&cm->host->ports[5].list, resources);
+	list_add_tail(&cm->host->ports[6].list, resources);
+	list_add_tail(&cm->dev->ports[13].list, resources);
+	list_add_tail(&cm->dev->ports[14].list, resources);
+	kref_get(&a->kref);
+	tb_domain_get(cm->tb);
+	a->dprx_started = true;
+	a->dprx_timeout = ktime_sub_ms(ktime_get(), 1000);
+	/* Not before the test runs it (mod_delayed_work()) */
+	queue_delayed_work(cm->tb->wq, &a->dprx_work, 60 * HZ);
+	return a;
+}
+
+/* Stop A's DPRX work, drain the queue, and take A down as the test made it. */
+static void tb_test_cm_held_pair_put(struct kunit *test, struct tb_test_cm *cm,
+				     struct tb_tunnel *a)
+{
+	mutex_lock(&cm->tb->lock);
+	tb_dp_tunnel_cancel_dprx(a);
+	tb_test_cm_set_state(cm->tb, false, true);
+	mutex_unlock(&cm->tb->lock);
+	flush_workqueue(cm->tb->wq);
+	tb_test_cm_stop(cm->tb);
+	destroy_workqueue(cm->tb->wq);
+	KUNIT_EXPECT_EQ(test, kref_read(&a->kref), 1U);
+	KUNIT_EXPECT_EQ(test, kref_read(&cm->tb->dev.kobj.kref), 1U);
+	INIT_LIST_HEAD(tb_test_cm_dp_resources(cm->tb));
+	tb_test_cm_dp_tunnel_put(a);
+	put_device(&cm->tb->dev);
+}
+
+/*
+ * The display side has A's DP IN and reads its DPRX: the host does not let
+ * it go, and pairing holds A's re-link. Then the display side refuses A a
+ * pipeline after all: A waits for one, with no display reading its DPRX.
+ * The real DPRX work, finding that, keeps waiting (its deadline renewed, no
+ * callback) and has pairing decide again, which lets A go now. Hotplug runs.
+ */
+static void tb_test_dp_shared_rate_hold_pipeline_wait(struct kunit *test)
+{
+	struct tb_test_cm *cm = tb_test_cm_alloc(test);
+	struct tb_tunnel *a = tb_test_cm_held_pair(test, cm);
+
+	mutex_lock(&cm->tb->lock);
+	tb_test_cm_set_state(cm->tb, true, false);
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 0U);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_relink_held(cm->tb));
+	KUNIT_EXPECT_EQ(test, cm->retires, 1U);
+	KUNIT_EXPECT_EQ(test, cm->retired, 0ULL);
+	KUNIT_EXPECT_TRUE(test, a->host_dp_notified);
+
+	cm->awaits = true;
+	cm->retirable = true;
+	mod_delayed_work(cm->tb->wq, &a->dprx_work, 0);
+	mutex_unlock(&cm->tb->lock);
+	flush_workqueue(cm->tb->wq);
+
+	mutex_lock(&cm->tb->lock);
+	KUNIT_EXPECT_EQ(test, a->state, TB_TUNNEL_ACTIVATING);
+	KUNIT_EXPECT_TRUE(test, a->dprx_started);
+	KUNIT_EXPECT_TRUE(test, ktime_after(a->dprx_timeout, ktime_get()));
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_relink_held(cm->tb));
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_pending(cm->tb));
+	/* What pairing finds now: A may go, its handoff retired */
+	KUNIT_EXPECT_TRUE(test, tb_dp_tunnel_release_display(a));
+	KUNIT_EXPECT_EQ(test, cm->retired, 7ULL);
+	KUNIT_EXPECT_FALSE(test, a->host_dp_notified);
+	mutex_unlock(&cm->tb->lock);
+
+	tb_test_cm_held_pair_put(test, cm, a);
+}
+
+/*
+ * A was refused a pipeline before and its retry is admitted when the second
+ * display shows up: pairing holds A's re-link. The real DPRX work finds the
+ * host waiting for a pipeline (the attempt is under way): it renews the
+ * DPRX deadline, so the retry keeps the tunnel however long it takes to
+ * reach the display, and does not have pairing ask again while the attempt
+ * runs. Once the attempt is refused, it does.
+ */
+static void tb_test_dp_shared_rate_hold_retry_admitted(struct kunit *test)
+{
+	struct tb_test_cm *cm = tb_test_cm_alloc(test);
+	struct tb_tunnel *a = tb_test_cm_held_pair(test, cm);
+
+	mutex_lock(&cm->tb->lock);
+	tb_test_cm_set_state(cm->tb, true, false);
+	cm->awaits = true;
+	cm->retirable = false;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 0U);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_relink_held(cm->tb));
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_dp_pending(cm->tb));
+	mod_delayed_work(cm->tb->wq, &a->dprx_work, 0);
+	mutex_unlock(&cm->tb->lock);
+	flush_workqueue(cm->tb->wq);
+
+	mutex_lock(&cm->tb->lock);
+	KUNIT_EXPECT_EQ(test, a->state, TB_TUNNEL_ACTIVATING);
+	KUNIT_EXPECT_TRUE(test, ktime_after(a->dprx_timeout, ktime_get()));
+	KUNIT_EXPECT_EQ(test, cm->asked, 1U);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_relink_held(cm->tb));
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_dp_pending(cm->tb));
+
+	/* The attempt is refused: no display reads A's DPRX */
+	cm->retirable = true;
+	mod_delayed_work(cm->tb->wq, &a->dprx_work, 0);
+	mutex_unlock(&cm->tb->lock);
+	flush_workqueue(cm->tb->wq);
+
+	mutex_lock(&cm->tb->lock);
+	KUNIT_EXPECT_EQ(test, cm->asked, 2U);
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_relink_held(cm->tb));
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_pending(cm->tb));
+	KUNIT_EXPECT_EQ(test, cm->retired, 0ULL);
+	mutex_unlock(&cm->tb->lock);
+
+	tb_test_cm_held_pair_put(test, cm, a);
+}
+
+/*
+ * A waits for a display pipeline, but an attempt to hand it to a display is
+ * under way when the second display shows up: the host does not let A go
+ * (a display may be woken from that attempt), and pairing holds A's re-link
+ * instead of taking it. A host without the hook never lets a tunnel go
+ * while its DPRX read runs; one whose DPRX read is done always does.
+ */
+static void tb_test_dp_shared_rate_hold_handoff(struct kunit *test)
+{
+	struct tb_test_cm *cm = tb_test_cm_alloc(test);
+	struct tb_tunnel *a = tb_test_cm_held_pair(test, cm);
+
+	mutex_lock(&cm->tb->lock);
+	cm->awaits = true;
+	cm->retirable = false;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 0U);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_relink_held(cm->tb));
+	KUNIT_EXPECT_EQ(test, cm->retires, 1U);
+	KUNIT_EXPECT_TRUE(test, a->host_dp_notified);
+	KUNIT_EXPECT_PTR_EQ(test, list_first_entry(tb_test_cm_tunnels(cm->tb),
+						   struct tb_tunnel, list), a);
+	KUNIT_EXPECT_EQ(test, a->host_rate, 8100U);
+
+	cm->nhi.ops = NULL;
+	KUNIT_EXPECT_FALSE(test, tb_dp_tunnel_release_display(a));
+	a->state = TB_TUNNEL_ACTIVE;
+	KUNIT_EXPECT_TRUE(test, tb_dp_tunnel_release_display(a));
+	a->state = TB_TUNNEL_ACTIVATING;
+	cm->nhi.ops = &tb_test_cm_nhi_ops;
+	KUNIT_EXPECT_EQ(test, cm->retires, 1U);
+	mutex_unlock(&cm->tb->lock);
+
+	tb_test_cm_held_pair_put(test, cm, a);
+}
+
+/*
+ * A's re-link is held and its DPRX read ends (given up here) through the
+ * real DPRX work and callback while hotplug is stopped for system sleep:
+ * the pairing request is recorded for thaw, resume or complete to replay.
+ * Once the domain is stopping, nothing is recorded.
+ */
+static void tb_test_dp_shared_rate_hold_frozen(struct kunit *test)
+{
+	struct tb_test_cm *cm = tb_test_cm_alloc(test);
+	struct tb_tunnel *a = tb_test_cm_held_pair(test, cm);
+
+	mutex_lock(&cm->tb->lock);
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 0U);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_relink_held(cm->tb));
+	/* tb_freeze_noirq() */
+	tb_test_cm_set_state(cm->tb, false, false);
+	a->dprx_canceled = true;
+	mod_delayed_work(cm->tb->wq, &a->dprx_work, 0);
+	mutex_unlock(&cm->tb->lock);
+	flush_workqueue(cm->tb->wq);
+
+	mutex_lock(&cm->tb->lock);
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_relink_held(cm->tb));
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_pending(cm->tb));
+	/* The work's references are gone with its callback */
+	KUNIT_EXPECT_EQ(test, kref_read(&a->kref), 1U);
+
+	/* Held again, and the domain is stopping when it ends */
+	a->dprx_canceled = false;
+	tb_test_cm_set_state(cm->tb, true, false);
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 0U);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_relink_held(cm->tb));
+	tb_test_cm_set_state(cm->tb, false, true);
+	kref_get(&a->kref);
+	tb_domain_get(cm->tb);
+	a->dprx_canceled = true;
+	queue_delayed_work(cm->tb->wq, &a->dprx_work, 0);
+	mutex_unlock(&cm->tb->lock);
+	flush_workqueue(cm->tb->wq);
+
+	mutex_lock(&cm->tb->lock);
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_relink_held(cm->tb));
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_dp_pending(cm->tb));
+	mutex_unlock(&cm->tb->lock);
+
+	tb_test_cm_held_pair_put(test, cm, a);
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE: when two HBR3 DP OUT sinks share a host router and
+ * at least one is capped at <= 2 lanes, pairing shares HBR3 (8100 Mb/s) so
+ * both streams can run HBR3 x2 instead of starving the 2-lane sink at HBR2 x2.
+ * Two 4-lane sinks, any HBR2-only sink, an active 4-lane HBR3 tunnel, or an
+ * active HBR2 tunnel fall back to the shared HBR2 (5400 Mb/s) cap.
+ */
+static void tb_test_dp_shared_rate_narrow_hbr3(struct kunit *test)
+{
+	struct tb_test_cm *cm = tb_test_cm_alloc(test);
+	struct list_head *resources = tb_test_cm_dp_resources(cm->tb);
+	struct tb_tunnel *a, *b;
+
+	list_add_tail(&cm->host->ports[5].list, resources);
+	list_add_tail(&cm->host->ports[6].list, resources);
+	list_add_tail(&cm->dev->ports[13].list, resources);
+	list_add_tail(&cm->dev->ports[14].list, resources);
+
+	mutex_lock(&cm->tb->lock);
+
+	/* Unpaired: 2-lane HBR3 + 4-lane HBR3 shares HBR3 */
+	cm->regs[1][13][DP_LOCAL_CAP] = TB_TEST_CM_HBR3_X2;
+	cm->regs[1][14][DP_LOCAL_CAP] = TB_TEST_CM_HBR3_X4;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 8100U);
+
+	/* Unpaired: two 4-lane HBR3 sinks keep shared HBR2 */
+	cm->regs[1][13][DP_LOCAL_CAP] = TB_TEST_CM_HBR3_X4;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 5400U);
+
+	/* Unpaired: 2-lane HBR3 + 4-lane HBR2 keeps shared HBR2 */
+	cm->regs[1][13][DP_LOCAL_CAP] = TB_TEST_CM_HBR3_X2;
+	cm->regs[1][14][DP_LOCAL_CAP] = TB_TEST_CM_HBR2_X4;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 5400U);
+
+	/* Active 2-lane HBR3 tunnel + unpaired 4-lane HBR3 sink keeps HBR3 */
+	cm->regs[1][14][DP_LOCAL_CAP] = TB_TEST_CM_HBR3_X4;
+	a = tb_test_cm_dp_tunnel(test, cm, &cm->host->ports[5],
+				 &cm->dev->ports[13], 8100, 8100);
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 8100U);
+
+	/* Existing tunnel already at HBR2 stays at HBR2 */
+	a->host_rate = 5400;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 5400U);
+	a->host_rate = 8100;
+
+	/* Both active: 2-lane HBR3 + 4-lane sink settled at 2 lanes keeps HBR3 */
+	b = tb_test_cm_dp_tunnel(test, cm, &cm->host->ports[6],
+				 &cm->dev->ports[14], 8100, 8100);
+	cm->regs[0][6][DP_COMMON_CAP] = TB_TEST_CM_HBR3_X2 | DP_COMMON_CAP_DPRX_DONE;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 8100U);
+
+	/* Before DPRX completes, DP_REMOTE_CAP capped to 2 lanes still keeps HBR3 */
+	cm->regs[0][6][DP_COMMON_CAP] = 0;
+	cm->regs[0][6][DP_REMOTE_CAP] = TB_TEST_CM_HBR3_X2;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 8100U);
+
+	/* Active 4-lane HBR3 tunnel at 4 active lanes holds re-pair until DPRX settles */
+	tb_test_cm_dp_tunnel_put(a);
+	cm->regs[0][5][ADP_DP_CS_0] = 0;
+	cm->regs[1][13][ADP_DP_CS_0] = 0;
+	cm->regs[0][6][DP_COMMON_CAP] = TB_TEST_CM_HBR3_X4 | DP_COMMON_CAP_DPRX_DONE;
+	b->state = TB_TUNNEL_ACTIVATING;
+	b->dprx_started = true;
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 0U);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_relink_held(cm->tb));
+	b->state = TB_TUNNEL_ACTIVE;
+	b->dprx_started = false;
+
+	mutex_unlock(&cm->tb->lock);
+
+	INIT_LIST_HEAD(resources);
+	tb_test_cm_dp_tunnel_put(b);
+	put_device(&cm->tb->dev);
 }
 
 /*
@@ -5128,6 +5634,135 @@ static void tb_test_path_discover_shorter(struct kunit *test)
 	tb_port_release_out_hopid(unlinked, 8);
 }
 
+static void tb_test_drom_parse_host_info(struct kunit *test)
+{
+	/* Synthetic v1 host DROM: 22-byte header + vendor "Apple Inc." + device "Host" */
+	u8 v1[] = {
+		0x00, /* uid_crc8 filled below */
+		0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, /* uid */
+		0x00, 0x00, 0x00, 0x00, /* data_crc32 */
+		0x01, /* rev 1 */
+		0x00, 0x00, /* data_len filled below */
+		0x01, 0x00, /* vendor 0x0001 */
+		0x0f, 0x00, /* device 0x000f */
+		0x01, 0x00, /* model_rev, eeprom_rev */
+		TB_TEST_DROM_GENERIC(13, 1), 'A', 'p', 'p', 'l', 'e', ' ', 'I', 'n', 'c', '.', 0,
+		TB_TEST_DROM_GENERIC(7, 2), 'H', 'o', 's', 't', 0,
+	};
+	/* Synthetic v0 host DROM with zero UID and trailing DT padding (as on T6050 DT) */
+	u8 v0[] = {
+		0xdb,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00,
+		0x00,
+		0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		TB_TEST_DROM_GENERIC(14, 1),
+		'A', 'p', 'p', 'l', 'e', ',', ' ', 'I', 'n', 'c', '.', 0,
+		TB_TEST_DROM_GENERIC(6, 2), 'i', 'O', 'S', 0,
+		0x00, 0x00, 0x00, /* trailing zero padding as in Apple DT */
+	};
+	struct tb_standby_host_info info = {};
+	char vendor[32] = "";
+	char device[32] = "";
+	u64 uid = 0;
+
+	v1[0] = tb_test_crc8(v1 + 1, 8);
+	v1[14] = sizeof(v1) - 13;
+	KUNIT_ASSERT_EQ(test, tb_drom_parse_host_info(v1, sizeof(v1), &uid, &info,
+						      vendor, sizeof(vendor),
+						      device, sizeof(device)), 0);
+	KUNIT_EXPECT_EQ(test, uid, 0x8877665544332211ULL);
+	KUNIT_EXPECT_EQ(test, info.vendor, (u16)0x0001);
+	KUNIT_EXPECT_EQ(test, info.device, (u16)0x000f);
+	KUNIT_EXPECT_STREQ(test, info.vendor_name, "Apple Inc.");
+	KUNIT_EXPECT_STREQ(test, info.device_name, "Host");
+
+	memset(&info, 0, sizeof(info));
+	uid = 0xdeadbeefULL;
+	v0[14] = sizeof(v0) - 3 - 13;
+	KUNIT_ASSERT_EQ(test, tb_drom_parse_host_info(v0, sizeof(v0), &uid, &info,
+						      vendor, sizeof(vendor),
+						      device, sizeof(device)), 0);
+	KUNIT_EXPECT_EQ(test, uid, 0ULL);
+	KUNIT_EXPECT_EQ(test, info.vendor, (u16)0);
+	KUNIT_EXPECT_EQ(test, info.device, (u16)0);
+	KUNIT_EXPECT_STREQ(test, info.vendor_name, "Apple, Inc.");
+	KUNIT_EXPECT_STREQ(test, info.device_name, "iOS");
+
+	/* Malformed or truncated DROM returns -EINVAL without OOB reads */
+	KUNIT_EXPECT_EQ(test, tb_drom_parse_host_info(v1, 8, &uid, &info,
+						      vendor, sizeof(vendor),
+						      device, sizeof(device)), -EINVAL);
+	KUNIT_EXPECT_EQ(test, tb_drom_parse_host_info(v1, sizeof(v1) - 1, &uid, &info,
+						      vendor, sizeof(vendor),
+						      device, sizeof(device)), -EINVAL);
+}
+
+static void tb_test_standby_domain_lifecycle(struct kunit *test)
+{
+	struct tb_standby_host_info info = {
+		.vendor = 0x0001,
+		.device = 0x000f,
+		.vendor_name = "Apple Inc.",
+		.device_name = "Host",
+		.generation = 4,
+		.usb4_major = 2,
+		.usb4_minor = 0,
+		.security_level = TB_SECURITY_USER,
+		.iommu_dma_protection = true,
+		.deauthorization = true,
+	};
+	struct tb_standby_domain *sd;
+	struct device *parent, *dom_dev, *host_dev;
+	char dom_name[16], host_name[16];
+	int idx;
+
+	uuid_gen(&info.uuid);
+	parent = kunit_device_register(test, "tb-test-standby-parent");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, parent);
+
+	sd = tb_standby_domain_add(parent, &info);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sd);
+
+	dom_dev = device_find_any_child(parent);
+	KUNIT_ASSERT_NOT_NULL(test, dom_dev);
+	KUNIT_EXPECT_STREQ(test, dom_dev->type->name, "thunderbolt_domain");
+	KUNIT_EXPECT_FALSE(test, tb_is_switch(dom_dev));
+	KUNIT_ASSERT_EQ(test, strncmp(dev_name(dom_dev), "domain", 6), 0);
+	KUNIT_ASSERT_EQ(test, kstrtoint(dev_name(dom_dev) + 6, 10, &idx), 0);
+	scnprintf(dom_name, sizeof(dom_name), "domain%d", idx);
+	scnprintf(host_name, sizeof(host_name), "%d-0", idx);
+
+	host_dev = device_find_any_child(dom_dev);
+	KUNIT_ASSERT_NOT_NULL(test, host_dev);
+	KUNIT_EXPECT_STREQ(test, dev_name(host_dev), host_name);
+	KUNIT_EXPECT_STREQ(test, host_dev->type->name, "thunderbolt_device");
+	KUNIT_EXPECT_FALSE(test, tb_is_switch(host_dev));
+
+	put_device(host_dev);
+	put_device(dom_dev);
+
+	tb_standby_domain_remove(sd);
+	KUNIT_EXPECT_NULL(test, bus_find_device_by_name(&tb_bus_type, NULL, dom_name));
+	KUNIT_EXPECT_NULL(test, bus_find_device_by_name(&tb_bus_type, NULL, host_name));
+
+	/*
+	 * Re-adding registers a fresh standby domain under the same parent. Its
+	 * index need not be the one just freed: with CONFIG_DEBUG_KOBJECT_RELEASE
+	 * the old domain's release (and its index) can still be pending here.
+	 */
+	sd = tb_standby_domain_add(parent, &info);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sd);
+	dom_dev = device_find_any_child(parent);
+	KUNIT_ASSERT_NOT_NULL(test, dom_dev);
+	KUNIT_EXPECT_STREQ(test, dom_dev->type->name, "thunderbolt_domain");
+	KUNIT_EXPECT_EQ(test, strncmp(dev_name(dom_dev), "domain", 6), 0);
+	put_device(dom_dev);
+	tb_standby_domain_remove(sd);
+	kunit_device_unregister(test, parent);
+}
+
 static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_apple_right_dpin_wiring),
 	KUNIT_CASE(tb_test_dp_reduce_bandwidth_shared),
@@ -5140,6 +5775,13 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_dp_shared_rate_leave),
 	KUNIT_CASE(tb_test_dp_shared_rate_debounce),
 	KUNIT_CASE(tb_test_dp_shared_rate_debounce_deferred),
+	KUNIT_CASE(tb_test_dp_shared_rate_settle),
+	KUNIT_CASE(tb_test_dp_shared_rate_dprx_hold),
+	KUNIT_CASE(tb_test_dp_shared_rate_hold_pipeline_wait),
+	KUNIT_CASE(tb_test_dp_shared_rate_hold_retry_admitted),
+	KUNIT_CASE(tb_test_dp_shared_rate_hold_handoff),
+	KUNIT_CASE(tb_test_dp_shared_rate_hold_frozen),
+	KUNIT_CASE(tb_test_dp_shared_rate_narrow_hbr3),
 	KUNIT_CASE(tb_test_dp_shared_rate_flap),
 	KUNIT_CASE(tb_test_dp_shared_rate_sleep),
 	KUNIT_CASE(tb_test_dp_shared_rate_retry),
@@ -5157,6 +5799,7 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_noirq_xdomain_filter),
 	KUNIT_CASE(tb_test_pci_host_teardown),
 	KUNIT_CASE(tb_test_pci_host_daisy_chain),
+	KUNIT_CASE(tb_test_usb3_host_daisy_chain),
 	KUNIT_CASE(tb_test_tunnel_dp_host_credits),
 	KUNIT_CASE(tb_test_dp_host_teardown_once),
 	KUNIT_CASE(tb_test_dp_host_teardown_unannounced),
@@ -5206,6 +5849,8 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_drom_entry_lengths),
 	KUNIT_CASE(tb_test_drom_product_descriptor),
 	KUNIT_CASE(tb_test_drom_header_size),
+	KUNIT_CASE(tb_test_drom_parse_host_info),
+	KUNIT_CASE(tb_test_standby_domain_lifecycle),
 	KUNIT_CASE(tb_test_dp_bandwidth_request_port),
 	KUNIT_CASE(tb_test_xdp_properties_progress),
 	KUNIT_CASE(tb_test_path_discover_out_port),

@@ -22,11 +22,11 @@ static inline int iomfb_m4_plane_frame(const struct drm_plane_state *state,
 {
 	struct drm_framebuffer *fb = state->fb;
 	struct drm_gem_dma_object *obj;
+	enum dcp_m4_frame_format format;
 
 	if (!fb || fb->format->num_planes != 1 || fb->offsets[0] ||
-	    fb->modifier != DRM_FORMAT_MOD_LINEAR ||
-	    (fb->format->format != DRM_FORMAT_XRGB8888 &&
-	     fb->format->format != DRM_FORMAT_ARGB8888) ||
+	    !dcp_m4_modifier_valid(fb->modifier, true) ||
+	    dcp_m4_drm_format(fb->format->format, &format) ||
 	    state->src_x || state->src_y || state->crtc_x || state->crtc_y ||
 	    state->src_w != (u64)width << 16 || state->src_h != (u64)height << 16 ||
 	    state->crtc_w != width || state->crtc_h != height)
@@ -34,11 +34,11 @@ static inline int iomfb_m4_plane_frame(const struct drm_plane_state *state,
 	obj = drm_fb_dma_get_gem_obj(fb, 0);
 	if (!obj)
 		return -EINVAL;
-	return dcp_m4_direct_frame_at(frame, obj->dma_addr, obj->base.size,
-				      fb->width, fb->height, fb->pitches[0],
-				      fb->format->format == DRM_FORMAT_ARGB8888,
-				      height < DCP_M4_PANEL_HEIGHT ?
-				      DCP_M4_PANEL_HEIGHT - height : 0);
+	return dcp_m4_direct_frame_fmt_at_mod(frame, obj->dma_addr, obj->base.size,
+					      fb->width, fb->height, fb->pitches[0],
+					      format, fb->modifier,
+					      height < DCP_M4_PANEL_HEIGHT ?
+					      DCP_M4_PANEL_HEIGHT - height : 0);
 }
 
 #endif

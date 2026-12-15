@@ -45,10 +45,13 @@ pub(crate) const PROBE: Config = Config {
     adopt_root_entries: true,
     fabric_bridge: false,
     sleep_restart: false,
+    hib_keep_clients: false,
     recovery_slot_keys: None,
     gpu_generation: GpuGen::G17,
     max_mesh_workgroups: 0,
     firmware: crate::g17::fw::variant::Firmware::Fixed(&crate::g17::fw::variant::V26A428_M5),
+    feed_policy: &crate::g17::feed::Policy::M5,
+    firmware_render_barriers: false,
     core_layout: CoreLayout {
         cores: None,
         alternate_core_masks: None,
@@ -87,6 +90,7 @@ const BASE: Config = Config {
     // TEST: the sleep's commit stops the firmware and a real wake restarts it warm, as on
     // T8140. Not yet run through a real sleep on the J813.
     sleep_restart: true,
+    hib_keep_clients: false,
     ..PROBE
 };
 

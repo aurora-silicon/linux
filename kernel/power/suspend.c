@@ -520,6 +520,9 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 
  Platform_finish:
 	platform_resume_finish(state);
+	/* Held wakeup events count again before the dark-wake check, and end the loop. */
+	if (pm_wakeup_hold(false))
+		*wakeup = true;
 	return error;
 }
 
@@ -559,7 +562,7 @@ int suspend_devices_and_enter(suspend_state_t state)
 		error = suspend_enter(state, &wakeup);
 	} while (!error && !wakeup && platform_suspend_again(state));
 	/* Only a wake from the sleep state with no later wakeup can stay dark. */
-	if (error || (pm_dark_wake() && (pm_wakeup_irq() || pm_wakeup_pending()))) {
+	if (error || (pm_dark_wake() && (wakeup || pm_wakeup_irq() || pm_wakeup_pending()))) {
 		pm_suspend_global_flags &= ~PM_SUSPEND_FLAG_DARK_WAKE;
 		WRITE_ONCE(pm_dark_wake_irq, 0);
 	}
@@ -574,6 +577,8 @@ int suspend_devices_and_enter(suspend_state_t state)
 
  Close:
 	platform_resume_end(state);
+	/* Wakeup events a platform held and did not let go of count again. */
+	pm_wakeup_hold(false);
 	pm_suspend_target_state = PM_SUSPEND_ON;
 	return error;
 

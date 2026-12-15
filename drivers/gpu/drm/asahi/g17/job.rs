@@ -7,13 +7,13 @@ use crate::driver::AsahiDrmDevice;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 use kernel::{
     bindings, c_str,
-    cpu::CpuId,
-    cpumask::Cpumask,
-    workqueue,
-    dma_fence::{Fence, RawDmaFence},
+    cpumask::{Cpumask, CpumaskVar},
+    dma_fence::{Fence, FenceContexts, RawDmaFence, UserFence},
     drm::sched,
+    new_mutex,
     prelude::*,
-    sync::{Arc, UniqueArc},
+    sync::{Arc, Mutex, UniqueArc},
+    workqueue,
 };
 
 pub(super) const TIMEOUT_MS: kernel::time::Msecs = super::timeout::POLL_MS;
@@ -129,8 +129,15 @@ pub(crate) struct Packet {
     pub(crate) order: Order,
     pub(crate) completion: Arc<Completion>,
     pub(crate) footprint: Option<Arc<super::hazard::Footprint>>,
+    /// A compute command's hold on its owner's spare compute backing.
+    _claim: Option<super::context::ComputeClaim>,
+    /// A render command's hold on its context's armed render pool.
+    _render_claim: Option<super::freelist::RenderClaim>,
     /// Number of render passes in the submit ioctl that created this packet.
     pub(crate) batch_renders: u16,
+    /// True if this render belongs to an independent multi-render burst in its
+    /// submit ioctl and may spread across a two-pair owner's sibling render pair.
+    pub(crate) independent_burst: bool,
     inputs: KVVec<Fence>,
     /// The submission's own input fences ([`super::sync_input::Inputs`]), unless compute sources
     /// take them over in firmware.
@@ -145,6 +152,8 @@ pub(crate) struct Packet {
     /// When the job's watchdog allowance ends (host ns, [`super::timeout::Allowance::end`]):
     /// zero under the default allowance, `u64::MAX` for a longer one not yet placed.
     allowance_end: AtomicU64,
+    /// Its queue's budget units for this state ([`super::queue::budget`]).
+    _charge: super::queue::budget::Charge,
     /// Another VM's watchdog took the rest of the allowance away
     /// ([`super::timeout::Verdict::forfeits`]).
     forfeited: AtomicBool,
@@ -170,9 +179,13 @@ impl Packet {
         completion: Arc<Completion>,
         footprint: Option<Arc<super::hazard::Footprint>>,
         batch_renders: u16,
+        independent_burst: bool,
         inputs: KVVec<Fence>,
         shared_inputs: Option<super::sync_input::CommandInputs>,
         producers: Option<Producers>,
+        claim: Option<super::context::ComputeClaim>,
+        render_claim: Option<super::freelist::RenderClaim>,
+        charge: super::queue::budget::Charge,
     ) -> Result<Arc<Self>> {
         if command.is_none() {
             return Err(EINVAL);
@@ -188,7 +201,10 @@ impl Packet {
             order,
             completion,
             footprint,
+            _claim: claim,
+            _render_claim: render_claim,
             batch_renders,
+            independent_burst,
             inputs,
             shared_inputs,
             producers,
@@ -197,6 +213,7 @@ impl Packet {
             early: AtomicI32::new(0),
             backlog: AtomicBool::new(false),
             allowance_end: AtomicU64::new(0),
+            _charge: charge,
             forfeited: AtomicBool::new(false),
             first_excuse: AtomicU64::new(0),
             ordinal: AtomicU64::new(0),
@@ -312,6 +329,11 @@ impl Packet {
         self.inputs().next().is_some()
     }
 
+    /// True if any host-waited input fence has already signalled with an error.
+    pub(crate) fn has_failed_input(&self) -> bool {
+        self.inputs().any(|fence| fence_status(fence) < 0)
+    }
+
     pub(crate) fn begin_publication(&self) -> bool {
         self.publication
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
@@ -409,11 +431,23 @@ fn check_status(fence: &Fence) -> Result {
     }
 }
 
+/// Minimal per-submit inline doorbell lifecycle for [`InlineDoorbellGuard`].
+pub(crate) trait InlineDoorbellBackend {
+    /// Per-submit inline doorbell coalescing state.
+    type InlineDoorbell;
+    fn begin_inline_doorbells(&self) -> Self::InlineDoorbell;
+    /// Flush any deferred inline work doorbell recorded in `doorbells`.
+    fn flush_inline_doorbell(&self, doorbells: &mut Self::InlineDoorbell) -> Result;
+}
+
 /// The backend retains visible packets through exact retirement or processor stop.
 /// It performs all completion signalling after releasing the device mutex.
-pub(crate) trait Backend: Send + Sync {
+pub(crate) trait Backend: InlineDoorbellBackend + Send + Sync {
     /// Device detector retained by render completions after queue teardown.
-    fn input_sources(&self, _inputs: &[crate::file::SyncItem])
+    fn input_sources(&self, _inputs: &super::sync_input::CollectedInputs)
+        -> Option<Arc<super::sync_input::Sources>> { None }
+    /// Firmware input sources for a render consumer (same-execution M5 queues only).
+    fn render_input_sources(&self, _inputs: &super::sync_input::CollectedInputs)
         -> Option<Arc<super::sync_input::Sources>> { None }
 
     fn feed(&self) -> Option<Arc<super::feed::Feed>> {
@@ -423,7 +457,7 @@ pub(crate) trait Backend: Send + Sync {
     /// The device accepts command submission (an M5 GPU before its queues take submission
     /// does not).
     fn supports_submission(&self) -> bool { true }
-    /// Whether this backend's scheduler workers run in their queue creator's cluster.
+    /// Whether this backend's scheduler workers are kept on the most capable CPUs.
     fn creator_cluster_scheduling(&self) -> bool { false }
     /// Whether to keep compute input completion waits and wait on the host for other-engine
     /// prefix producers: without the G17D forms an M5 kick may start while its ring
@@ -432,6 +466,12 @@ pub(crate) trait Backend: Send + Sync {
     /// Whether a compute command may be waited for in firmware only when it declares that its
     /// writes are visible at completion (DRM_ASAHI_COMPUTE_VISIBLE_COMPLETION).
     fn firmware_sources_need_visible_completion(&self) -> bool { false }
+    /// Whether a render-bearing ioctl's output fence may be waited for in firmware by a compute
+    /// command of another queue of its VM: each render's fragment kick names the end of its pass.
+    fn firmware_render_sources(&self) -> bool { false }
+    /// Whether a render command of this queue may wait for other same-execution queues' kicks in
+    /// firmware on its tiling kick (M5 Hop B).
+    fn firmware_render_consumers(&self) -> bool { false }
     /// The reclaim-safe queue for the scheduler's timeout work, whose handler signals the
     /// fences of timed-out jobs.
     fn fence_queue(&self) -> Arc<workqueue::OwnedQueue>;
@@ -448,6 +488,12 @@ pub(crate) trait Backend: Send + Sync {
     /// Validate compute sizing without reserving a physical channel. Queued
     /// commands may wait on a host signal submitted after this ioctl returns.
     fn ensure_compute(&self, command: &super::command::Validated) -> Result;
+    /// Re-arm a vacated render pool in the client's SUBMIT ioctl before any command is queued,
+    /// so cgroup/capacity refusals fail SUBMIT rather than publication. The returned claim keeps
+    /// the pool armed until each render command holds its own ([`Self::claim_render`]).
+    fn provision_render(&self) -> Result<Option<super::freelist::RenderClaim>> { Ok(None) }
+    /// Per-command hold on the context's armed render pool ([`Self::provision_render`]).
+    fn claim_render(&self) -> Option<super::freelist::RenderClaim> { None }
     fn render_scs_blocks(&self, pages: [u16; 2]) -> Result<usize> {
         if pages != [0; 2] { return Err(EINVAL); }
         Ok(super::fw::freelist::RENDER_BLOCKS)
@@ -479,8 +525,91 @@ pub(crate) trait Backend: Send + Sync {
     /// The watchdog stopped renewing `packet`: it is failed as timed out next, if it is published.
     fn gave_up(&self, _packet: &Arc<Packet>, _why: &super::timeout::GaveUp) {}
     /// Return true only after taking publication ownership and recording its result.
-    fn try_early(&self, packet: &Arc<Packet>) -> bool;
+    /// When `defer_doorbell` is true, an inline direct publication may defer its
+    /// work doorbell into `doorbells` to coalesce with a following same-engine run.
+    fn try_early(
+        &self,
+        packet: &Arc<Packet>,
+        doorbells: &mut Self::InlineDoorbell,
+        defer_doorbell: bool,
+    ) -> bool;
+    /// Non-blocking publication attempt for a queued packet whose dependencies have
+    /// signalled. `None` leaves the packet to `prepare()` / `publish()`.
+    /// When `defer_doorbell` is true, a direct publication may defer its work
+    /// doorbell into `doorbells` to coalesce with a following ready queued packet.
+    fn try_publish_queued(
+        &self,
+        _packet: &Arc<Packet>,
+        _doorbells: &mut Self::InlineDoorbell,
+        _defer_doorbell: bool,
+    ) -> Option<Result> {
+        None
+    }
+    /// Use the low-latency FIFO `RtScheduler` instead of `drm_sched` for this backend.
+    fn use_rt_scheduler(&self) -> bool {
+        false
+    }
     fn count_backlog(&self, packet: &Packet);
+}
+
+/// RAII guard that guarantees any deferred inline work doorbell is rung on
+/// every exit path (engine switch, non-inline command, early error, or loop end).
+pub(crate) struct InlineDoorbellGuard<'a, B: InlineDoorbellBackend> {
+    backend: &'a B,
+    state: B::InlineDoorbell,
+    error: Option<Error>,
+}
+
+impl<'a, B: InlineDoorbellBackend> InlineDoorbellGuard<'a, B> {
+    pub(crate) fn new(backend: &'a B) -> Self {
+        Self {
+            backend,
+            state: backend.begin_inline_doorbells(),
+            error: None,
+        }
+    }
+
+    pub(crate) fn state_mut(&mut self) -> &mut B::InlineDoorbell {
+        &mut self.state
+    }
+
+    /// Per-engine first-and-last coalescing policy across an inline submit batch.
+    ///
+    /// The first command of each engine (`!started[engine]`) rings immediately so
+    /// firmware wakes while the CPU publishes the rest of the batch; middle
+    /// commands (`started[engine] && has_later_same_engine`) defer into that
+    /// engine's trailing command ring.
+    pub(crate) fn should_defer(
+        started: [bool; 2],
+        engine: Option<Engine>,
+        has_later_same_engine: bool,
+    ) -> bool {
+        engine.is_some_and(|engine| started[engine.index()] && has_later_same_engine)
+    }
+
+    /// Flushes any pending doorbell immediately, latching the first error for [`Self::flush`].
+    pub(crate) fn flush_now(&mut self) {
+        if let Err(error) = self.backend.flush_inline_doorbell(&mut self.state) {
+            if self.error.is_none() {
+                self.error = Some(error);
+            }
+        }
+    }
+
+    /// Flushes any pending doorbell and returns any latched flush error.
+    pub(crate) fn flush(&mut self) -> Result {
+        self.flush_now();
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+impl<B: InlineDoorbellBackend> Drop for InlineDoorbellGuard<'_, B> {
+    fn drop(&mut self) {
+        self.flush_now();
+    }
 }
 
 struct Job<B: Backend> {
@@ -654,10 +783,666 @@ impl<B: Backend> sched::JobImpl for Job<B> {
     }
 }
 
+unsafe extern "C" {
+    fn asahi_g17_rt_sub_create(
+        name: *const kernel::ffi::c_char,
+        cb: extern "C" fn(*mut core::ffi::c_void, bool) -> bool,
+        wdog_cb: extern "C" fn(*mut core::ffi::c_void),
+        ctx: *mut core::ffi::c_void,
+    ) -> *mut core::ffi::c_void;
+    fn asahi_g17_rt_sub_queue(sub: *mut core::ffi::c_void);
+    fn asahi_g17_rt_sub_arm_cb(
+        sub: *mut core::ffi::c_void,
+        fence: *mut bindings::dma_fence,
+    ) -> bool;
+    fn asahi_g17_rt_sub_arm_wdog(sub: *mut core::ffi::c_void, timeout_ms: u32, reset: bool);
+    fn asahi_g17_rt_sub_cancel_wdog(sub: *mut core::ffi::c_void);
+    fn asahi_g17_rt_sub_destroy(sub: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+}
+
+struct RtEntry {
+    packet: Arc<Packet>,
+    dependencies: KVVec<Fence>,
+    dep_index: usize,
+    scheduled: UserFence<super::fence::CompletionFence>,
+    allowance_ms: u32,
+}
+
+struct ActiveJob<B: Backend> {
+    fence: Fence,
+    timeout: Timeout<B>,
+    deadline_ns: u64,
+}
+
+struct RtQueue<B: Backend> {
+    entries: KVVec<Option<RtEntry>>,
+    head: usize,
+    active: KVVec<Option<ActiveJob<B>>>,
+    active_head: usize,
+    active_live: usize,
+    wdog_slot: Option<usize>,
+    wdog_fence: Option<Fence>,
+    credits: usize,
+}
+
+impl<B: Backend> RtQueue<B> {
+    fn reap_completed(&mut self, reaped: &mut KVVec<ActiveJob<B>>) -> bool {
+        let old_head = self.active_head;
+        for slot in self.active.iter_mut().skip(self.active_head) {
+            if let Some(job) = slot.as_ref() {
+                if completion_fence_status(&job.fence) != 0 {
+                    if let Some(done) = slot.take() {
+                        self.active_live = self.active_live.saturating_sub(1);
+                        let _ = reaped.push(done, GFP_KERNEL_ACCOUNT);
+                    }
+                }
+            }
+        }
+        while self.active_head < self.active.len()
+            && self.wdog_slot != Some(self.active_head)
+            && self.active[self.active_head].is_none()
+        {
+            self.active_head += 1;
+        }
+        let changed = self.active_head != old_head;
+        if self.active_head >= self.active.len() && self.wdog_slot.is_none() {
+            self.active.clear();
+            self.active_head = 0;
+        } else if self.active_head >= 64 && self.active_head * 2 >= self.active.len() {
+            let shift = self.active_head;
+            self.active.drain(..shift);
+            self.active_head = 0;
+            if let Some(slot) = &mut self.wdog_slot {
+                *slot -= shift;
+            }
+        }
+        if changed {
+            if let Some(Some(job)) = self.active.get_mut(self.active_head) {
+                if job.deadline_ns == 0 {
+                    job.deadline_ns =
+                        super::now_ns().saturating_add(u64::from(TIMEOUT_MS) * 1_000_000);
+                }
+            }
+        }
+        changed
+    }
+
+    fn oldest_active_fence(&self) -> Option<Fence> {
+        if let Some(fence) = &self.wdog_fence {
+            return Some(fence.clone());
+        }
+        self.active
+            .iter()
+            .skip(self.active_head)
+            .find_map(|slot| slot.as_ref().map(|job| job.fence.clone()))
+    }
+
+    fn peek_next(
+        &mut self,
+        reaped: &mut KVVec<ActiveJob<B>>,
+        do_reap: bool,
+    ) -> (DrainNext, usize, bool) {
+        let mut head_changed = if do_reap {
+            self.reap_completed(reaped)
+        } else {
+            false
+        };
+        while self.head < self.entries.len() && self.entries[self.head].is_none() {
+            self.head += 1;
+        }
+        if self.head >= self.entries.len() {
+            self.entries.clear();
+            self.head = 0;
+            return (DrainNext::Empty, self.active_live, head_changed);
+        }
+        if self.active_live >= self.credits {
+            if !do_reap {
+                head_changed |= self.reap_completed(reaped);
+            }
+            if self.active_live >= self.credits {
+                let next = match self.oldest_active_fence() {
+                    Some(dep) => DrainNext::Wait(dep),
+                    None => DrainNext::Retry,
+                };
+                return (next, self.active_live, head_changed);
+            }
+        }
+        let head = self.head;
+        let entry = self.entries[head].as_mut().unwrap();
+        while entry.dep_index < entry.dependencies.len() {
+            let dep = &entry.dependencies[entry.dep_index];
+            if fence_status(dep) != 0 {
+                entry.dep_index += 1;
+            } else {
+                let dep = dep.clone();
+                return (DrainNext::Wait(dep), self.active_live, head_changed);
+            }
+        }
+        let packet = entry.packet.clone();
+        let has_more_ready = self.active_live + 1 < self.credits
+            && self
+                .entries
+                .get(head + 1)
+                .and_then(Option::as_ref)
+                .is_some_and(|next| {
+                    next.dependencies[next.dep_index..]
+                        .iter()
+                        .all(|dep| fence_status(dep) != 0)
+                });
+        (
+            DrainNext::Ready {
+                packet,
+                has_more_ready,
+            },
+            self.active_live,
+            head_changed,
+        )
+    }
+}
+
+enum DrainNext {
+    Empty,
+    Retry,
+    Wait(Fence),
+    Ready {
+        packet: Arc<Packet>,
+        has_more_ready: bool,
+    },
+}
+
+#[pin_data]
+struct RtInner<B: Backend> {
+    backend: Arc<B>,
+    #[pin]
+    queue: Mutex<RtQueue<B>>,
+    sub: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
+}
+
+extern "C" fn rt_sub_thunk<B: Backend>(ctx: *mut core::ffi::c_void, nonblocking: bool) -> bool {
+    // SAFETY: `ctx` is an `Arc::into_raw` of `RtInner<B>` kept alive until
+    // `asahi_g17_rt_sub_destroy` stops worker, watchdog, and inline drainers synchronously.
+    let inner = core::mem::ManuallyDrop::new(unsafe { Arc::<RtInner<B>>::from_raw(ctx.cast()) });
+    inner.drain(nonblocking)
+}
+
+extern "C" fn rt_sub_wdog_thunk<B: Backend>(ctx: *mut core::ffi::c_void) {
+    // SAFETY: `ctx` is kept alive until `asahi_g17_rt_sub_destroy` joins `sub->wdog`.
+    let inner = core::mem::ManuallyDrop::new(unsafe { Arc::<RtInner<B>>::from_raw(ctx.cast()) });
+    inner.watchdog();
+}
+
+impl<B: Backend> RtInner<B> {
+    fn make_timeout(&self, packet: &Arc<Packet>, allowance_ms: u32) -> Timeout<B> {
+        Timeout {
+            backend: self.backend.clone(),
+            victim_renewals: 0,
+            excused: 0,
+            execution_renewals: 0,
+            shared_renewals: 0,
+            allowance: super::timeout::Allowance::new(allowance_ms),
+            published_expiry: PublishedExpiry::default(),
+            packet: packet.clone(),
+        }
+    }
+
+    fn update_wdog(&self, sub: *mut core::ffi::c_void, active_live: usize, head_changed: bool) {
+        if active_live == 0 {
+            // SAFETY: `sub` is valid while `RtInner` is running.
+            unsafe { asahi_g17_rt_sub_cancel_wdog(sub) };
+        } else if head_changed {
+            // SAFETY: `sub` is valid while `RtInner` is running.
+            unsafe { asahi_g17_rt_sub_arm_wdog(sub, TIMEOUT_MS, true) };
+        }
+    }
+
+    fn watchdog(&self) {
+        let sub = self.sub.load(Ordering::Acquire);
+        if sub.is_null() {
+            return;
+        }
+        let mut reaped = KVVec::new();
+        let now = super::now_ns();
+        let timeout_ns = u64::from(TIMEOUT_MS) * 1_000_000;
+        let (slot_idx, mut head) = {
+            let mut q = self.queue.lock();
+            q.reap_completed(&mut reaped);
+            if q.wdog_slot.is_some() {
+                return;
+            }
+            let active_head = q.active_head;
+            let mut early_delay_ms: Option<u32> = None;
+            let mut found_idx: Option<usize> = None;
+            for (idx, slot) in q.active.iter_mut().enumerate().skip(active_head) {
+                if let Some(job) = slot.as_mut() {
+                    if job.deadline_ns == 0 {
+                        job.deadline_ns = now.saturating_add(timeout_ns);
+                    }
+                    if now < job.deadline_ns {
+                        let rem = ((job.deadline_ns - now) / 1_000_000)
+                            .max(1)
+                            .min(u64::from(TIMEOUT_MS)) as u32;
+                        early_delay_ms = Some(rem);
+                    } else {
+                        found_idx = Some(idx);
+                    }
+                    break;
+                }
+            }
+            if let Some(rem_ms) = early_delay_ms {
+                let reaped_any = !reaped.is_empty();
+                drop(q);
+                drop(reaped);
+                // SAFETY: `sub` is live while `wdog` executes (`active_runs > 0`).
+                unsafe { asahi_g17_rt_sub_arm_wdog(sub, rem_ms, true) };
+                if reaped_any {
+                    unsafe { asahi_g17_rt_sub_queue(sub) };
+                }
+                return;
+            }
+            let Some(idx) = found_idx else {
+                let reaped_any = !reaped.is_empty();
+                drop(q);
+                drop(reaped);
+                // SAFETY: `sub` is live while `wdog` executes (`active_runs > 0`).
+                unsafe { asahi_g17_rt_sub_cancel_wdog(sub) };
+                if reaped_any {
+                    // SAFETY: `sub` is live while `wdog` executes (`active_runs > 0`).
+                    unsafe { asahi_g17_rt_sub_queue(sub) };
+                }
+                return;
+            };
+            let job = q.active[idx].take().unwrap();
+            q.wdog_slot = Some(idx);
+            q.wdog_fence = Some(job.fence.clone());
+            (idx, job)
+        };
+        let reaped_any = !reaped.is_empty();
+        drop(reaped);
+
+        let finished = completion_fence_status(&head.fence) != 0;
+        if !finished && !<Job<B> as sched::JobImpl>::false_timeout(&mut head.timeout, false) {
+            let _ = <Job<B> as sched::JobImpl>::timed_out(&mut head.timeout, false);
+        }
+        let done_now = completion_fence_status(&head.fence) != 0;
+
+        let (next_delay_ms, wake_sub, drop_head) = {
+            let mut q = self.queue.lock();
+            let slot_idx = q.wdog_slot.take().unwrap_or(slot_idx);
+            q.wdog_fence = None;
+            let now_after = super::now_ns();
+            let drop_head = if done_now {
+                q.active_live = q.active_live.saturating_sub(1);
+                while q.active_head < q.active.len() && q.active[q.active_head].is_none() {
+                    q.active_head += 1;
+                }
+                if q.active_head >= q.active.len() {
+                    q.active.clear();
+                    q.active_head = 0;
+                }
+                Some(head)
+            } else {
+                head.deadline_ns = now_after.saturating_add(timeout_ns);
+                q.active[slot_idx] = Some(head);
+                q.active_head = q.active_head.min(slot_idx);
+                None
+            };
+            let mut next_ms = None;
+            if q.active_live > 0 {
+                let active_head = q.active_head;
+                if let Some(job) = q
+                    .active
+                    .iter_mut()
+                    .skip(active_head)
+                    .find_map(|s| s.as_mut())
+                {
+                    if job.deadline_ns == 0 {
+                        job.deadline_ns = now_after.saturating_add(timeout_ns);
+                    }
+                    let rem = ((job.deadline_ns.saturating_sub(now_after)) / 1_000_000)
+                        .max(1)
+                        .min(u64::from(TIMEOUT_MS)) as u32;
+                    next_ms = Some(rem);
+                }
+            }
+            (next_ms, done_now || reaped_any, drop_head)
+        };
+        drop(drop_head);
+        if let Some(delay_ms) = next_delay_ms {
+            // SAFETY: `sub` is live while `wdog` executes.
+            unsafe { asahi_g17_rt_sub_arm_wdog(sub, delay_ms, true) };
+        }
+        if wake_sub {
+            // SAFETY: `sub` is live while `wdog` executes.
+            unsafe { asahi_g17_rt_sub_queue(sub) };
+        }
+    }
+
+    fn pop_published_locked(
+        &self,
+        q: &mut RtQueue<B>,
+        hw_fence: Option<Fence>,
+    ) -> (Option<RtEntry>, bool) {
+        let head = q.head;
+        let popped = q.entries.get_mut(head).and_then(Option::take);
+        let mut arm = false;
+        if let Some(ref e) = popped {
+            if let Some(fence) = hw_fence {
+                let was_empty = q.active_live == 0;
+                let timeout = self.make_timeout(&e.packet, e.allowance_ms);
+                let deadline_ns = if was_empty {
+                    super::now_ns().saturating_add(u64::from(TIMEOUT_MS) * 1_000_000)
+                } else {
+                    0
+                };
+                if q.active
+                    .push(
+                        Some(ActiveJob {
+                            fence,
+                            timeout,
+                            deadline_ns,
+                        }),
+                        GFP_KERNEL_ACCOUNT,
+                    )
+                    .is_ok()
+                {
+                    q.active_live += 1;
+                    arm = was_empty;
+                }
+            }
+            q.head += 1;
+            if q.head >= q.entries.len() {
+                q.entries.clear();
+                q.head = 0;
+            }
+        }
+        (popped, arm)
+    }
+
+    fn drain(&self, nonblocking: bool) -> bool {
+        let sub = self.sub.load(Ordering::Acquire);
+        if sub.is_null() {
+            return false;
+        }
+        // If still waiting on an armed dependency or capacity fence, return immediately.
+        // SAFETY: `drain` is serialized by `sub->draining`.
+        if unsafe { asahi_g17_rt_sub_arm_cb(sub, core::ptr::null_mut()) } {
+            return false;
+        }
+        // Scoped guard ensures every deferred work doorbell flushes before
+        // returning, parking on a fence callback, falling back to blocking
+        // publish, or unwinding on error.
+        let mut doorbells = InlineDoorbellGuard::new(&*self.backend);
+        let mut reaped: KVVec<ActiveJob<B>> = KVVec::new();
+        let mut drain_started = false;
+
+        let (mut next, active_live, head_changed) = {
+            let mut q = self.queue.lock();
+            q.peek_next(&mut reaped, true)
+        };
+        if !reaped.is_empty() {
+            reaped.clear();
+        }
+        self.update_wdog(sub, active_live, head_changed);
+
+        loop {
+            match next {
+                DrainNext::Empty => {
+                    doorbells.flush_now();
+                    return false;
+                }
+                DrainNext::Retry => {
+                    doorbells.flush_now();
+                    drain_started = false;
+                    let (n, live, changed) = {
+                        let mut q = self.queue.lock();
+                        q.peek_next(&mut reaped, true)
+                    };
+                    if !reaped.is_empty() {
+                        reaped.clear();
+                    }
+                    self.update_wdog(sub, live, changed);
+                    next = n;
+                    continue;
+                }
+                DrainNext::Wait(dep) => {
+                    doorbells.flush_now();
+                    drain_started = false;
+                    // SAFETY: `drain` is serialized by `sub->draining`.
+                    if unsafe { asahi_g17_rt_sub_arm_cb(sub, dep.raw()) } {
+                        return false;
+                    }
+                    let (n, live, changed) = {
+                        let mut q = self.queue.lock();
+                        q.peek_next(&mut reaped, true)
+                    };
+                    if !reaped.is_empty() {
+                        reaped.clear();
+                    }
+                    self.update_wdog(sub, live, changed);
+                    next = n;
+                    continue;
+                }
+                DrainNext::Ready {
+                    packet,
+                    has_more_ready,
+                } => {
+                    // First ready packet in a drain burst rings immediately to wake
+                    // firmware while the CPU encodes subsequent packets; middle
+                    // ready packets defer and coalesce into the trailing ring.
+                    let defer_doorbell = drain_started && has_more_ready;
+                    super::trace::schedule(&packet, 3, 0);
+                    if let Some(res) = self.backend.try_publish_queued(
+                        &packet,
+                        doorbells.state_mut(),
+                        defer_doorbell,
+                    ) {
+                        super::trace::schedule(
+                            &packet,
+                            4,
+                            res.as_ref().err().map_or(0, |error| error.to_errno()),
+                        );
+                        if res.is_ok() {
+                            drain_started = true;
+                        } else {
+                            doorbells.flush_now();
+                            drain_started = false;
+                        }
+                        let (entry, arm_wdog, next_item, live, changed) = {
+                            let mut q = self.queue.lock();
+                            let (popped, arm) = self.pop_published_locked(
+                                &mut q,
+                                res.is_ok().then(|| packet.completion.scheduler_fence()),
+                            );
+                            let (n, live, changed) = q.peek_next(&mut reaped, false);
+                            (popped, arm, n, live, changed)
+                        };
+                        if !reaped.is_empty() {
+                            reaped.clear();
+                        }
+                        if live == 0 {
+                            self.update_wdog(sub, 0, changed);
+                        } else if arm_wdog || changed {
+                            // SAFETY: `sub` is live while `drain` executes.
+                            unsafe { asahi_g17_rt_sub_arm_wdog(sub, TIMEOUT_MS, true) };
+                        }
+                        if let Some(entry) = entry {
+                            if let Err(err) = res {
+                                entry.scheduled.set_error(err);
+                            }
+                            entry.scheduled.signal();
+                        }
+                        next = next_item;
+                        continue;
+                    }
+                    // Slow path: flush any deferred doorbell before prepare()/arm_cb/publish.
+                    doorbells.flush_now();
+                    drain_started = false;
+                    super::trace::schedule(&packet, 5, 0);
+                    let cap = self.backend.prepare(&packet);
+                    super::trace::schedule(&packet, 6, i32::from(cap.is_some()));
+                    if let Some(cap) = cap {
+                        // SAFETY: `drain` is serialized by `sub->draining`.
+                        if unsafe { asahi_g17_rt_sub_arm_cb(sub, cap.raw()) } {
+                            return false;
+                        }
+                        let (n, live, changed) = {
+                            let mut q = self.queue.lock();
+                            q.peek_next(&mut reaped, true)
+                        };
+                        if !reaped.is_empty() {
+                            reaped.clear();
+                        }
+                        self.update_wdog(sub, live, changed);
+                        next = n;
+                        continue;
+                    }
+                    if nonblocking {
+                        return true;
+                    }
+                    let res = self.backend.publish(packet.clone());
+                    super::trace::schedule(
+                        &packet,
+                        4,
+                        res.as_ref().err().map_or(0, |error| error.to_errno()),
+                    );
+                    let (entry, arm_wdog, next_item, live, changed) = {
+                        let mut q = self.queue.lock();
+                        let (popped, arm) =
+                            self.pop_published_locked(&mut q, res.as_ref().ok().cloned());
+                        let (n, live, changed) = q.peek_next(&mut reaped, false);
+                        (popped, arm, n, live, changed)
+                    };
+                    if !reaped.is_empty() {
+                        reaped.clear();
+                    }
+                    if live == 0 {
+                        self.update_wdog(sub, 0, changed);
+                    } else if arm_wdog || changed {
+                        // SAFETY: `sub` is live while `drain` executes.
+                        unsafe { asahi_g17_rt_sub_arm_wdog(sub, TIMEOUT_MS, true) };
+                    }
+                    if let Some(entry) = entry {
+                        if let Err(err) = res {
+                            entry.scheduled.set_error(err);
+                        }
+                        entry.scheduled.signal();
+                    }
+                    next = next_item;
+                }
+            }
+        }
+    }
+}
+
+struct RtScheduler<B: Backend> {
+    inner: Arc<RtInner<B>>,
+    fences: FenceContexts,
+    signaled: Fence,
+}
+
+impl<B: Backend> RtScheduler<B> {
+    fn new(backend: Arc<B>, engine: Engine, credits: u32) -> Result<Self> {
+        let credits = credits.max(1) as usize;
+        let fences =
+            FenceContexts::new(1, c_str!("aurora_g17_rt_sched"), kernel::static_lock_class!())?;
+        let signaled_uf = super::fence::independent(&fences)?;
+        signaled_uf.signal();
+        let signaled = Fence::from_fence(&signaled_uf);
+        let active = KVVec::with_capacity(credits + 8, GFP_KERNEL)?;
+        let inner = Arc::pin_init(
+            pin_init!(RtInner {
+                backend,
+                queue <- new_mutex!(
+                    RtQueue {
+                        entries: KVVec::new(),
+                        head: 0,
+                        active,
+                        active_head: 0,
+                        active_live: 0,
+                        wdog_slot: None,
+                        wdog_fence: None,
+                        credits,
+                    },
+                    "g17::RtScheduler::queue"
+                ),
+                sub: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            }),
+            GFP_KERNEL,
+        )?;
+        let name = match engine {
+            Engine::Render => c_str!("aurora_g17_rt_r"),
+            Engine::Compute => c_str!("aurora_g17_rt_c"),
+        };
+        let raw = Arc::into_raw(inner.clone()).cast_mut().cast();
+        // SAFETY: `raw` is a valid Arc<RtInner<B>> reclaimed in Drop after destroy.
+        let sub = unsafe {
+            asahi_g17_rt_sub_create(
+                name.as_char_ptr(),
+                rt_sub_thunk::<B>,
+                rt_sub_wdog_thunk::<B>,
+                raw,
+            )
+        };
+        if sub.is_null() {
+            // SAFETY: creation failed, reclaim `raw`.
+            drop(unsafe { Arc::<RtInner<B>>::from_raw(raw.cast()) });
+            return Err(ENOMEM);
+        }
+        inner.sub.store(sub, Ordering::Release);
+        Ok(Self {
+            inner,
+            fences,
+            signaled,
+        })
+    }
+}
+
+impl<B: Backend> Drop for RtScheduler<B> {
+    fn drop(&mut self) {
+        let sub = self
+            .inner
+            .sub
+            .swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !sub.is_null() {
+            // SAFETY: stops worker, watchdog, inline drainers, and fence callback synchronously.
+            let raw = unsafe { asahi_g17_rt_sub_destroy(sub) };
+            if !raw.is_null() {
+                drop(unsafe { Arc::<RtInner<B>>::from_raw(raw.cast()) });
+            }
+        }
+        let (pending, active) = {
+            let mut q = self.inner.queue.lock();
+            let pending = core::mem::take(&mut q.entries);
+            let active = core::mem::take(&mut q.active);
+            q.head = 0;
+            q.active_head = 0;
+            q.active_live = 0;
+            q.wdog_slot = None;
+            q.wdog_fence = None;
+            (pending, active)
+        };
+        // Cancel, signal, and drop active jobs completely off `self.inner.queue.lock()`.
+        for entry in pending.into_iter().flatten() {
+            if entry.packet.publication.load(Ordering::Acquire) == 0 {
+                self.inner.backend.cancel(entry.packet.clone());
+            }
+            entry.scheduled.set_error(ECANCELED);
+            entry.scheduled.signal();
+        }
+        drop(active);
+    }
+}
+
 pub(crate) struct Scheduler<B: Backend> {
     // Cancel entity jobs before dropping the scheduler's owning reference.
-    entity: sched::Entity<Job<B>>,
-    _scheduler: sched::Scheduler<Job<B>>,
+    entity: Option<sched::Entity<Job<B>>>,
+    _scheduler: Option<sched::Scheduler<Job<B>>>,
+    rt: Option<RtScheduler<B>>,
+    /// Staged `RtScheduler` entries accumulated while `rt_batch_active` is set
+    /// during a multi-command `Queue::submit()`, flushed under one queue lock
+    /// and one `asahi_g17_rt_sub_queue(sub)` wake.
+    rt_batch: KVVec<RtEntry>,
+    rt_batch_active: bool,
     backend: Arc<B>,
     allowance_ms: u32,
 }
@@ -704,11 +1489,57 @@ impl Fences {
     }
 }
 
+/// Restricts an unbound high-priority G17 workqueue allocated in `rt_events.c` to `cpus`.
+#[no_mangle]
+extern "C" fn asahi_g17_wq_restrict(
+    wq: *mut bindings::workqueue_struct,
+    cpus: *const bindings::cpumask,
+) -> kernel::ffi::c_int {
+    // SAFETY: `wq` is an unbound high-priority workqueue and `cpus` is a valid cpumask.
+    unsafe { bindings::workqueue_restrict(wq, cpus, false, true) }
+}
+
+/// Sets `cpus` to the possible CPUs of the highest capacity. Returns whether that is a strict,
+/// non-empty subset of the possible CPUs: false where every CPU has the same capacity.
+fn max_capacity_cpus(cpus: &mut Cpumask) -> bool {
+    unsafe extern "C" {
+        fn asahi_max_capacity_cpus(mask: *mut bindings::cpumask) -> bool;
+    }
+    // SAFETY: `cpus` is a valid, writable cpumask for the duration of the call.
+    unsafe { asahi_max_capacity_cpus(cpus.as_raw()) }
+}
+
 impl<B: Backend> Scheduler<B> {
     /// `allowance_ms`: the watchdog allowance of each job ([`super::timeout::allowance_ms`]);
     /// the watchdog still polls every [`TIMEOUT_MS`].
-    pub(crate) fn new(dev: &AsahiDrmDevice, backend: Arc<B>, engine: Engine, allowance_ms: u32)
-        -> Result<Self>
+    /// Allocates one shared high-priority unbound submission workqueue for a logical queue's
+    /// render and compute schedulers. Each scheduler has a single `work_run_job` and
+    /// `work_free_job` work item, so leaving the queue non-ordered keeps per-engine run order
+    /// intact while preventing `work_free_job` or the other engine from head-of-line blocking
+    /// a newly ready `work_run_job` wakeup.
+    pub(crate) fn new_submit_queue(backend: &B) -> Result<Arc<workqueue::OwnedQueue>> {
+        let queue = workqueue::OwnedQueue::new_unbound_reclaim(c_str!("aurora_g17_submit"), true)?;
+        if backend.creator_cluster_scheduling() {
+            // The run and free work stays on the most capable CPUs. Within them the queue's
+            // affinity pods (the CPUs sharing a cache) keep it beside the submitter, as the event
+            // work follows the submitter. Restricting to the creating CPU's cluster instead kept
+            // a whole session's run and free work on the efficiency cores whenever the queue was
+            // created there. Where every CPU has the same capacity the queue stays unrestricted.
+            let mut cpus = CpumaskVar::new_zero(GFP_KERNEL)?;
+            if max_capacity_cpus(&mut cpus) {
+                queue.restrict(&cpus)?;
+            }
+        }
+        Ok(Arc::new(queue, GFP_KERNEL)?)
+    }
+
+    pub(crate) fn new(
+        dev: &AsahiDrmDevice,
+        backend: Arc<B>,
+        engine: Engine,
+        allowance_ms: u32,
+        submit_wq: Arc<workqueue::OwnedQueue>,
+    ) -> Result<Self>
     {
         let (credits, name) = match engine {
             Engine::Render => (
@@ -717,32 +1548,96 @@ impl<B: Backend> Scheduler<B> {
             ),
             Engine::Compute => (COMPUTE_CREDITS, c_str!("aurora_g17_compute")),
         };
-        let device = dev.as_ref().as_ref();
-        // Run drm_sched's submit worker at WQ_HIGHPRI so host-waited jobs (such as
-        // query-access computes unblocked by completion events) are not delayed in
-        // CFS behind busy game/render threads.
-        let queue = workqueue::OwnedQueue::new_ordered_highpri_reclaim(name)?;
-        if backend.creator_cluster_scheduling() {
-            // The run and free work stays in the creating CPU's cluster, as the event work
-            // follows the submitter, instead of wherever an unbound worker last ran.
-            let cluster = Cpumask::cluster_of(CpuId::current());
-            // Without a cpu-map in the device tree each CPU is its own cluster: the queue then
-            // stays unrestricted rather than tied to the one CPU that created it.
-            if cluster.weight() > 1 {
-                queue.restrict(cluster)?;
-            }
+        if backend.use_rt_scheduler() {
+            let rt_credits = match engine {
+                Engine::Render => credits,
+                Engine::Compute => COMPUTE_CREDITS
+                    .saturating_mul(u32::from(super::pairs::compute_channels_per_owner()).max(1)),
+            };
+            let rt = RtScheduler::new(backend.clone(), engine, rt_credits)?;
+            return Ok(Self {
+                entity: None,
+                _scheduler: None,
+                rt: Some(rt),
+                rt_batch: KVVec::new(),
+                rt_batch_active: false,
+                backend,
+                allowance_ms,
+            });
         }
-        let submit = Some(queue);
+        let device = dev.as_ref().as_ref();
         let scheduler = sched::Scheduler::new_with_queues(
-            device, 1, credits, 0, TIMEOUT_MS, name, submit, Some(backend.fence_queue()),
+            device, 1, credits, 0, TIMEOUT_MS, name, Some(submit_wq), Some(backend.fence_queue()),
         )?;
         let entity = sched::Entity::new(&scheduler, sched::Priority::Kernel)?;
         Ok(Self {
-            entity,
-            _scheduler: scheduler,
+            entity: Some(entity),
+            _scheduler: Some(scheduler),
+            rt: None,
+            rt_batch: KVVec::new(),
+            rt_batch_active: false,
             backend,
             allowance_ms,
         })
+    }
+
+    pub(crate) fn uses_rt_scheduler(&self) -> bool {
+        self.rt.is_some()
+    }
+
+    /// Starts staging consecutive non-inline `RtScheduler` entries from a
+    /// multi-command submit into `self.rt_batch`, avoiding per-entry
+    /// `rt.inner.queue.lock()` and `asahi_g17_rt_sub_queue` wake bounce.
+    pub(crate) fn begin_rt_batch(&mut self, count: usize) -> Result {
+        if self.rt.is_none() || count <= 1 {
+            return Ok(());
+        }
+        self.rt_batch.reserve(count, GFP_KERNEL)?;
+        self.rt_batch_active = true;
+        Ok(())
+    }
+
+    /// Pushes all staged `rt_batch` entries into `rt.inner.queue` in FIFO order
+    /// under a single mutex acquisition, increments `backlog` for every entry
+    /// before unlocking, and issues a single `asahi_g17_rt_sub_queue(sub)` wake.
+    pub(crate) fn flush_rt_batch(&mut self) -> Result {
+        if self.rt_batch.is_empty() {
+            return Ok(());
+        }
+        let Some(rt) = &self.rt else {
+            self.rt_batch.clear();
+            return Ok(());
+        };
+        let count = self.rt_batch.len();
+        {
+            let mut q = rt.inner.queue.lock();
+            if let Err(err) = q.entries.reserve(count, GFP_KERNEL) {
+                drop(q);
+                let err: Error = err.into();
+                for entry in self.rt_batch.drain_all() {
+                    entry.packet.completion.fail_unpublished(err);
+                    entry.scheduled.set_error(err);
+                    entry.scheduled.signal();
+                }
+                return Err(err);
+            }
+            for entry in self.rt_batch.drain_all() {
+                self.backend.count_backlog(&entry.packet);
+                let _ = q.entries.push(Some(entry), GFP_KERNEL);
+            }
+        }
+        let sub = rt.inner.sub.load(Ordering::Acquire);
+        if !sub.is_null() {
+            // SAFETY: `sub` is valid for the lifetime of `rt`.
+            unsafe { asahi_g17_rt_sub_queue(sub) };
+        }
+        Ok(())
+    }
+
+    /// Ends an active submit batch and flushes any staged entries.
+    pub(crate) fn end_rt_batch(&mut self) -> Result {
+        self.rt_batch_active = false;
+        self.flush_rt_batch()
     }
 
     pub(crate) fn enqueue(
@@ -751,6 +1646,8 @@ impl<B: Backend> Scheduler<B> {
         dependencies: KVVec<Fence>,
         early: bool,
         publication: Option<super::completion::PreparedPublication>,
+        doorbells: &mut InlineDoorbellGuard<'_, B>,
+        defer_doorbell: bool,
     ) -> Result<Fences> {
         let dependency_count = dependencies.len();
         super::trace::schedule(&packet, 0, dependency_count as i32);
@@ -762,7 +1659,147 @@ impl<B: Backend> Scheduler<B> {
         if self.allowance_ms > super::timeout::DEFAULT_ALLOWANCE_MS {
             packet.allowance_end.store(u64::MAX, Ordering::Relaxed);
         }
-        let mut job = self.entity.new_job(
+        if let Some(rt) = &self.rt {
+            packet.completion.mark_accepted();
+            if let Some(publication) = publication {
+                publication.activate();
+            }
+            let inline = early
+                && self.rt_batch.is_empty()
+                && self
+                    .backend
+                    .try_early(&packet, doorbells.state_mut(), defer_doorbell);
+            if !inline {
+                // Wake firmware for any earlier deferred inline commands before
+                // handing this non-inline job to the RT scheduler.
+                doorbells.flush_now();
+            }
+            // Why a command was queued instead of published inline (phase 2):
+            // 2 = waiting on dependencies, 3 = try_early() fell back,
+            // 4 = deferred by per-submit inline render budget.
+            let queued_reason = if dependency_count != 0 {
+                2
+            } else if early {
+                3
+            } else {
+                4
+            };
+            super::trace::schedule(&packet, if inline { 1 } else { 2 }, queued_reason);
+            let scheduled = if inline {
+                if packet.is_published() {
+                    let mut reaped = KVVec::new();
+                    let arm_wdog = {
+                        let mut q = rt.inner.queue.lock();
+                        q.reap_completed(&mut reaped);
+                        let was_empty = q.active_live == 0;
+                        let timeout = rt.inner.make_timeout(&packet, self.allowance_ms);
+                        let deadline_ns = if was_empty {
+                            super::now_ns().saturating_add(u64::from(TIMEOUT_MS) * 1_000_000)
+                        } else {
+                            0
+                        };
+                        if q.active
+                            .push(
+                                Some(ActiveJob {
+                                    fence: packet.completion.scheduler_fence(),
+                                    timeout,
+                                    deadline_ns,
+                                }),
+                                GFP_KERNEL_ACCOUNT,
+                            )
+                            .is_ok()
+                        {
+                            q.active_live += 1;
+                            was_empty
+                        } else {
+                            false
+                        }
+                    };
+                    drop(reaped);
+                    if arm_wdog {
+                        let sub = rt.inner.sub.load(Ordering::Acquire);
+                        if !sub.is_null() {
+                            // SAFETY: `sub` is valid for the lifetime of `rt`.
+                            unsafe { asahi_g17_rt_sub_arm_wdog(sub, TIMEOUT_MS, true) };
+                        }
+                    }
+                }
+                rt.signaled.clone()
+            } else {
+                let scheduled_uf = match super::fence::independent(&rt.fences) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        packet.completion.fail_unpublished(err);
+                        return Err(err);
+                    }
+                };
+                let scheduled_f = Fence::from_fence(&scheduled_uf);
+                let ready_f = if host_timestamps {
+                    completed.clone()
+                } else {
+                    scheduled_f.clone()
+                };
+                let entry = RtEntry {
+                    packet: packet.clone(),
+                    dependencies,
+                    dep_index: 0,
+                    scheduled: scheduled_uf,
+                    allowance_ms: self.allowance_ms,
+                };
+                if self.rt_batch_active {
+                    if let Err(err) = self.rt_batch.reserve(1, GFP_KERNEL) {
+                        let err: Error = err.into();
+                        packet.completion.fail_unpublished(err);
+                        return Err(err);
+                    }
+                    if packet.completion.needs_source_ready() {
+                        packet
+                            .completion
+                            .set_source_ready(packet.engine() == Engine::Compute, ready_f);
+                    }
+                    let _ = self.rt_batch.push(entry, GFP_KERNEL);
+                } else {
+                    {
+                        let mut q = rt.inner.queue.lock();
+                        if let Err(err) = q.entries.reserve(1, GFP_KERNEL) {
+                            drop(q);
+                            let err: Error = err.into();
+                            packet.completion.fail_unpublished(err);
+                            return Err(err);
+                        }
+                        if packet.completion.needs_source_ready() {
+                            packet
+                                .completion
+                                .set_source_ready(packet.engine() == Engine::Compute, ready_f);
+                        }
+                        self.backend.count_backlog(&packet);
+                        let _ = q.entries.push(Some(entry), GFP_KERNEL);
+                    }
+                    let sub = rt.inner.sub.load(Ordering::Acquire);
+                    if !sub.is_null() {
+                        // SAFETY: `sub` is valid for the lifetime of `rt`.
+                        unsafe { asahi_g17_rt_sub_queue(sub) };
+                    }
+                }
+                scheduled_f
+            };
+            let ready = if host_timestamps {
+                completed.clone()
+            } else {
+                scheduled.clone()
+            };
+            return Ok(Fences {
+                ready,
+                scheduled,
+                completed,
+                publication: host_publication,
+                timestamp_waits: None,
+                producers: None,
+                owner: packet.completion.clone(),
+                inline_published: inline && packet.is_published(),
+            });
+        }
+        let mut job = self.entity.as_mut().ok_or(EINVAL)?.new_job(
             1,
             Job {
                 backend: self.backend.clone(),
@@ -790,7 +1827,15 @@ impl<B: Backend> Scheduler<B> {
         };
         // All fallible scheduler setup precedes early hardware publication. The
         // scheduler still owns watchdog, credits and cancellation after push.
-        let inline = early && self.backend.try_early(&packet);
+        let inline = early
+            && self
+                .backend
+                .try_early(&packet, doorbells.state_mut(), defer_doorbell);
+        if !inline {
+            // Wake firmware for any earlier deferred inline commands before
+            // handing this non-inline job to drm_sched.
+            doorbells.flush_now();
+        }
         // Why a command was queued instead of published inline (phase 2).
         let queued_reason = if dependency_count != 0 {
             2
@@ -802,7 +1847,9 @@ impl<B: Backend> Scheduler<B> {
         super::trace::schedule(&packet, if inline { 1 } else { 2 }, queued_reason);
         if !inline {
             if packet.completion.needs_source_ready() {
-                packet.completion.set_source_ready(ready.clone());
+                packet
+                    .completion
+                    .set_source_ready(packet.engine() == Engine::Compute, ready.clone());
             }
             self.backend.count_backlog(&packet);
         }

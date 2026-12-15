@@ -7,6 +7,7 @@ use crate::f32;
 use super::*;
 
 pub(crate) const HWCONFIG: super::HwConfig = HwConfig {
+    sleep_restart: false,
     chip_id: 0x8112,
     gpu_gen: GpuGen::G14,
     gpu_variant: GpuVariant::G,
@@ -113,7 +114,7 @@ pub(crate) const HWCONFIG: super::HwConfig = HwConfig {
 
 #[cfg(CONFIG_DRM_ASAHI_G14_V27_2)]
 const fn reg(slot: usize, base: RegisterBaseV27_2, size: u32, relative: u64, install: Option<u64>) -> RegisterV27_2 {
-    RegisterV27_2 { slot, base, size, relative, install }
+    RegisterV27_2 { slot, base, size, relative, install, die_stride: 0 }
 }
 
 /// The firmware 27.2 register table. Writable windows outside SGX are left unmapped, except

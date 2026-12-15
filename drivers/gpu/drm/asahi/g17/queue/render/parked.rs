@@ -31,6 +31,7 @@ pub(crate) struct ParkedPair {
     descriptor_flags: [u32; 2],
     variant: &'static crate::g17::fw::Variant,
     board: Option<&'static crate::g17::fw::m5::initdata::Board>,
+    firmware_render_sources: bool,
     installed: [bool; 2],
     recovery_generation: u64,
     registered: Option<u8>,
@@ -45,6 +46,8 @@ pub(crate) struct ParkedPair {
     vm: u64,
     /// That VM's status, which tells when its client closed it ([`Self::take_closed_views`]).
     status: Option<Arc<crate::g17::status::VmStatus>>,
+    /// The firmware this pair was installed on is gone.
+    outlived: bool,
 }
 
 /// All new graph ownership stays separate from the installed kick storage until commit.
@@ -76,7 +79,9 @@ impl Pair {
     /// The registry also checks the shared free-list release and scheduler-release witness.
     /// Drain displaced owners before this preflight; they have their own logical releases.
     pub(crate) fn can_park(&self, context: &Arc<Context>) -> Result<bool> {
-        Ok(self.owner.is_none() && self.can_park_backing(context)?)
+        // A parked pair may be reclaimed, and its queues with it: not while a consumer kick of
+        // another queue may still name one of its fragment kicks.
+        Ok(self.owner.is_none() && self.no_source_readers() && self.can_park_backing(context)?)
     }
 
     fn can_park_backing(&self, context: &Arc<Context>) -> Result<bool> {
@@ -140,6 +145,7 @@ impl Pair {
             descriptor_flags: self.descriptor_flags,
             variant: self.variant,
             board: self.board,
+            firmware_render_sources: self.firmware_render_sources,
             installed: self.installed,
             recovery_generation: self.recovery_generation,
             registered: self.registered,
@@ -148,6 +154,7 @@ impl Pair {
             executed: self.executed,
             vm,
             status,
+            outlived: self.outlived,
         };
         let retired = RetiredBinding {
             _client_kicks: retired_kicks,
@@ -169,6 +176,28 @@ fn closed(status: Option<&Arc<crate::g17::status::VmStatus>>) -> bool {
 }
 
 impl ParkedPair {
+
+    pub(crate) fn kick_ids(&self) -> [crate::g17::kick::Id; 2] {
+        self.ids
+    }
+
+    pub(crate) fn retire_for_cold_boot(&mut self) {
+        self.outlived = true;
+        self.forget_firmware();
+        // Local release: drop client aliases first, then the rings so their
+        // storage is in the stock before the post-retire drain unmaps it.
+        self.client_kicks = [None, None];
+        drop(self.kicks.take());
+    }
+
+    /// The firmware booted cold: the queues install again with the pair's next command.
+    pub(crate) fn forget_firmware(&mut self) {
+        self.registered = None;
+        self.installed = [false; 2];
+        self.outer_started = 0;
+        self.executed = 0;
+    }
+
     /// Removes the previous VM's views of both kick rings and clears the rings when the pair
     /// goes to a context of another VM than the one that last ran on it, so neither owner can
     /// read the entries the other's commands leave there. The pair is parked, so the firmware
@@ -224,6 +253,7 @@ impl ParkedPair {
         metrics: buffer::MetricsLease,
         buffer_id: (u8, u64),
         pm_generation: u64,
+        cluster_affinity: u32,
         first: &Arc<Packet>,
     ) -> Result<Prepared> {
         let pool_pin = free_list.pin_id()?;
@@ -268,6 +298,7 @@ impl ParkedPair {
             metrics,
             buffer_id,
             pm_generation,
+            cluster_affinity,
             self.ordinal,
             word,
             self.variant,
@@ -314,6 +345,9 @@ impl ParkedPair {
         if !candidate.installed || !self.matches(candidate) {
             return Err(EBUSY);
         }
+        // A pair parks only without source readers: the next owner starts a fresh count.
+        // Allocated before anything is taken out of the parked pair.
+        let source_readers = Arc::new(core::sync::atomic::AtomicU32::new(0), GFP_KERNEL)?;
         let kicks = self.kicks.take().ok_or(EIO)?;
         // The candidate was validated above and cannot change through the exclusive borrow.
         let Some(prepared) = prepared.take() else {
@@ -354,6 +388,7 @@ impl ParkedPair {
             descriptor_flags: self.descriptor_flags,
             variant: self.variant,
             board: self.board,
+            firmware_render_sources: self.firmware_render_sources,
             installed: self.installed,
             configs: [None; 2],
             cursors: [0; 2],
@@ -381,6 +416,9 @@ impl ParkedPair {
             drain_failures: 0,
             drain_retry_at: 0,
             channel_error: false,
+            outlived: self.outlived,
+            source_readers,
+            source_hint: crate::g17::sync_input::ReaderHint::new(),
         }))
     }
 }
@@ -392,6 +430,14 @@ impl ParkedPair {
 }
 
 impl Prepared {
+    /// The install failed before [`Self::finish_install`] handed anything to the firmware:
+    /// the new graph is unmapped at once when dropped (`Memory::withdraw_exposure`).
+    pub(crate) fn withdraw_exposure(&self) {
+        if let Some(memory) = self.memory.as_ref() {
+            memory.withdraw_exposure();
+        }
+    }
+
     /// Called after the registry revalidates its preparation epoch and parked pair identity.
     pub(crate) fn finish_install(
         &mut self,

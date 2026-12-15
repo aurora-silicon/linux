@@ -106,6 +106,7 @@ allOf:
           maxItems: 55
           description: Status apertures in hardware-description order.
 
+        apple,wake-latched-sources: true
         apple,event-logs: true
 
         interrupts:

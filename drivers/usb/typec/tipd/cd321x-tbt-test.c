@@ -532,7 +532,7 @@ static void cd321x_tbt_sleep_follows_selected_state_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ctx->set_calls, 2);
 }
 
-/* A plain TPS6598x has no struct cd321x around it: its shutdown stops nothing. */
+/* A plain TPS6598x has no struct cd321x around it: its shutdown has no USB4 session to stop. */
 static void cd321x_tbt_shutdown_plain_port_test(struct kunit *test)
 {
 	static const struct tipd_data plain = {
@@ -544,7 +544,7 @@ static void cd321x_tbt_shutdown_plain_port_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, tps);
 	tps->data = &plain;
 	mutex_init(&tps->lock);
-	tipd_shutdown(tps);
+	tipd_shutdown_usb4(tps);
 	KUNIT_EXPECT_EQ(test, ctx->set_calls, 0);
 }
 

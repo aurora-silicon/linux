@@ -48,6 +48,32 @@ static int combo_firmware(void *ctx, unsigned int active)
 {
 	return atc_firmware(ctx, active);
 }
+
+/*
+ * USB2PHY_SIG, bank 0 + 0x8. The USB2 PHY is the block of the older ATC PHYs (atc.c): the host and
+ * stop sequences use its USBCTL, CTL and MISCTUNE registers bit for bit, and the ADT's atc-phy
+ * tunable-host and tunable-device are the same two tuples as on T8103, T6040 and T6041: SIG
+ * bits 14:12 set for host, clear for device. A device session also forces VBUS detect and
+ * VBUS valid, as atc.c does on every generation: VBUS is the port controller's, not the PHY's.
+ * The role applies at every USB2 start (the host sequence's HOST tunable step) and in place on a
+ * running PHY (combo_usb2_mode()).
+ */
+#define COMBO_USB2_SIG			0x8
+#define COMBO_USB2_SIG_VBUS_FORCE	GENMASK(3, 0)
+#define COMBO_USB2_SIG_HOST		GENMASK(14, 12)
+
+static void combo_usb2_signature(struct t6050_dp *dp)
+{
+	void __iomem *sig = dp->banks[0] + COMBO_USB2_SIG;
+	u32 val = readl(sig);
+
+	if (dp->usb2_device)
+		val = (val & ~COMBO_USB2_SIG_HOST) | COMBO_USB2_SIG_VBUS_FORCE;
+	else
+		val |= COMBO_USB2_SIG_HOST;
+	writel(val, sig);
+}
+
 static int combo_tunable(void *ctx, unsigned int bank, const char *name)
 {
 	static const struct { u8 bank, index; const char *name; } common[] = {
@@ -71,6 +97,8 @@ static int combo_tunable(void *ctx, unsigned int bank, const char *name)
 	}
 	if (bank == 0 && !strcmp(name, "tunable_USB2PHY_HOST")) {
 		apple_tunable_apply(dp->banks[0], dp->usb2_host);
+		if (dp->usb2_device)
+			combo_usb2_signature(dp);
 		return 0;
 	}
 	for (unsigned int i = 0; i < ARRAY_SIZE(common); i++)
@@ -179,6 +207,8 @@ static int combo_stop(struct t6050_dp *dp, bool keep_aon)
 static int combo_start(struct t6050_dp *dp, enum combo_mode mode)
 {
 	int ret;
+
+	KUNIT_STATIC_STUB_REDIRECT(combo_start, dp, mode);
 
 	lockdep_assert_held(&dp->lock);
 	if (dp->faulted)
@@ -341,6 +371,8 @@ static int combo_suspend_late(struct t6050_dp *dp)
 	bool keep;
 	int ret;
 
+	KUNIT_STATIC_STUB_REDIRECT(combo_suspend_late, dp);
+
 	guard(mutex)(&dp->lock);
 	dp->sleep_stopped = false;
 	dp->sleep_mode = dp->combo_mode;
@@ -366,9 +398,10 @@ static int combo_suspend_late(struct t6050_dp *dp)
 }
 
 /*
- * After a firmware sleep the PHY core and its CPU were powered off: nothing cached describes
- * the hardware any more, and no register is touched here. The domain references stay as they
- * are; the next mode request releases them and starts from cold.
+ * After a firmware sleep or cold hibernation restore the PHY core and its CPU
+ * were powered off: nothing cached describes the hardware any more, and no
+ * register is touched here. The domain references stay as they are; the next
+ * mode request releases them and starts from cold.
  */
 static void combo_resume_noirq(struct t6050_dp *dp)
 {
@@ -383,12 +416,17 @@ static void combo_resume_noirq(struct t6050_dp *dp)
 	dp->rate = -1;
 	memset(dp->voltage, 0, sizeof(dp->voltage));
 	memset(dp->pre, 0, sizeof(dp->pre));
+	memset(dp->tunnel_rate, 0, sizeof(dp->tunnel_rate));
+	dp->s2idle_clock_stops = 0;
 	dp->combo_mode = COMBO_SAFE;
 	dp->faulted = false;
 }
 
-/* A sleep that was stopped for and did not happen: back to the mode the stop took down. */
-static void combo_resume(struct t6050_dp *dp)
+/*
+ * A sleep or poweroff that was stopped for and did not happen: back to the
+ * mode the stop took down.
+ */
+static void combo_resume(struct t6050_dp *dp, bool power_lost)
 {
 	int ret;
 
@@ -396,7 +434,7 @@ static void combo_resume(struct t6050_dp *dp)
 	if (!dp->sleep_stopped)
 		return;
 	dp->sleep_stopped = false;
-	if (pm_resume_via_firmware() || dp->faulted ||
+	if (power_lost || dp->faulted ||
 	    dp->sleep_mode == COMBO_SAFE || dp->combo_mode != COMBO_SAFE)
 		return;
 	ret = combo_start(dp, dp->sleep_mode);
@@ -528,16 +566,78 @@ static int combo_usb2_start(struct t6050_dp *dp)
 	return ret;
 }
 
+/*
+ * A controller that starts again while COMBO_USB is still up finds the PHY quiesced by its
+ * previous power-off (usb_prepared cleared, usb2_active cleared) with no new Type-C mode
+ * request coming: either a refused system sleep before combo_suspend_late() or a same-plug
+ * role change (e.g. host -> gadget, where dwc3-apple selects PHY_MODE_USB_DEVICE before
+ * reset_control_deassert()). Restart COMBO_USB here. Leave DP2 out: restarting its PHY
+ * without DCP retraining would leave the display link unconfigured. After a real sleep
+ * combo_resume_noirq() sets COMBO_SAFE, so this is a no-op and callers still get -ENOLINK.
+ */
+static int combo_restart_quiesced_usb(struct t6050_dp *dp)
+{
+	int ret;
+
+	lockdep_assert_held(&dp->lock);
+	if (dp->s2idle_frozen || dp->controller_active || dp->pipe_active ||
+	    dp->usb_prepared || dp->cio_prepared || dp->enabled ||
+	    dp->combo_mode != COMBO_USB ||
+	    dp->orientation == TYPEC_ORIENTATION_NONE)
+		return 0;
+
+	ret = combo_stop(dp, dp->aon_kept);
+	if (!ret)
+		ret = combo_start(dp, COMBO_USB);
+	return ret;
+}
+
 static int combo_usb2_mode(struct phy *phy, enum phy_mode mode, int submode)
 {
 	struct t6050_dp *dp = phy_get_drvdata(phy);
+	bool device = mode == PHY_MODE_USB_DEVICE;
+	bool prev_device;
+	int ret;
 
 	guard(mutex)(&dp->lock);
 	if (dp->faulted)
 		return -EIO;
-	if (mode != PHY_MODE_USB_HOST)
+	if (mode != PHY_MODE_USB_HOST && !device)
 		return -EOPNOTSUPP;
-	return combo_usb2_start(dp);
+	/*
+	 * The port's mode started USB2 before the controller chose its role (dwc3-apple selects
+	 * device mode before the core reset, xHCI host mode as its root hub starts): switch the
+	 * running PHY in place, as atc.c does. Back to host, the host tunable comes first again.
+	 * If a previous session quiesced COMBO_USB while the plug stayed in, restart COMBO_USB
+	 * before starting USB2 so a same-plug gadget role switch does not fail with -ENOLINK
+	 * before combo_reset_deassert() can run.
+	 */
+	prev_device = dp->usb2_device;
+	dp->usb2_device = device;
+	if (dp->usb2_active) {
+		if (device != prev_device) {
+			if (!device)
+				apple_tunable_apply(dp->banks[0], dp->usb2_host);
+			combo_usb2_signature(dp);
+		}
+		return combo_usb2_start(dp);
+	}
+	ret = combo_restart_quiesced_usb(dp);
+	if (ret) {
+		dp->usb2_device = prev_device;
+		return ret == -ENOLINK ? ret : -EIO;
+	}
+	ret = combo_usb2_start(dp);
+	if (ret)
+		dp->usb2_device = prev_device;
+	return ret;
+}
+
+/* Both roles: combo_usb2_mode() sets or clears the host signature. */
+static int combo_usb2_validate(struct phy *phy, enum phy_mode mode, int submode,
+			       union phy_configure_opts *opts)
+{
+	return mode == PHY_MODE_USB_HOST || mode == PHY_MODE_USB_DEVICE ? 0 : -EOPNOTSUPP;
 }
 
 static int combo_usb2_reset(struct phy *phy)
@@ -655,6 +755,9 @@ static int combo_usb3_poweroff(struct phy *phy)
 		if (!ret)
 			dp->usb2_active = false;
 	}
+	/* The controller's next session selects its role again; until then USB2 starts as host. */
+	if (!ret)
+		dp->usb2_device = false;
 	if (ret) {
 		dev_err(dp->dev, "USB3 power-off failed (%d)\n", ret);
 		dp->faulted = true;
@@ -662,7 +765,8 @@ static int combo_usb3_poweroff(struct phy *phy)
 	return ret ? -EIO : 0;
 }
 static const struct phy_ops combo_usb2_ops = {
-	.set_mode = combo_usb2_mode, .reset = combo_usb2_reset, .owner = THIS_MODULE,
+	.set_mode = combo_usb2_mode, .validate = combo_usb2_validate, .reset = combo_usb2_reset,
+	.owner = THIS_MODULE,
 };
 static const struct phy_ops combo_usb3_ops = {
 	.set_mode = combo_usb3_mode, .power_off = combo_usb3_poweroff, .owner = THIS_MODULE,
@@ -702,10 +806,12 @@ static int combo_reset_deassert(struct reset_controller_dev *reset, unsigned lon
 	 * its own power-off, and no mode request follows to start it: a system sleep given up
 	 * after the controllers stopped at its entry but before the PHY's own stop at its last
 	 * step (combo_suspend_late()), which therefore has nothing to bring back, or a role
-	 * change on the same plug. Start it here, before the reset goes, as the mode's start
-	 * does. After a real sleep no mode is up yet (combo_resume_noirq()): still -ENOLINK,
-	 * and the mode request starts USB2 as before.
+	 * change on the same plug. On native USB3 ports (COMBO_USB), restart the quiesced mode
+	 * if combo_usb2_mode() has not already done so, then bring USB2 and the controller back.
 	 */
+	ret = combo_restart_quiesced_usb(dp);
+	if (ret)
+		return ret == -ENOLINK ? ret : -EIO;
 	ret = combo_usb2_start(dp);
 	if (ret)
 		return ret == -ENOLINK ? ret : -EIO;

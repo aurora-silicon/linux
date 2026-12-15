@@ -70,7 +70,7 @@ use core::{
     ffi::c_void,
     mem::MaybeUninit,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use kernel::{
     bindings, c_str,
@@ -83,6 +83,7 @@ use kernel::{
     soc::apple::rtkit,
     sync::{aref::ARef, Arc, CondVar, Mutex},
     time::{delay::fsleep, Delta, Instant, Monotonic},
+    types::Opaque,
 };
 
 // ---------------------------------------------------------------------------
@@ -111,7 +112,7 @@ pub(crate) mod render_stage;
 
 #[path = "session.rs"]
 mod application;
-pub(crate) use application::start_drm;
+pub(crate) use application::{start_drm, JOB_WATCHDOG_MS};
 /// REQUIRES USER APPROVAL: PMGR2 PSD power-on request for sgx (service 3)
 /// only. Standalone; no other stage requests PSD power.
 pub(crate) const STAGE_PSD_POWER_ON: u32 = 90;
@@ -194,6 +195,8 @@ const EP_GFX_MESSAGES: u8 = g17_rtkit::ENDPOINT_GFX_MESSAGES; // 0x20
 const EP_GFX_INTERRUPTS: u8 = g17_rtkit::ENDPOINT_GFX_INTERRUPTS; // 0x21
 /// Init-data ACK on EP 0x20 (b000 0x24c78), identical to M5.
 const INITDATA_ACK: u64 = 0x0009_0000_0000_0000;
+/// Firmware event/report notification on EP 0x20 (g17 `MSG_EVENTS`).
+const MSG_EVENTS: u64 = 0x0042_0000_0000_0000;
 /// EP 0x21 device-control doorbell for the idle-policy wake (M5 value,
 /// unchanged in the 26A428 EP 0x21 handler 0x254cc-0x25610).
 const IDLE_POLICY_WAKE: u64 = 0x0084_0000_0000_0011;
@@ -877,6 +880,72 @@ impl Drop for PhysMap {
 // RTKit
 // ---------------------------------------------------------------------------
 
+unsafe extern "C" {
+    fn asahi_g18_event_wait_init(wq: *mut bindings::wait_queue_head);
+    fn asahi_g18_event_wake(wq: *mut bindings::wait_queue_head);
+    fn asahi_g18_event_wait_us(
+        wq: *mut bindings::wait_queue_head,
+        seq: *const u64,
+        seen: u64,
+        timeout_us: i64,
+    );
+}
+
+/// IRQ-safe wakeup channel driven by RTKit event callbacks so [`G18Session::wait_job`]
+/// wakes immediately when firmware posts completion or fault events instead of
+/// sleeping through a full polling interval.
+#[pin_data]
+pub(super) struct G18EventWait {
+    #[pin]
+    wq: Opaque<bindings::wait_queue_head>,
+    seq: AtomicU64,
+}
+
+// SAFETY: `wait_queue_head` uses its own IRQ-safe spinlock and `AtomicU64` is atomic.
+unsafe impl Send for G18EventWait {}
+// SAFETY: `wait_queue_head` and `AtomicU64` are safe to access concurrently across CPUs/IRQs.
+unsafe impl Sync for G18EventWait {}
+
+impl G18EventWait {
+    fn new() -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                wq <- Opaque::ffi_init(|slot| {
+                    // SAFETY: `slot` is valid and pinned for the lifetime of `G18EventWait`.
+                    unsafe { asahi_g18_event_wait_init(slot) }
+                }),
+                seq: AtomicU64::new(0),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    pub(super) fn seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    fn wake(&self) {
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        // SAFETY: `wq` is initialized and pinned inside `Arc<G18EventWait>`.
+        unsafe { asahi_g18_event_wake(self.wq.get()) };
+    }
+
+    pub(super) fn wait_us(&self, seen: u64, timeout_us: i64) {
+        if timeout_us <= 0 || self.seq.load(Ordering::Acquire) != seen {
+            return;
+        }
+        // SAFETY: `wq` is initialized and pinned; `seq` stays valid for the duration of the call.
+        unsafe {
+            asahi_g18_event_wait_us(
+                self.wq.get(),
+                (&self.seq as *const AtomicU64).cast::<u64>(),
+                seen,
+                timeout_us,
+            );
+        }
+    }
+}
+
 /// Per-role callback state. Callbacks only publish atomics and log.
 struct G18RoleState {
     dev: ARef<AsahiDrmDevice>,
@@ -889,11 +958,22 @@ struct G18RoleState {
     crashed: AtomicBool,
     crash_dumped: AtomicBool,
     messages: AtomicU32,
+    /// Shared statistics collector for both roles' `STATS` rings.
+    stats: Arc<crate::g18::stats::G18Stats>,
+    /// Shared event wakeup channel for job retirement waits.
+    events: Arc<G18EventWait>,
 }
 
 impl G18RoleState {
     fn crashed(&self) -> bool {
         self.crashed.load(Ordering::Acquire)
+    }
+
+    /// Drain this role's `STATS` ring into the shared qualified telemetry
+    /// collector and advance the consumer cursor so firmware does not re-emit
+    /// `MSG_EVENTS` (`0x0042`) thousands of times per second.
+    fn drain_stats_ring(&self) {
+        self.stats.drain_role(self.role.index());
     }
 
     /// Scan the role's `__DATA` for a `CLHE` crashlog and dump it. Firmware
@@ -984,6 +1064,8 @@ impl rtkit::Operations for G18RtkitOps {
     type Data = Arc<G18RoleState>;
     type Buffer = G18NoRtkitBuffer;
 
+    const RECV_MESSAGE_EARLY_RAW: bool = true;
+
     fn recv_message_early(
         data: <Self::Data as kernel::types::ForeignOwnable>::Borrowed<'_>,
         endpoint: u8,
@@ -991,6 +1073,12 @@ impl rtkit::Operations for G18RtkitOps {
     ) -> bool {
         if endpoint == EP_GFX_MESSAGES && message == INITDATA_ACK {
             data.acked.store(true, Ordering::Release);
+            data.events.wake();
+            true
+        } else if endpoint == EP_GFX_MESSAGES && message == MSG_EVENTS {
+            data.messages.fetch_add(1, Ordering::Relaxed);
+            data.drain_stats_ring();
+            data.events.wake();
             true
         } else {
             false
@@ -1003,6 +1091,7 @@ impl rtkit::Operations for G18RtkitOps {
         message: u64,
     ) {
         let ordinal = data.messages.fetch_add(1, Ordering::Relaxed);
+        data.events.wake();
         if ordinal < MESSAGE_LOG_BUDGET || ordinal.is_power_of_two() {
             dev_info!(
                 data.dev.as_ref(),
@@ -1021,6 +1110,8 @@ impl rtkit::Operations for G18RtkitOps {
         crashlog: Option<&[u8]>,
     ) {
         data.crashed.store(true, Ordering::Release);
+        data.stats.note_crash();
+        data.events.wake();
         dev_err!(
             data.dev.as_ref(),
             "G18 firmware crashed role={} host-crashlog={}\n",
@@ -1052,6 +1143,8 @@ struct G18RoleSlot {
 struct G18Session {
     roles: [G18RoleSlot; 2],
     states: [Arc<G18RoleState>; 2],
+    stats: Arc<crate::g18::stats::G18Stats>,
+    events: Arc<G18EventWait>,
     /// The CLPC's GPU input: memory and fabric floor while jobs run.
     demand: crate::g18::demand::G18Demand,
     memory: Option<KBox<G18FirmwareMemory>>,
@@ -1094,6 +1187,9 @@ impl G18Session {
     fn drain(&mut self) -> Result<bool> {
         let Some(memory) = self.memory.as_mut() else { return Ok(false) };
         let recovery = memory.drain_reports(&self.dev)?;
+        if recovery {
+            self.stats.note_recovery();
+        }
         while let Some(request) = self.memory.as_mut().ok_or(EIO)?.take_tvb_grow() {
             self.answer_tvb_grow(request)?;
         }
@@ -1162,6 +1258,7 @@ impl G18Session {
             }
             log_cpu_state(self.dev.as_ref().as_ref(), role, "after-stop", &self.roles[role.index()].provider);
         }
+        self.stats.detach();
         failure.map_or(Ok(()), Err)
     }
 
@@ -1324,6 +1421,8 @@ impl G18Session {
         memory.log_summary(&self.dev);
         dev_info!(self.dev.as_ref(), "G18_INIT status links before publish {:x?}; counters {:?}\n",
             memory.status_links()?, memory.control_counters()?);
+        let stats_rings = memory.stats_rings()?;
+        self.stats.attach(stats_rings);
         Ok(())
     }
 
@@ -1415,6 +1514,37 @@ impl G18Session {
             fsleep(Delta::from_millis(1));
         }
         dev_err!(self.device(), "G18_POWER wake did not retire {:?}\n", counters);
+        Err(ETIMEDOUT)
+    }
+
+    /// Publish `IdlePowerOff(enable)` on GFX's control ring and wait for
+    /// retirement. Restoring `enable = true` after bring-up lets firmware
+    /// power-gate the GPU cores when idle instead of holding them awake.
+    fn set_idle_power_off(&mut self, enable: bool) -> Result {
+        let target = self.memory.as_mut().ok_or(EIO)?.publish_idle_policy(enable)?;
+        Pin::new(&mut self.roles[G18Role::Gfx.index()].rtkit)
+            .send_message(EP_GFX_INTERRUPTS, IDLE_POLICY_WAKE)?;
+        let mut counters = [[0; 3]; 2];
+        for _ in 0..CONTROL_POLLS {
+            self.check_faults("idle power-off policy")?;
+            counters = self.memory.as_mut().ok_or(EIO)?.control_counters()?;
+            if counters[0] == [target; 3] {
+                dev_info!(
+                    self.device(),
+                    "G18_POWER idle_power_off={} retired {:?}\n",
+                    u32::from(enable),
+                    counters
+                );
+                return Ok(());
+            }
+            fsleep(Delta::from_millis(1));
+        }
+        dev_err!(
+            self.device(),
+            "G18_POWER idle_power_off={} did not retire {:?}\n",
+            u32::from(enable),
+            counters
+        );
         Err(ETIMEDOUT)
     }
 
@@ -2076,6 +2206,8 @@ fn prepare_firmware_session(pdev: &platform::Device<Core<'_>>, probe: T8152Probe
 
     let drm = probe.drm.clone();
     let uat = Arc::new(mmu::Uat::new_t8152(&drm, None)?, GFP_KERNEL)?;
+    let stats = crate::g18::stats::G18Stats::new(profile)?;
+    let events = G18EventWait::new()?;
     let mut states = KVec::new();
     let mut slots = KVec::new();
     let mut providers = providers.into_iter();
@@ -2089,6 +2221,8 @@ fn prepare_firmware_session(pdev: &platform::Device<Core<'_>>, probe: T8152Probe
             crashed: AtomicBool::new(false),
             crash_dumped: AtomicBool::new(false),
             messages: AtomicU32::new(0),
+            stats: stats.clone(),
+            events: events.clone(),
         }, GFP_KERNEL)?;
         let rtkit = rtkit::RtKit::<G18RtkitOps>::new_g17p(drm.as_ref().as_ref(), None, role.index(), state.clone())
             .map_err(|error| no_probe_defer(dev, role.name(), "RTKit mailbox", error))?;
@@ -2107,6 +2241,8 @@ fn prepare_firmware_session(pdev: &platform::Device<Core<'_>>, probe: T8152Probe
     let session = KBox::new(G18Session {
         roles,
         states,
+        stats,
+        events,
         demand,
         memory: None,
         queue_probe: None,

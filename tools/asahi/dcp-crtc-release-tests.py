@@ -9,7 +9,7 @@ import sys
 
 APPLE = Path(__file__).resolve().parents[2] / 'drivers/gpu/drm/apple'
 src = {f: (APPLE / f).read_text()
-       for f in ('apple_drv.c', 'dcp.c', 'dcp-fabric.c', 'dcp-relink.h', 'iomfb.c')}
+       for f in ('apple_drv.c', 'dcp.c', 'dcp-fabric.c', 'dcp-relink.h', 'dcp-fabric-effects.h', 'iomfb.c')}
 
 
 def function(f, name):
@@ -45,12 +45,13 @@ if '--ignore-replug' in sys.argv:
            "\t      false) && conn->state)")
 
 # Who ends a display (its CRTC is released) and who only its link. A new caller has to choose.
-ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_route_prepare', 'dcp_typec_route_apply',
-        'dcp_hybrid_work', 'dcp_tb_release_locked'}
-KEEPS = {'dcp_dptx_sink_irq', 'dcp_link_recovery_work', 'dcp_typec_relink_work',
+ENDS = {'apple_connector_oob_hotplug', 'dcp_typec_unplug', 'dcp_typec_route_prepare', 'dcp_typec_route_apply',
+        'dcp_hybrid_work', 'dcp_tb_release_locked', 'dcp_typec_pipeline_changed'}
+KEEPS = {'dcp_dptx_sink_irq', 'dcp_sink_irq_drop', 'dcp_link_recovery_work', 'dcp_typec_relink_work',
          'dcp_typec_move_starved_locked', 'dcp_typec_move_off_hybrid_locked',
          'dcp_rebalance_deactivate', 'dcp_tb_release_locked', 'dcp_typec_route_unregister',
-         'dcp_fabric_sleep_release', 'dcp_typec_test_link'}
+         'dcp_fabric_sleep_release', 'dcp_fabric_hdmi_sleep_release', 'dcp_typec_test_link',
+         'dcp_typec_clamshell_move'}
 for f, text in src.items():
     starts = [(m.start(), m.group(1))
               for m in re.finditer(r'^\w[\w \t*]*?\b(\w+)\([^;{}]*\)\n\{', text, re.M)]
@@ -71,7 +72,7 @@ if not re.search(r'dcp_fabric_pm_nb = \{\s*\.notifier_call = dcp_fabric_pm_notif
     sys.exit(1)
 
 # The sink IRQ handler was renamed; take the one this tree has.
-sink_irq = 'dcp_dptx_sink_irq' if 'void dcp_dptx_sink_irq(' in src['dcp.c'] else 'dcp_external_sink_irq'
+sink_irq = 'dcp_dptx_sink_irq' if 'int dcp_dptx_sink_irq(' in src['dcp.c'] else 'dcp_external_sink_irq'
 drop = [function('dcp.c', n) for n in ('dcp_dptx_drop_oob', 'dcp_dptx_disconnect_oob',
                                        'dcp_dptx_unplug_oob') if re.search(r'\b' + n + r'\(struct', src['dcp.c'])]
 relink = re.sub(r'^#include.*\n', '', src['dcp-relink.h'], flags=re.M)
@@ -93,6 +94,8 @@ typedef uint64_t u64;
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
 #define lockdep_assert_held(l) ((void)(l))
+#define mutex_lock(l) ((void)(l))
+#define mutex_unlock(l) ((void)(l))
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 #define msecs_to_jiffies(ms) (ms)
 #define jiffies 1000UL
@@ -107,6 +110,7 @@ typedef uint64_t u64;
 #define cancel_delayed_work(w) ((void)(w))
 #define cancel_delayed_work_sync(w) ((void)(w))
 #define VISIBLE_IF_KUNIT
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
 #define DCP_FIRMWARE_V_26_6_DESKTOP 266
 #define DCP_FIRMWARE_V_27_0 270
 #define DCP_TB_STICKY_MS 1
@@ -125,7 +129,7 @@ struct platform_device { struct device dev; struct apple_dcp *dcp; };
 struct work_struct { bool pending; };
 struct delayed_work { struct work_struct work; };
 struct mutex { int unused; };
-struct drm_device { int unused; };
+struct drm_device { struct mutex master_mutex; void *master; };
 struct drm_modeset_acquire_ctx { int unused; };
 struct drm_crtc { int unused; };
 struct drm_connector_state { struct drm_crtc *crtc; };
@@ -149,7 +153,11 @@ struct apple_connector {
 };
 #define to_apple_connector(c) container_of(c, struct apple_connector, base)
 struct apple_epic_service { int unused; };
-struct dptx_port { struct apple_epic_service *service; bool enabled, connected, tile_hint; };
+struct dptx_port {
+	struct apple_epic_service *service;
+	bool enabled, connected, tile_hint;
+	int linkcfg_completion;
+};
 ''' + relink + r'''
 struct apple_dcp {
 	struct device *dev;
@@ -162,10 +170,13 @@ struct apple_dcp {
 	struct dcp_relink_state relink;
 	bool typec_cable_connected, typec_crtc_off, external_native, main_display;
 	bool placeholder_retried, ext_backlight, dptx_tunnel, sleep_v27_torn, active;
+	bool desktop_external, ext272_pipe_off;
+	bool typec_reconnect_recovery, typec_work_enabled, typec_unplug_pending;
 	u64 typec_generation, external_retries, tb_generation;
 	u32 typec_unplugs, typec_reconnect_tries, link_recovery_tries;
 	int modesets_done, link_recovery_snap, typec_iomfb_hpd_ready, mode_state;
 	void *avep, *hdmi_hpd, *tb_dpin_ctx, *tb_dpin_set_active;
+	void *dptxep;
 	struct { bool ext_pipe_off; } *desktop;
 	struct delayed_work typec_relink_wq, typec_dropped_wq, link_recovery_wq, typec_reconnect_wq;
 	struct delayed_work placeholder_edid_wq, external_retry_wq;
@@ -222,6 +233,7 @@ static void dcp_notify_hotplug(struct apple_connector *c) { (void)c; hotplugs++;
 
 static bool dcp_is_typec_output(struct apple_dcp *d) { (void)d; return true; }
 static bool dcp_is_retained_external(struct apple_dcp *d) { (void)d; return false; }
+static inline void dcp_fabric_pmp_idle(struct apple_dcp *d) { (void)d; }
 static bool dcp_is_t8132_ext(struct apple_dcp *d) { (void)d; return false; }
 static bool dcp_sink_metadata(struct apple_dcp *d) { (void)d; return false; }
 static void dcp_desktop_metadata_new_sink(struct apple_dcp *d) { (void)d; }
@@ -230,6 +242,13 @@ static void dcp_firmware_metadata_connection(struct apple_dcp *d, u64 g, bool on
 { (void)d; (void)g; (void)on; }
 static void iomfb_m4_ext_relink_lost(struct apple_dcp *d) { (void)d; }
 static void dcp_t8132_hpd_low(struct apple_dcp *d, u32 p) { (void)d; (void)p; }
+static void complete(int *done) { (*done)++; }
+static void afk_late_replies_wake(void *ep) { (void)ep; }
+static void iomfb_present_lost(struct apple_dcp *d, bool rearm) { (void)d; (void)rearm; }
+static bool dcp_t8132_tunnel_gone(struct apple_dcp *d, u32 p)
+{ (void)d; (void)p; return false; }
+static void dcp_t8132_dptx_teardown_log(struct apple_dcp *d, u32 p, const char *op, int ret)
+{ (void)d; (void)p; (void)op; (void)ret; }
 static int dcp_peer_unplug_v27(struct apple_dcp *d) { (void)d; return 0; }
 static void av_service_disconnect(struct apple_dcp *d) { (void)d; }
 static int dcp_desktop_dptx_disconnect_oob(struct apple_dcp *d, u32 p) { (void)d; (void)p; return 0; }
@@ -296,6 +315,7 @@ for f, name in (('apple_drv.c', 'apple_connector_queue_release_crtc'),
                 ('iomfb.c', 'apple_connector_release_crtc'),
                 ('dcp.c', 'disconnected_hpd_event')):
     body += function(f, name) + '\n'
+body += function('dcp-fabric-effects.h', 'dcp_fabric_unplug_pending')
 body += '\n'.join(drop) + '\n'
 for f, name in (('dcp.c', 'dcp_typec_attach_locked'), ('dcp.c', 'dcp_dptx_connect_attached')):
     body += function(f, name) + '\n'
@@ -308,6 +328,23 @@ static int dcp_dptx_connect_oob(struct platform_device *p, u32 port)
 	return dcp_dptx_connect_attached(p->dcp, port);
 }
 '''
+effects = src['dcp-fabric-effects.h']
+body += function('dcp-fabric-effects.h', 'dcp_fabric_drop_only')
+body += effects[effects.index('struct dcp_fabric_sink_irq_ops {'):effects.index('};', effects.index('struct dcp_fabric_sink_irq_ops {')) + 2]
+body += function('dcp-fabric-effects.h', 'dcp_fabric_run_sink_irq')
+body += r'''
+static int __dcp_dptx_connect_oob(struct apple_dcp *d, u32 port, const u64 *dropped)
+{
+	if (!d->typec_work_enabled || !dcp_fabric_drop_only(*dropped, d->typec_generation))
+		return 0;
+	return dcp_dptx_connect_oob(d->pdev, port);
+}
+static void dcp_external_retry(struct apple_dcp *d, const char *why, int err, int delay)
+{ (void)d; (void)why; (void)err; (void)delay; }
+'''
+dcp_src = src['dcp.c']
+body += dcp_src[dcp_src.index('static int dcp_sink_irq_forward('):
+                dcp_src.index('};', dcp_src.index('static const struct dcp_fabric_sink_irq_ops dcp_sink_irq_ops')) + 2]
 for f, name in (('dcp.c', sink_irq), ('dcp.c', 'dcp_link_recovery_work'),
                 ('dcp.c', 'dcp_typec_relink_work'),
                 ('dcp-fabric.c', 'dcp_fabric_pm_notify'),
@@ -325,6 +362,7 @@ static void unlock(void) { locks_busy = false; }
 static void reset(void)
 {
 	releases = hotplugs = detaches = connects = 0;
+	drm.master = NULL;
 	during_wait = NULL;
 	locks_busy = false;
 	pm_suspend_target_state = PM_SUSPEND_ON;
@@ -337,7 +375,7 @@ static void reset(void)
 	dcp = (struct apple_dcp){
 		.dev = &pdev.dev, .pdev = &pdev, .connector = &con, .typec_connector = &con,
 		.dptxport = {{ .service = &service, .enabled = true, .connected = true }},
-		.typec_cable_connected = true, .typec_generation = 7, .external_native = true,
+		.typec_cable_connected = true, .typec_work_enabled = true, .typec_generation = 7, .external_native = true,
 		.relink = { .generation = 7, .active = true, .enabled = true },
 	};
 	pdev.dcp = &dcp;
@@ -372,6 +410,9 @@ int main(void)
 
 	reset(); unplug();
 	check("an unplug gives the CRTC back and tells userspace", released());
+	reset(); drm.master = &drm; unplug(); run_worker();
+	check("with a DRM master the unplug leaves the CRTC to it",
+	      !releases && !hotplugs && state.crtc == &crtc);
 	reset(); con.port_encoder = NULL; unplug(); run_worker();
 	check("a connector that is no Type-C port's keeps it", !releases && state.crtc);
 	reset(); locks_busy = true; unplug(); during_wait = unlock; replug();
@@ -426,4 +467,4 @@ with tempfile.TemporaryDirectory() as t:
     result = subprocess.run([str(p.with_suffix(''))])
     if result.returncode:
         sys.exit(1)
-print('PASS Type-C CRTC release: unplug, replug before the worker, relink, link recovery, sink IRQ, unplug during a relink, tunnel, tunnel sleep')
+print('PASS Type-C CRTC release: unplug, DRM master, replug before the worker, relink, link recovery, sink IRQ, unplug during a relink, tunnel, tunnel sleep')

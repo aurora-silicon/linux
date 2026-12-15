@@ -77,6 +77,7 @@
 			operating-points-v2 = <&donan_e_opp>;
 			performance-domains = <&cpufreq_e>;
 			capacity-dmips-mhz = <754>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e1: cpu@1 {
@@ -91,6 +92,7 @@
 			operating-points-v2 = <&donan_e_opp>;
 			performance-domains = <&cpufreq_e>;
 			capacity-dmips-mhz = <754>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e2: cpu@2 {
@@ -105,6 +107,7 @@
 			operating-points-v2 = <&donan_e_opp>;
 			performance-domains = <&cpufreq_e>;
 			capacity-dmips-mhz = <754>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e3: cpu@3 {
@@ -119,6 +122,7 @@
 			operating-points-v2 = <&donan_e_opp>;
 			performance-domains = <&cpufreq_e>;
 			capacity-dmips-mhz = <754>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e4: cpu@4 {
@@ -133,6 +137,7 @@
 			operating-points-v2 = <&donan_e_opp>;
 			performance-domains = <&cpufreq_e>;
 			capacity-dmips-mhz = <754>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e5: cpu@5 {
@@ -147,6 +152,7 @@
 			operating-points-v2 = <&donan_e_opp>;
 			performance-domains = <&cpufreq_e>;
 			capacity-dmips-mhz = <754>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p0: cpu@10100 {
@@ -161,6 +167,7 @@
 			operating-points-v2 = <&donan_p_opp>;
 			performance-domains = <&cpufreq_p>;
 			capacity-dmips-mhz = <1024>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p1: cpu@10101 {
@@ -175,6 +182,7 @@
 			operating-points-v2 = <&donan_p_opp>;
 			performance-domains = <&cpufreq_p>;
 			capacity-dmips-mhz = <1024>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p2: cpu@10102 {
@@ -189,6 +197,7 @@
 			operating-points-v2 = <&donan_p_opp>;
 			performance-domains = <&cpufreq_p>;
 			capacity-dmips-mhz = <1024>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p3: cpu@10103 {
@@ -203,6 +212,7 @@
 			operating-points-v2 = <&donan_p_opp>;
 			performance-domains = <&cpufreq_p>;
 			capacity-dmips-mhz = <1024>;
+			#cooling-cells = <2>;
 		};
 
 		l2_cache_0: l2-cache-0 {
@@ -623,13 +633,18 @@
 			      <0x3 0x803d0bc8 0x0 0x10>,
 			      <0x3 0x80058000 0x0 0x10004>,
 			      <0x3 0x80780010 0x0 0x4>,
-			      <0x3 0x8079c000 0x0 0x4000>;
+			      <0x3 0x8079c000 0x0 0x4000>,
+			      <0x2 0x22024000 0x0 0x1000>,
+			      <0x2 0x22064000 0x0 0x1000>,
+			      <0x2 0x22400580 0x0 0x10>,
+			      <0x2 0x22800580 0x0 0x10>;
 			reg-names = "ps", "pwrgate", "cpu-start", "cllt", "cluster",
 				    "commit", "wdt", "aon-misc", "wake",
 				    "amcc0", "amcc1", "pmc-dcp",
 				    "dvfm-e", "dvfm-p", "spmi", "pmc-voters", "dcs",
 				    "ps-aon", "spmi-a0", "clk-mux", "mcc0", "mcc1",
-				    "ptd", "clk-perf", "cluster-dcs", "ps-prot";
+				    "ptd", "clk-perf", "cluster-dcs", "ps-prot",
+				    "amcc2", "amcc3", "mcc2", "mcc3";
 			/*
 			 * The same sources as T8140's, by name, from the J713 ADT's
 			 * /arm-io/pmgr ap-wake-sources: NUB.SPMI0.SW3, ATC0.USBWakeup,
@@ -975,7 +990,7 @@
 
 		serial0: serial@3ad200000 {
 			compatible = "apple,s5l-uart";
-			reg = <0x3 0xad200000 0x0 0x1000>;
+			reg = <0x3 0xad200000 0x0 0x4000>;
 			reg-io-width = <4>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 1046 IRQ_TYPE_LEVEL_HIGH>;
@@ -1151,6 +1166,51 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		status = "disabled";
+
+		/*
+		 * Media engine PMP power/performance reports (SOC-DEV-DVFS
+		 * entries 417..420). T8132 does not mirror these request bits
+		 * into the ack word, so set apple,no-ack.
+		 */
+		pmp_report_venc_sys: report@13 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x13>;
+			label = "pmp-venc-sys";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_venc_sys>, <&pmc_soc_max>;
+			apple,dvfs = <417 2>;
+			apple,no-ack;
+		};
+
+		pmp_report_avd_sys: report@14 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x14>;
+			label = "pmp-avd-sys";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_avd_sys>, <&pmp_report_msr>, <&pmc_soc_max>;
+			apple,dvfs = <418 2>;
+			apple,no-ack;
+		};
+
+		pmp_report_msr: report@15 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x15>;
+			label = "pmp-msr";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_msr>;
+			apple,dvfs = <419 2>;
+			apple,no-ack;
+		};
+
+		pmp_report_jpg: report@16 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x16>;
+			label = "pmp-jpg";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_jpg>;
+			apple,dvfs = <420 2>;
+			apple,no-ack;
+		};
 	};
 
 	pmp: pmp@380500000 {

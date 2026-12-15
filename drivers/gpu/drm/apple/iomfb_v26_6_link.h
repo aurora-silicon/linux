@@ -22,10 +22,6 @@
 #define DCP_V26_LINK_MAX_EVENTS		32
 #define DCP_V26_LINK_MAX_CALLBACKS	8
 
-/* Method and callback tags: 'A' or 'D' followed by three decimal digits. */
-#define DCP_V26_TAG(c, n) (((u32)(c) << 24) | ((u32)('0' + (n) / 100) << 16) | \
-			   ((u32)('0' + (n) / 10 % 10) << 8) | (u32)('0' + (n) % 10))
-
 struct apple_rtkit;
 struct work_struct;
 
@@ -75,13 +71,20 @@ struct dcp_v26_link {
 		struct apple_dcp_link_rpc_header header;
 	} calls[2];
 
-	/* Firmware callbacks awaiting a reply, innermost last. */
+	/*
+	 * Firmware callbacks awaiting a reply, in arrival order. Callbacks
+	 * from separate firmware threads can be outstanding at once and are
+	 * answered in the order they are handled, not necessarily the last
+	 * one first.
+	 */
 	struct {
 		u64 message;
 		void *output;
 		u32 size;
 		u32 call;
 	} callbacks[DCP_V26_LINK_MAX_CALLBACKS];
+	/* The callback each running handler answers, innermost last. */
+	u64 handling[DCP_V26_LINK_MAX_CALLBACKS];
 };
 
 void dcp_v26_link_init(struct dcp_v26_link *link, struct device *dev,

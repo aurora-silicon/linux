@@ -554,8 +554,18 @@ const struct apple_jpeg_variant apple_jpeg_t6050 = {
 	.hwrev_mask = AJ_HWREV_MASK,
 	.hwrev = AJ_HWREV_T6050,
 	.int_done_mask = AJ_INT_STATUS_DONE,
+	.decode = true,
 };
 EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_t6050);
+
+const struct apple_jpeg_variant apple_jpeg_t8152 = {
+	.layout = &aj_wide64_t6050,
+	.hwrev_mask = AJ_HWREV_MASK,
+	.hwrev = AJ_HWREV_T8152,
+	.int_done_mask = AJ_INT_STATUS_DONE,
+	.decode = true,
+};
+EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_t8152);
 
 const struct apple_jpeg_variant apple_jpeg_t8112 = {
 	.layout = &aj_wide64,
@@ -565,6 +575,15 @@ const struct apple_jpeg_variant apple_jpeg_t8112 = {
 	.decode = true,
 };
 EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_t8112);
+
+const struct apple_jpeg_variant apple_jpeg_t6020 = {
+	.layout = &aj_wide64,
+	.hwrev_mask = AJ_HWREV_MASK,
+	.hwrev = AJ_HWREV_T6020,
+	.int_done_mask = BIT(31) | BIT(30),
+	.decode = true,
+};
+EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_t6020);
 
 const struct apple_jpeg_variant apple_jpeg_t8122 = {
 	.layout = &aj_wide64,
@@ -816,7 +835,7 @@ int apple_jpeg_build_job(const struct apple_jpeg_reg_layout *layout,
 	u32 width, height, mcu_h, crows, min_cstride;
 	bool is422;
 	u8 luma[64], chroma[64];
-	u64 output_end, addr_mask;
+	u64 output_end, addr_mask, rows, luma_bytes, chroma_bytes, luma_end, chroma_end = 0;
 	int ret;
 
 	if (!layout || !job || (!w && max))
@@ -833,15 +852,23 @@ int apple_jpeg_build_job(const struct apple_jpeg_reg_layout *layout,
 	if (!apple_jpeg_has_subsampling(layout, job->subsampling) ||
 	    job->subsampling > AJ_SUBSAMPLING_GREY)
 		return -EOPNOTSUPP;
+	rows = ALIGN((u64)height, mcu_h);
 	switch (job->subsampling) {
 	case AJ_SUBSAMPLING_444:
 		min_cstride = 2 * width;
+		chroma_bytes = (u64)job->chroma_stride * rows;
+		break;
+	case AJ_SUBSAMPLING_422:
+		min_cstride = ALIGN(width, 2);
+		chroma_bytes = (u64)job->chroma_stride * rows;
 		break;
 	case AJ_SUBSAMPLING_GREY:
 		min_cstride = 0;
+		chroma_bytes = 0;
 		break;
 	default:
 		min_cstride = ALIGN(width, 2);
+		chroma_bytes = (u64)job->chroma_stride * (rows / 2);
 		break;
 	}
 	if (job->luma_stride < width || job->chroma_stride < min_cstride)
@@ -852,11 +879,17 @@ int apple_jpeg_build_job(const struct apple_jpeg_reg_layout *layout,
 	    job->restart_interval > U16_MAX)
 		return -EINVAL;
 
+	luma_bytes = (u64)job->luma_stride *
+		     (job->subsampling == AJ_SUBSAMPLING_GREY ? rows : height);
 	/* Validate every inclusive boundary before emitting any address word. */
 	if (check_add_overflow(job->output, (u64)job->output_size - 1, &output_end) ||
+	    check_add_overflow(job->luma, luma_bytes - 1, &luma_end) ||
+	    (chroma_bytes && check_add_overflow(job->chroma, chroma_bytes - 1, &chroma_end)) ||
 	    ((job->luma | job->chroma | (job->input_end | 7) | job->output |
 	      output_end) & ~addr_mask))
 		return -ERANGE;
+	if (luma_end > job->input_end || (chroma_bytes && chroma_end > job->input_end))
+		return -EINVAL;
 
 	if (layout->t6050_job) {
 		ret = aj_build_t6050(&l, layout, job, output_end);
@@ -1063,8 +1096,8 @@ int apple_jpeg_parse_header(void *buf, size_t len, struct apple_jpeg_dec_header 
 EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_parse_header);
 
 /*
- * Decode is programmed for the legacy32 and wide-address layouts and enabled
- * where it was verified. The T6050 job layout is not supported.
+ * Decode is programmed for the legacy32, wide-address and T6050 layouts and
+ * enabled where it was verified.
  */
 bool apple_jpeg_can_decode(const struct apple_jpeg_variant *variant,
 			   enum apple_jpeg_subsampling coded,
@@ -1075,7 +1108,7 @@ bool apple_jpeg_can_decode(const struct apple_jpeg_variant *variant,
 	if (!variant || !variant->layout)
 		return false;
 	layout = variant->layout;
-	if (!variant->decode || layout->t6050_job || !layout->decode_block_base)
+	if (!variant->decode || !layout->decode_block_base)
 		return false;
 	return coded <= AJ_SUBSAMPLING_GREY && out <= AJ_SUBSAMPLING_444;
 }
@@ -1084,26 +1117,132 @@ EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_can_decode);
 void apple_jpeg_dec_layout(u32 width, u32 height, enum apple_jpeg_subsampling coded,
 			   enum apple_jpeg_subsampling out, struct apple_jpeg_dec_layout *l)
 {
-	l->coded_width = ALIGN(width, 16);
-	l->coded_height = ALIGN(height, apple_jpeg_mcu_rows(coded));
+	u64 cw = ALIGN((u64)width, 16);
+	u64 ch = ALIGN((u64)height, apple_jpeg_mcu_rows(coded));
+	u64 coff, cstride, cbytes, size;
+
+	if (!l)
+		return;
+	l->coded_width = min_t(u64, cw, U32_MAX);
+	l->coded_height = min_t(u64, ch, U32_MAX);
 	l->bytesperline = l->coded_width;
-	l->chroma_offset = l->bytesperline * l->coded_height;
+	if (check_mul_overflow(cw, ch, &coff) || coff > U32_MAX)
+		coff = U32_MAX;
+	l->chroma_offset = coff;
 	switch (out) {
 	case AJ_SUBSAMPLING_420:
-		l->chroma_stride = l->bytesperline;
-		l->sizeimage = l->chroma_offset + l->chroma_stride * l->coded_height / 2;
+		cstride = cw;
+		if (check_mul_overflow(cstride, ch / 2, &cbytes) ||
+		    check_add_overflow(coff, cbytes, &size))
+			size = U32_MAX;
 		break;
 	case AJ_SUBSAMPLING_444:
-		l->chroma_stride = 2 * l->bytesperline;
-		l->sizeimage = l->chroma_offset + l->chroma_stride * l->coded_height;
+		if (check_mul_overflow(cw, 2ULL, &cstride))
+			cstride = U32_MAX;
+		if (check_mul_overflow(cstride, ch, &cbytes) ||
+		    check_add_overflow(coff, cbytes, &size))
+			size = U32_MAX;
 		break;
 	default:
-		l->chroma_stride = l->bytesperline;
-		l->sizeimage = l->chroma_offset + l->chroma_stride * l->coded_height;
+		cstride = cw;
+		if (check_mul_overflow(cstride, ch, &cbytes) ||
+		    check_add_overflow(coff, cbytes, &size))
+			size = U32_MAX;
 		break;
 	}
+	l->chroma_stride = min_t(u64, cstride, U32_MAX);
+	l->sizeimage = min_t(u64, size, U32_MAX);
 }
 EXPORT_SYMBOL_IF_KUNIT(apple_jpeg_dec_layout);
+
+/*
+ * T6050/T8142/T8152 decode job. Keeps the reset/DMA-ID pipe limits (0x0b8/0x0bc)
+ * intact, omits the removed plane-size (0x064/0x068/0x078/0x07c) and legacy
+ * colour-matrix (0x0e8..0x110) writes, programs image dimensions (0x258/0x25c),
+ * decode output dimensions (0x360/0x364), 0x08c and IO flag bit 7, and emits
+ * every low DMA address word before the high ones.
+ */
+static void aj_build_t6050_decode(struct aj_list *l,
+				  const struct apple_jpeg_reg_layout *layout,
+				  const struct apple_jpeg_dec_job *job,
+				  const struct aj_dec_mode *m, u64 input_end,
+				  u32 mcu_w, u32 mcu_h, u32 mcus_w, u32 mcus_h,
+				  u32 right, u32 bottom)
+{
+	const struct apple_jpeg_write addr[] = {
+		{ layout->input_plane0, lower_32_bits(job->input) },
+		{ layout->input_plane1, lower_32_bits(job->input) },
+		{ layout->input_end, lower_32_bits(input_end) },
+		{ layout->output_start0, lower_32_bits(job->luma) },
+		{ layout->output_start1, lower_32_bits(job->chroma) },
+		{ layout->output_end, lower_32_bits(job->output_end) },
+	};
+	const u64 high[] = {
+		job->input, job->input, input_end,
+		job->luma, job->chroma, job->output_end,
+	};
+	u32 width = job->width;
+	u32 height = job->height;
+	u32 base = layout->decode_block_base;
+
+	aj_put(l, AJ_MODE, AJ_MODE_SETUP);
+	aj_put(l, AJ_MAIN_RUN, 0);
+	aj_defaults(l, layout, false);
+	aj_put(l, AJ_MODE, AJ_MODE_OPEN);
+
+	aj_put(l, AJ_DECODE_ENABLE, 1);
+	aj_put(l, AJ_CODEC_MODE, 0);
+	aj_put(l, AJ_ENCODE_ENABLE, 0);
+	aj_put(l, AJ_CODEC, aj_dec_codec[job->coded]);
+	aj_put(l, layout->image_width, width);
+	aj_put(l, layout->image_height, height);
+	aj_put(l, AJ_T6050_DEC_WIDTH, width);
+	aj_put(l, AJ_T6050_DEC_HEIGHT, height);
+	aj_put(l, AJ_T6050_PX_MODE, aj_dec_codec[job->out]);
+	aj_put(l, base + AJ_DEC_PIXEL_FORMAT, aj_dec_format[job->out]);
+
+	aj_put(l, AJ_PX_USE_PLANE1, 1);
+	aj_put(l, layout->timeout, apple_jpeg_timeout(width, height));
+
+	aj_put(l, base + AJ_DEC_MCUS_W, mcus_w);
+	aj_put(l, base + AJ_DEC_MCUS_H, mcus_h);
+	aj_put(l, base + AJ_DEC_RIGHT_PIXELS, right);
+	aj_put(l, base + AJ_DEC_BOTTOM_PIXELS, bottom);
+	aj_put(l, base + AJ_DEC_RIGHT_SAMPLES, DIV_ROUND_UP(right, mcu_w / 8));
+	aj_put(l, base + AJ_DEC_BOTTOM_SAMPLES, DIV_ROUND_UP(bottom, mcu_h / 8));
+	aj_put(l, base + AJ_DEC_SCALE, 0);
+
+	aj_put(l, AJ_PX_MCUS_H, mcus_h);
+	aj_put(l, AJ_PX_MCUS_W, DIV_ROUND_UP(width, job->out == AJ_SUBSAMPLING_444 ?
+						    mcu_w : 16));
+	aj_put(l, AJ_PX_PLANE0_TILE_H, m->tile0_w);
+	aj_put(l, AJ_PX_PLANE0_TILE_V, m->tile0_h);
+	aj_put(l, AJ_PX_PLANE1_TILE_H, m->tile1_w);
+	aj_put(l, AJ_PX_PLANE1_TILE_V, m->tile1_h);
+	aj_put(l, AJ_CHROMA_HALVE_H, m->halve_h && job->coded != AJ_SUBSAMPLING_GREY);
+	aj_put(l, AJ_CHROMA_HALVE_V, m->halve_v);
+	aj_put(l, AJ_CHROMA_DOUBLE_H, m->double_h);
+	aj_put(l, AJ_CHROMA_DOUBLE_V, m->double_v);
+
+	/* Every low address word, then every high one. */
+	for (unsigned int i = 0; i < ARRAY_SIZE(addr); i++)
+		aj_put(l, addr[i].offset, addr[i].value);
+	for (unsigned int i = 0; i < ARRAY_SIZE(addr); i++)
+		aj_put(l, addr[i].offset + 4, upper_32_bits(high[i]));
+	aj_put(l, AJ_PX_PLANE0_STRIDE, job->luma_stride);
+	aj_put(l, AJ_PX_PLANE1_STRIDE, job->chroma_stride);
+
+	aj_put(l, layout->prefetch_read, 0);
+	aj_put(l, layout->prefetch_write, 1);
+	aj_put(l, AJ_T6050_PRE_ENCODE, 0);
+
+	aj_put(l, AJ_MODE, AJ_MODE_DECODE);
+	aj_put(l, AJ_DEC_STREAM_CTRL, AJ_DEC_STREAM_CTRL_BASELINE);
+	aj_put(l, AJ_JPEG_IO_FLAGS, AJ_IO_FLAGS_T6050 | AJ_IO_FLAGS_ORDER |
+	       AJ_IO_FLAGS_DECODE | AJ_IO_FLAGS_FROM_STREAM);
+	aj_put(l, AJ_MAIN_RUN, 1);
+	aj_put(l, AJ_COMMAND, 1);
+}
 
 /* Every register write of one decode, in order, ending with the start command. */
 int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
@@ -1112,7 +1251,7 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 {
 	const struct apple_jpeg_reg_layout *layout;
 	u32 width, height, base;
-	u64 addr_mask, input_end;
+	u64 addr_mask, input_end, coded_h, luma_bytes, chroma_bytes, luma_next, chroma_end;
 	struct aj_list l = { .w = w, .max = max };
 	const struct aj_dec_mode *m;
 	u32 mcu_w, mcu_h, mcus_w, mcus_h, right, bottom, cwidth, crows;
@@ -1138,6 +1277,7 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 	bottom = height - (mcus_h - 1) * mcu_h;
 	cwidth = job->out == AJ_SUBSAMPLING_444 ? 2 * width : ALIGN(width, 2);
 	crows = job->out == AJ_SUBSAMPLING_420 ? DIV_ROUND_UP(height, 2) : height;
+	coded_h = ALIGN((u64)height, mcu_h);
 
 	if (job->luma_stride < ALIGN(width, 16) || job->chroma_stride < cwidth)
 		return -EINVAL;
@@ -1145,9 +1285,22 @@ int apple_jpeg_build_decode(const struct apple_jpeg_variant *variant,
 		return -EINVAL;
 	if (job->output_end < job->chroma || job->chroma < job->luma)
 		return -EINVAL;
+	luma_bytes = (u64)job->luma_stride * coded_h;
+	chroma_bytes = (u64)job->chroma_stride *
+		       (job->out == AJ_SUBSAMPLING_420 ? coded_h / 2 : coded_h);
 	if (check_add_overflow(job->input, (u64)job->input_size - 1, &input_end) ||
+	    check_add_overflow(job->luma, luma_bytes, &luma_next) ||
+	    check_add_overflow(job->chroma, chroma_bytes - 1, &chroma_end) ||
 	    ((job->input | input_end | job->luma | job->chroma | job->output_end) & ~addr_mask))
 		return -ERANGE;
+	if (job->chroma < luma_next || job->output_end < chroma_end)
+		return -EINVAL;
+
+	if (layout->t6050_job) {
+		aj_build_t6050_decode(&l, layout, job, m, input_end, mcu_w, mcu_h,
+				      mcus_w, mcus_h, right, bottom);
+		return l.error ?: (l.n <= max ? l.n : -ENOSPC);
+	}
 
 	aj_put(&l, AJ_MODE, AJ_MODE_SETUP);
 	aj_put(&l, AJ_MAIN_RUN, 0);

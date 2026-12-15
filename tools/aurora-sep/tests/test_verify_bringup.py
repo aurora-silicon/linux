@@ -132,6 +132,9 @@ mod sensor {
     pub fn power(on: bool) { assert!(!on); super::MOCK.with(|m| m.borrow_mut().off += 1); }
     pub fn is_bound() -> bool { true }
 }
+mod dt {
+    pub fn no_biometric_sensor() -> bool { false }
+}
 mod diag {
     pub fn sensor_bind() -> u32 { 0 }
     pub fn sensor_brought_up(_: u32, _: bool) {}

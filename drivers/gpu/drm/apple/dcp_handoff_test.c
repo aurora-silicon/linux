@@ -51,8 +51,7 @@ static void dcp_handoff_external_idle(struct kunit *test)
 
 	/*
 	 * Other bits in either register do not change the answer. RUNNING is
-	 * left out of them: apple_dcp_coprocessor_is_active() reads it as an
-	 * active processor, and whether the check should refuse it next to
+	 * left out of them: whether the idle check should refuse it next to
 	 * STOPPED and IDLE is not this test's to pin.
 	 */
 	KUNIT_EXPECT_TRUE(test, dcp_external_is_idle(dcp_handoff_coproc(test, ~0u, others)));
@@ -109,6 +108,37 @@ static void dcp_handoff_boot_notch(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, dcp_handoff_notch(unterminated, sizeof(unterminated)));
 }
 
+/* aura's aurora,show-notch; asahi,show-notch only when it is absent. */
+static void dcp_handoff_boot_notch_names(struct kunit *test)
+{
+	struct property legacy = {
+		.name = "asahi,show-notch",
+		.length = sizeof("1"),
+		.value = "1",
+	};
+	struct property renamed = {
+		.name = "aurora,show-notch",
+		.length = sizeof("1"),
+		.value = "1",
+	};
+	struct device_node chosen = { .properties = &renamed };
+
+	KUNIT_EXPECT_TRUE(test, dcp_boot_show_notch(&chosen));
+	/* Both present: the aurora, value wins. */
+	renamed.next = &legacy;
+	renamed.value = "0";
+	KUNIT_EXPECT_FALSE(test, dcp_boot_show_notch(&chosen));
+	/* Empty, NUL-only, or unterminated aurora, falls back to asahi,. */
+	renamed.value = "";
+	renamed.length = 0;
+	KUNIT_EXPECT_TRUE(test, dcp_boot_show_notch(&chosen));
+	renamed.length = 1;
+	KUNIT_EXPECT_TRUE(test, dcp_boot_show_notch(&chosen));
+	renamed.value = "0";
+	renamed.length = 1;
+	KUNIT_EXPECT_TRUE(test, dcp_boot_show_notch(&chosen));
+}
+
 static void dcp_handoff_live_rtkit_buf_valid(struct kunit *test)
 {
 	/* Firmware-placed (is_mapped == 1) uses RTKit's 4 KiB granularity. */
@@ -141,8 +171,9 @@ static void dcp_handoff_live_rtkit_buf_valid(struct kunit *test)
 }
 
 /*
- * Where dcp_start() releases a display handed over running: after
- * iomfb_start_rtkit() only on a Type-C output, before it on a fixed port.
+ * Where dcp_start() releases a display handed over running: right after
+ * iomfb_start_rtkit() on a Type-C output, deferred until IOMFB is active
+ * (dcp_enable_dp2hdmi_hpd()) on a fixed port.
  */
 static void dcp_handoff_adopted_release_order(struct kunit *test)
 {
@@ -151,11 +182,11 @@ static void dcp_handoff_adopted_release_order(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, dcp);
 
-	/* A USB-C connector (T8103 dcpext): after IOMFB has started. */
+	/* A USB-C connector (T8103 dcpext): right after iomfb_start_rtkit(). */
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_USB;
 	KUNIT_EXPECT_TRUE(test, dcp_adopted_release_after_iomfb(dcp));
 
-	/* A fixed HDMI or DP port wired to the DPTX PHY: before. */
+	/* A fixed HDMI or DP port wired to the DPTX PHY: deferred until active. */
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
 	KUNIT_EXPECT_FALSE(test, dcp_adopted_release_after_iomfb(dcp));
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_DisplayPort;
@@ -163,7 +194,7 @@ static void dcp_handoff_adopted_release_order(struct kunit *test)
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_Unknown;
 	KUNIT_EXPECT_FALSE(test, dcp_adopted_release_after_iomfb(dcp));
 
-	/* A hybrid whose Type-C route is already bound: after. */
+	/* A hybrid whose Type-C route is already bound: right after iomfb_start_rtkit(). */
 	dcp->fixed_connector_type = DRM_MODE_CONNECTOR_HDMIA;
 	dcp->active_typec_route = &route;
 	KUNIT_EXPECT_TRUE(test, dcp_adopted_release_after_iomfb(dcp));
@@ -172,6 +203,7 @@ static void dcp_handoff_adopted_release_order(struct kunit *test)
 static struct kunit_case dcp_handoff_cases[] = {
 	KUNIT_CASE(dcp_handoff_external_idle),
 	KUNIT_CASE(dcp_handoff_boot_notch),
+	KUNIT_CASE(dcp_handoff_boot_notch_names),
 	KUNIT_CASE(dcp_handoff_live_rtkit_buf_valid),
 	KUNIT_CASE(dcp_handoff_adopted_release_order),
 	{}

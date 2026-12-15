@@ -97,6 +97,8 @@ struct apple_soc_edac {
 #if IS_ENABLED(CONFIG_EDAC_APPLE_SOC_KUNIT_TEST)
 const char *apple_soc_edac_source(const struct apple_soc_edac_hw *hw,
 				 unsigned int index);
+bool apple_soc_edac_has_irq(const struct apple_soc_edac *edac,
+			    unsigned int count, int irq);
 u32 apple_soc_edac_read(void __iomem *reg);
 void apple_soc_edac_write(void __iomem *reg, u32 val);
 bool apple_soc_edac_t6041_status(struct apple_soc_edac_irq *irq_data,

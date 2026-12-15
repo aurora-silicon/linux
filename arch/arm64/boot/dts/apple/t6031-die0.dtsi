@@ -41,6 +41,15 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 
+		pmp_report_agx: report@d {
+			compatible = "apple,t6031-pmp-v2-report-entry",
+				     "apple,t6000-pmp-v2-report-entry";
+			reg = <0xd>;
+			label = "pmp-agx";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_gfx>;
+		};
+
 		pmp_report_ane_sys: report@e {
 			compatible = "apple,t6031-pmp-v2-report-entry",
 			             "apple,t6000-pmp-v2-report-entry";
@@ -167,7 +176,13 @@
 			label = "pmp-jpg";
 			#power-domain-cells = <0>;
 			power-domains = <&ps_jpg>;
-			status = "disabled";
+			/*
+			 * soc-device 27 (JPEG0/JPEG): ACK flag clear, DVFS slot 0x220,
+			 * JPG0/1-FAB-VMAX = class 0x21 level 2 in J516C 14.7 & 27.2 ADTs.
+			 */
+			apple,no-ack;
+			apple,dvfs = <0x220 0>;
+			apple,dvfs-request-levels = <0x21 2>;
 		};
 
 		pmp_report_scodec: report@1b {
@@ -373,6 +388,7 @@
 
 		smc_hwmon: hwmon {
 			compatible = "apple,smc-hwmon";
+			#thermal-sensor-cells = <1>;
 		};
 
 		smc_reboot: reboot {

@@ -117,79 +117,63 @@ static bool v14_bl_ctx_dcp_is(const void *ctx, const char *compat)
 	return !strcmp(((const char *const *)ctx)[0], compat);
 }
 
-static bool v14_bl_ctx_machine_is(const void *ctx, const char *compat)
-{
-	return !strcmp(((const char *const *)ctx)[1], compat);
-}
-
 /* The DCP's panel node compatible; NULL: no panel node. */
 static bool v14_bl_ctx_panel_is(const void *ctx, const char *compat)
 {
-	const char *panel = ((const char *const *)ctx)[2];
+	const char *panel = ((const char *const *)ctx)[1];
 
 	return panel && !strcmp(panel, compat);
 }
 
-/* Only admitted T6030, J516C and J613 internal panels and the J504 panel carry levels. */
+static const struct dcp_v14_board *v14_bl_board(const char *const *ctx, bool *known)
+{
+	return dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_panel_is, ctx, known);
+}
+
+/*
+ * The level block follows the record's panel_nits: the T6030 (J514S, J516S),
+ * J613, J615, J504 and J516C records carry it, the J514C record does not. A
+ * record is selected by the DCP and its panel node.
+ */
 static void v14_bl_boards(struct kunit *test)
 {
-	static const char *const t6030_j516s[] = { "apple,t6030-dcp", "apple,j516s", NULL };
-	static const char *const t6030_j514s[] = { "apple,t6030-dcp", "apple,j514s", NULL };
-	static const char *const j613[] = { "apple,t8122-dcp", "apple,j613", NULL };
-	static const char *const j615[] = { "apple,t8122-dcp", "apple,j615", "apple,panel-j615" };
-	static const char *const j615_no_panel[] = { "apple,t8122-dcp", "apple,j615", NULL };
-	static const char *const j504[] = { "apple,t8122-dcp", "apple,j504", "apple,panel-j504" };
-	static const char *const j504_no_panel[] = { "apple,t8122-dcp", "apple,j504", NULL };
-	static const char *const j516c[] = { "apple,t6031-dcp", "apple,j516c", NULL };
-	static const char *const other_t6030[] = { "apple,t6030-dcp", "apple,other", NULL };
+	static const char *const t6030_j516[] = { "apple,t6030-dcp", "apple,panel-j516" };
+	static const char *const t6030_j514[] = { "apple,t6030-dcp", "apple,panel-j514" };
+	static const char *const j613[] = { "apple,t8122-dcp", "apple,panel-j613" };
+	static const char *const j615[] = { "apple,t8122-dcp", "apple,panel-j615" };
+	static const char *const t8122_no_panel[] = { "apple,t8122-dcp", NULL };
+	static const char *const j504[] = { "apple,t8122-dcp", "apple,panel-j504" };
+	static const char *const j516c[] = { "apple,t6031-dcp", "apple,panel-j516" };
+	static const char *const j514c[] = { "apple,t6031-dcp", "apple,panel-j514" };
+	static const char *const t6031_no_panel[] = { "apple,t6031-dcp", NULL };
 	const struct dcp_v14_board *board;
 	bool known;
 
-	board = dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_machine_is, v14_bl_ctx_panel_is,
-				     t6030_j516s, &known);
-	KUNIT_ASSERT_NOT_NULL(test, board);
+	board = v14_bl_board(t6030_j516, &known);
+	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_t6030);
 	KUNIT_EXPECT_TRUE(test, board->panel_nits);
-	KUNIT_EXPECT_TRUE(test, dcp_v14_panel_nits_admit(board, v14_bl_ctx_machine_is,
-							 t6030_j516s));
-	board = dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_machine_is, v14_bl_ctx_panel_is,
-				     t6030_j514s, &known);
-	KUNIT_ASSERT_NOT_NULL(test, board);
+	board = v14_bl_board(t6030_j514, &known);
+	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_t6030);
+	board = v14_bl_board(j613, &known);
+	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j613);
 	KUNIT_EXPECT_TRUE(test, board->panel_nits);
-	KUNIT_EXPECT_TRUE(test, dcp_v14_panel_nits_admit(board, v14_bl_ctx_machine_is,
-							 t6030_j514s));
-	board = dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_machine_is, v14_bl_ctx_panel_is,
-				     other_t6030, &known);
-	KUNIT_ASSERT_NOT_NULL(test, board);
-	KUNIT_EXPECT_FALSE(test, dcp_v14_panel_nits_admit(board, v14_bl_ctx_machine_is,
-							  other_t6030));
-	board = dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_machine_is, v14_bl_ctx_panel_is,
-				     j613, &known);
-	KUNIT_ASSERT_NOT_NULL(test, board);
-	KUNIT_EXPECT_TRUE(test, board->panel_nits);
-	KUNIT_EXPECT_TRUE(test, dcp_v14_panel_nits_admit(board, v14_bl_ctx_machine_is, j613));
-	board = dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_machine_is, v14_bl_ctx_panel_is,
-				     j615, &known);
+	board = v14_bl_board(j615, &known);
 	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j615);
-	KUNIT_EXPECT_TRUE(test, dcp_v14_panel_nits_admit(board, v14_bl_ctx_machine_is, j615));
-	board = dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_machine_is, v14_bl_ctx_panel_is,
-				     j615_no_panel, &known);
-	KUNIT_EXPECT_NULL(test, board);
-	KUNIT_EXPECT_TRUE(test, known);
-	board = dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_machine_is, v14_bl_ctx_panel_is,
-				     j504, &known);
-	KUNIT_ASSERT_NOT_NULL(test, board);
 	KUNIT_EXPECT_TRUE(test, board->panel_nits);
-	KUNIT_EXPECT_TRUE(test, dcp_v14_panel_nits_admit(board, v14_bl_ctx_machine_is, j504));
-	/* The J504 record follows its panel node: without it the machine gets none. */
-	board = dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_machine_is, v14_bl_ctx_panel_is,
-				     j504_no_panel, &known);
-	KUNIT_EXPECT_NULL(test, board);
-	KUNIT_EXPECT_TRUE(test, known);
-	board = dcp_v14_board_select(v14_bl_ctx_dcp_is, v14_bl_ctx_machine_is, v14_bl_ctx_panel_is,
-				     j516c, &known);
-	KUNIT_ASSERT_NOT_NULL(test, board);
+	board = v14_bl_board(j504, &known);
+	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j504);
 	KUNIT_EXPECT_TRUE(test, board->panel_nits);
-	KUNIT_EXPECT_TRUE(test, dcp_v14_panel_nits_admit(board, v14_bl_ctx_machine_is, j516c));
+	board = v14_bl_board(j516c, &known);
+	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j516c);
+	KUNIT_EXPECT_TRUE(test, board->panel_nits);
+	board = v14_bl_board(j514c, &known);
+	KUNIT_ASSERT_PTR_EQ(test, board, &dcp_v14_board_j514c);
+	KUNIT_EXPECT_FALSE(test, board->panel_nits);
+	/* Without a panel node a T8122 or T6031 DCP gets no record. */
+	KUNIT_EXPECT_NULL(test, v14_bl_board(t8122_no_panel, &known));
+	KUNIT_EXPECT_TRUE(test, known);
+	KUNIT_EXPECT_NULL(test, v14_bl_board(t6031_no_panel, &known));
+	KUNIT_EXPECT_TRUE(test, known);
 }
 
 static void v14_bl_gate_transitions(struct kunit *test)
@@ -328,6 +312,8 @@ static struct v14_bl_fixture v14_bl_fixture(struct kunit *test,
 	KUNIT_ASSERT_NOT_NULL(test, f.v14);
 	f.dcp->dev = dev;
 	spin_lock_init(&f.dcp->mode_state.lock);
+	spin_lock_init(&f.dcp->metadata.lock);
+	spin_lock_init(&f.dcp->hdr.lock);
 	/* As at probe: a completed present or blank releases displaced scanout. */
 	mutex_init(&f.dcp->swapped_out_fbs_lock);
 	INIT_LIST_HEAD(&f.dcp->swapped_out_fbs);
@@ -610,6 +596,188 @@ static void v14_bl_surfaceless_present(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, p.nits, 250U);
 }
 
+static void v14_edr_wire_block(struct kunit *test)
+{
+	u8 *swap = kunit_kzalloc(test, DCP_V14_SWAP_SIZE, GFP_KERNEL);
+	u8 *before = kunit_kzalloc(test, DCP_V14_SWAP_SIZE, GFP_KERNEL);
+	u8 surface[DCP_V14_SURFACE_SIZE];
+	const struct dcp_v14_edr_wire wire = {
+		.set_nits = true,
+		.nits_bits = dcp_v14_nits_binary64(1599),
+		.set_limit = true,
+		.limit_bits = dcp_v14_nits_binary64(1600),
+		.set_scale = true,
+		.scale_bits = dcp_binary64_ratio(1000, 11428),
+		.set_headroom = true,
+		.headroom_bits = dcp_binary64_ratio(11428, 1000),
+	};
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, swap);
+	KUNIT_ASSERT_NOT_NULL(test, before);
+	memset(swap, 0xa5, DCP_V14_SWAP_SIZE);
+	memcpy(before, swap, DCP_V14_SWAP_SIZE);
+
+	dcp_v14_encode_edr(swap, &wire);
+	for (i = 0; i < DCP_V14_SWAP_SIZE; i++) {
+		if (i == DCP_V14_SWAP_NITS_PRESENT ||
+		    i == DCP_V14_SWAP_BL_LIMIT_FLAG ||
+		    i == DCP_V14_SWAP_EDR_SCALE_FLAG ||
+		    i == DCP_V14_SWAP_EDR_HEADROOM_FLAG ||
+		    (i >= DCP_V14_SWAP_NITS && i < DCP_V14_SWAP_NITS + 8) ||
+		    (i >= DCP_V14_SWAP_BL_LIMIT && i < DCP_V14_SWAP_BL_LIMIT + 8) ||
+		    (i >= DCP_V14_SWAP_EDR_SCALE && i < DCP_V14_SWAP_EDR_SCALE + 8) ||
+		    (i >= DCP_V14_SWAP_EDR_HEADROOM && i < DCP_V14_SWAP_EDR_HEADROOM + 8))
+			continue;
+		KUNIT_EXPECT_EQ_MSG(test, swap[i], before[i], "byte %#x", i);
+	}
+	KUNIT_EXPECT_EQ(test, swap[DCP_V14_SWAP_NITS_PRESENT], 1);
+	KUNIT_EXPECT_EQ(test, swap[DCP_V14_SWAP_BL_LIMIT_FLAG], 1);
+	KUNIT_EXPECT_EQ(test, swap[DCP_V14_SWAP_EDR_SCALE_FLAG], 1);
+	KUNIT_EXPECT_EQ(test, swap[DCP_V14_SWAP_EDR_HEADROOM_FLAG], 1);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + DCP_V14_SWAP_NITS), wire.nits_bits);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + DCP_V14_SWAP_BL_LIMIT), wire.limit_bits);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + DCP_V14_SWAP_EDR_SCALE), wire.scale_bits);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(swap + DCP_V14_SWAP_EDR_HEADROOM),
+			wire.headroom_bits);
+
+	dcp_v14_encode_surface(surface, DCP_V14_FORMAT_L10R, 3024 * 4, 3024, 1890, true);
+	KUNIT_EXPECT_EQ(test, surface[DCP_V14_SURF_XFER_FUNC], 13);
+	KUNIT_EXPECT_EQ(test, surface[DCP_V14_SURF_COLORSPACE], 12);
+	dcp_v14_surface_set_color(surface, DCP_XFER_FUNC_PQ, DCP_COLORSPACE_BT2020);
+	KUNIT_EXPECT_EQ(test, surface[DCP_V14_SURF_XFER_FUNC], DCP_XFER_FUNC_PQ);
+	KUNIT_EXPECT_EQ(test, surface[DCP_V14_SURF_COLORSPACE], DCP_COLORSPACE_BT2020);
+}
+
+static void v14_edr_plan_ramp_and_exit(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_v14_edr_plan plan;
+	unsigned int steps;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->panel.peak_nits = 1600;
+	dcp->panel.edr_ceiling = 16000;
+
+	/* SDR panel or SDR mode leaves the swap untouched. */
+	dcp_v14_plan_edr(dcp, false, true, false, 140, &plan);
+	KUNIT_EXPECT_FALSE(test, plan.active);
+	dcp_v14_plan_edr(dcp, true, true, false, 140, &plan);
+	KUNIT_EXPECT_FALSE(test, plan.active);
+
+	/* Enable EDR: ramps from unity to 1600/140 (11.428x), tracking bl_limit. */
+	dcp->output_edr = true;
+	for (steps = 0; steps < 100; steps++) {
+		dcp_v14_plan_edr(dcp, true, true, false, 140, &plan);
+		KUNIT_ASSERT_TRUE(test, plan.active);
+		if (!plan.encode)
+			break;
+		dcp->edr_hm = plan.next_hm;
+		dcp->edr_sdr = plan.next_sdr;
+		dcp->edr_sent = plan.next_sent;
+		if (plan.ramping) {
+			KUNIT_EXPECT_TRUE(test, plan.wire.set_limit);
+			KUNIT_EXPECT_NE(test, plan.wire.limit_bits, 0ULL);
+		} else {
+			/* Settled at target: bl_limit lifted to peak (never 0.0). */
+			KUNIT_EXPECT_TRUE(test, plan.wire.set_limit);
+			KUNIT_EXPECT_EQ(test, plan.wire.limit_bits, dcp_v14_nits_binary64(1600));
+			KUNIT_EXPECT_EQ(test, dcp->edr_hm, 11428U);
+			break;
+		}
+	}
+	KUNIT_EXPECT_LT(test, steps, 100U);
+	KUNIT_EXPECT_EQ(test, dcp->edr_hm, 11428U);
+
+	/* Settled steady-state frame encodes nothing. */
+	dcp_v14_plan_edr(dcp, true, true, false, 140, &plan);
+	KUNIT_EXPECT_TRUE(test, plan.active);
+	KUNIT_EXPECT_FALSE(test, plan.encode);
+	KUNIT_EXPECT_FALSE(test, plan.ramping);
+
+	/* Exiting EDR returns to unity and lifts bl_limit to peak (never 0.0). */
+	dcp->output_edr = false;
+	dcp_v14_plan_edr(dcp, true, true, false, 140, &plan);
+	KUNIT_EXPECT_TRUE(test, plan.encode);
+	KUNIT_EXPECT_FALSE(test, plan.ramping);
+	KUNIT_EXPECT_EQ(test, plan.next_hm, 0U);
+	KUNIT_EXPECT_FALSE(test, plan.next_sent);
+	KUNIT_EXPECT_EQ(test, plan.wire.nits_bits, dcp_v14_nits_binary64(140));
+	KUNIT_EXPECT_EQ(test, plan.wire.scale_bits, dcp_binary64_ratio(1, 1));
+	KUNIT_EXPECT_EQ(test, plan.wire.headroom_bits, dcp_binary64_ratio(1, 1));
+	KUNIT_EXPECT_TRUE(test, plan.wire.set_limit);
+	KUNIT_EXPECT_EQ(test, plan.wire.limit_bits, dcp_v14_nits_binary64(1600));
+}
+
+static void v14_edr_retarget_at_current_headroom(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_v14_edr_plan plan;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->panel.peak_nits = 1600;
+	dcp->panel.edr_ceiling = 16000;
+	dcp->output_edr = true;
+
+	/* A 500-nit first step followed by a drop to 94 nits holds the level. */
+	dcp_v14_plan_edr(dcp, true, true, true, 500, &plan);
+	dcp->edr_hm = plan.next_hm;
+	dcp->edr_sdr = plan.next_sdr;
+	dcp->edr_sent = plan.next_sent;
+	dcp_v14_plan_edr(dcp, true, true, true, 94, &plan);
+	KUNIT_ASSERT_TRUE(test, plan.ramping);
+	KUNIT_ASSERT_TRUE(test, plan.wire.set_limit);
+	KUNIT_ASSERT_EQ(test, plan.next_hm, 5574U);
+	dcp->edr_hm = plan.next_hm;
+	dcp->edr_sdr = plan.next_sdr;
+
+	/* 1600 / 287 is already 5.574x. Lift the limit on this last swap. */
+	dcp_v14_plan_edr(dcp, true, true, true, 287, &plan);
+	KUNIT_EXPECT_FALSE(test, plan.ramping);
+	KUNIT_EXPECT_EQ(test, plan.next_hm, dcp->edr_hm);
+	KUNIT_EXPECT_TRUE(test, plan.wire.set_limit);
+	KUNIT_EXPECT_EQ(test, plan.wire.limit_bits, dcp_v14_nits_binary64(1600));
+}
+
+static void v14_edr_dark_panel_and_restart(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+	struct dcp_v14_edr_plan plan;
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+	dcp->panel.peak_nits = 1600;
+	dcp->panel.edr_ceiling = 16000;
+	dcp->output_edr = true;
+	dcp->edr_hm = 8000;
+	dcp->edr_sdr = 200;
+	dcp->edr_sent = true;
+	dcp->edr_restart = true;
+
+	/* Blank swap winds down EDR without consuming edr_restart. */
+	dcp_v14_plan_edr(dcp, true, false, false, 200, &plan);
+	KUNIT_EXPECT_TRUE(test, plan.encode);
+	KUNIT_EXPECT_FALSE(test, plan.clear_restart);
+	KUNIT_EXPECT_EQ(test, plan.next_hm, 0U);
+	KUNIT_EXPECT_EQ(test, plan.wire.scale_bits, dcp_binary64_ratio(1, 1));
+	KUNIT_EXPECT_EQ(test, plan.wire.limit_bits, dcp_v14_nits_binary64(1600));
+	dcp->edr_hm = plan.next_hm;
+	dcp->edr_sent = plan.next_sent;
+
+	/* A dark panel (0 nits) stays dark and preserves edr_restart. */
+	dcp_v14_plan_edr(dcp, true, true, false, 0, &plan);
+	KUNIT_EXPECT_TRUE(test, plan.active);
+	KUNIT_EXPECT_FALSE(test, plan.encode);
+	KUNIT_EXPECT_FALSE(test, plan.clear_restart);
+	KUNIT_EXPECT_EQ(test, plan.next_sdr, 0U);
+
+	/* First lit frame consumes edr_restart and restarts the ramp from unity. */
+	dcp_v14_plan_edr(dcp, true, true, true, 140, &plan);
+	KUNIT_EXPECT_TRUE(test, plan.encode);
+	KUNIT_EXPECT_TRUE(test, plan.clear_restart);
+	KUNIT_EXPECT_TRUE(test, plan.ramping);
+	KUNIT_EXPECT_EQ(test, plan.next_hm, 1048U);
+}
+
 static struct kunit_case v14_backlight_cases[] = {
 	KUNIT_CASE(v14_bl_binary64),
 	KUNIT_CASE(v14_bl_level_block),
@@ -626,6 +794,10 @@ static struct kunit_case v14_backlight_cases[] = {
 	KUNIT_CASE(v14_bl_j615_swap_levels),
 	KUNIT_CASE(v14_bl_t6030_gate),
 	KUNIT_CASE(v14_bl_t6030_work),
+	KUNIT_CASE(v14_edr_wire_block),
+	KUNIT_CASE(v14_edr_plan_ramp_and_exit),
+	KUNIT_CASE(v14_edr_retarget_at_current_headroom),
+	KUNIT_CASE(v14_edr_dark_panel_and_restart),
 	{}
 };
 

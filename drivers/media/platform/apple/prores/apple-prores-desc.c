@@ -8,6 +8,7 @@
 #include <linux/errno.h>
 #include <linux/export.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/overflow.h>
 #include <linux/sizes.h>
@@ -297,17 +298,27 @@ static u64 apr_eighths_f32_floor(u64 n)
 void apr_frame_budget(enum apr_profile profile, u32 width, u32 height,
 		      u32 *target, u32 *max)
 {
-	u64 m, t;
+	u64 hq, m, t;
 
 	if ((unsigned int)profile >= APR_PROFILES) {
 		*target = 0;
 		*max = 0;
 		return;
 	}
-	m = apr_hq_budget((u64)width * height) * apr_profile_policy[profile].num /
-	    apr_profile_policy[profile].den;
+	hq = apr_hq_budget((u64)width * height);
+	if (check_mul_overflow(hq, (u64)apr_profile_policy[profile].num, &m)) {
+		*target = U32_MAX;
+		*max = U32_MAX;
+		return;
+	}
+	m /= apr_profile_policy[profile].den;
 	m = round_down(max_t(u64, m, SZ_4K), SZ_4K);
-	t = min_t(u64, 8 * m / 9, U32_MAX);
+	if (check_mul_overflow(m, 8ULL, &t)) {
+		*target = U32_MAX;
+		*max = U32_MAX;
+		return;
+	}
+	t = min_t(u64, t / 9, U32_MAX);
 	*target = t;
 	*max = min_t(u64, apr_eighths_f32_floor(9ULL * t), U32_MAX);
 }
@@ -325,13 +336,16 @@ static u16 apr_mb_budget(u32 bytes, u32 slices, u32 mbs)
 /* Slices per picture: full slices per row, then the remainder in powers of two. */
 u32 apr_slice_count(u32 width, u32 height, u32 log2_slice)
 {
-	u64 mbw, mbh;
+	u64 mbw, mbh, per_row, total;
 
 	if (!width || !height || log2_slice >= 32)
 		return 0;
 	mbw = DIV_ROUND_UP_ULL(width, 16);
 	mbh = DIV_ROUND_UP_ULL(height, 16);
-	return (hweight32(mbw & (BIT(log2_slice) - 1)) + (mbw >> log2_slice)) * mbh;
+	per_row = hweight32(mbw & (BIT(log2_slice) - 1)) + (mbw >> log2_slice);
+	if (check_mul_overflow(per_row, mbh, &total) || total > U32_MAX)
+		return U32_MAX;
+	return total;
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_slice_count);
 
@@ -760,13 +774,15 @@ u32 apr_ring_advance(u32 ptr, u32 bytes, u32 ring_bytes)
 {
 	u32 offset = ptr & APR_RING_OFFSET_MASK;
 	u32 generation = ptr & APR_RING_GENERATION;
+	u64 wraps;
+	u32 rem;
 
-	offset += bytes;
-	if (offset >= ring_bytes) {
-		offset -= ring_bytes;
+	if (!ring_bytes || ring_bytes > APR_RING_GENERATION)
+		return 0;
+	wraps = div_u64_rem((u64)offset + bytes, ring_bytes, &rem);
+	if (wraps & 1)
 		generation ^= APR_RING_GENERATION;
-	}
-	return generation | offset;
+	return generation | rem;
 }
 EXPORT_SYMBOL_IF_KUNIT(apr_ring_advance);
 

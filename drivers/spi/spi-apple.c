@@ -161,6 +161,8 @@ struct apple_spi {
 	u32               remaining_rx;
 	u32               xfer_flags;   /* completions still awaited */
 	unsigned int      bytes_per_word;
+	u32               mode_cfg;     /* CPHA/CPOL/LSB_FIRST cached for re-init */
+	bool              needs_init;   /* re-init once after system sleep/hibernation */
 };
 
 static inline void reg_write(struct apple_spi *spi, int offset, u32 value)
@@ -192,11 +194,12 @@ static void apple_spi_init(struct apple_spi *spi)
 	/* Reset FIFOs */
 	reg_write(spi, APPLE_SPI_CTRL, APPLE_SPI_CTRL_RX_RESET | APPLE_SPI_CTRL_TX_RESET);
 
-	/* Configure defaults */
+	/* Configure defaults, keeping any active bus mode (e.g. Mode 2 CPOL=1) */
 	reg_write(spi, APPLE_SPI_CFG,
 		  FIELD_PREP(APPLE_SPI_CFG_FIFO_THRESH, APPLE_SPI_CFG_FIFO_THRESH_8B) |
 		  FIELD_PREP(APPLE_SPI_CFG_MODE, APPLE_SPI_CFG_MODE_IRQ) |
-		  FIELD_PREP(APPLE_SPI_CFG_WORD_SIZE, APPLE_SPI_CFG_WORD_SIZE_8B));
+		  FIELD_PREP(APPLE_SPI_CFG_WORD_SIZE, APPLE_SPI_CFG_WORD_SIZE_8B) |
+		  spi->mode_cfg);
 
 	/* Disable and clear IRQs */
 	reg_write(spi, APPLE_SPI_IE_FIFO, 0);
@@ -307,6 +310,7 @@ static int apple_spi_prepare_message(struct spi_controller *ctlr, struct spi_mes
 		   (device->mode & SPI_LSB_FIRST ? APPLE_SPI_CFG_LSB_FIRST : 0));
 
 	/* Update core config */
+	spi->mode_cfg = cfg;
 	reg_mask(spi, APPLE_SPI_CFG,
 		 APPLE_SPI_CFG_CPHA | APPLE_SPI_CFG_CPOL | APPLE_SPI_CFG_LSB_FIRST, cfg);
 
@@ -799,6 +803,8 @@ static int apple_spi_probe(struct platform_device *pdev)
 	ctlr->use_gpio_descriptors = true;
 	ctlr->auto_runtime_pm = true;
 
+	platform_set_drvdata(pdev, ctlr);
+
 	pm_runtime_set_active(&pdev->dev);
 	ret = devm_pm_runtime_enable(&pdev->dev);
 	if (ret < 0)
@@ -810,6 +816,71 @@ static int apple_spi_probe(struct platform_device *pdev)
 
 	return 0;
 }
+
+/*
+ * Re-initialize controller registers after system sleep/hibernation (needs_init)
+ * or when a genpd-backed power domain powered off at runtime idle (CFG reset to
+ * non-IRQ mode). Skip unnecessary re-init when registers are still intact so
+ * normal runtime PM does not disturb Mode 2 (CPOL=1) Mesa Touch ID sensors; when
+ * re-init does run, apple_spi_init() preserves spi->mode_cfg (CPOL/CPHA/LSB).
+ */
+static void apple_spi_runtime_resume_reinit(struct apple_spi *spi)
+{
+	u32 cfg = reg_read(spi, APPLE_SPI_CFG);
+
+	if (!spi->needs_init &&
+	    FIELD_GET(APPLE_SPI_CFG_MODE, cfg) == APPLE_SPI_CFG_MODE_IRQ)
+		return;
+
+	apple_spi_init(spi);
+	spi->needs_init = false;
+}
+
+static int apple_spi_runtime_resume(struct device *dev)
+{
+	struct spi_controller *ctlr = dev_get_drvdata(dev);
+	struct apple_spi *spi = spi_controller_get_devdata(ctlr);
+
+	apple_spi_runtime_resume_reinit(spi);
+	return 0;
+}
+
+static int apple_spi_suspend(struct device *dev)
+{
+	struct spi_controller *ctlr = dev_get_drvdata(dev);
+	struct apple_spi *spi = spi_controller_get_devdata(ctlr);
+	int ret;
+
+	ret = spi_controller_suspend(ctlr);
+	if (ret)
+		return ret;
+
+	ret = pm_runtime_force_suspend(dev);
+	if (ret) {
+		spi_controller_resume(ctlr);
+		return ret;
+	}
+
+	spi->needs_init = true;
+	return 0;
+}
+
+static int apple_spi_resume(struct device *dev)
+{
+	struct spi_controller *ctlr = dev_get_drvdata(dev);
+	int ret;
+
+	ret = pm_runtime_force_resume(dev);
+	if (ret)
+		return ret;
+
+	return spi_controller_resume(ctlr);
+}
+
+static const struct dev_pm_ops apple_spi_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(apple_spi_suspend, apple_spi_resume)
+	RUNTIME_PM_OPS(NULL, apple_spi_runtime_resume, NULL)
+};
 
 static const struct of_device_id apple_spi_of_match[] = {
 	{ .compatible = "apple,t8103-spi", },
@@ -823,6 +894,7 @@ static struct platform_driver apple_spi_driver = {
 	.driver = {
 		.name = "apple-spi",
 		.of_match_table = apple_spi_of_match,
+		.pm = pm_ptr(&apple_spi_pm_ops),
 	},
 };
 module_platform_driver(apple_spi_driver);

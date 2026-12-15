@@ -40,6 +40,10 @@ MUTATIONS = {
     # Turn every failure into an unplugged open.
     'mask-all': ('\tif (ret == -ENODEV) {\n\t\t/*\n\t\t * No instance answers',
                  '\tif (ret < 0) {\n\t\t/*\n\t\t * No instance answers'),
+    # Leave the DMA channel pinned when an open falls back to unplugged.
+    'keep-fallback-dma': ('fallback_unplugged:\n\tdcpaud_release_dma(dcpaud);\n'
+                          '\tdcp_audio_dma_put(dcpaud->dcp_dev);\n\thave_dma = false;\n',
+                          'fallback_unplugged:\n'),
     # Drop the DCP idle pin release on open failure.
     'drop-put-dma': ('err_put_dma:\n\tdcp_audio_dma_put(dcpaud->dcp_dev);\n',
                      'err_put_dma:\n'),
@@ -172,7 +176,7 @@ struct snd_dma_buffer {
 	dma_addr_t addr;
 	size_t bytes;
 };
-struct snd_card { size_t total_pcm_alloc_bytes; };
+struct snd_card { size_t total_pcm_alloc_bytes; void *private_data; };
 struct snd_pcm_hardware { unsigned int info; unsigned long long formats; unsigned int channels_min, channels_max;
 	unsigned int periods_min, periods_max; size_t period_bytes_min, period_bytes_max, buffer_bytes_max, fifo_size; };
 struct snd_pcm_runtime {
@@ -199,7 +203,8 @@ struct dma_slave_config { int direction; unsigned int dst_addr_width; };
 struct dcp_sound_cookie { int unused; };
 struct dcp_audio {
 	struct device *dev, *dcp_dev;
-	struct mutex data_lock;
+	struct mutex data_lock, runtime_lock;
+	bool runtime_live;
 	bool connected, open_unplugged, kept;
 	struct snd_dma_buffer *void_dmab;
 	struct snd_pcm_substream *substream;
@@ -208,6 +213,11 @@ struct dcp_audio {
 	void *silence;
 	dma_addr_t silence_addr;
 	struct snd_pcm_chmap_elem selected_chmap;
+};
+struct dcpaud_card {
+	struct dcp_audio *dcpaud;
+	struct device *dcp_dev;
+	struct device *dma_dev;
 };
 static const struct snd_pcm_hardware dcp_pcm_hw = { .formats = PLUGGED_FORMATS };
 static const struct snd_pcm_hardware dcp_pcm_hw_unplugged = { .formats = UNPLUGGED_FORMATS };
@@ -409,7 +419,9 @@ static int run(bool connected, int ierr, int e0, int e1, bool repl, bool succ,
 	init_error = ierr; info_errors[0] = e0; info_errors[1] = e1;
 	replaced = repl; successor_connected = succ;
 	reads = rules = dma_opens = dma_releases = dma_inits = dma_pins = 0;
+	const char *name = "runtime lifetime";
 	ret = dcp_pcm_open(&s);
+	CHECK(d->runtime_live == (ret == 0) && !d->runtime_lock.held);
 	free(s.dma_buffer.area);
 	s.dma_buffer.area = NULL;
 	if (sub_out)
@@ -442,7 +454,8 @@ int main(void)
 
 	name = "replaced, successor not yet plugged";
 	CHECK(run(true, 0, -EINVAL, 0, true, false, &d, &rt, &sub) == 0);
-	CHECK(d.open_unplugged && !sub.managed_buffer_alloc && reads == 1 && !rules && !dma_releases && !dcpaud_connection_up(&d));
+	CHECK(d.open_unplugged && !sub.managed_buffer_alloc && reads == 1 && !rules && !dcpaud_connection_up(&d));
+	CHECK(dma_inits == 1 && dma_releases == 1 && !dma_pins && !dma_opens && !rt.private_data);
 
 	name = "replaced, successor refuses too";
 	CHECK(run(true, 0, -EINVAL, -EINVAL, true, true, &d, &rt, NULL) == -EINVAL);
@@ -462,7 +475,8 @@ int main(void)
 
 	name = "service gone";
 	CHECK(run(true, 0, -ENODEV, 0, false, false, &d, &rt, &sub) == 0);
-	CHECK(d.open_unplugged && !sub.managed_buffer_alloc && !rules && dma_inits == 1 && dma_pins == 1 && dma_opens == 1 && !dma_releases && rt.hw.formats == UNPLUGGED_FORMATS);
+	CHECK(d.open_unplugged && !sub.managed_buffer_alloc && !rules && rt.hw.formats == UNPLUGGED_FORMATS);
+	CHECK(dma_inits == 1 && dma_releases == 1 && !dma_pins && !dma_opens && !rt.private_data);
 	/* hw_free and native start test only this: the sink is not this open's */
 	CHECK(!dcpaud_connection_up(&d) && !d.data_lock.held);
 
@@ -496,6 +510,7 @@ int main(void)
 		vmalloc_live = dmab_live = lib_free_calls = lib_free_underflows = 0;
 
 		CHECK(dcp_pcm_open(&s) == 0);
+		CHECK(d.runtime_live && !d.runtime_lock.held);
 		CHECK(d.open_unplugged && !s.managed_buffer_alloc);
 		if (s.managed_buffer_alloc)
 			CHECK(snd_pcm_lib_malloc_pages(&s, p1.buffer_bytes) >= 0);
@@ -525,6 +540,7 @@ int main(void)
 		CHECK(!vmalloc_live && !dmab_live && !lib_free_calls && !lib_free_underflows);
 		CHECK(card.total_pcm_alloc_bytes == 0);
 		CHECK(dcp_pcm_close(&s) == 0);
+		CHECK(!d.runtime_live && !d.runtime_lock.held);
 
 		/* Structural guard: dcpaud_free_void_buffer() never frees &s.dma_buffer. */
 		CHECK(dcp_pcm_hw_params(&s, &p1) == 0);
@@ -536,6 +552,7 @@ int main(void)
 
 		/* Subsequent plugged open arms managed buffer (1 MiB) and succeeds without underflow. */
 		CHECK(dcp_pcm_open(&s) == 0);
+		CHECK(d.runtime_live && !d.runtime_lock.held);
 		CHECK(s.managed_buffer_alloc && s.dma_buffer.dev.type == SNDRV_DMA_TYPE_DEV_IRAM);
 		CHECK(card.total_pcm_alloc_bytes == 1048576);
 		CHECK(snd_pcm_lib_malloc_pages(&s, p3.buffer_bytes) == 1);
@@ -547,6 +564,7 @@ int main(void)
 		CHECK(snd_pcm_lib_free_pages(&s) == 0);
 		CHECK(!rt.dma_area && card.total_pcm_alloc_bytes == 1048576 && !lib_free_underflows && !dmab_live);
 		CHECK(dcp_pcm_close(&s) == 0);
+		CHECK(!d.runtime_live && !d.runtime_lock.held);
 		CHECK(s.managed_buffer_alloc && !d.chan && !dma_pins);
 
 		/*
@@ -559,6 +577,7 @@ int main(void)
 		rt = (struct snd_pcm_runtime){ 0 };
 		dma_inits = dma_pins = dma_opens = dma_releases = lib_free_calls = 0;
 		CHECK(dcp_pcm_open(&s) == 0);
+		CHECK(d.runtime_live && !d.runtime_lock.held);
 		CHECK(d.open_unplugged && !s.managed_buffer_alloc);
 		CHECK(!dma_inits && !dma_pins && !dma_opens && !d.chan);
 		if (s.managed_buffer_alloc)
@@ -573,12 +592,14 @@ int main(void)
 		CHECK(!rt.dma_area && !rt.dma_buffer_p && !d.void_dmab && !vmalloc_live && !dmab_live);
 		CHECK(!lib_free_calls && !lib_free_underflows && card.total_pcm_alloc_bytes == 1048576);
 		CHECK(dcp_pcm_close(&s) == 0);
+		CHECK(!d.runtime_live && !d.runtime_lock.held);
 
 		/* Re-plugging re-arms managed_buffer_alloc on the persistent substream. */
 		d.connected = true;
 		d.connection_cookie++;
 		rt = (struct snd_pcm_runtime){ 0 };
 		CHECK(dcp_pcm_open(&s) == 0);
+		CHECK(d.runtime_live && !d.runtime_lock.held);
 		CHECK(!d.open_unplugged && s.managed_buffer_alloc);
 		CHECK(snd_pcm_lib_malloc_pages(&s, p3.buffer_bytes) == 1);
 		CHECK(rt.dma_buffer_p == &s.dma_buffer && card.total_pcm_alloc_bytes == 1048576);
@@ -587,6 +608,7 @@ int main(void)
 		CHECK(dcp_pcm_hw_free(&s) == 0);
 		CHECK(snd_pcm_lib_free_pages(&s) == 0);
 		CHECK(dcp_pcm_close(&s) == 0);
+		CHECK(!d.runtime_live && !d.runtime_lock.held);
 
 		free(s.dma_buffer.area);
 		guarded_substream_dmab = NULL;
@@ -614,6 +636,7 @@ def main():
         source = source.replace(old, new)
 
     code = (HARNESS +
+            function(source, 'dcpaud_substream_dcp_dev') +
             function(source, 'dcpaud_init_dma') +
             function(source, 'dcpaud_connection_up') +
             function(source, 'dcpaud_free_void_buffer') +

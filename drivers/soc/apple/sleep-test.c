@@ -10,9 +10,11 @@ static const char *const apple_sleep_test_profiles[] = {
 	"apple,t8140-sleep",
 	"apple,t8132-sleep",
 	"apple,t8142-sleep",
+	"apple,t8152-sleep",
 	"apple,t6040-sleep",
 	"apple,t6050-sleep",
 	"apple,t6050-j716c-sleep",
+	"apple,t6000-sleep",
 	"apple,t8103-sleep",
 	"apple,t8112-sleep",
 	"apple,t8122-sleep",
@@ -26,17 +28,26 @@ static const char *const apple_sleep_test_profiles[] = {
  */
 static bool apple_sleep_test_own_tables(const struct apple_sleep_soc *soc)
 {
-	return soc->regions || !soc->ps_all.count;
+	return soc->regions || (!soc->ps_all.count && !soc->ps_adt);
+}
+
+/* A SoC's full list, or NULL where it is the board's ADT's: nothing to check it against. */
+static const struct apple_sleep_words *
+apple_sleep_test_full_list(const struct apple_sleep_soc *soc, const struct apple_sleep_words *w)
+{
+	return soc->ps_adt && !w->count ? NULL : w;
 }
 
 static bool apple_sleep_test_has(const struct apple_sleep_words *all, u32 offset)
 {
-	return sleep_ps_find(all->offset, all->count, offset) >= 0;
+	return all && sleep_ps_find(all->offset, all->count, offset) >= 0;
 }
 
 static void apple_sleep_test_in(struct kunit *test, const char *compat, const char *list,
 				const struct apple_sleep_words *all, u32 offset)
 {
+	if (!all)
+		return;
 	KUNIT_EXPECT_TRUE_MSG(test, apple_sleep_test_has(all, offset),
 			      "%s: %s word %#x isn't in its full list", compat, list, offset);
 }
@@ -56,6 +67,8 @@ static void apple_sleep_test_full(struct kunit *test, const char *compat, const 
 {
 	int i;
 
+	if (!all)
+		return;
 	KUNIT_EXPECT_GT_MSG(test, all->count, 0, "%s: %s is empty", compat, list);
 	for (i = 0; i < all->count; i++) {
 		KUNIT_EXPECT_EQ_MSG(test, all->offset[i] % 4, 0, "%s: %s word %#x", compat, list,
@@ -75,14 +88,15 @@ static void apple_sleep_test_known_profiles(struct kunit *test)
 		KUNIT_ASSERT_LT(test, n, ARRAY_SIZE(apple_sleep_test_profiles));
 		KUNIT_EXPECT_STREQ(test, id->compatible, apple_sleep_test_profiles[n]);
 		if (!strcmp(id->compatible, "apple,t8142-sleep") ||
+		    !strcmp(id->compatible, "apple,t8152-sleep") ||
 		    !strcmp(id->compatible, "apple,t8122-sleep")) {
 			const struct apple_sleep_soc *soc = id->data;
 
 			KUNIT_ASSERT_NOT_NULL(test, soc);
 			KUNIT_EXPECT_TRUE(test, soc->derived);
-			/* T8142 has run full deep sleeps and wakes; T8122 has not yet. */
+			/* T8142 has run full sleeps and wakes; T8122 and T8152 have not. */
 			KUNIT_EXPECT_EQ(test, (int)soc->untested,
-					!strcmp(id->compatible, "apple,t8122-sleep"));
+					strcmp(id->compatible, "apple,t8142-sleep") != 0);
 		} else if (!strcmp(id->compatible, "apple,t8112-sleep") ||
 			   !strcmp(id->compatible, "apple,t6020-sleep")) {
 			const struct apple_sleep_soc *soc = id->data;
@@ -101,7 +115,7 @@ static void apple_sleep_test_words(struct kunit *test)
 	for (id = apple_sleep_of_match; id->compatible[0]; id++) {
 		const struct apple_sleep_soc *soc = id->data;
 		const struct apple_sleep_domains *d = &soc->ps;
-		const struct apple_sleep_words *all = &soc->ps_all, *aon = &soc->ps_aon_all;
+		const struct apple_sleep_words *all, *aon;
 		const char *c = id->compatible;
 		u32 named[] = {
 			d->disp[0][0], d->disp[0][1], d->disp[0][2], d->disp[1][0], d->disp[1][1],
@@ -113,6 +127,8 @@ static void apple_sleep_test_words(struct kunit *test)
 
 		if (apple_sleep_test_own_tables(soc))
 			continue;
+		all = apple_sleep_test_full_list(soc, &soc->ps_all);
+		aon = apple_sleep_test_full_list(soc, &soc->ps_aon_all);
 		apple_sleep_test_full(test, c, "ps_all", all);
 		apple_sleep_test_full(test, c, "ps_aon_all", aon);
 		/* 0: a word the SoC doesn't name (a second display, T8142's USB words). */
@@ -145,10 +161,18 @@ static void apple_sleep_test_words(struct kunit *test)
 			apple_sleep_test_in(test, c, soc->gate_off[i].name, all,
 					    soc->gate_off[i].offset);
 		for (i = 0; i < soc->ngate_coprocs; i++) {
-			KUNIT_EXPECT_TRUE(test, soc->gate_coprocs[i].path[0] == '/');
-			if (soc->gate_coprocs[i].ps)
-				apple_sleep_test_in(test, c, soc->gate_coprocs[i].path, all,
-						    soc->gate_coprocs[i].ps);
+			const struct apple_sleep_gate_coproc *g = &soc->gate_coprocs[i];
+
+			KUNIT_EXPECT_TRUE(test, g->path[0] == '/');
+			if (g->ps_ro) {
+				KUNIT_EXPECT_NE(test, g->ps, 0U);
+				KUNIT_EXPECT_EQ(test, g->ps % 4, 0U);
+				KUNIT_EXPECT_FALSE_MSG(test, apple_sleep_test_has(all, g->ps),
+						       "%s: %s read-only word %#x is in ps_all",
+						       c, g->path, g->ps);
+			} else if (g->ps) {
+				apple_sleep_test_in(test, c, g->path, all, g->ps);
+			}
 		}
 	}
 }
@@ -764,10 +788,15 @@ static void apple_sleep_test_slp_ddr_voters(struct kunit *test)
 	}
 }
 
-/* T8103 refuses S2R entry when SEP or AOP is unbound or SEP has no stop callback. */
+/*
+ * T8103 refuses S2R entry when SEP is unbound or has no stop callback, or when
+ * AOP is unbound while running (RUN=1) or has no mapped RUN control. An
+ * unstarted desktop AOP (RUN=0) is allowed.
+ */
 static void apple_sleep_test_t8103_gates(struct kunit *test)
 {
 	const struct apple_sleep_soc *soc = &t8103_sleep_soc;
+	u32 *fake_asc;
 	struct apple_sleep *s;
 	bool saw_sep = false, saw_aop = false;
 	unsigned int i;
@@ -779,16 +808,22 @@ static void apple_sleep_test_t8103_gates(struct kunit *test)
 
 		KUNIT_ASSERT_NOT_NULL(test, g->compatible);
 		KUNIT_EXPECT_TRUE(test, g->strict_unbound);
-		if (!strcmp(g->compatible, "apple,sep"))
+		if (!strcmp(g->compatible, "apple,sep")) {
 			saw_sep = true;
-		else if (!strcmp(g->compatible, "apple,t8103-aop"))
+		} else if (!strcmp(g->compatible, "apple,t8103-aop")) {
+			KUNIT_EXPECT_TRUE(test, g->allow_unstarted);
+			KUNIT_EXPECT_TRUE(test, g->explicit_run_index);
+			KUNIT_EXPECT_EQ(test, g->run_index, 1);
 			saw_aop = true;
+		}
 	}
 	KUNIT_EXPECT_TRUE(test, saw_sep);
 	KUNIT_EXPECT_TRUE(test, saw_aop);
 
 	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, s);
+	fake_asc = kunit_kzalloc(test, ASC_CPU_CONTROL + sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_asc);
 
 	s->soc = soc;
 	s->gate_count = 2;
@@ -801,6 +836,7 @@ static void apple_sleep_test_t8103_gates(struct kunit *test)
 	s->gate[1] = (struct apple_sleep_gate){
 		.name = "aop",
 		.bound = true,
+		.allow_unstarted = true,
 		.strict_unbound = true,
 	};
 
@@ -815,9 +851,46 @@ static void apple_sleep_test_t8103_gates(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
 	s->gate[0].bound = true;
 
-	/* Unbound AOP must refuse. */
+	/* Unbound AOP with no RUN control mapped must refuse. */
 	s->gate[1].bound = false;
 	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
+
+	/* Unbound AOP that iBoot started (RUN=1) must refuse. */
+	s->gate[1].asc = (void __iomem __force *)fake_asc;
+	fake_asc[ASC_CPU_CONTROL / sizeof(u32)] = ASC_CPU_CONTROL_RUN;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
+
+	/* Unbound AOP left unstarted by iBoot (RUN=0, e.g. J274) must pass. */
+	fake_asc[ASC_CPU_CONTROL / sizeof(u32)] = 0;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_gate_failed(s, true));
+}
+
+/*
+ * T8103 supports 13.5.0 DCP S2R (gated on apple,display-power) and legacy GPU
+ * commit-stop S2R, while older (< 13.5) T8103 stubs and T8112 13.5 remain
+ * demoted to s2idle.
+ */
+static void apple_sleep_test_t8103_legacy_fw_policy(struct kunit *test)
+{
+	static const u32 fw_13_5_0[3] = { 13, 5, 0 };
+	static const u32 fw_13_5_1[3] = { 13, 5, 1 };
+	static const u32 fw_13_3_0[3] = { 13, 3, 0 };
+	static const u32 fw_12_3_0[3] = { 12, 3, 0 };
+
+	KUNIT_EXPECT_TRUE(test, t8103_sleep_soc.display_power_dt);
+	KUNIT_EXPECT_TRUE(test, t8103_sleep_soc.display_legacy_no_wake);
+	KUNIT_EXPECT_TRUE(test, t8103_sleep_soc.display_13_5_wake);
+
+	KUNIT_EXPECT_TRUE(test, t8112_sleep_soc.display_legacy_no_wake);
+	KUNIT_EXPECT_FALSE(test, t8112_sleep_soc.display_13_5_wake);
+
+	KUNIT_EXPECT_FALSE(test, t6000_sleep_soc.display_legacy_no_wake);
+	KUNIT_EXPECT_FALSE(test, t6000_sleep_soc.display_13_5_wake);
+
+	KUNIT_EXPECT_TRUE(test, sleep_dcp_is_13_5(NULL, fw_13_5_0));
+	KUNIT_EXPECT_FALSE(test, sleep_dcp_is_13_5(NULL, fw_13_5_1));
+	KUNIT_EXPECT_FALSE(test, sleep_dcp_is_13_5(NULL, fw_13_3_0));
+	KUNIT_EXPECT_FALSE(test, sleep_dcp_is_13_5(NULL, fw_12_3_0));
 }
 
 struct apple_sleep_test_coproc_state {
@@ -959,7 +1032,7 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
 		0x110, 0x120, 0x138, 0x538, 0x540, 0x548, 0xc00,
 	};
 	static const u32 t8132_active_ps[] = {
-		0x290, 0x2a0, 0x2e8, 0x380, 0x390,
+		0x288, 0x290, 0x298, 0x2a0, 0x2a8, 0x2e8, 0x380, 0x390,
 	};
 	static const u32 wake_aon[] = {
 		0x90, 0xb0, 0xc0,
@@ -1030,7 +1103,621 @@ static void apple_sleep_test_s2idle_safety(struct kunit *test)
 	}
 }
 
+static void apple_sleep_test_t8132_amcc1_stop(struct kunit *test)
+{
+	struct apple_sleep *s;
+	u8 (*amcc_mem)[0x1000];
+	u32 (*mcc_mem)[4];
+	unsigned int i;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	amcc_mem = kunit_kcalloc(test, 4, sizeof(*amcc_mem), GFP_KERNEL);
+	mcc_mem = kunit_kcalloc(test, 4, sizeof(*mcc_mem), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	KUNIT_ASSERT_NOT_NULL(test, amcc_mem);
+	KUNIT_ASSERT_NOT_NULL(test, mcc_mem);
+
+	s->soc = &t8132_sleep_soc;
+	for (i = 0; i < 4; i++) {
+		s->amcc[i] = (__force void __iomem *)amcc_mem[i];
+		s->mcc[i] = (__force void __iomem *)mcc_mem[i];
+		*(u64 *)(amcc_mem[i] + T8132_AMCC_ENABLES) = GENMASK_ULL(9, 0);
+		*(u64 *)(amcc_mem[i] + T8132_AMCC_STAGES) = 0x7;
+		mcc_mem[i][MCC_ENABLES / 4] = 0x3f;
+		mcc_mem[i][MCC_LANES / 4] = 0xf;
+	}
+
+	/* Older 2-plane/2-channel DTB leaves AMCC1 (planes 2..3, channels 2..3) untouched. */
+	s->namcc_mapped = 2;
+	s->nmcc_mapped = 2;
+	t8132_sleep_mcc_stop(s);
+	for (i = 0; i < 2; i++) {
+		KUNIT_EXPECT_EQ(test, *(u64 *)(amcc_mem[i] + T8132_AMCC_ENABLES), 0ULL);
+		KUNIT_EXPECT_EQ(test, *(u64 *)(amcc_mem[i] + T8132_AMCC_STAGES), 0ULL);
+		KUNIT_EXPECT_EQ(test, mcc_mem[i][MCC_ENABLES / 4], 0U);
+	}
+	KUNIT_EXPECT_EQ(test, mcc_mem[0][MCC_LANES / 4], 0U);
+	KUNIT_EXPECT_EQ(test, mcc_mem[1][MCC_LANES / 4], 0xfU);
+	for (i = 2; i < 4; i++) {
+		KUNIT_EXPECT_EQ(test, *(u64 *)(amcc_mem[i] + T8132_AMCC_ENABLES),
+				GENMASK_ULL(9, 0));
+		KUNIT_EXPECT_EQ(test, *(u64 *)(amcc_mem[i] + T8132_AMCC_STAGES), 0x7ULL);
+		KUNIT_EXPECT_EQ(test, mcc_mem[i][MCC_ENABLES / 4], 0x3fU);
+		KUNIT_EXPECT_EQ(test, mcc_mem[i][MCC_LANES / 4], 0xfU);
+	}
+
+	/* Updated 4-plane/4-channel DTB steps down both AMCC0 and AMCC1 planes/channels. */
+	for (i = 0; i < 4; i++) {
+		*(u64 *)(amcc_mem[i] + T8132_AMCC_ENABLES) = GENMASK_ULL(9, 0);
+		*(u64 *)(amcc_mem[i] + T8132_AMCC_STAGES) = 0x7;
+		mcc_mem[i][MCC_ENABLES / 4] = 0x3f;
+		mcc_mem[i][MCC_LANES / 4] = 0xf;
+	}
+	s->namcc_mapped = 4;
+	s->nmcc_mapped = 4;
+	t8132_sleep_mcc_stop(s);
+	for (i = 0; i < 4; i++) {
+		KUNIT_EXPECT_EQ(test, *(u64 *)(amcc_mem[i] + T8132_AMCC_ENABLES), 0ULL);
+		KUNIT_EXPECT_EQ(test, *(u64 *)(amcc_mem[i] + T8132_AMCC_STAGES), 0ULL);
+		KUNIT_EXPECT_EQ(test, mcc_mem[i][MCC_ENABLES / 4], 0U);
+	}
+	KUNIT_EXPECT_EQ(test, mcc_mem[0][MCC_LANES / 4], 0U);
+	for (i = 1; i < 4; i++)
+		KUNIT_EXPECT_EQ(test, mcc_mem[i][MCC_LANES / 4], 0xfU);
+}
+
+struct apple_sleep_test_ext_wake_saved {
+	struct apple_sleep *sleep;
+	bool smc_woke_alone;
+	int lid_closed;
+	int radio_woke;
+};
+
+static void apple_sleep_test_ext_wake_restore(void *data)
+{
+	struct apple_sleep_test_ext_wake_saved *saved = data;
+
+	apple_sleep = saved->sleep;
+	WRITE_ONCE(sleep_smc_woke_alone, saved->smc_woke_alone);
+	WRITE_ONCE(sleep_lid_closed, saved->lid_closed);
+	WRITE_ONCE(sleep_radio_woke, saved->radio_woke);
+	pm_suspend_clear_flags();
+	WRITE_ONCE(pm_dark_wake_irq, 0);
+}
+
+static void apple_sleep_test_external_dark_wake(struct kunit *test)
+{
+	struct apple_sleep_test_ext_wake_saved *saved;
+
+	saved = kunit_kzalloc(test, sizeof(*saved), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, saved);
+
+	saved->sleep = apple_sleep;
+	saved->smc_woke_alone = READ_ONCE(sleep_smc_woke_alone);
+	saved->lid_closed = READ_ONCE(sleep_lid_closed);
+	saved->radio_woke = READ_ONCE(sleep_radio_woke);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test, apple_sleep_test_ext_wake_restore,
+						  saved), 0);
+
+	apple_sleep = NULL;
+	apple_sleep_reset_wake_state();
+	pm_suspend_clear_flags();
+	WRITE_ONCE(pm_dark_wake_irq, 0);
+
+	/* Without smc_woke_alone, standalone-driver dark wake hooks stay no-ops. */
+	apple_sleep_lid_closed_wake(42);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	apple_sleep_port_wake(true, 42);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+
+	/* With smc_woke_alone set, closed-lid port and lid-closed wakes mark dark wake. */
+	apple_sleep_set_smc_woke_alone(true);
+	apple_sleep_port_wake(false, 42);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+	apple_sleep_port_wake(true, 42);
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, READ_ONCE(pm_dark_wake_irq), 42U);
+
+	pm_suspend_clear_flags();
+	WRITE_ONCE(pm_dark_wake_irq, 0);
+	apple_sleep_lid_closed_wake(55);
+	KUNIT_EXPECT_TRUE(test, pm_dark_wake());
+	KUNIT_EXPECT_EQ(test, READ_ONCE(pm_dark_wake_irq), 55U);
+
+	/* Reset clears external smc_woke_alone alongside lid and radio wake state. */
+	apple_sleep_lid_at_wake(true);
+	apple_sleep_radio_at_wake(true);
+	apple_sleep_reset_wake_state();
+	KUNIT_EXPECT_EQ(test, apple_sleep_lid_closed_at_wake(), -ENODATA);
+	KUNIT_EXPECT_EQ(test, apple_sleep_radio_woke(), -ENODATA);
+	pm_suspend_clear_flags();
+	WRITE_ONCE(pm_dark_wake_irq, 0);
+	apple_sleep_port_wake(true, 66);
+	KUNIT_EXPECT_FALSE(test, pm_dark_wake());
+}
+
+/*
+ * A coprocessor explicitly disabled in a board DT (such as internal panel dcp
+ * or laptop trackpad mtp on a desktop Mac) does not fail or warn as unbound,
+ * while strict_unbound and fail-closed must_stop gates still refuse.
+ */
+static void apple_sleep_test_disabled_gate(struct kunit *test)
+{
+	struct apple_sleep_soc soc = {
+		.strict_gate_inventory = true,
+	};
+	struct apple_sleep *s;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	s->soc = &soc;
+	s->gate_count = 1;
+
+	/* Disabled non-strict gate that is not running passes cleanly. */
+	s->gate[0] = (struct apple_sleep_gate){
+		.name = "mtp",
+		.bound = false,
+		.disabled = true,
+	};
+	KUNIT_EXPECT_FALSE(test, apple_sleep_gate_failed(s, true));
+
+	/* Enabled unbound gate still fails under strict_gate_inventory. */
+	s->gate[0].disabled = false;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
+
+	/* Disabled strict_unbound gate still refuses. */
+	s->gate[0].disabled = true;
+	s->gate[0].strict_unbound = true;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
+
+	/* Disabled must_stop gate under gate_fail_closed with unread state still refuses. */
+	soc.gate_fail_closed = true;
+	s->gate[0].strict_unbound = false;
+	s->gate[0].must_stop = true;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_gate_failed(s, true));
+}
+
+/*
+ * T8152 has 12 cores across two hardware complexes (EACC 0..5, PACC0 6..11)
+ * whose P (Aff2=1) and M (Aff2=4) cores share Aff1=1 and Aff0=0..5.
+ */
+static void apple_sleep_test_t8152_topology(struct kunit *test)
+{
+	static const u64 mpidrs[] = {
+		0x00000, 0x00001, 0x00002, 0x00003, 0x00004, 0x00005,
+		0x10100, 0x10101, 0x40102, 0x40103, 0x40104, 0x40105,
+	};
+	struct apple_sleep s = { .soc = &t8152_sleep_soc };
+	u32 seen = 0;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(mpidrs); i++) {
+		unsigned int cluster = sleep_cpu_cluster(&s, mpidrs[i]);
+		unsigned int core = sleep_cpu_core(mpidrs[i]);
+		u32 bit = sleep_cpu_start_bit(&s, mpidrs[i]);
+
+		KUNIT_EXPECT_EQ(test, cluster, i < 6 ? 0U : 1U);
+		KUNIT_EXPECT_EQ(test, core, i % 6);
+		KUNIT_EXPECT_EQ(test, bit, BIT(i));
+		KUNIT_EXPECT_EQ(test, seen & bit, 0U);
+		seen |= bit;
+	}
+	KUNIT_EXPECT_EQ(test, seen, (u32)GENMASK(11, 0));
+}
+
+/* A small ADT, written node by node: each node's properties, then its children. */
+struct apple_sleep_test_adt {
+	u8 buf[1024];
+	size_t len;
+};
+
+static void apple_sleep_test_adt_node(struct apple_sleep_test_adt *a, u32 nprops, u32 nchildren)
+{
+	put_unaligned_le32(nprops, a->buf + a->len);
+	put_unaligned_le32(nchildren, a->buf + a->len + 4);
+	a->len += APPLE_ADT_HEADER_SIZE;
+}
+
+static void apple_sleep_test_adt_prop(struct apple_sleep_test_adt *a, const char *name,
+				      const void *val, u32 len)
+{
+	strscpy((char *)a->buf + a->len, name, APPLE_ADT_PROP_NAME_SIZE);
+	put_unaligned_le32(len, a->buf + a->len + APPLE_ADT_PROP_NAME_SIZE);
+	a->len += APPLE_ADT_PROP_HDR_SIZE;
+	memcpy(a->buf + a->len, val, len);
+	a->len += ALIGN(len, APPLE_ADT_ALIGN);
+}
+
+static void apple_sleep_test_adt_u32(struct apple_sleep_test_adt *a, const char *name, u32 v)
+{
+	__le32 le = cpu_to_le32(v);
+
+	apple_sleep_test_adt_prop(a, name, &le, sizeof(le));
+}
+
+static void apple_sleep_test_adt_name(struct apple_sleep_test_adt *a, const char *name)
+{
+	apple_sleep_test_adt_prop(a, "name", name, strlen(name) + 1);
+}
+
+/*
+ * J773g's layout: /arm-io maps 0 to 0x200000000, and pmgr reg[0] and reg[1] are "ps" and
+ * "ps-aon". A sibling with a child of its own comes first, and pmgr's name is the second.
+ */
+static void apple_sleep_test_adt_build(struct apple_sleep_test_adt *a, const __le32 *ps_regs,
+				       u32 ps_len)
+{
+	static const __le64 ranges[] = {
+		cpu_to_le64(0x0), cpu_to_le64(0x200000000), cpu_to_le64(0x3a0000000),
+	};
+	static const __le64 reg[] = {
+		cpu_to_le64(0x180700000), cpu_to_le64(0xcc000),
+		cpu_to_le64(0x188280000), cpu_to_le64(0x80000),
+	};
+
+	a->len = 0;
+	apple_sleep_test_adt_node(a, 3, 2);
+	apple_sleep_test_adt_name(a, "device-tree");
+	apple_sleep_test_adt_u32(a, "#address-cells", 2);
+	apple_sleep_test_adt_u32(a, "#size-cells", 2);
+	apple_sleep_test_adt_node(a, 1, 1);
+	apple_sleep_test_adt_name(a, "cpus");
+	apple_sleep_test_adt_node(a, 2, 0);
+	apple_sleep_test_adt_name(a, "pmgr");
+	apple_sleep_test_adt_prop(a, "ps-regs", ps_regs, ps_len);
+	apple_sleep_test_adt_node(a, 4, 2);
+	apple_sleep_test_adt_name(a, "arm-io");
+	apple_sleep_test_adt_u32(a, "#address-cells", 2);
+	apple_sleep_test_adt_u32(a, "#size-cells", 2);
+	apple_sleep_test_adt_prop(a, "ranges", ranges, sizeof(ranges));
+	apple_sleep_test_adt_node(a, 1, 0);
+	apple_sleep_test_adt_name(a, "pmgr-child");
+	apple_sleep_test_adt_node(a, 4, 0);
+	apple_sleep_test_adt_prop(a, "compatible", "pmgr1,t8132", sizeof("pmgr1,t8132"));
+	apple_sleep_test_adt_name(a, "pmgr");
+	apple_sleep_test_adt_prop(a, "reg", reg, sizeof(reg));
+	apple_sleep_test_adt_prop(a, "ps-regs", ps_regs, ps_len);
+}
+
+/* Every marked word, as an offset into the "ps" or "ps-aon" mapping that holds it */
+static void apple_sleep_test_adt_ps(struct kunit *test)
+{
+	static const __le32 ps_regs[] = {
+		/* reg 0 at 0x0: bits 0, 2, 31; at 0x10000: bit 0 */
+		cpu_to_le32(0), cpu_to_le32(0x0), cpu_to_le32(0x80000005),
+		cpu_to_le32(0), cpu_to_le32(0x10000), cpu_to_le32(0x1),
+		/* reg 1 at 0x58: bits 0, 1; at 0x4000 the ADT leaves to firmware */
+		cpu_to_le32(1), cpu_to_le32(0x58), cpu_to_le32(0x3),
+		cpu_to_le32(1), cpu_to_le32(0x4000), cpu_to_le32(0x0),
+	};
+	static const __le32 dup[] = {
+		cpu_to_le32(0), cpu_to_le32(0x0), cpu_to_le32(0x2),
+		cpu_to_le32(0), cpu_to_le32(0x8), cpu_to_le32(0x1),
+	};
+	static const __le32 bad_reg[] = { cpu_to_le32(2), cpu_to_le32(0x0), cpu_to_le32(0x1) };
+	struct resource res[] = {
+		DEFINE_RES_MEM(0x380700000, 0x18000),
+		DEFINE_RES_MEM(0x388280000, 0x10000),
+	};
+	struct apple_sleep_test_adt *a;
+	unsigned int count[2];
+	u32 ps[8], aon[8];
+	u32 *words[] = { ps, aon };
+	u32 *none[2] = {};
+
+	a = kunit_kzalloc(test, sizeof(*a), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, a);
+
+	apple_sleep_test_adt_build(a, ps_regs, sizeof(ps_regs));
+	KUNIT_ASSERT_EQ(test, sleep_adt_ps_words(a->buf, a->len, res, 2, none, count), 0);
+	KUNIT_EXPECT_EQ(test, count[0], 4U);
+	KUNIT_EXPECT_EQ(test, count[1], 2U);
+	KUNIT_ASSERT_EQ(test, sleep_adt_ps_words(a->buf, a->len, res, 2, words, count), 0);
+	KUNIT_EXPECT_EQ(test, ps[0], 0x0U);
+	KUNIT_EXPECT_EQ(test, ps[1], 0x10U);
+	KUNIT_EXPECT_EQ(test, ps[2], 0xf8U);
+	KUNIT_EXPECT_EQ(test, ps[3], 0x10000U);
+	KUNIT_EXPECT_EQ(test, aon[0], 0x58U);
+	KUNIT_EXPECT_EQ(test, aon[1], 0x60U);
+
+	/* Each cut short of the last property's value */
+	KUNIT_EXPECT_EQ(test, sleep_adt_ps_words(a->buf, a->len - 4, res, 2, none, count),
+			-EINVAL);
+	KUNIT_EXPECT_EQ(test, sleep_adt_ps_words(a->buf, 4, res, 2, none, count), -EINVAL);
+
+	/* A marked word outside both mappings */
+	res[1].end = res[1].start + 0x5f;
+	KUNIT_EXPECT_EQ(test, sleep_adt_ps_words(a->buf, a->len, res, 2, none, count), -ERANGE);
+	res[1].end = res[1].start + 0xffff;
+
+	/* 0x8 marked twice */
+	apple_sleep_test_adt_build(a, dup, sizeof(dup));
+	KUNIT_EXPECT_EQ(test, sleep_adt_ps_words(a->buf, a->len, res, 2, words, count), -EEXIST);
+
+	/* A reg index past pmgr's reg */
+	apple_sleep_test_adt_build(a, bad_reg, sizeof(bad_reg));
+	KUNIT_EXPECT_EQ(test, sleep_adt_ps_words(a->buf, a->len, res, 2, none, count), -EINVAL);
+}
+
+/* The SoCs whose full lists are the ADT's leave those tables empty. */
+static void apple_sleep_test_adt_profiles(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, t8132_sleep_soc.ps_adt);
+	KUNIT_EXPECT_EQ(test, t8132_sleep_soc.ps_all.count, 0U);
+	KUNIT_EXPECT_EQ(test, t8132_sleep_soc.ps_aon_all.count, 0U);
+	KUNIT_EXPECT_TRUE(test, t8122_sleep_soc.ps_adt);
+	KUNIT_EXPECT_GT(test, t8122_sleep_soc.ps_all.count, 0U);
+	KUNIT_EXPECT_EQ(test, t8122_sleep_soc.ps_aon_all.count, 0U);
+}
+
+/*
+ * The AVE complex boot cycle runs only on SoCs with an AVE complex whose
+ * cluster register is still on from boot while every encoder domain is off and
+ * idle; it skips when the complex is already off or any encoder domain is
+ * active or busy.
+ */
+static void apple_sleep_test_ave_boot_cycle(struct kunit *test)
+{
+	struct apple_sleep *s;
+	u32 *fake_cluster, *fake_ps;
+	u32 ps_len = 0;
+	unsigned int i;
+
+	for (i = 0; i < t8140_sleep_soc.nave_domains; i++)
+		ps_len = max_t(u32, ps_len, t8140_sleep_soc.ave_domains[i] + sizeof(u32));
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	fake_cluster = kunit_kzalloc(test, CLUSTER_AVE + sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_cluster);
+	fake_ps = kunit_kzalloc(test, ps_len, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_ps);
+
+	s->soc = &t8140_sleep_soc;
+	s->cluster = (void __iomem __force *)fake_cluster;
+	s->ps = (void __iomem __force *)fake_ps;
+
+	/* Boot state: CLUSTER_AVE on (0x2f), both encoder domains off -> cycle needed. */
+	fake_cluster[CLUSTER_AVE / sizeof(u32)] = CLUSTER_ON | CLUSTER_UP_DONE;
+	fake_ps[t8140_sleep_soc.ave_domains[0] / sizeof(u32)] = 0x0f002300;
+	fake_ps[t8140_sleep_soc.ave_domains[1] / sizeof(u32)] = 0x0f002300;
+	KUNIT_EXPECT_TRUE(test, apple_sleep_ave_boot_cycle_needed(s));
+	/* Static fake register never clears to 0 -> lower times out and propagates error. */
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_boot_cycle(s), -ETIMEDOUT);
+
+	/* Cluster transition already pending -> do not issue a conflicting lower. */
+	fake_cluster[CLUSTER_AVE / sizeof(u32)] = CLUSTER_ON | CLUSTER_PENDING;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_ave_boot_cycle_needed(s));
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_boot_cycle(s), 0);
+	KUNIT_EXPECT_EQ(test, fake_cluster[CLUSTER_AVE / sizeof(u32)],
+			(u32)(CLUSTER_ON | CLUSTER_PENDING));
+
+	/* Already off -> no cycle, and boot_cycle leaves the register untouched. */
+	fake_cluster[CLUSTER_AVE / sizeof(u32)] = 0;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_ave_boot_cycle_needed(s));
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_boot_cycle(s), 0);
+	KUNIT_EXPECT_EQ(test, fake_cluster[CLUSTER_AVE / sizeof(u32)], 0U);
+
+	/* Encoder domain already powered on (PS_ACTUAL != 0) -> do not drop complex. */
+	fake_cluster[CLUSTER_AVE / sizeof(u32)] = CLUSTER_ON | CLUSTER_UP_DONE;
+	fake_ps[t8140_sleep_soc.ave_domains[0] / sizeof(u32)] = 0x0f0023ff;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_ave_boot_cycle_needed(s));
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_boot_cycle(s), 0);
+	KUNIT_EXPECT_EQ(test, fake_cluster[CLUSTER_AVE / sizeof(u32)],
+			(u32)(CLUSTER_ON | CLUSTER_UP_DONE));
+
+	/* Second encoder domain busy (PS_BUSY) -> do not drop complex. */
+	fake_ps[t8140_sleep_soc.ave_domains[0] / sizeof(u32)] = 0x0f002300;
+	fake_ps[t8140_sleep_soc.ave_domains[1] / sizeof(u32)] = PS_BUSY;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_ave_boot_cycle_needed(s));
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_boot_cycle(s), 0);
+
+	/* SoC without has_ave -> never cycles. */
+	fake_ps[t8140_sleep_soc.ave_domains[1] / sizeof(u32)] = 0;
+	s->soc = &t8132_sleep_soc;
+	KUNIT_EXPECT_FALSE(test, apple_sleep_ave_boot_cycle_needed(s));
+	KUNIT_EXPECT_EQ(test, apple_sleep_ave_boot_cycle(s), 0);
+}
+
+static void apple_sleep_test_t8103_commit_restore(struct kunit *test)
+{
+	struct apple_sleep *s;
+	struct t8103_sleep *t;
+	u32 *fake_ps, *fake_aon;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	fake_ps = kunit_kcalloc(test, 0x400 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_ps);
+	fake_aon = kunit_kcalloc(test, 0x100 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_aon);
+
+	s->ps = (void __iomem *)fake_ps;
+	s->ps_aon = (void __iomem *)fake_aon;
+
+	/*
+	 * 1. Always-on commit lower/restore: already-off (atc0/1_usb) and
+	 *    auto-gated (debug_usb/debug_auth) domains stay untouched, active
+	 *    domains return to target 0xf, and clock-gated msg returns to 4.
+	 */
+	fake_aon[0x98 / sizeof(u32)] = 0x00000300;
+	fake_aon[0xa0 / sizeof(u32)] = 0x00000300;
+	fake_aon[0x88 / sizeof(u32)] = 0x000002ff;
+	fake_aon[0x90 / sizeof(u32)] = 0x000002ff;
+	fake_aon[0xb8 / sizeof(u32)] = 0x1000030f;
+	fake_aon[0xc0 / sizeof(u32)] = 0x1000030f;
+	fake_aon[0x58 / sizeof(u32)] = 0x00000300;
+	fake_aon[0x78 / sizeof(u32)] = 0x00000244;
+
+	t8103_lower_aon(s, t);
+	KUNIT_EXPECT_EQ(test, t->aon_lowered, (u8)(BIT(2) | BIT(3) | BIT(7)));
+	KUNIT_EXPECT_EQ(test, fake_aon[0x98 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0xa0 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0xb8 / sizeof(u32)], 0x1000030fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0xc0 / sizeof(u32)], 0x1000030fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x58 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x88 / sizeof(u32)] & PS_TARGET, 0U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x90 / sizeof(u32)] & PS_TARGET, 0U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x78 / sizeof(u32)] & PS_TARGET, 0U);
+
+	/* Simulate hardware settling PS_ACTUAL to 0 before wake restore. */
+	fake_aon[0x88 / sizeof(u32)] = 0x00000300;
+	fake_aon[0x90 / sizeof(u32)] = 0x00000300;
+	fake_aon[0x78 / sizeof(u32)] = 0x00000300;
+
+	t8103_restore_aon(s, t);
+	KUNIT_EXPECT_EQ(test, t->aon_lowered, (u8)0);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x98 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0xa0 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0xb8 / sizeof(u32)], 0x1000030fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0xc0 / sizeof(u32)], 0x1000030fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x58 / sizeof(u32)], 0x00000300U);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x88 / sizeof(u32)], 0x0000000fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x90 / sizeof(u32)], 0x0000000fU);
+	KUNIT_EXPECT_EQ(test, fake_aon[0x78 / sizeof(u32)], 0x00000004U);
+
+	/*
+	 * 2. apcie/gpio restore: preserve BIT(13) and PS_AUTO_ENABLE on
+	 *    auto-gated apcie_gp and pcie_ref, restore active domains even
+	 *    when only commit_lowered is set, and skip already-off domains.
+	 */
+	t->commit_saved[11] = 0x1000230f;	/* apcie_gp: auto-gated off, BIT(13) */
+	t->commit_saved[12] = 0x000002ff;	/* apcie: active */
+	t->commit_saved[13] = 0x1400024f;	/* pcie_ref: auto-gated at state 4 */
+	t->commit_saved[14] = 0x000002ff;	/* gpio: active, lowered only */
+	t->commit_off = BIT(11) | BIT(12) | BIT(13);
+	t->commit_lowered = BIT(12) | BIT(13) | BIT(14);
+
+	t8103_restore_apcie_gpio(s, t);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x3e8 / sizeof(u32)],
+			(u32)(PS_AUTO_ENABLE | BIT(13) | 0xf));
+	KUNIT_EXPECT_EQ(test, fake_ps[0x348 / sizeof(u32)], 0x0000000fU);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x1a0 / sizeof(u32)],
+			(u32)(PS_AUTO_ENABLE | 0xf));
+	KUNIT_EXPECT_EQ(test, fake_ps[0x130 / sizeof(u32)], 0x0000000fU);
+
+	/* Off domain (PS_TARGET == 0) must not be forced on. */
+	fake_ps[0x3e8 / sizeof(u32)] = 0x00000300;
+	t->commit_saved[11] = 0x00000300;
+	t->commit_off = BIT(11);
+	t->commit_lowered = 0;
+
+	t8103_restore_apcie_gpio(s, t);
+	KUNIT_EXPECT_EQ(test, fake_ps[0x3e8 / sizeof(u32)], 0x00000300U);
+}
+
+struct t8103_ans_ps_test_ctx {
+	unsigned int calls;
+	u32 saved[2];
+	int ret;
+};
+
+static int t8103_test_ans_ps_restore(void __iomem *reg, u32 saved)
+{
+	struct t8103_ans_ps_test_ctx *ctx = kunit_get_current_test()->priv;
+
+	if (ctx->calls < ARRAY_SIZE(ctx->saved))
+		ctx->saved[ctx->calls] = saved;
+	ctx->calls++;
+	if (ctx->ret)
+		return ctx->ret;
+	writel(saved, reg);
+	return 0;
+}
+
+static void apple_sleep_test_t8103_ans_fabric(struct kunit *test)
+{
+	static const u32 pre_sleep[ARRAY_SIZE(t8103_ans_regs)] = {
+		0x00000010, 0x00050020, 0x000a0040, 0x40010001, 0x01ffffff,
+		0x00200010, 0x00200040, 0x0080000a, 0x00000101,
+	};
+	static const u32 reset_defaults[ARRAY_SIZE(t8103_ans_regs)] = {
+		0x00000010, 0x0000ffff, 0x0000ffff, 0x00000004, 0x00000000,
+		0x01ff01ff, 0x01ff01ff, 0x01ff01ff, 0x00000001,
+	};
+	struct t8103_ans_ps_test_ctx ctx = {};
+	struct apple_sleep *s;
+	struct t8103_sleep *t;
+	u32 *fake_ps, *fake_ans;
+	unsigned int i;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	t = kunit_kzalloc(test, sizeof(*t), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, t);
+	fake_ps = kunit_kcalloc(test, 0x400 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_ps);
+	fake_ans = kunit_kcalloc(test, 0x2000 / sizeof(u32), sizeof(u32), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, fake_ans);
+	s->ps = (void __iomem *)fake_ps;
+
+	test->priv = &ctx;
+	kunit_activate_static_stub(test, t8103_ans_ps_restore,
+				   t8103_test_ans_ps_restore);
+
+	/* 1. Unmapped ans_fabric is a safe no-op. */
+	t8103_save_ans_fabric(s, t);
+	KUNIT_EXPECT_FALSE(test, t->ans_saved_valid);
+	t8103_restore_ans_fabric(s, t);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 0U);
+
+	/* 2. Powered-off ps_ans2 (no AUTO_ENABLE, PS_ACTUAL == 0) skips save. */
+	t->ans_fabric = (void __iomem *)fake_ans;
+	fake_ps[T8103_PS_ANS2 / sizeof(u32)] = 0x00000300;
+	t8103_save_ans_fabric(s, t);
+	KUNIT_EXPECT_FALSE(test, t->ans_saved_valid);
+
+	/* 3. Auto-gated ps_ans2 saves tunables, raises active on wake, restores, re-arms auto. */
+	fake_ps[T8103_PS_ANS2 / sizeof(u32)] = 0x1000230f;
+	for (i = 0; i < ARRAY_SIZE(t8103_ans_regs); i++)
+		fake_ans[t8103_ans_regs[i] / sizeof(u32)] = pre_sleep[i];
+
+	t8103_save_ans_fabric(s, t);
+	KUNIT_EXPECT_TRUE(test, t->ans_saved_valid);
+	KUNIT_EXPECT_EQ(test, t->ans_ps_saved, 0x1000230fU);
+
+	fake_ps[T8103_PS_ANS2 / sizeof(u32)] = 0x00000300;
+	for (i = 0; i < ARRAY_SIZE(t8103_ans_regs); i++)
+		fake_ans[t8103_ans_regs[i] / sizeof(u32)] = reset_defaults[i];
+
+	t8103_restore_ans_fabric(s, t);
+	KUNIT_EXPECT_FALSE(test, t->ans_saved_valid);
+	KUNIT_EXPECT_EQ(test, t->ans_wake_err, 0);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 2U);
+	KUNIT_EXPECT_EQ(test, ctx.saved[0], 0x1000230fU & ~PS_AUTO_ENABLE);
+	KUNIT_EXPECT_EQ(test, ctx.saved[1], 0x1000230fU);
+	KUNIT_EXPECT_EQ(test, fake_ps[T8103_PS_ANS2 / sizeof(u32)], 0x1000230fU);
+	for (i = 0; i < ARRAY_SIZE(t8103_ans_regs); i++)
+		KUNIT_EXPECT_EQ(test, fake_ans[t8103_ans_regs[i] / sizeof(u32)], pre_sleep[i]);
+
+	/* 4. Failed ps_ans2 raise fails closed without writing ans_fabric. */
+	ctx.calls = 0;
+	ctx.ret = -ETIMEDOUT;
+	t8103_save_ans_fabric(s, t);
+	for (i = 0; i < ARRAY_SIZE(t8103_ans_regs); i++)
+		fake_ans[t8103_ans_regs[i] / sizeof(u32)] = reset_defaults[i];
+
+	t8103_restore_ans_fabric(s, t);
+	KUNIT_EXPECT_EQ(test, t->ans_wake_err, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 1U);
+	KUNIT_EXPECT_EQ(test, fake_ans[0x38 / sizeof(u32)], 0x0000ffffU);
+
+	/* 5. Restore without a fresh save does not touch ps_ans2 or ans_fabric. */
+	ctx.calls = 0;
+	ctx.ret = 0;
+	t8103_restore_ans_fabric(s, t);
+	KUNIT_EXPECT_EQ(test, ctx.calls, 0U);
+	KUNIT_EXPECT_EQ(test, fake_ans[0x38 / sizeof(u32)], 0x0000ffffU);
+}
+
 static struct kunit_case apple_sleep_test_cases[] = {
+	KUNIT_CASE(apple_sleep_test_adt_ps),
+	KUNIT_CASE(apple_sleep_test_adt_profiles),
+	KUNIT_CASE(apple_sleep_test_ave_boot_cycle),
+	KUNIT_CASE(apple_sleep_test_t8103_commit_restore),
+	KUNIT_CASE(apple_sleep_test_t8103_ans_fabric),
 	KUNIT_CASE(apple_sleep_test_layout),
 	KUNIT_CASE(apple_sleep_test_t6050),
 	KUNIT_CASE(apple_sleep_test_j716c_inventory),
@@ -1049,9 +1736,14 @@ static struct kunit_case apple_sleep_test_cases[] = {
 	KUNIT_CASE(apple_sleep_test_t6040_wdt_span),
 	KUNIT_CASE(apple_sleep_test_slp_ddr_voters),
 	KUNIT_CASE(apple_sleep_test_t8103_gates),
+	KUNIT_CASE(apple_sleep_test_t8103_legacy_fw_policy),
 	KUNIT_CASE(apple_sleep_test_coproc_lowers),
 	KUNIT_CASE(apple_sleep_test_coproc_quiesced),
 	KUNIT_CASE(apple_sleep_test_s2idle_safety),
+	KUNIT_CASE(apple_sleep_test_t8132_amcc1_stop),
+	KUNIT_CASE(apple_sleep_test_external_dark_wake),
+	KUNIT_CASE(apple_sleep_test_disabled_gate),
+	KUNIT_CASE(apple_sleep_test_t8152_topology),
 	{}
 };
 

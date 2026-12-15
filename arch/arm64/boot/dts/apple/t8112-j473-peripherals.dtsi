@@ -11,21 +11,27 @@
 	};
 };
 
+/* NFC controller (Stockholm): identified once, then kept off, as on J413. */
 &aop_spmi1 {
 	status = "okay";
 
-	nfc@8 {
-		compatible = "apple,t8112-spmi-nfc",
-			"apple,spmi-nfc";
+	stockholm: nfc@8 {
+		compatible = "apple,t8112-stockholm-spmi", "apple,stockholm-spmi";
 		reg = <0x8 SPMI_USID>;
-		interrupt-parent = <&aop_spmi1>;
-		interrupts = <176 IRQ_TYPE_LEVEL_HIGH>,
-			<177 IRQ_TYPE_LEVEL_HIGH>,
-			<178 IRQ_TYPE_LEVEL_HIGH>,
-			<179 IRQ_TYPE_LEVEL_HIGH>,
-			<180 IRQ_TYPE_LEVEL_HIGH>,
-			<181 IRQ_TYPE_LEVEL_HIGH>,
-			<182 IRQ_TYPE_LEVEL_HIGH>;
+		/*
+		 * This controller signals receive data ready on AOP GPIO 38,
+		 * not on its SPMI data-ready event.
+		 */
+		interrupts-extended = <&aop_spmi1 176 IRQ_TYPE_NONE>,
+				      <&aop_spmi1 177 IRQ_TYPE_NONE>,
+				      <&aop_spmi1 178 IRQ_TYPE_NONE>,
+				      <&aop_spmi1 179 IRQ_TYPE_NONE>,
+				      <&aop_spmi1 180 IRQ_TYPE_NONE>,
+				      <&aop_spmi1 181 IRQ_TYPE_NONE>,
+				      <&pinctrl_aop 38 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "event0", "event1", "event2", "error",
+				  "event4", "host-wake", "data-ready";
+		enable-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
 	};
 };
 

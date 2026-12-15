@@ -74,14 +74,16 @@ pub(crate) struct MtrMasks {
 }
 
 /// Where the boot loader exports a SoC's decoded GPU leakage fuse values, in `/chosen`, and the
-/// boot loader switch that makes them this boot's leakage.
+/// boot loader switch that makes them this boot's leakage. Each holds the `aurora,` name, then
+/// the `asahi,` name older boot loaders write (LEGACY-ASAHI(2027-02-28): drop it once every
+/// supported aura writes the `aurora,` names).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct LeakFuse {
     /// Two cells, value 1 then value 2, encoded as `apple,core-leak-coef` is.
-    pub(crate) values: &'static CStr,
+    pub(crate) values: [&'static CStr; 2],
     /// The switch: the boot loader uses the values exactly when it holds the string "1" (the
     /// two bytes `1\0`), the form it copies from its configuration line.
-    pub(crate) switch: &'static CStr,
+    pub(crate) switch: [&'static CStr; 2],
 }
 
 /// Where the runtime places the HwData object (`m3_init_storage::HARDWARE_DATA`), when it is not
@@ -360,8 +362,14 @@ pub(crate) static T8122: Soc = Soc {
     // Exported on a J613 on every boot; used only with the boot loader's switch, which also makes
     // value 1 its apple,core-leak-coef and the base of its operating points' powers.
     leak_fuse: Some(LeakFuse {
-        values: c_str!("asahi,t8122-gpu-leak-fuse"),
-        switch: c_str!("asahi,t8122-gpu-fuse-leakage"),
+        values: [
+            c_str!("aurora,t8122-gpu-leak-fuse"),
+            c_str!("asahi,t8122-gpu-leak-fuse"),
+        ],
+        switch: [
+            c_str!("aurora,t8122-gpu-fuse-leakage"),
+            c_str!("asahi,t8122-gpu-fuse-leakage"),
+        ],
     }),
     per_cluster_voltages: false,
 };

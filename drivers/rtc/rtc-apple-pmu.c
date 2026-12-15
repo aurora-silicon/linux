@@ -20,6 +20,17 @@
 #define APPLE_PMU_RTC_HZ_SHIFT	16
 /* The suspend-to-idle limit, where the alarm is all that wakes the system. */
 #define APPLE_PMU_RTC_MAX_DELAY	3600
+/*
+ * Firmware leaves unscheduled comparators near the end of 32-bit time, either
+ * at the top of the 32-bit raw comparator or near 2^32 - 1 day in wall-clock
+ * seconds (early 2106, e.g. 0xfffeae80 = 2^32 - 86400 on Baku/J700). Cap
+ * validation to APPLE_PMU_RTC_MAX_DELAY inside either window on PMUs with a
+ * wider max_delay so probe disarms boot sentinels and set_alarm() and
+ * alarm_enable() enforce the exact same reserved ranges.
+ */
+#define APPLE_PMU_RTC_SENTINEL_MIN	(U32_MAX - APPLE_PMU_RTC_MAX_DELAY)
+#define APPLE_PMU_RTC_WALL_SENTINEL_MIN	((s64)U32_MAX - 86400 - APPLE_PMU_RTC_MAX_DELAY)
+#define APPLE_PMU_RTC_WALL_SENTINEL_MAX	((s64)U32_MAX + APPLE_PMU_RTC_MAX_DELAY)
 
 /*
  * Register offsets within the PMIC's SPMI RTC block, plus the historical
@@ -64,7 +75,8 @@ static const struct apple_pmu_rtc_hw apple_pmu_rtc_abbey = {
 	.event = 0x00,
 	.event_bit = BIT(1),
 	.monitor_bit = BIT(0),
-	.max_delay = APPLE_PMU_RTC_MAX_DELAY,
+	/* As far as the comparator reaches: macOS's own deep-sleep wakes use it. */
+	.max_delay = U32_MAX,
 };
 
 /*
@@ -273,7 +285,9 @@ static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparato
 					const s64 *epoch)
 {
 	u64 counter, delta;
-	s64 off, now, alarm_sec;
+	s64 off = 0, now, alarm_sec = 0;
+	u32 max_delay = rtc->hw->max_delay;
+	bool have_off = false;
 	int error;
 
 	error = apple_pmu_rtc_counter(rtc, &counter);
@@ -282,7 +296,27 @@ static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparato
 	if (comparator <= (counter >> APPLE_PMU_RTC_HZ_SHIFT))
 		return -ETIME;
 	delta = comparator - (counter >> APPLE_PMU_RTC_HZ_SHIFT);
-	if (delta <= rtc->hw->max_delay)
+	if (delta <= max_delay && delta <= (u32)APPLE_PMU_RTC_MAX_DELAY)
+		return 0;
+	if (max_delay > APPLE_PMU_RTC_MAX_DELAY) {
+		if (comparator >= APPLE_PMU_RTC_SENTINEL_MIN) {
+			max_delay = APPLE_PMU_RTC_MAX_DELAY;
+		} else {
+			if (epoch) {
+				off = *epoch;
+			} else {
+				error = apple_pmu_rtc_offset(rtc, &off);
+				if (error)
+					return error;
+			}
+			have_off = true;
+			alarm_sec = (s64)comparator + (off >> APPLE_PMU_RTC_HZ_SHIFT);
+			if (alarm_sec >= APPLE_PMU_RTC_WALL_SENTINEL_MIN &&
+			    alarm_sec <= APPLE_PMU_RTC_WALL_SENTINEL_MAX)
+				max_delay = APPLE_PMU_RTC_MAX_DELAY;
+		}
+	}
+	if (delta <= max_delay)
 		return 0;
 	/*
 	 * Fractional counter+offset carry shifts read_time() up by at most one
@@ -290,18 +324,20 @@ static int apple_pmu_rtc_validate_alarm(struct apple_pmu_rtc *rtc, u64 comparato
 	 * comparator at max_delay + 1 on a sub-second-offset PMU needs the
 	 * offset to check against read_time() + max_delay.
 	 */
-	if (rtc->hw->offset_in_seconds || delta > (u64)rtc->hw->max_delay + 1)
+	if (rtc->hw->offset_in_seconds || delta > (u64)max_delay + 1)
 		return -ERANGE;
-	if (epoch) {
-		off = *epoch;
-	} else {
-		error = apple_pmu_rtc_offset(rtc, &off);
-		if (error)
-			return error;
+	if (!have_off) {
+		if (epoch) {
+			off = *epoch;
+		} else {
+			error = apple_pmu_rtc_offset(rtc, &off);
+			if (error)
+				return error;
+		}
+		alarm_sec = (s64)comparator + (off >> APPLE_PMU_RTC_HZ_SHIFT);
 	}
 	now = ((s64)counter + off) >> APPLE_PMU_RTC_HZ_SHIFT;
-	alarm_sec = (s64)comparator + (off >> APPLE_PMU_RTC_HZ_SHIFT);
-	if (alarm_sec - now > rtc->hw->max_delay)
+	if (alarm_sec - now > max_delay)
 		return -ERANGE;
 	return 0;
 }
@@ -477,9 +513,12 @@ static int apple_pmu_rtc_prepare(struct device *dev)
 	/*
 	 * A firmware-driven suspend programs the wake sources itself, and the
 	 * alarm stays armed in the PMU, which stays powered. Only a sleep state
-	 * without either has no way to bring the alarm back.
+	 * without either has no way to bring the alarm back. Hibernation has no
+	 * suspend target: the machine wakes from it by a cold boot, which needs
+	 * nothing from the alarm.
 	 */
-	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE && !pm_suspend_via_firmware())
+	if (pm_suspend_target_state != PM_SUSPEND_ON &&
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE && !pm_suspend_via_firmware())
 		return -EBUSY;
 	return 0;
 }

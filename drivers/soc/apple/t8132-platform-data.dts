@@ -46,37 +46,37 @@
 	status = "okay";
 };
 
-/* The J713's ACIO power states: every other board keeps its own (or none). */
+/* The M4 Airs' (J713, J715) ACIO power states: every other board keeps its own (or none). */
 &ps_atc0_pcie {
-	apple,policy-machine = "apple,j713";
+	apple,policy-machine = "apple,j713", "apple,j715";
 };
 
 &ps_atc1_pcie {
-	apple,policy-machine = "apple,j713";
+	apple,policy-machine = "apple,j713", "apple,j715";
 };
 
 &ps_atc0_cio {
-	apple,policy-machine = "apple,j713";
+	apple,policy-machine = "apple,j713", "apple,j715";
 };
 
 &ps_atc0_cio_pcie {
-	apple,policy-machine = "apple,j713";
+	apple,policy-machine = "apple,j713", "apple,j715";
 };
 
 &ps_atc0_cio_usb {
-	apple,policy-machine = "apple,j713";
+	apple,policy-machine = "apple,j713", "apple,j715";
 };
 
 &ps_atc1_cio {
-	apple,policy-machine = "apple,j713";
+	apple,policy-machine = "apple,j713", "apple,j715";
 };
 
 &ps_atc1_cio_pcie {
-	apple,policy-machine = "apple,j713";
+	apple,policy-machine = "apple,j713", "apple,j715";
 };
 
 &ps_atc1_cio_usb {
-	apple,policy-machine = "apple,j713";
+	apple,policy-machine = "apple,j713", "apple,j715";
 };
 
 &mcc {

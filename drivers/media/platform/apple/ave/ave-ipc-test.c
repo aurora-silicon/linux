@@ -1221,6 +1221,100 @@ static void ave_ipc_test_smalloc_window_cap(struct kunit *test)
 	t_canary_intact(test, ave);
 }
 
+/*
+ * ave_ipc_submit() must validate minimum header length and alignment before
+ * reading wire_id from ave->ipc.cpu + off; otherwise len < 2 at the end of
+ * the IPC window reads past ipc.size and proceeds to fw_state checks.
+ */
+static void ave_ipc_test_submit_short_len_no_oob(struct kunit *test)
+{
+	struct ave_dev *ave;
+	struct t_ipc ti;
+
+	t_ipc_init(test, &ti, &ave_layout_6070_11_1,
+		   ave_layout_6070_11_1.abi->transport->process_offset);
+	ave = ti.ave;
+	ave->fw_state = AVE_FW_BROKEN;
+	mutex_init(&ave->hw_lock);
+	mutex_lock(&ave->hw_lock);
+	/* AVE_BUF_PROC(0) starts at ipc.size: len == 0 must not read past window. */
+	KUNIT_EXPECT_EQ(test, ave_ipc_submit(ave, AVE_BUF_PROC(0), 0, 0, false), -EINVAL);
+	mutex_unlock(&ave->hw_lock);
+
+	t_ipc_init(test, &ti, &ave_layout_6070_11_1,
+		   ave_layout_6070_11_1.abi->transport->process_offset + 1);
+	ave = ti.ave;
+	ave->fw_state = AVE_FW_BROKEN;
+	mutex_init(&ave->hw_lock);
+	mutex_lock(&ave->hw_lock);
+	KUNIT_EXPECT_EQ(test, ave_ipc_submit(ave, AVE_BUF_PROC(0), 1, 0, false), -EINVAL);
+	mutex_unlock(&ave->hw_lock);
+
+	t_ipc_init(test, &ti, &ave_layout_6070_11_1,
+		   ave_layout_6070_11_1.abi->transport->process_offset + 0x40);
+	ave = ti.ave;
+	ave->fw_state = AVE_FW_BROKEN;
+	mutex_init(&ave->hw_lock);
+	mutex_lock(&ave->hw_lock);
+	KUNIT_EXPECT_EQ(test, ave_ipc_submit(ave, AVE_BUF_PROC(0), 2, 0, false), -EINVAL);
+	mutex_unlock(&ave->hw_lock);
+}
+
+/*
+ * ave_ipc_negotiate() clears the channel, handshake, and shared areas: it
+ * must refuse an IPC window smaller than AVE_IPC_SHARED_OFF + AVE_IPC_SHARED_BYTES
+ * before touching the mailbox or writing past ipc.size.
+ */
+static void ave_ipc_test_negotiate_short_window(struct kunit *test)
+{
+	struct t_ipc ti;
+
+	/* 4 KiB short of the shared area end: overflow lands inside the 16 KiB canary. */
+	t_ipc_init(test, &ti, &ave_layout_6070_11_1,
+		   AVE_IPC_SHARED_OFF + AVE_IPC_SHARED_BYTES - SZ_4K);
+	ti.ave->ipc.dma = T_FW_BASE;
+	KUNIT_EXPECT_EQ(test, ave_ipc_negotiate(ti.ave, ti.t->hello), -EINVAL);
+	KUNIT_EXPECT_EQ(test, readl(ti.ave->mbox + AVE_MBOX_DOORBELL), 0U);
+	t_canary_intact(test, ti.ave);
+}
+
+/* Rejected IPC window replies must not overwrite ave->ipc_fw_base. */
+static void ave_ipc_test_negotiate_bad_base_preserves_state(struct kunit *test)
+{
+	static const u64 bad[] = {
+		0, T_FW_BASE + SZ_4K, 0xffffffffffffc000ULL,
+	};
+	struct t_ipc ti;
+
+	t_ipc_init(test, &ti, &ave_layout_6070_11_1, T_IPC_BYTES);
+	for (unsigned int i = 0; i < ARRAY_SIZE(bad); i++) {
+		ti.ave->ipc_fw_base = T_FW_BASE;
+		ti.ave->ipc.dma = bad[i];
+		KUNIT_EXPECT_EQ(test, ave_ipc_negotiate(ti.ave, ti.t->hello), -EPROTO);
+		KUNIT_EXPECT_EQ_MSG(test, ti.ave->ipc_fw_base, T_FW_BASE,
+				    "bad base %#llx clobbered ipc_fw_base", bad[i]);
+	}
+}
+
+/* A zero-length firmware message at command_offset still overlaps the command area. */
+static void ave_ipc_test_poll_msg_zero_len_cmd_area(struct kunit *test)
+{
+	struct ave_dev *ave;
+	struct t_ipc ti;
+	u64 bad_addr;
+	__le64 *slot;
+
+	t_ipc_init(test, &ti, &ave_layout_9003_78_0, T_IPC_BYTES);
+	ave = ti.ave;
+	t_rings(ave);
+	bad_addr = T_FW_BASE + ti.t->command_offset;
+	t_fw_post(ave, AVE_RING_T2H, 0, bad_addr, 0);
+	KUNIT_EXPECT_EQ(test, ave_ipc_poll_once(ave), -EPROTO);
+	slot = t_slot(ave, &ave->ring[AVE_RING_T2H], 0);
+	KUNIT_EXPECT_EQ(test, le64_to_cpu(slot[0]), bad_addr);
+	t_canary_intact(test, ave);
+}
+
 static struct kunit_case ave_ipc_test_cases[] = {
 	KUNIT_CASE(ave_ipc_test_hello_9003),
 	KUNIT_CASE(ave_ipc_test_negotiate_bad_hello),
@@ -1245,6 +1339,10 @@ static struct kunit_case ave_ipc_test_cases[] = {
 	KUNIT_CASE(ave_ipc_test_ring_len_high_bits),
 	KUNIT_CASE(ave_ipc_test_channels_unknown_overlap_and_rollback),
 	KUNIT_CASE(ave_ipc_test_smalloc_window_cap),
+	KUNIT_CASE(ave_ipc_test_submit_short_len_no_oob),
+	KUNIT_CASE(ave_ipc_test_negotiate_short_window),
+	KUNIT_CASE(ave_ipc_test_negotiate_bad_base_preserves_state),
+	KUNIT_CASE(ave_ipc_test_poll_msg_zero_len_cmd_area),
 	{}
 };
 

@@ -1490,6 +1490,161 @@ static void z2_read_packet_serializes_concurrent_irq(struct kunit *test)
 	KUNIT_EXPECT_GE(test, ctx->nxfers, 3);
 }
 
+static void z2_parse_negative_orientation(struct kunit *test)
+{
+	struct z2_test_ctx *ctx = z2_test_setup(test, &z2_test_cfg_plain);
+	static const struct {
+		u16 wire;
+		s32 expected;
+	} cases[] = {
+		{ 0xffff, -1 },
+		{ 0xf000, -4096 },
+		{ 0x8000, S16_MIN },
+		{ 0x7fff, S16_MAX },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct z2_test_finger f = {
+			.key = i + 1,
+			.state = APPLE_Z2_TOUCH_STARTED,
+			.x = 100 + i,
+			.y = 50 + i,
+			.orientation = cases[i].wire,
+		};
+		int slot;
+
+		z2_test_clear_log(ctx);
+		z2_test_put_finger(ctx, 0, &f);
+		z2_test_parse(ctx, 1, z2_test_msg_len(1));
+
+		slot = z2_test_slot_of(ctx, f.key);
+		KUNIT_ASSERT_GE(test, slot, 0);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    z2_test_slot_abs(ctx, slot,
+						     ABS_MT_ORIENTATION),
+				    cases[i].expected,
+				    "wire orientation %#x", cases[i].wire);
+		KUNIT_EXPECT_TRUE_MSG(test,
+				      z2_test_has_event(ctx, EV_ABS,
+							ABS_MT_ORIENTATION,
+							cases[i].expected),
+				      "wire orientation %#x", cases[i].wire);
+	}
+}
+
+static void z2_fw_cal_blob_unaligned_odd(struct kunit *test)
+{
+	static const u8 cal5[] = { 0x11, 0x22, 0x33, 0x44, 0x55 };
+	static const u8 expected5[] = {
+		0x01, 0x30,			/* blob command */
+		0x02, 0x00,			/* 2 x 32-bit words */
+		0x56, 0x34, 0x12, 0x00,		/* address */
+		0x9e, 0x00,			/* header checksum */
+		0x00, 0x00,			/* header padding */
+		0x11, 0x22, 0x33, 0x44, 0x55, 0x00, 0x00, 0x00,
+		0xff, 0x00, 0x00, 0x00,		/* data checksum */
+	};
+	static const struct z2_test_cfg cfg5 = {
+		.size_x = 2000,
+		.size_y = 600,
+		.cal = cal5,
+		.cal_len = sizeof(cal5),
+	};
+	struct z2_test_ctx *ctx = z2_test_setup(test, &cfg5);
+	size_t size = 0;
+	const u8 *blob;
+
+	/* Odd calibration length: must pad to 4 bytes and pass 16-bit SPI upload. */
+	blob = apple_z2_build_cal_blob(&ctx->z2, 0x00123456, &size);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, blob);
+	KUNIT_EXPECT_EQ(test, size, sizeof(expected5));
+	if (size == sizeof(expected5))
+		KUNIT_EXPECT_MEMEQ(test, blob, expected5, size);
+	kfree(blob);
+
+	KUNIT_EXPECT_EQ(test, z2_test_upload(ctx, "apple-z2-kunit/good.bin"),
+			0);
+	if (ctx->nxfers >= 6)
+		z2_test_expect_blob(test, ctx, 4, expected5,
+				    sizeof(expected5), 16);
+}
+
+static void z2_fw_cal_blob_unaligned_even(struct kunit *test)
+{
+	static const u8 cal6[] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 };
+	static const u8 expected6[] = {
+		0x01, 0x30,
+		0x02, 0x00,
+		0x56, 0x34, 0x12, 0x00,
+		0x9e, 0x00,
+		0x00, 0x00,
+		0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x00, 0x00,
+		0x15, 0x00, 0x00, 0x00,
+	};
+	static const struct z2_test_cfg cfg6 = {
+		.size_x = 2000,
+		.size_y = 600,
+		.cal = cal6,
+		.cal_len = sizeof(cal6),
+	};
+	struct z2_test_ctx *ctx = z2_test_setup(test, &cfg6);
+	size_t size = 0;
+	const u8 *blob;
+
+	/* Even non-4-byte-aligned length: must still pad payload and checksum. */
+	blob = apple_z2_build_cal_blob(&ctx->z2, 0x00123456, &size);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, blob);
+	KUNIT_EXPECT_EQ(test, size, sizeof(expected6));
+	if (size == sizeof(expected6))
+		KUNIT_EXPECT_MEMEQ(test, blob, expected6, size);
+	kfree(blob);
+}
+
+struct z2_test_oversize_case {
+	const char *name;
+	size_t len;
+};
+
+static void z2_test_oversize_desc(const struct z2_test_oversize_case *c,
+				  char *desc)
+{
+	strscpy(desc, c->name, KUNIT_PARAM_DESC_SIZE);
+}
+
+static const struct z2_test_oversize_case z2_test_cal_oversize[] = {
+	{ "max-plus-1", (size_t)U16_MAX * 4 + 1 },
+	{ "max-plus-4", (size_t)U16_MAX * 4 + 4 },
+};
+
+KUNIT_ARRAY_PARAM(z2_cal_oversize, z2_test_cal_oversize, z2_test_oversize_desc);
+
+static void z2_fw_cal_blob_oversize(struct kunit *test)
+{
+	const struct z2_test_oversize_case *c = test->param_value;
+	struct z2_test_cfg cfg = {
+		.size_x = 2000,
+		.size_y = 600,
+		.cal_len = c->len,
+	};
+	struct z2_test_ctx *ctx;
+	u8 *big;
+	size_t size = 0;
+	const u8 *blob;
+
+	big = kunit_kzalloc(test, c->len, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, big);
+	cfg.cal = big;
+
+	ctx = z2_test_setup(test, &cfg);
+	blob = apple_z2_build_cal_blob(&ctx->z2, 0x00123456, &size);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(blob));
+	if (IS_ERR(blob))
+		KUNIT_EXPECT_EQ(test, PTR_ERR(blob), -EINVAL);
+	else
+		kfree(blob);
+}
+
 static struct kunit_case apple_z2_test_cases[] = {
 	KUNIT_CASE(z2_parse_raw_layout),
 	KUNIT_CASE(z2_parse_touch_move_release),
@@ -1522,6 +1677,10 @@ static struct kunit_case apple_z2_test_cases[] = {
 	KUNIT_CASE(z2_boot_timeout_cleans_up),
 	KUNIT_CASE(z2_shutdown_after_failed_boot_balanced),
 	KUNIT_CASE(z2_read_packet_serializes_concurrent_irq),
+	KUNIT_CASE(z2_parse_negative_orientation),
+	KUNIT_CASE(z2_fw_cal_blob_unaligned_odd),
+	KUNIT_CASE(z2_fw_cal_blob_unaligned_even),
+	KUNIT_CASE_PARAM(z2_fw_cal_blob_oversize, z2_cal_oversize_gen_params),
 	{}
 };
 

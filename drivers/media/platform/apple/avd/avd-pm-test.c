@@ -2,6 +2,7 @@
 #include <kunit/device.h>
 #include <kunit/test.h>
 #include <linux/io.h>
+#include <linux/pm_runtime.h>
 
 #include "avd.h"
 #include "avd-regs.h"
@@ -15,9 +16,11 @@ struct avd_pm_test {
 	unsigned int unmap_step;
 	unsigned int boot_step;
 	unsigned int shutdown_step;
+	unsigned int quiesce_step;
 	unsigned int resubmit_step;
 	unsigned int perf_put_step;
 	unsigned int shutdowns;
+	unsigned int quiesces;
 	unsigned int submissions;
 	unsigned int perf_gets;
 	unsigned int perf_puts;
@@ -107,6 +110,14 @@ static void avd_pm_test_shutdown(struct avd_dev *avd)
 	fixture->shutdowns++;
 }
 
+static void avd_pm_test_quiesce(struct avd_dev *avd)
+{
+	struct avd_pm_test *fixture = avd_pm_fixture(avd);
+
+	fixture->quiesce_step = ++fixture->step;
+	fixture->quiesces++;
+}
+
 static int avd_pm_test_suspend(struct avd_dev *avd)
 {
 	struct avd_pm_test *fixture = avd_pm_fixture(avd);
@@ -156,10 +167,15 @@ static const struct avd_backend_ops avd_pm_test_backend = {
 	.name = "test",
 	.boot = avd_pm_test_boot,
 	.shutdown = avd_pm_test_shutdown,
+	.quiesce = avd_pm_test_quiesce,
 	.submit = avd_pm_test_submit,
 	.suspend = avd_pm_test_suspend,
 	.resume = avd_pm_backend_resume,
 };
+
+static void avd_pm_test_queue_noop(struct work_struct *work)
+{
+}
 
 static int avd_pm_test_init(struct kunit *test)
 {
@@ -169,10 +185,118 @@ static int avd_pm_test_init(struct kunit *test)
 	if (!fixture)
 		return -ENOMEM;
 	test->priv = fixture;
+	INIT_DELAYED_WORK(&fixture->avd.queue_work, avd_pm_test_queue_noop);
 	avd_pm_init(&fixture->avd, &avd_pm_test_backend, &avd_pm_test_queue);
 	INIT_LIST_HEAD(&fixture->unmap.node);
 	fixture->unmap.unmap = avd_pm_test_unmap;
 	return 0;
+}
+
+static int avd_pm_test_fail_resume(struct device *dev)
+{
+	return -EIO;
+}
+
+static const struct dev_pm_ops avd_pm_test_fail_resume_ops = {
+	RUNTIME_PM_OPS(NULL, avd_pm_test_fail_resume, NULL)
+};
+
+static void avd_pm_test_runtime_device(struct kunit *test,
+				       const struct dev_pm_ops *pm_ops)
+{
+	struct avd_pm_test *fixture = test->priv;
+	struct avd_dev *avd = &fixture->avd;
+	struct device_driver *drv;
+
+	if (!IS_ENABLED(CONFIG_PM))
+		kunit_skip(test, "requires runtime PM");
+
+	drv = kunit_driver_create(test, "avd-pm-disable");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, drv);
+	drv->pm = pm_ops;
+	avd->dev = kunit_device_register_with_driver(test, "decoder", drv);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+	KUNIT_ASSERT_PTR_EQ(test, avd->dev->driver, drv);
+	dev_set_drvdata(avd->dev, avd);
+	KUNIT_ASSERT_EQ(test, avd_queue_init(avd), 0);
+	avd_pm_enable(avd);
+}
+
+static void avd_pm_disable_forbidden_test(struct kunit *test)
+{
+	struct avd_pm_test *fixture = test->priv;
+	struct avd_dev *avd = &fixture->avd;
+
+	avd_pm_test_runtime_device(test, &avd_pm_ops);
+	avd_pm_test_enable_perf(avd);
+	avd_pm_unmap(avd, &fixture->unmap);
+	pm_runtime_forbid(avd->dev);
+	KUNIT_EXPECT_TRUE(test, fixture->unmapped_active);
+	KUNIT_EXPECT_TRUE(test, avd->pm.dart_active);
+	avd_pm_perf_frame_start(avd, fixture, 5120, 2880, 1, 1);
+	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_EQ(test, fixture->shutdowns, 0U);
+
+	avd_pm_disable(avd);
+	KUNIT_EXPECT_EQ(test, fixture->shutdowns, 1U);
+	KUNIT_EXPECT_LT(test, fixture->shutdown_step, fixture->perf_put_step);
+	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_FALSE(test, avd->pm.dart_active);
+	KUNIT_EXPECT_TRUE(test, list_empty(&avd->pm.deferred_unmaps));
+	KUNIT_EXPECT_TRUE(test, pm_runtime_status_suspended(avd->dev));
+	KUNIT_EXPECT_FALSE(test, pm_runtime_enabled(avd->dev));
+	pm_runtime_allow(avd->dev);
+}
+
+static void avd_pm_disable_suspended_test(struct kunit *test)
+{
+	struct avd_pm_test *fixture = test->priv;
+	struct avd_dev *avd = &fixture->avd;
+
+	avd_pm_test_runtime_device(test, &avd_pm_ops);
+	KUNIT_EXPECT_EQ(test, pm_runtime_resume_and_get(avd->dev), 0);
+	KUNIT_EXPECT_EQ(test, pm_runtime_put_sync_suspend(avd->dev), 0);
+	KUNIT_EXPECT_EQ(test, fixture->shutdowns, 1U);
+	KUNIT_EXPECT_TRUE(test, pm_runtime_suspended(avd->dev));
+
+	avd_pm_disable(avd);
+	KUNIT_EXPECT_EQ(test, fixture->shutdowns, 1U);
+	KUNIT_EXPECT_FALSE(test, avd->pm.dart_active);
+	KUNIT_EXPECT_FALSE(test, pm_runtime_enabled(avd->dev));
+}
+
+static void avd_pm_disable_suspend_failure_test(struct kunit *test)
+{
+	struct avd_pm_test *fixture = test->priv;
+	struct avd_dev *avd = &fixture->avd;
+
+	avd_pm_test_runtime_device(test, &avd_pm_ops);
+	/* A final resume drains mappings queued while the decoder was idle. */
+	avd_pm_unmap(avd, &fixture->unmap);
+	fixture->suspend_error = -EBUSY;
+	avd_pm_disable(avd);
+	KUNIT_EXPECT_TRUE(test, fixture->unmapped_active);
+	KUNIT_EXPECT_TRUE(test, list_empty(&avd->pm.deferred_unmaps));
+	KUNIT_EXPECT_EQ(test, fixture->shutdowns, 1U);
+	KUNIT_EXPECT_FALSE(test, avd->pm.dart_active);
+	KUNIT_EXPECT_FALSE(test, pm_runtime_enabled(avd->dev));
+}
+
+static void avd_pm_disable_resume_failure_test(struct kunit *test)
+{
+	struct avd_pm_test *fixture = test->priv;
+	struct avd_dev *avd = &fixture->avd;
+
+	/* Fail runtime resume before avd_pm_power_on() activates DART. */
+	avd_pm_test_runtime_device(test, &avd_pm_test_fail_resume_ops);
+	avd_pm_unmap(avd, &fixture->unmap);
+	avd_pm_disable(avd);
+	KUNIT_EXPECT_EQ(test, fixture->unmap_step, 0U);
+	KUNIT_EXPECT_FALSE(test, fixture->unmapped_active);
+	KUNIT_EXPECT_EQ(test, fixture->shutdowns, 0U);
+	KUNIT_EXPECT_FALSE(test, avd->pm.dart_active);
+	KUNIT_EXPECT_TRUE(test, list_empty(&avd->pm.deferred_unmaps));
+	KUNIT_EXPECT_FALSE(test, pm_runtime_enabled(avd->dev));
 }
 
 static void avd_pm_suspend_gate_test(struct kunit *test)
@@ -491,9 +615,18 @@ static void avd_pm_perf_large_frame_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 1U);
 
-	/* Idle releases asynchronously so inter-frame gaps reuse autosuspend. */
+	/* Idle within the hold window retains the floor and arms delayed release. */
 	avd_pm_perf_idle(avd);
+	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&avd->pm.perf_release_work));
+	KUNIT_EXPECT_EQ(test, fixture->perf_puts, 0U);
+
+	/* Once the deadline elapses without new frames, delayed release drops it. */
+	avd_pm_test_now_ns += AVD_PERF_HOLD_MS * NSEC_PER_MSEC;
+	flush_delayed_work(&avd->pm.perf_release_work);
 	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&avd->pm.perf_release_work));
+	KUNIT_EXPECT_EQ(test, avd->pm.perf_hold_until_ns, 0ULL);
 	KUNIT_EXPECT_EQ(test, fixture->perf_puts, 1U);
 	KUNIT_EXPECT_EQ(test, fixture->perf_sync_puts, 0U);
 
@@ -589,7 +722,64 @@ static void avd_pm_perf_concurrency_and_backlog_test(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
 	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 3U);
 	avd_pm_perf_idle(avd);
+	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&avd->pm.perf_release_work));
+	/* New frame cancels pending delayed release and keeps the floor held. */
+	avd_pm_test_now_ns += 10ULL * NSEC_PER_MSEC;
+	avd_pm_perf_frame_start(avd, &stream_a, 1920, 1088,
+				AVD_PERF_INFLIGHT_HIGH, 1);
+	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&avd->pm.perf_release_work));
+	avd_pm_perf_idle(avd);
+	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&avd->pm.perf_release_work));
+	avd_pm_test_now_ns += AVD_PERF_HOLD_MS * NSEC_PER_MSEC;
+	flush_delayed_work(&avd->pm.perf_release_work);
 	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&avd->pm.perf_release_work));
+	KUNIT_EXPECT_EQ(test, fixture->perf_puts, 3U);
+	KUNIT_EXPECT_EQ(test, fixture->perf_sync_puts, 2U);
+}
+
+static void avd_pm_perf_idle_hold_release_test(struct kunit *test)
+{
+	struct avd_pm_test *fixture = test->priv;
+	struct avd_dev *avd = &fixture->avd;
+	int stream_a = 0;
+
+	avd_pm_test_enable_perf(avd);
+
+	/*
+	 * Model decoder power/control=on: one 5K frame retires after 5 ms and
+	 * nothing else is submitted, so neither a new frame nor perf_suspend()
+	 * ever runs. The delayed release must drop the perf reference once the
+	 * hold window expires.
+	 */
+	avd_pm_perf_frame_start(avd, &stream_a, 5120, 2880, 1, 1);
+	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_EQ(test, fixture->perf_gets, 1U);
+
+	avd_pm_test_now_ns += 5ULL * NSEC_PER_MSEC;
+	avd_pm_perf_idle(avd);
+	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&avd->pm.perf_release_work));
+	KUNIT_EXPECT_EQ(test, fixture->perf_puts, 0U);
+
+	/* Early wakeup inside the hold window re-arms without releasing. */
+	avd_pm_test_now_ns += 100ULL * NSEC_PER_MSEC;
+	flush_delayed_work(&avd->pm.perf_release_work);
+	KUNIT_EXPECT_TRUE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&avd->pm.perf_release_work));
+	KUNIT_EXPECT_EQ(test, fixture->perf_puts, 0U);
+
+	/* Expiry releases the perf reference with no second idle or suspend. */
+	avd_pm_test_now_ns += AVD_PERF_HOLD_MS * NSEC_PER_MSEC;
+	flush_delayed_work(&avd->pm.perf_release_work);
+	KUNIT_EXPECT_FALSE(test, avd->pm.perf_held);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&avd->pm.perf_release_work));
+	KUNIT_EXPECT_EQ(test, avd->pm.perf_hold_until_ns, 0ULL);
+	KUNIT_EXPECT_EQ(test, fixture->perf_puts, 1U);
+	KUNIT_EXPECT_EQ(test, fixture->perf_sync_puts, 0U);
 }
 
 static void avd_pm_perf_clock_and_gap_reset_test(struct kunit *test)
@@ -713,12 +903,35 @@ static void avd_pm_test_exit(struct kunit *test)
 {
 	struct avd_pm_test *fixture = test->priv;
 
+	cancel_delayed_work_sync(&fixture->avd.pm.perf_release_work);
 	if (fixture->queue_initialized)
 		cancel_delayed_work_sync(&fixture->avd.queue_work);
 }
 
+static void avd_pm_disable_quiesces_backend_test(struct kunit *test)
+{
+	struct avd_pm_test *fixture = test->priv;
+	struct avd_dev *avd = &fixture->avd;
+
+	avd_pm_test_runtime_device(test, &avd_pm_ops);
+	avd->pm.irq = -1;
+	pm_runtime_forbid(avd->dev);
+	KUNIT_EXPECT_TRUE(test, avd->pm.dart_active);
+
+	avd_pm_disable(avd);
+	KUNIT_EXPECT_EQ(test, fixture->shutdowns, 1U);
+	KUNIT_EXPECT_EQ(test, fixture->quiesces, 1U);
+	KUNIT_EXPECT_LT(test, fixture->shutdown_step, fixture->quiesce_step);
+	pm_runtime_allow(avd->dev);
+}
+
 static struct kunit_case avd_pm_test_cases[] = {
 	KUNIT_CASE(avd_pm_suspend_gate_test),
+	KUNIT_CASE(avd_pm_disable_forbidden_test),
+	KUNIT_CASE(avd_pm_disable_suspended_test),
+	KUNIT_CASE(avd_pm_disable_suspend_failure_test),
+	KUNIT_CASE(avd_pm_disable_resume_failure_test),
+	KUNIT_CASE(avd_pm_disable_quiesces_backend_test),
 	KUNIT_CASE(avd_pm_resume_order_test),
 	KUNIT_CASE(avd_pm_resume_failure_test),
 	KUNIT_CASE(avd_pm_suspend_failure_test),
@@ -733,6 +946,7 @@ static struct kunit_case avd_pm_test_cases[] = {
 	KUNIT_CASE(avd_pm_perf_large_frame_test),
 	KUNIT_CASE(avd_pm_perf_rate_hysteresis_test),
 	KUNIT_CASE(avd_pm_perf_concurrency_and_backlog_test),
+	KUNIT_CASE(avd_pm_perf_idle_hold_release_test),
 	KUNIT_CASE(avd_pm_perf_clock_and_gap_reset_test),
 	KUNIT_CASE(avd_pm_perf_failed_park_and_recover_test),
 	KUNIT_CASE(avd_pm_perf_error_handling_test),

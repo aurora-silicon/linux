@@ -14,7 +14,8 @@
 //! consumes those rings (the firmware waits for space in them) and retires completed commands.
 //! Completion follows the queue's retired position, which the firmware advances in order. There
 //! is a delayed service run while waiting for firmware to free a pool slot or make room on
-//! a submission or device-control ring. These changes need not generate a notification.
+//! a submission or device-control ring, or when a service pass leaves compute commands
+//! outstanding. These changes need not generate a notification.
 
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -229,6 +230,62 @@ fn pmgr_gpu_busy_put() {
     #[cfg(any(CONFIG_APPLE_PMGR_MISC = "y", all(CONFIG_APPLE_PMGR_MISC = "m", MODULE)))]
     // SAFETY: Matches `pmgr_gpu_busy_get`.
     unsafe { apple_pmgr_gpu_busy_put() };
+}
+
+extern "C" {
+    fn asahi_clpc_gpu_get(dev: *mut core::ffi::c_void, out: *mut *mut core::ffi::c_void)
+        -> core::ffi::c_int;
+    fn asahi_clpc_gpu_set_active(gpu: *mut core::ffi::c_void, active: bool);
+    fn asahi_clpc_gpu_power_cap_level(gpu: *mut core::ffi::c_void,
+                                      max_level: *mut core::ffi::c_uint) -> core::ffi::c_uint;
+    fn asahi_clpc_gpu_put(gpu: *mut core::ffi::c_void);
+}
+
+/// The DT-selected CLPC's low-power GPU cap (`apple,clpc`), when the GPU node names one and it
+/// offers the cap (`apple,low-power-gpu-cap` with a Low Power mode ceiling). The runtime reports
+/// when work is in flight, which is when the cap may step down, and holds the firmware's
+/// performance ceiling at the cap's level (`g14_v27_2_abi::clpc_ceiling`).
+struct ClpcCap(core::ptr::NonNull<core::ffi::c_void>);
+
+// SAFETY: the provider's leaf spinlock and READ_ONCE/WRITE_ONCE serialize every access; the
+// reference has its own lifetime, independent of the provider device.
+unsafe impl Send for ClpcCap {}
+// SAFETY: as above; shared access never changes the reference's lifetime.
+unsafe impl Sync for ClpcCap {}
+
+impl ClpcCap {
+    /// The cap, `None` without one, or `EPROBE_DEFER` while its provider has not probed.
+    fn get(dev: &device::Device) -> Result<Option<Self>> {
+        let mut out = core::ptr::null_mut();
+        // SAFETY: a live platform device and a writable result; C returns an owned reference,
+        // or NULL when the GPU has no CLPC cap.
+        let ret = unsafe { asahi_clpc_gpu_get(dev.as_raw().cast(), &mut out) };
+        if ret == ENODEV.to_errno() {
+            return Ok(None);
+        }
+        kernel::error::to_result(ret)?;
+        Ok(core::ptr::NonNull::new(out).map(Self))
+    }
+
+    fn set_active(&self, active: bool) {
+        // SAFETY: the reference returned by get is live until Drop.
+        unsafe { asahi_clpc_gpu_set_active(self.0.as_ptr(), active) };
+    }
+
+    /// The cap's reduction level and its maximum (0 when uncapped).
+    fn level(&self) -> (u32, u32) {
+        let mut max_level: core::ffi::c_uint = 0;
+        // SAFETY: the reference is live and `max_level` is writable.
+        let level = unsafe { asahi_clpc_gpu_power_cap_level(self.0.as_ptr(), &mut max_level) };
+        (level, max_level)
+    }
+}
+
+impl Drop for ClpcCap {
+    fn drop(&mut self) {
+        // SAFETY: releases exactly the reference returned by get (clearing its activity).
+        unsafe { asahi_clpc_gpu_put(self.0.as_ptr()) };
+    }
 }
 
 /// The ASC control page and Fender operating-point page, kept mapped until the firmware is stopped.
@@ -599,14 +656,16 @@ pub(crate) struct Started<'a> {
     pub(crate) resources: crate::regs::Resources<'a>,
 }
 
-/// The 27.2 record layout of the GPU family. G13G and G14G share one; G14X (the
-/// multi-cluster G14S) has its own.
+/// The 27.2 record layout of the GPU family. G13 and G14G share one; G14X (the
+/// multi-cluster G14S, G14C and G14D) has its own.
 pub(crate) fn family_layout(cfg: &hw::HwConfig) -> Result<&'static g14_v27_2_abi::Layout> {
     match (cfg.gpu_gen, cfg.gpu_variant) {
         (hw::GpuGen::G13, _) | (hw::GpuGen::G14, hw::GpuVariant::G) => {
             Ok(&g14_v27_2_abi::LAYOUT_G14G)
         }
-        (hw::GpuGen::G14, hw::GpuVariant::S) => Ok(&g14_v27_2_abi::LAYOUT_G14X),
+        (hw::GpuGen::G14, hw::GpuVariant::S | hw::GpuVariant::C | hw::GpuVariant::D) => {
+            Ok(&g14_v27_2_abi::LAYOUT_G14X)
+        }
         _ => Err(ENODEV),
     }
 }
@@ -627,6 +686,8 @@ pub(crate) fn start<'a>(
         set_gpu_auto_pm(dev, false),
         EOPNOTSUPP,
     )?;
+    // Before anything the firmware could reach: a CLPC that has not probed defers the GPU.
+    let clpc = ClpcCap::get(dev)?;
     let geometry = mmu::UatGeometry { ias: cfg.uat_ias, oas: cfg.uat_oas };
     let mut window = mmu::FirmwareWindow::reserve(dev, geometry)?;
     let sgx = pdev.resource_by_name(c"sgx").ok_or(EINVAL)?;
@@ -657,6 +718,7 @@ pub(crate) fn start<'a>(
     let board = gpu::BoardV27_2 {
         sgx: sgx.start(), sgx_size: sgx.size(), copy_bytes, chip, layout,
         id_unk18: resources.id_unk18(),
+        id_clusters: resources.id_clusters(),
     };
 
     // SAFETY: the mask is the UAT's physical width.
@@ -738,6 +800,7 @@ pub(crate) fn start<'a>(
     graph.kernel_uat().attach_firmware_window(window);
     let backend = Backend::start(
         &drm, dev, notify, peer, root, graph, pool, asc, fault, cfg, idle_off_allowed, auto_pm,
+        clpc,
     )?;
     Ok(Started { backend, drm, binding, resources })
 }
@@ -780,6 +843,8 @@ enum FragmentFlight {
 
 struct RenderFlight {
     packet: Arc<Packet>,
+    /// The render's command index in its packet, for its retirement stamps.
+    index: usize,
     last: bool,
     bind: mmu::VmBind,
     scene: render::Prep,
@@ -828,6 +893,61 @@ impl From<kernel::alloc::AllocError> for PublishError {
     }
 }
 
+/// The kernel's render stamp page: one start/end pair per command pool slot
+/// (`g14_v27_2_abi::render_stamp_pair`), in the firmware timestamp aperture like every user
+/// timestamp buffer. A render stage with user stamps has its Timestamp operations write here
+/// instead of the user destinations; the host copies the pair to the destinations once the
+/// whole render (tiler and fragment, with their end-of-render work) has retired and before its
+/// fence can signal (`Runtime::publish_render_stamps`). A stamp of the user's buffer then
+/// means "retired", which userspace uses as occlusion query availability.
+struct RenderStamps {
+    buffer: crate::timestamp::Buffer,
+    iova: u64,
+}
+
+const _: () = assert!(POOL_SLOTS * g14_v27_2_abi::RENDER_STAMP_PAIR <= RenderStamps::BYTES);
+
+impl RenderStamps {
+    const BYTES: usize = mmu::UAT_PGSZ;
+
+    /// Binds a write-combined kernel page in the aperture: the host reads what the firmware
+    /// wrote without cache maintenance.
+    fn new(drm: &crate::driver::AsahiDrmDevice, graph: &GpuManagerG14V13_5) -> Result<Self> {
+        let bo = gem::new_kernel_object_wc(drm, Self::BYTES)?;
+        let buffer = <GpuManagerG14V13_5 as gpu::Gpu>::map_timestamp_buffer(
+            graph, bo, 0..Self::BYTES, crate::timestamp::WindowPermit::Unrestricted)?;
+        let iova = buffer.firmware_mapping()?.iova();
+        Ok(Self { buffer, iova })
+    }
+
+    /// Pool slot `slot`'s pair, cleared, for a command about to be encoded in that slot.
+    fn take(&self, slot: usize) -> Result<[u64; 2]> {
+        let pair = g14_v27_2_abi::render_stamp_pair(self.iova, slot, POOL_SLOTS).ok_or(EINVAL)?;
+        for at in pair {
+            let offset = self.buffer.timestamp_offset((at - self.iova) as usize)?;
+            self.buffer.write_timestamp(offset, 0);
+        }
+        Ok(pair)
+    }
+
+    /// What the firmware wrote into pool slot `slot`'s pair.
+    fn read(&self, slot: usize) -> Result<[u64; 2]> {
+        let pair = g14_v27_2_abi::render_stamp_pair(self.iova, slot, POOL_SLOTS).ok_or(EINVAL)?;
+        let mut out = [0; 2];
+        for (value, at) in out.iter_mut().zip(pair) {
+            let offset = self.buffer.timestamp_offset((at - self.iova) as usize)?;
+            *value = self.buffer.read_timestamp(offset).ok_or(EINVAL)?;
+        }
+        Ok(out)
+    }
+}
+
+struct Pending {
+    packet: Arc<Packet>,
+    index: usize,
+    entered: u64,
+}
+
 struct State {
     peer: Peer,
     root: crate::fw::types::GpuObject<RootV27_2>,
@@ -860,7 +980,11 @@ struct State {
     capacity: u32,
     inflight: KVec<Inflight>,
     rendering: KVec<RenderFlight>,
-    pending: KVec<(Arc<Packet>, usize)>,
+    /// Where render Timestamp operations write before retirement publishes them.
+    render_stamps: RenderStamps,
+    pending: KVec<Pending>,
+    /// Monotonic publication turn used to age waiting lower-priority packets in `pending`.
+    turn: u64,
     accepting: bool,
     submitted: u64,
     retired: u64,
@@ -873,6 +997,10 @@ struct State {
     auto_pm: g14_v27_2_abi::AutoPmState,
     /// Set while a PMGR fabric/DCS busy reference is held for active GPU work.
     gpu_busy_held: bool,
+    /// The CLPC low-power GPU cap, told when `gpu_busy_held` changes.
+    clpc: Option<ClpcCap>,
+    /// The performance state the Globals ceilings hold (the top state until the cap lowers it).
+    perf_ceiling: u32,
     /// A fault or timeout the firmware reported (error, named slot), answered by `recover`.
     firmware_error: Option<(Error, i32)>,
     recoveries: u64,
@@ -956,6 +1084,9 @@ impl State {
         if !self.gpu_busy_held {
             pmgr_gpu_busy_get()?;
             self.gpu_busy_held = true;
+            if let Some(clpc) = &self.clpc {
+                clpc.set_active(true);
+            }
         }
         Ok(())
     }
@@ -964,6 +1095,35 @@ impl State {
         if !self.running() && self.gpu_busy_held {
             pmgr_gpu_busy_put();
             self.gpu_busy_held = false;
+            if let Some(clpc) = &self.clpc {
+                clpc.set_active(false);
+            }
+        }
+    }
+
+    /// Holds the Globals performance ceilings at the CLPC low-power GPU cap's level: the top
+    /// state while uncapped (as the root set them), lower as the cap steps down. Writes only
+    /// on a change; without a cap nothing is ever written.
+    fn apply_clpc_cap(&mut self, dev: &device::Device) {
+        let Some(clpc) = &self.clpc else { return; };
+        let (level, max_level) = clpc.level();
+        let top = self.root.top_pstate();
+        let ceiling = g14_v27_2_abi::clpc_ceiling(top, level, max_level).min(top);
+        if ceiling == self.perf_ceiling {
+            return;
+        }
+        match self.root.set_perf_ceiling(ceiling) {
+            Ok(()) => {
+                if (ceiling == top) != (self.perf_ceiling == top) {
+                    dev_info!(dev, "GPU: low-power cap level {}/{}: performance ceiling {} -> {}\n",
+                              level, max_level, self.perf_ceiling, ceiling);
+                } else {
+                    dev_dbg!(dev, "GPU: low-power cap level {}/{}: performance ceiling {} -> {}\n",
+                             level, max_level, self.perf_ceiling, ceiling);
+                }
+                self.perf_ceiling = ceiling;
+            }
+            Err(err) => dev_warn!(dev, "GPU: low-power cap ceiling {} not set: {:?}\n", ceiling, err),
         }
     }
 
@@ -984,14 +1144,54 @@ impl State {
     }
 
     fn pending(&self, packet: &Arc<Packet>) -> bool {
-        self.pending.iter().any(|(current, _)| Arc::ptr_eq(current, packet))
+        self.pending.iter().any(|entry| Arc::ptr_eq(&entry.packet, packet))
+    }
+
+    fn pending_entry_rank(entry: &Pending, turn: u64) -> (u8, u64) {
+        let served = entry.packet.render_queue.as_ref().map_or(0, |q| q.last_served());
+        g14_v27_2_abi::pending_rank(entry.packet.urgency, entry.entered, served, turn)
+    }
+
+    /// Selects the next packet to publish and rotates it to index 0 while preserving the
+    /// submission order of every other queued packet. Keeps index 0 pinned while a multi-command
+    /// packet is partway through publication or waiting for a UAT context slot.
+    fn pick_pending(&mut self) {
+        if self.pending.len() <= 1
+            || self.pending[0].index != 0
+            || self.waiting_bind.is_some()
+        {
+            return;
+        }
+        let turn = self.turn;
+        let mut best = 0;
+        let mut best_rank = Self::pending_entry_rank(&self.pending[0], turn);
+        for (i, entry) in self.pending.iter().enumerate().skip(1) {
+            let rank = Self::pending_entry_rank(entry, turn);
+            if rank < best_rank {
+                best = i;
+                best_rank = rank;
+            }
+        }
+        if best != 0 {
+            self.pending.as_mut_slice()[..=best].rotate_right(1);
+            self.waiting_ring = None;
+        }
+    }
+
+    fn note_served(&mut self, packet: &Packet) {
+        self.turn = self.turn.saturating_add(1);
+        if let Some(queue) = packet.render_queue.as_ref() {
+            queue.note_served(self.turn);
+        }
     }
 
     fn advance_packet(&mut self, last: bool) {
+        let packet = self.pending[0].packet.clone();
+        self.note_served(&packet);
         if last {
             let _ = self.pending.remove(0);
         } else {
-            self.pending[0].1 += 1;
+            self.pending[0].index += 1;
         }
     }
 }
@@ -1072,23 +1272,8 @@ impl Runtime {
         let state = Option::as_mut(&mut *guard).ok_or(ENODEV)?;
         if !self.healthy() { return Err(EIO); }
         if !state.accepting { return Err(ENODEV); }
-        let start = usize::from(
-            state.pending.first().is_some_and(|(_, idx)| *idx != 0)
-                || state.waiting_bind.is_some(),
-        );
-        let at = start
-            + state.pending[start..]
-                .iter()
-                .position(|(p, _)| p.urgency < packet.urgency)
-                .unwrap_or(state.pending.len() - start);
-        state.pending.reserve(1, GFP_KERNEL)?;
-        state
-            .pending
-            .insert_within_capacity(at, (packet, 0))
-            .map_err(|_| ENOMEM)?;
-        if at == 0 {
-            state.waiting_ring = None;
-        }
+        let entered = state.turn;
+        state.pending.push(Pending { packet, index: 0, entered }, GFP_KERNEL)?;
         self.pump(state);
         Ok(())
     }
@@ -1098,7 +1283,7 @@ impl Runtime {
         let mut guard = self.state.lock();
         if let Some(state) = Option::as_mut(&mut *guard) {
             let mut front_removed = false;
-            if let Some(i) = state.pending.iter().position(|(p, _)| Arc::ptr_eq(p, packet)) {
+            if let Some(i) = state.pending.iter().position(|e| Arc::ptr_eq(&e.packet, packet)) {
                 let _ = state.pending.remove(i);
                 front_removed = i == 0;
             }
@@ -1127,7 +1312,7 @@ impl Runtime {
         self.idle.notify_all();
         state.waiting_bind = None;
         state.waiting_ring = None;
-        while let Some((packet, _)) = state.pending.pop() {
+        while let Some(Pending { packet, .. }) = state.pending.pop() {
             if !state.owns(&packet) {
                 packet.release_guard();
             }
@@ -1167,7 +1352,7 @@ impl Runtime {
         let mut found = 0;
         for k in 0..POOL_SLOTS {
             let slot = (state.next_slot + k) % POOL_SLOTS;
-            if state.busy & (1 << slot) != 0 { continue; }
+            if (state.busy | state.unacked) & (1 << slot) != 0 { continue; }
             if state.pool.registered(slot)? {
                 // The firmware can count another record for a retired slot after its cursor
                 // was advanced, and keeps the slot listed until the cursor matches again:
@@ -1274,8 +1459,10 @@ impl Runtime {
         if !self.healthy() || self.asleep.load(Ordering::Acquire) {
             return;
         }
+        state.apply_clpc_cap(&self.dev);
         while state.inflight.len() < POOL_SLOTS - 1 && !state.pending.is_empty() {
-            let (packet, index) = (state.pending[0].0.clone(), state.pending[0].1);
+            state.pick_pending();
+            let (packet, index) = (state.pending[0].packet.clone(), state.pending[0].index);
             if vm_failed(&packet) {
                 // Queued before its VM failed: none of it is published from now on.
                 state.waiting_bind = None;
@@ -1289,6 +1476,7 @@ impl Runtime {
                 }
                 state.waiting_bind = None;
                 state.waiting_ring = None;
+                state.note_served(&packet);
                 let _ = state.pending.remove(0);
                 packet.retired();
                 continue;
@@ -1396,7 +1584,7 @@ impl Runtime {
         &self, state: &mut State, packet: &Arc<Packet>, index: usize,
         control: crate::m3::agx_compute::Control, last: bool, slot: usize,
     ) -> core::result::Result<(), PublishError> {
-        let preempt = packet.preempt.as_ref().ok_or(EINVAL)?.gpu_va().get();
+        let preempt = packet.preempt_gpu_va().ok_or(EINVAL)?;
         state.root.check_compute()?;
         let bind = self.try_bind_vm(&packet.vm)?;
         let stamp = state.last.next();
@@ -1467,7 +1655,14 @@ impl Runtime {
         let (fragment, fragment_stamp) = state.root.render_queue(FRAGMENT);
         let stamps = [tiler_stamp.next(), predecessor.unwrap_or(fragment_stamp).next()];
         let with_buffer = scene.buffer_op.is_some();
-        let timestamps = packet.render_timestamp_addresses(index);
+        let user_timestamps = packet.render_timestamp_addresses(index);
+        let mut timestamps = [[0; 2]; 2];
+        for dm in [TILER, FRAGMENT] {
+            if user_timestamps[dm] != [0; 2] {
+                timestamps[dm] = g14_v27_2_abi::redirect_render_stamps(
+                    user_timestamps[dm], state.render_stamps.take(slots[dm])?);
+            }
+        }
         let attachments = packet.render_attachments(index);
         let ta = state.pool.encode_with(slots[TILER], context, state.sequence, stamps[TILER].raw(),
             |cmd, stream, common| {
@@ -1514,7 +1709,7 @@ impl Runtime {
             }
         };
         let flight = RenderFlight {
-            packet: packet.clone(), last, bind, scene, slots, stamps,
+            packet: packet.clone(), index, last, bind, scene, slots, stamps,
             tiler_target: ta_post.target(),
             fragment: fs_post.as_ref().map_or(FragmentFlight::Pending(fs_work),
                 |post| FragmentFlight::Published(post.target())),
@@ -1552,6 +1747,26 @@ impl Runtime {
             }
         }
         Ok(())
+    }
+
+    /// Copies a retired render's stamps from the kernel's pairs to its user destinations,
+    /// before its slots can be reused, its fence signalled or anything published behind it
+    /// (a compute waits for every render to retire on the host, `pump`; a following render's
+    /// fragment for its predecessor, `retire_render_head`).
+    fn publish_render_stamps(&self, state: &State, flight: &RenderFlight) {
+        let requested = flight.packet.render_timestamp_addresses(flight.index);
+        for dm in [TILER, FRAGMENT] {
+            if requested[dm] == [0; 2]
+                || (dm == FRAGMENT && !matches!(flight.fragment, FragmentFlight::Published(_)))
+            {
+                continue;
+            }
+            match state.render_stamps.read(flight.slots[dm]) {
+                Ok(written) => flight.packet.publish_render_timestamps(flight.index, dm,
+                    g14_v27_2_abi::retired_render_stamps(requested[dm].map(|va| va != 0), written)),
+                Err(err) => dev_err!(self.dev, "GPU: render stamp read failed {:?}\n", err),
+            }
+        }
     }
 
     fn retire_slot(&self, state: &mut State, slot: usize) {
@@ -1610,6 +1825,7 @@ impl Runtime {
         };
         let mut ta_done = done(&state.root, TILER)?;
         let mut fs_done = done(&state.root, FRAGMENT)?;
+        let mut late_retry = false;
         if !(ta_done && fs_done)
             && state.root.render_queue(TILER).1 >= stamps[TILER]
             && state.root.render_queue(FRAGMENT).1 >= stamps[FRAGMENT]
@@ -1622,11 +1838,15 @@ impl Runtime {
                 ta_done = done(&state.root, TILER)?;
                 fs_done = done(&state.root, FRAGMENT)?;
             }
+            late_retry = !(ta_done && fs_done);
         }
         if ta_done && fs_done {
             let flight = state.rendering.remove(0).map_err(|_| EIO)?;
             if let Some(next) = state.rendering.first_mut() {
                 next.started = Instant::now();
+            }
+            if flight.doomed.is_none() {
+                self.publish_render_stamps(state, &flight);
             }
             self.retire_slot(state, flight.slots[TILER]);
             if matches!(flight.fragment, FragmentFlight::Published(_)) {
@@ -1662,6 +1882,9 @@ impl Runtime {
             self.log_silent_hang(state, "render");
             return Err(ETIMEDOUT);
         }
+        if late_retry {
+            self.notify.retry();
+        }
         Ok(false)
     }
 
@@ -1678,7 +1901,7 @@ impl Runtime {
     /// then in the slot's other buffer, so the stopped command stays intact.
     fn fail_doomed(&self, state: &mut State, packet: &Arc<Packet>, err: Error) {
         if state.live(packet) { return; }
-        if let Some(i) = state.pending.iter().position(|(p, _)| Arc::ptr_eq(p, packet)) {
+        if let Some(i) = state.pending.iter().position(|e| Arc::ptr_eq(&e.packet, packet)) {
             let _ = state.pending.remove(i);
             if i == 0 {
                 state.waiting_bind = None;
@@ -1764,6 +1987,9 @@ impl Runtime {
     fn log_silent_hang(&self, state: &State, work: &str) {
         state.root.log_timeout(&self.dev);
         state.fault.log(&self.dev);
+        if !state.rendering.is_empty() {
+            self.log_render_recovery(state);
+        }
         // The Fender performance state: the operating point index in bits 3:0, bit 4 while a
         // change is pending.
         dev_err!(self.dev, "GPU: {} timed out at Fender performance state {:#x}\n", work,
@@ -1772,6 +1998,10 @@ impl Runtime {
         let (reports, answered) = state.ledger.counts();
         dev_err!(self.dev, "GPU: {} timed out with no recovery round open: last events {:?} ({} read), {} reports, {} rounds answered (last {:?}); failing all work\n",
                  work, &events[..seen], state.events_read, reports, answered, state.ledger.last());
+        dev_err!(
+            self.dev,
+            "GPU: device lost. Global GET_PARAMS will return ENODEV. Reboot to recover.\n"
+        );
     }
 
     /// For a recovery that stopped the render in flight: what the firmware left of it in host
@@ -2126,23 +2356,24 @@ impl Runtime {
         }
         if let Err(err) = self.retire_render(state) { self.fail_all(state, err); return; }
         if let Err(e) = self.advance(state) { self.fail_all(state, e); return; }
-        // The completion stamp is written before the firmware's post-processing advances the
-        // retired position, and that advance sends no message. If the front command's stamp
-        // is there but its position is not, the advance is imminent: wait for it, bounded,
-        // rather than for a notification that does not come.
-        if let Some((ordinal, stamp)) = state.inflight.first().map(|f| (f.ordinal, f.stamp)) {
+        while !state.inflight.is_empty() {
+            let front = &state.inflight[0];
+            let (ordinal, started, stamp) = (front.ordinal, front.started, front.stamp);
+            let expected = stamp.raw();
+            // The completion stamp is written before the firmware's post-processing advances the
+            // retired position, and that advance sends no message. If the front command's stamp
+            // is there but its position is not, wait briefly, and if it still lags re-arm service
+            // so a coalesced notification cannot strand this or a subsequent overlapped flight.
             if state.retired_total < ordinal && state.root.queue().1 >= stamp {
                 state.late += 1;
                 let start = Instant::<Monotonic>::now();
-                while state.retired_total < ordinal && start.elapsed() < Delta::from_micros(RETIRE_WAIT_US) {
+                while state.retired_total < ordinal
+                    && start.elapsed() < Delta::from_micros(RETIRE_WAIT_US)
+                {
                     fsleep(Delta::from_micros(20));
                     if let Err(e) = self.advance(state) { self.fail_all(state, e); return; }
                 }
             }
-        }
-        while !state.inflight.is_empty() {
-            let front = &state.inflight[0];
-            let (ordinal, started, expected) = (front.ordinal, front.started, front.stamp.raw());
             if state.retired_total >= ordinal {
                 if let Ok(done) = state.inflight.remove(0) {
                     // The next command only starts running now: compute commands run in
@@ -2192,6 +2423,12 @@ impl Runtime {
                 self.fail_all(state, ETIMEDOUT);
                 return;
             }
+            // Compute commands share a notification slot. A wakeup can cover a batch
+            // while only its prefix has retired, even before the next stamp is visible.
+            // Recheck the cursor until the queue drains or the command times out.
+            // Arm here, before pump publishes fresh work, to keep normal submissions
+            // and fully retired batches interrupt driven.
+            self.notify.retry();
             break;
         }
         if !self.healthy() {
@@ -2622,6 +2859,9 @@ impl Runtime {
             pmgr_gpu_busy_put();
             state.gpu_busy_held = false;
         }
+        // The state is kept below, but the CLPC reference is not the firmware's: return it,
+        // so the cap no longer waits on this GPU and a later bind can take it again.
+        drop(state.clpc.take());
         pmgr_gpu_tracking_stop();
         // Keep everything the firmware could reach for the rest of the boot, halted or not:
         // its page tables still name these pages, and the boot handoff window that start()
@@ -2641,10 +2881,13 @@ impl State {
 pub(crate) struct Backend {
     graph: Arc<GpuManagerG14V13_5>,
     runtime: Arc<Runtime>,
-    scheduler: Arc<sched::Scheduler<crate::m3::m3_submit::Job>>,
     ids: gpu::SequenceIDs,
     preempt_bytes: usize,
 }
+
+/// g14 (27.2) has not opted into hibernation-restore containment; it keeps
+/// its current behaviour via the no-op default.
+impl crate::gpu::HibRestoreContain for Backend {}
 
 impl Backend {
     /// Takes over the running firmware after the boot job.
@@ -2662,13 +2905,14 @@ impl Backend {
         cfg: &'static hw::HwConfig,
         idle_off_allowed: bool,
         auto_pm: g14_v27_2_abi::AutoPmState,
+        clpc: Option<ClpcCap>,
     ) -> Result<Arc<Self>> {
         // The runtime is created empty first, so no allocation failure can drop firmware-visible
         // state. Every failure after the state is moved in goes through Runtime::stop, which
         // halts the firmware and keeps all of its memory.
         let runtime_graph = graph.clone();
         let runtime_notify = notify.clone();
-        let runtime = match OwnedQueue::new_ordered(c"asahi-g14-v27-2").and_then(|queue|
+        let runtime = match OwnedQueue::new_ordered(c"aurora-g14-v27-2").and_then(|queue|
             Arc::pin_init(try_pin_init!(Runtime {
                 dev: dev.into(),
                 graph: runtime_graph,
@@ -2691,13 +2935,15 @@ impl Backend {
             }
         };
         let (queue, last) = root.queue();
-        let checked = (|| -> Result<(u32, u32, KVec<Arc<Packet>>)> {
+        let checked = (|| -> Result<(u32, u32, KVec<Arc<Packet>>, RenderStamps)> {
             let (head, retired) = root.progress()?;
             if head != retired { return Err(EBUSY); }
             let kept = KVec::with_capacity(g14_v27_2_abi::QUARANTINE_LIMIT, GFP_KERNEL)?;
-            Ok((head, root.capacity()?, kept))
+            let capacity = root.capacity()?;
+            // Last: nothing after it can fail and drop the binding.
+            Ok((head, capacity, kept, RenderStamps::new(drm, &graph)?))
         })();
-        let (head, capacity, kept) = match checked {
+        let (head, capacity, kept, render_stamps) = match checked {
             Ok(v) => v,
             Err(e) => {
                 halt_unowned(dev, peer, root, asc, true);
@@ -2707,6 +2953,7 @@ impl Backend {
             }
         };
         pmgr_gpu_tracking_start();
+        let perf_ceiling = root.top_pstate();
         *runtime.state.lock() = Some(State {
             peer, root, pool, asc, fault, queue, last,
             sequence: u64::from(head),
@@ -2726,13 +2973,17 @@ impl Backend {
             capacity,
             inflight: KVec::new(),
             rendering: KVec::new(),
+            render_stamps,
             pending: KVec::new(),
+            turn: 0,
             accepting: true,
             submitted: 0,
             retired: 0,
             idle_off_allowed,
             auto_pm,
             gpu_busy_held: false,
+            clpc,
+            perf_ceiling,
             firmware_error: None,
             recoveries: 0,
             recovery_window: 0,
@@ -2751,21 +3002,11 @@ impl Backend {
         // published before.
         notify.attach(runtime.clone());
         notify.wake();
-        // One run queue per DRM scheduler priority (the front end maps queue priorities 0-3).
-        let scheduler = match sched::Scheduler::new(drm.as_ref().as_ref(), 4, POOL_SLOTS as u32 - 1, 0, 10000,
-            c"asahi_g14_sched").and_then(|s| Arc::new(s, GFP_KERNEL).map_err(Into::into)) {
-            Ok(scheduler) => scheduler,
-            Err(e) => {
-                runtime.stop();
-                return Err(e);
-            }
-        };
         let preempt_bytes = cfg.compute_preempt1_size + 0x20;
         let backend = match Arc::new(
             Self {
                 graph,
                 runtime: runtime.clone(),
-                scheduler,
                 ids: gpu::SequenceIDs::default(),
                 preempt_bytes,
             },
@@ -2825,6 +3066,7 @@ impl gpu::Gpu for Backend {
             | uapi::DRM_ASAHI_FEATURE_SCHEDULED_VERTEX_SCRATCH as u64
             | uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS as u64
             | uapi::DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS as u64
+            | uapi::DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS as u64
     }
     fn tracked_submission(&self) -> bool { true }
     fn base_clock_hz(&self) -> u32 { <GpuManagerG14V13_5 as gpu::Gpu>::base_clock_hz(&self.graph) }
@@ -2837,7 +3079,21 @@ impl gpu::Gpu for Backend {
         usc_exec_base: u64, _usage: Arc<crate::usage::Client>) -> Result<KBox<dyn queue::Queue>> {
         let render = Arc::new(render::QueueRender::new(self.graph.clone(), ualloc, ualloc_priv.clone())?,
                               GFP_KERNEL)?;
-        Ok(KBox::new(crate::m3::m3_submit::Queue::new_g14_v27_2(self.runtime.clone(), self.scheduler.clone(),
+        // One single-runqueue scheduler per logical queue, matching G15/G16: avoids cross-queue
+        // drm_sched starvation and pending_list HoL-blocking while Runtime::pick_pending handles
+        // priority ordering with aging.
+        let scheduler = Arc::new(
+            sched::Scheduler::new(
+                &self.runtime.dev,
+                1,
+                POOL_SLOTS as u32 - 1,
+                0,
+                10000,
+                c"aurora_g14_sched",
+            )?,
+            GFP_KERNEL,
+        )?;
+        Ok(KBox::new(crate::m3::m3_submit::Queue::new_g14_v27_2(self.runtime.clone(), scheduler,
             vm, priority, usc_exec_base, ualloc_priv, self.preempt_bytes, render)?, GFP_KERNEL)?)
     }
     fn timestamp_window_size(&self) -> u64 {
@@ -2852,5 +3108,49 @@ impl gpu::Gpu for Backend {
         // Initial tables were mirrored at start(), and any newly allocated L2 tables are
         // mirrored dynamically by the kernel UAT's attached firmware window.
         <GpuManagerG14V13_5 as gpu::Gpu>::map_timestamp_buffer(&self.graph, bo, range, window)
+    }
+}
+
+#[kernel::prelude::kunit_tests(asahi_g14_v27_2_hw)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t6002_and_t6022_have_dual_die_27_2_profiles() {
+        let t6002 = &hw::t600x::HWCONFIG_T6002;
+        let t6002_layout = family_layout(t6002).unwrap();
+        assert_eq!(t6002_layout.firmware_word, g14_v27_2_abi::LAYOUT_G14G.firmware_word);
+        let t6002_v27 = t6002.v27_2.as_ref().expect("T6002 v27_2 profile");
+        assert_eq!(t6002_v27.active_mccs, Some(0xffff));
+        assert_ne!(t6002_v27.writable & (1 << 7), 0);
+        assert_ne!(t6002_v27.writable & (1 << 13), 0);
+        let temp_t6002 = t6002_v27.registers.iter().find(|r| r.slot == 1).unwrap();
+        assert_eq!(temp_t6002.die_stride, hw::DIE_STRIDE_V27_2);
+        assert_eq!(temp_t6002.size, 0x4000);
+        assert!(t6002_v27.registers.iter().any(|r| r.slot == 7 && r.install == Some(0)));
+        assert!(g14_v27_2_abi::sensor_masks_valid(
+            t6002.fast_sensor_mask,
+            t6002.fast_sensor_mask_alt,
+            t6002_layout.sensor_entries,
+            t6002_layout.die1_words.is_some(),
+        ));
+
+        let t6022 = &hw::t602x::HWCONFIG_T6022;
+        let t6022_layout = family_layout(t6022).unwrap();
+        assert_eq!(t6022_layout.firmware_word, g14_v27_2_abi::LAYOUT_G14X.firmware_word);
+        let t6022_v27 = t6022.v27_2.as_ref().expect("T6022 v27_2 profile");
+        assert_eq!(t6022_v27.active_mccs, Some(0xffff));
+        assert_ne!(t6022_v27.writable & (1 << 13), 0);
+        assert_ne!(t6022_v27.writable & (1 << 18), 0);
+        let temp_t6022 = t6022_v27.registers.iter().find(|r| r.slot == 1).unwrap();
+        assert_eq!(temp_t6022.die_stride, hw::DIE_STRIDE_V27_2);
+        let afr_t6022 = t6022_v27.registers.iter().find(|r| r.slot == 18).unwrap();
+        assert_eq!(afr_t6022.die_stride, hw::DIE_STRIDE_V27_2);
+        assert!(g14_v27_2_abi::sensor_masks_valid(
+            t6022.fast_sensor_mask,
+            t6022.fast_sensor_mask_alt,
+            t6022_layout.sensor_entries,
+            t6022_layout.die1_words.is_some(),
+        ));
     }
 }
