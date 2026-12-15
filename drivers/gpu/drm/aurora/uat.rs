@@ -1578,10 +1578,13 @@ impl Uat {
     }
 
     fn ppl_magic(&self) -> u64 {
+        let prop = self
+            .spec
+            .classic
+            .and_then(|c| c.handoff.as_ref())
+            .map_or(c"apple,g16-handoff-version", |h| h.property);
         let mut ver = [0u32; 1];
-        if shim::of_read_u32_array(self.dev, c"apple,g16-handoff-version", &mut ver) == 0
-            && ver[0] >= 2
-        {
+        if shim::of_read_u32_array(self.dev, prop, &mut ver) == 0 && ver[0] >= 2 {
             return PPL_MAGIC_V3;
         }
         if self.spec.has_flag(crate::chip::CHIP_F_PPL_MAGIC_V3) {

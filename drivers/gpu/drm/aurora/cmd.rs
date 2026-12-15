@@ -108,6 +108,9 @@ pub(crate) struct ComputeEncodeParams {
     pub(crate) compute_index: u32,
     pub(crate) binding_generation: u8,
     pub(crate) is_g15s: bool,
+    /// Optional Classic layout parameters (preempt tail, context-store offsets, PTC/DUPM words).
+    /// When `None`, defaults to `CLASSIC_LAYOUT_G15S` if `is_g15s` else `CLASSIC_LAYOUT_G16G`.
+    pub(crate) classic: Option<&'static crate::chip::ClassicLayout>,
     pub(crate) ray: crate::rt::ComputeRay,
 }
 
@@ -834,17 +837,14 @@ pub(crate) fn encode_classic_compute(
     let work_len = w.len().min(if need_fallback { 0x1000 } else { 0xc00 });
     w[..work_len].fill(0);
 
-    let preempt_tail: u64 = if p.is_g15s { 0x1b80 } else { 0x1480 };
-    let pool_words: [u64; 2] = if p.is_g15s {
-        [0x31cc000, 0x2308000]
+    let cl = p.classic.unwrap_or(if p.is_g15s {
+        &crate::chip::CLASSIC_LAYOUT_G15S
     } else {
-        [0x1588000, 0xef8000]
-    };
-    let ctx_offs: [u64; 4] = if p.is_g15s {
-        [0, 0x1e400, 0x3c800, 0x3d800]
-    } else {
-        [0, 0xf400, 0x1e800, 0x1f000]
-    };
+        &crate::chip::CLASSIC_LAYOUT_G16G
+    });
+    let preempt_tail: u64 = cl.compute_preempt_tail;
+    let pool_words: [u64; 2] = cl.compute_pool_words;
+    let ctx_offs: [u64; 4] = cl.compute_ctx_offs;
 
     let notifier_fw = if p.notifier_fw_va != 0 { p.notifier_fw_va } else { p.desc_fw_va + 0xc00 };
     let seq_fw = if p.seq_fw_va != 0 { p.seq_fw_va } else { p.desc_fw_va + 0x900 };
@@ -881,7 +881,7 @@ pub(crate) fn encode_classic_compute(
             0x1a0b9 => i4, 0x1a0c1 => i5, 0x101d1 => p.ray.gen1.size_word(),
             0x0d479 => p.ray.gen1.tail_word(crate::rt::CLASSIC_TAIL),
             0x1a0e9 => p.ray.gen1.stack_word(), 0x107a1 => p.ray.gen1.window_word(),
-            0x0a599 => 0x132_0040_0020, 0x0d411 => 0x2_0000_0001, 0x1a540 => 1, 0x014a9 => 1,
+            0x0a599 => cl.compute_uma_ptc, 0x0d411 => cl.compute_dupm, 0x1a540 => 1, 0x014a9 => 1,
             0x0a351 => 1,
         );
         if !p.is_g15s && p.usc_exec_base != 0 && (p.usc_exec_base & 0xffff_ffff) == 0 {
@@ -1593,8 +1593,29 @@ pub(crate) fn encode_classic_fs_v26(
     pkt: &uapi::drm_aurora_pkt_render, geo: &ClassicGeometry, ctx: u32, target: u32,
     rt: &crate::rt::StageRay,
 ) {
-    const G16G_PTC: u64 = 0x20 | (0x40 << 16) | (0x60 << 32);
-    const G15S_FS_PTC: u64 = 0x20 | (0x40 << 16) | (0x9f << 32);
+    let fs_uma_ptc = if is_g15s {
+        crate::chip::CLASSIC_LAYOUT_G15S.fs_uma_ptc
+    } else {
+        crate::chip::CLASSIC_LAYOUT_G16G.fs_uma_ptc
+    };
+    encode_classic_fs_v26_for(w, q, is_g15s, fs_uma_ptc, r, p, pkt, geo, ctx, target, rt);
+}
+
+/// Wire-exact Classic 27.2 Fragment descriptor + microsequence with layout-supplied FS UMA PTC word.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_classic_fs_v26_for(
+    w: &mut [u8],
+    q: &mut [u8],
+    is_g15s: bool,
+    fs_uma_ptc: u64,
+    r: &ClassicRenderRefs,
+    p: &ClassicPassRefs,
+    pkt: &uapi::drm_aurora_pkt_render,
+    geo: &ClassicGeometry,
+    ctx: u32,
+    target: u32,
+    rt: &crate::rt::StageRay,
+) {
     const DUPM: u64 = 1 | (2 << 32);
     const ISP_DEF: u64 = 0x10_0000;
     const ZLS_MASK: u64 = 0x0404_0404;
@@ -1629,7 +1650,7 @@ pub(crate) fn encode_classic_fs_v26(
             u64::from(pkt.stencil_comp_stride_bytes), pkt.stencil_comp_base,
             u64::from(pkt.stencil_comp_stride_bytes), p.tilemap_gva, geo.layer_metadata,
             u64::from(geo.region_stride) << 26, u64::from(geo.tile_mode), 0, 0, 0, 0x8860,
-            p.aux_gva, p.aux_gva, 0x1c, 0, geo.native_tiles, 0, 0, 0, 0, 0, 0, 0, 0, 8, G16G_PTC,
+            p.aux_gva, p.aux_gva, 0x1c, 0, geo.native_tiles, 0, 0, 0, 0, 0, 0, 0, 0, 8, fs_uma_ptc,
             DUPM, u64::from(r.uuid), u64::from(r.uuid), u64::from(r.uuid),
             u64::from(r.parameter_id), compact_va(p.scene_list_gva), r.usc_base,
         ];
@@ -1653,7 +1674,7 @@ pub(crate) fn encode_classic_fs_v26(
             u64::from(pkt.stencil_comp_stride_bytes), p.tilemap_gva, geo.layer_metadata,
             u64::from(geo.region_stride) << 26, u64::from(geo.tile_mode), 0, 0, 0, 0x8860,
             p.aux_gva, p.aux_gva, 0x1c, 0x1c, 0, geo.native_tiles, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8,
-            u64::from(r.parameter_id), compact_va(p.scene_list_gva), G15S_FS_PTC, DUPM,
+            u64::from(r.parameter_id), compact_va(p.scene_list_gva), fs_uma_ptc, DUPM,
             u64::from(r.uuid), u64::from(r.uuid), u64::from(r.uuid),
         ];
         classic_stage_rt(&CLASSIC_FS_SEL_G15S, &mut val, &CLASSIC_FS_RT_REGS, rt, 1 << 9);
