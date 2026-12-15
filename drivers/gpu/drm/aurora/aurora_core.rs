@@ -8625,34 +8625,47 @@ mod tests {
         let spec = ok!(chip::lookup_by_id(0x6031));
         let cl = spec.classic_layout();
 
-        /* Handoff contract accepts 27.2 G15C and rejects pre-27.2 or mismatched segment VAs. */
+        /* Handoff contract accepts 27.2.x G15C with ascending 16 KiB-aligned kernel-half VAs
+         * and rejects pre-27.2, wrong version, misaligned/non-ascending/low VAs, or wrong flags. */
         let h = ok!(cl.handoff.as_ref());
+        let valid_vas = [
+            0xffff_fc00_0000_0000,
+            0xffff_fc00_0006_0000,
+            0xffff_fc00_0018_c000,
+        ];
         assert_eq!(h.property, c"apple,g16-handoff-version");
+        assert!(abi::validate_classic_handoff(h, 2, [27, 2, 0], valid_vas, [0x1, 0x10, 0x0]));
         assert!(abi::validate_classic_handoff(
             h,
             2,
+            [27, 2, 1],
+            [0xffff_fc00_0000_4000, 0xffff_fc00_0008_0000, 0xffff_fc00_0020_0000],
+            h.seg_flags
+        ));
+        assert!(!abi::validate_classic_handoff(h, 2, [14, 8, 3], valid_vas, h.seg_flags));
+        assert!(!abi::validate_classic_handoff(h, 1, [27, 2, 0], valid_vas, h.seg_flags));
+        assert!(!abi::validate_classic_handoff(
+            h,
+            2,
             [27, 2, 0],
-            [
-                0xffff_fc00_0000_0000,
-                0xffff_fc00_0006_0000,
-                0xffff_fc00_0018_c000,
-            ],
-            [0x1, 0x10, 0x0]
+            [valid_vas[0] + 0x1000, valid_vas[1], valid_vas[2]],
+            h.seg_flags
         ));
         assert!(!abi::validate_classic_handoff(
             h,
             2,
-            [14, 8, 3],
-            h.seg_vas,
+            [27, 2, 0],
+            [valid_vas[1], valid_vas[0], valid_vas[2]],
             h.seg_flags
         ));
         assert!(!abi::validate_classic_handoff(
             h,
-            1,
-            h.compat,
-            h.seg_vas,
+            2,
+            [27, 2, 0],
+            [0x1_0000_0000, valid_vas[1], valid_vas[2]],
             h.seg_flags
         ));
+        assert!(!abi::validate_classic_handoff(h, 2, [27, 2, 0], valid_vas, [0x1, 0x20, 0x0]));
 
         /* Compute command encoding uses G15C preempt tail (0x2980), 512 KiB context-store offsets,
          * PTC (0x60_0040_0020), and DUPM (0x3c0_0000_0140). */
