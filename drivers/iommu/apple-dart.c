@@ -4589,6 +4589,36 @@ static void apple_dart_free_master(struct apple_dart_master_cfg *cfg)
 	kfree(cfg);
 }
 
+static bool apple_dart_consumer_manages_rpm(struct device *dev)
+{
+	return dev->of_node &&
+	       (of_device_is_compatible(dev->of_node, "apple,prores") ||
+		of_device_is_compatible(dev->of_node, "apple,t8140-prores"));
+}
+
+static u32 apple_dart_consumer_link_flags(struct device *dev,
+					  const struct apple_dart *dart)
+{
+	u32 flags = DL_FLAG_PM_RUNTIME;
+
+	if (dart->isp_host)
+		return flags;
+
+	flags |= DL_FLAG_AUTOREMOVE_SUPPLIER;
+
+	/*
+	 * ProRes engines (apple-prores) always manage runtime PM themselves
+	 * and may intentionally refuse probe with -ENODEV (e.g. standalone
+	 * apr1 when its optional init firmware is absent). Omit
+	 * DL_FLAG_RPM_ACTIVE so an unbound ProRes consumer cannot permanently
+	 * hold its DART, ps_prores, and parent SoC fabric powered on.
+	 */
+	if (!apple_dart_consumer_manages_rpm(dev))
+		flags |= DL_FLAG_RPM_ACTIVE;
+
+	return flags;
+}
+
 static struct iommu_device *apple_dart_probe_device(struct device *dev)
 {
 	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
@@ -4627,10 +4657,8 @@ static struct iommu_device *apple_dart_probe_device(struct device *dev)
 	 * domain is missing.
 	 */
 	for_each_stream_map(i, cfg, stream_map) {
-		u32 flags = DL_FLAG_PM_RUNTIME;
+		u32 flags = apple_dart_consumer_link_flags(dev, stream_map->dart);
 
-		if (!stream_map->dart->isp_host)
-			flags |= DL_FLAG_AUTOREMOVE_SUPPLIER | DL_FLAG_RPM_ACTIVE;
 		if (!device_link_add(dev, stream_map->dart->dev, flags) &&
 		    stream_map->dart->isp_host) {
 			ret = -ENODEV;
