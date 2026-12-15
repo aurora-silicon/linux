@@ -109,9 +109,10 @@ def main():
              function(export, "int apple_pmp_link_device("),
              function(export, "int apple_pmp_set_device_power(")]
     offsets = re.search(r'static const struct apple_pmp_report_offsets apple_pmp_offsets_t6030 = \{.*?\n\};', report, re.S)
+    offsets_t6031 = re.search(r'static const struct apple_pmp_report_offsets apple_pmp_offsets_t6031 = \{.*?\n\};', report, re.S)
     offsets_t8122 = re.search(r'static const struct apple_pmp_report_offsets apple_pmp_offsets_t8122 = \{.*?\n\};', report, re.S)
-    assert offsets and offsets_t8122
-    code = offsets.group() + "\n" + offsets_t8122.group() + "\n" + "\n".join(helpers) + "\n" + function(report, "static int apple_pmp_start_wait(") + "\n" + function(report, "int apple_pmp_report_wait_ready(") + "\n" + "\n".join(parts)
+    assert offsets and offsets_t6031 and offsets_t8122
+    code = offsets.group() + "\n" + offsets_t6031.group() + "\n" + offsets_t8122.group() + "\n" + "\n".join(helpers) + "\n" + function(report, "static int apple_pmp_start_wait(") + "\n" + function(report, "int apple_pmp_report_wait_ready(") + "\n" + "\n".join(parts)
     # Existing managed-start consumers must remain byte-identical.
     consumers = ["int apple_pmp_report_wait_ready(", "static int apple_pmp_start_wait("]
     consumer_hashes = {name: digest(function(report, name)) for name in consumers}

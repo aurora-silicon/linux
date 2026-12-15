@@ -781,9 +781,10 @@ fn mesa_ray_query_render_stages_fit_on_every_core_count() {
     }
     // Two compute windows from SCS_POOLS up to the CT window, two render windows after the PB
     // heap window and below the context-0 work range of lower aliases.
-    assert_eq!(hw::client::scs_compute_pool(2), hw::client::CT);
+    assert_eq!(hw::client::scs_compute_pool(2), hw::client::compute_base(2));
     assert_eq!(hw::client::scs_render_pool(0), hw::client::pb_heap(1));
-    assert!(hw::client::scs_render_pool(2) <= @LOWER_WORK@);
+    assert_eq!(hw::client::scs_render_pool(2), hw::client::CT);
+    assert!(hw::client::CT + hw::client::CT_SIZE <= @LOWER_WORK@);
 }
 
 #[test]

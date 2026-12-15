@@ -334,6 +334,8 @@ pub(crate) struct Queue {
     tvb_seq: u64,
     /// Sequence number of the render job that carried the newest slot init, or 0.
     tvb_init_seq: u64,
+    /// Firmware epoch this queue was created for (sampled from `vm`'s UAT).
+    fw_epoch: u32,
 }
 
 #[versions(AGX)]
@@ -437,7 +439,6 @@ pub(crate) struct QueueJob {
     // Declared before `op_guard` so drop releases sleep admission before
     // `pending_submissions` drops to zero when a job aborts before publication.
     sleep_admit: Option<gpu::SleepAdmitGuard>,
-    op_guard: Option<gpu::OpGuard>,
     sj_vtx: Option<SubQueueJob::ver>,
     sj_frag: Option<SubQueueJob::ver>,
     sj_comp: Option<SubQueueJob::ver>,
@@ -456,6 +457,10 @@ pub(crate) struct QueueJob {
     wait_frag_seq: Option<u64>,
     wait_comp_seq: Option<u64>,
     id: u64,
+    // Keep the submission op guard and queued-job guard last so they drop only
+    // after all subqueues, event references, fences, and `sleep_admit` are released.
+    op_guard: Option<gpu::OpGuard>,
+    _queued_job: gpu::QueuedJobGuard,
 }
 
 pub(crate) struct QueueTimeout {
@@ -965,8 +970,9 @@ impl Queue::ver {
             gpu, alloc, ualloc.clone(), ualloc_priv, mgr, buffer::ParameterListPlacement::VmPrivate,
         )?;
 
+        let fw_epoch = vm.current_firmware_epoch();
         let gpu_context = Arc::new(
-            workqueue::GpuContext::new(dev.clone(), alloc, buffer.any_ref())?,
+            workqueue::GpuContext::new(dev.clone(), alloc, buffer.any_ref(), fw_epoch)?,
             GFP_KERNEL,
         )?;
         // Every command of this queue points the firmware at the notifier, and the notifier links
@@ -995,6 +1001,7 @@ impl Queue::ver {
             )?,
             tvb_seq: 0,
             tvb_init_seq: 0,
+            fw_epoch,
             inner: QueueInner::ver {
                 dev: dev.clone(),
                 ualloc,
@@ -1256,6 +1263,10 @@ impl Queue::ver {
 
 #[versions(AGX)]
 impl Queue for Queue::ver {
+    fn needs_rebuild(&self) -> bool {
+        self.fw_epoch != self.vm.current_firmware_epoch()
+    }
+
     fn drain(&mut self) {
         self.wait_submitted();
     }
@@ -1414,9 +1425,14 @@ impl Queue for Queue::ver {
             self.tvb_users.reserve(1, GFP_KERNEL)?;
         }
 
-        // Defer `gpu.start_op()` to `QueueJob::run()` so jobs waiting on
-        // external `in_sync` fences or parked behind `SleepGateFence` never
-        // kick GPU firmware or hold `pending_submissions` across system sleep.
+        // Track every queued scheduler job from submit until QueueJob drop
+        // (before allocating workqueue events) so hibernation quiesce and cold
+        // restart never race a queued job, while deferring `gpu.start_op()` to
+        // `QueueJob::run()` so jobs waiting on external `in_sync` fences or
+        // parked behind `SleepGateFence` never kick GPU firmware or hold
+        // `pending_submissions` across s2idle/deep sleep.
+        let queued_job = gpu.track_queued_job()?;
+
         let mut events: [KVec<Option<workqueue::QueueEventInfo::ver>>; SQ_COUNT] = [
             KVec::with_capacity(1 + nr_render as usize, GFP_KERNEL)?,
             KVec::with_capacity(1 + nr_compute as usize, GFP_KERNEL)?,
@@ -1465,7 +1481,6 @@ impl Queue for Queue::ver {
                 vm_bind: vm_bind.clone(),
                 _vm_job: vm_job.clone(),
                 sleep_admit: None,
-                op_guard: None,
                 sj_vtx: self
                     .q_vtx
                     .as_mut()
@@ -1494,6 +1509,8 @@ impl Queue for Queue::ver {
                 wait_comp_seq: None,
 
                 id,
+                op_guard: None,
+                _queued_job: queued_job,
             },
         )?;
 
