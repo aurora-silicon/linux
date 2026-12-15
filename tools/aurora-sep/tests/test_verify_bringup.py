@@ -87,7 +87,19 @@ struct Mock {
 }
 thread_local! { static MOCK: RefCell<Mock> = RefCell::new(Mock::default()); }
 
+mod stac_ops { pub const ACCESSORY_ID_LEN: usize = 16; }
+thread_local! { static KEYBOARD: Driver = Driver::new(false); }
 mod shim {
+    pub fn ta_bio_arm(mode: u8) -> Result<(), ()> {
+        // Detach must not be able to clear readiness until the send returns.
+        super::KEYBOARD.with(|d| assert!(d.stac_ready_uid.0.try_borrow_mut().is_err()));
+        match mode {
+            1 => Ok(()),
+            2 => Err(()),
+            _ => panic!("sent a command without a ready keyboard"),
+        }
+    }
+
     pub fn boottime_ns() -> u64 {
         // Zero is the driver's sentinel for a sensor that has never captured.
         super::MOCK.with(|m| (1 + m.borrow().clock_ms) * 1_000_000)
@@ -260,6 +272,14 @@ fn reset(errors: &[u32], cancel_after: Option<usize>) {
 }
 fn main() {
     use registration::Outcome::*;
+    KEYBOARD.with(|d| {
+        assert_eq!(d.arm_keyboard(0), None);
+        *d.stac_ready_uid.lock() = Some([1; 16]);
+        assert_eq!(d.arm_keyboard(1), Some([1; 16]));
+        assert_eq!(d.arm_keyboard(2), None);
+        *d.stac_ready_uid.lock() = None;
+        assert_eq!(d.arm_keyboard(0), None);
+    });
     // On a desktop, wait for both keybag provisioning and a ready
     // accessory. Neither a reconnect nor a repeated event republishes.
     for keyboard_first in [false, true] {
@@ -425,7 +445,7 @@ class VerifyBringupTest(unittest.TestCase):
         methods = [method(source, name) for name in (
             'publish_bio_after_keybag', 'publish_deferred_bio', 'publish_bio_device',
             'bio_sensor_present', 'prepare_verify_sensor', 'prepare_enrolment_sensor', 'register_for_capture',
-            'release_capture_sensor', 'retry_restore_proof',
+            'arm_keyboard', 'release_capture_sensor', 'retry_restore_proof',
             'register_sensor', 'authenticate_sensor', 'send_sensor_serial', 'sensor_enclave_step', 'attach_bringup',
             'bring_sensor_online_retrying', 'attach_bring_sensor_online',
             'attach_complete', 'bringup_may_continue', 'verify_wanted')]

@@ -3595,6 +3595,19 @@ impl SepData {
         }
     }
 
+    // Detach clears readiness before the shim promotes a standby transport.
+    // Keep the UID locked through the send so a promotion cannot slip between
+    // choosing a keyboard and arming it. Never hold the lock waiting for input.
+    fn arm_keyboard(&self, mode: u8) -> Option<[u8; stac_ops::ACCESSORY_ID_LEN]> {
+        let ready = self.stac_ready_uid.lock();
+        let uid = (*ready)?;
+        if let Err(e) = crate::shim::ta_bio_arm(mode) {
+            dev_warn_ratelimited!(self.dev, "could not arm Magic Keyboard sensor ({:?})\n", e);
+            return None;
+        }
+        Some(uid)
+    }
+
     // Every exit that fails a live verify logs why: userspace sees only a bare
     // "unspecified error", which cannot tell a sensor fault from a refused
     // match step.
@@ -3621,18 +3634,8 @@ impl SepData {
             self.match_context_generation.load(Relaxed)
         );
 
-        let ta_uid = *self.stac_ready_uid.lock();
-        let ta_armed = if ta_uid.is_some() {
-            match crate::shim::ta_bio_arm(crate::shim::TA_BIO_CMD_MATCH) {
-                Ok(()) => true,
-                Err(e) => {
-                    dev_warn_ratelimited!(self.dev, "verify: could not arm Magic Keyboard sensor ({:?})\n", e);
-                    false
-                }
-            }
-        } else {
-            false
-        };
+        let ta_uid = self.arm_keyboard(crate::shim::TA_BIO_CMD_MATCH);
+        let ta_armed = ta_uid.is_some();
         let _ta_guard = TaIdleGuard(ta_armed);
 
         let onboard_armed = if onboard_online {
@@ -5058,12 +5061,8 @@ impl SepData {
     // Like verify, every exit that ends an enrolment says why: userspace sees
     // only "driver status 0x1", which cannot tell these apart.
     fn enrol_one_image(&self, counter: u32, onboard_online: bool) -> ImageOutcome {
-        let ta_uid = *self.stac_ready_uid.lock();
-        let ta_armed = if ta_uid.is_some() {
-            crate::shim::ta_bio_arm(crate::shim::TA_BIO_CMD_ENROL).is_ok()
-        } else {
-            false
-        };
+        let ta_uid = self.arm_keyboard(crate::shim::TA_BIO_CMD_ENROL);
+        let ta_armed = ta_uid.is_some();
         let ta_guard = TaIdleGuard(ta_armed);
 
         let onboard_armed = if onboard_online {
