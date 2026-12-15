@@ -10,7 +10,7 @@ Or keep translation units, commands, failure logs and source hashes:
   tools/testing/selftests/drivers/gpu/apple-dcp/run.sh --output /tmp/apple-dcp-results
 
 An installed copy needs --source /path/to/kernel. --group edid, rate, phy or
-lifecycle or boot selects one group. HOSTCC selects the host compiler (default clang).
+lifecycle, boot or audio selects one group. HOSTCC selects the host compiler (default clang).
 Python 3 and a compiler supporting AddressSanitizer/UndefinedBehaviorSanitizer
 are required. The usb-kconfig producer also needs GNU Make 4 or newer. The
 runner uses MAKE when set, otherwise gmake if available, then make. On macOS,
@@ -34,6 +34,10 @@ The modules contain public synthetic host boundaries and retained assertions:
 * phy: actual parking/mux/init/reset/configure callbacks, masked PMA context,
   faulted ACK/BIST cleanup, dirty-route retry, OFF/new-calibration epochs,
   warm reset and legacy T8103/T8122/T8140/T8142 route controls.
+* audio: actual AV entry points with NULL devices, cleared driver data and
+  missing audio owners; PCM open, remote reads and DMA unwind after unbind;
+  overlapping classic disconnects during Close and instance replacement;
+  classic replacement readiness after Open commits, and native publication.
 * lifecycle: actual physical-disconnect authority and ownership despite failed
   teardown; a fast dock replug whose DPTX link never configures (withdrawn,
   unacknowledged, unanswered, refused and live failures); an old disconnect's

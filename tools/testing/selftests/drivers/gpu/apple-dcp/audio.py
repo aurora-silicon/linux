@@ -147,13 +147,16 @@ struct work_struct {bool pending;};
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define delayed_work_pending(w) ((w)->pending)
 #define mod_delayed_work(wq, w, j) ((void)(wq), (void)(j), (w)->pending = true, armed++)
-struct device {int unused;};
+struct device {struct apple_dcp *dcp;};
+#define dev_get_drvdata(d) ((d)->dcp)
 struct platform_device {int unused;};
 struct lock {int held;};
 static unsigned takes;
 static struct lock *lock_take(struct lock *l) {assert(!l->held); l->held = 1; takes++; return l;}
 static void lock_drop(struct lock **l) {if (*l) (*l)->held = 0;}
-#define guard(type) struct lock *_g __attribute__((cleanup(lock_drop))) = lock_take
+#define guard_name_(n) _guard_##n
+#define guard_name(n) guard_name_(n)
+#define guard(type) struct lock *guard_name(__LINE__) __attribute__((cleanup(lock_drop))) = lock_take
 #define scoped_guard(type, l) \
     for (bool once = true; once; once = false) \
         for (struct lock *_guard __attribute__((cleanup(lock_drop))) = lock_take(l); \
@@ -164,6 +167,7 @@ struct audiosrv_data {
     struct lock srv_rwsem, plug_lock, audio_cb_rwsem;
     struct apple_epic_service *srv, *closing_srv;
     bool plugged, is_open;
+    unsigned gen_wq;
     u64 gen, v27_boot_gen;
     struct platform_device *audio_dev;
     struct {u32 open, close;} cmds;
@@ -179,6 +183,14 @@ struct apple_dcp {
     struct {bool connected;} dptxport[1];
     bool external_link_ready, typec_cable_connected, hdmi_hpd, active_typec_route;
 };
+static unsigned wakes, wait_steps;
+static void (*wait_step)(void);
+#define wake_up_all(q) ((void)(q), wakes++)
+#define wait_event_interruptible_timeout(q, condition, timeout) ({ \
+    (void)(q); (void)(timeout); \
+    bool ready = (condition); \
+    if (!ready && wait_step) { wait_steps++; wait_step(); ready = (condition); } \
+    ready ? 1 : 0; })
 static bool native, v27, reported_plugged;
 static int call_ret, hook;
 static struct audiosrv_data *hook_asrv;
@@ -216,11 +228,21 @@ static int afk_service_call(struct apple_epic_service *s, int group, u32 cmd, co
 }
 '''
     return prefix + block(source, 'static bool av_audiosrv_published(') + '\n' + block(
+        source, 'static bool av_audiosrv_replacement_seen(') + '\n' + block(
+        source, 'static bool av_audiosrv_replacement_ready(') + '\n' + block(
+        source, 'bool dcp_audiosrv_replaced(') + '\n' + block(
         source, 'static bool av_native_sink_present(') + '\n' + block(
         source, 'void av_service_connect(') + '\n' + block(
         source, 'static void __av_service_disconnect(') + '\n' + block(
         source, 'void av_service_disconnect(') + '\n' + block(
         source, 'static void av_work_open_check(') + r'''
+static struct apple_dcp *retry_dcp;
+static void open_successor(void)
+{
+    unsigned before = wakes;
+    av_service_connect(retry_dcp);
+    assert(wakes == before + 1);
+}
 int main(void)
 {
     struct device dev = {0};
@@ -249,6 +271,31 @@ int main(void)
     assert(calls == 1);
     av_service_disconnect(&dcp);
     assert(!asrv.is_open && calls == 2 && last_cmd == 5 && disconnects == 1 && !retires);
+
+    /* Publication alone is too early for the classic retry. Its Open wakes it. */
+    dev.dcp = &dcp;
+    retry_dcp = &dcp;
+    asrv.gen++;
+    assert(!av_audiosrv_replacement_ready(&asrv, 1, false));
+    assert(!dcp_audiosrv_replaced(&dev, 1)); /* Open never commits: timeout. */
+    call_ret = -EIO;
+    av_service_connect(&dcp);
+    assert(!dcp_audiosrv_replaced(&dev, 1)); /* Failed Open is not readiness. */
+    call_ret = 0;
+    wait_step = open_successor;
+    assert(dcp_audiosrv_replaced(&dev, 1) && wait_steps == 1);
+    wait_step = NULL;
+    assert(!dcp_audiosrv_replaced(&dev, asrv.gen)); /* Same instance. */
+    asrv.is_open = false;
+    native = true;
+    assert(dcp_audiosrv_replaced(&dev, 1)); /* Native Open belongs to PCM. */
+    assert(!dcp_audiosrv_replaced(NULL, 1));
+    dev.dcp = NULL;
+    assert(!dcp_audiosrv_replaced(&dev, 1));
+    dev.dcp = &dcp;
+    asrv.gen = 1;
+    asrv.open_commits = 1;
+    calls = 2; connects = 1; errs = 0;
 
     /* An audio owner, firmware 27 native link: one start per instance. */
     native = v27 = true;
@@ -584,6 +631,7 @@ static void unplug(void) { av_service_unplug(&dcp); }
 static void disconnect(void) { av_service_disconnect(&dcp); }
 /* The start work's first step (av_work_service_start()); the successor's Open is not modelled. */
 static void start_work(void) { while (queued) { queued--; av_audiosrv_close_replaced(&asrv); } }
+static void disconnect_announce_n(void) { disconnect(); announce_n(); }
 static void announce_n_start_work(void) { announce(N, 7); start_work(); }
 /* S published and opened by av_service_connect() */
 static void setup(const char *name)
@@ -611,6 +659,20 @@ static void settle(void)
 }
 int main(void)
 {
+    /* A second caller arrives while Close blocks, with and without replacement. */
+    setup("overlapping-disconnects");
+    waiting = disconnect;
+    av_service_disconnect(&dcp);
+    expect(3, S->sent == 1 && S->users == 1 && !asrv.is_open && !asrv.closing_srv);
+    setup("overlapping-disconnects-then-successor");
+    waiting = disconnect_announce_n;
+    av_service_disconnect(&dcp);
+    settle();
+    setup("overlapping-disconnects-before-slot");
+    before_slot = disconnect_announce_n;
+    av_service_disconnect(&dcp);
+    settle();
+
     /* The disconnect's Close holds its slot when the successor comes, and is never answered. */
     setup("disconnect-close-in-flight");
     reply = -ETIMEDOUT; waiting = announce_n;
@@ -747,3 +809,276 @@ int main(void)
     return 0;
 }
 """
+
+
+def unbound_service(root):
+    """Device-facing production entry points after the DCP driver is removed."""
+    source = (root / 'drivers/gpu/drm/apple/av.c').read_text()
+    functions = (
+        'int dcp_audiosrv_prepare(', 'int dcp_audiosrv_startlink(',
+        'int dcp_audiosrv_stoplink(', 'int dcp_audiosrv_unprepare(',
+        'bool dcp_audiosrv_link_by_format(', 'bool dcp_audiosrv_native_link(',
+        'u64 dcp_audiosrv_instance(', 'static bool av_audiosrv_replacement_seen(',
+        'static bool av_audiosrv_replacement_ready(',
+        'bool dcp_audiosrv_replaced(', 'int dcp_audiosrv_open(',
+        'static void av_audiosrv_close(', 'void dcp_audiosrv_close(',
+        'bool dcp_audiosrv_link_on(', 'static bool av_audiosrv_open_published(',
+        'bool dcp_audiosrv_link_live(', 'int dcp_audiosrv_link(',
+        'static bool av_elements_need_more(', 'int dcp_audiosrv_get_elements(',
+        'int dcp_audiosrv_get_product_attrs(')
+    audio = (root / 'drivers/gpu/drm/apple/audio.h').read_text()
+    definitions = '\n'.join(line for line in source.splitlines()
+                            if line.startswith(('#define AV_COMPACT_ELEMENTS_',
+                                                '#define AV_V27_QUERY_ARG',
+                                                '#define AV_AUDIOSRV_REPLACE_MS')))
+    return r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <errno.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef u32 __le32;
+#define __packed __attribute__((packed))
+#define KUNIT_STATIC_STUB_REDIRECT(...) ((void)0)
+#define IS_ENABLED(x) 1
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#undef static_assert
+#define static_assert(expr, ...) _Static_assert(expr, #expr)
+#define SZ_16K (16 * 1024)
+#define DCP_SOUND_COOKIE_SIZE_V14_7 32
+#define msecs_to_jiffies(x) (x)
+#define wait_event_timeout(q, cond, t) ((void)(q), (void)(t), (long)!!(cond))
+#define wait_event_interruptible_timeout wait_event_timeout
+#define dev_dbg(...) ((void)0)
+#define dev_err(...) ((void)0)
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define max(a, b) ((a) > (b) ? (a) : (b))
+#define min_t(t, a, b) min((t)(a), (t)(b))
+#define max_t(t, a, b) max((t)(a), (t)(b))
+#define clamp(v, lo, hi) min(max(v, lo), hi)
+struct lock { bool held; };
+static struct lock *take(struct lock *l) { assert(!l->held); l->held = true; return l; }
+static void drop(struct lock **l) { (*l)->held = false; }
+#define guard_name_(n) guard_##n
+#define guard_name(n) guard_name_(n)
+#define guard(type) struct lock *guard_name(__LINE__) __attribute__((cleanup(drop))) = take
+#define scoped_guard(type, l) \
+    for (bool once = true; once; once = false) \
+        for (struct lock *g __attribute__((cleanup(drop))) = take(l); once; once = false)
+#define lockdep_assert_held(l) assert((l)->held)
+struct device { struct apple_dcp *data; };
+static struct apple_dcp *dev_get_drvdata(struct device *dev) { assert(dev); return dev->data; }
+struct apple_dcp_afkep { bool compact; };
+struct apple_epic_service { struct apple_dcp_afkep *ep; unsigned users; };
+struct dcp_sound_cookie { u8 data[DCP_SOUND_COOKIE_SIZE_V14_7]; };
+''' + block(source, 'struct dcp_av_audio_cmds {') + ';\n' + r'''
+struct audiosrv_data {
+    struct lock plug_lock, srv_rwsem, open_lock;
+    struct apple_epic_service *srv, *open_srv;
+    u64 gen, open_gen, link_gen;
+    unsigned gen_wq;
+    bool is_open, elements_empty, warned_get_elements, warned_get_product_attrs;
+    size_t elements_cap;
+    struct dcp_av_audio_cmds cmds;
+};
+struct apple_dcp { struct device *dev; struct audiosrv_data *audiosrv; bool native; };
+#define dcp_is_v27_external(d) ((d)->native)
+#define dcp_is_v14_7_external(d) ((d)->native)
+#define av_desktop_audio_role(d) ((d)->native)
+#define dcp_is_iboot_audio(d) false
+static struct apple_epic_service *afk_service_get(struct apple_epic_service *srv)
+{ if (srv) srv->users++; return srv; }
+static void afk_service_put(struct apple_epic_service *srv) { assert(srv->users); srv->users--; }
+static unsigned calls;
+static int av_audiosrv_legacy_call(struct apple_epic_service *srv, u32 cmd,
+    const void *body, size_t len, size_t pad)
+{ (void)srv; (void)cmd; (void)body; (void)len; (void)pad; calls++; return -EIO; }
+static int av_audiosrv_call(struct apple_epic_service *srv, u32 cmd,
+    const void *body, size_t len, size_t pad, void *reply, size_t cap)
+{ (void)srv; (void)cmd; (void)body; (void)len; (void)pad; (void)reply; (void)cap; calls++; return -EIO; }
+static int dcp_audiosrv_osobject_call(struct apple_epic_service *srv, unsigned group,
+    u32 cmd, void *out, size_t cap, size_t *used)
+{ (void)srv; (void)group; (void)cmd; (void)out; (void)cap; *used = 0; calls++; return -EIO; }
+static u32 get_unaligned_le32(const void *p) { u32 v; memcpy(&v, p, sizeof(v)); return v; }
+static u64 get_unaligned_le64(const void *p) { u64 v; memcpy(&v, p, sizeof(v)); return v; }
+static void put_unaligned_le32(u32 v, void *p) { memcpy(p, &v, sizeof(v)); }
+''' + block(audio, 'enum dcp_audio_link {') + ';\n' + block(
+        audio, 'struct dcp_audio_link_format {') + ' __packed;\n' + definitions + '\n' + '\n'.join(
+            block(source, f) for f in functions) + r'''
+int main(void)
+{
+    struct device dev = {0};
+    struct apple_dcp dcp = {.dev = &dev};
+    struct audiosrv_data asrv = {0};
+    struct dcp_sound_cookie cookie = {0};
+    u8 output[32];
+    /* NULL device, cleared drvdata, then absent audio owner. */
+    for (unsigned state = 0; state < 3; state++) {
+        struct device *arg = state ? &dev : NULL;
+        dev.data = state == 2 ? &dcp : NULL;
+        u64 gen = 42;
+        assert(dcp_audiosrv_prepare(arg, &cookie) == -ENODEV);
+        assert(dcp_audiosrv_startlink(arg, &cookie, &gen) == -ENODEV && gen == 42);
+        assert(dcp_audiosrv_stoplink(arg) == -ENODEV);
+        assert(dcp_audiosrv_unprepare(arg) == -ENODEV);
+        assert(!dcp_audiosrv_native_link(arg));
+        assert(!dcp_audiosrv_link_by_format(arg));
+        assert(!dcp_audiosrv_instance(arg));
+        assert(!dcp_audiosrv_replaced(arg, gen));
+        assert(dcp_audiosrv_open(arg) == -ENODEV);
+        dcp_audiosrv_close(arg);
+        assert(!dcp_audiosrv_link_on(arg, gen));
+        assert(!dcp_audiosrv_link_live(arg));
+        assert(dcp_audiosrv_link(arg, DCP_AUDIO_LINK_PREPARE, &cookie) == -ENODEV);
+        assert(dcp_audiosrv_get_elements(arg, output, sizeof(output)) == -ENODEV);
+        assert(dcp_audiosrv_get_product_attrs(arg, output, sizeof(output)) == -ENODEV);
+    }
+    assert(!calls);
+    /* Bound entry points still reach the transport and retain their instance. */
+    struct apple_dcp_afkep ep = {0};
+    struct apple_epic_service srv = {.ep = &ep};
+    dcp.audiosrv = &asrv;
+    asrv.srv = &srv;
+    asrv.gen = 7;
+    assert(dcp_audiosrv_prepare(&dev, &cookie) == -EIO);
+    assert(dcp_audiosrv_startlink(&dev, &cookie, NULL) == -EIO);
+    assert(dcp_audiosrv_stoplink(&dev) == -EIO);
+    assert(dcp_audiosrv_unprepare(&dev) == -EIO);
+    assert(dcp_audiosrv_instance(&dev) == 7 && calls == 4 && !srv.users);
+    return 0;
+}
+'''
+
+
+def unbound_pcm(root):
+    """Open, remote reads and DMA unwind use the ALSA card's DCP reference."""
+    source = (root / 'drivers/gpu/drm/apple/audio.c').read_text()
+    return r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <errno.h>
+typedef uint64_t u64;
+#define IS_ENABLED(x) 1
+#define DCPAUD_ELEMENTS_MAXSIZE (256 * 1024)
+#define DCPAUD_PRODUCTATTRS_MAXSIZE 1024
+#define DCPAUD_PERIODS_MAX 8
+#define SND_DMAENGINE_PCM_DAI_FLAG_PACK 1
+#define SNDRV_PCM_INFO_MMAP 1
+#define SNDRV_PCM_INFO_MMAP_VALID 2
+#define SNDRV_PCM_INFO_INTERLEAVED 4
+#define SNDRV_PCM_INFO_RESUME 8
+#define SNDRV_PCM_HW_PARAM_FORMAT 0
+#define SNDRV_PCM_HW_PARAM_CHANNELS 1
+#define SNDRV_PCM_HW_PARAM_RATE 2
+#define SNDRV_PCM_HW_PARAM_PERIODS 3
+#define SNDRV_DMA_TYPE_DEV_IRAM 1
+#define dev_dbg(...) ((void)0)
+struct lock { bool held; };
+static void mutex_lock(struct lock *l) { assert(!l->held); l->held = true; }
+static void mutex_unlock(struct lock *l) { assert(l->held); l->held = false; }
+struct device { int unused; };
+struct dcpaud_card { struct device *dcp_dev; };
+struct snd_card { struct dcpaud_card *private_data; };
+struct snd_pcm { struct dcp_audio *private_data; struct snd_card *card; };
+struct snd_pcm_hardware {
+    unsigned info, periods_min, periods_max, period_bytes_min, fifo_size;
+    size_t period_bytes_max, buffer_bytes_max;
+};
+struct snd_pcm_runtime { struct snd_pcm_hardware hw; };
+struct snd_pcm_substream {
+    struct snd_pcm *pcm; struct snd_pcm_runtime *runtime;
+    bool managed_buffer_alloc;
+    struct { struct { int type; } dev; } dma_buffer;
+};
+struct snd_dmaengine_dai_dma_data { unsigned flags; };
+struct dma_chan { struct { struct device *dev; } *device; };
+struct dcp_audio {
+    struct device *dcp_dev, *dev;
+    struct snd_pcm_substream *substream;
+    struct lock data_lock, runtime_lock;
+    bool connected, open_unplugged, runtime_live;
+    unsigned connection_cookie, open_cookie;
+    void *elements, *productattrs;
+    struct dma_chan *chan;
+};
+static const struct snd_pcm_hardware dcp_pcm_hw = {.info = 123};
+static const struct snd_pcm_hardware dcp_pcm_hw_unplugged = {.info = 456};
+static struct device *expected;
+static int remote_error, init_error, refine_error, open_error;
+static unsigned dma_gets, dma_puts, dma_releases, reads;
+static bool replaced;
+static int dcp_audio_dma_get(struct device *dev) { assert(dev == expected); dma_gets++; return 0; }
+static void dcp_audio_dma_put(struct device *dev) { assert(dev == expected); dma_puts++; }
+static int dcpaud_init_dma(struct dcp_audio *audio) { (void)audio; return init_error; }
+static void dcpaud_release_dma(struct dcp_audio *audio) { (void)audio; dma_releases++; }
+static u64 dcp_audiosrv_instance(struct device *dev) { assert(dev == expected); return 7; }
+static bool dcp_audiosrv_replaced(struct device *dev, u64 gen)
+{ assert(dev == expected && gen == 7); if (replaced) remote_error = 0; return replaced; }
+static int dcp_audiosrv_get_elements(struct device *dev, void *out, size_t cap)
+{
+    assert(dev == expected && cap == DCPAUD_ELEMENTS_MAXSIZE);
+    (void)out; reads++; return remote_error;
+}
+static int dcp_audiosrv_get_product_attrs(struct device *dev, void *out, size_t cap)
+{ assert(dev == expected && cap == DCPAUD_PRODUCTATTRS_MAXSIZE); (void)out; reads++; return 0; }
+#define dcpaud_rule_format NULL
+#define dcpaud_rule_channels NULL
+#define dcpaud_rule_rate NULL
+#define snd_pcm_hw_rule_add(...) ((void)0)
+static int snd_dmaengine_pcm_refine_runtime_hwparams(struct snd_pcm_substream *s,
+    struct snd_dmaengine_dai_dma_data *data, struct snd_pcm_hardware *hw, struct dma_chan *chan)
+{ (void)s; (void)data; (void)hw; (void)chan; return refine_error; }
+static int snd_pcm_hw_constraint_integer(struct snd_pcm_runtime *runtime, unsigned p)
+{ (void)runtime; (void)p; return 0; }
+static int snd_dmaengine_pcm_open(struct snd_pcm_substream *s, struct dma_chan *chan)
+{ (void)s; (void)chan; return open_error; }
+static void snd_dmaengine_pcm_close(struct snd_pcm_substream *s) { (void)s; }
+static int snd_pcm_set_managed_buffer(struct snd_pcm_substream *s, int type,
+    struct device *dev, size_t lo, size_t hi)
+{ (void)s; (void)type; (void)dev; (void)lo; (void)hi; return 0; }
+''' + '\n'.join(block(source, f) for f in (
+        'static struct device *dcpaud_substream_dcp_dev(',
+        'static int dcpaud_read_remote_info(', 'static int dcp_pcm_open(')) + r'''
+int main(void)
+{
+    struct device dcp_dev;
+    struct dcpaud_card private = {.dcp_dev = &dcp_dev};
+    struct snd_card card = {.private_data = &private};
+    struct snd_pcm_runtime runtime = {0};
+    struct dcp_audio audio = {.connected = true};
+    struct snd_pcm pcm = {.private_data = &audio, .card = &card};
+    struct snd_pcm_substream sub = {.pcm = &pcm, .runtime = &runtime,
+                                    .dma_buffer = {.dev = {.type = 1}}};
+    audio.substream = &sub;
+    expected = &dcp_dev;
+    /* Unbind has cleared the driver's reference; the card remains alive. */
+    assert(!audio.dcp_dev);
+    assert(!dcpaud_read_remote_info(&audio) && reads == 2);
+    assert(!dcp_pcm_open(&sub) && dma_gets == 1 && !dma_puts && audio.runtime_live);
+    /* The same device must receive every DMA unwind, including the retry. */
+    init_error = -EIO;
+    assert(dcp_pcm_open(&sub) == -EIO && dma_puts == 1 && !dma_releases);
+    init_error = 0;
+    remote_error = -ENODEV;
+    assert(!dcp_pcm_open(&sub) && dma_puts == 2 && dma_releases == 1 && audio.open_unplugged);
+    remote_error = -EINVAL;
+    assert(dcp_pcm_open(&sub) == -EINVAL && dma_puts == 3 && dma_releases == 2);
+    replaced = true;
+    assert(!dcp_pcm_open(&sub));
+    replaced = false;
+    refine_error = -EIO;
+    assert(dcp_pcm_open(&sub) == -EIO && dma_puts == 4 && dma_releases == 3);
+    refine_error = 0;
+    open_error = -ENOMEM;
+    assert(dcp_pcm_open(&sub) == -ENOMEM && dma_puts == 5 && dma_releases == 4);
+    assert(!audio.data_lock.held && !audio.runtime_lock.held);
+    return 0;
+}
+'''

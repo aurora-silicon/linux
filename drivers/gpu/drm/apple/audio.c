@@ -208,7 +208,7 @@ static void dcpaud_card_free(struct snd_card *card)
 }
 
 /*
- * PCM close and teardown callbacks can run after dcpaud_unbind() has cleared
+ * PCM callbacks can run after dcpaud_unbind() has cleared
  * dcpaud->dcp_dev. Prefer the card-owned reference held until dcpaud_card_free().
  */
 static struct device *dcpaud_substream_dcp_dev(struct snd_pcm_substream *substream)
@@ -275,14 +275,15 @@ static const struct snd_pcm_hardware dcp_pcm_hw_unplugged = {
 
 static int dcpaud_read_remote_info(struct dcp_audio *dcpaud)
 {
+	struct device *dcp_dev = dcpaud_substream_dcp_dev(dcpaud->substream);
 	int ret;
 
-	ret = dcp_audiosrv_get_elements(dcpaud->dcp_dev, dcpaud->elements,
+	ret = dcp_audiosrv_get_elements(dcp_dev, dcpaud->elements,
 					DCPAUD_ELEMENTS_MAXSIZE);
 	if (ret < 0)
 		return ret;
 
-	ret = dcp_audiosrv_get_product_attrs(dcpaud->dcp_dev, dcpaud->productattrs,
+	ret = dcp_audiosrv_get_product_attrs(dcp_dev, dcpaud->productattrs,
 					     DCPAUD_PRODUCTATTRS_MAXSIZE);
 	if (ret < 0)
 		return ret;
@@ -551,6 +552,7 @@ static void dcpaud_free_void_buffer(struct snd_pcm_substream *substream)
 static int dcp_pcm_open(struct snd_pcm_substream *substream)
 {
 	struct dcp_audio *dcpaud = substream->pcm->private_data;
+	struct device *dcp_dev = dcpaud_substream_dcp_dev(substream);
 	struct snd_dmaengine_dai_dma_data dma_data = {
 		.flags = SND_DMAENGINE_PCM_DAI_FLAG_PACK,
 	};
@@ -580,7 +582,7 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 		goto refine;
 	}
 
-	ret = dcp_audio_dma_get(dcpaud->dcp_dev);
+	ret = dcp_audio_dma_get(dcp_dev);
 	if (ret < 0)
 		return ret;
 
@@ -591,7 +593,7 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 		goto err_put_dma;
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
-	gen = dcp_audiosrv_instance(dcpaud->dcp_dev);
+	gen = dcp_audiosrv_instance(dcp_dev);
 #endif
 	ret = dcpaud_read_remote_info(dcpaud);
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T6030_AUDIO)
@@ -604,7 +606,7 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 	 * (a non-zero retcode); a missing service, a timeout or no memory is
 	 * not waited out.
 	 */
-	if (ret == -EINVAL && dcp_audiosrv_replaced(dcpaud->dcp_dev, gen)) {
+	if (ret == -EINVAL && dcp_audiosrv_replaced(dcp_dev, gen)) {
 		dev_dbg(dcpaud->dev, "sink info read failed on a replaced instance (%d), retrying\n",
 			ret);
 		mutex_lock(&dcpaud->data_lock);
@@ -647,7 +649,7 @@ static int dcp_pcm_open(struct snd_pcm_substream *substream)
 
 fallback_unplugged:
 	dcpaud_release_dma(dcpaud);
-	dcp_audio_dma_put(dcpaud->dcp_dev);
+	dcp_audio_dma_put(dcp_dev);
 	have_dma = false;
 	hw = dcp_pcm_hw_unplugged;
 refine:
@@ -706,7 +708,7 @@ opened:
 err_release_dma:
 	dcpaud_release_dma(dcpaud);
 err_put_dma:
-	dcp_audio_dma_put(dcpaud->dcp_dev);
+	dcp_audio_dma_put(dcp_dev);
 	return ret;
 }
 
