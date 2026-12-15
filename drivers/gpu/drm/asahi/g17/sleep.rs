@@ -1095,7 +1095,7 @@ impl Firmware {
         ).inspect_err(at("attach"))?;
         self.uat.confirm_firmware_root_entries(root_entries).inspect_err(at("confirm"))?;
         self.uat.mirror_secondary_root().inspect_err(at("mirror"))?;
-        self.init_m5_roles(board, &at)?;
+        self.init_m5_roles(cfg, board, &at)?;
         let boot_ns = super::now_ns().saturating_sub(t0);
         self.primary.notify(super::MSG_POWER_ON_DONE)?;
         self.secondary.as_ref().ok_or(EINVAL)?.notify(super::MSG_POWER_ON_DONE)?;

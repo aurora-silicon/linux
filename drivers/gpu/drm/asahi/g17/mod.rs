@@ -954,11 +954,12 @@ impl Firmware {
     /// Both roots and their aliases must be ready before either endpoint starts.
     fn init_m5_roles<F: FnOnce(&Error)>(
         &mut self,
+        cfg: &Config,
         board: &fw::m5::initdata::Board,
         at: impl Fn(&'static str) -> F,
     ) -> Result {
         let dev = self.primary.state.shared.dev.clone();
-        match self.primary.state.shared.cfg.m5_preparation() {
+        match cfg.m5_preparation() {
             M5Preparation::J813LogBuffers => {
                 // The J813's log buffers, GFX1's first and then GFX's, in macOS 27.0's order and
                 // before any endpoint of theirs is started.
@@ -3119,7 +3120,7 @@ impl Gpu {
             .confirm_firmware_root_entries(root_entries)
             .inspect_err(at("root confirmation"))?;
         session.uat.mirror_secondary_root().inspect_err(at("secondary root"))?;
-        session.init_m5_roles(board, &at)?;
+        session.init_m5_roles(cfg, board, &at)?;
         let secondary = session.secondary.as_mut().ok_or(EINVAL)?;
         session.primary.notify(MSG_POWER_ON_DONE)?;
         secondary.notify(MSG_POWER_ON_DONE)?;
