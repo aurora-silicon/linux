@@ -92,10 +92,9 @@ pub(crate) struct Config {
     pub(crate) deep_sleep: bool,
     /// Where a deep sleep stops the firmware.
     pub(crate) sleep_stop: SleepStop,
-    /// The stop at the commit touches neither the ASC's page nor the GFX word after the idle
-    /// (G15S, where the stop is left to the commit).
+    /// Whether a commit-time stop must avoid the ASC page and GFX word after idle.
     pub(crate) sleep_quiet_stop: bool,
-    /// The SRAM a stop in `.prepare` saves before the idle and the restart writes back.
+    /// The SRAM saved in `.prepare` and written back on restart.
     pub(crate) sleep_sram: Option<SleepSram>,
     /// Whether render work accepts scratch for ray queries.
     pub(crate) supports_render_scs: bool,
@@ -122,7 +121,7 @@ pub(crate) struct Config {
     pub(crate) telemetry_protocol: crate::g17::telemetry::Protocol,
 }
 
-/// SRAM in the "sgx" window that a stop in `.prepare` saves with the firmware running and the
+/// SRAM in the "sgx" window that `.prepare` saves with the firmware running and the
 /// restart writes back with GFX on, before the run bit. Offsets in bytes from the window.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SleepSram {
@@ -669,8 +668,9 @@ pub(crate) mod t6031 {
         host_block_zero_order: super::t6030::CONFIG.host_block_zero_order,
         host_block_ready: false,
         deep_sleep: true,
-        sleep_stop: super::SleepStop::Prepare,
-        sleep_quiet_stop: true,
+        // An idled G15C needs a real wake. Keep it running until sleep is committed.
+        sleep_stop: super::SleepStop::Commit,
+        sleep_quiet_stop: false,
         sleep_sram: Some(super::SleepSram {
             start: 0xd60000,
             save: 0x20000,

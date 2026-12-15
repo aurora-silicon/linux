@@ -33,6 +33,11 @@ pub(crate) struct FwMemHandle {
 }
 
 #[repr(C)]
+pub(crate) struct RtWorkerCtx {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
 pub(crate) struct WorkCtx {
     _opaque: [u8; 0],
 }
@@ -61,6 +66,47 @@ extern "C" {
     ) -> *mut PmCtx;
     fn aurora_shim_pm_post_fw_ready(ctx: *mut PmCtx);
     fn aurora_shim_set_auto_pm(dev: *mut bindings::device, enable: bool) -> c_int;
+    fn aurora_shim_sleep_pd_init(dev: *mut bindings::device) -> i32;
+    fn aurora_shim_sleep_pd_suspend_noirq_hold(
+        dev: *mut bindings::device,
+        hold_firmware: bool,
+    ) -> i32;
+    fn aurora_shim_sleep_pd_resume_noirq_release(dev: *mut bindings::device) -> i32;
+    fn aurora_shim_pm_suspend_via_firmware() -> bool;
+    fn aurora_shim_pm_resume_via_firmware() -> bool;
+    fn aurora_shim_pm_dark_wake() -> bool;
+    fn aurora_shim_sleep_resume_count() -> u64;
+    fn aurora_shim_g16_tvm_enable(dev: *mut bindings::device) -> i32;
+    fn aurora_shim_g16_hold_for_snapshot(dev: *mut bindings::device) -> i32;
+    fn aurora_shim_sleep_power_lower(dev: *mut bindings::device) -> i32;
+    fn aurora_shim_sleep_power_raise(dev: *mut bindings::device, saved: u32) -> i32;
+    fn aurora_shim_sleep_power_auto_on(dev: *mut bindings::device, saved: u32) -> i32;
+    fn aurora_shim_rtkit_sleep_return(rtk: *mut bindings::apple_rtkit, cpu: *mut u8) -> i32;
+    fn aurora_shim_stage_a_supported(
+        dev: *mut bindings::device,
+        classic: bool,
+        peers: *const SleepPeer,
+    ) -> bool;
+    fn aurora_shim_g17_pmp_restore(dev: *mut bindings::device) -> i32;
+    fn aurora_shim_clpc_quiesce(ctx: *mut ClpcCtx);
+    fn aurora_shim_stage_a_sysfs_unregister(dev: *mut bindings::device);
+    fn aurora_shim_sleep_commit_prepare(
+        dev: *mut bindings::device,
+        peers: *const SleepPeer,
+        bridge: *mut u8,
+        gating: *mut u8,
+    ) -> *mut c_void;
+    fn aurora_shim_sleep_commit_finish(
+        ptr: *mut c_void,
+        saved: *mut u32,
+        ok_out: *mut bool,
+    ) -> bool;
+    fn aurora_shim_stage_a_sysfs_register(
+        dev: *mut bindings::device,
+        ctx: *mut c_void,
+        show: StageAShowFn,
+        store: StageAStoreFn,
+    ) -> i32;
     fn aurora_shim_pm_detach(ctx: *mut PmCtx);
     fn aurora_shim_of_mem_region(
         dev: *mut bindings::device,
@@ -111,18 +157,28 @@ extern "C" {
     #[cfg(CONFIG_KUNIT = "y")]
     fn aurora_shim_mem_live() -> core::ffi::c_long;
     fn aurora_shim_fw_free(handle: *mut FwMemHandle);
+    fn aurora_shim_rt_worker_alloc() -> *mut RtWorkerCtx;
+    fn aurora_shim_rt_worker_destroy(rt_worker: *mut RtWorkerCtx);
     fn aurora_shim_work_alloc(
+        fn_cb: unsafe extern "C" fn(*mut c_void),
+        ctx: *mut c_void,
+    ) -> *mut WorkCtx;
+    fn aurora_shim_work_alloc_rt(
+        rt_worker: *mut RtWorkerCtx,
         fn_cb: unsafe extern "C" fn(*mut c_void),
         ctx: *mut c_void,
     ) -> *mut WorkCtx;
     fn aurora_shim_work_queue(work_ctx: *mut WorkCtx) -> bool;
     fn aurora_shim_work_disable(work_ctx: *mut WorkCtx);
+    fn aurora_shim_work_flush(work_ctx: *mut WorkCtx);
+    fn aurora_shim_work_enable(work_ctx: *mut WorkCtx);
     fn aurora_shim_work_destroy(work_ctx: *mut WorkCtx);
     fn aurora_shim_delayed_work_alloc(
         fn_cb: unsafe extern "C" fn(*mut c_void),
         ctx: *mut c_void,
     ) -> *mut DelayedWorkCtx;
     fn aurora_shim_delayed_work_arm(dwork_ctx: *mut DelayedWorkCtx, delay_ms: c_uint) -> bool;
+    fn aurora_shim_delayed_work_mod(dwork_ctx: *mut DelayedWorkCtx, delay_ms: c_uint) -> bool;
     fn aurora_shim_delayed_work_cancel(dwork_ctx: *mut DelayedWorkCtx);
     fn aurora_shim_delayed_work_destroy(dwork_ctx: *mut DelayedWorkCtx);
     fn aurora_shim_hrtimer_alloc(
@@ -190,6 +246,7 @@ extern "C" {
     fn aurora_shim_backlog_alloc(
         fn_cb: unsafe extern "C" fn(*mut c_void),
         ctx: *mut c_void,
+        util_min: u32,
     ) -> *mut c_void;
     #[cfg(CONFIG_KUNIT = "y")]
     fn aurora_shim_backlog_selftest(
@@ -287,6 +344,15 @@ extern "C" {
     fn aurora_shim_clpc_has_gpu(ctx: *const ClpcCtx) -> bool;
     fn aurora_shim_clpc_set_effort(ctx: *mut ClpcCtx, effort_ptr: *mut c_void);
     fn aurora_shim_clpc_poke(ctx: *mut ClpcCtx);
+    fn aurora_shim_clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32);
+    fn aurora_shim_clpc_power_cap(ctx: *mut ClpcCtx) -> u32;
+    fn aurora_shim_zone_temp(name: *const c_char, temp: *mut c_int) -> c_int;
+    fn aurora_shim_zone_passive(name: *const c_char, temp: *mut c_int) -> c_int;
+    fn aurora_shim_fans_request(
+        dev: *mut bindings::device,
+        permille: c_uint,
+        min_step_rpm: c_uint,
+    ) -> c_int;
     fn aurora_shim_clpc_put(ctx: *mut ClpcCtx);
     fn aurora_shim_feed_qos_alloc(floor_pct: c_uint) -> *mut FeedQosCtx;
     fn aurora_shim_feed_qos_apply(ctx: *mut FeedQosCtx, enabled: bool) -> bool;
@@ -296,6 +362,7 @@ extern "C" {
         rtk: *mut bindings::apple_rtkit,
         util_min: c_int,
     ) -> c_int;
+    fn aurora_shim_cpu_capacity_bounds(max_non_top_out: *mut u32, top_out: *mut u32);
     fn aurora_shim_module_try_get() -> bool;
     fn aurora_shim_userptr_pin(
         dev: *mut bindings::device,
@@ -821,12 +888,36 @@ pub(crate) fn fw_free(handle: *mut FwMemHandle) {
 }
 
 #[inline]
+pub(crate) fn rt_worker_alloc() -> *mut RtWorkerCtx {
+    // SAFETY: spawns a dedicated `sched_set_fifo_low` kthread worker (`aurora_rt_ev`).
+    unsafe { aurora_shim_rt_worker_alloc() }
+}
+
+#[inline]
+pub(crate) fn rt_worker_destroy(rt_worker: *mut RtWorkerCtx) {
+    if !rt_worker.is_null() {
+        // SAFETY: `rt_worker` was returned by `rt_worker_alloc` and all its works are destroyed.
+        unsafe { aurora_shim_rt_worker_destroy(rt_worker) };
+    }
+}
+
+#[inline]
 pub(crate) fn work_alloc(
     fn_cb: unsafe extern "C" fn(*mut c_void),
     ctx: *mut c_void,
 ) -> *mut WorkCtx {
     // SAFETY: caller ensures `ctx` remains valid until `work_destroy` completes.
     unsafe { aurora_shim_work_alloc(fn_cb, ctx) }
+}
+
+#[inline]
+pub(crate) fn work_alloc_rt(
+    rt_worker: *mut RtWorkerCtx,
+    fn_cb: unsafe extern "C" fn(*mut c_void),
+    ctx: *mut c_void,
+) -> *mut WorkCtx {
+    // SAFETY: `rt_worker` and `ctx` remain valid until `work_destroy` completes.
+    unsafe { aurora_shim_work_alloc_rt(rt_worker, fn_cb, ctx) }
 }
 
 #[inline]
@@ -839,13 +930,25 @@ pub(crate) fn work_queue(work_ctx: *mut WorkCtx) -> bool {
 }
 
 /// Wait for a running `work_ctx` to finish and refuse every later `work_queue` (an IRQ that
-/// loaded the pointer earlier) until `work_destroy`. Sleeps.
+/// loaded the pointer earlier) until `work_enable` or `work_destroy`. Sleeps.
 #[inline]
 pub(crate) fn work_disable(work_ctx: *mut WorkCtx) {
     if !work_ctx.is_null() {
         // SAFETY: `work_ctx` was returned by `work_alloc` and not yet destroyed.
         unsafe { aurora_shim_work_disable(work_ctx) };
     }
+}
+
+#[inline]
+pub(crate) fn work_flush(work_ctx: *mut WorkCtx) {
+    // SAFETY: the bound driver retains this work item until shutdown.
+    unsafe { aurora_shim_work_flush(work_ctx) };
+}
+
+#[inline]
+pub(crate) fn work_enable(work_ctx: *mut WorkCtx) {
+    // SAFETY: balances work_disable on a live, device-owned work item.
+    unsafe { aurora_shim_work_enable(work_ctx) };
 }
 
 #[inline]
@@ -875,6 +978,16 @@ pub(crate) fn delayed_work_arm(dwork_ctx: *mut DelayedWorkCtx, delay_ms: u32) ->
     }
     // SAFETY: `dwork_ctx` was returned by `delayed_work_alloc` and not yet destroyed.
     unsafe { aurora_shim_delayed_work_arm(dwork_ctx, delay_ms) }
+}
+
+/// Run `dwork_ctx` after `delay_ms`, replacing any pending timer. Never sleeps.
+#[inline]
+pub(crate) fn delayed_work_mod(dwork_ctx: *mut DelayedWorkCtx, delay_ms: u32) -> bool {
+    if dwork_ctx.is_null() {
+        return false;
+    }
+    // SAFETY: `dwork_ctx` was returned by `delayed_work_alloc` and not yet destroyed.
+    unsafe { aurora_shim_delayed_work_mod(dwork_ctx, delay_ms) }
 }
 
 /// Cancel a pending run and wait for a running one. Sleeps.
@@ -1328,9 +1441,22 @@ impl Backlog {
     /// Run `fn_cb(ctx)` from the backlog's work, on a kthread worker of its own, bound to no CPU,
     /// at the lowest real-time priority, as stock's submission worker
     /// (`asahi_g17_rt_sub_create`, g17/rt_events.c:310-333). `None` when it cannot be made.
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn new(fn_cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void) -> Option<Self> {
+        Self::new_with_util_min(fn_cb, ctx, 0)
+    }
+
+    /// Like [`Self::new`], ensuring the kthread worker's `uclamp_min` is at least `util_min`
+    /// when non-zero and `CONFIG_UCLAMP_TASK` is enabled, so the scheduler steers it onto
+    /// top-capacity CPUs without pinning CPU affinity.
+    pub(crate) fn new_with_util_min(
+        fn_cb: unsafe extern "C" fn(*mut c_void),
+        ctx: *mut c_void,
+        util_min: u32,
+    ) -> Option<Self> {
         // SAFETY: the caller keeps `ctx` valid until `stop` returns.
-        core::ptr::NonNull::new(unsafe { aurora_shim_backlog_alloc(fn_cb, ctx) }).map(Self)
+        core::ptr::NonNull::new(unsafe { aurora_shim_backlog_alloc(fn_cb, ctx, util_min) })
+            .map(Self)
     }
 
     /// Run the function soon.
@@ -1824,6 +1950,46 @@ pub(crate) fn clpc_poke(ctx: *mut ClpcCtx) {
     }
 }
 
+#[inline]
+pub(crate) fn clpc_set_power_mw(ctx: *mut ClpcCtx, power_mw: u32) {
+    if !ctx.is_null() {
+        // SAFETY: `ctx` is held alive by the caller's `ClpcGuard`.
+        unsafe { aurora_shim_clpc_set_power_mw(ctx, power_mw) };
+    }
+}
+
+#[inline]
+pub(crate) fn clpc_power_cap(ctx: *mut ClpcCtx) -> u32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` is held alive by the caller's `ClpcGuard`.
+    unsafe { aurora_shim_clpc_power_cap(ctx) }
+}
+
+pub(crate) fn zone_temp(name: &CStr) -> Option<i32> {
+    let mut temp: c_int = 0;
+    // SAFETY: `name` is NUL-terminated and `temp` is a valid destination.
+    let ret = unsafe { aurora_shim_zone_temp(name.as_char_ptr(), &mut temp) };
+    (ret == 0 && (0..=125_000).contains(&temp)).then_some(temp)
+}
+
+pub(crate) fn zone_passive(name: &CStr) -> Option<i32> {
+    let mut temp: c_int = 0;
+    // SAFETY: `name` is NUL-terminated and `temp` is a valid destination.
+    let ret = unsafe { aurora_shim_zone_passive(name.as_char_ptr(), &mut temp) };
+    (ret == 0 && (1..=125_000).contains(&temp)).then_some(temp)
+}
+
+pub(crate) fn fans_request(
+    dev: *mut bindings::device,
+    permille: u32,
+    min_step_rpm: u32,
+) -> i32 {
+    // SAFETY: `dev` is NULL (shim locks `macsmc-hwmon` internally) or a locked bound hwmon device.
+    unsafe { aurora_shim_fans_request(dev, permille, min_step_rpm) }
+}
+
 pub(crate) fn feed_qos_alloc(floor_pct: u32) -> *mut FeedQosCtx {
     // SAFETY: Allocates and registers a cpufreq QoS context (or returns NULL when disabled).
     unsafe { aurora_shim_feed_qos_alloc(floor_pct) }
@@ -1847,6 +2013,15 @@ pub(crate) fn feed_qos_destroy(ctx: *mut FeedQosCtx) {
 pub(crate) fn rtkit_set_rx_util_min(rtk: *mut bindings::apple_rtkit, util_min: i32) -> i32 {
     // SAFETY: NULL is ignored; valid RTKit handle is live while caller holds it.
     unsafe { aurora_shim_rtkit_set_rx_util_min(rtk, util_min) }
+}
+
+/// Asymmetric CPU capacity bounds `(max_non_top, top)` on the 0..1024 scale across possible CPUs.
+/// On symmetric systems `max_non_top` is `0`.
+pub(crate) fn cpu_capacity_bounds() -> (u32, u32) {
+    let (mut max_non_top, mut top) = (0u32, 0u32);
+    // SAFETY: both out-pointers are valid for the duration of the call.
+    unsafe { aurora_shim_cpu_capacity_bounds(&mut max_non_top, &mut top) };
+    (max_non_top, top)
 }
 
 pub(crate) struct UserptrPin {
@@ -2111,4 +2286,131 @@ pub(crate) fn trace_complete(
     });
     // SAFETY: `raw` is either null or a live `dma_fence` reference held by the caller.
     unsafe { aurora_trace_complete(qid, stamp, hw_stamp, gpu_start, gpu_end, raw) };
+}
+
+pub(crate) type StageAShowFn = unsafe extern "C" fn(*mut c_void, *mut u8, usize) -> isize;
+pub(crate) type StageAStoreFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32;
+
+pub(crate) fn sleep_pd_init(dev: *mut bindings::device) -> Result {
+    // SAFETY: `dev` is valid during platform probe.
+    to_result(unsafe { aurora_shim_sleep_pd_init(dev) })
+}
+
+pub(crate) fn sleep_pd_suspend_noirq_hold(dev: *mut bindings::device, hold_firmware: bool) -> i32 {
+    // SAFETY: called from PM core `suspend_noirq` on a bound GPU device.
+    unsafe { aurora_shim_sleep_pd_suspend_noirq_hold(dev, hold_firmware) }
+}
+
+pub(crate) fn sleep_pd_resume_noirq_release(dev: *mut bindings::device) -> i32 {
+    // SAFETY: called from PM core `resume_noirq` on a bound GPU device.
+    unsafe { aurora_shim_sleep_pd_resume_noirq_release(dev) }
+}
+
+pub(crate) fn pm_suspend_via_firmware() -> bool {
+    // SAFETY: reads PM core global suspend mode flag.
+    unsafe { aurora_shim_pm_suspend_via_firmware() }
+}
+
+pub(crate) fn pm_resume_via_firmware() -> bool {
+    // SAFETY: reads PM core global resume mode flag.
+    unsafe { aurora_shim_pm_resume_via_firmware() }
+}
+
+pub(crate) fn pm_dark_wake() -> bool {
+    // SAFETY: reads PM core global dark-wake flag.
+    unsafe { aurora_shim_pm_dark_wake() }
+}
+
+pub(crate) fn sleep_resume_count() -> u64 {
+    // SAFETY: reads atomic/READ_ONCE resume counter from apple_sleep.
+    unsafe { aurora_shim_sleep_resume_count() }
+}
+
+pub(crate) fn g16_tvm_enable(dev: *mut bindings::device) -> Result {
+    // SAFETY: `dev` is the bound GPU device.
+    to_result(unsafe { aurora_shim_g16_tvm_enable(dev) })
+}
+
+pub(crate) fn g16_hold_for_snapshot(dev: *mut bindings::device) -> Result {
+    // SAFETY: the bound GPU device has an active PM vote during probe.
+    to_result(unsafe { aurora_shim_g16_hold_for_snapshot(dev) })
+}
+
+pub(crate) fn sleep_power_lower(dev: *mut bindings::device) -> Result {
+    // SAFETY: `dev` is the bound GPU device.
+    to_result(unsafe { aurora_shim_sleep_power_lower(dev) })
+}
+
+pub(crate) fn sleep_power_raise(dev: *mut bindings::device, saved: u32) -> Result {
+    // SAFETY: `dev` is the bound GPU device.
+    to_result(unsafe { aurora_shim_sleep_power_raise(dev, saved) })
+}
+
+pub(crate) fn sleep_power_auto_on(dev: *mut bindings::device, saved: u32) -> Result {
+    // SAFETY: `dev` is the bound GPU device.
+    to_result(unsafe { aurora_shim_sleep_power_auto_on(dev, saved) })
+}
+
+pub(crate) fn rtkit_sleep_return(rtk: *mut bindings::apple_rtkit, cpu: *mut u8) -> Result {
+    // SAFETY: the primary RTKit handle and ASC control register remain live across sleep.
+    to_result(unsafe { aurora_shim_rtkit_sleep_return(rtk, cpu) })
+}
+
+pub(crate) fn g17_pmp_restore(dev: *mut bindings::device) -> Result {
+    // SAFETY: the GPU device and its DT node remain bound over sleep.
+    to_result(unsafe { aurora_shim_g17_pmp_restore(dev) })
+}
+
+pub(crate) fn stage_a_supported(
+    dev: *mut bindings::device,
+    classic: bool,
+    peers: [SleepPeer; 2],
+) -> bool {
+    // SAFETY: the bound device owns both records' handles. The check retains no pointers.
+    unsafe { aurora_shim_stage_a_supported(dev, classic, peers.as_ptr()) }
+}
+
+pub(crate) fn clpc_quiesce(ctx: *mut ClpcCtx) {
+    // SAFETY: the platform owns the optional context and Stage A has excluded new kicks.
+    unsafe { aurora_shim_clpc_quiesce(ctx) }
+}
+
+pub(crate) fn stage_a_sysfs_unregister(dev: *mut bindings::device) {
+    // SAFETY: the platform device is still live and retains its driver resources.
+    unsafe { aurora_shim_stage_a_sysfs_unregister(dev) }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct SleepPeer {
+    pub(crate) rtk: *mut bindings::apple_rtkit,
+    pub(crate) mbox: *mut AppleMbox,
+}
+
+pub(crate) fn sleep_commit_prepare(
+    dev: *mut bindings::device,
+    peers: [SleepPeer; 2],
+    bridge: *mut u8,
+    gating: *mut u8,
+) -> Result<*mut c_void> {
+    // SAFETY: copies both records. The bound GPU owns the handles and optional SGX mappings.
+    let ptr = unsafe { aurora_shim_sleep_commit_prepare(dev, peers.as_ptr(), bridge, gating) };
+    kernel::error::from_err_ptr(ptr)
+}
+
+pub(crate) fn sleep_commit_finish(ptr: *mut c_void, saved: &mut u32) -> (bool, bool) {
+    let mut ok = false;
+    // SAFETY: `ptr` came from `sleep_commit_prepare` and is finished at most once.
+    let stopped = unsafe { aurora_shim_sleep_commit_finish(ptr, saved, &mut ok) };
+    (stopped, ok)
+}
+
+pub(crate) fn stage_a_sysfs_register(
+    dev: *mut bindings::device,
+    ctx: *mut c_void,
+    show: StageAShowFn,
+    store: StageAStoreFn,
+) -> Result {
+    // SAFETY: `dev` is valid during probe and `ctx` outlives the devm sysfs attribute.
+    to_result(unsafe { aurora_shim_stage_a_sysfs_register(dev, ctx, show, store) })
 }
