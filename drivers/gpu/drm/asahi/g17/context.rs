@@ -311,6 +311,24 @@ impl Kill {
     }
 }
 
+/// One compute command of an owner, from before its SUBMIT provisions the owner's compute backing
+/// until the command is dropped. While any is held, what the owner was given back for its
+/// publications is kept for them ([`Context::compute_claimed`]).
+pub(crate) struct ComputeClaim(Arc<Context>);
+
+impl ComputeClaim {
+    pub(crate) fn new(context: &Arc<Context>) -> Self {
+        context.compute_claims.fetch_add(1, Ordering::AcqRel);
+        Self(context.clone())
+    }
+}
+
+impl Drop for ComputeClaim {
+    fn drop(&mut self) {
+        self.0.compute_claims.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct ActiveRender {
     generation: u64,
     sequence: u64,
@@ -334,7 +352,6 @@ pub(crate) struct Context {
     hold: Arc<mmu::ContextHold>,
     status: Arc<VmStatus>,
     scheduler: Arc<SchedulerStorage>,
-    scheduler_generation: u32,
     published: AtomicBool,
     /// The kill of this context, through a compute queue or on its render pairs' behalf. Shared
     /// with the [`FirmwarePages`] a queue keeps after its owner exited.
@@ -343,7 +360,7 @@ pub(crate) struct Context {
     /// scheduler page's killed state), `u64::MAX` before ([`Self::restarted_since_kill`]).
     kill_seen: AtomicU64,
     /// The host's recovery generation at this context's first close, `u64::MAX` while open
-    /// ([`Self::note_closed`], [`Self::restarted_since_close`]).
+    /// ([`Self::note_closed`], [`Self::is_closed`]).
     closed_generation: AtomicU64,
     /// The kernel closed this context's queue on its client's behalf
     /// (`Firmware::close_failed_owners`) and the client has not closed it yet.
@@ -351,6 +368,9 @@ pub(crate) struct Context {
     /// Advisory count of bound compute channels: publication still checks the physical binding
     /// under the device mutex. Zero skips an inline attempt known to need admission.
     compute_bindings: AtomicU32,
+    /// This owner's compute commands from before their SUBMIT provisioned them until they are
+    /// dropped ([`ComputeClaim`]): while there are any, the owner's spare compute backing stays.
+    compute_claims: AtomicU32,
     /// Shared monotonic compute completion ordinal / submit sequence across an M5 multi-channel
     /// context's physical compute queues.
     compute_ordinal: AtomicU32,
@@ -443,7 +463,6 @@ impl Context {
             Ok(())
         })?;
         fence(Ordering::SeqCst);
-        let scheduler_generation = super::ids::OBJECTS.object()?;
         let scheduler = Arc::new(scheduler, GFP_KERNEL)?;
         // Both firmware and host write work nodes (reused every 63 submissions
         // and zeroed on pool reuse). M5 keeps the whole work-state object
@@ -518,13 +537,13 @@ impl Context {
             hold,
             status,
             scheduler,
-            scheduler_generation,
             published: AtomicBool::new(false),
             kill,
             kill_seen: AtomicU64::new(u64::MAX),
             closed_generation: AtomicU64::new(u64::MAX),
             closed_for_open_client: AtomicBool::new(false),
             compute_bindings: AtomicU32::new(0),
+            compute_claims: AtomicU32::new(0),
             compute_ordinal: AtomicU32::new(0),
             render_seen: AtomicBool::new(false),
             render_active: AtomicU32::new(0),
@@ -571,6 +590,10 @@ impl Context {
         if !self.render_seen.load(Ordering::Relaxed) {
             self.render_seen.store(true, Ordering::Release);
         }
+    }
+    /// Whether a compute command of this owner holds a [`ComputeClaim`].
+    pub(crate) fn compute_claimed(&self) -> bool {
+        self.compute_claims.load(Ordering::Acquire) != 0
     }
     /// Active (published and unretired) render count for this context.
     pub(crate) fn render_active(&self) -> u32 {
@@ -834,9 +857,6 @@ impl Context {
     pub(crate) fn shares_execution(&self, other: &Context) -> bool {
         self.share.is_some() && core::ptr::eq(&*self.execution, &*other.execution)
     }
-    pub(crate) fn scheduler_generation(&self) -> u32 {
-        self.scheduler_generation
-    }
     /// The pages an installed queue record of this context still names: the
     /// scheduler page and the work storage holding the job-list head. A retained
     /// physical queue keeps these after dropping the context itself.
@@ -973,10 +993,6 @@ impl Context {
         self.closed_for_open_client.load(Ordering::Acquire)
     }
 
-    /// The host accepted a GPU restart (`generation`) after this context's first close.
-    pub(crate) fn restarted_since_close(&self, generation: u64) -> bool {
-        restarted_after(self.closed_generation.load(Ordering::Acquire), generation)
-    }
 
     /// The firmware finished the kill of this context (`killed`, its scheduler page) and the
     /// host accepted a GPU restart (`generation`) after it first saw that. See [`restarted_since`].

@@ -130,16 +130,17 @@ fn stats_show(shared: &Arc<Shared>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 }
 
 impl Shared {
-    /// Schedules a delayed poll while idle so DVFS utilization decays to S1 and a held CLPC
-    /// memory/fabric floor expires cleanly after all flights drain.
+    /// Finish reporting the drain, then let utilization and cooling decay on their own cadences.
     fn arm_idle_power_poll(self: &Arc<Self>, firmware: &Firmware) {
         if firmware.recovery.failed().is_some() {
             return;
         }
-        let delay_ns = if firmware.power.clpc_holding() {
+        let delay_ns = if firmware.power.needs_drain_poll() {
             super::power::policy::CLPC_IDLE_HOLD_NS
         } else if firmware.power.utilization.decaying() {
             super::power::policy::WINDOW_NS
+        } else if firmware.power.backstop_releasing() {
+            super::power::policy::ZONE_RELEASE_NS
         } else {
             let ms = firmware.power.startup_poll_ms();
             if ms == 0 {
@@ -1048,6 +1049,15 @@ impl Firmware {
             let outcome = self.retire_outcome_at(index, receipt);
             self.retire_oldest(index, receipt, outcome, done);
             retired_any = true;
+            if self.engine.flights.is_empty() {
+                break;
+            }
+            // Re-check recovery before retiring further flights so a recovery
+            // entered mid-loop runs Phase 1 before another receipt is consumed.
+            if self.recovery.receipt_fault || self.recovery_pending()? {
+                self.check_hangs(done)?;
+                break;
+            }
             ret = self.retired_flight_classes(&mut check_compute, &mut check_render);
         }
         self.recovery.receipt_fault = ret.is_err();
@@ -1666,9 +1676,11 @@ impl Firmware {
     /// immediately when a base or PB allocator slot has been permanently quarantined.
     pub(crate) fn sync_quarantine_hints(&self) {
         if let Some(shared) = &self.engine.shared {
-            shared
-                .base_compute_quarantined
-                .store(self.slots.base_compute_quarantined(), Ordering::Release);
+            shared.base_compute_quarantined.store(
+                self.slots.base_compute_quarantined()
+                    || (self.slots.abandoned_compute_pipes() & !1u32) != 0,
+                Ordering::Release,
+            );
             shared
                 .quarantined_compute_mask
                 .store(self.slots.quarantined_compute_mask(), Ordering::Release);
@@ -1686,8 +1698,9 @@ impl Firmware {
     }
 
     /// Retire the flight at `index` (the oldest of its engine class). Only a full normal receipt
-    /// retires its storage; a passed abort quarantines it. Job failure independently drops
-    /// remaining unpublished commands even when the storage fully retired.
+    /// retires its storage; a passed abort quarantines it, its render pass slots and allocator
+    /// slot only until a later render retires ([`super::slots::Slots::abandon`]). Job failure
+    /// independently drops remaining unpublished commands even when the storage fully retired.
     #[inline(never)]
     pub(crate) fn retire_oldest(
         &mut self,
@@ -1705,8 +1718,19 @@ impl Firmware {
         let timestamp_claims = f.claims;
         let retired_ticks = self.engine.retired_ticks;
         self.engine.retired_ticks = [0; 4];
+        if f.computes != 0 {
+            let pipe = (f.compute_pipe as usize).min(super::hw::sizes::COMPUTE_PIPES - 1);
+            self.engine.compute_retired_ns[pipe] = now_ns();
+        }
         if result.is_ok() {
             self.stat_retire(&f, retired_ticks);
+            if f.computes != 0
+                && !self.render_beside_long_compute()
+                && super::engine::sends_long_compute(&f.job)
+            {
+                self.engine.long_compute_gap_ns =
+                    now_ns() + super::hw::sizes::LONG_COMPUTE_GAP_NS;
+            }
             if let Some(shared) = &self.engine.shared {
                 let now = now_ns();
                 shared.feed.note_flight(f.published_ns, now);
@@ -1717,6 +1741,12 @@ impl Firmware {
             }
         }
         if receipt.owner_retired() {
+            let releases = (
+                self.slots.stats.pass_releases,
+                self.slots.stats.compute_releases,
+                self.slots.stats.compute_uma_releases,
+                self.pools.stats.released,
+            );
             if let Err(error) = self.slots.retire(&mut f.claims) {
                 self.slots.quarantine(&mut f.claims);
                 self.sync_quarantine_hints();
@@ -1781,23 +1811,15 @@ impl Firmware {
                     return;
                 }
             }
-            let retired_ok = (|| -> Result {
-                f.job.note_full_retirement(f.first as u32, f.count as u32)?;
-                for j2 in f.group.iter() {
-                    j2.note_full_retirement(0, j2.progress.count())?;
-                }
-                Ok(())
-            })();
-            if let Err(error) = retired_ok {
-                self.retain(&f.job);
-                complete(done, &f.job, Err(error));
-                for j2 in f.group.iter() {
-                    self.retain(j2);
-                    complete(done, j2, Err(error));
-                }
-                self.fail_stop(error, done);
-                core::mem::forget(f);
-                return;
+            if (
+                self.slots.stats.pass_releases,
+                self.slots.stats.compute_releases,
+                self.slots.stats.compute_uma_releases,
+                self.pools.stats.released,
+            ) != releases
+            {
+                // Compute units, compute UMA slots, pass slots or allocator slots came back.
+                self.sync_quarantine_hints();
             }
             if result.is_err() {
                 self.slots.mark_dirty(&timestamp_claims);
@@ -1808,17 +1830,36 @@ impl Firmware {
             // Only an actual passed abort lacks the full owner receipt. An affected job
             // with a full normal receipt fails its fence without poisoning healthy storage.
             if f.renders != 0 {
-                // Quarantine the aborted allocator slot permanently and retain the aborted
-                // flight's epoch alongside the prior slot owner.
+                // Quarantine the aborted allocator slot until a later render retires
+                // (`Pools::retire_flight`) and retain the aborted flight's epoch alongside the
+                // prior slot owner.
                 self.pools.quarantine_flight(f.pb_slot as usize, f.pb.take());
             }
-            self.slots.quarantine(&mut f.claims);
+            self.slots.abandon(&mut f.claims);
             self.sync_quarantine_hints();
+            // The queues and stages passed these commands. Slots and pools hold their
+            // private backing and VM bindings. Retaining the jobs as well would pin all
+            // user mappings through VmJobGuard, even after the client closes.
+            self.recovery.aborted_receipts = self.recovery.aborted_receipts.saturating_add(1);
+        }
+        let retired_ok = (|| -> Result {
+            f.job
+                .note_retirement(f.first as u32, f.count as u32, receipt)?;
+            for j2 in f.group.iter() {
+                j2.note_retirement(0, j2.progress.count(), receipt)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = retired_ok {
             self.retain(&f.job);
+            complete(done, &f.job, Err(error));
             for j2 in f.group.iter() {
                 self.retain(j2);
+                complete(done, j2, Err(error));
             }
-            self.recovery.aborted_receipts = self.recovery.aborted_receipts.saturating_add(1);
+            self.fail_stop(error, done);
+            core::mem::forget(f);
+            return;
         }
         if self.slots.compute_exhausted() {
             self.mark_class_unavailable(super::command::COMPUTE, EIO);
@@ -1930,15 +1971,10 @@ impl Firmware {
                 p.count.store(p.sent(), Ordering::Relaxed);
                 job.resources.discard_unpublished_renders();
             }
-            if receipt.owner_retired()
-                && self.engine.flights.iter().all(|other| {
-                    !Arc::ptr_eq(&other.job, &job)
-                        && other.group.iter().all(|member| !Arc::ptr_eq(member, &job))
-                })
-            {
-                // This terminal error has no future publication, no other flight, and
-                // exact Full receipts for every published command. Preserve the sticky
-                // VM error without retaining mappings that the GPU can no longer access.
+            if self.engine.flights.iter().all(|other| {
+                !Arc::ptr_eq(&other.job, &job)
+                    && other.group.iter().all(|member| !Arc::ptr_eq(member, &job))
+            }) {
                 if let Err(proof_error) = job.mark_terminal_retired() {
                     self.retain(&job);
                     complete(done, &job, Err(proof_error));
@@ -1970,12 +2006,10 @@ impl Firmware {
             p2.next.store(p2.count(), Ordering::Relaxed);
             match result {
                 Err(error) => {
-                    if receipt.owner_retired()
-                        && self.engine.flights.iter().all(|other| {
-                            !Arc::ptr_eq(&other.job, j2)
-                                && other.group.iter().all(|member| !Arc::ptr_eq(member, j2))
-                        })
-                    {
+                    if self.engine.flights.iter().all(|other| {
+                        !Arc::ptr_eq(&other.job, j2)
+                            && other.group.iter().all(|member| !Arc::ptr_eq(member, j2))
+                    }) {
                         if let Err(proof_error) = j2.mark_terminal_retired() {
                             self.retain(j2);
                             complete(done, j2, Err(proof_error));
@@ -2207,16 +2241,18 @@ impl Firmware {
                 &mut s.fs_ticks,
                 crate::usage::Engine::Fragment,
             );
-        } else if f.computes == 1 && f.renders == 0 && ticks[0] != 0 {
-            add_interval(
-                ticks[0],
-                ticks[1],
-                &mut s.cdm_ticks,
-                crate::usage::Engine::Compute,
-            );
-            if ticks[1] >= ticks[0] {
-                cdm_flight_ticks = ticks[1] - ticks[0];
-                cdm_counted = 1;
+        } else if f.computes == 1 && f.renders == 0 {
+            if ticks[0] != 0 {
+                add_interval(
+                    ticks[0],
+                    ticks[1],
+                    &mut s.cdm_ticks,
+                    crate::usage::Engine::Compute,
+                );
+                if ticks[1] >= ticks[0] {
+                    cdm_flight_ticks = ticks[1] - ticks[0];
+                    cdm_counted = 1;
+                }
             }
         } else {
             // Multi-command prefix fallback: read each member's internal timestamp cells.
@@ -2481,23 +2517,27 @@ impl StatsSnapshot {
         )?;
         writeln!(
             f,
-            "compute_uma: rebuilds {} invalidations {} idle_invalidations {} reseeds {}",
+            "compute_uma: rebuilds {} invalidations {} idle_invalidations {} reseeds {} releases {}",
             slots.uma_rebuilds,
             slots.uma_invalidations,
             s.uma_idle_invalidations,
-            slots.uma_reseeds
+            slots.uma_reseeds,
+            slots.compute_uma_releases
         )?;
         writeln!(
             f,
-            "recovery_receipts: affected_full {} aborted {}",
-            self.affected_full_receipts, self.aborted_receipts
+            "recovery_receipts: affected_full {} aborted {} pass_releases {} compute_releases {}",
+            self.affected_full_receipts,
+            self.aborted_receipts,
+            slots.pass_releases,
+            slots.compute_releases
         )?;
         for (name, owners) in ["compute", "render"].into_iter().zip(self.owners) {
             writeln!(
                 f,
-                "{}_owners: fresh {} preparing {} published {} retired {} quarantined {} reusable {}",
+                "{}_owners: fresh {} preparing {} published {} retired {} quarantined {} abandoned {} reusable {}",
                 name, owners.fresh, owners.preparing, owners.published, owners.retired,
-                owners.quarantined, owners.reusable
+                owners.quarantined, owners.abandoned, owners.reusable
             )?;
         }
         for (kind, name) in ["compute", "render"].iter().enumerate() {

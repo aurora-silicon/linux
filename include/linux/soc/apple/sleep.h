@@ -132,6 +132,9 @@ struct apple_sleep_pcie_port_quiesce {
 	u32 port_refclk;
 	u32 port_perst;
 	u32 phy_lane_ctl;
+	int perst_pin;
+	bool perst_active_low;
+	bool pipe_rst;
 };
 
 #if IS_ENABLED(CONFIG_APPLE_SOC_SLEEP)
@@ -310,6 +313,8 @@ int apple_sleep_domain_check(struct device_node *pd);
 
 /* For the PMGR's driver at the wake: a driver took @pd down and brings it up itself. */
 bool apple_sleep_domain_is_down(struct device_node *pd);
+/* @pd at full power, so its block's registers answer (false if unknown). */
+bool apple_sleep_domain_full(struct device_node *pd);
 bool apple_sleep_domain_kept(struct device_node *pd);
 
 /* For the port controller wired to the fixed hub's @port, as it arms USB wake. */
@@ -453,7 +458,10 @@ bool apple_sleep_s2idle_apcie_lowered(void);
 bool apple_sleep_s2idle_ans_failed(void);
 int apple_sleep_pcie_pwren_arm(struct device_node *perst_np,
 			       const struct apple_sleep_pcie_pwren *desc);
-int apple_sleep_pcie_port_quiesce_arm(const struct apple_sleep_pcie_port_quiesce *desc);
+int apple_sleep_pcie_port_quiesce_arm(struct device_node *perst_np,
+				      const struct apple_sleep_pcie_port_quiesce *desc);
+int apple_sleep_pcie_wake_perst_arm(struct device_node *perst_np,
+				    int pin, bool active_low);
 #else
 static inline const struct apple_sleep_smc_policy *apple_sleep_smc_policy(void) { return NULL; }
 static inline bool apple_sleep_smc_defer_notice(void) { return false; }
@@ -656,6 +664,11 @@ static inline bool apple_sleep_domain_is_down(struct device_node *pd)
 	return false;
 }
 
+static inline bool apple_sleep_domain_full(struct device_node *pd)
+{
+	return false;
+}
+
 static inline bool apple_sleep_domain_kept(struct device_node *pd)
 {
 	return false;
@@ -829,7 +842,15 @@ static inline int apple_sleep_pcie_pwren_arm(struct device_node *perst_np,
 }
 
 static inline int
-apple_sleep_pcie_port_quiesce_arm(const struct apple_sleep_pcie_port_quiesce *desc)
+apple_sleep_pcie_port_quiesce_arm(struct device_node *perst_np,
+				  const struct apple_sleep_pcie_port_quiesce *desc)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int
+apple_sleep_pcie_wake_perst_arm(struct device_node *perst_np,
+				int pin, bool active_low)
 {
 	return -EOPNOTSUPP;
 }

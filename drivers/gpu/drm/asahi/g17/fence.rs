@@ -817,8 +817,11 @@ impl Submission {
     }
     fn owner_done(&self) {
         // Every hardware owner retains its Completion/Member through exact
-        // retirement or stop. Exported fence FDs must not retain failed pins.
-        if self.owners.fetch_sub(1, Ordering::AcqRel) == 1 {
+        // retirement or stop. Release once every hardware owner has released
+        // and every member has completed (e.g. deferred ordered publications).
+        if self.owners.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.remaining.load(Ordering::SeqCst) == 0
+        {
             self.release_state();
         }
     }
@@ -826,9 +829,9 @@ impl Submission {
         if let Err(error) = result {
             self.note_error(error);
         }
-        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self.remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
             let error = self.error.load(Ordering::Acquire);
-            if error == 0 {
+            if error == 0 || self.owners.load(Ordering::SeqCst) == 0 {
                 self.release_state();
             }
             super::trace::output(fence, error);
@@ -879,14 +882,16 @@ impl ChunkWork {
         if result.is_err() {
             self.error.store(true, Ordering::Release);
         }
-        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1
-            && !self.error.load(Ordering::Acquire)
+        if self.remaining.fetch_sub(1, Ordering::SeqCst) == 1
+            && (!self.error.load(Ordering::Acquire) || self.owners.load(Ordering::SeqCst) == 0)
         {
             self.release();
         }
     }
     fn owner_done(&self) {
-        if self.owners.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self.owners.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.remaining.load(Ordering::SeqCst) == 0
+        {
             self.release();
         }
     }
@@ -941,6 +946,7 @@ impl Aggregate {
             aggregate: self.clone(),
             work,
             complete: AtomicBool::new(false),
+            owner_released: AtomicBool::new(false),
             retired: AtomicBool::new(false),
         }
     }
@@ -968,6 +974,7 @@ pub(crate) struct Member {
     aggregate: Aggregate,
     work: Option<Arc<ChunkWork>>,
     complete: AtomicBool,
+    owner_released: AtomicBool,
     retired: AtomicBool,
 }
 impl Member {
@@ -1027,7 +1034,34 @@ impl Member {
                 .member_done(&self.aggregate.0, result);
         }
     }
+    /// Releases this member's hardware ownership of the submission's work-state
+    /// lease once the command is no longer firmware-owned (unpublished failure,
+    /// clean retirement, or drained retirement), without waiting for non-hardware
+    /// holders such as `Queue::frontiers` to drop `Completion`.
+    pub(crate) fn release_owner(&self) {
+        if !self.owner_released.swap(true, Ordering::AcqRel) {
+            if let Some(work) = &self.work {
+                work.owner_done();
+            }
+            self.aggregate.source().owner_done();
+        }
+    }
 }
+
+// Each named test fence context needs its own lock class.
+#[cfg(CONFIG_KUNIT = "y")]
+macro_rules! test_contexts {
+    ($name:literal) => {
+        kernel::dma_fence::FenceContexts::new(
+            1,
+            kernel::c_str!($name),
+            kernel::static_lock_class!(),
+        )
+        .unwrap()
+    };
+}
+#[cfg(CONFIG_KUNIT = "y")]
+pub(super) use test_contexts;
 
 #[kunit_tests(asahi_g17_aggregate_promise)]
 mod tests {
@@ -1109,6 +1143,17 @@ mod tests {
         assert!(!untouched_refusal(false, &Err(EIO)));
         assert!(!untouched_refusal(false, &Err(EINVAL)));
         assert!(!untouched_refusal(false, &Ok(())));
+    }
+
+    #[test]
+    fn nothing_queued_and_restarted_leaves_outputs_untouched() {
+        for error in [ERESTARTSYS, EAGAIN, ENOMEM, ENOSPC] {
+            assert!(untouched(false, &Err(error)));
+            assert!(!untouched(true, &Err(error)));
+        }
+        assert!(!untouched(false, &Err(EIO)));
+        assert!(!untouched(false, &Err(EBUSY)));
+        assert!(!untouched(false, &Ok(())));
     }
 
     #[test]
@@ -1334,6 +1379,68 @@ mod tests {
             cumulative: None,
             timeline: true,
         }
+    }
+
+    #[test]
+    fn a_restart_before_the_first_command_leaves_outputs_untouched() -> Result {
+        let contexts = contexts();
+        let allocation_failure = allocation_failure(&contexts)?;
+        // A binary syncobj with a completed fence, and timelines at point 1.
+        let binary = kernel::drm::syncobj::SyncObj::new_kunit()?;
+        let previous = independent(&contexts)?;
+        binary.replace_fence(Some(&Fence::from_fence(&previous)));
+        previous.signal();
+        let timeline = kernel::drm::syncobj::SyncObj::new_kunit()?;
+        let anchor = kernel::drm::syncobj::SyncObj::new_kunit()?;
+        for syncobj in [&timeline, &anchor] {
+            let point1 = independent(&contexts)?;
+            syncobj.add_point(kernel::dma_fence::FenceChain::new()?, &Fence::from_fence(&point1), 1);
+            point1.signal();
+        }
+        let cumulative = || -> Result<KVVec<SyncItem>> {
+            let mut syncs = KVVec::with_capacity(3, GFP_KERNEL)?;
+            syncs.push(cumulative_item(anchor.clone(), 2), GFP_KERNEL)?;
+            syncs.push(timeline_item(timeline.clone(), 2)?, GFP_KERNEL)?;
+            let bundle = super::super::sync_output::SignalBundle::new(&syncs, 0)?;
+            syncs[0].cumulative = Some(bundle);
+            Ok(syncs)
+        };
+        let mut syncs = KVVec::with_capacity(2, GFP_KERNEL)?;
+        syncs.push(SyncItem { syncobj: binary.clone(), fence: None, chain_fence: None, timeline_value: 0,
+            cumulative: None, timeline: false }, GFP_KERNEL)?;
+        syncs.push(timeline_item(timeline.clone(), 2)?, GFP_KERNEL)?;
+        // The submission's fence is prepared before the first command, whose compute provisioning
+        // is interrupted: SUBMIT's install gate (queue/mod.rs) keeps the outputs as they were.
+        for (syncs, error) in [(syncs, ERESTARTSYS), (cumulative()?, ERESTARTSYS), (cumulative()?, EAGAIN)] {
+            let mut outputs = Outputs::new(&contexts, syncs, 0, &allocation_failure)?;
+            let aggregate = outputs.publish_with(None, false, false)?;
+            if !untouched(false, &Err(error)) {
+                outputs.install();
+            }
+            let result = submit_result(outputs.published(), Err(error));
+            assert_eq!(result, Err(error));
+            outputs.set_result(result);
+            drop(outputs);
+            drop(aggregate);
+        }
+        let kept = binary.fence_get().unwrap();
+        assert_eq!(kept.raw(), Fence::from_fence(&previous).raw());
+        assert_eq!(timeline.fence_get().unwrap().chain_find_seqno(2).err(), Some(EINVAL));
+        assert_eq!(anchor.fence_get().unwrap().chain_find_seqno(2).err(), Some(EINVAL));
+        // The restarted SUBMIT publishes point 2 once, chained on point 1, without error.
+        let mut retry = Outputs::new(&contexts, cumulative()?, 0, &allocation_failure)?;
+        let aggregate = retry.publish_with(None, false, false)?;
+        let member = aggregate.member();
+        retry.install();
+        retry.set_result(Ok(()));
+        drop(retry);
+        member.complete(Ok(()));
+        drop(member);
+        for syncobj in [&anchor, &timeline] {
+            let point2 = syncobj.fence_get().unwrap().chain_find_seqno(2)?.unwrap();
+            assert!(super::super::job::fence_status(&point2) > 0);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1918,10 +2025,7 @@ mod tests {
 impl Drop for Member {
     fn drop(&mut self) {
         self.complete(Err(ECANCELED));
-        if let Some(work) = &self.work {
-            work.owner_done();
-        }
-        self.aggregate.source().owner_done();
+        self.release_owner();
     }
 }
 
@@ -1948,6 +2052,15 @@ pub(crate) fn retried(result: &Result) -> bool {
     matches!(result, Err(error) if *error == ERESTARTSYS || *error == EAGAIN)
 }
 
+/// Whether a submission's outputs stay untouched: none of its commands was queued (`queued`
+/// false), and it was refused ([`untouched_refusal`]) or is to be called again as it is
+/// ([`retried`]). A compute command's SUBMIT-time provisioning can wait interruptibly before the
+/// first command is queued; its fence in the outputs would carry an error for a submission the
+/// restart then queues, and be the previous point a cumulative timeline chains on.
+pub(crate) fn untouched(queued: bool, result: &Result) -> bool {
+    !queued && (untouched_refusal(false, result) || retried(result))
+}
+
 /// Fails the resolved outputs of a submission its queue never took, with `error` (a terminal
 /// wait error): every output gets a fence carrying it, as for any failure past that point. A
 /// restart (ERESTARTSYS, EAGAIN) or a refusal (ENOMEM, ENOSPC) leaves them untouched.
@@ -1958,7 +2071,7 @@ pub(crate) fn fail_unsubmitted(
     allocation_failure: &Fence,
     error: Error,
 ) {
-    if retried(&Err(error)) || untouched_refusal(false, &Err(error)) {
+    if untouched(false, &Err(error)) {
         return;
     }
     let fence = independent(contexts).map(|fence| {
@@ -2152,7 +2265,7 @@ impl Drop for Outputs {
             chunk.finish_enqueue(self.result);
         }
         if self.submission.is_some() {
-            if !self.installed && !untouched_refusal(false, &self.result) {
+            if !self.installed && !untouched(false, &self.result) {
                 self.install();
             }
             let Some(submission) = self.submission.take() else {

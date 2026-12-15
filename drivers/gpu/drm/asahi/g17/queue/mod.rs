@@ -13,7 +13,7 @@ use super::{
     dependency::{FailureLog, FailureRecord},
     fence::{ChunkWork, Outputs},
     job::{self, Backend, Engine, Fences, Order, Packet, Scheduler},
-    sync_input::Inputs,
+    sync_input::{CollectedInputs, Inputs},
     validation::Proof,
 };
 use crate::{
@@ -36,6 +36,80 @@ const WORK_STATE_BATCH_LIMIT: usize = (crate::hw::t8140::queues::RENDER_DEPTH as
 
 fn work_state_batch_limit(render_depth: u32) -> usize {
     ((render_depth as usize) / 8).max(WORK_STATE_BATCH_LIMIT)
+}
+
+/// Maximum renders published synchronously via `try_render_early()` inside a
+/// single `submit()` ioctl when the render scheduler uses the asynchronous
+/// `RtScheduler` worker.
+///
+/// One- and two-render submits stay completely synchronous with zero cold-start
+/// penalty; larger multi-render submits publish only the head synchronously
+/// (ringing the GPU doorbell before returning) and hand the tail to the
+/// `RtScheduler` worker so the calling thread leaves the ioctl promptly and
+/// avoids mid-submit lock contention with retirement.
+const MAX_INLINE_RENDERS_PER_SUBMIT: usize = 2;
+
+/// Per-submit synchronous render publication budget.
+///
+/// Active only when the queue's render scheduler uses `RtScheduler`. Without
+/// `RtScheduler`, every dependency-free render retains its unbounded inline
+/// publication behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RenderEarlyBudget {
+    remaining: Option<usize>,
+    stopped: bool,
+}
+
+impl RenderEarlyBudget {
+    const fn new(uses_rt_scheduler: bool) -> Self {
+        Self {
+            remaining: if uses_rt_scheduler {
+                Some(MAX_INLINE_RENDERS_PER_SUBMIT)
+            } else {
+                None
+            },
+            stopped: false,
+        }
+    }
+
+    const fn allow_early(&self, engine: Option<Engine>) -> bool {
+        match engine {
+            Some(Engine::Render) => match self.remaining {
+                Some(left) => !self.stopped && left > 0,
+                None => true,
+            },
+            _ => true,
+        }
+    }
+
+    /// Whether another command of `engine` later in this submit can still
+    /// publish inline, allowing the current command to defer its doorbell.
+    const fn has_later_inline(&self, engine: Option<Engine>, remaining_engine: usize) -> bool {
+        if remaining_engine == 0 {
+            return false;
+        }
+        match engine {
+            Some(Engine::Render) => match self.remaining {
+                Some(left) => !self.stopped && left > 1,
+                None => true,
+            },
+            _ => true,
+        }
+    }
+
+    fn note_result(&mut self, engine: Option<Engine>, inline_published: bool) {
+        if engine != Some(Engine::Render) {
+            return;
+        }
+        let Some(left) = self.remaining.as_mut() else {
+            return;
+        };
+        if inline_published {
+            *left = left.saturating_sub(1);
+        } else {
+            self.stopped = true;
+        }
+    }
 }
 
 fn work_state_split_before(
@@ -164,6 +238,10 @@ struct Pending {
     order: Order,
     destinations: Option<Destinations>,
     footprint: Option<Arc<super::hazard::Footprint>>,
+    /// A compute command's claim, taken before its SUBMIT provisions its backing.
+    claim: Option<super::context::ComputeClaim>,
+    /// True if this render belongs to an independent multi-render burst in this submit ioctl.
+    independent_burst: bool,
 }
 
 /// Up to [`MAX_COMMANDS_PER_SUBMISSION`] commands. Keeping each entry behind
@@ -251,6 +329,37 @@ impl<B: Backend> Queue<B> {
         Ok(())
     }
 
+    fn flush_rt_batch(&mut self, engine: Engine) -> Result {
+        let scheduler = match engine {
+            Engine::Render => self.render.as_mut(),
+            Engine::Compute => self.compute.as_mut(),
+        };
+        if let Some(sched) = scheduler {
+            sched.flush_rt_batch()?;
+        }
+        Ok(())
+    }
+
+    fn end_rt_batches(&mut self) -> Result {
+        let mut first_err = None;
+        if let Some(sched) = self.render.as_mut() {
+            if let Err(err) = sched.end_rt_batch() {
+                first_err = Some(err);
+            }
+        }
+        if let Some(sched) = self.compute.as_mut() {
+            if let Err(err) = sched.end_rt_batch() {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
     fn prune_frontier(&mut self, index: usize) {
         outstanding::prune_engine(
             &mut self.frontiers[index],
@@ -280,10 +389,13 @@ impl<B: Backend> Queue<B> {
         guard: mmu::VmJobGuard,
         aggregate: &super::fence::Aggregate,
         work: Option<Arc<ChunkWork>>,
-        inputs: &[file::SyncItem],
+        inputs: &CollectedInputs,
         shared_inputs: Option<&Arc<Inputs>>,
         batch_renders: u16,
-    ) -> Result {
+        allow_early: bool,
+        doorbells: &mut job::InlineDoorbellGuard<'_, B>,
+        defer_doorbell: bool,
+    ) -> Result<bool> {
         let command = entry.command.as_ref().ok_or(EIO)?;
         let order = entry.order;
         let engine = Engine::of(command);
@@ -309,14 +421,15 @@ impl<B: Backend> Queue<B> {
         };
         self.prune_frontier(index);
         self.prune_frontier(other);
-        if engine == Engine::Compute {
-            let command = entry.command.as_ref().ok_or(EIO)?;
-            self.ensure_compute(command)?;
+        // Taken, and the backing provisioned, before the first command was queued (`submit`).
+        let claim = entry.claim.take();
+        if (engine == Engine::Compute) != claim.is_some() {
+            return Err(EIO);
         }
         // Only convert inputs when no independent host-prefix wait could keep
         // the retained source bookkeeping queued behind an external signal.
         if engine == Engine::Compute {
-            super::trace::inputs(self.context.id(), order.sequence, 0, inputs.len(), None);
+            super::trace::inputs(self.context.id(), order.sequence, 0, inputs.raw_count(), None);
         }
         // Ring order completes a converted input only if a kick waits for its
         // ring predecessor; without that, keep the input's completion wait.
@@ -399,7 +512,7 @@ impl<B: Backend> Queue<B> {
                     self.context.id(),
                     order.sequence,
                     1,
-                    inputs.len(),
+                    inputs.raw_count(),
                     sources.as_deref(),
                 );
             }
@@ -473,10 +586,10 @@ impl<B: Backend> Queue<B> {
                 inherited_timestamp_waits,
             )
         };
-        // Each command waits on every input its compute sources do not take over in firmware.
-        let command_inputs = super::sync_input::command_inputs(
+        // Each command waits on every input its firmware sources do not take over.
+        let command_inputs = super::sync_input::command_inputs_collected(
             shared_inputs,
-            inputs.iter().filter_map(|sync| sync.fence.as_ref()),
+            inputs,
             sources.as_ref().map(|sources| move |fence: &Fence| sources.contains_input(fence)),
             Some(&self.budget),
         )?;
@@ -562,9 +675,10 @@ impl<B: Backend> Queue<B> {
                 + inherited_timestamp_waits.as_ref().map_or(0, |waits| waits.len()),
         );
         let publication = publication.map(|publication| publication.with_charges(&self.budget));
-        // Publish from the ioctl whenever nothing has to wait, at any depth.
-        // The backend falls back to the scheduler behind any backlog or on any
-        // capacity miss, so submission order is preserved.
+        // Publish from the ioctl when nothing has to wait and the per-submit
+        // inline budget (`allow_early`) permits it. The backend still falls
+        // back to the scheduler behind any backlog or on any capacity miss,
+        // so submission order is preserved.
         let early = dependencies.is_empty();
         let source_waits = sources
             .as_ref()
@@ -578,9 +692,11 @@ impl<B: Backend> Queue<B> {
             completion,
             entry.footprint.take(),
             batch_renders,
+            entry.independent_burst,
             checked_inputs,
             command_inputs,
             producers,
+            claim,
             render_claim,
             charge,
         )?;
@@ -593,11 +709,11 @@ impl<B: Backend> Queue<B> {
             Engine::Render => &mut self.render,
             Engine::Compute => &mut self.compute,
         };
-        let mut fences =
-            scheduler
-                .as_mut()
-                .ok_or(ENODEV)?
-                .enqueue(packet, dependencies, early, publication)?;
+        let mut fences = scheduler
+            .as_mut()
+            .ok_or(ENODEV)?
+            .enqueue(packet, dependencies, early && allow_early, publication, doorbells, defer_doorbell)?;
+        let inline_published = fences.inline_published;
         fences.timestamp_waits = inherited_timestamp_waits;
         fences.producers = producer_check;
         self.sequence[index] = order.sequence;
@@ -609,7 +725,7 @@ impl<B: Backend> Queue<B> {
                 .map_err(|_| EIO)?;
         }
         self.frontiers[index].push_within_capacity(order.sequence, fences).map_err(|_| EIO)?;
-        Ok(())
+        Ok(inline_published)
     }
     /// Finish parsing, validation and VM pinning before entering publication, into the
     /// empty `scratch`. Keeping this frame separate bounds the scheduler/ioctl stack depth.
@@ -691,6 +807,8 @@ impl<B: Backend> Queue<B> {
                     order,
                     destinations: Some(destinations),
                     footprint,
+                    claim: None,
+                    independent_burst: false,
                 },
                 GFP_KERNEL_ACCOUNT,
             )?;
@@ -798,6 +916,20 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             )
             .unwrap_or(u16::MAX);
             let has_render = batch_renders != 0;
+            if batch_renders >= 2 {
+                let burst_mask = admission::independent_render_burst_mask(pending.len(), |idx| {
+                    let entry = &pending[idx];
+                    admission::BurstCmd {
+                        render: matches!(entry.command, Some(Validated::Render { .. })),
+                        order: entry.order,
+                        footprint: entry.footprint.as_deref(),
+                    }
+                });
+                for (idx, entry) in pending.iter_mut().enumerate() {
+                    entry.independent_burst =
+                        idx < u64::BITS as usize && (burst_mask & (1u64 << idx)) != 0;
+                }
+            }
             let compute_only = !has_render && !pending.is_empty();
             if super::timeout::select_submission(
                 pending
@@ -833,6 +965,16 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
             } else {
                 None
             };
+            // Every compute command's backing is provisioned before any command is queued, each
+            // under its claim, so nothing given back for it is freed before the command is
+            // dropped. Provisioning can wait interruptibly and be refused (ENOMEM, ENOSPC): with
+            // nothing queued yet, the outputs stay untouched and the ioctl can be called again.
+            for entry in pending.iter_mut() {
+                if let Some(command @ Validated::Compute { .. }) = &entry.command {
+                    entry.claim = Some(super::context::ComputeClaim::new(&self.context));
+                    self.ensure_compute(command)?;
+                }
+            }
             let mut guards = guards.drain_all();
             let mut work_states = KVec::new();
             // Another queue's compute command may wait for this submission's output fence in
@@ -939,29 +1081,88 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
                 }
                 aggregate
             };
-            let shared_inputs =
-                Inputs::new(outputs.inputs().iter().filter_map(|sync| sync.fence.as_ref()), Some(&self.budget))?;
+            let collected_inputs = CollectedInputs::collect(outputs.inputs())?;
+            let shared_inputs = Inputs::from_collected(&collected_inputs, Some(&self.budget))?;
             let mut work_states = work_states.into_iter();
-            for entry in pending.iter_mut() {
+            let backend = self.backend.clone();
+            let mut doorbells = job::InlineDoorbellGuard::new(&*backend);
+            let mut remaining = [0usize; 2];
+            for entry in pending.iter() {
+                if let Some(engine) = entry.command.as_ref().map(Engine::of) {
+                    remaining[engine.index()] += 1;
+                }
+            }
+            let mut started = [false; 2];
+            let mut render_early = RenderEarlyBudget::new(
+                self.render
+                    .as_ref()
+                    .is_some_and(Scheduler::uses_rt_scheduler),
+            );
+            if room[Engine::Render.index()] > 1 {
+                if let Some(sched) = self.render.as_mut() {
+                    sched.begin_rt_batch(room[Engine::Render.index()])?;
+                }
+            }
+            if room[Engine::Compute.index()] > 1 {
+                if let Some(sched) = self.compute.as_mut() {
+                    sched.begin_rt_batch(room[Engine::Compute.index()])?;
+                }
+            }
+            let total = pending.len();
+            let mut prev_engine: Option<Engine> = None;
+            for i in 0..total {
+                let engine = pending[i].command.as_ref().map(Engine::of);
+                if let Some(prev) = prev_engine {
+                    if Some(prev) != engine {
+                        self.flush_rt_batch(prev)?;
+                    }
+                }
+                prev_engine = engine;
+                let has_later_same_engine = if let Some(engine) = engine {
+                    remaining[engine.index()] -= 1;
+                    render_early.has_later_inline(Some(engine), remaining[engine.index()])
+                } else {
+                    false
+                };
+                let allow_early = render_early.allow_early(engine);
+                let defer_doorbell = job::InlineDoorbellGuard::<B>::should_defer(
+                    started,
+                    engine,
+                    has_later_same_engine,
+                );
                 let guard = guards.next().ok_or(EIO)?;
-                self.enqueue(
+                let inline_published = self.enqueue(
                     id,
-                    entry,
+                    &mut pending[i],
                     guard,
                     &aggregate,
                     work_states.next(),
-                    outputs.inputs(),
+                    &collected_inputs,
                     shared_inputs.as_ref(),
                     batch_renders,
+                    allow_early,
+                    &mut doorbells,
+                    defer_doorbell,
                 )?;
                 enqueued += 1;
+                render_early.note_result(engine, inline_published);
+                if !inline_published {
+                    doorbells.flush()?;
+                    started = [false; 2];
+                } else if let Some(engine) = engine {
+                    started[engine.index()] = has_later_same_engine;
+                }
             }
+            self.end_rt_batches()?;
+            doorbells.flush()?;
             aggregate.mark_source_enqueued();
             Ok(())
         })();
-        // Queued commands need their outputs to carry the submission's fence. A refusal before
-        // the first one was queued leaves them untouched.
-        if !super::fence::untouched_refusal(enqueued != 0, &result) {
+        let _ = self.end_rt_batches();
+        // Queued commands need their outputs to carry the submission's fence. A refusal, or a
+        // restart (a compute command's provisioning waits interruptibly), before the first one was
+        // queued leaves them untouched.
+        if !super::fence::untouched(enqueued != 0, &result) {
             outputs.install();
             if outputs.published() {
                 let output_fence = outputs.output_fence();
@@ -990,7 +1191,7 @@ impl<B: Backend> crate::queue::Queue for Queue<B> {
         }
         let result = super::fence::submit_result(outputs.published(), result);
         outputs.set_result(result);
-        let output_fence = if super::fence::untouched_refusal(outputs.published(), &result) {
+        let output_fence = if super::fence::untouched(outputs.published(), &result) {
             None
         } else {
             outputs.output_fence()
@@ -1374,10 +1575,12 @@ impl<'a> EnqueueOrdering<'a> {
 #[kunit_tests(asahi_g17_cross_engine_timestamps)]
 mod tests {
     use super::*;
-    use crate::g17::{fence::independent, job::fence_status, status::VmStatus};
+    use crate::g17::{
+        fence::{independent, test_contexts},
+        job::fence_status,
+        status::VmStatus,
+    };
     use outstanding::Status as _;
-
-    static TEST_KEY: Pin<&LockClassKey> = kernel::static_lock_class!();
 
     struct TestEntry {
         ready: Fence,
@@ -1523,7 +1726,7 @@ mod tests {
 
     #[test]
     fn a_chain_behind_a_stalled_head_takes_one_link_per_command() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_count"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_reach_count");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (links, _writer, _chain) = chain_behind_a_stalled_writer(&contexts, &status, 32);
         // The first render links the writer; every later one only its predecessor, whose
@@ -1535,7 +1738,7 @@ mod tests {
 
     #[test]
     fn a_reduced_chain_still_publishes_after_its_stalled_head() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_order"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_reach_order");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (_, writer, chain) = chain_behind_a_stalled_writer(&contexts, &status, 8);
         // Every render finishes first. None may publish, or release its successors early, while
@@ -1554,7 +1757,7 @@ mod tests {
 
     #[test]
     fn a_reduced_chain_still_fails_when_its_head_fails() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_error"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_reach_error");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let (_, writer, chain) = chain_behind_a_stalled_writer(&contexts, &status, 8);
         for (publication, _) in chain.iter() {
@@ -1569,7 +1772,7 @@ mod tests {
 
     #[test]
     fn a_newest_predecessor_that_does_not_reach_keeps_the_older_link() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_newest"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_reach_newest");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let mut lists = lists();
         // A writes timestamps; B, newer, waits for nothing on the render queue (barrier NONE)
@@ -1589,7 +1792,7 @@ mod tests {
 
     #[test]
     fn independent_producers_keep_one_link_each() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_mn"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_reach_mn");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let mut lists = lists();
         // Compute timestamp writers independent of each other, and renders covering all of them
@@ -1607,7 +1810,7 @@ mod tests {
 
     #[test]
     fn a_rule_that_links_nothing_reaches_nothing() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_reach_rules"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_reach_rules");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let mut lists = lists();
         // R1 writes timestamps. Query-accessing compute Q covers R1 but takes no cross-engine
@@ -1641,7 +1844,7 @@ mod tests {
     #[test]
     fn transitive_render_chains_publication_without_host_wait() {
         let none = frontier([]);
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_ts_test"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_ts_test");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         // Compute A writes a timestamp (has pending ordered host publication).
@@ -1716,7 +1919,7 @@ mod tests {
 
     #[test]
     fn predecessor_failing_after_prune_propagates_to_same_engine_successor() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_fail_test"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_fail_test");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         let (comp_a, pub_a) = test_entry(&contexts, &status, Some(true));
@@ -1770,7 +1973,7 @@ mod tests {
     #[test]
     fn query_access_waits_while_timestamped_overlap_chains_in_both_directions() {
         let none = frontier([]);
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_dir_test"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_dir_test");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         let (rend_a, pub_ra) = test_entry(&contexts, &status, Some(true));
@@ -1855,7 +2058,7 @@ mod tests {
     #[test]
     fn settled_timestamp_free_publication_drops_contagion_and_host_waits() {
         let none = frontier([]);
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_settle"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_settle");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         let (rend_a, pub_a) = test_entry(&contexts, &status, Some(true));
@@ -1938,7 +2141,7 @@ mod tests {
     #[test]
     fn failed_settled_same_engine_entry_adds_host_wait() {
         let none = frontier([]);
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_settled_err"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_settled_err");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         let (rend_a, pub_a) = test_entry(&contexts, &status, Some(true));
@@ -2020,7 +2223,7 @@ mod tests {
 
     #[test]
     fn compute_with_outputs_and_no_predecessors_publishes_on_finish() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_comp_pub"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_comp_pub");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         let empty = frontier([]);
@@ -2067,7 +2270,7 @@ mod tests {
     #[test]
     fn no_query_access_compute_behind_render_chains_ordered_publication() {
         let none = frontier([]);
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_comp_chain"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_comp_chain");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         let (rend_a, pub_a) = test_entry(&contexts, &status, Some(true));
@@ -2135,7 +2338,7 @@ mod tests {
     #[test]
     fn query_access_waits_only_on_timestamp_writer_not_timestamp_free_chain() {
         let none = frontier([]);
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_nots_chain"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_nots_chain");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
 
         // Render A writes a timestamp; Render B has no timestamps and chains behind A.
@@ -2184,7 +2387,7 @@ mod tests {
 
     #[test]
     fn pruned_timestamp_waits_preserve_writers_across_outputs_and_rules() {
-        let contexts = FenceContexts::new(1, c_str!("asahi_q_ts_prune"), TEST_KEY).unwrap();
+        let contexts = test_contexts!("asahi_q_ts_prune");
         let status = Arc::pin_init(VmStatus::new(), GFP_KERNEL).unwrap();
         let mut lists = lists();
 
@@ -2279,5 +2482,107 @@ mod tests {
         pub_a.finish(Ok([1, 2, 0, 0]));
         pub_b.finish(Ok([3, 4, 0, 0]));
         pub_q1.finish(Ok([5, 6, 0, 0]));
+    }
+}
+
+#[kunit_tests(asahi_g17_render_early_budget)]
+mod render_early_budget_tests {
+    use super::{Engine, RenderEarlyBudget, MAX_INLINE_RENDERS_PER_SUBMIT};
+    use crate::g17::job::{InlineDoorbellBackend, InlineDoorbellGuard};
+    use kernel::prelude::*;
+
+    struct DummyDoorbell;
+    impl InlineDoorbellBackend for DummyDoorbell {
+        type InlineDoorbell = ();
+        fn begin_inline_doorbells(&self) {}
+        fn flush_inline_doorbell(&self, _: &mut ()) -> Result {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn small_render_submits_stay_synchronous() {
+        for count in 1..=MAX_INLINE_RENDERS_PER_SUBMIT {
+            let mut budget = RenderEarlyBudget::new(true);
+            let mut started = [false; 2];
+            let mut early = 0usize;
+            for i in 0..count {
+                let rem = count - 1 - i;
+                assert!(budget.allow_early(Some(Engine::Render)));
+                let has_later = budget.has_later_inline(Some(Engine::Render), rem);
+                let defer = InlineDoorbellGuard::<DummyDoorbell>::should_defer(
+                    started,
+                    Some(Engine::Render),
+                    has_later,
+                );
+                assert!(!defer);
+                budget.note_result(Some(Engine::Render), true);
+                started[Engine::Render.index()] = has_later;
+                early += 1;
+            }
+            assert_eq!(early, count);
+        }
+    }
+
+    #[test]
+    fn multi_render_submit_bounds_head_and_flushes_before_tail() {
+        let total = 11usize;
+        let mut budget = RenderEarlyBudget::new(true);
+        let mut started = [false; 2];
+        let mut early = 0usize;
+        let mut queued = 0usize;
+        let mut head_deferred = 0usize;
+        for i in 0..total {
+            let rem = total - 1 - i;
+            let allow = budget.allow_early(Some(Engine::Render));
+            let has_later = budget.has_later_inline(Some(Engine::Render), rem);
+            let defer = InlineDoorbellGuard::<DummyDoorbell>::should_defer(
+                started,
+                Some(Engine::Render),
+                has_later,
+            );
+            if allow {
+                if defer {
+                    head_deferred += 1;
+                }
+                early += 1;
+                budget.note_result(Some(Engine::Render), true);
+                started[Engine::Render.index()] = has_later;
+            } else {
+                assert!(!has_later);
+                assert!(!defer);
+                queued += 1;
+                budget.note_result(Some(Engine::Render), false);
+                started = [false; 2];
+            }
+        }
+        assert_eq!(early, MAX_INLINE_RENDERS_PER_SUBMIT);
+        assert_eq!(queued, total - MAX_INLINE_RENDERS_PER_SUBMIT);
+        assert_eq!(head_deferred, 0);
+    }
+
+    #[test]
+    fn fallback_on_first_render_stops_remaining_probes() {
+        let mut budget = RenderEarlyBudget::new(true);
+        assert!(budget.allow_early(Some(Engine::Render)));
+        budget.note_result(Some(Engine::Render), false);
+        for rem in (0..4).rev() {
+            assert!(!budget.allow_early(Some(Engine::Render)));
+            assert!(!budget.has_later_inline(Some(Engine::Render), rem));
+        }
+        // Compute remains unaffected by a render fallback.
+        assert!(budget.allow_early(Some(Engine::Compute)));
+        assert!(budget.has_later_inline(Some(Engine::Compute), 1));
+    }
+
+    #[test]
+    fn without_rt_scheduler_keeps_unbounded_behavior() {
+        let mut budget = RenderEarlyBudget::new(false);
+        for i in 0..11usize {
+            let rem = 10 - i;
+            assert!(budget.allow_early(Some(Engine::Render)));
+            assert_eq!(budget.has_later_inline(Some(Engine::Render), rem), rem > 0);
+            budget.note_result(Some(Engine::Render), i != 0);
+        }
     }
 }

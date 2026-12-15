@@ -916,6 +916,149 @@ static void dcp_s2r_t8103_13_5_resume_missing_dcp_dart(struct kunit *test)
 	}
 }
 
+static void dcp_s2r_test_unused_work(struct work_struct *work)
+{
+}
+
+/*
+ * dcp_platform_remove() must unregister s2r_pm_nb (and hib_nb + cancel
+ * hib_restore_work) before tearing down works or device state, and the
+ * subsequent devres unwind must be an idempotent no-op.
+ */
+static void dcp_s2r_remove_unregisters_pm_notifiers(struct kunit *test)
+{
+	struct dcp_s2r_test_ctx *ctx = dcp_s2r_test_setup(test, &apple_dcp_hw_t8142);
+	struct apple_dcp *dcp = ctx->dcp;
+	struct platform_device pdev = {};
+
+	pdev.dev = ctx->dev;
+	platform_set_drvdata(&pdev, dcp);
+	dcp->dev = &pdev.dev;
+
+	/* An external DCP without a session only needs its two works disabled. */
+	dcp->external = true;
+	INIT_DELAYED_WORK(&dcp->typec_reconnect_wq, dcp_s2r_test_unused_work);
+	INIT_WORK(&dcp->external_work, dcp_s2r_test_unused_work);
+
+	INIT_WORK(&dcp->s2r_prewarm_work, dcp_s2r_prewarm_work);
+	INIT_WORK(&dcp->ext_link_work, dcp_ext_link_work);
+	INIT_DELAYED_WORK(&dcp->ext_plug_wq, dcp_ext_plug_work);
+	INIT_DELAYED_WORK(&dcp->s2r_prewarm_off_wq, dcp_s2r_prewarm_off_work);
+	INIT_DELAYED_WORK(&dcp->dpms_ext_wq, dcp_dpms_ext_work);
+
+	dcp->s2r_pm_nb.notifier_call = dcp_s2r_pm_notify;
+	KUNIT_ASSERT_EQ(test, register_pm_notifier(&dcp->s2r_pm_nb), 0);
+	dcp->s2r_pm_nb_registered = true;
+
+#ifdef CONFIG_HIBERNATION
+	int starting_before = atomic_read(&dcp_hib_ext_starting);
+	int idle_before = atomic_read(&dcp_hib_ext_idle);
+
+	INIT_WORK(&dcp->hib_restore_work, dcp_hib_restore_work);
+	dcp->hib_nb.notifier_call = dcp_hib_pm_notify;
+	dcp->hib_nb.priority = -5;
+	KUNIT_ASSERT_EQ(test, register_pm_notifier(&dcp->hib_nb), 0);
+	dcp->hib_nb_registered = true;
+	dcp->hib_ext_start_pending = true;
+	atomic_inc(&dcp_hib_ext_starting);
+	dcp->hib_ext_idle_pending = true;
+	atomic_inc(&dcp_hib_ext_idle);
+#endif
+
+	dcp_platform_remove(&pdev);
+
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_pm_nb_registered);
+	KUNIT_EXPECT_EQ(test, unregister_pm_notifier(&dcp->s2r_pm_nb), -ENOENT);
+	/* Idempotent repeat (as devm unwind runs after .remove()). */
+	dcp_s2r_pm_unregister(dcp);
+	KUNIT_EXPECT_FALSE(test, dcp->s2r_pm_nb_registered);
+
+#ifdef CONFIG_HIBERNATION
+	KUNIT_EXPECT_FALSE(test, dcp->hib_nb_registered);
+	KUNIT_EXPECT_FALSE(test, dcp->hib_ext_start_pending);
+	KUNIT_EXPECT_FALSE(test, dcp->hib_ext_idle_pending);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_hib_ext_starting), starting_before);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_hib_ext_idle), idle_before);
+	KUNIT_EXPECT_EQ(test, unregister_pm_notifier(&dcp->hib_nb), -ENOENT);
+	/* Idempotent repeat must not double-decrement barriers or unregister twice. */
+	dcp_hib_release(dcp);
+	KUNIT_EXPECT_FALSE(test, dcp->hib_nb_registered);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_hib_ext_starting), starting_before);
+	KUNIT_EXPECT_EQ(test, atomic_read(&dcp_hib_ext_idle), idle_before);
+#endif
+}
+
+#ifdef CONFIG_HIBERNATION
+struct dcp_hib_restore_test_work {
+	struct apple_dcp dcp;
+	atomic_t ran;
+};
+
+static void dcp_hib_restore_test_work_fn(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp,
+					     hib_restore_work);
+	struct dcp_hib_restore_test_work *tw =
+		container_of(dcp, struct dcp_hib_restore_test_work, dcp);
+
+	msleep(50);
+	atomic_inc(&tw->ran);
+}
+
+/*
+ * PM_RESTORE_PREPARE must mark dcp_hib_in_progress (paired with the existing
+ * PM_POST_RESTORE clear) and flush any in-flight hib_restore_work before
+ * hibernation_restore() quiesces devices.
+ */
+static void dcp_hib_restore_prepare_pm_notify(struct kunit *test)
+{
+	struct dcp_hib_restore_test_work *tw;
+	struct apple_dcp *dcp;
+	bool prev_hib = READ_ONCE(dcp_hib_in_progress);
+
+	tw = kunit_kzalloc(test, sizeof(*tw), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tw);
+	dcp = &tw->dcp;
+	INIT_WORK(&dcp->hib_restore_work, dcp_hib_restore_test_work_fn);
+	dcp->hib_nb.notifier_call = dcp_hib_pm_notify;
+
+	WRITE_ONCE(dcp_hib_in_progress, false);
+	KUNIT_EXPECT_EQ(test,
+			dcp_hib_global_notify(&dcp_hib_global_nb,
+					      PM_RESTORE_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_TRUE(test, dcp_hibernating());
+
+	/* Queue restore work and confirm PM_RESTORE_PREPARE flushes it. */
+	KUNIT_ASSERT_TRUE(test, queue_work(system_long_wq, &dcp->hib_restore_work));
+	KUNIT_EXPECT_EQ(test,
+			dcp_hib_pm_notify(&dcp->hib_nb, PM_RESTORE_PREPARE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tw->ran), 1);
+	flush_work(&dcp->hib_restore_work);
+
+	/*
+	 * Aborted restore: PM_POST_RESTORE clears dcp_hib_in_progress and
+	 * replays the external link when hib_link_released was set at prepare.
+	 */
+	KUNIT_EXPECT_EQ(test,
+			dcp_hib_global_notify(&dcp_hib_global_nb,
+					      PM_POST_RESTORE, NULL),
+			NOTIFY_DONE);
+	KUNIT_EXPECT_FALSE(test, dcp_hibernating());
+
+	WRITE_ONCE(dcp->hib_phase, DCP_HIB_NONE);
+	dcp->hib_link_released = true;
+	KUNIT_EXPECT_EQ(test,
+			dcp_hib_pm_notify(&dcp->hib_nb, PM_POST_RESTORE, NULL),
+			NOTIFY_DONE);
+	flush_work(&dcp->hib_restore_work);
+	KUNIT_EXPECT_EQ(test, atomic_read(&tw->ran), 2);
+
+	WRITE_ONCE(dcp_hib_in_progress, prev_hib);
+}
+#endif
+
 static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_south_pmgr_layout),
 	KUNIT_CASE(dcp_s2r_t8103_13_5_layout),
@@ -936,6 +1079,10 @@ static struct kunit_case dcp_s2r_cases[] = {
 	KUNIT_CASE(dcp_s2r_quiesce_power_off_crashed_no_wait),
 	KUNIT_CASE(dcp_s2r_quiesce_late_power_off_call_pending),
 	KUNIT_CASE(dcp_s2r_quiesce_power_off_on_time),
+	KUNIT_CASE(dcp_s2r_remove_unregisters_pm_notifiers),
+#ifdef CONFIG_HIBERNATION
+	KUNIT_CASE(dcp_hib_restore_prepare_pm_notify),
+#endif
 	{}
 };
 
