@@ -107,6 +107,34 @@ fn prompt_step(
         PromptStep::End
     }
 }
+
+/// How `run_verify` leaves the sensor after a capture finishes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PostCaptureSensor {
+    /// Sensor fault or self-reset: idle immediately (the sensor is dropped).
+    Idle,
+    /// Capture timed out without a finger: the sensor is still armed and
+    /// `PAUSE_CAPTURE` would leave it so, causing the next `START_CAPTURE` to
+    /// cancel it back to idle. Send `IDLE` and wait for `STATE_IDLE`.
+    IdleAndSettle,
+    /// A touch was captured: `PAUSE_CAPTURE` stops imaging while keeping
+    /// finger-lift detection running until the next capture.
+    PauseAfterTouch,
+}
+
+fn post_capture_sensor(
+    sensor_error: bool,
+    sensor_reset: bool,
+    no_frame: bool,
+) -> PostCaptureSensor {
+    if sensor_error || sensor_reset {
+        PostCaptureSensor::Idle
+    } else if no_frame {
+        PostCaptureSensor::IdleAndSettle
+    } else {
+        PostCaptureSensor::PauseAfterTouch
+    }
+}
 /// Further frames of a no-match touch relayed before the retry pass ends.
 const NOMATCH_EXTRA_FRAMES: u32 = 3;
 /// How long the retry pass waits for each extra frame of the same touch.
@@ -191,6 +219,41 @@ mod lockout_tests {
         assert_eq!(prompt_step(false, true, 2, 4), PromptStep::KeepOpen);
         // A match or an error ends it.
         assert_eq!(prompt_step(false, false, 0, 0), PromptStep::End);
+    }
+
+    #[test]
+    fn no_frame_timeout_idles_and_settles_sensor() {
+        // A capture that timed out without a finger leaves the sensor armed:
+        // PAUSE_CAPTURE would leave it armed and the next START_CAPTURE would
+        // cancel it into a deaf idle window.
+        assert_eq!(
+            post_capture_sensor(false, false, true),
+            PostCaptureSensor::IdleAndSettle
+        );
+        // Normal touches (match, no-match, or frame-level retries) still pause
+        // and wait for the finger to lift.
+        assert_eq!(
+            post_capture_sensor(false, false, false),
+            PostCaptureSensor::PauseAfterTouch
+        );
+        // Sensor errors and self-resets drop the sensor and idle without
+        // settling, even if no frame was captured.
+        assert_eq!(
+            post_capture_sensor(true, false, false),
+            PostCaptureSensor::Idle
+        );
+        assert_eq!(
+            post_capture_sensor(true, false, true),
+            PostCaptureSensor::Idle
+        );
+        assert_eq!(
+            post_capture_sensor(false, true, false),
+            PostCaptureSensor::Idle
+        );
+        assert_eq!(
+            post_capture_sensor(false, true, true),
+            PostCaptureSensor::Idle
+        );
     }
 
     #[test]
@@ -868,6 +931,35 @@ impl SepData {
         self.paused_at_ns.store(0, Relaxed);
     }
 
+    /// Idles the sensor and waits until its status shows idle (state 0), so
+    /// that the START_CAPTURE that follows arms it. A sensor that is still
+    /// armed and waiting for a finger takes a START_CAPTURE as a cancel: it
+    /// falls to idle within ~40 ms and stays there, and that capture sees no
+    /// finger for its whole wait. macOS also arms the next capture only once
+    /// the sensor reports state 0.
+    fn idle_and_settle(&self, what: &CStr) {
+        self.forget_finger_lift();
+        let _ = sensor::idle();
+        let started = shim::boottime_ns();
+        let idle = self.await_sensor_state(sensor::STATE_IDLE, c"idle, before arming a capture");
+        let waited_ms = shim::boottime_ns().saturating_sub(started) / 1_000_000;
+        if idle {
+            dev_info_ratelimited!(
+                self.dev,
+                "{}: the sensor reached idle {} ms after IDLE\n",
+                what,
+                waited_ms
+            );
+        } else {
+            dev_warn_ratelimited!(
+                self.dev,
+                "{}: the sensor did not reach idle {} ms after IDLE\n",
+                what,
+                waited_ms
+            );
+        }
+    }
+
     /// Names why a verify capture did not count, in the poll's `guidance`
     /// that comes with its `SEP_BIO_STATUS_RETRY`: PLACE when no finger came,
     /// CENTER for partial contact, LIFT_AND_MOVE for a bad frame.
@@ -953,8 +1045,7 @@ impl SepData {
                     what,
                     LIFT_WAIT_MS
                 );
-                self.forget_finger_lift();
-                let _ = sensor::idle();
+                self.idle_and_settle(what);
                 return true;
             }
             let _ = sensor::irq_wait(LIFT_IRQ_WAIT_MS);
@@ -3108,17 +3199,29 @@ impl SepData {
         // not a capture retry here: the prompt's match operation ends and the
         // sensor is dropped (below), so the next try starts from a bring-up.
         let sensor_reset = self.sensor_reset_in_capture.xchg(false, Relaxed);
+        let no_frame = self.no_frame_in_capture.xchg(false, Relaxed);
         let capture_retry =
             matches!(outcome, bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY)) && !sensor_reset;
         let touched_at = shim::boottime_ns();
-        // The touch's frames are taken: stop imaging but keep watching the
-        // finger, as macOS does right after the image cleanup. The next
-        // capture is armed when it is lifted.
-        if matches!(outcome, bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR)) || sensor_reset {
-            self.forget_finger_lift();
-            let _ = sensor::idle();
-        } else {
-            self.pause_after_touch(c"verify");
+        // After a touch, stop imaging while keeping finger-lift detection
+        // active. After a no-frame capture timeout, there is no touch to
+        // pause: the sensor is still armed and PAUSE_CAPTURE leaves it so,
+        // so idle it and wait for STATE_IDLE before the next START_CAPTURE.
+        match post_capture_sensor(
+            matches!(outcome, bio::VerifyOutcome::Failed(ENROL_STATUS_SENSOR)),
+            sensor_reset,
+            no_frame,
+        ) {
+            PostCaptureSensor::Idle => {
+                self.forget_finger_lift();
+                let _ = sensor::idle();
+            }
+            PostCaptureSensor::IdleAndSettle => {
+                self.idle_and_settle(c"verify");
+            }
+            PostCaptureSensor::PauseAfterTouch => {
+                self.pause_after_touch(c"verify");
+            }
         }
         let answered = matches!(
             outcome,
@@ -3420,6 +3523,7 @@ impl SepData {
                 dev_info_ratelimited!(self.dev, "verify: the capture ended without a frame\n");
                 // No finger came: nothing was compared, so ask again rather
                 // than report an error. PLACE names the cause.
+                self.no_frame_in_capture.store(true, Relaxed);
                 self.retry_cause(bio::Guidance::Place);
                 return bio::VerifyOutcome::Failed(ENROL_STATUS_RETRY);
             }
@@ -5526,6 +5630,11 @@ impl SepData {
         if self.shutting_down.load(Relaxed) {
             return Err(ENODEV);
         }
+        // Userspace is thawed before the resume reaches the driver, and
+        // libfprint reopens the reader as soon as the lid opens: the sensor
+        // lease would refuse that open with EBUSY until then, and fprintd
+        // drops a reader whose open fails.
+        self.wait_until_awake()?;
         let mut session = self.bio_session.lock();
         self.wait_for_worker_exit(&mut session, true)?;
         bio::open(&mut session)?;

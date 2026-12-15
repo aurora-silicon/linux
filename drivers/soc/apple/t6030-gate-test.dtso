@@ -153,6 +153,55 @@
 					reg = <0x2 0x11e20000 0x0 0x1000>;
 					#performance-domain-cells = <0>;
 				};
+
+				/*
+				 * Engines that get their PMP request (gate_t6030_engines), with
+				 * stand-in power domains of their own.
+				 */
+				t6030-jpeg0 {
+					compatible = "apple,t6030-jpeg", "apple,jpeg";
+					power-domains = <&t6030_ps_disp_sys>;
+				};
+
+				t6030-jpeg1 {
+					compatible = "apple,t6030-jpeg", "apple,jpeg";
+					power-domains = <&t6030_ps_disp_sys>;
+				};
+
+				t6030-ave {
+					compatible = "apple,t6030-ave", "apple,ave";
+					power-domains = <&t6030_ps_disp_sys>, <&t6030_ps_disp_fe>;
+					power-domain-names = "dma", "pipe4";
+				};
+
+				t6030-avd {
+					compatible = "apple,t6030-avd", "apple,t8122-avd";
+					power-domains = <&t6030_ps_disp_sys>;
+				};
+
+				t6030-scaler {
+					compatible = "apple,t6030-scaler", "apple,scaler";
+					power-domains = <&t6030_ps_disp_sys>, <&t6030_ps_disp_fe>;
+				};
+
+				t6030-ane {
+					compatible = "apple,t6030-ane";
+					power-domains = <&t6030_ps_disp_sys>, <&t6030_ps_disp_fe>,
+							<&t6030_ps_disp_sys>, <&t6030_ps_disp_fe>,
+							<&t6030_ps_disp_sys>;
+				};
+
+				/* Not the ANE's five domains: its driver couldn't name the request. */
+				t6030-ane-odd {
+					compatible = "apple,t6030-ane";
+					power-domains = <&t6030_ps_disp_sys>, <&t6030_ps_disp_fe>;
+				};
+
+				t6030-isp {
+					compatible = "apple,t6030-isp";
+					power-domains = <&t6030_ps_disp_sys>;
+					status = "disabled";
+				};
 			};
 		};
 	};
