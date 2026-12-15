@@ -304,7 +304,7 @@ static ssize_t selftest_show(struct device *dev, struct device_attribute *attr,
 	mutex_unlock(&priv->init_lock);
 	return len;
 }
-static DEVICE_ATTR_RO(selftest);
+static DEVICE_ATTR_ADMIN_RO(selftest);
 
 static ssize_t event_log_show(struct device *dev, struct device_attribute *attr,
 			      char *buf)
@@ -397,7 +397,7 @@ static ssize_t quote_show(struct device *dev, struct device_attribute *attr,
 		GL2_FTPM_SHA256_SIZE, q.pcr_digest,
 		GL2_FTPM_SHA256_SIZE, q.mac);
 }
-static DEVICE_ATTR_RW(quote);
+static DEVICE_ATTR_ADMIN_RW(quote);
 
 /* Write "<hex_pcr_mask> <plaintext>" to seal; read returns hex sealed blob. */
 static ssize_t seal_store(struct device *dev, struct device_attribute *attr,
@@ -458,7 +458,7 @@ static ssize_t seal_show(struct device *dev, struct device_attribute *attr,
 	mutex_unlock(&priv->lock);
 	return len;
 }
-static DEVICE_ATTR_RW(seal);
+static DEVICE_ATTR_ADMIN_RW(seal);
 
 /* Write hex sealed blob to unseal; read returns plaintext (or write fails -EACCES). */
 static ssize_t unseal_store(struct device *dev, struct device_attribute *attr,
@@ -517,7 +517,8 @@ static ssize_t unseal_show(struct device *dev, struct device_attribute *attr,
 	mutex_unlock(&priv->lock);
 	return len;
 }
-static DEVICE_ATTR_RW(unseal);
+/* The plaintext is for whoever could unseal it: not for every local user. */
+static DEVICE_ATTR_ADMIN_RW(unseal);
 
 static int gl2_ftpm_activate(struct gl2_ftpm_priv *priv)
 {
