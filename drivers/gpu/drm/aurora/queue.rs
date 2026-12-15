@@ -1109,21 +1109,28 @@ impl PendingKick {
 fn retry_kick(e: Error) -> bool { matches!(e, EAGAIN | EINTR | ERESTARTSYS) }
 
 struct StampRollback<'a> {
+    fw: &'a Firmware,
     slot: &'a StampSlot,
     stamp: u64,
     armed: bool,
 }
 
 impl<'a> StampRollback<'a> {
-    fn new(slot: &'a StampSlot, stamp: u64) -> Self {
-        Self { slot, stamp, armed: true }
+    fn new(fw: &'a Firmware, slot: &'a StampSlot, stamp: u64) -> Self {
+        Self { fw, slot, stamp, armed: true }
     }
-    fn commit(mut self) { self.armed = false; }
+    fn commit(mut self) {
+        self.armed = false;
+        self.fw.note_pmp_gpu_busy();
+    }
 }
 
 impl Drop for StampRollback<'_> {
     fn drop(&mut self) {
-        if self.armed { self.slot.rollback(self.stamp, ECANCELED); }
+        if self.armed {
+            self.slot.rollback(self.stamp, ECANCELED);
+            self.fw.maybe_clear_pmp_gpu_busy();
+        }
     }
 }
 
@@ -5723,7 +5730,7 @@ impl Queue {
             FwTimes::ClassicCompute(unsafe { pipe.work_obj.cpu.add(cw_off + CL_COMPUTE_TICKS_OFF) })
         });
         let (fence, stamp_val) = self.stamp_slot.push_full(stamp_prep, None, fw_times)?;
-        let rollback = StampRollback::new(&self.stamp_slot, stamp_val);
+        let rollback = StampRollback::new(&self.fw, &self.stamp_slot, stamp_val);
         let (pool, unit, manager) = if scs.needed != 0 {
             let (refs, _seeds, k, page) = self.vm.commit_classic_scs()?;
             (refs, Some(k), page)
@@ -5853,7 +5860,7 @@ impl Queue {
             }
         }
         let (fence, stamp_val) = comp_slot.push_full(stamp_prep, None, fw_times)?;
-        let rollback = StampRollback::new(comp_slot, stamp_val);
+        let rollback = StampRollback::new(&self.fw, comp_slot, stamp_val);
         let mut comp_prior_render = [None; RENDER_PAIRS_MAX];
         let mut through = [Through::Nothing; RENDER_PAIRS_MAX];
         if let Some(target) = ring::render_target(cmd) {
@@ -6186,7 +6193,7 @@ impl Queue {
         let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
         let fw_times = st.pipe.pool.as_deref().map_or(FwTimes::None, |rp| rp.pass_ticks(rslot));
         let (fence, stamp_val) = st.stamp_slot.push_full(stamp_prep, None, fw_times)?;
-        let rollback = StampRollback::new(&st.stamp_slot, stamp_val);
+        let rollback = StampRollback::new(&self.fw, &st.stamp_slot, stamp_val);
         let want_scs = render_scs.needed != 0;
         let mode_changed = st.pipe.scs_mode != want_scs;
         let mut scs_guard = self.vm.lock_classic_scs_render();
@@ -6436,7 +6443,7 @@ impl Queue {
             }).count().min(u16::MAX as usize) as u16;
         let render_backlog = g.backlog[LANE_RENDER].len();
         let (fence, stamp_val) = rend_slot.push_full(stamp_prep, None, fw_times)?;
-        let rollback = StampRollback::new(rend_slot, stamp_val);
+        let rollback = StampRollback::new(&self.fw, rend_slot, stamp_val);
         let mut prior_comp_kicks = [None; COMPUTE_CHANNELS_MAX];
         if self.stamp_slot.in_flight() > 0 { prior_comp_kicks[0] = g.last_comp_kick[0]; }
         for (ch, sib) in g.sksm_siblings.iter().enumerate() {
@@ -8369,6 +8376,7 @@ impl Queue {
             g.replay_members = members;
             drop(g);
             slot.abort_all(ENODATA);
+            self.fw.maybe_clear_pmp_gpu_busy();
             let how = if exhausted { "were published again too often and fail" } else {
                 "cannot all run again in order and fail"
             };

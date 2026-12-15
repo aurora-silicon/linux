@@ -101,6 +101,8 @@ pub(crate) const CHIP_F_SOFT_FAULTS_DEFAULT: u32 = 1 << 25;
 pub(crate) const CHIP_F_ADT_OPPS: u32 = 1 << 26;
 /// Load T6040 v2 bootloader calibration table.
 pub(crate) const CHIP_F_T6040_CAL: u32 = 1 << 27;
+/// Classic G16G supports depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
+pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
 
 /// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
 /// page whether it is powered, under the handoff lock (stock g16/hw.rs:1155-1159).
@@ -821,6 +823,13 @@ impl ChipSpec {
         matches!(self.classic_abi, ClassicWireAbi::G16)
     }
 
+    /// Classic G16G supports depth-only ZLS control bit 0 (`drm/asahi` `g16/hw.rs`
+    /// `supports_zls_depth_only`). Classic G15 shares the backend without this mode.
+    #[inline]
+    pub(crate) const fn supports_zls_depth_only(&self) -> bool {
+        self.has_flag(CHIP_F_ZLS_DEPTH_ONLY)
+    }
+
     #[inline]
     pub(crate) const fn is_multicluster_host_block(&self) -> bool {
         matches!(self.host_block, HostBlockMode::MultiCluster3)
@@ -1381,7 +1390,8 @@ pub(crate) static CHIPS: [ChipSpec; 7] = [
             | CHIP_F_PMP_GPU_PREP
             | CHIP_F_IDLE_POWER_OFF
             | CHIP_F_INC_PER_BINDING
-            | CHIP_F_SOFT_FAULTS_DEFAULT,
+            | CHIP_F_SOFT_FAULTS_DEFAULT
+            | CHIP_F_ZLS_DEPTH_ONLY,
         CLASSIC_VM_COMPUTE_PIPES as u8,
         0x03_0000_0000,
         &MMIO_PROFILE_G16G,
@@ -1554,6 +1564,8 @@ const _: () = {
     assert!(CHIPS[2].feed_floor_pct == 100 && CHIPS[2].gpu_bound_rx_util_min.is_none());
     assert!(CHIPS[3].feed_floor_pct == 50 && matches!(CHIPS[3].gpu_bound_rx_util_min, Some(256)));
     assert!(CHIPS[4].feed_floor_pct == 100 && CHIPS[4].gpu_bound_rx_util_min.is_none());
+    assert!(CHIPS[5].feed_floor_pct == 100 && CHIPS[5].gpu_bound_rx_util_min.is_none());
+    assert!(CHIPS[6].feed_floor_pct == 100 && CHIPS[6].gpu_bound_rx_util_min.is_none());
 };
 
 /// The first spec with `chip_id`: for 0x6050 the M5 Pro's, which [`select_t6050`] refines.
