@@ -2819,6 +2819,7 @@ static int dcpaud_probe(struct platform_device *pdev)
 			return -ENODEV;
 		}
 		dcpaud->standalone = true;
+		device_enable_async_suspend(&pdev->dev);
 		ret = dcpaud_bind(&pdev->dev);
 		if (ret) {
 			dcpaud->standalone = false;
@@ -2831,6 +2832,7 @@ static int dcpaud_probe(struct platform_device *pdev)
 	}
 	of_node_put(dcp_node);
 
+	device_enable_async_suspend(&pdev->dev);
 	return component_add(&pdev->dev, &dcpaud_comp_ops);
 }
 

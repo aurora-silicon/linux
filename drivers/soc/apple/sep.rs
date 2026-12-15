@@ -919,6 +919,11 @@ struct SepData {
     // match operation and drops the sensor, so the next try brings it up.
     sensor_reset_in_capture: Atomic<bool>,
 
+    // The last verify capture timed out without a frame: no finger came, so
+    // there is no touch to pause and the sensor is still armed and waiting.
+    // The verify idles it and waits for STATE_IDLE before the next capture.
+    no_frame_in_capture: Atomic<bool>,
+
     // The enclave announced (SBIO tag 0x03) that a background operation
     // result is ready; it waits for the host to collect it with 0x21.
     bg_ops_ready: Atomic<bool>,
@@ -1507,6 +1512,7 @@ impl SepData {
                 bio_subject <- new_mutex!(None),
                 sensor_kept: Atomic::new(false),
                 sensor_reset_in_capture: Atomic::new(false),
+                no_frame_in_capture: Atomic::new(false),
                 bg_ops_ready: Atomic::new(false),
                 persistence_owed: Atomic::new(false),
                 enrol_identity_candidates <- new_mutex!(KVec::new()),
