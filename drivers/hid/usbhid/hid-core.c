@@ -318,6 +318,12 @@ static void hid_irq_in(struct urb *urb)
 		clear_bit(HID_IN_RUNNING, &usbhid->iofl);
 		hid_io_error(hid);
 		return;
+	case -EOVERFLOW:	/* report longer than the buffer (bulk IN) */
+		usbhid_mark_busy(usbhid);
+		dev_warn_ratelimited(&urb->dev->dev,
+				     "input report longer than %u bytes dropped\n",
+				     urb->transfer_buffer_length);
+		break;
 	default:		/* error */
 		hid_warn(urb->dev, "input irq status %d received\n",
 			 urb->status);
@@ -1203,24 +1209,30 @@ static int usbhid_start(struct hid_device *hid)
 	}
 
 	if (!usbhid->urbin) {
-		struct usb_endpoint_descriptor *bulk_ep;
+		struct usb_endpoint_descriptor *endpoint;
 
-		if (!usbhid_find_in_endpoint(intf, &bulk_ep) &&
-		    usb_endpoint_xfer_bulk(bulk_ep)) {
-			int pipe;
-
-			usbhid->urbin = usb_alloc_urb(0, GFP_KERNEL);
-			if (!usbhid->urbin) {
-				ret = -ENOMEM;
-				goto fail;
-			}
-			pipe = usb_rcvbulkpipe(dev, bulk_ep->bEndpointAddress);
-			usb_fill_bulk_urb(usbhid->urbin, dev, pipe,
-					  usbhid->inbuf, insize,
-					  hid_irq_in, hid);
-			usbhid->urbin->transfer_dma = usbhid->inbuf_dma;
-			usbhid->urbin->transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
+		/* usbhid_probe() found an input endpoint, so this is bulk. */
+		ret = usbhid_find_in_endpoint(intf, &endpoint);
+		if (ret || !usb_endpoint_xfer_bulk(endpoint)) {
+			ret = -ENODEV;
+			goto fail;
 		}
+		/*
+		 * Each report is one bulk transfer, so the buffer must hold the
+		 * longest one: 650 bytes with the stock descriptor, 16 KiB once
+		 * hid-apple-ta declares the undeclared IDs. A longer transfer
+		 * completes with -EOVERFLOW and is dropped (hid_irq_in).
+		 */
+		hid_dbg(hid, "input reports on bulk IN, %u-byte buffer\n", insize);
+		ret = -ENOMEM;
+		usbhid->urbin = usb_alloc_urb(0, GFP_KERNEL);
+		if (!usbhid->urbin)
+			goto fail;
+		usb_fill_bulk_urb(usbhid->urbin, dev,
+				  usb_rcvbulkpipe(dev, usb_endpoint_num(endpoint)),
+				  usbhid->inbuf, insize, hid_irq_in, hid);
+		usbhid->urbin->transfer_dma = usbhid->inbuf_dma;
+		usbhid->urbin->transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
 	}
 
 	usbhid->urbctrl = usb_alloc_urb(0, GFP_KERNEL);
@@ -1429,7 +1441,7 @@ static int usbhid_probe(struct usb_interface *intf, const struct usb_device_id *
 
 	ret = usbhid_find_in_endpoint(intf, &ep);
 	if (ret) {
-		hid_err(intf, "couldn't find an input interrupt endpoint\n");
+		hid_err(intf, "couldn't find an input interrupt or bulk endpoint\n");
 		return -ENODEV;
 	}
 
