@@ -5597,7 +5597,10 @@ static int macaudio_snd_platform_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	return snd_soc_register_card(card);
+	ret = snd_soc_register_card(card);
+	if (!ret)
+		device_enable_async_suspend(dev);
+	return ret;
 }
 
 static void macaudio_snd_platform_remove(struct platform_device *pdev)

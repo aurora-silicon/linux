@@ -9691,6 +9691,7 @@ static int atcphy_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	atcphy_rpm_sync(atcphy);
+	device_enable_async_suspend(dev);
 	return 0;
 }
 
