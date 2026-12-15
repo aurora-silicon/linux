@@ -318,6 +318,10 @@ impl Lifecycle {
                         self.state = State::Grace;
                     }
                     _ => {
+                        // Only a session in grace can carry over to another link.
+                        self.id = None;
+                        self.nonce = None;
+                        self.session_nonce = None;
                         self.state = if self.online { State::Idle } else { State::Offline };
                     }
                 }
@@ -522,6 +526,26 @@ mod tests {
         assert_eq!(&acts(&mut l, Event::Failed)[..], &[Action::BiometricReady(KB, false)]);
         assert!(!l.ready());
         assert_eq!(l.state(), State::Idle);
+    }
+
+    #[test]
+    fn unpaired_detach_does_not_finalise_a_session_on_replacement() {
+        let mut l = Lifecycle::new();
+        acts(&mut l, Event::ServiceOnline);
+        up(&mut l, N1);
+        acts(
+            &mut l,
+            Event::PairingState {
+                paired: false,
+                authorized: false,
+            },
+        );
+        assert!(acts(&mut l, Event::Detached).is_empty());
+        acts(&mut l, Event::Attached);
+        assert_eq!(
+            &acts(&mut l, Event::Identified(OTHER, N1))[..],
+            &[Action::QueryPairing(OTHER)]
+        );
     }
 
     #[test]
