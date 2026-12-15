@@ -1248,14 +1248,9 @@ static int t6050_dp_probe(struct platform_device *pdev)
 	provider = devm_of_phy_provider_register(dev, dp->combo ? combo_xlate : of_phy_simple_xlate);
 	if (IS_ERR(provider))
 		return PTR_ERR(provider);
-	if (dp->typec) {
-		ret = t6050_typec_register(dp);
-		if (ret)
-			return ret;
-	} else {
-		t6050_dp_start_fixed(dp);
-	}
-	device_enable_async_suspend(dev);
+	if (dp->typec)
+		return t6050_typec_register(dp);
+	t6050_dp_start_fixed(dp);
 	return 0;
 }
 
