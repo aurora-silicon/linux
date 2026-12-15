@@ -1693,6 +1693,30 @@ static void macsmc_hwmon_add_temp_channel(struct macsmc_hwmon_sensors *temp,
 		sensor->attrs |= HWMON_T_LABEL;
 }
 
+static void macsmc_hwmon_label_discovered_temperatures(struct macsmc_hwmon *hwmon)
+{
+	struct device_node *np = hwmon->dev->of_node;
+	struct macsmc_hwmon_sensor *sensor;
+	const struct property *prop;
+	const char *entry, *label;
+
+	if (of_property_count_strings(np, "apple,temperature-labels") <= 0)
+		return;
+
+	of_property_for_each_string(np, "apple,temperature-labels", prop, entry) {
+		label = strchr(entry, ':');
+		if (!label || label - entry != 4)
+			continue;
+		label++;
+		if (!*label || strlen(label) >= MAX_LABEL_LENGTH)
+			continue;
+
+		sensor = macsmc_hwmon_find_temp(hwmon, _SMC_KEY(entry));
+		if (sensor)
+			strscpy(sensor->label, label, sizeof(sensor->label));
+	}
+}
+
 /* Discover reporting-only temperatures without a board-specific key table. */
 static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
 {
@@ -1757,6 +1781,8 @@ static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
 			hwmon->die_count++;
 		}
 	}
+
+	macsmc_hwmon_label_discovered_temperatures(hwmon);
 
 	return 0;
 }
