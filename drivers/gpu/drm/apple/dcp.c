@@ -13637,6 +13637,7 @@ static void dcp_s2r_ext_quiesce_endpoints(struct apple_dcp *dcp)
 	for (i = 0; i < ARRAY_SIZE(eps); i++)
 		if (!IS_ERR_OR_NULL(eps[i]) && eps[i]->wq)
 			flush_workqueue(eps[i]->wq);
+	dcp_hdcp_flush_endpoints(dcp);
 	apple_rtkit_flush_rx(dcp->rtk);
 	if (iomfb_wait_channels_idle(dcp, 100))
 		dev_warn(dcp->dev, "firmware calls still in flight before A500\n");
@@ -19019,7 +19020,6 @@ static struct platform_driver apple_platform_driver = {
 		.name = "apple-dcp",
 		.dev_groups = dcp_peer_probe_groups,
 		.of_match_table	= of_match,
-		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.pm = pm_sleep_ptr(&dcp_platform_pm_ops),
 	},
 };

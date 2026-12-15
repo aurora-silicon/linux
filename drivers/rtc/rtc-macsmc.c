@@ -567,7 +567,12 @@ static int macsmc_rtc_probe(struct platform_device *pdev)
 		rtc->rtc_dev->range_max = RTC_TICK_MAX;
 	}
 
-	return devm_rtc_register_device(rtc->rtc_dev);
+	ret = devm_rtc_register_device(rtc->rtc_dev);
+	if (ret)
+		return ret;
+
+	device_enable_async_suspend(&pdev->dev);
+	return 0;
 }
 
 static const struct of_device_id macsmc_rtc_of_table[] = {

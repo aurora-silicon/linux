@@ -614,6 +614,197 @@ static void glue_run_without_relay_skips_stale_session(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, g->h.link.state, DCP_HDCP_AUTH);
 }
 
+struct glue_ep_teardown_log {
+	struct kunit *test;
+	unsigned int count;
+	u8 endpoints[4];
+	bool quiesce_only[4];
+	bool routed_during_teardown[4];
+};
+
+static struct glue_ep_teardown_log *glue_teardown_log;
+
+static void glue_ep_teardown_stub(struct apple_dcp_afkep *ep, bool quiesce_only)
+{
+	struct glue_ep_teardown_log *log = glue_teardown_log;
+
+	KUNIT_ASSERT_NOT_NULL(log->test, log);
+	KUNIT_ASSERT_LT(log->test, log->count, ARRAY_SIZE(log->endpoints));
+	log->endpoints[log->count] = ep->endpoint;
+	log->quiesce_only[log->count] = quiesce_only;
+	log->routed_during_teardown[log->count] =
+		dcp_hdcp_route(ep->dcp, ep->endpoint) == ep;
+	log->count++;
+}
+
+static void glue_init_fini_fixture(struct glue_fixture *g)
+{
+	mutex_init(&g->h.lock);
+	spin_lock_init(&g->h.svc_lock);
+	init_waitqueue_head(&g->h.ev_wq);
+	INIT_WORK(&g->h.event_work, dcp_hdcp_event_work);
+	INIT_WORK(&g->h.teardown_work, dcp_hdcp_teardown_work);
+	INIT_DELAYED_WORK(&g->h.reauth_work, dcp_hdcp_reauth_work);
+	INIT_WORK(&g->h.prop_work, dcp_hdcp_prop_work);
+	INIT_WORK(&g->h.relay_work, dcp_hdcp_relay_work);
+	INIT_WORK(&g->h.caps_work, dcp_hdcp_caps_work);
+}
+
+/*
+ * Unbind of a live DCP must keep HDCP-owned AFK endpoints routed in
+ * dcp_hdcp_route() until afk_shutdown() finishes so RBEP_SHUTDOWN_ACK is not
+ * dropped, and clear both slots afterwards.
+ */
+static void glue_fini_keeps_endpoints_routed_during_shutdown(struct kunit *test)
+{
+	struct glue_fixture *g = glue_new(test, true);
+	struct apple_dcp_afkep *if_ep = kunit_kzalloc(test, sizeof(*if_ep), GFP_KERNEL);
+	struct apple_dcp_afkep *dpdev_ep = kunit_kzalloc(test, sizeof(*dpdev_ep), GFP_KERNEL);
+	struct glue_ep_teardown_log log = { .test = test };
+
+	KUNIT_ASSERT_NOT_NULL(test, if_ep);
+	KUNIT_ASSERT_NOT_NULL(test, dpdev_ep);
+	glue_init_fini_fixture(g);
+	if_ep->dcp = &g->dcp;
+	if_ep->endpoint = AV_AUDIO_ENDPOINT_DESKTOP;
+	dpdev_ep->dcp = &g->dcp;
+	dpdev_ep->endpoint = DPDEV_ENDPOINT;
+	g->h.if_ep = if_ep;
+	g->h.dpdev_ep = dpdev_ep;
+
+	glue_teardown_log = &log;
+	kunit_activate_static_stub(test, dcp_hdcp_ep_teardown, glue_ep_teardown_stub);
+	dcp_hdcp_fini(&g->dcp);
+	glue_teardown_log = NULL;
+
+	KUNIT_ASSERT_EQ(test, log.count, 2U);
+	KUNIT_EXPECT_EQ(test, log.endpoints[0], AV_AUDIO_ENDPOINT_DESKTOP);
+	KUNIT_EXPECT_FALSE(test, log.quiesce_only[0]);
+	KUNIT_EXPECT_TRUE(test, log.routed_during_teardown[0]);
+	KUNIT_EXPECT_EQ(test, log.endpoints[1], DPDEV_ENDPOINT);
+	KUNIT_EXPECT_FALSE(test, log.quiesce_only[1]);
+	KUNIT_EXPECT_TRUE(test, log.routed_during_teardown[1]);
+	KUNIT_EXPECT_NULL(test, g->h.if_ep);
+	KUNIT_EXPECT_NULL(test, g->h.dpdev_ep);
+	KUNIT_EXPECT_NULL(test, READ_ONCE(g->dcp.hdcp));
+	KUNIT_EXPECT_NULL(test, dcp_hdcp_route(&g->dcp, AV_AUDIO_ENDPOINT_DESKTOP));
+	KUNIT_EXPECT_NULL(test, dcp_hdcp_route(&g->dcp, DPDEV_ENDPOINT));
+}
+
+/*
+ * Retained live sessions (retain_dma, iBoot DCP) and stopped/crashed firmware
+ * must quiesce host endpoint state without sending RBEP_SHUTDOWN, and stopped
+ * or crashed firmware must not issue DCP_HDCP_DEV_END over a dead mailbox.
+ */
+static void glue_fini_quiesce_only_when_retained_or_stopped(struct kunit *test)
+{
+	static const char * const names[] = { "retain_dma", "s2r_fw_down", "crashed", "iboot" };
+	unsigned int i;
+
+	kunit_activate_static_stub(test, dcp_hdcp_ep_teardown, glue_ep_teardown_stub);
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		struct glue_fixture *g = glue_new(test, true);
+		struct apple_dcp_afkep *if_ep, *dpdev_ep;
+		struct glue_ep_teardown_log log = { .test = test };
+
+		if_ep = kunit_kzalloc(test, sizeof(*if_ep), GFP_KERNEL);
+		dpdev_ep = kunit_kzalloc(test, sizeof(*dpdev_ep), GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, if_ep);
+		KUNIT_ASSERT_NOT_NULL(test, dpdev_ep);
+		glue_init_fini_fixture(g);
+		spin_lock_init(&g->service.lock);
+		g->service.enabled = true;
+		if_ep->dcp = &g->dcp;
+		if_ep->endpoint = DPTX_HDCP_ENDPOINT;
+		dpdev_ep->dcp = &g->dcp;
+		dpdev_ep->endpoint = AV_ENDPOINT;
+		g->h.if_ep = if_ep;
+		g->h.dpdev_ep = dpdev_ep;
+
+		switch (i) {
+		case 0:
+			g->dcp.retain_dma = true;
+			break;
+		case 1:
+			g->dcp.s2r_fw_down = true;
+			g->h.relay = &g->service;
+			g->h.dev_begun = true;
+			break;
+		case 2:
+			g->dcp.crashed = true;
+			g->h.relay = &g->service;
+			g->h.dev_begun = true;
+			break;
+		case 3:
+			g->dcp.fw_compat = DCP_FIRMWARE_IBOOT;
+			break;
+		}
+
+		glue_teardown_log = &log;
+		dcp_hdcp_fini(&g->dcp);
+		glue_teardown_log = NULL;
+
+		KUNIT_ASSERT_EQ_MSG(test, log.count, 2U, "case %s", names[i]);
+		KUNIT_EXPECT_TRUE_MSG(test, log.quiesce_only[0], "case %s", names[i]);
+		KUNIT_EXPECT_TRUE_MSG(test, log.quiesce_only[1], "case %s", names[i]);
+		KUNIT_EXPECT_FALSE_MSG(test, g->h.dev_begun, "case %s", names[i]);
+		KUNIT_EXPECT_NULL_MSG(test, g->h.if_ep, "case %s", names[i]);
+		KUNIT_EXPECT_NULL_MSG(test, g->h.dpdev_ep, "case %s", names[i]);
+		KUNIT_EXPECT_NULL_MSG(test, READ_ONCE(g->dcp.hdcp), "case %s", names[i]);
+	}
+}
+
+struct glue_flush_work {
+	struct work_struct work;
+	atomic_t ran;
+};
+
+static void glue_flush_work_fn(struct work_struct *work)
+{
+	struct glue_flush_work *fw = container_of(work, struct glue_flush_work, work);
+
+	atomic_inc(&fw->ran);
+}
+
+static void glue_flush_endpoints_drains_wq(struct kunit *test)
+{
+	struct glue_fixture *g = glue_new(test, true);
+	struct apple_dcp_afkep *dpdev_ep = kunit_kzalloc(test, sizeof(*dpdev_ep), GFP_KERNEL);
+	struct apple_dcp_afkep *if_ep = kunit_kzalloc(test, sizeof(*if_ep), GFP_KERNEL);
+	struct glue_flush_work w1 = {}, w2 = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, dpdev_ep);
+	KUNIT_ASSERT_NOT_NULL(test, if_ep);
+	dpdev_ep->wq = alloc_ordered_workqueue("hdcp-flush-dpdev", 0);
+	if_ep->wq = alloc_ordered_workqueue("hdcp-flush-if", 0);
+	if (!dpdev_ep->wq || !if_ep->wq) {
+		if (dpdev_ep->wq)
+			destroy_workqueue(dpdev_ep->wq);
+		if (if_ep->wq)
+			destroy_workqueue(if_ep->wq);
+		KUNIT_FAIL(test, "failed to allocate endpoint workqueues");
+		return;
+	}
+	g->h.dpdev_ep = dpdev_ep;
+	g->h.if_ep = if_ep;
+
+	INIT_WORK(&w1.work, glue_flush_work_fn);
+	INIT_WORK(&w2.work, glue_flush_work_fn);
+	queue_work(dpdev_ep->wq, &w1.work);
+	queue_work(if_ep->wq, &w2.work);
+
+	dcp_hdcp_flush_endpoints(&g->dcp);
+	destroy_workqueue(dpdev_ep->wq);
+	destroy_workqueue(if_ep->wq);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w1.ran), 1);
+	KUNIT_EXPECT_EQ(test, atomic_read(&w2.ran), 1);
+
+	/* Safe no-op without HDCP state. */
+	g->dcp.hdcp = NULL;
+	dcp_hdcp_flush_endpoints(&g->dcp);
+}
+
 static struct kunit_case dcp_hdcp_glue_cases[] = {
 	KUNIT_CASE(glue_dpdev_endpoint),
 	KUNIT_CASE(glue_if_endpoint),
@@ -625,6 +816,9 @@ static struct kunit_case dcp_hdcp_glue_cases[] = {
 	KUNIT_CASE(glue_held_session_reused),
 	KUNIT_CASE(glue_fini_unpublishes),
 	KUNIT_CASE(glue_fini_drains_queued_events),
+	KUNIT_CASE(glue_fini_keeps_endpoints_routed_during_shutdown),
+	KUNIT_CASE(glue_fini_quiesce_only_when_retained_or_stopped),
+	KUNIT_CASE(glue_flush_endpoints_drains_wq),
 	KUNIT_CASE(glue_run_without_relay_skips_stale_session),
 	KUNIT_CASE(glue_session_supersede_retires_slot),
 	KUNIT_CASE(glue_compact_session_pair_kept),
