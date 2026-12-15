@@ -644,6 +644,13 @@ static int dwc3_apple_tunnel_phy(struct dwc3_apple *appledwc, enum apple_t6050_c
 
 static bool dwc3_apple_tunnel_keep(struct dwc3_apple *appledwc);
 
+static void dwc3_apple_tunnel_dark_wake_rearm(struct dwc3_apple *appledwc)
+{
+	if (pm_dark_wake())
+		dev_info(appledwc->dev, "dark wake: USB host kept again for the router's next sleep: %s\n",
+			 dwc3_apple_tunnel_keep(appledwc) ? "yes" : "no");
+}
+
 /* TEST (J714s): keep a Type-C port's native USB3 host through a deep sleep. */
 static bool t6050_sleep_keep;
 module_param(t6050_sleep_keep, bool, 0644);
@@ -736,6 +743,7 @@ static int dwc3_apple_tunnel_resume(struct dwc3_apple *appledwc)
 		if (guid == DWC3_APPLE_SLEEP_GUID) {
 			dwc3_writel(&appledwc->dwc, DWC3_GUID, appledwc->sleep_guid);
 			appledwc->sleep_tunnel_result = APPLE_T6050_CIO_USB_KEPT;
+			dwc3_apple_tunnel_dark_wake_rearm(appledwc);
 			return 0;
 		}
 		/*
@@ -751,6 +759,7 @@ static int dwc3_apple_tunnel_resume(struct dwc3_apple *appledwc)
 			 ret);
 		if (!ret) {
 			appledwc->sleep_tunnel_result = DWC3_APPLE_TUNNEL_REINIT;
+			dwc3_apple_tunnel_dark_wake_rearm(appledwc);
 			return 0;
 		}
 		appledwc->sleep_tunnel_result = APPLE_T6050_CIO_USB_LOST;
@@ -771,8 +780,10 @@ static int dwc3_apple_tunnel_resume(struct dwc3_apple *appledwc)
 			dev_info(appledwc->dev, "USB host after the hibernation of a refused sleep: globals written back, xHCI restores its state\n");
 		}
 	}
-	if (ret == APPLE_T6050_CIO_USB_KEPT || ret == APPLE_T6050_CIO_USB_PARKED)
+	if (ret == APPLE_T6050_CIO_USB_KEPT || ret == APPLE_T6050_CIO_USB_PARKED) {
+		dwc3_apple_tunnel_dark_wake_rearm(appledwc);
 		return 0;
+	}
 	/* Lost, or not known: nothing touches the core before it is out of reset. */
 	appledwc->sleep_tunnel_result = APPLE_T6050_CIO_USB_LOST;
 	ret = reset_control_deassert(appledwc->reset);

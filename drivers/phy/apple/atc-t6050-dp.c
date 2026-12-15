@@ -1667,6 +1667,8 @@ int apple_t6050_phy_cio_usb(struct device *dev, enum apple_t6050_cio_usb step)
 			dev_info(dp->dev, "T6050 sleep: USB3 PIPE kept on the USB4 tunnel with its clock gated, the USB host in hibernation\n");
 			return 0;
 		}
+		if (dp->faulted)
+			return -EIO;
 		if (dp->pipe_active && dp->pipe_tunnel) {
 			ret = apple_t6050_usb3_pipe_stop(&dp->usb_io, combo_pipe_keep, dp);
 			if (ret) {
@@ -1717,7 +1719,9 @@ int apple_t6050_phy_cio_usb(struct device *dev, enum apple_t6050_cio_usb step)
 		dev_info(dp->dev, "T6050 sleep: the USB controller kept its state: PIPE given its clock back on the USB4 tunnel\n");
 		return APPLE_T6050_CIO_USB_KEPT;
 	}
-	case APPLE_T6050_CIO_USB_RESULT:
+	case APPLE_T6050_CIO_USB_RESULT: {
+		int d0_ret = 0;
+
 		/*
 		 * J714s: a gated PIPE, before anything touches the USB host: given its clock back on
 		 * the tunnel producer, as macOS at the USB host's resume, when the dock is back with
@@ -1733,7 +1737,7 @@ int apple_t6050_phy_cio_usb(struct device *dev, enum apple_t6050_cio_usb step)
 			if ((before & 0x73) == 0x01 && !dp->cio_tunnel_lost) {
 				apple_t6050_usb_mask(&dp->usb_io, 44, 0xc, 0x70, 0x20);
 				/* D0 with the reset's release, as at a wake */
-				t6050_usb_d0(dp, true);
+				d0_ret = t6050_usb_d0(dp, true);
 				apple_t6050_usb_mask(&dp->usb_io, 44, 0x0, 0x4, 0);
 				dp->pipe_active = dp->pipe_tunnel = !dp->faulted;
 			} else {
@@ -1743,7 +1747,7 @@ int apple_t6050_phy_cio_usb(struct device *dev, enum apple_t6050_cio_usb step)
 					apple_t6050_usb_mask(&dp->usb_io, 44, 0x0, 0x4, 0);
 				}
 				/* The core out of reset (and of hibernation), as the old park left it */
-				t6050_usb_d0(dp, true);
+				d0_ret = t6050_usb_d0(dp, true);
 			}
 			dev_info(dp->dev, "T6050 sleep: gated USB3 PIPE at the USB host's resume: mux %#x -> %#x (%s), dock %s\n",
 				 before, readl(dp->banks[44] + 0xc),
@@ -1758,10 +1762,11 @@ int apple_t6050_phy_cio_usb(struct device *dev, enum apple_t6050_cio_usb step)
 		/* A PIPE that did not park: its state is not known, the port needs its cable again. */
 		if (dp->faulted)
 			return -EIO;
-		/* A firmware sleep's resume forgot the controller: it lost its power and registers. */
-		if (!dp->controller_active)
+		/* Firmware sleep or power-control loss forgot the controller: restart the core. */
+		if (!dp->controller_active || d0_ret == -ENODATA)
 			return APPLE_T6050_CIO_USB_LOST;
 		return parked ? APPLE_T6050_CIO_USB_PARKED : APPLE_T6050_CIO_USB_KEPT;
+	}
 	}
 	return -EINVAL;
 }
