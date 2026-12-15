@@ -1664,6 +1664,31 @@ static inline int tb_configfs_init(void) { return 0; }
 static inline void tb_configfs_exit(void) { }
 #endif
 
+struct tb_standby_host_info {
+	uuid_t uuid;
+	u16 vendor;
+	u16 device;
+	const char *vendor_name;
+	const char *device_name;
+	unsigned int generation;
+	unsigned int usb4_major;
+	unsigned int usb4_minor;
+	enum tb_security_level security_level;
+	bool iommu_dma_protection;
+	bool deauthorization;
+};
+
+struct tb_standby_domain;
+
+struct tb_standby_domain *
+tb_standby_domain_add(struct device *parent,
+		      const struct tb_standby_host_info *info);
+void tb_standby_domain_remove(struct tb_standby_domain *sd);
+int tb_drom_parse_host_info(const u8 *drom, size_t size, u64 *uid_out,
+			    struct tb_standby_host_info *info,
+			    char *vendor_buf, size_t vendor_len,
+			    char *device_buf, size_t device_len);
+
 int tb_apple_sleep_quiesce(struct tb *tb);
 
 #endif
