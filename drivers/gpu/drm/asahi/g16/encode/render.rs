@@ -92,6 +92,19 @@ const G15S_TA_UMA_PTC: u64 = uma_ptc_word(0x20, 0x40, 0x7f);
 /// `encode::compute` (`RAY_QUERY_FIRST`/`RAY_QUERY_LAST`) and the M5 render register lists.
 pub(crate) const RENDER_SCS_ENABLE: bool = true;
 
+const _: () = {
+    assert!(ta::SEL_G15S[3] == 0x1c041);
+    assert!(ta::SEL_G15S[4] == 0x1c9d0);
+    assert!(ta::SEL_G15S[21] == 0x1c948);
+    assert!(ta::SEL_G15S[22] == 0x1c888);
+    assert!(ta::SEL_G15S[23] == 0x1c890);
+    assert!(ta::SEL_G15S[24] == 0x1c918);
+    assert!(ta::SEL_G15S[29] == 0x16c41);
+    assert!(ta::SEL_G15S[30] == 0x1ca40);
+    assert!(ta::SEL_G15S[31] == 0x1c9a8);
+    assert!(ta::SEL_G15S[32] == 0x1c920);
+};
+
 /// The ray-query words of one render stage (the M4 Pro's 25G83 render programs).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StageRt {
@@ -274,7 +287,7 @@ pub(crate) fn encode_ta_rt(
     ctx: u32,
     target: u32,
     geo: &Geometry,
-    _cl: Option<&ClusterLayout>,
+    cl: Option<&ClusterLayout>,
     rt: &StageRt,
     w: &mut [u8; ta::WORK_SIZE],
     q: &mut [u8; ta::SEQ_SIZE],
@@ -363,7 +376,7 @@ pub(crate) fn encode_ta_rt(
             stage_regs(&mut w[ta::REGS..], &ta::SEL, &val, rt.scs, 0)
         }
         ta::RegProfile::G15S => {
-            let val: [u64; 74] = [
+            let mut val: [u64; 74] = [
                 0x200,
                 compact(p.tilemap_gva),
                 compact(p.tilemap_gva),
@@ -439,6 +452,19 @@ pub(crate) fn encode_ta_rt(
                 compact(scene_list_va(r, p)),
                 scratch_word,
             ];
+            if let Some(cl) = cl {
+                // The ten clustered TA register values in `ta::SEL_G15S`, compact form.
+                val[3] = compact(cl.ct);
+                val[4] = compact(cl.ct);
+                val[21] = compact(cl.m2);
+                val[22] = compact(cl.m3);
+                val[23] = cl.segment_control;
+                val[24] = cl.segment_index;
+                val[29] = compact(cl.m4);
+                val[30] = compact(cl.m4);
+                val[31] = cl.pb_pages;
+                val[32] = compact(cl.m1);
+            }
             stage_regs(&mut w[ta::REGS..], &ta::SEL_G15S, &val, rt.scs, 0)
         }
     };

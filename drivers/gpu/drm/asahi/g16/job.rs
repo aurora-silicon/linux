@@ -338,31 +338,55 @@ impl Job {
         self.orders.get(index as usize).copied()
     }
 
-    /// Whether command `index` is a ready, barrier-free compute command continuing a compute
-    /// horizon at queue-local compute ordinal `expected`.
-    pub(crate) fn can_fold_horizon_cmd(&self, index: u32, expected: u64) -> bool {
+    /// Whether command `index` is a ready compute command continuing a compute horizon at
+    /// queue-local compute ordinal `expected` without introducing any render or cross-pipe
+    /// compute barrier (`wait_through[COMPUTE] <= compute_wait_cap`) or bypassing CPU timestamp
+    /// retirement for a `query_access` dispatch (`wait_through[COMPUTE] < compute_ts_floor`).
+    pub(crate) fn can_fold_horizon_cmd(
+        &self,
+        index: u32,
+        expected: u64,
+        compute_wait_cap: u64,
+        compute_ts_floor: Option<u64>,
+    ) -> bool {
         if !self.fw_waits.is_empty()
             || self.terminal_retired.load(Ordering::Acquire)
             || self.vm.status.get() != 0
         {
             return false;
         }
-        let Some(Command::Compute(_)) = self.commands.get(index as usize) else {
+        let Some(Command::Compute(c)) = self.commands.get(index as usize) else {
             return false;
         };
         let Some(order) = self.orders.get(index as usize) else {
             return false;
         };
+        let render_done = order.wait_through[super::command::RENDER].is_none_or(|last| {
+            self.queue.completed[super::command::RENDER].load(Ordering::Acquire) >= last
+        });
+        let compute_ok = order.wait_through[super::command::COMPUTE].is_none_or(|last| {
+            last < expected
+                && last <= compute_wait_cap
+                && (!c.query_access || compute_ts_floor.is_none_or(|floor| last < floor))
+        });
         order.engine == super::command::COMPUTE
             && order.sequence == expected
-            && order.wait_through == [None, None]
+            && render_done
+            && compute_ok
             && self.queue.check(order).is_ok()
             && super::fence::check_dependencies(&self.inputs).is_ok()
     }
 
-    /// Whether every command of this job is a ready, barrier-free compute command continuing
-    /// sequentially from `first_expected`.
-    pub(crate) fn can_fold_horizon_job(&self, first_expected: u64) -> bool {
+    /// Whether every command of this job is a ready compute command continuing sequentially from
+    /// `first_expected` without introducing any render or cross-pipe compute barrier
+    /// (`wait_through[COMPUTE] <= compute_wait_cap`) or bypassing CPU timestamp retirement for a
+    /// `query_access` dispatch (`wait_through[COMPUTE] < compute_ts_floor`).
+    pub(crate) fn can_fold_horizon_job(
+        &self,
+        first_expected: u64,
+        compute_wait_cap: u64,
+        mut compute_ts_floor: Option<u64>,
+    ) -> bool {
         let count = self.progress.count();
         if count == 0
             || !self.fw_waits.is_empty()
@@ -373,11 +397,12 @@ impl Job {
         {
             return false;
         }
+        let render_completed = self.queue.completed[super::command::RENDER].load(Ordering::Acquire);
         for k in 0..count {
             let Some(expected) = first_expected.checked_add(u64::from(k)) else {
                 return false;
             };
-            let Some(Command::Compute(_)) = self.commands.get(k as usize) else {
+            let Some(Command::Compute(c)) = self.commands.get(k as usize) else {
                 return false;
             };
             let Some(order) = self.orders.get(k as usize) else {
@@ -385,10 +410,19 @@ impl Job {
             };
             if order.engine != super::command::COMPUTE
                 || order.sequence != expected
-                || order.wait_through != [None, None]
+                || order.wait_through[super::command::RENDER]
+                    .is_some_and(|last| render_completed < last)
+                || order.wait_through[super::command::COMPUTE].is_some_and(|last| {
+                    last >= expected
+                        || last > compute_wait_cap
+                        || (c.query_access && compute_ts_floor.is_some_and(|floor| last >= floor))
+                })
                 || self.queue.check(order).is_err()
             {
                 return false;
+            }
+            if c.has_timestamps() {
+                compute_ts_floor = Some(compute_ts_floor.map_or(expected, |cur| cur.min(expected)));
             }
         }
         true

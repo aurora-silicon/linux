@@ -1172,6 +1172,7 @@ static int apple_pmp_thermal_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&pmp_thermal.poll_work, apple_pmp_poll_work);
 	hrtimer_setup(&pmp_thermal.poll_timer, apple_pmp_poll_timer,
 		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	device_enable_async_suspend(&pdev->dev);
 	schedule_delayed_work(&pmp_thermal.setup_work, 0);
 	return 0;
 }
