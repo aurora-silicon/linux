@@ -404,6 +404,7 @@ static AURORA_FENCE_OPS: AtomicPtr<bindings::dma_fence_ops> = AtomicPtr::new(cor
 
 const SOURCE_VALID: u64 = 1 << 63;
 const SOURCE_RENDER: u64 = 1 << 62;
+const SOURCE_HOST_TS: u64 = 1 << 61;
 
 /// A committed kick another queue of the same VM may wait for in firmware, through a KickEntry
 /// dependency on `(qid, ts)`, instead of on its fence on the host (stock
@@ -419,6 +420,9 @@ pub(crate) struct FwSource {
     /// `Firmware::reset_generation` when the kick was committed: a recovery since may have
     /// killed it.
     pub(crate) gen: u64,
+    /// The producer slot had pending host-written retirement timestamps when this kick was
+    /// exported: safe for firmware adoption only when the consumer does not access queries.
+    pub(crate) has_host_ts: bool,
 }
 
 impl FwSource {
@@ -453,7 +457,11 @@ pub(crate) fn export_source(fence: &Fence, src: FwSource) {
         d.source[1].store(u64::from(src.vm), Ordering::Relaxed);
         d.source[2].store(src.gen, Ordering::Relaxed);
         let render = if src.render { SOURCE_RENDER } else { 0 };
-        d.source[0].store(src.dep_word() | render | SOURCE_VALID, Ordering::Release);
+        let host_ts = if src.has_host_ts { SOURCE_HOST_TS } else { 0 };
+        d.source[0].store(
+            src.dep_word() | render | host_ts | SOURCE_VALID,
+            Ordering::Release,
+        );
     }
 }
 
@@ -475,6 +483,7 @@ pub(crate) unsafe fn fw_source(raw: *mut bindings::dma_fence) -> Option<FwSource
         render: word & SOURCE_RENDER != 0,
         vm: d.source[1].load(Ordering::Relaxed) as u32,
         gen: d.source[2].load(Ordering::Relaxed),
+        has_host_ts: word & SOURCE_HOST_TS != 0,
     })
 }
 

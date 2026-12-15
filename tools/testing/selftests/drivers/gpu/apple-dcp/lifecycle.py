@@ -454,6 +454,9 @@ static void __attribute__((unused)) tipd_boot_host_started(struct tps6598x *t, e
 { (void)t; (void)r; }
 static void __attribute__((unused)) tipd_boot_order_done(struct tps6598x *t) { (void)t; }
 static void __attribute__((unused)) cd321x_macos_boot_detach(struct cd321x *c) { (void)c; }
+static void __attribute__((unused)) cd321x_drop_partner_pd(struct cd321x *c) { (void)c; }
+static void __attribute__((unused)) cd321x_sync_partner_pd(struct cd321x *c, const struct cd321x_status *s, bool pd)
+{ (void)c; (void)s; (void)pd; }
 '''
     tests = r'''
 static int failures, checks;
