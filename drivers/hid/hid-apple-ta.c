@@ -894,13 +894,16 @@ static void apple_ta_attach_client(struct apple_ta_device *ta)
 {
 	const struct apple_ta_client_ops *ops;
 	void *ctx;
+	unsigned long flags;
 
 	lockdep_assert_held(&apple_ta_lock);
 	ops = apple_ta_ops;
 	ctx = apple_ta_ctx;
 	if (!ops || ta->attached)
 		return;
+	spin_lock_irqsave(&apple_ta_client_lock, flags);
 	ta->attached = true;
+	spin_unlock_irqrestore(&apple_ta_client_lock, flags);
 	ops->attach(ctx, ta);
 }
 
