@@ -73,10 +73,12 @@ MUTATIONS = {
         'job',
         '            for entry in self.rt_batch.drain_all() {\n'
         '                self.backend.count_backlog(&entry.packet);\n'
-        '                let _ = q.entries.push(Some(entry), GFP_KERNEL);\n'
+        '                let pushed = q.entries.push_within_capacity(Some(entry));\n'
+        '                debug_assert!(pushed.is_ok());\n'
         '            }\n',
         '            for entry in self.rt_batch.drain_all() {\n'
-        '                let _ = q.entries.push(Some(entry), GFP_KERNEL);\n'
+        '                let pushed = q.entries.push_within_capacity(Some(entry));\n'
+        '                debug_assert!(pushed.is_ok());\n'
         '            }\n',
     ),
     'skip-reap-at-credits': (
@@ -161,7 +163,7 @@ MUTATIONS = {
     ),
     'skip-submit-batch-flush': (
         'queue_mod',
-        '            self.end_rt_batches()?;\n'
+        '            self.end_rt_batches();\n'
         '            doorbells.flush()?;\n'
         '            aggregate.mark_source_enqueued();\n',
         '            doorbells.flush()?;\n'
@@ -186,14 +188,12 @@ MUTATIONS = {
         '        self.render = None;\n'
         '        Ok(())\n',
     ),
-    'ignore-batch-flush-error': (
+    'skip-prereserve-before-fence': (
         'job',
-        '                    entry.scheduled.signal();\n'
-        '                }\n'
-        '                return Err(err);\n',
-        '                    entry.scheduled.signal();\n'
-        '                }\n'
-        '                return Ok(());\n',
+        '                if self.rt_queue_reserved <= self.rt_batch.len() {\n'
+        '                    let need = self.rt_batch_budget.max(self.rt_batch.len() + 1);\n',
+        '                if false {\n'
+        '                    let need = self.rt_batch_budget.max(self.rt_batch.len() + 1);\n',
     ),
 }
 
@@ -251,8 +251,9 @@ def build_harness(src: dict) -> str:
     pop_fn = item(job_src, '    fn pop_published_locked(')
     drain_fn = item(job_src, '    fn drain(&self, nonblocking: bool) -> bool')
     begin_batch_fn = item(job_src, '    pub(crate) fn begin_rt_batch(&mut self, count: usize) -> Result')
-    flush_batch_fn = item(job_src, '    pub(crate) fn flush_rt_batch(&mut self) -> Result')
-    end_batch_fn = item(job_src, '    pub(crate) fn end_rt_batch(&mut self) -> Result')
+    flush_batch_fn = item(job_src, '    pub(crate) fn flush_rt_batch(&mut self)')
+    end_batch_fn = item(job_src, '    pub(crate) fn end_rt_batch(&mut self)')
+    sched_enq = item(job_src, '    pub(crate) fn enqueue(')
 
     # Structural checks across queue/mod.rs, runtime/backend.rs, submit.rs, direct.rs, runtime.rs, rt_events.c.
     submit_fn = item(queue_src, '    fn submit(\n        &mut self,\n        _reg_data:')
@@ -267,11 +268,23 @@ def build_harness(src: dict) -> str:
         submit_fn,
         'sched.begin_rt_batch(room[Engine::Render.index()])?;',
         'sched.begin_rt_batch(room[Engine::Compute.index()])?;',
-        'self.flush_rt_batch(prev)?;',
-        'self.end_rt_batches()?;',
+        'self.flush_rt_batch(prev);',
+        'self.end_rt_batches();',
         'doorbells.flush()?;',
         'aggregate.mark_source_enqueued();',
-        'let _ = self.end_rt_batches();',
+        'self.end_rt_batches();',
+    )
+    prereserve_ok = ordered_ok(
+        sched_enq,
+        'else if self.rt_batch_active {',
+        'if self.rt_queue_reserved <= self.rt_batch.len() {',
+        'q.entries.reserve(need, GFP_KERNEL)',
+        'match rt.next_scheduled_fence()',
+        'self.rt_batch.push_within_capacity(entry)',
+        '} else {',
+        'q.entries.reserve(1, GFP_KERNEL)',
+        'match rt.next_scheduled_fence()',
+        'q.entries.push_within_capacity(Some(entry))',
     )
     render_direct_ok = ordered_ok(
         render_direct_fn,
@@ -334,6 +347,7 @@ def build_harness(src: dict) -> str:
             .replace('super::trace::schedule', 'trace_schedule')
             .replace('GFP_KERNEL_ACCOUNT', '0')
             .replace('GFP_KERNEL', '0')
+            .replace('GFP_NOWAIT', '0')
             .replace('core::ptr::null_mut()', 'std::ptr::null_mut()')
         )
 
@@ -390,6 +404,19 @@ impl<T> KVVec<T> {{
     fn push(&mut self, val: T, _flags: u32) -> std::result::Result<(), Error> {{
         self.inner.push(val);
         Ok(())
+    }}
+    fn push_within_capacity(&mut self, val: T) -> std::result::Result<(), T> {{
+        if self.inner.len() == self.inner.capacity() {{
+            return Err(val);
+        }}
+        self.inner.push(val);
+        Ok(())
+    }}
+    fn push_or_return(&mut self, val: T, flags: u32) -> std::result::Result<(), T> {{
+        if self.reserve(1, flags).is_err() {{
+            return Err(val);
+        }}
+        self.push_within_capacity(val)
     }}
     fn clear(&mut self) {{ self.inner.clear(); }}
     fn is_empty(&self) -> bool {{ self.inner.is_empty() }}
@@ -487,6 +514,8 @@ struct ActiveJob<B> {{
     timeout: Timeout<B>,
     deadline_ns: u64,
 }}
+
+type ReapedJobs<B> = KVVec<ActiveJob<B>>;
 
 struct CountingMutex<T> {{
     inner: Mutex<T>,
@@ -774,9 +803,11 @@ struct RtScheduler<B: Backend> {{
 }}
 
 struct Scheduler<B: Backend> {{
-    rt: Option<RtScheduler<B>>,
     rt_batch: KVVec<RtEntry>,
     rt_batch_active: bool,
+    rt_batch_budget: usize,
+    rt_queue_reserved: usize,
+    rt: Option<RtScheduler<B>>,
     backend: Arc<B>,
 }}
 
@@ -788,9 +819,11 @@ impl<B: Backend> Scheduler<B> {{
             sub: AtomicPtr::new(sub.cast()),
         }});
         Self {{
-            rt: Some(RtScheduler {{ inner }}),
             rt_batch: KVVec::new(),
             rt_batch_active: false,
+            rt_batch_budget: 0,
+            rt_queue_reserved: 0,
+            rt: Some(RtScheduler {{ inner }}),
             backend,
         }}
     }}
@@ -800,38 +833,71 @@ impl<B: Backend> Scheduler<B> {{
     {adapt(end_batch_fn)}
 
     fn stage_entry(&mut self, id: u32, deps: Vec<Fence>) -> (Fence, Fence) {{
+        self.try_stage_entry(id, deps).unwrap()
+    }}
+
+    fn try_stage_entry(&mut self, id: u32, deps: Vec<Fence>) -> Result<(Fence, Fence)> {{
         let hw = Fence::new(1000 + id, false);
-        let sched = Fence::new(2000 + id, false);
         let pkt = Packet::new(id, hw.clone());
         let mut dvec = KVVec::new();
         for d in deps {{
             let _ = dvec.push(d, 0);
         }}
-        let entry = RtEntry {{
-            packet: pkt,
-            dependencies: dvec,
-            dep_index: 0,
-            scheduled: sched.clone(),
-            allowance_ms: TIMEOUT_MS,
-        }};
         if self.rt_batch_active {{
-            let _ = self.rt_batch.push(entry, 0);
+            self.rt_batch.reserve(1, 0)?;
+            if self.rt_queue_reserved <= self.rt_batch.len() {{
+                let need = self.rt_batch_budget.max(self.rt_batch.len() + 1);
+                let rt = self.rt.as_ref().unwrap();
+                let reserve_res = {{
+                    let mut q = rt.inner.queue.lock();
+                    if q.head >= q.entries.len() {{
+                        q.entries.clear();
+                        q.head = 0;
+                    }}
+                    q.entries.reserve(need, 0)
+                }};
+                if let Err(err) = reserve_res {{
+                    pkt.completion.fail_unpublished(err);
+                    return Err(err);
+                }}
+                self.rt_queue_reserved = need;
+            }}
+            let sched = Fence::new(2000 + id, false);
+            let entry = RtEntry {{
+                packet: pkt,
+                dependencies: dvec,
+                dep_index: 0,
+                scheduled: sched.clone(),
+                allowance_ms: TIMEOUT_MS,
+            }};
+            assert!(self.rt_batch.push_within_capacity(entry).is_ok());
+            Ok((hw, sched))
         }} else {{
             let rt = self.rt.as_ref().unwrap();
+            let sched = Fence::new(2000 + id, false);
+            let entry = RtEntry {{
+                packet: pkt,
+                dependencies: dvec,
+                dep_index: 0,
+                scheduled: sched.clone(),
+                allowance_ms: TIMEOUT_MS,
+            }};
             {{
                 let mut q = rt.inner.queue.lock();
+                q.entries.reserve(1, 0)?;
                 self.backend.count_backlog(&entry.packet);
-                let _ = q.entries.push(Some(entry), 0);
+                assert!(q.entries.push_within_capacity(Some(entry)).is_ok());
             }}
             let sub = rt.inner.sub.load(Ordering::Acquire);
             unsafe {{ asahi_g17_rt_sub_queue(sub) }};
+            Ok((hw, sched))
         }}
-        (hw, sched)
     }}
 }}
 
 fn test_structural_wiring() {{
-    assert!({str(submit_batch_ok).lower()}, "Queue::submit must begin/flush/end RtScheduler batches cleanly and propagate Result");
+    assert!({str(submit_batch_ok).lower()}, "Queue::submit must begin/flush/end infallible RtScheduler batches cleanly");
+    assert!({str(prereserve_ok).lower()}, "Scheduler::enqueue must pre-reserve q.entries before allocating scheduled fence");
     assert!({str(backend_pub_ok).lower()}, "Backend::try_publish_queued must forward doorbells + defer_doorbell");
     assert!({str(render_q_ok).lower()}, "try_render_queued must wire deferred doorbells and flush on fallback/non-direct");
     assert!({str(render_direct_ok).lower()}, "render_direct must flush prior deferred doorbell on !can_defer or error");
@@ -854,14 +920,14 @@ fn test_nine_renders_batch_enqueue_and_coalesce() {{
         let (_hw, sf) = sched.stage_entry(i, vec![]);
         sched_fences.push(sf);
     }}
-    // Nothing locked or woken yet while staging.
-    assert_eq!(sched.rt.as_ref().unwrap().inner.queue.lock_count(), 0);
+    // First staged entry pre-reserves q.entries once; entries 1..8 take 0 extra locks.
+    assert_eq!(sched.rt.as_ref().unwrap().inner.queue.lock_count(), 1);
     assert_eq!(sub.queue_calls.load(Ordering::SeqCst), 0);
     assert_eq!(backend.backlog.load(Ordering::Acquire), 0);
 
-    sched.end_rt_batch().unwrap();
-    // Exactly ONE queue lock + ONE rt_sub_queue wake for all 9 entries!
-    assert_eq!(sched.rt.as_ref().unwrap().inner.queue.lock_count(), 1);
+    sched.end_rt_batch();
+    // 1 pre-reserve lock + 1 batch-flush lock + 1 rt_sub_queue wake for all 9 entries!
+    assert_eq!(sched.rt.as_ref().unwrap().inner.queue.lock_count(), 2);
     assert_eq!(sub.queue_calls.load(Ordering::SeqCst), 1);
     assert_eq!(backend.backlog.load(Ordering::Acquire), 9, "all 9 entries must be counted in backlog before unlock");
 
@@ -938,7 +1004,7 @@ fn test_flush_before_arm_cb_slow_path_nonblocking_and_error() {{
         sched.stage_entry(1, vec![]);
         sched.stage_entry(2, vec![dep.clone()]);
         sched.stage_entry(3, vec![]);
-        sched.end_rt_batch().unwrap();
+        sched.end_rt_batch();
 
         assert!(!sched.rt.as_ref().unwrap().inner.drain(false));
         assert_eq!(*backend.published_order.lock().unwrap(), vec![0, 1]);
@@ -975,7 +1041,7 @@ fn test_flush_before_arm_cb_slow_path_nonblocking_and_error() {{
         sched.stage_entry(0, vec![]);
         sched.stage_entry(1, vec![]);
         sched.stage_entry(2, vec![]);
-        sched.end_rt_batch().unwrap();
+        sched.end_rt_batch();
 
         let needs_worker = sched.rt.as_ref().unwrap().inner.drain(true);
         assert!(needs_worker, "nonblocking fallback must request worker");
@@ -1007,7 +1073,7 @@ fn test_flush_before_arm_cb_slow_path_nonblocking_and_error() {{
         sched.stage_entry(1, vec![]);
         let (_hw2, sf2) = sched.stage_entry(2, vec![]);
         sched.stage_entry(3, vec![]);
-        sched.end_rt_batch().unwrap();
+        sched.end_rt_batch();
 
         assert!(!sched.rt.as_ref().unwrap().inner.drain(false));
         assert_eq!(sf2.error(), Some(EIO));
@@ -1101,7 +1167,7 @@ fn test_wait_flushes_pending_doorbell_before_arm_cb() {{
     sched.stage_entry(0, vec![]);
     sched.stage_entry(1, vec![]);
     sched.stage_entry(2, vec![dep.clone()]);
-    sched.end_rt_batch().unwrap();
+    sched.end_rt_batch();
 
     assert!(!sched.rt.as_ref().unwrap().inner.drain(false));
     let evs = events.lock().unwrap();
@@ -1129,7 +1195,7 @@ fn test_credit_exhaustion_lazy_reap_and_wraparound() {{
         let (hw, _sf) = sched.stage_entry(i, vec![]);
         hw_fences.push(hw);
     }}
-    sched.end_rt_batch().unwrap();
+    sched.end_rt_batch();
 
     // First drain publishes 0, 1, 2 (hits credits == 3) and parks on oldest active fence (1000).
     assert!(!sched.rt.as_ref().unwrap().inner.drain(false));
@@ -1202,7 +1268,7 @@ fn test_credit_exhaustion_lazy_reap_and_wraparound() {{
     let (_hw2, _) = sched2.stage_entry(2, vec![]);
     let (_hw3, _) = sched2.stage_entry(3, vec![]);
     *b2.to_signal.lock().unwrap() = Some(hw0);
-    sched2.end_rt_batch().unwrap();
+    sched2.end_rt_batch();
 
     // Packet 2 signals hw0; peek_next(do_reap=false) hits active_live==3==credits, MUST lazy-reap
     // hw0 immediately and publish packet 3 in the SAME drain pass without parking!
@@ -1222,18 +1288,48 @@ fn test_batch_oom_rollback() {{
     let mut sched = Scheduler::new(backend.clone(), 32, sub.as_mut());
 
     sched.begin_rt_batch(3).unwrap();
-    let (_, sf0) = sched.stage_entry(0, vec![]);
-    let (_, sf1) = sched.stage_entry(1, vec![]);
-    let (_, sf2) = sched.stage_entry(2, vec![]);
+    // All-inline batches never lock q.entries during begin_rt_batch().
+    assert_eq!(sched.rt.as_ref().unwrap().inner.queue.lock_count(), 0);
     sched.rt.as_ref().unwrap().inner.queue.lock().entries.fail_next_reserve = true;
-    assert_eq!(sched.end_rt_batch(), Err(ENOMEM), "OOM rollback must propagate Err(ENOMEM)");
-
-    for sf in [&sf0, &sf1, &sf2] {{
-        assert!(sf.is_signaled(), "OOM rollback must signal scheduled fence");
-        assert_eq!(sf.error(), Some(ENOMEM));
-    }}
-    assert_eq!(backend.backlog.load(Ordering::Acquire), 0, "OOM rollback must not leak backlog");
+    assert_eq!(
+        sched.try_stage_entry(0, vec![]).err(),
+        Some(ENOMEM),
+        "pre-reserve OOM must fail before allocating a scheduled fence"
+    );
+    sched.end_rt_batch();
+    assert_eq!(backend.backlog.load(Ordering::Acquire), 0, "OOM must not leak backlog");
     assert_eq!(sub.queue_calls.load(Ordering::SeqCst), 0);
+
+    // Reap OOM leaves completed ActiveJob restored in q.active rather than dropping under lock.
+    let mut q = RtQueue::<MockBackend>::new(4);
+    let f0 = Fence::new(3000, true);
+    let f1 = Fence::new(3001, true);
+    let _ = q.active.push(
+        Some(ActiveJob {{
+            fence: f0,
+            timeout: Timeout {{ _marker: core::marker::PhantomData }},
+            deadline_ns: 0,
+        }}),
+        0,
+    );
+    let _ = q.active.push(
+        Some(ActiveJob {{
+            fence: f1,
+            timeout: Timeout {{ _marker: core::marker::PhantomData }},
+            deadline_ns: 0,
+        }}),
+        0,
+    );
+    q.active_live = 2;
+    let mut reaped: ReapedJobs<MockBackend> = ReapedJobs::new();
+    reaped.fail_next_reserve = true;
+    q.reap_completed(&mut reaped);
+    assert_eq!(reaped.len(), 0);
+    assert_eq!(q.active_live, 2, "failed reap push must restore slot and keep active_live");
+    assert!(q.active[0].is_some() && q.active[1].is_some());
+    q.reap_completed(&mut reaped);
+    assert_eq!(reaped.len(), 2);
+    assert_eq!(q.active_live, 0);
 }}
 
 fn main() {{
