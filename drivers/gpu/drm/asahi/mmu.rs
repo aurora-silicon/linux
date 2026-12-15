@@ -5195,7 +5195,7 @@ impl Uat {
         // and the region is at least large enough per the size specified above.
         let handoff = unsafe { &handoff_rgn.map.ptr().cast::<Handoff>().as_ref().unwrap() };
 
-        dev_info!(dev.as_ref(), "MMU: Initializing kernel page table\n");
+        dev_dbg!(dev.as_ref(), "MMU: Initializing kernel page table\n");
         let shared_quirks = quirks;
 
         Arc::pin_init(
@@ -5254,7 +5254,7 @@ impl Uat {
         firmware: UatFirmware,
         quirks: UatQuirks,
     ) -> Result<Self> {
-        dev_info!(dev.as_ref(), "MMU: Initializing...\n");
+        dev_dbg!(dev.as_ref(), "MMU: Initializing...\n");
 
         mem::set_page_tlbi(quirks.page_tlbi);
         let of_node = dev.as_ref().as_ref().of_node().ok_or(EINVAL)?;
@@ -5298,7 +5298,7 @@ impl Uat {
             return Err(ENOMEM);
         }
 
-        dev_info!(dev.as_ref(), "MMU: Creating kernel page tables\n");
+        dev_dbg!(dev.as_ref(), "MMU: Creating kernel page tables\n");
         let kernel_lower_vm = Vm::new(
             dev.clone(),
             inner.clone(),
@@ -5316,7 +5316,7 @@ impl Uat {
             0,
         )?;
 
-        dev_info!(dev.as_ref(), "MMU: Kernel page tables created\n");
+        dev_dbg!(dev.as_ref(), "MMU: Kernel page tables created\n");
 
         let ttb0 = kernel_lower_vm.ttb();
 
@@ -5352,7 +5352,7 @@ impl Uat {
             pgtable::poc_barrier();
         }
 
-        dev_info!(dev.as_ref(), "MMU: Initializing TTBs\n");
+        dev_dbg!(dev.as_ref(), "MMU: Initializing TTBs\n");
 
         inner.handoff_lock();
 
@@ -5384,7 +5384,7 @@ impl Uat {
 
         core::mem::drop(inner);
 
-        dev_info!(dev.as_ref(), "MMU: initialized\n");
+        dev_dbg!(dev.as_ref(), "MMU: initialized\n");
 
         Ok(uat)
     }
