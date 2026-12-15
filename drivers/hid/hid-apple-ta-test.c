@@ -6,6 +6,8 @@ struct ta_mock {
 	struct kunit *test;
 	bool bt;
 	bool short_write;
+	unsigned int probes;
+	bool bad_caps;
 	u8 selected;
 	unsigned int writes;
 	unsigned int reads;
@@ -45,8 +47,13 @@ static int ta_mock_request(struct hid_device *hdev, u8 id, u8 *buf,
 
 	p[0] = mock->bt ? mock->selected : id;
 	if (p[0] == TAT_CAPS_REPORT && len == TAT_CAPS_LEN + mock->bt) {
+		mock->probes++;
+		if (mock->bad_caps)
+			return -EPROTO;
+		if (mock->bt && mock->probes == 1)
+			return -EIO;
 		p[1] = TAT_CAPS_MAGIC;
-		p[3] = 1;
+		p[3] = mock->probes > 1;
 		put_unaligned_le16(42, p + 4);
 		put_unaligned_le16(42, p + 6);
 		put_unaligned_le32(1024, p + 8);
@@ -76,6 +83,7 @@ static void ta_negotiated_io(struct kunit *test, bool bt)
 	mutex_init(&ta.io_lock);
 	tat_init(&ta);
 	KUNIT_EXPECT_TRUE(test, ta.tat_ready);
+	KUNIT_EXPECT_EQ(test, mock.probes, 2);
 	for (i = 1; i < sizeof(tx); i++)
 		tx[i] = i - 1;
 	KUNIT_EXPECT_EQ(test, apple_ta_send(&ta, HID_FEATURE_REPORT, tx, sizeof(tx)), 138);
@@ -88,6 +96,13 @@ static void ta_negotiated_io(struct kunit *test, bool bt)
 	KUNIT_EXPECT_EQ(test, apple_ta_send(&ta, HID_FEATURE_REPORT, tx, sizeof(tx)), -EIO);
 	if (bt)
 		KUNIT_EXPECT_EQ(test, apple_ta_get(&ta, rx, sizeof(rx)), -EIO);
+
+	/* Failed renegotiation must discard the old framing limits. */
+	mock.short_write = false;
+	mock.bad_caps = true;
+	tat_init(&ta);
+	KUNIT_EXPECT_FALSE(test, ta.tat_ready);
+	KUNIT_EXPECT_EQ(test, mock.probes, 3);
 	hid_destroy_device(ta.hdev);
 }
 

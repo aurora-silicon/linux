@@ -371,18 +371,28 @@ static void tat_sync_locked(struct apple_ta_device *ta)
 
 static void tat_init(struct apple_ta_device *ta)
 {
+	ktime_t deadline;
 	u8 caps[TAT_CAPS_LEN];
 	int ret = -EIO;
 	int attempt;
 
 	mutex_lock(&ta->io_lock);
+	ta->tat_ready = false;
+	/* A single HID request may already outlast the whole retry window. */
+	deadline = ktime_add_ms(ktime_get(), 1500);
 	for (attempt = 0; attempt < 10; attempt++) {
+		if (attempt && !ktime_before(ktime_get(), deadline))
+			break;
 		memset(caps, 0, sizeof(caps));
 		ret = apple_ta_raw_get(ta, TAT_CAPS_REPORT, caps, sizeof(caps));
-		if (ret == TAT_CAPS_LEN && caps[0] == TAT_CAPS_REPORT &&
-		    caps[1] == TAT_CAPS_MAGIC && caps[3] != 0)
+		if (ret == TAT_CAPS_LEN) {
+			if (caps[0] != TAT_CAPS_REPORT || caps[1] != TAT_CAPS_MAGIC || caps[3])
+				break;
+		} else if (ret != -EPIPE && ret != -ETIMEDOUT &&
+			   !(ta->bus == APPLE_TA_BLUETOOTH && ret == -EIO)) {
 			break;
-		if (ret != -EPIPE && ret != -ETIMEDOUT)
+		}
+		if (attempt == 9 || !ktime_before(ktime_add_ms(ktime_get(), 150), deadline))
 			break;
 		msleep(150);
 	}
