@@ -3941,13 +3941,8 @@ static int wifi_suspend(struct wiphy *wiphy, struct cfg80211_wowlan *wowlan)
 
 static int wifi_resume(struct wiphy *wiphy)
 {
-	struct centauri_t6050_wifi *wifi =
-		*(struct centauri_t6050_wifi **)wiphy_priv(wiphy);
-
-	/* Clear s2idle WoWLAN arming on resume (including aborted suspends). */
-	mutex_lock(&wifi->lock);
-	wifi->pm_wowlan_armed = false;
-	mutex_unlock(&wifi->lock);
+	/* Control owns recovery and fresh registration; old Wi-Fi state may be gone. */
+	(void)wiphy;
 	return 0;
 }
 
