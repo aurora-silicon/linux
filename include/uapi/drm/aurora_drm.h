@@ -150,6 +150,12 @@ enum drm_aurora_cap_flags {
  * compute, 2 for the penultimate compute, 0 for none). A count past the
  * start of the queue waits for none. Without this bit, only 0 and 1 are taken.
  *
+ * DRM_AURORA_FEAT_COMPUTE_PLACEMENT: a compute packet may specify one
+ * DRM_AURORA_COMPUTE_COST_* flag. This opts into multi-channel execution
+ * and exact compute prefixes for that packet. As with COMPUTE_MULTI_CHANNEL,
+ * userspace must make all dependencies explicit, including timestamps.
+ * Always paired with EXACT_COMPUTE_PRIOR and COMPUTE_VISIBLE_COMPLETION.
+ *
  * DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE: drm_aurora_queue_progress.completed_timeline
  * holds the highest completed cumulative timeline point on this queue, stored
  * with release semantics after retirement timestamps and VM status updates.
@@ -174,6 +180,7 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS		= 1ULL << 17,
 	DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR		= 1ULL << 18,
 	DRM_AURORA_FEAT_QUEUE_PROGRESS_TIMELINE		= 1ULL << 19,
+	DRM_AURORA_FEAT_COMPUTE_PLACEMENT		= 1ULL << 20,
 };
 
 enum drm_aurora_sched_tier {
@@ -617,6 +624,14 @@ enum drm_aurora_compute_flags {
 	/* Reads and writes no query: the command may share its work state with the
 	 * commands before it (DRM_AURORA_FEAT_COMPUTE_NO_QUERY_ACCESS). */
 	DRM_AURORA_COMPUTE_NO_QUERY_ACCESS	= 1U << 3,
+	/* Mutually exclusive scheduling hints with COMPUTE_PLACEMENT.
+	 * AUTO leaves the estimate to the scheduler. LIGHT suggests a short
+	 * dispatch, HEAVY one worth overlapping. No hint guarantees placement
+	 * or changes the completion or visibility requirements.
+	 */
+	DRM_AURORA_COMPUTE_COST_AUTO		= 1U << 4,
+	DRM_AURORA_COMPUTE_COST_LIGHT		= 1U << 5,
+	DRM_AURORA_COMPUTE_COST_HEAVY		= 1U << 6,
 };
 
 /**
@@ -638,7 +653,12 @@ enum drm_aurora_compute_flags {
  */
 struct drm_aurora_pkt_compute {
 	__u64 prior_render;		/* Renders back to the one waited for (0: none) */
-	__u64 prior_compute;		/* 1: wait for the queue's previous compute (0 or 1) */
+	/* 0 waits for none, 1 for all earlier compute packets. With a
+	 * COST flag, n up to 2^32 - 1 waits through the n-th earlier compute
+	 * packet, counting committed packets as for prior_render above.
+	 * Counting past the beginning waits for none.
+	 */
+	__u64 prior_compute;
 	__u64 cdm_ctrl_stream_base;
 	__u64 cdm_ctrl_stream_end;
 	__u32 compute_flags;		/* enum drm_aurora_compute_flags */

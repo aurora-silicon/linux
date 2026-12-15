@@ -775,6 +775,16 @@ const _: () = assert!(OUT_LEAVES == 8);
 /// another channel (stock `SIBLING_MIN_IN_FLIGHT`, g17/pairs.rs:115-125).
 const SIBLING_MIN_IN_FLIGHT: usize = 2;
 
+/// A cost estimate can replace the history test, never a dependency,
+/// visibility, queue depth or capacity check.
+pub(crate) fn compute_spread(cost: u32, sustained: bool) -> bool {
+    match cost {
+        ring::COST_LIGHT => false,
+        ring::COST_HEAVY => true,
+        _ => sustained,
+    }
+}
+
 /// The compute channel of a queue a kick runs on, as stock picks it (`compute_direct`,
 /// g17/runtime.rs:4040-4090), from each channel's commands in flight and the order it last took
 /// a kick in (`chans`, the primary first). A kick stays on the primary unless it fans out
@@ -7217,6 +7227,18 @@ impl ComputeLog {
         self.newest = self.newest.max(m.seq);
     }
 
+    /// A compute packet already owns its sequence number. Unlike a render
+    /// it counts back from the preceding sequence. A full join needs no scan.
+    pub(crate) fn compute_prior(&self, seq: u64, back: u64, ch: usize) -> CompThrough {
+        if back == 1 {
+            return CompThrough::Newest;
+        }
+        match ring::compute_target(back, seq.saturating_sub(1)) {
+            Some(target) => self.through(target, ch),
+            None => CompThrough::Nothing,
+        }
+    }
+
     /// What a render waiting through compute `target` waits for on compute channel `ch`: the
     /// greatest kick there of computes numbered up to `target`, nothing when none ran there, or
     /// the channel's newest once older computes have been evicted. Stale slots whose
@@ -9723,14 +9745,18 @@ impl Queue {
                     /* M5: the compute channel the kick runs on (`compute_channel`). Any sibling
                      * graph was pre-built outside `Queue::inner` in `prepare_kick_unlocked()`. */
                     let mut comp_ch = 0usize;
-                    if is_compute && !self.spec.is_classic() && self.spec.compute_channels() > 1 {
+                    let cost = cmd.compute.compute_flags & ring::COST_MASK;
+                    if is_compute
+                        && (cost != 0 || self.spec.compute_channels() > 1)
+                        && !g.sksm_siblings.is_empty()
+                    {
                         let visible = cmd.compute.compute_flags
                             & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
                             != 0;
                         let fans_out = cmd.compute.prior_compute == 0
                             && (!self.spec.compute_visible_completion() || visible)
                             && !fw_waits.primary_pending(prep_rgen)
-                            && self.stamp_slot.sustained();
+                            && compute_spread(cost, self.stamp_slot.sustained());
                         let bound = 1 + g.sksm_siblings.len();
                         let mut chans = [(0usize, 0u64); COMPUTE_CHANNELS_MAX];
                         chans[0] = (self.stamp_slot.in_flight(), g.comp_order[0]);
@@ -10615,17 +10641,26 @@ impl Queue {
                             /* Stock's `parent_retired` (`g17/queue/compute.rs:3355-3360`): no
                              * compute command of the channel is left in flight. */
                             let parent_retired = comp_slot.in_flight() == 0;
-                            /* A kick with a barrier on the queue's earlier compute, which runs on
-                             * the primary, waits for the newest kick of every other channel still
-                             * in flight (stock `compute_direct`, g17/runtime.rs:4090-4126), in the
-                             * completion class (`explicit_dependency`,
-                             * g17/fw/m5/compute.rs:40-46). */
+                            /* A dependent compute stays on the primary, which orders its
+                             * own kicks. Join the last producer through the requested prefix
+                             * on each other channel. Only visible kicks can run there. */
                             let mut chan_deps = [(0u32, 0u64, 0u64); COMPUTE_CHANNELS_MAX];
                             let mut chan_deps_len = 0;
-                            if cmd.compute.prior_compute != 0 {
-                                for (ch, sib) in g.sksm_siblings.iter().enumerate() {
-                                    if let (Some((q, ts)), true) =
-                                        (g.last_comp_kick[ch + 1], sib.slot.in_flight() > 0)
+                            let back = cmd.compute.prior_compute;
+                            if back != 0 {
+                                for (i, sib) in g.sksm_siblings.iter().enumerate() {
+                                    if sib.slot.in_flight() == 0 {
+                                        continue;
+                                    }
+                                    let ch = i + 1;
+                                    let through = g.comp_log.compute_prior(cmd.cseq, back, ch);
+                                    if let CompThrough::At(m) = through {
+                                        if m.stamp <= sib.slot.retired_lockless() {
+                                            continue;
+                                        }
+                                    }
+                                    if let Some((q, ts)) =
+                                        comp_kick_through(g.last_comp_kick[ch], through)
                                     {
                                         chan_deps[chan_deps_len] = (q, ts, DEP_COMPLETION);
                                         chan_deps_len += 1;
@@ -13937,6 +13972,7 @@ impl Queue {
         let mut cons = cons_start;
         let mut cmd_count = 0usize;
         let mut computes = false;
+        let mut channels = self.spec.compute_channels();
         let mut computes_non_scs = false;
         let mut renders = false;
         let mut scs = crate::rt::classic::Seeds::default();
@@ -13971,6 +14007,18 @@ impl Queue {
             }
             if is_compute {
                 computes = true;
+                // Allocate extra channels only for work eligible to spread.
+                // AUTO waits for evidence before spending queue quota.
+                let cost = cmd.compute.compute_flags & ring::COST_MASK;
+                if cost != 0
+                    && cmd.compute.prior_compute == 0
+                    && cmd.compute.compute_flags
+                        & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
+                        != 0
+                    && compute_spread(cost, self.stamp_slot.sustained())
+                {
+                    channels = COMPUTE_CHANNELS_MAX;
+                }
                 if classic {
                     let s = crate::rt::classic::Seeds::compute(
                         self.num_cores,
@@ -14244,13 +14292,13 @@ impl Queue {
         /* Best-effort optional sibling graphs (M5 compute channels / M5 Max second render pair).
          * Pre-size each new sibling outside `self.inner` BEFORE installing it into `g` so
          * `publish_backlog()` never routes a queued command onto an undersized sibling. */
-        if computes && self.spec.compute_channels() > 1 {
+        if computes && channels > 1 {
             let want_sib = {
                 let g = self.inner.lock();
                 g.closed == Closed::Open
                     && !self.vm.is_faulted()
                     && g.sksm_compute.is_some()
-                    && 1 + g.sksm_siblings.len() < self.spec.compute_channels()
+                    && 1 + g.sksm_siblings.len() < channels
                     && (self.stamp_slot.in_flight() > 0 || !g.backlog[LANE_COMPUTE].is_empty())
             };
             if want_sib {
@@ -14269,7 +14317,7 @@ impl Queue {
                             let mut g = self.inner.lock();
                             if g.closed == Closed::Open
                                 && !self.vm.is_faulted()
-                                && 1 + g.sksm_siblings.len() < self.spec.compute_channels()
+                                && 1 + g.sksm_siblings.len() < channels
                             {
                                 g.sksm_siblings.push_within_capacity(sib).err().map(|e| e.0)
                             } else {

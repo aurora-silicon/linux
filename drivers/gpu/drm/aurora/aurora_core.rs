@@ -2847,6 +2847,7 @@ mod tests {
         let sksm = ring::RenderLimits::KUNIT;
         let classic = ring::RenderLimits {
             classic: true,
+            compute_flags: sksm.compute_flags & !ring::COST_MASK,
             ..sksm
         };
         let base = 0x10_0000_4000u64;
@@ -2864,9 +2865,8 @@ mod tests {
         }
         let huge = base + (1 << 31) + 4;
         assert!(decode(base, huge, &sksm).is_ok());
-        /* prior_compute is a boolean and prior_render a count of renders back, below 2^32
-         * (stock g17/command.rs:443-449 refuses a barrier it cannot honour). */
-        let decode_prior = |prior_render: u64, prior_compute: u64| {
+        /* Only a placement packet accepts a compute count back above one. */
+        let decode_cost = |prior_render: u64, prior_compute: u64, compute_flags, limits| {
             let mut buf = [0u8; 128];
             let hdr = uapi::drm_aurora_pkt_hdr {
                 type_: uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16,
@@ -2876,14 +2876,25 @@ mod tests {
             let c = uapi::drm_aurora_pkt_compute {
                 prior_render,
                 prior_compute,
+                compute_flags,
                 cdm_ctrl_stream_base: base,
                 cdm_ctrl_stream_end: base + 4,
                 ..Default::default()
             };
             let off = put_pod(&mut buf, 0, &hdr);
             put_pod(&mut buf, off, &c);
-            ring::decode_packet(buf.get(..hsz + csz).ok_or(EFAULT)?, &sksm, None).map(|_| ())
+            ring::decode_packet(buf.get(..hsz + csz).ok_or(EFAULT)?, limits, None).map(|_| ())
         };
+        let decode_prior = |r, c| decode_cost(r, c, 0, &sksm);
+        for flag in [ring::COST_AUTO, ring::COST_LIGHT, ring::COST_HEAVY] {
+            assert!(decode_cost(0, u64::from(u32::MAX), flag, &sksm).is_ok());
+            assert_eq!(decode_cost(0, 1 << 32, flag, &sksm).err(), Some(EINVAL));
+            assert_eq!(decode_cost(0, 1, flag, &classic).err(), Some(EINVAL));
+        }
+        assert_eq!(
+            decode_cost(0, 1, ring::COST_LIGHT | ring::COST_HEAVY, &sksm).err(),
+            Some(EINVAL)
+        );
         assert!(decode_prior(1, 1).is_ok());
         assert!(decode_prior(2, 0).is_ok());
         assert!(decode_prior(u64::from(u32::MAX), 0).is_ok());
@@ -3886,7 +3897,11 @@ mod tests {
             (0x6030, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x8132, COMMON, AS_BUILD | NO_QUERY),
             (0x8140, COMMON, AS_BUILD | NO_QUERY),
-            (0x6050, COMMON | WRITES | WHOLE, MATRIX | VISIBLE | NO_QUERY),
+            (
+                0x6050,
+                COMMON | WRITES | WHOLE,
+                MATRIX | VISIBLE | NO_QUERY | ring::COST_MASK,
+            ),
         ];
         for (id, takes, comp_takes) in tiers {
             let spec = ok!(chip::lookup_by_id(id));
@@ -6954,6 +6969,41 @@ mod tests {
         assert!(!deferred_no_query_access(true, &[render_cmd, comp_nqa, comp_qa]));
 
         assert_eq!(slot_q.retire_hardirq(s_q2, 1), 1);
+    }
+
+    #[test]
+    fn test_compute_placement() {
+        use queue::{compute_spread, CompThrough, ComputeLog, ComputeMark};
+        use ring::{COST_AUTO, COST_HEAVY, COST_LIGHT};
+
+        assert!(compute_spread(COST_HEAVY, false));
+        assert!(!compute_spread(COST_LIGHT, true));
+        for cost in [0, COST_AUTO] {
+            assert!(!compute_spread(cost, false));
+            assert!(compute_spread(cost, true));
+        }
+
+        let mut log = ok!(ComputeLog::new());
+        let mark = |seq, ch| ComputeMark {
+            seq,
+            ch,
+            kick: 10 + seq,
+            stamp: seq,
+        };
+        for (seq, ch) in [(1, 1), (2, 0), (3, 1), (4, 2)] {
+            log.note(mark(seq, ch));
+        }
+        // C5 names C2, so C1 is required but neither C3 nor C4 is.
+        let at = |back, ch| log.compute_prior(5, back, ch);
+        assert_eq!(at(3, 1), CompThrough::At(mark(1, 1)));
+        assert_eq!(at(3, 2), CompThrough::Nothing);
+        assert_eq!(at(2, 1), CompThrough::At(mark(3, 1)));
+        assert_eq!(at(1, 2), CompThrough::Newest);
+        assert_eq!(at(5, 1), CompThrough::Nothing);
+        assert_eq!(at(0, 1), CompThrough::Nothing);
+
+        log.note(mark(130, 0));
+        assert_eq!(log.compute_prior(131, 130, 1), CompThrough::Newest);
     }
 
     /// A compute kick's channel, as stock picks it (`compute_direct`, g17/runtime.rs:4040-4090).
