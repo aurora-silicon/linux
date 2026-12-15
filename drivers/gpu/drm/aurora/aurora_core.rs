@@ -8519,4 +8519,57 @@ mod tests {
             eqs!(decode(&pkt, &g16g).err() => Some(EINVAL));
         }
     }
+
+    #[test]
+    fn test_g17p_open_compute_pool_vacate_policy() {
+        use queue::{
+            g17p_open_compute_pool_vacate_due, OpenComputePoolVacateState, OpenPoolVacate,
+            COMPUTE_OPEN_IDLE_NS,
+        };
+        let idle = OpenComputePoolVacateState {
+            has_grown_pool: true,
+            open: true,
+            claimed: false,
+            has_backlog: false,
+            drained: true,
+            pool_settled: true,
+            killed: false,
+            channel_ack_pending: false,
+            traversal_running: false,
+            restart_pending: false,
+        };
+        let t0 = 1_000_000_000u64;
+        /* Pressure reclaim vacates immediately regardless of idle elapsed time. */
+        eqs!(
+            g17p_open_compute_pool_vacate_due(idle, t0 + 1, t0, false) => OpenPoolVacate::VacateNow,
+            /* Idle timer waits until COMPUTE_OPEN_IDLE_NS (30 s) has elapsed, then vacates. */
+            g17p_open_compute_pool_vacate_due(idle, t0 + 5_000_000_000, t0, true)
+                => OpenPoolVacate::Wait(COMPUTE_OPEN_IDLE_NS - 5_000_000_000),
+            g17p_open_compute_pool_vacate_due(idle, t0 + COMPUTE_OPEN_IDLE_NS, t0, true)
+                => OpenPoolVacate::VacateNow
+        );
+        /* Every safety guard blocks both pressure reclaim and idle expiry. */
+        let guards: [&dyn Fn(&mut OpenComputePoolVacateState); 10] = [
+            &|s| s.has_grown_pool = false,
+            &|s| s.open = false,
+            &|s| s.claimed = true,
+            &|s| s.has_backlog = true,
+            &|s| s.drained = false,
+            &|s| s.pool_settled = false,
+            &|s| s.killed = true,
+            &|s| s.channel_ack_pending = true,
+            &|s| s.traversal_running = true,
+            &|s| s.restart_pending = true,
+        ];
+        for mutate in guards {
+            let mut st = idle;
+            mutate(&mut st);
+            eqs!(
+                g17p_open_compute_pool_vacate_due(st, t0 + COMPUTE_OPEN_IDLE_NS * 2, t0, false)
+                    => OpenPoolVacate::Skip,
+                g17p_open_compute_pool_vacate_due(st, t0 + COMPUTE_OPEN_IDLE_NS * 2, t0, true)
+                    => OpenPoolVacate::Skip
+            );
+        }
+    }
 }
