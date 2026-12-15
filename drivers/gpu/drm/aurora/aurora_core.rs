@@ -2145,6 +2145,67 @@ mod tests {
     }
 
     #[test]
+    fn test_classic_clpc_busy_share() {
+        use power::{
+            classic_next_check, permille_of, ClpcBusyAction as A, ClpcBusyShare,
+            CLPC_BUSY_IDLE_RESET_NS as IDLE_RST, CLPC_BUSY_LONG_NS as LONG_NS,
+            CLPC_BUSY_WINDOW_NS as WIN,
+        };
+        const T0: u64 = 2_000_000_000;
+        eqs!(
+            permille_of(0, WIN) => 0,
+            permille_of(WIN / 4, WIN) => 250,
+            permille_of(2 * WIN, WIN) => 1000,
+            permille_of(0, 0) => 1000,
+            classic_next_check(None, Some(IDLE_RST)) => Some(IDLE_RST),
+            classic_next_check(Some(20_000_000), Some(IDLE_RST)) => Some(20_000_000),
+            classic_next_check(Some(IDLE_RST), Some(5_000_000)) => Some(5_000_000),
+            classic_next_check(None, None) => None
+        );
+
+        // Light paced workload: 2 ms busy per 20 ms over 200 ms -> ~100 permille, then idle clear.
+        let mut s = ClpcBusyShare::new();
+        let mut t = T0;
+        let mut got = None;
+        for _ in 0..10 {
+            if let Some(act) = s.on_publish(t) { got = Some(act); }
+            if let Some(act) = s.on_drain(t + 2_000_000) { got = Some(act); }
+            t += 20_000_000;
+        }
+        let act = got.or_else(|| s.on_service(T0 + WIN, false));
+        eqs!(act => Some(A::Set(100)));
+        // After drain, idle-clear timer is armed even if governor is at FLOOR.
+        checks!(s.next_check(T0 + WIN).is_some());
+        // Once idle reaches CLPC_BUSY_IDLE_RESET_NS from last drain, emits Clear and stops timer.
+        let last_drain = T0 + 9 * 20_000_000 + 2_000_000;
+        eqs!(
+            s.on_service(last_drain + IDLE_RST - 1, false) => None,
+            s.on_service(last_drain + IDLE_RST, false) => Some(A::Clear),
+            s.next_check(last_drain + IDLE_RST) => None
+        );
+
+        // Sustained continuous run while below top lifts immediately at CLPC_BUSY_LONG_NS.
+        let mut s2 = ClpcBusyShare::new();
+        eqs!(s2.on_publish(T0) => None);
+        eqs!(s2.on_drain(T0 + 20_000_000) => None);
+        eqs!(s2.on_publish(T0 + 110_000_000) => None);
+        eqs!(s2.on_drain(T0 + 120_000_000) => None);
+        eqs!(s2.on_service(T0 + WIN, false) => Some(A::Set(150)));
+        // Next burst within idle-reset keeps below_top; running LONG_NS lifts to 1000.
+        let t_burst = T0 + WIN + 10_000_000;
+        eqs!(s2.on_publish(t_burst) => None);
+        eqs!(s2.steady_until() => None);
+        eqs!(s2.on_service(t_burst + LONG_NS, true) => Some(A::Set(1000)));
+        checks!(s2.steady_until().is_some());
+
+        // Resume after >= IDLE_RST clears stale busy share so cold bursts start at top column.
+        let mut s3 = ClpcBusyShare::new();
+        let _ = s3.on_publish(T0);
+        let _ = s3.on_drain(T0 + 5_000_000);
+        eqs!(s3.on_publish(T0 + 5_000_000 + IDLE_RST) => Some(A::Clear));
+    }
+
+    #[test]
     fn test_m5_region_c_freelist_and_canonical_resv() {
         let mut rc = kbuf!(0x1ca0);
         initdata::encode_m5_region_c(&mut rc, 13, 0x1_8244, 3500);

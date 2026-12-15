@@ -1388,6 +1388,7 @@ impl Drop for RingRoom<'_> {
 
 pub(crate) struct ClassicPower {
     gov: Governor,
+    clpc_busy: power::ClpcBusyShare,
     effective: u32,
     ready: bool,
 }
@@ -3548,7 +3549,10 @@ impl Firmware {
                 progress_watchdog: AtomicU64::new(0), wedged_work: AtomicU64::new(0),
                 wedge_target <- new_mutex!(None),
                 classic_power <- new_spinlock_irq!(ClassicPower {
-                    gov: Governor::new(power::FLOOR), effective: 1, ready: false,
+                    gov: Governor::new(power::FLOOR),
+                    clpc_busy: power::ClpcBusyShare::new(),
+                    effective: 1,
+                    ready: false,
                 }),
                 classic_power_work: AtomicU64::new(0), classic_scrub_work: AtomicU64::new(0),
                 classic_waiter_work: AtomicU64::new(0),
@@ -4206,6 +4210,7 @@ impl Firmware {
         {
             let mut p = self.classic_power.lock();
             p.gov = Governor::new(top);
+            p.clpc_busy.clear_active();
             p.ready = true;
         }
         if allow_idle {
@@ -5661,31 +5666,69 @@ impl Firmware {
         }
     }
 
+    fn apply_classic_clpc_busy(&self, action: Option<power::ClpcBusyAction>) {
+        let Some(action) = action else { return; };
+        if self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
+        self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+        let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
+        if !raw.is_null() {
+            match action {
+                power::ClpcBusyAction::Set(permille) => shim::clpc_set_busy(raw, permille),
+                power::ClpcBusyAction::Clear => shim::clpc_clear_busy(raw),
+            }
+        }
+        self.clpc_poking.fetch_sub(1, Ordering::Release);
+    }
+
     pub(crate) fn classic_power_service(&self, publishing: bool) {
         let now = self.power_now();
         if publishing && now < self.classic_power_steady.load(Ordering::Acquire) { return; }
-        let mut p = self.classic_power.lock();
-        if !p.ready { return; }
-        let limit = p.gov.top;
-        let busy = p.gov.is_busy();
-        let target = p.gov.govern(now, limit, busy);
-        if target != p.effective {
-            self.classic_publish_pstate(target);
-            p.effective = target;
-        }
-        if publishing { p.gov.busy(now); }
-        self.arm_classic_power(p.gov.next_check(now, limit));
-        self.classic_power_steady.store(p.gov.steady_until(limit).unwrap_or(0), Ordering::Release);
+        let (next, clpc_action) = {
+            let mut p = self.classic_power.lock();
+            if !p.ready { return; }
+            let limit = p.gov.top;
+            let busy = p.gov.is_busy();
+            let target = p.gov.govern(now, limit, busy);
+            if target != p.effective {
+                self.classic_publish_pstate(target);
+                p.effective = target;
+            }
+            let clpc_action = if publishing {
+                p.gov.busy(now);
+                p.clpc_busy.on_publish(now)
+            } else {
+                p.clpc_busy.on_service(now, busy)
+            };
+            let next = power::classic_next_check(
+                p.gov.next_check(now, limit),
+                p.clpc_busy.next_check(now),
+            );
+            let steady = p.gov.steady_until(limit)
+                .zip(p.clpc_busy.steady_until())
+                .map(|(a, b)| a.min(b))
+                .unwrap_or(0);
+            self.classic_power_steady.store(steady, Ordering::Release);
+            (next, clpc_action)
+        };
+        self.apply_classic_clpc_busy(clpc_action);
+        self.arm_classic_power(next);
     }
 
     fn classic_power_drained(&self) {
         let now = self.power_now();
-        let mut p = self.classic_power.lock();
-        if !p.ready { return; }
-        p.gov.idle(now);
-        self.classic_power_steady.store(0, Ordering::Release);
-        let next = p.gov.next_check(now, p.gov.top);
-        drop(p);
+        let (next, clpc_action) = {
+            let mut p = self.classic_power.lock();
+            if !p.ready { return; }
+            p.gov.idle(now);
+            let clpc_action = p.clpc_busy.on_drain(now);
+            self.classic_power_steady.store(0, Ordering::Release);
+            let next = power::classic_next_check(
+                p.gov.next_check(now, p.gov.top),
+                p.clpc_busy.next_check(now),
+            );
+            (next, clpc_action)
+        };
+        self.apply_classic_clpc_busy(clpc_action);
         self.arm_classic_power(next);
     }
 
@@ -8975,8 +9018,11 @@ impl Firmware {
         let before = {
             let mut p = self.classic_power.lock();
             p.ready = false;
+            p.clpc_busy.clear_active();
             p.effective
         };
+        self.classic_power_steady.store(0, Ordering::Release);
+        self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear));
         let mut written = 0usize;
         if !globals.is_null() {
             // SAFETY: Globals live until `Firmware` drops; selectors sit in first 0x100 B.
@@ -9414,6 +9460,8 @@ impl Firmware {
                 shim::delayed_work_cancel(self.classic_scrub_work());
                 shim::delayed_work_cancel(self.classic_waiter_work());
                 if self.spec.is_classic() {
+                    self.classic_power.lock().clpc_busy.clear_active();
+                    self.classic_power_steady.store(0, Ordering::Release);
                     shim::hrtimer_cancel(self.stamp_rescan());
                     self.stamp_rescan_step.store(0, Ordering::Relaxed);
                     shim::work_disable(load_ptr(&self.feed_work));

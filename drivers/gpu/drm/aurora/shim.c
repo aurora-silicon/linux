@@ -3242,6 +3242,22 @@ void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw)
 	apple_clpc_gpu_set_power_mw(ctx->gpu, power_mw);
 }
 
+void aurora_shim_clpc_set_busy(struct aurora_clpc_ctx *ctx, u32 permille);
+void aurora_shim_clpc_set_busy(struct aurora_clpc_ctx *ctx, u32 permille)
+{
+	if (!ctx || !ctx->gpu || atomic_read(&ctx->dying))
+		return;
+	apple_clpc_gpu_set_busy(ctx->gpu, min(permille, 1000U));
+}
+
+void aurora_shim_clpc_clear_busy(struct aurora_clpc_ctx *ctx);
+void aurora_shim_clpc_clear_busy(struct aurora_clpc_ctx *ctx)
+{
+	if (!ctx || !ctx->gpu || atomic_read(&ctx->dying))
+		return;
+	apple_clpc_gpu_clear_busy(ctx->gpu);
+}
+
 u32 aurora_shim_clpc_power_cap(struct aurora_clpc_ctx *ctx)
 {
 	if (!ctx || !ctx->gpu || atomic_read(&ctx->dying))
