@@ -2157,6 +2157,7 @@ F:	drivers/soc/apple/aura-hibernate.c
 F:	drivers/soc/apple/mcc.c
 F:	drivers/soc/apple/rtkit-hib-handoff.c
 F:	drivers/soc/apple/sleep*.c
+F:	drivers/soc/apple/sleep.kunitconfig
 F:	drivers/tty/serial/apple_dockchannel*
 F:	include/linux/soc/apple/aura-hibernate.h
 F:	include/linux/soc/apple/pci-apple-piodma.h
