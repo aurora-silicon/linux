@@ -2986,9 +2986,10 @@ static void ave_counted_h264_max_height(struct kunit *test)
 		KUNIT_EXPECT_EQ_MSG(test,
 				    get_unaligned_le32(start + sl->h264_max_refs) >> 16,
 				    144U, "layout %u", l);
-		KUNIT_EXPECT_EQ_MSG(test,
-				    get_unaligned_le32(start + sl->h264_height_mbs),
-				    255U, "layout %u", l);
+		if (sl->h264_height_mbs)
+			KUNIT_EXPECT_EQ_MSG(test,
+					    get_unaligned_le32(start + sl->h264_height_mbs),
+					    255U, "layout %u", l);
 	}
 }
 

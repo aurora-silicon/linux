@@ -108,6 +108,9 @@ pub(crate) struct ComputeEncodeParams {
     pub(crate) compute_index: u32,
     pub(crate) binding_generation: u8,
     pub(crate) is_g15s: bool,
+    /// Optional Classic layout parameters (preempt tail, context-store offsets, PTC/DUPM words).
+    /// When `None`, defaults to `CLASSIC_LAYOUT_G15S` if `is_g15s` else `CLASSIC_LAYOUT_G16G`.
+    pub(crate) classic: Option<&'static crate::chip::ClassicLayout>,
     pub(crate) ray: crate::rt::ComputeRay,
 }
 
@@ -258,7 +261,11 @@ fn encode_sksm_compute_hal200<const V25F84: bool>(d: &mut [u8], a: &SksmComputeA
     let ift = a.ray.tables.gen1_words();
     let first = compute_checkpoint::<V25F84>(scratch.enabled());
     let (first_end, second, second_end, control, usage) = if V25F84 {
-        (0x1e000, 0x1e405, 0x3c400, 0x3c800, 0x3d800)
+        if a.num_clusters >= 4 {
+            (0x3c000, 0x3c405, 0x78400, 0x78800, 0x7a800)
+        } else {
+            (0x1e000, 0x1e405, 0x3c400, 0x3c800, 0x3d800)
+        }
     } else {
         (0x9000, 0x9405, 0x12400, 0x12800, 0x13000)
     };
@@ -830,17 +837,14 @@ pub(crate) fn encode_classic_compute(
     let work_len = w.len().min(if need_fallback { 0x1000 } else { 0xc00 });
     w[..work_len].fill(0);
 
-    let preempt_tail: u64 = if p.is_g15s { 0x1b80 } else { 0x1480 };
-    let pool_words: [u64; 2] = if p.is_g15s {
-        [0x31cc000, 0x2308000]
+    let cl = p.classic.unwrap_or(if p.is_g15s {
+        &crate::chip::CLASSIC_LAYOUT_G15S
     } else {
-        [0x1588000, 0xef8000]
-    };
-    let ctx_offs: [u64; 4] = if p.is_g15s {
-        [0, 0x1e400, 0x3c800, 0x3d800]
-    } else {
-        [0, 0xf400, 0x1e800, 0x1f000]
-    };
+        &crate::chip::CLASSIC_LAYOUT_G16G
+    });
+    let preempt_tail: u64 = cl.compute_preempt_tail;
+    let pool_words: [u64; 2] = cl.compute_pool_words;
+    let ctx_offs: [u64; 4] = cl.compute_ctx_offs;
 
     let notifier_fw = if p.notifier_fw_va != 0 { p.notifier_fw_va } else { p.desc_fw_va + 0xc00 };
     let seq_fw = if p.seq_fw_va != 0 { p.seq_fw_va } else { p.desc_fw_va + 0x900 };
@@ -877,7 +881,7 @@ pub(crate) fn encode_classic_compute(
             0x1a0b9 => i4, 0x1a0c1 => i5, 0x101d1 => p.ray.gen1.size_word(),
             0x0d479 => p.ray.gen1.tail_word(crate::rt::CLASSIC_TAIL),
             0x1a0e9 => p.ray.gen1.stack_word(), 0x107a1 => p.ray.gen1.window_word(),
-            0x0a599 => 0x132_0040_0020, 0x0d411 => 0x2_0000_0001, 0x1a540 => 1, 0x014a9 => 1,
+            0x0a599 => cl.compute_uma_ptc, 0x0d411 => cl.compute_dupm, 0x1a540 => 1, 0x014a9 => 1,
             0x0a351 => 1,
         );
         if !p.is_g15s && p.usc_exec_base != 0 && (p.usc_exec_base & 0xffff_ffff) == 0 {
@@ -1589,8 +1593,29 @@ pub(crate) fn encode_classic_fs_v26(
     pkt: &uapi::drm_aurora_pkt_render, geo: &ClassicGeometry, ctx: u32, target: u32,
     rt: &crate::rt::StageRay,
 ) {
-    const G16G_PTC: u64 = 0x20 | (0x40 << 16) | (0x60 << 32);
-    const G15S_FS_PTC: u64 = 0x20 | (0x40 << 16) | (0x9f << 32);
+    let fs_uma_ptc = if is_g15s {
+        crate::chip::CLASSIC_LAYOUT_G15S.fs_uma_ptc
+    } else {
+        crate::chip::CLASSIC_LAYOUT_G16G.fs_uma_ptc
+    };
+    encode_classic_fs_v26_for(w, q, is_g15s, fs_uma_ptc, r, p, pkt, geo, ctx, target, rt);
+}
+
+/// Wire-exact Classic 27.2 Fragment descriptor + microsequence with layout-supplied FS UMA PTC word.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_classic_fs_v26_for(
+    w: &mut [u8],
+    q: &mut [u8],
+    is_g15s: bool,
+    fs_uma_ptc: u64,
+    r: &ClassicRenderRefs,
+    p: &ClassicPassRefs,
+    pkt: &uapi::drm_aurora_pkt_render,
+    geo: &ClassicGeometry,
+    ctx: u32,
+    target: u32,
+    rt: &crate::rt::StageRay,
+) {
     const DUPM: u64 = 1 | (2 << 32);
     const ISP_DEF: u64 = 0x10_0000;
     const ZLS_MASK: u64 = 0x0404_0404;
@@ -1625,7 +1650,7 @@ pub(crate) fn encode_classic_fs_v26(
             u64::from(pkt.stencil_comp_stride_bytes), pkt.stencil_comp_base,
             u64::from(pkt.stencil_comp_stride_bytes), p.tilemap_gva, geo.layer_metadata,
             u64::from(geo.region_stride) << 26, u64::from(geo.tile_mode), 0, 0, 0, 0x8860,
-            p.aux_gva, p.aux_gva, 0x1c, 0, geo.native_tiles, 0, 0, 0, 0, 0, 0, 0, 0, 8, G16G_PTC,
+            p.aux_gva, p.aux_gva, 0x1c, 0, geo.native_tiles, 0, 0, 0, 0, 0, 0, 0, 0, 8, fs_uma_ptc,
             DUPM, u64::from(r.uuid), u64::from(r.uuid), u64::from(r.uuid),
             u64::from(r.parameter_id), compact_va(p.scene_list_gva), r.usc_base,
         ];
@@ -1649,7 +1674,7 @@ pub(crate) fn encode_classic_fs_v26(
             u64::from(pkt.stencil_comp_stride_bytes), p.tilemap_gva, geo.layer_metadata,
             u64::from(geo.region_stride) << 26, u64::from(geo.tile_mode), 0, 0, 0, 0x8860,
             p.aux_gva, p.aux_gva, 0x1c, 0x1c, 0, geo.native_tiles, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8,
-            u64::from(r.parameter_id), compact_va(p.scene_list_gva), G15S_FS_PTC, DUPM,
+            u64::from(r.parameter_id), compact_va(p.scene_list_gva), fs_uma_ptc, DUPM,
             u64::from(r.uuid), u64::from(r.uuid), u64::from(r.uuid),
         ];
         classic_stage_rt(&CLASSIC_FS_SEL_G15S, &mut val, &CLASSIC_FS_RT_REGS, rt, 1 << 9);
@@ -1808,16 +1833,35 @@ const M5_MAX_SLOTS: usize = 7 * 0x1800 / M5_PB_BLOCK_PAGES / M5_GROUP * M5_GROUP
 pub(crate) struct PbLayout {
     pub(crate) m5: bool,
     pub(crate) slots: usize,
+    pub(crate) normal_blocks: usize,
+    pub(crate) grow_step: usize,
     pub(crate) pages_off: usize,
     pub(crate) page_bytes: usize,
 }
 
+pub(crate) const G17P_PB_GROW_STEP: usize = 10;
+pub(crate) const G17P_PB_GROW_FOUR_CLUSTERS: usize = 32;
+
 impl PbLayout {
     pub(crate) const fn new(m5: bool, ram: u64) -> Self {
+        Self::new_for(m5, ram, false)
+    }
+
+    pub(crate) const fn new_for(m5: bool, ram: u64, four_cluster_g17p: bool) -> Self {
         if !m5 {
             return Self {
                 m5,
                 slots: G17P_PB_BLOCK_SLOTS,
+                normal_blocks: if four_cluster_g17p {
+                    G17P_PB_BLOCK_SLOTS
+                } else {
+                    G17P_PB_NORMAL_BLOCKS
+                },
+                grow_step: if four_cluster_g17p {
+                    G17P_PB_GROW_FOUR_CLUSTERS
+                } else {
+                    G17P_PB_GROW_STEP
+                },
                 pages_off: G17P_PB_PAGE_LIST,
                 page_bytes: 0x10000,
             };
@@ -1834,6 +1878,8 @@ impl PbLayout {
         Self {
             m5,
             slots,
+            normal_blocks: slots / 3,
+            grow_step: G17P_PB_GROW_STEP,
             pages_off: (0x4000 + slots * 8).next_multiple_of(0x4000),
             page_bytes: (slots * M5_PB_BLOCK_PAGES * 4).next_multiple_of(0x4000),
         }
@@ -2081,7 +2127,7 @@ pub(crate) fn encode_sksm_pb_graph(
             0x20000,
             G17P_PB_BLOCK_PAGES,
             G17P_PB_BLOCK_SLOTS,
-            G17P_PB_NORMAL_BLOCKS,
+            layout.normal_blocks,
             0x24,
             0x20,
             4,
@@ -2448,12 +2494,30 @@ pub(crate) const fn ta_notify_for_depth(
 
 pub(crate) type KickSlots = [Option<(u64, u8)>; 4];
 
+pub(crate) const fn v25g83_deflake_offsets(clusters: u32) -> (u64, u64) {
+    if clusters >= 4 {
+        (0x140, 0xfc0)
+    } else {
+        (0xa0, 0x820)
+    }
+}
+
+pub(crate) const fn v25g83_ta_segment_words(clusters: u32, ta_mode_1: bool) -> (u64, u64, u64) {
+    if ta_mode_1 {
+        (1, 0, 0x3c)
+    } else if clusters >= 4 {
+        (0x28_0540, 4, 28 + 16 * (clusters as u64))
+    } else {
+        (0x20_0440, 4, 0x3c)
+    }
+}
+
 pub(crate) fn encode_sksm_render_g17p(
     ta: &mut [u8],
     fs: &mut [u8],
     a: &SksmRenderArgs<'_>,
 ) -> (KickSlots, KickSlots) {
-    encode_sksm_render_hal200::<false>(ta, fs, a)
+    encode_sksm_render_hal200::<false>(ta, fs, a, false)
 }
 
 pub(crate) fn encode_sksm_render_v25g83(
@@ -2461,7 +2525,16 @@ pub(crate) fn encode_sksm_render_v25g83(
     fs: &mut [u8],
     a: &SksmRenderArgs<'_>,
 ) -> (KickSlots, KickSlots) {
-    encode_sksm_render_hal200::<true>(ta, fs, a)
+    encode_sksm_render_hal200::<true>(ta, fs, a, false)
+}
+
+pub(crate) fn encode_sksm_render_v25g83_with(
+    ta: &mut [u8],
+    fs: &mut [u8],
+    a: &SksmRenderArgs<'_>,
+    ta_mode_1: bool,
+) -> (KickSlots, KickSlots) {
+    encode_sksm_render_hal200::<true>(ta, fs, a, ta_mode_1)
 }
 
 #[inline(always)]
@@ -2469,6 +2542,7 @@ fn encode_sksm_render_hal200<const V25G83: bool>(
     ta: &mut [u8],
     fs: &mut [u8],
     a: &SksmRenderArgs<'_>,
+    ta_mode_1: bool,
 ) -> (KickSlots, KickSlots) {
     let p = a.pkt;
     let mut d = SksmRenderPassDerived::compute(p, a.usc_exec_base);
@@ -2484,7 +2558,11 @@ fn encode_sksm_render_hal200<const V25G83: bool>(
     let heapmeta = compact_va(a.heapmeta_va) | (1u64 << 63);
     let tpc = compact_va(a.tpc_va);
     let deflake = compact_va(a.deflake_va) & 0xffff_ffff;
-    let (aux_off, stream_off) = if V25G83 { (0xa0, 0x820) } else { (0x20, 0x2a0) };
+    let (aux_off, stream_off) = if V25G83 {
+        v25g83_deflake_offsets(a.num_clusters)
+    } else {
+        (0x20, 0x2a0)
+    };
     let deflake_aux = compact_va(a.deflake_va + aux_off) & 0xffff_ffff;
     let deflake_stream = compact_va(a.deflake_va + stream_off) & 0xffff_ffff;
     let vdm = compact_va(p.vdm_ctrl_stream_base);
@@ -2523,10 +2601,11 @@ fn encode_sksm_render_hal200<const V25G83: bool>(
             0x10119 => deflake_aux, 0x1c9b8 => deflake_aux, 0x1c958 => 1,
             0x1c950 => deflake | (1u64 << 50), 0x1c930 => 0, 0x1c880 => vdm,
         );
+        let (seg_ctrl, seg_idx, free_pages) = v25g83_ta_segment_words(a.num_clusters, ta_mode_1);
         if V25G83 {
             regs!(rw;
                 0x1c948 => compact_va(a.gtp_va[4]), 0x1c888 => compact_va(a.gtp_va[5]),
-                0x1c890 => 0x20_0440, 0x1c918 => 4,
+                0x1c890 => seg_ctrl, 0x1c918 => seg_idx,
             );
         }
         regs!(rw; 0x1c079 => layermeta, 0x1c9d8 => layermeta);
@@ -2535,7 +2614,7 @@ fn encode_sksm_render_hal200<const V25G83: bool>(
             let gtp6 = compact_va(a.gtp_va[6]) & !127;
             regs!(rw;
                 0x1c089 => gtp2, 0x1c9e0 => gtp2, 0x16c41 => gtp6, 0x1ca40 => gtp6,
-                0x1c9a8 => 0x3c, 0x1c920 => compact_va(a.gtp_va[7]),
+                0x1c9a8 => free_pages, 0x1c920 => compact_va(a.gtp_va[7]),
             );
         }
         regs!(rw;

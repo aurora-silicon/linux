@@ -279,8 +279,8 @@
 		compatible = "jedec,spi-nor";
 		reg = <0>;
 		spi-max-frequency = <25000000>;
-		/* Single-wire, as on T8132's J713: no quad-enable status write at probe */
-		spi-rx-bus-width = <1>;
+		/* Dual-IO 1-1-2 reads (0x3B), as on T8132/T8140: no QE status write at probe */
+		spi-rx-bus-width = <2>;
 		spi-tx-bus-width = <1>;
 
 		partitions {

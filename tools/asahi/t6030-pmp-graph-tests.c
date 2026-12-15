@@ -348,6 +348,13 @@ static void msleep(unsigned int n)
 {
 	jiffies += n ? n : 1;
 }
+
+/* The bind poll sleeps 5-10 ms a turn; advance simulated time the same way. */
+static void usleep_range(unsigned long min, unsigned long max)
+{
+	(void)max;
+	msleep(min / 1000);
+}
 static void init_completion(struct completion *c)
 {
 	c->done = false;

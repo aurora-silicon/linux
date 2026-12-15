@@ -129,8 +129,10 @@ kernel::of_device_table!(
     <AuroraPlatformDriver as platform::Driver>::IdInfo,
     [
         (of::DeviceId::new(c"apple,agx-t6030"), 0x6030u32),
+        (of::DeviceId::new(c"apple,agx-t6031"), 0x6031u32),
         (of::DeviceId::new(c"apple,agx-t8132"), 0x8132u32),
         (of::DeviceId::new(c"apple,agx-t6040"), 0x6040u32),
+        (of::DeviceId::new(c"apple,agx-t6041"), 0x6041u32),
         (of::DeviceId::new(c"apple,agx-t8140"), 0x8140u32),
         /* Every T6050 GPU node lists one of these (an M5 Max's starts with
          * "apple,agx-g17c"); the ID registers select the board (stock driver.rs:218-224). */
@@ -298,6 +300,7 @@ impl platform::Driver for AuroraPlatformDriver {
             let mut spec = chip::lookup_by_id(chip_id).ok_or(ENODEV)?;
             let dev = pdev.as_ref();
             let raw_dev = dev.as_raw();
+            crate::abi::validate_device_handoff(spec, raw_dev)?;
             // SAFETY: `pdev` embeds `struct device` at `bindings::platform_device::dev`.
             let raw_pdev =
                 unsafe { kernel::container_of!(raw_dev, bindings::platform_device, dev) };
@@ -312,7 +315,7 @@ impl platform::Driver for AuroraPlatformDriver {
             } else {
                 spec.name
             };
-            dev_info!(
+            dev_dbg!(
                 dev,
                 "Aurora GPU probe [1/5]: powering domains ({})\n",
                 family
@@ -425,13 +428,13 @@ impl platform::Driver for AuroraPlatformDriver {
             if let Some(board) = spec.m5 {
                 opp.load_m5_rows(raw_dev, board);
                 match opp.m5_rows.map(|r| r.loader) {
-                    Some(Ok(changed)) => dev_info!(
+                    Some(Ok(changed)) => dev_dbg!(
                         dev,
                         "Aurora GPU: voltages from the boot loader's ADT tables: {} states differ from board {}'s\n",
                         changed,
                         board.board,
                     ),
-                    Some(Err(chip::LoaderOppError::NotFilled)) => dev_info!(
+                    Some(Err(chip::LoaderOppError::NotFilled)) => dev_dbg!(
                         dev,
                         "Aurora GPU: DT operating points not filled, board {}'s tables\n",
                         board.board,
@@ -448,14 +451,15 @@ impl platform::Driver for AuroraPlatformDriver {
                 opp.load_t6040_calibration(raw_dev, &topo).inspect_err(|e| {
                     dev_err!(
                         dev,
-                        "Aurora GPU: T6040 v2 loader calibration missing or invalid ({:?})\n",
+                        "Aurora GPU: T604x v2 loader calibration missing or invalid ({:?})\n",
                         e
                     );
                 })?;
                 if let Some(cal) = opp.t6040_cal {
                     dev_info!(
                         dev,
-                        "Aurora GPU: T6040 v2 loader calibration loaded (max_power={} mW, core_mask={:#x}, cs={}, afr={})\n",
+                        "Aurora GPU: T604x v2 loader calibration loaded (clusters={}, max_power={} mW, core_mask={:#x}, cs={}, afr={})\n",
+                        cal.clusters,
                         cal.max_power_mw,
                         cal.core_mask,
                         cal.cs_count,
@@ -466,7 +470,7 @@ impl platform::Driver for AuroraPlatformDriver {
 
             /* Stage 3: UAT initialization */
             let uat = Uat::new(raw_dev, spec)?;
-            dev_info!(
+            dev_dbg!(
                 dev,
                 "Aurora GPU probe [2/5]: {} id={:#010x} counts={:#010x} clusters={} cores={} opps={}(aux={},l={}) clpc={} dt_uat={}/{}/{}/{}\n",
                 spec.name,
@@ -483,11 +487,11 @@ impl platform::Driver for AuroraPlatformDriver {
                 uat.dt_uat[2],
                 uat.dt_uat[3],
             );
-            dev_info!(dev, "Aurora GPU probe [3/5]: UAT initialized\n");
+            dev_dbg!(dev, "Aurora GPU probe [3/5]: UAT initialized\n");
 
             /* Stage 4: RTKit firmware boot. The firmware reads the ledger's pressure for the kills it
              * holds (`fw::sksm_kill_now`). */
-            dev_info!(dev, "Aurora GPU probe [4/5]: starting RTKit firmware\n");
+            dev_dbg!(dev, "Aurora GPU probe [4/5]: starting RTKit firmware\n");
             let ledger = Arc::new(
                 crate::gem::Ledger::new(topo.memory_limit, topo.client_memory_limit),
                 GFP_KERNEL,
@@ -581,7 +585,7 @@ impl platform::Driver for AuroraPlatformDriver {
                 dt_ver_state,
             );
             if have_dt_ver {
-                dev_info!(
+                dev_dbg!(
                     dev,
                     "Aurora GPU: DT apple,firmware-version = <{} {} {}>\n",
                     dt_ver[0],
