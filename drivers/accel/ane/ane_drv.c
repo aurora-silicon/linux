@@ -1491,6 +1491,7 @@ static int ane_platform_probe(struct platform_device *pdev)
 
 	dev_info(dev, "loaded ane\n");
 
+	device_enable_async_suspend(dev);
 	pm_runtime_put_autosuspend(dev);
 	return 0;
 

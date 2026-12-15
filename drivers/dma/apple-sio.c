@@ -3166,6 +3166,7 @@ rpm_put:
 	 * Firmware stopped at the sleep commit without runtime PM stays active
 	 * at runtime so its domain cannot power down under live firmware.
 	 */
+	device_enable_async_suspend(&pdev->dev);
 	if (sio_can_runtime_suspend(sio)) {
 		pm_runtime_set_autosuspend_delay(&pdev->dev, 500);
 		pm_runtime_use_autosuspend(&pdev->dev);
