@@ -1338,15 +1338,10 @@ impl Uat {
         klpt.native_gpu = spec.has_flag(crate::chip::CHIP_F_NATIVE_GPU_PERMS);
         /* Firmware samples these kernel-lower links at startup: compact render and tables,
          * plus the canonical queue arena on M5. */
-        let m5 = spec.is_m5_family();
-        let merged = spec.is_sksm_v26b123();
-        if m5 || merged {
-            klpt.prealloc_l2(1)?;
-            klpt.prealloc_l2(7)?;
-            if m5 {
-                klpt.prealloc_l2(8)?;
-            }
+        for &l2 in spec.klpt_prealloc_l2 {
+            klpt.prealloc_l2(l2)?;
         }
+        let merged = spec.has_flag(crate::chip::CHIP_F_UAT_MERGED_ROOTS);
         let mut secondary_l1_cpu = core::ptr::null_mut();
 
         if let Some(ref pt) = mem_pagetables {
@@ -1397,12 +1392,8 @@ impl Uat {
 
         if spec.uat_mode == UatMode::PublishedRoots && handoff_from_dt && !handoff_cpu.is_null() {
             let h = handoff_cpu;
-            let init_slot = match (m5, merged) {
-                (true, _) => 0xffff,
-                (_, true) => u32::MAX,
-                _ => 0,
-            };
-            let init_unk2 = u8::from(m5);
+            let init_slot = spec.handoff_init_slot;
+            let init_unk2 = spec.handoff_init_unk2;
             // SAFETY: `handoff_cpu` maps the DT `handoff` reserved region (>= PAGE_SIZE).
             unsafe {
                 core::ptr::write_volatile(&raw mut (*h).magic_ap, PPL_MAGIC_V2.to_le());
@@ -1593,7 +1584,7 @@ impl Uat {
         {
             return PPL_MAGIC_V3;
         }
-        if self.spec.gpu_gen >= 15 {
+        if self.spec.has_flag(crate::chip::CHIP_F_PPL_MAGIC_V3) {
             PPL_MAGIC_V3
         } else {
             PPL_MAGIC_V2
@@ -1863,7 +1854,7 @@ impl Uat {
             }
         }
 
-        if !self.spec.is_sksm_v26b123() {
+        if !self.spec.has_flag(crate::chip::CHIP_F_UAT_MERGED_ROOTS) {
             for i in 3..kpt.l1_count {
                 // SAFETY: inside L1 page.
                 unsafe { core::ptr::write_volatile(kpt.l1_cpu.add(i), 0) };
@@ -1919,7 +1910,10 @@ impl Uat {
                 return Err(ENOSPC);
             };
             g.bitmap |= 1u64 << free;
-            let generation = next_asid_generation(g.generations[free], self.spec.is_m5_family());
+            let generation = next_asid_generation(
+                g.generations[free],
+                self.spec.has_flag(crate::chip::CHIP_F_NONZERO_ASID_GEN),
+            );
             g.generations[free] = generation;
             (free, generation)
         };
@@ -1963,7 +1957,7 @@ impl Uat {
                 g.incarnations[slot] = next_binding_incarnation(
                     g.incarnations[slot],
                     published,
-                    self.spec.is_classic_g16(),
+                    self.spec.has_flag(crate::chip::CHIP_F_INC_PER_BINDING),
                 );
                 g.owners[slot] = owner;
             }
@@ -2042,9 +2036,7 @@ impl Uat {
 
     pub(crate) fn tlbi_range(&self, asid: u32, va: u64, size: u64) {
         self.tlbi_count.fetch_add(1, Ordering::Relaxed);
-        if self.spec.has_flag(crate::chip::CHIP_F_PAGE_TLBI)
-            || self.spec.m5.is_some_and(|b| b.page_tlbi)
-        {
+        if self.spec.has_flag(crate::chip::CHIP_F_PAGE_TLBI) {
             /* One `tlbi vae1os` per page, the whole ASID past 2048 pages (stock mem.rs
              * `tlbi_pages`, `PAGE_TLBI_MAX_PAGES`). */
             let first = va >> PAGE_SHIFT;
