@@ -171,6 +171,8 @@ static int pasemi_platform_i2c_probe(struct platform_device *pdev)
 	smbus->adapter.dev.of_node = dev->of_node;
 	error = pasemi_i2c_register_adapter(smbus);
 	pm_runtime_put_autosuspend(dev);
+	if (!error)
+		device_enable_async_suspend(dev);
 	return error;
 
 disable_clk:
