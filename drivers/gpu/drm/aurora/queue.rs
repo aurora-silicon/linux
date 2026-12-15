@@ -10392,9 +10392,21 @@ impl Queue {
         let mut keep_qid_quarantined = false;
         let mut quarantined_vm = false;
         if self.spec.is_tier3() {
+            let (cf, rf) = {
+                let mut g = self.inner.lock();
+                (g.tier3_comp_fence.take(), g.tier3_render_fence.take())
+            };
+            let mut quarantined = false;
+            for f in [cf, rf].into_iter().flatten() {
+                if !shim::fence_is_signaled(f.raw())
+                    && shim::fence_wait_uninterruptible(f.raw(), 2000).is_err()
+                {
+                    quarantined = true;
+                }
+            }
             return Released {
                 keep_qid: false,
-                quarantined_vm: false,
+                quarantined_vm: quarantined,
                 qid_claim,
                 rend_claim,
             };

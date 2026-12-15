@@ -872,6 +872,25 @@ pub(crate) fn fence_wait(fence: *mut bindings::dma_fence, slice_ms: u32) -> Resu
     }
 }
 
+pub(crate) fn fence_wait_uninterruptible(fence: *mut bindings::dma_fence, slice_ms: u32) -> Result {
+    if fence_is_signaled(fence) {
+        return Ok(());
+    }
+    // SAFETY: the caller holds a reference to `fence`.
+    let ret = unsafe {
+        bindings::dma_fence_wait_timeout(
+            fence,
+            false,
+            bindings::__msecs_to_jiffies(slice_ms) as isize,
+        )
+    };
+    match ret {
+        r if r < 0 => Err(Error::from_errno(r as i32)),
+        0 => Err(EAGAIN),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn fence_stub() -> kernel::dma_fence::Fence {
     // SAFETY: `dma_fence_get_stub` returns a new reference to a static, always-valid fence.
     unsafe { kernel::dma_fence::Fence::from_raw(bindings::dma_fence_get_stub()) }

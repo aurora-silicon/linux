@@ -9455,6 +9455,22 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_fence_wait_uninterruptible() {
+        use kernel::dma_fence::RawDmaFence;
+        let slot = ok!(kernel::sync::Arc::pin_init(
+            fence::StampSlot::new_with_base(v27_2_rt::COMPUTE_EVENT_SLOT, 1, core::ptr::null_mut()),
+            GFP_KERNEL,
+        ));
+        let mut p = ok!(slot.prepare(true));
+        let (f, s) = ok!(slot.push_full(&mut p, None, fence::FwTimes::None));
+        /* Unsignaled fence times out cleanly with EAGAIN (triggering VM quarantine). */
+        assert_eq!(shim::fence_wait_uninterruptible(f.raw(), 1), Err(EAGAIN));
+        /* Once retired, uninterruptible wait succeeds immediately. */
+        eqs!(slot.retire_hardirq(s, 100) => 1);
+        assert!(shim::fence_wait_uninterruptible(f.raw(), 50).is_ok());
+    }
+
+    #[test]
     fn test_t6041_m4max_v26b123_and_4cluster_features() {
         let spec = ok!(chip::lookup_by_id(0x6041));
         eqs!(
