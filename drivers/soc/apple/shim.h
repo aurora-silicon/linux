@@ -412,6 +412,7 @@ int sep_stac_ta_register(void *ctx, sep_stac_ta_event_fn attached,
 			 sep_stac_ta_session_fn session,
 			 sep_stac_ta_authorize_fn authorize);
 void sep_stac_ta_unregister(void);
+bool sep_stac_ta_autopair(void);
 void sep_stac_ta_identify(void);
 void sep_stac_ta_grace_start(unsigned int delay_ms);
 void sep_stac_ta_grace_cancel(void);

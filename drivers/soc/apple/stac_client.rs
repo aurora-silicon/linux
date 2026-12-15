@@ -15,9 +15,9 @@
 //! (0x09), detach grace timer, detach-finalise (0x08), and biometric readiness
 //! transitions run automatically.
 //!
-//! A pairing runs only when root writes 1 to the keyboard's per-device
-//! `touchid/pair` sysfs attribute, and only for a keyboard the enclave reports
-//! unpaired. It relays between the keyboard (see `stac_ta_wire.rs`) and the
+//! Pairing an unpaired keyboard requires either a write to its per-device
+//! `touchid/pair` attribute or an explicit opt-in with `ta_autopair`.
+//! It relays between the keyboard (see `stac_ta_wire.rs`) and the
 //! enclave (0x01, 0x03, 0x15, 0x05) in the order a macOS pairing uses, and
 //! stops at the first answer that does not check out. The host certificate
 //! chain the keyboard wants comes from the firmware file [`HOST_CHAIN_FW`]:
@@ -125,6 +125,7 @@ extern "C" {
         authorize: AuthorizeFn,
     ) -> c_int;
     fn sep_stac_ta_unregister();
+    fn sep_stac_ta_autopair() -> bool;
     fn sep_stac_ta_identify();
     fn sep_stac_ta_grace_start(delay_ms: c_uint);
     fn sep_stac_ta_grace_cancel();
@@ -172,7 +173,7 @@ pub(crate) fn runs_read_only(action: &Action) -> bool {
 
 /// Whether the session relay runs `action` once `stac_ta_session` is enabled:
 /// per-connection session, connection state, detach grace timer, finalize, and
-/// biometric readiness. A pairing (`NeedsPairing`) still runs only via `ta_pair`.
+/// biometric readiness. Automatic pairing is a separate opt-in.
 fn runs_with_session(action: &Action) -> bool {
     matches!(
         action,
@@ -612,8 +613,7 @@ impl SepData {
         }
     }
 
-    /// Pairs the attached keyboard with the enclave. Runs only from the
-    /// `ta_pair` trigger, for a keyboard the enclave reports unpaired.
+    /// Manual pairing via the attached keyboard's sysfs attribute.
     fn stac_ta_pair(&self) -> Result<()> {
         if self.shutting_down.load(Relaxed) {
             return Err(ENODEV);
@@ -624,6 +624,19 @@ impl SepData {
             return Err(EBUSY);
         }
         dev_info_ratelimited!(self.dev, "stac: pairing the keyboard\n");
+        self.stac_pair_and_confirm()?;
+        self.stac_ta_event(Event::Paired);
+        Ok(())
+    }
+
+    // Automatic pairing already holds stac_event_lock. Return the event
+    // to the dispatcher instead of entering stac_ta_event a second time.
+    fn stac_autopair(&self) -> Option<Event> {
+        dev_info_ratelimited!(self.dev, "stac: pairing the keyboard (ta_autopair)\n");
+        self.stac_pair_and_confirm().ok().map(|()| Event::Paired)
+    }
+
+    fn stac_pair_and_confirm(&self) -> Result<()> {
         match self.stac_ta_pair_steps() {
             Ok(id) => {
                 let q = self.stac_query_pairing(&id);
@@ -642,7 +655,6 @@ impl SepData {
                     if !authorized {
                         let _ = self.stac_ta_authorize_id(&id, 0);
                     }
-                    self.stac_ta_event(Event::Paired);
                     Ok(())
                 } else {
                     Err(EPROTO)
@@ -1022,6 +1034,9 @@ impl SepData {
         if first == Event::ServiceOnline && self.suspending.load(Relaxed) {
             return;
         }
+        // The post-pair query may still report Unpaired. Never retry in
+        // this dispatch, even if the keyboard initially confirmed pairing.
+        let mut autopair_tried = false;
         let mut next = Some(first);
         while let Some(ev) = next.take() {
             let (actions, state) = {
@@ -1030,18 +1045,30 @@ impl SepData {
                 (actions, lc.state())
             };
             for action in actions.as_slice() {
-                if let Some(ev) = self.stac_ta_run(&action, state) {
+                if let Some(ev) = self.stac_ta_run(&action, state, &mut autopair_tried) {
                     next = Some(ev);
                 }
             }
         }
     }
 
-    fn stac_ta_run(&self, action: &Action, state: State) -> Option<Event> {
+    fn stac_ta_run(
+        &self,
+        action: &Action,
+        state: State,
+        autopair_tried: &mut bool,
+    ) -> Option<Event> {
         if self.shutting_down.load(Relaxed) {
             return None;
         }
         let session_on = self.stac_ta_session.load(Relaxed);
+        if matches!(action, Action::NeedsPairing(_)) && session_on && !*autopair_tried {
+            // SAFETY: reads the module parameter without side effects.
+            if unsafe { sep_stac_ta_autopair() } {
+                *autopair_tried = true;
+                return self.stac_autopair();
+            }
+        }
         if !(runs_read_only(action) || session_on && runs_with_session(action)) {
             dev_info_ratelimited!(
                 self.dev,

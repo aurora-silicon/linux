@@ -9,6 +9,7 @@
 #include <linux/hid.h>
 #include <linux/hid-apple-ta.h>
 #include <linux/jiffies.h>
+#include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/printk.h>
 #include <linux/slab.h>
@@ -697,6 +698,17 @@ void sep_stac_ta_unregister(void)
 	}
 }
 
+/* Pairing here can replace another OS's pairing for the same Mac. */
+static bool ta_autopair;
+module_param(ta_autopair, bool, 0644);
+MODULE_PARM_DESC(ta_autopair,
+		 "Pair unpaired Touch ID keyboards on attach (may replace the macOS pairing)");
+
+bool sep_stac_ta_autopair(void)
+{
+	return READ_ONCE(ta_autopair);
+}
+
 void sep_stac_ta_identify(void)
 {
 	unsigned long flags;
@@ -752,6 +764,11 @@ ssize_t sep_stac_ta_read(u8 id, u8 *buf, size_t len)
 }
 
 void sep_stac_ta_unregister(void) {}
+bool sep_stac_ta_autopair(void)
+{
+	return false;
+}
+
 void sep_stac_ta_identify(void) {}
 void sep_stac_ta_grace_start(unsigned int delay_ms) {}
 void sep_stac_ta_grace_cancel(void) {}
