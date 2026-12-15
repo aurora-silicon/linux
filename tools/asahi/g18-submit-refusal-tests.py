@@ -48,8 +48,8 @@ def main() -> int:
         drm_src = mutated
     elif args.mutation == "drop-install-guard":
         mutated = drm_src.replace(
-            "if !untouched_refusal(false, &self.result) {\n            self.install();\n        }",
-            "self.install();",
+            "if !untouched_refusal(false, &self.result) {\n            self.install_failure();\n        }",
+            "self.install_failure();",
             1,
         )
         assert mutated != drm_src
@@ -91,7 +91,7 @@ def main() -> int:
     get_params_fn = extract_block(drm_src, "fn get_params(&self,")
 
     has_feature = "DRM_ASAHI_FEATURE_SUBMIT_REFUSAL_UNTOUCHED" in get_params_fn
-    has_drop_guard = "if !untouched_refusal(false, &self.result)" in drop_pub and "self.install();" in drop_pub
+    has_drop_guard = "if !untouched_refusal(false, &self.result)" in drop_pub and "self.install_failure();" in drop_pub
     has_sync_rewrite = "errno => submit_result(true, Err(Error::from_errno(errno)))," in submit_fn
     has_failed_rewrite = "errno => return submit_result(true, Err(Error::from_errno(errno)))," in prepare_fn
     has_submit_wait_guard = submit_fn.count("if !untouched_refusal(false, &publication.result)") == 2

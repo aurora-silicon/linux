@@ -932,6 +932,29 @@ mod tests {
         assert!(measured(other, build.data_size, at, build.text_sha256).is_none());
     }
 
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    #[test]
+    fn t6031_26b123_selects_four_cluster_initdata() {
+        use crate::g16::hw::{t6030, t6031, FwAbi};
+
+        let cfg = &t6031::CONFIG;
+        let [layout] = cfg.layouts else {
+            panic!("expected one G15C layout");
+        };
+        // G15S has the same handoff geometry. Selecting its InitData would
+        // drop two voltage lanes and allocate a smaller context store.
+        let peer = t6030::CONFIG.layouts[0];
+        assert!(layout.matches(peer.handoff_version, peer.segment_vas, peer.segment_flags));
+        assert!(layout.unknown().next().is_none());
+        assert!(layout.unmeasured.is_empty());
+        assert_eq!(layout.abi, FwAbi::V26B123G15C);
+        assert_ne!(layout.initdata.version, peer.initdata.version);
+        assert_eq!(layout.initdata.main_core_slots, Some(cfg.core_slots()));
+        assert_eq!(layout.initdata.voltage_lanes, cfg.perf_tables);
+        assert_eq!(layout.initdata.voltage_lanes, 4);
+        assert_eq!(layout.abi.compute().context_store_size, 0x80000);
+    }
+
     #[test]
     fn t6050_admits_only_its_pinned_image() {
         for cfg in [

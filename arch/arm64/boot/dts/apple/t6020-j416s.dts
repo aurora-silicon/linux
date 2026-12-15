@@ -49,9 +49,10 @@
 /*
  * Wake sources from t6021.dtsi, the same list as this board's ADT pmgr
  * ap-wake-sources: AOP, NUB (the PMU's RTC alarm is 54), SMC, ATC, MTP.
- * Without apple,sleep-tested, deep sleep stays opt-in.
+ * Through full sleeps and wakes: deep sleep by default on J416s.
  */
 &sleep {
+	apple,sleep-tested;
 	status = "okay";
 };
 

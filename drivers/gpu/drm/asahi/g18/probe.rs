@@ -49,6 +49,35 @@ pub(crate) struct G18Bound<'bound> {
     pub(crate) driver: Option<AsahiPlatformDriverData<'bound>>,
 }
 
+static G18_SLEEP_OPS: crate::driver::SleepOps = {
+    let mut ops: kernel::bindings::dev_pm_ops = unsafe { core::mem::zeroed() };
+    ops.prepare = Some(g18_sleep_prepare);
+    ops.complete = Some(g18_sleep_complete);
+    crate::driver::SleepOps(ops)
+};
+
+/// # Safety
+///
+/// Called by the PM core with a device bound to [`Driver`].
+unsafe extern "C" fn g18_sleep_prepare(dev: *mut kernel::bindings::device) -> core::ffi::c_int {
+    // SAFETY: Reads a global flag word.
+    if !unsafe { kernel::bindings::pm_suspend_via_firmware() } {
+        return 0;
+    }
+    // SAFETY: Probe stored a `Pin<KBox<G18Bound>>` in drvdata while the device is bound.
+    let bound: &G18Bound<'_> = unsafe { &*kernel::bindings::dev_get_drvdata(dev).cast() };
+    kernel::error::from_result(|| bound.runtime.sleep_prepare().map(|()| 0))
+}
+
+/// # Safety
+///
+/// Called by the PM core with a device bound to [`Driver`].
+unsafe extern "C" fn g18_sleep_complete(dev: *mut kernel::bindings::device) {
+    // SAFETY: Probe stored a `Pin<KBox<G18Bound>>` in drvdata while the device is bound.
+    let bound: &G18Bound<'_> = unsafe { &*kernel::bindings::dev_get_drvdata(dev).cast() };
+    bound.runtime.sleep_complete();
+}
+
 impl platform::Driver for Driver {
     type IdInfo = &'static crate::hw::t8152::SocConfig;
     type Data<'bound> = G18Bound<'bound>;
@@ -60,7 +89,7 @@ impl platform::Driver for Driver {
     }
 
     fn pm_ops() -> Option<&'static kernel::bindings::dev_pm_ops> {
-        crate::driver::sleep_refuse_ops()
+        Some(&G18_SLEEP_OPS.0)
     }
 
     fn probe<'bound>(
@@ -100,6 +129,14 @@ pub(crate) struct G18Started {
 pub(crate) trait G18Runtime: Send + Sync {
     /// Quiesce the firmware, both ASC processors and every host mapping.
     fn shutdown(&self);
+
+    /// Prepare the G18 session for firmware-driven deep sleep.
+    fn sleep_prepare(&self) -> Result {
+        Err(EBUSY)
+    }
+
+    /// Finish deep sleep and warm-restart the G18 firmware after a physical wake.
+    fn sleep_complete(&self) {}
 }
 
 /// Everything the T8152 probe gate hands to the G18 live-boot entry point.
