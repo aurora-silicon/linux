@@ -475,6 +475,41 @@ static void glue_dpdev_endpoint(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, relay);
 }
 
+/* The HDCP interface endpoint by firmware audio layout. */
+static void glue_if_endpoint(struct kunit *test)
+{
+	struct apple_dcp *dcp = kunit_kzalloc(test, sizeof(*dcp), GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, dcp);
+
+	/* Desktop-audio layouts put nothing HDCP on 0x2b: pick 0x2d or nothing. */
+	KUNIT_EXPECT_EQ(test, dcp_hdcp_if_endpoint(true, true), DPTX_HDCP_ENDPOINT);
+	KUNIT_EXPECT_EQ(test, dcp_hdcp_if_endpoint(false, true), 0);
+	/* Classic layouts keep audio on 0x29 and HDCP on 0x2b, never 0x2d. */
+	KUNIT_EXPECT_EQ(test, dcp_hdcp_if_endpoint(false, false), AV_AUDIO_ENDPOINT_DESKTOP);
+	KUNIT_EXPECT_EQ(test, dcp_hdcp_if_endpoint(true, false), AV_AUDIO_ENDPOINT_DESKTOP);
+
+	/* Classic firmware 27 layout (DPTX on 0x2a, e.g. T8112/T8122/T8132). */
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->hw.num_dptx_ports = 2;
+	dcp->hw.dptx_endpoint = DPTX_ENDPOINT;
+	KUNIT_EXPECT_FALSE(test, dcp_hdcp_uses_desktop_audio_ep(dcp));
+
+	/* Firmware 27 external layout (DPTX on 0x2c, e.g. T6040/T6050/T8140). */
+	dcp->hw.dptx_endpoint = DPTX_ENDPOINT_V2;
+	KUNIT_EXPECT_TRUE(test, dcp_hdcp_uses_desktop_audio_ep(dcp));
+
+	/* Desktop 26.x layout. */
+	dcp->hw.dptx_endpoint = 0;
+	dcp->fw_compat = DCP_FIRMWARE_V_26_6_DESKTOP;
+	KUNIT_EXPECT_TRUE(test, dcp_hdcp_uses_desktop_audio_ep(dcp));
+
+	/* H17P external layout. */
+	dcp->fw_compat = DCP_FIRMWARE_H17P;
+	dcp->hw.iomfb_method_profile = DCP_IOMFB_METHODS_H17P_EXTERNAL;
+	KUNIT_EXPECT_TRUE(test, dcp_hdcp_uses_desktop_audio_ep(dcp));
+}
+
 struct glue_fini_blocker {
 	struct workqueue_struct *wq;
 	struct work_struct work;
@@ -581,6 +616,7 @@ static void glue_run_without_relay_skips_stale_session(struct kunit *test)
 
 static struct kunit_case dcp_hdcp_glue_cases[] = {
 	KUNIT_CASE(glue_dpdev_endpoint),
+	KUNIT_CASE(glue_if_endpoint),
 	KUNIT_CASE(glue_match_by_name),
 	KUNIT_CASE(glue_session_without_hdcp_declines),
 	KUNIT_CASE(glue_declined_open_forgets_slot),
