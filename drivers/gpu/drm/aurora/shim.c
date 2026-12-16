@@ -24,6 +24,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
@@ -3586,6 +3587,22 @@ void aurora_shim_clpc_set_power_mw(struct aurora_clpc_ctx *ctx, u32 power_mw)
 	apple_clpc_gpu_set_power_mw(ctx->gpu, power_mw);
 }
 
+void aurora_shim_clpc_set_busy(struct aurora_clpc_ctx *ctx, u32 permille);
+void aurora_shim_clpc_set_busy(struct aurora_clpc_ctx *ctx, u32 permille)
+{
+	if (!ctx || !ctx->gpu || atomic_read(&ctx->dying))
+		return;
+	apple_clpc_gpu_set_busy(ctx->gpu, min(permille, 1000U));
+}
+
+void aurora_shim_clpc_clear_busy(struct aurora_clpc_ctx *ctx);
+void aurora_shim_clpc_clear_busy(struct aurora_clpc_ctx *ctx)
+{
+	if (!ctx || !ctx->gpu || atomic_read(&ctx->dying))
+		return;
+	apple_clpc_gpu_clear_busy(ctx->gpu);
+}
+
 u32 aurora_shim_clpc_power_cap(struct aurora_clpc_ctx *ctx)
 {
 	if (!ctx || !ctx->gpu || atomic_read(&ctx->dying))
@@ -5155,6 +5172,39 @@ static void aurora_stage_a_sysfs_remove(struct device *dev, void *data)
 void aurora_shim_stage_a_sysfs_unregister(struct device *dev)
 {
 	devres_release(dev, aurora_stage_a_sysfs_remove, NULL, NULL);
+}
+
+unsigned int aurora_shim_classic_vertex_clustering(void);
+
+static unsigned int classic_vertex_clustering = 1;
+
+static int classic_vertex_clustering_set(const char *val,
+					 const struct kernel_param *kp)
+{
+	unsigned int v;
+	int ret = kstrtouint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	if (v > 3)
+		return -EINVAL;
+	WRITE_ONCE(classic_vertex_clustering, v);
+	return 0;
+}
+
+static const struct kernel_param_ops classic_vertex_clustering_ops = {
+	.set = classic_vertex_clustering_set,
+	.get = param_get_uint,
+};
+
+module_param_cb(classic_vertex_clustering, &classic_vertex_clustering_ops,
+		&classic_vertex_clustering, 0644);
+MODULE_PARM_DESC(classic_vertex_clustering,
+		 "Classic G15S/G15C multi-cluster vertex tiling (0=off, 1=32x32 1x [default], 2=all 1x utiles [experimental], 3=all single-layer [experimental])");
+
+unsigned int aurora_shim_classic_vertex_clustering(void)
+{
+	return READ_ONCE(classic_vertex_clustering);
 }
 
 int aurora_shim_stage_a_sysfs_register(struct device *dev, void *ctx,
