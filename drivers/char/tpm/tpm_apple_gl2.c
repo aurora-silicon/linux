@@ -68,6 +68,9 @@ struct gl2_ftpm_priv {
 	struct tpm_chip *chip;
 	struct vm_struct *area;
 	phys_addr_t phys_base;
+	phys_addr_t wrc_phys;
+	size_t wrc_size;
+	size_t map_size;
 	unsigned long va_base;
 	const struct gl2_ftpm_ro_view *ro;
 	struct gl2_ftpm_mailbox *mbox;
@@ -89,6 +92,8 @@ struct gl2_ftpm_priv {
 static struct gl2_ftpm_priv *gl2_ftpm_global;
 static phys_addr_t gl2_ftpm_protected_phys;
 static size_t gl2_ftpm_protected_size;
+static phys_addr_t gl2_ftpm_wrc_protected_phys;
+static size_t gl2_ftpm_wrc_protected_size;
 static DEFINE_PER_CPU(bool, gl2_gxf_persistent);
 static atomic64_t gl2_wfi_gxf_rearms = ATOMIC64_INIT(0);
 
@@ -131,6 +136,13 @@ bool apple_gl2_ftpm_pa_protected(phys_addr_t pa, size_t size)
 	prot_end = base + len;
 	if (pa < prot_end && base < end)
 		return true;
+	base = READ_ONCE(gl2_ftpm_wrc_protected_phys);
+	len = READ_ONCE(gl2_ftpm_wrc_protected_size);
+	if (len) {
+		prot_end = base + len;
+		if (pa < prot_end && base < end)
+			return true;
+	}
 	ro = apple_gl2_ftpm_ro_view();
 	if (ro && READ_ONCE(ro->ppl_pt_pages) > 0 &&
 	    apple_gl2_call(GL2_PPL_OP_DMA_CHECK_PA, pa, size, 0, NULL) != 0)
@@ -410,25 +422,33 @@ EXPORT_SYMBOL_GPL(apple_gl2_ftpm_attest_quote);
 struct gl2_map_ctx {
 	unsigned long va_base;
 	phys_addr_t phys_base;
+	phys_addr_t wrc_phys;
+	size_t wrc_size;
 };
 
 static int gl2_ftpm_map_pte(pte_t *ptep, unsigned long addr, void *data)
 {
 	struct gl2_map_ctx *ctx = data;
 	unsigned long off = addr - ctx->va_base;
-	unsigned long pfn = (ctx->phys_base + off) >> PAGE_SHIFT;
+	unsigned long pfn;
 	pgprot_t prot;
 
-	if (off < GL2_FTPM_CODE_OFF + GL2_FTPM_CODE_SIZE)
-		prot = PAGE_APPLE_GL2_RX;
-	else if (off < GL2_FTPM_STATE_OFF + GL2_FTPM_STATE_SIZE)
+	if (off >= GL2_FTPM_TOTAL_SIZE) {
+		pfn = (ctx->wrc_phys + (off - GL2_FTPM_TOTAL_SIZE)) >> PAGE_SHIFT;
 		prot = PAGE_APPLE_GL2_RW;
-	else if (off < GL2_FTPM_RO_OFF + GL2_FTPM_RO_SIZE)
-		prot = PAGE_APPLE_GL2_RW_EL_RO;
-	else if (off < GL2_FTPM_MBOX_OFF + GL2_FTPM_MBOX_SIZE)
-		prot = PAGE_KERNEL;
-	else
-		prot = PAGE_APPLE_GL2_RW;
+	} else {
+		pfn = (ctx->phys_base + off) >> PAGE_SHIFT;
+		if (off < GL2_FTPM_CODE_OFF + GL2_FTPM_CODE_SIZE)
+			prot = PAGE_APPLE_GL2_RX;
+		else if (off < GL2_FTPM_STATE_OFF + GL2_FTPM_STATE_SIZE)
+			prot = PAGE_APPLE_GL2_RW;
+		else if (off < GL2_FTPM_RO_OFF + GL2_FTPM_RO_SIZE)
+			prot = PAGE_APPLE_GL2_RW_EL_RO;
+		else if (off < GL2_FTPM_MBOX_OFF + GL2_FTPM_MBOX_SIZE)
+			prot = PAGE_KERNEL;
+		else
+			prot = PAGE_APPLE_GL2_RW;
+	}
 
 	/*
 	 * Use set_pte() directly: the GL2 fTPM carveout is no-map (not in the
@@ -960,21 +980,23 @@ static int gl2_ftpm_map_region(struct gl2_ftpm_priv *priv)
 	if (priv->area)
 		return 0;
 
-	priv->area = get_vm_area(GL2_FTPM_TOTAL_SIZE, VM_ALLOC);
+	priv->area = get_vm_area(priv->map_size, VM_ALLOC);
 	if (!priv->area)
 		return -ENOMEM;
 
 	priv->va_base = (unsigned long)priv->area->addr;
 	mctx.va_base = priv->va_base;
 	mctx.phys_base = priv->phys_base;
+	mctx.wrc_phys = priv->wrc_phys;
+	mctx.wrc_size = priv->wrc_size;
 
-	rc = apply_to_page_range(&init_mm, priv->va_base, GL2_FTPM_TOTAL_SIZE,
+	rc = apply_to_page_range(&init_mm, priv->va_base, priv->map_size,
 				 gl2_ftpm_map_pte, &mctx);
 	if (rc)
 		goto err_vm;
 
-	flush_cache_vmap(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
-	flush_tlb_kernel_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
+	flush_cache_vmap(priv->va_base, priv->va_base + priv->map_size);
+	flush_tlb_kernel_range(priv->va_base, priv->va_base + priv->map_size);
 	asm volatile("ic ialluis; dsb ish; isb" ::: "memory");
 
 	priv->ro = (const struct gl2_ftpm_ro_view *)(priv->va_base + GL2_FTPM_RO_OFF);
@@ -1005,7 +1027,7 @@ static int gl2_ftpm_map_region(struct gl2_ftpm_priv *priv)
 err_vm:
 	priv->ro = NULL;
 	priv->mbox = NULL;
-	vunmap_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
+	vunmap_range(priv->va_base, priv->va_base + priv->map_size);
 	free_vm_area(priv->area);
 	priv->area = NULL;
 	priv->va_base = 0;
@@ -1082,7 +1104,9 @@ static int gl2_ftpm_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct gl2_ftpm_priv *priv;
-	struct resource res;
+	struct resource res, wrc_res;
+	phys_addr_t wrc_phys = 0;
+	size_t wrc_size = 0;
 	int rc;
 
 	if (!apple_sprr_active)
@@ -1098,9 +1122,24 @@ static int gl2_ftpm_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	/* Arm IOMMU/DART/SART DMA carveout guard immediately */
+	if (!of_address_to_resource(dev->of_node, 1, &wrc_res)) {
+		resource_size_t wsz = resource_size(&wrc_res);
+
+		if (!IS_ALIGNED(wrc_res.start, GL2_FTPM_PAGE_SIZE) ||
+		    !wsz || wsz > GL2_PPL_WRC_MAX_SIZE ||
+		    !IS_ALIGNED(wsz, GL2_FTPM_PAGE_SIZE)) {
+			dev_err(dev, "invalid GL2 PPL WRC region %pR\n", &wrc_res);
+			return -EINVAL;
+		}
+		wrc_phys = wrc_res.start;
+		wrc_size = (size_t)wsz;
+	}
+
+	/* Arm IOMMU/DART/SART DMA carveout guards immediately */
 	WRITE_ONCE(gl2_ftpm_protected_phys, res.start);
 	WRITE_ONCE(gl2_ftpm_protected_size, GL2_FTPM_TOTAL_SIZE);
+	WRITE_ONCE(gl2_ftpm_wrc_protected_phys, wrc_phys);
+	WRITE_ONCE(gl2_ftpm_wrc_protected_size, wrc_size);
 
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
@@ -1108,6 +1147,9 @@ static int gl2_ftpm_probe(struct platform_device *pdev)
 
 	priv->dev = dev;
 	priv->phys_base = res.start;
+	priv->wrc_phys = wrc_phys;
+	priv->wrc_size = wrc_size;
+	priv->map_size = GL2_FTPM_TOTAL_SIZE + wrc_size;
 	mutex_init(&priv->lock);
 	dev_set_drvdata(dev, priv);
 
