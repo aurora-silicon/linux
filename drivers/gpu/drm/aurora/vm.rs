@@ -32,7 +32,7 @@ use crate::shim::{self, PinnedPages};
 use crate::target::{target_arena_end, target_arena_start, VaArena};
 use crate::uat::{
     encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO, PTE_GPU_FW_SHARED_RW,
-    PTE_GPU_FW_USER_RW, PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW, PTE_NG,
+    PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW, PTE_NG,
 };
 
 const DEFAULT_KERNEL_HOLE_START: u64 = 0x70_0000_0000;
@@ -1001,6 +1001,9 @@ pub(crate) struct Vm {
     classic_compute_state: Mutex<Option<KBox<VmClassicComputeState>>>,
     classic_compute_mapped: AtomicBool,
     #[pin]
+    tier3_comp_preempt: Mutex<Option<PinnedPages>>,
+    tier3_comp_preempt_mapped: AtomicBool,
+    #[pin]
     classic_scs: Mutex<Option<KBox<VmClassicScs>>>,
     classic_scs_seeds: AtomicU32,
     #[pin]
@@ -1128,6 +1131,8 @@ impl Vm {
                 )),
                 classic_compute_state <- new_mutex!(None),
                 classic_compute_mapped: AtomicBool::new(false),
+                tier3_comp_preempt <- new_mutex!(None),
+                tier3_comp_preempt_mapped: AtomicBool::new(false),
                 classic_scs <- new_mutex!(None),
                 classic_scs_seeds: AtomicU32::new(0),
                 classic_scs_render <- new_mutex!(None),
@@ -1329,11 +1334,22 @@ impl Vm {
     }
 
     pub(crate) fn note_queue_detached(vm: &Arc<Vm>, quarantine_vm: bool) {
+        Self::note_queue_detached_with(vm, quarantine_vm, || true);
+    }
+
+    pub(crate) fn note_queue_detached_with(
+        vm: &Arc<Vm>,
+        quarantine_vm: bool,
+        on_last_queue: impl FnOnce() -> bool,
+    ) {
         if quarantine_vm {
             vm.quarantined.store(true, Ordering::Release);
         }
         let prev = vm.active_queues.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
+            if !on_last_queue() {
+                vm.quarantined.store(true, Ordering::Release);
+            }
             Self::release_classic_render(vm);
             vm.evict_if_abandoned();
         }
@@ -3086,14 +3102,47 @@ impl Vm {
     pub(crate) fn map_internal_pages_with_prot(
         &self, gva: u64, pages: &[u64], attrs: u64,
     ) -> Result {
+        self.map_internal_batch(&[(gva, pages, attrs)])
+    }
+
+    /// Map multiple internal driver VA ranges into this VM under one page-table
+    /// lock and one coalesced ASID TLBI.
+    pub(crate) fn map_internal_batch(&self, entries: &[(u64, &[u64], u64)]) -> Result {
+        if entries.is_empty() {
+            return Ok(());
+        }
         let (res, mut freed_l3, asid) = {
             let mut g = self.inner.lock();
-            let res = g.pt.map_fw_pages(gva, pages, attrs);
+            let mut res = Ok(());
+            for &(gva, pages, attrs) in entries {
+                if let Err(e) = g.pt.map_fw_pages(gva, pages, attrs) {
+                    res = Err(e);
+                    break;
+                }
+            }
             (res, g.pt.take_freed_pt(), g.binding.asid())
         };
         self.tlbi_bound(asid);
         self.free_reclaimed_l3(&mut freed_l3);
         res
+    }
+
+    /// Lazily allocate and map a private per-VM Tier 3 compute preemption buffer
+    /// at `gva` so concurrent VMs pipeline on the firmware compute queue without
+    /// draining or scrubbing a shared buffer.
+    pub(crate) fn ensure_tier3_comp_preempt(&self, gva: u64, size: usize) -> Result {
+        if self.tier3_comp_preempt_mapped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut slot = self.tier3_comp_preempt.lock();
+        if self.tier3_comp_preempt_mapped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mem = PinnedPages::new(self.raw_dev, size)?;
+        self.map_internal_pages(gva, mem.pages())?;
+        *slot = Some(mem);
+        self.tier3_comp_preempt_mapped.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub(crate) fn map_internal_pages(&self, gva: u64, pages: &[u64]) -> Result {
@@ -3106,11 +3155,6 @@ impl Vm {
 
     pub(crate) fn map_internal_fw_pages(&self, gva: u64, pages: &[u64]) -> Result {
         self.map_internal_pages_with_prot(gva, pages, PTE_GPU_FW_SHARED_RW | PTE_NG)
-    }
-
-    /// Map non-contiguous DMA pages into this VM's user TTB0 aperture (FW+GPU RW, non-global).
-    pub(crate) fn map_internal_fw_user_pages(&self, gva: u64, pages: &[u64]) -> Result {
-        self.map_internal_pages_with_prot(gva, pages, PTE_GPU_FW_USER_RW)
     }
 
     /// Unmap internal driver VA ranges from this VM with one coalesced ASID TLBI
@@ -3320,6 +3364,12 @@ impl PinnedDrop for Vm {
         }
         if let Some(_comp) = self.classic_compute_state.lock().take() {
             self.unmap_internal_ranges(&CLASSIC_COMPUTE_CLIENT_RANGES);
+        }
+        if let Some(pre) = self.tier3_comp_preempt.lock().take() {
+            self.unmap_internal_ranges(&[(
+                crate::v27_2_rt::TIER3_COMP_PREEMPT_LOWER_BASE,
+                pre.size() as u64,
+            )]);
         }
         if let Some(scs) = self.classic_scs.lock().take() {
             self.unmap_classic_scs(scs.seeds);

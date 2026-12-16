@@ -9605,6 +9605,16 @@ mod tests {
             !v27_2_rt::tier3_vm_busy(false, 7, 7, true),
             !v27_2_rt::tier3_vm_busy(false, 9, 7, false)
         );
+        /* Lazy dirty-slot render scratch scrub: clean slots (0) are skipped; foreign or
+         * recovery-poisoned slots (u64::MAX) are scrubbed before another VM runs. */
+        checks!(
+            !v27_2_rt::tier3_render_slot_needs_scrub(0, 8, false),
+            !v27_2_rt::tier3_render_slot_needs_scrub(0, 8, true),
+            !v27_2_rt::tier3_render_slot_needs_scrub(8, 8, false),
+            v27_2_rt::tier3_render_slot_needs_scrub(7, 8, false),
+            v27_2_rt::tier3_render_slot_needs_scrub(8, 8, true),
+            v27_2_rt::tier3_render_slot_needs_scrub(u64::MAX, 8, false)
+        );
     }
 
     #[test]

@@ -4144,7 +4144,7 @@ impl Firmware {
         self.register_slot(
             crate::v27_2_rt::COMPUTE_EVENT_SLOT,
             rt.comp_slot(),
-            rt.compute_user_stamp_cpu(),
+            rt.compute_fw_stamp_cpu(),
             0,
             u32::MAX,
             None,
@@ -4152,7 +4152,7 @@ impl Firmware {
         self.register_slot(
             crate::v27_2_rt::FS_EVENT_SLOT,
             rt.render_slot(),
-            rt.fs_user_stamp_cpu(),
+            rt.fs_fw_stamp_cpu(),
             0,
             u32::MAX,
             None,
@@ -5700,6 +5700,9 @@ impl Firmware {
         let slots = self.slots.lock();
         let mut lagging = false;
         let mut retired = 0u32;
+        if tier3 {
+            shim::dsb_ld();
+        }
         for idx in self.active_slots.snapshot().iter() {
             let Some(ent) = slots[idx].as_ref() else {
                 self.active_slots.clear(idx as u32);
