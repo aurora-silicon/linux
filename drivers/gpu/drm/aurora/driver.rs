@@ -131,6 +131,8 @@ kernel::of_device_table!(
         (of::DeviceId::new(c"apple,agx-t8122"), 0x8122u32),
         (of::DeviceId::new(c"apple,agx-t6030"), 0x6030u32),
         (of::DeviceId::new(c"apple,agx-t6031"), 0x6031u32),
+        (of::DeviceId::new(c"apple,agx-t6032"), 0x6032u32),
+        (of::DeviceId::new(c"apple,agx-t6034"), 0x6034u32),
         (of::DeviceId::new(c"apple,agx-t8132"), 0x8132u32),
         (of::DeviceId::new(c"apple,agx-t6040"), 0x6040u32),
         (of::DeviceId::new(c"apple,agx-t6041"), 0x6041u32),
