@@ -116,16 +116,16 @@ pub(crate) const SYSKEY_PUB_MAX: usize = 128;
 pub(crate) const SYSKEY_CERT_MAX: usize = 16256;
 
 /// System key types (`skt` wire values).
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 pub(crate) const SYSKEY_SIK: u32 = crate::refkey::SYSKEY_SIK;
 pub(crate) const ATTEST_KEY_UIK: u32 = crate::refkey::ATTEST_KEY_UIK;
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 pub(crate) const SYSKEY_OIK: u32 = crate::refkey::SYSKEY_OIK;
 pub(crate) const ATTEST_KEY_DAK: u32 = crate::refkey::ATTEST_KEY_DAK;
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 pub(crate) const SYSKEY_SDAK: u32 = crate::refkey::SYSKEY_SDAK;
 /// System key generations (`skg` wire values): factory (1, SIK) and committed (2).
-#[cfg(CONFIG_KUNIT)]
+#[cfg(CONFIG_APPLE_SEP_KUNIT_TEST)]
 pub(crate) const SYSKEY_GEN_FACTORY: u32 = crate::refkey::SYSKEY_GEN_FACTORY;
 pub(crate) const ATTEST_GEN_COMMITTED: u32 = crate::refkey::ATTEST_GEN_COMMITTED;
 
