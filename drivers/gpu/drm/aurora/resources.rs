@@ -57,6 +57,9 @@ const GPU_PAGE: usize = 0x4000;
 const _: () = {
     assert!(crate::chip::M5_J714.block_bytes().is_power_of_two());
     assert!(crate::chip::M5_J716C.block_bytes().is_power_of_two());
+    assert!(crate::chip::M5_J775D.block_bytes().is_power_of_two());
+    assert!(crate::chip::M5_J813.block_bytes().is_power_of_two());
+    assert!(crate::chip::M5_J704.block_bytes().is_power_of_two());
     assert!(core::mem::size_of::<uapi::drm_aurora_compute_program>() == 32);
     assert!(core::mem::size_of::<uapi::drm_aurora_render_program>() == 40);
 };

@@ -315,8 +315,25 @@ impl fmt::Display for Identity {
     }
 }
 
+/// Selects a fallback build when no pinned digest matches: requires exact TEXT and DATA sizes.
+/// Returns `None` for empty tables, zero-sized firmware regions, or any size mismatch.
+#[cfg_attr(not(CONFIG_DRM_ASAHI_G16), allow(dead_code))]
+fn fallback(
+    builds: &'static [FirmwareBuild],
+    text_size: u64,
+    data_size: u64,
+) -> Option<&'static FirmwareBuild> {
+    if builds.is_empty() || text_size == 0 || data_size == 0 {
+        return None;
+    }
+    builds
+        .iter()
+        .rfind(|build| build.text_size == text_size && build.data_size == data_size)
+}
+
 /// Identifies the firmware build loaded at `text` (DATA `data_size` bytes) among `builds`,
-/// before any firmware-visible write.
+/// before any firmware-visible write. Prefers an exact SHA-256 match and falls back with a
+/// warning only to a build with identical TEXT and DATA sizes when no pinned digest matches.
 #[cfg_attr(not(CONFIG_DRM_ASAHI_G16), allow(dead_code))]
 #[inline(never)]
 pub(crate) fn identify(
@@ -341,6 +358,15 @@ pub(crate) fn identify(
     );
     if let Some(build) = found {
         dev_info!(dev, "GPU firmware build: {}\n", build.name);
+        return Ok(build);
+    }
+    if let Some(build) = fallback(builds, measured.text.len() as u64, data_size) {
+        dev_warn!(
+            dev,
+            "GPU firmware build not in hash table ({}); falling back to {}\n",
+            identity,
+            build.name
+        );
         return Ok(build);
     }
     dev_err!(dev, "unsupported GPU firmware build: {}\n", identity);
@@ -583,7 +609,7 @@ mod tests {
             .find(|b| b.os_version == [27, 2, 0])
             .unwrap()
             .images;
-        let filled = crate::hw::t6040::BOOT_FILLED_26B123;
+        let filled = crate::hw::t604x::BOOT_FILLED_26B123;
         let build = &images[0];
         assert_eq!(build.boot_filled, filled);
         let [gkts, ecap] = build.entropy[0];
@@ -696,7 +722,7 @@ mod tests {
             }
         }
         // The first 26B123 image is the shipped one, with what iBoot fills zeroed.
-        let filled = crate::hw::t6041::BOOT_FILLED_26B123;
+        let filled = crate::hw::t604x::BOOT_FILLED_26B123;
         let shipped = &builds[3].images[0];
         assert_eq!(shipped.boot_filled, filled);
         assert!(builds[3].images[1..].iter().all(|image| image.boot_filled.is_empty()));
@@ -1136,5 +1162,39 @@ mod tests {
             crate::hw::t8142::CONFIG.m5.unwrap().graph.profile,
             RootProfile::J873G18G26A428
         );
+    }
+
+    const fn fake_build(name: &'static str, text_size: u64, data_size: u64) -> FirmwareBuild {
+        FirmwareBuild {
+            name,
+            text_size,
+            data_size,
+            entropy: &[],
+            boot_filled: &[],
+            text_sha256: [0; 32],
+        }
+    }
+
+    #[test]
+    fn fallback_requires_exact_text_and_data_sizes() {
+        static BUILDS: [FirmwareBuild; 3] = [
+            fake_build("older", 0x60000, 0x13c000),
+            fake_build("newer", 0x64000, 0xd8000),
+            fake_build("newer-point", 0x64000, 0xd8000),
+        ];
+        assert!(fallback(&[], 0x60000, 0x13c000).is_none());
+        assert!(fallback(&BUILDS, 0, 0x13c000).is_none());
+        assert!(fallback(&BUILDS, 0x60000, 0).is_none());
+        // Exact TEXT + DATA size selects the latest matching entry.
+        assert_eq!(fallback(&BUILDS, 0x60000, 0x13c000).unwrap().name, "older");
+        assert_eq!(
+            fallback(&BUILDS, 0x64000, 0xd8000).unwrap().name,
+            "newer-point"
+        );
+        // Any TEXT or DATA size mismatch must be rejected.
+        assert!(fallback(&BUILDS, 0x68000, 0x13c000).is_none());
+        assert!(fallback(&BUILDS, 0x60000, 0x140000).is_none());
+        assert!(fallback(&BUILDS, 0x64000, 0xe0000).is_none());
+        assert!(fallback(&BUILDS, 0x68000, 0xe0000).is_none());
     }
 }

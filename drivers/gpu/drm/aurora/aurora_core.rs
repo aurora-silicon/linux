@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! Clean-slate, lean, lock-minimal Rust DRM GPU driver for Apple Silicon AGX
-//! (G15S, G16G, G16S, G17P, G17S, and G17C).
+//! (G15G, G15S, G15C, G16G, G16S, G17P, G17S, and G17C).
 
 mod abi;
 mod admission;
@@ -151,8 +151,7 @@ mod tests {
             num_clusters: 2, matrix_ops: false,
             resource_control: resources::DEFAULT_RESOURCE_CONTROL,
             resource_policy: resources::DEFAULT_RESOURCE_POLICY,
-            g17d: false, j813_forms: false, g17p_regs: false, common26_tail: false,
-            ray: rt::ComputeRay::default(),
+            g17d: false, j813: false, g17p_regs: false, ray: rt::ComputeRay::default(),
         }
     }
 
@@ -177,8 +176,7 @@ mod tests {
             stamp_val: 0x100, sgx_2104: 0, sgx_210c: 0, num_clusters: 1,
             fragment_busy: false, fs_aux_control: 3, ta_notify: true, work_state_word: 0x40,
             ta_ids: 0x5_0000_0007, fs_ids: 0x5_0000_0006,
-            stages: resources::RENDER_DEFAULT_STAGES, g17d: false,
-            j813_forms: false, g17p_regs: false, common26_tail: false,
+            stages: resources::RENDER_DEFAULT_STAGES, g17d: false, j813: false, g17p_regs: false,
             mesh_class: resources::MESH_CLASS_NONE, mesh_storage: 0,
             ray: [rt::StageRay::default(); 2],
         }
@@ -470,9 +468,20 @@ mod tests {
 
     #[test]
     fn test_chip_table_coverage() {
-        eqs!(chip::CHIPS.len() => 10, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
-        checks!([0x6030, 0x6031, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050].iter()
+        eqs!(chip::CHIPS.len() => 13, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
+        checks!([0x8122, 0x6030, 0x6031, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050, 0x8142].iter()
             .all(|&id| chip::lookup_by_id(id).is_some()), chip::lookup_by_id(0x8103).is_none());
+        let g15g = ok!(chip::lookup_by_id(0x8122));
+        eqs!((g15g.gpu_gen, g15g.gpu_variant, g15g.hal_gen) => (15, 'G' as u32, 100),
+            (g15g.max_tile_buffer_bytes, g15g.vm_compute_pipes, g15g.max_mesh_workgroups) => (32768, 2, 128),
+            g15g.default_sgx_phys => 0x02_9000_0000);
+        checks!(g15g.is_classic(), g15g.is_classic_g15(), !g15g.is_classic_g16(),
+            !g15g.is_multicluster_host_block(), !g15g.has_classic_ring_header_tx(),
+            !g15g.has_flag(chip::CHIP_F_IDLE_POWER_OFF), !g15g.has_flag(chip::CHIP_F_AXI2AF),
+            !g15g.has_flag(chip::CHIP_F_PMP_GPU_PREP),
+            g15g.has_flag(chip::CHIP_F_ADT_OPPS),
+            g15g.has_flag(chip::CHIP_F_NO_VERTEX_CLUSTERING),
+            g15g.has_flag(chip::CHIP_F_SOFT_FAULTS_DEFAULT));
         let compute = |s: &chip::ChipSpec| (s.compute_channels(), s.firmware_cross_waits(),
             s.compute_visible_completion(), s.firmware_render_cross_waits());
         for (id, cnt, var, board, comp) in [
@@ -1117,8 +1126,7 @@ mod tests {
         let kick = |ke: &mut [u8], ts, prev, pipe, deps: &[(u32, u64, u64)],
                     v: (u64, u64, u64), g17d, sig| {
             cmd::encode_sksm_kick_entry(
-                ke, 32, 2, ts, prev, pipe, deps, v.0, v.1, v.2, 32, 6, true, g17d, false, false,
-                sig, false,
+                ke, 32, 2, ts, prev, pipe, deps, v.0, v.1, v.2, 32, 6, true, g17d, sig, false,
             );
         };
         for (pipe, cls) in [(false, 1u64), (true, 2)] {
@@ -1561,13 +1569,14 @@ mod tests {
             let mut r = good; edit(&mut r);
             eqs!(dr(&r, &classic).err() => Some(EINVAL)); checks!(dr(&r, &m5).is_ok());
         }
-        /* Stock's tile buffers: 64 KiB on M5, 32 KiB on G16S and G15C,
+        /* Stock's tile buffers: 64 KiB on M5, 32 KiB on G16S, G15G and G15C,
          * 48 KiB on G15S, G16G, G16C and G17P. */
         for c in crate::chip::CHIPS.iter() {
             let want = if c.m5.is_some() && !c.is_g17p_silicon() {
                 65536
             } else if (c.is_sksm_v26b123() && c.gpu_variant == 'S' as u32)
                 || (c.is_classic() && !c.classic_layout().supports_render_scs)
+                || c.chip_id == 0x8122
             {
                 32768
             } else {
@@ -2029,6 +2038,7 @@ mod tests {
             lim,
         );
         for (id, takes, ctakes) in [
+            (0x8122, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x6030, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x8132, COMMON, AS_BUILD | NO_QUERY), (0x8140, COMMON, AS_BUILD | NO_QUERY),
             (0x6050, COMMON | WRITES | WHOLE, MATRIX | VISIBLE | NO_QUERY | ring::COST_MASK),
@@ -4804,6 +4814,7 @@ mod tests {
         let pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
         let max = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
         eqs!(pro.render_pairs() => 1, max.render_pairs() => 2,
+            ok!(chip::lookup_by_id(0x8122)).render_pairs() => 1,
             ok!(chip::lookup_by_id(0x6030)).render_pairs() => 1,
             rd(true, pro.render_pairs()) => 64, rd(true, 1) => queue::sksm_render_slots(true),
             rd(true, max.render_pairs()) => 32, rd(false, 1) => 32);
@@ -4811,7 +4822,7 @@ mod tests {
     }
     #[test]
     fn test_compute_ti_spill_launch_profile() {
-        for (id, spill) in [(0x6030, true), (0x8132, false), (0x8140, false)] {
+        for (id, spill) in [(0x8122, true), (0x6030, true), (0x8132, false), (0x8140, false)] {
             let p = abi::select_profile(ok!(chip::lookup_by_id(id)), core::ptr::null_mut());
             eqs!(p.compute_ti_spill_launch => spill);
         }
@@ -4821,7 +4832,7 @@ mod tests {
     }
     #[test]
     fn test_classic_fragment_attachments() {
-        for (id, classic) in [(0x8132, true), (0x6030, true), (0x8140, false)] {
+        for (id, classic) in [(0x8122, true), (0x8132, true), (0x6030, true), (0x8140, false)] {
             eqs!(ring::RenderLimits::of(ok!(chip::lookup_by_id(id))).attachments => classic);
         }
         let ranges = [(0x10_d700_0040u64, 0x10_d700_0040 + 0x7e_9000),
@@ -7279,7 +7290,7 @@ mod tests {
         for scs in [false, true] {
             cmd::encode_sksm_kick_entry(
                 &mut ke, 33, 2, 1, 0, true, &[], fw_va(0x10_0000), 0x70_0404_0000,
-                fw_va(0x20_0000), 32, 6, false, false, false, false, false, scs,
+                fw_va(0x20_0000), 32, 6, false, false, false, scs,
             );
             let s = u64::from(scs);
             eqs!(rd64(&ke, 0) >> 61 & 1 => s, rd64(&ke, 0x150) >> 43 => 39 + s);
@@ -7340,7 +7351,7 @@ mod tests {
         for s in crate::chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
             assert_eq!(ring::rt_tier(s), rt::Tier::M5); checks!(!ring::render_ray(s)); m5 += 1;
         }
-        assert_eq!(m5, 4);
+        assert_eq!(m5, 6);
     }
 
     #[test]
@@ -7383,7 +7394,7 @@ mod tests {
             for scs in [false, true] {
                 cmd::encode_sksm_kick_entry(
                     &mut ke, 32, 2, 1, 0, true, &[], fw_va(0x10_0000), 0x70_0404_0000,
-                    fw_va(0x20_0000), 32, 6, true, false, false, false, matrix_ops, scs,
+                    fw_va(0x20_0000), 32, 6, true, false, matrix_ops, scs,
                 );
                 let (h, s, mu) = (rd64(&ke, 0), u64::from(scs), u64::from(matrix_ops));
                 eqs!(h >> 61 & 1 => s, h >> 63 => mu, rd64(&ke, 0x150) >> 43 => 37 + 2 * (s + mu));
@@ -8064,6 +8075,166 @@ mod tests {
     }
 
     #[test]
+    fn test_t8122_g15g_initdata_and_mmio_invariants() {
+        use core::ptr::null_mut as nm;
+        let g15g = ok!(chip::lookup_by_id(0x8122));
+        let g15s = ok!(chip::lookup_by_id(0x6030));
+        let g15c = ok!(chip::lookup_by_id(0x6031));
+        let g16g = ok!(chip::lookup_by_id(0x8132));
+
+        /* G15G ClassicHandoff contract matches g16/hw.rs::t8122 (apple,m3-handoff-version v2)
+         * and validates 27.2.x structural segment layout (ascending 16 KiB-aligned kernel-half VAs). */
+        let h = ok!(g15g.classic_layout().handoff.as_ref());
+        let valid_vas = [
+            0xffff_fc00_0000_0000,
+            0xffff_fc00_0006_4000,
+            0xffff_fc00_0011_8000,
+        ];
+        eqs!(h.property => c"apple,m3-handoff-version",
+            g15g.classic_layout().main_core_slots => None,
+            g15g.classic_layout().supports_render_scs => true,
+            g15g.classic_fs_uma_ptc() => 0x9f_0040_0020);
+        checks!(
+            abi::validate_classic_handoff(h, 2, [27, 2, 0], valid_vas, [0x1, 0x10, 0x0]),
+            abi::validate_classic_handoff(
+                h,
+                2,
+                [27, 2, 1],
+                [0xffff_fc00_0000_4000, 0xffff_fc00_0008_0000, 0xffff_fc00_0020_0000],
+                h.seg_flags,
+            ),
+            !abi::validate_classic_handoff(h, 2, [14, 8, 3], valid_vas, h.seg_flags),
+            !abi::validate_classic_handoff(h, 1, [27, 2, 0], valid_vas, h.seg_flags),
+            !abi::validate_classic_handoff(
+                h,
+                2,
+                [27, 2, 0],
+                [valid_vas[0] + 0x1000, valid_vas[1], valid_vas[2]],
+                h.seg_flags,
+            ),
+            !abi::validate_classic_handoff(
+                h,
+                2,
+                [27, 2, 0],
+                [valid_vas[1], valid_vas[0], valid_vas[2]],
+                h.seg_flags,
+            ),
+            !abi::validate_classic_handoff(
+                h,
+                2,
+                [27, 2, 0],
+                [0x1_0000_0000, valid_vas[1], valid_vas[2]],
+                h.seg_flags,
+            ),
+            !abi::validate_classic_handoff(h, 2, [27, 2, 0], valid_vas, [0x1, 0x20, 0x0]),
+        );
+
+        /* MMIO_PROFILE_G15G: 16 windows, zero overlap with empty_rw_mask, exact regmap entries. */
+        eqs!(g15g.mmio.windows.len() => 16, g15g.mmio.max_slots => 60);
+        let mut seen = 0u64;
+        for w in g15g.mmio.windows {
+            checks!(w.slot < g15g.mmio.max_slots);
+            let bit = 1u64 << w.slot;
+            eqs!(seen & bit => 0, g15g.mmio.empty_rw_mask & bit => 0);
+            seen |= bit;
+        }
+        let esz = core::mem::size_of::<abi::FwRegmapEntry>();
+        let mut hw = kbuf!(0x2000);
+        initdata::populate_mmio_regmap(g15g, g15g.default_sgx_phys, None, &mut hw);
+        let s = |slot: usize| 0x640 + slot * esz;
+        check_words!(rd64, &hw;
+            s(0) => 0x2_d101_4000, s(3) => 0x2_201c_4000, s(12) => 0x3_1145_c000,
+            s(17) => 0x2_9000_0000, s(33) => 0x2_90d5_0000, s(40) => 0x2_90e0_0000,
+            s(45) => 0x2_90e1_c000,
+        );
+        check_words!(rd32, &hw;
+            s(3) + 0x10 => 0x30000, s(3) + 0x14 => 0x18000,
+            s(10) + 0x20 => 0, s(14) + 0x20 => 0, s(33) + 0x20 => 2,
+            s(2) + 0x20 => 2, s(5) + 0x20 => 2, s(35) + 0x20 => 2,
+            s(38) + 0x20 => 2, s(42) + 0x20 => 2, s(46) + 0x20 => 2, s(48) + 0x20 => 2,
+        );
+
+        let build = |spec: &'static chip::ChipSpec| {
+            let (prof, opp) =
+                (abi::select_profile(spec, nm()), chip::OppTable::load(nm(), false, 720));
+            let e = initdata::FwBuf::empty;
+            let mk = |v: &mut KVVec<u8>, gpu_va| initdata::FwBuf {
+                cpu: v.as_mut_ptr(), pages_ptr: core::ptr::null(), nr_pages: 0, gpu_va,
+                size: v.len(),
+            };
+            let vb = |gpu_va| initdata::FwBuf { gpu_va, ..e() };
+            let (mut root, mut bundle) = (wire_buf(prof.initdata_root_size), wire_buf(0x8000));
+            let mut priv_c = wire_buf(initdata::CLASSIC_PRIV_CLUSTER_SIZE);
+            let (mut hwdata_b, mut policy) =
+                (wire_buf(spec.classic_layout().power_alloc_bytes), wire_buf(0x4000));
+            let (bva, pva) = (fw_va(0x12_c000), fw_va(0x13_8000));
+            let log_buf = initdata::FwBuf {
+                gpu_va: fw_va(0x11_8000), size: initdata::CLASSIC_LOG_BUF_SIZE, ..e()
+            };
+            let mut data = initdata::InitData {
+                profile: prof, root: mk(&mut root, fw_va(0x10_0000)),
+                region_a: vb(fw_va(0x10_8000)), fwctl: vb(fw_va(0x11_0000)), log_buf,
+                bundle: mk(&mut bundle, bva), priv_cluster: mk(&mut priv_c, pva),
+                hwdata_b: mk(&mut hwdata_b, fw_va(0x23_c000)),
+                policy: mk(&mut policy, fw_va(0x24_8000)),
+                qos: e(), zero_page: e(), pb_desc: e(), page_pool_desc: e(), comp_ring0: e(),
+                comp_ring1: e(), lower_uma: vb(fw_va(0x25_0000)),
+                lower_param: vb(fw_va(0x25_c000)),
+                pri_ctrl_state: nm(), sec_ctrl_state: nm(), pri_devctl_ring: nm(),
+                sec_devctl_ring: nm(), event_state: nm(), event_ring: nm(),
+                sec_event_state: nm(), sec_event_ring: nm(), work_states: [nm(); 12],
+                work_rings: [nm(); 12], ready_ctrl_word: nm(), pri_devctl_prod: 0,
+            };
+            initdata::populate_classic_bundle(spec, 0, None, &opp, 10, &mut data);
+            (root, bundle, policy, hwdata_b, pva, opp.count as u32)
+        };
+
+        /* G15G: G15 root version + globals +5 + G15G power words, StateBlock TX + Standard13. */
+        let (root, bundle, glob, pwr, pva, opp_cnt) = build(g15g);
+        eqs!(rd64(&root, 0) => abi::ROOT_VER_CLASSIC_G15_27_2);
+        let rt = 0x3000usize;
+        check_words!(rd64, &bundle;
+            rt + 0x008 => 0, rt + 0x018 => initdata::FW_SCRATCH_VA_42BIT,
+            rt + 0x020 => pva + 0x400, rt + 0x028 => pva + 0x410,
+            rt + 0x030 => pva + 0x420, rt + 0x038 => pva + 0x31000,
+            rt + 0x1a0 => pva, rt + 0x1a8 => pva + 0x10,
+            rt + 0x1b0 => pva + 0x20, rt + 0x1b8 => pva + 0x1000,
+        );
+        check_words!(rd32, &bundle; 0x277e => 1, 0x275c => 0, 0x2786 => 0, 0x278a => 0);
+        /* G15 globals +5 shift at 0xe28 => 0xe2d = 3; no G15S 0xe31 policy word. */
+        check_words!(rd32, &glob; 0x0e2d => 3, 0x0e31 => 0, 0x09bc => 2, 0x09c0 => 40);
+        check_words!(rd32, &pwr; 0x2f34 => 1, 0x6ac8 => 1, 0x62b4 => opp_cnt);
+        eqs!(cmd::classic_cluster_meta_capacity(1) => 0);
+
+        /* G15S regression check: RingHeader TX + split scratch + G15S policy, no G15G words. */
+        let (root_s, bundle_s, glob_s, pwr_s, pva_s, _) = build(g15s);
+        eqs!(rd64(&root_s, 0) => abi::ROOT_VER_CLASSIC_G15_27_2);
+        check_words!(rd64, &bundle_s;
+            rt + 0x018 => initdata::FW_SCRATCH_VA_42BIT + 0x12068,
+            rt + 0x028 => pva_s + 0x408, rt + 0x030 => pva_s + 0x31000,
+            rt + 0x038 => pva_s + 0x31008, rt + 0x1a8 => pva_s + 0x08,
+        );
+        checks!(rd64(&bundle_s, rt + 0x008) != 0);
+        check_words!(rd32, &bundle_s; 0x275c => 1, 0x2786 => 1, 0x278a => 1);
+        check_words!(rd32, &glob_s; 0x0e2d => 3, 0x0e31 => 1);
+        check_words!(rd32, &pwr_s; 0x2f34 => 0, 0x6ac8 => 0, 0x62b4 => 0);
+
+        /* G15C regression check: G15C root version + RingHeader TX + +0x408 shift, no G15G words. */
+        let (root_c, bundle_c, glob_c, pwr_c, pva_c, _) = build(g15c);
+        eqs!(rd64(&root_c, 0) => abi::ROOT_VER_CLASSIC_G15C_27_2);
+        checks!(g15c.has_classic_ring_header_tx());
+        check_words!(rd64, &bundle_c; rt + 0x028 => pva_c + 0x408, rt + 0x1a8 => pva_c + 0x08);
+        check_words!(rd32, &glob_c; 0x0e2d + 0x408 => 3, 0x0e31 + 0x408 => 1);
+        check_words!(rd32, &pwr_c; 0x2f34 => 0, 0x6ac8 => 0, 0x62b4 => 0);
+
+        /* G16G regression check: G16G root version + globals +4, no G15G words. */
+        let (root_4, _, glob_4, pwr_4, _, _) = build(g16g);
+        eqs!(rd64(&root_4, 0) => abi::ROOT_VER_CLASSIC_G16G_27_2);
+        check_words!(rd32, &glob_4; 0x0e2c => 3, 0x0e31 => 0);
+        check_words!(rd32, &pwr_4; 0x2f34 => 0, 0x6ac8 => 0, 0x62b4 => 0);
+    }
+
+    #[test]
     fn test_abandoned_vm_eviction_policy() {
         for (classic, rel, quar, qs, want) in [
             (false, true, true, 0, true), (false, false, true, 0, false),
@@ -8094,8 +8265,13 @@ mod tests {
         let mut classic = *ok!(chip::lookup_by_id(0x8132));
         let mut dual = *ok!(chip::lookup_by_id(0x8140));
         classic.chip_id = 0; dual.chip_id = 0;
+        let t6030 = ok!(chip::lookup_by_id(0x6030));
         checks!(sleep::supported(&classic), sleep::supported(&dual),
-                !sleep::supported(ok!(chip::lookup_by_id(0x6030))));
+                !sleep::supported(ok!(chip::lookup_by_id(0x8122))),
+                sleep::supported(t6030));
+        let mut t6030_no_sram = *t6030;
+        t6030_no_sram.sleep_sram = None;
+        checks!(!sleep::supported(&t6030_no_sram));
         classic.flags |= CHIP_F_DUAL_ASC; checks!(!sleep::supported(&classic));
         classic.flags &= !(CHIP_F_DUAL_ASC | CHIP_F_AXI2AF); checks!(!sleep::supported(&classic));
         for flag in [CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE] {
@@ -8327,9 +8503,30 @@ mod tests {
     fn test_stage_c_classic_live_client_s2r() {
         use sleep::{CompleteAction as CA, PrepareAction as PA, StageAController as Ctl};
         use sleep::{StageAQuiescence as Q, StageAState as St};
+        let t6030 = ok!(chip::lookup_by_id(0x6030));
         checks!(sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8132))),
                 sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8140))),
-                !sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6030))));
+                !sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8122))),
+                sleep::live_clients_supported(t6030),
+                sleep::mmio_supported(t6030, (regs::ASC_CPU_STATUS + 4) as u64, 0x100_0000),
+                !sleep::mmio_supported(t6030, (regs::ASC_CPU_STATUS + 4) as u64, 0xd7_fff8));
+        /* Prepare-stop S2R: SRAM save/partial-restore, genpd not held, abort triggers restart. */
+        let sram = ok!(t6030.sleep_sram);
+        let mut mem = [0u64; 4];
+        let small = chip::SleepSram { offset: 0x10, save_len: 32, restore_len: 16 };
+        let snap = ok!(sleep::SramSnapshot::save(0x40, small, |off| (off as u64) + 1));
+        ok!(snap.restore(0x40, small, |off, val| mem[(off - 0x10) / 8] = val));
+        eqs!(mem => [0x11, 0x19, 0, 0]);
+        checks!(sram.is_valid(0x100_0000), !sram.is_valid(0xd7_fff8));
+        let mut pctl = Ctl::new();
+        let live_q = Q { open_files: 2, live_vms: 1, healthy: true, ..Default::default() };
+        eqs!(pctl.begin_prepare_live(true, live_q, 9, true)
+                 => Ok(PA::ArmCommitStop { generation: 1 }));
+        checks!(!pctl.holds_genpd_noirq_for(true, true), pctl.holds_genpd_noirq_for(false, true));
+        assert_eq!(pctl.on_complete_for(true, true, false, 9, false, true),
+                   CA::WarmRestart { generation: 1 });
+        pctl.finish_restart(true);
+        eqs!(pctl.state() => St::Running, pctl.restart_count() => 1);
         for s in chip::CHIPS.iter().filter(|s| s.hal_gen >= 300) {
             checks!(!sleep::live_clients_supported(s));
         }
@@ -8630,34 +8827,47 @@ mod tests {
         let spec = ok!(chip::lookup_by_id(0x6031));
         let cl = spec.classic_layout();
 
-        /* Handoff contract accepts 27.2 G15C and rejects pre-27.2 or mismatched segment VAs. */
+        /* Handoff contract accepts 27.2.x G15C with ascending 16 KiB-aligned kernel-half VAs
+         * and rejects pre-27.2, wrong version, misaligned/non-ascending/low VAs, or wrong flags. */
         let h = ok!(cl.handoff.as_ref());
+        let valid_vas = [
+            0xffff_fc00_0000_0000,
+            0xffff_fc00_0006_0000,
+            0xffff_fc00_0018_c000,
+        ];
         assert_eq!(h.property, c"apple,g16-handoff-version");
+        assert!(abi::validate_classic_handoff(h, 2, [27, 2, 0], valid_vas, [0x1, 0x10, 0x0]));
         assert!(abi::validate_classic_handoff(
             h,
             2,
+            [27, 2, 1],
+            [0xffff_fc00_0000_4000, 0xffff_fc00_0008_0000, 0xffff_fc00_0020_0000],
+            h.seg_flags
+        ));
+        assert!(!abi::validate_classic_handoff(h, 2, [14, 8, 3], valid_vas, h.seg_flags));
+        assert!(!abi::validate_classic_handoff(h, 1, [27, 2, 0], valid_vas, h.seg_flags));
+        assert!(!abi::validate_classic_handoff(
+            h,
+            2,
             [27, 2, 0],
-            [
-                0xffff_fc00_0000_0000,
-                0xffff_fc00_0006_0000,
-                0xffff_fc00_0018_c000,
-            ],
-            [0x1, 0x10, 0x0]
+            [valid_vas[0] + 0x1000, valid_vas[1], valid_vas[2]],
+            h.seg_flags
         ));
         assert!(!abi::validate_classic_handoff(
             h,
             2,
-            [14, 8, 3],
-            h.seg_vas,
+            [27, 2, 0],
+            [valid_vas[1], valid_vas[0], valid_vas[2]],
             h.seg_flags
         ));
         assert!(!abi::validate_classic_handoff(
             h,
-            1,
-            h.compat,
-            h.seg_vas,
+            2,
+            [27, 2, 0],
+            [0x1_0000_0000, valid_vas[1], valid_vas[2]],
             h.seg_flags
         ));
+        assert!(!abi::validate_classic_handoff(h, 2, [27, 2, 0], valid_vas, [0x1, 0x20, 0x0]));
 
         /* Compute command encoding uses G15C preempt tail (0x2980), 512 KiB context-store offsets,
          * PTC (0x60_0040_0020), and DUPM (0x3c0_0000_0140). */
@@ -8996,7 +9206,7 @@ mod tests {
             put_pod(&mut buf, off, r);
             ring::decode_packet(buf.get(..hsz + rsz).ok_or(EFAULT)?, lim, None).map(|_| ())
         };
-        /* Classic G15S and G16G advertise and admit depth-only ZLS control bit 0. */
+        /* Classic G15S, G15C and G16G advertise and admit depth-only ZLS control bit 0. */
         let zls_bit = u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
         let prior_bits =
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
@@ -9007,7 +9217,7 @@ mod tests {
                 | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT);
         eqs!(zls_bit => 1u64 << 21, zls_bit & prior_bits => 0);
         for spec in &chip::CHIPS {
-            let want = spec.is_classic();
+            let want = matches!(spec.chip_id, 0x6030 | 0x6031 | 0x8132);
             eqs!(
                 spec.supports_zls_depth_only() => want,
                 ring::RenderLimits::of(spec).zls_depth_only => want,
@@ -9122,7 +9332,11 @@ mod tests {
             },
             None,
         );
-        assert_eq!(rows.loader, Ok(13));
+        assert_eq!(rows.loader, Ok(10));
+        assert_eq!(
+            chip::m5_operand_for(1, true),
+            chip::M5Operand { bank: 0x9000, tail: 0x13000, size: 0x14000 }
+        );
         assert_eq!(rows.states[0].1[0], 125);
         assert_eq!(rows.states[0].2[0], 765);
         assert_eq!(rows.states[1].1[0], 610);
@@ -9304,9 +9518,8 @@ mod tests {
             resource_policy: resources::G17P_DEFAULT_RESOURCE_POLICY,
             channel_index: 0,
             g17d: false,
-            j813_forms: true,
+            j813: true,
             g17p_regs: true,
-            common26_tail: true,
             ray: rt::ComputeRay::default(),
         };
         cmd::encode_sksm_compute_m5(&mut cd, &cargs);
@@ -9314,7 +9527,7 @@ mod tests {
         assert_eq!(rd64(&cd, 0xfb2), cargs.free_list_control_va);
         assert_eq!(rd64(&cd, 0xfb2 + 0x21), 0x0400_0000_0000_0002);
         let mut ke = [0u8; 0x200];
-        cmd::encode_sksm_kick_entry(
+        cmd::encode_sksm_kick_entry_for(
             &mut ke, 32, 2, 1, 0, true, &[], 0xffff_fc20_0010_0000, 0x70_0404_0000,
             0xffff_fc20_0020_0000, 32, 6, true, false, true, true, false, false,
         );
@@ -9394,9 +9607,8 @@ mod tests {
             render_channel: 0,
             fs_aux_control: 3,
             g17d: false,
-            j813_forms: true,
+            j813: true,
             g17p_regs: true,
-            common26_tail: true,
             mesh_class: resources::MESH_CLASS_NONE,
             mesh_storage: 0,
             ray: [rt::StageRay::default(); 2],
@@ -9599,5 +9811,292 @@ mod tests {
             matches!(ts_barrier(true, &[None]), TsBarrier::Clear),
         );
         slot.abort_all(ECANCELED);
+    }
+
+    #[test]
+    fn test_t8142_g17g_j813_j704() {
+        let (j813, j704) = (chip::select_t8142(false), chip::select_t8142(true));
+        let by_id = ok!(chip::lookup_by_id(0x8142));
+        checks!(
+            core::ptr::eq(by_id, j813),
+            j813.is_m5_family(), j704.is_m5_family(),
+            j813.is_j813_forms(), j704.is_j813_forms(),
+            !j813.has_sksm_gtp_slices(), !j704.has_sksm_gtp_slices(),
+            j813.firmware_cross_waits(), j813.firmware_render_cross_waits(),
+            j704.firmware_cross_waits(), j704.firmware_render_cross_waits(),
+            !ok!(chip::lookup_by_id(0x6050)).is_j813_forms(),
+            !ok!(chip::lookup_by_id(0x8140)).is_j813_forms(),
+            core::ptr::eq(ok!(j813.m5), &chip::M5_J813),
+            core::ptr::eq(ok!(j704.m5), &chip::M5_J704),
+        );
+        eqs!(
+            (j813.chip_id, j813.gpu_variant, j813.max_power_budget, j813.aon_ptd_records.len())
+                => (0x8142, 'G' as u32, 24_240, 1),
+            (j704.chip_id, j704.gpu_variant, j704.max_power_budget, j704.aon_ptd_records.len())
+                => (0x8142, 'G' as u32, 38_110, 4),
+            (j813.render_pairs(), j813.compute_channels()) => (1, 1),
+            chip::m5_operand(1) => chip::M5Operand { bank: 0xf000, tail: 0x1f000, size: 0x20000 },
+            abi::root_version_word(j813, &abi::PROFILE_HAL300_27_0) => abi::ROOT_VER_COMMON26_27_0,
+            abi::root_version_word(j704, &abi::PROFILE_HAL300_27_2) => abi::ROOT_VER_COMMON26_27_2,
+            abi::root_version_word(ok!(chip::lookup_by_id(0x6050)), &abi::PROFILE_HAL300_27_0)
+                => abi::ROOT_VER_HAL300_27_0,
+            abi::root_version_word(ok!(chip::lookup_by_id(0x8140)), &abi::PROFILE_HAL300_27_0)
+                => abi::ROOT_VER_HAL200_26_6,
+        );
+
+        /* Pool geometry (2 MiB blocks, 0x8_0000 dir entries, 0x40 freelist stride) & 1x10 policy. */
+        for b in [&chip::M5_J813, &chip::M5_J704] {
+            eqs!(b.block_bytes() => 0x20_0000, b.dir_entries() => 0x8_0000);
+            let geo = ok!(resources::PoolGeometry::g17s(b, 8));
+            let lay = queue::SksmPoolLayout::m5_with_blocks(b, false, 0x70_0410_0000, 8);
+            eqs!(lay.total => ok!(geo.backing_bytes()), lay.blocks => 8, lay.blk_bytes => 0x20_0000);
+            checks!(resources::M5Policy::new(b, &[0x3ff], 10).is_ok());
+        }
+        let mut fl = [0u8; 0x100];
+        cmd::encode_sksm_freelist_j813(
+            &mut fl, 1, 0x10_0200_0000, 0x10_0210_0000, 0x10_0220_0000, 8, 0x8_0000, 0x20_0000,
+            false,
+        );
+        check_words!(rd32, &fl;
+            0x00 => 3, 0x08 => 1, 0x10 => 1, 0x1c => 0x8_0000, 0x24 => 0x1000, 0x2c => 0x1000,
+            0x48 => 64, 0x54 => 0, 0x5c => 1, 0x60 => 1,
+        );
+        check_words!(rd64, &fl;
+            0x14 => 0x10_0200_0000, 0x30 => 0x10_0210_0000, 0x4c => 0x10_0220_0000,
+        );
+        cmd::encode_sksm_freelist_j813(
+            &mut fl, 2, 0x10_0200_0000, 0x10_0210_0000, 0x10_0220_0000, 8, 0x8_0000, 0x20_0000,
+            true,
+        );
+        check_words!(rd32, &fl; 0x00 => 1, 0x08 => 2, 0x5c => 0, 0x60 => 2);
+
+        /* Loader OPP validation: 13 rows on J813 (12 active), 14 rows on J704 (13 active). */
+        let j813_tbl = ok!(chip::M5_J813.perf_states);
+        let (mut hz13, mut core13, mut sram13) = (
+            [0u64; 13], [[0u32; chip::M5_PERF_TABLES]; 13], [[0u32; chip::M5_PERF_TABLES]; 13],
+        );
+        for i in 0..13 {
+            hz13[i] = u64::from(j813_tbl[i].0) * 1_000_000;
+            core13[i][0] = j813_tbl[i].1[0] * 1000;
+            sram13[i][0] = j813_tbl[i].2[0] * 1000;
+        }
+        core13[5][0] += 5_000;
+        let cells13 = [1u32; 13];
+        eqs!(
+            ok!(m5_board_rows(&chip::M5_J813, 0, &hz13, &core13, &sram13, &cells13, None)).loader
+                => Ok(1),
+            ok!(m5_board_rows(&chip::M5_J704, 0, &hz13, &core13, &sram13, &cells13, None)).loader
+                => Err(chip::LoaderOppError::Shape),
+        );
+
+        /* Common26 initdata bundle (27.0 & 27.2) on both J813 and J704. */
+        let (bva, pva, ra_va, ks_va) = (
+            0xffff_fc20_0020_0000u64, 0xffff_fc20_0030_0000u64,
+            0xffff_fc20_0010_0000u64, 0xffff_fc20_0050_0000u64,
+        );
+        use core::ptr::null_mut as nul;
+        let opp = chip::OppTable::load(nul(), false, 720);
+        let mk = |v: &mut KVVec<u8>, gpu_va: u64| initdata::FwBuf {
+            cpu: v.as_mut_ptr(), pages_ptr: core::ptr::null(), nr_pages: 0, gpu_va, size: v.len(),
+        };
+        let empty = initdata::FwBuf::empty;
+        let va = |gpu_va| initdata::FwBuf { gpu_va, ..empty() };
+        let run_bundle = |spec: &'static chip::ChipSpec, prof: &'static abi::AbiProfile| {
+            let topo = chip::Topology::discover(spec, nul(), 0, false);
+            let (mut root, mut reg_a, mut bundle, mut priv_c, mut policy) = (
+                wire_buf(0xc000), wire_buf(0x4000), wire_buf(0x34000),
+                wire_buf(0x180000), wire_buf(0x4000),
+            );
+            let mut data = initdata::InitData {
+                profile: prof, root: mk(&mut root, 0xffff_fc20_0000_0000),
+                region_a: mk(&mut reg_a, ra_va), fwctl: va(0xffff_fc20_0011_8000),
+                log_buf: empty(), bundle: mk(&mut bundle, bva), priv_cluster: mk(&mut priv_c, pva),
+                hwdata_b: empty(), policy: mk(&mut policy, 0xffff_fc20_0012_0000),
+                qos: va(0xffff_fc20_0051_0000), zero_page: va(0xffff_fc20_0052_0000),
+                pb_desc: empty(), page_pool_desc: empty(), comp_ring0: va(0xffff_fc20_0060_0000),
+                comp_ring1: empty(), lower_uma: va(ks_va), lower_param: empty(),
+                pri_ctrl_state: nul(), sec_ctrl_state: nul(), pri_devctl_ring: nul(),
+                sec_devctl_ring: nul(), event_state: nul(), event_ring: nul(),
+                sec_event_state: nul(), sec_event_ring: nul(), work_states: [nul(); 12],
+                work_rings: [nul(); 12], ready_ctrl_word: nul(), pri_devctl_prod: 0,
+            };
+            initdata::populate_sksm_bundle(spec, &topo, None, &opp, &mut data);
+            (root, bundle, priv_c, policy, reg_a)
+        };
+        let (r0, b0, p0, c0, a0) = run_bundle(j813, &abi::PROFILE_HAL300_27_0);
+        check_words!(rd64, &r0;
+            0x00 => abi::ROOT_VER_COMMON26_27_0,
+            0x18 => bva + 0x1f4c0, 0xa8 => pva + 0x00f180,
+            0x8018 => bva + 0x23980, 0x80a8 => pva + 0x0c3440,
+            0x80b8 => pva + 0x00ea80, 0x80c0 => pva + 0x177740,
+        );
+        check_words!(rd32, &b0;
+            0x2684 => 8, 0x26a8 => 0x18_0000, 0x2714 => 0x96, 0x2728 => 1, 0x2730 => 256,
+            0x5380 + 0x64e0 => j813.aon_ptd_records[0][0],
+        );
+        check_words!(rd64, &b0;
+            0x2734 => 0x72_0184_8000,
+            0x27d4 => ks_va,
+            0x5380 + 0x3d30 => pva + 0x1777c0,
+            0x5380 + 0x64d8 => ra_va + 0x2000,
+        );
+        check_words!(rd32, &p0; 0x00ea80 + 0x6c4 => 1);
+        check_words!(rd32, &c0; 0x038 => 1, 0x9b0 => 0x200, 0x9dc => 50, 0xe0c => 250);
+        check_words!(rd32, &a0; 0x2000 => j813.aon_ptd_records[0][0]);
+
+        let (r2, b2, p2, c2, a2) = run_bundle(j704, &abi::PROFILE_HAL300_27_2);
+        check_words!(rd64, &r2; 0x00 => abi::ROOT_VER_COMMON26_27_2);
+        check_words!(rd32, &b2;
+            0x5380 + 0x2f28 => 5000, 0x5380 + 0x22b0 => 0x44a2_8000, 0x5380 + 0x22b4 => 1620,
+            0x5380 + 0x64f8 => j704.aon_ptd_records[0][0],
+        );
+        check_words!(rd64, &b2;
+            0x5380 + 0x3d30 => 0, 0x5380 + 0x3d48 => pva + 0x1777c0,
+            0x5380 + 0x64d8 => 0, 0x5380 + 0x64f0 => ra_va + 0x2000,
+        );
+        check_words!(rd32, &p2; 0x00ea80 + 0x5b8 => 5000, 0x00ea80 + 0x6cc => 1);
+        check_words!(rd32, &c2;
+            0x088 => 38_110, 0x08c => 1300, 0x090 => 1300, 0x09c => 1300,
+            0x9dc => 50, 0xe0c => 250,
+        );
+        check_words!(rd32, &a2; 0x2000 => j704.aon_ptd_records[0][0]);
+
+        /* J813 compute descriptor + kick entry. */
+        let mut cd = kbuf!(0x1000);
+        let cargs = cmd::SksmComputeArgs {
+            num_clusters: 1, kick_count: 3, j813: true,
+            resource_control: 0x0104_054b, ..compute_args()
+        };
+        cmd::encode_sksm_compute_m5(&mut cd, &cargs);
+        let reg_val = |d: &[u8], reg: u32| {
+            (0..rd32(d, 0x748) as usize).map(|i| 0x40 + i * 12)
+                .find(|&o| rd32(d, o) == reg).map(|o| rd64(d, o + 4))
+        };
+        let (pre, op) = (cargs.preempt_gva, cargs.operand_gva);
+        for (r, v) in [
+            (0x1a4d0, pre + 0x1480), (0x1a458, 0x14c0_8a60), (0x1a540, 0x0000_0001_0000_0001),
+            (0x0a5c9, op + 0xf000), (0x140a8, op + 0x1f000), (0x0d4a1, 0x0104_054b),
+        ] { eqs!(reg_val(&cd, r) => Some(v)); }
+        check_words!(rd64, &cd;
+            0x004 => 4, 0xfb2 => cargs.free_list_control_va,
+            0xfcb => cargs.usage_fw_va, 0xfd3 => 0x0400_0000_0000_0002,
+        );
+        check_words!(rd32, &cd; 0xf70 => 3, 0xf20 => 1);
+        eqs!(cd[0xfbd] => 0x55, cd[0xfbe] => 0x01, cd[0xfc5] => 0x85);
+        let mut ke = [0u8; 0x200];
+        cmd::encode_sksm_kick_entry_for(
+            &mut ke, 32, 2, 9, 8, true, &[], 0xffff_fc20_0010_0000, 0x70_0404_0000,
+            0xffff_fc20_0020_0000, 32, 6, true, false, true, false, false, false,
+        );
+        check_words!(rd64, &ke; 0x130 => 1u64 << 6, 0x180 => 1);
+
+        /* J813 render descriptor (TA 0x1748/0x1740, no GTP/0x160a8, common26 +6 tail) & template. */
+        let rpkt = uapi::drm_aurora_pkt_render {
+            width_px: 1280, height_px: 720, layers: 1, samples: 1,
+            utile_width_px: 32, utile_height_px: 32, sample_size_bytes: 16,
+            vdm_ctrl_stream_base: 0x10_1000_0000, isp_scissor_base: 0x10_1000_1000,
+            ..Default::default()
+        };
+        let (mut ta, mut fs) = (kbuf!(template::TA_BYTES), kbuf!(template::FRAGMENT_BYTES));
+        let rargs = cmd::SksmRenderArgs {
+            num_clusters: 1, j813: true, fs_aux_control: 3, ..render_args(&rpkt)
+        };
+        cmd::encode_sksm_render_m5(&mut ta, &mut fs, &rargs);
+        let ta_regs = descriptor_regs(&ta, 0x60, rd32(&ta, 0x768) as usize);
+        let fs_regs = descriptor_regs(&fs, 0xa0, rd32(&fs, 0x7a8) as usize);
+        checks!(
+            ta_regs.first() == Some(&(0x1748, 1)),
+            ta_regs.iter().any(|&(r, v)| r == 0x1740 && v == 1),
+            ta_regs.iter().all(|&(r, _)| r != 0x1c041 && r != 0x1c890),
+            fs_regs.iter().all(|&(r, _)| r != 0x160a8),
+            fs_regs.iter().all(|&(r, v)| r != 0x0a741 || v == 0),
+            ta[0x92e..0x934] == [0; 6],
+            fs[0x21c8..0x21ce] == [0; 6],
+        );
+        check_words!(rd64, &ta; 0x934 => rargs.fl_ctrl_va, 0x945 => rargs.ta_usage_fw_va);
+        check_words!(rd64, &fs; 0x21ce => rargs.fl_ctrl_va, 0x21df => rargs.fs_usage_fw_va);
+        let mut tpl = ok!(template::TemplateSlot::new());
+        let (mut ta_t, mut fs_t) = (kbuf!(template::TA_BYTES), kbuf!(template::FRAGMENT_BYTES));
+        let _ = template::encode(
+            ok!(ta_t.as_mut_slice().try_into()), ok!(fs_t.as_mut_slice().try_into()), 0, &rargs,
+            &mut tpl,
+        );
+        let rargs2 = cmd::SksmRenderArgs {
+            ordinal: 1, ta_kick_ts: 0x101, fs_kick_ts: 0x101, stamp_val: 0x101, ..rargs
+        };
+        let (mut ta_f2, mut fs_f2) = (kbuf!(template::TA_BYTES), kbuf!(template::FRAGMENT_BYTES));
+        cmd::encode_sksm_render_m5(&mut ta_f2, &mut fs_f2, &rargs2);
+        let (mut ta_t2, mut fs_t2) = (kbuf!(template::TA_BYTES), kbuf!(template::FRAGMENT_BYTES));
+        let (_, path) = template::encode(
+            ok!(ta_t2.as_mut_slice().try_into()), ok!(fs_t2.as_mut_slice().try_into()), 1, &rargs2,
+            &mut tpl,
+        );
+        eqs!(path => template::Path::Verified);
+        checks!(ta_t2[..] == ta_f2[..], fs_t2[..] == fs_f2[..]);
+
+        /* /chosen/asahi,os-fw-version fallback parsing + HAL300 profile mapping. */
+        eqs!(
+            abi::parse_os_fw_version(b"27.2") => Some([27, 2, 0]),
+            abi::parse_os_fw_version(b"27.2\0trailing") => Some([27, 2, 0]),
+            abi::parse_os_fw_version(b"27.0") => Some([27, 0, 0]),
+            abi::parse_os_fw_version(b"27.3.1") => Some([27, 3, 1]),
+            abi::parse_os_fw_version(b"26.6.2\0") => Some([26, 6, 2]),
+            abi::parse_os_fw_version(b"") => None,
+            abi::parse_os_fw_version(b"\0") => None,
+            abi::parse_os_fw_version(b"27") => None,
+            abi::parse_os_fw_version(b"27.") => None,
+            abi::parse_os_fw_version(b".2") => None,
+            abi::parse_os_fw_version(b"27..2") => None,
+            abi::parse_os_fw_version(b"27.2.0.1") => None,
+            abi::parse_os_fw_version(b"27.2a") => None,
+            abi::parse_os_fw_version(b"12345.0") => None,
+        );
+        eqs!(
+            abi::hal300_profile_for_version([27, 0, 0]).abi_id => abi::FwAbiId::V27_0,
+            abi::hal300_profile_for_version([27, 1, 0]).abi_id => abi::FwAbiId::V27_0,
+            abi::hal300_profile_for_version([27, 2, 0]).abi_id => abi::FwAbiId::V27_2,
+            abi::hal300_profile_for_version([27, 3, 0]).abi_id => abi::FwAbiId::V27_3,
+            abi::hal300_profile_for_version([28, 0, 0]).abi_id => abi::FwAbiId::V27_3,
+        );
+
+        /* T8142 defers EP_FIRMWARE/EP_DOORBELL start until after EP_CRASHLOG buffer publication. */
+        checks!(
+            fw::sksm_j813_defer_eps(j813),
+            fw::sksm_j813_defer_eps(j704),
+            !fw::sksm_j813_defer_eps(ok!(chip::lookup_by_id(0x6050))),
+            !fw::sksm_j813_defer_eps(ok!(chip::lookup_by_id(0x8140))),
+        );
+
+        /* T8142/J813 renders share the M5 work ring, ring pipe 0, and omit steady config reloads. */
+        checks!(
+            queue::sksm_render_uses_shared_work_ring(true),
+            !queue::sksm_render_uses_shared_work_ring(false),
+            queue::sksm_render_cfg_identity_update(true, false),
+            queue::sksm_render_cfg_identity_update(false, true),
+            !queue::sksm_render_cfg_identity_update(false, false),
+        );
+        eqs!(
+            queue::sksm_render_doorbell_dm(true, true) => 0,
+            queue::sksm_render_doorbell_dm(true, false) => 2,
+            queue::sksm_render_doorbell_dm(false, false) => 0,
+        );
+        let mut cfg_first = [0u8; 0xc0];
+        cmd::encode_sksm_queue_config(
+            &mut cfg_first, 0x70_0400_0000, 0xffff_fc20_0001_0000, 32, true, 0, 1, 0, 2,
+            0xffff_fc20_0002_0000, 1, 0, 0xffff_fc20_0003_0000, 0, true, 1234, 0, u64::MAX,
+            u32::MAX, u32::MAX, Some(0x01_0000_0000_0042), true,
+        );
+        let mut cfg_steady = [0u8; 0xc0];
+        cmd::encode_sksm_queue_config(
+            &mut cfg_steady, 0x70_0400_0000, 0xffff_fc20_0001_0000, 32, false, 0, 1, 0, 2,
+            0xffff_fc20_0002_0000, 1, 0, 0xffff_fc20_0003_0000, 0, false, 1234, 0, u64::MAX,
+            u32::MAX, u32::MAX, None, false,
+        );
+        check_words!(rd16, &cfg_first; 0x1a => 1, 0x62 => 1);
+        check_words!(rd32, &cfg_first; 0x26 => 1, 0x52 => 1);
+        check_words!(rd64, &cfg_first; 0x2a => 0x01_0000_0000_0042);
+        check_words!(rd16, &cfg_steady; 0x1a => 0, 0x62 => 0);
+        check_words!(rd32, &cfg_steady; 0x26 => 0, 0x52 => 0);
+        check_words!(rd64, &cfg_steady; 0x2a => 0);
     }
 }

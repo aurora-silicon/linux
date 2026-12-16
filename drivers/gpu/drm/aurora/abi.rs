@@ -15,6 +15,8 @@ pub(crate) const ROOT_VER_CLASSIC_G15_27_2: u64 = 0x0c8a_836f_0394_04b8;
 pub(crate) const ROOT_VER_CLASSIC_G15C_27_2: u64 = 0x0c8a_836f_0496_04b8;
 pub(crate) const ROOT_VER_HAL200_26_6: u64 = 0x0c8a_a322_0396_04c0;
 pub(crate) const ROOT_VER_SKSM_26B123: u64 = 0x0c8b_6339_8398_04c0;
+pub(crate) const ROOT_VER_COMMON26_27_0: u64 = 0x0c8b_4339_83a0_04c0;
+pub(crate) const ROOT_VER_COMMON26_27_2: u64 = 0x0c8b_6339_83a0_04c0;
 pub(crate) const ROOT_VER_HAL300_27_0: u64 = 0x0c8e_0339_8728_04c0;
 pub(crate) const ROOT_VER_HAL300_27_2: u64 = 0x0c8e_4339_8728_04c0;
 
@@ -176,8 +178,64 @@ pub(crate) static PROFILE_HAL300_27_3: AbiProfile = AbiProfile {
     compute_ti_spill_launch: false,
 };
 
+/// Parses a dotted ASCII OS firmware version string (`"major.minor"` or `"major.minor.patch"`,
+/// optionally NUL-terminated) from `/chosen` into `[major, minor, patch]`.
+pub(crate) fn parse_os_fw_version(raw: &[u8]) -> Option<[u32; 3]> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let text = &raw[..end];
+    if text.is_empty() {
+        return None;
+    }
+    let mut ver = [0u32; 3];
+    let mut count = 0usize;
+    for part in text.split(|&b| b == b'.') {
+        if count >= 3 || part.is_empty() || part.len() > 4 || !part.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let mut val = 0u32;
+        for &b in part {
+            val = val * 10 + u32::from(b - b'0');
+        }
+        ver[count] = val;
+        count += 1;
+    }
+    (count >= 2).then_some(ver)
+}
+
+/// Maps a parsed HAL300 `[major, minor, patch]` firmware version tuple to its ABI profile.
+pub(crate) const fn hal300_profile_for_version(ver: [u32; 3]) -> &'static AbiProfile {
+    match (ver[0], ver[1]) {
+        (27, 0 | 1) => &PROFILE_HAL300_27_0,
+        (maj, min) if maj > 27 || (maj == 27 && min > 2) => &PROFILE_HAL300_27_3,
+        _ => &PROFILE_HAL300_27_2,
+    }
+}
+
+fn chosen_os_fw_version() -> Option<[u32; 3]> {
+    for prop in [c"aurora,os-fw-version", c"asahi,os-fw-version"] {
+        let mut buf = [0u8; 32];
+        if shim::of_read_chosen_string(prop, &mut buf) == 0 {
+            if let Some(ver) = parse_os_fw_version(&buf) {
+                return Some(ver);
+            }
+        }
+    }
+    None
+}
+
+/// Reads the booted OS firmware version from the GPU node's `apple,firmware-version`, falling back
+/// to `/chosen/{aurora,asahi},os-fw-version`.
+pub(crate) fn read_os_fw_version(dev: *mut bindings::device) -> Option<[u32; 3]> {
+    let mut ver = [0u32; 3];
+    if shim::of_read_u32_array(dev, c"apple,firmware-version", &mut ver) == 0 {
+        return Some(ver);
+    }
+    chosen_os_fw_version()
+}
+
 /// Profile of the booted firmware. Classic parts run 27.2; SKSM parts read the booted firmware
-/// release from the device tree's `apple,firmware-version` or `/chosen/aurora,os-fw-version`.
+/// release from `apple,firmware-version` or `/chosen/{aurora,asahi},os-fw-version` (defaulting to
+/// 27.0 on M5 when neither is present).
 pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'static AbiProfile {
     match spec.sched_tier {
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_CLASSIC if spec.is_classic_g15() => {
@@ -189,21 +247,32 @@ pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'s
         }
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 => &PROFILE_HAL200_26_6_2,
         _ if spec.is_common26_graph() => &PROFILE_HAL300_27_2,
-        _ => {
-            let mut ver = [0u32; 3];
-            if shim::of_read_os_fw_version(dev, &mut ver) != 0 {
-                return &PROFILE_HAL300_27_0;
-            }
-            match (ver[0], ver[1]) {
-                (27, 0 | 1) => &PROFILE_HAL300_27_0,
-                (maj, min) if maj > 27 || (maj == 27 && min > 2) => &PROFILE_HAL300_27_3,
-                _ => &PROFILE_HAL300_27_2,
-            }
-        }
+        _ => read_os_fw_version(dev).map_or(&PROFILE_HAL300_27_0, hal300_profile_for_version),
     }
 }
 
-/// Returns whether a Classic boot-loader handoff matches the expected 27.2 (`26B123`) contract.
+/// Generic Stage 2 GPU handoff version DT property (emitted alongside legacy per-SoC names).
+pub(crate) const GPU_HANDOFF_VERSION_PROP: &CStr = c"apple,gpu-handoff-version";
+
+/// Minimum kernel-half firmware VA accepted for Classic Stage 2 handoff segments (16 KiB aligned).
+const CLASSIC_FW_SEG_VA_MIN: u64 = 0xffff_fc00_0000_0000;
+const CLASSIC_FW_SEG_ALIGN_MASK: u64 = 0x3fff;
+
+/// Reads the Stage 2 GPU handoff version from `apple,gpu-handoff-version`, falling back to
+/// `legacy_prop` when booted by an older Stage 2 that only emits the per-SoC property name.
+pub(crate) fn read_handoff_version(dev: *mut bindings::device, legacy_prop: &CStr) -> Option<u32> {
+    let mut ver = [0u32; 1];
+    if shim::of_read_u32_array_exact(dev, GPU_HANDOFF_VERSION_PROP, &mut ver) == 0
+        || shim::of_read_u32_array_exact(dev, legacy_prop, &mut ver) == 0
+    {
+        return Some(ver[0]);
+    }
+    None
+}
+
+/// Returns whether a Classic boot-loader handoff matches the expected 27.2 structural contract:
+/// matching handoff version, matching major/minor firmware compat (allowing minor patch bumps),
+/// three strictly ascending 16 KiB-aligned kernel-half segment VAs, and matching segment flags.
 pub(crate) const fn validate_classic_handoff(
     expected: &ClassicHandoff,
     version: u32,
@@ -214,10 +283,12 @@ pub(crate) const fn validate_classic_handoff(
     version == expected.version
         && compat[0] == expected.compat[0]
         && compat[1] == expected.compat[1]
-        && compat[2] == expected.compat[2]
-        && vas[0] == expected.seg_vas[0]
-        && vas[1] == expected.seg_vas[1]
-        && vas[2] == expected.seg_vas[2]
+        && vas[0] >= CLASSIC_FW_SEG_VA_MIN
+        && (vas[0] & CLASSIC_FW_SEG_ALIGN_MASK) == 0
+        && (vas[1] & CLASSIC_FW_SEG_ALIGN_MASK) == 0
+        && (vas[2] & CLASSIC_FW_SEG_ALIGN_MASK) == 0
+        && vas[0] < vas[1]
+        && vas[1] < vas[2]
         && flags[0] == expected.seg_flags[0]
         && flags[1] == expected.seg_flags[1]
         && flags[2] == expected.seg_flags[2]
@@ -229,15 +300,16 @@ pub(crate) fn validate_device_handoff(spec: &ChipSpec, dev: *mut bindings::devic
     let Some(expected) = spec.classic.and_then(|c| c.handoff.as_ref()) else {
         return Ok(());
     };
-    let mut version = [0u32; 1];
+    let Some(version) = read_handoff_version(dev, expected.property) else {
+        return Err(ENODEV);
+    };
     let mut compat = [0u32; 3];
     let mut vas = [0u64; 3];
     let mut flags = [0u32; 3];
-    if shim::of_read_u32_array_exact(dev, expected.property, &mut version) != 0
-        || shim::of_read_u32_array_exact(dev, c"apple,firmware-compat", &mut compat) != 0
+    if shim::of_read_u32_array_exact(dev, c"apple,firmware-compat", &mut compat) != 0
         || shim::of_read_u64_array_exact(dev, c"apple,firmware-segment-vas", &mut vas) != 0
         || shim::of_read_u32_array_exact(dev, c"apple,firmware-segment-flags", &mut flags) != 0
-        || !validate_classic_handoff(expected, version[0], compat, vas, flags)
+        || !validate_classic_handoff(expected, version, compat, vas, flags)
     {
         return Err(ENODEV);
     }
@@ -252,6 +324,10 @@ pub(crate) const fn root_version_word(spec: &ChipSpec, prof: &AbiProfile) -> u64
         }
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 => ROOT_VER_HAL200_26_6,
         _ if spec.is_common26_graph() => ROOT_VER_SKSM_26B123,
+        _ if spec.is_j813_forms() => match prof.abi_id {
+            FwAbiId::V27_0 => ROOT_VER_COMMON26_27_0,
+            _ => ROOT_VER_COMMON26_27_2,
+        },
         _ => match prof.abi_id {
             FwAbiId::V27_0 => ROOT_VER_HAL300_27_0,
             _ => ROOT_VER_HAL300_27_2,
