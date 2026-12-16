@@ -3,7 +3,8 @@
 //! Lock-minimal per-QID hard-IRQ stamp-to-fence retirement ring and
 //! avoid-ID hardware flush slot allocator.
 
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use kernel::bindings;
 use kernel::dma_fence::{Fence, FenceContexts, FenceObject, FenceOps, RawDmaFence};
 use kernel::drm::gem::{BaseObject, IntoGEMObject};
@@ -801,6 +802,8 @@ pub(crate) struct StampSlot {
     running_mark: AtomicU64,
     newest_executed: AtomicU64,
     heavy_run: AtomicU8,
+    /// Set under `inner` when `retired_ts` gains a node, cleared under it when drained.
+    ts_pending: AtomicBool,
 }
 
 const SIBLING_EXECUTION_TICKS: u64 = 100_000 * COMMAND_TIMESTAMP_HZ / 1_000_000_000;
@@ -882,6 +885,7 @@ impl StampSlot {
             running_mark: AtomicU64::new(0),
             newest_executed: AtomicU64::new(0),
             heavy_run: AtomicU8::new(0),
+            ts_pending: AtomicBool::new(false),
         })
     }
 
@@ -1037,7 +1041,7 @@ impl StampSlot {
         );
         g.head = g.head.wrapping_add(1);
         if let Some(ts) = old.timestamps.take() {
-            g.retired_ts.push(ts);
+            self.defer_ts(&mut g, ts);
         }
         drop(g);
         shim::trace_publish(u8::from(is_compute), self.qid, stamp, &fence, prep.barriers);
@@ -1056,7 +1060,7 @@ impl StampSlot {
             }
             let fence = g.ring[idx].fence.take();
             if let Some(ts) = g.ring[idx].timestamps.take() {
-                g.retired_ts.push(ts);
+                self.defer_ts(&mut g, ts);
             }
             g.leaves(idx);
             let replayed = g.ring[idx].replays != 0;
@@ -1075,11 +1079,24 @@ impl StampSlot {
     }
 
     pub(crate) fn defer_timestamps(&self, ts: KBox<TsDropNode>) {
-        self.inner.lock().retired_ts.push(ts);
+        self.defer_ts(&mut self.inner.lock(), ts);
+    }
+
+    fn defer_ts(&self, g: &mut StampSlotInner, ts: KBox<TsDropNode>) {
+        g.retired_ts.push(ts);
+        self.ts_pending.store(true, Ordering::Release);
     }
 
     pub(crate) fn drain_retired_timestamps(&self) {
-        let drops = self.inner.lock().retired_ts.take_all();
+        // Most KICKs find nothing to drop: skip the IRQ-safe lock then.
+        if !self.ts_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let drops = {
+            let mut g = self.inner.lock();
+            self.ts_pending.store(false, Ordering::Relaxed);
+            g.retired_ts.take_all()
+        };
         drop(drops);
     }
 
@@ -1765,7 +1782,8 @@ impl StampSlot {
         let retired_hw: u64;
         let trace_on = shim::trace_complete_enabled();
         let mut to_signal: [Option<Fence>; STAMP_RING_SIZE] = [const { None }; STAMP_RING_SIZE];
-        let mut to_trace: [(u64, u64, u64); STAMP_RING_SIZE] = [(0, 0, 0); STAMP_RING_SIZE];
+        // Only written and read while `trace_on`: left uninitialized otherwise.
+        let mut to_trace = [const { MaybeUninit::<(u64, u64, u64)>::uninit() }; STAMP_RING_SIZE];
 
         {
             let mut g = self.inner.lock();
@@ -1869,7 +1887,7 @@ impl StampSlot {
                             tw.write_hardirq(ns[tw.which]);
                         }
                     }
-                    g.retired_ts.push(ts_node);
+                    self.defer_ts(&mut g, ts_node);
                 }
                 let fence = g.ring[idx].fence.take();
                 if let (Some(f), Some(err)) = (fence.as_ref(), failed) {
@@ -1881,9 +1899,7 @@ impl StampSlot {
                         (false, Some(t)) => (t[0], t[3]),
                         _ => (0, 0),
                     };
-                    if let Some(slot) = to_trace.get_mut(retired as usize) {
-                        *slot = (stamp, gs, ge);
-                    }
+                    to_trace[retired as usize].write((stamp, gs, ge));
                 }
                 to_signal[retired as usize] = fence;
                 newest = newest.max(g.ring[idx].published);
@@ -1920,7 +1936,9 @@ impl StampSlot {
 
         if trace_on && retired != 0 {
             let n = retired as usize;
-            for (f, &(stamp, gs, ge)) in to_signal.iter().take(n).zip(to_trace.iter().take(n)) {
+            for (f, t) in to_signal.iter().take(n).zip(to_trace.iter().take(n)) {
+                // SAFETY: with `trace_on`, every retired entry `0..retired` wrote its slot.
+                let (stamp, gs, ge) = unsafe { t.assume_init_read() };
                 shim::trace_complete(self.qid, stamp, retired_hw, gs, ge, f.as_ref());
             }
         }
@@ -1949,7 +1967,7 @@ impl StampSlot {
             while g.tail != g.head {
                 let idx = g.tail & STAMP_RING_MASK;
                 if let Some(ts_node) = g.ring[idx].timestamps.take() {
-                    g.retired_ts.push(ts_node);
+                    self.defer_ts(&mut g, ts_node);
                 }
                 if hold_qos && g.ring[idx].traversal && g.ring[idx].failed.is_none() {
                     g.held_traversal = g.held_traversal.max(g.ring[idx].stamp_value);

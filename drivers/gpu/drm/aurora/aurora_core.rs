@@ -682,6 +682,66 @@ mod tests {
     }
 
     #[test]
+    fn test_ring_decoded_run_reads_once() {
+        let (mut buf, mut pkt, mut pkt_buf) = ([0u8; 256], [0u8; 256], [0u8; 256]);
+        let hsz = core::mem::size_of::<uapi::drm_aurora_pkt_hdr>();
+        let nop = pkt_hdr(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_NOP as u16, hsz);
+        let hdr = pkt_hdr(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_COMPUTE as u16,
+            hsz + core::mem::size_of::<uapi::drm_aurora_pkt_compute>());
+        let mut put_compute = |buf: &mut [u8; 256], base: u64| {
+            let off = put_pod(&mut pkt, 0, &hdr);
+            put_pod(&mut pkt, off, &uapi::drm_aurora_pkt_compute {
+                cdm_ctrl_stream_base: base, cdm_ctrl_stream_end: base + 0x4000,
+                ..Default::default()
+            });
+            for (i, b) in pkt.iter().take(hdr.size_bytes as usize).enumerate() {
+                buf[(240 + i) & 255] = *b;
+            }
+        };
+        put_pod(&mut buf, 232, &nop);
+        put_compute(&mut buf, 0x10_0000_4000);
+        let (start, prod, lim) = (232u32, 240 + hdr.size_bytes, &ring::RenderLimits::KUNIT);
+        let mut decoded = KVec::new();
+        let mut cons = start;
+        while let Some(d) = ok!(ring::read_next(
+            ring::RingView::from_slice(&buf), 255, &mut cons, prod, &mut pkt_buf, lim, None,
+        )) {
+            checks!(decoded.push(d, GFP_KERNEL).is_ok());
+        }
+        eqs!(decoded.len() => 2, cons => prod);
+        put_compute(&mut buf, 0x10_0001_0000);
+        let view = ring::RingView::from_slice(&buf);
+        let run = ring::DecodedRun { ring: view, start, prod, cmds: &decoded };
+        let other = ring::RingView::from_slice(&pkt);
+        checks!(
+            run.at(view, start, prod).is_some(), run.at(view, 248, prod).is_none(),
+            run.at(view, start, prod + 8).is_none(), run.at(other, start, prod).is_none(),
+        );
+        let mut cons = start;
+        let (nop_cmd, is_nop) = ok!(ok!(ring::read_next_in(
+            Some(run), view, 255, &mut cons, prod, &mut pkt_buf, lim, None,
+        )));
+        checks!(is_nop);
+        eqs!(nop_cmd.end_cons => 240, cons => 240);
+        let (kept, is_nop) = ok!(ok!(ring::read_next_in(
+            Some(run), view, 255, &mut cons, prod, &mut pkt_buf, lim, None,
+        )));
+        checks!(!is_nop);
+        eqs!(kept.compute.cdm_ctrl_stream_base => 0x10_0000_4000, cons => prod);
+        checks!(ok!(ring::read_next_in(
+            Some(run), view, 255, &mut cons, prod, &mut pkt_buf, lim, None,
+        )).is_none());
+        let stale = ring::DecodedRun { prod: prod + 8, ..run };
+        for r in [None, Some(stale)] {
+            let mut cons = 240;
+            let (fresh, _) = ok!(ok!(ring::read_next_in(
+                r, view, 255, &mut cons, prod, &mut pkt_buf, lim, None,
+            )));
+            eqs!(fresh.compute.cdm_ctrl_stream_base => 0x10_0001_0000, cons => prod);
+        }
+    }
+
+    #[test]
     fn test_cmd_encoders() {
         let mut buf = kbuf!(0x1000);
         cmd::encode_classic_compute(&mut buf, None, &cmd::ComputeEncodeParams {
