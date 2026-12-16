@@ -1973,6 +1973,7 @@ pub(crate) struct SksmComputeGraph {
     is_v26b123: bool,
     clusters: u32,
     registered: Option<u8>,
+    registered_sleep_epoch: u64,
     mapped_vm_id: u32,
     mapped_asid: u32,
     stamp_base: u64,
@@ -2898,8 +2899,10 @@ impl SksmComputeGraph {
             );
         }
         graph.clean_all();
+        let sleep_epoch = fw.sleep_epoch();
         let mut g = KBox::<Self>::new_uninit(GFP_KERNEL)?.write(Self {
             fw, _retained_charge: retained_charge, qid, is_m5, is_v26b123, clusters, registered: None,
+            registered_sleep_epoch: sleep_epoch,
             mapped_vm_id: 0, mapped_asid: vm.asid(), stamp_base: 0, last_reset_gen: 0,
             needs_reconfig: false, needs_steady_cfg: false, kick_ring, kick_gva, descriptors,
             desc_gva, graph, support, records, cfg_records, m5_ticks,
@@ -6451,6 +6454,12 @@ impl Queue {
             comp_slot, stamp_val, &[QosOwner { qid: comp_qid as u8, qos: qos_slot as u8, dm: 2 }],
             scheduler_va, qos_class, qos_share,
         );
+        let cur_sleep_epoch = self.fw.sleep_epoch();
+        let sleep_reconfig = sc.registered_sleep_epoch != cur_sleep_epoch;
+        if sleep_reconfig {
+            sc.registered = None;
+            sc.registered_sleep_epoch = cur_sleep_epoch;
+        }
         if j813 {
             /* J813 common26 reads [config, descriptor, KickAnnounce] on the item ring. */
             sc.append_item(cfg_va);
@@ -6486,7 +6495,9 @@ impl Queue {
             );
         } else {
             self.fw.published_or_lost(
-                self.fw.sksm_submit_m5_compute(comp_qid, sc.kick_gva, prio, is_first, true),
+                self.fw.sksm_submit_m5_compute(
+                    comp_qid, sc.kick_gva, prio, is_first || sleep_reconfig, true,
+                ),
                 "M5 compute host port refused",
             );
             self.fw.note_m5_submission_history(1);
@@ -8174,12 +8185,12 @@ impl Queue {
                                     continue 'cmds;
                                 }
                             }
+                            let cur_sleep_epoch = self.fw.sleep_epoch();
+                            if sr.registered_sleep_epoch != cur_sleep_epoch {
+                                sr.registered = None;
+                                sr.registered_sleep_epoch = cur_sleep_epoch;
+                            }
                             if !sr.is_m5 && !sr.is_v26b123 {
-                                let cur_sleep_epoch = self.fw.sleep_epoch();
-                                if sr.registered_sleep_epoch != cur_sleep_epoch {
-                                    sr.registered = None;
-                                    sr.registered_sleep_epoch = cur_sleep_epoch;
-                                }
                                 let waits = g17p_render_power_waits(
                                     sr.registered, self.policy.prio,
                                     self.fw.render_power_release_pending(),

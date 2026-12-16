@@ -11,10 +11,40 @@ use kernel::prelude::*;
 
 use crate::chip::{
     ChipSpec, SleepSram, SleepStop, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE,
+    CHIP_F_M5_FW_PREP,
 };
 use crate::regs;
 
-/// HAL300 needs a different power sequence and firmware recovery layout.
+/* Sleep-policy flags passed to the C shim (must match sleep.h AURORA_SLEEP_F_*). */
+pub(crate) const SLEEP_F_CLASSIC: u32 = 1 << 0;
+pub(crate) const SLEEP_F_DUAL_ASC: u32 = 1 << 1;
+pub(crate) const SLEEP_F_FABRIC_BRIDGE: u32 = 1 << 2;
+pub(crate) const SLEEP_F_COMMIT_RAISES: u32 = 1 << 3;
+pub(crate) const SLEEP_F_STRICT_RAISE_POLL: u32 = 1 << 4;
+pub(crate) const SLEEP_F_BUSY_TOLERANT_LOWER: u32 = 1 << 5;
+
+/// Derive the C shim sleep-policy bitmask from `spec` architectural capabilities.
+pub(crate) const fn policy_flags(spec: &ChipSpec) -> u32 {
+    let mut flags = 0u32;
+    if spec.is_classic() {
+        flags |= SLEEP_F_CLASSIC | SLEEP_F_STRICT_RAISE_POLL;
+        if spec.is_classic_g16() && spec.has_flag(CHIP_F_AXI2AF) {
+            flags |= SLEEP_F_BUSY_TOLERANT_LOWER;
+        }
+    } else {
+        if spec.has_flag(CHIP_F_DUAL_ASC) {
+            flags |= SLEEP_F_DUAL_ASC;
+        }
+        if spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
+            flags |= SLEEP_F_FABRIC_BRIDGE;
+        } else if spec.is_m5_family() {
+            flags |= SLEEP_F_COMMIT_RAISES;
+        }
+    }
+    flags
+}
+
+/// Whether deep-sleep warm firmware restart is supported on `spec`.
 pub(crate) fn supported(spec: &ChipSpec) -> bool {
     if spec.is_classic() {
         if spec.has_flag(CHIP_F_DUAL_ASC | CHIP_F_FABRIC_BRIDGE) {
@@ -22,11 +52,16 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
         }
         (spec.hal_gen == 200 && spec.is_classic_g16() && spec.has_flag(CHIP_F_AXI2AF))
             || (spec.sleep_stop == SleepStop::Prepare && spec.sleep_sram.is_some())
-    } else {
+    } else if spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
         spec.hal_gen == 200
             && spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
             && spec.has_flag(CHIP_F_DUAL_ASC)
-            && spec.has_flag(CHIP_F_FABRIC_BRIDGE)
+    } else {
+        spec.is_m5_family()
+            && !spec.is_j813_forms()
+            && spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL300
+            && spec.has_flag(CHIP_F_DUAL_ASC)
+            && spec.has_flag(CHIP_F_M5_FW_PREP)
     }
 }
 
@@ -48,7 +83,11 @@ pub(crate) fn mmio_supported(spec: &ChipSpec, asc: u64, sgx: u64) -> bool {
             asc_ok && FabricSnapshot::supported(spec, sgx)
         }
     } else {
-        let last = regs::SGX_G17_BRIDGE_CTRL_1.max(regs::SGX_G17_GATING_CTRL);
+        let last = if spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
+            regs::SGX_G17_BRIDGE_CTRL_1.max(regs::SGX_G17_GATING_CTRL)
+        } else {
+            regs::SGX_G17_GATING_CTRL
+        };
         sgx >= (last + 4) as u64
     }
 }
@@ -75,24 +114,24 @@ pub(crate) enum WakeStep {
 }
 
 /// Both RTKit handshakes must complete before either POWER_ON_DONE notification.
-pub(crate) fn wake_g17p(mut run: impl FnMut(WakeStep) -> Result) -> Result {
+pub(crate) fn wake_sksm(spec: &ChipSpec, mut run: impl FnMut(WakeStep) -> Result) -> Result {
     use WakeStep::*;
+    let bridge = spec.has_flag(CHIP_F_FABRIC_BRIDGE);
 
-    for step in [
-        Raise,
-        Bridge,
-        Auto,
-        Pmp,
-        Gating,
-        Rings,
-        Restart(Asc::Gfx1),
-        Restart(Asc::Gfx),
-        PowerOnDone(Asc::Gfx),
-        PowerOnDone(Asc::Gfx1),
-    ] {
-        run(step)?;
+    run(Raise)?;
+    if bridge {
+        run(Bridge)?;
     }
-    Ok(())
+    run(Auto)?;
+    run(Pmp)?;
+    run(Gating)?;
+    if bridge {
+        run(Rings)?;
+    }
+    run(Restart(Asc::Gfx1))?;
+    run(Restart(Asc::Gfx))?;
+    run(PowerOnDone(Asc::Gfx))?;
+    run(PowerOnDone(Asc::Gfx1))
 }
 
 const FABRIC_BASE: usize = 0x0100_0000;

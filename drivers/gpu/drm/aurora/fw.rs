@@ -1999,7 +1999,17 @@ struct RtkitCookie {
 const CLASSIC_PSTATE_SELECTORS: [usize; 3] = [0x8c, 0x90, 0x9c];
 const CLASSIC_FLOOR_SELECTOR: u32 = 100;
 const G17P_RECOVERY_PHASE_OFF: usize = 0x340 + 0x4900;
+const M5_RECOVERY_PHASE_OFF: usize = 0x340 + 0x4ae0;
 const CLASSIC_RECOVERY_PHASE_OFF: usize = 0x18000 + 0x5190;
+
+#[inline]
+const fn sksm_recovery_phase_off(spec: &ChipSpec) -> usize {
+    if spec.is_m5_family() {
+        M5_RECOVERY_PHASE_OFF
+    } else {
+        G17P_RECOVERY_PHASE_OFF
+    }
+}
 pub(crate) const SYNCOBJ_WAIT_HINT_SHORT_MS: u32 = 8;
 pub(crate) const SYNCOBJ_WAIT_HINT_LONG_MS: u32 = 20;
 pub(crate) const ACTIVE_SLOT_WORDS: usize = (MAX_QIDS as usize).div_ceil(64);
@@ -8991,7 +9001,7 @@ impl Firmware {
 
     fn stage_a_supported(&self) -> bool {
         self.stage_a_mmio_supported() && shim::stage_a_supported(
-            self.raw_dev, self.spec.is_classic(),
+            self.raw_dev, crate::sleep::policy_flags(self.spec),
             crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role)),
         )
     }
@@ -9073,7 +9083,9 @@ impl Firmware {
                     })?;
                     *self.stage_a_sram.lock() = Some(snap);
                 }
-                match shim::sleep_stop_now(self.raw_dev, peers) {
+                match shim::sleep_stop_now(
+                    self.raw_dev, crate::sleep::policy_flags(self.spec), peers,
+                ) {
                     Ok(c) => return Ok(c),
                     Err(e) => {
                         *self.stage_a_sram.lock() = None;
@@ -9081,7 +9093,9 @@ impl Firmware {
                     }
                 }
             }
-            return shim::sleep_commit_prepare(self.raw_dev, peers, null, null);
+            return shim::sleep_commit_prepare(
+                self.raw_dev, crate::sleep::policy_flags(self.spec), peers, null, null,
+            );
         }
         let ack = self.channel_acks.lock();
         let pending = ack.head != ack.tail || ack.overflow.iter().any(|&v| v != 0);
@@ -9090,12 +9104,16 @@ impl Firmware {
         let pending = pending || tvb.head != tvb.tail;
         drop(tvb);
         if pending || self.any_work_in_flight() { return Err(EBUSY); }
+        let phase_off = sksm_recovery_phase_off(self.spec);
         let store = self.init_store.lock();
         let data = &store.as_ref().ok_or(ENODEV)?.data;
-        // SAFETY: the HAL200 private cluster contains the recovery word and both
-        // device-lifetime event states. Neither event consumer runs while parked.
+        if data.priv_cluster.cpu.is_null() || phase_off + 4 > data.priv_cluster.size {
+            return Err(ENODEV);
+        }
+        // SAFETY: `phase_off + 4 <= priv_cluster.size` and both event states live for
+        // the device lifetime. Neither event consumer runs while parked.
         unsafe {
-            let phase = data.priv_cluster.cpu.add(G17P_RECOVERY_PHASE_OFF).cast::<u32>();
+            let phase = data.priv_cluster.cpu.add(phase_off).cast::<u32>();
             if core::ptr::read_volatile(phase) != 0 { return Err(EBUSY); }
             for st in [data.event_state, data.sec_event_state] {
                 if st.is_null() || core::ptr::read_volatile(&raw const (*st).consumer)
@@ -9130,15 +9148,21 @@ impl Firmware {
         } else {
             q.is_quiescent()
         }) { return Err(EBUSY); }
-        // SAFETY: both bridge words and the lower gating offset are inside the
-        // bound SGX mapping, which stays pinned until after commit_finish.
-        let (bridge, gating) = unsafe {
-            (
-                self.sgx_base.add(regs::SGX_G17_BRIDGE_CTRL_0),
-                self.sgx_base.add(regs::SGX_G17_GATING_CTRL),
-            )
+        let (bridge, gating) = if self.spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
+            // SAFETY: both bridge words and the lower gating offset are inside the
+            // bound SGX mapping, which stays pinned until after commit_finish.
+            unsafe {
+                (
+                    self.sgx_base.add(regs::SGX_G17_BRIDGE_CTRL_0),
+                    self.sgx_base.add(regs::SGX_G17_GATING_CTRL),
+                )
+            }
+        } else {
+            (null, null)
         };
-        shim::sleep_commit_prepare(self.raw_dev, peers, bridge, gating)
+        shim::sleep_commit_prepare(
+            self.raw_dev, crate::sleep::policy_flags(self.spec), peers, bridge, gating,
+        )
     }
 
     fn stage_a_pause_sksm(&self) {
@@ -9149,9 +9173,13 @@ impl Firmware {
         }
         let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
         shim::work_flush(load_ptr(&self.classic_recovery_work));
-        for dw in [self.channel_ack_work(), self.sksm_scrub_work(), self.sksm_shrink_work()] {
+        for dw in [
+            self.channel_ack_work(), self.sksm_scrub_work(), self.sksm_shrink_work(),
+            self.m5_idle_work(),
+        ] {
             shim::delayed_work_cancel(dw);
         }
+        self.release_m5_gating_hold();
         self.stop_m5_thermal();
         if let Some(ctx) = self.clpc_ctx.lock().clone() {
             shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut());
@@ -9221,7 +9249,10 @@ impl Firmware {
         self.sksm_render_graphs.lock().graphs.clear();
         self.killed_sched_pages.lock().pages.clear();
         if !allow_live && !self.pool.all_cached_retained() { return Err(EBUSY); }
-        self.stage_a_sksm_rings(false)
+        if self.spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
+            self.stage_a_sksm_rings(false)?;
+        }
+        Ok(())
     }
 
     fn stage_a_warm_restart_sksm(&self, saved: u32) -> Result {
@@ -9234,9 +9265,11 @@ impl Firmware {
             crate::sleep::Asc::Gfx => peers[0],
             crate::sleep::Asc::Gfx1 => peers[1],
         };
-        crate::sleep::wake_g17p(|step| {
+        let policy = crate::sleep::policy_flags(self.spec);
+        let has_bridge = self.spec.has_flag(CHIP_F_FABRIC_BRIDGE);
+        crate::sleep::wake_sksm(self.spec, |step| {
             match step {
-                WakeStep::Raise => shim::sleep_power_raise(self.raw_dev, saved)?,
+                WakeStep::Raise => shim::sleep_power_raise(self.raw_dev, saved, policy)?,
                 WakeStep::Bridge => {
                     self.sksm_preboot_hw_setup();
                     for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
@@ -9247,8 +9280,12 @@ impl Firmware {
                     }
                 }
                 WakeStep::Auto => shim::sleep_power_auto_on(self.raw_dev, saved)?,
-                WakeStep::Pmp => shim::g17_pmp_restore(self.raw_dev)?,
-                WakeStep::Gating => self.sksm_postboot_hw_setup(),
+                WakeStep::Pmp => shim::sleep_pmp_restore(self.raw_dev, has_bridge)?,
+                WakeStep::Gating => {
+                    self.m5_gating_held.store(false, Ordering::Release);
+                    self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x6, 0, false);
+                    shim::dsb_sy();
+                }
                 WakeStep::Rings => self.stage_a_sksm_rings(true)?,
                 WakeStep::Restart(role) => {
                     let peer = peer_for(role);
@@ -9404,7 +9441,9 @@ impl Firmware {
                 Ok(())
             }
             crate::sleep::PrepareAction::KeepParked => {
-                let res = shim::sleep_power_lower(self.raw_dev);
+                let res = shim::sleep_power_lower(
+                    self.raw_dev, crate::sleep::policy_flags(self.spec),
+                );
                 if res.is_err() {
                     self.stage_a.lock().park_failed();
                     self.fail_stop("Stage A dark-wake re-sleep power lower failed");
@@ -9503,7 +9542,9 @@ impl Firmware {
         *self.classic_scs_bound.lock() = [const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS];
         let saved_ps = self.stage_a_saved_ps.load(Ordering::Acquire);
         shim::g16_tvm_enable(self.raw_dev)?;
-        shim::sleep_power_raise(self.raw_dev, saved_ps)?;
+        shim::sleep_power_raise(
+            self.raw_dev, saved_ps, crate::sleep::policy_flags(self.spec),
+        )?;
         if !self.sgx_base.is_null() {
             self.stage_a.lock().fabric.restore(
                 self.spec, self.sgx_size,
@@ -9521,7 +9562,7 @@ impl Firmware {
         let cpu = unsafe { self.asc_base.add(regs::ASC_CPU_CONTROL) };
         self.pool.reset_cached_released();
         if self.spec.sleep_stop == crate::chip::SleepStop::Prepare {
-            shim::sleep_pmp_restore_opt(self.raw_dev)?;
+            shim::sleep_pmp_restore(self.raw_dev, false)?;
             if let Some(sram) = self.spec.sleep_sram {
                 if self.sgx_base.is_null() {
                     return Err(ENODEV);
