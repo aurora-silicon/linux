@@ -20,3 +20,4 @@ obj-$(CONFIG_USB4_STREAM) += thunderbolt_stream.o
 obj-$(CONFIG_USB4_APPLE_SOC) += thunderbolt_apple.o
 thunderbolt_apple-y := apple.o apple-dpin-state.o
 thunderbolt_apple-$(CONFIG_USB4_APPLE_DPIN_KUNIT_TEST) += apple-dpin-test.o
+obj-$(CONFIG_USB4_APPLE_LINK_LOST_KUNIT_TEST) += apple-link-lost-test.o
