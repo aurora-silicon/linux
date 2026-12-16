@@ -2178,6 +2178,67 @@ mod tests {
     }
 
     #[test]
+    fn test_classic_clpc_busy_share() {
+        use power::{
+            classic_next_check, permille_of, ClpcBusyAction as A, ClpcBusyShare,
+            CLPC_BUSY_IDLE_RESET_NS as IDLE_RST, CLPC_BUSY_LONG_NS as LONG_NS,
+            CLPC_BUSY_WINDOW_NS as WIN,
+        };
+        const T0: u64 = 2_000_000_000;
+        eqs!(
+            permille_of(0, WIN) => 0,
+            permille_of(WIN / 4, WIN) => 250,
+            permille_of(2 * WIN, WIN) => 1000,
+            permille_of(0, 0) => 1000,
+            classic_next_check(None, Some(IDLE_RST)) => Some(IDLE_RST),
+            classic_next_check(Some(20_000_000), Some(IDLE_RST)) => Some(20_000_000),
+            classic_next_check(Some(IDLE_RST), Some(5_000_000)) => Some(5_000_000),
+            classic_next_check(None, None) => None
+        );
+
+        // Light paced workload: 2 ms busy per 20 ms over 200 ms -> ~100 permille, then idle clear.
+        let mut s = ClpcBusyShare::new();
+        let mut t = T0;
+        let mut got = None;
+        for _ in 0..10 {
+            if let Some(act) = s.on_publish(t) { got = Some(act); }
+            if let Some(act) = s.on_drain(t + 2_000_000) { got = Some(act); }
+            t += 20_000_000;
+        }
+        let act = got.or_else(|| s.on_service(T0 + WIN, false));
+        eqs!(act => Some(A::Set(100)));
+        // After drain, idle-clear timer is armed even if governor is at FLOOR.
+        checks!(s.next_check(T0 + WIN).is_some());
+        // Once idle reaches CLPC_BUSY_IDLE_RESET_NS from last drain, emits Clear and stops timer.
+        let last_drain = T0 + 9 * 20_000_000 + 2_000_000;
+        eqs!(
+            s.on_service(last_drain + IDLE_RST - 1, false) => None,
+            s.on_service(last_drain + IDLE_RST, false) => Some(A::Clear),
+            s.next_check(last_drain + IDLE_RST) => None
+        );
+
+        // Sustained continuous run while below top lifts immediately at CLPC_BUSY_LONG_NS.
+        let mut s2 = ClpcBusyShare::new();
+        eqs!(s2.on_publish(T0) => None);
+        eqs!(s2.on_drain(T0 + 20_000_000) => None);
+        eqs!(s2.on_publish(T0 + 110_000_000) => None);
+        eqs!(s2.on_drain(T0 + 120_000_000) => None);
+        eqs!(s2.on_service(T0 + WIN, false) => Some(A::Set(150)));
+        // Next burst within idle-reset keeps below_top; running LONG_NS lifts to 1000.
+        let t_burst = T0 + WIN + 10_000_000;
+        eqs!(s2.on_publish(t_burst) => None);
+        eqs!(s2.steady_until() => None);
+        eqs!(s2.on_service(t_burst + LONG_NS, true) => Some(A::Set(1000)));
+        checks!(s2.steady_until().is_some());
+
+        // Resume after >= IDLE_RST clears stale busy share so cold bursts start at top column.
+        let mut s3 = ClpcBusyShare::new();
+        let _ = s3.on_publish(T0);
+        let _ = s3.on_drain(T0 + 5_000_000);
+        eqs!(s3.on_publish(T0 + 5_000_000 + IDLE_RST) => Some(A::Clear));
+    }
+
+    #[test]
     fn test_m5_region_c_freelist_and_canonical_resv() {
         let mut rc = kbuf!(0x1ca0);
         initdata::encode_m5_region_c(&mut rc, 13, 0x1_8244, 3500);
@@ -2261,7 +2322,7 @@ mod tests {
             }
         }
         let ranges = &vm::CLASSIC_RENDER_CLIENT_RANGES;
-        eqs!(vm::CLASSIC_RENDER_POOL_BYTES => 150_928 * 1024,
+        eqs!(vm::CLASSIC_RENDER_POOL_BYTES => 255_888 * 1024,
             ranges.len() => 6 + vm::CLASSIC_RENDER_SLOTS);
         for s in 0..vm::CLASSIC_RENDER_SLOTS {
             let (base, size) = *ok!(ranges.get(6 + s));
@@ -3566,6 +3627,30 @@ mod tests {
         checks!(wb.kunit_cleans(0, 256), wb.kunit_cleans(64, 64), !wb.kunit_cleans(200, 64),
             !wb.kunit_cleans(0, 0), !wc.kunit_cleans(0, 256), !wc.kunit_cleans(64, 64));
         wb.clean_all(); wb.clean_range_nodsb(0, 64); wc.clean_all(); wc.clean_range(0, 64);
+    }
+
+    #[test] fn test_classic_fw_asc_cached_pte_policy() {
+        let attr = |pte: u64| (pte >> 2) & 7;
+        let act = fw::CLASSIC_ACTIVITY_PAGE;
+        eqs!(
+            act => 0x2c000 / kernel::page::PAGE_SIZE,
+            fw::classic_priv_cluster_pte(act) => uat::PTE_FW_CACHED_RW,
+            fw::classic_priv_cluster_pte(0) => uat::PTE_FW_SHARED_RW,
+            fw::classic_priv_cluster_pte(act - 1) => uat::PTE_FW_SHARED_RW,
+            fw::classic_priv_cluster_pte(act + 1) => uat::PTE_FW_SHARED_RW,
+            fw::classic_boot_reg_pte(0) => uat::PTE_FW_CACHED_RW,
+            fw::classic_boot_reg_pte(1) => uat::PTE_FW_SHARED_RW,
+            fw::classic_boot_reg_pte(3) => uat::PTE_FW_SHARED_RW,
+            attr(uat::PTE_FW_CACHED_RW) => 0,
+            attr(uat::PTE_FW_SHARED_RW) => 2,
+            shim::classic_vertex_clustering() => 1
+        );
+        checks!(
+            fw::CL_QSTATE_OFF + 0x80 <= fw::CL_PIPE_SCRATCH_BYTES,
+            fw::CL_QINFO_OFF + 0x24c0 <= fw::CL_PIPE_CACHED_BYTES,
+            fw::CL_R_TA_NOTIFIER_OFF + 0x1000 <= fw::CL_R_GRAPH_BYTES,
+            fw::CL_R_FS_QINFO_OFF + 0x24c0 <= fw::CL_R_CACHED_BYTES
+        );
     }
 
     #[test] fn test_m5_comp_cfg_records_fw_cached() {
@@ -5076,8 +5161,17 @@ mod tests {
     #[test]
     fn test_classic_render_slot_va_layout() {
         let ranges = &vm::CLASSIC_RENDER_CLIENT_RANGES;
-        checks!(vm::CLASSIC_RENDER_SLOTS >= 16, vm::CLASSIC_RENDER_SLOTS.is_power_of_two());
-        checks!(vm::CLASSIC_RENDER_SLOTS * 4 < 0x80);
+        checks!(vm::CLASSIC_RENDER_SLOTS >= 48);
+        checks!(vm::CLASSIC_RENDER_SLOTS * (vm::CLASSIC_MAX_TA_RING_ENTRIES as usize) < 0x100);
+        checks!(
+            vm::Vm::classic_ring_slot_ready(230, 10, 5, 5),
+            vm::Vm::classic_ring_slot_ready(230, 10, 10, 5),
+            !vm::Vm::classic_ring_slot_ready(230, 10, 15, 5),
+            !vm::Vm::classic_ring_slot_ready(251, 0, 0, 5),
+            vm::Vm::classic_ring_slot_ready(200, 240, 230, 5),
+            !vm::Vm::classic_ring_slot_ready(200, 240, 250, 5),
+            !vm::Vm::classic_ring_slot_ready(200, 240, 10, 5)
+        );
         eqs!(ranges.len() => 6 + vm::CLASSIC_RENDER_SLOTS);
         for s in 0..vm::CLASSIC_RENDER_SLOTS {
             let (base, size) = *ok!(ranges.get(6 + s));
@@ -6634,9 +6728,14 @@ mod tests {
         holds_at_lock: core::cell::Cell<[u32; 8]>,
         locks: core::cell::Cell<usize>,
         holds_at_unlock: core::cell::Cell<Option<u32>>,
+        tx_recs: core::cell::Cell<[Option<(u32, u64, u16, u8, bool)>; 8]>,
+        tx_len: core::cell::Cell<usize>,
     }
     impl FakeMailbox {
         fn new() -> Self { let s = Self::default(); s.hold_ok.set(true); s }
+        fn tx_rec(&self, i: usize) -> Option<(u32, u64, u16, u8, bool)> {
+            self.tx_recs.get().get(i).copied().flatten()
+        }
         fn rh(&self) -> (usize, u32) { (self.rang_len.get(), self.holds.get()) }
         fn ref_st(&self) -> (usize, Option<(queue::DoorbellKey, Error)>, u32) {
             (self.refused_len.get(), self.refused.get(), self.holds.get())
@@ -6655,6 +6754,7 @@ mod tests {
     impl Drop for FakeHold<'_> { fn drop(&mut self) { self.0.set(self.0.get() - 1); } }
     impl<'a> queue::DoorbellPort for &'a FakeMailbox {
         type Hold = FakeHold<'a>;
+        type Room = u32;
         fn hold(&self) -> Option<FakeHold<'a>> {
             let m: &'a FakeMailbox = self;
             if !m.hold_ok.get() { return None; }
@@ -6675,6 +6775,20 @@ mod tests {
         fn refused(&self, key: queue::DoorbellKey, error: Error) {
             self.refused.set(Some((key, error)));
             self.refused_len.set(self.refused_len.get() + 1);
+        }
+        fn enqueue_classic(
+            &self, room: &mut u32, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
+        ) -> Result<u32> {
+            if self.fail.get() { return Err(EIO); }
+            let ch = *room;
+            let n = self.tx_len.get();
+            let mut recs = self.tx_recs.get();
+            if let Some(slot) = recs.get_mut(n) {
+                *slot = Some((ch, qinfo_va, head, event_slot, new_queue));
+            }
+            self.tx_recs.set(recs);
+            self.tx_len.set(n + 1);
+            Ok(ch)
         }
         fn ring_classic(&self, ch: u32) -> Result {
             self.ring(queue::DoorbellKey { compute: ch == 2, dm: ch, prio: 0 })
@@ -7120,6 +7234,99 @@ mod tests {
             );
             queue::unlock_then_ring(g, &mut db);
         }
+    }
+
+    #[test]
+    fn test_classic_render_tx_coalesce_and_comp_bar() {
+        use queue::{
+            can_coalesce_classic_render, may_defer_classic_doorbell as defer,
+            resolve_classic_comp_bar, ClassicRenderSubmit, ComputeLog, ComputeMark,
+            CLASSIC_RENDER_COALESCE_MAX_RING_ENTRIES as CAP,
+        };
+        let rc = decoded_pkt(uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER as u16);
+        let mk = |fs_h: u16, ta_h: u16, new_q: bool, ta_e: u32, fs_e: u32| ClassicRenderSubmit {
+            fs_qinfo_va: 0x1000, ta_qinfo_va: 0x2000, fs_head: fs_h, ta_head: ta_h,
+            fs_event_id: 0x71, ta_event_id: 0x70, new_queue: new_q,
+            ta_entries: ta_e, fs_entries: fs_e,
+        };
+
+        // Cold 14-pass chain: pass 0 emits immediately (new_queue=true); passes 1..13 fold
+        // into one FS + one TA TX SubmitRecord (4 TX records total instead of 28).
+        let mb_cold = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb_cold), FakeQueueLock::lock(&mb_cold));
+            let (mut ta_h, mut fs_h) = (0u16, 0u16);
+            for pass in 0..14usize {
+                ta_h = (ta_h + 2) & 0xff;
+                fs_h = (fs_h + 2) & 0xff;
+                let next = (pass + 1 < 14).then_some(&rc);
+                let d = defer(pass > 0, false, pass == 0, next, true);
+                db.publish_classic_render(mk(fs_h, ta_h, pass == 0, 2, 2), 1, 0, d, false);
+            }
+            eqs!(mb_cold.tx_len.get() => 2, mb_cold.rh() => (2, 1));
+            queue::unlock_then_ring(g, &mut db);
+            eqs!(
+                mb_cold.tx_len.get() => 4,
+                mb_cold.rh() => (4, 0),
+                mb_cold.tx_rec(0) => Some((1, 0x1000, 2, 0x71, true)),
+                mb_cold.tx_rec(1) => Some((0, 0x2000, 2, 0x70, true)),
+                mb_cold.tx_rec(2) => Some((1, 0x1000, 28, 0x71, false)),
+                mb_cold.tx_rec(3) => Some((0, 0x2000, 28, 0x70, false))
+            );
+        }
+
+        // Warm 14-pass chain crossing 256-entry ring wraparound: 2 TX records total.
+        let mb_warm = FakeMailbox::new();
+        {
+            let (mut db, g) = (queue::DoorbellBatch::new(&mb_warm), FakeQueueLock::lock(&mb_warm));
+            let (mut ta_h, mut fs_h) = (250u16, 252u16);
+            for pass in 0..14usize {
+                ta_h = (ta_h + 3) & 0xff;
+                fs_h = (fs_h + 2) & 0xff;
+                let next = (pass + 1 < 14).then_some(&rc);
+                let d = defer(true, false, false, next, true);
+                db.publish_classic_render(mk(fs_h, ta_h, false, 3, 2), 1, 0, d, false);
+            }
+            eqs!(mb_warm.tx_len.get() => 0, mb_warm.rh() => (0, 1));
+            queue::unlock_then_ring(g, &mut db);
+            eqs!(
+                mb_warm.tx_len.get() => 2,
+                mb_warm.rh() => (2, 0),
+                mb_warm.tx_rec(0) => Some((1, 0x1000, (252 + 28) & 0xff, 0x71, false)),
+                mb_warm.tx_rec(1) => Some((0, 0x2000, (250 + 42) & 0xff, 0x70, false))
+            );
+        }
+
+        // Ring-entry cap (<= 240) and InitBM boundaries force a clean split.
+        let base = mk(10, 10, false, CAP - 2, 10);
+        checks!(
+            can_coalesce_classic_render(&base, &mk(12, 12, false, 2, 2), false),
+            !can_coalesce_classic_render(&base, &mk(12, 13, false, 3, 2), false),
+            !can_coalesce_classic_render(&base, &mk(12, 12, false, 2, 2), true),
+            !can_coalesce_classic_render(&base, &mk(12, 12, true, 2, 2), false)
+        );
+
+        // comp_log exact comp_bar resolution, retired skip, and aged-out fallback.
+        let mut log = ok!(ComputeLog::new());
+        let pipe = Some((0x5000u64, 0x0500u32, 15u32));
+        for seq in 1..=5u64 {
+            log.note(ComputeMark { seq, kick: seq, stamp: seq * 0x100, ch: 0 });
+        }
+        eqs!(
+            resolve_classic_comp_bar(&log, 3, true, pipe, 1) => Some((0x5000, 0x0300, 15, 3)),
+            resolve_classic_comp_bar(&log, 2, true, pipe, 2) => None,
+            resolve_classic_comp_bar(&log, 3, false, pipe, 0) => None
+        );
+        // Age out seq 1..5 past COMPUTE_LOG (128): older target falls back to pipe.last_target.
+        for seq in 6..=140u64 {
+            log.note(ComputeMark { seq, kick: seq, stamp: seq * 0x100, ch: 0 });
+        }
+        eqs!(
+            resolve_classic_comp_bar(&log, 2, true, Some((0x5000, 0x8c00, 15)), 100)
+                => Some((0x5000, 0x8c00, 15, u64::MAX)),
+            resolve_classic_comp_bar(&log, 135, true, Some((0x5000, 0x8c00, 15)), 100)
+                => Some((0x5000, 135 * 0x100, 15, 135))
+        );
     }
 
     fn fw_va(o: u64) -> u64 { 0xffff_fc20_0000_0000 | o }
@@ -7595,21 +7802,34 @@ mod tests {
         pkt.utile_width_px = 32;
         pkt.utile_height_px = 32;
         let geo = cmd::ClassicGeometry::new(&pkt, 0x70_2001_0000, 2, 15);
-        assert!(cmd::classic_cluster_eligible(&pkt, &geo, true, 2));
-        assert!(cmd::classic_cluster_eligible(&pkt, &geo, true, 4));
-        assert!(cmd::classic_cluster_eligible(&pkt, &geo, true, 8));
-        assert!(!cmd::classic_cluster_eligible(&pkt, &geo, true, 1));
-        assert!(!cmd::classic_cluster_eligible(&pkt, &geo, false, 2));
+        assert!(cmd::classic_cluster_eligible(&pkt, &geo, true, 2, 1));
+        assert!(cmd::classic_cluster_eligible(&pkt, &geo, true, 4, 1));
+        assert!(cmd::classic_cluster_eligible(&pkt, &geo, true, 8, 1));
+        assert!(!cmd::classic_cluster_eligible(&pkt, &geo, true, 2, 0));
+        assert!(!cmd::classic_cluster_eligible(&pkt, &geo, true, 1, 1));
+        assert!(!cmd::classic_cluster_eligible(&pkt, &geo, false, 2, 1));
+
+        let mut pkt_16 = pkt;
+        pkt_16.utile_width_px = 16;
+        let geo_16 = cmd::ClassicGeometry::new(&pkt_16, 0x70_2001_0000, 2, 15);
+        assert!(!cmd::classic_cluster_eligible(&pkt_16, &geo_16, true, 2, 1));
+        assert!(cmd::classic_cluster_eligible(&pkt_16, &geo_16, true, 2, 2));
+
+        let mut pkt_msaa = pkt;
+        pkt_msaa.samples = 4;
+        let geo_msaa = cmd::ClassicGeometry::new(&pkt_msaa, 0x70_2001_0000, 2, 15);
+        assert!(!cmd::classic_cluster_eligible(&pkt_msaa, &geo_msaa, true, 2, 2));
+        assert!(cmd::classic_cluster_eligible(&pkt_msaa, &geo_msaa, true, 2, 3));
 
         let mut pkt_few = pkt;
         pkt_few.render_flags = uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_FEW_PRIMITIVES;
-        assert!(!cmd::classic_cluster_eligible(&pkt_few, &geo, true, 2));
+        assert!(!cmd::classic_cluster_eligible(&pkt_few, &geo, true, 2, 3));
 
         let mut pkt_nocl = pkt;
         pkt_nocl.render_flags =
             uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_NO_VERTEX_CLUSTERING;
-        assert!(!cmd::classic_cluster_eligible(&pkt_nocl, &geo, true, 2));
-        assert!(!cmd::classic_cluster_eligible(&pkt_nocl, &geo, true, 8));
+        assert!(!cmd::classic_cluster_eligible(&pkt_nocl, &geo, true, 2, 3));
+        assert!(!cmd::classic_cluster_eligible(&pkt_nocl, &geo, true, 8, 3));
 
         let cl = ok!(cmd::ClassicClusterLayout::new_for(
             &geo,
@@ -7619,9 +7839,24 @@ mod tests {
             vm::PB_HEAP_BYTES as u64,
         )
         .ok_or(EINVAL));
-        eqs!(cl.segment_control => 0x0020_0440, cl.segment_index => 4, cl.pb_pages => 0x3c);
+        eqs!(
+            cl.segment_control => 0x0020_0440,
+            cl.segment_index => 4,
+            cl.pb_pages => 0x3c,
+            cl.m1 - cl.m4 => 0x1c00,
+            vm::CLASSIC_CT_PTE => uat::PTE_GPU_SHARED_RW
+        );
         assert!(cl.ct_bytes <= vm::CLASSIC_CT_BYTES as u64);
         assert!(cl.meta_bytes <= cmd::CLASSIC_CT_META_2C_BYTES as u64);
+        checks!(
+            queue::classic_needs_clustered_ta_barrier(true, true, 0x100, false, 0),
+            !queue::classic_needs_clustered_ta_barrier(true, false, 0x100, false, 0),
+            !queue::classic_needs_clustered_ta_barrier(false, true, 0x100, false, 0),
+            !queue::classic_needs_clustered_ta_barrier(true, true, 0, false, 0),
+            !queue::classic_needs_clustered_ta_barrier(true, true, 0x100, true, 0x100),
+            !queue::classic_needs_clustered_ta_barrier(true, true, 0x100, true, 0x200),
+            queue::classic_needs_clustered_ta_barrier(true, true, 0x200, true, 0x100)
+        );
 
         let cl4 = ok!(cmd::ClassicClusterLayout::new_for(
             &geo,
@@ -10815,6 +11050,91 @@ mod tests {
     }
 
     #[test]
+    fn test_idle_fl_slot_state_machine() {
+        use fw::{IdleFlClaim, IdleFlEntry, IdleFlSlot, IdleFlTable};
+        let (j813, j704) = (chip::select_t8142(false), chip::select_t8142(true));
+        checks!(
+            fw::sksm_idle_render_freelist_release(j813),
+            fw::sksm_idle_render_freelist_release(j704),
+            fw::sksm_idle_render_freelist_release(ok!(chip::lookup_by_id(0x8142))),
+            !fw::sksm_idle_render_freelist_release(ok!(chip::lookup_by_id(0x6050))),
+            !fw::sksm_idle_render_freelist_release(ok!(chip::lookup_by_id(0x8140))),
+            fw::is_sksm_render_qid(0), fw::is_sksm_render_qid(1),
+            fw::is_sksm_render_qid(31), !fw::is_sksm_render_qid(32),
+            !fw::is_sksm_render_qid(63), fw::is_sksm_render_qid(64),
+            fw::is_sksm_render_qid(95), !fw::is_sksm_render_qid(96),
+        );
+
+        let entry = |ta_qid, fs_qid, fl_gen, fl_slot, ta_prod, fs_prod| IdleFlEntry {
+            ta_qid, fs_qid, fl_gen, fl_slot, ta_prod, fs_prod,
+        };
+
+        /* Armed -> Queued -> Cancelled in place before worker starts posting. */
+        let mut tbl = IdleFlTable::new();
+        let e0 = entry(0, 1, 7, 3, 6, 6);
+        tbl.arm(0, entry(0, 1, 0, 3, 6, 6));
+        eqs!(tbl.slot(0) => IdleFlSlot::Inactive);
+        tbl.arm(0, e0);
+        checks!(!tbl.has_pending(), tbl.queue_armed_if(|q| q == 1), tbl.has_pending());
+        eqs!(
+            tbl.slot(0) => IdleFlSlot::Queued(e0),
+            tbl.claim_fast(0) => IdleFlClaim::StillActive,
+            tbl.slot(0) => IdleFlSlot::Inactive,
+            tbl.begin_next_queued() => None,
+        );
+        checks!(!tbl.has_pending());
+
+        /* Armed -> Queued -> Posting -> Posted(seq) -> Claimed(Released(seq)). */
+        let e2 = entry(4, 5, 9, 4, 12, 12);
+        let e3 = entry(6, 7, 11, 6, 18, 18);
+        tbl.arm(2, e2);
+        tbl.arm(3, e3);
+        /* Busy fs_qid=7 stays Armed while idle fs_qid=5 transitions to Queued. */
+        checks!(tbl.queue_armed_if(|q| q != 7));
+        eqs!(
+            tbl.slot(2) => IdleFlSlot::Queued(e2),
+            tbl.slot(3) => IdleFlSlot::Armed(e3),
+            tbl.begin_next_queued() => Some((2, e2)),
+            tbl.slot(2) => IdleFlSlot::Posting,
+            tbl.claim_fast(2) => IdleFlClaim::WaitPosting,
+        );
+        checks!(tbl.has_pending());
+        tbl.finish_posting(2, Some(42));
+        checks!(!tbl.has_pending());
+        eqs!(
+            tbl.slot(2) => IdleFlSlot::Posted { posted_seq: 42 },
+            tbl.claim_fast(2) => IdleFlClaim::Released(42),
+            tbl.slot(2) => IdleFlSlot::Inactive,
+            tbl.claim_fast(2) => IdleFlClaim::StillActive,
+        );
+
+        /* Error or unconsumed inner queues roll Posting back to Inactive. */
+        checks!(tbl.queue_armed_if(|_| true));
+        eqs!(tbl.begin_next_queued() => Some((3, e3)));
+        tbl.finish_posting(3, None);
+        eqs!(
+            tbl.slot(3) => IdleFlSlot::Inactive,
+            tbl.claim_fast(3) => IdleFlClaim::StillActive,
+        );
+
+        /* Armed slot cancelled directly by claim_fast without queueing. */
+        let e4 = entry(8, 9, 13, 5, 24, 24);
+        tbl.arm(4, e4);
+        eqs!(
+            tbl.claim_fast(4) => IdleFlClaim::StillActive,
+            tbl.slot(4) => IdleFlSlot::Inactive,
+        );
+
+        /* clear_slot and clear_all reset slots cleanly. */
+        tbl.arm(1, entry(2, 3, 2, 1, 3, 3));
+        tbl.arm(5, entry(10, 11, 15, 7, 9, 9));
+        tbl.clear_slot(1);
+        eqs!(tbl.slot(1) => IdleFlSlot::Inactive);
+        tbl.clear_all();
+        eqs!(tbl.slot(5) => IdleFlSlot::Inactive);
+    }
+
+    #[test]
     fn test_t8152_g18g_spec_and_27_2_initdata() {
         let g18 = ok!(chip::lookup_by_id(0x8152));
         checks!(
@@ -10822,6 +11142,7 @@ mod tests {
             g18.has_flag(chip::CHIP_F_PSD_POWER),
             g18.firmware_cross_waits(), g18.firmware_render_cross_waits(),
             fw::sksm_j813_defer_eps(g18),
+            !fw::sksm_idle_render_freelist_release(g18),
             core::ptr::eq(ok!(g18.m5), &chip::M5_J873),
         );
         eqs!(

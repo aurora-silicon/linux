@@ -1394,7 +1394,6 @@
 				#power-domain-cells = <0x00>;
 				#reset-cells = <0x00>;
 				power-domains = <&ps_fab5_soc>;
-				apple,always-on;
 				status = "okay";
 			};
 
