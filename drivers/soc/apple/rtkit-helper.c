@@ -1004,6 +1004,7 @@ static struct platform_driver apple_rtkit_helper_driver = {
 		/* The live MTP input session is announced only once per boot. */
 		.suppress_bind_attrs = true,
 		.pm = pm_sleep_ptr(&apple_rtkit_helper_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = apple_rtkit_helper_probe,
 	.remove = apple_rtkit_helper_remove,
