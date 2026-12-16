@@ -2187,6 +2187,46 @@ pub(crate) const fn sksm_j813_defer_eps(spec: &ChipSpec) -> bool {
     spec.is_j813_forms()
 }
 
+/// Boot stage at which an SKSM chip clears `SGX_G17_GATING_CTRL` (`0x6` -> `0`), matching
+/// `drm/asahi` (`g17/mod.rs` `boot_m5` / `M5Preparation` / `boot`):
+/// - `PostAsc`: right after both ASCs start (T8142 / J813 / J704).
+/// - `PostInit`: before InitData publication (T6050 via `prepare_m5_firmware`, T8140 via
+///   `fabric_bridge`).
+/// - `None`: untouched (T6040 / T6041 and Classic).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SksmGatingClear {
+    None,
+    PostAsc,
+    PostInit,
+}
+
+#[inline]
+pub(crate) const fn sksm_gating_clear_stage(spec: &ChipSpec) -> SksmGatingClear {
+    if spec.is_j813_forms() {
+        SksmGatingClear::PostAsc
+    } else if spec.has_flag(CHIP_F_M5_FW_PREP | CHIP_F_FABRIC_BRIDGE) {
+        SksmGatingClear::PostInit
+    } else {
+        SksmGatingClear::None
+    }
+}
+
+/// Region C offset of the SKSM power-assert tally, matching `drm/asahi`
+/// (`COMMON26_GRAPH.power_assert_tally = 0x0e75`, M5 `POWER_ASSERT_TALLY = 0x1c99`,
+/// v26b123 `0x0e55`, and G17P `0x0e51`).
+#[inline]
+pub(crate) const fn sksm_power_assert_tally_off_for(spec: &ChipSpec) -> usize {
+    if spec.is_j813_forms() {
+        0x0e75
+    } else if spec.is_m5_family() {
+        0x1c99
+    } else if spec.is_sksm_v26b123() {
+        v26::V26B123_REGION_C_POWER_ASSERT_TALLY_OFF
+    } else {
+        0x0e51
+    }
+}
+
 /// Wait-hint validity horizon in milliseconds: always short-horizon (`8 ms`) on
 /// submit, extended to `20 ms` while sustained feeder or GPU-bound work is active.
 #[inline]
@@ -4444,7 +4484,8 @@ impl Firmware {
             && self.sgx_size > (regs::SGX_G17_M5_PREP + 4) as u64 {
             self.sgx_rmw32(regs::SGX_G17_M5_PREP, 0, 1, false);
         }
-        if self.spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
+        if sksm_gating_clear_stage(self.spec) == SksmGatingClear::PostInit
+            && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64 {
             self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x6, 0, false);
         }
         shim::dsb_sy();
@@ -4495,7 +4536,9 @@ impl Firmware {
         if j813 {
             if let Some(sec) = rtk_sec { Self::start_sksm_asc(sec, self.mbox_sec, None, false)?; }
             Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc), false)?;
-            if !self.sgx_base.is_null() && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64 {
+            if sksm_gating_clear_stage(self.spec) == SksmGatingClear::PostAsc
+                && !self.sgx_base.is_null()
+                && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64 {
                 self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x6, 0, false);
                 shim::dsb_sy();
             }
@@ -5369,11 +5412,7 @@ impl Firmware {
 
     #[inline]
     fn sksm_power_assert_tally_off(&self) -> usize {
-        if self.spec.is_m5_family() {
-            0x1c99
-        } else if self.spec.is_sksm_v26b123() {
-            v26::V26B123_REGION_C_POWER_ASSERT_TALLY_OFF
-        } else { 0x0e51 }
+        sksm_power_assert_tally_off_for(self.spec)
     }
 
     fn sksm_power_assert_tally(&self) -> u32 {

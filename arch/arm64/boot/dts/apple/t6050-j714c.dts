@@ -643,3 +643,5 @@
 	height-mm = <196>;
 	adj-height-mm = <189>;
 };
+
+#include "t6050-qspi-nvram.dtsi"

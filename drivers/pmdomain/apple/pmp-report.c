@@ -2597,6 +2597,7 @@ static struct platform_driver apple_pmp_report_driver = {
 		.pm = pm_sleep_ptr(&apple_pmp_report_pm_ops),
 		/* Power-domain providers are not intended for manual unbinding. */
 		.suppress_bind_attrs = true,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 

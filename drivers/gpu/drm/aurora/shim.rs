@@ -1482,16 +1482,18 @@ pub(crate) struct AdtGpuClassic {
     pub(crate) tables: u32,
     pub(crate) freq_mhz: [u32; 16],
     pub(crate) aux_freq_mhz: [u32; 16],
-    pub(crate) volt_mv: [[u32; 16]; 4],
-    pub(crate) sram_mv: [[u32; 16]; 4],
+    pub(crate) volt_mv: [[u32; 16]; 8],
+    pub(crate) sram_mv: [[u32; 16]; 8],
+    pub(crate) cs_dies: u32,
     pub(crate) cs_count: u32,
-    pub(crate) cs_sram_floor_mv: u32,
+    pub(crate) cs_sram_floor_mv: [u32; 2],
     pub(crate) cs_freq_mhz: [u32; 16],
-    pub(crate) cs_volt_mv: [u32; 16],
+    pub(crate) cs_volt_mv: [[u32; 16]; 2],
+    pub(crate) afr_dies: u32,
     pub(crate) afr_count: u32,
-    pub(crate) afr_sram_floor_mv: u32,
+    pub(crate) afr_sram_floor_mv: [u32; 2],
     pub(crate) afr_freq_mhz: [u32; 16],
-    pub(crate) afr_volt_mv: [u32; 16],
+    pub(crate) afr_volt_mv: [[u32; 16]; 2],
     pub(crate) memory_controllers: u32,
     pub(crate) power_sample_clks: u32,
     pub(crate) avg_power_filter_tc_ms: u32,
@@ -1502,7 +1504,7 @@ pub(crate) fn adt_read_gpu_classic() -> Option<AdtGpuClassic> {
     let mut out = AdtGpuClassic::default();
     // SAFETY: `out` is a valid `#[repr(C)]` struct matching `struct aurora_adt_gpu_classic`.
     let n = unsafe { aurora_shim_adt_read_gpu_classic(&mut out) };
-    if n >= 2 && out.tables >= 1 && out.tables <= 4 {
+    if n >= 2 && out.tables >= 1 && out.tables <= 8 {
         Some(out)
     } else {
         None

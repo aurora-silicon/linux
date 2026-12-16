@@ -735,3 +735,5 @@
 #include "t6050-sdreader-power.dtsi"
 
 #include "macbook-pro-14-lcd-camera-cutout.dtsi"
+
+#include "t6050-qspi-nvram.dtsi"
