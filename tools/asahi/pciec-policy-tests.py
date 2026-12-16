@@ -2683,6 +2683,7 @@ typedef struct { int v; } atomic_t;
 #define EIO 5
 #define APPLE_DPIN_MAX 2
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, val) ((x) = (val))
 #define lockdep_assert_held(l) ((void)(l))
 #define scoped_guard(type, lock) if ((void)(lock), 1)
 #define dev_err(dev, ...) ((void)(dev), errs++)
@@ -2710,6 +2711,7 @@ struct apple_cio {
     struct apple_dpin_ctx dpin[APPLE_DPIN_MAX];
     bool pcie_tunnel_populated, pcie_quiesce_pending;
     bool resume_link_failed, link_lost_restart, link_lost_recheck;
+    bool link_lost_usb_held;
     unsigned int link_lost_cycles;
     u64 link_lost_cycle_activity;
     atomic_t fw_dead_end, fw_dead_end_logged;
@@ -2801,6 +2803,13 @@ int main(void)
     assert(!acio.link_lost_restart && !acio.link_lost_recheck);
     assert(acio.link_lost_cycles == 0);
 
+    /* linux#6631: a stopped port forgets that a USB device held its restart. */
+    acio = (struct apple_cio){ .hw = &plain, .dev = &dev, .nhi_pdev = &nhi,
+                               .current_cable_info = 0x51, .rtk = &rtk,
+                               .link_lost_usb_held = true };
+    assert(apple_cio_stop(&acio, APPLE_CIO_AWAKE_KEEP) == 0);
+    assert(!acio.link_lost_usb_held);
+
     puts("PASS: ACIO stop keeps the port or its domains up for a router that does not sleep");
     return 0;
 }
@@ -2834,6 +2843,8 @@ def test_cio_stop(out, acio):
             'acio->link_lost_recheck = false;'),
         'cio-stop-phy-not-told': (
             'apple_t6040_cio_router_stopped(acio->t6040_phy);', '(void)acio;'),
+        'cio-stop-keeps-usb-hold': (
+            'WRITE_ONCE(acio->link_lost_usb_held, false);', '(void)acio;'),
     }
     cases = {'cio-stop-production': code}
     for name, (old, new) in muts.items():
@@ -3104,6 +3115,12 @@ struct apple_cio {
     u64 link_lost_cycle_activity;
     atomic_t fw_dead_end;
     bool removing, resume_recovery_failed, sleep_peer_wanted, link_lost_restart;
+    bool link_lost_usb_held;
+};
+enum apple_link_lost_gate {
+    APPLE_LINK_LOST_PROCEED,
+    APPLE_LINK_LOST_HOLD,
+    APPLE_LINK_LOST_SETTLE,
 };
 #define container_of(p, type, member) ((type *)(p))
 #define to_delayed_work(w) (w)
@@ -3119,13 +3136,25 @@ struct apple_cio {
 #define READ_ONCE(v) (v)
 #define WRITE_ONCE(v, x) ((v) = (x))
 #define scoped_cond_guard(name, fail, p) if (*(p)) { fail; } else
-static int pending, probes, notifications;
+static int pending, probes, notifications, usb_checks;
+static bool peer;
+static enum apple_link_lost_gate usb_gate;
+static unsigned long usb_delay;
 static bool apple_cio_has_peer(struct apple_cio *acio, u64 *activity)
 {
     assert(!acio->lock);
     probes++;
     *activity = 42;
-    return false;
+    return peer;
+}
+/* linux#6631: what the port's USB devices say, as apple-link-lost.h decides it. */
+static enum apple_link_lost_gate apple_cio_link_lost_usb(struct apple_cio *acio,
+                                                         unsigned long *delay)
+{
+    assert(!acio->lock);
+    usb_checks++;
+    *delay = usb_delay;
+    return usb_gate;
 }
 static void typec_thunderbolt_switch_notify(int sw) { notifications++; }
 static void queue_delayed_work(int wq, struct work_struct *work, int ms)
@@ -3154,7 +3183,33 @@ int main(void)
     port.link_lost_gen = port.start_gen;
     apple_cio_link_lost_work(&port.link_lost_work);
     assert(probes == 1 && notifications == 1 && port.link_lost_cycles == 1);
+    assert(usb_checks == 1);
     puts("PASS: busy CIO link check defers without replacing newer work");
+
+    /* linux#6631: the cable partner is a USB device on the port: no restart. */
+    usb_gate = APPLE_LINK_LOST_HOLD;
+    apple_cio_link_lost_work(&port.link_lost_work);
+    assert(probes == 2 && usb_checks == 2 && notifications == 1 && !pending);
+    assert(port.link_lost_cycles == 1);
+    /* It has just left: look again once it has had time to come back. */
+    usb_gate = APPLE_LINK_LOST_SETTLE;
+    usb_delay = 7000;
+    apple_cio_link_lost_work(&port.link_lost_work);
+    assert(usb_checks == 3 && notifications == 1 && pending == 7000);
+    assert(port.link_lost_cycles == 1);
+    /* Gone for good and the link still down: the restart goes ahead. */
+    pending = 0;
+    usb_gate = APPLE_LINK_LOST_PROCEED;
+    apple_cio_link_lost_work(&port.link_lost_work);
+    assert(usb_checks == 4 && notifications == 2 && port.link_lost_cycles == 2);
+    assert(!pending);
+    /* A peer that is back ends a hold without asking the USB side. */
+    port.link_lost_usb_held = true;
+    peer = true;
+    apple_cio_link_lost_work(&port.link_lost_work);
+    assert(usb_checks == 4 && notifications == 2 && !pending);
+    assert(!port.link_lost_usb_held && !port.link_lost_cycles);
+    puts("PASS: a USB device on the port holds or delays the link-lost restart");
     return 0;
 }
 '''
@@ -3168,6 +3223,19 @@ def test_cio_link_retry(out, acio):
         'cio-link-replace-newer': worker.replace('queue_delayed_work(', 'mod_delayed_work('),
         'cio-link-ignore-generation': worker.replace('acio->start_gen != READ_ONCE(acio->link_lost_gen)', 'false'),
     }
+    # linux#6631: the USB gate and the hold it leaves behind.
+    usb_muts = {
+        'cio-link-ignore-usb-hold': ('case APPLE_LINK_LOST_HOLD:\n\t\t\treturn;',
+                                     'case APPLE_LINK_LOST_HOLD:\n\t\t\tbreak;'),
+        'cio-link-settle-restarts': (
+            'mod_delayed_work(system_freezable_wq, &acio->link_lost_work, delay);\n\t\t\treturn;',
+            'break;'),
+        'cio-link-peer-keeps-usb-hold': (
+            'WRITE_ONCE(acio->link_lost_usb_held, false);\n\t\t\treturn;', 'return;'),
+    }
+    for name, (old, new) in usb_muts.items():
+        assert worker.count(old) == 1, name
+        cases[name] = worker.replace(old, new)
     run_cases(out, {k: CIO_LINK_RETRY_FIXTURE.replace('/* PRODUCTION */', v)
                     for k, v in cases.items()})
 
