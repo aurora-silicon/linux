@@ -1354,7 +1354,8 @@ compute_par:
  * path did not succeed, *unless* it indicates a S1 permission or
  * access fault.
  */
-static u64 __kvm_at_s1e01_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
+static int __kvm_at_s1e01_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr,
+			       u64 *par_out)
 {
 	struct kvm_hyp_at_req req = {
 		.op		= op,
@@ -1367,6 +1368,7 @@ static u64 __kvm_at_s1e01_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 	struct kvm_s2_mmu *mmu;
 	bool mmu_cs;
 	u64 par = SYS_PAR_EL1_F;
+	int ret;
 
 	/*
 	 * We've trapped, so everything is live on the CPU. As we will
@@ -1394,8 +1396,10 @@ static u64 __kvm_at_s1e01_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 	 * happens, admit defeat immediately and use the SW (slow) path.
 	 */
 	mmu = lookup_s2_mmu(vcpu);
-	if (!mmu)
-		return par;
+	if (!mmu) {
+		*par_out = par;
+		return 0;
+	}
 
 	__mmu_config_save(&config);
 
@@ -1422,12 +1426,13 @@ static u64 __kvm_at_s1e01_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 
 skip_mmu_switch:
 	/* Temporarily switch back to guest context */
-	par = kvm_hyp_mon_at_exec(&req);
+	ret = kvm_hyp_mon_at_exec(&req, &par);
 
 	if (mmu_cs)
 		__mmu_config_restore(&config);
 
-	return par;
+	*par_out = par;
+	return ret;
 }
 
 static bool par_check_s1_perm_fault(u64 par)
@@ -1448,8 +1453,14 @@ static bool par_check_s1_access_fault(u64 par)
 
 int __kvm_at_s1e01(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 {
-	u64 par = __kvm_at_s1e01_fast(vcpu, op, vaddr);
+	u64 par = SYS_PAR_EL1_F;
 	int ret;
+
+	ret = __kvm_at_s1e01_fast(vcpu, op, vaddr, &par);
+	if (unlikely(ret < 0)) {
+		kvm_hyp_mon_fail_vm(vcpu->kvm);
+		return ret;
+	}
 
 	/*
 	 * If PAR_EL1 reports that AT failed on a S1 permission or access
@@ -1473,8 +1484,8 @@ int __kvm_at_s1e01(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 
 int __kvm_at_s1e2(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 {
-	u64 par;
-	int ret;
+	u64 par = SYS_PAR_EL1_F;
+	int ret = 0;
 
 	/*
 	 * We've trapped, so everything is live on the CPU. As we will be
@@ -1500,21 +1511,26 @@ int __kvm_at_s1e2(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 		switch (op) {
 		case OP_AT_S1E2R:
 			req.op = OP_AT_S1E1R;
-			par = kvm_hyp_mon_at_exec(&req);
+			ret = kvm_hyp_mon_at_exec(&req, &par);
 			break;
 		case OP_AT_S1E2W:
 			req.op = OP_AT_S1E1W;
-			par = kvm_hyp_mon_at_exec(&req);
+			ret = kvm_hyp_mon_at_exec(&req, &par);
 			break;
 		case OP_AT_S1E2A:
 			req.op = OP_AT_S1E1A;
-			par = kvm_hyp_mon_at_exec(&req);
+			ret = kvm_hyp_mon_at_exec(&req, &par);
 			break;
 		default:
 			WARN_ON_ONCE(1);
 			par = SYS_PAR_EL1_F;
 			break;
 		}
+	}
+
+	if (unlikely(ret < 0)) {
+		kvm_hyp_mon_fail_vm(vcpu->kvm);
+		return ret;
 	}
 
 	/* We failed the translation, let's replay it in slow motion */

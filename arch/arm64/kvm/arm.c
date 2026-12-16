@@ -1300,6 +1300,12 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 
 	vcpu_load(vcpu);
 
+	if (kvm_hyp_mon_is_enabled() && unlikely(READ_ONCE(vcpu->kvm->vm_dead))) {
+		kvm_vm_dead(vcpu->kvm);
+		ret = -EIO;
+		goto out;
+	}
+
 	if (!vcpu->wants_to_run) {
 		ret = -EINTR;
 		goto out;
@@ -1422,7 +1428,7 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 		 * context synchronization event) is necessary to ensure that
 		 * pending interrupts are taken.
 		 */
-		if (ARM_EXCEPTION_CODE(ret) == ARM_EXCEPTION_IRQ) {
+		if (ret >= 0 && ARM_EXCEPTION_CODE(ret) == ARM_EXCEPTION_IRQ) {
 			local_irq_enable();
 			isb();
 			local_irq_disable();
@@ -1431,6 +1437,13 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 		guest_timing_exit_irqoff();
 
 		local_irq_enable();
+
+		if (unlikely(ret < 0)) {
+			kvm_nested_sync_hwstate(vcpu);
+			preempt_enable();
+			kvm_vm_dead(vcpu->kvm);
+			break;
+		}
 
 		trace_kvm_exit(ret, kvm_vcpu_trap_get_class(vcpu), *vcpu_pc(vcpu));
 

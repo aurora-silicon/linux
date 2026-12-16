@@ -181,14 +181,21 @@ NOKPROBE_SYMBOL(sysreg_save_guest_state_vhe);
 
 void sysreg_restore_host_state_vhe(struct kvm_cpu_context *ctxt)
 {
-	__sysreg_restore_common_state(ctxt);
+	int ret = __sysreg_restore_common_state(ctxt);
+
+	if (unlikely(ret < 0))
+		panic("kvm_hyp_mon: host POR_EL0 restore refused (%d)", ret);
 }
 NOKPROBE_SYMBOL(sysreg_restore_host_state_vhe);
 
-void sysreg_restore_guest_state_vhe(struct kvm_cpu_context *ctxt)
+int sysreg_restore_guest_state_vhe(struct kvm_cpu_context *ctxt)
 {
-	__sysreg_restore_common_state(ctxt);
+	int ret = __sysreg_restore_common_state(ctxt);
+
+	if (unlikely(ret < 0))
+		return ret;
 	__sysreg_restore_el2_return_state(ctxt);
+	return 0;
 }
 NOKPROBE_SYMBOL(sysreg_restore_guest_state_vhe);
 

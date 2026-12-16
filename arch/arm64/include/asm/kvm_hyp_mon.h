@@ -23,6 +23,7 @@
 #include <asm/sysreg.h>
 #include <asm/tlbflush.h>
 
+struct kvm;
 struct kvm_s2_mmu;
 
 /**
@@ -118,6 +119,7 @@ struct kvm_hyp_at_req {
  *                  from @old to @new (with TLB invalidation on @mmu/@addr
  *                  unless @skip_bbm_tlbi is set); returns true on success.
  * @load_stage2:    Install stage-2 translation context (@vtcr, @vttbr).
+ *                  Returns 0 on success or a negative errno if refused.
  * @enter_guest:    Enter guest EL2 control state (@hcr, and @hcrx when
  *                  @set_hcrx is true). KVM installs HCR_E2H=1, HCR_TGE=0,
  *                  HCR_VM=1, and HCR_TIDCP=1 for all guest modes (non-nested,
@@ -127,29 +129,34 @@ struct kvm_hyp_at_req {
  *                  from L1's virtual HCR_EL2. HCRX_EL2 only affects EL1/EL0
  *                  and excludes TMEA, PTTWI, and EnIDCP128 for nested guests.
  *                  VBAR_EL1 (host VBAR_EL2) and VNCR_EL2 are written directly
- *                  by EL2.
+ *                  by EL2. Returns 0 on success or a negative errno if
+ *                  refused (in which case KVM must not enter the guest).
  * @leave_guest:    Restore host EL2 control state (@hcr, and @hcrx when
  *                  @set_hcrx is true). KVM passes @hcr == HCR_HOST_VHE_FLAGS
  *                  (E2H=1, TGE=1, VM=0, TIDCP=0) and the boot host HCRX_EL2.
+ *                  Returns 0 on success or a negative errno if refused.
  * @tlb_exec:       Temporarily install the target stage-2 context and clear
  *                  HCR_EL2.TGE (noting that KVM's in-kernel sequence clears
  *                  TGE from HCR_HOST_VHE_FLAGS with VM=0 and TIDCP=0 since
  *                  no guest executes during TLBI), execute the TLB/IC
  *                  maintenance described by @req, and restore
  *                  HCR_HOST_VHE_FLAGS (and previous stage-2 context if
- *                  requested), all in one call.
+ *                  requested), all in one call. Returns 0 on success or a
+ *                  negative errno if refused.
  * @write_por_el0:  Program POR_EL0 to @val when FEAT_S1POE is present.
  *                  Whether EL2 writes to POR_EL0 are blocked by a given
  *                  platform monitor is currently unknown on hardware without
- *                  FEAT_S1POE.
+ *                  FEAT_S1POE. Returns 0 on success or a negative errno.
  * @at_exec:        Temporarily install the guest context in @req, execute the
- *                  requested AT instruction, restore host state, and return
- *                  PAR_EL1 (or SYS_PAR_EL1_F on failure). Note that
- *                  __kvm_at_s1e01_fast passes vcpu->arch.hcr_el2 (E2H=1,
- *                  TGE=0, VM=1, TIDCP=1), while __kvm_at_s1e2 derives @hcr
- *                  from HCR_HOST_VHE_FLAGS (E2H=1, TGE=0, VM=1, TIDCP=0, plus
- *                  NV|NV1 when !E2H in guest EL2); no guest instructions run
- *                  during @at_exec.
+ *                  requested AT instruction, restore host state, and store
+ *                  PAR_EL1 (or SYS_PAR_EL1_F on translation failure) into
+ *                  @par_out. Returns 0 when the AT instruction executed (even
+ *                  if PAR_EL1.F is set), or a negative errno if the backend
+ *                  refused the operation. Note that __kvm_at_s1e01_fast passes
+ *                  vcpu->arch.hcr_el2 (E2H=1, TGE=0, VM=1, TIDCP=1), while
+ *                  __kvm_at_s1e2 derives @hcr from HCR_HOST_VHE_FLAGS (E2H=1,
+ *                  TGE=0, VM=1, TIDCP=0, plus NV|NV1 when !E2H in guest EL2);
+ *                  no guest instructions run during @at_exec.
  *
  * Any callback left NULL falls back to the built-in in-kernel operation.
  */
@@ -169,12 +176,12 @@ struct kvm_hyp_mon_ops {
 			       s8 level, bool shared, struct kvm_s2_mmu *mmu,
 			       u64 addr, bool skip_bbm_tlbi);
 
-	void (*load_stage2)(u64 vtcr, u64 vttbr);
-	void (*enter_guest)(u64 hcr, u64 hcrx, bool set_hcrx);
-	void (*leave_guest)(u64 hcr, u64 hcrx, bool set_hcrx);
+	int (*load_stage2)(u64 vtcr, u64 vttbr);
+	int (*enter_guest)(u64 hcr, u64 hcrx, bool set_hcrx);
+	int (*leave_guest)(u64 hcr, u64 hcrx, bool set_hcrx);
 	int (*tlb_exec)(const struct kvm_hyp_tlb_req *req);
-	void (*write_por_el0)(u64 val);
-	u64 (*at_exec)(const struct kvm_hyp_at_req *req);
+	int (*write_por_el0)(u64 val);
+	int (*at_exec)(const struct kvm_hyp_at_req *req, u64 *par_out);
 };
 
 static inline int kvm_hyp_tlbi_s1e2_op(u64 va, u64 sys_encoding)
@@ -410,12 +417,13 @@ static __always_inline void kvm_hyp_mon_s2_make_pte(kvm_pte_t *ptep,
  * when CONFIG_KVM_ARM_HYP_MEDIATION is enabled so that no KVM caller contains
  * an msr instruction targeting HCR, HCRX, VTTBR, VTCR, or POR_EL0.
  */
-void kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr);
-void kvm_hyp_mon_enter_guest(u64 hcr, u64 hcrx, bool set_hcrx);
-void kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx, bool set_hcrx);
+int kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr);
+int kvm_hyp_mon_enter_guest(u64 hcr, u64 hcrx, bool set_hcrx);
+int kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx, bool set_hcrx);
 int kvm_hyp_mon_tlb_exec(const struct kvm_hyp_tlb_req *req);
-void kvm_hyp_mon_write_por_el0(u64 val);
-u64 kvm_hyp_mon_at_exec(const struct kvm_hyp_at_req *req);
+int kvm_hyp_mon_write_por_el0(u64 val);
+int kvm_hyp_mon_at_exec(const struct kvm_hyp_at_req *req, u64 *par_out);
+void kvm_hyp_mon_fail_vm(struct kvm *kvm);
 
 #else /* !CONFIG_KVM_ARM_HYP_MEDIATION || __KVM_NVHE_HYPERVISOR__ */
 
@@ -486,7 +494,7 @@ __kvm_hyp_mon_s2_bbm_set_pte(kvm_pte_t *ptep, kvm_pte_t old, kvm_pte_t new,
 	return false;
 }
 
-static __always_inline void kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr)
+static __always_inline int kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr)
 {
 	write_sysreg(vtcr, vtcr_el2);
 	write_sysreg(vttbr, vttbr_el2);
@@ -497,22 +505,25 @@ static __always_inline void kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr)
 	 * the guest.
 	 */
 	asm(ALTERNATIVE("nop", "isb", ARM64_WORKAROUND_SPECULATIVE_AT));
+	return 0;
 }
 
-static __always_inline void kvm_hyp_mon_enter_guest(u64 hcr, u64 hcrx,
-						    bool set_hcrx)
+static __always_inline int kvm_hyp_mon_enter_guest(u64 hcr, u64 hcrx,
+						   bool set_hcrx)
 {
 	write_sysreg_hcr(hcr);
 	if (set_hcrx)
 		write_sysreg_s(hcrx, SYS_HCRX_EL2);
+	return 0;
 }
 
-static __always_inline void kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx,
-						    bool set_hcrx)
+static __always_inline int kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx,
+						   bool set_hcrx)
 {
 	if (set_hcrx)
 		write_sysreg_s(hcrx, SYS_HCRX_EL2);
 	write_sysreg_hcr(hcr);
+	return 0;
 }
 
 static __always_inline int kvm_hyp_mon_tlb_exec(const struct kvm_hyp_tlb_req *req)
@@ -577,9 +588,10 @@ static __always_inline int kvm_hyp_mon_tlb_exec(const struct kvm_hyp_tlb_req *re
 	return ret;
 }
 
-static __always_inline void kvm_hyp_mon_write_por_el0(u64 val)
+static __always_inline int kvm_hyp_mon_write_por_el0(u64 val)
 {
 	write_sysreg_s(val, SYS_POR_EL0);
+	return 0;
 }
 
 static __always_inline bool __kvm_hyp_at_s1e1p(u32 op, u64 vaddr,
@@ -609,7 +621,8 @@ static __always_inline bool __kvm_hyp_at_s1e1p(u32 op, u64 vaddr,
 	return fail;
 }
 
-static __always_inline u64 kvm_hyp_mon_at_exec(const struct kvm_hyp_at_req *req)
+static __always_inline int kvm_hyp_mon_at_exec(const struct kvm_hyp_at_req *req,
+					       u64 *par_out)
 {
 	u64 saved_vttbr = 0, saved_vtcr = 0, saved_por_el0 = 0;
 	u64 par = SYS_PAR_EL1_F;
@@ -676,7 +689,12 @@ static __always_inline u64 kvm_hyp_mon_at_exec(const struct kvm_hyp_at_req *req)
 		write_sysreg(saved_vtcr, vtcr_el2);
 	}
 
-	return par;
+	*par_out = par;
+	return 0;
+}
+
+static __always_inline void kvm_hyp_mon_fail_vm(struct kvm *kvm)
+{
 }
 
 #endif /* CONFIG_KVM_ARM_HYP_MEDIATION && !__KVM_NVHE_HYPERVISOR__ */

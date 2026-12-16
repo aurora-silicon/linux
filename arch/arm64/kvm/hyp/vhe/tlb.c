@@ -57,6 +57,9 @@ static int run_vmid_tlbi(struct kvm_s2_mmu *mmu, struct kvm_hyp_tlb_req *req)
 
 	local_irq_restore(flags);
 
+	if (unlikely(ret < 0) && mmu && mmu->arch)
+		kvm_hyp_mon_fail_vm(kvm_s2_mmu_to_kvm(mmu));
+
 	return ret;
 }
 

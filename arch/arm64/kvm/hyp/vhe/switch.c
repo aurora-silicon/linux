@@ -116,32 +116,35 @@ static u64 __compute_hcr(struct kvm_vcpu *vcpu)
 	return hcr | (guest_hcr & ~NV_HCR_GUEST_EXCLUDE);
 }
 
-static __always_inline void vhe_enter_guest_context(struct kvm_vcpu *vcpu,
-						    u64 hcr)
+static __always_inline int vhe_enter_guest_context(struct kvm_vcpu *vcpu,
+						   u64 hcr)
 {
 	bool set_hcrx = IS_ENABLED(CONFIG_KVM_ARM_HYP_MEDIATION) &&
 			cpus_have_final_cap(ARM64_HAS_HCX);
 	u64 hcrx = set_hcrx ? __compute_hcrx(vcpu) : 0;
 
-	kvm_hyp_mon_enter_guest(hcr, hcrx, set_hcrx);
+	return kvm_hyp_mon_enter_guest(hcr, hcrx, set_hcrx);
 }
 
-static __always_inline void vhe_leave_guest_context(u64 hcr)
+static __always_inline int vhe_leave_guest_context(u64 hcr)
 {
 	bool set_hcrx = IS_ENABLED(CONFIG_KVM_ARM_HYP_MEDIATION) &&
 			cpus_have_final_cap(ARM64_HAS_HCX);
 	u64 hcrx = set_hcrx ?
 		   ctxt_sys_reg(host_data_ptr(host_ctxt), HCRX_EL2) : 0;
 
-	kvm_hyp_mon_leave_guest(hcr, hcrx, set_hcrx);
+	return kvm_hyp_mon_leave_guest(hcr, hcrx, set_hcrx);
 }
 
-static void __activate_traps(struct kvm_vcpu *vcpu)
+static int __activate_traps(struct kvm_vcpu *vcpu)
 {
 	u64 val, hcr;
+	int ret;
 
 	hcr = ___activate_traps_hcr(__compute_hcr(vcpu));
-	vhe_enter_guest_context(vcpu, hcr);
+	ret = vhe_enter_guest_context(vcpu, hcr);
+	if (unlikely(ret < 0))
+		return ret;
 	___activate_traps_vsesr(vcpu, hcr);
 
 	if (has_cntpoff()) {
@@ -167,16 +170,21 @@ static void __activate_traps(struct kvm_vcpu *vcpu)
 	__activate_cptr_traps(vcpu);
 
 	write_sysreg(__this_cpu_read(kvm_hyp_vector), vbar_el1);
+	return 0;
 }
 NOKPROBE_SYMBOL(__activate_traps);
 
 static void __deactivate_traps(struct kvm_vcpu *vcpu)
 {
 	const char *host_vectors = vectors;
+	int ret;
 
 	___deactivate_traps(vcpu);
 
-	vhe_leave_guest_context(HCR_HOST_VHE_FLAGS);
+	ret = vhe_leave_guest_context(HCR_HOST_VHE_FLAGS);
+	if (unlikely(ret < 0))
+		panic("kvm_hyp_mon: leave_guest refused (%d); cannot restore host HCR_EL2",
+		      ret);
 
 	if (has_cntpoff()) {
 		struct timer_map map;
@@ -243,11 +251,15 @@ static void __vcpu_put_deactivate_traps(struct kvm_vcpu *vcpu)
 
 void kvm_vcpu_load_vhe(struct kvm_vcpu *vcpu)
 {
+	int ret;
+
 	host_data_ptr(host_ctxt)->__hyp_running_vcpu = vcpu;
 
 	__vcpu_load_switch_sysregs(vcpu);
 	__vcpu_load_activate_traps(vcpu);
-	__load_stage2(vcpu->arch.hw_mmu);
+	ret = __load_stage2(vcpu->arch.hw_mmu);
+	if (unlikely(ret < 0))
+		kvm_hyp_mon_fail_vm(vcpu->kvm);
 }
 
 void kvm_vcpu_put_vhe(struct kvm_vcpu *vcpu)
@@ -628,6 +640,10 @@ static int __kvm_vcpu_run_vhe(struct kvm_vcpu *vcpu)
 	struct kvm_cpu_context *host_ctxt;
 	struct kvm_cpu_context *guest_ctxt;
 	u64 exit_code;
+	int ret;
+
+	if (kvm_hyp_mon_is_enabled() && unlikely(READ_ONCE(vcpu->kvm->vm_dead)))
+		return -EIO;
 
 	host_ctxt = host_data_ptr(host_ctxt);
 	guest_ctxt = &vcpu->arch.ctxt;
@@ -642,11 +658,24 @@ static int __kvm_vcpu_run_vhe(struct kvm_vcpu *vcpu)
 	 * HCR_EL2.TGE. The stage 1 and stage 2 guest context has already been
 	 * loaded on the CPU in kvm_vcpu_load_vhe().
 	 */
-	__activate_traps(vcpu);
+	ret = __activate_traps(vcpu);
+	if (unlikely(ret < 0)) {
+		sysreg_restore_host_state_vhe(host_ctxt);
+		isb();
+		fpsimd_lazy_switch_to_host(vcpu);
+		return ret;
+	}
 
 	__kvm_adjust_pc(vcpu);
 
-	sysreg_restore_guest_state_vhe(guest_ctxt);
+	ret = sysreg_restore_guest_state_vhe(guest_ctxt);
+	if (unlikely(ret < 0)) {
+		__deactivate_traps(vcpu);
+		sysreg_restore_host_state_vhe(host_ctxt);
+		isb();
+		fpsimd_lazy_switch_to_host(vcpu);
+		return ret;
+	}
 	__debug_switch_to_guest(vcpu);
 
 	do {

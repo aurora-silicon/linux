@@ -10,6 +10,7 @@
 #include <linux/align.h>
 #include <linux/bitfield.h>
 #include <linux/init.h>
+#include <linux/irqflags.h>
 #include <linux/jump_label.h>
 #include <linux/kprobes.h>
 #include <linux/kvm_host.h>
@@ -204,49 +205,48 @@ static __always_inline void __direct_load_stage2(u64 vtcr, u64 vttbr)
 	asm(ALTERNATIVE("nop", "isb", ARM64_WORKAROUND_SPECULATIVE_AT));
 }
 
-void kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr)
+int kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr)
 {
 	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
 		kvm_hyp_mon_count(KVM_HYP_MON_LOAD_STAGE2);
-		if (kvm_hyp_mon_ops->load_stage2) {
-			kvm_hyp_mon_ops->load_stage2(vtcr, vttbr);
-			return;
-		}
+		if (kvm_hyp_mon_ops->load_stage2)
+			return kvm_hyp_mon_ops->load_stage2(vtcr, vttbr);
 	}
 
 	__direct_load_stage2(vtcr, vttbr);
+	return 0;
 }
 NOKPROBE_SYMBOL(kvm_hyp_mon_load_stage2);
 
-void kvm_hyp_mon_enter_guest(u64 hcr, u64 hcrx, bool set_hcrx)
+int kvm_hyp_mon_enter_guest(u64 hcr, u64 hcrx, bool set_hcrx)
 {
 	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
 		kvm_hyp_mon_count(KVM_HYP_MON_ENTER_GUEST);
-		if (kvm_hyp_mon_ops->enter_guest) {
-			kvm_hyp_mon_ops->enter_guest(hcr, hcrx, set_hcrx);
-			return;
-		}
+		if (kvm_hyp_mon_ops->enter_guest)
+			return kvm_hyp_mon_ops->enter_guest(hcr, hcrx,
+							    set_hcrx);
 	}
 
 	write_sysreg_hcr(hcr);
 	if (set_hcrx)
 		write_sysreg_s(hcrx, SYS_HCRX_EL2);
+	return 0;
 }
 NOKPROBE_SYMBOL(kvm_hyp_mon_enter_guest);
 
-void kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx, bool set_hcrx)
+int kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx, bool set_hcrx)
 {
 	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
 		kvm_hyp_mon_count(KVM_HYP_MON_LEAVE_GUEST);
-		if (kvm_hyp_mon_ops->leave_guest) {
-			kvm_hyp_mon_ops->leave_guest(hcr, hcrx, set_hcrx);
-			return;
-		}
+		if (kvm_hyp_mon_ops->leave_guest)
+			return kvm_hyp_mon_ops->leave_guest(hcr, hcrx,
+							    set_hcrx);
 	}
 
 	if (set_hcrx)
 		write_sysreg_s(hcrx, SYS_HCRX_EL2);
 	write_sysreg_hcr(hcr);
+	return 0;
 }
 NOKPROBE_SYMBOL(kvm_hyp_mon_leave_guest);
 
@@ -319,17 +319,16 @@ int kvm_hyp_mon_tlb_exec(const struct kvm_hyp_tlb_req *req)
 }
 NOKPROBE_SYMBOL(kvm_hyp_mon_tlb_exec);
 
-void kvm_hyp_mon_write_por_el0(u64 val)
+int kvm_hyp_mon_write_por_el0(u64 val)
 {
 	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
 		kvm_hyp_mon_count(KVM_HYP_MON_WRITE_POR_EL0);
-		if (kvm_hyp_mon_ops->write_por_el0) {
-			kvm_hyp_mon_ops->write_por_el0(val);
-			return;
-		}
+		if (kvm_hyp_mon_ops->write_por_el0)
+			return kvm_hyp_mon_ops->write_por_el0(val);
 	}
 
 	write_sysreg_s(val, SYS_POR_EL0);
+	return 0;
 }
 NOKPROBE_SYMBOL(kvm_hyp_mon_write_por_el0);
 
@@ -360,7 +359,7 @@ static bool __direct_at_s1e1p(u32 op, u64 vaddr, u64 pstate_pan)
 }
 NOKPROBE_SYMBOL(__direct_at_s1e1p);
 
-u64 kvm_hyp_mon_at_exec(const struct kvm_hyp_at_req *req)
+int kvm_hyp_mon_at_exec(const struct kvm_hyp_at_req *req, u64 *par_out)
 {
 	u64 saved_vttbr = 0, saved_vtcr = 0, saved_por_el0 = 0;
 	u64 par = SYS_PAR_EL1_F;
@@ -369,7 +368,7 @@ u64 kvm_hyp_mon_at_exec(const struct kvm_hyp_at_req *req)
 	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
 		kvm_hyp_mon_count(KVM_HYP_MON_AT_EXEC);
 		if (kvm_hyp_mon_ops->at_exec)
-			return kvm_hyp_mon_ops->at_exec(req);
+			return kvm_hyp_mon_ops->at_exec(req, par_out);
 	}
 
 	if (req->switch_s2) {
@@ -433,6 +432,25 @@ u64 kvm_hyp_mon_at_exec(const struct kvm_hyp_at_req *req)
 		write_sysreg(saved_vtcr, vtcr_el2);
 	}
 
-	return par;
+	*par_out = par;
+	return 0;
 }
 NOKPROBE_SYMBOL(kvm_hyp_mon_at_exec);
+
+void kvm_hyp_mon_fail_vm(struct kvm *kvm)
+{
+	if (!kvm)
+		return;
+
+	WRITE_ONCE(kvm->vm_dead, true);
+	if (!irqs_disabled()) {
+		kvm_vm_dead(kvm);
+	} else {
+		struct kvm_vcpu *vcpu;
+		unsigned long i;
+
+		kvm_for_each_vcpu(i, vcpu, kvm)
+			kvm_make_request(KVM_REQ_VM_DEAD, vcpu);
+	}
+}
+NOKPROBE_SYMBOL(kvm_hyp_mon_fail_vm);

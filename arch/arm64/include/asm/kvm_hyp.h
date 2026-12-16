@@ -110,7 +110,7 @@ void __vcpu_put_switch_sysregs(struct kvm_vcpu *vcpu);
 void sysreg_save_host_state_vhe(struct kvm_cpu_context *ctxt);
 void sysreg_restore_host_state_vhe(struct kvm_cpu_context *ctxt);
 void sysreg_save_guest_state_vhe(struct kvm_cpu_context *ctxt);
-void sysreg_restore_guest_state_vhe(struct kvm_cpu_context *ctxt);
+int sysreg_restore_guest_state_vhe(struct kvm_cpu_context *ctxt);
 #endif
 
 void __debug_switch_to_guest(struct kvm_vcpu *vcpu);
