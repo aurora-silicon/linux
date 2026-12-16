@@ -10781,6 +10781,24 @@ mod tests {
         );
         check_words!(rd32, &a2; 0x2000 => j704.aon_ptd_records[0][0]);
 
+        for (spec, priv_c, policy) in [(j813, &p0, &c0), (j704, &p2, &c2)] {
+            // Mailbox forms do not imply the common26 power-target layout. Exercise the
+            // actual initial words, including the board's own Region C restore value.
+            let [_, target, _] = power::m5_power_target_words(spec.is_common26_graph());
+            let status = rd32(priv_c, initdata::M5_STATUS_CONFIG_OFF + target);
+            let budget = rd32(policy, power::REGION_C_POWER_BUDGET);
+            assert_eq!(status, 0);
+            assert!(budget > 1);
+            let mut cap = power::M5PowerCap::new();
+            let limit = budget / 2;
+            assert_eq!(
+                cap.evaluate(limit, status, budget),
+                power::M5CapWrites { status_target: None, region_c_budget: Some(limit) }
+            );
+            assert_eq!(cap.evaluate(0, status, limit).region_c_budget, Some(budget));
+            assert!(!cap.is_active());
+        }
+
         /* J813 compute descriptor + kick entry. */
         let mut cd = kbuf!(0x1000);
         let cargs = cmd::SksmComputeArgs {

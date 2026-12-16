@@ -493,6 +493,9 @@ const fn m5_hw_reloc_for(off: usize, insert: bool) -> usize {
     }
 }
 
+/// Status configuration in the M5 private cluster, shared by both submission protocols.
+pub(crate) const M5_STATUS_CONFIG_OFF: usize = 0x00ea80;
+
 #[rustfmt::skip]
 static M5_STATUS_CONFIG_WORDS: &[(usize, u32)] = &[
     (0x010, 0x0000_001f), (0x014, 0x3e0a_3d71), (0x018, 0x401a_e148), (0x01c, 0x0000_0028),
@@ -1564,7 +1567,7 @@ pub(crate) fn populate_sksm_bundle(
     } else {
         0x1770c0 + 0x3c0
     };
-    let pwr_state_off: usize = if is_m5 { 0x00ea80 } else { 0x00e780 };
+    let pwr_state_off: usize = if is_m5 { M5_STATUS_CONFIG_OFF } else { 0x00e780 };
     let low_pb = if j813 { COMMON26_LOW_PB_DESCRIPTORS } else { LOW_PB_DESCRIPTORS };
     let low_pp = if j813 { COMMON26_LOW_PAGE_POOL_DESCRIPTORS } else { LOW_PAGE_POOL_DESCRIPTORS };
     let low_comp = if j813 { COMMON26_LOW_COMP_BASE } else { 0x70_0184_8000 };

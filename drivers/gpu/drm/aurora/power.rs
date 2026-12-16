@@ -442,8 +442,8 @@ pub(crate) const POWER_TARGET_REASON_LOW_POWER: u32 = 0x3120_0003;
 pub(crate) const POWER_TARGET_REASON_RESTORE: u32 = 0x3000_001d;
 
 /// Fast host power-target offsets in M5 `status_config`: `[enable, target_mw, reason]`.
-/// Common-interface builds (base M5 / G17P / G18G) place the block at `+0x128/+0x12c/+0x144`;
-/// M5 Pro/Max (G17X) holds `0x28` extra bytes from `+0xec`, placing it at `+0x150/+0x154/+0x16c`
+/// The common26 graph places the block at `+0x128/+0x12c/+0x144`. Other graphs, including
+/// the mailbox-only J813 graph, use `+0x150/+0x154/+0x16c`
 /// in both 26A428 and 26B123 layouts (`drm/asahi` `#5738` `6f5eaa7770d1`).
 pub(crate) const fn m5_power_target_words(common26: bool) -> [usize; 3] {
     if common26 {

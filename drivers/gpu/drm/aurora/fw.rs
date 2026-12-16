@@ -4208,9 +4208,10 @@ impl Firmware {
         store_ptr(&self.sksm_pb_cpu, pb_desc.cpu);
         store_ptr(&self.sksm_bundle_cpu, bundle.cpu);
         store_ptr(&self.sksm_policy_cpu, policy_buf.cpu);
-        if is_m5 && !self.spec.is_j813_forms() {
-            // SAFETY: `priv_cluster` is `0x180000` bytes; M5 `status_config` starts at `0x00ea80`.
-            store_ptr(&self.m5_status_cfg_cpu, unsafe { priv_cluster.cpu.add(0x00ea80) });
+        if is_m5 {
+            // SAFETY: both layouts put the status configuration in the 0x180000-byte cluster.
+            let sc = unsafe { priv_cluster.cpu.add(initdata::M5_STATUS_CONFIG_OFF) };
+            store_ptr(&self.m5_status_cfg_cpu, sc);
             self.m5_hist_seq.store(0, Ordering::Release);
         }
         {
@@ -5851,8 +5852,13 @@ impl Firmware {
         retired
     }
 
+    // Mailbox submissions can apply a power cap without acquiring a host clock hold.
+    fn m5_needs_idle(&self) -> bool {
+        self.m5_gating_held.load(Ordering::Acquire) || self.m5_cap_active.load(Ordering::Acquire)
+    }
+
     fn note_m5_busy(&self) {
-        if self.m5_gating_held.load(Ordering::Relaxed) {
+        if self.m5_needs_idle() {
             self.m5_last_busy.store(shim::timer_counter(), Ordering::Relaxed);
             shim::delayed_work_arm(self.m5_idle_work(), M5_GATING_IDLE_MS);
         }
@@ -6108,8 +6114,7 @@ impl Firmware {
     }
 
     fn run_m5_gating_idle(&self) {
-        if self.shutdown_done.load(Ordering::Acquire)
-            || !self.m5_gating_held.load(Ordering::Acquire) { return; }
+        if self.shutdown_done.load(Ordering::Acquire) || !self.m5_needs_idle() { return; }
         let _tx = self.sksm_tx.lock();
         if self.any_work_in_flight() { return; }
         let hold = shim::timer_freq() * u64::from(M5_GATING_IDLE_MS) / 1000;
@@ -6472,8 +6477,8 @@ impl Firmware {
     }
 
     /// Apply or restore CLPC's low-power GPU cap on M5 (`drm/asahi` `d66564acbf5f`, `#5738`).
-    /// Uses `status_config` (`+0x150/+0x154/+0x16c` on G17X M5 Pro/Max) when populated by
-    /// firmware, falling back to `Region C + 0x88` when the status-config target is 0.
+    /// Use the graph's status target when populated. A missing mapping or a zero target
+    /// leaves the live Region C budget as the only source of the uncapped limit.
     fn service_m5_power_cap(&self, restore: bool) {
         if !self.spec.is_m5_family() { return; }
         let cap_mw = if restore {
@@ -6486,26 +6491,26 @@ impl Firmware {
             }
         };
         if cap_mw == 0 && !self.m5_cap_active.load(Ordering::Acquire) { return; }
-        let sc = load_ptr::<u8>(&self.m5_status_cfg_cpu);
+        let sc = core::ptr::NonNull::new(load_ptr::<u8>(&self.m5_status_cfg_cpu));
         let rc = load_ptr::<u8>(&self.sksm_policy_cpu);
-        if sc.is_null() || rc.is_null() { return; }
-        let [enable_off, target_off, reason_off] = power::m5_power_target_words(false);
+        if rc.is_null() { return; }
+        let [enable_off, target_off, reason_off] =
+            power::m5_power_target_words(self.spec.is_common26_graph());
         let mut guard = self.m5_power_cap.lock();
         let rc_line = power::REGION_C_POWER_BUDGET & !63;
-        // SAFETY: `sc` points into live WC M5 `priv_cluster` (`status_config`, `>= 0x6c0` bytes)
-        // and `rc` points into live cacheable M5 `RegionC` (`0x1ca0` bytes). Invalidate the
-        // Region C cacheline before sampling so any firmware/initdata rewrite is observed.
-        let (status_mw, rc_mw) = unsafe {
+        let status_mw = sc.map_or(0, |base| {
+            // SAFETY: both target offsets are within the live WC status configuration.
+            unsafe { u32::from_le(base.as_ptr().add(target_off).cast::<u32>().read_volatile()) }
+        });
+        // SAFETY: the budget and its cache line are inside the live cacheable Region C.
+        // Invalidate before sampling so a firmware rewrite is observed.
+        let rc_mw = unsafe {
             shim::flush_inval_range(rc.add(rc_line), 64);
-            (
-                u32::from_le(core::ptr::read_volatile(sc.add(target_off).cast::<u32>())),
-                u32::from_le(core::ptr::read_volatile(
-                    rc.add(power::REGION_C_POWER_BUDGET).cast::<u32>(),
-                )),
-            )
+            u32::from_le(rc.add(power::REGION_C_POWER_BUDGET).cast::<u32>().read_volatile())
         };
         let writes = guard.evaluate(cap_mw, status_mw, rc_mw);
-        if let Some((target_mw, reason)) = writes.status_target {
+        if let (Some(sc), Some((target_mw, reason))) = (sc, writes.status_target) {
+            let sc = sc.as_ptr();
             // Firmware may already be sampling an enabled target. Drain the reason first,
             // then the target, even when the enable word stays set across a cap update.
             // SAFETY: all three words are within the write-combined status configuration.
@@ -6617,6 +6622,8 @@ impl Firmware {
     }
 
     pub(crate) fn note_m5_submission_history(&self, submissions: u8) {
+        // The shorter mailbox configuration has no host submission history.
+        if self.spec.is_j813_forms() { return; }
         let base = load_ptr::<u8>(&self.m5_status_cfg_cpu);
         if base.is_null() || submissions == 0 { return; }
         let (off_hist, off_gen, off_slots) =
