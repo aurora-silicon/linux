@@ -9539,10 +9539,43 @@ mod tests {
     }
 
     #[test]
-    fn test_tier3_event_ring_no_polling_backstop() {
-        let step = core::sync::atomic::AtomicU32::new(0);
-        eqs!(fw::next_stamp_rescan_ns(&step, false, false) => 0);
-        eqs!(fw::next_stamp_rescan_ns(&step, false, true) => 0);
+    fn test_tier3_cursor_gate() {
+        let mut g = v27_2_rt::Tier3CursorGate::new(1, 0);
+        // BootJob retired cursor 1; first user compute is stamp 2, ordinal 2.
+        eqs!(g.completed_compute(1, 1) => (1, false));
+        g.push_compute(2, 2);
+        // fw_stamp advances BEFORE positions[0x00]: do NOT retire yet, flag epilogue pending.
+        eqs!(g.completed_compute(1, 2) => (1, true));
+        // Once firmware advances positions[0x00] to 2, compute retires cleanly.
+        eqs!(g.completed_compute(2, 2) => (2, false));
+
+        // Render flight 1: TA pushed 2 (INITBUF + TA), FS pushed 2 (BARRIER + FS).
+        g.push_render(1, 2, 2);
+        // FS fw_stamp advances before TA/FS retired_cursor: MUST NOT signal dma_fence yet.
+        eqs!(g.completed_render(0, 0, 1) => (0, true));
+        eqs!(g.completed_render(2, 1, 1) => (0, true));
+        // Once BOTH TA and FS retired_cursor catch up, render 1 retires cleanly.
+        eqs!(g.completed_render(2, 2, 1) => (1, false));
+        // Render flight 2: FS finishes before TA cursor advances: still gated until TA catches up.
+        g.push_render(2, 3, 4);
+        eqs!(g.completed_render(2, 4, 2) => (1, true));
+        eqs!(g.completed_render(3, 4, 2) => (2, false));
+
+        // Wrap-around across QUEUE_CAPACITY (0x500): advance to 0x4ff then wrap to 1.
+        let cap = v27_2_rt::QUEUE_CAPACITY;
+        eqs!(g.completed_compute(cap - 1, 2) => (2, false));
+        g.push_compute(3, u64::from(cap) + 1);
+        eqs!(g.completed_compute(cap - 1, 3) => (2, true));
+        eqs!(g.completed_compute(0, 3) => (2, true));
+        eqs!(g.completed_compute(1, 3) => (3, false));
+
+        // Recovery abort clears in-flight rings and preserves monotonic retired stamps.
+        g.push_render(3, 4, 6);
+        g.reset_after_abort(1, 4, 6, 3, 3);
+        eqs!(g.completed_render(4, 6, 3) => (3, false));
+        g.push_render(4, 5, 8);
+        eqs!(g.completed_render(4, 6, 4) => (3, true));
+        eqs!(g.completed_render(5, 8, 4) => (4, false));
     }
 
     #[test]
