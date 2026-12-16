@@ -34,6 +34,12 @@
 			 (TCR_EL1_TG1_4K << TCR_EL1_TG1_SHIFT))
 #endif
 
+#if defined(CONFIG_UNMAP_KERNEL_AT_EL0) || defined(CONFIG_ARM64_SW_TTBR0_PAN)
+#define TCR_A1_FLAGS	TCR_EL1_A1
+#else
+#define TCR_A1_FLAGS	0
+#endif
+
 #ifdef CONFIG_RANDOMIZE_BASE
 #define TCR_KASLR_FLAGS	TCR_EL1_NFD1
 #else
@@ -509,7 +515,7 @@ SYM_FUNC_START(__cpu_setup)
 	mov_q	mair, MAIR_EL1_SET
 	mov_q	tcr, TCR_T0SZ(IDMAP_VA_BITS) | TCR_T1SZ(VA_BITS_MIN) | TCR_CACHE_FLAGS | \
 		     TCR_SHARED | TCR_TG_FLAGS | TCR_KASLR_FLAGS | TCR_EL1_AS | \
-		     TCR_EL1_TBI0 | TCR_EL1_A1 | TCR_KASAN_SW_FLAGS | TCR_MTE_FLAGS
+		     TCR_EL1_TBI0 | TCR_A1_FLAGS | TCR_KASAN_SW_FLAGS | TCR_MTE_FLAGS
 	mov	tcr2, xzr
 
 	tcr_clear_errata_bits tcr, x9, x5

@@ -52,6 +52,19 @@ static inline void contextidr_thread_switch(struct task_struct *next)
 }
 
 /*
+ * Keep the active ASID in TTBR0_EL1 (TCR_EL1.A1 = 0) when neither KPTI
+ * nor software TTBR0 PAN is built in. Both features rely on TTBR1_EL1
+ * holding the ASID while TTBR0_EL1 points at reserved_pg_dir or the KPTI
+ * entry trampoline; without them, cpu_do_switch_mm() can update the user
+ * page table base and ASID atomically in a single TTBR0_EL1 write.
+ */
+static inline bool arm64_asid_in_ttbr0(void)
+{
+	return !IS_ENABLED(CONFIG_UNMAP_KERNEL_AT_EL0) &&
+	       !IS_ENABLED(CONFIG_ARM64_SW_TTBR0_PAN);
+}
+
+/*
  * Set TTBR0 to reserved_pg_dir. No translations will be possible via TTBR0.
  */
 static inline void cpu_set_reserved_ttbr0_nosync(void)
