@@ -79,6 +79,24 @@ struct dart_io_pgtable {
 typedef u64 dart_iopte;
 
 
+static void *dart_alloc_pages(size_t size, gfp_t gfp,
+			      struct io_pgtable_cfg *cfg, void *cookie)
+{
+	if (cfg->alloc)
+		return cfg->alloc(cookie, size, gfp);
+
+	return iommu_alloc_pages_sz(gfp, size);
+}
+
+static void dart_free_pages(void *pages, size_t size,
+			    struct io_pgtable_cfg *cfg, void *cookie)
+{
+	if (cfg->free)
+		cfg->free(cookie, pages, size);
+	else
+		iommu_free_pages(pages);
+}
+
 static dart_iopte paddr_to_iopte(phys_addr_t paddr,
 				     struct dart_io_pgtable *data)
 {
@@ -109,6 +127,17 @@ static phys_addr_t iopte_to_paddr(dart_iopte pte,
 	return paddr;
 }
 
+static inline void dart_write_pte(dart_iopte *ptep, dart_iopte pte)
+{
+	WRITE_ONCE(*ptep, pte);
+}
+
+static inline dart_iopte dart_cmpxchg_pte(dart_iopte *ptep, dart_iopte old,
+					  dart_iopte new)
+{
+	return cmpxchg64_relaxed(ptep, old, new);
+}
+
 static int dart_init_pte(struct dart_io_pgtable *data,
 			     unsigned long iova, phys_addr_t paddr,
 			     dart_iopte prot, int num_entries,
@@ -132,8 +161,8 @@ static int dart_init_pte(struct dart_io_pgtable *data,
 	pte |= APPLE_DART_PTE_VALID;
 
 	for (i = 0; i < num_entries; i++)
-		WRITE_ONCE(ptep[i],
-			   pte | paddr_to_iopte(paddr + i * sz, data));
+		dart_write_pte(&ptep[i],
+			       pte | paddr_to_iopte(paddr + i * sz, data));
 
 	return 0;
 }
@@ -154,7 +183,7 @@ static dart_iopte dart_install_table(dart_iopte *table,
 	 */
 	dma_wmb();
 
-	old = cmpxchg64_relaxed(ptep, curr, new);
+	old = dart_cmpxchg_pte(ptep, curr, new);
 
 	return old;
 }
@@ -276,13 +305,15 @@ static int dart_map_pages(struct io_pgtable_ops *ops, unsigned long iova,
 
 		/* no table present */
 		if (!pte) {
-			cptep = iommu_alloc_pages_sz(gfp, tblsz);
+			cptep = dart_alloc_pages(tblsz, gfp, cfg,
+						 data->iop.cookie);
 			if (!cptep)
 				return -ENOMEM;
 
 			pte = dart_install_table(cptep, ptep, 0, data);
 			if (pte)
-				iommu_free_pages(cptep);
+				dart_free_pages(cptep, tblsz, cfg,
+						data->iop.cookie);
 
 			/* L2 table is present (now) */
 			pte = READ_ONCE(*ptep);
@@ -345,7 +376,7 @@ static size_t dart_unmap_pages(struct io_pgtable_ops *ops, unsigned long iova,
 			break;
 
 		/* clear pte */
-		WRITE_ONCE(*ptep, 0);
+		dart_write_pte(ptep, 0);
 
 		if (!iommu_iotlb_gather_queued(gather))
 			io_pgtable_tlb_add_page(&data->iop, gather,
@@ -459,8 +490,8 @@ apple_dart_alloc_pgtable(struct io_pgtable_cfg *cfg, void *cookie)
 	cfg->apple_dart_cfg.n_levels = data->levels;
 
 	for (i = 0; i < cfg->apple_dart_cfg.n_ttbrs; ++i) {
-		data->pgd[i] =
-			iommu_alloc_pages_sz(GFP_KERNEL, DART_GRANULE(data));
+		data->pgd[i] = dart_alloc_pages(DART_GRANULE(data), GFP_KERNEL,
+						cfg, cookie);
 		if (!data->pgd[i])
 			goto out_free_data;
 		cfg->apple_dart_cfg.ttbr[i] = data->pgd[i];
@@ -469,9 +500,8 @@ apple_dart_alloc_pgtable(struct io_pgtable_cfg *cfg, void *cookie)
 	return &data->iop;
 
 out_free_data:
-	while (--i >= 0) {
-		iommu_free_pages(data->pgd[i]);
-	}
+	while (--i >= 0)
+		dart_free_pages(data->pgd[i], DART_GRANULE(data), cfg, cookie);
 	kfree(data);
 	return NULL;
 }
@@ -491,7 +521,8 @@ static void apple_dart_free_pgtables(struct dart_io_pgtable *data, dart_iopte *p
 				apple_dart_free_pgtables(data, iopte_deref(pte, data), level - 1);
 		}
 	}
-	iommu_free_pages(start);
+	dart_free_pages(start, DART_GRANULE(data), &data->iop.cfg,
+			data->iop.cookie);
 }
 
 static void apple_dart_free_pgtable(struct io_pgtable *iop)
@@ -508,6 +539,7 @@ static void apple_dart_free_pgtable(struct io_pgtable *iop)
 struct io_pgtable_init_fns io_pgtable_apple_dart_init_fns = {
 	.alloc	= apple_dart_alloc_pgtable,
 	.free	= apple_dart_free_pgtable,
+	.caps	= IO_PGTABLE_CAP_CUSTOM_ALLOCATOR,
 };
 
 #if IS_ENABLED(CONFIG_IOMMU_IO_PGTABLE_DART_KUNIT_TEST)
