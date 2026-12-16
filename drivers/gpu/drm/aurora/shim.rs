@@ -105,13 +105,14 @@ extern "C" {
     fn aurora_shim_pm_post_fw_ready(ctx: *mut PmCtx);
     fn aurora_shim_set_auto_pm(dev: *mut bindings::device, enable: bool) -> c_int;
     fn aurora_shim_stage_a_supported(
-        dev: *mut bindings::device, classic: bool, peers: *const SleepPeer,
+        dev: *mut bindings::device, flags: u32, peers: *const SleepPeer,
     ) -> bool;
     fn aurora_shim_sleep_commit_prepare(
-        dev: *mut bindings::device, peers: *const SleepPeer, bridge: *mut u8, gating: *mut u8,
+        dev: *mut bindings::device, flags: u32, peers: *const SleepPeer, bridge: *mut u8,
+        gating: *mut u8,
     ) -> *mut c_void;
     fn aurora_shim_sleep_stop_now(
-        dev: *mut bindings::device, peers: *const SleepPeer,
+        dev: *mut bindings::device, flags: u32, peers: *const SleepPeer,
     ) -> *mut c_void;
     fn aurora_shim_readq(ptr: *const u8) -> u64;
     fn aurora_shim_writeq(val: u64, ptr: *mut u8);
@@ -385,9 +386,11 @@ shim_result!(
     fn g16_hold_for_snapshot => aurora_shim_g16_hold_for_snapshot(
         dev: *mut bindings::device,
     ): i32;
-    fn sleep_power_lower => aurora_shim_sleep_power_lower(dev: *mut bindings::device): i32;
+    fn sleep_power_lower => aurora_shim_sleep_power_lower(
+        dev: *mut bindings::device, flags: u32,
+    ): i32;
     fn sleep_power_raise => aurora_shim_sleep_power_raise(
-        dev: *mut bindings::device, saved: u32,
+        dev: *mut bindings::device, saved: u32, flags: u32,
     ): i32;
     fn sleep_power_auto_on => aurora_shim_sleep_power_auto_on(
         dev: *mut bindings::device, saved: u32,
@@ -398,10 +401,9 @@ shim_result!(
     fn rtkit_prepare_restart => aurora_shim_rtkit_prepare_restart(
         rtk: *mut bindings::apple_rtkit, cpu: *mut u8,
     ): i32;
-    fn sleep_pmp_restore_opt => aurora_shim_sleep_pmp_restore_opt(
-        dev: *mut bindings::device,
+    fn sleep_pmp_restore => aurora_shim_sleep_pmp_restore(
+        dev: *mut bindings::device, required: bool,
     ): i32;
-    fn g17_pmp_restore => aurora_shim_g17_pmp_restore(dev: *mut bindings::device): i32;
     fn stage_a_sysfs_register => aurora_shim_stage_a_sysfs_register(
         dev: *mut bindings::device, ctx: *mut c_void, show: StageAShowFn, store: StageAStoreFn,
     ): i32;
@@ -1791,11 +1793,11 @@ pub(crate) type StageAStoreFn = unsafe extern "C" fn(*mut c_void, *const u8, usi
 
 pub(crate) fn stage_a_supported(
     dev: *mut bindings::device,
-    classic: bool,
+    flags: u32,
     peers: [SleepPeer; 2],
 ) -> bool {
     // SAFETY: the bound device owns both records' handles. The check retains no pointers.
-    unsafe { aurora_shim_stage_a_supported(dev, classic, peers.as_ptr()) }
+    unsafe { aurora_shim_stage_a_supported(dev, flags, peers.as_ptr()) }
 }
 
 #[repr(C)]
@@ -1806,18 +1808,21 @@ pub(crate) struct SleepPeer {
 }
 
 pub(crate) fn sleep_commit_prepare(
-    dev: *mut bindings::device, peers: [SleepPeer; 2], bridge: *mut u8, gating: *mut u8,
+    dev: *mut bindings::device, flags: u32, peers: [SleepPeer; 2], bridge: *mut u8,
+    gating: *mut u8,
 ) -> Result<*mut c_void> {
     // SAFETY: copies both records. The bound GPU owns the handles and optional SGX mappings.
-    let ptr = unsafe { aurora_shim_sleep_commit_prepare(dev, peers.as_ptr(), bridge, gating) };
+    let ptr = unsafe {
+        aurora_shim_sleep_commit_prepare(dev, flags, peers.as_ptr(), bridge, gating)
+    };
     kernel::error::from_err_ptr(ptr)
 }
 
 pub(crate) fn sleep_stop_now(
-    dev: *mut bindings::device, peers: [SleepPeer; 2],
+    dev: *mut bindings::device, flags: u32, peers: [SleepPeer; 2],
 ) -> Result<*mut c_void> {
     // SAFETY: copies both records. The bound GPU owns the RTKit handle.
-    let ptr = unsafe { aurora_shim_sleep_stop_now(dev, peers.as_ptr()) };
+    let ptr = unsafe { aurora_shim_sleep_stop_now(dev, flags, peers.as_ptr()) };
     kernel::error::from_err_ptr(ptr)
 }
 

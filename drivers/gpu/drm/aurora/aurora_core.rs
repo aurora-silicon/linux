@@ -8262,19 +8262,27 @@ mod tests {
         ctl.fabric = FabricSnapshot::capture(classic, 0x0100_1000, |_| 1);
         checks!(ctl.arm(ctl.can_restart(classic), quiet, 0).is_ok()); ok!(ctl.cancel());
         for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
-            assert_eq!(ctl.arm(ctl.can_restart(spec), quiet, 0), Err(EOPNOTSUPP));
+            if spec.is_j813_forms() {
+                assert_eq!(ctl.arm(ctl.can_restart(spec), quiet, 0), Err(EOPNOTSUPP));
+            } else {
+                checks!(ctl.arm(ctl.can_restart(spec), quiet, 0).is_ok());
+                ok!(ctl.cancel());
+            }
         }
     }
 
     #[test]
     fn test_stage_b_capabilities() {
-        use chip::{CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE};
+        use chip::{CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE, CHIP_F_M5_FW_PREP};
         let mut classic = *ok!(chip::lookup_by_id(0x8132));
         let mut dual = *ok!(chip::lookup_by_id(0x8140));
         classic.chip_id = 0; dual.chip_id = 0;
         let t6030 = ok!(chip::lookup_by_id(0x6030));
         checks!(sleep::supported(&classic), sleep::supported(&dual),
                 !sleep::supported(ok!(chip::lookup_by_id(0x8122))),
+                !sleep::supported(ok!(chip::lookup_by_id(0x6031))),
+                !sleep::supported(ok!(chip::lookup_by_id(0x6040))),
+                !sleep::supported(ok!(chip::lookup_by_id(0x6041))),
                 sleep::supported(t6030));
         let mut t6030_no_sram = *t6030;
         t6030_no_sram.sleep_sram = None;
@@ -8286,20 +8294,36 @@ mod tests {
         }
         dual.hal_gen = 300; checks!(!sleep::supported(&dual));
         for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
+            assert_eq!(sleep::supported(spec), !spec.is_j813_forms());
             let mut b = *spec; b.flags |= CHIP_F_FABRIC_BRIDGE | CHIP_F_DUAL_ASC;
             checks!(!sleep::supported(&b));
+            let mut no_prep = *spec; no_prep.flags &= !CHIP_F_M5_FW_PREP;
+            checks!(!sleep::supported(&no_prep));
         }
+        eqs!(
+            sleep::policy_flags(t6030) => sleep::SLEEP_F_CLASSIC | sleep::SLEEP_F_STRICT_RAISE_POLL,
+            sleep::policy_flags(ok!(chip::lookup_by_id(0x8132))) =>
+                sleep::SLEEP_F_CLASSIC | sleep::SLEEP_F_STRICT_RAISE_POLL
+                    | sleep::SLEEP_F_BUSY_TOLERANT_LOWER,
+            sleep::policy_flags(ok!(chip::lookup_by_id(0x8140))) =>
+                sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_FABRIC_BRIDGE,
+            sleep::policy_flags(ok!(chip::lookup_by_id(0x6050))) =>
+                sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
+        );
     }
 
     #[test]
     fn test_stage_b_mmio_bounds() {
         let (classic, dual) = (ok!(chip::lookup_by_id(0x8132)), ok!(chip::lookup_by_id(0x8140)));
+        let m5 = ok!(chip::lookup_by_id(0x6050));
         let (asc, fab) = ((regs::ASC_CPU_STATUS + 4) as u64, 0x0100_1000);
         let br = (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64;
+        let gate = (regs::SGX_G17_GATING_CTRL + 4) as u64;
         checks!(sleep::mmio_supported(classic, asc, fab),
                 !sleep::mmio_supported(classic, asc - 1, fab),
                 !sleep::mmio_supported(classic, asc, fab - 1), sleep::mmio_supported(dual, 0, br),
-                !sleep::mmio_supported(dual, 0, br - 1), !sleep::mmio_supported(dual, asc, 0));
+                !sleep::mmio_supported(dual, 0, br - 1), !sleep::mmio_supported(dual, asc, 0),
+                sleep::mmio_supported(m5, 0, gate), !sleep::mmio_supported(m5, 0, gate - 1));
     }
 
     #[test]
@@ -8325,13 +8349,14 @@ mod tests {
             checks!(matches!(act, CA::PinFailed { .. }), !f.allows_open());
         }
         assert_eq!(ctl.on_complete(true, true, true, 10, false), CA::WarmRestart { generation });
+        let g17p = ok!(chip::lookup_by_id(0x8140));
         let expected = [
             Raise, Bridge, Auto, Pmp, Gating, Rings, Restart(Gfx1), Restart(Gfx),
             PowerOnDone(Gfx), PowerOnDone(Gfx1),
         ];
         for fail in 0..=expected.len() {
             let (mut attempt, mut seen, mut count) = (ctl, [None; 10], 0);
-            let res = sleep::wake_g17p(|step| {
+            let res = sleep::wake_sksm(g17p, |step| {
                 if let Some(slot) = seen.get_mut(count) { *slot = Some(step); }
                 count += 1;
                 if count == fail + 1 { Err(EIO) } else { Ok(()) }
@@ -8346,6 +8371,17 @@ mod tests {
                 assert_eq!(attempt.epoch(), 0);
             }
         }
+        let m5_expected = [
+            Raise, Auto, Pmp, Gating, Restart(Gfx1), Restart(Gfx),
+            PowerOnDone(Gfx), PowerOnDone(Gfx1),
+        ];
+        let (mut m5_seen, mut m5_count) = ([None; 10], 0);
+        ok!(sleep::wake_sksm(ok!(chip::lookup_by_id(0x6050)), |step| {
+            if let Some(slot) = m5_seen.get_mut(m5_count) { *slot = Some(step); }
+            m5_count += 1;
+            Ok(())
+        }));
+        eqs!(m5_count => m5_expected.len(), &m5_seen[..m5_count] => &m5_expected.map(Some)[..]);
     }
 
     #[test]
@@ -8535,8 +8571,9 @@ mod tests {
         pctl.finish_restart(true);
         eqs!(pctl.state() => St::Running, pctl.restart_count() => 1);
         for s in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
-            checks!(!sleep::live_clients_supported(s));
+            eqs!(sleep::live_clients_supported(s) => sleep::supported(s));
         }
+        checks!(sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6050))));
         let live = Q { open_files: 6, live_vms: 2, healthy: true, ..Default::default() };
         checks!(!live.is_quiescent(), live.is_quiescent_live());
         let mut ctl = Ctl::new();
