@@ -25,6 +25,8 @@
 #include <asm/sysreg.h>
 #include <asm/tlbflush.h>
 
+#include "hyp_mon.h"
+
 DEFINE_STATIC_KEY_FALSE(kvm_hyp_mon_enabled);
 
 static const struct kvm_hyp_mon_ops kvm_hyp_mon_default_ops;
@@ -32,6 +34,11 @@ static const struct kvm_hyp_mon_ops *kvm_hyp_mon_ops __ro_after_init =
 	&kvm_hyp_mon_default_ops;
 static bool kvm_hyp_mon_registered __ro_after_init;
 static bool kvm_hyp_mon_boot_enable __initdata;
+
+bool kvm_hyp_mon_is_registered(void)
+{
+	return kvm_hyp_mon_registered;
+}
 
 int __init kvm_hyp_mon_register(const struct kvm_hyp_mon_ops *ops)
 {
@@ -65,6 +72,8 @@ core_initcall(kvm_hyp_mon_init);
 int __kvm_hyp_mon_s2_alloc_root(phys_addr_t phys, size_t size,
 				s8 start_level, u64 vtcr)
 {
+	kvm_hyp_mon_count(KVM_HYP_MON_S2_ALLOC_ROOT);
+
 	if (kvm_hyp_mon_ops->s2_alloc_root)
 		return kvm_hyp_mon_ops->s2_alloc_root(phys, size,
 						      start_level, vtcr);
@@ -73,12 +82,16 @@ int __kvm_hyp_mon_s2_alloc_root(phys_addr_t phys, size_t size,
 
 void __kvm_hyp_mon_s2_free_root(phys_addr_t phys, size_t size, s8 start_level)
 {
+	kvm_hyp_mon_count(KVM_HYP_MON_S2_FREE_ROOT);
+
 	if (kvm_hyp_mon_ops->s2_free_root)
 		kvm_hyp_mon_ops->s2_free_root(phys, size, start_level);
 }
 
 int __kvm_hyp_mon_s2_alloc_table(phys_addr_t phys, s8 level)
 {
+	kvm_hyp_mon_count(KVM_HYP_MON_S2_ALLOC_TABLE);
+
 	if (kvm_hyp_mon_ops->s2_alloc_table)
 		return kvm_hyp_mon_ops->s2_alloc_table(phys, level);
 	return 0;
@@ -86,12 +99,16 @@ int __kvm_hyp_mon_s2_alloc_table(phys_addr_t phys, s8 level)
 
 void __kvm_hyp_mon_s2_free_table(phys_addr_t phys, s8 level)
 {
+	kvm_hyp_mon_count(KVM_HYP_MON_S2_FREE_TABLE);
+
 	if (kvm_hyp_mon_ops->s2_free_table)
 		kvm_hyp_mon_ops->s2_free_table(phys, level);
 }
 
 void __kvm_hyp_mon_s2_clear_pte(kvm_pte_t *ptep, s8 level)
 {
+	kvm_hyp_mon_count(KVM_HYP_MON_S2_CLEAR_PTE);
+
 	if (kvm_hyp_mon_ops->s2_clear_pte) {
 		kvm_hyp_mon_ops->s2_clear_pte(ptep, level);
 		return;
@@ -102,6 +119,8 @@ void __kvm_hyp_mon_s2_clear_pte(kvm_pte_t *ptep, s8 level)
 
 void __kvm_hyp_mon_s2_set_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level)
 {
+	kvm_hyp_mon_count(KVM_HYP_MON_S2_SET_PTE);
+
 	if (kvm_hyp_mon_ops->s2_set_pte) {
 		kvm_hyp_mon_ops->s2_set_pte(ptep, new, level);
 		return;
@@ -113,6 +132,8 @@ void __kvm_hyp_mon_s2_set_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level)
 bool __kvm_hyp_mon_s2_cmpxchg_pte(kvm_pte_t *ptep, kvm_pte_t old,
 				  kvm_pte_t new, s8 level)
 {
+	kvm_hyp_mon_count(KVM_HYP_MON_S2_CMPXCHG_PTE);
+
 	if (kvm_hyp_mon_ops->s2_cmpxchg_pte)
 		return kvm_hyp_mon_ops->s2_cmpxchg_pte(ptep, old, new, level);
 
@@ -121,6 +142,8 @@ bool __kvm_hyp_mon_s2_cmpxchg_pte(kvm_pte_t *ptep, kvm_pte_t old,
 
 void __kvm_hyp_mon_s2_make_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level)
 {
+	kvm_hyp_mon_count(KVM_HYP_MON_S2_MAKE_PTE);
+
 	if (kvm_hyp_mon_ops->s2_make_pte) {
 		kvm_hyp_mon_ops->s2_make_pte(ptep, new, level);
 		return;
@@ -135,6 +158,8 @@ bool __kvm_hyp_mon_s2_bbm_set_pte(kvm_pte_t *ptep, kvm_pte_t old, kvm_pte_t new,
 				  u64 addr, bool skip_bbm_tlbi)
 {
 	kvm_pte_t locked_pte;
+
+	kvm_hyp_mon_count(KVM_HYP_MON_S2_BBM_SET_PTE);
 
 	if (kvm_hyp_mon_ops->s2_bbm_set_pte)
 		return kvm_hyp_mon_ops->s2_bbm_set_pte(ptep, old, new, level,
@@ -182,6 +207,7 @@ static __always_inline void __direct_load_stage2(u64 vtcr, u64 vttbr)
 void kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr)
 {
 	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
+		kvm_hyp_mon_count(KVM_HYP_MON_LOAD_STAGE2);
 		if (kvm_hyp_mon_ops->load_stage2) {
 			kvm_hyp_mon_ops->load_stage2(vtcr, vttbr);
 			return;
@@ -195,6 +221,7 @@ NOKPROBE_SYMBOL(kvm_hyp_mon_load_stage2);
 void kvm_hyp_mon_enter_guest(u64 hcr, u64 hcrx, bool set_hcrx)
 {
 	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
+		kvm_hyp_mon_count(KVM_HYP_MON_ENTER_GUEST);
 		if (kvm_hyp_mon_ops->enter_guest) {
 			kvm_hyp_mon_ops->enter_guest(hcr, hcrx, set_hcrx);
 			return;
@@ -210,6 +237,7 @@ NOKPROBE_SYMBOL(kvm_hyp_mon_enter_guest);
 void kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx, bool set_hcrx)
 {
 	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
+		kvm_hyp_mon_count(KVM_HYP_MON_LEAVE_GUEST);
 		if (kvm_hyp_mon_ops->leave_guest) {
 			kvm_hyp_mon_ops->leave_guest(hcr, hcrx, set_hcrx);
 			return;
@@ -228,6 +256,7 @@ int kvm_hyp_mon_tlb_exec(const struct kvm_hyp_tlb_req *req)
 	u64 val;
 
 	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
+		kvm_hyp_mon_count(KVM_HYP_MON_TLB_EXEC);
 		if (kvm_hyp_mon_ops->tlb_exec)
 			return kvm_hyp_mon_ops->tlb_exec(req);
 	}
@@ -293,6 +322,7 @@ NOKPROBE_SYMBOL(kvm_hyp_mon_tlb_exec);
 void kvm_hyp_mon_write_por_el0(u64 val)
 {
 	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
+		kvm_hyp_mon_count(KVM_HYP_MON_WRITE_POR_EL0);
 		if (kvm_hyp_mon_ops->write_por_el0) {
 			kvm_hyp_mon_ops->write_por_el0(val);
 			return;
@@ -337,6 +367,7 @@ u64 kvm_hyp_mon_at_exec(const struct kvm_hyp_at_req *req)
 	bool fail;
 
 	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
+		kvm_hyp_mon_count(KVM_HYP_MON_AT_EXEC);
 		if (kvm_hyp_mon_ops->at_exec)
 			return kvm_hyp_mon_ops->at_exec(req);
 	}
