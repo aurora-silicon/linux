@@ -3262,6 +3262,36 @@ int apple_pmp_report_set_request(const struct device_node *report_np, unsigned i
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_set_request);
 
+/**
+ * apple_pmp_report_is_ready() - check whether a PMP report is bound and active
+ * @report_np: device tree node of the report region
+ *
+ * Return: true when the report is bound, not deferring requests (boot or system
+ * sleep), and the PMP is currently running; false otherwise.
+ */
+bool apple_pmp_report_is_ready(const struct device_node *report_np)
+{
+	struct apple_pmp_report *rep;
+	unsigned long flags;
+	bool ready = false;
+
+	if (!report_np)
+		return false;
+	rcu_read_lock();
+	rep = apple_pmp_report_find_rcu(report_np);
+	if (rep) {
+		spin_lock_irqsave(&rep->lock, flags);
+		ready = !rep->defer && (!rep->start || rep->start->ready);
+		spin_unlock_irqrestore(&rep->lock, flags);
+		if (ready)
+			ready = apple_pmp_report_running(rep);
+	}
+	rcu_read_unlock();
+
+	return ready;
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_is_ready);
+
 static void apple_pmp_report_entry_restore(struct apple_pmp_report *rep,
 					   const struct apple_pmp_report_entry *ent,
 					   const struct apple_pmp_entry_snap *snap)

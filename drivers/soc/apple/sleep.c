@@ -45,6 +45,7 @@
 #include <linux/cpumask.h>
 #include <linux/completion.h>
 #include <linux/cpuidle.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/err.h>
@@ -66,12 +67,14 @@
 #include <linux/pci.h>
 #include <linux/percpu.h>
 #include <linux/sched/task_stack.h>
+#include <linux/seq_file.h>
 #include <asm/sections.h>
 #include <asm/smp_plat.h>
 #include <asm/suspend.h>
 #include <linux/platform_device.h>
 #include <linux/panic.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_runtime.h>
 #include <linux/cleanup.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
@@ -635,6 +638,9 @@ struct apple_sleep_ops {
 	void (*cpu_restore)(u64 mpidr);
 	/* Optional: a stopped core's own last steps and WFI at the commit (never returns) */
 	void (*cpu_down)(struct apple_sleep *s, u64 mpidr);
+	/* Optional: runtime secondary-cluster power-down/on on CPU hotplug */
+	void (*cpu_killed)(struct apple_sleep *s, u64 mpidr);
+	int (*cluster_on)(struct apple_sleep *s, u64 mpidr);
 	/* Optional: past the point of no return, between ANS's stop and SIO's */
 	void (*after_ans)(struct apple_sleep *s);
 	/* Optional: past the point of no return, between SIO's stop and the PMP's */
@@ -3469,6 +3475,10 @@ MODULE_PARM_DESC(mem_restore, "T8142: put the memory side (AMCC, SoC NI, DCS) ba
 static bool sleep_clk_restore = true;
 module_param_named(clk_restore, sleep_clk_restore, bool, 0644);
 MODULE_PARM_DESC(clk_restore, "T8142: put the 126 PMGR clkgen slots and the memory clock word back at the wake as XNU does");
+
+static bool sleep_cluster_power_down = true;
+module_param_named(cluster_power_down, sleep_cluster_power_down, bool, 0644);
+MODULE_PARM_DESC(cluster_power_down, "Power down eligible secondary CPU clusters when all their CPUs go offline (default Y; clearing prevents future power-downs without immediately waking off clusters)");
 /*
  * The cores' start after a T8142 wake. A traced macOS 27.2 run on J813 (boot, a 40 s sleep, the
  * wake and three more entries) starts all nine other cores 16.5 ms after the wake, right after
@@ -3807,10 +3817,29 @@ static void sleep_cpu_restore(u64 mpidr)
 		apple_sleep->soc->ops->cpu_restore(mpidr);
 }
 
+static void sleep_cpu_killed(u64 mpidr)
+{
+	struct apple_sleep *s = apple_sleep;
+
+	if (s && s->soc->ops->cpu_killed)
+		s->soc->ops->cpu_killed(s, mpidr);
+}
+
+static int sleep_cluster_on(u64 mpidr)
+{
+	struct apple_sleep *s = apple_sleep;
+
+	if (s && s->soc->ops->cluster_on)
+		return s->soc->ops->cluster_on(s, mpidr);
+	return 0;
+}
+
 static const struct spin_table_power_ops sleep_cpu_power_ops = {
 	.cpu_stop = sleep_cpu_stop,
 	.cpu_off = sleep_cpu_off,
 	.cpu_on = sleep_cpu_on,
+	.cpu_killed = sleep_cpu_killed,
+	.cluster_on = sleep_cluster_on,
 };
 
 /* For a SoC that prepares each held core (cpu_prepare): the same, with its hooks */
@@ -3820,6 +3849,8 @@ static const struct spin_table_power_ops sleep_cpu_prepared_power_ops = {
 	.cpu_stop = sleep_cpu_stop,
 	.cpu_off = sleep_cpu_down_off,
 	.cpu_on = sleep_cpu_on,
+	.cpu_killed = sleep_cpu_killed,
+	.cluster_on = sleep_cluster_on,
 };
 
 /*
