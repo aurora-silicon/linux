@@ -127,6 +127,7 @@ static struct i2c_driver tps6598x_i2c_driver = {
 		.name = "tps6598x",
 		.pm = &tps6598x_pm_ops,
 		.of_match_table = tps6598x_of_match,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = tps6598x_probe_i2c,
 	.remove = tps6598x_remove_i2c,

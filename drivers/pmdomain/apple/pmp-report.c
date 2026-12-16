@@ -993,7 +993,6 @@ static int apple_pmp_report_wait_disp_14(struct device *supplier,
 static int apple_pmp_report_wait_t6030_14(struct device *supplier, unsigned int timeout_ms)
 {
 	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) ||
-	    !of_machine_is_compatible("apple,t6030") ||
 	    !of_device_is_compatible(supplier->of_node, "apple,t6030-pmp-v2"))
 		return -ENODEV;
 
@@ -2598,6 +2597,7 @@ static struct platform_driver apple_pmp_report_driver = {
 		.pm = pm_sleep_ptr(&apple_pmp_report_pm_ops),
 		/* Power-domain providers are not intended for manual unbinding. */
 		.suppress_bind_attrs = true,
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 
@@ -3005,7 +3005,6 @@ static int apple_pmp_report_t6030_gfx(struct device *supplier, const bool *enabl
 	int len = 0, ret = -ENODEV;
 
 	if (!IS_ENABLED(CONFIG_APPLE_T6030_GPU_PMP_LINK) ||
-	    !of_machine_is_compatible("apple,t6030") ||
 	    !of_device_is_compatible(supplier->of_node, "apple,t6030-pmp-v2"))
 		return -ENODEV;
 
