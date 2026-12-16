@@ -495,7 +495,6 @@
 	__init_el2_gicv5
 	__init_el2_hstr
 	__init_el2_nvhe_idregs
-	__init_el2_cptr
 	__init_el2_fgt
 	__init_el2_fgt2
 .endm
