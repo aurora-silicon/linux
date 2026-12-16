@@ -698,7 +698,7 @@ static void apple_gl2_kvm_s2_clear_pte(kvm_pte_t *ptep, s8 level)
 		      ret.rc, tbl_pa, idx, level);
 }
 
-static void apple_gl2_kvm_s2_set_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level)
+static int apple_gl2_kvm_s2_set_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level)
 {
 	u64 tbl_pa;
 	u32 idx;
@@ -707,13 +707,21 @@ static void apple_gl2_kvm_s2_set_pte(kvm_pte_t *ptep, kvm_pte_t new, s8 level)
 	apple_gl2_s2_slot_to_pa_idx(ptep, &tbl_pa, &idx);
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_WRITE_ENTRY, tbl_pa, idx, new,
 				   (u64)(u8)level, 0);
-	if (unlikely(ret.rc < 0))
-		panic("apple_gl2_kvm: S2 set_pte refused (rc=%lld tbl=%#llx idx=%u lvl=%d val=%#llx)",
-		      ret.rc, tbl_pa, idx, level, new);
+	if (likely(ret.rc == 0))
+		return 0;
+	if (kvm_pte_valid(new) &&
+	    (ret.rc == -EACCES || ret.rc == -EOVERFLOW)) {
+		pr_warn_ratelimited("S2 set_pte refused (rc=%lld tbl=%#llx idx=%u lvl=%d val=%#llx)\n",
+				    ret.rc, tbl_pa, idx, level, new);
+		return (int)ret.rc;
+	}
+
+	panic("apple_gl2_kvm: S2 set_pte refused (rc=%lld tbl=%#llx idx=%u lvl=%d val=%#llx)",
+	      ret.rc, tbl_pa, idx, level, new);
 }
 
-static bool apple_gl2_kvm_s2_cmpxchg_pte(kvm_pte_t *ptep, kvm_pte_t old,
-					 kvm_pte_t new, s8 level)
+static int apple_gl2_kvm_s2_cmpxchg_pte(kvm_pte_t *ptep, kvm_pte_t old,
+					kvm_pte_t new, s8 level)
 {
 	u64 tbl_pa;
 	u32 idx;
@@ -723,9 +731,15 @@ static bool apple_gl2_kvm_s2_cmpxchg_pte(kvm_pte_t *ptep, kvm_pte_t old,
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_CMPXCHG_ENTRY, tbl_pa, idx,
 				   old, new, (u64)(u8)level);
 	if (likely(ret.rc == 0))
-		return true;
+		return 0;
 	if (likely(ret.rc == -EAGAIN))
-		return false;
+		return -EAGAIN;
+	if (kvm_pte_valid(new) &&
+	    (ret.rc == -EACCES || ret.rc == -EOVERFLOW)) {
+		pr_warn_ratelimited("S2 cmpxchg_pte refused (rc=%lld tbl=%#llx idx=%u lvl=%d old=%#llx new=%#llx)\n",
+				    ret.rc, tbl_pa, idx, level, old, new);
+		return (int)ret.rc;
+	}
 
 	panic("apple_gl2_kvm: S2 cmpxchg_pte refused (rc=%lld tbl=%#llx idx=%u lvl=%d old=%#llx new=%#llx)",
 	      ret.rc, tbl_pa, idx, level, old, new);
