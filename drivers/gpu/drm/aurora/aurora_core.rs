@@ -10801,4 +10801,20 @@ mod tests {
             uat::validate_reserved_extents(&[(lim - 0x4000, 0x8000)], oas).is_err(),
         );
     }
+
+    #[test]
+    fn test_m5_gating_idle_action() {
+        let freq = 24_000_000u64;
+        let ms = |n: u64| n * (freq / 1000);
+        eqs!(
+            fw::m5_gating_idle_action(true, ms(100), ms(0), freq) => fw::M5GatingIdleAction::Rearm(16),
+            fw::m5_gating_idle_action(false, ms(10), ms(0), freq) => fw::M5GatingIdleAction::Rearm(7),
+            fw::m5_gating_idle_action(false, ms(15), ms(0), freq) => fw::M5GatingIdleAction::Rearm(2),
+            fw::m5_gating_idle_action(false, ms(16), ms(0), freq) => fw::M5GatingIdleAction::Release,
+            fw::m5_gating_idle_action(false, ms(50), ms(0), freq) => fw::M5GatingIdleAction::Release,
+            fw::m5_gating_idle_action(false, ms(10).wrapping_sub(1), u64::MAX, freq) => fw::M5GatingIdleAction::Rearm(7),
+            fw::m5_gating_idle_action(false, ms(16).wrapping_sub(1), u64::MAX, freq) => fw::M5GatingIdleAction::Release,
+            fw::m5_gating_idle_action(false, 0, 0, 0) => fw::M5GatingIdleAction::Release,
+        );
+    }
 }
