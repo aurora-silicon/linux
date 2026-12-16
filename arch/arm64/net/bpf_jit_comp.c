@@ -23,7 +23,7 @@
 #include <asm/debug-monitors.h>
 #include <asm/insn.h>
 #include <asm/text-patching.h>
-#include <asm/set_memory.h>
+#include <asm/text-protect.h>
 
 #include "bpf_jit.h"
 
@@ -2323,8 +2323,9 @@ skip_init_ctx:
 				    ctx.idx, jit_data->ctx.idx);
 			goto out_free_hdr;
 		}
-		if (WARN_ON(bpf_jit_binary_pack_finalize(ro_header, header))) {
+		if (bpf_jit_binary_pack_finalize(ro_header, header)) {
 			/* ro_header and header has been freed */
+			WARN_ON(!arm64_text_protect_enabled());
 			ro_header = NULL;
 			header = NULL;
 			goto out_free_hdr;
@@ -3247,13 +3248,14 @@ int bpf_arch_text_poke(void *ip, enum bpf_text_poke_type old_t,
 		plt_target = (u64)&dummy_tramp;
 
 	if (plt_target) {
-		/* non-zero plt_target indicates we're patching a bpf prog,
-		 * which is read only.
+		/*
+		 * non-zero plt_target indicates we're patching a bpf prog,
+		 * which is read-only executable. Update the 64-bit aligned
+		 * literal through the text-patching fixmap instead of
+		 * temporarily making the executable page writable.
 		 */
-		if (set_memory_rw(PAGE_MASK & ((uintptr_t)&plt->target), 1))
+		if (aarch64_insn_write_literal_u64(&plt->target, plt_target))
 			return -EFAULT;
-		WRITE_ONCE(plt->target, plt_target);
-		set_memory_ro(PAGE_MASK & ((uintptr_t)&plt->target), 1);
 		/* since plt target points to either the new trampoline
 		 * or dummy_tramp, even if another CPU reads the old plt
 		 * target value before fetching the bl instruction to plt,

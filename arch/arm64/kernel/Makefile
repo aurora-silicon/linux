@@ -8,6 +8,11 @@ CFLAGS_armv8_deprecated.o := -I$(src)
 CFLAGS_REMOVE_ftrace.o = $(CC_FLAGS_FTRACE)
 CFLAGS_REMOVE_insn.o = $(CC_FLAGS_FTRACE)
 CFLAGS_REMOVE_return_address.o = $(CC_FLAGS_FTRACE)
+CFLAGS_REMOVE_text-protect.o = $(CC_FLAGS_FTRACE)
+CFLAGS_REMOVE_apple_insn_rules.o = $(CC_FLAGS_FTRACE)
+
+KCOV_INSTRUMENT_text-protect.o := n
+KCOV_INSTRUMENT_apple_insn_rules.o := n
 
 # Remove stack protector to avoid triggering unneeded stack canary
 # checks due to randomize_kstack_offset.
@@ -80,6 +85,9 @@ obj-$(CONFIG_ARM_SDE_INTERFACE)		+= sdei.o
 obj-$(CONFIG_ARM64_PTR_AUTH)		+= pointer_auth.o
 obj-$(CONFIG_ARM64_MPAM)		+= mpam.o
 obj-$(CONFIG_ARM64_MTE)			+= mte.o
+obj-$(CONFIG_ARM64_APPLE_TEXT_PROTECT)	+= apple_insn_rules.o apple_text_protect.o
+obj-$(CONFIG_ARM64_INSN_SCAN_KUNIT_TEST) += apple_insn_rules.o apple_insn_rules_kunit.o
+obj-$(CONFIG_ARM64_TEXT_PROTECT)	+= text-protect.o
 obj-y					+= vdso-wrap.o
 obj-$(CONFIG_COMPAT_VDSO)		+= vdso32-wrap.o
 

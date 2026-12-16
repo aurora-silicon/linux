@@ -613,7 +613,7 @@ struct execmem_info __init *execmem_arch_setup(void)
 			[EXECMEM_KPROBES] = {
 				.start	= VMALLOC_START,
 				.end	= VMALLOC_END,
-				.pgprot	= PAGE_KERNEL_ROX,
+				.pgprot	= PAGE_KERNEL,
 				.alignment = 1,
 				.flags	= cflags,
 			},

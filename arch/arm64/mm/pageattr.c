@@ -13,6 +13,7 @@
 #include <asm/cacheflush.h>
 #include <asm/pgtable-prot.h>
 #include <asm/set_memory.h>
+#include <asm/text-protect.h>
 #include <asm/tlbflush.h>
 #include <asm/kfence.h>
 
@@ -184,6 +185,12 @@ static int change_memory_common(unsigned long addr, int numpages,
 
 	if (!numpages)
 		return 0;
+
+	if (pgprot_val(clear_mask) & PTE_PXN) {
+		ret = arm64_text_protect_prepare_exec(start, size);
+		if (ret)
+			return ret > 0 ? 0 : ret;
+	}
 
 	/*
 	 * If we are manipulating read-only permissions, apply the same
