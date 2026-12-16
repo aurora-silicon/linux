@@ -11367,6 +11367,9 @@ static void apple_pcie_hib_port_failed(struct apple_pcie *pcie, struct apple_pci
 		port->np, ret);
 	apple_pcie_port_writel(port, ~0, PORT_INTMSK);
 	apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
+	WRITE_ONCE(port->hib_config_blocked, true);
+	apple_pcie_hib_disconnect_port(pcie, port);
+	port->hib_link_up = false;
 	port->hib_cold = false;
 }
 
@@ -11516,10 +11519,12 @@ static void apple_pcie_hib_ports_up_noirq(struct apple_pcie *pcie)
 			if (port->hib_cold) {
 				WRITE_ONCE(port->hib_config_blocked, true);
 				apple_pcie_hib_disconnect_port(pcie, port);
+				port->hib_link_up = false;
 				port->hib_cold = false;
 			}
 		}
 		apple_pcie_hib_free_fns(pcie);
+		pcie->hib_saved = false;
 		return;
 	}
 
