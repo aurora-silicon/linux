@@ -797,11 +797,12 @@ struct ane_submit_ctx {
 	u64 stats_idx;
 };
 
-/* Jobs allowed in flight inside one SUBMIT_BATCH. The TQ only has two
- * descriptor slots, but TM_PUSH copies the slot's ADDR/SIZE into the task
- * manager at the doorbell, so depth past two is bounded by the firmware's
- * pending-TD FIFO, not the slot count. */
-#define ANE_PIPE_DEPTH 4
+/* Jobs allowed in flight inside one SUBMIT_BATCH. The TQ has only two
+ * descriptor slots, and slot i & 1's BAR/SIZE/ADDR/NID registers are
+ * live until the job in that bank completes: enqueueing a third job
+ * before the oldest wait would rewrite the registers of a job still
+ * executing or queued in hardware. */
+#define ANE_PIPE_DEPTH 2
 
 static void ane_submit_ctx_put(struct ane_submit_ctx *ctx)
 {
@@ -1131,8 +1132,19 @@ static int ane_submit_batch(struct drm_device *drm, void *data,
 						       &ane->stats_ring,
 						       ktime_get_ns(),
 						       c->req.td_count);
-		err = ane_tm_kick(ane, &c->req, i & 1, ev);
+		/* Match completion events against this job's signature only
+		 * once a sibling is in flight: on the first kick of a group
+		 * a matching EVTC entry is a stale leftover, not progress. */
+		err = ane_tm_kick(ane, &c->req,
+				  kicked > group_base ? &c->req : NULL, i & 1,
+				  ev);
 		if (err) {
+			/* With no job in flight nothing else wedges a
+			 * faulted engine: fail it here before finishing. */
+			if (waited == kicked)
+				ane_tm_submit_fail(ane, &c->req, err,
+						   (ev[0] ? 1 : 0) |
+						   (ev[1] ? 2 : 0));
 			ane_submit_finish(ane, c, err);
 			break;
 		}

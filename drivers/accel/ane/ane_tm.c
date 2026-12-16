@@ -627,8 +627,8 @@ static int ane_tm_submit_fail(struct ane_device *ane, struct ane_request *req,
  * job i keeps a descriptor staged in hardware so the engine rolls from
  * one job into the next without a host round-trip.
  */
-int ane_tm_kick(struct ane_device *ane, struct ane_request *req, int slot,
-		u32 *ev)
+int ane_tm_kick(struct ane_device *ane, struct ane_request *req,
+		struct ane_request *match, int slot, u32 *ev)
 {
 	int err;
 
@@ -638,7 +638,7 @@ int ane_tm_kick(struct ane_device *ane, struct ane_request *req, int slot,
 	 * just add a second casualty. */
 	if (ane_dart_faulted(ane, NULL, NULL))
 		return -EIO;
-	err = ane_tm_collect_events(ane, req, ev);
+	err = ane_tm_collect_events(ane, match, ev);
 	if (err < 0)
 		return err;
 	ane_tm_enqueue(ane, req, slot);
