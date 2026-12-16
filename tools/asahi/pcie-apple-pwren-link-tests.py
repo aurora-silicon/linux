@@ -614,6 +614,8 @@ def check_setup_port_wiring(src: str, sleep_src: str, smc_src: str) -> None:
     for forbidden in ("gpiod_set_value", "gpiod_direction_output", "PORT_PERST_OFF"):
         if forbidden in arm_fn or forbidden in arm_quiesce_fn or forbidden in suspend_noirq:
             raise AssertionError(f"suspend_noirq must not perform {forbidden} before sleep commit")
+    if "apple_pcie_hib_port_wakeup_armed(" in arm_quiesce_fn:
+        raise AssertionError("apple_pcie_hib_arm_commit_quiesce must not skip active ports on wakeup state")
 
     t8103_hw_start = src.find("static const struct hw_info t8103_hw = {")
     t8103_hw_end = src.find("};", t8103_hw_start) if t8103_hw_start >= 0 else -1
