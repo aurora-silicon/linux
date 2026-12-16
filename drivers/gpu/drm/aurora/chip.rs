@@ -343,22 +343,10 @@ pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
 };
 
 /// G15D (T6032 / M3 Ultra, two dies, 8 clusters, 80 physical core slots) 27.2 (`26B123`)
-/// Classic layout: same root version word and object offsets as G15C, with `armfw_g15d`
-/// segment VAs (`+0x64000` / `+0x18c000`), 8 cluster voltage lanes, 2-die CS/AFR tables,
-/// 8-cluster preemption tail (`0xd80 + 8 * 0x700 = 0x4580`, 32 KiB buffer), and 1 MiB
-/// compute context store (`[0, 0x78400, 0xf0800, 0xf4800]`).
+/// Classic layout: inherits the G15C handoff contract, root version and object offsets.
+/// Eight cluster voltage lanes, two-die CS/AFR tables, 8-cluster preemption tail
+/// (0xd80 + 8 * 0x700 = 0x4580, 32 KiB buffer) and 1 MiB compute context store.
 pub(crate) static CLASSIC_LAYOUT_G15D: ClassicLayout = ClassicLayout {
-    handoff: Some(ClassicHandoff {
-        property: c"apple,g16-handoff-version",
-        version: 2,
-        compat: [27, 2, 0],
-        seg_vas: [
-            0xffff_fc00_0000_0000,
-            0xffff_fc00_0006_4000,
-            0xffff_fc00_0018_c000,
-        ],
-        seg_flags: [0x1, 0x10, 0x0],
-    }),
     main_core_slots: Some(80),
     voltage_lanes: 8,
     aux_dies: 2,

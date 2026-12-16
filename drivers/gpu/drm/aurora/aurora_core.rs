@@ -8765,7 +8765,7 @@ mod tests {
         assert_eq!(abi::root_version_word(spec, prof), 0x0c8a_836f_0496_04b8);
         let h = ok!(spec.classic_layout().handoff.as_ref());
         assert_eq!(h.property, c"apple,g16-handoff-version");
-        assert_eq!(h.compat, [27, 2, 0]);
+        assert_eq!(h.compat, [27, 2]);
 
         let mut opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
         opp.count = 9;
@@ -8928,31 +8928,28 @@ mod tests {
         let prof = abi::select_profile(spec, core::ptr::null_mut());
         assert_eq!(abi::root_version_word(spec, prof), 0x0c8a_836f_0496_04b8);
 
-        /* Handoff requires armfw_g15d segment VAs (+0x64000 / +0x18c000) and rejects G15C's. */
+        /* G15D shares the Classic handoff contract even when the segment sizes differ. */
         let h = ok!(spec.classic_layout().handoff.as_ref());
         assert_eq!(h.property, c"apple,g16-handoff-version");
+        let base = 0xffff_fc00_0000_0000;
+        let vas = [base, base + 0x64000, base + 0x18c000];
+        let flags = [0x1, 0x10, 0x0];
+        assert!(abi::validate_classic_handoff(h, 2, [27, 2, 0], vas, flags));
         assert!(abi::validate_classic_handoff(
             h,
             2,
-            [27, 2, 0],
-            [
-                0xffff_fc00_0000_0000,
-                0xffff_fc00_0006_4000,
-                0xffff_fc00_0018_c000,
-            ],
-            [0x1, 0x10, 0x0]
+            [27, 2, 1],
+            [base, base + 0x60000, vas[2]],
+            flags
         ));
         assert!(!abi::validate_classic_handoff(
             h,
             2,
             [27, 2, 0],
-            [
-                0xffff_fc00_0000_0000,
-                0xffff_fc00_0006_0000,
-                0xffff_fc00_0018_c000,
-            ],
-            [0x1, 0x10, 0x0]
+            [base, vas[1], vas[1]],
+            flags
         ));
+        assert!(!abi::validate_classic_handoff(h, 2, [27, 1, 0], vas, flags));
 
         let mut opp = chip::OppTable::load(core::ptr::null_mut(), false, 720);
         opp.count = 9;
