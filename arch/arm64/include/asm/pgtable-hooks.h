@@ -105,6 +105,8 @@ enum arm64_pgtable_batch_op {
 	ARM64_PGTABLE_BATCH_WRITE_PRESERVE_A = 3,
 };
 
+struct arm64_pgtable_write_ops;
+
 #ifdef CONFIG_ARM64_PGTABLE_WRITE_HOOKS
 
 #include <linux/jump_label.h>

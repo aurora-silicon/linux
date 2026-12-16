@@ -79,6 +79,7 @@
 #define ARM64_TEXT_PROTECT_HANDLED	1
 
 struct arm64_insn_table;
+struct arm64_text_protect_ops;
 
 #ifdef CONFIG_ARM64_TEXT_PROTECT
 
