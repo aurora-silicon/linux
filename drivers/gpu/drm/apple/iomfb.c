@@ -6066,7 +6066,7 @@ static void dcp_v27_maybe_schedule_prc_cal_load(struct apple_dcp *dcp)
 		     dcp_v27_prc_cal_needed(dcp) &&
 		     system_state >= SYSTEM_RUNNING)) {
 		if (!xchg(&dcp->prc_cal_work_scheduled, true))
-			queue_delayed_work(system_long_wq,
+			queue_delayed_work(system_freezable_wq,
 					   &dcp->prc_cal_load_work, 0);
 	}
 }
@@ -6091,7 +6091,7 @@ void dcp_v27_prc_cal_load_work(struct work_struct *work)
 	if (ret == -ENOENT && dcp->prc_cal_retries < DCP_V27_PRC_CAL_MAX_RETRIES) {
 		unsigned int delay_ms = 1000U << dcp->prc_cal_retries++;
 
-		queue_delayed_work(system_long_wq, &dcp->prc_cal_load_work,
+		queue_delayed_work(system_freezable_wq, &dcp->prc_cal_load_work,
 				   msecs_to_jiffies(delay_ms));
 		return;
 	}
