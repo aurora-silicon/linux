@@ -26,12 +26,15 @@ Description:
 			EFAULT      the buffer could not be read
 			ENOMEM      out of memory
 			EAGAIN      the system is entering or leaving a sleep
-			ETIMEDOUT   the AOP did not answer, or the engine did
-			            not reach the state it was asked for
+			ETIMEDOUT   the AOP did not answer, the engine did not
+			            reach the state it was asked for, or the
+			            capture privacy indicator was not confirmed
 			EIO         the AOP refused a request
+			EPIPE       capture privacy revoked the indicator
 			EBUSY       another AOP service is the wake source
-			ENODEV      the device was unbound, or the AOP has no
-			            audio service
+			ENODEV      the device was unbound, the AOP has no
+			            audio service, or the panel cannot show
+			            the capture privacy indicator
 			==========  ===========================================
 
 		read()
@@ -59,12 +62,15 @@ Description:
 			first. Once the device is unbound, read() and write()
 			fail with ENODEV. When the engine could not be set up
 			again after a resume (below), nothing listens and the
-			next read() fails once with EIO; writing the model
-			again starts listening again.
+			next read() fails once with EIO; when capture privacy
+			revoked the indicator, nothing listens and the next
+			read() fails once with EPIPE. Writing the model again
+			starts listening again.
 
 		poll()
 			POLLIN when a detection can be read; POLLERR when the
-			engine could not be set up again after a resume;
+			engine could not be set up again after a resume or when
+			capture privacy revoked the indicator;
 			POLLERR and POLLHUP once the device is unbound.
 
 		While it listens, the voice trigger is a wake source of its
@@ -83,3 +89,10 @@ Description:
 		On AOP firmware whose EPIC protocol carries no commands
 		(version 4: T8140, T8142, T8152, T6050) the device does not
 		exist.
+
+		When the device tree wires an indicator route
+		(apple,lpai-indicator on the voice trigger node or its sibling
+		AOP audio node), listening is gated by capture_privacy as
+		CAPTURE_PRIVACY_MIC_RAW. The platform device exposes read-only
+		sysfs attributes capture_privacy_indicator ("kernel" or "none")
+		and capture_active ("1" or "0").
