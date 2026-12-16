@@ -1266,6 +1266,15 @@ static bool kvm_vcpu_exit_request(struct kvm_vcpu *vcpu, int *ret)
  * This must be noinstr as instrumentation may make use of RCU, and this is not
  * safe during the EQS.
  */
+/*
+ * A guest exit code with ARM_EXIT_WITH_SERROR_BIT set is negative as an int.
+ * Only a value in the errno range is a refused entry or exit operation.
+ */
+static inline bool kvm_arm_exit_is_errno(int ret)
+{
+	return ret < 0 && ret >= -MAX_ERRNO;
+}
+
 static int noinstr kvm_arm_vcpu_enter_exit(struct kvm_vcpu *vcpu)
 {
 	int ret;
@@ -1428,7 +1437,8 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 		 * context synchronization event) is necessary to ensure that
 		 * pending interrupts are taken.
 		 */
-		if (ret >= 0 && ARM_EXCEPTION_CODE(ret) == ARM_EXCEPTION_IRQ) {
+		if (!kvm_arm_exit_is_errno(ret) &&
+		    ARM_EXCEPTION_CODE(ret) == ARM_EXCEPTION_IRQ) {
 			local_irq_enable();
 			isb();
 			local_irq_disable();
@@ -1438,7 +1448,7 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 
 		local_irq_enable();
 
-		if (unlikely(ret < 0)) {
+		if (unlikely(kvm_arm_exit_is_errno(ret))) {
 			kvm_nested_sync_hwstate(vcpu);
 			preempt_enable();
 			kvm_vm_dead(vcpu->kvm);
