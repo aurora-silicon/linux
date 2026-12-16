@@ -1574,10 +1574,12 @@ mod tests {
             let mut r = good; edit(&mut r);
             eqs!(dr(&r, &classic).err() => Some(EINVAL)); checks!(dr(&r, &m5).is_ok());
         }
-        /* Stock's tile buffers: 64 KiB on M5, 32 KiB on G16S, G15G and G15C,
-         * 48 KiB on G15S, G16G, G16C and G17P. */
+        /* Stock's tile buffers: 96 KiB on HAL400 (G18G), 64 KiB on M5,
+         * 32 KiB on G16S, G15G and G15C, 48 KiB on G15S, G16G, G16C and G17P. */
         for c in crate::chip::CHIPS.iter() {
-            let want = if c.m5.is_some() && !c.is_g17p_silicon() {
+            let want = if c.is_hal400() {
+                98304
+            } else if c.m5.is_some() && !c.is_g17p_silicon() {
                 65536
             } else if (c.is_sksm_v26b123() && c.gpu_variant == 'S' as u32)
                 || (c.is_classic() && !c.classic_layout().supports_render_scs)
@@ -11457,17 +11459,39 @@ mod tests {
         check_words!(rd32, &fs; 0x21f9 => 1);
         eqs!(fs[0x21fd] => 1);
 
-        /* Verify HAL400 shares M5's 0x10051 partition scaling across MRT/utile shapes. */
-        for (uw, uh, sb, want) in [(32, 16, 48, 0x8_0000u64), (16, 16, 32, 0x2_0000u64)] {
+        /* Verify HAL400 96 KiB MSAA MRT tilebuffer budget (48 B * 32x16 * 4 and 48 B * 32x32 * 2)
+         * and shared M5 0x10051 / 0xa5f1 multisample encoding across 2x/4x MRT/utile shapes. */
+        let g18_lim = ring::RenderLimits::of(g18);
+        eqs!(g18.max_tile_buffer_bytes => 98304, g18_lim.max_tile_buffer => 98304);
+        let p96_4x = uapi::drm_aurora_pkt_render {
+            utile_width_px: 32, utile_height_px: 16, samples: 4, sample_size_bytes: 48, ..rpkt
+        };
+        let p96_2x = uapi::drm_aurora_pkt_render {
+            utile_width_px: 32, utile_height_px: 32, samples: 2, sample_size_bytes: 48, ..rpkt
+        };
+        let p128_4x = uapi::drm_aurora_pkt_render { sample_size_bytes: 64, ..p96_4x };
+        checks!(
+            pkt_decode_render(&p96_4x, &g18_lim).is_ok(),
+            pkt_decode_render(&p96_2x, &g18_lim).is_ok(),
+        );
+        eqs!(pkt_decode_render(&p128_4x, &g18_lim).err() => Some(EINVAL));
+        for (samples, uw, uh, sb, want) in [
+            (4u16, 32u8, 16u8, 48u16, 0x8_0000u64),
+            (2, 32, 32, 48, 0x4_0000),
+            (4, 16, 16, 32, 0x2_0000),
+        ] {
             let wide_pkt = uapi::drm_aurora_pkt_render {
-                utile_width_px: uw, utile_height_px: uh, sample_size_bytes: sb, ..rpkt
+                samples, utile_width_px: uw, utile_height_px: uh, sample_size_bytes: sb, ..rpkt
             };
             let wide_args = cmd::SksmRenderArgs {
                 num_clusters: 2, j813: true, ..render_args(&wide_pkt)
             };
             let _ = cmd::encode_sksm_render_m5_for(&mut ta, &mut fs, &wide_args, true);
             let wregs = descriptor_regs(&fs, 0xa0, rd32(&fs, 0x7a8) as usize);
-            checks!(wregs.iter().any(|&(r, v)| r == 0x10051 && v == want));
+            checks!(
+                wregs.iter().any(|&(r, v)| r == 0x10051 && v == want),
+                wregs.iter().any(|&(r, v)| r == 0xa5f1 && v == msaa4_rw),
+            );
         }
     }
 }

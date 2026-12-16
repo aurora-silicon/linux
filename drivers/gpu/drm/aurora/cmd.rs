@@ -3395,7 +3395,7 @@ pub(crate) fn encode_sksm_render_m5_for(
             0x15049 => 0x10_0000, 0x10051 => isp_sample_ctrl,
         );
         if hal400 {
-            let fs_rw = if samples >= 4 {
+            let fs_rw = if isp_sample_ctrl != 0 {
                 crate::hal400::MSAA4_FRAGMENT_RESOURCE_WORD
             } else {
                 crate::hal400::DEFAULT_RESOURCE_WORD
