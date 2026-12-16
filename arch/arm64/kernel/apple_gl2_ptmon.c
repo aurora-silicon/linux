@@ -100,6 +100,7 @@ enum ptmon_debug_arm_mode {
 
 static enum ptmon_debug_stop ptmon_stop_stage __ro_after_init = PTMON_STOP_NONE;
 static enum ptmon_debug_arm_mode ptmon_arm_mode __ro_after_init = PTMON_ARM_EARLY;
+static int ptmon_max_secondaries __ro_after_init = -1;
 static bool ptmon_late_ready __ro_after_init;
 static atomic64_t ptmon_ttbr0_mismatches = ATOMIC64_INIT(0);
 static DEFINE_MUTEX(ptmon_late_arm_lock);
@@ -139,6 +140,22 @@ static int __init ptmon_arm_param(char *str)
 	return 0;
 }
 early_param("apple_gl2_ptmon.arm", ptmon_arm_param);
+
+static int __init ptmon_max_secondaries_param(char *str)
+{
+	unsigned int val;
+
+	if (!str || kstrtouint(str, 0, &val) || val > GL2_PT_MAX_CPUS)
+		return -EINVAL;
+	ptmon_max_secondaries = (int)val;
+	return 0;
+}
+early_param("apple_gl2_ptmon.max_secondaries", ptmon_max_secondaries_param);
+
+int apple_gl2_ptmon_max_secondaries(void)
+{
+	return ptmon_max_secondaries;
+}
 
 const char *apple_gl2_ptmon_stop_stage_name(void)
 {
@@ -877,8 +894,8 @@ static int ptmon_cpu_boot_prepare(unsigned int cpu,
 	ctx->boot_mode = init->boot_mode;
 
 	req = &ptmon_start_reqs[cpu];
-	req->kernel_root_pa = init->ttbr1;
-	req->tcr_el1 = init->tcr | TCR_EPD0_MASK;
+	req->kernel_root_pa = init->ttbr1 & (GENMASK_ULL(47, 14) | TTBRx_EL1_CnP);
+	req->tcr_el1 = (init->tcr & ~TCR_TG0_MASK) | TCR_TG0_16K | TCR_EPD0_MASK;
 	req->mair_el1 = init->mair;
 	req->sctlr_el1 = init->sctlr;
 	req->vbar_el1 = init->vbar;
@@ -889,6 +906,44 @@ static int ptmon_cpu_boot_prepare(unsigned int cpu,
 	dsb(ishst);
 	WRITE_ONCE(ptmon_start_req_prepared[cpu], true);
 	return 0;
+}
+
+static void ptmon_cpu_boot_timeout(unsigned int cpu)
+{
+	const struct gl2_pt_diag_view *dv = ptmon_diag_view;
+	const struct gl2_pt_crash_record *cr = ptmon_crash_rec;
+	struct apple_gl2_ret calls, errs, lerr_code, lerr_op;
+	u64 ent = 0, cmp = 0;
+
+	if (!apple_gl2_ptmon_active() || cpu >= GL2_PT_MAX_CPUS)
+		return;
+
+	calls = apple_gl2_ptmon_call(GL2_PT_OP_GET_STATS, cpu,
+				     GL2_PT_STAT_TOTAL_CALLS, 0, 0, 0);
+	errs = apple_gl2_ptmon_call(GL2_PT_OP_GET_STATS, cpu,
+				    GL2_PT_STAT_TOTAL_ERRORS, 0, 0, 0);
+	lerr_code = apple_gl2_ptmon_call(GL2_PT_OP_GET_LAST_ERR, cpu,
+					 GL2_PT_ERR_INFO_CODE, 0, 0, 0);
+	lerr_op = apple_gl2_ptmon_call(GL2_PT_OP_GET_LAST_ERR, cpu,
+				       GL2_PT_ERR_INFO_OP, 0, 0, 0);
+
+	if (dv && READ_ONCE(dv->magic) == GL2_PT_DIAG_MAGIC &&
+	    cpu < READ_ONCE(dv->max_cpus)) {
+		ent = READ_ONCE(dv->cpus[cpu].last_op_entered);
+		cmp = READ_ONCE(dv->cpus[cpu].last_op_completed);
+	}
+
+	pr_err("CPU%u: secondary timed out; slot calls=%llu(rc=%lld) errs=%llu(rc=%lld) last_err=%lld(op=%#llx) breadcrumbs=ent:%#llx/cmp:%#llx req(kroot=%#llx tcr=%#llx sctlr=%#llx entry=%#llx)\n",
+	       cpu, calls.val, calls.rc, errs.val, errs.rc,
+	       (s64)lerr_code.val, lerr_op.val, ent, cmp,
+	       ptmon_start_reqs[cpu].kernel_root_pa,
+	       ptmon_start_reqs[cpu].tcr_el1,
+	       ptmon_start_reqs[cpu].sctlr_el1,
+	       ptmon_start_reqs[cpu].entry_va);
+
+	if (cr && READ_ONCE(cr->magic) == GL2_PT_CRASH_MAGIC &&
+	    READ_ONCE(cr->seq))
+		ptmon_dump_crash_record(cr, "secondary timeout crash_record");
 }
 
 static struct arm64_vmsa_ops apple_gl2_vmsa_ops __ro_after_init = {
@@ -906,6 +961,7 @@ static struct arm64_vmsa_ops apple_gl2_vmsa_ops __ro_after_init = {
 	.tcr2_clear_set			= ptmon_tcr2_clear_set,
 	.mair_clear_set			= ptmon_mair_clear_set,
 	.cpu_boot_prepare		= ptmon_cpu_boot_prepare,
+	.cpu_boot_timeout		= ptmon_cpu_boot_timeout,
 };
 
 /* --- cpu_operations for DT enable-method = "aurora,gl2-ptmon" --- */
@@ -929,6 +985,15 @@ static int ptmon_cpu_ops_prepare(unsigned int cpu)
 static int ptmon_cpu_ops_boot(unsigned int cpu)
 {
 	struct apple_gl2_ret ret;
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	if (ptmon_max_secondaries >= 0 &&
+	    cpu > (unsigned int)ptmon_max_secondaries) {
+		pr_info("CPU%u: skipped by apple_gl2_ptmon.max_secondaries=%d\n",
+			cpu, ptmon_max_secondaries);
+		return -EPERM;
+	}
+#endif
 
 	if (!apple_gl2_ptmon_active()) {
 		pr_err("CPU%u: GL2 monitor is not active; cannot start secondary\n",

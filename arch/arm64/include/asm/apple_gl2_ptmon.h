@@ -369,6 +369,7 @@ const char *apple_gl2_ptmon_step_name(enum apple_gl2_ptmon_step_id step);
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 const char *apple_gl2_ptmon_stop_stage_name(void);
 const char *apple_gl2_ptmon_arm_mode_name(void);
+int apple_gl2_ptmon_max_secondaries(void);
 u64 apple_gl2_ptmon_ttbr0_mismatches(void);
 int apple_gl2_ptmon_late_arm(void);
 #endif
