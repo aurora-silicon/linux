@@ -74,6 +74,7 @@ struct gl2_ftpm_priv {
 	const struct gl2_ftpm_ro_view *ro;
 	struct gl2_ftpm_mailbox *mbox;
 	struct mutex lock;
+	struct mutex init_lock;	/* serializes mapping and activation */
 	enum cpuhp_state hp_state;
 	bool active;
 	struct gl2_ftpm_selftest selftest;
@@ -94,12 +95,19 @@ static noinline s64 gl2_genter(u64 x0, u64 x1, u64 x2, u64 x3)
 	register u64 r2 asm("x2") = x2;
 	register u64 r3 asm("x3") = x3;
 
+	/*
+	 * The monitor clears x1-x18 on its way out. x18 is not ours to name as
+	 * clobbered when it holds the shadow call stack pointer, so keep it
+	 * here whatever it is used for.
+	 */
 	asm volatile(
+		"str x18, [sp, #-16]!\n"
 		".inst 0x00201420\n" /* genter */
+		"ldr x18, [sp], #16\n"
 		: "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3)
 		:
 		: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
-		  "x12", "x13", "x14", "x15", "x16", "x17", "x18",
+		  "x12", "x13", "x14", "x15", "x16", "x17",
 		  "memory", "cc");
 	return (s64)r0;
 }
@@ -212,7 +220,8 @@ static void gl2_ftpm_run_selftest(struct gl2_ftpm_priv *priv)
 	st->el2_write_ro_blocked =
 		copy_to_kernel_nofault((void *)(priv->va_base + GL2_FTPM_RO_OFF),
 				       &magic, sizeof(magic)) == -EFAULT;
-	st->gl2_ping_ok =
+	/* Only CPUs the hotplug callback set up have anywhere to genter to. */
+	st->gl2_ping_ok = gl2_ftpm_global == priv &&
 		gl2_ftpm_call(GL2_FTPM_OP_PING, 0, 0, 0) == GL2_FTPM_PING_MAGIC;
 	st->sprr_config = read_sysreg_s(SYS_APPLE_SPRR_CONFIG);
 	st->gxf_config = read_sysreg_s(SYS_APPLE_GXF_CONFIG);
@@ -263,9 +272,15 @@ static ssize_t selftest_show(struct device *dev, struct device_attribute *attr,
 {
 	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
 	struct gl2_ftpm_selftest *st = &priv->selftest;
+	ssize_t len;
 
+	mutex_lock(&priv->init_lock);
+	if (!priv->ro) {
+		mutex_unlock(&priv->init_lock);
+		return -ENODEV;
+	}
 	gl2_ftpm_run_selftest(priv);
-	return sysfs_emit(buf,
+	len = sysfs_emit(buf,
 		"el2_read_code_blocked:   %s (G:RX, N:--)\n"
 		"el2_read_state_blocked:  %s (G:RW, N:--)\n"
 		"el2_write_state_blocked: %s (G:RW, N:--)\n"
@@ -286,16 +301,22 @@ static ssize_t selftest_show(struct device *dev, struct device_attribute *attr,
 		!!(st->sprr_config & APPLE_SPRR_LOCK_KPERM),
 		st->gxf_config,
 		GL2_FTPM_SHA256_SIZE, priv->ro->ak_id);
+	mutex_unlock(&priv->init_lock);
+	return len;
 }
-static DEVICE_ATTR_RO(selftest);
+static DEVICE_ATTR_ADMIN_RO(selftest);
 
 static ssize_t event_log_show(struct device *dev, struct device_attribute *attr,
 			      char *buf)
 {
 	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
 	const struct gl2_ftpm_ro_view *ro = priv->ro;
-	u32 cnt = min_t(u32, ro->event_count, GL2_FTPM_MAX_EVENTS);
 	int len = 0;
+	u32 cnt;
+
+	if (!ro)
+		return -ENODEV;
+	cnt = min_t(u32, ro->event_count, GL2_FTPM_MAX_EVENTS);
 
 	len += sysfs_emit_at(buf, len, "pcr_gen=%u cmd_count=%llu boot_mask=%#x events=%u\n",
 			     ro->pcr_gen, ro->cmd_count, ro->boot_measured_mask, cnt);
@@ -376,7 +397,7 @@ static ssize_t quote_show(struct device *dev, struct device_attribute *attr,
 		GL2_FTPM_SHA256_SIZE, q.pcr_digest,
 		GL2_FTPM_SHA256_SIZE, q.mac);
 }
-static DEVICE_ATTR_RW(quote);
+static DEVICE_ATTR_ADMIN_RW(quote);
 
 /* Write "<hex_pcr_mask> <plaintext>" to seal; read returns hex sealed blob. */
 static ssize_t seal_store(struct device *dev, struct device_attribute *attr,
@@ -390,6 +411,8 @@ static ssize_t seal_store(struct device *dev, struct device_attribute *attr,
 	size_t pt_len;
 	s64 rc;
 
+	if (!priv->active)
+		return -ENODEV;
 	if (!sep || sep == buf || (size_t)(sep - buf) >= sizeof(mask_str))
 		return -EINVAL;
 	memcpy(mask_str, buf, sep - buf);
@@ -435,7 +458,7 @@ static ssize_t seal_show(struct device *dev, struct device_attribute *attr,
 	mutex_unlock(&priv->lock);
 	return len;
 }
-static DEVICE_ATTR_RW(seal);
+static DEVICE_ATTR_ADMIN_RW(seal);
 
 /* Write hex sealed blob to unseal; read returns plaintext (or write fails -EACCES). */
 static ssize_t unseal_store(struct device *dev, struct device_attribute *attr,
@@ -446,6 +469,8 @@ static ssize_t unseal_store(struct device *dev, struct device_attribute *attr,
 	size_t blob_len;
 	s64 rc;
 
+	if (!priv->active)
+		return -ENODEV;
 	while (hex_len && (buf[hex_len - 1] == '\n' || buf[hex_len - 1] == '\r' ||
 			   buf[hex_len - 1] == ' '))
 		hex_len--;
@@ -492,7 +517,8 @@ static ssize_t unseal_show(struct device *dev, struct device_attribute *attr,
 	mutex_unlock(&priv->lock);
 	return len;
 }
-static DEVICE_ATTR_RW(unseal);
+/* The plaintext is for whoever could unseal it: not for every local user. */
+static DEVICE_ATTR_ADMIN_RW(unseal);
 
 static int gl2_ftpm_activate(struct gl2_ftpm_priv *priv)
 {
@@ -546,6 +572,7 @@ static int gl2_ftpm_activate(struct gl2_ftpm_priv *priv)
 static int gl2_ftpm_map_region(struct gl2_ftpm_priv *priv)
 {
 	struct device *dev = priv->dev;
+	const struct gl2_ftpm_ro_view *ro;
 	struct gl2_map_ctx mctx;
 	u32 ro_magic = 0, ro_ver = 0;
 	int rc;
@@ -570,13 +597,12 @@ static int gl2_ftpm_map_region(struct gl2_ftpm_priv *priv)
 	flush_tlb_kernel_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
 	asm volatile("ic ialluis; dsb ish; isb" ::: "memory");
 
-	priv->ro = (const struct gl2_ftpm_ro_view *)(priv->va_base + GL2_FTPM_RO_OFF);
-	priv->mbox = (struct gl2_ftpm_mailbox *)(priv->va_base + GL2_FTPM_MBOX_OFF);
+	ro = (const struct gl2_ftpm_ro_view *)(priv->va_base + GL2_FTPM_RO_OFF);
 
-	if (copy_from_kernel_nofault(&ro_magic, &priv->ro->magic, sizeof(ro_magic)) ||
-	    copy_from_kernel_nofault(&ro_ver, &priv->ro->version, sizeof(ro_ver))) {
+	if (copy_from_kernel_nofault(&ro_magic, &ro->magic, sizeof(ro_magic)) ||
+	    copy_from_kernel_nofault(&ro_ver, &ro->version, sizeof(ro_ver))) {
 		dev_err(dev, "fault reading RO_VIEW at va=%p phys=%pa (sprr_cfg=%#llx kperm=%#llx)\n",
-			priv->ro, &priv->phys_base,
+			ro, &priv->phys_base,
 			read_sysreg_s(SYS_APPLE_SPRR_CONFIG),
 			read_sysreg_s(SYS_APPLE_SPRR_KERNEL));
 		rc = -EFAULT;
@@ -589,14 +615,16 @@ static int gl2_ftpm_map_region(struct gl2_ftpm_priv *priv)
 		goto err_vm;
 	}
 
+	/* The lockless sysfs readers go by these: only a checked view. */
+	priv->mbox = (struct gl2_ftpm_mailbox *)(priv->va_base + GL2_FTPM_MBOX_OFF);
+	priv->ro = ro;
+
 	dev_info(dev, "GL2 fTPM mapped at va=%#lx phys=%pa (events=%u mask=%#x)\n",
 		 priv->va_base, &priv->phys_base,
 		 priv->ro->event_count, priv->ro->boot_measured_mask);
 	return 0;
 
 err_vm:
-	priv->ro = NULL;
-	priv->mbox = NULL;
 	vunmap_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
 	free_vm_area(priv->area);
 	priv->area = NULL;
@@ -610,15 +638,11 @@ static ssize_t activate_store(struct device *dev, struct device_attribute *attr,
 	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
 	int rc;
 
-	if (!strncmp(buf, "map", 3)) {
-		rc = gl2_ftpm_map_region(priv);
-		return rc ? rc : (ssize_t)count;
-	}
-
+	mutex_lock(&priv->init_lock);
 	rc = gl2_ftpm_map_region(priv);
-	if (rc)
-		return rc;
-	rc = gl2_ftpm_activate(priv);
+	if (!rc && strncmp(buf, "map", 3))
+		rc = gl2_ftpm_activate(priv);
+	mutex_unlock(&priv->init_lock);
 	return rc ? rc : (ssize_t)count;
 }
 
@@ -669,12 +693,14 @@ static int gl2_ftpm_probe(struct platform_device *pdev)
 	priv->dev = dev;
 	priv->phys_base = res.start;
 	mutex_init(&priv->lock);
+	mutex_init(&priv->init_lock);
 	dev_set_drvdata(dev, priv);
 
 	dev_info(dev, "GL2 fTPM found at phys=%pa (auto_init=%d lock_sprr=%d)\n",
 		 &priv->phys_base, auto_init, lock_sprr);
 
 	if (auto_init) {
+		guard(mutex)(&priv->init_lock);
 		rc = gl2_ftpm_map_region(priv);
 		if (rc)
 			return rc;

@@ -957,6 +957,28 @@ static int __init init_digests(void)
 	return 0;
 }
 
+/*
+ * Whether a TPM 2.0 chip has the commands a trusted key is sealed and unsealed
+ * with. A firmware TPM that only measures and extends does not, and as the
+ * trust source it would fail every key while keeping any other source out.
+ */
+static bool __init trusted_tpm2_can_seal(struct tpm_chip *chip)
+{
+	static const u32 need[] __initconst = {
+		TPM2_CC_CREATE, TPM2_CC_LOAD, TPM2_CC_UNSEAL,
+	};
+	unsigned int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(need); i++) {
+		for (j = 0; j < chip->nr_commands; j++)
+			if ((chip->cc_attrs_tbl[j] & GENMASK(15, 0)) == need[i])
+				break;
+		if (j == chip->nr_commands)
+			return false;
+	}
+	return true;
+}
+
 static int __init trusted_tpm_init(void)
 {
 	int ret;
@@ -964,6 +986,12 @@ static int __init trusted_tpm_init(void)
 	chip = tpm_default_chip();
 	if (!chip)
 		return -ENODEV;
+
+	if (tpm_is_tpm2(chip) && !trusted_tpm2_can_seal(chip)) {
+		put_device(&chip->dev);
+		chip = NULL;
+		return -ENODEV;
+	}
 
 	ret = init_digests();
 	if (ret < 0)
