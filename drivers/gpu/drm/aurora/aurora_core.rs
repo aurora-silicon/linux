@@ -11253,6 +11253,26 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_stamp_wrap() {
+        let wrap = 1u64 << 24;
+        let mut g = v27_2_rt::Tier3CursorGate::new(wrap - 2, wrap - 1);
+
+        // A single wrapped firmware update covers both sides of the boundary.
+        g.push_compute(wrap - 1, 1);
+        g.push_compute(wrap, 2);
+        eqs!(g.completed_compute(1, 0) => (wrap - 1, true));
+        eqs!(g.completed_compute(2, 0) => (wrap, false));
+
+        // A stale pre-wrap stamp cannot release a new flight, even with both
+        // cursors ready. A later stamp still has to wait for the 3D cursor.
+        g.push_render(wrap, 1, 2);
+        g.push_render(wrap + 1, 2, 4);
+        eqs!(g.completed_render(1, 2, wrap - 1) => (wrap - 1, false));
+        eqs!(g.completed_render(2, 2, 1) => (wrap, true));
+        eqs!(g.completed_render(2, 4, 1) => (wrap + 1, false));
+    }
+
+    #[test]
     fn test_tier3_render_double_buffer_spare_side() {
         let mut pub_side = [0usize; v27_2_rt::RENDER_PASS_SLOTS];
         for s in 0..v27_2_rt::RENDER_PASS_SLOTS {

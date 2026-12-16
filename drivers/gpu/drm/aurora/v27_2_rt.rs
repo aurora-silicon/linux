@@ -200,26 +200,27 @@ impl Tier3CursorGate {
         }
     }
 
+    // Flights carry the full sequence, but only its low 24 bits are on
+    // the wire. The bounded flight rings keep comparisons within half a
+    // cycle. Compare in wire units and retire the original sequence.
+    fn covers(fw_stamp: u64, stamp: u64) -> bool {
+        crate::fence::stamp_covers((fw_stamp as u32) << 8, stamp)
+    }
+
     /// Returns `(completed_stamp, epilogue_pending)` for the compute DM queue.
     pub(crate) fn completed_compute(&mut self, raw_pos: u32, fw_stamp: u64) -> (u64, bool) {
         let retired_ord = self.comp_cursor.advance_raw(raw_pos, QUEUE_CAPACITY);
         while self.comp_len != 0 {
             let (stamp, ord) = self.comp_flights[self.comp_head];
-            if ord <= retired_ord && stamp <= fw_stamp {
-                if stamp > self.comp_retired_stamp {
-                    self.comp_retired_stamp = stamp;
-                }
-                self.comp_head = (self.comp_head + 1) & (COMP_FLIGHT_RING - 1);
-                self.comp_len -= 1;
-            } else {
-                break;
+            let covered = Self::covers(fw_stamp, stamp);
+            if !covered || ord > retired_ord {
+                return (self.comp_retired_stamp, covered);
             }
+            self.comp_retired_stamp = self.comp_retired_stamp.max(stamp);
+            self.comp_head = (self.comp_head + 1) & (COMP_FLIGHT_RING - 1);
+            self.comp_len -= 1;
         }
-        let epilogue = self.comp_len != 0 && {
-            let (stamp, ord) = self.comp_flights[self.comp_head];
-            stamp <= fw_stamp && ord > retired_ord
-        };
-        (self.comp_retired_stamp, epilogue)
+        (self.comp_retired_stamp, false)
     }
 
     /// Returns `(completed_stamp, epilogue_pending)` for the TA + 3D render DM queues.
@@ -233,21 +234,15 @@ impl Tier3CursorGate {
         let fs_ord = self.fs_cursor.advance_raw(raw_fs, QUEUE_CAPACITY);
         while self.render_len != 0 {
             let (stamp, need_ta, need_fs) = self.render_flights[self.render_head];
-            if need_ta <= ta_ord && need_fs <= fs_ord && stamp <= fw_stamp {
-                if stamp > self.render_retired_stamp {
-                    self.render_retired_stamp = stamp;
-                }
-                self.render_head = (self.render_head + 1) & (RENDER_FLIGHT_RING - 1);
-                self.render_len -= 1;
-            } else {
-                break;
+            let covered = Self::covers(fw_stamp, stamp);
+            if !covered || need_ta > ta_ord || need_fs > fs_ord {
+                return (self.render_retired_stamp, covered);
             }
+            self.render_retired_stamp = self.render_retired_stamp.max(stamp);
+            self.render_head = (self.render_head + 1) & (RENDER_FLIGHT_RING - 1);
+            self.render_len -= 1;
         }
-        let epilogue = self.render_len != 0 && {
-            let (stamp, need_ta, need_fs) = self.render_flights[self.render_head];
-            stamp <= fw_stamp && (need_ta > ta_ord || need_fs > fs_ord)
-        };
-        (self.render_retired_stamp, epilogue)
+        (self.render_retired_stamp, false)
     }
 
     /// Synchronize cursors and discard aborted in-flight entries after firmware recovery.

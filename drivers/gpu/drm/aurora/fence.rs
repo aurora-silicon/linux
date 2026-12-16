@@ -774,7 +774,7 @@ impl StampSlotInner {
 
 const LATE_KICKS: usize = 16;
 
-const fn stamp_covers(raw: u32, published: u64) -> bool {
+pub(crate) const fn stamp_covers(raw: u32, published: u64) -> bool {
     let delta = raw.wrapping_sub((published as u32) << 8);
     delta & 0xff == 0 && delta < 0x8000_0000
 }
