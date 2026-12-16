@@ -25,6 +25,7 @@
 #include <asm/cputype.h>
 #include <asm/sysreg.h>
 #include <asm/tlbflush.h>
+#include <asm/vmsa_ops.h>
 
 #ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
 #define arch_mm_init_exec arch_mm_init_exec
@@ -71,7 +72,7 @@ static inline void cpu_set_reserved_ttbr0_nosync(void)
 {
 	unsigned long ttbr = phys_to_ttbr(__pa_symbol(reserved_pg_dir));
 
-	write_sysreg(ttbr, ttbr0_el1);
+	vmsa_set_reserved_ttbr0_nosync(ttbr);
 }
 
 static inline void cpu_set_reserved_ttbr0(void)
@@ -132,9 +133,7 @@ static inline void __cpu_set_tcr_t0sz(unsigned long t0sz)
 	if ((tcr & mask) == t0sz)
 		return;
 
-	tcr &= ~mask;
-	tcr |= t0sz;
-	write_sysreg(tcr, tcr_el1);
+	vmsa_tcr_clear_set(mask, t0sz);
 	isb();
 }
 
@@ -193,7 +192,7 @@ static inline void cpu_install_ttbr0(phys_addr_t ttbr0, unsigned long t0sz)
 	__cpu_set_tcr_t0sz(t0sz);
 
 	/* avoid cpu_switch_mm() and its SW-PAN and CNP interactions */
-	write_sysreg(ttbr0, ttbr0_el1);
+	vmsa_install_ttbr0(ttbr0);
 	isb();
 }
 

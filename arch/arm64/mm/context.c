@@ -17,6 +17,7 @@
 #include <asm/mmu_context.h>
 #include <asm/smp.h>
 #include <asm/tlbflush.h>
+#include <asm/vmsa_ops.h>
 
 static u32 asid_bits;
 static DEFINE_RAW_SPINLOCK(cpu_asid_lock);
@@ -262,7 +263,7 @@ void check_and_switch_context(struct mm_struct *mm)
 	unsigned int cpu;
 	u64 asid, old_active_asid;
 
-	if (system_supports_cnp())
+	if (system_supports_cnp() && arm64_vmsa_user_cnp_allowed())
 		cpu_set_reserved_ttbr0();
 
 	asid = atomic64_read(&mm->context.id);
@@ -399,9 +400,16 @@ asmlinkage void post_ttbr_update_workaround(void)
 
 void cpu_do_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm)
 {
-	unsigned long ttbr1;
+	unsigned long ttbr0, ttbr1;
 	unsigned long asid = ASID(mm);
-	unsigned long ttbr0 = phys_to_ttbr(pgd_phys);
+
+	if (vmsa_try_switch_user_root(pgd_phys, asid,
+				      system_supports_cnp() && asid)) {
+		post_ttbr_update_workaround();
+		return;
+	}
+
+	ttbr0 = phys_to_ttbr(pgd_phys);
 
 	/* Skip CNP for the reserved ASID */
 	if (system_supports_cnp() && asid)
