@@ -4850,8 +4850,9 @@ static int aurora_sleep_commit_stop(void *data)
 			return aurora_sleep_commit_error(c);
 		}
 		auto_en = val & AURORA_PS_AUTO_ENABLE;
-		if (!FIELD_GET(AURORA_PS_ACTUAL, val) && auto_en &&
-		    FIELD_GET(AURORA_PS_TARGET, val)) {
+		if (FIELD_GET(AURORA_PS_ACTUAL, val) != AURORA_PS_ACTIVE &&
+		    FIELD_GET(AURORA_PS_TARGET, val) &&
+		    (FIELD_GET(AURORA_PS_ACTUAL, val) || auto_en)) {
 			u32 on = (val & ~(AURORA_PS_AUTO_ENABLE | AURORA_PS_AUTO |
 					  AURORA_PS_BUSY | AURORA_PS_FLAGS |
 					  AURORA_PS_ACTUAL | AURORA_PS_TARGET)) |
@@ -4870,8 +4871,7 @@ static int aurora_sleep_commit_stop(void *data)
 				return aurora_sleep_commit_error(c);
 			}
 		}
-		if (FIELD_GET(AURORA_PS_ACTUAL, val) != AURORA_PS_ACTIVE &&
-		    (!FIELD_GET(AURORA_PS_ACTUAL, val) || !auto_en)) {
+		if (FIELD_GET(AURORA_PS_ACTUAL, val) != AURORA_PS_ACTIVE) {
 			c->idle_ret[0] = -ENODEV;
 			c->idle_ret[1] = -ENODEV;
 		} else {

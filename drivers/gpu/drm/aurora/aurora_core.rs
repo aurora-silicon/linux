@@ -8264,12 +8264,8 @@ mod tests {
         ctl.fabric = FabricSnapshot::capture(classic, 0x0100_1000, |_| 1);
         checks!(ctl.arm(ctl.can_restart(classic), quiet, 0).is_ok()); ok!(ctl.cancel());
         for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
-            if spec.is_j813_forms() && !spec.is_g17p_silicon() {
-                assert_eq!(ctl.arm(ctl.can_restart(spec), quiet, 0), Err(EOPNOTSUPP));
-            } else {
-                checks!(ctl.arm(ctl.can_restart(spec), quiet, 0).is_ok());
-                ok!(ctl.cancel());
-            }
+            checks!(ctl.arm(ctl.can_restart(spec), quiet, 0).is_ok());
+            ok!(ctl.cancel());
         }
     }
 
@@ -8296,7 +8292,7 @@ mod tests {
         }
         dual.hal_gen = 300; checks!(!sleep::supported(&dual));
         for spec in chip::CHIPS.iter().filter(|s| s.hal_gen >= 300) {
-            assert_eq!(sleep::supported(spec), !spec.is_j813_forms());
+            checks!(sleep::supported(spec));
             let mut b = *spec; b.flags |= CHIP_F_FABRIC_BRIDGE | CHIP_F_DUAL_ASC;
             checks!(!sleep::supported(&b));
             let mut no_prep = *spec; no_prep.flags &= !CHIP_F_M5_FW_PREP;
@@ -8311,13 +8307,17 @@ mod tests {
                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_FABRIC_BRIDGE,
             sleep::policy_flags(ok!(chip::lookup_by_id(0x6050))) =>
                 sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
+            sleep::policy_flags(chip::select_t8142(false)) =>
+                sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
+            sleep::policy_flags(chip::select_t8142(true)) =>
+                sleep::SLEEP_F_DUAL_ASC | sleep::SLEEP_F_COMMIT_RAISES,
         );
     }
 
     #[test]
     fn test_stage_b_mmio_bounds() {
         let (classic, dual) = (ok!(chip::lookup_by_id(0x8132)), ok!(chip::lookup_by_id(0x8140)));
-        let m5 = ok!(chip::lookup_by_id(0x6050));
+        let (m5, t8142) = (ok!(chip::lookup_by_id(0x6050)), ok!(chip::lookup_by_id(0x8142)));
         let (asc, fab) = ((regs::ASC_CPU_STATUS + 4) as u64, 0x0100_1000);
         let br = (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64;
         let gate = (regs::SGX_G17_GATING_CTRL + 4) as u64;
@@ -8325,7 +8325,8 @@ mod tests {
                 !sleep::mmio_supported(classic, asc - 1, fab),
                 !sleep::mmio_supported(classic, asc, fab - 1), sleep::mmio_supported(dual, 0, br),
                 !sleep::mmio_supported(dual, 0, br - 1), !sleep::mmio_supported(dual, asc, 0),
-                sleep::mmio_supported(m5, 0, gate), !sleep::mmio_supported(m5, 0, gate - 1));
+                sleep::mmio_supported(m5, 0, gate), !sleep::mmio_supported(m5, 0, gate - 1),
+                sleep::mmio_supported(t8142, 0, gate), !sleep::mmio_supported(t8142, 0, gate - 1));
     }
 
     #[test]
@@ -8377,13 +8378,15 @@ mod tests {
             Raise, Auto, Pmp, Gating, Restart(Gfx1), Restart(Gfx),
             PowerOnDone(Gfx), PowerOnDone(Gfx1),
         ];
-        let (mut m5_seen, mut m5_count) = ([None; 10], 0);
-        ok!(sleep::wake_sksm(ok!(chip::lookup_by_id(0x6050)), |step| {
-            if let Some(slot) = m5_seen.get_mut(m5_count) { *slot = Some(step); }
-            m5_count += 1;
-            Ok(())
-        }));
-        eqs!(m5_count => m5_expected.len(), &m5_seen[..m5_count] => &m5_expected.map(Some)[..]);
+        for spec in [ok!(chip::lookup_by_id(0x6050)), ok!(chip::lookup_by_id(0x8142))] {
+            let (mut m5_seen, mut m5_count) = ([None; 10], 0);
+            ok!(sleep::wake_sksm(spec, |step| {
+                if let Some(slot) = m5_seen.get_mut(m5_count) { *slot = Some(step); }
+                m5_count += 1;
+                Ok(())
+            }));
+            eqs!(m5_count => m5_expected.len(), &m5_seen[..m5_count] => &m5_expected.map(Some)[..]);
+        }
     }
 
     #[test]
@@ -8575,7 +8578,9 @@ mod tests {
         for s in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
             eqs!(sleep::live_clients_supported(s) => sleep::supported(s));
         }
-        checks!(sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6050))));
+        checks!(sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6050))),
+                sleep::live_clients_supported(chip::select_t8142(false)),
+                sleep::live_clients_supported(chip::select_t8142(true)));
         let live = Q { open_files: 6, live_vms: 2, healthy: true, ..Default::default() };
         checks!(!live.is_quiescent(), live.is_quiescent_live());
         let mut ctl = Ctl::new();
@@ -10793,14 +10798,53 @@ mod tests {
                 oas,
             )
             .is_ok(),
-            /* Identical duplicate phandle alias passes; partial/nested overlap fails. */
+            /* Identical duplicate phandle alias and full nested containment pass. */
             uat::validate_reserved_extents(
                 &[(0x106_0000_0000, 0x8000), (0x106_0000_0000, 0x8000)],
                 oas,
             )
             .is_ok(),
+            /* Parent before child and children before parent (e.g. gfx/gfx1 in fw-data). */
             uat::validate_reserved_extents(
                 &[(0x106_0000_0000, 0x8000), (0x106_0000_4000, 0x4000)],
+                oas,
+            )
+            .is_ok(),
+            uat::validate_reserved_extents(
+                &[
+                    (0x100_0245_8000, 0x000c_0000),
+                    (0x100_0252_0000, 0x000b_4000),
+                    (0x100_0245_8000, 0x0018_4000),
+                ],
+                oas,
+            )
+            .is_ok(),
+            uat::validate_reserved_extents(
+                &[
+                    (0x100_0245_8000, 0x0018_4000),
+                    (0x100_0245_8000, 0x000c_0000),
+                    (0x100_0252_0000, 0x000b_4000),
+                ],
+                oas,
+            )
+            .is_ok(),
+            /* Partial/straddling overlaps fail in both orders, even inside a parent. */
+            uat::validate_reserved_extents(
+                &[(0x106_0000_0000, 0x8000), (0x106_0000_4000, 0x8000)],
+                oas,
+            )
+            .is_err(),
+            uat::validate_reserved_extents(
+                &[(0x106_0000_4000, 0x8000), (0x106_0000_0000, 0x8000)],
+                oas,
+            )
+            .is_err(),
+            uat::validate_reserved_extents(
+                &[
+                    (0x106_0000_0000, 0x1_0000),
+                    (0x106_0000_0000, 0x8000),
+                    (0x106_0000_4000, 0x8000),
+                ],
                 oas,
             )
             .is_err(),
