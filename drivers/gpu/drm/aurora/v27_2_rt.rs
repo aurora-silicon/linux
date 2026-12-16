@@ -1339,11 +1339,6 @@ impl Tier3Runtime {
         );
     }
 
-    fn has_epilogue_pending(&self) -> bool {
-        (self.comp_slot.in_flight() != 0 && self.completed_compute_stamp().1)
-            || (self.render_slot.in_flight() != 0 && self.completed_render_stamp().1)
-    }
-
     /// Retire any completed compute or render stamps whose DM `retired_cursor` and `fw_stamp`
     /// have both advanced. Must run before `reap_retired_locked` so `StampSlot` reads hardware
     /// timestamp buffers before any command/pass slot is reused.
@@ -2988,7 +2983,6 @@ impl Tier3Runtime {
         let st = &self.channels[2 * V27_2_CHAN_EVENT];
         let ring = &self.channels[2 * V27_2_CHAN_EVENT + 1];
         let mut processed = 0u32;
-        let mut need_reap = true;
         let mut need_recovery = false;
         let mut blocked = false;
         while processed < V27_2_RING_RECORDS {
@@ -3017,9 +3011,7 @@ impl Tier3Runtime {
             };
             if let Some(ev) = ev {
                 match ev {
-                    DecodedEvent::Notification(_) => {
-                        need_reap = true;
-                    }
+                    DecodedEvent::Notification(_) => {}
                     DecodedEvent::Grow(req) => {
                         if !self.devctl_ring_has_space() {
                             blocked = true;
@@ -3095,17 +3087,27 @@ impl Tier3Runtime {
         self.drain_telemetry_rings();
         if need_recovery || self.recovery_phase_open() {
             self.answer_recovery_if_open(need_recovery);
-            need_reap = true;
         }
-        let (cs, _) = self.completed_compute_stamp();
-        let (rs, _) = self.completed_render_stamp();
-        if retire(cs, rs) != 0 {
-            need_reap = true;
-        }
-        if self.has_epilogue_pending() {
+
+        // Sampling a cursor can consume the last flight. Always deliver the stamps
+        // from that sample before deciding whether to wait or requeue. Advancing
+        // the retired cursor alone does not generate another notification.
+        let mut delivered = None;
+        let mut sample = || {
+            let (cs, comp_pending) = self.completed_compute_stamp();
+            let (rs, render_pending) = self.completed_render_stamp();
+            if delivered != Some((cs, rs)) {
+                // An IRQ may have retired these stamps already. Its count
+                // cannot tell us whether the next flight is still pending.
+                let _ = retire(cs, rs);
+                delivered = Some((cs, rs));
+            }
+            (comp_pending, render_pending)
+        };
+        let (mut comp_pending, mut render_pending) = sample();
+        if comp_pending || render_pending {
             let ep_start = Instant::<Monotonic>::now();
-            while self.has_epilogue_pending()
-                && self.healthy.load(Ordering::Acquire)
+            while self.healthy.load(Ordering::Acquire)
                 && ep_start.elapsed() < Delta::from_micros(TIER3_EPILOGUE_WAIT_US)
             {
                 let has_event = {
@@ -3117,14 +3119,13 @@ impl Tier3Runtime {
                     break;
                 }
                 fsleep(Delta::from_micros(20));
-            }
-            let (cs, _) = self.completed_compute_stamp();
-            let (rs, _) = self.completed_render_stamp();
-            if retire(cs, rs) != 0 {
-                need_reap = true;
+                (comp_pending, render_pending) = sample();
+                if !comp_pending && !render_pending {
+                    break;
+                }
             }
         }
-        if need_reap {
+        {
             let mut s = self.submit.lock();
             self.reap_retired_locked(&mut s);
         }
@@ -3135,8 +3136,23 @@ impl Tier3Runtime {
             shim::dsb_ld();
             rd32_vol(st.cpu, 0x20) != rd32_vol(st.cpu, 0x00)
         };
-        !blocked
-            && (ring_more || (self.healthy.load(Ordering::Acquire) && self.has_epilogue_pending()))
+        if blocked || ring_more {
+            return !blocked;
+        }
+        // A stopped DM can leave its stamp ahead of its cursor indefinitely.
+        // Limit self-requeues to the existing progress window for each queue.
+        // New IRQs and the recovery path can still service both queues.
+        if !(comp_pending || render_pending) || !self.healthy.load(Ordering::Acquire) {
+            return false;
+        }
+        let timeout_ms = crate::module_parameters::hang_timeout_ms.value().max(1);
+        let timeout_ns = u64::from(timeout_ms) * 1_000_000;
+        let now = crate::fence::now_ns();
+        let recent = |slot: &StampSlot| {
+            slot.progress_since()
+                .is_some_and(|since| now.saturating_sub(since) < timeout_ns)
+        };
+        (comp_pending && recent(&self.comp_slot)) || (render_pending && recent(&self.render_slot))
     }
 
     fn read_recovery_gen(&self) -> u64 {
