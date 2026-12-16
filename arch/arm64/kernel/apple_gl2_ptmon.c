@@ -148,8 +148,10 @@ void apple_gl2_ptmon_read_kstats(struct apple_gl2_ptmon_kstats *total)
 		const struct apple_gl2_ptmon_kstats *s =
 			per_cpu_ptr(&ptmon_kstats, cpu);
 
-		for (i = 0; i < GL2_PT_DIAG_OP_SLOTS; i++)
+		for (i = 0; i < GL2_PT_DIAG_OP_SLOTS; i++) {
 			total->op_counts[i] += READ_ONCE(s->op_counts[i]);
+			total->op_errors[i] += READ_ONCE(s->op_errors[i]);
+		}
 		total->total_calls += READ_ONCE(s->total_calls);
 		total->total_errors += READ_ONCE(s->total_errors);
 	}
@@ -188,18 +190,18 @@ struct apple_gl2_ret apple_gl2_ptmon_call(u64 op, u64 a0, u64 a1,
 					  u64 a2, u64 a3, u64 a4)
 {
 	struct apple_gl2_ret ret;
+	u64 slot = (op >= GL2_PT_OP_BASE) ?
+		   (op - GL2_PT_OP_BASE) : GL2_PT_DIAG_OP_SLOTS;
 
 	ret = apple_gl2_call(op, a0, a1, a2, a3, a4);
 
-	if (op >= GL2_PT_OP_BASE) {
-		u64 slot = op - GL2_PT_OP_BASE;
-
-		if (slot < GL2_PT_DIAG_OP_SLOTS)
-			raw_cpu_inc(ptmon_kstats.op_counts[slot]);
-	}
+	if (slot < GL2_PT_DIAG_OP_SLOTS)
+		raw_cpu_inc(ptmon_kstats.op_counts[slot]);
 	raw_cpu_inc(ptmon_kstats.total_calls);
 
 	if (unlikely(ret.rc < 0)) {
+		if (slot < GL2_PT_DIAG_OP_SLOTS)
+			raw_cpu_inc(ptmon_kstats.op_errors[slot]);
 		raw_cpu_inc(ptmon_kstats.total_errors);
 		ptmon_record_refusal(op, ret.rc, a0, a1);
 	}
@@ -242,9 +244,35 @@ int apple_gl2_ptmon_prepare_sleep(void)
 
 /* --- arm64_vmsa_ops callbacks --- */
 
+static void __noreturn ptmon_switch_user_root_fail_closed(phys_addr_t pgd_phys,
+							  u64 x2,
+							  u64 tcr_clear,
+							  u64 tcr_set,
+							  s64 rc)
+{
+	struct apple_gl2_ret fb;
+
+	/*
+	 * Never leave a task executing on the previous task's TTBR0_EL1 after
+	 * a refused SWITCH_USER_ROOT: detach to reserved_pg_dir with ASID 0
+	 * and TCR_EL1.EPD0=1 directly via apple_gl2_call() (preserving
+	 * ptmon_last_refusal and avoiding recursion), then panic because
+	 * switch_mm_irqs_off() runs under rq->__lock before switch_to() where
+	 * current is still prev and signaling is unsafe.
+	 */
+	fb = apple_gl2_call(GL2_PT_OP_SWITCH_USER_ROOT,
+			    __pa_symbol(reserved_pg_dir),
+			    GL2_PT_SWITCH_F_TCR_MASK,
+			    0, TCR_EPD0_MASK, 0);
+
+	panic("apple_gl2_ptmon: SWITCH_USER_ROOT refused (rc=%lld pgd=%pa x2=%#llx tcr_clr=%#llx tcr_set=%#llx; fail-closed reserved+EPD0 rc=%lld)",
+	      rc, &pgd_phys, x2, tcr_clear, tcr_set, fb.rc);
+}
+
 static void ptmon_switch_user_root(phys_addr_t pgd_phys, unsigned long asid,
 				   bool cnp)
 {
+	struct apple_gl2_ret ret;
 	u64 x2 = asid & GL2_PT_SWITCH_ASID_MASK;
 	u64 tcr_clear = 0;
 
@@ -259,36 +287,52 @@ static void ptmon_switch_user_root(phys_addr_t pgd_phys, unsigned long asid,
 		tcr_clear = TCR_EPD0_MASK;
 	}
 
-	apple_gl2_ptmon_call(GL2_PT_OP_SWITCH_USER_ROOT,
-			     pgd_phys, x2, tcr_clear, 0, 0);
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SWITCH_USER_ROOT,
+				   pgd_phys, x2, tcr_clear, 0, 0);
+	if (unlikely(ret.rc < 0))
+		ptmon_switch_user_root_fail_closed(pgd_phys, x2, tcr_clear, 0,
+						   ret.rc);
 }
 
 static void ptmon_switch_user_root_tcr(phys_addr_t pgd_phys, unsigned long asid,
 				       bool cnp, u64 tcr_clear, u64 tcr_set)
 {
+	struct apple_gl2_ret ret;
 	u64 x2 = (asid & GL2_PT_SWITCH_ASID_MASK) | GL2_PT_SWITCH_F_TCR_MASK;
 
 	if (unlikely(read_sysreg(tcr_el1) & TCR_EPD0_MASK) &&
 	    pgd_phys != __pa_symbol(reserved_pg_dir))
 		tcr_clear |= TCR_EPD0_MASK;
 
-	apple_gl2_ptmon_call(GL2_PT_OP_SWITCH_USER_ROOT,
-			     pgd_phys, x2, tcr_clear, tcr_set, 0);
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SWITCH_USER_ROOT,
+				   pgd_phys, x2, tcr_clear, tcr_set, 0);
+	if (unlikely(ret.rc < 0))
+		ptmon_switch_user_root_fail_closed(pgd_phys, x2, tcr_clear,
+						   tcr_set, ret.rc);
 }
 
 static void ptmon_set_reserved_ttbr0_nosync(void)
 {
-	apple_gl2_ptmon_call(GL2_PT_OP_SWITCH_USER_ROOT,
-			     __pa_symbol(reserved_pg_dir), 0, 0, 0, 0);
+	phys_addr_t pgd_phys = __pa_symbol(reserved_pg_dir);
+	struct apple_gl2_ret ret;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SWITCH_USER_ROOT,
+				   pgd_phys, 0, 0, 0, 0);
+	if (unlikely(ret.rc < 0))
+		ptmon_switch_user_root_fail_closed(pgd_phys, 0, 0, 0, ret.rc);
 }
 
 static void ptmon_install_ttbr0(phys_addr_t ttbr0)
 {
 	u64 root_pa = ttbr0 & GENMASK_ULL(47, 12);
 	u64 asid = FIELD_GET(TTBRx_EL1_ASID_MASK, ttbr0);
+	struct apple_gl2_ret ret;
 
-	apple_gl2_ptmon_call(GL2_PT_OP_SWITCH_USER_ROOT,
-			     root_pa, asid, 0, 0, 0);
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SWITCH_USER_ROOT,
+				   root_pa, asid, 0, 0, 0);
+	if (unlikely(ret.rc < 0))
+		ptmon_switch_user_root_fail_closed(root_pa, asid, 0, 0,
+						   ret.rc);
 }
 
 static void ptmon_sctlr_clear_set(u64 clear, u64 set)
@@ -611,6 +655,7 @@ static int __init apple_gl2_ptmon_early_init(void)
 	raw_cpu_inc(ptmon_kstats.op_counts[GL2_PT_OP_ARM_CPU - GL2_PT_OP_BASE]);
 	raw_cpu_inc(ptmon_kstats.total_calls);
 	if (ret.rc != 0) {
+		raw_cpu_inc(ptmon_kstats.op_errors[GL2_PT_OP_ARM_CPU - GL2_PT_OP_BASE]);
 		raw_cpu_inc(ptmon_kstats.total_errors);
 		ptmon_record_refusal(GL2_PT_OP_ARM_CPU, ret.rc, 0, 0);
 		pr_err("ARM_CPU(0) failed: %lld; monitor left unarmed\n", ret.rc);

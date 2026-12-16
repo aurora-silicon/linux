@@ -202,6 +202,7 @@ static_assert(sizeof(struct gl2_pt_diag_view) == 10304);
 
 struct apple_gl2_ptmon_kstats {
 	u64 op_counts[GL2_PT_DIAG_OP_SLOTS];
+	u64 op_errors[GL2_PT_DIAG_OP_SLOTS];
 	u64 total_calls;
 	u64 total_errors;
 };

@@ -63,12 +63,13 @@ static int ptmon_kernel_stats_show(struct seq_file *m, void *v)
 	for (i = 0; i < GL2_PT_DIAG_OP_SLOTS; i++) {
 		const char *name = apple_gl2_ptmon_op_name(i);
 
-		if (!name && !total.op_counts[i])
+		if (!name && !total.op_counts[i] && !total.op_errors[i])
 			continue;
-		seq_printf(m, "0x%04llx %-18s %llu\n",
+		seq_printf(m, "0x%04llx %-18s calls=%llu errors=%llu\n",
 			   GL2_PT_OP_BASE + i,
 			   name ? name : "UNKNOWN",
-			   total.op_counts[i]);
+			   total.op_counts[i],
+			   total.op_errors[i]);
 	}
 	return 0;
 }
