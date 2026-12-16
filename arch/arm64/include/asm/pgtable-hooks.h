@@ -222,6 +222,8 @@ struct arm64_pgtable_batch_entry {
  *                        freeing mixed control-page lists such as kexec).
  * @use_table_cache: Optional; opt in to the per-CPU pre-typed user page-table
  *                   page cache. Requires @table_alloc and @table_free.
+ * @devmem_allowed: Optional; return %false to refuse /dev/mem access to @pa
+ *                  (e.g., monitor-private memory or reserved DMA ranges).
  *
  * All callbacks may be invoked from atomic, spinlock-held, or hard-IRQ context
  * (for example __set_fixmap() in ghes_iounmap_irq()) and must not sleep.
@@ -258,6 +260,7 @@ struct arm64_pgtable_write_ops {
 	void (*table_free_if_marked)(phys_addr_t pa, unsigned int order,
 				     unsigned long caller);
 	bool use_table_cache;
+	bool (*devmem_allowed)(phys_addr_t pa);
 };
 
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_write_hooks_key);
@@ -305,6 +308,7 @@ void __arm64_pgtable_page_alloc(phys_addr_t pa, unsigned int order, int level,
 void __arm64_pgtable_page_free(phys_addr_t pa, unsigned int order,
 			       unsigned int flags);
 void __arm64_pgtable_page_free_if_marked(phys_addr_t pa, unsigned int order);
+bool __arm64_pgtable_devmem_allowed(phys_addr_t pa);
 struct ptdesc *__arm64_pgtable_cache_alloc(struct mm_struct *mm,
 					   enum arm64_pgtable_cache_kind kind);
 bool __arm64_pgtable_cache_free_ptdesc(struct ptdesc *ptdesc,
@@ -353,6 +357,14 @@ arm64_pgtable_cache_alloc(struct mm_struct *mm,
 			  enum arm64_pgtable_cache_kind kind)
 {
 	return __arm64_pgtable_cache_alloc(mm, kind);
+}
+
+static __always_inline bool
+arm64_pgtable_devmem_allowed(phys_addr_t pa)
+{
+	if (static_branch_unlikely(&arm64_pgtable_write_hooks_key))
+		return __arm64_pgtable_devmem_allowed(pa);
+	return true;
 }
 
 static __always_inline bool
@@ -844,6 +856,11 @@ static __always_inline void arm64_pgtable_page_free(phys_addr_t pa,
 static __always_inline void arm64_pgtable_page_free_if_marked(phys_addr_t pa,
 							      unsigned int order)
 {
+}
+
+static __always_inline bool arm64_pgtable_devmem_allowed(phys_addr_t pa)
+{
+	return true;
 }
 
 #endif /* CONFIG_ARM64_PGTABLE_WRITE_HOOKS */

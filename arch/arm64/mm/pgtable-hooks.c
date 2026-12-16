@@ -936,6 +936,16 @@ void __arm64_pgtable_page_free_if_marked(phys_addr_t pa, unsigned int order)
 }
 EXPORT_SYMBOL_GPL(__arm64_pgtable_page_free_if_marked);
 
+bool __arm64_pgtable_devmem_allowed(phys_addr_t pa)
+{
+	const struct arm64_pgtable_write_ops *ops = READ_ONCE(pgtable_write_ops);
+
+	if (ops && ops->devmem_allowed)
+		return ops->devmem_allowed(pa);
+	return true;
+}
+EXPORT_SYMBOL_GPL(__arm64_pgtable_devmem_allowed);
+
 /* --- Per-CPU + shared overflow cache of pre-typed order-0 user page tables --- */
 
 #define ARM64_PTCACHE_MAX_PER_BUCKET	32U
