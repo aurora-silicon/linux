@@ -7506,6 +7506,8 @@ impl Firmware {
             let is_m5 = self.spec.is_m5_family();
             let (gen_off, phase_off, kind): (usize, usize, &str) = if is_classic {
                 (0x18000 + 0x5180, CLASSIC_RECOVERY_PHASE_OFF, "Classic 27.2")
+            } else if self.spec.is_hal400() {
+                (0x340 + 0x4ad0, 0x340 + 0x4ae0, "G18G HAL400")
             } else if is_m5 {
                 (0x340 + 0x4ad0, 0x340 + 0x4ae0, "M5 HAL300")
             } else if self.spec.is_sksm_v26b123() {
@@ -9168,7 +9170,7 @@ impl Firmware {
 
     fn stage_a_supported(&self) -> bool {
         self.stage_a_mmio_supported() && shim::stage_a_supported(
-            self.raw_dev, self.spec.is_classic(),
+            self.raw_dev, self.spec.is_classic(), self.spec.has_flag(CHIP_F_PSD_POWER),
             crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role)),
         )
     }
@@ -9269,10 +9271,15 @@ impl Firmware {
         if pending || self.any_work_in_flight() { return Err(EBUSY); }
         let store = self.init_store.lock();
         let data = &store.as_ref().ok_or(ENODEV)?.data;
-        // SAFETY: the HAL200 private cluster contains the recovery word and both
+        let phase_off = if self.spec.is_m5_family() {
+            0x340 + 0x4ae0
+        } else {
+            G17P_RECOVERY_PHASE_OFF
+        };
+        // SAFETY: the private cluster contains the recovery word and both
         // device-lifetime event states. Neither event consumer runs while parked.
         unsafe {
-            let phase = data.priv_cluster.cpu.add(G17P_RECOVERY_PHASE_OFF).cast::<u32>();
+            let phase = data.priv_cluster.cpu.add(phase_off).cast::<u32>();
             if core::ptr::read_volatile(phase) != 0 { return Err(EBUSY); }
             for st in [data.event_state, data.sec_event_state] {
                 if st.is_null() || core::ptr::read_volatile(&raw const (*st).consumer)
@@ -9307,6 +9314,9 @@ impl Firmware {
         } else {
             q.is_quiescent()
         }) { return Err(EBUSY); }
+        if self.spec.has_flag(CHIP_F_PSD_POWER) {
+            return shim::sleep_commit_prepare_psd(self.raw_dev, peers);
+        }
         // SAFETY: both bridge words and the lower gating offset are inside the
         // bound SGX mapping, which stays pinned until after commit_finish.
         let (bridge, gating) = unsafe {
@@ -9357,6 +9367,7 @@ impl Firmware {
     }
 
     fn stage_a_sksm_rings(&self, restore: bool) -> Result {
+        if self.spec.is_hal400() { return Ok(()); }
         let store = self.init_store.lock();
         let owned = store.as_ref().ok_or(ENODEV)?;
         let rings = [
@@ -9413,43 +9424,87 @@ impl Firmware {
             crate::sleep::Asc::Gfx => peers[0],
             crate::sleep::Asc::Gfx1 => peers[1],
         };
-        crate::sleep::wake_g17p(|step| {
-            match step {
-                WakeStep::Raise => shim::sleep_power_raise(self.raw_dev, saved)?,
-                WakeStep::Bridge => {
-                    self.sksm_preboot_hw_setup()?;
-                    for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
-                        // SAFETY: stage_a_register_stop checked both SGX offsets.
-                        if unsafe { bindings::readl(self.sgx_base.add(off).cast()) } & 1 == 0 {
-                            return Err(EIO);
+        if self.spec.has_flag(CHIP_F_PSD_POWER) {
+            use crate::sleep::G18WakeStep;
+            crate::sleep::wake_g18(|step| {
+                match step {
+                    G18WakeStep::PsdSgx => shim::psd_power_on_sgx(self.raw_dev)?,
+                    G18WakeStep::SgxPrep => {
+                        if !self.sgx_base.is_null()
+                            && self.sgx_size > (regs::SGX_G17_M5_PREP + 4) as u64
+                        {
+                            self.sgx_rmw32(regs::SGX_G17_M5_PREP, 0, 1, false);
+                            shim::dsb_sy();
                         }
                     }
+                    G18WakeStep::PsdAscs => shim::psd_power_on_ascs(self.raw_dev)?,
+                    G18WakeStep::Restart(role) => {
+                        let peer = peer_for(role);
+                        // SAFETY: both RTKit handles are pinned from probe; warm HELLO
+                        // retains endpoints and InitData.
+                        to_result(unsafe { bindings::apple_rtkit_warm_restart(peer.rtk) })?;
+                        shim::mbox_start_cpu(peer.mbox)?;
+                        // SAFETY: the corresponding mailbox has asserted RUN.
+                        to_result(unsafe { bindings::apple_rtkit_boot(peer.rtk) })?;
+                    }
+                    G18WakeStep::PowerOnDone(role) => {
+                        // SAFETY: both live peers completed HELLO with doorbell endpoints.
+                        unsafe {
+                            rtkit_send(
+                                peer_for(role).rtk,
+                                regs::EP_DOORBELL,
+                                regs::RTKIT_MSG_POWER_ON_DONE,
+                            )
+                        }?;
+                    }
+                    G18WakeStep::IdlePowerOffRestore => {
+                        let _ = self.sksm_post_idle_power(true, true)?;
+                    }
                 }
-                WakeStep::Auto => shim::sleep_power_auto_on(self.raw_dev, saved)?,
-                WakeStep::Pmp => shim::g17_pmp_restore(self.raw_dev)?,
-                WakeStep::Gating => self.sksm_postboot_hw_setup(),
-                WakeStep::Rings => self.stage_a_sksm_rings(true)?,
-                WakeStep::Restart(role) => {
-                    let peer = peer_for(role);
-                    // SAFETY: both RTKit handles are pinned from probe. Warm HELLO retains
-                    // the endpoints and InitData, so never send a second cold initialization.
-                    to_result(unsafe { bindings::apple_rtkit_warm_restart(peer.rtk) })?;
-                    shim::mbox_start_cpu(peer.mbox)?;
-                    // SAFETY: the corresponding mailbox has asserted RUN.
-                    to_result(unsafe { bindings::apple_rtkit_boot(peer.rtk) })?;
+                if !self.is_healthy() { return Err(EIO); }
+                Ok(())
+            })?;
+        } else {
+            crate::sleep::wake_g17p(|step| {
+                match step {
+                    WakeStep::Raise => shim::sleep_power_raise(self.raw_dev, saved)?,
+                    WakeStep::Bridge => {
+                        self.sksm_preboot_hw_setup()?;
+                        for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
+                            // SAFETY: stage_a_register_stop checked both SGX offsets.
+                            if unsafe { bindings::readl(self.sgx_base.add(off).cast()) } & 1 == 0 {
+                                return Err(EIO);
+                            }
+                        }
+                    }
+                    WakeStep::Auto => shim::sleep_power_auto_on(self.raw_dev, saved)?,
+                    WakeStep::Pmp => shim::g17_pmp_restore(self.raw_dev)?,
+                    WakeStep::Gating => self.sksm_postboot_hw_setup(),
+                    WakeStep::Rings => self.stage_a_sksm_rings(true)?,
+                    WakeStep::Restart(role) => {
+                        let peer = peer_for(role);
+                        // SAFETY: both RTKit handles are pinned from probe. Warm HELLO retains
+                        // the endpoints and InitData, so never send a second cold initialization.
+                        to_result(unsafe { bindings::apple_rtkit_warm_restart(peer.rtk) })?;
+                        shim::mbox_start_cpu(peer.mbox)?;
+                        // SAFETY: the corresponding mailbox has asserted RUN.
+                        to_result(unsafe { bindings::apple_rtkit_boot(peer.rtk) })?;
+                    }
+                    WakeStep::PowerOnDone(role) => {
+                        // SAFETY: both live peers completed HELLO with their doorbell endpoints.
+                        unsafe {
+                            rtkit_send(
+                                peer_for(role).rtk,
+                                regs::EP_DOORBELL,
+                                regs::RTKIT_MSG_POWER_ON_DONE,
+                            )
+                        }?;
+                    }
                 }
-                WakeStep::PowerOnDone(role) => {
-                    // SAFETY: both live peers completed HELLO with their doorbell endpoints.
-                    unsafe {
-                        rtkit_send(
-                            peer_for(role).rtk, regs::EP_DOORBELL, regs::RTKIT_MSG_POWER_ON_DONE,
-                        )
-                    }?;
-                }
-            }
-            if !self.is_healthy() { return Err(EIO); }
-            Ok(())
-        })?;
+                if !self.is_healthy() { return Err(EIO); }
+                Ok(())
+            })?;
+        }
         self.pool.reset_cached_released();
         self.sksm_tx.lock().control_released = 0;
         self.sksm_compute_active.store(false, Ordering::Release);

@@ -11,10 +11,12 @@ use kernel::prelude::*;
 
 use crate::chip::{
     ChipSpec, SleepSram, SleepStop, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE,
+    CHIP_F_PSD_POWER,
 };
 use crate::regs;
 
-/// HAL300 needs a different power sequence and firmware recovery layout.
+/// HAL300 needs a different power sequence and firmware recovery layout;
+/// HAL400 (T8152 / G18G) uses commit-only PMGR2 PSD power control.
 pub(crate) fn supported(spec: &ChipSpec) -> bool {
     if spec.is_classic() {
         if spec.has_flag(CHIP_F_DUAL_ASC | CHIP_F_FABRIC_BRIDGE) {
@@ -22,6 +24,8 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
         }
         (spec.hal_gen == 200 && spec.is_classic_g16() && spec.has_flag(CHIP_F_AXI2AF))
             || (spec.sleep_stop == SleepStop::Prepare && spec.sleep_sram.is_some())
+    } else if spec.is_hal400() {
+        spec.has_flag(CHIP_F_DUAL_ASC) && spec.has_flag(CHIP_F_PSD_POWER)
     } else {
         spec.hal_gen == 200
             && spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
@@ -31,9 +35,9 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
 }
 
 /// Whether automatic live-client deep sleep (Stage C) is supported on `spec`.
-/// Both Classic HAL200 (G16G) and SKSM HAL200 (G17P) preserve UAT page tables and per-VM
-/// queues in DRAM across warm RTKit restart, requiring only submission quiescence and
-/// post-wake pool / render-pair registration invalidation.
+/// Both Classic HAL200 (G16G), SKSM HAL200 (G17P), and HAL400 (G18G) preserve UAT
+/// page tables and per-VM queues in DRAM across warm RTKit restart, requiring only
+/// submission quiescence and post-wake pool / render-pair registration invalidation.
 pub(crate) fn live_clients_supported(spec: &ChipSpec) -> bool {
     supported(spec)
 }
@@ -47,6 +51,8 @@ pub(crate) fn mmio_supported(spec: &ChipSpec, asc: u64, sgx: u64) -> bool {
         } else {
             asc_ok && FabricSnapshot::supported(spec, sgx)
         }
+    } else if spec.has_flag(CHIP_F_PSD_POWER) {
+        sgx >= (regs::SGX_G17_M5_PREP + 4) as u64
     } else {
         let last = regs::SGX_G17_BRIDGE_CTRL_1.max(regs::SGX_G17_GATING_CTRL);
         sgx >= (last + 4) as u64
@@ -89,6 +95,38 @@ pub(crate) fn wake_g17p(mut run: impl FnMut(WakeStep) -> Result) -> Result {
         Restart(Asc::Gfx),
         PowerOnDone(Asc::Gfx),
         PowerOnDone(Asc::Gfx1),
+    ] {
+        run(step)?;
+    }
+    Ok(())
+}
+
+/// Wake steps for HAL400 (T8152 / G18G) PMGR2 PSD power control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum G18WakeStep {
+    PsdSgx,
+    SgxPrep,
+    PsdAscs,
+    Restart(Asc),
+    PowerOnDone(Asc),
+    IdlePowerOffRestore,
+}
+
+/// Power on `psd-sgx`, assert SGX prep, power on `psd-gfx1-asc` then `psd-gfx-asc`,
+/// complete warm RTKit handshakes on GFX1 then GFX, send `POWER_ON_DONE` on GFX then
+/// GFX1, and restore ordinary `IdlePowerOff(1)`.
+pub(crate) fn wake_g18(mut run: impl FnMut(G18WakeStep) -> Result) -> Result {
+    use G18WakeStep::*;
+
+    for step in [
+        PsdSgx,
+        SgxPrep,
+        PsdAscs,
+        Restart(Asc::Gfx1),
+        Restart(Asc::Gfx),
+        PowerOnDone(Asc::Gfx),
+        PowerOnDone(Asc::Gfx1),
+        IdlePowerOffRestore,
     ] {
         run(step)?;
     }

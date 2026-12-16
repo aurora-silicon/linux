@@ -33,13 +33,15 @@ int aurora_shim_sleep_power_lower(struct device *dev);
 int aurora_shim_sleep_power_raise(struct device *dev, u32 saved);
 int aurora_shim_sleep_power_auto_on(struct device *dev, u32 saved);
 int aurora_shim_rtkit_sleep_return(struct apple_rtkit *rtk, void __iomem *cpu);
-bool aurora_shim_stage_a_supported(struct device *dev, bool classic,
+bool aurora_shim_stage_a_supported(struct device *dev, bool classic, bool psd,
 				   const struct aurora_sleep_peer *peers);
 void aurora_shim_clpc_quiesce(struct aurora_clpc_ctx *ctx);
 void aurora_shim_stage_a_sysfs_unregister(struct device *dev);
 int aurora_shim_g17_pmp_restore(struct device *dev);
 void *aurora_shim_sleep_commit_prepare(struct device *dev, const struct aurora_sleep_peer *peers,
 				       void __iomem *bridge, void __iomem *gating);
+void *aurora_shim_sleep_commit_prepare_psd(struct device *dev,
+					   const struct aurora_sleep_peer *peers);
 void *aurora_shim_sleep_stop_now(struct device *dev, const struct aurora_sleep_peer *peers);
 bool aurora_shim_sleep_commit_finish(void *ptr, u32 *saved, bool *ok_out);
 int aurora_shim_rtkit_prepare_restart(struct apple_rtkit *rtk, void __iomem *cpu);
