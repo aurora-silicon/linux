@@ -4234,6 +4234,9 @@ subsys_initcall_sync(init_32bit_el0_mask);
 
 static void __maybe_unused cpu_enable_cnp(struct arm64_cpu_capabilities const *cap)
 {
+	if (read_sysreg(ttbr1_el1) & TTBRx_EL1_CnP)
+		return;
+
 	cpu_enable_swapper_cnp();
 }
 

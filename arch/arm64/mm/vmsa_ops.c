@@ -14,6 +14,8 @@
 #include <asm/pgtable-hwdef.h>
 #include <asm/sysreg.h>
 #include <asm/tlbflush.h>
+#include <asm/vectors.h>
+#include <asm/virt.h>
 #include <asm/vmsa_ops.h>
 
 DEFINE_STATIC_KEY_FALSE(arm64_vmsa_ops_active);
@@ -36,6 +38,66 @@ bool arm64_vmsa_has_cap(unsigned long cap)
 	const struct arm64_vmsa_ops *ops = READ_ONCE(vmsa_ops);
 
 	return ops && (ops->caps & cap) == cap;
+}
+
+/**
+ * arm64_vmsa_prepare_cpu_boot() - Populate and submit secondary CPU VMSA state
+ * @cpu: Logical CPU number being brought online.
+ * @idle: Idle task_struct allocated for @cpu.
+ *
+ * When the active backend provides @cpu_boot_prepare, collects the desired
+ * translation-control register state from the live boot environment and hands
+ * it to the backend so the privileged layer can establish the translation
+ * regime before jumping to secondary_entry_vmsa_ready().
+ *
+ * Return: 0 on success (or if no backend requires pre-established boot), or a
+ * negative errno from the backend.
+ */
+int arm64_vmsa_prepare_cpu_boot(unsigned int cpu, struct task_struct *idle)
+{
+	const struct arm64_vmsa_ops *ops;
+	struct arm64_vmsa_cpu_init init;
+	u64 tcr, tcr2 = 0, hcrx = 0, mmfr1, mmfr3;
+
+	if (!static_branch_unlikely(&arm64_vmsa_ops_active))
+		return 0;
+
+	ops = READ_ONCE(vmsa_ops);
+	if (!ops || !ops->cpu_boot_prepare)
+		return 0;
+
+	tcr = (read_sysreg(tcr_el1) & ~TCR_EL1_T0SZ_MASK) |
+	      TCR_T0SZ(vabits_actual);
+	mmfr3 = read_cpuid(ID_AA64MMFR3_EL1);
+	if (cpuid_feature_extract_unsigned_field(mmfr3,
+						 ID_AA64MMFR3_EL1_TCRX_SHIFT))
+		tcr2 = read_sysreg_s(SYS_TCR2_EL1);
+	if (is_kernel_in_hyp_mode()) {
+		mmfr1 = read_cpuid(ID_AA64MMFR1_EL1);
+		if (cpuid_feature_extract_unsigned_field(mmfr1,
+							 ID_AA64MMFR1_EL1_HCX_SHIFT))
+			hcrx = read_sysreg_s(SYS_HCRX_EL2);
+	}
+
+	init = (struct arm64_vmsa_cpu_init) {
+		.ttbr1 = phys_to_ttbr(__pa_symbol(swapper_pg_dir)) |
+			 (system_supports_cnp() ? TTBRx_EL1_CnP : 0),
+		.ttbr0 = phys_to_ttbr(__pa_symbol(reserved_pg_dir)),
+		.tcr = tcr,
+		.tcr2 = tcr2,
+		.mair = read_sysreg(mair_el1),
+		.sctlr = read_sysreg(sctlr_el1),
+		.vbar = (u64)vectors,
+		.hcr = is_kernel_in_hyp_mode() ? read_sysreg(hcr_el2) : 0,
+		.hcrx = hcrx,
+		.entry_va = (u64)secondary_entry_vmsa_ready,
+		.task = (u64)idle,
+		.boot_mode = is_kernel_in_hyp_mode() ?
+			     (BOOT_CPU_MODE_EL2 | BOOT_CPU_FLAG_E2H) :
+			     BOOT_CPU_MODE_EL1,
+	};
+
+	return ops->cpu_boot_prepare(cpu, &init);
 }
 
 /**

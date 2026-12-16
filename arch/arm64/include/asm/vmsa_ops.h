@@ -9,6 +9,8 @@
 #include <linux/types.h>
 #include <asm/sysreg.h>
 
+struct task_struct;
+
 /**
  * ARM64_VMSA_CAP_NO_USER_CNP - Disallow Common-not-Private on user TTBR0_EL1
  *
@@ -53,6 +55,43 @@
 #ifdef CONFIG_ARM64_VMSA_OPS
 
 /**
+ * struct arm64_vmsa_cpu_init - Requested VMSA state for a pre-established CPU
+ * @ttbr1: Desired TTBR1_EL1 value (kernel root, including CnP if active).
+ * @ttbr0: Desired TTBR0_EL1 value (reserved_pg_dir; no idmap needed).
+ * @tcr: Desired TCR_EL1 value (with final T0SZ/T1SZ/IPS/TG/A1 bits).
+ * @tcr2: Desired TCR2_EL1 value (0 when FEAT_TCR2 is absent).
+ * @mair: Desired MAIR_EL1 value.
+ * @sctlr: Desired SCTLR_EL1 value (MMU and caches on, kernel PAC bits if used).
+ * @vbar: Desired VBAR_EL1 virtual address (kernel exception vectors).
+ * @hcr: Desired HCR_EL2 value (VHE host flags, or 0 at EL1).
+ * @hcrx: Desired HCRX_EL2 value (0 at EL1 or when FEAT_HCX is absent).
+ * @entry_va: Kernel virtual entry address to enter with the MMU enabled
+ *	(secondary_entry_vmsa_ready for secondary bring-up).
+ * @task: Virtual address of the target CPU's idle task_struct (passed in x0).
+ * @boot_mode: Boot mode word (e.g. BOOT_CPU_MODE_EL2 | BOOT_CPU_FLAG_E2H)
+ *	passed in x1.
+ *
+ * Populated by arm64_vmsa_prepare_cpu_boot() and passed to a backend whose
+ * privileged layer validates the requested register values, installs them,
+ * arms any hardware register locking, and transfers control to @entry_va
+ * with the MMU active and DAIF exceptions masked.
+ */
+struct arm64_vmsa_cpu_init {
+	u64 ttbr1;
+	u64 ttbr0;
+	u64 tcr;
+	u64 tcr2;
+	u64 mair;
+	u64 sctlr;
+	u64 vbar;
+	u64 hcr;
+	u64 hcrx;
+	u64 entry_va;
+	u64 task;
+	u64 boot_mode;
+};
+
+/**
  * struct arm64_vmsa_ops - callbacks for mediating runtime VMSA register writes
  * @caps: Bitmask of ARM64_VMSA_CAP_* backend policy/capability flags.
  * @switch_user_root: Switch the active user page table root to @pgd_phys with
@@ -80,6 +119,9 @@
  * @exit_sctlr_clear_enia: Optional assembly-safe callback invoked from the
  *	cold PAC-disabled path of kernel_exit 0 to clear SCTLR_EL1.EnIA.
  *	Same ABI constraints as @entry_sctlr_set_enia.
+ * @cpu_boot_prepare: Optional callback invoked from __cpu_up() before booting
+ *	secondary @cpu when the privileged layer establishes the CPU's VMSA
+ *	state before handing control to @init->entry_va.
  *
  * Any callback left NULL falls back to the direct architectural register write.
  *
@@ -104,6 +146,8 @@ struct arm64_vmsa_ops {
 	void (*mair_clear_set)(u64 clear, u64 set);
 	void (*entry_sctlr_set_enia)(void);
 	void (*exit_sctlr_clear_enia)(void);
+	int (*cpu_boot_prepare)(unsigned int cpu,
+				const struct arm64_vmsa_cpu_init *init);
 };
 
 DECLARE_STATIC_KEY_FALSE(arm64_vmsa_ops_active);
@@ -112,6 +156,11 @@ DECLARE_STATIC_KEY_FALSE(arm64_vmsa_no_user_cnp);
 int arm64_vmsa_ops_register(const struct arm64_vmsa_ops *ops);
 void arm64_vmsa_ops_unregister(const struct arm64_vmsa_ops *ops);
 bool arm64_vmsa_has_cap(unsigned long cap);
+int arm64_vmsa_prepare_cpu_boot(unsigned int cpu, struct task_struct *idle);
+
+asmlinkage void secondary_entry_vmsa_ready(struct task_struct *idle,
+					   unsigned long boot_mode);
+asmlinkage void secondary_start_kernel_vmsa_ready(void);
 
 void arm64_vmsa_direct_switch_user_root(phys_addr_t pgd_phys,
 					unsigned long asid, bool cnp);
@@ -281,6 +330,12 @@ static __always_inline void vmsa_mair_clear_set(u64 clear, u64 set)
 static __always_inline bool arm64_vmsa_has_cap(unsigned long cap)
 {
 	return false;
+}
+
+static __always_inline int arm64_vmsa_prepare_cpu_boot(unsigned int cpu,
+						       struct task_struct *idle)
+{
+	return 0;
 }
 
 static __always_inline bool arm64_vmsa_user_cnp_allowed(void)
