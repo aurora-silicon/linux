@@ -10358,4 +10358,42 @@ mod tests {
             checks!(p[sc_off + 0x1e8..sc_off + 0x4e8].iter().all(|&b| b == 0));
         }
     }
+
+    #[test]
+    fn test_uat_reserved_region_oas_bounds() {
+        let oas = uat::UAT_OAS_BITS;
+        let lim = 1u64 << oas;
+        checks!(
+            /* Valid extents up to 1u64 << uat_oas (including 32/64 GiB+ RAM addresses). */
+            uat::validate_reserved_region_oas(0x100_0000_0000, 0x4000, oas).is_ok(),
+            uat::validate_reserved_region_oas(0x106_0000_0000, 0xbc000, oas).is_ok(),
+            uat::validate_reserved_region_oas(0x110_0000_0000, 0x8000, oas).is_ok(),
+            uat::validate_reserved_region_oas(lim - 0x4000, 0x4000, oas).is_ok(),
+            /* Zero size, misaligned start, out-of-OAS end, overflow, and invalid OAS width. */
+            uat::validate_reserved_region_oas(0x100_0000_0000, 0, oas).is_err(),
+            uat::validate_reserved_region_oas(0x100_0000_1000, 0x4000, oas).is_err(),
+            uat::validate_reserved_region_oas(lim - 0x4000, 0x8000, oas).is_err(),
+            uat::validate_reserved_region_oas(lim, 0x4000, oas).is_err(),
+            uat::validate_reserved_region_oas(u64::MAX - 0x3fff, 0x4000, oas).is_err(),
+            uat::validate_reserved_region_oas(0x100_0000_0000, 0x4000, 64).is_err(),
+            /* Touching/disjoint extents pass; overlapping extents fail. */
+            uat::validate_reserved_extents(
+                &[(0x106_0000_0000, 0x4000), (0x106_0000_4000, 0x8000), (lim - 0x4000, 0x4000)],
+                oas,
+            )
+            .is_ok(),
+            /* Identical duplicate phandle alias passes; partial/nested overlap fails. */
+            uat::validate_reserved_extents(
+                &[(0x106_0000_0000, 0x8000), (0x106_0000_0000, 0x8000)],
+                oas,
+            )
+            .is_ok(),
+            uat::validate_reserved_extents(
+                &[(0x106_0000_0000, 0x8000), (0x106_0000_4000, 0x4000)],
+                oas,
+            )
+            .is_err(),
+            uat::validate_reserved_extents(&[(lim - 0x4000, 0x8000)], oas).is_err(),
+        );
+    }
 }
