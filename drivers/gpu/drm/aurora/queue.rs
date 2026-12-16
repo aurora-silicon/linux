@@ -7634,17 +7634,26 @@ impl Queue {
                     }
                     Ok(Tier3Submit::Wait(wf)) => {
                         let _ = self.fw.ring_tier3_doorbells(pending_db);
+                        if pending_db != 0 {
+                            self.fw.arm_progress_watchdog();
+                        }
                         d.gate = Some(wf.clone());
                         g.backlog[0].put_back(d);
                         return Ok(Next::Wait(wf));
                     }
                     Ok(Tier3Submit::Retry) => {
                         let _ = self.fw.ring_tier3_doorbells(pending_db);
+                        if pending_db != 0 {
+                            self.fw.arm_progress_watchdog();
+                        }
                         g.backlog[0].put_back(d);
                         return Ok(Next::Retry);
                     }
                     Err(e) => {
                         let _ = self.fw.ring_tier3_doorbells(pending_db);
+                        if pending_db != 0 {
+                            self.fw.arm_progress_watchdog();
+                        }
                         drop(g);
                         Self::resolve_tier3_deferred(d, None, Some(e));
                         return Ok(Next::Done);
@@ -7652,6 +7661,9 @@ impl Queue {
                 }
             }
             let db_res = self.fw.ring_tier3_doorbells(pending_db);
+            if pending_db != 0 {
+                self.fw.arm_progress_watchdog();
+            }
             let leaf = last_fence.or_else(|| Self::tier3_active_fence(&g));
             drop(g);
             Self::resolve_tier3_deferred(d, leaf, db_res.err());
@@ -7733,6 +7745,9 @@ impl Queue {
                 if exec_res.is_ok() {
                     exec_res = Err(e);
                 }
+            }
+            if pending_db != 0 {
+                self.fw.arm_progress_watchdog();
             }
         }
 
