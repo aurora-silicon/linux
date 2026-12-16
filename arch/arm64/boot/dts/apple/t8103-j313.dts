@@ -60,6 +60,7 @@
 
 &wifi0 {
 	brcm,board-type = "apple,shikoku";
+	wakeup-source;
 };
 
 &port00 {
