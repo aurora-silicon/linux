@@ -2201,7 +2201,8 @@ fw_work_cb! {
     sksm_scrub_work_cb => |fw| fw.run_sksm_scrub();
     feed_work_cb => |fw| fw.run_feed_work();
     tier3_event_work_cb => |fw| {
-        if let Some(rt) = fw.tier3.lock().clone() {
+        let rt = fw.tier3.lock().clone();
+        if let Some(rt) = rt {
             let more = rt.service_events();
             let (cs, _) = rt.completed_compute_stamp();
             let (rs, _) = rt.completed_render_stamp();
@@ -4240,7 +4241,8 @@ impl Firmware {
     }
 
     pub(crate) fn drain_tier3_vm(&self, vm_uid: u64) -> bool {
-        let Some(rt) = self.tier3.lock().clone() else {
+        let rt = self.tier3.lock().clone();
+        let Some(rt) = rt else {
             return true;
         };
         rt.drain_vm(vm_uid)
@@ -9818,7 +9820,8 @@ impl Firmware {
             self.finish_slot(crate::v27_2_rt::COMPUTE_EVENT_SLOT);
             self.finish_slot(crate::v27_2_rt::FS_EVENT_SLOT);
         }
-        if let Some(rt) = self.tier3.lock().take() {
+        let rt = self.tier3.lock().take();
+        if let Some(rt) = rt {
             if was_healthy {
                 rt.shutdown(&self.crashed);
             }
