@@ -35,6 +35,7 @@
 #include <asm/cacheflush.h>
 #include <asm/pgtable.h>
 #include <asm/pgtable-hooks.h>
+#include <asm/sections.h>
 #include <asm/sysreg.h>
 #include <asm/tlbflush.h>
 
@@ -98,6 +99,7 @@ static struct gl2_ftpm_priv *gl2_ftpm_global;
 
 static DEFINE_STATIC_KEY_FALSE(apple_gl2_gxf_armed);
 static bool apple_gl2_gxf_armed_flag;
+static bool apple_gl2_gxf_enabled_flag;
 static DEFINE_MUTEX(apple_gl2_map_lock);
 static struct vm_struct *apple_gl2_shared_area;
 static phys_addr_t apple_gl2_shared_phys;
@@ -148,6 +150,34 @@ noinline struct apple_gl2_ret apple_gl2_genter(u64 x0, u64 x1, u64 x2,
 }
 NOKPROBE_SYMBOL(apple_gl2_genter);
 
+static noinline struct apple_gl2_ret __unmediated_text
+apple_gl2_call_unarmed(u64 op, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4)
+{
+	struct apple_gl2_ret ret;
+
+	write_sysreg_s(APPLE_GXF_EN, SYS_APPLE_GXF_CONFIG);
+	isb();
+	ret = apple_gl2_genter(op, a0, a1, a2, a3, a4);
+	write_sysreg_s(0, SYS_APPLE_GXF_CONFIG);
+	isb();
+	return ret;
+}
+NOKPROBE_SYMBOL(apple_gl2_call_unarmed);
+
+noinline void __unmediated_text apple_gl2_gxf_hold_enable(void)
+{
+	write_sysreg_s(APPLE_GXF_EN, SYS_APPLE_GXF_CONFIG);
+	isb();
+	WRITE_ONCE(apple_gl2_gxf_enabled_flag, true);
+}
+
+noinline void __unmediated_text apple_gl2_gxf_release_enable(void)
+{
+	WRITE_ONCE(apple_gl2_gxf_enabled_flag, false);
+	write_sysreg_s(0, SYS_APPLE_GXF_CONFIG);
+	isb();
+}
+
 noinline struct apple_gl2_ret apple_gl2_call(u64 op, u64 a0, u64 a1,
 					     u64 a2, u64 a3, u64 a4)
 {
@@ -156,27 +186,22 @@ noinline struct apple_gl2_ret apple_gl2_call(u64 op, u64 a0, u64 a1,
 
 	local_irq_save(flags);
 	if (static_branch_likely(&apple_gl2_gxf_armed) ||
-	    unlikely(READ_ONCE(apple_gl2_gxf_armed_flag))) {
+	    unlikely(READ_ONCE(apple_gl2_gxf_armed_flag)) ||
+	    unlikely(READ_ONCE(apple_gl2_gxf_enabled_flag))) {
 		ret = apple_gl2_genter(op, a0, a1, a2, a3, a4);
-		local_irq_restore(flags);
-		return ret;
+	} else {
+		ret = apple_gl2_call_unarmed(op, a0, a1, a2, a3, a4);
 	}
-	write_sysreg_s(APPLE_GXF_EN, SYS_APPLE_GXF_CONFIG);
-	isb();
-	ret = apple_gl2_genter(op, a0, a1, a2, a3, a4);
-	write_sysreg_s(0, SYS_APPLE_GXF_CONFIG);
-	isb();
 	local_irq_restore(flags);
 	return ret;
 }
 NOKPROBE_SYMBOL(apple_gl2_call);
 
-struct apple_gl2_ret apple_gl2_call_arm_cpu(u64 op, u64 arm_flags)
+static noinline struct apple_gl2_ret __unmediated_text
+apple_gl2_call_arm_cpu_unarmed(u64 op, u64 arm_flags)
 {
 	struct apple_gl2_ret ret;
-	unsigned long flags;
 
-	local_irq_save(flags);
 	write_sysreg_s(APPLE_GXF_EN, SYS_APPLE_GXF_CONFIG);
 	isb();
 	ret = apple_gl2_genter(op, arm_flags, 0, 0, 0, 0);
@@ -186,6 +211,22 @@ struct apple_gl2_ret apple_gl2_call_arm_cpu(u64 op, u64 arm_flags)
 		/* Failed before locking GXF; leave GXF disabled. */
 		write_sysreg_s(0, SYS_APPLE_GXF_CONFIG);
 		isb();
+	}
+	return ret;
+}
+
+struct apple_gl2_ret apple_gl2_call_arm_cpu(u64 op, u64 arm_flags)
+{
+	struct apple_gl2_ret ret;
+	unsigned long flags;
+
+	local_irq_save(flags);
+	if (READ_ONCE(apple_gl2_gxf_enabled_flag)) {
+		ret = apple_gl2_genter(op, arm_flags, 0, 0, 0, 0);
+		if (ret.rc == 0)
+			WRITE_ONCE(apple_gl2_gxf_armed_flag, true);
+	} else {
+		ret = apple_gl2_call_arm_cpu_unarmed(op, arm_flags);
 	}
 	local_irq_restore(flags);
 
@@ -315,7 +356,7 @@ err_vm:
 	return rc;
 }
 
-int __init apple_gl2_setup_boot_cpu(u64 lock_mode)
+noinline int __unmediated_text apple_gl2_setup_boot_cpu(u64 lock_mode)
 {
 	unsigned long va_base = apple_gl2_get_va_base();
 	unsigned int cpu = smp_processor_id();
@@ -352,33 +393,12 @@ int __init apple_gl2_setup_boot_cpu(u64 lock_mode)
 	return 0;
 }
 
-static int gl2_ftpm_cpu_online(unsigned int cpu)
+static noinline int __unmediated_text
+gl2_ftpm_cpu_online_unarmed(struct gl2_ftpm_priv *priv, unsigned int cpu)
 {
-	struct gl2_ftpm_priv *priv = gl2_ftpm_global;
 	struct apple_gl2_ret ret, ping;
 	unsigned long flags;
 	u64 stack_top;
-
-	if (!priv)
-		return 0;
-	if (cpu >= GL2_FTPM_MAX_CPUS)
-		return -ERANGE;
-
-	/*
-	 * When the GL2 monitor has already armed every CPU (boot CPU in
-	 * early_initcall and secondaries in the bootloader reset path), GXF
-	 * is permanently enabled and locked: never write GXF_CONFIG/GXF_ENTER.
-	 */
-	if (apple_gl2_is_gxf_armed()) {
-		ping = apple_gl2_call(GL2_FTPM_OP_PING, 0, 0, 0, 0, 0);
-		if (ping.rc != GL2_FTPM_PING_MAGIC) {
-			dev_err(priv->dev,
-				"CPU%u armed GL2 ping failed (ping=%#llx)\n",
-				cpu, ping.rc);
-			return -EIO;
-		}
-		return 0;
-	}
 
 	stack_top = priv->va_base + GL2_FTPM_STACKS_OFF +
 		    (u64)(cpu + 1) * GL2_FTPM_CPU_STACK_SIZE;
@@ -405,6 +425,35 @@ static int gl2_ftpm_cpu_online(unsigned int cpu)
 		return -EIO;
 	}
 	return 0;
+}
+
+static int gl2_ftpm_cpu_online(unsigned int cpu)
+{
+	struct gl2_ftpm_priv *priv = gl2_ftpm_global;
+	struct apple_gl2_ret ping;
+
+	if (!priv)
+		return 0;
+	if (cpu >= GL2_FTPM_MAX_CPUS)
+		return -ERANGE;
+
+	/*
+	 * When the GL2 monitor has already armed every CPU (boot CPU in
+	 * early_initcall and secondaries in the bootloader reset path), GXF
+	 * is permanently enabled and locked: never write GXF_CONFIG/GXF_ENTER.
+	 */
+	if (apple_gl2_is_gxf_armed()) {
+		ping = apple_gl2_call(GL2_FTPM_OP_PING, 0, 0, 0, 0, 0);
+		if (ping.rc != GL2_FTPM_PING_MAGIC) {
+			dev_err(priv->dev,
+				"CPU%u armed GL2 ping failed (ping=%#llx)\n",
+				cpu, ping.rc);
+			return -EIO;
+		}
+		return 0;
+	}
+
+	return gl2_ftpm_cpu_online_unarmed(priv, cpu);
 }
 
 static void gl2_ftpm_run_selftest(struct gl2_ftpm_priv *priv)

@@ -1226,6 +1226,14 @@ static void ptmon_tp_revoke_exec(unsigned long addr, size_t len)
 		struct apple_gl2_ret ret;
 
 		if (is_init) {
+			/*
+			 * .init.boot.text was marked NX before ADOPT, so it
+			 * was never promoted to KERNEL_EXEC and its linear-map
+			 * alias stayed RW.
+			 */
+			if (cur >= (unsigned long)__init_boot_text_start &&
+			    cur < (unsigned long)__init_boot_text_end)
+				continue;
 			pa = __pa_symbol((void *)cur);
 		} else {
 			ptval_t pte = 0;
@@ -1274,10 +1282,12 @@ struct ptmon_fix_ro_ctx {
 	phys_addr_t bm_pte_pa;
 	unsigned long tables_marked;
 	unsigned long exec_aliases_marked;
+	unsigned long nx_pages_marked;
 };
 
-static void __init ptmon_fix_mark_l3_ro(struct ptmon_fix_ro_ctx *ctx,
-					phys_addr_t l3_pa, unsigned int idx)
+static void __init ptmon_fix_update_l3(struct ptmon_fix_ro_ctx *ctx,
+				       phys_addr_t l3_pa, unsigned int idx,
+				       ptval_t clear_bits, ptval_t set_bits)
 {
 	pte_t *fix_pte = (pte_t *)__fix_to_virt(FIX_PTE);
 	ptval_t old_val, new_val;
@@ -1293,9 +1303,15 @@ static void __init ptmon_fix_mark_l3_ro(struct ptmon_fix_ro_ctx *ctx,
 	old_val = pte_val(READ_ONCE(fix_pte[idx]));
 	if (!(old_val & PTE_VALID))
 		return;
-	new_val = (old_val & ~PTE_WRITE) | PTE_RDONLY;
+	new_val = (old_val & ~clear_bits) | set_bits;
 	if (new_val != old_val)
 		WRITE_ONCE(fix_pte[idx], __pte(new_val));
+}
+
+static void __init ptmon_fix_mark_l3_ro(struct ptmon_fix_ro_ctx *ctx,
+					phys_addr_t l3_pa, unsigned int idx)
+{
+	ptmon_fix_update_l3(ctx, l3_pa, idx, PTE_WRITE, PTE_RDONLY);
 }
 
 static void __init ptmon_fix_mark_va_ro(struct ptmon_fix_ro_ctx *ctx,
@@ -1307,6 +1323,24 @@ static void __init ptmon_fix_mark_va_ro(struct ptmon_fix_ro_ctx *ctx,
 	if (!ptmon_swapper_find_l3(va, &l3_pa, &idx, NULL))
 		return;
 	ptmon_fix_mark_l3_ro(ctx, l3_pa, idx);
+}
+
+static void __init ptmon_fix_mark_range_nx(struct ptmon_fix_ro_ctx *ctx,
+					   unsigned long start,
+					   unsigned long end)
+{
+	unsigned long va;
+
+	for (va = start; va < end; va += PAGE_SIZE) {
+		phys_addr_t l3_pa = 0;
+		unsigned int idx = 0;
+
+		if (!ptmon_swapper_find_l3(va, &l3_pa, &idx, NULL))
+			continue;
+		ptmon_fix_update_l3(ctx, l3_pa, idx, PTE_WRITE,
+				    PTE_RDONLY | PTE_PXN);
+		ctx->nx_pages_marked++;
+	}
 }
 
 static void __init ptmon_fix_mark_table_ro(struct ptmon_fix_ro_ctx *ctx,
@@ -1388,6 +1422,18 @@ static int __init ptmon_prepare_swapper_and_reserved_ro(phys_addr_t res_4k_pa,
 		return -EINVAL;
 	}
 
+	if (!PAGE_ALIGNED((unsigned long)__unmediated_text_start) ||
+	    !PAGE_ALIGNED((unsigned long)__unmediated_text_end) ||
+	    !PAGE_ALIGNED((unsigned long)__hyp_text_start) ||
+	    !PAGE_ALIGNED((unsigned long)__hyp_text_end) ||
+	    !PAGE_ALIGNED((unsigned long)__cpuinit_text_start) ||
+	    !PAGE_ALIGNED((unsigned long)__cpuinit_text_end) ||
+	    !PAGE_ALIGNED((unsigned long)__init_boot_text_start) ||
+	    !PAGE_ALIGNED((unsigned long)__init_boot_text_end)) {
+		pr_err("pre-ADOPT NX sections are not page-aligned\n");
+		return -EINVAL;
+	}
+
 	ctx.bm_pte_pa = bm_pte_pa;
 
 	/*
@@ -1402,6 +1448,26 @@ static int __init ptmon_prepare_swapper_and_reserved_ro(phys_addr_t res_4k_pa,
 			       __fix_to_virt(FIX_PUD) + PAGE_SIZE);
 	flush_tlb_kernel_range(__fix_to_virt(FIX_PMD),
 			       __fix_to_virt(FIX_PMD) + PAGE_SIZE);
+
+	/*
+	 * Mark unmediated, hyp-stub, direct cpuinit, and pre-start_kernel
+	 * boot text sections non-executable before walking swapper_pg_dir so
+	 * ADOPT skips them and leaves them as ORDINARY (and keeps
+	 * .init.boot.text's linear-map alias RW for free_initmem()).
+	 *
+	 * Latch GXF_CONFIG_EL1.EN right before .unmediated.text becomes NX so
+	 * ADOPT, RETYPE(reserved), SET_PANIC_ENTRY, and ARM_CPU(0) can enter
+	 * GL2 with plain genter without writing GXF_CONFIG_EL1.
+	 */
+	apple_gl2_gxf_hold_enable();
+	ptmon_fix_mark_range_nx(&ctx, (unsigned long)__unmediated_text_start,
+				(unsigned long)__unmediated_text_end);
+	ptmon_fix_mark_range_nx(&ctx, (unsigned long)__hyp_text_start,
+				(unsigned long)__hyp_text_end);
+	ptmon_fix_mark_range_nx(&ctx, (unsigned long)__cpuinit_text_start,
+				(unsigned long)__cpuinit_text_end);
+	ptmon_fix_mark_range_nx(&ctx, (unsigned long)__init_boot_text_start,
+				(unsigned long)__init_boot_text_end);
 
 	/* Mark all swapper_pg_dir tables and kernel-exec linear aliases RO. */
 	ptmon_walk_swapper_ro(&ctx, __pa_symbol(swapper_pg_dir),
@@ -1439,8 +1505,9 @@ static int __init ptmon_prepare_swapper_and_reserved_ro(phys_addr_t res_4k_pa,
 	flush_tlb_all();
 	isb();
 
-	pr_info("pre-ADOPT RO prep complete: %lu table pages, %lu kernel-exec linear aliases\n",
-		ctx.tables_marked, ctx.exec_aliases_marked);
+	pr_info("pre-ADOPT RO/NX prep complete: %lu table pages, %lu kernel-exec linear aliases, %lu NX text pages\n",
+		ctx.tables_marked, ctx.exec_aliases_marked,
+		ctx.nx_pages_marked);
 	return 0;
 }
 

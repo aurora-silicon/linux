@@ -364,6 +364,19 @@ static int apple_gl2_kvm_at_exec(const struct kvm_hyp_at_req *req,
 }
 NOKPROBE_SYMBOL(apple_gl2_kvm_at_exec);
 
+static int apple_gl2_kvm_write_vbar(u64 vbar)
+{
+	if (apple_gl2_pgtable_is_adopted()) {
+		pr_err_once("VBAR_EL1 mediation is not yet supported in full mode (vbar=%#llx)\n",
+			    vbar);
+		return -EOPNOTSUPP;
+	}
+
+	kvm_hyp_direct_write_vbar(vbar);
+	return 0;
+}
+NOKPROBE_SYMBOL(apple_gl2_kvm_write_vbar);
+
 /*
  * Stage-2 table lifecycle and PTE mutation callbacks are intentionally left
  * NULL at register level so hyp_mon.c runs its built-in direct pass-through.
@@ -373,6 +386,7 @@ static const struct kvm_hyp_mon_ops apple_gl2_kvm_mon_ops = {
 	.enter_guest	= apple_gl2_kvm_enter_guest,
 	.leave_guest	= apple_gl2_kvm_leave_guest,
 	.tlb_exec	= apple_gl2_kvm_tlb_exec,
+	.write_vbar	= apple_gl2_kvm_write_vbar,
 	.at_exec	= apple_gl2_kvm_at_exec,
 };
 

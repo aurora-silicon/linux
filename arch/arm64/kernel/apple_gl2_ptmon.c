@@ -1027,7 +1027,8 @@ static void ptmon_tcr2_clear_set(u64 clear, u64 set)
 		return;
 
 	if (IS_ENABLED(CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG) &&
-	    unlikely(!apple_gl2_is_gxf_armed())) {
+	    unlikely(!apple_gl2_is_gxf_armed()) &&
+	    !apple_gl2_pgtable_is_adopted()) {
 		arm64_vmsa_direct_tcr2_clear_set(clear, set);
 		return;
 	}
