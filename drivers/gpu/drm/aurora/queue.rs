@@ -5309,7 +5309,10 @@ pub(crate) fn render_scs_pages(
         crate::rt::Gen1Scratch::new(layouts[0])?.pages(),
         crate::rt::Gen1Scratch::new(layouts[1])?.pages(),
     ];
-    if spec.is_classic() { crate::rt::classic::required_seeds(cores, &pages)?; return Ok(pages); }
+    if spec.is_classic() {
+        crate::rt::classic::required_render_seeds(cores, clusters, &pages)?;
+        return Ok(pages);
+    }
     let pairs = u8::try_from(spec.render_pairs()).map_err(|_| EINVAL)?;
     let blocks = crate::rt::g17p_render_blocks(cores, clusters, pages, pairs)?;
     g17p_pool_fits(blocks)?;
@@ -5645,7 +5648,12 @@ impl Queue {
         if cmd.render_ray.iter().any(|s| s.scratch.enabled()) {
             let pages = cmd.render_ray.map(|s| s.scratch.pages());
             if self.spec.is_classic() {
-                crate::rt::classic::Seeds::render(self.num_cores, pages, self.render_scs)?;
+                crate::rt::classic::Seeds::render(
+                    self.num_cores,
+                    self.num_clusters,
+                    pages,
+                    self.render_scs,
+                )?;
             } else if self.g17p_render_blocks(pages)? > self.g17p_render_blocks(self.render_scs)? {
                 return Err(EINVAL);
             }
@@ -7767,7 +7775,8 @@ impl Queue {
                         )?);
                     } else {
                         kick_render_scs = kick_render_scs.fold(crate::rt::classic::Seeds::render(
-                            self.num_cores, c.render_ray.map(|s| s.scratch.pages()),
+                            self.num_cores, self.num_clusters,
+                            c.render_ray.map(|s| s.scratch.pages()),
                             self.render_scs,
                         )?);
                     }
@@ -9270,7 +9279,8 @@ impl Queue {
                 renders = true;
                 if classic {
                     let s = crate::rt::classic::Seeds::render(
-                        self.num_cores, cmd.render_ray.map(|r| r.scratch.pages()), self.render_scs,
+                        self.num_cores, self.num_clusters,
+                        cmd.render_ray.map(|r| r.scratch.pages()), self.render_scs,
                     )?;
                     render_scs = render_scs.fold(s);
                 } else {

@@ -7714,15 +7714,26 @@ mod tests {
         }
         let r = vm::classic_scs_render_ranges(95 * 512);
         let max = vm::classic_scs_render_ranges(rt::classic::MAX_SCS_SEEDS);
+        let wide_max = vm::classic_scs_render_ranges(rt::classic::MAX_WIDE_RENDER_SEEDS);
         let mk = |n: u32, p: u32| Ok(Seeds { needed: n * 512, pool: p * 512 });
-        eqs!(Seeds::render(20, [989, 989], [989, 989]) => mk(95, 95),
-             Seeds::render(18, [989, 0], [989, 989]) => mk(52, 87),
-             Seeds::render(18, [989, 989], [989, 0]) => Err(EINVAL),
-             Seeds::render(18, [1, 0], [0, 0]) => Err(EINVAL),
-             Seeds::render(18, [0, 0], [0, 0]) => Ok(Seeds::default()),
+        eqs!(Seeds::render(20, 2, [989, 989], [989, 989]) => mk(95, 95),
+             Seeds::render(18, 2, [989, 0], [989, 989]) => mk(52, 87),
+             Seeds::render(18, 2, [989, 989], [989, 0]) => Err(EINVAL),
+             Seeds::render(18, 2, [1, 0], [0, 0]) => Err(EINVAL),
+             Seeds::render(18, 2, [0, 0], [0, 0]) => Ok(Seeds::default()),
+             /* Wide 512 MiB render SCS on >=4-cluster Classic GPUs (40-core G15C: 173 rows);
+              * <=2-cluster parts and compute pools keep the 256 MiB (126-row) cap. */
+             rt::classic::render_max_seeds(2) => rt::classic::MAX_SCS_SEEDS,
+             rt::classic::render_max_seeds(4) => rt::classic::MAX_WIDE_RENDER_SEEDS,
+             Seeds::render(40, 2, [989, 989], [989, 989]) => Err(E2BIG),
+             Seeds::render(40, 4, [989, 989], [989, 989]) => mk(173, 173),
+             Seeds::render(40, 4, [989, 0], [989, 989]) => mk(95, 173),
+             Seeds::render(40, 4, [1525, 1525], [1525, 1525]) => Err(E2BIG),
+             Seeds::compute(40, 1500) => Err(E2BIG),
              r[0] => (0x70_d000_0000, 190 << 20), r[1] => (0x70_d000_0000 + (190 << 20), 0x40_0000),
              r[2] => (0x70_1212_0000, 0x4000), r[3] => (0x70_1213_0000, 0x4000),
-             max[1].0 + max[1].1 => 0x70_e000_0000);
+             max[1].0 + max[1].1 => 0x70_e000_0000,
+             wide_max[1].0 + wide_max[1].1 => 0x70_f000_0000);
     }
 
     #[test]
