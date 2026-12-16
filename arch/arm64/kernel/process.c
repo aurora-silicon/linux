@@ -64,6 +64,7 @@
 #include <asm/stacktrace.h>
 #include <asm/switch_to.h>
 #include <asm/system_misc.h>
+#include <asm/vmsa_ops.h>
 
 #if defined(CONFIG_STACKPROTECTOR) && !defined(CONFIG_STACKPROTECTOR_PER_TASK)
 #include <linux/stackprotector.h>
@@ -752,7 +753,7 @@ static inline u64 cpu_sctlr_user_read(void)
 
 static inline void __update_sctlr_el1_bits(u64 clear, u64 set, u64 installed)
 {
-	sysreg_clear_set(sctlr_el1, clear, set);
+	vmsa_sctlr_clear_set(clear, set);
 	__this_cpu_write(cpu_sctlr_user, installed);
 
 	/* ISB required for the kernel uaccess routines when setting TCF0. */

@@ -96,6 +96,7 @@
 #include <asm/traps.h>
 #include <asm/vectors.h>
 #include <asm/virt.h>
+#include <asm/vmsa_ops.h>
 
 #include <asm/spectre.h>
 /* Kernel representation of AT_HWCAP and AT_HWCAP2 */
@@ -1860,7 +1861,7 @@ static void cpu_emulate_effective_ctr(const struct arm64_cpu_capabilities *__unu
 	 * value.
 	 */
 	if (!(read_cpuid_cachetype() & BIT(CTR_EL0_IDC_SHIFT)))
-		sysreg_clear_set(sctlr_el1, SCTLR_EL1_UCT, 0);
+		vmsa_sctlr_clear_set(SCTLR_EL1_UCT, 0);
 }
 
 static bool has_cache_dic(const struct arm64_cpu_capabilities *entry,
@@ -2068,7 +2069,7 @@ static struct cpumask dbm_cpus __read_mostly;
 
 static inline void __cpu_enable_hw_dbm(void)
 {
-	sysreg_clear_set(tcr_el1, 0, TCR_EL1_HD);
+	vmsa_tcr_clear_set(0, TCR_EL1_HD);
 	isb();
 	local_flush_tlb_all();
 }
@@ -2262,7 +2263,7 @@ static void cpu_enable_pan(const struct arm64_cpu_capabilities *__unused)
 	 */
 	WARN_ON_ONCE(in_interrupt());
 
-	sysreg_clear_set(sctlr_el1, SCTLR_EL1_SPAN, 0);
+	vmsa_sctlr_clear_set(SCTLR_EL1_SPAN, 0);
 	set_pstate_pan(1);
 }
 
@@ -2344,18 +2345,18 @@ static bool has_generic_auth(const struct arm64_cpu_capabilities *entry,
 static void cpu_enable_e0pd(struct arm64_cpu_capabilities const *cap)
 {
 	if (this_cpu_has_cap(ARM64_HAS_E0PD))
-		sysreg_clear_set(tcr_el1, 0, TCR_EL1_E0PD1);
+		vmsa_tcr_clear_set(0, TCR_EL1_E0PD1);
 }
 #endif /* CONFIG_ARM64_E0PD */
 
 static void cpu_enable_ls64(struct arm64_cpu_capabilities const *cap)
 {
-	sysreg_clear_set(sctlr_el1, SCTLR_EL1_EnALS, SCTLR_EL1_EnALS);
+	vmsa_sctlr_clear_set(SCTLR_EL1_EnALS, SCTLR_EL1_EnALS);
 }
 
 static void cpu_enable_ls64_v(struct arm64_cpu_capabilities const *cap)
 {
-	sysreg_clear_set(sctlr_el1, SCTLR_EL1_EnASR, 0);
+	vmsa_sctlr_clear_set(SCTLR_EL1_EnASR, 0);
 }
 
 #ifdef CONFIG_ARM64_PSEUDO_NMI
@@ -2480,7 +2481,7 @@ static void bti_enable(const struct arm64_cpu_capabilities *__unused)
 	 * So, be strict and forbid other BRs using other registers to
 	 * jump onto a PACIxSP instruction:
 	 */
-	sysreg_clear_set(sctlr_el1, 0, SCTLR_EL1_BT0 | SCTLR_EL1_BT1);
+	vmsa_sctlr_clear_set(0, SCTLR_EL1_BT0 | SCTLR_EL1_BT1);
 	isb();
 }
 #endif /* CONFIG_ARM64_BTI */
@@ -2490,7 +2491,7 @@ static void cpu_enable_mte(struct arm64_cpu_capabilities const *cap)
 {
 	static bool cleared_zero_page = false;
 
-	sysreg_clear_set(sctlr_el1, 0, SCTLR_ELx_ATA | SCTLR_EL1_ATA0);
+	vmsa_sctlr_clear_set(0, SCTLR_ELx_ATA | SCTLR_EL1_ATA0);
 
 	mte_cpu_setup();
 
@@ -2548,7 +2549,7 @@ static bool is_kvm_protected_mode(const struct arm64_cpu_capabilities *entry, in
 
 static void cpu_trap_el0_impdef(const struct arm64_cpu_capabilities *__unused)
 {
-	sysreg_clear_set(sctlr_el1, 0, SCTLR_EL1_TIDCP);
+	vmsa_sctlr_clear_set(0, SCTLR_EL1_TIDCP);
 }
 
 static void cpu_enable_dit(const struct arm64_cpu_capabilities *__unused)
@@ -2558,13 +2559,13 @@ static void cpu_enable_dit(const struct arm64_cpu_capabilities *__unused)
 
 static void cpu_enable_mops(const struct arm64_cpu_capabilities *__unused)
 {
-	sysreg_clear_set(sctlr_el1, 0, SCTLR_EL1_MSCEn);
+	vmsa_sctlr_clear_set(0, SCTLR_EL1_MSCEn);
 }
 
 #ifdef CONFIG_ARM64_POE
 static void cpu_enable_poe(const struct arm64_cpu_capabilities *__unused)
 {
-	sysreg_clear_set(REG_TCR2_EL1, 0, TCR2_EL1_E0POE);
+	vmsa_tcr2_clear_set(0, TCR2_EL1_E0POE);
 	sysreg_clear_set(CPACR_EL1, 0, CPACR_EL1_E0POE);
 }
 #endif
