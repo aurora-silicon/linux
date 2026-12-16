@@ -835,6 +835,9 @@ pub(crate) struct ClassicEngineTrack {
     waiting: KVec<ClassicWaiter>,
     initbm: Option<Fence>,
     drain_for: Option<ClassicDrain>,
+    /// When a command of one VM was last held behind another VM's work (drm/asahi #5417
+    /// `contended_ns`): symmetric compute share budget contention signal.
+    contended_ns: Option<u64>,
     next_waiter_seq: u64,
     gate_ctx: FenceContexts,
 }
@@ -856,6 +859,29 @@ struct ClassicWaiter {
 }
 
 pub(crate) const CLASSIC_WAITER_GRACE_NS: u64 = 20_000_000;
+
+/// Duration a Classic engine stays contended after another VM waits behind published work
+/// (drm/asahi #5417 `SHARE_WINDOW_NS = 500 ms`, bridging typing/scrolling compositor pauses).
+pub(crate) const CLASSIC_SHARE_WINDOW_NS: u64 = 500_000_000;
+
+/// Whether the Classic compute share budget is currently contended at `now`.
+pub(crate) const fn classic_share_contended(contended_ns: Option<u64>, now: u64) -> bool {
+    match contended_ns {
+        Some(at) => now.saturating_sub(at) < CLASSIC_SHARE_WINDOW_NS,
+        None => false,
+    }
+}
+
+/// Whether a Classic compute claim of `vm_id` must wait behind its own in-flight compute while
+/// the engine is contended (`contended == true`): caps to 1 in-flight compute so waiting VMs
+/// (e.g. a compositor) can enter between commands (drm/asahi #5417).
+pub(crate) const fn classic_compute_share_capped(
+    contended: bool,
+    own_active: bool,
+    own_publishing: bool,
+) -> bool {
+    contended && (own_active || own_publishing)
+}
 
 pub(crate) const fn classic_waiter_live(waits: Option<bool>, since: u64, now: u64) -> bool {
     match waits {
@@ -922,6 +948,7 @@ impl ClassicEngineTrack {
             waiting: KVec::with_capacity(16, GFP_KERNEL)?,
             initbm: None,
             drain_for: None,
+            contended_ns: None,
             next_waiter_seq: 1,
             gate_ctx: FenceContexts::new(
                 1,
@@ -958,6 +985,14 @@ impl ClassicEngineTrack {
         if !sleeping && !classic_waiter_live(d.waits.as_ref().map(|_| false), d.since, now) {
             self.drain_for = None;
         }
+    }
+
+    fn note_contention(&mut self, now: u64) {
+        self.contended_ns = Some(now);
+    }
+
+    fn is_contended(&self, now: u64) -> bool {
+        classic_share_contended(self.contended_ns, now)
     }
 
     pub(crate) fn drain_holder(&mut self, queue: u32, now: u64) -> bool {
@@ -7481,10 +7516,12 @@ impl Firmware {
                 other_vms_fences(&mut tr.active_comps, vm_id, &mut to_wait);
                 other_vms_fences(&mut tr.active_renders, vm_id, &mut to_wait);
                 if let Some(f) = to_wait {
+                    tr.note_contention(now);
                     Some(tr.register_waiter(turn, vm_id, kind, Some(f), now))
                 } else if tr.pub_comps.iter().any(|&id| id != vm_id)
                     || tr.pub_renders.iter().any(|&id| id != vm_id)
                 {
+                    tr.note_contention(now);
                     Some(tr.register_waiter(turn, vm_id, kind, None, now))
                 } else {
                     None
@@ -7494,8 +7531,24 @@ impl Firmware {
                 grace_delay = tr.next_grace_delay_ns(now);
                 Ok(ClassicBegin::Blocked(gate))
             } else {
+                /* While another VM recently contended for the engine, keep at most one compute
+                 * flight active per VM so waiting compositor frames enter between compute commands
+                 * (#5417). */
+                let own_comp = tr
+                    .active_comps
+                    .iter()
+                    .rev()
+                    .find(|(id, f)| *id == vm_id && !shim::fence_is_signaled(f.raw()))
+                    .map(|(_, f)| f.clone());
+                let own_pub = tr.pub_comps.contains(&vm_id);
                 let limit = if rt { 1 } else { usize::from(self.spec.vm_compute_pipes) };
-                if let Some(blocker) = tr.compute_local_blocker(vm_id, pipe, rt, limit) {
+                if classic_compute_share_capped(tr.is_contended(now), own_comp.is_some(), own_pub) {
+                    let (own, n, delay) = tr.forget_waiter_batch(turn.queue, now, &mut wakes);
+                    own_gate = own;
+                    wake_n = n;
+                    grace_delay = delay;
+                    Ok(ClassicBegin::Blocked(own_comp))
+                } else if let Some(blocker) = tr.compute_local_blocker(vm_id, pipe, rt, limit) {
                     let (own, n, delay) = tr.forget_waiter_batch(turn.queue, now, &mut wakes);
                     own_gate = own;
                     wake_n = n;
@@ -7578,10 +7631,14 @@ impl Firmware {
                 } else {
                     let peer = tr.render_blockers(vm_id, mesh, &mut to_wait);
                     if let Some(f) = to_wait {
+                        tr.note_contention(now);
                         Some(tr.register_waiter(turn, vm_id, kind, Some(f), now))
                     } else if peer
                         || (!tr.is_drain_owner(turn.queue) && tr.outranked(vm_id, turn.prio))
                     {
+                        if peer {
+                            tr.note_contention(now);
+                        }
                         Some(tr.register_waiter(turn, vm_id, kind, None, now))
                     } else {
                         None
