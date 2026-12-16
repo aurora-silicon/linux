@@ -11080,7 +11080,14 @@ static void apple_pcie_hib_restore_noirq(struct apple_pcie *pcie, const char *wh
 		    linksts != U32_MAX && (linksts & PORT_LINKSTS_UP))
 			continue;
 		port->hib_cold = true;
-		if (defer_bringup || !rc_up)
+		/*
+		 * Only block ECAM during deferred bring-up when the root complex
+		 * is down (!rc_up) or on T8152 pipe_rst hosts where probing cold
+		 * ports before link bring-up faults; on T8103/T600x/T8112 with a
+		 * running RC, blocking root-port ECAM across resume_noirq stalls
+		 * multi-port desktop resumes (e.g. J274/J473).
+		 */
+		if ((pcie->hw->pipe_rst && defer_bringup) || !rc_up)
 			WRITE_ONCE(port->hib_config_blocked, true);
 		cold = true;
 		dev_info(pcie->dev, "%s: %pOF lost its link, setting it up again\n",

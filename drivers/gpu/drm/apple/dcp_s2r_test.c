@@ -729,8 +729,9 @@ static void dcp_s2r_south_pmgr_layout(struct kunit *test)
 		{ "dcp3", 4, DCP_FIRMWARE_V_13_5, 0x238, 0x230, 0x220 },
 		{ "dcp-wrong-bank", 3, DCP_FIRMWARE_V_13_5 },
 		{ "dcp2", 5, DCP_FIRMWARE_V_13_5 },
-		{ "dcp2", 3, DCP_FIRMWARE_V_27_0 },
-		{ "dcp3", 4, DCP_FIRMWARE_V_27_0 },
+		{ "dcp-wrong-bank", 3, DCP_FIRMWARE_V_27_0 },
+		{ "dcp2", 3, DCP_FIRMWARE_V_27_0, 0x1e8, 0x1e0, 0x1d0, .ext_idle = true },
+		{ "dcp3", 4, DCP_FIRMWARE_V_27_0, 0x238, 0x230, 0x220, .ext_idle = true },
 		{ "dcp-base", 1, DCP_FIRMWARE_V_27_0, .ext_idle = true },
 		{ "dcp-base", 2, DCP_FIRMWARE_V_27_0, .ext_idle = true },
 	};
@@ -768,7 +769,7 @@ static void dcp_s2r_south_pmgr_layout(struct kunit *test)
 		dcp_s2r_gate_static_layout(dcp);
 		dcp_s2r_check_dt(dcp);
 		l = dcp_s2r_13_5_layout(dcp);
-		if (cases[i].cpu) {
+		if (cases[i].fw == DCP_FIRMWARE_V_13_5 && cases[i].cpu) {
 			KUNIT_ASSERT_NOT_NULL(test, l);
 			KUNIT_EXPECT_EQ(test, l->disp_cpu, cases[i].cpu);
 			KUNIT_EXPECT_EQ(test, l->disp_fe, cases[i].fe);
@@ -776,10 +777,33 @@ static void dcp_s2r_south_pmgr_layout(struct kunit *test)
 		} else {
 			KUNIT_EXPECT_NULL(test, l);
 		}
-		/* The new windows do not extend the 27 stop/idle paths beyond DISPEXT0/1. */
+		if (cases[i].fw == DCP_FIRMWARE_V_27_0 && cases[i].cpu) {
+			const struct dcp_s2r_layout *s2r = dcp_s2r_layout(dcp);
+
+			KUNIT_ASSERT_NOT_NULL(test, s2r);
+			KUNIT_EXPECT_EQ(test, s2r->disp_cpu, cases[i].cpu);
+			KUNIT_EXPECT_EQ(test, s2r->disp_fe, cases[i].fe);
+			KUNIT_EXPECT_EQ(test, s2r->disp_sys, cases[i].sys);
+			KUNIT_EXPECT_EQ(test, s2r->dcp_streams, (u32)BIT(5));
+			KUNIT_EXPECT_EQ(test, s2r->disp_streams, (u32)(BIT(0) | BIT(4)));
+		}
 		KUNIT_EXPECT_EQ(test, dcp_s2r_ext_capable(dcp), cases[i].ext_idle);
 		KUNIT_EXPECT_EQ(test, dcp_ext_idle_capable(dcp), cases[i].ext_idle);
 	}
+
+	/* Untested T602x boards keep DISPEXT2/3 firmware-27 S2R gated off. */
+	kunit_activate_static_stub(test, dcp_s2r_sleep_tested, dcp_s2r_test_sleep_tested_false);
+	dev.of_node = of_get_child_by_name(root, "dcp2");
+	KUNIT_ASSERT_NOT_NULL(test, dev.of_node);
+	of_node_put_kunit(test, dev.of_node);
+	dcp->hw = apple_dcp_hw_t6020_dcpext;
+	dcp->fw_compat = DCP_FIRMWARE_V_27_0;
+	dcp->index = 3;
+	dcp_s2r_t6020_ext_init(dcp);
+	dcp_s2r_gate_static_layout(dcp);
+	dcp_s2r_check_dt(dcp);
+	KUNIT_EXPECT_FALSE(test, dcp_s2r_ext_capable(dcp));
+	KUNIT_EXPECT_FALSE(test, dcp_ext_idle_capable(dcp));
 }
 
 /* T8103 13.5 layout and external-processor selection. */

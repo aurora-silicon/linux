@@ -133,7 +133,7 @@ mod t8152;
 pub(crate) use bind::PreparedUserBindBatch;
 pub(crate) use lifetime::{RenderPoolMappings, VmJobGuard};
 #[cfg(CONFIG_DRM_ASAHI_G18)]
-pub(crate) use t8152::G18ExecutionContext;
+pub(crate) use t8152::{validate_t8152_reserved_region, G18ExecutionContext};
 /// The module-1134 name of the job guard G18 holds while a job uses a VM.
 #[cfg(CONFIG_DRM_ASAHI_G18)]
 pub(crate) type T8140VmJobGuard = VmJobGuard;

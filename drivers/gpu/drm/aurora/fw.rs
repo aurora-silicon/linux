@@ -2136,6 +2136,13 @@ pub(crate) fn next_stamp_rescan_ns(step: &AtomicU32, lagging: bool, retired: boo
     STAMP_RESCAN_STEPS_NS[idx]
 }
 
+/// Whether an SKSM chip defers `EP_FIRMWARE`/`EP_DOORBELL` start until after `EP_CRASHLOG`
+/// log buffer publication (required on T8142/J813/J704).
+#[inline]
+pub(crate) const fn sksm_j813_defer_eps(spec: &ChipSpec) -> bool {
+    spec.is_j813_forms()
+}
+
 /// Wait-hint validity horizon in milliseconds: always short-horizon (`8 ms`) on
 /// submit, extended to `20 ms` while sustained feeder or GPU-bound work is active.
 #[inline]
@@ -3315,6 +3322,8 @@ pub(crate) struct Firmware {
     open_files: AtomicU32,
     #[pin]
     stage_a: Mutex<crate::sleep::StageAController>,
+    #[pin]
+    stage_a_sram: Mutex<Option<crate::sleep::SramSnapshot>>,
     stage_a_commit: AtomicU64,
     stage_a_saved_ps: AtomicU32,
     sleep_paused: AtomicBool,
@@ -3475,7 +3484,8 @@ impl Firmware {
                 stats_state_ptr: AtomicU64::new(0), sec_stats_state_ptr: AtomicU64::new(0),
                 stats_draining: AtomicBool::new(false), last_report_drain_ns: AtomicU64::new(0),
                 state_mhz: if spec.is_m5_family() {
-                    Some(&crate::chip::M5_STATE_MHZ[..])
+                    let n = spec.m5.map_or(14, |b| (b.perf_state_count as usize + 1).min(14));
+                    Some(&crate::chip::M5_STATE_MHZ[..n])
                 } else { None },
                 pstate: FwPstate::new(), priv_cpu_ptr: AtomicU64::new(0),
                 priv_gpu_va: AtomicU64::new(0), classic_sched_ctx_va: AtomicU64::new(0),
@@ -3611,6 +3621,7 @@ impl Firmware {
                 comp_scan <- new_spinlock_irq!(CompScan::empty()),
                 open_files: AtomicU32::new(0),
                 stage_a <- new_mutex!(crate::sleep::StageAController::new()),
+                stage_a_sram <- new_mutex!(None),
                 stage_a_commit: AtomicU64::new(0), stage_a_saved_ps: AtomicU32::new(0),
                 sleep_paused: AtomicBool::new(false), sleep_epoch: AtomicU64::new(0),
             }),
@@ -3984,7 +3995,7 @@ impl Firmware {
         store_ptr(&self.sksm_pb_cpu, pb_desc.cpu);
         store_ptr(&self.sksm_bundle_cpu, bundle.cpu);
         store_ptr(&self.sksm_policy_cpu, policy_buf.cpu);
-        if is_m5 {
+        if is_m5 && !self.spec.is_j813_forms() {
             // SAFETY: `priv_cluster` is `0x180000` bytes; M5 `status_config` starts at `0x00ea80`.
             store_ptr(&self.m5_status_cfg_cpu, unsafe { priv_cluster.cpu.add(0x00ea80) });
             self.m5_hist_seq.store(0, Ordering::Release);
@@ -4092,8 +4103,9 @@ impl Firmware {
     }
 
     fn boot_classic(&self, topo: &Topology, opp: &OppTable, asc: &IoRegion) -> Result {
-        let is_g15s = self.spec.is_multicluster_host_block();
+        let is_ring_hdr = self.spec.has_classic_ring_header_tx();
         let capture = self.stage_a_mmio_supported()
+            && crate::sleep::FabricSnapshot::supported(self.spec, self.sgx_size)
             && shim::g16_hold_for_snapshot(self.raw_dev).is_ok();
         self.classic_enable_axi2af();
         if capture {
@@ -4143,7 +4155,7 @@ impl Firmware {
             to_result(bindings::apple_rtkit_start_ep(rtk, regs::EP_DOORBELL))?;
             rtkit_send(rtk, regs::EP_FIRMWARE, regs::rtkit_msg_initdata(root_va))?;
         }
-        let (init_db, recv_db) = if is_g15s {
+        let (init_db, recv_db) = if is_ring_hdr {
             (regs::RTKIT_DB_DEVCTL_27_2, regs::RTKIT_DB_G15S_RECV)
         } else { (regs::RTKIT_DB_DEVCTL_INIT, regs::RTKIT_DB_G16G_RECV) };
         self.classic_set_generation(1);
@@ -4162,7 +4174,7 @@ impl Firmware {
             if self.crashed.load(Ordering::Acquire) != 0 { return Err(EIO); }
             fsleep(Delta::from_micros(1000));
         }
-        self.register_classic_context(is_g15s)?;
+        self.register_classic_context(self.spec.is_classic_g15())?;
         let top = power::top_of(opp.count as u32);
         if let Some(owned) = self.init_store.lock().as_ref() {
             if !owned.data.policy.cpu.is_null() && owned.data.policy.size >= 0x100 {
@@ -4297,14 +4309,14 @@ impl Firmware {
         &self, ctrl_state: *mut FwRingState, ready_word: *mut u32, target: u32, check_ready: bool,
     ) -> Result {
         if ctrl_state.is_null() { return Ok(()); }
-        let is_g15_abi = self.spec.is_classic_g15();
+        let is_ring_hdr = self.spec.has_classic_ring_header_tx();
         let mut stable_ms = 0u32;
         self.poll_boot(1000, 1000, || {
             shim::flush_inval_range(ctrl_state.cast::<u8>(), core::mem::size_of::<FwRingState>());
             // SAFETY: `ctrl_state` and `ready_word` are valid coherent pointers.
             let (cons, comp, ready) = unsafe {
                 let c = u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_state).consumer));
-                let k = if is_g15_abi {
+                let k = if is_ring_hdr {
                     rd_u32(ctrl_state.cast::<u8>().add(8))
                 } else {
                     u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_state).completion))
@@ -4326,7 +4338,40 @@ impl Firmware {
         })
     }
 
+    fn t8142_power_on_gfx(&self) {
+        const PS_CLEAR: u32 = 0x1000_1f0f;
+        const PS_ACTIVE: u32 = 0xf;
+        if self.sgx_base.is_null() || self.sgx_size <= (regs::SGX_T8142_PS_GFX + 4) as u64 {
+            return;
+        }
+        // SAFETY: bounds checked above (`sgx_size > SGX_T8142_PS_GFX + 4`).
+        let ps = unsafe { self.sgx_base.add(regs::SGX_T8142_PS_GFX).cast::<u32>() };
+        // SAFETY: `ps` is a live MMIO register inside the mapped SGX BAR.
+        let cur = unsafe { core::ptr::read_volatile(ps) };
+        if ((cur >> 4) & 0xf) == PS_ACTIVE && (cur & (1 << 28)) == 0 {
+            return;
+        }
+        // SAFETY: writes T8142 PMGR GFX power-state register to active with auto-PM off.
+        unsafe { core::ptr::write_volatile(ps, (cur & !PS_CLEAR) | PS_ACTIVE) };
+        shim::dsb_sy();
+        for _ in 0..200 {
+            // SAFETY: reads T8142 PMGR GFX power-state register.
+            if ((unsafe { core::ptr::read_volatile(ps) } >> 4) & 0xf) == PS_ACTIVE {
+                break;
+            }
+            fsleep(Delta::from_micros(100));
+        }
+    }
+
     fn sksm_preboot_hw_setup(&self) {
+        if self.spec.is_j813_forms() && !self.sgx_base.is_null() {
+            self.t8142_power_on_gfx();
+            if self.spec.has_flag(CHIP_F_M5_FW_PREP)
+                && self.sgx_size > (regs::SGX_G17_M5_PREP + 4) as u64 {
+                self.sgx_rmw32(regs::SGX_G17_M5_PREP, 0, 1, false);
+            }
+            shim::dsb_sy();
+        }
         if self.spec.has_flag(CHIP_F_FABRIC_BRIDGE) && !self.sgx_base.is_null()
             && self.sgx_size >= (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64 {
             for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
@@ -4337,7 +4382,7 @@ impl Firmware {
     }
 
     fn sksm_postboot_hw_setup(&self) {
-        if self.sgx_base.is_null() { return; }
+        if self.sgx_base.is_null() || self.spec.is_j813_forms() { return; }
         if self.spec.has_flag(CHIP_F_M5_FW_PREP)
             && self.sgx_size >= (regs::SGX_G17_M5_PREP + 4) as u64 {
             self.sgx_rmw32(regs::SGX_G17_M5_PREP, 0, 1, false);
@@ -4355,8 +4400,17 @@ impl Firmware {
         self.last_report_drain_ns.store(0, Ordering::Relaxed);
     }
 
+    fn start_sksm_eps(rtk: *mut bindings::apple_rtkit) -> Result {
+        // SAFETY: `rtk` is live.
+        unsafe {
+            to_result(bindings::apple_rtkit_start_ep(rtk, regs::EP_FIRMWARE))?;
+            to_result(bindings::apple_rtkit_start_ep(rtk, regs::EP_DOORBELL))
+        }
+    }
+
     fn start_sksm_asc(
         rtk: *mut bindings::apple_rtkit, mbox: *mut AppleMbox, asc: Option<&IoRegion>,
+        start_eps: bool,
     ) -> Result {
         // SAFETY: `rtk` is live.
         unsafe { bindings::apple_rtkit_set_recv_enabled(rtk, true) };
@@ -4367,21 +4421,31 @@ impl Firmware {
             asc.write32(regs::ASC_CPU_CONTROL, v | regs::ASC_CPU_RUN);
         }
         // SAFETY: `rtk` is live.
-        unsafe {
-            to_result(bindings::apple_rtkit_wake(rtk))?;
-            to_result(bindings::apple_rtkit_start_ep(rtk, regs::EP_FIRMWARE))?;
-            to_result(bindings::apple_rtkit_start_ep(rtk, regs::EP_DOORBELL))
+        unsafe { to_result(bindings::apple_rtkit_wake(rtk))? };
+        if start_eps {
+            Self::start_sksm_eps(rtk)?;
         }
+        Ok(())
     }
 
     fn boot_sksm(&self, topo: &Topology, opp: &OppTable, asc: &IoRegion) -> Result {
         let dual_asc = self.spec.has_flag(CHIP_F_DUAL_ASC);
         let await_ack = self.spec.has_flag(CHIP_F_SKSM_AWAIT_ACK);
+        let j813 = sksm_j813_defer_eps(self.spec);
         self.sksm_preboot_hw_setup();
         let rtk_pri = self.init_rtkit_instance(0, false, false)?;
         let rtk_sec = dual_asc.then(|| self.init_rtkit_instance(1, true, false)).transpose()?;
-        Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc))?;
-        if let Some(sec) = rtk_sec { Self::start_sksm_asc(sec, self.mbox_sec, None)?; }
+        if j813 {
+            if let Some(sec) = rtk_sec { Self::start_sksm_asc(sec, self.mbox_sec, None, false)?; }
+            Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc), false)?;
+            if !self.sgx_base.is_null() && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64 {
+                self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x6, 0, false);
+                shim::dsb_sy();
+            }
+        } else {
+            Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc), true)?;
+            if let Some(sec) = rtk_sec { Self::start_sksm_asc(sec, self.mbox_sec, None, true)?; }
+        }
         /* 5. Adopt PublishedRoots L1[2] BEFORE allocating & mapping InitData */
         if self.spec.uat_mode == UatMode::PublishedRoots {
             let (roots, fw_l2) = self.uat.post_wake_adopt_published_roots()?;
@@ -4395,8 +4459,8 @@ impl Firmware {
         let is_v26b123 = self.spec.is_sksm_v26b123();
         self.pool.reset_cached_released();
         let owned = self.alloc_and_init_sksm(topo, opp)?;
-        let (root_va, pri_ctrl, sec_ctrl, ready_word) = (
-            owned.data.root.gpu_va, owned.data.pri_ctrl_state,
+        let (root_va, log_va, pri_ctrl, sec_ctrl, ready_word) = (
+            owned.data.root.gpu_va, owned.data.log_buf.gpu_va, owned.data.pri_ctrl_state,
             owned.data.sec_ctrl_state, owned.data.ready_ctrl_word,
         );
         self.publish_init_ptrs(&owned.data);
@@ -4414,22 +4478,60 @@ impl Firmware {
         *self.init_store.lock() = Some(owned);
         self.uat.sync_and_mirror();
         self.sksm_postboot_hw_setup();
-        self.send_sksm_initdata(rtk_pri, root_va, await_ack)?;
-        if is_v26b123 {
-            return self.poll_boot(3000, 1000, || {
-                if ready_word.is_null() { return false; }
-                shim::flush_inval_range(ready_word.cast::<u8>(), 4);
-                // SAFETY: `ready_word` is `priv_cluster + STATUS_A_OFF + 0x14`.
-                unsafe { rd_u32(ready_word.cast()) == 1 }
-            });
-        }
-        if let Some(sec) = rtk_sec { self.send_sksm_initdata(sec, root_va + 0x8000, await_ack)?; }
-        if await_ack {
+        if j813 {
+            /* Publish T8142 crashlog buffers (0x8000 each) in secondary-then-primary order. */
+            if let Some(sec) = rtk_sec {
+                // SAFETY: `sec` is live and `log_va` is a mapped 64 KiB FW buffer.
+                unsafe {
+                    rtkit_send(sec, regs::EP_CRASHLOG, regs::rtkit_msg_log_buffer(log_va, 0x8000))
+                }?;
+            }
+            // SAFETY: `rtk_pri` is live and `log_va + 0x8000` is mapped.
+            unsafe {
+                rtkit_send(
+                    rtk_pri, regs::EP_CRASHLOG, regs::rtkit_msg_log_buffer(log_va + 0x8000, 0x8000),
+                )
+            }?;
+            if let Some(sec) = rtk_sec {
+                Self::start_sksm_eps(sec)?;
+                self.send_sksm_initdata(sec, root_va + 0x8000, await_ack)?;
+                // SAFETY: `sec` is live during boot.
+                let _ = unsafe {
+                    rtkit_send_raw(sec, regs::EP_DOORBELL, regs::RTKIT_MSG_POWER_ON_DONE)
+                };
+            }
+            Self::start_sksm_eps(rtk_pri)?;
+            self.send_sksm_initdata(rtk_pri, root_va, await_ack)?;
+            // SAFETY: `rtk_pri` is live during boot.
+            let _ = unsafe {
+                rtkit_send_raw(rtk_pri, regs::EP_DOORBELL, regs::RTKIT_MSG_POWER_ON_DONE)
+            };
             for rtk in [Some(rtk_pri), rtk_sec].into_iter().flatten() {
                 // SAFETY: both RTKit instances are live during boot.
                 let _ = unsafe {
                     rtkit_send_raw(rtk, regs::EP_DOORBELL, regs::RTKIT_MSG_POWER_ON_DONE)
                 };
+            }
+        } else {
+            self.send_sksm_initdata(rtk_pri, root_va, await_ack)?;
+            if is_v26b123 {
+                return self.poll_boot(3000, 1000, || {
+                    if ready_word.is_null() { return false; }
+                    shim::flush_inval_range(ready_word.cast::<u8>(), 4);
+                    // SAFETY: `ready_word` is `priv_cluster + STATUS_A_OFF + 0x14`.
+                    unsafe { rd_u32(ready_word.cast()) == 1 }
+                });
+            }
+            if let Some(sec) = rtk_sec {
+                self.send_sksm_initdata(sec, root_va + 0x8000, await_ack)?;
+            }
+            if await_ack {
+                for rtk in [Some(rtk_pri), rtk_sec].into_iter().flatten() {
+                    // SAFETY: both RTKit instances are live during boot.
+                    let _ = unsafe {
+                        rtkit_send_raw(rtk, regs::EP_DOORBELL, regs::RTKIT_MSG_POWER_ON_DONE)
+                    };
+                }
             }
         }
         let retired = |ctrl: *mut FwRingState| {
@@ -5524,7 +5626,7 @@ impl Firmware {
 
     #[inline]
     fn note_m5_thermal_activity(&self) {
-        if !self.spec.is_m5_family() || !self.is_healthy() { return; }
+        if !self.spec.is_m5_family() || self.spec.is_j813_forms() || !self.is_healthy() { return; }
         self.m5_thermal_active.store(true, Ordering::Relaxed);
         if !self.m5_thermal_armed.swap(true, Ordering::AcqRel) {
             shim::delayed_work_arm(self.m5_thermal_work(), M5_THERMAL_PERIOD_MS);
@@ -5726,7 +5828,7 @@ impl Firmware {
     }
 
     fn run_m5_thermal_tick(&self) {
-        if !self.spec.is_m5_family() { return; }
+        if !self.spec.is_m5_family() || self.spec.is_j813_forms() { return; }
         if !self.is_healthy() {
             self.m5_thermal_armed.store(false, Ordering::Release);
             self.release_m5_thermal_outputs();
@@ -5806,7 +5908,7 @@ impl Firmware {
     }
 
     fn stop_m5_thermal(&self) {
-        if !self.spec.is_m5_family() { return; }
+        if !self.spec.is_m5_family() || self.spec.is_j813_forms() { return; }
         shim::delayed_work_cancel(self.m5_thermal_work());
         self.m5_thermal_active.store(false, Ordering::Release);
         self.m5_thermal_armed.store(false, Ordering::Release);
@@ -5914,8 +6016,7 @@ impl Firmware {
     pub(crate) fn enqueue_classic_work(
         &self, room: &mut RingRoom<'_>, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
     ) -> Result<u32> {
-        let is_g15_abi = self.spec.is_classic_g15();
-        let ring_hdr: usize = if is_g15_abi { 8 } else { 0 };
+        let ring_hdr: usize = if self.spec.has_classic_ring_header_tx() { 8 } else { 0 };
         let Some(_rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
         let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
         if priv_cpu.is_null() { return Err(ENODEV); }
@@ -6004,12 +6105,13 @@ impl Firmware {
 
     pub(crate) fn sksm_install_page_pool_m5(&self, slot: u32, row: &[u8; 0x40]) {
         let pp_cpu = load_ptr::<u8>(&self.sksm_pp_cpu);
-        let off = (slot as usize) * 0x40;
-        if pp_cpu.is_null() || off + 0x40 > PAGE_SIZE { return; }
-        // SAFETY: `off + 0x40 <= PAGE_SIZE` inside `page_pool_desc`.
-        unsafe { core::ptr::copy_nonoverlapping(row.as_ptr(), pp_cpu.add(off), 0x40); }
+        let stride = if self.spec.is_j813_forms() { 0x20 } else { 0x40 };
+        let off = (slot as usize) * stride;
+        if pp_cpu.is_null() || off + stride > PAGE_SIZE { return; }
+        // SAFETY: `off + stride <= PAGE_SIZE` inside `page_pool_desc`.
+        unsafe { core::ptr::copy_nonoverlapping(row.as_ptr(), pp_cpu.add(off), stride); }
         // SAFETY: aligned cache clean.
-        unsafe { shim::clean_range(pp_cpu.add(off), 64) };
+        unsafe { shim::clean_range(pp_cpu.add(off & !63), 64) };
     }
 
     pub(crate) fn sksm_qos_publish(
@@ -6053,6 +6155,7 @@ impl Firmware {
     pub(crate) fn sksm_submit_m5_compute(
         &self, qid: u32, ring_low_va: u64, prio: u8, configure: bool, advance: bool,
     ) -> Result {
+        if self.spec.is_j813_forms() { return Ok(()); }
         if qid >= 128 || self.sgx_base.is_null()
             || self.sgx_size <= (regs::SGX_G17_GATING_CTRL + 4) as u64 { return Err(EINVAL); }
         let tag = 0x0020_0800_0002_1008u64 | (u64::from(qid) << 44);
@@ -6541,6 +6644,7 @@ impl Firmware {
         &self, fs_qid: u32, fs_kick_gva: u64, ta_qid: u32, ta_kick_gva: u64, prio: u8,
         configure: bool, invalidate: bool,
     ) {
+        if self.spec.is_j813_forms() { return; }
         if self.sgx_base.is_null() || self.sgx_size <= (regs::SGX_G17_GATING_CTRL + 4) as u64 {
             return;
         }
@@ -6577,6 +6681,7 @@ impl Firmware {
         &self, fs_qid: u32, ta_qid: u32, fs_stamp_cpu: *mut u8, ta_stamp_cpu: *mut u8,
         prev_target: u32,
     ) -> bool {
+        if self.spec.is_j813_forms() { return false; }
         if self.sgx_base.is_null() || self.sgx_size <= 0xe01004 { return false; }
         let _tx = self.sksm_tx.lock();
         // SAFETY: bounds checked above (`sgx_size > 0xe01004`); stamp pointers are coherent DMA.
@@ -8837,6 +8942,7 @@ impl Firmware {
     }
 
     #[inline]
+    pub(crate) fn spec(&self) -> &'static ChipSpec { self.spec }
     pub(crate) fn is_healthy(&self) -> bool {
         self.healthy.load(Ordering::Acquire) && self.crashed.load(Ordering::Acquire) == 0
     }
@@ -9036,7 +9142,8 @@ impl Firmware {
 
     pub(crate) fn stage_a_holds_genpd_noirq(&self) -> bool {
         let via_fw = shim::pm_suspend_via_firmware();
-        self.stage_a.lock().holds_genpd_noirq(via_fw)
+        let prep = self.spec.sleep_stop == crate::chip::SleepStop::Prepare;
+        self.stage_a.lock().holds_genpd_noirq_for(via_fw, prep)
     }
 
     fn sleep_peer(&self, role: crate::sleep::Asc) -> shim::SleepPeer {
@@ -9056,6 +9163,25 @@ impl Firmware {
         if self.spec.is_classic() {
             if self.any_work_in_flight() || self.kick_in_flight.load(Ordering::Acquire) != 0 {
                 return Err(EBUSY);
+            }
+            if self.spec.sleep_stop == crate::chip::SleepStop::Prepare {
+                if let Some(sram) = self.spec.sleep_sram {
+                    if self.sgx_base.is_null() {
+                        return Err(ENODEV);
+                    }
+                    let snap = crate::sleep::SramSnapshot::save(self.sgx_size, sram, |off| {
+                        // SAFETY: SramSnapshot::save verified offset + save_len <= sgx_size.
+                        unsafe { shim::readq(self.sgx_base.add(off)) }
+                    })?;
+                    *self.stage_a_sram.lock() = Some(snap);
+                }
+                match shim::sleep_stop_now(self.raw_dev, peers) {
+                    Ok(c) => return Ok(c),
+                    Err(e) => {
+                        *self.stage_a_sram.lock() = None;
+                        return Err(e);
+                    }
+                }
             }
             return shim::sleep_commit_prepare(self.raw_dev, true, peers, null, null);
         }
@@ -9395,8 +9521,9 @@ impl Firmware {
         let resumed_via_fw = shim::pm_resume_via_firmware();
         let post_resume_count = shim::sleep_resume_count();
         let dark_wake = shim::pm_dark_wake();
-        let action = self.stage_a.lock().on_complete(
-            commit_ran, commit_ok, resumed_via_fw, post_resume_count, dark_wake,
+        let prep = self.spec.sleep_stop == crate::chip::SleepStop::Prepare;
+        let action = self.stage_a.lock().on_complete_for(
+            commit_ran, commit_ok, resumed_via_fw, post_resume_count, dark_wake, prep,
         );
         match action {
             crate::sleep::CompleteAction::Noop | crate::sleep::CompleteAction::DeferDarkWake => {}
@@ -9463,7 +9590,22 @@ impl Firmware {
         // SAFETY: the bound device keeps this checked ASC mapping live.
         let cpu = unsafe { self.asc_base.add(regs::ASC_CPU_CONTROL) };
         self.pool.reset_cached_released();
-        shim::rtkit_sleep_return(rtk, cpu)?;
+        if self.spec.sleep_stop == crate::chip::SleepStop::Prepare {
+            shim::sleep_pmp_restore_opt(self.raw_dev)?;
+            if let Some(sram) = self.spec.sleep_sram {
+                if self.sgx_base.is_null() {
+                    return Err(ENODEV);
+                }
+                let snap = self.stage_a_sram.lock().take().ok_or(ENODATA)?;
+                snap.restore(self.sgx_size, sram, |off, val| {
+                    // SAFETY: SramSnapshot::restore verified offset + save_len <= sgx_size.
+                    unsafe { shim::writeq(val, self.sgx_base.add(off)) }
+                })?;
+            }
+            shim::rtkit_prepare_restart(rtk, cpu)?;
+        } else {
+            shim::rtkit_sleep_return(rtk, cpu)?;
+        }
         if self.crashed.load(Ordering::Acquire) != 0 || !self.is_healthy() { return Err(EIO); }
         if self.spec.has_flag(CHIP_F_IDLE_POWER_OFF) {
             let devctl = self.init_store.lock().as_ref()

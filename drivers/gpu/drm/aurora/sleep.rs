@@ -10,23 +10,24 @@
 use kernel::prelude::*;
 
 use crate::chip::{
-    ChipSpec, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE, CHIP_F_M5_FW_PREP,
+    ChipSpec, SleepSram, SleepStop, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC, CHIP_F_FABRIC_BRIDGE,
+    CHIP_F_M5_FW_PREP,
 };
 use crate::regs;
 
-/// Capability-driven S2R warm-restart eligibility for Classic HAL200 (G16G),
+/// Capability-driven S2R warm-restart eligibility for Classic (G16G, T6030),
 /// SKSM HAL200 (G17P), and SKSM HAL300 (M5 / T6050).
 pub(crate) fn supported(spec: &ChipSpec) -> bool {
-    if spec.hal_gen == 200 {
-        if spec.is_classic() {
-            spec.is_classic_g16()
-                && spec.has_flag(CHIP_F_AXI2AF)
-                && !spec.has_flag(CHIP_F_DUAL_ASC | CHIP_F_FABRIC_BRIDGE)
-        } else {
-            spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
-                && spec.has_flag(CHIP_F_DUAL_ASC)
-                && spec.has_flag(CHIP_F_FABRIC_BRIDGE)
+    if spec.is_classic() {
+        if spec.has_flag(CHIP_F_DUAL_ASC | CHIP_F_FABRIC_BRIDGE) {
+            return false;
         }
+        (spec.hal_gen == 200 && spec.is_classic_g16() && spec.has_flag(CHIP_F_AXI2AF))
+            || (spec.sleep_stop == SleepStop::Prepare && spec.sleep_sram.is_some())
+    } else if spec.hal_gen == 200 {
+        spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
+            && spec.has_flag(CHIP_F_DUAL_ASC)
+            && spec.has_flag(CHIP_F_FABRIC_BRIDGE)
     } else if spec.hal_gen == 300 {
         spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL300
             && spec.has_flag(CHIP_F_DUAL_ASC)
@@ -48,7 +49,12 @@ pub(crate) fn live_clients_supported(spec: &ChipSpec) -> bool {
 /// Missing mappings have size zero. Dual ASC CPU control lives in the mailbox providers.
 pub(crate) fn mmio_supported(spec: &ChipSpec, asc: u64, sgx: u64) -> bool {
     if spec.is_classic() {
-        asc >= (regs::ASC_CPU_STATUS + 4) as u64 && FabricSnapshot::supported(spec, sgx)
+        let asc_ok = asc >= (regs::ASC_CPU_STATUS + 4) as u64;
+        if let Some(sram) = spec.sleep_sram {
+            asc_ok && sram.is_valid(sgx)
+        } else {
+            asc_ok && FabricSnapshot::supported(spec, sgx)
+        }
     } else if spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
         let last = regs::SGX_G17_BRIDGE_CTRL_1.max(regs::SGX_G17_GATING_CTRL);
         sgx >= (last + 4) as u64
@@ -159,6 +165,48 @@ impl FabricSnapshot {
             // Drain posted writes before automatic power management can gate the fabric.
             read(FABRIC_BASE);
         }
+    }
+}
+
+/// Per-device SGX SRAM snapshot for `SleepStop::Prepare` devices (e.g. T6030).
+pub(crate) struct SramSnapshot {
+    words: KVVec<u64>,
+    restore_words: usize,
+}
+
+impl SramSnapshot {
+    pub(crate) fn save(
+        sgx_size: u64,
+        sram: SleepSram,
+        mut read64: impl FnMut(usize) -> u64,
+    ) -> Result<Self> {
+        if !sram.is_valid(sgx_size) {
+            return Err(EINVAL);
+        }
+        let n_save = sram.save_len / 8;
+        let mut words = KVVec::with_capacity(n_save, GFP_KERNEL)?;
+        for i in 0..n_save {
+            words.push(read64(sram.offset + i * 8), GFP_KERNEL)?;
+        }
+        Ok(Self {
+            words,
+            restore_words: sram.restore_len / 8,
+        })
+    }
+
+    pub(crate) fn restore(
+        &self,
+        sgx_size: u64,
+        sram: SleepSram,
+        mut write64: impl FnMut(usize, u64),
+    ) -> Result {
+        if !sram.is_valid(sgx_size) || self.restore_words > self.words.len() {
+            return Err(EINVAL);
+        }
+        for i in 0..self.restore_words {
+            write64(sram.offset + i * 8, self.words[i]);
+        }
+        Ok(())
     }
 }
 
@@ -342,16 +390,29 @@ impl StageAController {
     }
 
     /// True while firmware remains live past `suspend_noirq` and its genpd must be held on.
+    #[cfg(CONFIG_KUNIT = "y")]
     #[inline]
     pub(crate) const fn holds_genpd_noirq(&self, via_firmware: bool) -> bool {
+        self.holds_genpd_noirq_for(via_firmware, false)
+    }
+
+    /// True while firmware remains live past `suspend_noirq` and its genpd must be held on.
+    /// Devices that stop firmware in `.prepare()` already lowered GFX and do not hold genpd.
+    #[inline]
+    pub(crate) const fn holds_genpd_noirq_for(
+        &self,
+        via_firmware: bool,
+        stop_in_prepare: bool,
+    ) -> bool {
         if !via_firmware {
             return true;
         }
-        matches!(self.state, StageAState::Quiesced { .. })
+        !stop_in_prepare && matches!(self.state, StageAState::Quiesced { .. })
     }
 
     pub(crate) fn can_restart(&self, spec: &ChipSpec) -> bool {
-        supported(spec) && (!spec.is_classic() || self.fabric.is_valid())
+        supported(spec)
+            && (!spec.is_classic() || spec.sleep_sram.is_some() || self.fabric.is_valid())
     }
 
     /// Arm a one-shot controlled restart across the next genuine deep sleep.
@@ -509,6 +570,7 @@ impl StageAController {
     }
 
     /// Called from `.complete` (or post-dark-wake completion) with commit-stop and wake evidence.
+    #[cfg(CONFIG_KUNIT = "y")]
     pub(crate) fn on_complete(
         &mut self,
         commit_ran: bool,
@@ -516,6 +578,29 @@ impl StageAController {
         resumed_via_firmware: bool,
         post_resume_count: u64,
         dark_wake: bool,
+    ) -> CompleteAction {
+        self.on_complete_for(
+            commit_ran,
+            commit_ok,
+            resumed_via_firmware,
+            post_resume_count,
+            dark_wake,
+            false,
+        )
+    }
+
+    /// Called from `.complete` (or post-dark-wake completion) with stop and wake evidence.
+    /// When `stop_in_prepare` is true, firmware was already stopped in `.prepare()` before any
+    /// later device could abort suspend, so a non-dark `.complete()` must warm-restart even if
+    /// the sleep aborted before reaching hardware.
+    pub(crate) fn on_complete_for(
+        &mut self,
+        commit_ran: bool,
+        commit_ok: bool,
+        resumed_via_firmware: bool,
+        post_resume_count: u64,
+        dark_wake: bool,
+        stop_in_prepare: bool,
     ) -> CompleteAction {
         let (generation, pre_resume_count, already_stopped, auto_live) = match self.state {
             StageAState::Quiesced {
@@ -562,7 +647,7 @@ impl StageAController {
             return CompleteAction::DeferDarkWake;
         }
 
-        if !resumed_via_firmware || post_resume_count <= pre_resume_count {
+        if !stop_in_prepare && (!resumed_via_firmware || post_resume_count <= pre_resume_count) {
             let reason = "no_physical_wake";
             self.state = StageAState::FailedPinned { reason };
             self.last_outcome = reason;

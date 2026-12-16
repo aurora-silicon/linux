@@ -486,10 +486,6 @@ static bool of_device_is_compatible(const struct device_node *n, const char *s)
 {
 	return n && n->compatible && !strcmp(n->compatible, s);
 }
-static bool of_machine_is_compatible(const char *s)
-{
-	return !strcmp(s, "apple,t6030");
-}
 static bool of_property_read_bool(const struct device_node *n, const char *p)
 {
 	if (!strcmp(p, "apple,always-on"))
