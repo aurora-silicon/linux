@@ -237,6 +237,8 @@ void apple_gl2_ptmon_read_last_refusal(struct apple_gl2_ptmon_refusal *out);
 const char *apple_gl2_ptmon_op_name(u32 slot);
 
 int apple_gl2_ptmon_set_user_perm(u64 perm);
+int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,
+				  const struct gl2_pt_cpu_start_req *req);
 int apple_gl2_ptmon_prepare_sleep(void);
 #else
 static __always_inline bool apple_gl2_ptmon_active(void)
@@ -245,6 +247,12 @@ static __always_inline bool apple_gl2_ptmon_active(void)
 }
 
 static inline int apple_gl2_ptmon_set_user_perm(u64 perm)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,
+						const struct gl2_pt_cpu_start_req *req)
 {
 	return -EOPNOTSUPP;
 }

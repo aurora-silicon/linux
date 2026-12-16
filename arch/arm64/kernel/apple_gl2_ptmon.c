@@ -30,6 +30,7 @@
 
 #include <asm/apple_gl2_ptmon.h>
 #include <asm/apple_sprr.h>
+#include <asm/cpu_ops.h>
 #include <asm/pgtable-hwdef.h>
 #include <asm/sections.h>
 #include <asm/sysreg.h>
@@ -50,6 +51,17 @@ static const struct gl2_pt_diag_view *ptmon_diag_view __ro_after_init;
 static DEFINE_PER_CPU(struct apple_gl2_ptmon_kstats, ptmon_kstats);
 static DEFINE_RAW_SPINLOCK(ptmon_refusal_lock);
 static struct apple_gl2_ptmon_refusal ptmon_last_refusal;
+
+struct apple_gl2_cpu_boot_ctx {
+	u64 task;
+	u64 boot_mode;
+};
+
+static struct apple_gl2_cpu_boot_ctx ptmon_boot_ctx[GL2_PT_MAX_CPUS] __aligned(64);
+static struct gl2_pt_cpu_start_req ptmon_start_reqs[GL2_PT_MAX_CPUS] __aligned(64);
+static bool ptmon_start_req_prepared[GL2_PT_MAX_CPUS];
+
+asmlinkage void apple_gl2_ptmon_secondary_entry(struct apple_gl2_cpu_boot_ctx *ctx);
 
 static const char *const ptmon_op_names[GL2_PT_DIAG_OP_SLOTS] = {
 	[0x00] = "VERSION",
@@ -202,6 +214,26 @@ int apple_gl2_ptmon_set_user_perm(u64 perm)
 					 perm, 0, 0, 0, 0).rc;
 }
 
+int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,
+				  const struct gl2_pt_cpu_start_req *req)
+{
+	struct apple_gl2_ret ret;
+
+	if (!apple_gl2_ptmon_active())
+		return -ENODEV;
+	if (!req || cpu >= GL2_PT_MAX_CPUS ||
+	    (ptmon_max_cpus && cpu >= ptmon_max_cpus))
+		return -EINVAL;
+
+	ptmon_start_reqs[cpu] = *req;
+	dsb(ishst);
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_CPU_START, cpu,
+				   __pa_symbol(&ptmon_start_reqs[cpu]),
+				   0, 0, 0);
+	return (int)ret.rc;
+}
+
 int apple_gl2_ptmon_prepare_sleep(void)
 {
 	return (int)apple_gl2_ptmon_call(GL2_PT_OP_PREPARE_SLEEP,
@@ -304,6 +336,34 @@ static void ptmon_mair_clear_set(u64 clear, u64 set)
 	apple_gl2_ptmon_call(GL2_PT_OP_SET_MAIR, val, 0, 0, 0, 0);
 }
 
+static int ptmon_cpu_boot_prepare(unsigned int cpu,
+				  const struct arm64_vmsa_cpu_init *init)
+{
+	struct apple_gl2_cpu_boot_ctx *ctx;
+	struct gl2_pt_cpu_start_req *req;
+
+	if (cpu >= GL2_PT_MAX_CPUS || (ptmon_max_cpus && cpu >= ptmon_max_cpus))
+		return -ERANGE;
+
+	ctx = &ptmon_boot_ctx[cpu];
+	ctx->task = init->task;
+	ctx->boot_mode = init->boot_mode;
+
+	req = &ptmon_start_reqs[cpu];
+	req->kernel_root_pa = init->ttbr1;
+	req->tcr_el1 = init->tcr | TCR_EPD0_MASK;
+	req->mair_el1 = init->mair;
+	req->sctlr_el1 = init->sctlr;
+	req->vbar_el1 = init->vbar;
+	req->entry_va = (u64)apple_gl2_ptmon_secondary_entry;
+	req->context_arg = (u64)ctx;
+	req->flags = 0;
+
+	dsb(ishst);
+	WRITE_ONCE(ptmon_start_req_prepared[cpu], true);
+	return 0;
+}
+
 static const struct arm64_vmsa_ops apple_gl2_vmsa_ops = {
 	.caps = ARM64_VMSA_CAP_NO_USER_CNP |
 		ARM64_VMSA_CAP_NO_DISABLE_ENIA |
@@ -317,6 +377,61 @@ static const struct arm64_vmsa_ops apple_gl2_vmsa_ops = {
 	.tcr_clear_set			= ptmon_tcr_clear_set,
 	.tcr2_clear_set			= ptmon_tcr2_clear_set,
 	.mair_clear_set			= ptmon_mair_clear_set,
+	.cpu_boot_prepare		= ptmon_cpu_boot_prepare,
+};
+
+/* --- cpu_operations for DT enable-method = "aurora,gl2-ptmon" --- */
+
+static int ptmon_cpu_ops_init(unsigned int cpu)
+{
+	if (cpu >= GL2_PT_MAX_CPUS)
+		return -ERANGE;
+	return 0;
+}
+
+static int ptmon_cpu_ops_prepare(unsigned int cpu)
+{
+	/*
+	 * Secondary CPUs stay parked in the bootloader's monitor reset wait
+	 * loop until boot_secondary() submits GL2_PT_OP_SET_CPU_START.
+	 */
+	return 0;
+}
+
+static int ptmon_cpu_ops_boot(unsigned int cpu)
+{
+	struct apple_gl2_ret ret;
+
+	if (!apple_gl2_ptmon_active()) {
+		pr_err("CPU%u: GL2 monitor is not active; cannot start secondary\n",
+		       cpu);
+		return -ENODEV;
+	}
+	if (cpu >= GL2_PT_MAX_CPUS || !READ_ONCE(ptmon_start_req_prepared[cpu]))
+		return -EINVAL;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_CPU_START, cpu,
+				   __pa_symbol(&ptmon_start_reqs[cpu]),
+				   0, 0, 0);
+	return (int)ret.rc;
+}
+
+static void ptmon_cpu_ops_postboot(void)
+{
+	struct apple_gl2_ret ping = apple_gl2_call(GL2_FTPM_OP_PING,
+						   0, 0, 0, 0, 0);
+
+	if (ping.rc != GL2_FTPM_PING_MAGIC)
+		pr_err("CPU%u: armed secondary GL2 ping failed (%#llx)\n",
+		       smp_processor_id(), ping.rc);
+}
+
+const struct cpu_operations apple_gl2_ptmon_cpu_ops = {
+	.name		= "aurora,gl2-ptmon",
+	.cpu_init	= ptmon_cpu_ops_init,
+	.cpu_prepare	= ptmon_cpu_ops_prepare,
+	.cpu_boot	= ptmon_cpu_ops_boot,
+	.cpu_postboot	= ptmon_cpu_ops_postboot,
 };
 
 /* --- Discovery, layout hand-over, and boot-CPU arming --- */
