@@ -39,6 +39,7 @@
 #include <asm/sections.h>
 #include <asm/setup.h>
 #include <linux/sizes.h>
+#include <asm/apple_gl2_ppl.h>
 #include <asm/tlb.h>
 #include <asm/mmu_context.h>
 #include <asm/ptdump.h>
@@ -76,6 +77,14 @@ void noinstr set_swapper_pgd(pgd_t *pgdp, pgd_t pgd)
 	 */
 	if (rodata_is_rw) {
 		WRITE_ONCE(*pgdp, pgd);
+		dsb(ishst);
+		isb();
+		return;
+	}
+
+	if (apple_gl2_ppl_hooks_enabled()) {
+		__apple_gl2_ppl_write_entry((u64 *)phys_to_virt(__pa_symbol(pgdp)),
+					    pgd_val(pgd), 0);
 		dsb(ishst);
 		isb();
 		return;
@@ -614,6 +623,11 @@ static int split_pmd(pmd_t *pmdp, pmd_t pmd, gfp_t gfp, bool to_cont)
 	if (pte_phys == INVALID_PHYS_ADDR)
 		return -ENOMEM;
 	ptep = (pte_t *)phys_to_virt(pte_phys);
+	if (apple_gl2_ppl_pt_promote_enabled()) {
+		clear_page(ptep);
+		dsb(ishst);
+		apple_gl2_ppl_pt_promote_alloc(ptep, 4U /* GL2_PPL_TYPE_PT_L3_KERN */);
+	}
 
 	if (pgprot_val(prot) & PMD_SECT_PXN)
 		tableprot |= PMD_TABLE_PXN;
@@ -661,6 +675,11 @@ static int split_pud(pud_t *pudp, pud_t pud, gfp_t gfp, bool to_cont)
 	if (pmd_phys == INVALID_PHYS_ADDR)
 		return -ENOMEM;
 	pmdp = (pmd_t *)phys_to_virt(pmd_phys);
+	if (apple_gl2_ppl_pt_promote_enabled()) {
+		clear_page(pmdp);
+		dsb(ishst);
+		apple_gl2_ppl_pt_promote_alloc(pmdp, 3U /* GL2_PPL_TYPE_PT_L2 */);
+	}
 
 	if (pgprot_val(prot) & PMD_SECT_PXN)
 		tableprot |= PUD_TABLE_PXN;
@@ -1866,6 +1885,10 @@ int pud_set_huge(pud_t *pudp, phys_addr_t phys, pgprot_t prot)
 {
 	pud_t new_pud = pfn_pud(__phys_to_pfn(phys), mk_pud_sect_prot(prot));
 
+	/* Keep MMIO/vmap mappings at 16 KiB granularity for GL2 MMIO protection. */
+	if (IS_ENABLED(CONFIG_ARM64_APPLE_GL2_PPL))
+		return 0;
+
 	/* Only allow permission changes for now */
 	if (!pgattr_change_is_safe(READ_ONCE(pud_val(*pudp)),
 				   pud_val(new_pud)))
@@ -1879,6 +1902,10 @@ int pud_set_huge(pud_t *pudp, phys_addr_t phys, pgprot_t prot)
 int pmd_set_huge(pmd_t *pmdp, phys_addr_t phys, pgprot_t prot)
 {
 	pmd_t new_pmd = pfn_pmd(__phys_to_pfn(phys), mk_pmd_sect_prot(prot));
+
+	/* Keep MMIO/vmap mappings at 16 KiB granularity for GL2 MMIO protection. */
+	if (IS_ENABLED(CONFIG_ARM64_APPLE_GL2_PPL))
+		return 0;
 
 	/* Only allow permission changes for now */
 	if (!pgattr_change_is_safe(READ_ONCE(pmd_val(*pmdp)),

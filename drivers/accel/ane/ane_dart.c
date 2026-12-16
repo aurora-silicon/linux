@@ -7,6 +7,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
+#include <linux/apple_gl2_ftpm.h>
 #include <linux/iopoll.h>
 #include <linux/minmax.h>
 #include <linux/mm.h>
@@ -58,8 +59,9 @@ static int ane_dart_invalidate(struct ane_device *ane, struct ane_dart *dart)
 
 	if (dart->sid >= 32)
 		return -EINVAL;
-	writel(BIT(dart->sid), regs + DART_STREAM_SELECT);
-	writel(DART_STREAM_COMMAND_INVALIDATE, regs + DART_STREAM_COMMAND);
+	apple_gl2_ppl_mmio_write32(BIT(dart->sid), regs + DART_STREAM_SELECT);
+	apple_gl2_ppl_mmio_write32(DART_STREAM_COMMAND_INVALIDATE,
+				   regs + DART_STREAM_COMMAND);
 	ret = readl_poll_timeout(regs + DART_STREAM_COMMAND, cmd,
 				 !(cmd & DART_STREAM_COMMAND_BUSY), 1, 100);
 	if (ret)

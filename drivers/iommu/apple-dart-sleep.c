@@ -423,7 +423,7 @@ int apple_dart_sleep_power_off(struct apple_dart_sleep *sleep)
 	ret = apple_dart_sleep_tlb_idle(dart->regs);
 	if (ret)
 		goto fail;
-	writel(0xa000, dart->regs + 0x80);
+	apple_gl2_ppl_mmio_write32(0xa000, dart->regs + 0x80);
 	ret = apple_dart_sleep_tlb_idle(dart->regs) ?: apple_dart_sleep_gapf(s, false);
 	if (ret)
 		goto fail;

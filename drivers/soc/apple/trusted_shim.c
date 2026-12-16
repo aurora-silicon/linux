@@ -15,7 +15,9 @@
  * are reached through the callbacks stored below. No key material is touched.
  */
 
+#include <linux/apple_gl2_ftpm.h>
 #include <linux/errno.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/key-type.h>
@@ -108,6 +110,59 @@ static struct trusted_key_source sep_tk_source = {
 	.ops	= &sep_tk_ops,
 };
 
+static int sep_gl2_seal_key(const u8 key[32], u8 *out_blob,
+			    size_t cap, size_t *out_len)
+{
+	struct trusted_key_payload *p;
+	int ret;
+
+	if (!rs_seal)
+		return -ENODEV;
+	p = kzalloc_obj(*p, GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+	p->key_len = 32;
+	memcpy(p->key, key, 32);
+	ret = rs_seal(p, NULL);
+	if (!ret) {
+		if (p->blob_len == 0 || p->blob_len > cap) {
+			ret = -ENOSPC;
+		} else {
+			memcpy(out_blob, p->blob, p->blob_len);
+			*out_len = p->blob_len;
+		}
+	}
+	memzero_explicit(p, sizeof(*p));
+	kfree(p);
+	return ret;
+}
+
+static int sep_gl2_unseal_key(const u8 *blob, size_t blob_len, u8 out_key[32])
+{
+	struct trusted_key_payload *p;
+	int ret;
+
+	if (!rs_unseal)
+		return -ENODEV;
+	if (!blob_len || blob_len > MAX_BLOB_SIZE)
+		return -EINVAL;
+	p = kzalloc_obj(*p, GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+	p->blob_len = blob_len;
+	memcpy(p->blob, blob, blob_len);
+	ret = rs_unseal(p, NULL);
+	if (!ret) {
+		if (p->key_len != 32)
+			ret = -EINVAL;
+		else
+			memcpy(out_key, p->key, 32);
+	}
+	memzero_explicit(p, sizeof(*p));
+	kfree(p);
+	return ret;
+}
+
 /*
  * Store the callbacks, then register. They must be in place first because
  * register_trusted_key_source() calls init() synchronously.
@@ -116,16 +171,23 @@ int sep_tk_register(sep_tk_init_fn init, sep_tk_seal_fn seal,
 		       sep_tk_unseal_fn unseal, sep_tk_random_fn random,
 		       sep_tk_exit_fn exit)
 {
+	int rc;
+
 	rs_init   = init;
 	rs_seal   = seal;
 	rs_unseal = unseal;
 	rs_random = random;
 	rs_exit   = exit;
-	return register_trusted_key_source(&sep_tk_source);
+	rc = register_trusted_key_source(&sep_tk_source);
+	if (!rc)
+		apple_gl2_ftpm_register_sep_seal(sep_gl2_seal_key,
+						 sep_gl2_unseal_key);
+	return rc;
 }
 
 void sep_tk_unregister(void)
 {
+	apple_gl2_ftpm_unregister_sep_seal();
 	unregister_trusted_key_source(&sep_tk_source);
 	rs_init   = NULL;
 	rs_seal   = NULL;

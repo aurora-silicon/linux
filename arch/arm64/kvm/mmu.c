@@ -12,6 +12,7 @@
 #include <linux/sched/signal.h>
 #include <trace/events/kvm.h>
 #include <asm/acpi.h>
+#include <asm/apple_gl2_ppl.h>
 #include <asm/pgalloc.h>
 #include <asm/cacheflush.h>
 #include <asm/kvm_arm.h>
@@ -210,8 +211,11 @@ static void *stage2_memcache_zalloc_page(void *arg)
 
 	/* Allocated with __GFP_ZERO, so no need to zero */
 	virt = kvm_mmu_memory_cache_alloc(mc);
-	if (virt)
+	if (virt) {
 		kvm_account_pgtable_pages(virt, 1);
+		if (apple_gl2_ppl_pt_promote_enabled())
+			apple_gl2_ppl_s2_pt_promote(virt, PAGE_SIZE);
+	}
 	return virt;
 }
 
@@ -224,13 +228,17 @@ static void *kvm_s2_zalloc_pages_exact(size_t size)
 {
 	void *virt = kvm_host_zalloc_pages_exact(size);
 
-	if (virt)
+	if (virt) {
 		kvm_account_pgtable_pages(virt, (size >> PAGE_SHIFT));
+		if (apple_gl2_ppl_pt_promote_enabled())
+			apple_gl2_ppl_s2_pt_promote(virt, size);
+	}
 	return virt;
 }
 
 static void kvm_s2_free_pages_exact(void *virt, size_t size)
 {
+	apple_gl2_ppl_s2_pt_demote(virt, size, 0);
 	kvm_account_pgtable_pages(virt, -(size >> PAGE_SHIFT));
 	free_pages_exact(virt, size);
 }
@@ -268,8 +276,10 @@ static void kvm_s2_put_page(void *addr)
 {
 	struct page *p = virt_to_page(addr);
 	/* Dropping last refcount, the page will be freed */
-	if (page_count(p) == 1)
+	if (page_count(p) == 1) {
+		apple_gl2_ppl_s2_pt_demote(page_address(p), PAGE_SIZE, 3);
 		kvm_account_pgtable_pages(addr, -1);
+	}
 	put_page(p);
 }
 

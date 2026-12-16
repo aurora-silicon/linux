@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
+#include <linux/apple_gl2_ftpm.h>
 #include <linux/ftrace.h>
 #include <linux/percpu.h>
 #include <linux/slab.h>
@@ -7,6 +8,7 @@
 #include <linux/pgtable.h>
 #include <linux/cpuidle.h>
 #include <asm/alternative.h>
+#include <asm/apple_gl2_ppl.h>
 #include <asm/cacheflush.h>
 #include <asm/cpufeature.h>
 #include <asm/cpuidle.h>
@@ -45,6 +47,12 @@ void __init cpu_suspend_set_dbg_restorer(int (*hw_bp_restore)(unsigned int))
 void notrace __cpu_suspend_exit(void)
 {
 	unsigned int cpu = smp_processor_id();
+
+	/*
+	 * Defer re-locking GXF/VMSA until after cpu_enable_swapper_cnp() and
+	 * feature restoration finish on this freshly reset CPU.
+	 */
+	apple_gl2_set_cpu_gxf_persistent(false);
 
 	mte_suspend_exit();
 
@@ -93,6 +101,8 @@ void notrace __cpu_suspend_exit(void)
 	 */
 	if (pm_resume_via_firmware())
 		arm64_impdef_cpu_reset_restore();
+
+	apple_gl2_ppl_cpu_rearm();
 }
 
 /*

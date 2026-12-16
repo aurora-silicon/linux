@@ -11,6 +11,7 @@
 #include <linux/mm.h>
 #include <linux/sizes.h>
 
+#include <asm/apple_gl2_ppl.h>
 #include <asm/fixmap.h>
 #include <asm/kernel-pgtable.h>
 #include <asm/pgalloc.h>
@@ -37,7 +38,12 @@ static pud_t bm_pud[PTRS_PER_PUD] __bss_pgtbl __maybe_unused;
 
 static inline pte_t *fixmap_pte(unsigned long addr)
 {
-	return &bm_pte[BM_PTE_TABLE_IDX(addr)][pte_index(addr)];
+	pte_t *ptep = &bm_pte[BM_PTE_TABLE_IDX(addr)][pte_index(addr)];
+
+	if (IS_ENABLED(CONFIG_ARM64_APPLE_GL2_PPL) &&
+	    system_state >= SYSTEM_SCHEDULING)
+		return lm_alias(ptep);
+	return ptep;
 }
 
 static void __init early_fixmap_init_pte(pmd_t *pmdp, unsigned long addr)

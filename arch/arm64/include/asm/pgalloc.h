@@ -8,6 +8,7 @@
 #ifndef __ASM_PGALLOC_H
 #define __ASM_PGALLOC_H
 
+#include <asm/apple_gl2_ppl.h>
 #include <asm/pgtable-hwdef.h>
 #include <asm/processor.h>
 #include <asm/cacheflush.h>
@@ -15,6 +16,8 @@
 
 #define __HAVE_ARCH_PGD_FREE
 #define __HAVE_ARCH_PUD_FREE
+#define __HAVE_ARCH_PTE_ALLOC_ONE_KERNEL
+#define __HAVE_ARCH_PTE_FREE_KERNEL
 #ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
 #define __HAVE_ARCH_PTE_ALLOC_ONE
 #define __HAVE_ARCH_PTE_FREE
@@ -24,6 +27,24 @@
 #endif
 #include <asm-generic/pgalloc.h>
 #include <asm/user-pgalloc.h>
+
+static inline pte_t *pte_alloc_one_kernel_noprof(struct mm_struct *mm)
+{
+	pte_t *pte = __pte_alloc_one_kernel_noprof(mm);
+
+	if (pte && apple_gl2_ppl_pt_promote_enabled())
+		apple_gl2_ppl_pt_promote_alloc(pte, 4U /* GL2_PPL_TYPE_PT_L3_KERN */);
+	return pte;
+}
+#define pte_alloc_one_kernel(...)	alloc_hooks(pte_alloc_one_kernel_noprof(__VA_ARGS__))
+
+static inline void pte_free_kernel(struct mm_struct *mm, pte_t *pte)
+{
+	struct ptdesc *ptdesc = virt_to_ptdesc(pte);
+
+	apple_gl2_ppl_maybe_demote_ptdesc(ptdesc);
+	pagetable_dtor_free(ptdesc);
+}
 
 #define PGD_SIZE	(PTRS_PER_PGD * sizeof(pgd_t))
 

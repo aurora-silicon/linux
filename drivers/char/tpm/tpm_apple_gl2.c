@@ -25,6 +25,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/random.h>
 #include <linux/security.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -108,10 +109,44 @@ u64 apple_gl2_wfi_rearm_count(void)
 }
 EXPORT_SYMBOL_GPL(apple_gl2_wfi_rearm_count);
 
-/* Registered kernel-internal SEP DAK attestation callback (from apple-sep). */
+/* Registered kernel-internal SEP DAK attestation & sealing callbacks (from apple-sep). */
 static DEFINE_MUTEX(gl2_sep_cb_lock);
 static void *gl2_sep_cb_ctx;
 static apple_gl2_sep_attest_fn gl2_sep_cb_fn;
+static apple_gl2_sep_seal_fn gl2_sep_seal_fn;
+static apple_gl2_sep_unseal_fn gl2_sep_unseal_fn;
+
+#define GL2_FTPM_SEP_NVRAM_MAGIC	0x5345504eU /* "SEPN" */
+
+void apple_gl2_ftpm_register_sep_seal(apple_gl2_sep_seal_fn seal,
+				      apple_gl2_sep_unseal_fn unseal)
+{
+	mutex_lock(&gl2_sep_cb_lock);
+	gl2_sep_seal_fn = seal;
+	gl2_sep_unseal_fn = unseal;
+	mutex_unlock(&gl2_sep_cb_lock);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_register_sep_seal);
+
+void apple_gl2_ftpm_unregister_sep_seal(void)
+{
+	mutex_lock(&gl2_sep_cb_lock);
+	gl2_sep_seal_fn = NULL;
+	gl2_sep_unseal_fn = NULL;
+	mutex_unlock(&gl2_sep_cb_lock);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_unregister_sep_seal);
+
+bool apple_gl2_ftpm_sep_seal_ready(void)
+{
+	bool ready;
+
+	mutex_lock(&gl2_sep_cb_lock);
+	ready = gl2_sep_seal_fn && gl2_sep_unseal_fn;
+	mutex_unlock(&gl2_sep_cb_lock);
+	return ready;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_sep_seal_ready);
 
 bool apple_gl2_ftpm_active(void)
 {
@@ -357,6 +392,17 @@ s64 apple_gl2_call(u64 op, u64 arg0, u64 arg1, u64 arg2, u64 *out_x1)
 		if (gl2_safe_write_gxf_config(APPLE_GXF_EN) != 0) {
 			__this_cpu_write(gl2_gxf_persistent, true);
 			persistent = true;
+		} else {
+			struct gl2_ftpm_priv *priv = READ_ONCE(gl2_ftpm_global);
+
+			if (priv &&
+			    read_sysreg_s(SYS_APPLE_GXF_ENTER) !=
+			    priv->va_base + GL2_FTPM_ENTRY_OFF) {
+				write_sysreg_s(priv->va_base + GL2_FTPM_SETUP_OFF,
+					       SYS_APPLE_GXF_ENTER);
+				isb();
+				gl2_genter(0, 0, 0, 0, NULL);
+			}
 		}
 	}
 	ret = gl2_genter(op, arg0, arg1, arg2, out_x1);
@@ -650,6 +696,7 @@ static ssize_t selftest_show(struct device *dev, struct device_attribute *attr,
 		"abi_version:             %u\n"
 		"tcg_log_len:             %u\n"
 		"dma_guard:               enforced (%pa+%#zx)\n"
+		"sep_trusted_key_sealed:  %s\n"
 		"ak_id:                   %*phN\n"
 		"ak_spki:                 %s\n",
 		st->el2_read_code_blocked ? "PASS" : "FAIL",
@@ -665,6 +712,7 @@ static ssize_t selftest_show(struct device *dev, struct device_attribute *attr,
 		priv->ro->version,
 		priv->ro->tcg_log_len,
 		&priv->phys_base, (size_t)GL2_FTPM_TOTAL_SIZE,
+		apple_gl2_ftpm_sep_seal_ready() ? "ready" : "unavailable",
 		GL2_FTPM_SHA256_SIZE, priv->ro->ak_id,
 		spki_hex);
 }
@@ -916,14 +964,108 @@ static ssize_t nvram_blob_write(struct file *filp, struct kobject *kobj,
 
 	if (!READ_ONCE(priv->active))
 		return -ENODEV;
-	if (off != 0 || count < GL2_FTPM_SHA256_SIZE ||
-	    count > GL2_FTPM_MAX_TPM_BUF)
+	if (off != 0 || !count || count > GL2_FTPM_MAX_TPM_BUF)
+		return -EINVAL;
+
+	/* Hardware Apple SEP-sealed NVRAM export ("SEP" / "SEP\n" / "SEP\0") */
+	if ((count == 3 && memcmp(buf, "SEP", 3) == 0) ||
+	    (count == 4 && memcmp(buf, "SEP", 3) == 0 &&
+	     (buf[3] == '\n' || buf[3] == '\0'))) {
+		u8 wrap_key[GL2_FTPM_SHA256_SIZE];
+		u8 sep_blob[512];
+		size_t sep_len = 0;
+		apple_gl2_sep_seal_fn seal_fn;
+		int src;
+
+		mutex_lock(&gl2_sep_cb_lock);
+		seal_fn = gl2_sep_seal_fn;
+		mutex_unlock(&gl2_sep_cb_lock);
+		if (!seal_fn)
+			return -ENODEV;
+
+		get_random_bytes(wrap_key, sizeof(wrap_key));
+		src = seal_fn(wrap_key, sep_blob, sizeof(sep_blob), &sep_len);
+		if (src) {
+			memzero_explicit(wrap_key, sizeof(wrap_key));
+			return src;
+		}
+
+		mutex_lock(&priv->lock);
+		memcpy(priv->mbox->cmd_buf, wrap_key, sizeof(wrap_key));
+		memzero_explicit(wrap_key, sizeof(wrap_key));
+		rc = gl2_ftpm_call(GL2_FTPM_OP_EXPORT_NVRAM, 0, 0, 0);
+		memzero_explicit(priv->mbox->cmd_buf, sizeof(wrap_key));
+		if (rc > 0 && 8 + sep_len + (size_t)rc <= sizeof(priv->last_nvram)) {
+			__le32 magic = cpu_to_le32(GL2_FTPM_SEP_NVRAM_MAGIC);
+			__le16 slen = cpu_to_le16((u16)sep_len);
+			__le16 nlen = cpu_to_le16((u16)rc);
+
+			memcpy(priv->last_nvram + 0, &magic, 4);
+			memcpy(priv->last_nvram + 4, &slen, 2);
+			memcpy(priv->last_nvram + 6, &nlen, 2);
+			memcpy(priv->last_nvram + 8, sep_blob, sep_len);
+			memcpy(priv->last_nvram + 8 + sep_len,
+			       priv->mbox->resp_buf, (size_t)rc);
+			priv->last_nvram_len = 8 + sep_len + (size_t)rc;
+		} else {
+			priv->last_nvram_len = 0;
+			if (rc >= 0)
+				rc = -ENOSPC;
+		}
+		mutex_unlock(&priv->lock);
+		return rc >= 0 ? (ssize_t)count : (ssize_t)rc;
+	}
+
+	/* Hardware Apple SEP-sealed NVRAM import ("SEPN" || u16 sep_len || u16 nv_len || ...) */
+	if (count >= 8) {
+		__le32 magic;
+
+		memcpy(&magic, buf, 4);
+		if (le32_to_cpu(magic) == GL2_FTPM_SEP_NVRAM_MAGIC) {
+			__le16 slen_le, nlen_le;
+			size_t slen, nlen;
+			u8 wrap_key[GL2_FTPM_SHA256_SIZE];
+			apple_gl2_sep_unseal_fn unseal_fn;
+			int urc;
+
+			memcpy(&slen_le, buf + 4, 2);
+			memcpy(&nlen_le, buf + 6, 2);
+			slen = le16_to_cpu(slen_le);
+			nlen = le16_to_cpu(nlen_le);
+			if (!slen || !nlen || 8 + slen + nlen != count ||
+			    GL2_FTPM_SHA256_SIZE + nlen > GL2_FTPM_MAX_TPM_BUF)
+				return -EINVAL;
+
+			mutex_lock(&gl2_sep_cb_lock);
+			unseal_fn = gl2_sep_unseal_fn;
+			mutex_unlock(&gl2_sep_cb_lock);
+			if (!unseal_fn)
+				return -ENODEV;
+
+			urc = unseal_fn((const u8 *)buf + 8, slen, wrap_key);
+			if (urc)
+				return urc;
+
+			mutex_lock(&priv->lock);
+			memcpy(priv->mbox->cmd_buf, wrap_key, sizeof(wrap_key));
+			memzero_explicit(wrap_key, sizeof(wrap_key));
+			memcpy(priv->mbox->cmd_buf + GL2_FTPM_SHA256_SIZE,
+			       buf + 8 + slen, nlen);
+			rc = gl2_ftpm_call(GL2_FTPM_OP_IMPORT_NVRAM, nlen, 0, 0);
+			memzero_explicit(priv->mbox->cmd_buf,
+					 GL2_FTPM_SHA256_SIZE + nlen);
+			mutex_unlock(&priv->lock);
+			return rc >= 0 ? (ssize_t)count : (ssize_t)rc;
+		}
+	}
+
+	if (count < GL2_FTPM_SHA256_SIZE)
 		return -EINVAL;
 
 	mutex_lock(&priv->lock);
 	memcpy(priv->mbox->cmd_buf, buf, count);
 	if (count == GL2_FTPM_SHA256_SIZE) {
-		/* Export AEAD-wrapped NVRAM snapshot under 32-byte SEP wrap key */
+		/* Export AEAD-wrapped NVRAM snapshot under explicit 32-byte wrap key */
 		rc = gl2_ftpm_call(GL2_FTPM_OP_EXPORT_NVRAM, 0, 0, 0);
 		if (rc > 0 && (size_t)rc <= sizeof(priv->last_nvram)) {
 			memcpy(priv->last_nvram, priv->mbox->resp_buf, (size_t)rc);

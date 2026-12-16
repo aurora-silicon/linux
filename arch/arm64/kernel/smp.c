@@ -7,6 +7,7 @@
  */
 
 #include <linux/acpi.h>
+#include <linux/apple_gl2_ftpm.h>
 #include <linux/arm_sdei.h>
 #include <linux/delay.h>
 #include <linux/init.h>
@@ -39,6 +40,7 @@
 
 #include <asm/alternative.h>
 #include <asm/apple-idle.h>
+#include <asm/apple_gl2_ppl.h>
 #include <asm/atomic.h>
 #include <asm/cacheflush.h>
 #include <asm/cpu.h>
@@ -221,6 +223,12 @@ asmlinkage notrace void secondary_start_kernel(void)
 	current->active_mm = mm;
 
 	/*
+	 * Defer re-locking GXF/VMSA until check_local_cpu_capabilities() has
+	 * enabled CnP/PAN/MTE/TIDCP1 on this freshly reset secondary CPU.
+	 */
+	apple_gl2_set_cpu_gxf_persistent(false);
+
+	/*
 	 * TTBR0 is only used for the identity mapping at this stage. Make it
 	 * point to zero page to avoid speculatively fetching new entries.
 	 */
@@ -263,6 +271,8 @@ asmlinkage notrace void secondary_start_kernel(void)
 	 * the CPU migration code to notice that the CPU is online
 	 * before we continue.
 	 */
+	apple_gl2_ppl_cpu_rearm();
+
 	pr_info("CPU%u: Booted secondary processor 0x%010lx [0x%08x]\n",
 					 cpu, (unsigned long)mpidr,
 					 read_cpuid_id());

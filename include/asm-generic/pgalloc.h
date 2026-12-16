@@ -52,10 +52,12 @@ static inline pte_t *pte_alloc_one_kernel_noprof(struct mm_struct *mm)
  * @mm: the mm_struct of the current context
  * @pte: pointer to the memory containing the page table
  */
+#ifndef __HAVE_ARCH_PTE_FREE_KERNEL
 static inline void pte_free_kernel(struct mm_struct *mm, pte_t *pte)
 {
 	pagetable_dtor_free(virt_to_ptdesc(pte));
 }
+#endif
 
 /**
  * __pte_alloc_one - allocate memory for a PTE-level user page table

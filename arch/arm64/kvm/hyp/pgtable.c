@@ -8,6 +8,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <asm/apple_gl2_ppl.h>
 #include <asm/kvm_pgtable.h>
 #include <asm/stage2_pgtable.h>
 
@@ -800,8 +801,26 @@ static bool stage2_pte_is_locked(kvm_pte_t pte)
 	       KVM_INVALID_PTE_TYPE_LOCKED;
 }
 
+static void stage2_clear_pte(const struct kvm_pgtable_visit_ctx *ctx)
+{
+	if (apple_gl2_ppl_hooks_enabled()) {
+		apple_gl2_ppl_write_s2_pte(ctx->ptep, 0, (u32)ctx->level);
+		return;
+	}
+	kvm_clear_pte(ctx->ptep);
+}
+
 static bool stage2_try_set_pte(const struct kvm_pgtable_visit_ctx *ctx, kvm_pte_t new)
 {
+	if (apple_gl2_ppl_hooks_enabled()) {
+		if (!kvm_pgtable_walk_shared(ctx)) {
+			apple_gl2_ppl_write_s2_pte(ctx->ptep, new, (u32)ctx->level);
+			return true;
+		}
+		return apple_gl2_ppl_cmpxchg_s2_pte(ctx->ptep, ctx->old, new,
+						    (u32)ctx->level) == ctx->old;
+	}
+
 	if (!kvm_pgtable_walk_shared(ctx)) {
 		WRITE_ONCE(*ctx->ptep, new);
 		return true;
@@ -875,6 +894,12 @@ static void stage2_make_pte(const struct kvm_pgtable_visit_ctx *ctx, kvm_pte_t n
 	if (stage2_pte_is_counted(new))
 		mm_ops->get_page(ctx->ptep);
 
+	if (apple_gl2_ppl_hooks_enabled()) {
+		/* Pairs with lockless Stage-2 page-table walkers reading *ctx->ptep. */
+		smp_mb();
+		apple_gl2_ppl_write_s2_pte(ctx->ptep, new, (u32)ctx->level);
+		return;
+	}
 	smp_store_release(ctx->ptep, new);
 }
 
@@ -911,7 +936,7 @@ static void stage2_unmap_put_pte(const struct kvm_pgtable_visit_ctx *ctx,
 	 * for the same until the entire unmap walk is completed.
 	 */
 	if (kvm_pte_valid(ctx->old)) {
-		kvm_clear_pte(ctx->ptep);
+		stage2_clear_pte(ctx);
 
 		if (kvm_pte_table(ctx->old, ctx->level)) {
 			kvm_call_hyp(__kvm_tlb_flush_vmid_ipa, mmu, ctx->addr,
@@ -1183,7 +1208,7 @@ static int stage2_unmap_walker(const struct kvm_pgtable_visit_ctx *ctx,
 
 	if (!kvm_pte_valid(ctx->old)) {
 		if (stage2_pte_is_counted(ctx->old)) {
-			kvm_clear_pte(ctx->ptep);
+			stage2_clear_pte(ctx);
 			mm_ops->put_page(ctx->ptep);
 		}
 		return 0;
@@ -1684,7 +1709,7 @@ static int stage2_free_table_post(const struct kvm_pgtable_visit_ctx *ctx)
 	 */
 	mm_ops->put_page(ctx->ptep);
 	mm_ops->put_page(childp);
-	kvm_clear_pte(ctx->ptep);
+	stage2_clear_pte(ctx);
 	return 0;
 }
 

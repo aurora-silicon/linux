@@ -93,7 +93,7 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level)
 	map_segment(init_pg_dir, &pgdp, va_offset, __initdata_begin,
 		    __initdata_end, data_prot, false, root_level);
 	map_segment(init_pg_dir, &pgdp, va_offset, _data, _end, data_prot,
-		    true, root_level);
+		    !IS_ENABLED(CONFIG_ARM64_APPLE_GL2_PPL), root_level);
 	dsb(ishst);
 
 	idmap_cpu_replace_ttbr1((phys_addr_t)init_pg_dir);

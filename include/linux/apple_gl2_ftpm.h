@@ -22,13 +22,14 @@ struct device;
 #define GL2_FTPM_CORE_SIZE		0xb4000U
 #define GL2_FTPM_TOTAL_SIZE		GL2_FTPM_CORE_SIZE
 #define GL2_PPL_TABLE_OFF		GL2_FTPM_CORE_SIZE
-#define GL2_PPL_TABLE_MAX_SIZE		0x400000U
-#define GL2_PPL_WRC_MAX_SIZE		0x1000000U
-#define GL2_PPL_META_MAX_SIZE		0x1400000U
-#define GL2_PPL_MAX_PAGES		0x800000U
+#define GL2_PPL_TABLE_MAX_SIZE		0x1000000U
+#define GL2_PPL_WRC_MAX_SIZE		0x4000000U
+#define GL2_PPL_L2_WRC_MAX_SIZE		0x8000U
+#define GL2_PPL_META_MAX_SIZE		0x5008000U
+#define GL2_PPL_MAX_PAGES		0x2000000U
 
-#define GL2_FTPM_MAX_CPUS		32U
-#define GL2_FTPM_CPU_STACK_SIZE		0x4000U
+#define GL2_FTPM_MAX_CPUS		64U
+#define GL2_FTPM_CPU_STACK_SIZE		0x2000U
 
 #define GL2_FTPM_SETUP_OFF		0x0000U
 #define GL2_FTPM_ENTRY_OFF		0x0200U
@@ -89,6 +90,11 @@ struct device;
 #define GL2_PPL_OP_DMA_CHECK_PA		36ULL
 #define GL2_PPL_OP_LOAD_STAGE2		37ULL
 #define GL2_PPL_OP_WRITE_HCRX		38ULL
+#define GL2_PPL_OP_WRITE_S2_PTE		39ULL
+#define GL2_PPL_OP_CMPXCHG_S2_PTE	40ULL
+#define GL2_PPL_OP_MMIO_WRITE32		41ULL
+#define GL2_PPL_OP_LOCK_MMIO_VA		42ULL
+#define GL2_PPL_OP_S2_PT_DEMOTE		43ULL
 
 #define GL2_PPL_SWITCH_MM_KEEP_TG0	(~0ULL)
 
@@ -97,10 +103,13 @@ struct device;
 #define GL2_PPL_TYPE_PT_L0		1U
 #define GL2_PPL_TYPE_PT_L1		2U
 #define GL2_PPL_TYPE_PT_L2		3U
-#define GL2_PPL_TYPE_PT_L3		4U
+#define GL2_PPL_TYPE_PT_L3_KERN		4U
+#define GL2_PPL_TYPE_PT_L3		GL2_PPL_TYPE_PT_L3_KERN
+#define GL2_PPL_TYPE_PT_L3_USER		5U
 #define GL2_PPL_TYPE_PRIVATE		6U
 #define GL2_PPL_TYPE_RO_VIEW		7U
 #define GL2_PPL_TYPE_MAILBOX		8U
+#define GL2_PPL_TYPE_S2_PT		9U
 #define GL2_PPL_TYPE_RESERVED		15U
 
 #define GL2_PPL_MMIO_KIND_DART		1U
@@ -109,6 +118,9 @@ struct device;
 #define GL2_PPL_MMIO_KIND_GPU_UAT	4U
 #define GL2_PPL_MMIO_FLAG_ALLOW_RO	(1U << 0)
 #define GL2_PPL_MMIO_FLAG_DMA_GUARD	(1U << 1)
+#define GL2_PPL_MMIO_FLAG_GL2_MEDIATED	(1U << 2)
+#define GL2_PPL_MMIO_FLAG_DART_T8110	(1U << 3)
+#define GL2_PPL_MMIO_FLAG_SART_V4	(1U << 3)
 
 #define GL2_PPL_REG_GXF_CONFIG		0ULL
 #define GL2_PPL_REG_VMSA_LOCK		1ULL
@@ -164,6 +176,12 @@ struct gl2_ftpm_ro_view {
 	u64 ppl_trap_count;
 	u64 ppl_last_trap_esr;
 	u64 ppl_last_trap_elr;
+	u64 ppl_mmio_writes;
+	u64 ppl_mmio_rejected;
+	u64 ppl_s2_pte_writes;
+	u64 ppl_s2_pte_rejected;
+	u32 ppl_s2_pt_pages;
+	u32 ppl_mmio_locked_pages;
 };
 
 struct gl2_ftpm_mailbox {
@@ -214,6 +232,10 @@ struct gl2_ftpm_sealed_hdr {
 typedef int (*apple_gl2_sep_attest_fn)(void *ctx, const u8 digest[32],
 				       u8 *out_der, size_t cap,
 				       size_t *out_len);
+typedef int (*apple_gl2_sep_seal_fn)(const u8 key[32], u8 *out_blob,
+				     size_t cap, size_t *out_len);
+typedef int (*apple_gl2_sep_unseal_fn)(const u8 *blob, size_t blob_len,
+				       u8 out_key[32]);
 
 #if IS_ENABLED(CONFIG_TCG_APPLE_GL2_FTPM)
 bool apple_gl2_ftpm_active(void);
@@ -229,6 +251,10 @@ void apple_gl2_ftpm_register_sep_attest(void *ctx, apple_gl2_sep_attest_fn fn);
 void apple_gl2_ftpm_unregister_sep_attest(void *ctx);
 int apple_gl2_ftpm_sep_attest_dak(const u8 digest[32], u8 *out_der,
 				  size_t cap, size_t *out_len);
+void apple_gl2_ftpm_register_sep_seal(apple_gl2_sep_seal_fn seal,
+				      apple_gl2_sep_unseal_fn unseal);
+void apple_gl2_ftpm_unregister_sep_seal(void);
+bool apple_gl2_ftpm_sep_seal_ready(void);
 int apple_gl2_ftpm_copy_tcg_log(struct device *dev, void **buf_out,
 				size_t *len_out);
 void apple_gl2_ftpm_wfi_rearm(void);
@@ -267,6 +293,12 @@ static inline int apple_gl2_ftpm_sep_attest_dak(const u8 digest[32],
 {
 	return -ENODEV;
 }
+static inline void apple_gl2_ftpm_register_sep_seal(apple_gl2_sep_seal_fn seal,
+						    apple_gl2_sep_unseal_fn unseal)
+{
+}
+static inline void apple_gl2_ftpm_unregister_sep_seal(void) {}
+static inline bool apple_gl2_ftpm_sep_seal_ready(void) { return false; }
 static inline int apple_gl2_ftpm_copy_tcg_log(struct device *dev,
 					      void **buf_out, size_t *len_out)
 {
@@ -279,9 +311,15 @@ static inline u64 apple_gl2_wfi_rearm_count(void) { return 0; }
 #ifdef CONFIG_ARM64_APPLE_GL2_PPL
 u64 apple_gl2_ppl_get_target_gxf_lock(void);
 u64 apple_gl2_ppl_get_target_vmsa_lock(void);
+void apple_gl2_ppl_boot_lockdown(void);
+void apple_gl2_ppl_track_mmio_va(void __iomem *va, size_t size);
+void apple_gl2_ppl_mmio_write32(u32 val, void __iomem *addr);
 #else
 static inline u64 apple_gl2_ppl_get_target_gxf_lock(void) { return 0; }
 static inline u64 apple_gl2_ppl_get_target_vmsa_lock(void) { return 0; }
+static inline void apple_gl2_ppl_boot_lockdown(void) {}
+static inline void apple_gl2_ppl_track_mmio_va(void __iomem *va, size_t size) {}
+static inline void apple_gl2_ppl_mmio_write32(u32 val, void __iomem *addr) {}
 #endif
 
 #endif /* _LINUX_APPLE_GL2_FTPM_H */

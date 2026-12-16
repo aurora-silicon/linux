@@ -2,6 +2,7 @@
 /* Shared firmware backend. H17 is the first measured cold power provider. */
 #include <crypto/sha2.h>
 #include <drm/drm_mm.h>
+#include <linux/apple_gl2_ftpm.h>
 #include <linux/crash_dump.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
@@ -256,6 +257,12 @@ static u64 ane_rd64(struct ane_fw_backend *b, const void __iomem *a)
 {
 	ane_fw_trace(b, 'R', a, 0);
 	return readq(a);
+}
+
+static void ane_dart_wr32(struct ane_fw_backend *b, u32 value, void __iomem *a)
+{
+	ane_fw_trace(b, 'w', a, value);
+	apple_gl2_ppl_mmio_write32(value, a);
 }
 
 static void ane_wr32(struct ane_fw_backend *b, u32 value, void __iomem *a)
@@ -1128,22 +1135,22 @@ static void ane_fw_dart_deactivate(struct ane_fw_backend *b)
 		void __iomem *dart = b->dart[i];
 		u32 enabled;
 
-		ane_wr32(b, U32_MAX, dart + 0x4060);
+		ane_dart_wr32(b, U32_MAX, dart + 0x4060);
 		ane_rd32(b, dart + 0x4060);
 		ane_rd32(b, dart + 0x4000);
-		ane_wr32(b, 0, dart + 0x4000);
-		ane_wr32(b, U32_MAX, dart + 0x704);
+		ane_dart_wr32(b, 0, dart + 0x4000);
+		ane_dart_wr32(b, U32_MAX, dart + 0x704);
 		ane_rd32(b, dart + 0x704);
 		enabled = ane_rd32(b, dart + 0xc00);
 		for (unsigned int bit = 0; bit < 16; bit++) {
 			if (!(enabled & BIT(bit)) && bit != 11 && bit != 15)
 				continue;
-			ane_wr32(b, BIT(bit), dart + 0xc20);
+			ane_dart_wr32(b, BIT(bit), dart + 0xc20);
 			ane_rd32(b, dart + 0xc20);
 		}
 		/* Flush all: V2 | STT, as macOS writes it. */
 		for (unsigned int j = 0; j < darts; j++)
-			ane_wr32(b, 0xa000, b->dart[j] + 0x80);
+			ane_dart_wr32(b, 0xa000, b->dart[j] + 0x80);
 		for (unsigned int j = 0; j < darts; j++)
 			ane_rd32(b, b->dart[j] + 0x80);
 	}

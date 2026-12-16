@@ -130,8 +130,8 @@ static void sart0_set_entry(struct apple_sart *sart, int index, u8 flags,
 	cfg = FIELD_PREP(APPLE_SART0_CONFIG_FLAGS, flags);
 	cfg |= FIELD_PREP(APPLE_SART0_CONFIG_SIZE, size_shifted);
 
-	writel(paddr_shifted, sart->regs + APPLE_SART0_PADDR(index));
-	writel(cfg, sart->regs + APPLE_SART0_CONFIG(index));
+	apple_gl2_ppl_mmio_write32(paddr_shifted, sart->regs + APPLE_SART0_PADDR(index));
+	apple_gl2_ppl_mmio_write32(cfg, sart->regs + APPLE_SART0_CONFIG(index));
 }
 
 static struct apple_sart_ops sart_ops_v0 = {
@@ -163,8 +163,8 @@ static void sart2_set_entry(struct apple_sart *sart, int index, u8 flags,
 	cfg = FIELD_PREP(APPLE_SART2_CONFIG_FLAGS, flags);
 	cfg |= FIELD_PREP(APPLE_SART2_CONFIG_SIZE, size_shifted);
 
-	writel(paddr_shifted, sart->regs + APPLE_SART2_PADDR(index));
-	writel(cfg, sart->regs + APPLE_SART2_CONFIG(index));
+	apple_gl2_ppl_mmio_write32(paddr_shifted, sart->regs + APPLE_SART2_PADDR(index));
+	apple_gl2_ppl_mmio_write32(cfg, sart->regs + APPLE_SART2_CONFIG(index));
 }
 
 static struct apple_sart_ops sart_ops_v2 = {
@@ -190,9 +190,9 @@ static void sart3_get_entry(struct apple_sart *sart, int index, u8 *flags,
 static void sart3_set_entry(struct apple_sart *sart, int index, u8 flags,
 			    phys_addr_t paddr_shifted, size_t size_shifted)
 {
-	writel(paddr_shifted, sart->regs + sart->ops->paddr_reg + 4 * index);
-	writel(size_shifted, sart->regs + sart->ops->size_reg + 4 * index);
-	writel(flags, sart->regs + APPLE_SART3_CONFIG(index));
+	apple_gl2_ppl_mmio_write32(paddr_shifted, sart->regs + sart->ops->paddr_reg + 4 * index);
+	apple_gl2_ppl_mmio_write32(size_shifted, sart->regs + sart->ops->size_reg + 4 * index);
+	apple_gl2_ppl_mmio_write32(flags, sart->regs + APPLE_SART3_CONFIG(index));
 }
 
 static struct apple_sart_ops sart_ops_v3 = {
@@ -223,6 +223,8 @@ static int apple_sart_probe(struct platform_device *pdev)
 	struct apple_sart *sart;
 	struct device *dev = &pdev->dev;
 
+	struct resource *res;
+
 	sart = devm_kzalloc(dev, sizeof(*sart), GFP_KERNEL);
 	if (!sart)
 		return -ENOMEM;
@@ -233,9 +235,10 @@ static int apple_sart_probe(struct platform_device *pdev)
 		return -EINVAL;
 	spin_lock_init(&sart->lock);
 
-	sart->regs = devm_platform_ioremap_resource(pdev, 0);
+	sart->regs = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(sart->regs))
 		return PTR_ERR(sart->regs);
+	apple_gl2_ppl_track_mmio_va(sart->regs, resource_size(res));
 
 	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
 		u8 flags;
@@ -655,11 +658,12 @@ int apple_sart_replay(struct apple_sart *sart)
 
 		if (!apple_sart_wake_writes(sart, i))
 			continue;
-		writel(sart->saved[i].flags, sart->regs + APPLE_SART3_CONFIG(i));
-		writel(sart->saved[i].paddr >> APPLE_SART3_PADDR_SHIFT,
-		       sart->regs + sart->ops->paddr_reg + 4 * i);
-		writel(sart->saved[i].size >> APPLE_SART3_SIZE_SHIFT,
-		       sart->regs + sart->ops->size_reg + 4 * i);
+		apple_gl2_ppl_mmio_write32(sart->saved[i].flags,
+					   sart->regs + APPLE_SART3_CONFIG(i));
+		apple_gl2_ppl_mmio_write32(sart->saved[i].paddr >> APPLE_SART3_PADDR_SHIFT,
+					   sart->regs + sart->ops->paddr_reg + 4 * i);
+		apple_gl2_ppl_mmio_write32(sart->saved[i].size >> APPLE_SART3_SIZE_SHIFT,
+					   sart->regs + sart->ops->size_reg + 4 * i);
 		sart->ops->get_entry(sart, i, &flags, &paddr, &size);
 		if (flags == sart->saved[i].flags && paddr == sart->saved[i].paddr &&
 		    size == sart->saved[i].size)

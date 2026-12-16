@@ -29,7 +29,7 @@ static inline pgtable_t pte_alloc_one_noprof(struct mm_struct *mm)
 		return arm64_user_pt_alloc_granule(mm, USER4K_PT_PTE, mm_page_shift(mm));
 	pte = __pte_alloc_one_noprof(mm, GFP_PGTABLE_USER);
 	if (pte && apple_gl2_ppl_pt_promote_enabled())
-		apple_gl2_ppl_pt_promote_alloc(pte, 4U /* GL2_PPL_TYPE_PT_L3 */);
+		apple_gl2_ppl_pt_promote_alloc(pte, 5U /* GL2_PPL_TYPE_PT_L3_USER */);
 	return pte;
 }
 #define pte_alloc_one(...) alloc_hooks(pte_alloc_one_noprof(__VA_ARGS__))

@@ -16,12 +16,17 @@ struct ptdesc;
 DECLARE_STATIC_KEY_FALSE(apple_gl2_ppl_active);
 DECLARE_STATIC_KEY_FALSE(apple_gl2_gxf_locked);
 DECLARE_STATIC_KEY_FALSE(apple_gl2_ppl_pt_promote_active);
+DECLARE_STATIC_KEY_FALSE(apple_gl2_ppl_mmio_locked);
 extern u32 apple_gl2_gxf_locked_flag;
 extern atomic64_t apple_gl2_ppl_last_el2_esr;
 
 void __apple_gl2_ppl_write_entry(u64 *entryp, u64 val, u32 level);
 u64 __apple_gl2_ppl_cmpxchg_entry(u64 *entryp, u64 old_val, u64 new_val);
 u64 __apple_gl2_ppl_xchg_entry(u64 *entryp, u64 new_val);
+void apple_gl2_ppl_write_s2_pte(u64 *entryp, u64 val, u32 level);
+u64 apple_gl2_ppl_cmpxchg_s2_pte(u64 *entryp, u64 old_val, u64 new_val, u32 level);
+void apple_gl2_ppl_s2_pt_promote(void *table, size_t size);
+void apple_gl2_ppl_s2_pt_demote(void *table, size_t size, u32 level);
 
 void apple_gl2_ppl_set_ttbr0(u64 val);
 void apple_gl2_ppl_set_tcr(u64 clear_mask, u64 set_val);
@@ -32,6 +37,7 @@ void apple_gl2_ppl_write_hcrx(u64 val);
 void apple_gl2_ppl_switch_mm(u64 reserved_ttbr0, u64 new_ttbr0, u64 tg0_or_keep);
 void apple_gl2_ppl_pt_promote_alloc(void *table, u32 pt_type);
 void apple_gl2_ppl_maybe_demote_ptdesc(struct ptdesc *pt);
+void apple_gl2_ppl_maybe_demote_va(void *table);
 
 static __always_inline bool apple_gl2_ppl_hooks_enabled(void)
 {
@@ -46,6 +52,11 @@ static __always_inline bool apple_gl2_gxf_lock_active(void)
 static __always_inline bool apple_gl2_ppl_pt_promote_enabled(void)
 {
 	return static_branch_unlikely(&apple_gl2_ppl_pt_promote_active);
+}
+
+static __always_inline bool apple_gl2_ppl_mmio_lock_active(void)
+{
+	return static_branch_unlikely(&apple_gl2_ppl_mmio_locked);
 }
 
 int apple_gl2_ppl_init(void);
@@ -64,12 +75,21 @@ struct ptdesc;
 static __always_inline bool apple_gl2_ppl_hooks_enabled(void) { return false; }
 static __always_inline bool apple_gl2_gxf_lock_active(void) { return false; }
 static __always_inline bool apple_gl2_ppl_pt_promote_enabled(void) { return false; }
+static __always_inline bool apple_gl2_ppl_mmio_lock_active(void) { return false; }
 static inline void __apple_gl2_ppl_write_entry(u64 *entryp, u64 val, u32 level) {}
 static inline u64 __apple_gl2_ppl_cmpxchg_entry(u64 *entryp, u64 old_val, u64 new_val)
 {
 	return old_val;
 }
 static inline u64 __apple_gl2_ppl_xchg_entry(u64 *entryp, u64 new_val) { return 0; }
+static inline void apple_gl2_ppl_write_s2_pte(u64 *entryp, u64 val, u32 level) {}
+static inline u64 apple_gl2_ppl_cmpxchg_s2_pte(u64 *entryp, u64 old_val,
+					       u64 new_val, u32 level)
+{
+	return old_val;
+}
+static inline void apple_gl2_ppl_s2_pt_promote(void *table, size_t size) {}
+static inline void apple_gl2_ppl_s2_pt_demote(void *table, size_t size, u32 level) {}
 static inline void apple_gl2_ppl_set_ttbr0(u64 val) {}
 static inline void apple_gl2_ppl_set_tcr(u64 clear_mask, u64 set_val) {}
 static inline void apple_gl2_ppl_set_sctlr(u64 clear_mask, u64 set_val) {}
@@ -80,6 +100,7 @@ static inline void apple_gl2_ppl_switch_mm(u64 reserved_ttbr0, u64 new_ttbr0,
 					   u64 tg0_or_keep) {}
 static inline void apple_gl2_ppl_pt_promote_alloc(void *table, u32 pt_type) {}
 static inline void apple_gl2_ppl_maybe_demote_ptdesc(struct ptdesc *pt) {}
+static inline void apple_gl2_ppl_maybe_demote_va(void *table) {}
 static inline int apple_gl2_ppl_init(void) { return 0; }
 static inline void apple_gl2_ppl_cpu_rearm(void) {}
 static inline int apple_gl2_ppl_pt_promote(unsigned long linear_va, u32 pt_type)
