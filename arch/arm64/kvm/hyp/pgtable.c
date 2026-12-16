@@ -800,6 +800,23 @@ static bool stage2_pte_is_locked(kvm_pte_t pte)
 	       KVM_INVALID_PTE_TYPE_LOCKED;
 }
 
+static void stage2_clear_pte(const struct kvm_pgtable_visit_ctx *ctx)
+{
+	kvm_clear_pte(ctx->ptep);
+}
+
+static void *stage2_alloc_table_page(struct kvm_pgtable_mm_ops *mm_ops,
+				     void *mc, s8 level)
+{
+	return mm_ops->zalloc_page(mc);
+}
+
+static void stage2_free_table_page(struct kvm_pgtable_mm_ops *mm_ops,
+				   void *table, s8 level)
+{
+	mm_ops->put_page(table);
+}
+
 static bool stage2_try_set_pte(const struct kvm_pgtable_visit_ctx *ctx, kvm_pte_t new)
 {
 	if (!kvm_pgtable_walk_shared(ctx)) {
@@ -911,7 +928,7 @@ static void stage2_unmap_put_pte(const struct kvm_pgtable_visit_ctx *ctx,
 	 * for the same until the entire unmap walk is completed.
 	 */
 	if (kvm_pte_valid(ctx->old)) {
-		kvm_clear_pte(ctx->ptep);
+		stage2_clear_pte(ctx);
 
 		if (kvm_pte_table(ctx->old, ctx->level)) {
 			kvm_call_hyp(__kvm_tlb_flush_vmid_ipa, mmu, ctx->addr,
@@ -972,6 +989,37 @@ static bool stage2_leaf_mapping_allowed(const struct kvm_pgtable_visit_ctx *ctx,
 	return kvm_block_mapping_supported(ctx, phys);
 }
 
+static void stage2_map_cmo(const struct kvm_pgtable_visit_ctx *ctx,
+			   struct kvm_pgtable *pgt, kvm_pte_t new, u64 granule)
+{
+	struct kvm_pgtable_mm_ops *mm_ops = ctx->mm_ops;
+
+	/* Perform CMOs before installation of the guest stage-2 PTE */
+	if (!kvm_pgtable_walk_skip_cmo(ctx) && mm_ops->dcache_clean_inval_poc &&
+	    stage2_pte_cacheable(pgt, new))
+		mm_ops->dcache_clean_inval_poc(kvm_pte_follow(new, mm_ops),
+					       granule);
+
+	if (!kvm_pgtable_walk_skip_cmo(ctx) && mm_ops->icache_inval_pou &&
+	    stage2_pte_executable(new))
+		mm_ops->icache_inval_pou(kvm_pte_follow(new, mm_ops), granule);
+}
+
+static __always_inline bool
+stage2_try_replace_pte(const struct kvm_pgtable_visit_ctx *ctx,
+		       struct kvm_s2_mmu *mmu, kvm_pte_t new,
+		       bool do_cmo, struct kvm_pgtable *pgt, u64 granule)
+{
+	if (!stage2_try_break_pte(ctx, mmu))
+		return false;
+
+	if (do_cmo)
+		stage2_map_cmo(ctx, pgt, new, granule);
+
+	stage2_make_pte(ctx, new);
+	return true;
+}
+
 static int stage2_map_walker_try_leaf(const struct kvm_pgtable_visit_ctx *ctx,
 				      struct stage2_map_data *data)
 {
@@ -1013,20 +1061,8 @@ static int stage2_map_walker_try_leaf(const struct kvm_pgtable_visit_ctx *ctx,
 		return 0;
 	}
 
-	if (!stage2_try_break_pte(ctx, data->mmu))
+	if (!stage2_try_replace_pte(ctx, data->mmu, new, true, pgt, granule))
 		return -EAGAIN;
-
-	/* Perform CMOs before installation of the guest stage-2 PTE */
-	if (!kvm_pgtable_walk_skip_cmo(ctx) && mm_ops->dcache_clean_inval_poc &&
-	    stage2_pte_cacheable(pgt, new))
-		mm_ops->dcache_clean_inval_poc(kvm_pte_follow(new, mm_ops),
-					       granule);
-
-	if (!kvm_pgtable_walk_skip_cmo(ctx) && mm_ops->icache_inval_pou &&
-	    stage2_pte_executable(new))
-		mm_ops->icache_inval_pou(kvm_pte_follow(new, mm_ops), granule);
-
-	stage2_make_pte(ctx, new);
 
 	return 0;
 }
@@ -1066,14 +1102,10 @@ static int stage2_map_walk_leaf(const struct kvm_pgtable_visit_ctx *ctx,
 	if (!data->memcache)
 		return -ENOMEM;
 
-	childp = mm_ops->zalloc_page(data->memcache);
+	childp = stage2_alloc_table_page(mm_ops, data->memcache,
+					 ctx->level + 1);
 	if (!childp)
 		return -ENOMEM;
-
-	if (!stage2_try_break_pte(ctx, data->mmu)) {
-		mm_ops->put_page(childp);
-		return -EAGAIN;
-	}
 
 	/*
 	 * If we've run into an existing block mapping then replace it with
@@ -1081,7 +1113,10 @@ static int stage2_map_walk_leaf(const struct kvm_pgtable_visit_ctx *ctx,
 	 * will be mapped lazily.
 	 */
 	new = kvm_init_table_pte(childp, mm_ops);
-	stage2_make_pte(ctx, new);
+	if (!stage2_try_replace_pte(ctx, data->mmu, new, false, NULL, 0)) {
+		stage2_free_table_page(mm_ops, childp, ctx->level + 1);
+		return -EAGAIN;
+	}
 
 	return 0;
 }
@@ -1183,7 +1218,7 @@ static int stage2_unmap_walker(const struct kvm_pgtable_visit_ctx *ctx,
 
 	if (!kvm_pte_valid(ctx->old)) {
 		if (stage2_pte_is_counted(ctx->old)) {
-			kvm_clear_pte(ctx->ptep);
+			stage2_clear_pte(ctx);
 			mm_ops->put_page(ctx->ptep);
 		}
 		return 0;
@@ -1210,7 +1245,7 @@ static int stage2_unmap_walker(const struct kvm_pgtable_visit_ctx *ctx,
 					       kvm_granule_size(ctx->level));
 
 	if (childp)
-		mm_ops->put_page(childp);
+		stage2_free_table_page(mm_ops, childp, ctx->level + 1);
 
 	return 0;
 }
@@ -1485,7 +1520,7 @@ kvm_pte_t *kvm_pgtable_stage2_create_unlinked(struct kvm_pgtable *pgt,
 	if (ret)
 		return ERR_PTR(ret);
 
-	pgtable = mm_ops->zalloc_page(mc);
+	pgtable = stage2_alloc_table_page(mm_ops, mc, level + 1);
 	if (!pgtable)
 		return ERR_PTR(-ENOMEM);
 
@@ -1595,18 +1630,16 @@ static int stage2_split_walker(const struct kvm_pgtable_visit_ctx *ctx,
 	if (IS_ERR(childp))
 		return PTR_ERR(childp);
 
-	if (!stage2_try_break_pte(ctx, mmu)) {
-		kvm_pgtable_stage2_free_unlinked(mm_ops, childp, level);
-		return -EAGAIN;
-	}
-
 	/*
 	 * Note, the contents of the page table are guaranteed to be made
 	 * visible before the new PTE is assigned because stage2_make_pte()
 	 * writes the PTE using smp_store_release().
 	 */
 	new = kvm_init_table_pte(childp, mm_ops);
-	stage2_make_pte(ctx, new);
+	if (!stage2_try_replace_pte(ctx, mmu, new, false, NULL, 0)) {
+		kvm_pgtable_stage2_free_unlinked(mm_ops, childp, level);
+		return -EAGAIN;
+	}
 	return 0;
 }
 
@@ -1679,12 +1712,12 @@ static int stage2_free_table_post(const struct kvm_pgtable_visit_ctx *ctx)
 		return 0;
 
 	/*
-	 * Drop references and clear the now stale PTE to avoid rewalking the
-	 * freed page table.
+	 * Clear the now stale PTE to avoid rewalking the freed page table,
+	 * then drop references on both the parent and child table pages.
 	 */
+	stage2_clear_pte(ctx);
 	mm_ops->put_page(ctx->ptep);
-	mm_ops->put_page(childp);
-	kvm_clear_pte(ctx->ptep);
+	stage2_free_table_page(mm_ops, childp, ctx->level + 1);
 	return 0;
 }
 
@@ -1759,5 +1792,5 @@ void kvm_pgtable_stage2_free_unlinked(struct kvm_pgtable_mm_ops *mm_ops, void *p
 	WARN_ON(__kvm_pgtable_walk(&data, mm_ops, ptep, level + 1));
 
 	WARN_ON(mm_ops->page_count(pgtable) != 1);
-	mm_ops->put_page(pgtable);
+	stage2_free_table_page(mm_ops, pgtable, level + 1);
 }
