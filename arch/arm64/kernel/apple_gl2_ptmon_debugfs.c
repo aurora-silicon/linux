@@ -202,6 +202,13 @@ static int ptmon_info_show(struct seq_file *m, void *v)
 				   br->mon_err, br->mon_op,
 				   ptmon_op_name_for_code(br->mon_op),
 				   br->mon_arg0, br->mon_arg1);
+		if (br->has_adopt_diag)
+			seq_printf(m, "refused.adopt: reason=%u(%s) level=%u rule=%u pa=%#llx va=%#llx insn=%#08x pte=%#llx\n",
+				   br->adopt_reason,
+				   apple_gl2_ptmon_adopt_reason_name(br->adopt_reason),
+				   br->adopt_level, br->adopt_rule,
+				   br->adopt_pa, br->adopt_va,
+				   br->adopt_insn, br->adopt_pte);
 	}
 	seq_printf(m, "mode: %s (%u)\n", ptmon_mode_str(mode), mode);
 	seq_printf(m, "abi_version: %u.%u (%#08x)\n",

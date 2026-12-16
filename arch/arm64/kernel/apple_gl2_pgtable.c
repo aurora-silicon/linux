@@ -26,6 +26,7 @@
 #include <linux/vmalloc.h>
 
 #include <asm/apple_gl2_ptmon.h>
+#include <asm/apple_sprr.h>
 #include <asm/barrier.h>
 #include <asm/fixmap.h>
 #include <asm/memory.h>
@@ -73,12 +74,18 @@ static inline unsigned int ptmon_level_entries(int lvl, int root_lvl)
 	return 1U << bits;
 }
 
-static bool ptmon_swapper_find_l3(unsigned long va, phys_addr_t *l3_pa_out,
-				  unsigned int *idx_out, ptval_t *pte_out)
+static bool ptmon_swapper_find_l3_slot(unsigned long va,
+				       phys_addr_t *l3_pa_out,
+				       unsigned int *idx_out,
+				       ptval_t *pte_out)
 {
 	int root_lvl = arm64_pgtable_root_level();
 	phys_addr_t tbl_pa = __pa_symbol(swapper_pg_dir);
 	int lvl;
+
+	if (root_lvl < ARM64_PGTABLE_LEVEL_L0 ||
+	    root_lvl > ARM64_PGTABLE_LEVEL_L2)
+		return false;
 
 	for (lvl = root_lvl; lvl <= ARM64_PGTABLE_LEVEL_L3; lvl++) {
 		unsigned int shift = PAGE_SHIFT + (3 - lvl) * PTDESC_TABLE_SHIFT;
@@ -87,12 +94,7 @@ static bool ptmon_swapper_find_l3(unsigned long va, phys_addr_t *l3_pa_out,
 		ptval_t *tbl = ptmon_pa_to_kptr(tbl_pa);
 		ptval_t entry = READ_ONCE(tbl[idx]);
 
-		if (!(entry & PTE_VALID))
-			return false;
-
 		if (lvl == ARM64_PGTABLE_LEVEL_L3) {
-			if ((entry & PTE_TYPE_MASK) != PTE_TYPE_PAGE)
-				return false;
 			if (l3_pa_out)
 				*l3_pa_out = tbl_pa;
 			if (idx_out)
@@ -102,12 +104,27 @@ static bool ptmon_swapper_find_l3(unsigned long va, phys_addr_t *l3_pa_out,
 			return true;
 		}
 
-		if ((entry & PTE_TYPE_MASK) != PMD_TYPE_TABLE)
+		if (!(entry & PTE_VALID) ||
+		    (entry & PTE_TYPE_MASK) != PMD_TYPE_TABLE)
 			return false;
 		tbl_pa = __pte_to_phys(__pte(entry));
 	}
 
 	return false;
+}
+
+static bool ptmon_swapper_find_l3(unsigned long va, phys_addr_t *l3_pa_out,
+				  unsigned int *idx_out, ptval_t *pte_out)
+{
+	ptval_t pte = 0;
+
+	if (!ptmon_swapper_find_l3_slot(va, l3_pa_out, idx_out, &pte))
+		return false;
+	if (!(pte & PTE_VALID) || (pte & PTE_TYPE_MASK) != PTE_TYPE_PAGE)
+		return false;
+	if (pte_out)
+		*pte_out = pte;
+	return true;
 }
 
 static unsigned int ptmon_slot_to_table_pa_idx(const ptval_t *slot,
@@ -1275,47 +1292,390 @@ static struct arm64_text_protect_ops apple_gl2_text_protect_ops __ro_after_init 
 	.check_exec_phys	= ptmon_tp_check_exec_phys,
 };
 
-/* --- Pre-ADOPT swapper_pg_dir RO preparation (CPU 0, IRQs masked) --- */
+/* --- Pre-ADOPT swapper_pg_dir audit, RO prep, and unconditional undo --- */
+
+#define PTMON_TABLE_FORBID_MASK	(GENMASK_ULL(63, 59) | GENMASK_ULL(49, 48))
+
+struct ptmon_fixmap_pair {
+	enum fixed_addresses work_slot;
+	enum fixed_addresses teardown_slot;
+	phys_addr_t shared_l3_pa;
+	unsigned int work_idx;
+	unsigned int teardown_idx;
+	phys_addr_t kimg_l3_pa;
+	unsigned int kimg_idx;
+	ptval_t kimg_orig_pte;
+	unsigned int distinct_l3;
+};
 
 struct ptmon_fix_ro_ctx {
+	enum fixed_addresses work_slot;
 	phys_addr_t cached_l3_pa;
-	phys_addr_t bm_pte_pa;
+	phys_addr_t shared_l3_pa;
 	unsigned long tables_marked;
 	unsigned long exec_aliases_marked;
 	unsigned long nx_pages_marked;
 };
 
-static void __ptmon_init ptmon_fix_update_l3(struct ptmon_fix_ro_ctx *ctx,
-				       phys_addr_t l3_pa, unsigned int idx,
-				       ptval_t clear_bits, ptval_t set_bits)
+static bool __ptmon_init ptmon_va_in_range(unsigned long va,
+					   const void *start, const void *end)
 {
-	pte_t *fix_pte = (pte_t *)__fix_to_virt(FIX_PTE);
+	return va >= (unsigned long)start && va < (unsigned long)end;
+}
+
+static bool __ptmon_init ptmon_va_in_pre_adopt_nx(unsigned long va)
+{
+	return ptmon_va_in_range(va, __unmediated_text_start,
+				 __unmediated_text_end) ||
+	       ptmon_va_in_range(va, __hyp_text_start, __hyp_text_end) ||
+	       ptmon_va_in_range(va, __cpuinit_text_start,
+				 __cpuinit_text_end) ||
+	       ptmon_va_in_range(va, __init_boot_text_start,
+				 __init_boot_text_end);
+}
+
+/*
+ * Find two idle fixmap slots in {FIX_PTE..FIX_PGD} that share a single L3
+ * table page. Even when the five page-table fixmap slots straddle a PMD_SIZE
+ * boundary across two bm_pte[] L3 tables, at least three of the five slots
+ * live in one L3 table, so an idle same-L3 pair exists while every other
+ * bm_pte[] L3 table is marked RO normally during the swapper walk.
+ */
+static int __ptmon_init ptmon_find_fixmap_pair(struct ptmon_fixmap_pair *fp)
+{
+	static const enum fixed_addresses cands[] = {
+		FIX_PTE, FIX_PMD, FIX_PUD, FIX_P4D, FIX_PGD,
+	};
+	phys_addr_t l3_pa[ARRAY_SIZE(cands)] = { };
+	unsigned int idx[ARRAY_SIZE(cands)] = { };
+	ptval_t pte[ARRAY_SIZE(cands)] = { };
+	bool usable[ARRAY_SIZE(cands)] = { };
+	unsigned int i, j, distinct = 0;
+
+	memset(fp, 0, sizeof(*fp));
+
+	for (i = 0; i < ARRAY_SIZE(cands); i++) {
+		unsigned long va = __fix_to_virt(cands[i]);
+		bool found = ptmon_swapper_find_l3_slot(va, &l3_pa[i],
+							&idx[i], &pte[i]);
+
+		if (found) {
+			bool seen = false;
+
+			for (j = 0; j < i; j++) {
+				if (l3_pa[j] == l3_pa[i]) {
+					seen = true;
+					break;
+				}
+			}
+			if (!seen)
+				distinct++;
+			if (!(pte[i] & PTE_VALID))
+				usable[i] = true;
+		}
+	}
+
+	fp->distinct_l3 = distinct;
+
+	for (i = 0; i < ARRAY_SIZE(cands); i++) {
+		if (!usable[i])
+			continue;
+		for (j = i + 1; j < ARRAY_SIZE(cands); j++) {
+			if (!usable[j] || l3_pa[i] != l3_pa[j] ||
+			    idx[i] == idx[j])
+				continue;
+			fp->work_slot = cands[i];
+			fp->teardown_slot = cands[j];
+			fp->shared_l3_pa = l3_pa[i];
+			fp->work_idx = idx[i];
+			fp->teardown_idx = idx[j];
+			goto found_pair;
+		}
+	}
+
+	pr_err("no idle same-L3 fixmap slot pair in FIX_PTE..FIX_PGD (distinct_l3=%u)\n",
+	       distinct);
+	for (i = 0; i < ARRAY_SIZE(cands); i++)
+		pr_err("  fixmap slot %u: l3=%pa idx=%u pte=%#llx\n",
+		       (unsigned int)cands[i], &l3_pa[i], idx[i],
+		       (u64)pte[i]);
+	return -EINVAL;
+
+found_pair:
+	if (fp->shared_l3_pa < __pa_symbol(_text) ||
+	    fp->shared_l3_pa >= __pa_symbol(_end)) {
+		pr_err("shared fixmap L3 table %pa is outside kernel image\n",
+		       &fp->shared_l3_pa);
+		return -EINVAL;
+	}
+
+	if (!ptmon_swapper_find_l3((unsigned long)__phys_to_kimg(fp->shared_l3_pa),
+				   &fp->kimg_l3_pa, &fp->kimg_idx,
+				   &fp->kimg_orig_pte)) {
+		pr_err("shared fixmap L3 table %pa has no L3 kimg mapping\n",
+		       &fp->shared_l3_pa);
+		return -EINVAL;
+	}
+
+	if (fp->kimg_l3_pa == fp->shared_l3_pa) {
+		pr_err("shared fixmap L3 table %pa is self-mapped at kimg\n",
+		       &fp->shared_l3_pa);
+		return -EINVAL;
+	}
+
+	if ((fp->kimg_orig_pte & PTE_RDONLY) ||
+	    !(fp->kimg_orig_pte & PTE_WRITE)) {
+		pr_err("shared fixmap L3 table %pa kimg PTE is not writable (%#llx)\n",
+		       &fp->shared_l3_pa, (u64)fp->kimg_orig_pte);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int __ptmon_init ptmon_audit_nx_range(const char *name,
+					     const void *start,
+					     const void *end,
+					     bool allow_unmapped)
+{
+	unsigned long va;
+
+	if (!PAGE_ALIGNED((unsigned long)start) ||
+	    !PAGE_ALIGNED((unsigned long)end)) {
+		pr_err("pre-ADOPT audit: %s [%px, %px) is not page-aligned\n",
+		       name, start, end);
+		return -EINVAL;
+	}
+
+	for (va = (unsigned long)start; va < (unsigned long)end;
+	     va += PAGE_SIZE) {
+		ptval_t pte = 0;
+
+		if (!ptmon_swapper_find_l3_slot(va, NULL, NULL, &pte)) {
+			if (allow_unmapped)
+				continue;
+			pr_err("pre-ADOPT audit: %s page %#lx is not L3-backed\n",
+			       name, va);
+			return -EINVAL;
+		}
+		if (!(pte & PTE_VALID)) {
+			if (allow_unmapped)
+				continue;
+			pr_err("pre-ADOPT audit: %s page %#lx is unmapped\n",
+			       name, va);
+			return -EINVAL;
+		}
+		if ((pte & PTE_TYPE_MASK) != PTE_TYPE_PAGE) {
+			pr_err("pre-ADOPT audit: %s page %#lx has non-page PTE %#llx\n",
+			       name, va, (u64)pte);
+			return -EINVAL;
+		}
+	}
+
+	return 0;
+}
+
+static int __ptmon_init ptmon_audit_table(phys_addr_t tbl_pa, int level,
+					  int root_lvl, unsigned long va_base)
+{
+	unsigned int shift = PAGE_SHIFT + (3 - level) * PTDESC_TABLE_SHIFT;
+	unsigned int nr = ptmon_level_entries(level, root_lvl);
+	ptval_t *tbl = ptmon_pa_to_kptr(tbl_pa);
+	unsigned int i;
+
+	if (!ptmon_swapper_find_l3((unsigned long)__va(tbl_pa), NULL, NULL,
+				   NULL)) {
+		pr_err("pre-ADOPT audit: table %pa (lvl=%d) has no L3 linear alias\n",
+		       &tbl_pa, level);
+		return -EINVAL;
+	}
+
+	if (tbl_pa >= __pa_symbol(_text) && tbl_pa < __pa_symbol(_end) &&
+	    !ptmon_swapper_find_l3((unsigned long)__phys_to_kimg(tbl_pa),
+				   NULL, NULL, NULL)) {
+		pr_err("pre-ADOPT audit: kernel table %pa (lvl=%d) has no L3 kimg alias\n",
+		       &tbl_pa, level);
+		return -EINVAL;
+	}
+
+	for (i = 0; i < nr; i++) {
+		ptval_t entry = READ_ONCE(tbl[i]);
+		unsigned long va;
+		int rc;
+
+		if (!(entry & PTE_VALID))
+			continue;
+
+		va = va_base + ((unsigned long)i << shift);
+
+		if (level < ARM64_PGTABLE_LEVEL_L3) {
+			if ((entry & PTE_TYPE_MASK) != PMD_TYPE_TABLE) {
+				pr_err("pre-ADOPT audit: block descriptor at lvl=%d va=%#lx tbl=%pa idx=%u entry=%#llx\n",
+				       level, va, &tbl_pa, i, (u64)entry);
+				return -EINVAL;
+			}
+			if (entry & PTMON_TABLE_FORBID_MASK) {
+				pr_err("pre-ADOPT audit: forbidden table bits at lvl=%d va=%#lx tbl=%pa idx=%u entry=%#llx\n",
+				       level, va, &tbl_pa, i, (u64)entry);
+				return -EINVAL;
+			}
+			rc = ptmon_audit_table(__pte_to_phys(__pte(entry)),
+					       level + 1, root_lvl, va);
+			if (rc)
+				return rc;
+			continue;
+		}
+
+		if ((entry & PTE_TYPE_MASK) != PTE_TYPE_PAGE) {
+			pr_err("pre-ADOPT audit: invalid L3 leaf type at va=%#lx tbl=%pa idx=%u entry=%#llx\n",
+			       va, &tbl_pa, i, (u64)entry);
+			return -EINVAL;
+		}
+		if (entry & PTE_CONT) {
+			pr_err("pre-ADOPT audit: PTE_CONT leaf at va=%#lx tbl=%pa idx=%u entry=%#llx\n",
+			       va, &tbl_pa, i, (u64)entry);
+			return -EINVAL;
+		}
+		if ((entry & PTE_UXN) && !(entry & PTE_PXN) &&
+		    !(entry & PTE_USER) && !ptmon_va_in_pre_adopt_nx(va)) {
+			if ((entry & PTE_WRITE) || !(entry & PTE_RDONLY)) {
+				pr_err("pre-ADOPT audit: writable kernel-exec leaf at va=%#lx tbl=%pa idx=%u entry=%#llx\n",
+				       va, &tbl_pa, i, (u64)entry);
+				return -EINVAL;
+			}
+		}
+	}
+
+	return 0;
+}
+
+static int __ptmon_init ptmon_audit_swapper_pre_adopt(u32 kern_lvl,
+						      phys_addr_t res_4k_pa,
+						      phys_addr_t res_64k_pa)
+{
+	int root_lvl = arm64_pgtable_root_level();
+	unsigned long res_va, mon_va, ttbr1_base;
+	size_t res_size = 0;
+	u64 tcr;
+	unsigned int i;
+	int rc;
+
+	if (PAGE_SIZE != GL2_FTPM_PAGE_SIZE) {
+		pr_err("pre-ADOPT audit: unsupported kernel PAGE_SIZE=%lu (need %u)\n",
+		       PAGE_SIZE, GL2_FTPM_PAGE_SIZE);
+		return -EINVAL;
+	}
+
+	tcr = read_sysreg(tcr_el1);
+	if ((tcr & TCR_TG1_MASK) != TCR_TG1_16K || (tcr & TCR_DS)) {
+		pr_err("pre-ADOPT audit: unsupported TCR_EL1=%#llx (require TG1=16K, DS=0)\n",
+		       tcr);
+		return -EINVAL;
+	}
+
+	if (root_lvl < ARM64_PGTABLE_LEVEL_L0 ||
+	    root_lvl > ARM64_PGTABLE_LEVEL_L2 ||
+	    (u32)root_lvl != kern_lvl) {
+		pr_err("pre-ADOPT audit: root level mismatch (arm64=%d layout=%u)\n",
+		       root_lvl, kern_lvl);
+		return -EINVAL;
+	}
+
+	res_va = arm64_pgtable_reserved_va(&res_size);
+	mon_va = apple_gl2_get_va_base();
+	if (!res_va || mon_va != res_va || !IS_ALIGNED(res_va, PMD_SIZE) ||
+	    res_size < GL2_FTPM_TOTAL_SIZE) {
+		pr_err("pre-ADOPT audit: monitor carveout VA %#lx != reserved PMD window %#lx+%#zx\n",
+		       mon_va, res_va, res_size);
+		return -EINVAL;
+	}
+
+	rc = ptmon_audit_nx_range(".unmediated.text", __unmediated_text_start,
+				  __unmediated_text_end, false);
+	if (rc)
+		return rc;
+	rc = ptmon_audit_nx_range(".hyp.text", __hyp_text_start,
+				  __hyp_text_end, false);
+	if (rc)
+		return rc;
+	rc = ptmon_audit_nx_range(".cpuinit.text", __cpuinit_text_start,
+				  __cpuinit_text_end, false);
+	if (rc)
+		return rc;
+	rc = ptmon_audit_nx_range(".init.boot.text", __init_boot_text_start,
+				  __init_boot_text_end, true);
+	if (rc)
+		return rc;
+
+	if (!ptmon_swapper_find_l3((unsigned long)__va(__pa_symbol(reserved_pg_dir)),
+				   NULL, NULL, NULL) ||
+	    !ptmon_swapper_find_l3((unsigned long)reserved_pg_dir,
+				   NULL, NULL, NULL)) {
+		pr_err("pre-ADOPT audit: reserved_pg_dir lacks L3 mapping\n");
+		return -EINVAL;
+	}
+
+	if (res_4k_pa &&
+	    !ptmon_swapper_find_l3((unsigned long)__va(res_4k_pa),
+				   NULL, NULL, NULL)) {
+		pr_err("pre-ADOPT audit: reserved_4k_pg_dir %pa lacks L3 linear mapping\n",
+		       &res_4k_pa);
+		return -EINVAL;
+	}
+
+	if (res_64k_pa) {
+		for (i = 0; i < (SZ_64K / PAGE_SIZE); i++) {
+			phys_addr_t pa = res_64k_pa +
+					 ((phys_addr_t)i << PAGE_SHIFT);
+
+			if (!ptmon_swapper_find_l3((unsigned long)__va(pa),
+						   NULL, NULL, NULL)) {
+				pr_err("pre-ADOPT audit: reserved_64k_pg_dir page %u (%pa) lacks L3 linear mapping\n",
+				       i, &pa);
+				return -EINVAL;
+			}
+		}
+	}
+
+	ttbr1_base = ~0UL << vabits_actual;
+	return ptmon_audit_table(__pa_symbol(swapper_pg_dir),
+				 root_lvl, root_lvl, ttbr1_base);
+}
+
+static void __ptmon_init ptmon_fix_update_l3(struct ptmon_fix_ro_ctx *ctx,
+					     phys_addr_t l3_pa,
+					     unsigned int idx,
+					     ptval_t clear_bits,
+					     ptval_t set_bits)
+{
+	unsigned long work_va = __fix_to_virt(ctx->work_slot);
+	pte_t *work_pte = (pte_t *)work_va;
 	ptval_t old_val, new_val;
 
 	if (ctx->cached_l3_pa != l3_pa) {
-		__set_fixmap(FIX_PTE, l3_pa, FIXMAP_PAGE_NORMAL);
+		__set_fixmap(ctx->work_slot, l3_pa, FIXMAP_PAGE_NORMAL);
 		dsb(ishst);
-		flush_tlb_kernel_range(__fix_to_virt(FIX_PTE),
-				       __fix_to_virt(FIX_PTE) + PAGE_SIZE);
+		flush_tlb_kernel_range(work_va, work_va + PAGE_SIZE);
 		ctx->cached_l3_pa = l3_pa;
 	}
 
-	old_val = pte_val(READ_ONCE(fix_pte[idx]));
+	old_val = pte_val(READ_ONCE(work_pte[idx]));
 	if (!(old_val & PTE_VALID))
 		return;
 	new_val = (old_val & ~clear_bits) | set_bits;
 	if (new_val != old_val)
-		WRITE_ONCE(fix_pte[idx], __pte(new_val));
+		WRITE_ONCE(work_pte[idx], __pte(new_val));
 }
 
 static void __ptmon_init ptmon_fix_mark_l3_ro(struct ptmon_fix_ro_ctx *ctx,
-					phys_addr_t l3_pa, unsigned int idx)
+					      phys_addr_t l3_pa,
+					      unsigned int idx)
 {
 	ptmon_fix_update_l3(ctx, l3_pa, idx, PTE_WRITE, PTE_RDONLY);
 }
 
 static void __ptmon_init ptmon_fix_mark_va_ro(struct ptmon_fix_ro_ctx *ctx,
-					unsigned long va)
+					      unsigned long va)
 {
 	phys_addr_t l3_pa = 0;
 	unsigned int idx = 0;
@@ -1326,8 +1686,8 @@ static void __ptmon_init ptmon_fix_mark_va_ro(struct ptmon_fix_ro_ctx *ctx,
 }
 
 static void __ptmon_init ptmon_fix_mark_range_nx(struct ptmon_fix_ro_ctx *ctx,
-					   unsigned long start,
-					   unsigned long end)
+						 unsigned long start,
+						 unsigned long end)
 {
 	unsigned long va;
 
@@ -1344,18 +1704,18 @@ static void __ptmon_init ptmon_fix_mark_range_nx(struct ptmon_fix_ro_ctx *ctx,
 }
 
 static void __ptmon_init ptmon_fix_mark_table_ro(struct ptmon_fix_ro_ctx *ctx,
-					   phys_addr_t tbl_pa)
+						 phys_addr_t tbl_pa)
 {
 	ptmon_fix_mark_va_ro(ctx, (unsigned long)__va(tbl_pa));
 	if (tbl_pa >= __pa_symbol(_text) && tbl_pa < __pa_symbol(_end) &&
-	    tbl_pa != ctx->bm_pte_pa)
+	    tbl_pa != ctx->shared_l3_pa)
 		ptmon_fix_mark_va_ro(ctx, (unsigned long)__phys_to_kimg(tbl_pa));
 	ctx->tables_marked++;
 }
 
 static void __ptmon_init ptmon_walk_swapper_ro(struct ptmon_fix_ro_ctx *ctx,
-					 phys_addr_t tbl_pa, int level,
-					 int root_lvl)
+					       phys_addr_t tbl_pa, int level,
+					       int root_lvl)
 {
 	ptval_t *tbl = ptmon_pa_to_kptr(tbl_pa);
 	unsigned int nr = ptmon_level_entries(level, root_lvl);
@@ -1378,12 +1738,14 @@ static void __ptmon_init ptmon_walk_swapper_ro(struct ptmon_fix_ro_ctx *ctx,
 		}
 
 		/*
-		 * Level-3 leaf: if kernel-executable, ensure its linear-map
-		 * alias (when present in RAM) is read-only before ADOPT scans
-		 * and promotes it to KERNEL_EXEC.
+		 * Level-3 leaf: if kernel-executable (PTE_UXN set, PTE_PXN and
+		 * PTE_USER clear; excludes monitor GL-only slots 0/8), ensure
+		 * its linear-map alias (when present in RAM) is read-only
+		 * before ADOPT scans and promotes it to KERNEL_EXEC.
 		 */
 		if ((entry & PTE_TYPE_MASK) == PTE_TYPE_PAGE &&
-		    !(entry & PTE_PXN) && !(entry & PTE_USER)) {
+		    (entry & PTE_UXN) && !(entry & PTE_PXN) &&
+		    !(entry & PTE_USER)) {
 			phys_addr_t leaf_pa = __pte_to_phys(__pte(entry));
 			phys_addr_t l3_pa = 0;
 			unsigned int idx = 0;
@@ -1397,57 +1759,21 @@ static void __ptmon_init ptmon_walk_swapper_ro(struct ptmon_fix_ro_ctx *ctx,
 	}
 }
 
-static int __ptmon_init ptmon_prepare_swapper_and_reserved_ro(phys_addr_t res_4k_pa,
-							phys_addr_t res_64k_pa)
+static void __ptmon_init
+ptmon_prepare_swapper_and_reserved_ro(const struct ptmon_fixmap_pair *fp,
+				      phys_addr_t res_4k_pa,
+				      phys_addr_t res_64k_pa)
 {
-	phys_addr_t bm_pte_pa = 0, bm_pmd_pa = 0, bm_pud_pa = 0;
-	phys_addr_t bm_kimg_l3_pa = 0;
-	unsigned int bm_kimg_idx = 0;
-	struct ptmon_fix_ro_ctx ctx = { };
-	pte_t *fix_pud, *fix_pmd;
+	struct ptmon_fix_ro_ctx ctx = {
+		.work_slot = fp->work_slot,
+		.shared_l3_pa = fp->shared_l3_pa,
+	};
+	unsigned long work_va = __fix_to_virt(fp->work_slot);
+	unsigned long td_va = __fix_to_virt(fp->teardown_slot);
+	pte_t *work_pte = (pte_t *)work_va;
+	pte_t *td_pte = (pte_t *)td_va;
 	unsigned int i;
-	ptval_t bm_kimg_pte;
-
-	if (!ptmon_swapper_find_l3(__fix_to_virt(FIX_PTE), &bm_pte_pa, NULL, NULL) ||
-	    !ptmon_swapper_find_l3(__fix_to_virt(FIX_PMD), &bm_pmd_pa, NULL, NULL) ||
-	    !ptmon_swapper_find_l3(__fix_to_virt(FIX_PUD), &bm_pud_pa, NULL, NULL) ||
-	    bm_pte_pa != bm_pmd_pa || bm_pte_pa != bm_pud_pa) {
-		pr_err("FIX_PTE/PMD/PUD do not share a single L3 table\n");
-		return -EINVAL;
-	}
-
-	if (!ptmon_swapper_find_l3((unsigned long)__phys_to_kimg(bm_pte_pa),
-				   &bm_kimg_l3_pa, &bm_kimg_idx, NULL)) {
-		pr_err("bm_pte kernel-image mapping not found at L3\n");
-		return -EINVAL;
-	}
-
-	if (!PAGE_ALIGNED((unsigned long)__unmediated_text_start) ||
-	    !PAGE_ALIGNED((unsigned long)__unmediated_text_end) ||
-	    !PAGE_ALIGNED((unsigned long)__hyp_text_start) ||
-	    !PAGE_ALIGNED((unsigned long)__hyp_text_end) ||
-	    !PAGE_ALIGNED((unsigned long)__cpuinit_text_start) ||
-	    !PAGE_ALIGNED((unsigned long)__cpuinit_text_end) ||
-	    !PAGE_ALIGNED((unsigned long)__init_boot_text_start) ||
-	    !PAGE_ALIGNED((unsigned long)__init_boot_text_end)) {
-		pr_err("pre-ADOPT NX sections are not page-aligned\n");
-		return -EINVAL;
-	}
-
-	ctx.bm_pte_pa = bm_pte_pa;
-
-	/*
-	 * Pin RW fixmap views to bm_pte's kimg L3 page (FIX_PUD) and bm_pte
-	 * itself (FIX_PMD) so we can mark bm_pte's kimg PTE RO and tear down
-	 * our temporary fixmaps cleanly after every other table page is RO.
-	 */
-	__set_fixmap(FIX_PUD, bm_kimg_l3_pa, FIXMAP_PAGE_NORMAL);
-	__set_fixmap(FIX_PMD, bm_pte_pa, FIXMAP_PAGE_NORMAL);
-	dsb(ishst);
-	flush_tlb_kernel_range(__fix_to_virt(FIX_PUD),
-			       __fix_to_virt(FIX_PUD) + PAGE_SIZE);
-	flush_tlb_kernel_range(__fix_to_virt(FIX_PMD),
-			       __fix_to_virt(FIX_PMD) + PAGE_SIZE);
+	ptval_t kimg_pte;
 
 	/*
 	 * Mark unmediated, hyp-stub, direct cpuinit, and pre-start_kernel
@@ -1486,39 +1812,39 @@ static int __ptmon_init ptmon_prepare_swapper_and_reserved_ro(phys_addr_t res_4k
 								 ((phys_addr_t)i << PAGE_SHIFT)));
 	}
 
-	/* Clear FIX_PTE while bm_pte's kimg VA is still RW. */
-	clear_fixmap(FIX_PTE);
+	/*
+	 * Two-slot teardown: while shared_l3_pa's kimg alias is still RW,
+	 * map work_slot -> kimg_l3_pa (RW) and teardown_slot -> shared_l3_pa
+	 * (RW), mark shared_l3_pa's own kimg PTE RO through work_slot, then
+	 * clear both fixmap slots through teardown_slot (teardown_slot clears
+	 * itself as the final RW store).
+	 */
+	__set_fixmap(fp->work_slot, fp->kimg_l3_pa, FIXMAP_PAGE_NORMAL);
+	__set_fixmap(fp->teardown_slot, fp->shared_l3_pa, FIXMAP_PAGE_NORMAL);
+	dsb(ishst);
+	flush_tlb_kernel_range(work_va, work_va + PAGE_SIZE);
+	flush_tlb_kernel_range(td_va, td_va + PAGE_SIZE);
 
-	/* Mark bm_pte's own kimg PTE RO through FIX_PUD. */
-	fix_pud = (pte_t *)__fix_to_virt(FIX_PUD);
-	bm_kimg_pte = pte_val(READ_ONCE(fix_pud[bm_kimg_idx]));
-	WRITE_ONCE(fix_pud[bm_kimg_idx],
-		   __pte((bm_kimg_pte & ~PTE_WRITE) | PTE_RDONLY));
+	kimg_pte = pte_val(READ_ONCE(work_pte[fp->kimg_idx]));
+	WRITE_ONCE(work_pte[fp->kimg_idx],
+		   __pte((kimg_pte & ~PTE_WRITE) | PTE_RDONLY));
 	dsb(ishst);
 
-	/* Tear down FIX_PUD and FIX_PMD via FIX_PMD itself (last RW store). */
-	fix_pmd = (pte_t *)__fix_to_virt(FIX_PMD);
-	WRITE_ONCE(fix_pmd[pte_index(__fix_to_virt(FIX_PUD))], __pte(0));
+	WRITE_ONCE(td_pte[fp->work_idx], __pte(0));
 	dsb(ishst);
-	WRITE_ONCE(fix_pmd[pte_index(__fix_to_virt(FIX_PMD))], __pte(0));
+	WRITE_ONCE(td_pte[fp->teardown_idx], __pte(0));
 	dsb(ishst);
 	flush_tlb_all();
 	isb();
 
-	pr_info("pre-ADOPT RO/NX prep complete: %lu table pages, %lu kernel-exec linear aliases, %lu NX text pages\n",
+	pr_info("step pre_adopt_prep: rc=0 tables=%lu exec_aliases=%lu nx_pages=%lu\n",
 		ctx.tables_marked, ctx.exec_aliases_marked,
 		ctx.nx_pages_marked);
-	return 0;
 }
 
-#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 struct ptmon_adopt_rollback {
 	void *pages[4];
 	int root_lvl;
-	phys_addr_t bm_pte_pa;
-	phys_addr_t bm_kimg_l3_pa;
-	unsigned int bm_kimg_idx;
-	ptval_t bm_kimg_orig_pte;
 };
 
 static void __ptmon_init ptmon_rollback_free(struct ptmon_adopt_rollback *rb)
@@ -1531,23 +1857,19 @@ static void __ptmon_init ptmon_rollback_free(struct ptmon_adopt_rollback *rb)
 	}
 }
 
-static int __ptmon_init ptmon_rollback_prepare(struct ptmon_adopt_rollback *rb)
+static int __ptmon_init ptmon_rollback_prepare(struct ptmon_adopt_rollback *rb,
+					       const struct ptmon_fixmap_pair *fp)
 {
-	unsigned long fix_pud_va = __fix_to_virt(FIX_PUD);
+	unsigned long td_va = __fix_to_virt(fp->teardown_slot);
 	phys_addr_t tbl_pa = __pa_symbol(swapper_pg_dir);
 	int root_lvl = arm64_pgtable_root_level();
 	int lvl;
 
 	memset(rb, 0, sizeof(*rb));
+	if (root_lvl < ARM64_PGTABLE_LEVEL_L0 ||
+	    root_lvl > ARM64_PGTABLE_LEVEL_L2)
+		return -EINVAL;
 	rb->root_lvl = root_lvl;
-
-	if (!ptmon_swapper_find_l3(__fix_to_virt(FIX_PTE), &rb->bm_pte_pa,
-				   NULL, NULL))
-		return -EINVAL;
-	if (!ptmon_swapper_find_l3((unsigned long)__phys_to_kimg(rb->bm_pte_pa),
-				   &rb->bm_kimg_l3_pa, &rb->bm_kimg_idx,
-				   &rb->bm_kimg_orig_pte))
-		return -EINVAL;
 
 	for (lvl = root_lvl; lvl <= ARM64_PGTABLE_LEVEL_L3; lvl++) {
 		rb->pages[lvl] = (void *)__get_free_page(GFP_KERNEL | __GFP_ZERO);
@@ -1560,7 +1882,7 @@ static int __ptmon_init ptmon_rollback_prepare(struct ptmon_adopt_rollback *rb)
 	for (lvl = root_lvl; lvl <= ARM64_PGTABLE_LEVEL_L3; lvl++) {
 		unsigned int shift = PAGE_SHIFT + (3 - lvl) * PTDESC_TABLE_SHIFT;
 		unsigned int nr = ptmon_level_entries(lvl, root_lvl);
-		unsigned int idx = (fix_pud_va >> shift) & (nr - 1);
+		unsigned int idx = (td_va >> shift) & (nr - 1);
 		ptval_t *src = ptmon_pa_to_kptr(tbl_pa);
 		ptval_t *dst = (ptval_t *)rb->pages[lvl];
 
@@ -1577,7 +1899,7 @@ static int __ptmon_init ptmon_rollback_prepare(struct ptmon_adopt_rollback *rb)
 			dst[idx] = __phys_to_pte_val(__pa(rb->pages[lvl + 1])) |
 				   PMD_TYPE_TABLE;
 		} else {
-			dst[idx] = pte_val(pfn_pte(rb->bm_kimg_l3_pa >> PAGE_SHIFT,
+			dst[idx] = pte_val(pfn_pte(fp->kimg_l3_pa >> PAGE_SHIFT,
 						   FIXMAP_PAGE_NORMAL));
 		}
 	}
@@ -1587,7 +1909,7 @@ static int __ptmon_init ptmon_rollback_prepare(struct ptmon_adopt_rollback *rb)
 }
 
 static void __ptmon_init ptmon_fix_mark_va_rw(struct ptmon_fix_ro_ctx *ctx,
-					unsigned long va)
+					      unsigned long va)
 {
 	phys_addr_t l3_pa = 0;
 	unsigned int idx = 0;
@@ -1598,8 +1920,8 @@ static void __ptmon_init ptmon_fix_mark_va_rw(struct ptmon_fix_ro_ctx *ctx,
 }
 
 static void __ptmon_init ptmon_fix_mark_range_rx(struct ptmon_fix_ro_ctx *ctx,
-					   unsigned long start,
-					   unsigned long end)
+						 unsigned long start,
+						 unsigned long end)
 {
 	unsigned long va;
 
@@ -1615,8 +1937,8 @@ static void __ptmon_init ptmon_fix_mark_range_rx(struct ptmon_fix_ro_ctx *ctx,
 }
 
 static void __ptmon_init ptmon_walk_swapper_rw(struct ptmon_fix_ro_ctx *ctx,
-					 phys_addr_t tbl_pa, int level,
-					 int root_lvl)
+					       phys_addr_t tbl_pa, int level,
+					       int root_lvl)
 {
 	ptval_t *tbl = ptmon_pa_to_kptr(tbl_pa);
 	unsigned int nr = ptmon_level_entries(level, root_lvl);
@@ -1624,7 +1946,7 @@ static void __ptmon_init ptmon_walk_swapper_rw(struct ptmon_fix_ro_ctx *ctx,
 
 	ptmon_fix_mark_va_rw(ctx, (unsigned long)__va(tbl_pa));
 	if (tbl_pa >= __pa_symbol(_text) && tbl_pa < __pa_symbol(_end) &&
-	    tbl_pa != ctx->bm_pte_pa)
+	    tbl_pa != ctx->shared_l3_pa)
 		ptmon_fix_mark_va_rw(ctx, (unsigned long)__phys_to_kimg(tbl_pa));
 
 	for (i = 0; i < nr; i++) {
@@ -1640,21 +1962,25 @@ static void __ptmon_init ptmon_walk_swapper_rw(struct ptmon_fix_ro_ctx *ctx,
 }
 
 /*
- * Roll back pre-ADOPT RO/NX changes after GL2_PT_OP_ADOPT refused (before
- * anything was adopted and before ARM_CPU locked TTBR1_EL1). Temporarily
- * switches TTBR1_EL1 to the private shadow root where FIX_PUD is mapped RW
- * to restore bm_pte's kimg PTE, then restores all swapper tables, inittext
- * linear aliases, reserved roots, and NX text ranges through FIX_PTE.
+ * Unconditionally roll back pre-ADOPT RO/NX/GXF changes after any failure
+ * before ADOPT succeeds (and before ARM_CPU locks TTBR1_EL1). Temporarily
+ * switches TTBR1_EL1 to the private shadow root where teardown_slot maps
+ * kimg_l3_pa RW to restore shared_l3_pa's kimg PTE, then restores all swapper
+ * tables, inittext linear aliases, reserved roots, NX text ranges, and GXF.
  */
 static void __ptmon_init ptmon_rollback_execute(struct ptmon_adopt_rollback *rb,
-					  phys_addr_t res_4k_pa,
-					  phys_addr_t res_64k_pa)
+						const struct ptmon_fixmap_pair *fp,
+						phys_addr_t res_4k_pa,
+						phys_addr_t res_64k_pa)
 {
-	struct ptmon_fix_ro_ctx ctx = { .bm_pte_pa = rb->bm_pte_pa };
+	struct ptmon_fix_ro_ctx ctx = {
+		.work_slot = fp->work_slot,
+		.shared_l3_pa = fp->shared_l3_pa,
+	};
 	u64 orig_ttbr1 = read_sysreg(ttbr1_el1);
 	u64 rb_ttbr1 = (orig_ttbr1 & ~(GENMASK_ULL(47, 1) | TTBRx_EL1_CnP)) |
 		       ((u64)__pa(rb->pages[rb->root_lvl]) & GENMASK_ULL(47, 1));
-	pte_t *fix_pud = (pte_t *)__fix_to_virt(FIX_PUD);
+	pte_t *td_pte = (pte_t *)__fix_to_virt(fp->teardown_slot);
 	unsigned long va;
 	unsigned int i;
 
@@ -1662,17 +1988,16 @@ static void __ptmon_init ptmon_rollback_execute(struct ptmon_adopt_rollback *rb,
 	isb();
 	local_flush_tlb_all();
 
-	WRITE_ONCE(fix_pud[rb->bm_kimg_idx], __pte(rb->bm_kimg_orig_pte));
+	WRITE_ONCE(td_pte[fp->kimg_idx], __pte(fp->kimg_orig_pte));
 	dsb(ishst);
 
 	write_sysreg(orig_ttbr1, ttbr1_el1);
 	isb();
 	local_flush_tlb_all();
 
-	/* bm_pte is writable again; restore all swapper tables and reserved roots. */
+	/* shared_l3_pa is writable again; restore all swapper tables and reserved roots. */
 	ptmon_walk_swapper_rw(&ctx, __pa_symbol(swapper_pg_dir),
-			      arm64_pgtable_root_level(),
-			      arm64_pgtable_root_level());
+			      rb->root_lvl, rb->root_lvl);
 
 	/* Restore RW linear aliases of .init.text so free_initmem() can poison them. */
 	for (va = (unsigned long)__inittext_begin;
@@ -1702,21 +2027,113 @@ static void __ptmon_init ptmon_rollback_execute(struct ptmon_adopt_rollback *rb,
 	ptmon_fix_mark_range_rx(&ctx, (unsigned long)__init_boot_text_start,
 				(unsigned long)__init_boot_text_end);
 
-	clear_fixmap(FIX_PTE);
+	clear_fixmap(fp->work_slot);
 	dsb(ishst);
 	flush_tlb_all();
 	isb();
 
 	apple_gl2_gxf_release_enable();
 }
-#endif /* CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG */
+
+static int __ptmon_init ptmon_verify_range_rx(const void *start,
+					      const void *end)
+{
+	unsigned long va;
+
+	for (va = (unsigned long)start; va < (unsigned long)end;
+	     va += PAGE_SIZE) {
+		ptval_t pte = 0;
+
+		if (!ptmon_swapper_find_l3(va, NULL, NULL, &pte))
+			continue;
+		if (pte & PTE_PXN)
+			return -EACCES;
+	}
+	return 0;
+}
+
+static int __ptmon_init ptmon_rollback_verify(const struct ptmon_fixmap_pair *fp)
+{
+	ptval_t pte = 0;
+
+	if (!ptmon_swapper_find_l3((unsigned long)__phys_to_kimg(fp->shared_l3_pa),
+				   NULL, NULL, &pte) ||
+	    (pte & PTE_RDONLY) || !(pte & PTE_WRITE))
+		return -1;
+
+	if (!ptmon_swapper_find_l3((unsigned long)swapper_pg_dir,
+				   NULL, NULL, &pte) ||
+	    (pte & PTE_RDONLY) || !(pte & PTE_WRITE))
+		return -2;
+
+	if (!ptmon_swapper_find_l3((unsigned long)__va(__pa_symbol(swapper_pg_dir)),
+				   NULL, NULL, &pte) ||
+	    (pte & PTE_RDONLY) || !(pte & PTE_WRITE))
+		return -3;
+
+	if (!ptmon_swapper_find_l3_slot(__fix_to_virt(fp->work_slot),
+					NULL, NULL, &pte) ||
+	    (pte & PTE_VALID))
+		return -4;
+
+	if (!ptmon_swapper_find_l3_slot(__fix_to_virt(fp->teardown_slot),
+					NULL, NULL, &pte) ||
+	    (pte & PTE_VALID))
+		return -5;
+
+	if (ptmon_verify_range_rx(__unmediated_text_start, __unmediated_text_end) ||
+	    ptmon_verify_range_rx(__hyp_text_start, __hyp_text_end) ||
+	    ptmon_verify_range_rx(__cpuinit_text_start, __cpuinit_text_end) ||
+	    ptmon_verify_range_rx(__init_boot_text_start, __init_boot_text_end))
+		return -6;
+
+	if (read_sysreg_s(SYS_APPLE_GXF_CONFIG) != 0)
+		return -7;
+
+	return 0;
+}
+
+static void __ptmon_init ptmon_log_adopt_diag(void)
+{
+	struct apple_gl2_ret pa_r, va_r, rule_r, insn_r, pte_r;
+	u32 rule_id, reason, level;
+
+	if (apple_gl2_ptmon_abi_version() < GL2_PT_ABI_V1_12 ||
+	    !(apple_gl2_ptmon_features() & GL2_PT_FEAT_ADOPT_DIAG))
+		return;
+
+	pa_r = apple_gl2_call(GL2_PT_OP_GET_LAST_ERR, GL2_PT_CPU_SELF,
+			      GL2_PT_ERR_INFO_ADOPT_PA, 0, 0, 0);
+	va_r = apple_gl2_call(GL2_PT_OP_GET_LAST_ERR, GL2_PT_CPU_SELF,
+			      GL2_PT_ERR_INFO_ADOPT_VA, 0, 0, 0);
+	rule_r = apple_gl2_call(GL2_PT_OP_GET_LAST_ERR, GL2_PT_CPU_SELF,
+				GL2_PT_ERR_INFO_ADOPT_RULE, 0, 0, 0);
+	insn_r = apple_gl2_call(GL2_PT_OP_GET_LAST_ERR, GL2_PT_CPU_SELF,
+				GL2_PT_ERR_INFO_ADOPT_INSN, 0, 0, 0);
+	pte_r = apple_gl2_call(GL2_PT_OP_GET_LAST_ERR, GL2_PT_CPU_SELF,
+			       GL2_PT_ERR_INFO_ADOPT_PTE, 0, 0, 0);
+
+	if (rule_r.rc != 0)
+		return;
+
+	rule_id = (u32)(rule_r.val & 0xFFFFU);
+	reason = (u32)((rule_r.val >> 16) & 0xFFU);
+	level = (u32)((rule_r.val >> 24) & 0xFFU);
+
+	pr_err("step ADOPT_DIAG: reason=%u(%s) level=%u rule=%u pa=%#llx va=%#llx insn=%#08x pte=%#llx\n",
+	       reason, apple_gl2_ptmon_adopt_reason_name(reason), level,
+	       rule_id, pa_r.rc == 0 ? pa_r.val : 0ULL,
+	       va_r.rc == 0 ? va_r.val : 0ULL,
+	       insn_r.rc == 0 ? (u32)insn_r.val : 0U,
+	       pte_r.rc == 0 ? pte_r.val : 0ULL);
+}
 
 int __ptmon_init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
-					   u64 features,
-					   phys_addr_t *res_4k_pa_out,
-					   phys_addr_t *res_64k_pa_out,
-					   s64 *adopt_rc_out,
-					   u64 *adopt_detail_out)
+						 u64 features,
+						 phys_addr_t *res_4k_pa_out,
+						 phys_addr_t *res_64k_pa_out,
+						 s64 *adopt_rc_out,
+						 u64 *adopt_detail_out)
 {
 	const u64 req_feats = GL2_PT_FEAT_BATCH | GL2_PT_FEAT_XCHG |
 			      GL2_PT_FEAT_WRITE_RANGE | GL2_PT_FEAT_PATCH_EXEC |
@@ -1724,100 +2141,112 @@ int __ptmon_init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
 			      GL2_PT_FEAT_EXEC_REVOKE;
 	void *res_4k_va = NULL, *res_64k_va = NULL;
 	phys_addr_t res_4k_pa = 0, res_64k_pa = 0;
-#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	struct ptmon_fixmap_pair fp = { };
 	struct ptmon_adopt_rollback rb = { };
-	bool have_rb = false;
-#endif
+	bool have_rb = false, tp_registered = false, pt_registered = false;
+	const char *fail_step = "pre_check";
 	unsigned long irq_flags;
-	struct apple_gl2_ret ret;
+	struct apple_gl2_ret ret, r16, r4 = { }, r64 = { };
+	s64 adopt_rc = 0;
+	u64 adopt_detail = 0;
 	u64 adopt_flags;
-	int rc;
+	int rc, vrc;
 
 	if (apple_gl2_ptmon_abi_version() < GL2_PT_ABI_FULL_MIN_VERSION) {
 		u32 ver = apple_gl2_ptmon_abi_version();
 
-		pr_err("monitor ABI %u.%u is older than minimum required %u.%u for full mode\n",
-		       ver >> 16, ver & 0xffff,
+		pr_err("step pre_check: rc=%d (monitor ABI %u.%u < required %u.%u)\n",
+		       -EOPNOTSUPP, ver >> 16, ver & 0xffff,
 		       GL2_PT_ABI_FULL_MIN_VERSION >> 16,
 		       GL2_PT_ABI_FULL_MIN_VERSION & 0xffff);
-		return -EOPNOTSUPP;
+		rc = -EOPNOTSUPP;
+		goto err_unwind;
 	}
 
 	if ((features & req_feats) != req_feats) {
-		pr_err("monitor missing required full-mode features (have=%#llx need=%#llx)\n",
-		       features, req_feats);
-		return -EOPNOTSUPP;
+		pr_err("step pre_check: rc=%d (missing features have=%#llx need=%#llx)\n",
+		       -EOPNOTSUPP, features, req_feats);
+		rc = -EOPNOTSUPP;
+		goto err_unwind;
 	}
 
 	if (!arm64_pgtable_no_table_attrs() || !arm64_pgtable_no_cont_bit() ||
 	    !arm64_pgtable_no_pmd_block() || !arm64_pgtable_no_pud_block() ||
 	    !arm64_pgtable_page_sized_pgd()) {
-		pr_err("full mode requires early pgtable restrictions (active=%#lx)\n",
-		       arm64_pgtable_write_hooks_restrictions());
-		return -EINVAL;
-	}
-
-	if (!arm64_pgtable_reserved_va(NULL)) {
-		pr_err("full mode requires early reserved VA window for monitor carveout\n");
-		return -EINVAL;
+		pr_err("step pre_check: rc=%d (missing early pgtable restrictions active=%#lx)\n",
+		       -EINVAL, arm64_pgtable_write_hooks_restrictions());
+		rc = -EINVAL;
+		goto err_unwind;
 	}
 
 	ptmon_full_features = features;
 
 	/*
 	 * Allocate zeroed reserved roots for 4 KiB and 64 KiB alternate user
-	 * granules before locking swapper_pg_dir tables read-only.
+	 * granules before auditing and locking swapper_pg_dir tables read-only.
 	 */
 	if (features & GL2_PT_FEAT_ALT_GRANULES) {
 		res_4k_va = (void *)__get_free_page(GFP_KERNEL | __GFP_ZERO);
 		res_64k_va = (void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO,
 						      get_order(SZ_64K));
 		if (!res_4k_va || !res_64k_va) {
-			free_page((unsigned long)res_4k_va);
-			free_pages((unsigned long)res_64k_va, get_order(SZ_64K));
-			return -ENOMEM;
+			pr_err("step alloc_reserved: rc=%d\n", -ENOMEM);
+			fail_step = "alloc_reserved";
+			rc = -ENOMEM;
+			goto err_unwind;
 		}
 		res_4k_pa = __pa(res_4k_va);
 		res_64k_pa = __pa(res_64k_va);
 	}
 
-#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
-	if (apple_gl2_ptmon_on_refuse_continue()) {
-		rc = ptmon_rollback_prepare(&rb);
-		if (rc) {
-			pr_warn("on_refuse=continue rollback prep failed (%d); will panic on ADOPT refusal\n",
-				rc);
-		} else {
-			have_rb = true;
-		}
+	rc = ptmon_find_fixmap_pair(&fp);
+	if (!rc)
+		rc = ptmon_audit_swapper_pre_adopt(kern_lvl, res_4k_pa,
+						   res_64k_pa);
+	pr_info("step pre_adopt_audit: rc=%d root_lvl=%d fixmap_slots=%u,%u shared_l3=%pa kimg_l3=%pa fixmap_tables=%u\n",
+		rc, arm64_pgtable_root_level(),
+		(unsigned int)fp.work_slot, (unsigned int)fp.teardown_slot,
+		&fp.shared_l3_pa, &fp.kimg_l3_pa, fp.distinct_l3);
+	if (rc) {
+		fail_step = "pre_adopt_audit";
+		goto err_unwind;
 	}
-#endif
+
+	rc = ptmon_rollback_prepare(&rb, &fp);
+	pr_info("step rollback_prepare: rc=%d\n", rc);
+	if (rc) {
+		fail_step = "rollback_prepare";
+		goto err_unwind;
+	}
+	have_rb = true;
 
 	/*
 	 * Register text-protect and pgtable-write backends while still in
 	 * pass-through (ptmon_full_adopted == false) so static_branch_enable()
 	 * patches kernel text before bm_pte and kernel text are locked down.
+	 * Every pre-ADOPT failure unwinds both registrations before returning.
 	 */
 	apple_gl2_text_protect_ops.allow_refused_alternatives =
 		apple_gl2_ptmon_on_refuse_continue();
 	rc = arm64_text_protect_register_ops(&apple_gl2_text_protect_ops);
 	if (rc) {
-		pr_err("arm64_text_protect_register_ops failed (%d)\n", rc);
-		goto err_free;
+		pr_err("step register_hooks: rc=%d (text_protect)\n", rc);
+		fail_step = "register_hooks";
+		goto err_unwind;
 	}
+	tp_registered = true;
 
 	rc = arm64_pgtable_write_hooks_register(&apple_gl2_pgtable_ops);
 	if (rc) {
-		pr_err("arm64_pgtable_write_hooks_register failed (%d)\n", rc);
-		goto err_free;
+		pr_err("step register_hooks: rc=%d (pgtable_write)\n", rc);
+		fail_step = "register_hooks";
+		goto err_unwind;
 	}
+	pt_registered = true;
+	pr_info("step register_hooks: rc=0\n");
 
 	local_irq_save(irq_flags);
-	rc = ptmon_prepare_swapper_and_reserved_ro(res_4k_pa, res_64k_pa);
-	if (rc) {
-		local_irq_restore(irq_flags);
-		goto err_free;
-	}
+	ptmon_prepare_swapper_and_reserved_ro(&fp, res_4k_pa, res_64k_pa);
 
 	adopt_flags = ((u64)kern_lvl & GL2_PT_ADOPT_LEVEL_MASK) |
 		      GL2_PT_ADOPT_KERNEL |
@@ -1826,68 +2255,98 @@ int __ptmon_init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_ADOPT,
 				   __pa_symbol(swapper_pg_dir),
 				   adopt_flags, 0, 0, 0);
+	adopt_rc = ret.rc;
+	adopt_detail = ret.val;
 	if (adopt_rc_out)
-		*adopt_rc_out = ret.rc;
+		*adopt_rc_out = adopt_rc;
 	if (adopt_detail_out)
-		*adopt_detail_out = ret.val;
+		*adopt_detail_out = adopt_detail;
 	if (ret.rc != 0) {
-#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
-		if (have_rb) {
-			ptmon_rollback_execute(&rb, res_4k_pa, res_64k_pa);
-			local_irq_restore(irq_flags);
-			ptmon_rollback_free(&rb);
-			pr_err("GL2_PT_OP_ADOPT refused (rc=%lld val=%#llx root=%#llx flags=%#llx); rolled back to unmediated boot (on_refuse=continue)\n",
-			       ret.rc, ret.val, (u64)__pa_symbol(swapper_pg_dir),
-			       adopt_flags);
-			rc = (int)ret.rc;
-			goto err_free;
-		}
-#endif
+		/*
+		 * Always undo pre-ADOPT table/section/GXF changes before
+		 * restoring IRQs, independent of on_refuse. If undo fails
+		 * verification, panic unconditionally.
+		 */
+		ptmon_rollback_execute(&rb, &fp, res_4k_pa, res_64k_pa);
+		vrc = ptmon_rollback_verify(&fp);
 		local_irq_restore(irq_flags);
-		panic("apple_gl2_ptmon: GL2_PT_OP_ADOPT failed (rc=%lld val=%#llx root=%#llx flags=%#llx)",
-		      ret.rc, ret.val, (u64)__pa_symbol(swapper_pg_dir),
-		      adopt_flags);
+		if (vrc)
+			panic("apple_gl2_ptmon: ADOPT refused (rc=%lld val=%#llx) and pre-ADOPT undo verification failed (%d); refusing to continue",
+			      adopt_rc, adopt_detail, vrc);
+
+		pr_err("step ADOPT: rc=%lld val=%#llx root=%#llx flags=%#llx\n",
+		       adopt_rc, adopt_detail,
+		       (u64)__pa_symbol(swapper_pg_dir), adopt_flags);
+		ptmon_log_adopt_diag();
+
+		arm64_pgtable_write_hooks_unregister(&apple_gl2_pgtable_ops);
+		pt_registered = false;
+		arm64_text_protect_unregister_ops(&apple_gl2_text_protect_ops);
+		tp_registered = false;
+		if (arm64_pgtable_write_hooks_enabled() ||
+		    arm64_text_protect_enabled())
+			panic("apple_gl2_ptmon: hooks still enabled after ADOPT undo (pt=%d tp=%d); refusing to continue",
+			      arm64_pgtable_write_hooks_enabled(),
+			      arm64_text_protect_enabled());
+
+		pr_info("step pre_adopt_undo: rc=0 (tables_rw=1 sections_rx=1 gxf=0 hooks=0)\n");
+		fail_step = "ADOPT";
+		rc = (int)ret.rc;
+		goto err_unwind;
 	}
 
 	WRITE_ONCE(ptmon_full_adopted, true);
 	smp_wmb();
 	local_irq_restore(irq_flags);
 
-#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
-	if (have_rb)
-		ptmon_rollback_free(&rb);
-#endif
+	ptmon_rollback_free(&rb);
+	have_rb = false;
+
+	pr_info("step ADOPT: rc=0 val=%#llx root=%#llx flags=%#llx\n",
+		adopt_detail, (u64)__pa_symbol(swapper_pg_dir), adopt_flags);
 
 	/*
 	 * Retype reserved user roots before ARM_CPU(0) so TTBR0_EL1 (which
 	 * points to reserved_pg_dir) is a valid typed user root, and so 4K/64K
 	 * reserved switches have matching typed roots ready.
 	 */
-	ret = apple_gl2_ptmon_call(GL2_PT_OP_RETYPE,
+	r16 = apple_gl2_ptmon_call(GL2_PT_OP_RETYPE,
 				   __pa_symbol(reserved_pg_dir),
 				   GL2_PT_FRAME_PT, (u64)user_lvl,
 				   GL2_PT_RETYPE_IS_ROOT, 0);
-	if (ret.rc != 0)
+	if (r16.rc != 0) {
+		pr_err("step RETYPE_reserved: rc=%lld (16k=%lld)\n",
+		       r16.rc, r16.rc);
 		panic("apple_gl2_ptmon: RETYPE(reserved_pg_dir) failed (%lld)",
-		      ret.rc);
+		      r16.rc);
+	}
 
 	if (res_4k_pa) {
-		ret = apple_gl2_ptmon_call(GL2_PT_OP_RETYPE, (u64)res_4k_pa,
-					   GL2_PT_FRAME_USER_4K_PT, 0,
-					   GL2_PT_RETYPE_IS_ROOT, 0);
-		if (ret.rc != 0)
+		r4 = apple_gl2_ptmon_call(GL2_PT_OP_RETYPE, (u64)res_4k_pa,
+					  GL2_PT_FRAME_USER_4K_PT, 0,
+					  GL2_PT_RETYPE_IS_ROOT, 0);
+		if (r4.rc != 0) {
+			pr_err("step RETYPE_reserved: rc=%lld (16k=0 4k=%lld)\n",
+			       r4.rc, r4.rc);
 			panic("apple_gl2_ptmon: RETYPE(reserved_4k_pg_dir) failed (%lld)",
-			      ret.rc);
+			      r4.rc);
+		}
 	}
 
 	if (res_64k_pa) {
-		ret = apple_gl2_ptmon_call(GL2_PT_OP_RETYPE, (u64)res_64k_pa,
+		r64 = apple_gl2_ptmon_call(GL2_PT_OP_RETYPE, (u64)res_64k_pa,
 					   GL2_PT_FRAME_USER_64K_PT, 1,
 					   GL2_PT_RETYPE_IS_ROOT, 0);
-		if (ret.rc != 0)
+		if (r64.rc != 0) {
+			pr_err("step RETYPE_reserved: rc=%lld (16k=0 4k=%lld 64k=%lld)\n",
+			       r64.rc, r4.rc, r64.rc);
 			panic("apple_gl2_ptmon: RETYPE(reserved_64k_pg_dir) failed (%lld)",
-			      ret.rc);
+			      r64.rc);
+		}
 	}
+
+	pr_info("step RETYPE_reserved: rc=0 (16k=%lld 4k=%lld 64k=%lld)\n",
+		r16.rc, r4.rc, r64.rc);
 
 	if (res_4k_pa_out)
 		*res_4k_pa_out = res_4k_pa;
@@ -1896,13 +2355,27 @@ int __ptmon_init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
 
 	return 0;
 
-err_free:
-#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+err_unwind:
+	if (pt_registered)
+		arm64_pgtable_write_hooks_unregister(&apple_gl2_pgtable_ops);
+	if (tp_registered)
+		arm64_text_protect_unregister_ops(&apple_gl2_text_protect_ops);
+	if (arm64_pgtable_write_hooks_enabled() ||
+	    arm64_text_protect_enabled())
+		panic("apple_gl2_ptmon: hooks still enabled after %s unwind (pt=%d tp=%d); refusing to continue",
+		      fail_step, arm64_pgtable_write_hooks_enabled(),
+		      arm64_text_protect_enabled());
 	if (have_rb)
 		ptmon_rollback_free(&rb);
-#endif
 	free_page((unsigned long)res_4k_va);
 	free_pages((unsigned long)res_64k_va, get_order(SZ_64K));
+
+	if (!apple_gl2_ptmon_on_refuse_continue())
+		panic("apple_gl2_ptmon: full-mode activation failed at %s (rc=%d adopt_rc=%lld detail=%#llx); pre-ADOPT state cleanly undone",
+		      fail_step, rc, adopt_rc, adopt_detail);
+
+	pr_err("full-mode activation failed at %s (rc=%d adopt_rc=%lld detail=%#llx); pre-ADOPT state cleanly undone, continuing unmediated (on_refuse=continue)\n",
+	       fail_step, rc, adopt_rc, adopt_detail);
 	return rc;
 }
 

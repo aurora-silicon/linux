@@ -10,13 +10,14 @@
 #include <linux/jump_label.h>
 #include <linux/types.h>
 
-/* ABI v1.4+ constants matching Aura's src/gl2_ptmon_abi.h (up to v1.11) */
+/* ABI v1.4+ constants matching Aura's src/gl2_ptmon_abi.h (up to v1.12) */
 #define GL2_PT_ABI_MIN_VERSION		0x00010004U
 #define GL2_PT_ABI_V1_6			0x00010006U
 #define GL2_PT_ABI_V1_8			0x00010008U
 #define GL2_PT_ABI_V1_9			0x00010009U
 #define GL2_PT_ABI_V1_10		0x0001000AU
 #define GL2_PT_ABI_V1_11		0x0001000BU
+#define GL2_PT_ABI_V1_12		0x0001000CU
 #define GL2_PT_ABI_FULL_MIN_VERSION	GL2_PT_ABI_V1_11
 #define GL2_PT_MAX_CPUS			32U
 #define GL2_PT_MAX_BATCH		32U
@@ -123,6 +124,7 @@
 #define GL2_PT_FEAT_CRASH_REC		BIT_ULL(21)
 /* Bits 22..23 reserved for ABI v1.9 DMA isolation (DART/SART) */
 #define GL2_PT_FEAT_PATCH_EXEC		BIT_ULL(24)
+#define GL2_PT_FEAT_ADOPT_DIAG		BIT_ULL(25)
 
 /* Capability selectors for GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		0ULL
@@ -248,6 +250,21 @@
 #define GL2_PT_ERR_INFO_SEQ		3ULL
 #define GL2_PT_ERR_INFO_CODE		4ULL
 #define GL2_PT_ERR_INFO_OP		5ULL
+#define GL2_PT_ERR_INFO_ADOPT_PA	6ULL
+#define GL2_PT_ERR_INFO_ADOPT_VA	7ULL
+#define GL2_PT_ERR_INFO_ADOPT_RULE	8ULL
+#define GL2_PT_ERR_INFO_ADOPT_INSN	9ULL
+#define GL2_PT_ERR_INFO_ADOPT_PTE	10ULL
+
+#define GL2_PT_ADOPT_REASON_NONE	0U
+#define GL2_PT_ADOPT_REASON_PRECOND	1U
+#define GL2_PT_ADOPT_REASON_MONITOR_WIN	2U
+#define GL2_PT_ADOPT_REASON_TABLE_ATTR	3U
+#define GL2_PT_ADOPT_REASON_TABLE_CLAIM	4U
+#define GL2_PT_ADOPT_REASON_LEAF_GEOM	5U
+#define GL2_PT_ADOPT_REASON_LEAF_WX	6U
+#define GL2_PT_ADOPT_REASON_LEAF_FRAME	7U
+#define GL2_PT_ADOPT_REASON_FORBID_INSN	8U
 
 struct gl2_pt_batch_entry {
 	u64 table_pa;
@@ -441,6 +458,14 @@ struct apple_gl2_ptmon_boot_refusal {
 	u64 mon_op;
 	u64 mon_arg0;
 	u64 mon_arg1;
+	bool has_adopt_diag;
+	u32 adopt_reason;
+	u32 adopt_level;
+	u32 adopt_rule;
+	u32 adopt_insn;
+	u64 adopt_pa;
+	u64 adopt_va;
+	u64 adopt_pte;
 };
 
 struct apple_gl2_ptmon_trace {
@@ -477,6 +502,7 @@ void apple_gl2_ptmon_read_last_refusal(struct apple_gl2_ptmon_refusal *out);
 const char *apple_gl2_ptmon_op_name(u32 slot);
 const char *apple_gl2_ptmon_vec_name(u32 vector_slot);
 const char *apple_gl2_ptmon_abort_name(u32 check_failed);
+const char *apple_gl2_ptmon_adopt_reason_name(u32 reason);
 const char *apple_gl2_ptmon_reset_st_name(u32 status_byte);
 const struct apple_gl2_ptmon_trace *apple_gl2_ptmon_get_trace(void);
 const char *apple_gl2_ptmon_stage_name(enum apple_gl2_ptmon_stage stage);
