@@ -87,6 +87,9 @@ obj-$(CONFIG_ARM64_MPAM)		+= mpam.o
 obj-$(CONFIG_ARM64_MTE)			+= mte.o
 obj-$(CONFIG_ARM64_APPLE_TEXT_PROTECT)	+= apple_insn_rules.o apple_text_protect.o
 obj-$(CONFIG_ARM64_APPLE_GL2_PTMON)	+= apple_gl2_ptmon.o apple_gl2_ptmon_asm.o
+ifeq ($(CONFIG_DEBUG_FS),y)
+obj-$(CONFIG_ARM64_APPLE_GL2_PTMON)	+= apple_gl2_ptmon_debugfs.o
+endif
 obj-$(CONFIG_ARM64_INSN_SCAN_KUNIT_TEST) += apple_insn_rules.o apple_insn_rules_kunit.o
 obj-$(CONFIG_ARM64_TEXT_PROTECT)	+= text-protect.o
 obj-y					+= vdso-wrap.o
