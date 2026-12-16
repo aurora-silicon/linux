@@ -47,6 +47,7 @@
 #include "dcp-hdcp-wire.h"
 #include "dcp-internal.h"
 #include "iomfb_iboot.h"
+#include "t8132_ext_drm.h"
 
 
 /*
@@ -1179,7 +1180,7 @@ static struct apple_dcp_afkep *dcp_hdcp_start_one(struct apple_dcp *dcp, u8 endp
 		dev_warn(dcp->dev, "HDCP: %s endpoint %#x not started: %d\n", what,
 			 endpoint, ret);
 	else
-		dev_info(dcp->dev, "HDCP: started the %s endpoint %#x\n", what, endpoint);
+		dev_dbg(dcp->dev, "HDCP: started the %s endpoint %#x\n", what, endpoint);
 	return ep;
 }
 
@@ -1332,7 +1333,7 @@ struct dcp_hdcp *dcp_hdcp_init(struct apple_dcp *dcp)
 	h->tx.ctx = h;
 	h->tx.channel = channel;
 	WRITE_ONCE(dcp->hdcp, h);
-	dev_info(dcp->dev, "HDCP: transmitter on SEP channel %u\n", channel);
+	dev_dbg(dcp->dev, "HDCP: transmitter on SEP channel %u\n", channel);
 	return h;
 }
 
@@ -1522,9 +1523,17 @@ static void dcp_hdcp_atomic_check_conn(struct drm_connector *conn,
 		new->content_protection = DRM_MODE_CONTENT_PROTECTION_DESIRED;
 }
 
+static bool dcp_hdcp_is_t8132_ext(const struct drm_connector *conn)
+{
+	KUNIT_STATIC_STUB_REDIRECT(dcp_hdcp_is_t8132_ext, conn);
+	return t8132_ext_connector(conn);
+}
+
 void dcp_hdcp_atomic_check(struct drm_connector *conn,
 			   struct drm_atomic_commit *state)
 {
+	if (dcp_hdcp_is_t8132_ext(conn))
+		return;
 	dcp_hdcp_atomic_check_conn(conn, state,
 				   to_apple_connector(conn)->hdcp_attached);
 }
@@ -1544,15 +1553,19 @@ void dcp_hdcp_commit(struct drm_atomic_commit *state)
 	int i;
 
 	for_each_new_connector_in_state(state, conn, new, i) {
-		struct apple_connector *connector = to_apple_connector(conn);
-		struct platform_device *pdev = READ_ONCE(connector->dcp);
+		struct apple_connector *connector;
+		struct platform_device *pdev;
 		struct apple_dcp *dcp;
 
+		if (dcp_hdcp_is_t8132_ext(conn))
+			continue;
+		connector = to_apple_connector(conn);
 		if (!connector->hdcp_attached)
 			continue;
 		WRITE_ONCE(connector->hdcp_type, new->hdcp_content_type);
 		WRITE_ONCE(connector->hdcp_want, new->content_protection !=
 				DRM_MODE_CONTENT_PROTECTION_UNDESIRED);
+		pdev = READ_ONCE(connector->dcp);
 		dcp = pdev ? platform_get_drvdata(pdev) : NULL;
 		if (dcp && READ_ONCE(dcp->hdcp))
 			dcp_hdcp_sync(dcp->hdcp);

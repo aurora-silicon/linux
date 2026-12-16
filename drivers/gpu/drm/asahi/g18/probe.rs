@@ -419,7 +419,7 @@ fn prepare_t8152_device(
     };
 
     if g18_live_boot::stage_runs_firmware(stage) {
-        // J873 DRAM ends at 0x106_0000_0000, inside a 42-bit output space.
+        // T8152 DRAM resides inside the 42-bit UAT output address space.
         unsafe { pdev.dma_set_mask_and_coherent(DmaMask::try_new(soc.uat_oas)?)? };
     }
 

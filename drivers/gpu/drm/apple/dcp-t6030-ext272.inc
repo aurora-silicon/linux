@@ -191,7 +191,8 @@ static int dcp_ext272_map(struct apple_dcp *dcp, struct dcp_ext272 *x)
 			return -ENOMEM;
 	}
 
-	x->fe_first = of_device_is_compatible(dev->of_node, "apple,t6031-dcpext");
+	x->fe_first = of_device_is_compatible(dev->of_node, "apple,t6031-dcpext") ||
+		      of_device_is_compatible(dev->of_node, "apple,t6034-dcpext");
 	if (x->fe_first) {
 		ret = of_parse_phandle_with_fixed_args(dev->of_node, "apple,ext-idle-power",
 						       2, 0, &win);

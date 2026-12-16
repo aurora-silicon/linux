@@ -515,12 +515,22 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('ignore-sleep-handoff', 'wd1-suspend-stops', 'no-bark-in-start',
                                    'no-status-clear', 'reconfig-before-bark', 'register-after-arm',
                                    'hwrunning-after-arm', 'no-wd1-adopt',
-                                   'no-t6050-wake-restore'), out()),
+                                   'no-t6050-wake-restore', 'wd1-hib-no-arm',
+                                   'thaw-clobbers-backstop'), out()),
+    # 9250adf4c15e8 recycles busnum before USB_BUS_REMOVE and notifies outside usb_bus_idr_lock.
+    'usb-bus-notify-order-tests.py': [(out(), PASS),
+                                      (out() + ['--old-ref', '9250adf4c15e8'], KILL)]
+        + mutations('--mutation', ('notify-remove-unlocked', 'notify-add-unlocked',
+                                   'idr-remove-before-notify'), out()),
     # c80d78247f3d frees the image's swap pages while its signature may still be on the disk.
     'hibernate-signature-tests.py': [(out(), PASS),
                                      (out() + ['--old-ref', 'c80d78247f3de9d7444bf903207d472f26585af4'], KILL)]
         + mutations('--mutation', ('writer-free-always', 'writer-ignore-map-page',
                                    'free-unchecked', 'no-flush'), out()),
+    'hibernate-layout-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('hash-zero-rel', 'rel-nomap-not-kept',
+                                   'mbox-nomap-not-kept', 'no-t8103-exclude',
+                                   'reject-identity-dma-ranges'), out()),
     'apple-m4-pmu-tests.py': [([], PASS)]
         + mutations('--mutation', ('m1-layout', 'cycles-anywhere', 'expose-8-9', 'flags-in-event'), []),
     # 255761f1d55f leaves streams on a domain whose paging attach failed part way.
@@ -1403,7 +1413,8 @@ ASAHI_TESTS = {
                                    'no-defer-on-s2r-noirq',
                                    'require-fw-resume',
                                    'skip-warm-irq-hw',
-                                   'rc-ctl-only'), []),
+                                   'rc-ctl-only',
+                                   'block-non-pipe-rst'), []),
     'pcie-apple-storm-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-gated-count', 'no-stop-flag'), []),
     'pcie-apple-phased-resume-tests.py': [([], PASS)]
@@ -1820,6 +1831,7 @@ SUITES = [
     ('fwabi-gpu-gen-g17p-region-c', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'g17p-region-c'], KILL),
     ('fwabi-gpu-gen-g17p-policy-under', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'g17p-policy-under'], KILL),
     ('fwabi-gpu-gen-flip-g15-word', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'flip-g15-word'], KILL),
+    ('fwabi-gpu-gen-g15c-as-g15s', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'g15c-as-g15s'], KILL),
     ('fwabi-gpu-cluster', FWABI, ['python3', '-I', '-B', 'gpu-cluster-check-tests.py']),
     ('fwabi-gpu-cluster-src-offset', FWABI, ['python3', '-I', '-B', 'gpu-cluster-check-tests.py', '--mutation', 'src-offset'], KILL),
     ('fwabi-gpu-cluster-src-size', FWABI, ['python3', '-I', '-B', 'gpu-cluster-check-tests.py', '--mutation', 'src-size'], KILL),

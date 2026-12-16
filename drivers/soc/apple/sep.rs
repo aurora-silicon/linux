@@ -2601,7 +2601,7 @@ impl SepData {
         match next {
             control::Survey::Registered => {
                 diag::hwrng(true);
-                dev_info_ratelimited!(
+                dev_dbg!(
                     this.dev,
                     "hwrng: registered after ready-phase survey (attempt {})\n",
                     attempt
@@ -2788,13 +2788,13 @@ impl SepData {
                 self.xarm.lock().os_uuid = Some(uuid);
                 diag::identity_source(diag::IdentitySource::Override);
                 diag::os_identity(diag::OsIdentity::Explicit);
-                dev_info_ratelimited!(self.dev, "xART: using explicit OS identity\n");
+                dev_dbg!(self.dev, "xART: using explicit OS identity\n");
             }
             os_identity::Selection::Chosen(uuid) => {
                 self.xarm.lock().os_uuid = Some(uuid);
                 diag::identity_source(diag::IdentitySource::DeviceTree);
                 diag::os_identity(diag::OsIdentity::Chosen);
-                dev_info_ratelimited!(self.dev, "xART: using /chosen/apfs-preboot-uuid\n");
+                dev_dbg!(self.dev, "xART: using /chosen/apfs-preboot-uuid\n");
             }
             os_identity::Selection::Unavailable => {
                 self.xarm.lock().os_uuid = None;
@@ -3322,7 +3322,7 @@ impl SepData {
             }
             None => self.cold_match_contexts.lock().len(),
         };
-        dev_info_ratelimited!(self.dev, "scrd: cold-match credential established {} ({} live)\n", ok, live);
+        dev_dbg!(self.dev, "scrd: cold-match credential established {} ({} live)\n", ok, live);
         ok
     }
 
@@ -3393,7 +3393,7 @@ impl SepData {
             let answer = crate::scrd::parse_policy_answer(&out);
             let generation = self.match_context_generation.load(Relaxed).wrapping_add(1);
             match answer {
-                Some(a) => dev_info_ratelimited!(
+                Some(a) => dev_dbg!(
                     self.dev,
                     "scrd: unlock preflight: policy device-owner-biometry, user {}, request {:#x}, parameters 1, status {}, satisfied {}, requirement {:?}, generation {}\n",
                     user.value(),
@@ -3421,7 +3421,7 @@ impl SepData {
                 return None;
             }
             if a.requirement.is_some_and(|(_, _, flags)| flags & 1 != 0) {
-                dev_info_ratelimited!(self.dev, "scrd: unlock preflight: requirement carries acm-mechanism-bit0\n");
+                dev_dbg!(self.dev, "scrd: unlock preflight: requirement carries acm-mechanism-bit0\n");
             }
             Some(())
         })();
@@ -3611,7 +3611,7 @@ impl SepData {
             ready::publish(&**this, false, false, || {});
             return;
         }
-        dev_info_ratelimited!(
+        dev_dbg!(
             this.dev,
             "attach: {} endpoints advertised in {} messages\n",
             this.endpoint_count(),

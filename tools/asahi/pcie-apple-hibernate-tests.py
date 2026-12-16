@@ -182,6 +182,7 @@ struct hw_info {
 	bool tunneled;
 	bool root_bus_only;
 	bool s2r_noirq;
+	bool pipe_rst;
 	u32 port_perst;
 };
 
@@ -526,7 +527,7 @@ int main(void)
 
 	assert(apple_pcie_restore_noirq(&dev) == 0);
 	assert(port.hib_cold == true);
-	assert(port.hib_config_blocked == true);
+	assert(port.hib_config_blocked == false);
 	/* Must snapshot PCI config in restore_noirq even though s2r_noirq=true */
 	assert(g_walk_calls == 1);
 	assert(port.port_up_calls == 0);
@@ -653,7 +654,7 @@ int main(void)
 	g_fw_resume = true;
 	apple_pcie_hib_restore_noirq(&pcie, "S2R", !pcie.hw->s2r_noirq);
 	assert(port.hib_cold == true);
-	assert(port.hib_config_blocked == true);
+	assert(port.hib_config_blocked == false);
 	assert(g_walk_calls == 1);
 
 	assert(apple_pcie_resume(&dev) == 0);
@@ -667,6 +668,21 @@ int main(void)
 	assert(g_restore_order_idx == 2);
 	assert(g_restore_order[0] == g_root_dev.id);
 	assert(g_restore_order[1] == g_ep_dev.id);
+
+	/* 8b. T8152 pipe_rst deferred bring-up still blocks ECAM until apple_pcie_resume() */
+	reset_globals();
+	hw = (struct hw_info){ .s2r_noirq = false, .pipe_rst = true };
+	init_host(&pcie, &dev, &hw, &bridge, &port, &np);
+	set_rc_running(true);
+	apple_pcie_hib_save(&pcie);
+	port.reg_linksts = 0;
+	g_fw_resume = true;
+	apple_pcie_hib_restore_noirq(&pcie, "S2R", !pcie.hw->s2r_noirq);
+	assert(port.hib_cold == true);
+	assert(port.hib_config_blocked == true);
+	assert(apple_pcie_resume(&dev) == 0);
+	assert(port.hib_cold == false);
+	assert(port.hib_config_blocked == false);
 
 	/* 9. Power-gated (U32_MAX) and stopped (0/0) RC checks */
 	set_rc_regs(0, 0);
@@ -717,6 +733,10 @@ def apply_mutation(src: str, mutation: str | None) -> str:
         old = "\treturn (ctl & CORE_RC_CTL_RUN) || (stat & CORE_RC_STAT_READY);"
         assert old in src
         return src.replace(old, "\treturn ctl & CORE_RC_CTL_RUN;", 1)
+    if mutation == "block-non-pipe-rst":
+        old = "\t\tif ((pcie->hw->pipe_rst && defer_bringup) || !rc_up)"
+        assert old in src
+        return src.replace(old, "\t\tif (defer_bringup || !rc_up)", 1)
     raise ValueError(f"unknown mutation: {mutation}")
 
 

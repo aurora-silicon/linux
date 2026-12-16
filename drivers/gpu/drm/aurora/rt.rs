@@ -553,13 +553,36 @@ pub(crate) mod classic {
     /// Bytes of the window an SCS-capable pool and its freelist take (stock
     /// `client::SCS_POOL_WINDOW`, g16/hw.rs:1394).
     pub(crate) const POOL_WINDOW: u64 = 0x1000_0000;
+    /// Bytes of the wide render SCS window on >=4-cluster Classic GPUs (512 MiB, stock
+    /// `client::WIDE_RENDER_WINDOW`, g16/hw.rs).
+    pub(crate) const WIDE_RENDER_WINDOW: u64 = 0x2000_0000;
     /// The most seeds of an SCS-capable pool: the whole rows whose pool and freelist fit one
     /// window, 126 rows (stock `MAX_SCS_SEEDS`).
     pub(crate) const MAX_SCS_SEEDS: u32 = max_window_seeds(POOL_WINDOW);
+    /// The most seeds of a wide Classic render SCS pool: 254 rows (130,048 seeds) plus its
+    /// 4 MiB freelist fit inside [`WIDE_RENDER_WINDOW`], and 254 * 64 B = 16,256 B fits inside
+    /// the 16 KiB page list.
+    pub(crate) const MAX_WIDE_RENDER_SEEDS: u32 = max_window_seeds(WIDE_RENDER_WINDOW);
     const _: () = assert!(BASE_SEEDS % SEEDS_PER_ROW == 0 && MAX_SCS_SEEDS % SEEDS_PER_ROW == 0);
     const _: () = assert!(BASE_SEEDS < FREELIST_RECORDS && FREELIST_RECORDS < MAX_SCS_SEEDS);
     const _: () = assert!(MAX_SCS_SEEDS < SCS_FREELIST_RECORDS);
     const _: () = assert!(MAX_SCS_SEEDS == 126 * SEEDS_PER_ROW);
+    const _: () = assert!(
+        MAX_WIDE_RENDER_SEEDS % SEEDS_PER_ROW == 0
+            && MAX_WIDE_RENDER_SEEDS == 254 * SEEDS_PER_ROW
+            && MAX_WIDE_RENDER_SEEDS < SCS_FREELIST_RECORDS
+            && (MAX_WIDE_RENDER_SEEDS / SEEDS_PER_ROW) as u64 * ROW_STRIDE <= 0x4000
+    );
+
+    /// Maximum Classic render SCS pool seeds for `clusters` GPU clusters: 512 MiB on >=4-cluster
+    /// parts (e.g. 40-core G15C), 256 MiB otherwise (stock `Config::wide_render_scs`).
+    pub(crate) const fn render_max_seeds(clusters: u32) -> u32 {
+        if clusters >= 4 {
+            MAX_WIDE_RENDER_SEEDS
+        } else {
+            MAX_SCS_SEEDS
+        }
+    }
 
     /// The freelist records (+0x1c) of a pool of `seeds`: an SCS-capable pool's
     /// [`SCS_FREELIST_RECORDS`], a base pool's [`FREELIST_RECORDS`].
@@ -601,10 +624,7 @@ pub(crate) mod classic {
         Ok(super::g17p_extra_bytes(active_cores, pages)? / SEED_BYTES)
     }
 
-    /// Seeds a pool needs to serve requests of `pages` per stage at once (one dispatch, or a
-    /// render's two stages): the base pool and every stage's [`extra_pages`], in whole rows
-    /// (stock `required_seeds`). E2BIG beyond [`MAX_SCS_SEEDS`].
-    pub(crate) fn required_seeds(active_cores: u32, pages: &[u16]) -> Result<u32> {
+    fn required_seeds_capped(active_cores: u32, pages: &[u16], max_seeds: u32) -> Result<u32> {
         let mut seeds = u64::from(BASE_SEEDS);
         for &stage in pages {
             seeds = seeds
@@ -613,19 +633,40 @@ pub(crate) mod classic {
         }
         let row = u64::from(SEEDS_PER_ROW);
         let seeds = seeds.checked_add(row - 1).ok_or(EOVERFLOW)? / row * row;
-        if seeds > u64::from(MAX_SCS_SEEDS) {
+        if seeds > u64::from(max_seeds) {
             return Err(E2BIG);
         }
         u32::try_from(seeds).map_err(|_| E2BIG)
+    }
+
+    /// Seeds a pool needs to serve requests of `pages` per stage at once (one dispatch, or a
+    /// render's two stages): the base pool and every stage's [`extra_pages`], in whole rows
+    /// (stock `required_seeds`). E2BIG beyond [`MAX_SCS_SEEDS`].
+    pub(crate) fn required_seeds(active_cores: u32, pages: &[u16]) -> Result<u32> {
+        required_seeds_capped(active_cores, pages, MAX_SCS_SEEDS)
+    }
+
+    /// Seeds a Classic render pool needs on `clusters` GPU clusters: allows
+    /// [`MAX_WIDE_RENDER_SEEDS`] on >=4-cluster parts and keeps [`MAX_SCS_SEEDS`] otherwise.
+    pub(crate) fn required_render_seeds(
+        active_cores: u32,
+        clusters: u32,
+        pages: &[u16],
+    ) -> Result<u32> {
+        required_seeds_capped(active_cores, pages, render_max_seeds(clusters))
+    }
+
+    fn pool_seeds_capped(active_cores: u32, pages: [u16; 2], max_seeds: u32) -> Result<u32> {
+        let largest = pages[0].max(pages[1]);
+        required_seeds_capped(active_cores, &[largest, largest], max_seeds)
+            .or_else(|_| required_seeds_capped(active_cores, &pages, max_seeds))
     }
 
     /// Seeds of the pools made for requests of `pages` per stage: two stages at the larger one
     /// where that fits, else the request itself (stock `pool_seeds`). The pools serve every later
     /// command of the VM and never grow once the hardware may hold them.
     pub(crate) fn pool_seeds(active_cores: u32, pages: [u16; 2]) -> Result<u32> {
-        let largest = pages[0].max(pages[1]);
-        required_seeds(active_cores, &[largest, largest])
-            .or_else(|_| required_seeds(active_cores, &pages))
+        pool_seeds_capped(active_cores, pages, MAX_SCS_SEEDS)
     }
 
     /// The pool a command with scratch runs on: one of at least `needed` seeds, or, while its VM
@@ -654,19 +695,21 @@ pub(crate) mod classic {
         /// the reservation (EINVAL), and its pool is sized for the reservation.
         pub(crate) fn render(
             active_cores: u32,
+            clusters: u32,
             pages: [u16; 2],
             reserved: [u16; 2],
         ) -> Result<Self> {
             if pages == [0; 2] {
                 return Ok(Self::default());
             }
-            let needed = required_seeds(active_cores, &pages)?;
-            if needed > required_seeds(active_cores, &reserved)? {
+            let max_seeds = render_max_seeds(clusters);
+            let needed = required_seeds_capped(active_cores, &pages, max_seeds)?;
+            if needed > required_seeds_capped(active_cores, &reserved, max_seeds)? {
                 return Err(EINVAL);
             }
             Ok(Self {
                 needed,
-                pool: pool_seeds(active_cores, reserved)?,
+                pool: pool_seeds_capped(active_cores, reserved, max_seeds)?,
             })
         }
 
