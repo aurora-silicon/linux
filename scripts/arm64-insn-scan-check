@@ -1,0 +1,32 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Wrapper that builds the host ELF scanner against the freestanding
+# table-driven scanner in arch/arm64/lib/insn_scan.c and runs it.
+set -eu
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+srctree=$(CDPATH= cd -- "$script_dir/.." && pwd)
+
+tool_src="$script_dir/arm64-insn-scan-check.c"
+scan_src="$srctree/arch/arm64/lib/insn_scan.c"
+scan_hdr="$srctree/arch/arm64/include/asm/insn_scan.h"
+
+cache_dir="${XDG_CACHE_HOME:-${TMPDIR:-/tmp}}/arm64-insn-scan-check-$(id -u)"
+mkdir -p "$cache_dir"
+bin="$cache_dir/arm64-insn-scan-check"
+
+rebuild=0
+if [ ! -x "$bin" ] || [ "$tool_src" -nt "$bin" ] || [ "$scan_src" -nt "$bin" ] || [ "$scan_hdr" -nt "$bin" ]; then
+	rebuild=1
+fi
+
+if [ "$rebuild" -eq 1 ]; then
+	tmpbin="$bin.tmp.$$"
+	${HOSTCC:-cc} -O2 -Wall -Wextra -Werror \
+		-iquote "$srctree/arch/arm64/include/asm" \
+		"$tool_src" "$scan_src" -o "$tmpbin"
+	mv -f "$tmpbin" "$bin"
+fi
+
+exec "$bin" "$@"
