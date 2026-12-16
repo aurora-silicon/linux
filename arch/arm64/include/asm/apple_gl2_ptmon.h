@@ -600,6 +600,34 @@ void apple_gl2_pgtable_set_linear_prot(phys_addr_t pa, unsigned int npages,
 void apple_gl2_pgtable_read_stats(struct apple_gl2_pgtable_stats *total);
 
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+enum apple_gl2_ptmon_we_kind {
+	PTMON_WE_DIRECT = 0,
+	PTMON_WE_BATCH1,
+	PTMON_WE_LIN_RO,
+	PTMON_WE_LIN_RW,
+	PTMON_WE_NR_KINDS,
+};
+
+struct apple_gl2_ptmon_we_site {
+	unsigned long ip;
+	u64 calls;
+	u64 ticks;
+	s8 level;
+	u8 kind;
+};
+
+struct apple_gl2_ptmon_we_snapshot {
+	unsigned int nr;
+	unsigned int cap;
+	u64 total_calls;
+	u64 total_ticks;
+	u64 overflow_calls;
+	u64 overflow_ticks;
+	u64 kind_calls[PTMON_WE_NR_KINDS];
+	u64 kind_ticks[PTMON_WE_NR_KINDS];
+	struct apple_gl2_ptmon_we_site *sites;
+};
+
 const char *apple_gl2_ptmon_stop_stage_name(void);
 const char *apple_gl2_ptmon_arm_mode_name(void);
 const char *apple_gl2_ptmon_adopt_mode_name(void);
@@ -614,6 +642,7 @@ bool apple_gl2_ptmon_is_late_adopt_pending(void);
 void apple_gl2_ptmon_late_adopt(void);
 void apple_gl2_ptmon_reset_kstats(void);
 void apple_gl2_pgtable_reset_stats(void);
+void apple_gl2_pgtable_read_we_sites(struct apple_gl2_ptmon_we_snapshot *snap);
 #else
 static inline bool apple_gl2_ptmon_on_refuse_continue(void)
 {

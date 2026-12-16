@@ -12,6 +12,10 @@
 #include <linux/apple_gl2_ftpm.h>
 #include <linux/atomic.h>
 #include <linux/bitops.h>
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+#include <linux/cpu.h>
+#include <linux/hash.h>
+#endif
 #include <linux/errno.h>
 #include <linux/gfp.h>
 #include <linux/init.h>
@@ -53,10 +57,74 @@ static DEFINE_PER_CPU(struct apple_gl2_pgtable_stats, ptmon_pg_stats);
 #define ptmon_dbg_now()		__arch_counter_get_cntvct()
 #define ptmon_dbg_add(field, v)	raw_cpu_add(ptmon_pg_stats.field, (v))
 #define ptmon_dbg_inc(field)	raw_cpu_inc(ptmon_pg_stats.field)
+
+#define PTMON_WE_SITE_BITS	8U
+#define PTMON_WE_SITE_SLOTS	BIT(PTMON_WE_SITE_BITS)
+
+struct ptmon_we_pcpu {
+	struct apple_gl2_ptmon_we_site slots[PTMON_WE_SITE_SLOTS];
+	u64 overflow_calls;
+	u64 overflow_ticks;
+	u64 kind_calls[PTMON_WE_NR_KINDS];
+	u64 kind_ticks[PTMON_WE_NR_KINDS];
+};
+
+static DEFINE_PER_CPU(struct ptmon_we_pcpu, ptmon_we_sites);
+
+static void ptmon_record_we_site(unsigned long caller, int level,
+				 enum apple_gl2_ptmon_we_kind kind, u64 dt)
+{
+	unsigned long flags;
+	unsigned long key_ip = caller ? caller : 1UL;
+	u64 key = (u64)key_ip ^ ((u64)(u8)level << 48) ^ ((u64)kind << 56);
+	unsigned int idx = hash_64(key, PTMON_WE_SITE_BITS);
+	struct ptmon_we_pcpu *tbl;
+	unsigned int probe;
+
+	local_irq_save(flags);
+	tbl = this_cpu_ptr(&ptmon_we_sites);
+	if (kind < PTMON_WE_NR_KINDS) {
+		tbl->kind_calls[kind]++;
+		tbl->kind_ticks[kind] += dt;
+	}
+	for (probe = 0; probe < PTMON_WE_SITE_SLOTS; probe++) {
+		struct apple_gl2_ptmon_we_site *e =
+			&tbl->slots[(idx + probe) & (PTMON_WE_SITE_SLOTS - 1)];
+
+		if (!e->ip) {
+			e->level = (s8)level;
+			e->kind = (u8)kind;
+			e->calls = 1;
+			e->ticks = dt;
+			smp_wmb();
+			WRITE_ONCE(e->ip, key_ip);
+			local_irq_restore(flags);
+			return;
+		}
+		if (e->ip == key_ip && e->level == (s8)level &&
+		    e->kind == (u8)kind) {
+			e->calls++;
+			e->ticks += dt;
+			local_irq_restore(flags);
+			return;
+		}
+	}
+	tbl->overflow_calls++;
+	tbl->overflow_ticks += dt;
+	local_irq_restore(flags);
+}
 #else
 #define ptmon_dbg_now()		0ULL
 #define ptmon_dbg_add(field, v)	do { (void)(v); } while (0)
 #define ptmon_dbg_inc(field)	do { } while (0)
+static inline void ptmon_record_we_site(unsigned long caller, int level,
+					unsigned int kind, u64 dt)
+{
+}
+#define PTMON_WE_DIRECT		0U
+#define PTMON_WE_BATCH1		1U
+#define PTMON_WE_LIN_RO		2U
+#define PTMON_WE_LIN_RW		3U
 #endif
 
 /*
@@ -245,10 +313,13 @@ static void ptmon_mon_flush_batch_buf(unsigned int cpu, u32 cnt,
 
 	if (cnt == 1) {
 		const struct gl2_pt_batch_entry *e = &ptmon_batch_buf[cpu][0];
+		u64 tw = ptmon_dbg_now();
 
 		ret = apple_gl2_ptmon_call(GL2_PT_OP_WRITE_ENTRY, e->table_pa,
 					   e->index, e->new_pte,
 					   e->expected_level, 0);
+		ptmon_record_we_site(caller, (int)e->expected_level,
+				     PTMON_WE_BATCH1, ptmon_dbg_now() - tw);
 		if (unlikely(ret.rc < 0))
 			ptmon_pt_fail_closed("WRITE_ENTRY", ret.rc, e->table_pa,
 					     e->index, (int)e->expected_level,
@@ -287,8 +358,14 @@ static void ptmon_pt_write_entry(ptval_t *slot, ptval_t val, int level,
 	ptmon_slot_to_table_pa_idx(slot, &table_pa, &idx);
 	raw_cpu_inc(ptmon_pg_stats.write_entry_calls);
 
-	ret = apple_gl2_ptmon_call(GL2_PT_OP_WRITE_ENTRY, table_pa, idx, val,
-				   (u64)level, 0);
+	{
+		u64 tw = ptmon_dbg_now();
+
+		ret = apple_gl2_ptmon_call(GL2_PT_OP_WRITE_ENTRY, table_pa, idx,
+					   val, (u64)level, 0);
+		ptmon_record_we_site(caller, level, PTMON_WE_DIRECT,
+				     ptmon_dbg_now() - tw);
+	}
 	if (unlikely(ret.rc < 0))
 		ptmon_pt_fail_closed("WRITE_ENTRY", ret.rc, table_pa, idx,
 				     level, val, caller);
@@ -1015,6 +1092,7 @@ static void ptmon_set_linear_pages_prot(phys_addr_t pa, unsigned int npages,
 			if (new_pte != pte) {
 				struct apple_gl2_ret ret;
 				u64 tm = ptmon_dbg_now();
+				u64 dt;
 
 				walk_ticks += tm - t0;
 				ret = apple_gl2_ptmon_call(GL2_PT_OP_WRITE_ENTRY,
@@ -1022,7 +1100,13 @@ static void ptmon_set_linear_pages_prot(phys_addr_t pa, unsigned int npages,
 							   new_pte,
 							   ARM64_PGTABLE_LEVEL_L3,
 							   0);
-				mon_ticks += ptmon_dbg_now() - tm;
+				dt = ptmon_dbg_now() - tm;
+				mon_ticks += dt;
+				ptmon_record_we_site(caller,
+						     ARM64_PGTABLE_LEVEL_L3,
+						     ro ? PTMON_WE_LIN_RO :
+							  PTMON_WE_LIN_RW,
+						     dt);
 				if (unlikely(ret.rc < 0))
 					ptmon_pt_fail_closed("WRITE_ENTRY(lin)",
 							     ret.rc, (u64)l3_pa,
@@ -2662,15 +2746,102 @@ void apple_gl2_pgtable_read_stats(struct apple_gl2_pgtable_stats *total)
 }
 
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+static void ptmon_pgtable_reset_cpu(void *unused)
+{
+	memset(this_cpu_ptr(&ptmon_pg_stats), 0, sizeof(ptmon_pg_stats));
+	memset(this_cpu_ptr(&ptmon_we_sites), 0, sizeof(ptmon_we_sites));
+}
+
 void apple_gl2_pgtable_reset_stats(void)
 {
 	int cpu;
 
+	cpus_read_lock();
+	on_each_cpu(ptmon_pgtable_reset_cpu, NULL, 1);
 	for_each_possible_cpu(cpu) {
-		struct apple_gl2_pgtable_stats *s =
-			per_cpu_ptr(&ptmon_pg_stats, cpu);
+		if (cpu_online(cpu))
+			continue;
+		memset(per_cpu_ptr(&ptmon_pg_stats, cpu), 0,
+		       sizeof(ptmon_pg_stats));
+		memset(per_cpu_ptr(&ptmon_we_sites, cpu), 0,
+		       sizeof(ptmon_we_sites));
+	}
+	cpus_read_unlock();
+}
 
-		memset(s, 0, sizeof(*s));
+void apple_gl2_pgtable_read_we_sites(struct apple_gl2_ptmon_we_snapshot *snap)
+{
+	int cpu;
+	unsigned int i, j;
+
+	snap->nr = 0;
+	snap->total_calls = 0;
+	snap->total_ticks = 0;
+	snap->overflow_calls = 0;
+	snap->overflow_ticks = 0;
+	memset(snap->kind_calls, 0, sizeof(snap->kind_calls));
+	memset(snap->kind_ticks, 0, sizeof(snap->kind_ticks));
+
+	for_each_possible_cpu(cpu) {
+		const struct ptmon_we_pcpu *tbl =
+			per_cpu_ptr(&ptmon_we_sites, cpu);
+
+		snap->overflow_calls += READ_ONCE(tbl->overflow_calls);
+		snap->overflow_ticks += READ_ONCE(tbl->overflow_ticks);
+		for (i = 0; i < PTMON_WE_NR_KINDS; i++) {
+			snap->kind_calls[i] += READ_ONCE(tbl->kind_calls[i]);
+			snap->kind_ticks[i] += READ_ONCE(tbl->kind_ticks[i]);
+		}
+
+		for (i = 0; i < PTMON_WE_SITE_SLOTS; i++) {
+			const struct apple_gl2_ptmon_we_site *e = &tbl->slots[i];
+			unsigned long ip = READ_ONCE(e->ip);
+			u64 calls, ticks;
+			s8 level;
+			u8 kind;
+			bool merged = false;
+
+			if (!ip)
+				continue;
+			smp_rmb();
+			calls = READ_ONCE(e->calls);
+			ticks = READ_ONCE(e->ticks);
+			level = READ_ONCE(e->level);
+			kind = READ_ONCE(e->kind);
+			if (!calls)
+				continue;
+
+			for (j = 0; j < snap->nr; j++) {
+				if (snap->sites[j].ip == ip &&
+				    snap->sites[j].level == level &&
+				    snap->sites[j].kind == kind) {
+					snap->sites[j].calls += calls;
+					snap->sites[j].ticks += ticks;
+					merged = true;
+					break;
+				}
+			}
+			if (!merged) {
+				if (snap->nr < snap->cap) {
+					struct apple_gl2_ptmon_we_site *dst =
+						&snap->sites[snap->nr++];
+
+					dst->ip = ip;
+					dst->calls = calls;
+					dst->ticks = ticks;
+					dst->level = level;
+					dst->kind = kind;
+				} else {
+					snap->overflow_calls += calls;
+					snap->overflow_ticks += ticks;
+				}
+			}
+		}
+	}
+
+	for (i = 0; i < PTMON_WE_NR_KINDS; i++) {
+		snap->total_calls += snap->kind_calls[i];
+		snap->total_ticks += snap->kind_ticks[i];
 	}
 }
 #endif
@@ -2705,6 +2876,17 @@ void apple_gl2_pgtable_read_stats(struct apple_gl2_pgtable_stats *total)
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 void apple_gl2_pgtable_reset_stats(void)
 {
+}
+
+void apple_gl2_pgtable_read_we_sites(struct apple_gl2_ptmon_we_snapshot *snap)
+{
+	snap->nr = 0;
+	snap->total_calls = 0;
+	snap->total_ticks = 0;
+	snap->overflow_calls = 0;
+	snap->overflow_ticks = 0;
+	memset(snap->kind_calls, 0, sizeof(snap->kind_calls));
+	memset(snap->kind_ticks, 0, sizeof(snap->kind_ticks));
 }
 #endif
 

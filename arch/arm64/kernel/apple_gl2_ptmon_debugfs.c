@@ -21,6 +21,8 @@
 
 #include <asm/apple_gl2_ptmon.h>
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+#include <linux/slab.h>
+#include <linux/sort.h>
 #include <linux/time64.h>
 #include <asm/arch_timer.h>
 #endif
@@ -726,6 +728,88 @@ static const struct file_operations ptmon_reset_stats_fops = {
 	.write	= ptmon_reset_stats_write,
 	.llseek	= noop_llseek,
 };
+
+#define PTMON_WE_SNAPSHOT_CAP	512U
+
+static const char *ptmon_we_kind_name(u8 kind)
+{
+	switch (kind) {
+	case PTMON_WE_DIRECT:
+		return "DIRECT";
+	case PTMON_WE_BATCH1:
+		return "BATCH1";
+	case PTMON_WE_LIN_RO:
+		return "LIN_RO";
+	case PTMON_WE_LIN_RW:
+		return "LIN_RW";
+	default:
+		return "OTHER";
+	}
+}
+
+static int ptmon_we_site_cmp(const void *a, const void *b)
+{
+	const struct apple_gl2_ptmon_we_site *sa = a;
+	const struct apple_gl2_ptmon_we_site *sb = b;
+
+	if (sa->calls != sb->calls)
+		return sa->calls > sb->calls ? -1 : 1;
+	if (sa->ticks != sb->ticks)
+		return sa->ticks > sb->ticks ? -1 : 1;
+	return 0;
+}
+
+static int ptmon_write_entry_sites_show(struct seq_file *m, void *v)
+{
+	struct apple_gl2_ptmon_we_snapshot snap = {};
+	u32 freq = arch_timer_get_cntfrq();
+	unsigned int i;
+
+	snap.sites = kcalloc(PTMON_WE_SNAPSHOT_CAP, sizeof(*snap.sites),
+			     GFP_KERNEL);
+	if (!snap.sites)
+		return -ENOMEM;
+	snap.cap = PTMON_WE_SNAPSHOT_CAP;
+
+	apple_gl2_pgtable_read_we_sites(&snap);
+	if (snap.nr > 1)
+		sort(snap.sites, snap.nr, sizeof(*snap.sites),
+		     ptmon_we_site_cmp, NULL);
+
+	seq_printf(m, "total_write_entry: calls=%llu total_us=%llu overflow_calls=%llu overflow_us=%llu sites=%u\n",
+		   snap.total_calls, ptmon_ticks_to_us(snap.total_ticks, freq),
+		   snap.overflow_calls,
+		   ptmon_ticks_to_us(snap.overflow_ticks, freq),
+		   snap.nr);
+	seq_printf(m, "by_kind: direct=%llu(%lluus) batch1=%llu(%lluus) lin_ro=%llu(%lluus) lin_rw=%llu(%lluus)\n",
+		   snap.kind_calls[PTMON_WE_DIRECT],
+		   ptmon_ticks_to_us(snap.kind_ticks[PTMON_WE_DIRECT], freq),
+		   snap.kind_calls[PTMON_WE_BATCH1],
+		   ptmon_ticks_to_us(snap.kind_ticks[PTMON_WE_BATCH1], freq),
+		   snap.kind_calls[PTMON_WE_LIN_RO],
+		   ptmon_ticks_to_us(snap.kind_ticks[PTMON_WE_LIN_RO], freq),
+		   snap.kind_calls[PTMON_WE_LIN_RW],
+		   ptmon_ticks_to_us(snap.kind_ticks[PTMON_WE_LIN_RW], freq));
+	seq_puts(m, "     calls    pct   total_us  avg_ns  lvl  kind    site\n");
+
+	for (i = 0; i < snap.nr; i++) {
+		const struct apple_gl2_ptmon_we_site *s = &snap.sites[i];
+		u64 total_ns = ptmon_ticks_to_ns(s->ticks, freq);
+		u64 avg_ns = s->calls ? total_ns / s->calls : 0;
+		u64 permille = snap.total_calls ?
+			       (s->calls * 1000ULL) / snap.total_calls : 0;
+
+		seq_printf(m, "%10llu %4llu.%u%% %10llu %7llu  L%-2d %-6s  %pS\n",
+			   s->calls, permille / 10, (unsigned int)(permille % 10),
+			   total_ns / NSEC_PER_USEC, avg_ns,
+			   (int)s->level, ptmon_we_kind_name(s->kind),
+			   (void *)s->ip);
+	}
+
+	kfree(snap.sites);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ptmon_write_entry_sites);
 #endif
 
 static int __init apple_gl2_ptmon_debugfs_init(void)
@@ -753,6 +837,8 @@ static int __init apple_gl2_ptmon_debugfs_init(void)
 	debugfs_create_file("arm", 0200, dir, NULL, &ptmon_arm_fops);
 	debugfs_create_file("reset_stats", 0200, dir, NULL,
 			    &ptmon_reset_stats_fops);
+	debugfs_create_file("write_entry_sites", 0444, dir, NULL,
+			    &ptmon_write_entry_sites_fops);
 #endif
 	return 0;
 }
