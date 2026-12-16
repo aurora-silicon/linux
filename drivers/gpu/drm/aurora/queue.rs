@@ -47,8 +47,8 @@ use crate::resources::{self, M5Policy, PoolGeometry, DEFAULT_POOL_BLOCKS};
 use crate::ring::{self, DecodedCmd};
 use crate::shim::{self, PinnedPages};
 use crate::target::{
-    target_arena_start, tvb, GrownObj, SksmTargetLayout, SksmTargets, TpcGeometry,
-    DEFAULT_RECORD_STRIDE,
+    target_arena_end, target_arena_start, tvb, GrownObj, SksmTargetLayout, SksmTargets,
+    TpcGeometry, DEFAULT_RECORD_STRIDE,
 };
 use crate::template;
 use crate::vm::{
@@ -1578,17 +1578,30 @@ pub(crate) const SKSM_RENDER_MAPS: [GraphMap<RendObj>; 12] = [
 ];
 
 pub(crate) const SKSM_RENDER_COMPACT_BASE: u64 = 0x10_0200_0000;
-pub(crate) const fn sksm_render_compact_slice(is_m5: bool) -> u64 {
-    if is_m5 { 0x0400_0000 } else { 0x0200_0000 }
+pub(crate) const fn sksm_render_compact_slice(is_m5: bool, g17p_compact: bool) -> u64 {
+    if !is_m5 {
+        0x0200_0000
+    } else if g17p_compact {
+        0x0360_0000
+    } else {
+        0x0400_0000
+    }
 }
 const _: () = assert!(
-    SKSM_RENDER_COMPACT_BASE + 32 * sksm_render_compact_slice(true) == target_arena_start(true)
-    && SKSM_RENDER_COMPACT_BASE + 32 * sksm_render_compact_slice(false) == target_arena_start(false)
+    SKSM_RENDER_COMPACT_BASE + 32 * sksm_render_compact_slice(true, false)
+        == target_arena_start(true, false)
+        && SKSM_RENDER_COMPACT_BASE + 32 * sksm_render_compact_slice(true, true)
+            == target_arena_start(true, true)
+        && SKSM_RENDER_COMPACT_BASE + 32 * sksm_render_compact_slice(false, true)
+            == target_arena_start(false, true)
+        && target_arena_start(true, true) < target_arena_end(true, true)
 );
 const _: () = assert!(crate::fw::SKSM_RENDER_GRAPH_SLOTS == 32);
 const _: () = assert!(
     0x01c0_0000 + (cmd::M5_TVB_BLOCKS as u64 - 1) * 0x88000 + 0x80000 == 0x0357_8000
-    && 0x0357_8000 <= sksm_render_compact_slice(true) && cmd::M5_TVB_BLOCKS <= 48
+        && 0x0357_8000 <= sksm_render_compact_slice(true, false)
+        && 0x0357_8000 <= sksm_render_compact_slice(true, true)
+        && cmd::M5_TVB_BLOCKS <= 48
 );
 
 const G17P_MESH_TVB_BLOCKS: usize = cmd::G17P_PB_NORMAL_BLOCKS;
@@ -1681,12 +1694,13 @@ const _: () = {
     let tvb_start = 0x0180_0000u64;
     let tvb_end = tvb_start + (48u64 - 1) * 0x28000 + 0x20000;
     assert!(tpc_gtp_end <= tvb_start);
-    assert!(tvb_end <= sksm_render_compact_slice(false));
+    assert!(tvb_end <= sksm_render_compact_slice(false, false));
 };
 #[derive(Copy, Clone)]
 pub(crate) struct SksmRenderLayout {
     is_m5: bool,
     is_hal400: bool,
+    g17p_compact: bool,
     pb: cmd::PbLayout,
     has_gtp: bool,
     cbase: u64,
@@ -1699,19 +1713,24 @@ impl SksmRenderLayout {
         Self::new_for(pb, pb.m5, pair_idx)
     }
     pub(crate) fn new_for(pb: cmd::PbLayout, has_gtp: bool, pair_idx: u32) -> Self {
-        Self::new_for_hal(pb, has_gtp, false, pair_idx)
+        Self::new_for_compact(pb, false, has_gtp, pair_idx)
     }
-    pub(crate) fn new_for_hal(
-        pb: cmd::PbLayout, has_gtp: bool, is_hal400: bool, pair_idx: u32,
+    pub(crate) fn new_for_compact(
+        pb: cmd::PbLayout, g17p_compact: bool, has_gtp: bool, pair_idx: u32,
+    ) -> Self {
+        Self::new_for_compact_hal(pb, g17p_compact, has_gtp, false, pair_idx)
+    }
+    pub(crate) fn new_for_compact_hal(
+        pb: cmd::PbLayout, g17p_compact: bool, has_gtp: bool, is_hal400: bool, pair_idx: u32,
     ) -> Self {
         let is_m5 = pb.m5;
         let slot = u64::from(pair_idx) & 31;
-        let cbase = SKSM_RENDER_COMPACT_BASE + slot * sksm_render_compact_slice(is_m5);
+        let cbase = SKSM_RENDER_COMPACT_BASE + slot * sksm_render_compact_slice(is_m5, g17p_compact);
         let (ctrl_base, pool_gva) = if is_m5 { (0x81_0000_0000u64 + slot * 0x0800_0000, 0) } else {
             let rb = 0x70_6000_0000u64 + slot * 0x0400_0000;
             (rb, rb + 0x0020_0000)
         };
-        Self { is_m5, is_hal400, pb, has_gtp, cbase, ctrl_base, pool_gva }
+        Self { is_m5, is_hal400, g17p_compact, pb, has_gtp, cbase, ctrl_base, pool_gva }
     }
     #[inline]
     pub(crate) fn pb_page_bytes(&self) -> u64 { self.pb.page_bytes as u64 }
@@ -1772,7 +1791,15 @@ impl SksmRenderLayout {
             + self.target_bytes() + self.pool().map_or(0, |p| p.total)
     }
     pub(crate) fn lower_ranges(&self) -> [(u64, u64); SKSM_RENDER_MAPS.len()] {
-        table_ranges(&SKSM_RENDER_MAPS, self.is_m5, true, |o| self.range(o))
+        let mut ranges = table_ranges(&SKSM_RENDER_MAPS, self.is_m5, true, |o| self.range(o));
+        if self.is_m5 && self.g17p_compact {
+            for (slot, m) in ranges.iter_mut().zip(SKSM_RENDER_MAPS.iter()) {
+                if matches!(m.obj, RendObj::Metrics) {
+                    *slot = self.range(m.obj);
+                }
+            }
+        }
+        ranges
     }
     pub(crate) fn bulk_lower_ranges(&self) -> [(u64, u64); SKSM_RENDER_MAPS.len()] {
         bulk_only(&SKSM_RENDER_MAPS, self.lower_ranges())
@@ -1784,6 +1811,7 @@ pub(crate) struct SksmPoolLayout {
     is_m5: bool,
     j813: bool,
     is_hal400: bool,
+    g17p_regs: bool,
     is_render: bool,
     gva: u64,
     dir_entries: u32,
@@ -1813,8 +1841,8 @@ impl SksmPoolLayout {
     pub(crate) const fn g17p_with_blocks(is_render: bool, gva: u64, blocks: usize) -> Self {
         let table_bytes = G17P_POOL_PAGE_LIST_BYTES + G17P_POOL_RUN_LIST_BYTES;
         Self {
-            is_m5: false, j813: false, is_hal400: false, is_render, gva, dir_entries: 0,
-            g18_block_list_off: 0, g18_dir_stride: 0, g18_dir_base_off: 0, blocks,
+            is_m5: false, j813: false, is_hal400: false, g17p_regs: false, is_render, gva,
+            dir_entries: 0, g18_block_list_off: 0, g18_dir_stride: 0, g18_dir_base_off: 0, blocks,
             blk_bytes: G17P_POOL_BLOCK_BYTES, table_bytes,
             total: table_bytes + blocks * G17P_POOL_BLOCK_BYTES,
         }
@@ -1832,9 +1860,10 @@ impl SksmPoolLayout {
         };
         let table_bytes = (dir_entries as usize) * 8 + fl_bytes;
         Self {
-            is_m5: true, j813: board.j813_forms, is_hal400: false, is_render, gva, dir_entries,
-            g18_block_list_off: 0, g18_dir_stride: 0, g18_dir_base_off: 0, blocks, blk_bytes,
-            table_bytes, total: table_bytes + blocks * blk_bytes,
+            is_m5: true, j813: board.j813_forms, is_hal400: false, g17p_regs: board.g17p_regs,
+            is_render, gva, dir_entries, g18_block_list_off: 0, g18_dir_stride: 0,
+            g18_dir_base_off: 0, blocks, blk_bytes, table_bytes,
+            total: table_bytes + blocks * blk_bytes,
         }
     }
     pub(crate) fn g18_with_blocks(
@@ -1849,7 +1878,7 @@ impl SksmPoolLayout {
             .checked_add(blocks.checked_mul(blk_bytes).ok_or(EINVAL)?)
             .ok_or(EINVAL)?;
         Ok(Self {
-            is_m5: true, j813: true, is_hal400: true, is_render, gva,
+            is_m5: true, j813: true, is_hal400: true, g17p_regs: false, is_render, gva,
             dir_entries: plan.block_count, g18_block_list_off: plan.block_list_off,
             g18_dir_stride: plan.dir_stride, g18_dir_base_off: plan.dir_gpu_off,
             blocks, blk_bytes, table_bytes: plan.table_bytes, total,
@@ -1991,9 +2020,15 @@ impl SksmPoolLayout {
             );
             ctrl[0x74..0x7c].copy_from_slice(&completed);
         }
-        cmd::encode_sksm_page_pool_m5(
-            row, self.gva, freelist_gva, self.blocks, self.dir_entries, self.blk_bytes,
-        );
+        if self.g17p_regs {
+            cmd::encode_sksm_page_pool_g17p_m5(
+                row, self.gva, self.blocks, self.dir_entries, self.blk_bytes,
+            );
+        } else {
+            cmd::encode_sksm_page_pool_m5(
+                row, self.gva, freelist_gva, self.blocks, self.dir_entries, self.blk_bytes,
+            );
+        }
     }
     fn install_g18(
         &self, fw: &Firmware, fl_slot: u32, fl_ctrl: &FwObj, fl_state: &FwObj, zero_state: bool,
@@ -2131,6 +2166,7 @@ pub(crate) struct SksmComputeGraph {
     is_hal400: bool,
     lay: SksmComputeLayout,
     registered: Option<u8>,
+    registered_sleep_epoch: u64,
     mapped_vm_id: u32,
     mapped_asid: u32,
     stamp_base: u64,
@@ -3059,9 +3095,10 @@ impl SksmComputeGraph {
             );
         }
         graph.clean_all();
+        let sleep_epoch = fw.sleep_epoch();
         let mut g = KBox::<Self>::new_uninit(GFP_KERNEL)?.write(Self {
             fw, _retained_charge: retained_charge, qid, is_m5, is_v26b123, is_hal400, lay,
-            registered: None,
+            registered: None, registered_sleep_epoch: sleep_epoch,
             mapped_vm_id: 0, mapped_asid: vm.asid(), stamp_base: 0, last_reset_gen: 0,
             needs_reconfig: false, needs_steady_cfg: false, kick_ring, kick_gva, descriptors,
             desc_gva, graph, support, records, cfg_records, m5_ticks,
@@ -3334,6 +3371,7 @@ pub(crate) struct SksmRenderGraph {
     _retained_charge: gem::MemReservation,
     pub(crate) slot_id: u32,
     is_m5: bool,
+    g17p_compact: bool,
     is_v26b123: bool,
     is_hal400: bool,
     has_gtp: bool,
@@ -3473,10 +3511,8 @@ impl Drop for RenderQids {
 impl SksmRenderGraph {
     #[inline]
     fn layout(&self) -> SksmRenderLayout {
-        SksmRenderLayout::new_for_hal(
-            self.pb_layout,
-            self.has_gtp,
-            self.is_hal400,
+        SksmRenderLayout::new_for_compact_hal(
+            self.pb_layout, self.g17p_compact, self.has_gtp, self.is_hal400,
             crate::fw::sksm_render_pair_of(self.ta_qid),
         )
     }
@@ -3514,8 +3550,10 @@ impl SksmRenderGraph {
     fn map_ranges(&self, vm: &Vm, with_lower: bool) -> Result {
         let lay = self.layout();
         for m in SKSM_RENDER_MAPS.iter() {
+            let need_lower =
+                m.lower || (self.is_m5 && self.g17p_compact && matches!(m.obj, RendObj::Metrics));
             map_graph_range(
-                vm, &self.fw, lay.range(m.obj), m.perm(self.is_m5), with_lower && m.lower,
+                vm, &self.fw, lay.range(m.obj), m.perm(self.is_m5), with_lower && need_lower,
                 self.pages_of(m.obj)?,
             )?;
         }
@@ -4045,6 +4083,7 @@ impl SksmRenderGraph {
         render_stamp_slot: &Arc<StampSlot>,
     ) -> Result<KBox<Self>> {
         let is_m5 = spec.is_m5_family();
+        let g17p_compact = spec.is_g17p_silicon();
         let is_v26b123 = spec.is_sksm_v26b123();
         let is_hal400 = spec.is_hal400();
         let has_gtp = spec.has_sksm_gtp_slices();
@@ -4059,7 +4098,9 @@ impl SksmRenderGraph {
             let pb_layout = cmd::PbLayout::new_for(
                 is_m5, ram, is_v26b123 && clusters >= 4 && cores <= 32,
             );
-            let lay = SksmRenderLayout::new_for_hal(pb_layout, has_gtp, is_hal400, pair_idx);
+            let lay = SksmRenderLayout::new_for_compact_hal(
+                pb_layout, g17p_compact, has_gtp, is_hal400, pair_idx,
+            );
             let (pb_page_list_client, _) = lay.range(RendObj::PbPageList);
             let (metrics_client_gva, metrics_bytes) = lay.range(RendObj::Metrics);
             let (pb_scratch_gva, _) = lay.range(RendObj::PbScratch);
@@ -4127,8 +4168,9 @@ impl SksmRenderGraph {
                 Self::seed_queues(&queues, spec, [ta_qid, fs_qid], policy, owner_pid, ctx);
             let obj_pred = cmd::render_graph_object().ok_or(EOVERFLOW)?;
             Ok(KBox::<Self>::new_uninit(GFP_KERNEL)?.write(Self {
-                fw: fw.clone(), _retained_charge: retained_charge, slot_id, is_m5, is_v26b123,
-                is_hal400, has_gtp, pb_initialized: false, mapped_vm_id: 0, mapped_asid: vm.asid(),
+                fw: fw.clone(), _retained_charge: retained_charge, slot_id, is_m5, g17p_compact,
+                is_v26b123, is_hal400, has_gtp, pb_initialized: false, mapped_vm_id: 0,
+                mapped_asid: vm.asid(),
                 stamp_base: 0, last_reset_gen: 0, needs_reconfig: false, ta_qid, fs_qid, pb_slot,
                 pb_token: fw.next_pb_token(), fl_slot, fl_gen: 1, ta_kick_ring, ta_kick_gva,
                 fs_kick_ring, fs_kick_gva, descriptors, template, desc_gva, queues,
@@ -5437,7 +5479,10 @@ pub(crate) fn render_scs_pages(
         crate::rt::Gen1Scratch::new(layouts[0])?.pages(),
         crate::rt::Gen1Scratch::new(layouts[1])?.pages(),
     ];
-    if spec.is_classic() { crate::rt::classic::required_seeds(cores, &pages)?; return Ok(pages); }
+    if spec.is_classic() {
+        crate::rt::classic::required_render_seeds(cores, clusters, &pages)?;
+        return Ok(pages);
+    }
     let pairs = u8::try_from(spec.render_pairs()).map_err(|_| EINVAL)?;
     let blocks = crate::rt::g17p_render_blocks(cores, clusters, pages, pairs)?;
     g17p_pool_fits(blocks)?;
@@ -5776,7 +5821,12 @@ impl Queue {
         if cmd.render_ray.iter().any(|s| s.scratch.enabled()) {
             let pages = cmd.render_ray.map(|s| s.scratch.pages());
             if self.spec.is_classic() {
-                crate::rt::classic::Seeds::render(self.num_cores, pages, self.render_scs)?;
+                crate::rt::classic::Seeds::render(
+                    self.num_cores,
+                    self.num_clusters,
+                    pages,
+                    self.render_scs,
+                )?;
             } else if self.g17p_render_blocks(pages)? > self.g17p_render_blocks(self.render_scs)? {
                 return Err(EINVAL);
             }
@@ -5966,7 +6016,9 @@ impl Queue {
             self.fw.submit_sksm_work_slot(
                 &mut room, sc.graph.gpu_va, qid, sc.item_prod as u16, !reconfig,
             );
-            let _ = self.fw.sksm_submit_m5_compute(qid, sc.kick_gva, prio, !reconfig, false);
+            if !crate::chip::m5_board().j813_forms {
+                let _ = self.fw.sksm_submit_m5_compute(qid, sc.kick_gva, prio, !reconfig, false);
+            }
             self.fw.published_or_lost(
                 self.fw.ring_sksm_mailbox_doorbell(2, prio), "M5 compute install doorbell refused",
             );
@@ -6353,7 +6405,6 @@ impl Queue {
             Err(e) => self.fw.published_or_lost(Err(e), "compute doorbell refused"),
         }
         pipe.registered = true;
-        self.fw.maybe_arm_classic_stamp_rescan(self.stamp_slot.in_flight());
         self.fw.classic_note_compute(self.vm.id, fence.clone(), classic_rt);
         *manager_freed = match unit {
             Some(k) => self.fw.classic_scs_bind(k, &manager, &fence),
@@ -6475,6 +6526,7 @@ impl Queue {
         let j813 = is_m5 && self.spec.is_j813_forms();
         let matrix_ops = is_m5 && (cmd.compute.compute_flags
                 & uapi::drm_aurora_compute_flags_DRM_AURORA_COMPUTE_USES_MATRIX) != 0;
+        let board = is_m5.then(crate::chip::m5_board);
         let cargs = SksmComputeArgs {
             desc_low_va,
             preempt_gva: sc.preempt_gva,
@@ -6508,15 +6560,20 @@ impl Queue {
             resource_control: if cmd.has_resources {
                 cmd.compute_plan.resource_control()
             } else if j813 {
-                0x0104_054b
+                resources::J813_DEFAULT_RESOURCE_CONTROL
             } else {
                 resources::DEFAULT_RESOURCE_CONTROL
             },
-            resource_policy: if cmd.has_resources { cmd.compute_plan.resource_policy() } else {
+            resource_policy: if cmd.has_resources {
+                cmd.compute_plan.resource_policy()
+            } else if board.is_some_and(|b| b.g17p_regs) {
+                resources::G17P_DEFAULT_RESOURCE_POLICY
+            } else {
                 resources::DEFAULT_RESOURCE_POLICY
             },
             g17d: is_m5 && crate::chip::m5_board().g17d_forms,
             j813,
+            g17p_regs: board.is_some_and(|b| b.g17p_regs),
             ray: cmd.compute_ray,
         };
         let is_v26b123 = sc.is_v26b123;
@@ -6561,6 +6618,8 @@ impl Queue {
         );
         comp_deps_len += fw_taken;
         let ke_off = kick_entry_off(kick_ts);
+        let j813 = is_m5 && crate::chip::m5_board().j813_forms;
+        let g17p_regs = is_m5 && crate::chip::m5_board().g17p_regs;
         // SAFETY: `ke_off + 0x200 <= 0x20000`.
         unsafe {
             let ke = core::slice::from_raw_parts_mut(sc.kick_ring.cpu.add(ke_off), 0x200);
@@ -6582,7 +6641,7 @@ impl Queue {
                 cmd::encode_sksm_kick_entry_for(
                     ke, comp_qid, prio, kick_ts, parent_ts, parent_pipelined, deps, desc_fw_va,
                     desc_low_va, queue_va, qos_slot, asid, is_m5,
-                    is_m5 && crate::chip::m5_board().g17d_forms, j813, matrix_ops, scs,
+                    is_m5 && crate::chip::m5_board().g17d_forms, j813, g17p_regs, matrix_ops, scs,
                 );
             }
             if let Some(count) = mcache_count {
@@ -6643,6 +6702,12 @@ impl Queue {
             comp_slot, stamp_val, &[QosOwner { qid: comp_qid as u8, qos: qos_slot as u8, dm: 2 }],
             scheduler_va, qos_class, qos_share,
         );
+        let cur_sleep_epoch = self.fw.sleep_epoch();
+        let sleep_reconfig = sc.registered_sleep_epoch != cur_sleep_epoch;
+        if sleep_reconfig {
+            sc.registered = None;
+            sc.registered_sleep_epoch = cur_sleep_epoch;
+        }
         if j813 {
             /* J813 common26 reads [config, descriptor, KickAnnounce] on the item ring. */
             sc.append_item(cfg_va);
@@ -6678,7 +6743,9 @@ impl Queue {
             );
         } else {
             self.fw.published_or_lost(
-                self.fw.sksm_submit_m5_compute(comp_qid, sc.kick_gva, prio, is_first, true),
+                self.fw.sksm_submit_m5_compute(
+                    comp_qid, sc.kick_gva, prio, is_first || sleep_reconfig, true,
+                ),
                 "M5 compute host port refused",
             );
             self.fw.note_m5_submission_history(1);
@@ -7001,10 +7068,8 @@ impl Queue {
         if let Some(page) = scs_page.as_ref() {
             *manager_freed = pipe.scs_bound.bind(page, &fence);
         }
-        let render_in_flight_after = st.stamp_slot.in_flight();
         if !self.fw.is_healthy() { st.stamp_slot.abort_all(EIO); }
         drop(rp_guard);
-        self.fw.maybe_arm_classic_stamp_rescan(render_in_flight_after);
         self.fw.classic_note_render(
             self.vm.id, fence.clone(), cmd.render.render_flags
             & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT != 0, acq.init_buffer,
@@ -7018,7 +7083,7 @@ impl Queue {
     fn submit_sksm_render<'a>(
         &self, g: &mut QueueInner, db: &mut KickDoorbells<'_>, head: &mut Option<Deferred>,
         prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, fw_waits: &mut FwWaits,
-        outputs: &KickOutputs, cmd: &DecodedCmd, cmds: &[DecodedCmd], ci: usize,
+        cmd: &DecodedCmd, cmds: &[DecodedCmd], ci: usize,
         stamp_prep: &mut StampPrep, room: &mut Option<RingRoom<'_>>,
         room2: &mut Option<RingRoom<'_>>, rend_slot: &Arc<StampSlot>, rend_pair: usize,
         wn: Option<WnClaim<'a>>, wn_share: Option<WnShare<'a>>,
@@ -7345,6 +7410,7 @@ impl Queue {
             },
             g17d,
             j813,
+            g17p_regs: is_m5 && crate::chip::m5_board().g17p_regs,
             mesh_class: if cmd.has_resources { cmd.render_plan.mesh_class } else {
                 resources::MESH_CLASS_NONE
             },
@@ -7593,10 +7659,6 @@ impl Queue {
                 (u64::from(sr.fs_qid) << 40) | (kick_ts & ((1u64 << 40) - 1)),
                 Ordering::Release,
             );
-            if !rend_busy && !other_busy && batch_renders == 1 && render_backlog == 0
-                && outputs.len != 0 {
-                self.fw.probe_render_stamp(rend_slot);
-            }
         } else {
             shim::dsb_sy();
             publish_qos(sr);
@@ -7637,10 +7699,6 @@ impl Queue {
                     DoorbellKey { compute: false, dm: sksm_render_doorbell_dm(true, false), prio },
                     may_defer_doorbell(is_m5, rend_busy && m5_pair_busy, cmds.get(ci + 1), drained),
                 );
-                if !rend_busy && !other_busy && batch_renders == 1 && render_backlog == 0
-                    && outputs.len != 0 {
-                    self.fw.probe_render_stamp(rend_slot);
-                }
             }
         }
         let fs_qid_rec = sr.fs_qid;
@@ -7923,7 +7981,8 @@ impl Queue {
                         )?);
                     } else {
                         kick_render_scs = kick_render_scs.fold(crate::rt::classic::Seeds::render(
-                            self.num_cores, c.render_ray.map(|s| s.scratch.pages()),
+                            self.num_cores, self.num_clusters,
+                            c.render_ray.map(|s| s.scratch.pages()),
                             self.render_scs,
                         )?);
                     }
@@ -8392,12 +8451,12 @@ impl Queue {
                                     continue 'cmds;
                                 }
                             }
+                            let cur_sleep_epoch = self.fw.sleep_epoch();
+                            if sr.registered_sleep_epoch != cur_sleep_epoch {
+                                sr.registered = None;
+                                sr.registered_sleep_epoch = cur_sleep_epoch;
+                            }
                             if !sr.is_m5 && !sr.is_v26b123 {
-                                let cur_sleep_epoch = self.fw.sleep_epoch();
-                                if sr.registered_sleep_epoch != cur_sleep_epoch {
-                                    sr.registered = None;
-                                    sr.registered_sleep_epoch = cur_sleep_epoch;
-                                }
                                 let waits = g17p_render_power_waits(
                                     sr.registered, self.policy.prio,
                                     self.fw.render_power_release_pending(),
@@ -8545,7 +8604,7 @@ impl Queue {
                         )?
                     } else {
                         self.submit_sksm_render(
-                            &mut g, &mut db, &mut head, prepared_ts, fw_waits, outputs, cmd,
+                            &mut g, &mut db, &mut head, prepared_ts, fw_waits, cmd,
                             &cmds, ci, &mut stamp_prep, &mut room, &mut room2, &rend_slot,
                             rend_pair, wn, wn_share, &mut render_wn, &mut render_power,
                             render_layout, mesh_storage, prep_rgen, drained, long, has_replay,
@@ -9426,7 +9485,8 @@ impl Queue {
                 renders = true;
                 if classic {
                     let s = crate::rt::classic::Seeds::render(
-                        self.num_cores, cmd.render_ray.map(|r| r.scratch.pages()), self.render_scs,
+                        self.num_cores, self.num_clusters,
+                        cmd.render_ray.map(|r| r.scratch.pages()), self.render_scs,
                     )?;
                     render_scs = render_scs.fold(s);
                 } else {
