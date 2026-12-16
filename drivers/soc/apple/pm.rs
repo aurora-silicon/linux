@@ -237,6 +237,13 @@ unsafe extern "C" fn pm_event(entering: bool) {
     // notifier call, so it is live for this borrow.
     let sep = unsafe { <Arc<SepData> as ForeignOwnable>::borrow(ptr) };
     sleep_event(&*sep, entering);
+    if entering {
+        sep.stac_ta_event(crate::stac_lifecycle::Event::ServiceOffline);
+    } else if sep.phase.load(kernel::sync::atomic::Relaxed) == crate::PHASE_READY {
+        // Report once here for both a real wake and an aborted suspend.
+        // Freezable work can finish between device resume and this notifier.
+        SepData::queue_stac_online(sep.into());
+    }
 }
 
 /// Runs `f` on the registered instance. Only for callbacks that
@@ -263,17 +270,11 @@ unsafe extern "C" fn pm_sleep() -> c_int {
 /// # Safety
 /// Called by `pm_shim.c` from the device's resume callback.
 unsafe extern "C" fn pm_wake() {
-    let ptr = SEP.load(Ordering::Acquire);
-    if ptr.is_null() {
-        return;
-    }
-    // SAFETY: as in `pm_event`.
-    let sep = unsafe { <Arc<SepData> as ForeignOwnable>::borrow(ptr) };
-    if sep.sleep_exit() {
-        // The enclave slept and is back: report the accessory service online
-        // again, as macOS does right after the wake.
-        SepData::queue_stac_online(sep.into());
-    }
+    // Restore the enclave now. The post-suspend notifier owns the online
+    // report, after it has released the capture and entropy holds.
+    with_sep((), |sep| {
+        sep.sleep_exit();
+    });
 }
 
 /// # Safety

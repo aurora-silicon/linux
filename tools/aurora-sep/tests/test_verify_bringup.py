@@ -45,7 +45,16 @@ PRELUDE = r'''
 #![allow(dead_code, unused_variables, unused_imports)]
 use std::cell::RefCell;
 use std::ffi::CStr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+// The kernel names the standard atomic swap operation xchg.
+trait Exchange {
+    fn xchg(&self, value: bool, order: std::sync::atomic::Ordering) -> bool;
+}
+impl Exchange for AtomicBool {
+    fn xchg(&self, value: bool, order: std::sync::atomic::Ordering) -> bool {
+        self.swap(value, order)
+    }
+}
 macro_rules! dev_err_ratelimited { ($($args:tt)*) => {} }
 macro_rules! dev_warn_ratelimited { ($($args:tt)*) => {} }
 macro_rules! dev_info_ratelimited { ($($args:tt)*) => {} }
@@ -60,6 +69,9 @@ const BRINGUP_ESTABLISHED: u32 = registration::ESTABLISHED;
 
 #[derive(Default)]
 struct Mock {
+    desktop: bool,
+    publications: usize,
+    unbound: bool,
     attempts: usize,
     replies: Vec<(&'static CStr, u32)>,
     stages: Vec<u32>,
@@ -77,7 +89,33 @@ struct Mock {
 }
 thread_local! { static MOCK: RefCell<Mock> = RefCell::new(Mock::default()); }
 
+mod stac_ops { pub const ACCESSORY_ID_LEN: usize = 16; }
+thread_local! { static KEYBOARD: Driver = Driver::new(false); }
 mod shim {
+    thread_local! { pub static DETACH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+    pub struct Transport;
+
+    pub fn ta_bio_lock() -> Transport {
+        super::KEYBOARD.with(|d| {
+            // Identification can update readiness before we get the transport.
+            let mut uid = d.stac_ready_uid.lock();
+            if DETACH.replace(false) {
+                *uid = None;
+            }
+        });
+        Transport
+    }
+
+    pub fn ta_bio_arm(_: &Transport, mode: u8) -> Result<(), ()> {
+        // Detach must not be able to clear readiness until the send returns.
+        super::KEYBOARD.with(|d| assert!(d.stac_ready_uid.0.try_borrow_mut().is_err()));
+        match mode {
+            1 => Ok(()),
+            2 => Err(()),
+            _ => panic!("sent a command without a ready keyboard"),
+        }
+    }
+
     pub fn boottime_ns() -> u64 {
         // Zero is the driver's sentinel for a sensor that has never captured.
         super::MOCK.with(|m| (1 + m.borrow().clock_ms) * 1_000_000)
@@ -132,12 +170,13 @@ mod sensor {
     pub fn session_nonce() -> Result<[u8; 32], ()> { Ok([1; 32]) }
     pub fn idle() -> Result<(), ()> { Ok(()) }
     pub fn power(on: bool) { assert!(!on); super::MOCK.with(|m| m.borrow_mut().off += 1); }
-    pub fn is_bound() -> bool { true }
+    pub fn is_bound() -> bool { super::MOCK.with(|m| !m.borrow().unbound) }
 }
 mod dt {
-    pub fn no_biometric_sensor() -> bool { false }
+    pub fn no_biometric_sensor() -> bool { super::MOCK.with(|m| m.borrow().desktop) }
 }
 mod diag {
+    pub fn touchid_absent() {}
     pub fn sensor_bind() -> u32 { 0 }
     pub fn sensor_brought_up(_: u32, _: bool) {}
     pub fn sensor_bringup_failed() { super::MOCK.with(|m| m.borrow_mut().failures += 1); }
@@ -155,6 +194,8 @@ struct Driver {
     device_view_synced: AtomicBool, shutting_down: AtomicBool,
     suspending: AtomicBool, bringup: AtomicU32,
     serial_unfinished: AtomicBool, key_touch_active: AtomicBool, match_scope_gen: AtomicU64, bio_open_gen: AtomicU64,
+    bio_waiting_for_accessory: AtomicBool,
+    stac_ready_uid: Lock<Option<[u8; 16]>>,
     match_context: Lock<Option<u8>>, bio_session: Lock<()>, capture_epoch: AtomicU64,
     enrol_frames_accepted: AtomicU32,
 }
@@ -165,8 +206,16 @@ impl Driver {
             cold_restore_candidate: true.into(), device_view_synced: false.into(),
             shutting_down: false.into(), suspending: false.into(), bringup: BRINGUP_ESTABLISHED.into(),
             serial_unfinished: false.into(), key_touch_active: false.into(), match_scope_gen: 1.into(), bio_open_gen: 1.into(),
+            bio_waiting_for_accessory: false.into(),
+            stac_ready_uid: Lock(RefCell::new(None)),
             match_context: Lock(RefCell::new(None)), bio_session: Lock(RefCell::new(())),
             capture_epoch: 1.into(), enrol_frames_accepted: 0.into() }
+    }
+    fn register_bio(&self) -> Result<(), ()> {
+        // A first open may need the UID before registration returns.
+        drop(self.stac_ready_uid.lock());
+        MOCK.with(|m| m.borrow_mut().publications += 1);
+        Ok(())
     }
     fn capture_live(&self) -> bool { live() }
     fn await_finger_lift(&self, _: &CStr) -> bool {
@@ -190,6 +239,7 @@ impl Driver {
         MOCK.with(|m| m.borrow_mut().finished += 1);
     }
     fn forget_finger_lift(&self) {}
+    fn complete_device_view_proof(&self) -> bool { true }
     fn refresh_match_credential(&self) { MOCK.with(|m| m.borrow_mut().credentials += 1); }
     fn sensor_trace(&self, _: &CStr) {}
     fn sensor_step_failed(&self, _: &CStr) {}
@@ -238,6 +288,46 @@ fn reset(errors: &[u32], cancel_after: Option<usize>) {
 }
 fn main() {
     use registration::Outcome::*;
+    KEYBOARD.with(|d| {
+        assert_eq!(d.arm_keyboard(0), None);
+        *d.stac_ready_uid.lock() = Some([1; 16]);
+        assert_eq!(d.arm_keyboard(1), Some([1; 16]));
+        assert_eq!(d.arm_keyboard(2), None);
+        shim::DETACH.set(true);
+        assert_eq!(d.arm_keyboard(0), None);
+        assert!(!shim::DETACH.get());
+        assert_eq!(d.arm_keyboard(0), None);
+    });
+    // On a desktop, wait for both keybag provisioning and a ready
+    // accessory. Neither a reconnect nor a repeated event republishes.
+    for keyboard_first in [false, true] {
+        reset(&[], None);
+        MOCK.with(|m| {
+            m.borrow_mut().desktop = true;
+            m.borrow_mut().unbound = true;
+        });
+        let d = Driver::new(false);
+        let connect = || {
+            *d.stac_ready_uid.lock() = Some([1; 16]);
+            d.publish_deferred_bio();
+        };
+        assert!(!d.bio_sensor_present());
+        if keyboard_first { connect(); } else { d.publish_bio_after_keybag(); }
+        MOCK.with(|m| assert_eq!(m.borrow().publications, 0));
+        if keyboard_first { d.publish_bio_after_keybag(); } else { connect(); }
+        assert!(d.bio_sensor_present());
+        MOCK.with(|m| assert_eq!(m.borrow().publications, 1));
+        *d.stac_ready_uid.lock() = None;
+        assert!(!d.bio_sensor_present());
+        connect();
+        MOCK.with(|m| assert_eq!(m.borrow().publications, 1));
+    }
+    reset(&[], None);
+    let laptop = Driver::new(false);
+    laptop.publish_bio_after_keybag();
+    assert!(laptop.bio_sensor_present());
+    MOCK.with(|m| assert_eq!(m.borrow().publications, 1));
+
     for kind in [Bringup::Verify, Bringup::Enrol] {
         let run = |driver: &Driver| driver.register_for_capture(c"capture", kind, || driver.verify_wanted());
         reset(&[0x16, 0x16, 0], None);
@@ -276,30 +366,52 @@ fn main() {
             d.prepare_enrolment_sensor()
         };
         reset(&[0x16, 0x16], None);
-        assert!(start(&Driver::new(false)));
+        assert_eq!(start(&Driver::new(false)), Some(CaptureMode::Onboard));
         MOCK.with(|m| assert_eq!((m.borrow().attempts, m.borrow().finished), (3, 0)));
         reset(&[0x27], None);
-        assert!(!start(&Driver::new(false)));
+        assert_eq!(start(&Driver::new(false)), None);
         MOCK.with(|m| assert_eq!((m.borrow().off, m.borrow().finished), (1, 1)));
         reset(&[], Some(1));
-        assert!(!start(&Driver::new(false)));
+        assert_eq!(start(&Driver::new(false)), None);
         MOCK.with(|m| assert_eq!((m.borrow().off, m.borrow().finished), (1, 0)));
+
+        // A keyboard can cover an absent or failed onboard sensor, but
+        // must never revive a cancelled registration.
+        let driver = Driver::new(false);
+        reset(&[], None);
+        MOCK.with(|m| m.borrow_mut().unbound = true);
+        assert_eq!(start(&driver), None);
+        MOCK.with(|m| assert_eq!((m.borrow().attempts, m.borrow().finished), (0, 1)));
+        *driver.stac_ready_uid.lock() = Some([1; 16]);
+        reset(&[], None);
+        MOCK.with(|m| m.borrow_mut().unbound = true);
+        assert!(!driver.attach_bringup());
+        assert_eq!(start(&driver), Some(CaptureMode::AccessoryOnly));
+        MOCK.with(|m| assert_eq!((m.borrow().attempts, m.borrow().off, m.borrow().credentials), (0, 0, 1)));
+        reset(&[0x27], None);
+        assert_eq!(start(&driver), Some(CaptureMode::AccessoryOnly));
+        MOCK.with(|m| assert_eq!((m.borrow().off, m.borrow().finished), (1, 0)));
+        reset(&[], Some(1));
+        assert_eq!(start(&driver), None);
+        MOCK.with(|m| assert_eq!((m.borrow().off, m.borrow().finished), (1, 0)));
+        reset(&[], None);
+        assert_eq!(start(&driver), Some(CaptureMode::Onboard));
     }
     let kept = Driver::new(false);
     kept.sensor_kept.store(true, Relaxed);
     *kept.match_context.lock() = Some(1);
     reset(&[], Some(0));
-    assert!(!kept.prepare_enrolment_sensor());
+    assert_eq!(kept.prepare_enrolment_sensor(), None);
     assert!(kept.sensor_kept.load(Relaxed) && kept.match_context.lock().is_some());
     reset(&[], None);
     MOCK.with(|m| m.borrow_mut().cancel_on_lift = true);
-    assert!(!kept.prepare_verify_sensor([0; bio::TOKEN_LEN]));
+    assert_eq!(kept.prepare_verify_sensor([0; bio::TOKEN_LEN]), None);
     assert!(kept.sensor_kept.load(Relaxed) && kept.match_context.lock().is_some());
     reset(&[], None);
-    assert!(kept.prepare_verify_sensor([0; bio::TOKEN_LEN]));
+    assert_eq!(kept.prepare_verify_sensor([0; bio::TOKEN_LEN]), Some(CaptureMode::Onboard));
     MOCK.with(|m| assert_eq!((m.borrow().attempts, m.borrow().off), (0, 0)));
     MOCK.with(|m| m.borrow_mut().cancel_on_scope_close = true);
-    assert!(!kept.prepare_enrolment_sensor());
+    assert_eq!(kept.prepare_enrolment_sensor(), None);
     assert!(!kept.sensor_kept.load(Relaxed) && kept.match_context.lock().is_none());
     MOCK.with(|m| assert_eq!((m.borrow().attempts, m.borrow().off), (0, 1)));
 
@@ -349,13 +461,15 @@ class VerifyBringupTest(unittest.TestCase):
     def test_interactive_registration_and_attach(self):
         source = (APPLE / 'sbio.rs').read_text()
         methods = [method(source, name) for name in (
-            'prepare_verify_sensor', 'prepare_enrolment_sensor', 'register_for_capture',
-            'release_capture_sensor', 'retry_restore_proof',
+            'publish_bio_after_keybag', 'publish_deferred_bio', 'publish_bio_device',
+            'bio_sensor_present', 'prepare_verify_sensor', 'prepare_enrolment_sensor', 'register_for_capture',
+            'arm_keyboard', 'release_capture_sensor', 'retry_restore_proof',
             'register_sensor', 'authenticate_sensor', 'send_sensor_serial', 'sensor_enclave_step', 'attach_bringup',
             'bring_sensor_online_retrying', 'attach_bring_sensor_online',
             'attach_complete', 'bringup_may_continue', 'verify_wanted')]
         self.assertTrue(all(methods))
-        adapters = (item(source, '#[derive(Clone, Copy, PartialEq, Eq)]\nenum Bringup {')
+        adapters = (item(source, '#[derive(Debug, PartialEq, Eq)]\nenum CaptureMode {')
+                    + '\n' + item(source, '#[derive(Clone, Copy, PartialEq, Eq)]\nenum Bringup {')
                     + '\n' + item(source, 'struct BringupAttempts<')
                     + '\n' + item(source, 'impl<W: Fn() -> bool> registration::Attempts')
                     + '\n' + item(source, 'struct SensorAuthentication<')

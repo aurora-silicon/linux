@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Exercise negotiated framing through the real HID raw request path. */
+#include <kunit/test.h>
+
+struct ta_mock {
+	struct kunit *test;
+	bool bt;
+	bool short_write;
+	u8 selected;
+	unsigned int writes;
+	unsigned int reads;
+};
+
+static int ta_mock_request(struct hid_device *hdev, u8 id, u8 *buf,
+			   size_t len, u8 type, int request)
+{
+	struct ta_mock *mock = hid_get_drvdata(hdev);
+	struct kunit *test = mock->test;
+	u8 *p = buf + mock->bt;
+	unsigned int i;
+
+	KUNIT_EXPECT_EQ(test, type, HID_FEATURE_REPORT);
+	if (request == HID_REQ_SET_REPORT) {
+		static const u16 segments[] = { 0x4004, 1, 2, 0x8014 };
+
+		if (mock->short_write)
+			return len - 1;
+		if (mock->bt && id == APPLE_TA_BT_KEYHOLE_SEL && len == 2) {
+			mock->selected = buf[1];
+			return len;
+		}
+		if (*p == TAT_SYNC_REPORT)
+			return len;
+		if (len != 43 + mock->bt || mock->writes >= ARRAY_SIZE(segments))
+			return -EPROTO;
+		KUNIT_EXPECT_EQ(test, id, mock->bt ? APPLE_TA_BT_KEYHOLE_MESA : TAT_FRAG_REPORT);
+		KUNIT_EXPECT_EQ(test, p[0], TAT_FRAG_REPORT);
+		KUNIT_EXPECT_EQ(test, p[1], 0x60);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le16(p + 2), segments[mock->writes]);
+		for (i = 0; i < (mock->writes == 3 ? 20 : 39); i++)
+			KUNIT_EXPECT_EQ(test, p[4 + i], mock->writes * 39 + i);
+		/* The short fourth frame retains the third frame's suffix. */
+		if (mock->writes == 3) {
+			for (i = 20; i < 39; i++)
+				KUNIT_EXPECT_EQ(test, p[4 + i], 2 * 39 + i);
+		}
+		mock->writes++;
+		return len;
+	}
+
+	p[0] = mock->bt ? mock->selected : id;
+	if (p[0] == TAT_CAPS_REPORT && len == TAT_CAPS_LEN + mock->bt) {
+		p[1] = TAT_CAPS_MAGIC;
+		p[3] = 1;
+		put_unaligned_le16(42, p + 4);
+		put_unaligned_le16(42, p + 6);
+		put_unaligned_le32(1024, p + 8);
+		return len;
+	}
+	if (p[0] != 0x45 || len != 43 + mock->bt || mock->reads >= 2)
+		return -EPROTO;
+	put_unaligned_le16(mock->reads ? 0x8003 : 0x4002, p + 1);
+	for (i = 0; i < 40; i++)
+		p[3 + i] = mock->reads * 40 + i;
+	mock->reads++;
+	return len;
+}
+
+static void ta_negotiated_io(struct kunit *test, bool bt)
+{
+	static const struct hid_ll_driver ll = { .raw_request = ta_mock_request };
+	struct ta_mock mock = { .test = test, .bt = bt };
+	struct apple_ta_device ta = { .bus = bt ? APPLE_TA_BLUETOOTH : APPLE_TA_USB };
+	u8 tx[138] = { 0x60 }, rx[44] = { 0x45 };
+	unsigned int i;
+
+	ta.hdev = hid_allocate_device();
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ta.hdev);
+	ta.hdev->ll_driver = &ll;
+	hid_set_drvdata(ta.hdev, &mock);
+	mutex_init(&ta.io_lock);
+	tat_init(&ta);
+	KUNIT_EXPECT_TRUE(test, ta.tat_ready);
+	for (i = 1; i < sizeof(tx); i++)
+		tx[i] = i - 1;
+	KUNIT_EXPECT_EQ(test, apple_ta_send(&ta, HID_FEATURE_REPORT, tx, sizeof(tx)), 138);
+	KUNIT_EXPECT_EQ(test, mock.writes, 4);
+	KUNIT_EXPECT_EQ(test, apple_ta_get(&ta, rx, sizeof(rx)), 44);
+	KUNIT_EXPECT_EQ(test, mock.reads, 2);
+	for (i = 1; i < sizeof(rx); i++)
+		KUNIT_EXPECT_EQ(test, rx[i], i - 1);
+	mock.short_write = true;
+	KUNIT_EXPECT_EQ(test, apple_ta_send(&ta, HID_FEATURE_REPORT, tx, sizeof(tx)), -EIO);
+	if (bt)
+		KUNIT_EXPECT_EQ(test, apple_ta_get(&ta, rx, sizeof(rx)), -EIO);
+	hid_destroy_device(ta.hdev);
+}
+
+static void ta_usb(struct kunit *test)
+{
+	ta_negotiated_io(test, false);
+}
+
+static void ta_bluetooth(struct kunit *test)
+{
+	ta_negotiated_io(test, true);
+}
+
+static struct kunit_case ta_cases[] = {
+	KUNIT_CASE(ta_usb),
+	KUNIT_CASE(ta_bluetooth),
+	{}
+};
+
+static struct kunit_suite ta_suite = {
+	.name = "apple_sep_ta_transport",
+	.test_cases = ta_cases,
+};
+
+kunit_test_suite(ta_suite);
