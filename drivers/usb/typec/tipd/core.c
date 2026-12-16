@@ -4975,11 +4975,12 @@ int tipd_init(struct tps6598x *tps)
 	if (cd321x_display_gate_pending(tps))
 		return -EPROBE_DEFER;
 
+	dev_dbg(tps->dev, "Type-C probe start\n");
+
 	ret = tipd_suppliers_ready(tps);
 	if (ret)
 		return ret;
 
-	dev_dbg(tps->dev, "Type-C probe start\n");
 	tps->no_hpd_synthesis = device_property_read_bool(tps->dev, "apple,no-hpd-synthesis");
 	tps->reset = devm_gpiod_get_optional(tps->dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(tps->reset))
