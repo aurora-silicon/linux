@@ -19,6 +19,7 @@
 #include <linux/set_memory.h>
 #include <linux/slab.h>
 #include <linux/stop_machine.h>
+#include <linux/string.h>
 #include <linux/stringify.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
@@ -49,6 +50,7 @@ void *alloc_insn_page(void)
 	addr = execmem_alloc(EXECMEM_KPROBES, PAGE_SIZE);
 	if (!addr)
 		return NULL;
+	memset32(addr, AARCH64_BREAK_FAULT, PAGE_SIZE / sizeof(u32));
 	if (set_memory_rox((unsigned long)addr, 1)) {
 		execmem_free(addr);
 		return NULL;
