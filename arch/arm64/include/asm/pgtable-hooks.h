@@ -232,6 +232,7 @@ int arm64_pgtable_write_hooks_restrict(unsigned long flags);
 unsigned long arm64_pgtable_write_hooks_restrictions(void);
 void arm64_pgtable_apply_early_overrides(void);
 int arm64_pgtable_write_hooks_register(const struct arm64_pgtable_write_ops *ops);
+void arm64_pgtable_write_hooks_unregister(const struct arm64_pgtable_write_ops *ops);
 
 int arm64_pgtable_request_reserved_va(size_t size, size_t align);
 void arm64_pgtable_reserve_early_va(void);
@@ -642,6 +643,11 @@ static __always_inline bool arm64_pgtable_page_sized_pgd(void)
 static __always_inline bool arm64_pgtable_ro_tables(void)
 {
 	return false;
+}
+
+static __always_inline void
+arm64_pgtable_write_hooks_unregister(const struct arm64_pgtable_write_ops *ops)
+{
 }
 
 static __always_inline void arm64_pgtable_apply_early_overrides(void)

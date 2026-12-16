@@ -17,6 +17,8 @@
 #include <linux/math.h>
 #include <linux/mutex.h>
 #include <linux/printk.h>
+#include <linux/rcupdate.h>
+#include <linux/smp.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 
@@ -286,6 +288,17 @@ int arm64_text_protect_register_ops(const struct arm64_text_protect_ops *ops)
 
 	static_branch_enable(&arm64_text_protect_key);
 	return 0;
+}
+
+void arm64_text_protect_unregister_ops(const struct arm64_text_protect_ops *ops)
+{
+	if (!ops || READ_ONCE(active_ops) != ops)
+		return;
+
+	static_branch_disable(&arm64_text_protect_key);
+	synchronize_rcu();
+	kick_all_cpus_sync();
+	cmpxchg(&active_ops, ops, NULL);
 }
 
 int arm64_text_protect_enable_scan(const struct arm64_insn_table *const *tables,

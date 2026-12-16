@@ -20,7 +20,9 @@
 #include <linux/percpu.h>
 #include <linux/pgtable.h>
 #include <linux/preempt.h>
+#include <linux/rcupdate.h>
 #include <linux/sched.h>
+#include <linux/smp.h>
 #include <linux/string.h>
 #include <linux/vmalloc.h>
 
@@ -352,6 +354,44 @@ static void pgtable_batch_flush_locked(struct pgtable_batch_queue *q,
 	pgtable_write_ops->write_batch(q->entries, nr, caller);
 	pgtable_batch_reset_locked(q);
 	q->flushing = false;
+}
+
+static void pgtable_batch_flush_cpu(void *unused)
+{
+	struct pgtable_batch_queue *q = this_cpu_ptr(&pgtable_batch_q);
+
+	if (q->nr)
+		pgtable_batch_flush_locked(q, _RET_IP_);
+}
+
+/**
+ * arm64_pgtable_write_hooks_unregister() - Unregister the active backend.
+ * @ops: Backend callback table previously passed to
+ *       arm64_pgtable_write_hooks_register().
+ *
+ * Disables the write-hook and batching static keys, drains any queued per-CPU
+ * batch entries, waits for in-flight callers to finish, and clears the backend
+ * pointer so subsequent page-table updates and fixmap helpers return to direct
+ * unmediated operation. Early format restrictions remain unchanged.
+ */
+void arm64_pgtable_write_hooks_unregister(const struct arm64_pgtable_write_ops *ops)
+{
+	if (!ops || READ_ONCE(pgtable_write_ops) != ops)
+		return;
+
+	if (ops->clear_batch)
+		static_branch_disable(&arm64_pgtable_clear_batch_key);
+	if (ops->write_batch) {
+		static_branch_disable(&arm64_pgtable_write_batch_key);
+		on_each_cpu(pgtable_batch_flush_cpu, NULL, 1);
+	}
+	if (ops->restrictions & ARM64_PGTABLE_RO_TABLES)
+		static_branch_disable(&arm64_pgtable_ro_tables_key);
+	static_branch_disable(&arm64_pgtable_write_hooks_key);
+
+	synchronize_rcu();
+	kick_all_cpus_sync();
+	cmpxchg(&pgtable_write_ops, ops, NULL);
 }
 
 static int pgtable_batch_find_span(const struct pgtable_batch_queue *q,

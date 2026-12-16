@@ -149,6 +149,16 @@ bool arm64_text_protect_refusal_is_fatal(void);
 int arm64_text_protect_register_ops(const struct arm64_text_protect_ops *ops);
 
 /**
+ * arm64_text_protect_unregister_ops - Disable and remove a text-protect backend
+ * @ops: Operations vector previously passed to arm64_text_protect_register_ops().
+ *
+ * Disables arm64_text_protect_key, waits for in-flight callers to complete,
+ * and clears the active backend pointer. Intended for unwinding a failed
+ * early backend activation before enforcement starts.
+ */
+void arm64_text_protect_unregister_ops(const struct arm64_text_protect_ops *ops);
+
+/**
  * arm64_text_protect_enable_scan - Activate the advisory software scanner
  * @tables:       Array of @nr_tables classified instruction tables.
  * @nr_tables:    Number of entries in @tables.
@@ -237,6 +247,11 @@ static __always_inline int arm64_text_protect_check_exec_phys(phys_addr_t phys,
 }
 
 #else /* !CONFIG_ARM64_TEXT_PROTECT */
+
+static __always_inline void
+arm64_text_protect_unregister_ops(const struct arm64_text_protect_ops *ops)
+{
+}
 
 static __always_inline bool arm64_text_protect_enabled(void)
 {
