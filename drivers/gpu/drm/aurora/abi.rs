@@ -249,7 +249,28 @@ pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'s
     }
 }
 
-/// Returns whether a Classic boot-loader handoff matches the expected 27.2 (`26B123`) contract.
+/// Generic Stage 2 GPU handoff version DT property (emitted alongside legacy per-SoC names).
+pub(crate) const GPU_HANDOFF_VERSION_PROP: &CStr = c"apple,gpu-handoff-version";
+
+/// Minimum kernel-half firmware VA accepted for Classic Stage 2 handoff segments (16 KiB aligned).
+const CLASSIC_FW_SEG_VA_MIN: u64 = 0xffff_fc00_0000_0000;
+const CLASSIC_FW_SEG_ALIGN_MASK: u64 = 0x3fff;
+
+/// Reads the Stage 2 GPU handoff version from `apple,gpu-handoff-version`, falling back to
+/// `legacy_prop` when booted by an older Stage 2 that only emits the per-SoC property name.
+pub(crate) fn read_handoff_version(dev: *mut bindings::device, legacy_prop: &CStr) -> Option<u32> {
+    let mut ver = [0u32; 1];
+    if shim::of_read_u32_array_exact(dev, GPU_HANDOFF_VERSION_PROP, &mut ver) == 0
+        || shim::of_read_u32_array_exact(dev, legacy_prop, &mut ver) == 0
+    {
+        return Some(ver[0]);
+    }
+    None
+}
+
+/// Returns whether a Classic boot-loader handoff matches the expected 27.2 structural contract:
+/// matching handoff version, matching major/minor firmware compat (allowing minor patch bumps),
+/// three strictly ascending 16 KiB-aligned kernel-half segment VAs, and matching segment flags.
 pub(crate) const fn validate_classic_handoff(
     expected: &ClassicHandoff,
     version: u32,
@@ -260,10 +281,12 @@ pub(crate) const fn validate_classic_handoff(
     version == expected.version
         && compat[0] == expected.compat[0]
         && compat[1] == expected.compat[1]
-        && compat[2] == expected.compat[2]
-        && vas[0] == expected.seg_vas[0]
-        && vas[1] == expected.seg_vas[1]
-        && vas[2] == expected.seg_vas[2]
+        && vas[0] >= CLASSIC_FW_SEG_VA_MIN
+        && (vas[0] & CLASSIC_FW_SEG_ALIGN_MASK) == 0
+        && (vas[1] & CLASSIC_FW_SEG_ALIGN_MASK) == 0
+        && (vas[2] & CLASSIC_FW_SEG_ALIGN_MASK) == 0
+        && vas[0] < vas[1]
+        && vas[1] < vas[2]
         && flags[0] == expected.seg_flags[0]
         && flags[1] == expected.seg_flags[1]
         && flags[2] == expected.seg_flags[2]
@@ -275,15 +298,16 @@ pub(crate) fn validate_device_handoff(spec: &ChipSpec, dev: *mut bindings::devic
     let Some(expected) = spec.classic.and_then(|c| c.handoff.as_ref()) else {
         return Ok(());
     };
-    let mut version = [0u32; 1];
+    let Some(version) = read_handoff_version(dev, expected.property) else {
+        return Err(ENODEV);
+    };
     let mut compat = [0u32; 3];
     let mut vas = [0u64; 3];
     let mut flags = [0u32; 3];
-    if shim::of_read_u32_array_exact(dev, expected.property, &mut version) != 0
-        || shim::of_read_u32_array_exact(dev, c"apple,firmware-compat", &mut compat) != 0
+    if shim::of_read_u32_array_exact(dev, c"apple,firmware-compat", &mut compat) != 0
         || shim::of_read_u64_array_exact(dev, c"apple,firmware-segment-vas", &mut vas) != 0
         || shim::of_read_u32_array_exact(dev, c"apple,firmware-segment-flags", &mut flags) != 0
-        || !validate_classic_handoff(expected, version[0], compat, vas, flags)
+        || !validate_classic_handoff(expected, version, compat, vas, flags)
     {
         return Err(ENODEV);
     }

@@ -583,7 +583,7 @@ mod tests {
             .find(|b| b.os_version == [27, 2, 0])
             .unwrap()
             .images;
-        let filled = crate::hw::t6040::BOOT_FILLED_26B123;
+        let filled = crate::hw::t604x::BOOT_FILLED_26B123;
         let build = &images[0];
         assert_eq!(build.boot_filled, filled);
         let [gkts, ecap] = build.entropy[0];
@@ -696,7 +696,7 @@ mod tests {
             }
         }
         // The first 26B123 image is the shipped one, with what iBoot fills zeroed.
-        let filled = crate::hw::t6041::BOOT_FILLED_26B123;
+        let filled = crate::hw::t604x::BOOT_FILLED_26B123;
         let shipped = &builds[3].images[0];
         assert_eq!(shipped.boot_filled, filled);
         assert!(builds[3].images[1..].iter().all(|image| image.boot_filled.is_empty()));
