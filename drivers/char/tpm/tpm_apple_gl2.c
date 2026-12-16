@@ -503,7 +503,7 @@ static ssize_t selftest_show(struct device *dev, struct device_attribute *attr,
 		"el2_read_ro_view:        %s (G:RW, N:RO)\n"
 		"el2_write_ro_blocked:    %s (G:RW, N:RO)\n"
 		"gl2_genter_ping:         %s (GL2T)\n"
-		"sprr_config:             %#llx (lock_cfg=%d lock_kperm=%d)\n"
+		"sprr_config:             %#llx (lock_cfg=%d lock_uperm=%d lock_kperm=%d)\n"
 		"gxf_config:              %#llx\n"
 		"ak_id:                   %*phN\n",
 		st->fault_tests_skipped ? "SKIP (GXF armed)" :
@@ -518,6 +518,7 @@ static ssize_t selftest_show(struct device *dev, struct device_attribute *attr,
 		st->gl2_ping_ok ? "PASS" : "FAIL",
 		st->sprr_config,
 		!!(st->sprr_config & APPLE_SPRR_LOCK_CONFIG),
+		!!(st->sprr_config & APPLE_SPRR_LOCK_UPERM),
 		!!(st->sprr_config & APPLE_SPRR_LOCK_KPERM),
 		st->gxf_config,
 		GL2_FTPM_SHA256_SIZE, priv->ro->ak_id);
