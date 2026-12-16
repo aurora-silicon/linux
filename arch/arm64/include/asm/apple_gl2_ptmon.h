@@ -618,10 +618,15 @@ static inline void apple_gl2_ptmon_late_adopt(void)
 
 #ifdef CONFIG_KVM_ARM_HYP_MEDIATION
 int __init apple_gl2_kvm_mon_register(void);
+void __ptmon_init apple_gl2_kvm_register_guest_vbars(void);
 #else
 static inline int __init apple_gl2_kvm_mon_register(void)
 {
 	return 0;
+}
+
+static inline void __ptmon_init apple_gl2_kvm_register_guest_vbars(void)
+{
 }
 #endif
 

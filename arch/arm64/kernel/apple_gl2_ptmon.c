@@ -2307,6 +2307,7 @@ static void __ptmon_init ptmon_complete_activation(void)
 
 	register_die_notifier(&ptmon_die_nb);
 	ptmon_register_panic_entry();
+	apple_gl2_kvm_register_guest_vbars();
 	ptmon_snapshot_regs(&pre_arm);
 
 	/*
@@ -2772,6 +2773,7 @@ int apple_gl2_ptmon_late_arm(void)
 
 	register_die_notifier(&ptmon_die_nb);
 	ptmon_register_panic_entry();
+	apple_gl2_kvm_register_guest_vbars();
 	ptmon_snapshot_regs(&pre_arm);
 
 	t0 = ktime_get_ns();
