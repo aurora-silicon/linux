@@ -36,6 +36,9 @@
 #include <asm/mmu_context.h>
 #include <asm/tlbflush.h>
 #include <asm/tlb.h>
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+#include <asm/apple_gl2_ppl_batch.h>
+#endif
 
 #include "internal.h"
 
@@ -404,11 +407,28 @@ static long change_pte_range(struct mmu_gather *tlb,
 	bool uffd_rwp = cp_flags & MM_CP_UFFD_RWP;
 	bool uffd_wp = cp_flags & MM_CP_UFFD_WP;
 	int nr_ptes;
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+	const bool gl2_batch_ok = apple_gl2_ppl_hooks_enabled() &&
+		!IS_ENABLED(CONFIG_PAGE_TABLE_CHECK) &&
+		vma->vm_mm != &init_mm &&
+		!arm64_mm_alt_granule(vma->vm_mm) &&
+		!alternative_has_cap_unlikely(ARM64_WORKAROUND_2645198) &&
+		!prot_numa && !uffd_wp && !uffd_rwp &&
+		!userfaultfd_rwp(vma) &&
+		!(cp_flags & (MM_CP_UFFD_WP | MM_CP_UFFD_RWP |
+			      MM_CP_UFFD_WP_RESOLVE | MM_CP_UFFD_RWP_RESOLVE));
+	struct gl2_ppl_pte_batch_entry *gl2_buf = NULL;
+	u32 gl2_cnt = 0;
+#endif
 
 	tlb_change_page_size(tlb, page_size);
 	pte = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);
 	if (!pte)
 		return -EAGAIN;
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+	if (gl2_batch_ok)
+		gl2_buf = apple_gl2_ppl_batch_buf();
+#endif
 
 	if (prot_numa)
 		is_private_single_threaded = vma_is_single_threaded_private(vma);
@@ -478,13 +498,56 @@ static long change_pte_range(struct mmu_gather *tlb,
 			 * special-casing it here. Compiler constant propagation
 			 * plus copious amounts of __always_inline does wonders.
 			 */
-			if (likely(nr_ptes == 1)) {
-				change_present_ptes(tlb, vma, addr, pte, 1,
-					end, newprot, folio, page, cp_flags);
-			} else {
-				change_present_ptes(tlb, vma, addr, pte,
-					nr_ptes, end, newprot, folio, page,
-					cp_flags);
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+			if (gl2_batch_ok && !pte_cont(oldpte)) {
+				bool try_write = (cp_flags & MM_CP_TRY_CHANGE_WRITABLE);
+				bool is_shared = vma_test(vma, VMA_SHARED_BIT);
+				bool anon_folio = !is_shared && folio && folio_test_anon(folio);
+
+				for (int bi = 0; bi < nr_ptes; bi++) {
+					pte_t b_old = (bi == 0) ? oldpte : __ptep_get(pte + bi);
+					pte_t b_new = pte_modify(b_old, newprot);
+
+					if (try_write && !pte_write(b_new)) {
+						bool set_w;
+
+						if (is_shared)
+							set_w = can_change_shared_pte_writable(vma, b_new);
+						else
+							set_w = maybe_change_pte_writable(vma, b_new) &&
+								anon_folio &&
+								PageAnonExclusive(page + bi);
+						if (set_w)
+							b_new = pte_mkwrite(b_new, vma);
+					}
+					__sync_cache_and_tags(b_new, 1);
+					gl2_buf[gl2_cnt].entry_va = (u64)(uintptr_t)(pte + bi);
+					gl2_buf[gl2_cnt].new_val = pte_val(b_new);
+					if (++gl2_cnt == GL2_PPL_BATCH_MAX) {
+						apple_gl2_ppl_batch_modify_prot_submit(gl2_buf, gl2_cnt);
+						gl2_cnt = 0;
+					}
+					if (pte_needs_flush(b_old, b_new))
+						tlb_flush_pte_range(tlb, addr + bi * page_size,
+								    page_size);
+				}
+			} else
+#endif
+			{
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+				if (unlikely(gl2_cnt)) {
+					apple_gl2_ppl_batch_modify_prot_submit(gl2_buf, gl2_cnt);
+					gl2_cnt = 0;
+				}
+#endif
+				if (likely(nr_ptes == 1)) {
+					change_present_ptes(tlb, vma, addr, pte, 1,
+						end, newprot, folio, page, cp_flags);
+				} else {
+					change_present_ptes(tlb, vma, addr, pte,
+						nr_ptes, end, newprot, folio, page,
+						cp_flags);
+				}
 			}
 
 			pages += nr_ptes;
@@ -508,9 +571,21 @@ static long change_pte_range(struct mmu_gather *tlb,
 				pages++;
 			}
 		} else  {
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+			if (unlikely(gl2_cnt)) {
+				apple_gl2_ppl_batch_modify_prot_submit(gl2_buf, gl2_cnt);
+				gl2_cnt = 0;
+			}
+#endif
 			pages += change_softleaf_pte(vma, addr, pte, oldpte, cp_flags);
 		}
 	} while (pte += nr_ptes, addr += nr_ptes * page_size, addr != end);
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+	if (gl2_cnt) {
+		apple_gl2_ppl_batch_modify_prot_submit(gl2_buf, gl2_cnt);
+		gl2_cnt = 0;
+	}
+#endif
 	lazy_mmu_mode_disable();
 	pte_unmap_unlock(pte - 1, ptl);
 

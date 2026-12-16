@@ -855,7 +855,7 @@ static inline void set_pmd(pmd_t *pmdp, pmd_t pmd)
 	}
 #endif /* __PAGETABLE_PMD_FOLDED */
 
-	if (apple_gl2_ppl_hooks_enabled())
+	if (apple_gl2_ppl_hooks_enabled() && !apple_gl2_ppl_on_stack(pmdp, THREAD_SIZE))
 		__apple_gl2_ppl_write_entry(&pmd_val(*pmdp), pmd_val(pmd), 2);
 	else
 		WRITE_ONCE(*pmdp, pmd);
@@ -922,7 +922,7 @@ static inline void set_pud(pud_t *pudp, pud_t pud)
 		return;
 	}
 
-	if (apple_gl2_ppl_hooks_enabled())
+	if (apple_gl2_ppl_hooks_enabled() && !apple_gl2_ppl_on_stack(pudp, THREAD_SIZE))
 		__apple_gl2_ppl_write_entry(&pud_val(*pudp), pud_val(pud), 1);
 	else
 		WRITE_ONCE(*pudp, pud);
@@ -1010,7 +1010,7 @@ static inline void set_p4d(p4d_t *p4dp, p4d_t p4d)
 		return;
 	}
 
-	if (apple_gl2_ppl_hooks_enabled())
+	if (apple_gl2_ppl_hooks_enabled() && !apple_gl2_ppl_on_stack(p4dp, THREAD_SIZE))
 		__apple_gl2_ppl_write_entry(&p4d_val(*p4dp), p4d_val(p4d), 0);
 	else
 		WRITE_ONCE(*p4dp, p4d);
@@ -1143,7 +1143,7 @@ static inline void set_pgd(pgd_t *pgdp, pgd_t pgd)
 		return;
 	}
 
-	if (apple_gl2_ppl_hooks_enabled())
+	if (apple_gl2_ppl_hooks_enabled() && !apple_gl2_ppl_on_stack(pgdp, THREAD_SIZE))
 		__apple_gl2_ppl_write_entry(&pgd_val(*pgdp), pgd_val(pgd), 0);
 	else
 		WRITE_ONCE(*pgdp, pgd);

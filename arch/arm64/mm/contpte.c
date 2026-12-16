@@ -7,6 +7,9 @@
 #include <linux/efi.h>
 #include <linux/export.h>
 #include <asm/tlbflush.h>
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+#include <asm/apple_gl2_ppl_batch.h>
+#endif
 
 static inline unsigned int contpte_nr(pte_t *ptep)
 {
@@ -101,6 +104,19 @@ static void contpte_convert(struct mm_struct *mm, unsigned long addr,
 	pte = phys_pte_mm(mm, ALIGN_DOWN(pte_phys_mm(mm, pte), cont_pte_size_mm(mm)),
 			  pte_pgprot_mm(mm, pte));
 
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+	if (apple_gl2_ppl_hooks_enabled() && mm_is_user(mm) &&
+	    !arm64_mm_alt_granule(mm) && !IS_ENABLED(CONFIG_PAGE_TABLE_CHECK)) {
+		unsigned int nr_cont = cont_ptes_mm(mm);
+		pte_t folded = apple_gl2_ppl_batch_clear_ptes(start_ptep, nr_cont);
+
+		if (pte_dirty(folded))
+			pte = pte_mkdirty(pte);
+		if (pte_young(folded))
+			pte = pte_mkyoung(pte);
+		addr = start_addr + nr_cont * mm_page_size(mm);
+	} else
+#endif
 	for (i = 0; i < cont_ptes_mm(mm); i++, ptep++, addr += mm_page_size(mm)) {
 		pte_t ptent = __ptep_get_and_clear(mm, addr, ptep);
 
@@ -246,6 +262,17 @@ static void contpte_convert(struct mm_struct *mm, unsigned long addr,
 		__flush_tlb_range(&vma, start_addr, addr, mm_page_size(mm), 3,
 				  TLBF_NOWALKCACHE);
 
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+	if (apple_gl2_ppl_hooks_enabled() && mm_is_user(mm) &&
+	    !arm64_mm_alt_granule(mm) && !IS_ENABLED(CONFIG_PAGE_TABLE_CHECK)) {
+		unsigned int nr_cont = cont_ptes_mm(mm);
+
+		__sync_cache_and_tags(pte, nr_cont);
+		apple_gl2_ppl_batch_write_ptes(start_ptep, pte, nr_cont);
+		__set_pte_complete(pte);
+		return;
+	}
+#endif
 	__set_ptes(mm, start_addr, start_ptep, pte, cont_ptes_mm(mm));
 }
 
@@ -506,6 +533,14 @@ void contpte_set_ptes(struct mm_struct *mm, unsigned long addr,
 		else
 			pte = pte_mknoncont(pte);
 
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+		if (nr > 1 && apple_gl2_ppl_hooks_enabled() &&
+		    !arm64_mm_alt_granule(mm) && !IS_ENABLED(CONFIG_PAGE_TABLE_CHECK)) {
+			__sync_cache_and_tags(pte, nr);
+			apple_gl2_ppl_batch_write_ptes(ptep, pte, nr);
+			__set_pte_complete(pte);
+		} else
+#endif
 		__set_ptes(mm, addr, ptep, pte, nr);
 
 		addr = next;
@@ -520,6 +555,13 @@ void contpte_clear_full_ptes(struct mm_struct *mm, unsigned long addr,
 				pte_t *ptep, unsigned int nr, int full)
 {
 	contpte_try_unfold_partial(mm, addr, ptep, nr);
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+	if (nr > 1 && apple_gl2_ppl_hooks_enabled() && mm_is_user(mm) &&
+	    !arm64_mm_alt_granule(mm) && !IS_ENABLED(CONFIG_PAGE_TABLE_CHECK)) {
+		apple_gl2_ppl_batch_clear_ptes(ptep, nr);
+		return;
+	}
+#endif
 	__clear_full_ptes(mm, addr, ptep, nr, full);
 }
 EXPORT_SYMBOL_GPL(contpte_clear_full_ptes);
@@ -529,6 +571,11 @@ pte_t contpte_get_and_clear_full_ptes(struct mm_struct *mm,
 				unsigned int nr, int full)
 {
 	contpte_try_unfold_partial(mm, addr, ptep, nr);
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+	if (nr > 1 && apple_gl2_ppl_hooks_enabled() && mm_is_user(mm) &&
+	    !arm64_mm_alt_granule(mm) && !IS_ENABLED(CONFIG_PAGE_TABLE_CHECK))
+		return apple_gl2_ppl_batch_clear_ptes(ptep, nr);
+#endif
 	return __get_and_clear_full_ptes(mm, addr, ptep, nr, full);
 }
 EXPORT_SYMBOL_GPL(contpte_get_and_clear_full_ptes);

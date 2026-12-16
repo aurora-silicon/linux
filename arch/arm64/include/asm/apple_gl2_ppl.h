@@ -13,6 +13,14 @@
 
 struct ptdesc;
 
+static __always_inline bool apple_gl2_ppl_on_stack(const void *p, unsigned long sz)
+{
+	unsigned long sp;
+
+	asm("mov %0, sp" : "=r"(sp));
+	return ((unsigned long)p ^ sp) < sz;
+}
+
 DECLARE_STATIC_KEY_FALSE(apple_gl2_ppl_active);
 DECLARE_STATIC_KEY_FALSE(apple_gl2_gxf_locked);
 DECLARE_STATIC_KEY_FALSE(apple_gl2_ppl_pt_promote_active);
@@ -72,6 +80,10 @@ ssize_t apple_gl2_ppl_selftest_store(const char *buf, size_t count);
 
 struct ptdesc;
 
+static __always_inline bool apple_gl2_ppl_on_stack(const void *p, unsigned long sz)
+{
+	return false;
+}
 static __always_inline bool apple_gl2_ppl_hooks_enabled(void) { return false; }
 static __always_inline bool apple_gl2_gxf_lock_active(void) { return false; }
 static __always_inline bool apple_gl2_ppl_pt_promote_enabled(void) { return false; }

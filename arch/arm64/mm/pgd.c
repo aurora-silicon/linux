@@ -39,6 +39,8 @@ static bool pgdir_is_page_size(void)
 pgd_t *pgd_alloc(struct mm_struct *mm)
 {
 	gfp_t gfp = GFP_PGTABLE_USER;
+	u32 pgd_type = (mm == &init_mm) ? 1U /* GL2_PPL_TYPE_PT_L0 */ :
+					  10U /* GL2_PPL_TYPE_PT_L0_USER */;
 	pgd_t *pgd;
 
 #ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
@@ -46,13 +48,13 @@ pgd_t *pgd_alloc(struct mm_struct *mm)
 		pgd = kmem_cache_alloc(user4k_pgd_cache, gfp);
 		if (pgd && IS_ENABLED(CONFIG_ARM64_APPLE_GL2_PPL) &&
 		    apple_gl2_ppl_pt_promote_enabled())
-			apple_gl2_ppl_pt_promote_alloc(pgd, 1U /* GL2_PPL_TYPE_PT_L0 */);
+			apple_gl2_ppl_pt_promote_alloc(pgd, pgd_type);
 		return pgd;
 	}
 	if (arm64_mm_alt_granule(mm) && mm_page_shift(mm) == 14) {
 		pgd = kmem_cache_alloc(user16k_pgd_cache, gfp);
 		if (pgd && apple_gl2_ppl_pt_promote_enabled())
-			apple_gl2_ppl_pt_promote_alloc(pgd, 1U);
+			apple_gl2_ppl_pt_promote_alloc(pgd, pgd_type);
 		return pgd;
 	}
 	if (arm64_mm_alt_granule(mm) && mm_page_shift(mm) == 16)
@@ -61,7 +63,7 @@ pgd_t *pgd_alloc(struct mm_struct *mm)
 	if (pgdir_is_page_size()) {
 		pgd = __pgd_alloc(mm, 0);
 		if (pgd && apple_gl2_ppl_pt_promote_enabled())
-			apple_gl2_ppl_pt_promote_alloc(pgd, 1U /* GL2_PPL_TYPE_PT_L0 */);
+			apple_gl2_ppl_pt_promote_alloc(pgd, pgd_type);
 		return pgd;
 	} else {
 		return kmem_cache_alloc(pgd_cache, gfp);

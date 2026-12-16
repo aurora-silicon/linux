@@ -27,6 +27,7 @@
 
 #include <asm/apple-idle.h>
 #include <asm/apple_gl2_ppl.h>
+#include <asm/apple_gl2_ppl_batch.h>
 #include <asm/apple_sprr.h>
 #include <asm/asm-extable.h>
 #include <asm/pgtable.h>
@@ -39,6 +40,9 @@ EXPORT_SYMBOL_GPL(apple_gl2_ppl_active);
 
 DEFINE_STATIC_KEY_FALSE(apple_gl2_gxf_locked);
 EXPORT_SYMBOL_GPL(apple_gl2_gxf_locked);
+
+DEFINE_STATIC_KEY_FALSE(apple_gl2_gxf_direct_ok);
+EXPORT_SYMBOL_GPL(apple_gl2_gxf_direct_ok);
 
 DEFINE_STATIC_KEY_FALSE(apple_gl2_ppl_pt_promote_active);
 EXPORT_SYMBOL_GPL(apple_gl2_ppl_pt_promote_active);
@@ -305,10 +309,18 @@ static struct ppl_selftest_state ppl_st;
 	__err;						\
 })
 
+static __always_inline s64 ppl_gl2_fast_call(u64 op, u64 a0, u64 a1, u64 a2,
+					     u64 *out_x1)
+{
+	if (static_branch_unlikely(&apple_gl2_gxf_direct_ok))
+		return apple_gl2_genter_direct(op, a0, a1, a2, out_x1);
+	return apple_gl2_call(op, a0, a1, a2, out_x1);
+}
+
 void __apple_gl2_ppl_write_entry(u64 *entryp, u64 val, u32 level)
 {
-	s64 rc = apple_gl2_call(GL2_PPL_OP_WRITE_PTE, (u64)(uintptr_t)entryp,
-				val, level, NULL);
+	s64 rc = ppl_gl2_fast_call(GL2_PPL_OP_WRITE_PTE, (u64)(uintptr_t)entryp,
+				   val, level, NULL);
 	if (unlikely(rc))
 		pr_err_ratelimited("apple-gl2-ppl: WRITE_PTE rejected (va=%p val=%#llx lvl=%u rc=%lld)\n",
 				   entryp, val, level, rc);
@@ -318,8 +330,8 @@ EXPORT_SYMBOL_GPL(__apple_gl2_ppl_write_entry);
 u64 __apple_gl2_ppl_cmpxchg_entry(u64 *entryp, u64 old_val, u64 new_val)
 {
 	u64 prev = old_val;
-	s64 rc = apple_gl2_call(GL2_PPL_OP_CMPXCHG_PTE, (u64)(uintptr_t)entryp,
-				old_val, new_val, &prev);
+	s64 rc = ppl_gl2_fast_call(GL2_PPL_OP_CMPXCHG_PTE, (u64)(uintptr_t)entryp,
+				   old_val, new_val, &prev);
 	if (unlikely(rc)) {
 		pr_err_ratelimited("apple-gl2-ppl: CMPXCHG_PTE rejected (va=%p old=%#llx new=%#llx rc=%lld)\n",
 				   entryp, old_val, new_val, rc);
@@ -332,8 +344,8 @@ EXPORT_SYMBOL_GPL(__apple_gl2_ppl_cmpxchg_entry);
 u64 __apple_gl2_ppl_xchg_entry(u64 *entryp, u64 new_val)
 {
 	u64 prev = 0;
-	s64 rc = apple_gl2_call(GL2_PPL_OP_XCHG_PTE, (u64)(uintptr_t)entryp,
-				new_val, 0, &prev);
+	s64 rc = ppl_gl2_fast_call(GL2_PPL_OP_XCHG_PTE, (u64)(uintptr_t)entryp,
+				   new_val, 0, &prev);
 	if (unlikely(rc)) {
 		pr_err_ratelimited("apple-gl2-ppl: XCHG_PTE rejected (va=%p new=%#llx rc=%lld)\n",
 				   entryp, new_val, rc);
@@ -342,6 +354,141 @@ u64 __apple_gl2_ppl_xchg_entry(u64 *entryp, u64 new_val)
 	return prev;
 }
 EXPORT_SYMBOL_GPL(__apple_gl2_ppl_xchg_entry);
+
+static DEFINE_PER_CPU_ALIGNED(struct gl2_ppl_pte_batch_entry[GL2_PPL_BATCH_MAX],
+			      ppl_mprot_batch_buf);
+static DEFINE_PER_CPU_ALIGNED(struct gl2_ppl_pte_batch_entry[GL2_PPL_BATCH_MAX],
+			      ppl_write_batch_buf);
+
+struct gl2_ppl_pte_batch_entry *apple_gl2_ppl_batch_buf(void)
+{
+	return this_cpu_ptr(ppl_mprot_batch_buf);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ppl_batch_buf);
+
+void apple_gl2_ppl_batch_modify_prot_submit(struct gl2_ppl_pte_batch_entry *buf,
+					    u32 count)
+{
+	u64 done = 0;
+	s64 rc;
+
+	if (unlikely(!count))
+		return;
+
+	rc = ppl_gl2_fast_call(GL2_PPL_OP_WRITE_PTE_BATCH,
+			       (u64)(uintptr_t)buf,
+			       (u64)count | ((u64)GL2_PPL_BATCH_MODE_MODIFY_PROT << 16),
+			       PTE_DIRTY, &done);
+	if (likely(rc == 0))
+		return;
+
+	if (done > count)
+		done = count;
+	for (u32 i = (u32)done; i < count; i++) {
+		u64 *ptep = (u64 *)(uintptr_t)buf[i].entry_va;
+		u64 target = buf[i].new_val;
+		u64 prev = __apple_gl2_ppl_xchg_entry(ptep, 0ULL);
+
+		if (prev & PTE_AF)
+			target |= PTE_AF;
+		if ((prev & PTE_DIRTY) ||
+		    ((prev & PTE_VALID) && (prev & PTE_WRITE) && !(prev & PTE_RDONLY)))
+			target |= PTE_DIRTY;
+		__apple_gl2_ppl_write_entry(ptep, target, 3);
+	}
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ppl_batch_modify_prot_submit);
+
+void apple_gl2_ppl_batch_write_ptes(pte_t *ptep, pte_t pte, unsigned int nr)
+{
+	struct gl2_ppl_pte_batch_entry *buf;
+
+	preempt_disable();
+	buf = this_cpu_ptr(ppl_write_batch_buf);
+
+	while (nr) {
+		unsigned int chunk = min_t(unsigned int, nr, GL2_PPL_BATCH_MAX);
+		u64 done = 0;
+		s64 rc;
+
+		for (unsigned int i = 0; i < chunk; i++) {
+			buf[i].entry_va = (u64)(uintptr_t)(ptep + i);
+			buf[i].new_val = pte_val(pte);
+			pte = pte_advance_pfn(pte, 1);
+		}
+
+		rc = ppl_gl2_fast_call(GL2_PPL_OP_WRITE_PTE_BATCH,
+				       (u64)(uintptr_t)buf,
+				       (u64)chunk | ((u64)GL2_PPL_BATCH_MODE_WRITE << 16),
+				       0, &done);
+		if (unlikely(rc != 0)) {
+			if (done > chunk)
+				done = chunk;
+			for (unsigned int i = (unsigned int)done; i < chunk; i++)
+				__apple_gl2_ppl_write_entry((u64 *)(uintptr_t)buf[i].entry_va,
+							    buf[i].new_val, 3);
+		}
+		ptep += chunk;
+		nr -= chunk;
+	}
+
+	preempt_enable();
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ppl_batch_write_ptes);
+
+pte_t apple_gl2_ppl_batch_clear_ptes(pte_t *ptep, unsigned int nr)
+{
+	pte_t res = __pte(0);
+	bool have_first = false;
+
+	while (nr) {
+		unsigned long off = (unsigned long)ptep & (PAGE_SIZE - 1);
+		unsigned int max_in_page = (PAGE_SIZE - off) / sizeof(pte_t);
+		unsigned int chunk = min3(nr, GL2_PPL_BATCH_MAX, max_in_page);
+		u64 folded = 0;
+		s64 rc;
+
+		rc = ppl_gl2_fast_call(GL2_PPL_OP_WRITE_PTE_BATCH,
+				       (u64)(uintptr_t)ptep,
+				       (u64)chunk | ((u64)GL2_PPL_BATCH_MODE_CLEAR << 16),
+				       PTE_DIRTY, &folded);
+		if (likely(rc == 0)) {
+			pte_t cpte = __pte(folded);
+
+			if (!have_first) {
+				res = cpte;
+				have_first = true;
+			} else {
+				if (pte_dirty(cpte))
+					res = pte_mkdirty(res);
+				if (pte_young(cpte))
+					res = pte_mkyoung(res);
+			}
+		} else {
+			for (unsigned int i = 0; i < chunk; i++) {
+				pte_t tmp = __pte(__apple_gl2_ppl_xchg_entry(
+						(u64 *)(ptep + i), 0ULL));
+
+				if (!have_first) {
+					res = tmp;
+					have_first = true;
+				} else {
+					if (pte_dirty(tmp))
+						res = pte_mkdirty(res);
+					if (pte_young(tmp))
+						res = pte_mkyoung(res);
+				}
+			}
+		}
+		ptep += chunk;
+		nr -= chunk;
+	}
+
+	if (pte_sw_dirty(res))
+		res = pte_mkdirty(res);
+	return res;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ppl_batch_clear_ptes);
 
 void apple_gl2_ppl_set_ttbr0(u64 val)
 {
@@ -408,8 +555,8 @@ EXPORT_SYMBOL_GPL(apple_gl2_ppl_write_hcrx);
 
 void apple_gl2_ppl_switch_mm(u64 reserved_ttbr0, u64 new_ttbr0, u64 tg0_or_keep)
 {
-	s64 rc = apple_gl2_call(GL2_PPL_OP_SWITCH_MM, reserved_ttbr0,
-				new_ttbr0, tg0_or_keep, NULL);
+	s64 rc = ppl_gl2_fast_call(GL2_PPL_OP_SWITCH_MM, reserved_ttbr0,
+				   new_ttbr0, tg0_or_keep, NULL);
 
 	if (unlikely(rc))
 		pr_err_ratelimited("apple-gl2-ppl: SWITCH_MM rejected (res=%#llx new=%#llx tg0=%#llx rc=%lld)\n",
@@ -419,8 +566,8 @@ EXPORT_SYMBOL_GPL(apple_gl2_ppl_switch_mm);
 
 void apple_gl2_ppl_write_s2_pte(u64 *entryp, u64 val, u32 level)
 {
-	s64 rc = apple_gl2_call(GL2_PPL_OP_WRITE_S2_PTE, (u64)(uintptr_t)entryp,
-				val, level, NULL);
+	s64 rc = ppl_gl2_fast_call(GL2_PPL_OP_WRITE_S2_PTE, (u64)(uintptr_t)entryp,
+				   val, level, NULL);
 	if (unlikely(rc))
 		pr_err_ratelimited("apple-gl2-ppl: WRITE_S2_PTE rejected (va=%p val=%#llx lvl=%u rc=%lld)\n",
 				   entryp, val, level, rc);
@@ -431,8 +578,8 @@ u64 apple_gl2_ppl_cmpxchg_s2_pte(u64 *entryp, u64 old_val, u64 new_val, u32 leve
 {
 	u64 prev = old_val;
 	u64 va_lvl = ((u64)(uintptr_t)entryp & ~3ULL) | (level & 3ULL);
-	s64 rc = apple_gl2_call(GL2_PPL_OP_CMPXCHG_S2_PTE, va_lvl,
-				old_val, new_val, &prev);
+	s64 rc = ppl_gl2_fast_call(GL2_PPL_OP_CMPXCHG_S2_PTE, va_lvl,
+				   old_val, new_val, &prev);
 	if (unlikely(rc)) {
 		pr_err_ratelimited("apple-gl2-ppl: CMPXCHG_S2_PTE rejected (va=%p old=%#llx new=%#llx lvl=%u rc=%lld)\n",
 				   entryp, old_val, new_val, level, rc);
@@ -493,9 +640,9 @@ EXPORT_SYMBOL_GPL(apple_gl2_ppl_s2_pt_demote);
 void apple_gl2_ppl_mmio_write32(u32 val, void __iomem *addr)
 {
 	if (apple_gl2_ppl_mmio_lock_active()) {
-		s64 rc = apple_gl2_call(GL2_PPL_OP_MMIO_WRITE32,
-					(u64)(uintptr_t)(__force void *)addr,
-					(u64)val, 0, NULL);
+		s64 rc = ppl_gl2_fast_call(GL2_PPL_OP_MMIO_WRITE32,
+					   (u64)(uintptr_t)(__force void *)addr,
+					   (u64)val, 0, NULL);
 		if (unlikely(rc))
 			pr_err_ratelimited("apple-gl2-ppl: MMIO_WRITE32 rejected (va=%p val=%#x rc=%lld)\n",
 					   addr, val, rc);
@@ -587,39 +734,63 @@ void apple_gl2_ppl_pt_promote_alloc(void *table, u32 pt_type)
 }
 EXPORT_SYMBOL_GPL(apple_gl2_ppl_pt_promote_alloc);
 
+static inline u32 ppl_pt_level_from_type(u64 type)
+{
+	if (type == GL2_PPL_TYPE_PT_L3_USER)
+		return 3U;
+	if (type >= GL2_PPL_TYPE_PT_L0_USER && type <= GL2_PPL_TYPE_PT_L2_USER)
+		return (u32)(type - GL2_PPL_TYPE_PT_L0_USER);
+	if (type >= GL2_PPL_TYPE_PT_L0 && type <= GL2_PPL_TYPE_PT_L3_KERN)
+		return (u32)(type - GL2_PPL_TYPE_PT_L0);
+	return 3U;
+}
+
 void apple_gl2_ppl_maybe_demote_va(void *table)
 {
 	unsigned long va = (unsigned long)table;
-	phys_addr_t pa;
-	s64 type;
-	int rc;
+	pte_t *ptep;
+	u64 cur_type = 0;
+	s64 rc;
 
 	if (!ppl_initialized || !va || !PAGE_ALIGNED(va))
 		return;
-	pa = virt_to_phys(table);
-	type = apple_gl2_call(GL2_PPL_OP_QUERY_PA, pa, 0, 0, NULL);
-	if (type < GL2_PPL_TYPE_PT_L0 || type > GL2_PPL_TYPE_PT_L3_USER)
+	ptep = apple_gl2_ppl_find_linear_pte(va);
+	if (!ptep)
 		return;
-	rc = apple_gl2_ppl_pt_demote(va);
+	/*
+	 * Call PT_DEMOTE directly without a preliminary QUERY_PA round-trip:
+	 *  - 0: demoted cleanly
+	 *  - -EINVAL: not a promoted PT page (no-op)
+	 *  - -EBUSY: non-empty PT page, cur_type returned in x1
+	 */
+	rc = ppl_gl2_fast_call(GL2_PPL_OP_PT_DEMOTE, va,
+			       (u64)(uintptr_t)ptep, 0, &cur_type);
+	if (rc == -EINVAL)
+		return;
 	if (rc == -EBUSY) {
 		u64 *entries = (u64 *)va;
-		u32 lvl = (type == GL2_PPL_TYPE_PT_L3_USER) ? 3U :
-			  (u32)(type - GL2_PPL_TYPE_PT_L0);
+		u32 lvl = ppl_pt_level_from_type(cur_type);
 		size_t i;
 
+		if (cur_type == GL2_PPL_TYPE_S2_PT)
+			return;
 		for (i = 0; i < PAGE_SIZE / sizeof(u64); i++) {
 			if (READ_ONCE(entries[i]))
-				apple_gl2_call(GL2_PPL_OP_WRITE_PTE,
-					       (u64)(uintptr_t)&entries[i],
-					       0, lvl, NULL);
+				ppl_gl2_fast_call(GL2_PPL_OP_WRITE_PTE,
+						  (u64)(uintptr_t)&entries[i],
+						  0, lvl, NULL);
 		}
-		rc = apple_gl2_ppl_pt_demote(va);
+		rc = ppl_gl2_fast_call(GL2_PPL_OP_PT_DEMOTE, va,
+				       (u64)(uintptr_t)ptep, 0, NULL);
 	}
-	if (rc == 0)
+	if (rc == 0) {
 		atomic64_inc(&ppl_dyn_demoted);
-	else
-		pr_err_ratelimited("apple-gl2-ppl: PT_DEMOTE failed (va=%#lx pa=%pa rc=%d)\n",
+	} else {
+		phys_addr_t pa = virt_to_phys(table);
+
+		pr_err_ratelimited("apple-gl2-ppl: PT_DEMOTE failed (va=%#lx pa=%pa rc=%lld)\n",
 				   va, &pa, rc);
+	}
 }
 EXPORT_SYMBOL_GPL(apple_gl2_ppl_maybe_demote_va);
 
@@ -669,8 +840,8 @@ int apple_gl2_ppl_pt_promote(unsigned long linear_va, u32 pt_type)
 	if (!ptep)
 		return -ENOENT;
 
-	rc = apple_gl2_call(GL2_PPL_OP_PT_PROMOTE, linear_va,
-			    (u64)(uintptr_t)ptep, pt_type, NULL);
+	rc = ppl_gl2_fast_call(GL2_PPL_OP_PT_PROMOTE, linear_va,
+			       (u64)(uintptr_t)ptep, pt_type, NULL);
 	return (int)rc;
 }
 EXPORT_SYMBOL_GPL(apple_gl2_ppl_pt_promote);
@@ -1726,6 +1897,9 @@ void apple_gl2_ppl_boot_lockdown(void)
 	for_each_online_cpu(cpu)
 		smp_call_function_single(cpu, ppl_lock_vmsa_ttbr1_on_cpu,
 					 &vmsa_mask, 1);
+
+	if (ppl_st.lock_gxf_rc == 0 && (ppl_st.lock_gxf_rb & APPLE_GXF_EN))
+		static_branch_enable(&apple_gl2_gxf_direct_ok);
 
 	pr_info("apple-gl2-ppl: early boot lockdown ACTIVE (init_mm=%u/%u fail, mmio_slot8=%d pages, enforce=%lld, gxf=%#llx, vmsa=%#llx)\n",
 		ppl_init_mm_promoted, ppl_init_mm_failed, mmio_locked,

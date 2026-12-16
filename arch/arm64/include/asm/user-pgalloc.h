@@ -6,6 +6,8 @@
 
 #include <asm/apple_gl2_ppl.h>
 
+extern struct mm_struct init_mm;
+
 enum arm64_user4k_pt_level {
 	USER4K_PT_PTE,
 	USER4K_PT_PMD,
@@ -47,7 +49,9 @@ static inline pmd_t *pmd_alloc_one_noprof(struct mm_struct *mm, unsigned long ad
 		return arm64_user_pt_alloc_granule(mm, USER4K_PT_PMD, mm_page_shift(mm));
 	pmd = __pmd_alloc_one_noprof(mm, addr);
 	if (pmd && apple_gl2_ppl_pt_promote_enabled())
-		apple_gl2_ppl_pt_promote_alloc(pmd, 3U /* GL2_PPL_TYPE_PT_L2 */);
+		apple_gl2_ppl_pt_promote_alloc(pmd, (mm == &init_mm) ?
+					       3U /* GL2_PPL_TYPE_PT_L2 */ :
+					       12U /* GL2_PPL_TYPE_PT_L2_USER */);
 	return pmd;
 }
 #define pmd_alloc_one(...) alloc_hooks(pmd_alloc_one_noprof(__VA_ARGS__))
@@ -65,7 +69,9 @@ static inline pud_t *pud_alloc_one_noprof(struct mm_struct *mm, unsigned long ad
 		return arm64_user_pt_alloc_granule(mm, USER4K_PT_PUD, mm_page_shift(mm));
 	pud = __pud_alloc_one_noprof(mm, addr);
 	if (pud && apple_gl2_ppl_pt_promote_enabled())
-		apple_gl2_ppl_pt_promote_alloc(pud, 2U /* GL2_PPL_TYPE_PT_L1 */);
+		apple_gl2_ppl_pt_promote_alloc(pud, (mm == &init_mm) ?
+					       2U /* GL2_PPL_TYPE_PT_L1 */ :
+					       11U /* GL2_PPL_TYPE_PT_L1_USER */);
 	return pud;
 }
 #define pud_alloc_one(...) alloc_hooks(pud_alloc_one_noprof(__VA_ARGS__))

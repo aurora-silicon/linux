@@ -29,6 +29,8 @@
 #include <linux/security.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
+#include <linux/syscore_ops.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 
@@ -78,6 +80,9 @@ struct gl2_ftpm_priv {
 	struct mutex lock;
 	enum cpuhp_state hp_state;
 	struct notifier_block cpu_pm_nb;
+	struct notifier_block pm_nb;
+	struct syscore syscore;
+	bool gxf_direct_suspended;
 	bool active;
 	struct gl2_ftpm_selftest selftest;
 	u8 quote_nonce[GL2_FTPM_SHA256_SIZE];
@@ -373,11 +378,21 @@ void apple_gl2_ftpm_wfi_rearm(void)
 }
 EXPORT_SYMBOL_GPL(apple_gl2_ftpm_wfi_rearm);
 
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+extern struct static_key_false apple_gl2_gxf_direct_ok;
+#endif
+
 s64 apple_gl2_call(u64 op, u64 arg0, u64 arg1, u64 arg2, u64 *out_x1)
 {
 	unsigned long flags;
 	bool persistent;
 	s64 ret;
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+	if (static_branch_unlikely(&apple_gl2_gxf_direct_ok) &&
+	    op != GL2_PPL_OP_LOCK_GXF && op != GL2_PPL_OP_WRITE_GXF)
+		return apple_gl2_genter_direct(op, arg0, arg1, arg2, out_x1);
+#endif
 
 	local_irq_save(flags);
 	persistent = __this_cpu_read(gl2_gxf_persistent);
@@ -545,7 +560,15 @@ static int gl2_ftpm_arm_this_cpu(struct gl2_ftpm_priv *priv)
 		}
 	}
 	ping = rc ? rc : gl2_genter(GL2_FTPM_OP_PING, 0, 0, 0, NULL);
-	if (!__this_cpu_read(gl2_gxf_persistent)) {
+	if (!rc && ping == GL2_FTPM_PING_MAGIC &&
+	    apple_gl2_ppl_get_target_gxf_lock() != 0) {
+		/*
+		 * Re-lock GXF/VMSA while IRQs are still masked on this waking
+		 * CPU so no interrupt or task can invoke direct genter while
+		 * GXF_CONFIG_EL1 is clear.
+		 */
+		apple_gl2_ppl_cpu_rearm();
+	} else if (!__this_cpu_read(gl2_gxf_persistent)) {
 		if (gl2_safe_write_gxf_config(0) != 0)
 			__this_cpu_write(gl2_gxf_persistent, true);
 	}
@@ -553,7 +576,8 @@ static int gl2_ftpm_arm_this_cpu(struct gl2_ftpm_priv *priv)
 
 	if (rc || ping != GL2_FTPM_PING_MAGIC)
 		return -EIO;
-	apple_gl2_ppl_cpu_rearm();
+	if (apple_gl2_ppl_get_target_gxf_lock() == 0)
+		apple_gl2_ppl_cpu_rearm();
 	return 0;
 }
 
@@ -585,6 +609,60 @@ static int gl2_ftpm_cpu_pm_notify(struct notifier_block *nb,
 					   smp_processor_id());
 	}
 	return NOTIFY_OK;
+}
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+static void gl2_ftpm_rearm_ipi(void *data)
+{
+	struct gl2_ftpm_priv *priv = data;
+
+	if (gl2_ftpm_arm_this_cpu(priv))
+		pr_err_ratelimited("apple-gl2-ftpm: CPU%u GL2 re-arm failed after suspend\n",
+				   smp_processor_id());
+}
+#endif
+
+static void gl2_ftpm_syscore_resume(void *data)
+{
+	struct gl2_ftpm_priv *priv = data;
+
+	if (gl2_ftpm_arm_this_cpu(priv))
+		pr_err("apple-gl2-ftpm: CPU%u GL2 syscore resume re-arm failed\n",
+		       smp_processor_id());
+}
+
+static const struct syscore_ops gl2_ftpm_syscore_ops = {
+	.resume = gl2_ftpm_syscore_resume,
+};
+
+static int gl2_ftpm_pm_notify(struct notifier_block *nb,
+			      unsigned long action, void *v)
+{
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+	struct gl2_ftpm_priv *priv =
+		container_of(nb, struct gl2_ftpm_priv, pm_nb);
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+		if (static_key_enabled(&apple_gl2_gxf_direct_ok)) {
+			priv->gxf_direct_suspended = true;
+			static_branch_disable(&apple_gl2_gxf_direct_ok);
+		}
+		break;
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+		if (priv->gxf_direct_suspended) {
+			on_each_cpu(gl2_ftpm_rearm_ipi, priv, 1);
+			priv->gxf_direct_suspended = false;
+			static_branch_enable(&apple_gl2_gxf_direct_ok);
+		}
+		break;
+	default:
+		break;
+	}
+#endif
+	return NOTIFY_DONE;
 }
 
 static void gl2_ftpm_run_selftest(struct gl2_ftpm_priv *priv)
@@ -1194,6 +1272,11 @@ static int gl2_ftpm_activate(struct gl2_ftpm_priv *priv)
 
 	priv->cpu_pm_nb.notifier_call = gl2_ftpm_cpu_pm_notify;
 	cpu_pm_register_notifier(&priv->cpu_pm_nb);
+	priv->pm_nb.notifier_call = gl2_ftpm_pm_notify;
+	register_pm_notifier(&priv->pm_nb);
+	priv->syscore.ops = &gl2_ftpm_syscore_ops;
+	priv->syscore.data = priv;
+	register_syscore(&priv->syscore);
 
 	if (probe_selftest) {
 		gl2_ftpm_run_selftest(priv);
@@ -1236,6 +1319,8 @@ static int gl2_ftpm_activate(struct gl2_ftpm_priv *priv)
 	return 0;
 
 err_pm:
+	unregister_syscore(&priv->syscore);
+	unregister_pm_notifier(&priv->pm_nb);
 	cpu_pm_unregister_notifier(&priv->cpu_pm_nb);
 	cpuhp_remove_state_nocalls(priv->hp_state);
 	WRITE_ONCE(gl2_ftpm_global, NULL);

@@ -22,10 +22,9 @@ struct device;
 #define GL2_FTPM_CORE_SIZE		0xb4000U
 #define GL2_FTPM_TOTAL_SIZE		GL2_FTPM_CORE_SIZE
 #define GL2_PPL_TABLE_OFF		GL2_FTPM_CORE_SIZE
-#define GL2_PPL_TABLE_MAX_SIZE		0x1000000U
-#define GL2_PPL_WRC_MAX_SIZE		0x4000000U
+#define GL2_PPL_FTE_MAX_SIZE		0x8000000U
 #define GL2_PPL_L2_WRC_MAX_SIZE		0x8000U
-#define GL2_PPL_META_MAX_SIZE		0x5008000U
+#define GL2_PPL_META_MAX_SIZE		0x8008000U
 #define GL2_PPL_MAX_PAGES		0x2000000U
 
 #define GL2_FTPM_MAX_CPUS		64U
@@ -110,6 +109,9 @@ struct device;
 #define GL2_PPL_TYPE_RO_VIEW		7U
 #define GL2_PPL_TYPE_MAILBOX		8U
 #define GL2_PPL_TYPE_S2_PT		9U
+#define GL2_PPL_TYPE_PT_L0_USER		10U
+#define GL2_PPL_TYPE_PT_L1_USER		11U
+#define GL2_PPL_TYPE_PT_L2_USER		12U
 #define GL2_PPL_TYPE_RESERVED		15U
 
 #define GL2_PPL_MMIO_KIND_DART		1U
@@ -236,6 +238,37 @@ typedef int (*apple_gl2_sep_seal_fn)(const u8 key[32], u8 *out_blob,
 				     size_t cap, size_t *out_len);
 typedef int (*apple_gl2_sep_unseal_fn)(const u8 *blob, size_t blob_len,
 				       u8 out_key[32]);
+
+#ifdef CONFIG_ARM64
+/*
+ * Direct inline GL2 transition for hot-path callers once GXF_CONFIG_EL1 is
+ * hardware-locked persistent across all CPUs (apple_gl2_gxf_locked).
+ * Hardware genter atomically masks DAIF and gexit restores caller DAIF, so
+ * no local_irq_save/restore or GXF_CONFIG_EL1 probe is needed. Preserves x18
+ * across genter for Shadow Call Stack safety.
+ */
+static __always_inline s64 apple_gl2_genter_direct(u64 x0, u64 x1, u64 x2,
+						   u64 x3, u64 *out_x1)
+{
+	register u64 r0 asm("x0") = x0;
+	register u64 r1 asm("x1") = x1;
+	register u64 r2 asm("x2") = x2;
+	register u64 r3 asm("x3") = x3;
+
+	asm volatile(
+		"str x18, [sp, #-16]!\n"
+		".inst 0x00201420\n" /* genter */
+		"ldr x18, [sp], #16\n"
+		: "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3)
+		:
+		: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+		  "x12", "x13", "x14", "x15", "x16", "x17",
+		  "memory", "cc");
+	if (out_x1)
+		*out_x1 = r1;
+	return (s64)r0;
+}
+#endif
 
 #if IS_ENABLED(CONFIG_TCG_APPLE_GL2_FTPM)
 bool apple_gl2_ftpm_active(void);
