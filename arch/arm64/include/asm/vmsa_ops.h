@@ -62,6 +62,16 @@ struct task_struct;
  */
 #define ARM64_VMSA_CAP_NO_TTBR1_REPLACE	BIT(4)
 
+/**
+ * ARM64_VMSA_CAP_NO_HW_DBM - Suppress hardware dirty-bit management (TCR.HD)
+ *
+ * When declared in struct arm64_vmsa_ops.caps, cpu_enable_hw_dbm() does not
+ * set TCR_EL1.HD even on CPUs reporting FEAT_HAFDBS >= 2. Required by
+ * page-table-enforcing backends whose permission encoding or read-only table
+ * invariants are incompatible with autonomous hardware clears of PTE AP[2].
+ */
+#define ARM64_VMSA_CAP_NO_HW_DBM	BIT(5)
+
 #ifdef CONFIG_ARM64_VMSA_OPS
 
 /**
