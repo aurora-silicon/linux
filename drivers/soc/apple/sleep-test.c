@@ -2613,6 +2613,28 @@ static void apple_sleep_test_t6050_cluster_hw_cycle(struct kunit *test)
 						readq(cl->acc_dvfs + T6050_ACC_DVFS_CMD)),
 				8ULL);
 		KUNIT_EXPECT_EQ(test, readq(s->ptd + M5_PTD_WRITE(r->ptd_req)), ptd_init);
+		KUNIT_EXPECT_FALSE(test, cl->cores_stopped_since_on);
+	}
+
+	/*
+	 * Power-on failure after writing CLUSTER_ON must mark the cluster
+	 * FAULTED rather than leaving it OFF.
+	 */
+	{
+		struct t6050_cluster_rt *cl = &r->dyn_cluster[1];
+		const struct t6050_cluster_hw *hw = cl->hw;
+
+		cl->state = T6050_CLUSTER_OFF;
+		cl->cores_stopped_since_on = true;
+		writel(0, s->cluster + hw->ps_offset);
+		writel(hw->seq_on_done, s->cluster + hw->seq_offset);
+		r->ptd_valid = false;
+		KUNIT_EXPECT_EQ(test, t6050_cluster_power_on_hw(s, cl), -ENODEV);
+		KUNIT_EXPECT_EQ(test, cl->state, T6050_CLUSTER_FAULTED);
+		KUNIT_EXPECT_FALSE(test, cl->cores_stopped_since_on);
+		KUNIT_EXPECT_EQ(test, readl(s->cluster + hw->ps_offset) & CLUSTER_ON,
+				(u32)CLUSTER_ON);
+		r->ptd_valid = true;
 	}
 }
 
@@ -2621,11 +2643,15 @@ static void apple_sleep_test_t6050_cluster_s2r_hibernation(struct kunit *test)
 	struct apple_sleep *s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
 	struct apple_sleep_region_state *r;
 	struct cpumask cl_cpus, dyn_off, release, tracked_off;
+	static u64 boot_ops[] = {
+		2, 0x40f8, 1,
+	};
 	void __iomem *ptd_buf;
 
 	KUNIT_ASSERT_NOT_NULL(test, s);
 	r = kunit_kzalloc(test, sizeof(*r), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, r);
+	s->soc = &t6050_j716c_sleep_soc;
 	s->region = r;
 	s->cluster = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
 	ptd_buf = (void __iomem *)kunit_kzalloc(test, 0x10100, GFP_KERNEL);
@@ -2637,13 +2663,50 @@ static void apple_sleep_test_t6050_cluster_s2r_hibernation(struct kunit *test)
 	r->ptd_req = 1;
 	r->ptd_bit[1] = 13;
 	r->ptd_bit[2] = 14;
+	r->cpm_boot = boot_ops;
+	r->ncpm_boot = ARRAY_SIZE(boot_ops) / 3;
+	r->cpm[2] = (void __iomem *)kunit_kzalloc(test, 0x5000, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r->cpm[2]);
 	r->dyn_cluster[0].hw = &t6050_dyn_clusters[0];
 	r->dyn_cluster[1].hw = &t6050_dyn_clusters[1];
+	r->dyn_cluster[1].acc_dvfs = (void __iomem *)kunit_kzalloc(test, SZ_4K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, r->dyn_cluster[1].acc_dvfs);
+	r->dyn_cluster[1].saved_dvfs_ps = 7;
 
 	/* S2R admission: tracked-off CPU allowed iff dynamically offlined. */
 	KUNIT_EXPECT_TRUE(test, t6050_early_cpu_allowed(false, false));
 	KUNIT_EXPECT_FALSE(test, t6050_early_cpu_allowed(true, false));
 	KUNIT_EXPECT_TRUE(test, t6050_early_cpu_allowed(true, true));
+
+	/*
+	 * S2R early CPU check: ON cluster with all CPUs in dyn_cpus_off is
+	 * refused only when no cores entered deep-WFI since last power-on.
+	 */
+	{
+		struct t6050_cluster_rt *pacc = &r->dyn_cluster[1];
+		struct apple_sleep_soc fake_soc = t6050_j716c_sleep_soc;
+
+		fake_soc.clusters_down_first = false;
+		s->soc = &fake_soc;
+		cpumask_clear(&pacc->cpus);
+		cpumask_set_cpu(0, &pacc->cpus);
+		cpumask_clear(&r->dyn_cpus_off);
+		cpumask_set_cpu(0, &r->dyn_cpus_off);
+		pacc->state = T6050_CLUSTER_ON;
+		pacc->cores_stopped_since_on = false;
+		KUNIT_EXPECT_EQ(test, t6050_check_early_cpus(s), -EBUSY);
+
+		pacc->cores_stopped_since_on = true;
+		KUNIT_EXPECT_EQ(test, t6050_check_early_cpus(s), 0);
+
+		pacc->state = T6050_CLUSTER_FAULTED;
+		KUNIT_EXPECT_EQ(test, t6050_check_early_cpus(s), -EIO);
+
+		pacc->state = T6050_CLUSTER_ON;
+		pacc->cores_stopped_since_on = false;
+		cpumask_clear(&pacc->cpus);
+		s->soc = &t6050_j716c_sleep_soc;
+	}
 
 	/* S2R early cluster plan: off cluster releases 0; on cluster skips dyn_off CPUs. */
 	cpumask_clear(&cl_cpus);
@@ -2666,7 +2729,10 @@ static void apple_sleep_test_t6050_cluster_s2r_hibernation(struct kunit *test)
 		KUNIT_EXPECT_FALSE(test, cpumask_test_cpu(1, &release));
 	}
 
-	/* s2idle resume: cluster PS still 0 keeps OFF state and dyn_cpus_off intact. */
+	/* s2idle resume: OFF cluster stays OFF; ON cluster preserves cores_stopped_since_on. */
+	r->dyn_cluster[0].state = T6050_CLUSTER_ON;
+	r->dyn_cluster[0].cores_stopped_since_on = true;
+	writel(CLUSTER_ON, s->cluster + t6050_dyn_clusters[0].ps_offset);
 	r->dyn_cluster[1].state = T6050_CLUSTER_OFF;
 	cpumask_clear(&r->dyn_cpus_off);
 	cpumask_set_cpu(0, &r->dyn_cpus_off);
@@ -2675,17 +2741,45 @@ static void apple_sleep_test_t6050_cluster_s2r_hibernation(struct kunit *test)
 	writel(0, s->cluster + t6050_dyn_clusters[1].ps_offset);
 	writeq(BIT_ULL(12) | BIT_ULL(13), s->ptd + M5_PTD_READ(r->ptd_req));
 
-	t6050_cluster_sync_after_restore(s, &tracked_off);
+	t6050_cluster_sync_after_restore(s, &tracked_off, false);
+	KUNIT_EXPECT_TRUE(test, r->dyn_cluster[0].cores_stopped_since_on);
 	KUNIT_EXPECT_EQ(test, r->dyn_cluster[1].state, T6050_CLUSTER_OFF);
 	KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(0, &r->dyn_cpus_off));
 
 	/*
-	 * Deep S2R / cold hibernation restore: cluster PS == 0xf resynchronizes
-	 * state back to ON and re-asserts PTD.
+	 * Deep S2R early finish sync (before dpm_resume_early / dark-wake
+	 * re-entry): cluster PS == 0xf resynchronizes OFF -> ON, replays CPM
+	 * boot and DVFS, updates PTD, clears cores_stopped_since_on on all
+	 * woken clusters, and keeps dyn_cpus_off intact while tracked_off holds.
 	 */
 	writel(CLUSTER_ON, s->cluster + t6050_dyn_clusters[1].ps_offset);
+	writeq(0, r->cpm[2] + 0x40f8);
+	writeq(0, r->dyn_cluster[1].acc_dvfs + T6050_ACC_DVFS_CMD);
+	t6050_cluster_sync_hw_on(s, true, true);
+	KUNIT_EXPECT_FALSE(test, r->dyn_cluster[0].cores_stopped_since_on);
+	KUNIT_EXPECT_EQ(test, r->dyn_cluster[1].state, T6050_CLUSTER_ON);
+	KUNIT_EXPECT_FALSE(test, r->dyn_cluster[1].cores_stopped_since_on);
+	KUNIT_EXPECT_TRUE(test, cpumask_test_cpu(0, &r->dyn_cpus_off));
+	KUNIT_EXPECT_EQ(test, readq(r->cpm[2] + 0x40f8), 1ULL);
+	KUNIT_EXPECT_EQ(test, FIELD_GET(T6050_ACC_DVFS_PS1,
+					readq(r->dyn_cluster[1].acc_dvfs + T6050_ACC_DVFS_CMD)),
+			7ULL);
+	KUNIT_EXPECT_EQ(test, readq(s->ptd + M5_PTD_WRITE(r->ptd_req)),
+			BIT_ULL(12) | BIT_ULL(13) | BIT_ULL(14));
+
+	/*
+	 * Cold hibernation restore (PM_POST_HIBERNATION with
+	 * pm_hibernate_restored_cold() != 0): cluster PS == 0xf resynchronizes
+	 * OFF -> ON, clears cores_stopped_since_on and dyn_cpus_off, and
+	 * re-asserts PTD.
+	 */
+	r->dyn_cluster[0].cores_stopped_since_on = true;
+	r->dyn_cluster[1].state = T6050_CLUSTER_OFF;
+	writeq(BIT_ULL(12) | BIT_ULL(13), s->ptd + M5_PTD_READ(r->ptd_req));
+	writeq(BIT_ULL(12) | BIT_ULL(13), s->ptd + M5_PTD_WRITE(r->ptd_req));
 	cpumask_clear(&tracked_off);
-	t6050_cluster_sync_after_restore(s, &tracked_off);
+	t6050_cluster_sync_after_restore(s, &tracked_off, true);
+	KUNIT_EXPECT_FALSE(test, r->dyn_cluster[0].cores_stopped_since_on);
 	KUNIT_EXPECT_EQ(test, r->dyn_cluster[1].state, T6050_CLUSTER_ON);
 	KUNIT_EXPECT_TRUE(test, cpumask_empty(&r->dyn_cpus_off));
 	KUNIT_EXPECT_EQ(test, readq(s->ptd + M5_PTD_WRITE(r->ptd_req)),
