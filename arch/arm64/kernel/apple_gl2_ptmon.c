@@ -1,0 +1,1831 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Apple Silicon GL2 monitor core and VMSA register mediation backend.
+ *
+ * Connects the neutral arm64_vmsa_ops interface to Aura's resident GL2
+ * monitor using the shared genter transport from tpm_apple_gl2.c.
+ *
+ * Registration and boot-CPU arming occur in early_initcall (after vmalloc,
+ * device tree unflattening, apple_sprr_check_cpu(), and boot-CPU feature
+ * enablement, and before smp_init(), EFI runtime init, KVM init, and any
+ * user context switch). When the monitor node is absent or reports
+ * GL2_PT_MODE_OFF, this backend registers nothing and leaves the kernel
+ * unchanged.
+ */
+
+#define pr_fmt(fmt) "apple_gl2_ptmon: " fmt
+
+#include <linux/apple_gl2_ftpm.h>
+#include <linux/atomic.h>
+#include <linux/bitfield.h>
+#include <linux/console.h>
+#include <linux/errno.h>
+#include <linux/init.h>
+#include <linux/jump_label.h>
+#include <linux/kdebug.h>
+#include <linux/kprobes.h>
+#include <linux/kstrtox.h>
+#include <linux/ktime.h>
+#include <linux/mmu_context.h>
+#include <linux/mutex.h>
+#include <linux/notifier.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/percpu.h>
+#include <linux/printk.h>
+#include <linux/ratelimit.h>
+#include <linux/sched/debug.h>
+#include <linux/smp.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
+#include <linux/syscalls.h>
+#include <linux/text-patching.h>
+
+#include <asm/apple_gl2_ptmon.h>
+#include <asm/apple_sprr.h>
+#include <asm/cpu_ops.h>
+#include <asm/cpufeature.h>
+#include <asm/esr.h>
+#include <asm/pgtable-hwdef.h>
+#include <asm/sections.h>
+#include <asm/sysreg.h>
+#include <asm/virt.h>
+#include <asm/vmsa_ops.h>
+
+DEFINE_STATIC_KEY_FALSE(apple_gl2_ptmon_enabled);
+
+static u32 ptmon_abi_version __ro_after_init;
+static u32 ptmon_mode __ro_after_init;
+static u64 ptmon_features __ro_after_init;
+static u64 ptmon_mon_asid __ro_after_init;
+static u64 ptmon_max_cpus __ro_after_init;
+static u64 ptmon_tcr_mutable_mask __ro_after_init;
+static u64 ptmon_tcr_set_only_mask __ro_after_init;
+static u64 ptmon_tcr_clr_only_mask __ro_after_init;
+static u64 ptmon_sctlr_mutable_mask __ro_after_init;
+static u64 ptmon_sctlr_set_only_mask __ro_after_init;
+static u64 ptmon_sctlr_clr_only_mask __ro_after_init;
+static const struct gl2_pt_diag_view *ptmon_diag_view __ro_after_init;
+static u64 ptmon_diag_size __ro_after_init;
+static const struct gl2_pt_crash_record *ptmon_crash_rec __ro_after_init;
+
+struct apple_gl2_ptmon_cpu_vmsa {
+	u64 expected_ttbr0;
+	u64 expected_tcr;
+	bool valid;
+};
+
+static DEFINE_PER_CPU(struct apple_gl2_ptmon_kstats, ptmon_kstats);
+static DEFINE_PER_CPU(struct apple_gl2_ptmon_cpu_vmsa, ptmon_cpu_vmsa);
+static DEFINE_RAW_SPINLOCK(ptmon_refusal_lock);
+static struct apple_gl2_ptmon_refusal ptmon_last_refusal;
+static struct apple_gl2_ptmon_trace ptmon_trace;
+static atomic_t ptmon_trap_panicking = ATOMIC_INIT(0);
+static atomic64_t ptmon_last_efault_crash_seq = ATOMIC64_INIT(0);
+static bool ptmon_param_enabled __initdata = true;
+
+static int __init apple_gl2_ptmon_param(char *str)
+{
+	if (!str)
+		return -EINVAL;
+	return kstrtobool(str, &ptmon_param_enabled);
+}
+early_param("apple_gl2_ptmon", apple_gl2_ptmon_param);
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+enum ptmon_debug_stop {
+	PTMON_STOP_NONE = 0,
+	PTMON_STOP_PROBE,
+	PTMON_STOP_VERSION,
+	PTMON_STOP_LAYOUT,
+	PTMON_STOP_ARM,
+};
+
+enum ptmon_debug_arm_mode {
+	PTMON_ARM_EARLY = 0,
+	PTMON_ARM_LATE_INIT,
+	PTMON_ARM_LATE,
+};
+
+static enum ptmon_debug_stop ptmon_stop_stage __ro_after_init = PTMON_STOP_NONE;
+static enum ptmon_debug_arm_mode ptmon_arm_mode __ro_after_init = PTMON_ARM_EARLY;
+static int ptmon_max_secondaries __ro_after_init = -1;
+static bool ptmon_late_ready __ro_after_init;
+static atomic64_t ptmon_ttbr0_mismatches = ATOMIC64_INIT(0);
+static atomic64_t ptmon_tcr_mismatches = ATOMIC64_INIT(0);
+static DEFINE_MUTEX(ptmon_late_arm_lock);
+
+static int __init ptmon_stop_param(char *str)
+{
+	if (!str)
+		return -EINVAL;
+	if (!strcmp(str, "none"))
+		ptmon_stop_stage = PTMON_STOP_NONE;
+	else if (!strcmp(str, "probe"))
+		ptmon_stop_stage = PTMON_STOP_PROBE;
+	else if (!strcmp(str, "version"))
+		ptmon_stop_stage = PTMON_STOP_VERSION;
+	else if (!strcmp(str, "layout"))
+		ptmon_stop_stage = PTMON_STOP_LAYOUT;
+	else if (!strcmp(str, "arm"))
+		ptmon_stop_stage = PTMON_STOP_ARM;
+	else
+		return -EINVAL;
+	return 0;
+}
+early_param("apple_gl2_ptmon.stop", ptmon_stop_param);
+
+static int __init ptmon_arm_param(char *str)
+{
+	if (!str)
+		return -EINVAL;
+	if (!strcmp(str, "early"))
+		ptmon_arm_mode = PTMON_ARM_EARLY;
+	else if (!strcmp(str, "late_init"))
+		ptmon_arm_mode = PTMON_ARM_LATE_INIT;
+	else if (!strcmp(str, "late"))
+		ptmon_arm_mode = PTMON_ARM_LATE;
+	else
+		return -EINVAL;
+	return 0;
+}
+early_param("apple_gl2_ptmon.arm", ptmon_arm_param);
+
+static int __init ptmon_max_secondaries_param(char *str)
+{
+	unsigned int val;
+
+	if (!str || kstrtouint(str, 0, &val) || val > GL2_PT_MAX_CPUS)
+		return -EINVAL;
+	ptmon_max_secondaries = (int)val;
+	return 0;
+}
+early_param("apple_gl2_ptmon.max_secondaries", ptmon_max_secondaries_param);
+
+int apple_gl2_ptmon_max_secondaries(void)
+{
+	return ptmon_max_secondaries;
+}
+
+const char *apple_gl2_ptmon_stop_stage_name(void)
+{
+	switch (ptmon_stop_stage) {
+	case PTMON_STOP_NONE:
+		return "none";
+	case PTMON_STOP_PROBE:
+		return "probe";
+	case PTMON_STOP_VERSION:
+		return "version";
+	case PTMON_STOP_LAYOUT:
+		return "layout";
+	case PTMON_STOP_ARM:
+		return "arm";
+	default:
+		return "unknown";
+	}
+}
+
+const char *apple_gl2_ptmon_arm_mode_name(void)
+{
+	switch (ptmon_arm_mode) {
+	case PTMON_ARM_EARLY:
+		return "early";
+	case PTMON_ARM_LATE_INIT:
+		return "late_init";
+	case PTMON_ARM_LATE:
+		return "late";
+	default:
+		return "unknown";
+	}
+}
+
+u64 apple_gl2_ptmon_ttbr0_mismatches(void)
+{
+	return (u64)atomic64_read(&ptmon_ttbr0_mismatches);
+}
+
+u64 apple_gl2_ptmon_tcr_mismatches(void)
+{
+	return (u64)atomic64_read(&ptmon_tcr_mismatches);
+}
+#endif /* CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG */
+
+struct apple_gl2_cpu_boot_ctx {
+	u64 task;
+	u64 boot_mode;
+};
+
+static struct apple_gl2_cpu_boot_ctx ptmon_boot_ctx[GL2_PT_MAX_CPUS] __aligned(64);
+static struct gl2_pt_cpu_start_req ptmon_start_reqs[GL2_PT_MAX_CPUS] __aligned(64);
+static bool ptmon_start_req_prepared[GL2_PT_MAX_CPUS];
+
+asmlinkage void apple_gl2_ptmon_secondary_entry(struct apple_gl2_cpu_boot_ctx *ctx);
+asmlinkage void apple_gl2_ptmon_panic_entry(const struct gl2_pt_crash_record *crash,
+					    u64 panic_arg);
+asmlinkage void __noreturn
+apple_gl2_ptmon_panic_handler(const struct gl2_pt_crash_record *crash,
+			      u64 panic_arg);
+
+#define PTMON_PANIC_ARG_MAGIC	0x50544d4eULL /* "PTMN" */
+
+static const char *const ptmon_op_names[GL2_PT_DIAG_OP_SLOTS] = {
+	[0x00] = "VERSION",
+	[0x01] = "GET_CAPS",
+	[0x02] = "SET_LAYOUT",
+	[0x03] = "ADOPT",
+	[0x04] = "RETYPE",
+	[0x05] = "WRITE_ENTRY",
+	[0x06] = "WRITE_BATCH",
+	[0x07] = "XCHG_ENTRY",
+	[0x08] = "CMPXCHG_ENTRY",
+	[0x09] = "SWITCH_USER_ROOT",
+	[0x0A] = "APPROVE_EXEC",
+	[0x0B] = "PARK",
+	[0x0C] = "ARM_CPU",
+	[0x0D] = "SET_TCR",
+	[0x0E] = "SET_SCTLR",
+	[0x0F] = "SET_MAIR",
+	[0x10] = "SET_HCR",
+	[0x11] = "SET_STAGE2",
+	[0x12] = "ENTER_GUEST_CTX",
+	[0x13] = "LEAVE_GUEST_CTX",
+	[0x14] = "STAGE2_TLBI",
+	[0x15] = "SET_CPU_START",
+	[0x16] = "PREPARE_SLEEP",
+	[0x17] = "DEV_TLBI",
+	[0x18] = "DEV_TLBI_BATCH",
+	[0x19] = "SET_USER_PERM",
+	[0x1A] = "WRITE_RANGE",
+	[0x1B] = "AT_EXEC",
+	[0x1C] = "GET_STATS",
+	[0x1D] = "GET_LAST_ERR",
+	[0x1E] = "SET_PANIC_ENTRY",
+};
+
+const char *apple_gl2_ptmon_op_name(u32 slot)
+{
+	if (slot < ARRAY_SIZE(ptmon_op_names) && ptmon_op_names[slot])
+		return ptmon_op_names[slot];
+	return NULL;
+}
+
+static const char *const ptmon_vbar_slot_names[16] = {
+	[0x0] = "VBAR_EL2t_sync",
+	[0x1] = "VBAR_EL2t_irq",
+	[0x2] = "VBAR_EL2t_fiq",
+	[0x3] = "VBAR_EL2t_serr",
+	[0x4] = "VBAR_EL2h_sync",
+	[0x5] = "VBAR_EL2h_irq",
+	[0x6] = "VBAR_EL2h_fiq",
+	[0x7] = "VBAR_EL2h_serr",
+	[0x8] = "VBAR_EL0_64_sync",
+	[0x9] = "VBAR_EL0_64_irq",
+	[0xa] = "VBAR_EL0_64_fiq",
+	[0xb] = "VBAR_EL0_64_serr",
+	[0xc] = "VBAR_EL0_32_sync",
+	[0xd] = "VBAR_EL0_32_irq",
+	[0xe] = "VBAR_EL0_32_fiq",
+	[0xf] = "VBAR_EL0_32_serr",
+};
+
+const char *apple_gl2_ptmon_vec_name(u32 vector_slot)
+{
+	if (vector_slot < ARRAY_SIZE(ptmon_vbar_slot_names))
+		return ptmon_vbar_slot_names[vector_slot];
+	if (vector_slot == GL2_PT_VEC_GXF_ABORT)
+		return "GXF_ABORT_EL1";
+	if (vector_slot == GL2_PT_VEC_RESET_FAIL)
+		return "RESET_FAIL";
+	return "unknown";
+}
+
+const char *apple_gl2_ptmon_abort_name(u32 check_failed)
+{
+	switch (check_failed) {
+	case GL2_PT_ABORT_OK_EFAULT:
+		return "OK_EFAULT";
+	case GL2_PT_ABORT_SP_BELOW:
+		return "SP_BELOW";
+	case GL2_PT_ABORT_SP_ABOVE:
+		return "SP_ABOVE";
+	case GL2_PT_ABORT_NO_LIVE_FRAME:
+		return "NO_LIVE_FRAME";
+	case GL2_PT_ABORT_RESET_FAIL:
+		return "RESET_FAIL";
+	case GL2_PT_ABORT_RESET_BAD_MPIDR:
+		return "RESET_BAD_MPIDR";
+	case GL2_PT_ABORT_RESET_BAD_STATE:
+		return "RESET_BAD_STATE";
+	case GL2_PT_ABORT_RESET_EXC:
+		return "RESET_EXC";
+	default:
+		return "unknown";
+	}
+}
+
+const char *apple_gl2_ptmon_reset_st_name(u32 status_byte)
+{
+	switch (status_byte & ~GL2_PT_RESET_ST_FAILED) {
+	case GL2_PT_RESET_ST_NONE:
+		return "NONE";
+	case GL2_PT_RESET_ST_WAITING:
+		return "WAITING";
+	case GL2_PT_RESET_ST_PREP_MMU:
+		return "PREP_MMU";
+	case GL2_PT_RESET_ST_TRAMPOLINE:
+		return "TRAMPOLINE";
+	case GL2_PT_RESET_ST_IN_GL2:
+		return "IN_GL2";
+	case GL2_PT_RESET_ST_ARMED:
+		return "ARMED";
+	default:
+		return "unknown";
+	}
+}
+
+static const char *const ptmon_stage_names[] = {
+	[APPLE_GL2_PTMON_STAGE_NONE]	= "none",
+	[APPLE_GL2_PTMON_STAGE_PROBE]	= "probe",
+	[APPLE_GL2_PTMON_STAGE_SETUP]	= "setup",
+	[APPLE_GL2_PTMON_STAGE_VERSION]	= "version",
+	[APPLE_GL2_PTMON_STAGE_CAPS]	= "caps",
+	[APPLE_GL2_PTMON_STAGE_LAYOUT]	= "layout",
+	[APPLE_GL2_PTMON_STAGE_ARM]	= "arm",
+	[APPLE_GL2_PTMON_STAGE_ACTIVE]	= "active",
+};
+
+static const char *const ptmon_step_names[PTMON_STEP_COUNT] = {
+	[PTMON_STEP_MAP]		= "map_carveout",
+	[PTMON_STEP_SETUP_CPU]		= "setup_boot_cpu",
+	[PTMON_STEP_VERSION]		= "VERSION",
+	[PTMON_STEP_GET_CAPS]		= "GET_CAPS",
+	[PTMON_STEP_SET_LAYOUT]		= "SET_LAYOUT",
+	[PTMON_STEP_SET_PANIC_ENTRY]	= "SET_PANIC_ENTRY",
+	[PTMON_STEP_ARM_CPU]		= "ARM_CPU",
+	[PTMON_STEP_REGISTER]		= "vmsa_register",
+};
+
+const struct apple_gl2_ptmon_trace *apple_gl2_ptmon_get_trace(void)
+{
+	return &ptmon_trace;
+}
+
+const char *apple_gl2_ptmon_stage_name(enum apple_gl2_ptmon_stage stage)
+{
+	if (stage < ARRAY_SIZE(ptmon_stage_names) && ptmon_stage_names[stage])
+		return ptmon_stage_names[stage];
+	return "unknown";
+}
+
+const char *apple_gl2_ptmon_step_name(enum apple_gl2_ptmon_step_id step)
+{
+	if (step < ARRAY_SIZE(ptmon_step_names) && ptmon_step_names[step])
+		return ptmon_step_names[step];
+	return "unknown";
+}
+
+static void ptmon_record_step(enum apple_gl2_ptmon_step_id step, s64 rc,
+			      u64 val, u64 start_ns)
+{
+	ptmon_trace.steps[step].done = true;
+	ptmon_trace.steps[step].rc = rc;
+	ptmon_trace.steps[step].val = val;
+	ptmon_trace.steps[step].ns = ktime_get_ns() - start_ns;
+}
+
+u32 apple_gl2_ptmon_mode(void)
+{
+	return ptmon_mode;
+}
+
+u32 apple_gl2_ptmon_abi_version(void)
+{
+	return ptmon_abi_version;
+}
+
+u64 apple_gl2_ptmon_features(void)
+{
+	return ptmon_features;
+}
+
+u64 apple_gl2_ptmon_mon_asid(void)
+{
+	return ptmon_mon_asid;
+}
+
+u64 apple_gl2_ptmon_tcr_mutable_mask(void)
+{
+	return ptmon_tcr_mutable_mask;
+}
+
+u64 apple_gl2_ptmon_tcr_set_only_mask(void)
+{
+	return ptmon_tcr_set_only_mask;
+}
+
+u64 apple_gl2_ptmon_sctlr_mutable_mask(void)
+{
+	return ptmon_sctlr_mutable_mask;
+}
+
+u64 apple_gl2_ptmon_sctlr_clr_only_mask(void)
+{
+	return ptmon_sctlr_clr_only_mask;
+}
+
+const struct gl2_pt_diag_view *apple_gl2_ptmon_diag_view(void)
+{
+	return ptmon_diag_view;
+}
+
+bool apple_gl2_ptmon_has_reset_diag(void)
+{
+	return ptmon_diag_view &&
+	       ptmon_diag_size >= sizeof(struct gl2_pt_diag_view);
+}
+
+const struct gl2_pt_crash_record *apple_gl2_ptmon_crash_record(void)
+{
+	return ptmon_crash_rec;
+}
+
+static const char *ptmon_origin_el_str(u64 spsr)
+{
+	switch (spsr & 0xfU) {
+	case 0x0:
+		return "EL0t";
+	case 0x4:
+		return "EL1t";
+	case 0x5:
+		return "EL1h";
+	case 0x8:
+		return "EL2t";
+	case 0x9:
+		return "EL2h";
+	default:
+		return "other";
+	}
+}
+
+static void ptmon_dump_crash_record(const struct gl2_pt_crash_record *cr,
+				    const char *ctx)
+{
+	u32 magic, ver, cpu_slot, check_failed, vec_slot, flags;
+	u64 seq, op, arg0, arg1, esr, elr, far, spsr, aspsr;
+	u64 sp_abort, orig_elr, orig_spsr, tcr_abort;
+	const char *op_name = NULL;
+
+	if (!cr) {
+		pr_emerg("%s: crash record pointer is NULL\n", ctx);
+		return;
+	}
+
+	magic = READ_ONCE(cr->magic);
+	ver = READ_ONCE(cr->version);
+	seq = READ_ONCE(cr->seq);
+	cpu_slot = READ_ONCE(cr->cpu_slot);
+	check_failed = READ_ONCE(cr->check_failed);
+	vec_slot = READ_ONCE(cr->vector_slot);
+	flags = READ_ONCE(cr->flags);
+	op = READ_ONCE(cr->op);
+	arg0 = READ_ONCE(cr->arg0);
+	arg1 = READ_ONCE(cr->arg1);
+	esr = READ_ONCE(cr->esr_gl1);
+	elr = READ_ONCE(cr->elr_gl1);
+	far = READ_ONCE(cr->far_gl1);
+	spsr = READ_ONCE(cr->spsr_gl1);
+	aspsr = READ_ONCE(cr->aspsr_gl1);
+	sp_abort = READ_ONCE(cr->sp_at_abort);
+	orig_elr = READ_ONCE(cr->orig_elr_gl1);
+	orig_spsr = READ_ONCE(cr->orig_spsr_gl1);
+	tcr_abort = READ_ONCE(cr->tcr_at_abort);
+
+	if (op >= GL2_PT_OP_BASE && op < GL2_PT_OP_BASE + GL2_PT_DIAG_OP_SLOTS)
+		op_name = apple_gl2_ptmon_op_name((u32)(op - GL2_PT_OP_BASE));
+
+	pr_emerg("%s: magic=%#08x ver=%u seq=%llu cpu_slot=%u vec=%#x (%s) check=%u (%s) flags=%#x [%s%s%s]\n",
+		 ctx, magic, ver, seq, cpu_slot,
+		 vec_slot, apple_gl2_ptmon_vec_name(vec_slot),
+		 check_failed, apple_gl2_ptmon_abort_name(check_failed),
+		 flags,
+		 (flags & GL2_PT_CRASH_F_PANIC_REDIRECT) ? "REDIRECT " : "",
+		 (flags & GL2_PT_CRASH_F_FROM_GUARDED) ? "GUARDED " : "NORMAL ",
+		 (flags & GL2_PT_CRASH_F_INTACT_FRAME) ? "INTACT" : "NON_INTACT");
+	pr_emerg("%s: op=%#llx (%s) arg0=%#llx arg1=%#llx origin=%s\n",
+		 ctx, op, op_name ? op_name : "unknown", arg0, arg1,
+		 ptmon_origin_el_str(spsr));
+	if ((elr >> 48) == 0xffffULL)
+		pr_emerg("%s: esr_gl1=%#llx (EC=%#lx) elr_gl1=%#llx (%pS) far_gl1=%#llx\n",
+			 ctx, esr, (unsigned long)ESR_ELx_EC(esr),
+			 elr, (void *)elr, far);
+	else
+		pr_emerg("%s: esr_gl1=%#llx (EC=%#lx) elr_gl1=%#llx far_gl1=%#llx\n",
+			 ctx, esr, (unsigned long)ESR_ELx_EC(esr), elr, far);
+	pr_emerg("%s: spsr_gl1=%#llx aspsr_gl1=%#llx sp_at_abort=%#llx orig_elr_gl1=%#llx orig_spsr_gl1=%#llx tcr_at_abort=%#llx\n",
+		 ctx, spsr, aspsr, sp_abort, orig_elr, orig_spsr, tcr_abort);
+}
+
+asmlinkage void __noreturn
+apple_gl2_ptmon_panic_handler(const struct gl2_pt_crash_record *crash,
+			      u64 panic_arg)
+{
+	const struct gl2_pt_diag_view *dv = ptmon_diag_view;
+	u32 cpu_slot = crash ? READ_ONCE(crash->cpu_slot) : GL2_PT_CRASH_CPU_INVALID;
+	u32 vec_slot = crash ? READ_ONCE(crash->vector_slot) : 0;
+	u32 check_failed = crash ? READ_ONCE(crash->check_failed) : 0;
+	u64 esr = crash ? READ_ONCE(crash->esr_gl1) : 0;
+	u64 elr = crash ? READ_ONCE(crash->elr_gl1) : 0;
+	u64 far = crash ? READ_ONCE(crash->far_gl1) : 0;
+	u64 spsr = crash ? READ_ONCE(crash->spsr_gl1) : 0;
+
+	if (atomic_xchg(&ptmon_trap_panicking, 1))
+		panic("apple_gl2_ptmon: recursive GL2 abort (vec=%#x esr=%#llx elr=%#llx)",
+		      vec_slot, esr, elr);
+
+	console_verbose();
+	ptmon_dump_crash_record(crash, "GL2 panic redirect");
+
+	if (dv && READ_ONCE(dv->magic) == GL2_PT_DIAG_MAGIC &&
+	    cpu_slot < GL2_PT_MAX_CPUS) {
+		const struct gl2_pt_cpu_diag *cd = &dv->cpus[cpu_slot];
+		u64 ent = READ_ONCE(cd->last_op_entered);
+		u64 cmp = READ_ONCE(cd->last_op_completed);
+
+		pr_emerg("GL2 panic redirect: cpu%u breadcrumbs entered=%#llx (seq=%llu op=%#llx) completed=%#llx (seq=%llu op=%#llx)%s\n",
+			 cpu_slot,
+			 ent, ent >> GL2_PT_BREADCRUMB_SEQ_SHIFT,
+			 ent & GL2_PT_BREADCRUMB_OP_MASK,
+			 cmp, cmp >> GL2_PT_BREADCRUMB_SEQ_SHIFT,
+			 cmp & GL2_PT_BREADCRUMB_OP_MASK,
+			 ent != cmp ? " [IN-FLIGHT]" : "");
+	}
+
+	panic("apple_gl2_ptmon: GL2 abort vec=%s check=%s cpu=%u origin=%s esr=%#llx elr=%#llx far=%#llx arg=%#llx",
+	      apple_gl2_ptmon_vec_name(vec_slot),
+	      apple_gl2_ptmon_abort_name(check_failed),
+	      cpu_slot, ptmon_origin_el_str(spsr), esr, elr, far, panic_arg);
+}
+
+void apple_gl2_ptmon_read_kstats(struct apple_gl2_ptmon_kstats *total)
+{
+	int cpu;
+	u32 i;
+
+	memset(total, 0, sizeof(*total));
+	for_each_possible_cpu(cpu) {
+		const struct apple_gl2_ptmon_kstats *s =
+			per_cpu_ptr(&ptmon_kstats, cpu);
+
+		for (i = 0; i < GL2_PT_DIAG_OP_SLOTS; i++) {
+			total->op_counts[i] += READ_ONCE(s->op_counts[i]);
+			total->op_errors[i] += READ_ONCE(s->op_errors[i]);
+		}
+		total->total_calls += READ_ONCE(s->total_calls);
+		total->total_errors += READ_ONCE(s->total_errors);
+	}
+}
+
+void apple_gl2_ptmon_read_last_refusal(struct apple_gl2_ptmon_refusal *out)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&ptmon_refusal_lock, flags);
+	*out = ptmon_last_refusal;
+	raw_spin_unlock_irqrestore(&ptmon_refusal_lock, flags);
+}
+
+static DEFINE_RATELIMIT_STATE(ptmon_refusal_rs, 60 * HZ, 1);
+
+static void ptmon_record_refusal(u64 op, s64 rc, u64 a0, u64 a1, u64 a2)
+{
+	unsigned long flags;
+	u32 slot = (op >= GL2_PT_OP_BASE) ? (u32)(op - GL2_PT_OP_BASE) : GL2_PT_DIAG_OP_SLOTS;
+	const char *name = apple_gl2_ptmon_op_name(slot);
+	int cpu = raw_smp_processor_id();
+	u64 seq;
+
+	raw_spin_lock_irqsave(&ptmon_refusal_lock, flags);
+	seq = ++ptmon_last_refusal.seq;
+	ptmon_last_refusal.op = op;
+	ptmon_last_refusal.rc = rc;
+	ptmon_last_refusal.arg0 = a0;
+	ptmon_last_refusal.arg1 = a1;
+	ptmon_last_refusal.arg2 = a2;
+	ptmon_last_refusal.cpu = cpu;
+	raw_spin_unlock_irqrestore(&ptmon_refusal_lock, flags);
+
+	if (__ratelimit(&ptmon_refusal_rs))
+		pr_err("CPU%d: op %#llx (%s) refused (seq=%llu): rc=%lld a0=%#llx a1=%#llx a2=%#llx\n",
+		       cpu, op, name ? name : "unknown", seq, rc, a0, a1, a2);
+}
+
+struct apple_gl2_ret apple_gl2_ptmon_call(u64 op, u64 a0, u64 a1,
+					  u64 a2, u64 a3, u64 a4)
+{
+	struct apple_gl2_ret ret;
+	u64 slot = (op >= GL2_PT_OP_BASE) ?
+		   (op - GL2_PT_OP_BASE) : GL2_PT_DIAG_OP_SLOTS;
+
+	ret = apple_gl2_call(op, a0, a1, a2, a3, a4);
+
+	if (slot < GL2_PT_DIAG_OP_SLOTS)
+		raw_cpu_inc(ptmon_kstats.op_counts[slot]);
+	raw_cpu_inc(ptmon_kstats.total_calls);
+
+	if (unlikely(ret.rc < 0)) {
+		if (slot < GL2_PT_DIAG_OP_SLOTS)
+			raw_cpu_inc(ptmon_kstats.op_errors[slot]);
+		raw_cpu_inc(ptmon_kstats.total_errors);
+		ptmon_record_refusal(op, ret.rc, a0, a1, a2);
+
+		if (unlikely(ret.rc == -EFAULT) && ptmon_crash_rec &&
+		    READ_ONCE(ptmon_crash_rec->magic) == GL2_PT_CRASH_MAGIC) {
+			u64 seq = READ_ONCE(ptmon_crash_rec->seq);
+
+			if (seq &&
+			    (u64)atomic64_xchg(&ptmon_last_efault_crash_seq,
+					       seq) != seq)
+				ptmon_dump_crash_record(ptmon_crash_rec,
+							"monitor op -EFAULT");
+		}
+	}
+
+	return ret;
+}
+NOKPROBE_SYMBOL(apple_gl2_ptmon_call);
+
+int apple_gl2_ptmon_set_user_perm(u64 perm)
+{
+	return (int)apple_gl2_ptmon_call(GL2_PT_OP_SET_USER_PERM,
+					 perm, 0, 0, 0, 0).rc;
+}
+
+static void ptmon_log_cpu_reset_diag(unsigned int cpu, const char *ctx)
+{
+	const struct gl2_pt_diag_view *dv = ptmon_diag_view;
+	u64 status, mpidr, detail;
+	u32 st_byte, reason;
+
+	if (!apple_gl2_ptmon_has_reset_diag() || cpu >= GL2_PT_MAX_CPUS)
+		return;
+	if (READ_ONCE(dv->magic) != GL2_PT_DIAG_MAGIC ||
+	    cpu >= READ_ONCE(dv->max_cpus))
+		return;
+
+	status = READ_ONCE(dv->cpu_reset[cpu].status);
+	mpidr = READ_ONCE(dv->cpu_reset[cpu].mpidr);
+	st_byte = (u32)(status & GL2_PT_RESET_ST_MASK);
+	reason = (u32)((status >> GL2_PT_RESET_REASON_SHIFT) & 0xFFULL);
+	detail = status >> GL2_PT_RESET_DETAIL_SHIFT;
+
+	pr_err("CPU%u: %s reset_diag: status=%#llx stage=%s%s reason=%u(%s) detail=%#llx mpidr=%#llx\n",
+	       cpu, ctx, status, apple_gl2_ptmon_reset_st_name(st_byte),
+	       (st_byte & GL2_PT_RESET_ST_FAILED) ? "+FAILED" : "",
+	       reason, reason ? apple_gl2_ptmon_abort_name(reason) : "none",
+	       detail, mpidr);
+}
+
+int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,
+				  const struct gl2_pt_cpu_start_req *req)
+{
+	struct apple_gl2_ret ret;
+
+	if (!apple_gl2_ptmon_active())
+		return -ENODEV;
+	if (!req || cpu >= GL2_PT_MAX_CPUS ||
+	    (ptmon_max_cpus && cpu >= ptmon_max_cpus))
+		return -EINVAL;
+
+	ptmon_start_reqs[cpu] = *req;
+	dsb(ishst);
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_CPU_START, cpu,
+				   __pa_symbol(&ptmon_start_reqs[cpu]),
+				   0, 0, 0);
+	if (unlikely(ret.rc < 0))
+		ptmon_log_cpu_reset_diag(cpu, "SET_CPU_START failed");
+	return (int)ret.rc;
+}
+
+int apple_gl2_ptmon_prepare_sleep(void)
+{
+	return (int)apple_gl2_ptmon_call(GL2_PT_OP_PREPARE_SLEEP,
+					 0, 0, 0, 0, 0).rc;
+}
+
+/* --- arm64_vmsa_ops callbacks --- */
+
+/*
+ * Architectural TTBR0_EL1 BADDR bits [47:1]: strips ASID [63:48] and CnP [0]
+ * while preserving all low address bits (including bits [11:4] for 16-byte
+ * aligned 16 KiB / 48-bit VA L0 pgd_cache roots accepted in ABI v1.7 REGS).
+ */
+#define GL2_TTBR0_BADDR_MASK	GENMASK_ULL(47, 1)
+
+static inline void ptmon_record_cpu_vmsa(u64 want_ttbr0, u64 want_tcr)
+{
+	raw_cpu_write(ptmon_cpu_vmsa.expected_ttbr0, want_ttbr0);
+	raw_cpu_write(ptmon_cpu_vmsa.expected_tcr, want_tcr);
+	raw_cpu_write(ptmon_cpu_vmsa.valid, true);
+}
+
+static inline void ptmon_verify_switch_readback(u64 root_pa, u64 asid,
+						u64 want_tcr)
+{
+	u64 want_ttbr0 = (want_tcr & TCR_A1) ? root_pa :
+			 (FIELD_PREP(TTBRx_EL1_ASID_MASK, asid) | root_pa);
+
+	ptmon_record_cpu_vmsa(want_ttbr0, want_tcr);
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	{
+		u64 got_ttbr0 = read_sysreg(ttbr0_el1);
+		u64 got_tcr = read_sysreg(tcr_el1);
+
+		if (unlikely(got_tcr != want_tcr)) {
+			atomic64_inc(&ptmon_tcr_mismatches);
+			pr_err_once("TCR_EL1 readback mismatch: want=%#llx got=%#llx (root_pa=%#llx asid=%#llx)\n",
+				    want_tcr, got_tcr, root_pa, asid);
+		}
+
+		if (unlikely(want_tcr & TCR_A1)) {
+			u64 got_asid = FIELD_GET(TTBRx_EL1_ASID_MASK,
+						 read_sysreg(ttbr1_el1));
+
+			if (unlikely(got_ttbr0 != want_ttbr0 || got_asid != asid)) {
+				atomic64_inc(&ptmon_ttbr0_mismatches);
+				pr_err_once("TTBR0/TTBR1 readback mismatch: want_ttbr0=%#llx got_ttbr0=%#llx want_asid=%#llx got_asid=%#llx\n",
+					    want_ttbr0, got_ttbr0, asid, got_asid);
+			}
+			return;
+		}
+
+		if (unlikely(got_ttbr0 != want_ttbr0)) {
+			atomic64_inc(&ptmon_ttbr0_mismatches);
+			pr_err_once("TTBR0_EL1 readback mismatch: want=%#llx got=%#llx (root_pa=%#llx asid=%#llx)\n",
+				    want_ttbr0, got_ttbr0, root_pa, asid);
+		}
+	}
+#endif
+}
+
+static void ptmon_sample_cpu_vmsa_local(void *info)
+{
+	struct apple_gl2_ptmon_cpu_vmsa_sample *out = info;
+	struct mm_struct *mm = current->active_mm;
+
+	out->hw_tcr = read_sysreg(tcr_el1);
+	out->hw_ttbr0 = read_sysreg(ttbr0_el1);
+	out->hw_ttbr1 = read_sysreg(ttbr1_el1);
+	out->exp_tcr = this_cpu_read(ptmon_cpu_vmsa.expected_tcr);
+	out->exp_ttbr0 = this_cpu_read(ptmon_cpu_vmsa.expected_ttbr0);
+	out->exp_valid = this_cpu_read(ptmon_cpu_vmsa.valid);
+
+	if (!mm || mm == &init_mm) {
+		out->mm_is_init = true;
+		out->mm_page_shift = PAGE_SHIFT;
+		out->mm_pgd_pa = __pa_symbol(reserved_pg_dir);
+		out->mm_asid = 0;
+	} else {
+		out->mm_is_init = false;
+		out->mm_page_shift = mm_page_shift(mm);
+		out->mm_pgd_pa = virt_to_phys(mm->pgd);
+		out->mm_asid = ASID(mm);
+	}
+}
+
+int apple_gl2_ptmon_sample_cpu_vmsa(unsigned int cpu,
+				    struct apple_gl2_ptmon_cpu_vmsa_sample *out)
+{
+	return smp_call_function_single(cpu, ptmon_sample_cpu_vmsa_local,
+					out, 1);
+}
+
+static void __noreturn ptmon_switch_user_root_fail_closed(phys_addr_t pgd_phys,
+							  u64 x2,
+							  u64 tcr_clear,
+							  u64 tcr_set,
+							  s64 rc)
+{
+	struct apple_gl2_ret fb;
+
+	/*
+	 * Never leave a task executing on the previous task's TTBR0_EL1 after
+	 * a refused SWITCH_USER_ROOT: detach to reserved_pg_dir with ASID 0
+	 * and TCR_EL1.EPD0=1 directly via apple_gl2_call() (preserving
+	 * ptmon_last_refusal and avoiding recursion), then panic because
+	 * switch_mm_irqs_off() runs under rq->__lock before switch_to() where
+	 * current is still prev and signaling is unsafe.
+	 */
+	fb = apple_gl2_call(GL2_PT_OP_SWITCH_USER_ROOT,
+			    __pa_symbol(reserved_pg_dir),
+			    GL2_PT_SWITCH_F_TCR_MASK,
+			    0, TCR_EPD0_MASK, 0);
+
+	panic("apple_gl2_ptmon: SWITCH_USER_ROOT refused (rc=%lld pgd=%pa x2=%#llx tcr_clr=%#llx tcr_set=%#llx; fail-closed reserved+EPD0 rc=%lld)",
+	      rc, &pgd_phys, x2, tcr_clear, tcr_set, fb.rc);
+}
+
+static void ptmon_switch_user_root(phys_addr_t pgd_phys, unsigned long asid,
+				   bool cnp)
+{
+	struct apple_gl2_ret ret;
+	u64 root_pa = (u64)pgd_phys;
+	u64 clean_asid = asid & GL2_PT_SWITCH_ASID_MASK;
+	/*
+	 * Always set GL2_PT_SWITCH_F_TCR_MASK (even with tcr_clear=tcr_set=0)
+	 * so the monitor preserves the live TCR_EL1.TG0 granule across
+	 * same-granule 4K->4K switches instead of taking the legacy arg2=0
+	 * path that defaults TG0 back to 16 KiB.
+	 */
+	u64 x2 = clean_asid | GL2_PT_SWITCH_F_TCR_MASK;
+	u64 old_tcr, tcr_clear = 0;
+
+	if (IS_ENABLED(CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG) &&
+	    unlikely(!apple_gl2_is_gxf_armed())) {
+		arm64_vmsa_direct_switch_user_root(pgd_phys, asid, cnp);
+		return;
+	}
+
+	old_tcr = read_sysreg(tcr_el1);
+
+	/*
+	 * Secondary CPUs enter via SET_CPU_START with TCR_EL1.EPD0=1.
+	 * On the first switch to a real user root, clear EPD0 atomically in
+	 * the same monitor call using the ABI v1.4 TCR mask flag.
+	 */
+	if (unlikely(old_tcr & TCR_EPD0_MASK) &&
+	    root_pa != __pa_symbol(reserved_pg_dir))
+		tcr_clear = TCR_EPD0_MASK;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SWITCH_USER_ROOT,
+				   root_pa, x2, tcr_clear, 0, 0);
+	if (unlikely(ret.rc < 0))
+		ptmon_switch_user_root_fail_closed(pgd_phys, x2, tcr_clear, 0,
+						   ret.rc);
+
+	ptmon_verify_switch_readback(root_pa, clean_asid, old_tcr & ~tcr_clear);
+}
+
+static void ptmon_switch_user_root_tcr(phys_addr_t pgd_phys, unsigned long asid,
+				       bool cnp, u64 tcr_clear, u64 tcr_set)
+{
+	struct apple_gl2_ret ret;
+	u64 root_pa = (u64)pgd_phys;
+	u64 clean_asid = asid & GL2_PT_SWITCH_ASID_MASK;
+	u64 x2 = clean_asid | GL2_PT_SWITCH_F_TCR_MASK;
+	u64 old_tcr;
+
+	if (IS_ENABLED(CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG) &&
+	    unlikely(!apple_gl2_is_gxf_armed())) {
+		arm64_vmsa_direct_switch_user_root_tcr(pgd_phys, asid, cnp,
+						       tcr_clear, tcr_set);
+		return;
+	}
+
+	old_tcr = read_sysreg(tcr_el1);
+	if (unlikely(old_tcr & TCR_EPD0_MASK) &&
+	    !(tcr_set & TCR_EPD0_MASK) &&
+	    root_pa != __pa_symbol(reserved_pg_dir))
+		tcr_clear |= TCR_EPD0_MASK;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SWITCH_USER_ROOT,
+				   root_pa, x2, tcr_clear, tcr_set, 0);
+	if (unlikely(ret.rc < 0))
+		ptmon_switch_user_root_fail_closed(pgd_phys, x2, tcr_clear,
+						   tcr_set, ret.rc);
+
+	ptmon_verify_switch_readback(root_pa, clean_asid,
+				     (old_tcr & ~tcr_clear) | tcr_set);
+}
+
+static void ptmon_set_reserved_ttbr0_nosync(void)
+{
+	phys_addr_t pgd_phys = __pa_symbol(reserved_pg_dir);
+	struct apple_gl2_ret ret;
+	u64 old_tcr;
+
+	if (IS_ENABLED(CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG) &&
+	    unlikely(!apple_gl2_is_gxf_armed())) {
+		arm64_vmsa_direct_set_reserved_ttbr0_nosync();
+		return;
+	}
+
+	old_tcr = read_sysreg(tcr_el1);
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SWITCH_USER_ROOT,
+				   (u64)pgd_phys, GL2_PT_SWITCH_F_TCR_MASK,
+				   0, 0, 0);
+	if (unlikely(ret.rc < 0))
+		ptmon_switch_user_root_fail_closed(pgd_phys,
+						   GL2_PT_SWITCH_F_TCR_MASK,
+						   0, 0, ret.rc);
+
+	ptmon_verify_switch_readback((u64)pgd_phys, 0, old_tcr);
+}
+
+static void ptmon_install_ttbr0(phys_addr_t ttbr0)
+{
+	u64 root_pa = (u64)ttbr0 & GL2_TTBR0_BADDR_MASK;
+	u64 asid = FIELD_GET(TTBRx_EL1_ASID_MASK, (u64)ttbr0);
+	u64 x2 = asid | GL2_PT_SWITCH_F_TCR_MASK;
+	struct apple_gl2_ret ret;
+	u64 old_tcr;
+
+	if (IS_ENABLED(CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG) &&
+	    unlikely(!apple_gl2_is_gxf_armed())) {
+		arm64_vmsa_direct_install_ttbr0(ttbr0);
+		return;
+	}
+
+	old_tcr = read_sysreg(tcr_el1);
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SWITCH_USER_ROOT,
+				   root_pa, x2, 0, 0, 0);
+	if (unlikely(ret.rc < 0))
+		ptmon_switch_user_root_fail_closed(root_pa, x2, 0, 0, ret.rc);
+
+	ptmon_verify_switch_readback(root_pa, asid, old_tcr);
+}
+
+static void ptmon_sctlr_clear_set(u64 clear, u64 set)
+{
+	u64 old = read_sysreg(sctlr_el1);
+	u64 val = (old & ~clear) | set;
+
+	if (val == old)
+		return;
+
+	if (IS_ENABLED(CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG) &&
+	    unlikely(!apple_gl2_is_gxf_armed())) {
+		arm64_vmsa_direct_sctlr_clear_set(clear, set);
+		return;
+	}
+
+	apple_gl2_ptmon_call(GL2_PT_OP_SET_SCTLR, val, 0, 0, 0, 0);
+}
+
+static void ptmon_tcr_clear_set(u64 clear, u64 set)
+{
+	struct apple_gl2_ret ret;
+	u64 old = read_sysreg(tcr_el1);
+	u64 val = (old & ~clear) | set;
+
+	if (val == old)
+		return;
+
+	if (IS_ENABLED(CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG) &&
+	    unlikely(!apple_gl2_is_gxf_armed())) {
+		arm64_vmsa_direct_tcr_clear_set(clear, set);
+		return;
+	}
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_TCR, val, 0, 0, 0, 0);
+	if (!ret.rc)
+		raw_cpu_write(ptmon_cpu_vmsa.expected_tcr, val);
+}
+
+static void ptmon_tcr2_clear_set(u64 clear, u64 set)
+{
+	u64 old = read_sysreg_s(SYS_TCR2_EL1);
+	u64 val = (old & ~clear) | set;
+
+	if (val == old)
+		return;
+
+	if (IS_ENABLED(CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG) &&
+	    unlikely(!apple_gl2_is_gxf_armed())) {
+		arm64_vmsa_direct_tcr2_clear_set(clear, set);
+		return;
+	}
+
+	pr_warn_once("TCR2_EL1 update (%#llx -> %#llx) has no GL2 monitor op\n",
+		     old, val);
+}
+
+static void ptmon_mair_clear_set(u64 clear, u64 set)
+{
+	u64 old = read_sysreg(mair_el1);
+	u64 val = (old & ~clear) | set;
+
+	if (val == old)
+		return;
+
+	if (IS_ENABLED(CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG) &&
+	    unlikely(!apple_gl2_is_gxf_armed())) {
+		arm64_vmsa_direct_mair_clear_set(clear, set);
+		return;
+	}
+
+	apple_gl2_ptmon_call(GL2_PT_OP_SET_MAIR, val, 0, 0, 0, 0);
+}
+
+static int ptmon_cpu_boot_prepare(unsigned int cpu,
+				  const struct arm64_vmsa_cpu_init *init)
+{
+	struct apple_gl2_cpu_boot_ctx *ctx;
+	struct gl2_pt_cpu_start_req *req;
+
+	if (cpu >= GL2_PT_MAX_CPUS || (ptmon_max_cpus && cpu >= ptmon_max_cpus))
+		return -ERANGE;
+
+	ctx = &ptmon_boot_ctx[cpu];
+	ctx->task = init->task;
+	ctx->boot_mode = init->boot_mode;
+
+	req = &ptmon_start_reqs[cpu];
+	req->kernel_root_pa = init->ttbr1 & (GENMASK_ULL(47, 14) | TTBRx_EL1_CnP);
+	req->tcr_el1 = (init->tcr & ~TCR_TG0_MASK) | TCR_TG0_16K | TCR_EPD0_MASK;
+	req->mair_el1 = init->mair;
+	req->sctlr_el1 = init->sctlr;
+	req->vbar_el1 = init->vbar;
+	req->entry_va = (u64)apple_gl2_ptmon_secondary_entry;
+	req->context_arg = (u64)ctx;
+	req->flags = 0;
+
+	dsb(ishst);
+	WRITE_ONCE(ptmon_start_req_prepared[cpu], true);
+	return 0;
+}
+
+static void ptmon_cpu_boot_timeout(unsigned int cpu)
+{
+	const struct gl2_pt_diag_view *dv = ptmon_diag_view;
+	const struct gl2_pt_crash_record *cr = ptmon_crash_rec;
+	struct apple_gl2_ret calls, errs, lerr_code, lerr_op;
+	u64 ent = 0, cmp = 0;
+
+	if (!apple_gl2_ptmon_active() || cpu >= GL2_PT_MAX_CPUS)
+		return;
+
+	calls = apple_gl2_ptmon_call(GL2_PT_OP_GET_STATS, cpu,
+				     GL2_PT_STAT_TOTAL_CALLS, 0, 0, 0);
+	errs = apple_gl2_ptmon_call(GL2_PT_OP_GET_STATS, cpu,
+				    GL2_PT_STAT_TOTAL_ERRORS, 0, 0, 0);
+	lerr_code = apple_gl2_ptmon_call(GL2_PT_OP_GET_LAST_ERR, cpu,
+					 GL2_PT_ERR_INFO_CODE, 0, 0, 0);
+	lerr_op = apple_gl2_ptmon_call(GL2_PT_OP_GET_LAST_ERR, cpu,
+				       GL2_PT_ERR_INFO_OP, 0, 0, 0);
+
+	if (dv && READ_ONCE(dv->magic) == GL2_PT_DIAG_MAGIC &&
+	    cpu < READ_ONCE(dv->max_cpus)) {
+		ent = READ_ONCE(dv->cpus[cpu].last_op_entered);
+		cmp = READ_ONCE(dv->cpus[cpu].last_op_completed);
+	}
+
+	pr_err("CPU%u: secondary timed out; slot calls=%llu(rc=%lld) errs=%llu(rc=%lld) last_err=%lld(op=%#llx) breadcrumbs=ent:%#llx/cmp:%#llx req(kroot=%#llx tcr=%#llx sctlr=%#llx entry=%#llx)\n",
+	       cpu, calls.val, calls.rc, errs.val, errs.rc,
+	       (s64)lerr_code.val, lerr_op.val, ent, cmp,
+	       ptmon_start_reqs[cpu].kernel_root_pa,
+	       ptmon_start_reqs[cpu].tcr_el1,
+	       ptmon_start_reqs[cpu].sctlr_el1,
+	       ptmon_start_reqs[cpu].entry_va);
+
+	ptmon_log_cpu_reset_diag(cpu, "secondary timeout");
+
+	if (cr && READ_ONCE(cr->magic) == GL2_PT_CRASH_MAGIC &&
+	    READ_ONCE(cr->seq))
+		ptmon_dump_crash_record(cr, "secondary timeout crash_record");
+}
+
+static struct arm64_vmsa_ops apple_gl2_vmsa_ops __ro_after_init = {
+	.caps = ARM64_VMSA_CAP_NO_USER_CNP |
+		ARM64_VMSA_CAP_NO_DISABLE_ENIA |
+		ARM64_VMSA_CAP_NO_KEXEC |
+		ARM64_VMSA_CAP_NO_EFI_RUNTIME |
+		ARM64_VMSA_CAP_NO_TTBR1_REPLACE,
+	.switch_user_root		= ptmon_switch_user_root,
+	.switch_user_root_tcr		= ptmon_switch_user_root_tcr,
+	.set_reserved_ttbr0_nosync	= ptmon_set_reserved_ttbr0_nosync,
+	.install_ttbr0			= ptmon_install_ttbr0,
+	.sctlr_clear_set		= ptmon_sctlr_clear_set,
+	.tcr_clear_set			= ptmon_tcr_clear_set,
+	.tcr2_clear_set			= ptmon_tcr2_clear_set,
+	.mair_clear_set			= ptmon_mair_clear_set,
+	.cpu_boot_prepare		= ptmon_cpu_boot_prepare,
+	.cpu_boot_timeout		= ptmon_cpu_boot_timeout,
+};
+
+/* --- cpu_operations for DT enable-method = "aurora,gl2-ptmon" --- */
+
+static int ptmon_cpu_ops_init(unsigned int cpu)
+{
+	if (cpu >= GL2_PT_MAX_CPUS)
+		return -ERANGE;
+	return 0;
+}
+
+static int ptmon_cpu_ops_prepare(unsigned int cpu)
+{
+	/*
+	 * Secondary CPUs stay parked in the bootloader's monitor reset wait
+	 * loop until boot_secondary() submits GL2_PT_OP_SET_CPU_START.
+	 */
+	return 0;
+}
+
+static int ptmon_cpu_ops_boot(unsigned int cpu)
+{
+	struct apple_gl2_ret ret;
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	if (ptmon_max_secondaries >= 0 &&
+	    cpu > (unsigned int)ptmon_max_secondaries) {
+		pr_info("CPU%u: skipped by apple_gl2_ptmon.max_secondaries=%d\n",
+			cpu, ptmon_max_secondaries);
+		return -EPERM;
+	}
+#endif
+
+	if (!apple_gl2_ptmon_active()) {
+		pr_err("CPU%u: GL2 monitor is not active; cannot start secondary\n",
+		       cpu);
+		return -ENODEV;
+	}
+	if (cpu >= GL2_PT_MAX_CPUS || !READ_ONCE(ptmon_start_req_prepared[cpu]))
+		return -EINVAL;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_CPU_START, cpu,
+				   __pa_symbol(&ptmon_start_reqs[cpu]),
+				   0, 0, 0);
+	if (unlikely(ret.rc < 0))
+		ptmon_log_cpu_reset_diag(cpu, "SET_CPU_START failed");
+	return (int)ret.rc;
+}
+
+static void ptmon_cpu_ops_postboot(void)
+{
+	struct apple_gl2_ret ping = apple_gl2_call(GL2_FTPM_OP_PING,
+						   0, 0, 0, 0, 0);
+
+	ptmon_record_cpu_vmsa(read_sysreg(ttbr0_el1), read_sysreg(tcr_el1));
+	if (ping.rc != GL2_FTPM_PING_MAGIC)
+		pr_err("CPU%u: armed secondary GL2 ping failed (%#llx)\n",
+		       smp_processor_id(), ping.rc);
+}
+
+const struct cpu_operations apple_gl2_ptmon_cpu_ops = {
+	.name		= "aurora,gl2-ptmon",
+	.cpu_init	= ptmon_cpu_ops_init,
+	.cpu_prepare	= ptmon_cpu_ops_prepare,
+	.cpu_boot	= ptmon_cpu_ops_boot,
+	.cpu_postboot	= ptmon_cpu_ops_postboot,
+};
+
+/* --- Blocked-register trap decoder and post-arm readback self-check --- */
+
+struct ptmon_sysreg_entry {
+	u32 encoding;
+	const char *name;
+};
+
+static const struct ptmon_sysreg_entry ptmon_blocked_sysregs[] = {
+	{ SYS_APPLE_SPRR_CONFIG,	"SYS_APPLE_SPRR_CONFIG" },
+	{ SYS_APPLE_GXF_CONFIG,		"SYS_APPLE_GXF_CONFIG" },
+	{ SYS_APPLE_SPRR_USER,		"SYS_APPLE_SPRR_USER" },
+	{ SYS_APPLE_SPRR_KERNEL,	"SYS_APPLE_SPRR_KERNEL" },
+	{ SYS_APPLE_SPRR_UMASK0,	"SYS_APPLE_SPRR_UMASK0" },
+	{ SYS_APPLE_GXF_STATUS,		"SYS_APPLE_GXF_STATUS" },
+	{ SYS_APPLE_GXF_ENTER,		"SYS_APPLE_GXF_ENTER" },
+	{ SYS_APPLE_GXF_ABORT,		"SYS_APPLE_GXF_ABORT" },
+	{ SYS_APPLE_VBAR_GL1,		"SYS_APPLE_VBAR_GL1" },
+	{ sys_reg(3, 0, 1, 0, 0),	"SCTLR_EL1" },
+	{ sys_reg(3, 4, 1, 0, 0),	"SCTLR_EL2" },
+	{ sys_reg(3, 0, 2, 0, 0),	"TTBR0_EL1" },
+	{ sys_reg(3, 0, 2, 0, 1),	"TTBR1_EL1" },
+	{ sys_reg(3, 4, 2, 0, 0),	"TTBR0_EL2" },
+	{ sys_reg(3, 4, 2, 0, 1),	"TTBR1_EL2" },
+	{ sys_reg(3, 0, 2, 0, 2),	"TCR_EL1" },
+	{ sys_reg(3, 4, 2, 0, 2),	"TCR_EL2" },
+	{ sys_reg(3, 0, 2, 0, 3),	"TCR2_EL1" },
+	{ sys_reg(3, 4, 2, 0, 3),	"TCR2_EL2" },
+	{ sys_reg(3, 0, 10, 2, 0),	"MAIR_EL1" },
+	{ sys_reg(3, 4, 10, 2, 0),	"MAIR_EL2" },
+	{ sys_reg(3, 0, 12, 0, 0),	"VBAR_EL1" },
+	{ sys_reg(3, 4, 12, 0, 0),	"VBAR_EL2" },
+	{ sys_reg(3, 4, 1, 1, 0),	"HCR_EL2" },
+	{ sys_reg(3, 4, 1, 2, 2),	"HCRX_EL2" },
+	{ sys_reg(3, 4, 2, 1, 0),	"VTTBR_EL2" },
+	{ sys_reg(3, 4, 2, 1, 2),	"VTCR_EL2" },
+};
+
+static bool ptmon_decode_msr(u32 insn, char *buf, size_t len)
+{
+	bool is_msrr;
+	u32 op0, op1, crn, crm, op2, enc;
+	size_t i;
+
+	if ((insn & 0xfff00000U) == 0xd5100000U)
+		is_msrr = false;
+	else if ((insn & 0xfff00000U) == 0xd5500000U)
+		is_msrr = true;
+	else
+		return false;
+
+	op0 = 2U + ((insn >> 19) & 1U);
+	op1 = (insn >> 16) & 7U;
+	crn = (insn >> 12) & 0xfU;
+	crm = (insn >> 8) & 0xfU;
+	op2 = (insn >> 5) & 7U;
+	enc = sys_reg(op0, op1, crn, crm, op2);
+
+	for (i = 0; i < ARRAY_SIZE(ptmon_blocked_sysregs); i++) {
+		if (ptmon_blocked_sysregs[i].encoding == enc) {
+			snprintf(buf, len, "%s%s",
+				 is_msrr ? "MSRR " : "",
+				 ptmon_blocked_sysregs[i].name);
+			return true;
+		}
+	}
+
+	snprintf(buf, len, "%ss%u_%u_c%u_c%u_%u",
+		 is_msrr ? "MSRR " : "", op0, op1, crn, crm, op2);
+	return true;
+}
+
+static int ptmon_die_notify(struct notifier_block *nb, unsigned long cmd,
+			    void *data)
+{
+	struct die_args *args = data;
+	unsigned long pc;
+	char regname[32];
+	u32 insn;
+
+	if (cmd != DIE_OOPS || !args || !args->regs || user_mode(args->regs))
+		return NOTIFY_DONE;
+
+	if (!apple_gl2_is_gxf_armed())
+		return NOTIFY_DONE;
+
+	if (ESR_ELx_EC(args->err) != ESR_ELx_EC_UNKNOWN)
+		return NOTIFY_DONE;
+
+	pc = instruction_pointer(args->regs);
+	if (aarch64_insn_read((void *)pc, &insn))
+		return NOTIFY_DONE;
+
+	if (!ptmon_decode_msr(insn, regname, sizeof(regname)))
+		return NOTIFY_DONE;
+
+	if (atomic_xchg(&ptmon_trap_panicking, 1))
+		return NOTIFY_DONE;
+
+	pr_emerg("CPU%d: blocked EL2 register write to %s at %pS (pc=%#lx insn=%#08x esr=%#lx)\n",
+		 raw_smp_processor_id(), regname, (void *)pc, pc, insn,
+		 args->err);
+	show_regs(args->regs);
+	panic("apple_gl2_ptmon: blocked EL2 write to %s at %pS (pc=%#lx insn=%#08x)",
+	      regname, (void *)pc, pc, insn);
+}
+
+static struct notifier_block ptmon_die_nb = {
+	.notifier_call	= ptmon_die_notify,
+	.priority	= INT_MAX,
+};
+
+static bool ptmon_cpu_has_hcx(void)
+{
+	u64 mmfr1 = read_sysreg_s(SYS_ID_AA64MMFR1_EL1);
+
+	return cpuid_feature_extract_unsigned_field(mmfr1,
+						    ID_AA64MMFR1_EL1_HCX_SHIFT) != 0;
+}
+
+static void ptmon_snapshot_regs(struct apple_gl2_ptmon_selfcheck *sc)
+{
+	sc->gxf_config	= read_sysreg_s(SYS_APPLE_GXF_CONFIG);
+	sc->sprr_config	= read_sysreg_s(SYS_APPLE_SPRR_CONFIG);
+	sc->sprr_kernel	= read_sysreg_s(SYS_APPLE_SPRR_KERNEL);
+	sc->sprr_user	= read_sysreg_s(SYS_APPLE_SPRR_USER);
+	sc->sctlr_el1	= read_sysreg(sctlr_el1);
+	sc->tcr_el1	= read_sysreg(tcr_el1);
+	sc->ttbr0_el1	= read_sysreg(ttbr0_el1);
+	sc->ttbr1_el1	= read_sysreg(ttbr1_el1);
+	sc->mair_el1	= read_sysreg(mair_el1);
+	sc->hcr_el2	= read_sysreg(hcr_el2);
+	sc->has_hcrx	= ptmon_cpu_has_hcx();
+	sc->hcrx_el2	= sc->has_hcrx ? read_sysreg_s(SYS_HCRX_EL2) : 0;
+	sc->vbar_el1	= read_sysreg(vbar_el1);
+}
+
+static void ptmon_chk_diff(u32 *mask, unsigned int bit, u64 after, u64 before,
+			   const char *label, char *buf, size_t size,
+			   size_t *pos)
+{
+	if (after == before)
+		return;
+	*mask |= BIT(bit);
+	*pos += scnprintf(buf + *pos, size - *pos, "%s%s",
+			  *pos ? "," : "", label);
+}
+
+static void ptmon_arm_self_check(const struct apple_gl2_ptmon_selfcheck *before)
+{
+	struct apple_gl2_ptmon_selfcheck *sc = &ptmon_trace.selfcheck;
+	struct apple_gl2_ret ret;
+	char changed[160];
+	size_t pos = 0;
+
+	ptmon_snapshot_regs(sc);
+	sc->changed_mask = 0;
+
+	ptmon_chk_diff(&sc->changed_mask, 0, sc->gxf_config, before->gxf_config,
+		       "gxf_config", changed, sizeof(changed), &pos);
+	ptmon_chk_diff(&sc->changed_mask, 1, sc->sprr_config, before->sprr_config,
+		       "sprr_config", changed, sizeof(changed), &pos);
+	ptmon_chk_diff(&sc->changed_mask, 2, sc->sprr_kernel, before->sprr_kernel,
+		       "sprr_kernel", changed, sizeof(changed), &pos);
+	ptmon_chk_diff(&sc->changed_mask, 3, sc->sprr_user, before->sprr_user,
+		       "sprr_user", changed, sizeof(changed), &pos);
+	ptmon_chk_diff(&sc->changed_mask, 4, sc->sctlr_el1, before->sctlr_el1,
+		       "sctlr_el1", changed, sizeof(changed), &pos);
+	ptmon_chk_diff(&sc->changed_mask, 5, sc->tcr_el1, before->tcr_el1,
+		       "tcr_el1", changed, sizeof(changed), &pos);
+	ptmon_chk_diff(&sc->changed_mask, 6, sc->ttbr0_el1, before->ttbr0_el1,
+		       "ttbr0_el1", changed, sizeof(changed), &pos);
+	ptmon_chk_diff(&sc->changed_mask, 7, sc->ttbr1_el1, before->ttbr1_el1,
+		       "ttbr1_el1", changed, sizeof(changed), &pos);
+	ptmon_chk_diff(&sc->changed_mask, 8, sc->mair_el1, before->mair_el1,
+		       "mair_el1", changed, sizeof(changed), &pos);
+	ptmon_chk_diff(&sc->changed_mask, 9, sc->hcr_el2, before->hcr_el2,
+		       "hcr_el2", changed, sizeof(changed), &pos);
+	if (sc->has_hcrx)
+		ptmon_chk_diff(&sc->changed_mask, 10, sc->hcrx_el2,
+			       before->hcrx_el2, "hcrx_el2", changed,
+			       sizeof(changed), &pos);
+	ptmon_chk_diff(&sc->changed_mask, 11, sc->vbar_el1, before->vbar_el1,
+		       "vbar_el1", changed, sizeof(changed), &pos);
+
+	if (!pos)
+		strscpy(changed, "none", sizeof(changed));
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_GET_STATS, GL2_PT_CPU_SELF,
+				   GL2_PT_STAT_TOTAL_CALLS, 0, 0, 0);
+	sc->stats_calls_rc = ret.rc;
+	sc->stats_calls = ret.val;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_GET_STATS, GL2_PT_CPU_SELF,
+				   GL2_PT_STAT_TOTAL_ERRORS, 0, 0, 0);
+	sc->stats_errs_rc = ret.rc;
+	sc->stats_errs = ret.val;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_GET_LAST_ERR, GL2_PT_CPU_SELF,
+				   GL2_PT_ERR_INFO_SUMMARY, 0, 0, 0);
+	sc->last_err_rc = ret.rc;
+	sc->last_err_summary = ret.val;
+
+	sc->valid = true;
+
+	pr_info("arm self-check: changed=%s gxf=%#llx sprr_cfg=%#llx sprr_k=%#llx sprr_u=%#llx sctlr=%#llx tcr=%#llx ttbr0=%#llx ttbr1=%#llx hcr=%#llx hcrx=%#llx vbar=%#llx mon_calls=%llu mon_errs=%llu last_err=%#llx\n",
+		changed, sc->gxf_config, sc->sprr_config, sc->sprr_kernel,
+		sc->sprr_user, sc->sctlr_el1, sc->tcr_el1, sc->ttbr0_el1,
+		sc->ttbr1_el1, sc->hcr_el2, sc->hcrx_el2, sc->vbar_el1,
+		sc->stats_calls, sc->stats_errs, sc->last_err_summary);
+}
+
+/* --- Discovery, layout hand-over, and boot-CPU arming --- */
+
+static u32 tsz_to_16k_root_level(u32 tsz)
+{
+	if (tsz <= 16)
+		return 0;
+	if (tsz <= 27)
+		return 1;
+	if (tsz <= 38)
+		return 2;
+	return 3;
+}
+
+static u64 ptmon_compute_layout_flags(void)
+{
+	u64 tcr = read_sysreg(tcr_el1);
+	u32 user_lvl = tsz_to_16k_root_level((u32)(tcr & TCR_T0SZ_MASK));
+	u32 kern_lvl = tsz_to_16k_root_level((u32)((tcr & TCR_T1SZ_MASK) >>
+						   TCR_EL1_T1SZ_SHIFT));
+	u64 flags = ((u64)user_lvl << GL2_PT_LAYOUT_USER_LVL_SHIFT) |
+		    ((u64)kern_lvl << GL2_PT_LAYOUT_KERN_LVL_SHIFT);
+
+	if (tcr & TCR_A1)
+		flags |= GL2_PT_LAYOUT_ASID_IN_TTBR1;
+	return flags;
+}
+
+static int __init ptmon_get_cap(u64 cap_id, u64 *val_out)
+{
+	struct apple_gl2_ret ret;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_GET_CAPS, cap_id, 0, 0, 0, 0);
+	if (ret.rc != 0)
+		return (int)ret.rc;
+	*val_out = ret.val;
+	return 0;
+}
+
+static int __init ptmon_find_monitor_region(struct resource *res)
+{
+	struct device_node *np, *mem_np;
+	int idx, rc;
+
+	np = of_find_compatible_node(NULL, NULL, "aurora,gl2-ptmon-v1");
+	if (!np)
+		return -ENODEV;
+	if (!of_device_is_available(np)) {
+		of_node_put(np);
+		return -ENODEV;
+	}
+
+	idx = of_property_match_string(np, "memory-region-names", "monitor");
+	if (idx < 0)
+		idx = 0;
+
+	mem_np = of_parse_phandle(np, "memory-region", idx);
+	of_node_put(np);
+	if (!mem_np)
+		return -EINVAL;
+
+	rc = of_address_to_resource(mem_np, 0, res);
+	of_node_put(mem_np);
+	if (rc)
+		return rc;
+
+	if (!IS_ALIGNED(res->start, GL2_FTPM_PAGE_SIZE) ||
+	    resource_size(res) != GL2_FTPM_TOTAL_SIZE)
+		return -EINVAL;
+
+	return 0;
+}
+
+static void ptmon_register_panic_entry(void)
+{
+	struct apple_gl2_ret ret;
+	u64 entry_va = (u64)apple_gl2_ptmon_panic_entry;
+	u64 t0;
+
+	if (!(ptmon_features & GL2_PT_FEAT_CRASH_REC))
+		return;
+
+	t0 = ktime_get_ns();
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_PANIC_ENTRY, entry_va,
+				   PTMON_PANIC_ARG_MAGIC, 0, 0, 0);
+	ptmon_record_step(PTMON_STEP_SET_PANIC_ENTRY, ret.rc, entry_va, t0);
+	if (ret.rc != 0)
+		pr_warn("SET_PANIC_ENTRY(%#llx) failed: %lld\n",
+			entry_va, ret.rc);
+}
+
+static int __init apple_gl2_ptmon_early_init(void)
+{
+	struct apple_gl2_ptmon_selfcheck pre_arm;
+	struct apple_gl2_ret ret;
+	struct resource mon_res;
+	unsigned long va_base;
+	u64 mode = GL2_PT_MODE_OFF;
+	u64 diag_off = 0, diag_size = 0;
+	u64 crash_off = 0, crash_size = 0;
+	u64 layout_flags, t0;
+	int rc;
+
+	if (!ptmon_param_enabled) {
+		ptmon_trace.stop_reason = "apple_gl2_ptmon=off";
+		pr_info("disabled via apple_gl2_ptmon=off; leaving boot CPU unarmed and kernel unmediated\n");
+		return 0;
+	}
+
+	if (!is_kernel_in_hyp_mode() || !apple_sprr_active)
+		return 0;
+
+	rc = ptmon_find_monitor_region(&mon_res);
+	if (rc)
+		return 0;
+
+	t0 = ktime_get_ns();
+	rc = apple_gl2_map_carveout(mon_res.start, &va_base);
+	ptmon_record_step(PTMON_STEP_MAP, rc, mon_res.start, t0);
+	if (rc) {
+		ptmon_trace.stop_reason = "map_carveout failed";
+		pr_err("failed to map GL2 monitor carveout at %pa (%d)\n",
+		       &mon_res.start, rc);
+		return 0;
+	}
+	ptmon_trace.reached = APPLE_GL2_PTMON_STAGE_PROBE;
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	if (ptmon_stop_stage == PTMON_STOP_PROBE) {
+		ptmon_trace.stop_reason = "apple_gl2_ptmon.stop=probe";
+		pr_info("stopped at stage probe (carveout %pa mapped, GL2 untouched, kernel inert)\n",
+			&mon_res.start);
+		return 0;
+	}
+#endif
+
+	/*
+	 * Install boot-CPU GL2 vectors/stack and lock SPRR_CONFIG_EL1
+	 * (EN | LOCK_CONFIG | LOCK_USER_PERM | LOCK_KERNEL_PERM).
+	 */
+	t0 = ktime_get_ns();
+	rc = apple_gl2_setup_boot_cpu(2);
+	ptmon_record_step(PTMON_STEP_SETUP_CPU, rc, 2, t0);
+	if (rc) {
+		ptmon_trace.stop_reason = "setup_boot_cpu failed";
+		pr_err("boot-CPU GL2 setup failed (%d)\n", rc);
+		return 0;
+	}
+	ptmon_trace.reached = APPLE_GL2_PTMON_STAGE_SETUP;
+
+	t0 = ktime_get_ns();
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_VERSION, 0, 0, 0, 0, 0);
+	ptmon_record_step(PTMON_STEP_VERSION, ret.rc, ret.val, t0);
+	if (ret.rc < 0) {
+		ptmon_trace.stop_reason = "VERSION failed";
+		pr_info("GL2 monitor version probe returned %lld; staying inactive\n",
+			ret.rc);
+		return 0;
+	}
+	ptmon_trace.reached = APPLE_GL2_PTMON_STAGE_VERSION;
+
+	ptmon_abi_version = (u32)ret.rc;
+	ptmon_features = ret.val;
+
+	if (ptmon_abi_version < GL2_PT_ABI_MIN_VERSION ||
+	    !(ptmon_features & GL2_PT_FEAT_READY)) {
+		ptmon_trace.stop_reason = "ABI/READY mismatch";
+		pr_info("GL2 monitor ABI %u.%u features=%#llx not ready for regs mode\n",
+			ptmon_abi_version >> 16, ptmon_abi_version & 0xffff,
+			ptmon_features);
+		return 0;
+	}
+
+	t0 = ktime_get_ns();
+	rc = ptmon_get_cap(GL2_PT_CAP_MODE, &mode);
+	ptmon_record_step(PTMON_STEP_GET_CAPS, rc, mode, t0);
+	if (rc || mode == GL2_PT_MODE_OFF) {
+		ptmon_trace.stop_reason = "monitor mode OFF";
+		pr_info("GL2 monitor mode is OFF; leaving kernel unmediated\n");
+		return 0;
+	}
+
+	ptmon_mode = (u32)mode;
+	if (ptmon_mode != GL2_PT_MODE_REGS) {
+		ptmon_trace.stop_reason = "unsupported monitor mode";
+		pr_warn("GL2 monitor reports mode=%u (expected REGS=%u); refusing to activate register-only backend\n",
+			ptmon_mode, GL2_PT_MODE_REGS);
+		return 0;
+	}
+
+	if (!(ptmon_features & GL2_PT_FEAT_REGS_MODE)) {
+		ptmon_trace.stop_reason = "missing REGS_MODE feature";
+		pr_warn("GL2 monitor mode=REGS without GL2_PT_FEAT_REGS_MODE; staying inactive\n");
+		return 0;
+	}
+
+	rc = ptmon_get_cap(GL2_PT_CAP_MON_ASID, &ptmon_mon_asid);
+	if (rc || ptmon_mon_asid > GL2_PT_SWITCH_ASID_MASK) {
+		ptmon_trace.stop_reason = "invalid mon_asid";
+		pr_err("invalid monitor reserved ASID (rc=%d, val=%#llx); staying inactive\n",
+		       rc, ptmon_mon_asid);
+		return 0;
+	}
+	ptmon_get_cap(GL2_PT_CAP_MAX_CPUS, &ptmon_max_cpus);
+	ptmon_get_cap(GL2_PT_CAP_TCR_MUTABLE_MASK, &ptmon_tcr_mutable_mask);
+	ptmon_get_cap(GL2_PT_CAP_SCTLR_MUTABLE_MASK, &ptmon_sctlr_mutable_mask);
+	if (ptmon_abi_version >= GL2_PT_ABI_V1_6) {
+		ptmon_get_cap(GL2_PT_CAP_TCR_SET_ONLY_MASK,
+			      &ptmon_tcr_set_only_mask);
+		ptmon_get_cap(GL2_PT_CAP_TCR_CLR_ONLY_MASK,
+			      &ptmon_tcr_clr_only_mask);
+		ptmon_get_cap(GL2_PT_CAP_SCTLR_SET_ONLY_MASK,
+			      &ptmon_sctlr_set_only_mask);
+		ptmon_get_cap(GL2_PT_CAP_SCTLR_CLR_ONLY_MASK,
+			      &ptmon_sctlr_clr_only_mask);
+	}
+	apple_gl2_vmsa_ops.reserved_asid = (u16)ptmon_mon_asid;
+	ptmon_trace.reached = APPLE_GL2_PTMON_STAGE_CAPS;
+
+	if ((ptmon_features & GL2_PT_FEAT_DIAG) &&
+	    !ptmon_get_cap(GL2_PT_CAP_DIAG_RO_OFF, &diag_off) &&
+	    !ptmon_get_cap(GL2_PT_CAP_DIAG_RO_SIZE, &diag_size) &&
+	    diag_size >= GL2_PT_DIAG_V1_7_SIZE &&
+	    diag_off <= GL2_FTPM_RO_SIZE &&
+	    diag_size <= GL2_FTPM_RO_SIZE - diag_off) {
+		const struct gl2_pt_diag_view *dv =
+			(const struct gl2_pt_diag_view *)(va_base + GL2_FTPM_RO_OFF + diag_off);
+
+		if (dv->magic == GL2_PT_DIAG_MAGIC) {
+			ptmon_diag_view = dv;
+			ptmon_diag_size = diag_size;
+		}
+	}
+
+	if ((ptmon_features & GL2_PT_FEAT_CRASH_REC) &&
+	    !ptmon_get_cap(GL2_PT_CAP_CRASH_RO_OFF, &crash_off) &&
+	    !ptmon_get_cap(GL2_PT_CAP_CRASH_RO_SIZE, &crash_size) &&
+	    crash_size >= sizeof(struct gl2_pt_crash_record) &&
+	    crash_off <= GL2_FTPM_RO_SIZE &&
+	    crash_size <= GL2_FTPM_RO_SIZE - crash_off) {
+		ptmon_crash_rec =
+			(const struct gl2_pt_crash_record *)(va_base + GL2_FTPM_RO_OFF + crash_off);
+	}
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	if (ptmon_stop_stage == PTMON_STOP_VERSION) {
+		ptmon_trace.stop_reason = "apple_gl2_ptmon.stop=version";
+		pr_info("stopped at stage version (ABI %u.%u mode=%u features=%#llx; SPRR_CONFIG locked, GXF_CONFIG unlocked, kernel unmediated)\n",
+			ptmon_abi_version >> 16, ptmon_abi_version & 0xffff,
+			ptmon_mode, ptmon_features);
+		return 0;
+	}
+
+	if (ptmon_arm_mode != PTMON_ARM_EARLY) {
+		ptmon_late_ready = true;
+		ptmon_trace.stop_reason = (ptmon_arm_mode == PTMON_ARM_LATE) ?
+					  "deferred to debugfs (arm=late)" :
+					  "deferred to late_initcall (arm=late_init)";
+		pr_info("arming deferred (%s; ABI %u.%u, SPRR_CONFIG locked, GXF_CONFIG unlocked, requires maxcpus=1)\n",
+			apple_gl2_ptmon_arm_mode_name(),
+			ptmon_abi_version >> 16, ptmon_abi_version & 0xffff);
+		return 0;
+	}
+#endif
+
+	layout_flags = ptmon_compute_layout_flags();
+
+	/* In REGS mode SET_LAYOUT activates the monitor without ADOPT. */
+	t0 = ktime_get_ns();
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_LAYOUT, layout_flags, 0, 0, 0, 0);
+	ptmon_record_step(PTMON_STEP_SET_LAYOUT, ret.rc, layout_flags, t0);
+	if (ret.rc != 0) {
+		ptmon_trace.stop_reason = "SET_LAYOUT failed";
+		pr_err("SET_LAYOUT(%#llx) failed: %lld; staying inactive\n",
+		       layout_flags, ret.rc);
+		return 0;
+	}
+	ptmon_trace.reached = APPLE_GL2_PTMON_STAGE_LAYOUT;
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	if (ptmon_stop_stage == PTMON_STOP_LAYOUT) {
+		ptmon_trace.stop_reason = "apple_gl2_ptmon.stop=layout";
+		pr_info("stopped at stage layout (flags=%#llx; monitor active=1, SPRR_CONFIG locked, GXF_CONFIG unlocked, CPU0 unarmed, kernel unmediated)\n",
+			layout_flags);
+		return 0;
+	}
+#endif
+
+	register_die_notifier(&ptmon_die_nb);
+	ptmon_register_panic_entry();
+	ptmon_snapshot_regs(&pre_arm);
+
+	/*
+	 * Arm boot CPU (locks GXF_CONFIG_EL1 bit 3 and captures host register
+	 * baseline). Must use apple_gl2_call_arm_cpu() so GXF_CONFIG_EL1 is
+	 * not written after gexit.
+	 */
+	t0 = ktime_get_ns();
+	ret = apple_gl2_call_arm_cpu(GL2_PT_OP_ARM_CPU, 0);
+	ptmon_record_step(PTMON_STEP_ARM_CPU, ret.rc, ret.val, t0);
+	raw_cpu_inc(ptmon_kstats.op_counts[GL2_PT_OP_ARM_CPU - GL2_PT_OP_BASE]);
+	raw_cpu_inc(ptmon_kstats.total_calls);
+	if (ret.rc != 0) {
+		unregister_die_notifier(&ptmon_die_nb);
+		raw_cpu_inc(ptmon_kstats.op_errors[GL2_PT_OP_ARM_CPU - GL2_PT_OP_BASE]);
+		raw_cpu_inc(ptmon_kstats.total_errors);
+		ptmon_record_refusal(GL2_PT_OP_ARM_CPU, ret.rc, 0, 0, 0);
+		ptmon_trace.stop_reason = "ARM_CPU failed";
+		pr_err("ARM_CPU(0) failed: %lld; monitor left unarmed\n", ret.rc);
+		return 0;
+	}
+	ptmon_trace.reached = APPLE_GL2_PTMON_STAGE_ARM;
+
+	ptmon_arm_self_check(&pre_arm);
+	ptmon_record_cpu_vmsa(read_sysreg(ttbr0_el1), read_sysreg(tcr_el1));
+
+	t0 = ktime_get_ns();
+	rc = arm64_vmsa_ops_register(&apple_gl2_vmsa_ops);
+	ptmon_record_step(PTMON_STEP_REGISTER, rc, ptmon_mon_asid, t0);
+	if (rc)
+		panic("apple_gl2_ptmon: boot CPU armed but arm64_vmsa_ops_register failed (%d)",
+		      rc);
+
+	static_branch_enable(&apple_gl2_ptmon_enabled);
+	ptmon_trace.reached = APPLE_GL2_PTMON_STAGE_ACTIVE;
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	if (ptmon_stop_stage == PTMON_STOP_ARM) {
+		ptmon_trace.stop_reason = "apple_gl2_ptmon.stop=arm";
+		pr_info("reached stop stage arm: CPU0 armed and VMSA/KVM backends active\n");
+	}
+#endif
+
+	pr_warn("active in REGS bring-up mode (ABI %u.%u, features=%#llx, mon_asid=%#llx): register mediation active, no security isolation against a hostile kernel\n",
+		ptmon_abi_version >> 16, ptmon_abi_version & 0xffff,
+		ptmon_features, ptmon_mon_asid);
+	return 0;
+}
+early_initcall(apple_gl2_ptmon_early_init);
+
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+int apple_gl2_ptmon_late_arm(void)
+{
+	struct apple_gl2_ptmon_selfcheck pre_arm;
+	struct apple_gl2_ret ret;
+	u64 layout_flags, t0;
+	int rc;
+
+	mutex_lock(&ptmon_late_arm_lock);
+
+	if (apple_gl2_ptmon_active()) {
+		rc = -EALREADY;
+		goto out_unlock;
+	}
+	if (!ptmon_late_ready) {
+		rc = -ENODEV;
+		goto out_unlock;
+	}
+	if (num_online_cpus() != 1) {
+		pr_err("late-arm requires maxcpus=1 (online=%u)\n",
+		       num_online_cpus());
+		rc = -EBUSY;
+		goto out_unlock;
+	}
+
+	ksys_sync();
+	pr_info("late-arm: filesystems synced on CPU%d; running SET_LAYOUT and ARM_CPU(0)\n",
+		raw_smp_processor_id());
+
+	/*
+	 * Register VMSA ops while CPU0 is still unarmed so vmsa_sync_user_cnp
+	 * and ASID reservation execute directly, and the instant
+	 * apple_gl2_call_arm_cpu() locks GXF (with IRQs masked) every VMSA
+	 * callback switches to the monitor with no race window.
+	 */
+	t0 = ktime_get_ns();
+	rc = arm64_vmsa_ops_register(&apple_gl2_vmsa_ops);
+	ptmon_record_step(PTMON_STEP_REGISTER, rc, ptmon_mon_asid, t0);
+	if (rc) {
+		pr_err("late-arm: arm64_vmsa_ops_register failed (%d)\n", rc);
+		goto out_unlock;
+	}
+
+	layout_flags = ptmon_compute_layout_flags();
+	t0 = ktime_get_ns();
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_LAYOUT, layout_flags, 0, 0, 0, 0);
+	ptmon_record_step(PTMON_STEP_SET_LAYOUT, ret.rc, layout_flags, t0);
+	if (ret.rc != 0) {
+		arm64_vmsa_ops_unregister(&apple_gl2_vmsa_ops);
+		ptmon_trace.stop_reason = "late SET_LAYOUT failed";
+		pr_err("late-arm: SET_LAYOUT(%#llx) failed: %lld\n",
+		       layout_flags, ret.rc);
+		rc = (int)ret.rc;
+		goto out_unlock;
+	}
+	ptmon_trace.reached = APPLE_GL2_PTMON_STAGE_LAYOUT;
+
+	register_die_notifier(&ptmon_die_nb);
+	ptmon_register_panic_entry();
+	ptmon_snapshot_regs(&pre_arm);
+
+	t0 = ktime_get_ns();
+	ret = apple_gl2_call_arm_cpu(GL2_PT_OP_ARM_CPU, 0);
+	ptmon_record_step(PTMON_STEP_ARM_CPU, ret.rc, ret.val, t0);
+	raw_cpu_inc(ptmon_kstats.op_counts[GL2_PT_OP_ARM_CPU - GL2_PT_OP_BASE]);
+	raw_cpu_inc(ptmon_kstats.total_calls);
+	if (ret.rc != 0) {
+		unregister_die_notifier(&ptmon_die_nb);
+		arm64_vmsa_ops_unregister(&apple_gl2_vmsa_ops);
+		raw_cpu_inc(ptmon_kstats.op_errors[GL2_PT_OP_ARM_CPU - GL2_PT_OP_BASE]);
+		raw_cpu_inc(ptmon_kstats.total_errors);
+		ptmon_record_refusal(GL2_PT_OP_ARM_CPU, ret.rc, 0, 0, 0);
+		ptmon_trace.stop_reason = "late ARM_CPU failed";
+		pr_err("late-arm: ARM_CPU(0) failed: %lld\n", ret.rc);
+		rc = (int)ret.rc;
+		goto out_unlock;
+	}
+	ptmon_trace.reached = APPLE_GL2_PTMON_STAGE_ARM;
+
+	static_branch_enable(&apple_gl2_ptmon_enabled);
+	ptmon_arm_self_check(&pre_arm);
+	ptmon_record_cpu_vmsa(read_sysreg(ttbr0_el1), read_sysreg(tcr_el1));
+	ptmon_trace.stop_reason = NULL;
+	ptmon_trace.reached = APPLE_GL2_PTMON_STAGE_ACTIVE;
+
+	pr_warn("late-arm: active in REGS bring-up mode (ABI %u.%u, mon_asid=%#llx)\n",
+		ptmon_abi_version >> 16, ptmon_abi_version & 0xffff,
+		ptmon_mon_asid);
+	rc = 0;
+
+out_unlock:
+	mutex_unlock(&ptmon_late_arm_lock);
+	return rc;
+}
+
+static int __init apple_gl2_ptmon_late_init(void)
+{
+	int rc;
+
+	if (ptmon_arm_mode != PTMON_ARM_LATE_INIT || !ptmon_late_ready)
+		return 0;
+
+	rc = apple_gl2_ptmon_late_arm();
+	if (!rc)
+		apple_gl2_kvm_mon_register();
+	return 0;
+}
+late_initcall(apple_gl2_ptmon_late_init);
+#endif /* CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG */

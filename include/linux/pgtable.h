@@ -99,6 +99,13 @@ static inline void pud_init(void *addr)
 #define pud_init pud_init
 #endif
 
+#ifndef p4d_init
+#define p4d_init p4d_init
+static inline void p4d_init(void *addr)
+{
+}
+#endif
+
 #ifndef pte_offset_kernel
 static inline pte_t *pte_offset_kernel(pmd_t *pmd, unsigned long address)
 {
@@ -912,6 +919,37 @@ static inline pte_t ptep_get_and_clear_full(struct mm_struct *mm,
 					    int full)
 {
 	return ptep_get_and_clear(mm, address, ptep);
+}
+#endif
+
+#ifndef arch_can_batch_clear_ptes
+static __always_inline bool arch_can_batch_clear_ptes(void)
+{
+	return false;
+}
+#endif
+
+#ifndef get_and_clear_full_ptes_batch
+/**
+ * get_and_clear_full_ptes_batch - Atomically clear consecutive PTEs and return
+ *				   each individual pre-clear descriptor.
+ * @mm: Address space the pages are mapped into.
+ * @addr: Address the first page is mapped at.
+ * @ptep: Page table pointer for the first entry.
+ * @old_ptes: Output array of at least @nr entries receiving each atomic
+ *	      pre-clear PTE value.
+ * @nr: Number of consecutive entries within a single page table to clear.
+ * @full: Whether we are clearing a full mm.
+ */
+static inline void get_and_clear_full_ptes_batch(struct mm_struct *mm,
+		unsigned long addr, pte_t *ptep, pte_t *old_ptes,
+		unsigned int nr, int full)
+{
+	unsigned int i;
+
+	for (i = 0; i < nr; i++)
+		old_ptes[i] = ptep_get_and_clear_full(mm,
+				addr + i * mm_page_size(mm), ptep + i, full);
 }
 #endif
 

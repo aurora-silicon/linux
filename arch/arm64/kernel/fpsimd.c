@@ -46,6 +46,7 @@
 #include <asm/sysreg.h>
 #include <asm/traps.h>
 #include <asm/virt.h>
+#include <asm/vmsa_ops.h>
 
 #define FPEXC_IOF	(1 << 0)
 #define FPEXC_DZF	(1 << 1)
@@ -730,8 +731,7 @@ void task_smstop_sm(struct task_struct *task)
 
 void cpu_enable_fpmr(const struct arm64_cpu_capabilities *__always_unused p)
 {
-	write_sysreg_s(read_sysreg_s(SYS_SCTLR_EL1) | SCTLR_EL1_EnFPM_MASK,
-		       SYS_SCTLR_EL1);
+	vmsa_sctlr_clear_set(0, SCTLR_EL1_EnFPM_MASK);
 }
 
 #ifdef CONFIG_ARM64_SVE
@@ -1213,7 +1213,7 @@ void cpu_enable_sme(const struct arm64_cpu_capabilities *__always_unused p)
 	write_sysreg_s(0, SYS_SMCR_EL1);
 
 	/* Allow EL0 to access TPIDR2 */
-	write_sysreg(read_sysreg(SCTLR_EL1) | SCTLR_ELx_ENTP2, SCTLR_EL1);
+	vmsa_sctlr_clear_set(0, SCTLR_ELx_ENTP2);
 	isb();
 }
 

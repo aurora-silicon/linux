@@ -278,9 +278,28 @@ static inline void task_set_sve_vl_onexec(struct task_struct *task,
 	task_set_vl_onexec(task, ARM64_VEC_SVE, vl);
 }
 
-#define SCTLR_USER_MASK                                                        \
-	(SCTLR_ELx_ENIA | SCTLR_ELx_ENIB | SCTLR_ELx_ENDA | SCTLR_ELx_ENDB |   \
-	 SCTLR_EL1_TCF0_MASK | SCTLR_EL1_TCSO0_MASK)
+/*
+ * Per-task SCTLR_EL1 user control bits:
+ * - SCTLR_USER_UACCESS_MASK (TCF0, TCSO0) governs unprivileged (LDTR/STTR)
+ *   uaccess tag checks in kernel mode as well as EL0, so it must stay in sync
+ *   even across switches to kernel threads (e.g. kthread_use_mm()).
+ * - SCTLR_USER_EL0_MASK (EnIB, EnDA, EnDB) affects only EL0 execution (the
+ *   kernel uses only IA), so updates can be deferred while running kernel
+ *   threads or idle tasks that cannot return to EL0.
+ * - SCTLR_ELx_ENIA must stay set throughout kernel execution for in-kernel
+ *   PAC and is toggled on EL0 exit/entry by entry.S.
+ */
+#define SCTLR_USER_UACCESS_MASK						\
+	(SCTLR_EL1_TCF0_MASK | SCTLR_EL1_TCSO0_MASK)
+
+#define SCTLR_USER_EL0_MASK						\
+	(SCTLR_ELx_ENIB | SCTLR_ELx_ENDA | SCTLR_ELx_ENDB)
+
+#define SCTLR_USER_HW_MASK						\
+	(SCTLR_USER_UACCESS_MASK | SCTLR_USER_EL0_MASK)
+
+#define SCTLR_USER_MASK							\
+	(SCTLR_ELx_ENIA | SCTLR_USER_HW_MASK)
 
 static inline void arch_thread_struct_whitelist(unsigned long *offset,
 						unsigned long *size)
@@ -401,6 +420,7 @@ struct task_struct;
 unsigned long __get_wchan(struct task_struct *p);
 
 void update_sctlr_el1(u64 sctlr);
+void sctlr_user_cpu_reset(void);
 
 /* Thread switching */
 extern struct task_struct *cpu_switch_to(struct task_struct *prev,

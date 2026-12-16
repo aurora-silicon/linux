@@ -29,6 +29,7 @@ ARM64 Architecture
     mops
     mpam
     perf
+    pgtable-write-hooks
     pointer-authentication
     ptdump
     silicon-errata

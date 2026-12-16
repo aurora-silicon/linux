@@ -25,8 +25,10 @@
 #include <asm/mmu.h>
 #include <asm/mmu_context.h>
 #include <asm/page.h>
+#include <asm/pgtable-hooks.h>
 #include <asm/sections.h>
 #include <asm/trans_pgd.h>
+#include <asm/vmsa_ops.h>
 
 /**
  * kexec_image_info - For debugging output.
@@ -45,7 +47,13 @@ static void _kexec_image_info(const char *func, int line,
 
 void machine_kexec_cleanup(struct kimage *kimage)
 {
-	/* Empty routine needed to avoid build errors. */
+	if (arm64_pgtable_write_hooks_enabled()) {
+		struct page *page;
+
+		list_for_each_entry(page, &kimage->control_pages, lru)
+			arm64_pgtable_page_free_if_marked(page_to_phys(page),
+							  0);
+	}
 }
 
 /**
@@ -57,6 +65,11 @@ void machine_kexec_cleanup(struct kimage *kimage)
  */
 int machine_kexec_prepare(struct kimage *kimage)
 {
+	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_KEXEC)) {
+		pr_err("Can't kexec: blocked by active VMSA ops backend.\n");
+		return -EPERM;
+	}
+
 	/*
 	 * A new kernel runs from ordinary memory, outside the window, so the
 	 * confined secondaries could never run it. Only a crash kernel can
@@ -273,6 +286,11 @@ void machine_kexec(struct kimage *kimage)
 {
 	bool in_kexec_crash = (kimage == kexec_crash_image);
 	bool stuck_cpus = cpus_are_stuck_in_kernel();
+
+	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_KEXEC)) {
+		pr_err("Can't kexec: blocked by active VMSA ops backend.\n");
+		return;
+	}
 
 	if (in_kexec_crash && crash_needs_handoff()) {
 		crash_handoff(kimage);

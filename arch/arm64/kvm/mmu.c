@@ -24,6 +24,7 @@
 
 #include "trace.h"
 
+#ifdef CONFIG_KVM_ARM_NVHE
 static struct kvm_pgtable *hyp_pgtable;
 static DEFINE_MUTEX(kvm_hyp_pgd_mutex);
 
@@ -36,6 +37,9 @@ u32 __ro_after_init __hyp_va_bits;
 static unsigned long __ro_after_init io_map_base;
 
 #define KVM_PGT_FN(fn)		(!is_protected_kvm_enabled() ? fn : p ## fn)
+#else
+#define KVM_PGT_FN(fn)		fn
+#endif
 
 static phys_addr_t __stage2_range_addr_end(phys_addr_t addr, phys_addr_t end,
 					   phys_addr_t size)
@@ -259,10 +263,12 @@ static void kvm_host_get_page(void *addr)
 	get_page(virt_to_page(addr));
 }
 
+#ifdef CONFIG_KVM_ARM_NVHE
 static void kvm_host_put_page(void *addr)
 {
 	put_page(virt_to_page(addr));
 }
+#endif
 
 static void kvm_s2_put_page(void *addr)
 {
@@ -395,6 +401,7 @@ static void stage2_flush_vm(struct kvm *kvm)
 	srcu_read_unlock(&kvm->srcu, idx);
 }
 
+#ifdef CONFIG_KVM_ARM_NVHE
 /**
  * free_hyp_pgds - free Hyp-mode page tables
  */
@@ -785,6 +792,7 @@ int create_hyp_stack(phys_addr_t phys_addr, unsigned long *haddr)
 
 	return ret;
 }
+#endif /* CONFIG_KVM_ARM_NVHE */
 
 /**
  * create_hyp_io_mappings - Map IO into both kernel and HYP
@@ -812,8 +820,13 @@ int create_hyp_io_mappings(phys_addr_t phys_addr, size_t size,
 		return 0;
 	}
 
+#ifdef CONFIG_KVM_ARM_NVHE
 	ret = __create_hyp_private_mapping(phys_addr, size,
 					   &addr, PAGE_HYP_DEVICE);
+#else
+	addr = 0;
+	ret = -EOPNOTSUPP;
+#endif
 	if (ret) {
 		iounmap(*kaddr);
 		*kaddr = NULL;
@@ -825,6 +838,7 @@ int create_hyp_io_mappings(phys_addr_t phys_addr, size_t size,
 	return 0;
 }
 
+#ifdef CONFIG_KVM_ARM_NVHE
 /**
  * create_hyp_exec_mappings - Map an executable range into HYP
  * @phys_addr:	The physical start address which gets mapped
@@ -849,6 +863,7 @@ int create_hyp_exec_mappings(phys_addr_t phys_addr, size_t size,
 	*haddr = (void *)addr;
 	return 0;
 }
+#endif /* CONFIG_KVM_ARM_NVHE */
 
 static struct kvm_pgtable_mm_ops kvm_user_mm_ops = {
 	/* We shouldn't need any other callback to walk the PT */
@@ -1809,6 +1824,7 @@ struct kvm_s2_fault_vma_info {
 	bool		map_non_cacheable;
 };
 
+#ifdef CONFIG_KVM_ARM_NVHE
 static int pkvm_mem_abort(const struct kvm_s2_fault_desc *s2fd)
 {
 	unsigned int flags = FOLL_HWPOISON | FOLL_LONGTERM | FOLL_WRITE;
@@ -1877,6 +1893,12 @@ dec_account:
 	account_locked_vm(mm, 1, false);
 	return ret;
 }
+#else
+static int pkvm_mem_abort(const struct kvm_s2_fault_desc *s2fd)
+{
+	return -EOPNOTSUPP;
+}
+#endif /* CONFIG_KVM_ARM_NVHE */
 
 static short kvm_s2_resolve_vma_size(const struct kvm_s2_fault_desc *s2fd,
 				     struct kvm_s2_fault_vma_info *s2vi,
@@ -2579,6 +2601,7 @@ bool kvm_test_age_gfn(struct kvm *kvm, struct kvm_gfn_range *range)
 						   size, false);
 }
 
+#ifdef CONFIG_KVM_ARM_NVHE
 phys_addr_t kvm_mmu_get_httbr(void)
 {
 	return __pa(hyp_pgtable->pgd);
@@ -2675,6 +2698,7 @@ out_free_pgtable:
 out:
 	return err;
 }
+#endif /* CONFIG_KVM_ARM_NVHE */
 
 void kvm_arch_commit_memory_region(struct kvm *kvm,
 				   struct kvm_memory_slot *old,

@@ -17,6 +17,8 @@
 #include <linux/hex.h>
 #include <linux/init.h>
 #include <linux/irqflags.h>
+#include <linux/jump_label.h>
+#include <linux/kprobes.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -55,6 +57,7 @@ module_param(probe_selftest, bool, 0444);
 MODULE_PARM_DESC(probe_selftest, "Run hardware isolation selftest automatically during probe");
 
 struct gl2_ftpm_selftest {
+	bool fault_tests_skipped;
 	bool el2_read_code_blocked;
 	bool el2_read_state_blocked;
 	bool el2_write_state_blocked;
@@ -88,43 +91,108 @@ struct gl2_ftpm_priv {
 
 static struct gl2_ftpm_priv *gl2_ftpm_global;
 
-static noinline s64 gl2_genter(u64 x0, u64 x1, u64 x2, u64 x3)
+static DEFINE_STATIC_KEY_FALSE(apple_gl2_gxf_armed);
+static bool apple_gl2_gxf_armed_flag;
+static DEFINE_MUTEX(apple_gl2_map_lock);
+static struct vm_struct *apple_gl2_shared_area;
+static phys_addr_t apple_gl2_shared_phys;
+static unsigned long apple_gl2_shared_va;
+
+void apple_gl2_set_gxf_armed(void)
+{
+	WRITE_ONCE(apple_gl2_gxf_armed_flag, true);
+	static_branch_enable(&apple_gl2_gxf_armed);
+}
+
+bool apple_gl2_is_gxf_armed(void)
+{
+	return static_branch_unlikely(&apple_gl2_gxf_armed) ||
+	       unlikely(READ_ONCE(apple_gl2_gxf_armed_flag));
+}
+
+unsigned long apple_gl2_get_va_base(void)
+{
+	return READ_ONCE(apple_gl2_shared_va);
+}
+
+noinline struct apple_gl2_ret apple_gl2_genter(u64 x0, u64 x1, u64 x2,
+					       u64 x3, u64 x4, u64 x5)
 {
 	register u64 r0 asm("x0") = x0;
 	register u64 r1 asm("x1") = x1;
 	register u64 r2 asm("x2") = x2;
 	register u64 r3 asm("x3") = x3;
+	register u64 r4 asm("x4") = x4;
+	register u64 r5 asm("x5") = x5;
 
 	/*
-	 * The monitor clears x1-x18 on its way out. x18 is not ours to name as
-	 * clobbered when it holds the shadow call stack pointer, so keep it
-	 * here whatever it is used for.
+	 * The monitor returns status in x0, aux in x1, and zeroes x2-x18 on
+	 * its way out. x18 is not ours to name as clobbered when it holds the
+	 * shadow call stack pointer, so preserve it across genter.
 	 */
 	asm volatile(
 		"str x18, [sp, #-16]!\n"
 		".inst 0x00201420\n" /* genter */
 		"ldr x18, [sp], #16\n"
-		: "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3)
+		: "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3), "+r"(r4), "+r"(r5)
 		:
-		: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+		: "x6", "x7", "x8", "x9", "x10", "x11",
 		  "x12", "x13", "x14", "x15", "x16", "x17",
 		  "memory", "cc");
-	return (s64)r0;
+	return (struct apple_gl2_ret){ .rc = (s64)r0, .val = r1 };
 }
+NOKPROBE_SYMBOL(apple_gl2_genter);
 
-static s64 gl2_ftpm_call(u64 op, u64 arg0, u64 arg1, u64 arg2)
+noinline struct apple_gl2_ret apple_gl2_call(u64 op, u64 a0, u64 a1,
+					     u64 a2, u64 a3, u64 a4)
 {
+	struct apple_gl2_ret ret;
 	unsigned long flags;
-	s64 ret;
 
 	local_irq_save(flags);
+	if (static_branch_likely(&apple_gl2_gxf_armed) ||
+	    unlikely(READ_ONCE(apple_gl2_gxf_armed_flag))) {
+		ret = apple_gl2_genter(op, a0, a1, a2, a3, a4);
+		local_irq_restore(flags);
+		return ret;
+	}
 	write_sysreg_s(APPLE_GXF_EN, SYS_APPLE_GXF_CONFIG);
 	isb();
-	ret = gl2_genter(op, arg0, arg1, arg2);
+	ret = apple_gl2_genter(op, a0, a1, a2, a3, a4);
 	write_sysreg_s(0, SYS_APPLE_GXF_CONFIG);
 	isb();
 	local_irq_restore(flags);
 	return ret;
+}
+NOKPROBE_SYMBOL(apple_gl2_call);
+
+struct apple_gl2_ret apple_gl2_call_arm_cpu(u64 op, u64 arm_flags)
+{
+	struct apple_gl2_ret ret;
+	unsigned long flags;
+
+	local_irq_save(flags);
+	write_sysreg_s(APPLE_GXF_EN, SYS_APPLE_GXF_CONFIG);
+	isb();
+	ret = apple_gl2_genter(op, arm_flags, 0, 0, 0, 0);
+	if (ret.rc == 0) {
+		WRITE_ONCE(apple_gl2_gxf_armed_flag, true);
+	} else {
+		/* Failed before locking GXF; leave GXF disabled. */
+		write_sysreg_s(0, SYS_APPLE_GXF_CONFIG);
+		isb();
+	}
+	local_irq_restore(flags);
+
+	if (ret.rc == 0)
+		apple_gl2_set_gxf_armed();
+
+	return ret;
+}
+
+static s64 gl2_ftpm_call(u64 op, u64 arg0, u64 arg1, u64 arg2)
+{
+	return apple_gl2_call(op, arg0, arg1, arg2, 0, 0).rc;
 }
 
 struct gl2_map_ctx {
@@ -160,17 +228,144 @@ static int gl2_ftpm_map_pte(pte_t *ptep, unsigned long addr, void *data)
 	return 0;
 }
 
+int apple_gl2_map_carveout(phys_addr_t phys_base, unsigned long *va_out)
+{
+	const struct gl2_ftpm_ro_view *ro;
+	struct vm_struct *area;
+	struct gl2_map_ctx mctx;
+	unsigned long va_base;
+	u32 ro_magic = 0, ro_ver = 0;
+	int rc;
+
+	if (!IS_ALIGNED(phys_base, GL2_FTPM_PAGE_SIZE))
+		return -EINVAL;
+
+	guard(mutex)(&apple_gl2_map_lock);
+	if (apple_gl2_shared_area) {
+		if (apple_gl2_shared_phys != phys_base)
+			return -EBUSY;
+		if (va_out)
+			*va_out = apple_gl2_shared_va;
+		return 0;
+	}
+
+	/*
+	 * Use VM_IOREMAP (not VM_ALLOC) so vread_iter() / /proc/kcore treats
+	 * the GL2 carveout as an I/O hole instead of dereferencing guarded-only
+	 * CODE/STATE/STACKS pages, which would route to GXF_ABORT_EL1 once
+	 * GXF is armed and locked.
+	 */
+	area = get_vm_area(GL2_FTPM_TOTAL_SIZE, VM_IOREMAP);
+	if (!area)
+		return -ENOMEM;
+
+	va_base = (unsigned long)area->addr;
+	mctx.va_base = va_base;
+	mctx.phys_base = phys_base;
+
+	rc = apply_to_page_range(&init_mm, va_base, GL2_FTPM_TOTAL_SIZE,
+				 gl2_ftpm_map_pte, &mctx);
+	if (rc)
+		goto err_vm;
+
+	flush_cache_vmap(va_base, va_base + GL2_FTPM_TOTAL_SIZE);
+	flush_tlb_kernel_range(va_base, va_base + GL2_FTPM_TOTAL_SIZE);
+	asm volatile("ic ialluis; dsb ish; isb" ::: "memory");
+
+	ro = (const struct gl2_ftpm_ro_view *)(va_base + GL2_FTPM_RO_OFF);
+	if (copy_from_kernel_nofault(&ro_magic, &ro->magic, sizeof(ro_magic)) ||
+	    copy_from_kernel_nofault(&ro_ver, &ro->version, sizeof(ro_ver))) {
+		pr_err("apple-gl2: fault reading RO_VIEW at va=%p phys=%pa (sprr_cfg=%#llx kperm=%#llx)\n",
+		       ro, &phys_base,
+		       read_sysreg_s(SYS_APPLE_SPRR_CONFIG),
+		       read_sysreg_s(SYS_APPLE_SPRR_KERNEL));
+		rc = -EFAULT;
+		goto err_vm;
+	}
+	if (ro_magic != GL2_FTPM_RO_MAGIC || ro_ver != GL2_FTPM_ABI_VERSION) {
+		pr_err("apple-gl2: bad RO_VIEW header (magic=%#x ver=%u)\n",
+		       ro_magic, ro_ver);
+		rc = -ENODEV;
+		goto err_vm;
+	}
+
+	apple_gl2_shared_area = area;
+	apple_gl2_shared_phys = phys_base;
+	WRITE_ONCE(apple_gl2_shared_va, va_base);
+	if (va_out)
+		*va_out = va_base;
+	return 0;
+
+err_vm:
+	vunmap_range(va_base, va_base + GL2_FTPM_TOTAL_SIZE);
+	free_vm_area(area);
+	return rc;
+}
+
+int __init apple_gl2_setup_boot_cpu(u64 lock_mode)
+{
+	unsigned long va_base = apple_gl2_get_va_base();
+	unsigned int cpu = smp_processor_id();
+	struct apple_gl2_ret ret, ping;
+	unsigned long flags;
+	u64 stack_top;
+
+	if (!va_base || cpu >= GL2_FTPM_MAX_CPUS)
+		return -EINVAL;
+
+	stack_top = va_base + GL2_FTPM_STACKS_OFF +
+		    (u64)(cpu + 1) * GL2_FTPM_CPU_STACK_SIZE;
+
+	local_irq_save(flags);
+	write_sysreg_s(APPLE_GXF_EN, SYS_APPLE_GXF_CONFIG);
+	isb();
+	if (read_sysreg_s(SYS_APPLE_GXF_ENTER) != va_base + GL2_FTPM_ENTRY_OFF) {
+		write_sysreg_s(va_base + GL2_FTPM_SETUP_OFF, SYS_APPLE_GXF_ENTER);
+		isb();
+		ret = apple_gl2_genter(stack_top, lock_mode, 0, 0, 0, 0);
+	} else {
+		ret.rc = 0;
+	}
+	ping = ret.rc ? ret : apple_gl2_genter(GL2_FTPM_OP_PING, 0, 0, 0, 0, 0);
+	write_sysreg_s(0, SYS_APPLE_GXF_CONFIG);
+	isb();
+	local_irq_restore(flags);
+
+	if (ret.rc || ping.rc != GL2_FTPM_PING_MAGIC) {
+		pr_err("apple-gl2: boot CPU%u GL2 setup failed (rc=%lld ping=%#llx)\n",
+		       cpu, ret.rc, ping.rc);
+		return -EIO;
+	}
+	return 0;
+}
+
 static int gl2_ftpm_cpu_online(unsigned int cpu)
 {
 	struct gl2_ftpm_priv *priv = gl2_ftpm_global;
+	struct apple_gl2_ret ret, ping;
 	unsigned long flags;
 	u64 stack_top;
-	s64 rc, ping;
 
 	if (!priv)
 		return 0;
 	if (cpu >= GL2_FTPM_MAX_CPUS)
 		return -ERANGE;
+
+	/*
+	 * When the GL2 monitor has already armed every CPU (boot CPU in
+	 * early_initcall and secondaries in the bootloader reset path), GXF
+	 * is permanently enabled and locked: never write GXF_CONFIG/GXF_ENTER.
+	 */
+	if (apple_gl2_is_gxf_armed()) {
+		ping = apple_gl2_call(GL2_FTPM_OP_PING, 0, 0, 0, 0, 0);
+		if (ping.rc != GL2_FTPM_PING_MAGIC) {
+			dev_err(priv->dev,
+				"CPU%u armed GL2 ping failed (ping=%#llx)\n",
+				cpu, ping.rc);
+			return -EIO;
+		}
+		return 0;
+	}
 
 	stack_top = priv->va_base + GL2_FTPM_STACKS_OFF +
 		    (u64)(cpu + 1) * GL2_FTPM_CPU_STACK_SIZE;
@@ -181,18 +376,19 @@ static int gl2_ftpm_cpu_online(unsigned int cpu)
 	if (read_sysreg_s(SYS_APPLE_GXF_ENTER) != priv->va_base + GL2_FTPM_ENTRY_OFF) {
 		write_sysreg_s(priv->va_base + GL2_FTPM_SETUP_OFF, SYS_APPLE_GXF_ENTER);
 		isb();
-		rc = gl2_genter(stack_top, lock_sprr ? 1ULL : 0ULL, 0, 0);
+		ret = apple_gl2_genter(stack_top, lock_sprr ? 1ULL : 0ULL,
+				       0, 0, 0, 0);
 	} else {
-		rc = 0;
+		ret.rc = 0;
 	}
-	ping = rc ? rc : gl2_genter(GL2_FTPM_OP_PING, 0, 0, 0);
+	ping = ret.rc ? ret : apple_gl2_genter(GL2_FTPM_OP_PING, 0, 0, 0, 0, 0);
 	write_sysreg_s(0, SYS_APPLE_GXF_CONFIG);
 	isb();
 	local_irq_restore(flags);
 
-	if (rc || ping != GL2_FTPM_PING_MAGIC) {
+	if (ret.rc || ping.rc != GL2_FTPM_PING_MAGIC) {
 		dev_err(priv->dev, "CPU%u GL2 setup failed (rc=%lld ping=%#llx)\n",
-			cpu, rc, ping);
+			cpu, ret.rc, ping.rc);
 		return -EIO;
 	}
 	return 0;
@@ -204,22 +400,42 @@ static void gl2_ftpm_run_selftest(struct gl2_ftpm_priv *priv)
 	u64 tmp = 0xdeadbeefcafebabeULL;
 	u32 magic = 0;
 
-	st->el2_read_code_blocked =
-		copy_from_kernel_nofault(&tmp, (void *)(priv->va_base + GL2_FTPM_CODE_OFF),
-					 sizeof(tmp)) == -EFAULT;
-	st->el2_read_state_blocked =
-		copy_from_kernel_nofault(&tmp, (void *)(priv->va_base + GL2_FTPM_STATE_OFF),
-					 sizeof(tmp)) == -EFAULT;
-	st->el2_write_state_blocked =
-		copy_to_kernel_nofault((void *)(priv->va_base + GL2_FTPM_STATE_OFF),
-				       &tmp, sizeof(tmp)) == -EFAULT;
+	/*
+	 * Once GXF is enabled and locked, a normal-EL2 permission fault on any
+	 * page that GL2 can access (CODE, STATE, RO_VIEW write) is delivered
+	 * to GXF_ABORT_EL1 rather than the kernel's exception vectors, so the
+	 * kernel's extable fixup never runs. Skip the deliberate-fault probes
+	 * while armed and keep every non-faulting check.
+	 */
+	if (apple_gl2_is_gxf_armed()) {
+		st->fault_tests_skipped = true;
+		st->el2_read_code_blocked = false;
+		st->el2_read_state_blocked = false;
+		st->el2_write_state_blocked = false;
+		st->el2_write_ro_blocked = false;
+	} else {
+		st->fault_tests_skipped = false;
+		st->el2_read_code_blocked =
+			copy_from_kernel_nofault(&tmp,
+						 (void *)(priv->va_base + GL2_FTPM_CODE_OFF),
+						 sizeof(tmp)) == -EFAULT;
+		st->el2_read_state_blocked =
+			copy_from_kernel_nofault(&tmp,
+						 (void *)(priv->va_base + GL2_FTPM_STATE_OFF),
+						 sizeof(tmp)) == -EFAULT;
+		st->el2_write_state_blocked =
+			copy_to_kernel_nofault((void *)(priv->va_base + GL2_FTPM_STATE_OFF),
+					       &tmp, sizeof(tmp)) == -EFAULT;
+		st->el2_write_ro_blocked =
+			copy_to_kernel_nofault((void *)(priv->va_base + GL2_FTPM_RO_OFF),
+					       &magic, sizeof(magic)) == -EFAULT;
+	}
+
 	st->el2_read_ro_ok =
-		copy_from_kernel_nofault(&magic, (void *)(priv->va_base + GL2_FTPM_RO_OFF),
+		copy_from_kernel_nofault(&magic,
+					 (void *)(priv->va_base + GL2_FTPM_RO_OFF),
 					 sizeof(magic)) == 0 &&
 		magic == GL2_FTPM_RO_MAGIC;
-	st->el2_write_ro_blocked =
-		copy_to_kernel_nofault((void *)(priv->va_base + GL2_FTPM_RO_OFF),
-				       &magic, sizeof(magic)) == -EFAULT;
 	/* Only CPUs the hotplug callback set up have anywhere to genter to. */
 	st->gl2_ping_ok = gl2_ftpm_global == priv &&
 		gl2_ftpm_call(GL2_FTPM_OP_PING, 0, 0, 0) == GL2_FTPM_PING_MAGIC;
@@ -287,17 +503,22 @@ static ssize_t selftest_show(struct device *dev, struct device_attribute *attr,
 		"el2_read_ro_view:        %s (G:RW, N:RO)\n"
 		"el2_write_ro_blocked:    %s (G:RW, N:RO)\n"
 		"gl2_genter_ping:         %s (GL2T)\n"
-		"sprr_config:             %#llx (lock_cfg=%d lock_kperm=%d)\n"
+		"sprr_config:             %#llx (lock_cfg=%d lock_uperm=%d lock_kperm=%d)\n"
 		"gxf_config:              %#llx\n"
 		"ak_id:                   %*phN\n",
-		st->el2_read_code_blocked ? "PASS" : "FAIL",
-		st->el2_read_state_blocked ? "PASS" : "FAIL",
-		st->el2_write_state_blocked ? "PASS" : "FAIL",
+		st->fault_tests_skipped ? "SKIP (GXF armed)" :
+			(st->el2_read_code_blocked ? "PASS" : "FAIL"),
+		st->fault_tests_skipped ? "SKIP (GXF armed)" :
+			(st->el2_read_state_blocked ? "PASS" : "FAIL"),
+		st->fault_tests_skipped ? "SKIP (GXF armed)" :
+			(st->el2_write_state_blocked ? "PASS" : "FAIL"),
 		st->el2_read_ro_ok ? "PASS" : "FAIL",
-		st->el2_write_ro_blocked ? "PASS" : "FAIL",
+		st->fault_tests_skipped ? "SKIP (GXF armed)" :
+			(st->el2_write_ro_blocked ? "PASS" : "FAIL"),
 		st->gl2_ping_ok ? "PASS" : "FAIL",
 		st->sprr_config,
 		!!(st->sprr_config & APPLE_SPRR_LOCK_CONFIG),
+		!!(st->sprr_config & APPLE_SPRR_LOCK_UPERM),
 		!!(st->sprr_config & APPLE_SPRR_LOCK_KPERM),
 		st->gxf_config,
 		GL2_FTPM_SHA256_SIZE, priv->ro->ak_id);
@@ -572,64 +793,27 @@ static int gl2_ftpm_activate(struct gl2_ftpm_priv *priv)
 static int gl2_ftpm_map_region(struct gl2_ftpm_priv *priv)
 {
 	struct device *dev = priv->dev;
-	const struct gl2_ftpm_ro_view *ro;
-	struct gl2_map_ctx mctx;
-	u32 ro_magic = 0, ro_ver = 0;
+	unsigned long va_base;
 	int rc;
 
-	if (priv->area)
+	if (priv->ro)
 		return 0;
 
-	priv->area = get_vm_area(GL2_FTPM_TOTAL_SIZE, VM_ALLOC);
-	if (!priv->area)
-		return -ENOMEM;
-
-	priv->va_base = (unsigned long)priv->area->addr;
-	mctx.va_base = priv->va_base;
-	mctx.phys_base = priv->phys_base;
-
-	rc = apply_to_page_range(&init_mm, priv->va_base, GL2_FTPM_TOTAL_SIZE,
-				 gl2_ftpm_map_pte, &mctx);
+	rc = apple_gl2_map_carveout(priv->phys_base, &va_base);
 	if (rc)
-		goto err_vm;
+		return rc;
 
-	flush_cache_vmap(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
-	flush_tlb_kernel_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
-	asm volatile("ic ialluis; dsb ish; isb" ::: "memory");
-
-	ro = (const struct gl2_ftpm_ro_view *)(priv->va_base + GL2_FTPM_RO_OFF);
-
-	if (copy_from_kernel_nofault(&ro_magic, &ro->magic, sizeof(ro_magic)) ||
-	    copy_from_kernel_nofault(&ro_ver, &ro->version, sizeof(ro_ver))) {
-		dev_err(dev, "fault reading RO_VIEW at va=%p phys=%pa (sprr_cfg=%#llx kperm=%#llx)\n",
-			ro, &priv->phys_base,
-			read_sysreg_s(SYS_APPLE_SPRR_CONFIG),
-			read_sysreg_s(SYS_APPLE_SPRR_KERNEL));
-		rc = -EFAULT;
-		goto err_vm;
-	}
-	if (ro_magic != GL2_FTPM_RO_MAGIC || ro_ver != GL2_FTPM_ABI_VERSION) {
-		dev_err(dev, "bad RO_VIEW header (magic=%#x ver=%u)\n",
-			ro_magic, ro_ver);
-		rc = -ENODEV;
-		goto err_vm;
-	}
+	priv->va_base = va_base;
+	priv->area = apple_gl2_shared_area;
 
 	/* The lockless sysfs readers go by these: only a checked view. */
 	priv->mbox = (struct gl2_ftpm_mailbox *)(priv->va_base + GL2_FTPM_MBOX_OFF);
-	priv->ro = ro;
+	priv->ro = (const struct gl2_ftpm_ro_view *)(priv->va_base + GL2_FTPM_RO_OFF);
 
 	dev_info(dev, "GL2 fTPM mapped at va=%#lx phys=%pa (events=%u mask=%#x)\n",
 		 priv->va_base, &priv->phys_base,
 		 priv->ro->event_count, priv->ro->boot_measured_mask);
 	return 0;
-
-err_vm:
-	vunmap_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
-	free_vm_area(priv->area);
-	priv->area = NULL;
-	priv->va_base = 0;
-	return rc;
 }
 
 static ssize_t activate_store(struct device *dev, struct device_attribute *attr,
@@ -708,8 +892,17 @@ static int gl2_ftpm_probe(struct platform_device *pdev)
 		if (rc) {
 			priv->ro = NULL;
 			priv->mbox = NULL;
-			vunmap_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
-			free_vm_area(priv->area);
+			if (!apple_gl2_is_gxf_armed()) {
+				guard(mutex)(&apple_gl2_map_lock);
+				if (apple_gl2_shared_area) {
+					vunmap_range(apple_gl2_shared_va,
+						     apple_gl2_shared_va + GL2_FTPM_TOTAL_SIZE);
+					free_vm_area(apple_gl2_shared_area);
+					apple_gl2_shared_area = NULL;
+					apple_gl2_shared_phys = 0;
+					WRITE_ONCE(apple_gl2_shared_va, 0);
+				}
+			}
 			priv->area = NULL;
 			priv->va_base = 0;
 			return rc;
@@ -730,9 +923,16 @@ static void gl2_ftpm_remove(struct platform_device *pdev)
 		gl2_ftpm_global = NULL;
 		priv->active = false;
 	}
-	if (priv->area) {
-		vunmap_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
-		free_vm_area(priv->area);
+	if (priv->area && !apple_gl2_is_gxf_armed()) {
+		guard(mutex)(&apple_gl2_map_lock);
+		if (apple_gl2_shared_area) {
+			vunmap_range(apple_gl2_shared_va,
+				     apple_gl2_shared_va + GL2_FTPM_TOTAL_SIZE);
+			free_vm_area(apple_gl2_shared_area);
+			apple_gl2_shared_area = NULL;
+			apple_gl2_shared_phys = 0;
+			WRITE_ONCE(apple_gl2_shared_va, 0);
+		}
 		priv->area = NULL;
 	}
 }

@@ -18,7 +18,9 @@
 #include <asm/ctxr_execmem.h>
 #include <asm/efi.h>
 #include <asm/stacktrace.h>
+#include <asm/text-protect.h>
 #include <asm/vmap_stack.h>
+#include <asm/vmsa_ops.h>
 
 static bool region_is_misaligned(const efi_memory_desc_t *md)
 {
@@ -287,6 +289,60 @@ static bool __init sprr_efi_runtime_ok(void)
 	return true;
 }
 
+static int __init text_protect_efi_has_exec_pte(pte_t *ptep, unsigned long addr,
+						void *data)
+{
+	pteval_t val = pte_val(__ptep_get(ptep));
+	bool *has_exec = data;
+
+	if ((val & PTE_VALID) && !(val & PTE_PXN))
+		*has_exec = true;
+	return 0;
+}
+
+static bool __init text_protect_efi_runtime_ok(void)
+{
+	efi_memory_desc_t *md;
+
+	if (!arm64_text_protect_enabled())
+		return true;
+
+	for_each_efi_memory_desc(md) {
+		unsigned long start, end;
+		bool has_exec = false;
+		size_t size;
+		int err;
+
+		if (!(md->attribute & EFI_MEMORY_RUNTIME) ||
+		    (md->type != EFI_RUNTIME_SERVICES_CODE &&
+		     md->type != EFI_RUNTIME_SERVICES_DATA))
+			continue;
+
+		size = md->num_pages << EFI_PAGE_SHIFT;
+		start = md->virt_addr & PAGE_MASK;
+		end = PAGE_ALIGN(md->virt_addr + size);
+		err = apply_to_existing_page_range(&efi_mm, start, end - start,
+						   text_protect_efi_has_exec_pte,
+						   &has_exec);
+		if (err) {
+			pr_warn("arm64_text_protect: EFI runtime services disabled, cannot inspect PTEs (%d)\n",
+				err);
+			return false;
+		}
+		if (!has_exec)
+			continue;
+
+		err = arm64_text_protect_check_exec_phys(md->phys_addr, size);
+		if (err < 0) {
+			pr_warn("arm64_text_protect: EFI runtime services disabled (%d)\n",
+				err);
+			return false;
+		}
+	}
+
+	return true;
+}
+
 static int __init arm64_efi_rt_init(void)
 {
 	void *p;
@@ -294,7 +350,14 @@ static int __init arm64_efi_rt_init(void)
 	if (!efi_enabled(EFI_RUNTIME_SERVICES))
 		return 0;
 
-	if (!ctxr_exec_efi_runtime_ok() || !sprr_efi_runtime_ok()) {
+	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_EFI_RUNTIME)) {
+		pr_info("EFI runtime services disabled by active VMSA ops backend.\n");
+		clear_bit(EFI_RUNTIME_SERVICES, &efi.flags);
+		return 0;
+	}
+
+	if (!ctxr_exec_efi_runtime_ok() || !sprr_efi_runtime_ok() ||
+	    !text_protect_efi_runtime_ok()) {
 		clear_bit(EFI_RUNTIME_SERVICES, &efi.flags);
 		return 0;
 	}

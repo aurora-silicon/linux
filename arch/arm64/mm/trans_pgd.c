@@ -20,6 +20,7 @@
 #include <asm/trans_pgd.h>
 #include <asm/pgalloc.h>
 #include <asm/pgtable.h>
+#include <asm/text-protect.h>
 #include <linux/suspend.h>
 #include <linux/bug.h>
 #include <linux/mm.h>
@@ -31,6 +32,15 @@ static void *trans_alloc(struct trans_pgd_info *info)
 	return info->trans_alloc_page(info->trans_alloc_arg);
 }
 
+static void *trans_alloc_table(struct trans_pgd_info *info, int level)
+{
+	void *page = trans_alloc(info);
+
+	if (page)
+		arm64_pgtable_page_alloc(virt_to_phys(page), 0, level);
+	return page;
+}
+
 static int copy_pte(struct trans_pgd_info *info, pmd_t *dst_pmdp,
 		    pmd_t *src_pmdp, unsigned long start, unsigned long end)
 {
@@ -38,7 +48,7 @@ static int copy_pte(struct trans_pgd_info *info, pmd_t *dst_pmdp,
 	pte_t *dst_ptep;
 	unsigned long addr = start;
 
-	dst_ptep = trans_alloc(info);
+	dst_ptep = trans_alloc_table(info, ARM64_PGTABLE_LEVEL_L3);
 	if (!dst_ptep)
 		return -ENOMEM;
 	pmd_populate_kernel(NULL, dst_pmdp, dst_ptep);
@@ -65,7 +75,7 @@ static int copy_pmd(struct trans_pgd_info *info, pud_t *dst_pudp,
 	unsigned long addr = start;
 
 	if (pud_none(READ_ONCE(*dst_pudp))) {
-		dst_pmdp = trans_alloc(info);
+		dst_pmdp = trans_alloc_table(info, ARM64_PGTABLE_LEVEL_L2);
 		if (!dst_pmdp)
 			return -ENOMEM;
 		pud_populate(NULL, dst_pudp, dst_pmdp);
@@ -100,7 +110,7 @@ static int copy_pud(struct trans_pgd_info *info, p4d_t *dst_p4dp,
 	unsigned long addr = start;
 
 	if (p4d_none(READ_ONCE(*dst_p4dp))) {
-		dst_pudp = trans_alloc(info);
+		dst_pudp = trans_alloc_table(info, ARM64_PGTABLE_LEVEL_L1);
 		if (!dst_pudp)
 			return -ENOMEM;
 		p4d_populate(NULL, dst_p4dp, dst_pudp);
@@ -135,7 +145,7 @@ static int copy_p4d(struct trans_pgd_info *info, pgd_t *dst_pgdp,
 	unsigned long addr = start;
 
 	if (pgd_none(READ_ONCE(*dst_pgdp))) {
-		dst_p4dp = trans_alloc(info);
+		dst_p4dp = trans_alloc_table(info, ARM64_PGTABLE_LEVEL_L0);
 		if (!dst_p4dp)
 			return -ENOMEM;
 		pgd_populate(NULL, dst_pgdp, dst_p4dp);
@@ -186,7 +196,7 @@ int trans_pgd_create_copy(struct trans_pgd_info *info, pgd_t **dst_pgdp,
 			  unsigned long start, unsigned long end)
 {
 	int rc;
-	pgd_t *trans_pgd = trans_alloc(info);
+	pgd_t *trans_pgd = trans_alloc_table(info, arm64_pgtable_root_level());
 
 	if (!trans_pgd) {
 		pr_err("Failed to allocate memory for temporary page tables.\n");
@@ -218,13 +228,17 @@ int trans_pgd_idmap_page(struct trans_pgd_info *info, phys_addr_t *trans_ttbr0,
 	int max_msb = (dst_addr & GENMASK(52, 48)) ? 51 : 47;
 	int bits_mapped = PAGE_SHIFT - 4;
 	unsigned long level_mask, prev_level_entry, *levels[4];
-	int this_level, index, level_lsb, level_msb;
+	int this_level, index, level_lsb, level_msb, ret;
+
+	ret = arm64_text_protect_prepare_exec((unsigned long)page, PAGE_SIZE);
+	if (ret < 0)
+		return ret;
 
 	dst_addr &= PAGE_MASK;
 	prev_level_entry = pte_val(pfn_pte(pfn, PAGE_KERNEL_ROX));
 
 	for (this_level = 3; this_level >= 0; this_level--) {
-		levels[this_level] = trans_alloc(info);
+		levels[this_level] = trans_alloc_table(info, this_level);
 		if (!levels[this_level])
 			return -ENOMEM;
 
@@ -233,7 +247,8 @@ int trans_pgd_idmap_page(struct trans_pgd_info *info, phys_addr_t *trans_ttbr0,
 		level_mask = GENMASK_ULL(level_msb, level_lsb);
 
 		index = (dst_addr & level_mask) >> level_lsb;
-		*(levels[this_level] + index) = prev_level_entry;
+		arm64_pgtable_write((ptval_t *)(levels[this_level] + index),
+				    prev_level_entry, this_level);
 
 		pfn = virt_to_pfn(levels[this_level]);
 		prev_level_entry = pte_val(pfn_pte(pfn,

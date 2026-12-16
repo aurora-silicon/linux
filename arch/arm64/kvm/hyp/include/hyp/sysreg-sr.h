@@ -243,13 +243,15 @@ static inline void __sysreg_save_el2_return_state(struct kvm_cpu_context *ctxt)
 		ctxt_sys_reg(ctxt, VDISR_EL2) = read_sysreg_s(SYS_VDISR_EL2);
 }
 
-static inline void __sysreg_restore_common_state(struct kvm_cpu_context *ctxt)
+static inline int __sysreg_restore_common_state(struct kvm_cpu_context *ctxt)
 {
 	write_sysreg(*ctxt_mdscr_el1(ctxt),  mdscr_el1);
 
 	// POR_EL0 can affect uaccess, so must be saved/restored early.
 	if (ctxt_has_s1poe(ctxt))
-		write_sysreg_s(ctxt_sys_reg(ctxt, POR_EL0),	SYS_POR_EL0);
+		return kvm_hyp_mon_write_por_el0(ctxt_sys_reg(ctxt, POR_EL0));
+
+	return 0;
 }
 
 static inline void __sysreg_restore_user_state(struct kvm_cpu_context *ctxt)

@@ -17,6 +17,7 @@
 #include <asm/mmu_context.h>
 #include <asm/smp.h>
 #include <asm/tlbflush.h>
+#include <asm/vmsa_ops.h>
 
 static u32 asid_bits;
 static DEFINE_RAW_SPINLOCK(cpu_asid_lock);
@@ -31,6 +32,7 @@ static cpumask_t tlb_flush_pending;
 static unsigned long max_pinned_asids;
 static unsigned long nr_pinned_asids;
 static unsigned long *pinned_asid_map;
+static u32 asid_cur_idx = 1;
 
 #define ASID_MASK		(~GENMASK(asid_bits - 1, 0))
 #define ASID_FIRST_VERSION	(1UL << 16)
@@ -80,6 +82,39 @@ static const struct kernel_param_ops user4k_asid_generation_ops = {
 };
 module_param_cb(user4k_asid_generation, &user4k_asid_generation_ops, NULL, 0444);
 MODULE_PARM_DESC(user4k_asid_generation, "Current ASID generation for mixed-granule VM tests");
+#endif
+
+#ifdef CONFIG_ARM64_VMSA_OPS_DEBUG
+/*
+ * Debug-only starting search cursor for the ASID allocator, e.g.
+ * arm64.vmsa_asid_cursor=65520 to exercise rollover past a backend-reserved
+ * ASID without creating 65k processes.
+ */
+static unsigned int vmsa_asid_start_cursor;
+
+static int __init vmsa_asid_cursor_setup(char *str)
+{
+	unsigned int val;
+
+	if (kstrtouint(str, 0, &val) || !val)
+		return -EINVAL;
+	vmsa_asid_start_cursor = val;
+	return 0;
+}
+early_param("arm64.vmsa_asid_cursor", vmsa_asid_cursor_setup);
+
+static int vmsa_asid_generation_get(char *buffer, const struct kernel_param *kp)
+{
+	return sysfs_emit(buffer, "%llu\n",
+			  (unsigned long long)atomic64_read(&asid_generation));
+}
+
+static const struct kernel_param_ops vmsa_asid_generation_ops = {
+	.get = vmsa_asid_generation_get,
+};
+module_param_cb(vmsa_asid_generation, &vmsa_asid_generation_ops, NULL, 0444);
+MODULE_PARM_DESC(vmsa_asid_generation,
+		 "Current ASID generation for VMSA backend rollover tests");
 #endif
 
 /* Get the ASIDBits supported by the current CPU */
@@ -132,6 +167,25 @@ static void set_kpti_asid_bits(unsigned long *map)
 	memset(map, 0xaa, len);
 }
 
+static void mark_backend_reserved_asid(unsigned long *map, bool kpti)
+{
+	unsigned int reserved = arm64_vmsa_reserved_asid();
+
+	if (!reserved || reserved >= NUM_USER_ASIDS)
+		return;
+
+	if (kpti) {
+		/*
+		 * KPTI allocates even/odd (kernel/user) pairs; reserve both
+		 * halves so neither the kernel nor user ASID matches @reserved.
+		 */
+		__set_bit(reserved & ~1UL, map);
+		__set_bit(reserved | 1UL, map);
+	} else {
+		__set_bit(reserved, map);
+	}
+}
+
 static void set_reserved_asid_bits(void)
 {
 	if (pinned_asid_map)
@@ -140,6 +194,8 @@ static void set_reserved_asid_bits(void)
 		set_kpti_asid_bits(asid_map);
 	else
 		bitmap_clear(asid_map, 0, NUM_USER_ASIDS);
+
+	mark_backend_reserved_asid(asid_map, arm64_kernel_unmapped_at_el0());
 }
 
 #define asid_gen_match(asid) \
@@ -175,6 +231,42 @@ static void flush_context(void)
 	cpumask_setall(&tlb_flush_pending);
 }
 
+#ifdef CONFIG_ARM64_VMSA_OPS
+void arm64_asid_sync_reserved(void)
+{
+	unsigned long flags;
+	unsigned int reserved;
+	bool kpti;
+	bool conflict = false;
+
+	raw_spin_lock_irqsave(&cpu_asid_lock, flags);
+	if (!asid_map)
+		goto out_unlock;
+
+	reserved = arm64_vmsa_reserved_asid();
+	kpti = system_capabilities_finalized() ?
+	       arm64_kernel_unmapped_at_el0() :
+	       IS_ENABLED(CONFIG_UNMAP_KERNEL_AT_EL0);
+
+	if (reserved && reserved < NUM_USER_ASIDS) {
+		if (kpti)
+			conflict = test_bit(reserved & ~1UL, asid_map);
+		else
+			conflict = test_bit(reserved, asid_map);
+	}
+
+	if (conflict) {
+		atomic64_add_return_relaxed(ASID_FIRST_VERSION,
+					    &asid_generation);
+		flush_context();
+	} else {
+		mark_backend_reserved_asid(asid_map, kpti);
+	}
+out_unlock:
+	raw_spin_unlock_irqrestore(&cpu_asid_lock, flags);
+}
+#endif
+
 static bool check_update_reserved_asid(u64 asid, u64 newasid)
 {
 	int cpu;
@@ -201,7 +293,6 @@ static bool check_update_reserved_asid(u64 asid, u64 newasid)
 
 static u64 new_context(struct mm_struct *mm)
 {
-	static u32 cur_idx = 1;
 	u64 asid = atomic64_read(&mm->context.id);
 	u64 generation = atomic64_read(&asid_generation);
 
@@ -238,7 +329,7 @@ static u64 new_context(struct mm_struct *mm)
 	 * a reserved TTBR0 for the init_mm and we allocate ASIDs in even/odd
 	 * pairs.
 	 */
-	asid = find_next_zero_bit(asid_map, NUM_USER_ASIDS, cur_idx);
+	asid = find_next_zero_bit(asid_map, NUM_USER_ASIDS, asid_cur_idx);
 	if (asid != NUM_USER_ASIDS)
 		goto set_asid;
 
@@ -252,7 +343,7 @@ static u64 new_context(struct mm_struct *mm)
 
 set_asid:
 	__set_bit(asid, asid_map);
-	cur_idx = asid;
+	asid_cur_idx = asid;
 	return asid2ctxid(asid, generation);
 }
 
@@ -262,7 +353,7 @@ void check_and_switch_context(struct mm_struct *mm)
 	unsigned int cpu;
 	u64 asid, old_active_asid;
 
-	if (system_supports_cnp())
+	if (system_supports_cnp() && arm64_vmsa_user_cnp_allowed())
 		cpu_set_reserved_ttbr0();
 
 	asid = atomic64_read(&mm->context.id);
@@ -399,13 +490,39 @@ asmlinkage void post_ttbr_update_workaround(void)
 
 void cpu_do_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm)
 {
-	unsigned long ttbr1 = read_sysreg(ttbr1_el1);
+	unsigned long ttbr0, ttbr1;
 	unsigned long asid = ASID(mm);
-	unsigned long ttbr0 = phys_to_ttbr(pgd_phys);
+	unsigned long tg0 = 0;
+
+	if (unlikely(cpu_mm_tg0_mismatch(mm, &tg0))) {
+		if (vmsa_try_switch_user_root_tcr(pgd_phys, asid,
+						  system_supports_cnp() && asid,
+						  TCR_EL1_TG0_MASK, tg0)) {
+			post_ttbr_update_workaround();
+			return;
+		}
+		cpu_set_mm_tg0(mm);
+	} else if (vmsa_try_switch_user_root(pgd_phys, asid,
+					     system_supports_cnp() && asid)) {
+		post_ttbr_update_workaround();
+		return;
+	}
+
+	ttbr0 = phys_to_ttbr(pgd_phys);
 
 	/* Skip CNP for the reserved ASID */
 	if (system_supports_cnp() && asid)
 		ttbr0 |= TTBRx_EL1_CnP;
+
+	if (arm64_asid_in_ttbr0()) {
+		ttbr0 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
+		write_sysreg(ttbr0, ttbr0_el1);
+		isb();
+		post_ttbr_update_workaround();
+		return;
+	}
+
+	ttbr1 = read_sysreg(ttbr1_el1);
 
 	/* SW PAN needs a copy of the ASID in TTBR0 for entry */
 	if (IS_ENABLED(CONFIG_ARM64_SW_TTBR0_PAN))
@@ -416,7 +533,6 @@ void cpu_do_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm)
 	ttbr1 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
 
 	cpu_set_reserved_ttbr0_nosync();
-	cpu_set_mm_tg0(mm);
 	write_sysreg(ttbr1, ttbr1_el1);
 	write_sysreg(ttbr0, ttbr0_el1);
 	isb();
@@ -426,19 +542,31 @@ void cpu_do_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm)
 static int asids_update_limit(void)
 {
 	unsigned long num_available_asids = NUM_USER_ASIDS;
+	unsigned int reserved = arm64_vmsa_reserved_asid();
+	bool kpti = arm64_kernel_unmapped_at_el0();
 
-	if (arm64_kernel_unmapped_at_el0()) {
+	if (kpti) {
 		num_available_asids /= 2;
 		if (pinned_asid_map)
 			set_kpti_asid_bits(pinned_asid_map);
+	}
+	if (reserved && reserved < NUM_USER_ASIDS) {
+		num_available_asids--;
+		WARN_ON(!test_bit(reserved, asid_map));
+		if (kpti)
+			WARN_ON(!test_bit(reserved & ~1UL, asid_map));
 	}
 	/*
 	 * Expect allocation after rollover to fail if we don't have at least
 	 * one more ASID than CPUs. ASID #0 is reserved for init_mm.
 	 */
 	WARN_ON(num_available_asids - 1 <= num_possible_cpus());
-	pr_info("ASID allocator initialised with %lu entries\n",
-		num_available_asids);
+	if (reserved && reserved < NUM_USER_ASIDS)
+		pr_info("ASID allocator initialised with %lu entries (reserved ASID %u)\n",
+			num_available_asids, reserved);
+	else
+		pr_info("ASID allocator initialised with %lu entries\n",
+			num_available_asids);
 
 	/*
 	 * There must always be an ASID available after rollover. Ensure that,
@@ -475,6 +603,16 @@ static int asids_init(void)
 	 */
 	if (IS_ENABLED(CONFIG_UNMAP_KERNEL_AT_EL0))
 		set_kpti_asid_bits(asid_map);
+	mark_backend_reserved_asid(asid_map,
+				   IS_ENABLED(CONFIG_UNMAP_KERNEL_AT_EL0));
+#ifdef CONFIG_ARM64_VMSA_OPS_DEBUG
+	if (vmsa_asid_start_cursor &&
+	    vmsa_asid_start_cursor < NUM_USER_ASIDS) {
+		asid_cur_idx = vmsa_asid_start_cursor;
+		pr_info("ASID allocator: starting search cursor at %u\n",
+			asid_cur_idx);
+	}
+#endif
 	return 0;
 }
 early_initcall(asids_init);

@@ -8,6 +8,7 @@
 #ifndef __ASM_PGALLOC_H
 #define __ASM_PGALLOC_H
 
+#include <asm/pgtable-hooks.h>
 #include <asm/pgtable-hwdef.h>
 #include <asm/processor.h>
 #include <asm/cacheflush.h>
@@ -38,7 +39,8 @@ static inline void pud_populate(struct mm_struct *mm, pud_t *pudp, pmd_t *pmdp)
 {
 	pudval_t pudval = PUD_TYPE_TABLE | PUD_TABLE_AF;
 
-	pudval |= (mm == &init_mm) ? PUD_TABLE_UXN : PUD_TABLE_PXN;
+	if (!arm64_pgtable_no_table_attrs())
+		pudval |= (mm == &init_mm) ? PUD_TABLE_UXN : PUD_TABLE_PXN;
 #ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
 	if (arm64_mm_alt_granule(mm)) {
 		set_pud(pudp, __pud(__pa(pmdp) | pudval));
@@ -66,7 +68,8 @@ static inline void p4d_populate(struct mm_struct *mm, p4d_t *p4dp, pud_t *pudp)
 {
 	p4dval_t p4dval = P4D_TYPE_TABLE | P4D_TABLE_AF;
 
-	p4dval |= (mm == &init_mm) ? P4D_TABLE_UXN : P4D_TABLE_PXN;
+	if (!arm64_pgtable_no_table_attrs())
+		p4dval |= (mm == &init_mm) ? P4D_TABLE_UXN : P4D_TABLE_PXN;
 #ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
 	if (arm64_mm_alt_granule(mm)) {
 		set_p4d(p4dp, __p4d(__pa(pudp) | p4dval));
@@ -105,7 +108,8 @@ static inline void pgd_populate(struct mm_struct *mm, pgd_t *pgdp, p4d_t *p4dp)
 {
 	pgdval_t pgdval = PGD_TYPE_TABLE | PGD_TABLE_AF;
 
-	pgdval |= (mm == &init_mm) ? PGD_TABLE_UXN : PGD_TABLE_PXN;
+	if (!arm64_pgtable_no_table_attrs())
+		pgdval |= (mm == &init_mm) ? PGD_TABLE_UXN : PGD_TABLE_PXN;
 	__pgd_populate(pgdp, __pa(p4dp), pgdval);
 }
 
@@ -126,32 +130,48 @@ static inline void __pmd_populate(pmd_t *pmdp, phys_addr_t ptep,
 }
 
 /*
- * Populate the pmdp entry with a pointer to the pte.  This pmd is part
- * of the mm address space.
+ * Construct or populate a PMD table entry pointing to a level-3 PTE table.
  */
+static inline pmd_t
+pmd_mktable_kernel(struct mm_struct *mm, pte_t *ptep)
+{
+	pmdval_t pmdval = PMD_TYPE_TABLE | PMD_TABLE_AF;
+
+	VM_BUG_ON(mm && mm != &init_mm);
+	if (!arm64_pgtable_no_table_attrs())
+		pmdval |= PMD_TABLE_UXN;
+	return __pmd(__phys_to_pmd_val(__pa(ptep)) | pmdval);
+}
+#define pmd_mktable_kernel pmd_mktable_kernel
+
 static inline void
 pmd_populate_kernel(struct mm_struct *mm, pmd_t *pmdp, pte_t *ptep)
 {
-	VM_BUG_ON(mm && mm != &init_mm);
-	__pmd_populate(pmdp, __pa(ptep),
-		       PMD_TYPE_TABLE | PMD_TABLE_AF | PMD_TABLE_UXN);
+	set_pmd(pmdp, pmd_mktable_kernel(mm, ptep));
 }
+
+static inline pmd_t
+pmd_mktable(struct mm_struct *mm, pgtable_t ptep)
+{
+	pmdval_t pmdval = PMD_TYPE_TABLE | PMD_TABLE_AF;
+
+	VM_BUG_ON(mm == &init_mm);
+	if (!arm64_pgtable_no_table_attrs())
+		pmdval |= PMD_TABLE_PXN;
+#ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
+	if (arm64_mm_alt_granule(mm))
+		return __pmd(__pa(ptep) | pmdval);
+	return __pmd(__phys_to_pmd_val(__pa(ptep)) | pmdval);
+#else
+	return __pmd(__phys_to_pmd_val(page_to_phys(ptep)) | pmdval);
+#endif
+}
+#define pmd_mktable pmd_mktable
 
 static inline void
 pmd_populate(struct mm_struct *mm, pmd_t *pmdp, pgtable_t ptep)
 {
-	VM_BUG_ON(mm == &init_mm);
-#ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
-	if (arm64_mm_alt_granule(mm)) {
-		set_pmd(pmdp, __pmd(__pa(ptep) | PMD_TYPE_TABLE |
-				    PMD_TABLE_AF | PMD_TABLE_PXN));
-		return;
-	}
-	__pmd_populate(pmdp, __pa(ptep),
-#else
-	__pmd_populate(pmdp, page_to_phys(ptep),
-#endif
-		       PMD_TYPE_TABLE | PMD_TABLE_AF | PMD_TABLE_PXN);
+	set_pmd(pmdp, pmd_mktable(mm, ptep));
 }
 
 #endif

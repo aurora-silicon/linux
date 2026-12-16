@@ -5,6 +5,7 @@
 #include <linux/types.h>
 #include <linux/sizes.h>
 
+#include <asm/cpufeature.h>
 #include <asm/memory.h>
 #include <asm/pgalloc.h>
 #include <asm/pgtable.h>
@@ -34,6 +35,12 @@ void __init map_range(phys_addr_t *pte, u64 start, u64 end, phys_addr_t pa,
 	ptval_t protval = pgprot_val(prot) & ~PTE_TYPE_MASK;
 	int lshift = (3 - level) * PTDESC_TABLE_SHIFT;
 	u64 lmask = (PAGE_SIZE << lshift) - 1;
+	ptval_t tableprot = PMD_TYPE_TABLE;
+
+	if (!arm64_test_sw_feature_override(ARM64_SW_FEATURE_OVERRIDE_NO_TABLE_ATTRS))
+		tableprot |= PMD_TABLE_UXN;
+	if (arm64_test_sw_feature_override(ARM64_SW_FEATURE_OVERRIDE_NO_CONT_PTE))
+		may_use_cont = false;
 
 	start	&= PAGE_MASK;
 	pa	&= PAGE_MASK;
@@ -58,7 +65,7 @@ void __init map_range(phys_addr_t *pte, u64 start, u64 end, phys_addr_t pa,
 			 */
 			if (pte_none(*tbl)) {
 				*tbl = __pte(__phys_to_pte_val(*pte) |
-					     PMD_TYPE_TABLE | PMD_TABLE_UXN);
+					     tableprot);
 				*pte += PTRS_PER_PTE * sizeof(pte_t);
 			}
 			map_range(pte, start, next, pa, prot, level + 1,

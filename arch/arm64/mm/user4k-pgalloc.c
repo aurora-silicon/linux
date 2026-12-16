@@ -199,8 +199,20 @@ out:
 	/* Clear only recycled slots that are actually allocated again. The issued
 	 * reference excludes other allocators and keeps this owner alive here.
 	 */
-	if (table && zero)
-		memset(table, 0, 1UL << shift);
+	if (table && zero) {
+		if (arm64_pgtable_write_hooks_enabled()) {
+			int hook_level =
+				level == USER4K_PT_PTE ? ARM64_PGTABLE_LEVEL_L3 :
+				level == USER4K_PT_PMD ? ARM64_PGTABLE_LEVEL_L2 :
+							 ARM64_PGTABLE_LEVEL_L1;
+			ptval_t *slots = table;
+			unsigned int n = (1UL << shift) / sizeof(*slots);
+
+			__arm64_pgtable_write_range(slots, 0, 0, n, hook_level);
+		} else {
+			memset(table, 0, 1UL << shift);
+		}
+	}
 	return table;
 }
 

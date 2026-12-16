@@ -631,11 +631,8 @@ struct mmu_config {
 	u64	tcr2;
 	u64	pir;
 	u64	pire0;
-	u64	por_el0;
 	u64	por_el1;
 	u64	sctlr;
-	u64	vttbr;
-	u64	vtcr;
 };
 
 static void __mmu_config_save(struct mmu_config *config)
@@ -650,24 +647,14 @@ static void __mmu_config_save(struct mmu_config *config)
 			config->pir	= read_sysreg_el1(SYS_PIR);
 			config->pire0	= read_sysreg_el1(SYS_PIRE0);
 		}
-		if (system_supports_poe()) {
+		if (system_supports_poe())
 			config->por_el1	= read_sysreg_el1(SYS_POR);
-			config->por_el0	= read_sysreg_s(SYS_POR_EL0);
-		}
 	}
 	config->sctlr	= read_sysreg_el1(SYS_SCTLR);
-	config->vttbr	= read_sysreg(vttbr_el2);
-	config->vtcr	= read_sysreg(vtcr_el2);
 }
 
 static void __mmu_config_restore(struct mmu_config *config)
 {
-	/*
-	 * ARM errata 1165522 and 1530923 require TGE to be 1 before
-	 * we update the guest state.
-	 */
-	asm(ALTERNATIVE("nop", "isb", ARM64_WORKAROUND_SPECULATIVE_AT));
-
 	write_sysreg_el1(config->ttbr0,	SYS_TTBR0);
 	write_sysreg_el1(config->ttbr1,	SYS_TTBR1);
 	write_sysreg_el1(config->tcr,	SYS_TCR);
@@ -678,36 +665,10 @@ static void __mmu_config_restore(struct mmu_config *config)
 			write_sysreg_el1(config->pir, SYS_PIR);
 			write_sysreg_el1(config->pire0, SYS_PIRE0);
 		}
-		if (system_supports_poe()) {
+		if (system_supports_poe())
 			write_sysreg_el1(config->por_el1, SYS_POR);
-			write_sysreg_s(config->por_el0, SYS_POR_EL0);
-		}
 	}
 	write_sysreg_el1(config->sctlr,	SYS_SCTLR);
-	write_sysreg(config->vttbr,	vttbr_el2);
-	write_sysreg(config->vtcr,	vtcr_el2);
-}
-
-static bool at_s1e1p_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
-{
-	u64 host_pan;
-	bool fail;
-
-	host_pan = read_sysreg_s(SYS_PSTATE_PAN);
-	write_sysreg_s(*vcpu_cpsr(vcpu) & PSTATE_PAN, SYS_PSTATE_PAN);
-
-	switch (op) {
-	case OP_AT_S1E1RP:
-		fail = __kvm_at(OP_AT_S1E1RP, vaddr);
-		break;
-	case OP_AT_S1E1WP:
-		fail = __kvm_at(OP_AT_S1E1WP, vaddr);
-		break;
-	}
-
-	write_sysreg_s(host_pan, SYS_PSTATE_PAN);
-
-	return fail;
 }
 
 #define MEMATTR(ic, oc)		(MEMATTR_##oc << 4 | MEMATTR_##ic)
@@ -1393,14 +1354,21 @@ compute_par:
  * path did not succeed, *unless* it indicates a S1 permission or
  * access fault.
  */
-static u64 __kvm_at_s1e01_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
+static int __kvm_at_s1e01_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr,
+			       u64 *par_out)
 {
+	struct kvm_hyp_at_req req = {
+		.op		= op,
+		.vaddr		= vaddr,
+		.hcr		= vcpu->arch.hcr_el2,
+		.restore_hcr	= HCR_HOST_VHE_FLAGS,
+		.pstate_pan	= *vcpu_cpsr(vcpu) & PSTATE_PAN,
+	};
 	struct mmu_config config;
 	struct kvm_s2_mmu *mmu;
-	bool fail, mmu_cs;
-	u64 par;
-
-	par = SYS_PAR_EL1_F;
+	bool mmu_cs;
+	u64 par = SYS_PAR_EL1_F;
+	int ret;
 
 	/*
 	 * We've trapped, so everything is live on the CPU. As we will
@@ -1428,8 +1396,10 @@ static u64 __kvm_at_s1e01_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 	 * happens, admit defeat immediately and use the SW (slow) path.
 	 */
 	mmu = lookup_s2_mmu(vcpu);
-	if (!mmu)
-		return par;
+	if (!mmu) {
+		*par_out = par;
+		return 0;
+	}
 
 	__mmu_config_save(&config);
 
@@ -1445,52 +1415,24 @@ static u64 __kvm_at_s1e01_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 		}
 		if (kvm_has_s1poe(vcpu->kvm)) {
 			write_sysreg_el1(vcpu_read_sys_reg(vcpu, POR_EL1), SYS_POR);
-			write_sysreg_s(vcpu_read_sys_reg(vcpu, POR_EL0), SYS_POR_EL0);
+			req.switch_por_el0 = true;
+			req.por_el0 = vcpu_read_sys_reg(vcpu, POR_EL0);
 		}
 	}
 	write_sysreg_el1(vcpu_read_sys_reg(vcpu, SCTLR_EL1),	SYS_SCTLR);
-	__load_stage2(mmu);
+	req.switch_s2 = true;
+	req.vtcr = mmu->vtcr;
+	req.vttbr = kvm_get_vttbr(mmu);
 
 skip_mmu_switch:
 	/* Temporarily switch back to guest context */
-	write_sysreg_hcr(vcpu->arch.hcr_el2);
-	isb();
-
-	switch (op) {
-	case OP_AT_S1E1RP:
-	case OP_AT_S1E1WP:
-		fail = at_s1e1p_fast(vcpu, op, vaddr);
-		break;
-	case OP_AT_S1E1R:
-		fail = __kvm_at(OP_AT_S1E1R, vaddr);
-		break;
-	case OP_AT_S1E1W:
-		fail = __kvm_at(OP_AT_S1E1W, vaddr);
-		break;
-	case OP_AT_S1E0R:
-		fail = __kvm_at(OP_AT_S1E0R, vaddr);
-		break;
-	case OP_AT_S1E0W:
-		fail = __kvm_at(OP_AT_S1E0W, vaddr);
-		break;
-	case OP_AT_S1E1A:
-		fail = __kvm_at(OP_AT_S1E1A, vaddr);
-		break;
-	default:
-		WARN_ON_ONCE(1);
-		fail = true;
-		break;
-	}
-
-	if (!fail)
-		par = read_sysreg_par();
-
-	write_sysreg_hcr(HCR_HOST_VHE_FLAGS);
+	ret = kvm_hyp_mon_at_exec(&req, &par);
 
 	if (mmu_cs)
 		__mmu_config_restore(&config);
 
-	return par;
+	*par_out = par;
+	return ret;
 }
 
 static bool par_check_s1_perm_fault(u64 par)
@@ -1511,8 +1453,14 @@ static bool par_check_s1_access_fault(u64 par)
 
 int __kvm_at_s1e01(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 {
-	u64 par = __kvm_at_s1e01_fast(vcpu, op, vaddr);
+	u64 par = SYS_PAR_EL1_F;
 	int ret;
+
+	ret = __kvm_at_s1e01_fast(vcpu, op, vaddr, &par);
+	if (unlikely(ret < 0)) {
+		kvm_hyp_mon_fail_vm(vcpu->kvm);
+		return ret;
+	}
 
 	/*
 	 * If PAR_EL1 reports that AT failed on a S1 permission or access
@@ -1536,16 +1484,19 @@ int __kvm_at_s1e01(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 
 int __kvm_at_s1e2(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 {
-	u64 par;
-	int ret;
+	u64 par = SYS_PAR_EL1_F;
+	int ret = 0;
 
 	/*
 	 * We've trapped, so everything is live on the CPU. As we will be
 	 * switching context behind everybody's back, disable interrupts...
 	 */
 	scoped_guard(write_lock_irqsave, &vcpu->kvm->mmu_lock) {
+		struct kvm_hyp_at_req req = {
+			.vaddr		= vaddr,
+			.restore_isb	= true,
+		};
 		u64 val, hcr;
-		bool fail;
 
 		val = hcr = read_sysreg(hcr_el2);
 		val &= ~HCR_TGE;
@@ -1554,31 +1505,32 @@ int __kvm_at_s1e2(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 		if (!vcpu_el2_e2h_is_set(vcpu))
 			val |= HCR_NV | HCR_NV1;
 
-		write_sysreg_hcr(val);
-		isb();
-
-		par = SYS_PAR_EL1_F;
+		req.hcr = val;
+		req.restore_hcr = hcr;
 
 		switch (op) {
 		case OP_AT_S1E2R:
-			fail = __kvm_at(OP_AT_S1E1R, vaddr);
+			req.op = OP_AT_S1E1R;
+			ret = kvm_hyp_mon_at_exec(&req, &par);
 			break;
 		case OP_AT_S1E2W:
-			fail = __kvm_at(OP_AT_S1E1W, vaddr);
+			req.op = OP_AT_S1E1W;
+			ret = kvm_hyp_mon_at_exec(&req, &par);
 			break;
 		case OP_AT_S1E2A:
-			fail = __kvm_at(OP_AT_S1E1A, vaddr);
+			req.op = OP_AT_S1E1A;
+			ret = kvm_hyp_mon_at_exec(&req, &par);
 			break;
 		default:
 			WARN_ON_ONCE(1);
-			fail = true;
+			par = SYS_PAR_EL1_F;
+			break;
 		}
+	}
 
-		if (!fail)
-			par = read_sysreg_par();
-
-		write_sysreg_hcr(hcr);
-		isb();
+	if (unlikely(ret < 0)) {
+		kvm_hyp_mon_fail_vm(vcpu->kvm);
+		return ret;
 	}
 
 	/* We failed the translation, let's replay it in slow motion */

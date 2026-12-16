@@ -413,6 +413,24 @@ struct mmu_gather {
 
 void tlb_flush_mmu(struct mmu_gather *tlb);
 
+static inline unsigned int tlb_folio_batch_room(struct mmu_gather *tlb,
+		unsigned int nr, unsigned int nr_pages)
+{
+#ifndef CONFIG_MMU_GATHER_NO_GATHER
+	struct mmu_gather_batch *batch = tlb->active;
+	unsigned int slots_per_entry = (nr_pages == 1) ? 1 : 2;
+	unsigned int avail;
+
+	if (unlikely(batch->nr >= batch->max - 1))
+		return 0;
+
+	avail = (batch->max - 1 - batch->nr) / slots_per_entry;
+	return min(nr, avail);
+#else
+	return nr;
+#endif
+}
+
 static inline void __tlb_adjust_range(struct mmu_gather *tlb,
 				      unsigned long address,
 				      unsigned int range_size)

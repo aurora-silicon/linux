@@ -320,18 +320,21 @@ static void test_mm_hardware(struct test_mm *ctx)
 	old_ttbr0 = read_sysreg(ttbr0_el1);
 	old_ttbr1 = read_sysreg(ttbr1_el1);
 	old_par = read_sysreg_par();
-	if ((old_tcr & (TCR_EL1_DS | TCR_EL1_TG1_MASK | TCR_EL1_A1)) !=
-	    (TCR_TG1_16K | TCR_EL1_A1)) {
+	if ((old_tcr & (TCR_EL1_DS | TCR_EL1_TG1_MASK)) != TCR_TG1_16K) {
 		local_daif_restore(flags);
 		preempt_enable();
-		kunit_skip(test, "requires 16K TTBR1, DS=0, and A1=1");
+		kunit_skip(test, "requires 16K TTBR1 and DS=0");
 		return;
 	}
 	tcr = (old_tcr & ~(TCR_EL1_TG0_MASK | TCR_EL1_T0SZ_MASK | TCR_EL1_EPD0)) |
 		TCR_TG0_4K | TCR_T0SZ(48);
 	test_switch_ttbr0(virt_to_phys(ctx->mm->pgd), tcr);
-	/* A1 selects the saved TTBR1 ASID for these private test translations. */
-	atomic64_set(&ctx->mm->context.id, old_ttbr1 >> 48);
+	/*
+	 * With A1=1 the active ASID stays in TTBR1; with A1=0
+	 * test_switch_ttbr0() installed ASID 0 in TTBR0.
+	 */
+	atomic64_set(&ctx->mm->context.id,
+		     (old_tcr & TCR_EL1_A1) ? (old_ttbr1 >> 48) : 0);
 	for (i = 0; i < MM_TEST_MAPPINGS; i++) {
 		result[i] = test_translate(ctx->address[i], false);
 		writes[i] = test_translate(ctx->address[i], true);
@@ -8286,8 +8289,7 @@ static void user4k_fault_uaccess_test(struct kunit *test)
 	if (!user4k_test_enabled || !system_supports_4kb_granule() ||
 	    system_supports_cnp() || cpus_have_final_cap(ARM64_HAS_S1PIE) ||
 	    cpus_have_final_cap(ARM64_HAS_S1POE) ||
-	    (tcr & (TCR_EL1_DS | TCR_EL1_A1 | TCR_EL1_T0SZ_MASK)) !=
-		   (TCR_EL1_A1 | TCR_T0SZ(48))) {
+	    (tcr & (TCR_EL1_DS | TCR_EL1_T0SZ_MASK)) != TCR_T0SZ(48)) {
 		kunit_skip(test, "requires opt-in and compatible 4K TTBR0 controls");
 		return;
 	}
@@ -8359,9 +8361,8 @@ static void user4k_context_uaccess_test(struct kunit *test)
 	}
 	if (!system_supports_4kb_granule() || system_supports_cnp() ||
 	    cpus_have_final_cap(ARM64_HAS_S1PIE) || cpus_have_final_cap(ARM64_HAS_S1POE) ||
-	    (tcr & (TCR_EL1_DS | TCR_EL1_A1 | TCR_EL1_T0SZ_MASK)) !=
-		   (TCR_EL1_A1 | TCR_T0SZ(48))) {
-		kunit_skip(test, "requires 4K, no CnP/PIE/POE, DS=0, A1=1 and 48-bit TTBR0");
+	    (tcr & (TCR_EL1_DS | TCR_EL1_T0SZ_MASK)) != TCR_T0SZ(48)) {
+		kunit_skip(test, "requires 4K, no CnP/PIE/POE, DS=0 and 48-bit TTBR0");
 		return;
 	}
 	ctx[0] = test_usercopy_mm(test, false);
@@ -8467,9 +8468,8 @@ static void user4k_anon_remote_zap_test(struct kunit *test)
 	}
 	if (!system_supports_4kb_granule() || system_supports_cnp() ||
 	    cpus_have_final_cap(ARM64_HAS_S1PIE) || cpus_have_final_cap(ARM64_HAS_S1POE) ||
-	    (tcr & (TCR_EL1_DS | TCR_EL1_A1 | TCR_EL1_T0SZ_MASK)) !=
-		   (TCR_EL1_A1 | TCR_T0SZ(48))) {
-		kunit_skip(test, "requires 4K, no CnP/PIE/POE, DS=0, A1=1 and 48-bit TTBR0");
+	    (tcr & (TCR_EL1_DS | TCR_EL1_T0SZ_MASK)) != TCR_T0SZ(48)) {
+		kunit_skip(test, "requires 4K, no CnP/PIE/POE, DS=0 and 48-bit TTBR0");
 		return;
 	}
 	f = anon_slot_fixture_create(test);
@@ -8583,11 +8583,10 @@ static void user4k_translation_test(struct kunit *test)
 	old_ttbr1 = read_sysreg(ttbr1_el1);
 	old_par = read_sysreg_par();
 	/* DS affects both address ranges: never toggle it under a live TTBR1. */
-	if ((old_tcr & (TCR_EL1_DS | TCR_EL1_TG1_MASK | TCR_EL1_A1)) !=
-	    (TCR_TG1_16K | TCR_EL1_A1)) {
+	if ((old_tcr & (TCR_EL1_DS | TCR_EL1_TG1_MASK)) != TCR_TG1_16K) {
 		local_daif_restore(flags);
 		preempt_enable();
-		kunit_skip(test, "requires 16K TTBR1, DS=0, and A1=1");
+		kunit_skip(test, "requires 16K TTBR1 and DS=0");
 		return;
 	}
 	tcr4k = (old_tcr & ~(TCR_EL1_TG0_MASK | TCR_EL1_T0SZ_MASK |
@@ -8613,7 +8612,8 @@ static void user4k_translation_test(struct kunit *test)
 
 		/* Break-before-make one 4K PTE and invalidate exactly that VA. */
 		WRITE_ONCE(*test_leaf(&small, TEST_VA + USER4K_SIZE), 0);
-		test_invalidate_4k(TEST_VA + USER4K_SIZE, old_ttbr1);
+		test_invalidate_4k(TEST_VA + USER4K_SIZE,
+				   (old_tcr & TCR_EL1_A1) ? old_ttbr1 : 0);
 		WRITE_ONCE(*test_leaf(&small, TEST_VA + USER4K_SIZE),
 			   (other_pa + USER4K_SIZE) | TEST_PROT | PTE_RDONLY);
 		dsb(ishst);
@@ -11610,8 +11610,7 @@ static void test_live_fault_roundtrip(struct kunit *test, unsigned int mode)
 	if ((!migration && !total_swap_pages) || !user4k_test_enabled || num_online_cpus() < 2 ||
 	    !system_supports_4kb_granule() || system_supports_cnp() ||
 	    cpus_have_final_cap(ARM64_HAS_S1PIE) || cpus_have_final_cap(ARM64_HAS_S1POE) ||
-	    (tcr & (TCR_EL1_DS | TCR_EL1_A1 | TCR_EL1_T0SZ_MASK)) !=
-		   (TCR_EL1_A1 | TCR_T0SZ(48))) {
+	    (tcr & (TCR_EL1_DS | TCR_EL1_T0SZ_MASK)) != TCR_T0SZ(48)) {
 		kunit_skip(test, "requires two CPUs, compatible opt-in 4K TTBR0 controls, and swap for reclaim");
 		return;
 	}

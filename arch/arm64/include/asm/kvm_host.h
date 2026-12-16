@@ -1267,6 +1267,7 @@ void kvm_arm_resume_guest(struct kvm *kvm);
 #define vcpu_has_run_once(vcpu)	(!!READ_ONCE((vcpu)->pid))
 
 #ifndef __KVM_NVHE_HYPERVISOR__
+#ifdef CONFIG_KVM_ARM_NVHE
 #define kvm_call_hyp_nvhe(f, ...)					\
 	({								\
 		struct arm_smccc_res res;				\
@@ -1305,6 +1306,22 @@ void kvm_arm_resume_guest(struct kvm *kvm);
 									\
 		ret;							\
 	})
+#else /* !CONFIG_KVM_ARM_NVHE */
+#define kvm_call_hyp_nvhe(f, ...)					\
+	({								\
+		(void)KVM_HOST_SMCCC_FUNC(f);				\
+		WARN_ON_ONCE(1);					\
+		-EOPNOTSUPP;						\
+	})
+
+#define kvm_call_hyp(f, ...)						\
+	do {								\
+		f(__VA_ARGS__);						\
+		isb();							\
+	} while (0)
+
+#define kvm_call_hyp_ret(f, ...)	(f(__VA_ARGS__))
+#endif /* CONFIG_KVM_ARM_NVHE */
 #else /* __KVM_NVHE_HYPERVISOR__ */
 #define kvm_call_hyp(f, ...) f(__VA_ARGS__)
 #define kvm_call_hyp_ret(f, ...) f(__VA_ARGS__)
@@ -1399,7 +1416,8 @@ DECLARE_KVM_HYP_PER_CPU(struct kvm_host_data, kvm_host_data);
  *
  * Yes, this is all totally trivial. Shoot me now.
  */
-#if defined(__KVM_NVHE_HYPERVISOR__) || defined(__KVM_VHE_HYPERVISOR__)
+#if defined(__KVM_NVHE_HYPERVISOR__) || defined(__KVM_VHE_HYPERVISOR__) || \
+	!defined(CONFIG_KVM_ARM_NVHE)
 #define host_data_ptr(f)	(&this_cpu_ptr(&kvm_host_data)->f)
 #else
 #define host_data_ptr(f)						\
@@ -1543,7 +1561,7 @@ static inline bool __vcpu_has_feature(const struct kvm_arch *ka, int feature)
 #define kvm_vcpu_initialized(v) vcpu_get_flag(v, VCPU_INITIALIZED)
 
 int kvm_trng_call(struct kvm_vcpu *vcpu);
-#ifdef CONFIG_KVM
+#ifdef CONFIG_KVM_ARM_NVHE
 extern phys_addr_t hyp_mem_base;
 extern phys_addr_t hyp_mem_size;
 void __init kvm_hyp_reserve(void);

@@ -114,10 +114,12 @@ long kvm_get_cap_for_kvm_ioctl(unsigned int ioctl, long *ext)
 
 DECLARE_KVM_HYP_PER_CPU(unsigned long, kvm_hyp_vector);
 
+#ifdef CONFIG_KVM_ARM_NVHE
 DEFINE_PER_CPU(unsigned long, kvm_arm_hyp_stack_base);
 DECLARE_KVM_NVHE_PER_CPU(struct kvm_nvhe_init_params, kvm_init_params);
 
 DECLARE_KVM_NVHE_PER_CPU(struct kvm_cpu_context, kvm_hyp_ctxt);
+#endif
 
 static bool vgic_present, kvm_arm_initialised;
 
@@ -1264,6 +1266,15 @@ static bool kvm_vcpu_exit_request(struct kvm_vcpu *vcpu, int *ret)
  * This must be noinstr as instrumentation may make use of RCU, and this is not
  * safe during the EQS.
  */
+/*
+ * A guest exit code with ARM_EXIT_WITH_SERROR_BIT set is negative as an int.
+ * Only a value in the errno range is a refused entry or exit operation.
+ */
+static inline bool kvm_arm_exit_is_errno(int ret)
+{
+	return ret < 0 && ret >= -MAX_ERRNO;
+}
+
 static int noinstr kvm_arm_vcpu_enter_exit(struct kvm_vcpu *vcpu)
 {
 	int ret;
@@ -1297,6 +1308,12 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 	}
 
 	vcpu_load(vcpu);
+
+	if (kvm_hyp_mon_is_enabled() && unlikely(READ_ONCE(vcpu->kvm->vm_dead))) {
+		kvm_vm_dead(vcpu->kvm);
+		ret = -EIO;
+		goto out;
+	}
 
 	if (!vcpu->wants_to_run) {
 		ret = -EINTR;
@@ -1420,7 +1437,8 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 		 * context synchronization event) is necessary to ensure that
 		 * pending interrupts are taken.
 		 */
-		if (ARM_EXCEPTION_CODE(ret) == ARM_EXCEPTION_IRQ) {
+		if (!kvm_arm_exit_is_errno(ret) &&
+		    ARM_EXCEPTION_CODE(ret) == ARM_EXCEPTION_IRQ) {
 			local_irq_enable();
 			isb();
 			local_irq_disable();
@@ -1429,6 +1447,13 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 		guest_timing_exit_irqoff();
 
 		local_irq_enable();
+
+		if (unlikely(kvm_arm_exit_is_errno(ret))) {
+			kvm_nested_sync_hwstate(vcpu);
+			preempt_enable();
+			kvm_vm_dead(vcpu->kvm);
+			break;
+		}
 
 		trace_kvm_exit(ret, kvm_vcpu_trap_get_class(vcpu), *vcpu_pc(vcpu));
 
@@ -2129,6 +2154,7 @@ int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 	}
 }
 
+#ifdef CONFIG_KVM_ARM_NVHE
 static unsigned long nvhe_percpu_size(void)
 {
 	return (unsigned long)CHOOSE_NVHE_SYM(__per_cpu_end) -
@@ -2146,6 +2172,7 @@ static size_t pkvm_host_sve_state_order(void)
 {
 	return get_order(pkvm_host_sve_state_size());
 }
+#endif
 
 /* A lookup table holding the hypervisor VA for each vector slot */
 static void *hyp_spectre_vector_selector[BP_HARDEN_EL2_SLOTS];
@@ -2179,6 +2206,7 @@ static int kvm_init_vector_slots(void)
 	return 0;
 }
 
+#ifdef CONFIG_KVM_ARM_NVHE
 static void __init cpu_prepare_hyp_mode(int cpu, u32 hyp_va_bits)
 {
 	struct kvm_nvhe_init_params *params = per_cpu_ptr_nvhe_sym(kvm_init_params, cpu);
@@ -2265,6 +2293,12 @@ static void cpu_init_hyp_mode(void)
 		kvm_call_hyp_nvhe(__kvm_enable_ssbs);
 	}
 }
+#else
+static void cpu_init_hyp_mode(void)
+{
+	WARN_ON_ONCE(1);
+}
+#endif /* CONFIG_KVM_ARM_NVHE */
 
 static void cpu_hyp_reset(void)
 {
@@ -2434,6 +2468,7 @@ static inline void __init hyp_cpu_pm_exit(void)
 }
 #endif
 
+#ifdef CONFIG_KVM_ARM_NVHE
 static void __init init_cpu_logical_map(void)
 {
 	unsigned int cpu;
@@ -2474,6 +2509,7 @@ static bool __init init_psci_relay(void)
 	}
 	return true;
 }
+#endif /* CONFIG_KVM_ARM_NVHE */
 
 static int __init init_subsystems(void)
 {
@@ -2496,8 +2532,10 @@ static int __init init_subsystems(void)
 	switch (err) {
 	case 0:
 		vgic_present = true;
+#ifdef CONFIG_KVM_ARM_NVHE
 		if (static_branch_unlikely(&kvm_vgic_global_state.gicv3_cpuif))
 			kvm_nvhe_sym(hyp_gicv3_nr_lr) = kvm_vgic_global_state.nr_lr;
+#endif
 		break;
 	case -ENODEV:
 	case -ENXIO:
@@ -2558,6 +2596,7 @@ static void __init teardown_subsystems(void)
 	hyp_cpu_pm_exit();
 }
 
+#ifdef CONFIG_KVM_ARM_NVHE
 static void __init teardown_hyp_mode(void)
 {
 	bool free_sve = system_supports_sve() && is_protected_kvm_enabled();
@@ -2947,6 +2986,14 @@ out_err:
 	kvm_err("error initializing Hyp mode: %d\n", err);
 	return err;
 }
+#else
+static void __init teardown_hyp_mode(void) { }
+static void finalize_init_hyp_mode(void) { }
+static int __init init_hyp_mode(void)
+{
+	return -ENODEV;
+}
+#endif /* CONFIG_KVM_ARM_NVHE */
 
 struct kvm_vcpu *kvm_mpidr_to_vcpu(struct kvm *kvm, unsigned long mpidr)
 {
@@ -3073,6 +3120,10 @@ static __init int kvm_arm_init(void)
 	}
 
 	in_hyp_mode = is_kernel_in_hyp_mode();
+	if (!IS_ENABLED(CONFIG_KVM_ARM_NVHE) && !in_hyp_mode) {
+		kvm_info("VHE required by CONFIG_KVM_ARM_VHE_ONLY\n");
+		return -ENODEV;
+	}
 
 	if (cpus_have_final_cap(ARM64_WORKAROUND_DEVICE_LOAD_ACQUIRE) ||
 	    cpus_have_final_cap(ARM64_WORKAROUND_1508412))
@@ -3161,7 +3212,9 @@ static int __init early_kvm_mode_cfg(char *arg)
 	}
 
 	if (strcmp(arg, "protected") == 0) {
-		if (!is_kernel_in_hyp_mode())
+		if (!IS_ENABLED(CONFIG_KVM_ARM_NVHE))
+			pr_warn_once("Protected KVM disabled by CONFIG_KVM_ARM_VHE_ONLY\n");
+		else if (!is_kernel_in_hyp_mode())
 			kvm_mode = KVM_MODE_PROTECTED;
 		else
 			pr_warn_once("Protected KVM not available with VHE\n");
@@ -3169,9 +3222,15 @@ static int __init early_kvm_mode_cfg(char *arg)
 		return 0;
 	}
 
-	if (strcmp(arg, "nvhe") == 0 && !WARN_ON(is_kernel_in_hyp_mode())) {
-		kvm_mode = KVM_MODE_DEFAULT;
-		return 0;
+	if (strcmp(arg, "nvhe") == 0) {
+		if (!IS_ENABLED(CONFIG_KVM_ARM_NVHE)) {
+			pr_warn_once("nVHE KVM disabled by CONFIG_KVM_ARM_VHE_ONLY\n");
+			return 0;
+		}
+		if (!WARN_ON(is_kernel_in_hyp_mode())) {
+			kvm_mode = KVM_MODE_DEFAULT;
+			return 0;
+		}
 	}
 
 	if (strcmp(arg, "nested") == 0 && !WARN_ON(!is_kernel_in_hyp_mode())) {

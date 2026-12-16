@@ -45,6 +45,7 @@
 #include <asm/memory.h>
 #include <asm/mte.h>
 #include <asm/numa.h>
+#include <asm/pgtable-hooks.h>
 #include <asm/rsi.h>
 #include <asm/sections.h>
 #include <asm/setup.h>
@@ -421,6 +422,8 @@ void __init arch_mm_preinit(void)
 		 */
 		sysctl_overcommit_memory = OVERCOMMIT_ALWAYS;
 	}
+
+	arm64_pgtable_reserve_early_va();
 }
 
 bool page_alloc_available __ro_after_init;
@@ -613,7 +616,7 @@ struct execmem_info __init *execmem_arch_setup(void)
 			[EXECMEM_KPROBES] = {
 				.start	= VMALLOC_START,
 				.end	= VMALLOC_END,
-				.pgprot	= PAGE_KERNEL_ROX,
+				.pgprot	= PAGE_KERNEL,
 				.alignment = 1,
 				.flags	= cflags,
 			},

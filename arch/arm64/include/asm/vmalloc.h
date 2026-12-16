@@ -15,7 +15,7 @@ static inline bool arch_vmap_pud_supported(pgprot_t prot)
 #define arch_vmap_pmd_supported arch_vmap_pmd_supported
 static inline bool arch_vmap_pmd_supported(pgprot_t prot)
 {
-	return true;
+	return !arm64_pgtable_no_pmd_block();
 }
 
 #define arch_vmap_pte_range_map_size arch_vmap_pte_range_map_size
@@ -28,6 +28,9 @@ static inline unsigned long arch_vmap_pte_range_map_size(unsigned long addr,
 	 * aligned in both virtual and physical space, then we can pte-map the
 	 * block using the PTE_CONT bit for more efficient use of the TLB.
 	 */
+	if (arm64_pgtable_no_cont_bit())
+		return PAGE_SIZE;
+
 	if (max_page_shift < CONT_PTE_SHIFT)
 		return PAGE_SIZE;
 
@@ -57,7 +60,7 @@ static inline unsigned long arch_vmap_pte_range_unmap_size(unsigned long addr,
 #define arch_vmap_pte_supported_shift arch_vmap_pte_supported_shift
 static inline int arch_vmap_pte_supported_shift(unsigned long size)
 {
-	if (size >= CONT_PTE_SIZE)
+	if (!arm64_pgtable_no_cont_bit() && size >= CONT_PTE_SIZE)
 		return CONT_PTE_SHIFT;
 
 	return PAGE_SHIFT;

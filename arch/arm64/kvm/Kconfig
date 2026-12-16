@@ -44,6 +44,52 @@ menuconfig KVM
 
 if KVM
 
+config KVM_ARM_VHE_ONLY
+	bool "Restrict KVM to Virtualization Host Extensions (VHE) only"
+	default n
+	help
+	  Build KVM without the non-VHE (nVHE) and protected KVM (pKVM)
+	  EL2 hypervisor object. KVM will only initialize on hosts running
+	  the kernel at EL2 with VHE enabled.
+
+	  This reduces kernel image size and keeps the unused nVHE EL2
+	  hypervisor code out of kernel executable memory on platforms
+	  that always boot with VHE.
+
+	  If unsure, say N.
+
+config KVM_ARM_NVHE
+	def_bool !KVM_ARM_VHE_ONLY
+
+config KVM_ARM_HYP_MEDIATION
+	bool "Mediate VHE EL2 host-control and stage-2 operations"
+	depends on KVM_ARM_VHE_ONLY
+	default n
+	help
+	  Route KVM stage-2 page-table lifecycle and mutation operations
+	  and host-affecting EL2 control register writes through a neutral
+	  out-of-line mediation interface selectable via a static key.
+
+	  This allows a higher-privilege platform monitor to validate and
+	  perform stage-2 updates and EL2 context switches while keeping
+	  KVM (including nested virtualization) in the VHE EL2 host kernel.
+	  When no platform backend is registered, the built-in backend
+	  performs the same operations directly in the kernel.
+
+	  If unsure, say N.
+
+config KVM_ARM_HYP_MEDIATION_DEBUG
+	bool "Debugfs call counters for VHE EL2 mediation"
+	depends on KVM_ARM_HYP_MEDIATION && DEBUG_FS
+	default n
+	help
+	  Expose per-hook mediation call counters and a runtime enable
+	  toggle (when no external monitor backend is registered) under
+	  /sys/kernel/debug/kvm_hyp_mon/ to measure completeness and call
+	  rates on hardware.
+
+	  If unsure, say N.
+
 config PTDUMP_STAGE2_DEBUGFS
 	bool "Present the stage-2 pagetables to debugfs"
 	depends on DEBUG_KERNEL
@@ -62,6 +108,7 @@ config PTDUMP_STAGE2_DEBUGFS
 
 config NVHE_EL2_DEBUG
 	bool "Debug mode for non-VHE EL2 object"
+	depends on KVM_ARM_NVHE
 	default n
 	help
 	  Say Y here to enable the debug mode for the non-VHE KVM EL2 object.

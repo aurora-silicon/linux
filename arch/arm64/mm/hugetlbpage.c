@@ -41,7 +41,13 @@ unsigned int arch_hugetlb_cma_order(void)
 	if (pud_sect_supported())
 		return PUD_SHIFT - PAGE_SHIFT;
 
-	return CONT_PMD_SHIFT - PAGE_SHIFT;
+	if (!arm64_pgtable_no_pmd_block()) {
+		if (!arm64_pgtable_no_cont_bit())
+			return CONT_PMD_SHIFT - PAGE_SHIFT;
+		return PMD_SHIFT - PAGE_SHIFT;
+	}
+
+	return 0;
 }
 #endif /* CONFIG_CMA */
 
@@ -53,9 +59,12 @@ static bool __hugetlb_valid_size(unsigned long size)
 		return pud_sect_supported();
 #endif
 	case CONT_PMD_SIZE:
+		return !arm64_pgtable_no_pmd_block() &&
+		       !arm64_pgtable_no_cont_bit();
 	case PMD_SIZE:
+		return !arm64_pgtable_no_pmd_block();
 	case CONT_PTE_SIZE:
-		return true;
+		return !arm64_pgtable_no_cont_bit();
 	}
 
 	return false;
@@ -146,6 +155,48 @@ pte_t huge_ptep_get(struct mm_struct *mm, unsigned long addr, pte_t *ptep)
  *
  * This helper performs the break step.
  */
+static int hugetlb_pgsize_level(unsigned long pgsize)
+{
+	if (pgsize == PMD_SIZE)
+		return ARM64_PGTABLE_LEVEL_L2;
+#ifndef __PAGETABLE_PMD_FOLDED
+	if (pgsize == PUD_SIZE)
+		return ARM64_PGTABLE_LEVEL_L1;
+#endif
+	return ARM64_PGTABLE_LEVEL_L3;
+}
+
+static void hugetlb_page_table_check_clear(struct mm_struct *mm,
+					   unsigned long addr, pte_t *ptep,
+					   unsigned long pgsize,
+					   unsigned long ncontig)
+{
+	unsigned long i;
+
+	if (!IS_ENABLED(CONFIG_PAGE_TABLE_CHECK))
+		return;
+
+	for (i = 0; i < ncontig; i++, ptep++, addr += pgsize) {
+		pte_t pte = __ptep_get(ptep);
+
+		switch (pgsize) {
+		case PAGE_SIZE:
+			page_table_check_pte_clear(mm, addr, pte);
+			break;
+		case PMD_SIZE:
+			page_table_check_pmd_clear(mm, addr, pte_pmd(pte));
+			break;
+#ifndef __PAGETABLE_PMD_FOLDED
+		case PUD_SIZE:
+			page_table_check_pud_clear(mm, addr, pte_pud(pte));
+			break;
+#endif
+		default:
+			VM_WARN_ON(1);
+		}
+	}
+}
+
 static pte_t get_clear_contig(struct mm_struct *mm,
 			     unsigned long addr,
 			     pte_t *ptep,
@@ -154,6 +205,13 @@ static pte_t get_clear_contig(struct mm_struct *mm,
 {
 	pte_t pte, tmp_pte;
 	bool present;
+
+	if (ncontig > 1 && arm64_pgtable_write_hooks_enabled()) {
+		hugetlb_page_table_check_clear(mm, addr, ptep, pgsize, ncontig);
+		return __pte(__arm64_pgtable_clear_range(&pte_val(*ptep),
+							 ncontig,
+							 hugetlb_pgsize_level(pgsize)));
+	}
 
 	pte = __ptep_get_and_clear_anysz(mm, addr, ptep, pgsize);
 	present = pte_present(pte);
@@ -203,8 +261,15 @@ static void clear_flush(struct mm_struct *mm,
 	struct vm_area_struct vma = TLB_FLUSH_VMA(mm, 0);
 	unsigned long i, saddr = addr;
 
-	for (i = 0; i < ncontig; i++, addr += pgsize, ptep++)
-		__ptep_get_and_clear_anysz(mm, addr, ptep, pgsize);
+	if (ncontig > 1 && arm64_pgtable_write_hooks_enabled()) {
+		hugetlb_page_table_check_clear(mm, addr, ptep, pgsize, ncontig);
+		__arm64_pgtable_clear_range(&pte_val(*ptep), ncontig,
+					    hugetlb_pgsize_level(pgsize));
+		addr += pgsize * ncontig;
+	} else {
+		for (i = 0; i < ncontig; i++, addr += pgsize, ptep++)
+			__ptep_get_and_clear_anysz(mm, addr, ptep, pgsize);
+	}
 
 	if (mm == &init_mm)
 		flush_tlb_kernel_range(saddr, addr);
@@ -329,11 +394,18 @@ unsigned long hugetlb_mask_last_page(struct hstate *h)
 		break;
 #endif
 	case CONT_PMD_SIZE:
-		return PUD_SIZE - CONT_PMD_SIZE;
+		if (!arm64_pgtable_no_pmd_block() &&
+		    !arm64_pgtable_no_cont_bit())
+			return PUD_SIZE - CONT_PMD_SIZE;
+		break;
 	case PMD_SIZE:
-		return PUD_SIZE - PMD_SIZE;
+		if (!arm64_pgtable_no_pmd_block())
+			return PUD_SIZE - PMD_SIZE;
+		break;
 	case CONT_PTE_SIZE:
-		return PMD_SIZE - CONT_PTE_SIZE;
+		if (!arm64_pgtable_no_cont_bit())
+			return PMD_SIZE - CONT_PTE_SIZE;
+		break;
 	default:
 		break;
 	}
@@ -353,11 +425,18 @@ pte_t arch_make_huge_pte(pte_t entry, unsigned int shift, vm_flags_t flags)
 		break;
 #endif
 	case CONT_PMD_SIZE:
-		return pmd_pte(pmd_mkhuge(pmd_mkcont(pte_pmd(entry))));
+		if (!arm64_pgtable_no_pmd_block() &&
+		    !arm64_pgtable_no_cont_bit())
+			return pmd_pte(pmd_mkhuge(pmd_mkcont(pte_pmd(entry))));
+		break;
 	case PMD_SIZE:
-		return pmd_pte(pmd_mkhuge(pte_pmd(entry)));
+		if (!arm64_pgtable_no_pmd_block())
+			return pmd_pte(pmd_mkhuge(pte_pmd(entry)));
+		break;
 	case CONT_PTE_SIZE:
-		return pte_mkcont(entry);
+		if (!arm64_pgtable_no_cont_bit())
+			return pte_mkcont(entry);
+		break;
 	default:
 		break;
 	}
@@ -371,11 +450,20 @@ void huge_pte_clear(struct mm_struct *mm, unsigned long addr,
 {
 	int i, ncontig;
 	size_t pgsize;
+	int level = ARM64_PGTABLE_LEVEL_L3;
 
 	ncontig = num_contig_ptes(sz, &pgsize);
+	if (ncontig > 1 && arm64_pgtable_write_hooks_enabled()) {
+		__arm64_pgtable_write_range(&pte_val(*ptep), 0, 0, ncontig,
+					    hugetlb_pgsize_level(pgsize));
+		return;
+	}
+
+	if (arm64_pgtable_write_hooks_enabled())
+		level = hugetlb_pgsize_level(pgsize);
 
 	for (i = 0; i < ncontig; i++, addr += pgsize, ptep++)
-		__pte_clear(mm, addr, ptep);
+		__set_pte_level(ptep, __pte(0), level);
 }
 
 pte_t huge_ptep_get_and_clear(struct mm_struct *mm, unsigned long addr,
@@ -450,6 +538,20 @@ int huge_ptep_set_access_flags(struct vm_area_struct *vma,
 	return 1;
 }
 
+static int hugetlb_ptep_level(struct mm_struct *mm, unsigned long addr,
+			      pte_t *ptep)
+{
+	pgd_t *pgdp = pgd_offset(mm, addr);
+	p4d_t *p4dp = p4d_offset(pgdp, addr);
+	pud_t *pudp = pud_offset(p4dp, addr);
+
+	if ((pte_t *)pudp == ptep)
+		return ARM64_PGTABLE_LEVEL_L1;
+	if ((pte_t *)pmd_offset(pudp, addr) == ptep)
+		return ARM64_PGTABLE_LEVEL_L2;
+	return ARM64_PGTABLE_LEVEL_L3;
+}
+
 void huge_ptep_set_wrprotect(struct mm_struct *mm,
 			     unsigned long addr, pte_t *ptep)
 {
@@ -461,6 +563,12 @@ void huge_ptep_set_wrprotect(struct mm_struct *mm,
 	VM_WARN_ON(!pte_present(pte));
 
 	if (!pte_cont(pte)) {
+		if (arm64_pgtable_write_hooks_enabled()) {
+			___ptep_set_wrprotect_level(ptep, __ptep_get(ptep),
+						    hugetlb_ptep_level(mm, addr,
+								       ptep));
+			return;
+		}
 		__ptep_set_wrprotect(mm, addr, ptep);
 		return;
 	}
@@ -501,9 +609,13 @@ static int __init hugetlbpage_init(void)
 	if (pud_sect_supported())
 		hugetlb_add_hstate(PUD_SHIFT - PAGE_SHIFT);
 
-	hugetlb_add_hstate(CONT_PMD_SHIFT - PAGE_SHIFT);
-	hugetlb_add_hstate(PMD_SHIFT - PAGE_SHIFT);
-	hugetlb_add_hstate(CONT_PTE_SHIFT - PAGE_SHIFT);
+	if (!arm64_pgtable_no_pmd_block()) {
+		if (!arm64_pgtable_no_cont_bit())
+			hugetlb_add_hstate(CONT_PMD_SHIFT - PAGE_SHIFT);
+		hugetlb_add_hstate(PMD_SHIFT - PAGE_SHIFT);
+	}
+	if (!arm64_pgtable_no_cont_bit())
+		hugetlb_add_hstate(CONT_PTE_SHIFT - PAGE_SHIFT);
 
 	return 0;
 }

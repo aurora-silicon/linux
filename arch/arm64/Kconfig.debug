@@ -16,9 +16,41 @@ config DEBUG_EFI
 	  the kernel that are only useful when using a debug build of the
 	  UEFI firmware
 
+config ARM64_PGTABLE_WRITE_AUDIT
+	bool "Audit arm64 page-table writes and table-page ownership"
+	depends on ARM64_PGTABLE_WRITE_HOOKS
+	help
+	  Provide a debug backend for CONFIG_ARM64_PGTABLE_WRITE_HOOKS that
+	  tracks page-table page ownership and hardware translation levels
+	  and verifies every hooked entry write against those invariants.
+
+	  Disabled by default at runtime; enable with arm64_pgtable_audit=on.
+	  Counters are exposed under debugfs at arm64_pgtable_audit/.
+
 config ARM64_RELOC_TEST
 	depends on m
 	tristate "Relocation testing module"
+
+config ARM64_INSN_SCAN_KUNIT_TEST
+	bool "KUnit tests for arm64 forbidden-instruction scanner" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y
+	default KUNIT_ALL_TESTS
+	select ARM64_INSN_SCAN
+	help
+	  Build KUnit tests for the arm64 table-driven instruction scanner.
+	  Covers every entry in the architectural VHE translation-control
+	  table across register encodings, rule class selection, near-miss
+	  and permitted VHE alias encodings, multi-table scans, and
+	  unaligned or truncated instruction buffers.
+
+config ARM64_TEXT_PROTECT_DEBUGFS
+	bool "Debugfs statistics for arm64 executable text protection"
+	depends on ARM64_TEXT_PROTECT && DEBUG_FS
+	help
+	  Expose invocation, refusal, and report counters for the arm64
+	  executable text protection funnel under
+	  /sys/kernel/debug/arm64_text_protect/, including patch and
+	  executable-mapping counts and total executable pages scanned.
 
 source "drivers/hwtracing/coresight/Kconfig"
 

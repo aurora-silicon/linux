@@ -479,6 +479,26 @@
 	__init_el2_fgt2
 .endm
 
+/*
+ * Non-VMSA subset of init_el2_state for a secondary CPU whose VMSA/EL2
+ * control registers (HCR_EL2, HCRX_EL2, SCTLR_EL2, VTTBR_EL2, VTCR_EL2)
+ * were already established by a higher-privileged layer.
+ *
+ * Regs: x0, x1 and x2 are clobbered.
+ */
+.macro init_el2_state_vmsa_ready
+	__init_el2_timers
+	__init_el2_debug
+	__init_el2_brbe
+	__init_el2_lor
+	__init_el2_gicv3
+	__init_el2_gicv5
+	__init_el2_hstr
+	__init_el2_nvhe_idregs
+	__init_el2_fgt
+	__init_el2_fgt2
+.endm
+
 #ifndef __KVM_NVHE_HYPERVISOR__
 // This will clobber tmp1 and tmp2, and expect tmp1 to contain
 // the id register value as read from the HW
@@ -517,7 +537,7 @@
 .endm
 #endif
 
-.macro finalise_el2_state
+.macro __finalise_el2_state write_sctlr
 	check_override id_aa64pfr0, ID_AA64PFR0_EL1_MPAM_SHIFT, .Linit_mpam_\@, .Lmpam_minor_\@, x1, x2
 .Lmpam_minor_\@:
 	check_override id_aa64pfr1, ID_AA64PFR1_EL1_MPAM_frac_SHIFT, .Linit_mpam_\@, .Lskip_mpam_\@, x1, x2
@@ -577,10 +597,12 @@
 .Lskip_set_cptr_sme_\@:
 	isb
 
+	.if \write_sctlr
 	mrs	x1, sctlr_el2
 	orr	x1, x1, #SCTLR_ELx_ENTP2	// Disable TPIDR2 traps
 	msr	sctlr_el2, x1
 	isb
+	.endif
 
 	mov	x0, #0				// SMCR controls
 
@@ -608,6 +630,19 @@
 
 	msr_s	SYS_SMPRIMAP_EL2, xzr		// Make all priorities equal
 .Lskip_sme_\@:
+.endm
+
+.macro finalise_el2_state
+	__finalise_el2_state 1
+.endm
+
+/*
+ * Non-VMSA subset of finalise_el2_state for pre-established secondaries:
+ * leaves SCTLR_EL2 untouched (SCTLR_ELx_ENTP2 is already carried in the
+ * boot CPU's SCTLR_EL1 baseline).
+ */
+.macro finalise_el2_state_vmsa_ready
+	__finalise_el2_state 0
 .endm
 
 #endif /* __ARM_KVM_INIT_H__ */

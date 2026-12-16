@@ -17,6 +17,7 @@
 #include <asm/sysreg.h>
 #include <asm/system_misc.h>
 #include <asm/traps.h>
+#include <asm/vmsa_ops.h>
 
 #define CREATE_TRACE_POINTS
 #include "trace-events-emulation.h"
@@ -305,9 +306,9 @@ ret:
 static int cp15_barrier_set_hw_mode(bool enable)
 {
 	if (enable)
-		sysreg_clear_set(sctlr_el1, 0, SCTLR_EL1_CP15BEN);
+		vmsa_sctlr_clear_set(0, SCTLR_EL1_CP15BEN);
 	else
-		sysreg_clear_set(sctlr_el1, SCTLR_EL1_CP15BEN, 0);
+		vmsa_sctlr_clear_set(SCTLR_EL1_CP15BEN, 0);
 	return 0;
 }
 
@@ -340,9 +341,9 @@ static int setend_set_hw_mode(bool enable)
 		return -EINVAL;
 
 	if (enable)
-		sysreg_clear_set(sctlr_el1, SCTLR_EL1_SED, 0);
+		vmsa_sctlr_clear_set(SCTLR_EL1_SED, 0);
 	else
-		sysreg_clear_set(sctlr_el1, 0, SCTLR_EL1_SED);
+		vmsa_sctlr_clear_set(0, SCTLR_EL1_SED);
 	return 0;
 }
 
