@@ -37,7 +37,7 @@ config DRM_ASAHI_G16
 	default y
 	help
 	  Shared backend for the M4 (T8132) GPU on firmware 25G83 or
-	  26B123 and the M3 Pro (T6030) and M3 Max (T6031) GPUs on
+	  26B123 and the M3 Pro (T6030) and M3 Max (T6031/T6034) GPUs on
 	  26B123. The boot loader leaves the firmware loaded and publishes
 	  its handoff. A native display, if handed over, starts before the
 	  GPU. T8132 also retains its PMP supplier. The firmware session is
