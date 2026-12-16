@@ -6867,8 +6867,9 @@ static u32 dcp_pace_ns(struct apple_dcp *dcp, const struct drm_crtc_state *state
 static bool dcp_ext_mode_beyond_link(struct apple_dcp *dcp,
 				     const struct dcp_display_mode *mode)
 {
-	return dcp_mode_beyond_link(mode, dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
-					  dcp_is_typec_output(dcp));
+	return dcp_mode_beyond_link(mode, mode->mode.type & DRM_MODE_TYPE_PREFERRED,
+				    dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+				    dcp_is_typec_output(dcp));
 }
 
 /*

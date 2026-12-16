@@ -3286,6 +3286,14 @@ static void parser_unsafe_preferred_usable_wins(struct kunit *test)
 	}
 }
 
+/* As iomfb.c asks it: the default is the mode marked DRM_MODE_TYPE_PREFERRED. */
+static bool parser_beyond_link(const struct dcp_display_mode *mode,
+			       bool fw27_typec)
+{
+	return dcp_mode_beyond_link(mode, mode->mode.type & DRM_MODE_TYPE_PREFERRED,
+				    fw27_typec);
+}
+
 /*
  * A timing whose SDR elements are all unsafe is over the link: a firmware-27
  * Type-C output does not offer it, unless it is the default.  On the Dell
@@ -3328,12 +3336,12 @@ static void parser_unsafe_beyond_link(struct kunit *test)
 
 		KUNIT_EXPECT_EQ(test, modes[i].timing_mode_id, timings[i].id);
 		KUNIT_EXPECT_EQ(test, modes[i].sdr_link_unsafe, flagged);
-		KUNIT_EXPECT_EQ(test, dcp_mode_beyond_link(&modes[i], true),
+		KUNIT_EXPECT_EQ(test, parser_beyond_link(&modes[i], true),
 				over[i] && &modes[i] != def);
-		KUNIT_EXPECT_FALSE(test, dcp_mode_beyond_link(&modes[i], false));
+		KUNIT_EXPECT_FALSE(test, parser_beyond_link(&modes[i], false));
 	}
 	/* The default keeps its timing: the unsafe 60 Hz one stays on offer. */
-	KUNIT_EXPECT_FALSE(test, dcp_mode_beyond_link(def, true));
+	KUNIT_EXPECT_FALSE(test, parser_beyond_link(def, true));
 	kfree(modes);
 
 	/* Not preferred, 3840x2160@60 is no longer the default, and is dropped. */
@@ -3345,8 +3353,8 @@ static void parser_unsafe_beyond_link(struct kunit *test)
 	def = parser_default_mode(modes, count);
 	KUNIT_ASSERT_NOT_NULL(test, def);
 	KUNIT_EXPECT_EQ(test, def->timing_mode_id, 72);
-	KUNIT_EXPECT_TRUE(test, dcp_mode_beyond_link(&modes[1], true));
-	KUNIT_EXPECT_FALSE(test, dcp_mode_beyond_link(&modes[0], true));
+	KUNIT_EXPECT_TRUE(test, parser_beyond_link(&modes[1], true));
+	KUNIT_EXPECT_FALSE(test, parser_beyond_link(&modes[0], true));
 	kfree(modes);
 
 	/* The external SDR path drops unsafe-only timings itself and flags none. */
