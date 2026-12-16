@@ -2675,8 +2675,10 @@ static bool dcp_rtk_syslog_mode_set(void *cookie, const char *context, const cha
 			WRITE_ONCE(dcp->link_dsc, 1);
 		else if (strstr(message, "DSC=NO"))
 			WRITE_ONCE(dcp->link_dsc, 2);
+		return false;
 	}
-	return false;
+	return dcp_h17p_syslog_is_debug(context, message) ||
+	       dcp_routine_syslog_is_debug(context, message);
 }
 
 /*
@@ -2703,7 +2705,8 @@ static void dcp_rtk_syslog_boot_rate(struct apple_dcp *dcp, const char *message)
 static bool dcp_rtk_syslog_is_debug(void *cookie, const char *context, const char *message)
 {
 	dcp_rtk_syslog_boot_rate(cookie, message);
-	return dcp_h17p_syslog_is_debug(context, message);
+	return dcp_h17p_syslog_is_debug(context, message) ||
+	       dcp_routine_syslog_is_debug(context, message);
 }
 
 static struct apple_rtkit_ops rtkit_ops = {

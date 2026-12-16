@@ -27,10 +27,9 @@ config DRM_ASAHI
 	  be called aurora. It keeps "asahi" as a module alias.
 
 config DRM_ASAHI_G16
-	bool "Apple M4 (G16G) and M3 Pro/Max (G15S, G15C 27.2) support"
+	bool "Apple M4 (G16G) and M3 family (G15 27.2) support"
 	depends on DRM_ASAHI && ARM64
 	depends on DRM_APPLE=y || (DRM_APPLE=m && DRM_ASAHI=m)
-	depends on DRM_APPLE_DCP_T8132
 	depends on APPLE_PMP=y || APPLE_PMP=DRM_ASAHI
 	depends on APPLE_CLPC=y || APPLE_CLPC=DRM_ASAHI || APPLE_CLPC=n
 	depends on THERMAL_OF
