@@ -10,6 +10,7 @@ obj-$(CONFIG_ARM64_CTXR_EXECMEM) += ctxr_execmem.o
 obj-$(CONFIG_ARM64_APPLE_SPRR)	+= apple_sprr.o
 obj-$(CONFIG_ARM64_PGTABLE_WRITE_HOOKS) += pgtable-hooks.o
 obj-$(CONFIG_ARM64_PGTABLE_WRITE_AUDIT) += pgtable-audit.o
+obj-$(CONFIG_ARM64_APPLE_PTMON) += apple_ptmon.o
 obj-$(CONFIG_PTDUMP_DEBUGFS)	+= ptdump_debugfs.o
 obj-$(CONFIG_TRANS_TABLE)	+= trans_pgd.o
 obj-$(CONFIG_TRANS_TABLE)	+= trans_pgd-asm.o

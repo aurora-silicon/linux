@@ -315,6 +315,10 @@ static const struct {
 	{ "arm64.nompam",		"id_aa64pfr0.mpam=0 id_aa64pfr1.mpam_frac=0" },
 	{ "arm64.no_table_attrs",	"arm64_sw.notblattr=1" },
 	{ "arm64.no_cont_pte",		"arm64_sw.nocontpte=1" },
+#ifdef CONFIG_ARM64_APPLE_PTMON
+	{ "apple_ptmon=audit_strict",
+	  "arm64_sw.notblattr=1 arm64_sw.nocontpte=1"		   },
+#endif
 };
 
 static int __init parse_hexdigit(const char *p, u64 *v)

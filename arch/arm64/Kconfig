@@ -2574,6 +2574,17 @@ config ARM64_PGTABLE_WRITE_HOOKS
 	  When no backend is registered, the static key remains off and entry
 	  updates execute inline.
 
+config ARM64_APPLE_PTMON
+	bool "Experimental Apple page-table monitor backend"
+	depends on ARM64_APPLE_SPRR
+	select ARM64_PGTABLE_WRITE_HOOKS
+	select ARM64_PGTABLE_WRITE_AUDIT
+	help
+	  Enable Apple Silicon page-table monitor support built on
+	  CONFIG_ARM64_PGTABLE_WRITE_HOOKS. Booting with apple_ptmon=audit
+	  activates the runtime completeness audit backend to verify that all
+	  stage-1 page-table writes pass through the hook interface.
+
 config ARM64_CTXR_EXECMEM
 	bool "Confine kernel executable code to a fixed physical window (CTXR)"
 	depends on EXECMEM && MMU
