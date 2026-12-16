@@ -128,7 +128,8 @@ SHARED = ['include/', 'rust/', 'arch/arm64/', 'tools/testing/kunit/', 'scripts/'
           'init/', 'drivers/base/', 'drivers/of/', '*/Kconfig*', 'Kconfig*', '*/Makefile', 'Makefile']
 # Shared, but checked by other workflows and never built into these kernels.
 IGNORE = ['arch/arm64/boot/dts/', 'scripts/dtc/', 'scripts/ci/', 'include/dt-bindings/', 'Documentation/']
-SELF = ['.github/workflows/apple-build-kunit.yml', 'scripts/ci/apple-kunit.py']
+SELF = ['.github/workflows/apple-build-kunit.yml', 'scripts/ci/apple-kunit.py',
+        'scripts/ci/apple-apt-update.sh']
 BY_NAME = {s[0]: s for s in SUITES}
 
 
