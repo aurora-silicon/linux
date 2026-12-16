@@ -225,6 +225,7 @@ asmlinkage notrace void secondary_start_kernel(void)
 	 * point to zero page to avoid speculatively fetching new entries.
 	 */
 	cpu_uninstall_idmap();
+	sctlr_user_cpu_reset();
 
 	if (system_uses_irq_prio_masking())
 		init_gic_priority_masking();
