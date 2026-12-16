@@ -6176,7 +6176,6 @@ impl Queue {
             Err(e) => self.fw.published_or_lost(Err(e), "compute doorbell refused"),
         }
         pipe.registered = true;
-        self.fw.maybe_arm_classic_stamp_rescan(self.stamp_slot.in_flight());
         self.fw.classic_note_compute(self.vm.id, fence.clone(), classic_rt);
         *manager_freed = match unit {
             Some(k) => self.fw.classic_scs_bind(k, &manager, &fence),
@@ -6810,10 +6809,8 @@ impl Queue {
         if let Some(page) = scs_page.as_ref() {
             *manager_freed = pipe.scs_bound.bind(page, &fence);
         }
-        let render_in_flight_after = st.stamp_slot.in_flight();
         if !self.fw.is_healthy() { st.stamp_slot.abort_all(EIO); }
         drop(rp_guard);
-        self.fw.maybe_arm_classic_stamp_rescan(render_in_flight_after);
         self.fw.classic_note_render(
             self.vm.id, fence.clone(), cmd.render.render_flags
             & uapi::drm_aurora_render_flags_DRM_AURORA_RENDER_MESH_OUTPUT != 0, acq.init_buffer,
@@ -6827,7 +6824,7 @@ impl Queue {
     fn submit_sksm_render<'a>(
         &self, g: &mut QueueInner, db: &mut KickDoorbells<'_>, head: &mut Option<Deferred>,
         prepared_ts: &mut KVec<(u32, KBox<TsDropNode>)>, fw_waits: &mut FwWaits,
-        outputs: &KickOutputs, cmd: &DecodedCmd, cmds: &[DecodedCmd], ci: usize,
+        cmd: &DecodedCmd, cmds: &[DecodedCmd], ci: usize,
         stamp_prep: &mut StampPrep, room: &mut Option<RingRoom<'_>>,
         room2: &mut Option<RingRoom<'_>>, rend_slot: &Arc<StampSlot>, rend_pair: usize,
         wn: Option<WnClaim<'a>>, wn_share: Option<WnShare<'a>>,
@@ -7386,10 +7383,6 @@ impl Queue {
                 (u64::from(sr.fs_qid) << 40) | (kick_ts & ((1u64 << 40) - 1)),
                 Ordering::Release,
             );
-            if !rend_busy && !other_busy && batch_renders == 1 && render_backlog == 0
-                && outputs.len != 0 {
-                self.fw.probe_render_stamp(rend_slot);
-            }
         } else {
             shim::dsb_sy();
             publish_qos(sr);
@@ -7430,10 +7423,6 @@ impl Queue {
                     DoorbellKey { compute: false, dm: sksm_render_doorbell_dm(true, false), prio },
                     may_defer_doorbell(is_m5, rend_busy && m5_pair_busy, cmds.get(ci + 1), drained),
                 );
-                if !rend_busy && !other_busy && batch_renders == 1 && render_backlog == 0
-                    && outputs.len != 0 {
-                    self.fw.probe_render_stamp(rend_slot);
-                }
             }
         }
         let fs_qid_rec = sr.fs_qid;
@@ -8338,7 +8327,7 @@ impl Queue {
                         )?
                     } else {
                         self.submit_sksm_render(
-                            &mut g, &mut db, &mut head, prepared_ts, fw_waits, outputs, cmd,
+                            &mut g, &mut db, &mut head, prepared_ts, fw_waits, cmd,
                             &cmds, ci, &mut stamp_prep, &mut room, &mut room2, &rend_slot,
                             rend_pair, wn, wn_share, &mut render_wn, &mut render_power,
                             render_layout, mesh_storage, prep_rgen, drained, long, has_replay,

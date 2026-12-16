@@ -5014,26 +5014,6 @@ mod tests {
         eqs!(slot.retire_hardirq(s3, 1) => 1); checks!(!slot.front_finished(s3));
     }
     #[test]
-    fn test_stamp_rescan_noted_event() {
-        let queued = [0u64; 4];
-        for (times, comp) in [
-            (fence::FwTimes::M5Compute([0; 2]), true),
-            (fence::FwTimes::M5Render(queued.as_ptr()), false),
-        ] {
-            let (slot, t) = (stamp_slot!(40), 1_000_000);
-            let s1 = ok!(c4_slot_push(&slot, comp, times)).1;
-            slot.request_rescan(t); eqs!(slot.retire_hardirq(s1 - 1, 1) => 0);
-            checks!(slot.needs_rescan(s1 - 1, t), slot.needs_rescan(s1 - 1, t + 50_000),
-                slot.needs_rescan(s1, t + 100_000));
-            eqs!(slot.retire_hardirq(s1, 1) => 1); checks!(!slot.needs_rescan(s1, t + 100_000));
-            let s2 = ok!(c4_slot_push(&slot, comp, times)).1; slot.request_rescan(t + 200_000);
-            eqs!(slot.retire_hardirq(s2, 1) => 1); checks!(!slot.needs_rescan(s2, t + 200_000));
-            let s3 = ok!(c4_slot_push(&slot, comp, times)).1; slot.request_rescan(t + 300_000);
-            checks!(slot.needs_rescan(s2, t + 750_000), !slot.needs_rescan(s2, t + 800_000));
-            eqs!(slot.retire_hardirq(s3, 1) => 1);
-        }
-    }
-    #[test]
     fn test_active_slot_mask() {
         let mask = fw::ActiveSlotMask::new();
         checks!(mask.is_empty(), mask.snapshot().is_empty());
@@ -5084,34 +5064,12 @@ mod tests {
         checks!(mask.is_empty());
     }
     #[test]
-    fn test_stamp_rescan_backoff() {
-        use core::sync::atomic::AtomicU32;
-
+    fn test_syncobj_wait_hint_ms() {
         eqs!(
-            fw::STAMP_RESCAN_NS => 8_000,
-            fw::STAMP_RESCAN_STEPS_NS => [8_000, 20_000, 50_000],
             fw::syncobj_wait_hint_ms(false, false) => fw::SYNCOBJ_WAIT_HINT_SHORT_MS,
             fw::syncobj_wait_hint_ms(true, false) => fw::SYNCOBJ_WAIT_HINT_LONG_MS,
             fw::syncobj_wait_hint_ms(false, true) => fw::SYNCOBJ_WAIT_HINT_LONG_MS,
             fw::syncobj_wait_hint_ms(true, true) => fw::SYNCOBJ_WAIT_HINT_LONG_MS
-        );
-
-        let step = AtomicU32::new(0);
-        // No progress escalates 8 -> 20 -> 50 -> 50 us.
-        eqs!(
-            fw::next_stamp_rescan_ns(&step, true, false) => 20_000,
-            fw::next_stamp_rescan_ns(&step, true, false) => 50_000,
-            fw::next_stamp_rescan_ns(&step, true, false) => 50_000
-        );
-        // Progress resets immediately back to the 8 us step.
-        eqs!(
-            fw::next_stamp_rescan_ns(&step, true, true) => 8_000,
-            fw::next_stamp_rescan_ns(&step, true, false) => 20_000
-        );
-        // Clearing lag stops the timer and resets step to 0.
-        eqs!(
-            fw::next_stamp_rescan_ns(&step, false, false) => 0,
-            fw::next_stamp_rescan_ns(&step, true, false) => 20_000
         );
     }
     #[test]
@@ -5134,25 +5092,6 @@ mod tests {
         let work_end = fw::CL_R_WORK_BASE_GVA
             + (fw::CLASSIC_RENDER_MAX_PAIRS as u64) * (fw::CL_R_WORK_TOTAL_BYTES as u64);
         checks!(work_end <= 0x70_0400_0000);
-    }
-    #[test]
-    fn test_classic_stamp_rescan_predicate() {
-        use core::sync::atomic::AtomicU32;
-        checks!(
-            !fw::classic_needs_stamp_rescan(0),
-            !fw::classic_needs_stamp_rescan(1),
-            fw::classic_needs_stamp_rescan(2),
-            fw::classic_needs_stamp_rescan(4),
-            fw::classic_needs_stamp_rescan(vm::CLASSIC_RENDER_SLOTS)
-        );
-        let step = AtomicU32::new(0);
-        // Pipelined submits keep rescanning with stepped backoff until in_flight drops to <= 1.
-        eqs!(
-            fw::next_stamp_rescan_ns(&step, fw::classic_needs_stamp_rescan(4), false) => 20_000,
-            fw::next_stamp_rescan_ns(&step, fw::classic_needs_stamp_rescan(3), true) => 8_000,
-            fw::next_stamp_rescan_ns(&step, fw::classic_needs_stamp_rescan(1), true) => 0,
-            fw::next_stamp_rescan_ns(&step, fw::classic_needs_stamp_rescan(0), false) => 0
-        );
     }
     #[test]
     fn test_fw_wait_timeline_leaves() {
