@@ -1720,6 +1720,54 @@ static void ave_t8112_26b123_build(struct kunit *test)
 }
 
 /*
+ * The A18 Pro: the 27.2 stub's sizes keep ave_t8140 (device 26, type 26, the
+ * 26B123 layout); the 26.6.2 stub's select the 9003.78.0 build (device 29,
+ * type 27), whatever their order in the match table.
+ */
+static void ave_t8140_26b123_build(struct kunit *test)
+{
+	const struct ave_variant *n = ave_t8140.next_build;
+	const struct ave_fw_layout *l;
+
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	KUNIT_ASSERT_EQ(test, ave_t8140.build_count, 1U);
+	KUNIT_EXPECT_EQ(test, ave_t8140.builds[0].text_size, 0x154000U);
+	KUNIT_EXPECT_EQ(test, ave_t8140.builds[0].data_size, 0x130000U);
+	KUNIT_EXPECT_EQ(test, ave_t8140.builds[0].text_crc, AVE_FW_TEXT_CRC_T8140_26B123);
+	KUNIT_EXPECT_EQ(test, ave_t8140.builds[0].text_boot_word, 0x4224U);
+	KUNIT_EXPECT_EQ(test, ave_t8140.boot_device_id, 26U);
+	KUNIT_EXPECT_EQ(test, ave_t8140.device_type, 26U);
+	KUNIT_EXPECT_TRUE(test, ave_t8140.boot_qualified);
+
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t8140, 0x154000, 0x130000),
+			    &ave_t8140);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t8140, 0x14c000, 0x130000), n);
+	/* The M4's 27.2 sizes are not this chip's: refused by size. */
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t8140, 0x154000, 0x12c000),
+			    &ave_t8140);
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t8140, 0x154000, 0x12c000));
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(&ave_t8140, 0x14c000, 0x130000));
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(n, 0x154000, 0x130000));
+
+	/* The 26.6.2 build is unchanged. */
+	KUNIT_EXPECT_NULL(test, n->next_build);
+	KUNIT_EXPECT_TRUE(test, n->boot_qualified);
+	KUNIT_EXPECT_PTR_EQ(test, n->regs, ave_t8140.regs);
+	KUNIT_EXPECT_EQ(test, n->boot_device_id, 29U);
+	KUNIT_EXPECT_EQ(test, n->device_type, 27U);
+	KUNIT_EXPECT_EQ(test, n->boot_arg_value, ave_t8140.boot_arg_value);
+	KUNIT_EXPECT_EQ(test, n->lfs_ref_scale, ave_t8140.lfs_ref_scale);
+	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(n, 0x14c000, 0x130000));
+
+	/* 26B123 command sizes, not 26A428's. */
+	l = ave_layout_for_crc(AVE_FW_TEXT_CRC_T8140_26B123);
+	KUNIT_EXPECT_PTR_EQ(test, l, &ave_layout_26b123);
+	KUNIT_ASSERT_NOT_NULL(test, l);
+	KUNIT_EXPECT_EQ(test, l->bytes[0][AVE_IMAGE_PROCESS], 0x6e08U);
+	KUNIT_EXPECT_EQ(test, l->bytes[1][AVE_IMAGE_PROCESS], 0x78c8U);
+}
+
+/*
  * The M4 with the 26.6.2 stub: its segment sizes select the 9003.78.0 build
  * (device 26, handshake type 24, the 9003.78.0 layout); the 27.2 stub's sizes
  * keep ave_t8132 (device 23, type 23, the 26B123 layout).
@@ -1881,6 +1929,47 @@ static void ave_t6001_build(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6001_6070),
 			    &ave_layout_6070_11_1);
 	KUNIT_EXPECT_NULL(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6001_6070 ^ 1));
+}
+
+/*
+ * The M1 Pro (T6000) and M1 Max (T6001) with the macOS 27.2 (26B123) stub:
+ * each chip's segment sizes select the 26B123 variant (device/type 11,
+ * 26B123 command layout) and pin its own TEXT CRC (with link cell 0x423c
+ * zeroed, retrying 0x4224 if set). Cross-matched sizes stay refused.
+ */
+static void ave_t6000_26b123_build(struct kunit *test)
+{
+	const struct ave_variant *n = ave_t6000.next_build;
+
+	KUNIT_ASSERT_NOT_NULL(test, n);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6000, 0x11c000, 0x128000), n);
+	KUNIT_EXPECT_PTR_EQ(test, ave_fw_select_build(&ave_t6000, 0x13c000, 0x134000), n);
+	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(n, 0x11c000, 0x128000));
+	KUNIT_EXPECT_TRUE(test, ave_fw_sizes_match(n, 0x13c000, 0x134000));
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(n, 0x11c000, 0x134000));
+	KUNIT_EXPECT_FALSE(test, ave_fw_sizes_match(n, 0x13c000, 0x128000));
+	KUNIT_EXPECT_NULL(test, n->next_build);
+	KUNIT_EXPECT_EQ(test, n->boot_device_id, 11U);
+	KUNIT_EXPECT_EQ(test, n->device_type, 11U);
+	KUNIT_EXPECT_EQ(test, n->text_link_cell, 0x423cU);
+	KUNIT_EXPECT_EQ(test, n->mbox_idle, 0x38U);
+	KUNIT_EXPECT_TRUE(test, n->restore_data_first);
+	KUNIT_EXPECT_TRUE(test, n->boot_qualified);
+	KUNIT_ASSERT_EQ(test, n->build_count, 2U);
+	KUNIT_EXPECT_EQ(test, n->builds[0].text_size, 0x11c000U);
+	KUNIT_EXPECT_EQ(test, n->builds[0].data_size, 0x128000U);
+	KUNIT_EXPECT_EQ(test, n->builds[0].text_crc, AVE_FW_TEXT_CRC_T6000_26B123);
+	KUNIT_EXPECT_EQ(test, n->builds[0].text_boot_word, 0x4224U);
+	KUNIT_EXPECT_TRUE(test, ave_fw_known_crc(AVE_FW_TEXT_CRC_T6000_26B123));
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6000_26B123),
+			    &ave_layout_26b123);
+	KUNIT_EXPECT_EQ(test, n->builds[1].text_size, 0x13c000U);
+	KUNIT_EXPECT_EQ(test, n->builds[1].data_size, 0x134000U);
+	KUNIT_EXPECT_EQ(test, n->builds[1].text_crc, AVE_FW_TEXT_CRC_T6001_26B123);
+	KUNIT_EXPECT_EQ(test, n->builds[1].text_boot_word, 0x4224U);
+	KUNIT_EXPECT_TRUE(test, ave_fw_known_crc(AVE_FW_TEXT_CRC_T6001_26B123));
+	KUNIT_EXPECT_PTR_EQ(test, ave_layout_for_crc(AVE_FW_TEXT_CRC_T6001_26B123),
+			    &ave_layout_26b123);
 }
 
 /*
@@ -2747,6 +2836,163 @@ static void ave_hevc_vui_colorimetry(struct kunit *test)
 	}
 }
 
+/*
+ * Gen 19 (T8152 / M6) widens the HEVC CTB from 32x32 to 64x64: verify Start
+ * updates both SPS log2_diff_max_min_luma_coding_block_size (+0x6744) and PPS
+ * diff_cu_qp_delta_depth (+0x9df4) from 2 to 3 while leaving non-Gen 19 at 2.
+ */
+static void ave_gen19_hevc_ctb_qp_depth(struct kunit *test)
+{
+	const struct ave_fw_layout *fw = &ave_layout_26b123;
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	struct ave_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct ave_session *sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+	size_t len = fw->bytes[1][AVE_IMAGE_START];
+	u8 *cmd = kunit_kzalloc(test, len, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, sess);
+	KUNIT_ASSERT_NOT_NULL(test, cmd);
+
+	ave->layout = fw;
+	ctx->ave = ave;
+	ctx->sess = sess;
+	ave_test_session(sess, AVE_CODEC_HEVC, 1920, 1080, true);
+
+	sess->p.gen19 = false;
+	KUNIT_ASSERT_EQ(test, ave_build_start(ctx, cmd, len), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + 0x66c0), 60U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + 0x66c4), 34U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + 0x6744), 2U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + 0x9df4), 2U);
+
+	sess->p.gen19 = true;
+	KUNIT_ASSERT_EQ(test, ave_build_start(ctx, cmd, len), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + 0x66c0), 30U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + 0x66c4), 17U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + 0x6744), 3U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + 0x9df4), 3U);
+	KUNIT_EXPECT_EQ(test, ave_layout_6070_11_1.start[1].hevc_rc_960c, 0U);
+}
+
+static void ave_6070_portrait(struct kunit *test)
+{
+	static const struct {
+		u32 width, height;
+	} cases[] = { { 1080, 1920 }, { 2160, 3840 } };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		u32 w = cases[i].width, h = cases[i].height;
+		u32 cw = ALIGN(w, 16), ch = ALIGN(h, 16);
+
+		for (unsigned int c = AVE_CODEC_H264; c <= AVE_CODEC_HEVC; c++) {
+			struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+			struct ave_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+			struct ave_session *sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+			const struct ave_start_layout *sl = &ave_layout_6070_11_1.start[c - 1];
+			const struct ave_proc_layout *pl = &ave_layout_6070_11_1.process[c - 1];
+			size_t slen = ave_layout_6070_11_1.bytes[c - 1][AVE_IMAGE_START];
+			size_t plen = ave_layout_6070_11_1.bytes[c - 1][AVE_IMAGE_PROCESS];
+			u8 *start = kunit_kzalloc(test, slen, GFP_KERNEL);
+			u8 *proc = kunit_kzalloc(test, plen, GFP_KERNEL);
+
+			KUNIT_ASSERT_TRUE(test, ave && ctx && sess && start && proc);
+			ave_test_6070_session(test, ave, ctx, sess, c, w, h);
+			if (c == AVE_CODEC_HEVC && w == 2160) {
+				sess->p.profile = 2;
+				sess->p.bit_depth = 10;
+				sess->p.min_qp = -12;
+				sess->p.stride *= 2;
+				sess->p.coded_cap = ALIGN(sess->p.coded_cap * 5 / 4, SZ_16K);
+			}
+			KUNIT_ASSERT_EQ(test, ave_build_start(ctx, start, slen), 0);
+			KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->coded_w), cw);
+			KUNIT_EXPECT_EQ(test, get_unaligned_le32(start + sl->coded_h), ch);
+			if (c == AVE_CODEC_H264) {
+				KUNIT_EXPECT_EQ(test, start[sl->h264_crop], (u8)(cw != w));
+				KUNIT_EXPECT_EQ(test,
+						get_unaligned_le32(start + sl->h264_crop_right),
+						(cw - w) / 2);
+				KUNIT_EXPECT_EQ(test,
+						get_unaligned_le32(start + sl->h264_crop_bottom),
+						(ch - h) / 2);
+				KUNIT_EXPECT_EQ(test,
+						get_unaligned_le32(start + sl->h264_width_mbs),
+						cw / 16 - 1);
+				KUNIT_EXPECT_EQ(test,
+						get_unaligned_le32(start + sl->h264_height_mbs),
+						ch / 16 - 1);
+			} else {
+				KUNIT_EXPECT_EQ(test,
+						get_unaligned_le32(start + sl->hevc_width), cw);
+				KUNIT_EXPECT_EQ(test,
+						get_unaligned_le32(start + sl->hevc_height), ch);
+				KUNIT_EXPECT_EQ(test,
+						get_unaligned_le32(start + sl->hevc_conf),
+						(u32)(cw != w || ch != h));
+				KUNIT_EXPECT_EQ(test,
+						get_unaligned_le32(start + sl->hevc_conf_right),
+						(cw - w) / 2);
+				KUNIT_EXPECT_EQ(test,
+						get_unaligned_le32(start + sl->hevc_width_ctb),
+						DIV_ROUND_UP(cw, 32));
+				KUNIT_EXPECT_EQ(test,
+						get_unaligned_le32(start + sl->hevc_height_ctb),
+						DIV_ROUND_UP(ch, 32));
+			}
+			KUNIT_ASSERT_EQ(test,
+					ave_build_process(ctx, proc, plen, 0, 0x8f0000000ULL,
+							  4000000, false, false),
+					0);
+			KUNIT_EXPECT_EQ(test, get_unaligned_le32(proc + pl->in_w), w);
+			KUNIT_EXPECT_EQ(test, get_unaligned_le32(proc + pl->in_h), h);
+			if (pl->crop)
+				KUNIT_EXPECT_EQ(test, get_unaligned_le32(proc + pl->crop),
+						(u32)(cw != w || ch != h));
+		}
+	}
+}
+
+static void ave_counted_h264_max_height(struct kunit *test)
+{
+	static const struct ave_fw_layout *const layouts[] = {
+		&ave_layout_26a428, &ave_layout_26b123,
+	};
+
+	for (unsigned int l = 0; l < ARRAY_SIZE(layouts); l++) {
+		const struct ave_start_layout *sl =
+			&layouts[l]->start[AVE_CODEC_H264 - 1];
+		struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+		struct ave_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+		struct ave_session *sess =
+			kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+		size_t slen = layouts[l]->bytes[AVE_CODEC_H264 - 1][AVE_IMAGE_START];
+		u8 *start = kunit_kzalloc(test, slen, GFP_KERNEL);
+
+		KUNIT_ASSERT_TRUE(test, ave && ctx && sess && start);
+		ave->layout = layouts[l];
+		ctx->ave = ave;
+		ctx->sess = sess;
+		ave_test_session(sess, AVE_CODEC_H264, 2304, 4096, false);
+		KUNIT_ASSERT_EQ(test, ave_build_start(ctx, start, slen), 0);
+
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le16(start + sl->mb_height),
+				    256, "layout %u", l);
+		KUNIT_EXPECT_EQ_MSG(test, start[sl->mb_height + 2], 1, "layout %u", l);
+		KUNIT_EXPECT_EQ_MSG(test, start[sl->mb_height + 3], 1, "layout %u", l);
+		KUNIT_EXPECT_EQ_MSG(test, get_unaligned_le32(start + sl->mb_size),
+				    (255U << 16) | 143U, "layout %u", l);
+		KUNIT_EXPECT_EQ_MSG(test,
+				    get_unaligned_le32(start + sl->h264_max_refs) >> 16,
+				    144U, "layout %u", l);
+		if (sl->h264_height_mbs)
+			KUNIT_EXPECT_EQ_MSG(test,
+					    get_unaligned_le32(start + sl->h264_height_mbs),
+					    255U, "layout %u", l);
+	}
+}
+
 static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_t6041_text_boot_word),
 	KUNIT_CASE(ave_9003_byte_equality), KUNIT_CASE(ave_9003_hevc_main10),
@@ -2774,13 +3020,18 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_t8112_26b123_build),
 	KUNIT_CASE(ave_t8122_25g83_build),
 	KUNIT_CASE(ave_t8132_25g83_build),
+	KUNIT_CASE(ave_t8140_26b123_build),
 	KUNIT_CASE(ave_t6041_26b123_build),
 	KUNIT_CASE(ave_t6001_build),
+	KUNIT_CASE(ave_t6000_26b123_build),
 	KUNIT_CASE(ave_hevc_bframe_extra_bits),
 	KUNIT_CASE(ave_t8103_26b123_build),
 	KUNIT_CASE(ave_t8103_cpu_dart_filter),
 	KUNIT_CASE(ave_t6050_cpu_dart_filter),
 	KUNIT_CASE(ave_empty_last_buf_metadata_reset),
+	KUNIT_CASE(ave_gen19_hevc_ctb_qp_depth),
+	KUNIT_CASE(ave_6070_portrait),
+	KUNIT_CASE(ave_counted_h264_max_height),
 	{}
 };
 

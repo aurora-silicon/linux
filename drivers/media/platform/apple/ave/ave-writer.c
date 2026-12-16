@@ -972,7 +972,7 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 			put_unaligned_le16(p->refs - 1, cmd + l->max_refs_copy);
 			ave_put32(cmd, l->mb_size,
 				  ((p->ch / 16 - 1) << 16) | (p->cw / 16 - 1));
-			cmd[l->mb_height] = p->ch / 16;
+			ave_put16(cmd, l->mb_height, p->ch / 16);
 			cmd[l->mb_height + 2] = 1;
 			cmd[l->mb_height + 3] = 1;
 			cmd[l->crop_copy] = crop;
@@ -1067,6 +1067,12 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->hevc_rc_270c, 2);
 	ave_start_put32(cmd, l->hevc_rc_9604, cq ? 2 : 0);
 	ave_start_put32(cmd, l->hevc_rc_9608, cq ? 0 : 0x10000);
+	/*
+	 * PPS diff_cu_qp_delta_depth: keep the 8x8 quantization-group
+	 * granularity when Gen 19 widens the HEVC CTB from 32x32 (log2=5,
+	 * depth=2) to 64x64 (log2=6, depth=3).
+	 */
+	ave_start_put32(cmd, l->hevc_rc_960c, p->gen19 ? 3 : 2);
 	ave_start_put32(cmd, l->hevc_level_a,
 			fw->kind == AVE_LAYOUT_6070 ? ave_hevc_level_idc(p->level) :
 							 p->level);

@@ -7,12 +7,16 @@ static void apple_pcie_cio_set_changed(struct apple_pcie *pcie, bool changed)
 		WRITE_ONCE(pcie->cio_changed, changed);
 }
 
+/*
+ * Asked by the NHI for a sleep its CIO transaction covers: every deep sleep, and a
+ * suspend-to-idle with this tunnel up, which would otherwise keep the link.
+ */
 int apple_pcie_tunnel_cio_prepare(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
 	int ret;
 
-	if (!pcie || !pcie->cio_dart || pm_suspend_target_state != PM_SUSPEND_MEM)
+	if (!pcie || !pcie->cio_dart || pm_suspend_target_state == PM_SUSPEND_ON)
 		return -EOPNOTSUPP;
 	if (pcie->cio_prepared || !list_is_singular(&pcie->ports) ||
 	    pcie->bus_stopped || pcie->resume_failed ||
@@ -127,7 +131,7 @@ static int apple_pcie_cio_resume(struct apple_pcie *pcie)
 		return ret;
 	}
 	apple_pcie_tunnel_link_up(pcie);
-	apple_pcie_tunnel_wait_ready(pcie);
+	apple_pcie_tunnel_wait_resume_ready(pcie);
 	if (!(apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP))
 		return -ENOLINK;
 	WRITE_ONCE(port->started, true);

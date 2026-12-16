@@ -5,7 +5,8 @@
 Control: tools/aurora-fwabi/inventory.py over this tree marks every GPU
 binding, every AVE facts entry and the DCP 27.2 table GENERATED, every
 kernel rule finds at least one site, no PLANNED row lacks an owner, every rule names
-its input (ipsw, kdk, live or none; live or none exactly for CANNOT), and no source line is
+its input (ipsw, kdk, live or none; live or none exactly for CANNOT), every
+DRIVER_OWN name is a row no check proves, and no source line is
 claimed by two rules (a site counted twice skews the coverage totals).
 With a synthetic aura tree, aura_generated() takes the fw_versions rows whose
 release aura's own check binds to a restore image, and none at all when that
@@ -129,6 +130,21 @@ def aura_handoff():
             assert seen == {'V1_0'}, f'aura firmware.c rows (a commented release must not count): {seen}'
 
 
+def gate_fold():
+    rel = lambda s, st: {'area': inv.AURA_OS_AREA, 'path': 'src/firmware.c', 'symbol': s, 'lines': [9],
+                         'status': st, 'input': 'ipsw' if st == 'GENERATED' else 'live', 'note': 'x'}
+    gate = lambda s: {'area': inv.AURA_HANDOFF_AREA, 'path': 'src/kboot.c', 'symbol': s, 'lines': [3],
+                      'status': 'CANNOT', 'input': 'none', 'note': inv.AURA_GATE}
+    rows = [rel('V12_3', 'GENERATED'), rel('V14_7', 'CANNOT'), gate('V12_3'), gate('V14_7'), gate('V9_9')]
+    inv.fold_gates(rows)
+    got = {(r['symbol'], r['status'], r['input']) for r in rows[2:]}
+    want = {('V12_3', 'CANNOT', 'none'), ('V14_7', 'CANNOT', 'none'), ('V9_9', 'CANNOT', 'none')}
+    assert got == want, f'a gate keeps CANNOT/none whatever its release: {got}'
+    assert rows[2]['note'].endswith('GENERATED at src/firmware.c:9'), rows[2]['note']
+    assert rows[3]['note'].endswith('CANNOT at src/firmware.c:9'), rows[3]['note']
+    assert rows[4]['note'] == inv.AURA_GATE, 'a gate with no definition keeps its reason'
+
+
 def sweep_binding():
     g = ('gpu-sha256', 'drivers/gpu/drm/asahi/hw/t1.rs', 'Apple GFX 1A1 for T1')
     u = ('uuid', 'drivers/gpu/drm/apple/d.h', 'D_UUID')
@@ -144,9 +160,20 @@ def main():
     aura_binding()
     sweep_binding()
     aura_handoff()
+    gate_fold()
     rows = inv.scan({'linux': ROOT, 'aura': None})
     syms, _ = inv.generated()
     gen = {(r['path'], r['symbol']) for r in rows if r['status'] == 'GENERATED'}
+    windows = {r['symbol'] for r in rows if r['area'] == 'PMP SRAM keep windows'}
+    assert {'HW_CFG_T6041', 'HW_CFG_T8132', 'HW_CFG_T8112'} <= windows
+    assert all(('drivers/soc/apple/pmp.rs', name) in gen for name in ('HW_CFG_T6041', 'HW_CFG_T8132', 'HW_CFG_T8140'))
+    assert ('drivers/soc/apple/sleep-t6040.h', 't6040_wake_mask') in gen
+    for name in ('t6040_cluster_first_bit', 't6040_cluster_slots', 't6040_cpu_start_first_bit',
+                 'slots', 't6040_atc_common', 't6040_atc_words'):
+        assert ('drivers/soc/apple/sleep-t6040.h', name) in gen
+    nco = [r for r in rows if r['symbol'].startswith('T6020_NCO_')]
+    assert ('drivers/soc/apple/sleep-t6020.h', 'T6020_NCO_CHANS') in gen
+    assert len(nco) == 10 and sum(r['input'] == 'none' for r in nco) == 9
     missing = syms - gen
     assert not missing, f'generator bindings the inventory does not see: {sorted(missing)}'
     areas = {r['area'] for r in rows}
@@ -156,6 +183,9 @@ def main():
     bad = [a for a, _, _, _, status, _, source in inv.RULES
            if source not in ('ipsw', 'kdk', 'live', 'none') or (status == 'CANNOT') != (source in ('live', 'none'))]
     assert not bad, f'rules whose input is unknown or disagrees with CANNOT: {bad}'
+    own = {(path, sym) for path, why in inv.DRIVER_OWN.items() for names in why.values() for sym in names}
+    cannot = {(r['path'], r['symbol']) for r in rows if r['status'] == 'CANNOT' and r['input'] == 'none'}
+    assert own <= cannot, f'DRIVER_OWN names that are no row, or that a check proves: {sorted(own - cannot)}'
     claims = defaultdict(set)
     for r in rows:
         for n in r['lines']:

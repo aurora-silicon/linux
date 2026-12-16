@@ -11,6 +11,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regulator/consumer.h>
 
 #include <drm/clients/drm_client_setup.h>
@@ -219,6 +220,23 @@ static int simplefb_get_panel_height_mm_of(struct drm_device *dev,
 					   struct device_node *of_panel_node)
 {
 	return __simplefb_get_panel_size_mm_of(dev, of_panel_node, "height-mm");
+}
+
+/*
+ * The driver of enabled display hardware creates its own connector for the
+ * panel before it removes simpledrm's, and userspace can hold the removed
+ * device open. An eDP connector in simpledrm would then push the panel's
+ * name from eDP-1 to eDP-2. With the display hardware disabled, simpledrm's
+ * connector is the only one the panel gets.
+ */
+static bool simplefb_display_disabled_of(struct device_node *of_node)
+{
+	struct device_node *display_node = of_parse_phandle(of_node, "display", 0);
+	bool disabled = display_node && !of_device_is_available(display_node);
+
+	of_node_put(display_node);
+
+	return disabled;
 }
 
 /*
@@ -559,10 +577,34 @@ static int simpledrm_device_attach_genpd(struct simpledrm_device *sdev)
 
 	return devm_add_action_or_reset(dev, simpledrm_device_detach_genpd, sdev);
 }
+
+static void simpledrm_device_keep_genpd_awake(struct simpledrm_device *sdev,
+					      struct device *dev)
+{
+	int i;
+
+	if (dev->pm_domain)
+		device_set_awake_path(dev);
+
+	if (sdev->pwr_dom_count <= 1)
+		return;
+
+	for (i = 0; i < sdev->pwr_dom_count; i++) {
+		if (!IS_ERR_OR_NULL(sdev->pwr_dom_devs[i]))
+			device_set_awake_path(sdev->pwr_dom_devs[i]);
+	}
+}
 #else
 static int simpledrm_device_attach_genpd(struct simpledrm_device *sdev)
 {
 	return 0;
+}
+
+static void simpledrm_device_keep_genpd_awake(struct simpledrm_device *sdev,
+					      struct device *dev)
+{
+	if (dev->pm_domain)
+		device_set_awake_path(dev);
 }
 #endif
 
@@ -632,6 +674,7 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 	struct drm_crtc *crtc;
 	struct drm_encoder *encoder;
 	struct drm_connector *connector;
+	int connector_type = DRM_MODE_CONNECTOR_Unknown;
 	unsigned long max_width, max_height;
 	size_t nformats;
 	int ret;
@@ -688,6 +731,8 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 			return ERR_CAST(mem);
 		panel_node = of_parse_phandle(of_node, "panel", 0);
 		if (panel_node) {
+			if (simplefb_display_disabled_of(of_node))
+				connector_type = DRM_MODE_CONNECTOR_eDP;
 			/*
 			 * Ignore errors from parsing the physical panel
 			 * size. Using the pre-initialized sizes of 0 will
@@ -865,7 +910,7 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 
 	connector = &sdev->connector;
 	ret = drm_connector_init(dev, connector, &simpledrm_connector_funcs,
-				 DRM_MODE_CONNECTOR_Unknown);
+				 connector_type);
 	if (ret)
 		return ERR_PTR(ret);
 	drm_connector_helper_add(connector, &simpledrm_connector_helper_funcs);
@@ -918,7 +963,35 @@ static int simpledrm_pm_resume(struct device *dev)
 	return drm_mode_config_helper_resume(drm);
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(simpledrm_pm_ops, simpledrm_pm_suspend, simpledrm_pm_resume);
+static int simpledrm_pm_freeze(struct device *dev)
+{
+	struct simpledrm_device *sdev = dev_get_drvdata(dev);
+	int ret;
+
+	ret = simpledrm_pm_suspend(dev);
+	if (ret)
+		return ret;
+
+	/*
+	 * simpledrm has no knowledge of the display hardware or coprocessor
+	 * behind its bootloader-enabled power domains. Keep them awake across
+	 * hibernation freeze (including the resuming kernel's freeze before
+	 * swsusp_arch_resume()) so genpd_freeze_noirq() does not power-gate
+	 * display domains out from under a live scanout or quiesced display
+	 * coprocessor.
+	 */
+	simpledrm_device_keep_genpd_awake(sdev, dev);
+	return 0;
+}
+
+static const struct dev_pm_ops simpledrm_pm_ops = {
+	.suspend = pm_sleep_ptr(simpledrm_pm_suspend),
+	.resume = pm_sleep_ptr(simpledrm_pm_resume),
+	.freeze = pm_sleep_ptr(simpledrm_pm_freeze),
+	.thaw = pm_sleep_ptr(simpledrm_pm_resume),
+	.poweroff = pm_sleep_ptr(simpledrm_pm_suspend),
+	.restore = pm_sleep_ptr(simpledrm_pm_resume),
+};
 
 static int simpledrm_probe(struct platform_device *pdev)
 {

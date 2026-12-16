@@ -305,19 +305,28 @@ void avd_frame_put_refs(struct avd_frame *f)
 
 int avd_init_job(struct avd_ctx *ctx, enum avd_codec codec, size_t segments)
 {
-	int ret = 0;
 	struct avd_job *job = &ctx->job;
+	size_t i;
 
 	job->codec = codec;
 	job->num = 0;
 	job->overflow = false;
-	/* A table that was built but never submitted still belongs to us. */
-	kvfree(job->segments);
-	job->segments = kvcalloc(segments, sizeof(*job->segments), GFP_KERNEL);
-	job->max = job->segments ? segments : 0;
-	if (!job->segments)
-		ret = -ENOMEM;
-	return ret;
+	if (!job->segments || segments > job->cap) {
+		struct avd_segment *buf;
+
+		buf = kvmalloc_array(segments, sizeof(*buf), GFP_KERNEL);
+		if (!buf) {
+			job->max = 0;
+			return -ENOMEM;
+		}
+		kvfree(job->segments);
+		job->segments = buf;
+		job->cap = segments;
+	}
+	for (i = 0; i < segments; i++)
+		job->segments[i].num = 0;
+	job->max = segments;
+	return 0;
 }
 
 int avd_submit_job(struct avd_ctx *ctx)
@@ -722,12 +731,12 @@ static const struct avd_variant avd_t8132_variant = {
 			AVD_CAPABILITY_VP9 |
 			AVD_CAPABILITY_AV1,
 	/*
-	 * The node places the SRAM at code + 0x14000, as on T6040/T6041, so the
-	 * queued transport needs the tier 2 image; tier 1 still decodes over
-	 * the legacy transport.
+	 * T8132 requires the tier 1 firmware image whose tunables match its
+	 * internal AVD SRAM size (tier 2 allocates larger T6040/T6041 AV1
+	 * buffers that overrun T8132 SRAM and fault AFISOCNI2). Current
+	 * avd-fw-v5-t1.bin builds also match the 0x1094000 SRAM aperture.
 	 */
-	.fw_name = "apple/avd-fw-v5-t2.bin",
-	.fw_name_fallback = "apple/avd-fw-v5-t1.bin",
+	.fw_name = "apple/avd-fw-v5-t1.bin",
 	.revision = 4,
 	.vp_slot_offset = 0xc,
 	.submit_offset = 0x40,
@@ -1165,6 +1174,7 @@ static int avd_probe(struct platform_device *pdev)
 		guard(mutex)(&avd->vdev_lock);
 		avd->ready = true;
 	}
+	device_enable_async_suspend(avd->dev);
 	return 0;
 
 err_disable_runtime_pm:

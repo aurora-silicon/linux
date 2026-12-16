@@ -18,6 +18,25 @@
 
 #include <linux/types.h>
 
+/* -- application-key files and waits ------------------------------------ */
+
+void *sep_key_register(const char *name, u16 mode, void *ctx,
+		       int (*open)(void *, void **),
+		       void (*release)(void *),
+		       long (*ioctl)(void *, unsigned int, unsigned long));
+void sep_key_unregister(void *device);
+void *sep_key_event_new(void);
+void sep_key_event_free(void *event);
+u64 sep_key_event_sequence(void *event);
+void sep_key_event_wake(void *event);
+int sep_key_event_wait(void *event, u64 sequence, u32 timeout_ms);
+int sep_context_file_new(void *ctx, void (*release)(void *),
+			 long (*ioctl)(void *, unsigned int, unsigned long),
+			 void **file, int *fd);
+void sep_context_file_finish(void *file, int fd, bool install);
+void *sep_context_file_get(int fd, void **ctx);
+void sep_context_file_put(void *file);
+
 struct apple_sep_fv_new_file_key;
 struct dev_pm_ops;
 
@@ -28,7 +47,8 @@ void sep_cancel_delayed_work_sync(void *work);
 
 int sep_pm_register(void *dev, void (*event)(bool entering),
 		    void (*hib)(int phase), int (*sleep)(void),
-		    void (*wake)(void), bool (*told)(void));
+		    void (*wake)(void), bool (*told)(void),
+		    void (*shutdown)(void));
 void sep_pm_unregister(void);
 int sep_pm_keep_domains(void *dev);
 int sep_pm_wait_gated(void *dev, unsigned int timeout_ms);
@@ -218,6 +238,20 @@ int sep_sensor_irq_wait(unsigned int timeout_ms);
 #define SEP_DIAG_PNON_FAILED		3
 #define SEP_DIAG_PNON_DIGEST_LEN	48
 
+/* Mirrored by diag.rs (Xars). */
+#define SEP_DIAG_XARS_PENDING		0
+#define SEP_DIAG_XARS_READY		1
+#define SEP_DIAG_XARS_READONLY		2
+#define SEP_DIAG_XARS_ABSENT		3
+#define SEP_DIAG_XARS_FLUSHED		4
+#define SEP_DIAG_XARS_FAILED		5
+
+/* Mirrored by diag.rs (Hdcp). */
+#define SEP_DIAG_HDCP_PENDING		0
+#define SEP_DIAG_HDCP_READY		1
+#define SEP_DIAG_HDCP_ABSENT		2
+#define SEP_DIAG_HDCP_QUARANTINED	3
+
 /*
  * Mirrored by diag.rs (Trusted). The word keeps the state in its low byte and,
  * for SEP_DIAG_TRUSTED_REFUSED, the enclave's status in the next one.
@@ -267,6 +301,8 @@ void sep_diag_set_os_identity(int source);
 void sep_diag_set_hwrng(bool registered);
 void sep_diag_set_stac(int state);
 void sep_diag_set_pnon(int state, const u8 *digest, size_t len);
+void sep_diag_set_xars(int state);
+void sep_diag_set_hdcp(int state);
 void sep_diag_set_offer(u8 endpoint, int state);
 unsigned int sep_diag_sse_event(void);
 unsigned int sep_diag_xarm_failed(void);

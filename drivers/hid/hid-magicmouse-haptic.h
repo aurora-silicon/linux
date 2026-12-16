@@ -123,8 +123,9 @@ static inline u8 magicmouse_haptic_apply_level(u8 base, u16 usage,
 		return magicmouse_haptic_scale(base, 17, 20);
 	case MAGICMOUSE_CLICK_FIRM:
 		if (usage == (HID_HP_WAVEFORMRELEASE & HID_USAGE))
-			return magicmouse_haptic_scale(base, 6, 5);
-		return magicmouse_haptic_scale(base, 13, 10);
+			return base;
+		/* Firm press and deep press are 5/4 of Medium. */
+		return magicmouse_haptic_scale(base, 5, 4);
 	case MAGICMOUSE_CLICK_MEDIUM:
 	default:
 		return base;
@@ -178,9 +179,7 @@ magicmouse_haptic_resolve_waveform(bool spi, u16 usage,
  * frequency.
  *
  * When @strength is zero, all tones are muted. On Light, normal press tones
- * are silenced and deep tones halved. On Firm, non-zero tones scale
- * proportionally with the base amplitude (13/10 for press/deep, 6/5 for
- * release).
+ * are silenced and deep tones halved. On Firm, tones follow the strength scaling.
  */
 static inline void magicmouse_haptic_shape_body(u8 *body, size_t len, u16 usage,
 						u8 strength, u8 softness,
@@ -215,10 +214,7 @@ static inline void magicmouse_haptic_shape_body(u8 *body, size_t len, u16 usage,
 			else if (usage == (APPLE_HP_WAVEFORMDEEPCLICK & HID_USAGE))
 				body[off + 1] = amp / 2;
 		} else if (level == MAGICMOUSE_CLICK_FIRM) {
-			if (usage == (HID_HP_WAVEFORMRELEASE & HID_USAGE))
-				body[off + 1] = magicmouse_haptic_scale(amp, 6, 5);
-			else
-				body[off + 1] = magicmouse_haptic_scale(amp, 13, 10);
+			body[off + 1] = magicmouse_haptic_apply_level(amp, usage, level);
 		}
 	}
 }
@@ -264,6 +260,7 @@ struct magicmouse_force_sample {
 	u32 max_pressure;
 	u32 second_pressure;
 	u8 active_fingers;
+	bool palm_pending;
 };
 
 struct magicmouse_force_state {
@@ -272,6 +269,7 @@ struct magicmouse_force_state {
 	bool button_down;
 	bool deep_down;
 	bool collective;
+	bool deferred_release;
 };
 
 enum magicmouse_click_event {
@@ -292,6 +290,7 @@ static inline void magicmouse_force_reset(struct magicmouse_force_state *st)
 	st->button_down = false;
 	st->deep_down = false;
 	st->collective = false;
+	st->deferred_release = false;
 }
 
 static inline void
@@ -338,13 +337,18 @@ magicmouse_haptic_force_step(struct magicmouse_force_state *st,
 			     u16 press_thr, u16 release_thr,
 			     u16 deep_thr, u16 deep_release_thr)
 {
-	u32 max_p, top2;
+	u32 max_p, top2, prev_max, prev_top2;
+	bool deferred;
 	u16 eff_release_thr, eff_deep_release_thr;
 	u32 collective_thr, col_release_thr;
 
 	if (!st || !sample)
 		return MAGICMOUSE_CLICK_NONE;
 
+	deferred = st->deferred_release;
+	st->deferred_release = false;
+	prev_max = st->filt_max;
+	prev_top2 = st->filt_top2;
 	max_p = min_t(u32, sample->max_pressure, U16_MAX);
 	top2 = max_p + min_t(u32, sample->second_pressure, U16_MAX);
 
@@ -352,8 +356,16 @@ magicmouse_haptic_force_step(struct magicmouse_force_state *st,
 		st->filt_max = 0;
 		st->filt_top2 = 0;
 	} else {
-		st->filt_max = magicmouse_force_filter_step(st->filt_max, max_p);
-		st->filt_top2 = magicmouse_force_filter_step(st->filt_top2, top2);
+		/*
+		 * After a gap the old force may belong to a confirmed palm.
+		 * Let it smooth a rise, but never hold a lighter contact down.
+		 */
+		if (deferred) {
+			prev_max = min(prev_max, max_p);
+			prev_top2 = min(prev_top2, top2);
+		}
+		st->filt_max = magicmouse_force_filter_step(prev_max, max_p);
+		st->filt_top2 = magicmouse_force_filter_step(prev_top2, top2);
 	}
 
 	if (!press_thr) {
@@ -379,13 +391,19 @@ magicmouse_haptic_force_step(struct magicmouse_force_state *st,
 	if (!st->button_down) {
 		if (!sample->active_fingers)
 			return MAGICMOUSE_CLICK_NONE;
-		if (st->filt_max >= press_thr) {
+		/*
+		 * Motion can raise the threshold while force builds up. When
+		 * it drops again, the filter can still carry force from a glide
+		 * or a finger that just lifted. Require the current frame to
+		 * reach the threshold too. Residual force alone cannot start a click.
+		 */
+		if (st->filt_max >= press_thr && max_p >= press_thr) {
 			st->button_down = true;
 			st->collective = false;
 			return MAGICMOUSE_CLICK_PRESS;
 		}
 		if (sample->active_fingers >= 2 &&
-		    st->filt_top2 >= collective_thr) {
+		    st->filt_top2 >= collective_thr && top2 >= collective_thr) {
 			st->button_down = true;
 			st->collective = true;
 			return MAGICMOUSE_CLICK_PRESS;
@@ -395,6 +413,17 @@ magicmouse_haptic_force_step(struct magicmouse_force_state *st,
 
 	if (st->filt_max <= eff_release_thr &&
 	    (!st->collective || st->filt_top2 <= col_release_thr)) {
+		/*
+		 * Skip the uncertain sample entirely. Restarting the filter
+		 * from zero can release a steady drag on the next report.
+		 * Bound the delay even when different paths keep arriving.
+		 */
+		if (sample->palm_pending && !deferred) {
+			st->filt_max = prev_max;
+			st->filt_top2 = prev_top2;
+			st->deferred_release = true;
+			return MAGICMOUSE_CLICK_NONE;
+		}
 		st->button_down = false;
 		st->deep_down = false;
 		st->collective = false;
@@ -508,6 +537,40 @@ magicmouse_haptic_motion_reset(struct magicmouse_haptic_motion *state)
 	memset(state, 0, sizeof(*state));
 }
 
+/*
+ * Re-anchor active contact origins to their latest positions and drop motion
+ * boosts so a click or release immediately gets a fresh baseline threshold
+ * and micro-slip travel budget for the next click (such as a double-click
+ * after a glide or drag).
+ */
+static inline void
+magicmouse_haptic_motion_reanchor(struct magicmouse_haptic_motion *state)
+{
+	unsigned int i;
+
+	if (!state)
+		return;
+
+	for (i = 0; i < MAGICMOUSE_HAPTIC_MAX_SLOTS; i++) {
+		if (state->active_mask & BIT(i)) {
+			state->origin_x[i] = state->prev_x[i];
+			state->origin_y[i] = state->prev_y[i];
+		}
+	}
+
+	state->single_boost_permille = 0;
+	state->single_peak_boost = 0;
+	state->single_decay_start_ns = 0;
+	state->gesture_boost_permille = 0;
+	state->gesture_hold_until_ns = 0;
+	state->press_boost_permille = 0;
+	if (state->prev_count >= 3)
+		state->press_boost_permille = min_t(u32,
+						    (state->prev_count - 2) *
+						    MAGICMOUSE_STATIONARY_EXTRA_FINGER_BOOST,
+						    MAGICMOUSE_STATIONARY_MAX_BOOST);
+}
+
 static inline u32 magicmouse_haptic_delta_10um(s32 a, s32 b, unsigned int res)
 {
 	u64 diff;
@@ -536,10 +599,11 @@ magicmouse_haptic_update_motion(struct magicmouse_haptic_motion *state,
 				unsigned int res_y, u64 now_ns)
 {
 	bool valid_dt, entering_multi, leaving_multi, reanchor;
+	bool had_single_boost;
 	u64 dt_ns = 0, prev_frame_ns = state->last_frame_ns;
 	u16 new_mask = 0;
 	unsigned int i, moving_gesture = 0, valid_count = 0;
-	u32 max_speed = 0, max_stationary_pressure = 0;
+	u32 max_speed = 0, max_raw_speed = 0, max_stationary_pressure = 0;
 	u32 count_boost = 0, target_single = 0;
 
 	if (!count) {
@@ -577,6 +641,7 @@ magicmouse_haptic_update_motion(struct magicmouse_haptic_motion *state,
 		state->gesture_boost_permille = 0;
 		state->gesture_hold_until_ns = 0;
 	}
+	had_single_boost = state->single_boost_permille > 0;
 
 	valid_dt = state->last_frame_ns && now_ns > state->last_frame_ns &&
 		   (now_ns - state->last_frame_ns) <= MAGICMOUSE_FRAME_DT_MAX_NS;
@@ -626,6 +691,9 @@ magicmouse_haptic_update_motion(struct magicmouse_haptic_motion *state,
 
 		state->prev_x[c->slot] = c->x;
 		state->prev_y[c->slot] = c->y;
+
+		if (speed_mm_s > max_raw_speed)
+			max_raw_speed = speed_mm_s;
 
 		if (travel_10um >= MAGICMOUSE_MOTION_TRAVEL_MIN_10UM &&
 		    speed_mm_s > max_speed)
@@ -706,6 +774,24 @@ magicmouse_haptic_update_motion(struct magicmouse_haptic_motion *state,
 	} else if (valid_count < 2 || now_ns >= state->gesture_hold_until_ns) {
 		state->gesture_boost_permille = 0;
 		state->gesture_hold_until_ns = 0;
+	}
+
+	/*
+	 * Once a single finger stops moving and any glide boost has decayed,
+	 * re-anchor its origin so a subsequent press or double-click retains
+	 * the 2.0 mm micro-slip buffer instead of keeping the old glide start.
+	 */
+	if (valid_count == 1 && !state->single_boost_permille &&
+	    !state->gesture_boost_permille &&
+	    (had_single_boost || max_raw_speed == 0)) {
+		for (i = 0; i < count; i++) {
+			u8 slot = contacts[i].slot;
+
+			if (slot >= MAGICMOUSE_HAPTIC_MAX_SLOTS)
+				continue;
+			state->origin_x[slot] = contacts[i].x;
+			state->origin_y[slot] = contacts[i].y;
+		}
 	}
 
 	state->press_boost_permille = max3(count_boost,
