@@ -161,10 +161,16 @@ struct kvm_hyp_at_req {
  *                  __kvm_at_s1e2 derives @hcr from HCR_HOST_VHE_FLAGS (E2H=1,
  *                  TGE=0, VM=1, TIDCP=0, plus NV|NV1 when !E2H in guest EL2);
  *                  no guest instructions run during @at_exec.
+ * @manages_vbar:   True when @enter_guest and @leave_guest atomically swap
+ *                  host and guest VBAR_EL1 inside the backend, so separate
+ *                  kvm_hyp_mon_write_vbar() calls on the world-switch path
+ *                  become a static-key no-op.
  *
  * Any callback left NULL falls back to the built-in in-kernel operation.
  */
 struct kvm_hyp_mon_ops {
+	bool manages_vbar;
+
 	int (*s2_alloc_root)(phys_addr_t phys, size_t size,
 			     s8 start_level, u64 vtcr);
 	void (*s2_free_root)(phys_addr_t phys, size_t size, s8 start_level);
@@ -316,6 +322,7 @@ static inline int kvm_hyp_tlbi_s1e2_op(u64 va, u64 sys_encoding)
 #if defined(CONFIG_KVM_ARM_HYP_MEDIATION) && !defined(__KVM_NVHE_HYPERVISOR__)
 
 DECLARE_STATIC_KEY_FALSE(kvm_hyp_mon_enabled);
+DECLARE_STATIC_KEY_FALSE(kvm_hyp_mon_manages_vbar);
 
 /**
  * kvm_hyp_mon_register() - Register a platform VHE EL2 mediation backend
@@ -476,6 +483,8 @@ static __always_inline int kvm_hyp_mon_write_por_el0(u64 val)
 
 static __always_inline int kvm_hyp_mon_write_vbar(u64 vbar)
 {
+	if (static_branch_unlikely(&kvm_hyp_mon_manages_vbar))
+		return 0;
 	if (kvm_hyp_mon_is_enabled())
 		return __kvm_hyp_mon_write_vbar(vbar);
 

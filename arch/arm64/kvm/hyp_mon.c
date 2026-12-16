@@ -30,6 +30,7 @@
 #include "hyp_mon.h"
 
 DEFINE_STATIC_KEY_FALSE(kvm_hyp_mon_enabled);
+DEFINE_STATIC_KEY_FALSE(kvm_hyp_mon_manages_vbar);
 
 static const struct kvm_hyp_mon_ops kvm_hyp_mon_default_ops;
 static const struct kvm_hyp_mon_ops *kvm_hyp_mon_ops __ro_after_init =
@@ -51,6 +52,8 @@ int __init kvm_hyp_mon_register(const struct kvm_hyp_mon_ops *ops)
 
 	kvm_hyp_mon_ops = ops;
 	kvm_hyp_mon_registered = true;
+	if (ops->manages_vbar)
+		static_branch_enable(&kvm_hyp_mon_manages_vbar);
 	static_branch_enable(&kvm_hyp_mon_enabled);
 
 	return 0;
@@ -168,28 +171,60 @@ bool __kvm_hyp_mon_s2_bbm_set_pte(kvm_pte_t *ptep, kvm_pte_t old, kvm_pte_t new,
 						       shared, mmu, addr,
 						       skip_bbm_tlbi);
 
+	/*
+	 * When replacing an invalid descriptor, callers have already completed
+	 * any CMOs and page refcount updates before invoking us and no TLB
+	 * invalidation is required. Install @new directly in a single write or
+	 * cmpxchg rather than transitioning through KVM_INVALID_PTE_TYPE_LOCKED.
+	 */
+	if (!kvm_pte_valid(old)) {
+		if (!shared) {
+			if (kvm_hyp_mon_ops->s2_make_pte)
+				kvm_hyp_mon_ops->s2_make_pte(ptep, new, level);
+			else
+				smp_store_release(ptep, new);
+			return true;
+		}
+		if (kvm_hyp_mon_ops->s2_cmpxchg_pte)
+			return kvm_hyp_mon_ops->s2_cmpxchg_pte(ptep, old, new,
+							       level);
+		return cmpxchg(ptep, old, new) == old;
+	}
+
 	locked_pte = FIELD_PREP(KVM_INVALID_PTE_TYPE_MASK,
 				KVM_INVALID_PTE_TYPE_LOCKED);
-	if (!shared)
-		WRITE_ONCE(*ptep, locked_pte);
-	else if (cmpxchg(ptep, old, locked_pte) != old)
-		return false;
+	if (!shared) {
+		if (kvm_hyp_mon_ops->s2_set_pte)
+			kvm_hyp_mon_ops->s2_set_pte(ptep, locked_pte, level);
+		else
+			WRITE_ONCE(*ptep, locked_pte);
+	} else {
+		bool ok = kvm_hyp_mon_ops->s2_cmpxchg_pte ?
+			  kvm_hyp_mon_ops->s2_cmpxchg_pte(ptep, old,
+							  locked_pte, level) :
+			  (cmpxchg(ptep, old, locked_pte) == old);
+
+		if (!ok)
+			return false;
+	}
 
 	if (!skip_bbm_tlbi) {
 		if (level != KVM_PGTABLE_LAST_LEVEL &&
-		    kvm_pte_valid(old) &&
 		    FIELD_GET(KVM_PTE_TYPE, old) == KVM_PTE_TYPE_TABLE) {
 			u64 size = kvm_granule_size(level);
 			u64 base = ALIGN_DOWN(addr, size);
 
 			kvm_tlb_flush_vmid_range(mmu, base, size);
-		} else if (kvm_pte_valid(old)) {
+		} else {
 			kvm_call_hyp(__kvm_tlb_flush_vmid_ipa, mmu, addr, level);
 		}
 	}
 
 	/* Order table writes and TLB invalidation before publishing the PTE */
-	smp_store_release(ptep, new);
+	if (kvm_hyp_mon_ops->s2_make_pte)
+		kvm_hyp_mon_ops->s2_make_pte(ptep, new, level);
+	else
+		smp_store_release(ptep, new);
 	return true;
 }
 
