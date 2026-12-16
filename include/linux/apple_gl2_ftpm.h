@@ -2,6 +2,7 @@
 #ifndef __LINUX_APPLE_GL2_FTPM_H
 #define __LINUX_APPLE_GL2_FTPM_H
 
+#include <linux/errno.h>
 #include <linux/types.h>
 
 /*
@@ -111,5 +112,39 @@ struct gl2_ftpm_sealed_hdr {
 	u8 salt[16];
 	u8 mac[GL2_FTPM_SHA256_SIZE];
 };
+
+struct apple_gl2_ret {
+	s64 rc;
+	u64 val;
+};
+
+#ifdef CONFIG_TCG_APPLE_GL2_FTPM
+struct apple_gl2_ret apple_gl2_genter(u64 x0, u64 x1, u64 x2,
+				      u64 x3, u64 x4, u64 x5);
+struct apple_gl2_ret apple_gl2_call(u64 op, u64 a0, u64 a1,
+				    u64 a2, u64 a3, u64 a4);
+struct apple_gl2_ret apple_gl2_call_arm_cpu(u64 op, u64 arm_flags);
+int apple_gl2_map_carveout(phys_addr_t phys_base, unsigned long *va_out);
+unsigned long apple_gl2_get_va_base(void);
+int apple_gl2_setup_boot_cpu(u64 lock_mode);
+void apple_gl2_set_gxf_armed(void);
+bool apple_gl2_is_gxf_armed(void);
+#else
+static inline struct apple_gl2_ret apple_gl2_call(u64 op, u64 a0, u64 a1,
+						  u64 a2, u64 a3, u64 a4)
+{
+	return (struct apple_gl2_ret){ .rc = -EOPNOTSUPP, .val = 0 };
+}
+
+static inline unsigned long apple_gl2_get_va_base(void)
+{
+	return 0;
+}
+
+static inline bool apple_gl2_is_gxf_armed(void)
+{
+	return false;
+}
+#endif
 
 #endif /* __LINUX_APPLE_GL2_FTPM_H */

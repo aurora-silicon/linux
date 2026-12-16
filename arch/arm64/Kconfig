@@ -2609,6 +2609,22 @@ config ARM64_APPLE_TEXT_PROTECT
 
 	  If unsure, say N.
 
+config ARM64_APPLE_GL2_PTMON
+	bool "Apple Silicon GL2 monitor register-level mediation backend"
+	depends on ARM64_APPLE_SPRR && TCG_APPLE_GL2_FTPM
+	depends on ARM64_VMSA_OPS
+	help
+	  Connect the arm64 VMSA register ops, pre-established secondary CPU
+	  start, and (when enabled) KVM VHE EL2 mediation interfaces to the
+	  resident GL2 monitor in the boot loader at register level.
+
+	  Discovers the monitor from /firmware/gl2-ptmon and queries its active
+	  mode through GL2_PT_OP_VERSION and GL2_PT_OP_GET_CAPS. When the
+	  monitor is absent or disabled, registers nothing and leaves kernel
+	  behavior unchanged.
+
+	  If unsure, say N.
+
 config ARM64_CTXR_EXECMEM
 	bool "Confine kernel executable code to a fixed physical window (CTXR)"
 	depends on EXECMEM && MMU
