@@ -4901,6 +4901,46 @@ mod tests {
             !ak(false, 2, true, false, false), !ak(true, 1, true, false, false));
     }
     #[test]
+    fn test_hal200_render_topology() {
+        let mut wide = *ok!(chip::lookup_by_id(0x6041));
+        wide.flags |= chip::CHIP_F_RENDER_ATTACHMENTS;
+        for (clusters, cores, pairs) in [(4, 32, 2), (4, 40, 1), (2, 20, 1), (4, 0, 1)] {
+            eqs!(wide.queue_render_pairs(clusters, cores) => pairs);
+            let lim = ring::RenderLimits::for_queue(&wide, pairs);
+            eqs!(lim.render_prior => pairs == 2, lim.attachments => pairs == 2);
+        }
+        wide.flags &= !chip::CHIP_F_RENDER_CROSS_WAITS;
+        eqs!(wide.queue_render_pairs(4, 32) => 1);
+        for id in [0x8122, 0x8132, 0x6040, 0x8140] {
+            eqs!(ok!(chip::lookup_by_id(id)).queue_render_pairs(4, 32) => 1);
+        }
+    }
+
+    #[test]
+    fn test_hal200_pair_regions() {
+        use queue::{RendObj, SksmRenderLayout};
+        let pb = cmd::PbLayout::new_for(false, 0, true);
+        let layout = |i| SksmRenderLayout::new_for_compact(pb, false, true, i);
+        let fields = [RendObj::Tvb, RendObj::PbScratch, RendObj::PbPageList, RendObj::State,
+            RendObj::TargetRec, RendObj::Descriptors, RendObj::Tpc, RendObj::Pool];
+        for i in 0..fw::SKSM_RENDER_GRAPH_SLOTS as u32 {
+            let (ta, _) = fw::sksm_render_pair_qids(i);
+            eqs!(tvb::pair(2 + fw::sksm_render_pair_of(ta)) => Some(i as usize));
+            let a = layout(i);
+            for j in 0..i {
+                let b = layout(j);
+                for x in fields {
+                    let (start, len) = a.range(x);
+                    for y in fields {
+                        let (other, size) = b.range(y);
+                        checks!(start + len <= other || other + size <= start);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_render_pairs_per_board() {
         use queue::render_depth as rd;
         let pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));

@@ -158,6 +158,15 @@ impl RenderLimits {
         }
     }
 
+    pub(crate) fn for_queue(spec: &crate::chip::ChipSpec, pairs: usize) -> Self {
+        let mut limits = Self::of(spec);
+        if spec.cmd_abi == crate::chip::CmdAbi::SksmHal200 {
+            limits.render_prior = pairs > 1;
+            limits.attachments &= limits.render_prior;
+        }
+        limits
+    }
+
     fn check(&self, r: &uapi::drm_aurora_pkt_render) -> Result {
         let samples_ok = matches!(r.samples, 1 | 2 | 4) || (self.samples8 && r.samples == 8);
         let utile_ok = matches!(
