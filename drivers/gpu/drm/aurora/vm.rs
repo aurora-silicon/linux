@@ -31,8 +31,8 @@ use crate::gem::{self, AuroraBo};
 use crate::shim::{self, PinnedPages};
 use crate::target::{target_arena_end, target_arena_start, VaArena};
 use crate::uat::{
-    encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO, PTE_GPU_FW_SHARED_RW,
-    PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW, PTE_NG,
+    encode_user_pte, PgTable, Uat, CONST_SCRATCH, CONST_ZERO,
+    PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RO, PTE_GPU_SHARED_RW, PTE_NG,
 };
 
 const DEFAULT_KERNEL_HOLE_START: u64 = 0x70_0000_0000;
@@ -75,6 +75,7 @@ const PB_HEAP_GVA: u64 = 0x70_c000_0000;
 /// (`0x70_8000_0000..0x70_8100_0000`, between SCS compute pools and SCS compute records).
 const CLASSIC_CT_GVA: u64 = 0x70_8000_0000;
 pub(crate) const CLASSIC_CT_BYTES: usize = 0x0100_0000;
+pub(crate) const CLASSIC_CT_PTE: u64 = PTE_GPU_SHARED_RW;
 const CLASSIC_CT_RANGE: (u64, u64) = (CLASSIC_CT_GVA, CLASSIC_CT_BYTES as u64);
 const R_POOL_GVA: u64 = 0x70_1000_0000;
 const R_STATE_GVA: u64 = 0x70_1200_0000;
@@ -369,7 +370,7 @@ impl ClassicRenderPool {
     }
 
     /// Zeroes any bytes dirtied by a previous clustered render on pass slot `rslot` and records
-    /// `next_dirty` bytes for the upcoming clustered render.
+    /// `next_dirty` bytes for the upcoming clustered render without sleeping under locks.
     pub(crate) fn prepare_ct_meta(&self, rslot: usize, next_dirty: u64) -> Result {
         let sidx = rslot % CLASSIC_RENDER_SLOTS;
         let prev = self.ct_meta_dirty[sidx].swap(next_dirty, Ordering::AcqRel);
@@ -378,7 +379,14 @@ impl ClassicRenderPool {
                 if let Some(ref ct_meta) = sl.ct_meta {
                     let len = (prev as usize).min(sl.ct_meta_bytes);
                     if len > 0 {
-                        ct_meta.zero(0, len)?;
+                        if let Some(cpu) = ct_meta.cpu() {
+                            // SAFETY: `len <= sl.ct_meta_bytes <= ct_meta.size()` and `cpu` is a
+                            // live WC vmap owned by `sl.ct_meta`; slot `sidx` is retired/exclusive.
+                            unsafe { core::ptr::write_bytes(cpu, 0, len); }
+                            shim::dsb_sy();
+                        } else {
+                            ct_meta.zero(0, len)?;
+                        }
                     }
                 }
             }
@@ -514,22 +522,30 @@ pub(crate) fn encode_classic_compute_uma_manager(
 }
 
 pub(crate) struct ClassicScsFw {
-    page: FwObj,
+    desc: FwObj,
+    counter: FwObj,
 }
 
 const UMA_COUNTER_OFF: usize = 0x100;
 
-pub(crate) fn init_classic_base_manager(bytes: &mut [u8], va: u64) {
+pub(crate) fn init_classic_base_manager_with_counter(
+    bytes: &mut [u8], desc_va: u64, counter_va: u64,
+) {
     encode_classic_compute_uma_manager(
         bytes,
-        va,
+        desc_va,
         1,
         C_STATE_GVA,
         C_LIST_GVA,
-        va + UMA_COUNTER_OFF as u64,
+        counter_va,
         UMA_SEEDS as u32,
         crate::rt::classic::freelist_records(UMA_SEEDS as u32),
     );
+}
+
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn init_classic_base_manager(bytes: &mut [u8], va: u64) {
+    init_classic_base_manager_with_counter(bytes, va, va + UMA_COUNTER_OFF as u64);
 }
 
 struct ClassicScsUnit {
@@ -2100,29 +2116,31 @@ impl Vm {
         Self::seed_uma_pool(&pool_state, &page_list, ranges[0].0, seeds)?;
 
         let aux_fw = fw.alloc_fw_obj_wc_nosync(COMPUTE_AUX_BYTES, true)?;
-        let page = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+        let desc = fw.alloc_fw_obj_wb_fw_cached_nosync(PAGE_SIZE)?;
+        let counter = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
         let its_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
         fw.sync_and_tlbi_fw();
-        // SAFETY: this new coherent page is private until the first submission.
+        // SAFETY: these fresh DMA pages are private until the first submission.
         unsafe {
             encode_classic_compute_uma_manager(
-                core::slice::from_raw_parts_mut(page.cpu, UMA_COUNTER_OFF + 8),
-                page.gpu_va,
+                core::slice::from_raw_parts_mut(desc.cpu, 0xa0),
+                desc.gpu_va,
                 1,
                 ranges[1].0,
                 ranges[2].0,
-                page.gpu_va + UMA_COUNTER_OFF as u64,
+                counter.gpu_va,
                 seeds,
                 crate::rt::classic::freelist_records(seeds),
             );
         }
-        page.clean_range(0, 0x200);
+        desc.clean_range(0, 0x200);
         its_fw.clean_all();
         aux_fw.clean_all();
+        shim::dsb_sy();
 
         let state = KBox::new(
             VmClassicComputeState {
-                manager: Arc::new(ClassicScsFw { page }, GFP_KERNEL)?,
+                manager: Arc::new(ClassicScsFw { desc, counter }, GFP_KERNEL)?,
                 its_fw,
                 submitted: 0,
                 _charge: charge,
@@ -2158,13 +2176,10 @@ impl Vm {
         let mut guard = self.classic_compute_state.lock();
         let p = (*guard).as_mut().ok_or(ENODEV)?;
         p.submitted = p.submitted.wrapping_add(1);
-        let page = &p.manager.page;
-        // SAFETY: the counter is inside the page, serialized by this lock. The
+        let counter = &p.manager.counter;
+        // SAFETY: `counter.cpu` is a dedicated uncached WC page, serialized by this lock.
         unsafe {
-            core::ptr::write_volatile(
-                page.cpu.add(UMA_COUNTER_OFF).cast::<u64>(),
-                p.submitted.to_le(),
-            );
+            core::ptr::write_volatile(counter.cpu.cast::<u64>(), p.submitted.to_le());
         }
         let ranges = classic_compute_client_ranges(
             self.spec.classic_compute_seeds(),
@@ -2179,8 +2194,8 @@ impl Vm {
                 aux_gva: ranges[5].0,
                 context_store_gva: ranges[4].0,
                 aux_fw: p.aux_fw.gpu_va,
-                descriptor_fw: page.gpu_va,
-                counter_fw: page.gpu_va + UMA_COUNTER_OFF as u64,
+                descriptor_fw: p.manager.desc.gpu_va,
+                counter_fw: counter.gpu_va,
                 its_fw: p.its_fw.gpu_va,
                 uma_slot: 1,
             },
@@ -2232,28 +2247,30 @@ impl Vm {
             let context_store = PinnedPages::new(dev, ctx_bytes)?;
             Self::seed_uma_pool(&freelist, &page_list, pool_gva, seeds)?;
             let aux_fw = fw.alloc_fw_obj_wc_nosync(COMPUTE_AUX_BYTES, true)?;
-            let page = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+            let desc = fw.alloc_fw_obj_wb_fw_cached_nosync(PAGE_SIZE)?;
+            let counter = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
             let its_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
             fw.sync_and_tlbi_fw();
-            // SAFETY: `page.cpu` is a whole page of coherent DMA memory nothing else uses yet.
+            // SAFETY: `desc.cpu` is a whole page of coherent DMA memory nothing else uses yet.
             unsafe {
                 encode_classic_compute_uma_manager(
-                    core::slice::from_raw_parts_mut(page.cpu, 0xa0),
-                    page.gpu_va,
+                    core::slice::from_raw_parts_mut(desc.cpu, 0xa0),
+                    desc.gpu_va,
                     1 + k as u32,
                     state_gva,
                     list_gva,
-                    page.gpu_va + UMA_COUNTER_OFF as u64,
+                    counter.gpu_va,
                     seeds,
                     classic::freelist_records(seeds),
                 );
             }
-            page.clean_range(0, 0x200);
+            desc.clean_range(0, 0x200);
             aux_fw.clean_all();
             its_fw.clean_all();
+            shim::dsb_sy();
             units.push(
                 ClassicScsUnit {
-                    fw: Arc::new(ClassicScsFw { page }, GFP_KERNEL)?,
+                    fw: Arc::new(ClassicScsFw { desc, counter }, GFP_KERNEL)?,
                     its_fw,
                     aux_fw,
                     pool,
@@ -2331,12 +2348,9 @@ impl Vm {
         set.next = (k + 1) % CLASSIC_SCS_UNITS;
         let u = set.units.get_mut(k).ok_or(ENODEV)?;
         u.submitted = u.submitted.wrapping_add(1);
-        // SAFETY: the counter lies inside the manager page, written only under this lock.
+        // SAFETY: `u.fw.counter.cpu` is a dedicated uncached WC page under this lock.
         unsafe {
-            core::ptr::write_volatile(
-                u.fw.page.cpu.add(UMA_COUNTER_OFF).cast::<u64>(),
-                u.submitted.to_le(),
-            );
+            core::ptr::write_volatile(u.fw.counter.cpu.cast::<u64>(), u.submitted.to_le());
         }
         let [_, (state_gva, _), (list_gva, _), (preempt_gva, _), (ctx_gva, _), (aux_gva, _)] =
             classic_scs_ranges(k, seeds);
@@ -2348,8 +2362,8 @@ impl Vm {
                 aux_gva,
                 context_store_gva: ctx_gva,
                 aux_fw: u.aux_fw.gpu_va,
-                descriptor_fw: u.fw.page.gpu_va,
-                counter_fw: u.fw.page.gpu_va + UMA_COUNTER_OFF as u64,
+                descriptor_fw: u.fw.desc.gpu_va,
+                counter_fw: u.fw.counter.gpu_va,
                 its_fw: u.its_fw.gpu_va,
                 uma_slot: 1 + k as u32,
             },
@@ -2433,14 +2447,15 @@ impl Vm {
         let page_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
         Self::seed_uma_pool(&freelist, &page_list, pool_gva, seeds)?;
         let aux_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, true)?;
-        let page = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+        let desc = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
+        let counter = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
         fw.sync_and_tlbi_fw();
         aux_fw.clean_all();
         let set = KBox::new(
             ClassicScsRender {
                 _charge: charge,
                 seeds,
-                fw: Arc::new(ClassicScsFw { page }, GFP_KERNEL)?,
+                fw: Arc::new(ClassicScsFw { desc, counter }, GFP_KERNEL)?,
                 aux_fw,
                 pool,
                 freelist,
@@ -2476,25 +2491,27 @@ impl Vm {
             let last = (classic::freelist_records(set.seeds) as usize - 1) * 8;
             set.freelist.zero(last & !(PAGE_SIZE - 1), PAGE_SIZE)?;
         }
-        // SAFETY: `page` and `aux_fw` are whole pages of coherent DMA memory no command uses:
+        // SAFETY: `desc`, `counter`, and `aux_fw` are whole DMA pages no command uses:
         unsafe {
-            let d = core::slice::from_raw_parts_mut(set.fw.page.cpu, PAGE_SIZE);
+            let d = core::slice::from_raw_parts_mut(set.fw.desc.cpu, PAGE_SIZE);
             d.fill(0);
             encode_classic_compute_uma_manager(
                 d,
-                set.fw.page.gpu_va,
+                set.fw.desc.gpu_va,
                 33 + param,
                 state_gva,
                 list_gva,
-                set.fw.page.gpu_va + UMA_COUNTER_OFF as u64,
+                set.fw.counter.gpu_va,
                 set.seeds,
                 classic::freelist_records(set.seeds),
             );
             put_u32(d, 0x5c, 0);
+            core::ptr::write_volatile(set.fw.counter.cpu.cast::<u64>(), 0u64.to_le());
             core::ptr::write_bytes(set.aux_fw.cpu, 0, PAGE_SIZE);
         }
-        set.fw.page.clean_all();
+        set.fw.desc.clean_all();
         set.aux_fw.clean_all();
+        shim::dsb_sy();
         set.submitted = 0;
         set.param = Some(param);
         self.classic_scs_render_param.store(param, Ordering::Release);
@@ -2707,11 +2724,18 @@ impl Vm {
                     Self::map_within(&mut g.pt, span, base_va, pages)?;
                 }
                 if let Some(ref ct_meta) = sl.ct_meta {
+                    /* Keep ct_meta GPU-uncached: prepare_ct_meta() zeroes it from CPU via WC. */
                     Self::map_within(&mut g.pt, span, sl.ct_meta_gva, ct_meta.pages())?;
                 }
             }
             if let Some(ref ct) = rp.ct {
-                Self::map_within(&mut g.pt, CLASSIC_CT_RANGE, CLASSIC_CT_GVA, ct.pages())?;
+                Self::map_within_attr(
+                    &mut g.pt,
+                    CLASSIC_CT_RANGE,
+                    CLASSIC_CT_GVA,
+                    ct.pages(),
+                    CLASSIC_CT_PTE,
+                )?;
             }
             Ok(g.binding.asid())
         })();
@@ -2959,8 +2983,7 @@ impl Vm {
             Some(s) => {
                 let prev = s.submitted;
                 s.submitted = prev + 2;
-                // SAFETY: the counter lies inside the manager page.
-                (prev, unsafe { s.fw.page.cpu.add(UMA_COUNTER_OFF) })
+                (prev, s.fw.counter.cpu)
             }
             None => (rp.uma_submitted.fetch_add(2, Ordering::Relaxed), rp.uma_submitted_fw.cpu),
         };
@@ -2984,7 +3007,7 @@ impl Vm {
         }
         let (uma_mgr_fw, aux_fw, uma_gpu) = match scs {
             Some(s) => (
-                s.fw.page.gpu_va,
+                s.fw.desc.gpu_va,
                 s.aux_fw.gpu_va,
                 CLASSIC_SCS_RENDER_RECORDS_GVA + R_AUX_OFF,
             ),
@@ -3064,10 +3087,11 @@ impl Vm {
         let uma_list = PinnedPages::new(dev, COMPUTE_LIST_BYTES)?;
 
         let uma_aux_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, true)?;
+        /* Keep uma_desc_fw and pb_mgr_fw uncached: VM handover reseeds them from CPU. */
         let uma_desc_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
         let uma_submitted_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
         let pb_pages_fw = fw.alloc_fw_obj_wc_nosync(0x8000, true)?;
-        let pb_blocks_fw = fw.alloc_fw_obj_wc_nosync(0x8000, false)?;
+        let pb_blocks_fw = fw.alloc_fw_obj_wb_fw_cached_nosync(0x8000)?;
         let pb_ring_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
         let pb_counter_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
         let pb_mgr_fw = fw.alloc_fw_obj_wc_nosync(PAGE_SIZE, false)?;
@@ -3093,7 +3117,7 @@ impl Vm {
             let aux = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[4])?;
             let scene_list = PinnedPages::new(dev, CLASSIC_PASS_SLOT_BOS[5])?;
             let ct_meta = if ct_meta_cap > 0 {
-                Some(PinnedPages::new(dev, ct_meta_cap)?)
+                Some(PinnedPages::new_mapped(dev, ct_meta_cap)?)
             } else {
                 None
             };
@@ -3230,13 +3254,19 @@ impl Vm {
         self.free_reclaimed_l3(&mut freed_l3);
     }
 
-    fn map_within(pt: &mut PgTable, (r_va, r_size): (u64, u64), va: u64, pages: &[u64]) -> Result {
+    fn map_within_attr(
+        pt: &mut PgTable, (r_va, r_size): (u64, u64), va: u64, pages: &[u64], attr: u64,
+    ) -> Result {
         let span = (pages.len() as u64).checked_mul(PAGE_SIZE as u64).ok_or(EINVAL)?;
         let end = va.checked_add(span).ok_or(EINVAL)?;
         if va < r_va || end > r_va.saturating_add(r_size) {
             return Err(EINVAL);
         }
-        pt.map_fw_pages(va, pages, PTE_GPU_SHARED_RW)
+        pt.map_fw_pages(va, pages, attr)
+    }
+
+    fn map_within(pt: &mut PgTable, range: (u64, u64), va: u64, pages: &[u64]) -> Result {
+        Self::map_within_attr(pt, range, va, pages, PTE_GPU_SHARED_RW)
     }
 
     fn unmap_classic_render_ranges(&self) {

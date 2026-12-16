@@ -119,6 +119,7 @@ extern "C" {
     fn aurora_shim_sleep_commit_finish(
         ptr: *mut c_void, saved: *mut u32, ok_out: *mut bool,
     ) -> bool;
+    fn aurora_shim_classic_vertex_clustering() -> u32;
     fn aurora_shim_pm_detach(ctx: *mut PmCtx);
     fn aurora_shim_of_mem_region(
         dev: *mut bindings::device, name: *const c_char, phys_out: *mut u64, size_out: *mut u64,
@@ -369,6 +370,8 @@ shim_pass!(
     fn pm_dark_wake => aurora_shim_pm_dark_wake() -> bool;
     fn sleep_resume_count => aurora_shim_sleep_resume_count() -> u64;
     fn clpc_quiesce => aurora_shim_clpc_quiesce(ctx: *mut ClpcCtx);
+    fn clpc_set_busy => aurora_shim_clpc_set_busy(ctx: *mut ClpcCtx, permille: u32);
+    fn clpc_clear_busy => aurora_shim_clpc_clear_busy(ctx: *mut ClpcCtx);
     fn stage_a_sysfs_unregister => aurora_shim_stage_a_sysfs_unregister(
         dev: *mut bindings::device,
     );
@@ -1827,4 +1830,10 @@ pub(crate) fn sleep_commit_finish(ptr: *mut c_void, saved: &mut u32) -> (bool, b
     // SAFETY: `ptr` came from `sleep_commit_prepare` and is finished at most once.
     let stopped = unsafe { aurora_shim_sleep_commit_finish(ptr, saved, &mut ok) };
     (stopped, ok)
+}
+
+#[inline]
+pub(crate) fn classic_vertex_clustering() -> u32 {
+    // SAFETY: Reads a module parameter via READ_ONCE; no other effect.
+    unsafe { aurora_shim_classic_vertex_clustering() }
 }
