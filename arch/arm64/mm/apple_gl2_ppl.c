@@ -335,7 +335,8 @@ u64 __apple_gl2_ppl_cmpxchg_entry(u64 *entryp, u64 old_val, u64 new_val)
 	if (unlikely(rc)) {
 		pr_err_ratelimited("apple-gl2-ppl: CMPXCHG_PTE rejected (va=%p old=%#llx new=%#llx rc=%lld)\n",
 				   entryp, old_val, new_val, rc);
-		return READ_ONCE(*entryp);
+		/* Return old_val so cmpxchg retry loops terminate fail-closed instead of spinning. */
+		return old_val;
 	}
 	return prev;
 }
@@ -583,7 +584,7 @@ u64 apple_gl2_ppl_cmpxchg_s2_pte(u64 *entryp, u64 old_val, u64 new_val, u32 leve
 	if (unlikely(rc)) {
 		pr_err_ratelimited("apple-gl2-ppl: CMPXCHG_S2_PTE rejected (va=%p old=%#llx new=%#llx lvl=%u rc=%lld)\n",
 				   entryp, old_val, new_val, level, rc);
-		return READ_ONCE(*entryp);
+		return old_val;
 	}
 	return prev;
 }
@@ -1467,11 +1468,18 @@ static void apple_gl2_ppl_run_m2bc_selftest(void)
 		(apple_gl2_call(GL2_PPL_OP_WRITE_HCR, 0, 0, 0, NULL) == -EPERM);
 
 	carve_pa = apple_gl2_ftpm_carveout_phys();
-	ppl_st.m2bc.switch_mm_refuse_priv =
-		carve_pa &&
-		(apple_gl2_call(GL2_PPL_OP_SWITCH_MM, res_ttbr0,
-				carve_pa + GL2_FTPM_STATE_OFF,
-				GL2_PPL_SWITCH_MM_KEEP_TG0, NULL) == -EPERM);
+	preempt_disable();
+	{
+		u64 saved_ttbr0 = read_sysreg(ttbr0_el1);
+
+		ppl_st.m2bc.switch_mm_refuse_priv =
+			carve_pa &&
+			(apple_gl2_call(GL2_PPL_OP_SWITCH_MM, res_ttbr0,
+					carve_pa + GL2_FTPM_STATE_OFF,
+					GL2_PPL_SWITCH_MM_KEEP_TG0, NULL) == -EPERM);
+		apple_gl2_ppl_set_ttbr0(saved_ttbr0);
+	}
+	preempt_enable();
 	ppl_st.m2bc.switch_mm_refuse_bad_tg0 =
 		(apple_gl2_call(GL2_PPL_OP_SWITCH_MM, res_ttbr0, res_ttbr0,
 				TCR_EL1_A1, NULL) == -EPERM);

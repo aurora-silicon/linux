@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Smaller hardware tables share native owners, including safely retired slots. */
+#include <linux/apple_gl2_ftpm.h>
 #include <linux/export.h>
 #include <linux/mm.h>
 #include <linux/pgalloc.h>
@@ -40,9 +41,16 @@ EXPORT_SYMBOL_GPL(arm64_ptep_page_shift);
 
 static void fragment_owner_free(struct ptdesc *pt)
 {
+	unsigned int shift = pt->pt_frag_shift;
+
 	clear_bit(PT_fragmented, &pt->pt_flags.f);
-	if (apple_gl2_ppl_pt_promote_enabled())
-		apple_gl2_ppl_maybe_demote_ptdesc(pt);
+	if (apple_gl2_ppl_pt_promote_enabled()) {
+		unsigned int nr_pages = 1U << (shift > PAGE_SHIFT ? shift - PAGE_SHIFT : 0);
+		unsigned char *base = ptdesc_address(pt);
+
+		for (unsigned int p = 0; p < nr_pages; p++)
+			apple_gl2_ppl_maybe_demote_va(base + p * PAGE_SIZE);
+	}
 	pagetable_dtor_free(pt);
 }
 
@@ -115,6 +123,16 @@ static struct ptdesc *fragment_pt_alloc(struct mm_struct *mm,
 	pt->pt_frag_shift = shift;
 	set_bit(PT_fragmented, &pt->pt_flags.f);
 	atomic_set(&pt->pt_frag_refcount, 1);
+	if (apple_gl2_ppl_pt_promote_enabled()) {
+		unsigned int nr_pages = 1U << (shift > PAGE_SHIFT ? shift - PAGE_SHIFT : 0);
+		u32 pt_type = (level == USER4K_PT_PUD) ? GL2_PPL_TYPE_PT_L1_USER :
+			      (level == USER4K_PT_PMD) ? GL2_PPL_TYPE_PT_L2_USER :
+							 GL2_PPL_TYPE_PT_L3_USER;
+		unsigned char *base = ptdesc_address(pt);
+
+		for (unsigned int p = 0; p < nr_pages; p++)
+			apple_gl2_ppl_pt_promote_alloc(base + p * PAGE_SIZE, pt_type);
+	}
 	return pt;
 }
 
@@ -202,8 +220,21 @@ out:
 	/* Clear only recycled slots that are actually allocated again. The issued
 	 * reference excludes other allocators and keeps this owner alive here.
 	 */
-	if (table && zero)
-		memset(table, 0, 1UL << shift);
+	if (table && zero) {
+		if (apple_gl2_ppl_hooks_enabled()) {
+			u64 *entries = table;
+			unsigned int n = (1U << shift) / sizeof(u64);
+			u32 gl2_lvl = (level == USER4K_PT_PUD) ? 1U :
+				      (level == USER4K_PT_PMD) ? 2U : 3U;
+
+			for (unsigned int k = 0; k < n; k++) {
+				if (READ_ONCE(entries[k]) != 0ULL)
+					__apple_gl2_ppl_write_entry(&entries[k], 0ULL, gl2_lvl);
+			}
+		} else {
+			memset(table, 0, 1UL << shift);
+		}
+	}
 	return table;
 }
 
