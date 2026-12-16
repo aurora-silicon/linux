@@ -2552,6 +2552,19 @@ config RANDOMIZE_MODULE_REGION_FULL
 	  the region is exhausted. In this particular case of region
 	  exhaustion, modules might be able to fall back to a larger 2GB area.
 
+config ARM64_VMSA_OPS
+	bool "Mediated runtime VMSA control register operations"
+	help
+	  Allow a registered architecture backend (such as a hypervisor or
+	  privileged monitor) to mediate runtime writes to stage-1 VMSA
+	  control registers (TTBR0_EL1, TTBR1_EL1, TCR_EL1, TCR2_EL1,
+	  SCTLR_EL1, and MAIR_EL1).
+
+	  When no backend is registered, hot paths execute the direct system
+	  register writes after a single patched static branch.
+
+	  If unsure, say N.
+
 config ARM64_APPLE_SPRR
 	bool "Experimental Apple VHE permission remapping"
 	depends on ARCH_APPLE && ARM64_16K_PAGES && STRICT_KERNEL_RWX

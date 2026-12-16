@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <linux/bitfield.h>
+#include <linux/errno.h>
+#include <linux/jump_label.h>
+#include <linux/mmu_context.h>
+#include <linux/mutex.h>
+#include <linux/rcupdate.h>
+#include <linux/sched.h>
+#include <linux/smp.h>
+
+#include <asm/barrier.h>
+#include <asm/cpufeature.h>
+#include <asm/pgtable-hwdef.h>
+#include <asm/sysreg.h>
+#include <asm/tlbflush.h>
+#include <asm/vmsa_ops.h>
+
+DEFINE_STATIC_KEY_FALSE(arm64_vmsa_ops_active);
+DEFINE_STATIC_KEY_FALSE(arm64_vmsa_no_user_cnp);
+
+static DEFINE_MUTEX(vmsa_ops_lock);
+static const struct arm64_vmsa_ops *vmsa_ops;
+
+void (*arm64_vmsa_entry_set_enia_hook)(void);
+void (*arm64_vmsa_exit_clear_enia_hook)(void);
+
+/**
+ * arm64_vmsa_has_cap() - Query whether the active backend declares @cap
+ * @cap: One or more ARM64_VMSA_CAP_* capability bits.
+ *
+ * Return: true if a backend is registered and declares all bits in @cap.
+ */
+bool arm64_vmsa_has_cap(unsigned long cap)
+{
+	const struct arm64_vmsa_ops *ops = READ_ONCE(vmsa_ops);
+
+	return ops && (ops->caps & cap) == cap;
+}
+
+/**
+ * arm64_vmsa_direct_set_reserved_ttbr0_nosync() - Direct reserved TTBR0 write
+ *
+ * Installs reserved_pg_dir in TTBR0_EL1 without an explicit ISB. Intended
+ * for use by vmsa_ops backends that delegate to the direct register write.
+ */
+void arm64_vmsa_direct_set_reserved_ttbr0_nosync(void)
+{
+	unsigned long ttbr = phys_to_ttbr(__pa_symbol(reserved_pg_dir));
+
+	write_sysreg(ttbr, ttbr0_el1);
+}
+
+/**
+ * arm64_vmsa_direct_install_ttbr0() - Direct raw TTBR0_EL1 write
+ * @ttbr0: Encoded TTBR0_EL1 value to install.
+ */
+void arm64_vmsa_direct_install_ttbr0(phys_addr_t ttbr0)
+{
+	write_sysreg(ttbr0, ttbr0_el1);
+}
+
+/**
+ * arm64_vmsa_direct_switch_user_root() - Direct user root and ASID switch
+ * @pgd_phys: Physical address of the user PGD.
+ * @asid: Hardware ASID to activate.
+ * @cnp: Whether to set the Common-not-Private bit in TTBR0_EL1.
+ */
+void arm64_vmsa_direct_switch_user_root(phys_addr_t pgd_phys,
+					unsigned long asid, bool cnp)
+{
+	unsigned long ttbr0 = phys_to_ttbr(pgd_phys);
+	unsigned long ttbr1, reserved;
+
+	if (cnp && asid)
+		ttbr0 |= TTBRx_EL1_CnP;
+
+	if (arm64_asid_in_ttbr0()) {
+		ttbr0 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
+		write_sysreg(ttbr0, ttbr0_el1);
+		isb();
+		return;
+	}
+
+	ttbr1 = read_sysreg(ttbr1_el1);
+	reserved = phys_to_ttbr(__pa_symbol(reserved_pg_dir));
+
+	if (IS_ENABLED(CONFIG_ARM64_SW_TTBR0_PAN))
+		ttbr0 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
+
+	ttbr1 &= ~TTBRx_EL1_ASID_MASK;
+	ttbr1 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
+
+	write_sysreg(reserved, ttbr0_el1);
+	write_sysreg(ttbr1, ttbr1_el1);
+	write_sysreg(ttbr0, ttbr0_el1);
+	isb();
+}
+
+/**
+ * arm64_vmsa_direct_switch_user_root_tcr() - Direct combined user root and TCR switch
+ * @pgd_phys: Physical address of the user PGD (or reserved_pg_dir).
+ * @asid: Hardware ASID to activate.
+ * @cnp: Whether to set the Common-not-Private bit in TTBR0_EL1.
+ * @tcr_clear: Bitmask of TCR_EL1 bits to clear.
+ * @tcr_set: Bitmask of TCR_EL1 bits to set.
+ *
+ * Preserves architectural break-before-make ordering across a TCR_EL1
+ * geometry change (TG0/T0SZ): install reserved_pg_dir and synchronize, update
+ * TCR_EL1 and synchronize, invalidate the local TLB, then install the new
+ * user root and ASID.
+ */
+void arm64_vmsa_direct_switch_user_root_tcr(phys_addr_t pgd_phys,
+					    unsigned long asid, bool cnp,
+					    u64 tcr_clear, u64 tcr_set)
+{
+	arm64_vmsa_direct_set_reserved_ttbr0_nosync();
+	isb();
+	arm64_vmsa_direct_tcr_clear_set(tcr_clear, tcr_set);
+	isb();
+	local_flush_tlb_all();
+	arm64_vmsa_direct_switch_user_root(pgd_phys, asid, cnp);
+}
+
+/**
+ * arm64_vmsa_direct_sctlr_clear_set() - Direct SCTLR_EL1 bit update
+ * @clear: Bitmask of bits to clear.
+ * @set: Bitmask of bits to set.
+ */
+void arm64_vmsa_direct_sctlr_clear_set(u64 clear, u64 set)
+{
+	sysreg_clear_set(sctlr_el1, clear, set);
+}
+
+/**
+ * arm64_vmsa_direct_tcr_clear_set() - Direct TCR_EL1 bit update
+ * @clear: Bitmask of bits to clear.
+ * @set: Bitmask of bits to set.
+ */
+void arm64_vmsa_direct_tcr_clear_set(u64 clear, u64 set)
+{
+	sysreg_clear_set(tcr_el1, clear, set);
+}
+
+/**
+ * arm64_vmsa_direct_tcr2_clear_set() - Direct TCR2_EL1 bit update
+ * @clear: Bitmask of bits to clear.
+ * @set: Bitmask of bits to set.
+ */
+void arm64_vmsa_direct_tcr2_clear_set(u64 clear, u64 set)
+{
+	sysreg_clear_set(REG_TCR2_EL1, clear, set);
+}
+
+/**
+ * arm64_vmsa_direct_mair_clear_set() - Direct MAIR_EL1 bit update
+ * @clear: Bitmask of bits to clear.
+ * @set: Bitmask of bits to set.
+ */
+void arm64_vmsa_direct_mair_clear_set(u64 clear, u64 set)
+{
+	sysreg_clear_set(mair_el1, clear, set);
+}
+
+void __arm64_vmsa_switch_user_root(phys_addr_t pgd_phys, unsigned long asid,
+				   bool cnp)
+{
+	const struct arm64_vmsa_ops *ops = READ_ONCE(vmsa_ops);
+
+	if (!arm64_vmsa_user_cnp_allowed())
+		cnp = false;
+
+	if (ops && ops->switch_user_root)
+		ops->switch_user_root(pgd_phys, asid, cnp);
+	else
+		arm64_vmsa_direct_switch_user_root(pgd_phys, asid, cnp);
+}
+
+void __arm64_vmsa_switch_user_root_tcr(phys_addr_t pgd_phys, unsigned long asid,
+				       bool cnp, u64 tcr_clear, u64 tcr_set)
+{
+	const struct arm64_vmsa_ops *ops = READ_ONCE(vmsa_ops);
+
+	if (!arm64_vmsa_user_cnp_allowed())
+		cnp = false;
+
+	if (ops && ops->switch_user_root_tcr) {
+		ops->switch_user_root_tcr(pgd_phys, asid, cnp,
+					  tcr_clear, tcr_set);
+	} else if (ops) {
+		__arm64_vmsa_set_reserved_ttbr0_nosync();
+		isb();
+		__arm64_vmsa_tcr_clear_set(tcr_clear, tcr_set);
+		isb();
+		local_flush_tlb_all();
+		__arm64_vmsa_switch_user_root(pgd_phys, asid, cnp);
+	} else {
+		arm64_vmsa_direct_switch_user_root_tcr(pgd_phys, asid, cnp,
+						       tcr_clear, tcr_set);
+	}
+}
+
+void __arm64_vmsa_set_reserved_ttbr0_nosync(void)
+{
+	const struct arm64_vmsa_ops *ops = READ_ONCE(vmsa_ops);
+
+	if (ops && ops->set_reserved_ttbr0_nosync)
+		ops->set_reserved_ttbr0_nosync();
+	else
+		arm64_vmsa_direct_set_reserved_ttbr0_nosync();
+}
+
+void __arm64_vmsa_install_ttbr0(phys_addr_t ttbr0)
+{
+	const struct arm64_vmsa_ops *ops = READ_ONCE(vmsa_ops);
+
+	if (ops && ops->install_ttbr0)
+		ops->install_ttbr0(ttbr0);
+	else
+		arm64_vmsa_direct_install_ttbr0(ttbr0);
+}
+
+void __arm64_vmsa_sctlr_clear_set(u64 clear, u64 set)
+{
+	const struct arm64_vmsa_ops *ops = READ_ONCE(vmsa_ops);
+
+	if (ops && ops->sctlr_clear_set)
+		ops->sctlr_clear_set(clear, set);
+	else
+		arm64_vmsa_direct_sctlr_clear_set(clear, set);
+}
+
+void __arm64_vmsa_tcr_clear_set(u64 clear, u64 set)
+{
+	const struct arm64_vmsa_ops *ops = READ_ONCE(vmsa_ops);
+
+	if (ops && ops->tcr_clear_set)
+		ops->tcr_clear_set(clear, set);
+	else
+		arm64_vmsa_direct_tcr_clear_set(clear, set);
+}
+
+void __arm64_vmsa_tcr2_clear_set(u64 clear, u64 set)
+{
+	const struct arm64_vmsa_ops *ops = READ_ONCE(vmsa_ops);
+
+	if (ops && ops->tcr2_clear_set)
+		ops->tcr2_clear_set(clear, set);
+	else
+		arm64_vmsa_direct_tcr2_clear_set(clear, set);
+}
+
+void __arm64_vmsa_mair_clear_set(u64 clear, u64 set)
+{
+	const struct arm64_vmsa_ops *ops = READ_ONCE(vmsa_ops);
+
+	if (ops && ops->mair_clear_set)
+		ops->mair_clear_set(clear, set);
+	else
+		arm64_vmsa_direct_mair_clear_set(clear, set);
+}
+
+/*
+ * Synchronise live TTBR0_EL1.CnP with arm64_vmsa_no_user_cnp across CPUs so
+ * no two PEs ever run the same ASID with disagreeing TTBR0_EL1.CnP bits.
+ */
+static void vmsa_sync_user_cnp_local(void *info)
+{
+	struct mm_struct *mm = current->active_mm;
+	bool want_cnp = arm64_vmsa_user_cnp_allowed();
+	bool has_cnp = !!(read_sysreg(ttbr0_el1) & TTBRx_EL1_CnP);
+
+	if (has_cnp == want_cnp)
+		return;
+
+	if (mm && mm != &init_mm && !system_uses_ttbr0_pan()) {
+		cpu_set_reserved_ttbr0();
+		local_flush_tlb_all();
+		cpu_switch_mm(mm->pgd, mm);
+	} else {
+		local_flush_tlb_all();
+	}
+}
+
+/**
+ * arm64_vmsa_ops_register() - Register a runtime VMSA register ops backend
+ * @ops: Callback table to install. Must remain valid until unregistered.
+ *
+ * Installs @ops and enables the static branch routing runtime VMSA register
+ * writes through it. Only one backend may be registered at a time.
+ *
+ * Return: 0 on success, -EINVAL if @ops is NULL, or -EBUSY if a backend is
+ * already registered.
+ */
+int arm64_vmsa_ops_register(const struct arm64_vmsa_ops *ops)
+{
+	int ret = 0;
+
+	if (!ops)
+		return -EINVAL;
+
+	mutex_lock(&vmsa_ops_lock);
+	if (vmsa_ops) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	WRITE_ONCE(vmsa_ops, ops);
+	WRITE_ONCE(arm64_vmsa_entry_set_enia_hook, ops->entry_sctlr_set_enia);
+	WRITE_ONCE(arm64_vmsa_exit_clear_enia_hook, ops->exit_sctlr_clear_enia);
+	/* Ensure callbacks are visible before activating the static branch. */
+	smp_wmb();
+	static_branch_enable(&arm64_vmsa_ops_active);
+
+	if (ops->caps & ARM64_VMSA_CAP_NO_USER_CNP) {
+		static_branch_enable(&arm64_vmsa_no_user_cnp);
+		if (system_supports_cnp())
+			on_each_cpu(vmsa_sync_user_cnp_local, NULL, 1);
+	}
+out:
+	mutex_unlock(&vmsa_ops_lock);
+	return ret;
+}
+
+/**
+ * arm64_vmsa_ops_unregister() - Unregister the active VMSA register ops backend
+ * @ops: Callback table previously passed to arm64_vmsa_ops_register().
+ *
+ * Disables the static branch, clears the registered backend, and waits for
+ * any in-flight callers to finish before returning.
+ */
+void arm64_vmsa_ops_unregister(const struct arm64_vmsa_ops *ops)
+{
+	bool had_no_user_cnp;
+
+	mutex_lock(&vmsa_ops_lock);
+	if (vmsa_ops != ops) {
+		mutex_unlock(&vmsa_ops_lock);
+		return;
+	}
+
+	had_no_user_cnp = !!(ops->caps & ARM64_VMSA_CAP_NO_USER_CNP);
+	if (had_no_user_cnp) {
+		static_branch_disable(&arm64_vmsa_no_user_cnp);
+		if (system_supports_cnp())
+			on_each_cpu(vmsa_sync_user_cnp_local, NULL, 1);
+	}
+
+	static_branch_disable(&arm64_vmsa_ops_active);
+	WRITE_ONCE(arm64_vmsa_entry_set_enia_hook, NULL);
+	WRITE_ONCE(arm64_vmsa_exit_clear_enia_hook, NULL);
+	WRITE_ONCE(vmsa_ops, NULL);
+	mutex_unlock(&vmsa_ops_lock);
+
+	synchronize_rcu();
+	kick_all_cpus_sync();
+}
