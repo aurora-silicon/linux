@@ -3546,8 +3546,16 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		if (ret)
 			goto out_withdraw;
 	}
-	timeout = dcp_is_usb4_output(dcp) ?
-		  DPTX_TUNNEL_CONNECT_TIMEOUT : DPTX_CONNECT_TIMEOUT;
+	/*
+	 * Keep the existing T6020 wait. Other tunnels need extra time
+	 * only when firmware can train before the wait ends. Late HPD
+	 * and compact paths can intentionally time out here.
+	 */
+	if (dcp_uses_t6020_tunnel_flow(dcp) ||
+	    (dcp_is_usb4_output(dcp) && !late_hpd && !compact))
+		timeout = DPTX_TUNNEL_CONNECT_TIMEOUT;
+	else
+		timeout = DPTX_CONNECT_TIMEOUT;
 	ret = dcp_dptx_wait_linkcfg(dcp, port, timeout,
 				    !compact && !late_hpd &&
 				    dcp_watches_tunnel_withdrawal(),
