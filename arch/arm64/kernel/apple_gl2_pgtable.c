@@ -608,10 +608,99 @@ static bool ptmon_can_coalesce_step(unsigned int gran_shift, u64 first_pte,
 	return (oa1 - oa0) == *step_out;
 }
 
+static inline bool ptmon_prefer_write_range(unsigned int run,
+					    unsigned int pending,
+					    unsigned int next_i,
+					    unsigned int nr)
+{
+	if (run < 2)
+		return false;
+	if (run >= 4)
+		return true;
+	if (pending == 0 && next_i == nr)
+		return true;
+	return pending + run > GL2_PT_MAX_BATCH;
+}
+
+/*
+ * copy_pte_range() interleaves WRPROTECT(src_pte) and WRITE(dst_pte) entries
+ * targeting two distinct L3 page tables. When every WRPROTECT targets one
+ * host page / table and every WRITE targets a strictly disjoint host page /
+ * table, partition the indices so all WRPROTECTs execute first (coalescing
+ * into WRITE_RANGE(CHPROT)) followed by all WRITEs (coalescing contiguous
+ * runs into WRITE_RANGE(SET) and packing the rest into WRITE_BATCH).
+ * Relative program order within each table is preserved.
+ */
+static bool ptmon_batch_try_partition_cow(
+		const struct arm64_pgtable_batch_entry *entries,
+		unsigned int nr, u8 *order)
+{
+	unsigned long wrp_page = 0, wr_page = 0;
+	u64 wrp_tbl = 0, wr_tbl = 0;
+	unsigned int n_wrp = 0, n_wr = 0, i, out_wrp = 0, out_wr;
+	bool saw_interleave = false, last_was_wr = false;
+
+	if (nr < 4 || nr > ARM64_PGTABLE_BATCH_MAX)
+		return false;
+
+	for (i = 0; i < nr; i++) {
+		const struct arm64_pgtable_batch_entry *e = &entries[i];
+		unsigned long page = (unsigned long)e->slot & PAGE_MASK;
+
+		if (e->level != ARM64_PGTABLE_LEVEL_L3)
+			return false;
+
+		if (e->op == ARM64_PGTABLE_BATCH_WRPROTECT) {
+			if (!n_wrp) {
+				u32 idx;
+
+				wrp_page = page;
+				ptmon_slot_to_table_pa_idx(e->slot, &wrp_tbl,
+							   &idx);
+			} else if (page != wrp_page) {
+				return false;
+			}
+			if (last_was_wr)
+				saw_interleave = true;
+			last_was_wr = false;
+			n_wrp++;
+		} else if (e->op == ARM64_PGTABLE_BATCH_WRITE) {
+			if (!n_wr) {
+				u32 idx;
+
+				wr_page = page;
+				ptmon_slot_to_table_pa_idx(e->slot, &wr_tbl,
+							   &idx);
+			} else if (page != wr_page) {
+				return false;
+			}
+			last_was_wr = true;
+			n_wr++;
+		} else {
+			return false;
+		}
+	}
+
+	if (!saw_interleave || n_wrp < 2 || !n_wr ||
+	    wrp_page == wr_page || wrp_tbl == wr_tbl)
+		return false;
+
+	out_wr = n_wrp;
+	for (i = 0; i < nr; i++) {
+		if (entries[i].op == ARM64_PGTABLE_BATCH_WRPROTECT)
+			order[out_wrp++] = (u8)i;
+		else
+			order[out_wr++] = (u8)i;
+	}
+	return true;
+}
+
 static void ptmon_pt_write_batch(const struct arm64_pgtable_batch_entry *entries,
 				 unsigned int nr, unsigned long caller)
 {
 	bool hw_af = !!(read_sysreg(tcr_el1) & TCR_HA);
+	u8 order[ARM64_PGTABLE_BATCH_MAX];
+	bool reordered;
 	unsigned long irq_flags;
 	unsigned int cpu, i = 0;
 	u32 pending = 0;
@@ -641,6 +730,8 @@ static void ptmon_pt_write_batch(const struct arm64_pgtable_batch_entry *entries
 	raw_cpu_inc(ptmon_pg_stats.write_batch_calls);
 	raw_cpu_add(ptmon_pg_stats.write_batch_entries, nr);
 
+	reordered = ptmon_batch_try_partition_cow(entries, nr, order);
+
 	local_irq_save(irq_flags);
 	cpu = raw_smp_processor_id();
 	if (unlikely(cpu >= GL2_PT_MAX_CPUS))
@@ -648,7 +739,8 @@ static void ptmon_pt_write_batch(const struct arm64_pgtable_batch_entry *entries
 		      cpu, GL2_PT_MAX_CPUS);
 
 	while (i < nr) {
-		const struct arm64_pgtable_batch_entry *e = &entries[i];
+		const struct arm64_pgtable_batch_entry *e =
+			&entries[reordered ? order[i] : i];
 		u64 table_pa, val;
 		u32 idx;
 
@@ -671,7 +763,8 @@ static void ptmon_pt_write_batch(const struct arm64_pgtable_batch_entry *entries
 			need_dirty = (cur & (PTE_WRITE | PTE_RDONLY)) == PTE_WRITE;
 
 			while (i + run < nr && run < GL2_PT_MAX_RANGE) {
-				const struct arm64_pgtable_batch_entry *ne = &entries[i + run];
+				const struct arm64_pgtable_batch_entry *ne =
+					&entries[reordered ? order[i + run] : (i + run)];
 				u64 ntbl;
 				u32 nidx;
 				ptval_t ncur;
@@ -693,7 +786,7 @@ static void ptmon_pt_write_batch(const struct arm64_pgtable_batch_entry *entries
 				run++;
 			}
 
-			if (run >= 2) {
+			if (ptmon_prefer_write_range(run, pending, i + run, nr)) {
 				u64 set_mask = PTE_RDONLY |
 					       (need_dirty ? PTE_DIRTY : 0ULL);
 
@@ -758,51 +851,56 @@ static void ptmon_pt_write_batch(const struct arm64_pgtable_batch_entry *entries
 			 * the same table with constant OA stride into a single
 			 * WRITE_RANGE(SET/CLEAR) call.
 			 */
-			if (i + 1 < nr && entries[i + 1].op == ARM64_PGTABLE_BATCH_WRITE &&
-			    entries[i + 1].level == e->level) {
-				u64 step = 0, prev_val = val;
-				unsigned int run = 1;
-				bool have_step = false;
+			if (i + 1 < nr) {
+				const struct arm64_pgtable_batch_entry *ne1 =
+					&entries[reordered ? order[i + 1] : (i + 1)];
 
-				while (i + run < nr && run < GL2_PT_MAX_RANGE) {
-					const struct arm64_pgtable_batch_entry *ne =
-						&entries[i + run];
-					u64 ntbl;
-					u32 nidx;
+				if (ne1->op == ARM64_PGTABLE_BATCH_WRITE &&
+				    ne1->level == e->level) {
+					u64 step = 0, prev_val = val;
+					unsigned int run = 1;
+					bool have_step = false;
 
-					if (ne->op != ARM64_PGTABLE_BATCH_WRITE ||
-					    ne->level != e->level)
-						break;
-					ptmon_slot_to_table_pa_idx(ne->slot, &ntbl, &nidx);
-					if (ntbl != table_pa || nidx != idx + run)
-						break;
-					if (!ptmon_can_coalesce_step(gran_shift,
-								     prev_val,
-								     ne->val,
-								     &step,
-								     have_step))
-						break;
-					have_step = true;
-					prev_val = ne->val;
-					run++;
-				}
+					while (i + run < nr && run < GL2_PT_MAX_RANGE) {
+						const struct arm64_pgtable_batch_entry *ne =
+							&entries[reordered ? order[i + run] : (i + run)];
+						u64 ntbl;
+						u32 nidx;
 
-				if (run >= 2) {
-					ptmon_mon_flush_batch_buf(cpu, pending, caller);
-					pending = 0;
-					raw_cpu_inc(ptmon_pg_stats.write_batch_range_coalesced);
-					if (val == 0 && step == 0)
-						ptmon_mon_write_range(table_pa, idx, run,
-								      0, 0, e->level,
-								      GL2_PT_RANGE_CLEAR,
-								      caller);
-					else
-						ptmon_mon_write_range(table_pa, idx, run,
-								      val, step, e->level,
-								      GL2_PT_RANGE_SET,
-								      caller);
-					i += run;
-					continue;
+						if (ne->op != ARM64_PGTABLE_BATCH_WRITE ||
+						    ne->level != e->level)
+							break;
+						ptmon_slot_to_table_pa_idx(ne->slot, &ntbl, &nidx);
+						if (ntbl != table_pa || nidx != idx + run)
+							break;
+						if (!ptmon_can_coalesce_step(gran_shift,
+									     prev_val,
+									     ne->val,
+									     &step,
+									     have_step))
+							break;
+						have_step = true;
+						prev_val = ne->val;
+						run++;
+					}
+
+					if (ptmon_prefer_write_range(run, pending, i + run, nr)) {
+						ptmon_mon_flush_batch_buf(cpu, pending, caller);
+						pending = 0;
+						raw_cpu_inc(ptmon_pg_stats.write_batch_range_coalesced);
+						if (val == 0 && step == 0)
+							ptmon_mon_write_range(table_pa, idx, run,
+									      0, 0, e->level,
+									      GL2_PT_RANGE_CLEAR,
+									      caller);
+						else
+							ptmon_mon_write_range(table_pa, idx, run,
+									      val, step, e->level,
+									      GL2_PT_RANGE_SET,
+									      caller);
+						i += run;
+						continue;
+					}
 				}
 			}
 		}
