@@ -95,7 +95,7 @@ const SGX_FAULT_ADDR_G14X: usize = 0xd8c8;
 pub(crate) const QUEUE_CAPACITY: u32 = 0x500;
 /// Bounded synchronous wait (in microseconds) for firmware's post-processing epilogue
 /// to advance `positions[0x00]` (`retired_cursor`) once `fw_stamp` has already advanced.
-const TIER3_EPILOGUE_WAIT_US: i64 = 1000;
+const TIER3_EPILOGUE_WAIT_US: i64 = 2000;
 /// Recovery handshake timeout (milliseconds), matching `drm/asahi/g14_v27_2.rs` (`HANDSHAKE_MS`).
 const TIER3_RECOVERY_HANDSHAKE_MS: i64 = 1000;
 /// Bounded wait (milliseconds) for stopped commands to leave DM queues after phase 3 -> 0.
@@ -2851,10 +2851,11 @@ impl Tier3Runtime {
         }
         self.drain_retired_ts();
         self.drain_telemetry_rings();
-        !blocked && {
-            shim::dsb_ld();
-            rd32_vol(st.cpu, 0x20) != cons
-        }
+        !blocked
+            && ({
+                shim::dsb_ld();
+                rd32_vol(st.cpu, 0x20) != cons
+            } || (self.healthy.load(Ordering::Acquire) && self.has_epilogue_pending()))
     }
 
     fn read_recovery_gen(&self) -> u64 {

@@ -137,11 +137,16 @@ kernel::of_device_table!(
         (of::DeviceId::new(c"apple,agx-t6020"), 0x6020u32),
         (of::DeviceId::new(c"apple,agx-t6021"), 0x6021u32),
         (of::DeviceId::new(c"apple,agx-t6022"), 0x6022u32),
+        (of::DeviceId::new(c"apple,agx-t8122"), 0x8122u32),
         (of::DeviceId::new(c"apple,agx-t6030"), 0x6030u32),
+        (of::DeviceId::new(c"apple,agx-t6031"), 0x6031u32),
+        (of::DeviceId::new(c"apple,agx-t6032"), 0x6032u32),
+        (of::DeviceId::new(c"apple,agx-t6034"), 0x6034u32),
         (of::DeviceId::new(c"apple,agx-t8132"), 0x8132u32),
         (of::DeviceId::new(c"apple,agx-t6040"), 0x6040u32),
         (of::DeviceId::new(c"apple,agx-t6041"), 0x6041u32),
         (of::DeviceId::new(c"apple,agx-t8140"), 0x8140u32),
+        (of::DeviceId::new(c"apple,agx-t8142"), 0x8142u32),
         /* Every T6050 GPU node lists one of these (an M5 Max's starts with
          * "apple,agx-g17c"); the ID registers select the board (stock driver.rs:218-224). */
         (of::DeviceId::new(c"apple,agx-t6050"), 0x6050u32),
@@ -207,11 +212,87 @@ unsafe extern "C" fn sleep_resume_noirq(dev: *mut bindings::device) -> core::ffi
     crate::shim::sleep_pd_resume_noirq_release(dev)
 }
 
+/// # Safety
+///
+/// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
+unsafe extern "C" fn sleep_freeze(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: called by PM core on a bound `AuroraPlatformDriver` device.
+    match unsafe { bound_fw(dev) } {
+        Some(fw) => kernel::error::from_result(|| fw.hib_freeze().map(|()| 0)),
+        None => 0,
+    }
+}
+
+/// # Safety
+///
+/// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
+unsafe extern "C" fn sleep_freeze_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: called by PM core on a bound `AuroraPlatformDriver` device.
+    let hold_fw = unsafe { bound_fw(dev) }.is_some_and(|fw| fw.hib_holds_genpd_noirq());
+    if hold_fw {
+        crate::shim::sleep_pd_suspend_noirq_hold(dev, true)
+    } else {
+        0
+    }
+}
+
+/// # Safety
+///
+/// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
+unsafe extern "C" fn sleep_thaw_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    crate::shim::sleep_pd_resume_noirq_release(dev)
+}
+
+/// # Safety
+///
+/// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
+unsafe extern "C" fn sleep_thaw(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: called by PM core on a bound `AuroraPlatformDriver` device.
+    if let Some(fw) = unsafe { bound_fw(dev) } {
+        fw.hib_thaw();
+    }
+    0
+}
+
+/// # Safety
+///
+/// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
+unsafe extern "C" fn sleep_restore_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    let _ = crate::shim::sleep_pd_resume_noirq_release(dev);
+    // SAFETY: Reads global hibernation restore state (`0` = in-place, `!= 0` = cold/unknown).
+    let restored_cold = unsafe { bindings::pm_hibernate_restored_cold() };
+    // SAFETY: called by PM core on a bound `AuroraPlatformDriver` device.
+    if let Some(fw) = unsafe { bound_fw(dev) } {
+        fw.hib_restore_noirq(restored_cold);
+    }
+    0
+}
+
+/// # Safety
+///
+/// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
+unsafe extern "C" fn sleep_restore(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Reads global hibernation restore state (`0` = in-place, `!= 0` = cold/unknown).
+    let restored_cold = unsafe { bindings::pm_hibernate_restored_cold() };
+    // SAFETY: called by PM core on a bound `AuroraPlatformDriver` device.
+    if let Some(fw) = unsafe { bound_fw(dev) } {
+        fw.hib_restore(restored_cold);
+    }
+    0
+}
+
 static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     prepare: Some(sleep_prepare),
     complete: Some(sleep_complete),
     suspend_noirq: Some(sleep_suspend_noirq),
     resume_noirq: Some(sleep_resume_noirq),
+    freeze: Some(sleep_freeze),
+    freeze_noirq: Some(sleep_freeze_noirq),
+    thaw_noirq: Some(sleep_thaw_noirq),
+    thaw: Some(sleep_thaw),
+    poweroff: Some(sleep_freeze),
+    restore_noirq: Some(sleep_restore_noirq),
+    restore: Some(sleep_restore),
     // SAFETY: zero-initializing absent optional callbacks.
     ..unsafe { core::mem::zeroed() }
 });
@@ -304,10 +385,21 @@ impl platform::Driver for AuroraPlatformDriver {
         id_info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let res: Result<Self::Data<'bound>> = (|| {
+            /* Do not start GPU firmware in a restore kernel while hibernation resume from disk
+             * is pending: the restored kernel expects a cold-staged ASC on cold restore. */
+            // SAFETY: Only reads a global hibernation state flag.
+            if unsafe { bindings::pm_hibernate_resume_pending() } {
+                return Err(EPROBE_DEFER);
+            }
             let chip_id = *id_info.ok_or(ENODEV)?;
-            let mut spec = chip::lookup_by_id(chip_id).ok_or(ENODEV)?;
+            let mut spec = if chip_id == 0x8142 {
+                chip::select_t8142(crate::shim::of_machine_is_compatible(c"apple,j704"))
+            } else {
+                chip::lookup_by_id(chip_id).ok_or(ENODEV)?
+            };
             let dev = pdev.as_ref();
             let raw_dev = dev.as_raw();
+            crate::abi::validate_device_handoff(spec, raw_dev)?;
             // SAFETY: `pdev` embeds `struct device` at `bindings::platform_device::dev`.
             let raw_pdev =
                 unsafe { kernel::container_of!(raw_dev, bindings::platform_device, dev) };
@@ -322,14 +414,14 @@ impl platform::Driver for AuroraPlatformDriver {
             } else {
                 spec.name
             };
-            dev_info!(
+            dev_dbg!(
                 dev,
                 "Aurora GPU probe [1/5]: powering domains ({})\n",
                 family
             );
             let pm = PmGuard::attach(
                 raw_dev,
-                spec.has_flag(chip::CHIP_F_CLASSIC_PM),
+                spec.has_flag(chip::CHIP_F_CLASSIC_PM) || spec.is_j813_forms(),
                 spec.has_flag(chip::CHIP_F_PMP_GPU_PREP),
             )?;
 
@@ -372,9 +464,9 @@ impl platform::Driver for AuroraPlatformDriver {
                         ENODEV
                     },
                 )?;
-                chip::select_m5_board(spec);
             }
             if let Some(board) = spec.m5 {
+                chip::select_m5_board(spec);
                 dev_info!(
                     dev,
                     "Aurora GPU: {} (board {}, ID variant {}, {} die(s)): {} clusters x {} cores, {} of {} cores enabled, revision {:#x}\n",
@@ -439,13 +531,13 @@ impl platform::Driver for AuroraPlatformDriver {
             if let Some(board) = spec.m5 {
                 opp.load_m5_rows(raw_dev, board);
                 match opp.m5_rows.map(|r| r.loader) {
-                    Some(Ok(changed)) => dev_info!(
+                    Some(Ok(changed)) => dev_dbg!(
                         dev,
                         "Aurora GPU: voltages from the boot loader's ADT tables: {} states differ from board {}'s\n",
                         changed,
                         board.board,
                     ),
-                    Some(Err(chip::LoaderOppError::NotFilled)) => dev_info!(
+                    Some(Err(chip::LoaderOppError::NotFilled)) => dev_dbg!(
                         dev,
                         "Aurora GPU: DT operating points not filled, board {}'s tables\n",
                         board.board,
@@ -481,7 +573,7 @@ impl platform::Driver for AuroraPlatformDriver {
 
             /* Stage 3: UAT initialization */
             let uat = Uat::new(raw_dev, spec)?;
-            dev_info!(
+            dev_dbg!(
                 dev,
                 "Aurora GPU probe [2/5]: {} id={:#010x} counts={:#010x} clusters={} cores={} opps={}(aux={},l={}) clpc={} dt_uat={}/{}/{}/{}\n",
                 spec.name,
@@ -498,11 +590,11 @@ impl platform::Driver for AuroraPlatformDriver {
                 uat.dt_uat[2],
                 uat.dt_uat[3],
             );
-            dev_info!(dev, "Aurora GPU probe [3/5]: UAT initialized\n");
+            dev_dbg!(dev, "Aurora GPU probe [3/5]: UAT initialized\n");
 
             /* Stage 4: RTKit firmware boot. The firmware reads the ledger's pressure for the kills it
              * holds (`fw::sksm_kill_now`). */
-            dev_info!(dev, "Aurora GPU probe [4/5]: starting RTKit firmware\n");
+            dev_dbg!(dev, "Aurora GPU probe [4/5]: starting RTKit firmware\n");
             let ledger = Arc::new(
                 crate::gem::Ledger::new(topo.memory_limit, topo.client_memory_limit),
                 GFP_KERNEL,
@@ -596,7 +688,7 @@ impl platform::Driver for AuroraPlatformDriver {
                 dt_ver_state,
             );
             if have_dt_ver {
-                dev_info!(
+                dev_dbg!(
                     dev,
                     "Aurora GPU: DT apple,firmware-version = <{} {} {}>\n",
                     dt_ver[0],

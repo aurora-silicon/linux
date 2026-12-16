@@ -1296,7 +1296,7 @@ impl SepData {
                 sensor::power_source().name()
             );
         } else if bound {
-            dev_info_ratelimited!(self.dev, "sensor: power via {}\n", sensor::power_source().name());
+            dev_dbg!(self.dev, "sensor: power via {}\n", sensor::power_source().name());
         }
     }
 
@@ -1464,7 +1464,7 @@ impl SepData {
             return;
         };
         match crate::sbio::ProtectedConfig::parse(&raw) {
-            Some(config) => dev_info_ratelimited!(
+            Some(config) => dev_dbg!(
                 self.dev,
                 "sbio: protected unlock for user {}: set={}, effective={}, admits an unlock match {}\n",
                 user.value(),
@@ -2267,7 +2267,7 @@ impl SepData {
             match result {
                 Ok(done) if done.status.is_ok()
                     && (self.profile.nonce_session || done.payload.is_empty()) => {
-                    dev_info_ratelimited!(self.dev, "sbio: communication initialization accepted\n");
+                    dev_dbg!(self.dev, "sbio: communication initialization accepted\n");
                 }
                 Ok(done) => {
                     self.sbio_ready.store(false, Relaxed);
@@ -2564,7 +2564,7 @@ impl SepData {
         // capture.
         if ok && !sensor::irq_available() {
             if sensor::irq_setup() {
-                dev_info_ratelimited!(self.dev, "sensor: data-ready interrupt configured\n");
+                dev_dbg!(self.dev, "sensor: data-ready interrupt configured\n");
             } else {
                 dev_err_ratelimited!(
                     self.dev,
@@ -3975,7 +3975,7 @@ impl SepData {
             self.profile.nonce_session,
             matches!(self.profile.key_store, profile::KeyStore::Sepos13 { .. }),
         );
-        dev_info_ratelimited!(
+        dev_dbg!(
             self.dev,
             "sbio: registering sensor at bring-up stage {}{}\n",
             stage,
@@ -5074,7 +5074,7 @@ impl SepData {
             let user = (msg.msg0 >> proto::MSG_DATA_SHIFT) as u32;
             let count = (msg.msg0 >> proto::MSG_TYPE_SHIFT) as u16;
             let plural = if count == 1 { "y" } else { "ies" };
-            dev_info_ratelimited!(
+            dev_dbg!(
                 self.dev,
                 "sbio: user {} now has {} enrolled identit{} in the enclave\n",
                 user,
@@ -5082,7 +5082,7 @@ impl SepData {
                 plural
             );
         } else if marker == SBIO_NOTIFY_DEVICE_LIST {
-            dev_info_ratelimited!(self.dev, "sbio: the enclave's biometric device list changed\n");
+            dev_dbg!(self.dev, "sbio: the enclave's biometric device list changed\n");
         } else if marker < transfer::MARKER_FIRST {
             dev_info_ratelimited!(self.dev, "sbio: unhandled notification, tag {:#04x}\n", marker);
         }
@@ -5163,10 +5163,10 @@ impl SepData {
         self.bio_lock_state_seq.fetch_add(1, Relaxed);
         let lockout = if state & LOCK_STATE_NEEDS_PASSWORD != 0 { "set" } else { "clear" };
         let n = lock_state_names(state);
-        // The enclave repeats a user's state after each query; log each
-        // user's state when it changes, and a repeat only at debug level.
+        // The enclave repeats a user's state after each query; distinguish
+        // state transitions from repeats in debug output.
         if self.lock_state_changed(word) {
-            dev_info_ratelimited!(
+            dev_dbg!(
                 self.dev,
                 "sbio: lock state of user {} is {:#06x} (lockout {}:{}{}{}{}{}{}{})\n",
                 user,
@@ -6887,10 +6887,10 @@ impl SepData {
         let match_context = crate::sbio::UserId::new(SBIO_PROBE_USER_ID)
             .map(|user| self.establish_scrd_match_context(user))
             .unwrap_or(false);
-        dev_info_ratelimited!(self.dev, "sbio: pre-restore special unlock {}, SCRD match context {}\n", unlocked, match_context);
+        dev_dbg!(self.dev, "sbio: pre-restore special unlock {}, SCRD match context {}\n", unlocked, match_context);
 
         let restored = self.restore_all_components();
-        dev_info_ratelimited!(self.dev, "sbio: cold-match preparation {}, component restore {}\n", prepared, restored);
+        dev_dbg!(self.dev, "sbio: cold-match preparation {}, component restore {}\n", prepared, restored);
         // Restore can replace the credential and the device's identity view.
         // Refresh both after loading J700's persistent components, before
         // admitting a verify operation.
@@ -6923,7 +6923,7 @@ impl SepData {
             );
             return;
         }
-        dev_info_ratelimited!(self.dev, "sbio: cold restore candidate ready; waiting for device-view proof\n");
+        dev_dbg!(self.dev, "sbio: cold restore candidate ready; waiting for device-view proof\n");
 
     }
 
@@ -6971,7 +6971,7 @@ impl SepData {
             return false;
         };
         material.snapshot_identity = Some(identity);
-        dev_info_ratelimited!(self.dev, "sks: snapshot identity bound to recovered and designated bag; generated lookup {}\n", generated_lookup);
+        dev_dbg!(self.dev, "sks: snapshot identity bound to recovered and designated bag; generated lookup {}\n", generated_lookup);
 
         true
     }
@@ -7043,7 +7043,7 @@ impl SepData {
             dev_warn_ratelimited!(self.dev, "sbio: identity list unavailable {}\n", when);
             return None;
         };
-        dev_info_ratelimited!(self.dev, "sbio: identity count {} {}\n", count, when);
+        dev_dbg!(self.dev, "sbio: identity count {} {}\n", count, when);
         Some(count)
     }
 

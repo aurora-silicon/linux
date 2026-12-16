@@ -521,6 +521,7 @@ static int t8103_pmp_suspend_late(struct device *dev)
 		return 0;
 
 	apple_rtkit_hold_rx(p->rtk);
+	apple_rtkit_flush_rx(p->rtk);
 	p->rx_held = true;
 	apple_sleep_coproc_set_ready(dev, true);
 
@@ -678,6 +679,7 @@ static struct platform_driver t8103_pmp_driver = {
 		.name = "apple-pmp-t8103",
 		.of_match_table = t8103_pmp_of_match,
 		.pm = pm_sleep_ptr(&t8103_pmp_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.suppress_bind_attrs = true,
 	},
 };
