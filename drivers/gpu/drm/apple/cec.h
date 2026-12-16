@@ -20,6 +20,7 @@ int dcp_cec_init_avep(struct apple_dcp *dcp);
 void dcp_cec_close_port(struct apple_dcp *dcp,
 			struct apple_epic_service *port_srv);
 void dcp_cec_poll_edid(struct apple_dcp *dcp);
+void dcp_cec_set_edid_phys_addr(struct apple_dcp *dcp, u16 phys_addr);
 bool dcp_cec_busy(struct apple_dcp *dcp);
 void dcp_cec_pm_sleep(struct apple_dcp *dcp, bool sleep);
 
@@ -56,6 +57,11 @@ static inline void dcp_cec_close_port(struct apple_dcp *dcp,
 }
 
 static inline void dcp_cec_poll_edid(struct apple_dcp *dcp)
+{
+}
+
+static inline void dcp_cec_set_edid_phys_addr(struct apple_dcp *dcp,
+					      u16 phys_addr)
 {
 }
 
