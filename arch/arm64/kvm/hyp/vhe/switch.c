@@ -116,11 +116,23 @@ static u64 __compute_hcr(struct kvm_vcpu *vcpu)
 	return hcr | (guest_hcr & ~NV_HCR_GUEST_EXCLUDE);
 }
 
+static __always_inline void vhe_enter_guest_context(u64 hcr)
+{
+	write_sysreg_hcr(hcr);
+}
+
+static __always_inline void vhe_leave_guest_context(u64 hcr)
+{
+	write_sysreg_hcr(hcr);
+}
+
 static void __activate_traps(struct kvm_vcpu *vcpu)
 {
-	u64 val;
+	u64 val, hcr;
 
-	___activate_traps(vcpu, __compute_hcr(vcpu));
+	hcr = ___activate_traps_hcr(__compute_hcr(vcpu));
+	vhe_enter_guest_context(hcr);
+	___activate_traps_vsesr(vcpu, hcr);
 
 	if (has_cntpoff()) {
 		struct timer_map map;
@@ -154,7 +166,7 @@ static void __deactivate_traps(struct kvm_vcpu *vcpu)
 
 	___deactivate_traps(vcpu);
 
-	write_sysreg_hcr(HCR_HOST_VHE_FLAGS);
+	vhe_leave_guest_context(HCR_HOST_VHE_FLAGS);
 
 	if (has_cntpoff()) {
 		struct timer_map map;

@@ -344,6 +344,20 @@ static inline void __deactivate_traps_mpam(void)
 #define NV_HCRX_GUEST_EXCLUDE	(HCRX_EL2_TMEA	    | HCRX_EL2_PTTWI | \
 				 HCRX_EL2_EnIDCP128)
 
+static inline u64 __compute_hcrx(struct kvm_vcpu *vcpu)
+{
+	u64 hcrx = vcpu->arch.hcrx_el2;
+
+	if (is_nested_ctxt(vcpu)) {
+		u64 val = __vcpu_sys_reg(vcpu, HCRX_EL2);
+
+		hcrx |= (val & ~NV_HCRX_GUEST_EXCLUDE);
+		hcrx &= ~(~val & ~NV_HCRX_GUEST_EXCLUDE);
+	}
+
+	return hcrx;
+}
+
 static inline void __activate_traps_common(struct kvm_vcpu *vcpu)
 {
 	struct kvm_cpu_context *hctxt = host_data_ptr(host_ctxt);
@@ -366,15 +380,8 @@ static inline void __activate_traps_common(struct kvm_vcpu *vcpu)
 	}
 
 	if (cpus_have_final_cap(ARM64_HAS_HCX)) {
-		u64 hcrx = vcpu->arch.hcrx_el2;
-		if (is_nested_ctxt(vcpu)) {
-			u64 val = __vcpu_sys_reg(vcpu, HCRX_EL2);
-			hcrx |= (val & ~NV_HCRX_GUEST_EXCLUDE);
-			hcrx &= ~(~val & ~NV_HCRX_GUEST_EXCLUDE);
-		}
-
 		ctxt_sys_reg(hctxt, HCRX_EL2) = read_sysreg_s(SYS_HCRX_EL2);
-		write_sysreg_s(hcrx, SYS_HCRX_EL2);
+		write_sysreg_s(__compute_hcrx(vcpu), SYS_HCRX_EL2);
 	}
 
 	__activate_traps_hfgxtr(vcpu);
@@ -400,13 +407,16 @@ static inline void __deactivate_traps_common(struct kvm_vcpu *vcpu)
 	__deactivate_traps_mpam();
 }
 
-static inline void ___activate_traps(struct kvm_vcpu *vcpu, u64 hcr)
+static inline u64 ___activate_traps_hcr(u64 hcr)
 {
 	if (cpus_have_final_cap(ARM64_WORKAROUND_CAVIUM_TX2_219_TVM))
 		hcr |= HCR_TVM;
 
-	write_sysreg_hcr(hcr);
+	return hcr;
+}
 
+static inline void ___activate_traps_vsesr(struct kvm_vcpu *vcpu, u64 hcr)
+{
 	if (cpus_have_final_cap(ARM64_HAS_RAS_EXTN) && (hcr & HCR_VSE)) {
 		u64 vsesr;
 
@@ -434,6 +444,13 @@ static inline void ___activate_traps(struct kvm_vcpu *vcpu, u64 hcr)
 
 		write_sysreg_s(vsesr, SYS_VSESR_EL2);
 	}
+}
+
+static inline void ___activate_traps(struct kvm_vcpu *vcpu, u64 hcr)
+{
+	hcr = ___activate_traps_hcr(hcr);
+	write_sysreg_hcr(hcr);
+	___activate_traps_vsesr(vcpu, hcr);
 }
 
 static inline void ___deactivate_traps(struct kvm_vcpu *vcpu)
