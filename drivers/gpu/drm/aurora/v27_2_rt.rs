@@ -24,7 +24,9 @@ use crate::fw::{FwObj, FwPool};
 use crate::regs;
 use crate::ring::DecodedCmd;
 use crate::shim::{self, IoRegion};
-use crate::uat::{Uat, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW};
+use crate::uat::{
+    Uat, PTE_FW_CACHED_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
+};
 use crate::vm::Vm;
 use crate::v27_2_abi::{self, ComputeCommand, Layout, QueueError};
 use crate::v27_2_buffer::{
@@ -119,8 +121,30 @@ fn slice_ref(obj: &FwObj) -> &[u8] {
     unsafe { core::slice::from_raw_parts(obj.cpu, obj.size) }
 }
 
-/// Kernel-owned 27.2 DM queue (all buffers CPU write-combined + ASC-uncached
-/// `PTE_FW_SHARED_RW` per `#6154` invariants 1 & 2).
+/// Memory attribute policy for Tier 3 firmware-owned objects.
+///
+/// Firmware-private write-once-at-boot objects (`hardware`, `records`, `controller`,
+/// `ids`, `directory`, and DM queue `queue`/`scheduler` headers) must be mapped
+/// ASC-cached (`PTE_FW_CACHED_RW`): firmware executes ARM64 atomic operations on
+/// private structures (e.g. power controller state) that fault with `DFSC 0x35`
+/// on Normal Non-Cacheable memory. Host/firmware shared rings, cursors, stamps,
+/// and control blocks remain ASC-uncached (`PTE_FW_SHARED_RW`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Tier3FwPteKind {
+    Private,
+    Shared,
+}
+
+pub(crate) const fn tier3_fw_pte(kind: Tier3FwPteKind) -> u64 {
+    match kind {
+        Tier3FwPteKind::Private => PTE_FW_CACHED_RW,
+        Tier3FwPteKind::Shared => PTE_FW_SHARED_RW,
+    }
+}
+
+/// Kernel-owned 27.2 DM queue: firmware-private headers (`queue`, `scheduler`) are
+/// ASC-cached (`PTE_FW_CACHED_RW`), while host/firmware shared rings, positions,
+/// and stamps stay CPU write-combined + ASC-uncached (`PTE_FW_SHARED_RW`).
 struct Tier3DmQueue {
     queue: FwObj,
     positions: FwObj,
@@ -147,15 +171,17 @@ impl Tier3DmQueue {
         priority_row: usize,
         event_slot: u32,
     ) -> Result<KBox<Self>> {
+        let priv_pte = tier3_fw_pte(Tier3FwPteKind::Private);
+        let shared_pte = tier3_fw_pte(Tier3FwPteKind::Shared);
         let q = KBox::init(
             try_init!(Self {
-                queue: pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
-                positions: pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
-                pointers: pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
-                scheduler: pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
-                queue_stamps: pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
-                user_stamp: pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
-                fw_stamp: pool.alloc_raw_wc(0x4000, PTE_FW_SHARED_RW, true)?,
+                queue: pool.alloc_raw_wc(0x4000, priv_pte, true)?,
+                positions: pool.alloc_raw_wc(0x4000, shared_pte, true)?,
+                pointers: pool.alloc_raw_wc(0x4000, shared_pte, true)?,
+                scheduler: pool.alloc_raw_wc(0x4000, priv_pte, true)?,
+                queue_stamps: pool.alloc_raw_wc(0x4000, shared_pte, true)?,
+                user_stamp: pool.alloc_raw_wc(0x4000, shared_pte, true)?,
+                fw_stamp: pool.alloc_raw_wc(0x4000, shared_pte, true)?,
                 dm,
                 ring_idx,
                 event_slot,
@@ -1031,7 +1057,10 @@ impl Tier3Runtime {
             Ok((va, idx))
         }
 
-        let (hardware_va, hw_idx) = alloc_ka(&pool, &mut keepalive, layout.hardware_bytes, PTE_FW_SHARED_RW)?;
+        let priv_pte = tier3_fw_pte(Tier3FwPteKind::Private);
+        let shared_pte = tier3_fw_pte(Tier3FwPteKind::Shared);
+        let (hardware_va, hw_idx) =
+            alloc_ka(&pool, &mut keepalive, layout.hardware_bytes, priv_pte)?;
         let board = V27_2BoardInput {
             soc,
             hw_cfg,
@@ -1050,12 +1079,12 @@ impl Tier3Runtime {
         };
         v27_2_root::populate_v27_2_hwdata(&board, Some(&uat), slice_mut(&keepalive[hw_idx]))?;
 
-        let (extra_va, _) = alloc_ka(&pool, &mut keepalive, PAGE_SIZE, PTE_FW_SHARED_RW)?;
+        let (extra_va, _) = alloc_ka(&pool, &mut keepalive, PAGE_SIZE, shared_pte)?;
         let temp_gen_va = extra_va + 0x80;
 
         let mut record_vas = [0u64; 5];
         for (i, &(_, sz)) in layout.records.iter().enumerate() {
-            let (va, _) = alloc_ka(&pool, &mut keepalive, sz.max(PAGE_SIZE), PTE_FW_SHARED_RW)?;
+            let (va, _) = alloc_ka(&pool, &mut keepalive, sz.max(PAGE_SIZE), priv_pte)?;
             record_vas[i] = va;
         }
         let tiler_state_va = record_vas[1];
@@ -1063,7 +1092,7 @@ impl Tier3Runtime {
         let compute_state_va = record_vas[3];
 
         let (controller_va, ctrl_idx) =
-            alloc_ka(&pool, &mut keepalive, layout.controller_bytes, PTE_FW_SHARED_RW)?;
+            alloc_ka(&pool, &mut keepalive, layout.controller_bytes, priv_pte)?;
         v27_2_root::populate_v27_2_controller(
             &board,
             temp_gen_va,
@@ -1074,7 +1103,7 @@ impl Tier3Runtime {
             &pool,
             &mut keepalive,
             layout.ids_bytes.max(PAGE_SIZE),
-            PTE_FW_SHARED_RW,
+            priv_pte,
         )?;
 
         let pb_descriptor_va = if layout.pb_descriptor {
@@ -1083,7 +1112,7 @@ impl Tier3Runtime {
             0
         };
 
-        let (_, bufmgr_idx) = alloc_ka(&pool, &mut keepalive, PAGE_SIZE, PTE_FW_SHARED_RW)?;
+        let (_, bufmgr_idx) = alloc_ka(&pool, &mut keepalive, PAGE_SIZE, shared_pte)?;
         uat.map_lower_fw_pages(
             TIER3_BUFMGR_CTL_LOW_VA,
             &keepalive[bufmgr_idx].pages,
@@ -1092,19 +1121,19 @@ impl Tier3Runtime {
         uat.map_kernel_fw_pages(
             TIER3_BUFMGR_CTL_HIGH_VA - TTB1_BASE_39BIT,
             &keepalive[bufmgr_idx].pages,
-            PTE_FW_SHARED_RW,
+            shared_pte,
         )?;
 
         let log_payload_bytes =
             V27_2_LOG_THREADS * (V27_2_RING_RECORDS as usize) * V27_2_LOG_PAYLOAD_BYTES;
         let (log_payloads_va, _) =
-            alloc_ka(&pool, &mut keepalive, log_payload_bytes, PTE_FW_SHARED_RW)?;
+            alloc_ka(&pool, &mut keepalive, log_payload_bytes, shared_pte)?;
 
         let (directory_va, dir_idx) = alloc_ka(
             &pool,
             &mut keepalive,
             V27_2_DIRECTORY_BYTES.max(PAGE_SIZE),
-            PTE_FW_SHARED_RW,
+            priv_pte,
         )?;
         let daddrs = V27_2DirectoryAddrs {
             channels: chan_vas,
