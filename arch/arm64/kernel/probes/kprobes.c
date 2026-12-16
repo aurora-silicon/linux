@@ -58,9 +58,10 @@ void *alloc_insn_page(void)
 	return addr;
 }
 
-static void __kprobes arch_prepare_ss_slot(struct kprobe *p)
+static int __kprobes arch_prepare_ss_slot(struct kprobe *p)
 {
 	kprobe_opcode_t *addr = p->ainsn.xol_insn;
+	int ret;
 
 	/*
 	 * Prepare insn slot, Mark Rutland points out it depends on a coupe of
@@ -81,14 +82,19 @@ static void __kprobes arch_prepare_ss_slot(struct kprobe *p)
 	 * the BRK exception handler, so it is unnecessary to generate
 	 * Contex-Synchronization-Event via ISB again.
 	 */
-	aarch64_insn_patch_text_nosync(addr, le32_to_cpu(p->opcode));
-	aarch64_insn_patch_text_nosync(addr + 1, BRK64_OPCODE_KPROBES_SS);
+	ret = aarch64_insn_patch_text_nosync(addr, le32_to_cpu(p->opcode));
+	if (ret)
+		return ret;
+	ret = aarch64_insn_patch_text_nosync(addr + 1, BRK64_OPCODE_KPROBES_SS);
+	if (ret)
+		return ret;
 
 	/*
 	 * Needs restoring of return address after stepping xol.
 	 */
 	p->ainsn.xol_restore = (unsigned long) p->addr +
 	  sizeof(kprobe_opcode_t);
+	return 0;
 }
 
 static void __kprobes arch_prepare_simulate(struct kprobe *p)
@@ -138,10 +144,17 @@ int __kprobes arch_prepare_kprobe(struct kprobe *p)
 	}
 
 	/* prepare the instruction */
-	if (p->ainsn.xol_insn)
-		arch_prepare_ss_slot(p);
-	else
+	if (p->ainsn.xol_insn) {
+		int ret = arch_prepare_ss_slot(p);
+
+		if (ret) {
+			free_insn_slot(p->ainsn.xol_insn, 0);
+			p->ainsn.xol_insn = NULL;
+			return ret;
+		}
+	} else {
 		arch_prepare_simulate(p);
+	}
 
 	return 0;
 }
