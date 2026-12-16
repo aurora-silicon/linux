@@ -2350,8 +2350,13 @@ static void msr23_work(struct work_struct *work)
 	}
 
 	ret = pm_runtime_resume_and_get(m->dev);
-	if (ret < 0)
+	if (ret < 0) {
+		struct media_request *req = src->vb2_buf.req_obj.req;
+
+		if (req)
+			v4l2_ctrl_request_complete(req, &ctx->hdl);
 		goto finish;
+	}
 	powered_off = false;
 
 	if (!m->started) {
