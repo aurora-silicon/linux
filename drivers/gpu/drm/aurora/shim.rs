@@ -123,6 +123,10 @@ extern "C" {
         dev: *mut bindings::device, name: *const c_char, phys_out: *mut u64, size_out: *mut u64,
         cpu_out: *mut *mut c_void, is_wb_out: *mut bool,
     ) -> c_int;
+    fn aurora_shim_of_mem_region_count(dev: *mut bindings::device) -> c_int;
+    fn aurora_shim_of_mem_region_at(
+        dev: *mut bindings::device, idx: c_int, phys_out: *mut u64, size_out: *mut u64,
+    ) -> c_int;
     fn aurora_shim_ioremap_res(
         pdev: *mut bindings::platform_device, idx: c_int, name: *const c_char, phys_out: *mut u64,
         size_out: *mut u64,
@@ -469,6 +473,25 @@ pub(crate) struct ReservedRegion {
 }
 
 impl ReservedRegion {
+    pub(crate) fn count(dev: *mut bindings::device) -> usize {
+        // SAFETY: `dev` is a valid platform device pointer (or null, handled in C).
+        let n = unsafe { aurora_shim_of_mem_region_count(dev) };
+        if n > 0 { n as usize } else { 0 }
+    }
+
+    pub(crate) fn bounds_at(dev: *mut bindings::device, idx: usize) -> Result<Option<(u64, u64)>> {
+        let idx = c_int::try_from(idx).map_err(|_| EINVAL)?;
+        let mut phys = 0u64;
+        let mut size = 0u64;
+        // SAFETY: `dev` is a valid device pointer; output pointers are valid stack locals.
+        let ret = unsafe { aurora_shim_of_mem_region_at(dev, idx, &mut phys, &mut size) };
+        if ret == -(bindings::ENODEV as c_int) {
+            return Ok(None);
+        }
+        to_result(ret)?;
+        Ok(Some((phys, size)))
+    }
+
     pub(crate) fn map(dev: *mut bindings::device, name: &CStr) -> Option<Self> {
         let mut phys = 0u64;
         let mut size = 0u64;

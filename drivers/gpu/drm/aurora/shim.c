@@ -93,6 +93,9 @@ void aurora_shim_pm_detach(struct aurora_pm_ctx *ctx);
 int aurora_shim_of_mem_region(struct device *dev, const char *name,
 			      u64 *phys_out, u64 *size_out, void **cpu_out,
 			      bool *is_wb_out);
+int aurora_shim_of_mem_region_count(struct device *dev);
+int aurora_shim_of_mem_region_at(struct device *dev, int idx,
+				 u64 *phys_out, u64 *size_out);
 void *aurora_shim_memremap(u64 phys, size_t size, bool is_wb);
 void aurora_shim_mem_unmap(void *cpu, bool is_wb);
 void *aurora_shim_ioremap_res(struct platform_device *pdev, int idx,
@@ -525,6 +528,57 @@ int aurora_shim_of_mem_region(struct device *dev, const char *name,
 	*size_out = size;
 	*cpu_out = cpu;
 	*is_wb_out = !no_map;
+	return 0;
+}
+
+int aurora_shim_of_mem_region_count(struct device *dev)
+{
+	int count;
+
+	if (!dev || !dev->of_node)
+		return 0;
+
+	count = of_count_phandle_with_args(dev->of_node, "memory-region", NULL);
+	return count > 0 ? count : 0;
+}
+
+int aurora_shim_of_mem_region_at(struct device *dev, int idx,
+				 u64 *phys_out, u64 *size_out)
+{
+	struct device_node *np;
+	struct reserved_mem *rmem;
+	struct resource res;
+	u64 phys, size;
+
+	if (!dev || !dev->of_node || idx < 0)
+		return -EINVAL;
+
+	np = of_parse_phandle(dev->of_node, "memory-region", idx);
+	if (!np)
+		return -ENOENT;
+	if (!of_device_is_available(np)) {
+		of_node_put(np);
+		return -ENODEV;
+	}
+
+	rmem = of_reserved_mem_lookup(np);
+	if (rmem) {
+		phys = rmem->base;
+		size = rmem->size;
+	} else if (!of_address_to_resource(np, 0, &res)) {
+		phys = res.start;
+		size = resource_size(&res);
+	} else {
+		of_node_put(np);
+		return -EINVAL;
+	}
+	of_node_put(np);
+
+	if (!size)
+		return -ENODEV;
+
+	*phys_out = phys;
+	*size_out = size;
 	return 0;
 }
 

@@ -21,6 +21,47 @@ pub(crate) const L3_SHIFT: u32 = 14;
 pub(crate) const UAT_OAS_BITS: u32 = 42;
 pub(crate) const L1_ENTRIES: usize = 64;
 
+/// Check a single reserved-memory extent against 16 KiB UAT page alignment and
+/// the chip's output address space (`1u64 << uat_oas`), returning its exclusive end.
+pub(crate) fn validate_reserved_region_oas(start: u64, size: u64, uat_oas: u32) -> Result<u64> {
+    let limit = 1u64.checked_shl(uat_oas).ok_or(EINVAL)?;
+    if size == 0 || (start & ((PAGE_SIZE as u64) - 1)) != 0 {
+        return Err(EINVAL);
+    }
+    let end = start.checked_add(size).ok_or(EOVERFLOW)?;
+    if end > limit {
+        return Err(EINVAL);
+    }
+    Ok(end)
+}
+
+/// Check that every reserved-memory extent fits within `1u64 << uat_oas` and no two overlap.
+pub(crate) fn validate_reserved_extents(extents: &[(u64, u64)], uat_oas: u32) -> Result {
+    let mut ranges = KVec::<(u64, u64)>::with_capacity(extents.len(), GFP_KERNEL)?;
+    for &(start, size) in extents {
+        let end = validate_reserved_region_oas(start, size, uat_oas)?;
+        if ranges.iter().any(|&(s, e)| start < e && s < end) {
+            return Err(EINVAL);
+        }
+        ranges.push((start, end), GFP_KERNEL)?;
+    }
+    Ok(())
+}
+
+fn validate_dt_reserved_regions(dev: *mut bindings::device, uat_oas: u32) -> Result {
+    let count = ReservedRegion::count(dev);
+    if count == 0 {
+        return Ok(());
+    }
+    let mut extents = KVec::<(u64, u64)>::with_capacity(count, GFP_KERNEL)?;
+    for idx in 0..count {
+        if let Some(extent) = ReservedRegion::bounds_at(dev, idx)? {
+            extents.push(extent, GFP_KERNEL)?;
+        }
+    }
+    validate_reserved_extents(&extents, uat_oas)
+}
+
 /* Exact Apple UAT PTE bitfields */
 pub(crate) const PTE_VALID: u64 = 1 << 0;
 pub(crate) const PTE_TABLE: u64 = 1 << 1;
@@ -1225,6 +1266,7 @@ impl Uat {
         dev: *mut bindings::device,
         spec: &'static ChipSpec,
     ) -> Result<kernel::sync::Arc<Self>> {
+        validate_dt_reserved_regions(dev, spec.uat_oas)?;
         let mem_ttbs = ReservedRegion::map(dev, c"ttbs");
         let mem_handoff = ReservedRegion::map(dev, c"handoff");
         let mem_pagetables = ReservedRegion::map(dev, c"pagetables");
