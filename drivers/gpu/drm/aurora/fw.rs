@@ -6798,7 +6798,8 @@ impl Firmware {
             return self.alloc_fw_obj_wc_nosync(SKSM_CTX_SIZE, false);
         }
         let witnessed = self.sksm_control_witnessed();
-        if let Some(entry) = self.pool.inner.lock().take_ctx(witnessed) {
+        let entry = self.pool.inner.lock().take_ctx(witnessed);
+        if let Some(entry) = entry {
             return Ok(self.pool.reuse(entry));
         }
         self.alloc_cached_wc_nosync(SKSM_CTX_SIZE, CachedFamily::Context, None, |pg| {
@@ -6812,7 +6813,8 @@ impl Firmware {
             return self.alloc_fw_obj_wc_nosync(size, false);
         }
         let (witnessed, released) = self.control_progress();
-        if let Some(entry) = self.pool.inner.lock().take_qrec(witnessed, released) {
+        let entry = self.pool.inner.lock().take_qrec(witnessed, released);
+        if let Some(entry) = entry {
             return Ok(self.pool.reuse(entry));
         }
         self.alloc_cached_wc_nosync(size, CachedFamily::Qrec, None, |pg| {
@@ -9337,7 +9339,8 @@ impl Firmware {
         }
         self.release_m5_gating_hold();
         self.stop_m5_thermal();
-        if let Some(ctx) = self.clpc_ctx.lock().clone() {
+        let ctx = self.clpc_ctx.lock().clone();
+        if let Some(ctx) = ctx {
             shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut());
         }
     }

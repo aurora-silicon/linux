@@ -3413,7 +3413,8 @@ impl Vm {
 impl PinnedDrop for Vm {
     fn drop(self: Pin<&mut Self>) {
         let mut keep_address_space = false;
-        if let Some(mut st) = self.classic_render_pipe.lock().take() {
+        let classic_render = self.classic_render_pipe.lock().take();
+        if let Some(mut st) = classic_render {
             kernel::warn_on!(true);
             let drained = Self::classic_render_idle(&st);
             if drained {
@@ -3440,17 +3441,20 @@ impl PinnedDrop for Vm {
                 let _ = KBox::into_raw(pipe);
             }
         }
-        if let Some(_comp) = self.classic_compute_state.lock().take() {
+        let classic_comp = self.classic_compute_state.lock().take();
+        if let Some(_comp) = classic_comp {
             self.unmap_internal_ranges(&classic_compute_client_ranges(
                 self.spec.classic_compute_seeds(),
                 self.spec.classic_compute_preempt_bytes(),
                 self.spec.classic_compute_ctx_bytes(),
             ));
         }
-        if let Some(scs) = self.classic_scs.lock().take() {
+        let classic_scs = self.classic_scs.lock().take();
+        if let Some(scs) = classic_scs {
             self.unmap_classic_scs(scs.seeds);
         }
-        if let Some(scs) = self.classic_scs_render.lock().take() {
+        let classic_scs_render = self.classic_scs_render.lock().take();
+        if let Some(scs) = classic_scs_render {
             self.unmap_internal_ranges(&classic_scs_render_ranges(scs.seeds));
         }
         crate::shim::vma_revoke(self.status_bo.as_raw(), self.owner_file);

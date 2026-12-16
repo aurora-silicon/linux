@@ -10587,7 +10587,8 @@ impl Queue {
 #[pinned_drop]
 impl PinnedDrop for Queue {
     fn drop(self: Pin<&mut Self>) {
-        if let Some(saved) = self.pending_kick.lock().take() { self.abandon_kick(saved); }
+        let saved = self.pending_kick.lock().take();
+        if let Some(saved) = saved { self.abandon_kick(saved); }
         self.close_backlog();
         self.unclaim_render_sibling();
         self.unclaim_g17p_comp_pool();
