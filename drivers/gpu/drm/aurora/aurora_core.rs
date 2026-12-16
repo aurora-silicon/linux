@@ -10419,14 +10419,53 @@ mod tests {
                 oas,
             )
             .is_ok(),
-            /* Identical duplicate phandle alias passes; partial/nested overlap fails. */
+            /* Identical duplicate phandle alias and full nested containment pass. */
             uat::validate_reserved_extents(
                 &[(0x106_0000_0000, 0x8000), (0x106_0000_0000, 0x8000)],
                 oas,
             )
             .is_ok(),
+            /* Parent before child and children before parent (e.g. gfx/gfx1 in fw-data). */
             uat::validate_reserved_extents(
                 &[(0x106_0000_0000, 0x8000), (0x106_0000_4000, 0x4000)],
+                oas,
+            )
+            .is_ok(),
+            uat::validate_reserved_extents(
+                &[
+                    (0x100_0245_8000, 0x000c_0000),
+                    (0x100_0252_0000, 0x000b_4000),
+                    (0x100_0245_8000, 0x0018_4000),
+                ],
+                oas,
+            )
+            .is_ok(),
+            uat::validate_reserved_extents(
+                &[
+                    (0x100_0245_8000, 0x0018_4000),
+                    (0x100_0245_8000, 0x000c_0000),
+                    (0x100_0252_0000, 0x000b_4000),
+                ],
+                oas,
+            )
+            .is_ok(),
+            /* Partial/straddling overlaps fail in both orders, even inside a parent. */
+            uat::validate_reserved_extents(
+                &[(0x106_0000_0000, 0x8000), (0x106_0000_4000, 0x8000)],
+                oas,
+            )
+            .is_err(),
+            uat::validate_reserved_extents(
+                &[(0x106_0000_4000, 0x8000), (0x106_0000_0000, 0x8000)],
+                oas,
+            )
+            .is_err(),
+            uat::validate_reserved_extents(
+                &[
+                    (0x106_0000_0000, 0x1_0000),
+                    (0x106_0000_0000, 0x8000),
+                    (0x106_0000_4000, 0x8000),
+                ],
                 oas,
             )
             .is_err(),
