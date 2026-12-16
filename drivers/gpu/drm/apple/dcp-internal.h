@@ -865,12 +865,15 @@ struct apple_dcp {
 	 * domain at the display subsystem's addresses. fb_mirrors holds the
 	 * mapped length of every mirrored GEM object, indexed by the object's
 	 * address, until the object is freed; fb_mirror_lock protects it and
-	 * fb_dom.
+	 * fb_dom. fb_mirror_rcu allows dcp_fb_mirror() to check cached entries
+	 * under RCU while enabled; dcp_fb_unmirror_all() clears it before
+	 * synchronize_rcu() and keeps fb_dom set until fb_mirrors is destroyed.
 	 */
 	struct platform_device *fbdma;
 	struct iommu_domain *fb_dom;
 	struct xarray fb_mirrors;
 	struct mutex fb_mirror_lock;
+	bool fb_mirror_rcu;
 	/* which of the nine cumulative A031 notify-client states to send next */
 	unsigned int a031_step;
 	struct apple_rtkit *rtk;
