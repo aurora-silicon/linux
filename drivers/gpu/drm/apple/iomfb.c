@@ -6863,6 +6863,14 @@ static u32 dcp_pace_ns(struct apple_dcp *dcp, const struct drm_crtc_state *state
 	return div_u64((u64)mode->htotal * mode->vtotal * 1000000ULL, mode->clock);
 }
 
+/* A timing the link to a firmware-27 Type-C display cannot carry: dcp_mode_beyond_link(). */
+static bool dcp_ext_mode_beyond_link(struct apple_dcp *dcp,
+				     const struct dcp_display_mode *mode)
+{
+	return dcp_mode_beyond_link(mode, dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
+					  dcp_is_typec_output(dcp));
+}
+
 /*
  * H17P keeps the mode the bootloader programmed and never sends
  * set_digital_out_mode (see DCP_INHERIT_BOOT_MODE in iomfb_template.c), so a
@@ -6876,6 +6884,9 @@ static bool dcp_mode_settable(struct apple_dcp *dcp,
 	const struct dcp_display_mode *dcp_mode = dcp_find_mode(dcp, mode);
 
 	if (!dcp_mode)
+		return false;
+
+	if (dcp_ext_mode_beyond_link(dcp, dcp_mode))
 		return false;
 
 	if (dcp->fw_compat == DCP_FIRMWARE_H17P && !dcp_is_ext26(dcp) &&
@@ -6975,6 +6986,9 @@ static bool dcp_phys_mode_admissible(struct apple_dcp *dcp,
 	}
 
 	if (dcp_ext_unclocked(dcp) && !dcp_mode_has_dsc_free_sdr(cand))
+		return false;
+
+	if (dcp_ext_mode_beyond_link(dcp, cand))
 		return false;
 
 	if (cand->automatic_rgb8_quirk) {
@@ -7188,6 +7202,7 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 {
 	struct apple_connector *apple_connector = to_apple_connector(connector);
 	struct platform_device *pdev = READ_ONCE(apple_connector->dcp);
+	const struct dcp_display_mode *dcp_mode;
 	struct apple_dcp *dcp;
 
 	if (!pdev)
@@ -7204,7 +7219,8 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 	scoped_guard(mutex, &dcp->modes_lock)
 		if (!dcp_modes_for_connector(dcp, apple_connector))
 			return MODE_BAD;
-	if (dcp_find_mode(dcp, mode)) {
+	dcp_mode = dcp_find_mode(dcp, mode);
+	if (dcp_mode) {
 		/*
 		 * A mode only a pair drives is not offered while the platform limit
 		 * leaves this display no pair; dcp_peer_limit_update_v27() has the
@@ -7213,7 +7229,8 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 		if (dcp_peer_mode_limited_v27(dcp, mode->clock))
 			return MODE_CLOCK_HIGH;
 		if (dcp_mode_beyond_provider_clock(dcp, connector, mode) ||
-		    dcp_ext_mode_needs_unclocked_dsc(dcp, mode))
+		    dcp_ext_mode_needs_unclocked_dsc(dcp, mode) ||
+		    dcp_ext_mode_beyond_link(dcp, dcp_mode))
 			return MODE_CLOCK_HIGH;
 		return dcp_mode_settable(dcp, mode) ? MODE_OK : MODE_BAD;
 	}
