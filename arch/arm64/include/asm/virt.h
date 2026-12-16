@@ -90,11 +90,14 @@ DECLARE_STATIC_KEY_FALSE(kvm_protected_mode_initialized);
 
 static inline bool is_pkvm_initialized(void)
 {
-	return IS_ENABLED(CONFIG_KVM) &&
-	       static_branch_likely(&kvm_protected_mode_initialized);
+#ifdef CONFIG_KVM_ARM_NVHE
+	return static_branch_likely(&kvm_protected_mode_initialized);
+#else
+	return false;
+#endif
 }
 
-#ifdef CONFIG_KVM
+#ifdef CONFIG_KVM_ARM_NVHE
 bool pkvm_force_reclaim_guest_page(phys_addr_t phys);
 #else
 static inline bool pkvm_force_reclaim_guest_page(phys_addr_t phys)
@@ -156,7 +159,7 @@ static __always_inline bool has_vhe(void)
 
 static __always_inline bool is_protected_kvm_enabled(void)
 {
-	if (is_vhe_hyp_code())
+	if (is_vhe_hyp_code() || !IS_ENABLED(CONFIG_KVM_ARM_NVHE))
 		return false;
 	else
 		return cpus_have_final_cap(ARM64_KVM_PROTECTED_MODE);
@@ -164,7 +167,7 @@ static __always_inline bool is_protected_kvm_enabled(void)
 
 static __always_inline bool has_hvhe(void)
 {
-	if (is_vhe_hyp_code())
+	if (is_vhe_hyp_code() || !IS_ENABLED(CONFIG_KVM_ARM_NVHE))
 		return false;
 
 	return cpus_have_final_cap(ARM64_KVM_HVHE);

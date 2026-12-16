@@ -12,7 +12,11 @@
 	__start___kvm_ex_table = .;				\
 	*(__kvm_ex_table)					\
 	__stop___kvm_ex_table = .;
+#else
+#define HYPERVISOR_EXTABLE
+#endif
 
+#ifdef CONFIG_KVM_ARM_NVHE
 #ifdef CONFIG_NVHE_EL2_TRACING
 #define HYPERVISOR_EVENT_IDS 					\
 	. = ALIGN(PAGE_SIZE);					\
@@ -70,8 +74,7 @@
  * which can exceed PAGE_SIZE for the mixed-granule zero page.
  */
 #define SBSS_ALIGN			MAX(PAGE_SIZE, ALIGNOF(.bss))
-#else /* CONFIG_KVM */
-#define HYPERVISOR_EXTABLE
+#else /* CONFIG_KVM_ARM_NVHE */
 #define HYPERVISOR_RODATA_SECTIONS
 #define HYPERVISOR_DATA_SECTION
 #define HYPERVISOR_PERCPU_SECTION
@@ -412,7 +415,7 @@ ASSERT(__hibernate_exit_text_start == swsusp_arch_suspend_exit,
 ASSERT((__entry_tramp_text_end - __entry_tramp_text_start) <= 3*PAGE_SIZE,
 	"Entry trampoline text too big")
 #endif
-#ifdef CONFIG_KVM
+#ifdef CONFIG_KVM_ARM_NVHE
 ASSERT(__hyp_bss_start == __bss_start, "HYP and Host BSS are misaligned")
 #endif
 /*

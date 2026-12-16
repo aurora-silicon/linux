@@ -44,6 +44,23 @@ menuconfig KVM
 
 if KVM
 
+config KVM_ARM_VHE_ONLY
+	bool "Restrict KVM to Virtualization Host Extensions (VHE) only"
+	default n
+	help
+	  Build KVM without the non-VHE (nVHE) and protected KVM (pKVM)
+	  EL2 hypervisor object. KVM will only initialize on hosts running
+	  the kernel at EL2 with VHE enabled.
+
+	  This reduces kernel image size and keeps the unused nVHE EL2
+	  hypervisor code out of kernel executable memory on platforms
+	  that always boot with VHE.
+
+	  If unsure, say N.
+
+config KVM_ARM_NVHE
+	def_bool !KVM_ARM_VHE_ONLY
+
 config PTDUMP_STAGE2_DEBUGFS
 	bool "Present the stage-2 pagetables to debugfs"
 	depends on DEBUG_KERNEL
@@ -62,6 +79,7 @@ config PTDUMP_STAGE2_DEBUGFS
 
 config NVHE_EL2_DEBUG
 	bool "Debug mode for non-VHE EL2 object"
+	depends on KVM_ARM_NVHE
 	default n
 	help
 	  Say Y here to enable the debug mode for the non-VHE KVM EL2 object.

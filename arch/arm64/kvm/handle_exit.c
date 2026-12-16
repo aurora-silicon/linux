@@ -530,6 +530,7 @@ void handle_exit_early(struct kvm_vcpu *vcpu, int exception_index)
 		kvm_handle_guest_serror(vcpu, kvm_vcpu_get_esr(vcpu));
 }
 
+#ifdef CONFIG_KVM_ARM_NVHE
 static bool nvhe_hyp_panic_host_s2_disabled(void)
 {
 	return !is_protected_kvm_enabled() ||
@@ -610,3 +611,4 @@ void __noreturn __cold nvhe_hyp_panic_handler(u64 esr, u64 spsr,
 	panic("HYP panic:\nPS:%08llx PC:%016llx ESR:%016llx\nFAR:%016llx HPFAR:%016llx PAR:%016llx\nVCPU:%016lx\n",
 	      spsr, elr_virt, esr, far, hpfar, par, vcpu);
 }
+#endif /* CONFIG_KVM_ARM_NVHE */

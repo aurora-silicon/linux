@@ -17,11 +17,35 @@
 
 #define HYP_MEMBLOCK_REGIONS 128
 
+#ifdef CONFIG_KVM_ARM_NVHE
 int pkvm_init_host_vm(struct kvm *kvm, unsigned long type);
 int pkvm_create_hyp_vm(struct kvm *kvm);
 bool pkvm_hyp_vm_is_created(struct kvm *kvm);
 void pkvm_destroy_hyp_vm(struct kvm *kvm);
 int pkvm_create_hyp_vcpu(struct kvm_vcpu *vcpu);
+#else
+static inline int pkvm_init_host_vm(struct kvm *kvm, unsigned long type)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int pkvm_create_hyp_vm(struct kvm *kvm)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline bool pkvm_hyp_vm_is_created(struct kvm *kvm)
+{
+	return false;
+}
+
+static inline void pkvm_destroy_hyp_vm(struct kvm *kvm) { }
+
+static inline int pkvm_create_hyp_vcpu(struct kvm_vcpu *vcpu)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 /*
  * Check whether the specific capability is allowed in pKVM.

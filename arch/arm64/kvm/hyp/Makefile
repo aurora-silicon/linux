@@ -7,4 +7,5 @@ incdir := $(src)/include
 subdir-asflags-y := -I$(incdir)
 subdir-ccflags-y := -I$(incdir)
 
-obj-$(CONFIG_KVM) += vhe/ nvhe/ pgtable.o
+obj-$(CONFIG_KVM) += vhe/ pgtable.o
+obj-$(CONFIG_KVM_ARM_NVHE) += nvhe/

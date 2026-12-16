@@ -102,9 +102,15 @@ alternative_cb_end
 
 void kvm_update_va_mask(struct alt_instr *alt,
 			__le32 *origptr, __le32 *updptr, int nr_inst);
+#ifdef CONFIG_KVM_ARM_NVHE
 void kvm_compute_layout(void);
 u32 kvm_hyp_va_bits(void);
 void kvm_apply_hyp_relocations(void);
+#else
+static inline void kvm_compute_layout(void) { }
+static inline u32 kvm_hyp_va_bits(void) { return 0; }
+static inline void kvm_apply_hyp_relocations(void) { }
+#endif
 
 #define __hyp_pa(x) (((phys_addr_t)(x)) + hyp_physvirt_offset)
 
@@ -125,7 +131,7 @@ static __always_inline unsigned long __kern_hyp_va(unsigned long v)
  * context.  When called from a VHE non-hyp context, kvm_update_va_mask() will
  * replace the instructions with `nop`s.
  */
-#ifndef __KVM_VHE_HYPERVISOR__
+#if !defined(__KVM_VHE_HYPERVISOR__) && defined(CONFIG_KVM_ARM_NVHE)
 	asm volatile(ALTERNATIVE_CB("and %0, %0, #1\n"         /* mask with va_mask */
 				    "ror %0, %0, #1\n"         /* rotate to the first tag bit */
 				    "add %0, %0, #0\n"         /* insert the low 12 bits of the tag */
@@ -155,19 +161,59 @@ extern u32 __hyp_va_bits;
 #include <asm/kvm_pgtable.h>
 #include <asm/stage2_pgtable.h>
 
+#ifdef CONFIG_KVM_ARM_NVHE
 int kvm_share_hyp(void *from, void *to);
 void kvm_unshare_hyp(void *from, void *to);
 int create_hyp_mappings(void *from, void *to, enum kvm_pgtable_prot prot);
 int __create_hyp_mappings(unsigned long start, unsigned long size,
 			  unsigned long phys, enum kvm_pgtable_prot prot);
 int hyp_alloc_private_va_range(size_t size, unsigned long *haddr);
-int create_hyp_io_mappings(phys_addr_t phys_addr, size_t size,
-			   void __iomem **kaddr,
-			   void __iomem **haddr);
 int create_hyp_exec_mappings(phys_addr_t phys_addr, size_t size,
 			     void **haddr);
 int create_hyp_stack(phys_addr_t phys_addr, unsigned long *haddr);
 void __init free_hyp_pgds(void);
+#else
+static inline int kvm_share_hyp(void *from, void *to)
+{
+	return 0;
+}
+
+static inline void kvm_unshare_hyp(void *from, void *to) { }
+
+static inline int create_hyp_mappings(void *from, void *to,
+				      enum kvm_pgtable_prot prot)
+{
+	return 0;
+}
+
+static inline int __create_hyp_mappings(unsigned long start, unsigned long size,
+					unsigned long phys,
+					enum kvm_pgtable_prot prot)
+{
+	return 0;
+}
+
+static inline int hyp_alloc_private_va_range(size_t size, unsigned long *haddr)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int create_hyp_exec_mappings(phys_addr_t phys_addr, size_t size,
+					   void **haddr)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int create_hyp_stack(phys_addr_t phys_addr, unsigned long *haddr)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void __init free_hyp_pgds(void) { }
+#endif
+int create_hyp_io_mappings(phys_addr_t phys_addr, size_t size,
+			   void __iomem **kaddr,
+			   void __iomem **haddr);
 
 void kvm_stage2_unmap_range(struct kvm_s2_mmu *mmu, phys_addr_t start,
 			    u64 size, bool may_block);
