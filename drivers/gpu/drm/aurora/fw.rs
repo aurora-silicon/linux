@@ -4091,7 +4091,7 @@ impl Firmware {
     }
 
     fn boot_classic(&self, topo: &Topology, opp: &OppTable, asc: &IoRegion) -> Result {
-        let is_g15s = self.spec.is_multicluster_host_block();
+        let is_ring_hdr = self.spec.has_classic_ring_header_tx();
         let capture = self.stage_a_mmio_supported()
             && shim::g16_hold_for_snapshot(self.raw_dev).is_ok();
         self.classic_enable_axi2af();
@@ -4142,7 +4142,7 @@ impl Firmware {
             to_result(bindings::apple_rtkit_start_ep(rtk, regs::EP_DOORBELL))?;
             rtkit_send(rtk, regs::EP_FIRMWARE, regs::rtkit_msg_initdata(root_va))?;
         }
-        let (init_db, recv_db) = if is_g15s {
+        let (init_db, recv_db) = if is_ring_hdr {
             (regs::RTKIT_DB_DEVCTL_27_2, regs::RTKIT_DB_G15S_RECV)
         } else { (regs::RTKIT_DB_DEVCTL_INIT, regs::RTKIT_DB_G16G_RECV) };
         self.classic_set_generation(1);
@@ -4161,7 +4161,7 @@ impl Firmware {
             if self.crashed.load(Ordering::Acquire) != 0 { return Err(EIO); }
             fsleep(Delta::from_micros(1000));
         }
-        self.register_classic_context(is_g15s)?;
+        self.register_classic_context(self.spec.is_classic_g15())?;
         let top = power::top_of(opp.count as u32);
         if let Some(owned) = self.init_store.lock().as_ref() {
             if !owned.data.policy.cpu.is_null() && owned.data.policy.size >= 0x100 {
@@ -4296,14 +4296,14 @@ impl Firmware {
         &self, ctrl_state: *mut FwRingState, ready_word: *mut u32, target: u32, check_ready: bool,
     ) -> Result {
         if ctrl_state.is_null() { return Ok(()); }
-        let is_g15_abi = self.spec.is_classic_g15();
+        let is_ring_hdr = self.spec.has_classic_ring_header_tx();
         let mut stable_ms = 0u32;
         self.poll_boot(1000, 1000, || {
             shim::flush_inval_range(ctrl_state.cast::<u8>(), core::mem::size_of::<FwRingState>());
             // SAFETY: `ctrl_state` and `ready_word` are valid coherent pointers.
             let (cons, comp, ready) = unsafe {
                 let c = u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_state).consumer));
-                let k = if is_g15_abi {
+                let k = if is_ring_hdr {
                     rd_u32(ctrl_state.cast::<u8>().add(8))
                 } else {
                     u32::from_le(core::ptr::read_volatile(&raw const (*ctrl_state).completion))
@@ -5913,8 +5913,7 @@ impl Firmware {
     pub(crate) fn enqueue_classic_work(
         &self, room: &mut RingRoom<'_>, qinfo_va: u64, head: u16, event_slot: u8, new_queue: bool,
     ) -> Result<u32> {
-        let is_g15_abi = self.spec.is_classic_g15();
-        let ring_hdr: usize = if is_g15_abi { 8 } else { 0 };
+        let ring_hdr: usize = if self.spec.has_classic_ring_header_tx() { 8 } else { 0 };
         let Some(_rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
         let priv_cpu = load_ptr::<u8>(&self.priv_cpu_ptr);
         if priv_cpu.is_null() { return Err(ENODEV); }
