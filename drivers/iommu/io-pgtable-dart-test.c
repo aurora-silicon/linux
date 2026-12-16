@@ -11,6 +11,10 @@
 #include <linux/iommu.h>
 #include <linux/mmzone.h>
 #include <linux/percpu.h>
+#ifdef CONFIG_ARM64
+#include <linux/preempt.h>
+#include <linux/set_memory.h>
+#endif
 
 /* Leaf subpage protection: start 0, end 0xfff (whole page). */
 #define DART_TEST_SUBPAGE_ALL	(0xfffULL << 40)
@@ -893,6 +897,7 @@ struct dart_test_gl2_mock {
 	unsigned int write_range_clear_calls;
 	unsigned int allow_mmio_calls;
 	int inject_range_err;
+	bool inject_clear_eagain_once;
 	bool bad_teardown_order;
 };
 
@@ -1007,6 +1012,10 @@ static int dart_test_mock_write_range(phys_addr_t table_pa, u32 start_idx,
 			*fail_idx_out = start_idx;
 		return m->inject_range_err;
 	}
+	if (clear && m->inject_clear_eagain_once) {
+		m->inject_clear_eagain_once = false;
+		return -EAGAIN;
+	}
 	if (clear) {
 		m->write_range_clear_calls++;
 		for (i = 0; i < count; i++)
@@ -1026,7 +1035,7 @@ static int dart_test_mock_write_range(phys_addr_t table_pa, u32 start_idx,
 }
 
 static int dart_test_mock_register_mmio(phys_addr_t pa_base, size_t size,
-					bool is_t8110)
+					u32 flags)
 {
 	return 0;
 }
@@ -1034,6 +1043,11 @@ static int dart_test_mock_register_mmio(phys_addr_t pa_base, size_t size,
 static int dart_test_mock_write_mmio32(void __iomem *addr, u32 val)
 {
 	writel(val, addr);
+	return 0;
+}
+
+static int dart_test_mock_check_pa(phys_addr_t pa, size_t size)
+{
 	return 0;
 }
 
@@ -1045,6 +1059,7 @@ static const struct apple_gl2_dma_ops dart_test_mock_gl2_ops = {
 	.dart_write_range	= dart_test_mock_write_range,
 	.dart_register_mmio	= dart_test_mock_register_mmio,
 	.dart_write_mmio32	= dart_test_mock_write_mmio32,
+	.dma_check_pa		= dart_test_mock_check_pa,
 };
 
 static void dart_test_gl2_unregister_action(void *ctx)
@@ -1060,6 +1075,9 @@ static void dart_test_gl2_dma_mediated_lifecycle(struct kunit *test)
 	struct io_pgtable_ops *ops;
 	size_t mapped = 0;
 	int ret;
+
+	if (apple_gl2_dma_dart_active() || apple_gl2_dma_sart_active())
+		kunit_skip(test, "live GL2 DMA mediation active");
 
 	dart_test_gl2_active_mock = &mock;
 	KUNIT_ASSERT_EQ(test,
@@ -1111,9 +1129,12 @@ static void dart_test_gl2_dma_mediated_lifecycle(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, mapped, (size_t)0);
 	mock.inject_range_err = 0;
 
-	/* Partial unmap clears via write_range(clear=true). */
+	/* Partial unmap clears via write_range(clear=true); -EAGAIN triggers TLBI flush retry. */
+	mock.inject_clear_eagain_once = true;
+	t->tlb_other = 0;
 	KUNIT_EXPECT_EQ(test, ops->unmap_pages(ops, 0, SZ_16K, 2, NULL),
 			(size_t)(2 * SZ_16K));
+	KUNIT_EXPECT_EQ(test, t->tlb_other, 1U);
 	KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, 0), 0ULL);
 	KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, 2 * SZ_16K), 0x40008000ULL);
 	KUNIT_EXPECT_GE(test, mock.write_range_clear_calls, 1U);
@@ -1152,6 +1173,34 @@ static void dart_test_gl2_dma_mediated_lifecycle(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, mock.active_count, 0U);
 	KUNIT_EXPECT_FALSE(test, mock.bad_teardown_order);
 }
+
+#ifdef CONFIG_ARM64
+static void dart_test_gl2_direct_map_ro_rw(struct kunit *test)
+{
+	void *tbl;
+	int rc;
+
+	if (!can_set_direct_map())
+		kunit_skip(test, "linear map is not page-granular (rodata=full off)");
+
+	tbl = iommu_alloc_pages_sz(GFP_KERNEL, SZ_16K);
+	KUNIT_ASSERT_NOT_NULL(test, tbl);
+
+	/* Process context: 16 KiB direct-map RO then RW (covers 4K and 16K kernels). */
+	KUNIT_EXPECT_EQ(test, set_direct_map_ro_range((unsigned long)tbl, SZ_16K), 0);
+	KUNIT_EXPECT_EQ(test, set_direct_map_rw_range((unsigned long)tbl, SZ_16K), 0);
+
+	/* Atomic context (matches dart_map_pages GFP_ATOMIC under spinlock). */
+	preempt_disable();
+	rc = set_direct_map_ro_range((unsigned long)tbl, SZ_16K);
+	if (!rc)
+		rc = set_direct_map_rw_range((unsigned long)tbl, SZ_16K);
+	preempt_enable();
+	KUNIT_EXPECT_EQ(test, rc, 0);
+
+	iommu_free_pages(tbl);
+}
+#endif
 #endif
 
 static struct kunit_case io_pgtable_dart_test_cases[] = {
@@ -1175,6 +1224,9 @@ static struct kunit_case io_pgtable_dart_test_cases[] = {
 	KUNIT_CASE(dart_test_map_zero_pgcount),
 #ifdef CONFIG_APPLE_GL2_DMA_MEDIATION
 	KUNIT_CASE(dart_test_gl2_dma_mediated_lifecycle),
+#ifdef CONFIG_ARM64
+	KUNIT_CASE(dart_test_gl2_direct_map_ro_rw),
+#endif
 #endif
 	{}
 };

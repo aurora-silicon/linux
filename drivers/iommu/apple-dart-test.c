@@ -3772,6 +3772,7 @@ struct apple_dart_gl2_mock {
 	unsigned int mmio_writes;
 	void __iomem *last_addr;
 	u32 last_val;
+	int inject_mmio_err;
 	unsigned int check_pa_calls;
 	phys_addr_t blocked_pa;
 };
@@ -3787,6 +3788,8 @@ static int apple_dart_mock_write_mmio32(void __iomem *addr, u32 val)
 	m->mmio_writes++;
 	m->last_addr = addr;
 	m->last_val = val;
+	if (m->inject_mmio_err)
+		return m->inject_mmio_err;
 	writel(val, addr);
 	return 0;
 }
@@ -3837,7 +3840,7 @@ static int apple_dart_mock_write_range(phys_addr_t table_pa, u32 start_idx,
 }
 
 static int apple_dart_mock_register_mmio(phys_addr_t pa_base, size_t size,
-					 bool is_t8110)
+					 u32 flags)
 {
 	return 0;
 }
@@ -3880,6 +3883,9 @@ static void apple_dart_test_gl2_dma_mediation(struct kunit *test)
 	u32 *regs;
 	size_t mapped = 0;
 
+	if (apple_gl2_dma_dart_active() || apple_gl2_dma_sart_active())
+		kunit_skip(test, "live GL2 DMA mediation active");
+
 	regs = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, regs);
 	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
@@ -3906,11 +3912,44 @@ static void apple_dart_test_gl2_dma_mediation(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, mock.last_val, 0xdeadbeefU);
 	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x200), 0xdeadbeefU);
 
+	/* Unmediated DARTs write directly to regs without calling dart_write_mmio32. */
+	dart->gl2_unmediated = true;
+	apple_dart_writel(dart, 0x55aa55aaU, 0x204);
+	KUNIT_EXPECT_EQ(test, mock.mmio_writes, 1U);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x204), 0x55aa55aaU);
+	dart->gl2_unmediated = false;
+
+	/* Checked TLB command propagates monitor MMIO refusal instead of returning 0. */
+	{
+		struct apple_dart_stream_map sm = { .dart = dart };
+
+		spin_lock_init(&dart->lock);
+		dart->num_streams = 16;
+		__set_bit(0, sm.sidmap);
+		mock.inject_mmio_err = -EACCES;
+		KUNIT_EXPECT_EQ(test,
+				apple_dart_t8110_hw_tlb_command_range(
+					&sm, DART_T8110_TLB_CMD_OP_FLUSH_SID,
+					false, 0, 0),
+				-EACCES);
+		mock.inject_mmio_err = 0;
+	}
+
 	/* map_pages checks non-MMIO target PAs via dma_check_pa. */
 	dd = kunit_kzalloc(test, sizeof(*dd), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, dd);
 	dd->pgtbl_ops = &stub_ops;
 	dd->mask = DMA_BIT_MASK(36);
+
+	/* Zero pgcount returns 0 without calling dma_check_pa. */
+	KUNIT_EXPECT_EQ(test,
+			apple_dart_map_pages_unguarded(&dd->domain, 0,
+						       mock.blocked_pa,
+						       SZ_16K, 0,
+						       IOMMU_READ | IOMMU_WRITE,
+						       GFP_KERNEL, &mapped),
+			0);
+	KUNIT_EXPECT_EQ(test, mock.check_pa_calls, 0U);
 
 	KUNIT_EXPECT_EQ(test,
 			apple_dart_map_pages_unguarded(&dd->domain, 0,
@@ -3944,6 +3983,29 @@ static void apple_dart_test_gl2_dma_mediation(struct kunit *test)
 			0);
 	KUNIT_EXPECT_EQ(test, mapped, (size_t)SZ_16K);
 	KUNIT_EXPECT_EQ(test, mock.check_pa_calls, 2U);
+
+	/* Mediated DARTs refuse identity/bypass attach with -EPERM and default to DMA. */
+	{
+		struct device *dev = kunit_device_register(test, "gl2-dart-id");
+		struct apple_dart_master_cfg *cfg;
+
+		KUNIT_ASSERT_NOT_ERR_OR_NULL(test, dev);
+		dev->iommu = kunit_kzalloc(test, sizeof(*dev->iommu), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, dev->iommu);
+		cfg = kunit_kzalloc(test, sizeof(*cfg), GFP_KERNEL);
+		KUNIT_ASSERT_NOT_NULL(test, cfg);
+		cfg->supports_bypass = 1;
+		cfg->stream_maps[0].dart = dart;
+		dart->pgsize = PAGE_SIZE * 4;
+		dev->iommu->priv = cfg;
+
+		KUNIT_EXPECT_EQ(test, apple_dart_def_domain_type(dev), IOMMU_DOMAIN_DMA);
+		KUNIT_EXPECT_EQ(test,
+				apple_dart_attach_dev_identity_unguarded(
+					&apple_dart_identity_domain, dev, NULL),
+				-EPERM);
+		dev->iommu = NULL;
+	}
 }
 #endif
 

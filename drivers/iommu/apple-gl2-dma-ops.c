@@ -10,6 +10,7 @@
 #include <linux/apple_gl2_dma.h>
 #include <linux/export.h>
 #include <linux/mutex.h>
+#include <linux/rcupdate.h>
 
 DEFINE_STATIC_KEY_FALSE(apple_gl2_dma_dart_enabled);
 EXPORT_SYMBOL_GPL(apple_gl2_dma_dart_enabled);
@@ -33,7 +34,7 @@ int apple_gl2_dma_ops_register(const struct apple_gl2_dma_ops *ops,
 	    (!ops->dart_retype_pt || !ops->dart_untype_pt ||
 	     !ops->dart_write_entry || !ops->dart_cmpxchg_entry ||
 	     !ops->dart_write_range || !ops->dart_register_mmio ||
-	     !ops->dart_write_mmio32))
+	     !ops->dart_write_mmio32 || !ops->dma_check_pa))
 		return -EINVAL;
 	if (enable_sart &&
 	    (!ops->sart_register_mmio || !ops->sart_write_mmio32 ||
@@ -76,6 +77,7 @@ void apple_gl2_dma_ops_unregister(const struct apple_gl2_dma_ops *ops)
 	}
 	WRITE_ONCE(apple_gl2_dma_active_ops, NULL);
 	mutex_unlock(&apple_gl2_dma_ops_lock);
+	synchronize_rcu();
 }
 EXPORT_SYMBOL_GPL(apple_gl2_dma_ops_unregister);
 
@@ -140,13 +142,13 @@ int apple_gl2_dma_dart_write_range(phys_addr_t table_pa, u32 start_idx,
 EXPORT_SYMBOL_GPL(apple_gl2_dma_dart_write_range);
 
 int apple_gl2_dma_dart_register_mmio(phys_addr_t pa_base, size_t size,
-				     bool is_t8110)
+				     u32 flags)
 {
 	const struct apple_gl2_dma_ops *ops = READ_ONCE(apple_gl2_dma_active_ops);
 
 	if (!apple_gl2_dma_dart_active() || !ops || !ops->dart_register_mmio)
 		return 0;
-	return ops->dart_register_mmio(pa_base, size, is_t8110);
+	return ops->dart_register_mmio(pa_base, size, flags);
 }
 EXPORT_SYMBOL_GPL(apple_gl2_dma_dart_register_mmio);
 

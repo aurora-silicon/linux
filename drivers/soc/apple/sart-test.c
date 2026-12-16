@@ -1202,6 +1202,7 @@ static void sart_test_replay_preserves_post_wake_add(struct kunit *test)
 struct sart_gl2_mock {
 	unsigned int mmio_writes;
 	unsigned int check_pa_calls;
+	int inject_mmio_err;
 	phys_addr_t blocked_pa;
 };
 
@@ -1214,6 +1215,8 @@ static int sart_mock_write_mmio32(void __iomem *addr, u32 val)
 	if (!m)
 		return -EINVAL;
 	m->mmio_writes++;
+	if (m->inject_mmio_err)
+		return m->inject_mmio_err;
 	writel(val, addr);
 	return 0;
 }
@@ -1254,6 +1257,9 @@ static void sart_test_gl2_dma_mediation(struct kunit *test)
 	struct apple_sart *sart = &t->sart;
 	struct sart_gl2_mock mock = { .blocked_pa = SART_TEST_PG(0x1000) };
 
+	if (apple_gl2_dma_dart_active() || apple_gl2_dma_sart_active())
+		kunit_skip(test, "live GL2 DMA mediation active");
+
 	sart_gl2_active_mock = &mock;
 	KUNIT_ASSERT_EQ(test,
 			apple_gl2_dma_ops_register(&sart_mock_gl2_ops,
@@ -1271,12 +1277,21 @@ static void sart_test_gl2_dma_mediation(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, mock.check_pa_calls, 1U);
 	KUNIT_EXPECT_EQ(test, mock.mmio_writes, 0U);
 
+	/* Monitor MMIO write refusal propagates error and leaves used_entries clear. */
+	mock.inject_mmio_err = -EACCES;
+	KUNIT_EXPECT_EQ(test,
+			apple_sart_add_allowed_region(sart, SART_TEST_PG(0x4000),
+						      SART_TEST_PG(4)),
+			-EACCES);
+	KUNIT_EXPECT_EQ(test, sart->used_entries, 0UL);
+	mock.inject_mmio_err = 0;
+
 	/* Allowed PA succeeds and routes all register writes through the backend. */
 	KUNIT_ASSERT_EQ(test,
 			apple_sart_add_allowed_region(sart, SART_TEST_PG(0x4000),
 						      SART_TEST_PG(4)),
 			0);
-	KUNIT_EXPECT_EQ(test, mock.check_pa_calls, 2U);
+	KUNIT_EXPECT_EQ(test, mock.check_pa_calls, 3U);
 	KUNIT_EXPECT_GE(test, mock.mmio_writes, 2U);
 	sart_test_model(t, 0, t->ver->allow, 0x4000, 4);
 	sart_test_check(test, t);

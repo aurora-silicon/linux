@@ -492,11 +492,24 @@ static size_t dart_unmap_pages(struct io_pgtable_ops *ops, unsigned long iova,
 		while (done < to_clear) {
 			u32 chunk = min_t(u32, to_clear - done,
 					  APPLE_GL2_DART_MAX_RANGE);
+			int rc;
 
-			if (WARN_ON_ONCE(apple_gl2_dma_dart_write_range(
+			rc = apple_gl2_dma_dart_write_range(
 					__pa(leaf_table),
 					unmap_idx_start + done, chunk,
-					0, 0, true, false, NULL)))
+					0, 0, true, false, NULL);
+			if (rc == -EAGAIN) {
+				/*
+				 * Monitor deferred-TLBI pin table is full:
+				 * drain active IOTLB invalidations and retry.
+				 */
+				io_pgtable_tlb_flush_all(&data->iop);
+				rc = apple_gl2_dma_dart_write_range(
+						__pa(leaf_table),
+						unmap_idx_start + done, chunk,
+						0, 0, true, false, NULL);
+			}
+			if (WARN_ON_ONCE(rc))
 				break;
 			done += chunk;
 		}
@@ -678,11 +691,20 @@ static void apple_dart_free_pgtables(struct dart_io_pgtable *data, dart_iopte *p
 			if (pte) {
 				dart_iopte *child = iopte_deref(pte, data);
 
-				if (apple_gl2_dma_dart_active())
-					WARN_ON_ONCE(apple_gl2_dma_dart_write_entry(
+				if (apple_gl2_dma_dart_active()) {
+					int rc = apple_gl2_dma_dart_write_entry(
 						__pa(start), idx, 0,
 						dart_monitor_level(level),
-						false));
+						false);
+					if (rc == -EAGAIN) {
+						io_pgtable_tlb_flush_all(&data->iop);
+						rc = apple_gl2_dma_dart_write_entry(
+							__pa(start), idx, 0,
+							dart_monitor_level(level),
+							false);
+					}
+					WARN_ON_ONCE(rc);
+				}
 				apple_dart_free_pgtables(data, child, level - 1);
 			}
 		}
@@ -692,10 +714,18 @@ static void apple_dart_free_pgtables(struct dart_io_pgtable *data, dart_iopte *p
 		while (off < n_entries) {
 			u32 chunk = min_t(u32, n_entries - off,
 					  APPLE_GL2_DART_MAX_RANGE);
+			int rc;
 
-			WARN_ON_ONCE(apple_gl2_dma_dart_write_range(
+			rc = apple_gl2_dma_dart_write_range(
 				__pa(start), off, chunk, 0, 0, true, false,
-				NULL));
+				NULL);
+			if (rc == -EAGAIN) {
+				io_pgtable_tlb_flush_all(&data->iop);
+				rc = apple_gl2_dma_dart_write_range(
+					__pa(start), off, chunk, 0, 0, true,
+					false, NULL);
+			}
+			WARN_ON_ONCE(rc);
 			off += chunk;
 		}
 	}

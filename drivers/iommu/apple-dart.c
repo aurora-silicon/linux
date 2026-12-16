@@ -586,6 +586,8 @@ struct apple_dart {
 	bool retained_mtp_narrowed;
 	/* Cold ANE owns SID0 only; all other streams remain inherited. */
 	bool cold_ane;
+	/* Outside v1.9 GL2 DMA MMIO mediation boundary (firmware/display/radio/Gen3/bypass-SID). */
+	bool gl2_unmediated;
 	u16 managed_sids;
 	bool managed_failed;
 	/*
@@ -832,17 +834,46 @@ static void __iomem *apple_dart_retained_ioremap(struct apple_dart *dart,
  * normal I/O ordering barrier on arm64, so add the barriers here for the
  * tunneled DART and leave all always-on DARTs on the normal fast path.
  */
+static inline int apple_dart_writel_addr(struct apple_dart *dart, u32 value,
+					 void __iomem *addr)
+{
+	if (unlikely(dart->gl2_unmediated)) {
+		writel(value, addr);
+		return 0;
+	}
+	return apple_gl2_dma_dart_writel(value, addr);
+}
+
 static inline void apple_dart_writel(struct apple_dart *dart, u32 value,
 				    u32 offset)
 {
 #if IS_ENABLED(CONFIG_APPLE_DART_KUNIT_TEST)
 	KUNIT_STATIC_STUB_REDIRECT(apple_dart_writel, dart, value, offset);
 #endif
-	apple_gl2_dma_dart_writel(value, dart->regs + offset);
+	(void)apple_dart_writel_addr(dart, value, dart->regs + offset);
 	if (unlikely(dart->tunneled)) {
 		mb();
 		isb();
 	}
+}
+
+static inline int apple_dart_writel_checked(struct apple_dart *dart, u32 value,
+					    u32 offset)
+{
+	int ret;
+
+#if IS_ENABLED(CONFIG_APPLE_DART_KUNIT_TEST)
+	if (!apple_gl2_dma_dart_active()) {
+		apple_dart_writel(dart, value, offset);
+		return 0;
+	}
+#endif
+	ret = apple_dart_writel_addr(dart, value, dart->regs + offset);
+	if (unlikely(dart->tunneled)) {
+		mb();
+		isb();
+	}
+	return ret;
 }
 
 static inline u32 apple_dart_readl(struct apple_dart *dart, u32 offset)
@@ -1871,10 +1902,19 @@ apple_dart_t8020_hw_stream_command(struct apple_dart_stream_map *stream_map,
 	}
 
 	bitmap_to_arr32(sidmap, stream_map->sidmap, dart->num_streams);
-	for (i = 0; i < BITS_TO_U32(dart->num_streams); i++)
-		apple_dart_writel(dart, sidmap[i],
-				  DART_T8020_STREAM_SELECT + 4 * i);
-	apple_dart_writel(dart, command, DART_T8020_STREAM_COMMAND);
+	for (i = 0; i < BITS_TO_U32(dart->num_streams); i++) {
+		ret = apple_dart_writel_checked(dart, sidmap[i],
+						DART_T8020_STREAM_SELECT + 4 * i);
+		if (ret) {
+			spin_unlock_irqrestore(&dart->lock, flags);
+			return ret;
+		}
+	}
+	ret = apple_dart_writel_checked(dart, command, DART_T8020_STREAM_COMMAND);
+	if (ret) {
+		spin_unlock_irqrestore(&dart->lock, flags);
+		return ret;
+	}
 
 	ret = read_poll_timeout_atomic(
 		apple_dart_readl, command_reg,
@@ -2000,13 +2040,21 @@ apple_dart_t8110_hw_tlb_command_range(struct apple_dart_stream_map *stream_map,
 			val |= DART_T8110_TLB_CMD_V2;
 		if (range) {
 			val |= DART_T8110_TLB_CMD_RANGE | DART_T8110_TLB_CMD_STT;
-			apple_dart_writel(dart, (first >> ilog2(dart->pgsize)) << 2,
-					  DART_T8110_TLB_START);
-			apple_dart_writel(dart, (last >> ilog2(dart->pgsize)) << 2,
-					  DART_T8110_TLB_END);
+			ret = apple_dart_writel_checked(dart,
+					(first >> ilog2(dart->pgsize)) << 2,
+					DART_T8110_TLB_START);
+			if (ret)
+				break;
+			ret = apple_dart_writel_checked(dart,
+					(last >> ilog2(dart->pgsize)) << 2,
+					DART_T8110_TLB_END);
+			if (ret)
+				break;
 		}
 		dma_wmb();
-		apple_dart_writel(dart, val, DART_T8110_TLB_CMD);
+		ret = apple_dart_writel_checked(dart, val, DART_T8110_TLB_CMD);
+		if (ret)
+			break;
 		WRITE_ONCE(dart->tlb_commands, dart->tlb_commands + 1);
 		ret = apple_dart_t8110_tlb_wait(dart, &flags, range, dart->tlb_commands,
 						&status, &stalled_us);
@@ -2016,7 +2064,7 @@ apple_dart_t8110_hw_tlb_command_range(struct apple_dart_stream_map *stream_map,
 	/* A V2 flush leaves the context cache alone: flush all of it after. */
 	if (!ret && dart->ctc_flush && dart->version >= 0x0202 &&
 	    command == DART_T8110_TLB_CMD_OP_FLUSH_SID)
-		apple_dart_writel(dart, 0, DART_T8110_CTC_FLUSH);
+		ret = apple_dart_writel_checked(dart, 0, DART_T8110_CTC_FLUSH);
 	spin_unlock_irqrestore(&dart->lock, flags);
 	if (ret == -ETIMEDOUT)
 		dev_err_ratelimited(dart->dev,
@@ -2301,7 +2349,10 @@ static int apple_dart_dcp_invalidate_tlb(struct apple_dart_stream_map *stream_ma
 							DART_STREAM_COMMAND_BUSY_TIMEOUT);
 		if (ret)
 			break;
-		apple_gl2_dma_dart_writel(val, dart->regs + DART_T8110_TLB_CMD);
+		ret = apple_dart_writel_addr(dart, val,
+					     dart->regs + DART_T8110_TLB_CMD);
+		if (ret)
+			break;
 		ret = readl_poll_timeout_atomic(dart->regs + DART_T8110_TLB_CMD, status,
 						!(status & DART_T8110_TLB_CMD_BUSY), 1,
 						DART_STREAM_COMMAND_BUSY_TIMEOUT);
@@ -2401,7 +2452,7 @@ static void apple_dart_drain_stale_exceptions(struct apple_dart *dart)
 			drained++;
 		}
 
-		apple_gl2_dma_dart_writel(pending, dart->regs + DART_T8110_EXCEPTION(i));
+		apple_dart_writel_addr(dart, pending, dart->regs + DART_T8110_EXCEPTION(i));
 	}
 
 	if (drained) {
@@ -2482,7 +2533,7 @@ static void apple_dart_hw_apply_remaps(struct apple_dart *dart)
 	int sid;
 
 	for_each_set_bit(sid, dart->remapped, dart->num_streams)
-		apple_gl2_dma_dart_writel(DART_T8110_TCR_REMAP_ENABLE |
+		apple_dart_writel_addr(dart, DART_T8110_TCR_REMAP_ENABLE |
 		       FIELD_PREP(DART_T8110_TCR_REMAP, dart->remap_target[sid]),
 		       dart->regs + DART_TCR(dart, sid));
 }
@@ -2493,11 +2544,11 @@ apple_dart_t8020_hw_enable_remap(struct apple_dart *dart, int sid, int remap_to)
 	u32 remap = readl(DART_REMAP(dart, sid));
 	remap = (remap & ~DART_REMAP_MASK(sid)) |
 		field_prep(DART_REMAP_MASK(sid), remap_to);
-	apple_gl2_dma_dart_writel(remap, DART_REMAP(dart, sid));
+	apple_dart_writel_addr(dart, remap, DART_REMAP(dart, sid));
 
 	u32 tcr = FIELD_PREP(DART_T8020_TCR_REMAP_ENABLE, 1) |
 		  FIELD_PREP(DART_T8020_TCR_TRANSLATE_ENABLE, 1);
-	apple_gl2_dma_dart_writel(tcr, dart->regs + DART_TCR(dart, sid));
+	apple_dart_writel_addr(dart, tcr, dart->regs + DART_TCR(dart, sid));
 }
 
 static void
@@ -2505,7 +2556,7 @@ apple_dart_t8110_hw_enable_remap(struct apple_dart *dart, int sid, int remap_to)
 {
 	u32 tcr = FIELD_PREP(DART_T8110_TCR_REMAP, remap_to) |
 		  FIELD_PREP(DART_T8110_TCR_REMAP_ENABLE, 1);
-	apple_gl2_dma_dart_writel(tcr, dart->regs + DART_TCR(dart, sid));
+	apple_dart_writel_addr(dart, tcr, dart->regs + DART_TCR(dart, sid));
 }
 
 /*
@@ -3355,12 +3406,14 @@ static int apple_dart_domain_flush_tlb_range(struct apple_dart_domain *domain,
 		/* The range registers take the DVA the device issues. */
 		start = first + domain->dma_offset;
 		end = last + domain->dma_offset;
-		if (range && (stream.dart->fw_mirror || stream.dart->fw_handoff) &&
+		if (range && (!apple_gl2_dma_dart_active() || stream.dart->gl2_unmediated) &&
+		    (stream.dart->fw_mirror || stream.dart->fw_handoff) &&
 		    stream.dart->version >= 0x0202)
 			ret = apple_dart_fw_invalidate(&stream, start, end);
 		else if (stream.dart->hw->gen3)
 			ret = stream.dart->hw->invalidate_tlb(&stream);
-		else if (range && stream.dart->locked && stream.dart->version >= 0x0202)
+		else if (range && (!apple_gl2_dma_dart_active() || stream.dart->gl2_unmediated) &&
+			 stream.dart->locked && stream.dart->version >= 0x0202)
 			ret = apple_dart_t8110_hw_tlb_command_range(&stream, op, true,
 								    start, end);
 		else
@@ -3777,11 +3830,23 @@ static int apple_dart_map_pages_unguarded(struct iommu_domain *domain, unsigned 
 	if (READ_ONCE(dart_domain->retire_failed))
 		return -EIO;
 
+	if (!pgcount)
+		return 0;
+
 	dva = (iova + dart_domain->dma_offset) & dart_domain->mask;
 	if (apple_gl2_dma_dart_active() && !(prot & IOMMU_MMIO)) {
-		ret = apple_gl2_dma_check_pa(paddr, pgsize * pgcount);
-		if (ret)
-			return ret;
+		struct apple_dart *dart0 = dart_domain->stream_maps[0].dart;
+		size_t map_size;
+
+		if (!check_mul_overflow(pgsize, pgcount, &map_size) &&
+		    paddr <= PHYS_ADDR_MAX - (map_size - 1) &&
+		    (!dart0 || !dart0->oas ||
+		     (!(paddr >> dart0->oas) &&
+		      map_size <= BIT_ULL(dart0->oas) - paddr))) {
+			ret = apple_gl2_dma_check_pa(paddr, map_size);
+			if (ret)
+				return ret;
+		}
 	}
 	ret = apple_dart_check_fw_map(dart_domain, dva, paddr, pgsize * pgcount,
 				      prot);
@@ -4363,6 +4428,10 @@ static void apple_dart_attach_paging_undo(struct iommu_domain *domain,
 		if (old_paging && !apple_dart_setup_translation(old_paging, stream_map))
 			continue;
 		apple_dart_hw_disable_dma(stream_map);
+		if (apple_gl2_dma_dart_active() && !dart->gl2_unmediated) {
+			apple_dart_hw_clear_all_ttbrs(stream_map);
+			(void)dart->hw->invalidate_tlb(stream_map);
+		}
 	}
 }
 
@@ -4535,6 +4604,11 @@ static int apple_dart_attach_dev_identity_unguarded(struct iommu_domain *domain,
 	if (cfg->locked)
 		return -EINVAL;
 
+	if (apple_gl2_dma_dart_active() &&
+	    !cfg->stream_maps[0].dart->gl2_unmediated &&
+	    !cfg->stream_maps[0].dart->retained_mtp)
+		return -EPERM;
+
 	ret = apple_dart_cfg_pm_get(cfg);
 	if (ret)
 		return ret;
@@ -4606,12 +4680,22 @@ static int apple_dart_attach_dev_blocked_unguarded(struct iommu_domain *domain,
 	if (cfg->locked)
 		return -EINVAL;
 
+	if (apple_gl2_dma_dart_active() &&
+	    !cfg->stream_maps[0].dart->gl2_unmediated &&
+	    !cfg->stream_maps[0].dart->retained_mtp)
+		return -EPERM;
+
 	ret = apple_dart_cfg_pm_get(cfg);
 	if (ret)
 		return ret;
 
-	for_each_stream_map(i, cfg, stream_map)
+	for_each_stream_map(i, cfg, stream_map) {
 		apple_dart_hw_disable_dma(stream_map);
+		if (apple_gl2_dma_dart_active() && !stream_map->dart->gl2_unmediated) {
+			apple_dart_hw_clear_all_ttbrs(stream_map);
+			(void)stream_map->dart->hw->invalidate_tlb(stream_map);
+		}
+	}
 
 	apple_dart_cfg_pm_put(cfg);
 	return 0;
@@ -5543,6 +5627,9 @@ static int apple_dart_def_domain_type(struct device *dev)
 	if (cfg->stream_maps[0].dart->retained_mtp ||
 	    cfg->stream_maps[0].dart->live_mtp)
 		return IOMMU_DOMAIN_IDENTITY;
+	if (apple_gl2_dma_dart_active() &&
+	    !cfg->stream_maps[0].dart->gl2_unmediated)
+		return IOMMU_DOMAIN_DMA;
 	if (cfg->stream_maps[0].dart->pgsize > PAGE_SIZE)
 		return IOMMU_DOMAIN_IDENTITY;
 	/*
@@ -6391,7 +6478,7 @@ static irqreturn_t apple_dart_t8110_v2_irq(int irq, void *dev)
 		 * same latched bit re-fires immediately and one historical
 		 * exception looks like a fault storm.
 		 */
-		apple_gl2_dma_dart_writel(pending, dart->regs + DART_T8110_EXCEPTION(i));
+		apple_dart_writel_addr(dart, pending, dart->regs + DART_T8110_EXCEPTION(i));
 		ret = IRQ_HANDLED;
 	}
 
@@ -6406,7 +6493,7 @@ static irqreturn_t apple_dart_t8110_v2_irq(int irq, void *dev)
 
 		if (status) {
 			dev_err_ratelimited(dart->dev, "error status: 0x%08x\n", status);
-			apple_gl2_dma_dart_writel(status, dart->regs + DART_T8110_V24_ERR_IRQ_STATUS);
+			apple_dart_writel_addr(dart, status, dart->regs + DART_T8110_V24_ERR_IRQ_STATUS);
 			ret = IRQ_HANDLED;
 		}
 	}
@@ -6420,7 +6507,7 @@ static irqreturn_t apple_dart_t8110_v2_irq(int irq, void *dev)
 			dev_err_ratelimited(dart->dev,
 					    "block exception: status:0x%08x\n",
 					    block_error);
-			apple_gl2_dma_dart_writel(block_error & DART_T8110_BLOCK_ERROR_MASK,
+			apple_dart_writel_addr(dart, block_error & DART_T8110_BLOCK_ERROR_MASK,
 						  dart->regs + DART_T8110_BLOCK_ERROR);
 			ret = IRQ_HANDLED;
 		}
@@ -6457,9 +6544,9 @@ static irqreturn_t apple_dart_dcp_irq(struct apple_dart *dart)
 			"Unowned display fault: status=%08x SID%u at %llx; retained state pinned\n",
 			error, stream_idx, addr);
 		/* No other Linux handler owns this DART's inherited stream. */
-		apple_gl2_dma_dart_writel(error, dart->regs + DART_T8110_ERROR);
+		apple_dart_writel_addr(dart, error, dart->regs + DART_T8110_ERROR);
 		if (stream_idx < 32)
-			apple_gl2_dma_dart_writel(BIT(stream_idx), dart->regs + DART_T8110_ERROR_STREAMS);
+			apple_dart_writel_addr(dart, BIT(stream_idx), dart->regs + DART_T8110_ERROR_STREAMS);
 		return IRQ_HANDLED;
 	}
 
@@ -6482,8 +6569,8 @@ static irqreturn_t apple_dart_dcp_irq(struct apple_dart *dart)
 		"translation fault: status:0x%x stream:%d code:0x%x (%s) at 0x%llx",
 		error, stream_idx, error_code, fault_name, addr);
 
-	apple_gl2_dma_dart_writel(error, dart->regs + DART_T8110_ERROR);
-	apple_gl2_dma_dart_writel(BIT(stream_idx), dart->regs + DART_T8110_ERROR_STREAMS);
+	apple_dart_writel_addr(dart, error, dart->regs + DART_T8110_ERROR);
+	apple_dart_writel_addr(dart, BIT(stream_idx), dart->regs + DART_T8110_ERROR_STREAMS);
 	return IRQ_HANDLED;
 }
 
@@ -7487,13 +7574,38 @@ static int apple_dart_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, dart);
 
 	/*
-	 * Register the DART MMIO window with the GL2 monitor before ioremap()
-	 * so the kernel mapping is created read-only to EL2 from the start.
+	 * Firmware-owned, display/DCP, managed-radio, Gen3 (shared TLBI
+	 * aperture), cold-ANE, live-handoff, and DT static-bypass DARTs are
+	 * outside the v1.9 mediated MMIO boundary: their roots or bypass
+	 * streams are owned by firmware or DT policy rather than Linux
+	 * io-pgtable allocations.
 	 */
-	if (res && resource_size(res) >= 0x4000) {
+	dart->gl2_unmediated = dart->hw->gen3 || dart->preserve_display ||
+		t8132_dcp || t8132_dcpext || t8152_dcp ||
+		dart->dcp_instance != NULL || dart->managed_sids != 0 ||
+		dart->cold_ane || dart->v27_provider ||
+		apple_dart_display_scanout(dev->of_node) ||
+		of_property_present(dev->of_node, "apple,bypass-sids") ||
+		of_property_present(dev->of_node, "apple,bypass-handoff-streams") ||
+		of_property_present(dev->of_node, "apple,retain-translation") ||
+		apple_dart_has_live_rtkit_client(dev->of_node);
+
+	/*
+	 * Register mediated DART MMIO windows with the GL2 monitor before
+	 * ioremap() so the kernel mapping is created read-only from the start.
+	 */
+	if (res && resource_size(res) >= 0x4000 && !dart->gl2_unmediated) {
+		u32 mmio_flags = 0;
+
+		if (dart->hw->type == DART_T8110)
+			mmio_flags |= APPLE_GL2_DART_MMIO_F_T8110;
+		if (dart->hw->fmt == APPLE_DART2)
+			mmio_flags |= APPLE_GL2_DART_MMIO_F_DART2_FMT;
+		if (dart->hw->ttbr == DART_T8020_USB4_TTBR)
+			mmio_flags |= APPLE_GL2_DART_MMIO_F_T8020_USB4;
 		ret = apple_gl2_dma_dart_register_mmio(res->start,
 						       resource_size(res),
-						       dart->hw->type == DART_T8110);
+						       mmio_flags);
 		if (ret)
 			return dev_err_probe(dev, ret,
 					     "GL2 DMA MMIO registration failed\n");
@@ -10103,8 +10215,11 @@ static struct apple_dart *apple_dart_dcp_consumer(struct device *dev)
 static int apple_dart_tlb_command(struct apple_dart *dart, u32 command)
 {
 	u32 status;
+	int ret;
 
-	apple_gl2_dma_dart_writel(command, dart->regs + DART_T8110_TLB_CMD);
+	ret = apple_dart_writel_addr(dart, command, dart->regs + DART_T8110_TLB_CMD);
+	if (ret)
+		return ret;
 	return readl_poll_timeout_atomic(dart->regs + DART_T8110_TLB_CMD, status,
 					 !(status & DART_T8110_TLB_CMD_BUSY), 1,
 					 DART_STREAM_COMMAND_BUSY_TIMEOUT);
@@ -10229,7 +10344,7 @@ static int apple_dart_host_power_off(struct apple_dart *dart)
 	dart->off_streams = readl(dart->regs + DART_T8110_ENABLE_STREAMS);
 
 	why = "stream disable";
-	apple_gl2_dma_dart_writel(dart->off_streams, dart->regs + DART_T8110_DISABLE_STREAMS);
+	apple_dart_writel_addr(dart, dart->off_streams, dart->regs + DART_T8110_DISABLE_STREAMS);
 	enabled = readl(dart->regs + DART_T8110_ENABLE_STREAMS);
 	ret = enabled ? -EIO : 0;
 	if (ret)
@@ -10313,7 +10428,7 @@ static int apple_dart_host_power_on(struct apple_dart *dart)
 	      apple_dart_tlb_command(dart, DART_T8110_TLB_CMD_V2);
 	if (!ret) {
 		why = "stream enable";
-		apple_gl2_dma_dart_writel(dart->off_streams, dart->regs + DART_T8110_ENABLE_STREAMS);
+		apple_dart_writel_addr(dart, dart->off_streams, dart->regs + DART_T8110_ENABLE_STREAMS);
 		if (readl(dart->regs + DART_T8110_ENABLE_STREAMS) != dart->off_streams)
 			ret = -EIO;
 	}
@@ -10660,12 +10775,12 @@ static int apple_dart_t8020_display_streams(struct apple_dart *dart, u32 streams
 				 * Keep target streams disabled until dark drain
 				 * and TLB flush succeed.
 				 */
-				apple_gl2_dma_dart_writel(readl(enable) & ~streams, enable);
+				apple_dart_writel_addr(dart, readl(enable) & ~streams, enable);
 				for (sid = 0; sid < dart->num_streams; sid++) {
 					for (idx = 0; idx < dart->hw->ttbr_count; idx++)
-						apple_gl2_dma_dart_writel(dart->save_ttbr[sid][idx],
+						apple_dart_writel_addr(dart, dart->save_ttbr[sid][idx],
 							dart->regs + DART_TTBR(dart, sid, idx));
-					apple_gl2_dma_dart_writel(dart->save_tcr[sid],
+					apple_dart_writel_addr(dart, dart->save_tcr[sid],
 						dart->regs + DART_TCR(dart, sid));
 				}
 				ret = 0;
@@ -10674,7 +10789,7 @@ static int apple_dart_t8020_display_streams(struct apple_dart *dart, u32 streams
 		}
 		error = readl(dart->regs + DART_T8020_ERROR);
 		if (error & DART_T8020_ERROR_FLAG)
-			apple_gl2_dma_dart_writel(error, dart->regs + DART_T8020_ERROR);
+			apple_dart_writel_addr(dart, error, dart->regs + DART_T8020_ERROR);
 		/*
 		 * Drain dark page-table writers and invalidate the TLB before
 		 * enabling streams or reopening DMA.
@@ -10685,7 +10800,7 @@ static int apple_dart_t8020_display_streams(struct apple_dart *dart, u32 streams
 		if (ret)
 			return ret;
 		if (dart->display_saved)
-			apple_gl2_dma_dart_writel(readl(enable) | (dart->display_enable & streams), enable);
+			apple_dart_writel_addr(dart, readl(enable) | (dart->display_enable & streams), enable);
 		dart->host_off_slept = false;
 		dart->display_saved = false;
 		dart->sleep_flushed = false;
@@ -10708,7 +10823,7 @@ static int apple_dart_t8020_display_streams(struct apple_dart *dart, u32 streams
 		dart->display_enable = readl(enable);
 		dart->display_saved = true;
 	}
-	apple_gl2_dma_dart_writel(readl(enable) & ~streams, enable);
+	apple_dart_writel_addr(dart, readl(enable) & ~streams, enable);
 	if (flush) {
 		for_each_set_bit(sid, &bits, dart->num_streams)
 			set_bit(sid, map.sidmap);
@@ -10775,12 +10890,12 @@ int apple_dart_display_keep(struct device *dev, u32 streams, bool save)
 				continue;
 			}
 			if (ttbr != keep[k].ttbr[sid][idx]) {
-				apple_gl2_dma_dart_writel(keep[k].ttbr[sid][idx], dart->regs + DART_TTBR(dart, sid, idx));
+				apple_dart_writel_addr(dart, keep[k].ttbr[sid][idx], dart->regs + DART_TTBR(dart, sid, idx));
 				n++;
 			}
 		}
 		if (!save && tcr != keep[k].tcr[sid]) {
-			apple_gl2_dma_dart_writel(keep[k].tcr[sid], dart->regs + DART_TCR(dart, sid));
+			apple_dart_writel_addr(dart, keep[k].tcr[sid], dart->regs + DART_TCR(dart, sid));
 			n++;
 		}
 	}
@@ -10809,29 +10924,29 @@ static int apple_dart_t8112_display_streams(struct apple_dart *dart, u32 streams
 			if (ret && ret != -EBUSY)
 				dev_warn(dart->dev, "reset at power-on: %d\n", ret);
 			for_each_set_bit(sid, &bits, dart->num_streams)
-				apple_gl2_dma_dart_writel(BIT(sid), dart->regs + DART_T8110_DISABLE_STREAMS);
+				apple_dart_writel_addr(dart, BIT(sid), dart->regs + DART_T8110_DISABLE_STREAMS);
 			for (sid = 0; sid < dart->num_streams; sid++) {
 				for (idx = 0; idx < dart->hw->ttbr_count; idx++)
-					apple_gl2_dma_dart_writel(dart->save_ttbr[sid][idx],
+					apple_dart_writel_addr(dart, dart->save_ttbr[sid][idx],
 						dart->regs + DART_TTBR(dart, sid, idx));
-				apple_gl2_dma_dart_writel(dart->save_tcr[sid], dart->regs + DART_TCR(dart, sid));
+				apple_dart_writel_addr(dart, dart->save_tcr[sid], dart->regs + DART_TCR(dart, sid));
 			}
 			ret = 0;
 			dev_dbg(dart->dev, "translations put back at power-on\n");
 		}
 		error = readl(dart->regs + DART_T8110_ERROR);
 		if (error & DART_T8110_ERROR_FLAG)
-			apple_gl2_dma_dart_writel(error, dart->regs + DART_T8110_ERROR);
+			apple_dart_writel_addr(dart, error, dart->regs + DART_T8110_ERROR);
 		scoped_guard(spinlock_irqsave, &dart->managed_lock)
 			WRITE_ONCE(dart->display_tlb_stale, true);
 		ret = apple_dart_display_dark_exit(dart);
 		if (ret)
 			return ret;
 		if (dart->display_saved)
-			apple_gl2_dma_dart_writel(dart->display_enable & streams,
+			apple_dart_writel_addr(dart, dart->display_enable & streams,
 				dart->regs + DART_T8110_ENABLE_STREAMS);
 		else
-			apple_gl2_dma_dart_writel(streams, dart->regs + DART_T8110_ENABLE_STREAMS);
+			apple_dart_writel_addr(dart, streams, dart->regs + DART_T8110_ENABLE_STREAMS);
 		dart->host_off_slept = false;
 		dart->display_saved = false;
 		dart->sleep_flushed = false;
@@ -10850,7 +10965,7 @@ static int apple_dart_t8112_display_streams(struct apple_dart *dart, u32 streams
 	if (ret)
 		return ret;
 	for_each_set_bit(sid, &bits, dart->num_streams)
-		apple_gl2_dma_dart_writel(BIT(sid), dart->regs + DART_T8110_DISABLE_STREAMS);
+		apple_dart_writel_addr(dart, BIT(sid), dart->regs + DART_T8110_DISABLE_STREAMS);
 	if (flush) {
 		for_each_set_bit(sid, &bits, dart->num_streams)
 			set_bit(sid, map.sidmap);
@@ -10900,11 +11015,11 @@ int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool fl
 		ret = apple_dart_display_dark_exit(dart);
 		if (ret)
 			return ret;
-		apple_gl2_dma_dart_writel(0, dart->regs + DART_T8110_DIAG_LOCK);
-		apple_gl2_dma_dart_writel(0, dart->regs + (dart->version >= 0x0202 ?
+		apple_dart_writel_addr(dart, 0, dart->regs + DART_T8110_DIAG_LOCK);
+		apple_dart_writel_addr(dart, 0, dart->regs + (dart->version >= 0x0202 ?
 					DART_T8110_V2_ERROR_MASK :
 					DART_T8110_ERROR_MASK));
-		apple_gl2_dma_dart_writel(streams, dart->regs + DART_T8110_ENABLE_STREAMS);
+		apple_dart_writel_addr(dart, streams, dart->regs + DART_T8110_ENABLE_STREAMS);
 		return 0;
 	}
 
@@ -10916,25 +11031,25 @@ int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool fl
 		return ret;
 
 	if (dart->version >= 0x0202) {
-		apple_gl2_dma_dart_writel(U32_MAX, dart->regs + DART_T8110_V2_ERROR_MASK);
-		apple_gl2_dma_dart_writel(0, dart->regs + DART_T8110_EXCEPTION(0));
-		apple_gl2_dma_dart_writel(U32_MAX, dart->regs + DART_T8110_ERR_IRQ_STATUS);
+		apple_dart_writel_addr(dart, U32_MAX, dart->regs + DART_T8110_V2_ERROR_MASK);
+		apple_dart_writel_addr(dart, 0, dart->regs + DART_T8110_EXCEPTION(0));
+		apple_dart_writel_addr(dart, U32_MAX, dart->regs + DART_T8110_ERR_IRQ_STATUS);
 	} else {
 		unsigned int i;
 
-		apple_gl2_dma_dart_writel(U32_MAX, dart->regs + DART_T8110_ERROR_MASK);
-		apple_gl2_dma_dart_writel(readl(dart->regs + DART_T8110_ERROR),
+		apple_dart_writel_addr(dart, U32_MAX, dart->regs + DART_T8110_ERROR_MASK);
+		apple_dart_writel_addr(dart, readl(dart->regs + DART_T8110_ERROR),
 			dart->regs + DART_T8110_ERROR);
 		for (i = 0; i < DIV_ROUND_UP(dart->num_streams, 32); i++)
-			apple_gl2_dma_dart_writel(U32_MAX, dart->regs + DART_T8110_ERROR_STREAMS + 4 * i);
+			apple_dart_writel_addr(dart, U32_MAX, dart->regs + DART_T8110_ERROR_STREAMS + 4 * i);
 	}
 	for_each_set_bit(sid, &bits, BITS_PER_TYPE(streams))
-		apple_gl2_dma_dart_writel(BIT(sid), dart->regs + DART_T8110_DISABLE_STREAMS);
+		apple_dart_writel_addr(dart, BIT(sid), dart->regs + DART_T8110_DISABLE_STREAMS);
 	if (!flush)
 		return 0;
 
 	if (dart->version >= 0x0202) {
-		apple_gl2_dma_dart_writel(0xa000, dart->regs + DART_T8110_TLB_CMD);
+		apple_dart_writel_addr(dart, 0xa000, dart->regs + DART_T8110_TLB_CMD);
 		ret = readl_poll_timeout_atomic(dart->regs + DART_T8110_TLB_CMD, status,
 						!(status & DART_T8110_TLB_CMD_BUSY), 1,
 						DART_T8110_FLUSH_BUSY_TIMEOUT);
@@ -10951,7 +11066,7 @@ int apple_dart_display_streams(struct device *dev, u32 streams, bool on, bool fl
 							1, DART_T8110_FLUSH_BUSY_TIMEOUT);
 			if (ret)
 				break;
-			apple_gl2_dma_dart_writel(cmd, dart->regs + DART_T8110_TLB_CMD);
+			apple_dart_writel_addr(dart, cmd, dart->regs + DART_T8110_TLB_CMD);
 			ret = readl_poll_timeout_atomic(dart->regs + DART_T8110_TLB_CMD,
 							status,
 							!(status & DART_T8110_TLB_CMD_BUSY),
@@ -11186,9 +11301,9 @@ int apple_dart_m5_display_cycle(struct device *dev, bool on)
 	if (on) {
 		scoped_guard(spinlock_irqsave, &dart->lock) {
 			writel(0x12, gapf);
-			apple_gl2_dma_dart_writel(0, dart->regs + DART_T8110_DIAG_LOCK);
-			apple_gl2_dma_dart_writel(0, dart->regs + DART_T8110_V2_ERROR_MASK);
-			apple_gl2_dma_dart_writel(BIT(23) | BIT(24), dart->regs + DART_T8110_ENABLE_STREAMS);
+			apple_dart_writel_addr(dart, 0, dart->regs + DART_T8110_DIAG_LOCK);
+			apple_dart_writel_addr(dart, 0, dart->regs + DART_T8110_V2_ERROR_MASK);
+			apple_dart_writel_addr(dart, BIT(23) | BIT(24), dart->regs + DART_T8110_ENABLE_STREAMS);
 		}
 		dev_dbg(dev, "display start: TCR23 %#x TTBR23 %#x TCR24 %#x TTBR24 %#x slice %#x\n",
 			readl(dart->regs + DART_TCR(dart, 23)),
@@ -11202,12 +11317,12 @@ int apple_dart_m5_display_cycle(struct device *dev, bool on)
 		readl(dart->regs + DART_TCR(dart, 24)), readl(dart->regs + DART_TTBR(dart, 24, 0)),
 		readl(gapf));
 	guard(spinlock_irqsave)(&dart->lock);
-	apple_gl2_dma_dart_writel(0xffffffff, dart->regs + DART_T8110_V2_ERROR_MASK);
-	apple_gl2_dma_dart_writel(0, dart->regs + DART_T8110_EXCEPTION(0));
-	apple_gl2_dma_dart_writel(0xffffffff, dart->regs + DART_T8110_V24_ERR_IRQ_STATUS);
-	apple_gl2_dma_dart_writel(BIT(23), dart->regs + DART_T8110_DISABLE_STREAMS);
-	apple_gl2_dma_dart_writel(BIT(24), dart->regs + DART_T8110_DISABLE_STREAMS);
-	apple_gl2_dma_dart_writel(0xa000, dart->regs + DART_T8110_TLB_CMD);
+	apple_dart_writel_addr(dart, 0xffffffff, dart->regs + DART_T8110_V2_ERROR_MASK);
+	apple_dart_writel_addr(dart, 0, dart->regs + DART_T8110_EXCEPTION(0));
+	apple_dart_writel_addr(dart, 0xffffffff, dart->regs + DART_T8110_V24_ERR_IRQ_STATUS);
+	apple_dart_writel_addr(dart, BIT(23), dart->regs + DART_T8110_DISABLE_STREAMS);
+	apple_dart_writel_addr(dart, BIT(24), dart->regs + DART_T8110_DISABLE_STREAMS);
+	apple_dart_writel_addr(dart, 0xa000, dart->regs + DART_T8110_TLB_CMD);
 	ret = readl_poll_timeout_atomic(dart->regs + DART_T8110_TLB_CMD, status,
 					!(status & DART_T8110_TLB_CMD_BUSY), 1, 1000);
 	writel(0x2, gapf);
@@ -11311,9 +11426,9 @@ int apple_dart_m5_display_rewrite(struct device *dev)
 			if (!differs)
 				continue;
 			for (idx = 0; idx < dart->hw->ttbr_count; idx++)
-				apple_gl2_dma_dart_writel(dart->save_ttbr[sid][idx],
+				apple_dart_writel_addr(dart, dart->save_ttbr[sid][idx],
 					dart->regs + DART_TTBR(dart, sid, idx));
-			apple_gl2_dma_dart_writel(dart->save_tcr[sid], dart->regs + DART_TCR(dart, sid));
+			apple_dart_writel_addr(dart, dart->save_tcr[sid], dart->regs + DART_TCR(dart, sid));
 			for (idx = 0; idx < dart->hw->ttbr_count; idx++)
 				if (readl(dart->regs + DART_TTBR(dart, sid, idx)) !=
 				    dart->save_ttbr[sid][idx])
@@ -11324,7 +11439,7 @@ int apple_dart_m5_display_rewrite(struct device *dev)
 			n++;
 		}
 		if (n && dart->m5_disp_streams && streams != dart->m5_disp_streams)
-			apple_gl2_dma_dart_writel(dart->m5_disp_streams, dart->regs + DART_T8110_ENABLE_STREAMS);
+			apple_dart_writel_addr(dart, dart->m5_disp_streams, dart->regs + DART_T8110_ENABLE_STREAMS);
 	}
 	if (n && dart->hw->invalidate_tlb(&map))
 		ret = ret ?: -EIO;

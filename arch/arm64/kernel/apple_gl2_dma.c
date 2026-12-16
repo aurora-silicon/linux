@@ -36,6 +36,7 @@ struct apple_gl2_dma_mmio_entry {
 static DEFINE_RAW_SPINLOCK(gl2_dma_mmio_lock);
 static struct apple_gl2_dma_mmio_entry gl2_dma_mmio_ranges[GL2_PT_MAX_DMA_MMIO];
 static unsigned int gl2_dma_mmio_count;
+static unsigned int gl2_dma_mmio_cap = GL2_PT_MAX_DMA_MMIO;
 
 static bool gl2_dma_ranges_overlap(phys_addr_t a_start, size_t a_size,
 				   phys_addr_t b_start, size_t b_size)
@@ -67,7 +68,7 @@ static int gl2_dma_record_mmio_range(phys_addr_t pa_base, size_t size)
 			goto out;
 		}
 	}
-	if (gl2_dma_mmio_count >= ARRAY_SIZE(gl2_dma_mmio_ranges)) {
+	if (gl2_dma_mmio_count >= gl2_dma_mmio_cap) {
 		ret = -EOVERFLOW;
 		goto out;
 	}
@@ -114,15 +115,15 @@ static int gl2_dma_dart_retype_pt(phys_addr_t pa, u32 level, bool is_root,
 		    (is_dart2 ? GL2_PT_RETYPE_DART2 : 0ULL);
 	int rc;
 
-	/* Drop linear-map write permission so ORDINARY ref_cnt reaches 0 */
-	rc = set_memory_ro(va, 1);
+	/* Drop linear-map write permission across the full 16 KiB DART frame */
+	rc = set_direct_map_ro_range(va, SZ_16K);
 	if (rc)
 		return rc;
 
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_RETYPE, (u64)pa,
 				   GL2_PT_FRAME_DART_PT, level, flags, 0);
 	if (ret.rc != 0) {
-		WARN_ON_ONCE(set_memory_rw(va, 1));
+		WARN_ON_ONCE(set_direct_map_rw_range(va, SZ_16K));
 		return (int)ret.rc;
 	}
 	return 0;
@@ -138,7 +139,7 @@ static int gl2_dma_dart_untype_pt(phys_addr_t pa)
 	if (ret.rc != 0)
 		return (int)ret.rc;
 
-	return set_memory_rw(va, 1);
+	return set_direct_map_rw_range(va, SZ_16K);
 }
 
 static int gl2_dma_dart_write_entry(phys_addr_t table_pa, u32 index, u64 pte,
@@ -187,14 +188,21 @@ static int gl2_dma_dart_write_range(phys_addr_t table_pa, u32 start_idx,
 }
 
 static int gl2_dma_dart_register_mmio(phys_addr_t pa_base, size_t size,
-				      bool is_t8110)
+				      u32 flags)
 {
-	u64 flags = is_t8110 ? GL2_PT_DART_MMIO_F_T8110 : 0ULL;
+	u64 mon_flags = 0ULL;
 	struct apple_gl2_ret ret;
 	int rc;
 
+	if (flags & APPLE_GL2_DART_MMIO_F_T8110)
+		mon_flags |= GL2_PT_DART_MMIO_F_T8110;
+	if (flags & APPLE_GL2_DART_MMIO_F_DART2_FMT)
+		mon_flags |= GL2_PT_DART_MMIO_F_DART2_FMT;
+	if (flags & APPLE_GL2_DART_MMIO_F_T8020_USB4)
+		mon_flags |= GL2_PT_DART_MMIO_F_T8020_USB4;
+
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_DART_REGISTER_MMIO, (u64)pa_base,
-				   (u64)size, flags, 0, 0);
+				   (u64)size, mon_flags, 0, 0);
 	if (ret.rc != 0)
 		return (int)ret.rc;
 
@@ -271,6 +279,7 @@ static const struct apple_gl2_dma_ops apple_gl2_dma_backend_ops = {
 
 static int __init apple_gl2_dma_init(void)
 {
+	struct apple_gl2_ret cap_ret;
 	u64 features;
 	bool has_dart, has_sart;
 	int rc;
@@ -282,8 +291,18 @@ static int __init apple_gl2_dma_init(void)
 	features = apple_gl2_ptmon_features();
 	has_dart = (features & GL2_PT_FEAT_DMA_DART) != 0;
 	has_sart = (features & GL2_PT_FEAT_DMA_SART) != 0;
+	if (has_dart && !can_set_direct_map()) {
+		pr_warn("linear map is not page-granular (rodata=full required); DART DMA mediation disabled\n");
+		has_dart = false;
+	}
 	if (!has_dart && !has_sart)
 		return 0;
+
+	cap_ret = apple_gl2_ptmon_call(GL2_PT_OP_GET_CAPS,
+				       GL2_PT_CAP_MAX_DMA_MMIO, 0, 0, 0, 0);
+	if (cap_ret.rc == 0 && cap_ret.val > 0)
+		gl2_dma_mmio_cap = min_t(unsigned int, cap_ret.val,
+					 ARRAY_SIZE(gl2_dma_mmio_ranges));
 
 	rc = arm64_ioremap_prot_hook_register(apple_gl2_dma_ioremap_hook);
 	if (rc) {
@@ -299,8 +318,8 @@ static int __init apple_gl2_dma_init(void)
 		return 0;
 	}
 
-	pr_info("GL2 DMA isolation active (dart=%u sart=%u)\n",
-		has_dart ? 1U : 0U, has_sart ? 1U : 0U);
+	pr_info("GL2 DMA isolation active (dart=%u sart=%u mmio_cap=%u)\n",
+		has_dart ? 1U : 0U, has_sart ? 1U : 0U, gl2_dma_mmio_cap);
 	return 0;
 }
 core_initcall(apple_gl2_dma_init);
