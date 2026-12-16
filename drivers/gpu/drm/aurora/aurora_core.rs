@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! Clean-slate, lean, lock-minimal Rust DRM GPU driver for Apple Silicon AGX
-//! (G15S, G16G, G16S, G17P, G17S, and G17C).
+//! (G15G, G15S, G15C, G16G, G16S, G17P, G17S, and G17C).
 
 mod abi;
 mod admission;
@@ -468,9 +468,20 @@ mod tests {
 
     #[test]
     fn test_chip_table_coverage() {
-        eqs!(chip::CHIPS.len() => 9, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
-        checks!([0x6030, 0x6031, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050].iter()
+        eqs!(chip::CHIPS.len() => 10, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
+        checks!([0x8122, 0x6030, 0x6031, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050].iter()
             .all(|&id| chip::lookup_by_id(id).is_some()), chip::lookup_by_id(0x8103).is_none());
+        let g15g = ok!(chip::lookup_by_id(0x8122));
+        eqs!((g15g.gpu_gen, g15g.gpu_variant, g15g.hal_gen) => (15, 'G' as u32, 100),
+            (g15g.max_tile_buffer_bytes, g15g.vm_compute_pipes, g15g.max_mesh_workgroups) => (32768, 2, 128),
+            g15g.default_sgx_phys => 0x02_9000_0000);
+        checks!(g15g.is_classic(), g15g.is_classic_g15(), !g15g.is_classic_g16(),
+            !g15g.is_multicluster_host_block(), !g15g.has_classic_ring_header_tx(),
+            !g15g.has_flag(chip::CHIP_F_IDLE_POWER_OFF), !g15g.has_flag(chip::CHIP_F_AXI2AF),
+            !g15g.has_flag(chip::CHIP_F_PMP_GPU_PREP),
+            g15g.has_flag(chip::CHIP_F_ADT_OPPS),
+            g15g.has_flag(chip::CHIP_F_NO_VERTEX_CLUSTERING),
+            g15g.has_flag(chip::CHIP_F_SOFT_FAULTS_DEFAULT));
         let compute = |s: &chip::ChipSpec| (s.compute_channels(), s.firmware_cross_waits(),
             s.compute_visible_completion(), s.firmware_render_cross_waits());
         for (id, cnt, var, board, comp) in [
@@ -1558,13 +1569,14 @@ mod tests {
             let mut r = good; edit(&mut r);
             eqs!(dr(&r, &classic).err() => Some(EINVAL)); checks!(dr(&r, &m5).is_ok());
         }
-        /* Stock's tile buffers: 64 KiB on M5, 32 KiB on G16S and G15C,
+        /* Stock's tile buffers: 64 KiB on M5, 32 KiB on G16S, G15G and G15C,
          * 48 KiB on G15S, G16G, G16C and G17P. */
         for c in crate::chip::CHIPS.iter() {
             let want = if c.m5.is_some() {
                 65536
             } else if (c.is_sksm_v26b123() && c.gpu_variant == 'S' as u32)
                 || (c.is_classic() && !c.classic_layout().supports_render_scs)
+                || c.chip_id == 0x8122
             {
                 32768
             } else {
@@ -2026,6 +2038,7 @@ mod tests {
             lim,
         );
         for (id, takes, ctakes) in [
+            (0x8122, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x6030, COMMON | NO_CLUSTER, AS_BUILD | NO_QUERY),
             (0x8132, COMMON, AS_BUILD | NO_QUERY), (0x8140, COMMON, AS_BUILD | NO_QUERY),
             (0x6050, COMMON | WRITES | WHOLE, MATRIX | VISIBLE | NO_QUERY | ring::COST_MASK),
@@ -4801,6 +4814,7 @@ mod tests {
         let pro = ok!(chip::select_t6050(0x0b03_1100, 0x0011_020a));
         let max = ok!(chip::select_t6050(0x0b04_1100, 0x0011_040a));
         eqs!(pro.render_pairs() => 1, max.render_pairs() => 2,
+            ok!(chip::lookup_by_id(0x8122)).render_pairs() => 1,
             ok!(chip::lookup_by_id(0x6030)).render_pairs() => 1,
             rd(true, pro.render_pairs()) => 64, rd(true, 1) => queue::sksm_render_slots(true),
             rd(true, max.render_pairs()) => 32, rd(false, 1) => 32);
@@ -4808,7 +4822,7 @@ mod tests {
     }
     #[test]
     fn test_compute_ti_spill_launch_profile() {
-        for (id, spill) in [(0x6030, true), (0x8132, false), (0x8140, false)] {
+        for (id, spill) in [(0x8122, true), (0x6030, true), (0x8132, false), (0x8140, false)] {
             let p = abi::select_profile(ok!(chip::lookup_by_id(id)), core::ptr::null_mut());
             eqs!(p.compute_ti_spill_launch => spill);
         }
@@ -4818,7 +4832,7 @@ mod tests {
     }
     #[test]
     fn test_classic_fragment_attachments() {
-        for (id, classic) in [(0x8132, true), (0x6030, true), (0x8140, false)] {
+        for (id, classic) in [(0x8122, true), (0x8132, true), (0x6030, true), (0x8140, false)] {
             eqs!(ring::RenderLimits::of(ok!(chip::lookup_by_id(id))).attachments => classic);
         }
         let ranges = [(0x10_d700_0040u64, 0x10_d700_0040 + 0x7e_9000),
@@ -8059,6 +8073,166 @@ mod tests {
     }
 
     #[test]
+    fn test_t8122_g15g_initdata_and_mmio_invariants() {
+        use core::ptr::null_mut as nm;
+        let g15g = ok!(chip::lookup_by_id(0x8122));
+        let g15s = ok!(chip::lookup_by_id(0x6030));
+        let g15c = ok!(chip::lookup_by_id(0x6031));
+        let g16g = ok!(chip::lookup_by_id(0x8132));
+
+        /* G15G ClassicHandoff contract matches g16/hw.rs::t8122 (apple,m3-handoff-version v2)
+         * and validates 27.2.x structural segment layout (ascending 16 KiB-aligned kernel-half VAs). */
+        let h = ok!(g15g.classic_layout().handoff.as_ref());
+        let valid_vas = [
+            0xffff_fc00_0000_0000,
+            0xffff_fc00_0006_4000,
+            0xffff_fc00_0011_8000,
+        ];
+        eqs!(h.property => c"apple,m3-handoff-version",
+            g15g.classic_layout().main_core_slots => None,
+            g15g.classic_layout().supports_render_scs => true,
+            g15g.classic_fs_uma_ptc() => 0x9f_0040_0020);
+        checks!(
+            abi::validate_classic_handoff(h, 2, [27, 2, 0], valid_vas, [0x1, 0x10, 0x0]),
+            abi::validate_classic_handoff(
+                h,
+                2,
+                [27, 2, 1],
+                [0xffff_fc00_0000_4000, 0xffff_fc00_0008_0000, 0xffff_fc00_0020_0000],
+                h.seg_flags,
+            ),
+            !abi::validate_classic_handoff(h, 2, [14, 8, 3], valid_vas, h.seg_flags),
+            !abi::validate_classic_handoff(h, 1, [27, 2, 0], valid_vas, h.seg_flags),
+            !abi::validate_classic_handoff(
+                h,
+                2,
+                [27, 2, 0],
+                [valid_vas[0] + 0x1000, valid_vas[1], valid_vas[2]],
+                h.seg_flags,
+            ),
+            !abi::validate_classic_handoff(
+                h,
+                2,
+                [27, 2, 0],
+                [valid_vas[1], valid_vas[0], valid_vas[2]],
+                h.seg_flags,
+            ),
+            !abi::validate_classic_handoff(
+                h,
+                2,
+                [27, 2, 0],
+                [0x1_0000_0000, valid_vas[1], valid_vas[2]],
+                h.seg_flags,
+            ),
+            !abi::validate_classic_handoff(h, 2, [27, 2, 0], valid_vas, [0x1, 0x20, 0x0]),
+        );
+
+        /* MMIO_PROFILE_G15G: 16 windows, zero overlap with empty_rw_mask, exact regmap entries. */
+        eqs!(g15g.mmio.windows.len() => 16, g15g.mmio.max_slots => 60);
+        let mut seen = 0u64;
+        for w in g15g.mmio.windows {
+            checks!(w.slot < g15g.mmio.max_slots);
+            let bit = 1u64 << w.slot;
+            eqs!(seen & bit => 0, g15g.mmio.empty_rw_mask & bit => 0);
+            seen |= bit;
+        }
+        let esz = core::mem::size_of::<abi::FwRegmapEntry>();
+        let mut hw = kbuf!(0x2000);
+        initdata::populate_mmio_regmap(g15g, g15g.default_sgx_phys, None, &mut hw);
+        let s = |slot: usize| 0x640 + slot * esz;
+        check_words!(rd64, &hw;
+            s(0) => 0x2_d101_4000, s(3) => 0x2_201c_4000, s(12) => 0x3_1145_c000,
+            s(17) => 0x2_9000_0000, s(33) => 0x2_90d5_0000, s(40) => 0x2_90e0_0000,
+            s(45) => 0x2_90e1_c000,
+        );
+        check_words!(rd32, &hw;
+            s(3) + 0x10 => 0x30000, s(3) + 0x14 => 0x18000,
+            s(10) + 0x20 => 0, s(14) + 0x20 => 0, s(33) + 0x20 => 2,
+            s(2) + 0x20 => 2, s(5) + 0x20 => 2, s(35) + 0x20 => 2,
+            s(38) + 0x20 => 2, s(42) + 0x20 => 2, s(46) + 0x20 => 2, s(48) + 0x20 => 2,
+        );
+
+        let build = |spec: &'static chip::ChipSpec| {
+            let (prof, opp) =
+                (abi::select_profile(spec, nm()), chip::OppTable::load(nm(), false, 720));
+            let e = initdata::FwBuf::empty;
+            let mk = |v: &mut KVVec<u8>, gpu_va| initdata::FwBuf {
+                cpu: v.as_mut_ptr(), pages_ptr: core::ptr::null(), nr_pages: 0, gpu_va,
+                size: v.len(),
+            };
+            let vb = |gpu_va| initdata::FwBuf { gpu_va, ..e() };
+            let (mut root, mut bundle) = (wire_buf(prof.initdata_root_size), wire_buf(0x8000));
+            let mut priv_c = wire_buf(initdata::CLASSIC_PRIV_CLUSTER_SIZE);
+            let (mut hwdata_b, mut policy) =
+                (wire_buf(spec.classic_layout().power_alloc_bytes), wire_buf(0x4000));
+            let (bva, pva) = (fw_va(0x12_c000), fw_va(0x13_8000));
+            let log_buf = initdata::FwBuf {
+                gpu_va: fw_va(0x11_8000), size: initdata::CLASSIC_LOG_BUF_SIZE, ..e()
+            };
+            let mut data = initdata::InitData {
+                profile: prof, root: mk(&mut root, fw_va(0x10_0000)),
+                region_a: vb(fw_va(0x10_8000)), fwctl: vb(fw_va(0x11_0000)), log_buf,
+                bundle: mk(&mut bundle, bva), priv_cluster: mk(&mut priv_c, pva),
+                hwdata_b: mk(&mut hwdata_b, fw_va(0x23_c000)),
+                policy: mk(&mut policy, fw_va(0x24_8000)),
+                qos: e(), zero_page: e(), pb_desc: e(), page_pool_desc: e(), comp_ring0: e(),
+                comp_ring1: e(), lower_uma: vb(fw_va(0x25_0000)),
+                lower_param: vb(fw_va(0x25_c000)),
+                pri_ctrl_state: nm(), sec_ctrl_state: nm(), pri_devctl_ring: nm(),
+                sec_devctl_ring: nm(), event_state: nm(), event_ring: nm(),
+                sec_event_state: nm(), sec_event_ring: nm(), work_states: [nm(); 12],
+                work_rings: [nm(); 12], ready_ctrl_word: nm(), pri_devctl_prod: 0,
+            };
+            initdata::populate_classic_bundle(spec, 0, None, &opp, 10, &mut data);
+            (root, bundle, policy, hwdata_b, pva, opp.count as u32)
+        };
+
+        /* G15G: G15 root version + globals +5 + G15G power words, StateBlock TX + Standard13. */
+        let (root, bundle, glob, pwr, pva, opp_cnt) = build(g15g);
+        eqs!(rd64(&root, 0) => abi::ROOT_VER_CLASSIC_G15_27_2);
+        let rt = 0x3000usize;
+        check_words!(rd64, &bundle;
+            rt + 0x008 => 0, rt + 0x018 => initdata::FW_SCRATCH_VA_42BIT,
+            rt + 0x020 => pva + 0x400, rt + 0x028 => pva + 0x410,
+            rt + 0x030 => pva + 0x420, rt + 0x038 => pva + 0x31000,
+            rt + 0x1a0 => pva, rt + 0x1a8 => pva + 0x10,
+            rt + 0x1b0 => pva + 0x20, rt + 0x1b8 => pva + 0x1000,
+        );
+        check_words!(rd32, &bundle; 0x277e => 1, 0x275c => 0, 0x2786 => 0, 0x278a => 0);
+        /* G15 globals +5 shift at 0xe28 => 0xe2d = 3; no G15S 0xe31 policy word. */
+        check_words!(rd32, &glob; 0x0e2d => 3, 0x0e31 => 0, 0x09bc => 2, 0x09c0 => 40);
+        check_words!(rd32, &pwr; 0x2f34 => 1, 0x6ac8 => 1, 0x62b4 => opp_cnt);
+        eqs!(cmd::classic_cluster_meta_capacity(1) => 0);
+
+        /* G15S regression check: RingHeader TX + split scratch + G15S policy, no G15G words. */
+        let (root_s, bundle_s, glob_s, pwr_s, pva_s, _) = build(g15s);
+        eqs!(rd64(&root_s, 0) => abi::ROOT_VER_CLASSIC_G15_27_2);
+        check_words!(rd64, &bundle_s;
+            rt + 0x018 => initdata::FW_SCRATCH_VA_42BIT + 0x12068,
+            rt + 0x028 => pva_s + 0x408, rt + 0x030 => pva_s + 0x31000,
+            rt + 0x038 => pva_s + 0x31008, rt + 0x1a8 => pva_s + 0x08,
+        );
+        checks!(rd64(&bundle_s, rt + 0x008) != 0);
+        check_words!(rd32, &bundle_s; 0x275c => 1, 0x2786 => 1, 0x278a => 1);
+        check_words!(rd32, &glob_s; 0x0e2d => 3, 0x0e31 => 1);
+        check_words!(rd32, &pwr_s; 0x2f34 => 0, 0x6ac8 => 0, 0x62b4 => 0);
+
+        /* G15C regression check: G15C root version + RingHeader TX + +0x408 shift, no G15G words. */
+        let (root_c, bundle_c, glob_c, pwr_c, pva_c, _) = build(g15c);
+        eqs!(rd64(&root_c, 0) => abi::ROOT_VER_CLASSIC_G15C_27_2);
+        checks!(g15c.has_classic_ring_header_tx());
+        check_words!(rd64, &bundle_c; rt + 0x028 => pva_c + 0x408, rt + 0x1a8 => pva_c + 0x08);
+        check_words!(rd32, &glob_c; 0x0e2d + 0x408 => 3, 0x0e31 + 0x408 => 1);
+        check_words!(rd32, &pwr_c; 0x2f34 => 0, 0x6ac8 => 0, 0x62b4 => 0);
+
+        /* G16G regression check: G16G root version + globals +4, no G15G words. */
+        let (root_4, _, glob_4, pwr_4, _, _) = build(g16g);
+        eqs!(rd64(&root_4, 0) => abi::ROOT_VER_CLASSIC_G16G_27_2);
+        check_words!(rd32, &glob_4; 0x0e2c => 3, 0x0e31 => 0);
+        check_words!(rd32, &pwr_4; 0x2f34 => 0, 0x6ac8 => 0, 0x62b4 => 0);
+    }
+
+    #[test]
     fn test_abandoned_vm_eviction_policy() {
         for (classic, rel, quar, qs, want) in [
             (false, true, true, 0, true), (false, false, true, 0, false),
@@ -8090,7 +8264,9 @@ mod tests {
         let mut dual = *ok!(chip::lookup_by_id(0x8140));
         classic.chip_id = 0; dual.chip_id = 0;
         let t6030 = ok!(chip::lookup_by_id(0x6030));
-        checks!(sleep::supported(&classic), sleep::supported(&dual), sleep::supported(t6030));
+        checks!(sleep::supported(&classic), sleep::supported(&dual),
+                !sleep::supported(ok!(chip::lookup_by_id(0x8122))),
+                sleep::supported(t6030));
         let mut t6030_no_sram = *t6030;
         t6030_no_sram.sleep_sram = None;
         checks!(!sleep::supported(&t6030_no_sram));
@@ -8328,6 +8504,7 @@ mod tests {
         let t6030 = ok!(chip::lookup_by_id(0x6030));
         checks!(sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8132))),
                 sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8140))),
+                !sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8122))),
                 sleep::live_clients_supported(t6030),
                 sleep::mmio_supported(t6030, (regs::ASC_CPU_STATUS + 4) as u64, 0x100_0000),
                 !sleep::mmio_supported(t6030, (regs::ASC_CPU_STATUS + 4) as u64, 0xd7_fff8));
@@ -8648,34 +8825,47 @@ mod tests {
         let spec = ok!(chip::lookup_by_id(0x6031));
         let cl = spec.classic_layout();
 
-        /* Handoff contract accepts 27.2 G15C and rejects pre-27.2 or mismatched segment VAs. */
+        /* Handoff contract accepts 27.2.x G15C with ascending 16 KiB-aligned kernel-half VAs
+         * and rejects pre-27.2, wrong version, misaligned/non-ascending/low VAs, or wrong flags. */
         let h = ok!(cl.handoff.as_ref());
+        let valid_vas = [
+            0xffff_fc00_0000_0000,
+            0xffff_fc00_0006_0000,
+            0xffff_fc00_0018_c000,
+        ];
         assert_eq!(h.property, c"apple,g16-handoff-version");
+        assert!(abi::validate_classic_handoff(h, 2, [27, 2, 0], valid_vas, [0x1, 0x10, 0x0]));
         assert!(abi::validate_classic_handoff(
             h,
             2,
+            [27, 2, 1],
+            [0xffff_fc00_0000_4000, 0xffff_fc00_0008_0000, 0xffff_fc00_0020_0000],
+            h.seg_flags
+        ));
+        assert!(!abi::validate_classic_handoff(h, 2, [14, 8, 3], valid_vas, h.seg_flags));
+        assert!(!abi::validate_classic_handoff(h, 1, [27, 2, 0], valid_vas, h.seg_flags));
+        assert!(!abi::validate_classic_handoff(
+            h,
+            2,
             [27, 2, 0],
-            [
-                0xffff_fc00_0000_0000,
-                0xffff_fc00_0006_0000,
-                0xffff_fc00_0018_c000,
-            ],
-            [0x1, 0x10, 0x0]
+            [valid_vas[0] + 0x1000, valid_vas[1], valid_vas[2]],
+            h.seg_flags
         ));
         assert!(!abi::validate_classic_handoff(
             h,
             2,
-            [14, 8, 3],
-            h.seg_vas,
+            [27, 2, 0],
+            [valid_vas[1], valid_vas[0], valid_vas[2]],
             h.seg_flags
         ));
         assert!(!abi::validate_classic_handoff(
             h,
-            1,
-            h.compat,
-            h.seg_vas,
+            2,
+            [27, 2, 0],
+            [0x1_0000_0000, valid_vas[1], valid_vas[2]],
             h.seg_flags
         ));
+        assert!(!abi::validate_classic_handoff(h, 2, [27, 2, 0], valid_vas, [0x1, 0x20, 0x0]));
 
         /* Compute command encoding uses G15C preempt tail (0x2980), 512 KiB context-store offsets,
          * PTC (0x60_0040_0020), and DUPM (0x3c0_0000_0140). */
@@ -9013,7 +9203,7 @@ mod tests {
             put_pod(&mut buf, off, r);
             ring::decode_packet(buf.get(..hsz + rsz).ok_or(EFAULT)?, lim, None).map(|_| ())
         };
-        /* Classic G15S and G16G advertise and admit depth-only ZLS control bit 0. */
+        /* Classic G15S, G15C and G16G advertise and admit depth-only ZLS control bit 0. */
         let zls_bit = u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_ZLS_DEPTH_ONLY);
         let prior_bits =
             u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_KICK_NO_QUERY_ACCESS)
@@ -9024,7 +9214,7 @@ mod tests {
                 | u64::from(uapi::drm_aurora_feat_compat_flags_DRM_AURORA_FEAT_COMPUTE_PLACEMENT);
         eqs!(zls_bit => 1u64 << 21, zls_bit & prior_bits => 0);
         for spec in &chip::CHIPS {
-            let want = spec.is_classic();
+            let want = matches!(spec.chip_id, 0x6030 | 0x6031 | 0x8132);
             eqs!(
                 spec.supports_zls_depth_only() => want,
                 ring::RenderLimits::of(spec).zls_depth_only => want,

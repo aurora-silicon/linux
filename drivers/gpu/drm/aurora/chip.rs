@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Chip specifications for the GPUs the driver probes (M3 Pro, M4, A18 Pro, M5 Pro, M5 Max,
-//! M5 Ultra), live SGX MMIO topology discovery, DT OPP loading, and lockless GPU clock.
+//! Chip specifications for the GPUs the driver probes (M3, M3 Pro, M3 Max, M4, A18 Pro, M5 Pro,
+//! M5 Max, M5 Ultra), live SGX MMIO topology discovery, DT OPP loading, and lockless GPU clock.
 
 use crate::regs;
 use crate::shim;
@@ -216,14 +216,13 @@ pub(crate) struct MmioProfile {
 
 pub(crate) const MAX_CLASSIC_CLUSTERS: usize = 4;
 
-/// Boot-loader handoff contract for Classic 27.2 (`26B123`) parts whose DT compatible
+/// Boot-loader handoff contract for Classic 27.2 parts whose DT compatible
 /// can also appear under older macOS stub firmware (e.g. 14.x / 26.6.2).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ClassicHandoff {
     pub(crate) property: &'static CStr,
     pub(crate) version: u32,
-    pub(crate) compat: [u32; 3],
-    pub(crate) seg_vas: [u64; 3],
+    pub(crate) compat: [u32; 2],
     pub(crate) seg_flags: [u32; 3],
 }
 
@@ -234,6 +233,10 @@ pub(crate) struct ClassicHandoff {
 pub(crate) struct ClassicLayout {
     pub(crate) root_version: u64,
     pub(crate) handoff: Option<ClassicHandoff>,
+    /// Whether Classic TX channels use the 8-byte inline ring-header layout (`TxLayout::RingHeader`:
+    /// completion at +0x08, 8-byte submit ring header, `RTKIT_DB_DEVCTL_27_2`/`RTKIT_DB_G15S_RECV`).
+    /// Single-cluster Classic GPUs (`T8122` G15G and `T8132` G16G) use `TxLayout::StateBlock`.
+    pub(crate) tx_ring_header: bool,
     /// Physical core slots written at MAIN `c27_main_off(0x0fc0)`; `None` writes `opp.count`.
     pub(crate) main_core_slots: Option<u32>,
     /// Voltage lanes the firmware reads per MAIN performance row (1..=4).
@@ -282,6 +285,7 @@ pub(crate) struct ClassicLayout {
 pub(crate) static CLASSIC_LAYOUT_G16G: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G16G_27_2,
     handoff: None,
+    tx_ring_header: false,
     main_core_slots: None,
     voltage_lanes: 1,
     aux_tables: None,
@@ -305,9 +309,46 @@ pub(crate) static CLASSIC_LAYOUT_G16G: ClassicLayout = ClassicLayout {
     fs_uma_ptc: 0x60_0040_0020,
 };
 
+/// G15G (T8122 / M3, single cluster) 27.2 (`26B123`) Classic layout: G15 wire ABI
+/// (`V26B123G15S`) with single-cluster `StateBlock` TX transport (`tx_ring_header = false`),
+/// `apple,m3-handoff-version` v2 handoff validation (`g16/hw.rs::t8122`), single-cluster MAIN
+/// core-slots (`None`), and J613-measured mesh workgroup bound (128).
+pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
+    root_version: crate::abi::ROOT_VER_CLASSIC_G15_27_2,
+    handoff: Some(ClassicHandoff {
+        property: c"apple,m3-handoff-version",
+        version: 2,
+        compat: [27, 2],
+        seg_flags: [0x1, 0x10, 0x0],
+    }),
+    tx_ring_header: false,
+    main_core_slots: None,
+    voltage_lanes: 1,
+    aux_tables: None,
+    power_up_topology: None,
+    globals_tail_shift: 0,
+    power_sensor_mask_shift: 0,
+    power_ctrl_shift: 0,
+    power_temp_shift: 0,
+    power_alloc_bytes: 0x8000,
+    power_skip_tail_ceiling: false,
+    require_power_sampling: false,
+    max_mesh_workgroups: 128,
+    supports_render_scs: true,
+    compute_seeds: 8192,
+    compute_preempt_tail: 0x1b80,
+    compute_ctx_offs: [0, 0x1e400, 0x3c800, 0x3d800],
+    compute_ctx_bytes: 0x40000,
+    compute_pool_words: [0x31cc000, 0x2308000],
+    compute_uma_ptc: 0x132_0040_0020,
+    compute_dupm: 0x2_0000_0001,
+    fs_uma_ptc: 0x9f_0040_0020,
+};
+
 pub(crate) static CLASSIC_LAYOUT_G15S: ClassicLayout = ClassicLayout {
     root_version: crate::abi::ROOT_VER_CLASSIC_G15_27_2,
     handoff: None,
+    tx_ring_header: true,
     main_core_slots: Some(20),
     voltage_lanes: 1,
     aux_tables: None,
@@ -341,14 +382,10 @@ pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
     handoff: Some(ClassicHandoff {
         property: c"apple,g16-handoff-version",
         version: 2,
-        compat: [27, 2, 0],
-        seg_vas: [
-            0xffff_fc00_0000_0000,
-            0xffff_fc00_0006_0000,
-            0xffff_fc00_0018_c000,
-        ],
+        compat: [27, 2],
         seg_flags: [0x1, 0x10, 0x0],
     }),
+    tx_ring_header: true,
     main_core_slots: Some(40),
     voltage_lanes: 4,
     aux_tables: Some([0x1a48, 0x1b90]),
@@ -1046,6 +1083,15 @@ impl ChipSpec {
         }
     }
 
+    /// Whether Classic TX channels use the 8-byte inline ring-header layout
+    /// (`TxLayout::RingHeader`: completion at +0x08, 8-byte producer header before submit ring
+    /// records, `RTKIT_DB_DEVCTL_27_2` init doorbell, `RTKIT_DB_G15S_RECV` receive doorbell).
+    /// Single-cluster Classic GPUs (`T8122` G15G and `T8132` G16G) use `TxLayout::StateBlock`.
+    #[inline]
+    pub(crate) const fn has_classic_ring_header_tx(&self) -> bool {
+        self.classic_layout().tx_ring_header
+    }
+
     #[inline]
     pub(crate) const fn classic_root_version(&self) -> u64 {
         self.classic_layout().root_version
@@ -1157,6 +1203,37 @@ const fn w(
         insts: &[],
     }
 }
+
+/* T8122 (G15G, M3) 26B123 register windows (`G15G_LOADERS` at `slots_26b123()`). */
+static MMIO_G15G_WINS: [MmioWin; 16] = [
+    w(0, 1, true, false, 0x2_d101_4000, 0x04000, 0, 0),
+    w(3, 2, true, false, 0x2_201c_4000, 0x18000, 0x2000000, 0),
+    w(9, 1, true, false, 0x2_d03d_0000, 0x01000, 0, 0),
+    w(10, 1, false, false, 0x2_d03c_0000, 0x02000, 0, 0),
+    w(12, 1, true, false, 0x3_1145_c000, 0x04000, 0, 0),
+    w(14, 1, false, false, 0x2_d028_0000, 0x08000, 0, 0),
+    w(17, 1, true, true, 0x0000_0000, 0x20000, 0, 0),
+    w(31, 1, true, true, 0x00d0_4000, 0x08000, 0, 0x00d0_4000),
+    w(32, 1, true, true, 0x00d0_d000, 0x01000, 0, 0x00d0_d000),
+    w(33, 1, true, true, 0x00d5_0000, 0x08000, 0, 0x00d5_0000),
+    w(34, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
+    w(36, 1, true, true, 0x00d4_0000, 0x04000, 0, 0x00d4_0000),
+    w(37, 1, true, true, 0x00d6_0000, 0x08000, 0, 0x00d6_0000),
+    w(40, 1, true, true, 0x00e0_0000, 0x04000, 0, 0x00e0_0000),
+    w(44, 1, true, true, 0x00e0_8000, 0x08000, 0, 0),
+    w(45, 1, true, true, 0x00e1_c000, 0x04000, 0, 0x00e1_c000),
+];
+static MMIO_PROFILE_G15G: MmioProfile = MmioProfile {
+    windows: &MMIO_G15G_WINS,
+    max_slots: 60,
+    force_rw_pte: false,
+    empty_rw_mask: (1u64 << 2)
+        | (7u64 << 5)
+        | (1u64 << 35)
+        | (3u64 << 38)
+        | (3u64 << 42)
+        | (7u64 << 46),
+};
 
 static MMIO_G15X_WINS: [MmioWin; 23] = [
     w(0, 1, true, false, 0x3_5101_4000, 0x04000, 0, 0),
@@ -1653,7 +1730,23 @@ const CHIP_F_M5_COMMON: u32 = CHIP_F_DUAL_ASC
     | CHIP_F_RENDER_ATTACHMENTS
     | CHIP_F_NONZERO_ASID_GEN;
 
-pub(crate) static CHIPS: [ChipSpec; 9] = [
+pub(crate) static CHIPS: [ChipSpec; 10] = [
+    classic_42(
+        "Apple G15G (M3)",
+        0x8122,
+        15,
+        'G',
+        100,
+        ClassicWireAbi::G15,
+        HostBlockMode::Standard13,
+        /* Stock TILE_BUFFER_32K (g16/hw.rs:860). */
+        32768,
+        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_SOFT_FAULTS_DEFAULT,
+        CLASSIC_VM_COMPUTE_PIPES as u8,
+        0x02_9000_0000,
+        &MMIO_PROFILE_G15G,
+        &CLASSIC_LAYOUT_G15G,
+    ),
     classic_42(
         "Apple G15S (M3 Pro)",
         0x6030,
@@ -1906,7 +1999,7 @@ const _: () = {
         if let Some(b) = c.m5 {
             assert!(c.has_flag(CHIP_F_PAGE_TLBI) == b.page_tlbi);
         }
-        /* Classic (G15S/G15C/G16G), T6040/T6041 (G16S/G16C) and M5 use 100% feed floor; G17P uses 50%. */
+        /* Classic (G15G/G15S/G15C/G16G), T6040/T6041 (G16S/G16C) and M5 use 100% feed floor; G17P uses 50%. */
         let g17p = c.gpu_gen == 17 && c.gpu_variant == 'P' as u32;
         assert!(c.feed_floor_pct == if g17p { 50 } else { 100 });
         assert!(matches!(c.gpu_bound_rx_util_min, Some(256)) == g17p);
@@ -2220,12 +2313,12 @@ impl T6040Calibration {
         }
 
         let clusters = topo.num_clusters_total as usize;
-        let (version_prop, max_power_ceiling) = match clusters {
+        let (legacy_version_prop, max_power_ceiling) = match clusters {
             2 => (c"apple,t6040-handoff-version", 200_000u32),
             4 => (c"apple,t6041-handoff-version", 250_000u32),
             _ => return Err(EINVAL),
         };
-        if read(dev, version_prop)? != [2] {
+        if crate::abi::read_handoff_version(dev, legacy_version_prop) != Some(2) {
             return Err(EINVAL);
         }
         let core_mask: u64 = match clusters {

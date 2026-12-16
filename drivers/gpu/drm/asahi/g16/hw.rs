@@ -1231,9 +1231,10 @@ pub(crate) const FW_26B123: FwLayout = FwLayout {
 
 impl Config {
     /// Select one device-wide client map before any persistent PB records are allocated.
-    /// Even a partially fused T6031 uses the same map. Production keeps scratch disabled.
+    /// Four-cluster chips (e.g. G15C) use the wider render SCS window when render scratch is
+    /// enabled; even partially fused parts share the same map.
     pub(crate) const fn wide_render_scs(&self) -> bool {
-        self.supports_render_scs && self.chip_id == 0x6031
+        self.supports_render_scs && self.num_clusters >= 4
     }
 }
 
