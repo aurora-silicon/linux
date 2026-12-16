@@ -6506,14 +6506,14 @@ impl Firmware {
         };
         let writes = guard.evaluate(cap_mw, status_mw, rc_mw);
         if let Some((target_mw, reason)) = writes.status_target {
-            // SAFETY: offsets `[0x150, 0x154, 0x16c]` lie inside WC M5 `status_config`.
+            // Firmware may already be sampling an enabled target. Drain the reason first,
+            // then the target, even when the enable word stays set across a cap update.
+            // SAFETY: all three words are within the write-combined status configuration.
             unsafe {
-                core::ptr::write_volatile(sc.add(target_off).cast::<u32>(), target_mw.to_le());
                 core::ptr::write_volatile(sc.add(reason_off).cast::<u32>(), reason.to_le());
-            }
-            shim::dsb_sy();
-            // SAFETY: publish target/reason before asserting enable.
-            unsafe {
+                shim::dsb_sy();
+                core::ptr::write_volatile(sc.add(target_off).cast::<u32>(), target_mw.to_le());
+                shim::dsb_sy();
                 core::ptr::write_volatile(sc.add(enable_off).cast::<u32>(), 1u32.to_le());
             }
             shim::dsb_sy();
