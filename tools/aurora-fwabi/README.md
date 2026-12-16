@@ -89,6 +89,10 @@ that must fail.
   default only. It cannot verify a live `active-mcc-bit-vector`. The M1
   Pro/Max/Ultra class (G13X) carries the same SGX-relative slots as the M1
   (G13G); its chips get facts with its 27.2 table.
+  For the G17P common graph, both GPU drivers must place the nine
+  SGX-relative windows at the same slots, offsets and sizes as the 27.2
+  facts. The zero-offset window is included. This check excludes fixed
+  physical addresses, host-placed windows and access flags.
 
 - `gpu-cluster-check.py`: the `clusters` entry of
   `drivers/gpu/drm/asahi/gpu-fw-facts.json` (the objects of the two shared
