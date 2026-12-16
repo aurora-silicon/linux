@@ -9493,6 +9493,21 @@ mod tests {
     }
 
     #[test]
+    fn test_tier3_fw_private_pte_policy() {
+        let priv_pte = v27_2_rt::tier3_fw_pte(v27_2_rt::Tier3FwPteKind::Private);
+        let shared_pte = v27_2_rt::tier3_fw_pte(v27_2_rt::Tier3FwPteKind::Shared);
+        eqs!(
+            priv_pte => uat::PTE_FW_CACHED_RW,
+            shared_pte => uat::PTE_FW_SHARED_RW
+        );
+        /* Private firmware structures must be ASC-cached (attr index 0) so ARM64
+         * atomics on controller/private state do not fault with DFSC 0x35. */
+        assert_ne!(priv_pte, shared_pte);
+        eqs!((priv_pte >> 2) & 0x7 => 0);
+        eqs!((shared_pte >> 2) & 0x7 => 2);
+    }
+
+    #[test]
     fn test_t6041_m4max_v26b123_and_4cluster_features() {
         let spec = ok!(chip::lookup_by_id(0x6041));
         eqs!(
