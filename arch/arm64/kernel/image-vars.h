@@ -73,7 +73,7 @@ PI_EXPORT_SYM(__initdata_begin);
 PI_EXPORT_SYM(__initdata_end);
 PI_EXPORT_SYM(_data);
 
-#ifdef CONFIG_KVM
+#ifdef CONFIG_KVM_ARM_NVHE
 
 /*
  * KVM nVHE code has its own symbol namespace prefixed with __kvm_nvhe_, to
@@ -149,7 +149,7 @@ KVM_NVHE_ALIAS(__hyp_event_ids_end);
 /* pKVM static key */
 KVM_NVHE_ALIAS(kvm_protected_mode_initialized);
 
-#endif /* CONFIG_KVM */
+#endif /* CONFIG_KVM_ARM_NVHE */
 
 #ifdef CONFIG_EFI_ZBOOT
 _kernel_codesize = ABSOLUTE(__inittext_end - _text);

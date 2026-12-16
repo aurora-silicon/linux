@@ -22,7 +22,7 @@ DECLARE_PER_CPU(struct kvm_nvhe_init_params, kvm_init_params);
  * encoding, but with the SYS_ prefix, as defined in asm/sysreg.h.
  */
 
-#if defined(__KVM_VHE_HYPERVISOR__)
+#if defined(__KVM_VHE_HYPERVISOR__) || defined(CONFIG_KVM_ARM_VHE_ONLY)
 
 #define read_sysreg_el0(r)	read_sysreg_s(r##_EL02)
 #define write_sysreg_el0(v,r)	write_sysreg_s(v, r##_EL02)

@@ -177,6 +177,7 @@ extern void *__vhe_undefined_symbol;
 
 #else
 
+#ifdef CONFIG_KVM_ARM_NVHE
 /*
  * BIG FAT WARNINGS:
  *
@@ -199,6 +200,11 @@ extern void *__vhe_undefined_symbol;
 #define per_cpu_ptr_hyp_sym(sym, cpu)	(is_kernel_in_hyp_mode()	\
 					   ? per_cpu_ptr(&sym, cpu)	\
 					   : per_cpu_ptr_nvhe_sym(sym, cpu))
+#else
+#define CHOOSE_HYP_SYM(sym)		CHOOSE_VHE_SYM(sym)
+#define this_cpu_ptr_hyp_sym(sym)	this_cpu_ptr(&(sym))
+#define per_cpu_ptr_hyp_sym(sym, cpu)	per_cpu_ptr(&(sym), cpu)
+#endif
 
 #define CHOOSE_VHE_SYM(sym)	sym
 #define CHOOSE_NVHE_SYM(sym)	kvm_nvhe_sym(sym)
