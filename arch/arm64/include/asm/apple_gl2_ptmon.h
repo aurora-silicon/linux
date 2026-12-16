@@ -536,6 +536,7 @@ struct apple_gl2_pgtable_stats {
 	u64 revoke_exec_pages;
 	u64 patch_exec_calls;
 	u64 patch_exec_words;
+	u64 nx_skipped_patches;
 };
 
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG

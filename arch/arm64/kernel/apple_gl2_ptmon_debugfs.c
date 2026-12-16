@@ -505,6 +505,7 @@ static int ptmon_pgtable_stats_show(struct seq_file *m, void *v)
 		   s.revoke_exec_calls, s.revoke_exec_pages);
 	seq_printf(m, "patch_exec_calls: %llu (words=%llu)\n",
 		   s.patch_exec_calls, s.patch_exec_words);
+	seq_printf(m, "nx_skipped_patches: %llu\n", s.nx_skipped_patches);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(ptmon_pgtable_stats);

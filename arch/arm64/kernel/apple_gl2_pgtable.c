@@ -1057,10 +1057,46 @@ static int ptmon_approve_exec_run(phys_addr_t start_pa, u64 pages)
 
 /* --- arm64_text_protect_ops callbacks --- */
 
+static inline bool notrace ptmon_span_in_section(unsigned long addr, size_t len,
+						 const void *start,
+						 const void *end)
+{
+	unsigned long s = (unsigned long)start;
+	unsigned long e = (unsigned long)end;
+
+	return addr >= s && len <= e - s && addr - s <= (e - s) - len;
+}
+
+/*
+ * Sections marked non-executable before ADOPT (.unmediated.text, .hyp.text,
+ * .cpuinit.text, .init.boot.text) remain ORDINARY frames and can never execute
+ * again under full mode. Runtime code patchers (alternatives, jump labels,
+ * static calls) may still visit sites inside them; skip those dead sites
+ * cleanly instead of asking GL2_PT_OP_PATCH_EXEC to patch non-executable data.
+ */
+static bool notrace __kprobes ptmon_range_in_pre_adopt_nx(unsigned long addr,
+							  size_t len)
+{
+	return ptmon_span_in_section(addr, len, __unmediated_text_start,
+				     __unmediated_text_end) ||
+	       ptmon_span_in_section(addr, len, __hyp_text_start,
+				     __hyp_text_end) ||
+	       ptmon_span_in_section(addr, len, __cpuinit_text_start,
+				     __cpuinit_text_end) ||
+	       ptmon_span_in_section(addr, len, __init_boot_text_start,
+				     __init_boot_text_end);
+}
+
 static int notrace __kprobes ptmon_tp_write_insn(void *addr, u32 insn)
 {
 	if (unlikely(!READ_ONCE(ptmon_full_adopted)))
 		return 0;
+
+	if (unlikely(ptmon_range_in_pre_adopt_nx((unsigned long)addr,
+						 sizeof(u32)))) {
+		raw_cpu_inc(ptmon_pg_stats.nx_skipped_patches);
+		return ARM64_TEXT_PROTECT_HANDLED;
+	}
 
 	return ptmon_patch_exec_call((u64)addr, (u64)insn, 1, 0);
 }
@@ -1069,6 +1105,12 @@ static int notrace __kprobes ptmon_tp_write_literal_u64(void *addr, u64 val)
 {
 	if (unlikely(!READ_ONCE(ptmon_full_adopted)))
 		return 0;
+
+	if (unlikely(ptmon_range_in_pre_adopt_nx((unsigned long)addr,
+						 sizeof(u64)))) {
+		raw_cpu_inc(ptmon_pg_stats.nx_skipped_patches);
+		return ARM64_TEXT_PROTECT_HANDLED;
+	}
 
 	return ptmon_patch_exec_call((u64)addr, val, 2,
 				     GL2_PT_PATCH_F_LITERAL64);
@@ -1086,6 +1128,10 @@ static int notrace __kprobes ptmon_tp_copy_insn(void *dst, const void *src,
 		return ARM64_TEXT_PROTECT_HANDLED;
 	if (!IS_ALIGNED(cur_dst, 4) || !IS_ALIGNED(len, 4))
 		return -EINVAL;
+	if (unlikely(ptmon_range_in_pre_adopt_nx(cur_dst, len))) {
+		raw_cpu_inc(ptmon_pg_stats.nx_skipped_patches);
+		return ARM64_TEXT_PROTECT_HANDLED;
+	}
 
 	while (len) {
 		size_t page_rem = PAGE_SIZE - (cur_dst & ~PAGE_MASK);
@@ -1139,6 +1185,10 @@ static int notrace __kprobes ptmon_tp_set_insn(void *dst, u32 insn, size_t len)
 		return ARM64_TEXT_PROTECT_HANDLED;
 	if (!IS_ALIGNED(cur_dst, 4) || !IS_ALIGNED(len, 4))
 		return -EINVAL;
+	if (unlikely(ptmon_range_in_pre_adopt_nx(cur_dst, len))) {
+		raw_cpu_inc(ptmon_pg_stats.nx_skipped_patches);
+		return ARM64_TEXT_PROTECT_HANDLED;
+	}
 
 	while (len) {
 		size_t page_rem = PAGE_SIZE - (cur_dst & ~PAGE_MASK);
@@ -1317,21 +1367,9 @@ struct ptmon_fix_ro_ctx {
 	unsigned long nx_pages_marked;
 };
 
-static bool __ptmon_init ptmon_va_in_range(unsigned long va,
-					   const void *start, const void *end)
-{
-	return va >= (unsigned long)start && va < (unsigned long)end;
-}
-
 static bool __ptmon_init ptmon_va_in_pre_adopt_nx(unsigned long va)
 {
-	return ptmon_va_in_range(va, __unmediated_text_start,
-				 __unmediated_text_end) ||
-	       ptmon_va_in_range(va, __hyp_text_start, __hyp_text_end) ||
-	       ptmon_va_in_range(va, __cpuinit_text_start,
-				 __cpuinit_text_end) ||
-	       ptmon_va_in_range(va, __init_boot_text_start,
-				 __init_boot_text_end);
+	return ptmon_range_in_pre_adopt_nx(va, 1);
 }
 
 /*
@@ -2418,6 +2456,7 @@ void apple_gl2_pgtable_read_stats(struct apple_gl2_pgtable_stats *total)
 		total->revoke_exec_pages += READ_ONCE(s->revoke_exec_pages);
 		total->patch_exec_calls += READ_ONCE(s->patch_exec_calls);
 		total->patch_exec_words += READ_ONCE(s->patch_exec_words);
+		total->nx_skipped_patches += READ_ONCE(s->nx_skipped_patches);
 	}
 }
 
