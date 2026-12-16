@@ -20,8 +20,53 @@
 #include <asm/kvm_arm.h>
 #include <asm/kvm_pgtable.h>
 #include <asm/sysreg.h>
+#include <asm/tlbflush.h>
 
 struct kvm_s2_mmu;
+
+/**
+ * enum kvm_hyp_tlb_op - Stage-2 / nested TLB maintenance operations
+ * @KVM_HYP_TLBI_VMID_IPA:     Invalidate stage-2 IPA (inner-shareable) + VMALLE1IS.
+ * @KVM_HYP_TLBI_VMID_IPA_NSH: Invalidate stage-2 IPA (non-shareable) + VMALLE1.
+ * @KVM_HYP_TLBI_VMID_RANGE:   Invalidate stage-2 IPA range (inner-shareable) + VMALLE1IS.
+ * @KVM_HYP_TLBI_VMID:         Invalidate all stage-1&2 entries for VMID (VMALLS12E1IS).
+ * @KVM_HYP_TLBI_CPU_CONTEXT:  Invalidate local stage-1 TLB (VMALLE1) + IC IALLU.
+ * @KVM_HYP_TLBI_S1E2:         Emulate nested guest S1E2 TLBI by @sys_encoding.
+ */
+enum kvm_hyp_tlb_op {
+	KVM_HYP_TLBI_VMID_IPA,
+	KVM_HYP_TLBI_VMID_IPA_NSH,
+	KVM_HYP_TLBI_VMID_RANGE,
+	KVM_HYP_TLBI_VMID,
+	KVM_HYP_TLBI_CPU_CONTEXT,
+	KVM_HYP_TLBI_S1E2,
+};
+
+/**
+ * struct kvm_hyp_tlb_req - Parameters for a mediated VMID-switched TLBI sequence
+ * @op:            TLB maintenance operation to perform.
+ * @vtcr:          Stage-2 VTCR_EL2 value to install for the operation.
+ * @vttbr:         Stage-2 VTTBR_EL2 value to install for the operation.
+ * @restore_vtcr:  Previous VTCR_EL2 to restore when @restore_s2 is true.
+ * @restore_vttbr: Previous VTTBR_EL2 to restore when @restore_s2 is true.
+ * @restore_s2:    True to restore (@restore_vtcr, @restore_vttbr) on exit.
+ * @addr:          IPA or VA operand (depending on @op).
+ * @pages:         Number of PAGE_SIZE pages (for KVM_HYP_TLBI_VMID_RANGE).
+ * @level:         Translation level hint (for IPA invalidations).
+ * @sys_encoding:  Encoded TLBI instruction (for KVM_HYP_TLBI_S1E2).
+ */
+struct kvm_hyp_tlb_req {
+	enum kvm_hyp_tlb_op	op;
+	u64			vtcr;
+	u64			vttbr;
+	u64			restore_vtcr;
+	u64			restore_vttbr;
+	bool			restore_s2;
+	u64			addr;
+	unsigned long		pages;
+	int			level;
+	u64			sys_encoding;
+};
 
 /**
  * struct kvm_hyp_mon_ops - Backend operations for VHE EL2 KVM mediation
@@ -57,6 +102,13 @@ struct kvm_s2_mmu;
  * @leave_guest:    Restore host EL2 control state (@hcr, and @hcrx when
  *                  @set_hcrx is true). KVM passes @hcr == HCR_HOST_VHE_FLAGS
  *                  (E2H=1, TGE=1, VM=0, TIDCP=0) and the boot host HCRX_EL2.
+ * @tlb_exec:       Temporarily install the target stage-2 context and clear
+ *                  HCR_EL2.TGE (noting that KVM's in-kernel sequence clears
+ *                  TGE from HCR_HOST_VHE_FLAGS with VM=0 and TIDCP=0 since
+ *                  no guest executes during TLBI), execute the TLB/IC
+ *                  maintenance described by @req, and restore
+ *                  HCR_HOST_VHE_FLAGS (and previous stage-2 context if
+ *                  requested), all in one call.
  * @write_por_el0:  Program POR_EL0 to @val when FEAT_S1POE is present.
  *                  Whether EL2 writes to POR_EL0 are blocked by a given
  *                  platform monitor is currently unknown on hardware without
@@ -83,8 +135,133 @@ struct kvm_hyp_mon_ops {
 	void (*load_stage2)(u64 vtcr, u64 vttbr);
 	void (*enter_guest)(u64 hcr, u64 hcrx, bool set_hcrx);
 	void (*leave_guest)(u64 hcr, u64 hcrx, bool set_hcrx);
+	int (*tlb_exec)(const struct kvm_hyp_tlb_req *req);
 	void (*write_por_el0)(u64 val);
 };
+
+static inline int kvm_hyp_tlbi_s1e2_op(u64 va, u64 sys_encoding)
+{
+	int ret = 0;
+
+	switch (sys_encoding) {
+	case OP_TLBI_ALLE2:
+	case OP_TLBI_ALLE2IS:
+	case OP_TLBI_ALLE2OS:
+	case OP_TLBI_VMALLE1:
+	case OP_TLBI_VMALLE1IS:
+	case OP_TLBI_VMALLE1OS:
+	case OP_TLBI_ALLE2NXS:
+	case OP_TLBI_ALLE2ISNXS:
+	case OP_TLBI_ALLE2OSNXS:
+	case OP_TLBI_VMALLE1NXS:
+	case OP_TLBI_VMALLE1ISNXS:
+	case OP_TLBI_VMALLE1OSNXS:
+		__tlbi(vmalle1is);
+		break;
+	case OP_TLBI_VAE2:
+	case OP_TLBI_VAE2IS:
+	case OP_TLBI_VAE2OS:
+	case OP_TLBI_VAE1:
+	case OP_TLBI_VAE1IS:
+	case OP_TLBI_VAE1OS:
+	case OP_TLBI_VAE2NXS:
+	case OP_TLBI_VAE2ISNXS:
+	case OP_TLBI_VAE2OSNXS:
+	case OP_TLBI_VAE1NXS:
+	case OP_TLBI_VAE1ISNXS:
+	case OP_TLBI_VAE1OSNXS:
+		__tlbi(vae1is, va);
+		break;
+	case OP_TLBI_VALE2:
+	case OP_TLBI_VALE2IS:
+	case OP_TLBI_VALE2OS:
+	case OP_TLBI_VALE1:
+	case OP_TLBI_VALE1IS:
+	case OP_TLBI_VALE1OS:
+	case OP_TLBI_VALE2NXS:
+	case OP_TLBI_VALE2ISNXS:
+	case OP_TLBI_VALE2OSNXS:
+	case OP_TLBI_VALE1NXS:
+	case OP_TLBI_VALE1ISNXS:
+	case OP_TLBI_VALE1OSNXS:
+		__tlbi(vale1is, va);
+		break;
+	case OP_TLBI_ASIDE1:
+	case OP_TLBI_ASIDE1IS:
+	case OP_TLBI_ASIDE1OS:
+	case OP_TLBI_ASIDE1NXS:
+	case OP_TLBI_ASIDE1ISNXS:
+	case OP_TLBI_ASIDE1OSNXS:
+		__tlbi(aside1is, va);
+		break;
+	case OP_TLBI_VAAE1:
+	case OP_TLBI_VAAE1IS:
+	case OP_TLBI_VAAE1OS:
+	case OP_TLBI_VAAE1NXS:
+	case OP_TLBI_VAAE1ISNXS:
+	case OP_TLBI_VAAE1OSNXS:
+		__tlbi(vaae1is, va);
+		break;
+	case OP_TLBI_VAALE1:
+	case OP_TLBI_VAALE1IS:
+	case OP_TLBI_VAALE1OS:
+	case OP_TLBI_VAALE1NXS:
+	case OP_TLBI_VAALE1ISNXS:
+	case OP_TLBI_VAALE1OSNXS:
+		__tlbi(vaale1is, va);
+		break;
+	case OP_TLBI_RVAE2:
+	case OP_TLBI_RVAE2IS:
+	case OP_TLBI_RVAE2OS:
+	case OP_TLBI_RVAE1:
+	case OP_TLBI_RVAE1IS:
+	case OP_TLBI_RVAE1OS:
+	case OP_TLBI_RVAE2NXS:
+	case OP_TLBI_RVAE2ISNXS:
+	case OP_TLBI_RVAE2OSNXS:
+	case OP_TLBI_RVAE1NXS:
+	case OP_TLBI_RVAE1ISNXS:
+	case OP_TLBI_RVAE1OSNXS:
+		__tlbi(rvae1is, va);
+		break;
+	case OP_TLBI_RVALE2:
+	case OP_TLBI_RVALE2IS:
+	case OP_TLBI_RVALE2OS:
+	case OP_TLBI_RVALE1:
+	case OP_TLBI_RVALE1IS:
+	case OP_TLBI_RVALE1OS:
+	case OP_TLBI_RVALE2NXS:
+	case OP_TLBI_RVALE2ISNXS:
+	case OP_TLBI_RVALE2OSNXS:
+	case OP_TLBI_RVALE1NXS:
+	case OP_TLBI_RVALE1ISNXS:
+	case OP_TLBI_RVALE1OSNXS:
+		__tlbi(rvale1is, va);
+		break;
+	case OP_TLBI_RVAAE1:
+	case OP_TLBI_RVAAE1IS:
+	case OP_TLBI_RVAAE1OS:
+	case OP_TLBI_RVAAE1NXS:
+	case OP_TLBI_RVAAE1ISNXS:
+	case OP_TLBI_RVAAE1OSNXS:
+		__tlbi(rvaae1is, va);
+		break;
+	case OP_TLBI_RVAALE1:
+	case OP_TLBI_RVAALE1IS:
+	case OP_TLBI_RVAALE1OS:
+	case OP_TLBI_RVAALE1NXS:
+	case OP_TLBI_RVAALE1ISNXS:
+	case OP_TLBI_RVAALE1OSNXS:
+		__tlbi(rvaale1is, va);
+		break;
+	default:
+		ret = -EINVAL;
+	}
+	__tlbi_sync_s1ish_hyp();
+	isb();
+
+	return ret;
+}
 
 #if defined(CONFIG_KVM_ARM_HYP_MEDIATION) && !defined(__KVM_NVHE_HYPERVISOR__)
 
@@ -198,6 +375,7 @@ static __always_inline void kvm_hyp_mon_s2_make_pte(kvm_pte_t *ptep,
 void kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr);
 void kvm_hyp_mon_enter_guest(u64 hcr, u64 hcrx, bool set_hcrx);
 void kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx, bool set_hcrx);
+int kvm_hyp_mon_tlb_exec(const struct kvm_hyp_tlb_req *req);
 void kvm_hyp_mon_write_por_el0(u64 val);
 
 #else /* !CONFIG_KVM_ARM_HYP_MEDIATION || __KVM_NVHE_HYPERVISOR__ */
@@ -296,6 +474,68 @@ static __always_inline void kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx,
 	if (set_hcrx)
 		write_sysreg_s(hcrx, SYS_HCRX_EL2);
 	write_sysreg_hcr(hcr);
+}
+
+static __always_inline int kvm_hyp_mon_tlb_exec(const struct kvm_hyp_tlb_req *req)
+{
+	int ret = 0;
+	u64 val;
+
+	kvm_hyp_mon_load_stage2(req->vtcr, req->vttbr);
+	val = read_sysreg(hcr_el2);
+	val &= ~HCR_TGE;
+	write_sysreg_hcr(val);
+	isb();
+
+	switch (req->op) {
+	case KVM_HYP_TLBI_VMID_IPA:
+		__tlbi_level(ipas2e1is, req->addr, req->level);
+		dsb(ish);
+		__tlbi(vmalle1is);
+		__tlbi_sync_s1ish_hyp();
+		isb();
+		break;
+	case KVM_HYP_TLBI_VMID_IPA_NSH:
+		__tlbi_level(ipas2e1, req->addr, req->level);
+		dsb(nsh);
+		__tlbi(vmalle1);
+		dsb(nsh);
+		isb();
+		break;
+	case KVM_HYP_TLBI_VMID_RANGE:
+		__flush_s2_tlb_range_op(ipas2e1is, req->addr, req->pages,
+					PAGE_SIZE, TLBI_TTL_UNKNOWN);
+		dsb(ish);
+		__tlbi(vmalle1is);
+		__tlbi_sync_s1ish_hyp();
+		isb();
+		break;
+	case KVM_HYP_TLBI_VMID:
+		__tlbi(vmalls12e1is);
+		__tlbi_sync_s1ish_hyp();
+		isb();
+		break;
+	case KVM_HYP_TLBI_CPU_CONTEXT:
+		__tlbi(vmalle1);
+		asm volatile("ic iallu");
+		dsb(nsh);
+		isb();
+		break;
+	case KVM_HYP_TLBI_S1E2:
+		ret = kvm_hyp_tlbi_s1e2_op(req->addr, req->sys_encoding);
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
+
+	write_sysreg_hcr(HCR_HOST_VHE_FLAGS);
+	isb();
+
+	if (req->restore_s2)
+		kvm_hyp_mon_load_stage2(req->restore_vtcr, req->restore_vttbr);
+
+	return ret;
 }
 
 static __always_inline void kvm_hyp_mon_write_por_el0(u64 val)

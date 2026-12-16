@@ -22,6 +22,7 @@
 #include <asm/kvm_mmu.h>
 #include <asm/kvm_pgtable.h>
 #include <asm/sysreg.h>
+#include <asm/tlbflush.h>
 
 DEFINE_STATIC_KEY_FALSE(kvm_hyp_mon_enabled);
 
@@ -219,6 +220,74 @@ void kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx, bool set_hcrx)
 	write_sysreg_hcr(hcr);
 }
 NOKPROBE_SYMBOL(kvm_hyp_mon_leave_guest);
+
+int kvm_hyp_mon_tlb_exec(const struct kvm_hyp_tlb_req *req)
+{
+	int ret = 0;
+	u64 val;
+
+	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
+		if (kvm_hyp_mon_ops->tlb_exec)
+			return kvm_hyp_mon_ops->tlb_exec(req);
+	}
+
+	__direct_load_stage2(req->vtcr, req->vttbr);
+	val = read_sysreg(hcr_el2);
+	val &= ~HCR_TGE;
+	write_sysreg_hcr(val);
+	isb();
+
+	switch (req->op) {
+	case KVM_HYP_TLBI_VMID_IPA:
+		__tlbi_level(ipas2e1is, req->addr, req->level);
+		dsb(ish);
+		__tlbi(vmalle1is);
+		__tlbi_sync_s1ish_hyp();
+		isb();
+		break;
+	case KVM_HYP_TLBI_VMID_IPA_NSH:
+		__tlbi_level(ipas2e1, req->addr, req->level);
+		dsb(nsh);
+		__tlbi(vmalle1);
+		dsb(nsh);
+		isb();
+		break;
+	case KVM_HYP_TLBI_VMID_RANGE:
+		__flush_s2_tlb_range_op(ipas2e1is, req->addr, req->pages,
+					PAGE_SIZE, TLBI_TTL_UNKNOWN);
+		dsb(ish);
+		__tlbi(vmalle1is);
+		__tlbi_sync_s1ish_hyp();
+		isb();
+		break;
+	case KVM_HYP_TLBI_VMID:
+		__tlbi(vmalls12e1is);
+		__tlbi_sync_s1ish_hyp();
+		isb();
+		break;
+	case KVM_HYP_TLBI_CPU_CONTEXT:
+		__tlbi(vmalle1);
+		asm volatile("ic iallu");
+		dsb(nsh);
+		isb();
+		break;
+	case KVM_HYP_TLBI_S1E2:
+		ret = kvm_hyp_tlbi_s1e2_op(req->addr, req->sys_encoding);
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
+
+	write_sysreg_hcr(HCR_HOST_VHE_FLAGS);
+	isb();
+
+	if (req->restore_s2)
+		__direct_load_stage2(req->restore_vtcr, req->restore_vttbr);
+
+	return ret;
+}
+NOKPROBE_SYMBOL(kvm_hyp_mon_tlb_exec);
 
 void kvm_hyp_mon_write_por_el0(u64 val)
 {
