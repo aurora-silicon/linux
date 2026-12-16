@@ -40,6 +40,13 @@ bool arm64_vmsa_has_cap(unsigned long cap)
 	return ops && (ops->caps & cap) == cap;
 }
 
+unsigned int __arm64_vmsa_reserved_asid(void)
+{
+	const struct arm64_vmsa_ops *ops = READ_ONCE(vmsa_ops);
+
+	return ops ? ops->reserved_asid : 0;
+}
+
 /**
  * arm64_vmsa_prepare_cpu_boot() - Populate and submit secondary CPU VMSA state
  * @cpu: Logical CPU number being brought online.
@@ -374,6 +381,9 @@ int arm64_vmsa_ops_register(const struct arm64_vmsa_ops *ops)
 	smp_wmb();
 	static_branch_enable(&arm64_vmsa_ops_active);
 
+	if (ops->reserved_asid)
+		arm64_asid_sync_reserved();
+
 	if (ops->caps & ARM64_VMSA_CAP_NO_USER_CNP) {
 		static_branch_enable(&arm64_vmsa_no_user_cnp);
 		if (system_supports_cnp())
@@ -402,6 +412,7 @@ out:
 void arm64_vmsa_ops_unregister(const struct arm64_vmsa_ops *ops)
 {
 	bool had_no_user_cnp;
+	bool had_reserved_asid;
 
 	mutex_lock(&vmsa_ops_lock);
 	if (vmsa_ops != ops) {
@@ -410,6 +421,7 @@ void arm64_vmsa_ops_unregister(const struct arm64_vmsa_ops *ops)
 	}
 
 	had_no_user_cnp = !!(ops->caps & ARM64_VMSA_CAP_NO_USER_CNP);
+	had_reserved_asid = !!ops->reserved_asid;
 	if (had_no_user_cnp) {
 		static_branch_disable(&arm64_vmsa_no_user_cnp);
 		if (system_supports_cnp())
@@ -421,6 +433,9 @@ void arm64_vmsa_ops_unregister(const struct arm64_vmsa_ops *ops)
 	WRITE_ONCE(arm64_vmsa_exit_clear_enia_hook, NULL);
 	WRITE_ONCE(vmsa_ops, NULL);
 	mutex_unlock(&vmsa_ops_lock);
+
+	if (had_reserved_asid)
+		arm64_asid_sync_reserved();
 
 	synchronize_rcu();
 	kick_all_cpus_sync();

@@ -119,6 +119,9 @@ struct arm64_vmsa_cpu_init {
  * @exit_sctlr_clear_enia: Optional assembly-safe callback invoked from the
  *	cold PAC-disabled path of kernel_exit 0 to clear SCTLR_EL1.EnIA.
  *	Same ABI constraints as @entry_sctlr_set_enia.
+ * @reserved_asid: Optional non-zero hardware ASID reserved for the backend
+ *	(0 if none). The ASID allocator will never hand out this ASID (or
+ *	either half of its KPTI pair when KPTI is active).
  * @cpu_boot_prepare: Optional callback invoked from __cpu_up() before booting
  *	secondary @cpu when the privileged layer establishes the CPU's VMSA
  *	state before handing control to @init->entry_va.
@@ -134,6 +137,7 @@ struct arm64_vmsa_cpu_init {
  */
 struct arm64_vmsa_ops {
 	unsigned long caps;
+	u16 reserved_asid;
 	void (*switch_user_root)(phys_addr_t pgd_phys, unsigned long asid,
 				 bool cnp);
 	void (*switch_user_root_tcr)(phys_addr_t pgd_phys, unsigned long asid,
@@ -156,7 +160,9 @@ DECLARE_STATIC_KEY_FALSE(arm64_vmsa_no_user_cnp);
 int arm64_vmsa_ops_register(const struct arm64_vmsa_ops *ops);
 void arm64_vmsa_ops_unregister(const struct arm64_vmsa_ops *ops);
 bool arm64_vmsa_has_cap(unsigned long cap);
+unsigned int __arm64_vmsa_reserved_asid(void);
 int arm64_vmsa_prepare_cpu_boot(unsigned int cpu, struct task_struct *idle);
+void arm64_asid_sync_reserved(void);
 
 asmlinkage void secondary_entry_vmsa_ready(struct task_struct *idle,
 					   unsigned long boot_mode);
@@ -194,6 +200,19 @@ void __arm64_vmsa_mair_clear_set(u64 clear, u64 set);
 static __always_inline bool arm64_vmsa_user_cnp_allowed(void)
 {
 	return !static_branch_unlikely(&arm64_vmsa_no_user_cnp);
+}
+
+/**
+ * arm64_vmsa_reserved_asid() - Return the ASID reserved by the active backend
+ *
+ * Return: Non-zero hardware ASID reserved for the active VMSA backend, or 0
+ * if no backend is active or no ASID is reserved.
+ */
+static __always_inline unsigned int arm64_vmsa_reserved_asid(void)
+{
+	if (static_branch_unlikely(&arm64_vmsa_ops_active))
+		return __arm64_vmsa_reserved_asid();
+	return 0;
 }
 
 /**
@@ -330,6 +349,11 @@ static __always_inline void vmsa_mair_clear_set(u64 clear, u64 set)
 static __always_inline bool arm64_vmsa_has_cap(unsigned long cap)
 {
 	return false;
+}
+
+static __always_inline unsigned int arm64_vmsa_reserved_asid(void)
+{
+	return 0;
 }
 
 static __always_inline int arm64_vmsa_prepare_cpu_boot(unsigned int cpu,

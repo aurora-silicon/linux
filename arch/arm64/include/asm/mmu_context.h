@@ -120,6 +120,10 @@ static inline void cpu_set_mm_tg0(struct mm_struct *mm)
 	if ((tcr & TCR_EL1_TG0_MASK) == tg0)
 		return;
 
+	if (vmsa_try_switch_user_root_tcr(__pa_symbol(reserved_pg_dir), 0,
+					  false, TCR_EL1_TG0_MASK, tg0))
+		return;
+
 	cpu_set_reserved_ttbr0();
 	vmsa_tcr_clear_set(TCR_EL1_TG0_MASK, tg0);
 	isb();
