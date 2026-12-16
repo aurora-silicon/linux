@@ -1446,6 +1446,12 @@ impl StampSlot {
         g.head.wrapping_sub(g.tail)
     }
 
+    /// Pending count and last issued and retired stamps at the same instant.
+    pub(crate) fn flight_snapshot(&self) -> (usize, u64, u64) {
+        let g = self.inner.lock();
+        (g.head.wrapping_sub(g.tail), g.next_stamp, g.retired_stamp)
+    }
+
     pub(crate) fn progress_since(&self) -> Option<u64> {
         let g = self.inner.lock();
         let since = self.progress_ns.load(Ordering::Relaxed);
