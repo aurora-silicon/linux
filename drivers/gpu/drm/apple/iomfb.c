@@ -15,6 +15,7 @@
 #include <linux/delay.h>
 #include <linux/dma-map-ops.h>
 #include <linux/dma-mapping.h>
+#include <linux/firmware.h>
 #include <linux/iommu.h>
 #include <linux/kref.h>
 #include <linux/math64.h>
@@ -1285,7 +1286,7 @@ static void iomfb_v27_sleep_done(struct apple_dcp *dcp, void *out, void *cookie)
 	rpc->status = rpc->any_reply ? 0 :
 		      rpc->output ? (out ? get_unaligned_le32(out + 4) : ~0U) : 0;
 	/* With the sleep's flags the reply's first word is not the state. */
-	if (rpc->output && !rpc->status && !rpc->flags_form) {
+	if (!rpc->any_reply && rpc->output && !rpc->status && !rpc->flags_form) {
 		if (get_unaligned_le32(out) != rpc->power_state)
 			rpc->status = ~0U;
 	}
@@ -1388,6 +1389,8 @@ static bool v27_a442 = true;
 module_param(v27_a442, bool, 0644);
 MODULE_PARM_DESC(v27_a442, "Firmware 27 wake: macOS's out-of-band A442 alongside the plain A484(1)");
 
+static int iomfb_v27_call(struct apple_dcp *dcp, const char *tag, const void *in,
+			  u32 in_len, u32 out_len, bool inout, u8 a442_key);
 static int iomfb_v27_rpc(struct apple_dcp *dcp, bool a500, bool on, bool flags);
 
 int iomfb_v27_sleep_rpc(struct apple_dcp *dcp, bool a500, bool on)
@@ -1401,6 +1404,22 @@ int iomfb_v27_sleep_rpc(struct apple_dcp *dcp, bool a500, bool on)
 int iomfb_v27_sleep_plain(struct apple_dcp *dcp, bool on)
 {
 	return iomfb_v27_rpc(dcp, false, on, false);
+}
+
+static void iomfb_v27_prepare_prc(struct apple_dcp *dcp)
+{
+	struct dcp_apply_property_h17p prop;
+	u32 prop_id, val;
+
+	if (!dcp_v27_prc_poweron_update(dcp, &prop_id, &val))
+		return;
+	prop.property = prop_id;
+	prop.value = val;
+
+	/* Best effort: keep display power-on working if refused. */
+	if (!iomfb_v27_call(dcp, "A352", &prop, sizeof(prop), sizeof(u32),
+			    false, 0) || !val)
+		WRITE_ONCE(dcp->prc_disabled_in_fw, !val);
 }
 
 static int iomfb_v27_rpc(struct apple_dcp *dcp, bool a500, bool on, bool flags)
@@ -1421,6 +1440,8 @@ static int iomfb_v27_rpc(struct apple_dcp *dcp, bool a500, bool on, bool flags)
 	ret = iomfb_v27_tag(dcp->v27_methods, a500 ? "A500" : "A484", method.tag);
 	if (ret)
 		return ret;
+	if (!a500 && on)
+		iomfb_v27_prepare_prc(dcp);
 	rpc = kzalloc_obj(*rpc);
 	if (!rpc)
 		return -ENOMEM;
@@ -1469,9 +1490,6 @@ static int iomfb_v27_rpc(struct apple_dcp *dcp, bool a500, bool on, bool flags)
 	kref_put(&rpc->ref, iomfb_v27_sleep_free);
 	return ret;
 }
-
-static int iomfb_v27_call(struct apple_dcp *dcp, const char *tag, const void *in,
-			  u32 in_len, u32 out_len, bool inout, u8 a442_key);
 
 /* One call of the display stage around a V27 sleep, by tag; any reply is accepted. */
 int iomfb_v27_sleep_call(struct apple_dcp *dcp, const char *tag, const void *in,
@@ -2897,10 +2915,12 @@ static int iomfb_v27_status_show(struct seq_file *s, void *unused)
 	spin_unlock_irqrestore(&dcp->v27_idle_lock, flags);
 	unavailable = READ_ONCE(dcp->v27_idle_unavailable);
 
-	seq_printf(s, "idle_cache=%u state=%u mem=%u host=%u fences=%u registered=%u entries=%llu replays=%llu blm_rem=%u blm_swaps=%llu\n",
+	seq_printf(s, "idle_cache=%u state=%u mem=%u host=%u fences=%u registered=%u entries=%llu replays=%llu blm_rem=%u blm_swaps=%llu prc_cal=%u\n",
 		   dcp_v27_idle_cache_supported(dcp) && !unavailable,
 		   state, mem, uses_host, fences, registered,
-		   entries, replays, blm_rem, blm_swaps);
+		   entries, replays, blm_rem, blm_swaps,
+		   READ_ONCE(dcp->prc_cal_uploaded) &&
+		   !READ_ONCE(dcp->prc_disabled_in_fw));
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(iomfb_v27_status);
@@ -5870,16 +5890,6 @@ bool dcp_edr_live(struct platform_device *pdev)
 #define DCP_IOMFB_BLOCK_COLOR_CURVE	0x34U
 #define DCP_IOMFB_COLOR_CURVE_SIZE	0x290U
 #define DCP_IOMFB_COLOR_CURVE_VERSION	1U
-#define DCP_IOMFB_BLOCK_MAX_DATA	4096U
-
-/* The arguments the IOMFB block get and set calls both start with. */
-struct dcp_iomfb_block_args {
-	__le64 task;
-	__le32 block_type;
-	__le32 block_index;
-	__le64 params[8];
-	__le32 param_count;
-} __packed;
 
 struct dcp_iomfb_get_block_req {
 	struct dcp_iomfb_block_args args;
@@ -5891,17 +5901,8 @@ struct dcp_iomfb_get_block_resp {
 	__le32 status;
 } __packed;
 
-struct dcp_iomfb_set_block_req {
-	struct dcp_iomfb_block_args args;
-	u8 data[DCP_IOMFB_BLOCK_MAX_DATA];
-	__le64 data_size;
-	u8 reserved[16];
-} __packed;
-
 static_assert(sizeof(struct dcp_iomfb_get_block_req) == 0x5c);
 static_assert(sizeof(struct dcp_iomfb_get_block_resp) == 0x1004);
-static_assert(sizeof(struct dcp_iomfb_set_block_req) == 0x106c);
-static_assert(offsetof(struct dcp_iomfb_set_block_req, data_size) == 0x1054);
 
 /*
  * One block call on its own IOMFB transaction, with the references of
@@ -5986,6 +5987,184 @@ static int dcp_block_call(struct apple_dcp *dcp, enum dcpep_method method,
 		memcpy(out, rpc->buf + in_len, out_len);
 	kref_put(&rpc->ref, dcp_block_rpc_free);
 	return ret;
+}
+
+#define DCP_V27_PRC_CAL_FW_PATH		"apple/display/adcl.bin"
+#define DCP_V27_PRC_CAL_MAX_RETRIES	4U
+
+MODULE_FIRMWARE(DCP_V27_PRC_CAL_FW_PATH);
+
+/*
+ * Load panel refresh compensation (PRC) calibration from firmware storage
+ * when present (apple/display/adcl.bin). Returns 0 if calibration is loaded,
+ * -ENOENT if the file is not yet available (e.g. before rootfs switch), or a
+ * negative error on invalid data or allocation failure.
+ */
+int dcp_v27_load_prc_cal(struct apple_dcp *dcp)
+{
+	struct dcp_iomfb_set_block_req *req;
+	const struct firmware *fw = NULL;
+	struct dcp_prc_cal *cal = NULL;
+	int ret;
+
+	if (!dcp_v27_prc_cal_needed(dcp) ||
+	    !dcp->v27_methods[dcpep_v27_set_block_a119].tag[0])
+		return -EOPNOTSUPP;
+
+	mutex_lock(&dcp->prc_cal_lock);
+	if (dcp->prc_cal) {
+		mutex_unlock(&dcp->prc_cal_lock);
+		return 0;
+	}
+	if (dcp->prc_cal_checked_running) {
+		mutex_unlock(&dcp->prc_cal_lock);
+		return -ENOENT;
+	}
+
+	ret = firmware_request_nowarn(&fw, DCP_V27_PRC_CAL_FW_PATH, dcp->dev);
+	if (ret) {
+		mutex_unlock(&dcp->prc_cal_lock);
+		return ret;
+	}
+
+	ret = dcp_prc_cal_parse(fw->data, fw->size, &cal);
+	release_firmware(fw);
+	if (ret) {
+		WRITE_ONCE(dcp->prc_cal_checked_running, true);
+		dev_warn(dcp->dev,
+			 "panel refresh compensation calibration invalid: %d; falling back to disabling compensation\n",
+			 ret);
+		mutex_unlock(&dcp->prc_cal_lock);
+		return ret;
+	}
+
+	req = kzalloc(sizeof(*req), GFP_KERNEL);
+	if (!req) {
+		kvfree(cal);
+		mutex_unlock(&dcp->prc_cal_lock);
+		return -ENOMEM;
+	}
+
+	dcp->prc_start_req = req;
+	WRITE_ONCE(dcp->prc_cal, cal);
+	WRITE_ONCE(dcp->prc_cal_checked_running, true);
+	dev_info(dcp->dev,
+		 "loaded panel refresh compensation calibration (%u temp, %u bl, %u dur, %u pol)\n",
+		 le32_to_cpu(cal->config.temp_cnt),
+		 le32_to_cpu(cal->config.bl_cnt),
+		 le32_to_cpu(cal->config.dur_cnt),
+		 le32_to_cpu(cal->config.polarity_cnt));
+	mutex_unlock(&dcp->prc_cal_lock);
+	return 0;
+}
+
+static void dcp_v27_maybe_schedule_prc_cal_load(struct apple_dcp *dcp)
+{
+	if (unlikely(dcp->prc_cal_work_initialized &&
+		     !READ_ONCE(dcp->prc_cal_checked_running) &&
+		     !READ_ONCE(dcp->prc_cal) &&
+		     dcp_v27_prc_cal_needed(dcp) &&
+		     system_state >= SYSTEM_RUNNING)) {
+		if (!xchg(&dcp->prc_cal_work_scheduled, true))
+			queue_delayed_work(system_long_wq,
+					   &dcp->prc_cal_load_work, 0);
+	}
+}
+
+void dcp_v27_prc_cal_load_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(to_delayed_work(work),
+					     struct apple_dcp,
+					     prc_cal_load_work);
+	int ret;
+
+	ret = dcp_v27_load_prc_cal(dcp);
+	if (!ret) {
+		dcp_v27_upload_prc_cal(dcp);
+		return;
+	}
+
+	/*
+	 * SYSTEM_RUNNING begins before initramfs switches to rootfs, so retry
+	 * with bounded backoff (1s, 2s, 4s, 8s) on -ENOENT before latching.
+	 */
+	if (ret == -ENOENT && dcp->prc_cal_retries < DCP_V27_PRC_CAL_MAX_RETRIES) {
+		unsigned int delay_ms = 1000U << dcp->prc_cal_retries++;
+
+		queue_delayed_work(system_long_wq, &dcp->prc_cal_load_work,
+				   msecs_to_jiffies(delay_ms));
+		return;
+	}
+	WRITE_ONCE(dcp->prc_cal_checked_running, true);
+}
+
+/*
+ * Synchronously upload the parsed PRC table config and LUTs through A119
+ * (set_block). Uses a private request buffer so dcp->prc_start_req remains
+ * exclusive to the serialized iomfb_template_start() chain.
+ */
+int dcp_v27_upload_prc_cal(struct apple_dcp *dcp)
+{
+	struct dcp_iomfb_set_block_req *req __free(kfree) = NULL;
+	const struct dcp_prc_cal *cal;
+	__le32 status;
+	int ret;
+
+	if (!dcp_v27_prc_cal_needed(dcp) ||
+	    !dcp->v27_methods[dcpep_v27_set_block_a119].tag[0])
+		return -EOPNOTSUPP;
+
+	mutex_lock(&dcp->prc_cal_lock);
+	if (READ_ONCE(dcp->prc_cal_uploaded)) {
+		mutex_unlock(&dcp->prc_cal_lock);
+		return 0;
+	}
+	cal = dcp->prc_cal;
+	if (!cal) {
+		mutex_unlock(&dcp->prc_cal_lock);
+		return -ENOENT;
+	}
+
+	req = kzalloc_obj(*req);
+	if (!req) {
+		mutex_unlock(&dcp->prc_cal_lock);
+		return -ENOMEM;
+	}
+
+	dcp_prc_cal_fill_config_req(cal, req);
+	ret = dcp_block_call(dcp, dcpep_v27_set_block_a119, req, sizeof(*req),
+			     &status, sizeof(status));
+	if (!ret && status)
+		ret = -EREMOTEIO;
+	if (ret) {
+		dev_warn(dcp->dev,
+			 "panel refresh compensation config upload failed: %d; leaving compensation disabled\n",
+			 ret);
+		mutex_unlock(&dcp->prc_cal_lock);
+		return ret;
+	}
+
+	for (u32 i = 0; i < cal->nr_luts; i++) {
+		dcp_prc_cal_fill_lut_req(cal, i, req);
+		ret = dcp_block_call(dcp, dcpep_v27_set_block_a119, req,
+				     sizeof(*req), &status, sizeof(status));
+		if (!ret && status)
+			ret = -EREMOTEIO;
+		if (ret) {
+			dev_warn(dcp->dev,
+				 "panel refresh compensation LUT %u/%u upload failed: %d; leaving compensation disabled\n",
+				 i + 1, cal->nr_luts, ret);
+			mutex_unlock(&dcp->prc_cal_lock);
+			return ret;
+		}
+	}
+
+	WRITE_ONCE(dcp->prc_cal_uploaded, true);
+	dev_info(dcp->dev,
+		 "uploaded panel refresh compensation calibration (%u LUTs)\n",
+		 cal->nr_luts);
+	mutex_unlock(&dcp->prc_cal_lock);
+	return 0;
 }
 
 /* Layer 0, slot 0 of the colour curve block, for the channels in @mask. */
@@ -8333,10 +8512,12 @@ static void iomfb_atomic_start(struct apple_dcp *dcp,
 		WRITE_ONCE(dcp->s2r_scanout_hold, false);
 		dev_info(dcp->dev, "wake: first new frame, backlight back with it\n");
 	}
-	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0)
+	if (dcp->fw_compat == DCP_FIRMWARE_V_27_0) {
+		dcp_v27_maybe_schedule_prc_cal_load(dcp);
 		iomfb_flush_v27(dcp, atomic->crtc, atomic->state);
-	else
+	} else {
 		iomfb_flush_h17p(dcp, atomic->crtc, atomic->state);
+	}
 }
 
 static void iomfb_atomic_release(struct iomfb_transaction *transaction)
@@ -8710,6 +8891,7 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 		iomfb_flush_h17p(dcp, crtc, commit);
 		break;
 	case DCP_FIRMWARE_V_27_0:
+		dcp_v27_maybe_schedule_prc_cal_load(dcp);
 		iomfb_flush_v27(dcp, crtc, commit);
 		break;
 	default:
