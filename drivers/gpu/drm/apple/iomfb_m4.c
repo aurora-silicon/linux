@@ -6988,6 +6988,12 @@ static void iomfb_m4_ext_afk_pause_rx(struct iomfb_m4 *dcp)
 		afk_pause_rx(iomfb_m4_ext_afk_ep(dcp, i));
 }
 
+static void iomfb_m4_ext_afk_discard_rx(struct iomfb_m4 *dcp)
+{
+	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++)
+		afk_discard_rx_ring(iomfb_m4_ext_afk_ep(dcp, i));
+}
+
 static int iomfb_m4_ext_afk_rx_check(struct iomfb_m4 *dcp, bool allow_deferred)
 {
 	for (unsigned int i = 0; i < DCP_M4_EXT_AFK_SLOTS; i++) {
@@ -7210,7 +7216,7 @@ static int iomfb_m4_ext_stop(struct iomfb_m4 *dcp, bool runtime)
 	}
 	return 0;
 unwind:
-	if (runtime && ret == -EBUSY && !cpu_off)
+	if (runtime && ret == -EBUSY && !cpu_off && !dart_failed)
 		dev_dbg(dcp->dev, "external DCP idle stop interrupted at %s: %d; resuming it\n",
 			step, ret);
 	else
@@ -7252,13 +7258,18 @@ unwind:
 		spin_unlock_irqrestore(&dcp->state_lock, flags);
 		/* Start it as after the sleep; keep AFK RX deferred until RTKit is ON. */
 		iomfb_m4_ext_afk_pause_rx(dcp);
+		iomfb_m4_ext_afk_discard_rx(dcp);
 		recover = apple_rtkit_wake_retained(dcp->rtkit, iomfb_m4_cpu_start, dcp);
 	} else if (!recover) {
 		/* CPU domain did not reset; T8132 DCP cannot wake in place. */
 		recover = pmgr_off_err ?: ret;
 	}
-	for (unsigned int i = 0; i < 2; i++)
-		recover = apple_dart_cio_finish(dcp->ext_darts[i]) ?: recover;
+	for (unsigned int i = 0; i < 2; i++) {
+		int finish = apple_dart_cio_finish(dcp->ext_darts[i]);
+
+		if (!recover)
+			recover = finish;
+	}
 	if (!recover) {
 		apple_rtkit_flush_rx(dcp->rtkit);
 		recover = READ_ONCE(dcp->error);
@@ -7331,6 +7342,7 @@ static int iomfb_m4_ext_start(struct iomfb_m4 *dcp, bool runtime)
 		step = "RTKit wake";
 		/* Keep AFK RX deferred through the management handshake until RTKit is ON. */
 		iomfb_m4_ext_afk_pause_rx(dcp);
+		iomfb_m4_ext_afk_discard_rx(dcp);
 		ret = apple_rtkit_wake_retained(dcp->rtkit, iomfb_m4_cpu_start, dcp);
 	}
 	for (unsigned int i = 0; i < 2; i++) {
