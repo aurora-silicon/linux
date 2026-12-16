@@ -65,7 +65,7 @@ const C_PREEMPT_GVA: u64 = 0x70_0603_0000;
 const C_AUX_GVA: u64 = 0x70_0604_0000;
 const C_CTX_STORE_GVA: u64 = 0x70_0608_0000;
 
-pub(crate) const CLASSIC_RENDER_SLOTS: usize = 16;
+pub(crate) const CLASSIC_RENDER_SLOTS: usize = 48;
 pub(crate) const CLASSIC_TPC_BYTES: usize = 0x0020_0000;
 pub(crate) const CLASSIC_TILEMAP_BYTES: usize = 0x0010_0000;
 const PB_HEAP_BLOCKS: u32 = 512;
@@ -136,14 +136,17 @@ pub(crate) const CLASSIC_RENDER_CLIENT_RANGES: [(u64, u64); 6 + CLASSIC_RENDER_S
     r
 };
 
+/// Maximum TA/FS ring entries a single Classic render pass can append.
+pub(crate) const CLASSIC_MAX_TA_RING_ENTRIES: u32 = 5;
+pub(crate) const CLASSIC_MAX_FS_RING_ENTRIES: u32 = 3;
+
 const _: () = {
     assert!(CLASSIC_RENDER_SLOTS >= 16);
-    assert!(CLASSIC_RENDER_SLOTS.is_power_of_two());
     assert!(R_PASS_SPAN_BYTES <= R_PASS_STRIDE_GVA);
     assert!(
         R_PASS_BASE_GVA + (CLASSIC_RENDER_SLOTS as u64) * R_PASS_STRIDE_GVA <= 0x70_6000_0000
     );
-    assert!(CLASSIC_RENDER_SLOTS * 4 < 0x80);
+    assert!(CLASSIC_RENDER_SLOTS * (CLASSIC_MAX_TA_RING_ENTRIES as usize) < 0x100);
 };
 
 /// Every client-VM range of a VM's private Classic compute pool (`ensure_classic_compute_mapped`),
@@ -2750,6 +2753,17 @@ impl Vm {
         Ok(())
     }
 
+    /// Returns `true` when firmware has retired pass slot `rslot` and both TA/FS 256-entry work
+    /// rings have headroom for the next pass without lapping unread entries.
+    #[inline]
+    pub(crate) const fn classic_ring_slot_ready(
+        head: u32, rd: u32, slot_head: u32, max_entries: u32,
+    ) -> bool {
+        let used = head.wrapping_sub(rd) & 0xff;
+        let age = head.wrapping_sub(slot_head) & 0xff;
+        used <= 0xff - max_entries && age >= used
+    }
+
     fn classic_pass_slot_retired(pipe: &ClassicRenderPipe, rslot: usize) -> bool {
         let target = pipe.slot_target[rslot];
         let rg = pipe.rgraph.cpu;
@@ -2765,8 +2779,23 @@ impl Vm {
         };
         ta_st.wrapping_sub(target) < 0x8000_0000
             && fs_st.wrapping_sub(target) < 0x8000_0000
-            && (ta_rd.wrapping_sub(pipe.slot_ta_head[rslot]) & 0xff) < 0x80
-            && (fs_rd.wrapping_sub(pipe.slot_fs_head[rslot]) & 0xff) < 0x80
+            && Self::classic_ring_slot_ready(
+                pipe.ta_head, ta_rd, pipe.slot_ta_head[rslot], CLASSIC_MAX_TA_RING_ENTRIES,
+            )
+            && Self::classic_ring_slot_ready(
+                pipe.fs_head, fs_rd, pipe.slot_fs_head[rslot], CLASSIC_MAX_FS_RING_ENTRIES,
+            )
+    }
+
+    fn classic_ring_has_room(pipe: &ClassicRenderPipe) -> bool {
+        let rg = pipe.rgraph.cpu;
+        // SAFETY: offsets lie within `rgraph` (`CL_R_GRAPH_BYTES`).
+        let (ta_rd, fs_rd) = unsafe {
+            let rd = |off: usize| u32::from_le(core::ptr::read_volatile(rg.add(off).cast::<u32>()));
+            (rd(CL_R_TA_QSTATE_OFF + 0x30), rd(CL_R_FS_QSTATE_OFF + 0x30))
+        };
+        (pipe.ta_head.wrapping_sub(ta_rd) & 0xff) <= 0xff - CLASSIC_MAX_TA_RING_ENTRIES
+            && (pipe.fs_head.wrapping_sub(fs_rd) & 0xff) <= 0xff - CLASSIC_MAX_FS_RING_ENTRIES
     }
 
     pub(crate) fn lock_classic_render_noalloc(
@@ -2802,9 +2831,11 @@ impl Vm {
             }
             let rp = st.pipe.pool.as_deref().ok_or(ENOMEM)?;
             let rslot = (st.pipe.submitted as usize) % CLASSIC_RENDER_SLOTS;
-            let busy = st.pipe.slot_target[rslot] != 0
-                && rp.last_reset_gen.load(Ordering::Acquire) == fw.reset_generation()
-                && !Self::classic_pass_slot_retired(&st.pipe, rslot);
+            let same_gen = rp.last_reset_gen.load(Ordering::Acquire) == fw.reset_generation();
+            let busy = same_gen
+                && ((st.pipe.slot_target[rslot] != 0
+                    && !Self::classic_pass_slot_retired(&st.pipe, rslot))
+                    || (st.pipe.registered && !Self::classic_ring_has_room(&st.pipe)));
             if !busy {
                 let prepared_rgen = Self::classic_render_prepare(rp)?;
                 *slot_since = None;

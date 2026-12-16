@@ -2321,7 +2321,7 @@ mod tests {
             }
         }
         let ranges = &vm::CLASSIC_RENDER_CLIENT_RANGES;
-        eqs!(vm::CLASSIC_RENDER_POOL_BYTES => 150_928 * 1024,
+        eqs!(vm::CLASSIC_RENDER_POOL_BYTES => 255_888 * 1024,
             ranges.len() => 6 + vm::CLASSIC_RENDER_SLOTS);
         for s in 0..vm::CLASSIC_RENDER_SLOTS {
             let (base, size) = *ok!(ranges.get(6 + s));
@@ -5160,8 +5160,17 @@ mod tests {
     #[test]
     fn test_classic_render_slot_va_layout() {
         let ranges = &vm::CLASSIC_RENDER_CLIENT_RANGES;
-        checks!(vm::CLASSIC_RENDER_SLOTS >= 16, vm::CLASSIC_RENDER_SLOTS.is_power_of_two());
-        checks!(vm::CLASSIC_RENDER_SLOTS * 4 < 0x80);
+        checks!(vm::CLASSIC_RENDER_SLOTS >= 48);
+        checks!(vm::CLASSIC_RENDER_SLOTS * (vm::CLASSIC_MAX_TA_RING_ENTRIES as usize) < 0x100);
+        checks!(
+            vm::Vm::classic_ring_slot_ready(230, 10, 5, 5),
+            vm::Vm::classic_ring_slot_ready(230, 10, 10, 5),
+            !vm::Vm::classic_ring_slot_ready(230, 10, 15, 5),
+            !vm::Vm::classic_ring_slot_ready(251, 0, 0, 5),
+            vm::Vm::classic_ring_slot_ready(200, 240, 230, 5),
+            !vm::Vm::classic_ring_slot_ready(200, 240, 250, 5),
+            !vm::Vm::classic_ring_slot_ready(200, 240, 10, 5)
+        );
         eqs!(ranges.len() => 6 + vm::CLASSIC_RENDER_SLOTS);
         for s in 0..vm::CLASSIC_RENDER_SLOTS {
             let (base, size) = *ok!(ranges.get(6 + s));
