@@ -72,6 +72,9 @@
 #include <linux/platform_device.h>
 #include <linux/panic.h>
 #include <linux/pm_domain.h>
+#include <linux/cleanup.h>
+#include <linux/rcupdate.h>
+#include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/soc/apple/aura-hibernate.h>
 #include <linux/soc/apple/chosen.h>
@@ -1118,7 +1121,7 @@ struct apple_sleep {
 	int cluster_e_ret;
 	int cluster_ave_ret;
 	/* The AVE complex, as the parent domain of the encoders' enabled domains */
-	struct generic_pm_domain ave_pd;
+	struct apple_sleep_ave_pd *ave_pd;
 	bool ave_pd_owned;
 	/* Which of the SoC's encoder domains are its subdomains, one bit each */
 	unsigned long ave_linked;
@@ -8494,9 +8497,13 @@ static void apple_sleep_ave_off(struct apple_sleep *s)
  * same: raised with the complex off, the complex's next power-up never completes, and with
  * the complex off first the vote doesn't drop. So it's a subdomain too.
  */
-static int apple_sleep_ave_pd_on(struct generic_pm_domain *pd)
+struct apple_sleep_ave_pd {
+	struct generic_pm_domain genpd;
+	struct apple_sleep __rcu *sleep;
+};
+
+static int apple_sleep_ave_complex_on(struct apple_sleep *s)
 {
-	struct apple_sleep *s = container_of(pd, struct apple_sleep, ave_pd);
 	u32 val;
 	int ret;
 
@@ -8517,12 +8524,31 @@ static int apple_sleep_ave_pd_on(struct generic_pm_domain *pd)
 	return ret;
 }
 
+static int apple_sleep_ave_pd_on(struct generic_pm_domain *pd)
+{
+	struct apple_sleep_ave_pd *ave = container_of(pd, struct apple_sleep_ave_pd, genpd);
+	struct apple_sleep *s;
+
+	guard(rcu)();
+	s = rcu_dereference(ave->sleep);
+	if (!s)
+		return -ENODEV;
+
+	return apple_sleep_ave_complex_on(s);
+}
+
 static int apple_sleep_ave_pd_off(struct generic_pm_domain *pd)
 {
-	struct apple_sleep *s = container_of(pd, struct apple_sleep, ave_pd);
+	struct apple_sleep_ave_pd *ave = container_of(pd, struct apple_sleep_ave_pd, genpd);
+	struct apple_sleep *s;
 	unsigned int i;
 	u32 val;
 	int ret;
+
+	guard(rcu)();
+	s = rcu_dereference(ave->sleep);
+	if (!s)
+		return -ENODEV;
 
 	/*
 	 * Each encoder domain reads actual 0 a moment before its switch is done. Lowered
@@ -8565,21 +8591,44 @@ static struct device_node *apple_sleep_ps_pmgr(struct apple_sleep *s)
 	return NULL;
 }
 
+static void apple_sleep_ave_pd_release(struct apple_sleep *s,
+				       struct apple_sleep_ave_pd *ave)
+{
+	RCU_INIT_POINTER(ave->sleep, NULL);
+	if (pm_genpd_remove(&ave->genpd)) {
+		/*
+		 * The genpd core still owns this domain (for instance, a linked
+		 * subdomain already has child subdomains or devices attached).
+		 * Quiesce callbacks before s is freed and retain the storage
+		 * rather than freeing it out from under gpd_list.
+		 */
+		synchronize_rcu();
+		dev_warn(s->dev, "retaining busy power domain %s\n",
+			 ave->genpd.name);
+		return;
+	}
+	kfree(ave);
+}
+
 static void apple_sleep_ave_pd_remove(void *data)
 {
 	struct apple_sleep *s = data;
-	struct of_phandle_args parent = { .np = s->dev->of_node }, child = {};
-	unsigned int i;
+	struct apple_sleep_ave_pd *ave = s->ave_pd;
+	struct of_phandle_args specs[ARRAY_SIZE(s->ave_children)] = {};
+	unsigned int i, n = s->ave_nchildren;
 
-	for (i = 0; i < s->ave_nchildren; i++) {
-		child.np = s->ave_children[i];
-		of_genpd_remove_subdomain(&parent, &child);
+	for (i = 0; i < n; i++)
+		specs[i].np = s->ave_children[i];
+	if (ave)
+		of_genpd_detach_subdomains(&ave->genpd, specs, n);
+	for (i = 0; i < n; i++)
 		of_node_put(s->ave_children[i]);
-	}
 	s->ave_nchildren = 0;
-	of_genpd_del_provider(s->dev->of_node);
-	pm_genpd_remove(&s->ave_pd);
+	s->ave_linked = 0;
 	s->ave_pd_owned = false;
+	s->ave_pd = NULL;
+	if (ave)
+		apple_sleep_ave_pd_release(s, ave);
 }
 
 /* The enabled encoder domains, and with any of them the PMC's encoder cluster vote. */
@@ -8662,14 +8711,15 @@ static int apple_sleep_ave_boot_cycle(struct apple_sleep *s)
 		return ret;
 	}
 
-	ret = apple_sleep_ave_pd_on(&s->ave_pd);
+	ret = apple_sleep_ave_complex_on(s);
 	return ret ?: 1;
 }
 
 /* The complex as the parent of the encoders' domains, or left to .prepare if none is enabled. */
 static int apple_sleep_ave_pd_init(struct apple_sleep *s)
 {
-	struct of_phandle_args parent = { .np = s->dev->of_node }, child = {};
+	struct of_phandle_args specs[ARRAY_SIZE(s->ave_children)] = {};
+	struct apple_sleep_ave_pd *ave;
 	unsigned int i;
 	int ret;
 
@@ -8692,33 +8742,41 @@ static int apple_sleep_ave_pd_init(struct apple_sleep *s)
 			apple_sleep_ave_boot_cycled = true;
 	}
 
-	s->ave_pd.name = "ave_complex";
-	s->ave_pd.power_on = apple_sleep_ave_pd_on;
-	s->ave_pd.power_off = apple_sleep_ave_pd_off;
-	s->ave_pd.flags = GENPD_FLAG_IRQ_SAFE | GENPD_FLAG_NO_STAY_ON | GENPD_FLAG_NO_SYNC_STATE;
-	ret = pm_genpd_init(&s->ave_pd, NULL,
-			    !(readl(s->cluster + CLUSTER_AVE) & CLUSTER_ON));
-	if (!ret) {
-		ret = of_genpd_add_provider_simple(s->dev->of_node, &s->ave_pd);
-		if (ret)
-			pm_genpd_remove(&s->ave_pd);
-	}
-	if (ret)
+	ave = kzalloc_obj(*ave);
+	if (!ave) {
+		ret = -ENOMEM;
 		goto err_children;
-	s->ave_pd_owned = true;
-	ret = devm_add_action_or_reset(s->dev, apple_sleep_ave_pd_remove, s);
-	if (ret)
-		return ret;
-
-	/* -EPROBE_DEFER until the PMGR's and the PMC's drivers have their domains */
-	for (i = 0; i < s->ave_nchildren; i++) {
-		child.np = s->ave_children[i];
-		ret = of_genpd_add_subdomain(&parent, &child);
-		if (ret)
-			return ret;
+	}
+	RCU_INIT_POINTER(ave->sleep, s);
+	ave->genpd.name = "ave_complex";
+	ave->genpd.power_on = apple_sleep_ave_pd_on;
+	ave->genpd.power_off = apple_sleep_ave_pd_off;
+	ave->genpd.flags = GENPD_FLAG_IRQ_SAFE | GENPD_FLAG_NO_STAY_ON | GENPD_FLAG_NO_SYNC_STATE;
+	ret = pm_genpd_init(&ave->genpd, NULL,
+			    !(readl(s->cluster + CLUSTER_AVE) & CLUSTER_ON));
+	if (ret) {
+		kfree(ave);
+		goto err_children;
 	}
 
-	return 0;
+	for (i = 0; i < s->ave_nchildren; i++)
+		specs[i].np = s->ave_children[i];
+
+	/*
+	 * Resolve every PMGR and PMC subdomain before linking any of them:
+	 * once a subdomain with children of its own (such as ps_venc0_sys with
+	 * ps_venc0_dma) is attached, pm_genpd_remove_subdomain() refuses with
+	 * -EBUSY on unwind.
+	 */
+	ret = of_genpd_attach_subdomains(&ave->genpd, specs, s->ave_nchildren);
+	if (ret) {
+		apple_sleep_ave_pd_release(s, ave);
+		goto err_children;
+	}
+
+	s->ave_pd = ave;
+	s->ave_pd_owned = true;
+	return devm_add_action_or_reset(s->dev, apple_sleep_ave_pd_remove, s);
 
 err_children:
 	for (i = 0; i < s->ave_nchildren; i++)

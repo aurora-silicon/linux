@@ -363,9 +363,10 @@ impl PowerDomain {
 
     /// Takes a runtime-PM reference on the domain.
     ///
-    /// Every caller runs inside [`AopT8140::with_fabric_raised`], after the
-    /// low-power microphone's first report has proven the audio fabric up, so a
-    /// single request suffices. A failed resume leaves the virtual domain
+    /// A single request: on the always-on fabric it succeeds at once; when it
+    /// times out, [`SndSocT8140AopData::power_up_raising`] retries it inside
+    /// [`SndSocT8140AopData::with_fabric_raised`], after the low-power
+    /// microphone's first report has proven the fabric up. A failed resume leaves the virtual domain
     /// device in the runtime-PM error state, where every later request fails
     /// with EINVAL; balance the usage count and clear that state so a later
     /// open can try again.
@@ -497,6 +498,9 @@ struct SndSocT8140AopData {
     pd_tx0: Option<PowerDomain>,
     pd_leap_mca: Option<PowerDomain>,
     pd_rx0: Option<PowerDomain>,
+    /// The speaker back-end holds the speaker leaves (from its startup to
+    /// its shutdown), see [`SndSocT8140AopData::spkr_leaves_up`].
+    spkr_be_up: AtomicFlag,
     /// A speaker stream has been triggered and not yet stopped.
     spkr_want_run: AtomicFlag,
     /// A microphone-array stream has been triggered and not yet stopped.
@@ -559,6 +563,23 @@ impl WorkItem<HPAI_START_WORK> for SndSocT8140AopData {
         if let Err(e) = this.hpai_go() {
             dev_err!(this.dev, "hpai: start failed: {:?}\n", e);
         }
+    }
+}
+
+/// Try powering serializer leaves directly before raising the fabric via `lpai`.
+///
+/// The T8140 audio fabric parents (`audio_a`, `audio_fr`, `audio_p`,
+/// `audio_leap_a`, `audio_leap_c`) are marked `apple,always-on` in DT and
+/// restored on sleep wake by `apple-pmgr-pwrstate`, so ordinary opens find the
+/// fabric already up. Fall back to the `lpai` raise only when a leaf times out.
+fn power_up_with_fallback(
+    direct: impl FnOnce() -> Result<()>,
+    raised: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    match direct() {
+        Ok(()) => Ok(()),
+        Err(e) if e == ETIMEDOUT => raised(),
+        Err(e) => Err(e),
     }
 }
 
@@ -816,7 +837,12 @@ impl SndSocT8140AopData {
     /// Runtime-power serializer leaves, parents first.  A leaf that fails to
     /// power up fails the stream; recovering a domain from that state is the
     /// power-domain driver's business, not a consumer's.
-    fn power_up(&self, name: &str, pds: &[&Option<PowerDomain>]) -> Result<()> {
+    fn power_up_leaves(
+        &self,
+        name: &str,
+        pds: &[&Option<PowerDomain>],
+        log_timeout: bool,
+    ) -> Result<()> {
         for (i, slot) in pds.iter().enumerate() {
             let Some(pd) = slot else {
                 dev_err!(self.dev, "{}: power domain not attached\n", name);
@@ -824,18 +850,24 @@ impl SndSocT8140AopData {
                 return Err(ENODEV);
             };
             if let Err(e) = pd.get() {
-                dev_err!(
-                    self.dev,
-                    "{}: power domain {} did not power up: {:?}\n",
-                    name,
-                    pd.name,
-                    e
-                );
+                if log_timeout || e != ETIMEDOUT {
+                    dev_err!(
+                        self.dev,
+                        "{}: power domain {} did not power up: {:?}\n",
+                        name,
+                        pd.name,
+                        e
+                    );
+                }
                 self.power_down(&pds[..i]);
                 return Err(e);
             }
         }
         Ok(())
+    }
+
+    fn power_up(&self, name: &str, pds: &[&Option<PowerDomain>]) -> Result<()> {
+        self.power_up_leaves(name, pds, true)
     }
 
     /// Release leaves powered by [`Self::power_up`], children first.
@@ -861,15 +893,20 @@ impl SndSocT8140AopData {
         Ok(())
     }
 
-    /// [`Self::power_up`] with the fabric raised first.
+    /// [`Self::power_up`], falling back to raising the fabric through `lpai`
+    /// only if a leaf times out.
     ///
-    /// The fabric may be gated at any open (a low-power capture is enough,
-    /// and a service left in `pw0 ` after its stream does not keep it up),
-    /// and a blind leaf request against it fails noisily in the PMGR
-    /// driver, so always go through the raised path; with the fabric up it
-    /// costs one brief low-power microphone run.
+    /// The audio fabric parents (`audio_a`, `audio_fr`, `audio_p`,
+    /// `audio_leap_a`, `audio_leap_c`) are marked `apple,always-on` in DT and
+    /// restored on sleep wake by `apple-pmgr-pwrstate`, so ordinary opens find
+    /// the fabric already up and direct leaf power-up succeeds immediately
+    /// without blocking ~70 ms on `lpai`'s first report. Keeping the `lpai`
+    /// raise on `ETIMEDOUT` preserves recovery if the fabric is ever gated.
     fn power_up_raising(&self, name: &str, pds: &[&Option<PowerDomain>]) -> Result<()> {
-        self.with_fabric_raised(|| self.power_up(name, pds))
+        power_up_with_fallback(
+            || self.power_up_leaves(name, pds, false),
+            || self.with_fabric_raised(|| self.power_up(name, pds)),
+        )
     }
 
     /// Raise the audio fabric the firmware gated. A service's `pw0 ` request
@@ -1058,7 +1095,26 @@ impl SndSocT8140AopData {
     }
 
     fn spkr_startup(&self) -> Result<()> {
-        self.service_startup(&self.spkr, &self.spkr_domains())
+        self.service_startup(&self.spkr, &self.spkr_domains())?;
+        self.spkr_be_up.store(true, Relaxed);
+        Ok(())
+    }
+
+    /// Powers the speaker leaves for the front-end.
+    ///
+    /// DPCM starts the back-end before it opens the front-end, both under
+    /// the card's PCM mutex.  While the back-end holds the leaves they are
+    /// up, and so is the fabric under them: prepare and trigger use them
+    /// without a raise.  So the front-end's references need no raise of
+    /// their own; raising again cost a second low-power microphone report
+    /// (about 70 ms) on every speaker open.  Without a started back-end,
+    /// raise as before.
+    fn spkr_leaves_up(&self) -> Result<()> {
+        if self.spkr_be_up.load(Relaxed) {
+            self.power_up(self.spkr.name, &self.spkr_domains())
+        } else {
+            self.power_up_raising(self.spkr.name, &self.spkr_domains())
+        }
     }
 
     /// A PCM underrun stops the DMA without closing the back-end, so the
@@ -1140,6 +1196,7 @@ impl SndSocT8140AopData {
     /// Speaker back-end shutdown: mute, then the service; the amplifier is
     /// already off (codec trigger STOP) and a queued start was flushed.
     fn spkr_shutdown(&self) {
+        self.spkr_be_up.store(false, Relaxed);
         self.flush_spkr_start();
         if self.spkr.running.load(Relaxed) {
             if let Err(e) = self.spkr_set_mute(true) {
@@ -1961,7 +2018,7 @@ unsafe extern "C" fn asoc_pcm_open(
     };
     let leap = fe == FE_SPKR;
     if leap {
-        if let Err(e) = data.power_up_raising(data.spkr.name, &data.spkr_domains()) {
+        if let Err(e) = data.spkr_leaves_up() {
             return e.to_errno();
         }
     }
@@ -3115,6 +3172,7 @@ impl SndSocT8140AopDriver {
                 pd_tx0,
                 pd_leap_mca,
                 pd_rx0,
+                spkr_be_up: AtomicFlag::new(false),
                 spkr_want_run: AtomicFlag::new(false),
                 hpai_want_run: AtomicFlag::new(false),
                 lpai_gate: CaptureGate::new("lpai", apple_aop_lpai_indicator_set),
@@ -3367,5 +3425,60 @@ mod parser_tests {
         ));
         assert!(!producer_cursor_matches(8, u64::MAX, RING_BYTES));
         assert!(!producer_cursor_matches(8, 7, RING_BYTES));
+    }
+
+    #[test]
+    fn direct_power_up_skips_fabric_raise() {
+        let mut raised = false;
+        let res = power_up_with_fallback(
+            || Ok(()),
+            || {
+                raised = true;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert!(!raised);
+    }
+
+    #[test]
+    fn timed_out_power_up_falls_back_to_fabric_raise() {
+        let mut raised = false;
+        let res = power_up_with_fallback(
+            || Err(ETIMEDOUT),
+            || {
+                raised = true;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert!(raised);
+
+        let mut raised_err = false;
+        let res = power_up_with_fallback(
+            || Err(ETIMEDOUT),
+            || {
+                raised_err = true;
+                Err(EIO)
+            },
+        );
+        assert_eq!(res, Err(EIO));
+        assert!(raised_err);
+    }
+
+    #[test]
+    fn non_timeout_power_up_error_does_not_raise_fabric() {
+        for err in [ENODEV, EINVAL, EIO] {
+            let mut raised = false;
+            let res = power_up_with_fallback(
+                || Err(err),
+                || {
+                    raised = true;
+                    Ok(())
+                },
+            );
+            assert_eq!(res, Err(err));
+            assert!(!raised);
+        }
     }
 }

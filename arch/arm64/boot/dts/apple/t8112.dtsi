@@ -1237,7 +1237,6 @@
 				label = "pmp-ane-sys";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_ane_sys>;
-				status = "disabled";
 			};
 
 			pmp_report_isp_sys: report@8 {
@@ -1276,7 +1275,6 @@
 				label = "pmp-venc-sys";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_venc_sys>;
-				status = "disabled";
 			};
 
 			pmp_report_avd_sys: report@c {
@@ -1295,7 +1293,6 @@
 				label = "pmp-msr";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_msr>;
-				status = "disabled";
 			};
 
 			pmp_report_jpg: report@e {
@@ -1305,7 +1302,6 @@
 				label = "pmp-jpg";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_jpg>;
-				status = "disabled";
 			};
 
 			pmp_report_scodec: report@f {
@@ -1315,7 +1311,6 @@
 				label = "pmp-scodec";
 				#power-domain-cells = <0>;
 				power-domains = <&ps_scodec>;
-				status = "disabled";
 			};
 
 			pmp_report_dispdfr: report@11 {
