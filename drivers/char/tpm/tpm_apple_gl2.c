@@ -26,7 +26,9 @@
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/string.h>
+#include <linux/tpm_eventlog.h>
 #include <linux/uaccess.h>
+#include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 
 #include <asm/apple_sprr.h>
@@ -476,7 +478,79 @@ static int gl2_ftpm_tpm_send(struct tpm_chip *chip, u8 *buf, size_t bufsiz,
 	return (int)resp_len;
 }
 
+static_assert(offsetof(struct gl2_ftpm_ro_view, attest_magic) == 0x2348);
+static_assert(offsetof(struct gl2_ftpm_ro_view, tcg_log) == 0x2354);
+static_assert(sizeof(struct gl2_ftpm_ro_view) <= GL2_FTPM_PAGE_SIZE);
+static_assert(sizeof(struct gl2_ftpm_attest_reply) == 348);
+
+static bool gl2_ftpm_has_attestation(const struct gl2_ftpm_ro_view *ro)
+{
+	return ro && ro->attest_magic == GL2_FTPM_ATTEST_MAGIC &&
+	       ro->attest_version == GL2_FTPM_ATTEST_VERSION;
+}
+
+/*
+ * Aura emits one SHA-256 bank and tagged boot events. Check record
+ * boundaries before passing the snapshot to the generic TPM2 iterator.
+ */
+static bool gl2_ftpm_valid_log(const u8 *log, u32 len)
+{
+	u32 pos = 65;
+
+	if (len <= pos || get_unaligned_le32(log + 28) != 33 ||
+	    memcmp(log + 32, "Spec ID Event03", 16) ||
+	    get_unaligned_le32(log + 56) != 1 ||
+	    get_unaligned_le16(log + 60) != TPM_ALG_SHA256 ||
+	    get_unaligned_le16(log + 62) != GL2_FTPM_SHA256_SIZE)
+		return false;
+
+	while (pos < len) {
+		const u8 *event = log + pos;
+		u32 size;
+
+		if (len - pos < 50 || get_unaligned_le32(event + 8) != 1 ||
+		    get_unaligned_le16(event + 12) != TPM_ALG_SHA256)
+			return false;
+		size = get_unaligned_le32(event + 46);
+		if (size > len - pos - 50)
+			return false;
+		pos += 50 + size;
+	}
+	return true;
+}
+
+static int gl2_ftpm_read_log(struct tpm_chip *chip)
+{
+	struct gl2_ftpm_priv *priv = dev_get_drvdata(chip->dev.parent);
+	const struct gl2_ftpm_ro_view *ro = priv->ro;
+	struct device_node *np = priv->dev->of_node;
+	u32 len;
+	u8 *log;
+
+	/* Prefer a complete handoff over the initial Aura measurements. */
+	if (of_property_present(np, "linux,sml-base") ||
+	    of_property_present(np, "memory-region") || !gl2_ftpm_has_attestation(ro))
+		return -ENODEV;
+
+	len = ro->tcg_log_len;
+	if (len < 65 || len > sizeof(ro->tcg_log))
+		return -EPROTO;
+
+	/* The TPM2 iterator expects a terminator beyond the last event. */
+	log = devm_kzalloc(&chip->dev, len + sizeof(struct tcg_pcr_event2_head),
+			   GFP_KERNEL);
+	if (!log)
+		return -ENOMEM;
+	memcpy(log, ro->tcg_log, len);
+	if (!gl2_ftpm_valid_log(log, len))
+		return -EPROTO;
+	chip->log.bios_event_log = log;
+	chip->log.bios_event_log_end = log + len + 1;
+	return EFI_TCG2_EVENT_LOG_FORMAT_TCG_2;
+}
+
 static const struct tpm_class_ops gl2_ftpm_tpm_ops = {
+	.read_log = gl2_ftpm_read_log,
 	.flags = TPM_OPS_AUTO_STARTUP,
 	.send = gl2_ftpm_tpm_send,
 };
@@ -573,50 +647,62 @@ static ssize_t quote_store(struct device *dev, struct device_attribute *attr,
 			   const char *buf, size_t count)
 {
 	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
-	size_t n = min_t(size_t, count, GL2_FTPM_SHA256_SIZE);
+	u8 nonce[GL2_FTPM_SHA256_SIZE];
+	size_t len = count;
 
-	mutex_lock(&priv->lock);
-	memset(priv->quote_nonce, 0, sizeof(priv->quote_nonce));
-	memcpy(priv->quote_nonce, buf, n);
-	mutex_unlock(&priv->lock);
+	if (len && buf[len - 1] == '\n')
+		len--;
+	if (len != 2 * sizeof(nonce) || hex2bin(nonce, buf, sizeof(nonce)) ||
+	    !memchr_inv(nonce, 0, sizeof(nonce)))
+		return -EINVAL;
+
+	guard(mutex)(&priv->lock);
+	memcpy(priv->quote_nonce, nonce, sizeof(nonce));
 	return count;
+}
+
+static int quote_field(char *buf, int pos, const char *name, const u8 *data, size_t size)
+{
+	pos += sysfs_emit_at(buf, pos, "%s=", name);
+	bin2hex(buf + pos, data, size);
+	pos += 2 * size;
+	return pos + sysfs_emit_at(buf, pos, "\n");
 }
 
 static ssize_t quote_show(struct device *dev, struct device_attribute *attr,
 			  char *buf)
 {
 	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
-	struct gl2_ftpm_quote q;
-	u32 mask;
+	struct gl2_ftpm_attest_reply q;
+	const size_t n = sizeof(priv->quote_nonce);
+	int pos;
 	s64 rc;
 
-	if (!priv->active || !priv->ro)
+	if (!priv->active)
 		return -ENODEV;
-	mask = priv->ro->boot_measured_mask ? priv->ro->boot_measured_mask : 0x313U;
+	if (!gl2_ftpm_has_attestation(priv->ro))
+		return -EOPNOTSUPP;
 
-	mutex_lock(&priv->lock);
-	memcpy(priv->mbox->cmd_buf, priv->quote_nonce, GL2_FTPM_SHA256_SIZE);
-	rc = gl2_ftpm_call(GL2_FTPM_OP_QUOTE, mask, 0, 0);
-	if (rc == sizeof(q))
+	scoped_guard(mutex, &priv->lock) {
+		if (!memchr_inv(priv->quote_nonce, 0, n))
+			return -ENODATA;
+		memcpy(priv->mbox->cmd_buf, priv->quote_nonce, n);
+		rc = gl2_ftpm_call(GL2_FTPM_OP_ATTEST_QUOTE, 0, 0, 0);
+		if (rc != sizeof(q))
+			return rc < 0 ? rc : -EPROTO;
 		memcpy(&q, priv->mbox->resp_buf, sizeof(q));
-	mutex_unlock(&priv->lock);
+		/* extraData follows the header and SHA-256 qualified name. */
+		if (q.magic != GL2_FTPM_ATTEST_MAGIC || q.version != GL2_FTPM_ATTEST_VERSION ||
+		    get_unaligned_be16(q.tpms + 42) != n ||
+		    memcmp(q.tpms + 44, priv->quote_nonce, n))
+			return -EPROTO;
+	}
 
-	if (rc != sizeof(q))
-		return rc < 0 ? (ssize_t)rc : -EIO;
-
-	return sysfs_emit(buf,
-		"pcr_mask:   %#x\n"
-		"pcr_gen:    %u\n"
-		"boot_epoch: %llu\n"
-		"ak_id:      %*phN\n"
-		"nonce:      %*phN\n"
-		"pcr_digest: %*phN\n"
-		"hmac_mac:   %*phN\n",
-		q.pcr_mask, q.pcr_gen, q.boot_epoch,
-		GL2_FTPM_SHA256_SIZE, q.ak_id,
-		GL2_FTPM_SHA256_SIZE, q.nonce,
-		GL2_FTPM_SHA256_SIZE, q.pcr_digest,
-		GL2_FTPM_SHA256_SIZE, q.mac);
+	/* %*ph is limited to 64 bytes. Encode the full wire objects. */
+	pos = quote_field(buf, 0, "ak_spki", q.ak_spki, sizeof(q.ak_spki));
+	pos = quote_field(buf, pos, "tpms", q.tpms, sizeof(q.tpms));
+	pos = quote_field(buf, pos, "sig", q.sig, sizeof(q.sig));
+	return quote_field(buf, pos, "binding_digest", q.binding_digest, sizeof(q.binding_digest));
 }
 static DEVICE_ATTR_ADMIN_RW(quote);
 

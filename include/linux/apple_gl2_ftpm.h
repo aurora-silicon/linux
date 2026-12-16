@@ -44,7 +44,9 @@
 #define GL2_FTPM_RO_MAGIC	0x474c3252U /* "GL2R" */
 #define GL2_FTPM_PING_MAGIC	0x474c3254U /* "GL2T" */
 #define GL2_FTPM_BLOB_MAGIC	0x474c3242U /* "GL2B" */
-#define GL2_FTPM_QUOTE_MAGIC	0x474c3251U /* "GL2Q" */
+#define GL2_FTPM_ATTEST_MAGIC	0x474c3241U /* "GL2A" */
+#define GL2_FTPM_ATTEST_VERSION	1U
+#define GL2_FTPM_TCG_LOG_CAP	6144U
 #define GL2_FTPM_ABI_VERSION	1U
 
 #define GL2_FTPM_PCR_COUNT	24U
@@ -57,9 +59,9 @@
 #define GL2_FTPM_OP_PING	0ULL
 #define GL2_FTPM_OP_SUBMIT_TPM2	1ULL
 #define GL2_FTPM_OP_INFO	2ULL
-#define GL2_FTPM_OP_QUOTE	3ULL
 #define GL2_FTPM_OP_SEAL	4ULL
 #define GL2_FTPM_OP_UNSEAL	5ULL
+#define GL2_FTPM_OP_ATTEST_QUOTE 6ULL
 
 struct gl2_ftpm_event {
 	u32 pcr_index;
@@ -81,6 +83,12 @@ struct gl2_ftpm_ro_view {
 	u8 ak_id[GL2_FTPM_SHA256_SIZE];
 	u8 pcrs[GL2_FTPM_PCR_COUNT][GL2_FTPM_SHA256_SIZE];
 	struct gl2_ftpm_event log[GL2_FTPM_MAX_EVENTS];
+
+	/* Optional extension inside the first page, zero on older firmware. */
+	u32 attest_magic;
+	u32 attest_version;
+	u32 tcg_log_len;
+	u8 tcg_log[GL2_FTPM_TCG_LOG_CAP];
 };
 
 struct gl2_ftpm_mailbox {
@@ -92,16 +100,13 @@ struct gl2_ftpm_mailbox {
 	u8 resp_buf[GL2_FTPM_MAX_TPM_BUF];
 };
 
-struct gl2_ftpm_quote {
+struct gl2_ftpm_attest_reply {
 	u32 magic;
 	u32 version;
-	u32 pcr_mask;
-	u32 pcr_gen;
-	u64 boot_epoch;
-	u8 ak_id[GL2_FTPM_SHA256_SIZE];
-	u8 nonce[GL2_FTPM_SHA256_SIZE];
-	u8 pcr_digest[GL2_FTPM_SHA256_SIZE];
-	u8 mac[GL2_FTPM_SHA256_SIZE];
+	u8 binding_digest[32];
+	u8 ak_spki[91];
+	u8 tpms[145];
+	u8 sig[72];
 };
 
 struct gl2_ftpm_sealed_hdr {
