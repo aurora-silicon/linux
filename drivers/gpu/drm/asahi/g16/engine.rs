@@ -437,6 +437,9 @@ pub(crate) struct Flight {
     pub(crate) mesh_output: bool,
     /// Bitmask of hardware compute UMA slots (`0..COMPUTE_UMA_SLOTS`) active in this flight.
     pub(crate) compute_uma_mask: u32,
+    /// The host asked the firmware to end this stalled flight (`Firmware::host_request_arm`):
+    /// whatever receipt it retires with, its job fails with ETIMEDOUT.
+    pub(crate) host_request: bool,
 }
 
 impl Flight {
@@ -485,6 +488,7 @@ impl Flight {
             rt_compute: false,
             mesh_output: false,
             compute_uma_mask: 0,
+            host_request: false,
         }
     }
 }

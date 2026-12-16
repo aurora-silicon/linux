@@ -5,8 +5,16 @@
 //! FirmwareData+0x4fb0 follows 1 -> host 2 -> firmware 3 -> host 0. At phase
 //! 1 every affected snapshot identity is resolved to retained published work,
 //! and unfinished TA TPC storage is cleared, before acknowledging 2. Generation
-//! must remain unchanged through phase 3. No G15 kill controls are written.
-//! A host timeout without this protocol fail-stops and retains published owners.
+//! must remain unchanged through phase 3.
+//!
+//! A host deadline that expires without this protocol is logged with the stalled stage and
+//! watched for [`logic::STALL_GRACE_NS`]. If the stage has not moved and the firmware has not
+//! started a recovery by then, the host asks the firmware to end the first-published stalled
+//! client's work the way G15 does: the Globals context-store request divisor of that stage
+//! (fragment +0x24, compute +0x1c) is set to 1 and Globals imported, publication frozen. Only a
+//! retirement of those flights, or a firmware recovery, ends the request within
+//! [`logic::REQUEST_BUDGET_NS`]; the divisor is then restored and imported before anything is
+//! published. Otherwise the backend fail-stops and retains published owners.
 
 pub(crate) mod logic;
 mod seams;
@@ -21,6 +29,7 @@ use kernel::{
 use crate::g17::status::VmStatus;
 use logic::{RecoveryAction, Retirement, SnapshotEntry};
 
+use super::fw::channels::DevCtl;
 use super::job::{Completions, Job};
 use super::regs::wmb;
 use super::{params, Firmware};
@@ -84,6 +93,26 @@ pub(crate) struct Recovery {
     window_count: u32,
     running: bool,
     pub(crate) fwlog_remaining: usize,
+    /// The host deadline expired without firmware recovery at this time; the host watches the
+    /// stall for [`logic::STALL_GRACE_NS`] before it asks the firmware to end the work.
+    stall_since: Option<u64>,
+    /// An armed host request ([`Firmware::host_request_arm`]).
+    request: Option<HostRequest>,
+}
+
+/// A Globals divisor the host set to 1 to ask the firmware to end stalled work.
+#[derive(Copy, Clone)]
+struct HostRequest {
+    /// The stalled stage and which of its divisors ([`logic::Stuck::requests`]) this is.
+    stuck: logic::Stuck,
+    step: usize,
+    /// The remapped Globals offset and the value it held.
+    offset: usize,
+    saved: u32,
+    armed_ns: u64,
+    /// The firmware was told to keep the GPU powered for the request, so the restore can
+    /// always be imported; idle power-off is permitted again after the restore.
+    power_held: bool,
 }
 
 impl Recovery {
@@ -113,6 +142,8 @@ impl Recovery {
             window_count: 0,
             running: false,
             fwlog_remaining: super::channel::RECOVERY_FWLOG_CAP,
+            stall_since: None,
+            request: None,
         })
     }
 
@@ -121,7 +152,12 @@ impl Recovery {
     }
 
     pub(crate) fn needs_repoll(&self) -> bool {
-        self.running
+        self.running || self.request.is_some()
+    }
+
+    /// A host request is armed: its outcome is checked on every pass, flights or not.
+    pub(crate) fn request_armed(&self) -> bool {
+        self.request.is_some()
     }
 }
 
@@ -182,11 +218,12 @@ impl Firmware {
     /// suspect work can complete normally; the poll owner separately proves an
     /// abort before retiring it without a full receipt.
     pub(crate) fn retire_outcome_at(&mut self, index: usize, receipt: Retirement) -> Result {
-        let affected = self
-            .engine
-            .flights
-            .get(index)
-            .is_some_and(|flight| flight.doomed);
+        let flight = self.engine.flights.get(index);
+        // The host asked the firmware to end it: a hang, whatever the receipt says.
+        if flight.is_some_and(|flight| flight.host_request) {
+            return Err(ETIMEDOUT);
+        }
+        let affected = flight.is_some_and(|flight| flight.doomed);
         if receipt.job_failed(affected) {
             Err(EIO)
         } else {
@@ -194,9 +231,9 @@ impl Firmware {
         }
     }
 
-    /// Protocol errors and transport loss always retain uncertain owners.
-    /// A deadline without a firmware recovery notification is not permission
-    /// to manipulate undocumented preemption controls.
+    /// Protocol errors and transport loss always retain uncertain owners. A deadline without a
+    /// firmware recovery notification is watched, then answered with a host request (module
+    /// documentation); owners are released only on a receipt or a firmware recovery.
     #[inline(never)]
     pub(crate) fn check_hangs(&mut self, done: &mut Completions) -> Result {
         if let Some(error) = self.recovery.failed {
@@ -212,7 +249,29 @@ impl Firmware {
                 self.fail_stop(EIO, done);
                 return Err(EIO);
             }
+            if let Some(since) = self.recovery.stall_since.take() {
+                dev_warn!(
+                    self.dev(),
+                    "G16: firmware recovery started {} ms after the host deadline{}\n",
+                    logic::ms_since(now_ns(), since),
+                    if self.recovery.request.is_some() {
+                        ", with a host request armed"
+                    } else {
+                        ""
+                    }
+                );
+            }
             if let Err(error) = self.recover() {
+                self.fail_stop(error, done);
+                return Err(error);
+            }
+            // The recovery answered a host request: restore the divisor before publishing.
+            if let Err(error) = self.host_request_disarm() {
+                dev_err!(
+                    self.dev(),
+                    "G16: host request not restored after recovery ({:?}): fail-stop\n",
+                    error
+                );
                 self.fail_stop(error, done);
                 return Err(error);
             }
@@ -222,7 +281,18 @@ impl Firmware {
             self.fail_stop(EIO, done);
             return Err(EIO);
         }
-        if !self.engine.flights.is_empty() {
+        if let Some(request) = self.recovery.request {
+            return self.host_request_outcome(request, done);
+        }
+        if self.engine.flights.is_empty() {
+            if let Some(since) = self.recovery.stall_since.take() {
+                dev_warn!(
+                    self.dev(),
+                    "G16: stalled work retired {} ms after the host deadline; no action taken\n",
+                    logic::ms_since(now_ns(), since)
+                );
+            }
+        } else {
             const CP: usize = super::hw::sizes::COMPUTE_PIPES;
             self.progress();
             let now = now_ns();
@@ -280,16 +350,323 @@ impl Firmware {
             }
             // Ray traversal and AS builds: every flight of such a job (`Job::long`).
             let render_deadline = self.recovery.deadlines.select(false, has_long_render);
-            if (has_render && logic::expired(now, render_deadline)) || compute_expired {
-                dev_err!(
-                    self.dev(),
-                    "M4 GPU administrative command deadline exceeded without firmware recovery; retaining owners and fail-stop (not proof of quiescence)\n"
-                );
-                self.log_stall(now);
-                self.fail_stop(ETIMEDOUT, done);
-                return Err(ETIMEDOUT);
+            if !((has_render && logic::expired(now, render_deadline)) || compute_expired) {
+                if let Some(since) = self.recovery.stall_since.take() {
+                    dev_warn!(
+                        self.dev(),
+                        "G16: stalled work moved again {} ms after the host deadline; no action taken\n",
+                        logic::ms_since(now, since)
+                    );
+                }
+                return Ok(());
+            }
+            match self.recovery.stall_since {
+                None => {
+                    dev_err!(
+                        self.dev(),
+                        "M4 GPU administrative command deadline exceeded without firmware recovery; watching it for {} ms before asking the firmware to end it\n",
+                        logic::STALL_GRACE_NS / 1_000_000
+                    );
+                    self.log_stall(now);
+                    self.recovery.stall_since = Some(now);
+                }
+                Some(since) if !logic::expired(now, since.saturating_add(logic::STALL_GRACE_NS)) => {}
+                Some(_) => {
+                    self.log_stall(now);
+                    if let Err(error) = self.host_request_arm(now) {
+                        dev_err!(
+                            self.dev(),
+                            "G16: no host request ({:?}); retaining owners and fail-stop (not proof of quiescence)\n",
+                            error
+                        );
+                        self.fail_stop(ETIMEDOUT, done);
+                        return Err(ETIMEDOUT);
+                    }
+                }
             }
         }
+        Ok(())
+    }
+
+    /// The oldest flight of every render pair and compute pipe whose stage stamps are
+    /// unfinished: its index in `engine.flights` and the stage.
+    fn stalled_flights(
+        &self,
+    ) -> [Option<(usize, logic::Stuck)>; super::hw::sizes::RENDER_PAIRS + super::hw::sizes::COMPUTE_PIPES]
+    {
+        use super::hw::sizes;
+        let mut out = [None; sizes::RENDER_PAIRS + sizes::COMPUTE_PIPES];
+        let flights = &self.engine.flights;
+        for pair in 0..sizes::RENDER_PAIRS {
+            let Some(index) = flights
+                .iter()
+                .position(|f| f.renders != 0 && f.render_pair as usize == pair)
+            else {
+                continue;
+            };
+            let f = &flights[index];
+            let r = &self.graph.render[pair];
+            let (Ok(ta), Ok(fs)) = (r.fw_stamp[0].r32(0), r.user_stamp[1].r32(0)) else {
+                continue;
+            };
+            let stuck = logic::Stuck::render(
+                ta,
+                f.ta_target,
+                self.engine.ta_target[pair],
+                fs,
+                f.fs_target,
+                self.engine.fs_target[pair],
+            );
+            if stuck != logic::Stuck::Receipt {
+                out[pair] = Some((index, stuck));
+            }
+        }
+        for pipe in 0..sizes::COMPUTE_PIPES {
+            let Some(index) = flights
+                .iter()
+                .position(|f| f.computes != 0 && f.compute_pipe as usize == pipe)
+            else {
+                continue;
+            };
+            let f = &flights[index];
+            let Ok(stamp) = self.graph.compute[pipe].user_stamp.r32(0) else {
+                continue;
+            };
+            let stuck = logic::Stuck::compute(stamp, f.target, self.engine.target[pipe]);
+            if stuck != logic::Stuck::Receipt {
+                out[sizes::RENDER_PAIRS + pipe] = Some((index, stuck));
+            }
+        }
+        out
+    }
+
+    /// Asks the firmware to end the stalled work of the client whose stalled flight was
+    /// published first, the way G15 does: a Globals context-store request divisor of its stage
+    /// ([`logic::Stuck::requests`]) is set to 1 and Globals imported. Publication stays frozen
+    /// until [`Self::host_request_outcome`]. Only that client's stalled flights are marked; they
+    /// fail with ETIMEDOUT whatever receipt they retire with, and only a receipt or a firmware
+    /// recovery retires them. `Err` leaves the caller to fail-stop.
+    fn host_request_arm(&mut self, now: u64) -> Result {
+        let stalled = self.stalled_flights();
+        let Some((first, stuck)) = stalled
+            .iter()
+            .flatten()
+            .copied()
+            .min_by_key(|&(index, _)| self.engine.flights[index].published_ns)
+        else {
+            // Every stamp reached: no stage to end, only a receipt missing.
+            return Err(ENOENT);
+        };
+        let &at = stuck.requests().first().ok_or(ENOENT)?;
+        // The stalled work keeps the GPU powered now; keep it powered until the restore is
+        // imported, or the firmware may power it down after the work ends and the restore
+        // could not be posted (the control generation register is a GPU register).
+        let power_held = self.session.idle_power_off();
+        if power_held {
+            match self.idle_power_policy(false) {
+                // The firmware halted for its own recovery: the next pass answers that. Its
+                // Globals import permits idle power-off again.
+                Err(error) if error == EBUSY => {
+                    let _ = self.idle_power_word(true);
+                    dev_warn!(
+                        self.dev(),
+                        "G16: firmware halted while the host prepared its request\n"
+                    );
+                    return Ok(());
+                }
+                result => result?,
+            }
+        }
+        let status = self.engine.flights[first].job.vm.status.clone();
+        let mut marked = 0u32;
+        for &(index, _) in stalled.iter().flatten() {
+            let f = &mut self.engine.flights[index];
+            if Arc::ptr_eq(&f.job.vm.status, &status) {
+                f.host_request = true;
+                f.doomed = true;
+                // An abort is accepted only with the passed-abort gates of a recovery suspect.
+                f.recovery_suspect = true;
+                f.recovery_started_ns = now;
+                marked += 1;
+            }
+        }
+        self.engine.frozen = true;
+        let (comm, pid) = status.client();
+        dev_warn!(
+            self.dev(),
+            "G16: asking the firmware to end {} stalled flight(s) of {}[{}] ({})\n",
+            marked,
+            comm,
+            pid,
+            stuck.describe()
+        );
+        self.host_request_post(stuck, 0, at, now, power_held)
+    }
+
+    /// Writes 1 to the request divisor at (25G83) Globals `at` and posts the import without
+    /// waiting (the firmware may halt before it consumes it), recording what to restore.
+    fn host_request_post(
+        &mut self,
+        stuck: logic::Stuck,
+        step: usize,
+        at: usize,
+        now: u64,
+        power_held: bool,
+    ) -> Result {
+        let offset =
+            super::fw::initdata::remap(self.init.layout.globals, at, 4).map_err(|()| EINVAL)?;
+        let globals = self.init.globals.clone().ok_or(ENODEV)?;
+        let saved = globals.r32(offset)?;
+        globals.w32(offset, 1)?;
+        wmb();
+        self.recovery.request = Some(HostRequest {
+            stuck,
+            step,
+            offset,
+            saved,
+            armed_ns: now,
+            power_held,
+        });
+        let import = self.init.abi.devctl().import_globals;
+        let posted = self.devctl(&DevCtl::op(import), false);
+        dev_warn!(
+            self.dev(),
+            "G16: host request {}: Globals +{:#x} {} -> 1, import {:?}\n",
+            step + 1,
+            offset,
+            saved,
+            posted
+        );
+        posted
+    }
+
+    /// The outcome of an armed host request: its flights retired (the client loses its device,
+    /// everyone else continues once the divisor is restored), the budget ran out (the next
+    /// divisor of the stage, else fail-stop), or neither yet. A firmware recovery is answered by
+    /// [`Self::check_hangs`] first.
+    fn host_request_outcome(&mut self, request: HostRequest, done: &mut Completions) -> Result {
+        let now = now_ns();
+        if !self.engine.flights.iter().any(|f| f.host_request) {
+            self.recovery.hang_kills += 1;
+            dev_warn!(
+                self.dev(),
+                "G16: the firmware ended the stalled work {} ms after host request {}; only its client loses the device\n",
+                logic::ms_since(now, request.armed_ns),
+                request.step + 1
+            );
+            if let Err(error) = self.host_request_disarm() {
+                dev_err!(
+                    self.dev(),
+                    "G16: host request not restored ({:?}): fail-stop\n",
+                    error
+                );
+                self.fail_stop(error, done);
+                return Err(error);
+            }
+            self.recovery.stall_since = None;
+            self.renew_deadlines();
+            return Ok(());
+        }
+        if !logic::expired(now, request.armed_ns.saturating_add(logic::REQUEST_BUDGET_NS)) {
+            return Ok(());
+        }
+        dev_err!(
+            self.dev(),
+            "G16: host request {} (Globals +{:#x} = 1) ended nothing in {} ms\n",
+            request.step + 1,
+            request.offset,
+            logic::REQUEST_BUDGET_NS / 1_000_000
+        );
+        self.log_stall(now);
+        let next = request.stuck.requests().get(request.step + 1).copied();
+        let escalated = match next {
+            Some(at) => self.host_request_restore(&request).and_then(|()| {
+                self.host_request_post(request.stuck, request.step + 1, at, now, request.power_held)
+            }),
+            None => Err(ETIMEDOUT),
+        };
+        if let Err(error) = escalated {
+            dev_err!(
+                self.dev(),
+                "G16: no further host request ({:?}); retaining owners and fail-stop (not proof of quiescence)\n",
+                error
+            );
+            self.fail_stop(ETIMEDOUT, done);
+            return Err(ETIMEDOUT);
+        }
+        Ok(())
+    }
+
+    /// Writes back a request's saved divisor and waits for the firmware to import it. EAGAIN
+    /// (the GPU powered down, without the power hold) is retried within the request budget.
+    fn host_request_restore(&mut self, request: &HostRequest) -> Result {
+        let globals = self.init.globals.clone().ok_or(ENODEV)?;
+        globals.w32(request.offset, request.saved)?;
+        wmb();
+        let import = self.init.abi.devctl().import_globals;
+        let start = now_ns();
+        loop {
+            match self.devctl(&DevCtl::op(import), true) {
+                Err(error)
+                    if error == EAGAIN
+                        && !logic::expired(
+                            now_ns(),
+                            start.saturating_add(logic::REQUEST_BUDGET_NS),
+                        ) =>
+                {
+                    poll_sleep()
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Restores an armed host request's divisor (waited import) and the idle power policy,
+    /// then lets publication resume.
+    fn host_request_disarm(&mut self) -> Result {
+        let Some(request) = self.recovery.request else {
+            return Ok(());
+        };
+        self.host_request_restore(&request)?;
+        // Idle power-off again, as at boot. A failure costs only power, as after a sleep.
+        let policy = if request.power_held {
+            self.idle_power_policy(true)
+        } else {
+            Ok(())
+        };
+        dev_warn!(
+            self.dev(),
+            "G16: host request restored: Globals +{:#x} = {}, idle power-off {:?}\n",
+            request.offset,
+            request.saved,
+            policy
+        );
+        self.recovery.request = None;
+        self.engine.frozen = false;
+        Ok(())
+    }
+
+    /// The boot power policy's two halves, as boot sends them: the Globals word a firmware
+    /// import reads, then the waited control. `false` wakes the GPU and holds it powered.
+    fn idle_power_policy(&mut self, allow: bool) -> Result {
+        self.idle_power_word(allow)?;
+        self.devctl(&DevCtl::idle_power_off(allow), true)
+    }
+
+    /// The Globals idle power-off word alone, followed by a write barrier.
+    fn idle_power_word(&self, allow: bool) -> Result {
+        let at = super::fw::initdata::remap(
+            self.init.layout.globals,
+            super::fw::initdata::GLOBALS_IDLE_POWER_OFF,
+            4,
+        )
+        .map_err(|()| EINVAL)?;
+        self.init
+            .globals
+            .as_ref()
+            .ok_or(ENODEV)?
+            .w32(at, u32::from(allow))?;
+        wmb();
         Ok(())
     }
 
@@ -472,6 +849,14 @@ impl Firmware {
     }
 
     pub(crate) fn fail_stop(&mut self, error: Error, done: &mut Completions) {
+        // Put an armed request's divisor back in memory; nothing is imported or published again.
+        if let Some(request) = self.recovery.request.take() {
+            if let Some(globals) = self.init.globals.as_ref() {
+                let _ = globals.w32(request.offset, request.saved);
+                wmb();
+            }
+        }
+        self.recovery.stall_since = None;
         if self.recovery.failed.is_none() {
             self.recovery.failed = Some(error);
             self.floor_power(error);

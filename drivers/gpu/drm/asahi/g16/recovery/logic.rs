@@ -136,8 +136,8 @@ impl Stall {
 }
 
 /// Where the oldest flight of a render pair or compute pipe stopped when the host deadline
-/// expired, from its native stage stamps. Diagnostic only: it names the stage for the fail-stop
-/// report and decides nothing.
+/// expired, from its native stage stamps. It names the stage in the stall report and picks the
+/// host request's divisors ([`Stuck::requests`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Stuck {
     /// Tiling (vertex/TA) has not reached the flight's TA stamp.
@@ -185,6 +185,33 @@ impl Stuck {
             Self::Fragment => "fragment unfinished, tiling done",
             Self::Compute => "compute unfinished",
             Self::Receipt => "all stages reached, receipt missing",
+        }
+    }
+}
+
+/// After the host deadline expires with no firmware recovery, how much longer the host watches
+/// the stalled stage (it may move again, or the firmware may start its own recovery) before it
+/// asks the firmware to end the work.
+pub(crate) const STALL_GRACE_NS: u64 = 10_000_000_000;
+/// Outcome budget of a host request: the requested flights retire, or the firmware starts a
+/// recovery (phase 1), within it; otherwise the device fail-stops (G15 `KILL_BUDGET_MS`).
+pub(crate) const REQUEST_BUDGET_NS: u64 = 2_000_000_000;
+/// Globals context-store request divisors, 25G83 offsets remapped per ABI: compute and
+/// fragment, the G15 `COMPUTE_KILL` and `FRAGMENT_KILL` words. A request writes 1 and imports
+/// Globals; the saved value is restored and imported again before anything is published.
+pub(crate) const COMPUTE_REQUEST: usize = 0x1c;
+pub(crate) const FRAGMENT_REQUEST: usize = 0x24;
+
+impl Stuck {
+    /// The Globals divisors a host request for a flight stopped here writes, one at a time,
+    /// each with its own budget. G15 has no tiling request; a tiling stall tries the fragment
+    /// request, then the compute request.
+    pub(crate) const fn requests(self) -> &'static [usize] {
+        match self {
+            Self::Tiling => &[FRAGMENT_REQUEST, COMPUTE_REQUEST],
+            Self::Fragment => &[FRAGMENT_REQUEST],
+            Self::Compute => &[COMPUTE_REQUEST],
+            Self::Receipt => &[],
         }
     }
 }
@@ -668,6 +695,10 @@ mod tests {
         );
         assert_eq!(Stuck::compute(0x100, 0x200, 0x200), Stuck::Compute);
         assert_eq!(Stuck::compute(0x200, 0x200, 0x200), Stuck::Receipt);
+        assert_eq!(Stuck::Tiling.requests(), &[FRAGMENT_REQUEST, COMPUTE_REQUEST]);
+        assert_eq!(Stuck::Fragment.requests(), &[FRAGMENT_REQUEST]);
+        assert_eq!(Stuck::Compute.requests(), &[COMPUTE_REQUEST]);
+        assert!(Stuck::Receipt.requests().is_empty());
         assert_eq!(ms_since(5_000_000_000, 0), u64::MAX);
         assert_eq!(ms_since(5_000_000_000, 1_000_000_000), 4000);
         assert_eq!(ms_since(1, 2), 0);

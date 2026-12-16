@@ -1061,6 +1061,11 @@ impl Firmware {
             ret = self.retired_flight_classes(&mut check_compute, &mut check_render);
         }
         self.recovery.receipt_fault = ret.is_err();
+        // A host request's flights may have retired: restore its divisor before anything else
+        // is published, while the GPU is still awake.
+        if retired_any && self.recovery.request_armed() {
+            self.check_hangs(done)?;
+        }
         Ok(retired_any)
     }
 
