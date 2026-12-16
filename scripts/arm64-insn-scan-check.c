@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "apple_insn_rules.h"
 #include "insn_scan.h"
 
 struct sym_entry {
@@ -645,8 +646,9 @@ static int print_grouped_report(struct hit_list *hl)
 static void usage(const char *prog)
 {
 	fprintf(stderr,
-		"Usage: %s [--class forbid|report|all] [--no-fail] <vmlinux|module.ko> [...]\n"
+		"Usage: %s [--apple] [--class forbid|report|all] [--no-fail] <vmlinux|module.ko> [...]\n"
 		"Scan executable sections of AArch64 ELF files against classified instruction tables.\n"
+		"  --apple    Use the Apple GL2/SPRR policy table (forbid vs hardware-blocked report)\n"
 		"  --class C  Select rule class to scan (default: all)\n"
 		"  --no-fail  Exit 0 even when matches are found\n",
 		prog);
@@ -668,6 +670,11 @@ int main(int argc, char **argv)
 	tables[nr_tables++] = &arm64_vhe_sysreg_forbidden_table;
 
 	for (i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--apple") == 0) {
+			tables[0] = &apple_gl2_policy_table;
+			first_file++;
+			continue;
+		}
 		if (strcmp(argv[i], "--no-fail") == 0) {
 			no_fail = true;
 			first_file++;

@@ -2563,6 +2563,25 @@ config ARM64_APPLE_SPRR
 	  Code writing to its own instruction page is unsupported. Use only
 	  for development boots with an independent recovery path.
 
+config ARM64_APPLE_TEXT_PROTECT
+	bool "Apple Silicon GL2/SPRR executable text protection backend"
+	depends on ARM64_APPLE_SPRR
+	select ARM64_TEXT_PROTECT
+	select ARM64_INSN_SCAN
+	help
+	  Supply the Apple Silicon GL2/SPRR instruction policy table to the
+	  arm64 executable text protection funnel.
+
+	  Until a GL2 monitor backend performs the text writes and PTE
+	  permission changes itself (returning ARM64_TEXT_PROTECT_HANDLED),
+	  the built-in software scanner is advisory only: it checks the source
+	  buffer or range before a mapping changes, and memory can still be
+	  modified afterwards through another mapping. Accordingly, this
+	  backend stays inactive by default and must be opted into on the
+	  kernel command line with apple_text_protect=1.
+
+	  If unsure, say N.
+
 config ARM64_CTXR_EXECMEM
 	bool "Confine kernel executable code to a fixed physical window (CTXR)"
 	depends on EXECMEM && MMU
