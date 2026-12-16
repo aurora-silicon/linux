@@ -485,7 +485,12 @@ struct brcmf_cfg80211_info {
 	bool awdl_attaching;
 	/* Protected by wedge_lock. */
 	struct brcmf_join_wedge wedge;
-	spinlock_t wedge_lock; /* Protects @wedge. */
+	spinlock_t wedge_lock; /* Protects @wedge and @join_giving_up. */
+	/*
+	 * The join watchdog is giving a join up: set before it reports the
+	 * join failed and cleared once the link is down.
+	 */
+	bool join_giving_up;
 	/*
 	 * scan_request was refused as busy while idle and is waiting for
 	 * escan_timeout to report it aborted; the firmware has no scan to abort.

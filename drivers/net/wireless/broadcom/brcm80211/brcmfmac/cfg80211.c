@@ -8278,6 +8278,38 @@ done:
 	return false;
 }
 
+/*
+ * Whether a roam reported on @vif is to be ignored, because the join it would
+ * answer or the link it would move was given up.
+ *
+ * A roam is the answer to the join the supplicant started when one is
+ * waiting: claim it before the blocking BRCMF_C_GET_BSS_INFO in
+ * brcmf_bss_roaming_done(), so that the join watchdog cannot give the join up
+ * and take the link down under this event. A roam the firmware made on its
+ * own answers no join and is only reported, unless the watchdog is giving a
+ * reassociation up: it ends the join for cfg->wedge when it reports it failed
+ * and clears BRCMF_VIF_STATUS_CONNECTED only after that, from a context this
+ * event thread does not wait for, so a roam landing in between would
+ * otherwise be reported after the disconnect and leave CONNECTED set over a
+ * link that is gone. join_giving_up covers that window, and the CONNECTED
+ * test what comes after it.
+ */
+static bool brcmf_roam_given_up(struct brcmf_cfg80211_info *cfg,
+				struct brcmf_cfg80211_vif *vif)
+{
+	bool given_up;
+
+	if (brcmf_wedge_join_not_taken(cfg, vif))
+		return !test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTING,
+					   &vif->sme_state);
+
+	spin_lock_bh(&cfg->wedge_lock);
+	given_up = (cfg->join_giving_up && brcmf_wedge_timed_vif(cfg, vif)) ||
+		   !test_bit(BRCMF_VIF_STATUS_CONNECTED, &vif->sme_state);
+	spin_unlock_bh(&cfg->wedge_lock);
+	return given_up;
+}
+
 static s32
 brcmf_bss_roaming_done(struct brcmf_cfg80211_info *cfg,
 		       struct net_device *ndev,
@@ -8298,16 +8330,7 @@ brcmf_bss_roaming_done(struct brcmf_cfg80211_info *cfg,
 
 	brcmf_dbg(TRACE, "Enter\n");
 
-	/*
-	 * A roam is the answer to the join the supplicant started when one is
-	 * waiting: claim it before the blocking BRCMF_C_GET_BSS_INFO below, so
-	 * that the join watchdog cannot give the join up and take the link
-	 * down under this event. A roam the firmware made on its own answers
-	 * no join and is only reported.
-	 */
-	if (brcmf_wedge_join_not_taken(cfg, ifp->vif) &&
-	    !test_and_clear_bit(BRCMF_VIF_STATUS_CONNECTING,
-				&ifp->vif->sme_state)) {
+	if (brcmf_roam_given_up(cfg, ifp->vif)) {
 		brcmf_dbg(CONN, "roam after the join was given up, ignoring\n");
 		return -EALREADY;
 	}
@@ -8561,9 +8584,16 @@ static void brcmf_join_watchdog_worker(struct wiphy *wiphy,
 	 * answer comes from the event thread, which does not hold this mutex,
 	 * so a link-up landing between the test above and here would be
 	 * reported as a success and then torn down below.
+	 *
+	 * Reporting it ends the join for cfg->wedge, and a reassociation is
+	 * still CONNECTED until brcmf_link_down(): join_giving_up tells
+	 * brcmf_roam_given_up() that a roam in between moves no link.
 	 */
+	spin_lock_bh(&cfg->wedge_lock);
+	cfg->join_giving_up = true;
+	spin_unlock_bh(&cfg->wedge_lock);
 	if (brcmf_bss_connect_done(cfg, ndev, &e, false))
-		return;
+		goto out;
 	wiphy_err(cfg->wiphy,
 		  "join to %pM%s got no answer from the firmware in %d ms, giving it up\n",
 		  vif->profile.bssid, connected ? " (a reassociation)" : "",
@@ -8574,6 +8604,10 @@ static void brcmf_join_watchdog_worker(struct wiphy *wiphy,
 	brcmf_init_prof(&vif->profile);
 	if (connected)
 		brcmf_net_setcarrier(ifp, false);
+out:
+	spin_lock_bh(&cfg->wedge_lock);
+	cfg->join_giving_up = false;
+	spin_unlock_bh(&cfg->wedge_lock);
 }
 
 /*
