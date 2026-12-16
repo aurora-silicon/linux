@@ -2263,6 +2263,12 @@ static __always_inline bool arch_can_batch_clear_ptes(void)
 	return arm64_pgtable_clear_batch_enabled();
 }
 
+#define arch_wants_lazy_mmu_filemap arch_wants_lazy_mmu_filemap
+static __always_inline bool arch_wants_lazy_mmu_filemap(void)
+{
+	return arm64_pgtable_write_batch_enabled();
+}
+
 #define get_and_clear_full_ptes_batch get_and_clear_full_ptes_batch
 static inline void get_and_clear_full_ptes_batch(struct mm_struct *mm,
 				unsigned long addr, pte_t *ptep,
