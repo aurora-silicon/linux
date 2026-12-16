@@ -184,8 +184,17 @@ void __init arm64_pgtable_apply_early_overrides(void)
 		flags |= ARM64_PGTABLE_NO_TABLE_ATTRS;
 	if (arm64_test_sw_feature_override(ARM64_SW_FEATURE_OVERRIDE_NO_CONT_PTE))
 		flags |= ARM64_PGTABLE_NO_CONT_BIT;
+	if (arm64_test_sw_feature_override(ARM64_SW_FEATURE_OVERRIDE_NO_PMD_BLOCK))
+		flags |= ARM64_PGTABLE_NO_PMD_BLOCK;
+	if (arm64_test_sw_feature_override(ARM64_SW_FEATURE_OVERRIDE_NO_PUD_BLOCK))
+		flags |= ARM64_PGTABLE_NO_PUD_BLOCK;
+	if (arm64_test_sw_feature_override(ARM64_SW_FEATURE_OVERRIDE_PAGE_SIZED_PGD))
+		flags |= ARM64_PGTABLE_PAGE_SIZED_PGD;
 
 	arm64_pgtable_write_hooks_restrict(flags);
+
+	if (arm64_test_sw_feature_override(ARM64_SW_FEATURE_OVERRIDE_RESERVE_VA))
+		arm64_pgtable_request_reserved_va(PMD_SIZE, PMD_SIZE);
 }
 
 static int __init early_pgtable_restrict_flag(char *arg, unsigned long flag)
