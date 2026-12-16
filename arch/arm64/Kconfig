@@ -2563,6 +2563,17 @@ config ARM64_APPLE_SPRR
 	  Code writing to its own instruction page is unsupported. Use only
 	  for development boots with an independent recovery path.
 
+config ARM64_PGTABLE_WRITE_HOOKS
+	bool "Mediate arm64 page-table entry writes through backend hooks"
+	help
+	  Route arm64 stage-1 page-table entry updates and page-table page
+	  lifecycle transitions through a static-key-guarded hook interface.
+	  Backends such as hypervisors, privileged monitors, protection-key
+	  schemes, or debug auditors can register callbacks at boot.
+
+	  When no backend is registered, the static key remains off and entry
+	  updates execute inline.
+
 config ARM64_CTXR_EXECMEM
 	bool "Confine kernel executable code to a fixed physical window (CTXR)"
 	depends on EXECMEM && MMU
