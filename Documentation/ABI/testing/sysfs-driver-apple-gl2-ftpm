@@ -1,0 +1,20 @@
+What:		/sys/bus/platform/devices/*aura-gl2-ftpm/quote
+Date:		December 2026
+Contact:	linux-integrity@vger.kernel.org
+Description:
+		Root can write a nonzero 32-byte challenge as 64 hexadecimal
+		digits, optionally followed by a newline. Reading requests a
+		new P-256 quote over PCRs 0-7, 9-12 and 14. The response has
+		four newline-separated name=value fields in hexadecimal.
+
+		ak_spki is the DER SubjectPublicKeyInfo. tpms and sig are
+		the TPM wire encodings of TPMS_ATTEST and TPMT_SIGNATURE.
+		binding_digest is the SHA-256 digest of the NUL-terminated
+		ASCII string "Aurora/EL2/AK-Binding/v1", the challenge, the
+		SHA-256 hash of ak_spki and the quoted PCR digest, in order.
+
+		The most recently written challenge is shared by all readers.
+		Verify extraData against the original challenge and authenticate
+		the public key independently. A signature alone proves no
+		device identity. Reads return ENODATA before the first write
+		and EOPNOTSUPP on firmware without the attestation extension.
