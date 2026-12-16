@@ -37,7 +37,11 @@ that must fail.
   each hand table to the fact it models (allocation arrays, version words, the
   u16 interface-version array, fixed-size structs) across `g17/fw/m5/`,
   `g18/fw/` and `g17/fw/initdata/v26b123.rs`. `--coverage` lists the facts no
-  driver table carries yet. On 27.2 the G17P driver encodes the common
+  driver table carries yet. Run `--check-aurora drivers/gpu/drm/aurora` to
+  verify that driver's InitData root words separately. It checks the shared
+  G17P and G16X words against both GPU profiles, including the second G16X
+  copy in the 27.2 root writer. Coverage here refers only to root words.
+  On 27.2 the G17P driver encodes the common
   policy, so its 23-entry table takes the G18G policy extent from the same
   build. The generator preserves the G17P region C size and omits the AON
   PTD. Both checks reject a different policy extent. A build marked
