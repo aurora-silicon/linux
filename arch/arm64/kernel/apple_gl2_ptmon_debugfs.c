@@ -50,6 +50,8 @@ static int ptmon_info_show(struct seq_file *m, void *v)
 		   apple_gl2_ptmon_stop_stage_name());
 	seq_printf(m, "debug_arm_mode: %s\n",
 		   apple_gl2_ptmon_arm_mode_name());
+	seq_printf(m, "debug_ttbr0_mismatches: %llu\n",
+		   apple_gl2_ptmon_ttbr0_mismatches());
 #endif
 	if (tr->stop_reason)
 		seq_printf(m, "stop_reason: %s\n", tr->stop_reason);
