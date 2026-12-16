@@ -321,5 +321,32 @@ for label, body, version, negative in [('mode26', mode, 26, False), ('mode27', m
     code = pre + 'static int evaluate(struct apple_dcp *dcp,bool keep_mode,struct cookie *cookie) { int ret;\n' + body + '{ modesets++; }\nreturn 0;\n}\n' + tests
     run(label, code, negative, extra=(f'-DDCP_FW_VER={version}',))
 
-assert len(results) == 23
-print('PASS: 22 compiled merge-boundary runs, including runtime controls', flush=True)
+# Early restart and refused-stop recovery: a panel that was soft-off before sleep keeps no mode and gets no replayed frame.
+keeps = re.findall(r'\tWRITE_ONCE\(dcp->v27_keep_mode, !READ_ONCE\(dcp->v27_dpms_was_soft_off\)\);\n(?:[^\n]*\n){1,3}?\t\tiomfb_v27_wake_present\(dcp\);\n', sleep)
+assert len(keeps) == 2 and all('reopen(dcp, e);' in k for k in keeps)
+soft_off = '!READ_ONCE(dcp->v27_dpms_was_soft_off)'
+pre = common + r"""
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+struct apple_dcp { bool v27_keep_mode, v27_dpms_was_soft_off, s2r_fw_down, pipe_enabled_h17p; };
+static int reopens, presents;
+static void dcp_v27_early_reopen(struct apple_dcp *d, void *e) { reopens++; }
+static void iomfb_v27_wake_present(struct apple_dcp *d) { presents++; }
+"""
+tests = r"""
+int main(void) {
+ struct apple_dcp d={.v27_dpms_was_soft_off=true,.pipe_enabled_h17p=true};
+ evaluate(&d,0); assert(!d.v27_keep_mode && reopens==1 && presents==0);
+ d.v27_dpms_was_soft_off=false; evaluate(&d,0); assert(d.v27_keep_mode && reopens==2 && presents==1);
+ d.pipe_enabled_h17p=false; evaluate(&d,0); assert(d.v27_keep_mode && reopens==3 && presents==1);
+}
+"""
+for i, keep in enumerate(keeps):
+    assert keep.count(soft_off) == 1
+    for label, body, negative in [(f'restart-keep-{i}', keep, False),
+                                  (f'restart-keep-{i}-always', keep.replace(soft_off, 'true'), True)]:
+        run(label, pre + 'static void evaluate(struct apple_dcp *dcp, void *e) {\n' + body + '}\n' + tests, negative,
+            extra=('-Wno-unused-label',))
+
+assert len(results) == 27
+print('PASS: 27 compiled merge-boundary runs, including runtime controls', flush=True)
