@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! Clean-slate, lean, lock-minimal Rust DRM GPU driver for Apple Silicon AGX
-//! (G15G, G15S, G15C, G16G, G16S, G17P, G17S, and G17C).
+//! (G15G, G15S, G15C, G16G, G16S, G17P, G17S, G17C, G17G, and G18G).
 
 mod abi;
 mod admission;
@@ -12,6 +12,7 @@ mod fence;
 mod file;
 mod fw;
 mod gem;
+mod hal400;
 mod initdata;
 mod power;
 mod qos;

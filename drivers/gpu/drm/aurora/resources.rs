@@ -775,6 +775,29 @@ impl PoolGeometry {
         })
     }
 
+    /// HAL400 (G18G) UMA block-pool geometry: 1 MiB blocks behind a 1 MiB-aligned
+    /// sparse directory and 16 KiB block-list table span.
+    pub(crate) fn g18(blocks: usize, uscs: u32) -> Result<Self> {
+        let (geom, _, block_list_off, table_bytes) =
+            crate::hal400::g18_uma_table_layout(uscs).ok_or(EINVAL)?;
+        let block_bytes = crate::hal400::G18_UMA_BLOCK_BYTES;
+        if blocks == 0 || blocks > geom.block_count as usize {
+            return Err(EINVAL);
+        }
+        let pages = blocks
+            .checked_mul(block_bytes / 0x1000)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(EINVAL)?;
+        Ok(Self {
+            blocks,
+            block_bytes,
+            directory_entries: geom.block_count,
+            pages,
+            directory_bytes: block_list_off,
+            freelist_bytes: table_bytes.checked_sub(block_list_off).ok_or(EINVAL)?,
+        })
+    }
+
     /// Bytes of one backing holding the directory, the block list and every block.
     pub(crate) fn backing_bytes(&self) -> Result<usize> {
         self.blocks
