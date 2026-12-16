@@ -8446,6 +8446,11 @@ mod tests {
         let mut ctl = StageAController::new();
         assert_eq!(ctl.arm(ctl.can_restart(classic), quiet, 0), Err(EOPNOTSUPP));
         checks!(ctl.arm(ctl.can_restart(neo), quiet, 0).is_ok()); ok!(ctl.cancel());
+        checks!(ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x8122))), quiet, 0).is_ok());
+        ok!(ctl.cancel());
+        assert_eq!(
+            ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x6031))), quiet, 0), Err(EOPNOTSUPP)
+        );
         ctl.fabric = FabricSnapshot::capture(classic, 0x0100_1000, |_| 1);
         checks!(ctl.arm(ctl.can_restart(classic), quiet, 0).is_ok()); ok!(ctl.cancel());
         for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
@@ -8460,10 +8465,12 @@ mod tests {
         let mut classic = *ok!(chip::lookup_by_id(0x8132));
         let mut dual = *ok!(chip::lookup_by_id(0x8140));
         classic.chip_id = 0; dual.chip_id = 0;
-        let t6030 = ok!(chip::lookup_by_id(0x6030));
+        let (t8122, t6030, t6031) = (
+            ok!(chip::lookup_by_id(0x8122)), ok!(chip::lookup_by_id(0x6030)),
+            ok!(chip::lookup_by_id(0x6031)),
+        );
         checks!(sleep::supported(&classic), sleep::supported(&dual),
-                !sleep::supported(ok!(chip::lookup_by_id(0x8122))),
-                !sleep::supported(ok!(chip::lookup_by_id(0x6031))),
+                sleep::supported(t8122), !sleep::supported(t6031),
                 !sleep::supported(ok!(chip::lookup_by_id(0x6040))),
                 !sleep::supported(ok!(chip::lookup_by_id(0x6041))),
                 sleep::supported(t6030));
@@ -8484,6 +8491,7 @@ mod tests {
             checks!(!sleep::supported(&no_prep));
         }
         eqs!(
+            sleep::policy_flags(t8122) => sleep::SLEEP_F_CLASSIC | sleep::SLEEP_F_STRICT_RAISE_POLL,
             sleep::policy_flags(t6030) => sleep::SLEEP_F_CLASSIC | sleep::SLEEP_F_STRICT_RAISE_POLL,
             sleep::policy_flags(ok!(chip::lookup_by_id(0x8132))) =>
                 sleep::SLEEP_F_CLASSIC | sleep::SLEEP_F_STRICT_RAISE_POLL
@@ -8502,6 +8510,7 @@ mod tests {
     #[test]
     fn test_stage_b_mmio_bounds() {
         let (classic, dual) = (ok!(chip::lookup_by_id(0x8132)), ok!(chip::lookup_by_id(0x8140)));
+        let t8122 = ok!(chip::lookup_by_id(0x8122));
         let (m5, t8142) = (ok!(chip::lookup_by_id(0x6050)), ok!(chip::lookup_by_id(0x8142)));
         let (asc, fab) = ((regs::ASC_CPU_STATUS + 4) as u64, 0x0100_1000);
         let br = (regs::SGX_G17_BRIDGE_CTRL_1 + 4) as u64;
@@ -8511,7 +8520,8 @@ mod tests {
                 !sleep::mmio_supported(classic, asc, fab - 1), sleep::mmio_supported(dual, 0, br),
                 !sleep::mmio_supported(dual, 0, br - 1), !sleep::mmio_supported(dual, asc, 0),
                 sleep::mmio_supported(m5, 0, gate), !sleep::mmio_supported(m5, 0, gate - 1),
-                sleep::mmio_supported(t8142, 0, gate), !sleep::mmio_supported(t8142, 0, gate - 1));
+                sleep::mmio_supported(t8142, 0, gate), !sleep::mmio_supported(t8142, 0, gate - 1),
+                sleep::mmio_supported(t8122, asc, 0), !sleep::mmio_supported(t8122, asc - 1, fab));
     }
 
     #[test]
@@ -8763,7 +8773,8 @@ mod tests {
         let t6030 = ok!(chip::lookup_by_id(0x6030));
         checks!(sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8132))),
                 sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8140))),
-                !sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8122))),
+                sleep::live_clients_supported(ok!(chip::lookup_by_id(0x8122))),
+                !sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6031))),
                 sleep::live_clients_supported(t6030),
                 sleep::mmio_supported(t6030, (regs::ASC_CPU_STATUS + 4) as u64, 0x100_0000),
                 !sleep::mmio_supported(t6030, (regs::ASC_CPU_STATUS + 4) as u64, 0xd7_fff8));
