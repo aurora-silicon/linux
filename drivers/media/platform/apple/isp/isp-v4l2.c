@@ -295,9 +295,10 @@ unlock:
 }
 
 /* Append each unsubmitted metadata surface in @pool_type; buf_lock held. */
-static struct isp_buflist_buffer *
-isp_append_meta(struct isp_buflist_buffer *bufd, struct isp_surf **surfs,
-		unsigned int count, u32 pool_type, unsigned int *num_buffers)
+static struct isp_buflist_buffer *isp_append_meta(struct isp_buflist_buffer *bufd,
+						  struct isp_surf **surfs,
+						  unsigned int count, u32 pool_type,
+						  unsigned int *num_buffers)
 {
 	for (unsigned int i = 0; i < count; i++) {
 		struct isp_surf *meta = surfs[i];
