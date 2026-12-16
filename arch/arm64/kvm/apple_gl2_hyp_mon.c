@@ -351,9 +351,14 @@ static const struct kvm_hyp_mon_ops apple_gl2_kvm_mon_ops = {
 	.at_exec	= apple_gl2_kvm_at_exec,
 };
 
-static int __init apple_gl2_kvm_mon_init(void)
+static bool apple_gl2_kvm_registered __initdata;
+
+int __init apple_gl2_kvm_mon_register(void)
 {
 	int rc;
+
+	if (apple_gl2_kvm_registered)
+		return 0;
 
 	if (!apple_gl2_ptmon_active())
 		return 0;
@@ -369,7 +374,13 @@ static int __init apple_gl2_kvm_mon_init(void)
 		return rc;
 	}
 
+	apple_gl2_kvm_registered = true;
 	pr_info("registered KVM VHE EL2 mediation backend (register level)\n");
 	return 0;
+}
+
+static int __init apple_gl2_kvm_mon_init(void)
+{
+	return apple_gl2_kvm_mon_register();
 }
 pure_initcall(apple_gl2_kvm_mon_init);

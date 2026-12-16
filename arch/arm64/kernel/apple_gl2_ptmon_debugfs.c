@@ -10,9 +10,12 @@
  */
 
 #include <linux/debugfs.h>
+#include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/minmax.h>
 #include <linux/seq_file.h>
+#include <linux/string.h>
+#include <linux/uaccess.h>
 
 #include <asm/apple_gl2_ptmon.h>
 
@@ -42,6 +45,12 @@ static int ptmon_info_show(struct seq_file *m, void *v)
 	seq_printf(m, "active: %d\n", apple_gl2_ptmon_active() ? 1 : 0);
 	seq_printf(m, "reached_stage: %s\n",
 		   apple_gl2_ptmon_stage_name(tr->reached));
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	seq_printf(m, "debug_stop_stage: %s\n",
+		   apple_gl2_ptmon_stop_stage_name());
+	seq_printf(m, "debug_arm_mode: %s\n",
+		   apple_gl2_ptmon_arm_mode_name());
+#endif
 	if (tr->stop_reason)
 		seq_printf(m, "stop_reason: %s\n", tr->stop_reason);
 	seq_printf(m, "mode: %s (%u)\n", ptmon_mode_str(mode), mode);
@@ -222,6 +231,33 @@ static int ptmon_last_refused_show(struct seq_file *m, void *v)
 }
 DEFINE_SHOW_ATTRIBUTE(ptmon_last_refused);
 
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+static ssize_t ptmon_arm_write(struct file *file, const char __user *ubuf,
+			       size_t count, loff_t *ppos)
+{
+	char buf[16];
+	size_t len = min(count, sizeof(buf) - 1);
+	int rc;
+
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = '\0';
+
+	if (!sysfs_streq(buf, "1") && !sysfs_streq(buf, "arm"))
+		return -EINVAL;
+
+	rc = apple_gl2_ptmon_late_arm();
+	if (rc)
+		return rc;
+	return count;
+}
+
+static const struct file_operations ptmon_arm_fops = {
+	.write	= ptmon_arm_write,
+	.llseek	= noop_llseek,
+};
+#endif
+
 static int __init apple_gl2_ptmon_debugfs_init(void)
 {
 	struct dentry *dir;
@@ -237,6 +273,9 @@ static int __init apple_gl2_ptmon_debugfs_init(void)
 			    &ptmon_monitor_stats_fops);
 	debugfs_create_file("last_refused", 0444, dir, NULL,
 			    &ptmon_last_refused_fops);
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+	debugfs_create_file("arm", 0200, dir, NULL, &ptmon_arm_fops);
+#endif
 	return 0;
 }
 late_initcall(apple_gl2_ptmon_debugfs_init);

@@ -300,6 +300,21 @@ const struct apple_gl2_ptmon_trace *apple_gl2_ptmon_get_trace(void);
 const char *apple_gl2_ptmon_stage_name(enum apple_gl2_ptmon_stage stage);
 const char *apple_gl2_ptmon_step_name(enum apple_gl2_ptmon_step_id step);
 
+#ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
+const char *apple_gl2_ptmon_stop_stage_name(void);
+const char *apple_gl2_ptmon_arm_mode_name(void);
+int apple_gl2_ptmon_late_arm(void);
+#endif
+
+#ifdef CONFIG_KVM_ARM_HYP_MEDIATION
+int __init apple_gl2_kvm_mon_register(void);
+#else
+static inline int __init apple_gl2_kvm_mon_register(void)
+{
+	return 0;
+}
+#endif
+
 int apple_gl2_ptmon_set_user_perm(u64 perm);
 int apple_gl2_ptmon_set_cpu_start(unsigned int cpu,
 				  const struct gl2_pt_cpu_start_req *req);

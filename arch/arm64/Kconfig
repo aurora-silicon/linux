@@ -2625,6 +2625,22 @@ config ARM64_APPLE_GL2_PTMON
 
 	  If unsure, say N.
 
+config ARM64_APPLE_GL2_PTMON_DEBUG
+	bool "Apple Silicon GL2 monitor bring-up bisection knobs (DEBUG)"
+	depends on ARM64_APPLE_GL2_PTMON
+	default n
+	help
+	  Debug-only bring-up instrumentation for bisecting GL2 monitor
+	  activation from userspace on hardware without a serial console.
+
+	  Adds the kernel command-line parameters:
+	    - apple_gl2_ptmon.stop=probe|version|layout|arm
+	    - apple_gl2_ptmon.arm=early|late_init|late
+	  and the writable /sys/kernel/debug/apple_gl2_ptmon/arm trigger for
+	  arm=late mode (requires maxcpus=1).
+
+	  Say N for production kernels.
+
 config ARM64_CTXR_EXECMEM
 	bool "Confine kernel executable code to a fixed physical window (CTXR)"
 	depends on EXECMEM && MMU
