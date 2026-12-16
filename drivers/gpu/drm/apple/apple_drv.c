@@ -4070,6 +4070,7 @@ static struct platform_driver apple_platform_driver = {
 #ifdef CONFIG_PM_SLEEP
 		.pm = &apple_platform_pm_ops,
 #endif
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe		= apple_platform_probe,
 	.remove		= apple_platform_remove,

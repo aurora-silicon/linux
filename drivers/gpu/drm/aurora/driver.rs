@@ -131,6 +131,8 @@ kernel::of_device_table!(
         (of::DeviceId::new(c"apple,agx-t8122"), 0x8122u32),
         (of::DeviceId::new(c"apple,agx-t6030"), 0x6030u32),
         (of::DeviceId::new(c"apple,agx-t6031"), 0x6031u32),
+        (of::DeviceId::new(c"apple,agx-t6032"), 0x6032u32),
+        (of::DeviceId::new(c"apple,agx-t6034"), 0x6034u32),
         (of::DeviceId::new(c"apple,agx-t8132"), 0x8132u32),
         (of::DeviceId::new(c"apple,agx-t6040"), 0x6040u32),
         (of::DeviceId::new(c"apple,agx-t6041"), 0x6041u32),
@@ -201,11 +203,87 @@ unsafe extern "C" fn sleep_resume_noirq(dev: *mut bindings::device) -> core::ffi
     crate::shim::sleep_pd_resume_noirq_release(dev)
 }
 
+/// # Safety
+///
+/// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
+unsafe extern "C" fn sleep_freeze(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: called by PM core on a bound `AuroraPlatformDriver` device.
+    match unsafe { bound_fw(dev) } {
+        Some(fw) => kernel::error::from_result(|| fw.hib_freeze().map(|()| 0)),
+        None => 0,
+    }
+}
+
+/// # Safety
+///
+/// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
+unsafe extern "C" fn sleep_freeze_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: called by PM core on a bound `AuroraPlatformDriver` device.
+    let hold_fw = unsafe { bound_fw(dev) }.is_some_and(|fw| fw.hib_holds_genpd_noirq());
+    if hold_fw {
+        crate::shim::sleep_pd_suspend_noirq_hold(dev, true)
+    } else {
+        0
+    }
+}
+
+/// # Safety
+///
+/// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
+unsafe extern "C" fn sleep_thaw_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    crate::shim::sleep_pd_resume_noirq_release(dev)
+}
+
+/// # Safety
+///
+/// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
+unsafe extern "C" fn sleep_thaw(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: called by PM core on a bound `AuroraPlatformDriver` device.
+    if let Some(fw) = unsafe { bound_fw(dev) } {
+        fw.hib_thaw();
+    }
+    0
+}
+
+/// # Safety
+///
+/// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
+unsafe extern "C" fn sleep_restore_noirq(dev: *mut bindings::device) -> core::ffi::c_int {
+    let _ = crate::shim::sleep_pd_resume_noirq_release(dev);
+    // SAFETY: Reads global hibernation restore state (`0` = in-place, `!= 0` = cold/unknown).
+    let restored_cold = unsafe { bindings::pm_hibernate_restored_cold() };
+    // SAFETY: called by PM core on a bound `AuroraPlatformDriver` device.
+    if let Some(fw) = unsafe { bound_fw(dev) } {
+        fw.hib_restore_noirq(restored_cold);
+    }
+    0
+}
+
+/// # Safety
+///
+/// The PM core must keep `dev` bound to `AuroraPlatformDriver` throughout the callback.
+unsafe extern "C" fn sleep_restore(dev: *mut bindings::device) -> core::ffi::c_int {
+    // SAFETY: Reads global hibernation restore state (`0` = in-place, `!= 0` = cold/unknown).
+    let restored_cold = unsafe { bindings::pm_hibernate_restored_cold() };
+    // SAFETY: called by PM core on a bound `AuroraPlatformDriver` device.
+    if let Some(fw) = unsafe { bound_fw(dev) } {
+        fw.hib_restore(restored_cold);
+    }
+    0
+}
+
 static SLEEP_OPS: SleepOps = SleepOps(bindings::dev_pm_ops {
     prepare: Some(sleep_prepare),
     complete: Some(sleep_complete),
     suspend_noirq: Some(sleep_suspend_noirq),
     resume_noirq: Some(sleep_resume_noirq),
+    freeze: Some(sleep_freeze),
+    freeze_noirq: Some(sleep_freeze_noirq),
+    thaw_noirq: Some(sleep_thaw_noirq),
+    thaw: Some(sleep_thaw),
+    poweroff: Some(sleep_freeze),
+    restore_noirq: Some(sleep_restore_noirq),
+    restore: Some(sleep_restore),
     // SAFETY: zero-initializing absent optional callbacks.
     ..unsafe { core::mem::zeroed() }
 });
@@ -298,6 +376,12 @@ impl platform::Driver for AuroraPlatformDriver {
         id_info: Option<&'bound Self::IdInfo>,
     ) -> impl PinInit<Self::Data<'bound>, Error> + 'bound {
         let res: Result<Self::Data<'bound>> = (|| {
+            /* Do not start GPU firmware in a restore kernel while hibernation resume from disk
+             * is pending: the restored kernel expects a cold-staged ASC on cold restore. */
+            // SAFETY: Only reads a global hibernation state flag.
+            if unsafe { bindings::pm_hibernate_resume_pending() } {
+                return Err(EPROBE_DEFER);
+            }
             let chip_id = *id_info.ok_or(ENODEV)?;
             let mut spec = if chip_id == 0x8142 {
                 chip::select_t8142(crate::shim::of_machine_is_compatible(c"apple,j704"))
