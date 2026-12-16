@@ -43,7 +43,6 @@
 
 #define DATA_SLOT		1
 #define TEST_GVA		0xc0000000UL
-#define BLOCK_SIZE		SZ_2M
 
 /* AArch64 "ret" (ret x30): a self-contained, returnable executable payload. */
 #define RET_INSN		0xd65f03c0U
@@ -62,11 +61,63 @@
 #define STAGE_SKIP_DIC		1
 #define STAGE_BLOCKS_READY	2
 
+struct block_cfg {
+	size_t block_size;
+	enum vm_mem_backing_src_type src_type;
+	int mmap_huge_flag;
+	const char *name;
+};
+
+static const struct block_cfg *select_block_cfg(void)
+{
+	static const struct block_cfg cfg_4k = {
+		.block_size = SZ_2M,
+		.src_type = VM_MEM_SRC_ANONYMOUS_HUGETLB_2MB,
+		.mmap_huge_flag = MAP_HUGE_2MB,
+		.name = "2M",
+	};
+	static const struct block_cfg cfg_16k = {
+		.block_size = SZ_32M,
+		.src_type = VM_MEM_SRC_ANONYMOUS_HUGETLB_32MB,
+		.mmap_huge_flag = MAP_HUGE_32MB,
+		.name = "32M",
+	};
+	static const struct block_cfg cfg_64k = {
+		.block_size = SZ_512M,
+		.src_type = VM_MEM_SRC_ANONYMOUS_HUGETLB_512MB,
+		.mmap_huge_flag = MAP_HUGE_512MB,
+		.name = "512M",
+	};
+
+	switch (getpagesize()) {
+	case SZ_4K:
+		return &cfg_4k;
+	case SZ_16K:
+		return &cfg_16k;
+	case SZ_64K:
+		return &cfg_64k;
+	default:
+		ksft_exit_skip("Unsupported host page size %d\n", getpagesize());
+	}
+}
+
+static bool has_hugepages(const struct block_cfg *cfg, size_t bytes)
+{
+	void *mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+			 MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB |
+			 cfg->mmap_huge_flag, -1, 0);
+
+	if (mem == MAP_FAILED)
+		return false;
+	munmap(mem, bytes);
+	return true;
+}
+
 static void collapse_guest_code(u64 gva)
 {
 	u64 *data = (u64 *)gva;
 
-	/* Under dirty logging: install a 4K writable page. */
+	/* Under dirty logging: install a page-granular writable mapping. */
 	WRITE_ONCE(*data, 0x1);
 	GUEST_SYNC(1);
 
@@ -77,7 +128,7 @@ static void collapse_guest_code(u64 gva)
 	GUEST_DONE();
 }
 
-static void test_block_collapse(void)
+static void test_block_collapse(const struct block_cfg *cfg)
 {
 	struct kvm_vcpu *vcpu;
 	unsigned long *bmap;
@@ -86,18 +137,19 @@ static void test_block_collapse(void)
 	size_t npages;
 	u64 gpa;
 
-	vm = vm_create_with_one_vcpu(&vcpu, collapse_guest_code);
-	npages = BLOCK_SIZE / vm->page_size;
+	npages = cfg->block_size / getpagesize();
+	vm = __vm_create_with_one_vcpu(&vcpu, npages, collapse_guest_code);
+	npages = cfg->block_size / vm->page_size;
 
-	gpa = (vm_compute_max_gfn(vm) * vm->page_size) - BLOCK_SIZE;
-	gpa = align_down(gpa, BLOCK_SIZE);
+	gpa = (vm_compute_max_gfn(vm) * vm->page_size) - cfg->block_size;
+	gpa = align_down(gpa, cfg->block_size);
 
-	vm_userspace_mem_region_add(vm, VM_MEM_SRC_ANONYMOUS_HUGETLB_2MB, gpa,
+	vm_userspace_mem_region_add(vm, cfg->src_type, gpa,
 				    DATA_SLOT, npages, KVM_MEM_LOG_DIRTY_PAGES);
 	virt_map(vm, TEST_GVA, gpa, npages);
 	vcpu_args_set(vcpu, 1, TEST_GVA);
 
-	bmap = bitmap_zalloc(BLOCK_SIZE / getpagesize());
+	bmap = bitmap_zalloc(cfg->block_size / getpagesize());
 
 	vcpu_run(vcpu);
 	TEST_ASSERT(get_ucall(vcpu, &uc) == UCALL_SYNC && uc.args[1] == 1,
@@ -131,7 +183,7 @@ static void guest_sync_insn(u64 va)
 		     :: "r" (va) : "memory");
 }
 
-static void split_guest_code(u64 base_gva, u64 nblocks)
+static void split_guest_code(u64 base_gva, u64 nblocks, u64 block_size)
 {
 	u64 i, va;
 
@@ -143,7 +195,7 @@ static void split_guest_code(u64 base_gva, u64 nblocks)
 
 	/* Fault in each block (non-executable) and stage an executable payload. */
 	for (i = 0; i < nblocks; i++) {
-		va = base_gva + i * BLOCK_SIZE;
+		va = base_gva + i * block_size;
 		WRITE_ONCE(*(u32 *)va, RET_INSN);
 		guest_sync_insn(va);
 	}
@@ -151,14 +203,14 @@ static void split_guest_code(u64 base_gva, u64 nblocks)
 
 	/* Logging is now on: executing into each block splits it into pages. */
 	for (i = 0; i < nblocks; i++) {
-		va = base_gva + i * BLOCK_SIZE;
+		va = base_gva + i * block_size;
 		((void (*)(void))va)();
 	}
 
 	GUEST_DONE();
 }
 
-static void test_exec_split_drain(void)
+static void test_exec_split_drain(const struct block_cfg *cfg)
 {
 	struct kvm_vcpu *vcpu;
 	struct kvm_vm *vm;
@@ -166,16 +218,17 @@ static void test_exec_split_drain(void)
 	size_t npages;
 	u64 gpa;
 
-	vm = vm_create_with_one_vcpu(&vcpu, split_guest_code);
-	npages = NR_BLOCKS * (BLOCK_SIZE / vm->page_size);
+	npages = NR_BLOCKS * (cfg->block_size / getpagesize());
+	vm = __vm_create_with_one_vcpu(&vcpu, npages, split_guest_code);
+	npages = NR_BLOCKS * (cfg->block_size / vm->page_size);
 
-	gpa = (vm_compute_max_gfn(vm) * vm->page_size) - NR_BLOCKS * BLOCK_SIZE;
-	gpa = align_down(gpa, BLOCK_SIZE);
+	gpa = (vm_compute_max_gfn(vm) * vm->page_size) - NR_BLOCKS * cfg->block_size;
+	gpa = align_down(gpa, cfg->block_size);
 
-	vm_userspace_mem_region_add(vm, VM_MEM_SRC_ANONYMOUS_HUGETLB_2MB, gpa,
+	vm_userspace_mem_region_add(vm, cfg->src_type, gpa,
 				    DATA_SLOT, npages, 0);
 	virt_map(vm, TEST_GVA, gpa, npages);
-	vcpu_args_set(vcpu, 2, TEST_GVA, (u64)NR_BLOCKS);
+	vcpu_args_set(vcpu, 3, TEST_GVA, (u64)NR_BLOCKS, (u64)cfg->block_size);
 
 	vcpu_run(vcpu);
 	TEST_ASSERT(get_ucall(vcpu, &uc) == UCALL_SYNC,
@@ -198,28 +251,21 @@ static void test_exec_split_drain(void)
 	kvm_vm_free(vm);
 }
 
-/*
- * The explicit-size hugetlb backing hard-fails region creation if the pages
- * are not already reserved, so probe here and skip rather than abort. The
- * peak reservation is scenario 2's; the two scenarios run and free in turn.
- */
-static void require_hugepages(size_t bytes)
-{
-	void *mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
-			 MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB,
-			 -1, 0);
-
-	if (mem == MAP_FAILED)
-		ksft_exit_skip("Need %zu bytes of reserved 2M hugepages\n", bytes);
-	munmap(mem, bytes);
-}
-
 int main(void)
 {
-	require_hugepages(NR_BLOCKS * BLOCK_SIZE);
+	const struct block_cfg *cfg = select_block_cfg();
 
-	test_block_collapse();
-	test_exec_split_drain();
+	if (!has_hugepages(cfg, cfg->block_size))
+		ksft_exit_skip("Need %zu bytes of reserved %s hugepages\n",
+			       cfg->block_size, cfg->name);
+
+	test_block_collapse(cfg);
+
+	if (!has_hugepages(cfg, NR_BLOCKS * cfg->block_size))
+		ksft_print_msg("SKIP block split: need %zu bytes of reserved %s hugepages\n",
+			       NR_BLOCKS * cfg->block_size, cfg->name);
+	else
+		test_exec_split_drain(cfg);
 
 	ksft_print_msg("All ok!\n");
 	return 0;
