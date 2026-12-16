@@ -4956,7 +4956,12 @@ mod tests {
     }
     #[test]
     fn test_render_pair_independent_burst() {
-        use queue::{cross_pair_prior, independent_render_burst as irb, render_pair};
+        use queue::{cross_pair_prior, independent_render_burst, render_pair, Footprint};
+        let irb = |cmds: &[ring::DecodedCmd], ci: usize| {
+            independent_render_burst(cmds, ci, Footprint::of(&cmds[ci]).as_ref(), |_| {
+                vm::ObjectSpans::empty()
+            })
+        };
         let d = queue::render_depth(true, 2);
         let mk = |rseq: u64, prior: u64, att: u64| {
             let mut c = ring::DecodedCmd::zeroed();
@@ -4993,6 +4998,17 @@ mod tests {
         let mut r1 = mk(12, 2, 0x20_0000); (r1.cseq, r1.render.ta_prior_compute) = (1, 1);
         for c in [mk(11, 1, 0x10_0000), comp, r1] { ok!(med.push(c, GFP_KERNEL)); }
         checks!(!irb(&ov, 0), !irb(&ov, 1), !irb(&med, 0), !irb(&med, 2));
+        let mut free = KVec::new();
+        for c in [mk(11, 0, 0x10_0000), mk(12, 0, 0x20_0000)] {
+            ok!(free.push(c, GFP_KERNEL));
+        }
+        checks!(irb(&free, 0), irb(&free, 1));
+        let mut objects = vm::ObjectSpans::empty();
+        objects.push(1, 0, 0x1000);
+        let fp = Footprint::with_objects(free[0].attachments, objects);
+        checks!(!independent_render_burst(&free, 0, Some(&fp), |_| objects));
+        free[0].attachments.count = 0;
+        checks!(!irb(&free, 0), !irb(&free, 1));
     }
     #[test]
     fn test_render_live_pair_indexing() {
