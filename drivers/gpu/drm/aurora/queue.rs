@@ -4745,11 +4745,20 @@ impl QueueInner {
             unsafe { core::ptr::write_volatile(&raw mut (*self.progress_vmap_ptr).ring_cons, to) };
         }
     }
+    // A fault can release the graphs while the queue and its worker
+    // remain live. Disconnect the slot before handing it to teardown.
+    fn take_render_sibling(&mut self) -> Option<RenderSibling> {
+        let sibling = self.render_sibling.take()?;
+        if !sibling.retained.is_empty() {
+            sibling.slot.set_replay_worker(core::ptr::null_mut());
+        }
+        Some(sibling)
+    }
     fn take_held(&mut self) -> Held {
         Held {
             comp_pipe: self.classic_comp.take(), sksm_comp: self.sksm_compute.take(),
             sksm_siblings: core::mem::take(&mut self.sksm_siblings),
-            sksm_rend: self.sksm_render.take(), rend_sib: self.render_sibling.take(),
+            sksm_rend: self.sksm_render.take(), rend_sib: self.take_render_sibling(),
             qid_claim: self.qid_claim.take(), rend_claim: self.sksm_render_claim.take(),
         }
     }
@@ -8312,6 +8321,8 @@ impl Queue {
                     } else if !is_compute {
                         let layout = self.sksm_target_layout(cmd);
                         if g.sksm_render.is_none() { return Err(ENOMEM); }
+                        // Replay bypasses placement only. submit_sksm_render rebuilds
+                        // waits from the current generation's live fragment stamps.
                         if let Some(r) = head.as_ref().and_then(|h| h.replay.get(h.next)) {
                             if let Some(slot) = &r.sibling {
                                 let sib = g.render_sibling.as_ref().ok_or(ENODEV)?;
@@ -10526,16 +10537,13 @@ impl Queue {
                         Some(mut g)
                             if g.render_sibling.is_some() == bound && !q.render_busy(&g, 1)
                                 && (q.spec.is_m5_family() || !g.kept_any()) => {
-                            if let Some(sib) = g.render_sibling.as_ref() {
-                                if !sib.retained.is_empty() {
-                                    sib.slot.set_replay_worker(core::ptr::null_mut());
-                                }
-                            }
+                            // Kept stamps stay in flight until take_set. It queues
+                            // the replay under this same lock before releasing it.
                             g.render_sibling_claimed = false;
                             g.last_fs_kick[1] = None;
                             g.render_order[1] = 0;
                             g.forget_live(1, q.render_pairs);
-                            Some((g.render_sibling.take(), q.vm.clone(), q.fw.clone()))
+                            Some((g.take_render_sibling(), q.vm.clone(), q.fw.clone()))
                         }
                         _ => None,
                     };
@@ -10976,6 +10984,22 @@ mod render_overlap_tests {
         assert_eq!(hal200_fragment_wait(&live[depth..], 0, 0, &f), Some(((9, 2), 2)));
         clear_live_render_pair(&mut live, 1, 2);
         assert_eq!(hal200_fragment_wait(&live[depth..], 0, 0, &f), None);
+
+        // Reset clears old identities. Pair zero's replay publishes a new
+        // stamp and kick before the next pair's TA resolves its waits.
+        clear_live_render_pair(&mut live, 0, 2);
+        assert_eq!(hal200_fragment_wait(&live[..depth], 0, 1, &f), None);
+        let new_stamp = depth as u64 + 1;
+        live[1] = Some(LiveRender {
+            stamp: new_stamp, seq: 4, ord: 1, fs_kick: (13, 900), footprint: f,
+        });
+        for prefix in [0, 1] {
+            assert_eq!(
+                hal200_fragment_wait(&live[..depth], new_stamp - 1, prefix, &f),
+                Some(((13, 900), new_stamp)),
+            );
+        }
+        assert_eq!(hal200_fragment_wait(&live[..depth], new_stamp, 1, &f), None);
     }
     #[test]
     fn test_upper_half_render_hazard() {
