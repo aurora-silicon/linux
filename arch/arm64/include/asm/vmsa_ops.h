@@ -21,6 +21,16 @@
  */
 #define ARM64_VMSA_CAP_NO_USER_CNP	BIT(0)
 
+/**
+ * ARM64_VMSA_CAP_NO_DISABLE_ENIA - Forbid clearing PR_PAC_APIAKEY
+ *
+ * When declared in struct arm64_vmsa_ops.caps, ptrauth_set_enabled_keys()
+ * refuses requests to clear PR_PAC_APIAKEY (SCTLR_ELx.EnIA). Keeping EnIA
+ * enabled for all 64-bit tasks ensures kernel entry and exit never need to
+ * toggle SCTLR_EL1.EnIA.
+ */
+#define ARM64_VMSA_CAP_NO_DISABLE_ENIA	BIT(1)
+
 #ifdef CONFIG_ARM64_VMSA_OPS
 
 /**

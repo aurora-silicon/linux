@@ -7,6 +7,7 @@
 #include <linux/sched.h>
 #include <asm/cpufeature.h>
 #include <asm/pointer_auth.h>
+#include <asm/vmsa_ops.h>
 
 int ptrauth_prctl_reset_keys(struct task_struct *tsk, unsigned long arg)
 {
@@ -77,6 +78,10 @@ int ptrauth_set_enabled_keys(struct task_struct *tsk, unsigned long keys,
 
 	if ((keys & ~PR_PAC_ENABLED_KEYS_MASK) || (enabled & ~keys))
 		return -EINVAL;
+
+	if ((keys & PR_PAC_APIAKEY) && !(enabled & PR_PAC_APIAKEY) &&
+	    arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_DISABLE_ENIA))
+		return -EPERM;
 
 	preempt_disable();
 	sctlr = tsk->thread.sctlr_user;
