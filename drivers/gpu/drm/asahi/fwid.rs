@@ -583,7 +583,7 @@ mod tests {
             .find(|b| b.os_version == [27, 2, 0])
             .unwrap()
             .images;
-        let filled = crate::hw::t6040::BOOT_FILLED_26B123;
+        let filled = crate::hw::t604x::BOOT_FILLED_26B123;
         let build = &images[0];
         assert_eq!(build.boot_filled, filled);
         let [gkts, ecap] = build.entropy[0];
@@ -696,7 +696,7 @@ mod tests {
             }
         }
         // The first 26B123 image is the shipped one, with what iBoot fills zeroed.
-        let filled = crate::hw::t6041::BOOT_FILLED_26B123;
+        let filled = crate::hw::t604x::BOOT_FILLED_26B123;
         let shipped = &builds[3].images[0];
         assert_eq!(shipped.boot_filled, filled);
         assert!(builds[3].images[1..].iter().all(|image| image.boot_filled.is_empty()));
@@ -930,6 +930,29 @@ mod tests {
         assert!(measured(builds, 0x12c000, at, build.text_sha256).is_none());
         let other = t6030::CONFIG.firmware;
         assert!(measured(other, build.data_size, at, build.text_sha256).is_none());
+    }
+
+    #[cfg(CONFIG_DRM_ASAHI_G16)]
+    #[test]
+    fn t6031_26b123_selects_four_cluster_initdata() {
+        use crate::g16::hw::{t6030, t6031, FwAbi};
+
+        let cfg = &t6031::CONFIG;
+        let [layout] = cfg.layouts else {
+            panic!("expected one G15C layout");
+        };
+        // G15S has the same handoff geometry. Selecting its InitData would
+        // drop two voltage lanes and allocate a smaller context store.
+        let peer = t6030::CONFIG.layouts[0];
+        assert!(layout.matches(peer.handoff_version, peer.segment_vas, peer.segment_flags));
+        assert!(layout.unknown().next().is_none());
+        assert!(layout.unmeasured.is_empty());
+        assert_eq!(layout.abi, FwAbi::V26B123G15C);
+        assert_ne!(layout.initdata.version, peer.initdata.version);
+        assert_eq!(layout.initdata.main_core_slots, Some(cfg.core_slots()));
+        assert_eq!(layout.initdata.voltage_lanes, cfg.perf_tables);
+        assert_eq!(layout.initdata.voltage_lanes, 4);
+        assert_eq!(layout.abi.compute().context_store_size, 0x80000);
     }
 
     #[test]

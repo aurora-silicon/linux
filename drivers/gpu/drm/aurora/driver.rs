@@ -317,7 +317,7 @@ impl platform::Driver for AuroraPlatformDriver {
             } else {
                 spec.name
             };
-            dev_info!(
+            dev_dbg!(
                 dev,
                 "Aurora GPU probe [1/5]: powering domains ({})\n",
                 family
@@ -430,13 +430,13 @@ impl platform::Driver for AuroraPlatformDriver {
             if let Some(board) = spec.m5 {
                 opp.load_m5_rows(raw_dev, board);
                 match opp.m5_rows.map(|r| r.loader) {
-                    Some(Ok(changed)) => dev_info!(
+                    Some(Ok(changed)) => dev_dbg!(
                         dev,
                         "Aurora GPU: voltages from the boot loader's ADT tables: {} states differ from board {}'s\n",
                         changed,
                         board.board,
                     ),
-                    Some(Err(chip::LoaderOppError::NotFilled)) => dev_info!(
+                    Some(Err(chip::LoaderOppError::NotFilled)) => dev_dbg!(
                         dev,
                         "Aurora GPU: DT operating points not filled, board {}'s tables\n",
                         board.board,
@@ -472,7 +472,7 @@ impl platform::Driver for AuroraPlatformDriver {
 
             /* Stage 3: UAT initialization */
             let uat = Uat::new(raw_dev, spec)?;
-            dev_info!(
+            dev_dbg!(
                 dev,
                 "Aurora GPU probe [2/5]: {} id={:#010x} counts={:#010x} clusters={} cores={} opps={}(aux={},l={}) clpc={} dt_uat={}/{}/{}/{}\n",
                 spec.name,
@@ -489,11 +489,11 @@ impl platform::Driver for AuroraPlatformDriver {
                 uat.dt_uat[2],
                 uat.dt_uat[3],
             );
-            dev_info!(dev, "Aurora GPU probe [3/5]: UAT initialized\n");
+            dev_dbg!(dev, "Aurora GPU probe [3/5]: UAT initialized\n");
 
             /* Stage 4: RTKit firmware boot. The firmware reads the ledger's pressure for the kills it
              * holds (`fw::sksm_kill_now`). */
-            dev_info!(dev, "Aurora GPU probe [4/5]: starting RTKit firmware\n");
+            dev_dbg!(dev, "Aurora GPU probe [4/5]: starting RTKit firmware\n");
             let ledger = Arc::new(
                 crate::gem::Ledger::new(topo.memory_limit, topo.client_memory_limit),
                 GFP_KERNEL,
@@ -587,7 +587,7 @@ impl platform::Driver for AuroraPlatformDriver {
                 dt_ver_state,
             );
             if have_dt_ver {
-                dev_info!(
+                dev_dbg!(
                     dev,
                     "Aurora GPU: DT apple,firmware-version = <{} {} {}>\n",
                     dt_ver[0],

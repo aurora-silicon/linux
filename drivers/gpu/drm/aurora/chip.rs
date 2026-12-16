@@ -183,14 +183,13 @@ pub(crate) struct MmioProfile {
 
 pub(crate) const MAX_CLASSIC_CLUSTERS: usize = 8;
 
-/// Boot-loader handoff contract for Classic 27.2 (`26B123`) parts whose DT compatible
+/// Boot-loader handoff contract for Classic 27.2 parts whose DT compatible
 /// can also appear under older macOS stub firmware (e.g. 14.x / 26.6.2).
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ClassicHandoff {
     pub(crate) property: &'static CStr,
     pub(crate) version: u32,
-    pub(crate) compat: [u32; 3],
-    pub(crate) seg_vas: [u64; 3],
+    pub(crate) compat: [u32; 2],
     pub(crate) seg_flags: [u32; 3],
 }
 
@@ -315,12 +314,7 @@ pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
     handoff: Some(ClassicHandoff {
         property: c"apple,g16-handoff-version",
         version: 2,
-        compat: [27, 2, 0],
-        seg_vas: [
-            0xffff_fc00_0000_0000,
-            0xffff_fc00_0006_0000,
-            0xffff_fc00_0018_c000,
-        ],
+        compat: [27, 2],
         seg_flags: [0x1, 0x10, 0x0],
     }),
     main_core_slots: Some(40),
@@ -2310,12 +2304,12 @@ impl T6040Calibration {
         }
 
         let clusters = topo.num_clusters_total as usize;
-        let (version_prop, max_power_ceiling) = match clusters {
+        let (legacy_version_prop, max_power_ceiling) = match clusters {
             2 => (c"apple,t6040-handoff-version", 200_000u32),
             4 => (c"apple,t6041-handoff-version", 250_000u32),
             _ => return Err(EINVAL),
         };
-        if read(dev, version_prop)? != [2] {
+        if crate::abi::read_handoff_version(dev, legacy_version_prop) != Some(2) {
             return Err(EINVAL);
         }
         let core_mask: u64 = match clusters {

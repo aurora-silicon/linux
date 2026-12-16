@@ -2340,7 +2340,7 @@ static int apple_pcie_adopted_route(struct apple_pcie_port *port, u32 rid)
 	set_bit(sid, &port->adopted_slots);
 	if (apple_pcie_rid2sid_write(port, sid, value) != value)
 		return -EIO;
-	dev_info(port->pcie->dev, "port %d: RID %04x -> SID %u, slot %u\n",
+	dev_dbg(port->pcie->dev, "port %d: RID %04x -> SID %u, slot %u\n",
 		 port->idx, rid, sid, sid);
 	return 0;
 }
@@ -2484,7 +2484,7 @@ static int apple_pcie_adopt_link(struct apple_pcie_port *port)
 	/* The route goes in the slot whose index is the SID, as on J775D's adopted ports. */
 	ret = apple_pcie_adopted_route(port, bus << 8);
 	if (!ret)
-		dev_info(pcie->dev, "adopted port %d, endpoint %02x:00\n", port->idx, bus);
+		dev_dbg(pcie->dev, "adopted port %d, endpoint %02x:00\n", port->idx, bus);
 	return ret;
 }
 
@@ -3352,7 +3352,7 @@ static int apple_pcie_get_port_gpios(struct apple_pcie *pcie,
 			num_aux_resets++;
 		}
 		if (reset_flags != GPIOD_ASIS)
-			dev_info(pcie->dev, "Using %u auxiliary PERST#\n",
+			dev_dbg(pcie->dev, "Using %u auxiliary PERST#\n",
 				 num_aux_resets);
 		port->perst_gpio = reset;
 		port->num_aux_resets = num_aux_resets;
@@ -4020,7 +4020,7 @@ rid2sid_ready:
 			}
 		}
 		if (left)
-			dev_info(pcie->dev, "%pOF link up after %ldms\n", np,
+			dev_dbg(pcie->dev, "%pOF link up after %ldms\n", np,
 				 (timeout - left) * 1000 / HZ);
 		else if (port->managed) {
 			ret = -ETIMEDOUT;
@@ -11914,6 +11914,7 @@ static struct platform_driver apple_pcie_driver = {
 		.name			= "pcie-apple",
 		.of_match_table		= apple_pcie_of_match,
 		.suppress_bind_attrs	= true,
+		.probe_type		= PROBE_PREFER_ASYNCHRONOUS,
 		.pm			= &apple_pcie_pm_ops,
 	},
 };

@@ -4007,7 +4007,7 @@ void dcp_hotplug(struct work_struct *work)
 		return;
 	}
 	dcp = platform_get_drvdata(pdev);
-	dev_info(dcp->dev, "%s() connected:%d valid_mode:%d nr_modes:%u\n", __func__,
+	dev_dbg(dcp->dev, "%s() connected:%d valid_mode:%d nr_modes:%u\n", __func__,
 		 connector->connected, READ_ONCE(dcp->mode_state.valid), dcp->nr_modes);
 	if (READ_ONCE(dcp->mode_state.valid))
 		dcp->tunnel_power_cycles = 0;
@@ -5214,7 +5214,7 @@ int dcp_get_modes(struct drm_connector *connector)
 				drm_edid_connector_update(connector, NULL);
 				apple_connector->drm_edid_firmware_derived = false;
 			} else if (log) {
-				dev_info(dcp->dev, "using firmware-derived EDID metadata for connection %llu%s%s%s%s%s%s%s\n",
+				dev_dbg(dcp->dev, "using firmware-derived EDID metadata for connection %llu%s%s%s%s%s%s%s\n",
 					 generation, defaults ? "; not reported:" : "",
 					 defaults & DCP_METADATA_DEFAULT_SIZE ? " size" : "",
 					 defaults & DCP_METADATA_DEFAULT_COLOR ? " colour" : "",
@@ -8874,7 +8874,7 @@ int iomfb_start_rtkit(struct apple_dcp *dcp)
 		 */
 		if (dcp->fw_compat == DCP_FIRMWARE_V_27_0 &&
 		    !apple_rtkit_has_endpoint(dcp->rtk, REMOTE_ALLOC_ENDPOINT)) {
-			dev_info(dcp->dev, "remote allocator not advertised; IOMFB endpoint %sadvertised\n",
+			dev_dbg(dcp->dev, "remote allocator not advertised; IOMFB endpoint %sadvertised\n",
 				 apple_rtkit_has_endpoint(dcp->rtk, IOMFB_ENDPOINT) ? "" : "not ");
 		} else {
 			ret = apple_rtkit_start_ep(dcp->rtk, REMOTE_ALLOC_ENDPOINT);

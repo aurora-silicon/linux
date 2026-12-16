@@ -1578,9 +1578,8 @@ impl Uat {
     }
 
     fn ppl_magic(&self) -> u64 {
-        let mut ver = [0u32; 1];
-        if shim::of_read_u32_array(self.dev, c"apple,g16-handoff-version", &mut ver) == 0
-            && ver[0] >= 2
+        if crate::abi::read_handoff_version(self.dev, c"apple,g16-handoff-version")
+            .is_some_and(|ver| ver >= 2)
         {
             return PPL_MAGIC_V3;
         }
