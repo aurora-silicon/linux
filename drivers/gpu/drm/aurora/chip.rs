@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Chip specifications for the GPUs the driver probes (M3 Pro, M4, A18 Pro, M5 Pro, M5 Max,
-//! M5 Ultra), live SGX MMIO topology discovery, DT OPP loading, and lockless GPU clock.
+//! Chip specifications for the GPUs the driver probes (M3, M3 Pro, M3 Max, M4, A18 Pro, M5,
+//! M5 Pro, M5 Max, M5 Ultra), live SGX MMIO topology discovery, DT OPP loading, and lockless GPU
+//! clock.
 
 use crate::regs;
 use crate::shim;
@@ -101,7 +102,7 @@ pub(crate) const CHIP_F_SOFT_FAULTS_DEFAULT: u32 = 1 << 25;
 pub(crate) const CHIP_F_ADT_OPPS: u32 = 1 << 26;
 /// Load T6040 v2 bootloader calibration table.
 pub(crate) const CHIP_F_T6040_CAL: u32 = 1 << 27;
-/// Classic G15S/G16G supports depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
+/// Allow depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
 pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
 /// Renders participate in cross-queue firmware waits (`T6041` and M5).
 pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u32 = 1 << 29;
@@ -128,6 +129,39 @@ pub(crate) enum ClassicWireAbi {
     None,
     G15,
     G16,
+}
+
+/// SGX SRAM slice saved before stopping firmware and partially restored on wake.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SleepSram {
+    pub(crate) offset: usize,
+    pub(crate) save_len: usize,
+    pub(crate) restore_len: usize,
+}
+
+impl SleepSram {
+    /// True when the offset and lengths are 8-byte aligned and fit inside `sgx_size`.
+    pub(crate) const fn is_valid(&self, sgx_size: u64) -> bool {
+        if self.save_len == 0 || self.restore_len == 0 || self.restore_len > self.save_len {
+            return false;
+        }
+        if ((self.offset | self.save_len | self.restore_len) & 7) != 0 {
+            return false;
+        }
+        match (self.offset as u64).checked_add(self.save_len as u64) {
+            Some(end) => end <= sgx_size,
+            None => false,
+        }
+    }
+}
+
+/// Phase in which deep-sleep firmware stop runs.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SleepStop {
+    /// Stop firmware atomically at sleep commit (G16G / G17P).
+    Commit,
+    /// Stop firmware during `.prepare()` before display sleep (G15S / T6030).
+    Prepare,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -181,6 +215,227 @@ pub(crate) struct MmioProfile {
     pub(crate) empty_rw_mask: u64,
 }
 
+pub(crate) const MAX_CLASSIC_CLUSTERS: usize = 8;
+
+/// Boot-loader handoff contract for Classic 27.2 parts whose DT compatible
+/// can also appear under older macOS stub firmware (e.g. 14.x / 26.6.2).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ClassicHandoff {
+    pub(crate) property: &'static CStr,
+    pub(crate) version: u32,
+    pub(crate) compat: [u32; 2],
+    pub(crate) seg_flags: [u32; 3],
+}
+
+/// Data-driven Classic 27.2 (`26B123`) InitData and command-stream layout parameters.
+/// Every per-part difference (root version word, cluster voltage lanes, CS/AFR tables,
+/// GLOBALS/POWER_PERFORMANCE sensor-table growth, and compute/FS scaling words) lives here.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct ClassicLayout {
+    pub(crate) root_version: u64,
+    pub(crate) handoff: Option<ClassicHandoff>,
+    /// Whether Classic TX channels use the 8-byte inline ring-header layout (`TxLayout::RingHeader`:
+    /// completion at +0x08, 8-byte submit ring header, `RTKIT_DB_DEVCTL_27_2`/`RTKIT_DB_G15S_RECV`).
+    /// Single-cluster Classic GPUs (`T8122` G15G and `T8132` G16G) use `TxLayout::StateBlock`.
+    pub(crate) tx_ring_header: bool,
+    /// Physical core slots written at MAIN `c27_main_off(0x0fc0)`; `None` writes `opp.count`.
+    pub(crate) main_core_slots: Option<u32>,
+    /// Voltage lanes the firmware reads per MAIN performance row (1..=8).
+    pub(crate) voltage_lanes: u8,
+    /// Number of dies carried by each CS/AFR auxiliary clock table (1 or 2).
+    pub(crate) aux_dies: u8,
+    /// Unremapped MAIN offsets of the CS and AFR auxiliary clock-domain tables (`0x148` B each).
+    pub(crate) aux_tables: Option<[usize; 2]>,
+    /// Unremapped MAIN offset of the power-up topology (`u32 enabled_cores`, `u64 mcc_mask`).
+    pub(crate) power_up_topology: Option<usize>,
+    /// Additional shift applied to GLOBALS tail (`off >= 0xe28`) and `globals_policy` (`0xe31`).
+    pub(crate) globals_tail_shift: usize,
+    /// Additional shift applied to POWER_PERFORMANCE sensor-mask window (`0x2270..0x2310`).
+    pub(crate) power_sensor_mask_shift: usize,
+    /// Additional shift applied to POWER_PERFORMANCE controllers (`off >= 0x2868`) and sampling.
+    pub(crate) power_ctrl_shift: usize,
+    /// Additional shift applied to POWER_PERFORMANCE temperature pointer (`0x3b50`).
+    pub(crate) power_temp_shift: usize,
+    /// Page-aligned allocation size for POWER_PERFORMANCE (`hwdata_b`).
+    pub(crate) power_alloc_bytes: usize,
+    /// Skip the `0x279e` ceiling slot that lies inside G15C's wider sensor tables.
+    pub(crate) power_skip_tail_ceiling: bool,
+    /// Require machine ADT power-sampling parameters (`gpu-pwr-sample-period-aic-clks` and
+    /// `cpu-avg-limiter-input-tc`) instead of fallback constants before firmware start.
+    pub(crate) require_power_sampling: bool,
+    /// Advertised mesh workgroups bound (`0` when unmeasured so spilling mesh shaders are refused).
+    pub(crate) max_mesh_workgroups: u32,
+    /// Whether render-stage ray-query scratch (SCS) is supported on this Classic family.
+    pub(crate) supports_render_scs: bool,
+    /// Base compute UMA pool seeds (`8192` = 32 MiB on 1/2 clusters, `32768` = 128 MiB on G15C).
+    pub(crate) compute_seeds: u32,
+    /// Preemption buffer saved-state tail offset (`0xd80 + 0x700 * clusters`).
+    pub(crate) compute_preempt_tail: u64,
+    /// Compute preemption buffer size (`0x4000` for <=4 clusters, `0x8000` for 8 clusters).
+    pub(crate) compute_preempt_bytes: usize,
+    /// Four sub-offsets inside the compute context store buffer.
+    pub(crate) compute_ctx_offs: [u64; 4],
+    /// Compute context store size (`0x40000` <=2 clusters, `0x80000` 4, `0x100000` 8).
+    pub(crate) compute_ctx_bytes: usize,
+    /// Pool threshold words at compute work `+0x873` and `+0x87b`.
+    pub(crate) compute_pool_words: [u64; 2],
+    /// Packed compute UMA page-table cache (PTC) policy word (`0x0a599`).
+    pub(crate) compute_uma_ptc: u64,
+    /// Packed compute DUPM resource-control word (`0x0d411`).
+    pub(crate) compute_dupm: u64,
+    /// Packed fragment UMA page-table cache (PTC) policy word (`0x0a5a9`).
+    pub(crate) fs_uma_ptc: u64,
+}
+
+pub(crate) static CLASSIC_LAYOUT_G16G: ClassicLayout = ClassicLayout {
+    root_version: crate::abi::ROOT_VER_CLASSIC_G16G_27_2,
+    handoff: None,
+    tx_ring_header: false,
+    main_core_slots: None,
+    voltage_lanes: 1,
+    aux_dies: 1,
+    aux_tables: None,
+    power_up_topology: None,
+    globals_tail_shift: 0,
+    power_sensor_mask_shift: 0,
+    power_ctrl_shift: 0,
+    power_temp_shift: 0,
+    power_alloc_bytes: 0x8000,
+    power_skip_tail_ceiling: false,
+    require_power_sampling: false,
+    max_mesh_workgroups: 1024,
+    supports_render_scs: true,
+    compute_seeds: 8192,
+    compute_preempt_tail: 0x1480,
+    compute_preempt_bytes: 0x4000,
+    compute_ctx_offs: [0, 0xf400, 0x1e800, 0x1f000],
+    compute_ctx_bytes: 0x40000,
+    compute_pool_words: [0x1588000, 0xef8000],
+    compute_uma_ptc: 0x132_0040_0020,
+    compute_dupm: 0x2_0000_0001,
+    fs_uma_ptc: 0x60_0040_0020,
+};
+
+/// G15G (T8122 / M3, single cluster) 27.2 (`26B123`) Classic layout: G15 wire ABI
+/// (`V26B123G15S`) with single-cluster `StateBlock` TX transport (`tx_ring_header = false`),
+/// `apple,m3-handoff-version` v2 handoff validation (`g16/hw.rs::t8122`), single-cluster MAIN
+/// core-slots (`None`), and J613-measured mesh workgroup bound (128).
+pub(crate) static CLASSIC_LAYOUT_G15G: ClassicLayout = ClassicLayout {
+    root_version: crate::abi::ROOT_VER_CLASSIC_G15_27_2,
+    handoff: Some(ClassicHandoff {
+        property: c"apple,m3-handoff-version",
+        version: 2,
+        compat: [27, 2],
+        seg_flags: [0x1, 0x10, 0x0],
+    }),
+    tx_ring_header: false,
+    main_core_slots: None,
+    voltage_lanes: 1,
+    aux_dies: 1,
+    aux_tables: None,
+    power_up_topology: None,
+    globals_tail_shift: 0,
+    power_sensor_mask_shift: 0,
+    power_ctrl_shift: 0,
+    power_temp_shift: 0,
+    power_alloc_bytes: 0x8000,
+    power_skip_tail_ceiling: false,
+    require_power_sampling: false,
+    max_mesh_workgroups: 128,
+    supports_render_scs: true,
+    compute_seeds: 8192,
+    compute_preempt_tail: 0x1b80,
+    compute_preempt_bytes: 0x4000,
+    compute_ctx_offs: [0, 0x1e400, 0x3c800, 0x3d800],
+    compute_ctx_bytes: 0x40000,
+    compute_pool_words: [0x31cc000, 0x2308000],
+    compute_uma_ptc: 0x132_0040_0020,
+    compute_dupm: 0x2_0000_0001,
+    fs_uma_ptc: 0x9f_0040_0020,
+};
+
+pub(crate) static CLASSIC_LAYOUT_G15S: ClassicLayout = ClassicLayout {
+    root_version: crate::abi::ROOT_VER_CLASSIC_G15_27_2,
+    handoff: None,
+    tx_ring_header: true,
+    main_core_slots: Some(20),
+    voltage_lanes: 1,
+    aux_dies: 1,
+    aux_tables: None,
+    power_up_topology: None,
+    globals_tail_shift: 0,
+    power_sensor_mask_shift: 0,
+    power_ctrl_shift: 0,
+    power_temp_shift: 0,
+    power_alloc_bytes: 0x8000,
+    power_skip_tail_ceiling: false,
+    require_power_sampling: false,
+    max_mesh_workgroups: 1024,
+    supports_render_scs: true,
+    compute_seeds: 8192,
+    compute_preempt_tail: 0x1b80,
+    compute_preempt_bytes: 0x4000,
+    compute_ctx_offs: [0, 0x1e400, 0x3c800, 0x3d800],
+    compute_ctx_bytes: 0x40000,
+    compute_pool_words: [0x31cc000, 0x2308000],
+    compute_uma_ptc: 0x132_0040_0020,
+    compute_dupm: 0x2_0000_0001,
+    fs_uma_ptc: 0x9f_0040_0020,
+};
+
+/// G15C (T6031 / T6034 / M3 Max, 40 physical core slots) 27.2 (`26B123`) Classic layout:
+/// four clusters' voltage lanes, CS/AFR auxiliary clock tables, power-up topology (`0xf88`),
+/// +0x408 sensor-table growth in GLOBALS and POWER_PERFORMANCE (+0x1018 temperature pointer,
+/// +0x3020 total power object size), and four-cluster compute/FS scaling words.
+pub(crate) static CLASSIC_LAYOUT_G15C: ClassicLayout = ClassicLayout {
+    root_version: crate::abi::ROOT_VER_CLASSIC_G15C_27_2,
+    handoff: Some(ClassicHandoff {
+        property: c"apple,g16-handoff-version",
+        version: 2,
+        compat: [27, 2],
+        seg_flags: [0x1, 0x10, 0x0],
+    }),
+    tx_ring_header: true,
+    main_core_slots: Some(40),
+    voltage_lanes: 4,
+    aux_dies: 1,
+    aux_tables: Some([0x1a48, 0x1b90]),
+    power_up_topology: Some(0x0f88),
+    globals_tail_shift: 0x408,
+    power_sensor_mask_shift: 0x8,
+    power_ctrl_shift: 0x408,
+    power_temp_shift: 0x1018,
+    power_alloc_bytes: 0xc000,
+    power_skip_tail_ceiling: true,
+    require_power_sampling: true,
+    max_mesh_workgroups: 0,
+    supports_render_scs: false,
+    compute_seeds: 32768,
+    compute_preempt_tail: 0x2980,
+    compute_preempt_bytes: 0x4000,
+    compute_ctx_offs: [0, 0x3c400, 0x78800, 0x7a800],
+    compute_ctx_bytes: 0x80000,
+    compute_pool_words: [0x31cc000, 0x2308000],
+    compute_uma_ptc: 0x60_0040_0020,
+    compute_dupm: 0x3c0_0000_0140,
+    fs_uma_ptc: 0x60_0040_0020,
+};
+
+/// G15D (T6032 / M3 Ultra, two dies, 8 clusters, 80 physical core slots) 27.2 (`26B123`)
+/// Classic layout: inherits the G15C handoff contract, root version and object offsets.
+/// Eight cluster voltage lanes, two-die CS/AFR tables, 8-cluster preemption tail
+/// (0xd80 + 8 * 0x700 = 0x4580, 32 KiB buffer) and 1 MiB compute context store.
+pub(crate) static CLASSIC_LAYOUT_G15D: ClassicLayout = ClassicLayout {
+    main_core_slots: Some(80),
+    voltage_lanes: 8,
+    aux_dies: 2,
+    compute_preempt_tail: 0x4580,
+    compute_preempt_bytes: 0x8000,
+    compute_ctx_offs: [0, 0x78400, 0xf0800, 0xf4800],
+    compute_ctx_bytes: 0x10_0000,
+    ..CLASSIC_LAYOUT_G15C
+};
+
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ChipSpec {
     pub(crate) name: &'static str,
@@ -194,6 +449,8 @@ pub(crate) struct ChipSpec {
     pub(crate) rt_tier: crate::rt::Tier,
     pub(crate) classic_abi: ClassicWireAbi,
     pub(crate) host_block: HostBlockMode,
+    pub(crate) sleep_stop: SleepStop,
+    pub(crate) sleep_sram: Option<SleepSram>,
     pub(crate) flags: u32,
     /// CPU cluster `FREQ_QOS_MIN` floor percent during refill-bound streams (100 on Classic,
     /// T6040 and M5; 50 on G17P).
@@ -225,6 +482,8 @@ pub(crate) struct ChipSpec {
     pub(crate) default_sgx_phys: u64,
     pub(crate) mmio: &'static MmioProfile,
     pub(crate) aon_ptd_records: &'static [[u32; 3]],
+    /// Classic 27.2 (`26B123`) wire layout parameters (`None` for SKSM specs).
+    pub(crate) classic: Option<&'static ClassicLayout>,
     /// The T6050 board of an M5 HAL300 spec.
     pub(crate) m5: Option<&'static M5Board>,
 }
@@ -232,7 +491,7 @@ pub(crate) struct ChipSpec {
 /// A compute queue's operand-state buffer on one T6050 board (stock drm/asahi
 /// `g17/fw/compute.rs` `OperandState`): one preemption bank of 0x1800 bytes per core slot, the
 /// offset of the per-cluster tails, and the buffer's size.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct M5Operand {
     pub(crate) bank: u64,
     pub(crate) tail: u64,
@@ -282,6 +541,20 @@ const fn one_lane(states: [(u32, u32, u32); 14]) -> [M5AuxPerfState; 14] {
 /// initdata.rs:3624 `M5_PERF_LANES`).
 pub(crate) const M5_PERF_TABLES: usize = 8;
 
+/// Single-table states, the other tables 0 (stock initdata.rs `one_table`).
+const fn one_table(states: [(u32, u32, u32); 14]) -> [M5PerfState; 14] {
+    let mut out = [(0, [0; M5_PERF_TABLES], [0; M5_PERF_TABLES]); 14];
+    let mut state = 0;
+    while state < 14 {
+        let (frequency, core, sram) = states[state];
+        out[state].0 = frequency;
+        out[state].1[0] = core;
+        out[state].2[0] = sram;
+        state += 1;
+    }
+    out
+}
+
 /// Four-table states, the other tables 0 (stock initdata.rs:3686 `four_tables`).
 const fn four_tables(states: [(u32, [u32; 4], [u32; 4]); 14]) -> [M5PerfState; 14] {
     let mut out = [(0, [0; M5_PERF_TABLES], [0; M5_PERF_TABLES]); 14];
@@ -316,6 +589,8 @@ pub(crate) struct M5Board {
     pub(crate) gpu_cores: u32,
     /// The core type and firmware revision the HW data names.
     pub(crate) core_revision: (u32, u32),
+    /// Active performance states after off (`gpu-num-perf-states`: 12 on J813, 13 on J704/T6050).
+    pub(crate) perf_state_count: u32,
     /// Voltage tables of the main GPU domain's operating points.
     pub(crate) perf_tables: usize,
     /// The board's main-domain states, which take the boot loader's voltages where it filled
@@ -358,6 +633,19 @@ pub(crate) struct M5Board {
     /// Whether the host encodings are the G17D ones measured on the M5 Ultra where they differ
     /// from J714's (stock `Board::g17d_forms`, g17/fw/m5/initdata.rs:3941).
     pub(crate) g17d_forms: bool,
+    /// Whether the board runs the common 26A428/26B123 single-cluster interface (T8142 J813/J704
+    /// and T8140 J700 26B123): mailbox-only work rings, common26 InitData/tail layout, and J813
+    /// pool/command forms.
+    pub(crate) j813_forms: bool,
+    /// Whether HW data carries the T6050's 8-byte insert at 0x267c (true on T6050, false on
+    /// T8142 and J700 26B123).
+    pub(crate) hw_data_insert: bool,
+    /// Board-specific HW data overrides applied after generic encoding.
+    pub(crate) hw_words: &'static [(usize, u32)],
+    /// Board-specific common26 policy overrides (J704 over J813 template).
+    pub(crate) policy_words: &'static [(usize, u32)],
+    /// Board-specific common26 region-C overrides (J704 over J813 template).
+    pub(crate) region_c_words: &'static [(usize, u32)],
     /// The main and auxiliary domains' relative power curves (IEEE singles, HW data +0x19e4 and
     /// +0x1a64) where the board's controller defaults write their own over J714's.
     pub(crate) rel_power: Option<&'static [[u32; 14]; 2]>,
@@ -365,6 +653,26 @@ pub(crate) struct M5Board {
     /// over (stock `Board::compute_channels`, g17/fw/m5/initdata.rs:3958-3966): three on the M5
     /// Pro, one where the board's own macOS driver keeps a command queue on one.
     pub(crate) compute_channels: u8,
+    /// Optional row indices selecting the main performance table from a loader-filled DT table
+    /// containing multiple tables (e.g. J700's 16-row table A + B -> 11 table-A rows).
+    pub(crate) loader_rows: Option<&'static [usize]>,
+    /// Minimum SRAM voltage (mV) applied when loader DT OPPs omit or zero `opp-microvolt-sram`.
+    pub(crate) loader_sram_floor_mv: u32,
+    /// Whether the board refuses to start without valid boot-loader DT voltages.
+    pub(crate) loader_required: bool,
+    /// Whether the board uses the G17P common 26B123 policy/Region-C InitData graph (J700 27.2)
+    /// rather than the M5 policy/Region-C templates.
+    pub(crate) common26_graph: bool,
+    /// Whether the InitData graph allocates and binds an AON PTD block (`false` on G17P 26B123).
+    pub(crate) aon_ptd: bool,
+    /// Secondary MainConfig kind word at `+0x300` (`0x0c` on M5, `0x04` on G17P).
+    pub(crate) secondary_kind: u32,
+    /// Whether the GPU silicon uses G17P (HAL200) register & page-pool descriptor encodings
+    /// while running the common 26B123 firmware protocol.
+    pub(crate) g17p_regs: bool,
+    /// Whether renders without `DRM_AURORA_SUB_RESOURCES` fold pass tilebuffer demand into a
+    /// default M5 render plan (HAL200 userspace clients).
+    pub(crate) default_render_resources: bool,
 }
 
 /// The main-domain state frequencies of every T6050 board, MHz (stock g17/fw/m5/initdata.rs:3643
@@ -417,6 +725,18 @@ impl M5Board {
     }
 }
 
+/// The one-cluster six-core operand state (stock `g17/fw/compute.rs:202` `OperandState::ONE_BY_SIX`).
+const OPERAND_ONE_BY_SIX: M5Operand = M5Operand {
+    bank: 0x9000,
+    tail: 0x13000,
+    size: 0x14000,
+};
+/// The one-cluster operand state (stock `g17/fw/compute.rs:213` `OperandState::ONE_BY_TEN`).
+const OPERAND_ONE_BY_TEN: M5Operand = M5Operand {
+    bank: 0xf000,
+    tail: 0x1f000,
+    size: 0x20000,
+};
 /// The two-cluster operand state (stock `g17/fw/compute.rs:223` `OperandState::TWO_BY_TEN`).
 const OPERAND_TWO_BY_TEN: M5Operand = M5Operand {
     bank: 0x1e000,
@@ -439,6 +759,7 @@ pub(crate) static M5_J714: M5Board = M5Board {
     clusters: 2,
     gpu_cores: 20,
     core_revision: (0x18, 4),
+    perf_state_count: 13,
     perf_tables: 2,
     perf_states: None,
     aux_perf_states: None,
@@ -455,10 +776,23 @@ pub(crate) static M5_J714: M5Board = M5Board {
     rel_freq: relative_frequency(&M5_STATE_MHZ, 1),
     firmware_cross_waits: true,
     g17d_forms: false,
+    j813_forms: false,
+    hw_data_insert: true,
+    hw_words: &[],
+    policy_words: &[],
+    region_c_words: &[],
     rel_power: None,
     /* macOS runs an M5 Pro command queue on up to three firmware compute queues of one context
      * (stock initdata.rs:2990-2992). */
     compute_channels: 3,
+    loader_rows: None,
+    loader_sram_floor_mv: 720,
+    loader_required: false,
+    common26_graph: false,
+    aon_ptd: true,
+    secondary_kind: 0x0c,
+    g17p_regs: false,
+    default_render_resources: false,
 };
 
 /// J716c ADT perf-states / perf-states-sram: four tables (0 == 3, 1 == 2) (stock
@@ -513,6 +847,7 @@ pub(crate) static M5_J716C: M5Board = M5Board {
     clusters: 4,
     gpu_cores: 40,
     core_revision: (0x19, 4),
+    perf_state_count: 13,
     perf_tables: 4,
     perf_states: Some(&J716C_GPU_PERF_STATES),
     /* `aux_perf_states: Some(&J716C_AUX_PERF_STATES)` (initdata.rs:3006). */
@@ -547,9 +882,22 @@ pub(crate) static M5_J716C: M5Board = M5Board {
     rel_freq: relative_frequency(&M5_STATE_MHZ, 1),
     firmware_cross_waits: true,
     g17d_forms: false,
+    j813_forms: false,
+    hw_data_insert: true,
+    hw_words: &[],
+    policy_words: &[],
+    region_c_words: &[],
     rel_power: None,
     /* One (stock initdata.rs:3029). */
     compute_channels: 1,
+    loader_rows: None,
+    loader_sram_floor_mv: 720,
+    loader_required: false,
+    common26_graph: false,
+    aon_ptd: true,
+    secondary_kind: 0x0c,
+    g17p_regs: false,
+    default_render_resources: false,
 };
 
 /// The eight-cluster operand state (stock `g17/fw/compute.rs:243` `OperandState::EIGHT_BY_TEN`).
@@ -609,6 +957,7 @@ pub(crate) static M5_J775D: M5Board = M5Board {
     gpu_cores: 80,
     /* Firmware revision 2 for raw revision 0x11. */
     core_revision: (0x1a, 2),
+    perf_state_count: 13,
     perf_tables: 8,
     perf_states: Some(&J775D_GPU_PERF_STATES),
     /* `aux_perf_states: Some(&J775D_AUX_PERF_STATES)` (initdata.rs:3048), a lane per die. */
@@ -706,9 +1055,267 @@ pub(crate) static M5_J775D: M5Board = M5Board {
      * is false for J775D, g17/fw/m5/initdata.rs:3970-3982). */
     firmware_cross_waits: false,
     g17d_forms: true,
+    j813_forms: false,
+    hw_data_insert: true,
+    hw_words: &[],
+    policy_words: &[],
+    region_c_words: &[],
     rel_power: Some(&J775D_RELATIVE_POWER),
     /* One (stock initdata.rs:3080). */
     compute_channels: 1,
+    loader_rows: None,
+    loader_sram_floor_mv: 720,
+    loader_required: false,
+    common26_graph: false,
+    aon_ptd: true,
+    secondary_kind: 0x0c,
+    g17p_regs: false,
+    default_render_resources: false,
+};
+
+/// J700 (T8140 / A18 Pro) table-A state frequencies, MHz (rows past state 10 repeat top state).
+pub(crate) const J700_STATE_MHZ: [u32; 14] = [
+    0, 338, 492, 618, 796, 928, 1056, 1170, 1278, 1338, 1470, 1470, 1470, 1470,
+];
+
+/// J700 ADT table-A perf-states (MHz, core mV, SRAM mV), used to validate boot-loader DT voltages
+/// (stock `J700_GPU_PERF_STATES`).
+#[rustfmt::skip]
+static J700_GPU_PERF_STATES: [M5PerfState; 14] = one_table([
+    (0, 125, 765), (338, 605, 765), (492, 630, 765), (618, 650, 765),
+    (796, 695, 765), (928, 745, 765), (1056, 800, 800), (1170, 845, 845),
+    (1278, 885, 885), (1338, 905, 905), (1470, 975, 975),
+    (1470, 975, 975), (1470, 975, 975), (1470, 975, 975),
+]);
+
+/// Row indices of J700's 16-row DT operating-point table that make table A (stock `J700_LOADER_ROWS`).
+static J700_LOADER_ROWS: [usize; 11] = [0, 1, 2, 3, 4, 5, 7, 9, 11, 13, 15];
+
+/// Relative performance of the J700 table-A rows in percent as IEEE-754 f32 bit patterns
+/// (stock `J700_GPU_RELATIVE_POWER`).
+#[rustfmt::skip]
+static J700_RELATIVE_POWER: [[u32; 14]; 2] = [
+    [
+        0,
+        0x4170_0000, /* 15.0 */
+        0x41b0_0000, /* 22.0 */
+        0x41e8_0000, /* 29.0 */
+        0x4228_0000, /* 42.0 */
+        0x4260_0000, /* 56.0 */
+        0x4294_0000, /* 74.0 */
+        0x42ac_0000, /* 86.0 */
+        0x42b4_0000, /* 90.0 */
+        0x42b8_0000, /* 92.0 */
+        0x42c8_0000, /* 100.0 */
+        0,
+        0,
+        0,
+    ],
+    [0; 14],
+];
+
+/// G17P (T8140 / J700) on macOS 27.2 (26B123): one cluster of six core slots on the A18 Pro's
+/// build of the common 26B123 InitData graph, keeping G17P silicon render/compute/pool encodings.
+pub(crate) static M5_J700_26B123: M5Board = M5Board {
+    board: "J700",
+    id_variant: 0,
+    num_dies: 1,
+    clusters: 1,
+    gpu_cores: 6,
+    core_revision: (0x1e, 4),
+    perf_tables: 1,
+    perf_states: Some(&J700_GPU_PERF_STATES),
+    aux_perf_states: None,
+    min_parameter_buffer: (32 + 16) << 15,
+    render_pool: (0x10_0000, 1 << 30),
+    idle_standby_us: 1500,
+    mcc_mask: Some(1),
+    topology_words: None,
+    operand: OPERAND_ONE_BY_SIX,
+    page_tlbi: false,
+    max_power_f32: 0x4615_3800,
+    controller_words: &[],
+    rel_freq: relative_frequency(&J700_STATE_MHZ, 1),
+    firmware_cross_waits: true,
+    g17d_forms: false,
+    j813_forms: true,
+    hw_data_insert: false,
+    hw_words: &[
+        (0x0ff4, 0x10),
+        (0x1040, 4),
+        (0x1044, 0),
+        (0x10a4, 6),
+        (0x2660, 4),
+        (0x2684, 5),
+        (0x2720, 1),
+        (0x2724, 0),
+    ],
+    policy_words: &[],
+    region_c_words: &[],
+    rel_power: Some(&J700_RELATIVE_POWER),
+    compute_channels: 1,
+    perf_state_count: 10,
+    loader_rows: Some(&J700_LOADER_ROWS),
+    loader_sram_floor_mv: 765,
+    loader_required: true,
+    common26_graph: true,
+    aon_ptd: false,
+    secondary_kind: 0x04,
+    g17p_regs: true,
+    default_render_resources: true,
+};
+
+/// J813 ADT sgx perf-states frequencies (12 active states, state 13 repeats state 12).
+const J813_STATE_MHZ: [u32; 14] = [
+    0, 338, 486, 636, 796, 888, 988, 1084, 1182, 1278, 1374, 1470, 1578, 1578,
+];
+
+/// J813 ADT sgx perf-states and perf-states-sram (MHz, mV): 12 states after off
+/// (stock `g17/fw/m5/initdata.rs:4001` `J813_GPU_PERF_STATES`).
+#[rustfmt::skip]
+static J813_GPU_PERF_STATES: [M5PerfState; 14] = one_table([
+    (0, 125, 770), (338, 660, 770), (486, 675, 770), (636, 690, 770),
+    (796, 705, 770), (888, 735, 770), (988, 760, 770), (1084, 790, 790),
+    (1182, 830, 830), (1278, 865, 865), (1374, 890, 890), (1470, 945, 945),
+    (1578, 1010, 1010), (1578, 1010, 1010),
+]);
+
+/// J813 per-state relative performance (stock `J813_GPU_RELATIVE_POWER`), aux curve unused.
+#[rustfmt::skip]
+static J813_RELATIVE_POWER: [[u32; 14]; 2] = [
+    [
+        0, 0x419b_36eb, 0x41d0_6202, 0x4205_907a, 0x4227_4b32, 0x4247_eae1, 0x426b_0873,
+        0x428a_5bac, 0x42a4_5b3f, 0x42ab_4981, 0x42b0_3cd5, 0x42bb_20f3, 0x42c8_0000, 0,
+    ],
+    [0; 14],
+];
+
+/// J704 (MacBook Pro 14-inch, M5) ADT perf-states and perf-states-sram: 13 states after off
+/// (stock `g17/fw/m5/initdata.rs:3485` `J704_GPU_PERF_STATES`).
+#[rustfmt::skip]
+static J704_GPU_PERF_STATES: [M5PerfState; 14] = one_table([
+    (0, 125, 770), (338, 610, 770), (486, 625, 770), (636, 655, 770),
+    (796, 700, 770), (888, 725, 770), (988, 745, 770), (1084, 775, 775),
+    (1182, 805, 805), (1278, 840, 840), (1374, 885, 885), (1470, 940, 940),
+    (1578, 1010, 1010), (1620, 1030, 1030),
+]);
+
+/// J704 per-state relative power (stock `J704_GPU_RELATIVE_POWER`), aux curve unused.
+#[rustfmt::skip]
+static J704_RELATIVE_POWER: [[u32; 14]; 2] = [
+    [
+        0, 0x4138_5b11, 0x4172_22f9, 0x41a0_41e5, 0x41d9_6af3, 0x41ff_232c, 0x4213_732e,
+        0x422d_41a8, 0x424a_568b, 0x426d_5038, 0x428e_b19f, 0x42ae_ef46, 0x42c4_1dd3, 0x42c8_0000,
+    ],
+    [0; 14],
+];
+
+const J704_MAX_POWER_MW: u32 = 38_110;
+const J704_PERF_LIMIT: u32 = 13 * 100;
+
+/// J704 common26 power-policy overrides over J813 (stock `J704_POLICY_WORDS`).
+#[rustfmt::skip]
+static J704_POLICY_WORDS: &[(usize, u32)] = &[
+    (0x0048, J704_PERF_LIMIT), (0x0088, J704_PERF_LIMIT), (0x0a04, J704_PERF_LIMIT),
+    (0x0a08, J704_PERF_LIMIT), (0x0a48, J704_PERF_LIMIT), (0x0abc, J704_PERF_LIMIT),
+    (0x0b8c, J704_PERF_LIMIT), (0x22d4, J704_PERF_LIMIT), (0x236c, J704_PERF_LIMIT),
+    (0x2370, J704_PERF_LIMIT), (0x23b0, J704_PERF_LIMIT), (0x2928, J704_PERF_LIMIT),
+    (0x2bd0, J704_PERF_LIMIT), (0x2bd4, J704_PERF_LIMIT), (0x2c14, J704_PERF_LIMIT),
+    (0x2d60, J704_PERF_LIMIT), (0x2e1c, J704_PERF_LIMIT), (0x2fb4, J704_PERF_LIMIT),
+    (0x2fb8, J704_PERF_LIMIT), (0x3020, J704_PERF_LIMIT), (0x3024, J704_PERF_LIMIT),
+    (0x3030, J704_PERF_LIMIT), (0x3064, J704_PERF_LIMIT),
+    (0x22b0, 0x44a2_8000), (0x2810, J704_PERF_LIMIT << 16), (0x2854, J704_PERF_LIMIT << 16),
+    (0x301c, 12 * 100),
+    (0x0a14, J704_MAX_POWER_MW), (0x0acc, J704_MAX_POWER_MW), (0x2aa0, J704_MAX_POWER_MW),
+    (0x2aa4, J704_MAX_POWER_MW), (0x2aa8, J704_MAX_POWER_MW), (0x2be0, J704_MAX_POWER_MW),
+    (0x09f0, 0x4714_de00), (0x2bdc, 0x4714_de00),
+    (0x09fc, 0xbd0b_b8cc), (0x0b84, 0x414a_1af3), (0x22b4, 1620),
+    (0x6c6c, 0x42e0_6667), (0x6cac, 0x44b3_0000), (0x6cec, 0x42ca_0000),
+];
+
+/// J704 common26 region-C overrides over J813 (stock `J704_REGION_C_WORDS`).
+static J704_REGION_C_WORDS: [(usize, u32); 4] = [
+    (0x088, J704_MAX_POWER_MW),
+    (0x08c, J704_PERF_LIMIT),
+    (0x090, J704_PERF_LIMIT),
+    (0x09c, J704_PERF_LIMIT),
+];
+
+/// M5 (T8142, G17G, fanless MacBook Air J813/J815): one cluster of ten core slots, 12 perf states
+/// (stock `g17/fw/m5/initdata.rs` `J813`, `hw/t8142.rs` `CONFIG`).
+pub(crate) static M5_J813: M5Board = M5Board {
+    board: "J813",
+    id_variant: 2,
+    num_dies: 1,
+    clusters: 1,
+    gpu_cores: 10,
+    core_revision: (0x20, 5),
+    perf_state_count: 12,
+    perf_tables: 1,
+    perf_states: Some(&J813_GPU_PERF_STATES),
+    aux_perf_states: None,
+    min_parameter_buffer: 0x0018_0000,
+    /* Half J714's: 2 MiB render blocks in a 2 GiB inventory. */
+    render_pool: (0x20_0000, 1 << 31),
+    idle_standby_us: 1250,
+    mcc_mask: Some(0x1),
+    topology_words: None,
+    operand: OPERAND_ONE_BY_TEN,
+    page_tlbi: false,
+    max_power_f32: 0x46bd_6000,
+    controller_words: &[],
+    rel_freq: relative_frequency(&J813_STATE_MHZ, 1),
+    firmware_cross_waits: true,
+    g17d_forms: false,
+    j813_forms: true,
+    hw_data_insert: false,
+    hw_words: &[
+        (0x0fa8, 0x8000),
+        (0x0fb4, 2),
+        (0x0fb8, 0),
+        (0x1044, 0xc),
+        (0x10d4, 0x17),
+        (0x1118, 0),
+        (0x2660, 4),
+        (0x2720, 1),
+        (0x2724, 0),
+    ],
+    policy_words: &[],
+    region_c_words: &[],
+    rel_power: Some(&J813_RELATIVE_POWER),
+    compute_channels: 1,
+    loader_rows: None,
+    loader_sram_floor_mv: 720,
+    loader_required: false,
+    common26_graph: false,
+    aon_ptd: true,
+    secondary_kind: 0x0c,
+    g17p_regs: false,
+    default_render_resources: false,
+};
+
+/// M5 (T8142, G17G, MacBook Pro 14-inch J704): one cluster of ten core slots, 13 perf states and
+/// higher current limit (stock `g17/fw/m5/initdata.rs` `J704`, `hw/t8142.rs` `CONFIG_J704`).
+pub(crate) static M5_J704: M5Board = M5Board {
+    board: "J704",
+    perf_state_count: 13,
+    perf_states: Some(&J704_GPU_PERF_STATES),
+    max_power_f32: 0x4714_de00,
+    rel_freq: relative_frequency(&M5_STATE_MHZ, 1),
+    hw_words: &[
+        (0x0fa8, 0x8000),
+        (0x0fb4, 2),
+        (0x0fb8, 0),
+        (0x1044, 0xc),
+        (0x10d4, 0x17),
+        (0x2660, 4),
+        (0x2720, 1),
+        (0x2724, 0),
+    ],
+    policy_words: J704_POLICY_WORDS,
+    region_c_words: &J704_REGION_C_WORDS,
+    rel_power: Some(&J704_RELATIVE_POWER),
+    ..M5_J813
 };
 
 const _: () = {
@@ -753,11 +1360,31 @@ const _: () = {
         M5_J714.compute_channels == 3
             && M5_J716C.compute_channels == 1
             && M5_J775D.compute_channels == 1
+            && M5_J700_26B123.compute_channels == 1
+            && M5_J813.compute_channels == 1
+            && M5_J704.compute_channels == 1
     );
+    assert!(M5_J700_26B123.operand.bank == M5_J700_26B123.gpu_cores as u64 * 0x1800);
+    assert!(M5_J700_26B123.block_bytes() == 0x10_0000 && M5_J700_26B123.dir_entries() == 0x4_0000);
+    assert!(M5_J700_26B123.rel_freq[10] == 0x42c8_0000 && M5_J700_26B123.rel_freq[1] == 0);
+    assert!(M5_J813.operand.bank == M5_J813.gpu_cores as u64 * 0x1800);
+    assert!(M5_J813.min_parameter_buffer == (32 + 16 * M5_J813.clusters) << 15);
+    assert!(M5_J813.block_bytes() == 0x20_0000 && M5_J813.dir_entries() == 0x8_0000);
+    assert!(M5_J813.j813_forms && M5_J704.j813_forms && M5_J700_26B123.j813_forms && !M5_J714.j813_forms);
+    assert!(M5_J813.perf_state_count == 12 && M5_J704.perf_state_count == 13);
+    assert!(M5_J813.rel_freq[12] == 0x42c8_0000 && M5_J704.rel_freq[13] == 0x42c8_0000);
+    assert!(M5_J813.firmware_cross_waits && M5_J704.firmware_cross_waits);
 };
 
-/// The boards of `CHIPS`' M5 specs, in the order [`select_m5_board`] indexes them.
-static M5_BOARDS: [&M5Board; 3] = [&M5_J714, &M5_J716C, &M5_J775D];
+/// The boards of `CHIPS`' M5/common-26B123 specs, in the order [`select_m5_board`] indexes them.
+static M5_BOARDS: [&M5Board; 6] = [
+    &M5_J714,
+    &M5_J716C,
+    &M5_J775D,
+    &M5_J813,
+    &M5_J704,
+    &M5_J700_26B123,
+];
 /// Index into `M5_BOARDS` of the probed GPU's board (stock `pool::select_render_pool` keeps the
 /// probed board's pool geometry the same way). The J714 until a probe selects another.
 static M5_BOARD: AtomicUsize = AtomicUsize::new(0);
@@ -779,13 +1406,23 @@ pub(crate) const fn render_pairs_for_clusters(clusters: u32) -> usize {
     }
 }
 
-/// The operand state of the T6050 board with `clusters` clusters (stock `CoreLayout::
+/// The operand state of the M5 board with `clusters` clusters (stock `CoreLayout::
 /// operand_state`), the M5 Pro's for any other count.
 pub(crate) fn m5_operand(clusters: u32) -> M5Operand {
     M5_BOARDS
         .iter()
-        .find(|b| b.clusters == clusters)
+        .find(|b| !b.g17p_regs && b.clusters == clusters)
         .map_or(M5_J714.operand, |b| b.operand)
+}
+
+/// The operand state for a compute kick (`OPERAND_ONE_BY_SIX` on G17P silicon, otherwise the M5
+/// board layout for `clusters`).
+pub(crate) fn m5_operand_for(clusters: u32, g17p_regs: bool) -> M5Operand {
+    if g17p_regs {
+        M5_J700_26B123.operand
+    } else {
+        m5_operand(clusters)
+    }
 }
 
 /// Make `spec`'s board the one [`m5_board`] returns. Called once, at probe, before any queue
@@ -799,6 +1436,12 @@ pub(crate) fn select_m5_board(spec: &ChipSpec) {
 }
 
 impl ChipSpec {
+    pub(crate) const fn with_sleep_prepare(mut self, sram: SleepSram) -> Self {
+        self.sleep_stop = SleepStop::Prepare;
+        self.sleep_sram = Some(sram);
+        self
+    }
+
     /// Number of ASIDs (one per VM) available to clients.
     #[inline]
     pub(crate) const fn user_asid_count(&self) -> usize {
@@ -825,8 +1468,7 @@ impl ChipSpec {
         matches!(self.classic_abi, ClassicWireAbi::G16)
     }
 
-    /// Classic G16G supports depth-only ZLS control bit 0 (`drm/asahi` `g16/hw.rs`
-    /// `supports_zls_depth_only`). Classic G15 shares the backend without this mode.
+    /// Whether the selected layout allows depth-only ZLS control bit 0.
     #[inline]
     pub(crate) const fn supports_zls_depth_only(&self) -> bool {
         self.has_flag(CHIP_F_ZLS_DEPTH_ONLY)
@@ -837,14 +1479,82 @@ impl ChipSpec {
         matches!(self.host_block, HostBlockMode::MultiCluster3)
     }
 
-    /// Whether the GPU speaks the HAL300 firmware interface (`hal_gen >= 300`, the M5 parts):
-    /// its firmware structure offsets, kick and event encodings, InitData and UAT words and GPU
-    /// VA layout, which differ from HAL200's (G17P) as one set. Chip identity never decides;
-    /// a property one HAL300 part does not share with the others is a field of its `M5Board`
-    /// (`firmware_cross_waits`, `page_tlbi`, `perf_states`).
+    #[inline]
+    pub(crate) const fn classic_layout(&self) -> &'static ClassicLayout {
+        match self.classic {
+            Some(c) => c,
+            None => &CLASSIC_LAYOUT_G16G,
+        }
+    }
+
+    /// Whether Classic TX channels use the 8-byte inline ring-header layout
+    /// (`TxLayout::RingHeader`: completion at +0x08, 8-byte producer header before submit ring
+    /// records, `RTKIT_DB_DEVCTL_27_2` init doorbell, `RTKIT_DB_G15S_RECV` receive doorbell).
+    /// Single-cluster Classic GPUs (`T8122` G15G and `T8132` G16G) use `TxLayout::StateBlock`.
+    #[inline]
+    pub(crate) const fn has_classic_ring_header_tx(&self) -> bool {
+        self.classic_layout().tx_ring_header
+    }
+
+    #[inline]
+    pub(crate) const fn classic_root_version(&self) -> u64 {
+        self.classic_layout().root_version
+    }
+
+    #[inline]
+    pub(crate) const fn classic_compute_preempt_bytes(&self) -> usize {
+        self.classic_layout().compute_preempt_bytes
+    }
+
+    #[inline]
+    pub(crate) const fn classic_compute_ctx_bytes(&self) -> usize {
+        self.classic_layout().compute_ctx_bytes
+    }
+
+    #[inline]
+    pub(crate) const fn classic_compute_seeds(&self) -> u32 {
+        self.classic_layout().compute_seeds
+    }
+
+    #[inline]
+    pub(crate) const fn classic_fs_uma_ptc(&self) -> u64 {
+        self.classic_layout().fs_uma_ptc
+    }
+
+    /// Whether the GPU speaks the HAL300 / common 26B123 SKSM firmware protocol
+    /// (`sched_tier == TIER_HAL300`): M5 parts and G17P on macOS 27.2 (26B123). Hardware
+    /// register/pool/graph differences between M5 silicon and G17P silicon are carried by
+    /// `M5Board` fields (`g17p_regs`, `j813_forms`, `common26_graph`).
     #[inline]
     pub(crate) const fn is_m5_family(&self) -> bool {
-        self.hal_gen >= 300
+        self.sched_tier == TIER_HAL300
+    }
+
+    /// Whether the GPU runs on G17P (HAL200) silicon under the common 26B123 firmware protocol.
+    #[inline]
+    pub(crate) const fn is_g17p_silicon(&self) -> bool {
+        match self.m5 {
+            Some(board) => board.g17p_regs,
+            None => false,
+        }
+    }
+
+    /// Whether the GPU uses the J813 / Common 26B123 mailbox-only SKSM wire forms.
+    #[inline]
+    pub(crate) const fn is_j813_forms(&self) -> bool {
+        match self.m5 {
+            Some(board) => board.j813_forms,
+            None => false,
+        }
+    }
+
+    /// Whether the GPU uses the single-cluster common 26B123 InitData graph.
+    #[inline]
+    pub(crate) const fn is_common26_graph(&self) -> bool {
+        match self.m5 {
+            Some(board) => board.common26_graph,
+            None => false,
+        }
     }
 
     /// Whether the GPU runs the single-ASC SKSM 26B123 (`V25F84`/`V25G83`) firmware protocol
@@ -855,10 +1565,10 @@ impl ChipSpec {
     }
 
     /// Whether SKSM render targets carry the multi-cluster GTP tiler parameter slices
-    /// (`gtp[1,2,4,5,6,7]`) after the TPC: M5 HAL300 and 2-cluster T6040 `V25G83`.
+    /// (`gtp[1,2,4,5,6,7]`) after the TPC: multi-cluster M5 HAL300 (T6050) and T604x `V25G83`.
     #[inline]
     pub(crate) const fn has_sksm_gtp_slices(&self) -> bool {
-        self.is_m5_family() || self.is_sksm_v26b123()
+        (self.is_m5_family() && !self.is_j813_forms()) || self.is_sksm_v26b123()
     }
 
     /// Whether cross-queue compute firmware waits require DRM_AURORA_COMPUTE_VISIBLE_COMPLETION
@@ -929,6 +1639,37 @@ const fn w(
     }
 }
 
+/* T8122 (G15G, M3) 26B123 register windows (`G15G_LOADERS` at `slots_26b123()`). */
+static MMIO_G15G_WINS: [MmioWin; 16] = [
+    w(0, 1, true, false, 0x2_d101_4000, 0x04000, 0, 0),
+    w(3, 2, true, false, 0x2_201c_4000, 0x18000, 0x2000000, 0),
+    w(9, 1, true, false, 0x2_d03d_0000, 0x01000, 0, 0),
+    w(10, 1, false, false, 0x2_d03c_0000, 0x02000, 0, 0),
+    w(12, 1, true, false, 0x3_1145_c000, 0x04000, 0, 0),
+    w(14, 1, false, false, 0x2_d028_0000, 0x08000, 0, 0),
+    w(17, 1, true, true, 0x0000_0000, 0x20000, 0, 0),
+    w(31, 1, true, true, 0x00d0_4000, 0x08000, 0, 0x00d0_4000),
+    w(32, 1, true, true, 0x00d0_d000, 0x01000, 0, 0x00d0_d000),
+    w(33, 1, true, true, 0x00d5_0000, 0x08000, 0, 0x00d5_0000),
+    w(34, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
+    w(36, 1, true, true, 0x00d4_0000, 0x04000, 0, 0x00d4_0000),
+    w(37, 1, true, true, 0x00d6_0000, 0x08000, 0, 0x00d6_0000),
+    w(40, 1, true, true, 0x00e0_0000, 0x04000, 0, 0x00e0_0000),
+    w(44, 1, true, true, 0x00e0_8000, 0x08000, 0, 0),
+    w(45, 1, true, true, 0x00e1_c000, 0x04000, 0, 0x00e1_c000),
+];
+static MMIO_PROFILE_G15G: MmioProfile = MmioProfile {
+    windows: &MMIO_G15G_WINS,
+    max_slots: 60,
+    force_rw_pte: false,
+    empty_rw_mask: (1u64 << 2)
+        | (7u64 << 5)
+        | (1u64 << 35)
+        | (3u64 << 38)
+        | (3u64 << 42)
+        | (7u64 << 46),
+};
+
 static MMIO_G15X_WINS: [MmioWin; 23] = [
     w(0, 1, true, false, 0x3_5101_4000, 0x04000, 0, 0),
     w(1, 1, false, false, 0x3_502b_c000, 0x04000, 0, 0),
@@ -967,6 +1708,109 @@ static MMIO_PROFILE_G15X: MmioProfile = MmioProfile {
         | (3u64 << 46)
         | (0xfu64 << 52)
         | (1u64 << 58),
+};
+
+/* T6031 / G15C (M3 Max, 26B123): 14 fixed/per-SoC windows + 8 memory-cache banks (slot 3)
+ * + AFR clock generator (slot 18) + AXI2AF (slot 22) + Fender SGX-relative blocks
+ * (stock `g16/fw/initdata.rs::G15C_LOADERS`, `slots_g15c()`). */
+static MMIO_G15C_WINS: [MmioWin; 24] = [
+    w(0, 1, true, false, 0x2_9241_4000, 0x04000, 0, 0),
+    w(1, 1, false, false, 0x2_9044_4000, 0x04000, 0, 0),
+    w(3, 8, true, false, 0x2_201c_4000, 0x18000, 0x2000000, 0),
+    w(4, 1, false, false, 0x2_9244_c000, 0x04000, 0, 0),
+    w(9, 1, true, false, 0x2_903d_0000, 0x04000, 0, 0),
+    w(10, 1, false, false, 0x2_903c_0000, 0x04000, 0, 0),
+    w(11, 1, true, false, 0x2_903d_8000, 0x04000, 0, 0),
+    w(12, 1, true, false, 0x3_c945_c000, 0x04000, 0, 0),
+    w(14, 1, false, false, 0x2_9040_0000, 0x08000, 0, 0),
+    w(15, 1, false, false, 0x2_a4dc_0000, 0x24000, 0, 0),
+    w(17, 1, true, true, 0x0000_0000, 0x20000, 0, 0),
+    w(18, 1, true, true, 0x00eb_4000, 0x04000, 0, 0),
+    w(22, 1, true, true, 0x0100_0000, 0x08000, 0, 0),
+    w(31, 1, true, true, 0x00d0_4000, 0x08000, 0, 0x00d0_4000),
+    w(33, 1, true, true, 0x00d5_0000, 0x08000, 0, 0x00d5_0000),
+    w(34, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
+    w(36, 1, true, true, 0x00d4_0000, 0x04000, 0, 0x00d4_0000),
+    w(37, 1, true, true, 0x00d6_0000, 0x20000, 0, 0x00d6_0000),
+    w(38, 1, true, true, 0x00d4_4000, 0x04000, 0, 0x00d4_4000),
+    w(39, 1, true, true, 0x00d4_c000, 0x00200, 0, 0x00d4_c000),
+    w(40, 1, true, true, 0x00e0_0000, 0x04000, 0, 0x00e0_0000),
+    w(42, 1, true, true, 0x00e4_0000, 0x04000, 0, 0x00e4_0000),
+    w(44, 1, true, true, 0x00e0_8000, 0x08000, 0, 0),
+    w(45, 1, true, true, 0x00e1_c000, 0x04000, 0, 0x00e1_c000),
+];
+static MMIO_PROFILE_G15C: MmioProfile = MmioProfile {
+    windows: &MMIO_G15C_WINS,
+    max_slots: 60,
+    force_rw_pte: false,
+    empty_rw_mask: MMIO_PROFILE_G15X.empty_rw_mask | (1u64 << 20) | (1u64 << 48),
+};
+
+/* T6034 / six-channel G15C (M3 Max 30-core, 26B123): identical to T6031 except slot 3 maps
+ * six contiguous memory-cache banks instead of eight (`G15C_26B123_SIX_MCC`). */
+static MMIO_G15C_6MCC_WINS: [MmioWin; 24] = {
+    let mut wins = MMIO_G15C_WINS;
+    wins[2] = w(3, 6, true, false, 0x2_201c_4000, 0x18000, 0x2000000, 0);
+    wins
+};
+static MMIO_PROFILE_G15C_6MCC: MmioProfile = MmioProfile {
+    windows: &MMIO_G15C_6MCC_WINS,
+    ..MMIO_PROFILE_G15C
+};
+
+/* T6032 / G15D (M3 Ultra, two dies, 26B123): G15C windows with dual-die temperature sensors
+ * (slot 1), 8+8 memory-cache banks (slot 3), die-1 ANE doorbell (slot 13), and dual-die AFR
+ * clock generator (slot 18) spaced by the +0x20_0000_0000 die stride. */
+const G15D_TEMP_SENSOR_INSTS: [u64; 2] = [0x2_9044_4000, 0x22_9044_4000];
+const G15D_MCC_INSTS: [u64; 16] = [
+    0x2_201c_4000,
+    0x2_221c_4000,
+    0x2_241c_4000,
+    0x2_261c_4000,
+    0x2_281c_4000,
+    0x2_2a1c_4000,
+    0x2_2c1c_4000,
+    0x2_2e1c_4000,
+    0x22_201c_4000,
+    0x22_221c_4000,
+    0x22_241c_4000,
+    0x22_261c_4000,
+    0x22_281c_4000,
+    0x22_2a1c_4000,
+    0x22_2c1c_4000,
+    0x22_2e1c_4000,
+];
+const G15D_AFR_CLKGEN_INSTS: [u64; 2] = [0x00eb_4000, 0x20_00eb_4000];
+static MMIO_G15D_WINS: [MmioWin; 25] = [
+    w(0, 1, true, false, 0x2_9241_4000, 0x04000, 0, 0),
+    wi(1, false, false, &G15D_TEMP_SENSOR_INSTS, 0x04000, 0),
+    wi(3, true, false, &G15D_MCC_INSTS, 0x18000, 0),
+    w(4, 1, false, false, 0x2_9244_c000, 0x04000, 0, 0),
+    w(9, 1, true, false, 0x2_903d_0000, 0x04000, 0, 0),
+    w(10, 1, false, false, 0x2_903c_0000, 0x04000, 0, 0),
+    w(11, 1, true, false, 0x2_903d_8000, 0x04000, 0, 0),
+    w(12, 1, true, false, 0x3_c945_c000, 0x04000, 0, 0),
+    w(13, 1, true, false, 0x23_c945_c000, 0x04000, 0, 0),
+    w(14, 1, false, false, 0x2_9040_0000, 0x08000, 0, 0),
+    w(15, 1, false, false, 0x2_a4dc_0000, 0x24000, 0, 0),
+    w(17, 1, true, true, 0x0000_0000, 0x20000, 0, 0),
+    wi(18, true, true, &G15D_AFR_CLKGEN_INSTS, 0x04000, 0),
+    w(22, 1, true, true, 0x0100_0000, 0x08000, 0, 0),
+    w(31, 1, true, true, 0x00d0_4000, 0x08000, 0, 0x00d0_4000),
+    w(33, 1, true, true, 0x00d5_0000, 0x08000, 0, 0x00d5_0000),
+    w(34, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
+    w(36, 1, true, true, 0x00d4_0000, 0x04000, 0, 0x00d4_0000),
+    w(37, 1, true, true, 0x00d6_0000, 0x20000, 0, 0x00d6_0000),
+    w(38, 1, true, true, 0x00d4_4000, 0x04000, 0, 0x00d4_4000),
+    w(39, 1, true, true, 0x00d4_c000, 0x00200, 0, 0x00d4_c000),
+    w(40, 1, true, true, 0x00e0_0000, 0x04000, 0, 0x00e0_0000),
+    w(42, 1, true, true, 0x00e4_0000, 0x04000, 0, 0x00e4_0000),
+    w(44, 1, true, true, 0x00e0_8000, 0x08000, 0, 0),
+    w(45, 1, true, true, 0x00e1_c000, 0x04000, 0, 0x00e1_c000),
+];
+static MMIO_PROFILE_G15D: MmioProfile = MmioProfile {
+    windows: &MMIO_G15D_WINS,
+    ..MMIO_PROFILE_G15C
 };
 
 static MMIO_G16G_WINS: [MmioWin; 18] = [
@@ -1082,6 +1926,43 @@ static MMIO_PROFILE_G17P: MmioProfile = MmioProfile {
         | (3u64 << 42)
         | (0xfu64 << 46)
         | (1u64 << 52),
+};
+
+/// J700's register windows in the 60-slot common 26B123 register map: slots below 26 keep their
+/// 25G83 indices and slots 26..=41 shift up by 5 to 31..=46 (stock `J700_REGISTER_WINDOWS`).
+static MMIO_G17P_26B123_WINS: [MmioWin; 18] = [
+    w(0, 1, true, false, 0x3_0101_4000, 0x04000, 0, 0),
+    w(3, 1, true, false, 0x2_2010_4000, 0x18000, 0, 0),
+    w(9, 1, true, false, 0x3_003d_0000, 0x01000, 0, 0),
+    w(10, 1, false, false, 0x3_003c_0000, 0x02000, 0, 0),
+    w(12, 1, true, false, 0x4_0165_c000, 0x04000, 0, 0),
+    w(14, 1, false, false, 0x3_0028_0000, 0x08000, 0, 0),
+    w(17, 1, true, true, 0x0000_0000, 0x21400, 0, 0),
+    w(22, 1, true, true, 0x0100_0000, 0x08000, 0, 0),
+    w(31, 1, true, true, 0x00d0_4000, 0x08000, 0, 0x00d0_4000),
+    w(32, 1, true, true, 0x00d0_d000, 0x01000, 0, 0x00d0_d000),
+    w(33, 1, true, true, 0x00d5_8000, 0x08000, 0, 0x00d5_8000),
+    w(34, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
+    w(36, 1, true, true, 0x00d4_0000, 0x04000, 0, 0x00d4_0000),
+    w(37, 1, true, true, 0x00d6_0000, 0x04000, 0, 0x00d6_0000),
+    w(40, 1, true, true, 0x00e0_0000, 0x04000, 0, 0x00e0_0000),
+    w(44, 1, true, true, 0x00e0_8000, 0x08000, 0, 0),
+    w(45, 1, true, true, 0x00e1_c000, 0x04000, 0, 0x00e1_c000),
+    w(46, 1, true, true, 0x00e1_f800, 0x04000, 0, 0),
+];
+static MMIO_PROFILE_G17P_26B123: MmioProfile = MmioProfile {
+    windows: &MMIO_G17P_26B123_WINS,
+    max_slots: 60,
+    force_rw_pte: true,
+    empty_rw_mask: (1u64 << 2)
+        | (0xfu64 << 5)
+        | (0x7u64 << 25)
+        | (1u64 << 35)
+        | (3u64 << 38)
+        | (3u64 << 42)
+        | (3u64 << 47)
+        | (0xfu64 << 52)
+        | (1u64 << 58),
 };
 
 static MMIO_G17S_WINS: [MmioWin; 30] = [
@@ -1214,7 +2095,50 @@ static MMIO_PROFILE_G17D: MmioProfile = MmioProfile {
     empty_rw_mask: 0,
 };
 
+/// T8142 (J813/J704) register windows (stock `g17/fw/m5/initdata.rs:4139` `J813_REGISTER_WINDOWS`).
+#[rustfmt::skip]
+static MMIO_G17G_WINS: [MmioWin; 22] = [
+    w(0, 1, true, false, 0x3_8101_4000, 0x04000, 0, 0),
+    w(3, 1, true, false, 0x2_2010_4000, 0x18000, 0, 0),
+    w(8, 1, true, false, 0x3_a135_0000, 0x04000, 0, 0),
+    w(9, 1, true, false, 0x3_803d_0000, 0x04000, 0, 0),
+    w(10, 1, false, false, 0x3_803c_0000, 0x04000, 0, 0),
+    w(12, 1, true, false, 0x4_2165_c000, 0x04000, 0, 0),
+    w(14, 1, false, false, 0x3_8028_0000, 0x08000, 0, 0),
+    w(15, 1, true, false, 0x3_8c84_0000, 0x24000, 0, 0),
+    w(17, 1, true, true, 0x0000_0000, 0x21400, 0, 0),
+    w(22, 1, true, true, 0x0100_0000, 0x08000, 0, 0),
+    w(24, 1, true, true, 0x00ec_0000, 0x10000, 0, 0),
+    w(31, 1, true, true, 0x00d0_4000, 0x08000, 0, 0x00d0_4000),
+    w(32, 1, true, true, 0x00d0_d000, 0x01000, 0, 0x00d0_d000),
+    w(33, 1, true, true, 0x00d5_0000, 0x10000, 0, 0x00d5_0000),
+    w(34, 1, true, true, 0x00d1_0000, 0x04000, 0, 0x00d1_0000),
+    w(36, 1, true, true, 0x00d4_0000, 0x04000, 0, 0x00d4_0000),
+    w(37, 1, true, true, 0x00d6_0000, 0x08000, 0, 0x00d6_0000),
+    w(40, 1, true, true, 0x00e0_0000, 0x04000, 0, 0x00e0_0000),
+    w(44, 2, true, true, 0x00e0_8000, 0x08000, 0x008000, 0),
+    w(46, 1, true, true, 0x00e3_3800, 0x04000, 0, 0),
+    w(47, 1, true, true, 0x00e3_5000, 0x04000, 0, 0),
+    w(56, 1, false, true, 0x0001_4400, 0x00400, 0, 0x0001_4400),
+];
+static MMIO_PROFILE_G17G: MmioProfile = MmioProfile {
+    windows: &MMIO_G17G_WINS,
+    max_slots: 60,
+    force_rw_pte: true,
+    /* Unused slots with flag 2 in stock `J813_HW_REGISTER_SLOT_FLAGS`. */
+    empty_rw_mask: 0x04f1_2cc8_0e00_00e4,
+};
+
 static AON_PTD_EMPTY: [[u32; 3]; 0] = [];
+/// J813 row tagged RT0g (one GPU cluster, stock `J813_AON_RECORDS`).
+static AON_PTD_J813: [[u32; 3]; 1] = [[0x6730_5452, 0x001d_0001, 0x0000_1401]];
+/// J704 rows tagged RT0g, LFCR, LFXG, PLXG (stock `J704_AON_RECORDS`).
+static AON_PTD_J704: [[u32; 3]; 4] = [
+    [0x6730_5452, 0x0028_0001, 0x0000_1401],
+    [0x5243_464c, 0x00b1_0001, 0x0000_ff01],
+    [0x4758_464c, 0x014f_0001, 0x0000_ff01],
+    [0x4758_4c50, 0x014e_0001, 0x0000_ff01],
+];
 static AON_PTD_G17S: [[u32; 3]; 3] = [
     [0x6730_5452, 0x0079_0001, 0x0000_1401],
     [0x6731_5452, 0x00bc_0001, 0x0000_1401],
@@ -1252,6 +2176,7 @@ const fn classic_42(
     vm_compute_pipes: u8,
     default_sgx_phys: u64,
     mmio: &'static MmioProfile,
+    classic: &'static ClassicLayout,
 ) -> ChipSpec {
     assert!(vm_compute_pipes >= 1 && vm_compute_pipes as usize <= CLASSIC_VM_COMPUTE_PIPES);
     ChipSpec {
@@ -1266,6 +2191,8 @@ const fn classic_42(
         rt_tier: crate::rt::Tier::Classic,
         classic_abi,
         host_block,
+        sleep_stop: SleepStop::Commit,
+        sleep_sram: None,
         flags: CHIP_F_RAY_TRAVERSAL
             | CHIP_F_CLEAN_TABLES
             | CHIP_F_TA_TICKS
@@ -1282,7 +2209,7 @@ const fn classic_42(
         first_user_asid: 1,
         last_user_asid: 63,
         max_tile_buffer_bytes: max_tile,
-        max_mesh_workgroups: 1024,
+        max_mesh_workgroups: classic.max_mesh_workgroups,
         vm_compute_pipes,
         max_power_budget: 0,
         vm_start: VM_START_DEFAULT,
@@ -1295,6 +2222,7 @@ const fn classic_42(
         default_sgx_phys,
         mmio,
         aon_ptd_records: &AON_PTD_EMPTY,
+        classic: Some(classic),
         m5: None,
     }
 }
@@ -1339,6 +2267,8 @@ const fn sksm_spec(
         rt_tier,
         classic_abi: ClassicWireAbi::None,
         host_block: HostBlockMode::None,
+        sleep_stop: SleepStop::Commit,
+        sleep_sram: None,
         flags: CHIP_F_PPL_MAGIC_V3 | CHIP_F_SOFT_FAULTS_DEFAULT | flags,
         feed_floor_pct,
         gpu_bound_rx_util_min,
@@ -1361,6 +2291,7 @@ const fn sksm_spec(
         default_sgx_phys,
         mmio,
         aon_ptd_records,
+        classic: None,
         m5,
     }
 }
@@ -1381,7 +2312,23 @@ const CHIP_F_M5_COMMON: u32 = CHIP_F_DUAL_ASC
     | CHIP_F_RENDER_ATTACHMENTS
     | CHIP_F_NONZERO_ASID_GEN;
 
-pub(crate) static CHIPS: [ChipSpec; 8] = [
+pub(crate) static CHIPS: [ChipSpec; 15] = [
+    classic_42(
+        "Apple G15G (M3)",
+        0x8122,
+        15,
+        'G',
+        100,
+        ClassicWireAbi::G15,
+        HostBlockMode::Standard13,
+        /* Stock TILE_BUFFER_32K (g16/hw.rs:860). */
+        32768,
+        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_SOFT_FAULTS_DEFAULT,
+        CLASSIC_VM_COMPUTE_PIPES as u8,
+        0x02_9000_0000,
+        &MMIO_PROFILE_G15G,
+        &CLASSIC_LAYOUT_G15G,
+    ),
     classic_42(
         "Apple G15S (M3 Pro)",
         0x6030,
@@ -1395,6 +2342,58 @@ pub(crate) static CHIPS: [ChipSpec; 8] = [
         1,
         0x02_9000_0000,
         &MMIO_PROFILE_G15X,
+        &CLASSIC_LAYOUT_G15S,
+    )
+    .with_sleep_prepare(SleepSram {
+        offset: 0xd6_0000,
+        save_len: 0x2_0000,
+        restore_len: 0x1_4000,
+    }),
+    classic_42(
+        "Apple G15C (M3 Max)",
+        0x6031,
+        15,
+        'C',
+        100,
+        ClassicWireAbi::G15,
+        HostBlockMode::MultiCluster3,
+        /* Stock TILE_BUFFER_32K on T6031 26B123 (g16/hw.rs:670). */
+        32768,
+        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
+        CLASSIC_VM_COMPUTE_PIPES as u8,
+        0x04_0800_0000,
+        &MMIO_PROFILE_G15C,
+        &CLASSIC_LAYOUT_G15C,
+    ),
+    classic_42(
+        "Apple G15D (M3 Ultra)",
+        0x6032,
+        15,
+        'D',
+        100,
+        ClassicWireAbi::G15,
+        HostBlockMode::MultiCluster3,
+        32768,
+        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
+        CLASSIC_VM_COMPUTE_PIPES as u8,
+        0x04_0800_0000,
+        &MMIO_PROFILE_G15D,
+        &CLASSIC_LAYOUT_G15D,
+    ),
+    classic_42(
+        "Apple G15C (M3 Max 30-core)",
+        0x6034,
+        15,
+        'C',
+        100,
+        ClassicWireAbi::G15,
+        HostBlockMode::MultiCluster3,
+        32768,
+        CHIP_F_NO_VERTEX_CLUSTERING | CHIP_F_ZLS_DEPTH_ONLY,
+        CLASSIC_VM_COMPUTE_PIPES as u8,
+        0x04_0800_0000,
+        &MMIO_PROFILE_G15C_6MCC,
+        &CLASSIC_LAYOUT_G15C,
     ),
     classic_42(
         "Apple G16G (M4)",
@@ -1415,6 +2414,7 @@ pub(crate) static CHIPS: [ChipSpec; 8] = [
         CLASSIC_VM_COMPUTE_PIPES as u8,
         0x03_0000_0000,
         &MMIO_PROFILE_G16G,
+        &CLASSIC_LAYOUT_G16G,
     ),
     /* M4 Pro (T6040, G16S) on macOS 27.2 (26B123) single-ASC SKSM firmware. */
     sksm_spec(
@@ -1517,6 +2517,42 @@ pub(crate) static CHIPS: [ChipSpec; 8] = [
         None,
     ),
     sksm_spec(
+        "Apple G17P (A18 Pro, 27.2)",
+        0x8140,
+        17,
+        'P',
+        200,
+        TIER_HAL300,
+        CmdAbi::SksmHal300,
+        crate::rt::Tier::M5,
+        CHIP_F_DUAL_ASC
+            | CHIP_F_RAY_TRAVERSAL
+            | CHIP_F_CLEAN_TABLES
+            | CHIP_F_FABRIC_BRIDGE
+            | CHIP_F_SKSM_AWAIT_ACK
+            | CHIP_F_M5_COMPUTE_RESOURCES
+            | CHIP_F_TA_TICKS
+            | CHIP_F_MSAA_ZLS_COMP
+            | CHIP_F_RENDER_ATTACHMENTS
+            | CHIP_F_NONZERO_ASID_GEN,
+        100,
+        None,
+        &KLPT_PREALLOC_M5,
+        0,
+        0,
+        49152,
+        1024,
+        5,
+        62,
+        SPARSE_RO_OFFSET_G17,
+        0x40000,
+        0x254e,
+        0x04_8000_0000,
+        &MMIO_PROFILE_G17P_26B123,
+        &AON_PTD_EMPTY,
+        Some(&M5_J700_26B123),
+    ),
+    sksm_spec(
         "Apple G17S (M5 Pro)",
         0x6050,
         17,
@@ -1602,6 +2638,64 @@ pub(crate) static CHIPS: [ChipSpec; 8] = [
         &AON_PTD_G17D,
         Some(&M5_J775D),
     ),
+    /* M5 (T8142, G17G, fanless MacBook Air J813/J815) on common 26A428/26B123 firmware. */
+    sksm_spec(
+        "Apple G17G (M5, J813)",
+        0x8142,
+        17,
+        'G',
+        300,
+        TIER_HAL300,
+        CmdAbi::SksmHal300,
+        crate::rt::Tier::M5,
+        CHIP_F_M5_COMMON & !CHIP_F_ID_SELECT,
+        100,
+        None,
+        &KLPT_PREALLOC_M5,
+        0xffff,
+        1,
+        65536,
+        0,
+        5,
+        62,
+        SPARSE_RO_OFFSET_G17,
+        0x40000,
+        /* 1.010 V x 24000 mA = 24240 mW (stock J813 template). */
+        24_240,
+        0x05_8000_0000,
+        &MMIO_PROFILE_G17G,
+        &AON_PTD_J813,
+        Some(&M5_J813),
+    ),
+    /* M5 (T8142, G17G, MacBook Pro 14-inch J704) selected when root is `apple,j704`. */
+    sksm_spec(
+        "Apple G17G (M5, J704)",
+        0x8142,
+        17,
+        'G',
+        300,
+        TIER_HAL300,
+        CmdAbi::SksmHal300,
+        crate::rt::Tier::M5,
+        CHIP_F_M5_COMMON & !CHIP_F_ID_SELECT,
+        100,
+        None,
+        &KLPT_PREALLOC_M5,
+        0xffff,
+        1,
+        65536,
+        0,
+        5,
+        62,
+        SPARSE_RO_OFFSET_G17,
+        0x40000,
+        /* 1.030 V x 37000 mA = 38110 mW (stock J704_MAX_POWER_MW). */
+        J704_MAX_POWER_MW,
+        0x05_8000_0000,
+        &MMIO_PROFILE_G17G,
+        &AON_PTD_J704,
+        Some(&M5_J704),
+    ),
 ];
 
 const _: () = {
@@ -1611,22 +2705,49 @@ const _: () = {
         if let Some(b) = c.m5 {
             assert!(c.has_flag(CHIP_F_PAGE_TLBI) == b.page_tlbi);
         }
+        // Check every entry independently of the order of the chip table.
+        let g17p_hal200 = c.gpu_gen == 17 && c.gpu_variant == 'P' as u32 && c.m5.is_none();
+        assert!(c.feed_floor_pct == if g17p_hal200 { 50 } else { 100 });
+        assert!(matches!(c.gpu_bound_rx_util_min, Some(256)) == g17p_hal200);
+        assert!(c.gpu_bound_rx_util_min.is_none() == !g17p_hal200);
         i += 1;
     }
-    /* Classic (G15S/G16G), T6040/T6041 (G16S/G16C) and M5 use 100% feed floor; G17P uses 50%. */
-    assert!(CHIPS[0].feed_floor_pct == 100 && CHIPS[0].gpu_bound_rx_util_min.is_none());
-    assert!(CHIPS[1].feed_floor_pct == 100 && CHIPS[1].gpu_bound_rx_util_min.is_none());
-    assert!(CHIPS[2].feed_floor_pct == 100 && CHIPS[2].gpu_bound_rx_util_min.is_none());
-    assert!(CHIPS[3].feed_floor_pct == 100 && CHIPS[3].gpu_bound_rx_util_min.is_none());
-    assert!(CHIPS[4].feed_floor_pct == 50 && matches!(CHIPS[4].gpu_bound_rx_util_min, Some(256)));
-    assert!(CHIPS[5].feed_floor_pct == 100 && CHIPS[5].gpu_bound_rx_util_min.is_none());
-    assert!(CHIPS[6].feed_floor_pct == 100 && CHIPS[6].gpu_bound_rx_util_min.is_none());
-    assert!(CHIPS[7].feed_floor_pct == 100 && CHIPS[7].gpu_bound_rx_util_min.is_none());
+    assert!(CHIPS[T8142_J813_IDX].chip_id == 0x8142 && CHIPS[T8142_J813_IDX].max_power_budget == 24_240);
+    assert!(CHIPS[T8142_J704_IDX].chip_id == 0x8142 && CHIPS[T8142_J704_IDX].max_power_budget == J704_MAX_POWER_MW);
 };
 
-/// The first spec with `chip_id`: for 0x6050 the M5 Pro's, which [`select_t6050`] refines.
+const T8142_J813_IDX: usize = 13;
+const T8142_J704_IDX: usize = 14;
+
+/// The first spec with `chip_id`: for 0x6050 the M5 Pro's, which [`select_t6050`] refines;
+/// for 0x8140 the 26.6.2 HAL200 spec, which [`select_sksm_for_fw`] refines when booted on 27.2+.
 pub(crate) fn lookup_by_id(chip_id: u32) -> Option<&'static ChipSpec> {
     CHIPS.iter().find(|c| c.chip_id == chip_id)
+}
+
+/// Select the common 26B123 (27.2+) spec for a dual-firmware SKSM part when the booted OS
+/// firmware release is 27.2 or newer. Returns `spec` unchanged when no 27.2 variant exists or
+/// when running on an older firmware release.
+pub(crate) fn select_sksm_for_fw(spec: &'static ChipSpec, fw_ver: [u32; 3]) -> &'static ChipSpec {
+    if spec.sched_tier == TIER_HAL200 && (fw_ver[0] > 27 || (fw_ver[0] == 27 && fw_ver[1] >= 2)) {
+        if let Some(v27) = CHIPS
+            .iter()
+            .find(|c| c.chip_id == spec.chip_id && c.is_common26_graph())
+        {
+            return v27;
+        }
+    }
+    spec
+}
+
+/// The T8142 spec for this Mac's board: J704 when the root DT node matches `apple,j704`,
+/// J813 (also run by J815) otherwise (stock `hw/t8142.rs:142` `config`).
+pub(crate) fn select_t8142(is_j704: bool) -> &'static ChipSpec {
+    if is_j704 {
+        &CHIPS[T8142_J704_IDX]
+    } else {
+        &CHIPS[T8142_J813_IDX]
+    }
 }
 
 /// The T6050 spec whose board the SGX ID registers name (stock `hw/t6050.rs:439` `config`:
@@ -1826,18 +2947,40 @@ fn unpack_core_masks(t: &mut Topology, gpu_gen: u32, raw: &[u32; 3]) {
 pub(crate) struct OppTable {
     pub(crate) count: usize,
     pub(crate) lanes: usize,
+    /// Number of Classic ADT cluster voltage tables populated (1..=8).
+    pub(crate) tables: usize,
     pub(crate) freq_mhz: [u32; MAX_OPPS],
     pub(crate) main_aux_freq_mhz: [u32; MAX_OPPS],
     pub(crate) volt_mv: [u32; MAX_OPPS],
     pub(crate) sram_mv: [u32; MAX_OPPS],
     pub(crate) volt1_mv: [u32; MAX_OPPS],
     pub(crate) sram1_mv: [u32; MAX_OPPS],
+    /// Per-cluster core/SRAM voltages for Classic multi-cluster parts (tables 0..tables).
+    pub(crate) cluster_volt_mv: [[u32; MAX_OPPS]; MAX_CLASSIC_CLUSTERS],
+    pub(crate) cluster_sram_mv: [[u32; MAX_OPPS]; MAX_CLASSIC_CLUSTERS],
     pub(crate) aux_count: usize,
     pub(crate) aux_lanes: usize,
     pub(crate) aux_sram_floor_mv: u32,
     pub(crate) aux_freq_mhz: [u32; 16],
     pub(crate) aux_volt0_mv: [u32; 16],
     pub(crate) aux_volt1_mv: [u32; 16],
+    /// Classic ADT `cs-perf-states` and `afr-perf-states` tables (when present; 1 or 2 dies).
+    pub(crate) cs_dies: usize,
+    pub(crate) cs_count: usize,
+    pub(crate) cs_sram_floor_mv: [u32; 2],
+    pub(crate) cs_freq_mhz: [u32; 16],
+    pub(crate) cs_volt_mv: [[u32; 16]; 2],
+    pub(crate) afr_dies: usize,
+    pub(crate) afr_count: usize,
+    pub(crate) afr_sram_floor_mv: [u32; 2],
+    pub(crate) afr_freq_mhz: [u32; 16],
+    pub(crate) afr_volt_mv: [[u32; 16]; 2],
+    /// Memory controllers counted from ADT `/arm-io/mcc` `reg` (0 when absent).
+    pub(crate) memory_controllers: u32,
+    /// Machine ADT GPU power-sampling period in 24 MHz AIC ticks (`gpu-pwr-sample-period-aic-clks`).
+    pub(crate) power_sample_clks: u32,
+    /// Machine ADT average power filter time constant in ms (`cpu-avg-limiter-input-tc`).
+    pub(crate) avg_power_filter_tc_ms: u32,
     /// The HW data's main-domain rows on a board with its own table (`OppTable::load_m5_rows`).
     pub(crate) m5_rows: Option<M5PerfRows>,
     /// Validated v2 loader calibration for single-ASC T6040 (26B123) GPUs.
@@ -1909,12 +3052,12 @@ impl T6040Calibration {
         }
 
         let clusters = topo.num_clusters_total as usize;
-        let (version_prop, max_power_ceiling) = match clusters {
+        let (legacy_version_prop, max_power_ceiling) = match clusters {
             2 => (c"apple,t6040-handoff-version", 200_000u32),
             4 => (c"apple,t6041-handoff-version", 250_000u32),
             _ => return Err(EINVAL),
         };
-        if read(dev, version_prop)? != [2] {
+        if crate::abi::read_handoff_version(dev, legacy_version_prop) != Some(2) {
             return Err(EINVAL);
         }
         let core_mask: u64 = match clusters {
@@ -1935,8 +3078,8 @@ impl T6040Calibration {
             }
             _ => return Err(EINVAL),
         };
-        for c in 0..clusters {
-            if topo.core_masks[c] != ((core_mask >> (c * 10)) & 0x3ff) {
+        for (c, &cm) in topo.core_masks.iter().enumerate().take(clusters) {
+            if cm != ((core_mask >> (c * 10)) & 0x3ff) {
                 return Err(EINVAL);
             }
         }
@@ -2168,28 +3311,73 @@ impl M5PerfRows {
         aux: Option<(LoaderOpps<'_>, u32)>,
     ) -> Result<Self, LoaderOppError> {
         let mut rows = *table;
-        if main.states()? != rows.len() {
-            return Err(LoaderOppError::Shape);
-        }
-        for (state, row) in rows.iter_mut().enumerate() {
-            if main.cells[state] as usize != board.perf_tables
-                || main.sram_cells[state] as usize != board.perf_tables
-            {
+        let main_n = main.states()?;
+        let used = (board.perf_state_count as usize + 1).min(rows.len());
+        if let Some(pick) = board.loader_rows {
+            if pick.is_empty() || pick.len() > rows.len() {
                 return Err(LoaderOppError::Shape);
             }
-            if main.hz[state] != u64::from(row.0) * 1_000_000 {
-                return Err(LoaderOppError::State(state));
+            for (state, &src) in pick.iter().enumerate() {
+                if src >= main_n {
+                    return Err(LoaderOppError::Shape);
+                }
+                let row = &mut rows[state];
+                if main.cells[src] as usize != board.perf_tables {
+                    return Err(LoaderOppError::Shape);
+                }
+                let sc = main.sram_cells[src] as usize;
+                if sc != 0 && sc != board.perf_tables {
+                    return Err(LoaderOppError::Shape);
+                }
+                if main.hz[src] != u64::from(row.0) * 1_000_000 {
+                    return Err(LoaderOppError::State(state));
+                }
+                for t in 0..board.perf_tables {
+                    let core = loader_mv(main.core_uv[src][t], row.1[t])
+                        .ok_or(LoaderOppError::Voltage(state))?;
+                    let sram_raw = if sc > t { main.sram_uv[src][t] } else { 0 };
+                    let sram = if sram_raw >= 100_000 {
+                        loader_mv(sram_raw, row.2[t]).ok_or(LoaderOppError::Voltage(state))?
+                    } else {
+                        let floor_sram = core.max(board.loader_sram_floor_mv);
+                        if floor_sram.abs_diff(row.2[t]) > LOADER_VOLTAGE_SLACK_MV {
+                            return Err(LoaderOppError::Voltage(state));
+                        }
+                        floor_sram
+                    };
+                    row.1[t] = core;
+                    row.2[t] = sram;
+                }
             }
-            for t in 0..board.perf_tables {
-                row.1[t] = loader_mv(main.core_uv[state][t], row.1[t])
-                    .ok_or(LoaderOppError::Voltage(state))?;
-                row.2[t] = loader_mv(main.sram_uv[state][t], row.2[t])
-                    .ok_or(LoaderOppError::Voltage(state))?;
+            /* Pad rows past the active table with the top active state (stock J700_GPU_PERF_STATES). */
+            let top = rows[pick.len() - 1];
+            for row in rows.iter_mut().skip(pick.len()) {
+                *row = top;
+            }
+        } else {
+            if main_n != used {
+                return Err(LoaderOppError::Shape);
+            }
+            for (state, row) in rows.iter_mut().enumerate().take(used) {
+                if main.cells[state] as usize != board.perf_tables
+                    || main.sram_cells[state] as usize != board.perf_tables
+                {
+                    return Err(LoaderOppError::Shape);
+                }
+                if main.hz[state] != u64::from(row.0) * 1_000_000 {
+                    return Err(LoaderOppError::State(state));
+                }
+                for t in 0..board.perf_tables {
+                    row.1[t] = loader_mv(main.core_uv[state][t], row.1[t])
+                        .ok_or(LoaderOppError::Voltage(state))?;
+                    row.2[t] = loader_mv(main.sram_uv[state][t], row.2[t])
+                        .ok_or(LoaderOppError::Voltage(state))?;
+                }
             }
         }
-        let mut changed = rows
+        let mut changed = rows[..used]
             .iter()
-            .zip(table.iter())
+            .zip(&table[..used])
             .filter(|(a, b)| a != b)
             .count();
 
@@ -2350,6 +3538,18 @@ impl OppTable {
         self.m5_rows = Some(rows);
     }
 
+    /// Core and SRAM mV for Classic MAIN voltage lane `lane` at firmware row `row`:
+    /// uses cluster `lane` when `lane < self.tables` (for multi-cluster ADT tables),
+    /// otherwise cluster 0 (stock `Performance::lane`, `g16/fw/initdata.rs`).
+    #[inline]
+    pub(crate) fn classic_lane(&self, lane: usize, row: usize) -> (u32, u32) {
+        if self.tables > 1 && lane < self.tables && lane < MAX_CLASSIC_CLUSTERS {
+            (self.cluster_volt_mv[lane][row], self.cluster_sram_mv[lane][row])
+        } else {
+            (self.volt_mv[row], self.sram_mv[row])
+        }
+    }
+
     /// Load mandatory v2 loader calibration for T6040 (26B123), failing closed on any missing or
     /// invalid property.
     pub(crate) fn load_t6040_calibration(
@@ -2377,43 +3577,81 @@ impl OppTable {
         let mut opp = Self {
             count: 0,
             lanes: 1,
+            tables: 1,
             freq_mhz: [0; MAX_OPPS],
             main_aux_freq_mhz: [0; MAX_OPPS],
             volt_mv: [0; MAX_OPPS],
             sram_mv: [0; MAX_OPPS],
             volt1_mv: [0; MAX_OPPS],
             sram1_mv: [0; MAX_OPPS],
+            cluster_volt_mv: [[0; MAX_OPPS]; MAX_CLASSIC_CLUSTERS],
+            cluster_sram_mv: [[0; MAX_OPPS]; MAX_CLASSIC_CLUSTERS],
             aux_count: 0,
             aux_lanes: 1,
             aux_sram_floor_mv: 0,
             aux_freq_mhz: [0; 16],
             aux_volt0_mv: [0; 16],
             aux_volt1_mv: [0; 16],
+            cs_dies: 0,
+            cs_count: 0,
+            cs_sram_floor_mv: [0; 2],
+            cs_freq_mhz: [0; 16],
+            cs_volt_mv: [[0; 16]; 2],
+            afr_dies: 0,
+            afr_count: 0,
+            afr_sram_floor_mv: [0; 2],
+            afr_freq_mhz: [0; 16],
+            afr_volt_mv: [[0; 16]; 2],
+            memory_controllers: 0,
+            power_sample_clks: 0,
+            avg_power_filter_tc_ms: 0,
             m5_rows: None,
             t6040_cal: None,
         };
 
         /* Classic 27.2 (G15/G16): prefer preserved bootloader ADT `/arm-io/sgx` first so
-         * equal-voltage (aux, main) pairs (14->9 rows on G15S/M3 Pro, 16->10/11 rows on G16G/M4)
-         * are collapsed into exact monotonic firmware DVFS rows with calibrated core/SRAM mV. */
+         * equal-voltage (aux, main) pairs (14->9 rows on G15S/G15C, 16->10/11 rows on G16G)
+         * and per-cluster voltages, CS/AFR tables and MCC count are decoded directly. */
         if is_classic {
-            let mut adt_f = [0u32; MAX_OPPS];
-            let mut adt_af = [0u32; MAX_OPPS];
-            let mut adt_v = [0u32; MAX_OPPS];
-            let mut adt_s = [0u32; MAX_OPPS];
-            let adt_n = shim::adt_read_gpu_opps(&mut adt_f, &mut adt_af, &mut adt_v, &mut adt_s);
-            if adt_n >= 2 {
-                let n = adt_n.min(11).min(MAX_OPPS);
-                for i in 0..n {
-                    opp.freq_mhz[i] = adt_f[i];
-                    opp.main_aux_freq_mhz[i] = adt_af[i];
-                    opp.volt_mv[i] = adt_v[i].clamp(100, 1100);
-                    opp.sram_mv[i] = adt_s[i].max(opp.volt_mv[i]).min(1100);
-                    opp.volt1_mv[i] = opp.volt_mv[i];
-                    opp.sram1_mv[i] = opp.sram_mv[i];
+            if let Some(adt) = shim::adt_read_gpu_classic() {
+                if adt.tables <= 1 || adt.rows <= 11 {
+                    let n = (adt.rows as usize).min(11).min(MAX_OPPS);
+                    let tables = (adt.tables as usize).clamp(1, MAX_CLASSIC_CLUSTERS);
+                    opp.tables = tables;
+                    for i in 0..n {
+                        opp.freq_mhz[i] = adt.freq_mhz[i];
+                        opp.main_aux_freq_mhz[i] = adt.aux_freq_mhz[i];
+                        for t in 0..tables {
+                            let v = adt.volt_mv[t][i].clamp(100, 1100);
+                            let s = adt.sram_mv[t][i].max(v).min(1100);
+                            opp.cluster_volt_mv[t][i] = v;
+                            opp.cluster_sram_mv[t][i] = s;
+                        }
+                        opp.volt_mv[i] = opp.cluster_volt_mv[0][i];
+                        opp.sram_mv[i] = opp.cluster_sram_mv[0][i];
+                        opp.volt1_mv[i] = opp.cluster_volt_mv[if tables > 1 { 1 } else { 0 }][i];
+                        opp.sram1_mv[i] = opp.cluster_sram_mv[if tables > 1 { 1 } else { 0 }][i];
+                    }
+                    if (1..=2).contains(&adt.cs_dies) && (2..=16).contains(&adt.cs_count) {
+                        opp.cs_dies = adt.cs_dies as usize;
+                        opp.cs_count = adt.cs_count as usize;
+                        opp.cs_sram_floor_mv = adt.cs_sram_floor_mv;
+                        opp.cs_freq_mhz = adt.cs_freq_mhz;
+                        opp.cs_volt_mv = adt.cs_volt_mv;
+                    }
+                    if (1..=2).contains(&adt.afr_dies) && (2..=16).contains(&adt.afr_count) {
+                        opp.afr_dies = adt.afr_dies as usize;
+                        opp.afr_count = adt.afr_count as usize;
+                        opp.afr_sram_floor_mv = adt.afr_sram_floor_mv;
+                        opp.afr_freq_mhz = adt.afr_freq_mhz;
+                        opp.afr_volt_mv = adt.afr_volt_mv;
+                    }
+                    opp.memory_controllers = adt.memory_controllers;
+                    opp.power_sample_clks = adt.power_sample_clks;
+                    opp.avg_power_filter_tc_ms = adt.avg_power_filter_tc_ms;
+                    opp.count = n;
+                    return opp;
                 }
-                opp.count = n;
-                return opp;
             }
         }
 
@@ -2537,5 +3775,24 @@ impl OppTable {
             opp.sram1_mv[i] = DEF_SRAM[i].max(sram_floor_mv);
         }
         opp
+    }
+
+    /// Derive Classic power-sampling wire parameters `(power_sample_clks, power_sample_us,
+    /// filter_samples)` from live ADT properties at the 24 MHz Apple Silicon system counter.
+    /// Returns `None` if either property is absent/zero or yields fewer than 2 filter samples.
+    pub(crate) fn classic_power_sampling(&self) -> Option<(u32, u32, u32)> {
+        if self.power_sample_clks == 0 || self.avg_power_filter_tc_ms == 0 {
+            return None;
+        }
+        let us = u32::try_from((u64::from(self.power_sample_clks) * 1_000_000) / 24_000_000).ok()?;
+        if us == 0 {
+            return None;
+        }
+        let samples = u32::try_from((u64::from(self.avg_power_filter_tc_ms) * 1000) / u64::from(us))
+            .ok()?;
+        if samples < 2 || samples.checked_mul(4).is_none() {
+            return None;
+        }
+        Some((self.power_sample_clks, us, samples))
     }
 }

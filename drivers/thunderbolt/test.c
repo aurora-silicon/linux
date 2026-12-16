@@ -4428,6 +4428,84 @@ static void tb_test_dp_shared_rate_arrival(struct kunit *test, bool bw_mode, boo
  * gets HBR2 x4 and the debounce timer is stopped, whether the tunnel left
  * alone is counted from its caps or from its allocated bandwidth.
  */
+static bool tb_test_cm_dp_listed(struct tb_test_cm *cm, struct tb_port *port)
+{
+	struct tb_port *p;
+
+	list_for_each_entry(p, tb_test_cm_dp_resources(cm->tb), list) {
+		if (p == port)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * TB_HOST_DP_SHARED_RATE, through the connection manager: a dock with two
+ * displays sends the plug event of DP OUT 13 first. Pairing is left to the
+ * queued pass each time. With no display on DP OUT 14 that pass has one pair
+ * and HBR3. With DP OUT 14 reporting HPD ahead of its own plug event, both
+ * are listed and the pass has two pairs and HBR2: no tunnel is set up alone
+ * and re-linked. The second event finds its adapter listed, and an adapter
+ * that is paired already is not listed again.
+ */
+static void tb_test_dp_shared_rate_sibling_hpd(struct kunit *test)
+{
+	struct tb_test_cm *cm = tb_test_cm_alloc(test);
+	struct list_head *resources = tb_test_cm_dp_resources(cm->tb);
+	struct tb_port *first = &cm->dev->ports[13];
+	struct tb_port *second = &cm->dev->ports[14];
+	u32 *regs = cm->regs[1][second->port];
+
+	/* The queued pass runs on this queue and stops at the missing root switch. */
+	cm->tb->wq = alloc_ordered_workqueue("tb-cm-test", 0);
+	KUNIT_ASSERT_NOT_NULL(test, cm->tb->wq);
+	list_add_tail(&cm->host->ports[5].list, resources);
+	list_add_tail(&cm->host->ports[6].list, resources);
+
+	mutex_lock(&cm->tb->lock);
+	tb_test_cm_set_state(cm->tb, true, false);
+
+	/* No display on DP OUT 14: one pair, HBR3 */
+	tb_test_cm_dp_plug(cm->tb, first);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_listed(cm, first));
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_dp_listed(cm, second));
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_pending(cm->tb));
+	KUNIT_EXPECT_TRUE(test, list_empty(tb_test_cm_tunnels(cm->tb)));
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 8100U);
+	list_del_init(&first->list);
+
+	/* DP OUT 14 reports HPD, its plug event is still to come: two pairs, HBR2 */
+	regs[ADP_DP_CS_2] = ADP_DP_CS_2_HPD;
+	tb_test_cm_dp_plug(cm->tb, first);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_listed(cm, first));
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_listed(cm, second));
+	KUNIT_EXPECT_TRUE(test, list_empty(tb_test_cm_tunnels(cm->tb)));
+	KUNIT_EXPECT_EQ(test, tb_test_cm_rate_limit(test, cm->tb), 5400U);
+
+	/* Its own plug event finds it listed */
+	tb_test_cm_dp_plug(cm->tb, second);
+	KUNIT_EXPECT_EQ(test, list_count_nodes(resources), 4U);
+
+	/* Paired already when the first event is handled: left alone */
+	list_del_init(&first->list);
+	list_del_init(&second->list);
+	regs[ADP_DP_CS_0] = ADP_DP_CS_0_VE | ADP_DP_CS_0_AE;
+	tb_test_cm_dp_plug(cm->tb, first);
+	KUNIT_EXPECT_TRUE(test, tb_test_cm_dp_listed(cm, first));
+	KUNIT_EXPECT_FALSE(test, tb_test_cm_dp_listed(cm, second));
+
+	tb_test_cm_set_state(cm->tb, false, true);
+	mutex_unlock(&cm->tb->lock);
+
+	/* Outside the domain lock, which the pass takes: drain the queue */
+	flush_workqueue(cm->tb->wq);
+	tb_test_cm_stop(cm->tb);
+	destroy_workqueue(cm->tb->wq);
+	KUNIT_EXPECT_EQ(test, kref_read(&cm->tb->dev.kobj.kref), 1U);
+	INIT_LIST_HEAD(resources);
+	put_device(&cm->tb->dev);
+}
+
 static void tb_test_dp_shared_rate_debounce(struct kunit *test)
 {
 	tb_test_dp_shared_rate_arrival(test, false, false);
@@ -5971,6 +6049,7 @@ static struct kunit_case tb_test_cases[] = {
 	KUNIT_CASE(tb_test_dp_shared_rate_debounce),
 	KUNIT_CASE(tb_test_dp_shared_rate_debounce_deferred),
 	KUNIT_CASE(tb_test_dp_shared_rate_settle),
+	KUNIT_CASE(tb_test_dp_shared_rate_sibling_hpd),
 	KUNIT_CASE(tb_test_dp_shared_rate_dprx_hold),
 	KUNIT_CASE(tb_test_dp_shared_rate_hold_pipeline_wait),
 	KUNIT_CASE(tb_test_dp_shared_rate_hold_retry_admitted),

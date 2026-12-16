@@ -651,7 +651,8 @@ int asahi_g16_tvm_enable(struct device *dev)
 	of_node_put(gfx);
 	if (!tvm)
 		return 0;
-	if (!of_device_is_compatible(tvm, "apple,t8132-gfx-tvm")) {
+	if (!of_device_is_compatible(tvm, "apple,t8132-gfx-tvm") &&
+	    !of_device_is_compatible(tvm, "apple,t8122-gfx-tvm")) {
 		of_node_put(tvm);
 		return 0;
 	}

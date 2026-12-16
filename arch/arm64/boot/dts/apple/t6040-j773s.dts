@@ -801,6 +801,15 @@
 	apple,gp-pcie = <&pcie0>;
 };
 
+/* Aquantia 10GbE sideband I2C bus (J773s ADT /arm-io/i2c5/aqc-a). */
+&i2c5 {
+	status = "okay";
+};
+
+&ps_i2c5 {
+	status = "okay";
+};
+
 /*
  * USB4/Thunderbolt on the three back ports: typec0 (back middle, hpm0, ACIO0), typec1 (back left,
  * hpm1, ACIO1) and typec2 (back right, hpm2, ACIO2). The J773s ADT has acio0-2, dart-acio0-2,
