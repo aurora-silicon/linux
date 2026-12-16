@@ -11,8 +11,8 @@
  *
  * - ARM64_INSN_RULE_REPORT: writes observed blocked (undefined instruction
  *   trap) or ignored once locked on an M4 secondary CPU while GL is active:
- *   HCR_EL2, TTBR0_EL1, TTBR1_EL1, TCR_EL1, SCTLR_EL1, MAIR_EL1, VTTBR_EL2,
- *   VTCR_EL2, SYS_APPLE_SPRR_CONFIG, SYS_APPLE_SPRR_KERNEL.
+ *   HCR_EL2, HCRX_EL2, TTBR0_EL1, TTBR1_EL1, TCR_EL1, SCTLR_EL1, MAIR_EL1,
+ *   VTTBR_EL2, VTCR_EL2, SYS_APPLE_SPRR_CONFIG, SYS_APPLE_SPRR_KERNEL.
  * - ARM64_INSN_RULE_FORBID:
  *   - Writes observed still writable from EL2: SYS_APPLE_SPRR_USER,
  *     SYS_APPLE_SPRR_UMASK0, VBAR_EL1.
@@ -102,7 +102,7 @@ static const struct arm64_insn_rule apple_gl2_policy_rules[] = {
 
 	/* Hypervisor configuration registers (EL2-only) */
 	ARM64_MSR_RULE_FLAGS("HCR_EL2",                ARM64_INSN_RULE_REPORT, 3, 4,  1,  1, 0),
-	ARM64_MSR_RULE_FLAGS("HCRX_EL2",               ARM64_INSN_RULE_FORBID, 3, 4,  1,  2, 2),
+	ARM64_MSR_RULE_FLAGS("HCRX_EL2",               ARM64_INSN_RULE_REPORT, 3, 4,  1,  2, 2),
 
 	/* SYS cache invalidate-only by set/way (not yet probed) */
 	ARM64_SYS_RULE_FLAGS("DC ISW",                 ARM64_INSN_RULE_FORBID, 0,  7,  6, 2),

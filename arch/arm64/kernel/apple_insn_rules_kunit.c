@@ -87,6 +87,7 @@ static void apple_insn_rules_class_split_test(struct kunit *test)
 	/* Hardware-blocked/locked writes must be REPORT, not FORBID. */
 	u32 ttbr0_el1 = ARM64_MSR_VAL(3, 0, 2, 0, 0) | 5U;
 	u32 hcr_el2 = ARM64_MSR_VAL(3, 4, 1, 1, 0) | 6U;
+	u32 hcrx_el2 = ARM64_MSR_VAL(3, 4, 1, 2, 2) | 9U;
 	u32 sprr_cfg = ARM64_MSR_VAL(3, 6, 15, 1, 0) | 7U;
 	u32 sprr_kern = ARM64_MSR_VAL(3, 6, 15, 1, 6) | 8U;
 
@@ -116,6 +117,12 @@ static void apple_insn_rules_class_split_test(struct kunit *test)
 						       ARM64_INSN_RULE_FORBID));
 	KUNIT_EXPECT_NOT_NULL(test, arm64_insn_match_table(hcr_el2, tbl,
 							   ARM64_INSN_RULE_REPORT));
+
+	KUNIT_EXPECT_NULL(test, arm64_insn_match_table(hcrx_el2, tbl,
+						       ARM64_INSN_RULE_FORBID));
+	matched = arm64_insn_match_table(hcrx_el2, tbl, ARM64_INSN_RULE_REPORT);
+	KUNIT_ASSERT_NOT_NULL(test, matched);
+	KUNIT_EXPECT_STREQ(test, matched->name, "HCRX_EL2");
 
 	KUNIT_EXPECT_NULL(test, arm64_insn_match_table(sprr_cfg, tbl,
 						       ARM64_INSN_RULE_FORBID));
