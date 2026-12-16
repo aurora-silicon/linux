@@ -1198,6 +1198,101 @@ static void sart_test_replay_preserves_post_wake_add(struct kunit *test)
 }
 #endif /* CONFIG_SUSPEND */
 
+#ifdef CONFIG_APPLE_GL2_DMA_MEDIATION
+struct sart_gl2_mock {
+	unsigned int mmio_writes;
+	unsigned int check_pa_calls;
+	phys_addr_t blocked_pa;
+};
+
+static struct sart_gl2_mock *sart_gl2_active_mock;
+
+static int sart_mock_write_mmio32(void __iomem *addr, u32 val)
+{
+	struct sart_gl2_mock *m = sart_gl2_active_mock;
+
+	if (!m)
+		return -EINVAL;
+	m->mmio_writes++;
+	writel(val, addr);
+	return 0;
+}
+
+static int sart_mock_check_pa(phys_addr_t pa, size_t size)
+{
+	struct sart_gl2_mock *m = sart_gl2_active_mock;
+
+	if (!m)
+		return -EINVAL;
+	m->check_pa_calls++;
+	if (pa == m->blocked_pa)
+		return -EACCES;
+	return 0;
+}
+
+static int sart_mock_register_mmio(phys_addr_t pa_base, size_t size,
+				   u32 version_flag)
+{
+	return 0;
+}
+
+static const struct apple_gl2_dma_ops sart_mock_gl2_ops = {
+	.sart_register_mmio	= sart_mock_register_mmio,
+	.sart_write_mmio32	= sart_mock_write_mmio32,
+	.dma_check_pa		= sart_mock_check_pa,
+};
+
+static void sart_gl2_unregister_action(void *ctx)
+{
+	apple_gl2_dma_ops_unregister(&sart_mock_gl2_ops);
+	sart_gl2_active_mock = NULL;
+}
+
+static void sart_test_gl2_dma_mediation(struct kunit *test)
+{
+	struct sart_test *t = sart_test_new(test, test->param_value);
+	struct apple_sart *sart = &t->sart;
+	struct sart_gl2_mock mock = { .blocked_pa = SART_TEST_PG(0x1000) };
+
+	sart_gl2_active_mock = &mock;
+	KUNIT_ASSERT_EQ(test,
+			apple_gl2_dma_ops_register(&sart_mock_gl2_ops,
+						   false, true), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  sart_gl2_unregister_action,
+						  NULL), 0);
+
+	/* Blocked PA must be rejected before any SART MMIO write. */
+	KUNIT_EXPECT_EQ(test,
+			apple_sart_add_allowed_region(sart, SART_TEST_PG(0x1000),
+						      SART_TEST_PG(4)),
+			-EACCES);
+	KUNIT_EXPECT_EQ(test, mock.check_pa_calls, 1U);
+	KUNIT_EXPECT_EQ(test, mock.mmio_writes, 0U);
+
+	/* Allowed PA succeeds and routes all register writes through the backend. */
+	KUNIT_ASSERT_EQ(test,
+			apple_sart_add_allowed_region(sart, SART_TEST_PG(0x4000),
+						      SART_TEST_PG(4)),
+			0);
+	KUNIT_EXPECT_EQ(test, mock.check_pa_calls, 2U);
+	KUNIT_EXPECT_GE(test, mock.mmio_writes, 2U);
+	sart_test_model(t, 0, t->ver->allow, 0x4000, 4);
+	sart_test_check(test, t);
+
+	/* Removing the region also routes through sart_write_mmio32. */
+	mock.mmio_writes = 0;
+	KUNIT_ASSERT_EQ(test,
+			apple_sart_remove_allowed_region(sart, SART_TEST_PG(0x4000),
+							 SART_TEST_PG(4)),
+			0);
+	KUNIT_EXPECT_GE(test, mock.mmio_writes, 2U);
+	sart_test_model(t, 0, 0, 0, 0);
+	sart_test_check(test, t);
+}
+#endif
+
 static struct kunit_case sart_test_cases[] = {
 	KUNIT_CASE(sart_test_add_encoding),
 	KUNIT_CASE_PARAM(sart_test_add_fills_table, sart_test_ver_gen_params),
@@ -1230,6 +1325,9 @@ static struct kunit_case sart_test_cases[] = {
 	KUNIT_CASE(sart_test_sleep_validate_flags_only),
 	KUNIT_CASE(sart_test_sleep_validate_half_set),
 	KUNIT_CASE(sart_test_sleep_validate_in_use_empty),
+#endif
+#ifdef CONFIG_APPLE_GL2_DMA_MEDIATION
+	KUNIT_CASE_PARAM(sart_test_gl2_dma_mediation, sart_test_ver_gen_params),
 #endif
 	{}
 };

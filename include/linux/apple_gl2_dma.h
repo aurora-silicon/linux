@@ -1,0 +1,187 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef __LINUX_APPLE_GL2_DMA_H
+#define __LINUX_APPLE_GL2_DMA_H
+
+#include <linux/errno.h>
+#include <linux/io.h>
+#include <linux/jump_label.h>
+#include <linux/types.h>
+
+/* SART revision flags passed to apple_gl2_dma_sart_register_mmio() */
+#define APPLE_GL2_SART_VER_V0		0U
+#define APPLE_GL2_SART_VER_V2		BIT(0)
+#define APPLE_GL2_SART_VER_V3		BIT(1)
+#define APPLE_GL2_SART_VER_V4		BIT(2)
+
+/* Maximum entries per mediated DART leaf range update */
+#define APPLE_GL2_DART_MAX_RANGE	512U
+
+/*
+ * Neutral DMA mediation backend callbacks (registered at boot by the
+ * architecture monitor backend, or temporarily by KUnit tests).
+ */
+struct apple_gl2_dma_ops {
+	int (*dart_retype_pt)(phys_addr_t pa, u32 level, bool is_root, bool is_dart2);
+	int (*dart_untype_pt)(phys_addr_t pa);
+	int (*dart_write_entry)(phys_addr_t table_pa, u32 index, u64 pte,
+				u32 level, bool allow_mmio);
+	int (*dart_cmpxchg_entry)(phys_addr_t table_pa, u32 index,
+				  u64 expected_old, u64 new_pte,
+				  u32 level, bool allow_mmio,
+				  u64 *actual_old_out);
+	int (*dart_write_range)(phys_addr_t table_pa, u32 start_idx, u32 count,
+				u64 first_pte, u64 pa_step, bool clear,
+				bool allow_mmio, u64 *fail_idx_out);
+	int (*dart_register_mmio)(phys_addr_t pa_base, size_t size, bool is_t8110);
+	int (*dart_write_mmio32)(void __iomem *addr, u32 val);
+	int (*sart_register_mmio)(phys_addr_t pa_base, size_t size, u32 version_flag);
+	int (*sart_write_mmio32)(void __iomem *addr, u32 val);
+	int (*dma_check_pa)(phys_addr_t pa, size_t size);
+};
+
+#ifdef CONFIG_APPLE_GL2_DMA_MEDIATION
+
+DECLARE_STATIC_KEY_FALSE(apple_gl2_dma_dart_enabled);
+DECLARE_STATIC_KEY_FALSE(apple_gl2_dma_sart_enabled);
+
+static __always_inline bool apple_gl2_dma_dart_active(void)
+{
+	return static_branch_unlikely(&apple_gl2_dma_dart_enabled);
+}
+
+static __always_inline bool apple_gl2_dma_sart_active(void)
+{
+	return static_branch_unlikely(&apple_gl2_dma_sart_enabled);
+}
+
+int apple_gl2_dma_ops_register(const struct apple_gl2_dma_ops *ops,
+			       bool enable_dart, bool enable_sart);
+void apple_gl2_dma_ops_unregister(const struct apple_gl2_dma_ops *ops);
+
+int apple_gl2_dma_dart_retype_pt(phys_addr_t pa, u32 level, bool is_root,
+				 bool is_dart2);
+int apple_gl2_dma_dart_untype_pt(phys_addr_t pa);
+int apple_gl2_dma_dart_write_entry(phys_addr_t table_pa, u32 index, u64 pte,
+				   u32 level, bool allow_mmio);
+int apple_gl2_dma_dart_cmpxchg_entry(phys_addr_t table_pa, u32 index,
+				     u64 expected_old, u64 new_pte,
+				     u32 level, bool allow_mmio,
+				     u64 *actual_old_out);
+int apple_gl2_dma_dart_write_range(phys_addr_t table_pa, u32 start_idx,
+				   u32 count, u64 first_pte, u64 pa_step,
+				   bool clear, bool allow_mmio,
+				   u64 *fail_idx_out);
+int apple_gl2_dma_dart_register_mmio(phys_addr_t pa_base, size_t size,
+				     bool is_t8110);
+int apple_gl2_dma_dart_write_mmio32(void __iomem *addr, u32 val);
+int apple_gl2_dma_sart_register_mmio(phys_addr_t pa_base, size_t size,
+				     u32 version_flag);
+int apple_gl2_dma_sart_write_mmio32(void __iomem *addr, u32 val);
+int apple_gl2_dma_check_pa(phys_addr_t pa, size_t size);
+
+static __always_inline void apple_gl2_dma_dart_writel(u32 val, void __iomem *addr)
+{
+	if (apple_gl2_dma_dart_active())
+		apple_gl2_dma_dart_write_mmio32(addr, val);
+	else
+		writel(val, addr);
+}
+
+static __always_inline void apple_gl2_dma_sart_writel(u32 val, void __iomem *addr)
+{
+	if (apple_gl2_dma_sart_active())
+		apple_gl2_dma_sart_write_mmio32(addr, val);
+	else
+		writel(val, addr);
+}
+
+#else /* !CONFIG_APPLE_GL2_DMA_MEDIATION */
+
+static __always_inline bool apple_gl2_dma_dart_active(void)
+{
+	return false;
+}
+
+static __always_inline bool apple_gl2_dma_sart_active(void)
+{
+	return false;
+}
+
+static inline int apple_gl2_dma_dart_retype_pt(phys_addr_t pa, u32 level,
+					       bool is_root, bool is_dart2)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_gl2_dma_dart_untype_pt(phys_addr_t pa)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_gl2_dma_dart_write_entry(phys_addr_t table_pa, u32 index,
+						 u64 pte, u32 level,
+						 bool allow_mmio)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_gl2_dma_dart_cmpxchg_entry(phys_addr_t table_pa,
+						   u32 index, u64 expected_old,
+						   u64 new_pte, u32 level,
+						   bool allow_mmio,
+						   u64 *actual_old_out)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_gl2_dma_dart_write_range(phys_addr_t table_pa,
+						 u32 start_idx, u32 count,
+						 u64 first_pte, u64 pa_step,
+						 bool clear, bool allow_mmio,
+						 u64 *fail_idx_out)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_gl2_dma_dart_register_mmio(phys_addr_t pa_base,
+						   size_t size, bool is_t8110)
+{
+	return 0;
+}
+
+static inline int apple_gl2_dma_dart_write_mmio32(void __iomem *addr, u32 val)
+{
+	writel(val, addr);
+	return 0;
+}
+
+static inline int apple_gl2_dma_sart_register_mmio(phys_addr_t pa_base,
+						   size_t size, u32 version_flag)
+{
+	return 0;
+}
+
+static inline int apple_gl2_dma_sart_write_mmio32(void __iomem *addr, u32 val)
+{
+	writel(val, addr);
+	return 0;
+}
+
+static inline int apple_gl2_dma_check_pa(phys_addr_t pa, size_t size)
+{
+	return 0;
+}
+
+static __always_inline void apple_gl2_dma_dart_writel(u32 val, void __iomem *addr)
+{
+	writel(val, addr);
+}
+
+static __always_inline void apple_gl2_dma_sart_writel(u32 val, void __iomem *addr)
+{
+	writel(val, addr);
+}
+
+#endif /* CONFIG_APPLE_GL2_DMA_MEDIATION */
+
+#endif /* __LINUX_APPLE_GL2_DMA_H */

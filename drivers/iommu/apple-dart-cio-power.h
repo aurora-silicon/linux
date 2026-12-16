@@ -156,7 +156,7 @@ static void dart_cio_disable_streams(void __iomem *regs, const struct dart_cio_p
 {
 	for (unsigned int sid = 0; sid < s->streams; sid++)
 		if (s->enabled[sid / 32] & BIT(sid % 32))
-			writel(BIT(sid % 32), regs + 0xc20 + 4 * (sid / 32));
+			apple_gl2_dma_dart_writel(BIT(sid % 32), regs + 0xc20 + 4 * (sid / 32));
 	/* Complete the stream commands before flushing or releasing GAPF. */
 	mb();
 }
@@ -178,8 +178,8 @@ static int dart_cio_disable(void __iomem *regs, const struct dart_cio_power *s)
 	 */
 	if (s->common.version == DART_CIO_VERSION_T6050) {
 		for (unsigned int i = 0; i < DIV_ROUND_UP(s->streams, 32); i++)
-			writel(0, regs + DART_POWER_ERROR_PENDING + 4 * i);
-		writel(~0U, regs + 0x4204);
+			apple_gl2_dma_dart_writel(0, regs + DART_POWER_ERROR_PENDING + 4 * i);
+		apple_gl2_dma_dart_writel(~0U, regs + 0x4204);
 	}
 	dart_cio_disable_streams(regs, s);
 	ret = dart_power_flush(regs, true);

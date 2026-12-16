@@ -3,6 +3,8 @@
 #ifndef __APPLE_DART_POWER_STATE_H
 #define __APPLE_DART_POWER_STATE_H
 
+#include <linux/apple_gl2_dma.h>
+
 #define DART_POWER_TUNABLES 6
 #define DART_POWER_TZ_WORDS 11
 #define DART_POWER_ERROR_PENDING 0x4000
@@ -40,7 +42,7 @@ static bool dart_power_fault_pending(void __iomem *regs, const struct dart_power
 /* Reserved mask bits need not read back as written; complete the posted write. */
 static void dart_power_mask_errors(void __iomem *regs, bool mask)
 {
-	writel(mask ? ~0U : 0, regs + DART_POWER_ERROR_MASK);
+	apple_gl2_dma_dart_writel(mask ? ~0U : 0, regs + DART_POWER_ERROR_MASK);
 	/* Finish the mask store before the ordering read and stream changes. */
 	mb();
 	readl(regs + DART_POWER_ERROR_MASK);
@@ -49,7 +51,7 @@ static void dart_power_mask_errors(void __iomem *regs, bool mask)
 /* Configuration writes complete and are checked before enabling a stream. */
 static int dart_power_write(void __iomem *regs, u32 offset, u32 value)
 {
-	writel(value, regs + offset);
+	apple_gl2_dma_dart_writel(value, regs + offset);
 	return readl(regs + offset) == value ? 0 : -EIO;
 }
 
@@ -79,7 +81,7 @@ static int dart_power_flush(void __iomem *regs, bool off)
 
 	if (ret)
 		return ret;
-	writel(off ? 0xa000 : 0x8000, regs + 0x80);
+	apple_gl2_dma_dart_writel(off ? 0xa000 : 0x8000, regs + 0x80);
 	return dart_power_tlb_idle(regs);
 }
 

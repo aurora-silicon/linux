@@ -3767,6 +3767,186 @@ static void apple_dart_test_mtp_narrow_transition(struct kunit *test)
 	}
 }
 
+#ifdef CONFIG_APPLE_GL2_DMA_MEDIATION
+struct apple_dart_gl2_mock {
+	unsigned int mmio_writes;
+	void __iomem *last_addr;
+	u32 last_val;
+	unsigned int check_pa_calls;
+	phys_addr_t blocked_pa;
+};
+
+static struct apple_dart_gl2_mock *apple_dart_gl2_active_mock;
+
+static int apple_dart_mock_write_mmio32(void __iomem *addr, u32 val)
+{
+	struct apple_dart_gl2_mock *m = apple_dart_gl2_active_mock;
+
+	if (!m)
+		return -EINVAL;
+	m->mmio_writes++;
+	m->last_addr = addr;
+	m->last_val = val;
+	writel(val, addr);
+	return 0;
+}
+
+static int apple_dart_mock_check_pa(phys_addr_t pa, size_t size)
+{
+	struct apple_dart_gl2_mock *m = apple_dart_gl2_active_mock;
+
+	if (!m)
+		return -EINVAL;
+	m->check_pa_calls++;
+	if (pa == m->blocked_pa)
+		return -EACCES;
+	return 0;
+}
+
+static int apple_dart_mock_retype_pt(phys_addr_t pa, u32 level, bool is_root,
+				     bool is_dart2)
+{
+	return 0;
+}
+
+static int apple_dart_mock_untype_pt(phys_addr_t pa)
+{
+	return 0;
+}
+
+static int apple_dart_mock_write_entry(phys_addr_t table_pa, u32 index, u64 pte,
+				       u32 level, bool allow_mmio)
+{
+	return 0;
+}
+
+static int apple_dart_mock_cmpxchg_entry(phys_addr_t table_pa, u32 index,
+					 u64 expected_old, u64 new_pte,
+					 u32 level, bool allow_mmio,
+					 u64 *actual_old_out)
+{
+	return 0;
+}
+
+static int apple_dart_mock_write_range(phys_addr_t table_pa, u32 start_idx,
+				       u32 count, u64 first_pte, u64 pa_step,
+				       bool clear, bool allow_mmio,
+				       u64 *fail_idx_out)
+{
+	return 0;
+}
+
+static int apple_dart_mock_register_mmio(phys_addr_t pa_base, size_t size,
+					 bool is_t8110)
+{
+	return 0;
+}
+
+static const struct apple_gl2_dma_ops apple_dart_mock_gl2_ops = {
+	.dart_retype_pt		= apple_dart_mock_retype_pt,
+	.dart_untype_pt		= apple_dart_mock_untype_pt,
+	.dart_write_entry	= apple_dart_mock_write_entry,
+	.dart_cmpxchg_entry	= apple_dart_mock_cmpxchg_entry,
+	.dart_write_range	= apple_dart_mock_write_range,
+	.dart_register_mmio	= apple_dart_mock_register_mmio,
+	.dart_write_mmio32	= apple_dart_mock_write_mmio32,
+	.dma_check_pa		= apple_dart_mock_check_pa,
+};
+
+static void apple_dart_gl2_unregister_action(void *ctx)
+{
+	apple_gl2_dma_ops_unregister(&apple_dart_mock_gl2_ops);
+	apple_dart_gl2_active_mock = NULL;
+}
+
+static int apple_dart_gl2_stub_map_pages(struct io_pgtable_ops *ops,
+					 unsigned long iova, phys_addr_t paddr,
+					 size_t pgsize, size_t pgcount,
+					 int prot, gfp_t gfp, size_t *mapped)
+{
+	if (mapped)
+		*mapped = pgsize * pgcount;
+	return 0;
+}
+
+static void apple_dart_test_gl2_dma_mediation(struct kunit *test)
+{
+	struct apple_dart_gl2_mock mock = { .blocked_pa = 0x100080000ULL };
+	struct apple_dart *dart;
+	struct apple_dart_domain *dd;
+	struct io_pgtable_ops stub_ops = {
+		.map_pages = apple_dart_gl2_stub_map_pages,
+	};
+	u32 *regs;
+	size_t mapped = 0;
+
+	regs = kunit_kzalloc(test, SZ_16K, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, regs);
+	dart = kunit_kzalloc(test, sizeof(*dart), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dart);
+	dart->regs = (void __iomem __force *)regs;
+
+	/* Inactive pass-through writes straight to regs without ops. */
+	apple_dart_writel(dart, 0x11223344U, 0x100);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x100), 0x11223344U);
+
+	apple_dart_gl2_active_mock = &mock;
+	KUNIT_ASSERT_EQ(test,
+			apple_gl2_dma_ops_register(&apple_dart_mock_gl2_ops,
+						   true, false), 0);
+	KUNIT_ASSERT_EQ(test,
+			kunit_add_action_or_reset(test,
+						  apple_dart_gl2_unregister_action,
+						  NULL), 0);
+
+	/* Active mediation routes DART MMIO writes through dart_write_mmio32. */
+	apple_dart_writel(dart, 0xdeadbeefU, 0x200);
+	KUNIT_EXPECT_EQ(test, mock.mmio_writes, 1U);
+	KUNIT_EXPECT_PTR_EQ(test, mock.last_addr, dart->regs + 0x200);
+	KUNIT_EXPECT_EQ(test, mock.last_val, 0xdeadbeefU);
+	KUNIT_EXPECT_EQ(test, readl(dart->regs + 0x200), 0xdeadbeefU);
+
+	/* map_pages checks non-MMIO target PAs via dma_check_pa. */
+	dd = kunit_kzalloc(test, sizeof(*dd), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, dd);
+	dd->pgtbl_ops = &stub_ops;
+	dd->mask = DMA_BIT_MASK(36);
+
+	KUNIT_EXPECT_EQ(test,
+			apple_dart_map_pages_unguarded(&dd->domain, 0,
+						       mock.blocked_pa,
+						       SZ_16K, 1,
+						       IOMMU_READ | IOMMU_WRITE,
+						       GFP_KERNEL, &mapped),
+			-EACCES);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)0);
+	KUNIT_EXPECT_EQ(test, mock.check_pa_calls, 1U);
+
+	/* Allowed ordinary RAM passes dma_check_pa. */
+	KUNIT_EXPECT_EQ(test,
+			apple_dart_map_pages_unguarded(&dd->domain, 0,
+						       0x200000000ULL,
+						       SZ_16K, 1,
+						       IOMMU_READ | IOMMU_WRITE,
+						       GFP_KERNEL, &mapped),
+			0);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, mock.check_pa_calls, 2U);
+
+	/* IOMMU_MMIO bypasses ordinary-RAM dma_check_pa (enforced in write_range). */
+	mapped = 0;
+	KUNIT_EXPECT_EQ(test,
+			apple_dart_map_pages_unguarded(&dd->domain, SZ_16K,
+						       mock.blocked_pa,
+						       SZ_16K, 1,
+						       IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO,
+						       GFP_KERNEL, &mapped),
+			0);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)SZ_16K);
+	KUNIT_EXPECT_EQ(test, mock.check_pa_calls, 2U);
+}
+#endif
+
 static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_ave_text_prot),
 	KUNIT_CASE(apple_dart_test_cache_coherency),
@@ -3830,6 +4010,9 @@ static struct kunit_case apple_dart_test_cases[] = {
 	KUNIT_CASE(apple_dart_test_streams_translated),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_validation),
 	KUNIT_CASE(apple_dart_test_mtp_narrow_transition),
+#ifdef CONFIG_APPLE_GL2_DMA_MEDIATION
+	KUNIT_CASE(apple_dart_test_gl2_dma_mediation),
+#endif
 #if IS_ENABLED(CONFIG_APPLE_DART_J713_DCP)
 	KUNIT_CASE(apple_dart_test_host_power_cycle),
 	KUNIT_CASE(apple_dart_test_host_power_lost),

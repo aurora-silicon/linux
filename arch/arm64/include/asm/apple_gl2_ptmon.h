@@ -10,10 +10,11 @@
 #include <linux/jump_label.h>
 #include <linux/types.h>
 
-/* ABI v1.4+ constants matching Aura's src/gl2_ptmon_abi.h (up to v1.8) */
+/* ABI v1.4+ constants matching Aura's src/gl2_ptmon_abi.h (up to v1.9) */
 #define GL2_PT_ABI_MIN_VERSION		0x00010004U
 #define GL2_PT_ABI_V1_6			0x00010006U
 #define GL2_PT_ABI_V1_8			0x00010008U
+#define GL2_PT_ABI_V1_9			0x00010009U
 #define GL2_PT_MAX_CPUS			32U
 #define GL2_PT_DIAG_OP_SLOTS		32U
 #define GL2_PT_DIAG_MAGIC		0x474c3244U /* "GL2D" */
@@ -89,6 +90,14 @@
 #define GL2_PT_OP_GET_STATS		0x011CULL
 #define GL2_PT_OP_GET_LAST_ERR		0x011DULL
 #define GL2_PT_OP_SET_PANIC_ENTRY	0x011EULL
+#define GL2_PT_OP_DART_REGISTER_MMIO	0x0120ULL
+#define GL2_PT_OP_DART_WRITE_MMIO32	0x0121ULL
+#define GL2_PT_OP_DART_WRITE_ENTRY	0x0122ULL
+#define GL2_PT_OP_DART_CMPXCHG_ENTRY	0x0123ULL
+#define GL2_PT_OP_DART_WRITE_RANGE	0x0124ULL
+#define GL2_PT_OP_SART_REGISTER_MMIO	0x0140ULL
+#define GL2_PT_OP_SART_WRITE_MMIO32	0x0141ULL
+#define GL2_PT_OP_DMA_CHECK_PA		0x0142ULL
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
 #define GL2_PT_FEAT_READY		BIT_ULL(4)
@@ -106,6 +115,8 @@
 #define GL2_PT_FEAT_REGS_MODE		BIT_ULL(19)
 #define GL2_PT_FEAT_DIAG		BIT_ULL(20)
 #define GL2_PT_FEAT_CRASH_REC		BIT_ULL(21)
+#define GL2_PT_FEAT_DMA_DART		BIT_ULL(22)
+#define GL2_PT_FEAT_DMA_SART		BIT_ULL(23)
 
 /* Capability selectors for GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		0ULL
@@ -130,6 +141,26 @@
 #define GL2_PT_CAP_SCTLR_CLR_ONLY_MASK	19ULL
 #define GL2_PT_CAP_CRASH_RO_OFF		20ULL
 #define GL2_PT_CAP_CRASH_RO_SIZE	21ULL
+#define GL2_PT_CAP_MAX_DMA_MMIO		22ULL
+#define GL2_PT_CAP_DMA_MMIO_COUNT	23ULL
+#define GL2_PT_CAP_MAX_DMA_TTBR_PINS	24ULL
+
+/* Physical frame types & RETYPE flags for DMA tables */
+#define GL2_PT_FRAME_ORDINARY		0U
+#define GL2_PT_FRAME_DART_PT		7U
+#define GL2_PT_RETYPE_IS_ROOT		BIT_ULL(1)
+#define GL2_PT_RETYPE_DART2		BIT_ULL(2)
+
+/* DMA mediation constants */
+#define GL2_PT_MAX_RANGE		512U
+#define GL2_PT_MAX_DMA_MMIO		64U
+#define GL2_PT_DART_MMIO_F_T8110	BIT_ULL(0)
+#define GL2_PT_SART_MMIO_F_V2		BIT_ULL(0)
+#define GL2_PT_SART_MMIO_F_V3		BIT_ULL(1)
+#define GL2_PT_SART_MMIO_F_V4		BIT_ULL(2)
+#define GL2_PT_DART_PTE_F_MMIO		BIT_ULL(8)
+#define GL2_PT_DART_RANGE_SET		0U
+#define GL2_PT_DART_RANGE_CLEAR		1U
 
 /* Monitor modes returned by GL2_PT_CAP_MODE */
 #define GL2_PT_MODE_OFF			0U
