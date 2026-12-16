@@ -3546,7 +3546,7 @@ static int dcp_dptx_connect_raw(struct apple_dcp *dcp, u32 port, bool *retryable
 		if (ret)
 			goto out_withdraw;
 	}
-	timeout = dcp_uses_t6020_tunnel_flow(dcp) ?
+	timeout = dcp_is_usb4_output(dcp) ?
 		  DPTX_TUNNEL_CONNECT_TIMEOUT : DPTX_CONNECT_TIMEOUT;
 	ret = dcp_dptx_wait_linkcfg(dcp, port, timeout,
 				    !compact && !late_hpd &&
