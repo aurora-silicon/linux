@@ -104,14 +104,33 @@ pgprot_t phys_mem_access_prot(struct file *file, unsigned long pfn,
 }
 EXPORT_SYMBOL(phys_mem_access_prot);
 
+static void init_clear_pgtable(void *table)
+{
+	clear_page(table);
+
+	/* Ensure the zeroing is observed by page table walks. */
+	dsb(ishst);
+}
+
 static phys_addr_t __init early_pgtable_alloc(enum pgtable_level pgtable_level)
 {
 	phys_addr_t phys;
+	void *ptr;
 
 	phys = memblock_phys_alloc_range(PAGE_SIZE, PAGE_SIZE, 0,
 					 MEMBLOCK_ALLOC_NOLEAKTRACE);
 	if (!phys)
 		panic("Failed to allocate page table page\n");
+
+	/*
+	 * Zero the page before returning so every page-table allocator hands
+	 * out an already-zeroed page. FIX_PTE is unused whenever this runs
+	 * because __create_pgd_mapping_locked() allocates top-down before
+	 * mapping the newly allocated level.
+	 */
+	ptr = pte_set_fixmap(phys);
+	init_clear_pgtable(ptr);
+	pte_clear_fixmap();
 
 	return phys;
 }
@@ -149,14 +168,6 @@ bool pgattr_change_is_safe(pteval_t old, pteval_t new)
 		mask |= PTE_ATTRINDX_MASK;
 
 	return ((old ^ new) & ~mask) == 0;
-}
-
-static void init_clear_pgtable(void *table)
-{
-	clear_page(table);
-
-	/* Ensure the zeroing is observed by page table walks. */
-	dsb(ishst);
 }
 
 static void init_pte(pte_t *ptep, unsigned long addr, unsigned long end,
@@ -215,7 +226,6 @@ static int alloc_init_cont_pte(pmd_t *pmdp, unsigned long addr,
 		if (pte_phys == INVALID_PHYS_ADDR)
 			return -ENOMEM;
 		ptep = pte_set_fixmap(pte_phys);
-		init_clear_pgtable(ptep);
 		ptep += pte_index(addr);
 		__pmd_populate(pmdp, pte_phys, pmdval);
 	} else {
@@ -327,7 +337,6 @@ static int alloc_init_cont_pmd(pud_t *pudp, unsigned long addr,
 		if (pmd_phys == INVALID_PHYS_ADDR)
 			return -ENOMEM;
 		pmdp = pmd_set_fixmap(pmd_phys);
-		init_clear_pgtable(pmdp);
 		pmdp += pmd_index(addr);
 		__pud_populate(pudp, pmd_phys, pudval);
 	} else {
@@ -381,7 +390,6 @@ static int alloc_init_pud(p4d_t *p4dp, unsigned long addr, unsigned long end,
 		if (pud_phys == INVALID_PHYS_ADDR)
 			return -ENOMEM;
 		pudp = pud_set_fixmap(pud_phys);
-		init_clear_pgtable(pudp);
 		pudp += pud_index(addr);
 		__p4d_populate(p4dp, pud_phys, p4dval);
 	} else {
@@ -448,7 +456,6 @@ static int alloc_init_p4d(pgd_t *pgdp, unsigned long addr, unsigned long end,
 		if (p4d_phys == INVALID_PHYS_ADDR)
 			return -ENOMEM;
 		p4dp = p4d_set_fixmap(p4d_phys);
-		init_clear_pgtable(p4dp);
 		p4dp += p4d_index(addr);
 		__pgd_populate(pgdp, p4d_phys, pgdval);
 	} else {
@@ -544,12 +551,14 @@ static void early_create_pgd_mapping(pgd_t *pgdir, phys_addr_t phys,
 static phys_addr_t __pgd_pgtable_alloc(struct mm_struct *mm, gfp_t gfp,
 				       enum pgtable_level pgtable_level)
 {
-	/* Page is zeroed by init_clear_pgtable() so don't duplicate effort. */
-	struct ptdesc *ptdesc = pagetable_alloc(gfp & ~__GFP_ZERO, 0);
+	struct ptdesc *ptdesc = pagetable_alloc(gfp | __GFP_ZERO, 0);
 	phys_addr_t pa;
 
 	if (!ptdesc)
 		return INVALID_PHYS_ADDR;
+
+	/* Ensure the zeroing is observed by page table walks. */
+	dsb(ishst);
 
 	pa = page_to_phys(ptdesc_page(ptdesc));
 
@@ -1329,6 +1338,8 @@ static int __init __kpti_install_ng_mappings(void *__unused)
 		int ret;
 
 		alloc = __get_free_pages(GFP_ATOMIC | __GFP_ZERO, order);
+		/* Ensure the zeroing is observed by page table walks. */
+		dsb(ishst);
 		kpti_ng_temp_pgd = (pgd_t *)(alloc + (levels - 1) * PAGE_SIZE);
 		kpti_ng_temp_alloc = kpti_ng_temp_pgd_pa = __pa(kpti_ng_temp_pgd);
 
