@@ -11,7 +11,10 @@
 #include <linux/init.h>
 #include <linux/jump_label.h>
 #include <linux/kernel.h>
+#include <linux/log2.h>
+#include <linux/minmax.h>
 #include <linux/pgtable.h>
+#include <linux/vmalloc.h>
 
 #include <asm/cpufeature.h>
 #include <asm/pgtable-hooks.h>
@@ -31,6 +34,91 @@ EXPORT_SYMBOL_GPL(arm64_pgtable_page_sized_pgd_key);
 
 static const struct arm64_pgtable_write_ops *pgtable_write_ops __read_mostly;
 static unsigned long pgtable_restrictions __read_mostly;
+
+static struct vm_struct pgtable_reserved_vm;
+static size_t pgtable_reserved_req_size __initdata;
+static size_t pgtable_reserved_req_align __initdata;
+static bool pgtable_reserved_va_done __ro_after_init;
+
+/**
+ * arm64_pgtable_request_reserved_va() - Request a dedicated early VA window.
+ * @size: Minimum window size in bytes (rounded up to a multiple of %PMD_SIZE).
+ * @align: Minimum alignment in bytes (rounded up to a power of two >= %PMD_SIZE).
+ *
+ * Records a request for a permanently reserved kernel virtual address range
+ * that owns complete level-3 page table(s), fulfilled before vmalloc_init()
+ * via vm_area_register_early(). Intended for backends that freeze the page
+ * tables mapping their own image so no unrelated vmalloc or ioremap allocation
+ * ever shares those level-3 tables.
+ *
+ * Return: 0 on success, -EINVAL if @size is zero or overflows %PMD_SIZE
+ * alignment, or -EBUSY if a reservation was already requested or finalized.
+ */
+int __init arm64_pgtable_request_reserved_va(size_t size, size_t align)
+{
+	size_t aligned_size, aligned_align;
+
+	if (pgtable_reserved_va_done || pgtable_reserved_req_size)
+		return -EBUSY;
+
+	if (!size)
+		return -EINVAL;
+
+	aligned_size = ALIGN(size, PMD_SIZE);
+	if (!aligned_size)
+		return -EINVAL;
+
+	if (align <= PMD_SIZE) {
+		aligned_align = PMD_SIZE;
+	} else {
+		aligned_align = roundup_pow_of_two(align);
+		if (!aligned_align)
+			return -EINVAL;
+	}
+
+	pgtable_reserved_req_size = aligned_size;
+	pgtable_reserved_req_align = aligned_align;
+	return 0;
+}
+
+/**
+ * arm64_pgtable_reserve_early_va() - Fulfill any requested backend VA window.
+ *
+ * Called from arch_mm_preinit() after kasan_init() and declare_kernel_vmas()
+ * and before vmalloc_init().
+ */
+void __init arm64_pgtable_reserve_early_va(void)
+{
+	pgtable_reserved_va_done = true;
+
+	if (!pgtable_reserved_req_size)
+		return;
+
+	pgtable_reserved_vm.size = pgtable_reserved_req_size;
+	pgtable_reserved_vm.flags = VM_IOREMAP | VM_NO_GUARD;
+	pgtable_reserved_vm.caller = __builtin_return_address(0);
+	vm_area_register_early(&pgtable_reserved_vm, pgtable_reserved_req_align);
+}
+
+/**
+ * arm64_pgtable_reserved_va() - Retrieve the early-reserved backend VA window.
+ * @size: Optional output pointer receiving the reserved window size in bytes.
+ *
+ * Return: Base virtual address of the reserved window, or 0 if none was
+ * reserved.
+ */
+unsigned long arm64_pgtable_reserved_va(size_t *size)
+{
+	if (!pgtable_reserved_vm.addr) {
+		if (size)
+			*size = 0;
+		return 0;
+	}
+
+	if (size)
+		*size = pgtable_reserved_vm.size;
+	return (unsigned long)pgtable_reserved_vm.addr;
+}
 
 /**
  * arm64_pgtable_write_hooks_restrict() - Declare page-table format restrictions.
@@ -126,6 +214,18 @@ static int __init early_page_sized_pgd(char *arg)
 	return early_pgtable_restrict_flag(arg, ARM64_PGTABLE_PAGE_SIZED_PGD);
 }
 early_param("arm64.page_sized_pgd", early_page_sized_pgd);
+
+static int __init early_pgtable_reserve_va(char *arg)
+{
+	bool enable = true;
+
+	if (arg && kstrtobool(arg, &enable))
+		return -EINVAL;
+	if (enable)
+		arm64_pgtable_request_reserved_va(PMD_SIZE, PMD_SIZE);
+	return 0;
+}
+early_param("arm64.pgtable_reserve_va", early_pgtable_reserve_va);
 
 /**
  * arm64_pgtable_write_hooks_restrictions() - Return active restriction flags.

@@ -173,11 +173,45 @@ enabled individually from the kernel command line for bring-up and testing:
 - ``arm64.no_pud_block``
 - ``arm64.no_pmd_block``
 - ``arm64.page_sized_pgd``
+- ``arm64.pgtable_reserve_va`` (requests a ``PMD_SIZE`` early reserved VA
+  window via ``arm64_pgtable_request_reserved_va()``)
 
 Early ``arm64_sw.notblattr=1`` and ``arm64_sw.nocontpte=1`` software feature
 overrides (parsed in ``arch/arm64/kernel/pi/idreg-override.c`` before the
 initial kernel-image mapping) are automatically propagated into the
 corresponding restriction static keys at the start of ``paging_init()``.
+
+Dedicated Early VA Reservation
+==============================
+
+Backends that freeze the level-3 page table(s) mapping their own resident image
+cannot share those level-3 tables with unrelated ``vmalloc`` or ``ioremap``
+allocations. Because one arm64 level-3 table covers exactly ``PMD_SIZE`` of
+virtual address space (2 MiB on 4 KiB pages, 32 MiB on 16 KiB pages, 512 MiB
+on 64 KiB pages), a backend can call ``arm64_pgtable_request_reserved_va()``
+before ``arch_mm_preinit()`` (for example from an ``early_param()`` handler).
+
+``arch_mm_preinit()`` invokes ``arm64_pgtable_reserve_early_va()`` after
+``kasan_init()`` and ``declare_kernel_vmas()`` and before ``vmalloc_init()``,
+calling ``vm_area_register_early()`` with ``VM_IOREMAP | VM_NO_GUARD`` and
+``PMD_SIZE`` minimum size and alignment. ``vmalloc_init()`` imports the range
+into the permanent busy ``vmap_area`` tree so no other kernel caller can ever
+allocate inside that level-3 table. The backend retrieves the window base and
+size later via ``arm64_pgtable_reserved_va()``.
+
+**Parent tables remain shared:** a ``PMD_SIZE`` reservation guarantees
+exclusive use of one **last-level (L3) table page only**. The parent tables
+along the walk path to that L3 table (L0/L1/L2 in ``swapper_pg_dir``) are still
+shared with unrelated ``vmalloc``, ``ioremap``, module, and BPF mappings (for
+example, one L2 PMD table on 16 KiB pages covers 64 GiB of ``vmalloc`` space).
+A backend that freezes the walk to its own image must therefore protect the
+**individual entries** in L0, L1, and L2 that lead to its L3 table, while
+continuing to allow sibling entries in those parent tables to be updated. No
+additional hook is required for this: every entry and range write callback
+already receives the exact target ``slot`` address (translatable to physical
+slot address) and hardware ``level``, which suffices for the backend to reject
+overwrites of any pinned parent-table slot while allowing writes to sibling
+slots.
 
 Unhooked Early-Boot Sites
 =========================
