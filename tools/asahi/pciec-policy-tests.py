@@ -10,8 +10,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def function(source, name):
-    start = re.search(r'^(?:static\s+)?(?:bool|int|u16|u32|unsigned long|void)\s+' + name + r'\([^{;]*\)\s*\{',
+def function(source, name, allow_inline=False):
+    inline = r'(?:inline\s+)?' if allow_inline else ''
+    start = re.search(r'^(?:static\s+)?' + inline + r'(?:bool|int|u16|u32|unsigned long|void)\s+' + name + r'\([^{;]*\)\s*\{',
                       source, re.M).start()
     end = source.index('{', start) + 1
     depth = 1
@@ -399,6 +400,7 @@ struct apple_pcie_port {
     unsigned int pme_irq;
     bool pme_irq_disabled;
     bool link_failed;
+    bool supports_clkreq;
     u8 regs[0x900];
 };
 static void disable_irq(unsigned int irq) { (void)irq; }
@@ -1182,6 +1184,17 @@ int main(void)
 
     RESET_ADOPTED();
     writel(PORT_LINKSTS_UP | PORT_LINKSTS_BUSY, p1.regs + PORT_LINKSTS);
+    assert(apple_pcie_prepare(&dev) == -ENOLINK && radio_prepare_calls == 0 && warn_calls == 1);
+
+    /* CLKREQ#-capable port tolerates ASPM L1 BUSY, but still refuses L2. */
+    RESET_ADOPTED();
+    p1.supports_clkreq = true;
+    writel(PORT_LINKSTS_UP | PORT_LINKSTS_BUSY, p1.regs + PORT_LINKSTS);
+    assert(apple_pcie_prepare(&dev) == 0 && radio_prepare_calls == 1 && warn_calls == 0);
+
+    RESET_ADOPTED();
+    p1.supports_clkreq = true;
+    writel(PORT_LINKSTS_UP | PORT_LINKSTS_L2, p1.regs + PORT_LINKSTS);
     assert(apple_pcie_prepare(&dev) == -ENOLINK && radio_prepare_calls == 0 && warn_calls == 1);
 
     RESET_ADOPTED();
@@ -3216,6 +3229,7 @@ static void apple_pcie_hib_l1ss_work_fn(struct work_struct *work);
     l1ss_structs = pci[pci.index('struct apple_pcie_hib_l1ss {'):
                        pci.index('static int apple_pcie_cfg_read_u32(')]
     s2idle_prod = '\n'.join((defines, info, matches, aspm_prod, l1ss_structs,
+                             function(pci, 'apple_pcie_adopted_link_up', allow_inline=True),
                              *(function(pci, n) for n in (
                                  'apple_pcie_pd_notify',
                                  'apple_pcie_release_domains',
