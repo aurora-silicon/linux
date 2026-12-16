@@ -1098,6 +1098,16 @@ static void ptmon_switch_user_root(phys_addr_t pgd_phys, unsigned long asid,
 	    pgd_phys != __pa_symbol(reserved_pg_dir))
 		tcr_clear = TCR_EPD0_MASK;
 
+	if (!tcr_clear && !(old_tcr & TCR_A1)) {
+		u64 want_ttbr0 = FIELD_PREP(TTBRx_EL1_ASID_MASK, clean_asid) |
+				 root_pa;
+
+		if (read_sysreg(ttbr0_el1) == want_ttbr0) {
+			ptmon_record_cpu_vmsa(want_ttbr0, old_tcr);
+			return;
+		}
+	}
+
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_SWITCH_USER_ROOT,
 				   root_pa, x2, tcr_clear, 0, 0);
 	if (unlikely(ret.rc < 0))
@@ -1132,6 +1142,16 @@ static void ptmon_switch_user_root_tcr(phys_addr_t pgd_phys, unsigned long asid,
 	target_tcr = (old_tcr & ~tcr_clear) | tcr_set;
 	root_pa = ptmon_select_user_root(root_pa, target_tcr);
 
+	if (target_tcr == old_tcr && !(old_tcr & TCR_A1)) {
+		u64 want_ttbr0 = FIELD_PREP(TTBRx_EL1_ASID_MASK, clean_asid) |
+				 root_pa;
+
+		if (read_sysreg(ttbr0_el1) == want_ttbr0) {
+			ptmon_record_cpu_vmsa(want_ttbr0, old_tcr);
+			return;
+		}
+	}
+
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_SWITCH_USER_ROOT,
 				   root_pa, x2, tcr_clear, tcr_set, 0);
 	if (unlikely(ret.rc < 0))
@@ -1154,6 +1174,11 @@ static void ptmon_set_reserved_ttbr0_nosync(void)
 
 	old_tcr = read_sysreg(tcr_el1);
 	root_pa = ptmon_select_user_root(__pa_symbol(reserved_pg_dir), old_tcr);
+	if (!(old_tcr & TCR_A1) && read_sysreg(ttbr0_el1) == root_pa) {
+		ptmon_record_cpu_vmsa(root_pa, old_tcr);
+		return;
+	}
+
 	ret = apple_gl2_ptmon_call(GL2_PT_OP_SWITCH_USER_ROOT,
 				   root_pa, GL2_PT_SWITCH_F_TCR_MASK,
 				   0, 0, 0);
