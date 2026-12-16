@@ -981,6 +981,13 @@ static void cis_cleanup(struct hci_conn *conn)
 	struct hci_dev *hdev = conn->hdev;
 	struct iso_list_data d;
 
+	/* A CIS whose Set CIG Parameters never succeeded was never assigned a
+	 * connection handle, so it has no CIG of its own to remove.  Any bound
+	 * CIS on the same CIG will remove it during their cleanup.
+	 */
+	if (HCI_CONN_HANDLE_UNSET(conn->handle))
+		return;
+
 	if (conn->iso_qos.ucast.cig == BT_ISO_QOS_CIG_UNSET)
 		return;
 
