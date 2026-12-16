@@ -72,6 +72,11 @@
 
 #include "t6021-peripherals.dtsi"
 
+/* 16-inch M2 Max MacBook Pro supports High Power mode via SMC zETM. */
+&clpc {
+	apple,high-power-mode;
+};
+
 &smc_hwmon {
 	fan-f0ac {
 		apple,fan-manual-control;
