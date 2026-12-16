@@ -8562,8 +8562,9 @@ mod tests {
         pctl.finish_restart(true);
         eqs!(pctl.state() => St::Running, pctl.restart_count() => 1);
         for s in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
-            checks!(!sleep::live_clients_supported(s));
+            eqs!(sleep::live_clients_supported(s) => sleep::supported(s));
         }
+        checks!(sleep::live_clients_supported(ok!(chip::lookup_by_id(0x6050))));
         let live = Q { open_files: 6, live_vms: 2, healthy: true, ..Default::default() };
         checks!(!live.is_quiescent(), live.is_quiescent_live());
         let mut ctl = Ctl::new();
