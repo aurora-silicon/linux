@@ -21,6 +21,82 @@ pub(crate) const L3_SHIFT: u32 = 14;
 pub(crate) const UAT_OAS_BITS: u32 = 42;
 pub(crate) const L1_ENTRIES: usize = 64;
 
+/// Check a single reserved-memory extent against 16 KiB UAT page alignment and
+/// the chip's output address space (`1u64 << uat_oas`), returning its exclusive end.
+pub(crate) fn validate_reserved_region_oas(start: u64, size: u64, uat_oas: u32) -> Result<u64> {
+    let limit = 1u64.checked_shl(uat_oas).ok_or(EINVAL)?;
+    if size == 0 || (start & ((PAGE_SIZE as u64) - 1)) != 0 {
+        return Err(EINVAL);
+    }
+    let end = start.checked_add(size).ok_or(EOVERFLOW)?;
+    if end > limit {
+        return Err(EINVAL);
+    }
+    Ok(end)
+}
+
+fn check_and_record_extent(
+    ranges: &mut KVec<(u64, u64)>,
+    start: u64,
+    size: u64,
+    uat_oas: u32,
+) -> Result<bool> {
+    let end = validate_reserved_region_oas(start, size, uat_oas)?;
+    if ranges.iter().any(|&(s, e)| s == start && e == end) {
+        kernel::pr_warn_once!(
+            "drm_aurora: duplicate DT memory-region ({:#x}+{:#x}); skipping alias\n",
+            start, size,
+        );
+        return Ok(false);
+    }
+    if ranges.iter().any(|&(s, e)| {
+        let overlaps = start < e && s < end;
+        let nested = (s <= start && end <= e) || (start <= s && e <= end);
+        overlaps && !nested
+    }) {
+        return Err(EINVAL);
+    }
+    ranges.push((start, end), GFP_KERNEL)?;
+    Ok(true)
+}
+
+/// Check that every reserved-memory extent fits within `1u64 << uat_oas` and no two extents
+/// partially overlap. Identical `(start, size)` duplicates are accepted once, and full nested
+/// containment (such as sub-regions inside an enclosing `fw-data` segment) is allowed.
+#[cfg(CONFIG_KUNIT = "y")]
+pub(crate) fn validate_reserved_extents(extents: &[(u64, u64)], uat_oas: u32) -> Result {
+    let mut ranges = KVec::<(u64, u64)>::with_capacity(extents.len(), GFP_KERNEL)?;
+    for &(start, size) in extents {
+        let _ = check_and_record_extent(&mut ranges, start, size, uat_oas)?;
+    }
+    Ok(())
+}
+
+fn validate_dt_reserved_regions(dev: *mut bindings::device, uat_oas: u32) -> Result {
+    let count = ReservedRegion::count(dev);
+    if count == 0 {
+        return Ok(());
+    }
+    let mut ranges = KVec::<(u64, u64)>::with_capacity(count, GFP_KERNEL)?;
+    for idx in 0..count {
+        let Some((start, size)) = ReservedRegion::bounds_at(dev, idx)? else {
+            continue;
+        };
+        if let Err(err) = check_and_record_extent(&mut ranges, start, size, uat_oas) {
+            if !dev.is_null() {
+                // SAFETY: `dev` is a live platform device pointer during `Uat::new`.
+                let d: &kernel::device::Device = unsafe { kernel::device::Device::from_raw(dev) };
+                dev_err!(
+                    d, "DT memory-region[{}] ({:#x}+{:#x}) invalid for {}-bit UAT OAS ({:?})\n",
+                    idx, start, size, uat_oas, err,
+                );
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 /* Exact Apple UAT PTE bitfields */
 pub(crate) const PTE_VALID: u64 = 1 << 0;
 pub(crate) const PTE_TABLE: u64 = 1 << 1;
@@ -1225,6 +1301,7 @@ impl Uat {
         dev: *mut bindings::device,
         spec: &'static ChipSpec,
     ) -> Result<kernel::sync::Arc<Self>> {
+        validate_dt_reserved_regions(dev, UAT_OAS_BITS)?;
         let mem_ttbs = ReservedRegion::map(dev, c"ttbs");
         let mem_handoff = ReservedRegion::map(dev, c"handoff");
         let mem_pagetables = ReservedRegion::map(dev, c"pagetables");

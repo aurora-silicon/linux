@@ -2044,9 +2044,17 @@ struct RtkitCookie {
 const CLASSIC_PSTATE_SELECTORS: [usize; 3] = [0x8c, 0x90, 0x9c];
 const CLASSIC_FLOOR_SELECTOR: u32 = 100;
 const G17P_RECOVERY_PHASE_OFF: usize = 0x340 + 0x4900;
+const M5_RECOVERY_PHASE_OFF: usize = 0x340 + 0x4ae0;
 const CLASSIC_RECOVERY_PHASE_OFF: usize = 0x18000 + 0x5190;
-pub(crate) const STAMP_RESCAN_NS: u64 = 8_000;
-pub(crate) const STAMP_RESCAN_STEPS_NS: [u64; 3] = [STAMP_RESCAN_NS, 20_000, 50_000];
+
+#[inline]
+const fn sksm_recovery_phase_off(spec: &ChipSpec) -> usize {
+    if spec.is_m5_family() {
+        M5_RECOVERY_PHASE_OFF
+    } else {
+        G17P_RECOVERY_PHASE_OFF
+    }
+}
 pub(crate) const SYNCOBJ_WAIT_HINT_SHORT_MS: u32 = 8;
 pub(crate) const SYNCOBJ_WAIT_HINT_LONG_MS: u32 = 20;
 pub(crate) const ACTIVE_SLOT_WORDS: usize = (MAX_QIDS as usize).div_ceil(64);
@@ -2091,6 +2099,7 @@ impl ActiveSlotMask {
         }
     }
 
+    #[cfg(CONFIG_KUNIT)]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.words.iter().all(|w| w.load(Ordering::Acquire) == 0)
@@ -2152,32 +2161,6 @@ impl Iterator for ActiveSlotIter {
         }
         None
     }
-}
-
-/// Stepped `8 -> 20 -> 50 us` stamp rescan backoff. Returns `0` to stop the timer.
-#[inline]
-pub(crate) const fn classic_needs_stamp_rescan(in_flight: usize) -> bool {
-    in_flight > 1
-}
-
-#[inline]
-pub(crate) fn next_stamp_rescan_ns(step: &AtomicU32, lagging: bool, retired: bool) -> u64 {
-    if !lagging {
-        step.store(0, Ordering::Relaxed);
-        return 0;
-    }
-    let idx = if retired {
-        step.store(0, Ordering::Relaxed);
-        0
-    } else {
-        let cur = step.load(Ordering::Relaxed);
-        let next = cur
-            .saturating_add(1)
-            .min((STAMP_RESCAN_STEPS_NS.len() - 1) as u32);
-        step.store(next, Ordering::Relaxed);
-        next as usize
-    };
-    STAMP_RESCAN_STEPS_NS[idx]
 }
 
 /// Whether an SKSM chip defers `EP_FIRMWARE`/`EP_DOORBELL` start until after `EP_CRASHLOG`
@@ -2260,12 +2243,6 @@ fw_work_cb! {
     sksm_idle_shrink_work_cb => |fw| fw.run_sksm_idle_shrink();
     sksm_scrub_work_cb => |fw| fw.run_sksm_scrub();
     feed_work_cb => |fw| fw.run_feed_work();
-}
-
-extern "C" fn stamp_rescan_cb(ctx: *mut c_void) -> u64 {
-    if ctx.is_null() { return 0; }
-    // SAFETY: `ctx` is `&Firmware`, and `Firmware`'s drop cancels and frees this timer first.
-    unsafe { &*(ctx.cast::<Firmware>()) }.rescan_stamps()
 }
 
 const M5_BUNDLE_POLICY_OFF: usize = 0x5380;
@@ -3308,8 +3285,6 @@ pub(crate) struct Firmware {
     sksm_shrink_work: AtomicU64,
     sksm_scrub_work: AtomicU64,
     channel_ack_work: AtomicU64,
-    stamp_rescan: AtomicU64,
-    stamp_rescan_step: AtomicU32,
     m5_idle_work: AtomicU64,
     m5_last_busy: AtomicU64,
     m5_thermal_work: AtomicU64,
@@ -3617,8 +3592,7 @@ impl Firmware {
                 sksm_rt_worker: AtomicU64::new(0), sksm_event_work: AtomicU64::new(0),
                 sksm_parked: AtomicBool::new(false), event_pass_work: AtomicU64::new(0),
                 sksm_shrink_work: AtomicU64::new(0), sksm_scrub_work: AtomicU64::new(0),
-                channel_ack_work: AtomicU64::new(0), stamp_rescan: AtomicU64::new(0),
-                stamp_rescan_step: AtomicU32::new(0),
+                channel_ack_work: AtomicU64::new(0),
                 m5_idle_work: AtomicU64::new(0), m5_last_busy: AtomicU64::new(0),
                 m5_thermal_work: AtomicU64::new(0), m5_thermal_armed: AtomicBool::new(false),
                 m5_thermal_active: AtomicBool::new(false),
@@ -3730,8 +3704,6 @@ impl Firmware {
         add_dwork(&fw.progress_watchdog, progress_watchdog_cb)?;
         add_work(&fw.feed_work, feed_work_cb)?;
         store_ptr(&fw.feed_qos, shim::feed_qos_alloc(u32::from(spec.feed_floor_pct)));
-        let rescan = shim::hrtimer_alloc(stamp_rescan_cb, ctx, STAMP_RESCAN_NS).cast();
-        put_ptr(&fw.stamp_rescan, rescan)?;
         if spec.is_classic() {
             add_work(&fw.classic_reclaim_work, classic_reclaim_work_cb)?;
             add_dwork(&fw.classic_power_work, classic_power_work_cb)?;
@@ -4725,19 +4697,6 @@ impl Firmware {
         false
     }
 
-    #[inline]
-    fn arm_stamp_rescan(&self) {
-        self.stamp_rescan_step.store(0, Ordering::Relaxed);
-        shim::hrtimer_arm(self.stamp_rescan());
-    }
-
-    #[inline]
-    pub(crate) fn maybe_arm_classic_stamp_rescan(&self, in_flight: usize) {
-        if classic_needs_stamp_rescan(in_flight) && self.is_healthy() {
-            self.arm_stamp_rescan();
-        }
-    }
-
     fn retire_ready_sksm_slots_locked(&self, skip_mask: u128) {
         const_assert!(MAX_QIDS <= u128::BITS);
         let active = self.active_slots.snapshot_without_u128(skip_mask);
@@ -4765,7 +4724,6 @@ impl Firmware {
         let now_ns = crate::fence::now_ns();
         let slots = self.slots.lock();
         let mut retired = 0u32;
-        let mut lagging = false;
         for idx in self.active_slots.snapshot_without_u128(skip_mask).iter() {
             let Some(ent) = slots[idx].as_ref() else {
                 self.active_slots.clear(idx as u32);
@@ -4786,12 +4744,9 @@ impl Firmware {
             if ent.slot.in_flight() == 0 {
                 self.clear_slot_if_idle(idx as u32, &ent.slot);
             }
-            let now = Self::completion_stamp(ent);
-            lagging |= ent.slot.needs_rescan(now, now_ns);
         }
         let drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
         drop(slots);
-        if lagging && self.is_healthy() { self.arm_stamp_rescan(); }
         if drained { self.maybe_clear_pmp_gpu_busy(); }
         if retired != 0 { self.note_m5_busy(); }
     }
@@ -4827,7 +4782,6 @@ impl Firmware {
             shim::dsb_ld();
             let mut gpu_ts = shim::timer_counter();
             let mut processed = 0u32;
-            let mut lagging = false;
             loop {
                 let batch_start = cons;
                 while cons != prod && processed < 256 {
@@ -4849,8 +4803,7 @@ impl Firmware {
                                 let b = bits.trailing_zeros();
                                 bits &= bits - 1;
                                 let ev = (w as u32) * 32 + b;
-                                let (retired, lag) = self.retire_qid_hardirq(ev, gpu_ts);
-                                lagging |= lag;
+                                let retired = self.retire_qid_hardirq(ev, gpu_ts);
                                 if retired != 0 && ev < MAX_QIDS { retired_mask |= 1u128 << ev; }
                             }
                         }
@@ -4953,7 +4906,6 @@ impl Firmware {
                 shim::dsb_ld();
                 gpu_ts = shim::timer_counter();
             }
-            if lagging && self.is_healthy() { self.arm_stamp_rescan(); }
         }
         retired_mask
     }
@@ -5678,13 +5630,12 @@ impl Firmware {
         }
     }
 
-    fn retire_qid_hardirq(&self, ev: u32, gpu_ts: u64) -> (u32, bool) {
-        if ev >= MAX_QIDS { return (0, false); }
+    fn retire_qid_hardirq(&self, ev: u32, gpu_ts: u64) -> u32 {
+        if ev >= MAX_QIDS { return 0; }
         let slots = self.slots.lock();
-        let (retired, lagging) = slots[ev as usize].as_ref().map_or((0, false), |ent| {
+        let retired = slots[ev as usize].as_ref().map_or(0, |ent| {
             let hw_stamp = Self::completion_stamp(ent);
             let now_ns = crate::fence::now_ns();
-            ent.slot.request_rescan(now_ns);
             let asid = ent.asid;
             let retired = ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
                     self.feed.note(asid, start, end, now_ns);
@@ -5692,11 +5643,7 @@ impl Firmware {
             if ent.slot.in_flight() == 0 {
                 self.clear_slot_if_idle(ev, &ent.slot);
             }
-            if self.spec.is_classic() {
-                return (retired, classic_needs_stamp_rescan(ent.slot.in_flight()));
-            }
-            let now = Self::completion_stamp(ent);
-            (retired, ent.slot.needs_rescan(now, now_ns))
+            retired
         });
         let drained = (self.spec.is_classic() || retired != 0)
             && !self.any_active_in_flight_locked(&slots);
@@ -5709,7 +5656,7 @@ impl Firmware {
             self.maybe_clear_pmp_gpu_busy();
         }
         self.note_m5_busy();
-        (retired, lagging)
+        retired
     }
 
     fn note_m5_busy(&self) {
@@ -5727,87 +5674,6 @@ impl Firmware {
         if !self.m5_thermal_armed.swap(true, Ordering::AcqRel) {
             shim::delayed_work_arm(self.m5_thermal_work(), M5_THERMAL_PERIOD_MS);
         }
-    }
-
-    pub(crate) fn probe_render_stamp(&self, slot: &StampSlot) {
-        let now = crate::fence::now_ns();
-        if self.feed.wanted(now) && !slot.sustained() {
-            slot.request_rescan(now);
-            self.arm_stamp_rescan();
-        }
-    }
-
-    fn rescan_stamps(&self) -> u64 {
-        if !self.is_healthy() || self.active_slots.is_empty() {
-            self.stamp_rescan_step.store(0, Ordering::Relaxed);
-            return 0;
-        }
-        let _guard = self.event_lock.lock();
-        self.fold_compute_records(&[0; 4]);
-        let gpu_ts = shim::timer_counter();
-        let now_ns = crate::fence::now_ns();
-        let classic = self.spec.is_classic();
-        let slots = self.slots.lock();
-        let mut lagging = false;
-        let mut retired = 0u32;
-        for idx in self.active_slots.snapshot().iter() {
-            let Some(ent) = slots[idx].as_ref() else {
-                self.active_slots.clear(idx as u32);
-                continue;
-            };
-            let hw_stamp = Self::completion_stamp(ent);
-            if classic {
-                let in_flight = ent.slot.in_flight();
-                if in_flight == 0 {
-                    self.clear_slot_if_idle(idx as u32, &ent.slot);
-                    continue;
-                }
-                let delta = (hw_stamp as u32).wrapping_sub(ent.slot.retired_lockless() as u32)
-                    & 0x00ff_ffff;
-                if !classic_needs_stamp_rescan(in_flight) && (delta == 0 || delta >= 0x0080_0000) {
-                    continue;
-                }
-            } else if !ent.slot.needs_rescan(hw_stamp, now_ns) {
-                if ent.slot.in_flight() == 0 {
-                    self.clear_slot_if_idle(idx as u32, &ent.slot);
-                }
-                continue;
-            }
-            let asid = ent.asid;
-            retired += ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
-                    self.feed.note(asid, start, end, now_ns);
-                });
-            let rem = ent.slot.in_flight();
-            if rem == 0 {
-                self.clear_slot_if_idle(idx as u32, &ent.slot);
-            }
-            if classic {
-                lagging |= classic_needs_stamp_rescan(rem);
-            } else {
-                let now = Self::completion_stamp(ent);
-                lagging |= ent.slot.needs_rescan(now, now_ns);
-            }
-        }
-        let drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
-        drop(slots);
-        if classic && retired != 0 {
-            self.classic_wake_next_waiter();
-        }
-        if drained {
-            if classic { self.classic_power_drained(); }
-            self.maybe_clear_pmp_gpu_busy();
-        }
-        if retired != 0 {
-            self.note_m5_busy();
-            self.progress.notify();
-            self.sweep_quarantine_soon();
-            self.maybe_queue_feed_work();
-        }
-        next_stamp_rescan_ns(&self.stamp_rescan_step, lagging, retired != 0)
-    }
-
-    fn stamp_rescan(&self) -> *mut shim::HrTimerCtx {
-        load_ptr::<shim::HrTimerCtx>(&self.stamp_rescan)
     }
 
     fn power_now(&self) -> u64 { self.power_epoch.elapsed().as_nanos() as u64 }
@@ -8869,6 +8735,8 @@ impl Firmware {
         u32::from_le(unsafe { core::ptr::read_volatile(p.cast::<u32>()) })
     }
 
+    /// Arm the hang-detection watchdog. Strictly detects stalled/hung commands
+    /// (never retires fences or polls completion; completion is IRQ-only).
     pub(crate) fn arm_progress_watchdog(&self) {
         let w = load_ptr::<shim::DelayedWorkCtx>(&self.progress_watchdog);
         if !w.is_null() && self.is_healthy() {
@@ -9285,7 +9153,7 @@ impl Firmware {
 
     fn stage_a_supported(&self) -> bool {
         self.stage_a_mmio_supported() && shim::stage_a_supported(
-            self.raw_dev, self.spec.is_classic(),
+            self.raw_dev, crate::sleep::policy_flags(self.spec),
             crate::sleep::STOP_ORDER.map(|role| self.sleep_peer(role)),
         )
     }
@@ -9367,7 +9235,9 @@ impl Firmware {
                     })?;
                     *self.stage_a_sram.lock() = Some(snap);
                 }
-                match shim::sleep_stop_now(self.raw_dev, peers) {
+                match shim::sleep_stop_now(
+                    self.raw_dev, crate::sleep::policy_flags(self.spec), peers,
+                ) {
                     Ok(c) => return Ok(c),
                     Err(e) => {
                         *self.stage_a_sram.lock() = None;
@@ -9375,7 +9245,9 @@ impl Firmware {
                     }
                 }
             }
-            return shim::sleep_commit_prepare(self.raw_dev, peers, null, null);
+            return shim::sleep_commit_prepare(
+                self.raw_dev, crate::sleep::policy_flags(self.spec), peers, null, null,
+            );
         }
         let ack = self.channel_acks.lock();
         let pending = ack.head != ack.tail || ack.overflow.iter().any(|&v| v != 0);
@@ -9384,12 +9256,16 @@ impl Firmware {
         let pending = pending || tvb.head != tvb.tail;
         drop(tvb);
         if pending || self.any_work_in_flight() { return Err(EBUSY); }
+        let phase_off = sksm_recovery_phase_off(self.spec);
         let store = self.init_store.lock();
         let data = &store.as_ref().ok_or(ENODEV)?.data;
-        // SAFETY: the HAL200 private cluster contains the recovery word and both
-        // device-lifetime event states. Neither event consumer runs while parked.
+        if data.priv_cluster.cpu.is_null() || phase_off + 4 > data.priv_cluster.size {
+            return Err(ENODEV);
+        }
+        // SAFETY: `phase_off + 4 <= priv_cluster.size` and both event states live for
+        // the device lifetime. Neither event consumer runs while parked.
         unsafe {
-            let phase = data.priv_cluster.cpu.add(G17P_RECOVERY_PHASE_OFF).cast::<u32>();
+            let phase = data.priv_cluster.cpu.add(phase_off).cast::<u32>();
             if core::ptr::read_volatile(phase) != 0 { return Err(EBUSY); }
             for st in [data.event_state, data.sec_event_state] {
                 if st.is_null() || core::ptr::read_volatile(&raw const (*st).consumer)
@@ -9424,15 +9300,21 @@ impl Firmware {
         } else {
             q.is_quiescent()
         }) { return Err(EBUSY); }
-        // SAFETY: both bridge words and the lower gating offset are inside the
-        // bound SGX mapping, which stays pinned until after commit_finish.
-        let (bridge, gating) = unsafe {
-            (
-                self.sgx_base.add(regs::SGX_G17_BRIDGE_CTRL_0),
-                self.sgx_base.add(regs::SGX_G17_GATING_CTRL),
-            )
+        let (bridge, gating) = if self.spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
+            // SAFETY: both bridge words and the lower gating offset are inside the
+            // bound SGX mapping, which stays pinned until after commit_finish.
+            unsafe {
+                (
+                    self.sgx_base.add(regs::SGX_G17_BRIDGE_CTRL_0),
+                    self.sgx_base.add(regs::SGX_G17_GATING_CTRL),
+                )
+            }
+        } else {
+            (null, null)
         };
-        shim::sleep_commit_prepare(self.raw_dev, peers, bridge, gating)
+        shim::sleep_commit_prepare(
+            self.raw_dev, crate::sleep::policy_flags(self.spec), peers, bridge, gating,
+        )
     }
 
     fn stage_a_pause_sksm(&self) {
@@ -9443,11 +9325,13 @@ impl Firmware {
         }
         let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
         shim::work_flush(load_ptr(&self.classic_recovery_work));
-        shim::hrtimer_cancel(self.stamp_rescan());
-        self.stamp_rescan_step.store(0, Ordering::Relaxed);
-        for dw in [self.channel_ack_work(), self.sksm_scrub_work(), self.sksm_shrink_work()] {
+        for dw in [
+            self.channel_ack_work(), self.sksm_scrub_work(), self.sksm_shrink_work(),
+            self.m5_idle_work(),
+        ] {
             shim::delayed_work_cancel(dw);
         }
+        self.release_m5_gating_hold();
         self.stop_m5_thermal();
         if let Some(ctx) = self.clpc_ctx.lock().clone() {
             shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut());
@@ -9517,7 +9401,10 @@ impl Firmware {
         self.sksm_render_graphs.lock().graphs.clear();
         self.killed_sched_pages.lock().pages.clear();
         if !allow_live && !self.pool.all_cached_retained() { return Err(EBUSY); }
-        self.stage_a_sksm_rings(false)
+        if self.spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
+            self.stage_a_sksm_rings(false)?;
+        }
+        Ok(())
     }
 
     fn stage_a_warm_restart_sksm(&self, saved: u32) -> Result {
@@ -9530,9 +9417,11 @@ impl Firmware {
             crate::sleep::Asc::Gfx => peers[0],
             crate::sleep::Asc::Gfx1 => peers[1],
         };
-        crate::sleep::wake_g17p(|step| {
+        let policy = crate::sleep::policy_flags(self.spec);
+        let has_bridge = self.spec.has_flag(CHIP_F_FABRIC_BRIDGE);
+        crate::sleep::wake_sksm(self.spec, |step| {
             match step {
-                WakeStep::Raise => shim::sleep_power_raise(self.raw_dev, saved)?,
+                WakeStep::Raise => shim::sleep_power_raise(self.raw_dev, saved, policy)?,
                 WakeStep::Bridge => {
                     self.sksm_preboot_hw_setup();
                     for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
@@ -9543,8 +9432,12 @@ impl Firmware {
                     }
                 }
                 WakeStep::Auto => shim::sleep_power_auto_on(self.raw_dev, saved)?,
-                WakeStep::Pmp => shim::g17_pmp_restore(self.raw_dev)?,
-                WakeStep::Gating => self.sksm_postboot_hw_setup(),
+                WakeStep::Pmp => shim::sleep_pmp_restore(self.raw_dev, has_bridge)?,
+                WakeStep::Gating => {
+                    self.m5_gating_held.store(false, Ordering::Release);
+                    self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x6, 0, false);
+                    shim::dsb_sy();
+                }
                 WakeStep::Rings => self.stage_a_sksm_rings(true)?,
                 WakeStep::Restart(role) => {
                     let peer = peer_for(role);
@@ -9608,8 +9501,6 @@ impl Firmware {
         if self.spec.is_classic() {
             self.classic_power.lock().clpc_busy.clear_active();
             self.classic_power_steady.store(0, Ordering::Release);
-            shim::hrtimer_cancel(self.stamp_rescan());
-            self.stamp_rescan_step.store(0, Ordering::Relaxed);
             shim::work_disable(load_ptr(&self.feed_work));
             let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
         }
@@ -9704,7 +9595,9 @@ impl Firmware {
                 Ok(())
             }
             crate::sleep::PrepareAction::KeepParked => {
-                let res = shim::sleep_power_lower(self.raw_dev);
+                let res = shim::sleep_power_lower(
+                    self.raw_dev, crate::sleep::policy_flags(self.spec),
+                );
                 if res.is_err() {
                     self.stage_a.lock().park_failed();
                     self.fail_stop("Stage A dark-wake re-sleep power lower failed");
@@ -9803,7 +9696,9 @@ impl Firmware {
         *self.classic_scs_bound.lock() = [const { ScsBinding::NONE }; crate::vm::CLASSIC_SCS_UNITS];
         let saved_ps = self.stage_a_saved_ps.load(Ordering::Acquire);
         shim::g16_tvm_enable(self.raw_dev)?;
-        shim::sleep_power_raise(self.raw_dev, saved_ps)?;
+        shim::sleep_power_raise(
+            self.raw_dev, saved_ps, crate::sleep::policy_flags(self.spec),
+        )?;
         if !self.sgx_base.is_null() {
             self.stage_a.lock().fabric.restore(
                 self.spec, self.sgx_size,
@@ -9821,7 +9716,7 @@ impl Firmware {
         let cpu = unsafe { self.asc_base.add(regs::ASC_CPU_CONTROL) };
         self.pool.reset_cached_released();
         if self.spec.sleep_stop == crate::chip::SleepStop::Prepare {
-            shim::sleep_pmp_restore_opt(self.raw_dev)?;
+            shim::sleep_pmp_restore(self.raw_dev, false)?;
             if let Some(sram) = self.spec.sleep_sram {
                 if self.sgx_base.is_null() {
                     return Err(ENODEV);
@@ -9884,8 +9779,6 @@ impl Firmware {
         let ww: *mut shim::WorkCtx = swap_ptr(&self.wedged_work);
         shim::work_disable(ww);
         drop(self.wedge_target.lock().take());
-        shim::hrtimer_cancel(self.stamp_rescan());
-        self.stamp_rescan_step.store(0, Ordering::Relaxed);
         shim::delayed_work_cancel(self.m5_idle_work());
         self.stop_m5_thermal();
         shim::delayed_work_cancel(self.classic_power_work());
@@ -10047,7 +9940,6 @@ impl PinnedDrop for Firmware {
             &self.progress_watchdog, &self.m5_idle_work, &self.m5_thermal_work,
             &self.classic_power_work, &self.classic_scrub_work, &self.classic_waiter_work,
         ] { shim::delayed_work_destroy(swap_ptr(dw)); }
-        shim::hrtimer_destroy(swap_ptr(&self.stamp_rescan));
         self.force_clear_pmp_gpu_busy();
     }
 }
