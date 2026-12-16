@@ -3194,6 +3194,8 @@ pub(crate) struct Firmware {
     backlog_pool: Arc<shim::BacklogPool>,
     sgx_2104: AtomicU32,
     sgx_210c: AtomicU32,
+    g18_sma_masks: [u64; 4],
+    g18_cores_per_cluster: u32,
     sksm_compute_active: AtomicBool,
     m5_gating_held: AtomicBool,
 
@@ -3519,7 +3521,12 @@ impl Firmware {
                 rx_util_applied: AtomicI32::new(-1),
                 wait_util_min, backlog_util_min,
                 backlog_pool, sgx_2104: AtomicU32::new(sgx_2104_val),
-                sgx_210c: AtomicU32::new(sgx_210c_val), sksm_compute_active: AtomicBool::new(false),
+                sgx_210c: AtomicU32::new(sgx_210c_val),
+                g18_sma_masks: crate::hal400::sma_masks_from_topology(
+                    &topo.core_masks, topo.num_clusters_total, topo.num_cores_per_cluster,
+                ),
+                g18_cores_per_cluster: topo.num_cores_per_cluster,
+                sksm_compute_active: AtomicBool::new(false),
                 m5_gating_held: AtomicBool::new(false), shmem_ready: AtomicI32::new(0),
                 crashed: AtomicI32::new(0), init_acked: AtomicBool::new(false),
                 power_on_done: AtomicBool::new(false), healthy: AtomicBool::new(false),
@@ -6167,6 +6174,26 @@ impl Firmware {
         // SAFETY: aligned cache clean.
         unsafe { shim::clean_range(pp_cpu.add(off & !63), 64) };
     }
+
+    pub(crate) fn sksm_install_page_pool_g18(&self, slot: u32, desc: &[u64; 16]) {
+        let pp_cpu = load_ptr::<u8>(&self.sksm_pp_cpu);
+        let stride = crate::hal400::UMA_DESC_BYTES;
+        let off = (slot as usize) * stride;
+        if pp_cpu.is_null() || off + stride > 0x8000 { return; }
+        // SAFETY: `off + 0x80 <= 0x8000` inside HAL400 `page_pool_desc`.
+        unsafe {
+            let p = core::slice::from_raw_parts_mut(pp_cpu.add(off), stride);
+            for (i, &w) in desc.iter().enumerate() {
+                put_u64(p, i * 8, w);
+            }
+            shim::clean_range(pp_cpu.add(off), stride);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn g18_sma_masks(&self) -> [u64; 4] { self.g18_sma_masks }
+    #[inline]
+    pub(crate) fn g18_cores_per_cluster(&self) -> u32 { self.g18_cores_per_cluster }
 
     pub(crate) fn sksm_qos_publish(
         &self, slot: &StampSlot, stamp: u64, owners: &[QosOwner], scheduler_va: u64, qos_class: u8,

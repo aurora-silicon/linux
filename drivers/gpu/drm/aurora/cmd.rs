@@ -14,7 +14,7 @@ use kernel::uapi;
 pub(crate) const COMPACT_USER_BASE: u64 = 0x10_0000_0000;
 
 #[inline]
-const fn compact_va(va: u64) -> u64 {
+pub(crate) const fn compact_va(va: u64) -> u64 {
     if va >= COMPACT_USER_BASE {
         va - COMPACT_USER_BASE
     } else {
@@ -22,14 +22,14 @@ const fn compact_va(va: u64) -> u64 {
     }
 }
 
-struct RegWriter<'a> {
+pub(crate) struct RegWriter<'a> {
     buf: &'a mut [u8],
     base: usize,
-    count: u32,
+    pub(crate) count: u32,
 }
 
 impl<'a> RegWriter<'a> {
-    fn new(buf: &'a mut [u8], base: usize) -> Self {
+    pub(crate) fn new(buf: &'a mut [u8], base: usize) -> Self {
         Self {
             buf,
             base,
@@ -38,7 +38,7 @@ impl<'a> RegWriter<'a> {
     }
 
     #[inline]
-    fn push(&mut self, reg: u32, val: u64) {
+    pub(crate) fn push(&mut self, reg: u32, val: u64) {
         let off = self.base + (self.count as usize) * 12;
         put_u32(self.buf, off, reg);
         put_u64(self.buf, off + 4, val);
@@ -52,7 +52,7 @@ impl<'a> RegWriter<'a> {
     }
 
     #[inline]
-    fn finish_m5(self, desc_low_va: u64) -> u32 {
+    pub(crate) fn finish_m5(self, desc_low_va: u64) -> u32 {
         put_u64(self.buf, self.base + 0x700, desc_low_va + self.base as u64);
         put_u32(self.buf, self.base + 0x708, self.count);
         self.count
@@ -537,7 +537,19 @@ pub(crate) fn encode_sksm_kick_entry_for(
 ) {
     encode_sksm_compute_kick::<false>(
         dst, qid, prio, ts, parent_ts, parent_pipelined, extra_deps, desc_fw_va, desc_low_va,
-        queue_va, qos_slot, context_id, is_m5, g17d, j813, matrix_ops, scs,
+        queue_va, qos_slot, context_id, is_m5, g17d, j813, matrix_ops, scs, None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_sksm_kick_entry_g18(
+    dst: &mut [u8], qid: u32, prio: u8, ts: u64, parent_ts: u64,
+    extra_deps: &[(u32, u64, u64)], desc_fw_va: u64, desc_low_va: u64, queue_va: u64,
+    qos_slot: u32, context_id: u32, matrix_ops: bool, scs: bool, main_count: u16,
+) {
+    encode_sksm_compute_kick::<false>(
+        dst, qid, prio, ts, parent_ts, false, extra_deps, desc_fw_va, desc_low_va,
+        queue_va, qos_slot, context_id, true, false, true, matrix_ops, scs, Some(main_count),
     );
 }
 
@@ -548,7 +560,7 @@ pub(crate) fn encode_sksm_kick_entry_v25f84(
 ) {
     encode_sksm_compute_kick::<true>(
         dst, qid, prio, ts, parent_ts, false, extra_deps, desc_fw_va, desc_low_va, queue_va,
-        qos_slot, context_id, false, false, false, false, scs,
+        qos_slot, context_id, false, false, false, false, scs, None,
     );
 }
 
@@ -558,6 +570,7 @@ fn encode_sksm_compute_kick<const V25F84: bool>(
     dst: &mut [u8], qid: u32, prio: u8, ts: u64, parent_ts: u64, parent_pipelined: bool,
     extra_deps: &[(u32, u64, u64)], desc_fw_va: u64, desc_low_va: u64, queue_va: u64,
     qos_slot: u32, context_id: u32, is_m5: bool, g17d: bool, j813: bool, matrix_ops: bool, scs: bool,
+    hal400_ckpt: Option<u16>,
 ) {
     dst[..0x200].fill(0);
     let mut header = (ts << 2) | (u64::from(qid) << 42) | ((u64::from(prio)) << 59);
@@ -593,7 +606,7 @@ fn encode_sksm_compute_kick<const V25F84: bool>(
     put_u64(dst, 0x020, dep_ctrl);
 
     if is_m5 {
-        if j813 {
+        if j813 && hal400_ckpt.is_none() {
             /* J813 compute waits on event 64 + context_id (word 1 at 0x130, no gate). */
             put_u64(dst, 0x130, 1u64 << (context_id & 63));
         } else {
@@ -606,7 +619,9 @@ fn encode_sksm_compute_kick<const V25F84: bool>(
         put_u64(dst, 0x138, 4);
     }
 
-    let ckpt0: u64 = if is_m5 {
+    let ckpt0: u64 = if let Some(ckpt) = hal400_ckpt {
+        u64::from(ckpt)
+    } else if is_m5 {
         37 + 2 * u64::from(scs) + 2 * u64::from(matrix_ops)
     } else {
         u64::from(compute_checkpoint::<V25F84>(scs))
@@ -2378,22 +2393,22 @@ const fn ptc_control(maximum: u32) -> u64 {
     ((maximum as u64) << 32) | 0x40_0020
 }
 
-struct SksmRenderPassDerived {
-    tiles_x: u64,
-    tiles_y: u64,
-    region_size: u64,
-    macro_tiles: u64,
-    utile_slots: u64,
+pub(crate) struct SksmRenderPassDerived {
+    pub(crate) tiles_x: u64,
+    pub(crate) tiles_y: u64,
+    pub(crate) region_size: u64,
+    pub(crate) macro_tiles: u64,
+    pub(crate) utile_slots: u64,
     x_blocks_9: u64,
     y_blocks_9: u64,
-    x_blocks_10: u64,
-    y_blocks_10: u64,
-    screen: u64,
-    pixels: u64,
-    macro_size: u64,
-    utile_config: u64,
-    tile_config: u64,
-    layer_mode: u64,
+    pub(crate) x_blocks_10: u64,
+    pub(crate) y_blocks_10: u64,
+    pub(crate) screen: u64,
+    pub(crate) pixels: u64,
+    pub(crate) macro_size: u64,
+    pub(crate) utile_config: u64,
+    pub(crate) tile_config: u64,
+    pub(crate) layer_mode: u64,
     tib_blocks: u64,
     partial_zls_ctrl: u64,
     partial_zls_reload: u64,
@@ -2403,11 +2418,11 @@ struct SksmRenderPassDerived {
     pbg_va: u64,
     peot_va: u64,
     stencil_clear: u32,
-    samples_log2: u8,
+    pub(crate) samples_log2: u8,
 }
 
 impl SksmRenderPassDerived {
-    fn compute(pkt: &uapi::drm_aurora_pkt_render, usc_base: u64) -> Self {
+    pub(crate) fn compute(pkt: &uapi::drm_aurora_pkt_render, usc_base: u64) -> Self {
         let w = u64::from(pkt.width_px.max(1));
         let h = u64::from(pkt.height_px.max(1));
         let layers = u64::from(pkt.layers).max(1);
@@ -2884,7 +2899,7 @@ impl SksmRenderDynamic {
         Self::with(a, &SksmRenderPassDerived::compute(a.pkt, a.usc_exec_base), is_m5)
     }
 
-    fn with(a: &SksmRenderArgs<'_>, d: &SksmRenderPassDerived, is_m5: bool) -> Self {
+    pub(crate) fn with(a: &SksmRenderArgs<'_>, d: &SksmRenderPassDerived, is_m5: bool) -> Self {
         let p = a.pkt;
         let (deflake_base, deflake_aux, deflake_stream) = if is_m5 {
             let (aux_off, stream_off): (u64, u64) = match a.num_clusters.max(1) {

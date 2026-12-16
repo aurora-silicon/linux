@@ -11,6 +11,7 @@ mod driver;
 mod fence;
 mod file;
 mod fw;
+mod hal400;
 mod gem;
 mod initdata;
 mod power;
@@ -9907,5 +9908,186 @@ mod tests {
         );
         check_words!(rd32, &b0; 0x2724 => 0, 0x5380 + 0x22b4 => 1735);
         check_words!(rd32, &p0; 0x00ea80 + 0x6c4 => 1);
+    }
+
+    #[test]
+    fn test_t8152_hal400_execution_and_uma() {
+        let g18 = ok!(chip::lookup_by_id(0x8152));
+        checks!(g18.has_sksm_gtp_slices());
+        eqs!(queue::sksm_render_doorbell_dm(true, !g18.is_hal400()) => 2);
+
+        /* HAL400 UMA plan: valid 12-USC geometry + strict EINVAL on unsupported USC counts. */
+        let plan = ok!(hal400::UmaPlan::for_uscs(12));
+        eqs!(
+            plan.dir_stride => 0x15_8000,
+            plan.dir_bytes => 0x102_0000,
+            plan.dir_resv => 0x102_4000,
+            plan.dir_gpu_off => 0x3c00,
+            plan.init_pages => 13,
+            plan.block_count => 2048,
+            plan.block_list_off => 0x102_4000,
+            plan.table_bytes => 0x110_0000,
+            plan.page_offset(0) => Some(0),
+            plan.page_offset(12) => Some(0x102_0000),
+            plan.page_offset(13) => None,
+        );
+        checks!(
+            hal400::UmaPlan::for_uscs(0).is_err(),
+            hal400::UmaPlan::for_uscs(129).is_err(),
+            queue::SksmPoolLayout::g18_with_blocks(true, 0x82_0000_0000, 24, 0).is_err(),
+            queue::SksmPoolLayout::g18_with_blocks(true, 0x82_0000_0000, 24, 129).is_err(),
+            queue::SksmPoolLayout::g18_with_blocks(true, 0x82_0000_0000, 0, 12).is_err(),
+            resources::PoolGeometry::g18(24, 0).is_err(),
+            resources::PoolGeometry::g18(0, 12).is_err(),
+            queue::SksmComputeLayout::new_for_spec(true, false, true, 2, 0, 0).is_err(),
+        );
+
+        let g18_geom = ok!(resources::PoolGeometry::g18(hal400::DEFAULT_RENDER_BLOCKS, 12));
+        let g18_pool = ok!(queue::SksmPoolLayout::g18_with_blocks(
+            true, 0x82_0000_0000, hal400::DEFAULT_RENDER_BLOCKS, 12,
+        ));
+        eqs!(ok!(g18_geom.backing_bytes()) => g18_pool.total);
+
+        let sma = hal400::sma_masks_from_topology(&[0x3f, 0x3f], 2, 6);
+        eqs!(
+            sma => [0x003f_003f, 0, 0, 0],
+            hal400::sma_masks_from_topology(&[0x1f, 0x1f], 2, 5) => [0x001f_001f, 0, 0, 0],
+            hal400::encode_uma_block_slot(0x82_0110_0000, 0) => Some(0x8_2011),
+            hal400::encode_uma_block_slot(0x82_0110_4000, 0) => None,
+            hal400::encode_uma_block_slot(0, 0) => None,
+            hal400::encode_uma_block_slot(1u64 << 42, 0) => None,
+        );
+
+        let mut pstate = hal400::encode_pool_ctrl(&hal400::PoolCtrl {
+            stats_id: 1, grow_eng: 2, prio: 2,
+            dir_gva: 0x82_0000_3c00, dir_stride: 0x15_8000,
+            chunks: hal400::RENDER_CHUNK_COUNTERS,
+            list_gva: 0x82_0102_4000, blocks: 24, units_64k: 16,
+            sma_mode: 0, preempt_gva: 0xffff_fc20_0800_0000, preempt_val: 0,
+            is_compute: false, policy: 1,
+        });
+        check_words!(rd32, &pstate;
+            0x08 => u32::MAX, 0x0c => 2, 0x10 => 2, 0x44 => 1451, 0x48 => 0,
+            0x54 => 24, 0x58 => 16, 0x98 => 0, 0x9c => 1,
+        );
+        check_words!(rd64, &pstate;
+            0x00 => 1, 0x14 => 0x82_0000_3c00, 0x1c => 0x15_8000,
+            0x4c => 0x82_0102_4000, 0x88 => 0xffff_fc20_0800_0000,
+        );
+        abi::put_u32(&mut pstate, 0x08, 3);
+        let prefix: [u8; hal400::UMA_STATE_PREFIX_BYTES] =
+            ok!(pstate[..hal400::UMA_STATE_PREFIX_BYTES].try_into());
+        let desc = hal400::pack_uma_desc(&prefix, sma);
+        eqs!(
+            desc[0] => ((0x15_8000u64 << 40) & 0xfffc_0000_0000_0000) | (0x82_0000_3c00u64 >> 10),
+            desc[3] => 0x003f_003f, desc[4] => 0, desc[5] => 0, desc[6] => 0,
+            desc[10] => (16u64 << 44) | (0x82_0102_4000u64 >> 6),
+            desc[11] => 24,
+        );
+
+        checks!(
+            hal400::pb_row_va_valid(queue::SKSM_RENDER_COMPACT_BASE),
+            !hal400::pb_row_va_valid(0x0f_ffff_ff80),
+            !hal400::pb_row_va_valid(0x80_0000_0000),
+            !hal400::pb_row_va_valid(queue::SKSM_RENDER_COMPACT_BASE + 0x40),
+        );
+        let pb_va = queue::SKSM_RENDER_COMPACT_BASE + 0x2000;
+        let pb_row = [
+            (((pb_va & 0xf_ffff_ffff) >> 4) as u32) | 1,
+            (((((pb_va >> 36) - 1) as u32) & 0x7) << 28) | 0x0400_0000,
+            0, 0,
+        ];
+        eqs!(hal400::pb_row_decode_va(pb_row) => pb_va);
+
+        /* Tag-15 ChannelForm::M6 record layout (+0x6e/+0x72 extension, PB at +0x7a). */
+        let mut cfg_m6 = [0u8; 0xc0];
+        hal400::encode_sksm_queue_config_m6(
+            &mut cfg_m6, 0x81_0000_0000, 0xffff_fc20_0001_0000, 9, true, 2, 0, 2, 3,
+            0xffff_fc20_0002_0000, 1, 129, 0xffff_fc20_0003_0000, 0, true, 42,
+            0xffff_fc20_0004_0000, 7, 2, 10, None, true,
+        );
+        check_words!(rd32, &cfg_m6; 0x00 => 0x0f, 0x6e => 0, 0x8a => 2, 0x8e => 10);
+        check_words!(rd64, &cfg_m6; 0x72 => 0, 0x7a => 0xffff_fc20_0004_0000, 0x82 => 7);
+
+        /* HAL400 compute command (0x1020 B) + kick entry (+0x138 event mask & exact ckpt0). */
+        let mut cd = kbuf!(hal400::COMPUTE_CMD_BYTES);
+        let cargs = cmd::SksmComputeArgs {
+            num_clusters: 2, kick_count: 1, j813: true, ..compute_args()
+        };
+        let ckpt = hal400::encode_sksm_compute_g18(&mut cd, &cargs, 6);
+        eqs!(ckpt => 36, rd16(&cd, 0x018) => 36, rd16(&cd, 0x01a) => 38, rd16(&cd, 0xe68) => 4);
+        let reg_val = |d: &[u8], base: usize, count: usize, reg: u32| {
+            (0..count).map(|i| base + i * 12)
+                .find(|&o| rd32(d, o) == reg).map(|o| rd64(d, o + 4))
+        };
+        let n_main = rd16(&cd, 0x748) as usize;
+        eqs!(
+            reg_val(&cd, 0x40, n_main, 0xa5e1) => Some(hal400::DEFAULT_RESOURCE_WORD),
+            reg_val(&cd, 0x40, n_main, 0xa111) => Some(0xffff_0000_0000),
+            reg_val(&cd, 0x40, n_main, 0x11209) => Some(0x0000_0001_0000_0001),
+            reg_val(&cd, 0x40, n_main, 0x10241) => Some(u64::from(cargs.free_list_slot)),
+            reg_val(&cd, 0x40, n_main, 0xa611) => Some(0),
+            reg_val(&cd, 0x40, n_main, 0x10229)
+                => Some(((cargs.operand_gva + 2 * 0x18400) & 0x7ff_ffff_ffc0) | (1u64 << 60)),
+            reg_val(&cd, 0x40, n_main, 0x107a1) => Some(0x00ff_0000),
+        );
+        check_words!(rd64, &cd; 0xfb5 => cargs.free_list_control_va, 0x1006 => 0x00ff_0000);
+        eqs!(cd[0xfb4] => 1);
+        let mut ke = [0u8; 0x200];
+        cmd::encode_sksm_kick_entry_g18(
+            &mut ke, 11, 2, 2, 1, &[], 0xffff_fc20_0010_0000, 0x80_0404_0000,
+            0xffff_fc20_0020_0000, 0, 5, false, false, ckpt,
+        );
+        check_words!(rd64, &ke; 0x130 => 0, 0x138 => 1u64 << 5, 0x180 => 1);
+        eqs!((rd64(&ke, 0x150) >> 43) => 36);
+
+        /* HAL400 deflake (+0x2c00 viewport) + TA (0x980) / 3D (0x2240) render encoders. */
+        let mut deflake = wire_buf(hal400::DEFLAKE_BYTES);
+        checks!(hal400::initialize_g18_deflake(&mut deflake, 256, 256));
+        check_words!(rd32, &deflake; 0x2c00 => 0x3000, 0x2c04 => 0x8000_0007, 0x2c08 => 7);
+
+        let rpkt = uapi::drm_aurora_pkt_render {
+            width_px: 256, height_px: 256, layers: 1, samples: 4,
+            utile_width_px: 32, utile_height_px: 16, sample_size_bytes: 8,
+            vdm_ctrl_stream_base: 0x10_1000_0000, isp_scissor_base: 0x10_1000_1000,
+            depth_base: 0x10_2000_0000, depth_comp_base: 0x10_2100_0000,
+            stencil_base: 0x10_2200_0000, stencil_comp_base: 0x10_2300_0000,
+            ..Default::default()
+        };
+        let (mut ta, mut fs) = (kbuf!(0x1000), kbuf!(0x3000));
+        let rargs = cmd::SksmRenderArgs { num_clusters: 2, j813: true, ..render_args(&rpkt) };
+        let (ta_rce, fs_rce) = hal400::encode_sksm_render_g18(&mut ta, &mut fs, &rargs);
+        eqs!(
+            ta_rce[0] => Some((0x060, 88)),
+            fs_rce => [Some((0x0a0, 88)), Some((0x7c0, 17)), Some((0xee0, 24)), Some((0x1600, 12))],
+        );
+        let ta_regs = descriptor_regs(&ta, 0x60, rd16(&ta, 0x768) as usize);
+        let fs_regs = descriptor_regs(&fs, 0xa0, rd32(&fs, 0x7a8) as usize);
+        let load_regs = descriptor_regs(&fs, 0x1600, rd32(&fs, 0x1d08) as usize);
+        let store_regs = descriptor_regs(&fs, 0x7c0, rd32(&fs, 0xec8) as usize);
+        let store_mask: u64 = (1 << 19) | (1 << 6) | (1 << 18) | (1 << 8);
+        let load_mask: u64 = (1 << 15) | (1 << 2) | (1 << 14);
+        let msaa4_rw = hal400::MSAA4_FRAGMENT_RESOURCE_WORD;
+        checks!(
+            ta_regs.len() == 91, fs_regs.len() == 92,
+            ta_regs.iter().any(|&(r, v)| r == 0xa5e9 && v == hal400::DEFAULT_RESOURCE_WORD),
+            ta_regs.iter().any(|&(r, v)| r == 0x10121 && (v & 0x200) != 0),
+            ta_regs.iter().any(|&(r, _)| r == 0x1c041),
+            ta_regs.iter().any(|&(r, v)| r == 0x0a619 && v == 0),
+            fs_regs.first() == Some(&(0x8139, 1)),
+            fs_regs.iter().any(|&(r, v)| r == 0xa5f1 && v == msaa4_rw),
+            fs_regs.iter().any(|&(r, v)| r == 0x10791 && v == 0x2000_00ff_03ef),
+            fs_regs.iter().any(|&(r, v)| r == 0x160a8 && v == 0),
+            fs_regs.iter().any(|&(r, v)| r == 0x160a8 && v == 0x20),
+            fs_regs.iter().any(|&(r, v)| r == 0x0a621 && v == 0),
+            store_regs.iter().any(|&(r, v)| r == 0x15319 && (v & store_mask) == store_mask),
+            load_regs.iter().any(|&(r, v)| r == 0x15319 && (v & load_mask) == load_mask),
+            load_regs.iter().any(|&(r, v)| r == 0x10039 && (v & (1 << 16)) != 0),
+        );
+        check_words!(rd64, &ta; 0x92e => rargs.fl_ctrl_va);
+        check_words!(rd64, &fs; 0x21c8 => rargs.fl_ctrl_va);
+        check_words!(rd32, &ta; 0x892 => 1);
+        check_words!(rd32, &fs; 0x21f9 => 1);
+        eqs!(fs[0x21fd] => 1);
     }
 }
