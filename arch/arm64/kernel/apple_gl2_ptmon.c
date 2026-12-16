@@ -21,6 +21,7 @@
 #include <linux/init.h>
 #include <linux/jump_label.h>
 #include <linux/kprobes.h>
+#include <linux/kstrtox.h>
 #include <linux/mmu_context.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -51,6 +52,15 @@ static const struct gl2_pt_diag_view *ptmon_diag_view __ro_after_init;
 static DEFINE_PER_CPU(struct apple_gl2_ptmon_kstats, ptmon_kstats);
 static DEFINE_RAW_SPINLOCK(ptmon_refusal_lock);
 static struct apple_gl2_ptmon_refusal ptmon_last_refusal;
+static bool ptmon_param_enabled __initdata = true;
+
+static int __init apple_gl2_ptmon_param(char *str)
+{
+	if (!str)
+		return -EINVAL;
+	return kstrtobool(str, &ptmon_param_enabled);
+}
+early_param("apple_gl2_ptmon", apple_gl2_ptmon_param);
 
 struct apple_gl2_cpu_boot_ctx {
 	u64 task;
@@ -546,6 +556,11 @@ static int __init apple_gl2_ptmon_early_init(void)
 	u64 tcr, layout_flags;
 	u32 user_lvl, kern_lvl;
 	int rc;
+
+	if (!ptmon_param_enabled) {
+		pr_info("disabled via apple_gl2_ptmon=off; leaving boot CPU unarmed and kernel unmediated\n");
+		return 0;
+	}
 
 	if (!is_kernel_in_hyp_mode() || !apple_sprr_active)
 		return 0;
