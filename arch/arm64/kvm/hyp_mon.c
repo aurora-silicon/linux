@@ -205,50 +205,42 @@ static __always_inline void __direct_load_stage2(u64 vtcr, u64 vttbr)
 	asm(ALTERNATIVE("nop", "isb", ARM64_WORKAROUND_SPECULATIVE_AT));
 }
 
-int kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr)
+int __kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr)
 {
-	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
-		kvm_hyp_mon_count(KVM_HYP_MON_LOAD_STAGE2);
-		if (kvm_hyp_mon_ops->load_stage2)
-			return kvm_hyp_mon_ops->load_stage2(vtcr, vttbr);
-	}
+	kvm_hyp_mon_count(KVM_HYP_MON_LOAD_STAGE2);
+	if (kvm_hyp_mon_ops->load_stage2)
+		return kvm_hyp_mon_ops->load_stage2(vtcr, vttbr);
 
 	__direct_load_stage2(vtcr, vttbr);
 	return 0;
 }
-NOKPROBE_SYMBOL(kvm_hyp_mon_load_stage2);
+NOKPROBE_SYMBOL(__kvm_hyp_mon_load_stage2);
 
-int kvm_hyp_mon_enter_guest(u64 hcr, u64 hcrx, bool set_hcrx)
+int __kvm_hyp_mon_enter_guest(u64 hcr, u64 hcrx, bool set_hcrx)
 {
-	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
-		kvm_hyp_mon_count(KVM_HYP_MON_ENTER_GUEST);
-		if (kvm_hyp_mon_ops->enter_guest)
-			return kvm_hyp_mon_ops->enter_guest(hcr, hcrx,
-							    set_hcrx);
-	}
+	kvm_hyp_mon_count(KVM_HYP_MON_ENTER_GUEST);
+	if (kvm_hyp_mon_ops->enter_guest)
+		return kvm_hyp_mon_ops->enter_guest(hcr, hcrx, set_hcrx);
 
 	write_sysreg_hcr(hcr);
 	if (set_hcrx)
 		write_sysreg_s(hcrx, SYS_HCRX_EL2);
 	return 0;
 }
-NOKPROBE_SYMBOL(kvm_hyp_mon_enter_guest);
+NOKPROBE_SYMBOL(__kvm_hyp_mon_enter_guest);
 
-int kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx, bool set_hcrx)
+int __kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx, bool set_hcrx)
 {
-	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
-		kvm_hyp_mon_count(KVM_HYP_MON_LEAVE_GUEST);
-		if (kvm_hyp_mon_ops->leave_guest)
-			return kvm_hyp_mon_ops->leave_guest(hcr, hcrx,
-							    set_hcrx);
-	}
+	kvm_hyp_mon_count(KVM_HYP_MON_LEAVE_GUEST);
+	if (kvm_hyp_mon_ops->leave_guest)
+		return kvm_hyp_mon_ops->leave_guest(hcr, hcrx, set_hcrx);
 
 	if (set_hcrx)
 		write_sysreg_s(hcrx, SYS_HCRX_EL2);
 	write_sysreg_hcr(hcr);
 	return 0;
 }
-NOKPROBE_SYMBOL(kvm_hyp_mon_leave_guest);
+NOKPROBE_SYMBOL(__kvm_hyp_mon_leave_guest);
 
 int kvm_hyp_mon_tlb_exec(const struct kvm_hyp_tlb_req *req)
 {
@@ -319,18 +311,16 @@ int kvm_hyp_mon_tlb_exec(const struct kvm_hyp_tlb_req *req)
 }
 NOKPROBE_SYMBOL(kvm_hyp_mon_tlb_exec);
 
-int kvm_hyp_mon_write_por_el0(u64 val)
+int __kvm_hyp_mon_write_por_el0(u64 val)
 {
-	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
-		kvm_hyp_mon_count(KVM_HYP_MON_WRITE_POR_EL0);
-		if (kvm_hyp_mon_ops->write_por_el0)
-			return kvm_hyp_mon_ops->write_por_el0(val);
-	}
+	kvm_hyp_mon_count(KVM_HYP_MON_WRITE_POR_EL0);
+	if (kvm_hyp_mon_ops->write_por_el0)
+		return kvm_hyp_mon_ops->write_por_el0(val);
 
 	write_sysreg_s(val, SYS_POR_EL0);
 	return 0;
 }
-NOKPROBE_SYMBOL(kvm_hyp_mon_write_por_el0);
+NOKPROBE_SYMBOL(__kvm_hyp_mon_write_por_el0);
 
 static bool __direct_at_s1e1p(u32 op, u64 vaddr, u64 pstate_pan)
 {

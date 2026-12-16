@@ -412,16 +412,62 @@ static __always_inline void kvm_hyp_mon_s2_make_pte(kvm_pte_t *ptep,
 		smp_store_release(ptep, new);
 }
 
-/*
- * Host-affecting EL2 control register writes are always routed out-of-line
- * when CONFIG_KVM_ARM_HYP_MEDIATION is enabled so that no KVM caller contains
- * an msr instruction targeting HCR, HCRX, VTTBR, VTCR, or POR_EL0.
- */
-int kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr);
-int kvm_hyp_mon_enter_guest(u64 hcr, u64 hcrx, bool set_hcrx);
-int kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx, bool set_hcrx);
+int __kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr);
+int __kvm_hyp_mon_enter_guest(u64 hcr, u64 hcrx, bool set_hcrx);
+int __kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx, bool set_hcrx);
+int __kvm_hyp_mon_write_por_el0(u64 val);
+
+static __always_inline int kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr)
+{
+	if (kvm_hyp_mon_is_enabled())
+		return __kvm_hyp_mon_load_stage2(vtcr, vttbr);
+
+	write_sysreg(vtcr, vtcr_el2);
+	write_sysreg(vttbr, vttbr_el2);
+
+	/*
+	 * ARM errata 1165522 and 1530923 require the actual execution of the
+	 * above before we can switch to the EL1/EL0 translation regime used by
+	 * the guest.
+	 */
+	asm(ALTERNATIVE("nop", "isb", ARM64_WORKAROUND_SPECULATIVE_AT));
+	return 0;
+}
+
+static __always_inline int kvm_hyp_mon_enter_guest(u64 hcr, u64 hcrx,
+						   bool set_hcrx)
+{
+	if (kvm_hyp_mon_is_enabled())
+		return __kvm_hyp_mon_enter_guest(hcr, hcrx, set_hcrx);
+
+	write_sysreg_hcr(hcr);
+	if (set_hcrx)
+		write_sysreg_s(hcrx, SYS_HCRX_EL2);
+	return 0;
+}
+
+static __always_inline int kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx,
+						   bool set_hcrx)
+{
+	if (kvm_hyp_mon_is_enabled())
+		return __kvm_hyp_mon_leave_guest(hcr, hcrx, set_hcrx);
+
+	if (set_hcrx)
+		write_sysreg_s(hcrx, SYS_HCRX_EL2);
+	write_sysreg_hcr(hcr);
+	return 0;
+}
+
+static __always_inline int kvm_hyp_mon_write_por_el0(u64 val)
+{
+	if (kvm_hyp_mon_is_enabled())
+		return __kvm_hyp_mon_write_por_el0(val);
+
+	write_sysreg_s(val, SYS_POR_EL0);
+	return 0;
+}
+
 int kvm_hyp_mon_tlb_exec(const struct kvm_hyp_tlb_req *req);
-int kvm_hyp_mon_write_por_el0(u64 val);
 int kvm_hyp_mon_at_exec(const struct kvm_hyp_at_req *req, u64 *par_out);
 void kvm_hyp_mon_fail_vm(struct kvm *kvm);
 
