@@ -147,6 +147,10 @@ struct kvm_hyp_at_req {
  *                  Whether EL2 writes to POR_EL0 are blocked by a given
  *                  platform monitor is currently unknown on hardware without
  *                  FEAT_S1POE. Returns 0 on success or a negative errno.
+ * @write_vbar:     Program VBAR_EL1 (host VBAR_EL2 under VHE) to @vbar when
+ *                  switching between host exception vectors and KVM's VHE
+ *                  guest-exit vectors. Returns 0 on success or a negative
+ *                  errno if refused.
  * @at_exec:        Temporarily install the guest context in @req, execute the
  *                  requested AT instruction, restore host state, and store
  *                  PAR_EL1 (or SYS_PAR_EL1_F on translation failure) into
@@ -181,6 +185,7 @@ struct kvm_hyp_mon_ops {
 	int (*leave_guest)(u64 hcr, u64 hcrx, bool set_hcrx);
 	int (*tlb_exec)(const struct kvm_hyp_tlb_req *req);
 	int (*write_por_el0)(u64 val);
+	int (*write_vbar)(u64 vbar);
 	int (*at_exec)(const struct kvm_hyp_at_req *req, u64 *par_out);
 };
 
@@ -416,6 +421,8 @@ int __kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr);
 int __kvm_hyp_mon_enter_guest(u64 hcr, u64 hcrx, bool set_hcrx);
 int __kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx, bool set_hcrx);
 int __kvm_hyp_mon_write_por_el0(u64 val);
+int __kvm_hyp_mon_write_vbar(u64 vbar);
+void kvm_hyp_direct_write_vbar(u64 vbar);
 
 static __always_inline int kvm_hyp_mon_load_stage2(u64 vtcr, u64 vttbr)
 {
@@ -464,6 +471,15 @@ static __always_inline int kvm_hyp_mon_write_por_el0(u64 val)
 		return __kvm_hyp_mon_write_por_el0(val);
 
 	write_sysreg_s(val, SYS_POR_EL0);
+	return 0;
+}
+
+static __always_inline int kvm_hyp_mon_write_vbar(u64 vbar)
+{
+	if (kvm_hyp_mon_is_enabled())
+		return __kvm_hyp_mon_write_vbar(vbar);
+
+	kvm_hyp_direct_write_vbar(vbar);
 	return 0;
 }
 
@@ -637,6 +653,12 @@ static __always_inline int kvm_hyp_mon_tlb_exec(const struct kvm_hyp_tlb_req *re
 static __always_inline int kvm_hyp_mon_write_por_el0(u64 val)
 {
 	write_sysreg_s(val, SYS_POR_EL0);
+	return 0;
+}
+
+static __always_inline int kvm_hyp_mon_write_vbar(u64 vbar)
+{
+	write_sysreg(vbar, vbar_el1);
 	return 0;
 }
 

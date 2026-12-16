@@ -23,6 +23,7 @@
 #include <asm/kvm_hyp_mon.h>
 #include <asm/kvm_mmu.h>
 #include <asm/kvm_pgtable.h>
+#include <asm/sections.h>
 #include <asm/sysreg.h>
 #include <asm/tlbflush.h>
 
@@ -321,6 +322,23 @@ int __kvm_hyp_mon_write_por_el0(u64 val)
 	return 0;
 }
 NOKPROBE_SYMBOL(__kvm_hyp_mon_write_por_el0);
+
+noinline void __unmediated_text kvm_hyp_direct_write_vbar(u64 vbar)
+{
+	write_sysreg(vbar, vbar_el1);
+}
+NOKPROBE_SYMBOL(kvm_hyp_direct_write_vbar);
+
+int __kvm_hyp_mon_write_vbar(u64 vbar)
+{
+	kvm_hyp_mon_count(KVM_HYP_MON_WRITE_VBAR);
+	if (kvm_hyp_mon_ops->write_vbar)
+		return kvm_hyp_mon_ops->write_vbar(vbar);
+
+	kvm_hyp_direct_write_vbar(vbar);
+	return 0;
+}
+NOKPROBE_SYMBOL(__kvm_hyp_mon_write_vbar);
 
 static bool __direct_at_s1e1p(u32 op, u64 vaddr, u64 pstate_pan)
 {
