@@ -1444,6 +1444,23 @@ pub(crate) fn populate_sksm_bundle(
             ] {
                 put_u32(priv_buf, pwr_state_off + off, val);
             }
+            /* Common26 16x16 status_config tables at +0x1e8 (u16) and +0x3e8 (u8), enabled by
+             * +0x4e8 = 0x0001_0001 (stock g17/fw/m5/initdata.rs:2833-2842). */
+            if priv_buf.len() >= pwr_state_off + 0x4e8 {
+                let sc = &mut priv_buf[pwr_state_off..pwr_state_off + 0x4e8];
+                for row in 0..16usize {
+                    for col in 0..16usize {
+                        let active = row != 0 && col != 0;
+                        put_u16(
+                            sc,
+                            0x1e8 + 2 * (row * 16 + col),
+                            if active { (col * 0x1000 - 1) as u16 } else { 0 },
+                        );
+                        sc[0x3e8 + row * 16 + col] =
+                            if active { (col * 0x10 - 1) as u8 } else { 0 };
+                    }
+                }
+            }
             wr!(priv_buf;
                 d pwr_state_off + 0x6c4 => 1, q pwr_state_off + 0x6c8 => status_b_va + 0xe71c,
             );
