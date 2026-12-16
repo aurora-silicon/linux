@@ -10007,10 +10007,10 @@ mod tests {
 
         /* Tag-15 ChannelForm::M6 record layout (+0x6e/+0x72 extension, PB at +0x7a). */
         let mut cfg_m6 = [0u8; 0xc0];
-        hal400::encode_sksm_queue_config_m6(
+        cmd::encode_sksm_queue_config_for(
             &mut cfg_m6, 0x81_0000_0000, 0xffff_fc20_0001_0000, 9, true, 2, 0, 2, 3,
             0xffff_fc20_0002_0000, 1, 129, 0xffff_fc20_0003_0000, 0, true, 42,
-            0xffff_fc20_0004_0000, 7, 2, 10, None, true,
+            0xffff_fc20_0004_0000, 7, 2, 10, None, true, true,
         );
         check_words!(rd32, &cfg_m6; 0x00 => 0x0f, 0x6e => 0, 0x8a => 2, 0x8e => 10);
         check_words!(rd64, &cfg_m6; 0x72 => 0, 0x7a => 0xffff_fc20_0004_0000, 0x82 => 7);
@@ -10020,7 +10020,7 @@ mod tests {
         let cargs = cmd::SksmComputeArgs {
             num_clusters: 2, kick_count: 1, j813: true, ..compute_args()
         };
-        let ckpt = hal400::encode_sksm_compute_g18(&mut cd, &cargs, 6);
+        let ckpt = cmd::encode_sksm_compute_m5_for(&mut cd, &cargs, true, 6);
         eqs!(ckpt => 36, rd16(&cd, 0x018) => 36, rd16(&cd, 0x01a) => 38, rd16(&cd, 0xe68) => 4);
         let reg_val = |d: &[u8], base: usize, count: usize, reg: u32| {
             (0..count).map(|i| base + i * 12)
@@ -10049,8 +10049,20 @@ mod tests {
 
         /* HAL400 deflake (+0x2c00 viewport) + TA (0x980) / 3D (0x2240) render encoders. */
         let mut deflake = wire_buf(hal400::DEFLAKE_BYTES);
-        checks!(hal400::initialize_g18_deflake(&mut deflake, 256, 256));
+        deflake[0] = 0x5a;
+        checks!(
+            hal400::write_deflake_viewport(&mut deflake, 256, 256, true),
+            deflake[0] == 0,
+            !hal400::write_deflake_viewport(&mut deflake, 20000, 256, false),
+            !hal400::write_deflake_viewport(&mut deflake, 0, 256, false),
+        );
         check_words!(rd32, &deflake; 0x2c00 => 0x3000, 0x2c04 => 0x8000_0007, 0x2c08 => 7);
+        deflake[0] = 0xa5;
+        checks!(
+            hal400::write_deflake_viewport(&mut deflake, 128, 64, false),
+            deflake[0] == 0xa5,
+        );
+        check_words!(rd32, &deflake; 0x2c04 => 0x8000_0003, 0x2c08 => 1);
 
         let rpkt = uapi::drm_aurora_pkt_render {
             width_px: 256, height_px: 256, layers: 1, samples: 4,
@@ -10062,7 +10074,7 @@ mod tests {
         };
         let (mut ta, mut fs) = (kbuf!(0x1000), kbuf!(0x3000));
         let rargs = cmd::SksmRenderArgs { num_clusters: 2, j813: true, ..render_args(&rpkt) };
-        let (ta_rce, fs_rce) = hal400::encode_sksm_render_g18(&mut ta, &mut fs, &rargs);
+        let (ta_rce, fs_rce) = cmd::encode_sksm_render_m5_for(&mut ta, &mut fs, &rargs, true);
         eqs!(
             ta_rce[0] => Some((0x060, 88)),
             fs_rce => [Some((0x0a0, 88)), Some((0x7c0, 17)), Some((0xee0, 24)), Some((0x1600, 12))],

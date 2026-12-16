@@ -1855,6 +1855,15 @@ impl SksmPoolLayout {
             blocks, blk_bytes, table_bytes: plan.table_bytes, total,
         })
     }
+    fn for_spec(
+        spec: &crate::chip::ChipSpec, is_render: bool, gva: u64, blocks: usize, uscs: u32,
+    ) -> Result<Self> {
+        if spec.is_hal400() {
+            Self::g18_with_blocks(is_render, gva, blocks, uscs)
+        } else {
+            Ok(Self::m5_with_blocks(crate::chip::m5_board(), is_render, gva, blocks))
+        }
+    }
     #[inline]
     const fn m5_dir_bytes(&self) -> usize { (self.dir_entries as usize) * 8 }
     fn seed_tables(&self, mem: &PinnedPages) -> Result {
@@ -3228,6 +3237,9 @@ impl SksmComputeGraph {
         target_stamp_drained(self.stored_stamp(), Some(target), self.is_m5)
     }
     fn freelist_counters_settled(&self) -> bool {
+        // HAL400 UMA pools do not expose the M5 64-bit freelist submitted/completed
+        // counters at fl_ctrl + 0x54/0x74; return true until HAL400 UMA idle
+        // readback is wired for PB-grow/S2R.
         if self.is_hal400 { return true; }
         let completed_off = if self.is_m5 && !self.fw.spec().is_j813_forms() { 0x74 } else { 0x54 };
         let read_completed = || -> [u8; 8] {
@@ -5513,21 +5525,12 @@ impl Queue {
             let pb_tok = if ta { sr.pb_token } else { u64::MAX };
             let pb_slot = if ta { sr.pb_slot } else { u32::MAX };
             let frag = if ta { fragment } else { u32::MAX };
-            if hal400 {
-                hal400::encode_sksm_queue_config_m6(
-                    dst, kick, ring, qid, install, self.policy.prio, dm, self.policy.policy,
-                    self.vm.asid(), sr.fl_ctrl.gpu_va, sr.fl_gen, sr.fl_slot,
-                    sr.ctx.scheduler_va(), sr.ctx.qos_id(), identity_update, sr.owner_pid,
-                    pb_va, pb_tok, pb_slot, frag, seed, true,
-                );
-            } else {
-                cmd::encode_sksm_queue_config(
-                    dst, kick, ring, qid, install, self.policy.prio, dm, self.policy.policy,
-                    self.vm.asid(), sr.fl_ctrl.gpu_va, sr.fl_gen, sr.fl_slot,
-                    sr.ctx.scheduler_va(), sr.ctx.qos_id(), identity_update, sr.owner_pid,
-                    pb_va, pb_tok, pb_slot, frag, seed, identity_update,
-                );
-            }
+            cmd::encode_sksm_queue_config_for(
+                dst, kick, ring, qid, install, self.policy.prio, dm, self.policy.policy,
+                self.vm.asid(), sr.fl_ctrl.gpu_va, sr.fl_gen, sr.fl_slot,
+                sr.ctx.scheduler_va(), sr.ctx.qos_id(), identity_update, sr.owner_pid,
+                pb_va, pb_tok, pb_slot, frag, seed, hal400 || identity_update, hal400,
+            );
         };
         encode(
             &mut cfg[..0xc0], 0, sr.ta_kick_gva, sr.ta_kick_ring.gpu_va, sr.ta_qid,
@@ -6524,14 +6527,11 @@ impl Queue {
                 sc.descriptors.cpu.add(desc_off),
                 if is_hal400 { hal400::COMPUTE_CMD_BYTES } else { 0x1000 },
             );
-            if is_hal400 {
-                let ckpt = hal400::encode_sksm_compute_g18(
-                    dst, &cargs, self.fw.g18_cores_per_cluster(),
+            if is_m5 {
+                let ckpt = cmd::encode_sksm_compute_m5_for(
+                    dst, &cargs, is_hal400, self.fw.g18_cores_per_cluster(),
                 );
-                (None, Some(ckpt))
-            } else if is_m5 {
-                cmd::encode_sksm_compute_m5(dst, &cargs);
-                (None, None)
+                (None, is_hal400.then_some(ckpt))
             } else if is_v26b123 {
                 cmd::encode_sksm_compute_v25f84(dst, &cargs);
                 (None, None)
@@ -6598,22 +6598,15 @@ impl Queue {
             core::ptr::write_bytes(ticks_cpu, 0, 0x10);
             if is_m5 || emit_cfg {
                 let cfg = core::slice::from_raw_parts_mut(cfg_cpu, SKSM_QUEUE_CONFIG_BYTES);
-                if is_hal400 {
-                    hal400::encode_sksm_queue_config_m6(
-                        cfg, sc.kick_gva, sc.kick_ring.gpu_va, comp_qid, is_first, prio, 2,
-                        policy, self.vm.asid(), sc.fl_ctrl.gpu_va, sc.fl_gen, sc.fl_slot,
-                        scheduler_va, qos_slot, is_first || cfg_update, sc.owner_pid, 0, u64::MAX,
-                        u32::MAX, u32::MAX, is_first.then_some(prev_ts), true,
-                    );
-                } else {
-                    cmd::encode_sksm_queue_config(
-                        cfg, sc.kick_gva, sc.kick_ring.gpu_va, comp_qid,
-                        (!is_m5 || j813) && is_first, prio, 2, policy, self.vm.asid(),
-                        sc.fl_ctrl.gpu_va, sc.fl_gen, sc.fl_slot, scheduler_va, qos_slot,
-                        is_m5 || cfg_update, sc.owner_pid, 0, u64::MAX, u32::MAX, u32::MAX,
-                        (is_m5 && is_first).then_some(prev_ts), is_m5 || cfg_update,
-                    );
-                }
+                let install = if is_hal400 { is_first } else { (!is_m5 || j813) && is_first };
+                let id_upd = if is_hal400 { is_first || cfg_update } else { is_m5 || cfg_update };
+                let ctx_upd = is_hal400 || is_m5 || cfg_update;
+                cmd::encode_sksm_queue_config_for(
+                    cfg, sc.kick_gva, sc.kick_ring.gpu_va, comp_qid, install, prio, 2, policy,
+                    self.vm.asid(), sc.fl_ctrl.gpu_va, sc.fl_gen, sc.fl_slot, scheduler_va,
+                    qos_slot, id_upd, sc.owner_pid, 0, u64::MAX, u32::MAX, u32::MAX,
+                    (is_m5 && is_first).then_some(prev_ts), ctx_upd, is_hal400,
+                );
             }
             let ann = core::slice::from_raw_parts_mut(rbase.add(0x800), 0x40);
             if is_m5 && !j813 {
@@ -7145,6 +7138,11 @@ impl Queue {
         let (rec_gva, rec_cpu, bytes) = sr.records_in_use(bulk);
         let clear = layout.clear_range(is_m5, rslot, sr.targets.stride() as usize, bytes)
             .ok_or(ERANGE)?;
+        let render_w = cmd.render.width_px.max(1);
+        let render_h = cmd.render.height_px.max(1);
+        if is_hal400 && !hal400::deflake_dims_valid(render_w, render_h) {
+            return Err(EINVAL);
+        }
         let rec_slot = (ordinal as usize) % SKSM_RENDER_REC_SLOTS;
         if render_power.is_some() { self.fw.sksm_render_powered()?; }
         rollback.commit();
@@ -7199,7 +7197,8 @@ impl Queue {
         unsafe {
             core::ptr::write_bytes(state_obj.cpu.add(state_off + ta_page), 0, 64);
             core::ptr::write_bytes(state_obj.cpu.add(state_off + fs_page), 0, 64);
-            if sr.aux_fb_dirty[rslot] {
+            let zero_deflake = sr.aux_fb_dirty[rslot];
+            if zero_deflake {
                 let aux_bytes = if is_hal400 { hal400::AUX_FB_BYTES } else { 0x8000 };
                 core::ptr::write_bytes(state_obj.cpu.add(state_off + aux_page), 0, aux_bytes);
                 sr.aux_fb_dirty[rslot] = false;
@@ -7208,9 +7207,7 @@ impl Queue {
                 let deflake = core::slice::from_raw_parts_mut(
                     state_obj.cpu.add(state_off), hal400::DEFLAKE_BYTES,
                 );
-                let _ = hal400::initialize_g18_deflake(
-                    deflake, cmd.render.width_px.max(1), cmd.render.height_px.max(1),
-                );
+                let _ = hal400::write_deflake_viewport(deflake, render_w, render_h, zero_deflake);
             } else if !is_m5 && !is_v26b123 {
                 let vp = core::slice::from_raw_parts_mut(
                     state_obj.cpu.add(state_off + 0x900), 0x28,
@@ -7372,7 +7369,7 @@ impl Queue {
                 let ta = core::slice::from_raw_parts_mut(ta, 0x1000);
                 let fs = core::slice::from_raw_parts_mut(fs, 0x3000);
                 if is_hal400 {
-                    hal400::encode_sksm_render_g18(ta, fs, &rargs)
+                    cmd::encode_sksm_render_m5_for(ta, fs, &rargs, true)
                 } else if is_v26b123 {
                     let ta_mode_1 = self.num_clusters >= 4 && self.num_cores > 32;
                     cmd::encode_sksm_render_v25g83_with(ta, fs, &rargs, ta_mode_1)
@@ -9707,27 +9704,21 @@ impl Queue {
         geom: PoolGeometry,
     ) -> Result {
         if sc.pool_blocks() >= geom.blocks { return Ok(()); }
-        let board = crate::chip::m5_board();
         let bytes = geom.backing_bytes()?;
-        let check_total = if self.spec.is_hal400() {
-            SksmPoolLayout::g18_with_blocks(false, 0, geom.blocks, self.num_cores)?.total
-        } else {
-            SksmPoolLayout::m5_with_blocks(board, false, 0, geom.blocks).total
-        };
-        if check_total != bytes {
+        if SksmPoolLayout::for_spec(self.spec, false, 0, geom.blocks, self.num_cores)?.total
+            != bytes
+        {
             return Err(EINVAL);
         }
         let obj = GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes as u64)?;
-        let pool = if self.spec.is_hal400() {
-            match SksmPoolLayout::g18_with_blocks(false, obj.gva, geom.blocks, self.num_cores) {
-                Ok(p) => p,
-                Err(e) => {
-                    self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
-                    return Err(e);
-                }
+        let pool = match SksmPoolLayout::for_spec(
+            self.spec, false, obj.gva, geom.blocks, self.num_cores,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
+                return Err(e);
             }
-        } else {
-            SksmPoolLayout::m5_with_blocks(board, false, obj.gva, geom.blocks)
         };
         if let Err(e) = pool.seed_tables(obj.mem()) {
             self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
@@ -9772,28 +9763,21 @@ impl Queue {
             if !sr.plan_pool_holds(&geom) {
                 m5_render_pool_fits(&geom)?;
                 let bytes = geom.backing_bytes()? as u64;
-                if self.spec.is_hal400() {
-                    let check =
-                        SksmPoolLayout::g18_with_blocks(true, 0, geom.blocks, self.num_cores)?;
-                    if check.total as u64 != bytes {
-                        return Err(EINVAL);
-                    }
+                if SksmPoolLayout::for_spec(self.spec, true, 0, geom.blocks, self.num_cores)?.total
+                    as u64
+                    != bytes
+                {
+                    return Err(EINVAL);
                 }
                 let obj = GrownObj::new_render_pool(ddev, &self.fw, &self.vm, bytes)?;
-                let pool = if self.spec.is_hal400() {
-                    match SksmPoolLayout::g18_with_blocks(
-                        true, obj.gva, geom.blocks, self.num_cores,
-                    ) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
-                            return Err(e);
-                        }
+                let pool = match SksmPoolLayout::for_spec(
+                    self.spec, true, obj.gva, geom.blocks, self.num_cores,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
+                        return Err(e);
                     }
-                } else {
-                    SksmPoolLayout::m5_with_blocks(
-                        crate::chip::m5_board(), true, obj.gva, geom.blocks,
-                    )
                 };
                 let seeded = if pool.total as u64 != bytes { Err(EINVAL) } else {
                     pool.seed_tables(obj.mem())
@@ -9844,31 +9828,24 @@ impl Queue {
         if !need { return Ok(()); }
         let (obj, pool) = if let Some(geom) = m5_geom {
             if render { m5_render_pool_fits(&geom)?; }
-            let board = crate::chip::m5_board();
             let bytes = geom.backing_bytes()? as u64;
-            let check_total = if self.spec.is_hal400() {
-                SksmPoolLayout::g18_with_blocks(render, 0, geom.blocks, self.num_cores)?.total
-                    as u64
-            } else {
-                SksmPoolLayout::m5_with_blocks(board, render, 0, geom.blocks).total as u64
-            };
-            if check_total != bytes {
+            if SksmPoolLayout::for_spec(self.spec, render, 0, geom.blocks, self.num_cores)?.total
+                as u64
+                != bytes
+            {
                 return Err(EINVAL);
             }
             let obj = if render {
                 GrownObj::new_render_pool(ddev, &self.fw, &self.vm, bytes)?
             } else { GrownObj::new_pool(ddev, &self.fw, &self.vm, bytes)? };
-            let pool = if self.spec.is_hal400() {
-                match SksmPoolLayout::g18_with_blocks(render, obj.gva, geom.blocks, self.num_cores)
-                {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
-                        return Err(e);
-                    }
+            let pool = match SksmPoolLayout::for_spec(
+                self.spec, render, obj.gva, geom.blocks, self.num_cores,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
+                    return Err(e);
                 }
-            } else {
-                SksmPoolLayout::m5_with_blocks(board, render, obj.gva, geom.blocks)
             };
             if let Err(e) = pool.seed_tables(obj.mem()) {
                 self.vm.unmap_internal_ranges(&[(obj.gva, obj.bytes)]);
