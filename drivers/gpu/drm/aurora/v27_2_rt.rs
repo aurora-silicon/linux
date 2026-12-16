@@ -1562,9 +1562,6 @@ impl Tier3Runtime {
                 }
             }
             s.render.pb_initialized = false;
-        }
-        self.render_recovery_epoch.fetch_add(1, Ordering::AcqRel);
-        {
             let mut gate = self.cursor_gate.lock();
             shim::dsb_ld();
             let raw_comp = rd32_vol(self.comp_pos_cpu as *mut u8, 0);
@@ -1577,6 +1574,8 @@ impl Tier3Runtime {
                 self.comp_slot.retired_lockless(),
                 self.render_slot.retired_lockless(),
             );
+            drop(gate);
+            self.render_recovery_epoch.fetch_add(1, Ordering::AcqRel);
         }
         self.drain_retired_ts();
     }
@@ -2489,15 +2488,18 @@ impl Tier3Runtime {
             return Err(ENOMEM);
         }
 
-        vm.ensure_tier3_render_scratch(
-            multi_cluster,
-            self.render_recovery_epoch.load(Ordering::Acquire),
-        )?;
+        let scratch_epoch =
+            vm.ensure_tier3_render_scratch(multi_cluster, &self.render_recovery_epoch)?;
 
         let mut prep = self.render_slot.prepare_with_flags(false, GFP_KERNEL)?;
         self.drain_retired_ts();
 
         let mut s = self.submit.lock();
+        // Abort advances the epoch under this lock. Reprepare outside it
+        // if the scratch we acquired belongs to the previous generation.
+        if scratch_epoch != self.render_recovery_epoch.load(Ordering::Relaxed) {
+            return Ok(Tier3Submit::Retry);
+        }
         self.reap_retired_locked(&mut s);
 
         if s.render.last_vm_uid != vm_uid

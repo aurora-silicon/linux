@@ -3324,20 +3324,24 @@ impl Vm {
     pub(crate) fn ensure_tier3_render_scratch(
         &self,
         multi_cluster: bool,
-        recovery_epoch: u64,
-    ) -> Result {
+        epoch: &AtomicU64,
+    ) -> Result<u64> {
+        let recovery_epoch = epoch.load(Ordering::Acquire);
         if self.tier3_render_epoch.load(Ordering::Acquire) == recovery_epoch {
-            return Ok(());
+            return Ok(recovery_epoch);
         }
         let mut slot = self.tier3_render_scratch.lock();
+        // Another queue may already be using this VM's scratch after recovery.
+        // Never scrub it on behalf of a generation sampled before the lock.
+        let recovery_epoch = epoch.load(Ordering::Acquire);
         if self.tier3_render_epoch.load(Ordering::Acquire) == recovery_epoch {
-            return Ok(());
+            return Ok(recovery_epoch);
         }
         if let Some(ref sc) = *slot {
             sc.mem.zero(0, sc.mem.size())?;
             self.tier3_render_epoch
                 .store(recovery_epoch, Ordering::Release);
-            return Ok(());
+            return Ok(recovery_epoch);
         }
         use crate::v27_2_rt as t3;
         let slot_bytes = t3::tier3_render_scratch_slot_bytes(multi_cluster);
@@ -3417,7 +3421,7 @@ impl Vm {
         *slot = Some(VmTier3RenderScratch { mem, multi_cluster });
         self.tier3_render_epoch
             .store(recovery_epoch, Ordering::Release);
-        Ok(())
+        Ok(recovery_epoch)
     }
 
     /// Zero all pipelined `tpc_buf` slots for this VM before answering a Tier 3
