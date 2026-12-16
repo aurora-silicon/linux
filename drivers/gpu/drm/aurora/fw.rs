@@ -104,39 +104,62 @@ macro_rules! fw_work_cb {
     };
 }
 
-pub(crate) const CL_PIPE_SCRATCH_BYTES: usize = 0x5000;
+/* Classic compute pipe: uncached WC status page vs ASC-cached (0x443) work/queue graph. */
+pub(crate) const CL_PIPE_SCRATCH_BYTES: usize = 0x4000;
 pub(crate) const CL_USER_STAMP_OFF: usize = 0x0000;
-pub(crate) const CL_FW_STAMP_OFF: usize = 0x0040;
 pub(crate) const CL_THRESHOLD_OFF: usize = 0x0080;
 pub(crate) const CL_QSTATE_OFF: usize = 0x0100;
-pub(crate) const CL_JOB_LIST_OFF: usize = 0x0180;
+pub(crate) const CL_PIPE_CACHED_BYTES: usize = 0x8000;
+pub(crate) const CL_FW_STAMP_OFF: usize = 0x0000;
+pub(crate) const CL_JOB_LIST_OFF: usize = 0x0100;
 pub(crate) const CL_RING_OFF: usize = 0x0200;
 pub(crate) const CL_NOTIFIER_OFF: usize = 0x1000;
 pub(crate) const CL_QINFO_OFF: usize = 0x2000;
+const _: () = assert!(CL_QSTATE_OFF + 0x80 <= CL_PIPE_SCRATCH_BYTES);
+const _: () = assert!(CL_RING_OFF + 256 * 8 <= CL_NOTIFIER_OFF);
+const _: () = assert!(CL_QINFO_OFF + 0x24c0 <= CL_PIPE_CACHED_BYTES);
 pub(crate) const CL_WORK_SLOTS: usize = 32;
 pub(crate) const CL_WORK_SLOT_STRIDE: usize = 0x4000;
 pub(crate) const CL_WORK_TOTAL_BYTES: usize = CL_WORK_SLOTS * CL_WORK_SLOT_STRIDE;
 
-pub(crate) const CL_R_GRAPH_BYTES: usize = 0x9000;
+/* Classic render pipe: uncached WC status/TA-notifier page vs ASC-cached (0x443) graph. */
+pub(crate) const CL_R_GRAPH_BYTES: usize = 0x4000;
 pub(crate) const CL_R_TA_USER_STAMP_OFF: usize = 0x0000;
 pub(crate) const CL_R_FS_USER_STAMP_OFF: usize = 0x0040;
 pub(crate) const CL_R_TA_FW_STAMP_OFF: usize = 0x0080;
-pub(crate) const CL_R_FS_FW_STAMP_OFF: usize = 0x00c0;
 pub(crate) const CL_R_THRESHOLD_OFF: usize = 0x0100;
 pub(crate) const CL_R_TA_QSTATE_OFF: usize = 0x0140;
 pub(crate) const CL_R_FS_QSTATE_OFF: usize = 0x01c0;
-pub(crate) const CL_R_TA_JOB_LIST_OFF: usize = 0x0240;
-pub(crate) const CL_R_FS_JOB_LIST_OFF: usize = 0x0280;
-pub(crate) const CL_R_TA_RING_OFF: usize = 0x1000;
-pub(crate) const CL_R_FS_RING_OFF: usize = 0x1800;
 pub(crate) const CL_R_TA_NOTIFIER_OFF: usize = 0x2000;
-pub(crate) const CL_R_FS_NOTIFIER_OFF: usize = 0x3000;
-pub(crate) const CL_R_TA_QINFO_OFF: usize = 0x4000;
-pub(crate) const CL_R_FS_QINFO_OFF: usize = 0x6800;
+pub(crate) const CL_R_CACHED_BYTES: usize = 0x8000;
+pub(crate) const CL_R_FS_FW_STAMP_OFF: usize = 0x0000;
+pub(crate) const CL_R_TA_JOB_LIST_OFF: usize = 0x0100;
+pub(crate) const CL_R_FS_JOB_LIST_OFF: usize = 0x0180;
+pub(crate) const CL_R_TA_RING_OFF: usize = 0x0800;
+pub(crate) const CL_R_FS_RING_OFF: usize = 0x1000;
+pub(crate) const CL_R_FS_NOTIFIER_OFF: usize = 0x2000;
+pub(crate) const CL_R_TA_QINFO_OFF: usize = 0x3000;
+pub(crate) const CL_R_FS_QINFO_OFF: usize = 0x5800;
+const _: () = assert!(CL_R_TA_NOTIFIER_OFF + 0x1000 <= CL_R_GRAPH_BYTES);
+const _: () = assert!(CL_R_FS_RING_OFF + 256 * 8 <= CL_R_FS_NOTIFIER_OFF);
+const _: () = assert!(CL_R_TA_QINFO_OFF + 0x24c0 <= CL_R_FS_QINFO_OFF);
+const _: () = assert!(CL_R_FS_QINFO_OFF + 0x24c0 <= CL_R_CACHED_BYTES);
 pub(crate) const CL_R_WORK_BASE_GVA: u64 = 0x70_0200_0000;
 pub(crate) const CL_R_WORK_SLOT_STRIDE: usize = 0x8000;
 pub(crate) const CL_R_WORK_TOTAL_BYTES: usize =
     crate::vm::CLASSIC_RENDER_SLOTS * CL_R_WORK_SLOT_STRIDE;
+
+pub(crate) const CLASSIC_ACTIVITY_PAGE: usize = 0x2c000 / PAGE_SIZE;
+
+#[inline]
+pub(crate) const fn classic_priv_cluster_pte(page: usize) -> u64 {
+    if page == CLASSIC_ACTIVITY_PAGE { PTE_FW_CACHED_RW } else { PTE_FW_SHARED_RW }
+}
+
+#[inline]
+pub(crate) const fn classic_boot_reg_pte(page: usize) -> u64 {
+    if page == 0 { PTE_FW_CACHED_RW } else { PTE_FW_SHARED_RW }
+}
 
 pub(crate) const CLASSIC_DRAIN_POLL_US: i64 = 250;
 
@@ -144,6 +167,7 @@ pub(crate) struct ClassicCompPipe {
     pub(crate) qid: u32,
     pub(crate) event_id: u32,
     pub(crate) fw_scratch: FwObj,
+    pub(crate) fw_cached: FwObj,
     pub(crate) work_obj: FwObj,
     pub(crate) work_gva: u64,
     pub(crate) head: u32,
@@ -159,6 +183,7 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) ta_event_id: u32,
     pub(crate) fs_event_id: u32,
     pub(crate) rgraph: FwObj,
+    pub(crate) rgraph_cached: FwObj,
     pub(crate) rwork: FwObj,
     pub(crate) rwork_gva: u64,
     pub(crate) ta_head: u32,
@@ -166,6 +191,7 @@ pub(crate) struct ClassicRenderPipe {
     pub(crate) submitted: u64,
     pub(crate) stamp_base: u64,
     pub(crate) last_target: u32,
+    pub(crate) last_clustered_ta_target: u32,
     pub(crate) last_rgen: u64,
     pub(crate) slot_target: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
     pub(crate) slot_ta_head: [u32; crate::vm::CLASSIC_RENDER_SLOTS],
@@ -267,6 +293,135 @@ const _: () = {
     assert!(sksm_render_pair_qids(SKSM_RENDER_GRAPH_SLOTS as u32 - 1).1 < MAX_QIDS);
     assert!(SKSM_COMP_GRAPH_SLOTS <= 32 && SKSM_RENDER_GRAPH_SLOTS <= 32);
 };
+
+#[inline]
+pub(crate) const fn sksm_idle_render_freelist_release(spec: &ChipSpec) -> bool {
+    spec.is_j813_forms()
+}
+
+#[inline]
+pub(crate) const fn is_sksm_render_qid(qid: u32) -> bool {
+    qid < SKSM_COMP_QID_BASE
+        || (qid >= SKSM_COMP_QID_BASE + SKSM_COMP_GRAPH_SLOTS as u32
+            && qid
+                < SKSM_COMP_QID_BASE
+                    + SKSM_COMP_GRAPH_SLOTS as u32
+                    + 2 * (SKSM_RENDER_GRAPH_SLOTS as u32 - SKSM_LOW_RENDER_PAIRS))
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IdleFlEntry {
+    pub(crate) ta_qid: u32,
+    pub(crate) fs_qid: u32,
+    pub(crate) fl_gen: u64,
+    pub(crate) fl_slot: u32,
+    pub(crate) ta_prod: u32,
+    pub(crate) fs_prod: u32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IdleFlSlot {
+    Inactive,
+    Armed(IdleFlEntry),
+    Queued(IdleFlEntry),
+    Posting,
+    Posted { posted_seq: u64 },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IdleFlClaim {
+    StillActive,
+    WaitPosting,
+    Released(u64),
+}
+
+pub(crate) struct IdleFlTable {
+    slots: [IdleFlSlot; SKSM_RENDER_GRAPH_SLOTS],
+}
+
+impl IdleFlTable {
+    pub(crate) const fn new() -> Self {
+        Self { slots: [IdleFlSlot::Inactive; SKSM_RENDER_GRAPH_SLOTS] }
+    }
+
+    pub(crate) fn arm(&mut self, slot_id: u32, entry: IdleFlEntry) {
+        let idx = slot_id as usize;
+        if idx < SKSM_RENDER_GRAPH_SLOTS && entry.fl_gen != 0 {
+            self.slots[idx] = IdleFlSlot::Armed(entry);
+        }
+    }
+
+    pub(crate) fn queue_armed_if(&mut self, mut is_idle: impl FnMut(u32) -> bool) -> bool {
+        let mut queued = false;
+        for slot in &mut self.slots {
+            if let IdleFlSlot::Armed(entry) = *slot {
+                if is_idle(entry.fs_qid) {
+                    *slot = IdleFlSlot::Queued(entry);
+                    queued = true;
+                }
+            }
+        }
+        queued
+    }
+
+    pub(crate) fn begin_next_queued(&mut self) -> Option<(u32, IdleFlEntry)> {
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if let IdleFlSlot::Queued(entry) = *slot {
+                *slot = IdleFlSlot::Posting;
+                return Some((idx as u32, entry));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn finish_posting(&mut self, slot_id: u32, posted: Option<u64>) {
+        let idx = slot_id as usize;
+        if idx < SKSM_RENDER_GRAPH_SLOTS && matches!(self.slots[idx], IdleFlSlot::Posting) {
+            self.slots[idx] = match posted {
+                Some(posted_seq) => IdleFlSlot::Posted { posted_seq },
+                None => IdleFlSlot::Inactive,
+            };
+        }
+    }
+
+    pub(crate) fn claim_fast(&mut self, slot_id: u32) -> IdleFlClaim {
+        let idx = slot_id as usize;
+        if idx >= SKSM_RENDER_GRAPH_SLOTS {
+            return IdleFlClaim::StillActive;
+        }
+        match self.slots[idx] {
+            IdleFlSlot::Posting => IdleFlClaim::WaitPosting,
+            IdleFlSlot::Posted { posted_seq } => {
+                self.slots[idx] = IdleFlSlot::Inactive;
+                IdleFlClaim::Released(posted_seq)
+            }
+            IdleFlSlot::Inactive | IdleFlSlot::Armed(_) | IdleFlSlot::Queued(_) => {
+                self.slots[idx] = IdleFlSlot::Inactive;
+                IdleFlClaim::StillActive
+            }
+        }
+    }
+
+    pub(crate) fn clear_slot(&mut self, slot_id: u32) {
+        let idx = slot_id as usize;
+        if idx < SKSM_RENDER_GRAPH_SLOTS {
+            self.slots[idx] = IdleFlSlot::Inactive;
+        }
+    }
+
+    pub(crate) fn clear_all(&mut self) {
+        self.slots = [IdleFlSlot::Inactive; SKSM_RENDER_GRAPH_SLOTS];
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.slots.iter().any(|s| matches!(s, IdleFlSlot::Queued(_) | IdleFlSlot::Posting))
+    }
+
+    #[cfg(CONFIG_KUNIT = "y")]
+    pub(crate) fn slot(&self, slot_id: u32) -> IdleFlSlot {
+        self.slots[slot_id as usize]
+    }
+}
 
 pub(crate) const fn render_checkout_slot(in_use: u32, warm: u32, pooled: u32) -> Option<u32> {
     let free = !in_use & (u32::MAX >> (u32::BITS - SKSM_RENDER_GRAPH_SLOTS as u32));
@@ -1362,6 +1517,7 @@ impl Drop for RingRoom<'_> {
 
 pub(crate) struct ClassicPower {
     gov: Governor,
+    clpc_busy: power::ClpcBusyShare,
     effective: u32,
     ready: bool,
 }
@@ -1927,11 +2083,29 @@ impl FwPool {
         })
     }
 
+    pub(crate) fn alloc_raw_with(
+        self: &Arc<Self>, req_size: usize, wc: bool, sync: bool,
+        attr_for: impl FnMut(usize) -> u64,
+    ) -> Result<FwObj> {
+        self.alloc_raw_inner(req_size, wc, None, sync, |u, r, p| {
+            u.map_kernel_fw_pages_with(r, p, attr_for)
+        })
+    }
+
     pub(crate) fn alloc_raw_wc_with(
         self: &Arc<Self>, req_size: usize, family: CachedFamily, sync: bool,
         attr_for: impl FnMut(usize) -> u64,
     ) -> Result<FwObj> {
         self.alloc_raw_inner(req_size, true, Some(family), sync, |u, r, p| {
+            u.map_kernel_fw_pages_with(r, p, attr_for)
+        })
+    }
+
+    pub(crate) fn alloc_raw_wb_with(
+        self: &Arc<Self>, req_size: usize, family: CachedFamily, sync: bool,
+        attr_for: impl FnMut(usize) -> u64,
+    ) -> Result<FwObj> {
+        self.alloc_raw_inner(req_size, false, Some(family), sync, |u, r, p| {
             u.map_kernel_fw_pages_with(r, p, attr_for)
         })
     }
@@ -2054,7 +2228,13 @@ impl ActiveSlotMask {
         }
     }
 
-    #[cfg(CONFIG_KUNIT)]
+    #[inline]
+    pub(crate) fn is_set(&self, slot: u32) -> bool {
+        let idx = slot as usize;
+        idx < MAX_QIDS as usize
+            && (self.words[idx / 64].load(Ordering::Acquire) & (1u64 << (idx % 64))) != 0
+    }
+
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.words.iter().all(|w| w.load(Ordering::Acquire) == 0)
@@ -2215,6 +2395,7 @@ fw_work_cb! {
     sksm_event_work_cb => |fw| {
         fw.post_channel_error_acks();
         fw.run_sksm_tvb_grow();
+        fw.run_idle_fl_releases();
         fw.reclaim_quarantined_sksm();
     };
     channel_ack_work_cb => |fw| { fw.post_channel_error_acks(); fw.reclaim_quarantined_sksm(); };
@@ -3351,6 +3532,10 @@ pub(crate) struct Firmware {
     channel_acks: SpinLockIrq<ChannelAcks>,
     #[pin]
     channel_ack_post: Mutex<()>,
+    #[pin]
+    idle_fl: SpinLockIrq<IdleFlTable>,
+    #[pin]
+    idle_fl_post: Mutex<()>,
     event7_logged: AtomicBool,
     #[pin]
     slots: SpinLockIrq<[Option<SlotEntry>; MAX_QIDS as usize]>,
@@ -3560,7 +3745,10 @@ impl Firmware {
                 progress_watchdog: AtomicU64::new(0), wedged_work: AtomicU64::new(0),
                 wedge_target <- new_mutex!(None),
                 classic_power <- new_spinlock_irq!(ClassicPower {
-                    gov: Governor::new(power::FLOOR), effective: 1, ready: false,
+                    gov: Governor::new(power::FLOOR),
+                    clpc_busy: power::ClpcBusyShare::new(),
+                    effective: 1,
+                    ready: false,
                 }),
                 classic_power_work: AtomicU64::new(0), classic_scrub_work: AtomicU64::new(0),
                 classic_waiter_work: AtomicU64::new(0),
@@ -3658,6 +3846,8 @@ impl Firmware {
                     overflow: [0; MAX_QIDS as usize], consumed_at: 0, next_report_s: 0,
                 }),
                 channel_ack_post <- new_mutex!(()),
+                idle_fl <- new_spinlock_irq!(IdleFlTable::new()),
+                idle_fl_post <- new_mutex!(()),
                 event7_logged: AtomicBool::new(false),
                 slots <- new_spinlock_irq!([const { None }; MAX_QIDS as usize]),
                 active_slots: ActiveSlotMask::new(),
@@ -3733,7 +3923,9 @@ impl Firmware {
         let fwctl = wc(0x4000, PTE_FW_SHARED_RW)?;
         let log_buf = wc(initdata::CLASSIC_LOG_BUF_SIZE, PTE_FW_SHARED_RW)?;
         let bundle = wc(0x8000, PTE_FW_CACHED_RW)?;
-        let priv_cluster = wc(initdata::CLASSIC_PRIV_CLUSTER_SIZE, PTE_FW_SHARED_RW)?;
+        let priv_cluster = self.pool.alloc_raw_with(
+            initdata::CLASSIC_PRIV_CLUSTER_SIZE, true, true, classic_priv_cluster_pte,
+        )?;
         let hwdata_b = wc(cl.power_alloc_bytes, PTE_FW_SHARED_RW)?;
         let policy = wc(0x4000, PTE_FW_SHARED_RW)?;
         let lower_uma = wc(0x8000, PTE_GPU_FW_SHARED_RW)?;
@@ -4228,6 +4420,7 @@ impl Firmware {
         {
             let mut p = self.classic_power.lock();
             p.gov = Governor::new(top);
+            p.clpc_busy.clear_active();
             p.ready = true;
         }
         if allow_idle {
@@ -4263,46 +4456,51 @@ impl Firmware {
     }
 
     fn register_classic_context(&self, is_g15s: bool) -> Result {
-        let reg = self.pool.alloc_raw_wc(0x10000, PTE_FW_SHARED_RW, true)?;
+        // Page 0 holds the device-lifetime ASC-cached sched_ctx (0x443, WB); pages 1..4 stay
+        // uncached (0x44b) for the one-shot registration queue and boot poll.
+        let reg = self.pool.alloc_raw_with(0x10000, false, true, classic_boot_reg_pte)?;
         let base_va = reg.gpu_va;
         let sched_ctx_va = base_va;
-        let qstate_va = base_va + 0x0100;
-        let job_list_va = base_va + 0x0200;
-        let zero_va = base_va + 0x0300;
-        let barrier_va = base_va + 0x0400;
-        let ring_va = base_va + 0x0800;
-        let qinfo_va = base_va + 0x2000;
+        let qstate_va = base_va + 0x4100;
+        let job_list_va = base_va + 0x4200;
+        let zero_va = base_va + 0x4300;
+        let barrier_va = base_va + 0x4400;
+        let ring_va = base_va + 0x4800;
+        let qinfo_va = base_va + 0x6000;
         // SAFETY: `reg.cpu` is a 64 KiB coherent DMA allocation.
         unsafe {
             let buf = core::slice::from_raw_parts_mut(reg.cpu, 0x10000);
             buf.fill(0);
             crate::cmd::encode_classic_sched_ctx(&mut buf[0x0000..0x0038]);
-            put_u32(buf, 0x0100 + 0x50, 256); /* qstate.CAP */
-            put_u64(buf, 0x0200 + 0x08, job_list_va); /* job_list.SELF */
-            put_u32(buf, 0x0400, 4); /* BARRIER op */
-            put_u64(buf, 0x0400 + 0x04, zero_va);
-            put_u64(buf, 0x0400 + 0x0c, zero_va);
-            put_u32(buf, 0x0400 + 0x20, 0x80);
-            put_u64(buf, 0x0800, barrier_va); /* ring[0] */
+            put_u32(buf, 0x4100 + 0x50, 256); /* qstate.CAP */
+            put_u64(buf, 0x4200 + 0x08, job_list_va); /* job_list.SELF */
+            put_u32(buf, 0x4400, 4); /* BARRIER op */
+            put_u64(buf, 0x4400 + 0x04, zero_va);
+            put_u64(buf, 0x4400 + 0x0c, zero_va);
+            put_u32(buf, 0x4400 + 0x20, 0x80);
+            put_u64(buf, 0x4800, barrier_va); /* ring[0] */
             crate::cmd::encode_classic_qinfo(
-                &mut buf[0x2000..0x2000 + 0x24c0], is_g15s, qstate_va, ring_va, job_list_va,
+                &mut buf[0x6000..0x6000 + 0x24c0], is_g15s, qstate_va, ring_va, job_list_va,
                 qinfo_va, sched_ctx_va,
             );
         }
         reg.clean_all();
         // SAFETY: `reg.cpu` is valid; publish qstate.WRITE = 1 after ring[0].
         unsafe {
-            core::ptr::write_volatile(reg.cpu.add(0x0100 + 0x40).cast::<u32>(), 1u32.to_le());
+            core::ptr::write_volatile(reg.cpu.add(0x4100 + 0x40).cast::<u32>(), 1u32.to_le());
         }
-        reg.clean_range(0x0100, 0x60);
+        reg.clean_range(0x4100, 0x60);
         let mut room = self.reserve_room(SubmitRing::Classic(0), 1)?;
         self.submit_classic_work(&mut room, qinfo_va, 1, 0, true)?;
         let mut ctx_word = 0u32;
         self.poll_boot(2000, 1000, || {
             self.drain_events_hardirq();
-            shim::flush_inval_range(reg.cpu, 0x200);
-            // SAFETY: `reg.cpu` covers sched_ctx (+0x0000) and qstate (+0x0100).
-            let (ctx, qread) = unsafe { (rd_u32(reg.cpu), rd_u32(reg.cpu.add(0x0130))) };
+            shim::flush_inval_range(reg.cpu, 0x40);
+            // SAFETY: `reg.cpu` covers sched_ctx (+0x0000) and qstate (+0x4100).
+            let (ctx, qread) = unsafe {
+                shim::flush_inval_range(reg.cpu.add(0x4100), 0x60);
+                (rd_u32(reg.cpu), rd_u32(reg.cpu.add(0x4130)))
+            };
             ctx_word = ctx;
             (ctx & 0xff) != 0xff && ((ctx >> 8) & 0xff) != 0xff
                 && ((ctx >> 16) & 0xff) == 4 && qread == 1
@@ -4674,6 +4872,33 @@ impl Firmware {
         false
     }
 
+    #[inline]
+    fn any_render_in_flight_locked(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize]) -> bool {
+        for idx in self.active_slots.snapshot().iter() {
+            if !is_sksm_render_qid(idx as u32) {
+                continue;
+            }
+            let Some(ent) = slots[idx].as_ref() else {
+                self.active_slots.clear(idx as u32);
+                continue;
+            };
+            if ent.slot.in_flight() > 0 {
+                return true;
+            }
+            self.clear_slot_if_idle(idx as u32, &ent.slot);
+        }
+        false
+    }
+
+    #[inline]
+    fn maybe_queue_idle_fl_locked(&self, slots: &[Option<SlotEntry>; MAX_QIDS as usize]) -> bool {
+        if !sksm_idle_render_freelist_release(self.spec) || self.any_render_in_flight_locked(slots)
+        {
+            return false;
+        }
+        let queued = self.idle_fl.lock().queue_armed_if(|q| !self.active_slots.is_set(q));
+        queued
+    }
     fn retire_ready_sksm_slots_locked(&self, skip_mask: u128) {
         const_assert!(MAX_QIDS <= u128::BITS);
         let active = self.active_slots.snapshot_without_u128(skip_mask);
@@ -4700,6 +4925,7 @@ impl Firmware {
         let gpu_ts = shim::timer_counter();
         let now_ns = crate::fence::now_ns();
         let slots = self.slots.lock();
+        let mut render_retired = false;
         let mut retired = 0u32;
         for idx in self.active_slots.snapshot_without_u128(skip_mask).iter() {
             let Some(ent) = slots[idx].as_ref() else {
@@ -4715,17 +4941,21 @@ impl Firmware {
                 & 0x00ff_ffff;
             if delta == 0 || delta >= 0x0080_0000 { continue; }
             let asid = ent.asid;
-            retired += ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
-                    self.feed.note(asid, start, end, now_ns);
-                });
+            let r = ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
+                self.feed.note(asid, start, end, now_ns);
+            });
+            retired += r;
+            if r != 0 && is_sksm_render_qid(idx as u32) { render_retired = true; }
             if ent.slot.in_flight() == 0 {
                 self.clear_slot_if_idle(idx as u32, &ent.slot);
             }
         }
         let drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
+        let queue_idle_fl = render_retired && self.maybe_queue_idle_fl_locked(&slots);
         drop(slots);
         if drained { self.maybe_clear_pmp_gpu_busy(); }
         if retired != 0 { self.note_m5_busy(); }
+        if queue_idle_fl { queue_work(&self.sksm_event_work); }
     }
 
     fn drain_event_ring_hardirq(&self, is_secondary: bool) { {
@@ -5372,9 +5602,9 @@ impl Firmware {
         })
     }
 
-    fn sksm_devctl_try_post(
+    fn sksm_devctl_publish_ring(
         &self, asserts_power: bool, fill: impl FnOnce(&mut [u8]) -> Result,
-    ) -> Result<(u32, u64)> {
+    ) -> Result<(u32, u64, RtkGuard<'_>)> {
         if !self.is_healthy() { return Err(EIO); }
         let Some(rtk) = self.acquire_rtk_pri() else { return Err(ENODEV); };
         let (ctrl_st, ring) = {
@@ -5383,7 +5613,7 @@ impl Firmware {
             (owned.data.pri_ctrl_state, owned.data.pri_devctl_ring)
         };
         if ctrl_st.is_null() || ring.is_null() { return Err(ENODEV); }
-        let next = {
+        let (next, posted) = {
             let mut tx = self.sksm_tx.lock();
             let prod = tx.devctl_prod & 0xff;
             shim::flush_inval_range(ctrl_st.cast::<u8>(), core::mem::size_of::<FwRingState>());
@@ -5408,9 +5638,16 @@ impl Firmware {
             }
             (next, posted)
         };
+        Ok((next, posted, rtk))
+    }
+
+    fn sksm_devctl_try_post(
+        &self, asserts_power: bool, fill: impl FnOnce(&mut [u8]) -> Result,
+    ) -> Result<(u32, u64)> {
+        let (next, posted, rtk) = self.sksm_devctl_publish_ring(asserts_power, fill)?;
         // SAFETY: `rtk.ptr` is kept live by `RtkGuard` until after this call returns.
         unsafe { rtkit_send(rtk.ptr, regs::EP_DOORBELL, CLASSIC_DEVCTL_DB) }?;
-        Ok(next)
+        Ok((next, posted))
     }
 
     fn sksm_devctl_post_waiting(
@@ -5631,6 +5868,8 @@ impl Firmware {
         });
         let drained = (self.spec.is_classic() || retired != 0)
             && !self.any_active_in_flight_locked(&slots);
+        let queue_idle_fl =
+            retired != 0 && is_sksm_render_qid(ev) && self.maybe_queue_idle_fl_locked(&slots);
         drop(slots);
         if self.spec.is_classic() && retired != 0 {
             self.classic_wake_next_waiter();
@@ -5639,6 +5878,7 @@ impl Firmware {
             if self.spec.is_classic() { self.classic_power_drained(); }
             self.maybe_clear_pmp_gpu_busy();
         }
+        if queue_idle_fl { queue_work(&self.sksm_event_work); }
         self.note_m5_busy();
         retired
     }
@@ -5670,31 +5910,69 @@ impl Firmware {
         }
     }
 
+    fn apply_classic_clpc_busy(&self, action: Option<power::ClpcBusyAction>) {
+        let Some(action) = action else { return; };
+        if self.clpc_raw.load(Ordering::Relaxed) == 0 { return; }
+        self.clpc_poking.fetch_add(1, Ordering::SeqCst);
+        let raw = self.clpc_raw.load(Ordering::SeqCst) as usize as *mut shim::ClpcCtx;
+        if !raw.is_null() {
+            match action {
+                power::ClpcBusyAction::Set(permille) => shim::clpc_set_busy(raw, permille),
+                power::ClpcBusyAction::Clear => shim::clpc_clear_busy(raw),
+            }
+        }
+        self.clpc_poking.fetch_sub(1, Ordering::Release);
+    }
+
     pub(crate) fn classic_power_service(&self, publishing: bool) {
         let now = self.power_now();
         if publishing && now < self.classic_power_steady.load(Ordering::Acquire) { return; }
-        let mut p = self.classic_power.lock();
-        if !p.ready { return; }
-        let limit = p.gov.top;
-        let busy = p.gov.is_busy();
-        let target = p.gov.govern(now, limit, busy);
-        if target != p.effective {
-            self.classic_publish_pstate(target);
-            p.effective = target;
-        }
-        if publishing { p.gov.busy(now); }
-        self.arm_classic_power(p.gov.next_check(now, limit));
-        self.classic_power_steady.store(p.gov.steady_until(limit).unwrap_or(0), Ordering::Release);
+        let (next, clpc_action) = {
+            let mut p = self.classic_power.lock();
+            if !p.ready { return; }
+            let limit = p.gov.top;
+            let busy = p.gov.is_busy();
+            let target = p.gov.govern(now, limit, busy);
+            if target != p.effective {
+                self.classic_publish_pstate(target);
+                p.effective = target;
+            }
+            let clpc_action = if publishing {
+                p.gov.busy(now);
+                p.clpc_busy.on_publish(now)
+            } else {
+                p.clpc_busy.on_service(now, busy)
+            };
+            let next = power::classic_next_check(
+                p.gov.next_check(now, limit),
+                p.clpc_busy.next_check(now),
+            );
+            let steady = p.gov.steady_until(limit)
+                .zip(p.clpc_busy.steady_until())
+                .map(|(a, b)| a.min(b))
+                .unwrap_or(0);
+            self.classic_power_steady.store(steady, Ordering::Release);
+            (next, clpc_action)
+        };
+        self.apply_classic_clpc_busy(clpc_action);
+        self.arm_classic_power(next);
     }
 
     fn classic_power_drained(&self) {
         let now = self.power_now();
-        let mut p = self.classic_power.lock();
-        if !p.ready { return; }
-        p.gov.idle(now);
-        self.classic_power_steady.store(0, Ordering::Release);
-        let next = p.gov.next_check(now, p.gov.top);
-        drop(p);
+        let (next, clpc_action) = {
+            let mut p = self.classic_power.lock();
+            if !p.ready { return; }
+            p.gov.idle(now);
+            let clpc_action = p.clpc_busy.on_drain(now);
+            self.classic_power_steady.store(0, Ordering::Release);
+            let next = power::classic_next_check(
+                p.gov.next_check(now, p.gov.top),
+                p.clpc_busy.next_check(now),
+            );
+            (next, clpc_action)
+        };
+        self.apply_classic_clpc_busy(clpc_action);
         self.arm_classic_power(next);
     }
 
@@ -6719,10 +6997,48 @@ impl Firmware {
         Ok(obj)
     }
 
+    fn alloc_cached_wb_nosync(
+        &self, size: usize, family: CachedFamily, lower_gva: Option<u64>,
+        attr_for: impl FnMut(usize) -> u64,
+    ) -> Result<FwObj> {
+        if !self.pool.try_reserve_cached(family, size) {
+            self.pool.inner.lock().stats.allocated(family, false);
+            return match lower_gva {
+                Some(va) => self.alloc_fw_obj_with_lower_nosync(size, va),
+                None => self.alloc_fw_obj_nosync(size, false),
+            };
+        }
+        let mut obj = self.pool.alloc_raw_wb_with(size, family, false, attr_for)
+            .inspect_err(|_| self.pool.unreserve_cached(family, size))?;
+        if let Some(va) = lower_gva {
+            if let Err(e) = self.uat.map_lower_fw_pages(va, &obj.pages, PTE_GPU_FW_SHARED_RW) {
+                obj.cached = None;
+                drop(obj);
+                self.pool.unreserve_cached(family, size);
+                return Err(e);
+            }
+            obj.lower_va = va;
+        }
+        self.pool.inner.lock().stats.allocated(family, true);
+        Ok(obj)
+    }
+
     pub(crate) fn alloc_fw_obj_wc_fw_cached_nosync(&self, size: usize) -> Result<FwObj> {
         self.alloc_cached_wc_nosync(size, CachedFamily::Descriptor, None, |_| {
             FW_OBJ_WC_FW_CACHED_PTE
         })
+    }
+
+    pub(crate) fn alloc_fw_obj_wb_fw_cached_nosync(&self, size: usize) -> Result<FwObj> {
+        self.alloc_cached_wb_nosync(size, CachedFamily::Descriptor, None, |_| PTE_FW_CACHED_RW)
+    }
+
+    pub(crate) fn alloc_fw_obj_with_lower_wb_fw_cached_nosync(
+        &self, size: usize, lower_gva: u64,
+    ) -> Result<FwObj> {
+        self.alloc_cached_wb_nosync(
+            size, CachedFamily::Descriptor, Some(lower_gva), |_| PTE_FW_CACHED_RW,
+        )
     }
 
     pub(crate) fn alloc_sksm_context_page_nosync(&self) -> Result<FwObj> {
@@ -6730,7 +7046,8 @@ impl Firmware {
             return self.alloc_fw_obj_wc_nosync(SKSM_CTX_SIZE, false);
         }
         let witnessed = self.sksm_control_witnessed();
-        if let Some(entry) = self.pool.inner.lock().take_ctx(witnessed) {
+        let entry = self.pool.inner.lock().take_ctx(witnessed);
+        if let Some(entry) = entry {
             return Ok(self.pool.reuse(entry));
         }
         self.alloc_cached_wc_nosync(SKSM_CTX_SIZE, CachedFamily::Context, None, |pg| {
@@ -6744,7 +7061,8 @@ impl Firmware {
             return self.alloc_fw_obj_wc_nosync(size, false);
         }
         let (witnessed, released) = self.control_progress();
-        if let Some(entry) = self.pool.inner.lock().take_qrec(witnessed, released) {
+        let entry = self.pool.inner.lock().take_qrec(witnessed, released);
+        if let Some(entry) = entry {
             return Ok(self.pool.reuse(entry));
         }
         self.alloc_cached_wc_nosync(size, CachedFamily::Qrec, None, |pg| {
@@ -6901,6 +7219,140 @@ impl Firmware {
             fsleep(Delta::from_micros(50));
         }
         false
+    }
+
+    pub(crate) fn wait_sksm_devctl_seq_consumed(&self, posted_seq: u64) -> bool {
+        /* Normal wakeup is IRQ-driven via `self.progress.notify()` from
+         * `finish_event_pass_hardirq()`, `fail_stop_with()`, or `shutdown()`;
+         * the 200 ms deadline and 10 ms progress slice are a hang guard only. */
+        const HANG_GUARD_NS: u64 = 200_000_000;
+        const PROGRESS_SLICE_NS: u64 = 10_000_000;
+        if !self.is_healthy() { return false; }
+        if self.sksm_control_witnessed() >= posted_seq { return true; }
+        let deadline = shim::timer_ns().saturating_add(HANG_GUARD_NS);
+        loop {
+            let seen = self.progress.observe();
+            if !self.is_healthy() { return false; }
+            if self.sksm_control_witnessed() >= posted_seq { return true; }
+            let left_ns = deadline.saturating_sub(shim::timer_ns());
+            if left_ns == 0 { return false; }
+            let slice_ns = left_ns.min(PROGRESS_SLICE_NS);
+            let slice_ms = slice_ns.div_ceil(1_000_000).max(1) as u32;
+            match self.progress.wait(seen, slice_ns) {
+                Ok(None) => continue,
+                Ok(Some(fence)) => {
+                    let _ = shim::fence_wait_uninterruptible(fence.raw(), slice_ms);
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+
+    pub(crate) fn arm_idle_fl_slot(&self, slot_id: u32, entry: IdleFlEntry) {
+        if sksm_idle_render_freelist_release(self.spec) {
+            self.idle_fl.lock().arm(slot_id, entry);
+        }
+    }
+
+    pub(crate) fn claim_idle_fl_slot(&self, slot_id: u32) -> Option<u64> {
+        if !sksm_idle_render_freelist_release(self.spec) {
+            return None;
+        }
+        let claim = self.idle_fl.lock().claim_fast(slot_id);
+        match claim {
+            IdleFlClaim::StillActive => return None,
+            IdleFlClaim::Released(posted_seq) => return Some(posted_seq),
+            IdleFlClaim::WaitPosting => {}
+        }
+        let _post = self.idle_fl_post.lock();
+        let claim = self.idle_fl.lock().claim_fast(slot_id);
+        match claim {
+            IdleFlClaim::Released(posted_seq) => Some(posted_seq),
+            IdleFlClaim::StillActive | IdleFlClaim::WaitPosting => None,
+        }
+    }
+
+    pub(crate) fn clear_idle_fl_slot(&self, slot_id: u32) {
+        if !sksm_idle_render_freelist_release(self.spec) {
+            return;
+        }
+        let claim = self.idle_fl.lock().claim_fast(slot_id);
+        if claim == IdleFlClaim::WaitPosting {
+            let _post = self.idle_fl_post.lock();
+            self.idle_fl.lock().clear_slot(slot_id);
+        }
+    }
+
+    pub(crate) fn clear_idle_fl_slots(&self) {
+        self.idle_fl.lock().clear_all();
+    }
+
+    fn sksm_render_queues_consumed(
+        &self, ta_qid: u32, fs_qid: u32, ta_prod: u32, fs_prod: u32,
+    ) -> bool {
+        if ta_qid >= MAX_QIDS || fs_qid >= MAX_QIDS {
+            return false;
+        }
+        let ta_pb = load_ptr::<u8>(&self.sksm_pblock_cpu[ta_qid as usize]);
+        let fs_pb = load_ptr::<u8>(&self.sksm_pblock_cpu[fs_qid as usize]);
+        if ta_pb.is_null() || fs_pb.is_null() {
+            return false;
+        }
+        shim::dsb_ld();
+        // SAFETY: `sksm_pblock_cpu[qid]` points to the live 0x80-byte WC
+        // `PointerBlock` owned by the render graph, kept alive across
+        // `Posting` because `clear_idle_fl_slot` waits for `idle_fl_post`.
+        unsafe {
+            let d_ta = u32::from_le(core::ptr::read_volatile(ta_pb.cast::<u32>()));
+            let r_ta = u32::from_le(core::ptr::read_volatile(ta_pb.add(0x30).cast::<u32>()));
+            let d_fs = u32::from_le(core::ptr::read_volatile(fs_pb.cast::<u32>()));
+            let r_fs = u32::from_le(core::ptr::read_volatile(fs_pb.add(0x30).cast::<u32>()));
+            d_ta == ta_prod && r_ta == ta_prod && d_fs == fs_prod && r_fs == fs_prod
+        }
+    }
+
+    fn run_idle_fl_releases(&self) {
+        if !sksm_idle_render_freelist_release(self.spec)
+            || !self.is_healthy()
+            || self.sksm_parked.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let _post = self.idle_fl_post.lock();
+        loop {
+            if !self.is_healthy() || self.sksm_parked.load(Ordering::Acquire) { break; }
+            let next = self.idle_fl.lock().begin_next_queued();
+            let Some((slot_id, entry)) = next else { break; };
+            let ready = !self.active_slots.is_set(entry.fs_qid)
+                && self.sksm_render_queues_consumed(
+                    entry.ta_qid, entry.fs_qid, entry.ta_prod, entry.fs_prod,
+                )
+                && !self.active_slots.is_set(entry.fs_qid);
+            let posted = if ready {
+                match self.sksm_devctl_publish_ring(false, |r| {
+                    put_u32(r, 0x00, abi::DEVCTL_FREELIST_RELEASE);
+                    put_u64(r, 0x04, entry.fl_gen);
+                    put_u32(r, 0x0c, entry.fl_slot);
+                    Ok(())
+                }) {
+                    Ok((_, seq, rtk)) => {
+                        /* Once published into the device control ring, keep
+                         * `Posted { posted_seq: seq }` even if the doorbell
+                         * send fails so the slot never rolls back to
+                         * `Inactive` after advancing `producer`. */
+                        // SAFETY: `rtk.ptr` is kept live by `RtkGuard` until after this call.
+                        let _ = unsafe {
+                            rtkit_send(rtk.ptr, regs::EP_DOORBELL, CLASSIC_DEVCTL_DB)
+                        };
+                        Some(seq)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            self.idle_fl.lock().finish_posting(slot_id, posted);
+        }
     }
 
     pub(crate) fn sksm_release_freelist(&self, fl_gen: u64, fl_slot: u32) -> bool {
@@ -7830,38 +8282,44 @@ impl Firmware {
         let event_id = 15 + qid;
         let work_gva = 0x70_0010_0000 + u64::from(qid) * (CL_WORK_TOTAL_BYTES as u64);
         let fw_scratch = self.alloc_fw_obj_wc_nosync(CL_PIPE_SCRATCH_BYTES, true)?;
+        let fw_cached = self.alloc_fw_obj_wb_fw_cached_nosync(CL_PIPE_CACHED_BYTES)?;
+        /* Keep compute work_obj upper alias uncached so host reads of CL_COMPUTE_TICKS_OFF
+         * (0x7ec) always observe firmware-written ticks without ASC cache staleness (#5487). */
         let work_obj = self.alloc_fw_obj_with_lower_nosync(CL_WORK_TOTAL_BYTES, work_gva)?;
         self.sync_and_tlbi_fw();
         let base = fw_scratch.gpu_va;
+        let cbase = fw_cached.gpu_va;
         let threshold_va = base + CL_THRESHOLD_OFF as u64;
         let qstate_va = base + CL_QSTATE_OFF as u64;
-        let job_list_va = base + CL_JOB_LIST_OFF as u64;
-        let ring_va = base + CL_RING_OFF as u64;
-        let qinfo_va = base + CL_QINFO_OFF as u64;
+        let job_list_va = cbase + CL_JOB_LIST_OFF as u64;
+        let ring_va = cbase + CL_RING_OFF as u64;
+        let qinfo_va = cbase + CL_QINFO_OFF as u64;
         let sched_ctx_va = self.classic_sched_ctx_va();
-        // SAFETY: `fw_scratch.cpu` covers `CL_PIPE_SCRATCH_BYTES` (`0x5000`) bytes.
+        // SAFETY: `fw_scratch.cpu` (`0x4000`) and `fw_cached.cpu` (`0x8000`) are distinct DMA objs.
         unsafe {
             let s = core::slice::from_raw_parts_mut(fw_scratch.cpu, CL_PIPE_SCRATCH_BYTES);
             put_u64(s, CL_THRESHOLD_OFF, 1);
             put_u32(s, CL_QSTATE_OFF + 0x50, 256); /* CAP */
-            put_u64(s, CL_JOB_LIST_OFF + 0x08, job_list_va);
+            let c = core::slice::from_raw_parts_mut(fw_cached.cpu, CL_PIPE_CACHED_BYTES);
+            put_u64(c, CL_JOB_LIST_OFF + 0x08, job_list_va);
             for eng in 0..3usize {
                 let off = CL_NOTIFIER_OFF + eng * 0x200;
                 crate::cmd::encode_classic_notifier(
-                    &mut s[off..off + 0x118], threshold_va + (eng as u64) * 8, 1,
+                    &mut c[off..off + 0x118], threshold_va + (eng as u64) * 8, 1,
                 );
             }
-            put_u64(s, CL_NOTIFIER_OFF + 0x400, threshold_va);
+            put_u64(c, CL_NOTIFIER_OFF + 0x400, threshold_va);
             crate::cmd::encode_classic_qinfo(
-                &mut s[CL_QINFO_OFF..CL_QINFO_OFF + 0x24c0], is_g15_abi, qstate_va, ring_va,
+                &mut c[CL_QINFO_OFF..CL_QINFO_OFF + 0x24c0], is_g15_abi, qstate_va, ring_va,
                 job_list_va, qinfo_va, sched_ctx_va,
             );
         }
-        fw_scratch.clean_range(0, CL_PIPE_SCRATCH_BYTES);
+        fw_cached.clean_all();
+        shim::dsb_sy();
         Ok(KBox::new(
             ClassicCompPipe {
-                qid, event_id, fw_scratch, work_obj, work_gva, head: 0, submitted: 0, stamp_base: 0,
-                last_target: 0, last_rgen: 0, registered: false,
+                qid, event_id, fw_scratch, fw_cached, work_obj, work_gva, head: 0, submitted: 0,
+                stamp_base: 0, last_target: 0, last_rgen: 0, registered: false,
             },
             GFP_KERNEL,
         )?)
@@ -7903,52 +8361,63 @@ impl Firmware {
                 (0x70 + 2 * pair_id, 0x71 + 2 * pair_id)
             } else { (0x58 + 2 * (pair_id - 8), 0x59 + 2 * (pair_id - 8)) };
             let rgraph = self.alloc_fw_obj_wc_nosync(CL_R_GRAPH_BYTES, true)?;
-            let rwork_gva =
-                CL_R_WORK_BASE_GVA + u64::from(pair_id) * (CL_R_WORK_TOTAL_BYTES as u64);
-            let rwork = self.alloc_fw_obj_with_lower_nosync(CL_R_WORK_TOTAL_BYTES, rwork_gva)?;
+            let rgraph_cached = self.alloc_fw_obj_wb_fw_cached_nosync(CL_R_CACHED_BYTES)?;
+            let rwork_gva = CL_R_WORK_BASE_GVA
+                + u64::from(pair_id) * (CL_R_WORK_TOTAL_BYTES as u64);
+            let rwork =
+                self.alloc_fw_obj_with_lower_wb_fw_cached_nosync(CL_R_WORK_TOTAL_BYTES, rwork_gva)?;
             self.sync_and_tlbi_fw();
             let rbase = rgraph.gpu_va;
+            let rcbase = rgraph_cached.gpu_va;
             let r_thresh_va = rbase + CL_R_THRESHOLD_OFF as u64;
             let ta_qs_va = rbase + CL_R_TA_QSTATE_OFF as u64;
             let fs_qs_va = rbase + CL_R_FS_QSTATE_OFF as u64;
-            let ta_jl_va = rbase + CL_R_TA_JOB_LIST_OFF as u64;
-            let fs_jl_va = rbase + CL_R_FS_JOB_LIST_OFF as u64;
-            let ta_rg_va = rbase + CL_R_TA_RING_OFF as u64;
-            let fs_rg_va = rbase + CL_R_FS_RING_OFF as u64;
-            let ta_qi_va = rbase + CL_R_TA_QINFO_OFF as u64;
-            let fs_qi_va = rbase + CL_R_FS_QINFO_OFF as u64;
+            let ta_jl_va = rcbase + CL_R_TA_JOB_LIST_OFF as u64;
+            let fs_jl_va = rcbase + CL_R_FS_JOB_LIST_OFF as u64;
+            let ta_rg_va = rcbase + CL_R_TA_RING_OFF as u64;
+            let fs_rg_va = rcbase + CL_R_FS_RING_OFF as u64;
+            let ta_qi_va = rcbase + CL_R_TA_QINFO_OFF as u64;
+            let fs_qi_va = rcbase + CL_R_FS_QINFO_OFF as u64;
             let sched_ctx_va = self.classic_sched_ctx_va();
-            // SAFETY: `rgraph.cpu` covers `CL_R_GRAPH_BYTES` (`0x9000`) bytes.
+            // SAFETY: `rgraph.cpu` (`0x4000`) and `rgraph_cached.cpu` (`0x8000`) are distinct objs.
             unsafe {
                 let rs = core::slice::from_raw_parts_mut(rgraph.cpu, CL_R_GRAPH_BYTES);
                 put_u64(rs, CL_R_THRESHOLD_OFF, 2);
                 put_u64(rs, CL_R_THRESHOLD_OFF + 8, 2);
                 put_u32(rs, CL_R_TA_QSTATE_OFF + 0x50, 256);
                 put_u32(rs, CL_R_FS_QSTATE_OFF + 0x50, 256);
-                put_u64(rs, CL_R_TA_JOB_LIST_OFF + 0x08, ta_jl_va);
-                put_u64(rs, CL_R_FS_JOB_LIST_OFF + 0x08, fs_jl_va);
-                for nbase in [CL_R_TA_NOTIFIER_OFF, CL_R_FS_NOTIFIER_OFF] {
-                    for eng in 0..3usize {
-                        let off = nbase + eng * 0x200;
-                        crate::cmd::encode_classic_notifier(
-                            &mut rs[off..off + 0x118], r_thresh_va + (eng as u64) * 8, 1,
-                        );
-                    }
+                for eng in 0..3usize {
+                    let off = CL_R_TA_NOTIFIER_OFF + eng * 0x200;
+                    crate::cmd::encode_classic_notifier(
+                        &mut rs[off..off + 0x118], r_thresh_va + (eng as u64) * 8, 1,
+                    );
+                }
+                let rc = core::slice::from_raw_parts_mut(rgraph_cached.cpu, CL_R_CACHED_BYTES);
+                put_u64(rc, CL_R_TA_JOB_LIST_OFF + 0x08, ta_jl_va);
+                put_u64(rc, CL_R_FS_JOB_LIST_OFF + 0x08, fs_jl_va);
+                for eng in 0..3usize {
+                    let off = CL_R_FS_NOTIFIER_OFF + eng * 0x200;
+                    crate::cmd::encode_classic_notifier(
+                        &mut rc[off..off + 0x118], r_thresh_va + (eng as u64) * 8, 1,
+                    );
                 }
                 crate::cmd::encode_classic_qinfo(
-                    &mut rs[CL_R_TA_QINFO_OFF..CL_R_TA_QINFO_OFF + 0x24c0], is_g15_abi, ta_qs_va,
+                    &mut rc[CL_R_TA_QINFO_OFF..CL_R_TA_QINFO_OFF + 0x24c0], is_g15_abi, ta_qs_va,
                     ta_rg_va, ta_jl_va, ta_qi_va, sched_ctx_va,
                 );
                 crate::cmd::encode_classic_qinfo(
-                    &mut rs[CL_R_FS_QINFO_OFF..CL_R_FS_QINFO_OFF + 0x24c0], is_g15_abi, fs_qs_va,
+                    &mut rc[CL_R_FS_QINFO_OFF..CL_R_FS_QINFO_OFF + 0x24c0], is_g15_abi, fs_qs_va,
                     fs_rg_va, fs_jl_va, fs_qi_va, sched_ctx_va,
                 );
             }
-            rgraph.clean_all();
+            rgraph_cached.clean_all();
+            shim::dsb_sy();
             Ok(KBox::new(
                 ClassicRenderPipe {
-                    pair_id, ta_event_id, fs_event_id, rgraph, rwork, rwork_gva, ta_head: 0,
-                    fs_head: 0, submitted: 0, stamp_base: 0, last_target: 0, last_rgen: 0,
+                    pair_id, ta_event_id, fs_event_id, rgraph, rgraph_cached, rwork, rwork_gva,
+                    ta_head: 0,
+                    fs_head: 0, submitted: 0, stamp_base: 0, last_target: 0,
+                    last_clustered_ta_target: 0, last_rgen: 0,
                     slot_target: [0; crate::vm::CLASSIC_RENDER_SLOTS],
                     slot_ta_head: [0; crate::vm::CLASSIC_RENDER_SLOTS],
                     slot_fs_head: [0; crate::vm::CLASSIC_RENDER_SLOTS], registered: false,
@@ -8944,6 +9413,7 @@ impl Firmware {
 
     pub(crate) fn fail_stop_with(&self, err: Error, why: &str) {
         if !self.healthy.swap(false, Ordering::AcqRel) { return; }
+        self.clear_idle_fl_slots();
         self.unpause_sleep();
         let dev = self.dev();
         if let Some(dev) = dev {
@@ -8964,8 +9434,11 @@ impl Firmware {
         let before = {
             let mut p = self.classic_power.lock();
             p.ready = false;
+            p.clpc_busy.clear_active();
             p.effective
         };
+        self.classic_power_steady.store(0, Ordering::Release);
+        self.apply_classic_clpc_busy(Some(power::ClpcBusyAction::Clear));
         let mut written = 0usize;
         if !globals.is_null() {
             // SAFETY: Globals live until `Firmware` drops; selectors sit in first 0x100 B.
@@ -9171,6 +9644,9 @@ impl Firmware {
         let tvb = self.sksm_tvb_queue.lock();
         let pending = pending || tvb.head != tvb.tail;
         drop(tvb);
+        let idle_fl_pending =
+            sksm_idle_render_freelist_release(self.spec) && self.idle_fl.lock().has_pending();
+        let pending = pending || idle_fl_pending;
         if pending || self.any_work_in_flight() { return Err(EBUSY); }
         let phase_off = sksm_recovery_phase_off(self.spec);
         let store = self.init_store.lock();
@@ -9252,7 +9728,8 @@ impl Firmware {
             self.release_m5_gating_hold();
         }
         self.stop_m5_thermal();
-        if let Some(ctx) = self.clpc_ctx.lock().clone() {
+        let ctx = self.clpc_ctx.lock().clone();
+        if let Some(ctx) = ctx {
             shim::clpc_set_effort(ctx.raw(), core::ptr::null_mut());
         }
     }
@@ -9334,6 +9811,7 @@ impl Firmware {
             // SAFETY: the provider owns this live mailbox and commit stopped its CPU.
             to_result(unsafe { bindings::apple_mbox_ascwrap_v6_cpu_stopped(mbox.cast()) })?;
         }
+        self.clear_idle_fl_slots();
         self.sksm_comp_graphs.lock().clear();
         self.sksm_render_graphs.lock().graphs.clear();
         self.killed_sched_pages.lock().pages.clear();
@@ -9436,6 +9914,8 @@ impl Firmware {
         shim::delayed_work_cancel(self.classic_scrub_work());
         shim::delayed_work_cancel(self.classic_waiter_work());
         if self.spec.is_classic() {
+            self.classic_power.lock().clpc_busy.clear_active();
+            self.classic_power_steady.store(0, Ordering::Release);
             shim::work_disable(load_ptr(&self.feed_work));
             let _ = shim::feed_qos_apply(load_ptr(&self.feed_qos), false);
         }
@@ -9810,6 +10290,7 @@ impl Firmware {
                 let _ = unsafe { KBox::from_raw(c) };
             }
         }
+        self.clear_idle_fl_slots();
         for slot in self.sksm_pblock_cpu.iter() { slot.store(0, Ordering::Release); }
         self.sksm_comp_graphs.lock().clear();
         {

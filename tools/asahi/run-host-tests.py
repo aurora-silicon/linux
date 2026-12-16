@@ -1516,7 +1516,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('smc-alarm-overlap', 'drop-pmu-irq', 'drop-rtc-aliases'),
                     out('--output') + ['--dtc', '{dtc}']),
     't6000-j316s-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
-        + mutations('--mutation', ('drop-sleep-status', 'drop-pinctrl-skip', 'drop-hpm-ssps'),
+        + mutations('--mutation', ('drop-sleep-status', 'drop-pinctrl-skip', 'drop-hpm-ssps',
+                                   'drop-edac-wake-latched', 'drop-edac-event-logs'),
                     out('--output') + ['--dtc', '{dtc}']),
     't8112-j473-sleep-dt-tests.py': [(out('--output') + ['--dtc', '{dtc}'], PASS)]
         + mutations('--mutation', ('drop-wake-reasons', 'drop-sleep-ssps', 'wrong-wake-bit',
@@ -1739,6 +1740,12 @@ SUITES = [
     ('fwabi-gpu-regslot-aic-extra', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'aic-extra'], KILL),
     ('fwabi-gpu-regslot-dual-die-missing', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'dual-die-missing'], KILL),
     ('fwabi-gpu-regslot-dual-die-stride', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'dual-die-stride'], KILL),
+    ('fwabi-gpu-regslot-common-shift', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'common-shift'], KILL),
+    ('fwabi-gpu-regslot-common-zero', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'common-zero'], KILL),
+    ('fwabi-gpu-regslot-common-fact', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'common-fact'], KILL),
+    ('fwabi-gpu-regslot-aurora-relative', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'aurora-relative'], KILL),
+    ('fwabi-gpu-regslot-aurora-duplicate', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'aurora-duplicate'], KILL),
+    ('fwabi-gpu-regslot-aurora-offset', FWABI, ['python3', '-I', '-B', 'gpu-regslot-check-tests.py', '--mutation', 'aurora-offset'], KILL),
     ('fwabi-sleep-dt', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py']),
     ('fwabi-sleep-dt-drop-word', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'drop-word'], KILL),
     ('fwabi-sleep-dt-repeat-word', FWABI, ['python3', '-I', '-B', 'sleep-dt-check-tests.py', '--mutation', 'repeat-word'], KILL),

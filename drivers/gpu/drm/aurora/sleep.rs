@@ -50,8 +50,17 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
         if spec.has_flag(CHIP_F_DUAL_ASC | CHIP_F_FABRIC_BRIDGE) {
             return false;
         }
-        (spec.hal_gen == 200 && spec.is_classic_g16() && spec.has_flag(CHIP_F_AXI2AF))
-            || (spec.sleep_stop == SleepStop::Prepare && spec.sleep_sram.is_some())
+        match spec.sleep_stop {
+            SleepStop::Prepare => spec.sleep_sram.is_some(),
+            SleepStop::Commit => {
+                (spec.hal_gen == 200
+                    && spec.is_classic_g16()
+                    && spec.has_flag(CHIP_F_AXI2AF))
+                    || (spec.hal_gen == 100
+                        && spec.is_classic_g15()
+                        && !spec.is_multicluster_host_block())
+            }
+        }
     } else if spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
         spec.hal_gen == 200
             && (spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
@@ -79,8 +88,10 @@ pub(crate) fn mmio_supported(spec: &ChipSpec, asc: u64, sgx: u64) -> bool {
         let asc_ok = asc >= (regs::ASC_CPU_STATUS + 4) as u64;
         if let Some(sram) = spec.sleep_sram {
             asc_ok && sram.is_valid(sgx)
-        } else {
+        } else if spec.has_flag(CHIP_F_AXI2AF) {
             asc_ok && FabricSnapshot::supported(spec, sgx)
+        } else {
+            asc_ok
         }
     } else {
         let last = if spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
@@ -440,7 +451,7 @@ impl StageAController {
 
     pub(crate) fn can_restart(&self, spec: &ChipSpec) -> bool {
         supported(spec)
-            && (!spec.is_classic() || spec.sleep_sram.is_some() || self.fabric.is_valid())
+            && (!spec.is_classic() || !spec.has_flag(CHIP_F_AXI2AF) || self.fabric.is_valid())
     }
 
     /// Arm a one-shot controlled restart across the next genuine deep sleep.
@@ -544,18 +555,10 @@ impl StageAController {
                 self.last_outcome = "quiesced";
                 Ok(PrepareAction::ArmCommitStop { generation })
             }
-            StageAState::Stopped {
-                generation,
-                auto_live,
-                ..
-            } => {
+            StageAState::Stopped { .. } => {
                 if via_firmware {
-                    // A previous dark wake cannot vouch for the next sleep.
-                    self.state = StageAState::Stopped {
-                        generation,
-                        pre_resume_count: cur_resume_count,
-                        auto_live,
-                    };
+                    // Preserve `pre_resume_count` from before firmware stopped so an aborted
+                    // dark-wake re-entry still sees that a physical sleep already occurred.
                     Ok(PrepareAction::KeepParked)
                 } else {
                     Err(EBUSY)
@@ -665,6 +668,16 @@ impl StageAController {
             return CompleteAction::PinFailed { reason };
         }
 
+        let physical_wake_proven = stop_in_prepare
+            || (post_resume_count > pre_resume_count
+                && (already_stopped || resumed_via_firmware));
+        if !physical_wake_proven {
+            let reason = "no_physical_wake";
+            self.state = StageAState::FailedPinned { reason };
+            self.last_outcome = reason;
+            return CompleteAction::PinFailed { reason };
+        }
+
         if dark_wake {
             self.state = StageAState::Stopped {
                 generation,
@@ -673,13 +686,6 @@ impl StageAController {
             };
             self.last_outcome = "dark_wake_parked";
             return CompleteAction::DeferDarkWake;
-        }
-
-        if !stop_in_prepare && (!resumed_via_firmware || post_resume_count <= pre_resume_count) {
-            let reason = "no_physical_wake";
-            self.state = StageAState::FailedPinned { reason };
-            self.last_outcome = reason;
-            return CompleteAction::PinFailed { reason };
         }
 
         self.state = StageAState::Restarting { generation };
