@@ -57,6 +57,8 @@ struct tpm_class_ops {
 	int (*request_locality)(struct tpm_chip *chip, int loc);
 	int (*relinquish_locality)(struct tpm_chip *chip, int loc);
 	void (*clk_enable)(struct tpm_chip *chip, bool value);
+	/* Populate chip->log and return its TCG format, or -ENODEV if absent. */
+	int (*read_log)(struct tpm_chip *chip);
 };
 
 #define TPM_NUM_EVENT_LOG_FILES		3

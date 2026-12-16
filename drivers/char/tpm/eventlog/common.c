@@ -92,6 +92,12 @@ static int tpm_read_log(struct tpm_chip *chip)
 	if (rc != -ENODEV)
 		return rc;
 
+	if (chip->ops->read_log) {
+		rc = chip->ops->read_log(chip);
+		if (rc != -ENODEV)
+			return rc;
+	}
+
 	return tpm_read_log_of(chip);
 }
 
