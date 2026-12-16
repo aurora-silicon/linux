@@ -48,6 +48,8 @@ struct Key {
     num_clusters: u32,
     stages: [crate::resources::StagePlan; 2],
     g17d: bool,
+    j813: bool,
+    g17p_regs: bool,
     mesh_class: u8,
     mesh_storage: u64,
     ray: [crate::rt::StageRay; 2],
@@ -71,7 +73,7 @@ impl Key {
             ta_stamp_va, ta_aux_stamp_va, fs_stamp_va, fs_aux_stamp_va, ordinal: _,
             ta_kick_ts: _, fs_kick_ts: _, pass_seq: _, stamp_val: _, sgx_2104, sgx_210c,
             num_clusters, fragment_busy: _, fs_aux_control: _, ta_notify: _, work_state_word: _,
-            ta_ids: _, fs_ids: _, stages, g17d, mesh_class, mesh_storage, ray,
+            ta_ids: _, fs_ids: _, stages, g17d, j813, g17p_regs, mesh_class, mesh_storage, ray,
         } = *a;
         let uapi::drm_aurora_pkt_render {
             ta_prior_render: _, ta_prior_compute: _, frag_prior_render: _, frag_prior_compute: _,
@@ -88,7 +90,8 @@ impl Key {
             usc_exec_base, context_id, context_generation, pb_slot, cluster_affinity, fl_slot,
             fl_ctrl_va, pb_va, scene_end_va, tpc_va, tpc_size, gtp_va, ta_qid, render_channel,
             fs_qid, stamps: [ta_stamp_va, ta_aux_stamp_va, fs_stamp_va, fs_aux_stamp_va],
-            sgx: [sgx_2104, sgx_210c], num_clusters, stages, g17d, mesh_class, mesh_storage, ray,
+            sgx: [sgx_2104, sgx_210c], num_clusters, stages, g17d, j813, g17p_regs, mesh_class,
+            mesh_storage, ray,
             surfaces: [depth_base, depth_comp_base, stencil_base, stencil_comp_base],
             controls: [zls_ctrl, ppp_ctrl, ppp_multisamplectl],
             rsrc_specs: [bg.rsrc_spec, eot.rsrc_spec, partial_bg.rsrc_spec, partial_eot.rsrc_spec],
@@ -226,7 +229,7 @@ impl TaOffsets {
 }
 
 impl FragOffsets {
-    fn discover(fs: &[u8], is_m5: bool) -> Option<Self> {
+    fn discover(fs: &[u8], is_m5: bool, g17p_regs: bool) -> Option<Self> {
         let [main, store, resume, load] = FRAGMENT_PROGRAMS;
         let m = find(fs, main, is_m5, [
             0x15381, 0x15371, 0x16098, 0x15301, 0x15309, 0x15311, 0x16429, 0x16060, 0x16461,
@@ -235,18 +238,19 @@ impl FragOffsets {
         let s = find(fs, store, is_m5, [0x15381])?;
         let r = find(fs, resume, is_m5, [0x15381, 0x15371, 0x15309])?;
         let l = find(fs, load, is_m5, [0x15371, 0x15309])?;
-        let (store_pipeline_2, aux_control, scissor, dbias, sp2, rp2, lp2) = if is_m5 {
-            let [sp, aux] = find(fs, main, true, [0x153b9, 0x0a741])?;
-            (
-                sp, aux, 0, 0,
-                find(fs, store, true, [0x153b9])?[0],
-                find(fs, resume, true, [0x153b9])?[0],
-                find(fs, load, true, [0x153b9])?[0],
-            )
-        } else {
-            let [sc, db] = find(fs, main, false, [0x15109, 0x15101])?;
-            (0, 0, sc, db, 0, 0, 0)
-        };
+        let (store_pipeline_2, aux_control, scissor, dbias, sp2, rp2, lp2) =
+            if is_m5 && !g17p_regs {
+                let [sp, aux] = find(fs, main, true, [0x153b9, 0x0a741])?;
+                (
+                    sp, aux, 0, 0,
+                    find(fs, store, true, [0x153b9])?[0],
+                    find(fs, resume, true, [0x153b9])?[0],
+                    find(fs, load, true, [0x153b9])?[0],
+                )
+            } else {
+                let [sc, db] = find(fs, main, is_m5, [0x15109, 0x15101])?;
+                (0, 0, sc, db, 0, 0, 0)
+            };
         Some(Self {
             eot_va: m[0], store_pipeline_2, bg_va: m[1], heapmeta: m[2], scissor, dbias,
             depth_clear: m[3], stencil_clear: m[4], occlusion: m[5], tilemap: m[6],
@@ -339,10 +343,11 @@ fn patch_pair(
         put32(ta, 0x8d6, a.ordinal as u32);
     }
     put64(ta, 0x8fe, a.timestamp_va);
+    let tail_shift = if a.j813 { 6 } else { 0 };
     if is_m5 {
         put64(ta, 0x906, a.timestamp_va + 8);
-        put64(ta, 0x937, v.tail_descriptor);
-        put64(ta, 0x93f, a.ta_usage_fw_va);
+        put64(ta, 0x937 + tail_shift, v.tail_descriptor);
+        put64(ta, 0x93f + tail_shift, a.ta_usage_fw_va);
     } else {
         let (b0, b1) = if a.ordinal == 0 { (0xd0, 0x91) } else { (0, 0) };
         ta[0x93e] = b0;
@@ -359,13 +364,15 @@ fn patch_pair(
         put64(fs, base + PROGRAM_AREA, a.fs_desc_low_va + base as u64);
     }
     put64(fs, at(fs_off.eot_va), v.eot_va);
-    if is_m5 {
+    if fs_off.store_pipeline_2 != 0 {
         put64(fs, at(fs_off.store_pipeline_2), v.eot_va);
     }
     put64(fs, at(fs_off.bg_va), v.bg_va);
     put64(fs, at(fs_off.heapmeta), a.heapmeta_va);
-    if !is_m5 {
+    if fs_off.scissor != 0 {
         put64(fs, at(fs_off.scissor), p.isp_scissor_base);
+    }
+    if fs_off.dbias != 0 {
         put64(fs, at(fs_off.dbias), p.isp_dbias_base);
     }
     put64(fs, at(fs_off.depth_clear), u64::from(p.depth_clear_value));
@@ -376,8 +383,8 @@ fn patch_pair(
     put64_all(fs, &fs_off.aux_fb, a.aux_fb_va);
     put64_all(fs, &fs_off.ids, a.fs_ids);
     put64(fs, at(fs_off.pm_scratch), a.pm_scratch);
-    if is_m5 {
-        put64(fs, at(fs_off.aux_control), a.fs_aux_control);
+    if fs_off.aux_control != 0 {
+        put64(fs, at(fs_off.aux_control), if a.j813 { 0 } else { a.fs_aux_control });
     }
     put64_all(fs, &fs_off.key, v.key);
     put64(fs, at(fs_off.frag_status), a.fs_status_va | 1);
@@ -388,9 +395,13 @@ fn patch_pair(
     put64(fs, at(po.resume_stencil), v.stencil_word);
     put64(fs, at(po.load_bg_va), v.pbg_va);
     put64(fs, at(po.load_stencil), v.stencil_word);
-    if is_m5 {
+    if po.store_pipeline_2 != 0 {
         put64(fs, at(po.store_pipeline_2), v.peot_va);
+    }
+    if po.resume_pipeline_2 != 0 {
         put64(fs, at(po.resume_pipeline_2), v.peot_va);
+    }
+    if po.load_pipeline_2 != 0 {
         put64(fs, at(po.load_pipeline_2), v.eot_va);
     }
     put64(fs, 0x1d20, p.isp_dbias_base);
@@ -416,7 +427,7 @@ fn patch_pair(
     if is_m5 {
         put64(fs, 0x2198, a.timestamp_va + 16);
         put64(fs, 0x21a0, a.timestamp_va + 24);
-        put64(fs, 0x21d9, a.fs_usage_fw_va);
+        put64(fs, 0x21d9 + tail_shift, a.fs_usage_fw_va);
     } else {
         put32(fs, 0x2170, a.ordinal as u32);
         put64(fs, 0x2198, a.timestamp_va);
@@ -531,7 +542,7 @@ impl TemplateSlot {
         let Some(v) = self.victim() else { return Path::Full };
         let ta_len = self.ta_len();
         let offsets = TaOffsets::discover(&self.work_ta[..ta_len], self.is_m5)
-            .zip(FragOffsets::discover(&self.work_fs, self.is_m5));
+            .zip(FragOffsets::discover(&self.work_fs, self.is_m5, key.g17p_regs));
         let (Some((ta_off, fs_off)), Some(e)) = (offsets, self.entries[v].as_deref_mut()) else {
             self.clear(v);
             return Path::Unmapped;

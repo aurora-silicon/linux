@@ -146,10 +146,14 @@ static inline int dcp_m4_callback_dispatch_panel(const struct dcp_m4_callback_op
 		put_unaligned_le32(1, out + 56); /* Decline optional bandwidth service. */
 		return 0;
 	case 6:
+		if (!in || !out)
+			return -EINVAL;
 		if (!(in[80] & 1))
 			memcpy(out, in, 80);
 		return 0;
 	case 575:
+		if (!in || !out)
+			return -EINVAL;
 		if (!(in[84] & 1))
 			memcpy(out, in + 8, 76);
 		return 0;
@@ -191,12 +195,16 @@ static inline int dcp_m4_callback_dispatch_panel(const struct dcp_m4_callback_op
 		put_unaligned_le32(panel->boot_stride, out);
 		return 0;
 	case 125:
+		if (!in || !out)
+			return -EINVAL;
 		value = get_unaligned_le32(in + 64);
 		if (value > 8)
 			return -EINVAL;
 		memcpy(out, in + 68, value * 4);
 		return 0;
 	case 408:
+		if (!in || !out)
+			return -EINVAL;
 		value = get_unaligned_le32(in + 4);
 		if (memcmp(in, "VORP", 4) || value > 1)
 			return -EINVAL;
@@ -235,6 +243,8 @@ static inline int dcp_m4_callback_dispatch_panel(const struct dcp_m4_callback_op
 		put_unaligned_le32(1, out);
 		return 0;
 	case 114:
+		if (!in || !out)
+			return -EINVAL;
 		if (!memchr(in, 0, 64) || in[4160] > 1 || (!in[4160] && in[64] != 'd'))
 			return -EINVAL;
 		if (!ops->event)

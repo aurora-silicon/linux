@@ -9752,6 +9752,10 @@ static int apple_sleep_restore(struct device *dev)
 	if (!IS_ENABLED(CONFIG_APPLE_AURA_HIBERNATE))
 		return 0;
 
+	/* Same-boot test_resume or failed power-off: this boot's mailbox is still live. */
+	if (!pm_hibernate_restored_cold())
+		return 0;
+
 	ret = aura_hibernate_boot_chosen_u64("aurora,s2r-mailbox", &pa);
 	if (ret) {
 		dev_err(dev, "no S2R mailbox of this boot (%d): deep sleep off\n", ret);
@@ -10524,11 +10528,12 @@ EXPORT_SYMBOL_GPL(apple_sleep_m5_display_power);
  */
 static const struct {
 	u8 boost, bwr;
+	u32 adma;
 } t6050_disp_ext_pmc[] = {
-	{ 2, 3 },	/* DISPEXT0 */
-	{ 4, 4 },	/* DISPEXT1 */
-	{ 6, 5 },	/* DISPEXT2 */
-	{ 8, 6 },	/* DISPEXT3 */
+	{ 2, 3, SLEEP_REGION_WORD(T6050_PS0, 0x270) },	/* DISPEXT0 */
+	{ 4, 4, SLEEP_REGION_WORD(T6050_PS0, 0x2d8) },	/* DISPEXT1 */
+	{ 6, 5, SLEEP_REGION_WORD(T6050_PS0, 0x2a8) },	/* DISPEXT2 */
+	{ 8, 6, SLEEP_REGION_WORD(T6050_PS0, 0x2c0) },	/* DISPEXT3 */
 };
 
 #define T6050_DISP_PMC_DISP4_BASE	0x286700000ULL
@@ -10607,7 +10612,8 @@ int apple_sleep_m5_dispext_power(struct device *dev, bool on)
 {
 	struct apple_sleep *s = apple_sleep;
 	void __iomem *cpu, *fe, *sys, *pmc;
-	unsigned int d;
+	unsigned long *adma_down;
+	unsigned int d, adma_bit;
 	u32 boost, bwr;
 	int ret = 0;
 
@@ -10625,6 +10631,7 @@ int apple_sleep_m5_dispext_power(struct device *dev, bool on)
 		return -ENOMEM;
 	boost = BIT(t6050_disp_ext_pmc[d - 1].boost);
 	bwr = BIT(t6050_disp_ext_pmc[d - 1].bwr);
+	adma_down = sleep_domain_bitmap(s, t6050_disp_ext_pmc[d - 1].adma, &adma_bit);
 	cpu = sleep_region_reg(s, s->soc->ps.disp[d][0]);
 	fe = sleep_region_reg(s, s->soc->ps.disp[d][1]);
 	sys = sleep_region_reg(s, s->soc->ps.disp[d][2]);
@@ -10641,11 +10648,15 @@ int apple_sleep_m5_dispext_power(struct device *dev, bool on)
 		writel(0x1f04000f, cpu);
 		writel(readl(pmc + T6050_DISP_PMC_BOOST) | boost, pmc + T6050_DISP_PMC_BOOST);
 		writel(readl(pmc + T6050_DISP_PMC_BWR) | bwr, pmc + T6050_DISP_PMC_BWR);
+		if (!ret && adma_down)
+			clear_bit(adma_bit, adma_down);
 		dev_dbg(s->dev, "external display %u power on: %d, CPU %#x FE %#x SYS %#x, PMC boost %#x bandwidth %#x\n",
 			d - 1, ret, readl(cpu), readl(fe), readl(sys),
 			readl(pmc + T6050_DISP_PMC_BOOST), readl(pmc + T6050_DISP_PMC_BWR));
 		return ret;
 	}
+	if (adma_down)
+		set_bit(adma_bit, adma_down);
 	writel(readl(pmc + T6050_DISP_PMC_BOOST) & ~boost, pmc + T6050_DISP_PMC_BOOST);
 	writel(readl(pmc + T6050_DISP_PMC_BWR) & ~bwr, pmc + T6050_DISP_PMC_BWR);
 	writel(0x0f0400ff, cpu);

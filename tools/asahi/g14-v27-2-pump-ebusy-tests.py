@@ -987,11 +987,12 @@ impl Peer {{
 struct AscControl;
 impl AscControl {{
     fn halt(&self) {{}}
+    fn fender(&self) -> u32 {{ 0 }}
 }}
 
 struct FaultStatus;
 impl FaultStatus {{
-    fn log(&self, _dev: &()) {{}}
+    fn log(&self, _dev: &(), _fender: u32) {{}}
 }}
 
 fn set_idle_policy(_root: &RootV27_2, _peer: &mut Peer, _allow_off: bool) -> Result {{ Ok(()) }}
