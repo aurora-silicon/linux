@@ -41,6 +41,61 @@
 #include <linux/sched.h>
 #include <linux/page_table_check.h>
 
+#ifdef CONFIG_ARM64_PGTABLE_WRITE_HOOKS
+#define arch_pagetable_ctor(pt, level)					\
+	do {								\
+		struct ptdesc *__pt = (pt);				\
+									\
+		if (arm64_pgtable_write_hooks_enabled())		\
+			__arm64_pgtable_page_alloc(			\
+				page_to_phys(ptdesc_page(__pt)),	\
+				folio_order(ptdesc_folio(__pt)),	\
+				arm64_pgtable_level_from_generic(level)); \
+	} while (0)
+
+#define arch_pagetable_dtor(pt)						\
+	do {								\
+		struct ptdesc *__pt = (pt);				\
+									\
+		if (arm64_pgtable_write_hooks_enabled())		\
+			__arm64_pgtable_page_free(			\
+				page_to_phys(ptdesc_page(__pt)),	\
+				folio_order(ptdesc_folio(__pt)));	\
+	} while (0)
+
+#define kernel_pte_init kernel_pte_init
+static inline void kernel_pte_init(void *addr)
+{
+	if (arm64_pgtable_write_hooks_enabled())
+		__arm64_pgtable_page_alloc(__pa(addr), 0,
+					   ARM64_PGTABLE_LEVEL_L3);
+}
+
+#define pmd_init pmd_init
+static inline void pmd_init(void *addr)
+{
+	if (arm64_pgtable_write_hooks_enabled())
+		__arm64_pgtable_page_alloc(__pa(addr), 0,
+					   ARM64_PGTABLE_LEVEL_L2);
+}
+
+#define pud_init pud_init
+static inline void pud_init(void *addr)
+{
+	if (arm64_pgtable_write_hooks_enabled())
+		__arm64_pgtable_page_alloc(__pa(addr), 0,
+					   ARM64_PGTABLE_LEVEL_L1);
+}
+
+#define p4d_init p4d_init
+static inline void p4d_init(void *addr)
+{
+	if (arm64_pgtable_write_hooks_enabled())
+		__arm64_pgtable_page_alloc(__pa(addr), 0,
+					   ARM64_PGTABLE_LEVEL_L0);
+}
+#endif /* CONFIG_ARM64_PGTABLE_WRITE_HOOKS */
+
 static inline void emit_pte_barriers(void)
 {
 	/*

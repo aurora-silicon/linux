@@ -134,6 +134,9 @@ static phys_addr_t __init early_pgtable_alloc(enum pgtable_level pgtable_level)
 	init_clear_pgtable(ptr);
 	pte_clear_fixmap();
 
+	arm64_pgtable_page_alloc(phys, 0,
+				 arm64_pgtable_level_from_generic(pgtable_level));
+
 	return phys;
 }
 

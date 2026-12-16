@@ -36,6 +36,7 @@ static bool pgdir_is_page_size(void)
 pgd_t *pgd_alloc(struct mm_struct *mm)
 {
 	gfp_t gfp = GFP_PGTABLE_USER;
+	pgd_t *pgd;
 
 #ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
 	if (arm64_context_user4k(&mm->context))
@@ -47,8 +48,12 @@ pgd_t *pgd_alloc(struct mm_struct *mm)
 #endif
 	if (pgdir_is_page_size())
 		return __pgd_alloc(mm, 0);
-	else
-		return kmem_cache_alloc(pgd_cache, gfp);
+
+	pgd = kmem_cache_alloc(pgd_cache, gfp);
+	if (pgd)
+		arm64_pgtable_page_alloc(virt_to_phys(pgd), 0,
+					 arm64_pgtable_root_level());
+	return pgd;
 }
 
 void pgd_free(struct mm_struct *mm, pgd_t *pgd)
@@ -67,10 +72,13 @@ void pgd_free(struct mm_struct *mm, pgd_t *pgd)
 		return;
 	}
 #endif
-	if (pgdir_is_page_size())
+	if (pgdir_is_page_size()) {
 		__pgd_free(mm, pgd);
-	else
+	} else {
+		if (pgd)
+			arm64_pgtable_page_free(virt_to_phys(pgd), 0);
 		kmem_cache_free(pgd_cache, pgd);
+	}
 }
 
 void __init pgtable_cache_init(void)
