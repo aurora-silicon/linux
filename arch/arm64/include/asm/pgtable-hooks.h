@@ -67,9 +67,56 @@ static __always_inline int arm64_pgtable_root_level(void)
 					 ARM64_PGTABLE_NO_PMD_BLOCK | \
 					 ARM64_PGTABLE_PAGE_SIZED_PGD)
 
+/**
+ * enum arm64_pgtable_batch_op - Operation kind in a deferred write batch.
+ * @ARM64_PGTABLE_BATCH_WRITE: Unconditionally store @val into *@slot.
+ * @ARM64_PGTABLE_BATCH_WRITE_PRESERVE_AD: Atomically update *@slot to @val
+ *                                         while preserving any hardware-set
+ *                                         accessed (PTE_AF) or hardware-dirty
+ *                                         (PTE_DBM && !PTE_RDONLY) state that
+ *                                         raced after the caller read the old
+ *                                         entry.
+ * @ARM64_PGTABLE_BATCH_WRPROTECT: Atomically write-protect *@slot, preserving
+ *                                 any hardware-dirty state in software
+ *                                 PTE_DIRTY before clearing PTE_WRITE and
+ *                                 setting PTE_RDONLY (@val is unused).
+ * @ARM64_PGTABLE_BATCH_WRITE_PRESERVE_A: Atomically update *@slot to @val
+ *                                        while preserving any hardware-set
+ *                                        accessed (PTE_AF) bit that raced
+ *                                        after the caller read the old entry,
+ *                                        without preserving hardware dirtiness
+ *                                        (used when explicitly cleaning a
+ *                                        dirty PTE).
+ */
+enum arm64_pgtable_batch_op {
+	ARM64_PGTABLE_BATCH_WRITE = 0,
+	ARM64_PGTABLE_BATCH_WRITE_PRESERVE_AD = 1,
+	ARM64_PGTABLE_BATCH_WRPROTECT = 2,
+	ARM64_PGTABLE_BATCH_WRITE_PRESERVE_A = 3,
+};
+
 #ifdef CONFIG_ARM64_PGTABLE_WRITE_HOOKS
 
 #include <linux/jump_label.h>
+#include <asm/percpu.h>
+#include <asm/pgtable-prot.h>
+
+/**
+ * struct arm64_pgtable_batch_entry - One deferred page-table update.
+ * @slot: Kernel virtual address of the descriptor slot to update.
+ * @val: Raw 64-bit descriptor value to store (unused for
+ *       %ARM64_PGTABLE_BATCH_WRPROTECT).
+ * @level: Arm64 hardware translation table level (-1..3).
+ * @op: Operation kind (enum arm64_pgtable_batch_op).
+ */
+struct arm64_pgtable_batch_entry {
+	ptval_t *slot;
+	ptval_t val;
+	s8 level;
+	u8 op;
+};
+
+#define ARM64_PGTABLE_BATCH_MAX	128
 
 /**
  * struct arm64_pgtable_write_ops - Backend callbacks for mediating page tables.
@@ -99,6 +146,15 @@ static __always_inline int arm64_pgtable_root_level(void)
  *                            transaction on @nr entries starting at @slot at
  *                            @level with starting descriptor @val and byte
  *                            increment @step.
+ * @write_batch: Optional; commit a per-CPU deferred batch of @nr updates
+ *               (1 <= @nr <= %ARM64_PGTABLE_BATCH_MAX) in program order.
+ *               Providing this enables per-CPU lazy-MMU batching for
+ *               leaf (level-3) updates whose old value is not returned.
+ *               May be invoked from scheduler context (__switch_to()) with
+ *               the runqueue lock held and interrupts disabled; implementations
+ *               must not sleep, acquire non-raw locks, wake tasks, or call
+ *               synchronous printk()/WARN*() (use printk_deferred() if
+ *               reporting diagnostics).
  * @table_alloc: Optional; called when a 2^@order page allocation at physical
  *               address @pa becomes a page-table page at hardware level @level.
  * @table_free: Optional; called before a 2^@order page-table allocation at
@@ -131,6 +187,8 @@ struct arm64_pgtable_write_ops {
 	void (*modify_prot_commit_range)(ptval_t *slot, ptval_t val, u64 step,
 					 unsigned int nr, int level,
 					 unsigned long caller);
+	void (*write_batch)(const struct arm64_pgtable_batch_entry *entries,
+			    unsigned int nr, unsigned long caller);
 	void (*table_alloc)(phys_addr_t pa, unsigned int order, int level,
 			    unsigned long caller);
 	void (*table_free)(phys_addr_t pa, unsigned int order,
@@ -140,6 +198,8 @@ struct arm64_pgtable_write_ops {
 };
 
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_write_hooks_key);
+DECLARE_STATIC_KEY_FALSE(arm64_pgtable_write_batch_key);
+DECLARE_PER_CPU(unsigned int, arm64_pgtable_batch_nr);
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_no_table_attrs_key);
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_no_cont_bit_key);
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_no_pud_block_key);
@@ -167,7 +227,10 @@ ptval_t __arm64_pgtable_modify_prot_start_range(ptval_t *slot, unsigned int nr,
 						int level);
 void __arm64_pgtable_modify_prot_commit_range(ptval_t *slot, ptval_t val,
 					      u64 step, unsigned int nr,
-					      int level);
+					      int level,
+					      enum arm64_pgtable_batch_op op);
+void __arm64_pgtable_flush_batch(void);
+void __arm64_pgtable_flush_if_queued(const ptval_t *slot, unsigned int nr);
 void __arm64_pgtable_page_alloc(phys_addr_t pa, unsigned int order, int level);
 void __arm64_pgtable_page_free(phys_addr_t pa, unsigned int order);
 void __arm64_pgtable_page_free_if_marked(phys_addr_t pa, unsigned int order);
@@ -180,6 +243,110 @@ void __arm64_pgtable_page_free_if_marked(phys_addr_t pa, unsigned int order);
 static __always_inline bool arm64_pgtable_write_hooks_enabled(void)
 {
 	return static_branch_unlikely(&arm64_pgtable_write_hooks_key);
+}
+
+/**
+ * arm64_pgtable_write_batch_enabled() - Check whether deferred lazy-MMU
+ * batching is active for the registered backend.
+ *
+ * Return: %true if a backend providing @write_batch is active.
+ */
+static __always_inline bool arm64_pgtable_write_batch_enabled(void)
+{
+	return static_branch_unlikely(&arm64_pgtable_write_batch_key);
+}
+
+/**
+ * arm64_pgtable_merge_preserve_ad() - Merge concurrent hardware AF/DBM updates.
+ * @cur: Current descriptor value read atomically from the page-table slot.
+ * @val: Target descriptor value prepared from an earlier read of the slot.
+ *
+ * Implements the arm64 accessed/dirty preservation rule for
+ * %ARM64_PGTABLE_BATCH_WRITE_PRESERVE_AD: if @cur is valid and hardware set
+ * %PTE_AF or cleared %PTE_RDONLY on a %PTE_WRITE (DBM) entry since the caller
+ * prepared @val, carry those updates into the returned descriptor without
+ * losing dirtiness or breaking the DBM writable-dirty invariant.
+ *
+ * Return: Merged descriptor value to compare-and-exchange into the slot.
+ */
+static __always_inline ptval_t arm64_pgtable_merge_preserve_ad(ptval_t cur,
+							       ptval_t val)
+{
+	if (cur & PTE_VALID) {
+		if (cur & PTE_AF)
+			val |= PTE_AF;
+		if ((cur & (PTE_WRITE | PTE_RDONLY)) == PTE_WRITE) {
+			val |= PTE_DIRTY;
+			if ((val & (PTE_VALID | PTE_WRITE)) ==
+			    (PTE_VALID | PTE_WRITE))
+				val &= ~PTE_RDONLY;
+		}
+	}
+	return val;
+}
+
+/**
+ * arm64_pgtable_merge_preserve_a() - Merge concurrent hardware AF updates.
+ * @cur: Current descriptor value read atomically from the page-table slot.
+ * @val: Target descriptor value prepared from an earlier read of the slot.
+ *
+ * Implements the arm64 accessed-only preservation rule for
+ * %ARM64_PGTABLE_BATCH_WRITE_PRESERVE_A: if @cur is valid and hardware set
+ * %PTE_AF since the caller prepared @val, carry %PTE_AF into the returned
+ * descriptor without re-introducing dirtiness on an explicit clean.
+ *
+ * Return: Merged descriptor value to compare-and-exchange into the slot.
+ */
+static __always_inline ptval_t arm64_pgtable_merge_preserve_a(ptval_t cur,
+							      ptval_t val)
+{
+	if ((cur & (PTE_VALID | PTE_AF)) == (PTE_VALID | PTE_AF))
+		val |= PTE_AF;
+	return val;
+}
+
+/**
+ * arm64_pgtable_wrprotect_val() - Compute write-protected descriptor value.
+ * @cur: Current descriptor value read atomically from the page-table slot.
+ *
+ * Implements the arm64 write-protection rule for
+ * %ARM64_PGTABLE_BATCH_WRPROTECT and @wrprotect_range: transfers hardware
+ * dirty state (%PTE_WRITE && !%PTE_RDONLY) into software %PTE_DIRTY before
+ * clearing %PTE_WRITE and setting %PTE_RDONLY.
+ *
+ * Return: Write-protected descriptor value to compare-and-exchange into the
+ * slot.
+ */
+static __always_inline ptval_t arm64_pgtable_wrprotect_val(ptval_t cur)
+{
+	if ((cur & (PTE_WRITE | PTE_RDONLY)) == PTE_WRITE)
+		cur |= PTE_DIRTY;
+	cur &= ~PTE_WRITE;
+	cur |= PTE_RDONLY;
+	return cur;
+}
+
+/**
+ * arm64_pgtable_flush_batch() - Flush any pending per-CPU deferred updates.
+ */
+static __always_inline void arm64_pgtable_flush_batch(void)
+{
+	if (static_branch_unlikely(&arm64_pgtable_write_batch_key) &&
+	    unlikely(raw_cpu_read(arm64_pgtable_batch_nr) && in_task()))
+		__arm64_pgtable_flush_batch();
+}
+
+/**
+ * arm64_pgtable_flush_if_queued() - Flush deferred updates if a range overlaps.
+ * @slot: Start of descriptor range about to be read or atomically updated.
+ * @nr: Number of consecutive descriptors starting at @slot.
+ */
+static __always_inline void arm64_pgtable_flush_if_queued(const ptval_t *slot,
+							  unsigned int nr)
+{
+	if (static_branch_unlikely(&arm64_pgtable_write_batch_key) &&
+	    unlikely(raw_cpu_read(arm64_pgtable_batch_nr) && in_task()))
+		__arm64_pgtable_flush_if_queued(slot, nr);
 }
 
 /**
@@ -360,6 +527,29 @@ static __always_inline bool arm64_pgtable_write_hooks_enabled(void)
 	return false;
 }
 
+static __always_inline bool arm64_pgtable_write_batch_enabled(void)
+{
+	return false;
+}
+
+static __always_inline void __arm64_pgtable_flush_batch(void)
+{
+}
+
+static __always_inline void __arm64_pgtable_flush_if_queued(const ptval_t *slot,
+							    unsigned int nr)
+{
+}
+
+static __always_inline void arm64_pgtable_flush_batch(void)
+{
+}
+
+static __always_inline void arm64_pgtable_flush_if_queued(const ptval_t *slot,
+							  unsigned int nr)
+{
+}
+
 static __always_inline bool arm64_pgtable_no_table_attrs(void)
 {
 	return false;
@@ -462,7 +652,8 @@ __arm64_pgtable_modify_prot_start_range(ptval_t *slot, unsigned int nr,
 
 static __always_inline void
 __arm64_pgtable_modify_prot_commit_range(ptval_t *slot, ptval_t val, u64 step,
-					 unsigned int nr, int level)
+					 unsigned int nr, int level,
+					 enum arm64_pgtable_batch_op op)
 {
 }
 

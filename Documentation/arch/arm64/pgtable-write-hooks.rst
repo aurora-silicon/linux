@@ -232,21 +232,126 @@ A backend activated after early boot must walk existing roots
 ``efi_mm``, and any live ``mm_struct``) to adopt tables created before the
 static key was enabled.
 
-Batching Considerations
-=======================
+Per-CPU Lazy-MMU Deferred Batching
+==================================
 
-The range callbacks above cover contiguous runs already formed by arm64 and
-generic ``mm/`` helpers (large folios, ``fault_around``, kernel leaf
-splitting, and contiguous huge pages) with one backend call per run.
+Range callbacks cover contiguous runs already formed by arm64 and generic
+``mm/`` helpers (large folios, ``fault_around``, kernel leaf splitting, and
+contiguous huge pages), but order-0 bulk operations (``fork``, ``exit``,
+``mprotect``, ``munmap``, ``vmalloc``) iterate one folio (often ``nr == 1``) at
+a time inside ``lazy_mmu_mode_enable()`` / ``lazy_mmu_mode_disable()``.
 
-For order-0 bulk operations (``fork``, ``exit``, ``mprotect``, ``munmap``,
-``vmalloc``) where callers still iterate one entry at a time, a future lazy-MMU
-deferred write queue can be layered on ``arch_enter_lazy_mmu_mode()``,
-``arch_flush_lazy_mmu_mode()``, and ``arch_leave_lazy_mmu_mode()`` in
-``asm/pgtable.h``. Those hooks already wrap ``copy_pte_range()``,
-``zap_pte_range()``, ``change_pte_range()``, ``move_ptes()``,
-``vmap_pages_pte_range()``, ``vunmap_pte_range()``, ``update_range_prot()``,
-and ``split_kernel_leaf_mapping()``. Because arm64's lazy MMU mode permits
-sleeping and preemption (for example ``split_kernel_leaf_mapping()``), any
-future per-CPU deferred queue must also flush on context switch or disable
-preemption while buffered entries are pending.
+When a backend provides ``struct arm64_pgtable_write_ops::write_batch``, the
+hook layer enables a per-CPU deferred queue of up to
+``ARM64_PGTABLE_BATCH_MAX`` (128) ``struct arm64_pgtable_batch_entry`` items
+and delivers each flush as a single ``write_batch(entries, nr, caller)`` call
+in exact program order. When ``CONFIG_ARM64_PGTABLE_WRITE_HOOKS`` is disabled
+or no ``write_batch`` callback is registered, ``arm64_pgtable_write_batch_key``
+remains off and the direct path is unchanged.
+
+Deferrable vs. Synchronous Operations
+-------------------------------------
+
+Only level-3 (leaf PTE) updates in task context (``in_task()``) while
+``is_lazy_mmu_mode_active()`` is true and whose old descriptor value is not
+returned to the caller may be queued:
+
+- **Deferred (queued into ``write_batch``):**
+
+  - Plain L3 writes (``__set_pte``, ``set_ptes``, ``pte_clear``, ``clear_full_ptes``,
+    ``vmap``/``vunmap`` leaf writes): queued as ``ARM64_PGTABLE_BATCH_WRITE``.
+  - ``wrprotect_ptes()`` / ``ptep_set_wrprotect()`` (``fork`` COW protection):
+    returns ``void``; queued as ``ARM64_PGTABLE_BATCH_WRPROTECT``. Backends
+    should compute the replacement descriptor via
+    ``arm64_pgtable_wrprotect_val()`` (which atomically transfers hardware
+    dirty state ``PTE_WRITE && !PTE_RDONLY`` into software ``PTE_DIRTY`` before
+    clearing ``PTE_WRITE`` and setting ``PTE_RDONLY``).
+  - ``modify_prot_start_ptes()`` + ``modify_prot_commit_ptes()`` (``mprotect``):
+    unless ``ARM64_WORKAROUND_2645198`` requires break-before-make, ``start``
+    reads the live PTEs (accumulating accessed/dirty bits across ``nr``) with
+    zero backend calls, and ``commit`` queues
+    ``ARM64_PGTABLE_BATCH_WRITE_PRESERVE_AD`` (or
+    ``ARM64_PGTABLE_BATCH_WRITE_PRESERVE_A`` when explicitly cleaning an
+    already hardware-dirty PTE in ``clean_record_pte()``, so concurrent
+    hardware ``PTE_AF`` updates are still preserved), preserving ``PTE_CONT``
+    across fully covered aligned contiguous blocks without break-before-make
+    violations. On flush, backends should merge concurrent hardware ``PTE_AF``
+    / DBM updates via ``arm64_pgtable_merge_preserve_ad()`` or
+    ``arm64_pgtable_merge_preserve_a()``.
+
+- **Synchronous (never deferred):**
+
+  - ``xchg_entry`` / ``cmpxchg_entry`` / ``clear_range`` (for example
+    ``get_and_clear_full_ptes()`` on file-backed pages, ``ptep_test_and_clear_young``,
+    ``ptep_set_access_flags``), which return the old descriptor or accumulated
+    accessed/dirty state to the caller.
+  - All non-leaf writes (levels -1..2: ``set_pmd``, ``pmd_populate``,
+    ``pmd_clear``, ``set_pud``, ``set_p4d``, ``set_pgd``).
+  - Range writes larger than ``ARM64_PGTABLE_BATCH_MAX`` (dispatched directly
+    to ``write_range``).
+  - Any update outside ``lazy_mmu_mode`` or in hard-IRQ, soft-IRQ, or NMI
+    context.
+
+Flush Points, Lock-Scope Invariant, Preemption, and IRQ Rules
+-------------------------------------------------------------
+
+**Lock-scope invariant:** every queued write must be flushed before the lock
+protecting its slot (the per-page-table spinlock for user tables, or
+``pgtable_split_lock`` / vmalloc serialization for kernel tables) is released.
+In particular, any lazy-MMU section that may invoke a blocking allocator (for
+example ``split_pmd()`` and ``split_pud()`` calling ``GFP_PGTABLE_KERNEL``)
+must bracket the blocking call with ``lazy_mmu_mode_pause()`` and
+``lazy_mmu_mode_resume()`` so direct reclaim or compaction cannot enter rmap
+with lazy-MMU batching still enabled. As a backstop, queuing silently refuses
+``PF_MEMALLOC`` context (shrinkers can legitimately reach lazy sections while
+unmapping pfn-mapped objects).
+
+The per-CPU queue is flushed at every ordering boundary:
+
+1. **Lazy-MMU exit / pause / explicit flush:** ``arch_flush_lazy_mmu_mode()``
+   (called by ``arch_leave_lazy_mmu_mode()``, nested ``lazy_mmu_mode_disable()``,
+   and ``lazy_mmu_mode_pause()``) flushes the queue before emitting
+   ``dsb(ishst); isb()``.
+2. **Buffer or span-table full:** before exceeding ``ARM64_PGTABLE_BATCH_MAX``
+   (128) entries, immediately upon reaching 128, or before adding a fifth
+   distinct page-table page to the queue (so the 4-span summary never overflows
+   or degrades to linear scans).
+3. **Read or synchronous RMW of a queued slot:** ``__ptep_get()`` (checked
+   inline against per-CPU ``arm64_pgtable_batch_nr`` and ``in_task()``, matching
+   the queuing context predicate even under ``local_bh_disable()``) and
+   synchronous L3 hooks (``xchg``, ``cmpxchg``, ``clear_range``, ``write``
+   outside queue) test the 4-page span summary and a 256-bit slot hash bitmap
+   in O(1), flushing only if the slot is actually present in the queue.
+
+   This read-side flush goes beyond the generic ``lazy_mmu`` contract (which
+   assumes callers do not read back PTEs written inside the same lazy section)
+   because several in-tree arm64/mm lazy sections read back slots they just
+   wrote before exiting lazy mode: ``contpte_try_fold()`` /
+   ``__contpte_try_fold()`` (re-reading the block to check foldability),
+   ``__page_table_check_ptes_set()`` (reading old entries on overwrite),
+   ``zap_install_uffd_wp_if_needed()`` -> ``contpte_try_unfold()``,
+   ``split_kernel_leaf_mapping()`` (second endpoint reading a table split by
+   the first), and ``CONFIG_DEBUG_VM`` ``__check_safe_pte_update()``.
+4. **Before any TLB invalidation:** ``local_flush_tlb_all()``,
+   ``flush_tlb_all()``, ``flush_tlb_mm()``, ``__do_flush_tlb_range()``,
+   ``flush_tlb_kernel_range()``, and ``__flush_tlb_kernel_pgtable()`` flush
+   before the leading ``dsb()`` and ``tlbi``.
+5. **Before any non-leaf write or table free:** any level < 3 update (such as
+   ``pmd_populate()`` or ``pmd_clear()`` in ``zap_empty_pte_table()``) and
+   ``table_free()`` / ``table_free_if_marked()`` flush the queue first so
+   child L3 updates always land before parent links change or tables are freed.
+6. **Preemption and context switch:** arm64's lazy MMU mode permits preemption
+   inside kernel lazy sections. Queue mutations run under ``preempt_disable()``,
+   and ``__switch_to()`` checks per-CPU ``arm64_pgtable_batch_nr`` inline
+   (avoiding any out-of-line call when the queue is empty) and flushes any
+   pending queue before ``dsb(ish)`` so updates are never stranded on an old
+   CPU if a task migrates and are never visible to the next task. Because
+   ``__switch_to()`` runs with the runqueue lock held and interrupts disabled,
+   ``write_batch()`` must be safe in scheduler context with IRQs off (no
+   sleeping, no non-raw locks, no wakeups, no synchronous ``printk()`` or
+   ``WARN*()``; use ``printk_deferred()`` for diagnostics).
+7. **Interrupt / soft-IRQ / NMI safety:** only ``in_task()`` touches the
+   per-CPU queue; hard-IRQ, serving-softirq, and NMI callers (such as
+   ``__set_fixmap()`` in ``ghes_iounmap_irq()`` or RCU table-free callbacks)
+   bypass the queue completely and execute synchronously, preventing re-entrant
+   corruption of a task's in-progress queue.

@@ -5,15 +5,23 @@
 
 #include <linux/align.h>
 #include <linux/atomic.h>
+#include <linux/bitops.h>
 #include <linux/cache.h>
 #include <linux/errno.h>
 #include <linux/export.h>
+#include <linux/hash.h>
 #include <linux/init.h>
 #include <linux/jump_label.h>
 #include <linux/kernel.h>
+#include <linux/kstrtox.h>
 #include <linux/log2.h>
 #include <linux/minmax.h>
+#include <linux/mmdebug.h>
+#include <linux/percpu.h>
 #include <linux/pgtable.h>
+#include <linux/preempt.h>
+#include <linux/sched.h>
+#include <linux/string.h>
 #include <linux/vmalloc.h>
 
 #include <asm/cpufeature.h>
@@ -21,6 +29,8 @@
 
 DEFINE_STATIC_KEY_FALSE(arm64_pgtable_write_hooks_key);
 EXPORT_SYMBOL_GPL(arm64_pgtable_write_hooks_key);
+DEFINE_STATIC_KEY_FALSE(arm64_pgtable_write_batch_key);
+EXPORT_SYMBOL_GPL(arm64_pgtable_write_batch_key);
 DEFINE_STATIC_KEY_FALSE(arm64_pgtable_no_table_attrs_key);
 EXPORT_SYMBOL_GPL(arm64_pgtable_no_table_attrs_key);
 DEFINE_STATIC_KEY_FALSE(arm64_pgtable_no_cont_bit_key);
@@ -262,28 +272,33 @@ int arm64_pgtable_write_hooks_register(const struct arm64_pgtable_write_ops *ops
 
 	arm64_pgtable_write_hooks_restrict(ops->restrictions);
 	static_branch_enable(&arm64_pgtable_write_hooks_key);
+	if (ops->write_batch)
+		static_branch_enable(&arm64_pgtable_write_batch_key);
 	return 0;
 }
 
-void __arm64_pgtable_write(ptval_t *slot, ptval_t val, int level)
-{
-	pgtable_write_ops->write_entry(slot, val, level, _RET_IP_);
-}
-EXPORT_SYMBOL_GPL(__arm64_pgtable_write);
+#define PGTABLE_BATCH_MAX_SPANS		4
+#define PGTABLE_BATCH_HASH_BITS		8
+#define PGTABLE_BATCH_HASH_WORDS	(BIT(PGTABLE_BATCH_HASH_BITS) / BITS_PER_LONG)
 
-ptval_t __arm64_pgtable_xchg(ptval_t *slot, ptval_t val, int level)
-{
-	return pgtable_write_ops->xchg_entry(slot, val, level, _RET_IP_);
-}
-EXPORT_SYMBOL_GPL(__arm64_pgtable_xchg);
+struct pgtable_batch_span {
+	unsigned long page;
+	unsigned long lo;
+	unsigned long hi;
+};
 
-ptval_t __arm64_pgtable_cmpxchg(ptval_t *slot, ptval_t old, ptval_t new,
-				int level)
-{
-	return pgtable_write_ops->cmpxchg_entry(slot, old, new, level,
-						_RET_IP_);
-}
-EXPORT_SYMBOL_GPL(__arm64_pgtable_cmpxchg);
+struct pgtable_batch_queue {
+	unsigned int nr;
+	unsigned int nr_spans;
+	bool flushing;
+	struct pgtable_batch_span spans[PGTABLE_BATCH_MAX_SPANS];
+	unsigned long slot_bits[PGTABLE_BATCH_HASH_WORDS];
+	struct arm64_pgtable_batch_entry entries[ARM64_PGTABLE_BATCH_MAX];
+};
+
+DEFINE_PER_CPU(unsigned int, arm64_pgtable_batch_nr);
+EXPORT_PER_CPU_SYMBOL_GPL(arm64_pgtable_batch_nr);
+static DEFINE_PER_CPU(struct pgtable_batch_queue, pgtable_batch_q);
 
 static inline ptval_t pgtable_advance_val(ptval_t val, u64 step)
 {
@@ -294,6 +309,321 @@ static inline ptval_t pgtable_advance_val(ptval_t val, u64 step)
 		return pte_val(pte_advance_pfn(__pte(val), step >> PAGE_SHIFT));
 	return val + step;
 }
+
+static inline unsigned int pgtable_batch_slot_bit(unsigned long addr)
+{
+	return hash_64(addr >> 3, PGTABLE_BATCH_HASH_BITS);
+}
+
+static inline void pgtable_batch_reset_locked(struct pgtable_batch_queue *q)
+{
+	q->nr = 0;
+	q->nr_spans = 0;
+	memset(q->slot_bits, 0, sizeof(q->slot_bits));
+	this_cpu_write(arm64_pgtable_batch_nr, 0);
+}
+
+static void pgtable_batch_flush_locked(struct pgtable_batch_queue *q,
+				       unsigned long caller)
+{
+	unsigned int nr = q->nr;
+
+	if (!nr || unlikely(q->flushing))
+		return;
+
+	q->flushing = true;
+	pgtable_write_ops->write_batch(q->entries, nr, caller);
+	pgtable_batch_reset_locked(q);
+	q->flushing = false;
+}
+
+static int pgtable_batch_find_span(const struct pgtable_batch_queue *q,
+				   unsigned long page)
+{
+	unsigned int i;
+
+	for (i = 0; i < q->nr_spans; i++) {
+		if (q->spans[i].page == page)
+			return i;
+	}
+	return -1;
+}
+
+static void pgtable_batch_record_page_span(struct pgtable_batch_queue *q,
+					   unsigned long lo, unsigned long hi)
+{
+	unsigned long page = lo & PAGE_MASK;
+	int idx = pgtable_batch_find_span(q, page);
+
+	if (idx >= 0) {
+		if (lo < q->spans[idx].lo)
+			q->spans[idx].lo = lo;
+		if (hi > q->spans[idx].hi)
+			q->spans[idx].hi = hi;
+		return;
+	}
+
+	idx = q->nr_spans++;
+	q->spans[idx].page = page;
+	q->spans[idx].lo = lo;
+	q->spans[idx].hi = hi;
+}
+
+static bool pgtable_batch_may_contain(const struct pgtable_batch_queue *q,
+				      unsigned long start, unsigned long end,
+				      unsigned int nr)
+{
+	bool span_hit = false;
+	unsigned int i;
+
+	for (i = 0; i < q->nr_spans; i++) {
+		if (end >= q->spans[i].lo && start <= q->spans[i].hi) {
+			span_hit = true;
+			break;
+		}
+	}
+	if (!span_hit)
+		return false;
+
+	if (nr == 1 && !test_bit(pgtable_batch_slot_bit(start), q->slot_bits))
+		return false;
+
+	return true;
+}
+
+static inline bool pgtable_batch_can_queue(void)
+{
+	if (!arm64_pgtable_write_batch_enabled() ||
+	    !in_task() || !is_lazy_mmu_mode_active())
+		return false;
+	/*
+	 * Refuse to enqueue under PF_MEMALLOC (direct reclaim / compaction).
+	 * Shrinkers can legitimately enter a lazy section while unmapping a
+	 * pfn-mapped object, so fall back silently without warning.
+	 */
+	if (unlikely(current->flags & PF_MEMALLOC))
+		return false;
+	return true;
+}
+
+static void pgtable_batch_flush_now(unsigned long caller)
+{
+	struct pgtable_batch_queue *q;
+
+	if (unlikely(!in_task()))
+		return;
+
+	preempt_disable();
+	q = this_cpu_ptr(&pgtable_batch_q);
+	if (unlikely(q->nr))
+		pgtable_batch_flush_locked(q, caller);
+	preempt_enable();
+}
+
+static void pgtable_batch_flush_if_queued_at(const ptval_t *slot,
+					     unsigned int nr,
+					     unsigned long caller)
+{
+	struct pgtable_batch_queue *q;
+	unsigned long start, end;
+	unsigned int i;
+
+	if (unlikely(!in_task() || !nr))
+		return;
+
+	preempt_disable();
+	q = this_cpu_ptr(&pgtable_batch_q);
+	if (likely(!q->nr) || unlikely(q->flushing))
+		goto out;
+
+	start = (unsigned long)slot;
+	end = start + (unsigned long)(nr - 1) * sizeof(*slot);
+	if (!pgtable_batch_may_contain(q, start, end, nr))
+		goto out;
+
+	for (i = 0; i < q->nr; i++) {
+		unsigned long e = (unsigned long)q->entries[i].slot;
+
+		if (e >= start && e <= end) {
+			pgtable_batch_flush_locked(q, caller);
+			break;
+		}
+	}
+out:
+	preempt_enable();
+}
+
+static bool pgtable_batch_enqueue(ptval_t *slot, ptval_t val, u64 step,
+				  unsigned int nr, int level, u8 op,
+				  unsigned long caller)
+{
+	unsigned long lo = (unsigned long)slot;
+	unsigned long hi = (unsigned long)(slot + nr - 1);
+	unsigned long lo_page = lo & PAGE_MASK;
+	unsigned long hi_page = hi & PAGE_MASK;
+	struct pgtable_batch_queue *q;
+	unsigned int need_spans;
+	unsigned int i;
+
+	preempt_disable();
+	q = this_cpu_ptr(&pgtable_batch_q);
+	if (unlikely(q->flushing)) {
+		preempt_enable();
+		return false;
+	}
+
+	if (q->nr + nr > ARM64_PGTABLE_BATCH_MAX)
+		pgtable_batch_flush_locked(q, caller);
+
+	need_spans = (pgtable_batch_find_span(q, lo_page) < 0) ? 1 : 0;
+	if (hi_page != lo_page && pgtable_batch_find_span(q, hi_page) < 0)
+		need_spans++;
+	if (q->nr_spans + need_spans > PGTABLE_BATCH_MAX_SPANS)
+		pgtable_batch_flush_locked(q, caller);
+
+	for (i = 0; i < nr; i++) {
+		struct arm64_pgtable_batch_entry *e = &q->entries[q->nr++];
+		ptval_t *s = slot + i;
+
+		e->slot = s;
+		e->val = val;
+		e->level = level;
+		e->op = op;
+		__set_bit(pgtable_batch_slot_bit((unsigned long)s),
+			  q->slot_bits);
+		if (i + 1 < nr)
+			val = pgtable_advance_val(val, step);
+	}
+	this_cpu_write(arm64_pgtable_batch_nr, q->nr);
+
+	if (lo_page == hi_page) {
+		pgtable_batch_record_page_span(q, lo, hi);
+	} else {
+		pgtable_batch_record_page_span(q, lo,
+					       (lo_page + PAGE_SIZE) - sizeof(*slot));
+		pgtable_batch_record_page_span(q, hi_page, hi);
+	}
+
+	if (q->nr == ARM64_PGTABLE_BATCH_MAX)
+		pgtable_batch_flush_locked(q, caller);
+
+	preempt_enable();
+	return true;
+}
+
+static void pgtable_batch_submit_sync(ptval_t *slot, ptval_t val, u64 step,
+				      unsigned int nr, int level, u8 op,
+				      unsigned long caller)
+{
+	unsigned int i;
+
+	if (in_task()) {
+		struct pgtable_batch_queue *q;
+
+		preempt_disable();
+		q = this_cpu_ptr(&pgtable_batch_q);
+		if (!unlikely(q->flushing)) {
+			if (q->nr)
+				pgtable_batch_flush_locked(q, caller);
+			while (nr) {
+				unsigned int chunk = min_t(unsigned int, nr,
+							   ARM64_PGTABLE_BATCH_MAX);
+
+				for (i = 0; i < chunk; i++) {
+					struct arm64_pgtable_batch_entry *e =
+						&q->entries[i];
+
+					e->slot = slot + i;
+					e->val = val;
+					e->level = level;
+					e->op = op;
+					if (i + 1 < chunk || nr > chunk)
+						val = pgtable_advance_val(val,
+									  step);
+				}
+				q->nr = chunk;
+				this_cpu_write(arm64_pgtable_batch_nr, chunk);
+				pgtable_batch_flush_locked(q, caller);
+				slot += chunk;
+				nr -= chunk;
+			}
+			preempt_enable();
+			return;
+		}
+		preempt_enable();
+	}
+
+	for (i = 0; i < nr; i++) {
+		struct arm64_pgtable_batch_entry e = {
+			.slot = slot + i,
+			.val = val,
+			.level = level,
+			.op = op,
+		};
+
+		pgtable_write_ops->write_batch(&e, 1, caller);
+		if (i + 1 < nr)
+			val = pgtable_advance_val(val, step);
+	}
+}
+
+void __arm64_pgtable_flush_batch(void)
+{
+	pgtable_batch_flush_now(_RET_IP_);
+}
+EXPORT_SYMBOL_GPL(__arm64_pgtable_flush_batch);
+
+void __arm64_pgtable_flush_if_queued(const ptval_t *slot, unsigned int nr)
+{
+	pgtable_batch_flush_if_queued_at(slot, nr, _RET_IP_);
+}
+EXPORT_SYMBOL_GPL(__arm64_pgtable_flush_if_queued);
+
+void __arm64_pgtable_write(ptval_t *slot, ptval_t val, int level)
+{
+	if (level == ARM64_PGTABLE_LEVEL_L3 && pgtable_batch_can_queue() &&
+	    pgtable_batch_enqueue(slot, val, 0, 1, level,
+				  ARM64_PGTABLE_BATCH_WRITE, _RET_IP_))
+		return;
+
+	if (arm64_pgtable_write_batch_enabled()) {
+		if (level < ARM64_PGTABLE_LEVEL_L3)
+			pgtable_batch_flush_now(_RET_IP_);
+		else
+			pgtable_batch_flush_if_queued_at(slot, 1, _RET_IP_);
+	}
+
+	pgtable_write_ops->write_entry(slot, val, level, _RET_IP_);
+}
+EXPORT_SYMBOL_GPL(__arm64_pgtable_write);
+
+ptval_t __arm64_pgtable_xchg(ptval_t *slot, ptval_t val, int level)
+{
+	if (arm64_pgtable_write_batch_enabled()) {
+		if (level < ARM64_PGTABLE_LEVEL_L3)
+			pgtable_batch_flush_now(_RET_IP_);
+		else
+			pgtable_batch_flush_if_queued_at(slot, 1, _RET_IP_);
+	}
+
+	return pgtable_write_ops->xchg_entry(slot, val, level, _RET_IP_);
+}
+EXPORT_SYMBOL_GPL(__arm64_pgtable_xchg);
+
+ptval_t __arm64_pgtable_cmpxchg(ptval_t *slot, ptval_t old, ptval_t new,
+				int level)
+{
+	if (arm64_pgtable_write_batch_enabled()) {
+		if (level < ARM64_PGTABLE_LEVEL_L3)
+			pgtable_batch_flush_now(_RET_IP_);
+		else
+			pgtable_batch_flush_if_queued_at(slot, 1, _RET_IP_);
+	}
+
+	return pgtable_write_ops->cmpxchg_entry(slot, old, new, level,
+						_RET_IP_);
+}
+EXPORT_SYMBOL_GPL(__arm64_pgtable_cmpxchg);
 
 static void pgtable_write_range_fallback(ptval_t *slot, ptval_t val, u64 step,
 					 unsigned int nr, int level,
@@ -332,6 +662,19 @@ static ptval_t pgtable_clear_range_fallback(ptval_t *slot, unsigned int nr,
 void __arm64_pgtable_write_range(ptval_t *slot, ptval_t val, u64 step,
 				 unsigned int nr, int level)
 {
+	if (level == ARM64_PGTABLE_LEVEL_L3 && nr &&
+	    nr <= ARM64_PGTABLE_BATCH_MAX && pgtable_batch_can_queue() &&
+	    pgtable_batch_enqueue(slot, val, step, nr, level,
+				  ARM64_PGTABLE_BATCH_WRITE, _RET_IP_))
+		return;
+
+	if (arm64_pgtable_write_batch_enabled()) {
+		if (level < ARM64_PGTABLE_LEVEL_L3)
+			pgtable_batch_flush_now(_RET_IP_);
+		else
+			pgtable_batch_flush_if_queued_at(slot, nr, _RET_IP_);
+	}
+
 	if (pgtable_write_ops->write_range) {
 		pgtable_write_ops->write_range(slot, val, step, nr, level,
 					       _RET_IP_);
@@ -343,6 +686,13 @@ EXPORT_SYMBOL_GPL(__arm64_pgtable_write_range);
 
 ptval_t __arm64_pgtable_clear_range(ptval_t *slot, unsigned int nr, int level)
 {
+	if (arm64_pgtable_write_batch_enabled()) {
+		if (level < ARM64_PGTABLE_LEVEL_L3)
+			pgtable_batch_flush_now(_RET_IP_);
+		else
+			pgtable_batch_flush_if_queued_at(slot, nr, _RET_IP_);
+	}
+
 	if (pgtable_write_ops->clear_range)
 		return pgtable_write_ops->clear_range(slot, nr, level,
 						      _RET_IP_);
@@ -354,24 +704,34 @@ void __arm64_pgtable_wrprotect_range(ptval_t *slot, unsigned int nr, int level)
 {
 	unsigned int i;
 
+	if (level == ARM64_PGTABLE_LEVEL_L3 && nr &&
+	    nr <= ARM64_PGTABLE_BATCH_MAX && pgtable_batch_can_queue() &&
+	    pgtable_batch_enqueue(slot, 0, 0, nr, level,
+				  ARM64_PGTABLE_BATCH_WRPROTECT, _RET_IP_))
+		return;
+
+	if (arm64_pgtable_write_batch_enabled()) {
+		if (level < ARM64_PGTABLE_LEVEL_L3)
+			pgtable_batch_flush_now(_RET_IP_);
+		else
+			pgtable_batch_flush_if_queued_at(slot, nr, _RET_IP_);
+	}
+
 	if (pgtable_write_ops->wrprotect_range) {
 		pgtable_write_ops->wrprotect_range(slot, nr, level, _RET_IP_);
 		return;
 	}
 
 	for (i = 0; i < nr; i++) {
-		pte_t pte = __pte(READ_ONCE(slot[i]));
-		pte_t old_pte;
+		ptval_t old_val, new_val, cur = READ_ONCE(slot[i]);
 
 		do {
-			old_pte = pte;
-			pte = pte_wrprotect(pte);
-			pte_val(pte) = pgtable_write_ops->cmpxchg_entry(slot + i,
-									pte_val(old_pte),
-									pte_val(pte),
-									level,
-									_RET_IP_);
-		} while (pte_val(pte) != pte_val(old_pte));
+			old_val = cur;
+			new_val = arm64_pgtable_wrprotect_val(old_val);
+			cur = pgtable_write_ops->cmpxchg_entry(slot + i,
+							       old_val, new_val,
+							       level, _RET_IP_);
+		} while (cur != old_val);
 	}
 }
 EXPORT_SYMBOL_GPL(__arm64_pgtable_wrprotect_range);
@@ -379,6 +739,13 @@ EXPORT_SYMBOL_GPL(__arm64_pgtable_wrprotect_range);
 ptval_t __arm64_pgtable_modify_prot_start_range(ptval_t *slot, unsigned int nr,
 						int level)
 {
+	if (arm64_pgtable_write_batch_enabled()) {
+		if (level < ARM64_PGTABLE_LEVEL_L3)
+			pgtable_batch_flush_now(_RET_IP_);
+		else
+			pgtable_batch_flush_if_queued_at(slot, nr, _RET_IP_);
+	}
+
 	if (pgtable_write_ops->modify_prot_start_range)
 		return pgtable_write_ops->modify_prot_start_range(slot, nr,
 								  level,
@@ -391,8 +758,29 @@ ptval_t __arm64_pgtable_modify_prot_start_range(ptval_t *slot, unsigned int nr,
 
 void __arm64_pgtable_modify_prot_commit_range(ptval_t *slot, ptval_t val,
 					      u64 step, unsigned int nr,
-					      int level)
+					      int level,
+					      enum arm64_pgtable_batch_op op)
 {
+	if (arm64_pgtable_write_batch_enabled()) {
+		if (level == ARM64_PGTABLE_LEVEL_L3 && nr &&
+		    nr <= ARM64_PGTABLE_BATCH_MAX &&
+		    pgtable_batch_can_queue() &&
+		    pgtable_batch_enqueue(slot, val, step, nr, level, op,
+					  _RET_IP_))
+			return;
+
+		if (op != ARM64_PGTABLE_BATCH_WRITE) {
+			pgtable_batch_submit_sync(slot, val, step, nr, level,
+						  op, _RET_IP_);
+			return;
+		}
+
+		if (level < ARM64_PGTABLE_LEVEL_L3)
+			pgtable_batch_flush_now(_RET_IP_);
+		else
+			pgtable_batch_flush_if_queued_at(slot, nr, _RET_IP_);
+	}
+
 	if (pgtable_write_ops->modify_prot_commit_range) {
 		pgtable_write_ops->modify_prot_commit_range(slot, val, step,
 							    nr, level,
@@ -416,6 +804,8 @@ EXPORT_SYMBOL_GPL(__arm64_pgtable_page_alloc);
 
 void __arm64_pgtable_page_free(phys_addr_t pa, unsigned int order)
 {
+	if (arm64_pgtable_write_batch_enabled())
+		pgtable_batch_flush_now(_RET_IP_);
 	if (pgtable_write_ops->table_free)
 		pgtable_write_ops->table_free(pa, order, _RET_IP_);
 }
@@ -423,6 +813,8 @@ EXPORT_SYMBOL_GPL(__arm64_pgtable_page_free);
 
 void __arm64_pgtable_page_free_if_marked(phys_addr_t pa, unsigned int order)
 {
+	if (arm64_pgtable_write_batch_enabled())
+		pgtable_batch_flush_now(_RET_IP_);
 	if (pgtable_write_ops->table_free_if_marked)
 		pgtable_write_ops->table_free_if_marked(pa, order, _RET_IP_);
 }

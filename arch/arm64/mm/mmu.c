@@ -641,7 +641,11 @@ static int split_pmd(pmd_t *pmdp, pmd_t pmd, gfp_t gfp, bool to_cont)
 	pte_t *ptep;
 	int i;
 
+	if (gfpflags_allow_blocking(gfp))
+		lazy_mmu_mode_pause();
 	pte_phys = pgd_pgtable_alloc_init_mm_gfp(PGTABLE_LEVEL_PTE, gfp);
+	if (gfpflags_allow_blocking(gfp))
+		lazy_mmu_mode_resume();
 	if (pte_phys == INVALID_PHYS_ADDR)
 		return -ENOMEM;
 	ptep = (pte_t *)phys_to_virt(pte_phys);
@@ -700,7 +704,11 @@ static int split_pud(pud_t *pudp, pud_t pud, gfp_t gfp, bool to_cont)
 	pmd_t *pmdp;
 	int i;
 
+	if (gfpflags_allow_blocking(gfp))
+		lazy_mmu_mode_pause();
 	pmd_phys = pgd_pgtable_alloc_init_mm_gfp(PGTABLE_LEVEL_PMD, gfp);
+	if (gfpflags_allow_blocking(gfp))
+		lazy_mmu_mode_resume();
 	if (pmd_phys == INVALID_PHYS_ADDR)
 		return -ENOMEM;
 	pmdp = (pmd_t *)phys_to_virt(pmd_phys);
@@ -2341,11 +2349,49 @@ static int __init prevent_memory_remove_init(void)
 early_initcall(prevent_memory_remove_init);
 #endif
 
+static inline bool arm64_pgtable_defer_modify_prot(void)
+{
+	return arm64_pgtable_write_batch_enabled() &&
+	       !alternative_has_cap_unlikely(ARM64_WORKAROUND_2645198);
+}
+
 pte_t modify_prot_start_ptes(struct vm_area_struct *vma, unsigned long addr,
 			     pte_t *ptep, unsigned int nr)
 {
 	struct mm_struct *mm = vma->vm_mm;
 	pte_t pte;
+
+	if (arm64_pgtable_defer_modify_prot()) {
+		unsigned int i;
+
+#ifdef CONFIG_ARM64_CONTPTE
+		if (nr == 1)
+			contpte_try_unfold(mm, addr, ptep, __ptep_get(ptep));
+		else
+			contpte_try_unfold_partial(mm, addr, ptep, nr);
+#endif
+		/*
+		 * Leave the live PTEs in place and defer the actual update to
+		 * modify_prot_commit_ptes(), which commits with
+		 * ARM64_PGTABLE_BATCH_WRITE_PRESERVE_AD so any concurrent
+		 * hardware AF/DBM update is preserved atomically. Do not call
+		 * page_table_check_pte_clear() here: the entries remain live
+		 * and page_table_check_ptes_set() in commit will account for
+		 * clearing the old values as it replaces them.
+		 */
+		pte = __ptep_get(ptep);
+		for (i = 1; i < nr; i++) {
+			pte_t tmp = __ptep_get(ptep + i);
+
+			if (pte_present(pte)) {
+				if (pte_dirty(tmp))
+					pte = pte_mkdirty(pte);
+				if (pte_young(tmp))
+					pte = pte_mkyoung(pte);
+			}
+		}
+		return pte;
+	}
 
 	if (arm64_pgtable_write_hooks_enabled()) {
 #ifdef CONFIG_ARM64_CONTPTE
@@ -2388,7 +2434,8 @@ pte_t ptep_modify_prot_start(struct vm_area_struct *vma, unsigned long addr, pte
 }
 
 static void __modify_prot_commit_range(struct mm_struct *mm, unsigned long addr,
-				       pte_t *ptep, pte_t pte, unsigned int nr)
+				       pte_t *ptep, pte_t pte, unsigned int nr,
+				       enum arm64_pgtable_batch_op op)
 {
 	unsigned int pages;
 
@@ -2401,7 +2448,7 @@ static void __modify_prot_commit_range(struct mm_struct *mm, unsigned long addr,
 
 	page_table_check_ptes_set(mm, addr, ptep, pte, nr);
 	__sync_cache_and_tags(pte, pages);
-	if (IS_ENABLED(CONFIG_DEBUG_VM)) {
+	if (IS_ENABLED(CONFIG_DEBUG_VM) && !arm64_pgtable_defer_modify_prot()) {
 		pte_t check_pte = pte;
 		unsigned int i;
 
@@ -2412,7 +2459,7 @@ static void __modify_prot_commit_range(struct mm_struct *mm, unsigned long addr,
 	}
 	__arm64_pgtable_modify_prot_commit_range(&pte_val(*ptep), pte_val(pte),
 						 mm_page_size(mm), nr,
-						 ARM64_PGTABLE_LEVEL_L3);
+						 ARM64_PGTABLE_LEVEL_L3, op);
 	__set_pte_complete(pte);
 }
 
@@ -2421,6 +2468,8 @@ void modify_prot_commit_ptes(struct vm_area_struct *vma, unsigned long addr,
 			     unsigned int nr)
 {
 	struct mm_struct *mm = vma->vm_mm;
+	enum arm64_pgtable_batch_op op = ARM64_PGTABLE_BATCH_WRITE;
+	bool defer;
 
 	if (!arm64_pgtable_write_hooks_enabled()) {
 		set_ptes(mm, addr, ptep, pte, nr);
@@ -2428,11 +2477,80 @@ void modify_prot_commit_ptes(struct vm_area_struct *vma, unsigned long addr,
 	}
 
 	pte = pte_mknoncont(pte);
+	defer = arm64_pgtable_defer_modify_prot();
+	/*
+	 * Preserve concurrent hardware AF/DBM updates in deferred mode. When
+	 * the caller explicitly clears an already hardware-dirty PTE
+	 * (clean_record_pte), preserve only PTE_AF so hardware access updates
+	 * are not lost while the requested dirty clear takes effect.
+	 */
+	if (defer) {
+		if (pte_hw_dirty(old_pte) && !pte_dirty(pte))
+			op = ARM64_PGTABLE_BATCH_WRITE_PRESERVE_A;
+		else
+			op = ARM64_PGTABLE_BATCH_WRITE_PRESERVE_AD;
+	}
+
+	if (defer) {
+#ifdef CONFIG_ARM64_CONTPTE
+		if (mm != &init_mm) {
+			if (nr == 1) {
+				__modify_prot_commit_range(mm, addr, ptep, pte,
+							   1, op);
+				contpte_try_fold(mm, addr, ptep, pte);
+				return;
+			}
+			if (!arm64_pgtable_no_cont_bit()) {
+				unsigned long end = addr + (nr << mm_page_shift(mm));
+				unsigned long pfn = pte_phys_mm(mm, pte) >> mm_page_shift(mm);
+				pgprot_t prot = pte_pgprot_mm(mm, pte);
+
+				do {
+					unsigned long next = pte_cont_addr_end_mm(mm, addr, end);
+					unsigned int chunk = (next - addr) >> mm_page_shift(mm);
+					bool live_cont = false;
+
+					pte = phys_pte_mm(mm, pfn << mm_page_shift(mm), prot);
+					if (chunk == cont_ptes_mm(mm) &&
+					    pte_valid(pte) &&
+					    pte_valid_cont(__ptep_get(ptep))) {
+						/*
+						 * Keep PTE_CONT unchanged on
+						 * fully covered live contpte
+						 * blocks (only permissions
+						 * change; no BBM violation).
+						 */
+						live_cont = true;
+						pte = pte_mkcont(pte);
+					} else {
+						pte = pte_mknoncont(pte);
+					}
+					__modify_prot_commit_range(mm, addr,
+								   ptep, pte,
+								   chunk, op);
+					if (!live_cont)
+						contpte_try_fold(mm,
+								 next - mm_page_size(mm),
+								 ptep + chunk - 1,
+								 pte_advance_pfn_mm(mm, pte,
+										    chunk - 1));
+					addr = next;
+					ptep += chunk;
+					pfn += chunk;
+				} while (addr != end);
+				return;
+			}
+		}
+#endif
+		__modify_prot_commit_range(mm, addr, ptep, pte, nr, op);
+		return;
+	}
 
 #ifdef CONFIG_ARM64_CONTPTE
 	if (mm != &init_mm) {
 		if (nr == 1) {
-			__modify_prot_commit_range(mm, addr, ptep, pte, 1);
+			__modify_prot_commit_range(mm, addr, ptep, pte, 1,
+						   ARM64_PGTABLE_BATCH_WRITE);
 			contpte_try_fold(mm, addr, ptep, pte);
 			return;
 		}
@@ -2451,7 +2569,9 @@ void modify_prot_commit_ptes(struct vm_area_struct *vma, unsigned long addr,
 					pte = pte_mkcont(pte);
 				else
 					pte = pte_mknoncont(pte);
-				__modify_prot_commit_range(mm, addr, ptep, pte, chunk);
+				__modify_prot_commit_range(mm, addr, ptep, pte,
+							   chunk,
+							   ARM64_PGTABLE_BATCH_WRITE);
 				addr = next;
 				ptep += chunk;
 				pfn += chunk;
@@ -2461,7 +2581,8 @@ void modify_prot_commit_ptes(struct vm_area_struct *vma, unsigned long addr,
 	}
 #endif
 
-	__modify_prot_commit_range(mm, addr, ptep, pte, nr);
+	__modify_prot_commit_range(mm, addr, ptep, pte, nr,
+				   ARM64_PGTABLE_BATCH_WRITE);
 }
 
 void ptep_modify_prot_commit(struct vm_area_struct *vma, unsigned long addr, pte_t *ptep,

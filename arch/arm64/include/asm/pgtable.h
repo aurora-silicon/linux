@@ -131,6 +131,7 @@ static inline void arch_enter_lazy_mmu_mode(void) {}
 
 static inline void arch_flush_lazy_mmu_mode(void)
 {
+	arm64_pgtable_flush_batch();
 	if (test_and_clear_thread_flag(TIF_LAZY_MMU_PENDING))
 		emit_pte_barriers();
 }
@@ -451,6 +452,7 @@ static inline void __set_pte(pte_t *ptep, pte_t pte)
 
 static inline pte_t __ptep_get(pte_t *ptep)
 {
+	arm64_pgtable_flush_if_queued(&pte_val(*ptep), 1);
 	return READ_ONCE(*ptep);
 }
 
@@ -1539,6 +1541,19 @@ static inline pte_t __ptep_get_and_clear(struct mm_struct *mm,
 static inline void __clear_full_ptes(struct mm_struct *mm, unsigned long addr,
 				pte_t *ptep, unsigned int nr, int full)
 {
+	if (arm64_pgtable_write_batch_enabled()) {
+		if (IS_ENABLED(CONFIG_PAGE_TABLE_CHECK)) {
+			unsigned int i;
+
+			for (i = 0; i < nr; i++)
+				page_table_check_pte_clear(mm, addr + i * mm_page_size(mm),
+							   __ptep_get(ptep + i));
+		}
+		__arm64_pgtable_write_range(&pte_val(*ptep), 0, 0, nr,
+					    ARM64_PGTABLE_LEVEL_L3);
+		return;
+	}
+
 	if (nr > 1 && arm64_pgtable_write_hooks_enabled()) {
 		if (IS_ENABLED(CONFIG_PAGE_TABLE_CHECK)) {
 			unsigned int i;
@@ -1620,6 +1635,11 @@ static inline void ___ptep_set_wrprotect(struct mm_struct *mm,
 					 unsigned long address, pte_t *ptep,
 					 pte_t pte)
 {
+	if (arm64_pgtable_write_batch_enabled()) {
+		__arm64_pgtable_wrprotect_range(&pte_val(*ptep), 1,
+						ARM64_PGTABLE_LEVEL_L3);
+		return;
+	}
 	___ptep_set_wrprotect_level(ptep, pte, ARM64_PGTABLE_LEVEL_L3);
 }
 
@@ -1638,7 +1658,8 @@ static inline void __wrprotect_ptes(struct mm_struct *mm, unsigned long address,
 {
 	unsigned int i;
 
-	if (nr > 1 && arm64_pgtable_write_hooks_enabled()) {
+	if ((nr > 1 && arm64_pgtable_write_hooks_enabled()) ||
+	    arm64_pgtable_write_batch_enabled()) {
 		__arm64_pgtable_wrprotect_range(&pte_val(*ptep), nr,
 						ARM64_PGTABLE_LEVEL_L3);
 		return;

@@ -17,6 +17,7 @@
 #include <linux/mmu_notifier.h>
 #include <asm/cputype.h>
 #include <asm/mmu.h>
+#include <asm/pgtable-hooks.h>
 
 /*
  * Raw TLBI operations.
@@ -372,6 +373,7 @@ static inline void __tlbi_sync_s1ish_hyp(void)
  */
 static inline void local_flush_tlb_all(void)
 {
+	arm64_pgtable_flush_batch();
 	dsb(nshst);
 	__tlbi(vmalle1);
 	dsb(nsh);
@@ -380,6 +382,7 @@ static inline void local_flush_tlb_all(void)
 
 static inline void flush_tlb_all(void)
 {
+	arm64_pgtable_flush_batch();
 	dsb(ishst);
 	__tlbi(vmalle1is);
 	__tlbi_sync_s1ish_kernel();
@@ -390,6 +393,7 @@ static inline void flush_tlb_mm(struct mm_struct *mm)
 {
 	unsigned long asid;
 
+	arm64_pgtable_flush_batch();
 	dsb(ishst);
 	asid = __TLBI_VADDR(0, ASID(mm));
 	__tlbi(aside1is, asid);
@@ -617,6 +621,7 @@ static __always_inline void __do_flush_tlb_range(struct vm_area_struct *vma,
 		return;
 	}
 
+	arm64_pgtable_flush_batch();
 	if (!(flags & TLBF_NOBROADCAST))
 		dsb(ishst);
 	else
@@ -708,6 +713,7 @@ static inline void flush_tlb_kernel_range(unsigned long start, unsigned long end
 		return;
 	}
 
+	arm64_pgtable_flush_batch();
 	dsb(ishst);
 	__flush_s1_tlb_range_op(vaale1is, start, pages, stride, 0,
 				TLBI_TTL_UNKNOWN);
@@ -723,6 +729,7 @@ static inline void __flush_tlb_kernel_pgtable(unsigned long kaddr)
 {
 	unsigned long addr = __TLBI_VADDR(kaddr, 0);
 
+	arm64_pgtable_flush_batch();
 	dsb(ishst);
 	__tlbi(vaae1is, addr);
 	__tlbi_sync_s1ish_kernel();

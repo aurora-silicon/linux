@@ -1025,6 +1025,13 @@ struct task_struct *__switch_to(struct task_struct *prev,
 	apple_sprr_thread_switch(next);
 
 	/*
+	 * Flush any deferred per-CPU page-table updates before switching away
+	 * from @prev so updates never remain stranded on this CPU if @prev
+	 * migrates and are ordered by the DSB below.
+	 */
+	arm64_pgtable_flush_batch();
+
+	/*
 	 * Complete any pending TLB or cache maintenance on this CPU in case the
 	 * thread migrates to a different CPU. This full barrier is also
 	 * required by the membarrier system call. Additionally it makes any
