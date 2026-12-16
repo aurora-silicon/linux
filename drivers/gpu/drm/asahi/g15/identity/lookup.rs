@@ -453,15 +453,17 @@ mod tests {
 
     #[test]
     fn size_fallback_returns_index_and_keeps_prefix_opt_in() {
+        let (older_text, older_data) = (0x5c000, 0x114000);
+        let (newer_text, newer_data) = (0x64000, 0x140000);
         let older = Measured {
-            text_size: 0x5c000,
-            data_size: 0x114000,
+            text_size: older_text,
+            data_size: older_data,
             marker: 0x58e88,
             sha256: [0x11; 32],
         };
         let newer = Measured {
-            text_size: 0x64000,
-            data_size: 0x140000,
+            text_size: newer_text,
+            data_size: newer_data,
             marker: 0x5cf28,
             sha256: [0x22; 32],
         };
