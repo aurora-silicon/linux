@@ -211,6 +211,28 @@ pub(crate) const fn hal300_profile_for_version(ver: [u32; 3]) -> &'static AbiPro
     }
 }
 
+/// Maps a `/chosen/{aurora,asahi},g18g-gpu-firmware-profile` receipt string to its ABI profile.
+pub(crate) fn parse_g18g_firmware_profile(raw: &[u8]) -> Option<&'static AbiProfile> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    match &raw[..end] {
+        b"G18G-RTKit-3514.41.1.release" => Some(&PROFILE_HAL300_27_2),
+        b"G18G-RTKit-3514.0.15.release" => Some(&PROFILE_HAL300_27_0),
+        _ => None,
+    }
+}
+
+fn chosen_g18g_firmware_profile() -> Option<&'static AbiProfile> {
+    for prop in [c"aurora,g18g-gpu-firmware-profile", c"asahi,g18g-gpu-firmware-profile"] {
+        let mut buf = [0u8; 64];
+        if shim::of_read_chosen_string(prop, &mut buf) == 0 {
+            if let Some(prof) = parse_g18g_firmware_profile(&buf) {
+                return Some(prof);
+            }
+        }
+    }
+    None
+}
+
 fn chosen_os_fw_version() -> Option<[u32; 3]> {
     for prop in [c"aurora,os-fw-version", c"asahi,os-fw-version"] {
         let mut buf = [0u8; 32];
@@ -237,6 +259,11 @@ pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'s
         }
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 => &PROFILE_HAL200_26_6_2,
         _ => {
+            if spec.is_hal400() {
+                if let Some(prof) = chosen_g18g_firmware_profile() {
+                    return prof;
+                }
+            }
             let mut ver = [0u32; 3];
             if shim::of_read_u32_array(dev, c"apple,firmware-version", &mut ver) == 0 {
                 return hal300_profile_for_version(ver);
@@ -244,7 +271,11 @@ pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'s
             if let Some(chosen) = chosen_os_fw_version() {
                 return hal300_profile_for_version(chosen);
             }
-            &PROFILE_HAL300_27_0
+            if spec.is_hal400() {
+                &PROFILE_HAL300_27_2
+            } else {
+                &PROFILE_HAL300_27_0
+            }
         }
     }
 }

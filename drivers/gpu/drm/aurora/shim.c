@@ -189,8 +189,10 @@ void aurora_shim_tlbi_rvae1os_range(u32 asid, u64 va, u64 size);
 void aurora_shim_tlbi_pages(u32 asid, u64 va, u64 size);
 void aurora_shim_zero_wc(void *ptr, size_t len);
 struct apple_mbox *aurora_shim_mbox_get(struct device *dev, int idx);
+int aurora_shim_mbox_check_lifecycle(struct device *dev, int idx);
 int aurora_shim_mbox_start_cpu(struct apple_mbox *mbox);
 bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox);
+int aurora_shim_psd_set(struct device *dev, const char *name, u32 target);
 int aurora_shim_rtkit_boot_with_log(struct apple_rtkit *rtk, u64 log_msg,
 				    const atomic_t *shmem_ready,
 				    const atomic_t *crashed);
@@ -2527,6 +2529,15 @@ struct apple_mbox *aurora_shim_mbox_get(struct device *dev, int idx)
 	return IS_ERR(mb) ? NULL : mb;
 }
 
+int aurora_shim_mbox_check_lifecycle(struct device *dev, int idx)
+{
+	struct apple_mbox *mb = apple_mbox_get(dev, idx);
+
+	if (IS_ERR(mb))
+		return PTR_ERR(mb);
+	return apple_mbox_ascwrap_v6_require_safe_cpu_lifecycle(mb);
+}
+
 int aurora_shim_mbox_start_cpu(struct apple_mbox *mbox)
 {
 	return mbox ? apple_mbox_ascwrap_v6_start_cpu(mbox) : 0;
@@ -2538,9 +2549,53 @@ bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox)
 }
 #else
 struct apple_mbox *aurora_shim_mbox_get(struct device *dev, int idx) { return NULL; }
+int aurora_shim_mbox_check_lifecycle(struct device *dev, int idx) { return -ENODEV; }
 int aurora_shim_mbox_start_cpu(struct apple_mbox *mbox) { return 0; }
 bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox) { return false; }
 #endif
+
+int aurora_shim_psd_set(struct device *dev, const char *name, u32 target)
+{
+	struct resource *res;
+	void __iomem *base;
+	int i, ret = -ETIMEDOUT;
+
+	if (!dev || !name)
+		return -EINVAL;
+	res = platform_get_resource_byname(to_platform_device(dev),
+					   IORESOURCE_MEM, name);
+	if (!res || resource_size(res) < 0xc0)
+		return -ENODEV;
+
+	base = (res->flags & IORESOURCE_MEM_NONPOSTED) ?
+		ioremap_np(res->start, resource_size(res)) :
+		ioremap(res->start, resource_size(res));
+	if (!base)
+		return -ENOMEM;
+
+	if ((readl(base + 0x80) & 7) == target) {
+		ret = 0;
+		goto out;
+	}
+
+	writel(target, base + 0x90);
+	/* Reading +0x80 clears +0xbc ack; poll ack first, then sample state. */
+	for (i = 0; i < 1000; i++) {
+		if ((readl(base + 0xbc) & BIT(0)) || i >= 5) {
+			if ((readl(base + 0x80) & 7) == target) {
+				ret = 0;
+				break;
+			}
+		}
+		usleep_range(1000, 1200);
+	}
+	if (ret)
+		dev_err(dev, "Aurora GPU: PSD %s -> %u timed out\n",
+			name, target);
+out:
+	iounmap(base);
+	return ret;
+}
 
 #if IS_ENABLED(CONFIG_APPLE_RTKIT)
 struct aurora_boot_log_ctx {
