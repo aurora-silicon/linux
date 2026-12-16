@@ -109,11 +109,6 @@ pub(crate) const CHIP_F_T6040_CAL: u32 = 1 << 27;
 pub(crate) const CHIP_F_ZLS_DEPTH_ONLY: u32 = 1 << 28;
 /// Renders participate in cross-queue firmware waits (`T6041` and M5).
 pub(crate) const CHIP_F_RENDER_CROSS_WAITS: u32 = 1 << 29;
-/// Tier 3 (G13/G14) firmware 27.2 places parameter-buffer `page_list`/`block_list` in kernel
-/// TTB1 (`ParameterListPlacement::KernelGpu`), which the Parameter Manager (`gPM_SP(0)`)
-/// reads and writes from user ASIDs (`drm/asahi/g14_v27_2.rs:725` `Uat::new_adopted(..., true)`).
-/// Firmware-private memory remains isolated by `PTE_AP_FW` (`PTE_FW_SHARED_RW`).
-pub(crate) const CHIP_F_TIER3_SHARE_KERNEL_TTB1: u32 = 1 << 30;
 
 /// Where the Classic 27.2 firmware that powers the GPU off while idle records on the PPL handoff
 /// page whether it is powered, under the handoff lock (stock g16/hw.rs:1155-1159).
@@ -1499,9 +1494,11 @@ impl ChipSpec {
         matches!(self.classic_abi, ClassicWireAbi::Tier3)
     }
 
+    /// User ASIDs share kernel TTB1 with published roots. Tier 3 also needs it
+    /// for the Parameter Manager to reach the kernel GPU page and block lists.
     #[inline]
-    pub(crate) const fn tier3_shares_kernel_ttb1(&self) -> bool {
-        self.is_tier3() && self.has_flag(CHIP_F_TIER3_SHARE_KERNEL_TTB1)
+    pub(crate) const fn shares_kernel_ttb1(&self) -> bool {
+        matches!(self.uat_mode, UatMode::PublishedRoots) || self.is_tier3()
     }
 
     #[inline]
@@ -2385,7 +2382,6 @@ const fn tier3_39(
         sleep_stop: SleepStop::Commit,
         sleep_sram: None,
         flags: CHIP_F_CLEAN_TABLES
-            | CHIP_F_TIER3_SHARE_KERNEL_TTB1
             | CHIP_F_TA_TICKS
             | CHIP_F_RENDER_ATTACHMENTS
             | CHIP_F_NO_VERTEX_CLUSTERING
