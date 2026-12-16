@@ -277,10 +277,10 @@ static int ptmon_last_refused_show(struct seq_file *m, void *v)
 			   GL2_PT_DIAG_OP_SLOTS;
 		const char *name = apple_gl2_ptmon_op_name(slot);
 
-		seq_printf(m, "kernel: seq=%llu cpu=%d op=%#llx (%s) rc=%lld arg0=%#llx arg1=%#llx\n",
+		seq_printf(m, "kernel: seq=%llu cpu=%d op=%#llx (%s) rc=%lld arg0=%#llx arg1=%#llx arg2=%#llx\n",
 			   kref.seq, kref.cpu, kref.op,
 			   name ? name : "UNKNOWN",
-			   kref.rc, kref.arg0, kref.arg1);
+			   kref.rc, kref.arg0, kref.arg1, kref.arg2);
 	}
 
 	if (!dv || READ_ONCE(dv->magic) != GL2_PT_DIAG_MAGIC) {

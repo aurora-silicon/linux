@@ -31,6 +31,9 @@
 #define GL2_PT_ABORT_SP_ABOVE		2U
 #define GL2_PT_ABORT_NO_LIVE_FRAME	3U
 #define GL2_PT_ABORT_RESET_FAIL		4U
+#define GL2_PT_ABORT_RESET_BAD_MPIDR	5U
+#define GL2_PT_ABORT_RESET_BAD_STATE	6U
+#define GL2_PT_ABORT_RESET_EXC		7U
 
 #define GL2_PT_VEC_GXF_ABORT		0x10U
 #define GL2_PT_VEC_RESET_FAIL		0x11U
@@ -269,6 +272,7 @@ struct apple_gl2_ptmon_refusal {
 	s64 rc;
 	u64 arg0;
 	u64 arg1;
+	u64 arg2;
 	int cpu;
 };
 

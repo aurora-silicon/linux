@@ -33,33 +33,51 @@
 
 static struct gl2_pt_at_req ptmon_at_reqs[GL2_PT_MAX_CPUS] __aligned(64);
 
-static void apple_gl2_kvm_load_stage2(u64 vtcr, u64 vttbr)
+static int apple_gl2_kvm_load_stage2(u64 vtcr, u64 vttbr)
 {
 	u64 s2_root_pa = vttbr & GL2_VTTBR_PA_MASK;
 	u64 vttbr_meta = vttbr & GL2_VTTBR_META_MASK;
+	struct apple_gl2_ret ret;
 
 	if (!s2_root_pa) {
-		apple_gl2_ptmon_call(GL2_PT_OP_SET_STAGE2, 0, 0, 0, 0, 0);
-		return;
+		ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_STAGE2,
+					   0, 0, 0, 0, 0);
+		return (int)ret.rc;
 	}
 
-	apple_gl2_ptmon_call(GL2_PT_OP_SET_STAGE2, s2_root_pa, vttbr_meta,
-			     vtcr, 0, 0);
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_SET_STAGE2, s2_root_pa,
+				   vttbr_meta, vtcr, 0, 0);
+	if (unlikely(ret.rc < 0)) {
+		/*
+		 * Fail closed: clear VTTBR_EL2 so no previous VM's stage-2
+		 * root remains installed after a refusal.
+		 */
+		apple_gl2_ptmon_call(GL2_PT_OP_SET_STAGE2, 0, 0, 0, 0, 0);
+		return (int)ret.rc;
+	}
+
+	return 0;
 }
 NOKPROBE_SYMBOL(apple_gl2_kvm_load_stage2);
 
-static void apple_gl2_kvm_enter_guest(u64 hcr, u64 hcrx, bool set_hcrx)
+static int apple_gl2_kvm_enter_guest(u64 hcr, u64 hcrx, bool set_hcrx)
 {
-	apple_gl2_ptmon_call(GL2_PT_OP_ENTER_GUEST_CTX, 0, 0, 0,
-			     hcr, set_hcrx ? hcrx : 0);
+	struct apple_gl2_ret ret;
+
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_ENTER_GUEST_CTX, 0, 0, 0,
+				   hcr, set_hcrx ? hcrx : 0);
+	return (int)ret.rc;
 }
 NOKPROBE_SYMBOL(apple_gl2_kvm_enter_guest);
 
-static void apple_gl2_kvm_leave_guest(u64 hcr, u64 hcrx, bool set_hcrx)
+static int apple_gl2_kvm_leave_guest(u64 hcr, u64 hcrx, bool set_hcrx)
 {
 	u64 flags = set_hcrx ? 0 : GL2_PT_LEAVE_SKIP_HCRX;
+	struct apple_gl2_ret ret;
 
-	apple_gl2_ptmon_call(GL2_PT_OP_LEAVE_GUEST_CTX, flags, 0, 0, 0, 0);
+	ret = apple_gl2_ptmon_call(GL2_PT_OP_LEAVE_GUEST_CTX, flags,
+				   0, 0, 0, 0);
+	return (int)ret.rc;
 }
 NOKPROBE_SYMBOL(apple_gl2_kvm_leave_guest);
 
@@ -290,7 +308,8 @@ static int apple_gl2_map_at_op(u32 op, u32 *gl2_op)
 	}
 }
 
-static u64 apple_gl2_kvm_at_exec(const struct kvm_hyp_at_req *req)
+static int apple_gl2_kvm_at_exec(const struct kvm_hyp_at_req *req,
+				 u64 *par_out)
 {
 	struct gl2_pt_at_req *at;
 	struct apple_gl2_ret ret;
@@ -299,14 +318,16 @@ static u64 apple_gl2_kvm_at_exec(const struct kvm_hyp_at_req *req)
 	unsigned int cpu;
 	u32 at_op;
 
+	*par_out = SYS_PAR_EL1_F;
+
 	if (apple_gl2_map_at_op(req->op, &at_op))
-		return SYS_PAR_EL1_F;
+		return -EINVAL;
 
 	local_irq_save(flags);
 	cpu = smp_processor_id();
 	if (unlikely(cpu >= GL2_PT_MAX_CPUS)) {
 		local_irq_restore(flags);
-		return SYS_PAR_EL1_F;
+		return -ERANGE;
 	}
 
 	at = &ptmon_at_reqs[cpu];
@@ -335,7 +356,11 @@ static u64 apple_gl2_kvm_at_exec(const struct kvm_hyp_at_req *req)
 
 	local_irq_restore(flags);
 
-	return ret.rc == 0 ? ret.val : SYS_PAR_EL1_F;
+	if (unlikely(ret.rc < 0))
+		return (int)ret.rc;
+
+	*par_out = ret.val;
+	return 0;
 }
 NOKPROBE_SYMBOL(apple_gl2_kvm_at_exec);
 

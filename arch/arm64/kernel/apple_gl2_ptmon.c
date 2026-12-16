@@ -33,6 +33,7 @@
 #include <linux/of_address.h>
 #include <linux/percpu.h>
 #include <linux/printk.h>
+#include <linux/ratelimit.h>
 #include <linux/sched/debug.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -279,6 +280,12 @@ const char *apple_gl2_ptmon_abort_name(u32 check_failed)
 		return "NO_LIVE_FRAME";
 	case GL2_PT_ABORT_RESET_FAIL:
 		return "RESET_FAIL";
+	case GL2_PT_ABORT_RESET_BAD_MPIDR:
+		return "RESET_BAD_MPIDR";
+	case GL2_PT_ABORT_RESET_BAD_STATE:
+		return "RESET_BAD_STATE";
+	case GL2_PT_ABORT_RESET_EXC:
+		return "RESET_EXC";
 	default:
 		return "unknown";
 	}
@@ -529,24 +536,29 @@ void apple_gl2_ptmon_read_last_refusal(struct apple_gl2_ptmon_refusal *out)
 	raw_spin_unlock_irqrestore(&ptmon_refusal_lock, flags);
 }
 
-static void ptmon_record_refusal(u64 op, s64 rc, u64 a0, u64 a1)
+static DEFINE_RATELIMIT_STATE(ptmon_refusal_rs, 60 * HZ, 1);
+
+static void ptmon_record_refusal(u64 op, s64 rc, u64 a0, u64 a1, u64 a2)
 {
 	unsigned long flags;
 	u32 slot = (op >= GL2_PT_OP_BASE) ? (u32)(op - GL2_PT_OP_BASE) : GL2_PT_DIAG_OP_SLOTS;
 	const char *name = apple_gl2_ptmon_op_name(slot);
 	int cpu = raw_smp_processor_id();
+	u64 seq;
 
 	raw_spin_lock_irqsave(&ptmon_refusal_lock, flags);
-	ptmon_last_refusal.seq++;
+	seq = ++ptmon_last_refusal.seq;
 	ptmon_last_refusal.op = op;
 	ptmon_last_refusal.rc = rc;
 	ptmon_last_refusal.arg0 = a0;
 	ptmon_last_refusal.arg1 = a1;
+	ptmon_last_refusal.arg2 = a2;
 	ptmon_last_refusal.cpu = cpu;
 	raw_spin_unlock_irqrestore(&ptmon_refusal_lock, flags);
 
-	pr_err_ratelimited("CPU%d: op %#llx (%s) refused: rc=%lld a0=%#llx a1=%#llx\n",
-			   cpu, op, name ? name : "unknown", rc, a0, a1);
+	if (__ratelimit(&ptmon_refusal_rs))
+		pr_err("CPU%d: op %#llx (%s) refused (seq=%llu): rc=%lld a0=%#llx a1=%#llx a2=%#llx\n",
+		       cpu, op, name ? name : "unknown", seq, rc, a0, a1, a2);
 }
 
 struct apple_gl2_ret apple_gl2_ptmon_call(u64 op, u64 a0, u64 a1,
@@ -566,7 +578,7 @@ struct apple_gl2_ret apple_gl2_ptmon_call(u64 op, u64 a0, u64 a1,
 		if (slot < GL2_PT_DIAG_OP_SLOTS)
 			raw_cpu_inc(ptmon_kstats.op_errors[slot]);
 		raw_cpu_inc(ptmon_kstats.total_errors);
-		ptmon_record_refusal(op, ret.rc, a0, a1);
+		ptmon_record_refusal(op, ret.rc, a0, a1, a2);
 
 		if (unlikely(ret.rc == -EFAULT) && ptmon_crash_rec &&
 		    READ_ONCE(ptmon_crash_rec->magic) == GL2_PT_CRASH_MAGIC) {
@@ -1464,7 +1476,7 @@ static int __init apple_gl2_ptmon_early_init(void)
 		unregister_die_notifier(&ptmon_die_nb);
 		raw_cpu_inc(ptmon_kstats.op_errors[GL2_PT_OP_ARM_CPU - GL2_PT_OP_BASE]);
 		raw_cpu_inc(ptmon_kstats.total_errors);
-		ptmon_record_refusal(GL2_PT_OP_ARM_CPU, ret.rc, 0, 0);
+		ptmon_record_refusal(GL2_PT_OP_ARM_CPU, ret.rc, 0, 0, 0);
 		ptmon_trace.stop_reason = "ARM_CPU failed";
 		pr_err("ARM_CPU(0) failed: %lld; monitor left unarmed\n", ret.rc);
 		return 0;
@@ -1568,7 +1580,7 @@ int apple_gl2_ptmon_late_arm(void)
 		arm64_vmsa_ops_unregister(&apple_gl2_vmsa_ops);
 		raw_cpu_inc(ptmon_kstats.op_errors[GL2_PT_OP_ARM_CPU - GL2_PT_OP_BASE]);
 		raw_cpu_inc(ptmon_kstats.total_errors);
-		ptmon_record_refusal(GL2_PT_OP_ARM_CPU, ret.rc, 0, 0);
+		ptmon_record_refusal(GL2_PT_OP_ARM_CPU, ret.rc, 0, 0, 0);
 		ptmon_trace.stop_reason = "late ARM_CPU failed";
 		pr_err("late-arm: ARM_CPU(0) failed: %lld\n", ret.rc);
 		rc = (int)ret.rc;
