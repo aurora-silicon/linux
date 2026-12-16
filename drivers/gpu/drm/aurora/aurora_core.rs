@@ -468,7 +468,7 @@ mod tests {
 
     #[test]
     fn test_chip_table_coverage() {
-        eqs!(chip::CHIPS.len() => 15, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
+        eqs!(chip::CHIPS.len() => 16, ok!(chip::lookup_by_id(0x6050)).gpu_variant => 'S' as u32);
         let ids = [
             0x8122, 0x6030, 0x6031, 0x6032, 0x6034, 0x8132, 0x6040, 0x6041, 0x8140, 0x6050,
             0x8142, 0x8152,
@@ -7297,7 +7297,7 @@ mod tests {
         for s in crate::chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
             assert_eq!(ring::rt_tier(s), rt::Tier::M5); checks!(!ring::render_ray(s)); m5 += 1;
         }
-        assert_eq!(m5, 6);
+        assert_eq!(m5, 7);
     }
 
     #[test]
@@ -8213,10 +8213,17 @@ mod tests {
         checks!(ctl.arm(ctl.can_restart(neo), quiet, 0).is_ok()); ok!(ctl.cancel());
         ctl.fabric = FabricSnapshot::capture(classic, 0x0100_1000, |_| 1);
         checks!(ctl.arm(ctl.can_restart(classic), quiet, 0).is_ok()); ok!(ctl.cancel());
-        for spec in chip::CHIPS.iter().filter(|s| s.is_m5_family()) {
+        for spec in chip::CHIPS
+            .iter()
+            .filter(|s| s.is_m5_family() && !s.has_flag(chip::CHIP_F_PSD_POWER))
+        {
             checks!(ctl.arm(ctl.can_restart(spec), quiet, 0).is_ok());
             ok!(ctl.cancel());
         }
+        assert_eq!(
+            ctl.arm(ctl.can_restart(ok!(chip::lookup_by_id(0x8152))), quiet, 0),
+            Err(EOPNOTSUPP)
+        );
     }
 
     #[test]
@@ -8241,13 +8248,17 @@ mod tests {
             let mut m = dual; m.flags &= !flag; checks!(!sleep::supported(&m));
         }
         dual.hal_gen = 300; checks!(!sleep::supported(&dual));
-        for spec in chip::CHIPS.iter().filter(|s| s.hal_gen >= 300) {
+        for spec in chip::CHIPS
+            .iter()
+            .filter(|s| s.hal_gen >= 300 && !s.has_flag(chip::CHIP_F_PSD_POWER))
+        {
             checks!(sleep::supported(spec));
             let mut b = *spec; b.flags |= CHIP_F_FABRIC_BRIDGE | CHIP_F_DUAL_ASC;
             checks!(!sleep::supported(&b));
             let mut no_prep = *spec; no_prep.flags &= !CHIP_F_M5_FW_PREP;
             checks!(!sleep::supported(&no_prep));
         }
+        checks!(!sleep::supported(ok!(chip::lookup_by_id(0x8152))));
         eqs!(
             sleep::policy_flags(t6030) => sleep::SLEEP_F_CLASSIC | sleep::SLEEP_F_STRICT_RAISE_POLL,
             sleep::policy_flags(ok!(chip::lookup_by_id(0x8132))) =>
