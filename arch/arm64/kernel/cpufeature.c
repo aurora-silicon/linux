@@ -1891,6 +1891,16 @@ has_useable_cnp(const struct arm64_cpu_capabilities *entry, int scope)
 	if (cpus_have_cap(ARM64_WORKAROUND_DISABLE_CNP))
 		return false;
 
+	/*
+	 * Enabling swapper CnP during setup_system_features() replaces
+	 * TTBR1_EL1 directly from the idmap. Skip CnP if an active VMSA
+	 * backend forbids direct TTBR1_EL1 replacement and CnP is not
+	 * already set.
+	 */
+	if (arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_TTBR1_REPLACE) &&
+	    !(read_sysreg(ttbr1_el1) & TTBRx_EL1_CnP))
+		return false;
+
 	return has_cpuid_feature(entry, scope);
 }
 

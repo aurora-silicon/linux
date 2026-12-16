@@ -45,6 +45,7 @@
 #include <asm/tlbflush.h>
 #include <asm/pgalloc.h>
 #include <asm/kfence.h>
+#include <asm/vmsa_ops.h>
 
 #define NO_BLOCK_MAPPINGS	BIT(0)
 #define NO_CONT_MAPPINGS	BIT(1)
@@ -1003,6 +1004,9 @@ static int __init linear_map_split_to_ptes(void *__unused)
 void __init linear_map_maybe_split_to_ptes(void)
 {
 	if (linear_map_requires_bbml3 && !system_supports_bbml3()) {
+		if (WARN_ON_ONCE(arm64_vmsa_has_cap(ARM64_VMSA_CAP_NO_TTBR1_REPLACE) &&
+				 num_online_cpus() > 1))
+			return;
 		init_idmap_kpti_bbml3_flag();
 		stop_machine(linear_map_split_to_ptes, NULL, cpu_online_mask);
 	}

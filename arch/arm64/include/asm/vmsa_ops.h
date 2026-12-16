@@ -52,6 +52,16 @@ struct task_struct;
  */
 #define ARM64_VMSA_CAP_NO_EFI_RUNTIME	BIT(3)
 
+/**
+ * ARM64_VMSA_CAP_NO_TTBR1_REPLACE - Forbid runtime TTBR1_EL1 replacement
+ *
+ * When declared in struct arm64_vmsa_ops.caps, the kernel must not replace
+ * TTBR1_EL1 directly after backend registration (for example via
+ * __cpu_replace_ttbr1() to enable swapper CnP during setup_system_features(),
+ * or parking secondary CPUs in wait_linear_map_split_to_ptes()).
+ */
+#define ARM64_VMSA_CAP_NO_TTBR1_REPLACE	BIT(4)
+
 #ifdef CONFIG_ARM64_VMSA_OPS
 
 /**
