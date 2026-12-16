@@ -18,6 +18,7 @@
 #include <asm/alternative.h>
 #include <asm/barrier.h>
 #include <asm/kvm_arm.h>
+#include <asm/kvm_asm.h>
 #include <asm/kvm_hyp_mon.h>
 #include <asm/kvm_mmu.h>
 #include <asm/kvm_pgtable.h>
@@ -301,3 +302,106 @@ void kvm_hyp_mon_write_por_el0(u64 val)
 	write_sysreg_s(val, SYS_POR_EL0);
 }
 NOKPROBE_SYMBOL(kvm_hyp_mon_write_por_el0);
+
+static bool __direct_at_s1e1p(u32 op, u64 vaddr, u64 pstate_pan)
+{
+	u64 host_pan;
+	bool fail;
+
+	host_pan = read_sysreg_s(SYS_PSTATE_PAN);
+	write_sysreg_s(pstate_pan, SYS_PSTATE_PAN);
+
+	switch (op) {
+	case OP_AT_S1E1RP:
+		fail = __kvm_at(OP_AT_S1E1RP, vaddr);
+		break;
+	case OP_AT_S1E1WP:
+		fail = __kvm_at(OP_AT_S1E1WP, vaddr);
+		break;
+	default:
+		WARN_ON_ONCE(1);
+		fail = true;
+		break;
+	}
+
+	write_sysreg_s(host_pan, SYS_PSTATE_PAN);
+
+	return fail;
+}
+NOKPROBE_SYMBOL(__direct_at_s1e1p);
+
+u64 kvm_hyp_mon_at_exec(const struct kvm_hyp_at_req *req)
+{
+	u64 saved_vttbr = 0, saved_vtcr = 0, saved_por_el0 = 0;
+	u64 par = SYS_PAR_EL1_F;
+	bool fail;
+
+	if (static_branch_unlikely(&kvm_hyp_mon_enabled)) {
+		if (kvm_hyp_mon_ops->at_exec)
+			return kvm_hyp_mon_ops->at_exec(req);
+	}
+
+	if (req->switch_s2) {
+		saved_vttbr = read_sysreg(vttbr_el2);
+		saved_vtcr = read_sysreg(vtcr_el2);
+		__direct_load_stage2(req->vtcr, req->vttbr);
+	}
+
+	if (req->switch_por_el0) {
+		saved_por_el0 = read_sysreg_s(SYS_POR_EL0);
+		write_sysreg_s(req->por_el0, SYS_POR_EL0);
+	}
+
+	write_sysreg_hcr(req->hcr);
+	isb();
+
+	switch (req->op) {
+	case OP_AT_S1E1RP:
+	case OP_AT_S1E1WP:
+		fail = __direct_at_s1e1p(req->op, req->vaddr, req->pstate_pan);
+		break;
+	case OP_AT_S1E1R:
+		fail = __kvm_at(OP_AT_S1E1R, req->vaddr);
+		break;
+	case OP_AT_S1E1W:
+		fail = __kvm_at(OP_AT_S1E1W, req->vaddr);
+		break;
+	case OP_AT_S1E0R:
+		fail = __kvm_at(OP_AT_S1E0R, req->vaddr);
+		break;
+	case OP_AT_S1E0W:
+		fail = __kvm_at(OP_AT_S1E0W, req->vaddr);
+		break;
+	case OP_AT_S1E1A:
+		fail = __kvm_at(OP_AT_S1E1A, req->vaddr);
+		break;
+	default:
+		WARN_ON_ONCE(1);
+		fail = true;
+		break;
+	}
+
+	if (!fail)
+		par = read_sysreg_par();
+
+	write_sysreg_hcr(req->restore_hcr);
+	if (req->restore_isb)
+		isb();
+	else if (req->switch_s2)
+		/*
+		 * ARM errata 1165522 and 1530923 require TGE to be 1 before
+		 * we update the guest state.
+		 */
+		asm(ALTERNATIVE("nop", "isb", ARM64_WORKAROUND_SPECULATIVE_AT));
+
+	if (req->switch_por_el0)
+		write_sysreg_s(saved_por_el0, SYS_POR_EL0);
+
+	if (req->switch_s2) {
+		write_sysreg(saved_vttbr, vttbr_el2);
+		write_sysreg(saved_vtcr, vtcr_el2);
+	}
+
+	return par;
+}
+NOKPROBE_SYMBOL(kvm_hyp_mon_at_exec);

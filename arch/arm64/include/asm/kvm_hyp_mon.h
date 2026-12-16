@@ -18,6 +18,7 @@
 
 #include <asm/alternative.h>
 #include <asm/kvm_arm.h>
+#include <asm/kvm_asm.h>
 #include <asm/kvm_pgtable.h>
 #include <asm/sysreg.h>
 #include <asm/tlbflush.h>
@@ -69,6 +70,34 @@ struct kvm_hyp_tlb_req {
 };
 
 /**
+ * struct kvm_hyp_at_req - Parameters for a mediated AT instruction sequence
+ * @op:             Encoded AT operation (OP_AT_S1E1R/W/A/RP/WP, OP_AT_S1E0R/W).
+ * @vaddr:          Virtual address to translate.
+ * @hcr:            Guest HCR_EL2 value to install for the AT operation.
+ * @restore_hcr:    Host HCR_EL2 value to restore after the AT operation.
+ * @pstate_pan:     Guest PSTATE.PAN bit (used by OP_AT_S1E1RP/WP).
+ * @vtcr:           Stage-2 VTCR_EL2 value (used when @switch_s2 is true).
+ * @vttbr:          Stage-2 VTTBR_EL2 value (used when @switch_s2 is true).
+ * @por_el0:        Guest POR_EL0 value (used when @switch_por_el0 is true).
+ * @switch_s2:      True to temporarily switch VTCR_EL2/VTTBR_EL2.
+ * @switch_por_el0: True to temporarily switch POR_EL0.
+ * @restore_isb:    True to emit an unconditional ISB after restoring HCR_EL2.
+ */
+struct kvm_hyp_at_req {
+	u32	op;
+	u64	vaddr;
+	u64	hcr;
+	u64	restore_hcr;
+	u64	pstate_pan;
+	u64	vtcr;
+	u64	vttbr;
+	u64	por_el0;
+	bool	switch_s2;
+	bool	switch_por_el0;
+	bool	restore_isb;
+};
+
+/**
  * struct kvm_hyp_mon_ops - Backend operations for VHE EL2 KVM mediation
  * @s2_alloc_root:  Register a newly allocated, zeroed stage-2 root table
  *                  (canonical or nested shadow) at @phys of @size bytes,
@@ -113,6 +142,14 @@ struct kvm_hyp_tlb_req {
  *                  Whether EL2 writes to POR_EL0 are blocked by a given
  *                  platform monitor is currently unknown on hardware without
  *                  FEAT_S1POE.
+ * @at_exec:        Temporarily install the guest context in @req, execute the
+ *                  requested AT instruction, restore host state, and return
+ *                  PAR_EL1 (or SYS_PAR_EL1_F on failure). Note that
+ *                  __kvm_at_s1e01_fast passes vcpu->arch.hcr_el2 (E2H=1,
+ *                  TGE=0, VM=1, TIDCP=1), while __kvm_at_s1e2 derives @hcr
+ *                  from HCR_HOST_VHE_FLAGS (E2H=1, TGE=0, VM=1, TIDCP=0, plus
+ *                  NV|NV1 when !E2H in guest EL2); no guest instructions run
+ *                  during @at_exec.
  *
  * Any callback left NULL falls back to the built-in in-kernel operation.
  */
@@ -137,6 +174,7 @@ struct kvm_hyp_mon_ops {
 	void (*leave_guest)(u64 hcr, u64 hcrx, bool set_hcrx);
 	int (*tlb_exec)(const struct kvm_hyp_tlb_req *req);
 	void (*write_por_el0)(u64 val);
+	u64 (*at_exec)(const struct kvm_hyp_at_req *req);
 };
 
 static inline int kvm_hyp_tlbi_s1e2_op(u64 va, u64 sys_encoding)
@@ -377,6 +415,7 @@ void kvm_hyp_mon_enter_guest(u64 hcr, u64 hcrx, bool set_hcrx);
 void kvm_hyp_mon_leave_guest(u64 hcr, u64 hcrx, bool set_hcrx);
 int kvm_hyp_mon_tlb_exec(const struct kvm_hyp_tlb_req *req);
 void kvm_hyp_mon_write_por_el0(u64 val);
+u64 kvm_hyp_mon_at_exec(const struct kvm_hyp_at_req *req);
 
 #else /* !CONFIG_KVM_ARM_HYP_MEDIATION || __KVM_NVHE_HYPERVISOR__ */
 
@@ -541,6 +580,103 @@ static __always_inline int kvm_hyp_mon_tlb_exec(const struct kvm_hyp_tlb_req *re
 static __always_inline void kvm_hyp_mon_write_por_el0(u64 val)
 {
 	write_sysreg_s(val, SYS_POR_EL0);
+}
+
+static __always_inline bool __kvm_hyp_at_s1e1p(u32 op, u64 vaddr,
+					       u64 pstate_pan)
+{
+	u64 host_pan;
+	bool fail;
+
+	host_pan = read_sysreg_s(SYS_PSTATE_PAN);
+	write_sysreg_s(pstate_pan, SYS_PSTATE_PAN);
+
+	switch (op) {
+	case OP_AT_S1E1RP:
+		fail = __kvm_at(OP_AT_S1E1RP, vaddr);
+		break;
+	case OP_AT_S1E1WP:
+		fail = __kvm_at(OP_AT_S1E1WP, vaddr);
+		break;
+	default:
+		WARN_ON_ONCE(1);
+		fail = true;
+		break;
+	}
+
+	write_sysreg_s(host_pan, SYS_PSTATE_PAN);
+
+	return fail;
+}
+
+static __always_inline u64 kvm_hyp_mon_at_exec(const struct kvm_hyp_at_req *req)
+{
+	u64 saved_vttbr = 0, saved_vtcr = 0, saved_por_el0 = 0;
+	u64 par = SYS_PAR_EL1_F;
+	bool fail;
+
+	if (req->switch_s2) {
+		saved_vttbr = read_sysreg(vttbr_el2);
+		saved_vtcr = read_sysreg(vtcr_el2);
+		kvm_hyp_mon_load_stage2(req->vtcr, req->vttbr);
+	}
+
+	if (req->switch_por_el0) {
+		saved_por_el0 = read_sysreg_s(SYS_POR_EL0);
+		write_sysreg_s(req->por_el0, SYS_POR_EL0);
+	}
+
+	write_sysreg_hcr(req->hcr);
+	isb();
+
+	switch (req->op) {
+	case OP_AT_S1E1RP:
+	case OP_AT_S1E1WP:
+		fail = __kvm_hyp_at_s1e1p(req->op, req->vaddr, req->pstate_pan);
+		break;
+	case OP_AT_S1E1R:
+		fail = __kvm_at(OP_AT_S1E1R, req->vaddr);
+		break;
+	case OP_AT_S1E1W:
+		fail = __kvm_at(OP_AT_S1E1W, req->vaddr);
+		break;
+	case OP_AT_S1E0R:
+		fail = __kvm_at(OP_AT_S1E0R, req->vaddr);
+		break;
+	case OP_AT_S1E0W:
+		fail = __kvm_at(OP_AT_S1E0W, req->vaddr);
+		break;
+	case OP_AT_S1E1A:
+		fail = __kvm_at(OP_AT_S1E1A, req->vaddr);
+		break;
+	default:
+		WARN_ON_ONCE(1);
+		fail = true;
+		break;
+	}
+
+	if (!fail)
+		par = read_sysreg_par();
+
+	write_sysreg_hcr(req->restore_hcr);
+	if (req->restore_isb)
+		isb();
+	else if (req->switch_s2)
+		/*
+		 * ARM errata 1165522 and 1530923 require TGE to be 1 before
+		 * we update the guest state.
+		 */
+		asm(ALTERNATIVE("nop", "isb", ARM64_WORKAROUND_SPECULATIVE_AT));
+
+	if (req->switch_por_el0)
+		write_sysreg_s(saved_por_el0, SYS_POR_EL0);
+
+	if (req->switch_s2) {
+		write_sysreg(saved_vttbr, vttbr_el2);
+		write_sysreg(saved_vtcr, vtcr_el2);
+	}
+
+	return par;
 }
 
 #endif /* CONFIG_KVM_ARM_HYP_MEDIATION && !__KVM_NVHE_HYPERVISOR__ */
