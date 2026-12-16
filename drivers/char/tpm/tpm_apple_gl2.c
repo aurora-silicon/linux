@@ -57,6 +57,7 @@ module_param(probe_selftest, bool, 0444);
 MODULE_PARM_DESC(probe_selftest, "Run hardware isolation selftest automatically during probe");
 
 struct gl2_ftpm_selftest {
+	bool fault_tests_skipped;
 	bool el2_read_code_blocked;
 	bool el2_read_state_blocked;
 	bool el2_write_state_blocked;
@@ -248,7 +249,13 @@ int apple_gl2_map_carveout(phys_addr_t phys_base, unsigned long *va_out)
 		return 0;
 	}
 
-	area = get_vm_area(GL2_FTPM_TOTAL_SIZE, VM_ALLOC);
+	/*
+	 * Use VM_IOREMAP (not VM_ALLOC) so vread_iter() / /proc/kcore treats
+	 * the GL2 carveout as an I/O hole instead of dereferencing guarded-only
+	 * CODE/STATE/STACKS pages, which would route to GXF_ABORT_EL1 once
+	 * GXF is armed and locked.
+	 */
+	area = get_vm_area(GL2_FTPM_TOTAL_SIZE, VM_IOREMAP);
 	if (!area)
 		return -ENOMEM;
 
@@ -393,22 +400,42 @@ static void gl2_ftpm_run_selftest(struct gl2_ftpm_priv *priv)
 	u64 tmp = 0xdeadbeefcafebabeULL;
 	u32 magic = 0;
 
-	st->el2_read_code_blocked =
-		copy_from_kernel_nofault(&tmp, (void *)(priv->va_base + GL2_FTPM_CODE_OFF),
-					 sizeof(tmp)) == -EFAULT;
-	st->el2_read_state_blocked =
-		copy_from_kernel_nofault(&tmp, (void *)(priv->va_base + GL2_FTPM_STATE_OFF),
-					 sizeof(tmp)) == -EFAULT;
-	st->el2_write_state_blocked =
-		copy_to_kernel_nofault((void *)(priv->va_base + GL2_FTPM_STATE_OFF),
-				       &tmp, sizeof(tmp)) == -EFAULT;
+	/*
+	 * Once GXF is enabled and locked, a normal-EL2 permission fault on any
+	 * page that GL2 can access (CODE, STATE, RO_VIEW write) is delivered
+	 * to GXF_ABORT_EL1 rather than the kernel's exception vectors, so the
+	 * kernel's extable fixup never runs. Skip the deliberate-fault probes
+	 * while armed and keep every non-faulting check.
+	 */
+	if (apple_gl2_is_gxf_armed()) {
+		st->fault_tests_skipped = true;
+		st->el2_read_code_blocked = false;
+		st->el2_read_state_blocked = false;
+		st->el2_write_state_blocked = false;
+		st->el2_write_ro_blocked = false;
+	} else {
+		st->fault_tests_skipped = false;
+		st->el2_read_code_blocked =
+			copy_from_kernel_nofault(&tmp,
+						 (void *)(priv->va_base + GL2_FTPM_CODE_OFF),
+						 sizeof(tmp)) == -EFAULT;
+		st->el2_read_state_blocked =
+			copy_from_kernel_nofault(&tmp,
+						 (void *)(priv->va_base + GL2_FTPM_STATE_OFF),
+						 sizeof(tmp)) == -EFAULT;
+		st->el2_write_state_blocked =
+			copy_to_kernel_nofault((void *)(priv->va_base + GL2_FTPM_STATE_OFF),
+					       &tmp, sizeof(tmp)) == -EFAULT;
+		st->el2_write_ro_blocked =
+			copy_to_kernel_nofault((void *)(priv->va_base + GL2_FTPM_RO_OFF),
+					       &magic, sizeof(magic)) == -EFAULT;
+	}
+
 	st->el2_read_ro_ok =
-		copy_from_kernel_nofault(&magic, (void *)(priv->va_base + GL2_FTPM_RO_OFF),
+		copy_from_kernel_nofault(&magic,
+					 (void *)(priv->va_base + GL2_FTPM_RO_OFF),
 					 sizeof(magic)) == 0 &&
 		magic == GL2_FTPM_RO_MAGIC;
-	st->el2_write_ro_blocked =
-		copy_to_kernel_nofault((void *)(priv->va_base + GL2_FTPM_RO_OFF),
-				       &magic, sizeof(magic)) == -EFAULT;
 	/* Only CPUs the hotplug callback set up have anywhere to genter to. */
 	st->gl2_ping_ok = gl2_ftpm_global == priv &&
 		gl2_ftpm_call(GL2_FTPM_OP_PING, 0, 0, 0) == GL2_FTPM_PING_MAGIC;
@@ -479,11 +506,15 @@ static ssize_t selftest_show(struct device *dev, struct device_attribute *attr,
 		"sprr_config:             %#llx (lock_cfg=%d lock_kperm=%d)\n"
 		"gxf_config:              %#llx\n"
 		"ak_id:                   %*phN\n",
-		st->el2_read_code_blocked ? "PASS" : "FAIL",
-		st->el2_read_state_blocked ? "PASS" : "FAIL",
-		st->el2_write_state_blocked ? "PASS" : "FAIL",
+		st->fault_tests_skipped ? "SKIP (GXF armed)" :
+			(st->el2_read_code_blocked ? "PASS" : "FAIL"),
+		st->fault_tests_skipped ? "SKIP (GXF armed)" :
+			(st->el2_read_state_blocked ? "PASS" : "FAIL"),
+		st->fault_tests_skipped ? "SKIP (GXF armed)" :
+			(st->el2_write_state_blocked ? "PASS" : "FAIL"),
 		st->el2_read_ro_ok ? "PASS" : "FAIL",
-		st->el2_write_ro_blocked ? "PASS" : "FAIL",
+		st->fault_tests_skipped ? "SKIP (GXF armed)" :
+			(st->el2_write_ro_blocked ? "PASS" : "FAIL"),
 		st->gl2_ping_ok ? "PASS" : "FAIL",
 		st->sprr_config,
 		!!(st->sprr_config & APPLE_SPRR_LOCK_CONFIG),
