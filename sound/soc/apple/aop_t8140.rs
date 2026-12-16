@@ -364,8 +364,9 @@ impl PowerDomain {
     /// Takes a runtime-PM reference on the domain.
     ///
     /// Every caller runs inside [`AopT8140::with_fabric_raised`], after the
-    /// low-power microphone's first report has proven the audio fabric up, so a
-    /// single request suffices. A failed resume leaves the virtual domain
+    /// low-power microphone's first report has proven the audio fabric up, or
+    /// takes another reference on leaves a started back-end holds, so a single
+    /// request suffices. A failed resume leaves the virtual domain
     /// device in the runtime-PM error state, where every later request fails
     /// with EINVAL; balance the usage count and clear that state so a later
     /// open can try again.
@@ -497,6 +498,9 @@ struct SndSocT8140AopData {
     pd_tx0: Option<PowerDomain>,
     pd_leap_mca: Option<PowerDomain>,
     pd_rx0: Option<PowerDomain>,
+    /// The speaker back-end holds the speaker leaves (from its startup to
+    /// its shutdown), see [`SndSocT8140AopData::spkr_leaves_up`].
+    spkr_be_up: AtomicFlag,
     /// A speaker stream has been triggered and not yet stopped.
     spkr_want_run: AtomicFlag,
     /// A microphone-array stream has been triggered and not yet stopped.
@@ -1058,7 +1062,26 @@ impl SndSocT8140AopData {
     }
 
     fn spkr_startup(&self) -> Result<()> {
-        self.service_startup(&self.spkr, &self.spkr_domains())
+        self.service_startup(&self.spkr, &self.spkr_domains())?;
+        self.spkr_be_up.store(true, Relaxed);
+        Ok(())
+    }
+
+    /// Powers the speaker leaves for the front-end.
+    ///
+    /// DPCM starts the back-end before it opens the front-end, both under
+    /// the card's PCM mutex.  While the back-end holds the leaves they are
+    /// up, and so is the fabric under them: prepare and trigger use them
+    /// without a raise.  So the front-end's references need no raise of
+    /// their own; raising again cost a second low-power microphone report
+    /// (about 70 ms) on every speaker open.  Without a started back-end,
+    /// raise as before.
+    fn spkr_leaves_up(&self) -> Result<()> {
+        if self.spkr_be_up.load(Relaxed) {
+            self.power_up(self.spkr.name, &self.spkr_domains())
+        } else {
+            self.power_up_raising(self.spkr.name, &self.spkr_domains())
+        }
     }
 
     /// A PCM underrun stops the DMA without closing the back-end, so the
@@ -1140,6 +1163,7 @@ impl SndSocT8140AopData {
     /// Speaker back-end shutdown: mute, then the service; the amplifier is
     /// already off (codec trigger STOP) and a queued start was flushed.
     fn spkr_shutdown(&self) {
+        self.spkr_be_up.store(false, Relaxed);
         self.flush_spkr_start();
         if self.spkr.running.load(Relaxed) {
             if let Err(e) = self.spkr_set_mute(true) {
@@ -1961,7 +1985,7 @@ unsafe extern "C" fn asoc_pcm_open(
     };
     let leap = fe == FE_SPKR;
     if leap {
-        if let Err(e) = data.power_up_raising(data.spkr.name, &data.spkr_domains()) {
+        if let Err(e) = data.spkr_leaves_up() {
             return e.to_errno();
         }
     }
@@ -3115,6 +3139,7 @@ impl SndSocT8140AopDriver {
                 pd_tx0,
                 pd_leap_mca,
                 pd_rx0,
+                spkr_be_up: AtomicFlag::new(false),
                 spkr_want_run: AtomicFlag::new(false),
                 hpai_want_run: AtomicFlag::new(false),
                 lpai_gate: CaptureGate::new("lpai", apple_aop_lpai_indicator_set),
