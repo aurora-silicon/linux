@@ -1002,6 +1002,8 @@ static void cis_cleanup(struct hci_conn *conn)
 				 &d);
 	hci_conn_hash_list_state(hdev, find_cis, CIS_LINK, BT_CONNECTED,
 				 &d);
+	hci_conn_hash_list_state(hdev, find_cis, CIS_LINK, BT_DISCONN,
+				 &d);
 	if (d.count)
 		return;
 

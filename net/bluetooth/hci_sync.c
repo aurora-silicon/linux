@@ -5867,6 +5867,8 @@ static int hci_disconnect_sync(struct hci_dev *hdev, struct hci_conn *conn,
 			       u8 reason)
 {
 	struct hci_cp_disconnect cp;
+	bool pending_cis = conn->type == CIS_LINK &&
+		test_bit(HCI_CONN_CREATE_CIS, &conn->flags);
 
 	if (conn->type == BIS_LINK || conn->type == PA_LINK) {
 		/* This is a BIS connection, hci_conn_del will
@@ -5883,19 +5885,26 @@ static int hci_disconnect_sync(struct hci_dev *hdev, struct hci_conn *conn,
 	cp.handle = cpu_to_le16(conn->handle);
 	cp.reason = reason;
 
-	/* Wait for HCI_EV_DISCONN_COMPLETE, not HCI_EV_CMD_STATUS, when the
+	/* A pending CIS is cancelled with HCI_Disconnect and the controller
+	 * reports completion with LE CIS Established (Operation Cancelled by
+	 * Host), not Disconnection Complete.  Only wait for the command status
+	 * here and keep the hci_conn alive until that event is received, so
+	 * cis_cleanup() does not remove the CIG while the controller still has
+	 * a pending CIS.
+	 *
+	 * Wait for HCI_EV_DISCONN_COMPLETE, not HCI_EV_CMD_STATUS, when the
 	 * reason is anything but HCI_ERROR_REMOTE_POWER_OFF. This reason is
 	 * used when suspending or powering off, where we don't want to wait
 	 * for the peer's response.
 	 */
-	if (reason != HCI_ERROR_REMOTE_POWER_OFF)
-		return __hci_cmd_sync_status_sk(hdev, HCI_OP_DISCONNECT,
-						sizeof(cp), &cp,
-						HCI_EV_DISCONN_COMPLETE,
-						HCI_CMD_TIMEOUT, NULL);
+	if (pending_cis || reason == HCI_ERROR_REMOTE_POWER_OFF)
+		return __hci_cmd_sync_status(hdev, HCI_OP_DISCONNECT,
+					     sizeof(cp), &cp, HCI_CMD_TIMEOUT);
 
-	return __hci_cmd_sync_status(hdev, HCI_OP_DISCONNECT, sizeof(cp), &cp,
-				     HCI_CMD_TIMEOUT);
+	return __hci_cmd_sync_status_sk(hdev, HCI_OP_DISCONNECT,
+					sizeof(cp), &cp,
+					HCI_EV_DISCONN_COMPLETE,
+					HCI_CMD_TIMEOUT, NULL);
 }
 
 static int hci_le_connect_cancel_sync(struct hci_dev *hdev,
@@ -6030,6 +6039,15 @@ int hci_abort_conn_sync(struct hci_dev *hdev, struct hci_conn *conn, u8 reason)
 		break;
 	case BT_CONNECT:
 		err = hci_connect_cancel_sync(hdev, conn, reason);
+		if (err == 0 && conn->type == CIS_LINK &&
+		    test_bit(HCI_CONN_CREATE_CIS, &conn->flags) &&
+		    reason != HCI_ERROR_REMOTE_POWER_OFF) {
+			hci_dev_lock(hdev);
+			if (conn->state == BT_CONNECT)
+				conn->state = BT_DISCONN;
+			hci_dev_unlock(hdev);
+			return 0;
+		}
 		break;
 	case BT_CONNECT2:
 		err = hci_reject_conn_sync(hdev, conn, reason);
