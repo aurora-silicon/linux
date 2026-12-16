@@ -6,13 +6,15 @@
  * while Linux stays native at VHE EL2 with no hypervisor underneath.
  * Hardware SPRR enforces:
  *   - CODE    (slot 0): G:RX, N:--  (only executable via genter)
- *   - STATE   (slot 1): G:RW, N:--  (private AK/SK/DRBG/PCRs unreadable by EL2)
- *   - RO_VIEW (slot 8): G:RW, N:RO  (PCR mirror & boot log readable at RAM speed)
+ *   - STATE   (slot 1): G:RW, N:--  (private P-256 AK/SK/DRBG/PCRs hidden from EL2)
+ *   - RO_VIEW (slot 8): G:RW, N:RO  (AK SPKI, PCR mirror & TCG 2.0 event log)
  *   - MAILBOX (slot 3): G:RW, N:RW  (command/response bounce buffer)
- *   - STACKS  (slot 1): G:RW, N:--  (per-CPU private GL2 stacks)
+ *   - STACKS  (slot 1): G:RW, N:--  (per-CPU 16 KiB private GL2 stacks derived
+ *                                    strictly from hardware MPIDR_EL1 inside GL2)
  */
 
 #include <linux/apple_gl2_ftpm.h>
+#include <linux/cpu_pm.h>
 #include <linux/cpuhotplug.h>
 #include <linux/hex.h>
 #include <linux/init.h>
@@ -23,6 +25,8 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/security.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
@@ -41,14 +45,6 @@
 	__pgprot((_PAGE_KERNEL & ~(PTE_RDONLY | PTE_USER | PTE_UXN | PTE_WRITE)) | PTE_PXN)
 #define PAGE_APPLE_GL2_RW_EL_RO \
 	__pgprot((_PAGE_KERNEL & ~(PTE_USER | PTE_UXN | PTE_PXN | PTE_WRITE)) | PTE_RDONLY)
-
-static bool auto_init = true;
-module_param(auto_init, bool, 0444);
-MODULE_PARM_DESC(auto_init, "Arm GL2 and register /dev/tpm0 automatically during probe");
-
-static bool lock_sprr = true;
-module_param(lock_sprr, bool, 0644);
-MODULE_PARM_DESC(lock_sprr, "Lock SPRR_CONFIG and SPRR_KPERM_EL1 from GL2 on setup");
 
 static bool probe_selftest = true;
 module_param(probe_selftest, bool, 0444);
@@ -74,8 +70,8 @@ struct gl2_ftpm_priv {
 	const struct gl2_ftpm_ro_view *ro;
 	struct gl2_ftpm_mailbox *mbox;
 	struct mutex lock;
-	struct mutex init_lock;	/* serializes mapping and activation */
 	enum cpuhp_state hp_state;
+	struct notifier_block cpu_pm_nb;
 	bool active;
 	struct gl2_ftpm_selftest selftest;
 	u8 quote_nonce[GL2_FTPM_SHA256_SIZE];
@@ -87,6 +83,100 @@ struct gl2_ftpm_priv {
 };
 
 static struct gl2_ftpm_priv *gl2_ftpm_global;
+static phys_addr_t gl2_ftpm_protected_phys;
+static size_t gl2_ftpm_protected_size;
+
+/* Registered kernel-internal SEP DAK attestation callback (from apple-sep). */
+static DEFINE_MUTEX(gl2_sep_cb_lock);
+static void *gl2_sep_cb_ctx;
+static apple_gl2_sep_attest_fn gl2_sep_cb_fn;
+
+bool apple_gl2_ftpm_active(void)
+{
+	struct gl2_ftpm_priv *priv = READ_ONCE(gl2_ftpm_global);
+
+	return priv && READ_ONCE(priv->active);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_active);
+
+bool apple_gl2_ftpm_pa_protected(phys_addr_t pa, size_t size)
+{
+	phys_addr_t base = READ_ONCE(gl2_ftpm_protected_phys);
+	size_t len = READ_ONCE(gl2_ftpm_protected_size);
+	phys_addr_t end, prot_end;
+
+	if (!len || !size)
+		return false;
+	if (pa > PHYS_ADDR_MAX - size)
+		return true;
+	end = pa + size;
+	prot_end = base + len;
+	return pa < prot_end && base < end;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_pa_protected);
+
+void apple_gl2_ftpm_register_sep_attest(void *ctx, apple_gl2_sep_attest_fn fn)
+{
+	mutex_lock(&gl2_sep_cb_lock);
+	gl2_sep_cb_ctx = ctx;
+	gl2_sep_cb_fn = fn;
+	mutex_unlock(&gl2_sep_cb_lock);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_register_sep_attest);
+
+void apple_gl2_ftpm_unregister_sep_attest(void *ctx)
+{
+	mutex_lock(&gl2_sep_cb_lock);
+	if (gl2_sep_cb_ctx == ctx) {
+		gl2_sep_cb_ctx = NULL;
+		gl2_sep_cb_fn = NULL;
+	}
+	mutex_unlock(&gl2_sep_cb_lock);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_unregister_sep_attest);
+
+int apple_gl2_ftpm_sep_attest_dak(const u8 digest[32], u8 *out_der,
+				  size_t cap, size_t *out_len)
+{
+	int rc;
+
+	if (!digest || !out_der || !out_len || cap == 0)
+		return -EINVAL;
+
+	mutex_lock(&gl2_sep_cb_lock);
+	if (!gl2_sep_cb_fn) {
+		mutex_unlock(&gl2_sep_cb_lock);
+		return -ENODEV;
+	}
+	rc = gl2_sep_cb_fn(gl2_sep_cb_ctx, digest, out_der, cap, out_len);
+	mutex_unlock(&gl2_sep_cb_lock);
+	return rc;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_sep_attest_dak);
+
+int apple_gl2_ftpm_copy_tcg_log(struct device *dev, void **buf_out,
+				size_t *len_out)
+{
+	struct gl2_ftpm_priv *priv = READ_ONCE(gl2_ftpm_global);
+	u32 len;
+	void *copy;
+
+	if (!priv || !priv->ro)
+		return -ENODEV;
+
+	len = priv->ro->tcg_log_len;
+	if (!len || len > GL2_FTPM_TCG_LOG_CAP)
+		return -ENODEV;
+
+	copy = devm_kmemdup(dev, priv->ro->tcg_log, len, GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
+
+	*buf_out = copy;
+	*len_out = len;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_copy_tcg_log);
 
 static noinline s64 gl2_genter(u64 x0, u64 x1, u64 x2, u64 x3)
 {
@@ -96,9 +186,8 @@ static noinline s64 gl2_genter(u64 x0, u64 x1, u64 x2, u64 x3)
 	register u64 r3 asm("x3") = x3;
 
 	/*
-	 * The monitor clears x1-x18 on its way out. x18 is not ours to name as
-	 * clobbered when it holds the shadow call stack pointer, so keep it
-	 * here whatever it is used for.
+	 * The monitor scrubs x1-x18 on exit. Keep x18 across genter so kernels
+	 * built with Shadow Call Stack (or platform x18 use) never lose it.
 	 */
 	asm volatile(
 		"str x18, [sp, #-16]!\n"
@@ -126,6 +215,44 @@ static s64 gl2_ftpm_call(u64 op, u64 arg0, u64 arg1, u64 arg2)
 	local_irq_restore(flags);
 	return ret;
 }
+
+int apple_gl2_ftpm_attest_quote(const u8 nonce[32],
+				struct gl2_ftpm_attest_reply *out)
+{
+	struct gl2_ftpm_priv *priv = READ_ONCE(gl2_ftpm_global);
+	s64 rc;
+
+	if (!priv || !READ_ONCE(priv->active))
+		return -ENODEV;
+	if (!nonce || !out)
+		return -EINVAL;
+
+	mutex_lock(&priv->lock);
+	memcpy(priv->mbox->cmd_buf, nonce, GL2_FTPM_SHA256_SIZE);
+	priv->mbox->cmd_len = GL2_FTPM_SHA256_SIZE;
+	rc = gl2_ftpm_call(GL2_FTPM_OP_ATTEST_QUOTE, 0, 0, 0);
+	if (rc == (s64)sizeof(*out)) {
+		memcpy(out, priv->mbox->resp_buf, sizeof(*out));
+		rc = 0;
+	} else if (rc >= 0) {
+		rc = -EPROTO;
+	}
+	memzero_explicit(priv->mbox->cmd_buf, GL2_FTPM_SHA256_SIZE);
+	mutex_unlock(&priv->lock);
+
+	if (rc)
+		return (int)rc;
+
+	if (out->magic != GL2_FTPM_ATTEST_MAGIC ||
+	    out->version != GL2_FTPM_ABI_VERSION ||
+	    out->tpms_len == 0 || out->tpms_len > GL2_FTPM_ATTEST_TPMS_MAX ||
+	    out->sig_len == 0 || out->sig_len > GL2_FTPM_ATTEST_SIG_MAX ||
+	    out->ak_spki_len != GL2_FTPM_AK_SPKI_LEN)
+		return -EPROTO;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_attest_quote);
 
 struct gl2_map_ctx {
 	unsigned long va_base;
@@ -160,20 +287,10 @@ static int gl2_ftpm_map_pte(pte_t *ptep, unsigned long addr, void *data)
 	return 0;
 }
 
-static int gl2_ftpm_cpu_online(unsigned int cpu)
+static int gl2_ftpm_arm_this_cpu(struct gl2_ftpm_priv *priv)
 {
-	struct gl2_ftpm_priv *priv = gl2_ftpm_global;
 	unsigned long flags;
-	u64 stack_top;
 	s64 rc, ping;
-
-	if (!priv)
-		return 0;
-	if (cpu >= GL2_FTPM_MAX_CPUS)
-		return -ERANGE;
-
-	stack_top = priv->va_base + GL2_FTPM_STACKS_OFF +
-		    (u64)(cpu + 1) * GL2_FTPM_CPU_STACK_SIZE;
 
 	local_irq_save(flags);
 	write_sysreg_s(APPLE_GXF_EN, SYS_APPLE_GXF_CONFIG);
@@ -181,7 +298,11 @@ static int gl2_ftpm_cpu_online(unsigned int cpu)
 	if (read_sysreg_s(SYS_APPLE_GXF_ENTER) != priv->va_base + GL2_FTPM_ENTRY_OFF) {
 		write_sysreg_s(priv->va_base + GL2_FTPM_SETUP_OFF, SYS_APPLE_GXF_ENTER);
 		isb();
-		rc = gl2_genter(stack_top, lock_sprr ? 1ULL : 0ULL, 0, 0);
+		/*
+		 * GL2 setup derives this CPU's 16 KiB stack strictly from
+		 * hardware MPIDR_EL1 and unconditionally locks SPRR_CONFIG.
+		 */
+		rc = gl2_genter(0, 0, 0, 0);
 	} else {
 		rc = 0;
 	}
@@ -190,12 +311,39 @@ static int gl2_ftpm_cpu_online(unsigned int cpu)
 	isb();
 	local_irq_restore(flags);
 
-	if (rc || ping != GL2_FTPM_PING_MAGIC) {
-		dev_err(priv->dev, "CPU%u GL2 setup failed (rc=%lld ping=%#llx)\n",
-			cpu, rc, ping);
+	if (rc || ping != GL2_FTPM_PING_MAGIC)
 		return -EIO;
-	}
 	return 0;
+}
+
+static int gl2_ftpm_cpu_online(unsigned int cpu)
+{
+	struct gl2_ftpm_priv *priv = READ_ONCE(gl2_ftpm_global);
+	int rc;
+
+	if (!priv)
+		return 0;
+	if (cpu >= GL2_FTPM_MAX_CPUS)
+		return -ERANGE;
+
+	rc = gl2_ftpm_arm_this_cpu(priv);
+	if (rc)
+		dev_err(priv->dev, "CPU%u GL2 setup failed (%d)\n", cpu, rc);
+	return rc;
+}
+
+static int gl2_ftpm_cpu_pm_notify(struct notifier_block *nb,
+				  unsigned long cmd, void *v)
+{
+	struct gl2_ftpm_priv *priv =
+		container_of(nb, struct gl2_ftpm_priv, cpu_pm_nb);
+
+	if (cmd == CPU_PM_EXIT || cmd == CPU_CLUSTER_PM_EXIT) {
+		if (gl2_ftpm_arm_this_cpu(priv))
+			pr_err_ratelimited("apple-gl2-ftpm: CPU%u GL2 re-arm failed after PM exit\n",
+					   smp_processor_id());
+	}
+	return NOTIFY_OK;
 }
 
 static void gl2_ftpm_run_selftest(struct gl2_ftpm_priv *priv)
@@ -220,8 +368,7 @@ static void gl2_ftpm_run_selftest(struct gl2_ftpm_priv *priv)
 	st->el2_write_ro_blocked =
 		copy_to_kernel_nofault((void *)(priv->va_base + GL2_FTPM_RO_OFF),
 				       &magic, sizeof(magic)) == -EFAULT;
-	/* Only CPUs the hotplug callback set up have anywhere to genter to. */
-	st->gl2_ping_ok = gl2_ftpm_global == priv &&
+	st->gl2_ping_ok =
 		gl2_ftpm_call(GL2_FTPM_OP_PING, 0, 0, 0) == GL2_FTPM_PING_MAGIC;
 	st->sprr_config = read_sysreg_s(SYS_APPLE_SPRR_CONFIG);
 	st->gxf_config = read_sysreg_s(SYS_APPLE_GXF_CONFIG);
@@ -265,22 +412,26 @@ static const struct tpm_class_ops gl2_ftpm_tpm_ops = {
 	.send = gl2_ftpm_tpm_send,
 };
 
-/* --- Sysfs inspection & demonstration attributes --- */
+/* --- Sysfs inspection attributes --- */
 
 static ssize_t selftest_show(struct device *dev, struct device_attribute *attr,
 			     char *buf)
 {
 	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
 	struct gl2_ftpm_selftest *st = &priv->selftest;
-	ssize_t len;
+	char spki_hex[GL2_FTPM_AK_SPKI_LEN * 2 + 1];
+	u32 spki_len;
 
-	mutex_lock(&priv->init_lock);
-	if (!priv->ro) {
-		mutex_unlock(&priv->init_lock);
+	if (!priv->ro || !READ_ONCE(priv->active))
 		return -ENODEV;
-	}
+
+	spki_len = min_t(u32, priv->ro->ak_spki_len, GL2_FTPM_AK_SPKI_LEN);
+
+	bin2hex(spki_hex, priv->ro->ak_spki, spki_len);
+	spki_hex[spki_len * 2] = '\0';
+
 	gl2_ftpm_run_selftest(priv);
-	len = sysfs_emit(buf,
+	return sysfs_emit(buf,
 		"el2_read_code_blocked:   %s (G:RX, N:--)\n"
 		"el2_read_state_blocked:  %s (G:RW, N:--)\n"
 		"el2_write_state_blocked: %s (G:RW, N:--)\n"
@@ -289,7 +440,11 @@ static ssize_t selftest_show(struct device *dev, struct device_attribute *attr,
 		"gl2_genter_ping:         %s (GL2T)\n"
 		"sprr_config:             %#llx (lock_cfg=%d lock_kperm=%d)\n"
 		"gxf_config:              %#llx\n"
-		"ak_id:                   %*phN\n",
+		"abi_version:             %u\n"
+		"tcg_log_len:             %u\n"
+		"dma_guard:               enforced (%pa+%#zx)\n"
+		"ak_id:                   %*phN\n"
+		"ak_spki:                 %s\n",
 		st->el2_read_code_blocked ? "PASS" : "FAIL",
 		st->el2_read_state_blocked ? "PASS" : "FAIL",
 		st->el2_write_state_blocked ? "PASS" : "FAIL",
@@ -300,9 +455,11 @@ static ssize_t selftest_show(struct device *dev, struct device_attribute *attr,
 		!!(st->sprr_config & APPLE_SPRR_LOCK_CONFIG),
 		!!(st->sprr_config & APPLE_SPRR_LOCK_KPERM),
 		st->gxf_config,
-		GL2_FTPM_SHA256_SIZE, priv->ro->ak_id);
-	mutex_unlock(&priv->init_lock);
-	return len;
+		priv->ro->version,
+		priv->ro->tcg_log_len,
+		&priv->phys_base, (size_t)GL2_FTPM_TOTAL_SIZE,
+		GL2_FTPM_SHA256_SIZE, priv->ro->ak_id,
+		spki_hex);
 }
 static DEVICE_ATTR_ADMIN_RO(selftest);
 
@@ -311,21 +468,20 @@ static ssize_t event_log_show(struct device *dev, struct device_attribute *attr,
 {
 	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
 	const struct gl2_ftpm_ro_view *ro = priv->ro;
-	int len = 0;
-	u32 cnt;
+	u32 n;
+	ssize_t len = 0;
 
 	if (!ro)
 		return -ENODEV;
-	cnt = min_t(u32, ro->event_count, GL2_FTPM_MAX_EVENTS);
+	n = min_t(u32, ro->event_count, GL2_FTPM_MAX_EVENTS);
 
-	len += sysfs_emit_at(buf, len, "pcr_gen=%u cmd_count=%llu boot_mask=%#x events=%u\n",
-			     ro->pcr_gen, ro->cmd_count, ro->boot_measured_mask, cnt);
-	for (u32 i = 0; i < cnt && len < PAGE_SIZE - 160; i++) {
+	for (u32 i = 0; i < n; i++) {
 		const struct gl2_ftpm_event *ev = &ro->log[i];
 
-		len += sysfs_emit_at(buf, len, "[%2u] pcr=%2u type=%u %*phN %.60s\n",
-				     i, ev->pcr_index, ev->event_type,
-				     GL2_FTPM_SHA256_SIZE, ev->digest, ev->desc);
+		len += sysfs_emit_at(buf, len, "seq=%llu pcr=%u type=%u sha256=%*phN desc=%.*s\n",
+				     ev->seq, ev->pcr_index, ev->event_type,
+				     GL2_FTPM_SHA256_SIZE, ev->digest,
+				     GL2_FTPM_EVENT_DESC_LEN, ev->desc);
 	}
 	return len;
 }
@@ -336,14 +492,15 @@ static ssize_t ro_pcrs_show(struct device *dev, struct device_attribute *attr,
 {
 	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
 	const struct gl2_ftpm_ro_view *ro = priv->ro;
-	int len = 0;
+	ssize_t len = 0;
 
 	if (!ro)
 		return -ENODEV;
 
-	for (u32 i = 0; i < GL2_FTPM_PCR_COUNT && len < PAGE_SIZE - 80; i++)
-		len += sysfs_emit_at(buf, len, "pcr%02u: %*phN\n",
+	for (u32 i = 0; i < GL2_FTPM_PCR_COUNT; i++) {
+		len += sysfs_emit_at(buf, len, "PCR%02u: %*phN\n",
 				     i, GL2_FTPM_SHA256_SIZE, ro->pcrs[i]);
+	}
 	return len;
 }
 static DEVICE_ATTR_RO(ro_pcrs);
@@ -352,12 +509,17 @@ static ssize_t quote_store(struct device *dev, struct device_attribute *attr,
 			   const char *buf, size_t count)
 {
 	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
-	size_t n = min_t(size_t, count, GL2_FTPM_SHA256_SIZE);
+	size_t n = count;
 
-	mutex_lock(&priv->lock);
-	memset(priv->quote_nonce, 0, sizeof(priv->quote_nonce));
-	memcpy(priv->quote_nonce, buf, n);
-	mutex_unlock(&priv->lock);
+	while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
+		n--;
+	if (n == 64) {
+		if (hex2bin(priv->quote_nonce, buf, 32))
+			return -EINVAL;
+	} else {
+		memset(priv->quote_nonce, 0, sizeof(priv->quote_nonce));
+		memcpy(priv->quote_nonce, buf, min_t(size_t, n, 32));
+	}
 	return count;
 }
 
@@ -366,52 +528,41 @@ static ssize_t quote_show(struct device *dev, struct device_attribute *attr,
 {
 	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
 	struct gl2_ftpm_quote q;
-	u32 mask;
 	s64 rc;
 
-	if (!priv->active || !priv->ro)
+	if (!READ_ONCE(priv->active))
 		return -ENODEV;
-	mask = priv->ro->boot_measured_mask ? priv->ro->boot_measured_mask : 0x313U;
 
 	mutex_lock(&priv->lock);
 	memcpy(priv->mbox->cmd_buf, priv->quote_nonce, GL2_FTPM_SHA256_SIZE);
-	rc = gl2_ftpm_call(GL2_FTPM_OP_QUOTE, mask, 0, 0);
-	if (rc == sizeof(q))
+	rc = gl2_ftpm_call(GL2_FTPM_OP_QUOTE, 0x00ffffffU, 0, 0);
+	if (rc == (s64)sizeof(q))
 		memcpy(&q, priv->mbox->resp_buf, sizeof(q));
 	mutex_unlock(&priv->lock);
 
-	if (rc != sizeof(q))
+	if (rc != (s64)sizeof(q))
 		return rc < 0 ? (ssize_t)rc : -EIO;
 
 	return sysfs_emit(buf,
-		"pcr_mask:   %#x\n"
-		"pcr_gen:    %u\n"
-		"boot_epoch: %llu\n"
-		"ak_id:      %*phN\n"
-		"nonce:      %*phN\n"
-		"pcr_digest: %*phN\n"
-		"hmac_mac:   %*phN\n",
-		q.pcr_mask, q.pcr_gen, q.boot_epoch,
-		GL2_FTPM_SHA256_SIZE, q.ak_id,
-		GL2_FTPM_SHA256_SIZE, q.nonce,
-		GL2_FTPM_SHA256_SIZE, q.pcr_digest,
-		GL2_FTPM_SHA256_SIZE, q.mac);
+		"magic=%#x version=%u pcr_mask=%#x pcr_gen=%u boot_epoch=%llu\n"
+		"ak_id=%*phN\nnonce=%*phN\npcr_digest=%*phN\necdsa_r=%*phN\necdsa_s=%*phN\n",
+		q.magic, q.version, q.pcr_mask, q.pcr_gen, q.boot_epoch,
+		32, q.ak_id, 32, q.nonce, 32, q.pcr_digest, 32, q.sig_r, 32, q.sig_s);
 }
 static DEVICE_ATTR_ADMIN_RW(quote);
 
-/* Write "<hex_pcr_mask> <plaintext>" to seal; read returns hex sealed blob. */
 static ssize_t seal_store(struct device *dev, struct device_attribute *attr,
 			  const char *buf, size_t count)
 {
 	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
-	const char *sep = memchr(buf, ' ', count);
+	const char *sep = memchr(buf, ':', count);
 	char mask_str[16];
 	u32 pcr_mask = 0;
 	const char *pt;
 	size_t pt_len;
 	s64 rc;
 
-	if (!priv->active)
+	if (!READ_ONCE(priv->active))
 		return -ENODEV;
 	if (!sep || sep == buf || (size_t)(sep - buf) >= sizeof(mask_str))
 		return -EINVAL;
@@ -460,7 +611,6 @@ static ssize_t seal_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_ADMIN_RW(seal);
 
-/* Write hex sealed blob to unseal; read returns plaintext (or write fails -EACCES). */
 static ssize_t unseal_store(struct device *dev, struct device_attribute *attr,
 			    const char *buf, size_t count)
 {
@@ -469,7 +619,7 @@ static ssize_t unseal_store(struct device *dev, struct device_attribute *attr,
 	size_t blob_len;
 	s64 rc;
 
-	if (!priv->active)
+	if (!READ_ONCE(priv->active))
 		return -ENODEV;
 	while (hex_len && (buf[hex_len - 1] == '\n' || buf[hex_len - 1] == '\r' ||
 			   buf[hex_len - 1] == ' '))
@@ -517,62 +667,23 @@ static ssize_t unseal_show(struct device *dev, struct device_attribute *attr,
 	mutex_unlock(&priv->lock);
 	return len;
 }
-/* The plaintext is for whoever could unseal it: not for every local user. */
+/* Keep unsealed plaintext restricted to root. */
 static DEVICE_ATTR_ADMIN_RW(unseal);
 
-static int gl2_ftpm_activate(struct gl2_ftpm_priv *priv)
-{
-	int rc;
-
-	if (priv->active)
-		return 0;
-
-	dev_info(priv->dev, "activating GL2 fTPM on online CPUs (va=%#lx phys=%pa lock_sprr=%d)\n",
-		 priv->va_base, &priv->phys_base, lock_sprr);
-
-	gl2_ftpm_global = priv;
-	rc = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "tpm/apple_gl2:online",
-			       gl2_ftpm_cpu_online, NULL);
-	if (rc < 0) {
-		gl2_ftpm_global = NULL;
-		return rc;
-	}
-	priv->hp_state = rc;
-
-	if (probe_selftest)
-		gl2_ftpm_run_selftest(priv);
-
-	priv->chip = tpm_chip_alloc(priv->dev, &gl2_ftpm_tpm_ops);
-	if (IS_ERR(priv->chip)) {
-		rc = PTR_ERR(priv->chip);
-		priv->chip = NULL;
-		cpuhp_remove_state_nocalls(priv->hp_state);
-		gl2_ftpm_global = NULL;
-		return rc;
-	}
-
-	priv->chip->flags |= TPM_CHIP_FLAG_TPM2 | TPM_CHIP_FLAG_SYNC;
-	rc = tpm_chip_register(priv->chip);
-	if (rc) {
-		put_device(&priv->chip->dev);
-		priv->chip = NULL;
-		cpuhp_remove_state_nocalls(priv->hp_state);
-		gl2_ftpm_global = NULL;
-		return rc;
-	}
-
-	priv->active = true;
-	dev_info(priv->dev,
-		 "GL2 fTPM active at %pa (no HV, VHE EL2): boot_mask=%#x events=%u lock_sprr=%d\n",
-		 &priv->phys_base, priv->ro->boot_measured_mask,
-		 priv->ro->event_count, lock_sprr);
-	return 0;
-}
+static struct attribute *gl2_ftpm_attrs[] = {
+	&dev_attr_selftest.attr,
+	&dev_attr_event_log.attr,
+	&dev_attr_ro_pcrs.attr,
+	&dev_attr_quote.attr,
+	&dev_attr_seal.attr,
+	&dev_attr_unseal.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(gl2_ftpm);
 
 static int gl2_ftpm_map_region(struct gl2_ftpm_priv *priv)
 {
 	struct device *dev = priv->dev;
-	const struct gl2_ftpm_ro_view *ro;
 	struct gl2_map_ctx mctx;
 	u32 ro_magic = 0, ro_ver = 0;
 	int rc;
@@ -597,34 +708,34 @@ static int gl2_ftpm_map_region(struct gl2_ftpm_priv *priv)
 	flush_tlb_kernel_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
 	asm volatile("ic ialluis; dsb ish; isb" ::: "memory");
 
-	ro = (const struct gl2_ftpm_ro_view *)(priv->va_base + GL2_FTPM_RO_OFF);
+	priv->ro = (const struct gl2_ftpm_ro_view *)(priv->va_base + GL2_FTPM_RO_OFF);
+	priv->mbox = (struct gl2_ftpm_mailbox *)(priv->va_base + GL2_FTPM_MBOX_OFF);
 
-	if (copy_from_kernel_nofault(&ro_magic, &ro->magic, sizeof(ro_magic)) ||
-	    copy_from_kernel_nofault(&ro_ver, &ro->version, sizeof(ro_ver))) {
+	if (copy_from_kernel_nofault(&ro_magic, &priv->ro->magic, sizeof(ro_magic)) ||
+	    copy_from_kernel_nofault(&ro_ver, &priv->ro->version, sizeof(ro_ver))) {
 		dev_err(dev, "fault reading RO_VIEW at va=%p phys=%pa (sprr_cfg=%#llx kperm=%#llx)\n",
-			ro, &priv->phys_base,
+			priv->ro, &priv->phys_base,
 			read_sysreg_s(SYS_APPLE_SPRR_CONFIG),
 			read_sysreg_s(SYS_APPLE_SPRR_KERNEL));
 		rc = -EFAULT;
 		goto err_vm;
 	}
 	if (ro_magic != GL2_FTPM_RO_MAGIC || ro_ver != GL2_FTPM_ABI_VERSION) {
-		dev_err(dev, "bad RO_VIEW header (magic=%#x ver=%u)\n",
-			ro_magic, ro_ver);
+		dev_err(dev, "bad RO_VIEW header (magic=%#x ver=%u expected=%u)\n",
+			ro_magic, ro_ver, GL2_FTPM_ABI_VERSION);
 		rc = -ENODEV;
 		goto err_vm;
 	}
 
-	/* The lockless sysfs readers go by these: only a checked view. */
-	priv->mbox = (struct gl2_ftpm_mailbox *)(priv->va_base + GL2_FTPM_MBOX_OFF);
-	priv->ro = ro;
-
-	dev_info(dev, "GL2 fTPM mapped at va=%#lx phys=%pa (events=%u mask=%#x)\n",
-		 priv->va_base, &priv->phys_base,
-		 priv->ro->event_count, priv->ro->boot_measured_mask);
+	dev_info(dev, "GL2 fTPM mapped at va=%#lx phys=%pa (v%u events=%u mask=%#x tcg_log=%u B)\n",
+		 priv->va_base, &priv->phys_base, ro_ver,
+		 priv->ro->event_count, priv->ro->boot_measured_mask,
+		 priv->ro->tcg_log_len);
 	return 0;
 
 err_vm:
+	priv->ro = NULL;
+	priv->mbox = NULL;
 	vunmap_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
 	free_vm_area(priv->area);
 	priv->area = NULL;
@@ -632,40 +743,70 @@ err_vm:
 	return rc;
 }
 
-static ssize_t activate_store(struct device *dev, struct device_attribute *attr,
-			      const char *buf, size_t count)
+static int gl2_ftpm_activate(struct gl2_ftpm_priv *priv)
 {
-	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
 	int rc;
 
-	mutex_lock(&priv->init_lock);
-	rc = gl2_ftpm_map_region(priv);
-	if (!rc && strncmp(buf, "map", 3))
-		rc = gl2_ftpm_activate(priv);
-	mutex_unlock(&priv->init_lock);
-	return rc ? rc : (ssize_t)count;
+	if (priv->active)
+		return 0;
+
+	WRITE_ONCE(gl2_ftpm_global, priv);
+	rc = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "tpm/apple_gl2:online",
+			       gl2_ftpm_cpu_online, NULL);
+	if (rc < 0) {
+		WRITE_ONCE(gl2_ftpm_global, NULL);
+		return rc;
+	}
+	priv->hp_state = rc;
+
+	priv->cpu_pm_nb.notifier_call = gl2_ftpm_cpu_pm_notify;
+	cpu_pm_register_notifier(&priv->cpu_pm_nb);
+
+	if (probe_selftest) {
+		gl2_ftpm_run_selftest(priv);
+		if (!priv->selftest.el2_read_code_blocked ||
+		    !priv->selftest.el2_read_state_blocked ||
+		    !priv->selftest.el2_write_state_blocked ||
+		    !priv->selftest.el2_read_ro_ok ||
+		    !priv->selftest.el2_write_ro_blocked ||
+		    !priv->selftest.gl2_ping_ok ||
+		    !(priv->selftest.sprr_config & APPLE_SPRR_LOCK_CONFIG) ||
+		    !(priv->selftest.sprr_config & APPLE_SPRR_LOCK_KPERM)) {
+			dev_err(priv->dev, "GL2 isolation selftest FAILED (sprr_cfg=%#llx)\n",
+				priv->selftest.sprr_config);
+			rc = -EPERM;
+			goto err_pm;
+		}
+	}
+
+	priv->chip = tpm_chip_alloc(priv->dev, &gl2_ftpm_tpm_ops);
+	if (IS_ERR(priv->chip)) {
+		rc = PTR_ERR(priv->chip);
+		priv->chip = NULL;
+		goto err_pm;
+	}
+
+	priv->chip->flags |= TPM_CHIP_FLAG_TPM2 | TPM_CHIP_FLAG_SYNC;
+	rc = tpm_chip_register(priv->chip);
+	if (rc) {
+		put_device(&priv->chip->dev);
+		priv->chip = NULL;
+		goto err_pm;
+	}
+
+	WRITE_ONCE(priv->active, true);
+	dev_info(priv->dev,
+		 "GL2 fTPM active at %pa (VHE EL2, P-256 AK, DMA guard, SPRR locked): boot_mask=%#x events=%u\n",
+		 &priv->phys_base, priv->ro->boot_measured_mask,
+		 priv->ro->event_count);
+	return 0;
+
+err_pm:
+	cpu_pm_unregister_notifier(&priv->cpu_pm_nb);
+	cpuhp_remove_state_nocalls(priv->hp_state);
+	WRITE_ONCE(gl2_ftpm_global, NULL);
+	return rc;
 }
-
-static ssize_t activate_show(struct device *dev, struct device_attribute *attr,
-			     char *buf)
-{
-	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
-
-	return sysfs_emit(buf, "%d\n", priv->active ? 1 : 0);
-}
-static DEVICE_ATTR_RW(activate);
-
-static struct attribute *gl2_ftpm_attrs[] = {
-	&dev_attr_activate.attr,
-	&dev_attr_selftest.attr,
-	&dev_attr_event_log.attr,
-	&dev_attr_ro_pcrs.attr,
-	&dev_attr_quote.attr,
-	&dev_attr_seal.attr,
-	&dev_attr_unseal.attr,
-	NULL,
-};
-ATTRIBUTE_GROUPS(gl2_ftpm);
 
 static int gl2_ftpm_probe(struct platform_device *pdev)
 {
@@ -682,9 +823,14 @@ static int gl2_ftpm_probe(struct platform_device *pdev)
 
 	if (!IS_ALIGNED(res.start, GL2_FTPM_PAGE_SIZE) ||
 	    resource_size(&res) != GL2_FTPM_TOTAL_SIZE) {
-		dev_err(dev, "invalid GL2 fTPM region %pR\n", &res);
+		dev_err(dev, "invalid GL2 fTPM region %pR (expected %#x)\n",
+			&res, GL2_FTPM_TOTAL_SIZE);
 		return -EINVAL;
 	}
+
+	/* Arm IOMMU/DART/SART DMA carveout guard immediately */
+	WRITE_ONCE(gl2_ftpm_protected_phys, res.start);
+	WRITE_ONCE(gl2_ftpm_protected_size, GL2_FTPM_TOTAL_SIZE);
 
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
@@ -693,48 +839,22 @@ static int gl2_ftpm_probe(struct platform_device *pdev)
 	priv->dev = dev;
 	priv->phys_base = res.start;
 	mutex_init(&priv->lock);
-	mutex_init(&priv->init_lock);
 	dev_set_drvdata(dev, priv);
 
-	dev_info(dev, "GL2 fTPM found at phys=%pa (auto_init=%d lock_sprr=%d)\n",
-		 &priv->phys_base, auto_init, lock_sprr);
+	rc = gl2_ftpm_map_region(priv);
+	if (rc)
+		return rc;
 
-	if (auto_init) {
-		guard(mutex)(&priv->init_lock);
-		rc = gl2_ftpm_map_region(priv);
-		if (rc)
-			return rc;
-		rc = gl2_ftpm_activate(priv);
-		if (rc) {
-			priv->ro = NULL;
-			priv->mbox = NULL;
-			vunmap_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
-			free_vm_area(priv->area);
-			priv->area = NULL;
-			priv->va_base = 0;
-			return rc;
-		}
+	rc = gl2_ftpm_activate(priv);
+	if (rc) {
+		/*
+		 * Keep VA mapped once any CPU may hold GXF_ENTER_EL1 pointing
+		 * into CODE; only unmap if cpuhp activation never succeeded.
+		 */
+		return rc;
 	}
 
 	return 0;
-}
-
-static void gl2_ftpm_remove(struct platform_device *pdev)
-{
-	struct gl2_ftpm_priv *priv = dev_get_drvdata(&pdev->dev);
-
-	if (priv->active) {
-		tpm_chip_unregister(priv->chip);
-		put_device(&priv->chip->dev);
-		cpuhp_remove_state_nocalls(priv->hp_state);
-		gl2_ftpm_global = NULL;
-		priv->active = false;
-	}
-	if (priv->area) {
-		vunmap_range(priv->va_base, priv->va_base + GL2_FTPM_TOTAL_SIZE);
-		free_vm_area(priv->area);
-		priv->area = NULL;
-	}
 }
 
 static const struct of_device_id gl2_ftpm_of_match[] = {
@@ -743,16 +863,20 @@ static const struct of_device_id gl2_ftpm_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, gl2_ftpm_of_match);
 
+/*
+ * Built-in non-unbindable platform driver: unmapping the GL2 VA while online
+ * CPUs hold GXF_ENTER_EL1 pointing at CODE would create a UAF on genter.
+ */
 static struct platform_driver gl2_ftpm_driver = {
 	.probe = gl2_ftpm_probe,
-	.remove = gl2_ftpm_remove,
 	.driver = {
 		.name = "apple-gl2-ftpm",
 		.of_match_table = gl2_ftpm_of_match,
 		.dev_groups = gl2_ftpm_groups,
+		.suppress_bind_attrs = true,
 	},
 };
-module_platform_driver(gl2_ftpm_driver);
+builtin_platform_driver(gl2_ftpm_driver);
 
 MODULE_DESCRIPTION("Apple Silicon GL2 resident firmware TPM driver");
 MODULE_LICENSE("GPL");

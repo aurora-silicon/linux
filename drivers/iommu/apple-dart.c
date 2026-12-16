@@ -13,6 +13,7 @@
 
 #include <kunit/static_stub.h>
 #include <linux/align.h>
+#include <linux/apple_gl2_ftpm.h>
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/clk.h>
@@ -3758,7 +3759,15 @@ static int apple_dart_map_pages_unguarded(struct iommu_domain *domain, unsigned 
 	struct io_pgtable_ops *ops = dart_domain->pgtbl_ops;
 
 	u64 dva;
+	size_t total_len;
 	int ret;
+
+	if (check_mul_overflow(pgsize, pgcount, &total_len) ||
+	    apple_gl2_ftpm_pa_protected(paddr, total_len)) {
+		pr_err_ratelimited("apple-dart: refusing DMA map overlapping GL2 fTPM carveout (%pa + %#zx)\n",
+				   &paddr, total_len);
+		return -EACCES;
+	}
 
 	if (dart_domain->dcp) {
 		/* No publication while iommu_device_register() can still roll back. */

@@ -11,6 +11,7 @@
  * a single device are subject to SART filtering.
  */
 
+#include <linux/apple_gl2_ftpm.h>
 #include <linux/soc/apple/sart.h>
 #include <linux/atomic.h>
 #include <linux/bits.h>
@@ -353,6 +354,13 @@ int apple_sart_add_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 	size_t size_shifted;
 	unsigned long irqflags;
 	int i, ret;
+
+	if (apple_gl2_ftpm_pa_protected(paddr, size)) {
+		dev_err_ratelimited(sart->dev,
+				    "refusing SART DMA region overlapping GL2 fTPM carveout [%pa, 0x%zx]\n",
+				    &paddr, size);
+		return -EACCES;
+	}
 
 	ret = sart_encode_region(sart, paddr, size, &paddr_shifted,
 				 &size_shifted);

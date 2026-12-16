@@ -13,6 +13,8 @@
  * Access to the event log created by a system's firmware / BIOS
  */
 
+#include <linux/apple_gl2_ftpm.h>
+#include <linux/of.h>
 #include <linux/seq_file.h>
 #include <linux/fs.h>
 #include <linux/security.h>
@@ -91,6 +93,20 @@ static int tpm_read_log(struct tpm_chip *chip)
 	rc = tpm_read_log_efi(chip);
 	if (rc != -ENODEV)
 		return rc;
+
+	if (IS_ENABLED(CONFIG_TCG_APPLE_GL2_FTPM) &&
+	    chip->dev.parent && chip->dev.parent->of_node &&
+	    of_device_is_compatible(chip->dev.parent->of_node, "aurora,gl2-ftpm-v1")) {
+		void *log_buf = NULL;
+		size_t log_len = 0;
+
+		rc = apple_gl2_ftpm_copy_tcg_log(&chip->dev, &log_buf, &log_len);
+		if (!rc) {
+			chip->log.bios_event_log = log_buf;
+			chip->log.bios_event_log_end = log_buf + log_len;
+			return EFI_TCG2_EVENT_LOG_FORMAT_TCG_2;
+		}
+	}
 
 	return tpm_read_log_of(chip);
 }
