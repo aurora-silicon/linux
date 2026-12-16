@@ -80,6 +80,38 @@ static const struct gl2_pt_crash_record *ptmon_crash_rec __ro_after_init;
 static phys_addr_t ptmon_reserved_4k_pg_dir_pa __ro_after_init;
 static phys_addr_t ptmon_reserved_64k_pg_dir_pa __ro_after_init;
 
+struct ptmon_phys_range {
+	phys_addr_t start;
+	u64 size;
+};
+
+#define PTMON_MAX_DEVMEM_DENY_RANGES	4U
+static struct ptmon_phys_range ptmon_devmem_deny[PTMON_MAX_DEVMEM_DENY_RANGES] __ro_after_init;
+static unsigned int ptmon_devmem_deny_nr __ro_after_init;
+
+static void __init ptmon_add_devmem_deny_range(phys_addr_t start, u64 size)
+{
+	if (!size || ptmon_devmem_deny_nr >= PTMON_MAX_DEVMEM_DENY_RANGES)
+		return;
+	ptmon_devmem_deny[ptmon_devmem_deny_nr].start = start;
+	ptmon_devmem_deny[ptmon_devmem_deny_nr].size = size;
+	ptmon_devmem_deny_nr++;
+}
+
+bool apple_gl2_ptmon_devmem_allowed(phys_addr_t pa)
+{
+	unsigned int i;
+
+	for (i = 0; i < ptmon_devmem_deny_nr; i++) {
+		phys_addr_t start = ptmon_devmem_deny[i].start;
+		u64 size = ptmon_devmem_deny[i].size;
+
+		if (pa >= start && (u64)(pa - start) < size)
+			return false;
+	}
+	return true;
+}
+
 struct apple_gl2_ptmon_cpu_vmsa {
 	u64 expected_ttbr0;
 	u64 expected_tcr;
@@ -2158,10 +2190,14 @@ static int __init ptmon_get_cap(u64 cap_id, u64 *val_out)
 	return 0;
 }
 
-static int __init ptmon_find_monitor_region(struct resource *res)
+static int __init ptmon_find_monitor_region(struct resource *res,
+					    struct resource *aux_res)
 {
 	struct device_node *np, *mem_np;
-	int idx, rc;
+	int idx, aux_idx, rc;
+
+	if (aux_res)
+		memset(aux_res, 0, sizeof(*aux_res));
 
 	np = of_find_compatible_node(NULL, NULL, "aurora,gl2-ptmon-v1");
 	if (!np)
@@ -2176,6 +2212,24 @@ static int __init ptmon_find_monitor_region(struct resource *res)
 		idx = 0;
 
 	mem_np = of_parse_phandle(np, "memory-region", idx);
+	if (aux_res) {
+		aux_idx = of_property_match_string(np, "memory-region-names",
+						   "frame-table");
+		if (aux_idx < 0)
+			aux_idx = of_property_match_string(np,
+							   "memory-region-names",
+							   "mon-ttbr0");
+		if (aux_idx >= 0) {
+			struct device_node *aux_np;
+
+			aux_np = of_parse_phandle(np, "memory-region", aux_idx);
+			if (aux_np) {
+				if (of_address_to_resource(aux_np, 0, aux_res))
+					memset(aux_res, 0, sizeof(*aux_res));
+				of_node_put(aux_np);
+			}
+		}
+	}
 	of_node_put(np);
 	if (!mem_np)
 		return -EINVAL;
@@ -2387,10 +2441,11 @@ static void __ptmon_init ptmon_complete_activation(void)
 static int __init apple_gl2_ptmon_early_init(void)
 {
 	struct apple_gl2_ret ret;
-	struct resource mon_res;
+	struct resource mon_res, aux_res;
 	unsigned long va_base;
 	bool full_requested = ptmon_dt_requests_full_mode();
 	u64 mode = GL2_PT_MODE_OFF;
+	u64 ram_base = 0, ram_size = 0, ft_pa = 0, ft_size = 0;
 	u64 diag_off = 0, diag_size = 0;
 	u64 crash_off = 0, crash_size = 0;
 	u64 t0;
@@ -2420,7 +2475,7 @@ static int __init apple_gl2_ptmon_early_init(void)
 		return 0;
 	}
 
-	rc = ptmon_find_monitor_region(&mon_res);
+	rc = ptmon_find_monitor_region(&mon_res, &aux_res);
 	if (rc) {
 		ptmon_full_fail_closed(full_requested,
 				       "full mode requested in DT but monitor region invalid (%d)",
@@ -2579,6 +2634,15 @@ static int __init apple_gl2_ptmon_early_init(void)
 		return 0;
 	}
 	ptmon_get_cap(GL2_PT_CAP_MAX_CPUS, &ptmon_max_cpus);
+	if (!ptmon_get_cap(GL2_PT_CAP_RAM_BASE, &ram_base) &&
+	    !ptmon_get_cap(GL2_PT_CAP_RAM_SIZE, &ram_size))
+		ptmon_add_devmem_deny_range((phys_addr_t)ram_base, ram_size);
+	ptmon_add_devmem_deny_range(mon_res.start, resource_size(&mon_res));
+	if (aux_res.end >= aux_res.start && aux_res.flags)
+		ptmon_add_devmem_deny_range(aux_res.start, resource_size(&aux_res));
+	if (!ptmon_get_cap(GL2_PT_CAP_FRAME_TABLE_PA, &ft_pa) &&
+	    !ptmon_get_cap(GL2_PT_CAP_FRAME_TABLE_SIZE, &ft_size))
+		ptmon_add_devmem_deny_range((phys_addr_t)ft_pa, ft_size);
 	ptmon_get_cap(GL2_PT_CAP_TCR_MUTABLE_MASK, &ptmon_tcr_mutable_mask);
 	ptmon_get_cap(GL2_PT_CAP_SCTLR_MUTABLE_MASK, &ptmon_sctlr_mutable_mask);
 	if (ptmon_abi_version >= GL2_PT_ABI_V1_6) {
