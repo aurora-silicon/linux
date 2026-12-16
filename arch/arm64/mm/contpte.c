@@ -294,7 +294,7 @@ void __contpte_try_fold(struct mm_struct *mm, unsigned long addr,
 
 	int i;
 
-	if (!mm_is_user(mm))
+	if (!mm_is_user(mm) || arm64_pgtable_no_cont_bit())
 		return;
 
 	page = pte_page(pte);
@@ -502,7 +502,7 @@ void contpte_set_ptes(struct mm_struct *mm, unsigned long addr,
 	 */
 	VM_WARN_ON(nr == 1);
 
-	if (!mm_is_user(mm))
+	if (!mm_is_user(mm) || arm64_pgtable_no_cont_bit())
 		return __set_ptes(mm, addr, ptep, pte, nr);
 
 	end = addr + (nr << mm_page_shift(mm));

@@ -4,6 +4,7 @@
 
 #ifndef __ASSEMBLER__
 
+#include <linux/bits.h>
 #include <linux/compiler.h>
 #include <linux/types.h>
 #include <asm/cmpxchg.h>
@@ -42,12 +43,38 @@ static __always_inline int arm64_pgtable_root_level(void)
 	arm64_pgtable_root_level();					\
 })
 
+/*
+ * Hierarchical table attribute bits [63:59] in arm64 table descriptors
+ * (PXNTable, UXNTable, APTable[1:0], NSTable).
+ */
+#define ARM64_PGTABLE_TABLE_ATTR_MASK	GENMASK_ULL(63, 59)
+
+/*
+ * Backend-declared page-table format restrictions.
+ *
+ * A backend may declare restrictions early (after jump_label_init() and before
+ * paging_init()) via arm64_pgtable_write_hooks_restrict(), and/or via
+ * struct arm64_pgtable_write_ops::restrictions.
+ */
+#define ARM64_PGTABLE_NO_TABLE_ATTRS	BIT(0)	/* table bits [63:59] must be 0 */
+#define ARM64_PGTABLE_NO_CONT_BIT	BIT(1)	/* leaf PTE_CONT/PMD_SECT_CONT off */
+#define ARM64_PGTABLE_NO_PUD_BLOCK	BIT(2)	/* no level-1 (PUD) block entries */
+#define ARM64_PGTABLE_NO_PMD_BLOCK	BIT(3)	/* no level-2 (PMD) block entries */
+#define ARM64_PGTABLE_PAGE_SIZED_PGD	BIT(4)	/* root PGD owns a whole page */
+#define ARM64_PGTABLE_RESTRICT_MASK	(ARM64_PGTABLE_NO_TABLE_ATTRS | \
+					 ARM64_PGTABLE_NO_CONT_BIT | \
+					 ARM64_PGTABLE_NO_PUD_BLOCK | \
+					 ARM64_PGTABLE_NO_PMD_BLOCK | \
+					 ARM64_PGTABLE_PAGE_SIZED_PGD)
+
 #ifdef CONFIG_ARM64_PGTABLE_WRITE_HOOKS
 
 #include <linux/jump_label.h>
 
 /**
  * struct arm64_pgtable_write_ops - Backend callbacks for mediating page tables.
+ * @restrictions: Bitmask of ARM64_PGTABLE_NO_* descriptor format restrictions
+ *                required by this backend.
  * @write_entry: Write @val to page-table slot @slot at hardware level @level.
  * @xchg_entry: Atomically exchange @slot with @val at @level and return the old
  *              entry.
@@ -86,6 +113,7 @@ static __always_inline int arm64_pgtable_root_level(void)
  * address (FIX_PGD..FIX_PTE).
  */
 struct arm64_pgtable_write_ops {
+	unsigned long restrictions;
 	void (*write_entry)(ptval_t *slot, ptval_t val, int level,
 			    unsigned long caller);
 	ptval_t (*xchg_entry)(ptval_t *slot, ptval_t val, int level,
@@ -112,7 +140,15 @@ struct arm64_pgtable_write_ops {
 };
 
 DECLARE_STATIC_KEY_FALSE(arm64_pgtable_write_hooks_key);
+DECLARE_STATIC_KEY_FALSE(arm64_pgtable_no_table_attrs_key);
+DECLARE_STATIC_KEY_FALSE(arm64_pgtable_no_cont_bit_key);
+DECLARE_STATIC_KEY_FALSE(arm64_pgtable_no_pud_block_key);
+DECLARE_STATIC_KEY_FALSE(arm64_pgtable_no_pmd_block_key);
+DECLARE_STATIC_KEY_FALSE(arm64_pgtable_page_sized_pgd_key);
 
+int arm64_pgtable_write_hooks_restrict(unsigned long flags);
+unsigned long arm64_pgtable_write_hooks_restrictions(void);
+void arm64_pgtable_apply_early_overrides(void);
 int arm64_pgtable_write_hooks_register(const struct arm64_pgtable_write_ops *ops);
 
 void __arm64_pgtable_write(ptval_t *slot, ptval_t val, int level);
@@ -140,6 +176,61 @@ void __arm64_pgtable_page_free_if_marked(phys_addr_t pa, unsigned int order);
 static __always_inline bool arm64_pgtable_write_hooks_enabled(void)
 {
 	return static_branch_unlikely(&arm64_pgtable_write_hooks_key);
+}
+
+/**
+ * arm64_pgtable_no_table_attrs() - Check whether table attribute bits [63:59]
+ * must remain zero on table descriptors.
+ *
+ * Return: %true if a backend declared %ARM64_PGTABLE_NO_TABLE_ATTRS.
+ */
+static __always_inline bool arm64_pgtable_no_table_attrs(void)
+{
+	return static_branch_unlikely(&arm64_pgtable_no_table_attrs_key);
+}
+
+/**
+ * arm64_pgtable_no_cont_bit() - Check whether the contiguous hint bit is
+ * forbidden on leaf descriptors.
+ *
+ * Return: %true if a backend declared %ARM64_PGTABLE_NO_CONT_BIT.
+ */
+static __always_inline bool arm64_pgtable_no_cont_bit(void)
+{
+	return static_branch_unlikely(&arm64_pgtable_no_cont_bit_key);
+}
+
+/**
+ * arm64_pgtable_no_pud_block() - Check whether level-1 (PUD) block mappings
+ * are forbidden.
+ *
+ * Return: %true if a backend declared %ARM64_PGTABLE_NO_PUD_BLOCK.
+ */
+static __always_inline bool arm64_pgtable_no_pud_block(void)
+{
+	return static_branch_unlikely(&arm64_pgtable_no_pud_block_key);
+}
+
+/**
+ * arm64_pgtable_no_pmd_block() - Check whether level-2 (PMD) block mappings
+ * are forbidden.
+ *
+ * Return: %true if a backend declared %ARM64_PGTABLE_NO_PMD_BLOCK.
+ */
+static __always_inline bool arm64_pgtable_no_pmd_block(void)
+{
+	return static_branch_unlikely(&arm64_pgtable_no_pmd_block_key);
+}
+
+/**
+ * arm64_pgtable_page_sized_pgd() - Check whether root PGDs must occupy whole
+ * physical pages rather than sharing a slab page.
+ *
+ * Return: %true if a backend declared %ARM64_PGTABLE_PAGE_SIZED_PGD.
+ */
+static __always_inline bool arm64_pgtable_page_sized_pgd(void)
+{
+	return static_branch_unlikely(&arm64_pgtable_page_sized_pgd_key);
 }
 
 /**
@@ -263,6 +354,40 @@ static __always_inline void arm64_pgtable_page_free_if_marked(phys_addr_t pa,
 static __always_inline bool arm64_pgtable_write_hooks_enabled(void)
 {
 	return false;
+}
+
+static __always_inline bool arm64_pgtable_no_table_attrs(void)
+{
+	return false;
+}
+
+static __always_inline bool arm64_pgtable_no_cont_bit(void)
+{
+	return false;
+}
+
+static __always_inline bool arm64_pgtable_no_pud_block(void)
+{
+	return false;
+}
+
+static __always_inline bool arm64_pgtable_no_pmd_block(void)
+{
+	return false;
+}
+
+static __always_inline bool arm64_pgtable_page_sized_pgd(void)
+{
+	return false;
+}
+
+static __always_inline void arm64_pgtable_apply_early_overrides(void)
+{
+}
+
+static __always_inline unsigned long arm64_pgtable_write_hooks_restrictions(void)
+{
+	return 0;
 }
 
 static __always_inline void arm64_pgtable_write(ptval_t *slot, ptval_t val,

@@ -65,6 +65,7 @@ Backend Registration Contract
 A backend implements ``struct arm64_pgtable_write_ops`` and calls
 ``arm64_pgtable_write_hooks_register()`` after ``jump_label_init()``:
 
+- ``restrictions``: bitmask of ``ARM64_PGTABLE_NO_*`` format restrictions
 - ``write_entry(slot, val, level, caller)``
 - ``xchg_entry(slot, val, level, caller)``
 - ``cmpxchg_entry(slot, old, new, level, caller)``
@@ -131,6 +132,52 @@ The ``slot`` pointer may lie in the linear map, the kernel image
 alias of ``.bss``, backends translating fixmap or kernel-image addresses must
 resolve kernel-image physical addresses via ``__phys_to_kimg()`` rather than
 ``__va()``.
+
+Backend Format Restrictions
+===========================
+
+A backend can declare descriptor-format restrictions either early (after
+``jump_label_init()`` and before ``paging_init()`` via
+``arm64_pgtable_write_hooks_restrict()``) or when registering via
+``struct arm64_pgtable_write_ops::restrictions``:
+
+- ``ARM64_PGTABLE_NO_TABLE_ATTRS``: omit hierarchical table attribute bits
+  ``[63:59]`` (``PXNTable``/``UXNTable``/``APTable``/``NSTable``) on table
+  descriptors in ``pgalloc.h`` populate helpers and ``mmu.c`` table builders
+  and splitters.
+- ``ARM64_PGTABLE_NO_CONT_BIT``: disable setting ``PTE_CONT`` / ``PMD_SECT_CONT``
+  on leaf mappings across userspace ``contpte``, kernel linear-map /
+  ``__create_pgd_mapping()`` and leaf splitters, ``vmalloc``/``ioremap``
+  contiguous PTEs, and ``CONT_PTE`` / ``CONT_PMD`` HugeTLB page sizes.
+- ``ARM64_PGTABLE_NO_PUD_BLOCK``: disable level-1 (PUD) block mappings via
+  ``pud_sect_supported()`` (linear map, huge ``vmalloc``, and PUD HugeTLB).
+- ``ARM64_PGTABLE_NO_PMD_BLOCK``: disable level-2 (PMD) block mappings across
+  the linear map, ``vmemmap``, huge ``vmalloc``, PMD/CONT_PMD HugeTLB, and
+  PMD transparent huge pages.
+- ``ARM64_PGTABLE_PAGE_SIZED_PGD``: allocate each root PGD table as its own
+  whole physical page instead of packing multiple sub-page PGDs into a shared
+  ``pgd_cache`` slab page. Required by backends that track one table type and
+  level per physical frame or pin a root frame while a CPU uses it. On a
+  16 KiB / 48-bit VA kernel (``PGD_SIZE == 16``), this costs an extra
+  16,368 bytes (~16 KiB) per process (0 bytes on a 4 KiB / 48-bit VA kernel
+  where ``PGD_SIZE == PAGE_SIZE``).
+
+Each flag is backed by a static key that compiles to constant ``false`` when
+``CONFIG_ARM64_PGTABLE_WRITE_HOOKS`` is disabled. Each restriction can also be
+enabled individually from the kernel command line for bring-up and testing:
+
+- ``arm64.no_table_attrs`` (also honoured in early PI code before the initial
+  kernel-image mapping via ``arm64_sw.notblattr=1``)
+- ``arm64.no_cont_pte`` (also honoured in early PI code via
+  ``arm64_sw.nocontpte=1``)
+- ``arm64.no_pud_block``
+- ``arm64.no_pmd_block``
+- ``arm64.page_sized_pgd``
+
+Early ``arm64_sw.notblattr=1`` and ``arm64_sw.nocontpte=1`` software feature
+overrides (parsed in ``arch/arm64/kernel/pi/idreg-override.c`` before the
+initial kernel-image mapping) are automatically propagated into the
+corresponding restriction static keys at the start of ``paging_init()``.
 
 Unhooked Early-Boot Sites
 =========================

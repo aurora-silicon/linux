@@ -41,7 +41,13 @@ unsigned int arch_hugetlb_cma_order(void)
 	if (pud_sect_supported())
 		return PUD_SHIFT - PAGE_SHIFT;
 
-	return CONT_PMD_SHIFT - PAGE_SHIFT;
+	if (!arm64_pgtable_no_pmd_block()) {
+		if (!arm64_pgtable_no_cont_bit())
+			return CONT_PMD_SHIFT - PAGE_SHIFT;
+		return PMD_SHIFT - PAGE_SHIFT;
+	}
+
+	return 0;
 }
 #endif /* CONFIG_CMA */
 
@@ -53,9 +59,12 @@ static bool __hugetlb_valid_size(unsigned long size)
 		return pud_sect_supported();
 #endif
 	case CONT_PMD_SIZE:
+		return !arm64_pgtable_no_pmd_block() &&
+		       !arm64_pgtable_no_cont_bit();
 	case PMD_SIZE:
+		return !arm64_pgtable_no_pmd_block();
 	case CONT_PTE_SIZE:
-		return true;
+		return !arm64_pgtable_no_cont_bit();
 	}
 
 	return false;
@@ -385,11 +394,18 @@ unsigned long hugetlb_mask_last_page(struct hstate *h)
 		break;
 #endif
 	case CONT_PMD_SIZE:
-		return PUD_SIZE - CONT_PMD_SIZE;
+		if (!arm64_pgtable_no_pmd_block() &&
+		    !arm64_pgtable_no_cont_bit())
+			return PUD_SIZE - CONT_PMD_SIZE;
+		break;
 	case PMD_SIZE:
-		return PUD_SIZE - PMD_SIZE;
+		if (!arm64_pgtable_no_pmd_block())
+			return PUD_SIZE - PMD_SIZE;
+		break;
 	case CONT_PTE_SIZE:
-		return PMD_SIZE - CONT_PTE_SIZE;
+		if (!arm64_pgtable_no_cont_bit())
+			return PMD_SIZE - CONT_PTE_SIZE;
+		break;
 	default:
 		break;
 	}
@@ -409,11 +425,18 @@ pte_t arch_make_huge_pte(pte_t entry, unsigned int shift, vm_flags_t flags)
 		break;
 #endif
 	case CONT_PMD_SIZE:
-		return pmd_pte(pmd_mkhuge(pmd_mkcont(pte_pmd(entry))));
+		if (!arm64_pgtable_no_pmd_block() &&
+		    !arm64_pgtable_no_cont_bit())
+			return pmd_pte(pmd_mkhuge(pmd_mkcont(pte_pmd(entry))));
+		break;
 	case PMD_SIZE:
-		return pmd_pte(pmd_mkhuge(pte_pmd(entry)));
+		if (!arm64_pgtable_no_pmd_block())
+			return pmd_pte(pmd_mkhuge(pte_pmd(entry)));
+		break;
 	case CONT_PTE_SIZE:
-		return pte_mkcont(entry);
+		if (!arm64_pgtable_no_cont_bit())
+			return pte_mkcont(entry);
+		break;
 	default:
 		break;
 	}
@@ -586,9 +609,13 @@ static int __init hugetlbpage_init(void)
 	if (pud_sect_supported())
 		hugetlb_add_hstate(PUD_SHIFT - PAGE_SHIFT);
 
-	hugetlb_add_hstate(CONT_PMD_SHIFT - PAGE_SHIFT);
-	hugetlb_add_hstate(PMD_SHIFT - PAGE_SHIFT);
-	hugetlb_add_hstate(CONT_PTE_SHIFT - PAGE_SHIFT);
+	if (!arm64_pgtable_no_pmd_block()) {
+		if (!arm64_pgtable_no_cont_bit())
+			hugetlb_add_hstate(CONT_PMD_SHIFT - PAGE_SHIFT);
+		hugetlb_add_hstate(PMD_SHIFT - PAGE_SHIFT);
+	}
+	if (!arm64_pgtable_no_cont_bit())
+		hugetlb_add_hstate(CONT_PTE_SHIFT - PAGE_SHIFT);
 
 	return 0;
 }

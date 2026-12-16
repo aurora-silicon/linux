@@ -221,11 +221,14 @@ static int alloc_init_cont_pte(pmd_t *pmdp, unsigned long addr,
 
 	BUG_ON(pmd_leaf(pmd));
 	if (pmd_none(pmd)) {
-		pmdval_t pmdval = PMD_TYPE_TABLE | PMD_TABLE_UXN | PMD_TABLE_AF;
+		pmdval_t pmdval = PMD_TYPE_TABLE | PMD_TABLE_AF;
 		phys_addr_t pte_phys;
 
-		if (flags & NO_EXEC_MAPPINGS)
-			pmdval |= PMD_TABLE_PXN;
+		if (!arm64_pgtable_no_table_attrs()) {
+			pmdval |= PMD_TABLE_UXN;
+			if (flags & NO_EXEC_MAPPINGS)
+				pmdval |= PMD_TABLE_PXN;
+		}
 		BUG_ON(!pgtable_alloc);
 		pte_phys = pgtable_alloc(PGTABLE_LEVEL_PTE);
 		if (pte_phys == INVALID_PHYS_ADDR)
@@ -332,11 +335,14 @@ static int alloc_init_cont_pmd(pud_t *pudp, unsigned long addr,
 	 */
 	BUG_ON(pud_leaf(pud));
 	if (pud_none(pud)) {
-		pudval_t pudval = PUD_TYPE_TABLE | PUD_TABLE_UXN | PUD_TABLE_AF;
+		pudval_t pudval = PUD_TYPE_TABLE | PUD_TABLE_AF;
 		phys_addr_t pmd_phys;
 
-		if (flags & NO_EXEC_MAPPINGS)
-			pudval |= PUD_TABLE_PXN;
+		if (!arm64_pgtable_no_table_attrs()) {
+			pudval |= PUD_TABLE_UXN;
+			if (flags & NO_EXEC_MAPPINGS)
+				pudval |= PUD_TABLE_PXN;
+		}
 		BUG_ON(!pgtable_alloc);
 		pmd_phys = pgtable_alloc(PGTABLE_LEVEL_PMD);
 		if (pmd_phys == INVALID_PHYS_ADDR)
@@ -385,11 +391,14 @@ static int alloc_init_pud(p4d_t *p4dp, unsigned long addr, unsigned long end,
 	pud_t *pudp;
 
 	if (p4d_none(p4d)) {
-		p4dval_t p4dval = P4D_TYPE_TABLE | P4D_TABLE_UXN | P4D_TABLE_AF;
+		p4dval_t p4dval = P4D_TYPE_TABLE | P4D_TABLE_AF;
 		phys_addr_t pud_phys;
 
-		if (flags & NO_EXEC_MAPPINGS)
-			p4dval |= P4D_TABLE_PXN;
+		if (!arm64_pgtable_no_table_attrs()) {
+			p4dval |= P4D_TABLE_UXN;
+			if (flags & NO_EXEC_MAPPINGS)
+				p4dval |= P4D_TABLE_PXN;
+		}
 		BUG_ON(!pgtable_alloc);
 		pud_phys = pgtable_alloc(PGTABLE_LEVEL_PUD);
 		if (pud_phys == INVALID_PHYS_ADDR)
@@ -451,11 +460,14 @@ static int alloc_init_p4d(pgd_t *pgdp, unsigned long addr, unsigned long end,
 	p4d_t *p4dp;
 
 	if (pgd_none(pgd)) {
-		pgdval_t pgdval = PGD_TYPE_TABLE | PGD_TABLE_UXN | PGD_TABLE_AF;
+		pgdval_t pgdval = PGD_TYPE_TABLE | PGD_TABLE_AF;
 		phys_addr_t p4d_phys;
 
-		if (flags & NO_EXEC_MAPPINGS)
-			pgdval |= PGD_TABLE_PXN;
+		if (!arm64_pgtable_no_table_attrs()) {
+			pgdval |= PGD_TABLE_UXN;
+			if (flags & NO_EXEC_MAPPINGS)
+				pgdval |= PGD_TABLE_PXN;
+		}
 		BUG_ON(!pgtable_alloc);
 		p4d_phys = pgtable_alloc(PGTABLE_LEVEL_P4D);
 		if (p4d_phys == INVALID_PHYS_ADDR)
@@ -506,6 +518,11 @@ static int __create_pgd_mapping_locked(pgd_t *pgdir, phys_addr_t phys,
 	 */
 	if (WARN_ON((phys ^ virt) & ~PAGE_MASK))
 		return -EINVAL;
+
+	if (arm64_pgtable_no_cont_bit())
+		flags |= NO_CONT_MAPPINGS;
+	if (arm64_pgtable_no_pmd_block())
+		flags |= NO_BLOCK_MAPPINGS;
 
 	phys &= PAGE_MASK;
 	addr = virt & PAGE_MASK;
@@ -617,7 +634,7 @@ static void split_contpte(pte_t *ptep)
 
 static int split_pmd(pmd_t *pmdp, pmd_t pmd, gfp_t gfp, bool to_cont)
 {
-	pmdval_t tableprot = PMD_TYPE_TABLE | PMD_TABLE_UXN | PMD_TABLE_AF;
+	pmdval_t tableprot = PMD_TYPE_TABLE | PMD_TABLE_AF;
 	unsigned long pfn = pmd_pfn(pmd);
 	pgprot_t prot = pmd_pgprot(pmd);
 	phys_addr_t pte_phys;
@@ -629,14 +646,17 @@ static int split_pmd(pmd_t *pmdp, pmd_t pmd, gfp_t gfp, bool to_cont)
 		return -ENOMEM;
 	ptep = (pte_t *)phys_to_virt(pte_phys);
 
-	if (pgprot_val(prot) & PMD_SECT_PXN)
-		tableprot |= PMD_TABLE_PXN;
+	if (!arm64_pgtable_no_table_attrs()) {
+		tableprot |= PMD_TABLE_UXN;
+		if (pgprot_val(prot) & PMD_SECT_PXN)
+			tableprot |= PMD_TABLE_PXN;
+	}
 
 	prot = __pgprot((pgprot_val(prot) & ~PTE_TYPE_MASK) | PTE_TYPE_PAGE);
 	if (!pmd_valid(pmd))
 		prot = pte_pgprot(pte_mkinvalid(pfn_pte(0, prot)));
 	prot = __pgprot(pgprot_val(prot) & ~PTE_CONT);
-	if (to_cont)
+	if (to_cont && !arm64_pgtable_no_cont_bit())
 		prot = __pgprot(pgprot_val(prot) | PTE_CONT);
 
 	if (arm64_pgtable_write_hooks_enabled()) {
@@ -672,7 +692,7 @@ static void split_contpmd(pmd_t *pmdp)
 
 static int split_pud(pud_t *pudp, pud_t pud, gfp_t gfp, bool to_cont)
 {
-	pudval_t tableprot = PUD_TYPE_TABLE | PUD_TABLE_UXN | PUD_TABLE_AF;
+	pudval_t tableprot = PUD_TYPE_TABLE | PUD_TABLE_AF;
 	unsigned int step = PMD_SIZE >> PAGE_SHIFT;
 	unsigned long pfn = pud_pfn(pud);
 	pgprot_t prot = pud_pgprot(pud);
@@ -685,14 +705,17 @@ static int split_pud(pud_t *pudp, pud_t pud, gfp_t gfp, bool to_cont)
 		return -ENOMEM;
 	pmdp = (pmd_t *)phys_to_virt(pmd_phys);
 
-	if (pgprot_val(prot) & PMD_SECT_PXN)
-		tableprot |= PUD_TABLE_PXN;
+	if (!arm64_pgtable_no_table_attrs()) {
+		tableprot |= PUD_TABLE_UXN;
+		if (pgprot_val(prot) & PMD_SECT_PXN)
+			tableprot |= PUD_TABLE_PXN;
+	}
 
 	prot = __pgprot((pgprot_val(prot) & ~PMD_TYPE_MASK) | PMD_TYPE_SECT);
 	if (!pud_valid(pud))
 		prot = pmd_pgprot(pmd_mkinvalid(pfn_pmd(0, prot)));
 	prot = __pgprot(pgprot_val(prot) & ~PTE_CONT);
-	if (to_cont)
+	if (to_cont && !arm64_pgtable_no_cont_bit())
 		prot = __pgprot(pgprot_val(prot) | PTE_CONT);
 
 	if (arm64_pgtable_write_hooks_enabled()) {
@@ -1506,6 +1529,7 @@ static void __init create_idmap(void)
 
 void __init paging_init(void)
 {
+	arm64_pgtable_apply_early_overrides();
 	map_mem();
 
 	memblock_allow_resize();
@@ -1878,6 +1902,7 @@ int __meminit vmemmap_populate(unsigned long start, unsigned long end, int node,
 	WARN_ON_ONCE(end - start > PAGES_PER_SECTION * sizeof(struct page));
 
 	if (!IS_ENABLED(CONFIG_ARM64_4K_PAGES) ||
+	    arm64_pgtable_no_pmd_block() ||
 	    (end - start < PAGES_PER_SECTION * sizeof(struct page)))
 		return vmemmap_populate_basepages(start, end, node, altmap);
 	else
@@ -2411,7 +2436,7 @@ void modify_prot_commit_ptes(struct vm_area_struct *vma, unsigned long addr,
 			contpte_try_fold(mm, addr, ptep, pte);
 			return;
 		}
-		{
+		if (!arm64_pgtable_no_cont_bit()) {
 			unsigned long end = addr + (nr << mm_page_shift(mm));
 			unsigned long pfn = pte_phys_mm(mm, pte) >> mm_page_shift(mm);
 			pgprot_t prot = pte_pgprot_mm(mm, pte);

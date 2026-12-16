@@ -46,7 +46,7 @@ pgd_t *pgd_alloc(struct mm_struct *mm)
 	if (arm64_mm_alt_granule(mm) && mm_page_shift(mm) == 16)
 		return kmem_cache_alloc(user64k_pgd_cache, gfp);
 #endif
-	if (pgdir_is_page_size())
+	if (pgdir_is_page_size() || arm64_pgtable_page_sized_pgd())
 		return __pgd_alloc(mm, 0);
 
 	pgd = kmem_cache_alloc(pgd_cache, gfp);
@@ -72,12 +72,17 @@ void pgd_free(struct mm_struct *mm, pgd_t *pgd)
 		return;
 	}
 #endif
-	if (pgdir_is_page_size()) {
+	if (!pgd)
+		return;
+
+	if (pgdir_is_page_size() ||
+	    (arm64_pgtable_page_sized_pgd() && PAGE_ALIGNED(pgd) &&
+	     !folio_test_slab(virt_to_folio(pgd)))) {
 		__pgd_free(mm, pgd);
 	} else {
-		if (pgd)
-			arm64_pgtable_page_free(virt_to_phys(pgd), 0);
-		kmem_cache_free(pgd_cache, pgd);
+		arm64_pgtable_page_free(virt_to_phys(pgd), 0);
+		if (!WARN_ON_ONCE(!pgd_cache))
+			kmem_cache_free(pgd_cache, pgd);
 	}
 }
 
@@ -93,7 +98,7 @@ void __init pgtable_cache_init(void)
 	user4k_pgd_cache = kmem_cache_create("user4k_pgd_cache", SZ_4K, SZ_4K,
 					   SLAB_PANIC, NULL);
 #endif
-	if (pgdir_is_page_size())
+	if (pgdir_is_page_size() || arm64_pgtable_page_sized_pgd())
 		return;
 
 #ifdef CONFIG_ARM64_PA_BITS_52

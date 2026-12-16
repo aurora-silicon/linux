@@ -1820,8 +1820,17 @@ static inline void update_mmu_cache_range(struct vm_fault *vmf,
 
 static inline bool pud_sect_supported(void)
 {
-	return PAGE_SIZE == SZ_4K;
+	return PAGE_SIZE == SZ_4K && !arm64_pgtable_no_pud_block();
 }
+
+#ifdef CONFIG_ARM64_PGTABLE_WRITE_HOOKS
+#define has_transparent_hugepage has_transparent_hugepage
+static inline bool has_transparent_hugepage(void)
+{
+	return IS_BUILTIN(CONFIG_TRANSPARENT_HUGEPAGE) &&
+	       !arm64_pgtable_no_pmd_block();
+}
+#endif
 
 
 #define __HAVE_ARCH_PTEP_MODIFY_PROT_TRANSACTION
@@ -1891,7 +1900,12 @@ static __always_inline void contpte_try_fold(struct mm_struct *mm,
 	 */
 
 	const unsigned long contmask = cont_ptes_mm(mm) - 1;
-	bool valign = ((addr >> mm_page_shift(mm)) & contmask) == contmask;
+	bool valign;
+
+	if (arm64_pgtable_no_cont_bit())
+		return;
+
+	valign = ((addr >> mm_page_shift(mm)) & contmask) == contmask;
 
 	if (unlikely(valign)) {
 		bool palign = ((pte_phys_mm(mm, pte) >> mm_page_shift(mm)) & contmask) == contmask;
@@ -1987,6 +2001,8 @@ static __always_inline void set_ptes(struct mm_struct *mm, unsigned long addr,
 		contpte_try_unfold(mm, addr, ptep, __ptep_get(ptep));
 		__set_ptes(mm, addr, ptep, pte, 1);
 		contpte_try_fold(mm, addr, ptep, pte);
+	} else if (arm64_pgtable_no_cont_bit()) {
+		__set_ptes(mm, addr, ptep, pte, nr);
 	} else {
 		contpte_set_ptes(mm, addr, ptep, pte, nr);
 	}

@@ -8,16 +8,134 @@
 #include <linux/cache.h>
 #include <linux/errno.h>
 #include <linux/export.h>
+#include <linux/init.h>
 #include <linux/jump_label.h>
 #include <linux/kernel.h>
 #include <linux/pgtable.h>
 
+#include <asm/cpufeature.h>
 #include <asm/pgtable-hooks.h>
 
 DEFINE_STATIC_KEY_FALSE(arm64_pgtable_write_hooks_key);
 EXPORT_SYMBOL_GPL(arm64_pgtable_write_hooks_key);
+DEFINE_STATIC_KEY_FALSE(arm64_pgtable_no_table_attrs_key);
+EXPORT_SYMBOL_GPL(arm64_pgtable_no_table_attrs_key);
+DEFINE_STATIC_KEY_FALSE(arm64_pgtable_no_cont_bit_key);
+EXPORT_SYMBOL_GPL(arm64_pgtable_no_cont_bit_key);
+DEFINE_STATIC_KEY_FALSE(arm64_pgtable_no_pud_block_key);
+EXPORT_SYMBOL_GPL(arm64_pgtable_no_pud_block_key);
+DEFINE_STATIC_KEY_FALSE(arm64_pgtable_no_pmd_block_key);
+EXPORT_SYMBOL_GPL(arm64_pgtable_no_pmd_block_key);
+DEFINE_STATIC_KEY_FALSE(arm64_pgtable_page_sized_pgd_key);
+EXPORT_SYMBOL_GPL(arm64_pgtable_page_sized_pgd_key);
 
 static const struct arm64_pgtable_write_ops *pgtable_write_ops __read_mostly;
+static unsigned long pgtable_restrictions __read_mostly;
+
+/**
+ * arm64_pgtable_write_hooks_restrict() - Declare page-table format restrictions.
+ * @flags: Bitmask of ARM64_PGTABLE_NO_* restriction flags.
+ *
+ * Enables the static keys corresponding to @flags so arm64 page-table builders
+ * omit disallowed table attributes, contiguous hints, or block sizes. Safe to
+ * call once jump_label_init() has run (including from early_param() before
+ * paging_init()). Restrictions are monotonic for the life of the boot.
+ *
+ * Return: 0 on success, or -EINVAL if @flags contains unknown bits.
+ */
+int arm64_pgtable_write_hooks_restrict(unsigned long flags)
+{
+	if (flags & ~ARM64_PGTABLE_RESTRICT_MASK)
+		return -EINVAL;
+
+	if (!flags)
+		return 0;
+
+	WRITE_ONCE(pgtable_restrictions, READ_ONCE(pgtable_restrictions) | flags);
+
+	if (flags & ARM64_PGTABLE_NO_TABLE_ATTRS)
+		static_branch_enable(&arm64_pgtable_no_table_attrs_key);
+	if (flags & ARM64_PGTABLE_NO_CONT_BIT)
+		static_branch_enable(&arm64_pgtable_no_cont_bit_key);
+	if (flags & ARM64_PGTABLE_NO_PUD_BLOCK)
+		static_branch_enable(&arm64_pgtable_no_pud_block_key);
+	if (flags & ARM64_PGTABLE_NO_PMD_BLOCK)
+		static_branch_enable(&arm64_pgtable_no_pmd_block_key);
+	if (flags & ARM64_PGTABLE_PAGE_SIZED_PGD)
+		static_branch_enable(&arm64_pgtable_page_sized_pgd_key);
+
+	return 0;
+}
+
+/**
+ * arm64_pgtable_apply_early_overrides() - Propagate PI feature overrides.
+ *
+ * Mirrors early arm64_sw_feature_override flags set from /chosen/bootargs or
+ * platform FDT checks into the runtime restriction static keys before
+ * paging_init() builds the linear map.
+ */
+void __init arm64_pgtable_apply_early_overrides(void)
+{
+	unsigned long flags = 0;
+
+	if (arm64_test_sw_feature_override(ARM64_SW_FEATURE_OVERRIDE_NO_TABLE_ATTRS))
+		flags |= ARM64_PGTABLE_NO_TABLE_ATTRS;
+	if (arm64_test_sw_feature_override(ARM64_SW_FEATURE_OVERRIDE_NO_CONT_PTE))
+		flags |= ARM64_PGTABLE_NO_CONT_BIT;
+
+	arm64_pgtable_write_hooks_restrict(flags);
+}
+
+static int __init early_pgtable_restrict_flag(char *arg, unsigned long flag)
+{
+	bool enable = true;
+
+	if (arg && kstrtobool(arg, &enable))
+		return -EINVAL;
+	if (enable)
+		arm64_pgtable_write_hooks_restrict(flag);
+	return 0;
+}
+
+static int __init early_no_table_attrs(char *arg)
+{
+	return early_pgtable_restrict_flag(arg, ARM64_PGTABLE_NO_TABLE_ATTRS);
+}
+early_param("arm64.no_table_attrs", early_no_table_attrs);
+
+static int __init early_no_cont_pte(char *arg)
+{
+	return early_pgtable_restrict_flag(arg, ARM64_PGTABLE_NO_CONT_BIT);
+}
+early_param("arm64.no_cont_pte", early_no_cont_pte);
+
+static int __init early_no_pud_block(char *arg)
+{
+	return early_pgtable_restrict_flag(arg, ARM64_PGTABLE_NO_PUD_BLOCK);
+}
+early_param("arm64.no_pud_block", early_no_pud_block);
+
+static int __init early_no_pmd_block(char *arg)
+{
+	return early_pgtable_restrict_flag(arg, ARM64_PGTABLE_NO_PMD_BLOCK);
+}
+early_param("arm64.no_pmd_block", early_no_pmd_block);
+
+static int __init early_page_sized_pgd(char *arg)
+{
+	return early_pgtable_restrict_flag(arg, ARM64_PGTABLE_PAGE_SIZED_PGD);
+}
+early_param("arm64.page_sized_pgd", early_page_sized_pgd);
+
+/**
+ * arm64_pgtable_write_hooks_restrictions() - Return active restriction flags.
+ *
+ * Return: Bitmask of ARM64_PGTABLE_NO_* restrictions currently active.
+ */
+unsigned long arm64_pgtable_write_hooks_restrictions(void)
+{
+	return READ_ONCE(pgtable_restrictions);
+}
 
 /**
  * arm64_pgtable_write_hooks_register() - Register and enable a page-table backend.
@@ -35,12 +153,14 @@ static const struct arm64_pgtable_write_ops *pgtable_write_ops __read_mostly;
 int arm64_pgtable_write_hooks_register(const struct arm64_pgtable_write_ops *ops)
 {
 	if (!ops || !ops->write_entry || !ops->xchg_entry ||
-	    !ops->cmpxchg_entry)
+	    !ops->cmpxchg_entry ||
+	    (ops->restrictions & ~ARM64_PGTABLE_RESTRICT_MASK))
 		return -EINVAL;
 
 	if (cmpxchg(&pgtable_write_ops, NULL, ops))
 		return -EBUSY;
 
+	arm64_pgtable_write_hooks_restrict(ops->restrictions);
 	static_branch_enable(&arm64_pgtable_write_hooks_key);
 	return 0;
 }
