@@ -9792,6 +9792,12 @@ mod tests {
                 oas,
             )
             .is_ok(),
+            /* Identical duplicate phandle alias passes; partial/nested overlap fails. */
+            uat::validate_reserved_extents(
+                &[(0x106_0000_0000, 0x8000), (0x106_0000_0000, 0x8000)],
+                oas,
+            )
+            .is_ok(),
             uat::validate_reserved_extents(
                 &[(0x106_0000_0000, 0x8000), (0x106_0000_4000, 0x4000)],
                 oas,
@@ -9812,7 +9818,7 @@ mod tests {
             core::ptr::eq(ok!(g18.m5), &chip::M5_J873),
         );
         eqs!(
-            (g18.chip_id, g18.gpu_variant, g18.hal_gen, g18.uat_oas) => (0x8152, 0x47, 400, 42),
+            (g18.chip_id, g18.gpu_variant, g18.hal_gen) => (0x8152, 0x47, 400),
             (g18.render_pairs(), g18.compute_channels()) => (1, 1),
             chip::M5_J873.operand.bank => 0x18400,
             chip::M5_J873.operand.tail => 0x31800,

@@ -4528,9 +4528,9 @@ impl Firmware {
             }
             for rtk in [Some(rtk_pri), rtk_sec].into_iter().flatten() {
                 // SAFETY: both RTKit instances are live during boot.
-                let _ = unsafe {
-                    rtkit_send_raw(rtk, regs::EP_DOORBELL, regs::RTKIT_MSG_POWER_ON_DONE)
-                };
+                unsafe {
+                    rtkit_send(rtk, regs::EP_DOORBELL, regs::RTKIT_MSG_POWER_ON_DONE)
+                }?;
             }
         } else if j813 {
             /* Publish T8142 crashlog buffers (0x8000 each) in secondary-then-primary order. */
@@ -4598,7 +4598,8 @@ impl Firmware {
                         == target
             }
         };
-        self.poll_boot(1000, 1000, || {
+        let retire_polls = if hal400 { 1000 } else { 100 };
+        self.poll_boot(retire_polls, 1000, || {
             retired_at(pri_ctrl, 1) && (!dual_asc || retired_at(sec_ctrl, 1))
         })
             .inspect_err(|&e| {
