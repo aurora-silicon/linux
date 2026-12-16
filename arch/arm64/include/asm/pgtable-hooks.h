@@ -141,6 +141,10 @@ struct arm64_pgtable_cache_stats {
 	u64 frees_cached;
 	u64 evicts;
 	u64 shrunk;
+	u64 shared_refills;
+	u64 shared_spills;
+	u64 bucket_hits[ARM64_PTCACHE_NR_KINDS];
+	u64 bucket_misses[ARM64_PTCACHE_NR_KINDS];
 };
 
 #ifdef CONFIG_ARM64_PGTABLE_WRITE_HOOKS
@@ -678,13 +682,8 @@ arm64_pgtable_cache_free_ptdesc(struct ptdesc *ptdesc,
 static __always_inline void
 arm64_pgtable_cache_read_stats(struct arm64_pgtable_cache_stats *out)
 {
-	if (out) {
-		out->hits = 0;
-		out->misses = 0;
-		out->frees_cached = 0;
-		out->evicts = 0;
-		out->shrunk = 0;
-	}
+	if (out)
+		memset(out, 0, sizeof(*out));
 }
 
 static __always_inline void __arm64_pgtable_clear_batch(ptval_t *slot,
