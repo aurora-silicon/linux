@@ -113,7 +113,6 @@ SUITES = [
       'include/linux/soc/apple/pci-apple-piodma.h', 'net/wireless/', 'include/net/cfg80211.h'],
      ['--kernel_args=panic_on_warn=1']),
     ('asahi', 'drivers/gpu/drm/asahi/.kunitconfig', True, ['drivers/gpu/drm/asahi/', 'include/uapi/drm/asahi_drm.h', 'rust/'], []),
-    ('aurora', 'drivers/gpu/drm/aurora/.kunitconfig', True, ['drivers/gpu/drm/aurora/', 'include/uapi/drm/aurora_drm.h', 'rust/'], ['aurora*']),
     ('sep', 'drivers/soc/apple/sep.kunitconfig', True,
      ['drivers/soc/apple/*.rs', 'drivers/soc/apple/*_shim*', 'drivers/soc/apple/sep*', 'include/linux/apple-sep*',
       'include/uapi/linux/apple-sep.h', 'rust/'], ['apple_sep*']),

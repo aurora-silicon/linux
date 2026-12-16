@@ -54,7 +54,8 @@ pub(crate) fn supported(spec: &ChipSpec) -> bool {
             || (spec.sleep_stop == SleepStop::Prepare && spec.sleep_sram.is_some())
     } else if spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
         spec.hal_gen == 200
-            && spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
+            && (spec.sched_tier == kernel::uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200
+                || spec.is_g17p_silicon())
             && spec.has_flag(CHIP_F_DUAL_ASC)
     } else {
         spec.is_m5_family()
