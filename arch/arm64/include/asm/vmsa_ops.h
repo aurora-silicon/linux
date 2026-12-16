@@ -352,7 +352,7 @@ static __always_inline void vmsa_tcr2_clear_set(u64 clear, u64 set)
 		__arm64_vmsa_tcr2_clear_set(clear, set);
 		return;
 	}
-	sysreg_clear_set(REG_TCR2_EL1, clear, set);
+	arm64_vmsa_direct_tcr2_clear_set(clear, set);
 }
 
 /**

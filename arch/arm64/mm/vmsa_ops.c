@@ -12,6 +12,7 @@
 #include <asm/barrier.h>
 #include <asm/cpufeature.h>
 #include <asm/pgtable-hwdef.h>
+#include <asm/sections.h>
 #include <asm/sysreg.h>
 #include <asm/tlbflush.h>
 #include <asm/vectors.h>
@@ -241,7 +242,8 @@ void arm64_vmsa_direct_tcr_clear_set(u64 clear, u64 set)
  * @clear: Bitmask of bits to clear.
  * @set: Bitmask of bits to set.
  */
-void arm64_vmsa_direct_tcr2_clear_set(u64 clear, u64 set)
+noinline void __unmediated_text arm64_vmsa_direct_tcr2_clear_set(u64 clear,
+								 u64 set)
 {
 	sysreg_clear_set(REG_TCR2_EL1, clear, set);
 }
