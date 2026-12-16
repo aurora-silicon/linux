@@ -96,6 +96,12 @@ pub(crate) const QUEUE_CAPACITY: u32 = 0x500;
 /// Bounded synchronous wait (in microseconds) for firmware's post-processing epilogue
 /// to advance `positions[0x00]` (`retired_cursor`) once `fw_stamp` has already advanced.
 const TIER3_EPILOGUE_WAIT_US: i64 = 1000;
+/// Recovery handshake timeout (milliseconds), matching `drm/asahi/g14_v27_2.rs` (`HANDSHAKE_MS`).
+const TIER3_RECOVERY_HANDSHAKE_MS: i64 = 1000;
+/// Bounded wait (milliseconds) for stopped commands to leave DM queues after phase 3 -> 0.
+const TIER3_RECOVERY_DRAIN_MS: i64 = 500;
+/// Maximum consecutive recovery rounds answered while stopped commands drain.
+const TIER3_MAX_RECOVERY_ROUNDS: u32 = 4;
 /// Power-of-two in-flight tracking ring sizes (> POOL_SLOTS and > RENDER_PASS_SLOTS).
 const COMP_FLIGHT_RING: usize = 64;
 const RENDER_FLIGHT_RING: usize = 8;
@@ -2756,6 +2762,7 @@ impl Tier3Runtime {
         let mut cons = rd32_vol(st.cpu, 0x00);
         let mut processed = 0u32;
         let mut need_reap = false;
+        let mut need_recovery = false;
         let mut blocked = false;
         loop {
             shim::dsb_ld();
@@ -2792,7 +2799,14 @@ impl Tier3Runtime {
                         | DecodedEvent::ChannelError => {
                             if !self.raw_dev.is_null() {
                                 let (finfo, faddr) = self.read_fault_regs();
+                                shim::dsb_ld();
                                 let phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
+                                let c_ret = rd32_vol(self.comp_pos_cpu as *mut u8, 0);
+                                let c_head = rd32_vol(self.comp_pos_cpu as *mut u8, 0x40);
+                                let ta_ret = rd32_vol(self.ta_pos_cpu as *mut u8, 0);
+                                let ta_head = rd32_vol(self.ta_pos_cpu as *mut u8, 0x40);
+                                let fs_ret = rd32_vol(self.fs_pos_cpu as *mut u8, 0);
+                                let fs_head = rd32_vol(self.fs_pos_cpu as *mut u8, 0x40);
                                 let mut snap = [(0u32, 0u32); 4];
                                 for (i, entry) in snap.iter_mut().enumerate() {
                                     let off = self.layout.recovery_snapshot + 8 * i;
@@ -2808,17 +2822,23 @@ impl Tier3Runtime {
                                     unsafe { kernel::device::Device::from_raw(self.raw_dev) };
                                 dev_err!(
                                     dev,
-                                    "Tier 3 fw event: {:?} phase={} rec={} fender={:?} fault_info={:#x?} fault_addr={:#x?} snap={:#x?}\n",
+                                    "Tier 3 fw event: {:?} phase={} rec={} fender={:?} fault_info={:#x?} fault_addr={:#x?} q=c:{}/{},ta:{}/{},fs:{}/{} snap={:#x?}\n",
                                     ev,
                                     phase,
                                     self.recovery_gen.load(Ordering::Acquire),
                                     self.fender_word(),
                                     finfo,
                                     faddr,
+                                    c_ret,
+                                    c_head,
+                                    ta_ret,
+                                    ta_head,
+                                    fs_ret,
+                                    fs_head,
                                     snap,
                                 );
                             }
-                            self.answer_recovery_if_open();
+                            need_recovery = true;
                         }
                     }
                 }
@@ -2829,9 +2849,19 @@ impl Tier3Runtime {
                 wr32_vol(st.cpu, 0x00, cons);
                 shim::dsb_sy();
             }
-            if blocked || processed >= V27_2_RING_RECORDS {
+            if blocked || need_recovery || processed >= V27_2_RING_RECORDS {
                 break;
             }
+        }
+        /* Always consume event ring records and drain telemetry BEFORE answering recovery,
+         * matching drm/asahi's consume_event() + drain() ordering. */
+        self.drain_telemetry_rings();
+        if need_recovery || {
+            shim::dsb_ld();
+            rd32_vol(self.control.cpu, self.layout.recovery_phase) == 1
+        } {
+            self.answer_recovery_if_open(need_recovery);
+            need_reap = true;
         }
         if self.retire_slots_if_ready() {
             need_reap = true;
@@ -2866,10 +2896,60 @@ impl Tier3Runtime {
         }
     }
 
-    fn answer_recovery_if_open(&self) {
+    fn read_recovery_gen(&self) -> u64 {
         shim::dsb_ld();
-        let phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
-        if phase == 1 {
+        let lo = rd32_vol(self.control.cpu, self.layout.recovery_generation);
+        let hi = rd32_vol(self.control.cpu, self.layout.recovery_generation + 4);
+        u64::from(lo) | (u64::from(hi) << 32)
+    }
+
+    fn all_dm_queues_drained(&self) -> bool {
+        shim::dsb_ld();
+        let drained = |pos_cpu: usize| {
+            rd32_vol(pos_cpu as *mut u8, 0x00) == rd32_vol(pos_cpu as *mut u8, 0x40)
+        };
+        drained(self.comp_pos_cpu) && drained(self.ta_pos_cpu) && drained(self.fs_pos_cpu)
+    }
+
+    fn answer_recovery_if_open(&self, wait_for_phase1: bool) {
+        let mut rounds = 0u32;
+        let mut answered_any = false;
+        loop {
+            let p1_start = Instant::<Monotonic>::now();
+            let mut phase;
+            loop {
+                self.drain_telemetry_rings();
+                shim::dsb_ld();
+                phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
+                if phase == 1 {
+                    break;
+                }
+                if !wait_for_phase1 || answered_any || p1_start.elapsed() >= Delta::from_millis(50)
+                {
+                    break;
+                }
+                fsleep(Delta::from_millis(1));
+            }
+            if phase != 1 {
+                break;
+            }
+            if rounds >= TIER3_MAX_RECOVERY_ROUNDS {
+                if !self.raw_dev.is_null() {
+                    // SAFETY: `raw_dev` is live.
+                    let dev: &kernel::device::Device =
+                        unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                    dev_err!(
+                        dev,
+                        "Tier 3 recovery exceeded {} consecutive rounds; marking unhealthy\n",
+                        TIER3_MAX_RECOVERY_ROUNDS,
+                    );
+                }
+                self.healthy.store(false, Ordering::Release);
+                self.abort_in_flight(EIO);
+                self.recovery_gen.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+            let generation = self.read_recovery_gen();
             self.retire_slots_if_ready();
             for i in 0..v27_2_abi::RECOVERY_SNAPSHOT_ENTRIES {
                 let off = self.layout.recovery_snapshot + 8 * i;
@@ -2886,28 +2966,34 @@ impl Tier3Runtime {
                     break;
                 }
             }
+            self.drain_telemetry_rings();
             wr32_vol(self.control.cpu, self.layout.recovery_phase, 2);
             shim::dsb_sy();
             let start = Instant::<Monotonic>::now();
             let mut kicked = false;
             loop {
+                self.drain_telemetry_rings();
                 shim::dsb_ld();
-                if rd32_vol(self.control.cpu, self.layout.recovery_phase) == 3 {
+                let cur_phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
+                if cur_phase == 3 && self.read_recovery_gen() == generation {
                     break;
                 }
-                if !kicked && start.elapsed() >= Delta::from_millis(250) {
+                if !kicked && start.elapsed() >= Delta::from_millis(TIER3_RECOVERY_HANDSHAKE_MS / 2)
+                {
                     let _ = self.send_doorbell(V27_2_DEVCTL_KICK);
                     kicked = true;
                 }
-                if start.elapsed() >= Delta::from_millis(500) {
+                if start.elapsed() >= Delta::from_millis(TIER3_RECOVERY_HANDSHAKE_MS) {
                     if !self.raw_dev.is_null() {
                         // SAFETY: `raw_dev` is live.
                         let dev: &kernel::device::Device =
                             unsafe { kernel::device::Device::from_raw(self.raw_dev) };
                         dev_err!(
                             dev,
-                            "Tier 3 recovery phase 3 timeout (phase={}); marking unhealthy\n",
-                            rd32_vol(self.control.cpu, self.layout.recovery_phase),
+                            "Tier 3 recovery phase 3 timeout (phase={} gen={}/{}); marking unhealthy\n",
+                            cur_phase,
+                            self.read_recovery_gen(),
+                            generation,
                         );
                     }
                     self.healthy.store(false, Ordering::Release);
@@ -2919,6 +3005,37 @@ impl Tier3Runtime {
             }
             wr32_vol(self.control.cpu, self.layout.recovery_phase, 0);
             shim::dsb_sy();
+            answered_any = true;
+            rounds += 1;
+            if !self.raw_dev.is_null() {
+                // SAFETY: `raw_dev` is live.
+                let dev: &kernel::device::Device =
+                    unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                dev_info!(
+                    dev,
+                    "Tier 3 recovery gen={} answered in {} ms\n",
+                    generation,
+                    start.elapsed().as_millis(),
+                );
+            }
+            let drain_start = Instant::<Monotonic>::now();
+            let mut reopened = false;
+            while !self.all_dm_queues_drained()
+                && drain_start.elapsed() < Delta::from_millis(TIER3_RECOVERY_DRAIN_MS)
+            {
+                self.drain_telemetry_rings();
+                shim::dsb_ld();
+                if rd32_vol(self.control.cpu, self.layout.recovery_phase) == 1 {
+                    reopened = true;
+                    break;
+                }
+                fsleep(Delta::from_millis(1));
+            }
+            if !reopened {
+                break;
+            }
+        }
+        if answered_any {
             self.abort_in_flight(EIO);
             self.recovery_gen.fetch_add(1, Ordering::AcqRel);
         }
