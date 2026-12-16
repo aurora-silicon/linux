@@ -533,9 +533,17 @@ SYM_FUNC_END(__secondary_too_slow)
  * Must not write any VMSA control register directly.
  */
 SYM_FUNC_START(secondary_entry_vmsa_ready)
+	msr	spsel, #1
 	mov	x20, x0
 	mov	x0, x1
 	bl	set_cpu_boot_mode_flag
+
+	mrs	x0, CurrentEL
+	cmp	x0, #CurrentEL_EL2
+	b.ne	.Lvmsa_not_el2
+	init_el2_state_vmsa_ready
+	finalise_el2_state_vmsa_ready
+.Lvmsa_not_el2:
 
 	msr	cpacr_el1, xzr
 	mov	x2, #MDSCR_EL1_TDCC

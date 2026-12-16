@@ -159,6 +159,7 @@ int __cpu_up(unsigned int cpu, struct task_struct *idle)
 	}
 
 	pr_crit("CPU%u: failed to come online\n", cpu);
+	arm64_vmsa_cpu_boot_timeout(cpu);
 	secondary_data.task = NULL;
 	status = READ_ONCE(secondary_data.status);
 	if (status == CPU_MMU_OFF)

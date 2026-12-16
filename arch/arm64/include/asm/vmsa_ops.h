@@ -135,6 +135,9 @@ struct arm64_vmsa_cpu_init {
  * @cpu_boot_prepare: Optional callback invoked from __cpu_up() before booting
  *	secondary @cpu when the privileged layer establishes the CPU's VMSA
  *	state before handing control to @init->entry_va.
+ * @cpu_boot_timeout: Optional callback invoked from __cpu_up() if secondary
+ *	@cpu does not come online within the bring-up timeout, allowing the
+ *	backend to report per-CPU diagnostics without escalating to a panic.
  *
  * Any callback left NULL falls back to the direct architectural register write.
  *
@@ -162,6 +165,7 @@ struct arm64_vmsa_ops {
 	void (*exit_sctlr_clear_enia)(void);
 	int (*cpu_boot_prepare)(unsigned int cpu,
 				const struct arm64_vmsa_cpu_init *init);
+	void (*cpu_boot_timeout)(unsigned int cpu);
 };
 
 DECLARE_STATIC_KEY_FALSE(arm64_vmsa_ops_active);
@@ -172,6 +176,7 @@ void arm64_vmsa_ops_unregister(const struct arm64_vmsa_ops *ops);
 bool arm64_vmsa_has_cap(unsigned long cap);
 unsigned int __arm64_vmsa_reserved_asid(void);
 int arm64_vmsa_prepare_cpu_boot(unsigned int cpu, struct task_struct *idle);
+void arm64_vmsa_cpu_boot_timeout(unsigned int cpu);
 void arm64_asid_sync_reserved(void);
 
 asmlinkage void secondary_entry_vmsa_ready(struct task_struct *idle,
@@ -370,6 +375,10 @@ static __always_inline int arm64_vmsa_prepare_cpu_boot(unsigned int cpu,
 						       struct task_struct *idle)
 {
 	return 0;
+}
+
+static __always_inline void arm64_vmsa_cpu_boot_timeout(unsigned int cpu)
+{
 }
 
 static __always_inline bool arm64_vmsa_user_cnp_allowed(void)

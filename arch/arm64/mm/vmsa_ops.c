@@ -47,6 +47,15 @@ unsigned int __arm64_vmsa_reserved_asid(void)
 	return ops ? ops->reserved_asid : 0;
 }
 
+static inline u64 arm64_vmsa_default_tg0(void)
+{
+	if (IS_ENABLED(CONFIG_ARM64_64K_PAGES))
+		return TCR_TG0_64K;
+	if (IS_ENABLED(CONFIG_ARM64_16K_PAGES))
+		return TCR_TG0_16K;
+	return TCR_TG0_4K;
+}
+
 /**
  * arm64_vmsa_prepare_cpu_boot() - Populate and submit secondary CPU VMSA state
  * @cpu: Logical CPU number being brought online.
@@ -73,8 +82,8 @@ int arm64_vmsa_prepare_cpu_boot(unsigned int cpu, struct task_struct *idle)
 	if (!ops || !ops->cpu_boot_prepare)
 		return 0;
 
-	tcr = (read_sysreg(tcr_el1) & ~TCR_EL1_T0SZ_MASK) |
-	      TCR_T0SZ(vabits_actual);
+	tcr = (read_sysreg(tcr_el1) & ~(TCR_EL1_T0SZ_MASK | TCR_TG0_MASK)) |
+	      TCR_T0SZ(vabits_actual) | arm64_vmsa_default_tg0();
 	mmfr3 = read_cpuid(ID_AA64MMFR3_EL1);
 	if (cpuid_feature_extract_unsigned_field(mmfr3,
 						 ID_AA64MMFR3_EL1_TCRX_SHIFT))
@@ -88,7 +97,7 @@ int arm64_vmsa_prepare_cpu_boot(unsigned int cpu, struct task_struct *idle)
 
 	init = (struct arm64_vmsa_cpu_init) {
 		.ttbr1 = phys_to_ttbr(__pa_symbol(swapper_pg_dir)) |
-			 (system_supports_cnp() ? TTBRx_EL1_CnP : 0),
+			 (read_sysreg(ttbr1_el1) & TTBRx_EL1_CnP),
 		.ttbr0 = phys_to_ttbr(__pa_symbol(reserved_pg_dir)),
 		.tcr = tcr,
 		.tcr2 = tcr2,
@@ -105,6 +114,22 @@ int arm64_vmsa_prepare_cpu_boot(unsigned int cpu, struct task_struct *idle)
 	};
 
 	return ops->cpu_boot_prepare(cpu, &init);
+}
+
+/**
+ * arm64_vmsa_cpu_boot_timeout() - Report a secondary bring-up timeout to backend
+ * @cpu: Logical CPU number that failed to come online.
+ */
+void arm64_vmsa_cpu_boot_timeout(unsigned int cpu)
+{
+	const struct arm64_vmsa_ops *ops;
+
+	if (!static_branch_unlikely(&arm64_vmsa_ops_active))
+		return;
+
+	ops = READ_ONCE(vmsa_ops);
+	if (ops && ops->cpu_boot_timeout)
+		ops->cpu_boot_timeout(cpu);
 }
 
 /**
