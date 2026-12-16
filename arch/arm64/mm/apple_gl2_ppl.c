@@ -555,7 +555,7 @@ static void apple_gl2_ppl_run_basic_selftest(void)
 			       0, 0, NULL) == GL2_PPL_TYPE_RO_VIEW &&
 		apple_gl2_call(GL2_PPL_OP_QUERY_PA, carve_pa + GL2_FTPM_MBOX_OFF,
 			       0, 0, NULL) == GL2_PPL_TYPE_MAILBOX &&
-		apple_gl2_call(GL2_PPL_OP_QUERY_PA, carve_pa + GL2_PPL_TABLE_OFF,
+		apple_gl2_call(GL2_PPL_OP_QUERY_PA, carve_pa + GL2_FTPM_STACKS_OFF,
 			       0, 0, NULL) == GL2_PPL_TYPE_PRIVATE;
 
 	/* Read-only register telemetry from GL2 */

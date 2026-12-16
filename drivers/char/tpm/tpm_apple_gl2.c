@@ -68,8 +68,8 @@ struct gl2_ftpm_priv {
 	struct tpm_chip *chip;
 	struct vm_struct *area;
 	phys_addr_t phys_base;
-	phys_addr_t wrc_phys;
-	size_t wrc_size;
+	phys_addr_t meta_phys;
+	size_t meta_size;
 	size_t map_size;
 	unsigned long va_base;
 	const struct gl2_ftpm_ro_view *ro;
@@ -92,8 +92,8 @@ struct gl2_ftpm_priv {
 static struct gl2_ftpm_priv *gl2_ftpm_global;
 static phys_addr_t gl2_ftpm_protected_phys;
 static size_t gl2_ftpm_protected_size;
-static phys_addr_t gl2_ftpm_wrc_protected_phys;
-static size_t gl2_ftpm_wrc_protected_size;
+static phys_addr_t gl2_ftpm_meta_protected_phys;
+static size_t gl2_ftpm_meta_protected_size;
 static DEFINE_PER_CPU(bool, gl2_gxf_persistent);
 static atomic64_t gl2_wfi_gxf_rearms = ATOMIC64_INIT(0);
 
@@ -136,8 +136,8 @@ bool apple_gl2_ftpm_pa_protected(phys_addr_t pa, size_t size)
 	prot_end = base + len;
 	if (pa < prot_end && base < end)
 		return true;
-	base = READ_ONCE(gl2_ftpm_wrc_protected_phys);
-	len = READ_ONCE(gl2_ftpm_wrc_protected_size);
+	base = READ_ONCE(gl2_ftpm_meta_protected_phys);
+	len = READ_ONCE(gl2_ftpm_meta_protected_size);
 	if (len) {
 		prot_end = base + len;
 		if (pa < prot_end && base < end)
@@ -422,8 +422,8 @@ EXPORT_SYMBOL_GPL(apple_gl2_ftpm_attest_quote);
 struct gl2_map_ctx {
 	unsigned long va_base;
 	phys_addr_t phys_base;
-	phys_addr_t wrc_phys;
-	size_t wrc_size;
+	phys_addr_t meta_phys;
+	size_t meta_size;
 };
 
 static int gl2_ftpm_map_pte(pte_t *ptep, unsigned long addr, void *data)
@@ -434,7 +434,7 @@ static int gl2_ftpm_map_pte(pte_t *ptep, unsigned long addr, void *data)
 	pgprot_t prot;
 
 	if (off >= GL2_FTPM_TOTAL_SIZE) {
-		pfn = (ctx->wrc_phys + (off - GL2_FTPM_TOTAL_SIZE)) >> PAGE_SHIFT;
+		pfn = (ctx->meta_phys + (off - GL2_FTPM_TOTAL_SIZE)) >> PAGE_SHIFT;
 		prot = PAGE_APPLE_GL2_RW;
 	} else {
 		pfn = (ctx->phys_base + off) >> PAGE_SHIFT;
@@ -987,8 +987,8 @@ static int gl2_ftpm_map_region(struct gl2_ftpm_priv *priv)
 	priv->va_base = (unsigned long)priv->area->addr;
 	mctx.va_base = priv->va_base;
 	mctx.phys_base = priv->phys_base;
-	mctx.wrc_phys = priv->wrc_phys;
-	mctx.wrc_size = priv->wrc_size;
+	mctx.meta_phys = priv->meta_phys;
+	mctx.meta_size = priv->meta_size;
 
 	rc = apply_to_page_range(&init_mm, priv->va_base, priv->map_size,
 				 gl2_ftpm_map_pte, &mctx);
@@ -1104,9 +1104,9 @@ static int gl2_ftpm_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct gl2_ftpm_priv *priv;
-	struct resource res, wrc_res;
-	phys_addr_t wrc_phys = 0;
-	size_t wrc_size = 0;
+	struct resource res, meta_res;
+	phys_addr_t meta_phys = 0;
+	size_t meta_size = 0;
 	int rc;
 
 	if (!apple_sprr_active)
@@ -1122,24 +1122,25 @@ static int gl2_ftpm_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	if (!of_address_to_resource(dev->of_node, 1, &wrc_res)) {
-		resource_size_t wsz = resource_size(&wrc_res);
+	if (!of_address_to_resource(dev->of_node, 1, &meta_res)) {
+		resource_size_t msz = resource_size(&meta_res);
 
-		if (!IS_ALIGNED(wrc_res.start, GL2_FTPM_PAGE_SIZE) ||
-		    !wsz || wsz > GL2_PPL_WRC_MAX_SIZE ||
-		    !IS_ALIGNED(wsz, GL2_FTPM_PAGE_SIZE)) {
-			dev_err(dev, "invalid GL2 PPL WRC region %pR\n", &wrc_res);
+		if (!IS_ALIGNED(meta_res.start, GL2_FTPM_PAGE_SIZE) ||
+		    !msz || msz > GL2_PPL_META_MAX_SIZE ||
+		    !IS_ALIGNED(msz, GL2_FTPM_PAGE_SIZE) ||
+		    resource_overlaps(&res, &meta_res)) {
+			dev_err(dev, "invalid GL2 PPL metadata region %pR\n", &meta_res);
 			return -EINVAL;
 		}
-		wrc_phys = wrc_res.start;
-		wrc_size = (size_t)wsz;
+		meta_phys = meta_res.start;
+		meta_size = (size_t)msz;
 	}
 
 	/* Arm IOMMU/DART/SART DMA carveout guards immediately */
 	WRITE_ONCE(gl2_ftpm_protected_phys, res.start);
 	WRITE_ONCE(gl2_ftpm_protected_size, GL2_FTPM_TOTAL_SIZE);
-	WRITE_ONCE(gl2_ftpm_wrc_protected_phys, wrc_phys);
-	WRITE_ONCE(gl2_ftpm_wrc_protected_size, wrc_size);
+	WRITE_ONCE(gl2_ftpm_meta_protected_phys, meta_phys);
+	WRITE_ONCE(gl2_ftpm_meta_protected_size, meta_size);
 
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
@@ -1147,9 +1148,9 @@ static int gl2_ftpm_probe(struct platform_device *pdev)
 
 	priv->dev = dev;
 	priv->phys_base = res.start;
-	priv->wrc_phys = wrc_phys;
-	priv->wrc_size = wrc_size;
-	priv->map_size = GL2_FTPM_TOTAL_SIZE + wrc_size;
+	priv->meta_phys = meta_phys;
+	priv->meta_size = meta_size;
+	priv->map_size = GL2_FTPM_TOTAL_SIZE + meta_size;
 	mutex_init(&priv->lock);
 	dev_set_drvdata(dev, priv);
 
