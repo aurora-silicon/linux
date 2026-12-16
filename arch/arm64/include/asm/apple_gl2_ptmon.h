@@ -10,12 +10,34 @@
 #include <linux/jump_label.h>
 #include <linux/types.h>
 
-/* ABI v1.4 constants matching Aura's src/gl2_ptmon_abi.h */
+/* ABI v1.4+ constants matching Aura's src/gl2_ptmon_abi.h (up to v1.7) */
 #define GL2_PT_ABI_MIN_VERSION		0x00010004U
+#define GL2_PT_ABI_V1_6			0x00010006U
 #define GL2_PT_MAX_CPUS			32U
 #define GL2_PT_DIAG_OP_SLOTS		32U
 #define GL2_PT_DIAG_MAGIC		0x474c3244U /* "GL2D" */
 #define GL2_PT_DIAG_RO_OFF		0x4000U
+#define GL2_PT_BREADCRUMB_OP_MASK	0xFFFFULL
+#define GL2_PT_BREADCRUMB_SEQ_SHIFT	16U
+
+#define GL2_PT_CRASH_MAGIC		0x474c3243U /* "GL2C" */
+#define GL2_PT_CRASH_VERSION		1U
+#define GL2_PT_CRASH_RO_OFF		0x8000U
+#define GL2_PT_CRASH_RO_SIZE		128U
+#define GL2_PT_CRASH_CPU_INVALID	0xFFFFFFFFU
+
+#define GL2_PT_ABORT_OK_EFAULT		0U
+#define GL2_PT_ABORT_SP_BELOW		1U
+#define GL2_PT_ABORT_SP_ABOVE		2U
+#define GL2_PT_ABORT_NO_LIVE_FRAME	3U
+#define GL2_PT_ABORT_RESET_FAIL		4U
+
+#define GL2_PT_VEC_GXF_ABORT		0x10U
+#define GL2_PT_VEC_RESET_FAIL		0x11U
+
+#define GL2_PT_CRASH_F_PANIC_REDIRECT	BIT(0)
+#define GL2_PT_CRASH_F_FROM_GUARDED	BIT(1)
+#define GL2_PT_CRASH_F_INTACT_FRAME	BIT(2)
 
 /* Opcodes (0x0100..0x011D) */
 #define GL2_PT_OP_BASE			0x0100ULL
@@ -49,6 +71,7 @@
 #define GL2_PT_OP_AT_EXEC		0x011BULL
 #define GL2_PT_OP_GET_STATS		0x011CULL
 #define GL2_PT_OP_GET_LAST_ERR		0x011DULL
+#define GL2_PT_OP_SET_PANIC_ENTRY	0x011EULL
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
 #define GL2_PT_FEAT_READY		BIT_ULL(4)
@@ -65,6 +88,7 @@
 #define GL2_PT_FEAT_AT_EXEC		BIT_ULL(18)
 #define GL2_PT_FEAT_REGS_MODE		BIT_ULL(19)
 #define GL2_PT_FEAT_DIAG		BIT_ULL(20)
+#define GL2_PT_FEAT_CRASH_REC		BIT_ULL(21)
 
 /* Capability selectors for GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		0ULL
@@ -83,6 +107,12 @@
 #define GL2_PT_CAP_MODE			13ULL
 #define GL2_PT_CAP_DIAG_RO_OFF		14ULL
 #define GL2_PT_CAP_DIAG_RO_SIZE		15ULL
+#define GL2_PT_CAP_TCR_SET_ONLY_MASK	16ULL
+#define GL2_PT_CAP_TCR_CLR_ONLY_MASK	17ULL
+#define GL2_PT_CAP_SCTLR_SET_ONLY_MASK	18ULL
+#define GL2_PT_CAP_SCTLR_CLR_ONLY_MASK	19ULL
+#define GL2_PT_CAP_CRASH_RO_OFF		20ULL
+#define GL2_PT_CAP_CRASH_RO_SIZE	21ULL
 
 /* Monitor modes returned by GL2_PT_CAP_MODE */
 #define GL2_PT_MODE_OFF			0U
@@ -182,7 +212,8 @@ struct gl2_pt_cpu_diag {
 	u64 last_err_arg1;
 	u64 last_err_seq;
 	u64 total_calls;
-	u64 reserved[2];
+	u64 last_op_entered;
+	u64 last_op_completed;
 };
 
 static_assert(sizeof(struct gl2_pt_cpu_diag) == 320);
@@ -199,6 +230,31 @@ struct gl2_pt_diag_view {
 };
 
 static_assert(sizeof(struct gl2_pt_diag_view) == 10304);
+
+struct gl2_pt_crash_record {
+	u32 magic;
+	u32 version;
+	u64 seq;
+	u32 cpu_slot;
+	u32 check_failed;
+	u32 vector_slot;
+	u32 flags;
+	u64 op;
+	u64 arg0;
+	u64 arg1;
+	u64 esr_gl1;
+	u64 elr_gl1;
+	u64 far_gl1;
+	u64 spsr_gl1;
+	u64 aspsr_gl1;
+	u64 sp_at_abort;
+	u64 orig_elr_gl1;
+	u64 orig_spsr_gl1;
+	u64 tcr_at_abort;
+};
+
+static_assert(sizeof(struct gl2_pt_crash_record) == 128);
+static_assert(offsetof(struct gl2_pt_crash_record, spsr_gl1) == 0x50);
 
 struct apple_gl2_ptmon_kstats {
 	u64 op_counts[GL2_PT_DIAG_OP_SLOTS];
@@ -233,6 +289,7 @@ enum apple_gl2_ptmon_step_id {
 	PTMON_STEP_VERSION,
 	PTMON_STEP_GET_CAPS,
 	PTMON_STEP_SET_LAYOUT,
+	PTMON_STEP_SET_PANIC_ENTRY,
 	PTMON_STEP_ARM_CPU,
 	PTMON_STEP_REGISTER,
 	PTMON_STEP_COUNT,
@@ -291,11 +348,16 @@ u32 apple_gl2_ptmon_abi_version(void);
 u64 apple_gl2_ptmon_features(void);
 u64 apple_gl2_ptmon_mon_asid(void);
 u64 apple_gl2_ptmon_tcr_mutable_mask(void);
+u64 apple_gl2_ptmon_tcr_set_only_mask(void);
 u64 apple_gl2_ptmon_sctlr_mutable_mask(void);
+u64 apple_gl2_ptmon_sctlr_clr_only_mask(void);
 const struct gl2_pt_diag_view *apple_gl2_ptmon_diag_view(void);
+const struct gl2_pt_crash_record *apple_gl2_ptmon_crash_record(void);
 void apple_gl2_ptmon_read_kstats(struct apple_gl2_ptmon_kstats *total);
 void apple_gl2_ptmon_read_last_refusal(struct apple_gl2_ptmon_refusal *out);
 const char *apple_gl2_ptmon_op_name(u32 slot);
+const char *apple_gl2_ptmon_vec_name(u32 vector_slot);
+const char *apple_gl2_ptmon_abort_name(u32 check_failed);
 const struct apple_gl2_ptmon_trace *apple_gl2_ptmon_get_trace(void);
 const char *apple_gl2_ptmon_stage_name(enum apple_gl2_ptmon_stage stage);
 const char *apple_gl2_ptmon_step_name(enum apple_gl2_ptmon_step_id step);

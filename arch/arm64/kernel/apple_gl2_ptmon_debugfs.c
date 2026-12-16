@@ -33,11 +33,95 @@ static const char *ptmon_mode_str(u32 mode)
 	}
 }
 
+static const char *ptmon_op_name_for_code(u64 op)
+{
+	if (op >= GL2_PT_OP_BASE &&
+	    op < GL2_PT_OP_BASE + GL2_PT_DIAG_OP_SLOTS) {
+		const char *name = apple_gl2_ptmon_op_name((u32)(op - GL2_PT_OP_BASE));
+
+		if (name)
+			return name;
+	}
+	return "unknown";
+}
+
+static void ptmon_info_show_crash(struct seq_file *m,
+				  const struct gl2_pt_crash_record *cr)
+{
+	u32 magic, cpu_slot, check_failed, vec_slot, flags;
+	u64 seq, op;
+
+	if (!cr)
+		return;
+
+	magic = READ_ONCE(cr->magic);
+	seq = READ_ONCE(cr->seq);
+	if (magic != GL2_PT_CRASH_MAGIC || !seq) {
+		seq_puts(m, "crash_record: none\n");
+		return;
+	}
+
+	cpu_slot = READ_ONCE(cr->cpu_slot);
+	check_failed = READ_ONCE(cr->check_failed);
+	vec_slot = READ_ONCE(cr->vector_slot);
+	flags = READ_ONCE(cr->flags);
+	op = READ_ONCE(cr->op);
+
+	seq_printf(m, "crash.seq: %llu (ver=%u cpu_slot=%u)\n",
+		   seq, READ_ONCE(cr->version), cpu_slot);
+	seq_printf(m, "crash.vector: %#x (%s) check_failed=%u (%s) flags=%#x\n",
+		   vec_slot, apple_gl2_ptmon_vec_name(vec_slot),
+		   check_failed, apple_gl2_ptmon_abort_name(check_failed),
+		   flags);
+	seq_printf(m, "crash.op: %#llx (%s) arg0=%#llx arg1=%#llx\n",
+		   op, ptmon_op_name_for_code(op),
+		   READ_ONCE(cr->arg0), READ_ONCE(cr->arg1));
+	seq_printf(m, "crash.esr_gl1: %#llx\n", READ_ONCE(cr->esr_gl1));
+	seq_printf(m, "crash.elr_gl1: %#llx\n", READ_ONCE(cr->elr_gl1));
+	seq_printf(m, "crash.far_gl1: %#llx\n", READ_ONCE(cr->far_gl1));
+	seq_printf(m, "crash.spsr_gl1: %#llx\n", READ_ONCE(cr->spsr_gl1));
+	seq_printf(m, "crash.aspsr_gl1: %#llx\n", READ_ONCE(cr->aspsr_gl1));
+	seq_printf(m, "crash.sp_at_abort: %#llx\n", READ_ONCE(cr->sp_at_abort));
+	seq_printf(m, "crash.orig_elr_gl1: %#llx\n", READ_ONCE(cr->orig_elr_gl1));
+	seq_printf(m, "crash.orig_spsr_gl1: %#llx\n", READ_ONCE(cr->orig_spsr_gl1));
+	seq_printf(m, "crash.tcr_at_abort: %#llx\n", READ_ONCE(cr->tcr_at_abort));
+}
+
+static void ptmon_info_show_breadcrumbs(struct seq_file *m,
+					const struct gl2_pt_diag_view *dv)
+{
+	u32 max_cpus, cpu;
+
+	if (!dv || READ_ONCE(dv->magic) != GL2_PT_DIAG_MAGIC)
+		return;
+
+	max_cpus = min_t(u32, READ_ONCE(dv->max_cpus), GL2_PT_MAX_CPUS);
+	for (cpu = 0; cpu < max_cpus; cpu++) {
+		const struct gl2_pt_cpu_diag *cd = &dv->cpus[cpu];
+		u64 ent = READ_ONCE(cd->last_op_entered);
+		u64 cmp = READ_ONCE(cd->last_op_completed);
+		u64 ent_op = ent & GL2_PT_BREADCRUMB_OP_MASK;
+		u64 cmp_op = cmp & GL2_PT_BREADCRUMB_OP_MASK;
+
+		if (!ent && !cmp)
+			continue;
+
+		seq_printf(m, "cpu%u.breadcrumbs: entered=seq:%llu/%#llx(%s) completed=seq:%llu/%#llx(%s)%s\n",
+			   cpu,
+			   ent >> GL2_PT_BREADCRUMB_SEQ_SHIFT, ent_op,
+			   ptmon_op_name_for_code(ent_op),
+			   cmp >> GL2_PT_BREADCRUMB_SEQ_SHIFT, cmp_op,
+			   ptmon_op_name_for_code(cmp_op),
+			   ent != cmp ? " IN_FLIGHT" : "");
+	}
+}
+
 static int ptmon_info_show(struct seq_file *m, void *v)
 {
 	u32 ver = apple_gl2_ptmon_abi_version();
 	u32 mode = apple_gl2_ptmon_mode();
 	const struct gl2_pt_diag_view *dv = apple_gl2_ptmon_diag_view();
+	const struct gl2_pt_crash_record *cr = apple_gl2_ptmon_crash_record();
 	const struct apple_gl2_ptmon_trace *tr = apple_gl2_ptmon_get_trace();
 	const struct apple_gl2_ptmon_selfcheck *sc = &tr->selfcheck;
 	unsigned int i;
@@ -62,9 +146,14 @@ static int ptmon_info_show(struct seq_file *m, void *v)
 	seq_printf(m, "mon_asid: %#llx\n", apple_gl2_ptmon_mon_asid());
 	seq_printf(m, "tcr_mutable_mask: %#llx\n",
 		   apple_gl2_ptmon_tcr_mutable_mask());
+	seq_printf(m, "tcr_set_only_mask: %#llx\n",
+		   apple_gl2_ptmon_tcr_set_only_mask());
 	seq_printf(m, "sctlr_mutable_mask: %#llx\n",
 		   apple_gl2_ptmon_sctlr_mutable_mask());
+	seq_printf(m, "sctlr_clr_only_mask: %#llx\n",
+		   apple_gl2_ptmon_sctlr_clr_only_mask());
 	seq_printf(m, "monitor_diag_view: %s\n", dv ? "present" : "absent");
+	seq_printf(m, "monitor_crash_record: %s\n", cr ? "present" : "absent");
 
 	for (i = 0; i < PTMON_STEP_COUNT; i++) {
 		if (!tr->steps[i].done)
@@ -97,6 +186,9 @@ static int ptmon_info_show(struct seq_file *m, void *v)
 		seq_printf(m, "selfcheck.mon_last_err: rc=%lld summary=%#llx\n",
 			   sc->last_err_rc, sc->last_err_summary);
 	}
+
+	ptmon_info_show_crash(m, cr);
+	ptmon_info_show_breadcrumbs(m, dv);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(ptmon_info);
