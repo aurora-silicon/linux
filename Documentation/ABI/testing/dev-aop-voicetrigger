@@ -95,4 +95,8 @@ Description:
 		AOP audio node), listening is gated by capture_privacy as
 		CAPTURE_PRIVACY_MIC_RAW. The platform device exposes read-only
 		sysfs attributes capture_privacy_indicator ("kernel" or "none")
-		and capture_active ("1" or "0").
+		and capture_active ("1" or "0"). When capture_privacy.mode >= 1
+		and capture_privacy.panel_off=revoke (the default), turning the
+		panel off (DPMS off or lid closed) revokes listening, so wake by
+		voice from suspend-to-idle does not operate unless
+		capture_privacy.panel_off=continue.
