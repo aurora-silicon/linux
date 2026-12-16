@@ -399,7 +399,6 @@ asmlinkage void post_ttbr_update_workaround(void)
 
 void cpu_do_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm)
 {
-	unsigned long ttbr1 = read_sysreg(ttbr1_el1);
 	unsigned long asid = ASID(mm);
 	unsigned long ttbr0 = phys_to_ttbr(pgd_phys);
 
@@ -407,20 +406,52 @@ void cpu_do_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm)
 	if (system_supports_cnp() && asid)
 		ttbr0 |= TTBRx_EL1_CnP;
 
-	/* SW PAN needs a copy of the ASID in TTBR0 for entry */
-	if (IS_ENABLED(CONFIG_ARM64_SW_TTBR0_PAN))
-		ttbr0 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+	/* TCR_EL1.A1 == 0: ASID lives in TTBR0_EL1[63:48]; TTBR1_EL1 is immutable. */
+	ttbr0 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
 
-	/* Set ASID in TTBR1 since TCR.A1 is set */
-	ttbr1 &= ~TTBRx_EL1_ASID_MASK;
-	ttbr1 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
+	if (apple_gl2_gxf_lock_active()) {
+		unsigned long res_ttbr0 = phys_to_ttbr(__pa_symbol(reserved_pg_dir));
+		unsigned long tg0 = ~0ULL;
+
+#ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
+		{
+			unsigned int shift = mm_page_shift(mm);
+
+			tg0 = shift == 12 ? TCR_TG0_4K :
+				(shift == 14 ? TCR_TG0_16K : TCR_TG0_64K);
+		}
+#endif
+		apple_gl2_ppl_switch_mm(res_ttbr0, ttbr0, tg0);
+		post_ttbr_update_workaround();
+		return;
+	}
 
 	cpu_set_reserved_ttbr0_nosync();
 	cpu_set_mm_tg0(mm);
-	write_sysreg(ttbr1, ttbr1_el1);
 	write_sysreg(ttbr0, ttbr0_el1);
 	isb();
 	post_ttbr_update_workaround();
+#else
+	{
+		unsigned long ttbr1 = read_sysreg(ttbr1_el1);
+
+		/* SW PAN needs a copy of the ASID in TTBR0 for entry */
+		if (IS_ENABLED(CONFIG_ARM64_SW_TTBR0_PAN))
+			ttbr0 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
+
+		/* Set ASID in TTBR1 since TCR.A1 is set */
+		ttbr1 &= ~TTBRx_EL1_ASID_MASK;
+		ttbr1 |= FIELD_PREP(TTBRx_EL1_ASID_MASK, asid);
+
+		cpu_set_reserved_ttbr0_nosync();
+		cpu_set_mm_tg0(mm);
+		write_sysreg(ttbr1, ttbr1_el1);
+		write_sysreg(ttbr0, ttbr0_el1);
+		isb();
+		post_ttbr_update_workaround();
+	}
+#endif
 }
 
 static int asids_update_limit(void)

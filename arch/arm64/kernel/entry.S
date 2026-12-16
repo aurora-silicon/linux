@@ -266,6 +266,22 @@ alternative_if ARM64_HAS_ADDRESS_AUTH
 	__ptrauth_keys_install_kernel_nosync tsk, x20, x22, x23
 	b	2f
 1:
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+	adr_l	x1, apple_gl2_gxf_locked_flag
+	ldr	w1, [x1]
+	cbz	w1, 3f
+	mrs	x1, s3_6_c15_c1_2		// GXF_CONFIG_EL1
+	tbz	x1, #0, 3f
+	mov	x0, #34				// GL2_PPL_OP_SET_SCTLR
+	mov	x1, xzr
+	mov	x2, #SCTLR_ELx_ENIA
+	mov	x3, xzr
+	str	x18, [sp, #-16]!
+	.inst	0x00201420			// genter
+	ldr	x18, [sp], #16
+	b	2f
+3:
+#endif
 	mrs	x0, sctlr_el1
 	orr	x0, x0, SCTLR_ELx_ENIA
 	msr	sctlr_el1, x0
@@ -430,6 +446,22 @@ alternative_if ARM64_HAS_ADDRESS_AUTH
 	__ptrauth_keys_install_user tsk, x0, x1, x2
 	b	2f
 1:
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+	adr_l	x1, apple_gl2_gxf_locked_flag
+	ldr	w1, [x1]
+	cbz	w1, 3f
+	mrs	x1, s3_6_c15_c1_2		// GXF_CONFIG_EL1
+	tbz	x1, #0, 3f
+	mov	x0, #34				// GL2_PPL_OP_SET_SCTLR
+	mov	x1, #SCTLR_ELx_ENIA
+	mov	x2, xzr
+	mov	x3, xzr
+	str	x18, [sp, #-16]!
+	.inst	0x00201420			// genter
+	ldr	x18, [sp], #16
+	b	2f
+3:
+#endif
 	mrs	x0, sctlr_el1
 	bic	x0, x0, SCTLR_ELx_ENIA
 	msr	sctlr_el1, x0

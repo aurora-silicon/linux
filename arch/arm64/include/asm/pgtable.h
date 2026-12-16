@@ -32,6 +32,7 @@
 
 #ifndef __ASSEMBLER__
 
+#include <asm/apple_gl2_ppl.h>
 #include <asm/cmpxchg.h>
 #include <asm/fixmap.h>
 #include <asm/por.h>
@@ -363,6 +364,10 @@ static inline pte_t pte_clear_uffd(pte_t pte)
 
 static inline void __set_pte_nosync(pte_t *ptep, pte_t pte)
 {
+	if (apple_gl2_ppl_hooks_enabled()) {
+		__apple_gl2_ppl_write_entry(&pte_val(*ptep), pte_val(pte), 3);
+		return;
+	}
 	WRITE_ONCE(*ptep, pte);
 }
 
@@ -850,7 +855,10 @@ static inline void set_pmd(pmd_t *pmdp, pmd_t pmd)
 	}
 #endif /* __PAGETABLE_PMD_FOLDED */
 
-	WRITE_ONCE(*pmdp, pmd);
+	if (apple_gl2_ppl_hooks_enabled())
+		__apple_gl2_ppl_write_entry(&pmd_val(*pmdp), pmd_val(pmd), 2);
+	else
+		WRITE_ONCE(*pmdp, pmd);
 
 	if (pmd_valid(pmd))
 		queue_pte_barriers();
@@ -914,7 +922,10 @@ static inline void set_pud(pud_t *pudp, pud_t pud)
 		return;
 	}
 
-	WRITE_ONCE(*pudp, pud);
+	if (apple_gl2_ppl_hooks_enabled())
+		__apple_gl2_ppl_write_entry(&pud_val(*pudp), pud_val(pud), 1);
+	else
+		WRITE_ONCE(*pudp, pud);
 
 	if (pud_valid(pud))
 		queue_pte_barriers();
@@ -999,7 +1010,10 @@ static inline void set_p4d(p4d_t *p4dp, p4d_t p4d)
 		return;
 	}
 
-	WRITE_ONCE(*p4dp, p4d);
+	if (apple_gl2_ppl_hooks_enabled())
+		__apple_gl2_ppl_write_entry(&p4d_val(*p4dp), p4d_val(p4d), 0);
+	else
+		WRITE_ONCE(*p4dp, p4d);
 	queue_pte_barriers();
 }
 
@@ -1129,7 +1143,10 @@ static inline void set_pgd(pgd_t *pgdp, pgd_t pgd)
 		return;
 	}
 
-	WRITE_ONCE(*pgdp, pgd);
+	if (apple_gl2_ppl_hooks_enabled())
+		__apple_gl2_ppl_write_entry(&pgd_val(*pgdp), pgd_val(pgd), 0);
+	else
+		WRITE_ONCE(*pgdp, pgd);
 	queue_pte_barriers();
 }
 
@@ -1339,8 +1356,12 @@ static inline bool __ptep_test_and_clear_young(struct vm_area_struct *vma,
 	do {
 		old_pte = pte;
 		pte = pte_mkold(pte);
-		pte_val(pte) = cmpxchg_relaxed(&pte_val(*ptep),
-					       pte_val(old_pte), pte_val(pte));
+		if (apple_gl2_ppl_hooks_enabled())
+			pte_val(pte) = __apple_gl2_ppl_cmpxchg_entry(
+				&pte_val(*ptep), pte_val(old_pte), pte_val(pte));
+		else
+			pte_val(pte) = cmpxchg_relaxed(&pte_val(*ptep),
+						       pte_val(old_pte), pte_val(pte));
 	} while (pte_val(pte) != pte_val(old_pte));
 
 	return pte_young(pte);
@@ -1382,7 +1403,9 @@ static inline pte_t __ptep_get_and_clear_anysz(struct mm_struct *mm,
 					       pte_t *ptep,
 					       unsigned long pgsize)
 {
-	pte_t pte = __pte(xchg_relaxed(&pte_val(*ptep), 0));
+	pte_t pte = apple_gl2_ppl_hooks_enabled() ?
+		__pte(__apple_gl2_ppl_xchg_entry(&pte_val(*ptep), 0)) :
+		__pte(xchg_relaxed(&pte_val(*ptep), 0));
 
 	switch (pgsize) {
 	case PAGE_SIZE:
@@ -1458,8 +1481,12 @@ static inline void ___ptep_set_wrprotect(struct mm_struct *mm,
 	do {
 		old_pte = pte;
 		pte = pte_wrprotect(pte);
-		pte_val(pte) = cmpxchg_relaxed(&pte_val(*ptep),
-					       pte_val(old_pte), pte_val(pte));
+		if (apple_gl2_ppl_hooks_enabled())
+			pte_val(pte) = __apple_gl2_ppl_cmpxchg_entry(
+				&pte_val(*ptep), pte_val(old_pte), pte_val(pte));
+		else
+			pte_val(pte) = cmpxchg_relaxed(&pte_val(*ptep),
+						       pte_val(old_pte), pte_val(pte));
 	} while (pte_val(pte) != pte_val(old_pte));
 }
 
@@ -1496,8 +1523,12 @@ static inline void __clear_young_dirty_pte(struct vm_area_struct *vma,
 		if (flags & CYDP_CLEAR_DIRTY)
 			pte = pte_mkclean(pte);
 
-		pte_val(pte) = cmpxchg_relaxed(&pte_val(*ptep),
-					       pte_val(old_pte), pte_val(pte));
+		if (apple_gl2_ppl_hooks_enabled())
+			pte_val(pte) = __apple_gl2_ppl_cmpxchg_entry(
+				&pte_val(*ptep), pte_val(old_pte), pte_val(pte));
+		else
+			pte_val(pte) = cmpxchg_relaxed(&pte_val(*ptep),
+						       pte_val(old_pte), pte_val(pte));
 	} while (pte_val(pte) != pte_val(old_pte));
 }
 
@@ -1535,6 +1566,8 @@ static inline pmd_t pmdp_establish(struct vm_area_struct *vma,
 		unsigned long address, pmd_t *pmdp, pmd_t pmd)
 {
 	page_table_check_pmd_set(vma->vm_mm, address, pmdp, pmd);
+	if (apple_gl2_ppl_hooks_enabled())
+		return __pmd(__apple_gl2_ppl_xchg_entry(&pmd_val(*pmdp), pmd_val(pmd)));
 	return __pmd(xchg_relaxed(&pmd_val(*pmdp), pmd_val(pmd)));
 }
 #endif
@@ -1868,8 +1901,12 @@ static inline bool ptep_try_set(pte_t *ptep, pte_t new_pte)
 {
 	pteval_t old = 0;
 
-	if (!try_cmpxchg(&pte_val(*ptep), &old, pte_val(new_pte)))
+	if (apple_gl2_ppl_hooks_enabled()) {
+		if (__apple_gl2_ppl_cmpxchg_entry(&pte_val(*ptep), old, pte_val(new_pte)) != old)
+			return false;
+	} else if (!try_cmpxchg(&pte_val(*ptep), &old, pte_val(new_pte))) {
 		return false;
+	}
 
 	/*
 	 * The store must be complete by the time this returns, but the caller

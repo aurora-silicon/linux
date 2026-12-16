@@ -8,6 +8,7 @@ obj-$(CONFIG_HUGETLB_PAGE)	+= hugetlbpage.o
 obj-$(CONFIG_PTDUMP)		+= ptdump.o
 obj-$(CONFIG_ARM64_CTXR_EXECMEM) += ctxr_execmem.o
 obj-$(CONFIG_ARM64_APPLE_SPRR)	+= apple_sprr.o
+obj-$(CONFIG_ARM64_APPLE_GL2_PPL) += apple_gl2_ppl.o
 obj-$(CONFIG_PTDUMP_DEBUGFS)	+= ptdump_debugfs.o
 obj-$(CONFIG_TRANS_TABLE)	+= trans_pgd.o
 obj-$(CONFIG_TRANS_TABLE)	+= trans_pgd-asm.o

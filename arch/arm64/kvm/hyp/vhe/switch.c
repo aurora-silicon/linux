@@ -154,7 +154,10 @@ static void __deactivate_traps(struct kvm_vcpu *vcpu)
 
 	___deactivate_traps(vcpu);
 
-	write_sysreg_hcr(HCR_HOST_VHE_FLAGS);
+	if (apple_gl2_gxf_lock_active())
+		apple_gl2_ppl_write_hcr(HCR_HOST_VHE_FLAGS);
+	else
+		write_sysreg_hcr(HCR_HOST_VHE_FLAGS);
 
 	if (has_cntpoff()) {
 		struct timer_map map;

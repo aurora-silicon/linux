@@ -10,6 +10,7 @@
 #include <linux/smp.h>
 #include <linux/uaccess.h>
 
+#include <asm/apple_gl2_ppl.h>
 #include <asm/apple_sprr.h>
 #include <asm/cpufeature.h>
 #include <asm/processor.h>
@@ -30,6 +31,13 @@ static inline void apple_sprr_set_tidcp(bool trap_el0_impdef)
 	if (!cpus_have_final_cap(ARM64_HAS_TIDCP1))
 		return;
 
+	if (apple_gl2_gxf_lock_active()) {
+		if (trap_el0_impdef)
+			apple_gl2_ppl_set_sctlr(0, SCTLR_EL1_TIDCP);
+		else
+			apple_gl2_ppl_set_sctlr(SCTLR_EL1_TIDCP, 0);
+		return;
+	}
 	if (trap_el0_impdef)
 		sysreg_clear_set(sctlr_el1, 0, SCTLR_EL1_TIDCP);
 	else

@@ -31,6 +31,7 @@
 #include <linux/cfi.h>
 
 #include <asm/apple_amx.h>
+#include <asm/apple_gl2_ppl.h>
 #include <asm/atomic.h>
 #include <asm/bug.h>
 #include <asm/cpufeature.h>
@@ -483,6 +484,13 @@ void do_el1_undef(struct pt_regs *regs, unsigned long esr)
 
 	if (try_emulate_el1_ssbs(regs, insn))
 		return;
+
+	if (IS_ENABLED(CONFIG_ARM64_APPLE_GL2_PPL) && fixup_exception(regs, esr)) {
+#ifdef CONFIG_ARM64_APPLE_GL2_PPL
+		atomic64_set(&apple_gl2_ppl_last_el2_esr, esr);
+#endif
+		return;
+	}
 
 out_err:
 	die("Oops - Undefined instruction", regs, esr);

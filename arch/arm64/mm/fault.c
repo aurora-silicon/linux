@@ -32,6 +32,7 @@
 #include <linux/preempt.h>
 #include <linux/hugetlb.h>
 
+#include <asm/apple_gl2_ppl.h>
 #include <asm/acpi.h>
 #include <asm/apple_sprr.h>
 #include <asm/bug.h>
@@ -247,7 +248,11 @@ int __ptep_set_access_flags_anysz(struct vm_area_struct *vma,
 		pteval ^= PTE_RDONLY;
 		pteval |= pte_val(entry);
 		pteval ^= PTE_RDONLY;
-		pteval = cmpxchg_relaxed(&pte_val(*ptep), old_pteval, pteval);
+		if (apple_gl2_ppl_hooks_enabled())
+			pteval = __apple_gl2_ppl_cmpxchg_entry(&pte_val(*ptep),
+							       old_pteval, pteval);
+		else
+			pteval = cmpxchg_relaxed(&pte_val(*ptep), old_pteval, pteval);
 	} while (pteval != old_pteval);
 
 	/*
@@ -393,9 +398,14 @@ static void do_tag_recovery(unsigned long addr, unsigned long esr,
 	 * It will be done lazily on the other CPUs when they will hit a
 	 * tag fault.
 	 */
-	sysreg_clear_set(sctlr_el1, SCTLR_EL1_TCF_MASK,
-			 SYS_FIELD_PREP_ENUM(SCTLR_EL1, TCF, NONE));
-	isb();
+	if (apple_gl2_gxf_lock_active()) {
+		apple_gl2_ppl_set_sctlr(SCTLR_EL1_TCF_MASK,
+					SYS_FIELD_PREP_ENUM(SCTLR_EL1, TCF, NONE));
+	} else {
+		sysreg_clear_set(sctlr_el1, SCTLR_EL1_TCF_MASK,
+				 SYS_FIELD_PREP_ENUM(SCTLR_EL1, TCF, NONE));
+		isb();
+	}
 }
 
 static bool is_el1_mte_sync_tag_check_fault(unsigned long esr)

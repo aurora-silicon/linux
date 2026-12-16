@@ -31,7 +31,9 @@
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 
+#include <asm/apple_gl2_ppl.h>
 #include <asm/apple_sprr.h>
+#include <asm/asm-extable.h>
 #include <asm/cacheflush.h>
 #include <asm/pgtable.h>
 #include <asm/sysreg.h>
@@ -80,11 +82,26 @@ struct gl2_ftpm_priv {
 	u8 last_unsealed[GL2_FTPM_MAX_SEAL_LEN];
 	size_t last_unsealed_len;
 	int last_unseal_rc;
+	u8 last_nvram[GL2_FTPM_MAX_TPM_BUF];
+	size_t last_nvram_len;
 };
 
 static struct gl2_ftpm_priv *gl2_ftpm_global;
 static phys_addr_t gl2_ftpm_protected_phys;
 static size_t gl2_ftpm_protected_size;
+static DEFINE_PER_CPU(bool, gl2_gxf_persistent);
+static atomic64_t gl2_wfi_gxf_rearms = ATOMIC64_INIT(0);
+
+#ifndef GL2_FTPM_OP_EXPORT_NVRAM
+#define GL2_FTPM_OP_EXPORT_NVRAM	7ULL
+#define GL2_FTPM_OP_IMPORT_NVRAM	8ULL
+#endif
+
+u64 apple_gl2_wfi_rearm_count(void)
+{
+	return (u64)atomic64_read(&gl2_wfi_gxf_rearms);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_wfi_rearm_count);
 
 /* Registered kernel-internal SEP DAK attestation callback (from apple-sep). */
 static DEFINE_MUTEX(gl2_sep_cb_lock);
@@ -103,6 +120,7 @@ bool apple_gl2_ftpm_pa_protected(phys_addr_t pa, size_t size)
 {
 	phys_addr_t base = READ_ONCE(gl2_ftpm_protected_phys);
 	size_t len = READ_ONCE(gl2_ftpm_protected_size);
+	const struct gl2_ftpm_ro_view *ro;
 	phys_addr_t end, prot_end;
 
 	if (!len || !size)
@@ -111,9 +129,41 @@ bool apple_gl2_ftpm_pa_protected(phys_addr_t pa, size_t size)
 		return true;
 	end = pa + size;
 	prot_end = base + len;
-	return pa < prot_end && base < end;
+	if (pa < prot_end && base < end)
+		return true;
+	ro = apple_gl2_ftpm_ro_view();
+	if (ro && READ_ONCE(ro->ppl_pt_pages) > 0 &&
+	    apple_gl2_call(GL2_PPL_OP_DMA_CHECK_PA, pa, size, 0, NULL) != 0)
+		return true;
+	return false;
 }
 EXPORT_SYMBOL_GPL(apple_gl2_ftpm_pa_protected);
+
+phys_addr_t apple_gl2_ftpm_carveout_phys(void)
+{
+	return READ_ONCE(gl2_ftpm_protected_phys);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_carveout_phys);
+
+const struct gl2_ftpm_ro_view *apple_gl2_ftpm_ro_view(void)
+{
+	struct gl2_ftpm_priv *priv = READ_ONCE(gl2_ftpm_global);
+
+	return priv ? priv->ro : NULL;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_ro_view);
+
+void apple_gl2_set_cpu_gxf_persistent(bool persistent)
+{
+	__this_cpu_write(gl2_gxf_persistent, persistent);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_set_cpu_gxf_persistent);
+
+bool apple_gl2_cpu_gxf_persistent(void)
+{
+	return __this_cpu_read(gl2_gxf_persistent);
+}
+EXPORT_SYMBOL_GPL(apple_gl2_cpu_gxf_persistent);
 
 void apple_gl2_ftpm_register_sep_attest(void *ctx, apple_gl2_sep_attest_fn fn)
 {
@@ -178,7 +228,7 @@ int apple_gl2_ftpm_copy_tcg_log(struct device *dev, void **buf_out,
 }
 EXPORT_SYMBOL_GPL(apple_gl2_ftpm_copy_tcg_log);
 
-static noinline s64 gl2_genter(u64 x0, u64 x1, u64 x2, u64 x3)
+static noinline s64 gl2_genter(u64 x0, u64 x1, u64 x2, u64 x3, u64 *out_x1)
 {
 	register u64 r0 asm("x0") = x0;
 	register u64 r1 asm("x1") = x1;
@@ -186,8 +236,8 @@ static noinline s64 gl2_genter(u64 x0, u64 x1, u64 x2, u64 x3)
 	register u64 r3 asm("x3") = x3;
 
 	/*
-	 * The monitor scrubs x1-x18 on exit. Keep x18 across genter so kernels
-	 * built with Shadow Call Stack (or platform x18 use) never lose it.
+	 * The monitor scrubs x2-x18 (and x1 for fTPM ops) on exit. Keep x18
+	 * across genter so kernels built with Shadow Call Stack never lose it.
 	 */
 	asm volatile(
 		"str x18, [sp, #-16]!\n"
@@ -198,22 +248,125 @@ static noinline s64 gl2_genter(u64 x0, u64 x1, u64 x2, u64 x3)
 		: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
 		  "x12", "x13", "x14", "x15", "x16", "x17",
 		  "memory", "cc");
+	if (out_x1)
+		*out_x1 = r1;
 	return (s64)r0;
 }
 
-static s64 gl2_ftpm_call(u64 op, u64 arg0, u64 arg1, u64 arg2)
+static inline int gl2_safe_read_gxf_config(u64 *out)
+{
+	int err = 0;
+	u64 val = 0;
+
+	asm volatile(
+		"1: mrs %0, s3_6_c15_c1_2\n"
+		"2:\n"
+		_ASM_EXTABLE_KACCESS_ERR_ZERO(1b, 2b, %w1, wzr)
+		: "=r"(val), "+r"(err)
+		:
+		: "memory");
+	*out = val;
+	return err;
+}
+
+static inline int gl2_safe_write_gxf_config(u64 val)
+{
+	int err = 0;
+
+	asm volatile(
+		"1: msr s3_6_c15_c1_2, %1\n"
+		"2: isb\n"
+		"3:\n"
+		_ASM_EXTABLE_KACCESS_ERR_ZERO(1b, 3b, %w0, wzr)
+		_ASM_EXTABLE_KACCESS_ERR_ZERO(2b, 3b, %w0, wzr)
+		: "+r"(err)
+		: "r"(val)
+		: "memory");
+	return err;
+}
+
+/*
+ * Must be called with local IRQs disabled after stateless WFI (apple_cpu_wfi)
+ * or retention cleared GXF_CONFIG_EL1 without invoking CPU_PM_EXIT.
+ */
+static void gl2_ftpm_rearm_after_wfi_irqsoff(struct gl2_ftpm_priv *priv)
+{
+	u64 target;
+
+	if (!priv)
+		return;
+	if (gl2_safe_write_gxf_config(APPLE_GXF_EN) != 0)
+		return;
+	if (read_sysreg_s(SYS_APPLE_GXF_ENTER) != priv->va_base + GL2_FTPM_ENTRY_OFF) {
+		write_sysreg_s(priv->va_base + GL2_FTPM_SETUP_OFF, SYS_APPLE_GXF_ENTER);
+		isb();
+		gl2_genter(0, 0, 0, 0, NULL);
+	}
+	target = apple_gl2_ppl_get_target_gxf_lock();
+	if (target & ~APPLE_GXF_EN)
+		gl2_genter(GL2_PPL_OP_LOCK_GXF, target, 0, 0, NULL);
+	target = apple_gl2_ppl_get_target_vmsa_lock();
+	if (target)
+		gl2_genter(GL2_PPL_OP_LOCK_VMSA, target, 0, 0, NULL);
+}
+
+void apple_gl2_ftpm_wfi_rearm(void)
+{
+	struct gl2_ftpm_priv *priv = READ_ONCE(gl2_ftpm_global);
+	u64 gxf_cfg = 0;
+
+	if (!priv || !READ_ONCE(priv->active))
+		return;
+	if (!__this_cpu_read(gl2_gxf_persistent))
+		return;
+	if (gl2_safe_read_gxf_config(&gxf_cfg) == 0 && !(gxf_cfg & APPLE_GXF_EN)) {
+		atomic64_inc(&gl2_wfi_gxf_rearms);
+		gl2_ftpm_rearm_after_wfi_irqsoff(priv);
+	}
+}
+EXPORT_SYMBOL_GPL(apple_gl2_ftpm_wfi_rearm);
+
+s64 apple_gl2_call(u64 op, u64 arg0, u64 arg1, u64 arg2, u64 *out_x1)
 {
 	unsigned long flags;
+	bool persistent;
 	s64 ret;
 
 	local_irq_save(flags);
-	write_sysreg_s(APPLE_GXF_EN, SYS_APPLE_GXF_CONFIG);
-	isb();
-	ret = gl2_genter(op, arg0, arg1, arg2);
-	write_sysreg_s(0, SYS_APPLE_GXF_CONFIG);
-	isb();
+	persistent = __this_cpu_read(gl2_gxf_persistent);
+	if (persistent) {
+		u64 gxf_cfg = 0;
+
+		if (gl2_safe_read_gxf_config(&gxf_cfg) == 0 && !(gxf_cfg & APPLE_GXF_EN)) {
+			atomic64_inc(&gl2_wfi_gxf_rearms);
+			gl2_ftpm_rearm_after_wfi_irqsoff(READ_ONCE(gl2_ftpm_global));
+		}
+	} else {
+		if (gl2_safe_write_gxf_config(APPLE_GXF_EN) != 0) {
+			__this_cpu_write(gl2_gxf_persistent, true);
+			persistent = true;
+		}
+	}
+	ret = gl2_genter(op, arg0, arg1, arg2, out_x1);
+	if (op == GL2_PPL_OP_LOCK_GXF && ret == 0) {
+		__this_cpu_write(gl2_gxf_persistent, true);
+	} else if (op == GL2_PPL_OP_WRITE_GXF) {
+		if (ret < 0 || (arg0 & APPLE_GXF_EN))
+			__this_cpu_write(gl2_gxf_persistent, true);
+		else if (!persistent && gl2_safe_write_gxf_config(0) != 0)
+			__this_cpu_write(gl2_gxf_persistent, true);
+	} else if (!persistent) {
+		if (gl2_safe_write_gxf_config(0) != 0)
+			__this_cpu_write(gl2_gxf_persistent, true);
+	}
 	local_irq_restore(flags);
 	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_gl2_call);
+
+static s64 gl2_ftpm_call(u64 op, u64 arg0, u64 arg1, u64 arg2)
+{
+	return apple_gl2_call(op, arg0, arg1, arg2, NULL);
 }
 
 int apple_gl2_ftpm_attest_quote(const u8 nonce[32],
@@ -291,28 +444,50 @@ static int gl2_ftpm_arm_this_cpu(struct gl2_ftpm_priv *priv)
 {
 	unsigned long flags;
 	s64 rc, ping;
+	u64 gxf_cfg = 0;
+	int mrs_err = 0;
 
 	local_irq_save(flags);
-	write_sysreg_s(APPLE_GXF_EN, SYS_APPLE_GXF_CONFIG);
-	isb();
-	if (read_sysreg_s(SYS_APPLE_GXF_ENTER) != priv->va_base + GL2_FTPM_ENTRY_OFF) {
-		write_sysreg_s(priv->va_base + GL2_FTPM_SETUP_OFF, SYS_APPLE_GXF_ENTER);
-		isb();
-		/*
-		 * GL2 setup derives this CPU's 16 KiB stack strictly from
-		 * hardware MPIDR_EL1 and unconditionally locks SPRR_CONFIG.
-		 */
-		rc = gl2_genter(0, 0, 0, 0);
-	} else {
+	/* After reset/S2R, GXF_CONFIG_EL1 resets to 0 unless already locked on this CPU. */
+	asm volatile(
+		"1: mrs %0, s3_6_c15_c1_2\n"
+		"2:\n"
+		_ASM_EXTABLE_KACCESS_ERR_ZERO(1b, 2b, %w1, wzr)
+		: "=r"(gxf_cfg), "+r"(mrs_err)
+		:
+		: "memory");
+	if (mrs_err || (gxf_cfg & APPLE_GXF_CONFIG_LOCKS)) {
+		__this_cpu_write(gl2_gxf_persistent, true);
 		rc = 0;
+	} else {
+		if (!(gxf_cfg & APPLE_GXF_EN)) {
+			__this_cpu_write(gl2_gxf_persistent, false);
+			if (gl2_safe_write_gxf_config(APPLE_GXF_EN) != 0)
+				__this_cpu_write(gl2_gxf_persistent, true);
+		}
+		if (!__this_cpu_read(gl2_gxf_persistent) &&
+		    read_sysreg_s(SYS_APPLE_GXF_ENTER) != priv->va_base + GL2_FTPM_ENTRY_OFF) {
+			write_sysreg_s(priv->va_base + GL2_FTPM_SETUP_OFF, SYS_APPLE_GXF_ENTER);
+			isb();
+			/*
+			 * GL2 setup derives this CPU's 16 KiB stack strictly from
+			 * hardware MPIDR_EL1 and unconditionally locks SPRR_CONFIG.
+			 */
+			rc = gl2_genter(0, 0, 0, 0, NULL);
+		} else {
+			rc = 0;
+		}
 	}
-	ping = rc ? rc : gl2_genter(GL2_FTPM_OP_PING, 0, 0, 0);
-	write_sysreg_s(0, SYS_APPLE_GXF_CONFIG);
-	isb();
+	ping = rc ? rc : gl2_genter(GL2_FTPM_OP_PING, 0, 0, 0, NULL);
+	if (!__this_cpu_read(gl2_gxf_persistent)) {
+		if (gl2_safe_write_gxf_config(0) != 0)
+			__this_cpu_write(gl2_gxf_persistent, true);
+	}
 	local_irq_restore(flags);
 
 	if (rc || ping != GL2_FTPM_PING_MAGIC)
 		return -EIO;
+	apple_gl2_ppl_cpu_rearm();
 	return 0;
 }
 
@@ -371,7 +546,19 @@ static void gl2_ftpm_run_selftest(struct gl2_ftpm_priv *priv)
 	st->gl2_ping_ok =
 		gl2_ftpm_call(GL2_FTPM_OP_PING, 0, 0, 0) == GL2_FTPM_PING_MAGIC;
 	st->sprr_config = read_sysreg_s(SYS_APPLE_SPRR_CONFIG);
-	st->gxf_config = read_sysreg_s(SYS_APPLE_GXF_CONFIG);
+	{
+		u64 gxf_val = 0;
+		int gxf_err = 0;
+
+		asm volatile(
+			"1: mrs %0, s3_6_c15_c1_2\n"
+			"2:\n"
+			_ASM_EXTABLE_KACCESS_ERR_ZERO(1b, 2b, %w1, wzr)
+			: "=r"(gxf_val), "+r"(gxf_err)
+			:
+			: "memory");
+		st->gxf_config = gxf_err ? ~0ULL : gxf_val;
+	}
 }
 
 static int gl2_ftpm_tpm_send(struct tpm_chip *chip, u8 *buf, size_t bufsiz,
@@ -670,8 +857,76 @@ static ssize_t unseal_show(struct device *dev, struct device_attribute *attr,
 /* Keep unsealed plaintext restricted to root. */
 static DEVICE_ATTR_ADMIN_RW(unseal);
 
+static ssize_t ppl_selftest_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	return apple_gl2_ppl_selftest_show(buf);
+}
+
+static ssize_t ppl_selftest_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	return apple_gl2_ppl_selftest_store(buf, count);
+}
+static DEVICE_ATTR_ADMIN_RW(ppl_selftest);
+
+static ssize_t nvram_blob_read(struct file *filp, struct kobject *kobj,
+			       const struct bin_attribute *attr, char *buf,
+			       loff_t off, size_t count)
+{
+	struct device *dev = kobj_to_dev(kobj);
+	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
+	ssize_t ret;
+
+	mutex_lock(&priv->lock);
+	ret = memory_read_from_buffer(buf, count, &off, priv->last_nvram,
+				      priv->last_nvram_len);
+	mutex_unlock(&priv->lock);
+	return ret;
+}
+
+static ssize_t nvram_blob_write(struct file *filp, struct kobject *kobj,
+				const struct bin_attribute *attr, char *buf,
+				loff_t off, size_t count)
+{
+	struct device *dev = kobj_to_dev(kobj);
+	struct gl2_ftpm_priv *priv = dev_get_drvdata(dev);
+	s64 rc;
+
+	if (!READ_ONCE(priv->active))
+		return -ENODEV;
+	if (off != 0 || count < GL2_FTPM_SHA256_SIZE ||
+	    count > GL2_FTPM_MAX_TPM_BUF)
+		return -EINVAL;
+
+	mutex_lock(&priv->lock);
+	memcpy(priv->mbox->cmd_buf, buf, count);
+	if (count == GL2_FTPM_SHA256_SIZE) {
+		/* Export AEAD-wrapped NVRAM snapshot under 32-byte SEP wrap key */
+		rc = gl2_ftpm_call(GL2_FTPM_OP_EXPORT_NVRAM, 0, 0, 0);
+		if (rc > 0 && (size_t)rc <= sizeof(priv->last_nvram)) {
+			memcpy(priv->last_nvram, priv->mbox->resp_buf, (size_t)rc);
+			priv->last_nvram_len = (size_t)rc;
+		} else {
+			priv->last_nvram_len = 0;
+		}
+	} else {
+		/* Import AEAD-wrapped NVRAM snapshot (32B wrap key || blob) */
+		size_t blob_len = count - GL2_FTPM_SHA256_SIZE;
+
+		rc = gl2_ftpm_call(GL2_FTPM_OP_IMPORT_NVRAM, blob_len, 0, 0);
+	}
+	memzero_explicit(priv->mbox->cmd_buf, count);
+	mutex_unlock(&priv->lock);
+
+	return rc >= 0 ? (ssize_t)count : (ssize_t)rc;
+}
+static BIN_ATTR_ADMIN_RW(nvram_blob, GL2_FTPM_MAX_TPM_BUF);
+
 static struct attribute *gl2_ftpm_attrs[] = {
 	&dev_attr_selftest.attr,
+	&dev_attr_ppl_selftest.attr,
 	&dev_attr_event_log.attr,
 	&dev_attr_ro_pcrs.attr,
 	&dev_attr_quote.attr,
@@ -679,7 +934,21 @@ static struct attribute *gl2_ftpm_attrs[] = {
 	&dev_attr_unseal.attr,
 	NULL,
 };
-ATTRIBUTE_GROUPS(gl2_ftpm);
+
+static const struct bin_attribute *const gl2_ftpm_bin_attrs[] = {
+	&bin_attr_nvram_blob,
+	NULL,
+};
+
+static const struct attribute_group gl2_ftpm_group = {
+	.attrs = gl2_ftpm_attrs,
+	.bin_attrs = gl2_ftpm_bin_attrs,
+};
+
+static const struct attribute_group *gl2_ftpm_groups[] = {
+	&gl2_ftpm_group,
+	NULL,
+};
 
 static int gl2_ftpm_map_region(struct gl2_ftpm_priv *priv)
 {
@@ -795,6 +1064,7 @@ static int gl2_ftpm_activate(struct gl2_ftpm_priv *priv)
 	}
 
 	WRITE_ONCE(priv->active, true);
+	apple_gl2_ppl_init();
 	dev_info(priv->dev,
 		 "GL2 fTPM active at %pa (VHE EL2, P-256 AK, DMA guard, SPRR locked): boot_mask=%#x events=%u\n",
 		 &priv->phys_base, priv->ro->boot_measured_mask,

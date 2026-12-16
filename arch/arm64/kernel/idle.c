@@ -120,6 +120,12 @@ EXPORT_PER_CPU_SYMBOL_GPL(apple_pmu_wfi_freeze);
  * CPU-wide perf counts with idle time. Freeze the counters and their
  * interrupt across WFI whenever perf events are active on this CPU.
  */
+#ifdef CONFIG_TCG_APPLE_GL2_FTPM
+extern void apple_gl2_ftpm_wfi_rearm(void);
+#else
+static inline void apple_gl2_ftpm_wfi_rearm(void) { }
+#endif
+
 static __always_inline void apple_wfi(void)
 {
 	/* Idle runs with preemption disabled: the raw accessor is enough. */
@@ -137,6 +143,7 @@ static __always_inline void apple_wfi(void)
 	} else {
 		apple_cpu_wfi();
 	}
+	apple_gl2_ftpm_wfi_rearm();
 }
 #else
 static __always_inline bool apple_wfi_needs_save(void)

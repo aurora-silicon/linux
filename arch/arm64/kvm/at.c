@@ -6,6 +6,7 @@
 
 #include <linux/kvm_host.h>
 
+#include <asm/apple_gl2_ppl.h>
 #include <asm/esr.h>
 #include <asm/kvm_hyp.h>
 #include <asm/kvm_mmu.h>
@@ -684,8 +685,12 @@ static void __mmu_config_restore(struct mmu_config *config)
 		}
 	}
 	write_sysreg_el1(config->sctlr,	SYS_SCTLR);
-	write_sysreg(config->vttbr,	vttbr_el2);
-	write_sysreg(config->vtcr,	vtcr_el2);
+	if (apple_gl2_gxf_lock_active()) {
+		apple_gl2_ppl_load_stage2(config->vtcr, config->vttbr);
+	} else {
+		write_sysreg(config->vttbr,	vttbr_el2);
+		write_sysreg(config->vtcr,	vtcr_el2);
+	}
 }
 
 static bool at_s1e1p_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
@@ -1453,7 +1458,10 @@ static u64 __kvm_at_s1e01_fast(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 
 skip_mmu_switch:
 	/* Temporarily switch back to guest context */
-	write_sysreg_hcr(vcpu->arch.hcr_el2);
+	if (apple_gl2_gxf_lock_active())
+		apple_gl2_ppl_write_hcr(vcpu->arch.hcr_el2);
+	else
+		write_sysreg_hcr(vcpu->arch.hcr_el2);
 	isb();
 
 	switch (op) {
@@ -1485,7 +1493,10 @@ skip_mmu_switch:
 	if (!fail)
 		par = read_sysreg_par();
 
-	write_sysreg_hcr(HCR_HOST_VHE_FLAGS);
+	if (apple_gl2_gxf_lock_active())
+		apple_gl2_ppl_write_hcr(HCR_HOST_VHE_FLAGS);
+	else
+		write_sysreg_hcr(HCR_HOST_VHE_FLAGS);
 
 	if (mmu_cs)
 		__mmu_config_restore(&config);
@@ -1554,7 +1565,10 @@ int __kvm_at_s1e2(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 		if (!vcpu_el2_e2h_is_set(vcpu))
 			val |= HCR_NV | HCR_NV1;
 
-		write_sysreg_hcr(val);
+		if (apple_gl2_gxf_lock_active())
+			apple_gl2_ppl_write_hcr(val);
+		else
+			write_sysreg_hcr(val);
 		isb();
 
 		par = SYS_PAR_EL1_F;
@@ -1577,7 +1591,10 @@ int __kvm_at_s1e2(struct kvm_vcpu *vcpu, u32 op, u64 vaddr)
 		if (!fail)
 			par = read_sysreg_par();
 
-		write_sysreg_hcr(hcr);
+		if (apple_gl2_gxf_lock_active())
+			apple_gl2_ppl_write_hcr(hcr);
+		else
+			write_sysreg_hcr(hcr);
 		isb();
 	}
 

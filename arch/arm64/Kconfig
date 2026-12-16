@@ -2563,6 +2563,17 @@ config ARM64_APPLE_SPRR
 	  Code writing to its own instruction page is unsupported. Use only
 	  for development boots with an independent recovery path.
 
+config ARM64_APPLE_GL2_PPL
+	bool "Apple Silicon GL2 Open-PPL page-table and MMIO monitor"
+	depends on ARM64_APPLE_SPRR && TCG_APPLE_GL2_FTPM
+	default y
+	help
+	  Enable Apple Silicon Guarded Level 2 (GL2) Open-PPL page-table and
+	  MMIO mediation while keeping Linux native at VHE EL2 with KVM.
+	  Forces 16 KiB leaf linear mappings so individual page-table pages
+	  can transition atomically between SPRR slot 3 (N:RW) and slot 8
+	  (G:RW, N:RO) and routes page-table updates through GL2 when active.
+
 config ARM64_CTXR_EXECMEM
 	bool "Confine kernel executable code to a fixed physical window (CTXR)"
 	depends on EXECMEM && MMU

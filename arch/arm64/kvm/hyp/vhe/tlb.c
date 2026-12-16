@@ -6,6 +6,7 @@
 
 #include <linux/irqflags.h>
 
+#include <asm/apple_gl2_ppl.h>
 #include <asm/kvm_hyp.h>
 #include <asm/kvm_mmu.h>
 #include <asm/tlbflush.h>
@@ -63,7 +64,10 @@ static void enter_vmid_context(struct kvm_s2_mmu *mmu,
 	__load_stage2(mmu);
 	val = read_sysreg(hcr_el2);
 	val &= ~HCR_TGE;
-	write_sysreg_hcr(val);
+	if (apple_gl2_gxf_lock_active())
+		apple_gl2_ppl_write_hcr(val);
+	else
+		write_sysreg_hcr(val);
 	isb();
 }
 
@@ -73,7 +77,10 @@ static void exit_vmid_context(struct tlb_inv_context *cxt)
 	 * We're done with the TLB operation, let's restore the host's
 	 * view of HCR_EL2.
 	 */
-	write_sysreg_hcr(HCR_HOST_VHE_FLAGS);
+	if (apple_gl2_gxf_lock_active())
+		apple_gl2_ppl_write_hcr(HCR_HOST_VHE_FLAGS);
+	else
+		write_sysreg_hcr(HCR_HOST_VHE_FLAGS);
 	isb();
 
 	/* ... and the stage-2 MMU context that we switched away from */

@@ -5,6 +5,7 @@
 #include <linux/pgalloc.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
+#include <asm/apple_gl2_ppl.h>
 #include <asm/tlb.h>
 
 struct fragment_pool {
@@ -40,6 +41,8 @@ EXPORT_SYMBOL_GPL(arm64_ptep_page_shift);
 static void fragment_owner_free(struct ptdesc *pt)
 {
 	clear_bit(PT_fragmented, &pt->pt_flags.f);
+	if (apple_gl2_ppl_pt_promote_enabled())
+		apple_gl2_ppl_maybe_demote_ptdesc(pt);
 	pagetable_dtor_free(pt);
 }
 
@@ -258,6 +261,8 @@ void arm64_pgtable_free(void *table)
 		arm64_user4k_pt_free(table);
 	else {
 		VM_BUG_ON(!PAGE_ALIGNED(table));
+		if (apple_gl2_ppl_pt_promote_enabled())
+			apple_gl2_ppl_maybe_demote_ptdesc(pt);
 		pagetable_dtor_free(pt);
 	}
 }
@@ -313,6 +318,9 @@ void __tlb_remove_table(void *token)
 {
 	if ((unsigned long)token & 1)
 		arm64_user4k_pt_free((void *)((unsigned long)token & ~1UL));
-	else
+	else {
+		if (apple_gl2_ppl_pt_promote_enabled())
+			apple_gl2_ppl_maybe_demote_ptdesc(token);
 		pagetable_dtor_free(token);
+	}
 }

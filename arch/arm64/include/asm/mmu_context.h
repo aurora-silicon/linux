@@ -17,6 +17,7 @@
 #include <linux/pgtable.h>
 #include <linux/pkeys.h>
 
+#include <asm/apple_gl2_ppl.h>
 #include <asm/cacheflush.h>
 #include <asm/cpufeature.h>
 #include <asm/daifflags.h>
@@ -58,6 +59,10 @@ static inline void cpu_set_reserved_ttbr0_nosync(void)
 {
 	unsigned long ttbr = phys_to_ttbr(__pa_symbol(reserved_pg_dir));
 
+	if (apple_gl2_gxf_lock_active()) {
+		apple_gl2_ppl_set_ttbr0(ttbr);
+		return;
+	}
 	write_sysreg(ttbr, ttbr0_el1);
 }
 
@@ -90,7 +95,10 @@ static inline void cpu_set_mm_tg0(struct mm_struct *mm)
 		return;
 
 	isb();
-	write_sysreg((tcr & ~TCR_EL1_TG0_MASK) | tg0, tcr_el1);
+	if (apple_gl2_gxf_lock_active())
+		apple_gl2_ppl_set_tcr(TCR_EL1_TG0_MASK, tg0);
+	else
+		write_sysreg((tcr & ~TCR_EL1_TG0_MASK) | tg0, tcr_el1);
 	isb();
 	local_flush_tlb_all();
 #endif
@@ -119,6 +127,10 @@ static inline void __cpu_set_tcr_t0sz(unsigned long t0sz)
 	if ((tcr & mask) == t0sz)
 		return;
 
+	if (apple_gl2_gxf_lock_active()) {
+		apple_gl2_ppl_set_tcr(mask, t0sz);
+		return;
+	}
 	tcr &= ~mask;
 	tcr |= t0sz;
 	write_sysreg(tcr, tcr_el1);
@@ -180,6 +192,10 @@ static inline void cpu_install_ttbr0(phys_addr_t ttbr0, unsigned long t0sz)
 	__cpu_set_tcr_t0sz(t0sz);
 
 	/* avoid cpu_switch_mm() and its SW-PAN and CNP interactions */
+	if (apple_gl2_gxf_lock_active()) {
+		apple_gl2_ppl_set_ttbr0(ttbr0);
+		return;
+	}
 	write_sysreg(ttbr0, ttbr0_el1);
 	isb();
 }

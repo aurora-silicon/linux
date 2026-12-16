@@ -12,6 +12,7 @@
 #include <linux/sysctl.h>
 #include <linux/uaccess.h>
 
+#include <asm/apple_gl2_ppl.h>
 #include <asm/cpufeature.h>
 #include <asm/insn.h>
 #include <asm/sysreg.h>
@@ -304,6 +305,13 @@ ret:
 
 static int cp15_barrier_set_hw_mode(bool enable)
 {
+	if (apple_gl2_gxf_lock_active()) {
+		if (enable)
+			apple_gl2_ppl_set_sctlr(0, SCTLR_EL1_CP15BEN);
+		else
+			apple_gl2_ppl_set_sctlr(SCTLR_EL1_CP15BEN, 0);
+		return 0;
+	}
 	if (enable)
 		sysreg_clear_set(sctlr_el1, 0, SCTLR_EL1_CP15BEN);
 	else
@@ -339,6 +347,13 @@ static int setend_set_hw_mode(bool enable)
 	if (!cpu_supports_mixed_endian_el0())
 		return -EINVAL;
 
+	if (apple_gl2_gxf_lock_active()) {
+		if (enable)
+			apple_gl2_ppl_set_sctlr(SCTLR_EL1_SED, 0);
+		else
+			apple_gl2_ppl_set_sctlr(0, SCTLR_EL1_SED);
+		return 0;
+	}
 	if (enable)
 		sysreg_clear_set(sctlr_el1, SCTLR_EL1_SED, 0);
 	else

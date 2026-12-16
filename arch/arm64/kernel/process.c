@@ -46,6 +46,7 @@
 #include <linux/stacktrace.h>
 #include <linux/memory_ordering_model.h>
 
+#include <asm/apple_gl2_ppl.h>
 #include <asm/alternative.h>
 #include <asm/apple_amx.h>
 #include <asm/apple_cpufeature.h>
@@ -743,6 +744,11 @@ void update_sctlr_el1(u64 sctlr)
 	 * EnIA must not be cleared while in the kernel as this is necessary for
 	 * in-kernel PAC. It will be cleared on kernel exit if needed.
 	 */
+	if (apple_gl2_gxf_lock_active()) {
+		apple_gl2_ppl_set_sctlr(SCTLR_USER_MASK & ~SCTLR_ELx_ENIA,
+					sctlr & SCTLR_USER_MASK);
+		return;
+	}
 	sysreg_clear_set(sctlr_el1, SCTLR_USER_MASK & ~SCTLR_ELx_ENIA, sctlr);
 
 	/* ISB required for the kernel uaccess routines when setting TCF0. */

@@ -92,6 +92,7 @@ alternative_cb_end
 #else
 
 #include <linux/pgtable.h>
+#include <asm/apple_gl2_ppl.h>
 #include <asm/pgalloc.h>
 #include <asm/cache.h>
 #include <asm/cacheflush.h>
@@ -320,8 +321,12 @@ static __always_inline u64 kvm_get_vttbr(struct kvm_s2_mmu *mmu)
  */
 static __always_inline void __load_stage2(struct kvm_s2_mmu *mmu)
 {
-	write_sysreg(mmu->vtcr, vtcr_el2);
-	write_sysreg(kvm_get_vttbr(mmu), vttbr_el2);
+	if (apple_gl2_gxf_lock_active()) {
+		apple_gl2_ppl_load_stage2(mmu->vtcr, kvm_get_vttbr(mmu));
+	} else {
+		write_sysreg(mmu->vtcr, vtcr_el2);
+		write_sysreg(kvm_get_vttbr(mmu), vttbr_el2);
+	}
 
 	/*
 	 * ARM errata 1165522 and 1530923 require the actual execution of the

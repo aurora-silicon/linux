@@ -20,6 +20,7 @@
 #include <linux/uaccess.h>
 #include <linux/uio.h>
 
+#include <asm/apple_gl2_ppl.h>
 #include <asm/barrier.h>
 #include <asm/cpufeature.h>
 #include <asm/mte.h>
@@ -118,9 +119,14 @@ int memcmp_pages(struct page *page1, struct page *page2)
 static inline void __mte_enable_kernel(const char *mode, unsigned long tcf)
 {
 	/* Enable MTE Sync Mode for EL1. */
-	sysreg_clear_set(sctlr_el1, SCTLR_EL1_TCF_MASK,
-			 SYS_FIELD_PREP(SCTLR_EL1, TCF, tcf));
-	isb();
+	if (apple_gl2_gxf_lock_active()) {
+		apple_gl2_ppl_set_sctlr(SCTLR_EL1_TCF_MASK,
+					SYS_FIELD_PREP(SCTLR_EL1, TCF, tcf));
+	} else {
+		sysreg_clear_set(sctlr_el1, SCTLR_EL1_TCF_MASK,
+				 SYS_FIELD_PREP(SCTLR_EL1, TCF, tcf));
+		isb();
+	}
 
 	pr_info_once("MTE: enabled in %s mode at EL1\n", mode);
 }
@@ -194,9 +200,14 @@ int mte_enable_kernel_store_only(void)
 	if (!cpus_have_cap(ARM64_MTE_STORE_ONLY))
 		return -EINVAL;
 
-	sysreg_clear_set(sctlr_el1, SCTLR_EL1_TCSO_MASK,
-			 SYS_FIELD_PREP(SCTLR_EL1, TCSO, 1));
-	isb();
+	if (apple_gl2_gxf_lock_active()) {
+		apple_gl2_ppl_set_sctlr(SCTLR_EL1_TCSO_MASK,
+					SYS_FIELD_PREP(SCTLR_EL1, TCSO, 1));
+	} else {
+		sysreg_clear_set(sctlr_el1, SCTLR_EL1_TCSO_MASK,
+				 SYS_FIELD_PREP(SCTLR_EL1, TCSO, 1));
+		isb();
+	}
 
 	pr_info_once("MTE: enabled store only mode at EL1\n");
 

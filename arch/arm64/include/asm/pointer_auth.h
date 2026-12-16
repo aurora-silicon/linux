@@ -6,6 +6,7 @@
 #include <linux/prctl.h>
 #include <linux/random.h>
 
+#include <asm/apple_gl2_ppl.h>
 #include <asm/cpufeature.h>
 #include <asm/memory.h>
 #include <asm/sysreg.h>
@@ -108,6 +109,11 @@ static __always_inline void ptrauth_enable(void)
 {
 	if (!system_supports_address_auth())
 		return;
+	if (apple_gl2_gxf_lock_active()) {
+		apple_gl2_ppl_set_sctlr(0, (SCTLR_ELx_ENIA | SCTLR_ELx_ENIB |
+					    SCTLR_ELx_ENDA | SCTLR_ELx_ENDB));
+		return;
+	}
 	sysreg_clear_set(sctlr_el1, 0, (SCTLR_ELx_ENIA | SCTLR_ELx_ENIB |
 					SCTLR_ELx_ENDA | SCTLR_ELx_ENDB));
 	isb();

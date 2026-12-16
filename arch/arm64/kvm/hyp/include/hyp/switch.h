@@ -18,6 +18,7 @@
 
 #include <kvm/arm_psci.h>
 
+#include <asm/apple_gl2_ppl.h>
 #include <asm/barrier.h>
 #include <asm/cpufeature.h>
 #include <asm/extable.h>
@@ -374,7 +375,10 @@ static inline void __activate_traps_common(struct kvm_vcpu *vcpu)
 		}
 
 		ctxt_sys_reg(hctxt, HCRX_EL2) = read_sysreg_s(SYS_HCRX_EL2);
-		write_sysreg_s(hcrx, SYS_HCRX_EL2);
+		if (apple_gl2_gxf_lock_active())
+			apple_gl2_ppl_write_hcrx(hcrx);
+		else
+			write_sysreg_s(hcrx, SYS_HCRX_EL2);
 	}
 
 	__activate_traps_hfgxtr(vcpu);
@@ -392,8 +396,12 @@ static inline void __deactivate_traps_common(struct kvm_vcpu *vcpu)
 		vcpu_clear_flag(vcpu, PMUSERENR_ON_CPU);
 	}
 
-	if (cpus_have_final_cap(ARM64_HAS_HCX))
-		write_sysreg_s(ctxt_sys_reg(hctxt, HCRX_EL2), SYS_HCRX_EL2);
+	if (cpus_have_final_cap(ARM64_HAS_HCX)) {
+		if (apple_gl2_gxf_lock_active())
+			apple_gl2_ppl_write_hcrx(ctxt_sys_reg(hctxt, HCRX_EL2));
+		else
+			write_sysreg_s(ctxt_sys_reg(hctxt, HCRX_EL2), SYS_HCRX_EL2);
+	}
 
 	__deactivate_traps_hfgxtr(vcpu);
 	__deactivate_traps_ich_hfgxtr(vcpu);
@@ -405,7 +413,10 @@ static inline void ___activate_traps(struct kvm_vcpu *vcpu, u64 hcr)
 	if (cpus_have_final_cap(ARM64_WORKAROUND_CAVIUM_TX2_219_TVM))
 		hcr |= HCR_TVM;
 
-	write_sysreg_hcr(hcr);
+	if (apple_gl2_gxf_lock_active())
+		apple_gl2_ppl_write_hcr(hcr);
+	else
+		write_sysreg_hcr(hcr);
 
 	if (cpus_have_final_cap(ARM64_HAS_RAS_EXTN) && (hcr & HCR_VSE)) {
 		u64 vsesr;

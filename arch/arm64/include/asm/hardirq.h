@@ -8,6 +8,7 @@
 #include <linux/cache.h>
 #include <linux/percpu.h>
 #include <linux/threads.h>
+#include <asm/apple_gl2_ppl.h>
 #include <asm/barrier.h>
 #include <asm/irq.h>
 #include <asm/kvm_arm.h>
@@ -41,7 +42,10 @@ do {									\
 									\
 	___hcr = read_sysreg(hcr_el2);					\
 	if (!(___hcr & HCR_TGE)) {					\
-		write_sysreg_hcr(___hcr | HCR_TGE);			\
+		if (apple_gl2_gxf_lock_active())			\
+			apple_gl2_ppl_write_hcr(___hcr | HCR_TGE);	\
+		else							\
+			write_sysreg_hcr(___hcr | HCR_TGE);		\
 		isb();							\
 	}								\
 	/*								\
@@ -81,8 +85,12 @@ do {									\
 	 * we secured things for it.					\
 	 */								\
 	barrier();							\
-	if (!___ctx->cnt && !(___hcr & HCR_TGE))			\
-		write_sysreg_hcr(___hcr);				\
+	if (!___ctx->cnt && !(___hcr & HCR_TGE)) {			\
+		if (apple_gl2_gxf_lock_active())			\
+			apple_gl2_ppl_write_hcr(___hcr);		\
+		else							\
+			write_sysreg_hcr(___hcr);			\
+	}								\
 } while (0)
 
 static inline void ack_bad_irq(unsigned int irq)

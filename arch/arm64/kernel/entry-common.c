@@ -477,6 +477,10 @@ asmlinkage void noinstr el1h_64_sync_handler(struct pt_regs *regs)
 		break;
 	case ESR_ELx_EC_SYS64:
 	case ESR_ELx_EC_UNKNOWN:
+	case ESR_ELx_EC_IMP_DEF:
+	case UL(0x3D):
+	case UL(0x3E):
+	case ESR_ELx_EC_MAX:
 		el1_undef(regs, esr);
 		break;
 	case ESR_ELx_EC_BTI:

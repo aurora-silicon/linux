@@ -15,12 +15,20 @@
 #define SYS_APPLE_GXF_ENTER	sys_reg(3, 6, 15, 8, 1)
 #define SYS_APPLE_GXF_ABORT	sys_reg(3, 6, 15, 8, 2)
 #define SYS_APPLE_VBAR_GL1	sys_reg(3, 6, 15, 10, 2)
+#define SYS_APPLE_VMSA_LOCK	sys_reg(3, 4, 15, 1, 2)
 #define APPLE_AIDR_GXF_SHIFT	16
 #define APPLE_SPRR_EN		1
 #define APPLE_SPRR_LOCK_CONFIG	(1ULL << 1)
 #define APPLE_SPRR_LOCK_KPERM	(1ULL << 5)
 #define APPLE_GXF_EN		1
+#define APPLE_GXF_CONFIG_LOCKS	0x28ULL
 #define APPLE_GXF_GUARDED	1
+#define APPLE_VMSA_LOCK_VBAR	(1ULL << 0)
+#define APPLE_VMSA_LOCK_SCTLR	(1ULL << 1)
+#define APPLE_VMSA_LOCK_TCR	(1ULL << 2)
+#define APPLE_VMSA_LOCK_TTBR0	(1ULL << 3)
+#define APPLE_VMSA_LOCK_TTBR1	(1ULL << 4)
+#define APPLE_VMSA_LOCK_MMU	(1ULL << 63)
 
 /*
  * Index bits 3:0 are AP[2], AP[1], UXN and PXN. Match the guarded and
