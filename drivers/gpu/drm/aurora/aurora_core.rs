@@ -9791,6 +9791,12 @@ mod tests {
                 oas,
             )
             .is_ok(),
+            /* Identical duplicate phandle alias passes; partial/nested overlap fails. */
+            uat::validate_reserved_extents(
+                &[(0x106_0000_0000, 0x8000), (0x106_0000_0000, 0x8000)],
+                oas,
+            )
+            .is_ok(),
             uat::validate_reserved_extents(
                 &[(0x106_0000_0000, 0x8000), (0x106_0000_4000, 0x4000)],
                 oas,
