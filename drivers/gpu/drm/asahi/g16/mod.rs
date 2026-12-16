@@ -982,6 +982,11 @@ impl Firmware {
             let render_uma_pool = resources::RenderUmaPool::new()?;
             let pb_record_pool = resources::PbRecordPool::new()?;
             let compute_layout = booted.init.abi.compute();
+            let cluster_meta_size = if cfg.supports_vertex_clustering(booted.init.abi) {
+                hw::cluster_meta_capacity(cfg.num_clusters)
+            } else {
+                0
+            };
             let private_factory = booted.objects.private_factory(
                 render_cmds,
                 compute_cmds,
@@ -989,6 +994,7 @@ impl Firmware {
                 pb_record_pool,
                 compute_layout,
                 cfg.wide_render_scs(),
+                cluster_meta_size,
             );
             let graph = graph::Graphs::finish(dev, graph_session, &private_factory)?;
             let slot = KBox::<Firmware>::new_uninit(GFP_KERNEL)?;
