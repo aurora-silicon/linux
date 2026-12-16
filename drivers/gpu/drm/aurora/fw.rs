@@ -2118,11 +2118,6 @@ pub(crate) const fn classic_needs_stamp_rescan(in_flight: usize) -> bool {
 }
 
 #[inline]
-pub(crate) const fn tier3_needs_stamp_rescan(in_flight: usize) -> bool {
-    in_flight > 0
-}
-
-#[inline]
 pub(crate) fn next_stamp_rescan_ns(step: &AtomicU32, lagging: bool, retired: bool) -> u64 {
     if !lagging {
         step.store(0, Ordering::Relaxed);
@@ -2177,15 +2172,17 @@ fw_work_cb! {
     feed_work_cb => |fw| fw.run_feed_work();
     tier3_event_work_cb => |fw| {
         if let Some(rt) = fw.tier3.lock().clone() {
-            rt.service_events();
+            let more = rt.service_events();
+            let (cs, _) = rt.completed_compute_stamp();
+            let (rs, _) = rt.completed_render_stamp();
             let gpu_ts = shim::timer_counter();
-            let (rc, lc) = fw.retire_qid_hardirq(crate::v27_2_rt::COMPUTE_EVENT_SLOT, gpu_ts);
-            let (rr, lr) = fw.retire_qid_hardirq(crate::v27_2_rt::FS_EVENT_SLOT, gpu_ts);
+            let rc = fw.retire_tier3_slot_hardirq(crate::v27_2_rt::COMPUTE_EVENT_SLOT, cs, gpu_ts);
+            let rr = fw.retire_tier3_slot_hardirq(crate::v27_2_rt::FS_EVENT_SLOT, rs, gpu_ts);
             if rc != 0 || rr != 0 {
                 fw.progress_notify();
             }
-            if lc || lr {
-                fw.arm_stamp_rescan();
+            if more {
+                queue_work(&fw.tier3_event_work);
             }
         }
     };
@@ -3223,7 +3220,7 @@ pub(crate) struct Firmware {
     classic_recovery_active: AtomicBool,
     /// Tier 3 (G13/G14 firmware 27.2) runtime, set once `boot_tier3` succeeds.
     #[pin]
-    tier3: Mutex<Option<Arc<crate::v27_2_rt::Tier3Runtime>>>,
+    tier3: SpinLockIrq<Option<Arc<crate::v27_2_rt::Tier3Runtime>>>,
     tier3_event_work: AtomicU64,
     progress_watchdog: AtomicU64,
     wedged_work: AtomicU64,
@@ -3546,7 +3543,7 @@ impl Firmware {
                 classic_waiter_work: AtomicU64::new(0),
                 classic_power_steady: AtomicU64::new(0), classic_globals_cpu: AtomicU64::new(0),
                 power_epoch: Instant::now(), classic_recovery_active: AtomicBool::new(false),
-                tier3 <- new_mutex!(None), tier3_event_work: AtomicU64::new(0),
+                tier3 <- new_spinlock_irq!(None), tier3_event_work: AtomicU64::new(0),
                 kick_in_flight: AtomicU32::new(0), classic_last_fault_info: AtomicU64::new(0),
                 classic_last_fault_addr: AtomicU64::new(0),
                 classic_last_blamed_qid: AtomicI32::new(-1),
@@ -3666,8 +3663,10 @@ impl Firmware {
         add_dwork(&fw.progress_watchdog, progress_watchdog_cb)?;
         add_work(&fw.feed_work, feed_work_cb)?;
         store_ptr(&fw.feed_qos, shim::feed_qos_alloc(u32::from(spec.feed_floor_pct)));
-        let rescan = shim::hrtimer_alloc(stamp_rescan_cb, ctx, STAMP_RESCAN_NS).cast();
-        put_ptr(&fw.stamp_rescan, rescan)?;
+        if !spec.is_tier3() {
+            let rescan = shim::hrtimer_alloc(stamp_rescan_cb, ctx, STAMP_RESCAN_NS).cast();
+            put_ptr(&fw.stamp_rescan, rescan)?;
+        }
         if spec.is_tier3() {
             add_work(&fw.tier3_event_work, tier3_event_work_cb)?;
             fw.boot_tier3(topo, &fw._asc, &fw._sgx)?;
@@ -4170,17 +4169,18 @@ impl Firmware {
         pending_db: &mut u8,
     ) -> Result<crate::v27_2_rt::Tier3Submit> {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
-        /* Mark the event slot active before publishing to firmware so a fast IRQ or
-         * stamp-rescan pass can never observe an empty active_slots mask. */
+        /* Mark the event slot and PMP memory-floor busy before publishing so a fast
+         * IRQ can neither miss active_slots nor race ahead of the busy edge. */
         self.note_slot_active(crate::v27_2_rt::COMPUTE_EVENT_SLOT);
-        let res = rt.submit_compute(vm, usc_exec_base, decoded, ts_node, pending_db)?;
-        if matches!(res, crate::v27_2_rt::Tier3Submit::Submitted(_)) {
+        self.note_pmp_gpu_busy();
+        let res = rt.submit_compute(vm, usc_exec_base, decoded, ts_node, pending_db);
+        if matches!(res, Ok(crate::v27_2_rt::Tier3Submit::Submitted(_))) {
             self.note_slot_active(crate::v27_2_rt::COMPUTE_EVENT_SLOT);
-            if tier3_needs_stamp_rescan(rt.comp_slot().in_flight()) {
-                self.arm_stamp_rescan();
-            }
+        } else {
+            self.clear_slot_if_idle(crate::v27_2_rt::COMPUTE_EVENT_SLOT, &rt.comp_slot());
+            self.maybe_clear_pmp_gpu_busy();
         }
-        Ok(res)
+        res
     }
 
     pub(crate) fn submit_tier3_render(
@@ -4193,14 +4193,15 @@ impl Firmware {
     ) -> Result<crate::v27_2_rt::Tier3Submit> {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
         self.note_slot_active(crate::v27_2_rt::FS_EVENT_SLOT);
-        let res = rt.submit_render(vm, usc_exec_base, decoded, ts_node, pending_db)?;
-        if matches!(res, crate::v27_2_rt::Tier3Submit::Submitted(_)) {
+        self.note_pmp_gpu_busy();
+        let res = rt.submit_render(vm, usc_exec_base, decoded, ts_node, pending_db);
+        if matches!(res, Ok(crate::v27_2_rt::Tier3Submit::Submitted(_))) {
             self.note_slot_active(crate::v27_2_rt::FS_EVENT_SLOT);
-            if tier3_needs_stamp_rescan(rt.render_slot().in_flight()) {
-                self.arm_stamp_rescan();
-            }
+        } else {
+            self.clear_slot_if_idle(crate::v27_2_rt::FS_EVENT_SLOT, &rt.render_slot());
+            self.maybe_clear_pmp_gpu_busy();
         }
-        Ok(res)
+        res
     }
 
     pub(crate) fn ring_tier3_doorbells(&self, mask: u8) -> Result {
@@ -4596,15 +4597,21 @@ impl Firmware {
             return false;
         }
         if self.spec.is_tier3() {
-            shim::dsb_ld();
-            let gpu_ts = shim::timer_counter();
-            let (rc, lc) = self.retire_qid_hardirq(crate::v27_2_rt::COMPUTE_EVENT_SLOT, gpu_ts);
-            let (rr, lr) = self.retire_qid_hardirq(crate::v27_2_rt::FS_EVENT_SLOT, gpu_ts);
-            if rc != 0 || rr != 0 {
-                self.progress.notify();
-            }
-            if lc || lr {
-                self.arm_stamp_rescan();
+            let stamps = {
+                let guard = self.tier3.lock();
+                guard.as_ref().map(|rt| {
+                    (rt.completed_compute_stamp().0, rt.completed_render_stamp().0)
+                })
+            };
+            if let Some((cs, rs)) = stamps {
+                let gpu_ts = shim::timer_counter();
+                let rc =
+                    self.retire_tier3_slot_hardirq(crate::v27_2_rt::COMPUTE_EVENT_SLOT, cs, gpu_ts);
+                let rr =
+                    self.retire_tier3_slot_hardirq(crate::v27_2_rt::FS_EVENT_SLOT, rs, gpu_ts);
+                if rc != 0 || rr != 0 {
+                    self.progress.notify();
+                }
             }
             let w = self.tier3_event_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
             let _ = shim::work_queue(w);
@@ -5624,6 +5631,28 @@ impl Firmware {
         }
     }
 
+    fn retire_tier3_slot_hardirq(&self, ev: u32, hw_stamp: u64, gpu_ts: u64) -> u32 {
+        if ev >= MAX_QIDS { return 0; }
+        let slots = self.slots.lock();
+        let retired = slots[ev as usize].as_ref().map_or(0, |ent| {
+            let now_ns = crate::fence::now_ns();
+            let asid = ent.asid;
+            let retired = ent.slot.retire_hardirq_with_feed(hw_stamp, gpu_ts, |start, end| {
+                self.feed.note(asid, start, end, now_ns);
+            });
+            if ent.slot.in_flight() == 0 {
+                self.clear_slot_if_idle(ev, &ent.slot);
+            }
+            retired
+        });
+        let drained = retired != 0 && !self.any_active_in_flight_locked(&slots);
+        drop(slots);
+        if drained {
+            self.maybe_clear_pmp_gpu_busy();
+        }
+        retired
+    }
+
     fn retire_qid_hardirq(&self, ev: u32, gpu_ts: u64) -> (u32, bool) {
         if ev >= MAX_QIDS { return (0, false); }
         let slots = self.slots.lock();
@@ -5642,7 +5671,7 @@ impl Firmware {
                 return (retired, classic_needs_stamp_rescan(ent.slot.in_flight()));
             }
             if self.spec.is_tier3() {
-                return (retired, tier3_needs_stamp_rescan(ent.slot.in_flight()));
+                return (retired, false);
             }
             let now = Self::completion_stamp(ent);
             (retired, ent.slot.needs_rescan(now, now_ns))
@@ -5696,7 +5725,6 @@ impl Firmware {
         let gpu_ts = shim::timer_counter();
         let now_ns = crate::fence::now_ns();
         let classic = self.spec.is_classic();
-        let tier3 = self.spec.is_tier3();
         let slots = self.slots.lock();
         let mut lagging = false;
         let mut retired = 0u32;
@@ -5706,7 +5734,7 @@ impl Firmware {
                 continue;
             };
             let hw_stamp = Self::completion_stamp(ent);
-            if classic || tier3 {
+            if classic {
                 let in_flight = ent.slot.in_flight();
                 if in_flight == 0 {
                     self.clear_slot_if_idle(idx as u32, &ent.slot);
@@ -5714,12 +5742,7 @@ impl Firmware {
                 }
                 let delta = (hw_stamp as u32).wrapping_sub(ent.slot.retired_lockless() as u32)
                     & 0x00ff_ffff;
-                let need_poll = if tier3 {
-                    tier3_needs_stamp_rescan(in_flight)
-                } else {
-                    classic_needs_stamp_rescan(in_flight)
-                };
-                if !need_poll && (delta == 0 || delta >= 0x0080_0000) {
+                if !classic_needs_stamp_rescan(in_flight) && (delta == 0 || delta >= 0x0080_0000) {
                     continue;
                 }
             } else if !ent.slot.needs_rescan(hw_stamp, now_ns) {
@@ -5738,8 +5761,6 @@ impl Firmware {
             }
             if classic {
                 lagging |= classic_needs_stamp_rescan(rem);
-            } else if tier3 {
-                lagging |= tier3_needs_stamp_rescan(rem);
             } else {
                 let now = Self::completion_stamp(ent);
                 lagging |= ent.slot.needs_rescan(now, now_ns);
@@ -5749,10 +5770,6 @@ impl Firmware {
         drop(slots);
         if classic && retired != 0 {
             self.classic_wake_next_waiter();
-        }
-        if tier3 && retired != 0 {
-            let w = self.tier3_event_work.load(Ordering::Acquire) as usize as *mut shim::WorkCtx;
-            let _ = shim::work_queue(w);
         }
         if drained {
             if classic { self.classic_power_drained(); }

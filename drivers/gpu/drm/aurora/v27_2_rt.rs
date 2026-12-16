@@ -15,7 +15,7 @@ use kernel::bindings;
 use kernel::dma_fence::Fence;
 use kernel::error::to_result;
 use kernel::prelude::*;
-use kernel::sync::{new_mutex, Arc, Mutex};
+use kernel::sync::{new_mutex, new_spinlock_irq, Arc, Mutex, SpinLockIrq};
 use kernel::time::{delay::fsleep, Delta, Instant, Monotonic};
 use kernel::uapi;
 
@@ -92,7 +92,188 @@ const SGX_FAULT_INFO_G13_G14G: usize = 0x17030;
 const SGX_FAULT_INFO_G14X: usize = 0xd8c0;
 const SGX_FAULT_ADDR_G14X: usize = 0xd8c8;
 /// Fixed queue capacity written at `positions + 0x50`.
-const QUEUE_CAPACITY: u32 = 0x500;
+pub(crate) const QUEUE_CAPACITY: u32 = 0x500;
+/// Bounded synchronous wait (in microseconds) for firmware's post-processing epilogue
+/// to advance `positions[0x00]` (`retired_cursor`) once `fw_stamp` has already advanced.
+const TIER3_EPILOGUE_WAIT_US: i64 = 1000;
+/// Recovery handshake timeout (milliseconds), matching `drm/asahi/g14_v27_2.rs` (`HANDSHAKE_MS`).
+const TIER3_RECOVERY_HANDSHAKE_MS: i64 = 1000;
+/// Bounded wait (milliseconds) for stopped commands to leave DM queues after phase 3 -> 0.
+const TIER3_RECOVERY_DRAIN_MS: i64 = 500;
+/// Maximum consecutive recovery rounds answered while stopped commands drain.
+const TIER3_MAX_RECOVERY_ROUNDS: u32 = 4;
+/// Power-of-two in-flight tracking ring sizes (> POOL_SLOTS and > RENDER_PASS_SLOTS).
+const COMP_FLIGHT_RING: usize = 64;
+const RENDER_FLIGHT_RING: usize = 8;
+
+/// Monotonic, wrap-safe tracker for a firmware DM queue's `positions[0x00]` retired cursor.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Tier3QueueCursor {
+    last_raw: u32,
+    retired_total: u64,
+}
+
+impl Tier3QueueCursor {
+    pub(crate) const fn new() -> Self {
+        Self {
+            last_raw: 0,
+            retired_total: 0,
+        }
+    }
+
+    pub(crate) fn advance_raw(&mut self, raw: u32, capacity: u32) -> u64 {
+        if raw < capacity {
+            let delta = (raw + capacity - self.last_raw) % capacity;
+            self.retired_total += u64::from(delta);
+            self.last_raw = raw;
+        }
+        self.retired_total
+    }
+}
+
+/// Cursor-gated Tier 3 completion state shared between hardirq (`handle_msg_irq`) and
+/// submission/event paths under a leaf `SpinLockIrq`.
+///
+/// Firmware writes `fw_stamp` inside `FinalizeCompute`/`FinalizeFragment` BEFORE its
+/// post-processing walk finishes attachment/tile-store teardown and advances the DM queue's
+/// `positions[0x00]` (`retired_cursor`). Signaling a user `dma_fence` from `fw_stamp` alone
+/// lets userspace unmap color attachments while `CMP(0)` / `gPM_SP` teardown is still draining.
+/// Conversely, `user_stamp` can lag `fw_stamp` indefinitely at `depth >= 2` on G13G even after
+/// `retired_cursor == head`. Gating completion on BOTH `retired_cursor` and `fw_stamp` guarantees
+/// teardown has finished without ever stalling on `user_stamp` coalescing.
+pub(crate) struct Tier3CursorGate {
+    comp_cursor: Tier3QueueCursor,
+    ta_cursor: Tier3QueueCursor,
+    fs_cursor: Tier3QueueCursor,
+    comp_flights: [(u64, u64); COMP_FLIGHT_RING],
+    comp_head: usize,
+    comp_len: usize,
+    comp_retired_stamp: u64,
+    render_flights: [(u64, u64, u64); RENDER_FLIGHT_RING],
+    render_head: usize,
+    render_len: usize,
+    render_retired_stamp: u64,
+}
+
+impl Tier3CursorGate {
+    pub(crate) const fn new(comp_base: u64, render_base: u64) -> Self {
+        Self {
+            comp_cursor: Tier3QueueCursor::new(),
+            ta_cursor: Tier3QueueCursor::new(),
+            fs_cursor: Tier3QueueCursor::new(),
+            comp_flights: [(0, 0); COMP_FLIGHT_RING],
+            comp_head: 0,
+            comp_len: 0,
+            comp_retired_stamp: comp_base,
+            render_flights: [(0, 0, 0); RENDER_FLIGHT_RING],
+            render_head: 0,
+            render_len: 0,
+            render_retired_stamp: render_base,
+        }
+    }
+
+    pub(crate) fn push_compute(&mut self, stamp: u64, comp_ordinal: u64) {
+        if self.comp_len < COMP_FLIGHT_RING {
+            let idx = (self.comp_head + self.comp_len) & (COMP_FLIGHT_RING - 1);
+            self.comp_flights[idx] = (stamp, comp_ordinal);
+            self.comp_len += 1;
+        }
+    }
+
+    pub(crate) fn pop_back_compute(&mut self) {
+        if self.comp_len != 0 {
+            self.comp_len -= 1;
+        }
+    }
+
+    pub(crate) fn push_render(&mut self, fs_stamp: u64, ta_ordinal: u64, fs_ordinal: u64) {
+        if self.render_len < RENDER_FLIGHT_RING {
+            let idx = (self.render_head + self.render_len) & (RENDER_FLIGHT_RING - 1);
+            self.render_flights[idx] = (fs_stamp, ta_ordinal, fs_ordinal);
+            self.render_len += 1;
+        }
+    }
+
+    pub(crate) fn pop_back_render(&mut self) {
+        if self.render_len != 0 {
+            self.render_len -= 1;
+        }
+    }
+
+    /// Returns `(completed_stamp, epilogue_pending)` for the compute DM queue.
+    pub(crate) fn completed_compute(&mut self, raw_pos: u32, fw_stamp: u64) -> (u64, bool) {
+        let retired_ord = self.comp_cursor.advance_raw(raw_pos, QUEUE_CAPACITY);
+        while self.comp_len != 0 {
+            let (stamp, ord) = self.comp_flights[self.comp_head];
+            if ord <= retired_ord && stamp <= fw_stamp {
+                if stamp > self.comp_retired_stamp {
+                    self.comp_retired_stamp = stamp;
+                }
+                self.comp_head = (self.comp_head + 1) & (COMP_FLIGHT_RING - 1);
+                self.comp_len -= 1;
+            } else {
+                break;
+            }
+        }
+        let epilogue = self.comp_len != 0 && {
+            let (stamp, ord) = self.comp_flights[self.comp_head];
+            stamp <= fw_stamp && ord > retired_ord
+        };
+        (self.comp_retired_stamp, epilogue)
+    }
+
+    /// Returns `(completed_stamp, epilogue_pending)` for the TA + 3D render DM queues.
+    pub(crate) fn completed_render(
+        &mut self,
+        raw_ta: u32,
+        raw_fs: u32,
+        fw_stamp: u64,
+    ) -> (u64, bool) {
+        let ta_ord = self.ta_cursor.advance_raw(raw_ta, QUEUE_CAPACITY);
+        let fs_ord = self.fs_cursor.advance_raw(raw_fs, QUEUE_CAPACITY);
+        while self.render_len != 0 {
+            let (stamp, need_ta, need_fs) = self.render_flights[self.render_head];
+            if need_ta <= ta_ord && need_fs <= fs_ord && stamp <= fw_stamp {
+                if stamp > self.render_retired_stamp {
+                    self.render_retired_stamp = stamp;
+                }
+                self.render_head = (self.render_head + 1) & (RENDER_FLIGHT_RING - 1);
+                self.render_len -= 1;
+            } else {
+                break;
+            }
+        }
+        let epilogue = self.render_len != 0 && {
+            let (stamp, need_ta, need_fs) = self.render_flights[self.render_head];
+            stamp <= fw_stamp && (need_ta > ta_ord || need_fs > fs_ord)
+        };
+        (self.render_retired_stamp, epilogue)
+    }
+
+    /// Synchronize cursors and discard aborted in-flight entries after firmware recovery.
+    pub(crate) fn reset_after_abort(
+        &mut self,
+        raw_comp: u32,
+        raw_ta: u32,
+        raw_fs: u32,
+        comp_retired: u64,
+        render_retired: u64,
+    ) {
+        self.comp_cursor.advance_raw(raw_comp, QUEUE_CAPACITY);
+        self.ta_cursor.advance_raw(raw_ta, QUEUE_CAPACITY);
+        self.fs_cursor.advance_raw(raw_fs, QUEUE_CAPACITY);
+        self.comp_head = 0;
+        self.comp_len = 0;
+        self.render_head = 0;
+        self.render_len = 0;
+        if comp_retired > self.comp_retired_stamp {
+            self.comp_retired_stamp = comp_retired;
+        }
+        if render_retired > self.render_retired_stamp {
+            self.render_retired_stamp = render_retired;
+        }
+    }
+}
 /// Event slots assigned to the Tier 3 compute / TA / 3D DM queues.
 pub(crate) const COMPUTE_EVENT_SLOT: u32 = 0;
 const TA_EVENT_SLOT: u32 = 1;
@@ -182,6 +363,7 @@ struct Tier3DmQueue {
     ring_idx: usize,
     event_slot: u32,
     head: u32,
+    published: u64,
     stamp_seq: u32,
     announced: bool,
 }
@@ -211,6 +393,7 @@ impl Tier3DmQueue {
                 ring_idx,
                 event_slot,
                 head: 0,
+                published: 0,
                 stamp_seq: 0,
                 announced: false,
             }),
@@ -258,7 +441,7 @@ impl Tier3DmQueue {
         rd32_vol(self.user_stamp.cpu, 0)
     }
 
-    fn push_command(&mut self, cmd_va: u64) -> Result<u32> {
+    fn push_command(&mut self, cmd_va: u64) -> Result<(u32, u64)> {
         self.push_commands(&[cmd_va])
     }
 
@@ -269,10 +452,10 @@ impl Tier3DmQueue {
         v27_2_abi::queue_head(QUEUE_CAPACITY, self.head, self.retired_cursor(), count).is_ok()
     }
 
-    fn push_commands(&mut self, cmd_vas: &[u64]) -> Result<u32> {
+    fn push_commands(&mut self, cmd_vas: &[u64]) -> Result<(u32, u64)> {
         let count = u32::try_from(cmd_vas.len()).map_err(|_| EINVAL)?;
         if count == 0 {
-            return Ok(self.head);
+            return Ok((self.head, self.published));
         }
         let retired = self.retired_cursor();
         let next = v27_2_abi::queue_head(QUEUE_CAPACITY, self.head, retired, count).map_err(|e| {
@@ -288,9 +471,10 @@ impl Tier3DmQueue {
         }
         shim::dsb_sy();
         self.head = next;
+        self.published = self.published.wrapping_add(u64::from(count));
         wr32_vol(self.positions.cpu, 0x40, next);
         shim::dsb_sy();
-        Ok(next)
+        Ok((next, self.published))
     }
 }
 
@@ -778,8 +962,13 @@ pub(crate) struct Tier3Runtime {
     frag_state_va: u64,
     comp_user_stamp_cpu: usize,
     fs_user_stamp_cpu: usize,
+    comp_pos_cpu: usize,
+    ta_pos_cpu: usize,
+    fs_pos_cpu: usize,
     comp_slot: Arc<StampSlot>,
     render_slot: Arc<StampSlot>,
+    #[pin]
+    cursor_gate: SpinLockIrq<Tier3CursorGate>,
     has_pwr_controller: bool,
     idle_off_allowed: AtomicBool,
     auto_pm_enabled: AtomicBool,
@@ -887,21 +1076,44 @@ impl Tier3Runtime {
         (raw >> 8) as u64
     }
 
-    /// Retire any completed compute or render stamps whose DMA `fw_stamp` has already advanced.
-    /// Must run before `reap_retired_locked` so `StampSlot` reads hardware timestamp buffers before
-    /// any command/pass slot is reused.
+    /// Returns `(completed_stamp, epilogue_pending)` for compute, gated on both
+    /// `compute_queue.positions[0x00]` (`retired_cursor`) and `fw_stamp`. Hardirq-safe.
+    pub(crate) fn completed_compute_stamp(&self) -> (u64, bool) {
+        shim::dsb_ld();
+        let raw_pos = rd32_vol(self.comp_pos_cpu as *mut u8, 0);
+        let fw = Self::decode_tier3_stamp(rd32_vol(self.comp_user_stamp_cpu as *mut u8, 0));
+        self.cursor_gate.lock().completed_compute(raw_pos, fw)
+    }
+
+    /// Returns `(completed_stamp, epilogue_pending)` for render, gated on both TA and 3D
+    /// `positions[0x00]` (`retired_cursor`) and `fs_fw_stamp`. Hardirq-safe.
+    pub(crate) fn completed_render_stamp(&self) -> (u64, bool) {
+        shim::dsb_ld();
+        let raw_ta = rd32_vol(self.ta_pos_cpu as *mut u8, 0);
+        let raw_fs = rd32_vol(self.fs_pos_cpu as *mut u8, 0);
+        let fw = Self::decode_tier3_stamp(rd32_vol(self.fs_user_stamp_cpu as *mut u8, 0));
+        self.cursor_gate.lock().completed_render(raw_ta, raw_fs, fw)
+    }
+
+    fn has_epilogue_pending(&self) -> bool {
+        (self.comp_slot.in_flight() != 0 && self.completed_compute_stamp().1)
+            || (self.render_slot.in_flight() != 0 && self.completed_render_stamp().1)
+    }
+
+    /// Retire any completed compute or render stamps whose DM `retired_cursor` and `fw_stamp`
+    /// have both advanced. Must run before `reap_retired_locked` so `StampSlot` reads hardware
+    /// timestamp buffers before any command/pass slot is reused.
     pub(crate) fn retire_slots_if_ready(&self) -> bool {
         let gpu_ts = shim::timer_counter();
-        shim::dsb_ld();
         let mut any = false;
         if self.comp_slot.in_flight() != 0 {
-            let hw = Self::decode_tier3_stamp(rd32_vol(self.comp_user_stamp_cpu as *mut u8, 0));
+            let (hw, _) = self.completed_compute_stamp();
             if self.comp_slot.retire_hardirq(hw, gpu_ts) != 0 {
                 any = true;
             }
         }
         if self.render_slot.in_flight() != 0 {
-            let hw = Self::decode_tier3_stamp(rd32_vol(self.fs_user_stamp_cpu as *mut u8, 0));
+            let (hw, _) = self.completed_render_stamp();
             if self.render_slot.retire_hardirq(hw, gpu_ts) != 0 {
                 any = true;
             }
@@ -1090,6 +1302,17 @@ impl Tier3Runtime {
             s.render.pb_initialized = false;
             s.render.needs_scrub = true;
         }
+        shim::dsb_ld();
+        let raw_comp = rd32_vol(self.comp_pos_cpu as *mut u8, 0);
+        let raw_ta = rd32_vol(self.ta_pos_cpu as *mut u8, 0);
+        let raw_fs = rd32_vol(self.fs_pos_cpu as *mut u8, 0);
+        self.cursor_gate.lock().reset_after_abort(
+            raw_comp,
+            raw_ta,
+            raw_fs,
+            self.comp_slot.retired_lockless(),
+            self.render_slot.retired_lockless(),
+        );
         self.drain_retired_ts();
     }
 
@@ -1513,6 +1736,9 @@ impl Tier3Runtime {
          * under depth >= 2, `user_stamp` can lag `fw_stamp` by 1-3 stamps indefinitely. */
         let comp_user_stamp_cpu = compute_queue.fw_stamp.cpu as usize;
         let fs_user_stamp_cpu = fs_queue.fw_stamp.cpu as usize;
+        let comp_pos_cpu = compute_queue.positions.cpu as usize;
+        let ta_pos_cpu = ta_queue.positions.cpu as usize;
+        let fs_pos_cpu = fs_queue.positions.cpu as usize;
         /* BootJob consumes compute stamp 1 (`0x100`), so user compute stamps start at 2. */
         let comp_slot = Arc::pin_init(
             StampSlot::new_with_base(COMPUTE_EVENT_SLOT, 1, core::ptr::null_mut()),
@@ -1570,8 +1796,12 @@ impl Tier3Runtime {
                 frag_state_va,
                 comp_user_stamp_cpu,
                 fs_user_stamp_cpu,
+                comp_pos_cpu,
+                ta_pos_cpu,
+                fs_pos_cpu,
                 comp_slot,
                 render_slot,
+                cursor_gate <- new_spinlock_irq!(Tier3CursorGate::new(1, 0)),
                 has_pwr_controller: dt.pwr_controller_from_dt,
                 idle_off_allowed: AtomicBool::new(false),
                 auto_pm_enabled: AtomicBool::new(false),
@@ -1621,7 +1851,9 @@ impl Tier3Runtime {
         rt.wait_cond(3000, crashed, || {
             let s = rt.submit.lock();
             s.compute_queue.read_user_stamp() >= boot_stamp
+                && s.compute_queue.retired_cursor() == s.compute_queue.head
         })?;
+        let _ = rt.completed_compute_stamp();
         let _ = rt.wait_cond(200, crashed, || {
             shim::dsb_ld();
             rd32_vol(boot_trk_cpu, 0x0c) != 0
@@ -1717,7 +1949,7 @@ impl Tier3Runtime {
         shim::dsb_sy();
 
         let first = !s.compute_queue.announced;
-        let head = s.compute_queue.push_command(cmd_va)?;
+        let (head, _) = s.compute_queue.push_command(cmd_va)?;
         s.comp_pool.state.publish(slot);
         s.comp_slot_stamp[slot] = u64::from(stamp_val >> 8);
         self.publish_tx_submission(
@@ -1889,7 +2121,7 @@ impl Tier3Runtime {
         shim::dsb_sy();
 
         let first = !s.compute_queue.announced;
-        let head = match s.compute_queue.push_command(cmd_va) {
+        let (head, comp_ord) = match s.compute_queue.push_command(cmd_va) {
             Ok(h) => h,
             Err(e) => {
                 self.comp_slot.rollback(stamp_val, e);
@@ -1897,6 +2129,7 @@ impl Tier3Runtime {
                 return Err(e);
             }
         };
+        self.cursor_gate.lock().push_compute(stamp_val, comp_ord);
         if let Err(e) = self.publish_tx_submission(
             V27_2_CHAN_COMPUTE_PRIO2,
             2,
@@ -1905,6 +2138,7 @@ impl Tier3Runtime {
             s.compute_queue.event_slot as u8,
             first,
         ) {
+            self.cursor_gate.lock().pop_back_compute();
             self.comp_slot.rollback(stamp_val, e);
             s.comp_pool.state.publish(slot);
             s.comp_slot_stamp[slot] = stamp_val;
@@ -2402,24 +2636,15 @@ impl Tier3Runtime {
             wr32_vol(s.render.pb.counter.cpu, 0, s.render.counter_seq);
             shim::dsb_sy();
 
-            /* Publish FS (with TA->3D barrier) BEFORE TA. */
+            /* Push FS (with TA->3D barrier) and TA pointer rings, record ordinals before
+             * publishing TX entries so a fast IRQ can never race ahead of cursor_gate. */
             let fs_first = !s.fs_queue.announced;
-            let fs_head = s.fs_queue.push_commands(&[
+            let (fs_head, fs_ord) = s.fs_queue.push_commands(&[
                 fs_cmd_va + v27_2_render::OWN_BARRIER_AT as u64,
                 fs_cmd_va,
             ])?;
-            self.publish_tx_submission(
-                FS_SUBMISSION_RING,
-                1,
-                s.fs_queue.queue.gpu_va,
-                fs_head as u16,
-                s.fs_queue.event_slot as u8,
-                fs_first,
-            )?;
-            s.fs_queue.announced = true;
-
             let ta_first = !s.ta_queue.announced;
-            let ta_head = if pb_op.is_some() {
+            let (ta_head, ta_ord) = if pb_op.is_some() {
                 s.ta_queue.push_commands(&[
                     ta_cmd_va + v27_2_render::INITBUF_AT as u64,
                     ta_cmd_va,
@@ -2427,14 +2652,33 @@ impl Tier3Runtime {
             } else {
                 s.ta_queue.push_command(ta_cmd_va)?
             };
-            self.publish_tx_submission(
+            self.cursor_gate
+                .lock()
+                .push_render(fs_stamp_val, ta_ord, fs_ord);
+            if let Err(e) = self.publish_tx_submission(
+                FS_SUBMISSION_RING,
+                1,
+                s.fs_queue.queue.gpu_va,
+                fs_head as u16,
+                s.fs_queue.event_slot as u8,
+                fs_first,
+            ) {
+                self.cursor_gate.lock().pop_back_render();
+                return Err(e);
+            }
+            s.fs_queue.announced = true;
+
+            if let Err(e) = self.publish_tx_submission(
                 TA_SUBMISSION_RING,
                 0,
                 s.ta_queue.queue.gpu_va,
                 ta_head as u16,
                 s.ta_queue.event_slot as u8,
                 ta_first,
-            )?;
+            ) {
+                self.cursor_gate.lock().pop_back_render();
+                return Err(e);
+            }
             s.ta_queue.announced = true;
             if pb_op.is_some() {
                 s.render.pb_initialized = true;
@@ -2466,90 +2710,207 @@ impl Tier3Runtime {
 
     /// Service incoming RX event records (Stamp, TVB Grow, Fault, Timeout), reap retired
     /// flights, and drain telemetry rings so firmware rings never fill.
-    pub(crate) fn service_events(&self) {
+    ///
+    /// Drains the event ring in a Dekker-ordered loop (`wr(cons); dsb_sy(); rd(prod)`)
+    /// so any event published by firmware while the ring was non-empty (and thus had its
+    /// mailbox IRQ coalesced) is observed before exiting. Returns `true` only when the
+    /// per-pass record budget was exhausted with more unread records still pending.
+    pub(crate) fn service_events(&self) -> bool {
         let _ev_guard = self.event_lock.lock();
         let st = &self.channels[2 * V27_2_CHAN_EVENT];
         let ring = &self.channels[2 * V27_2_CHAN_EVENT + 1];
         shim::dsb_ld();
         let mut cons = rd32_vol(st.cpu, 0x00);
-        let prod = rd32_vol(st.cpu, 0x20);
         let mut processed = 0u32;
         let mut need_reap = false;
-        while cons != prod && processed < V27_2_RING_RECORDS {
-            let at = ((cons % V27_2_RING_RECORDS) as usize) * v27_2_root::V27_2_RX_BYTES;
-            let rec = &slice_ref(ring)[at..at + v27_2_root::V27_2_RX_BYTES];
-            if let Some(ev) = v27_2_sched::decode_event_record(rec) {
-                match ev {
-                    DecodedEvent::Notification(_) => {
-                        need_reap = true;
-                    }
-                    DecodedEvent::Grow(req) => {
-                        if !self.devctl_ring_has_space() {
-                            break;
+        let mut need_recovery = false;
+        let mut blocked = false;
+        loop {
+            shim::dsb_ld();
+            let prod = rd32_vol(st.cpu, 0x20);
+            if cons == prod {
+                break;
+            }
+            let batch_start = cons;
+            while cons != prod && processed < V27_2_RING_RECORDS {
+                let at = ((cons % V27_2_RING_RECORDS) as usize) * v27_2_root::V27_2_RX_BYTES;
+                let rec = &slice_ref(ring)[at..at + v27_2_root::V27_2_RX_BYTES];
+                if let Some(ev) = v27_2_sched::decode_event_record(rec) {
+                    match ev {
+                        DecodedEvent::Notification(_) => {
+                            need_reap = true;
                         }
-                        let granted = {
-                            let mut s = self.submit.lock();
-                            s.render.grow_blocks(&self.pool, 16, true)
-                        };
-                        let reply = req.reply(granted);
-                        if self.send_devctl_record(&reply) == Err(EBUSY) {
-                            break;
-                        }
-                    }
-                    DecodedEvent::Fault
-                    | DecodedEvent::Timeout { .. }
-                    | DecodedEvent::ChannelError => {
-                        if !self.raw_dev.is_null() {
-                            let (finfo, faddr) = self.read_fault_regs();
-                            let phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
-                            let mut snap = [(0u32, 0u32); 4];
-                            for (i, entry) in snap.iter_mut().enumerate() {
-                                let off = self.layout.recovery_snapshot + 8 * i;
-                                let flags = rd32_vol(self.control.cpu, off);
-                                if (flags & 1) == 0 {
-                                    break;
-                                }
-                                let target = rd32_vol(self.control.cpu, off + 4);
-                                *entry = (flags, target);
+                        DecodedEvent::Grow(req) => {
+                            if !self.devctl_ring_has_space() {
+                                blocked = true;
+                                break;
                             }
-                            // SAFETY: `raw_dev` is live.
-                            let dev: &kernel::device::Device =
-                                unsafe { kernel::device::Device::from_raw(self.raw_dev) };
-                            dev_err!(
-                                dev,
-                                "Tier 3 fw event: {:?} phase={} rec={} fender={:?} fault_info={:#x?} fault_addr={:#x?} snap={:#x?}\n",
-                                ev,
-                                phase,
-                                self.recovery_gen.load(Ordering::Acquire),
-                                self.fender_word(),
-                                finfo,
-                                faddr,
-                                snap,
-                            );
+                            let granted = {
+                                let mut s = self.submit.lock();
+                                s.render.grow_blocks(&self.pool, 16, true)
+                            };
+                            let reply = req.reply(granted);
+                            if self.send_devctl_record(&reply) == Err(EBUSY) {
+                                blocked = true;
+                                break;
+                            }
                         }
-                        self.answer_recovery_if_open();
+                        DecodedEvent::Fault
+                        | DecodedEvent::Timeout { .. }
+                        | DecodedEvent::ChannelError => {
+                            if !self.raw_dev.is_null() {
+                                let (finfo, faddr) = self.read_fault_regs();
+                                shim::dsb_ld();
+                                let phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
+                                let c_ret = rd32_vol(self.comp_pos_cpu as *mut u8, 0);
+                                let c_head = rd32_vol(self.comp_pos_cpu as *mut u8, 0x40);
+                                let ta_ret = rd32_vol(self.ta_pos_cpu as *mut u8, 0);
+                                let ta_head = rd32_vol(self.ta_pos_cpu as *mut u8, 0x40);
+                                let fs_ret = rd32_vol(self.fs_pos_cpu as *mut u8, 0);
+                                let fs_head = rd32_vol(self.fs_pos_cpu as *mut u8, 0x40);
+                                let mut snap = [(0u32, 0u32); 4];
+                                for (i, entry) in snap.iter_mut().enumerate() {
+                                    let off = self.layout.recovery_snapshot + 8 * i;
+                                    let flags = rd32_vol(self.control.cpu, off);
+                                    if (flags & 1) == 0 {
+                                        break;
+                                    }
+                                    let target = rd32_vol(self.control.cpu, off + 4);
+                                    *entry = (flags, target);
+                                }
+                                // SAFETY: `raw_dev` is live.
+                                let dev: &kernel::device::Device =
+                                    unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                                dev_err!(
+                                    dev,
+                                    "Tier 3 fw event: {:?} phase={} rec={} fender={:?} fault_info={:#x?} fault_addr={:#x?} q=c:{}/{},ta:{}/{},fs:{}/{} snap={:#x?}\n",
+                                    ev,
+                                    phase,
+                                    self.recovery_gen.load(Ordering::Acquire),
+                                    self.fender_word(),
+                                    finfo,
+                                    faddr,
+                                    c_ret,
+                                    c_head,
+                                    ta_ret,
+                                    ta_head,
+                                    fs_ret,
+                                    fs_head,
+                                    snap,
+                                );
+                            }
+                            need_recovery = true;
+                        }
                     }
                 }
+                cons = (cons + 1) % V27_2_RING_RECORDS;
+                processed += 1;
             }
-            cons = (cons + 1) % V27_2_RING_RECORDS;
-            processed += 1;
+            if cons != batch_start {
+                wr32_vol(st.cpu, 0x00, cons);
+                shim::dsb_sy();
+            }
+            if blocked || need_recovery || processed >= V27_2_RING_RECORDS {
+                break;
+            }
         }
-        if processed != 0 {
-            wr32_vol(st.cpu, 0x00, cons);
-            shim::dsb_sy();
+        /* Always consume event ring records and drain telemetry BEFORE answering recovery,
+         * matching drm/asahi's consume_event() + drain() ordering. */
+        self.drain_telemetry_rings();
+        if need_recovery || {
+            shim::dsb_ld();
+            rd32_vol(self.control.cpu, self.layout.recovery_phase) == 1
+        } {
+            self.answer_recovery_if_open(need_recovery);
+            need_reap = true;
         }
-        if self.retire_slots_if_ready() || need_reap {
+        if self.retire_slots_if_ready() {
+            need_reap = true;
+        }
+        if self.has_epilogue_pending() {
+            let ep_start = Instant::<Monotonic>::now();
+            while self.has_epilogue_pending()
+                && self.healthy.load(Ordering::Acquire)
+                && ep_start.elapsed() < Delta::from_micros(TIER3_EPILOGUE_WAIT_US)
+            {
+                shim::dsb_ld();
+                if rd32_vol(st.cpu, 0x20) != cons
+                    || rd32_vol(self.control.cpu, self.layout.recovery_phase) == 1
+                {
+                    break;
+                }
+                fsleep(Delta::from_micros(20));
+            }
+            if self.retire_slots_if_ready() {
+                need_reap = true;
+            }
+        }
+        if need_reap {
             let mut s = self.submit.lock();
             self.reap_retired_locked(&mut s);
         }
         self.drain_retired_ts();
         self.drain_telemetry_rings();
+        !blocked && {
+            shim::dsb_ld();
+            rd32_vol(st.cpu, 0x20) != cons
+        }
     }
 
-    fn answer_recovery_if_open(&self) {
+    fn read_recovery_gen(&self) -> u64 {
         shim::dsb_ld();
-        let phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
-        if phase == 1 {
+        let lo = rd32_vol(self.control.cpu, self.layout.recovery_generation);
+        let hi = rd32_vol(self.control.cpu, self.layout.recovery_generation + 4);
+        u64::from(lo) | (u64::from(hi) << 32)
+    }
+
+    fn all_dm_queues_drained(&self) -> bool {
+        shim::dsb_ld();
+        let drained = |pos_cpu: usize| {
+            rd32_vol(pos_cpu as *mut u8, 0x00) == rd32_vol(pos_cpu as *mut u8, 0x40)
+        };
+        drained(self.comp_pos_cpu) && drained(self.ta_pos_cpu) && drained(self.fs_pos_cpu)
+    }
+
+    fn answer_recovery_if_open(&self, wait_for_phase1: bool) {
+        let mut rounds = 0u32;
+        let mut answered_any = false;
+        loop {
+            let p1_start = Instant::<Monotonic>::now();
+            let mut phase;
+            loop {
+                self.drain_telemetry_rings();
+                shim::dsb_ld();
+                phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
+                if phase == 1 {
+                    break;
+                }
+                if !wait_for_phase1 || answered_any || p1_start.elapsed() >= Delta::from_millis(50)
+                {
+                    break;
+                }
+                fsleep(Delta::from_millis(1));
+            }
+            if phase != 1 {
+                break;
+            }
+            if rounds >= TIER3_MAX_RECOVERY_ROUNDS {
+                if !self.raw_dev.is_null() {
+                    // SAFETY: `raw_dev` is live.
+                    let dev: &kernel::device::Device =
+                        unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                    dev_err!(
+                        dev,
+                        "Tier 3 recovery exceeded {} consecutive rounds; marking unhealthy\n",
+                        TIER3_MAX_RECOVERY_ROUNDS,
+                    );
+                }
+                self.healthy.store(false, Ordering::Release);
+                self.abort_in_flight(EIO);
+                self.recovery_gen.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+            let generation = self.read_recovery_gen();
             self.retire_slots_if_ready();
             for i in 0..v27_2_abi::RECOVERY_SNAPSHOT_ENTRIES {
                 let off = self.layout.recovery_snapshot + 8 * i;
@@ -2566,28 +2927,34 @@ impl Tier3Runtime {
                     break;
                 }
             }
+            self.drain_telemetry_rings();
             wr32_vol(self.control.cpu, self.layout.recovery_phase, 2);
             shim::dsb_sy();
             let start = Instant::<Monotonic>::now();
             let mut kicked = false;
             loop {
+                self.drain_telemetry_rings();
                 shim::dsb_ld();
-                if rd32_vol(self.control.cpu, self.layout.recovery_phase) == 3 {
+                let cur_phase = rd32_vol(self.control.cpu, self.layout.recovery_phase);
+                if cur_phase == 3 && self.read_recovery_gen() == generation {
                     break;
                 }
-                if !kicked && start.elapsed() >= Delta::from_millis(250) {
+                if !kicked && start.elapsed() >= Delta::from_millis(TIER3_RECOVERY_HANDSHAKE_MS / 2)
+                {
                     let _ = self.send_doorbell(V27_2_DEVCTL_KICK);
                     kicked = true;
                 }
-                if start.elapsed() >= Delta::from_millis(500) {
+                if start.elapsed() >= Delta::from_millis(TIER3_RECOVERY_HANDSHAKE_MS) {
                     if !self.raw_dev.is_null() {
                         // SAFETY: `raw_dev` is live.
                         let dev: &kernel::device::Device =
                             unsafe { kernel::device::Device::from_raw(self.raw_dev) };
                         dev_err!(
                             dev,
-                            "Tier 3 recovery phase 3 timeout (phase={}); marking unhealthy\n",
-                            rd32_vol(self.control.cpu, self.layout.recovery_phase),
+                            "Tier 3 recovery phase 3 timeout (phase={} gen={}/{}); marking unhealthy\n",
+                            cur_phase,
+                            self.read_recovery_gen(),
+                            generation,
                         );
                     }
                     self.healthy.store(false, Ordering::Release);
@@ -2599,6 +2966,37 @@ impl Tier3Runtime {
             }
             wr32_vol(self.control.cpu, self.layout.recovery_phase, 0);
             shim::dsb_sy();
+            answered_any = true;
+            rounds += 1;
+            if !self.raw_dev.is_null() {
+                // SAFETY: `raw_dev` is live.
+                let dev: &kernel::device::Device =
+                    unsafe { kernel::device::Device::from_raw(self.raw_dev) };
+                dev_info!(
+                    dev,
+                    "Tier 3 recovery gen={} answered in {} ms\n",
+                    generation,
+                    start.elapsed().as_millis(),
+                );
+            }
+            let drain_start = Instant::<Monotonic>::now();
+            let mut reopened = false;
+            while !self.all_dm_queues_drained()
+                && drain_start.elapsed() < Delta::from_millis(TIER3_RECOVERY_DRAIN_MS)
+            {
+                self.drain_telemetry_rings();
+                shim::dsb_ld();
+                if rd32_vol(self.control.cpu, self.layout.recovery_phase) == 1 {
+                    reopened = true;
+                    break;
+                }
+                fsleep(Delta::from_millis(1));
+            }
+            if !reopened {
+                break;
+            }
+        }
+        if answered_any {
             self.abort_in_flight(EIO);
             self.recovery_gen.fetch_add(1, Ordering::AcqRel);
         }
