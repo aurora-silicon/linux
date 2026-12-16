@@ -4778,6 +4778,10 @@ static void aurora_sleep_commit_error_test(struct kunit *test)
 	struct aurora_sleep_commit c = {};
 
 	KUNIT_EXPECT_EQ(test, aurora_sleep_commit_error(&c), 0);
+	c.psd_lower_ret[2] = -EAGAIN;
+	KUNIT_EXPECT_EQ(test, aurora_sleep_commit_error(&c), -EAGAIN);
+	c.psd_lower_ret[0] = -ETIMEDOUT;
+	KUNIT_EXPECT_EQ(test, aurora_sleep_commit_error(&c), -ETIMEDOUT);
 	c.lower_ret = -ETIMEDOUT;
 	KUNIT_EXPECT_EQ(test, aurora_sleep_commit_error(&c), -ETIMEDOUT);
 	c.request_ret = -ENODEV;
@@ -4798,6 +4802,10 @@ static void aurora_sleep_topology_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, aurora_sleep_topology_supported(true, 0, 1));
 	KUNIT_EXPECT_FALSE(test, aurora_sleep_topology_supported(false, 2, 2));
 	KUNIT_EXPECT_FALSE(test, aurora_sleep_topology_supported(false, 1, -ENOENT));
+	KUNIT_EXPECT_TRUE(test, aurora_sleep_topology_supported_for(false, true, -ENOENT, 2));
+	KUNIT_EXPECT_TRUE(test, aurora_sleep_topology_supported_for(false, true, 0, 2));
+	KUNIT_EXPECT_FALSE(test, aurora_sleep_topology_supported_for(true, true, -ENOENT, 2));
+	KUNIT_EXPECT_FALSE(test, aurora_sleep_topology_supported_for(false, true, -ENOENT, 1));
 }
 
 static void aurora_sleep_readback_guard_test(struct kunit *test)
