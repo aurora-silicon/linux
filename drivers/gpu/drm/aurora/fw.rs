@@ -296,7 +296,7 @@ const _: () = {
 
 #[inline]
 pub(crate) const fn sksm_idle_render_freelist_release(spec: &ChipSpec) -> bool {
-    spec.is_j813_forms()
+    spec.is_j813_forms() && !spec.is_hal400()
 }
 
 #[inline]
