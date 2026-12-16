@@ -10,6 +10,7 @@
 #include <linux/smp.h>
 #include <linux/uaccess.h>
 
+#include <asm/apple_gl2_ptmon.h>
 #include <asm/apple_sprr.h>
 #include <asm/cpufeature.h>
 #include <asm/processor.h>
@@ -24,6 +25,16 @@ bool apple_sprr_fast_jit __ro_after_init;
 static bool apple_sprr_fast_jit_available(void)
 {
 	return apple_sprr_fast_jit && cpus_have_final_cap(ARM64_HAS_TIDCP1);
+}
+
+static inline void apple_sprr_write_user(u64 perm)
+{
+	if (apple_gl2_ptmon_active()) {
+		apple_gl2_ptmon_set_user_perm(perm);
+		return;
+	}
+	write_sysreg_s(perm, SYS_APPLE_SPRR_USER);
+	isb();
 }
 
 static inline void apple_sprr_set_tidcp(bool trap_el0_impdef)
@@ -96,10 +107,8 @@ void apple_sprr_thread_switch(struct task_struct *next)
 	}
 
 	target = next_jit ? next->thread.apple_sprr_user : APPLE_SPRR_USER_RW;
-	if (cur != target) {
-		write_sysreg_s(target, SYS_APPLE_SPRR_USER);
-		isb();
-	}
+	if (cur != target)
+		apple_sprr_write_user(target);
 	if (prev_jit != next_jit)
 		apple_sprr_set_tidcp(!next_jit);
 }
@@ -113,8 +122,7 @@ void apple_sprr_flush_thread(void)
 	if (current->thread.apple_sprr_jit) {
 		current->thread.apple_sprr_jit = false;
 		current->thread.apple_sprr_user = APPLE_SPRR_USER_RW;
-		write_sysreg_s(APPLE_SPRR_USER_RW, SYS_APPLE_SPRR_USER);
-		isb();
+		apple_sprr_write_user(APPLE_SPRR_USER_RW);
 		apple_sprr_set_tidcp(true);
 	}
 	preempt_enable();
@@ -184,8 +192,7 @@ int apple_sprr_jit_set(unsigned long val)
 	preempt_disable();
 	current->thread.apple_sprr_jit = jit;
 	current->thread.apple_sprr_user = perm;
-	write_sysreg_s(perm, SYS_APPLE_SPRR_USER);
-	isb();
+	apple_sprr_write_user(perm);
 	apple_sprr_set_tidcp(!jit);
 	preempt_enable();
 

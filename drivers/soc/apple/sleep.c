@@ -89,6 +89,7 @@
 #include <asm/apple-idle.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <asm/arch_timer.h>
+#include <asm/apple_gl2_ptmon.h>
 #include <asm/barrier.h>
 #include <asm/cpu_ops.h>
 #include <asm/cputype.h>
@@ -3510,7 +3511,7 @@ static bool t8142_el1_wfi_here(void)
 {
 	unsigned int mode = READ_ONCE(sleep_el1_wfi);
 
-	if (!is_kernel_in_hyp_mode() || !mode)
+	if (!is_kernel_in_hyp_mode() || !mode || apple_gl2_ptmon_active())
 		return false;
 	return mode >= 2 || (read_cpuid_mpidr() & MPIDR_HWID_BITMASK) == READ_ONCE(t8142_boot_mpidr);
 }
