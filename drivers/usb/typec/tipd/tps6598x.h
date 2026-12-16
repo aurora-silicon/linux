@@ -461,6 +461,7 @@ struct tps6598x {
 	int contract_current_max_ua;
 
 	int wakeup;
+	bool irq_wake_armed;
 	/* Handles events while the system sleeps, if the variant can filter them */
 	bool (*sleep_event)(struct tps6598x *tps);
 	/* Wakes the controller, where its bus has a command for that */

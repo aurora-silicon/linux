@@ -99,6 +99,8 @@ pub(crate) struct RenderLimits {
     /// `isp_zls_pixels` carry only the bits stock passes, a compute stream spans at most
     /// 2 GiB, and a render with vertex scratch is refused with EOPNOTSUPP.
     pub(crate) classic: bool,
+    /// Classic G15S/G16G depth-only ZLS control bit 0 (`DRM_AURORA_FEAT_ZLS_DEPTH_ONLY`).
+    pub(crate) zls_depth_only: bool,
     /// The render flags the tier takes.
     pub(crate) render_flags: u32,
     /// The compute flags the tier takes.
@@ -122,33 +124,34 @@ impl RenderLimits {
     /// (no vertex clustering flag from generation 16, AS builds from generation 15, which every
     /// Classic GPU here is), HAL200 and HAL300 g17/command.rs:842-849 and 999-1013.
     pub(crate) fn of(spec: &crate::chip::ChipSpec) -> Self {
-        let (render_flags, compute_flags) = if spec.is_classic() {
-            let clustering = if spec.gpu_gen < 16 {
-                NO_VERTEX_CLUSTERING
-            } else {
-                0
-            };
-            (RENDER_FLAGS | clustering, AS_BUILD | NO_QUERY_ACCESS)
-        } else if spec.is_m5_family() {
-            let hints = if spec.compute_visible_completion() {
-                COST_MASK
-            } else {
-                0
-            };
-            (RENDER_FLAGS | M5_RENDER_FLAGS, M5_COMPUTE_FLAGS | hints)
-        } else {
-            (RENDER_FLAGS, AS_BUILD | NO_QUERY_ACCESS)
+        let (render_flags, compute_flags) = match spec.cmd_abi {
+            crate::chip::CmdAbi::Classic => {
+                let clustering = if spec.has_flag(crate::chip::CHIP_F_NO_VERTEX_CLUSTERING) {
+                    NO_VERTEX_CLUSTERING
+                } else {
+                    0
+                };
+                (RENDER_FLAGS | clustering, AS_BUILD | NO_QUERY_ACCESS)
+            }
+            crate::chip::CmdAbi::SksmHal300 => {
+                let hints = if spec.compute_visible_completion() {
+                    COST_MASK
+                } else {
+                    0
+                };
+                (RENDER_FLAGS | M5_RENDER_FLAGS, M5_COMPUTE_FLAGS | hints)
+            }
+            crate::chip::CmdAbi::SksmHal200 => (RENDER_FLAGS, AS_BUILD | NO_QUERY_ACCESS),
         };
         Self {
             max_tile_buffer: spec.max_tile_buffer_bytes,
-            samples8: spec.is_m5_family(),
-            classic: spec.is_classic(),
+            samples8: spec.has_flag(crate::chip::CHIP_F_SAMPLES8),
+            classic: spec.cmd_abi == crate::chip::CmdAbi::Classic,
+            zls_depth_only: spec.supports_zls_depth_only(),
             render_flags,
             compute_flags,
-            attachments: spec.is_m5_family() || spec.is_classic(),
-            compute_attachments: !spec.is_classic()
-                && !spec.is_m5_family()
-                && !spec.is_sksm_v26b123(),
+            attachments: spec.has_flag(crate::chip::CHIP_F_RENDER_ATTACHMENTS),
+            compute_attachments: spec.has_flag(crate::chip::CHIP_F_COMPUTE_MCACHE),
             render_prior: spec.render_pairs() > 1,
             ray: rt_tier(spec),
             render_ray: render_ray(spec),
@@ -178,10 +181,19 @@ impl RenderLimits {
             return Err(EINVAL);
         }
         if self.classic {
+            const DEPTH_ONLY: u64 = 1;
+            const DEPTH_TRANSFER: u64 = (1 << 15) | (1 << 19);
             let z = r.zls_ctrl;
             let bit = |n: u32| (z >> n) & 1;
             if r.ppp_ctrl & !0x203 != 0
-                || z & !0x0000_0000_060c_c1fe != 0
+                || z & !(0x0000_0000_060c_c1fe | DEPTH_ONLY) != 0
+                || (z & DEPTH_ONLY != 0
+                    && (!self.zls_depth_only
+                        || r.samples != 1
+                        || r.sample_size_bytes != 0
+                        || r.depth_base == 0
+                        || r.stencil_base != 0
+                        || z & DEPTH_TRANSFER == 0))
                 || r.isp_zls_pixels & 0xc000_0000 != 0
                 || !matches!((z >> 25) & 3, 0 | 2)
                 || bit(1) != bit(5)
@@ -217,6 +229,7 @@ impl RenderLimits {
         max_tile_buffer: 65536,
         samples8: true,
         classic: false,
+        zls_depth_only: false,
         render_flags: RENDER_FLAGS | M5_RENDER_FLAGS,
         compute_flags: M5_COMPUTE_FLAGS | COST_MASK,
         attachments: true,
@@ -231,15 +244,7 @@ impl RenderLimits {
 /// traversal on every tier here (`Variant::ray_traversal`, g17/fw/variant.rs:84-85, 180, 224;
 /// g16/params.rs:97-104 from generation 15, g16/command.rs:687-714 refusing it before).
 pub(crate) fn rt_tier(spec: &crate::chip::ChipSpec) -> rt::Tier {
-    if spec.is_m5_family() {
-        rt::Tier::M5
-    } else if spec.sched_tier == uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 {
-        rt::Tier::G17p
-    } else if spec.is_classic() && spec.gpu_gen >= 15 {
-        rt::Tier::Classic
-    } else {
-        rt::Tier::None
-    }
+    spec.rt_tier
 }
 
 /// Whether `spec`'s renders take ray-query stages: stock's `RENDER_RAY_QUERY` (HAL200,
@@ -247,7 +252,11 @@ pub(crate) fn rt_tier(spec: &crate::chip::ChipSpec) -> rt::Tier {
 /// `supports_render_scs`: the T6030 and T8132, 303, 495, every Classic GPU here), never on M5
 /// (`render_ray_query: false`).
 pub(crate) fn render_ray(spec: &crate::chip::ChipSpec) -> bool {
-    matches!(rt_tier(spec), rt::Tier::G17p | rt::Tier::Classic)
+    match rt_tier(spec) {
+        rt::Tier::G17p => true,
+        rt::Tier::Classic => spec.classic_layout().supports_render_scs,
+        rt::Tier::M5 | rt::Tier::None => false,
+    }
 }
 
 /// What a queue can plan from a compute or render packet's `DRM_AURORA_SUB_RESOURCES`: the
@@ -704,6 +713,18 @@ pub(crate) fn decode_packet(
                 .plan(&demand, res.priority, ray.gen2.pages(), ray.auxiliary)?;
     } else if out.compute_ray.gen2.enabled() {
         return Err(EINVAL);
+    }
+
+    if u32::from(hdr.type_) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER && !out.has_resources
+    {
+        if let Some(res) = resources {
+            if res.policy.board().default_render_resources {
+                out.render_plan = res
+                    .policy
+                    .plan_render_pass_floor(&out.render, res.priority)?;
+                out.has_resources = true;
+            }
+        }
     }
 
     Ok(out)

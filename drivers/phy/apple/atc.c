@@ -9691,6 +9691,7 @@ static int atcphy_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	atcphy_rpm_sync(atcphy);
+	device_enable_async_suspend(dev);
 	return 0;
 }
 
@@ -10143,8 +10144,7 @@ static bool atcphy_hibernate_restored_cold(void)
 static void atcphy_sleep_lost_common(struct apple_atcphy *atcphy, bool power_lost)
 {
 	if ((!atcphy->hw->has_t8140_dp &&
-	     !atcphy->hw->sleep_drops_common &&
-	     !of_device_is_compatible(atcphy->np, "apple,t8142-atcphy")) ||
+	     !atcphy->hw->sleep_drops_common) ||
 	    !atcphy->hw->restore_after_pd_off || !power_lost)
 		return;
 	WRITE_ONCE(atcphy->pd_state_forgotten, false);
@@ -10938,6 +10938,7 @@ static const struct atcphy_hw atcphy_hw_t8142 = {
 	.dp_banked_tunables = true,
 	.park_dummy_phy = true,
 	.restore_after_pd_off = true,
+	.sleep_drops_common = true,
 	.clear_boot_hold = true,
 };
 
@@ -10998,6 +10999,7 @@ static struct platform_driver atcphy_driver = {
 		.name = "phy-apple-atc",
 		.of_match_table = atcphy_match,
 		.pm = pm_sleep_ptr(&atcphy_pm_ops),
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = atcphy_probe,
 	.shutdown = atcphy_shutdown,

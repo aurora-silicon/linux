@@ -1649,6 +1649,7 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		schedule_delayed_work(&power->dbg_log_work, 0);
 	mutex_unlock(&macsmc_power_dbg_lock);
 
+	device_enable_async_suspend(dev);
 	return 0;
 }
 

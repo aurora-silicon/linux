@@ -818,8 +818,12 @@ static int macsmc_gpio_probe(struct platform_device *pdev)
 		return ret;
 
 	ret = devm_gpiochip_add_data(&pdev->dev, &smcgp->gc, smcgp);
-	if (ret || !smcgp->nb.notifier_call)
+	if (ret)
 		return ret;
+
+	device_enable_async_suspend(&pdev->dev);
+	if (!smcgp->nb.notifier_call)
+		return 0;
 
 	/* Events reach the lines only once their domain exists. */
 	ret = blocking_notifier_chain_register(&smc->event_handlers, &smcgp->nb);

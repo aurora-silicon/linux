@@ -468,6 +468,8 @@ ASAHI_TESTS = {
     # The old revision reports a DART fault that clears before the second latch read as success.
     'ane-tm-transient-fault-tests.py': [([], PASS),
                                         (['--old-ref', 'b50066848322c6799c1433ee3a358aab2e9faabb'], PASS)],
+    'ane-dart-cycle-tests.py': [([], PASS)]
+        + mutations('--mutation', ('skip-last', 'ignore-error', 'skip-restore', 'ignore-cycle'), []),
     'ane-fw-cold-peer-detach-tests.py': [([], PASS),
                                          (['--mutation', 'skip-quiesce'], KILL),
                                          (['--mutation', 'skip-sync-irq'], KILL),
@@ -513,12 +515,22 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('ignore-sleep-handoff', 'wd1-suspend-stops', 'no-bark-in-start',
                                    'no-status-clear', 'reconfig-before-bark', 'register-after-arm',
                                    'hwrunning-after-arm', 'no-wd1-adopt',
-                                   'no-t6050-wake-restore'), out()),
+                                   'no-t6050-wake-restore', 'wd1-hib-no-arm',
+                                   'thaw-clobbers-backstop'), out()),
+    # 9250adf4c15e8 recycles busnum before USB_BUS_REMOVE and notifies outside usb_bus_idr_lock.
+    'usb-bus-notify-order-tests.py': [(out(), PASS),
+                                      (out() + ['--old-ref', '9250adf4c15e8'], KILL)]
+        + mutations('--mutation', ('notify-remove-unlocked', 'notify-add-unlocked',
+                                   'idr-remove-before-notify'), out()),
     # c80d78247f3d frees the image's swap pages while its signature may still be on the disk.
     'hibernate-signature-tests.py': [(out(), PASS),
                                      (out() + ['--old-ref', 'c80d78247f3de9d7444bf903207d472f26585af4'], KILL)]
         + mutations('--mutation', ('writer-free-always', 'writer-ignore-map-page',
                                    'free-unchecked', 'no-flush'), out()),
+    'hibernate-layout-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('hash-zero-rel', 'rel-nomap-not-kept',
+                                   'mbox-nomap-not-kept', 'no-t8103-exclude',
+                                   'reject-identity-dma-ranges'), out()),
     'apple-m4-pmu-tests.py': [([], PASS)]
         + mutations('--mutation', ('m1-layout', 'cycles-anywhere', 'expose-8-9', 'flags-in-event'), []),
     # 255761f1d55f leaves streams on a domain whose paging attach failed part way.
@@ -574,6 +586,8 @@ ASAHI_TESTS = {
     'agx-stats-busy-tests.py': [([], PASS), (['--negative-control'], PASS)],
     'atc-cio-sleep-tests.py': [(out('--output'), PASS)],
     'pcie-apple-msi-slice-tests.py': [([], PASS)],
+    'pcie-t6050-l2-timeout-tests.py': [([], PASS)] + mutations(
+        '--mutation', ('revert-500ms', 'skip-l2-wait'), []),
     'atc-usb3-tests.py': [(out(), PASS), (out() + ['--mutations'], PASS)],
     'avd-av1-tail-tests.py': [(out(), PASS)]
         + [(out() + ['--case', c], PASS) for c in ('copy', 'seed', 'aligned')]
@@ -684,6 +698,8 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('stale-generation', 'skip-rail-check'), out()),
     'macsmc-radio-relay-tests.py': [(out(), PASS)]
         + mutations('--mutation', ('fallback-table',), out()),
+    'macsmc-dark-wake-radio-tests.py': [(out(), PASS)]
+        + mutations('--mutation', ('ignore-radio-armed',), out()),
     'cio-native-tests.py': [(out('--output'), PASS)],
     # dea0e6bc0f89 waits under tb->lock for PCI probe and removal (rtnl_mutex vs thunderbolt_net).
     # d6dae114164e stops a deauthorized router's PCIe-C after its tunnel paths are down.
@@ -797,6 +813,8 @@ ASAHI_TESTS = {
                                    'reuse-pinned-slot', 'discard-clears-pinned-ops',
                                    'discard-keeps-defer-flag', 'dptxport-no-defer-unit0'), []),
     # DP tunnel prepare runs pre-commit in route activation and unwinds on failure.
+    'dcp-shutdown-idle-tests.py': [([], PASS)] + mutations(
+        '--mutation', ('wake-on-shutdown', 'drop-ext-idle-domains-off', 'drop-s2r-fw-down-iomfb'), []),
     'dcp-tunnel-prepare-tests.py': [([], PASS)]
         + mutations('--mutation', ('ignore-preselect-fail',
                                    'fail-on-preselect-enoent',
@@ -947,7 +965,8 @@ ASAHI_TESTS = {
     'g17-capacity-backoff-tests.py': [([], PASS)],
     'g17-capacity-fault-tests.py': [([], PASS)],
     'g17-chunk-work-guard-tests.py': [([], PASS)]
-        + mutations('--mutation', ('no-guard', 'no-finish-enqueue'), []),
+        + mutations('--mutation', ('no-guard', 'no-finish-enqueue',
+                                   'drop-while-borrowed', 'leak-last-borrow'), []),
     'g17-compute-constructor-tests.py': [([], PASS)],
     'g17-compute-reserve-tests.py': [([], PASS)] + mutations(
         '--mutation', ['allocating-bind', 'allocating-graph', 'publication-allocates',
@@ -1237,7 +1256,16 @@ ASAHI_TESTS = {
                                    'skip-submit-batch-flush',
                                    'skip-render-direct-nondefer-flush',
                                    'skip-host-only-doorbell-flush',
-                                   'ignore-batch-flush-error'), []),
+                                   'skip-prereserve-before-fence'), []),
+    'g17-submit-alloc-lock-slim-tests.py': [([], PASS)]
+        + mutations('--mutation', ('file-double-mutex-lock',
+                                   'file-zero-size-locks',
+                                   'rt-scheduled-uses-independent',
+                                   'inline-always-spills',
+                                   'inline-skip-clear-drop',
+                                   'inline-iter-leaks-tail',
+                                   'queue-uses-kvvec-deps',
+                                   'reap-drops-on-oom'), []),
     'g17-m5-rt-scheduler-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-wdog-slot-guard', 'drop-deadline-check', 'drop-in-task-guard'), []),
     'g17-direct-stage-prefixes-tests.py': [([], PASS)]
@@ -1398,9 +1426,13 @@ ASAHI_TESTS = {
         + mutations('--mutation', ('drop-pm-ops',
                                    'no-defer-on-s2r-noirq',
                                    'require-fw-resume',
-                                   'skip-warm-irq-hw'), []),
+                                   'skip-warm-irq-hw',
+                                   'rc-ctl-only',
+                                   'block-non-pipe-rst'), []),
     'pcie-apple-storm-guard-tests.py': [([], PASS)]
         + mutations('--mutation', ('skip-gated-count', 'no-stop-flag'), []),
+    'pcie-apple-phased-resume-tests.py': [([], PASS)]
+        + mutations('--mutation', ('unmask-before-link-up', 'skip-link-up-ack'), []),
     'pcie-apple-pwren-link-tests.py': [([], PASS)]
         + mutations('--mutation', ('drop-boot-trained-gpios',
                                    'wrong-reset-direction',
@@ -1522,6 +1554,7 @@ ASAHI_TESTS = {
     't8132-v27-connect-tests.py': [([], PASS)],
     'dock-display-replug-tests.py': [([], PASS)],
     'tb-cio-sleep-tests.py': [(out('--output'), PASS)],
+    'tb-ctl-match-tests.py': [([], PASS)],
     'tb-dock-pm-tests.py': [(out('--output'), PASS)],
     'tb-dp-relink-hold-tests.py': [([], PASS)],
     'tb-dp-repair-tests.py': [(out('--output'), PASS), (out('--output') + ['--mutations'], PASS)],
@@ -1812,6 +1845,7 @@ SUITES = [
     ('fwabi-gpu-gen-g17p-region-c', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'g17p-region-c'], KILL),
     ('fwabi-gpu-gen-g17p-policy-under', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'g17p-policy-under'], KILL),
     ('fwabi-gpu-gen-flip-g15-word', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'flip-g15-word'], KILL),
+    ('fwabi-gpu-gen-g15c-as-g15s', FWABI, ['python3', '-I', '-B', 'gpu-fw-gen-tests.py', '--mutation', 'g15c-as-g15s'], KILL),
     ('fwabi-gpu-cluster', FWABI, ['python3', '-I', '-B', 'gpu-cluster-check-tests.py']),
     ('fwabi-gpu-cluster-src-offset', FWABI, ['python3', '-I', '-B', 'gpu-cluster-check-tests.py', '--mutation', 'src-offset'], KILL),
     ('fwabi-gpu-cluster-src-size', FWABI, ['python3', '-I', '-B', 'gpu-cluster-check-tests.py', '--mutation', 'src-size'], KILL),

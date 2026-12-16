@@ -3136,17 +3136,14 @@ err:
 	return ret;
 }
 
-#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
 /*
- * The J713 loader describes the boot framebuffer only as a simple-framebuffer
- * node; its display subsystem has no "framebuffer" memory region.  Take the
- * aperture from the single available simple-framebuffer.
+ * When the display subsystem has no "framebuffer" memory region, the boot
+ * loader described the boot framebuffer only as a simple-framebuffer node;
+ * take the aperture from that single available simple-framebuffer.
  */
 static bool apple_boot_fb_only(struct device *dev)
 {
-	return (of_device_is_compatible(dev->of_node, "apple,t8132-display-subsystem") ||
-		of_device_is_compatible(dev->of_node, "apple,t8132-display-diagnostics")) &&
-	       of_property_match_string(dev->of_node, "memory-region-names",
+	return of_property_match_string(dev->of_node, "memory-region-names",
 					"framebuffer") < 0;
 }
 
@@ -3169,7 +3166,6 @@ static int apple_get_boot_fb_resource(struct device *dev, struct resource *fb_r)
 		dev_err(dev, "no boot framebuffer aperture: %d\n", ret);
 	return ret;
 }
-#endif
 
 static const struct of_device_id apple_dcp_id_tbl[] = {
 	{ .compatible = "apple,dcp" },
@@ -3461,11 +3457,9 @@ static int apple_drm_init(struct device *dev)
 	if (ret)
 		return ret;
 
-#if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
 	if (apple_boot_fb_only(dev))
 		ret = apple_get_boot_fb_resource(dev, &fb_r);
 	else
-#endif
 		ret = apple_get_fb_resource(dev, "framebuffer", &fb_r);
 	if (ret)
 		return ret;
@@ -3757,6 +3751,9 @@ static int apple_platform_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	/* Consumer of every DCP via device links; never blocks unrelated devices. */
+	device_enable_async_suspend(mdev);
+
 	/*
 	 * The display restores its own state across system sleep, so the PM
 	 * core need not switch to the text console first (which flashes the
@@ -3777,6 +3774,7 @@ static const struct of_device_id of_match[] = {
 	{ .compatible = "apple,t6030-display-subsystem" },
 	{ .compatible = "apple,t8122-display-subsystem" },
 	{ .compatible = "apple,t6031-display-subsystem" },
+	{ .compatible = "apple,t6034-display-subsystem" },
 #if IS_ENABLED(CONFIG_DRM_APPLE_DCP_T8132)
 	{ .compatible = "apple,t8132-display-subsystem" },
 	/* Accept the qualified handoff emitted by the existing boot loader. */
@@ -4069,6 +4067,7 @@ static struct platform_driver apple_platform_driver = {
 #ifdef CONFIG_PM_SLEEP
 		.pm = &apple_platform_pm_ops,
 #endif
+		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe		= apple_platform_probe,
 	.remove		= apple_platform_remove,
