@@ -131,9 +131,9 @@ impl RenderLimits {
                 } else {
                     0
                 };
-                /* Mesh output only where the chip advertises mesh workgroups (none on G13/G14,
-                 * linux#5972); AS builds from generation 15 (g16/command.rs:687-692). */
-                let mesh = if spec.max_mesh_workgroups != 0 { MESH_OUTPUT } else { 0 };
+                /* Mesh output and RT AS builds start at generation 15 (none on G13/G14,
+                 * linux#5972; g16/command.rs:687-692). */
+                let mesh = if spec.gpu_gen >= 15 { MESH_OUTPUT } else { 0 };
                 let as_build = if spec.gpu_gen >= 15 { AS_BUILD } else { 0 };
                 ((RENDER_FLAGS & !MESH_OUTPUT) | mesh | clustering, as_build | NO_QUERY_ACCESS)
             }
@@ -256,7 +256,11 @@ pub(crate) fn rt_tier(spec: &crate::chip::ChipSpec) -> rt::Tier {
 /// `supports_render_scs`: the T6030 and T8132, 303, 495, every Classic GPU here), never on M5
 /// (`render_ray_query: false`).
 pub(crate) fn render_ray(spec: &crate::chip::ChipSpec) -> bool {
-    matches!(rt_tier(spec), rt::Tier::G17p | rt::Tier::Classic)
+    match rt_tier(spec) {
+        rt::Tier::G17p => true,
+        rt::Tier::Classic => spec.classic_layout().supports_render_scs,
+        rt::Tier::M5 | rt::Tier::None => false,
+    }
 }
 
 /// What a queue can plan from a compute or render packet's `DRM_AURORA_SUB_RESOURCES`: the

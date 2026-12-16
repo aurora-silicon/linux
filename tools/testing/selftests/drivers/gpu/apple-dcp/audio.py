@@ -140,7 +140,7 @@ typedef uint64_t u64;
 static unsigned errs, armed;
 #define dev_err(d, ...) ((void)(d), errs++)
 #define AV_AUDIOSRV_REPLACE_MS 1000
-static int system_wq;
+static int system_dfl_wq;
 static unsigned long msecs_to_jiffies(unsigned m) {return m;}
 struct work_struct {bool pending;};
 #define to_delayed_work(w) (w)
