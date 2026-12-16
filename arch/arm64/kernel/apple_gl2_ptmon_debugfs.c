@@ -38,8 +38,7 @@ static const char *ptmon_mode_str(u32 mode)
 
 static const char *ptmon_op_name_for_code(u64 op)
 {
-	if (op >= GL2_PT_OP_BASE &&
-	    op < GL2_PT_OP_BASE + GL2_PT_DIAG_OP_SLOTS) {
+	if (op >= GL2_PT_OP_BASE) {
 		const char *name = apple_gl2_ptmon_op_name((u32)(op - GL2_PT_OP_BASE));
 
 		if (name)

@@ -2520,6 +2520,15 @@ bool apple_gl2_pgtable_is_adopted(void)
 	return READ_ONCE(ptmon_full_adopted);
 }
 
+void apple_gl2_pgtable_set_linear_prot(phys_addr_t pa, unsigned int npages,
+				       bool ro, unsigned long caller)
+{
+	if (unlikely(!READ_ONCE(ptmon_full_adopted) || !npages))
+		return;
+
+	ptmon_set_linear_pages_prot(pa, npages, ro, caller);
+}
+
 void apple_gl2_pgtable_read_stats(struct apple_gl2_pgtable_stats *total)
 {
 	int cpu;
@@ -2573,6 +2582,11 @@ int __ptmon_init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
 bool apple_gl2_pgtable_is_adopted(void)
 {
 	return false;
+}
+
+void apple_gl2_pgtable_set_linear_prot(phys_addr_t pa, unsigned int npages,
+				       bool ro, unsigned long caller)
+{
 }
 
 void apple_gl2_pgtable_read_stats(struct apple_gl2_pgtable_stats *total)

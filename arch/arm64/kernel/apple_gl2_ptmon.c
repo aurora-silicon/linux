@@ -381,6 +381,8 @@ const char *apple_gl2_ptmon_op_name(u32 slot)
 {
 	if (slot < ARRAY_SIZE(ptmon_op_names) && ptmon_op_names[slot])
 		return ptmon_op_names[slot];
+	if (slot == (u32)(GL2_PT_OP_SET_GUEST_VBAR - GL2_PT_OP_BASE))
+		return "SET_GUEST_VBAR";
 	return NULL;
 }
 

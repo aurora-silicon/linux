@@ -10,7 +10,7 @@
 #include <linux/jump_label.h>
 #include <linux/types.h>
 
-/* ABI v1.4+ constants matching Aura's src/gl2_ptmon_abi.h (up to v1.12) */
+/* ABI v1.4+ constants matching Aura's src/gl2_ptmon_abi.h (up to v1.13) */
 #define GL2_PT_ABI_MIN_VERSION		0x00010004U
 #define GL2_PT_ABI_V1_6			0x00010006U
 #define GL2_PT_ABI_V1_8			0x00010008U
@@ -18,7 +18,8 @@
 #define GL2_PT_ABI_V1_10		0x0001000AU
 #define GL2_PT_ABI_V1_11		0x0001000BU
 #define GL2_PT_ABI_V1_12		0x0001000CU
-#define GL2_PT_ABI_FULL_MIN_VERSION	GL2_PT_ABI_V1_11
+#define GL2_PT_ABI_V1_13		0x0001000DU
+#define GL2_PT_ABI_FULL_MIN_VERSION	GL2_PT_ABI_V1_13
 #define GL2_PT_MAX_CPUS			32U
 #define GL2_PT_MAX_BATCH		32U
 #define GL2_PT_MAX_RANGE		512U
@@ -64,7 +65,7 @@
 #define GL2_PT_CRASH_F_FROM_GUARDED	BIT(1)
 #define GL2_PT_CRASH_F_INTACT_FRAME	BIT(2)
 
-/* Opcodes (0x0100..0x011F) */
+/* Opcodes (0x0100..0x011F, 0x0150; 0x0120..0x014F reserved for DMA) */
 #define GL2_PT_OP_BASE			0x0100ULL
 #define GL2_PT_OP_VERSION		0x0100ULL
 #define GL2_PT_OP_GET_CAPS		0x0101ULL
@@ -98,6 +99,7 @@
 #define GL2_PT_OP_GET_LAST_ERR		0x011DULL
 #define GL2_PT_OP_SET_PANIC_ENTRY	0x011EULL
 #define GL2_PT_OP_PATCH_EXEC		0x011FULL
+#define GL2_PT_OP_SET_GUEST_VBAR	0x0150ULL
 
 /* Feature flags returned in x1 by GL2_PT_OP_VERSION */
 #define GL2_PT_FEAT_L2_BLOCKS		BIT_ULL(0)
@@ -125,6 +127,7 @@
 /* Bits 22..23 reserved for ABI v1.9 DMA isolation (DART/SART) */
 #define GL2_PT_FEAT_PATCH_EXEC		BIT_ULL(24)
 #define GL2_PT_FEAT_ADOPT_DIAG		BIT_ULL(25)
+#define GL2_PT_FEAT_GUEST_VBAR		BIT_ULL(26)
 
 /* Capability selectors for GL2_PT_OP_GET_CAPS */
 #define GL2_PT_CAP_MAX_BATCH		0ULL
@@ -151,6 +154,7 @@
 #define GL2_PT_CAP_CRASH_RO_SIZE	21ULL
 /* Capability keys 22..24 reserved for ABI v1.9 DMA isolation (DART/SART) */
 #define GL2_PT_CAP_MAX_PATCH_WORDS	25ULL
+#define GL2_PT_CAP_GUEST_VBAR_SLOTS	26ULL
 
 /* Monitor modes returned by GL2_PT_CAP_MODE */
 #define GL2_PT_MODE_OFF			0U
@@ -205,6 +209,11 @@
 /* GL2_PT_OP_PREPARE_SLEEP x1 flags (ABI v1.10) */
 #define GL2_PT_SLEEP_F_DISABLE_DCACHE	BIT_ULL(0)
 #define GL2_PT_SLEEP_F_ABORT		BIT_ULL(1)
+
+/* GL2_PT_OP_ENTER_GUEST_CTX guest VBAR slot selector (x2[2:1], ABI v1.13) */
+#define GL2_PT_MAX_GUEST_VBAR_SLOTS	4U
+#define GL2_PT_ENTER_VBAR_SLOT_SHIFT	1U
+#define GL2_PT_ENTER_VBAR_SLOT_MASK	(0x3ULL << GL2_PT_ENTER_VBAR_SLOT_SHIFT)
 
 /* GL2_PT_OP_LEAVE_GUEST_CTX x1 flags */
 #define GL2_PT_LEAVE_UNPIN_S2		BIT_ULL(0)
@@ -569,6 +578,8 @@ int __ptmon_init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
 						 s64 *adopt_rc_out,
 						 u64 *adopt_detail_out);
 bool apple_gl2_pgtable_is_adopted(void);
+void apple_gl2_pgtable_set_linear_prot(phys_addr_t pa, unsigned int npages,
+				       bool ro, unsigned long caller);
 void apple_gl2_pgtable_read_stats(struct apple_gl2_pgtable_stats *total);
 
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
