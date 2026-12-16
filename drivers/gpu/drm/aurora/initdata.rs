@@ -1641,7 +1641,10 @@ pub(crate) fn validate_classic_fabric(spec: &ChipSpec, opp: &OppTable, num_cores
         return false;
     }
     if cl.aux_tables.is_some()
-        && (!(2..=16).contains(&opp.cs_count) || !(2..=16).contains(&opp.afr_count))
+        && (!(2..=16).contains(&opp.cs_count)
+            || !(2..=16).contains(&opp.afr_count)
+            || opp.cs_dies != cl.aux_dies as usize
+            || opp.afr_dies != cl.aux_dies as usize)
     {
         return false;
     }
@@ -1649,10 +1652,17 @@ pub(crate) fn validate_classic_fabric(spec: &ChipSpec, opp: &OppTable, num_cores
         if num_cores_total == 0 || !(1..=64).contains(&opp.memory_controllers) {
             return false;
         }
+        let mut saw_mcc = false;
         for w in spec.mmio.windows {
-            if w.count() > 1 && w.count() != opp.memory_controllers as usize {
-                return false;
+            if w.slot == 3 {
+                saw_mcc = true;
+                if w.count() != opp.memory_controllers as usize {
+                    return false;
+                }
             }
+        }
+        if !saw_mcc {
+            return false;
         }
     }
     if cl.require_power_sampling && opp.classic_power_sampling().is_none() {
@@ -1664,12 +1674,13 @@ pub(crate) fn validate_classic_fabric(spec: &ChipSpec, opp: &OppTable, num_cores
 fn encode_classic_aux_table(
     main: &mut [u8],
     at: usize,
+    dies: usize,
     count: usize,
     freq_mhz: &[u32; 16],
-    volt_mv: &[u32; 16],
-    sram_floor_mv: u32,
+    volt_mv: &[[u32; 16]; 2],
+    sram_floor_mv: &[u32; 2],
 ) {
-    if !(2..=16).contains(&count) {
+    if !(1..=2).contains(&dies) || !(2..=16).contains(&count) {
         return;
     }
     let top = (count - 1) as u32;
@@ -1677,9 +1688,15 @@ fn encode_classic_aux_table(
     put_u32(main, at + 4, top);
     for i in 0..count {
         put_u32(main, at + 0x08 + i * 4, freq_mhz[i]);
-        let lane = i * 8;
-        put_u32(main, at + 0x48 + lane, volt_mv[i]);
-        put_u32(main, at + 0xc8 + lane, volt_mv[i].max(sram_floor_mv));
+        let row = i * 8;
+        for lane in 0..dies {
+            put_u32(main, at + 0x48 + row + lane * 4, volt_mv[lane][i]);
+            put_u32(
+                main,
+                at + 0xc8 + row + lane * 4,
+                volt_mv[lane][i].max(sram_floor_mv[lane]),
+            );
+        }
     }
 }
 
@@ -1833,18 +1850,20 @@ pub(crate) fn populate_classic_bundle(
         encode_classic_aux_table(
             bundle,
             c27_main_off(cs_off),
+            opp.cs_dies,
             opp.cs_count,
             &opp.cs_freq_mhz,
             &opp.cs_volt_mv,
-            opp.cs_sram_floor_mv,
+            &opp.cs_sram_floor_mv,
         );
         encode_classic_aux_table(
             bundle,
             c27_main_off(afr_off),
+            opp.afr_dies,
             opp.afr_count,
             &opp.afr_freq_mhz,
             &opp.afr_volt_mv,
-            opp.afr_sram_floor_mv,
+            &opp.afr_sram_floor_mv,
         );
     }
     if let Some(topo_off) = cl.power_up_topology {

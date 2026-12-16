@@ -2926,45 +2926,62 @@ static u64 aurora_adt_le64(const u8 *p)
 	return (u64)aurora_adt_le32(p) | ((u64)aurora_adt_le32(p + 4) << 32);
 }
 
+#define AURORA_ADT_CLASSIC_MAX_TABLES 8
+#define AURORA_ADT_DIE_STRIDE 0x2000000000ULL
+
 static bool aurora_adt_decode_aux(const u8 *data, size_t len,
-				  u32 *count_out, u32 *floor_mv_out,
-				  u32 *freq_out, u32 *volt_out)
+				  u32 *dies_out, u32 *count_out,
+				  u32 floor_mv_out[2], u32 freq_out[16],
+				  u32 volt_out[2][16])
 {
-	u64 dies, count, floor_uv;
-	size_t i;
+	u64 dies, count;
+	size_t d, i;
 
 	if (!data || len < 24)
 		return false;
 	dies = aurora_adt_le64(data);
 	count = aurora_adt_le64(data + 8);
-	if (dies != 1 || count < 2 || count > 16 ||
-	    len != (size_t)(16 + count * 16 + 8))
+	if ((dies != 1 && dies != 2) || count < 2 || count > 16 ||
+	    len != (size_t)(16 + dies * count * 16 + dies * 8))
 		return false;
-	floor_uv = aurora_adt_le64(data + 16 + (size_t)count * 16);
-	if (floor_uv < 100000ULL || floor_uv > 1300000ULL)
-		return false;
-	for (i = 0; i < (size_t)count; i++) {
-		u64 uv = aurora_adt_le64(data + 16 + i * 16);
-		u64 hz = aurora_adt_le64(data + 16 + i * 16 + 8);
+	for (d = 0; d < (size_t)dies; d++) {
+		u64 floor_uv = aurora_adt_le64(data + 16 +
+					       (size_t)(dies * count) * 16 +
+					       d * 8);
 
-		if (uv < 100000ULL || uv > 1300000ULL ||
-		    hz < 1000000ULL || hz > 3000000000ULL)
+		if (floor_uv < 100000ULL || floor_uv > 1300000ULL)
 			return false;
-		freq_out[i] = (u32)(hz / 1000000ULL);
-		volt_out[i] = (u32)((uv + 999ULL) / 1000ULL);
+		floor_mv_out[d] = (u32)(floor_uv / 1000ULL);
+		for (i = 0; i < (size_t)count; i++) {
+			size_t off = 16 + (d * (size_t)count + i) * 16;
+			u64 uv = aurora_adt_le64(data + off);
+			u64 hz = aurora_adt_le64(data + off + 8);
+			u32 mhz;
+
+			if (uv < 100000ULL || uv > 1300000ULL ||
+			    hz < 1000000ULL || hz > 3000000000ULL)
+				return false;
+			mhz = (u32)(hz / 1000000ULL);
+			if (d == 0)
+				freq_out[i] = mhz;
+			else if (mhz != freq_out[i])
+				return false;
+			volt_out[d][i] = (u32)((uv + 999ULL) / 1000ULL);
+		}
 	}
+	*dies_out = (u32)dies;
 	*count_out = (u32)count;
-	*floor_mv_out = (u32)(floor_uv / 1000ULL);
 	return true;
 }
 
-static u32 aurora_adt_count_mccs(const u8 *buf, size_t sz, size_t arm_io)
+static u32 aurora_adt_count_mccs(const u8 *buf, size_t sz, size_t arm_io,
+				 u32 cs_dies, u32 afr_dies)
 {
 	size_t mcc = 0, plen = 0, at;
 	const u8 *reg;
-	u32 count = 0;
-	bool has_next = false;
-	u64 next = 0;
+	u32 count = 0, die0_count = 0, die1_count = 0, dies;
+	bool in_die1 = false;
+	u64 die0_base = 0, next = 0;
 
 	if (aurora_adt_find_child(buf, sz, arm_io, "mcc", &mcc))
 		return 0;
@@ -2980,23 +2997,41 @@ static u32 aurora_adt_count_mccs(const u8 *buf, size_t sz, size_t arm_io)
 				return 0;
 			continue;
 		}
-		if (has_next && next != base)
-			return 0;
 		if (base > U64_MAX - size)
 			return 0;
+		if (count == 0) {
+			die0_base = base;
+			die0_count = 1;
+		} else if (base == next) {
+			if (in_die1)
+				die1_count++;
+			else
+				die0_count++;
+		} else if (!in_die1 && die0_base <= U64_MAX - AURORA_ADT_DIE_STRIDE &&
+			   base == die0_base + AURORA_ADT_DIE_STRIDE) {
+			in_die1 = true;
+			die1_count = 1;
+		} else {
+			return 0;
+		}
 		next = base + size;
-		has_next = true;
 		count++;
 	}
+	/* Each available clock table must cover the same dies as the MCC windows. */
+	dies = in_die1 ? 2 : 1;
+	if ((cs_dies && cs_dies != dies) || (afr_dies && afr_dies != dies))
+		return 0;
+	if (in_die1 && die1_count != die0_count)
+		return 0;
 	if (count < 1 || count > 64)
 		return 0;
 	return count;
 }
 
 static bool aurora_adt_match_layout_clusters(const u32 *freq,
-					     const u32 core_mv[4][32],
+					     const u32 core_mv[AURORA_ADT_CLASSIC_MAX_TABLES][32],
 					     const u32 *sram_freq,
-					     const u32 sram_mv[4][32],
+					     const u32 sram_mv[AURORA_ADT_CLASSIC_MAX_TABLES][32],
 					     u32 tables, size_t rows,
 					     const u8 *main_idx, const u8 *aux_idx,
 					     u32 *freq_out, u32 *aux_out,
@@ -3027,21 +3062,30 @@ static bool aurora_adt_match_layout_clusters(const u32 *freq,
 	return true;
 }
 
+struct aurora_adt_raw_perf {
+	u32 freq[32];
+	u32 sram_freq[32];
+	u32 volt[AURORA_ADT_CLASSIC_MAX_TABLES][32];
+	u32 sram_volt[AURORA_ADT_CLASSIC_MAX_TABLES][32];
+};
+
 struct aurora_adt_gpu_classic {
 	u32 rows;
 	u32 tables;
 	u32 freq_mhz[16];
 	u32 aux_freq_mhz[16];
-	u32 volt_mv[4][16];
-	u32 sram_mv[4][16];
+	u32 volt_mv[AURORA_ADT_CLASSIC_MAX_TABLES][16];
+	u32 sram_mv[AURORA_ADT_CLASSIC_MAX_TABLES][16];
+	u32 cs_dies;
 	u32 cs_count;
-	u32 cs_sram_floor_mv;
+	u32 cs_sram_floor_mv[2];
 	u32 cs_freq_mhz[16];
-	u32 cs_volt_mv[16];
+	u32 cs_volt_mv[2][16];
+	u32 afr_dies;
 	u32 afr_count;
-	u32 afr_sram_floor_mv;
+	u32 afr_sram_floor_mv[2];
 	u32 afr_freq_mhz[16];
-	u32 afr_volt_mv[16];
+	u32 afr_volt_mv[2][16];
 	u32 memory_controllers;
 	u32 power_sample_clks;
 	u32 avg_power_filter_tc_ms;
@@ -3062,11 +3106,10 @@ int aurora_shim_adt_read_gpu_classic(struct aurora_adt_gpu_classic *out)
 	bool found = false;
 	void *map;
 	u8 *buf;
+	struct aurora_adt_raw_perf *raw = NULL;
 	size_t sz, arm_io = 0, sgx = 0, pmgr = 0, clpc = 0, plen = 0;
 	const u8 *p_cnt, *p_tbl, *p_states, *p_sram, *p_cs, *p_afr, *p_clks, *p_tc;
 	u32 count, tables = 1, i, t;
-	u32 raw_f[32], raw_sf[32];
-	u32 raw_v[4][32], raw_sv[4][32];
 	int rows = 0;
 
 	if (!out)
@@ -3111,6 +3154,10 @@ int aurora_shim_adt_read_gpu_classic(struct aurora_adt_gpu_classic *out)
 	if (!buf)
 		return 0;
 
+	raw = kzalloc_obj(*raw, GFP_KERNEL);
+	if (!raw)
+		goto out;
+
 	if (aurora_adt_find_child(buf, sz, 0, "arm-io", &arm_io) ||
 	    aurora_adt_find_child(buf, sz, arm_io, "sgx", &sgx))
 		goto out;
@@ -3127,7 +3174,7 @@ int aurora_shim_adt_read_gpu_classic(struct aurora_adt_gpu_classic *out)
 		if (plen != 4)
 			goto out;
 		tables = aurora_adt_le32(p_tbl);
-		if (tables < 1 || tables > 4)
+		if (tables < 1 || tables > AURORA_ADT_CLASSIC_MAX_TABLES)
 			goto out;
 	}
 
@@ -3153,31 +3200,34 @@ int aurora_shim_adt_read_gpu_classic(struct aurora_adt_gpu_classic *out)
 			    mv < 100 || mv > 1100 || smv < 100 || smv > 1100)
 				goto out;
 			if (t == 0) {
-				raw_f[i] = hz / 1000000U;
-				raw_sf[i] = shz / 1000000U;
-			} else if (hz / 1000000U != raw_f[i] ||
-				   shz / 1000000U != raw_sf[i]) {
+				raw->freq[i] = hz / 1000000U;
+				raw->sram_freq[i] = shz / 1000000U;
+			} else if (hz / 1000000U != raw->freq[i] ||
+				   shz / 1000000U != raw->sram_freq[i]) {
 				goto out;
 			}
-			raw_v[t][i] = mv;
-			raw_sv[t][i] = smv;
+			raw->volt[t][i] = mv;
+			raw->sram_volt[t][i] = smv;
 		}
 	}
 
 	if (count == 14 &&
-	    aurora_adt_match_layout_clusters(raw_f, raw_v, raw_sf, raw_sv,
+	    aurora_adt_match_layout_clusters(raw->freq, raw->volt,
+					     raw->sram_freq, raw->sram_volt,
 					     tables, 9, lay9_m, lay9_a,
 					     out->freq_mhz, out->aux_freq_mhz,
 					     &out->volt_mv[0][0], &out->sram_mv[0][0], 16)) {
 		rows = 9;
 	} else if (count == 16 &&
-		   aurora_adt_match_layout_clusters(raw_f, raw_v, raw_sf, raw_sv,
+		   aurora_adt_match_layout_clusters(raw->freq, raw->volt,
+						    raw->sram_freq, raw->sram_volt,
 						    tables, 10, lay10_m, lay10_a,
 						    out->freq_mhz, out->aux_freq_mhz,
 						    &out->volt_mv[0][0], &out->sram_mv[0][0], 16)) {
 		rows = 10;
 	} else if (count == 16 &&
-		   aurora_adt_match_layout_clusters(raw_f, raw_v, raw_sf, raw_sv,
+		   aurora_adt_match_layout_clusters(raw->freq, raw->volt,
+						    raw->sram_freq, raw->sram_volt,
 						    tables, 11, lay11_m, lay11_a,
 						    out->freq_mhz, out->aux_freq_mhz,
 						    &out->volt_mv[0][0], &out->sram_mv[0][0], 16)) {
@@ -3186,15 +3236,15 @@ int aurora_shim_adt_read_gpu_classic(struct aurora_adt_gpu_classic *out)
 		bool ok = true;
 
 		for (i = 0; i < count; i++) {
-			if (raw_f[i] != raw_sf[i]) {
+			if (raw->freq[i] != raw->sram_freq[i]) {
 				ok = false;
 				break;
 			}
-			out->freq_mhz[i] = raw_f[i];
-			out->aux_freq_mhz[i] = raw_f[i];
+			out->freq_mhz[i] = raw->freq[i];
+			out->aux_freq_mhz[i] = raw->freq[i];
 			for (t = 0; t < tables; t++) {
-				out->volt_mv[t][i] = raw_v[t][i];
-				out->sram_mv[t][i] = raw_sv[t][i];
+				out->volt_mv[t][i] = raw->volt[t][i];
+				out->sram_mv[t][i] = raw->sram_volt[t][i];
 			}
 		}
 		if (ok)
@@ -3206,15 +3256,18 @@ int aurora_shim_adt_read_gpu_classic(struct aurora_adt_gpu_classic *out)
 		out->tables = tables;
 		p_cs = aurora_adt_get_prop(buf, sz, sgx, "cs-perf-states", &plen);
 		if (p_cs)
-			aurora_adt_decode_aux(p_cs, plen, &out->cs_count,
-					      &out->cs_sram_floor_mv,
+			aurora_adt_decode_aux(p_cs, plen, &out->cs_dies,
+					      &out->cs_count,
+					      out->cs_sram_floor_mv,
 					      out->cs_freq_mhz, out->cs_volt_mv);
 		p_afr = aurora_adt_get_prop(buf, sz, sgx, "afr-perf-states", &plen);
 		if (p_afr)
-			aurora_adt_decode_aux(p_afr, plen, &out->afr_count,
-					      &out->afr_sram_floor_mv,
+			aurora_adt_decode_aux(p_afr, plen, &out->afr_dies,
+					      &out->afr_count,
+					      out->afr_sram_floor_mv,
 					      out->afr_freq_mhz, out->afr_volt_mv);
-		out->memory_controllers = aurora_adt_count_mccs(buf, sz, arm_io);
+		out->memory_controllers = aurora_adt_count_mccs(buf, sz, arm_io,
+								out->cs_dies, out->afr_dies);
 		p_clks = aurora_adt_get_prop(buf, sz, sgx,
 					     "gpu-pwr-sample-period-aic-clks", &plen);
 		if (p_clks && plen == 4)
@@ -3229,6 +3282,7 @@ int aurora_shim_adt_read_gpu_classic(struct aurora_adt_gpu_classic *out)
 	}
 
 out:
+	kfree(raw);
 	kvfree(buf);
 	return rows;
 }
@@ -3239,22 +3293,28 @@ int aurora_shim_adt_read_gpu_opps(u32 *freq_mhz, u32 *aux_freq_mhz,
 int aurora_shim_adt_read_gpu_opps(u32 *freq_mhz, u32 *aux_freq_mhz,
 				  u32 *volt_mv, u32 *sram_mv, size_t max_count)
 {
-	struct aurora_adt_gpu_classic classic;
+	struct aurora_adt_gpu_classic *classic;
 	int rows;
 	size_t n, i;
 
 	if (!freq_mhz || !aux_freq_mhz || !volt_mv || !sram_mv || max_count < 2)
 		return 0;
-	rows = aurora_shim_adt_read_gpu_classic(&classic);
-	if (rows < 2 || classic.tables != 1)
+	classic = kzalloc_obj(*classic, GFP_KERNEL);
+	if (!classic)
 		return 0;
+	rows = aurora_shim_adt_read_gpu_classic(classic);
+	if (rows < 2 || classic->tables != 1) {
+		kfree(classic);
+		return 0;
+	}
 	n = min_t(size_t, (size_t)rows, max_count);
 	for (i = 0; i < n; i++) {
-		freq_mhz[i] = classic.freq_mhz[i];
-		aux_freq_mhz[i] = classic.aux_freq_mhz[i];
-		volt_mv[i] = classic.volt_mv[0][i];
-		sram_mv[i] = classic.sram_mv[0][i];
+		freq_mhz[i] = classic->freq_mhz[i];
+		aux_freq_mhz[i] = classic->aux_freq_mhz[i];
+		volt_mv[i] = classic->volt_mv[0][i];
+		sram_mv[i] = classic->sram_mv[0][i];
 	}
+	kfree(classic);
 	return (int)n;
 }
 
