@@ -126,32 +126,44 @@ static inline void __pmd_populate(pmd_t *pmdp, phys_addr_t ptep,
 }
 
 /*
- * Populate the pmdp entry with a pointer to the pte.  This pmd is part
- * of the mm address space.
+ * Construct or populate a PMD table entry pointing to a level-3 PTE table.
  */
+static inline pmd_t
+pmd_mktable_kernel(struct mm_struct *mm, pte_t *ptep)
+{
+	VM_BUG_ON(mm && mm != &init_mm);
+	return __pmd(__phys_to_pmd_val(__pa(ptep)) |
+		     PMD_TYPE_TABLE | PMD_TABLE_AF | PMD_TABLE_UXN);
+}
+#define pmd_mktable_kernel pmd_mktable_kernel
+
 static inline void
 pmd_populate_kernel(struct mm_struct *mm, pmd_t *pmdp, pte_t *ptep)
 {
-	VM_BUG_ON(mm && mm != &init_mm);
-	__pmd_populate(pmdp, __pa(ptep),
-		       PMD_TYPE_TABLE | PMD_TABLE_AF | PMD_TABLE_UXN);
+	set_pmd(pmdp, pmd_mktable_kernel(mm, ptep));
 }
+
+static inline pmd_t
+pmd_mktable(struct mm_struct *mm, pgtable_t ptep)
+{
+	VM_BUG_ON(mm == &init_mm);
+#ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
+	if (arm64_mm_alt_granule(mm))
+		return __pmd(__pa(ptep) | PMD_TYPE_TABLE |
+			     PMD_TABLE_AF | PMD_TABLE_PXN);
+	return __pmd(__phys_to_pmd_val(__pa(ptep)) |
+		     PMD_TYPE_TABLE | PMD_TABLE_AF | PMD_TABLE_PXN);
+#else
+	return __pmd(__phys_to_pmd_val(page_to_phys(ptep)) |
+		     PMD_TYPE_TABLE | PMD_TABLE_AF | PMD_TABLE_PXN);
+#endif
+}
+#define pmd_mktable pmd_mktable
 
 static inline void
 pmd_populate(struct mm_struct *mm, pmd_t *pmdp, pgtable_t ptep)
 {
-	VM_BUG_ON(mm == &init_mm);
-#ifdef CONFIG_ARM64_USER4K_EXPERIMENTAL
-	if (arm64_mm_alt_granule(mm)) {
-		set_pmd(pmdp, __pmd(__pa(ptep) | PMD_TYPE_TABLE |
-				    PMD_TABLE_AF | PMD_TABLE_PXN));
-		return;
-	}
-	__pmd_populate(pmdp, __pa(ptep),
-#else
-	__pmd_populate(pmdp, page_to_phys(ptep),
-#endif
-		       PMD_TYPE_TABLE | PMD_TABLE_AF | PMD_TABLE_PXN);
+	set_pmd(pmdp, pmd_mktable(mm, ptep));
 }
 
 #endif
