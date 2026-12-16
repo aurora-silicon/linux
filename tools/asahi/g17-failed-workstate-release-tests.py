@@ -83,6 +83,7 @@ def build_fixture(fence_src, mutation=None):
             'pub(crate) fn finish_enqueue(',
         )
     )
+    chunk_drop = extract_block(fence_src, 'impl Drop for ChunkWork {')
     member_complete = extract_block(member_impl, 'pub(crate) fn complete(')
     member_release = extract_block(member_impl, 'pub(crate) fn release_owner(')
 
@@ -108,13 +109,16 @@ def build_fixture(fence_src, mutation=None):
         raise ValueError(f'unknown mutation {mutation!r}')
 
     chunk_methods = chunk_methods.replace('pub(crate) ', '')
-    chunk_methods = chunk_methods.replace('self.work.lock()', 'self.work.lock().unwrap()')
+    chunk_methods = chunk_methods.replace('Arc::clone(self)', 'self.clone()')
+    chunk_drop = chunk_drop.replace('pub(crate) ', '')
     member_complete = member_complete.replace('pub(crate) ', '')
     member_release = member_release.replace('pub(crate) ', '')
     sub_member_done = sub_member_done.replace('super::trace::output(fence, error);', '')
 
     return f'''
 #![allow(dead_code)]
+use std::cell::UnsafeCell;
+use std::mem::ManuallyDrop;
 use std::sync::{{Arc, Mutex}};
 use std::sync::atomic::{{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering}};
 
@@ -126,6 +130,7 @@ impl Error {{
 const ECANCELED: Error = Error(-125);
 const EBUSY: Error = Error(-16);
 const EIO: Error = Error(-5);
+const EOVERFLOW: Error = Error(-75);
 type Result<T = ()> = std::result::Result<T, Error>;
 
 struct WorkStateLease(Arc<AtomicBool>);
@@ -133,6 +138,12 @@ impl Drop for WorkStateLease {{
     fn drop(&mut self) {{
         self.0.store(true, Ordering::Release);
     }}
+}}
+struct ChunkWorkRef {{
+    chunk: Arc<ChunkWork>,
+}}
+enum WorkStateRef {{
+    Chunk(ChunkWorkRef),
 }}
 
 struct ExportFence {{
@@ -200,15 +211,22 @@ impl Submission {{
 }}
 
 struct ChunkWork {{
-    work: Mutex<Option<Arc<WorkStateLease>>>,
+    work: UnsafeCell<ManuallyDrop<WorkStateLease>>,
+    lease_state: AtomicU32,
     remaining: AtomicU32,
     owners: AtomicU32,
     error: AtomicBool,
 }}
+unsafe impl Send for ChunkWork {{}}
+unsafe impl Sync for ChunkWork {{}}
 impl ChunkWork {{
-    fn new(work: Arc<WorkStateLease>) -> Arc<Self> {{
+    const CHUNK_HELD: u32 = 1u32 << 31;
+    const EXT_MASK: u32 = Self::CHUNK_HELD - 1;
+
+    fn new(work: WorkStateLease) -> Arc<Self> {{
         Arc::new(Self {{
-            work: Mutex::new(Some(work)),
+            work: UnsafeCell::new(ManuallyDrop::new(work)),
+            lease_state: AtomicU32::new(Self::CHUNK_HELD),
             remaining: AtomicU32::new(1),
             owners: AtomicU32::new(1),
             error: AtomicBool::new(false),
@@ -216,6 +234,7 @@ impl ChunkWork {{
     }}
     {chunk_methods}
 }}
+{chunk_drop}
 
 #[derive(Clone)]
 struct Aggregate(UserFence<ExportFence>, Arc<Submission>);
@@ -315,7 +334,7 @@ fn main() {{
         let dropped = Arc::new(AtomicBool::new(false));
         let dummy = Arc::new(AtomicBool::new(false));
         let agg = Aggregate::new(Arc::new(WorkStateLease(dummy)));
-        let chunk = ChunkWork::new(Arc::new(WorkStateLease(dropped.clone())));
+        let chunk = ChunkWork::new(WorkStateLease(dropped.clone()));
         let m0 = agg.member(Some(chunk.clone()));
         let m1 = agg.member(Some(chunk.clone()));
         chunk.finish_enqueue(Ok(()));

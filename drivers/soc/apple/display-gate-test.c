@@ -1990,37 +1990,35 @@ static void __init gt_set_dcp_fw(struct kunit *test, const char *path,
 			0);
 }
 
-/*
- * A firmware-27 DCP image the gate does not admit. The admitted ones are
- * APPLE_T6041_DCP_26B123_UUID and APPLE_T6041_DCP_26B131_UUID.
- */
-#define GT_T6041_UNAPPROVED_V27_UUID "00000000-0000-0000-0000-000000000027"
+/* An arbitrary build UUID for a newer macOS 27.2.x point release. */
+#define GT_T6041_OTHER_V27_UUID "00000000-0000-0000-0000-000000000027"
 
-/* Unapproved firmware 27 on the internal DCP leaves external chains off. */
+/* Unsupported firmware 27 version on the internal DCP leaves external chains off. */
 static void __init gate_t6041_max_unapproved_firmware27(struct kunit *test)
 {
-	static const u32 compat[3] = { 27, 2, 0 };
+	static const u32 compat_27_0[3] = { 27, 0, 0 };
 
 	gt_max_fill(test, 0);
 	gt_max_fill(test, 1);
-	gt_set_dcp_fw(test, "/dcp@402e00000", GT_T6041_UNAPPROVED_V27_UUID, compat);
+	gt_set_dcp_fw(test, "/dcp@402e00000", GT_T6041_OTHER_V27_UUID, compat_27_0);
 	gt_max_run(test);
 	gt_max_expect_chain(test, 0, false);
 	gt_max_expect_chain(test, 1, false);
 	gt_max_expect_display(test, 0);
 }
 
-/* Headless T6041 (e.g. J575c) also checks each external DCP's firmware-27 UUID. */
+/* Headless T6041 (e.g. J575c) admits 27.2.0 regardless of UUID and refuses non-27.2.0. */
 static void __init gate_t6041_max_v27_2(struct kunit *test)
 {
 	static const u32 compat[3] = { 27, 2, 0 };
+	static const u32 compat_27_0[3] = { 27, 0, 0 };
 
 	gt_max_fill(test, 0);
 	gt_max_fill(test, 1);
 	gt_max_fill(test, 2);
 	gt_set_dcp_fw(test, "/dcp@402e00000", APPLE_T6041_DCP_26B123_UUID, compat);
-	gt_set_dcp_fw(test, "/dcp@602e00000", APPLE_T6041_DCP_26B131_UUID, compat);
-	gt_set_dcp_fw(test, "/dcp@606e00000", GT_T6041_UNAPPROVED_V27_UUID, compat);
+	gt_set_dcp_fw(test, "/dcp@602e00000", GT_T6041_OTHER_V27_UUID, compat);
+	gt_set_dcp_fw(test, "/dcp@606e00000", APPLE_T6041_DCP_26B131_UUID, compat_27_0);
 	gt_max_run(test);
 	gt_max_expect_chain(test, 0, true);
 	gt_max_expect_chain(test, 1, true);

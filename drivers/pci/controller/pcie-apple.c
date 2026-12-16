@@ -2340,7 +2340,7 @@ static int apple_pcie_adopted_route(struct apple_pcie_port *port, u32 rid)
 	set_bit(sid, &port->adopted_slots);
 	if (apple_pcie_rid2sid_write(port, sid, value) != value)
 		return -EIO;
-	dev_info(port->pcie->dev, "port %d: RID %04x -> SID %u, slot %u\n",
+	dev_dbg(port->pcie->dev, "port %d: RID %04x -> SID %u, slot %u\n",
 		 port->idx, rid, sid, sid);
 	return 0;
 }
@@ -2484,7 +2484,7 @@ static int apple_pcie_adopt_link(struct apple_pcie_port *port)
 	/* The route goes in the slot whose index is the SID, as on J775D's adopted ports. */
 	ret = apple_pcie_adopted_route(port, bus << 8);
 	if (!ret)
-		dev_info(pcie->dev, "adopted port %d, endpoint %02x:00\n", port->idx, bus);
+		dev_dbg(pcie->dev, "adopted port %d, endpoint %02x:00\n", port->idx, bus);
 	return ret;
 }
 
@@ -3352,7 +3352,7 @@ static int apple_pcie_get_port_gpios(struct apple_pcie *pcie,
 			num_aux_resets++;
 		}
 		if (reset_flags != GPIOD_ASIS)
-			dev_info(pcie->dev, "Using %u auxiliary PERST#\n",
+			dev_dbg(pcie->dev, "Using %u auxiliary PERST#\n",
 				 num_aux_resets);
 		port->perst_gpio = reset;
 		port->num_aux_resets = num_aux_resets;
@@ -4020,7 +4020,7 @@ rid2sid_ready:
 			}
 		}
 		if (left)
-			dev_info(pcie->dev, "%pOF link up after %ldms\n", np,
+			dev_dbg(pcie->dev, "%pOF link up after %ldms\n", np,
 				 (timeout - left) * 1000 / HZ);
 		else if (port->managed) {
 			ret = -ETIMEDOUT;
@@ -10791,14 +10791,23 @@ static bool apple_pcie_s2r_reinit(struct apple_pcie *pcie)
 	       !pcie->hw->root_bus_only;
 }
 
+/*
+ * T8103/T600x/T8112 start the root complex via CORE_RC_PHYIF_CTL and leave
+ * CORE_RC_CTL zero while CORE_RC_STAT_READY stays asserted; newer complexes
+ * set CORE_RC_CTL_RUN and assert CORE_RC_STAT_READY. A stopped complex clears
+ * both and a power-gated one reads U32_MAX.
+ */
 static bool apple_pcie_rc_running(struct apple_pcie *pcie)
 {
-	u32 ctl;
+	u32 ctl, stat;
 
 	if (!pcie->base)
 		return true;
 	ctl = readl(pcie->base + CORE_RC_CTL);
-	return ctl != U32_MAX && (ctl & CORE_RC_CTL_RUN);
+	stat = readl(pcie->base + CORE_RC_STAT);
+	if (ctl == U32_MAX || stat == U32_MAX)
+		return false;
+	return (ctl & CORE_RC_CTL_RUN) || (stat & CORE_RC_STAT_READY);
 }
 
 static void apple_pcie_hib_disconnect_port(struct apple_pcie *pcie,
@@ -10960,8 +10969,6 @@ static void apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie)
 
 		if (!port->hib_link_up || !port->base || !port->phy)
 			continue;
-		if (apple_pcie_hib_port_wakeup_armed(pcie, port))
-			continue;
 		if (pcie->hw->pipe_rst && port->np) {
 			struct of_phandle_args reset_args;
 
@@ -11071,7 +11078,14 @@ static void apple_pcie_hib_restore_noirq(struct apple_pcie *pcie, const char *wh
 		    linksts != U32_MAX && (linksts & PORT_LINKSTS_UP))
 			continue;
 		port->hib_cold = true;
-		if (defer_bringup || !rc_up)
+		/*
+		 * Only block ECAM during deferred bring-up when the root complex
+		 * is down (!rc_up) or on T8152 pipe_rst hosts where probing cold
+		 * ports before link bring-up faults; on T8103/T600x/T8112 with a
+		 * running RC, blocking root-port ECAM across resume_noirq stalls
+		 * multi-port desktop resumes (e.g. J274/J473).
+		 */
+		if ((pcie->hw->pipe_rst && defer_bringup) || !rc_up)
 			WRITE_ONCE(port->hib_config_blocked, true);
 		cold = true;
 		dev_info(pcie->dev, "%s: %pOF lost its link, setting it up again\n",
@@ -11905,8 +11919,8 @@ static struct platform_driver apple_pcie_driver = {
 		.name			= "pcie-apple",
 		.of_match_table		= apple_pcie_of_match,
 		.suppress_bind_attrs	= true,
-		.pm			= &apple_pcie_pm_ops,
 		.probe_type		= PROBE_PREFER_ASYNCHRONOUS,
+		.pm			= &apple_pcie_pm_ops,
 	},
 };
 module_platform_driver(apple_pcie_driver);

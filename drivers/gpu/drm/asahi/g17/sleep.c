@@ -61,7 +61,8 @@
 static bool asahi_g17_m5_provider(struct device *dev)
 {
 	return apple_t6050_sleep_described() &&
-	       of_device_is_compatible(dev->of_node, "apple,agx-g17s");
+	       (of_device_is_compatible(dev->of_node, "apple,agx-g17s") ||
+		of_device_is_compatible(dev->of_node, "apple,agx-t6050"));
 }
 
 static bool asahi_g17_m5_zero_cells(struct device_node *np)

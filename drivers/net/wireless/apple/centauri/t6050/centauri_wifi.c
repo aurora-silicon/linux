@@ -2823,8 +2823,8 @@ static void host_setup_commands(struct centauri_t6050_wifi *wifi)
 		return;
 	if (!wifi->host_awake_sent) {
 		ret = command(wifi, 6, awake, sizeof(awake));
-		dev_info(dev, "host power state awake: rc=%d status=%u\n", ret,
-			 wifi->reply_status);
+		dev_dbg(dev, "host power state awake: rc=%d status=%u\n", ret,
+			wifi->reply_status);
 		wifi->host_awake_sent = !ret;
 	}
 	if (!(wifi->tx_defaults_applied & BIT(0))) {
@@ -2833,13 +2833,13 @@ static void host_setup_commands(struct centauri_t6050_wifi *wifi)
 		ret = command(wifi, 43, lifetime, sizeof(lifetime));
 		if (!ret)
 			wifi->tx_defaults_applied |= BIT(0);
-		dev_info(dev, "TX packet lifetime defaults: rc=%d\n", ret);
+		dev_dbg(dev, "TX packet lifetime defaults: rc=%d\n", ret);
 	}
 	if (!(wifi->tx_defaults_applied & BIT(1))) {
 		ret = command(wifi, 52, control_profile, sizeof(control_profile));
 		if (!ret)
 			wifi->tx_defaults_applied |= BIT(1);
-		dev_info(dev, "TX control profile defaults: rc=%d\n", ret);
+		dev_dbg(dev, "TX control profile defaults: rc=%d\n", ret);
 	}
 }
 
