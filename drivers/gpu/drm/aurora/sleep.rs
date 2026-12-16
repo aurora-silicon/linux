@@ -665,3 +665,72 @@ impl StageAController {
         }
     }
 }
+
+/// Hibernation lifecycle state for `drm/aurora` (atomic-safe representation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum HibState {
+    Running = 0,
+    Frozen = 1,
+    Contained = 2,
+}
+
+impl HibState {
+    pub(crate) const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Frozen,
+            2 => Self::Contained,
+            _ => Self::Running,
+        }
+    }
+}
+
+/// Outcome decided for hibernation freeze/poweroff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HibFreezeAction {
+    Noop,
+    Quiesce,
+}
+
+/// Outcome decided for hibernation thaw or restore.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HibRestoreAction {
+    Noop,
+    ThawInPlace,
+    ContainCold,
+}
+
+/// Decide hibernation freeze/poweroff action from current state and firmware health.
+pub(crate) const fn hib_freeze_action(state: HibState, healthy: bool) -> HibFreezeAction {
+    match state {
+        HibState::Running if healthy => HibFreezeAction::Quiesce,
+        HibState::Running | HibState::Frozen | HibState::Contained => HibFreezeAction::Noop,
+    }
+}
+
+/// Whether `freeze_noirq` must hold the GPU power domain so firmware stays live across snapshot.
+pub(crate) const fn hib_holds_genpd_noirq(state: HibState, healthy: bool) -> bool {
+    matches!(state, HibState::Frozen) && healthy
+}
+
+/// Decide hibernation thaw action; never revives a contained or unhealthy GPU.
+pub(crate) const fn hib_thaw_action(state: HibState, healthy: bool) -> HibRestoreAction {
+    match state {
+        HibState::Frozen if healthy => HibRestoreAction::ThawInPlace,
+        HibState::Running | HibState::Frozen | HibState::Contained => HibRestoreAction::Noop,
+    }
+}
+
+/// Decide hibernation restore action from `pm_hibernate_restored_cold()`.
+/// Any non-zero return (cold restore `> 0` or `-ENODATA` from KASLR relocation) fails safe to
+/// cold containment; only `0` permits in-place `test_resume` thaw, and containment is sticky.
+pub(crate) const fn hib_restore_action(
+    state: HibState,
+    restored_cold: i32,
+    healthy: bool,
+) -> HibRestoreAction {
+    if matches!(state, HibState::Contained) || restored_cold != 0 {
+        return HibRestoreAction::ContainCold;
+    }
+    hib_thaw_action(state, healthy)
+}
