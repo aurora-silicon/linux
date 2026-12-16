@@ -375,7 +375,12 @@ shim_pass!(
     );
 );
 shim_result!(
+    fn mbox_check_lifecycle => aurora_shim_mbox_check_lifecycle(
+        dev: *mut bindings::device, idx: i32,
+    ): c_int;
     fn mbox_start_cpu => aurora_shim_mbox_start_cpu(mbox: *mut AppleMbox): c_int;
+    fn psd_power_on_sgx => aurora_shim_psd_power_on_sgx(dev: *mut bindings::device): c_int;
+    fn psd_power_on_ascs => aurora_shim_psd_power_on_ascs(dev: *mut bindings::device): c_int;
     fn vma_allow => aurora_shim_vma_allow(
         obj: *mut bindings::drm_gem_object, file: *mut bindings::drm_file,
     ): c_int;

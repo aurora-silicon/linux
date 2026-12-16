@@ -140,6 +140,7 @@ kernel::of_device_table!(
          * "apple,agx-g17c"); the ID registers select the board (stock driver.rs:218-224). */
         (of::DeviceId::new(c"apple,agx-t6050"), 0x6050u32),
         (of::DeviceId::new(c"apple,agx-g17s"), 0x6050u32),
+        (of::DeviceId::new(c"apple,agx-t8152"), 0x8152u32),
     ]
 );
 
@@ -413,6 +414,13 @@ impl platform::Driver for AuroraPlatformDriver {
                 spec.has_flag(chip::CHIP_F_CLASSIC_PM) || spec.is_j813_forms(),
                 spec.has_flag(chip::CHIP_F_PMP_GPU_PREP),
             )?;
+            if spec.has_flag(chip::CHIP_F_PSD_POWER) {
+                /* Verify both ASCWrap v8 mailboxes before any PSD power write, then power SGX
+                 * before reading the SGX ID registers. */
+                crate::shim::mbox_check_lifecycle(raw_dev, 0)?;
+                crate::shim::mbox_check_lifecycle(raw_dev, 1)?;
+                crate::shim::psd_power_on_sgx(raw_dev)?;
+            }
 
             let mask = DmaMask::new::<42>();
             // SAFETY: DMA mask setup during probe before any DMA allocations.

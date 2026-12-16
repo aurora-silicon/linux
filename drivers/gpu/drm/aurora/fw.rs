@@ -19,8 +19,8 @@ use crate::abi::{
 use crate::admission::{Admission, Job, Ticket};
 use crate::chip::{
     ChipSpec, HostBlockMode, OppTable, Topology, UatMode, CHIP_F_AXI2AF, CHIP_F_DUAL_ASC,
-    CHIP_F_FABRIC_BRIDGE, CHIP_F_IDLE_POWER_OFF, CHIP_F_M5_FW_PREP, CHIP_F_SKSM_AWAIT_ACK,
-    CLASSIC_HANDOFF_POWERED, MAX_QIDS, PAGE_SIZE,
+    CHIP_F_FABRIC_BRIDGE, CHIP_F_IDLE_POWER_OFF, CHIP_F_M5_FW_PREP, CHIP_F_PSD_POWER,
+    CHIP_F_SKSM_AWAIT_ACK, CLASSIC_HANDOFF_POWERED, MAX_QIDS, PAGE_SIZE,
 };
 use crate::fence::StampSlot;
 use crate::file::QuotaClaim;
@@ -3483,7 +3483,10 @@ impl Firmware {
                 trace_state_ptr: AtomicU64::new(0), sec_trace_state_ptr: AtomicU64::new(0),
                 stats_state_ptr: AtomicU64::new(0), sec_stats_state_ptr: AtomicU64::new(0),
                 stats_draining: AtomicBool::new(false), last_report_drain_ns: AtomicU64::new(0),
-                state_mhz: if spec.is_m5_family() {
+                state_mhz: if spec.is_hal400() {
+                    let n = spec.m5.map_or(14, |b| (b.perf_state_count as usize + 1).min(14));
+                    Some(&crate::chip::J873_STATE_MHZ[..n])
+                } else if spec.is_m5_family() {
                     let n = spec.m5.map_or(14, |b| (b.perf_state_count as usize + 1).min(14));
                     Some(&crate::chip::M5_STATE_MHZ[..n])
                 } else { None },
@@ -3947,7 +3950,11 @@ impl Firmware {
         }
         let desc = || { self.pool.alloc_raw_wc(PAGE_SIZE, PTE_GPU_FW_SHARED_RW, true) };
         let pb_desc = desc()?;
-        let page_pool_desc = desc()?;
+        let page_pool_desc = if self.spec.is_hal400() {
+            self.pool.alloc_raw_wc(0x8000, PTE_GPU_FW_SHARED_RW, true)?
+        } else {
+            desc()?
+        };
         let alloc_ring = |low_va, size| -> Result<FwObj> {
             let mut ring = self.pool.alloc(size, completion_pte)?;
             if !is_m5 && cal.is_none() {
@@ -4364,8 +4371,17 @@ impl Firmware {
         }
     }
 
-    fn sksm_preboot_hw_setup(&self) {
-        if self.spec.is_j813_forms() && !self.sgx_base.is_null() {
+    fn sksm_preboot_hw_setup(&self) -> Result {
+        if self.spec.has_flag(CHIP_F_PSD_POWER) {
+            if !self.sgx_base.is_null()
+                && self.spec.has_flag(CHIP_F_M5_FW_PREP)
+                && self.sgx_size > (regs::SGX_G17_M5_PREP + 4) as u64
+            {
+                self.sgx_rmw32(regs::SGX_G17_M5_PREP, 0, 1, false);
+                shim::dsb_sy();
+            }
+            shim::psd_power_on_ascs(self.raw_dev)?;
+        } else if self.spec.is_j813_forms() && !self.sgx_base.is_null() {
             self.t8142_power_on_gfx();
             if self.spec.has_flag(CHIP_F_M5_FW_PREP)
                 && self.sgx_size > (regs::SGX_G17_M5_PREP + 4) as u64 {
@@ -4380,6 +4396,7 @@ impl Firmware {
             }
             shim::dsb_sy();
         }
+        Ok(())
     }
 
     fn sksm_postboot_hw_setup(&self) {
@@ -4433,13 +4450,16 @@ impl Firmware {
         let dual_asc = self.spec.has_flag(CHIP_F_DUAL_ASC);
         let await_ack = self.spec.has_flag(CHIP_F_SKSM_AWAIT_ACK);
         let j813 = sksm_j813_defer_eps(self.spec);
-        self.sksm_preboot_hw_setup();
+        let hal400 = self.spec.is_hal400();
+        self.sksm_preboot_hw_setup()?;
         let rtk_pri = self.init_rtkit_instance(0, false, false)?;
         let rtk_sec = dual_asc.then(|| self.init_rtkit_instance(1, true, false)).transpose()?;
         if j813 {
             if let Some(sec) = rtk_sec { Self::start_sksm_asc(sec, self.mbox_sec, None, false)?; }
             Self::start_sksm_asc(rtk_pri, self.mbox_pri, Some(asc), false)?;
-            if !self.sgx_base.is_null() && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64 {
+            if !hal400 && !self.sgx_base.is_null()
+                && self.sgx_size > (regs::SGX_G17_GATING_CTRL + 4) as u64
+            {
                 self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0x6, 0, false);
                 shim::dsb_sy();
             }
@@ -4479,7 +4499,20 @@ impl Firmware {
         *self.init_store.lock() = Some(owned);
         self.uat.sync_and_mirror();
         self.sksm_postboot_hw_setup();
-        if j813 {
+        if hal400 {
+            Self::start_sksm_eps(rtk_pri)?;
+            self.send_sksm_initdata(rtk_pri, root_va, await_ack)?;
+            if let Some(sec) = rtk_sec {
+                Self::start_sksm_eps(sec)?;
+                self.send_sksm_initdata(sec, root_va + 0x8000, await_ack)?;
+            }
+            for rtk in [Some(rtk_pri), rtk_sec].into_iter().flatten() {
+                // SAFETY: both RTKit instances are live during boot.
+                let _ = unsafe {
+                    rtkit_send_raw(rtk, regs::EP_DOORBELL, regs::RTKIT_MSG_POWER_ON_DONE)
+                };
+            }
+        } else if j813 {
             /* Publish T8142 crashlog buffers (0x8000 each) in secondary-then-primary order. */
             if let Some(sec) = rtk_sec {
                 // SAFETY: `sec` is live and `log_va` is a mapped 64 KiB FW buffer.
@@ -4535,23 +4568,34 @@ impl Firmware {
                 }
             }
         }
-        let retired = |ctrl: *mut FwRingState| {
+        let retired_at = |ctrl: *mut FwRingState, target: u32| {
             if ctrl.is_null() { return true; }
             shim::flush_inval_range(ctrl.cast::<u8>(), core::mem::size_of::<FwRingState>());
             // SAFETY: both controllers point into live coherent ring state during boot.
             unsafe {
-                u32::from_le(core::ptr::read_volatile(&raw const (*ctrl).consumer)) == 1
-                    && u32::from_le(core::ptr::read_volatile(&raw const (*ctrl).completion)) == 1
+                u32::from_le(core::ptr::read_volatile(&raw const (*ctrl).consumer)) == target
+                    && u32::from_le(core::ptr::read_volatile(&raw const (*ctrl).completion))
+                        == target
             }
         };
-        self.poll_boot(100, 1000, || retired(pri_ctrl) && (!dual_asc || retired(sec_ctrl)))
+        self.poll_boot(1000, 1000, || {
+            retired_at(pri_ctrl, 1) && (!dual_asc || retired_at(sec_ctrl, 1))
+        })
             .inspect_err(|&e| {
                 if e == ETIMEDOUT {
                     if let Some(dev) = self.dev() {
                         dev_err!(dev, "Firmware did not retire its opening records\n");
                     }
                 }
-            })
+            })?;
+        if hal400 {
+            /* Wake GPU cores via IdlePowerOff(0), then restore ordinary idle power-off (1). */
+            let wake_next = self.sksm_post_idle_power(false, true)?;
+            self.poll_boot(1000, 1000, || retired_at(pri_ctrl, wake_next))?;
+            let idle_next = self.sksm_post_idle_power(true, true)?;
+            self.poll_boot(1000, 1000, || retired_at(pri_ctrl, idle_next))?;
+        }
+        Ok(())
     }
 
     fn send_sksm_initdata(
@@ -5313,7 +5357,9 @@ impl Firmware {
 
     #[inline]
     fn sksm_power_assert_tally_off(&self) -> usize {
-        if self.spec.is_m5_family() {
+        if self.spec.is_j813_forms() {
+            0x0e55
+        } else if self.spec.is_m5_family() {
             0x1c99
         } else if self.spec.is_sksm_v26b123() {
             v26::V26B123_REGION_C_POWER_ASSERT_TALLY_OFF
@@ -6531,12 +6577,13 @@ impl Firmware {
     }
 
     fn sksm_post_idle_power(&self, allow: bool, wait: bool) -> Result<u32> {
+        let asserts_power = !self.spec.is_hal400();
         let fill = |r: &mut [u8]| {
             put_u32(r, 0x00, abi::DEVCTL_IDLE_POWER_OFF);
             put_u32(r, 0x04, u32::from(allow));
         };
-        if wait { return self.sksm_devctl_post_waiting(true, fill); }
-        self.sksm_devctl_post(true, fill).map_err(|e| if e == EBUSY { EAGAIN } else { e })
+        if wait { return self.sksm_devctl_post_waiting(asserts_power, fill); }
+        self.sksm_devctl_post(asserts_power, fill).map_err(|e| if e == EBUSY { EAGAIN } else { e })
     }
 
     fn sksm_wait_idle_power(&self, next: u32, powered: bool) -> Result {
@@ -9343,7 +9390,7 @@ impl Firmware {
             match step {
                 WakeStep::Raise => shim::sleep_power_raise(self.raw_dev, saved)?,
                 WakeStep::Bridge => {
-                    self.sksm_preboot_hw_setup();
+                    self.sksm_preboot_hw_setup()?;
                     for off in [regs::SGX_G17_BRIDGE_CTRL_0, regs::SGX_G17_BRIDGE_CTRL_1] {
                         // SAFETY: stage_a_register_stop checked both SGX offsets.
                         if unsafe { bindings::readl(self.sgx_base.add(off).cast()) } & 1 == 0 {

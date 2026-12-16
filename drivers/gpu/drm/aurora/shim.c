@@ -188,8 +188,11 @@ void aurora_shim_tlbi_rvae1os_range(u32 asid, u64 va, u64 size);
 void aurora_shim_tlbi_pages(u32 asid, u64 va, u64 size);
 void aurora_shim_zero_wc(void *ptr, size_t len);
 struct apple_mbox *aurora_shim_mbox_get(struct device *dev, int idx);
+int aurora_shim_mbox_check_lifecycle(struct device *dev, int idx);
 int aurora_shim_mbox_start_cpu(struct apple_mbox *mbox);
 bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox);
+int aurora_shim_psd_power_on_sgx(struct device *dev);
+int aurora_shim_psd_power_on_ascs(struct device *dev);
 int aurora_shim_rtkit_boot_with_log(struct apple_rtkit *rtk, u64 log_msg,
 				    const atomic_t *shmem_ready,
 				    const atomic_t *crashed);
@@ -2502,6 +2505,15 @@ struct apple_mbox *aurora_shim_mbox_get(struct device *dev, int idx)
 	return IS_ERR(mb) ? NULL : mb;
 }
 
+int aurora_shim_mbox_check_lifecycle(struct device *dev, int idx)
+{
+	struct apple_mbox *mb = apple_mbox_get(dev, idx);
+
+	if (IS_ERR(mb))
+		return PTR_ERR(mb);
+	return apple_mbox_ascwrap_v6_require_safe_cpu_lifecycle(mb);
+}
+
 int aurora_shim_mbox_start_cpu(struct apple_mbox *mbox)
 {
 	return mbox ? apple_mbox_ascwrap_v6_start_cpu(mbox) : 0;
@@ -2513,9 +2525,113 @@ bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox)
 }
 #else
 struct apple_mbox *aurora_shim_mbox_get(struct device *dev, int idx) { return NULL; }
+int aurora_shim_mbox_check_lifecycle(struct device *dev, int idx) { return -ENODEV; }
 int aurora_shim_mbox_start_cpu(struct apple_mbox *mbox) { return 0; }
 bool aurora_shim_mbox_stop_cpu(struct apple_mbox *mbox) { return false; }
 #endif
+
+#define AURORA_PSD_STATE	0x80
+#define AURORA_PSD_REQUEST	0x90
+#define AURORA_PSD_ACK		0xbc
+#define AURORA_PSD_IDLE		6
+#define AURORA_PSD_POLL_US	10
+#define AURORA_PSD_TIMEOUT_US	1000000
+
+static void __iomem *aurora_psd_map_named(struct device_node *np,
+					  const char *name)
+{
+	struct resource res;
+	int idx;
+
+	if (!np)
+		return NULL;
+	idx = of_property_match_string(np, "reg-names", name);
+	if (idx < 0 || of_address_to_resource(np, idx, &res))
+		return NULL;
+	if (res.flags & IORESOURCE_MEM_NONPOSTED)
+		return ioremap_np(res.start, resource_size(&res));
+	return ioremap(res.start, resource_size(&res));
+}
+
+static int aurora_psd_set_sleep(void __iomem *base, u32 target)
+{
+	u32 ack, st;
+	int i;
+
+	st = readl(base + AURORA_PSD_STATE) & 7;
+	if (st == target)
+		return 0;
+
+	writel(target, base + AURORA_PSD_REQUEST);
+	/*
+	 * Reading STATE consumes ACK on T8152 PMGR2 PSD. Poll ACK first for a
+	 * brief window, then check STATE so a concurrent mailbox RX ISR that
+	 * already checked PSD_STATE after the ASC booted cannot starve ACK.
+	 */
+	for (i = 0; i < 1000; i++) {
+		ack = readl(base + AURORA_PSD_ACK);
+		if (ack & BIT(0)) {
+			st = readl(base + AURORA_PSD_STATE) & 7;
+			if (st == target)
+				return 0;
+		} else if (i >= 5) {
+			st = readl(base + AURORA_PSD_STATE) & 7;
+			if (st == target)
+				return 0;
+		}
+		usleep_range(1000, 1200);
+	}
+	return -ETIMEDOUT;
+}
+
+int aurora_shim_psd_power_on_sgx(struct device *dev)
+{
+	void __iomem *psd;
+	int ret;
+
+	if (!dev || !dev->of_node)
+		return -ENODEV;
+	psd = aurora_psd_map_named(dev->of_node, "psd-sgx");
+	if (!psd)
+		return -ENODEV;
+	ret = aurora_psd_set_sleep(psd, 0);
+	if (ret)
+		dev_err(dev, "Aurora GPU: PSD psd-sgx -> 0 failed: %d\n", ret);
+	iounmap(psd);
+	return ret;
+}
+
+int aurora_shim_psd_power_on_ascs(struct device *dev)
+{
+	static const char * const names[2] = { "psd-gfx1-asc", "psd-gfx-asc" };
+	void __iomem *psd[2] = {};
+	unsigned int i;
+	int ret = 0;
+
+	if (!dev || !dev->of_node)
+		return -ENODEV;
+	for (i = 0; i < 2; i++) {
+		psd[i] = aurora_psd_map_named(dev->of_node, names[i]);
+		if (!psd[i]) {
+			ret = -ENODEV;
+			goto out;
+		}
+	}
+	for (i = 0; i < 2; i++) {
+		ret = aurora_psd_set_sleep(psd[i], 2);
+		if (ret) {
+			dev_err(dev, "Aurora GPU: PSD %s -> 2 failed: %d\n",
+				names[i], ret);
+			goto out;
+		}
+	}
+
+out:
+	for (i = 0; i < 2; i++)
+		if (psd[i])
+			iounmap(psd[i]);
+	return ret;
+}
 
 #if IS_ENABLED(CONFIG_APPLE_RTKIT)
 struct aurora_boot_log_ctx {
