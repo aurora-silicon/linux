@@ -20,6 +20,7 @@
 #include <linux/uaccess.h>
 
 #include <asm/apple_gl2_ptmon.h>
+#include <asm/pgtable-hooks.h>
 #include <asm/pgtable-hwdef.h>
 
 static const char *ptmon_mode_str(u32 mode)
@@ -478,8 +479,10 @@ DEFINE_SHOW_ATTRIBUTE(ptmon_cpu_vmsa);
 static int ptmon_pgtable_stats_show(struct seq_file *m, void *v)
 {
 	struct apple_gl2_pgtable_stats s;
+	struct arm64_pgtable_cache_stats cs;
 
 	apple_gl2_pgtable_read_stats(&s);
+	arm64_pgtable_cache_read_stats(&cs);
 	seq_printf(m, "adopted: %d\n", apple_gl2_pgtable_is_adopted() ? 1 : 0);
 	seq_printf(m, "write_entry_calls: %llu\n", s.write_entry_calls);
 	seq_printf(m, "xchg_entry_calls: %llu\n", s.xchg_entry_calls);
@@ -498,6 +501,18 @@ static int ptmon_pgtable_stats_show(struct seq_file *m, void *v)
 		   s.clear_batch_range_calls, s.clear_batch_xchg_fallbacks);
 	seq_printf(m, "table_alloc_calls: %llu\n", s.table_alloc_calls);
 	seq_printf(m, "table_free_calls: %llu\n", s.table_free_calls);
+	seq_printf(m, "table_cache: hits=%llu misses=%llu frees_cached=%llu evicts=%llu shrunk=%llu shared_refills=%llu shared_spills=%llu\n",
+		   cs.hits, cs.misses, cs.frees_cached, cs.evicts, cs.shrunk,
+		   cs.shared_refills, cs.shared_spills);
+	seq_printf(m, "table_cache_buckets: pte=%llu/%llu pmd=%llu/%llu pud=%llu/%llu pgd=%llu/%llu\n",
+		   cs.bucket_hits[ARM64_PTCACHE_PTE - 1],
+		   cs.bucket_misses[ARM64_PTCACHE_PTE - 1],
+		   cs.bucket_hits[ARM64_PTCACHE_PMD - 1],
+		   cs.bucket_misses[ARM64_PTCACHE_PMD - 1],
+		   cs.bucket_hits[ARM64_PTCACHE_PUD - 1],
+		   cs.bucket_misses[ARM64_PTCACHE_PUD - 1],
+		   cs.bucket_hits[ARM64_PTCACHE_PGD - 1],
+		   cs.bucket_misses[ARM64_PTCACHE_PGD - 1]);
 	seq_printf(m, "approve_exec_calls: %llu (pages=%llu)\n",
 		   s.approve_exec_calls, s.approve_exec_pages);
 	seq_printf(m, "revoke_exec_calls: %llu (pages=%llu)\n",
