@@ -19,6 +19,7 @@
 #include <linux/sched.h>
 #include <linux/seq_file.h>
 
+#include <asm/apple_sprr.h>
 #include <asm/fixmap.h>
 #include <asm/kasan.h>
 #include <asm/memory.h>
@@ -159,11 +160,31 @@ static void dump_prot(struct ptdump_pg_state *st, const struct ptdump_prot_bits 
 	}
 }
 
+#ifdef CONFIG_ARM64_APPLE_SPRR
+static unsigned int apple_sprr_pte_slot(ptval_t prot)
+{
+	return ((!!(prot & PTE_RDONLY)) << 3) |
+	       ((!!(prot & PTE_USER))   << 2) |
+	       ((!!(prot & PTE_UXN))    << 1) |
+	       (!!(prot & PTE_PXN));
+}
+#endif
+
 static void note_prot_uxn(struct ptdump_pg_state *st, unsigned long addr)
 {
 	if (!st->check_wx)
 		return;
 
+#ifdef CONFIG_ARM64_APPLE_SPRR
+	if (apple_sprr_active) {
+		unsigned int slot = apple_sprr_pte_slot(st->current_prot);
+		unsigned int u = (APPLE_SPRR_USER >> (4 * slot)) & 0xf;
+
+		/* Under Apple SPRR, EL0 can execute only when a 2-bit perm == 1 (RX/X). */
+		if ((u & 0x3) != 1 && ((u >> 2) & 0x3) != 1)
+			return;
+	} else
+#endif
 	if ((st->current_prot & PTE_UXN) == PTE_UXN)
 		return;
 
@@ -177,10 +198,25 @@ static void note_prot_wx(struct ptdump_pg_state *st, unsigned long addr)
 {
 	if (!st->check_wx)
 		return;
-	if ((st->current_prot & PTE_RDONLY) == PTE_RDONLY)
-		return;
-	if ((st->current_prot & PTE_PXN) == PTE_PXN)
-		return;
+#ifdef CONFIG_ARM64_APPLE_SPRR
+	if (apple_sprr_active) {
+		unsigned int slot = apple_sprr_pte_slot(st->current_prot);
+		unsigned int k = (APPLE_SPRR_KERNEL >> (4 * slot)) & 0xf;
+		unsigned int k_norm = k & 0x3;
+		unsigned int k_guard = (k >> 2) & 0x3;
+		bool writable = (k_norm == 3) || (k_guard == 3);
+		bool executable = (k_norm == 1) || (k_guard == 1);
+
+		if (!writable || !executable)
+			return;
+	} else
+#endif
+	{
+		if ((st->current_prot & PTE_RDONLY) == PTE_RDONLY)
+			return;
+		if ((st->current_prot & PTE_PXN) == PTE_PXN)
+			return;
+	}
 
 	WARN_ONCE(1, "arm64/mm: Found insecure W+X mapping at address %p/%pS\n",
 		  (void *)st->start_address, (void *)st->start_address);
