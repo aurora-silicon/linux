@@ -140,6 +140,25 @@ static noinstr void clean_dcache_range_nopatch(u64 start, u64 end)
 	} while (cur += d_size, cur < end);
 }
 
+static bool is_kernel_image_text(unsigned long addr)
+{
+	if (addr >= (unsigned long)_stext && addr < (unsigned long)_etext)
+		return true;
+
+	/*
+	 * Cover the full [__inittext_begin, __inittext_end) mapping rather
+	 * than only core_kernel_text() ([_sinittext, _einittext)): sections
+	 * such as .init.boot.text and .exit.text are mapped alongside init
+	 * text and share its read-only linear alias until free_initmem().
+	 */
+	if (system_state < SYSTEM_FREEING_INITMEM &&
+	    addr >= (unsigned long)__inittext_begin &&
+	    addr < (unsigned long)__inittext_end)
+		return true;
+
+	return false;
+}
+
 static int __apply_alternatives(const struct alt_region *region,
 				bool is_module,
 				unsigned long *cpucap_mask)
@@ -182,7 +201,7 @@ static int __apply_alternatives(const struct alt_region *region,
 		}
 
 		if (!is_module && nr_inst > 0 && arm64_text_protect_enabled() &&
-		    core_kernel_text((unsigned long)origptr)) {
+		    is_kernel_image_text((unsigned long)origptr)) {
 			__le32 buf[64];
 			size_t len = (size_t)nr_inst * AARCH64_INSN_SIZE;
 			int ret;
@@ -190,6 +209,8 @@ static int __apply_alternatives(const struct alt_region *region,
 			BUG_ON(nr_inst > ARRAY_SIZE(buf));
 			memcpy(buf, origptr, len);
 			alt_cb(alt, origptr, buf, nr_inst);
+			if (!memcmp(buf, origptr, len))
+				continue;
 
 			ret = arm64_text_protect_copy_insn(origptr, buf, len);
 			if (ret < 0) {

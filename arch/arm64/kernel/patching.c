@@ -26,7 +26,11 @@ static bool is_exit_text(unsigned long addr)
 
 static bool is_image_text(unsigned long addr)
 {
-	return core_kernel_text(addr) || is_exit_text(addr);
+	if (core_kernel_text(addr) || is_exit_text(addr))
+		return true;
+	return system_state < SYSTEM_FREEING_INITMEM &&
+		addr >= (unsigned long)__inittext_begin &&
+		addr < (unsigned long)__inittext_end;
 }
 
 static void __kprobes *patch_map(void *addr, int fixmap)
