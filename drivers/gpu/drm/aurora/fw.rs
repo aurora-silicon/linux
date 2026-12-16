@@ -4170,10 +4170,13 @@ impl Firmware {
         pending_db: &mut u8,
     ) -> Result<crate::v27_2_rt::Tier3Submit> {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
+        /* Mark the event slot active before publishing to firmware so a fast IRQ or
+         * stamp-rescan pass can never observe an empty active_slots mask. */
+        self.note_slot_active(crate::v27_2_rt::COMPUTE_EVENT_SLOT);
         let res = rt.submit_compute(vm, usc_exec_base, decoded, ts_node, pending_db)?;
         if matches!(res, crate::v27_2_rt::Tier3Submit::Submitted(_)) {
             self.note_slot_active(crate::v27_2_rt::COMPUTE_EVENT_SLOT);
-            if rt.comp_slot().in_flight() > 1 {
+            if tier3_needs_stamp_rescan(rt.comp_slot().in_flight()) {
                 self.arm_stamp_rescan();
             }
         }
@@ -4189,10 +4192,11 @@ impl Firmware {
         pending_db: &mut u8,
     ) -> Result<crate::v27_2_rt::Tier3Submit> {
         let rt = self.tier3.lock().clone().ok_or(ENODEV)?;
+        self.note_slot_active(crate::v27_2_rt::FS_EVENT_SLOT);
         let res = rt.submit_render(vm, usc_exec_base, decoded, ts_node, pending_db)?;
         if matches!(res, crate::v27_2_rt::Tier3Submit::Submitted(_)) {
             self.note_slot_active(crate::v27_2_rt::FS_EVENT_SLOT);
-            if rt.render_slot().in_flight() > 1 {
+            if tier3_needs_stamp_rescan(rt.render_slot().in_flight()) {
                 self.arm_stamp_rescan();
             }
         }
