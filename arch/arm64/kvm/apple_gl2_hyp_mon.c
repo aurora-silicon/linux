@@ -402,6 +402,11 @@ int __init apple_gl2_kvm_mon_register(void)
 	if (!apple_gl2_ptmon_active())
 		return 0;
 
+	if (apple_gl2_ptmon_stop_is_adopt()) {
+		pr_info("skipping KVM mediation registration (apple_gl2_ptmon.stop=adopt)\n");
+		return 0;
+	}
+
 	if (!(apple_gl2_ptmon_features() & GL2_PT_FEAT_STAGE2)) {
 		pr_warn("GL2 monitor lacks GL2_PT_FEAT_STAGE2; KVM mediation not registered\n");
 		return 0;

@@ -431,9 +431,22 @@ struct apple_gl2_ptmon_cpu_vmsa_sample {
 	bool mm_is_init;
 };
 
+struct apple_gl2_ptmon_boot_refusal {
+	bool valid;
+	const char *step;
+	s64 rc;
+	u64 detail;
+	bool has_mon_err;
+	s64 mon_err;
+	u64 mon_op;
+	u64 mon_arg0;
+	u64 mon_arg1;
+};
+
 struct apple_gl2_ptmon_trace {
 	enum apple_gl2_ptmon_stage reached;
 	const char *stop_reason;
+	struct apple_gl2_ptmon_boot_refusal boot_refusal;
 	struct apple_gl2_ptmon_step steps[PTMON_STEP_COUNT];
 	struct apple_gl2_ptmon_selfcheck selfcheck;
 };
@@ -503,17 +516,31 @@ int __init apple_gl2_pgtable_full_activate(u32 kern_lvl, u32 user_lvl,
 					   u64 features,
 					   phys_addr_t *res_4k_pa,
 					   phys_addr_t *res_64k_pa,
-					   s64 *adopt_rc_out);
+					   s64 *adopt_rc_out,
+					   u64 *adopt_detail_out);
 bool apple_gl2_pgtable_is_adopted(void);
 void apple_gl2_pgtable_read_stats(struct apple_gl2_pgtable_stats *total);
 
 #ifdef CONFIG_ARM64_APPLE_GL2_PTMON_DEBUG
 const char *apple_gl2_ptmon_stop_stage_name(void);
 const char *apple_gl2_ptmon_arm_mode_name(void);
+const char *apple_gl2_ptmon_on_refuse_name(void);
+bool apple_gl2_ptmon_on_refuse_continue(void);
+bool apple_gl2_ptmon_stop_is_adopt(void);
 int apple_gl2_ptmon_max_secondaries(void);
 u64 apple_gl2_ptmon_ttbr0_mismatches(void);
 u64 apple_gl2_ptmon_tcr_mismatches(void);
 int apple_gl2_ptmon_late_arm(void);
+#else
+static inline bool apple_gl2_ptmon_on_refuse_continue(void)
+{
+	return false;
+}
+
+static inline bool apple_gl2_ptmon_stop_is_adopt(void)
+{
+	return false;
+}
 #endif
 
 #ifdef CONFIG_KVM_ARM_HYP_MEDIATION

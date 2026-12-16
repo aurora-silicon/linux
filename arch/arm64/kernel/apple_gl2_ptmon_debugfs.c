@@ -175,6 +175,8 @@ static int ptmon_info_show(struct seq_file *m, void *v)
 		   apple_gl2_ptmon_stop_stage_name());
 	seq_printf(m, "debug_arm_mode: %s\n",
 		   apple_gl2_ptmon_arm_mode_name());
+	seq_printf(m, "debug_on_refuse: %s\n",
+		   apple_gl2_ptmon_on_refuse_name());
 	if (apple_gl2_ptmon_max_secondaries() >= 0)
 		seq_printf(m, "debug_max_secondaries: %d\n",
 			   apple_gl2_ptmon_max_secondaries());
@@ -187,6 +189,18 @@ static int ptmon_info_show(struct seq_file *m, void *v)
 #endif
 	if (tr->stop_reason)
 		seq_printf(m, "stop_reason: %s\n", tr->stop_reason);
+	if (tr->boot_refusal.valid) {
+		const struct apple_gl2_ptmon_boot_refusal *br = &tr->boot_refusal;
+
+		seq_printf(m, "refused.step: %s\n", br->step ? br->step : "unknown");
+		seq_printf(m, "refused.rc: %lld\n", br->rc);
+		seq_printf(m, "refused.detail: %#llx\n", br->detail);
+		if (br->has_mon_err)
+			seq_printf(m, "refused.mon_err: %lld op=%#llx (%s) arg0=%#llx arg1=%#llx\n",
+				   br->mon_err, br->mon_op,
+				   ptmon_op_name_for_code(br->mon_op),
+				   br->mon_arg0, br->mon_arg1);
+	}
 	seq_printf(m, "mode: %s (%u)\n", ptmon_mode_str(mode), mode);
 	seq_printf(m, "abi_version: %u.%u (%#08x)\n",
 		   ver >> 16, ver & 0xffff, ver);
