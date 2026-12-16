@@ -3498,7 +3498,9 @@ impl Firmware {
                 trace_state_ptr: AtomicU64::new(0), sec_trace_state_ptr: AtomicU64::new(0),
                 stats_state_ptr: AtomicU64::new(0), sec_stats_state_ptr: AtomicU64::new(0),
                 stats_draining: AtomicBool::new(false), last_report_drain_ns: AtomicU64::new(0),
-                state_mhz: if spec.is_m5_family() {
+                state_mhz: if spec.is_g17p_silicon() && spec.is_m5_family() {
+                    Some(&crate::chip::J700_STATE_MHZ[..11])
+                } else if spec.is_m5_family() {
                     let n = spec.m5.map_or(14, |b| (b.perf_state_count as usize + 1).min(14));
                     Some(&crate::chip::M5_STATE_MHZ[..n])
                 } else { None },
@@ -3583,7 +3585,8 @@ impl Firmware {
                 render_sibling_owners <- new_mutex!(render_sibling_owners_init),
                 g17p_comp_pool_owners <- new_mutex!(g17p_comp_pool_owners_init),
                 sksm_target_arena <- new_mutex!(VaArena::new(
-                    target_arena_start(spec.is_m5_family()), target_arena_end(spec.is_m5_family()),
+                    target_arena_start(spec.is_m5_family(), spec.is_g17p_silicon()),
+                    target_arena_end(spec.is_m5_family(), spec.is_g17p_silicon()),
                 )),
                 m5_pool_arena <- new_mutex!(if spec.is_m5_family() {
                     VaArena::new(M5_POOL_ARENA_START, crate::vm::M5_CANONICAL_RESV_END)
@@ -6011,11 +6014,12 @@ impl Firmware {
 
     pub(crate) fn sksm_install_page_pool_m5(&self, slot: u32, row: &[u8; 0x40]) {
         let pp_cpu = load_ptr::<u8>(&self.sksm_pp_cpu);
-        let stride = if self.spec.is_j813_forms() { 0x20 } else { 0x40 };
+        let stride = if self.spec.is_j813_forms() { 0x20usize } else { 0x40usize };
+        let copy_len = if self.spec.is_g17p_silicon() { 0x18usize } else { stride };
         let off = (slot as usize) * stride;
         if pp_cpu.is_null() || off + stride > PAGE_SIZE { return; }
-        // SAFETY: `off + stride <= PAGE_SIZE` inside `page_pool_desc`.
-        unsafe { core::ptr::copy_nonoverlapping(row.as_ptr(), pp_cpu.add(off), stride); }
+        // SAFETY: `off + copy_len <= off + stride <= PAGE_SIZE` inside `page_pool_desc`.
+        unsafe { core::ptr::copy_nonoverlapping(row.as_ptr(), pp_cpu.add(off), copy_len); }
         // SAFETY: aligned cache clean.
         unsafe { shim::clean_range(pp_cpu.add(off & !63), 64) };
     }
@@ -9211,11 +9215,19 @@ impl Firmware {
         let rings = [
             owned._comp_ring0.as_ref().ok_or(ENODEV)?, owned._comp_ring1.as_ref().ok_or(ENODEV)?,
         ];
-        if rings.map(|r| r.lower_va) != initdata::LOW_COMPLETION_RINGS { return Err(EIO); }
+        let is_c26 = self.spec.is_common26_graph();
+        if !is_c26 && rings.map(|r| r.lower_va) != initdata::LOW_COMPLETION_RINGS { return Err(EIO); }
         let (bundle, completion) = sksm_ring_ptes(self.spec);
         let upper = [(&owned._bundle, bundle), (rings[0], completion), (rings[1], completion)];
         let unmap = || {
-            self.uat.unmap_lower_fw_ranges(&rings.map(|r| (r.lower_va, r.size as u64)));
+            if is_c26 {
+                self.uat.unmap_lower_fw_ranges(&[(
+                    initdata::COMMON26_LOW_COMP_BASE,
+                    rings[0].size as u64,
+                )]);
+            } else {
+                self.uat.unmap_lower_fw_ranges(&rings.map(|r| (r.lower_va, r.size as u64)));
+            }
             for (obj, _) in upper {
                 self.uat.unmap_kernel_fw_range(
                     obj.gpu_va.wrapping_sub(self.spec.ttb1_base), obj.size as u64,
@@ -9232,9 +9244,19 @@ impl Firmware {
             let va = obj.gpu_va.wrapping_sub(self.spec.ttb1_base);
             self.uat.map_kernel_fw_pages(va, &obj.pages, attrs).inspect_err(|_| unmap())?;
         }
-        for ring in rings {
-            self.uat.map_lower_fw_pages(ring.lower_va, &ring.pages, PTE_GPU_SHARED_RW)
+        if is_c26 {
+            self.uat
+                .map_lower_fw_pages(
+                    initdata::COMMON26_LOW_COMP_BASE,
+                    &rings[0].pages,
+                    PTE_GPU_SHARED_RW,
+                )
                 .inspect_err(|_| unmap())?;
+        } else {
+            for ring in rings {
+                self.uat.map_lower_fw_pages(ring.lower_va, &ring.pages, PTE_GPU_SHARED_RW)
+                    .inspect_err(|_| unmap())?;
+            }
         }
         self.uat.sync_and_mirror();
         Ok(())
@@ -9692,8 +9714,7 @@ impl Firmware {
             unsafe { bindings::apple_rtkit_set_recv_enabled(pri, false) };
         }
         if !shim::mbox_stop_cpu(self.mbox_pri) { self.halt_asc_cpu(); }
-        if !pri.is_null() && !is_classic
-            && !self.spec.is_m5_family() && self.spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
+        if !pri.is_null() && !is_classic && self.spec.has_flag(CHIP_F_FABRIC_BRIDGE) {
             self.sgx_rmw32(regs::SGX_G17_GATING_CTRL, 0, 0x4, true);
         }
         self.halted.store(true, Ordering::Release);

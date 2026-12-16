@@ -1194,8 +1194,8 @@ impl Vm {
                 ts_vmaps <- new_mutex!(KVec::new()),
                 classic_render_mapped_pair: AtomicU32::new(u32::MAX),
                 target_window <- new_mutex!(VaArena::new(
-                    target_arena_start(true),
-                    target_arena_end(true),
+                    target_arena_start(true, spec.is_g17p_silicon()),
+                    target_arena_end(true, spec.is_g17p_silicon()),
                 )),
                 classic_compute_state <- new_mutex!(None),
                 classic_compute_mapped: AtomicBool::new(false),
@@ -1581,7 +1581,7 @@ impl Vm {
             return true;
         }
         if !spec.is_classic()
-            && va < target_arena_end(spec.is_m5_family())
+            && va < target_arena_end(spec.is_m5_family(), spec.is_g17p_silicon())
             && end > SKSM_COMPACT_RESV_START
         {
             return true;
