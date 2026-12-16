@@ -4,6 +4,7 @@
  * host sleeps and wakes it through the radio's GPIO, which the SMC turns into
  * an AP wake. Nothing in-band can wake the SoC from S2R.
  */
+#include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
 
 #include "mt7932.h"
@@ -141,6 +142,7 @@ void mt_wow_arm(struct mt7932 *m)
 	spin_lock_irqsave(&m->response_lock, flags);
 	m->wow_report = true;
 	spin_unlock_irqrestore(&m->response_lock, flags);
+	apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, true);
 	dev_dbg(&m->pdev->dev, "Wi-Fi wake armed:%s%s, staying associated\n",
 		detect & MT7932_WOW_DETECT_MAGIC ? " magic packet" : "",
 		detect & MT7932_WOW_DETECT_DISCONNECT ? " disconnect" : "");
@@ -159,6 +161,7 @@ int mt_wow_disarm(struct mt7932 *m)
 	if (!m->wow_armed)
 		return 0;
 	m->wow_armed = false;
+	apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, false);
 	mt7932_suspend_mode(body, false);
 	ret = mt_request(m, MT7932_CID_SUSPEND_MODE, true, true, false, body,
 			 MT7932_SUSPEND_MODE_LENGTH);

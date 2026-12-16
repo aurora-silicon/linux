@@ -258,6 +258,7 @@ def build_harness(src: dict) -> str:
             .replace('KBox<Pair>', 'Box<Pair>')
             .replace('GFP_KERNEL_ACCOUNT', '0')
             .replace('GFP_KERNEL', '0')
+            .replace('GFP_NOWAIT', '0')
             .replace('core::ptr::null_mut()', 'std::ptr::null_mut()')
         )
 
@@ -353,9 +354,26 @@ struct KVVec<T> {{
 }}
 impl<T> KVVec<T> {{
     fn new() -> Self {{ Self {{ inner: Vec::new() }} }}
+    fn reserve(&mut self, additional: usize, _flags: u32) -> Result {{
+        self.inner.reserve(additional);
+        Ok(())
+    }}
     fn push(&mut self, val: T, _flags: u32) -> Result {{
         self.inner.push(val);
         Ok(())
+    }}
+    fn push_within_capacity(&mut self, val: T) -> std::result::Result<(), T> {{
+        if self.inner.len() == self.inner.capacity() {{
+            return Err(val);
+        }}
+        self.inner.push(val);
+        Ok(())
+    }}
+    fn push_or_return(&mut self, val: T, flags: u32) -> std::result::Result<(), T> {{
+        if self.reserve(1, flags).is_err() {{
+            return Err(val);
+        }}
+        self.push_within_capacity(val)
     }}
     fn clear(&mut self) {{ self.inner.clear(); }}
     fn is_empty(&self) -> bool {{ self.inner.is_empty() }}
@@ -1428,6 +1446,7 @@ struct ActiveJob<B> {{
     timeout: Timeout<B>,
     deadline_ns: u64,
 }}
+type ReapedJobs<B> = KVVec<ActiveJob<B>>;
 
 {adapt(drain_next_enum)}
 

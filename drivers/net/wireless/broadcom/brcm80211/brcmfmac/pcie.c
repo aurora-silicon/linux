@@ -3840,6 +3840,7 @@ static void brcmf_pcie_wowl_deep_report(struct brcmf_pciedev_info *devinfo, u32 
 		 "WoWLAN firmware sleep: %s (intmask %#x, shared %#x, was %#x)\n",
 		 hot ? "firmware kept, hot resume" : "firmware lost, loading it again",
 		 intmask, shared, devinfo->shared.tcm_base_address);
+	apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, false);
 }
 
 static int brcmf_pcie_pm_enter_D3(struct device *dev)
@@ -3940,6 +3941,8 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	ret = apple_radio_sleep_endpoint_suspended(dev);
 	if (ret)
 		brcmf_pcie_pm_leave_D3(dev);
+	else if (devinfo->wowl_deep)
+		apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, true);
 	return ret;
 }
 
@@ -4181,6 +4184,8 @@ static void brcmf_pcie_pm_complete(struct device *dev)
 		return;
 
 	devinfo = bus->bus_priv.pcie->devinfo;
+	if (devinfo->wowl_deep)
+		apple_sleep_radio_wake_set(APPLE_SLEEP_RADIO_WAKE_WIFI, false);
 	bus->wowl_deep_relay = false;
 	devinfo->wowl_deep = false;
 	if (bus->dark_held && !pm_dark_wake()) {

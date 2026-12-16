@@ -929,6 +929,7 @@ def harness(source):
         ("int", "atcphy_park_live_t8103_pipehandler"),
         ("int", "atcphy_park_pipehandler"),
         ("int", "atcphy_usb3_route"),
+        ("int", "atcphy_restore_for_usb_mode"),
         ("int", "atcphy_usb3_set_mode"),
         ("bool", "atcphy_usb3_port_ready"),
         ("enum atcphy_mode", "atcphy_typec_target_mode"),

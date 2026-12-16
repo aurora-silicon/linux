@@ -152,6 +152,8 @@ const MCC_COUNT_T6001: usize = 8;
 const MCC_COUNT_T6002: usize = 16;
 
 pub(crate) const HWCONFIG_T6001: super::HwConfig = HwConfig {
+    // Parked and restarted as on T6000. Its sleep controller is still untested.
+    sleep_restart: true,
     chip_id: 0x6001,
     gpu_variant: GpuVariant::C,
     gpu_core: GpuCore::G13C,
@@ -173,7 +175,7 @@ pub(crate) const HWCONFIG_T6001: super::HwConfig = HwConfig {
 
 pub(crate) const HWCONFIG_T6000: super::HwConfig = HwConfig {
     chip_id: 0x6000,
-    // Qualified on the M1 Pro alone; T6001 and T6002 have no sleep controller.
+    // Qualified on the M1 Pro; T6001 shares the path untested, T6002 has no sleep controller.
     sleep_restart: true,
     gpu_variant: GpuVariant::S,
     gpu_core: GpuCore::G13S,
