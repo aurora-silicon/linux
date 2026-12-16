@@ -245,9 +245,19 @@ fn chosen_os_fw_version() -> Option<[u32; 3]> {
     None
 }
 
-/// Profile of the booted firmware. Classic parts run 27.2 and G17P runs 26.6.2; on M5 the
-/// device tree's `apple,firmware-version` names the build, falling back to `/chosen`
-/// `aurora,os-fw-version` / `asahi,os-fw-version` (and 27.0 when neither is present).
+/// Reads the booted OS firmware version from the GPU node's `apple,firmware-version`, falling back
+/// to `/chosen/{aurora,asahi},os-fw-version`.
+pub(crate) fn read_os_fw_version(dev: *mut bindings::device) -> Option<[u32; 3]> {
+    let mut ver = [0u32; 3];
+    if shim::of_read_u32_array(dev, c"apple,firmware-version", &mut ver) == 0 {
+        return Some(ver);
+    }
+    chosen_os_fw_version()
+}
+
+/// Profile of the booted firmware. Classic parts run 27.2; SKSM parts read the booted firmware
+/// release from `apple,firmware-version` or `/chosen/{aurora,asahi},os-fw-version` (defaulting to
+/// 27.0 on M5 when neither is present).
 pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'static AbiProfile {
     match spec.sched_tier {
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_CLASSIC if spec.is_classic_g15() => {
@@ -258,24 +268,21 @@ pub(crate) fn select_profile(spec: &ChipSpec, dev: *mut bindings::device) -> &'s
             &PROFILE_HAL200_27_2
         }
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 => &PROFILE_HAL200_26_6_2,
+        _ if spec.is_common26_graph() => &PROFILE_HAL300_27_2,
         _ => {
             if spec.is_hal400() {
                 if let Some(prof) = chosen_g18g_firmware_profile() {
                     return prof;
                 }
             }
-            let mut ver = [0u32; 3];
-            if shim::of_read_u32_array(dev, c"apple,firmware-version", &mut ver) == 0 {
-                return hal300_profile_for_version(ver);
-            }
-            if let Some(chosen) = chosen_os_fw_version() {
-                return hal300_profile_for_version(chosen);
-            }
-            if spec.is_hal400() {
-                &PROFILE_HAL300_27_2
-            } else {
-                &PROFILE_HAL300_27_0
-            }
+            read_os_fw_version(dev).map_or(
+                if spec.is_hal400() {
+                    &PROFILE_HAL300_27_2
+                } else {
+                    &PROFILE_HAL300_27_0
+                },
+                hal300_profile_for_version,
+            )
         }
     }
 }
@@ -352,6 +359,7 @@ pub(crate) const fn root_version_word(spec: &ChipSpec, prof: &AbiProfile) -> u64
             ROOT_VER_SKSM_26B123
         }
         uapi::drm_aurora_sched_tier_DRM_AURORA_TIER_SKSM_HAL200 => ROOT_VER_HAL200_26_6,
+        _ if spec.is_common26_graph() => ROOT_VER_SKSM_26B123,
         _ if spec.is_j813_forms() => match prof.abi_id {
             FwAbiId::V27_0 => ROOT_VER_COMMON26_27_0,
             _ => ROOT_VER_COMMON26_27_2,

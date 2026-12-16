@@ -559,7 +559,8 @@ const _: () = assert!(
     R_LIST_OFF == 0x2_0000
         && R_AUX_OFF == 0x3_0000
         && CLASSIC_SCS_RENDER_POOL_GVA == PB_HEAP_GVA + 0x1000_0000
-        && CLASSIC_SCS_RENDER_POOL_GVA + crate::rt::classic::POOL_WINDOW <= DEFAULT_KERNEL_HOLE_END
+        && CLASSIC_SCS_RENDER_POOL_GVA + crate::rt::classic::WIDE_RENDER_WINDOW
+            <= DEFAULT_KERNEL_HOLE_END
         && CLASSIC_SCS_RENDER_RECORDS_GVA > R_PB_PAGES_GVA + 0x8000
         && CLASSIC_SCS_RENDER_RECORDS_GVA + R_AUX_OFF + PAGE_SIZE as u64 <= R_PASS_BASE_GVA
 );
@@ -1194,8 +1195,8 @@ impl Vm {
                 ts_vmaps <- new_mutex!(KVec::new()),
                 classic_render_mapped_pair: AtomicU32::new(u32::MAX),
                 target_window <- new_mutex!(VaArena::new(
-                    target_arena_start(true),
-                    target_arena_end(true),
+                    target_arena_start(true, spec.is_g17p_silicon()),
+                    target_arena_end(true, spec.is_g17p_silicon()),
                 )),
                 classic_compute_state <- new_mutex!(None),
                 classic_compute_mapped: AtomicBool::new(false),
@@ -1581,7 +1582,7 @@ impl Vm {
             return true;
         }
         if !spec.is_classic()
-            && va < target_arena_end(spec.is_m5_family())
+            && va < target_arena_end(spec.is_m5_family(), spec.is_g17p_silicon())
             && end > SKSM_COMPACT_RESV_START
         {
             return true;
@@ -2408,9 +2409,11 @@ impl Vm {
         if self.classic_scs_render_seeds() != 0 {
             return Ok(());
         }
+        let clusters = ddev.registration_data_with(|reg| reg.topo.num_clusters_total);
+        let max_seeds = classic::render_max_seeds(clusters);
         if seeds <= classic::BASE_SEEDS
             || seeds % classic::SEEDS_PER_ROW != 0
-            || seeds > classic::MAX_SCS_SEEDS
+            || seeds > max_seeds
         {
             return Err(E2BIG);
         }

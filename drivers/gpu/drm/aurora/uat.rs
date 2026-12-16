@@ -49,15 +49,20 @@ fn check_and_record_extent(
         );
         return Ok(false);
     }
-    if ranges.iter().any(|&(s, e)| start < e && s < end) {
+    if ranges.iter().any(|&(s, e)| {
+        let overlaps = start < e && s < end;
+        let nested = (s <= start && end <= e) || (start <= s && e <= end);
+        overlaps && !nested
+    }) {
         return Err(EINVAL);
     }
     ranges.push((start, end), GFP_KERNEL)?;
     Ok(true)
 }
 
-/// Check that every reserved-memory extent fits within `1u64 << uat_oas` and no two distinct
-/// extents overlap. Identical `(start, size)` duplicates are accepted once.
+/// Check that every reserved-memory extent fits within `1u64 << uat_oas` and no two extents
+/// partially overlap. Identical `(start, size)` duplicates are accepted once, and full nested
+/// containment (such as sub-regions inside an enclosing `fw-data` segment) is allowed.
 #[cfg(CONFIG_KUNIT = "y")]
 pub(crate) fn validate_reserved_extents(extents: &[(u64, u64)], uat_oas: u32) -> Result {
     let mut ranges = KVec::<(u64, u64)>::with_capacity(extents.len(), GFP_KERNEL)?;

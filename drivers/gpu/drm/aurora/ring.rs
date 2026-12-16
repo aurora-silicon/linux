@@ -715,6 +715,18 @@ pub(crate) fn decode_packet(
         return Err(EINVAL);
     }
 
+    if u32::from(hdr.type_) == uapi::drm_aurora_pkt_type_DRM_AURORA_PKT_RENDER && !out.has_resources
+    {
+        if let Some(res) = resources {
+            if res.policy.board().default_render_resources {
+                out.render_plan = res
+                    .policy
+                    .plan_render_pass_floor(&out.render, res.priority)?;
+                out.has_resources = true;
+            }
+        }
+    }
+
     Ok(out)
 }
 

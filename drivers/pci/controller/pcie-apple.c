@@ -10969,8 +10969,6 @@ static void apple_pcie_hib_arm_commit_quiesce(struct apple_pcie *pcie)
 
 		if (!port->hib_link_up || !port->base || !port->phy)
 			continue;
-		if (apple_pcie_hib_port_wakeup_armed(pcie, port))
-			continue;
 		if (pcie->hw->pipe_rst && port->np) {
 			struct of_phandle_args reset_args;
 
