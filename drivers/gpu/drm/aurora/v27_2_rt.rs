@@ -26,7 +26,9 @@ use crate::fw::{FwObj, FwPool};
 use crate::regs;
 use crate::ring::DecodedCmd;
 use crate::shim::{self, IoRegion};
-use crate::uat::{Uat, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW};
+use crate::uat::{
+    Uat, PTE_FW_CACHED_RW, PTE_FW_SHARED_RW, PTE_GPU_FW_SHARED_RW, PTE_GPU_SHARED_RW,
+};
 use crate::vm::Vm;
 use crate::v27_2_abi::{self, ComputeCommand, Layout, QueueError};
 use crate::v27_2_buffer::{
@@ -1382,8 +1384,11 @@ impl Tier3Runtime {
         let frag_state_va = record_vas[2];
         let compute_state_va = record_vas[3];
 
+        /* The firmware updates controller words with exclusive/atomic accesses, which fault
+         * (ESR DFSC 0x35) on its uncached view; drm/asahi maps it `alloc.private` too. The host
+         * only writes it here, before boot, and never reads it back after firmware starts. */
         let (controller_va, ctrl_idx) =
-            alloc_ka(&pool, &mut keepalive, layout.controller_bytes, PTE_FW_SHARED_RW)?;
+            alloc_ka(&pool, &mut keepalive, layout.controller_bytes, PTE_FW_CACHED_RW)?;
         v27_2_root::populate_v27_2_controller(
             &board,
             temp_gen_va,
