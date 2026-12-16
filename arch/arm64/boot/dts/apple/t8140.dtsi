@@ -1841,7 +1841,6 @@
 			status = "disabled";
 		};
 
-		/* No devices on this bus on the J700. */
 		spi3: spi@38510c000 {
 			compatible = "apple,t8140-spi", "apple,t8103-spi";
 			reg = <0x3 0x8510c000 0x0 0x4000>;
